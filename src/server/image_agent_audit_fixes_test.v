@@ -156,12 +156,34 @@ fn test_vision_pruning_keeps_base_refs_latest_and_drops_orphaned_labels() {
 					},
 				]
 			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Visual preview of S6:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_6'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S6):'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Visual preview of S7:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_7'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S7):'
+					},
+				]
+			},
 		]
 	}
 	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
 	assert body.contains('BASE_B64')
 	assert body.contains('REF_B64')
-	// image_agent_max_kept_vision_frames == 4: base + 3 most recent non-base frames.
+	// image_agent_max_kept_vision_frames == 6: base + 5 most recent non-base frames.
+	assert body.contains('PREV_7')
+	assert body.contains('PREV_6')
 	assert body.contains('PREV_5')
 	assert body.contains('PREV_4')
 	assert body.contains('PREV_3')

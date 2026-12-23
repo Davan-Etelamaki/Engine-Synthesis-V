@@ -194,93 +194,6 @@ fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, image
 	}
 }
 
-fn trim_agent_messages_locked(mut s ImageAgentSession) {
-	if s.messages.len <= image_agent_max_messages {
-		return
-	}
-	mut anchor_idx := -1
-	if s.base_thumb_b64.len > 0 {
-		for i, m in s.messages {
-			if m.role == 'user' && m.images.len > 0 {
-				for img in m.images {
-					if img.b64 == s.base_thumb_b64 {
-						anchor_idx = i
-						break
-					}
-				}
-				if anchor_idx >= 0 {
-					break
-				}
-			}
-		}
-	}
-	if anchor_idx < 0 && s.messages[0].role == 'user' {
-		anchor_idx = 0
-	}
-	if anchor_idx >= 0 {
-		budget := image_agent_max_messages - 1
-		if budget <= 0 {
-			s.messages = [s.messages[anchor_idx]]
-			return
-		}
-		mut start := s.messages.len - budget
-		if start < 0 {
-			return
-		}
-		for start < s.messages.len && s.messages[start].role != 'user' {
-			start++
-		}
-		if start >= s.messages.len {
-			start = s.messages.len - budget
-			for start < s.messages.len && s.messages[start].role == 'tool' {
-				start++
-			}
-		}
-		if anchor_idx < start {
-			mut anchor := s.messages[anchor_idx]
-			mut seen_pinned := map[string]bool{}
-			mut anchor_imgs := anchor.images.clone()
-			for img in anchor_imgs {
-				if img.pinned && img.b64.len > 0 {
-					seen_pinned[img.b64] = true
-				}
-			}
-			for i := 0; i < start; i++ {
-				if i == anchor_idx || s.messages[i].role != 'user' {
-					continue
-				}
-				for img in s.messages[i].images {
-					if img.pinned && img.b64.len > 0 && !seen_pinned[img.b64] {
-						seen_pinned[img.b64] = true
-						anchor_imgs << img
-					}
-				}
-			}
-			anchor = ImageAgentMessage{
-				role:    anchor.role
-				content: anchor.content
-				images:  anchor_imgs
-			}
-			mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
-			trimmed << anchor
-			trimmed << s.messages[start..]
-			s.messages = trimmed
-			return
-		}
-	}
-	mut start := s.messages.len - image_agent_max_messages
-	for start < s.messages.len && s.messages[start].role != 'user' {
-		start++
-	}
-	if start >= s.messages.len {
-		start = s.messages.len - image_agent_max_messages
-		for start < s.messages.len && s.messages[start].role == 'tool' {
-			start++
-		}
-	}
-	s.messages = s.messages[start..].clone()
-}
-
 fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
 	active_arch := lookup_image_model_arch(s.active_model)
 	arch_guidance := prompt_assist_arch_guidance(active_arch)
@@ -323,14 +236,16 @@ fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, en
 		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
 		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
 		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
-		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
-		'On inspect_result, compare silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and unrequested drift against the original reference before finishing. ' +
+		'Tool visual previews arrive at adaptive resolution (<=${image_agent_max_preview_dim}px / <=1.3MP for active images, <=${image_agent_max_thumb_dim}px for masks/previews) in the follow-up message after tool execution. ' +
+		'Visual verification & grounding: actively verify edits using inspect_result — use region=[x0,y0,x1,y1] for native-res zoom on seams, faces, hands, text, or fine details; diff_overlay=true to visualize exact changed pixels and mask leakage; and layer_ids=["base","S1",...] for a rapid multi-layer sweep. ' +
+		'Check the returned pixel-diff metrics (is_noop, changed_pct, changed_bbox, changed_outside_mask_pct): if is_noop is true or changed_outside_mask_pct shows unwanted mask leakage, fix it before finishing. ' +
+		'NEVER claim an edit succeeded without verifying the visual output against the original reference (silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and zero unrequested drift). ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${layers_note}${model_defaults_note}${orig_goal_note} ' +
 		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
-const image_agent_max_kept_vision_frames = 4
+const image_agent_max_kept_vision_frames = 6
 const image_agent_grounding_every_edits = 3
 const image_agent_grounding_every_turns = 8
 
@@ -395,17 +310,30 @@ fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
 
 fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
 	goal := latest_agent_user_goal_locked(s)
+	if outcome.preview_layer_id == 'sweep' && outcome.extra_visuals.len > 0 {
+		lead := if goal.len > 0 {
+			'Grounding check — multi-layer sweep compared against the user goal: ${goal}'
+		} else {
+			'Grounding check — multi-layer visual sweep:'
+		}
+		return outcome.extra_visuals.clone(), lead
+	}
 	mut out := []ImageAgentAttachment{}
 	if outcome.preview_ref_thumb_b64.len > 0 {
 		out << ImageAgentAttachment{
 			b64:   outcome.preview_ref_thumb_b64
-			label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of original reference (${s.base_width}x${s.base_height}):'
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of original reference (${s.base_width}x${s.base_height}):'
 		}
 	}
 	if outcome.preview_thumb_b64.len > 0 {
 		out << ImageAgentAttachment{
 			b64:   outcome.preview_thumb_b64
-			label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of current output (${outcome.preview_layer_id}, full ${outcome.preview_dims}):'
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of current output (${outcome.preview_layer_id}, full ${outcome.preview_dims}):'
+		}
+	}
+	for ev in outcome.extra_visuals {
+		if ev.b64.len > 0 {
+			out << ev
 		}
 	}
 	lead := if goal.len > 0 {
@@ -417,59 +345,11 @@ fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentTool
 }
 
 fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
-	// Keep only the most recent non-pinned inline image frames across the conversation so
-	// multi-turn chats stay fast and never overflow context with stale base64 blobs, while
-	// always preserving the base reference frame and pinned user-attached references.
-	mut base_msg_idx := -1
-	mut base_img_idx := -1
-	if s.base_thumb_b64.len > 0 {
-		for mi, m in s.messages {
-			if m.role == 'user' && m.images.len > 0 {
-				for ii, img in m.images {
-					if !img.pinned && img.b64 == s.base_thumb_b64 {
-						base_msg_idx = mi
-						base_img_idx = ii
-						break
-					}
-				}
-				if base_msg_idx >= 0 {
-					break
-				}
-			}
-		}
-	}
-	mut total_imgs := 0
-	mut total_pinned := 0
-	for mi, m in s.messages {
-		if m.role == 'user' && m.images.len > 0 {
-			for ii, img in m.images {
-				if img.b64.len == 0 {
-					continue
-				}
-				if img.pinned {
-					total_pinned++
-				} else if !(mi == base_msg_idx && ii == base_img_idx) {
-					total_imgs++
-				}
-			}
-		}
-	}
-	non_base_cap := if base_msg_idx >= 0 && image_agent_max_kept_vision_frames > 0 {
-		image_agent_max_kept_vision_frames - 1
-	} else {
-		image_agent_max_kept_vision_frames
-	}
-	skip_imgs := if total_imgs > non_base_cap {
-		total_imgs - non_base_cap
-	} else {
-		0
-	}
-	skip_pinned := if total_pinned > image_agent_max_ref_attachments {
-		total_pinned - image_agent_max_ref_attachments
-	} else {
-		0
-	}
-	mut seen_imgs := 0
+	// Always pin BOTH the original anchor image (first occurrence) AND the latest working image
+	// (last occurrence), plus pinned user references. Enforce dual-threshold frame + byte budget
+	// on non-pinned intermediate frames (masks/previews/regions).
+	orig_b64 := original_anchor_thumb_b64(s)
+	plan := plan_agent_vision_budget(s)
 	mut seen_pinned := 0
 	mut msgs := []string{cap: s.messages.len + 1}
 	sys_prompt := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
@@ -502,34 +382,52 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 			msgs << '{"role":"assistant","content":${jstr(m.content)}${rc_field}}'
 		} else if m.role == 'user' && m.images.len > 0 {
 			mut kept := []ImageAgentAttachment{}
+			mut omitted_non_pinned := 0
 			for ii, img in m.images {
 				if img.b64.len == 0 {
 					continue
 				}
 				if img.pinned {
-					if seen_pinned >= skip_pinned {
+					if seen_pinned >= plan.skip_pinned {
 						kept << img
 					}
 					seen_pinned++
 					continue
 				}
-				if mi == base_msg_idx && ii == base_img_idx {
+				if (mi == plan.orig_msg_idx && ii == plan.orig_img_idx)
+					|| (mi == plan.latest_msg_idx && ii == plan.latest_img_idx) {
 					kept << img
 					continue
 				}
-				if seen_imgs >= skip_imgs {
-					kept << img
+				if plan.orig_msg_idx >= 0 && img.b64 == orig_b64 {
+					continue
 				}
-				seen_imgs++
+				if plan.keep_non_anchor[vision_slot_key(mi, ii)] {
+					kept << img
+				} else {
+					omitted_non_pinned++
+				}
 			}
 			if kept.len == 0 {
 				clean_txt := strip_synthetic_vision_paragraphs(m.content)
-				if clean_txt.len == 0 {
+				if clean_txt.len == 0 && omitted_non_pinned == 0 {
 					continue
 				}
-				msgs << '{"role":"user","content":${jstr(clean_txt)}}'
+				note := if omitted_non_pinned > 0 {
+					'[earlier preview omitted to stay within media budget]'
+				} else {
+					''
+				}
+				merged_txt := if clean_txt.len > 0 && note.len > 0 {
+					'${clean_txt}\n${note}'
+				} else if clean_txt.len > 0 {
+					clean_txt
+				} else {
+					note
+				}
+				msgs << '{"role":"user","content":${jstr(merged_txt)}}'
 			} else {
-				mut parts := []string{cap: kept.len * 2 + 1}
+				mut parts := []string{cap: kept.len * 2 + 2}
 				if m.content.trim_space().len > 0 {
 					parts << '{"type":"text","text":${jstr(m.content)}}'
 				}
@@ -540,13 +438,21 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 					data_url := 'data:image/png;base64,${img.b64}'
 					parts << '{"type":"image_url","image_url":{"url":${jstr(data_url)}}}'
 				}
+				if omitted_non_pinned > 0 {
+					parts << '{"type":"text","text":"[earlier preview omitted to stay within media budget]"}'
+				}
 				msgs << '{"role":"user","content":[${parts.join(',')}]}'
 			}
 		} else {
 			msgs << '{"role":${jstr(m.role)},"content":${jstr(m.content)}}'
 		}
 	}
-	eff := normalize_reasoning_effort(reasoning_effort)
+	eff_low := reasoning_effort.trim_space().to_lower()
+	eff := if eff_low == 'none' || eff_low == 'xhigh' {
+		eff_low
+	} else {
+		normalize_reasoning_effort(reasoning_effort)
+	}
 	tools_json := image_agent_tool_schemas_json_ex(enable_web_search, enable_web_fetch)
 	mut sb := strings.new_builder(1024 + tools_json.len)
 	sb.write_string('{')
@@ -985,7 +891,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		''
 	}, image_agent_max_history_item_chars)
 	seed_history := parse_agent_chat_history(m)
-	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] {
+	mut reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] {
 		v.str()
 	} else {
 		'medium'
@@ -1025,10 +931,32 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			}
 			has_new_img = true
 			new_img_b64 = raw_img
-			new_img_thumb_b64 = make_thumb_b64(rgba, px.width, px.height)
+			new_img_thumb_b64 = make_agent_preview_b64(rgba, px.width, px.height)
 			new_img_w = px.width
 			new_img_h = px.height
 			new_img_rgba = rgba.clone()
+		}
+	}
+
+	mut has_orig_img := false
+	mut orig_img_b64 := ''
+	mut orig_img_thumb_b64 := ''
+	if orig_v := m['original_image_b64'] {
+		if orig_v !is json2.Null {
+			raw_orig := orig_v.str().trim_space()
+			if raw_orig.len > 0 {
+				if has_new_img && raw_orig == new_img_b64 {
+					has_orig_img = true
+					orig_img_b64 = new_img_b64
+					orig_img_thumb_b64 = new_img_thumb_b64
+				} else if px_o := decode_bounded_image_b64(raw_orig, 'agent_original') {
+					if rgba_o := to_rgba_u8(px_o) {
+						has_orig_img = true
+						orig_img_b64 = raw_orig
+						orig_img_thumb_b64 = make_agent_preview_b64(rgba_o, px_o.width, px_o.height)
+					}
+				}
+			}
 		}
 	}
 
@@ -1046,6 +974,13 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				sess.mask_b64 = ''
 			}
 		}
+	}
+	if has_orig_img {
+		sess.original_image_b64 = orig_img_b64
+		sess.original_thumb_b64 = orig_img_thumb_b64
+	} else if has_new_img {
+		sess.original_image_b64 = new_img_b64
+		sess.original_thumb_b64 = new_img_thumb_b64
 	}
 	if new_mask_b64.len > 0 {
 		sess.mask_b64 = new_mask_b64
@@ -1078,7 +1013,17 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	}
 	if user_reply.trim_space().len > 0 {
 		mut reply_imgs := []ImageAgentAttachment{}
-		if has_new_img && sess.base_thumb_b64.len > 0 {
+		if sess.original_thumb_b64.len > 0 && sess.base_thumb_b64.len > 0
+			&& sess.original_thumb_b64 != sess.base_thumb_b64 {
+			reply_imgs << ImageAgentAttachment{
+				b64:   sess.original_thumb_b64
+				label: 'ORIGINAL source image (before edits):'
+			}
+			reply_imgs << ImageAgentAttachment{
+				b64:   sess.base_thumb_b64
+				label: 'LATEST current canvas (after edits, ${sess.base_width}x${sess.base_height}):'
+			}
+		} else if has_new_img && sess.base_thumb_b64.len > 0 {
 			reply_imgs << ImageAgentAttachment{
 				b64:   sess.base_thumb_b64
 				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
@@ -1093,7 +1038,17 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		sess.pending_options = []string{}
 	} else if instruction.trim_space().len > 0 {
 		mut turn1_imgs := []ImageAgentAttachment{}
-		if sess.base_thumb_b64.len > 0 {
+		if sess.original_thumb_b64.len > 0 && sess.base_thumb_b64.len > 0
+			&& sess.original_thumb_b64 != sess.base_thumb_b64 {
+			turn1_imgs << ImageAgentAttachment{
+				b64:   sess.original_thumb_b64
+				label: 'ORIGINAL source image (before edits):'
+			}
+			turn1_imgs << ImageAgentAttachment{
+				b64:   sess.base_thumb_b64
+				label: 'LATEST current canvas (after edits, ${sess.base_width}x${sess.base_height}):'
+			}
+		} else if sess.base_thumb_b64.len > 0 {
 			turn1_imgs << ImageAgentAttachment{
 				b64:   sess.base_thumb_b64
 				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
@@ -1186,14 +1141,27 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			emit_agent_sse_checked(mut conn, 'error', '{"code":${jstr(code)},"message":${jstr(err_msg)}}')
 			return
 		}
+		clean_content, tail_trimmed := detect_and_trim_tail_repetition(turn_res.content)
+		if tail_trimmed {
+			eprintln('[image-agent] warn=tail_repetition_trimmed turn=${turn}')
+		}
 		sess.mu.@lock()
 		sess.messages << ImageAgentMessage{
 			role:       'assistant'
-			content:    turn_res.content
+			content:    clean_content
 			reasoning:  turn_res.reasoning
 			tool_calls: turn_res.tool_calls
 		}
 		if turn_res.finish_reason == 'length' {
+			next_eff := step_down_reasoning_effort(reasoning_effort)
+			if next_eff != reasoning_effort && (max_turns <= 0 || turn < max_turns) {
+				eprintln('[image-agent] warn=length_truncation_step_down turn=${turn} from=${reasoning_effort} to=${next_eff}')
+				reasoning_effort = next_eff
+				append_agent_user_message(mut sess.messages, 'Your previous response hit the output length limit. Continue concisely with a direct tool call or brief final answer.',
+					[]ImageAgentAttachment{})
+				sess.mu.unlock()
+				continue
+			}
 			sess.status = 'error'
 			sess.mu.unlock()
 			emit_agent_sse_checked(mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
@@ -1276,12 +1244,19 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				thumb_b64 = sl.thumb_b64
 				emit_agent_sse_checked(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)},"png_b64":${jstr(sl.png_b64)}}')
 				if sl.thumb_b64.len > 0 {
+					lbl := if sl.kind == 'image' {
+						'LATEST current image (${sl.layer_id}, ${sl.width}x${sl.height}, from ${tc.name}) — inspect critically against the original image for artifacts, seams, or distortion before claiming success:'
+					} else {
+						'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${sl.width}x${sl.height} tool output (${sl.layer_id}, ${tc.name}):'
+					}
 					batch_visuals << ImageAgentAttachment{
 						b64:   sl.thumb_b64
-						label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${sl.width}x${sl.height} tool output (${sl.layer_id}, ${tc.name}):'
+						label: lbl
 					}
+				} else if sl.kind == 'image' {
+					eprintln('[image-agent] warn=empty_staged_image_thumb layer_id=${sl.layer_id} tool=${tc.name}')
 				}
-			} else if outcome.preview_thumb_b64.len > 0 {
+			} else if outcome.preview_thumb_b64.len > 0 || outcome.extra_visuals.len > 0 {
 				thumb_b64 = outcome.preview_thumb_b64
 				if tc.name == 'inspect_result' && outcome.ok {
 					sess.mu.@lock()
@@ -1291,7 +1266,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 						batch_visuals << img
 					}
 					batch_lead_override = insp_lead
-				} else {
+				} else if outcome.preview_thumb_b64.len > 0 {
 					batch_visuals << ImageAgentAttachment{
 						b64:   outcome.preview_thumb_b64
 						label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${outcome.preview_dims} tool output (${outcome.preview_layer_id}, ${tc.name}):'

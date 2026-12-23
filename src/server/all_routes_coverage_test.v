@@ -195,6 +195,46 @@ fn test_group_a_consensus_select() {
 	assert h.handle(arc_req(.post, '/v1/consensus/select', '{bad')).status_code == 400
 	assert h.handle(arc_req(.post, '/v1/consensus/select', '{"candidates":[]}')).status_code == 400
 	assert h.handle(arc_req(.post, '/v1/consensus/select', '{}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/consensus/select', '{"threshold":1.5,"candidates":[{"text":"a"}]}')).status_code == 400
+}
+
+fn test_group_a_consensus_select_lexical_consensus_unanimous_vs_divergent() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	// Unanimous candidates (canonical normalization merges case/quotes/trailing punct)
+	unanimous_body := '{"threshold":0.25,"candidates":[{"index":0,"text":"Answer Alpha.","finish_reason":"stop"},{"index":1,"text":"  answer alpha  ","finish_reason":"stop"},{"index":2,"text":"\\"answer alpha!\\"","finish_reason":"stop"}]}'
+	ru := h.handle(arc_req(.post, '/v1/consensus/select', unanimous_body))
+	assert ru.status_code == 200
+	mu := arc_json(ru)
+	lex_u_any := mu['lexical_consensus'] or { panic('missing lexical_consensus in unanimous response') }
+	assert lex_u_any is map[string]json2.Any
+	lex_u := lex_u_any.as_map()
+	assert (lex_u['sample_count'] or { json2.Any(0) }).int() == 3
+	assert (lex_u['cluster_count'] or { json2.Any(0) }).int() == 1
+	assert (lex_u['modal_dominance'] or { json2.Any(-1.0) }).f64() == 1.0
+	assert (lex_u['normalized_entropy'] or { json2.Any(-1.0) }).f64() == 0.0
+	assert (lex_u['risk_score'] or { json2.Any(-1.0) }).f64() == 0.0
+	assert (lex_u['uncertain'] or { json2.Any(true) }).bool() == false
+	assert (lex_u['winning_text'] or { json2.Any('') }).str() == 'Answer Alpha.'
+
+	// Maximally divergent candidates (3 distinct clusters -> dominance=1/3, entropy=1.0, risk=5/6)
+	divergent_body := '{"threshold":0.5,"candidates":[{"index":0,"text":"alpha","finish_reason":"stop"},{"index":1,"text":"beta","finish_reason":"stop"},{"index":2,"text":"gamma","finish_reason":"stop"}]}'
+	rd := h.handle(arc_req(.post, '/v1/consensus/select', divergent_body))
+	assert rd.status_code == 200
+	md := arc_json(rd)
+	lex_d_any := md['lexical_consensus'] or { panic('missing lexical_consensus in divergent response') }
+	assert lex_d_any is map[string]json2.Any
+	lex_d := lex_d_any.as_map()
+	assert (lex_d['sample_count'] or { json2.Any(0) }).int() == 3
+	assert (lex_d['cluster_count'] or { json2.Any(0) }).int() == 3
+	dom_d := (lex_d['modal_dominance'] or { json2.Any(-1.0) }).f64()
+	ent_d := (lex_d['normalized_entropy'] or { json2.Any(-1.0) }).f64()
+	risk_d := (lex_d['risk_score'] or { json2.Any(-1.0) }).f64()
+	assert dom_d > 0.3333 && dom_d < 0.3334
+	assert ent_d == 1.0
+	assert risk_d > 0.8333 && risk_d < 0.8334
+	assert (lex_d['uncertain'] or { json2.Any(false) }).bool() == true
+	assert (lex_d['winning_text'] or { json2.Any('') }).str() == 'alpha'
 }
 
 fn test_group_a_responses_compact_and_anthropic_count_tokens() {

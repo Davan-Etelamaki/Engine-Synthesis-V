@@ -1,0 +1,187 @@
+// Scope: Normalized lexical consensus uncertainty engine unit and performance proofs.
+// Targets: normalize_consensus_text, fnv1a_64_hash, insert_consensus_sample, evaluate_lexical_consensus.
+// Invariants: exact analytical entropy/dominance/risk bounds, collision safety, fail-closed validation, <50ms/1000 evals.
+module cognition
+
+import math
+import time
+
+fn approx_eq_consensus(a f64, b f64, tol f64) bool {
+	return math.abs(a - b) <= tol
+}
+
+fn test_normalize_consensus_text_canonicalization() {
+	assert normalize_consensus_text('  Hello   WORLD!  ') == 'hello world'
+	assert normalize_consensus_text('"Paris."') == 'paris'
+	assert normalize_consensus_text("'Paris.'") == 'paris'
+	assert normalize_consensus_text('`Paris?`') == 'paris'
+	assert normalize_consensus_text('```  "42,"  ```') == '42'
+	assert normalize_consensus_text('foo\t\n  bar\r\n baz;:.,!?') == 'foo bar baz'
+	assert normalize_consensus_text('   ') == ''
+	assert normalize_consensus_text('""') == ''
+	// Unmatched single quote is preserved rather than truncated.
+	assert normalize_consensus_text('"') == '"'
+	// Asymmetric quotes are not stripped.
+	assert normalize_consensus_text('"hello\'') == '"hello\''
+}
+
+fn test_lexical_consensus_unanimous() {
+	samples := [
+		'Paris',
+		'  paris. ',
+		'"PARIS!"',
+		'`Paris?`',
+		"'  paris, '",
+	]
+	res := evaluate_lexical_consensus(samples, default_consensus_alpha, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert res.sample_count == 5
+	assert res.cluster_count == 1
+	assert res.winning_text == 'Paris'
+	assert res.winning_count == 5
+	assert approx_eq_consensus(res.modal_dominance, 1.0, 1e-12)
+	assert approx_eq_consensus(res.normalized_entropy, 0.0, 1e-12)
+	assert approx_eq_consensus(res.risk_score, 0.0, 1e-12)
+	assert !res.uncertain
+	assert res.clusters.len == 1
+	assert res.clusters[0].normalized == 'paris'
+	assert res.clusters[0].count == 5
+	assert approx_eq_consensus(res.clusters[0].weight, 1.0, 1e-12)
+}
+
+fn test_lexical_consensus_maximum_divergence() {
+	samples := ['Alpha', 'Beta', 'Gamma', 'Delta']
+	res := evaluate_lexical_consensus(samples, 0.5, 0.5) or {
+		panic('unexpected error: ${err}')
+	}
+	assert res.sample_count == 4
+	assert res.cluster_count == 4
+	assert res.winning_text == 'Alpha'
+	assert res.winning_count == 1
+	assert approx_eq_consensus(res.modal_dominance, 0.25, 1e-12)
+	assert approx_eq_consensus(res.normalized_entropy, 1.0, 1e-12)
+	assert approx_eq_consensus(res.risk_score, 0.875, 1e-12)
+	assert res.uncertain
+}
+
+fn test_lexical_consensus_split_majority_exact_analytical() {
+	samples := ['Yes.', '  yes  ', '"YES!"', 'No']
+	alpha := 0.5
+	res := evaluate_lexical_consensus(samples, alpha, 0.5) or {
+		panic('unexpected error: ${err}')
+	}
+	expected_h := -(0.75 * math.log(0.75) + 0.25 * math.log(0.25)) / math.log(4.0)
+	expected_w_max := 0.75
+	expected_risk := alpha * expected_h + (1.0 - alpha) * (1.0 - expected_w_max)
+
+	assert res.sample_count == 4
+	assert res.cluster_count == 2
+	assert res.winning_text == 'Yes.'
+	assert res.winning_count == 3
+	assert approx_eq_consensus(res.modal_dominance, expected_w_max, 1e-9)
+	assert approx_eq_consensus(res.normalized_entropy, expected_h, 1e-9)
+	assert approx_eq_consensus(res.risk_score, expected_risk, 1e-9)
+	assert !res.uncertain
+	assert res.clusters[0].count == 3
+	assert res.clusters[1].count == 1
+	assert res.clusters[1].normalized == 'no'
+}
+
+fn test_lexical_consensus_single_sample_and_alpha_extremes() {
+	single := evaluate_lexical_consensus(['only answer'], 0.5, 0.0) or {
+		panic('unexpected error: ${err}')
+	}
+	assert single.sample_count == 1
+	assert single.cluster_count == 1
+	assert approx_eq_consensus(single.normalized_entropy, 0.0, 1e-12)
+	assert approx_eq_consensus(single.modal_dominance, 1.0, 1e-12)
+	assert approx_eq_consensus(single.risk_score, 0.0, 1e-12)
+	assert !single.uncertain
+
+	// alpha = 0.0 uses pure modal disagreement (1 - w_max).
+	samples := ['A', 'A', 'A', 'B']
+	pure_modal := evaluate_lexical_consensus(samples, 0.0, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert approx_eq_consensus(pure_modal.risk_score, 0.25, 1e-12)
+	// Exact equality with threshold is not uncertain (strict >).
+	assert !pure_modal.uncertain
+
+	// alpha = 1.0 uses pure normalized entropy.
+	pure_entropy := evaluate_lexical_consensus(samples, 1.0, 0.4) or {
+		panic('unexpected error: ${err}')
+	}
+	expected_h := -(0.75 * math.log(0.75) + 0.25 * math.log(0.25)) / math.log(4.0)
+	assert approx_eq_consensus(pure_entropy.risk_score, expected_h, 1e-9)
+	assert pure_entropy.uncertain
+}
+
+fn test_lexical_consensus_hash_collision_guard() {
+	mut clusters := []MutableConsensusCluster{}
+	mut buckets := map[u64][]int{}
+	forced_hash := u64(0x123456789abcdef0)
+	insert_consensus_sample(mut clusters, mut buckets, 'First', 'first', forced_hash, 0)
+	insert_consensus_sample(mut clusters, mut buckets, 'Second', 'second', forced_hash, 1)
+	insert_consensus_sample(mut clusters, mut buckets, 'FIRST.', 'first', forced_hash, 2)
+
+	assert clusters.len == 2
+	assert buckets[forced_hash].len == 2
+	assert clusters[0].normalized == 'first'
+	assert clusters[0].count == 2
+	assert clusters[1].normalized == 'second'
+	assert clusters[1].count == 1
+}
+
+fn test_lexical_consensus_fail_closed_validation() {
+	mut failed := false
+	_ := evaluate_lexical_consensus([]string{}, 0.5, 0.5) or {
+		failed = true
+		LexicalConsensusResult{}
+	}
+	assert failed
+
+	invalid_alphas := [math.nan(), math.inf(1), math.inf(-1), -0.001, 1.001]
+	for a in invalid_alphas {
+		mut alpha_failed := false
+		_ := evaluate_lexical_consensus(['ok'], a, 0.5) or {
+			alpha_failed = true
+			LexicalConsensusResult{}
+		}
+		assert alpha_failed
+	}
+
+	invalid_thresholds := [math.nan(), math.inf(1), math.inf(-1), -0.001, 1.001]
+	for t in invalid_thresholds {
+		mut thresh_failed := false
+		_ := evaluate_lexical_consensus(['ok'], 0.5, t) or {
+			thresh_failed = true
+			LexicalConsensusResult{}
+		}
+		assert thresh_failed
+	}
+}
+
+fn test_lexical_consensus_microbenchmark_1000_evals_under_50ms() {
+	samples := [
+		'  The answer is 42. ',
+		'"the   answer is 42!"',
+		'`The answer is 42`',
+		'The answer is 42?',
+		'The answer is 41.',
+		'  the answer is 41 ',
+		'The answer is 43.',
+		'The answer is 42;',
+	]
+	sw := time.new_stopwatch()
+	mut checksum := 0.0
+	for _ in 0 .. 1000 {
+		res := evaluate_lexical_consensus(samples, 0.5, 0.5) or {
+			panic('unexpected benchmark error: ${err}')
+		}
+		checksum += res.risk_score
+	}
+	elapsed_ms := f64(sw.elapsed().microseconds()) / 1000.0
+	assert checksum > 0.0
+	assert elapsed_ms < 50.0, 'expected 1000 evaluations of K=8 in <50ms, took ${elapsed_ms:.3f}ms'
+}

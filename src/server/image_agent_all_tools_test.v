@@ -7,6 +7,7 @@ import config
 import diffusion
 import encoding.base64
 import json2
+import kv
 import net
 import os
 
@@ -850,7 +851,7 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	assert ir_base.preview_layer_id == 'base'
 	assert ir_base.preview_thumb_b64.len > 0
 	assert ir_base.result_json.contains('"preview_is_downscaled_thumbnail":true')
-	assert ir_base.result_json.contains('"preview_max_dim":512')
+	assert ir_base.result_json.contains('"preview_max_dim":1400')
 
 	_ = sess.stage_layer('Bright', 'image', all_tools_make_edge_rgba(16, 16), 16, 16,
 		'base') or { panic(err) }
@@ -860,13 +861,13 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	assert ir_s1.preview_layer_id == 'S1'
 	assert ir_s1.preview_ref_thumb_b64.len > 0
 	assert ir_s1.result_json.contains('"preview_is_downscaled_thumbnail":true')
-	assert ir_s1.result_json.contains('"preview_max_dim":512')
+	assert ir_s1.result_json.contains('"preview_max_dim":1400')
 	insp_imgs, _ := build_inspect_visual_attachments(&sess, ir_s1)
 	assert insp_imgs.len == 2
 	assert insp_imgs[0].label.contains('Downscaled preview thumbnail')
-	assert insp_imgs[0].label.contains('512px')
+	assert insp_imgs[0].label.contains('1400px')
 	assert insp_imgs[1].label.contains('Downscaled preview thumbnail')
-	assert insp_imgs[1].label.contains('512px')
+	assert insp_imgs[1].label.contains('1400px')
 
 	ir_fb := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"S999"}',
 		epoch, 'req-ir-fb', mut nil_ctx)
@@ -1041,4 +1042,269 @@ fn test_agent_skills_tools_coverage() {
 		nil_ctx)
 	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
 	record_tool_cov(trace_path, 'delete_skill')
+}
+
+fn test_multimodal_context_pins_original_and_latest_working_image_and_dedups() {
+	mut sess := ImageAgentSession{
+		session_id:         'ctx-pin-both'
+		original_thumb_b64: 'ORIG_ANCHOR_B64'
+		base_thumb_b64:     'ORIG_ANCHOR_B64'
+		staged:             [
+			ImageAgentStagedLayer{
+				layer_id:  'S1'
+				kind:      'image'
+				thumb_b64: 'LATEST_WORK_S1_B64'
+				committed: false
+			},
+			ImageAgentStagedLayer{
+				layer_id:  'S2'
+				kind:      'mask'
+				thumb_b64: 'MASK_FRAME_6'
+				committed: false
+			},
+		]
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Edit background'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'ORIG_ANCHOR_B64'
+				label: 'ORIGINAL source image (before edits):'
+			},
+			ImageAgentAttachment{
+				b64:    'PINNED_USER_REF_B64'
+				label:  'User reference 1'
+				pinned: true
+			},
+		]
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'LATEST current image (S1):'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'LATEST_WORK_S1_B64'
+				label: 'LATEST current image (S1):'
+			},
+		]
+	}
+	// Intermediate inspect_result repeats ORIG_ANCHOR_B64 (must be deduplicated).
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Grounding check — compare:'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'ORIG_ANCHOR_B64'
+				label: 'Downscaled preview thumbnail of original reference:'
+			},
+		]
+	}
+	// 6 subsequent mask/preview/analyze calls would evict S1 without dual-anchor pinning.
+	for i := 1; i <= 6; i++ {
+		sess.messages << ImageAgentMessage{
+			role:    'user'
+			content: 'Visual preview mask ${i}:'
+			images:  [
+				ImageAgentAttachment{
+					b64:   'MASK_FRAME_${i}'
+					label: 'Downscaled preview thumbnail of mask ${i}:'
+				},
+			]
+		}
+	}
+	req_json := build_agent_upstream_request_json_ex('test-vlm', 'medium', &sess, false, false)
+	assert req_json.contains('ORIG_ANCHOR_B64')
+	assert req_json.count('ORIG_ANCHOR_B64') == 1
+	assert req_json.contains('LATEST_WORK_S1_B64')
+	assert req_json.contains('PINNED_USER_REF_B64')
+	assert req_json.contains('MASK_FRAME_6')
+	assert !req_json.contains('MASK_FRAME_1')
+	assert !req_json.contains('MASK_FRAME_2')
+	// Total images = 1 pinned ref + image_agent_max_kept_vision_frames (orig + latest + 4 masks).
+	assert req_json.count('"type":"image_url"') == image_agent_max_kept_vision_frames + 1
+}
+
+fn test_followup_turn_attaches_both_original_and_latest_canvas() {
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	port := (ln.addr() or { panic(err) }).port() or { panic(err) }
+	srv := spawn fn (mut l net.TcpListener) string {
+		mut c := l.accept() or { return '' }
+		defer {
+			c.close() or {}
+		}
+		mut buf := []u8{len: 8192}
+		mut raw := ''
+		mut body_out := ''
+		for {
+			n := c.read(mut buf) or { break }
+			if n <= 0 {
+				break
+			}
+			raw += buf[..n].bytestr()
+			if hdr_end := raw.index('\r\n\r\n') {
+				hdr := raw[..hdr_end]
+				mut cl := 0
+				for line in hdr.split('\r\n') {
+					if line.to_lower().starts_with('content-length:') {
+						cl = line.all_after(':').trim_space().int()
+					}
+				}
+				if raw.len - (hdr_end + 4) >= cl {
+					body_out = raw[hdr_end + 4..hdr_end + 4 + cl]
+					break
+				}
+			}
+		}
+		sse := 'data: {"choices":[{"delta":{"content":"Checked both images."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+		resp := 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len}\r\nConnection: close\r\n\r\n${sse}'
+		c.write_string(resp) or {}
+		return body_out
+	}(mut ln)
+	defer {
+		ln.close() or {}
+	}
+	configure_prompt_assist_with_policy('http://127.0.0.1:${port}/v1/chat/completions', 'mock-vlm',
+		'', '127.0.0.0/8') or { panic(err) }
+
+	orig_rgba := all_tools_make_split_rgba(16, 16)
+	edit_rgba := all_tools_make_edge_rgba(16, 16)
+	orig_png := diffusion.encode_png(orig_rgba, 16, 16, 4) or { panic(err) }
+	edit_png := diffusion.encode_png(edit_rgba, 16, 16, 4) or { panic(err) }
+	orig_b64 := base64.encode(orig_png)
+	edit_b64 := base64.encode(edit_png)
+	assert orig_b64 != edit_b64
+
+	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-model' })
+	mut pt := kv.new_page_table(32, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{})
+	req_json := '{"session_id":"ctx_followup_1","user_reply":"Adjust contrast vs original","original_image_b64":"${orig_b64}","image_b64":"${edit_b64}","max_turns":1}'
+	req_map := decode_json_object(req_json) or { panic(err) }
+
+	mut pair_ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	pair_port := (pair_ln.addr() or { panic(err) }).port() or { panic(err) }
+	mut client_conn := net.dial_tcp('127.0.0.1:${pair_port}') or { panic(err) }
+	mut server_conn := pair_ln.accept() or { panic(err) }
+	defer {
+		pair_ln.close() or {}
+		client_conn.close() or {}
+	}
+	h.stream_image_agent_edit_map(req_map, 'req-followup-both', mut server_conn)
+	server_conn.close() or {}
+	body := srv.wait()
+	assert body.len > 0
+	assert body.contains('ORIGINAL source image (before edits)')
+	assert body.contains('LATEST current canvas (after edits')
+	assert body.contains(orig_b64)
+	assert body.contains(edit_b64)
+}
+
+fn test_inspect_result_defaults_to_latest_image_layer_and_original_ref() {
+	mut sess := all_tools_make_session_from_rgba('ctx-inspect-img', all_tools_make_split_rgba(16,
+		16), 16, 16)
+	sess.original_thumb_b64 = 'TRUE_ORIGINAL_ANCHOR_B64'
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// Stage S1(image) followed by S2(mask) and S3(preview).
+	_ = sess.stage_layer('EditImg', 'image', all_tools_make_edge_rgba(16, 16), 16, 16, 'base') or {
+		panic(err)
+	}
+	_ = sess.stage_layer('SelMask', 'mask', all_tools_make_split_rgba(16, 16), 16, 16, 'S1') or {
+		panic(err)
+	}
+	_ = sess.stage_layer('EdgePrev', 'preview', all_tools_make_split_rgba(16, 16), 16, 16, 'S1') or {
+		panic(err)
+	}
+	out := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{}', epoch, 'req-ir-img', mut
+		nil_ctx)
+	assert out.ok
+	assert out.preview_layer_id == 'S1'
+	assert out.preview_ref_thumb_b64 == 'TRUE_ORIGINAL_ANCHOR_B64'
+
+	// When only a mask layer exists (no image layer), empty layer_id falls back to S1(mask).
+	mut mask_only := all_tools_make_session_from_rgba('ctx-inspect-mask', all_tools_make_split_rgba(16,
+		16), 16, 16)
+	_ = mask_only.stage_layer('OnlyMask', 'mask', all_tools_make_edge_rgba(16, 16), 16, 16, 'base') or {
+		panic(err)
+	}
+	out_mask := execute_agent_tool_call_with_ctx(mut mask_only, 'inspect_result', '{}', epoch,
+		'req-ir-mask', mut nil_ctx)
+	assert out_mask.ok
+	assert out_mask.preview_layer_id == 'S1'
+}
+
+fn test_trim_agent_messages_retains_both_original_and_latest_working_image() {
+	mut sess := ImageAgentSession{
+		session_id:         'ctx-trim-both'
+		original_thumb_b64: 'TRIM_ORIG_B64'
+		base_thumb_b64:     'TRIM_ORIG_B64'
+		staged:             [
+			ImageAgentStagedLayer{
+				layer_id:  'S1'
+				kind:      'image'
+				thumb_b64: 'TRIM_LATEST_WORK_B64'
+				committed: false
+			},
+		]
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Initial edit request'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'TRIM_ORIG_B64'
+				label: 'ORIGINAL source image (before edits):'
+			},
+		]
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'assistant'
+		content: 'Applied edit'
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'LATEST current image (S1):'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'TRIM_LATEST_WORK_B64'
+				label: 'LATEST current image (S1):'
+			},
+		]
+	}
+	for i := 0; i < image_agent_max_messages + 12; i++ {
+		sess.messages << ImageAgentMessage{
+			role:    if i % 2 == 0 { 'assistant' } else { 'user' }
+			content: 'turn_msg_${i}'
+		}
+	}
+	trim_agent_messages_locked(mut sess)
+	assert sess.messages.len <= image_agent_max_messages
+	req_json := build_agent_upstream_request_json_ex('test-vlm', 'medium', &sess, false, false)
+	assert req_json.contains('TRIM_ORIG_B64')
+	assert req_json.contains('TRIM_LATEST_WORK_B64')
+}
+
+fn test_edits_since_inspect_tracks_deterministic_ops_and_upscale() {
+	mut sess := all_tools_make_session_from_rgba('ctx-edits-cnt', all_tools_make_split_rgba(16, 16),
+		16, 16)
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+	assert sess.edits_since_inspect == 0
+
+	op_out := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops',
+		'{"ops":[{"op":"tone.levels","params":{"in_black":0.1,"in_white":0.85,"gamma":1.4}}]}',
+		epoch, 'req-cnt-op', mut nil_ctx)
+	assert op_out.ok
+	assert sess.edits_since_inspect == 1
+
+	up_out := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail', '{"scale":1.5}',
+		epoch, 'req-cnt-up', mut nil_ctx)
+	assert up_out.ok
+	assert sess.edits_since_inspect == 2
+
+	ir_out := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{}', epoch, 'req-cnt-ir', mut
+		nil_ctx)
+	assert ir_out.ok
+	assert sess.edits_since_inspect == 0
 }

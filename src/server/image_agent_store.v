@@ -71,6 +71,8 @@ mut:
 	created_ms            i64
 	last_access_ms        i64
 	active_model          string
+	original_image_b64    string
+	original_thumb_b64    string
 	base_image_b64        string
 	base_thumb_b64        string
 	base_width            int
@@ -87,6 +89,7 @@ mut:
 	staged_seq            int
 	staged_bytes          i64
 	turns_used            int
+	canvas_epoch          int
 	diffusion_calls       int
 	edits_since_inspect   int
 	turns_since_inspect   int
@@ -95,6 +98,11 @@ mut:
 	pending_question      string
 	pending_options       []string
 	seen_mutating_calls   map[string]bool
+	last_failed_op_sig    string
+}
+
+fn (s &ImageAgentSession) canvas_state_id() string {
+	return 'canvas_v${s.canvas_epoch}'
 }
 
 fn sanitize_agent_session_id(raw string) string {
@@ -260,7 +268,7 @@ fn parse_agent_reference_images(req_map map[string]json2.Any) ![]ImageAgentAttac
 		}
 		px := decode_bounded_image_b64(raw_b64, 'reference_image')!
 		rgba := to_rgba_u8(px)!
-		png_b64 := make_thumb_b64(rgba, px.width, px.height)
+		png_b64 := make_agent_preview_b64(rgba, px.width, px.height)
 		if png_b64.len == 0 {
 			return error('reference_images[${i}] failed PNG normalization')
 		}
@@ -521,10 +529,198 @@ fn is_setup_only_agent_tool(name string) bool {
 		'analyze_image_region', 'run_selection_mask', 'run_preprocessor_preview', 'control_studio']
 }
 
+fn original_anchor_thumb_b64(s &ImageAgentSession) string {
+	if s.original_thumb_b64.len > 0 {
+		return s.original_thumb_b64
+	}
+	return s.base_thumb_b64
+}
+
+fn latest_working_image_thumb_b64(s &ImageAgentSession) string {
+	for i := s.staged.len - 1; i >= 0; i-- {
+		st := s.staged[i]
+		if !st.committed && st.kind == 'image' && st.thumb_b64.len > 0 {
+			return st.thumb_b64
+		}
+	}
+	return s.base_thumb_b64
+}
+
+fn latest_inspectable_staged_layer(s &ImageAgentSession) ?ImageAgentStagedLayer {
+	for i := s.staged.len - 1; i >= 0; i-- {
+		st := s.staged[i]
+		if !st.committed && st.kind == 'image' {
+			return st
+		}
+	}
+	if s.staged.len > 0 {
+		return s.staged[s.staged.len - 1]
+	}
+	return none
+}
+
+fn trim_agent_messages_locked(mut s ImageAgentSession) {
+	if s.messages.len <= image_agent_max_messages {
+		return
+	}
+	orig_b64 := original_anchor_thumb_b64(s)
+	latest_b64 := latest_working_image_thumb_b64(s)
+	mut anchor_idx := -1
+	if orig_b64.len > 0 {
+		for i, m in s.messages {
+			if m.role == 'user' && m.images.len > 0 {
+				for img in m.images {
+					if img.b64 == orig_b64 {
+						anchor_idx = i
+						break
+					}
+				}
+				if anchor_idx >= 0 {
+					break
+				}
+			}
+		}
+	}
+	if anchor_idx < 0 && s.messages[0].role == 'user' {
+		anchor_idx = 0
+	}
+	if anchor_idx >= 0 {
+		budget := image_agent_max_messages - 1
+		if budget <= 0 {
+			s.messages = [s.messages[anchor_idx]]
+			return
+		}
+		mut start := s.messages.len - budget
+		if start < 0 {
+			return
+		}
+		for start < s.messages.len && s.messages[start].role != 'user' {
+			start++
+		}
+		if start >= s.messages.len {
+			start = s.messages.len - budget
+			for start < s.messages.len && s.messages[start].role == 'tool' {
+				start++
+			}
+		}
+		if anchor_idx < start {
+			mut anchor := s.messages[anchor_idx]
+			mut seen_pinned := map[string]bool{}
+			mut anchor_imgs := anchor.images.clone()
+			mut has_latest := latest_b64.len == 0 || latest_b64 == orig_b64
+			for img in anchor_imgs {
+				if img.pinned && img.b64.len > 0 {
+					seen_pinned[img.b64] = true
+				}
+				if !has_latest && img.b64 == latest_b64 {
+					has_latest = true
+				}
+			}
+			if !has_latest {
+				for i := start; i < s.messages.len; i++ {
+					for img in s.messages[i].images {
+						if img.b64 == latest_b64 {
+							has_latest = true
+							break
+						}
+					}
+					if has_latest {
+						break
+					}
+				}
+			}
+			for i := 0; i < start; i++ {
+				if i == anchor_idx || s.messages[i].role != 'user' {
+					continue
+				}
+				for img in s.messages[i].images {
+					if img.pinned && img.b64.len > 0 && !seen_pinned[img.b64] {
+						seen_pinned[img.b64] = true
+						anchor_imgs << img
+					}
+				}
+			}
+			if !has_latest {
+				mut found_att := ImageAgentAttachment{
+					b64:   latest_b64
+					label: 'LATEST current image (preserved across history trim):'
+				}
+				for i := start - 1; i >= 0; i-- {
+					mut matched := false
+					for img in s.messages[i].images {
+						if img.b64 == latest_b64 {
+							found_att = img
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
+				anchor_imgs << found_att
+			}
+			anchor = ImageAgentMessage{
+				role:    anchor.role
+				content: anchor.content
+				images:  anchor_imgs
+			}
+			mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
+			trimmed << anchor
+			trimmed << s.messages[start..]
+			s.messages = trimmed
+			return
+		}
+	}
+	mut start := s.messages.len - image_agent_max_messages
+	for start < s.messages.len && s.messages[start].role != 'user' {
+		start++
+	}
+	if start >= s.messages.len {
+		start = s.messages.len - image_agent_max_messages
+		for start < s.messages.len && s.messages[start].role == 'tool' {
+			start++
+		}
+	}
+	mut kept_slice := s.messages[start..].clone()
+	if latest_b64.len > 0 && latest_b64 != orig_b64 {
+		mut in_kept := false
+		for m in kept_slice {
+			for img in m.images {
+				if img.b64 == latest_b64 {
+					in_kept = true
+					break
+				}
+			}
+			if in_kept {
+				break
+			}
+		}
+		if !in_kept {
+			for i, m in kept_slice {
+				if m.role == 'user' {
+					mut imgs := m.images.clone()
+					imgs << ImageAgentAttachment{
+						b64:   latest_b64
+						label: 'LATEST current image (preserved across history trim):'
+					}
+					kept_slice[i] = ImageAgentMessage{
+						role:    m.role
+						content: m.content
+						images:  imgs
+					}
+					break
+				}
+			}
+		}
+	}
+	s.messages = kept_slice
+}
+
 fn is_synthetic_vision_message(content string) bool {
 	t := content.trim_space()
 	return t.starts_with('Downscaled preview thumbnail') || t.starts_with('Visual preview')
-		|| t.starts_with('Grounding check')
+		|| t.starts_with('Grounding check') || t.starts_with('LATEST current image')
 }
 
 fn strip_synthetic_vision_paragraphs(content string) string {
@@ -769,11 +965,28 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 			return if act.len > 0 { 'control_studio: ${act}' } else { 'control_studio' }
 		}
 		'inspect_result' {
+			if lids_v := args_map['layer_ids'] {
+				if lids_v is []json2.Any && lids_v.as_array().len > 0 {
+					return 'Sweeping ${lids_v.as_array().len} layer(s)'
+				}
+			}
 			lid := (if v := args_map['layer_id'] { v.str() } else { '' }).trim_space()
+			mut tags := []string{}
+			if rv := args_map['region'] {
+				if rv is []json2.Any && rv.as_array().len == 4 {
+					tags << 'zoom'
+				}
+			}
+			if dv := args_map['diff_overlay'] {
+				if dv is bool && dv {
+					tags << 'diff_overlay'
+				}
+			}
+			suffix := if tags.len > 0 { ' (${tags.join('+')})' } else { '' }
 			return if lid.len > 0 {
-				'Inspecting result ${lid}'
+				'Inspecting result ${lid}${suffix}'
 			} else {
-				'Inspecting latest staged result'
+				'Inspecting latest staged result${suffix}'
 			}
 		}
 		'ask_user' {

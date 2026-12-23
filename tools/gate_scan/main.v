@@ -69,6 +69,7 @@ fn print_usage() {
 	eprintln('  symbol-coverage <repo_root> [--report-only]')
 	eprintln('  zero-unwired <repo_root> [--report-only] [--json]')
 	eprintln('  monoliths <repo_root> [--max-loc 1500]')
+	eprintln('  arch-health <repo_root> [--json]')
 }
 
 fn main() {
@@ -131,6 +132,15 @@ fn main() {
 				}
 			}
 			exit(run_monoliths(repo_root, max_loc))
+		}
+		'arch-health' {
+			mut json_out := false
+			for a in rest {
+				if a == '--json' {
+					json_out = true
+				}
+			}
+			exit(run_arch_health(repo_root, json_out))
 		}
 		else {
 			eprintln('Unknown subcommand: ${cmd}')

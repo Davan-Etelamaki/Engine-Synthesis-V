@@ -6965,8 +6965,12 @@ function imgStudioLoadDataUrlOntoCanvas(dataUrl, opts) {
             imgStudioRenderMaskOverlay();
         }
         imgStudioUpdateCompareView();
-        if (!(opts && opts.preserveAiEditChat) && typeof imgStudioResetAiEditChat === 'function')
-            imgStudioResetAiEditChat();
+        if (!(opts && opts.preserveAiEditChat)) {
+            if (typeof imgStudioResetAiEditChat === 'function')
+                imgStudioResetAiEditChat();
+            if (typeof imgStudioAgentState === 'object' && imgStudioAgentState)
+                imgStudioAgentState.originalImageB64 = '';
+        }
         if (opts && typeof opts.onLoaded === 'function')
             opts.onLoaded(nw, nh);
     };
@@ -11719,6 +11723,7 @@ let imgStudioAgentErrSeq = 0;
 const imgStudioAgentState = {
     sessionId: '',
     originalGoal: '',
+    originalImageB64: '',
     chatHistory: [],
     turnTextBuf: new Map(),
     running: false,
@@ -12261,6 +12266,7 @@ function imgStudioAgentClearLocalUi(resetSession) {
     if (resetSession) {
         imgStudioAgentState.sessionId = '';
         imgStudioAgentState.originalGoal = '';
+        imgStudioAgentState.originalImageB64 = '';
         imgStudioAgentState.chatHistory = [];
         imgStudioAgentState.turnTextBuf.clear();
         imgStudioAgentState.attachEpoch++;
@@ -12579,6 +12585,7 @@ function imgStudioAgentAddStagedCard(ev) {
         height: Number(ev.height) || 0,
         thumb_b64: ev.thumb_b64 ? String(ev.thumb_b64) : '',
         png_b64: (ev && typeof ev.png_b64 === 'string') ? ev.png_b64 : '',
+        canvas_rev: typeof imgStudioCanvasRev === 'number' ? imgStudioCanvasRev : 0,
     };
     const isInspectOnly = meta.kind === 'mask' || meta.kind === 'preview';
     if (isInspectOnly) {
@@ -13496,6 +13503,16 @@ async function imgStudioAgentRun(opts) {
         imgStudioAgentSetStatus('Agent running — wait or click Stop before sending', false);
         return;
     }
+    const preAwaitSeq = imgStudioAgentState.runSeq;
+    imgStudioAgentState.running = true;
+    if (typeof window !== 'undefined' && window._imgStudioAgentApplyQueue) {
+        try {
+            await window._imgStudioAgentApplyQueue;
+        }
+        catch (_e) { }
+    }
+    if (imgStudioAgentState.runSeq !== preAwaitSeq)
+        return;
     if (imgStudioAgentState.pendingAskEl) {
         if (typeof imgStudioAgentState.pendingAskEl.remove === 'function')
             imgStudioAgentState.pendingAskEl.remove();
@@ -13550,12 +13567,37 @@ async function imgStudioAgentRun(opts) {
         imgStudioAgentState.originalGoal = String(instruction).trim().slice(0, 2000);
     }
     imgStudioAgentRecordHistory('user', userReply || instruction);
+    const currentCanvasB64 = typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : '';
+    if (!isFollowUp || !imgStudioAgentState.originalImageB64) {
+        imgStudioAgentState.originalImageB64 = currentCanvasB64;
+    }
+    let currentImgB64 = currentCanvasB64;
+    const autoApplyOn = typeof imgStudioAgentAutoApplyEnabled === 'function' ? imgStudioAgentAutoApplyEnabled() : true;
+    if (isFollowUp && Array.isArray(imgStudioAgentState.staged) && imgStudioAgentState.staged.length > 0) {
+        for (let si = imgStudioAgentState.staged.length - 1; si >= 0; si--) {
+            const st = imgStudioAgentState.staged[si];
+            if (!st || st.kind !== 'image' || !st.png_b64)
+                continue;
+            const stagedNewerThanCanvas = typeof st.canvas_rev !== 'number' || typeof imgStudioCanvasRev !== 'number' || st.canvas_rev >= imgStudioCanvasRev;
+            if (!autoApplyOn || stagedNewerThanCanvas) {
+                const stagedUri = typeof imgStudioAgentDataUri === 'function'
+                    ? imgStudioAgentDataUri(st.png_b64)
+                    : (st.png_b64.startsWith('data:') ? st.png_b64 : ('data:image/png;base64,' + st.png_b64));
+                if (stagedUri) {
+                    currentImgB64 = stagedUri;
+                    break;
+                }
+            }
+        }
+    }
+    const originalImgB64 = imgStudioAgentState.originalImageB64 || currentImgB64;
     const body = isFollowUp
         ? {
             session_id: imgStudioAgentState.sessionId,
             instruction: userReply ? '' : instruction,
             user_reply: userReply || instruction,
-            image_b64: typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : '',
+            image_b64: currentImgB64,
+            original_image_b64: originalImgB64,
             mask_b64: hasMask && typeof imgStudioExportMaskB64 === 'function' ? imgStudioExportMaskB64() : '',
             active_model: info && info.name ? String(info.name) : '',
             reasoning_effort: reasoningEffort,
@@ -13565,7 +13607,8 @@ async function imgStudioAgentRun(opts) {
             session_id: '',
             instruction: instruction,
             user_reply: '',
-            image_b64: typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : '',
+            image_b64: currentImgB64,
+            original_image_b64: originalImgB64,
             mask_b64: hasMask && typeof imgStudioExportMaskB64 === 'function' ? imgStudioExportMaskB64() : '',
             active_model: info && info.name ? String(info.name) : '',
             reasoning_effort: reasoningEffort,
@@ -13728,6 +13771,7 @@ async function imgStudioClearAiEdits(opts) {
         if (typeof imgStudioAgentClearToolTimers === 'function')
             imgStudioAgentClearToolTimers();
         imgStudioAgentState.staged = [];
+        imgStudioAgentState.originalImageB64 = '';
         const stagedList = document.getElementById('img_agent_staged_list');
         if (stagedList)
             stagedList.innerHTML = '';

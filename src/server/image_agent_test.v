@@ -304,9 +304,10 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	assert c2_tool_idx >= 0
 	assert preview_user_idx == c2_tool_idx + 1
 
-	// Turn 4 (index 3) must cap inline image_url frames to image_agent_max_kept_vision_frames.
+	// Turn 4 (index 3) deduplicates repeated original_thumb_b64 from inspect_result and caps frames.
 	t4_img_count := bodies[3].count('"type":"image_url"')
-	assert t4_img_count == image_agent_max_kept_vision_frames
+	assert t4_img_count == 3 && t4_img_count <= image_agent_max_kept_vision_frames
+	assert bodies[3].contains('LATEST current image (S1')
 
 	// Verify stateless commit endpoint: accept S1.
 	accept_resp := h.handle_image_agent_commit(http.Request{
@@ -1016,9 +1017,9 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert insp.preview_ref_thumb_b64 != insp.preview_thumb_b64
 	imgs, lead := build_inspect_visual_attachments(&s, insp)
 	assert imgs.len == 2
-	assert imgs[0].label == 'Downscaled preview thumbnail (<=512px) of original reference (8x8):'
+	assert imgs[0].label == 'Downscaled preview thumbnail (<=1400px) of original reference (8x8):'
 	assert imgs[0].b64 == s.base_thumb_b64
-	assert imgs[1].label == 'Downscaled preview thumbnail (<=512px) of current output (S1, full 8x8):'
+	assert imgs[1].label == 'Downscaled preview thumbnail (<=1400px) of current output (S1, full 8x8):'
 	assert imgs[1].b64 == insp.preview_thumb_b64
 	assert lead.contains('Keep the subject face intact')
 	assert !agent_grounding_required(&s)

@@ -1101,6 +1101,7 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 	}
 	disable_stuck := (m['disable_stuck_quorum'] or { json2.Any(false) }).bool()
 	reject_hollow := (m['reject_hollow'] or { json2.Any(true) }).bool()
+	threshold := (m['threshold'] or { json2.Any(0.5) }).f64()
 	raw_cands_any := m['candidates'] or {
 		return err_resp(.bad_request, 'candidates array is required', 'missing_candidates')
 	}
@@ -1113,6 +1114,7 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 	}
 
 	mut samples := []cognition.CandidateSample{cap: raw_cands.len}
+	mut candidate_texts := []string{cap: raw_cands.len}
 	mut total_unclosed_tc := 0
 	mut hollow_flags := []bool{cap: raw_cands.len}
 	for i, item in raw_cands {
@@ -1176,6 +1178,7 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 		total_unclosed_tc += u_tc
 		is_h, _ := kv.is_hollow_completion(text, reasoning, tools.len)
 		hollow_flags << is_h
+		candidate_texts << text
 		samples << cognition.CandidateSample{
 			index:          idx
 			text:           text
@@ -1187,11 +1190,16 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 		}
 	}
 
+	lex := cognition.evaluate_lexical_consensus(candidate_texts, cognition.default_consensus_alpha,
+		threshold) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_lexical_consensus_params')
+	}
 	res := cognition.select_best_candidate_quorum_or_mbr(samples, cognition.UnifiedConsensusConfig{
 		metric:               metric
 		disable_stuck_quorum: disable_stuck
 		reject_hollow:        reject_hollow
 	})
-	body := '{"ok":true,"selected_index":${res.selected_index},"selected_text":${jstr(res.selected_text)},"resolution_path":${jstr(res.resolution_path)},"quorum_reached":${res.quorum_reached},"quorum_bypassed":${res.quorum_bypassed},"agreement_count":${res.agreement_count},"rejected_hollow_count":${res.rejected_hollow_count},"mbr_utility":${res.mbr_utility:.6f},"mbr_consensus_gap":${res.mbr_consensus_gap:.6f},"canonical_fingerprint":${jstr(res.canonical_fingerprint)},"unclosed_tool_calls":${total_unclosed_tc},"checked_candidates":${hollow_flags.len}}'
+	lex_json := '{"sample_count":${lex.sample_count},"cluster_count":${lex.cluster_count},"modal_dominance":${lex.modal_dominance:.6f},"normalized_entropy":${lex.normalized_entropy:.6f},"risk_score":${lex.risk_score:.6f},"uncertain":${lex.uncertain},"winning_text":${jstr(lex.winning_text)}}'
+	body := '{"ok":true,"selected_index":${res.selected_index},"selected_text":${jstr(res.selected_text)},"resolution_path":${jstr(res.resolution_path)},"quorum_reached":${res.quorum_reached},"quorum_bypassed":${res.quorum_bypassed},"agreement_count":${res.agreement_count},"rejected_hollow_count":${res.rejected_hollow_count},"mbr_utility":${res.mbr_utility:.6f},"mbr_consensus_gap":${res.mbr_consensus_gap:.6f},"canonical_fingerprint":${jstr(res.canonical_fingerprint)},"unclosed_tool_calls":${total_unclosed_tc},"checked_candidates":${hollow_flags.len},"lexical_consensus":${lex_json}}'
 	return json_resp(.ok, body)
 }

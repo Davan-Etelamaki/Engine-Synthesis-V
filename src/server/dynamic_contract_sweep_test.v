@@ -882,7 +882,7 @@ fn test_dynamic_sweep_tool_positive_payloads_and_error_parity() {
 	assert (ir_obj['ok'] or { json2.Any(false) }).bool() == true
 	assert (ir_obj['layer_id'] or { json2.Any('') }).str() == 'base'
 	assert (ir_obj['diff_status'] or { json2.Any('') }).str() == 'base_reference'
-	assert (ir_obj['preview_max_dim'] or { json2.Any(0) }).int() == 512
+	assert (ir_obj['preview_max_dim'] or { json2.Any(0) }).int() == 1400
 	assert ir.preview_layer_id == 'base' && ir.preview_thumb_b64.len > 0
 
 	au := execute_agent_tool_call_with_ctx(mut s1, 'ask_user',

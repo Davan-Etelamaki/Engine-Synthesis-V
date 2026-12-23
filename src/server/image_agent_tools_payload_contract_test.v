@@ -528,7 +528,7 @@ fn test_control_studio_inspect_ask_payload_contracts() {
 	assert (ir_base_obj['diff_status'] or { json2.Any('') }).str() == 'base_reference'
 	assert (ir_base_obj['committed'] or { json2.Any(false) }).bool() == true
 	assert (ir_base_obj['preview_is_downscaled_thumbnail'] or { json2.Any(false) }).bool() == true
-	assert (ir_base_obj['preview_max_dim'] or { json2.Any(0) }).int() == 512
+	assert (ir_base_obj['preview_max_dim'] or { json2.Any(0) }).int() == 1400
 	assert ir_base.summary == 'Inspected base canvas (16x16)'
 
 	// Staged layer inspect: full diff + preview fields.
@@ -550,7 +550,7 @@ fn test_control_studio_inspect_ask_payload_contracts() {
 	assert (ir_s1_obj['mean_abs_diff_vs_base_norm'] or { json2.Any(0.0) }).f64() > 0.0
 	assert (ir_s1_obj['prev_diff_status'] or { json2.Any('') }).str() == 'no_previous_layer'
 	assert (ir_s1_obj['preview_is_downscaled_thumbnail'] or { json2.Any(false) }).bool() == true
-	assert (ir_s1_obj['preview_max_dim'] or { json2.Any(0) }).int() == 512
+	assert (ir_s1_obj['preview_max_dim'] or { json2.Any(0) }).int() == 1400
 	assert ir_s1.summary.contains('Inspected S1')
 	// Default (no layer_id) inspects latest staged layer.
 	ir_latest := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{}', epoch,
