@@ -99,9 +99,68 @@ $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v bin/libes_kern
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)" $(V) -d cuda -prod $(V_PROD_FLAGS) -o "$$tmp" src && mv -f "$$tmp" $@
 
 build:
-	./scripts/check_compliance.sh
-	./scripts/check_full_coverage_gate.sh
-	$(MAKE) $(OUT_BIN)
+	@bash -euo pipefail -c ' \
+		tmpd=$$(mktemp -d "$${TMPDIR:-/tmp}/es_build_gate.XXXXXX"); \
+		pids=(); \
+		cleanup() { \
+			for p in "$${pids[@]:-}"; do \
+				if [ -n "$$p" ] && kill -0 "$$p" 2>/dev/null; then \
+					kill -TERM "$$p" 2>/dev/null || true; \
+				fi; \
+			done; \
+			rm -rf "$$tmpd"; \
+		}; \
+		trap cleanup EXIT; \
+		run_job() { \
+			local idx="$$1" name="$$2"; \
+			shift 2; \
+			printf "%s\n" "$$name" >"$$tmpd/$$idx.name"; \
+			mkdir -p "$$tmpd/vcache_$$idx"; \
+			( \
+				set +e; \
+				child_pid=""; \
+				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
+				V3CACHE="$$tmpd/vcache_$$idx" timeout -k 5 120 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
+				child_pid=$$!; \
+				wait "$$child_pid"; \
+				rc=$$?; \
+				printf "%d\n" "$$rc" >"$$tmpd/$$idx.rc"; \
+				exit "$$rc" \
+			) & \
+			pids[$$idx]=$$!; \
+		}; \
+		run_job 0 "check_compliance.sh" ./scripts/check_compliance.sh; \
+		run_job 1 "check_full_coverage_gate.sh" ./scripts/check_full_coverage_gate.sh; \
+		run_job 2 "$$1" $$2 "$$1"; \
+		remaining=3; \
+		failed=0; \
+		while [ "$$remaining" -gt 0 ]; do \
+			set +e; \
+			wait -n; \
+			wrc=$$?; \
+			set -e; \
+			remaining=$$((remaining - 1)); \
+			if [ "$$wrc" -ne 0 ] && [ "$$failed" -eq 0 ]; then \
+				failed=1; \
+				for i in 0 1 2; do \
+					if [ -n "$${pids[$$i]:-}" ] && kill -0 "$${pids[$$i]}" 2>/dev/null; then \
+						kill -TERM "$${pids[$$i]}" 2>/dev/null || true; \
+					fi; \
+				done; \
+			fi; \
+		done; \
+		for i in 0 1 2; do \
+			jname=$$(cat "$$tmpd/$$i.name" 2>/dev/null || echo "job_$$i"); \
+			jrc=$$(cat "$$tmpd/$$i.rc" 2>/dev/null || echo 1); \
+			if [ -s "$$tmpd/$$i.out" ]; then cat "$$tmpd/$$i.out"; fi; \
+			if [ -s "$$tmpd/$$i.err" ]; then cat "$$tmpd/$$i.err" >&2; fi; \
+			if [ "$$jrc" -ne 0 ]; then \
+				echo "FAIL [build]: $$jname (rc=$$jrc)" >&2; \
+				failed=1; \
+			fi; \
+		done; \
+		if [ "$$failed" -ne 0 ]; then exit 1; fi \
+	' _ "$(OUT_BIN)" "$(MAKE)"
 
 bin/esctl: tools/esctl.v
 	@mkdir -p bin

@@ -552,19 +552,52 @@ measure_target() {
 
     # Pre-compile the instrumented object once so parallel test builds never race on obj_file/gcno_file.
     # Omit -fprofile-dir so the default .gcda path is obj_file's directory, redirected cleanly via GCOV_PREFIX.
-    gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
+    timeout --foreground -k 5 45 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
         "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
         -c "${target_file}" -o "${obj_file}"
     [[ -f "${gcno_file}" ]] || { echo "FATAL: missing .gcno artifact: ${gcno_file}" >&2; return 1; }
 
+    local lld_flag=""
+    if command -v ld.lld >/dev/null 2>&1; then
+        lld_flag="-fuse-ld=lld"
+    fi
+    local link_cc="gcc"
+    local gcov_link_arg="-lgcov"
+    local libgcov_a=""
+    if libgcov_a="$(gcc -print-file-name=libgcov.a 2>/dev/null)"; then
+        :
+    else
+        libgcov_a=""
+    fi
+    if [[ -n "${libgcov_a}" && -f "${libgcov_a}" ]]; then
+        if command -v clang-23 >/dev/null 2>&1; then
+            link_cc="clang-23"
+            gcov_link_arg="${libgcov_a}"
+        elif command -v clang >/dev/null 2>&1; then
+            link_cc="clang"
+            gcov_link_arg="${libgcov_a}"
+        fi
+    fi
     cat > "${cov_wrap}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 target_file="${target_file}"
 obj_file="${obj_file}"
+link_cc="${link_cc}"
+gcov_link_arg="${gcov_link_arg}"
+lld_flag="${lld_flag}"
 has_target=0
+is_compile_only=0
 args=()
 for a in "\$@"; do
+    case "\${a}" in
+        -O|-O1|-O2|-O3|-Os|-Ofast|-Og|-g|-g1|-g2|-g3|-ggdb|-ggdb1|-ggdb2|-ggdb3)
+            continue
+            ;;
+        -c)
+            is_compile_only=1
+            ;;
+    esac
     if [[ "\${a}" == "\${target_file}" || "\${a}" == *"/${target_base}.c" ]]; then
         has_target=1
         args+=("-x" "none" "\${obj_file}")
@@ -572,13 +605,20 @@ for a in "\$@"; do
         args+=("\${a}")
     fi
 done
+extra_flags=(-O0 -g0 -pipe)
+if [[ "\${link_cc}" == clang* ]]; then
+    extra_flags+=(-Wno-unknown-warning-option -Wno-unused-command-line-argument -Wno-incompatible-pointer-types)
+fi
+if [[ "\${is_compile_only}" -eq 0 && -n "\${lld_flag}" ]]; then
+    extra_flags+=("\${lld_flag}")
+fi
 if [[ "\${has_target}" -eq 1 ]]; then
     if [[ -n "\${ES_COV_LINK_FLAG:-}" ]]; then
         : > "\${ES_COV_LINK_FLAG}"
     fi
-    exec gcc "\${args[@]}" -lgcov
+    exec "\${link_cc}" "\${args[@]}" "\${extra_flags[@]}" "\${gcov_link_arg}"
 fi
-exec gcc "\${args[@]}"
+exec "\${link_cc}" "\${args[@]}" "\${extra_flags[@]}"
 EOF
     chmod +x "${cov_wrap}"
 
@@ -588,7 +628,7 @@ EOF
     local i run_dir
     for i in "${!test_files[@]}"; do
         run_dir="${target_tmp}/run_${i}"
-        mkdir -p "${run_dir}" "${run_dir}/vtmp"
+        mkdir -p "${run_dir}" "${run_dir}/vtmp" "${run_dir}/vcache"
         run_dirs+=("${run_dir}")
         (
             (
@@ -597,7 +637,8 @@ EOF
                 GCOV_PREFIX="${run_dir}" \
                 GCOV_PREFIX_STRIP=0 \
                 VTMP="${run_dir}/vtmp" \
-                v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 30 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
+                V3CACHE="${run_dir}/vcache" \
+                timeout --foreground -k 5 45 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 30 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
             )
         ) &
         pids+=("$!")
@@ -756,14 +797,14 @@ measure_v_targets() {
             return 1
         fi
         run_dir="${vtmp_root}/run_${i}"
-        mkdir -p "${run_dir}/cov" "${run_dir}/vtmp"
+        mkdir -p "${run_dir}/cov" "${run_dir}/vtmp" "${run_dir}/vcache"
         run_dirs+=("${run_dir}")
         (
             cd "${REPO_ROOT}"
-            VTMP="${run_dir}/vtmp" "${v_bin}" -coverage "${run_dir}/cov" \
-                -enable-globals -path "src:@vlib:@vmodules" -o "${run_dir}/test_bin" "${rel}"
+            VTMP="${run_dir}/vtmp" V3CACHE="${run_dir}/vcache" timeout --foreground -k 5 45 "${v_bin}" -coverage "${run_dir}/cov" \
+                -enable-globals -path "src:@vlib:@vmodules" -o "${run_dir}/test_bin" "${rel}" || exit $?
             if [[ -x "${run_dir}/test_bin" ]]; then
-                timeout 60 "${run_dir}/test_bin"
+                timeout --foreground -k 5 45 "${run_dir}/test_bin" || exit $?
             fi
         ) > "${run_dir}/vtest.log" 2>&1 &
         pids+=("$!")

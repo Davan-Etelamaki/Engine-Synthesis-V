@@ -241,6 +241,75 @@ fn test_private_runtime_dirs_and_restore_snapshot() {
 	assert restored.graph_buckets == [1, 2, 4]
 }
 
+fn test_private_cache_base_dir_and_disk_tier_default() {
+	orig_xdg_rt := os.getenv('XDG_RUNTIME_DIR')
+	orig_xdg_cache := os.getenv('XDG_CACHE_HOME')
+	orig_home := os.getenv('HOME')
+	defer {
+		if orig_xdg_rt.len > 0 {
+			os.setenv('XDG_RUNTIME_DIR', orig_xdg_rt, true)
+		} else {
+			os.unsetenv('XDG_RUNTIME_DIR')
+		}
+		if orig_xdg_cache.len > 0 {
+			os.setenv('XDG_CACHE_HOME', orig_xdg_cache, true)
+		} else {
+			os.unsetenv('XDG_CACHE_HOME')
+		}
+		if orig_home.len > 0 {
+			os.setenv('HOME', orig_home, true)
+		} else {
+			os.unsetenv('HOME')
+		}
+	}
+
+	tmp_root := create_private_temp_dir('esv_cache_test') or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	rt_dir := os.join_path(tmp_root, 'runtime')
+	home_dir := os.join_path(tmp_root, 'home')
+	cache_dir := os.join_path(tmp_root, 'custom_cache')
+	os.mkdir_all(rt_dir) or { panic(err) }
+	os.mkdir_all(home_dir) or { panic(err) }
+	os.mkdir_all(cache_dir) or { panic(err) }
+
+	os.setenv('XDG_RUNTIME_DIR', rt_dir, true)
+	os.setenv('HOME', home_dir, true)
+
+	// Valid absolute XDG_CACHE_HOME outside XDG_RUNTIME_DIR is preferred.
+	os.setenv('XDG_CACHE_HOME', cache_dir, true)
+	assert private_cache_base_dir() == os.join_path(cache_dir, 'engine-synthesis')
+
+	// Relative XDG_CACHE_HOME is rejected and falls back to $HOME/.cache/engine-synthesis.
+	os.setenv('XDG_CACHE_HOME', 'relative/cache', true)
+	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
+
+	// XDG_CACHE_HOME equal to or nested inside XDG_RUNTIME_DIR is rejected.
+	os.setenv('XDG_CACHE_HOME', rt_dir, true)
+	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
+	os.setenv('XDG_CACHE_HOME', os.join_path(rt_dir, 'subcache'), true)
+	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
+
+	// Unset XDG_CACHE_HOME falls back to $HOME/.cache/engine-synthesis.
+	os.unsetenv('XDG_CACHE_HOME')
+	assert private_cache_base_dir() == os.join_path(home_dir, '.cache', 'engine-synthesis')
+
+	// RuntimeConfig{}.disk_tier_path must never default inside XDG_RUNTIME_DIR.
+	cfg_with_rt := RuntimeConfig{}
+	assert !cfg_with_rt.disk_tier_path.starts_with(rt_dir)
+	assert cfg_with_rt.disk_tier_path == os.join_path(home_dir, '.cache', 'engine-synthesis',
+		'es_disk_tier')
+
+	// Unset HOME falls back to os.temp_dir()/engine-synthesis-cache-<euid>.
+	os.unsetenv('HOME')
+	expected_tmp := os.join_path(os.temp_dir(), 'engine-synthesis-cache-${C.geteuid()}')
+	assert private_cache_base_dir() == expected_tmp
+	cfg_no_home := RuntimeConfig{}
+	assert !cfg_no_home.disk_tier_path.starts_with(rt_dir)
+	assert cfg_no_home.disk_tier_path == os.join_path(expected_tmp, 'es_disk_tier')
+}
+
 fn test_update_knobs_deterministic_sorted_order() {
 	mut store := new_config_store(RuntimeConfig{
 		max_seq_len:       4096
@@ -354,4 +423,16 @@ fn test_validate_config_graph_buckets_bounds() {
 		assert rejected, 'graph_buckets=[${bad_bucket}] must be rejected'
 		assert msg.contains('graph_buckets'), 'unexpected error: ${msg}'
 	}
+}
+
+fn test_is_path_within_root_base_boundary() {
+	// When base is '/', norm_base.len == 0; test each side of
+	// `norm_path.starts_with('/') || norm_path.len == 0` independently.
+	assert is_path_within('/var/cache', '/') == true
+	assert is_path_within('/', '/') == true
+	assert is_path_within('relative/path', '/') == false
+	// Non-root base: exact match, nested path, prefix-collision sibling, and unrelated path.
+	assert is_path_within('/run/user', '/run/user') == true
+	assert is_path_within('/run/user/sub', '/run/user') == true
+	assert is_path_within('/run/user2', '/run/user') == false
 }

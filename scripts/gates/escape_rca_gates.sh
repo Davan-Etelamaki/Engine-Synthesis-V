@@ -1041,11 +1041,30 @@ check_cross_surface_enum_parity() {
     echo "PASS [cross_surface_enum_parity]"
 }
 
+_es_join_sh_continuations() {
+    local line="" buf=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" == *'\' ]]; then
+            buf+="${line%\\} "
+        else
+            printf '%s%s\n' "${buf}" "${line}"
+            buf=""
+        fi
+    done
+    if [[ -n "${buf}" ]]; then
+        printf '%s\n' "${buf}"
+    fi
+}
+
 # Check D: local_cuda_test_enforced
 check_local_cuda_test_enforced() {
-    local fv="$1/scripts/fast_verify.sh" failed=0 fv_clean=""
+    local fv="$1/scripts/fast_verify.sh" fv_helpers="$1/scripts/lib/fast_verify_helpers.sh" failed=0 fv_clean=""
     [[ -f "${fv}" ]] || { echo "FAIL [local_cuda_test_enforced] missing ${fv}" >&2; return 1; }
     fv_clean="$(strip_sh_comments "${fv}")"
+    if [[ -f "${fv_helpers}" ]]; then
+        fv_clean+=$'\n'"$(strip_sh_comments "${fv_helpers}")"
+    fi
+    fv_clean="$(_es_join_sh_continuations <<< "${fv_clean}")"
     _es_contains_ere "${fv_clean}" 'LD_PRELOAD=.*-d[[:space:]]+cuda|-d[[:space:]]+cuda.*LD_PRELOAD=' \
         || { echo "FAIL [local_cuda_test_enforced] fast_verify.sh missing active line with LD_PRELOAD and '-d cuda'" >&2; failed=1; }
     _es_contains_fixed "${fv_clean}" 'refusing silent CPU fallback' \

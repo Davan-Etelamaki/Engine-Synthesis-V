@@ -482,7 +482,7 @@ _es_expand_make_var() {
     local tmp line last="" had=0 re
     tmp="$(mktemp)" || return 1
     local rc=0
-    timeout 15 make -r -R -p -n -C "${root}" </dev/null >"${tmp}" 2>/dev/null || rc=$?
+    timeout --foreground 15 make -r -R -p -q -C "${root}" .es_print_db_only_nonexistent </dev/null >"${tmp}" 2>/dev/null || rc=$?
     : "${rc}"
     re="^${var}[${_ES_WS}]*:?=[${_ES_WS}]*"
     while IFS= read -r line || [[ -n "${line}" ]]; do

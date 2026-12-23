@@ -1130,7 +1130,7 @@ fn test_health_and_metrics_expose_live_eager_fallback_state() {
 }
 
 fn test_request_client_key_trusted_all_trusted_xff_uses_rightmost_hop() {
-	trusted := substrate.parse_cidr_list(['10.0.0.0/8'])
+	trusted := substrate.parse_cidr_list('10.0.0.0/8') or { panic(err) }
 	mut req := cov_get('/health')
 	req.header.add_custom('X-Forwarded-For', '10.0.0.1, 10.0.0.2') or { panic(err) }
 	// When all XFF hops are within trusted proxies, must select the rightmost non-empty hop (10.0.0.2), not peer_ip.

@@ -182,3 +182,94 @@ fn test_trigger_grammar_fsm_spec_straddle_and_tree_verify_lift() {
 		0, tfsm.is_engaged(), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), true, false, 128,
 		10, 5)
 }
+
+fn make_bracket_think_test_tokenizer() tokenizer.BpeTokenizer {
+	mut id2t := map[u32]string{}
+	mut t2id := map[string]u32{}
+	toks := ['a', 'b', '[THINK]', '[/THINK]', '<tool_call>', '</tool_call>']
+	mut added := map[string]u32{}
+	mut added_first := map[u8][]string{}
+	mut added_specs := []tokenizer.AddedTokenSpec{}
+	for i, s in toks {
+		id := u32(i + 1)
+		id2t[id] = s
+		t2id[s] = id
+		if s.starts_with('[') || s.starts_with('<') {
+			added[s] = id
+			added_first[s[0]] << s
+			added_specs << tokenizer.AddedTokenSpec{
+				content: s
+				id:      id
+			}
+		}
+	}
+	return tokenizer.BpeTokenizer{
+		vocab:          t2id
+		id_to_token:    id2t
+		added_tokens:   added
+		added_by_first: added_first
+		added_specs:    added_specs
+		added_ac:       tokenizer.new_added_token_automaton(added)
+	}
+}
+
+fn make_multi_tok_think_test_tokenizer() tokenizer.BpeTokenizer {
+	mut id2t := map[u32]string{}
+	mut t2id := map[string]u32{}
+	toks := ['[', 'T', 'H', 'I', 'N', 'K', ']', '/', '<', 't', 'h', 'i', 'n', 'k', '>', 'a', 'b']
+	for i, s in toks {
+		id := u32(i + 1)
+		id2t[id] = s
+		t2id[s] = id
+	}
+	return tokenizer.BpeTokenizer{
+		vocab:       t2id
+		id_to_token: id2t
+	}
+}
+
+fn test_init_guard_tokens_bracket_think_and_abort_text_index_zero() {
+	// 1. Bracket [THINK]/[/THINK] fallback when <think>/</think> are not single tokens (http.v:61).
+	btok := make_bracket_think_test_tokenizer()
+	btok_opt := ?tokenizer.BpeTokenizer(btok)
+	mut st_br := JobForwardState{}
+	resolve_guard_special_tokens(mut st_br, btok_opt)
+	assert st_br.has_tok_open_think
+	assert st_br.tok_open_think == u32(3)
+	assert st_br.has_tok_close_think
+	assert st_br.tok_close_think == u32(4)
+
+	// 2. When abort_text starts with "[THINK]" at byte offset 0 (br_pos == 0, xml_pos == -1),
+	// loop-abort must NOT fall back to loop_guard.text_tail containing "<think>" (http.v:250).
+	mtok := make_multi_tok_think_test_tokenizer()
+	mtok_opt := ?tokenizer.BpeTokenizer(mtok)
+	assert mtok.encode_readonly('[/THINK]').len > 1
+	assert mtok.encode_readonly('</think>').len > 1
+	mut st := JobForwardState{
+		guard_toks_resolved: true
+		in_think:            true
+	}
+	// Pre-seed loop_guard with repeating 'a' (id 16) until saturated, then place "[THINK]"
+	// at offset 0 of loop_pending_toks with loop_guard.text_tail holding "<think>stale".
+	a_id := u32(16)
+	for _ in 0 .. 120 {
+		if st.loop_guard.push_and_check(a_id) {
+			break
+		}
+	}
+	st.loop_guard.text_tail = '<think>stale'
+	st.loop_pending_toks = [u32(1), 2, 3, 4, 5, 6, 7] // "[THINK]" at offset 0 of abort_text
+	st.loop_text_toks = 7
+	mut extra := []u32{}
+	mut aborted := false
+	for _ in 0 .. 4 {
+		if observe_step_guards(mut st, [a_id, a_id, a_id, a_id], 4, a_id, f32(0.0), false, mtok_opt,
+			mut extra) {
+			aborted = true
+			break
+		}
+	}
+	assert aborted
+	assert !st.in_think
+	assert mtok.decode(extra) == '[/THINK]'
+}

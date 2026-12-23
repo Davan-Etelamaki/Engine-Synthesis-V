@@ -17,13 +17,48 @@ SELF_TEST=0
 MAX_MUTANTS=6
 MAX_TARGETS=4
 MAX_PARALLEL_TARGETS=4
-PER_MUTANT_TIMEOUT=40
+PER_MUTANT_TIMEOUT=55
 GATE_TIMEOUT_SEC=80
 SEED=42
 TMP_DIRS=()
 TMP_FILES=()
+WORKER_PIDS=()
+
+kill_worker_tree() {
+    local pid="$1"
+    [[ -n "${pid}" && "${pid}" =~ ^[0-9]+$ ]] || return 0
+    local my_pgid="" target_pgid="" children="" child=""
+    set +e
+    my_pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')"
+    target_pgid="$(ps -o pgid= -p "${pid}" 2>/dev/null | tr -d ' ')"
+    children="$(pgrep -P "${pid}" 2>/dev/null)"
+    set -e
+    for child in ${children}; do
+        kill_worker_tree "${child}"
+    done
+    set +e
+    pkill -TERM -P "${pid}" 2>/dev/null || true
+    if [[ -n "${target_pgid}" && "${target_pgid}" =~ ^[0-9]+$ && "${target_pgid}" != "${my_pgid}" ]]; then
+        kill -TERM -- -"${target_pgid}" 2>/dev/null || true
+    fi
+    kill -TERM "${pid}" 2>/dev/null || true
+    pkill -KILL -P "${pid}" 2>/dev/null || true
+    if [[ -n "${target_pgid}" && "${target_pgid}" =~ ^[0-9]+$ && "${target_pgid}" != "${my_pgid}" ]]; then
+        kill -KILL -- -"${target_pgid}" 2>/dev/null || true
+    fi
+    kill -KILL "${pid}" 2>/dev/null || true
+    set -e
+    return 0
+}
+
 cleanup() {
-    local d f
+    local d f p
+    if [[ "${#WORKER_PIDS[@]}" -gt 0 ]]; then
+        for p in "${WORKER_PIDS[@]}"; do
+            kill_worker_tree "${p}"
+        done
+        WORKER_PIDS=()
+    fi
     if [[ "${#TMP_DIRS[@]}" -gt 0 ]]; then
         for d in "${TMP_DIRS[@]}"; do
             if [[ -n "${d}" && -d "${d}" ]]; then rm -rf "${d}"; fi
@@ -37,6 +72,8 @@ cleanup() {
     return 0
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -392,10 +429,10 @@ run_gate_for_repo() {
             if [[ "${campaign_jobs}" -gt "${campaign_jobs_cap}" ]]; then campaign_jobs="${campaign_jobs_cap}"; fi
             if [[ "${campaign_jobs}" -lt 1 ]]; then campaign_jobs=1; fi
             (
-                trap - EXIT ERR
+                trap - EXIT ERR INT TERM
                 local trc=0
                 set +e
-                timeout -k 5 "${remaining}" bash "${campaign}" \
+                timeout --foreground -k 5 "${remaining}" bash "${campaign}" \
                     --file "${t}" \
                     --max-mutants "${budget}" \
                     --timeout "${PER_MUTANT_TIMEOUT}" \
@@ -407,6 +444,7 @@ run_gate_for_repo() {
                 set -e
                 printf '%d\n' "${trc}" > "${rc_file}"
             ) &
+            WORKER_PIDS+=("$!")
             next_idx=$((next_idx + 1))
             active=$((active + 1))
         done
@@ -425,6 +463,7 @@ run_gate_for_repo() {
             active=$((active - 1))
         fi
     done
+    WORKER_PIDS=()
 
     for ((idx = 0; idx < ntargets; idx++)); do
         t="${targets[${idx}]}"

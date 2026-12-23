@@ -28,14 +28,22 @@ LIST_TESTS=0
 PRINT_LOCAL_CUDA_ARCH=0
 WORK_TMP=""
 GPU_PID=""
+WATCHDOG_PID=""
 
 cleanup() {
+    if [[ -n "${WATCHDOG_PID}" ]]; then
+        _fv_stop_watchdog "${WATCHDOG_PID}" "${WORK_TMP}"
+        WATCHDOG_PID=""
+    fi
     if [[ -n "${GPU_PID}" ]]; then
-        kill "${GPU_PID}" >/dev/null 2>&1 || true
-        wait "${GPU_PID}" >/dev/null 2>&1 || true
+        _fv_kill_tree "${GPU_PID}"
+        set +e
+        wait "${GPU_PID}" >/dev/null 2>&1
+        set -e
         GPU_PID=""
     fi
     if [[ -n "${WORK_TMP}" && -d "${WORK_TMP}" ]]; then
+        _fv_kill_lane_pids "${WORK_TMP}"
         rm -rf "${WORK_TMP}"
         WORK_TMP=""
     fi
@@ -51,7 +59,7 @@ Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--cuda-proofs] [--b
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --cuda-proofs  Verify tests/cuda/**/test_*.cu manifest parity (zero orphans) and compile/run CUDA proof binaries
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
-  --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120; --required defaults to 900 to cover the full CPU+GPU suite + proofs)
+  --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120; hard watchdog kills children on timeout)
   --repo <path>  Repository root to verify (default: parent of scripts/)
   --self-test    Run positive + sabotage proofs in isolated temp fixtures
   --self-test-fixture  Internal: fixture repo used by --self-test (allows missing required_tests[] / unexecuted CUDA proofs only)
@@ -202,12 +210,6 @@ run_verify() {
     [[ -d "${root}" ]] || { echo "FATAL: repo root not found: ${root}" >&2; return 2; }
     if [[ "${mode}" == "required" ]]; then
         include_cuda=1
-        if [[ "${MAX_SEC_SET}" -eq 0 && "${max_sec}" -eq 120 ]]; then
-            # Full required verification runs every src/**/*_test.v (CPU+GPU),
-            # tracked CUDA proofs, coverage, spills and mutation gates in parallel.
-            # Keep the wall-clock guard but size the default to the full suite.
-            max_sec=900
-        fi
         if [[ "${do_cuda_proofs}" -eq 0 && "${selftest_fixture}" -eq 0 ]]; then
             local auto_cuda_arch=""
             auto_cuda_arch="$(resolve_local_cuda_arch)"
@@ -221,14 +223,23 @@ run_verify() {
     if [[ "${jobs}" -lt 1 ]]; then jobs=1; fi
     pb_init "fast_verify" "${max_sec}"
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/fast_verify.XXXXXX")"
+    : > "${WORK_TMP}/lane_pids"
+    if [[ "${max_sec}" -gt 0 ]]; then
+        WATCHDOG_PID="$(_fv_start_watchdog "$$" "${max_sec}" "${WORK_TMP}")"
+        trap 'if [[ -n "${WORK_TMP}" && -f "${WORK_TMP}/watchdog_timed_out" ]]; then _fv_kill_lane_pids "${WORK_TMP}"; echo "VERDICT: RED (budget_exceeded watchdog_timeout)" >&2; exit 1; fi; exit 143' TERM
+    fi
     if [[ "${mode}" == "required" ]]; then
-        # Fail closed from the first step: never leave a stale GREEN required-mode
-        # receipt behind if an early stage (build/compliance/tests) fails.
-        rm -f "${root}/.reviews/latest_verify_receipt.json"
+        # Fail closed from the first step: never leave stale GREEN required-mode
+        # receipts or stage artifacts behind if an early stage fails.
+        rm -f "${root}/.reviews/latest_cpu_line_coverage_report.txt" \
+            "${root}/.reviews/latest_v_cuda_symbol_coverage_report.txt" \
+            "${root}/.reviews/latest_full_coverage_gate_report.txt" \
+            "${root}/.reviews/latest_kernel_spills_report.txt" \
+            "${root}/.reviews/latest_verify_receipt.json"
     fi
     local t_total_start t_total_end total_ms build_ms=0 comp_ms=0 tests_ms=0 cpu_tests_ms=0 gpu_tests_ms=0 cuda_proofs_ms=0
     local build_rc=0 comp_rc=0 tests_rc=0 cuda_proofs_rc=0
-    local gpu_test_count=0
+    local test_count=0 gpu_test_count=0
     local cpu_line_coverage_ok=0 cpu_cov_report_sha=""
     local v_line_coverage_state="UNMEASURED" v_line_coverage_pct=""
     local local_cuda_lib_state="not_applicable" local_cuda_lib_path="" local_cuda_lib_sha="" local_cuda_kernels_dig=""
@@ -236,7 +247,11 @@ run_verify() {
     local full_coverage_gate_ok=0 full_cov_report_sha=""
     local full_coverage_ok=0
     local kernel_spills_report_sha=""
+    local line_cov_rc=0 line_cov_ms=0 line_cov_ran=0
     local sym_cov_rc=0 sym_cov_ran=0 sym_cov_ms=0 full_cov_rc=0 full_cov_ran=0 full_cov_ms=0
+    local kernel_spills_rc=0 kernel_spills_ms=0 kernel_spills_ran=0 kernel_spills_ok=0
+    local mutation_gate_rc=0 mutation_gate_ms=0 mutation_gate_ran=0
+    local aborted_early=0
     t_total_start="$(now_ms)"
     if [[ "${do_build}" -eq 1 ]]; then
         local t_b0 t_b1
@@ -248,542 +263,506 @@ run_verify() {
         t_b1="$(now_ms)"
         build_ms=$((t_b1 - t_b0))
         pb_record_stage_ms "build" "${build_ms}" "$([[ "${build_rc}" -eq 0 ]] && echo ok || echo fail)"
+        if [[ "${build_rc}" -ne 0 ]]; then
+            aborted_early=1
+        fi
     else
         pb_mark_skipped "build"
     fi
     local comp_out="${WORK_TMP}/compliance.out"
     local comp_script="${root}/scripts/check_compliance.sh"
-    # Run compliance synchronously before the -P<jobs> CPU+GPU test flood so
-    # nested mutation_gate and v_line_coverage are not CPU-starved.
-    if [[ -f "${comp_script}" ]]; then
-        local tc0 tc1
-        tc0="$(now_ms)"
-        set +e
-        (cd "${root}" && bash "${comp_script}" --strict) >"${comp_out}" 2>&1
-        comp_rc=$?
-        set -e
-        tc1="$(now_ms)"
-        comp_ms=$((tc1 - tc0))
-    else
-        echo "WARN: ${comp_script} absent; compliance lane marked FAIL" >"${comp_out}"
-        comp_ms=0
-        comp_rc=1
-    fi
-    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count discovered_count=0 changed_unmatched=0
-    t_tests0="$(now_ms)"
-    if [[ "${mode}" == "all" || "${mode}" == "required" ]]; then
-        collect_all_tests "${root}" "${include_cuda}" >"${test_list_file}"
-        if [[ "${mode}" == "required" ]]; then
-            discovered_count="$(_fv_count_lines_text "$(collect_all_tests "${root}" 1)")"
+    if [[ "${aborted_early}" -eq 0 ]]; then
+        # Run compliance synchronously before the parallel test+coverage+spills
+        # fan-out so nested mutation_gate is not CPU-starved; fail fast on RED.
+        if [[ -f "${comp_script}" ]]; then
+            local tc0 tc1
+            tc0="$(now_ms)"
+            set +e
+            (cd "${root}" && bash "${comp_script}" --strict) >"${comp_out}" 2>&1
+            comp_rc=$?
+            set -e
+            tc1="$(now_ms)"
+            comp_ms=$((tc1 - tc0))
+        else
+            echo "WARN: ${comp_script} absent; compliance lane marked FAIL" >"${comp_out}"
+            comp_ms=0
+            comp_rc=1
         fi
-    else
-        local cc_rc=0
-        set +e
-        collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"
-        cc_rc=$?
-        set -e
-        if [[ "${cc_rc}" -eq 3 ]]; then
-            changed_unmatched=1
-            echo "FAIL [tests] changed production module(s) lack a discoverable mapped test suite (mode=${mode}); refusing to fall back to required_tests[]" >&2
-            tests_rc=1
-        elif [[ "${cc_rc}" -eq 4 ]]; then
-            echo "FAIL [tests] changed GPU test file(s) skipped without --cuda (mode=${mode})" >&2
-            tests_rc=1
-            : >"${test_list_file}"
-        elif [[ "${cc_rc}" -ne 0 ]]; then
-            echo "FAIL [tests] collect_changed_tests failed in ${root} (rc=${cc_rc})" >&2
-            tests_rc=1
-            : >"${test_list_file}"
+        if [[ "${comp_rc}" -ne 0 ]]; then
+            aborted_early=1
         fi
     fi
-    local req_test
-    local -a required_tests=(
-        "src/cognition/linucb_cohort_ctrl_edge_test.v"
-        "src/cognition/stream_parser_dst_fuzz_test.v"
-        "src/diffusion/controlnet_loader_test.v"
-        "src/diffusion/controlnet_test.v"
-        "src/diffusion/diffusion_dst_sim_test.v"
-        "src/diffusion/edit_graph_test.v"
-        "src/diffusion/engine_assets_test.v"
-        "src/diffusion/engine_test.v"
-        "src/diffusion/engine_wiring_split_test.v"
-        "src/diffusion/gpu_pipeline_multi_test.v"
-        "src/diffusion/gpu_pipeline_qwen_gpu_test.v"
-        "src/diffusion/gpu_pipeline_qwen_test.v"
-        "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
-        "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
-        "src/diffusion/image_compositing_test.v"
-        "src/diffusion/image_context_crop_test.v"
-        "src/diffusion/image_ops_edge_test.v"
-        "src/diffusion/image_ops_exec_test.v"
-        "src/diffusion/lora_arch_test.v"
-        "src/diffusion/lora_test.v"
-        "src/diffusion/preproc_openpose_seg_test.v"
-        "src/diffusion/unet_upsample_align_gpu_test.v"
-        "src/diffusion/unet_upsample_align_test.v"
-        "src/kv/vmm_hier_edge_test.v"
-        "src/scheduler/admission_scheduler_adversarial_test.v"
-        "src/scheduler/admission_scheduler_policies_test.v"
-        "src/scheduler/prefix_disk_evict_race_test.v"
-        "src/scheduler/prefix_wait_sample_params_test.v"
-        "src/scheduler/resident_slot_test.v"
-        "src/scheduler/scheduler_dispatch_fault_test.v"
-        "src/scheduler/scheduler_dst_sim_test.v"
-        "src/server/all_routes_coverage_test.v"
-        "src/server/dynamic_contract_sweep_test.v"
-        "src/server/dynamic_http_routes_sweep_test.v"
-        "src/server/http_batch_forward_parity_test.v"
-        "src/server/image_agent_all_tools_test.v"
-        "src/server/image_agent_audit_fixes_test.v"
-        "src/server/image_agent_dst_sim_test.v"
-        "src/server/image_agent_skills_test.v"
-        "src/server/image_agent_test.v"
-        "src/server/image_agent_tools_payload_contract_test.v"
-        "src/server/image_agent_web_tools_test.v"
-        "src/server/image_client_ops_contract_test.v"
-        "src/server/image_edit_smart_test.v"
-        "src/server/image_ops_all_54_test.v"
-        "src/server/image_ops_54_contract_extra_test.v"
-        "src/server/image_ops_test.v"
-        "src/server/image_prompt_assist_compose_test.v"
-        "src/server/image_prompt_assist_layers_test.v"
-        "src/server/image_prompt_assist_test.v"
-        "src/server/image_prompt_assist_wire_contract_test.v"
-        "src/server/image_routes_test.v"
-        "src/server/image_routes_validation_test.v"
-        "src/server/nemochonk_prefix_sync_test.v"
-        "src/loader/fitq_core_test.v"
-        "src/loader/fitq_codec_json_test.v"
-        "src/loader/fitq_vectors_test.v"
-        "src/loader/fitq_loader_integration_test.v"
-        "src/loader/fitq_hooks_test.v"
-        "src/model/fitq_hooks_test.v"
-        "src/model/fitq_qwen4_gdn_gpu_test.v"
-        "src/model/qwen4_fitq_bf16_exact_gpu_test.v"
-        "src/substrate/request_log_fitq_test.v"
-        "src/loader/exlr8_core_format_codec_test.v"
-        "src/loader/exlr8_core_dense_test.v"
-        "src/loader/exlr8_core_xxhash_test.v"
-        "src/loader/exlr8_vectors_test.v"
-        "src/loader/exlr8_loader_test.v"
-        "src/loader/exlr8_adversarial_test.v"
-        "src/loader/exlr8_gpu_test.v"
-        "src/model/exlr8_hooks_test.v"
-        "src/model/exlr8_hooks_gpu_test.v"
-        "src/model/exlr8_weights_test.v"
-        "src/weight_reader/exlr8_e4m3_q4bin_lifecycle_test.v"
-        "src/tokenizer/bpe_load_unigram_edge_test.v"
-    )
-    for req_test in "${required_tests[@]}"; do
-        if [[ -f "${root}/${req_test}" ]]; then
-            printf '%s\n' "${req_test}" >>"${test_list_file}"
-        elif [[ "${selftest_fixture}" -ne 1 ]]; then
-            echo "FAIL [required_tests] missing required test file: ${req_test}" >&2
-            tests_rc=1
-        fi
-    done
-    _fv_order_unique_file "${test_list_file}"
-    test_count="$(_fv_count_lines_file "${test_list_file}")"
-    if [[ "${mode}" == "required" && "${test_count}" -ne "${discovered_count}" ]]; then
-        echo "FAIL [tests] required mode selected ${test_count} tests but discovered ${discovered_count} src/**/*_test.v files" >&2
-        tests_rc=1
-    fi
-    if [[ "${changed_unmatched}" -eq 1 && "${test_count}" -eq 0 ]]; then
-        echo "FAIL [tests] dirty src/*.v mapped to 0 test files and no required_tests[] available (mode=${mode})" >&2
-        tests_rc=1
-    elif [[ "${tests_rc}" -eq 0 && "${test_count}" -gt 0 ]]; then
-        local v_bin cache_base="/tmp" vcache
-        v_bin="$(resolve_v_bin)"
-        if [[ -w /dev/shm ]]; then
-            cache_base="/dev/shm"
-        elif [[ -n "${TMPDIR:-}" ]]; then
-            cache_base="${TMPDIR}"
-        fi
-        vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
-        mkdir -p "${vcache}" "${WORK_TMP}/test_logs"
-        local local_cuda_dir="" local_cuda_arch="" has_gpu_test=0 tf_item=""
-        while IFS= read -r tf_item; do
-            if is_cuda_test "${tf_item}"; then
-                has_gpu_test=1
-                break
+    local t_tests0=0 t_tests1=0 test_list_file="${WORK_TMP}/tests.list" discovered_count=0 changed_unmatched=0
+    local cpu_list_file="${WORK_TMP}/cpu_tests.list" gpu_list_file="${WORK_TMP}/gpu_tests.list"
+    local cpu_count=0 gpu_count=0 v_bin="" vcache="" local_cuda_dir=""
+    : >"${test_list_file}"
+    : >"${cpu_list_file}"
+    : >"${gpu_list_file}"
+    if [[ "${aborted_early}" -eq 0 ]]; then
+        t_tests0="$(now_ms)"
+        if [[ "${mode}" == "all" || "${mode}" == "required" ]]; then
+            collect_all_tests "${root}" "${include_cuda}" >"${test_list_file}"
+            if [[ "${mode}" == "required" ]]; then
+                discovered_count="$(_fv_count_lines_text "$(collect_all_tests "${root}" 1)")"
             fi
-        done < "${test_list_file}"
-        local_cuda_arch="$(resolve_local_cuda_arch)"
-        if ! local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"; then
+        else
+            local cc_rc=0
+            set +e
+            collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"
+            cc_rc=$?
+            set -e
+            if [[ "${cc_rc}" -eq 3 ]]; then
+                changed_unmatched=1
+                echo "FAIL [tests] changed production module(s) lack a discoverable mapped test suite (mode=${mode}); refusing to fall back to required_tests[]" >&2
+                tests_rc=1
+            elif [[ "${cc_rc}" -eq 4 ]]; then
+                echo "FAIL [tests] changed GPU test file(s) skipped without --cuda (mode=${mode})" >&2
+                tests_rc=1
+                : >"${test_list_file}"
+            elif [[ "${cc_rc}" -ne 0 ]]; then
+                echo "FAIL [tests] collect_changed_tests failed in ${root} (rc=${cc_rc})" >&2
+                tests_rc=1
+                : >"${test_list_file}"
+            fi
+        fi
+        local req_test
+        local -a required_tests=(
+            "src/cognition/linucb_cohort_ctrl_edge_test.v"
+            "src/cognition/stream_parser_dst_fuzz_test.v"
+            "src/diffusion/controlnet_loader_test.v"
+            "src/diffusion/controlnet_test.v"
+            "src/diffusion/diffusion_dst_sim_test.v"
+            "src/diffusion/edit_graph_test.v"
+            "src/diffusion/engine_assets_test.v"
+            "src/diffusion/engine_test.v"
+            "src/diffusion/engine_wiring_split_test.v"
+            "src/diffusion/gpu_pipeline_multi_test.v"
+            "src/diffusion/gpu_pipeline_qwen_gpu_test.v"
+            "src/diffusion/gpu_pipeline_qwen_test.v"
+            "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
+            "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
+            "src/diffusion/image_compositing_test.v"
+            "src/diffusion/image_context_crop_test.v"
+            "src/diffusion/image_ops_edge_test.v"
+            "src/diffusion/image_ops_exec_test.v"
+            "src/diffusion/lora_arch_test.v"
+            "src/diffusion/lora_test.v"
+            "src/diffusion/preproc_openpose_seg_test.v"
+            "src/diffusion/unet_upsample_align_gpu_test.v"
+            "src/diffusion/unet_upsample_align_test.v"
+            "src/kv/vmm_hier_edge_test.v"
+            "src/scheduler/admission_scheduler_adversarial_test.v"
+            "src/scheduler/admission_scheduler_policies_test.v"
+            "src/scheduler/prefix_disk_evict_race_test.v"
+            "src/scheduler/prefix_wait_sample_params_test.v"
+            "src/scheduler/resident_slot_test.v"
+            "src/scheduler/scheduler_dispatch_fault_test.v"
+            "src/scheduler/scheduler_dst_sim_test.v"
+            "src/server/all_routes_coverage_test.v"
+            "src/server/dynamic_contract_sweep_test.v"
+            "src/server/dynamic_http_routes_sweep_test.v"
+            "src/server/http_batch_forward_parity_test.v"
+            "src/server/image_agent_all_tools_test.v"
+            "src/server/image_agent_audit_fixes_test.v"
+            "src/server/image_agent_dst_sim_test.v"
+            "src/server/image_agent_skills_test.v"
+            "src/server/image_agent_test.v"
+            "src/server/image_agent_tools_payload_contract_test.v"
+            "src/server/image_agent_web_tools_test.v"
+            "src/server/image_client_ops_contract_test.v"
+            "src/server/image_edit_smart_test.v"
+            "src/server/image_ops_all_54_test.v"
+            "src/server/image_ops_54_contract_extra_test.v"
+            "src/server/image_ops_test.v"
+            "src/server/image_prompt_assist_compose_test.v"
+            "src/server/image_prompt_assist_layers_test.v"
+            "src/server/image_prompt_assist_test.v"
+            "src/server/image_prompt_assist_wire_contract_test.v"
+            "src/server/image_routes_test.v"
+            "src/server/image_routes_validation_test.v"
+            "src/server/nemochonk_prefix_sync_test.v"
+            "src/loader/fitq_core_test.v"
+            "src/loader/fitq_codec_json_test.v"
+            "src/loader/fitq_vectors_test.v"
+            "src/loader/fitq_loader_integration_test.v"
+            "src/loader/fitq_hooks_test.v"
+            "src/model/fitq_hooks_test.v"
+            "src/model/fitq_qwen4_gdn_gpu_test.v"
+            "src/model/qwen4_fitq_bf16_exact_gpu_test.v"
+            "src/substrate/request_log_fitq_test.v"
+            "src/loader/exlr8_core_format_codec_test.v"
+            "src/loader/exlr8_core_dense_test.v"
+            "src/loader/exlr8_core_xxhash_test.v"
+            "src/loader/exlr8_vectors_test.v"
+            "src/loader/exlr8_loader_test.v"
+            "src/loader/exlr8_adversarial_test.v"
+            "src/loader/exlr8_gpu_test.v"
+            "src/model/exlr8_hooks_test.v"
+            "src/model/exlr8_hooks_gpu_test.v"
+            "src/model/exlr8_weights_test.v"
+            "src/weight_reader/exlr8_e4m3_q4bin_lifecycle_test.v"
+            "src/tokenizer/bpe_load_unigram_edge_test.v"
+        )
+        for req_test in "${required_tests[@]}"; do
+            if [[ -f "${root}/${req_test}" ]]; then
+                printf '%s\n' "${req_test}" >>"${test_list_file}"
+            elif [[ "${selftest_fixture}" -ne 1 ]]; then
+                echo "FAIL [required_tests] missing required test file: ${req_test}" >&2
+                tests_rc=1
+            fi
+        done
+        _fv_order_unique_file "${test_list_file}"
+        test_count="$(_fv_count_lines_file "${test_list_file}")"
+        if [[ "${mode}" == "required" && "${test_count}" -ne "${discovered_count}" ]]; then
+            echo "FAIL [tests] required mode selected ${test_count} tests but discovered ${discovered_count} src/**/*_test.v files" >&2
             tests_rc=1
         fi
-        IFS='|' read -r local_cuda_lib_state local_cuda_lib_path local_cuda_lib_sha local_cuda_kernels_dig \
-            <<< "$(local_cuda_lib_build_state "${root}" "${local_cuda_dir}")"
-        if [[ "${tests_rc}" -ne 0 ]]; then
-            :
-        elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
-            echo "FAIL [tests] /dev/nvidia0 present but nvidia-smi missing and no /proc GPU arch information; refusing silent CPU fallback" >&2
+        if [[ "${changed_unmatched}" -eq 1 && "${test_count}" -eq 0 ]]; then
+            echo "FAIL [tests] dirty src/*.v mapped to 0 test files and no required_tests[] available (mode=${mode})" >&2
             tests_rc=1
-        elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "UNKNOWN_LOCAL_CUDA_ARCH" ]]; then
-            echo "FAIL [tests] local NVIDIA GPU present but architecture could not be determined; refusing silent CPU fallback" >&2
-            tests_rc=1
-        elif [[ "${has_gpu_test}" -eq 1 && -n "${local_cuda_arch}" && -z "${local_cuda_dir}" ]]; then
-            echo "FAIL [tests] local NVIDIA GPU detected (arch=${local_cuda_arch}) but missing matching build/lib/${local_cuda_arch}/libes_kernels.so; refusing silent CPU fallback" >&2
-            tests_rc=1
-        elif [[ "${has_gpu_test}" -eq 1 && -n "${local_cuda_dir}" ]]; then
-            if [[ "${local_cuda_lib_state}" == "stale" ]]; then
-                local stale_src=""
-                stale_src="$(local_cuda_lib_newer_sources "${root}" "${local_cuda_lib_path}")"
-                if [[ "${mode}" == "required" ]]; then
-                    echo "FAIL [cuda] local CUDA kernel lib ${local_cuda_lib_path} is STALE (newer source: ${stale_src}); required mode demands a fresh local kernel build (run make build / fast_verify --build)" >&2
-                    tests_rc=1
-                else
-                    echo "WARN [cuda] local CUDA kernel lib ${local_cuda_lib_path} is stale (newer source: ${stale_src}); required mode would fail closed" >&2
+        elif [[ "${tests_rc}" -eq 0 && "${test_count}" -gt 0 ]]; then
+            local cache_base="/tmp"
+            v_bin="$(resolve_v_bin)"
+            if [[ -w /dev/shm ]]; then
+                cache_base="/dev/shm"
+            elif [[ -n "${TMPDIR:-}" ]]; then
+                cache_base="${TMPDIR}"
+            fi
+            vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+            mkdir -p "${vcache}" "${WORK_TMP}/test_logs"
+            local local_cuda_arch="" has_gpu_test=0 tf_item=""
+            while IFS= read -r tf_item; do
+                if is_cuda_test "${tf_item}"; then
+                    has_gpu_test=1
+                    break
+                fi
+            done < "${test_list_file}"
+            local_cuda_arch="$(resolve_local_cuda_arch)"
+            if ! local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"; then
+                tests_rc=1
+            fi
+            IFS='|' read -r local_cuda_lib_state local_cuda_lib_path local_cuda_lib_sha local_cuda_kernels_dig \
+                <<< "$(local_cuda_lib_build_state "${root}" "${local_cuda_dir}")"
+            if [[ "${tests_rc}" -ne 0 ]]; then
+                :
+            elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
+                echo "FAIL [tests] /dev/nvidia0 present but nvidia-smi missing and no /proc GPU arch information; refusing silent CPU fallback" >&2
+                tests_rc=1
+            elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "UNKNOWN_LOCAL_CUDA_ARCH" ]]; then
+                echo "FAIL [tests] local NVIDIA GPU present but architecture could not be determined; refusing silent CPU fallback" >&2
+                tests_rc=1
+            elif [[ "${has_gpu_test}" -eq 1 && -n "${local_cuda_arch}" && -z "${local_cuda_dir}" ]]; then
+                echo "FAIL [tests] local NVIDIA GPU detected (arch=${local_cuda_arch}) but missing matching build/lib/${local_cuda_arch}/libes_kernels.so; refusing silent CPU fallback" >&2
+                tests_rc=1
+            elif [[ "${has_gpu_test}" -eq 1 && -n "${local_cuda_dir}" ]]; then
+                if [[ "${local_cuda_lib_state}" == "stale" ]]; then
+                    local stale_src=""
+                    stale_src="$(local_cuda_lib_newer_sources "${root}" "${local_cuda_lib_path}")"
+                    if [[ "${mode}" == "required" ]]; then
+                        echo "FAIL [cuda] local CUDA kernel lib ${local_cuda_lib_path} is STALE (newer source: ${stale_src}); required mode demands a fresh local kernel build (run make build / fast_verify --build)" >&2
+                        tests_rc=1
+                    else
+                        echo "WARN [cuda] local CUDA kernel lib ${local_cuda_lib_path} is stale (newer source: ${stale_src}); required mode would fail closed" >&2
+                    fi
+                fi
+                if [[ "${tests_rc}" -eq 0 ]]; then
+                    echo "[tests] local CUDA GPU enabled (arch=${local_cuda_arch}, lib=${local_cuda_dir}, build_state=${local_cuda_lib_state}) for *_gpu_test.v"
                 fi
             fi
             if [[ "${tests_rc}" -eq 0 ]]; then
-                echo "[tests] local CUDA GPU enabled (arch=${local_cuda_arch}, lib=${local_cuda_dir}, build_state=${local_cuda_lib_state}) for *_gpu_test.v"
-            fi
-        fi
-        if [[ "${tests_rc}" -eq 0 ]]; then
-            local cpu_list_file="${WORK_TMP}/cpu_tests.list" gpu_list_file="${WORK_TMP}/gpu_tests.list"
-            local cpu_count=0 gpu_count=0 cpu_rc=0 gpu_rc=0 gpu_rc_file="${WORK_TMP}/gpu_tests.rc" gpu_ms_file="${WORK_TMP}/gpu_tests.ms"
-            : >"${cpu_list_file}"
-            : >"${gpu_list_file}"
-            while IFS= read -r tf_item; do
-                if is_cuda_test "${tf_item}"; then
-                    printf '%s\n' "${tf_item}" >>"${gpu_list_file}"
-                else
-                    printf '%s\n' "${tf_item}" >>"${cpu_list_file}"
-                fi
-            done < "${test_list_file}"
-            cpu_count="$(_fv_count_lines_file "${cpu_list_file}")"
-            gpu_count="$(_fv_count_lines_file "${gpu_list_file}")"
-            gpu_test_count="${gpu_count}"
-            local gpu_bins_dir="${WORK_TMP}/gpu_bins"
-            mkdir -p "${gpu_bins_dir}"
-            echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${jobs}, gpu=${gpu_count} compile@-P${jobs}/run@-P1, cuda=${include_cuda})"
-            local cpu_worker_cmd='
-                set +e
-                root="$1"
-                v_bin="$2"
-                vcache="$3"
-                log_dir="$4"
-                tfile="$5"
-                slug="${tfile//\//__}"
-                vtmp="$(mktemp -d "${log_dir}/vt.XXXXXX")"
-                out="${log_dir}/${slug}.out"
-                (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${tfile}") >"${out}" 2>&1
-                rc=$?
-                rm -rf "${vtmp}"
-                if [[ "${rc}" -ne 0 ]]; then
-                    echo "FAIL [test] ${tfile} (rc=${rc})" >&2
-                    tail -n 30 "${out}" >&2
-                    exit 1
-                fi
-                echo "PASS [test] ${tfile}"
-            '
-            local gpu_compile_cmd='
-                set +e
-                root="$1"
-                v_bin="$2"
-                vcache="$3"
-                log_dir="$4"
-                local_cuda_dir="$5"
-                gpu_bins_dir="$6"
-                tfile="$7"
-                slug="${tfile//\//__}"
-                vtmp="$(mktemp -d "${log_dir}/vt.XXXXXX")"
-                out="${log_dir}/${slug}.out"
-                if [[ -n "${local_cuda_dir}" ]]; then
-                    local_ld_path="${local_cuda_dir}"
-                    if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then local_ld_path="${local_cuda_dir}:${LD_LIBRARY_PATH}"; fi
-                    local_lib_path="${local_cuda_dir}"
-                    if [[ -n "${LIBRARY_PATH:-}" ]]; then local_lib_path="${local_cuda_dir}:${LIBRARY_PATH}"; fi
-                    local_preload="${local_cuda_dir}/libes_kernels.so"
-                    if [[ -n "${LD_PRELOAD:-}" ]]; then local_preload="${local_cuda_dir}/libes_kernels.so:${LD_PRELOAD}"; fi
-                    (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" LIBRARY_PATH="${local_lib_path}" VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -cc gcc -cflags -O2 -enable-globals -d cuda -ldflags "-L${local_cuda_dir} -Wl,-rpath,${local_cuda_dir}" -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
-                else
-                    (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -cc gcc -cflags -O2 -enable-globals -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
-                fi
-                rc=$?
-                rm -rf "${vtmp}"
-                if [[ "${rc}" -ne 0 ]]; then
-                    echo "FAIL [test] ${tfile} (compile rc=${rc})" >&2
-                    tail -n 30 "${out}" >&2
-                    exit 1
-                fi
-            '
-            local gpu_run_cmd='
-                set +e
-                root="$1"
-                log_dir="$2"
-                local_cuda_dir="$3"
-                gpu_bins_dir="$4"
-                tfile="$5"
-                slug="${tfile//\//__}"
-                out="${log_dir}/${slug}.out"
-                bin_path="${gpu_bins_dir}/${slug}"
-                if [[ ! -x "${bin_path}" ]]; then
-                    echo "FAIL [test] ${tfile} (missing compiled binary ${bin_path})" >&2
-                    exit 1
-                fi
-                if [[ -n "${local_cuda_dir}" ]]; then
-                    local_ld_path="${local_cuda_dir}"
-                    if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then local_ld_path="${local_cuda_dir}:${LD_LIBRARY_PATH}"; fi
-                    local_preload="${local_cuda_dir}/libes_kernels.so"
-                    if [[ -n "${LD_PRELOAD:-}" ]]; then local_preload="${local_cuda_dir}/libes_kernels.so:${LD_PRELOAD}"; fi
-                    (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" timeout 30 "${bin_path}") >>"${out}" 2>&1
-                else
-                    (cd "${root}" && timeout 30 "${bin_path}") >>"${out}" 2>&1
-                fi
-                rc=$?
-                if [[ "${rc}" -ne 0 ]]; then
-                    echo "FAIL [test] ${tfile} (rc=${rc})" >&2
-                    tail -n 30 "${out}" >&2
-                    exit 1
-                fi
-                echo "PASS [test] ${tfile}"
-            '
-            if [[ "${gpu_count}" -gt 0 ]]; then
-                (
-                    set +e
-                    tg0="$(now_ms)"
-                    _fv_emit_nul_delimited "${gpu_list_file}" | xargs -0 -r -P "${jobs}" -n 1 \
-                        bash -c "${gpu_compile_cmd}" _ "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}/test_logs" "${local_cuda_dir}" "${gpu_bins_dir}"
-                    comp_gpu_rc=$?
-                    run_gpu_rc=0
-                    if [[ "${comp_gpu_rc}" -eq 0 ]]; then
-                        _fv_emit_nul_delimited "${gpu_list_file}" | xargs -0 -r -P 1 -n 1 \
-                            bash -c "${gpu_run_cmd}" _ "${root}" "${WORK_TMP}/test_logs" "${local_cuda_dir}" "${gpu_bins_dir}"
-                        run_gpu_rc=$?
-                    fi
-                    tg1="$(now_ms)"
-                    echo "$((tg1 - tg0))" >"${gpu_ms_file}"
-                    if [[ "${comp_gpu_rc}" -ne 0 || "${run_gpu_rc}" -ne 0 ]]; then
-                        echo 1 >"${gpu_rc_file}"
+                while IFS= read -r tf_item; do
+                    if is_cuda_test "${tf_item}"; then
+                        printf '%s\n' "${tf_item}" >>"${gpu_list_file}"
                     else
-                        echo 0 >"${gpu_rc_file}"
+                        printf '%s\n' "${tf_item}" >>"${cpu_list_file}"
                     fi
-                ) &
-                GPU_PID=$!
+                done < "${test_list_file}"
+                cpu_count="$(_fv_count_lines_file "${cpu_list_file}")"
+                gpu_count="$(_fv_count_lines_file "${gpu_list_file}")"
+                gpu_test_count="${gpu_count}"
+                echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${jobs}, gpu=${gpu_count} compile@-P${jobs}/run@flock-P1, cuda=${include_cuda})"
             fi
-            if [[ "${cpu_count}" -gt 0 ]]; then
-                local tcpu0 tcpu1
-                tcpu0="$(now_ms)"
-                set +e
-                _fv_emit_nul_delimited "${cpu_list_file}" | xargs -0 -r -P "${jobs}" -n 1 \
-                    bash -c "${cpu_worker_cmd}" _ "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}/test_logs"
-                cpu_rc=$?
-                set -e
-                tcpu1="$(now_ms)"
-                cpu_tests_ms=$((tcpu1 - tcpu0))
-            fi
-            if [[ -n "${GPU_PID}" ]]; then
-                wait "${GPU_PID}" || true
-                GPU_PID=""
-                gpu_rc="$(cat "${gpu_rc_file}" 2>/dev/null || echo 1)"
-                gpu_tests_ms="$(cat "${gpu_ms_file}" 2>/dev/null || echo 0)"
-            fi
-            if [[ "${cpu_rc}" -ne 0 || "${gpu_rc}" -ne 0 ]]; then
-                tests_rc=1
-            fi
+        elif [[ "${tests_rc}" -eq 0 ]]; then
+            echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
         fi
-    else
-        echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
-    fi
-    t_tests1="$(now_ms)"
-    tests_ms=$((t_tests1 - t_tests0))
-    if [[ "${do_cuda_proofs}" -eq 1 ]]; then
-        local tcp0 tcp1
-        tcp0="$(now_ms)"
-        set +e
-        run_cuda_proofs "${root}" "${jobs}"
-        cuda_proofs_rc=$?
-        set -e
-        tcp1="$(now_ms)"
-        cuda_proofs_ms=$((tcp1 - tcp0))
-        pb_record_stage_ms "cuda_proofs" "${cuda_proofs_ms}" "$([[ "${cuda_proofs_rc}" -eq 0 ]] && echo ok || echo fail)"
-    elif [[ "${mode}" == "required" ]]; then
-        if [[ "${selftest_fixture}" -eq 1 && "${do_cuda_proofs}" -eq 0 ]]; then
-            pb_mark_skipped "cuda_proofs"
-        else
-            cuda_proofs_rc=1
-            echo "FAIL [cuda_proofs] required mode requires executed CUDA proofs (no local CUDA GPU detected and --cuda-proofs not enabled)" >&2
-            pb_record_stage_ms "cuda_proofs" "0" "fail"
+        if [[ "${tests_rc}" -ne 0 ]]; then
+            aborted_early=1
+            if [[ "${mode}" == "required" && "${do_cuda_proofs}" -eq 0 && "${selftest_fixture}" -eq 0 ]]; then
+                cuda_proofs_rc=1
+                echo "FAIL [cuda_proofs] required mode requires executed CUDA proofs (no local CUDA GPU detected and --cuda-proofs not enabled)" >&2
+                pb_record_stage_ms "cuda_proofs" "0" "fail"
+            fi
+            t_tests1="$(now_ms)"
+            tests_ms=$((t_tests1 - t_tests0))
         fi
-    else
-        pb_mark_skipped "cuda_proofs"
     fi
-    local line_cov_rc=0 line_cov_ms=0 line_cov_ran=0 line_cov_script="${root}/scripts/check_line_coverage.sh"
+
+    # Parallel post-compliance fan-out: overlap CPU tests, GPU tests + CUDA proofs,
+    # line_coverage -> full_coverage_gate, symbol_coverage, kernel_spills, and mutation_gate.
+    local line_cov_script="${root}/scripts/check_line_coverage.sh"
     local line_cov_report="${WORK_TMP}/cpu_line_coverage_report.txt"
-    if [[ "${mode}" == "required" ]]; then
-        # Never leave a stale GREEN verify receipt or stale stage artifacts behind
-        # when required-mode evidence is being recomputed; any skipped/failed
-        # required stage must end RED with no attestable receipt.
-        rm -f "${root}/.reviews/latest_cpu_line_coverage_report.txt" \
-            "${root}/.reviews/latest_v_cuda_symbol_coverage_report.txt" \
-            "${root}/.reviews/latest_full_coverage_gate_report.txt" \
-            "${root}/.reviews/latest_kernel_spills_report.txt" \
-            "${root}/.reviews/latest_verify_receipt.json"
-    fi
-    if [[ -f "${line_cov_script}" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
-        local t_lc0 t_lc1
-        line_cov_ran=1
-        t_lc0="$(now_ms)"
-        set +e
-        bash "${line_cov_script}" --target all --min-pct 98.0 --min-branch-pct 70.0 --v-target derived --min-v-pct 1.0 > "${line_cov_report}" 2>&1
-        line_cov_rc=$?
-        set -e
-        cat "${line_cov_report}"
-        if [[ "${line_cov_rc}" -eq 0 ]] && _fv_file_matches_re "${line_cov_report}" '^COVERAGE_SCOPE: v_line=measured'; then
-            v_line_coverage_state="measured"
-            v_line_coverage_pct="$(_fv_report_field2 "${line_cov_report}" "V_COVERAGE_PCT:")"
-            if [[ -z "${v_line_coverage_pct}" ]]; then
-                v_line_coverage_state="FAILED"
-                line_cov_rc=1
-            fi
-        elif [[ "${line_cov_rc}" -ne 0 ]]; then
-            v_line_coverage_state="FAILED"
+    local sym_cov_script="${root}/scripts/check_symbol_coverage.sh"
+    local sym_cov_report="${WORK_TMP}/v_cuda_symbol_coverage_report.txt"
+    local full_cov_script="${root}/scripts/check_full_coverage_gate.sh"
+    local full_cov_report="${WORK_TMP}/full_coverage_gate_report.txt"
+    local kernel_spills_script="${root}/scripts/check_kernel_spills.sh"
+    local kernel_spills_report="${WORK_TMP}/kernel_spills_report.txt"
+    local mutation_gate_script="${root}/scripts/gates/mutation_gate.sh"
+    local mutation_gate_report="${WORK_TMP}/mutation_gate_report.txt"
+    local fail_fast_file="${WORK_TMP}/fail_fast"
+
+    if [[ "${aborted_early}" -eq 0 ]]; then
+        local -a active_pids=()
+        local lane_pid=""
+        if [[ "${cpu_count}" -gt 0 ]]; then
+            (
+                set +e
+                local t0 t1 rc
+                t0="$(now_ms)"
+                _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${jobs}" "${cpu_list_file}"
+                rc=$?
+                t1="$(now_ms)"
+                printf '%d\n' "$((t1 - t0))" > "${WORK_TMP}/cpu_tests.ms"
+                printf '%d\n' "${rc}" > "${WORK_TMP}/cpu_tests.rc"
+                if [[ "${rc}" -ne 0 && ! -f "${fail_fast_file}" ]]; then
+                    printf 'cpu_tests\n' > "${fail_fast_file}"
+                fi
+                exit "${rc}"
+            ) &
+            lane_pid=$!
+            active_pids+=("${lane_pid}")
+            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
         fi
-        if [[ "${line_cov_rc}" -eq 0 ]]; then
-            cpu_line_coverage_ok=1
-            if [[ "${mode}" == "required" ]]; then
-                if ! cpu_cov_report_sha="$(persist_receipt_report "${root}" "${line_cov_report}" "latest_cpu_line_coverage_report.txt")"; then
-                    cpu_line_coverage_ok=0
+        if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || "${mode}" == "required" ]]; then
+            ( _fv_run_gpu_chain_lane "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" ) &
+            lane_pid=$!
+            GPU_PID="${lane_pid}"
+            active_pids+=("${lane_pid}")
+            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+        fi
+        ( _fv_run_coverage_lane "${root}" "${WORK_TMP}" "${mode}" ) &
+        lane_pid=$!
+        active_pids+=("${lane_pid}")
+        printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+
+        if [[ "${mode}" == "required" ]]; then
+            ( _fv_run_script_stage_lane "${WORK_TMP}" "sym_cov" "v_cuda_symbol_coverage" "${sym_cov_script}" "${sym_cov_report}" ) &
+            lane_pid=$!
+            active_pids+=("${lane_pid}")
+            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+
+            ( _fv_run_script_stage_lane "${WORK_TMP}" "kernel_spills" "kernel_spills" "${kernel_spills_script}" "${kernel_spills_report}" ) &
+            lane_pid=$!
+            active_pids+=("${lane_pid}")
+            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+
+            ( _fv_run_script_stage_lane "${WORK_TMP}" "mutation_gate" "mutation_gate" "${mutation_gate_script}" "${mutation_gate_report}" --repo "${root}" ) &
+            lane_pid=$!
+            active_pids+=("${lane_pid}")
+            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+        fi
+
+        # Fail-fast supervisor: wait for lanes; on first non-zero exit or fail_fast
+        # sentinel, immediately terminate remaining sibling lanes.
+        local wait_rc=0 remaining_pids=() apid=""
+        while [[ "${#active_pids[@]}" -gt 0 ]]; do
+            set +e
+            wait -n "${active_pids[@]}"
+            wait_rc=$?
+            set -e
+            remaining_pids=()
+            for apid in "${active_pids[@]}"; do
+                if kill -0 "${apid}" >/dev/null 2>&1; then
+                    remaining_pids+=("${apid}")
+                fi
+            done
+            if [[ "${wait_rc}" -ne 0 || -f "${fail_fast_file}" ]]; then
+                for apid in "${remaining_pids[@]}"; do
+                    _fv_kill_tree "${apid}"
+                done
+                for apid in "${remaining_pids[@]}"; do
+                    set +e
+                    wait "${apid}" >/dev/null 2>&1
+                    set -e
+                done
+                break
+            fi
+            active_pids=("${remaining_pids[@]}")
+        done
+        GPU_PID=""
+        t_tests1="$(now_ms)"
+        tests_ms=$((t_tests1 - t_tests0))
+
+        # Collect per-lane results and persist receipt reports for passing stages.
+        local cpu_rc=0 gpu_rc=0
+        if [[ "${cpu_count}" -gt 0 ]]; then
+            cpu_rc="$(cat "${WORK_TMP}/cpu_tests.rc" 2>/dev/null || echo 1)"
+            cpu_tests_ms="$(cat "${WORK_TMP}/cpu_tests.ms" 2>/dev/null || echo 0)"
+        fi
+        if [[ "${gpu_count}" -gt 0 ]]; then
+            gpu_rc="$(cat "${WORK_TMP}/gpu_tests.rc" 2>/dev/null || echo 1)"
+            gpu_tests_ms="$(cat "${WORK_TMP}/gpu_tests.ms" 2>/dev/null || echo 0)"
+        fi
+        if [[ "${cpu_rc}" -ne 0 || "${gpu_rc}" -ne 0 ]]; then
+            tests_rc=1
+        fi
+        if [[ "${do_cuda_proofs}" -eq 1 ]]; then
+            cuda_proofs_rc="$(cat "${WORK_TMP}/cuda_proofs.rc" 2>/dev/null || echo 1)"
+            cuda_proofs_ms="$(cat "${WORK_TMP}/cuda_proofs.ms" 2>/dev/null || echo 0)"
+            pb_record_stage_ms "cuda_proofs" "${cuda_proofs_ms}" "$([[ "${cuda_proofs_rc}" -eq 0 ]] && echo ok || echo fail)"
+        elif [[ "${mode}" == "required" ]]; then
+            if [[ "${selftest_fixture}" -eq 1 && "${do_cuda_proofs}" -eq 0 ]]; then
+                pb_mark_skipped "cuda_proofs"
+            else
+                cuda_proofs_rc="$(cat "${WORK_TMP}/cuda_proofs.rc" 2>/dev/null || echo 1)"
+                pb_record_stage_ms "cuda_proofs" "0" "fail"
+            fi
+        else
+            pb_mark_skipped "cuda_proofs"
+        fi
+        line_cov_ran="$(cat "${WORK_TMP}/line_cov.ran" 2>/dev/null || echo 0)"
+        line_cov_ms="$(cat "${WORK_TMP}/line_cov.ms" 2>/dev/null || echo 0)"
+        if [[ -f "${WORK_TMP}/line_cov.rc" ]]; then
+            line_cov_rc="$(cat "${WORK_TMP}/line_cov.rc")"
+        fi
+        if [[ -s "${line_cov_report}" ]]; then
+            cat "${line_cov_report}"
+        fi
+        if [[ "${line_cov_ran}" -eq 1 ]]; then
+            if [[ "${line_cov_rc}" -eq 0 ]] && _fv_file_matches_re "${line_cov_report}" '^COVERAGE_SCOPE: v_line=measured'; then
+                v_line_coverage_state="measured"
+                v_line_coverage_pct="$(_fv_report_field2 "${line_cov_report}" "V_COVERAGE_PCT:")"
+                if [[ -z "${v_line_coverage_pct}" ]]; then
+                    v_line_coverage_state="FAILED"
                     line_cov_rc=1
                 fi
+            elif [[ "${line_cov_rc}" -ne 0 ]]; then
+                v_line_coverage_state="FAILED"
             fi
-        fi
-        t_lc1="$(now_ms)"
-        line_cov_ms=$((t_lc1 - t_lc0))
-        pb_record_stage_ms "line_coverage" "${line_cov_ms}" "$([[ "${line_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
-    elif [[ "${mode}" == "required" ]]; then
-        local lc_miss=""
-        [[ -f "${line_cov_script}" ]] || lc_miss+=" check_line_coverage.sh"
-        command -v gcc >/dev/null 2>&1 || lc_miss+=" gcc"
-        command -v gcov >/dev/null 2>&1 || lc_miss+=" gcov"
-        echo "FAIL [line_coverage] required stage unexecuted; missing prerequisite(s):${lc_miss}" >&2
-        line_cov_rc=1
-        pb_record_stage_ms "line_coverage" "0" "fail"
-    else
-        pb_mark_skipped "line_coverage"
-    fi
-    if [[ "${mode}" == "required" ]]; then
-        local sym_cov_script="${root}/scripts/check_symbol_coverage.sh"
-        local sym_cov_report="${WORK_TMP}/v_cuda_symbol_coverage_report.txt"
-        if [[ -f "${sym_cov_script}" ]]; then
-            local t_sc0 t_sc1
-            sym_cov_ran=1
-            t_sc0="$(now_ms)"
-            set +e
-            bash "${sym_cov_script}" > "${sym_cov_report}" 2>&1
-            sym_cov_rc=$?
-            set -e
-            t_sc1="$(now_ms)"
-            sym_cov_ms=$((t_sc1 - t_sc0))
-            if [[ "${sym_cov_rc}" -eq 0 ]]; then
-                v_cuda_symbol_coverage_ok=1
-                if ! sym_cov_report_sha="$(persist_receipt_report "${root}" "${sym_cov_report}" "latest_v_cuda_symbol_coverage_report.txt")"; then
-                    v_cuda_symbol_coverage_ok=0
-                    sym_cov_rc=1
+            if [[ "${line_cov_rc}" -eq 0 ]]; then
+                cpu_line_coverage_ok=1
+                if [[ "${mode}" == "required" ]]; then
+                    cpu_cov_report_sha="$(cat "${WORK_TMP}/cpu_cov.sha" 2>/dev/null || echo "")"
+                    if [[ ! "${cpu_cov_report_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+                        cpu_line_coverage_ok=0
+                        line_cov_rc=1
+                    fi
                 fi
-            else
-                echo "FAIL [v_cuda_symbol_coverage] check_symbol_coverage.sh exited ${sym_cov_rc}" >&2
-                tail -n 20 "${sym_cov_report}" >&2
             fi
-            pb_record_stage_ms "v_cuda_symbol_coverage" "${sym_cov_ms}" "$([[ "${sym_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+            pb_record_stage_ms "line_coverage" "${line_cov_ms}" "$([[ "${line_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+        elif [[ "${mode}" == "required" && "${line_cov_rc}" -ne 0 ]]; then
+            pb_record_stage_ms "line_coverage" "0" "fail"
         else
-            sym_cov_rc=1
-            echo "FAIL [v_cuda_symbol_coverage] required stage unexecuted; missing ${sym_cov_script}" >&2
-            pb_record_stage_ms "v_cuda_symbol_coverage" "0" "fail"
+            pb_mark_skipped "line_coverage"
         fi
-        local full_cov_script="${root}/scripts/check_full_coverage_gate.sh"
-        local full_cov_report="${WORK_TMP}/full_coverage_gate_report.txt"
-        local persisted_cpu_report="${root}/.reviews/latest_cpu_line_coverage_report.txt"
-        if [[ -f "${full_cov_script}" && "${cpu_line_coverage_ok}" -eq 1 && -s "${persisted_cpu_report}" ]]; then
-            local t_fc0 t_fc1
-            full_cov_ran=1
-            t_fc0="$(now_ms)"
-            set +e
-            bash "${full_cov_script}" --coverage-report "${persisted_cpu_report}" > "${full_cov_report}" 2>&1
-            full_cov_rc=$?
-            set -e
-            t_fc1="$(now_ms)"
-            full_cov_ms=$((t_fc1 - t_fc0))
-            if [[ "${full_cov_rc}" -eq 0 ]]; then
-                full_coverage_gate_ok=1
-                if ! full_cov_report_sha="$(persist_receipt_report "${root}" "${full_cov_report}" "latest_full_coverage_gate_report.txt")"; then
-                    full_coverage_gate_ok=0
-                    full_cov_rc=1
+        if [[ "${mode}" == "required" ]]; then
+            sym_cov_ran="$(cat "${WORK_TMP}/sym_cov.ran" 2>/dev/null || echo 0)"
+            sym_cov_ms="$(cat "${WORK_TMP}/sym_cov.ms" 2>/dev/null || echo 0)"
+            if [[ -f "${WORK_TMP}/sym_cov.rc" ]]; then
+                sym_cov_rc="$(cat "${WORK_TMP}/sym_cov.rc")"
+            elif [[ -f "${fail_fast_file}" ]]; then
+                sym_cov_rc=0
+            else
+                sym_cov_rc=1
+            fi
+            if [[ "${sym_cov_ran}" -eq 1 ]]; then
+                if [[ "${sym_cov_rc}" -eq 0 ]]; then
+                    v_cuda_symbol_coverage_ok=1
+                    if ! sym_cov_report_sha="$(persist_receipt_report "${root}" "${sym_cov_report}" "latest_v_cuda_symbol_coverage_report.txt")"; then
+                        v_cuda_symbol_coverage_ok=0
+                        sym_cov_rc=1
+                    fi
+                else
+                    echo "FAIL [v_cuda_symbol_coverage] check_symbol_coverage.sh exited ${sym_cov_rc}" >&2
+                    tail -n 20 "${sym_cov_report}" >&2
                 fi
-            else
-                echo "FAIL [full_coverage_gate] check_full_coverage_gate.sh exited ${full_cov_rc}" >&2
-                tail -n 30 "${full_cov_report}" >&2
+                pb_record_stage_ms "v_cuda_symbol_coverage" "${sym_cov_ms}" "$([[ "${sym_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+            elif [[ "${sym_cov_rc}" -ne 0 ]]; then
+                pb_record_stage_ms "v_cuda_symbol_coverage" "0" "fail"
             fi
-            pb_record_stage_ms "full_coverage_gate" "${full_cov_ms}" "$([[ "${full_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
-        else
-            full_cov_rc=1
-            echo "FAIL [full_coverage_gate] required stage unexecuted; missing prerequisites (check_full_coverage_gate.sh and executed CPU line coverage report)" >&2
-            pb_record_stage_ms "full_coverage_gate" "0" "fail"
-        fi
-    fi
-    if [[ "${cpu_line_coverage_ok}" -eq 1 && "${v_cuda_symbol_coverage_ok}" -eq 1 && "${full_coverage_gate_ok}" -eq 1 ]]; then
-        full_coverage_ok=1
-    fi
-    local kernel_spills_rc=0 kernel_spills_ms=0 kernel_spills_ran=0 kernel_spills_ok=0 kernel_spills_script="${root}/scripts/check_kernel_spills.sh"
-    local kernel_spills_report="${WORK_TMP}/kernel_spills_report.txt"
-    if [[ "${mode}" == "required" ]]; then
-        if [[ -f "${kernel_spills_script}" ]]; then
-            local t_ks0 t_ks1
-            kernel_spills_ran=1
-            t_ks0="$(now_ms)"
-            set +e
-            bash "${kernel_spills_script}" > "${kernel_spills_report}" 2>&1
-            kernel_spills_rc=$?
-            set -e
-            t_ks1="$(now_ms)"
-            kernel_spills_ms=$((t_ks1 - t_ks0))
-            cat "${kernel_spills_report}"
-            if [[ "${kernel_spills_rc}" -eq 0 ]]; then
-                kernel_spills_ok=1
-                if ! kernel_spills_report_sha="$(persist_receipt_report "${root}" "${kernel_spills_report}" "latest_kernel_spills_report.txt")"; then
-                    kernel_spills_ok=0
-                    kernel_spills_rc=1
+            full_cov_ran="$(cat "${WORK_TMP}/full_cov.ran" 2>/dev/null || echo 0)"
+            full_cov_ms="$(cat "${WORK_TMP}/full_cov.ms" 2>/dev/null || echo 0)"
+            if [[ -f "${WORK_TMP}/full_cov.rc" ]]; then
+                full_cov_rc="$(cat "${WORK_TMP}/full_cov.rc")"
+            elif [[ -f "${fail_fast_file}" ]]; then
+                full_cov_rc=0
+            else
+                full_cov_rc=1
+            fi
+            if [[ "${full_cov_ran}" -eq 1 ]]; then
+                if [[ "${full_cov_rc}" -eq 0 ]]; then
+                    full_coverage_gate_ok=1
+                    if ! full_cov_report_sha="$(persist_receipt_report "${root}" "${full_cov_report}" "latest_full_coverage_gate_report.txt")"; then
+                        full_coverage_gate_ok=0
+                        full_cov_rc=1
+                    fi
+                else
+                    echo "FAIL [full_coverage_gate] check_full_coverage_gate.sh exited ${full_cov_rc}" >&2
+                    tail -n 30 "${full_cov_report}" >&2
                 fi
+                pb_record_stage_ms "full_coverage_gate" "${full_cov_ms}" "$([[ "${full_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+            elif [[ "${full_cov_rc}" -ne 0 ]]; then
+                pb_record_stage_ms "full_coverage_gate" "0" "fail"
+            fi
+            if [[ "${cpu_line_coverage_ok}" -eq 1 && "${v_cuda_symbol_coverage_ok}" -eq 1 && "${full_coverage_gate_ok}" -eq 1 ]]; then
+                full_coverage_ok=1
+            fi
+            kernel_spills_ran="$(cat "${WORK_TMP}/kernel_spills.ran" 2>/dev/null || echo 0)"
+            kernel_spills_ms="$(cat "${WORK_TMP}/kernel_spills.ms" 2>/dev/null || echo 0)"
+            if [[ -f "${WORK_TMP}/kernel_spills.rc" ]]; then
+                kernel_spills_rc="$(cat "${WORK_TMP}/kernel_spills.rc")"
+            elif [[ -f "${fail_fast_file}" ]]; then
+                kernel_spills_rc=0
             else
-                echo "FAIL [kernel_spills] check_kernel_spills.sh exited ${kernel_spills_rc}" >&2
+                kernel_spills_rc=1
             fi
-            pb_record_stage_ms "kernel_spills" "${kernel_spills_ms}" "$([[ "${kernel_spills_rc}" -eq 0 ]] && echo ok || echo fail)"
-        else
-            kernel_spills_rc=1
-            echo "FAIL [kernel_spills] required stage unexecuted; missing ${kernel_spills_script}" >&2
-            pb_record_stage_ms "kernel_spills" "0" "fail"
-        fi
-    else
-        pb_mark_skipped "kernel_spills"
-    fi
-    local mutation_gate_rc=0 mutation_gate_ms=0 mutation_gate_ran=0 mutation_gate_script="${root}/scripts/gates/mutation_gate.sh"
-    local mutation_gate_report="${WORK_TMP}/mutation_gate_report.txt"
-    if [[ "${mode}" == "required" ]]; then
-        if [[ -f "${mutation_gate_script}" ]]; then
-            local t_mg0 t_mg1
-            mutation_gate_ran=1
-            t_mg0="$(now_ms)"
-            set +e
-            bash "${mutation_gate_script}" --repo "${root}" > "${mutation_gate_report}" 2>&1
-            mutation_gate_rc=$?
-            set -e
-            t_mg1="$(now_ms)"
-            mutation_gate_ms=$((t_mg1 - t_mg0))
-            cat "${mutation_gate_report}"
-            if [[ "${mutation_gate_rc}" -ne 0 ]]; then
-                echo "FAIL [mutation_gate] scripts/gates/mutation_gate.sh exited ${mutation_gate_rc}" >&2
+            if [[ -s "${kernel_spills_report}" ]]; then
+                cat "${kernel_spills_report}"
             fi
-            pb_record_stage_ms "mutation_gate" "${mutation_gate_ms}" "$([[ "${mutation_gate_rc}" -eq 0 ]] && echo ok || echo fail)"
+            if [[ "${kernel_spills_ran}" -eq 1 ]]; then
+                if [[ "${kernel_spills_rc}" -eq 0 ]]; then
+                    kernel_spills_ok=1
+                    if ! kernel_spills_report_sha="$(persist_receipt_report "${root}" "${kernel_spills_report}" "latest_kernel_spills_report.txt")"; then
+                        kernel_spills_ok=0
+                        kernel_spills_rc=1
+                    fi
+                else
+                    echo "FAIL [kernel_spills] check_kernel_spills.sh exited ${kernel_spills_rc}" >&2
+                fi
+                pb_record_stage_ms "kernel_spills" "${kernel_spills_ms}" "$([[ "${kernel_spills_rc}" -eq 0 ]] && echo ok || echo fail)"
+            elif [[ "${kernel_spills_rc}" -ne 0 ]]; then
+                pb_record_stage_ms "kernel_spills" "0" "fail"
+            fi
+            mutation_gate_ran="$(cat "${WORK_TMP}/mutation_gate.ran" 2>/dev/null || echo 0)"
+            mutation_gate_ms="$(cat "${WORK_TMP}/mutation_gate.ms" 2>/dev/null || echo 0)"
+            if [[ -f "${WORK_TMP}/mutation_gate.rc" ]]; then
+                mutation_gate_rc="$(cat "${WORK_TMP}/mutation_gate.rc")"
+            elif [[ -f "${fail_fast_file}" ]]; then
+                mutation_gate_rc=0
+            else
+                mutation_gate_rc=1
+            fi
+            if [[ -s "${mutation_gate_report}" ]]; then
+                cat "${mutation_gate_report}"
+            fi
+            if [[ "${mutation_gate_ran}" -eq 1 ]]; then
+                if [[ "${mutation_gate_rc}" -ne 0 ]]; then
+                    echo "FAIL [mutation_gate] scripts/gates/mutation_gate.sh exited ${mutation_gate_rc}" >&2
+                fi
+                pb_record_stage_ms "mutation_gate" "${mutation_gate_ms}" "$([[ "${mutation_gate_rc}" -eq 0 ]] && echo ok || echo fail)"
+            elif [[ "${mutation_gate_rc}" -ne 0 ]]; then
+                pb_record_stage_ms "mutation_gate" "0" "fail"
+            fi
         else
-            mutation_gate_rc=1
-            echo "FAIL [mutation_gate] required stage unexecuted; missing ${mutation_gate_script}" >&2
-            pb_record_stage_ms "mutation_gate" "0" "fail"
+            pb_mark_skipped "kernel_spills"
+            pb_mark_skipped "mutation_gate"
         fi
-    else
-        pb_mark_skipped "mutation_gate"
     fi
+    if [[ -n "${WATCHDOG_PID}" ]]; then
+        _fv_stop_watchdog "${WATCHDOG_PID}" "${WORK_TMP}"
+        WATCHDOG_PID=""
+    fi
+    trap - TERM
     if [[ "${comp_rc}" -ne 0 ]]; then
         echo "FAIL [compliance] scripts/check_compliance.sh --strict (rc=${comp_rc})" >&2
         tail -n 40 "${comp_out}" >&2

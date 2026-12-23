@@ -462,11 +462,22 @@ check_structural_efficiency() {
         failed=1
     else
         fv_c="$(strip_sh_cmt "${fv}")"
-        if ! _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+"[$][{]jobs[}]"' \
-            || ! _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+1([^0-9]|$)' \
-            || ! _peg_contains_word "${fv_c}" 'gpu_compile_cmd' \
-            || ! _peg_contains_word "${fv_c}" 'gpu_run_cmd'; then
-            echo "FAIL [process-efficiency:structural] fast_verify.sh must compile GPU tests in parallel (-P jobs) and run sequentially (-P 1)" >&2
+        if [[ -f "${repo}/scripts/lib/fast_verify_helpers.sh" ]]; then
+            fv_c+=$'\n'"$(strip_sh_cmt "${repo}/scripts/lib/fast_verify_helpers.sh")"
+        fi
+        local fv_gpu_ok=0
+        if _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+"[$][{]jobs[}]"' \
+            && _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+1([^0-9]|$)' \
+            && _peg_contains_word "${fv_c}" 'gpu_compile_cmd' \
+            && _peg_contains_word "${fv_c}" 'gpu_run_cmd'; then
+            fv_gpu_ok=1
+        elif _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+"[$][{]jobs[}]"' \
+            && _peg_contains_word "${fv_c}" 'gpu_worker' \
+            && _peg_contains_word "${fv_c}" 'flock'; then
+            fv_gpu_ok=1
+        fi
+        if [[ "${fv_gpu_ok}" -ne 1 ]]; then
+            echo "FAIL [process-efficiency:structural] fast_verify.sh must compile GPU tests in parallel (-P jobs) and run sequentially (-P 1 or flock)" >&2
             failed=1
         fi
         if ! _peg_contains_word "${fv_c}" 'write_verify_receipt' \

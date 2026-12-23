@@ -579,7 +579,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	disk_dir := if cfg.disk_tier_path.len > 0 {
 		cfg.disk_tier_path
 	} else {
-		os.join_path(os.temp_dir(), 'es_disk_tier')
+		os.join_path(config.private_cache_base_dir(), 'es_disk_tier')
 	}
 	mut disk := storage.new_disk_tier(disk_dir, cfg.disk_cache_mb)
 	disk_admit_after := if cfg.disk_cache_mb > 0 && cfg.disk_cache_mb < 4096 { 1 } else { 2 }

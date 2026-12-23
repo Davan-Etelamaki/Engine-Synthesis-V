@@ -115,7 +115,7 @@ pub mut:
 	profile_stages                   bool
 	sloweave_target_itl_ms           int    = 150
 	disk_cache_mb                    int    = 51200
-	disk_tier_path                   string = os.join_path(private_runtime_base_dir(), 'es_disk_tier')
+	disk_tier_path                   string = os.join_path(private_cache_base_dir(), 'es_disk_tier')
 	weight_keeper_sock               string
 	disk_tier_limit_gb               int = 50
 	gs_mmap_path                     string
