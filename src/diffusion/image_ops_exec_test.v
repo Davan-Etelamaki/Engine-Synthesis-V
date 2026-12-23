@@ -649,11 +649,11 @@ fn test_comp_ops_behavioral_and_mask_respect() {
 		if tc.mask_blended {
 			in_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 0, 16)
 			out_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 16, w)
-			assert in_diffs > 0, '${tc.op_name}: expected masked pixels to change'
+			assert in_diffs > 0 && in_diffs <= 16 * h, '${tc.op_name}: expected masked pixels to change (got ${in_diffs} of ${16 * h})'
 			assert out_diffs == 0, '${tc.op_name}: expected unmasked pixels (x >= 16) preserved verbatim, got ${out_diffs} diffs'
 		} else {
 			total_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 0, w)
-			assert total_diffs > 0, '${tc.op_name}: expected output pixels to change'
+			assert total_diffs > 0 && total_diffs <= w * h, '${tc.op_name}: expected output pixels to change (got ${total_diffs} of ${w * h})'
 		}
 	}
 }
@@ -762,7 +762,7 @@ fn test_tone_modes_and_mask_respect() {
 		assert res.ok && res.applied_count == 1, '${item.op}: ${res.error_reason}'
 		in_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 0, 16)
 		out_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 16, w)
-		assert in_diffs > 0, '${item.op}: expected masked pixels to change'
+		assert in_diffs > 0 && in_diffs <= 16 * h, '${item.op}: expected masked pixels to change (got ${in_diffs} of ${16 * h})'
 		assert out_diffs == 0, '${item.op}: expected unmasked pixels preserved verbatim, got ${out_diffs} diffs'
 		if item.op == 'tone.quantize' {
 			// Levels=4 produces only {0, 85, 170, 255} on masked pixels.
@@ -828,7 +828,7 @@ fn test_blur_sharpen_mask_respect() {
 		assert res.ok && res.applied_count == 1, '${label}: ${res.error_reason}'
 		in_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 0, 16)
 		out_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 16, w)
-		assert in_diffs > 0, '${label}: expected masked pixels to change'
+		assert in_diffs > 0 && in_diffs <= 16 * h, '${label}: expected masked pixels to change (got ${in_diffs} of ${16 * h})'
 		assert out_diffs == 0, '${label}: expected unmasked pixels preserved verbatim, got ${out_diffs} diffs'
 	}
 }

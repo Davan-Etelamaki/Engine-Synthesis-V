@@ -219,6 +219,30 @@ fn (mut sess WsResponsesSession) send_error(mut conn net.TcpConn, status int, co
 	return sess.write_text_frame(mut conn, ws_inject_stream_id(raw, stream_id))
 }
 
+fn (mut sess WsResponsesSession) write_text_checked(mut conn net.TcpConn, text string, stream_id string) {
+	if !sess.write_text_frame(mut conn, text) {
+		eprintln('[engine-synthesis] ws warn=write_text_failed stream_id=${stream_id}')
+	}
+}
+
+fn (mut sess WsResponsesSession) write_pong_checked(mut conn net.TcpConn, payload []u8) {
+	if !sess.write_pong(mut conn, payload) {
+		eprintln('[engine-synthesis] ws warn=write_pong_failed')
+	}
+}
+
+fn (mut sess WsResponsesSession) write_close_checked(mut conn net.TcpConn, code u16) {
+	if !sess.write_close(mut conn, code) {
+		eprintln('[engine-synthesis] ws warn=write_close_failed code=${code}')
+	}
+}
+
+fn (mut sess WsResponsesSession) send_error_checked(mut conn net.TcpConn, status int, code string, msg string, stream_id string) {
+	if !sess.send_error(mut conn, status, code, msg, stream_id) {
+		eprintln('[engine-synthesis] ws warn=send_error_failed status=${status} code=${code} stream_id=${stream_id}')
+	}
+}
+
 fn estimate_stored_response_bytes(rec StoredResponse) int {
 	mut sz := rec.id.len + rec.model.len + rec.output_json.len + rec.output_text.len +
 		rec.usage_json.len + rec.instructions.len + rec.previous_response_id.len + 256
@@ -366,9 +390,9 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 			} else {
 				400
 			}
-			_ = sess.send_error(mut conn, st, parts[1], parts[2], stream_id)
+			sess.send_error_checked(mut conn, st, parts[1], parts[2], stream_id)
 		} else {
-			_ = sess.send_error(mut conn, 400, 'invalid_input', '${err}', stream_id)
+			sess.send_error_checked(mut conn, 400, 'invalid_input', '${err}', stream_id)
 		}
 		return
 	}
@@ -378,14 +402,14 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 		match gen_any {
 			bool { generate = gen_any }
 			else {
-				_ = sess.send_error(mut conn, 400, 'invalid_input', '`generate` must be a boolean.', stream_id)
+				sess.send_error_checked(mut conn, 400, 'invalid_input', '`generate` must be a boolean.', stream_id)
 				return
 			}
 		}
 	}
 
 	resp_id := h.next_hex_id('resp') or {
-		_ = sess.send_error(mut conn, 500, 'server_error', 'ID generation failed', stream_id)
+		sess.send_error_checked(mut conn, 500, 'server_error', 'ID generation failed', stream_id)
 		return
 	}
 	created := time.now().unix()
@@ -426,9 +450,9 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 		}
 		in_prog := resp_object_json(resp_id, created, prep.model_name, 'in_progress', '', '', '', '', '', prep.previous_response_id, prep.store_flag)
 		done_obj := resp_object_json(resp_id, created, prep.model_name, 'completed', '', '', '', '', usage_json, prep.previous_response_id, prep.store_flag)
-		_ = sess.write_text_frame(mut conn, ws_inject_stream_id('{"type":"response.created","sequence_number":0,"response":${in_prog}}', stream_id))
-		_ = sess.write_text_frame(mut conn, ws_inject_stream_id('{"type":"response.in_progress","sequence_number":1,"response":${in_prog}}', stream_id))
-		_ = sess.write_text_frame(mut conn, ws_inject_stream_id('{"type":"response.completed","sequence_number":2,"response":${done_obj}}', stream_id))
+		sess.write_text_checked(mut conn, ws_inject_stream_id('{"type":"response.created","sequence_number":0,"response":${in_prog}}', stream_id), stream_id)
+		sess.write_text_checked(mut conn, ws_inject_stream_id('{"type":"response.in_progress","sequence_number":1,"response":${in_prog}}', stream_id), stream_id)
+		sess.write_text_checked(mut conn, ws_inject_stream_id('{"type":"response.completed","sequence_number":2,"response":${done_obj}}', stream_id), stream_id)
 		return
 	}
 
@@ -444,7 +468,7 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 			sess.evict_lane_state(stream_id)
 		}
 		if finish_reason == 'overloaded' {
-			_ = sess.send_error(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', stream_id)
+			sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', stream_id)
 		}
 		return
 	}
@@ -489,30 +513,30 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 	for {
 		elapsed := time.since(sess.started_at)
 		if elapsed >= ws_max_conn_duration {
-			_ = sess.send_error(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit of 60 minutes reached.', '')
-			_ = sess.write_close(mut conn, 1000)
+			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit of 60 minutes reached.', '')
+			sess.write_close_checked(mut conn, 1000)
 			break
 		}
 		rem := ws_max_conn_duration - elapsed
 		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
 		frame := ws_read_frame(mut reader) or {
 			if err.msg().starts_with('protocol_error:') {
-				_ = sess.write_close(mut conn, 1002)
+				sess.write_close_checked(mut conn, 1002)
 			}
 			break
 		}
 		if time.since(sess.started_at) >= ws_max_conn_duration {
-			_ = sess.send_error(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit of 60 minutes reached.', '')
-			_ = sess.write_close(mut conn, 1000)
+			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit of 60 minutes reached.', '')
+			sess.write_close_checked(mut conn, 1000)
 			break
 		}
 		match frame.opcode {
 			0x08 {
-				_ = sess.write_close(mut conn, 1000)
+				sess.write_close_checked(mut conn, 1000)
 				break
 			}
 			0x09 {
-				_ = sess.write_pong(mut conn, frame.payload)
+				sess.write_pong_checked(mut conn, frame.payload)
 				continue
 			}
 			0x0a {
@@ -520,7 +544,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 			}
 			0x01, 0x02 {
 				if in_frag {
-					_ = sess.write_close(mut conn, 1002)
+					sess.write_close_checked(mut conn, 1002)
 					break
 				}
 				if frame.fin {
@@ -534,12 +558,12 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 			}
 			0x00 {
 				if !in_frag {
-					_ = sess.write_close(mut conn, 1002)
+					sess.write_close_checked(mut conn, 1002)
 					break
 				}
 				if frag_buf.len + frame.payload.len > ws_max_frame_bytes {
-					_ = sess.send_error(mut conn, 400, 'invalid_input', 'Fragmented message exceeds 16 MiB limit.', '')
-					_ = sess.write_close(mut conn, 1009)
+					sess.send_error_checked(mut conn, 400, 'invalid_input', 'Fragmented message exceeds 16 MiB limit.', '')
+					sess.write_close_checked(mut conn, 1009)
 					break
 				}
 				frag_buf << frame.payload
@@ -549,7 +573,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 				in_frag = false
 			}
 			else {
-				_ = sess.write_close(mut conn, 1002)
+				sess.write_close_checked(mut conn, 1002)
 				break
 			}
 		}
@@ -563,7 +587,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 		}
 
 		req_map := decode_json_object(msg_text) or {
-			_ = sess.send_error(mut conn, 400, 'invalid_json', 'Invalid JSON message.', '')
+			sess.send_error_checked(mut conn, 400, 'invalid_json', 'Invalid JSON message.', '')
 			continue
 		}
 
@@ -572,14 +596,14 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 			match sid_any {
 				string {
 					if !ws_valid_stream_id(sid_any) {
-						_ = sess.send_error(mut conn, 400, 'invalid_stream_id', '`stream_id` must be 1..256 chars matching [A-Za-z0-9_.-]+.', '')
+						sess.send_error_checked(mut conn, 400, 'invalid_stream_id', '`stream_id` must be 1..256 chars matching [A-Za-z0-9_.-]+.', '')
 						continue
 					}
 					stream_id = sid_any
 				}
 				json2.Null {}
 				else {
-					_ = sess.send_error(mut conn, 400, 'invalid_stream_id', '`stream_id` must be a string.', '')
+					sess.send_error_checked(mut conn, 400, 'invalid_stream_id', '`stream_id` must be a string.', '')
 					continue
 				}
 			}
@@ -587,7 +611,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 
 		ev_type := (req_map['type'] or { json2.Any('') }).str()
 		if ev_type != 'response.create' {
-			_ = sess.send_error(mut conn, 400, 'invalid_event_type', 'Unsupported WebSocket event type: `${ev_type}`.', stream_id)
+			sess.send_error_checked(mut conn, 400, 'invalid_event_type', 'Unsupported WebSocket event type: `${ev_type}`.', stream_id)
 			continue
 		}
 
@@ -610,7 +634,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 		sess.state_mu.unlock()
 
 		if limit_err.len > 0 {
-			_ = sess.send_error(mut conn, 429, 'websocket_stream_limit_reached', limit_err, stream_id)
+			sess.send_error_checked(mut conn, 429, 'websocket_stream_limit_reached', limit_err, stream_id)
 			continue
 		}
 
@@ -629,7 +653,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 				sess.active_streams--
 			}
 			sess.state_mu.unlock()
-			_ = sess.send_error(mut conn, 429, 'websocket_stream_limit_reached', 'Maximum of ${ws_max_active_streams} concurrent active streams reached.', stream_id)
+			sess.send_error_checked(mut conn, 429, 'websocket_stream_limit_reached', 'Maximum of ${ws_max_active_streams} concurrent active streams reached.', stream_id)
 			continue
 		}
 		sess.wg.add(1)

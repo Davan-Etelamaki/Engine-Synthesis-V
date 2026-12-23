@@ -251,8 +251,8 @@ fn test_batch_spec_and_deltalog_invariants() {
 // =========================================================================
 fn test_performance_defaults_and_live_knobs_contract() {
 	cfg := config.RuntimeConfig{}
-	assert cfg.dflash_mlp_fp8 == false, 'dflash_mlp_fp8 default must be false'
-	assert cfg.batch_spec_enabled == false, 'batch_spec_enabled default must be false'
+	assert cfg.dflash_mlp_fp8 == true, 'dflash_mlp_fp8 default must be true after row-wise INT8 parity proof'
+	assert cfg.batch_spec_enabled == false, 'batch_spec_enabled default stays false pending full-model parity proof'
 	assert cfg.lm_head_screen_enabled == true, 'lm_head_screen_enabled default must be true'
 	assert cfg.batch_homogeneous_sampler_enabled == true, 'batch_homogeneous_sampler_enabled default must be true'
 	assert cfg.swarm_dynamic_batch_enabled == true, 'swarm_dynamic_batch_enabled default must be true'
@@ -323,8 +323,8 @@ fn test_w26_w27_dflash_ev_rowcost_and_vocab_contracts() {
 		assert df.graph_append_pos_ptr[i] == unsafe { nil }, 'graph_append_pos_ptr[${i}] must be nil after reset'
 	}
 
-	// 5f. RuntimeConfig default: dflash_block2_enabled stays false (sm_89 Gate 11 measured < 0.40 when ON).
-	assert config.RuntimeConfig{}.dflash_block2_enabled == false, 'dflash_block2_enabled default stays false (sm_89 Gate 11 measured < 0.40)'
+	// 5f. RuntimeConfig default: dflash_block2_enabled is ON (conditional on high joint confidence; opt-out knob remains).
+	assert config.RuntimeConfig{}.dflash_block2_enabled == true, 'dflash_block2_enabled default must be true (safe conditional chaining; opt-out via /admin/knobs)'
 }
 
 // =========================================================================
@@ -687,9 +687,10 @@ fn test_wave32_dflash_remap_idempotent_and_mlp_fp8_default() {
 	assert model.dflash_remap_banded_token(remapped_start) == 247936
 	assert model.dflash_remap_banded_token(remapped_end) == 248319
 
-	// Default dflash_mlp_fp8 must be false to prevent sm_120a DFlash2 acceptance collapse.
+	// Row-wise signed INT8 MLP is now safe by default (rel_l2 4.1e-3 vs BF16);
+	// opt-out remains available via the hot knob.
 	cfg := config.RuntimeConfig{}
-	assert cfg.dflash_mlp_fp8 == false
+	assert cfg.dflash_mlp_fp8 == true
 }
 
 // =========================================================================
@@ -807,7 +808,7 @@ fn test_wave40_dflash_c8_graphs_and_block2_ladder_contract() {
 }
 
 fn test_wave41_block2_default_on_contract() {
-	assert config.RuntimeConfig{}.dflash_block2_enabled == false, 'Wave 41b: dflash_block2_enabled default stays false (sm_89 Gate 11 measured < 0.40); live-configurable via /admin/knobs'
+	assert config.RuntimeConfig{}.dflash_block2_enabled == true, 'Wave 41b: dflash_block2_enabled default is on; live-configurable opt-out via /admin/knobs'
 }
 
 fn test_wave42_batch_spec_proj_keep_and_arena_contract() {
@@ -861,13 +862,13 @@ fn test_wave43_ple_batch_spec_and_coalesced_prefill_contract() {
 }
 
 fn test_wave44_batch_spec_rows16_and_moe_rows32_contract() {
-	// 1. kernels/cuda/moe/moe_runtime.cu: g_moe_down_done sized for 32 * MOE_DECODE_DONE_CHUNKS
+	// 1. kernels/cuda/moe/moe_runtime.cu: stream-keyed down_done sized for 32 * MOE_DECODE_DONE_CHUNKS
 	// and tile_tm = 8 / try_fuse_det lifted to rows <= 32.
 	moe_src := os.read_file('kernels/cuda/moe/moe_runtime.cu') or {
 		panic('cannot read kernels/cuda/moe/moe_runtime.cu')
 	}
-	assert moe_src.contains('g_moe_down_done[32 * MOE_DECODE_DONE_CHUNKS]'), 'moe_runtime.cu must size g_moe_down_done for 32 * MOE_DECODE_DONE_CHUNKS'
-	assert !moe_src.contains('g_moe_down_done[16 * MOE_DECODE_DONE_CHUNKS]'), 'moe_runtime.cu must not cap g_moe_down_done at 16 * MOE_DECODE_DONE_CHUNKS'
+	assert moe_src.contains('s_slots_d, s_ret_d, s_mu_d, nullptr, 0u, (size_t)(32 * MOE_DECODE_DONE_CHUNKS), true, stream)'), 'moe_runtime.cu must size stream-keyed down_done for 32 * MOE_DECODE_DONE_CHUNKS'
+	assert !moe_src.contains('16 * MOE_DECODE_DONE_CHUNKS'), 'moe_runtime.cu must not cap down_done at 16 * MOE_DECODE_DONE_CHUNKS'
 	assert moe_src.contains('tile_tm = (rows <= 32) ? 8'), 'moe_runtime.cu must lift tile_tm = 8 threshold to rows <= 32'
 	fuse_start := moe_src.index('const bool try_fuse_det') or {
 		panic('cannot locate try_fuse_det in kernels/cuda/moe/moe_runtime.cu')
@@ -932,13 +933,17 @@ fn test_wave45_ksplit_w4_l1_coherence_and_lm_head_bpw_contract() {
 	assert dn_src.contains('fence.acq_rel.gpu;'), 'moe_exl3_dn_grouped_internal.cuh must emit fence.acq_rel.gpu acquire fence'
 	assert dn_src.contains('moe_dn_fence_acq_rel_gpu();'), 'moe_exl3_dn_grouped.cu must invoke moe_dn_fence_acq_rel_gpu()'
 
-	// 3. src/model/qwen4_forward{,_sample}.v: all 3 lm_head_screen gates require m.act.lm_head_bpw > 4.
-	fwd_src := (os.read_file('src/model/qwen4_forward.v') or {
+	// 3. src/model/qwen4_forward{,_sample}.v: all 3 lm_head_screen gates require bpw > 4
+	// (2 inline `m.act.lm_head_bpw > 4` in qwen4_forward.v + `lm_head_bpw > 4` in can_use_screen_greedy_fastpath).
+	fwd_src := os.read_file('src/model/qwen4_forward.v') or {
 		panic('cannot read src/model/qwen4_forward.v')
-	}) + (os.read_file('src/model/qwen4_forward_sample.v') or {
+	}
+	sample_src := os.read_file('src/model/qwen4_forward_sample.v') or {
 		panic('cannot read src/model/qwen4_forward_sample.v')
-	})
-	assert fwd_src.count('m.act.lm_head_bpw > 4') >= 3, 'qwen4_forward.v must gate all 3 lm_head_screen paths with m.act.lm_head_bpw > 4'
+	}
+	assert fwd_src.count('m.act.lm_head_bpw > 4') >= 2, 'qwen4_forward.v must gate both inline lm_head_screen paths with m.act.lm_head_bpw > 4'
+	assert sample_src.contains('&& lm_head_bpw > 4'), 'qwen4_forward_sample.v can_use_screen_greedy_fastpath must gate with lm_head_bpw > 4'
+	assert sample_src.contains('can_use_screen_greedy_fastpath(') && sample_src.contains('m.act.lm_head_bpw,'), 'qwen4_forward_sample.v must pass m.act.lm_head_bpw to can_use_screen_greedy_fastpath'
 }
 
 fn test_wave46_gdn_fp16_default_and_v32_cap_contract() {

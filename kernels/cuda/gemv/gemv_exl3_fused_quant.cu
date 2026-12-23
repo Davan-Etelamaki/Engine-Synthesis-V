@@ -1,4 +1,5 @@
 #include "es_kernels/gemv.h"
+#include "gemv_exlr8_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include "common/es_nvfp4_4over6.cuh"
 
@@ -230,7 +231,10 @@ __global__ void ple_row_trellis_lookup_f16_kernel(
     int32_t vocab_size,
     int32_t dim,
     int32_t bits_per_weight,
-    int32_t codebook_id)
+    int32_t codebook_id,
+    int32_t exlr8_kind,
+    int32_t exlr8_unit_bits,
+    int32_t exlr8_tile_bytes)
 {
     // 1 warp per 128-element half-tile of each requested token.
     const int32_t half_tiles_per_row = dim >> 7;
@@ -257,7 +261,8 @@ __global__ void ple_row_trellis_lookup_f16_kernel(
     const int32_t tile_idx = ht_idx >> 1;
     const int32_t half_in_tile = ht_idx & 1;
     const int32_t tiles_per_row = dim >> 8;
-    const int32_t tile_bytes_len = 32 * bits_per_weight;
+    const bool is_exlr8 = codebook_id >= 6;
+    const int32_t tile_bytes_len = is_exlr8 ? exlr8_tile_bytes : 32 * bits_per_weight;
     const int32_t total_bits = 256 * bits_per_weight;
 
     const size_t tile_offset =
@@ -267,14 +272,22 @@ __global__ void ple_row_trellis_lookup_f16_kernel(
     const uint8_t* tile_ptr = trellis_table + tile_offset;
 
     const int32_t elem_base = (half_in_tile << 7) + (lane << 2);
-    float v0 = decode_trellis_state_scalar(
-        read_bit_window16(tile_ptr, (elem_base + 0) * bits_per_weight, total_bits), codebook_id);
-    float v1 = decode_trellis_state_scalar(
-        read_bit_window16(tile_ptr, (elem_base + 1) * bits_per_weight, total_bits), codebook_id);
-    float v2 = decode_trellis_state_scalar(
-        read_bit_window16(tile_ptr, (elem_base + 2) * bits_per_weight, total_bits), codebook_id);
-    float v3 = decode_trellis_state_scalar(
-        read_bit_window16(tile_ptr, (elem_base + 3) * bits_per_weight, total_bits), codebook_id);
+    float v0, v1, v2, v3;
+    if (is_exlr8) {
+        v0 = es_exlr8::row_tile_value(tile_ptr, tile_bytes_len, exlr8_kind, exlr8_unit_bits, codebook_id, elem_base + 0);
+        v1 = es_exlr8::row_tile_value(tile_ptr, tile_bytes_len, exlr8_kind, exlr8_unit_bits, codebook_id, elem_base + 1);
+        v2 = es_exlr8::row_tile_value(tile_ptr, tile_bytes_len, exlr8_kind, exlr8_unit_bits, codebook_id, elem_base + 2);
+        v3 = es_exlr8::row_tile_value(tile_ptr, tile_bytes_len, exlr8_kind, exlr8_unit_bits, codebook_id, elem_base + 3);
+    } else {
+        v0 = decode_trellis_state_scalar(
+            read_bit_window16(tile_ptr, (elem_base + 0) * bits_per_weight, total_bits), codebook_id);
+        v1 = decode_trellis_state_scalar(
+            read_bit_window16(tile_ptr, (elem_base + 1) * bits_per_weight, total_bits), codebook_id);
+        v2 = decode_trellis_state_scalar(
+            read_bit_window16(tile_ptr, (elem_base + 2) * bits_per_weight, total_bits), codebook_id);
+        v3 = decode_trellis_state_scalar(
+            read_bit_window16(tile_ptr, (elem_base + 3) * bits_per_weight, total_bits), codebook_id);
+    }
 
     warp_had128_in_regs(v0, v1, v2, v3);
 
@@ -841,7 +854,14 @@ es_status_t es_ple_row_trellis_lookup_f16(
     if (num_tokens <= 0 || vocab_size <= 0 || dim <= 0 || (dim & 255) != 0) {
         return ES_ERR_INVALID_ARG;
     }
-    if (bits_per_weight < 1 || bits_per_weight > 8 || (codebook_id != 0 && codebook_id != 1)) {
+    int32_t exlr8_kind = -1, exlr8_unit_bits = 0, exlr8_tile_words = 0;
+    int32_t exlr8_tile_bytes = 0;
+    if (codebook_id >= 6 && codebook_id <= 14) {
+        if (!es_exlr8::resolve_width(codebook_id, bits_per_weight, &exlr8_kind, &exlr8_unit_bits, &exlr8_tile_words)) {
+            return ES_ERR_INVALID_ARG;
+        }
+        exlr8_tile_bytes = 4 * exlr8_tile_words;
+    } else if (bits_per_weight < 1 || bits_per_weight > 8 || (codebook_id != 0 && codebook_id != 1)) {
         return ES_ERR_INVALID_ARG;
     }
     const int32_t total_warps = num_tokens * (dim >> 7);
@@ -857,7 +877,10 @@ es_status_t es_ple_row_trellis_lookup_f16(
         vocab_size,
         dim,
         bits_per_weight,
-        codebook_id);
+        codebook_id,
+        exlr8_kind,
+        exlr8_unit_bits,
+        exlr8_tile_bytes);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

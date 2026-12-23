@@ -126,7 +126,7 @@ fn test_proof_async_transfer_ring_epoch_and_bit63_sentinel() {
 fn test_proof_shared_graph_pool_guard_and_token_cap() {
 	full_attn := [3, 7, 11, 15, 19, 23, 27, 31]
 	mut guard := scheduler.new_shared_graph_pool_guard(0, 0xCAFE_0001, 0xBEEF_0001, 32768,
-		full_attn) or {
+		32, full_attn) or {
 		assert false, 'new_shared_graph_pool_guard failed: ${err}'
 		return
 	}
@@ -354,7 +354,7 @@ fn test_proof_fast_slow_gear_and_rank32_compensator() {
 		d := y_fast[i] - x[i]
 		diff_norm += d * d
 	}
-	assert diff_norm > 0.0, 'fast-bypass compensator must apply non-zero residual compensation'
+	assert diff_norm > 0.0 && diff_norm <= 1.0, 'fast-bypass compensator must apply bounded non-zero residual compensation (got ${diff_norm})'
 
 	// Sabotage arm: out-of-range gate_g must fail.
 	mut bad_gate_caught := false

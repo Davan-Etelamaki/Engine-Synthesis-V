@@ -45,8 +45,13 @@ fn fo_alloc_zero(bytes u64) voidptr {
 	return p
 }
 
+fn fo_device_to_host(dst voidptr, src voidptr, bytes u64, s Stream) {
+	assert memcpy_async(dst, src, bytes, cuda_memcpy_device_to_host, s) == 0
+	assert stream_synchronize(s) == 0
+}
+
 fn test_fused_quant_and_exl3_kernels_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	// 1. es_exl3_bias_trick_gemv_f16
@@ -109,7 +114,7 @@ fn test_fused_quant_and_exl3_kernels_gpu() {
 }
 
 fn test_fused_moe_lru_and_gdn_kernels_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	// 6. es_cuda_enforce_zero_stack_limit
@@ -148,8 +153,7 @@ fn test_fused_moe_lru_and_gdn_kernels_gpu() {
 	assert memcpy_async(d_req, h_req.data, 8, cuda_memcpy_host_to_device, s) == 0
 	assert moe_gpu_lru_cache_update(unsafe { &i32(d_eslot) }, unsafe { &i32(d_sexp) }, unsafe { &u64(d_stamp) }, unsafe { &u64(d_clk) }, unsafe { &i32(d_req) }, unsafe { &i32(d_oslots) }, unsafe { &i32(d_mexp) }, unsafe { &i32(d_mslots) }, unsafe { &i32(d_mcnt) }, 8, 4, 2, s) == es_ok
 	mut miss_cnt := i32(0)
-	assert memcpy_async(&miss_cnt, d_mcnt, 4, cuda_memcpy_device_to_host, s) == 0
-	assert stream_synchronize(s) == 0
+	fo_device_to_host(&miss_cnt, d_mcnt, 4, s)
 	assert miss_cnt == 2
 
 	// 8. es_gdn_fused_gate_m1_f32
@@ -193,7 +197,7 @@ fn test_fused_moe_lru_and_gdn_kernels_gpu() {
 }
 
 fn test_fused_norm_lora_and_gumbel_kernels_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	// 10. es_folded_rmsnorm_splitk_add_f16
@@ -339,21 +343,53 @@ fn test_fused_norm_lora_and_gumbel_kernels_gpu() {
 	}
 	assert gdn_compact_decode_prep_f16(d_qkv, d_pa, d_pb, unsafe { &f32(d_palog) }, unsafe { &f32(d_pdt) }, d_pq, d_pk, d_pv, unsafe { &f32(d_pg) }, unsafe { &f32(d_pbeta) }, 2, 2, 16, 16, f32(1e-6), s) == es_ok
 
-	// 17. es_compensated_bf16_pair_dot_f32
-	d_ca := fo_alloc_zero(2 * 16 * 4)
-	d_cb := fo_alloc_zero(4 * 16 * 4)
-	d_co := fo_alloc_zero(2 * 4 * 4)
+	// 17. es_compensated_bf16_pair_dot_f32: independent f32 dot-product oracle on non-zero data.
+	rows_c := 2
+	n_c := 4
+	k_c := 16
+	mut h_ca := []f32{len: rows_c * k_c}
+	mut h_cb := []f32{len: n_c * k_c}
+	for i in 0 .. h_ca.len {
+		h_ca[i] = f32(math.sin(f64(i) * 0.37 + 0.5)) * 1.25
+	}
+	for i in 0 .. h_cb.len {
+		h_cb[i] = f32(math.cos(f64(i) * 0.29 + 0.1)) * 0.75
+	}
+	d_ca := fo_alloc_zero(u64(h_ca.len * 4))
+	d_cb := fo_alloc_zero(u64(h_cb.len * 4))
+	d_co := fo_alloc_zero(u64(rows_c * n_c * 4))
 	defer {
 		free_device(d_ca)
 		free_device(d_cb)
 		free_device(d_co)
 	}
-	assert compensated_bf16_pair_dot_f32(unsafe { &f32(d_ca) }, unsafe { &f32(d_cb) }, unsafe { &f32(d_co) }, 2, 4, 16, s) == es_ok
+	assert memcpy_async(d_ca, h_ca.data, u64(h_ca.len * 4), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_cb, h_cb.data, u64(h_cb.len * 4), cuda_memcpy_host_to_device, s) == 0
+	mut h_poison32 := []f32{len: rows_c * n_c, init: math.f32_from_bits(0x7fc00000)}
+	assert memcpy_async(d_co, h_poison32.data, u64(h_poison32.len * 4), cuda_memcpy_host_to_device, s) == 0
+	assert compensated_bf16_pair_dot_f32(unsafe { &f32(d_ca) }, unsafe { &f32(d_cb) }, unsafe { &f32(d_co) }, rows_c, n_c, k_c, s) == es_ok
 	assert stream_synchronize(s) == 0
+	mut h_co := []f32{len: rows_c * n_c}
+	assert memcpy_async(h_co.data, d_co, u64(h_co.len * 4), cuda_memcpy_device_to_host, s) == 0
+	assert stream_synchronize(s) == 0
+	for r in 0 .. rows_c {
+		for j in 0 .. n_c {
+			mut want := f32(0.0)
+			for k in 0 .. k_c {
+				want += h_ca[r * k_c + k] * h_cb[j * k_c + k]
+			}
+			got := h_co[r * n_c + j]
+			assert math.f32_bits(got) != 0x7fc00000, 'compensated dot left NaN poison at ${r},${j}'
+			assert math.abs(f64(got - want)) < 2e-3, 'compensated dot [${r},${j}]: got=${got} want=${want}'
+		}
+	}
+	// Negative/fail-closed argument checks.
+	assert compensated_bf16_pair_dot_f32(unsafe { &f32(d_ca) }, unsafe { &f32(d_cb) }, unsafe { &f32(d_co) }, 0, n_c, k_c, s) == es_err_invalid_arg
+	assert compensated_bf16_pair_dot_f32(unsafe { &f32(d_ca) }, unsafe { &f32(d_cb) }, unsafe { &f32(d_co) }, rows_c, n_c, 0, s) == es_err_invalid_arg
 }
 
 fn test_fused_cumulant_ssmax_and_trie_kernels_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	// 18. es_gpu_sort_verify_trie_u32
@@ -422,17 +458,49 @@ fn test_fused_cumulant_ssmax_and_trie_kernels_gpu() {
 }
 
 fn test_fused_bf16_qkv_and_gate_up_swiglu_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
+	rows := 8
+	k_dim := 64
+	q_dim := 64
+	kv_dim := 32
+	inter := 64
 
-	// 21. es_gemv_dense_bf16_qkv (R=8, K=64, Q=64, KV=32)
-	d_x := fo_alloc_zero(8 * 64 * 2)
-	d_wq := fo_alloc_zero(64 * 64 * 2)
-	d_wk := fo_alloc_zero(32 * 64 * 2)
-	d_wv := fo_alloc_zero(32 * 64 * 2)
-	d_oq := fo_alloc_zero(8 * 64 * 2)
-	d_ok := fo_alloc_zero(8 * 32 * 2)
-	d_ov := fo_alloc_zero(8 * 32 * 2)
+	// Non-zero deterministic bf16 inputs (dequantized to f32 for the independent oracle).
+	mut h_x := []u16{len: rows * k_dim}
+	mut h_wq := []u16{len: q_dim * k_dim}
+	mut h_wk := []u16{len: kv_dim * k_dim}
+	mut h_wv := []u16{len: kv_dim * k_dim}
+	mut h_wg := []u16{len: inter * k_dim}
+	mut h_wu := []u16{len: inter * k_dim}
+	for i in 0 .. h_x.len {
+		h_x[i] = fo_f32_to_f16_bits(0.0) // placeholder overwritten below
+	}
+	for i in 0 .. h_x.len {
+		h_x[i] = u16(math.f32_bits(f32(math.sin(f64(i) * 0.11 + 0.3))) >> 16)
+	}
+	for i in 0 .. h_wq.len {
+		h_wq[i] = u16(math.f32_bits(f32(math.cos(f64(i) * 0.07 + 0.2)) * 0.25) >> 16)
+	}
+	for i in 0 .. h_wk.len {
+		h_wk[i] = u16(math.f32_bits(f32(math.sin(f64(i) * 0.09 + 1.1)) * 0.25) >> 16)
+	}
+	for i in 0 .. h_wv.len {
+		h_wv[i] = u16(math.f32_bits(f32(math.cos(f64(i) * 0.13 + 0.7)) * 0.25) >> 16)
+	}
+	for i in 0 .. h_wg.len {
+		h_wg[i] = u16(math.f32_bits(f32(math.sin(f64(i) * 0.05 + 0.4)) * 0.20) >> 16)
+	}
+	for i in 0 .. h_wu.len {
+		h_wu[i] = u16(math.f32_bits(f32(math.cos(f64(i) * 0.06 + 1.3)) * 0.20) >> 16)
+	}
+	d_x := fo_alloc_zero(u64(h_x.len * 2))
+	d_wq := fo_alloc_zero(u64(h_wq.len * 2))
+	d_wk := fo_alloc_zero(u64(h_wk.len * 2))
+	d_wv := fo_alloc_zero(u64(h_wv.len * 2))
+	d_oq := fo_alloc_zero(u64(rows * q_dim * 2))
+	d_ok := fo_alloc_zero(u64(rows * kv_dim * 2))
+	d_ov := fo_alloc_zero(u64(rows * kv_dim * 2))
 	defer {
 		free_device(d_x)
 		free_device(d_wq)
@@ -442,17 +510,88 @@ fn test_fused_bf16_qkv_and_gate_up_swiglu_gpu() {
 		free_device(d_ok)
 		free_device(d_ov)
 	}
-	assert gemv_dense_bf16_qkv(d_x, d_wq, d_wk, d_wv, d_oq, d_ok, d_ov, 8, 64, 64, 32, s) == es_ok
+	assert memcpy_async(d_x, h_x.data, u64(h_x.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_wq, h_wq.data, u64(h_wq.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_wk, h_wk.data, u64(h_wk.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_wv, h_wv.data, u64(h_wv.len * 2), cuda_memcpy_host_to_device, s) == 0
+	// NaN poison outputs so uninitialized/stale destinations cannot pass.
+	mut h_p16 := []u16{len: rows * q_dim, init: u16(0x7fc0)}
+	assert memcpy_async(d_oq, h_p16.data, u64(h_p16.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_ok, h_p16.data, u64(rows * kv_dim * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_ov, h_p16.data, u64(rows * kv_dim * 2), cuda_memcpy_host_to_device, s) == 0
 
-	// 22. es_gemv_dense_bf16_gate_up_swiglu (R=8, K=64, I=64)
-	d_wg := fo_alloc_zero(64 * 64 * 2)
-	d_wu := fo_alloc_zero(64 * 64 * 2)
-	d_osw := fo_alloc_zero(8 * 64 * 2)
+	// 21. es_gemv_dense_bf16_qkv (R=8, K=64, Q=64, KV=32): oracles per output matrix.
+	assert gemv_dense_bf16_qkv(d_x, d_wq, d_wk, d_wv, d_oq, d_ok, d_ov, rows, k_dim, q_dim, kv_dim, s) == es_ok
+	assert stream_synchronize(s) == 0
+	mut h_oq := []u16{len: rows * q_dim}
+	mut h_ok := []u16{len: rows * kv_dim}
+	mut h_ov := []u16{len: rows * kv_dim}
+	assert memcpy_async(h_oq.data, d_oq, u64(h_oq.len * 2), cuda_memcpy_device_to_host, s) == 0
+	assert memcpy_async(h_ok.data, d_ok, u64(h_ok.len * 2), cuda_memcpy_device_to_host, s) == 0
+	assert memcpy_async(h_ov.data, d_ov, u64(h_ov.len * 2), cuda_memcpy_device_to_host, s) == 0
+	assert stream_synchronize(s) == 0
+	for r in 0 .. rows {
+		for o in 0 .. q_dim {
+			mut want := f32(0.0)
+			for k in 0 .. k_dim {
+				xv := math.f32_from_bits(u32(h_x[r * k_dim + k]) << 16)
+				wv := math.f32_from_bits(u32(h_wq[o * k_dim + k]) << 16)
+				want += xv * wv
+			}
+			got := math.f32_from_bits(u32(h_oq[r * q_dim + o]) << 16)
+			assert h_oq[r * q_dim + o] != u16(0x7fc0), 'gemv qkv left NaN poison in out_q'
+			assert math.abs(f64(got - want)) < 0.03, 'gemv qkv out_q[${r},${o}] got=${got} want=${want}'
+		}
+	}
+	for r in 0 .. rows {
+		for o in 0 .. kv_dim {
+			mut want_k := f32(0.0)
+			mut want_v := f32(0.0)
+			for k in 0 .. k_dim {
+				xv := math.f32_from_bits(u32(h_x[r * k_dim + k]) << 16)
+				want_k += xv * math.f32_from_bits(u32(h_wk[o * k_dim + k]) << 16)
+				want_v += xv * math.f32_from_bits(u32(h_wv[o * k_dim + k]) << 16)
+			}
+			got_k := math.f32_from_bits(u32(h_ok[r * kv_dim + o]) << 16)
+			got_v := math.f32_from_bits(u32(h_ov[r * kv_dim + o]) << 16)
+			assert h_ok[r * kv_dim + o] != u16(0x7fc0), 'gemv qkv left NaN poison in out_k'
+			assert math.abs(f64(got_k - want_k)) < 0.03, 'gemv qkv out_k[${r},${o}] got=${got_k} want=${want_k}'
+			assert math.abs(f64(got_v - want_v)) < 0.03, 'gemv qkv out_v[${r},${o}] got=${got_v} want=${want_v}'
+		}
+	}
+
+	// 22. es_gemv_dense_bf16_gate_up_swiglu (R=8, K=64, I=64): silu(gate)*up oracle.
+	d_wg := fo_alloc_zero(u64(h_wg.len * 2))
+	d_wu := fo_alloc_zero(u64(h_wu.len * 2))
+	d_osw := fo_alloc_zero(u64(rows * inter * 2))
 	defer {
 		free_device(d_wg)
 		free_device(d_wu)
 		free_device(d_osw)
 	}
-	assert gemv_dense_bf16_gate_up_swiglu(d_x, d_wg, d_wu, d_osw, 8, 64, 64, s) == es_ok
+	assert memcpy_async(d_wg, h_wg.data, u64(h_wg.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert memcpy_async(d_wu, h_wu.data, u64(h_wu.len * 2), cuda_memcpy_host_to_device, s) == 0
+	mut h_p_sw := []u16{len: rows * inter, init: u16(0x7fc0)}
+	assert memcpy_async(d_osw, h_p_sw.data, u64(h_p_sw.len * 2), cuda_memcpy_host_to_device, s) == 0
+	assert gemv_dense_bf16_gate_up_swiglu(d_x, d_wg, d_wu, d_osw, rows, k_dim, inter, s) == es_ok
 	assert stream_synchronize(s) == 0
+	mut h_osw := []u16{len: rows * inter}
+	assert memcpy_async(h_osw.data, d_osw, u64(h_osw.len * 2), cuda_memcpy_device_to_host, s) == 0
+	assert stream_synchronize(s) == 0
+	for r in 0 .. rows {
+		for o in 0 .. inter {
+			mut g := f32(0.0)
+			mut u := f32(0.0)
+			for k in 0 .. k_dim {
+				xv := math.f32_from_bits(u32(h_x[r * k_dim + k]) << 16)
+				g += xv * math.f32_from_bits(u32(h_wg[o * k_dim + k]) << 16)
+				u += xv * math.f32_from_bits(u32(h_wu[o * k_dim + k]) << 16)
+			}
+			silu := g / (f32(1.0) + f32(math.exp(-f64(g))))
+			want := silu * u
+			got := math.f32_from_bits(u32(h_osw[r * inter + o]) << 16)
+			assert h_osw[r * inter + o] != u16(0x7fc0), 'gate_up_swiglu left NaN poison'
+			assert math.abs(f64(got - want)) < 0.02 + 0.01 * math.abs(f64(want)), 'gate_up_swiglu[${r},${o}] got=${got} want=${want}'
+		}
+	}
 }

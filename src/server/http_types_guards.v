@@ -26,6 +26,13 @@ pub mut:
 	trusted_proxies []substrate.CidrRule
 	gpu_health      &substrate.GpuHealthProbe        = unsafe { nil }
 	req_logger      &substrate.RotatingRequestLogger = unsafe { nil }
+	// cookie_secure adds the `Secure` attribute to the admin session cookie
+	// minted by POST /admin/session. The listener itself is plaintext HTTP and
+	// expects TLS termination at a reverse proxy, so this is opt-in via
+	// ESV_ADMIN_COOKIE_SECURE=1 when the admin UI is served through an HTTPS
+	// proxy; it defaults to false so the plaintext-LAN admin session keeps
+	// working.
+	cookie_secure bool
 }
 
 pub struct InferenceResult {
@@ -171,9 +178,12 @@ pub:
 	cancel_epoch           i64
 	capture                &JobCapture = unsafe { nil }
 pub mut:
-	is_disconnected ?fn () bool
-	on_keepalive    ?fn () bool
-	on_progress     ?fn (int, int, int) bool
+	is_disconnected     ?fn () bool
+	on_keepalive        ?fn () bool
+	on_progress         ?fn (int, int, int) bool
+	guest_request       bool
+	sys_stash_key       string
+	sys_prompt_tokens   int
 }
 
 fn arch_uses_mrope(family model.ArchFamily) bool {
@@ -238,6 +248,7 @@ pub mut:
 	loop_guard              cognition.OutputLoopGuard
 	loop_text_buf           string
 	loop_text_sb            strings.Builder = strings.new_builder(128)
+	loop_scan_tail          string
 	loop_scan_off           int
 	loop_text_toks          int
 	loop_pending_toks       []u32
@@ -639,6 +650,7 @@ fn compute_live_signal_from_step(next_tok u32, cand_ids []u32, cand_logits []f32
 @[heap]
 pub struct LiveForwardState {
 pub mut:
+	draft_windows        &DraftWindowRuntime = unsafe { nil }
 	jobs                 map[int]JobForwardState
 	ff_tok_cache         map[string][]u32
 	batch_bt_scratch     []i32

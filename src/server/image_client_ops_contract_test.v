@@ -112,12 +112,21 @@ fn test_agent_op_extra_props_parsed_via_lookup_op_field() {
 }
 
 fn co_extract_sse_payloads(src string, event_name string) []string {
-	needle := 'write_agent_sse_event('
+	needles := ['write_agent_sse_event(', 'emit_agent_sse_checked(']
 	marker := ", '${event_name}', "
 	mut out := []string{}
 	mut pos := 0
 	for {
-		idx := src.index_after(needle, pos) or { break }
+		mut idx := -1
+		for needle in needles {
+			cand := src.index_after(needle, pos) or { continue }
+			if idx < 0 || cand < idx {
+				idx = cand
+			}
+		}
+		if idx < 0 {
+			break
+		}
 		line_end := src.index_after('\n', idx) or { src.len }
 		line := src[idx..line_end]
 		if line.contains(marker) {
@@ -324,5 +333,5 @@ fn test_server_ops_fail_closed_on_http_error_in_admin_js() {
 	assert guard_block.contains('out.error = errMsg;'), 'fail-closed branch must propagate sanitized error'
 	assert guard_block.contains('out.skippedOps.push('), 'fail-closed branch must record skipped ops'
 	assert guard_block.contains("imgStudioSetStatus('Server op failed: '"), 'fail-closed branch must surface error in status'
-	assert guard_block.contains('return false;'), 'fail-closed branch must return before local approximations'
+	assert guard_block.contains('return true;'), 'fail-closed branch must abort and return before local approximations'
 }

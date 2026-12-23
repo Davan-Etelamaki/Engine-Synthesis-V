@@ -128,22 +128,36 @@ EOF
     cat > "${GREEN_ROOT}/src/tokenizer/tekken_encode_test.v" <<'EOF'
 // Scope: Positive-control Tekken differential test fixture.
 module tokenizer
-fn test_tekken_fixture() {
-	assert '0x04a7780b' != ''
-	assert 'hello' != '' && 'verbatim' != '' && 'string' != ''
-	allow_special := false
-	assert !allow_special
+fn test_tekken_fixture(tok TekkenTokenizer) {
+	assert pretokenize_tekken('0x04a7780b', tekken_v15_pattern) == ['0', 'x', '04', 'a', '7',
+		'780', 'b']
+	assert pretokenize_tekken('hello verbatim string', tekken_v15_pattern) == ['hello',
+		' verbatim', ' string']
+	ids := tok.encode_segments([
+		EncodeSegment{
+			text:          'hello'
+			allow_special: false
+		},
+	]) or { panic(err) }
+	assert ids.len == 1 && ids[0] == u32(1000)
 }
 EOF
     cat > "${GREEN_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
 // Scope: Positive-control NemoChonk MTP lifecycle GPU test fixture.
 module model
-fn test_mtp_lifecycle_fixture() {
-	pending_mtp_valid := true
-	mtp_dsa_kv_lens := 0
-	keep_end := 1
+fn test_mtp_lifecycle_fixture(mut mdl Qwen4ExpModel) {
+	commit_nemochonk_verify_slot(mut mdl, 0, 3, 4) or { panic(err) }
+	assert mdl.nc.mtp_dsa_kv_lens[0] == 6
+	assert mdl.nc.pending_mtp_valid[0]
+	assert mdl.nc.pending_mtp_pos[0] == 6
+	restore_nemochonk_slot(mut mdl, 0) or { panic(err) }
+	assert !mdl.nc.pending_mtp_valid[0]
+	drafts := mdl.propose_nemochonk_mtp_draft(u32(1), 2, 0) or { panic(err) }
+	keep_end := 3
 	// hole-jump guard and fallback replay
-	assert pending_mtp_valid && mtp_dsa_kv_lens == 0 && keep_end == 1
+	commit_nemochonk_verify_slot(mut mdl, 0, keep_end, 8) or { panic(err) }
+	assert mdl.nc.mtp_dsa_kv_lens[0] == 8 - 1
+	assert mdl.nc.pending_mtp_valid[0]
 }
 EOF
 
@@ -173,7 +187,9 @@ EOF
 
     # Sabotage 2: strip validate_manifest_bindings from dflash_drafter.v -> Gate 2 must trip RED
     SAB2="${TMP_DIR}/sab2_dflash_drafter.v"
-    grep -v 'validate_manifest_bindings' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB2}" || true
+    src_grep_rc=0
+    grep -v 'validate_manifest_bindings' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB2}" || src_grep_rc=$?
+    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB2" >&2; exit 1; fi
     if check_gate_2_weight_binding "${SAB2}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 2 (strip validate_manifest_bindings) did not trip Gate 2 RED" >&2
         exit 1
@@ -181,7 +197,9 @@ EOF
 
     # Sabotage 3: strip tap_cap_rows from dflash_drafter.v -> Gate 3 must trip RED
     SAB3="${TMP_DIR}/sab3_dflash_drafter.v"
-    grep -v 'tap_cap_rows' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB3}" || true
+    src_grep_rc=0
+    grep -v 'tap_cap_rows' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB3}" || src_grep_rc=$?
+    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB3" >&2; exit 1; fi
     if check_gate_3_buffer_invariants "${SAB3}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 3 (strip tap_cap_rows) did not trip Gate 3 RED" >&2
         exit 1
@@ -317,7 +335,9 @@ EOF
 
     # Sabotage 12b: missing validate_nemochonk_weights call -> Gate 12 must trip RED
     SAB12B="${TMP_DIR}/sab12b_nemochonk.v"
-    grep -v 'm\.validate_nemochonk_weights' "${GREEN_ROOT}/src/model/nemochonk.v" > "${SAB12B}" || true
+    src_grep_rc=0
+    grep -v 'm\.validate_nemochonk_weights' "${GREEN_ROOT}/src/model/nemochonk.v" > "${SAB12B}" || src_grep_rc=$?
+    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB12B" >&2; exit 1; fi
     if check_gate_12_no_silent_nil_noop_and_weight_validation "${SAB12B}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 12b (missing validate_nemochonk_weights call) did not trip Gate 12 RED" >&2
         exit 1
@@ -333,7 +353,9 @@ EOF
 
     # Sabotage 13b: remove mistral5_params / int8_w32 from config test -> Gate 13 must trip RED
     SAB13B="${TMP_DIR}/sab13b_config_test.v"
-    grep -vE 'mistral5_params|int8_w32' "${GREEN_ROOT}/src/nemochonk_config_tokenizer_test.v" > "${SAB13B}" || true
+    src_grep_rc=0
+    grep -vE 'mistral5_params|int8_w32' "${GREEN_ROOT}/src/nemochonk_config_tokenizer_test.v" > "${SAB13B}" || src_grep_rc=$?
+    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB13B" >&2; exit 1; fi
     if check_gate_13_real_config_and_output_consumption "${GREEN_ROOT}/src/model/nemochonk.v" "${SAB13B}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 13b (missing mistral5_params/int8_w32 assertions) did not trip Gate 13 RED" >&2
         exit 1
@@ -579,6 +601,43 @@ EOF
         exit 1
     fi
 
+    # Sabotage 16i: tokenizer fixture with token-string/boolean tautologies only -> Gate 16 RED
+    SAB16I_ROOT="${TMP_DIR}/sab16i_weak_tk"
+    cp -r "${POS16_ROOT}" "${SAB16I_ROOT}"
+    cat > "${SAB16I_ROOT}/src/tokenizer/tekken_encode_test.v" <<'EOF'
+// Scope: weak tokenizer fixture.
+module tokenizer
+fn test_tekken_fixture() {
+	assert '0x04a7780b' != ''
+	assert 'hello' != '' && 'verbatim' != '' && 'string' != ''
+	allow_special := false
+	assert !allow_special
+}
+EOF
+    if check_gate_16_fullstack_proofs_and_monolith_ratchet "${SAB16I_ROOT}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 16i (weak tokenizer token/boolean fixture) did not trip Gate 16 RED" >&2
+        exit 1
+    fi
+
+    # Sabotage 16j: MTP fixture relying on local booleans instead of production state -> Gate 16 RED
+    SAB16J_ROOT="${TMP_DIR}/sab16j_weak_mtp"
+    cp -r "${POS16_ROOT}" "${SAB16J_ROOT}"
+    cat > "${SAB16J_ROOT}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" <<'EOF'
+// Scope: weak MTP fixture.
+module model
+fn test_mtp_lifecycle_fixture() {
+	pending_mtp_valid := true
+	mtp_dsa_kv_lens := 0
+	keep_end := 1
+	// hole-jump guard and fallback replay
+	assert pending_mtp_valid && mtp_dsa_kv_lens == 0 && keep_end == 1
+}
+EOF
+    if check_gate_16_fullstack_proofs_and_monolith_ratchet "${SAB16J_ROOT}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: Sabotage 16j (weak MTP local-boolean fixture) did not trip Gate 16 RED" >&2
+        exit 1
+    fi
+
     # Gate 25 positive control: clean prod gpu_pipeline.v + all 13 parity tests (rel_l2/max_abs + assert)
     G25_BIN="${REPO_ROOT}/scripts/gates/diffusion_parity_gates.sh"
     POS25_ROOT="${TMP_DIR}/pos25_root"
@@ -593,81 +652,89 @@ EOF
     cat > "${POS25_ROOT}/src/diffusion/diffusion_oracle_gpu_test.v" <<'EOF'
 // Scope: Clean Gate 25 GPU-vs-CPU differential parity fixture covering all 13 targets.
 module diffusion
+import math
+fn oracle_diff_rel_l2(gpu f32, cpu f32) f64 {
+	diff := f64(gpu) - f64(cpu)
+	return math.sqrt(diff * diff)
+}
+fn oracle_diff_max_abs(gpu f32, cpu f32) f64 {
+	return math.abs(f64(gpu) - f64(cpu))
+}
 fn assert_oracle_rel_l2(gpu f32, cpu f32) {
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_qwen_image_21_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	max_abs := gpu - cpu
+	max_abs := oracle_diff_max_abs(gpu, cpu)
 	assert max_abs < 1e-2
 }
 fn test_qwen_image_v1_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_flux3_klein_parity() { assert_oracle_rel_l2(0.0, 0.0) }
 fn test_flux1_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_flux2_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	max_abs := gpu - cpu
+	max_abs := oracle_diff_max_abs(gpu, cpu)
 	assert max_abs < 1e-2
 }
 fn test_sd35_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_sdxl_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	max_abs := gpu - cpu
+	max_abs := oracle_diff_max_abs(gpu, cpu)
 	assert max_abs < 1e-2
 }
 fn test_sd15_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_vae_qwen21_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_vae_kl_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	max_abs := gpu - cpu
+	max_abs := oracle_diff_max_abs(gpu, cpu)
 	assert max_abs < 1e-2
 }
 fn test_text_encoder_qwen_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 fn test_text_encoder_clip_t5_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	max_abs := gpu - cpu
+	max_abs := oracle_diff_max_abs(gpu, cpu)
 	assert max_abs < 1e-2
 }
 fn test_controlnet_parity() {
 	gpu := f32(0.0)
 	cpu := f32(0.0)
-	rel_l2 := gpu - cpu
+	rel_l2 := oracle_diff_rel_l2(gpu, cpu)
 	assert rel_l2 < 1e-2
 }
 EOF
@@ -834,6 +901,8 @@ EOF
     echo "  [PASS] Positive control 16-auto (find auto-discovery Makefile): Gate 16 stayed GREEN as expected"
     echo "  [PASS] Sabotage 16g (auto-discovery excluding tekken_encode_test.v): Gate 16 fired RED as expected"
     echo "  [PASS] Sabotage 16h (auto-discovery excluding nemochonk_mtp_lifecycle_gpu_test.v): Gate 16 fired RED as expected"
+    echo "  [PASS] Sabotage 16i (weak tokenizer token/boolean fixture): Gate 16 fired RED as expected"
+    echo "  [PASS] Sabotage 16j (weak MTP local-boolean fixture): Gate 16 fired RED as expected"
     echo "  [PASS] Positive control 25 (clean diffusion prod + 13/13 GPU-vs-CPU parity tests incl. helper): Gate 25 stayed GREEN as expected"
     echo "  [PASS] Sabotage 25a-1..5 (make_bf16_const, center_w :=, seq_len:=4/num_heads:=2, pick_dit_exl3_layer, synthetic comment): all 5 fired RED"
     echo "  [PASS] Sabotage 25b-1..3 (missing flux3_klein, comment/string-only rel_l2, un-asserted rel_l2): all 3 fired RED"

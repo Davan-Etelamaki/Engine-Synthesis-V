@@ -957,3 +957,55 @@ fn test_read_tensor_loc_prefix_reads_only_4_bytes() {
 	assert got.len == 4
 	assert got == [u8(0x2d), 0xd1, 0xdc, 0x00]
 }
+
+// Regression: VRAM-hot tracking obeys hot_rows_cap with LRU eviction, moves a
+// touched row to MRU instead of evicting it first, and keeps pointer map plus
+// order list synchronized even when stale/duplicate order entries are present.
+fn test_ple_vram_hot_lru_cap_eviction_and_order_sync() {
+	mut pt := PleTable{
+		hot_rows_cap: 2
+	}
+	mut p1 := u64(0x11)
+	mut p2 := u64(0x22)
+	mut p3 := u64(0x33)
+	pt.promote_to_vram_hot(1, voidptr(&p1))
+	pt.promote_to_vram_hot(2, voidptr(&p2))
+	assert pt.vram_hot_ptrs.len == 2
+	assert pt.vram_hot_order == [u32(1), u32(2)]
+
+	// Touch row 1 (the LRU end): it must move to MRU, so row 2 is evicted next.
+	pt.promote_to_vram_hot(1, voidptr(&p1))
+	assert pt.vram_hot_order == [u32(2), u32(1)]
+	pt.promote_to_vram_hot(3, voidptr(&p3))
+	assert pt.vram_hot_ptrs.len == 2
+	assert pt.vram_hot_order == [u32(1), u32(3)]
+	assert pt.is_vram_hot(1)
+	assert !pt.is_vram_hot(2)
+	assert pt.is_vram_hot(3)
+
+	// Duplicate/stale order entries are repaired without desyncing map/order.
+	pt.vram_hot_order = [u32(2), u32(1), u32(2)]
+	pt.promote_to_vram_hot(1, voidptr(&p1))
+	assert pt.vram_hot_order == [u32(2), u32(1)]
+	pt.vram_hot_order = [u32(99), u32(1), u32(2)]
+	pt.promote_to_vram_hot(3, voidptr(&p3))
+	assert pt.vram_hot_ptrs.len == 2
+	assert pt.vram_hot_order == [u32(1), u32(3)]
+	assert pt.is_vram_hot(1)
+	assert !pt.is_vram_hot(2)
+	assert pt.is_vram_hot(3)
+	for k, _ in pt.vram_hot_ptrs {
+		assert k in pt.vram_hot_order
+	}
+	for k in pt.vram_hot_order {
+		assert k in pt.vram_hot_ptrs
+	}
+
+	// Cap 0 disables tracking; close clears both map and order.
+	pt.hot_rows_cap = 0
+	pt.promote_to_vram_hot(4, voidptr(&p3))
+	assert !pt.is_vram_hot(4)
+	pt.close()
+	assert pt.vram_hot_ptrs.len == 0
+	assert pt.vram_hot_order.len == 0
+}

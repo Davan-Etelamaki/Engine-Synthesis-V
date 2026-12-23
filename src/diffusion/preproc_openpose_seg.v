@@ -626,18 +626,32 @@ fn seg_argmax_upscale_nearest_rgb(logits []f32, num_classes int, lh int, lw int,
 	}
 	pal := seg_palette_150()
 	mut out := []u8{len: h * w * 3}
+	// Precompute the horizontal nearest-neighbour source map once (O(w) integer
+	// divisions instead of O(h*w)), and render each source row of palette RGB
+	// once before copying it to every output row that samples it (lh rows of
+	// w*3 bytes instead of h*w palette lookups).
+	mut x_map := []int{len: w}
+	for ox in 0 .. w {
+		x_map[ox] = int((i64(ox) * i64(lw)) / i64(w))
+	}
+	mut row := []u8{len: w * 3}
+	mut last_sy := -1
+	row_bytes := w * 3
 	for oy in 0 .. h {
 		sy := int((i64(oy) * i64(lh)) / i64(h))
-		src_row := sy * lw
-		dst_row := oy * w
-		for ox in 0 .. w {
-			sx := int((i64(ox) * i64(lw)) / i64(w))
-			rgb := pal[cls_sm[src_row + sx]]
-			off := (dst_row + ox) * 3
-			out[off] = rgb[0]
-			out[off + 1] = rgb[1]
-			out[off + 2] = rgb[2]
+		if sy != last_sy {
+			src_row := sy * lw
+			for ox in 0 .. w {
+				rgb := pal[cls_sm[src_row + x_map[ox]]]
+				off := ox * 3
+				row[off] = rgb[0]
+				row[off + 1] = rgb[1]
+				row[off + 2] = rgb[2]
+			}
+			last_sy = sy
 		}
+		dst := oy * row_bytes
+		copy(mut out[dst..dst + row_bytes], row)
 	}
 	return out
 }

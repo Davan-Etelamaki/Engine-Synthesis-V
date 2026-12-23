@@ -1079,7 +1079,7 @@ static es_status_t launch_nvfp4_paged_decode_mr_impl(
             ((prefer_shared_kv > 0) || (prefer_shared_kv < 0 && est_kv_toks >= 2048));
         if (use_shared_kv) {
             float* d_skv_m = nullptr; float* d_skv_l = nullptr; float* d_skv_o = nullptr;
-            if (!es_internal_sealkv::get_splitkv_buffers(&d_skv_m, &d_skv_l, &d_skv_o)) return ES_ERR_CUDA;
+            if (!es_internal_sealkv::get_splitkv_buffers((cudaStream_t)stream, &d_skv_m, &d_skv_l, &d_skv_o)) return ES_ERR_CUDA;
             num_splits = (target_ctas + num_kv_heads - 1) / num_kv_heads;
             if (num_splits > max_splits_for_rows) num_splits = max_splits_for_rows;
             if (num_splits > ctx_cap) num_splits = ctx_cap;

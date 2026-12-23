@@ -119,6 +119,8 @@ fn test_batch_forward_excludes_unsafe_lanes_and_skips_cancelled() {
 
 	mut watchdog := &substrate.KernelCoverageWatchdog{}
 	mut heat := &substrate.ExpertHeatTracker{}
+	mut heat_map_val := substrate.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
 	mut metrics := &ServerMetrics{}
 	mut tel_bus := &TelemetrySnapshotBus{}
 	disk_ref := &storage.DiskTier(unsafe { nil })
@@ -127,7 +129,7 @@ fn test_batch_forward_excludes_unsafe_lanes_and_skips_cancelled() {
 			next_token: u32(inp.job_id)
 		}
 	}
-	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
+	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
 		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
@@ -206,6 +208,8 @@ fn test_batch_forward_hetero_decision_only_and_normal_lane() {
 	mut fb := &FallbackCounter{}
 	mut watchdog := &substrate.KernelCoverageWatchdog{}
 	mut heat := &substrate.ExpertHeatTracker{}
+	mut heat_map_val := substrate.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
 	mut metrics := &ServerMetrics{}
 	mut tel_bus := &TelemetrySnapshotBus{}
 	disk_ref := &storage.DiskTier(unsafe { nil })
@@ -215,7 +219,7 @@ fn test_batch_forward_hetero_decision_only_and_normal_lane() {
 			next_token: u32(inp.job_id)
 		}
 	}
-	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
+	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
 		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
@@ -304,6 +308,8 @@ fn test_batch_forward_mrope_and_template_ff_exclusion_multistep() {
 	mut fb := &FallbackCounter{}
 	mut watchdog := &substrate.KernelCoverageWatchdog{}
 	mut heat := &substrate.ExpertHeatTracker{}
+	mut heat_map_val := substrate.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
 	mut metrics := &ServerMetrics{}
 	mut tel_bus := &TelemetrySnapshotBus{}
 	disk_ref := &storage.DiskTier(unsafe { nil })
@@ -323,7 +329,7 @@ fn test_batch_forward_mrope_and_template_ff_exclusion_multistep() {
 			extra_emitted_tokens: extra
 		}
 	}
-	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
+	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
 		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
@@ -446,6 +452,8 @@ fn test_batch_forward_nemochonk_prefix_hit_both_initial_restore() {
 	mut fb := &FallbackCounter{}
 	mut watchdog := &substrate.KernelCoverageWatchdog{}
 	mut heat := &substrate.ExpertHeatTracker{}
+	mut heat_map_val := substrate.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
 	mut metrics := &ServerMetrics{}
 	mut tel_bus := &TelemetrySnapshotBus{}
 	disk_ref := &storage.DiskTier(unsafe { nil })
@@ -455,7 +463,7 @@ fn test_batch_forward_nemochonk_prefix_hit_both_initial_restore() {
 			next_token: u32(inp.job_id)
 		}
 	}
-	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
+	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
 		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
 		stub_fwd)
 

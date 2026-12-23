@@ -650,7 +650,23 @@ fn (mut m Qwen4ExpModel) load_nc_f32_first(mut sl loader.ShardLoader, bases []st
 				ptr, _, _, _, _, _, _, _, _ := m.try_load_ptr(mut sl, b)
 				return unsafe { &f32(ptr) }
 			}
-			vals := sl.load_widened_f32(b)!
+			mut vals := []f32{}
+			qdesc := m.manifest.resolve_quant_tensor(b) or {
+				return error('NemoChonk host f32 tensor not found: ${b}')
+			}
+			if m.fitq_weights.active && qdesc.weight.meta.dtype == loader.fitq_decoded_dtype {
+				bits := m.fitq_decode_engine_f16(qdesc.weight.meta.name)!
+				vals = []f32{len: bits.len}
+				for i, b16 in bits {
+					vals[i] = loader.fitq_f16_to_f32(b16)
+				}
+			} else if m.exlr8_weights.active
+				&& (qdesc.weight.meta.dtype == loader.exlr8_decoded_f16
+				|| qdesc.weight.meta.dtype == loader.exlr8_decoded_f32) {
+				vals = m.exlr8_host_f32_tensor(b)!
+			} else {
+				vals = sl.load_widened_f32(b)!
+			}
 			if vals.len == 0 {
 				return unsafe { nil }
 			}
@@ -990,11 +1006,31 @@ fn (mut m Qwen4ExpModel) load_nemochonk_weights(dry_run bool) !int {
 	if m.device_arena.region_ptrs.len == 0 {
 		m.init_device_arenas(dry_run)!
 	}
+	if loader.exlr8_manifest_is_exlr8(&m.manifest) && !m.exlr8_weights.active {
+		m.exlr8_open_session()!
+	}
 	mut sl := loader.new_shard_loader(m.manifest, &m.device_arena, dry_run)
 	defer {
 		sl.cleanup()
 	}
-	if m.device_arena.weights_warm {
+	if m.exlr8_weights.active && m.fitq_weights.active {
+		return error('load_nemochonk_weights: manifest ${m.manifest.dir} is both FITQ and EXLR8; refusing ambiguous format')
+	}
+	if m.exlr8_weights.active {
+		// EXLR8: decode every release tensor once into the weight arena; never
+		// run the raw shard preload path on an EXLR8 release folder.
+		decoded := m.exlr8_preload_weights(mut sl)!
+		if decoded <= 0 {
+			return error('load_nemochonk_weights: EXLR8 release ${m.manifest.dir} decoded no loadable tensors')
+		}
+	} else if m.fitq_weights.active {
+		// FITQ: decode every non-exact record once into the weight arena; never
+		// run the raw shard preload path on an encoded .fitq container.
+		decoded := m.fitq_preload_weights(mut sl)!
+		if decoded <= 0 {
+			return error('load_nemochonk_weights: FITQ container ${m.fitq_weights.fitq_file.path} decoded no loadable tensors')
+		}
+	} else if m.device_arena.weights_warm {
 		_ = sl.populate_warm_device_ptrs(false)!
 	} else if !dry_run && cuda.is_cuda_enabled() {
 		_ = sl.preload_shards_parallel(&m.streams, false)!

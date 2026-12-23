@@ -163,7 +163,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	// Wave R-B knobs: defaults, hot-apply, GET reflection, and range validation.
 	assert ra_snap.prefill_nvfp4_enabled == true
 	assert ra_snap.moe_spec_budget == 0
-	assert ra_snap.spec_tree_enabled == false
+	assert ra_snap.spec_tree_enabled == true
 	assert ra_snap.triangle_mix_start_qsa == 0
 	assert ra_snap.uniprefill_keep_ratio == f32(1.0)
 
@@ -258,7 +258,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert rc_snap.spec_leviathan_enabled == true
 	assert rc_snap.batch_mr_splitkv_enabled == true
 	assert rc_snap.batch_homogeneous_sampler_enabled == true
-	assert rc_snap.dflash_block2_enabled == false
+	assert rc_snap.dflash_block2_enabled == true
 	assert rc_snap.dflash_block2_thresh > f32(0.74) && rc_snap.dflash_block2_thresh < f32(0.76)
 	assert rc_snap.dflash_confidence_thresh > f32(0.04) && rc_snap.dflash_confidence_thresh < f32(0.06)
 	assert rc_snap.dflash_tree_row_cost > f32(0.02) && rc_snap.dflash_tree_row_cost < f32(0.03)
@@ -393,7 +393,7 @@ fn test_prod_launcher_parity_knobs() {
 	assert cfg.recurrent_checkpoint_interval_pp == 32768
 	assert cfg.sysmem_multimodal_mb == 2048
 	assert cfg.vision_enabled == true
-	assert cfg.ngram_ram == false
+	assert cfg.ngram_ram == true
 	assert cfg.warmup == true
 	assert cfg.default_enable_thinking == 'auto'
 	assert cfg.log_prompt == false
@@ -454,7 +454,7 @@ fn test_prod_launcher_parity_knobs() {
 	assert r_get.body.contains('"recurrent_checkpoint_interval_pp":0')
 	assert r_get.body.contains('"sysmem_multimodal_mb":2048')
 	assert r_get.body.contains('"vision_enabled":true')
-	assert r_get.body.contains('"ngram_ram":false')
+	assert r_get.body.contains('"ngram_ram":true')
 	assert r_get.body.contains('"warmup":true')
 	assert r_get.body.contains('"default_enable_thinking":"false"')
 	assert r_get.body.contains('"log_prompt":true')
@@ -467,7 +467,7 @@ fn test_prod_launcher_parity_knobs() {
 		'{"sysmem_recurrent_mb":8192}',
 		'{"sysmem_multimodal_mb":4096}',
 		'{"vision_enabled":false}',
-		'{"ngram_ram":true}',
+		'{"ngram_ram":false}',
 		'{"warmup":false}',
 		'{"loop_overlay_path":"/tmp/overlay.safetensors"}',
 	]

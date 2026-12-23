@@ -83,6 +83,8 @@ fn test_batch_forward_allows_advanced_kv_synced_len_and_catches_initial_mismatch
 	}
 	mut watchdog := &substrate.KernelCoverageWatchdog{}
 	mut heat := &substrate.ExpertHeatTracker{}
+	mut heat_map_val := substrate.new_expert_heatmap(1, 1)
+	heat_map := &heat_map_val
 	mut metrics := &ServerMetrics{}
 	mut tel_bus := &TelemetrySnapshotBus{}
 	disk_ref := &storage.DiskTier(unsafe { nil })
@@ -95,7 +97,7 @@ fn test_batch_forward_allows_advanced_kv_synced_len_and_catches_initial_mismatch
 	defer {
 		cancel_pipe.close()
 	}
-	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
+	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
 		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
 		stub_fwd)
 

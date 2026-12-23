@@ -12,6 +12,18 @@ import scheduler
 import substrate
 import sync.stdatomic
 
+fn helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+	if inp.is_prefill {
+		return scheduler.ForwardVerifyOutput{}
+	}
+	return scheduler.ForwardVerifyOutput{
+		accepted_count: 0
+		next_token:     u32(7)
+		finished:       false
+	}
+}
+
+
 // ---------------------------------------------------------------------------
 // 1. ev_draft + spec_adapt_k coordination non-collapse
 // ---------------------------------------------------------------------------
@@ -32,6 +44,7 @@ fn test_ev_draft_and_spec_adapt_k_coordination_non_collapse() {
 	mut pt := kv.new_page_table(64, 256, true, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_ev_draft_enabled(true)
 	sched.set_adapt_k_enabled(true)
 	sched.set_forward_fn(fn (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
@@ -236,6 +249,7 @@ fn test_radix_prefix_tokens_atomic_insert_and_eviction_consistency() {
 	mut pt := kv.new_page_table(32, 256, true, true)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	sched.set_milestone_hooks(
 		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
@@ -532,6 +546,7 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 	mut pt := kv.new_page_table(256, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	mut lp := scheduler.new_owner_loop(&sched, .serial)
 
@@ -702,6 +717,7 @@ fn test_d10_02_per_kernel_coverage_nvtx_stage_profiler_and_reset() {
 	mut pt := kv.new_page_table(64, 64, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	_ = sched.submit_request(scheduler.SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3, 4, 5, 6]

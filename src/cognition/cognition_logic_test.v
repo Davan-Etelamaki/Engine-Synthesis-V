@@ -58,13 +58,12 @@ fn test_xgrammar_cache_put_get_lru_and_clear() {
 	assert c.get('k4') != none
 	assert c.get('k5') != none
 
-	// Clear resets entries, order, stats, and vocab signature cache
+	// Clear resets entries, order, and stats
 	c.clear()
 	assert c.entries.len == 0
 	assert c.order.len == 0
 	hc, mc := c.stats()
 	assert hc == 0 && mc == 0
-	assert c.last_vocab_sig == 0
 }
 
 fn test_xgrammar_cache_cross_schema_reuse_and_tag_dispatcher() {

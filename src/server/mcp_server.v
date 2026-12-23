@@ -265,10 +265,23 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 					levels: [nbs]
 				}
 			}
-			graph := storage.build_pruned_csr_graph(nodes, 0, dim) or {
+			raw_graph := storage.build_pruned_csr_graph(nodes, 0, dim) or {
 				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
 			}
-			pmap := storage.build_passage_offset_map(raw_passages)
+			graph, relayout := storage.ldg_partition_and_relayout(&raw_graph, storage.LdgPartitionConfig{}) or {
+				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+			}
+			savings_ratio := graph.storage_savings_ratio(4)
+			mut relayout_passages := [][]u8{cap: raw_passages.len}
+			for new_id := 0; new_id < raw_passages.len; new_id++ {
+				orig_id := if new_id < relayout.new_to_old.len {
+					relayout.new_to_old[new_id]
+				} else {
+					new_id
+				}
+				relayout_passages << raw_passages[orig_id]
+			}
+			pmap := storage.build_passage_offset_map(relayout_passages)
 			q_vec := embed_bytes(query.bytes(), dim)
 			embed_fn := fn [dim, embed_bytes] (_ []int, batch_passages [][]u8) ![][]f32 {
 				mut out := [][]f32{cap: batch_passages.len}
@@ -289,10 +302,15 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				if hi > 0 {
 					hits_sb.write_u8(`,`)
 				}
-				hits_sb.write_string('{"passage_id":${hit.passage_id},"distance":${hit.distance:.6f}}')
+				orig_pid := if hit.passage_id >= 0 && hit.passage_id < relayout.new_to_old.len {
+					relayout.new_to_old[hit.passage_id]
+				} else {
+					hit.passage_id
+				}
+				hits_sb.write_string('{"passage_id":${orig_pid},"distance":${hit.distance:.6f}}')
 			}
 			hits_sb.write_u8(`]`)
-			body := '{"ok":true,"hits":${hits_sb.str()},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches}}'
+			body := '{"ok":true,"hits":${hits_sb.str()},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches},"storage_savings_ratio":${savings_ratio:.6f},"cut_edges_before":${relayout.cut_edges_before},"cut_edges_after":${relayout.cut_edges_after},"num_blocks":${relayout.num_blocks}}'
 			return mcp_tool_result(id_json, body, false)
 		}
 		else {

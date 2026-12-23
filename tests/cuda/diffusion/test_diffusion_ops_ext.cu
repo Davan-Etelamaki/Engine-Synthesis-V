@@ -647,7 +647,10 @@ static void test_scatter_kv_pair(cudaStream_t s, bool quick) {
 
     const int64_t rf_n = quick ? 262144 : 1048576;
     GuardedBuf<__nv_bfloat16> rk_d(rf_n * 2), rv_d(rf_n * 2), rk_c(rf_n), rv_c(rf_n), rk_u(rf_n), rv_u(rf_n);
-    zero_buf_bf16(rk_c); zero_buf_bf16(rv_c); zero_buf_bf16(rk_u); zero_buf_bf16(rv_u);
+    zero_buf_bf16(rk_c);
+    zero_buf_bf16(rv_c);
+    zero_buf_bf16(rk_u);
+    zero_buf_bf16(rv_u);
     const double bytes_moved = static_cast<double>(rf_n) * 8.0 * sizeof(__nv_bfloat16);
     const RooflineMetrics rm = measure_roofline_stream(s, 2, 10, bytes_moved, [&]() {
         ES_CHECK(es_diff_scatter_kv_pair_bf16(rk_d.ptr(), rv_d.ptr(), rk_c.cptr(), rv_c.cptr(),
@@ -755,7 +758,9 @@ static void test_pack_control_129(cudaStream_t s, bool quick) {
     const int32_t rhw = quick ? 1024 : 4096;
     GuardedBuf<__nv_bfloat16> rc(static_cast<size_t>(kZ) * rhw), ri(static_cast<size_t>(kZ) * rhw), ro(static_cast<size_t>(rhw) * kOutCh);
     GuardedBuf<float> rm_buf(rhw);
-    zero_buf_bf16(rc); zero_buf_bf16(ri); zero_buf_f32(rm_buf);
+    zero_buf_bf16(rc);
+    zero_buf_bf16(ri);
+    zero_buf_f32(rm_buf);
     const double bytes = static_cast<double>(rhw) * (kZ * 2 + kOutCh) * sizeof(__nv_bfloat16) + rhw * sizeof(float);
     const RooflineMetrics rm = measure_roofline_stream(s, 2, 10, bytes, [&]() {
         ES_CHECK(es_diff_pack_control_129_bf16(rc.cptr(), rm_buf.cptr(), ri.cptr(), ro.ptr(), kZ, rhw, s));
@@ -921,7 +926,9 @@ static void test_pag_and_cfg_zero_star(cudaStream_t s, bool quick) {
             hu[pad + i] = rng.uniform(-3.0f, 3.0f);
             hp[pad + i] = rng.uniform(-3.0f, 3.0f);
         }
-        d_c.upload(hc); d_u.upload(hu); d_p.upload(hp);
+        d_c.upload(hc);
+        d_u.upload(hu);
+        d_p.upload(hp);
         poison_f32_qnan_and_verify(d_o);
 
         const float* pc = d_c.cptr() + pad;
@@ -1022,7 +1029,9 @@ static void test_pag_and_cfg_zero_star(cudaStream_t s, bool quick) {
     const int64_t rf_n = quick ? 262144 : 1048576;
     GuardedBuf<float> rc(rf_n), ru(rf_n), rp(rf_n), ro(rf_n);
     GuardedBuf<double> rtmp(2);
-    zero_buf_f32(rc); zero_buf_f32(ru); zero_buf_f32(rp);
+    zero_buf_f32(rc);
+    zero_buf_f32(ru);
+    zero_buf_f32(rp);
     const double pag_bytes = static_cast<double>(rf_n) * 4.0 * sizeof(float);
     const RooflineMetrics rm_pag = measure_roofline_stream(s, 2, 10, pag_bytes, [&]() {
         ES_CHECK(es_diff_pag_combine_f32(rc.cptr(), ru.cptr(), rp.cptr(), ro.ptr(), 4.0f, 1.5f, rf_n, s));

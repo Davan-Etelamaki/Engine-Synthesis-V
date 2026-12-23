@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scope: Whole-repo static agentic-safety gate suite (pure bash/awk/POSIX tools;
+# Scope: Whole-repo static agentic-safety gate suite (pure bash implementation;
 # zero dynamic scripting interpreters, zero SKIP_* bypasses).
 # - Check 1 (raw_struct_ptr_eq): forbids raw struct-pointer == / != comparisons
 #   across non-test src/**/*.v (must wrap in voidptr(...)). Two-pass type-aware
@@ -90,710 +90,19 @@ CHECK4_LEGACY_RATCHET=(
     "kernels/cuda/ops/sample_spec_gumbel.cu:ws->topk_done:2"
 )
 
-check_1_raw_struct_ptr_eq() {
-    local root="$1"
-    shift
-    local v_files=("$@")
-    if [[ "${#v_files[@]}" -eq 0 ]]; then
-        echo "raw_struct_ptr_eq: FAIL (0 non-test src/**/*.v files scanned)" >&2
-        return 1
-    fi
-    local tmp_syms
-    tmp_syms="$(mktemp)"
-    asg_register_tmp "${tmp_syms}"
+# shellcheck source=../lib/agentic_safety_gates_lib.sh
+source "${DEFAULT_REPO_ROOT}/scripts/lib/agentic_safety_gates_lib.sh"
 
-    # Pass 1: collect struct declarations and pointer-to-struct fields.
-    awk '
-        function strip_code(line,    out, i, n, ch, nxt) {
-            out = ""; i = 1; n = length(line)
-            while (i <= n) {
-                ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (in_block) { if (ch == "*" && nxt == "/") { in_block = 0; i += 2 } else i++; continue }
-                if (in_sq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\x27") in_sq = 0
-                    i++
-                    continue
-                }
-                if (in_dq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\"") in_dq = 0
-                    i++
-                    continue
-                }
-                if (ch == "/" && nxt == "/") break
-                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
-                if (ch == "\x27") { in_sq = 1; i++; continue }
-                if (ch == "\"") { in_dq = 1; i++; continue }
-                out = out ch; i++
-            }
-            return out
-        }
-        FNR == 1 {
-            in_block = 0
-            in_sq = 0
-            in_dq = 0
-            in_struct = 0
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw); c = strip_code(raw)
-            if (c ~ /^[ \t]*(pub[ \t]+)?struct[ \t]+[A-Z][A-Za-z0-9_]*/) {
-                tmp = c; sub(/^[ \t]*(pub[ \t]+)?struct[ \t]+/, "", tmp)
-                sub(/[^A-Za-z0-9_].*$/, "", tmp)
-                if (tmp != "" && !(tmp in seen_s)) { seen_s[tmp] = 1; print "S:" tmp }
-                in_struct = (index(c, "{") > 0 && index(c, "}") == 0) ? 1 : 0
-            } else if (in_struct) {
-                if (c ~ /^[ \t]*\}/) { in_struct = 0 }
-                else if (c ~ /^[ \t]*[a-z_][A-Za-z0-9_]*[ \t]+(\?)?&[A-Z][A-Za-z0-9_]*([ \t]*$|[ \t]*=)/) {
-                    t = c; gsub(/^[ \t]+/, "", t)
-                    split(t, a, /[ \t]+/)
-                    fnm = a[1]
-                    fty = a[2]
-                    sub(/^\?&?/, "", fty)
-                    sub(/^&/, "", fty)
-                    if (fnm != "" && fty != "") {
-                        k = "F:" fnm ":" fty
-                        if (!(k in seen_f)) { seen_f[k] = 1; print k }
-                    }
-                }
-            }
-        }
-    ' "${v_files[@]}" > "${tmp_syms}"
-
-    # Pass 2: flag raw == / != between two struct-pointer operands (unless voidptr(...) or nil/none).
-    local hits=""
-    local rc=0
-    set +e
-    hits="$(awk -v root="${root}" '
-        function strip_code(line,    out, i, n, ch, nxt) {
-            out = ""; i = 1; n = length(line)
-            while (i <= n) {
-                ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (in_block) { if (ch == "*" && nxt == "/") { in_block = 0; i += 2 } else i++; continue }
-                if (in_sq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\x27") in_sq = 0
-                    i++
-                    continue
-                }
-                if (in_dq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\"") in_dq = 0
-                    i++
-                    continue
-                }
-                if (ch == "/" && nxt == "/") break
-                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
-                if (ch == "\x27") { in_sq = 1; i++; continue }
-                if (ch == "\"") { in_dq = 1; i++; continue }
-                out = out ch; i++
-            }
-            return out
-        }
-        function is_name_ptr_cand(id,    lf) {
-            if (id == "") return 0
-            lf = id; sub(/^.*\./, "", lf)
-            if (lf !~ /^(cross_kv|text_kv|kv|cache|scope|weights|rt|buf)[A-Za-z0-9_]*$/) return 0
-            return (lf ~ /_(ptr|gen|id|len|cap|capacity|active|key|hash|epoch|valid|count|size|bytes|mode|kind|idx|bits|pos_idx|dim|dims|flag|ok|err|stride|offset|scale|eps|dtype|layout|shape|name|path|tag|type|num|min|max|val|sum|norm|std|mean|codec)$/) ? 0 : 1
-        }
-        function count_braces(s,    i, n, ch, d) {
-            d = 0; n = length(s)
-            for (i = 1; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (ch == "{") d++
-                else if (ch == "}") d--
-            }
-            return d
-        }
-        function parse_fn_ptrs(sig,    s, tok, a, fty) {
-            delete fn_ptrs
-            s = sig
-            while (match(s, /(mut[ \t]+)?([a-z_][A-Za-z0-9_]*)[ \t]+(\?&|&)([A-Z][A-Za-z0-9_]*)/)) {
-                tok = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
-                sub(/^mut[ \t]+/, "", tok)
-                split(tok, a, /[ \t]+/)
-                fty = a[2]; sub(/^(\?&|&)/, "", fty)
-                if (a[1] != "" && (fty in structs)) fn_ptrs[a[1]] = fty
-            }
-            s = sig
-            while (match(s, /mut[ \t]+([a-z_][A-Za-z0-9_]*)[ \t]+([A-Z][A-Za-z0-9_]*)/)) {
-                tok = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
-                sub(/^mut[ \t]+/, "", tok)
-                split(tok, a, /[ \t]+/)
-                if (a[1] != "" && (a[2] in structs)) fn_ptrs[a[1]] = a[2]
-            }
-        }
-        NR == FNR {
-            if ($0 ~ /^S:/) { structs[substr($0, 3)] = 1 }
-            else if ($0 ~ /^F:/) {
-                split($0, p, ":")
-                ptr_field_cnt[p[2]]++
-                ptr_field_type[p[2]] = p[3]
-            }
-            next
-        }
-        {
-            if (FNR == 1) {
-                in_block = 0
-                in_sq = 0
-                in_dq = 0
-                in_fn = 0
-                in_sig = 0
-                sig = ""
-                fn_depth = 0
-                delete fn_ptrs
-                rel = FILENAME
-                if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-            }
-            raw = $0
-            sub(/\r$/, "", raw)
-            trimmed = raw
-            gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-            c = strip_code(raw)
-            if (!in_fn && !in_sig && c ~ /^[ \t]*(pub[ \t]+)?fn[ \t]+/) {
-                in_sig = 1; sig = c
-            } else if (in_sig) {
-                sig = sig " " c
-            }
-            if (in_sig) {
-                if (index(c, "{") > 0) {
-                    parse_fn_ptrs(sig)
-                    in_sig = 0; in_fn = 1; fn_depth = count_braces(c)
-                    if (fn_depth <= 0) { in_fn = 0; delete fn_ptrs }
-                }
-                next
-            }
-            if (in_fn) {
-                scan = c
-                while (match(scan, /[!=]=/)) {
-                    lhs = substr(scan, 1, RSTART - 1); rhs = substr(scan, RSTART + 2); scan = rhs
-                    if (lhs ~ /(^|[^A-Za-z0-9_])voidptr[ \t]*\([^)]*\)[ \t]*$/ || rhs ~ /^[ \t]*voidptr[ \t]*\(/) continue
-                    if (lhs ~ /(^|[^A-Za-z0-9_])(unsafe[ \t]*\{[ \t]*nil[ \t]*\}|nil|none)[ \t]*$/ || rhs ~ /^[ \t]*(unsafe[ \t]*\{[ \t]*nil[ \t]*\}|nil|none)([^A-Za-z0-9_]|$)/) continue
-                    lid = ""
-                    rid = ""
-                    lt = lhs
-                    gsub(/[ \t]+$/, "", lt)
-                    rt = rhs
-                    gsub(/^[ \t]+/, "", rt)
-                    if (match(lt, /[A-Za-z_][A-Za-z0-9_.]*$/)) lid = substr(lt, RSTART, RLENGTH)
-                    if (match(rt, /^[A-Za-z_][A-Za-z0-9_.]*/)) rid = substr(rt, RSTART, RLENGTH)
-                    l_base = lid
-                    sub(/\..*$/, "", l_base)
-                    l_leaf = lid
-                    sub(/^.*\./, "", l_leaf)
-                    r_base = rid
-                    sub(/\..*$/, "", r_base)
-                    r_leaf = rid
-                    sub(/^.*\./, "", r_leaf)
-                    l_typed = ((lid == l_base && (l_base in fn_ptrs)) || (lid ~ /\./ && (l_leaf in ptr_field_cnt) && (ptr_field_type[l_leaf] in structs)))
-                    r_typed = ((rid == r_base && (r_base in fn_ptrs)) || (rid ~ /\./ && (r_leaf in ptr_field_cnt) && (ptr_field_type[r_leaf] in structs)))
-                    if ((l_typed && r_typed) || (is_name_ptr_cand(lid) && is_name_ptr_cand(rid))) {
-                        printf "  %s:%d: [%s vs %s; wrap in voidptr(...)] %s\n", rel, FNR, lid, rid, trimmed
-                        fails++
-                    }
-                }
-                fn_depth += count_braces(c)
-                if (fn_depth <= 0) { in_fn = 0; delete fn_ptrs }
-            }
-        }
-        END { if (fails > 0) exit 1 }
-    ' "${tmp_syms}" "${v_files[@]}" 2>&1)"
-    rc=$?
-    set -e
-    if [[ "${rc}" -ne 0 ]]; then
-        local cnt
-        cnt="$(printf '%s\n' "${hits}" | wc -l | tr -d ' ')"
-        echo "raw_struct_ptr_eq: FAIL count=${cnt}" >&2
-        printf '%s\n' "${hits}" >&2
-        return 1
-    fi
-    echo "raw_struct_ptr_eq: 0"
+_asg_b64_sha256() {
+    local file="$1"
+    local prefix="$2"
+    local b64=""
+    b64="$(awk -F"'" -v pfx="${prefix}" 'index($0, pfx) == 1 { if (NF >= 2) print $2; exit }' "${file}")"
+    [[ -n "${b64}" ]] || return 2
+    local dec_hash=""
+    dec_hash="$(printf '%s' "${b64}" | base64 -d | sha256sum)" || return 3
+    _ASG_DEC_SHA="${dec_hash%% *}"
     return 0
-}
-
-check_2_gpu_ptr_truncation() {
-    local root="$1"
-    shift
-    local v_files=("$@")
-    if [[ "${#v_files[@]}" -eq 0 ]]; then
-        echo "gpu_ptr_truncation: FAIL (0 non-test src/**/*.v files scanned)" >&2
-        return 1
-    fi
-    local hits=""
-    local rc=0
-    set +e
-    hits="$(awk -v root="${root}" '
-        function strip_code(line,    out, i, n, ch, nxt) {
-            out = ""; i = 1; n = length(line)
-            while (i <= n) {
-                ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (in_block) { if (ch == "*" && nxt == "/") { in_block = 0; i += 2 } else i++; continue }
-                if (in_sq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\x27") in_sq = 0
-                    i++
-                    continue
-                }
-                if (in_dq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\"") in_dq = 0
-                    i++
-                    continue
-                }
-                if (ch == "/" && nxt == "/") break
-                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
-                if (ch == "\x27") { in_sq = 1; i++; continue }
-                if (ch == "\"") { in_dq = 1; i++; continue }
-                out = out ch; i++
-            }
-            return out
-        }
-        function extract_arg(s, start_paren,    i, n, d, ch) {
-            n = length(s); d = 0
-            for (i = start_paren; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (ch == "(") d++
-                else if (ch == ")") { d--; if (d == 0) return substr(s, start_paren + 1, i - start_paren - 1) }
-            }
-            return substr(s, start_paren + 1)
-        }
-        function unwrap_int_cast(expr,    t, p, i, n, d, ch, balanced) {
-            t = expr; gsub(/^[ \t]+|[ \t]+$/, "", t)
-            while (match(t, /^(u64|i64|usize|isize|uintptr|voidptr)[ \t]*\(/)) {
-                p = RLENGTH
-                n = length(t); d = 0; balanced = 0
-                for (i = p; i <= n; i++) {
-                    ch = substr(t, i, 1)
-                    if (ch == "(") d++
-                    else if (ch == ")") { d--; if (d == 0) { if (i == n) balanced = 1; break } }
-                }
-                if (!balanced) break
-                t = substr(t, p + 1, n - p - 1)
-                gsub(/^[ \t]+|[ \t]+$/, "", t)
-            }
-            return t
-        }
-        FNR == 1 {
-            in_block = 0; in_sq = 0; in_dq = 0
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0
-            sub(/\r$/, "", raw)
-            trimmed = raw
-            gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-            c = strip_code(raw)
-            rem = c
-            while (match(rem, /(^|[^A-Za-z0-9_])(uint|u32|int|i32)[ \t]*\(/)) {
-                mstart = RSTART; mlen = RLENGTH
-                pre_str = substr(rem, 1, mstart - 1)
-                first_ch = substr(rem, mstart, 1)
-                paren_pos = mstart + mlen - 1
-                arg = extract_arg(rem, paren_pos)
-                rem = substr(rem, paren_pos + 1)
-                if (first_ch == "&" || pre_str ~ /&[ \t]*$/) continue
-                t = unwrap_int_cast(arg)
-                if (t !~ /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/) continue
-                leaf = t; sub(/^.*\./, "", leaf)
-                if (leaf ~ /^d_(len|count|cnt|cap|capacity|size|bytes|idx|index|dim|dims|model|head|heads|ff|inner|state|conv|k|v|out_dim|in_dim|vocab|layers|stride|strides|offset|off|pos|val|num|min|max|mode|kind|flag|flags|id|ids|ver|version|gen|epoch|rank|step|steps|depth|width|height|rows|cols|tile|chunk|block|page|pages|shift|mask|align|pad|gap|span|end|start|begin|first|last|old|new|hit|hits|miss|misses|free|used|avail|total|bits|rate|score|prob|loss|eps|scale|norm|sum|mean|std|temp|seed|ratio|freq|code|port|ok|err|valid|ready|dirty|done|active|enabled|disabled)$/) continue
-                if (leaf ~ /^(d_[A-Za-z0-9_]+|[A-Za-z0-9_]*_ptr|[A-Za-z0-9_]*_mat|dev_ptr)$/) {
-                    printf "  %s:%d: [64-bit pointer truncation on %s] %s\n", rel, FNR, t, trimmed
-                    fails++
-                }
-            }
-        }
-        END { if (fails > 0) exit 1 }
-    ' "${v_files[@]}" 2>&1)"
-    rc=$?
-    set -e
-    if [[ "${rc}" -ne 0 ]]; then
-        local cnt
-        cnt="$(printf '%s\n' "${hits}" | wc -l | tr -d ' ')"
-        echo "gpu_ptr_truncation: FAIL count=${cnt}" >&2
-        printf '%s\n' "${hits}" >&2
-        return 1
-    fi
-    echo "gpu_ptr_truncation: 0"
-    return 0
-}
-
-check_3_v_mut_param_reassign() {
-    local root="$1"
-    shift
-    local v_files=("$@")
-    if [[ "${#v_files[@]}" -eq 0 ]]; then
-        echo "v_mut_param_reassign: FAIL (0 non-test src/**/*.v files scanned)" >&2
-        return 1
-    fi
-    local hits=""
-    local rc=0
-    set +e
-    hits="$(awk -v root="${root}" '
-        function strip_code(line,    out, i, n, ch, nxt) {
-            out = ""; i = 1; n = length(line)
-            while (i <= n) {
-                ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (in_block) { if (ch == "*" && nxt == "/") { in_block = 0; i += 2 } else i++; continue }
-                if (in_sq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\x27") in_sq = 0
-                    i++
-                    continue
-                }
-                if (in_dq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\"") in_dq = 0
-                    i++
-                    continue
-                }
-                if (ch == "/" && nxt == "/") break
-                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
-                if (ch == "\x27") { in_sq = 1; i++; continue }
-                if (ch == "\"") { in_dq = 1; i++; continue }
-                out = out ch; i++
-            }
-            return out
-        }
-        function count_braces(s,    i, n, ch, d) {
-            d = 0; n = length(s)
-            for (i = 1; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (ch == "{") d++
-                else if (ch == "}") d--
-            }
-            return d
-        }
-        function parse_mut_params(sig,    s, part, name, typ) {
-            delete mut_params; n_mut = 0
-            s = sig
-            while (match(s, /mut[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+[^,)]+/)) {
-                part = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
-                sub(/^mut[ \t]+/, "", part)
-                if (match(part, /^[A-Za-z_][A-Za-z0-9_]*/)) {
-                    name = substr(part, RSTART, RLENGTH)
-                    typ = substr(part, RSTART + RLENGTH)
-                    gsub(/^[ \t]+|[ \t]+$/, "", typ)
-                    if (typ ~ /^(int|i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|f32|f64|bool|string|rune|byte|char|voidptr|&\?|\[\]|map\[)/) continue
-                    mut_params[name] = typ
-                    n_mut++
-                }
-            }
-        }
-        function scan_stmts(line,    ns, stmts, i, st, kv) {
-            if (n_mut < 2) return
-            ns = split(line, stmts, /[;{}]/)
-            for (i = 1; i <= ns; i++) {
-                st = stmts[i]; gsub(/^[ \t]+|[ \t]+$/, "", st)
-                if (st ~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*[A-Za-z_][A-Za-z0-9_]*$/) {
-                    split(st, kv, /[ \t]*=[ \t]*/)
-                    if ((kv[1] in mut_params) && (kv[2] in mut_params)) {
-                        printf "  %s:%d: [mut struct param reassignment %s (%s) = %s (%s)] %s\n", rel, FNR, kv[1], mut_params[kv[1]], kv[2], mut_params[kv[2]], trimmed
-                        fails++
-                    }
-                }
-            }
-        }
-        FNR == 1 {
-            in_block = 0
-            in_sq = 0
-            in_dq = 0
-            in_fn = 0
-            in_sig = 0
-            sig = ""
-            depth = 0
-            n_mut = 0
-            delete mut_params
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0
-            sub(/\r$/, "", raw)
-            trimmed = raw
-            gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-            c = strip_code(raw)
-            if (!in_fn && !in_sig && c ~ /^[ \t]*(pub[ \t]+)?fn[ \t]+/) {
-                in_sig = 1; sig = c
-            } else if (in_sig) {
-                sig = sig " " c
-            }
-            if (in_sig) {
-                if (index(c, "{") > 0) {
-                    parse_mut_params(sig)
-                    in_sig = 0; in_fn = 1; depth = count_braces(c)
-                    body_tail = c; sub(/^[^{]*\{/, "", body_tail)
-                    if (body_tail != "") scan_stmts(body_tail)
-                    if (depth <= 0) { in_fn = 0; n_mut = 0; delete mut_params }
-                }
-                next
-            }
-            if (in_fn) {
-                scan_stmts(c)
-                depth += count_braces(c)
-                if (depth <= 0) { in_fn = 0; n_mut = 0; delete mut_params }
-            }
-        }
-        END { if (fails > 0) exit 1 }
-    ' "${v_files[@]}" 2>&1)"
-    rc=$?
-    set -e
-    if [[ "${rc}" -ne 0 ]]; then
-        local cnt
-        cnt="$(printf '%s\n' "${hits}" | wc -l | tr -d ' ')"
-        echo "v_mut_param_reassign: FAIL count=${cnt}" >&2
-        printf '%s\n' "${hits}" >&2
-        return 1
-    fi
-    echo "v_mut_param_reassign: 0"
-    return 0
-}
-
-evaluate_check4_ratchet() {
-    local raw_hits="$1"
-    shift
-    local -a ratchet_entries=("$@")
-
-    local tmp_hits tmp_bl
-    tmp_hits="$(mktemp)"
-    tmp_bl="$(mktemp)"
-    asg_register_tmp "${tmp_hits}"
-    asg_register_tmp "${tmp_bl}"
-    printf '%s\n' "${raw_hits}" > "${tmp_hits}"
-    if [[ "${#ratchet_entries[@]}" -gt 0 ]]; then
-        printf '%s\n' "${ratchet_entries[@]}" > "${tmp_bl}"
-    fi
-
-    local out="" rc=0 had_e=0
-    [[ $- == *e* ]] && had_e=1
-    set +e
-    out="$(awk -v bl_file="${tmp_bl}" '
-        FILENAME == bl_file {
-            if ($0 == "") next
-            n = split($0, p, ":")
-            if (n >= 3) {
-                cnt = p[n] + 0
-                key = p[1]
-                for (i = 2; i < n; i++) key = key ":" p[i]
-                bl[key] = cnt
-            }
-            next
-        }
-        {
-            if ($0 == "") next
-            # Format: rel:line:var:trimmed
-            n = split($0, p, ":")
-            if (n < 3) next
-            rel = p[1]; ln = p[2]; var = p[3]
-            key = rel ":" var
-            cur[key]++
-            if (samples[key] == "") samples[key] = rel ":" ln
-            else samples[key] = samples[key] "," ln
-        }
-        END {
-            fails = 0
-            new_cnt = 0
-            stale_cnt = 0
-            legacy_tot = 0
-            for (k in cur) {
-                legacy_tot += cur[k]
-                if (!(k in bl)) {
-                    printf "NEW:  %s (count=%d, lines=%s)\n", k, cur[k], samples[k]
-                    fails++; new_cnt++
-                } else if (cur[k] > bl[k]) {
-                    printf "GROW: %s (count=%d > baseline=%d, lines=%s)\n", k, cur[k], bl[k], samples[k]
-                    fails++; new_cnt++
-                }
-            }
-            for (k in bl) {
-                c = (k in cur) ? cur[k] : 0
-                if (c < bl[k]) {
-                    printf "STALE: %s (count=%d < baseline=%d; shrink ratchet)\n", k, c, bl[k]
-                    fails++; stale_cnt++
-                }
-            }
-            printf "SUMMARY:total=%d:new_or_grow=%d:stale=%d\n", legacy_tot, new_cnt, stale_cnt
-            if (fails > 0) exit 1
-        }
-    ' "${tmp_bl}" "${tmp_hits}" 2>&1)"
-    rc=$?
-    [[ "${had_e}" -eq 1 ]] && set -e
-    if [[ "${rc}" -ne 0 ]]; then
-        echo "cuda_nonatomic_atomic_assign: FAIL" >&2
-        grep -v '^SUMMARY:' <<< "${out}" >&2 || true
-        return 1
-    fi
-    local summary
-    summary="$(grep '^SUMMARY:' <<< "${out}" | tail -n 1 || echo 'SUMMARY:total=0:new_or_grow=0:stale=0')"
-    local total
-    total="$(awk -F: '{print $2}' <<< "${summary}" | cut -d= -f2)"
-    if [[ "${total}" -gt 0 ]]; then
-        echo "cuda_nonatomic_atomic_assign: PASS (legacy_ratcheted=${total}, new=0, stale=0)"
-    else
-        echo "cuda_nonatomic_atomic_assign: 0"
-    fi
-    return 0
-}
-
-check_4_cuda_nonatomic_atomic_assign() {
-    local root="$1"
-    local use_ratchet="$2"
-    local cu_dir="${root}/kernels/cuda"
-    if [[ ! -d "${cu_dir}" ]]; then
-        echo "cuda_nonatomic_atomic_assign: FAIL (missing ${cu_dir})" >&2
-        return 1
-    fi
-    local cu_files=() f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && cu_files+=("${f}")
-    done < <(find "${cu_dir}" -type f -name '*.cu' | sort)
-    if [[ "${#cu_files[@]}" -eq 0 ]]; then
-        echo "cuda_nonatomic_atomic_assign: FAIL (0 kernels/cuda/**/*.cu files scanned)" >&2
-        return 1
-    fi
-    local raw_hits
-    raw_hits="$(awk -v root="${root}" '
-        function strip_code(line,    out, i, n, ch, nxt) {
-            out = ""; i = 1; n = length(line)
-            while (i <= n) {
-                ch = substr(line, i, 1); nxt = (i < n) ? substr(line, i + 1, 1) : ""
-                if (in_block) { if (ch == "*" && nxt == "/") { in_block = 0; i += 2 } else i++; continue }
-                if (in_sq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\x27") in_sq = 0
-                    i++
-                    continue
-                }
-                if (in_dq) {
-                    if (ch == "\\" && i < n) { i += 2; continue }
-                    if (ch == "\"") in_dq = 0
-                    i++
-                    continue
-                }
-                if (ch == "/" && nxt == "/") break
-                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
-                if (ch == "\x27") { in_sq = 1; i++; continue }
-                if (ch == "\"") { in_dq = 1; i++; continue }
-                out = out ch; i++
-            }
-            return out
-        }
-        function count_braces(s,    i, n, ch, d) {
-            d = 0; n = length(s)
-            for (i = 1; i <= n; i++) {
-                ch = substr(s, i, 1)
-                if (ch == "{") d++
-                else if (ch == "}") d--
-            }
-            return d
-        }
-        function norm_target(expr,    t) {
-            t = expr; gsub(/^[ \t]+|[ \t]+$/, "", t)
-            while (t ~ /^(reinterpret_cast|static_cast|const_cast)<[^>]*>[ \t]*\(/) {
-                sub(/^(reinterpret_cast|static_cast|const_cast)<[^>]*>[ \t]*\(/, "", t)
-                sub(/\)[ \t]*$/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t)
-            }
-            while (t ~ /^\([^()]*\*[ \t]*\)[ \t]*/) {
-                sub(/^\([^()]*\*[ \t]*\)[ \t]*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t)
-            }
-            if (t ~ /^&/) sub(/^&[ \t]*/, "", t)
-            return t
-        }
-        function base_var(expr,    t) {
-            t = expr; gsub(/^[ \t]+|[ \t]+$/, "", t)
-            sub(/\[.*$/, "", t)
-            if (match(t, /^[A-Za-z_][A-Za-z0-9_]*((->|\.)[A-Za-z_][A-Za-z0-9_]*)*/)) {
-                return substr(t, RSTART, RLENGTH)
-            }
-            return ""
-        }
-        function flush_kernel(    i, tname) {
-            if (k_natomic == 0 || k_nassign == 0) return
-            for (i = 1; i <= k_nassign; i++) {
-                tname = assign_base[i]
-                if (tname != "" && (tname in atomic_bases)) {
-                    printf "%s:%d:%s\n", rel, assign_line[i], tname
-                }
-            }
-        }
-        function reset_kernel() {
-            delete atomic_bases; delete assign_base; delete assign_line
-            k_natomic = 0; k_nassign = 0
-        }
-        FNR == 1 {
-            if (in_k) flush_kernel()
-            reset_kernel()
-            in_block = 0
-            in_sq = 0
-            in_dq = 0
-            in_k = 0
-            k_pending = 0
-            depth = 0
-            hdr = ""
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw); c = strip_code(raw)
-            if (!in_k && !k_pending && c ~ /(^|[^A-Za-z0-9_])__global__([^A-Za-z0-9_]|$)/) {
-                k_pending = 1; hdr = c
-            } else if (k_pending) {
-                hdr = hdr " " c
-            }
-            if (k_pending) {
-                if (index(c, ";") > 0 && index(c, "{") == 0) { k_pending = 0; hdr = ""; next }
-                if (index(c, "{") > 0) {
-                    in_k = 1; k_pending = 0; depth = count_braces(c)
-                    if (depth <= 0) { flush_kernel(); reset_kernel(); in_k = 0 }
-                }
-                next
-            }
-            if (in_k) {
-                s = c
-                while (match(s, /(^|[^A-Za-z0-9_])atomicAdd[ \t]*\(/)) {
-                    s = substr(s, RSTART + RLENGTH)
-                    p = 0; arg1 = ""
-                    for (ii = 1; ii <= length(s); ii++) {
-                        ch = substr(s, ii, 1)
-                        if (ch == "(") p++
-                        else if (ch == ")") { if (p == 0) break; p-- }
-                        else if (ch == "," && p == 0) break
-                        arg1 = arg1 ch
-                    }
-                    bv = base_var(norm_target(arg1))
-                    if (bv != "") {
-                        if (!(bv in atomic_bases)) atomic_bases[bv] = FNR
-                        k_natomic++
-                    }
-                }
-                rem = c
-                while (match(rem, /[^=!<>+\-*/%&|^]=[^=]/)) {
-                    lhs = substr(rem, 1, RSTART)
-                    rem = substr(rem, RSTART + 2)
-                    sub(/^.*[;{}]/, "", lhs)
-                    if (lhs ~ /(^|[^A-Za-z0-9_])for[ \t]*\(/) continue
-                    gsub(/^[ \t]+|[ \t]+$/, "", lhs)
-                    is_deref = 0
-                    if (lhs ~ /^\*/) { is_deref = 1; sub(/^\*[ \t]*/, "", lhs) }
-                    lt = lhs; gsub(/\[[^\]]*\]/, "", lt)
-                    if (lt ~ /[ \t]/) continue
-                    bv = base_var(lhs)
-                    if (bv != "" && (is_deref || index(lhs, "[") > 0 || index(lhs, "->") > 0 || index(lhs, ".") > 0 || lhs ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) {
-                        k_nassign++; assign_base[k_nassign] = bv; assign_line[k_nassign] = FNR
-                    }
-                }
-                depth += count_braces(c)
-                if (depth <= 0) { flush_kernel(); reset_kernel(); in_k = 0 }
-            }
-        }
-        END { if (in_k) flush_kernel() }
-    ' "${cu_files[@]}")"
-
-    if [[ "${use_ratchet}" -eq 1 ]]; then
-        evaluate_check4_ratchet "${raw_hits}" "${CHECK4_LEGACY_RATCHET[@]}"
-    else
-        evaluate_check4_ratchet "${raw_hits}"
-    fi
 }
 
 check_5_admin_assets_sync() {
@@ -811,25 +120,32 @@ check_5_admin_assets_sync() {
     done
     [[ "${missing}" -eq 0 ]] || return 1
 
-    local html_b64 js_b64
-    html_b64="$(awk -F"'" '/^const admin_html_b64 = / { print $2; exit }' "${assets}")"
-    js_b64="$(awk -F"'" '/^const admin_js_b64 = / { print $2; exit }' "${assets}")"
-    if [[ -z "${html_b64}" || -z "${js_b64}" ]]; then
+    local html_src_sha js_src_sha html_dec_sha js_dec_sha sha_out rc=0
+    sha_out="$(sha256sum "${html}")"
+    html_src_sha="${sha_out%% *}"
+    sha_out="$(sha256sum "${js}")"
+    js_src_sha="${sha_out%% *}"
+
+    _asg_b64_sha256 "${assets}" "const admin_html_b64 = " || rc=$?
+    if [[ "${rc}" -eq 2 ]]; then
         echo "admin_assets_sync: FAIL (missing admin_html_b64 or admin_js_b64 constant)" >&2
         return 1
-    fi
-
-    local html_src_sha js_src_sha html_dec_sha js_dec_sha
-    html_src_sha="$(sha256sum "${html}" | awk '{print $1}')"
-    js_src_sha="$(sha256sum "${js}" | awk '{print $1}')"
-    if ! html_dec_sha="$(printf '%s' "${html_b64}" | base64 -d | sha256sum | awk '{print $1}')"; then
+    elif [[ "${rc}" -ne 0 ]]; then
         echo "admin_assets_sync: FAIL (invalid base64 in admin_html_b64)" >&2
         return 1
     fi
-    if ! js_dec_sha="$(printf '%s' "${js_b64}" | base64 -d | sha256sum | awk '{print $1}')"; then
+    html_dec_sha="${_ASG_DEC_SHA}"
+
+    rc=0
+    _asg_b64_sha256 "${assets}" "const admin_js_b64 = " || rc=$?
+    if [[ "${rc}" -eq 2 ]]; then
+        echo "admin_assets_sync: FAIL (missing admin_html_b64 or admin_js_b64 constant)" >&2
+        return 1
+    elif [[ "${rc}" -ne 0 ]]; then
         echo "admin_assets_sync: FAIL (invalid base64 in admin_js_b64)" >&2
         return 1
     fi
+    js_dec_sha="${_ASG_DEC_SHA}"
 
     local fail=0
     if [[ "${html_src_sha}" != "${html_dec_sha}" ]]; then
@@ -845,6 +161,162 @@ check_5_admin_assets_sync() {
     return 0
 }
 
+_asg_check6_html() {
+    local html="$1"
+    LC_ALL=C awk '
+        BEGIN {
+            req[1] = "img_ai_edit_run_btn"
+            req[2] = "img_drawer_gen_settings"
+            req[3] = "img_drawer_prompt_tools"
+            req[4] = "img_drawer_canvas_tools"
+            req[5] = "img_canvas_toggle_btn"
+            dups = 0; open_d = 0; close_d = 0
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            s = line
+            while (match(s, /(^|[^A-Za-z0-9_-])id="[^"]+"/)) {
+                m = substr(s, RSTART, RLENGTH)
+                s = substr(s, RSTART + RLENGTH)
+                sub(/^.*id="/, "", m)
+                sub(/"$/, "", m)
+                id_cnt[m]++
+                if (id_cnt[m] == 2) {
+                    printf "  web/admin.html:%d: duplicate id=\"%s\"\n", FNR, m
+                    dups++
+                }
+            }
+            s = line
+            while (match(s, /<details([ \t>]|$)/)) {
+                s = substr(s, RSTART + RLENGTH)
+                open_d++
+            }
+            s = line
+            while (match(s, /<\/details[ \t]*>/)) {
+                s = substr(s, RSTART + RLENGTH)
+                close_d++
+            }
+        }
+        END {
+            errs = dups
+            if (open_d != close_d) {
+                printf "  web/admin.html: unbalanced <details> open=%d close=%d\n", open_d, close_d
+                errs++
+            }
+            for (i = 1; i <= 5; i++) {
+                k = req[i]
+                if (!(k in id_cnt)) {
+                    printf "  web/admin.html: missing required Image Studio id=\"%s\"\n", k
+                    errs++
+                }
+            }
+            exit (errs > 0 ? 1 : 0)
+        }
+    ' "${html}"
+}
+
+_asg_check6_js() {
+    local js="$1"
+    LC_ALL=C awk '
+        function brace_delta(s,    s1, s2) {
+            s1 = s; s2 = s
+            return gsub(/\{/, "", s1) - gsub(/\}/, "", s2)
+        }
+        BEGIN {
+            pick_zero = 0; pick_ret_empty = 0; pick_raw_fb = 0; pick_win = 0
+            collect_compat = 0; saw_model = 0; model_win = 0; in_mchg = 0; mchg_depth = 0
+            cur_fn = ""; fn_depth = 0; e = 0
+        }
+        {
+            c = $0
+            sub(/\r$/, "", c)
+            sub(/\/\/.*$/, "", c)
+            if (c ~ /^[ \t]*(async[ \t]+)?function[ \t]+imgStudio[A-Za-z0-9_]+[ \t]*\(/) {
+                fn = c
+                sub(/^[ \t]*(async[ \t]+)?function[ \t]+/, "", fn)
+                sub(/\(.*$/, "", fn)
+                sub(/[ \t]+$/, "", fn)
+                has_fn[fn] = 1
+                if (fn == "imgStudioPickBestCnForPreproc" || fn == "imgStudioCollectCns" || fn == "imgStudioApplyEditPlan" || fn == "imgStudioRunAutoAiEdit") {
+                    cur_fn = fn
+                    fn_depth = brace_delta(c)
+                    if (fn_depth <= 0) cur_fn = ""
+                    next
+                }
+            }
+            if (cur_fn != "") {
+                if (cur_fn == "imgStudioPickBestCnForPreproc") {
+                    if (c ~ /if[ \t]*\([ \t]*compat\.length[ \t]*===[ \t]*0[ \t]*\)/) {
+                        pick_zero = 1; pick_win = 3
+                    } else if (pick_win > 0) {
+                        if (c ~ /return[ \t]+(\047\047|"")[ \t]*;/) {
+                            pick_ret_empty = 1; pick_win = 0
+                        } else if (c !~ /^[ \t]*$/) {
+                            pick_win--
+                        }
+                    }
+                    if (c ~ /imgStudioCns\[0\]/) pick_raw_fb = 1
+                } else if (cur_fn == "imgStudioCollectCns" && c ~ /imgStudioCnIsCompat[ \t]*\(/) {
+                    collect_compat = 1
+                } else if ((cur_fn == "imgStudioApplyEditPlan" || cur_fn == "imgStudioRunAutoAiEdit") && c ~ /imgStudioReconcileCnUnitsForArch[ \t]*\(/) {
+                    called_reconcile[cur_fn] = 1
+                }
+                fn_depth += brace_delta(c)
+                if (fn_depth <= 0) cur_fn = ""
+            }
+            if (c ~ /getElementById[ \t]*\([ \t]*(\047img_model\047|"img_model")[ \t]*\)/) {
+                saw_model = 1; model_win = 15
+            } else if (model_win > 0) {
+                if (in_mchg == 0 && c ~ /addEventListener[ \t]*\([ \t]*(\047change\047|"change")/) {
+                    in_mchg = 1
+                    mchg_depth = brace_delta(c)
+                    model_win = 0
+                    if (mchg_depth <= 0) in_mchg = 0
+                    next
+                }
+                model_win--
+            }
+            if (in_mchg == 1) {
+                if (c ~ /imgStudioReconcileCnUnitsForArch[ \t]*\(/) called_reconcile["img_model_change"] = 1
+                mchg_depth += brace_delta(c)
+                if (mchg_depth <= 0) in_mchg = 0
+            }
+        }
+        END {
+            if (!("imgStudioCnIsCompat" in has_fn)) {
+                printf "  web/admin.js: missing function imgStudioCnIsCompat\n"; e++
+            }
+            if (!("imgStudioReconcileCnUnitsForArch" in has_fn)) {
+                printf "  web/admin.js: missing function imgStudioReconcileCnUnitsForArch\n"; e++
+            }
+            if (!("imgStudioPickBestCnForPreproc" in has_fn)) {
+                printf "  web/admin.js: missing function imgStudioPickBestCnForPreproc\n"; e++
+            } else {
+                if (pick_zero == 0 || pick_ret_empty == 0) {
+                    printf "  web/admin.js: imgStudioPickBestCnForPreproc must return empty string when compat.length === 0\n"; e++
+                }
+                if (pick_raw_fb == 1) {
+                    printf "  web/admin.js: imgStudioPickBestCnForPreproc must not fall back to imgStudioCns[0]\n"; e++
+                }
+            }
+            if (!("imgStudioCollectCns" in has_fn) || collect_compat == 0) {
+                printf "  web/admin.js: imgStudioCollectCns must filter with imgStudioCnIsCompat\n"; e++
+            }
+            if (!("imgStudioApplyEditPlan" in has_fn) || !("imgStudioApplyEditPlan" in called_reconcile)) {
+                printf "  web/admin.js: imgStudioApplyEditPlan must call imgStudioReconcileCnUnitsForArch\n"; e++
+            }
+            if (!("imgStudioRunAutoAiEdit" in has_fn) || !("imgStudioRunAutoAiEdit" in called_reconcile)) {
+                printf "  web/admin.js: imgStudioRunAutoAiEdit must call imgStudioReconcileCnUnitsForArch\n"; e++
+            }
+            if (saw_model == 0 || !("img_model_change" in called_reconcile)) {
+                printf "  web/admin.js: #img_model change handler must call imgStudioReconcileCnUnitsForArch\n"; e++
+            }
+            exit (e > 0 ? 1 : 0)
+        }
+    ' "${js}"
+}
+
 check_6_admin_ui_contract() {
     local root="$1"
     local html="${root}/web/admin.html"
@@ -854,57 +326,7 @@ check_6_admin_ui_contract() {
     if [[ -f "${html}" ]]; then
         local html_out="" html_rc=0
         set +e
-        html_out="$(awk '
-            BEGIN {
-                req[1] = "img_ai_edit_run_btn"
-                req[2] = "img_drawer_gen_settings"
-                req[3] = "img_drawer_prompt_tools"
-                req[4] = "img_drawer_canvas_tools"
-                req[5] = "img_canvas_toggle_btn"
-                n_req = 5
-            }
-            {
-                line = $0
-                sub(/\r$/, "", line)
-                s = line
-                while (match(s, /(^|[^A-Za-z0-9_-])id="[^"]+"/)) {
-                    m = substr(s, RSTART, RLENGTH)
-                    s = substr(s, RSTART + RLENGTH)
-                    sub(/^[^i]*id="/, "", m)
-                    sub(/"$/, "", m)
-                    id_cnt[m]++
-                    if (id_cnt[m] == 2) {
-                        printf "  web/admin.html:%d: duplicate id=\"%s\"\n", NR, m
-                        dups++
-                    }
-                }
-                s = line
-                while (match(s, /<details([ \t>]|$)/)) {
-                    open_d++
-                    s = substr(s, RSTART + RLENGTH)
-                }
-                s = line
-                while (match(s, /<\/details[ \t]*>/)) {
-                    close_d++
-                    s = substr(s, RSTART + RLENGTH)
-                }
-            }
-            END {
-                errs = dups + 0
-                if (open_d + 0 != close_d + 0) {
-                    printf "  web/admin.html: unbalanced <details> open=%d close=%d\n", open_d + 0, close_d + 0
-                    errs++
-                }
-                for (i = 1; i <= n_req; i++) {
-                    k = req[i]
-                    if ((k in id_cnt) == 0) {
-                        printf "  web/admin.html: missing required Image Studio id=\"%s\"\n", k
-                        errs++
-                    }
-                }
-                if (errs > 0) exit 1
-            }
-        ' "${html}" 2>&1)"
+        html_out="$(_asg_check6_html "${html}")"
         html_rc=$?
         set -e
         if [[ "${html_rc}" -ne 0 ]]; then
@@ -917,75 +339,7 @@ check_6_admin_ui_contract() {
     if [[ -f "${js}" ]]; then
         local js_out="" js_rc=0
         set +e
-        js_out="$(awk '
-            function brace_delta(s,    i, n, ch, d) {
-                d = 0; n = length(s)
-                for (i = 1; i <= n; i++) {
-                    ch = substr(s, i, 1)
-                    if (ch == "{") d++
-                    else if (ch == "}") d--
-                }
-                return d
-            }
-            {
-                c = $0; sub(/\r$/, "", c); sub(/\/\/.*$/, "", c)
-                if (c ~ /^[ \t]*(async[ \t]+)?function[ \t]+imgStudio[A-Za-z0-9_]+[ \t]*\(/) {
-                    fn = c; sub(/^[ \t]*(async[ \t]+)?function[ \t]+/, "", fn); sub(/[ \t]*\(.*$/, "", fn)
-                    has_fn[fn] = 1
-                    if (fn == "imgStudioPickBestCnForPreproc" || fn == "imgStudioCollectCns" || fn == "imgStudioApplyEditPlan" || fn == "imgStudioRunAutoAiEdit") {
-                        cur_fn = fn; fn_depth = brace_delta(c)
-                        if (fn_depth <= 0) cur_fn = ""
-                        next
-                    }
-                }
-                if (cur_fn != "") {
-                    if (cur_fn == "imgStudioPickBestCnForPreproc") {
-                        if (c ~ /if[ \t]*\([ \t]*compat\.length[ \t]*===[ \t]*0[ \t]*\)/) { pick_zero = 1; pick_win = 3 }
-                        else if (pick_win > 0) {
-                            if (c ~ /return[ \t]+(\x27\x27|"")[ \t]*;/) { pick_ret_empty = 1; pick_win = 0 }
-                            else if (c !~ /^[ \t]*$/) pick_win--
-                        }
-                        if (c ~ /imgStudioCns\[0\]/) pick_raw_fb = 1
-                    } else if (cur_fn == "imgStudioCollectCns" && c ~ /imgStudioCnIsCompat[ \t]*\(/) {
-                        collect_compat = 1
-                    } else if ((cur_fn == "imgStudioApplyEditPlan" || cur_fn == "imgStudioRunAutoAiEdit") && c ~ /imgStudioReconcileCnUnitsForArch[ \t]*\(/) {
-                        called_reconcile[cur_fn] = 1
-                    }
-                    fn_depth += brace_delta(c)
-                    if (fn_depth <= 0) cur_fn = ""
-                }
-                if (c ~ /getElementById[ \t]*\([ \t]*(\x27img_model\x27|"img_model")[ \t]*\)/) {
-                    saw_model = 1; model_win = 15
-                } else if (model_win > 0) {
-                    if (!in_mchg && c ~ /addEventListener[ \t]*\([ \t]*(\x27change\x27|"change")/) {
-                        in_mchg = 1; mchg_depth = brace_delta(c); model_win = 0
-                        if (mchg_depth <= 0) in_mchg = 0
-                        next
-                    }
-                    model_win--
-                }
-                if (in_mchg) {
-                    if (c ~ /imgStudioReconcileCnUnitsForArch[ \t]*\(/) called_reconcile["img_model_change"] = 1
-                    mchg_depth += brace_delta(c)
-                    if (mchg_depth <= 0) in_mchg = 0
-                }
-            }
-            END {
-                e = 0
-                if (!has_fn["imgStudioCnIsCompat"]) { print "  web/admin.js: missing function imgStudioCnIsCompat"; e++ }
-                if (!has_fn["imgStudioReconcileCnUnitsForArch"]) { print "  web/admin.js: missing function imgStudioReconcileCnUnitsForArch"; e++ }
-                if (!has_fn["imgStudioPickBestCnForPreproc"]) { print "  web/admin.js: missing function imgStudioPickBestCnForPreproc"; e++ }
-                else {
-                    if (!pick_zero || !pick_ret_empty) { print "  web/admin.js: imgStudioPickBestCnForPreproc must return empty string when compat.length === 0"; e++ }
-                    if (pick_raw_fb) { print "  web/admin.js: imgStudioPickBestCnForPreproc must not fall back to imgStudioCns[0]"; e++ }
-                }
-                if (!has_fn["imgStudioCollectCns"] || !collect_compat) { print "  web/admin.js: imgStudioCollectCns must filter with imgStudioCnIsCompat"; e++ }
-                if (!has_fn["imgStudioApplyEditPlan"] || !called_reconcile["imgStudioApplyEditPlan"]) { print "  web/admin.js: imgStudioApplyEditPlan must call imgStudioReconcileCnUnitsForArch"; e++ }
-                if (!has_fn["imgStudioRunAutoAiEdit"] || !called_reconcile["imgStudioRunAutoAiEdit"]) { print "  web/admin.js: imgStudioRunAutoAiEdit must call imgStudioReconcileCnUnitsForArch"; e++ }
-                if (!saw_model || !called_reconcile["img_model_change"]) { print "  web/admin.js: #img_model change handler must call imgStudioReconcileCnUnitsForArch"; e++ }
-                if (e > 0) exit 1
-            }
-        ' "${js}" 2>&1)"
+        js_out="$(_asg_check6_js "${js}")"
         js_rc=$?
         set -e
         if [[ "${js_rc}" -ne 0 ]]; then
@@ -1013,31 +367,46 @@ check_7_no_prod_parallel_server() {
         echo "no_prod_parallel_server: PASS (no scripts/release*.sh or scripts/deploy*.sh present)"
         return 0
     fi
-    local hits="" rc=0
-    set +e
-    hits="$(awk -v root="${root}" '
-        {
-            line = $0
-            sub(/\r$/, "", line)
-            if (line ~ /^[ \t]*#/) next
-            if (line ~ /--serve-image/ || line ~ /--serve-multimodal/ || line ~ /DEFAULT_STAGING_PORT=8890/ || line ~ /--staging-port/) {
-                rel = FILENAME
-                if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-                printf "  %s:%d: %s\n", rel, FNR, line
-                bad++
-            }
-        }
-        END { if (bad > 0) exit 1 }
-    ' "${rel_scripts[@]}" 2>&1)"
-    rc=$?
-    set -e
-    if [[ "${rc}" -ne 0 ]]; then
+    local LC_ALL=C
+    local -a hit_lines=()
+    local line rel nr bad=0
+    for f in "${rel_scripts[@]}"; do
+        rel="${f}"
+        if [[ "${rel}" == "${root}/"* ]]; then rel="${rel#"${root}/"}"; fi
+        nr=0
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            nr=$((nr + 1))
+            line="${line%$'\r'}"
+            if [[ "${line}" =~ ^[[:blank:]]*# ]]; then continue; fi
+            if [[ "${line}" == *"--serve-image"* || "${line}" == *"--serve-multimodal"* || "${line}" == *"DEFAULT_STAGING_PORT=8890"* || "${line}" == *"--staging-port"* ]]; then
+                hit_lines+=("  ${rel}:${nr}: ${line}")
+                bad=$((bad + 1))
+            fi
+        done < "${f}"
+    done
+    if (( bad > 0 )); then
         echo "no_prod_parallel_server: FAIL (forbidden parallel staging server in release/deploy script)" >&2
-        printf '%s\n' "${hits}" >&2
+        local l
+        for l in "${hit_lines[@]}"; do
+            printf '%s\n' "${l}" >&2
+        done
         return 1
     fi
     echo "no_prod_parallel_server: 0"
     return 0
+}
+
+_scan_repo_collect_v() {
+    local dir="$1"
+    local outvar="$2"
+    local -n _asg_v_out="$outvar"
+    _asg_v_out=()
+    [[ -d "${dir}" ]] || return 0
+    local found=""
+    found="$(find "${dir}" -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v' | LC_ALL=C sort)"
+    if [[ -n "${found}" ]]; then
+        mapfile -t _asg_v_out <<< "${found}"
+    fi
 }
 
 scan_repo() {
@@ -1055,10 +424,12 @@ scan_repo() {
         echo "ERROR: missing required directory ${src_dir}" >&2
         return 1
     fi
-    local v_files=() f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && v_files+=("${f}")
-    done < <(find "${src_dir}" -type f -name '*.v' ! -name '*_test.v' ! -name '*_gpu_test.v' | sort)
+    local v_files=()
+    _scan_repo_collect_v "${src_dir}" v_files
+    if (( ${#v_files[@]} > 1 )); then
+        _asg_order_paths "${v_files[@]}"
+        v_files=("${_ASG_ORDERED[@]}")
+    fi
 
     local work_dir="" i=0
     work_dir="$(mktemp -d "${TMPDIR:-/tmp}/asg_par.XXXXXX")"
@@ -1199,6 +570,29 @@ EOF
     sync_fixture_admin_assets "${dir}"
 }
 
+_asg_out_has_regex() {
+    local out="$1"
+    local pat="$2"
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" =~ ${pat} ]]; then return 0; fi
+    done <<< "${out}"
+    return 1
+}
+
+_asg_filter_out_literal() {
+    local src="$1"
+    local dst="$2"
+    local needle="$3"
+    local line
+    : > "${dst}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" != *"${needle}"* ]]; then
+            printf '%s\n' "${line}" >> "${dst}"
+        fi
+    done < "${src}"
+}
+
 run_self_test() {
     local tmp_dir
     tmp_dir="$(mktemp -d)"
@@ -1252,7 +646,7 @@ EOF
     s1_out="$(bash "${self_bin}" --repo "${s1}" 2>&1)"
     s1_rc=$?
     set -e
-    if [[ "${s1_rc}" -eq 0 ]] || ! grep -q '^raw_struct_ptr_eq: FAIL count=1$' <<< "${s1_out}"; then
+    if [[ "${s1_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s1_out}" '^raw_struct_ptr_eq: FAIL count=1$'; then
         echo "SELF-TEST FAIL: sabotage 1 (raw struct-pointer ==) did not fire RED (rc=${s1_rc})" >&2
         printf '%s\n' "${s1_out}" >&2
         return 1
@@ -1273,7 +667,7 @@ EOF
     s2_out="$(bash "${self_bin}" --repo "${s2}" 2>&1)"
     s2_rc=$?
     set -e
-    if [[ "${s2_rc}" -eq 0 ]] || ! grep -q '^gpu_ptr_truncation: FAIL count=2$' <<< "${s2_out}"; then
+    if [[ "${s2_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s2_out}" '^gpu_ptr_truncation: FAIL count=2$'; then
         echo "SELF-TEST FAIL: sabotage 2 (gpu ptr truncation) did not fire RED (rc=${s2_rc})" >&2
         printf '%s\n' "${s2_out}" >&2
         return 1
@@ -1294,7 +688,7 @@ EOF
     s3_out="$(bash "${self_bin}" --repo "${s3}" 2>&1)"
     s3_rc=$?
     set -e
-    if [[ "${s3_rc}" -eq 0 ]] || ! grep -q '^v_mut_param_reassign: FAIL count=1$' <<< "${s3_out}"; then
+    if [[ "${s3_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s3_out}" '^v_mut_param_reassign: FAIL count=1$'; then
         echo "SELF-TEST FAIL: sabotage 3 (mut struct param reassignment) did not fire RED (rc=${s3_rc})" >&2
         printf '%s\n' "${s3_out}" >&2
         return 1
@@ -1318,7 +712,7 @@ EOF
     s4_out="$(bash "${self_bin}" --repo "${s4}" 2>&1)"
     s4_rc=$?
     set -e
-    if [[ "${s4_rc}" -eq 0 ]] || ! grep -q '^cuda_nonatomic_atomic_assign: FAIL$' <<< "${s4_out}"; then
+    if [[ "${s4_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s4_out}" '^cuda_nonatomic_atomic_assign: FAIL$'; then
         echo "SELF-TEST FAIL: sabotage 4 (CUDA non-atomic write to atomicAdd target) did not fire RED (rc=${s4_rc})" >&2
         printf '%s\n' "${s4_out}" >&2
         return 1
@@ -1334,7 +728,7 @@ EOF
     s5a_out="$(bash "${self_bin}" --repo "${s5a}" 2>&1)"
     s5a_rc=$?
     set -e
-    if [[ "${s5a_rc}" -eq 0 ]] || ! grep -q 'web/admin.html sha256=' <<< "${s5a_out}"; then
+    if [[ "${s5a_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s5a_out}" 'web/admin.html sha256='; then
         echo "SELF-TEST FAIL: sabotage 5a (admin.html drift) did not fire RED (rc=${s5a_rc})" >&2
         printf '%s\n' "${s5a_out}" >&2
         return 1
@@ -1349,7 +743,7 @@ EOF
     s5b_out="$(bash "${self_bin}" --repo "${s5b}" 2>&1)"
     s5b_rc=$?
     set -e
-    if [[ "${s5b_rc}" -eq 0 ]] || ! grep -q 'web/admin.js sha256=' <<< "${s5b_out}"; then
+    if [[ "${s5b_rc}" -eq 0 ]] || ! _asg_out_has_regex "${s5b_out}" 'web/admin.js sha256='; then
         echo "SELF-TEST FAIL: sabotage 5b (admin.js drift) did not fire RED (rc=${s5b_rc})" >&2
         printf '%s\n' "${s5b_out}" >&2
         return 1
@@ -1363,7 +757,7 @@ EOF
         out="$(bash "${self_bin}" --repo "${dir}" 2>&1)"
         rc=$?
         set -e
-        if [[ "${rc}" -eq 0 ]] || ! grep -q "${pattern}" <<< "${out}"; then
+        if [[ "${rc}" -eq 0 ]] || ! _asg_out_has_regex "${out}" "${pattern}"; then
             echo "SELF-TEST FAIL: ${label} did not fire RED (rc=${rc})" >&2
             printf '%s\n' "${out}" >&2
             return 1
@@ -1381,7 +775,7 @@ EOF
     # Sabotage 6b: missing required Image Studio ID
     local s6b="${tmp_dir}/sab6b_missing_id"
     make_clean_fixture "${s6b}"
-    grep -v 'img_drawer_canvas_tools' "${s6b}/web/admin.html" > "${s6b}/web/admin.html.tmp"
+    _asg_filter_out_literal "${s6b}/web/admin.html" "${s6b}/web/admin.html.tmp" 'img_drawer_canvas_tools'
     mv "${s6b}/web/admin.html.tmp" "${s6b}/web/admin.html"
     sync_fixture_admin_assets "${s6b}"
     assert_sabotage_red "sabotage 6b (missing required Image Studio ID)" "${s6b}" 'missing required Image Studio id="img_drawer_canvas_tools"'
@@ -1389,7 +783,7 @@ EOF
     # Sabotage 6c: missing imgStudioReconcileCnUnitsForArch
     local s6c="${tmp_dir}/sab6c_no_reconcile"
     make_clean_fixture "${s6c}"
-    grep -v 'imgStudioReconcileCnUnitsForArch' "${s6c}/web/admin.js" > "${s6c}/web/admin.js.tmp"
+    _asg_filter_out_literal "${s6c}/web/admin.js" "${s6c}/web/admin.js.tmp" 'imgStudioReconcileCnUnitsForArch'
     mv "${s6c}/web/admin.js.tmp" "${s6c}/web/admin.js"
     sync_fixture_admin_assets "${s6c}"
     assert_sabotage_red "sabotage 6c (missing imgStudioReconcileCnUnitsForArch)" "${s6c}" 'missing function imgStudioReconcileCnUnitsForArch'
@@ -1397,7 +791,7 @@ EOF
     # Sabotage 6d: missing imgStudioCnIsCompat in imgStudioCollectCns
     local s6d="${tmp_dir}/sab6d_no_compat"
     make_clean_fixture "${s6d}"
-    awk '!/imgStudioCnIsCompat/' "${s6d}/web/admin.js" > "${s6d}/web/admin.js.tmp"
+    _asg_filter_out_literal "${s6d}/web/admin.js" "${s6d}/web/admin.js.tmp" 'imgStudioCnIsCompat'
     mv "${s6d}/web/admin.js.tmp" "${s6d}/web/admin.js"
     sync_fixture_admin_assets "${s6d}"
     assert_sabotage_red "sabotage 6d (missing imgStudioCnIsCompat)" "${s6d}" 'imgStudioCollectCns must filter with imgStudioCnIsCompat'

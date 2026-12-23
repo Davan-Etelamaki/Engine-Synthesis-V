@@ -1,6 +1,7 @@
 module model
 
 import cuda
+import math
 
 fn (m &Qwen4ExpModel) photon_coarse_len_for(slot int) int {
 	if slot >= 0 && slot < m.kv_bufs.photon_coarse_len.len {
@@ -49,17 +50,29 @@ fn (mut m Qwen4ExpModel) score_next_token_logits(token_ids []u32, candidate_ids 
 		})!
 	}
 	if !cuda.is_cuda_enabled() || m.act.logits == unsafe { nil } {
-		return scores
+		return error('score_next_token_logits: CUDA logits readback unavailable (cuda_enabled=${cuda.is_cuda_enabled()}, logits_nil=${m.act.logits == unsafe { nil }})')
 	}
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
-	cuda.stream_synchronize(m.streams.compute)
+	sync_rc := cuda.stream_synchronize(m.streams.compute)
+	if sync_rc != 0 {
+		return error('score_next_token_logits: stream synchronize failed: rc=${sync_rc}')
+	}
 	for i, cid in candidate_ids {
 		id_int := int(cid)
 		if id_int >= 0 && id_int < vocab_size {
 			elem_ptr := unsafe { voidptr(u64(m.act.logits) + u64(id_int) * 4) }
 			mut v := f32(0.0)
-			cuda.memcpy_async(&v, elem_ptr, 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
-			cuda.stream_synchronize(m.streams.compute)
+			rc := cuda.memcpy_async(&v, elem_ptr, 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+			if rc != 0 {
+				return error('score_next_token_logits: logit D2H failed for token ${id_int}: rc=${rc}')
+			}
+			sync2 := cuda.stream_synchronize(m.streams.compute)
+			if sync2 != 0 {
+				return error('score_next_token_logits: post-readback synchronize failed: rc=${sync2}')
+			}
+			if math.is_nan(v) || math.is_inf(v, 0) {
+				return error('score_next_token_logits: non-finite logit readback for token ${id_int}: ${v}')
+			}
 			scores[i] = v
 		} else {
 			scores[i] = f32(-1e9)
@@ -158,7 +171,13 @@ pub fn (mut m Qwen4ExpModel) snapshot_ple_slot(slot int) {
 }
 
 pub fn (mut m Qwen4ExpModel) restore_ple_slot(slot int) {
-	if m.active_arch.family == .nemochonk || slot < 0 {
+	if slot < 0 {
+		return
+	}
+	// Speculative rollback restores the slot to an earlier committed position;
+	// stale SGF last-pos would yield a negative delta on the replay chunk.
+	m.clear_sgf_slot_state(slot)
+	if m.active_arch.family == .nemochonk {
 		return
 	}
 	m.ensure_ple_slot_arrays(slot)
@@ -197,6 +216,9 @@ pub fn (mut m Qwen4ExpModel) reset_slot_state(slot int) {
 	if slot < 0 {
 		return
 	}
+	// Slot recycle must clear SGF position/delta state before reuse, even when
+	// SGF is currently toggled off (Rule 22). Run before the arch-family branch.
+	m.clear_sgf_slot_state(slot)
 	if m.active_arch.family == .nemochonk {
 		if !m.device_arena.dry_run && cuda.is_cuda_enabled() && m.nc.loaded && slot < m.nc.max_slots {
 			m.reset_nemochonk_slot(slot) or {
@@ -651,6 +673,12 @@ pub fn (mut m Qwen4ExpModel) join_proj_keep_aux() {
 }
 
 pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end int, full_accept bool) ! {
+	// Speculative verify advanced SGF last-pos over rejected rows; a
+	// commit/rollback moves the slot back to the accepted position, so clear
+	// SGF delta state for this slot before selecting the family commit path.
+	if slot >= 0 {
+		m.clear_sgf_slot_state(slot)
+	}
 	if m.active_arch.family == .nemochonk {
 		if slot < 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() || !m.nc.loaded
 			|| slot >= m.nc.max_slots {
@@ -670,9 +698,6 @@ pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end 
 	if m.manifest.cfg.gdn_layer_count() <= 0 {
 		m.gdn_bufs.proj_keep_active = false
 		return
-	}
-	if m.cfg.profile_stages && slot < 0 {
-		m.wire_model_mutable_integrations()
 	}
 	if slot < 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() {
 		m.gdn_bufs.proj_keep_active = false
@@ -748,6 +773,13 @@ pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end 
 }
 
 pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_counts []i32, lane_proj_stride int) ! {
+	// This is the batched verify commit/rollback boundary: reset SGF state
+	// for every participating slot so the next chunk starts from delta 0.
+	for sid in slot_ids {
+		if sid >= 0 {
+			m.clear_sgf_slot_state(int(sid))
+		}
+	}
 	if m.active_arch.family == .nemochonk {
 		return
 	}
@@ -852,6 +884,11 @@ pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_co
 }
 
 pub fn (mut m Qwen4ExpModel) commit_tree_verify_slot(slot int, accept_path []i32) ! {
+	// Tree verify advanced SGF last-pos across every proposed branch row;
+	// committing the accepted path must reset the slot's SGF delta state.
+	if slot >= 0 {
+		m.clear_sgf_slot_state(slot)
+	}
 	if m.active_arch.family == .nemochonk {
 		return
 	}

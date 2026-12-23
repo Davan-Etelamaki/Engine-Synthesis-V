@@ -941,8 +941,21 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 						sid, prev_sid - 1, 1, stream)!
 					m.nc.pending_mtp_valid[sid] = false
 				}
-				if stride > 1 && sid < m.nc.mtp_dsa_kv_lens.len
-					&& m.nc.mtp_dsa_kv_lens[sid] == prev_sid {
+				// After the optional pending flush the MTP KV length must equal the
+				// DSA length being prefilled from (a restored prefix is full-page
+				// mtp==dsa, or one-row-short with a valid pending hidden). Any other
+				// coverage cannot be seeded and would silently leave
+				// mtp_dsa_kv_lens behind dsa_kv_lens forever; fail closed so the
+				// caller faults instead of running a permanently desynced MTP lane.
+				mut mtp_base := if sid < m.nc.mtp_dsa_kv_lens.len {
+					m.nc.mtp_dsa_kv_lens[sid]
+				} else {
+					-1
+				}
+				if mtp_base != prev_sid {
+					return error('run_nemochonk_forward: slot ${sid} MTP KV desync before prefill prev_len=${prev_sid} mtp_len=${mtp_base} pending_valid=${sid < m.nc.pending_mtp_valid.len && m.nc.pending_mtp_valid[sid]}')
+				}
+				if stride > 1 {
 					h_slot_ptr := unsafe { voidptr(u64(m.nc.norm_buf) + u64(row_off) * u64(h) * 2) }
 					m.seed_nemochonk_mtp_kv(h_slot_ptr, seed_src[row_off + 1..row_off + stride],
 						sid, prev_sid, stride - 1, stream)!
@@ -974,50 +987,8 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 			m.nc.prof.active = false
 		}
 	}
-	// Skip inline MTP drafting during multi-token verify passes; caller drafts
-	// via propose_nemochonk_mtp_draft after commit_nemochonk_verify_slot.
-	if bsz == 1 && m.nc.mtp.active && m.cfg.draft_mode in ['mtp', 'hybrid']
-		&& batch.mtp_draft_k > 0 && (batch.is_prefill || stride == 1) && out_tokens.len > 0 {
-		depth := if cfg.mtp_depth > 0 && batch.mtp_draft_k > cfg.mtp_depth {
-			cfg.mtp_depth
-		} else {
-			batch.mtp_draft_k
-		}
-		sid := slot_ids[0]
-		base_pos := if sid < m.nc.mtp_dsa_kv_lens.len { m.nc.mtp_dsa_kv_lens[sid] } else { 0 }
-		eff_depth := if base_pos + depth > m.nc.dsa_kv_cap {
-			m.nc.dsa_kv_cap - base_pos
-		} else {
-			depth
-		}
-		mut cur_tok := out_tokens[out_tokens.len - 1]
-		if eff_depth > 0 {
-			m.ensure_nemochonk_dsa_slot_cap(sid, base_pos + eff_depth - 1)!
-			if m.can_use_nemochonk_mtp_graph(sid, base_pos, eff_depth) {
-				drafts := m.propose_nemochonk_mtp_draft_graphed(u32(cur_tok), eff_depth, sid,
-					base_pos)!
-				for d in drafts {
-					out_tokens << i32(d)
-				}
-			} else {
-				for step := 0; step < eff_depth; step++ {
-					cur_pos := base_pos + step
-					// Step 0 uses post-final_norm last_hidden_f16; step >= 1 feeds
-					// mtp_proj_buf (pre-mtp_norm residual output) into mtp_norm_h.
-					cur_hidden := if step == 0 { m.nc.last_hidden_f16 } else { m.nc.mtp_proj_buf }
-					next_t := m.run_nemochonk_mtp_step(cur_hidden, cur_tok, sid, i32(cur_pos), stream)!
-					if step == 0 && sid < m.nc.mtp_dsa_kv_lens.len {
-						m.nc.mtp_dsa_kv_lens[sid] = base_pos + 1
-						if sid < m.nc.pending_mtp_valid.len {
-							m.nc.pending_mtp_valid[sid] = false
-						}
-					}
-					out_tokens << next_t
-					cur_tok = next_t
-				}
-			}
-		}
-	}
+	// Drafting is the caller's job: propose_nemochonk_mtp_draft is the single
+	// guarded path (desync check + alarm counter) after prefill/commit.
 	return ForwardResult{
 		next_tokens:            out_tokens
 		logprobs:               out_logprobs

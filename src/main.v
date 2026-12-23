@@ -127,6 +127,36 @@ fn main() {
 	mut kld_base_out := ''
 	mut kld_ref_path := ''
 	mut has_draft_mode_override := false
+	mut backend_name := ''
+	mut backend_require_fp8 := false
+	mut backend_min_smem := 0
+	mut vulkan_smem_bytes := 0
+	mut vulkan_workgroup := 0
+	mut seismic_plan_raw := ''
+	mut nvrtc_validate := false
+	mut nvrtc_sm_arch := 0
+	mut nvrtc_fast_math := false
+	mut nvrtc_fp8 := false
+	mut dual_gpu_raw := ''
+	mut rdna_uma_bytes := 0
+	mut mhc_iters := 0
+	mut depth_attn_enabled := false
+	mut depth_attn_explicit := false
+	mut depth_attn_temp := 0.0
+	mut moe_offload := false
+	mut moe_offload_explicit := false
+	mut moe_reorder := false
+	mut moe_reorder_explicit := false
+	mut moe_reorder_hot_prefix := 8
+	mut moe_reorder_min_steps := 1
+	mut abl_layer := -1
+	mut abl_pos_file := ''
+	mut abl_neg_file := ''
+	mut abl_out := ''
+	mut abl_tensor := ''
+	mut abl_strength := 1.0
+	mut abl_second_alpha := 0.0
+	mut abl_max_samples := 8
 	mut log_format := 'auto'
 	mut log_level := 'info'
 	mut bn_hw_spec := ''
@@ -425,6 +455,16 @@ fn main() {
 				val, ni := require_flag_val('--sysmem-recurrent-mb', has_eq, eq_val, args, i)
 				i = ni
 				cfg.sysmem_recurrent_mb = parse_cli_int_range('--sysmem-recurrent-mb', val, 0, 524288)
+			}
+			'--host-ram-reserve-mb' {
+				val, ni := require_flag_val('--host-ram-reserve-mb', has_eq, eq_val, args, i)
+				i = ni
+				cfg.host_ram_reserve_mb = parse_cli_int_range('--host-ram-reserve-mb', val, 0, 524288)
+			}
+			'--host-ram-limit-mb' {
+				val, ni := require_flag_val('--host-ram-limit-mb', has_eq, eq_val, args, i)
+				i = ni
+				cfg.host_ram_limit_mb = parse_cli_int_range('--host-ram-limit-mb', val, 0, 16777216)
 			}
 			'--recurrent-checkpoint-interval-pp' {
 				val, ni := require_flag_val('--recurrent-checkpoint-interval-pp', has_eq, eq_val, args, i)
@@ -764,6 +804,164 @@ fn main() {
 				i = ni
 				cfg.cluster_hosts = val.trim_space()
 			}
+			'--backend' {
+				val, ni := require_flag_val('--backend', has_eq, eq_val, args, i)
+				i = ni
+				backend_name = val.trim_space()
+			}
+			'--backend-require-fp8' {
+				if has_eq {
+					backend_require_fp8 = parse_cli_bool('--backend-require-fp8', eq_val)
+				} else {
+					backend_require_fp8 = true
+				}
+			}
+			'--backend-min-smem' {
+				val, ni := require_flag_val('--backend-min-smem', has_eq, eq_val, args, i)
+				i = ni
+				backend_min_smem = parse_cli_int_range('--backend-min-smem', val, 0, 1048576)
+			}
+			'--vulkan-smem-preflight' {
+				val, ni := require_flag_val('--vulkan-smem-preflight', has_eq, eq_val, args, i)
+				i = ni
+				vulkan_smem_bytes = parse_cli_int_range('--vulkan-smem-preflight', val, 1, 1048576)
+			}
+			'--vulkan-workgroup' {
+				val, ni := require_flag_val('--vulkan-workgroup', has_eq, eq_val, args, i)
+				i = ni
+				vulkan_workgroup = parse_cli_int_range('--vulkan-workgroup', val, 1, 1024)
+			}
+			'--seismic-plan' {
+				val, ni := require_flag_val('--seismic-plan', has_eq, eq_val, args, i)
+				i = ni
+				seismic_plan_raw = val.trim_space()
+			}
+			'--nvrtc-check' {
+				val, ni := require_flag_val('--nvrtc-check', has_eq, eq_val, args, i)
+				i = ni
+				nvrtc_validate = true
+				nvrtc_sm_arch = parse_cli_int_range('--nvrtc-check', val, 1, 999)
+			}
+			'--nvrtc-fast-math' {
+				if has_eq {
+					nvrtc_fast_math = parse_cli_bool('--nvrtc-fast-math', eq_val)
+				} else {
+					nvrtc_fast_math = true
+				}
+			}
+			'--nvrtc-fp8' {
+				if has_eq {
+					nvrtc_fp8 = parse_cli_bool('--nvrtc-fp8', eq_val)
+				} else {
+					nvrtc_fp8 = true
+				}
+			}
+			'--dual-gpu-peer' {
+				val, ni := require_flag_val('--dual-gpu-peer', has_eq, eq_val, args, i)
+				i = ni
+				dual_gpu_raw = val.trim_space()
+			}
+			'--rdna-uma-guard' {
+				val, ni := require_flag_val('--rdna-uma-guard', has_eq, eq_val, args, i)
+				i = ni
+				rdna_uma_bytes = parse_cli_int_range('--rdna-uma-guard', val, 1, 2147483647)
+			}
+			'--mhc-sinkhorn-iters' {
+				val, ni := require_flag_val('--mhc-sinkhorn-iters', has_eq, eq_val, args, i)
+				i = ni
+				mhc_iters = parse_cli_int_range('--mhc-sinkhorn-iters', val, 1, 256)
+			}
+			'--depth-attn' {
+				depth_attn_explicit = true
+				if has_eq {
+					depth_attn_enabled = parse_cli_bool('--depth-attn', eq_val)
+				} else if i + 1 < args.len && !args[i + 1].starts_with('--') {
+					i++
+					depth_attn_enabled = parse_cli_bool('--depth-attn', args[i])
+				} else {
+					depth_attn_enabled = true
+				}
+			}
+			'--depth-attn-temp' {
+				val, ni := require_flag_val('--depth-attn-temp', has_eq, eq_val, args, i)
+				i = ni
+				depth_attn_temp = parse_cli_f64_range('--depth-attn-temp', val, 0.000001, 1000.0)
+			}
+			'--moe-offload' {
+				moe_offload_explicit = true
+				if has_eq {
+					moe_offload = parse_cli_bool('--moe-offload', eq_val)
+				} else if i + 1 < args.len && !args[i + 1].starts_with('--') {
+					i++
+					moe_offload = parse_cli_bool('--moe-offload', args[i])
+				} else {
+					moe_offload = true
+				}
+			}
+			'--moe-reorder' {
+				moe_reorder_explicit = true
+				if has_eq {
+					moe_reorder = parse_cli_bool('--moe-reorder', eq_val)
+				} else if i + 1 < args.len && !args[i + 1].starts_with('--') {
+					i++
+					moe_reorder = parse_cli_bool('--moe-reorder', args[i])
+				} else {
+					moe_reorder = true
+				}
+			}
+			'--moe-reorder-hot-prefix' {
+				val, ni := require_flag_val('--moe-reorder-hot-prefix', has_eq, eq_val, args, i)
+				i = ni
+				moe_reorder_hot_prefix = parse_cli_int_range('--moe-reorder-hot-prefix', val, 0, 1024)
+			}
+			'--moe-reorder-min-steps' {
+				val, ni := require_flag_val('--moe-reorder-min-steps', has_eq, eq_val, args, i)
+				i = ni
+				moe_reorder_min_steps = parse_cli_int_range('--moe-reorder-min-steps', val, 1, 1000)
+			}
+			'--abliterate-bake' {
+				mode = 'abliterate'
+			}
+			'--abl-layer' {
+				val, ni := require_flag_val('--abl-layer', has_eq, eq_val, args, i)
+				i = ni
+				abl_layer = parse_cli_int_range('--abl-layer', val, 0, 1024)
+			}
+			'--abl-pos-file' {
+				val, ni := require_flag_val('--abl-pos-file', has_eq, eq_val, args, i)
+				i = ni
+				abl_pos_file = val.trim_space()
+			}
+			'--abl-neg-file' {
+				val, ni := require_flag_val('--abl-neg-file', has_eq, eq_val, args, i)
+				i = ni
+				abl_neg_file = val.trim_space()
+			}
+			'--abl-out' {
+				val, ni := require_flag_val('--abl-out', has_eq, eq_val, args, i)
+				i = ni
+				abl_out = val.trim_space()
+			}
+			'--abl-tensor' {
+				val, ni := require_flag_val('--abl-tensor', has_eq, eq_val, args, i)
+				i = ni
+				abl_tensor = val.trim_space()
+			}
+			'--abl-strength' {
+				val, ni := require_flag_val('--abl-strength', has_eq, eq_val, args, i)
+				i = ni
+				abl_strength = f32(parse_cli_f64_range('--abl-strength', val, 0.0, 1.0))
+			}
+			'--abl-second-alpha' {
+				val, ni := require_flag_val('--abl-second-alpha', has_eq, eq_val, args, i)
+				i = ni
+				abl_second_alpha = f32(parse_cli_f64_range('--abl-second-alpha', val, 0.0, 2.0))
+			}
+			'--abl-max-samples' {
+				val, ni := require_flag_val('--abl-max-samples', has_eq, eq_val, args, i)
+				i = ni
+				abl_max_samples = parse_cli_int_range('--abl-max-samples', val, 1, 4096)
+			}
 			'--doctor' {
 				mode = 'doctor'
 			}
@@ -863,7 +1061,102 @@ fn main() {
 		}
 	}
 
-	if !has_draft_mode_override && cfg.draft_mode != 'hybrid' && (cfg.dflash_model_dir.len > 0 || cfg.draft_model_dir.len > 0) {
+	if mhc_iters > 0 {
+		os.setenv('ESV_MHC_SINKHORN_ITERS', '${mhc_iters}', true)
+	}
+	if depth_attn_explicit {
+		os.setenv('ESV_DEPTH_ATTNRES', if depth_attn_enabled { 'true' } else { 'false' }, true)
+	}
+	if depth_attn_temp > 0.0 {
+		os.setenv('ESV_DEPTH_ATTNRES_TEMP', '${depth_attn_temp}', true)
+	}
+	if moe_offload_explicit {
+		os.setenv('ESV_MOE_OFFLOAD', if moe_offload { 'true' } else { 'false' }, true)
+	}
+	if moe_reorder_explicit {
+		os.setenv('ESV_MOE_REORDER', if moe_reorder { 'true' } else { 'false' }, true)
+	}
+	if moe_reorder_hot_prefix != 8 {
+		os.setenv('ESV_MOE_REORDER_HOT_PREFIX', '${moe_reorder_hot_prefix}', true)
+	}
+	if moe_reorder_min_steps != 1 {
+		os.setenv('ESV_MOE_REORDER_MIN_STEPS', '${moe_reorder_min_steps}', true)
+	}
+	backend_requested := backend_name.len > 0 || backend_require_fp8 || backend_min_smem > 0
+		|| vulkan_smem_bytes > 0 || seismic_plan_raw.len > 0 || nvrtc_validate || dual_gpu_raw.len > 0
+		|| rdna_uma_bytes > 0
+	if backend_requested {
+		mut seismic_plan := model.SeismicKernelPlan{}
+		if seismic_plan_raw.len > 0 {
+			parts := seismic_plan_raw.split(':')
+			if parts.len < 5 || parts.len > 7 {
+				eprintln('[engine-synthesis] --seismic-plan expects OP:TILE_M:TILE_N:TILE_K:SMEM[:fp8][:nvfp4]')
+				exit(2)
+			}
+			sop := match parts[0].trim_space().to_lower() {
+				'gemv_quant' { model.SeismicOpKind.gemv_quant }
+				'rmsnorm_fused' { model.SeismicOpKind.rmsnorm_fused }
+				'flash_attn' { model.SeismicOpKind.flash_attn }
+				'moe_route' { model.SeismicOpKind.moe_route }
+				'gdn_recur' { model.SeismicOpKind.gdn_recur }
+				else {
+					eprintln('[engine-synthesis] unknown --seismic-plan op: ${parts[0]}')
+					exit(2)
+				}
+			}
+			seismic_plan = model.SeismicKernelPlan{
+				op:             sop
+				tile_m:         u32(parse_cli_int_range('--seismic-plan tile_m', parts[1], 1, 65536))
+				tile_n:         u32(parse_cli_int_range('--seismic-plan tile_n', parts[2], 1, 65536))
+				tile_k:         u32(parse_cli_int_range('--seismic-plan tile_k', parts[3], 1, 65536))
+				smem_bytes:     u32(parse_cli_int_range('--seismic-plan smem', parts[4], 1, 1048576))
+				requires_fp8:   parts.len > 5 && parse_cli_bool('--seismic-plan fp8', parts[5])
+				requires_nvfp4: parts.len > 6 && parse_cli_bool('--seismic-plan nvfp4', parts[6])
+			}
+		}
+		mut peer_a := 0
+		mut peer_b := 1
+		mut peer_payload := u64(0)
+		if dual_gpu_raw.len > 0 {
+			parts := dual_gpu_raw.split(':')
+			if parts.len != 3 {
+				eprintln('[engine-synthesis] --dual-gpu-peer expects A:B:PAYLOAD_BYTES')
+				exit(2)
+			}
+			peer_a = parse_cli_int_range('--dual-gpu-peer A', parts[0], 0, 255)
+			peer_b = parse_cli_int_range('--dual-gpu-peer B', parts[1], 0, 255)
+			payload := strconv.parse_int(parts[2].trim_space(), 10, 64) or {
+				eprintln('[engine-synthesis] invalid --dual-gpu-peer payload: ${parts[2]}')
+				exit(2)
+			}
+			if payload <= 0 {
+				eprintln('[engine-synthesis] --dual-gpu-peer payload must be > 0')
+				exit(2)
+			}
+			peer_payload = u64(payload)
+		}
+		validate_backend_cli(model.BackendStartupRequest{
+			requested_backend:     backend_name
+			require_fp8:           backend_require_fp8
+			min_smem_bytes:        u32(backend_min_smem)
+			vulkan_preflight:      vulkan_smem_bytes > 0
+			vulkan_smem_bytes:     u32(vulkan_smem_bytes)
+			vulkan_workgroup_size: u32(if vulkan_workgroup > 0 { vulkan_workgroup } else { 256 })
+			seismic_validate:      seismic_plan_raw.len > 0
+			seismic_plan:          seismic_plan
+			nvrtc_validate:        nvrtc_validate
+			nvrtc_fast_math:       nvrtc_fast_math
+			nvrtc_fp8:             nvrtc_fp8
+			nvrtc_sm_arch:         nvrtc_sm_arch
+			dual_gpu_validate:     dual_gpu_raw.len > 0
+			dual_gpu_a:            peer_a
+			dual_gpu_b:            peer_b
+			dual_gpu_payload:      peer_payload
+			rdna_guard_validate:   rdna_uma_bytes > 0
+			rdna_requested_bytes:  u64(rdna_uma_bytes)
+		})
+	}
+	if !has_draft_mode_override && cfg.draft_mode != 'hybrid'  && (cfg.dflash_model_dir.len > 0 || cfg.draft_model_dir.len > 0) {
 		cfg.draft_mode = 'dflash'
 	}
 
@@ -946,6 +1239,12 @@ fn main() {
 		}
 		'verify_mtp' {
 			run_verify_mtp_mode(store.snapshot())
+		}
+		'abliterate' {
+			run_abliterate_mode(store.snapshot(), abl_layer, abl_pos_file, abl_neg_file, abl_out, abl_tensor, f32(abl_strength), f32(abl_second_alpha), abl_max_samples) or {
+				eprintln('[engine-synthesis] --abliterate-bake error: ${err}')
+				exit(1)
+			}
 		}
 		'conformance' {
 			run_conformance_mode(cfg)

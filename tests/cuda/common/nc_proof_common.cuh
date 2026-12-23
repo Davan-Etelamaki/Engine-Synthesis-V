@@ -223,7 +223,10 @@ inline double d_e2m1(uint32_t nib) {
 }
 
 inline double d_ue8m0(uint8_t s) {
-    if (s == 0u || s == 0xFFu) return 0.0;
+    // OCP MX E8M0 scale: 0x00 encodes 2^-127 (subnormal exponent), 0xFF is the
+    // reserved NaN code, and all other values encode 2^(s - 127).
+    if (s == 0u) return std::ldexp(1.0, -127);
+    if (s == 0xFFu) return std::numeric_limits<double>::quiet_NaN();
     const uint32_t bits = static_cast<uint32_t>(s) << 23;
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));

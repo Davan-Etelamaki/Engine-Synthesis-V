@@ -229,7 +229,7 @@ pub fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch D
 		return error('load_gpu_multi_runtime: failed to create CUDA stream')
 	}
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or {
-		cuda.stream_destroy(stream)
+		release_diffusion_stream(stream)
 		return err
 	}
 	mut rt := GpuMultiArchRuntime{
@@ -345,7 +345,7 @@ pub fn (mut rt GpuMultiArchRuntime) free() {
 	}
 	if rt.has_stream {
 		if rt.stream != unsafe { nil } {
-			cuda.stream_destroy(rt.stream)
+			release_diffusion_stream(rt.stream)
 			rt.stream = unsafe { nil }
 		}
 		rt.has_stream = false

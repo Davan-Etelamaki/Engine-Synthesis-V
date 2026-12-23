@@ -50,6 +50,10 @@ fn ext_ops_gpu_alloc_zero(bytes u64) voidptr {
 	return p
 }
 
+fn ext_ops_device_to_host(dst voidptr, src voidptr, bytes u64) {
+	assert memcpy_sync(dst, src, bytes, cuda_memcpy_device_to_host) == 0
+}
+
 // ============================================================================
 // 4. Extended QSA + GDN + KV + NCM/SWA pub fn wrappers
 // ============================================================================
@@ -86,7 +90,7 @@ fn test_ext_qsa_gdn_kv_ncm_gpu() {
 		assert qsa_ring_read_slot_f16(d_ring, d_rb, 0, 2, 32, s) == es_ok
 		assert stream_synchronize(s) == 0
 		mut rb0 := u16(0)
-		assert memcpy_sync(&rb0, d_rb, 2, cuda_memcpy_device_to_host) == 0
+		ext_ops_device_to_host(&rb0, d_rb, 2)
 		assert math.abs(ext_ops_f16_bits_to_f32(rb0) - 1.0) < 0.05
 
 		// 31. qsa_indexer_bm32_fp8_topk

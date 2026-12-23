@@ -12,6 +12,10 @@ pub mut:
 	saved_seq_len      int
 	saved_prompt_left  int
 	saved_gdn_slot     int = -1
+	saved_gdn_ckpt_id  int = -1
+	saved_gdn_conv     []f32
+	saved_gdn_ssm      []f32
+	saved_gdn_base_pos int
 	saved_page_ids     []int
 	max_utility_tokens int
 	active             bool
@@ -80,6 +84,10 @@ pub fn (mut p SideLanePreemptor) borrow_slot(mut owner_job Job, borrower_job_id 
 		saved_seq_len:      owner_job.seq_len
 		saved_prompt_left:  owner_job.prompt_left
 		saved_gdn_slot:     owner_job.gdn_slot
+		saved_gdn_ckpt_id:  -1
+		saved_gdn_conv:     owner_job.gdn_state.conv_state.clone()
+		saved_gdn_ssm:      owner_job.gdn_state.ssm_state.clone()
+		saved_gdn_base_pos: owner_job.gdn_state.base_seq_pos
 		saved_page_ids:     owner_job.page_ids.clone()
 		max_utility_tokens: utility_max_new
 		active:             true
@@ -102,6 +110,9 @@ pub fn (mut p SideLanePreemptor) restore_slot(mut owner_job Job) !BorrowedSlotLe
 	owner_job.gdn_slot = restored.saved_gdn_slot
 	owner_job.seq_len = restored.saved_seq_len
 	owner_job.prompt_left = restored.saved_prompt_left
+	owner_job.gdn_state.conv_state = restored.saved_gdn_conv.clone()
+	owner_job.gdn_state.ssm_state = restored.saved_gdn_ssm.clone()
+	owner_job.gdn_state.base_seq_pos = restored.saved_gdn_base_pos
 	owner_job.page_ids = restored.saved_page_ids.clone()
 	p.active_lease = BorrowedSlotLease{}
 	p.restores_total++
@@ -214,11 +225,57 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 }
 
 fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
+	if s.side_lane.active_lease.active {
+		s.side_lane.rejects_total++
+		return error('side-lane slot already borrowed by job ${s.side_lane.active_lease.borrower_job_id}')
+	}
+	if !s.side_lane.is_eligible_utility(utility_prompt, utility_max_new) {
+		s.side_lane.rejects_total++
+		return error('utility request (${utility_prompt} prompt, ${utility_max_new} out) exceeds side-lane caps')
+	}
 	for i := 0; i < s.jobs.len; i++ {
 		if !s.jobs[i].finished && !s.jobs[i].cancelled && !s.jobs[i].faulted
 			&& s.jobs[i].gdn_slot >= 0 {
-			return s.side_lane.borrow_slot(mut s.jobs[i], borrower_job_id, utility_prompt,
-				utility_max_new)
+			slot_id := s.jobs[i].gdn_slot
+			mut ckpt_id := -1
+			if snap_fn := s.on_snapshot_milestone {
+				if s.on_restore_milestone == none {
+					s.side_lane.rejects_total++
+					return error('cannot borrow live gdn_slot=${slot_id} of job ${s.jobs[i].id} without on_restore_milestone')
+				}
+				ckpt_id = s.next_ckpt_id
+				s.next_ckpt_id++
+				mut slab := s.gdn_milestones.alloc_slot(ckpt_id, s.jobs[i].seq_len, []i64{}, 0) or {
+					s.side_lane.rejects_total++
+					return error('failed to allocate GDN milestone slab for borrowed slot ${slot_id} (job ${s.jobs[i].id})')
+				}
+				if s.gdn_milestones.last_evicted_ckpt >= 0
+					&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
+					s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+				}
+				hist, plen := snap_fn(slot_id, slab.gdn_ptr, slab.ple_ptr) or {
+					s.gdn_milestones.evict_slot(ckpt_id)
+					s.side_lane.rejects_total++
+					return err
+				}
+				slab.slot_id_hist = hist
+				slab.photon_coarse_len = plen
+				s.gdn_milestones.pin_slot(ckpt_id)
+			} else if s.jobs[i].seq_len > 0 && s.jobs[i].gdn_state.conv_state.len == 0
+				&& s.jobs[i].gdn_state.ssm_state.len == 0 {
+				s.side_lane.rejects_total++
+				return error('cannot borrow live gdn_slot=${slot_id} of job ${s.jobs[i].id} without on_snapshot_milestone or host GDN state')
+			}
+			_ = s.side_lane.borrow_slot(mut s.jobs[i], borrower_job_id, utility_prompt,
+				utility_max_new) or {
+				if ckpt_id >= 0 {
+					s.gdn_milestones.unpin_slot(ckpt_id)
+					s.gdn_milestones.evict_slot(ckpt_id)
+				}
+				return err
+			}
+			s.side_lane.active_lease.saved_gdn_ckpt_id = ckpt_id
+			return s.side_lane.active_lease
 		}
 	}
 	s.side_lane.rejects_total++
@@ -239,6 +296,10 @@ fn (s &Scheduler) is_slot_held_by_live_job(job_id int, slot_id int) bool {
 
 fn (mut s Scheduler) release_exiting_owner_lease(owner_id int, ctx string) {
 	if released := s.side_lane.release_owner_exit(owner_id) {
+		if released.saved_gdn_ckpt_id >= 0 {
+			s.gdn_milestones.unpin_slot(released.saved_gdn_ckpt_id)
+			s.gdn_milestones.evict_slot(released.saved_gdn_ckpt_id)
+		}
 		if released.saved_gdn_slot >= 0 {
 			if s.is_slot_held_by_live_job(released.borrower_job_id, released.saved_gdn_slot) {
 				eprintln('[scheduler] WARN: owner job ${owner_id} exited while borrower job ${released.borrower_job_id} still holds gdn_slot=${released.saved_gdn_slot} ctx=${ctx}; deferring slot free to borrower')
@@ -271,10 +332,29 @@ fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 	owner_id := s.side_lane.active_lease.owner_job_id
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == owner_id {
+			ckpt_id := s.side_lane.active_lease.saved_gdn_ckpt_id
+			slot_id := s.side_lane.active_lease.saved_gdn_slot
+			if ckpt_id >= 0 {
+				rest_fn := s.on_restore_milestone or {
+					return error('cannot restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id} without on_restore_milestone')
+				}
+				slab := s.gdn_milestones.get_slot(ckpt_id) or {
+					return error('borrowed gdn milestone ${ckpt_id} missing for owner job ${owner_id}')
+				}
+				rest_fn(slot_id, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist, slab.photon_coarse_len) or {
+					return error('failed to restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id}: ${err.msg()}')
+				}
+				s.gdn_milestones.unpin_slot(ckpt_id)
+				s.gdn_milestones.evict_slot(ckpt_id)
+			}
 			return s.side_lane.restore_slot(mut s.jobs[i])
 		}
 	}
 	if released := s.side_lane.release_owner_exit(owner_id) {
+		if released.saved_gdn_ckpt_id >= 0 {
+			s.gdn_milestones.unpin_slot(released.saved_gdn_ckpt_id)
+			s.gdn_milestones.evict_slot(released.saved_gdn_ckpt_id)
+		}
 		if released.saved_gdn_slot >= 0 {
 			if s.is_slot_held_by_live_job(released.borrower_job_id, released.saved_gdn_slot) {
 				eprintln('[scheduler] WARN: owner job ${owner_id} vanished while borrower job ${released.borrower_job_id} still holds gdn_slot=${released.saved_gdn_slot}; deferring slot free to borrower')

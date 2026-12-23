@@ -11,7 +11,11 @@ import kv
 @[heap]
 struct FaultHookState {
 mut:
-	fail_snap bool
+	fail_snap     bool
+	snap_calls    int
+	rest_calls    int
+	restored_hist []i64
+	restored_plen int
 }
 
 fn fault_test_prompt(seed u32, length int) []u32 {
@@ -328,4 +332,149 @@ fn test_side_lane_owner_exit_defers_free_while_borrower_live() {
 	sa.reset_radix_cache()
 	assert sa.gdn_mgr.free_ids.len == base_slots, 'borrower exit leaked GDN slot'
 	assert pt.free_list.len == base_pages, 'owner/borrower exit leaked KV pages'
+}
+
+fn test_submit_request_snapshot_restores_gdn_milestone_id() {
+	mut sa, mut pt, mut st := new_fault_test_scheduler(16, 16, 4)
+	sa.pt = &pt
+	sa.store = unsafe { &st }
+	base_pages := pt.free_list.len
+	base_slots := sa.gdn_mgr.free_ids.len
+
+	p0 := pt.alloc_page(true) or { panic('alloc p0 failed') }
+	// Snapshot with default gdn_milestone_id (-1) must fail closed and leak nothing.
+	snap_no_ms := pt.create_snapshot([p0], 16, 0)
+	assert pt.snapshots[snap_no_ms].gdn_milestone_id == -1
+	sa.gdn_milestones.save_with_id(snap_no_ms, [f32(9.0), 9.0], [f32(8.0), 8.0], 16,
+		unsafe { nil }, false)
+	mut no_ms_err := false
+	_ = sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(70, 16)
+		max_new_tokens: 4
+		snapshot_id:    snap_no_ms
+	}) or {
+		no_ms_err = true
+		-1
+	}
+	assert no_ms_err, 'submit_request must fail closed when snap.gdn_milestone_id < 0'
+	assert pt.free_list.len == base_pages - 1, 'missing gdn_milestone_id leaked KV pages'
+	assert sa.gdn_mgr.free_ids.len == base_slots, 'missing gdn_milestone_id leaked GDN slot'
+
+	// Snapshot with distinct gdn_milestone_id != snapshot_id restores the exact milestone,
+	// not the decoy milestone stored under snap_id.
+	ms_id := snap_no_ms + 77
+	sa.gdn_milestones.save_with_id(ms_id, [f32(1.25), 2.5], [f32(3.75), 4.0], 16, unsafe { nil },
+		false)
+	snap_with_ms := pt.create_snapshot_with_milestone([p0], 16, 0, ms_id)
+	assert snap_with_ms != ms_id
+	sa.gdn_milestones.save_with_id(snap_with_ms, [f32(99.0), 99.0], [f32(88.0), 88.0], 16,
+		unsafe { nil }, false)
+	jid := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(71, 16)
+		max_new_tokens: 4
+		snapshot_id:    snap_with_ms
+	}) or { panic('submit_request with valid gdn_milestone_id failed: ${err}') }
+	assert sa.jobs.len == 1 && sa.jobs[0].id == jid
+	assert sa.jobs[0].gdn_state.conv_state == [f32(1.25), 2.5]
+	assert sa.jobs[0].gdn_state.ssm_state == [f32(3.75), 4.0]
+	assert sa.jobs[0].gdn_state.base_seq_pos == 16
+	sa.preempt_job(jid) or { panic('preempt failed: ${err}') }
+	pt.release_snapshot(snap_no_ms)
+	pt.release_snapshot(snap_with_ms)
+	pt.free_page(p0)
+	sa.reset_radix_cache()
+	assert pt.free_list.len == base_pages
+	assert sa.gdn_mgr.free_ids.len == base_slots
+}
+
+fn test_side_lane_borrow_restore_preserves_gdn_state_contents() {
+	mut sa, mut pt, mut st := new_fault_test_scheduler(16, 16, 4)
+	sa.pt = &pt
+	sa.store = unsafe { &st }
+	base_pages := pt.free_list.len
+	base_slots := sa.gdn_mgr.free_ids.len
+
+	// Path A: host GDN state content equality across borrow -> borrower mutate -> restore.
+	owner_id := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(80, 16)
+		max_new_tokens: 16
+	}) or { panic('owner submit failed: ${err}') }
+	orig_conv := [f32(1.5), -2.25, 3.75, 4.0]
+	orig_ssm := [f32(0.125), 9.5, -7.25, 11.0]
+	orig_base_pos := 16
+	sa.jobs[0].gdn_state.conv_state = orig_conv.clone()
+	sa.jobs[0].gdn_state.ssm_state = orig_ssm.clone()
+	sa.jobs[0].gdn_state.base_seq_pos = orig_base_pos
+	sa.jobs[0].seq_len = 16
+
+	lease := sa.borrow_side_lane_slot(3001, 16, 8) or { panic('host borrow failed: ${err}') }
+	assert lease.active && lease.owner_job_id == owner_id
+	assert lease.saved_gdn_conv == orig_conv
+	assert lease.saved_gdn_ssm == orig_ssm
+	assert lease.saved_gdn_base_pos == orig_base_pos
+
+	// Simulate borrower overwriting the owner's GDN state while parked.
+	sa.jobs[0].gdn_state.conv_state = [f32(99.0), 88.0]
+	sa.jobs[0].gdn_state.ssm_state = [f32(-55.0), -44.0]
+	sa.jobs[0].gdn_state.base_seq_pos = 999
+
+	restored := sa.restore_side_lane_slot() or { panic('host restore failed: ${err}') }
+	assert restored.owner_job_id == owner_id
+	assert sa.jobs[0].gdn_state.conv_state == orig_conv, 'host conv_state corrupted across side-lane borrow/restore'
+	assert sa.jobs[0].gdn_state.ssm_state == orig_ssm, 'host ssm_state corrupted across side-lane borrow/restore'
+	assert sa.jobs[0].gdn_state.base_seq_pos == orig_base_pos, 'host base_seq_pos corrupted across side-lane borrow/restore'
+
+	// Path B: fail closed when a live recurrent slot has neither snapshot hook nor host GDN state.
+	sa.jobs[0].gdn_state.conv_state = []f32{}
+	sa.jobs[0].gdn_state.ssm_state = []f32{}
+	mut no_state_err := false
+	_ = sa.borrow_side_lane_slot(3002, 16, 8) or {
+		no_state_err = true
+		BorrowedSlotLease{}
+	}
+	assert no_state_err, 'borrow_side_lane_slot must fail closed when no GDN snapshot hook or host state exists'
+	assert !sa.side_lane.active_lease.active
+	assert sa.jobs[0].gdn_slot >= 0
+	sa.preempt_job(owner_id) or { panic('owner preempt failed: ${err}') }
+	sa.reset_radix_cache()
+	assert pt.free_list.len == base_pages
+	assert sa.gdn_mgr.free_ids.len == base_slots
+
+	// Path C: device milestone hook snapshots on borrow and restores exact contents on restore.
+	mut hook := &FaultHookState{}
+	sa.set_milestone_hooks(
+		fn [mut hook] (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			hook.snap_calls++
+			return [i64(slot + 10), i64(42)], 7
+		},
+		fn [mut hook] (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
+			hook.rest_calls++
+			hook.restored_hist = hist.clone()
+			hook.restored_plen = photon_len
+		},
+		2,
+		16,
+		8,
+	)
+	base_slots_hook := sa.gdn_mgr.free_ids.len
+	base_slabs := count_active_gdn_slabs(&sa.gdn_milestones)
+	owner2 := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(81, 16)
+		max_new_tokens: 16
+	}) or { panic('owner2 submit failed: ${err}') }
+	sa.jobs[0].seq_len = 16
+	lease2 := sa.borrow_side_lane_slot(3003, 16, 8) or { panic('hook borrow failed: ${err}') }
+	assert hook.snap_calls == 1
+	assert lease2.saved_gdn_ckpt_id >= 0
+	assert count_active_gdn_slabs(&sa.gdn_milestones) == base_slabs + 1
+	_ = sa.restore_side_lane_slot() or { panic('hook restore failed: ${err}') }
+	assert hook.rest_calls == 1
+	assert hook.restored_hist == [i64(lease2.borrowed_slot + 10), i64(42)]
+	assert hook.restored_plen == 7
+	assert count_active_gdn_slabs(&sa.gdn_milestones) == base_slabs, 'hook restore leaked milestone slab'
+
+	sa.preempt_job(owner2) or { panic('owner2 preempt failed: ${err}') }
+	sa.reset_radix_cache()
+	assert pt.free_list.len == base_pages
+	assert sa.gdn_mgr.free_ids.len == base_slots_hook
 }

@@ -313,6 +313,18 @@ pub fn (mut c IdleCompactContinuation) invalidate(session_id string) {
 	c.mu.unlock()
 }
 
+// invalidate_all drops every prepared idle summary (server cache-clear path) and
+// returns the number of distinct sessions invalidated.
+pub fn (mut c IdleCompactContinuation) invalidate_all() int {
+	c.mu.@lock()
+	keys := c.summaries.keys()
+	c.mu.unlock()
+	for k in keys {
+		c.invalidate(k)
+	}
+	return keys.len
+}
+
 // ---- D1-12: HTTP 400 Reply-Token Clamp-Before-Compact Guard ----
 
 pub enum OverflowRecoveryAction {

@@ -227,8 +227,8 @@ fn test_edge_fx_stroke_mask_inplace_and_guards() {
 			gb_diff++
 		}
 	}
-	assert any_delta > 0
-	assert rg_diff > 0 && rb_diff > 0 && gb_diff > 0
+	assert any_delta > 0 && any_delta <= w * h
+	assert rg_diff > 0 && rg_diff <= w * h && rb_diff > 0 && rb_diff <= w * h && gb_diff > 0 && gb_diff <= w * h
 
 	// Drop shadow radius 0 (mode == 4): exact shifted shadow alpha and color on every pixel.
 	mut sh_fp := [12]f32{}

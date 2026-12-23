@@ -60,6 +60,10 @@ fn q4kv_w95_rand_f32(mut seed []u64, scale f32) f32 {
 	return (u * 2.0 - 1.0) * scale
 }
 
+fn q4kv_device_to_host(dst voidptr, src voidptr, bytes u64) {
+	assert memcpy_sync(dst, src, bytes, cuda_memcpy_device_to_host) == 0
+}
+
 // =============================================================================
 // PLE inject determinism and parity (from ffi_waves40_94_parity_gpu_test.v)
 // =============================================================================
@@ -181,7 +185,7 @@ fn test_ple_inject_small_conv4_determinism_and_parity() {
 			i32(conv_k), i32(dilation), i32(max_slots), eps, stream)
 		assert rc == 0, 'ple_inject_slot_f32 failed iter=${iter}: rc=${rc}'
 		assert stream_synchronize(stream) == 0
-		assert memcpy_sync(cur_run.data, d_streams, u64(cur_run.len) * 4, cuda_memcpy_device_to_host) == 0
+		q4kv_device_to_host(cur_run.data, d_streams, u64(cur_run.len) * 4)
 		// Canary OOB check
 		for c in 0 .. canary_n {
 			assert cur_run[hc_hidden + c] == canary_val, 'ple_inject_slot_f32 canary corrupted at ${c}'

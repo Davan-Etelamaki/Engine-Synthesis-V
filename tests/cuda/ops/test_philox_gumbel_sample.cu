@@ -1,6 +1,6 @@
-// Scope: Philox Gumbel-max categorical sampler parity and extreme-value clamping verification.
-// Targets: es_philox_gumbel_max_sample_f32.
-// Invariants: ULP-accurate uniform/log clamping, NaN handling, and exact CPU/GPU parity.
+// Scope: Philox Gumbel-max categorical sampler parity, extreme-value clamping, and exact top-p residual-bin cutoff.
+// Targets: es_philox_gumbel_max_sample_f32, es_top_k_p_filter_f32, es_sample_top_k_p.
+// Invariants: ULP-accurate uniform/log clamping, NaN handling, exact CPU/GPU parity, and top-p kept mass <= top_p + crossing token mass.
 #include "es_kernels.h"
 #include <cmath>
 #include <cstdint>
@@ -218,6 +218,117 @@ static bool run_parity_case(int batch_size, int vocab_size, float temperature, u
     return true;
 }
 
+static bool run_top_p_residual_bin_oracle(bool all_equal, float top_p) {
+    constexpr int32_t V = 8192;
+    std::vector<float> h_orig((size_t)V);
+    const float base = 1.0f;
+    uint32_t base_bits = f32_bits(base);
+    if (all_equal) {
+        for (int32_t v = 0; v < V; ++v) h_orig[(size_t)v] = base;
+    } else {
+        // Pack logits inside one 255-ULP bin (offset 0..200 ULPs from base), with wide sentinels at ends
+        // so the initial range spans multiple radix passes and narrows to a single residual 255-ULP bin.
+        for (int32_t v = 0; v < V; ++v) {
+            uint32_t off = (uint32_t)((v * 73 + 19) % 201);
+            uint32_t bits = base_bits + off;
+            float lv = 0.0f;
+            std::memcpy(&lv, &bits, sizeof(lv));
+            h_orig[(size_t)v] = lv;
+        }
+        // Single tiny tail token widens initial u_hi - u_lo without affecting mass.
+        h_orig[(size_t)(V - 1)] = -10.0f;
+    }
+
+    double gmax = -INFINITY;
+    for (int32_t v = 0; v < V; ++v) {
+        if (h_orig[(size_t)v] > gmax) gmax = h_orig[(size_t)v];
+    }
+    double total_z = 0.0;
+    double crossing_mass = 0.0;
+    std::vector<double> probs((size_t)V);
+    for (int32_t v = 0; v < V; ++v) {
+        double w = std::exp((double)h_orig[(size_t)v] - gmax);
+        probs[(size_t)v] = w;
+        total_z += w;
+    }
+    for (int32_t v = 0; v < V; ++v) probs[(size_t)v] /= total_z;
+    for (int32_t v = 0; v < V; ++v) {
+        if (probs[(size_t)v] > crossing_mass) crossing_mass = probs[(size_t)v];
+    }
+
+    float* d_logits = nullptr;
+    int32_t* d_tok = nullptr;
+    PHILOX_CHECK_BOOL(cudaMalloc(&d_logits, (size_t)V * sizeof(float)) == cudaSuccess, "malloc d_logits failed");
+    PHILOX_CHECK_BOOL(cudaMalloc(&d_tok, sizeof(int32_t)) == cudaSuccess, "malloc d_tok failed");
+    cudaMemcpy(d_logits, h_orig.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+
+    es_status_t st = es_top_k_p_filter_f32(d_logits, V, 1, 1.0f, 0, top_p, nullptr);
+    cudaDeviceSynchronize();
+    std::vector<float> h_masked((size_t)V);
+    cudaMemcpy(h_masked.data(), d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost);
+
+    PHILOX_CHECK_BOOL(st == ES_OK, "es_top_k_p_filter_f32 failed rc=%d", (int)st);
+
+    double kept_mass = 0.0;
+    int32_t kept_count = 0;
+    float min_kept_val = INFINITY;
+    int32_t max_kept_id_at_min = -1;
+    float max_drop_val = -INFINITY;
+    int32_t min_drop_id_at_max = V;
+    for (int32_t v = 0; v < V; ++v) {
+        if (std::isfinite(h_masked[(size_t)v])) {
+            kept_mass += probs[(size_t)v];
+            ++kept_count;
+            if (h_orig[(size_t)v] < min_kept_val ||
+                (h_orig[(size_t)v] == min_kept_val && v > max_kept_id_at_min)) {
+                min_kept_val = h_orig[(size_t)v];
+                max_kept_id_at_min = v;
+            }
+        } else {
+            if (h_orig[(size_t)v] > max_drop_val ||
+                (h_orig[(size_t)v] == max_drop_val && v < min_drop_id_at_max)) {
+                max_drop_val = h_orig[(size_t)v];
+                min_drop_id_at_max = v;
+            }
+        }
+    }
+
+    PHILOX_CHECK_BOOL(kept_count > 0 && kept_count < V,
+                      "residual-bin cutoff failed to prune (all_equal=%d top_p=%.3f kept=%d/%d mass=%.6f)",
+                      (int)all_equal, top_p, kept_count, V, kept_mass);
+    PHILOX_CHECK_BOOL(kept_mass <= (double)top_p + crossing_mass + 1e-5,
+                      "kept mass exceeded top_p+crossing (all_equal=%d top_p=%.3f kept_mass=%.6f limit=%.6f kept=%d)",
+                      (int)all_equal, top_p, kept_mass, (double)top_p + crossing_mass, kept_count);
+    PHILOX_CHECK_BOOL(kept_mass >= (double)top_p - 1e-5,
+                      "kept mass below top_p (all_equal=%d top_p=%.3f kept_mass=%.6f)",
+                      (int)all_equal, top_p, kept_mass);
+    PHILOX_CHECK_BOOL(min_kept_val > max_drop_val ||
+                          (min_kept_val == max_drop_val && max_kept_id_at_min < min_drop_id_at_max),
+                      "tie ordering violated (all_equal=%d top_p=%.3f min_kept=(%.8f,%d) max_drop=(%.8f,%d))",
+                      (int)all_equal, top_p, min_kept_val, max_kept_id_at_min, max_drop_val, min_drop_id_at_max);
+
+    // Verify es_sample_top_k_p samples strictly from the exact kept set across 32 seeds.
+    for (int s = 0; s < 32; ++s) {
+        cudaMemcpy(d_logits, h_orig.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+        es_status_t ss = es_sample_top_k_p(
+            d_logits, nullptr, nullptr, d_tok, nullptr,
+            1, V, 0, 1.0f, 0, top_p, 1.0f, 0.0f, 0.0f,
+            0xA5A50000ULL + (uint64_t)s * 997ULL, nullptr);
+        cudaDeviceSynchronize();
+        int32_t tok = -1;
+        cudaMemcpy(&tok, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        PHILOX_CHECK_BOOL(ss == ES_OK && tok >= 0 && tok < V && std::isfinite(h_masked[(size_t)tok]),
+                          "es_sample_top_k_p sampled pruned token=%d (all_equal=%d top_p=%.3f seed=%d)",
+                          tok, (int)all_equal, top_p, s);
+    }
+
+    cudaFree(d_logits);
+    cudaFree(d_tok);
+    std::printf("PASS: top-p residual-bin oracle (all_equal=%d top_p=%.2f kept=%d/%d kept_mass=%.6f <= %.6f)\n",
+                (int)all_equal, top_p, kept_count, V, kept_mass, (double)top_p + crossing_mass);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -339,6 +450,12 @@ int main() {
         const double gbps = (ms > 0.0) ? ((bytes_moved / 1e9) / (ms / 1e3)) : 0.0;
         std::printf("[ROOFLINE] philox_gumbel_b4_v32000 %.4f ms, %.1f GB/s (bytes=%.0f)\n", ms, gbps, bytes_moved);
     }
+
+    // 6. Top-p exact residual-bin nucleus cutoff oracle (P202-03).
+    if (!run_top_p_residual_bin_oracle(false, 0.25f)) return 1;
+    if (!run_top_p_residual_bin_oracle(false, 0.50f)) return 1;
+    if (!run_top_p_residual_bin_oracle(false, 0.73f)) return 1;
+    if (!run_top_p_residual_bin_oracle(true, 0.25f)) return 1;
 
     std::printf("ALL PHILOX GUMBEL-MAX SAMPLER PROOFS PASSED\n");
     return 0;

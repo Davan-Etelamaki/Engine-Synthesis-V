@@ -3,6 +3,7 @@ module model
 import config
 import cuda
 import loader
+import math
 
 // Named-region layout inside the 'act_scratch_and_graph_desc' arena band
 // (1024 MiB reserved in loader/gpu_loader.v). Band sizes accommodate >= 4,096
@@ -155,6 +156,16 @@ fn act_arena_layout(region_size u64) ActArenaLayout {
 		gdn_alog_off:     act_gdn_alog_off
 		gdn_dtbias_off:   act_gdn_dtbias_off
 	}
+}
+
+// prefill_head_alias_scratch_bytes returns the bytes of LM-head logits that can
+// be aliased into the activation scratch bands: logits_f16 aliases q_buf
+// (vocab*2 bytes/row) and logits aliases work_x (vocab*4 bytes/row), so the
+// usable f16-logits capacity is min(q_buf_len, work_x_len / 2).
+fn prefill_head_alias_scratch_bytes(q_buf_len u64, work_x_len u64) u64 {
+	q_cap := if q_buf_len > 0 { q_buf_len } else { u64(0) }
+	w_cap := work_x_len / 2
+	return if q_cap < w_cap { q_cap } else { w_cap }
 }
 
 fn (m &Qwen4ExpModel) act_region_size() u64 {
@@ -410,8 +421,8 @@ pub fn (m &Qwen4ExpModel) dynamic_slots_for_reserve(vram_reserve_gib f64, total_
 	} else {
 		kv_bytes_per_token_for(n_attn, kv_h, hd)
 	}
-	planned := loader.plan_model_arenas_with_opts(m.manifest, 1, m.cfg.max_seq_len, kv_bpt, card_gib,
-		total_kv_tokens, vram_reserve_gib, m.cfg.gdn_state_f16, m.cfg.hc_int8) or { return m.cfg.max_batch_size }
+	planned := loader.plan_model_arenas_with_knobs(m.manifest, 1, m.cfg.max_seq_len, kv_bpt, card_gib,
+		total_kv_tokens, vram_reserve_gib, m.cfg.gdn_state_f16, m.cfg.hc_int8, m.cfg.gdn_state_int8) or { return m.cfg.max_batch_size }
 	return if planned.resolved_max_batch > 0 {
 		planned.resolved_max_batch
 	} else {
@@ -823,7 +834,11 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 }
 
 pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
-	if m.arena.resolved_max_batch > m.cfg.max_batch_size {
+	// Capacity auto-expansion is a property of the allocated device arena. A dry-run
+	// init allocates no GPU state, so it must not advertise the planned slot count to
+	// downstream host-side structures (scheduler slot pools, draft-window rings), which
+	// size per-slot state from cfg.max_batch_size.
+	if !dry_run && m.arena.resolved_max_batch > m.cfg.max_batch_size {
 		m.cfg.max_batch_size = m.arena.resolved_max_batch
 	}
 	mut attached_warm := false
@@ -849,6 +864,46 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		}
 		return
 	}
+	// Validate the loaded PLE table on the cold init path using the canonical
+	// shard-row fetch + trellis dequantization helpers. The hot decode path keeps
+	// its allocation-free dequant_shard_row_into loop.
+	if mut ple_tbl := m.ple {
+		if ple_tbl.metadata_loaded && ple_tbl.total_rows > 0 && ple_tbl.head_dim > 0
+			&& ple_tbl.row_bytes > 0 {
+			raw_row := ple_tbl.fetch_shard_row(0) or {
+				return error('PLE table shard row 0 fetch failed during init: ${err}')
+			}
+			head_vals := ple_tbl.dequant_trellis_row_f32(raw_row, 0)
+			if head_vals.len != ple_tbl.head_dim {
+				return error('PLE table row 0 dequantized len ${head_vals.len} != head_dim ${ple_tbl.head_dim}')
+			}
+			for v in head_vals {
+				if math.is_nan(v) || math.is_inf(v, 0) {
+					return error('PLE table row 0 dequantized non-finite value')
+				}
+			}
+		}
+	}
+	// Validate the registered vision tower geometry against the loaded vision
+	// config so token-grid budget violations fail at load instead of mid-encode.
+	if m.vision_enc != unsafe { nil } && m.vision_tower.family != .unknown {
+		vc := m.vision_enc.vcfg
+		if vc.patch_size > 0 && m.vision_tower.patch_size > 0
+			&& vc.patch_size != m.vision_tower.patch_size {
+			return error('vision patch_size mismatch: config=${vc.patch_size} registry=${m.vision_tower.patch_size}')
+		}
+		if vc.spatial_merge_size > 0 && m.vision_tower.spatial_merge > 0
+			&& vc.spatial_merge_size != m.vision_tower.spatial_merge {
+			return error('vision spatial_merge mismatch: config=${vc.spatial_merge_size} registry=${m.vision_tower.spatial_merge}')
+		}
+		img_dim := if m.vision_tower.default_image_size > 0 { m.vision_tower.default_image_size } else { 448 }
+		_, vh, vw, vtotal := compute_vision_grid_tokens(m.vision_tower, img_dim, img_dim, 1) or {
+			return error('vision tower grid validation failed: ${err}')
+		}
+		if vh <= 0 || vw <= 0 || vtotal <= 0 {
+			return error('vision tower grid tokens invalid: merged=${vh}x${vw} total=${vtotal}')
+		}
+	}
 	if !dry_run {
 		_ = m.ext_init_warmup()
 		if cuda.is_cuda_enabled() && m.ple_state.cast_done_ev == unsafe { nil } {
@@ -868,7 +923,17 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	act_sz := m.act_region_size()
 	lay := act_arena_layout(act_sz)
 	vocab_sz := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
-	_ = plan_prefill_head_alias(m.cfg.prefill_head_alias, 1, vocab_sz, 2, act_sz, false)
+	// Resolve the prefill LM-head aliasing plan against the real activation scratch
+	// bands: prefill logits_f16 lives in q_buf and prefill logits (f32) lives in
+	// work_x. One logits row costs vocab*2 bytes in q_buf and vocab*4 bytes in
+	// work_x, so the usable f16-logits alias capacity is
+	// min(q_buf_len, work_x_len / 2). The plan uses the real per-pass prefill row
+	// count (max_batch_size) so head_logits_bytes/vram_saved_bytes are exact and
+	// aliased is only true when the complete prefill logits fit the scratch bands.
+	prefill_rows := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	alias_scratch_bytes := prefill_head_alias_scratch_bytes(lay.q_buf_len, lay.work_x_len)
+	m.prefill_head_alias_plan = plan_prefill_head_alias(m.cfg.prefill_head_alias, prefill_rows,
+		vocab_sz, 2, alias_scratch_bytes, false)
 	if act_base := m.device_arena.region_ptr('act_scratch_and_graph_desc') {
 		if act_sz > 0 {
 			m.vram_arena.begin_measure()

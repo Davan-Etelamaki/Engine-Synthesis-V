@@ -1,0 +1,89 @@
+// Startup non-loopback auth-gate regression tests: config-file api_key (the
+// effective key Handler.active_api_key prefers) must satisfy the boot gate,
+// while an unauthenticated non-loopback bind must still refuse.
+module main
+
+import config
+import substrate
+
+fn test_bootstrap_non_loopback_bind_accepts_config_file_api_key_only() {
+	mut store := config.new_config_store(config.RuntimeConfig{})
+	store.update_knobs({
+		'api_key': 'cfg-only-secret-value'
+	}) or { panic('update_knobs(api_key) failed: ${err}') }
+	snap := store.snapshot()
+	assert snap.api_key == 'cfg-only-secret-value'
+	// opts.api_key stays empty (no CLI flag, env var, or token file).
+	opts_api_key := ''
+	scoped_env := ''
+	// Token store derived from the effective config key mirrors boot setup.
+	token_store := substrate.new_hot_token_store(snap.api_key, snap.metrics_token)
+	assert token_store.http_token_hash.len > 0
+	assert bootstrap_has_configured_auth(snap.api_key, opts_api_key, false, token_store.http_token_hash,
+		scoped_env)
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth(snap.api_key,
+		opts_api_key, false, token_store.http_token_hash, scoped_env))
+	// The config-file key alone counts even without a precomputed token hash.
+	assert bootstrap_has_configured_auth(snap.api_key, '', false, '', '')
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth(snap.api_key, '', false,
+		'', ''))
+	assert !bootstrap_refuses_insecure_bind('::', bootstrap_has_configured_auth(snap.api_key, '', false, '', ''))
+	assert !bootstrap_refuses_insecure_bind('203.0.113.25', bootstrap_has_configured_auth(snap.api_key, '', false,
+		'', ''))
+}
+
+fn test_bootstrap_non_loopback_bind_still_refuses_without_auth() {
+	// No config key, no opts key, no scoped store, no token hash, no env.
+	assert !bootstrap_has_configured_auth('', '', false, '', '')
+	assert bootstrap_refuses_insecure_bind('0.0.0.0', false)
+	assert bootstrap_refuses_insecure_bind('::', false)
+	assert bootstrap_refuses_insecure_bind('203.0.113.25', false)
+	assert bootstrap_refuses_insecure_bind('example.internal', false)
+	// Whitespace-only scoped-auth env does not count as configured auth.
+	assert !bootstrap_has_configured_auth('', '', false, '', '   \t ')
+	assert bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', false, '', '   \t '))
+
+	// Loopback binds never require auth.
+	for host in ['127.0.0.1', '::1', 'localhost', ' LocalHost ', ' 127.0.0.1 '] {
+		assert bootstrap_bind_host_is_loopback(host)
+		assert !bootstrap_refuses_insecure_bind(host, false)
+	}
+	for host in ['0.0.0.0', '::', '203.0.113.1'] {
+		assert !bootstrap_bind_host_is_loopback(host)
+	}
+}
+
+fn test_bootstrap_non_loopback_bind_accepts_each_auth_source() {
+	// CLI/env/token-file key.
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', 'cli-secret',
+		false, '', ''))
+	// Scoped API key store.
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', true, '', ''))
+	// Token store hash (e.g. config api_key or ESV_HTTP_TOKEN_FILE reload).
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', false,
+		substrate.sha256_hex_str('token-file-secret'), ''))
+	// ESV_SCOPED_API_KEYS env content (trimmed).
+	assert !bootstrap_refuses_insecure_bind('0.0.0.0', bootstrap_has_configured_auth('', '', false, '',
+		' read:abc '))
+}
+
+fn test_bootstrap_kld_ref_path_requested_boundary() {
+	// Empty and whitespace-only --ref values must be treated as absent.
+	assert !kld_ref_path_requested('')
+	assert !kld_ref_path_requested('   \t\n')
+	assert kld_ref_path_requested('/tmp/kld-ref.bin')
+	assert kld_ref_path_requested('  /tmp/kld-ref.bin  ')
+}
+
+fn test_bootstrap_kld_resolve_eval_ids_boundary() {
+	// Tokenizer/corpus ids win whenever present; --ref must never overwrite them.
+	assert kld_resolve_eval_ids([u32(10), 20], [u32(1), 2, 3]) == [u32(10), 20]
+	assert kld_resolve_eval_ids([u32(4), 5], [u32(9), 8]) == [u32(4), 5]
+	assert kld_resolve_eval_ids([u32(7)], [u32(1), 2]) == [u32(7)]
+	// Empty eval ids fall back only when the ref file has >= 2 ids (inclusive).
+	assert kld_resolve_eval_ids([]u32{}, [u32(1), 2]) == [u32(1), 2]
+	assert kld_resolve_eval_ids([]u32{}, [u32(1), 2, 3]) == [u32(1), 2, 3]
+	// Fewer than 2 ref ids cannot provide the required >= 2 token eval set.
+	assert kld_resolve_eval_ids([]u32{}, [u32(1)]).len == 0
+	assert kld_resolve_eval_ids([]u32{}, []u32{}).len == 0
+}

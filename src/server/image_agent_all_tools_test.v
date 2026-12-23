@@ -151,6 +151,48 @@ fn all_tools_decode_obj(raw string) map[string]json2.Any {
 	return decode_json_object(raw) or { panic('expected JSON object, got: ${raw} (${err})') }
 }
 
+fn all_tools_expect_ok(out ImageAgentToolOutcome, tool string) map[string]json2.Any {
+	assert out.ok, '${tool}: expected ok, got error_code=${out.error_code} result=${out.result_json}'
+	assert out.error_code == '', '${tool}: ok outcome carried error_code=${out.error_code}'
+	assert out.result_json.trim_space().len > 0, '${tool}: empty result_json'
+	assert out.summary.trim_space().len > 0, '${tool}: empty summary'
+	m := all_tools_decode_obj(out.result_json)
+	assert (m['ok'] or { json2.Any(false) }).bool() == true, '${tool}: result_json ok != true: ${out.result_json}'
+	return m
+}
+
+fn all_tools_expect_err(out ImageAgentToolOutcome, tool string, code string) map[string]json2.Any {
+	assert !out.ok, '${tool}: expected error ${code}, got ok result=${out.result_json}'
+	assert out.error_code == code, '${tool}: expected error_code=${code}, got ${out.error_code} (result=${out.result_json})'
+	assert out.result_json.trim_space().len > 0, '${tool}: error outcome empty result_json'
+	assert out.summary.trim_space().len > 0, '${tool}: error outcome empty summary'
+	m := all_tools_decode_obj(out.result_json)
+	assert (m['ok'] or { json2.Any(true) }).bool() == false, '${tool}: error result_json ok != false: ${out.result_json}'
+	assert (m['error_code'] or { json2.Any('') }).str() == code, '${tool}: error result_json error_code mismatch: ${out.result_json}'
+	return m
+}
+
+fn all_tools_decode_staged_rgba(staged ImageAgentStagedLayer, tag string) ([]u8, int, int) {
+	dec := decode_bounded_image_b64(staged.png_b64, tag) or { panic('${tag}: ${err}') }
+	rgba := to_rgba_u8(dec) or { panic('${tag}: ${err}') }
+	return rgba, dec.width, dec.height
+}
+
+fn all_tools_make_gray_gradient(w int, h int) []u8 {
+	mut base := []u8{len: w * h * 4, init: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			v := u8((x * 5 + y * 3) % 200 + 20)
+			base[idx] = v
+			base[idx + 1] = v
+			base[idx + 2] = v
+			base[idx + 3] = 255
+		}
+	}
+	return base
+}
+
 fn all_tools_start_mock_http(handler fn (string) string) !(u16, &net.TcpListener, thread) {
 	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
 	addr := listener.addr()!
@@ -512,6 +554,10 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	assert (pre_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S1'
 	assert (pre_obj['kind'] or { json2.Any('') }).str() == 'preview'
 	assert (pre_obj['preprocessor'] or { json2.Any('') }).str() == 'canny'
+	assert (pre_obj['width'] or { json2.Any(0) }).int() == 64
+	assert (pre_obj['height'] or { json2.Any(0) }).int() == 64
+	assert (pre_obj['next_step'] or { json2.Any('') }).str().contains('Preview staged')
+	assert pre_ok.summary == 'Staged canny preview S1'
 	pre_st := pre_ok.staged_layer or { panic('expected staged preview S1') }
 	pre_dec := decode_bounded_image_b64(pre_st.png_b64, 'test_canny') or { panic(err) }
 	pre_rgba := to_rgba_u8(pre_dec) or { panic(err) }
@@ -546,11 +592,25 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 
 	pre_bad := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
 		'{"preprocessor":"not_a_preproc"}', epoch, 'req-pre-bad', mut nil_ctx)
-	assert !pre_bad.ok && pre_bad.error_code == 'invalid_preprocessor'
+	pre_bad_obj := all_tools_expect_err(pre_bad, 'run_preprocessor_preview',
+		'invalid_preprocessor')
+	assert (pre_bad_obj['detail'] or { json2.Any('') }).str().trim_space().len > 0
+	assert (pre_bad_obj['reason'] or { json2.Any('') }).str().trim_space().len > 0
+	pre_missing := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{}', epoch, 'req-pre-missing', mut nil_ctx)
+	pre_missing_obj := all_tools_expect_err(pre_missing, 'run_preprocessor_preview',
+		'invalid_preprocessor')
+	assert (pre_missing_obj['reason'] or { json2.Any('') }).str().contains('empty or none')
+	pre_none := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"none"}', epoch, 'req-pre-none', mut nil_ctx)
+	all_tools_expect_err(pre_none, 'run_preprocessor_preview', 'invalid_preprocessor')
 
 	pre_oor := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
 		'{"preprocessor":"canny","low_thresh":50}', epoch, 'req-pre-oor', mut nil_ctx)
-	assert !pre_oor.ok && pre_oor.error_code == 'invalid_threshold'
+	pre_oor_obj := all_tools_expect_err(pre_oor, 'run_preprocessor_preview',
+		'invalid_threshold')
+	assert (pre_oor_obj['detail'] or { json2.Any('') }).str().contains('[0, 1]')
+	assert (pre_oor_obj['reason'] or { json2.Any('') }).str().contains('[0, 1]')
 
 	pre_lt_neg := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
 		'{"preprocessor":"canny","low_thresh":-0.1}', epoch, 'req-pre-lt-neg', mut nil_ctx)
@@ -561,6 +621,20 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		'{"preprocessor":"canny","high_thresh":1.5}', epoch, 'req-pre-ht-hi', mut nil_ctx)
 	assert !pre_ht_hi.ok && pre_ht_hi.error_code == 'invalid_threshold'
 		&& pre_ht_hi.result_json.contains('[0, 1]')
+
+	pre_lt_gt := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","low_thresh":0.8,"high_thresh":0.2}', epoch,
+		'req-pre-lt-gt', mut nil_ctx)
+	pre_lt_gt_obj := all_tools_expect_err(pre_lt_gt, 'run_preprocessor_preview',
+		'invalid_threshold')
+	assert (pre_lt_gt_obj['reason'] or { json2.Any('') }).str().contains('<=')
+
+	mut empty_pre_sess := ImageAgentSession{
+		session_id: 'all-tools-pre-empty'
+	}
+	pre_noimg := execute_agent_tool_call_with_ctx(mut empty_pre_sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny"}', epoch, 'req-pre-noimg', mut nil_ctx)
+	all_tools_expect_err(pre_noimg, 'run_preprocessor_preview', 'no_image')
 	record_tool_cov(trace_path, 'run_preprocessor_preview')
 
 	// 8. run_diffusion_edit: model resolution + distilled clamping + forwarded args + pixel match + error paths
@@ -575,6 +649,17 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	assert (diff_obj['steps'] or { json2.Any(0) }).int() == 12
 	assert (diff_obj['cfg_scale'] or { json2.Any(0.0) }).f64() == 3.5
 	assert (diff_obj['diffusion_calls_used'] or { json2.Any(0) }).int() == 1
+	assert (diff_obj['seed'] or { json2.Any(0) }).int() == 7
+	assert (diff_obj['width'] or { json2.Any(0) }).int() == 64
+	assert (diff_obj['height'] or { json2.Any(0) }).int() == 64
+	assert (diff_obj['diff_status'] or { json2.Any('') }).str() == 'no_previous_layer', 'first staged layer must report no_previous_layer overall status, got ${(diff_obj['diff_status'] or { json2.Any('') }).str()}'
+	assert (diff_obj['mean_abs_diff_vs_base'] or { json2.Any(0.0) }).f64() > 0.0
+	assert (diff_obj['mean_abs_diff_vs_base_norm'] or { json2.Any(0.0) }).f64() > 0.0
+	assert (diff_obj['prev_diff_status'] or { json2.Any('') }).str() == 'no_previous_layer'
+	assert diff_ok.summary == 'Staged diffusion edit S2'
+	diff_staged_tmp := diff_ok.staged_layer or { panic('expected staged S2') }
+	assert diff_staged_tmp.committed == false
+	assert diff_staged_tmp.width == 64 && diff_staged_tmp.height == 64
 	assert cap.calls == 1, 'expected mock_gen called once, got ${cap.calls}'
 	assert cap.prompt == 'add sunset sky', 'unexpected forwarded prompt: ${cap.prompt}'
 	assert cap.seed == 7, 'unexpected forwarded seed: ${cap.seed}'
@@ -602,16 +687,28 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	diff_bad_lora := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
 		'{"prompt":"bad lora","loras":"not-an-array"}', epoch, 'req-diff-bad-lora', mut
 		nil_ctx)
-	assert !diff_bad_lora.ok && diff_bad_lora.error_code == 'invalid_loras'
+	bad_lora_obj := all_tools_expect_err(diff_bad_lora, 'run_diffusion_edit',
+		'invalid_loras')
+	assert (bad_lora_obj['reason'] or { json2.Any('') }).str().trim_space().len > 0
+	assert diff_bad_lora.summary == 'Invalid loras argument'
 
 	diff_oob_lora := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
 		'{"prompt":"bad lora weight","loras":[{"name":"style_boost","weight":3.0}]}',
 		epoch, 'req-diff-oob-lora', mut nil_ctx)
-	assert !diff_oob_lora.ok && diff_oob_lora.error_code == 'invalid_loras'
+	oob_lora_obj := all_tools_expect_err(diff_oob_lora, 'run_diffusion_edit',
+		'invalid_loras')
+	assert (oob_lora_obj['reason'] or { json2.Any('') }).str().trim_space().len > 0
 
 	diff_bad_w := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
 		'{"prompt":"bad width","width":-1}', epoch, 'req-diff-bad-w', mut nil_ctx)
-	assert !diff_bad_w.ok && diff_bad_w.error_code == 'invalid_dimensions'
+	bad_w_obj := all_tools_expect_err(diff_bad_w, 'run_diffusion_edit',
+		'invalid_dimensions')
+	assert (bad_w_obj['field'] or { json2.Any('') }).str() == 'width'
+	diff_bad_h := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
+		'{"prompt":"bad height","height":0}', epoch, 'req-diff-bad-h', mut nil_ctx)
+	bad_h_obj := all_tools_expect_err(diff_bad_h, 'run_diffusion_edit',
+		'invalid_dimensions')
+	assert (bad_h_obj['field'] or { json2.Any('') }).str() == 'height'
 
 	// Empty-canvas (0x0, base_image_b64: '') text-to-image defaults to native_base_px (1024x1024).
 	mut t2i_sess := ImageAgentSession{
@@ -641,12 +738,17 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 
 	diff_miss_p := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
 		'{"prompt":"   "}', epoch, 'req-diff-mp', mut nil_ctx)
-	assert !diff_miss_p.ok && diff_miss_p.error_code == 'missing_prompt'
+	all_tools_expect_err(diff_miss_p, 'run_diffusion_edit', 'missing_prompt')
 
 	diff_miss_m := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
 		'{"prompt":"make brighter","model":"Unknown-Model"}', epoch, 'req-diff-mm', mut
 		nil_ctx)
-	assert !diff_miss_m.ok && diff_miss_m.error_code == 'model_not_loaded'
+	miss_m_obj := all_tools_expect_err(diff_miss_m, 'run_diffusion_edit',
+		'model_not_loaded')
+	assert (miss_m_obj['requested_model'] or { json2.Any('') }).str() == 'Unknown-Model'
+	assert (miss_m_obj['loaded_model'] or { json2.Any('') }).str().len > 0
+	assert (miss_m_obj['detail'] or { json2.Any('') }).str().trim_space().len > 0
+	assert (miss_m_obj['reason'] or { json2.Any('') }).str().trim_space().len > 0
 	record_tool_cov(trace_path, 'run_diffusion_edit')
 
 	// 9. run_upscale_detail: lanczos3 AND auto_levels: true vs auto_levels: false
@@ -674,6 +776,8 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	assert (up_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S3'
 	assert (up_obj['width'] or { json2.Any(0) }).int() == 96
 	assert (up_obj['height'] or { json2.Any(0) }).int() == 96
+	assert (up_obj['ok'] or { json2.Any(false) }).bool() == true
+	assert up_ok.summary == 'Staged upscale S3 (96x96)'
 	up_st := up_ok.staged_layer or { panic('expected staged upscale S3') }
 	assert up_st.png_b64.len > 0 && up_st.width == 96 && up_st.height == 96
 	up_dec := decode_bounded_image_b64(up_st.png_b64, 'test_up_al') or { panic(err) }
@@ -685,6 +789,34 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	no_al_range := no_al_max - no_al_min
 	assert al_range > no_al_range, 'expected auto_levels range (${al_range}) > non-auto_levels range (${no_al_range})'
 	assert al_min <= 1 && al_max >= 254, 'expected auto_levels full stretch [0..255], got [${al_min}..${al_max}]'
+	// Negative upscale payloads (validation ordering: scale -> dims -> resampler -> seed/amounts).
+	up_bad_scale := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":0}', epoch, 'req-up-scale0', mut nil_ctx)
+	all_tools_expect_err(up_bad_scale, 'run_upscale_detail', 'invalid_scale')
+	up_bad_scale2 := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":4.5}', epoch, 'req-up-scale45', mut nil_ctx)
+	all_tools_expect_err(up_bad_scale2, 'run_upscale_detail', 'invalid_scale')
+	up_bad_resampler := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"resampler":"nearest"}', epoch, 'req-up-res', mut nil_ctx)
+	all_tools_expect_err(up_bad_resampler, 'run_upscale_detail', 'invalid_resampler')
+	up_bad_seed := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"grain_seed":-1}', epoch, 'req-up-seed', mut nil_ctx)
+	all_tools_expect_err(up_bad_seed, 'run_upscale_detail', 'invalid_grain_seed')
+	up_bad_sharpen := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"sharpen_amount":5.0}', epoch, 'req-up-sharp', mut nil_ctx)
+	all_tools_expect_err(up_bad_sharpen, 'run_upscale_detail', 'invalid_sharpen_amount')
+	up_bad_cas := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"cas_amount":-0.5}', epoch, 'req-up-cas', mut nil_ctx)
+	all_tools_expect_err(up_bad_cas, 'run_upscale_detail', 'invalid_cas_amount')
+	up_bad_grain := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"grain_intensity":2.0}', epoch, 'req-up-grain', mut nil_ctx)
+	all_tools_expect_err(up_bad_grain, 'run_upscale_detail', 'invalid_grain_intensity')
+	mut no_img_sess := ImageAgentSession{
+		session_id: 'all-tools-upscale-noimg'
+	}
+	up_noimg := execute_agent_tool_call_with_ctx(mut no_img_sess, 'run_upscale_detail',
+		'{"scale":1.5}', epoch, 'req-up-noimg', mut nil_ctx)
+	all_tools_expect_err(up_noimg, 'run_upscale_detail', 'no_image')
 	record_tool_cov(trace_path, 'run_upscale_detail')
 }
 
@@ -805,6 +937,10 @@ fn test_web_search_and_web_fetch_positive_loopback_and_ssrf_deny() {
 	ws_results := (ws_obj['results'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert ws_results.len == 1
 	assert (ws_results[0].as_map()['title'] or { json2.Any('') }).str() == 'Color Grading Guide'
+	assert (ws_results[0].as_map()['url'] or { json2.Any('') }).str() == 'https://example.invalid/guide'
+	assert (ws_results[0].as_map()['snippet'] or { json2.Any('') }).str().contains('curves')
+	assert ws_ok.summary == 'Completed web search'
+	assert ws_ok.error_code == ''
 	record_tool_cov(trace_path, 'web_search')
 
 	wf_ok := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',
@@ -813,6 +949,18 @@ fn test_web_search_and_web_fetch_positive_loopback_and_ssrf_deny() {
 	wf_obj := all_tools_decode_obj(wf_ok.result_json)
 	assert (wf_obj['success'] or { json2.Any(false) }).bool() == true
 	assert (wf_obj['content'] or { json2.Any('') }).str().contains('Studio Lighting')
+	assert (wf_obj['content'] or { json2.Any('') }).str().contains('Soft key light')
+	assert wf_ok.summary == 'Fetched web page'
+	assert wf_ok.error_code == ''
+
+	// 404 fetch must fail closed with structured error payload + non-empty summary.
+	wf_404 := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',
+		'{"url":"http://127.0.0.1:${port}/missing"}', epoch, 'req-wf-404', mut allow_ctx)
+	assert !wf_404.ok, 'web_fetch 404 must not succeed'
+	assert wf_404.error_code.trim_space().len > 0, 'web_fetch 404 missing error_code'
+	wf_404_obj := all_tools_decode_obj(wf_404.result_json)
+	assert (wf_404_obj['success'] or { json2.Any(true) }).bool() == false
+	assert wf_404.summary.contains('Web fetch failed:')
 
 	// Unconditional metadata SSRF denial even when loopback is allowlisted.
 	wf_meta := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',

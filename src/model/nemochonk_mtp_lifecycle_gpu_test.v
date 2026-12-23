@@ -248,7 +248,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 		}
 	}
 
-	// Case (a): prefill (mtp_draft_k == 0) leaves pending_mtp_valid[0] == true at pos 3.
+	// Case (a): prefill leaves pending_mtp_valid[0] == true at pos 3.
 	pf := mdl.run_nemochonk_forward(ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4]
 		positions:   [i32(0), 1, 2, 3]
@@ -305,22 +305,27 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 6
 	assert !mdl.nc.pending_mtp_valid[0]
 
-	// Inline MTP drafting on stride=1 decode also clears pending_mtp_valid.
+	// After a stride=1 decode, the guarded draft call advances mtp_dsa_kv_lens to
+	// dsa_kv_lens and clears pending_mtp_valid.
 	d3 := mdl.run_nemochonk_forward(ForwardBatch{
 		token_ids:   [u32(d2.next_tokens[0])]
 		positions:   [i32(6)]
 		slot_ids:    [i32(0)]
 		is_prefill:  false
-		mtp_draft_k: 2
 		temperature: 0.0
 		top_k:       1
 		top_p:       1.0
 		rep_penalty: 1.0
 	}) or { panic(err) }
-	assert d3.next_tokens.len == 3
+	assert d3.next_tokens.len == 1
 	assert mdl.nc.dsa_kv_lens[0] == 7
+	assert mdl.nc.mtp_dsa_kv_lens[0] == 6
+	assert mdl.nc.pending_mtp_valid[0] && mdl.nc.pending_mtp_pos[0] == 6
+	d3_dr := mdl.propose_nemochonk_mtp_draft(u32(d3.next_tokens[0]), 2, 0) or { panic(err) }
+	assert d3_dr.len == 2
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 7
 	assert !mdl.nc.pending_mtp_valid[0]
+	assert mdl.nc.mtp_desync_skips == 0
 }
 
 fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {

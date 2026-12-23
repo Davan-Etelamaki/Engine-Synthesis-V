@@ -1247,6 +1247,95 @@ void test_gemv_bf16_batched_kv_and_fp8(int& fails) {
         CUDA_CHECK(cudaFree(d_su)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_sw));
     }
 
+    // 2b. Signed int8 row-wise quantization: same 1-byte + f32 row-scale ABI, 7-bit
+    // mantissa, used by DFlash2 MLP where E4M3 per-row error collapsed acceptance.
+    {
+        const int32_t rows = 4, k_dim = 256, n_dim = 64;
+        std::vector<__nv_bfloat16> h_x((size_t)rows * k_dim);
+        std::vector<__nv_bfloat16> h_wg((size_t)n_dim * k_dim), h_wu((size_t)n_dim * k_dim);
+        for (auto& v : h_x) v = f32_to_bf16(rng.next_f32(-0.5f, 0.5f));
+        for (auto& v : h_wg) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        for (auto& v : h_wu) v = f32_to_bf16(rng.next_f32(-1.0f, 1.0f));
+        for (int k = 0; k < k_dim; ++k) h_wg[k] = f32_to_bf16(0.0f);
+        __nv_bfloat16 *d_x = nullptr, *d_wg = nullptr, *d_wu = nullptr, *d_y = nullptr, *d_sw = nullptr;
+        uint8_t *d_wg8 = nullptr, *d_wu8 = nullptr;
+        float *d_sg = nullptr, *d_su = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_wg, h_wg.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_wu, h_wu.size() * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_wg8, h_wg.size()));
+        CUDA_CHECK(cudaMalloc(&d_wu8, h_wu.size()));
+        CUDA_CHECK(cudaMalloc(&d_sg, (size_t)n_dim * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_su, (size_t)n_dim * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_y, (size_t)rows * n_dim * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_sw, (size_t)rows * n_dim * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        bool q_guard = (es_quant_bf16_to_int8_rowwise(nullptr, d_wg8, d_sg, n_dim, k_dim, nullptr) == ES_ERR_INVALID_ARG);
+        ES_CHECK(es_quant_bf16_to_int8_rowwise(d_wg, d_wg8, d_sg, n_dim, k_dim, nullptr));
+        ES_CHECK(es_quant_bf16_to_int8_rowwise(d_wu, d_wu8, d_su, n_dim, k_dim, nullptr));
+        ES_CHECK(es_gemv_dense_bf16_int8(d_x, d_wg8, d_sg, d_y, rows, k_dim, n_dim, nullptr));
+        ES_CHECK(es_gemv_dense_bf16_int8_gate_up_swiglu(d_x, d_wg8, d_sg, d_wu8, d_su, d_sw, rows, k_dim, n_dim, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint8_t> h_wg8(h_wg.size()), h_wu8(h_wu.size());
+        std::vector<float> h_sg(n_dim), h_su(n_dim);
+        std::vector<__nv_bfloat16> h_y((size_t)rows * n_dim), h_sw((size_t)rows * n_dim);
+        CUDA_CHECK(cudaMemcpy(h_wg8.data(), d_wg8, h_wg8.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_wu8.data(), d_wu8, h_wu8.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_sg.data(), d_sg, h_sg.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_su.data(), d_su, h_su.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_sw.data(), d_sw, h_sw.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        bool scale_ok = q_guard && (h_sg[0] == 1e-12f);
+        double q_err = 0.0;
+        for (int n = 0; n < n_dim; ++n) {
+            float amax = 0.0f;
+            for (int k = 0; k < k_dim; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(h_wg[(size_t)n * k_dim + k])));
+            float exp_sc = std::max(amax / 127.0f, 1e-12f);
+            q_err = std::max(q_err, (double)std::fabs(h_sg[n] - exp_sc));
+        }
+        report_case("quant_bf16_to_int8_rowwise", scale_ok && q_err < 1e-7, (float)q_err, 0.0f, 0.0f, 0.0, 0.0, fails);
+        double max_y = 0.0, ny = 0.0, dy = 0.0, max_s = 0.0, ns = 0.0, ds = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < n_dim; ++n) {
+                double ag = 0.0, au = 0.0;
+                for (int k = 0; k < k_dim; ++k) {
+                    double wgv = (double)(int8_t)h_wg8[(size_t)n * k_dim + k] * (double)h_sg[n];
+                    double wuv = (double)(int8_t)h_wu8[(size_t)n * k_dim + k] * (double)h_su[n];
+                    double xv = bf16_to_f32(h_x[(size_t)r * k_dim + k]);
+                    ag += xv * wgv; au += xv * wuv;
+                }
+                double esw = (ag / (1.0 + std::exp(-ag))) * au;
+                double ey = std::fabs((double)bf16_to_f32(h_y[(size_t)r * n_dim + n]) - ag);
+                double ew = std::fabs((double)bf16_to_f32(h_sw[(size_t)r * n_dim + n]) - esw);
+                max_y = std::max(max_y, ey); ny += ey * ey; dy += ag * ag;
+                max_s = std::max(max_s, ew); ns += ew * ew; ds += esw * esw;
+            }
+        }
+        double ry = std::sqrt(ny / (dy + 1e-24));
+        double rs = std::sqrt(ns / (ds + 1e-24));
+        report_case("gemv_dense_bf16_int8", max_y < 0.03 && ry < 3e-3, (float)max_y, (float)ry, 0.0f, 0.0, 0.0, fails);
+        report_case("gemv_dense_bf16_int8_gate_up_swiglu", max_s < 0.08 && rs < 3e-3, (float)max_s, (float)rs, 0.0f, 0.0, 0.0, fails);
+        // Parity vs the unquantized BF16 product: int8 7-bit mantissa must stay far
+        // below the E4M3 per-row error that collapsed DFlash2 draft acceptance.
+        double ny_b = 0.0, dy_b = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < n_dim; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < k_dim; ++k)
+                    ref += (double)bf16_to_f32(h_x[(size_t)r * k_dim + k]) * (double)bf16_to_f32(h_wg[(size_t)n * k_dim + k]);
+                double e = (double)bf16_to_f32(h_y[(size_t)r * n_dim + n]) - ref;
+                ny_b += e * e; dy_b += ref * ref;
+            }
+        }
+        double ry_b = std::sqrt(ny_b / (dy_b + 1e-24));
+        report_case("gemv_dense_bf16_int8_vs_bf16", ry_b < 0.02, 0.0f, (float)ry_b, 0.0f, 0.0, 0.0, fails);
+        CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_wg)); CUDA_CHECK(cudaFree(d_wu));
+        CUDA_CHECK(cudaFree(d_wg8)); CUDA_CHECK(cudaFree(d_wu8)); CUDA_CHECK(cudaFree(d_sg));
+        CUDA_CHECK(cudaFree(d_su)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_sw));
+    }
+
     // 3. es_gemv_exl3_had_dual_ab (wide fused EXL3 dual + dense dual vs independent calls)
     {
         const int32_t rows = 2, k_dim = 256, n_a = 128, n_b = 128, n_da = 32, n_db = 32;

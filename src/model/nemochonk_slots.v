@@ -3,6 +3,39 @@ module model
 
 import cuda
 
+// clear_nemochonk_slot_verify_state drops every host-side verify/proj-keep/pending/saved
+// marker for a slot. It is the single canonical boundary helper for transitions that
+// invalidate or replace a slot's KV/verify context (reset, snapshot restore, prefix
+// restore, milestone restore) so no stale verify metadata can survive into a new
+// sequence and desync the MTP DSA KV length invariant.
+fn (mut m Qwen4ExpModel) clear_nemochonk_slot_verify_state(sid int) {
+	if sid < 0 || sid >= m.nc.max_slots {
+		return
+	}
+	if sid < m.nc.stage_slot_valid.len {
+		m.nc.stage_slot_valid[sid] = false
+	}
+	if sid < m.nc.verify_slot_stride.len {
+		m.nc.verify_slot_stride[sid] = 0
+	}
+	m.clear_nemochonk_proj_keep_slot(sid)
+	if sid < m.nc.verify_slot_toks.len {
+		m.nc.verify_slot_toks[sid].clear()
+	}
+	if sid < m.nc.pending_mtp_valid.len {
+		m.nc.pending_mtp_valid[sid] = false
+	}
+	if sid < m.nc.pending_mtp_pos.len {
+		m.nc.pending_mtp_pos[sid] = 0
+	}
+	if sid < m.nc.saved_dsa_kv_lens.len {
+		m.nc.saved_dsa_kv_lens[sid] = 0
+	}
+	if sid < m.nc.saved_mtp_dsa_kv_lens.len {
+		m.nc.saved_mtp_dsa_kv_lens[sid] = 0
+	}
+}
+
 fn (mut m Qwen4ExpModel) reset_nemochonk_slot(sid int) ! {
 	if sid < 0 || sid >= m.nc.max_slots {
 		return error('reset_nemochonk_slot: slot ${sid} out of range 0..${m.nc.max_slots - 1}')
@@ -46,22 +79,7 @@ fn (mut m Qwen4ExpModel) reset_nemochonk_slot(sid int) ! {
 	if sid < m.nc.mtp_dsa_kv_lens.len {
 		m.nc.mtp_dsa_kv_lens[sid] = 0
 	}
-	if sid < m.nc.stage_slot_valid.len {
-		m.nc.stage_slot_valid[sid] = false
-	}
-	if sid < m.nc.verify_slot_stride.len {
-		m.nc.verify_slot_stride[sid] = 0
-	}
-	m.clear_nemochonk_proj_keep_slot(sid)
-	if sid < m.nc.verify_slot_toks.len {
-		m.nc.verify_slot_toks[sid].clear()
-	}
-	if sid < m.nc.pending_mtp_valid.len {
-		m.nc.pending_mtp_valid[sid] = false
-	}
-	if sid < m.nc.pending_mtp_pos.len {
-		m.nc.pending_mtp_pos[sid] = 0
-	}
+	m.clear_nemochonk_slot_verify_state(sid)
 }
 
 fn nc_next_dsa_slot_cap(cur_cap int, needed_pos int, max_cap int) int {

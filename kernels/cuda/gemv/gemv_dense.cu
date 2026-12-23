@@ -541,14 +541,20 @@ __global__ void gemv_dense_bf16_kernel(
     es_internal::es_pdl_trigger();
 }
 
-__device__ __forceinline__ void init_fp8_e4m3_lut(float* smem_lut, int tid) {
+template <bool kInt8Lut>
+__device__ __forceinline__ void init_weight_lut(float* smem_lut, int tid) {
     if (tid < 256) {
-        __nv_fp8_e4m3 v;
-        v.__x = static_cast<uint8_t>(tid);
-        smem_lut[tid] = static_cast<float>(v);
+        if constexpr (kInt8Lut) {
+            smem_lut[tid] = static_cast<float>(tid < 128 ? tid : tid - 256);
+        } else {
+            __nv_fp8_e4m3 v;
+            v.__x = static_cast<uint8_t>(tid);
+            smem_lut[tid] = static_cast<float>(v);
+        }
     }
 }
 
+template <bool kInt8>
 __global__ __launch_bounds__(256)
 void quant_bf16_to_fp8_e4m3_rowwise_kernel(
     const __nv_bfloat16* __restrict__ w_bf16,
@@ -587,7 +593,7 @@ void quant_bf16_to_fp8_e4m3_rowwise_kernel(
             v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
         }
         if (lane == 0) {
-            s_scale = fmaxf(v / 448.0f, 1e-12f);
+            s_scale = fmaxf(v / (kInt8 ? 127.0f : 448.0f), 1e-12f);
         }
     }
     __syncthreads();
@@ -600,14 +606,21 @@ void quant_bf16_to_fp8_e4m3_rowwise_kernel(
         uint8_t* row_out = w_fp8 + (size_t)n * (size_t)cols_k;
         for (int k = tid; k < cols_k; k += 256) {
             const float val = __bfloat162float(row_in[k]) * inv_scale;
-            const __nv_fp8_e4m3 q(val);
-            row_out[k] = q.__x;
+            if constexpr (kInt8) {
+                int qi = __float2int_rn(val);
+                qi = qi > 127 ? 127 : (qi < -127 ? -127 : qi);
+                row_out[k] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+            } else {
+                const __nv_fp8_e4m3 q(val);
+                row_out[k] = q.__x;
+            }
         }
     }
     __syncthreads();
     es_internal::es_pdl_trigger();
 }
 
+template <bool kInt8>
 __global__ __launch_bounds__(256)
 void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -625,7 +638,7 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    init_fp8_e4m3_lut(lut, tid);
+    init_weight_lut<kInt8>(lut, tid);
     __syncthreads();
 
     const int n = (int)blockIdx.x * 8 + warp;
@@ -732,6 +745,7 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
     es_internal::es_pdl_trigger();
 }
 
+template <bool kInt8>
 __global__ __launch_bounds__(256)
 void gemv_dense_bf16_fp8_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -747,7 +761,7 @@ void gemv_dense_bf16_fp8_kernel(
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    init_fp8_e4m3_lut(lut, tid);
+    init_weight_lut<kInt8>(lut, tid);
     __syncthreads();
 
     const int n = (int)blockIdx.x * 8 + warp;
@@ -1105,9 +1119,28 @@ es_status_t es_quant_bf16_to_fp8_e4m3_rowwise(
     dim3 grid((unsigned)rows_n, 1, 1);
     dim3 block(256, 1, 1);
     cudaError_t err = es_internal::launch_kernel_pdl(
-        quant_bf16_to_fp8_e4m3_rowwise_kernel,
+        quant_bf16_to_fp8_e4m3_rowwise_kernel<false>,
         grid, block, 0, (cudaStream_t)stream,
         (const __nv_bfloat16*)w_bf16, w_fp8, scales_f32, rows_n, cols_k);
+    return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_quant_bf16_to_int8_rowwise(
+    const void* w_bf16,
+    uint8_t* w_i8,
+    float* scales_f32,
+    int32_t rows_n,
+    int32_t cols_k,
+    es_stream_t stream)
+{
+    if (!w_bf16 || !w_i8 || !scales_f32 || cols_k <= 0) return ES_ERR_INVALID_ARG;
+    if (rows_n <= 0) return ES_OK;
+    dim3 grid((unsigned)rows_n, 1, 1);
+    dim3 block(256, 1, 1);
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        quant_bf16_to_fp8_e4m3_rowwise_kernel<true>,
+        grid, block, 0, (cudaStream_t)stream,
+        (const __nv_bfloat16*)w_bf16, w_i8, scales_f32, rows_n, cols_k);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -1131,9 +1164,36 @@ es_status_t es_gemv_dense_bf16_fp8_gate_up_swiglu(
     dim3 grid((unsigned)((inter_dim + 7) / 8), 1, 1);
     dim3 block(256, 1, 1);
     cudaError_t err = es_internal::launch_kernel_pdl(
-        gemv_dense_bf16_fp8_gate_up_swiglu_kernel,
+        gemv_dense_bf16_fp8_gate_up_swiglu_kernel<false>,
         grid, block, 0, (cudaStream_t)stream,
         (const __nv_bfloat16*)x_bf16, wg_fp8, sg_f32, wu_fp8, su_f32,
+        (__nv_bfloat16*)out_bf16, rows, k_dim, inter_dim);
+    return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_gemv_dense_bf16_int8_gate_up_swiglu(
+    const void* x_bf16,
+    const uint8_t* wg_i8,
+    const float* sg_f32,
+    const uint8_t* wu_i8,
+    const float* su_f32,
+    void* out_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t inter_dim,
+    es_stream_t stream)
+{
+    if (!x_bf16 || !wg_i8 || !sg_f32 || !wu_i8 || !su_f32 || !out_bf16 ||
+        k_dim <= 0 || inter_dim <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    dim3 grid((unsigned)((inter_dim + 7) / 8), 1, 1);
+    dim3 block(256, 1, 1);
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        gemv_dense_bf16_fp8_gate_up_swiglu_kernel<true>,
+        grid, block, 0, (cudaStream_t)stream,
+        (const __nv_bfloat16*)x_bf16, wg_i8, sg_f32, wu_i8, su_f32,
         (__nv_bfloat16*)out_bf16, rows, k_dim, inter_dim);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
@@ -1155,9 +1215,33 @@ es_status_t es_gemv_dense_bf16_fp8(
     dim3 grid((unsigned)((n_dim + 7) / 8), 1, 1);
     dim3 block(256, 1, 1);
     cudaError_t err = es_internal::launch_kernel_pdl(
-        gemv_dense_bf16_fp8_kernel,
+        gemv_dense_bf16_fp8_kernel<false>,
         grid, block, 0, (cudaStream_t)stream,
         (const __nv_bfloat16*)x_bf16, w_fp8, s_f32, (__nv_bfloat16*)y_bf16,
+        rows, k_dim, n_dim);
+    return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_gemv_dense_bf16_int8(
+    const void* x_bf16,
+    const uint8_t* w_i8,
+    const float* s_f32,
+    void* y_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    es_stream_t stream)
+{
+    if (!x_bf16 || !w_i8 || !s_f32 || !y_bf16 || k_dim <= 0 || n_dim <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    dim3 grid((unsigned)((n_dim + 7) / 8), 1, 1);
+    dim3 block(256, 1, 1);
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        gemv_dense_bf16_fp8_kernel<true>,
+        grid, block, 0, (cudaStream_t)stream,
+        (const __nv_bfloat16*)x_bf16, w_i8, s_f32, (__nv_bfloat16*)y_bf16,
         rows, k_dim, n_dim);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }

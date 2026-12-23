@@ -36,6 +36,7 @@ pub mut:
 	stale_probe_interval    int = 64
 	observations            u64
 	dflash_prime_queue      DFlashPrimeQueue
+	dflash_prime_consumer   ?fn (DFlashPrimeEntry) !
 	gdn_ring                GdnReplayRing
 	penalty_ring            MirroredPenaltyRing
 	drafter_registry        DrafterRegistry
@@ -48,6 +49,7 @@ pub mut:
 	obs_pred_ema            f64 = 0.5
 	cal_alpha               f64 = 1.0
 	row_cost_learner        RowCostLearner
+	session_patterns        SessionPatternStore
 }
 
 // TensorFold online weighted-OLS row_cost slope learner with >3.5x graph-capture
@@ -200,6 +202,7 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		capture_buf:        new_drafter_capture_buffer(1024)
 		suffix_policy:      new_suffix_policy()
 		prob_deciles:       new_prob_deciles()
+		session_patterns:   new_session_pattern_store(lookup_session_default_ttl_ms, 64, 12, 8192)
 	}
 }
 
@@ -481,6 +484,27 @@ pub fn (mut sc SpeculationController) park_dflash_prefill(slot_id int, prompt_le
 }
 
 // claim_dflash_prime claims a deferred host-parked DFlash entry when DFlash is armed.
+// park_dflash_prefill_with_data parks the same entry while carrying the real
+// staged host buffer that the DFlash prime consumer receives on claim.
+pub fn (mut sc SpeculationController) park_dflash_prefill_with_data(slot_id int, prompt_len int, tap_layers int, host_bytes u64, context_hash u64, now_ms i64, priority int, host_data []u8) bool {
+	if !sc.has_dflash || !sc.spec_armed {
+		return false
+	}
+	return sc.dflash_prime_queue.park_prefill_data(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority, host_data)
+}
+
+// set_dflash_prime_consumer registers the real priming consumer that receives
+// the claimed host-parked payload and must prime the drafter state before the
+// lifecycle can report success. Without a consumer the lifecycle never claims
+// a prime completed.
+pub fn (mut sc SpeculationController) set_dflash_prime_consumer(cb fn (DFlashPrimeEntry) !) {
+	sc.dflash_prime_consumer = cb
+}
+
+pub fn (sc &SpeculationController) has_dflash_prime_consumer() bool {
+	return sc.dflash_prime_consumer != none
+}
+
 pub fn (mut sc SpeculationController) claim_dflash_prime(slot_id int, expected_hash u64) ?DFlashPrimeEntry {
 	if !sc.has_dflash || !sc.spec_armed {
 		return none
@@ -517,6 +541,86 @@ pub fn (sc &SpeculationController) verify_gated_step(p []f64, q []f64, draft_tok
 		false
 	}
 	return verify_gated_proposal(p, q, draft_tok, gate_open, u_accept, u_fallback)
+}
+
+pub struct SpecPolicySelection {
+pub:
+	decision         SpecDecision
+	merged           TriUnionResult
+	profile          ?DrafterProfile
+	mapped_short_id  int
+	capture_recorded bool
+	gated_verify     GatedVerifyResult
+}
+
+// step_dflash_prime_lifecycle advances a slot through park -> claim -> consumer
+// prime -> complete on the host-parked DFlash prime queue and reports the
+// resulting queue status. A registered consumer must prime the drafter state;
+// when no consumer is registered or the consumer fails, nothing is marked primed.
+pub fn (mut sc SpeculationController) step_dflash_prime_lifecycle(slot_id int, prompt_len int, tap_layers int, host_bytes u64, context_hash u64, now_ms i64, priority int) (?DFlashPrimeEntry, DFlashPrimeStatus, bool) {
+	return sc.run_dflash_prime_lifecycle(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority, []u8{})
+}
+
+// step_dflash_prime_lifecycle_with_data runs the same lifecycle while delivering
+// the actual staged host byte buffer (not just its length) to the consumer.
+pub fn (mut sc SpeculationController) step_dflash_prime_lifecycle_with_data(slot_id int, prompt_len int, tap_layers int, host_bytes u64, context_hash u64, now_ms i64, priority int, host_data []u8) (?DFlashPrimeEntry, DFlashPrimeStatus, bool) {
+	if host_data.len == 0 {
+		return sc.step_dflash_prime_lifecycle(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority)
+	}
+	return sc.run_dflash_prime_lifecycle(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority, host_data)
+}
+
+fn (mut sc SpeculationController) run_dflash_prime_lifecycle(slot_id int, prompt_len int, tap_layers int, host_bytes u64, context_hash u64, now_ms i64, priority int, host_data []u8) (?DFlashPrimeEntry, DFlashPrimeStatus, bool) {
+	if !sc.has_dflash || !sc.spec_armed {
+		return none, prime_queue_status(&sc.dflash_prime_queue, slot_id), false
+	}
+	consumer := sc.dflash_prime_consumer or {
+		return none, prime_queue_status(&sc.dflash_prime_queue, slot_id), false
+	}
+	mut parked := false
+	if host_data.len == 0 {
+		parked = sc.park_dflash_prefill(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority)
+	} else {
+		parked = sc.park_dflash_prefill_with_data(slot_id, prompt_len, tap_layers, host_bytes, context_hash, now_ms, priority, host_data)
+	}
+	if !parked {
+		return none, prime_queue_status(&sc.dflash_prime_queue, slot_id), false
+	}
+	claimed := sc.claim_dflash_prime(slot_id, context_hash) or {
+		return none, prime_queue_status(&sc.dflash_prime_queue, slot_id), false
+	}
+	consumer(claimed) or {
+		sc.dflash_prime_queue.invalidate_slot(slot_id)
+		return none, prime_queue_status(&sc.dflash_prime_queue, slot_id), false
+	}
+	completed := sc.complete_dflash_prime(slot_id)
+	return claimed, prime_queue_status(&sc.dflash_prime_queue, slot_id), completed
+}
+
+// select_candidate_policy combines tri-proposer union, registry profile selection,
+// MTP vocab pruning lookup, optional offline capture, and gated lossless verification.
+pub fn (mut sc SpeculationController) select_candidate_policy(batch_size int, neural DraftCandidate, suffix DraftCandidate, session DraftCandidate, cfg TriUnionConfig, require_tree bool, full_token_id int, capture ?DrafterCaptureSample, target_p []f64, draft_q []f64, draft_tok int, min_spec_prob f64, u_accept f64, u_fallback f64) !SpecPolicySelection {
+	dec, merged := sc.recommend_with_union(batch_size, neural, suffix, session, cfg)
+	prof := sc.recommend_from_registry(require_tree)
+	short_id := sc.map_full_to_short_token(full_token_id)
+	captured := if cap_sample := capture {
+		sc.record_offline_capture(cap_sample)!
+	} else {
+		false
+	}
+	gv := if target_p.len > 0 && draft_q.len > 0 {
+		sc.verify_gated_step(target_p, draft_q, draft_tok, min_spec_prob, u_accept, u_fallback)
+	} else {
+		GatedVerifyResult{}
+	}
+	return SpecPolicySelection{
+		decision:         dec
+		merged:           merged
+		profile:          prof
+		mapped_short_id:  short_id
+		capture_recorded: captured
+		gated_verify:     gv
+	}
 }
 
 // Evaluates whether suffix replay beats neural draft throughput by the configured margin (>= 3%).
@@ -768,5 +872,155 @@ pub fn staircut_admit_merged_tree(spine_toks []u32, spine_probs []f32, sib_toks 
 		parents: parents
 		probs:   probs
 		ev:      final_ev
+	}
+}
+
+pub enum DraftPipelineMode {
+	none
+	bidir_markov
+	gdn_shortlist
+	hybrid_mtp
+	ncm
+	recgen
+	coupled_verify
+	lookup_session
+	sparse_rejection
+}
+
+pub struct DraftPipelineRequest {
+pub:
+	mode             DraftPipelineMode
+	bidir_cfg        BidirMarkovStepConfig
+	gdn_cfg          GdnShortlistStepConfig
+	hybrid_mtp_cfg   HybridMtpStepConfig
+	ncm_cfg          NcmDraftStepConfig
+	recgen_cfg       RecGenStepConfig
+	verify_log_probs []f64
+	verify_logits    []f32
+	verify_temp      f32
+	verify_seed      u64
+	verify_seq_pos   u64
+	repeat_pen       f64
+	freq_pen         f64
+	pres_pen         f64
+	target_p         []f64
+	draft_q          []f64
+	gate_prob        f64
+	proposed         []u32
+	gate_probs       []f64
+	min_gate         f64
+	corpus           []u32
+	verified_prefix  []u32
+	neural_spine     []u32
+	route_hints      []u16
+	expected_pos     int
+	max_draft        int
+	eos_tokens       []u32
+	session_id       string
+	now_ms           i64
+	ttl_ms           i64
+	logits_rows      [][]f64
+	temperature      f64
+	sparse_inp       SparseRejectionBatchInput
+}
+
+pub struct DraftPipelineOutcome {
+pub:
+	mode             DraftPipelineMode
+	executed         bool
+	bidir            BidirMarkovStepResult
+	gdn              GdnShortlistStepResult
+	hybrid_mtp       HybridMtpStepResult
+	ncm              NcmDraftStepResult
+	recgen           RecGenStepResult
+	coupled          CoupledVerifyOutcome
+	lookup           LookupSessionResult
+	sparse_rejection []SparseRejectionRowResult
+}
+
+// execute_pipeline_mode dispatches the selected speculative drafting or verification
+// strategy through SpeculationController using its live GDN and penalty rings.
+pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineRequest, mut sam ReplaySAM) !DraftPipelineOutcome {
+	match req.mode {
+		.none {
+			return DraftPipelineOutcome{
+				mode: .none
+			}
+		}
+		.bidir_markov {
+			res := run_bidir_markov_draft_step(req.bidir_cfg)!
+			return DraftPipelineOutcome{
+				mode:     .bidir_markov
+				executed: true
+				bidir:    res
+			}
+		}
+		.gdn_shortlist {
+			res := run_gdn_shortlist_draft_step(mut sc.gdn_ring, req.gdn_cfg)
+			return DraftPipelineOutcome{
+				mode:     .gdn_shortlist
+				executed: true
+				gdn:      res
+			}
+		}
+		.hybrid_mtp {
+			res := run_hybrid_mtp_draft_step(req.hybrid_mtp_cfg)!
+			return DraftPipelineOutcome{
+				mode:       .hybrid_mtp
+				executed:   true
+				hybrid_mtp: res
+			}
+		}
+		.ncm {
+			res := run_ncm_draft_step(req.ncm_cfg)!
+			return DraftPipelineOutcome{
+				mode:     .ncm
+				executed: true
+				ncm:      res
+			}
+		}
+		.recgen {
+			res := run_recgen_draft_step(req.recgen_cfg)!
+			return DraftPipelineOutcome{
+				mode:     .recgen
+				executed: true
+				recgen:   res
+			}
+		}
+		.coupled_verify {
+			res := run_coupled_verify_step(mut sc.penalty_ring, req.verify_log_probs,
+				req.verify_logits, req.verify_temp, req.verify_seed, req.verify_seq_pos,
+				req.repeat_pen, req.freq_pen, req.pres_pen, req.target_p, req.draft_q,
+				req.gate_prob, req.proposed, req.gate_probs, req.min_gate)
+			return DraftPipelineOutcome{
+				mode:     .coupled_verify
+				executed: true
+				coupled:  res
+			}
+		}
+		.lookup_session {
+			res := if req.session_id.len == 0 {
+				run_lookup_session_splice(req.corpus, req.verified_prefix, req.neural_spine,
+					mut sam, req.route_hints, req.expected_pos, req.max_draft, req.eos_tokens,
+					req.session_id, req.now_ms, req.ttl_ms)
+			} else {
+				run_lookup_session_splice_with_store(req.corpus, req.verified_prefix, req.neural_spine,
+					mut sam, req.route_hints, req.expected_pos, req.max_draft, req.eos_tokens,
+					req.session_id, req.now_ms, mut sc.session_patterns)
+			}
+			return DraftPipelineOutcome{
+				mode:     .lookup_session
+				executed: true
+				lookup:   res
+			}
+		}
+		.sparse_rejection {
+			res := run_sparse_rejection_step(req.logits_rows, req.temperature, req.sparse_inp)!
+			return DraftPipelineOutcome{
+				mode:             .sparse_rejection
+				executed:         true
+				sparse_rejection: res
+			}
+		}
 	}
 }

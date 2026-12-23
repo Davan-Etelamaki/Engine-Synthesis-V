@@ -214,6 +214,14 @@ es_status_t es_graph_add_deps_flushed(
 /* Destroy any cached cuBLAS handle bound to stream before cudaStreamDestroy(stream). */
 void es_cublas_release_stream(es_stream_t stream);
 
+/* Process-local device allocation accounting (deterministic leak oracle):
+ * es_cuda_malloc_tracked/es_cuda_free_tracked wrap cudaMalloc/cudaFree and maintain
+ * the live byte/count totals exposed by es_cuda_live_device_bytes/count. */
+int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes);
+int es_cuda_free_tracked(void* dev_ptr);
+uint64_t cuda_host_live_device_bytes(void);
+uint64_t cuda_host_live_device_count(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -3,8 +3,11 @@ module scheduler
 import cognition
 import config
 import draft
+import cuda
 import kv
+import multimodal
 import recovery
+import storage
 import strings
 import substrate
 import sync.stdatomic
@@ -34,6 +37,7 @@ pub:
 	on_seed              ?fn (int)
 	priority             PriorityLane = .normal
 	prefix_hash          u64
+	image_spans          []multimodal.ImageSpanMeta
 }
 
 pub struct StepOutput {
@@ -177,6 +181,17 @@ pub type KvPageExportFn = fn (pid int) ![]u8
 
 pub type KvPageImportFn = fn (pid int, data []u8) !
 
+pub type KvHostStagePrepareFn = fn () !HostKvStage
+
+pub type KvHostStageFinishFn = fn (pid int, nbytes u64) !
+pub type DFlashPrimeConsumerFn = fn (draft.DFlashPrimeEntry) !
+
+pub struct HostKvStage {
+pub:
+	dev    voidptr
+	stream cuda.Stream
+}
+
 pub type PrefixPagesCaptureFn = fn (slot int, page_ids []int, page_size int) !
 
 pub type PrefixPagesRestoreFn = fn (slot int, page_ids []int, page_size int) !
@@ -238,6 +253,7 @@ pub mut:
 	adapt_k_target       int
 	priority             PriorityLane = .normal
 	prefix_hash          u64
+	image_spans          []multimodal.ImageSpanMeta
 	parked_leader_job_id int = -1
 	parked_until_ms      i64
 }
@@ -391,6 +407,17 @@ pub fn (e KvOutOfPagesError) msg() string {
 	return e.message
 }
 
+pub struct PrefixRingRecord {
+pub:
+	slot_id     int
+	digest_hi   u64
+	digest_lo   u64
+	page_ids    []int
+	page_size   int
+	token_count int
+	salt        u64
+}
+
 pub struct Scheduler {
 pub mut:
 	cfg_store               &config.ConfigStore
@@ -411,6 +438,9 @@ pub mut:
 	on_restore_milestone    ?MilestoneRestoreFn
 	on_export_kv_page       ?KvPageExportFn
 	on_import_kv_page       ?KvPageImportFn
+	on_kv_host_stage_prepare ?KvHostStagePrepareFn
+	on_kv_host_stage_finish  ?KvHostStageFinishFn
+	on_dflash_prime          ?DFlashPrimeConsumerFn
 	on_capture_prefix_pages ?PrefixPagesCaptureFn
 	on_restore_prefix_pages ?PrefixPagesRestoreFn
 	recovery                recovery.RecoveryManager
@@ -450,7 +480,6 @@ pub mut:
 	mtp_skipped_steps           u64
 	bounded_slot_exhausted      u64
 	batch_spec_suppressed_steps u64
-	last_spec_suppress_reason   string
 	last_step_ms                f32
 	adapt_k_enabled             bool
 	pending_disk_persists       []PendingDiskPersist
@@ -485,6 +514,38 @@ pub mut:
 	counterfactual_evals        u64
 	digit_vocab_map             draft.DigitVocabMap
 	template_hits               u64
+	transfer_ring               AsyncTransferRing
+	scratch_pool                PowerOfTwoScratchPool
+	counters                    CountersTable
+	cognition_step_cfg          cognition.CognitionStepConfig
+	cognition_guard_cfg         cognition.CognitionPolicyGuardConfig
+	last_cognition_plan         cognition.CognitionStepPlan
+	last_cognition_guard        cognition.CognitionPolicyGuardResult
+	last_sparse_block_gate      SparseBlockGateDecision
+	gpu_budget_ledger           GpuBudgetLedger
+	gpu_budget_ledger_ready     bool
+	gpu_budget_grant_pool       int
+	gpu_budget_grant_dev        u64
+	gpu_budget_grant_ino        u64
+	deferred_copies             kv.DeferredDoneCopyQueue
+	host_chats                  kv.HostChatsPool
+	prefix_ring_records          map[int]PrefixRingRecord
+	prefix_ring_salt             u64
+	vmm_slabs_reclaimed          u64
+}
+
+const counter_slot_steps = 0
+const counter_slot_prefill_toks = 1
+const counter_slot_decode_toks = 2
+const counter_slot_cancels = 3
+const counter_slot_policy_errors = 5
+
+pub fn (mut s Scheduler) configure_cognition_step(cfg cognition.CognitionStepConfig) {
+	s.cognition_step_cfg = cfg
+}
+
+pub fn (mut s Scheduler) configure_cognition_guard(cfg cognition.CognitionPolicyGuardConfig) {
+	s.cognition_guard_cfg = cfg
 }
 
 pub fn (mut s Scheduler) set_digit_vocab_map(m draft.DigitVocabMap) {
@@ -548,7 +609,7 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 			}
 		}
 		if exp_fn := s.on_export_kv_page {
-			mut dt := unsafe { s.pt.disk_tier }
+			mut dt := unsafe { &storage.DiskTier(s.pt.disk_tier) }
 			for pi := 0; pi < item.chashes.len && pi < item.page_ids.len; pi++ {
 				ch := item.chashes[pi]
 				if ch != 0 && !dt.has_page(ch) {
@@ -673,6 +734,27 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	})
 	aff_plan := plan_cpu_affinity([]CpuCoreInfo{}, 0, 1, 2, 1)
 	owner_cpus := format_cpu_list(aff_plan.owner_cpus)
+	transfer_ring := new_async_transfer_ring(32, 4) or {
+		panic('failed to init AsyncTransferRing: ${err.msg()}')
+	}
+	mut counters := new_counters_table(16) or {
+		panic('failed to init CountersTable: ${err.msg()}')
+	}
+	counters.register_counter(counter_slot_steps, 1, 0, 'steps') or {
+		panic('failed to register counter steps: ${err.msg()}')
+	}
+	counters.register_counter(counter_slot_prefill_toks, 2, 0, 'prefill_toks') or {
+		panic('failed to register counter prefill_toks: ${err.msg()}')
+	}
+	counters.register_counter(counter_slot_decode_toks, 3, 0, 'decode_toks') or {
+		panic('failed to register counter decode_toks: ${err.msg()}')
+	}
+	counters.register_counter(counter_slot_cancels, 4, 0, 'cancels') or {
+		panic('failed to register counter cancels: ${err.msg()}')
+	}
+	counters.register_counter(counter_slot_policy_errors, 6, 0, 'policy_errors') or {
+		panic('failed to register counter policy_errors: ${err.msg()}')
+	}
 	mut sched := Scheduler{
 		cfg_store:           cfg_store
 		jobs:                []Job{}
@@ -725,9 +807,89 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 			cognition.AdwinDriftDetector{}
 		}
 		cohort_fair_enabled: true
+		transfer_ring:       transfer_ring
+		scratch_pool:        new_power_of_two_scratch_pool()
+		counters:            counters
+		deferred_copies:     kv.new_deferred_done_copy_queue()
+		host_chats:          kv.new_host_chats_pool(cfg.sysmem_recurrent_mb)
+		prefix_ring_records: map[int]PrefixRingRecord{}
+		prefix_ring_salt:    u64(0x9e3779b97f4a7c15)
+		prefix_wait_ms:      effective_prefix_wait_ms(i64(cfg.prefix_wait_ms))
 	}
 	sched.set_smart_tree_enabled(cfg.spec_tree_enabled)
+	// Cognition policy wiring from live runtime config: FactorSpec drafting is
+	// enabled by the factorspec_fast_forward knob; the policy guard evaluates
+	// margin qualification over live speculative acceptance statistics.
+	sched.configure_cognition_step(cognition.CognitionStepConfig{
+		factorspec: cognition.CognitionFactorSpecConfig{
+			enabled:    cfg.factorspec_fast_forward
+			field_name: 'status'
+			field_type: 'string'
+		}
+	})
+	// Guard defaults to disabled until configured explicitly by the caller
+	// (configure_cognition_guard); do not fabricate enabled audit policy here.
+	sched.configure_cognition_guard(cognition.CognitionPolicyGuardConfig{})
+	// Verification acceptance cap bound by the configured speculative width.
+	sched.set_dry_run_accept_cap(spec_max_w)
+	// Cross-process GPU budget ledger keyed by physical PCI bus id discovered
+	// from the host sysfs; total budget is the configured host state budget.
+	if pci := discover_gpu_pci_bus_id() {
+		budget_mb := i64(cfg.sysmem_kv_mb) + i64(cfg.sysmem_recurrent_mb) + i64(cfg.sysmem_multimodal_mb)
+		if budget_mb > 0 && slot_cap > 0 {
+			max_pools := if slot_cap > 256 { 256 } else { slot_cap }
+			mut ledger := new_gpu_budget_ledger(config.private_runtime_base_dir(), pci,
+				u64(budget_mb) * 1024 * 1024, max_pools) or {
+				eprintln('[scheduler] WARN: failed to init GPU budget ledger pci=${pci}: ${err.msg()}')
+				GpuBudgetLedger{
+					lock_fd: -1
+				}
+			}
+			if ledger.lock_fd >= 0 {
+				sched.gpu_budget_ledger = ledger
+				sched.gpu_budget_ledger_ready = true
+				sched.gpu_budget_grant_pool = 0
+			}
+		}
+	}
 	return sched
+}
+
+fn (mut s Scheduler) recover_runtime_state(mmap_path string, cap int) !string {
+	s.recover_cuda_graphs()
+	if mmap_path.len == 0 {
+		return ''
+	}
+	return s.recover_mmap_store(mmap_path, cap)
+}
+
+fn (mut s Scheduler) check_runtime_subsystems(_ i64) ! {
+	u, n, b := s.transfer_ring.pending_counts()
+	if u > 0 || n > 0 || b > 0 {
+		eprintln('[scheduler] WARN: pending async transfers at hibernate urgent=${u} normal=${n} background=${b}')
+	}
+	// Deterministic broadcast-contract integrity check in multi-shard cluster mode.
+	if s.cluster_ctrl.pp_plan.shards.len > 1 {
+		workers := s.cluster_ctrl.pp_plan.shards.len
+		violations := verify_broadcast_roundtrip(workers, u32(s.step_counter & 0xffff), 64,
+			s.step_counter + 1) or {
+			return error('broadcast roundtrip check failed: ${err.msg()}')
+		}
+		if violations.len > 0 {
+			eprintln('[scheduler] ALARM: broadcast contract violations=${violations.len} first=${violations[0].detail}')
+			return error('broadcast contract violation: ${violations[0].detail}')
+		}
+	}
+	compacted := s.radix_tree.compact_interior_checkpoints()
+	if compacted.compacted_nodes > 0 {
+		s.radix_tree.advance_fence_epoch(s.step_counter)
+	}
+	if s.store != unsafe { nil } && s.recovery.stats().mmap_quarantines > 0 {
+		quarantined := s.recover_runtime_state(s.store.path, s.store.cap)!
+		if quarantined.len > 0 {
+			eprintln('[scheduler] WARN: recovered quarantined mmap=${quarantined}')
+		}
+	}
 }
 
 fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervisionVerdict {
@@ -801,6 +963,68 @@ pub fn (mut s Scheduler) set_milestone_hooks(snap MilestoneSnapshotFn, rest Mile
 pub fn (mut s Scheduler) set_kv_page_io_hooks(exp KvPageExportFn, imp KvPageImportFn) {
 	s.on_export_kv_page = exp
 	s.on_import_kv_page = imp
+}
+
+pub fn (mut s Scheduler) set_kv_host_stage_hooks(prep KvHostStagePrepareFn, fin KvHostStageFinishFn) {
+	s.on_kv_host_stage_prepare = prep
+	s.on_kv_host_stage_finish = fin
+}
+
+// set_dflash_prime_consumer registers the real DFlash prime consumer on the
+// scheduler and on the speculation controller; host-parked priming only reports
+// success after this consumer primes the drafter state.
+pub fn (mut s Scheduler) set_dflash_prime_consumer(cb DFlashPrimeConsumerFn) {
+	s.on_dflash_prime = cb
+	mut sc := &s.spec_ctrl
+	sc.set_dflash_prime_consumer(cb)
+}
+
+// restore_host_kv_page restores a host-tier page, using the async H2D path with
+// the model's real device staging buffer when the model hooks are installed and
+// falling back to the synchronous host restore otherwise. A hook failure is
+// never silent and never converts a recoverable prefix hit into a hard miss: it
+// logs a structured warning, releases any partially staged page, and retries the
+// synchronous restore.
+fn (mut s Scheduler) restore_host_kv_page(phash u64, is_sink bool) !int {
+	if s.pt.host_kv_pool.has_page(phash, 0) {
+		if prep := s.on_kv_host_stage_prepare {
+			if fin := s.on_kv_host_stage_finish {
+				key := kv.host_kv_page_key(phash, 0)
+				entry := s.pt.host_kv_pool.pages[key] or {
+					return error('restore_host_kv_page: host page entry missing phash=${phash}')
+				}
+				mut hook_err := ''
+				st := prep() or {
+					hook_err = err.msg()
+					HostKvStage{}
+				}
+				if hook_err.len == 0 {
+					pid := s.pt.restore_page_from_host_h2d(phash, 0, is_sink, st.dev, st.stream) or {
+						hook_err = err.msg()
+						-1
+					}
+					if hook_err.len == 0 {
+						fin(pid, u64(entry.length)) or {
+							hook_err = err.msg()
+							s.pt.free_page(pid)
+							if s.pt.prefix_ram_hits > 0 {
+								s.pt.prefix_ram_hits--
+							}
+							if s.pt.restores > 0 {
+								s.pt.restores--
+							}
+						}
+						if hook_err.len == 0 {
+							s.pt.finalize_host_h2d_restore(phash, pid, is_sink)
+							return pid
+						}
+					}
+				}
+				eprintln('[scheduler] WARN: restore_host_kv_page async host stage hook failed phash=${phash}; falling back to synchronous restore: ${hook_err}')
+			}
+		}
+	}
+	return s.pt.restore_page(phash, is_sink)!
 }
 
 pub fn (mut s Scheduler) set_prefix_page_hooks(cap PrefixPagesCaptureFn, rest PrefixPagesRestoreFn) {
@@ -932,10 +1156,21 @@ fn (mut s Scheduler) ensure_free_pages_for(need int, protect_jid int) bool {
 	return s.ensure_free_pages_protecting(need, []int{})
 }
 
+// maybe_reclaim_vmm_slabs releases physically-free VMM slabs only when the
+// allocation actually needs free pages. The normal growth path (free_list has
+// enough pages) skips the O(layers*pages) reclaim scan entirely.
+fn (mut s Scheduler) maybe_reclaim_vmm_slabs(need int) {
+	if s.pt.free_list.len >= need || s.pt.vmm_pool.slab_bytes == 0 {
+		return
+	}
+	s.vmm_slabs_reclaimed += u64(s.pt.reclaim_free_vmm_slabs())
+}
+
 fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) bool {
 	if s.pt.free_list.len >= need {
 		return true
 	}
+	s.maybe_reclaim_vmm_slabs(need)
 	_ = s.cluster_ctrl.on_vram_pressure(s.cluster_ctrl.residency.vram_reserve_mb, '',
 		time.now().unix())
 	for s.pt.free_list.len < need && s.radix_tree.cached_pages() > 0 {
@@ -982,6 +1217,23 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 		s.pt.unpin_pages(ev_pages)
 		for cid in ev_ckpts {
 			s.gdn_milestones.evict_slot(cid)
+		}
+	}
+	if s.pt.free_list.len >= need {
+		return true
+	}
+	// Offload-aware VRAM pressure relief: GDSF victim first, then LRU.
+	for s.pt.free_list.len < need {
+		if gdsf_pid := s.pt.evict_vram_gdsf_to_ram(kv.GdsfEvictConfig{}) {
+			if gdsf_pid < 0 {
+				break
+			}
+		} else if lru_pid := s.pt.evict_lru_to_ram() {
+			if lru_pid < 0 {
+				break
+			}
+		} else {
+			break
 		}
 	}
 	if s.pt.free_list.len >= need {
@@ -1186,5 +1438,28 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_prefix_coalesce_parks_total ${s.prefix_coalesce_parks}\n')
 	sb.write_string('es_prefix_coalesce_hits_total ${s.prefix_coalesce_hits}\n')
 	sb.write_string('es_prefix_coalesce_fallbacks_total ${s.prefix_coalesce_fallbacks}\n')
+	sb.write_string('es_scheduler_steps_atomic ${s.counters.load_relaxed(counter_slot_steps)}\n')
+	sb.write_string('es_transfer_cancel_epoch ${s.transfer_ring.cancel_epoch}\n')
+	sb.write_string('es_last_batch_sample_params_len ${s.last_batch_sample_params.len}\n')
+	sb.write_string('es_last_batch_hetero ${if s.last_batch_hetero { 1 } else { 0 }}\n')
+	sb.write_string('es_last_cognition_plan_seq_weight_bytes ${s.last_cognition_plan.seq_weight_bytes}\n')
+	sb.write_string('es_last_cognition_guard_gdn_ok ${if s.last_cognition_guard.gdn_zero_write_ok { 1 } else { 0 }}\n')
+	sb.write_string('es_last_cognition_margin_winner ${s.last_cognition_guard.margin_winner_idx}\n')
+	sb.write_string('es_sparse_rank_required ${if s.last_sparse_block_gate.requires_block_ranking { 1 } else { 0 }}\n')
+	sb.write_string('es_sparse_total_blocks ${s.last_sparse_block_gate.total_blocks}\n')
+	sb.write_string('es_sparse_block_budget ${s.last_sparse_block_gate.block_budget}\n')
+	for slot_idx in 0 .. s.counters.capacity {
+		label := s.counters.label_of(slot_idx)
+		if label.len > 0 {
+			sb.write_string('es_counter_slot{slot="${label}"} ${s.counters.load_relaxed(slot_idx)}\n')
+		}
+	}
+	for bucket in 0 .. scratch_pool_buckets {
+		sb.write_string('es_scratch_pool_free{bucket="${bucket}"} ${s.scratch_pool.free_count(bucket)}\n')
+	}
+	sb.write_string('es_gpu_budget_used_bytes ${if s.gpu_budget_ledger_ready { s.gpu_budget_ledger.used_bytes() } else { u64(0) }}\n')
+	sb.write_string('es_gpu_budget_available_bytes ${if s.gpu_budget_ledger_ready { s.gpu_budget_ledger.available_bytes() } else { u64(0) }}\n')
+	sb.write_string('es_cluster_last_disagg_beneficial ${if s.cluster_ctrl.last_disagg.should_disaggregate { 1 } else { 0 }}\n')
+	sb.write_string('es_ecu_last_pressure_level ${int(s.ecu_sup.last_verdict.pressure)}\n')
 	return sb.str()
 }

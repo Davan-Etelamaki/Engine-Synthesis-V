@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "gemv_exlr8_common.cuh"
 
 namespace es_internal {
 
@@ -56,6 +57,19 @@ cudaError_t es_exl3_launch_had128(
     int32_t rows,
     int32_t dim,
     cudaStream_t stream);
+
+cudaError_t es_had128_tc_mma_f16_pdl(
+    bool pre_scale,
+    bool post_scale,
+    bool use_pdl,
+    const half* x,
+    half* y,
+    const half* scale_ptr,
+    int32_t rows,
+    int32_t cols,
+    cudaStream_t stream,
+    float scale,
+    bool x_is_bf16);
 
 cudaError_t es_exl3_launch_had128_absmax(
     const half* input_ptr,

@@ -17,11 +17,6 @@ pub mut:
 	hits           u64
 	misses         u64
 	collisions     u64
-	last_vocab_ptr u64
-	last_vocab_len int
-	last_vocab_f0  string
-	last_vocab_fl  string
-	last_vocab_sig u64
 }
 
 pub fn new_cross_grammar_mask_cache(max_entries int) &CrossGrammarMaskCache {
@@ -59,11 +54,6 @@ pub fn (mut c CrossGrammarMaskCache) clear() {
 	c.hits = 0
 	c.misses = 0
 	c.collisions = 0
-	c.last_vocab_ptr = 0
-	c.last_vocab_len = 0
-	c.last_vocab_f0 = ''
-	c.last_vocab_fl = ''
-	c.last_vocab_sig = 0
 }
 
 pub fn (mut c CrossGrammarMaskCache) get_verified(key string, source_eq string) ?[]u32 {

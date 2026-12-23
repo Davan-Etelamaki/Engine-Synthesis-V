@@ -141,10 +141,26 @@ fn test_exl3_manifest_to_descriptors_and_gpu_guards() {
 		in_features:     128
 		out_features:    256
 		bits_per_weight: 4
-		codebook_id:     9
+		codebook_id:     15
 	}
 	assert exl3_linear_forward_f16_gpu(&bad_cb, dummy_ptr, dummy_ptr, nil_ptr, nil_ptr,
 		dummy_ptr, dummy_ptr, dummy_ptr, 1, nil_ptr) == -4
+	bad_exlr8_align := Exl3LinearDesc{
+		in_features:     64
+		out_features:    256
+		bits_per_weight: 4
+		codebook_id:     6
+	}
+	assert exl3_linear_forward_f16_gpu(&bad_exlr8_align, dummy_ptr, dummy_ptr, dummy_ptr, dummy_ptr,
+		dummy_ptr, dummy_ptr, dummy_ptr, 1, nil_ptr) == -2
+	exlr8_desc := Exl3LinearDesc{
+		in_features:     128
+		out_features:    256
+		bits_per_weight: 4
+		codebook_id:     6
+	}
+	assert exl3_linear_forward_f16_gpu(&exlr8_desc, dummy_ptr, dummy_ptr, nil_ptr, dummy_ptr,
+		dummy_ptr, dummy_ptr, dummy_ptr, 1, nil_ptr) == -8
 	bad_half := Exl3LinearDesc{
 		in_features:     128
 		out_features:    256

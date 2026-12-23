@@ -119,15 +119,7 @@ pub mut:
 
 pub fn new_ephemeral_run_cache(max_bytes u64, default_ttl_sec int) EphemeralRunCache {
 	master := rand.bytes(32) or {
-		mut fb := []u8{len: 32}
-		mut s := u64(time.sys_mono_now()) ^ u64(0x9E3779B97F4A7C15)
-		for i := 0; i < 32; i++ {
-			s ^= s << 13
-			s ^= s >> 7
-			s ^= s << 17
-			fb[i] = u8(s & 0xff)
-		}
-		fb
+		panic('fatal: CSPRNG key generation failed for ephemeral run cache: ${err}')
 	}
 	if master.len > 0 {
 		C.madvise(master.data, u64(master.len), ephemeral_madv_dontdump)
@@ -182,6 +174,9 @@ pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenan
 	if run_id.len == 0 {
 		return error('run_id cannot be empty')
 	}
+	// Reclaim TTL-expired runs at the admission timestamp before taking the
+	// write lock (sweep_expired_at owns the lock and updates expired_erased).
+	c.sweep_expired_at(now_ns)
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()

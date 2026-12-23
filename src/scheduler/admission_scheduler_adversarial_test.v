@@ -10,6 +10,18 @@ import storage
 import sync.stdatomic
 import time
 
+fn helper_sched_default_forward(inp ForwardVerifyInput) !ForwardVerifyOutput {
+	if inp.is_prefill {
+		return ForwardVerifyOutput{}
+	}
+	return ForwardVerifyOutput{
+		accepted_count: 0
+		next_token:     u32(7)
+		finished:       false
+	}
+}
+
+
 // Adversarial Suite 4: KV Pool Exhaustion & Backpressure, Mid-Prefill/Decode/Verify
 // Cancellation, Radix Prefix Eviction Under Active Pinned Pages, and Branching /
 // admission_bridge.v / stream.v Edge Cases.
@@ -141,6 +153,7 @@ fn run_kv_pool_exhaustion_mode(mode SchedMode) {
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	initial_gdn_slots := sa.gdn_mgr.free_ids.len
 
@@ -228,6 +241,7 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		initial_slots := sa.gdn_mgr.free_ids.len
 
 		jid := sa.submit_request(SubmitReq{
@@ -264,6 +278,7 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := new_owner_loop(&sa, .serial)
 		o.start()
@@ -320,6 +335,7 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		sa.set_dry_run_accept_cap(0)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := new_owner_loop(&sa, .serial)
@@ -381,6 +397,7 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := new_owner_loop(&sa, .serial)
 
@@ -455,6 +472,7 @@ fn test_adversarial_mid_prefill_decode_verify_cancellation() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		initial_slots := sa.gdn_mgr.free_ids.len
 
 		mut vprobe2d := &VerifyProbe{}
@@ -514,6 +532,7 @@ fn test_adversarial_radix_prefix_eviction_under_active_pinned_pages() {
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	// Wire milestone hooks so radix prefix cache stores & restores GDN checkpoints
 	// and attaches shared prefix pages via attach_prefix_pages.
@@ -688,6 +707,7 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		mut pt := kv.new_page_table(16, 16, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		mut adm := new_admission_accounting()
 
 		// Verify draft_width_ceiling picks max(mtp_draft_tokens, hybrid_tokens) = 6
@@ -767,6 +787,7 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		sa.set_dry_run_accept_cap(0)
 		mut o := new_owner_loop(&sa, .serial)
 		o.start()
@@ -921,6 +942,7 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 		mut st := draft.new_mmap_store('', 1024)
 		mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+		sa.set_forward_fn(helper_sched_default_forward)
 		sa.set_dry_run_accept_cap(0)
 		initial_slots := sa.gdn_mgr.free_ids.len
 		mut o := new_owner_loop(&sa, .continuous)
@@ -1038,6 +1060,7 @@ fn test_three_tier_prefix_offload_restore_and_restart_warm_nvme() {
 
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	sa.gdn_milestones.attach_disk_tier(&disk)
 
@@ -1212,6 +1235,7 @@ fn test_three_tier_prefix_offload_restore_and_restart_warm_nvme() {
 
 	mut st2 := draft.new_mmap_store('', 1024)
 	mut sa2 := new_scheduler(cs, unsafe { &st2 }, &pt2)
+	sa2.set_forward_fn(helper_sched_default_forward)
 	sa2.set_dry_run_accept_cap(0)
 	sa2.gdn_milestones.attach_disk_tier(&disk2)
 

@@ -56,4 +56,14 @@ fn test_qwen_dit_hash_bf16_device_parity_and_guards() {
 	assert h_a == qdh_cpu_fnv1a64(buf_a)
 	assert h_b == qdh_cpu_fnv1a64(buf_b)
 	assert h_a != h_b
+
+	// NaN/Inf bit patterns must hash as raw bytes identically to the CPU oracle.
+	buf_nan := [u8(0x7f), 0xc0, 0x00, 0x00, 0x7f, 0x80, 0x00, 0x00]
+	d_nan := cuda.malloc_device(u64(buf_nan.len)) or { panic(err) }
+	defer {
+		cuda.free_device(d_nan)
+	}
+	assert cuda.memcpy_sync(d_nan, unsafe { voidptr(buf_nan.data) }, u64(buf_nan.len), cuda.cuda_memcpy_host_to_device) == 0
+	h_nan := qwen_dit_hash_bf16_device(d_nan, u64(buf_nan.len), stream) or { panic(err) }
+	assert h_nan == qdh_cpu_fnv1a64(buf_nan), 'NaN/Inf bit-pattern hash mismatch: got=0x${h_nan:x}'
 }

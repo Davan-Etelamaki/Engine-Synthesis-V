@@ -6,6 +6,7 @@ import kv as kvmod
 import loader
 import math
 import multimodal
+import os
 
 pub enum LayerKind {
 	gated_delta_net
@@ -25,15 +26,19 @@ pub:
 
 pub struct LinearTensor {
 pub:
-	w         voidptr
-	sc        voidptr
-	suh       voidptr
-	svh       voidptr
-	is_exl3   bool
-	bpw       int = 4
-	cb        int
-	global_sc f32 = 1.0
-	out_dim   int
+	w                 voidptr
+	sc                voidptr
+	suh               voidptr
+	svh               voidptr
+	is_exl3           bool
+	bpw               int = 4
+	cb                int
+	global_sc         f32 = 1.0
+	out_dim           int
+	exlr8_layout      int
+	exlr8_mixed_ids   voidptr
+	exlr8_mixed_units int
+	exlr8_mixed_axis  int
 }
 
 pub struct LayerRuntimeWeights {
@@ -578,7 +583,6 @@ pub:
 	slot_ids            []i32
 	page_fp16_slots     []i32
 	extra_tokens        int = 1
-	mtp_draft_k         int
 	sample_last_n       int
 	is_prefill          bool
 	staged_gdn          bool
@@ -701,8 +705,13 @@ pub mut:
 	hc_slots       HyperConnectionSlots
 	gdn_bufs       GdnRuntimeBuffers
 	kv_bufs        KvRuntimeBuffers
+	kv_host_stage_dev voidptr
+	kv_host_stage_cap u64
 	async_attn     AsyncAttnState
+	prefill_head_alias_plan PrefillHeadAliasPlan
 	photon_hier    kvmod.PhotonHierarchy
+	prefetch_ctrl  kvmod.InterLayerPrefetchController
+	prefetch_ready bool
 	act            ActivationScratch
 	loop_state     LoopPassState
 	mtp_head       MtpHeadDesc
@@ -762,6 +771,7 @@ pub mut:
 	green_decode_stream      voidptr
 	green_prefill_stream     voidptr
 	green_ctx_active         bool
+	green_ctx_init_attempted bool
 	ssm_l2_pinned            bool = true
 	ssm_l2_dwell             int
 	ssm_l2_applied           bool
@@ -792,6 +802,34 @@ pub mut:
 	loop_adapter             LoopAdapterRuntime
 	steering                 SteeringRuntime
 	nc                       NemoChonkRuntimeState
+	// Config-gated mHC Sinkhorn stream projection (arch_registry.v). 0 = disabled.
+	mhc_sinkhorn_iters       int
+	mhc_sinkhorn_applied     u64
+	// Config-gated Block AttnRes depth attention state (arch_registry.v).
+	depth_attn_enabled       bool
+	depth_attn_temp          f32 = 1.0
+	depth_attn_streams       bool
+	depth_attn_rows          int
+	depth_attn_dim           int
+	depth_attn_blocks        []f32
+	depth_attn_block_count   int
+	depth_attn_step_key      u64
+	// Config-gated CPU expert offload / NVFP4 expert reordering (expert_offload.v).
+	expert_offload_enabled   bool
+	host_expert_store        HostExpertStore
+	offload_pending_active   bool
+	offload_pending_out      [][]f32
+	moe_reorder_enabled      bool
+	moe_reorder_hot_prefix   int
+	moe_reorder_min_steps    int
+	moe_reorder_counts       map[int][]u64
+	moe_reorder_steps        map[int]u64
+	moe_reorder_applied      map[int]bool
+	aqua_state               AquaKvRuntimeState
+	// FITQ container-decoded weight state (active only for .fitq model folders).
+	fitq_weights             FitqWeightsState
+	// EXLR8 release-decoded weight state (active only for EXLR8 release folders).
+	exlr8_weights            Exlr8WeightsState
 }
 
 struct ModelDims {
@@ -874,6 +912,26 @@ fn (mut m Qwen4ExpModel) set_mtp_max_kv_slots(slot int, val int) {
 	m.mtp_head.max_kv_slots = val
 }
 
+// resolve_qwen4_arch_family maps the config identity onto a registered family
+// fail-closed: unknown non-empty model_type/arch values are refused rather
+// than silently falling back to Qwen4. Only the legacy both-empty config keeps
+// the first-family default.
+fn resolve_qwen4_arch_family(model_type string, arch string) !ArchFamilyDescriptor {
+	arch_reg := new_default_arch_registry()
+	if model_type.len == 0 && arch.len == 0 {
+		return arch_reg.resolve_by_hf_arch('qwen4_exp')!
+	}
+	return arch_reg.resolve_by_hf_arch(model_type) or {
+		arch_reg.resolve_by_hf_arch(arch) or {
+			arch_reg.resolve_by_gguf_arch(arch) or {
+				arch_reg.resolve_by_gguf_arch(model_type) or {
+					return error('ESV_UNSUPPORTED_ARCH: unsupported architecture model_type="${model_type}" arch="${arch}" (supported: ${arch_reg.supported_family_ids()})')
+				}
+			}
+		}
+	}
+}
+
 pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, card_gib f64) !Qwen4ExpModel {
 	n_layers := if manifest.cfg.num_hidden_layers > 0 { manifest.cfg.num_hidden_layers } else { 48 }
 	interval := if manifest.cfg.full_attention_interval > 0 {
@@ -933,8 +991,25 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	}
 	h_dim := if manifest.cfg.head_dim > 0 { manifest.cfg.head_dim } else { 128 }
 	kv_bpt := kv_bytes_per_token_for(n_attn, kv_heads, h_dim)
-	arena := loader.plan_model_arenas_with_opts(manifest, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib, cfg.total_kv_tokens, cfg.vram_reserve_gib, cfg.gdn_state_f16, cfg.hc_int8)!
+	arena := loader.plan_model_arenas_with_knobs(manifest, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib, cfg.total_kv_tokens, cfg.vram_reserve_gib, cfg.gdn_state_f16, cfg.hc_int8, cfg.gdn_state_int8)!
+	mhc_sinkhorn_iters := mhc_model_config_iters()!
+	depth_attn_enabled, depth_attn_temp := depth_attn_model_config()!
+	expert_offload_on := model_env_bool('ESV_MOE_OFFLOAD', false)!
+	moe_reorder_on := model_env_bool('ESV_MOE_REORDER', false)!
+	moe_reorder_prefix := model_env_int_range('ESV_MOE_REORDER_HOT_PREFIX', 8, 0, 1024)!
+	moe_reorder_min_steps := model_env_int_range('ESV_MOE_REORDER_MIN_STEPS', 1, 1, 1000)!
+	aqua_kv_on := model_env_bool('ESV_AQUA_KV', false)!
+	aqua_sgf_on := model_env_bool('ESV_SGF_REROPE', false)!
+	aqua_predictor_path := os.getenv_opt('ESV_AQUA_PREDICTOR_PATH') or { '' }
+	if (mhc_sinkhorn_iters > 0 || depth_attn_enabled || expert_offload_on || moe_reorder_on || aqua_kv_on || aqua_sgf_on) && !cuda.is_cuda_enabled() {
+		return error('model feature config (mHC Sinkhorn / Block AttnRes / expert offload / expert reorder) requires CUDA runtime')
+	}
 	mut eff_cfg := cfg
+	if mhc_sinkhorn_iters > 0 || depth_attn_enabled || expert_offload_on || moe_reorder_on || aqua_kv_on || aqua_sgf_on {
+		// These features execute host-side projections/transfers between layers;
+		// CUDA graph capture/replay is intentionally disabled so they cannot be skipped.
+		eff_cfg.graph_buckets = []int{}
+	}
 	for r in arena.regions {
 		if r.name == 'kv_pool_nvfp4' && kv_bpt > 0 {
 			actual_kv_toks := i64(r.size / kv_bpt)
@@ -959,33 +1034,92 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 
 	mut ple_opt := ?loader.PleTable(none)
 	mut ple_row_bytes := 256
+	if manifest.ple_path.len == 0 && manifest.cfg.ple_layer_ids.len > 0
+		&& loader.exlr8_manifest_is_exlr8(&manifest) {
+		// EXLR8 releases carry dense/vocab/extra/experts only; there is no PLE
+		// ngram-table sidecar format in exlr8 v4. A PLE-configured model whose
+		// table is absent must fail closed instead of running PLE-less.
+		return error('EXLR8 release ${manifest.dir} configures PLE layers (${manifest.cfg.ple_layer_ids}) but carries no PLE table; refusing silent PLE-less load')
+	}
 	if manifest.ple_path.len > 0 {
-		mut ple_off := u64(0)
-		for s in manifest.shards {
-			if s.path == manifest.ple_path {
-				ple_off = s.data_offset
-				break
-			}
-		}
-		mut ple_tbl := loader.new_ple_table(manifest.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
 		ple_dim := if manifest.cfg.ple_embed_dim > 0 {
 			manifest.cfg.ple_embed_dim
 		} else {
 			manifest.cfg.hidden_size
 		}
-		if _ := ple_tbl.load_ple_metadata(&manifest, manifest.cfg.ngram_size, manifest.cfg.heads_per_ngram, ple_dim, manifest.cfg.eos_token_id) {
+		if loader.fitq_manifest_is_fitq(&manifest) {
+			// FITQ: decode the ngram table rows straight from the container.
+			mut fitq_ple := manifest.fitq_open()!
+			mut ple_tbl := loader.new_ple_table('', 0, cfg.ple_hot_rows, cfg.ple_markov_pref)
+			ple_tbl.load_ple_metadata_fitq(&fitq_ple, manifest.cfg.ngram_size, manifest.cfg.heads_per_ngram, ple_dim, manifest.cfg.eos_token_id) or {
+				return error('FITQ PLE load failed: ${err}')
+			}
 			ple_row_bytes = ple_tbl.row_bytes
+			ple_opt = ple_tbl
+		} else {
+			mut ple_off := u64(0)
+			for s in manifest.shards {
+				if s.path == manifest.ple_path {
+					ple_off = s.data_offset
+					break
+				}
+			}
+			mut ple_tbl := loader.new_ple_table(manifest.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
+			ple_tbl.load_ple_metadata(&manifest, manifest.cfg.ngram_size, manifest.cfg.heads_per_ngram, ple_dim, manifest.cfg.eos_token_id) or {
+				return error('PLE load failed: ${err}')
+			}
+			ple_row_bytes = ple_tbl.row_bytes
+			if cfg.ngram_ram {
+				_ = ple_tbl.preload_ram()
+			}
+			ple_opt = ple_tbl
 		}
-		if cfg.ngram_ram {
-			_ = ple_tbl.preload_ram()
-		}
-		ple_opt = ple_tbl
 	}
 
-	vision_idx := multimodal.build_vision_tensor_index(manifest)
+	vision_tower := detect_vision_tower_family(manifest.cfg.model_type, []string{})
+	mut vision_manifest := manifest
+	mut vision_idx := multimodal.build_vision_tensor_index(vision_manifest)
+	if cfg.vision_enabled && !vision_idx.has_vision() && vision_tower.family != .unknown {
+		stem := os.file_name(cfg.model_dir)
+		if cand := discover_sibling_mmproj(cfg.model_dir, stem, vision_tower.family) {
+			if cand.is_safetensors {
+				mut already_listed := false
+				for sh in vision_manifest.shards {
+					if sh.path == cand.path {
+						already_listed = true
+						break
+					}
+				}
+				if !already_listed {
+					st := loader.open_safetensors_header(cand.path)!
+					mut shards := vision_manifest.shards.clone()
+					shards << st
+					vm_base := loader.ModelManifest{
+						dir:          vision_manifest.dir
+						cfg:          vision_manifest.cfg
+						shards:       shards
+						total_bytes:  vision_manifest.total_bytes + os.file_size(cand.path)
+						ple_path:     vision_manifest.ple_path
+						tensor_index: map[string]loader.TensorLoc{}
+					}
+					vision_manifest = loader.ModelManifest{
+						dir:          vm_base.dir
+						cfg:          vm_base.cfg
+						shards:       vm_base.shards
+						total_bytes:  vm_base.total_bytes
+						ple_path:     vm_base.ple_path
+						tensor_index: vm_base.build_tensor_index()
+					}
+					vision_idx = multimodal.build_vision_tensor_index(vision_manifest)
+				}
+			} else {
+				eprintln('[model] WARN: sibling mmproj ${cand.path} is GGUF; vision projectors load from safetensors shards only')
+			}
+		}
+	}
 	mut vision_enc := &multimodal.VisionEncoder(unsafe { nil })
 	if cfg.vision_enabled && vision_idx.has_vision() {
-		mut ve := multimodal.new_vision_encoder(cfg.model_dir, manifest, vision_idx, manifest.cfg.hidden_size, cfg.sysmem_multimodal_mb)
+		mut ve := multimodal.new_vision_encoder(cfg.model_dir, vision_manifest, vision_idx, manifest.cfg.hidden_size, cfg.sysmem_multimodal_mb)
 		vision_enc = &ve
 	}
 
@@ -1008,13 +1142,10 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	cuda.set_pdl_enabled(if eff_cfg.pdl_enabled { 1 } else { 0 })
 	cuda.set_sealkv_max_splits(config.effective_sealkv_max_splits(eff_cfg))
 	arch_reg := new_default_arch_registry()
-	active_arch := arch_reg.resolve_by_hf_arch(manifest.cfg.model_type) or {
-		arch_reg.resolve_by_gguf_arch(manifest.cfg.arch) or {
-			fams := arch_reg.list_families()
-			if fams.len > 0 { fams[0] } else { ArchFamilyDescriptor{} }
-		}
+	active_arch := resolve_qwen4_arch_family(manifest.cfg.model_type, manifest.cfg.arch)!
+	if depth_attn_enabled && !active_arch.caps.has_block_attnres {
+		return error('ESV_DEPTH_ATTNRES requires a Block AttnRes architecture (resolved family=${active_arch.id})')
 	}
-	vision_tower := detect_vision_tower_family(manifest.cfg.model_type, []string{})
 	loop_passes_eff := if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }
 	hidden_eff := if manifest.cfg.hidden_size > 0 { manifest.cfg.hidden_size } else { 2048 }
 	return Qwen4ExpModel{
@@ -1043,7 +1174,7 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 			}
 			kv_layer_idx: qsa_layers.len
 		}
-		graph_runner:  cuda.new_graph_bucket_runner(cfg.graph_buckets, max_pages)
+		graph_runner:  cuda.new_graph_bucket_runner(eff_cfg.graph_buckets, max_pages)
 		photon_hier:   kvmod.new_photon_hierarchy(kvmod.PhotonConfig{ enabled: cfg.photon_enabled })
 		expert_cache:  new_expert_cache_tracker(if manifest.cfg.num_experts > 0 {
 			manifest.cfg.num_experts * manifest.cfg.num_hidden_layers
@@ -1063,7 +1194,22 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		} else {
 			1
 		}, loop_passes_eff, hidden_eff, cfg.loopcd_omega)
-		steering:      SteeringRuntime{}
+		steering:              SteeringRuntime{}
+		mhc_sinkhorn_iters:    mhc_sinkhorn_iters
+		depth_attn_enabled:    depth_attn_enabled
+		depth_attn_temp:       depth_attn_temp
+		expert_offload_enabled: expert_offload_on
+		moe_reorder_enabled:    moe_reorder_on
+		moe_reorder_hot_prefix: moe_reorder_prefix
+		moe_reorder_min_steps:  moe_reorder_min_steps
+		moe_reorder_counts:     map[int][]u64{}
+		moe_reorder_steps:      map[int]u64{}
+		moe_reorder_applied:    map[int]bool{}
+		aqua_state:             AquaKvRuntimeState{
+			enabled:        aqua_kv_on
+			sgf_enabled:    aqua_sgf_on
+			predictor_path: aqua_predictor_path
+		}
 	}
 }
 
@@ -1087,7 +1233,18 @@ pub fn (mut m Qwen4ExpModel) encode_image_url(url string) !multimodal.EncodedIma
 	if m.vision_enc == unsafe { nil } {
 		return error('vision encoder is not initialized for this model')
 	}
-	return m.vision_enc.encode_image_gpu(url)
+	imgs := m.encode_images_urls([url])!
+	if imgs.len == 0 {
+		return error('encode_image_url: vision encoder returned no result')
+	}
+	return imgs[0]
+}
+
+pub fn (mut m Qwen4ExpModel) encode_images_urls(urls []string) ![]multimodal.EncodedImageTokens {
+	if m.vision_enc == unsafe { nil } {
+		return error('vision encoder is not initialized for this model')
+	}
+	return m.vision_enc.encode_images_gpu(urls)
 }
 
 pub fn (mut m Qwen4ExpModel) encode_video_frames_gpu(frame_urls []string, fps f32) !multimodal.EncodedVideoTokens {

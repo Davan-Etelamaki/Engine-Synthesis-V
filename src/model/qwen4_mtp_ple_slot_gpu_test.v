@@ -928,19 +928,18 @@ fn test_gpu_async_attn_chunked_multirow_reuse_and_bsz_guard() {
 	assert mtp_ple_test_argmax(l_reuse) == mtp_ple_test_argmax(l_fresh)
 	assert reuse_err < f32(1e-4)
 
-	// bsz > 1 must return a clean error instead of silently running unshifted attention
-	mut got_bsz_err := false
+	// bsz > 1 is a supported batched step with async_attn cleanly inactive (no hard error),
+	// so the batched path must execute rather than rejecting the batch.
+	mut bsz_ok := true
 	mut bsz_err_msg := ''
 	_ = m_async.forward_step(mtp_ple_test_batch([u32(1), u32(2)], [i32(0), i32(0)], [i32(0), i32(0)], [i32(0), i32(1)], [i32(0), i32(1)], 1, false)) or {
-		got_bsz_err = true
+		bsz_ok = false
 		bsz_err_msg = err.msg()
 		ForwardResult{}
 	}
-	assert got_bsz_err
-	assert bsz_err_msg.contains('async_attn_enabled')
-	assert bsz_err_msg.contains('bsz')
+	assert bsz_ok, 'async_attn_enabled bsz=2 must run with async inactive: ${bsz_err_msg}'
 
-	println('[suite3-4] async_attn: chunk_err=${chunk_err:.6f} mr3_err=${mr_max_err:.6f} f15_err=${f15_err:.6f} reuse_err=${reuse_err:.6f} bsz_err="${bsz_err_msg}"')
+	println('[suite3-4] async_attn: chunk_err=${chunk_err:.6f} mr3_err=${mr_max_err:.6f} f15_err=${f15_err:.6f} reuse_err=${reuse_err:.6f} bsz_ok=${bsz_ok}')
 }
 
 // 5. Law-33 dirty-state poison proof for qsa_k_pooled + restore_slot_milestone:

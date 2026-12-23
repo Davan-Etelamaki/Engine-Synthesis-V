@@ -41,6 +41,9 @@ fn C.es_gemv_dense_bf16_gate_up_swiglu(x voidptr, wg voidptr, wu voidptr, out_bf
 fn C.es_quant_bf16_to_fp8_e4m3_rowwise(w_bf16 voidptr, w_fp8 &u8, scales_f32 &f32, rows_n i32, cols_k i32, stream voidptr) int
 fn C.es_gemv_dense_bf16_fp8_gate_up_swiglu(x_bf16 voidptr, wg_fp8 &u8, sg_f32 &f32, wu_fp8 &u8, su_f32 &f32, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream voidptr) int
 fn C.es_gemv_dense_bf16_fp8(x_bf16 voidptr, w_fp8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream voidptr) int
+fn C.es_quant_bf16_to_int8_rowwise(w_bf16 voidptr, w_i8 &u8, scales_f32 &f32, rows_n i32, cols_k i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_int8_gate_up_swiglu(x_bf16 voidptr, wg_i8 &u8, sg_f32 &f32, wu_i8 &u8, su_f32 &f32, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_int8(x_bf16 voidptr, w_i8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream voidptr) int
 
 // ============================================================================
 // Public V Wrappers (20 fused quantization, MoE/GDN, split-K/LoRA, KV ops)
@@ -149,4 +152,16 @@ pub fn gemv_dense_bf16_fp8_gate_up_swiglu(x_bf16 voidptr, wg_fp8 &u8, sg_f32 &f3
 
 pub fn gemv_dense_bf16_fp8(x_bf16 voidptr, w_fp8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream Stream) int {
 	return C.es_gemv_dense_bf16_fp8(x_bf16, w_fp8, s_f32, y_bf16, rows, k_dim, n_dim, stream)
+}
+
+pub fn quant_bf16_to_int8_rowwise(w_bf16 voidptr, w_i8 &u8, scales_f32 &f32, rows_n i32, cols_k i32, stream Stream) int {
+	return C.es_quant_bf16_to_int8_rowwise(w_bf16, w_i8, scales_f32, rows_n, cols_k, stream)
+}
+
+pub fn gemv_dense_bf16_int8_gate_up_swiglu(x_bf16 voidptr, wg_i8 &u8, sg_f32 &f32, wu_i8 &u8, su_f32 &f32, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_int8_gate_up_swiglu(x_bf16, wg_i8, sg_f32, wu_i8, su_f32, out_bf16, rows, k_dim, inter_dim, stream)
+}
+
+pub fn gemv_dense_bf16_int8(x_bf16 voidptr, w_i8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_int8(x_bf16, w_i8, s_f32, y_bf16, rows, k_dim, n_dim, stream)
 }

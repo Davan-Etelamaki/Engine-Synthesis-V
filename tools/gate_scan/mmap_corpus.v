@@ -1,0 +1,242 @@
+module main
+
+import os
+import runtime
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <string.h>
+
+struct C.stat {
+	st_size i64
+	st_mode u32
+}
+
+struct C.dirent {
+	d_type u8
+	d_name [256]char
+}
+
+fn C.open(pathname &char, flags int) int
+fn C.close(fd int) int
+fn C.fstat(fd int, buf &C.stat) int
+fn C.lstat(pathname &char, buf &C.stat) int
+fn C.mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr
+fn C.munmap(addr voidptr, length u64) int
+fn C.madvise(addr voidptr, length u64, advice int) int
+fn C.memchr(s voidptr, c int, n u64) voidptr
+fn C.opendir(name &char) voidptr
+fn C.readdir(dirp voidptr) &C.dirent
+fn C.closedir(dirp voidptr) int
+
+const dt_unknown = u8(0)
+const dt_dir = u8(4)
+const dt_reg = u8(8)
+const dt_lnk = u8(10)
+const s_ifmt = u32(0o170000)
+const s_ifreg = u32(0o100000)
+const s_ifdir = u32(0o040000)
+
+struct MappedFile {
+pub mut:
+	ptr    &u8 = unsafe { nil }
+	len    int
+	mapped bool
+}
+
+fn open_mapped_file(path string) !MappedFile {
+	fd := C.open(&char(path.str), C.O_RDONLY)
+	if fd < 0 {
+		return error('open failed: ${path}')
+	}
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		C.close(fd)
+		return error('fstat failed: ${path}')
+	}
+	if (st.st_mode & s_ifmt) != s_ifreg {
+		C.close(fd)
+		return MappedFile{}
+	}
+	if st.st_size <= 0 {
+		C.close(fd)
+		return MappedFile{}
+	}
+	sz := u64(st.st_size)
+	raw := C.mmap(unsafe { nil }, sz, C.PROT_READ, C.MAP_PRIVATE, fd, 0)
+	C.close(fd)
+	if raw == unsafe { voidptr(i64(-1)) } {
+		return error('mmap failed: ${path}')
+	}
+	C.madvise(raw, sz, C.MADV_SEQUENTIAL)
+	return MappedFile{
+		ptr:    unsafe { &u8(raw) }
+		len:    int(st.st_size)
+		mapped: true
+	}
+}
+
+fn (m &MappedFile) bytes() []u8 {
+	if !m.mapped || m.len <= 0 || m.ptr == unsafe { nil } {
+		return []u8{}
+	}
+	return unsafe { m.ptr.vbytes(m.len) }
+}
+
+fn (mut m MappedFile) close() {
+	if m.mapped && m.ptr != unsafe { nil } && m.len > 0 {
+		C.munmap(voidptr(m.ptr), u64(m.len))
+	}
+	m.ptr = unsafe { nil }
+	m.len = 0
+	m.mapped = false
+}
+
+fn is_binary_buffer(data []u8) bool {
+	if data.len == 0 {
+		return false
+	}
+	check_len := if data.len < 8192 { data.len } else { 8192 }
+	found := C.memchr(voidptr(data.data), 0, u64(check_len))
+	return found != unsafe { nil }
+}
+
+fn count_newlines_fast(data []u8) int {
+	if data.len == 0 {
+		return 0
+	}
+	mut count := 0
+	mut pos := u64(0)
+	total := u64(data.len)
+	base := u64(data.data)
+	for pos < total {
+		p := C.memchr(unsafe { voidptr(base + pos) }, int(`\n`), total - pos)
+		if p == unsafe { nil } {
+			break
+		}
+		count++
+		pos = (u64(p) - base) + 1
+	}
+	if data[data.len - 1] != `\n` {
+		count++
+	}
+	return count
+}
+
+fn default_skip_dirs() []string {
+	return ['.git', 'build', 'bin', '.v3cache', '.reviews', 'node_modules']
+}
+
+fn walk_corpus_rec(dir string, skip_map map[string]bool, mut out []string) {
+	dp := C.opendir(&char(dir.str))
+	if dp == unsafe { nil } {
+		return
+	}
+	defer {
+		C.closedir(dp)
+	}
+	for {
+		ent := C.readdir(dp)
+		if ent == unsafe { nil } {
+			break
+		}
+		name := unsafe { cstring_to_vstring(&ent.d_name[0]) }
+		if name == '.' || name == '..' {
+			continue
+		}
+		dtype := ent.d_type
+		if dtype == dt_lnk {
+			continue
+		}
+		full := '${dir}/${name}'
+		if dtype == dt_dir {
+			if name in skip_map {
+				continue
+			}
+			walk_corpus_rec(full, skip_map, mut out)
+		} else if dtype == dt_reg {
+			out << full
+		} else if dtype == dt_unknown {
+			mut st := C.stat{}
+			if C.lstat(&char(full.str), &st) != 0 {
+				continue
+			}
+			mode := st.st_mode & s_ifmt
+			if mode == s_ifdir {
+				if name in skip_map {
+					continue
+				}
+				walk_corpus_rec(full, skip_map, mut out)
+			} else if mode == s_ifreg {
+				out << full
+			}
+		}
+	}
+}
+
+fn walk_corpus(root string, skip_dirs []string) []string {
+	mut skip_map := map[string]bool{}
+	for d in skip_dirs {
+		skip_map[d] = true
+	}
+	mut out := []string{cap: 1024}
+	clean_root := root.trim_right('/')
+	if !os.is_dir(clean_root) {
+		return out
+	}
+	walk_corpus_rec(clean_root, skip_map, mut out)
+	return out
+}
+
+fn worker_count(n_items int) int {
+	if n_items <= 1 {
+		return 1
+	}
+	mut cpus := runtime.nr_cpus()
+	if cpus < 1 {
+		cpus = 1
+	}
+	if cpus > 16 {
+		cpus = 16
+	}
+	if cpus > n_items {
+		return n_items
+	}
+	return cpus
+}
+
+fn parallel_map[T](items []string, worker_fn fn ([]string) T) []T {
+	n := items.len
+	if n == 0 {
+		return []T{}
+	}
+	nw := worker_count(n)
+	if nw <= 1 {
+		return [worker_fn(items)]
+	}
+	chunk := (n + nw - 1) / nw
+	mut threads := []thread T{cap: nw - 1}
+	mut start := 0
+	mut chunks := [][]string{cap: nw}
+	for start < n {
+		mut end := start + chunk
+		if end > n {
+			end = n
+		}
+		chunks << items[start..end]
+		start = end
+	}
+	for i := 1; i < chunks.len; i++ {
+		c := chunks[i]
+		threads << spawn worker_fn(c)
+	}
+	mut results := []T{cap: chunks.len}
+	results << worker_fn(chunks[0])
+	for t in threads {
+		results << t.wait()
+	}
+	return results
+}

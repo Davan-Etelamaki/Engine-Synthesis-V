@@ -2,7 +2,8 @@
 //
 // Mathematical spec:
 //   - E2M1 nibble decode: +/- {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
-//   - UE8M0 block scale (32 elements/group): 0x00 -> 0.0, 0xFF -> 0.0, else 2^(s - 127)
+//   - UE8M0 block scale (32 elements/group, OCP MX E8M0): 0x00 -> 2^-127, 0xFF -> NaN, else 2^(s - 127);
+//     clamped_squared_relu guards non-positive/NaN inputs to exact 0.0
 //   - W1 (decode, grouped_decode, WMMA m64): y[k, n] = clamped_squared_relu(dot(w1[e_k, n], x), clamp_scale)
 //   - W2 (decode, grouped_decode, WMMA m64/N=128): out[n] = sum_{k=0}^{top_k-1} moe_weights[k] * dot(w2[e_k, n], y[k]).
 //   - For rows >= 128, W1 emits expert-sorted contiguous out_act_f16 and W2 consumes it (ABI preserved for rows < 128).
@@ -17,7 +18,7 @@
 // Adversarial invariants:
 //   - Law 33 canary poison + 1-byte tail sabotage self-test & ref sabotage fire RED.
 //   - half_warp = true path exercised by latent_dim = 768 (num_groups = 24 <= 32).
-//   - UE8M0 scales 0x00 and 0xFF produce exact 0.0 (never NaN/Inf).
+//   - UE8M0 scales 0x00 (2^-127) and 0xFF (NaN) produce exact 0.0 output after clamped_squared_relu (never NaN/Inf).
 //   - NaN in latent_in produces exact 0.0 after clamped_squared_relu.
 //   - prewarm_scratch invalid args (<=0) & rk64 overflow guard (> INT32_MAX) return ES_ERR_INVALID_ARG.
 //
@@ -174,7 +175,7 @@ static void test_moe_mxfp4_halfwarp_and_guards() {
                         e, 0.1, 5e-3, rm, "3.3MB L2-hot/launch-bound", note);
     }
 
-    // (b) ue8m0 0x00 and 0xFF must produce exact 0.0
+    // (b) ue8m0 0x00 (2^-127 underflow) and 0xFF (NaN guarded) must produce exact 0.0 output
     {
         std::vector<int32_t> h_ids = {2, 3};
         GuardedBuf<half> gx(latent_dim), gout(top_k * moe_inter);
@@ -800,8 +801,16 @@ static void test_moe_mxfp4_m64_m128_and_partial_tiles() {
                e, 5e-2, 5e-3, extra);
     };
 
+    static int fp4tc_cc_major = -1;
+    if (fp4tc_cc_major < 0) {
+        int dev = 0, major = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        fp4tc_cc_major = major;
+    }
     const char* fp4tc_env = std::getenv("ES_NC_MOE_FP4TC");
-    const bool is_fp4tc = (fp4tc_env != nullptr && fp4tc_env[0] == '1' && fp4tc_env[1] == '\0');
+    const bool is_fp4tc = !(fp4tc_env != nullptr && fp4tc_env[0] == '0' && fp4tc_env[1] == '\0') &&
+                          fp4tc_cc_major >= 12;
     // M=64 regime (rows=64, k=8, E=8 -> total_rk=512 >= 384 and < 768) + partial tiles & tail dims
     run_case(is_fp4tc ? "moe_mxfp4_m64_fp4tc_partial_tiles" : "moe_mxfp4_m64_wmma_partial_tiles",
              64, 8, 8, 256, 384, true);
@@ -1055,12 +1064,13 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
 }  // namespace
 
 static int run_fp4tc_opt_in_child() {
-    // Fork before any CUDA runtime call so ES_NC_MOE_FP4TC=1 initializes the
-    // cached static dispatcher flag independently of the default wmma_m64 parent.
+    // Fork before any CUDA runtime call so the opt-out path (ES_NC_MOE_FP4TC=0)
+    // initializes the cached static dispatcher flag independently of the default-on
+    // FP4-TC parent.
     const pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
-        setenv("ES_NC_MOE_FP4TC", "1", 1);
+        setenv("ES_NC_MOE_FP4TC", "0", 1);
         test_moe_mxfp4_m64_m128_and_partial_tiles();
         const int rc = print_suite_summary("test_nc_proofs_moe_mxfp4_fp4tc_opt_in");
         _exit(rc);
@@ -1075,18 +1085,18 @@ static int run_fp4tc_opt_in_child() {
 
 int main() {
     const char* env_fp4 = std::getenv("ES_NC_MOE_FP4TC");
-    const bool parent_is_fp4 = (env_fp4 != nullptr && env_fp4[0] == '1' && env_fp4[1] == '\0');
+    const bool parent_is_opt_out = (env_fp4 != nullptr && env_fp4[0] == '0' && env_fp4[1] == '\0');
     int fp4tc_rc = 0;
-    if (!parent_is_fp4) {
+    if (!parent_is_opt_out) {
         fp4tc_rc = run_fp4tc_opt_in_child();
     }
     print_vram_header("test_nc_proofs_moe_mxfp4");
     run_canary_self_test();
-    if (!parent_is_fp4) {
+    if (!parent_is_opt_out) {
         Err e;
         e.max_abs = (fp4tc_rc == 0) ? 0.0 : 1.0;
         report("moe_mxfp4_fp4tc_opt_in_env_child", fp4tc_rc == 0, e, 0.0, 0.0,
-               "[ES_NC_MOE_FP4TC=1 child exit]");
+               "[ES_NC_MOE_FP4TC=0 opt-out child exit]");
     }
     test_moe_mxfp4_halfwarp_and_guards();
     test_moe_mxfp4_8exp_3072_1024_3072();

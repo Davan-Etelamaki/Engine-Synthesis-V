@@ -158,7 +158,7 @@ fn test_d1_08_return_progress_timings_and_health_capabilities() {
 	r_ns := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"timings test"}]}'))
 	assert r_ns.status_code == 200 && r_ns.body.contains('"timings":{"prompt_n":')
 
-	// 3. /health capabilities array
+	// 3. /health capabilities array and live hardware resource snapshot
 	r_health := h.handle(cov_get('/health'))
 	assert r_health.status_code == 200
 	assert r_health.body.contains('"capabilities":[')
@@ -166,6 +166,16 @@ fn test_d1_08_return_progress_timings_and_health_capabilities() {
 	assert r_health.body.contains('"prompt_logprobs"')
 	assert r_health.body.contains('"ollama_discovery"')
 	assert r_health.body.contains('"loopcd_override"')
+	health_m := decode_json_object(r_health.body) or { panic('health json: ${err}') }
+	hw_m := (health_m['hardware'] or { panic('missing hardware object in /health') }).as_map()
+	assert (hw_m['host_ram_total_bytes'] or { panic('missing host_ram_total_bytes') }).i64() > 0
+	assert (hw_m['bottleneck'] or { panic('missing bottleneck') }).str().len > 0
+	for hw_key in ['host_ram_available_bytes', 'effective_available_bytes', 'allocatable_bytes',
+		'reserve_headroom_bytes', 'inflight_reserved_bytes', 'pinned_live_bytes', 'cgroup_active',
+		'cgroup_limit_bytes', 'gpu_vram_free_bytes', 'gpu_vram_total_bytes', 'disk_free_bytes',
+		'host_ram_guard_denials_total'] {
+		assert hw_key in hw_m, 'missing /health hardware field: ${hw_key}'
+	}
 
 	// 4. Adversarial edge cases: zero/negative durations never produce NaN/Inf
 	tm_zero := build_request_timings(0, 0, -5.0, 0, 0.0, -1.0, 0.0)
@@ -430,6 +440,7 @@ fn test_d1_16_unified_api_error_retry_after_and_buffer_pool() {
 	mut b1 := pool.acquire(512)
 	b1 << 'hello'.bytes()
 	pool.release(mut b1)
+	assert b1.len == 0 && b1.cap == 0, 'release must consume the caller slice header'
 	mut b2 := pool.acquire(512)
 	assert b2.len == 0, 'reacquired buffer must be cleared'
 	pool.release(mut b2)
@@ -439,8 +450,53 @@ fn test_d1_16_unified_api_error_retry_after_and_buffer_pool() {
 	// Adversarial: oversized buffer (> max_buf_cap) is dropped instead of retained
 	mut huge := []u8{cap: 512 * 1024}
 	pool.release(mut huge)
+	assert huge.len == 0 && huge.cap == 0, 'dropped buffer must also consume caller header'
 	_, _, _, cur_after := pool.stats()
 	assert cur_after == 1 && pool.drops == 1
+
+	// Adversarial: releasing a consumed header twice must be a drop, not a duplicate.
+	mut b3 := pool.acquire(512)
+	pool.release(mut b3)
+	assert b3.len == 0 && b3.cap == 0
+	_, _, rel_before, cur_before := pool.stats()
+	pool.release(mut b3)
+	_, _, rel_after, cur_after_dup := pool.stats()
+	assert rel_after == rel_before && cur_after_dup == cur_before && pool.drops == 2
+}
+
+fn test_stream_fallback_capture_bounds() {
+	mut cap := StreamFallbackCapture{}
+	assert cap.len() == 0 && !cap.truncated
+	cap.append('')
+	assert cap.len() == 0
+	cap.append('hello')
+	assert cap.len() == 5 && !cap.truncated
+	chunk := 'abcdefgh'
+	loops := stream_fallback_capture_max_bytes / chunk.len + 2
+	for _ in 0 .. loops {
+		cap.append(chunk)
+	}
+	assert cap.len() == stream_fallback_capture_max_bytes
+	assert cap.truncated
+	cap.append('tail')
+	assert cap.len() == stream_fallback_capture_max_bytes
+	text := cap.take()
+	assert text.len == stream_fallback_capture_max_bytes
+	assert cap.len() == 0
+
+	// Exact-boundary overflow: a non-empty append when already at the cap must
+	// leave the buffer unchanged and mark the capture truncated.
+	mut exact := StreamFallbackCapture{}
+	exact_chunk := 'abcdefgh'
+	fill_loops := stream_fallback_capture_max_bytes / exact_chunk.len
+	for _ in 0 .. fill_loops {
+		exact.append(exact_chunk)
+	}
+	assert exact.len() == stream_fallback_capture_max_bytes
+	assert !exact.truncated
+	exact.append('x')
+	assert exact.len() == stream_fallback_capture_max_bytes
+	assert exact.truncated
 }
 
 fn test_d1_19_ollama_discovery_routes() {

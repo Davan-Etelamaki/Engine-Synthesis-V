@@ -13,15 +13,9 @@ pub mut:
 }
 
 pub fn (c PhotonConfig) should_compress_prefill(seq_len int) bool {
-	if !c.enabled || seq_len <= 0 {
-		return false
-	}
-	stride := if c.compress_stride > 1 { c.compress_stride } else { 1 }
-	if stride <= 1 {
-		return false
-	}
-	tail := if c.tail_window > 0 { c.tail_window } else { 0 }
-	return seq_len >= tail + stride
+	// Compression triggers iff keeping the exact tail plus stride-chunked prefix
+	// strictly reduces the number of surviving rows.
+	return c.compressed_row_count(seq_len) < seq_len
 }
 
 pub fn (c PhotonConfig) should_compress_at_layer(layer_idx int, seq_len int) bool {
@@ -32,11 +26,17 @@ pub fn (c PhotonConfig) compressed_row_count(rows int) int {
 	if rows <= 0 {
 		return 0
 	}
-	if !c.should_compress_prefill(rows) {
+	if !c.enabled {
+		return rows
+	}
+	stride := if c.compress_stride > 1 { c.compress_stride } else { 1 }
+	if stride <= 1 {
 		return rows
 	}
 	tail := if c.tail_window > 0 { c.tail_window } else { 0 }
-	stride := if c.compress_stride > 1 { c.compress_stride } else { 1 }
+	if rows < tail + stride {
+		return rows
+	}
 	prefix_rows := rows - tail
 	compressed_prefix := (prefix_rows + stride - 1) / stride
 	return compressed_prefix + tail
@@ -110,6 +110,11 @@ pub fn (h PhotonHierarchy) effective_decode_kv_tokens() int {
 	if h.total_tokens <= l0_win {
 		return h.total_tokens
 	}
+	// Decode compression only governs KV rows once the configured compression
+	// threshold is reached at the first compressed layer; below it all rows stay.
+	if !h.cfg.should_compress_at_layer(h.cfg.compress_after_layer, h.total_tokens) {
+		return h.total_tokens
+	}
 	l2_cs := if h.cfg.l2_chunk_size > 0 { h.cfg.l2_chunk_size } else { 64 }
 	coarse := if h.cfg.recursive_coarse_only && h.l2_tokens > 0 {
 		h.l2_tokens + (h.l1_tokens % l2_cs)
@@ -132,5 +137,5 @@ pub fn (h PhotonHierarchy) bandwidth_savings_ratio() f32 {
 }
 
 pub fn (h PhotonHierarchy) should_compress_prefill(seq_len int) bool {
-	return h.cfg.should_compress_prefill(seq_len)
+	return h.cfg.should_compress_at_layer(h.cfg.compress_after_layer, seq_len)
 }

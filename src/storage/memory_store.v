@@ -77,6 +77,18 @@ mut:
 	wal_size   i64
 }
 
+fn checked_close(fd int, label string) {
+	if C.close(fd) != 0 {
+		eprintln('[memory_store] close failed for ${label} (fd=${fd}, errno=${C.errno})')
+	}
+}
+
+fn checked_chmod(path string, mode u32, label string) {
+	if C.chmod(&char(path.str), mode) != 0 {
+		eprintln('[memory_store] chmod 0o${mode:o} failed for ${label} ${path} (errno=${C.errno})')
+	}
+}
+
 pub fn new_native_memory_store(data_dir string) !&NativeMemoryStore {
 	mut s := &NativeMemoryStore{
 		data_dir:   data_dir
@@ -88,10 +100,10 @@ pub fn new_native_memory_store(data_dir string) !&NativeMemoryStore {
 	}
 	if data_dir != '' {
 		os.mkdir_all(data_dir)!
-		_ = C.chmod(&char(data_dir.str), u32(0o700))
+		checked_chmod(data_dir, u32(0o700), 'data_dir')
 		s.wal_path = os.join_path(data_dir, 'memories.jsonl')
 		if os.exists(s.wal_path) {
-			_ = C.chmod(&char(s.wal_path.str), u32(0o600))
+			checked_chmod(s.wal_path, u32(0o600), 'wal')
 			s.replay_wal_locked()!
 		}
 		s.open_wal_fd_locked()!
@@ -105,7 +117,7 @@ pub fn (mut s NativeMemoryStore) close() {
 		s.mu.unlock()
 	}
 	if s.wal_fd >= 0 {
-		_ = C.close(s.wal_fd)
+		checked_close(s.wal_fd, 'wal')
 		s.wal_fd = -1
 	}
 }
@@ -115,7 +127,7 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 		return
 	}
 	if s.wal_fd >= 0 {
-		_ = C.close(s.wal_fd)
+		checked_close(s.wal_fd, 'wal')
 		s.wal_fd = -1
 	}
 	fd := C.open(&char(s.wal_path.str), C.O_RDWR | C.O_CREAT | C.O_APPEND, u32(0o600))
@@ -123,7 +135,7 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 		return error('failed to open memory store WAL ${s.wal_path} (errno=${C.errno})')
 	}
 	if C.chmod(&char(s.wal_path.str), u32(0o600)) != 0 {
-		_ = C.close(fd)
+		checked_close(fd, 'wal')
 		return error('failed to enforce 0600 permissions on memory store WAL ${s.wal_path} (errno=${C.errno})')
 	}
 	s.wal_fd = fd
@@ -293,8 +305,12 @@ pub fn (mut s NativeMemoryStore) cleanup_expired(dry_run bool) int {
 					deleted:     true
 				}
 			}
-			_ = s.append_wal_batch_locked(tombstones) or {
+			offs := s.append_wal_batch_locked(tombstones) or {
 				eprintln('[memory_store] cleanup_expired batched tombstone WAL write failed: ${err}')
+				return 0
+			}
+			if offs.len != tombstones.len {
+				eprintln('[memory_store] cleanup_expired tombstone WAL count mismatch: wrote=${offs.len} expected=${tombstones.len}')
 				return 0
 			}
 		}
@@ -350,13 +366,13 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 	if payload.len > 0 {
 		wn := pwrite_all(fd, payload.str, payload.len, 0)
 		if wn != payload.len {
-			_ = C.close(fd)
+			checked_close(fd, 'compact_tmp')
 			os.rm(tmp_path) or {}
 			return error('short write on memory store compact tmp ${tmp_path}: ${wn}/${payload.len}')
 		}
 	}
 	if C.fdatasync(fd) != 0 && C.fsync(fd) != 0 {
-		_ = C.close(fd)
+		checked_close(fd, 'compact_tmp')
 		os.rm(tmp_path) or {}
 		return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${C.errno})')
 	}
@@ -369,7 +385,7 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 		s.mu.unlock()
 	}
 	os.mv(tmp_path, wal_path)!
-	_ = C.chmod(&char(wal_path.str), u32(0o600))
+	checked_chmod(wal_path, u32(0o600), 'wal')
 	fsync_parent_dir(data_dir)!
 	s.offset_map = new_offsets.move()
 	s.wal_size = cur_offset
@@ -953,7 +969,7 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	}
 	defer {
 		if opened_tmp {
-			_ = C.close(fd)
+			checked_close(fd, 'wal_read_tmp')
 		}
 	}
 	mut buf := []u8{len: 4096}
@@ -1193,25 +1209,27 @@ fn truncate_utf8_bytes(s string, max_bytes int) string {
 	return s[..cut]
 }
 
-fn random_hex_12() string {
-	b := rand.bytes(6) or {
-		fd := C.open(&char('/dev/urandom'.str), C.O_RDONLY, u32(0))
-		if fd < 0 {
-			panic('memory_store: CSPRNG unavailable (crypto.rand and /dev/urandom failed)')
-		}
-		mut fallback := []u8{len: 6}
-		mut got := 0
-		for got < 6 {
-			n := C.read(fd, unsafe { voidptr(u64(fallback.data) + u64(got)) }, u64(6 - got))
-			if n <= 0 {
-				_ = C.close(fd)
-				panic('memory_store: short read from /dev/urandom')
-			}
-			got += int(n)
-		}
-		_ = C.close(fd)
-		fallback
+fn read_urandom_6() []u8 {
+	fd := C.open(&char('/dev/urandom'.str), C.O_RDONLY, u32(0))
+	if fd < 0 {
+		panic('memory_store: CSPRNG unavailable (crypto.rand and /dev/urandom failed)')
 	}
+	mut fallback := []u8{len: 6}
+	mut got := 0
+	for got < 6 {
+		n := C.read(fd, unsafe { voidptr(u64(fallback.data) + u64(got)) }, u64(6 - got))
+		if n <= 0 {
+			checked_close(fd, 'urandom')
+			panic('memory_store: short read from /dev/urandom')
+		}
+		got += int(n)
+	}
+	checked_close(fd, 'urandom')
+	return fallback
+}
+
+fn random_hex_12() string {
+	b := rand.bytes(6) or { read_urandom_6() }
 	return hex.encode(b)
 }
 

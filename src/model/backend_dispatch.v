@@ -1,6 +1,8 @@
 module model
 
+import cuda
 import math
+import os
 
 // D5-18: Multi-vendor GPU/NPU/CPU backends (AMD ROCm/HIP + RDNA UMA guard, Apple Metal 4,
 // Vulkan SPIR-V + static SMEM preflight, Intel SYCL, AMD XDNA, AVX-512/AVX2/NEON SIMD CPU,
@@ -20,7 +22,7 @@ pub enum ComputeBackend {
 }
 
 pub struct BackendCapability {
-pub:
+pub mut:
 	backend              ComputeBackend
 	vendor               string
 	arch_tag             string
@@ -221,13 +223,17 @@ fn select_best_backend(available []BackendCapability, needs_fp8 bool, min_smem_b
 
 // check_allocation enforces AMD RDNA UMA memory headroom so GPU allocations cannot starve OS RAM.
 fn (g &RdnaUmaGuard) check_allocation(requested_bytes u64, current_used_bytes u64) !bool {
+	if math.is_nan(g.max_alloc_fraction) || math.is_inf(g.max_alloc_fraction, 0)
+		|| g.max_alloc_fraction <= 0.0 || g.max_alloc_fraction > 1.0 {
+		return error('RDNA UMA guard misconfigured: max_alloc_fraction=${g.max_alloc_fraction} must be finite in (0, 1]')
+	}
 	if g.total_uma_bytes <= g.os_reserve_bytes {
 		return error('RDNA UMA guard misconfigured: total=${g.total_uma_bytes} <= reserve=${g.os_reserve_bytes}')
 	}
 	usable := g.total_uma_bytes - g.os_reserve_bytes
 	cap_by_frac := u64(f64(g.total_uma_bytes) * g.max_alloc_fraction)
 	limit := if usable < cap_by_frac { usable } else { cap_by_frac }
-	if current_used_bytes + requested_bytes > limit {
+	if requested_bytes > limit || current_used_bytes > limit - requested_bytes {
 		return error('RDNA UMA guard blocked allocation: used(${current_used_bytes}) + req(${requested_bytes}) > limit(${limit})')
 	}
 	return true
@@ -260,8 +266,11 @@ fn validate_seismic_plan(plan SeismicKernelPlan, cap BackendCapability) ! {
 	}
 }
 
-fn build_nvrtc_flags(sm_arch int, fast_math bool, use_fp8 bool) []string {
-	arch := if sm_arch >= 120 { 'compute_120a' } else if sm_arch >= 80 { 'compute_${sm_arch}' } else { 'compute_89' }
+fn build_nvrtc_flags(sm_arch int, fast_math bool, use_fp8 bool) ![]string {
+	if sm_arch < 80 {
+		return error('unsupported NVRTC sm_arch=${sm_arch}: engine requires sm_80 or newer CUDA hardware')
+	}
+	arch := if sm_arch >= 120 { 'compute_120a' } else { 'compute_${sm_arch}' }
 	mut flags := ['--gpu-architecture=${arch}', '--std=c++20']
 	if fast_math {
 		flags << '--use_fast_math'
@@ -341,4 +350,264 @@ fn plan_dual_gpu_peer_graph(gpu_a int, gpu_b int, p2p_accessible bool, link_bw_g
 		est_transfer_us:       est_us
 		requires_host_staging: !p2p_accessible
 	}
+}
+
+// ---- Startup capability detection & fail-closed backend selection ----
+
+pub struct BackendStartupRequest {
+pub:
+	requested_backend     string
+	require_fp8           bool
+	min_smem_bytes        u32
+	vulkan_preflight      bool
+	vulkan_smem_bytes     u32
+	vulkan_workgroup_size u32
+	seismic_validate      bool
+	seismic_plan          SeismicKernelPlan
+	nvrtc_validate        bool
+	nvrtc_fast_math       bool
+	nvrtc_fp8             bool
+	nvrtc_sm_arch         int
+	dual_gpu_validate     bool
+	dual_gpu_a            int
+	dual_gpu_b            int
+	dual_gpu_payload      u64
+	rdna_guard_validate   bool
+	rdna_requested_bytes  u64
+}
+
+pub struct BackendStartupDecision {
+pub mut:
+	selected        BackendCapability
+	detected        []ComputeBackend
+	vulkan_checked  bool
+	seismic_checked bool
+	nvrtc_flags     []string
+	peer_plan       DualGpuPeerGraphPlan
+	uma_checked     bool
+}
+
+fn backend_runtime_present(b ComputeBackend) bool {
+	match b {
+		.cuda {
+			return cuda.is_cuda_enabled() && cuda.device_count() > 0
+		}
+		.rocm_hip {
+			return os.exists('/dev/kfd') || os.exists('/opt/rocm/bin/hipcc')
+		}
+		.metal4 {
+			$if macos {
+				return true
+			} $else {
+				return false
+			}
+		}
+		.vulkan_spirv {
+			if (os.getenv_opt('VK_ICD_FILENAMES') or { '' }).len > 0 {
+				return true
+			}
+			return os.exists('/usr/share/vulkan/icd.d') || os.exists('/etc/vulkan/icd.d')
+		}
+		.intel_sycl {
+			return os.exists('/opt/intel/oneapi') || (os.getenv_opt('SYCL_HOME') or { '' }).len > 0
+		}
+		.amd_xdna {
+			return os.exists('/dev/accel') || os.exists('/dev/xdna')
+		}
+		.cpu_avx512 {
+			return cpu_flag_present('avx512f')
+		}
+		.cpu_avx2 {
+			return cpu_flag_present('avx2')
+		}
+		.cpu_neon {
+			return cpu_flag_present('asimd') || cpu_flag_present('neon')
+		}
+		.cpu_scalar {
+			return true
+		}
+	}
+}
+
+fn cpu_flag_present(flag string) bool {
+	txt := os.read_file('/proc/cpuinfo') or { return false }
+	for line in txt.split_into_lines() {
+		low := line.to_lower().trim_space()
+		if low.starts_with('features') || low.starts_with('flags') {
+			for tok in low.all_after(':').fields() {
+				if tok == flag {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+pub fn backend_from_name(name string) !ComputeBackend {
+	low := name.trim_space().to_lower()
+	if low.len == 0 {
+		return error('empty backend name')
+	}
+	return match low {
+		'cuda' { ComputeBackend.cuda }
+		'rocm', 'rocm_hip', 'hip' { ComputeBackend.rocm_hip }
+		'metal', 'metal4' { ComputeBackend.metal4 }
+		'vulkan', 'vulkan_spirv', 'spirv' { ComputeBackend.vulkan_spirv }
+		'intel_sycl', 'sycl' { ComputeBackend.intel_sycl }
+		'amd_xdna', 'xdna' { ComputeBackend.amd_xdna }
+		'cpu_avx512' { ComputeBackend.cpu_avx512 }
+		'cpu_avx2' { ComputeBackend.cpu_avx2 }
+		'cpu_neon' { ComputeBackend.cpu_neon }
+		'cpu', 'cpu_scalar', 'scalar' { ComputeBackend.cpu_scalar }
+		else {
+			error('unknown backend name: ${name} (expected cuda|rocm_hip|metal4|vulkan_spirv|intel_sycl|amd_xdna|cpu_avx512|cpu_avx2|cpu_neon|cpu_scalar)')
+		}
+	}
+}
+
+// detect_backend_capabilities returns only backends whose runtime is actually
+// present on this host, using live probes (CUDA runtime, /dev/kfd, Vulkan ICD
+// directories, /proc/cpuinfo ISA flags, etc.). No capability is assumed.
+pub fn detect_backend_capabilities() []BackendCapability {
+	mut out := []BackendCapability{}
+	for b in default_backend_catalog() {
+		if !backend_runtime_present(b.backend) {
+			continue
+		}
+		mut cap := b
+		if cap.backend == .cuda {
+			cap.supports_fp8 = cuda.supports_fp8_tc()
+			cap.supports_nvrtc = cuda.is_cuda_enabled()
+		}
+		out << cap
+	}
+	return out
+}
+
+fn backend_cap_by_kind(caps []BackendCapability, kind ComputeBackend) ?BackendCapability {
+	for c in caps {
+		if c.backend == kind {
+			return c
+		}
+	}
+	return none
+}
+
+fn backend_name(kind ComputeBackend) string {
+	return match kind {
+		.cuda { 'cuda' }
+		.rocm_hip { 'rocm_hip' }
+		.metal4 { 'metal4' }
+		.vulkan_spirv { 'vulkan_spirv' }
+		.intel_sycl { 'intel_sycl' }
+		.amd_xdna { 'amd_xdna' }
+		.cpu_avx512 { 'cpu_avx512' }
+		.cpu_avx2 { 'cpu_avx2' }
+		.cpu_neon { 'cpu_neon' }
+		.cpu_scalar { 'cpu_scalar' }
+	}
+}
+
+// validate_backend_startup resolves the requested backend against live host
+// capability detection and validates every configured backend-specific option
+// fail-closed (Vulkan SMEM preflight, Seismic plan, NVRTC flags, dual-GPU peer
+// graph, RDNA UMA allocation guard).
+pub fn validate_backend_startup(req BackendStartupRequest, host_ram_gib f64) !BackendStartupDecision {
+	caps := detect_backend_capabilities()
+	if caps.len == 0 {
+		return error('no compute backend runtime detected on this host')
+	}
+	mut detected := []ComputeBackend{cap: caps.len}
+	for c in caps {
+		detected << c.backend
+	}
+	mut selected := BackendCapability{}
+	if req.requested_backend.trim_space().len > 0 {
+		want := backend_from_name(req.requested_backend)!
+		selected = backend_cap_by_kind(caps, want) or {
+			mut names := []string{}
+			for d in detected {
+				names << backend_name(d)
+			}
+			return error('requested backend ${backend_name(want)} is unavailable on this host (detected: ${names.join(', ')})')
+		}
+	} else {
+		selected = select_best_backend(caps, req.require_fp8, req.min_smem_bytes)!
+	}
+	if req.require_fp8 && !selected.supports_fp8 {
+		return error('backend ${backend_name(selected.backend)} does not support FP8 (required by configuration)')
+	}
+	if selected.max_shared_mem_bytes < req.min_smem_bytes {
+		return error('backend ${backend_name(selected.backend)} max shared mem ${selected.max_shared_mem_bytes}B < required ${req.min_smem_bytes}B')
+	}
+	mut decision := BackendStartupDecision{
+		selected: selected
+		detected: detected
+	}
+	if req.vulkan_preflight {
+		if selected.backend != .vulkan_spirv {
+			return error('Vulkan SMEM preflight requires selected backend vulkan_spirv, got ${backend_name(selected.backend)}')
+		}
+		if req.vulkan_smem_bytes == 0 || req.vulkan_workgroup_size == 0 {
+			return error('Vulkan SMEM preflight requires non-zero shared memory and workgroup size')
+		}
+		vulkan_smem_preflight(req.vulkan_smem_bytes, selected.max_shared_mem_bytes, req.vulkan_workgroup_size)!
+		decision.vulkan_checked = true
+	}
+	if req.seismic_validate {
+		validate_seismic_plan(req.seismic_plan, selected)!
+		decision.seismic_checked = true
+	}
+	if req.nvrtc_validate {
+		if !selected.supports_nvrtc {
+			return error('NVRTC flag generation requested but backend ${backend_name(selected.backend)} has no NVRTC runtime')
+		}
+		if req.nvrtc_sm_arch <= 0 {
+			return error('NVRTC validation requires positive sm_arch, got ${req.nvrtc_sm_arch}')
+		}
+		flags := build_nvrtc_flags(req.nvrtc_sm_arch, req.nvrtc_fast_math, req.nvrtc_fp8)!
+		if flags.len == 0 || flags[0] == '' {
+			return error('NVRTC flag generation returned empty flags')
+		}
+		decision.nvrtc_flags = flags
+	}
+	if req.dual_gpu_validate {
+		if selected.backend != .cuda {
+			return error('dual-GPU peer graph requires CUDA backend, got ${backend_name(selected.backend)}')
+		}
+		devs := cuda.device_count()
+		if devs < 2 {
+			return error('dual-GPU peer graph requires >=2 CUDA devices, detected ${devs}')
+		}
+		if req.dual_gpu_a < 0 || req.dual_gpu_b < 0 || req.dual_gpu_a >= devs || req.dual_gpu_b >= devs {
+			return error('dual-GPU peer graph ordinals (${req.dual_gpu_a}, ${req.dual_gpu_b}) out of range for ${devs} device(s)')
+		}
+		p2p := selected.supports_peer_graphs && devs >= 2
+		decision.peer_plan = plan_dual_gpu_peer_graph(req.dual_gpu_a, req.dual_gpu_b, p2p, 0.0, req.dual_gpu_payload)!
+	}
+	if req.rdna_guard_validate {
+		if !selected.is_uma {
+			return error('RDNA UMA guard requested but selected backend ${backend_name(selected.backend)} is not a UMA backend')
+		}
+		if selected.uma_budget_bytes == 0 {
+			return error('RDNA UMA guard requires a detected UMA budget (backend ${backend_name(selected.backend)})')
+		}
+		if math.is_nan(host_ram_gib) || math.is_inf(host_ram_gib, 0) || host_ram_gib < 0.0 {
+			return error('RDNA UMA guard requires finite non-negative host_ram_gib, got ${host_ram_gib}')
+		}
+		host_bytes := u64(host_ram_gib * f64(u64(1) << 30))
+		mut reserve := host_bytes / 10
+		const_min := u64(4) * 1024 * 1024 * 1024
+		if reserve < const_min {
+			reserve = const_min
+		}
+		guard := RdnaUmaGuard{
+			total_uma_bytes:  selected.uma_budget_bytes
+			os_reserve_bytes: reserve
+		}
+		guard.check_allocation(req.rdna_requested_bytes, 0)!
+		decision.uma_checked = true
+	}
+	return decision
 }

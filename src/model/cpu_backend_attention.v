@@ -1,0 +1,672 @@
+module model
+
+import kv as kvmod
+import math
+
+struct CpuMilestoneRestorePlan {
+	checkpoint    kvmod.GdnMilestoneCheckpoint
+	milestone_pos int
+}
+
+// Validate and resolve a GDN milestone restore for pos > 0. Fail-closed: a
+// checkpoint must exist exactly at pos-1 (no stale older-ancestor restore) and
+// its prefix_hash must match the current branch. Any failure returns an error
+// so the caller can mark the job stale instead of zeroing recurrent state.
+fn cpu_plan_gdn_milestone_restore(pos int, tbl &kvmod.GdnRadixMilestoneTable, branch_hashes map[int]u64) !CpuMilestoneRestorePlan {
+	if pos <= 0 {
+		return error('cpu_backend: GDN milestone restore requires pos > 0, got ${pos}')
+	}
+	nearest := tbl.seek_nearest_prior(pos - 1)!
+	if !nearest.found {
+		return error('cpu_backend: GDN milestone restore failed at pos ${pos}: missing checkpoint at or before ${pos - 1}')
+	}
+	if nearest.milestone_pos != pos - 1 {
+		return error('cpu_backend: GDN milestone restore refused at pos ${pos}: nearest checkpoint ${nearest.milestone_pos} is an older ancestor, replay required')
+	}
+	if nearest.milestone_pos !in branch_hashes {
+		return error('cpu_backend: GDN milestone restore failed at pos ${pos}: missing branch hash for checkpoint ${nearest.milestone_pos}')
+	}
+	if branch_hashes[nearest.milestone_pos] != nearest.checkpoint.prefix_hash {
+		return error('cpu_backend: GDN milestone restore refused at pos ${pos}: branch prefix hash mismatch at checkpoint ${nearest.milestone_pos}')
+	}
+	branch := tbl.seek_branch_milestone(pos - 1, branch_hashes)!
+	if !branch.found || branch.milestone_pos != pos - 1 {
+		return error('cpu_backend: GDN branch milestone verification failed at pos ${pos}')
+	}
+	if branch.checkpoint.prefix_hash != nearest.checkpoint.prefix_hash {
+		return error('cpu_backend: GDN milestone branch/nearest prefix hash mismatch at pos ${pos}')
+	}
+	return CpuMilestoneRestorePlan{
+		checkpoint:    nearest.checkpoint
+		milestone_pos: nearest.milestone_pos
+	}
+}
+
+fn cpu_loop_pass_attention(q_head []f32, pool &kvmod.LoopSwaPool, loop_passes int, seq_len int, window int, scale f64) !kvmod.AttentionPartial {
+	prefix_len := if seq_len > window { seq_len - window } else { 0 }
+	mut pkeys := [][]f32{}
+	mut pvals := [][]f32{}
+	for i, pos in pool.pass1_global_positions {
+		if pos >= 0 && pos < prefix_len && i < pool.pass1_global_keys.len
+			&& i < pool.pass1_global_values.len {
+			pkeys << pool.pass1_global_keys[i]
+			pvals << pool.pass1_global_values[i]
+		}
+	}
+	mut acc := kvmod.compute_attention_partial_fp64(q_head, pkeys, pvals, scale)!
+	for p in 1 .. loop_passes {
+		entries := pool.ring_active_entries(p)!
+		mut rkeys := [][]f32{}
+		mut rvals := [][]f32{}
+		for e in entries {
+			if e.token_pos >= prefix_len && e.token_pos < seq_len {
+				rkeys << e.key
+				rvals << e.value
+			}
+		}
+		if rkeys.len > 0 {
+			spart := kvmod.compute_attention_partial_fp64(q_head, rkeys, rvals, scale)!
+			acc = kvmod.merge_pass1_global_and_swa_ring(acc, spart)!
+		}
+	}
+	return acc
+}
+
+fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35State, q []f32, gate []f32, k_eff []f32, v_eff []f32, pos int, seq_len int, tok_id int, downstream_gdn bool) []f32 {
+	q_dim := m.num_q_heads * m.head_dim
+	head_dim := m.head_dim
+	kv_dim := st.kv_rt.kv_dim
+	mut o := []f32{len: q_dim}
+	scale := f32(1.0 / math.sqrt(f64(head_dim)))
+	mut token_idxs := []int{len: seq_len}
+	for t in 0 .. seq_len {
+		token_idxs[t] = t
+	}
+	if st.kv_rt.opts.tsp {
+		mut token_scores := []f32{len: seq_len}
+		for hd in 0 .. m.num_q_heads {
+			kvh := hd / st.kv_rt.head_group
+			q_off := hd * head_dim
+			for t in 0 .. seq_len {
+				k_off := t * kv_dim + kvh * head_dim
+				mut dot := f32(0.0)
+				for d in 0 .. head_dim {
+					dot += q[q_off + d] * k_eff[k_off + d]
+				}
+				token_scores[t] += dot * scale
+			}
+		}
+		for t in 0 .. seq_len {
+			token_scores[t] = token_scores[t] / f32(m.num_q_heads)
+		}
+		obs := if seq_len > 8 { 8 } else { seq_len / 2 }
+		tcfg := kvmod.TspConfig{
+			layer_idx:          l
+			tsp_layer:          0
+			is_gdn_layer:       false
+			has_downstream_gdn: downstream_gdn
+			seq_len:            seq_len
+			obs_window:         obs
+			tsp_rate:           0.75
+			kv_retain_rate:     0.75
+		}
+		plan := kvmod.plan_decoupled_tsp(token_scores, tcfg) or {
+			panic('cpu_backend: plan_decoupled_tsp: ${err}')
+		}
+		mut hs := st.kv_rt.header_span_start
+		mut he := st.kv_rt.header_span_end
+		mut a_start := st.kv_rt.active_span_start
+		mut ae := st.kv_rt.active_span_end
+		if st.kv_rt.has_spans {
+			if hs < 0 {
+				hs = 0
+			}
+			if hs > seq_len {
+				hs = seq_len
+			}
+			if he < hs {
+				he = hs
+			}
+			if he > seq_len {
+				he = seq_len
+			}
+			if a_start < 0 {
+				a_start = 0
+			}
+			if a_start > seq_len {
+				a_start = seq_len
+			}
+			if ae < a_start {
+				ae = a_start
+			}
+			if ae > seq_len {
+				ae = seq_len
+			}
+		} else {
+			hs = 0
+			he = 0
+			a_start = 0
+			ae = 0
+		}
+		pcfg := kvmod.ControlPlanePinConfig{
+			seq_len:           seq_len
+			tool_schema_spans: []kvmod.TokenSpan{}
+			active_turn_span:  kvmod.TokenSpan{start: a_start, end: ae}
+			header_span:       kvmod.TokenSpan{start: hs, end: he}
+			max_pinned_budget: 0
+			header_first:      true
+		}
+		pplan := kvmod.plan_control_plane_pinning(pcfg) or {
+			panic('cpu_backend: plan_control_plane_pinning: ${err}')
+		}
+		if plan.tsp_applied {
+			mut keep := []bool{len: seq_len}
+			for idx in plan.kept_indices {
+				if idx >= 0 && idx < seq_len {
+					keep[idx] = true
+				}
+			}
+			for t in 0 .. seq_len {
+				if kvmod.is_token_pinned(&pplan, t) {
+					keep[t] = true
+				}
+			}
+			mut kept := []int{cap: seq_len}
+			for t in 0 .. seq_len {
+				if keep[t] {
+					kept << t
+				}
+			}
+			if kept.len > 0 {
+				token_idxs = kept.clone()
+			}
+		} else {
+			mut pinned := []int{}
+			mut rest := []int{}
+			for t in 0 .. seq_len {
+				if kvmod.is_token_pinned(&pplan, t) {
+					pinned << t
+				} else {
+					rest << t
+				}
+			}
+			mut ordered := []int{cap: seq_len}
+			for t in pinned {
+				ordered << t
+			}
+			for t in rest {
+				ordered << t
+			}
+			if ordered.len > 0 {
+				token_idxs = ordered.clone()
+			}
+		}
+	}
+	if st.kv_rt.opts.sgf && kv_idx >= 0 && kv_idx < st.kv_rt.sgf_fields.len {
+		mut f := st.kv_rt.sgf_fields[kv_idx]
+		cfg := st.kv_rt.sgf_cfgs[kv_idx]
+		k_now := k_eff[pos * kv_dim .. (pos + 1) * kv_dim].clone()
+		v_now := v_eff[pos * kv_dim .. (pos + 1) * kv_dim].clone()
+		topic := f.codebook.update_or_assign(k_now, 8, 0.85)
+		xtok := kvmod.SgfExactToken{
+			token_id:  tok_id
+			true_pos:  f64(pos)
+			key:       k_now.clone()
+			value:     v_now.clone()
+			topic_id:  topic
+		}
+		f.append_token(xtok, cfg)
+		f.compute_frame_positions(cfg)
+		rot := f.apply_frame_rerotation()
+		st.kv_rt.sgf_rerotated += rot
+		st.kv_rt.sgf_active_query_pos = f64(f.active_query_pos())
+		st.kv_rt.sgf_fields[kv_idx] = f
+		if f.gist.len > 0 {
+			mut well_weights := []f32{len: f.gist.len}
+			for gi in 0 .. f.gist.len {
+				gk := f.gist[gi].key_centroid
+				mut q_scores := []f64{len: m.num_q_heads}
+				for hd2 in 0 .. m.num_q_heads {
+					kvh2 := hd2 / st.kv_rt.head_group
+					off2 := kvh2 * head_dim
+					qoff2 := hd2 * head_dim
+					mut dsum := f64(0.0)
+					for d in 0 .. head_dim {
+						if off2 + d < gk.len {
+							dsum += f64(q[qoff2 + d]) * f64(gk[off2 + d])
+						}
+					}
+					q_scores[hd2] = dsum * f64(scale)
+				}
+				red := kvmod.sgf_reduce_gqa_scores(q_scores, m.num_kv_heads, st.kv_rt.head_group)
+				mut wsum := f64(0.0)
+				for rv in red {
+					wsum += rv
+				}
+				well_weights[gi] = f32(if red.len > 0 { wsum / f64(red.len) } else { 0.0 })
+			}
+			off := f.record_attention_feedback(well_weights, cfg)
+			st.kv_rt.sgf_offloaded += off.len
+			st.kv_rt.sgf_fields[kv_idx] = f
+		}
+	}
+	mut head_kept := [][]int{}
+	if st.kv_rt.opts.tsp {
+		mut attn_obs := [][][]f32{cap: m.num_q_heads}
+		for hd0 in 0 .. m.num_q_heads {
+			kvh0 := hd0 / st.kv_rt.head_group
+			mut probs := []f32{len: seq_len}
+			mut max_s0 := f32(-1e30)
+			for t in 0 .. seq_len {
+				mut dot0 := f32(0.0)
+				for d in 0 .. head_dim {
+					dot0 += q[hd0 * head_dim + d] * k_eff[t * kv_dim + kvh0 * head_dim + d]
+				}
+				s0 := dot0 * scale
+				probs[t] = s0
+				if s0 > max_s0 {
+					max_s0 = s0
+				}
+			}
+			mut sum0 := f32(0.0)
+			for t in 0 .. seq_len {
+				e0 := f32(math.exp(f64(probs[t] - max_s0)))
+				probs[t] = e0
+				sum0 += e0
+			}
+			if sum0 > 0 {
+				for t in 0 .. seq_len {
+					probs[t] = probs[t] / sum0
+				}
+			}
+			mut per_head := [][]f32{}
+			per_head << probs
+			attn_obs << per_head
+		}
+		kv_scores := kvmod.gqa_pooled_importance_scores(attn_obs, m.num_kv_heads, 3, .avg) or {
+			panic('cpu_backend: gqa_pooled_importance_scores: ${err}')
+		}
+		obs_w := if seq_len > 4 { 4 } else { 0 }
+		mut budget := int(f64(seq_len) * 0.75)
+		if budget < obs_w {
+			budget = obs_w
+		}
+		if budget < 1 {
+			budget = 1
+		}
+		head_kept = kvmod.select_gqa_topk_with_recent(kv_scores, budget, obs_w) or {
+			panic('cpu_backend: select_gqa_topk_with_recent: ${err}')
+		}
+	}
+	for hd in 0 .. m.num_q_heads {
+		kvh := hd / st.kv_rt.head_group
+		q_off := hd * head_dim
+		if st.kv_rt.opts.sgf && kv_idx >= 0 && kv_idx < st.kv_rt.sgf_fields.len {
+			f := st.kv_rt.sgf_fields[kv_idx]
+			q_head := q[q_off..q_off + head_dim].clone()
+			delta := st.kv_rt.sgf_active_query_pos - f64(pos)
+			q_use := kvmod.rope_rotate_half(q_head, delta, m.rotary_dim, f64(m.rope_theta), false)
+			base := kvh * head_dim
+			mut keys := [][]f32{}
+			mut vals := [][]f32{}
+			mut biases := []f32{}
+			for i in 0 .. f.anchor.len {
+				kk := f.anchor[i].key
+				vv := f.anchor[i].value
+				if kk.len >= base + head_dim && vv.len >= base + head_dim {
+					keys << kk[base..base + head_dim].clone()
+					vals << vv[base..base + head_dim].clone()
+					biases << f32(0.0)
+				}
+			}
+			for i in 0 .. f.recalled.len {
+				kk := f.recalled[i].key
+				vv := f.recalled[i].value
+				if kk.len >= base + head_dim && vv.len >= base + head_dim {
+					keys << kk[base..base + head_dim].clone()
+					vals << vv[base..base + head_dim].clone()
+					biases << f32(0.0)
+				}
+			}
+			for i in 0 .. f.bridge.len {
+				kk := f.bridge[i].key
+				vv := f.bridge[i].value
+				if kk.len >= base + head_dim && vv.len >= base + head_dim {
+					keys << kk[base..base + head_dim].clone()
+					vals << vv[base..base + head_dim].clone()
+					biases << f32(0.0)
+				}
+			}
+			for i in 0 .. f.window.len {
+				kk := f.window[i].key
+				vv := f.window[i].value
+				if kk.len >= base + head_dim && vv.len >= base + head_dim {
+					keys << kk[base..base + head_dim].clone()
+					vals << vv[base..base + head_dim].clone()
+					biases << f32(0.0)
+				}
+			}
+			for gi in 0 .. f.gist.len {
+				kk := f.gist[gi].key_centroid
+				vv := f.gist[gi].val_centroid
+				if kk.len >= base + head_dim && vv.len >= base + head_dim {
+					keys << kk[base..base + head_dim].clone()
+					vals << vv[base..base + head_dim].clone()
+					biases << f.logit_bias_for_well(gi)
+				}
+			}
+			out_head, _ := cpu_manual_attention(q_use, keys, vals, biases, scale)
+			for d in 0 .. head_dim {
+				o[q_off + d] = out_head[d] * cpu_sigmoid(gate[q_off + d])
+			}
+			continue
+		}
+		mut idxs := token_idxs.clone()
+		if st.kv_rt.opts.tsp && kvh < head_kept.len {
+			mut keep_h := []bool{len: seq_len}
+			for t in head_kept[kvh] {
+				if t >= 0 && t < seq_len {
+					keep_h[t] = true
+				}
+			}
+			mut sel0 := []int{}
+			for idx in idxs {
+				if idx >= 0 && idx < seq_len && keep_h[idx] {
+					sel0 << idx
+				}
+			}
+			if sel0.len > 0 {
+				idxs = sel0.clone()
+			}
+		}
+		if st.kv_rt.opts.value_index || st.kv_rt.opts.photon {
+			mut qt := [][][]f32{}
+			mut q_layers := [][]f32{len: m.num_kv_heads}
+			for kvh2 in 0 .. m.num_kv_heads {
+				mut hd2 := kvh2 * st.kv_rt.head_group + (hd % st.kv_rt.head_group)
+				if hd2 >= m.num_q_heads {
+					hd2 = hd
+				}
+				q_layers[kvh2] = q[hd2 * head_dim..hd2 * head_dim + head_dim].clone()
+			}
+			qt << q_layers
+			mut tk := 4
+			if st.kv_rt.layer_profiles.len > kv_idx {
+				tk = st.kv_rt.layer_profiles[kv_idx].raw_block_budget
+			}
+			if tk < 1 {
+				tk = 1
+			}
+			mut vix := st.kv_rt.value_idxs.clone()
+			b_scores := vix[kv_idx].query_blocks(qt, tk, true) or {
+				panic('cpu_backend: query_blocks: ${err}')
+			}
+			st.kv_rt.value_idxs = vix
+			mut bkeep := []bool{len: seq_len}
+			for bs in b_scores {
+				if bs.block_id >= 0 {
+					start_t := bs.block_id * 16
+					mut end_t := start_t + 16
+					if end_t > seq_len {
+						end_t = seq_len
+					}
+					if start_t < end_t {
+						for t in start_t .. end_t {
+							bkeep[t] = true
+						}
+					}
+				}
+			}
+			recent_start := if seq_len > 4 { seq_len - 4 } else { 0 }
+			for t in recent_start .. seq_len {
+				bkeep[t] = true
+			}
+			mut sel := []int{}
+			for idx in idxs {
+				if idx >= 0 && idx < seq_len && bkeep[idx] {
+					sel << idx
+				}
+			}
+			if sel.len > 0 {
+				idxs = sel.clone()
+			}
+		}
+		mut keys := [][]f32{}
+		mut vals := [][]f32{}
+		mut biases := []f32{}
+		if st.kv_rt.opts.photon {
+			sched := kvmod.schedule_two_level_photon_kv(seq_len, 4, 2, head_dim, 1, f64(pos) / f64(if seq_len > 0 { seq_len } else { 1 })) or {
+				panic('cpu_backend: schedule_two_level_photon_kv: ${err}')
+			}
+			st.kv_rt.photon_gate = sched.gate_weight
+			mut old_end := idxs.len
+			if old_end > 4 {
+				old_end = old_end - 4
+			} else {
+				old_end = 0
+			}
+			mut chunk_size := 4
+			if sched.top_chunks > 0 {
+				mut cs := (old_end + sched.top_chunks - 1) / sched.top_chunks
+				if cs < 2 {
+					cs = 2
+				}
+				chunk_size = cs
+			}
+			mut vix2 := st.kv_rt.value_idxs.clone()
+			mu, isd := vix2[kv_idx].running_stats(kvh) or {
+				panic('cpu_backend: running_stats: ${err}')
+			}
+			st.kv_rt.value_idxs = vix2
+			mut probe := []f32{len: head_dim}
+			for d in 0 .. head_dim {
+				probe[d] = (q[q_off + d] - f32(mu[d])) * f32(isd[d])
+			}
+			mut start := 0
+			for start < old_end {
+				mut end := start + chunk_size
+				if end > old_end {
+					end = old_end
+				}
+				mut ck := [][]f32{}
+				mut cv := [][]f32{}
+				for ci in start .. end {
+					t := idxs[ci]
+					ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+					cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				}
+				if ck.len >= 2 {
+					split := kvmod.photon_fps_kmeans_split_k2(ck, cv, probe, 2) or {
+						panic('cpu_backend: photon_fps_kmeans_split_k2: ${err}')
+					}
+					mut pq := [][]f32{}
+					pq << probe.clone()
+					pooled := kvmod.photon_split_pooling(cv, pq) or {
+						panic('cpu_backend: photon_split_pooling: ${err}')
+					}
+					for ci in 0 .. 2 {
+						cl := split.clusters[ci]
+						if cl.key.len == head_dim {
+							mut kvv := cl.val.clone()
+							if ci == 0 && pooled.len == head_dim {
+								kvv = pooled.clone()
+							}
+							keys << cl.key.clone()
+							vals << kvv
+							biases << f32(0.0)
+						}
+					}
+					if idxs[start] >= 0 && st.kv_rt.hs_wk[kv_idx].len > 0 {
+						bid := idxs[start] / 16
+						if st.kv_rt.hs_cache.has_block(kv_idx, bid) {
+							k_full, v_full := st.kv_rt.hs_cache.restore_and_project_kv(kv_idx, bid,
+								st.kv_rt.hs_wk[kv_idx], st.kv_rt.hs_wv[kv_idx]) or {
+								panic('cpu_backend: restore_and_project_kv: ${err}')
+							}
+							if k_full.len >= kvh * head_dim + head_dim
+								&& v_full.len >= kvh * head_dim + head_dim {
+								keys << k_full[kvh * head_dim..kvh * head_dim + head_dim].clone()
+								vals << v_full[kvh * head_dim..kvh * head_dim + head_dim].clone()
+								biases << f32(0.0)
+							}
+						}
+					}
+				} else {
+					for ci in start .. end {
+						t := idxs[ci]
+						keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+						vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+						biases << f32(0.0)
+					}
+				}
+				start = end
+			}
+			for ci in old_end .. idxs.len {
+				t := idxs[ci]
+				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				biases << f32(0.0)
+			}
+		} else {
+			for t in idxs {
+				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+			}
+		}
+		if st.kv_rt.opts.loop_passes > 1 {
+			q_head := q[q_off..q_off + head_dim].clone()
+			pool_idx := kv_idx * m.num_kv_heads + kvh
+			gpart := cpu_loop_pass_attention(q_head, &st.kv_rt.loop_pools[pool_idx],
+				st.kv_rt.opts.loop_passes, seq_len, 64, f64(scale)) or {
+				panic('cpu_backend: cpu_loop_pass_attention: ${err}')
+			}
+			for d in 0 .. head_dim {
+				o[q_off + d] = gpart.out[d] * cpu_sigmoid(gate[q_off + d])
+			}
+			continue
+		}
+		if st.kv_rt.opts.split_kv >= 2 {
+			n := keys.len
+			mut acc_out := []f32{}
+			mut acc_lse := f32(-1e30)
+			if n > 0 {
+				mut nchunks := st.kv_rt.opts.split_kv
+				if nchunks > n {
+					nchunks = n
+				}
+				chunk_len := (n + nchunks - 1) / nchunks
+				mut first := true
+				mut cstart := 0
+				for cstart < n {
+					mut cend := cstart + chunk_len
+					if cend > n {
+						cend = n
+					}
+					q_head := q[q_off..q_off + head_dim].clone()
+					mut ckeys := [][]f32{cap: cend - cstart}
+					mut cvals := [][]f32{cap: cend - cstart}
+					for i in cstart .. cend {
+						ckeys << keys[i]
+						cvals << vals[i]
+					}
+					part := kvmod.compute_attention_partial_fp64(q_head, ckeys, cvals, f64(scale)) or {
+						panic('cpu_backend: compute_attention_partial_fp64 split: ${err}')
+					}
+					if first {
+						acc_out = part.out.clone()
+						acc_lse = f32(part.lse)
+						first = false
+					} else {
+						merged, mlse := kvmod.merge_split_kv_partials(acc_out, acc_lse, part.out,
+							f32(part.lse))
+						acc_out = merged.clone()
+						acc_lse = mlse
+					}
+					cstart = cend
+				}
+			}
+			if acc_out.len == head_dim {
+				for d in 0 .. head_dim {
+					o[q_off + d] = acc_out[d] * cpu_sigmoid(gate[q_off + d])
+				}
+			}
+			continue
+		}
+		q_head2 := q[q_off..q_off + head_dim].clone()
+		out_head, _ := cpu_manual_attention(q_head2, keys, vals, biases, scale)
+		for d in 0 .. head_dim {
+			o[q_off + d] = out_head[d] * cpu_sigmoid(gate[q_off + d])
+		}
+	}
+	if st.kv_rt.opts.profile {
+		mut comp_o := []f32{len: q_dim}
+		win := if seq_len > 4 { 4 } else { seq_len }
+		start_t := seq_len - win
+		for hd in 0 .. m.num_q_heads {
+			kvh := hd / st.kv_rt.head_group
+			q_off := hd * head_dim
+			mut ck := [][]f32{cap: win}
+			mut cv := [][]f32{cap: win}
+			for t in start_t .. seq_len {
+				ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+			}
+			q_head := q[q_off..q_off + head_dim].clone()
+			part := kvmod.compute_attention_partial_fp64(q_head, ck, cv, f64(scale)) or {
+				panic('cpu_backend: compute_attention_partial_fp64 profile: ${err}')
+			}
+			for d in 0 .. head_dim {
+				comp_o[q_off + d] = part.out[d] * cpu_sigmoid(gate[q_off + d])
+			}
+		}
+		mut probs0 := []f32{len: seq_len}
+		for hd in 0 .. m.num_q_heads {
+			kvh := hd / st.kv_rt.head_group
+			q_off := hd * head_dim
+			mut head_scores := []f32{len: seq_len}
+			mut head_max := f32(-1e30)
+			for t in 0 .. seq_len {
+				mut dot := f32(0.0)
+				for d in 0 .. head_dim {
+					dot += q[q_off + d] * k_eff[t * kv_dim + kvh * head_dim + d]
+				}
+				s := dot * scale
+				head_scores[t] = s
+				if s > head_max {
+					head_max = s
+				}
+			}
+			mut head_sum := f32(0.0)
+			for t in 0 .. seq_len {
+				e := f32(math.exp(f64(head_scores[t] - head_max)))
+				head_scores[t] = e
+				head_sum += e
+			}
+			if head_sum > 0 {
+				for t in 0 .. seq_len {
+					probs0[t] += head_scores[t] / head_sum
+				}
+			}
+		}
+		if m.num_q_heads > 0 {
+			for t in 0 .. seq_len {
+				probs0[t] = probs0[t] / f32(m.num_q_heads)
+			}
+		}
+		drift := kvmod.compute_layer_relative_drift(o, comp_o) or {
+			panic('cpu_backend: compute_layer_relative_drift: ${err}')
+		}
+		ent, sharp := kvmod.compute_attn_entropy_and_sharpness(probs0) or {
+			panic('cpu_backend: compute_attn_entropy_and_sharpness: ${err}')
+		}
+		if drift >= 0.0 && ent >= 0.0 && sharp >= 0.0 {
+			st.kv_rt.profile_samples << kvmod.RetrievalLayerSample{
+				layer_idx:      l
+				exact_out:      o.clone()
+				compressed_out: comp_o
+				attn_probs:     probs0
+			}
+		}
+	}
+	return o
+}

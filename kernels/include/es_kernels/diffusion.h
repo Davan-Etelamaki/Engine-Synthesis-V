@@ -881,6 +881,16 @@ es_status_t es_diff_broadcast_f32(
     int64_t n,
     es_stream_t stream);
 
+/* Process-local diffusion workspace lifetime diagnostics (deterministic leak
+ * oracle, unaffected by other processes sharing the GPU).
+ * es_diff_live_workspace_bytes: device bytes currently owned by diffusion
+ * per-stream workspaces (cublasLt workspaces, scratch pools, im2col scratch);
+ * stream == NULL returns the total across all streams/devices.
+ * es_diff_live_lt_handle_count: live cublasLt handles bound to stream
+ * (stream == NULL => all). */
+size_t es_diff_live_workspace_bytes(es_stream_t stream);
+uint32_t es_diff_live_lt_handle_count(es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

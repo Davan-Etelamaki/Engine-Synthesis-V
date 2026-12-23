@@ -430,7 +430,7 @@ fn test_math_gpu_qwen4_strict_causality_zero_bit_diff() {
 
 	// Positive control: perturbed position 7 MUST actually differ
 	diff_bits_7 := mp_count_diff_bits(logits_a[7], logits_b[7])
-	assert diff_bits_7 > 0, 'positive control failed: perturbing token 7 produced 0 differing bits at pos=7'
+	assert diff_bits_7 > 0 && diff_bits_7 <= logits_a[7].len * 32, 'positive control failed: perturbing token 7 produced invalid differing bit count ${diff_bits_7}'
 }
 
 // ============================================================================

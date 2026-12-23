@@ -1,0 +1,65 @@
+{
+  "format": "exlr8-v4-manifest",
+  "name": "golden",
+  "version": "1.0",
+  "set_id": "synthetic-set-1",
+  "rule": "golden-mixed-widths-native",
+  "source": "synthetic",
+  "changelog": [
+    "initial"
+  ],
+  "layers": {
+    "0": {
+      "gate": [
+        [
+          0.5
+        ],
+        [
+          1.25
+        ]
+      ],
+      "up": [
+        [
+          0.75
+        ],
+        [
+          1.5
+        ]
+      ],
+      "down": [
+        "mxfp4",
+        5.5
+      ],
+      "shared": {
+        "gate": [
+          6
+        ],
+        "up": [
+          5
+        ],
+        "down": "fp8b32"
+      }
+    }
+  },
+  "dense": {
+    "0": {
+      "q_proj": 3
+    }
+  },
+  "requires": {
+    "trellis": [
+      "k0p5 pmcgx",
+      "k0p75 q7x",
+      "k1p25 q7x",
+      "k1p5 pmul1x",
+      "k5 pmul1x",
+      "k5p5 pmcgx-f16",
+      "k6 mcg-f16"
+    ],
+    "stores": [
+      "fp8b32",
+      "mxfp4"
+    ],
+    "mixing": "width"
+  }
+}

@@ -6,6 +6,7 @@
 #include <cublasLt.h>
 #include <cuda_fp8.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <vector>
 
@@ -284,10 +285,16 @@ void run_prefill_case(int32_t rows, int32_t k_dim, int32_t n_dim, int32_t bpw, c
     CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), h_svh.size() * sizeof(half), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_tr, h_trellis.data(), trellis_u32 * sizeof(uint32_t), cudaMemcpyHostToDevice));
 
+    // This case validates the FP8 EXL3 prefill path against the FP32 reference; the
+    // NVFP4 prefill path (default-on for sm_120+ rows >= 64) has its own dedicated
+    // parity/accuracy case below with its own tolerance semantics.
+    const int32_t nvfp4_prev = es_get_prefill_nvfp4_enabled();
+    es_set_prefill_nvfp4_enabled(0);
     CudaTimer timer;
     float us = timer.measure_us([&]() {
         ES_CHECK(es_gemv_exl3_had(d_x, d_tr, d_suh, d_svh, d_wx, d_y, rows, k_dim, n_dim, bpw, 0, nullptr));
     }, args.warmup, args.iters);
+    es_set_prefill_nvfp4_enabled(nvfp4_prev);
 
     std::vector<half> h_y((size_t)rows * n_dim);
     CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
@@ -382,7 +389,8 @@ void run_cublaslt_nvfp4_verify(int& fails) {
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [UNSUPPORTED_ARCH] cublaslt_nvfp4_verify (requires sm_120+, got sm_%d0)\n", major);
+        std::fprintf(stderr, "  FAIL: cublaslt_nvfp4_verify requires sm_120+ (got sm_%d0)\n", major);
+        ++fails;
         return;
     }
 
@@ -553,8 +561,9 @@ void run_prefill_nvfp4_case(int32_t rows, int32_t k_dim, int32_t n_dim, int32_t 
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [UNSUPPORTED_ARCH] exl3_prefill_nvfp4_r%d_bpw%d_k%d_n%d (sm_%d0 < sm_120)\n",
-                    rows, bpw, k_dim, n_dim, major);
+        std::fprintf(stderr, "  FAIL: exl3_prefill_nvfp4_r%d_bpw%d_k%d_n%d requires sm_120+ (got sm_%d0)\n",
+                     rows, bpw, k_dim, n_dim, major);
+        ++fails;
         return;
     }
 
@@ -715,8 +724,9 @@ void run_moe_nvfp4_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim, int
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [UNSUPPORTED_ARCH] moe_prefill_nvfp4_r%d_h%d_i%d_e%d_k%d (sm_%d0 < sm_120)\n",
-                    rows, hidden_dim, inter_dim, num_experts, top_k, major);
+        std::fprintf(stderr, "  FAIL: moe_prefill_nvfp4_r%d_h%d_i%d_e%d_k%d requires sm_120+ (got sm_%d0)\n",
+                     rows, hidden_dim, inter_dim, num_experts, top_k, major);
+        ++fails;
         return;
     }
 
@@ -1269,6 +1279,25 @@ int main(int argc, char** argv) {
     TestArgs args = parse_test_args(argc, argv);
     std::printf("=== test_exl3_prefill_nvfp4 (%s) ===\n", args.bench ? "bench" : "quick");
     int fails = 0;
+
+    // NVFP4 prefill default: enabled on sm_120+ unless EXL3_PREFILL_FP4=0 opts out;
+    // gated off on pre-Blackwell devices.
+    {
+        int dev = 0, major = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        const char* env = std::getenv("EXL3_PREFILL_FP4");
+        const bool opt_out = (env != nullptr && env[0] == '0' && env[1] == '\0');
+        const int expect = (major >= 12 && !opt_out) ? 1 : 0;
+        const int got = es_get_prefill_nvfp4_enabled();
+        if (got != expect) {
+            std::fprintf(stderr, "es_get_prefill_nvfp4_enabled() default=%d expected=%d (major=%d opt_out=%d)\n",
+                         got, expect, major, opt_out ? 1 : 0);
+            ++fails;
+        } else {
+            std::printf("[PASS] exl3_prefill_nvfp4_default_on_sm120_optout_env  enabled=%d\n", got);
+        }
+    }
 
     run_cublaslt_nvfp4_verify(fails);
     run_exl3_law33_sabotage_and_canaries(fails);

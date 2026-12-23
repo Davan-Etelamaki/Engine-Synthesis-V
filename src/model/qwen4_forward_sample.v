@@ -1242,15 +1242,15 @@ pub fn row_samplers_are_homogeneous(rows []RowSamplerSpec) bool {
 }
 
 // can_use_batch_homog_sampler gates the single-launch batched sampler fast path.
-// Seeded stochastic batches (temperature > 0 && rng_seed != 0) must use the per-row
-// path because the CUDA kernel XORs rng_seed with the batch row index, breaking
-// differential parity with single-row sampling.
+// Stochastic batches (temperature > 0) must use the per-row path because the CUDA
+// kernel XORs rng_seed with the batch row index, breaking bsz=1 vs bsz>=2 seed parity
+// even when rng_seed == 0.
 pub fn can_use_batch_homog_sampler(rows []RowSamplerSpec) bool {
 	if rows.len <= 1 || !row_samplers_are_homogeneous(rows) {
 		return false
 	}
 	r0 := rows[0]
-	return r0.temperature <= 0.0 || r0.rng_seed == 0
+	return r0.temperature <= 0.0
 }
 
 pub fn pack_row_sampler_histories(rows []RowSamplerSpec, use_gen bool, mut h_buf []i32, mut l_buf []i32) int {

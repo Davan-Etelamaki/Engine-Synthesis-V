@@ -103,24 +103,77 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch ForwardBatch, bsz int, rows in
 				&& m.ple_state.d_layer_multipliers != unsafe { nil }
 			if use_gpu_ple_gather {
 				// Mirror host slot_id_hist in 2 integer ops per lane; GPU kernel gathers BF16->FP16
-				// and shifts d_slot_tok_hist in-place inside the captured CUDA graph.
-				if ctx > 0 {
-					for t := 0; t < rows; t++ {
-						sid := if t < batch.slot_ids.len { int(batch.slot_ids[t]) } else { slot0 }
-						if sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx {
-							m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: ple.eos_token_id}
+				// and shifts d_slot_tok_hist in-place inside the captured CUDA graph. Row IDs are
+				// computed from the same pre-shift history so the VRAM-hot promotion below records
+				// the real device-resident rows on this primary decode path too.
+				for _ in 0 .. rows * ple.num_heads {
+					m.ple_state.scratch_row_ids << 0
+				}
+				if rows > 1 && batch.slot_ids.len != rows {
+					// Mirror the scalar else branch: one slot0 history plus the whole batch token
+					// sequence, producing rows*num_heads row IDs.
+					if ctx > 0 && (slot0 !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[slot0].len != ctx) {
+						m.ple_state.slot_id_hist[slot0] = []i64{len: ctx, init: ple.eos_token_id}
+					}
+					m.ple_state.scratch_hist.clear()
+					if ctx > 0 {
+						for c := 0; c < ctx; c++ {
+							m.ple_state.scratch_hist << m.ple_state.slot_id_hist[slot0][c]
 						}
-						for c := 0; c < ctx - 1; c++ {
-							m.ple_state.slot_id_hist[sid][c] = m.ple_state.slot_id_hist[sid][c + 1]
-						}
-						tok := batch.token_ids[t]
-						m.ple_state.slot_id_hist[sid][ctx - 1] = if tok >= 10_000_000 {
+					}
+					for tok in batch.token_ids {
+						m.ple_state.scratch_hist << if tok >= 10_000_000 {
 							mm_tok
 						} else {
 							i64(tok)
 						}
 					}
+					row_ids := ple.compute_ngram_row_ids(m.ple_state.scratch_hist)
+					for k := 0; k < rows * ple.num_heads && k < row_ids.len; k++ {
+						m.ple_state.scratch_row_ids[k] = row_ids[k]
+					}
+					if ctx > 0 {
+						for c := 0; c < ctx; c++ {
+							m.ple_state.slot_id_hist[slot0][c] = m.ple_state.scratch_hist[rows + c]
+						}
+					}
+				} else {
+					for t := 0; t < rows; t++ {
+						sid := if t < batch.slot_ids.len { int(batch.slot_ids[t]) } else { slot0 }
+						tok := batch.token_ids[t]
+						tok_id := if tok >= 10_000_000 {
+							mm_tok
+						} else {
+							i64(tok)
+						}
+						if ctx > 0 {
+							if sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx {
+								m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: ple.eos_token_id}
+							}
+							m.ple_state.scratch_hist.clear()
+							for c := 0; c < ctx; c++ {
+								m.ple_state.scratch_hist << m.ple_state.slot_id_hist[sid][c]
+							}
+							m.ple_state.scratch_hist << tok_id
+							row_ids := ple.compute_ngram_row_ids(m.ple_state.scratch_hist)
+							for h := 0; h < ple.num_heads && h < row_ids.len; h++ {
+								m.ple_state.scratch_row_ids[t * ple.num_heads + h] = row_ids[h]
+							}
+							for c := 0; c < ctx - 1; c++ {
+								m.ple_state.slot_id_hist[sid][c] = m.ple_state.slot_id_hist[sid][c + 1]
+							}
+							m.ple_state.slot_id_hist[sid][ctx - 1] = tok_id
+						} else {
+							m.ple_state.scratch_hist.clear()
+							m.ple_state.scratch_hist << tok_id
+							row_ids := ple.compute_ngram_row_ids(m.ple_state.scratch_hist)
+							for h := 0; h < ple.num_heads && h < row_ids.len; h++ {
+								m.ple_state.scratch_row_ids[t * ple.num_heads + h] = row_ids[h]
+							}
+						}
+					}
 				}
+				all_row_ids = m.ple_state.scratch_row_ids
 				ple_gpu_gather_deferred = true
 			} else {
 				is_tree_ple := !batch.is_prefill && bsz == 1 && batch.tree_parent_idx.len == rows && rows > 1 && rows <= 16
@@ -287,6 +340,18 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch ForwardBatch, bsz int, rows in
 						for h := 0; h < ple.num_heads; h++ {
 							all_row_ids[r * ple.num_heads + h] = -1
 						}
+					}
+				}
+			}
+			// Record the real device-resident PLE rows touched by this step so the
+			// table's VRAM-hot map tracks resident rows (used by fetch/shard paths).
+			if use_gpu_direct && m.ple_state.gpu_table_ready && m.ple_state.table_bf16_dev != unsafe { nil }
+				&& all_row_ids.len >= rows * ple.num_heads && ple.head_dim > 0 && ple.total_rows > 0 {
+				row_bytes := ple.head_dim * 2
+				for gid in all_row_ids {
+					if gid >= 0 && gid < i64(ple.total_rows) {
+						row_ptr := unsafe { voidptr(u64(m.ple_state.table_bf16_dev) + u64(gid) * u64(row_bytes)) }
+						ple.promote_to_vram_hot(u32(gid), row_ptr)
 					}
 				}
 			}

@@ -12,7 +12,6 @@ import os
 #include <sys/un.h>
 #include <unistd.h>
 
-fn C.open(pathname &char, flags int, mode u32) int
 fn C.close(fd int) int
 fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
 fn C.pwrite(fd int, buf voidptr, count u64, offset i64) i64

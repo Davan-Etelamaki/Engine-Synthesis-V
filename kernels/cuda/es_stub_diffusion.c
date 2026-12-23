@@ -744,3 +744,13 @@ int32_t es_diff_img_retouch_rgba_u8(
     (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+size_t es_diff_live_workspace_bytes(es_stream_t stream) {
+    (void)stream;
+    return 0;
+}
+
+uint32_t es_diff_live_lt_handle_count(es_stream_t stream) {
+    (void)stream;
+    return 0;
+}

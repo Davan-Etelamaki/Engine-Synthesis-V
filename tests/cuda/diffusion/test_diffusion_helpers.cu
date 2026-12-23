@@ -530,7 +530,9 @@ static void test_fp32_sampler_helpers(bool quick, int warmup, int iters, cudaStr
         fill_f32(hx, rng, -2.0f, 2.0f);
         fill_f32(hp, rng, -2.0f, 2.0f);
         GuardedBuf<float> dx(n, shift), dp(n, shift), dout(n, shift);
-        dx.upload(hx); dp.upload(hp); dout.poison_and_verify(0x71u);
+        dx.upload(hx);
+        dp.upload(hp);
+        dout.poison_and_verify(0x71u);
         ES_CHECK(es_diff_eps_v_to_x0_f32(dx.cptr(), dp.cptr(), dout.ptr(), n, alpha, sigma, kind, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hgot = dout.download();
@@ -557,7 +559,9 @@ static void test_fp32_sampler_helpers(bool quick, int warmup, int iters, cudaStr
         fill_f32(hx, rng, -2.5f, 2.5f);
         fill_f32(hm, rng, -2.5f, 2.5f);
         GuardedBuf<float> dx(n, sh), dm(n, sh), dout(n, sh);
-        dx.upload(hx); dm.upload(hm); dout.poison_and_verify(0x73u);
+        dx.upload(hx);
+        dm.upload(hm);
+        dout.poison_and_verify(0x73u);
         ES_CHECK(es_diff_edm_precond_f32(dx.cptr(), dm.cptr(), dout.ptr(), n, c_skip, c_out, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hgot = dout.download();
@@ -578,7 +582,9 @@ static void test_fp32_sampler_helpers(bool quick, int warmup, int iters, cudaStr
         fill_f32(hx, rng, -2.0f, 2.0f);
         fill_f32(hx0, rng, -2.0f, 2.0f);
         GuardedBuf<float> dx(n, sh), dx0(n, sh), dout(n, sh);
-        dx.upload(hx); dx0.upload(hx0); dout.poison_and_verify(0x74u);
+        dx.upload(hx);
+        dx0.upload(hx0);
+        dout.poison_and_verify(0x74u);
         ES_CHECK(es_diff_ddim_x0_to_eps_f32(dx.cptr(), dx0.cptr(), dout.ptr(), n, alpha, sigma, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hgot = dout.download();
@@ -598,7 +604,9 @@ static void test_fp32_sampler_helpers(bool quick, int warmup, int iters, cudaStr
         const int64_t n = 64;
         std::vector<float> hx(n, 1.0f), hx0(n, 0.5f);
         GuardedBuf<float> dx(n), dx0(n), dout(n);
-        dx.upload(hx); dx0.upload(hx0); dout.poison_and_verify(0x75u);
+        dx.upload(hx);
+        dx0.upload(hx0);
+        dout.poison_and_verify(0x75u);
         ES_CHECK(es_diff_ddim_x0_to_eps_f32(dx.cptr(), dx0.cptr(), dout.ptr(), n, 0.9f, 1e-42f, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hgot = dout.download();

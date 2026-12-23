@@ -849,7 +849,7 @@ fn test_pagetable_config_knobs_quest_budgets_and_photon() {
 	assert math.abs(f64(qs - 5.0)) < 1e-6
 
 	// is_retrieval_head, effective_kv_budget, layer_kv_budget, aligned_evict_pages
-	assert pt.is_retrieval_head(0, 0, 8) // duo_attn disabled -> all heads retrieval
+	assert pt.is_retrieval_head(0, 0, 8) // default duo_attn ratio 0.25 keeps head 0 retrieval
 	pt.duo_attn = kv.DuoAttnConfig{
 		enabled:              true
 		retrieval_head_ratio: 0.5
@@ -864,9 +864,26 @@ fn test_pagetable_config_knobs_quest_budgets_and_photon() {
 	}
 	assert ret_cnt == 4
 
-	// seq_len=1000, duo_budget = 1000*0.5 + 96*0.5 = 548
+	// Independent oracle for seq_len=1000:
+	//   DuoAttn(ratio=0.5, sink=32, window=64): stream_cap=96<=1000,
+	//     duo_budget = int(1000*0.5 + 96*(1-0.5)) = 548.
+	//   Default SnapKV(obs=32, keep=0.5) is also enabled:
+	//     snap_budget = 32 + int((1000-32)*0.5) = 516.
+	//   effective_kv_budget applies the minimum across enabled policies:
+	//     min(548, 516) = 516. The old 548 oracle assumed SnapKV was off.
+	duo_budget := int(f32(1000) * 0.5 + f32(96) * (1.0 - 0.5))
+	snap_default_budget := 32 + int(f32(1000 - 32) * 0.5)
+	assert duo_budget == 548
+	assert snap_default_budget == 516
 	eff_duo := pt.effective_kv_budget(1000)
-	assert eff_duo == 548
+	expected_eff := if duo_budget < snap_default_budget { duo_budget } else { snap_default_budget }
+	assert eff_duo == 516
+	assert eff_duo == expected_eff
+	// Isolate DuoAttn alone via explicit SnapKV opt-out to prove its 548 term.
+	pt.snap_kv.enabled = false
+	assert pt.effective_kv_budget(1000) == duo_budget
+	pt.snap_kv.enabled = true
+	assert pt.effective_kv_budget(1000) == snap_default_budget
 
 	pt.snap_kv = kv.SnapKvConfig{
 		enabled:    true

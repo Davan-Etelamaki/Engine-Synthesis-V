@@ -72,6 +72,10 @@ fn q4ops_w95_f16_to_f32(h u16) f32 {
 	return math.f32_from_bits(sign | e | (frac << 13))
 }
 
+fn q4ops_device_to_host(dst voidptr, src voidptr, bytes u64) {
+	assert memcpy_sync(dst, src, bytes, cuda_memcpy_device_to_host) == 0
+}
+
 // =============================================================================
 // GR-mix parity & DP4A proofs (from ffi_waves40_94_parity_gpu_test.v)
 // =============================================================================
@@ -199,7 +203,7 @@ fn test_gpu_gr_mix_batch_fast_parity_and_reset() {
 
 			mut h_mix_fast := []u16{len: rows * hidden_dim + canary_elems}
 			mut h_post_fast := []f32{len: rows * hc_mult}
-			assert memcpy_sync(h_mix_fast.data, d_mix_fast, u64(h_mix_fast.len) * 2, cuda_memcpy_device_to_host) == 0
+			q4ops_device_to_host(h_mix_fast.data, d_mix_fast, u64(h_mix_fast.len) * 2)
 			assert memcpy_sync(h_post_fast.data, voidptr(d_post_fast), u64(h_post_fast.len) * 4, cuda_memcpy_device_to_host) == 0
 
 			// Verify canary guard untouched (no OOB writes)

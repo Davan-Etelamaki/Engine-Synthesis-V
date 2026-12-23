@@ -112,7 +112,9 @@ check_repo() {
     # 2. Adapter path confinement in parse_one_adapter_spec (Rule 34a)
     if [[ -d "${root}/src/server" ]]; then
         local spec_hits
-        spec_hits="$(grep -rlE 'fn parse_one_adapter_spec\(' "${root}/src/server" --include='*.v' --exclude='*_test.v' 2>/dev/null || true)"
+        local spec_rc=0
+        spec_hits="$(grep -rlE 'fn parse_one_adapter_spec\(' "${root}/src/server" --include='*.v' --exclude='*_test.v' 2>/dev/null)" || spec_rc=$?
+        if [[ "${spec_rc}" -ge 2 ]]; then errs+="    grep error rc=${spec_rc} scanning parse_one_adapter_spec"$'\n'; fi
         if [[ -n "${spec_hits}" ]]; then
             local sf
             while IFS= read -r sf; do
@@ -142,7 +144,9 @@ check_repo() {
     [[ -d "${root}/tools" ]] && ssl_dirs+=("${root}/tools")
     if [[ "${#ssl_dirs[@]}" -gt 0 ]]; then
         local ssl_hits
-        ssl_hits="$(grep -rlE 'SSLConnectConfig[[:space:]]*\{' "${ssl_dirs[@]}" --include='*.v' --exclude='*_test.v' 2>/dev/null || true)"
+        local ssl_rc=0
+        ssl_hits="$(grep -rlE 'SSLConnectConfig[[:space:]]*\{' "${ssl_dirs[@]}" --include='*.v' --exclude='*_test.v' 2>/dev/null)" || ssl_rc=$?
+        if [[ "${ssl_rc}" -ge 2 ]]; then errs+="    grep error rc=${ssl_rc} scanning SSLConnectConfig"$'\n'; fi
         if [[ -n "${ssl_hits}" ]]; then
             local ssl_f
             while IFS= read -r ssl_f; do

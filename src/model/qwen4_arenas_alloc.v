@@ -5,6 +5,11 @@ import loader
 
 pub fn (mut m Qwen4ExpModel) close() {
 	m.graph_runner.invalidate_captured()
+	if m.kv_host_stage_dev != unsafe { nil } {
+		cuda.free_device(m.kv_host_stage_dev)
+		m.kv_host_stage_dev = unsafe { nil }
+		m.kv_host_stage_cap = 0
+	}
 	if mut p := m.ple {
 		p.close()
 	}
@@ -296,18 +301,11 @@ pub fn (mut m Qwen4ExpModel) close() {
 	}
 	m.act.lm_head_screen_w = unsafe { nil }
 	m.act.lm_head_screen_tried = false
-	if m.mtp_head.draft_lm32k_w_i8 != unsafe { nil } {
-		cuda.free_device(voidptr(m.mtp_head.draft_lm32k_w_i8))
-		m.mtp_head.draft_lm32k_w_i8 = unsafe { nil }
-	}
-	if m.mtp_head.draft_lm32k_sc_f16 != unsafe { nil } {
-		cuda.free_device(m.mtp_head.draft_lm32k_sc_f16)
-		m.mtp_head.draft_lm32k_sc_f16 = unsafe { nil }
-	}
-	if m.mtp_head.draft_lm32k_ids != unsafe { nil } {
-		cuda.free_device(voidptr(m.mtp_head.draft_lm32k_ids))
-		m.mtp_head.draft_lm32k_ids = unsafe { nil }
-	}
+	// Draft LM-head buffers are carved from m.weight_arena (see qwen4_mtp.v);
+	// drop the views here and let weight_arena.free_all() release the chunks.
+	m.mtp_head.draft_lm32k_w_i8 = unsafe { nil }
+	m.mtp_head.draft_lm32k_sc_f16 = unsafe { nil }
+	m.mtp_head.draft_lm32k_ids = unsafe { nil }
 	m.mtp_head.draft_lm32k_n = 0
 	m.mtp_head.draft_lm32k_lm_w = unsafe { nil }
 	m.mtp_head.draft_lm32k_tried = false
@@ -634,6 +632,10 @@ pub fn (wa &ChunkedWeightArena) utilization() f64 {
 		return 0.0
 	}
 	return f64(wa.total_used) / f64(wa.total_alloced)
+}
+
+pub fn (m &Qwen4ExpModel) weight_arena_stats() (int, u64, u64, f64) {
+	return m.weight_arena.chunks.len, m.weight_arena.total_alloced, m.weight_arena.total_used, m.weight_arena.utilization()
 }
 
 pub fn (mut wa ChunkedWeightArena) free_all() {

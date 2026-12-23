@@ -102,8 +102,11 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 		} else {
 			th0 = qwen_dit_hash_bf16_device(d_txt_cond_bf16, txt_in_bytes, stream)!
 			pool_hash_b0 = qwen_dit_hash_bf16_device(d_pooled_cond_bf16, pool_bytes, stream)!
-			_ = gfl_flux_kv_ensure_proj(mut c0, mut w, mut scratch.arena, cfg, d_txt_cond_bf16,
+			p0 := gfl_flux_kv_ensure_proj(mut c0, mut w, mut scratch.arena, cfg, d_txt_cond_bf16,
 				txt_len, th0, w_epoch, lora_ep, loras, stream)!
+			if p0 == unsafe { nil } {
+				return error('gpu_flux_forward: gfl_flux_kv_ensure_proj returned nil for cond')
+			}
 			kv0_hit_b0 = c0.kv0_valid && c0.d_tq0 != unsafe { nil } && c0.kv0_t_bits == t_bits
 				&& c0.kv0_g_bits == g_bits && c0.kv0_guid_emb == cfg.guidance_embeds
 				&& c0.kv0_pool_ptr == d_pooled_cond_bf16 && c0.kv0_pool_hash == pool_hash_b0
@@ -135,8 +138,11 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 					&& (th0 != th1 || pool_hash_b0 != pool_hash_b1) {
 					return error('gpu_flux_forward: bsz=2 cannot alias kv_cond and kv_uncond when cond/uncond inputs differ')
 				}
-				_ = gfl_flux_kv_ensure_proj(mut c1, mut w, mut scratch.arena, cfg,
+				p1 := gfl_flux_kv_ensure_proj(mut c1, mut w, mut scratch.arena, cfg,
 					d_txt_uncond_bf16, txt_len, th1, w_epoch, lora_ep, loras, stream)!
+				if p1 == unsafe { nil } {
+					return error('gpu_flux_forward: gfl_flux_kv_ensure_proj returned nil for uncond')
+				}
 				kv0_hit_b1 = c1.kv0_valid && c1.d_tq0 != unsafe { nil }
 					&& c1.kv0_t_bits == t_bits && c1.kv0_g_bits == g_bits
 					&& c1.kv0_guid_emb == cfg.guidance_embeds
@@ -303,23 +309,32 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 // to two bsz=1 calls through the same canonical helper.
 fn gpu_flux_forward_cfg_batched(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_cond_txt_bf16 voidptr, cond_txt_len int, d_cond_pooled_bf16 voidptr, d_uncond_txt_bf16 voidptr, uncond_txt_len int, d_uncond_pooled_bf16 voidptr, t_val f32, guidance_val f32, pag_perturb_mid bool, loras []GpuLoraAdapter, d_cond_out voidptr, d_uncond_out voidptr, d_nonfinite &int, stream cuda.Stream) ! {
 	if cond_txt_len == uncond_txt_len {
-		_ = gpu_flux_forward_core(mut w, cfg, mut scratch, 2, pag_perturb_mid, false, kv_cond,
+		out := gpu_flux_forward_core(mut w, cfg, mut scratch, 2, pag_perturb_mid, false, kv_cond,
 			kv_uncond, d_latent_bf16, lat_h, lat_w, d_cond_txt_bf16, d_uncond_txt_bf16,
 			cond_txt_len, d_cond_pooled_bf16, d_uncond_pooled_bf16, t_val, guidance_val,
 			unsafe { nil }, unsafe { nil }, loras, d_cond_out, d_uncond_out, unsafe { nil },
 			unsafe { nil }, d_nonfinite, stream)!
+		if out.dev_ptr == unsafe { nil } || out.bytes == 0 {
+			return error('gpu_flux_forward_cfg_batched: bsz=2 returned empty output buffer')
+		}
 		return
 	}
-	_ = gpu_flux_forward_core(mut w, cfg, mut scratch, 1, pag_perturb_mid, false, kv_cond,
+	out_c := gpu_flux_forward_core(mut w, cfg, mut scratch, 1, pag_perturb_mid, false, kv_cond,
 		unsafe { nil }, d_latent_bf16, lat_h, lat_w, d_cond_txt_bf16, unsafe { nil },
 		cond_txt_len, d_cond_pooled_bf16, unsafe { nil }, t_val, guidance_val, unsafe { nil },
 		unsafe { nil }, loras, d_cond_out, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		d_nonfinite, stream)!
-	_ = gpu_flux_forward_core(mut w, cfg, mut scratch, 1, pag_perturb_mid, false, kv_uncond,
+	if out_c.dev_ptr == unsafe { nil } || out_c.bytes == 0 {
+		return error('gpu_flux_forward_cfg_batched: cond bsz=1 returned empty output buffer')
+	}
+	out_u := gpu_flux_forward_core(mut w, cfg, mut scratch, 1, pag_perturb_mid, false, kv_uncond,
 		unsafe { nil }, d_latent_bf16, lat_h, lat_w, d_uncond_txt_bf16, unsafe { nil },
 		uncond_txt_len, d_uncond_pooled_bf16, unsafe { nil }, t_val, guidance_val, unsafe { nil },
 		unsafe { nil }, loras, d_uncond_out, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		d_nonfinite, stream)!
+	if out_u.dev_ptr == unsafe { nil } || out_u.bytes == 0 {
+		return error('gpu_flux_forward_cfg_batched: uncond bsz=1 returned empty output buffer')
+	}
 }
 
 // gpu_sd35_forward_cfg_core is the canonical single-source SD3.5 forward pass for bsz==2
@@ -424,8 +439,11 @@ fn gpu_sd35_forward_cfg_core(cfg &Sd35Config, mut w GpuModelWeights, mut scope G
 				pool_hash_b0 = qwen_dit_hash_bf16_device(params_cond.d_pooled, pool_bytes,
 					stream)!
 			}
-			_ = sd35_kv_ensure_proj(mut c0, mut w, mut scope, cfg, params_cond.d_context,
+			p0 := sd35_kv_ensure_proj(mut c0, mut w, mut scope, cfg, params_cond.d_context,
 				txt_len, ch0, w_epoch, lora_ep, stream)!
+			if p0 == unsafe { nil } {
+				return error('gpu_sd35_forward_cfg_core: sd35_kv_ensure_proj returned nil for cond')
+			}
 			kv0_hit_b0 = c0.kv0_valid && c0.d_tq0 != unsafe { nil } && c0.kv0_sig_bits == sig_bits
 				&& c0.kv0_pool_ptr == params_cond.d_pooled && c0.kv0_pool_hash == pool_hash_b0
 		}
@@ -462,8 +480,11 @@ fn gpu_sd35_forward_cfg_core(cfg &Sd35Config, mut w GpuModelWeights, mut scope G
 				&& (ch0 != ch1 || pool_hash_b0 != pool_hash_b1) {
 				return error('gpu_sd35_forward_cfg_core: bsz=2 cannot alias kv_cond and kv_uncond when cond/uncond inputs differ')
 			}
-			_ = sd35_kv_ensure_proj(mut c1, mut w, mut scope, cfg, d_uncond_ctx, txt_len, ch1,
+			p1 := sd35_kv_ensure_proj(mut c1, mut w, mut scope, cfg, d_uncond_ctx, txt_len, ch1,
 				w_epoch, lora_ep, stream)!
+			if p1 == unsafe { nil } {
+				return error('gpu_sd35_forward_cfg_core: sd35_kv_ensure_proj returned nil for uncond')
+			}
 			kv0_hit_b1 = c1.kv0_valid && c1.d_tq0 != unsafe { nil } && c1.kv0_sig_bits == sig_bits
 				&& c1.kv0_pool_ptr == d_uncond_pooled && c1.kv0_pool_hash == pool_hash_b1
 		}
@@ -848,7 +869,7 @@ fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w GpuModelWeights, cfg &FluxC
 			g.free_gpu(stream)
 			return error('gpu_flux_graph_step: stream_begin_capture failed rc=${rc_begin}')
 		}
-		_ = gpu_flux_forward_core(mut w, cfg, mut scratch, bsz, pag_perturb_mid, true, kv_cond,
+		cap_out := gpu_flux_forward_core(mut w, cfg, mut scratch, bsz, pag_perturb_mid, true, kv_cond,
 			kv_uncond, g.d_lat_in, lat_h, lat_w, d_txt_cond_bf16, d_txt_uncond_bf16, txt_len,
 			d_pooled_cond_bf16, d_pooled_uncond_bf16, t_val, guidance_val, g.d_t_val,
 			g.d_g_val, loras, g.d_cond_out, g.d_uncond_out, unsafe { nil }, unsafe { nil },
@@ -859,6 +880,14 @@ fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w GpuModelWeights, cfg &FluxC
 			cuda.graph_destroy_pair(tmp_gr, tmp_ex)
 			g.free_gpu(stream)
 			return error('gpu_flux_graph_step: capture body failed (${err}; abort_rc=${rc_ab})')
+		}
+		if cap_out.dev_ptr == unsafe { nil } || cap_out.bytes == 0 {
+			mut tmp_gr := cuda.Graph(unsafe { nil })
+			mut tmp_ex := cuda.GraphExec(unsafe { nil })
+			rc_ab := cuda.stream_end_capture_and_instantiate(stream, &tmp_gr, &tmp_ex)
+			cuda.graph_destroy_pair(tmp_gr, tmp_ex)
+			g.free_gpu(stream)
+			return error('gpu_flux_graph_step: capture body returned empty output (abort_rc=${rc_ab})')
 		}
 		mut gr := cuda.Graph(unsafe { nil })
 		mut ex := cuda.GraphExec(unsafe { nil })

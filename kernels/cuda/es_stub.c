@@ -94,6 +94,24 @@ es_status_t es_host_free_mapped(void* host_ptr) {
     return ES_ERR_UNSUPPORTED;
 }
 
+int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes) {
+    (void)dev_ptr; (void)bytes;
+    return (int)ES_ERR_UNSUPPORTED;
+}
+
+int es_cuda_free_tracked(void* dev_ptr) {
+    (void)dev_ptr;
+    return (int)ES_ERR_UNSUPPORTED;
+}
+
+uint64_t cuda_host_live_device_bytes(void) {
+    return 0;
+}
+
+uint64_t cuda_host_live_device_count(void) {
+    return 0;
+}
+
 es_status_t es_mtp_draft_step(
     const void* hidden, const void* tok_emb, const void* proj_w,
     const void* norm_w, const void* lm_head_w, void* next_hidden_out,

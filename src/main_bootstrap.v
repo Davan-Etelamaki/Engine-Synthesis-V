@@ -109,9 +109,14 @@ fn run_verify_mtp_mode(snap config.RuntimeConfig) {
 		eprintln('[engine-synthesis] arena init error: ${err}')
 		exit(1)
 	}
-	_ = qm.load_weights(false) or {
+	loaded_mtp_tensors := qm.load_weights(false) or {
 		eprintln('[engine-synthesis] weight load error: ${err}')
 		exit(1)
+	}
+	println('[engine-synthesis] verify-mtp loaded ${loaded_mtp_tensors} tensor(s)')
+	mut prof := substrate.new_stage_profiler(false)
+	defer {
+		prof.nvtx.close()
 	}
 	tok_path := os.join_path(snap.model_dir, 'tokenizer.json')
 	tekken_path := os.join_path(snap.model_dir, 'tekken.json')
@@ -121,14 +126,24 @@ fn run_verify_mtp_mode(snap config.RuntimeConfig) {
 			eprintln('[engine-synthesis] tokenizer error: ${err}')
 			exit(1)
 		}
-		prompt_ids = tok.encode('<|im_start|>user\nExplain how paged KV caches work in GPU LLM inference engines.<|im_end|>\n<|im_start|>assistant\n')
+		sample_prompt := '<|im_start|>user\nExplain how paged KV caches work in GPU LLM inference engines.<|im_end|>\n<|im_start|>assistant\n'
+		tok_sw := time.new_stopwatch()
+		prof.nvtx.push_range('verify_mtp_tokenize')
+		prompt_ids = tok.encode(sample_prompt)
+		prof.nvtx.pop_range()
+		prof.record_tokenize_sample(sample_prompt.len, prompt_ids.len, f64(tok_sw.elapsed().microseconds()))
 	} else {
 		prompt_ids = [u32(151644), 872, 198, 791, 6864, 315, 9822, 374, 151645]
 	}
+	prof.nvtx.push_range('verify_mtp_run')
 	qm.run_verify_mtp(prompt_ids) or {
+		prof.nvtx.pop_range()
 		eprintln('[engine-synthesis] --verify-mtp error: ${err}')
 		exit(1)
 	}
+	prof.nvtx.pop_range()
+	println('[engine-synthesis] verify-mtp profile=${prof.summary_json()}')
+	prof.reset()
 }
 
 fn run_conformance_mode(cfg config.RuntimeConfig) {
@@ -195,6 +210,21 @@ fn run_conformance_mode(cfg config.RuntimeConfig) {
 	}
 }
 
+// kld_ref_path_requested treats an absent or whitespace-only --ref value as no
+// reference path so the KLD driver never opens an empty/blank filename.
+fn kld_ref_path_requested(path string) bool {
+	return path.trim_space().len > 0
+}
+
+// kld_resolve_eval_ids keeps tokenizer/corpus ids whenever present and only
+// falls back to reference ids for an empty eval set with at least two ids.
+fn kld_resolve_eval_ids(tokenizer_ids []u32, ref_ids []u32) []u32 {
+	if tokenizer_ids.len == 0 && ref_ids.len >= 2 {
+		return ref_ids.clone()
+	}
+	return tokenizer_ids.clone()
+}
+
 fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string, kld_base_out string, kld_ref_path string) {
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
@@ -225,9 +255,14 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 		eprintln('[engine-synthesis] --kld arena init error: ${err}')
 		exit(1)
 	}
-	_ = qm.load_weights(false) or {
+	loaded_kld_tensors := qm.load_weights(false) or {
 		eprintln('[engine-synthesis] --kld weight load error: ${err}')
 		exit(1)
+	}
+	println('[kld] loaded ${loaded_kld_tensors} tensor(s)')
+	mut kld_prof := substrate.new_stage_profiler(false)
+	defer {
+		kld_prof.nvtx.close()
 	}
 	corpus_text := if kld_corpus_path.len > 0 {
 		os.read_file(kld_corpus_path) or {
@@ -242,7 +277,11 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 	mut eval_ids := []u32{}
 	if os.is_file(tok_path) || os.is_file(tekken_path) {
 		if mut tok := tokenizer.load_bpe_tokenizer(snap.model_dir) {
+			tok_sw := time.new_stopwatch()
+			kld_prof.nvtx.push_range('kld_tokenize')
 			enc := tok.encode(corpus_text)
+			kld_prof.nvtx.pop_range()
+			kld_prof.record_tokenize_sample(corpus_text.len, enc.len, f64(tok_sw.elapsed().microseconds()))
 			if enc.len >= 2 {
 				eval_ids = enc.clone()
 			}
@@ -250,16 +289,15 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 	}
 	mut ref_rows := [][]f64{}
 	mut ref_vocab := 0
-	if kld_ref_path.len > 0 {
-		ref_ids, rv, rr := truth.read_kld_ref_bin(kld_ref_path) or {
-			eprintln('[engine-synthesis] --kld cannot read --ref ${kld_ref_path}: ${err}')
+	ref_path := kld_ref_path.trim_space()
+	if kld_ref_path_requested(ref_path) {
+		ref_ids, rv, rr := truth.read_kld_ref_bin(ref_path) or {
+			eprintln('[engine-synthesis] --kld cannot read --ref ${ref_path}: ${err}')
 			exit(1)
 		}
 		ref_vocab = rv
 		ref_rows = rr.clone()
-		if eval_ids.len == 0 && ref_ids.len >= 2 {
-			eval_ids = ref_ids.clone()
-		}
+		eval_ids = kld_resolve_eval_ids(eval_ids, ref_ids)
 	}
 	if eval_ids.len < 2 {
 		eprintln('[engine-synthesis] --kld requires >= 2 tokens from --corpus or tokenizer.json')
@@ -282,6 +320,8 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 	if kld_base_out.len > 0 {
 		base_rows = [][]f64{cap: eval_ids.len - 1}
 	}
+	kld_eval_sw := time.new_stopwatch()
+	kld_prof.nvtx.push_range('kld_eval')
 	for pos := 0; pos + 1 < eval_ids.len; pos++ {
 		target := eval_ids[pos + 1]
 		res := qm.forward_step(model.ForwardBatch{
@@ -311,6 +351,8 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 		ref_lp := if pos < ref_rows.len { ref_rows[pos] } else { []f64{} }
 		acc.observe_logits_f32(res.candidate_logits, target, ref_lp)
 	}
+	kld_prof.nvtx.pop_range()
+	kld_prof.record_longctx_sample(eval_ids.len, f64(kld_eval_sw.elapsed().microseconds()), 0.0)
 	if kld_base_out.len > 0 {
 		truth.write_kld_ref_bin(kld_base_out, eval_ids, vocab_sz, base_rows) or {
 			eprintln('[engine-synthesis] --kld failed to write --kld-base ${kld_base_out}: ${err}')
@@ -320,12 +362,71 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 	}
 	rep := acc.finalize()
 	println('[kld] tokens=${rep.tokens} nll=${rep.nll:.4f} ppl=${rep.ppl:.4f} ref_ppl=${rep.ref_ppl:.4f} delta_ppl=${rep.delta_ppl:.6f} top1=${rep.top1_match:.4f} top5=${rep.top5_match:.4f} kld_mean=${rep.kld_mean:.6f} kld_median=${rep.kld_median:.6f} kld_p95=${rep.kld_p95:.6f} kld_max=${rep.kld_max:.6f} kld_sym=${rep.kld_sym_mean:.6f}')
+	println('[kld] profile=${kld_prof.summary_json()}')
+	kld_prof.reset()
+}
+
+fn bootstrap_bind_host_is_loopback(host string) bool {
+	return host.trim_space().to_lower() in ['127.0.0.1', '::1', 'localhost']
+}
+
+// Startup security gate: the HTTP auth state is the union of every configured
+// credential source, including the effective config-store api_key that
+// Handler.active_api_key prefers over opts.api_key.
+fn bootstrap_has_configured_auth(cfg_api_key string, opts_api_key string, scoped_auth_configured bool, http_token_hash string, scoped_env string) bool {
+	return cfg_api_key.len > 0 || opts_api_key.len > 0 || scoped_auth_configured
+		|| http_token_hash.len > 0 || scoped_env.trim_space().len > 0
+}
+
+fn bootstrap_refuses_insecure_bind(host string, has_configured_auth bool) bool {
+	return !bootstrap_bind_host_is_loopback(host) && !has_configured_auth
+}
+
+fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_bytes u64) (int, int, int, bool) {
+	k := if kv_mb > 0 { kv_mb } else { 0 }
+	r := if rec_mb > 0 { rec_mb } else { 0 }
+	m := if mm_mb > 0 { mm_mb } else { 0 }
+	total := i64(k) + i64(r) + i64(m)
+	if total <= 0 {
+		return k, r, m, false
+	}
+	allowed_mb := i64(allocatable_bytes / (1024 * 1024))
+	if total <= allowed_mb {
+		return k, r, m, false
+	}
+	if allowed_mb <= 0 {
+		return 0, 0, 0, true
+	}
+	new_k := int((i64(k) * allowed_mb) / total)
+	new_r := int((i64(r) * allowed_mb) / total)
+	new_m := int((i64(m) * allowed_mb) / total)
+	return new_k, new_r, new_m, true
 }
 
 fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, sopt ServeBootstrapOptions) {
 	mut snap := store.snapshot()
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
+	}
+	cuda.configure_host_ram_guard(snap.host_ram_reserve_mb, snap.host_ram_limit_mb)
+	hw := cuda.probe_hardware_resources(snap.disk_tier_path)
+	guard_denials, guard_inflight, guard_reserve := cuda.host_ram_guard_stats()
+	println('[engine-synthesis] hardware_resources: host_ram_avail_mib=${hw.host_ram_available_bytes / (1024 * 1024)} effective_avail_mib=${hw.effective_available_bytes / (1024 * 1024)} allocatable_mib=${hw.allocatable_bytes / (1024 * 1024)} reserve_mib=${guard_reserve / (1024 * 1024)} cgroup_active=${hw.cgroup_active} cgroup_limit_mib=${hw.cgroup_limit_bytes / (1024 * 1024)} gpu_vram_free_mib=${hw.gpu_vram_free_bytes / (1024 * 1024)} bottleneck=${hw.bottleneck} guard_denials=${guard_denials} guard_inflight=${guard_inflight}')
+	total_sysmem_mb := snap.sysmem_kv_mb + snap.sysmem_recurrent_mb + snap.sysmem_multimodal_mb
+	if total_sysmem_mb > 0 {
+		req_bytes := u64(total_sysmem_mb) * 1024 * 1024
+		allowed_bytes := cuda.clamp_host_ram_budget_bytes(req_bytes, 'bootstrap.sysmem_budgets') or {
+			eprintln('[engine-synthesis] host RAM guard error: ${err}')
+			exit(2)
+		}
+		new_kv, new_rec, new_mm, clamped := clamp_startup_sysmem_budgets(snap.sysmem_kv_mb,
+			snap.sysmem_recurrent_mb, snap.sysmem_multimodal_mb, allowed_bytes)
+		if clamped {
+			eprintln('[engine-synthesis] warning: clamping startup sysmem budgets (kv=${snap.sysmem_kv_mb}MiB + recurrent=${snap.sysmem_recurrent_mb}MiB + mm=${snap.sysmem_multimodal_mb}MiB = ${total_sysmem_mb}MiB) -> (kv=${new_kv}MiB + recurrent=${new_rec}MiB + mm=${new_mm}MiB) to fit allocatable host RAM (${allowed_bytes / (1024 * 1024)}MiB)')
+			snap.sysmem_kv_mb = new_kv
+			snap.sysmem_recurrent_mb = new_rec
+			snap.sysmem_multimodal_mb = new_mm
+		}
 	}
 	if !opts.dry_run && snap.loop_passes > 1 && snap.loop_overlay_path.len > 0
 		&& !os.exists(snap.loop_overlay_path) {
@@ -392,6 +493,43 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 					eprintln('[engine-synthesis] dflash drafter load error: ${err}')
 					exit(1)
 				}
+				if loader.fitq_manifest_is_fitq(&df.manifest) {
+					if target_manifest := manifest_opt {
+						if !loader.fitq_manifest_is_fitq(&target_manifest) {
+							eprintln('[engine-synthesis] FITQ drafter requires a FITQ target model')
+							exit(1)
+						}
+						loader.fitq_validate_drafter_pair(snap.model_dir, dflash_dir) or {
+							eprintln('[engine-synthesis] FITQ drafter pairing error: ${err}')
+							exit(1)
+						}
+					} else {
+						eprintln('[engine-synthesis] FITQ drafter requires a loaded target model')
+						exit(1)
+					}
+				}
+				// EXLR8 releases must pair only with an EXLR8 target; a mixed
+				// flat/EXLR8 pair would stage weights in mismatched coordinate
+				// bases/quantization and fail closed here instead.
+				if loader.exlr8_dir_is_release(dflash_dir) {
+					if target_manifest := manifest_opt {
+						_ = target_manifest
+						if !loader.exlr8_dir_is_release(snap.model_dir) {
+							eprintln('[engine-synthesis] EXLR8 drafter requires an EXLR8 target model')
+							exit(1)
+						}
+						loader.exlr8_validate_drafter_pair(snap.model_dir, dflash_dir) or {
+							eprintln('[engine-synthesis] EXLR8 drafter pairing error: ${err}')
+							exit(1)
+						}
+					} else {
+						eprintln('[engine-synthesis] EXLR8 drafter requires a loaded target model')
+						exit(1)
+					}
+				} else if manifest_opt != none && loader.exlr8_dir_is_release(snap.model_dir) {
+					eprintln('[engine-synthesis] EXLR8 target model requires an EXLR8 drafter')
+					exit(1)
+				}
 				df.load_gpu_weights(opts.dry_run) or {
 					eprintln('[engine-synthesis] dflash GPU weight load error: ${err}')
 					exit(1)
@@ -425,7 +563,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 					snap.max_seq_len
 				}
 				snap = store.reallocate_capacity(eff_max_batch, eff_max_seq, total_kv_toks) or {
-					snap
+					eprintln('[engine-synthesis] failed to reconcile boot capacity (max_batch=${eff_max_batch}, max_seq=${eff_max_seq}, total_kv_tokens=${total_kv_toks}): ${err}')
+					exit(1)
 				}
 			}
 			qmodel_opt = qm
@@ -449,6 +588,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		!is_embed_only && snap.xpool_reclaim)
 	pt.configure_runtime_knobs(snap.kv_codec, snap.dual_stream_dma, snap.kva_split_layer,
 		snap.prefill_head_alias, snap.photon_enabled)
+	pt.apply_kv_policy_config(snap)
 	if !is_embed_only && (snap.kv_resident_tokens > 0 || snap.sysmem_kv_mb > 0) {
 		pt.configure_host_kv(snap.kv_resident_tokens, snap.sysmem_kv_mb)
 	}
@@ -468,9 +608,72 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	os.signal_opt(.term, on_shutdown_signal) or {
 		eprintln('[engine-synthesis] warning: failed to register SIGTERM handler: ${err}')
 	}
-	token_store, cidr_rules, trusted_proxies := validate_and_build_security_opts(snap)
+	mut token_store, cidr_rules, trusted_proxies := validate_and_build_security_opts(snap)
+	http_tok_file := os.getenv('ESV_HTTP_TOKEN_FILE').trim_space()
+	if http_tok_file.len > 0 {
+		raw_tok := os.read_file(http_tok_file) or {
+			eprintln('[engine-synthesis] failed to read HTTP token from ${http_tok_file}: ${err}')
+			exit(2)
+		}
+		loaded_tok := raw_tok.trim_space()
+		if loaded_tok.len == 0 {
+			eprintln('[engine-synthesis] HTTP token file is empty: ${http_tok_file}')
+			exit(2)
+		}
+		loaded_tok_hash := substrate.sha256_hex_str(loaded_tok)
+		token_store.reload_http_token_from_file(http_tok_file) or {
+			eprintln('[engine-synthesis] failed to reload HTTP token from ${http_tok_file}: ${err}')
+			exit(2)
+		}
+		if token_store.http_token_hash != loaded_tok_hash {
+			eprintln('[engine-synthesis] HTTP token reload mismatch for ${http_tok_file}')
+			exit(2)
+		}
+		opts.api_key = loaded_tok
+		println('[engine-synthesis] loaded HTTP token from file (reloads=${token_store.reload_count})')
+	}
+	if !opts.scoped_auth.is_configured() {
+		opts.scoped_auth = substrate.new_scoped_api_key_store()
+	}
+	pair_pin := os.getenv('ESV_LAN_PAIRING_PIN').trim_space()
+	if pair_pin.len > 0 {
+		pair_client_nonce := os.getenv('ESV_LAN_PAIRING_CLIENT_NONCE').trim_space()
+		if pair_client_nonce.len < 8 {
+			eprintln('[engine-synthesis] LAN pairing requires ESV_LAN_PAIRING_CLIENT_NONCE with at least 8 characters')
+			exit(2)
+		}
+		pair_service := if snap.served_name.len > 0 { snap.served_name } else { 'engine-synthesis' }
+		pair_port := if snap.port > 0 { snap.port } else { 8888 }
+		pair_server_nonce := substrate.sha256_hex_str('${time.now().unix_nano()}|${os.getpid()}|${pair_service}')
+		pair_session := substrate.Spake2PairingSession{
+			pin_code:     pair_pin
+			client_nonce: pair_client_nonce
+			server_nonce: pair_server_nonce
+			service_name: pair_service
+			port:         pair_port
+		}
+		pair_commit := pair_session.transcript_commitment() or {
+			eprintln('[engine-synthesis] LAN pairing error: ${err}')
+			exit(2)
+		}
+		println('[engine-synthesis] LAN pairing service="${pair_session.mdns_service_record()}" commitment=${pair_commit}')
+		pair_peer := os.getenv('ESV_LAN_PAIRING_PEER').trim_space()
+		if pair_peer.len > 0 {
+			if !pair_session.verify_peer_commitment(pair_peer) {
+				eprintln('[engine-synthesis] LAN pairing rejected peer commitment')
+				exit(2)
+			}
+			println('[engine-synthesis] LAN pairing verified peer commitment')
+		}
+	}
 	mut gpu_health := substrate.new_gpu_health_probe(snap.gpu_health_interval_s,
 		snap.stall_sentinel_s, snap.exit_if_gpu_dead, snap.fault_log_path)
+	if snap.fault_log_path.len > 0 {
+		prior_faults := substrate.read_fault_log(snap.fault_log_path)
+		if prior_faults.len > 0 {
+			eprintln('[engine-synthesis] warning: ${prior_faults.len} prior GPU fault log entries in ${snap.fault_log_path}')
+		}
+	}
 	mut req_logger := substrate.new_request_logger(snap.request_log_path,
 		i64(snap.request_log_max_mb) * 1024 * 1024, 5)
 	opts.token_store = token_store
@@ -502,9 +705,10 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			controlnet_cache_bytes: u64(sopt.img_cn_mb) * 1024 * 1024
 			audio_ready:            sopt.img_audio_ready
 		})
+		mut img_refresh := diffusion.AssetRefreshReport{}
 		if sopt.img_models_dir.len > 0 || sopt.img_lora_dir.len > 0 || sopt.img_emb_dir.len > 0
 			|| sopt.img_cn_dir.len > 0 {
-			_ = ie.refresh_assets() or {
+			img_refresh = ie.refresh_assets() or {
 				eprintln('[engine-synthesis] image asset discovery warning: ${err}')
 				diffusion.AssetRefreshReport{}
 			}
@@ -515,7 +719,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			server.configure_image_asset_dirs(sopt.img_models_dir, sopt.img_lora_dir,
 				sopt.img_emb_dir, sopt.img_cn_dir)
 		}
-		println('[engine-synthesis] image engine enabled (only=${sopt.img_only}, models_dir=${sopt.img_models_dir}, lora_cache_mb=${sopt.img_lora_mb}, cn_cache_mb=${sopt.img_cn_mb})')
+		println('[engine-synthesis] image engine enabled (only=${sopt.img_only}, models_dir=${sopt.img_models_dir}, models=${img_refresh.models_count}, loras=${img_refresh.loras_count}, emb=${img_refresh.embeddings_count}, cn=${img_refresh.controlnets_count}, errors=${img_refresh.errors.len}, lora_cache_mb=${sopt.img_lora_mb}, cn_cache_mb=${sopt.img_cn_mb})')
 	}
 	defer {
 		server.clear_image_engine()
@@ -576,14 +780,10 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		disk_tier_summary = 'disk=${snap.disk_tier_path}(o_direct=${vol_probe.o_direct_supported},qd=${vol_probe.recommended_queue_depth},lock=${lock_ok},${vol_probe.read_bw_mb_s:.0f}MB/s)'
 	}
 	mut handler_ptr := &handler
-	bind_host_norm := opts.host.trim_space().to_lower()
-	is_loopback := bind_host_norm in ['127.0.0.1', '::1', 'localhost']
-	has_auth := opts.api_key.len > 0 || token_store.http_token_hash.len > 0
-		|| opts.scoped_auth.is_configured()
-		|| os.getenv('ESV_SCOPED_API_KEYS').trim_space().len > 0 || cidr_rules.len > 0
-	allow_unauth := os.getenv('ESV_ALLOW_UNAUTHENTICATED').trim_space() == '1'
-	if !is_loopback && !has_auth && !allow_unauth {
-		eprintln('[engine-synthesis] security error: refusing non-loopback bind (${opts.host}) without auth (configure --api-key/ESV_API_KEY, ESV_SCOPED_API_KEYS, or --allowed-cidrs, bind to 127.0.0.1/::1/localhost, or set ESV_ALLOW_UNAUTHENTICATED=1 for local dev/test)')
+	has_auth := bootstrap_has_configured_auth(snap.api_key, opts.api_key,
+		handler.scoped_auth.is_configured(), token_store.http_token_hash, '')
+	if bootstrap_refuses_insecure_bind(opts.host, has_auth) {
+		eprintln('[engine-synthesis] security error: refusing non-loopback bind (${opts.host}) without auth (configure --api-key/ESV_API_KEY, ESV_HTTP_TOKEN_FILE, or ESV_SCOPED_API_KEYS, or bind to 127.0.0.1/::1/localhost)')
 		exit(2)
 	}
 	bind_addr := '${opts.host}:${snap.port}'
@@ -622,7 +822,6 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		locale:       snap.ui_locale
 		served_model: snap.served_name
 	})
-	_ = ui_manifest
 	if req_logger.enabled() {
 		req_logger.log_entry(substrate.RequestLogEntry{
 			request_id: 'boot'
@@ -642,17 +841,42 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	}
 	prefix_tiers_summary := 'ram=${snap.sysmem_kv_mb}MiB, rec=${snap.sysmem_recurrent_mb}MiB, ${disk_tier_summary}'
 	println('[engine-synthesis] Ready')
-	println('  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${opts.api_key.len > 0}, metrics_auth=${token_store.metrics_token_hash.len > 0}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, log=${sopt.log_format}/${sopt.log_level})')
+	println('  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${has_auth}, metrics_auth=${token_store.metrics_token_hash.len > 0}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, ui_manifest=${ui_manifest.len}B, log=${sopt.log_format}/${sopt.log_level})')
 	println('  Model    : ${model_summary}')
 	println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})')
 	println('  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}')
 	println('  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
+	mut hub := substrate.new_telemetry_hub(64, [
+		substrate.AlertRule{
+			name:      'vram_high'
+			metric:    'vram_pct'
+			threshold: 95.0
+			severity:  'warning'
+		},
+		substrate.AlertRule{
+			name:      'gpu_temp_high'
+			metric:    'gpu_temp_c'
+			threshold: 88.0
+			severity:  'warning'
+		},
+	])
+	mut nvml_probe := substrate.NvmlProbe{}
+	nvml_ready := nvml_probe.init(0)
+	defer {
+		nvml_probe.close()
+	}
+	boot_sw := time.new_stopwatch()
+	mut deny_limiter := substrate.new_login_rate_limiter(120, 60)
+	handler.sched.stage_prof.nvtx.push_range('serve_loop')
 	for !shutdown_requested() {
 		if !check_serve_watchdogs(mut gpu_health, mut lifeline, snap.lifeline_ppid) {
 			break
 		}
 		mut conn := listener.accept() or {
 			if err.code() == net.err_timed_out_code {
+				if gpu_health.check_stall() {
+					eprintln('[engine-synthesis] warning: GPU health probe detected request stall')
+				}
 				continue
 			}
 			if shutdown_requested() {
@@ -663,10 +887,16 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 		peer_ip := conn.peer_ip() or { '' }
 		if cidr_rules.len > 0 && !substrate.cidr_allows_ip(cidr_rules, peer_ip) {
+			if !deny_limiter.allow_attempt(peer_ip, time.now().unix()) {
+				eprintln('[engine-synthesis] warning: repeated CIDR-denied attempts from ${peer_ip}')
+			}
 			deny_body := '{"error":"client IP not allowed"}'
-			_ = conn.write_string('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${deny_body.len}\r\nConnection: close\r\n\r\n${deny_body}') or {
+			deny_written := conn.write_string('HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${deny_body.len}\r\nConnection: close\r\n\r\n${deny_body}') or {
 				eprintln('[engine-synthesis] warning: 403 write failed: ${err}')
 				0
+			}
+			if deny_written <= 0 {
+				eprintln('[engine-synthesis] warning: 403 response wrote ${deny_written} bytes')
 			}
 			conn.close() or {
 				eprintln('[engine-synthesis] warning: denied conn close failed: ${err}')
@@ -680,9 +910,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 		if !ext_chain.run_start(mut rctx) {
 			rej_body := '{"error":${json2.encode(rctx.reject_reason)}}'
-			_ = conn.write_string('HTTP/1.1 ${rctx.reject_status} Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${rej_body.len}\r\nConnection: close\r\n\r\n${rej_body}') or {
+			rej_written := conn.write_string('HTTP/1.1 ${rctx.reject_status} Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${rej_body.len}\r\nConnection: close\r\n\r\n${rej_body}') or {
 				eprintln('[engine-synthesis] warning: reject write failed: ${err}')
 				0
+			}
+			if rej_written <= 0 {
+				eprintln('[engine-synthesis] warning: reject response wrote ${rej_written} bytes')
 			}
 			conn.close() or {
 				eprintln('[engine-synthesis] warning: rejected conn close failed: ${err}')
@@ -700,9 +933,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}
 		if !admitted {
 			busy_body := '{"error":"server connection limit reached"}'
-			_ = conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${busy_body.len}\r\nConnection: close\r\n\r\n${busy_body}') or {
+			busy_written := conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${busy_body.len}\r\nConnection: close\r\n\r\n${busy_body}') or {
 				eprintln('[engine-synthesis] warning: 503 write failed: ${err}')
 				0
+			}
+			if busy_written <= 0 {
+				eprintln('[engine-synthesis] warning: 503 response wrote ${busy_written} bytes')
 			}
 			conn.close() or {
 				eprintln('[engine-synthesis] warning: busy conn close failed: ${err}')
@@ -714,6 +950,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		conn_wg.add(1)
 		spawn serve_tcp_conn_bounded_wg(mut handler_ptr, mut conn, conn_sem, mut conn_wg)
 	}
+	handler.sched.stage_prof.nvtx.pop_range()
 	println('[engine-synthesis] shutdown signal received; draining and closing resources')
 	listener.close() or {
 		eprintln('[engine-synthesis] warning: listener close failed: ${err}')
@@ -730,16 +967,35 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	}
 	handler.close_resources()
 	println('[engine-synthesis] shutdown: resources closed')
-	_ = handler.sched.persist_long_lived_on_shutdown(2)
-	_ = handler.sched.flush_pending_disk_persistence(0)
+	persisted_ll := handler.sched.persist_long_lived_on_shutdown(2)
+	if persisted_ll > 0 {
+		println('[engine-synthesis] persisted ${persisted_ll} long-lived KV entries on shutdown')
+	}
+	flushed_pending := handler.sched.flush_pending_disk_persistence(0)
+	if flushed_pending > 0 {
+		println('[engine-synthesis] flushed ${flushed_pending} pending disk persistence entries on shutdown')
+	}
 	flushed_ram := handler.pt.flush_ram_to_disk()
 	if flushed_ram > 0 {
 		println('[engine-synthesis] flushed ${flushed_ram} RAM KV pages to disk tier')
 	}
-	_ = handler.disk.flush_on_unload()
+	flushed_unload := handler.disk.flush_on_unload()
+	if flushed_unload > 0 {
+		println('[engine-synthesis] flushed ${flushed_unload} disk tier entries on unload')
+	}
+	recent_faults := handler.sched.recovery.recent_faults(5)
+	if recent_faults.len > 0 {
+		eprintln('[engine-synthesis] shutdown: ${recent_faults.len} recent recovery fault(s):')
+		for rf in recent_faults {
+			eprintln('  - job=${rf.job_id} stage=${rf.stage} action=${rf.action}: ${rf.message}')
+		}
+	}
+	println('[engine-synthesis] shutdown: stage_profiler=${handler.sched.stage_prof.summary_json()}')
+	handler.sched.stage_prof.reset()
 	handler.disk.release_process_lock()
 	handler.disk.close_all()
 	handler.store.close()
+	uptime_s := u64(boot_sw.elapsed().seconds())
 	if req_logger.enabled() {
 		req_logger.log_entry(substrate.RequestLogEntry{
 			request_id: 'shutdown'
@@ -750,14 +1006,70 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			eprintln('[engine-synthesis] warning: shutdown request log failed: ${err}')
 		}
 	}
-	if snap.usage_json_path.len > 0 {
-		handler.metrics.mu.@lock()
-		usage_out := substrate.UsageLedger{
-			prompt_tokens:     handler.metrics.prompt_tokens_total
-			completion_tokens: handler.metrics.completion_tokens_total
-			requests:          handler.metrics.requests_total
+	handler.metrics.mu.@lock()
+	run_prompt_tokens := handler.metrics.prompt_tokens_total
+	run_completion_tokens := handler.metrics.completion_tokens_total
+	run_requests := handler.metrics.requests_total
+	handler.metrics.mu.unlock()
+	gpu_snap := gpu_health.snapshot()
+	nvml_sample := if nvml_ready { nvml_probe.sample() } else { substrate.NvmlSample{} }
+	vram_pct := if gpu_snap.last_total_bytes > 0 {
+		f64(gpu_snap.last_total_bytes - gpu_snap.last_free_bytes) * 100.0 / f64(gpu_snap.last_total_bytes)
+	} else {
+		0.0
+	}
+	avg_tps := if uptime_s > 0 {
+		f64(run_completion_tokens) / f64(uptime_s)
+	} else {
+		0.0
+	}
+	fired_alerts := hub.ingest(substrate.NodeTelemetrySample{
+		node_id:     snap.served_name
+		ts_unix:     time.now().unix()
+		tps:         avg_tps
+		vram_pct:    vram_pct
+		gpu_temp_c:  nvml_sample.temp_c
+		power_watts: nvml_sample.power_w
+		active_reqs: gpu_snap.active_requests
+	})
+	for al in fired_alerts {
+		eprintln('[engine-synthesis] alert=${al.rule_name} node=${al.node_id} metric=${al.metric} value=${al.value:.2f} threshold=${al.threshold:.2f}')
+	}
+	replayed := hub.replay_node(snap.served_name, 0)
+	if replayed.len > 0 {
+		println('[engine-synthesis] shutdown: telemetry_hub samples=${replayed.len} alerts=${fired_alerts.len}')
+	}
+	if snap.otlp_endpoint.len > 0 {
+		exported_otlp := handler.export_otlp_recent_requests(snap.otlp_endpoint) or {
+			eprintln('[engine-synthesis] warning: OTLP export failed: ${err}')
+			0
 		}
-		handler.metrics.mu.unlock()
+		if exported_otlp > 0 {
+			println('[engine-synthesis] shutdown: exported ${exported_otlp} OTLP span(s) to ${snap.otlp_endpoint}')
+		}
+	}
+	if nvml_sample.available && nvml_sample.power_w > 0.0 && avg_tps > 0.0 {
+		eff := substrate.compute_power_efficiency(substrate.PowerSample{
+			nvml_gpu_watts: nvml_sample.power_w
+		}, avg_tps)
+		println('[engine-synthesis] shutdown: power_eff watts=${eff.total_watts:.1f} j_per_tok=${eff.joules_per_tok:.4f} tok_per_w=${eff.tok_per_watt:.2f}')
+	}
+	if snap.usage_json_path.len > 0 {
+		prev_usage := if os.is_file(snap.usage_json_path) {
+			substrate.load_usage_json(snap.usage_json_path) or {
+				eprintln('[engine-synthesis] warning: usage ledger load failed: ${err}')
+				substrate.UsageLedger{}
+			}
+		} else {
+			substrate.UsageLedger{}
+		}
+		usage_out := substrate.UsageLedger{
+			prompt_tokens:     prev_usage.prompt_tokens + run_prompt_tokens
+			completion_tokens: prev_usage.completion_tokens + run_completion_tokens
+			cached_tokens:     prev_usage.cached_tokens
+			requests:          prev_usage.requests + run_requests
+			uptime_s:          prev_usage.uptime_s + uptime_s
+		}
 		substrate.persist_usage_json(snap.usage_json_path, usage_out) or {
 			eprintln('[engine-synthesis] warning: usage ledger persist failed: ${err}')
 		}
@@ -768,7 +1080,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			commit:  'runtime'
 			regime:  snap.prefill_profile
 			metric:  'uptime_s'
-			value:   0.0
+			value:   f64(uptime_s)
 			passed:  true
 			ts_unix: time.now().unix()
 		}) or {

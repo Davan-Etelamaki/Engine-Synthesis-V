@@ -1,0 +1,674 @@
+module server
+
+import config
+import cuda
+import model
+import multimodal
+import sync
+
+struct DraftWindowSnapshot {
+	snap        DraftWindowRingSlot
+	prefix_hash u64
+	prefix_len  int
+	page_size   int
+	page_hashes map[int]u64
+}
+
+fn draft_page_size_normalized(page_size int) int {
+	return if page_size > 0 { page_size } else { 1 }
+}
+
+fn draft_prefix_hash(tokens []u32) u64 {
+	mut h := u64(0xCBF29CE484222325)
+	for t in tokens {
+		h ^= u64(t)
+		h *= u64(0x100000001B3)
+	}
+	h ^= u64(tokens.len)
+	h *= u64(0x100000001B3)
+	return h
+}
+
+// draft_prefix_page_hashes maps every page-rounded prefix length k (a positive multiple of
+// page_size <= tokens.len) to draft_prefix_hash(tokens[..k]), so a snapshot captured for a
+// prompt can be validated against any page-rounded cached prefix it actually shares.
+fn draft_prefix_page_hashes(tokens []u32, page_size int) map[int]u64 {
+	mut out := map[int]u64{}
+	if tokens.len == 0 || page_size <= 0 {
+		return out
+	}
+	mut h := u64(0xCBF29CE484222325)
+	for i, t in tokens {
+		h ^= u64(t)
+		h *= u64(0x100000001B3)
+		k := i + 1
+		if k % page_size == 0 {
+			mut ph := h ^ u64(k)
+			ph *= u64(0x100000001B3)
+			out[k] = ph
+		}
+	}
+	return out
+}
+
+// DraftWindowRuntime owns the live co-resident GDN draft-window rings for the served
+// model: slots equal the scheduler GDN slot capacity, hidden_dim comes from the loaded
+// checkpoint config, and the co-located KV layout is derived from the model geometry.
+// Snapshots are keyed by slot and carry the prefix identity (hash + token count) that
+// produced the ring so a restore cannot apply a different request's draft context.
+pub struct DraftWindowRuntime {
+pub mut:
+	mu        &sync.Mutex
+	pool      GdnDraftWindowPool
+	layout    CoLocatedKvLayout
+	enabled   bool
+	snapshots map[int]DraftWindowSnapshot
+	windows   map[int][]f32
+	taps      u64
+	tap_depth    int
+	tap_next     int
+	tap_host     []voidptr
+	tap_dev      []voidptr
+	tap_ready_ev []cuda.Event
+	tap_done_ev  []cuda.Event
+	tap_pending  []bool
+	tap_slot     []int
+	tap_pos      []i64
+	tap_seq      []u64
+	tap_seq_next u64
+	tap_unresolved []bool
+	tap_dropped  u64
+	capture_failures u64
+	restore_failures u64
+}
+
+fn free_draft_tap_staging(host []voidptr, dev []voidptr, ready_ev []cuda.Event, done_ev []cuda.Event) {
+	for h in host {
+		if h != unsafe { nil } {
+			cuda.free_host_pinned(h)
+		}
+	}
+	for dv in dev {
+		if dv != unsafe { nil } {
+			cuda.free_device(dv)
+		}
+	}
+	for ev in ready_ev {
+		if ev != unsafe { nil } {
+			cuda.event_destroy(ev)
+		}
+	}
+	for ev in done_ev {
+		if ev != unsafe { nil } {
+			cuda.event_destroy(ev)
+		}
+	}
+}
+
+pub fn (mut d DraftWindowRuntime) close() {
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	d.enabled = false
+	if cuda.is_cuda_enabled() {
+		for i in 0 .. d.tap_pending.len {
+			if d.tap_pending[i] {
+				if i < d.tap_done_ev.len && d.tap_done_ev[i] != unsafe { nil } {
+					rc := cuda.event_synchronize(d.tap_done_ev[i])
+					if rc != 0 {
+						eprintln('[engine-synthesis] warning: draft window close event_synchronize failed idx=${i} rc=${rc}')
+					}
+				}
+				d.tap_pending[i] = false
+				if i < d.tap_slot.len {
+					d.tap_slot[i] = -1
+				}
+				if i < d.tap_pos.len {
+					d.tap_pos[i] = i64(-1)
+				}
+				if i < d.tap_seq.len {
+					d.tap_seq[i] = u64(0)
+				}
+			}
+		}
+		free_draft_tap_staging(d.tap_host, d.tap_dev, d.tap_ready_ev, d.tap_done_ev)
+	}
+	d.tap_depth = 0
+	d.tap_next = 0
+	d.tap_host = []voidptr{}
+	d.tap_dev = []voidptr{}
+	d.tap_ready_ev = []cuda.Event{}
+	d.tap_done_ev = []cuda.Event{}
+	d.tap_pending = []bool{}
+	d.tap_slot = []int{}
+	d.tap_pos = []i64{}
+	d.tap_seq = []u64{}
+	d.tap_unresolved = []bool{}
+}
+
+pub fn new_draft_window_runtime(mdl &model.Qwen4ExpModel, cfg config.RuntimeConfig, slot_cap int) !&DraftWindowRuntime {
+	mcfg := mdl.manifest.cfg
+	hidden_dim := mcfg.hidden_size
+	if hidden_dim <= 0 {
+		return error('draft window runtime requires positive hidden_size')
+	}
+	kv_heads := if mcfg.num_key_value_heads > 0 { mcfg.num_key_value_heads } else { mcfg.num_attention_heads }
+	head_dim := mcfg.head_dim
+	if kv_heads <= 0 || head_dim <= 0 {
+		return error('draft window runtime requires positive KV head geometry')
+	}
+	full_layers := if mdl.kv_bufs.kv_num_layers > 0 {
+		mdl.kv_bufs.kv_num_layers
+	} else {
+		mcfg.num_hidden_layers
+	}
+	draft_window := if cfg.mtp_draft_tokens > cfg.draft_tokens {
+		cfg.mtp_draft_tokens
+	} else {
+		cfg.draft_tokens
+	}
+	if draft_window <= 0 {
+		return error('draft window runtime requires positive draft_tokens/mtp_draft_tokens')
+	}
+	block_size := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+	chunk_size := if cfg.chunk_size > 0 { cfg.chunk_size } else { 4096 }
+	slots := if slot_cap > 0 { slot_cap } else { 1 }
+	pool := new_gdn_draft_window_pool(slots, draft_window, block_size, chunk_size, hidden_dim)!
+	layout := attach_draft_kv_layers(TargetKvGroupSpec{
+		full_layers:  full_layers
+		swa_layers:   0
+		swa_window:   0
+		num_kv_heads: kv_heads
+		head_dim:     head_dim
+	}, DraftKvAppendSpec{
+		draft_full_layers: if cfg.draft_mode.len > 0 && cfg.draft_mode != 'off' { 1 } else { 0 }
+		draft_swa_layers:  0
+		draft_window:      draft_window
+		num_kv_heads:      kv_heads
+		head_dim:          head_dim
+	})!
+	mut rt := &DraftWindowRuntime{
+		mu:        sync.new_mutex()
+		pool:      pool
+		layout:    layout
+		enabled:   true
+		snapshots: map[int]DraftWindowSnapshot{}
+		windows:   map[int][]f32{}
+	}
+	if cuda.is_cuda_enabled() {
+		depth := 16
+		bytes := u64(hidden_dim) * 2
+		mut host := []voidptr{cap: depth}
+		mut dev := []voidptr{cap: depth}
+		mut ready_ev := []cuda.Event{cap: depth}
+		mut done_ev := []cuda.Event{cap: depth}
+		for _ in 0 .. depth {
+			h := cuda.malloc_host_pinned(bytes) or {
+				free_draft_tap_staging(host, dev, ready_ev, done_ev)
+				return error('draft window pinned staging alloc failed: ${err.msg()}')
+			}
+			dv := cuda.malloc_device(bytes) or {
+				cuda.free_host_pinned(h)
+				free_draft_tap_staging(host, dev, ready_ev, done_ev)
+				return error('draft window device staging alloc failed: ${err.msg()}')
+			}
+			er := cuda.event_create()
+			ed := cuda.event_create()
+			if er == unsafe { nil } || ed == unsafe { nil } {
+				cuda.free_host_pinned(h)
+				cuda.free_device(dv)
+				if er != unsafe { nil } {
+					cuda.event_destroy(er)
+				}
+				if ed != unsafe { nil } {
+					cuda.event_destroy(ed)
+				}
+				free_draft_tap_staging(host, dev, ready_ev, done_ev)
+				return error('draft window tap event create failed')
+			}
+			host << h
+			dev << dv
+			ready_ev << er
+			done_ev << ed
+		}
+		rt.tap_depth = depth
+		rt.tap_host = host
+		rt.tap_dev = dev
+		rt.tap_ready_ev = ready_ev
+		rt.tap_done_ev = done_ev
+		rt.tap_pending = []bool{len: depth, init: false}
+		rt.tap_slot = []int{len: depth, init: -1}
+		rt.tap_pos = []i64{len: depth, init: i64(-1)}
+		rt.tap_seq = []u64{len: depth, init: u64(0)}
+		rt.tap_unresolved = []bool{len: depth, init: false}
+	}
+	return rt
+}
+
+fn (mut d DraftWindowRuntime) mark_tap_unresolved(idx int) {
+	if idx >= 0 && idx < d.tap_unresolved.len {
+		d.tap_unresolved[idx] = true
+	}
+}
+
+// commit_host_staging_tap converts the already-completed pinned FP16 row in staging entry
+// idx and writes it into the draft ring at its logical position.
+fn (mut d DraftWindowRuntime) commit_host_staging_tap(idx int, slot int, pos i64) ! {
+	dim := d.pool.hidden_dim
+	if dim <= 0 {
+		return error('tap staging hidden_dim invalid')
+	}
+	mut bits := []u16{len: dim}
+	unsafe {
+		vmemcpy(bits.data, d.tap_host[idx], dim * 2)
+	}
+	mut row := []f32{len: dim}
+	for i in 0 .. dim {
+		row[i] = multimodal.f16_bits_to_f32(bits[i])
+	}
+	d.pool.write_tap(slot, pos, row)!
+	d.taps++
+}
+
+// handle_failed_done_event resolves the rare path where the D2H DMA was queued but its
+// completion event could not be recorded. The caller has synchronized the DMA stream and
+// passes the result as rc_sync. On a successful sync the staged row is committed directly
+// so it is neither lost nor left pending; on a failed sync the slot is counted dropped and
+// quarantined (tap_unresolved) so an unproven in-flight DMA is never overwritten.
+fn (mut d DraftWindowRuntime) handle_failed_done_event(idx int, slot int, pos i64, rc_done int, rc_sync int) {
+	if rc_sync != 0 {
+		d.tap_dropped++
+		d.mark_tap_unresolved(idx)
+		eprintln('[engine-synthesis] warning: draft window tap completion event failed slot=${slot} rc_done=${rc_done} and DMA sync failed rc=${rc_sync}; staging idx=${idx} quarantined')
+		return
+	}
+	if idx < d.tap_unresolved.len {
+		d.tap_unresolved[idx] = false
+	}
+	d.commit_host_staging_tap(idx, slot, pos) or {
+		d.tap_dropped++
+		eprintln('[engine-synthesis] warning: draft window tap completion event failed slot=${slot} rc_done=${rc_done}; synchronized tap rejected: ${err.msg()}')
+	}
+}
+
+// claim_staging_index returns the next reusable staging ring index, draining a pending
+// entry first. Indices whose DMA completion could not be proven (tap_unresolved) are
+// skipped so an in-flight staging buffer is never overwritten; -1 means no safe index exists.
+fn (mut d DraftWindowRuntime) claim_staging_index() int {
+	if d.tap_depth <= 0 {
+		return -1
+	}
+	for _ in 0 .. d.tap_depth {
+		cand := d.tap_next % d.tap_depth
+		d.tap_next = (cand + 1) % d.tap_depth
+		if cand < d.tap_unresolved.len && d.tap_unresolved[cand] {
+			continue
+		}
+		if d.tap_pending[cand] {
+			d.drain_tap_slot(cand) or {
+				eprintln('[engine-synthesis] warning: draft window tap staging drain failed idx=${cand}: ${err.msg()}')
+			}
+			if cand < d.tap_unresolved.len && d.tap_unresolved[cand] {
+				continue
+			}
+			if d.tap_pending[cand] {
+				continue
+			}
+		}
+		return cand
+	}
+	return -1
+}
+
+// drain_tap_slot completes one deferred tap: waits only on that staging entry's DMA
+// completion event (never the compute stream), converts the pinned FP16 row and writes
+// it into the draft ring at its recorded logical position. The pending entry is consumed
+// before any fallible step, so a failed event wait or ring write drops only that one tap
+// and never wedges the shared staging ring or blocks other slots.
+fn (mut d DraftWindowRuntime) drain_tap_slot(idx int) ! {
+	if idx < 0 || idx >= d.tap_pending.len || !d.tap_pending[idx] {
+		return
+	}
+	slot := d.tap_slot[idx]
+	pos := d.tap_pos[idx]
+	d.tap_pending[idx] = false
+	d.tap_slot[idx] = -1
+	d.tap_pos[idx] = -1
+	if idx < d.tap_seq.len {
+		d.tap_seq[idx] = 0
+	}
+	rc := cuda.event_synchronize(d.tap_done_ev[idx])
+	if rc != 0 {
+		d.tap_dropped++
+		d.mark_tap_unresolved(idx)
+		return error('tap staging event_synchronize failed rc=${rc}')
+	}
+	if idx < d.tap_unresolved.len {
+		d.tap_unresolved[idx] = false
+	}
+	d.commit_host_staging_tap(idx, slot, pos) or {
+		d.tap_dropped++
+		return error(err.msg())
+	}
+}
+
+// drain_pending_taps_for_slot drains every pending tap for one slot in chronological
+// (tap sequence) order so ring rows overwritten within the staging window are written in
+// the correct order. A failing tap is still cleared and isolated; all remaining pending
+// taps are attempted before the first failure is reported.
+fn (mut d DraftWindowRuntime) drain_pending_taps_for_slot(slot int) ! {
+	mut indices := []int{}
+	for i in 0 .. d.tap_pending.len {
+		if d.tap_pending[i] && d.tap_slot[i] == slot {
+			indices << i
+		}
+	}
+	for a in 1 .. indices.len {
+		key := indices[a]
+		key_seq := if key < d.tap_seq.len { d.tap_seq[key] } else { u64(0) }
+		mut b := a - 1
+		for b >= 0 {
+			b_seq := if indices[b] < d.tap_seq.len { d.tap_seq[indices[b]] } else { u64(0) }
+			if b_seq <= key_seq {
+				break
+			}
+			indices[b + 1] = indices[b]
+			b--
+		}
+		indices[b + 1] = key
+	}
+	mut failed := false
+	mut first_err := ''
+	for i in indices {
+		d.drain_tap_slot(i) or {
+			if !failed {
+				first_err = err.msg()
+				failed = true
+			}
+		}
+	}
+	if failed {
+		return error(first_err)
+	}
+}
+
+// record_hidden_tap queues a non-blocking tap copy: the hidden row is copied on the
+// compute stream into a dedicated device staging slot, then a DMA stream copies that
+// snapshot to pinned host memory after waiting on a compute-stream event. Completion is
+// drained only when a staging slot is recycled or when capture_for_slot snapshots.
+// When the model has no live CUDA compute stream (CPU-only model/test mirror), the row is
+// read synchronously from the FP16 hidden mirror instead so the exact same position-stamp
+// recording contract applies without GPU staging.
+pub fn (mut d DraftWindowRuntime) record_hidden_tap(mdl &model.Qwen4ExpModel, slot int, pos i64, row_idx int) {
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	if !d.enabled || slot < 0 || slot >= d.pool.slots.len || pos < 0 || row_idx < 0 {
+		return
+	}
+	if mdl.act.hidden == unsafe { nil } {
+		return
+	}
+	dim := d.pool.hidden_dim
+	if dim <= 0 {
+		return
+	}
+	if !cuda.is_cuda_enabled() || mdl.streams.compute == unsafe { nil } {
+		mut bits := []u16{len: dim}
+		unsafe {
+			src := voidptr(u64(mdl.act.hidden) + u64(row_idx) * u64(dim) * 2)
+			vmemcpy(bits.data, src, dim * 2)
+		}
+		mut row := []f32{len: dim}
+		for i in 0 .. dim {
+			row[i] = multimodal.f16_bits_to_f32(bits[i])
+		}
+		d.pool.write_tap(slot, pos, row) or {
+			eprintln('[engine-synthesis] warning: draft window host tap rejected slot=${slot} pos=${pos}: ${err.msg()}')
+			d.tap_dropped++
+			return
+		}
+		d.taps++
+		return
+	}
+	if d.tap_depth <= 0 || d.tap_host.len != d.tap_depth {
+		return
+	}
+	if mdl.streams.dma == unsafe { nil } {
+		eprintln('[engine-synthesis] warning: draft window tap skipped slot=${slot}: dma stream is nil')
+		d.tap_dropped++
+		return
+	}
+	idx := d.claim_staging_index()
+	if idx < 0 || idx >= d.tap_depth {
+		eprintln('[engine-synthesis] warning: draft window tap staging unavailable slot=${slot}: all staging entries unresolved')
+		d.tap_dropped++
+		return
+	}
+	bytes := u64(dim) * 2
+	src := voidptr(u64(mdl.act.hidden) + u64(row_idx) * bytes)
+	rc_copy := cuda.memcpy_async(d.tap_dev[idx], src, bytes, cuda.cuda_memcpy_device_to_device, mdl.streams.compute)
+	if rc_copy != 0 {
+		eprintln('[engine-synthesis] warning: draft window tap D2D stage failed slot=${slot}: rc=${rc_copy}')
+		d.tap_dropped++
+		return
+	}
+	rc_ready := cuda.event_record(d.tap_ready_ev[idx], mdl.streams.compute)
+	if rc_ready != 0 {
+		eprintln('[engine-synthesis] warning: draft window tap ready event failed slot=${slot}: rc=${rc_ready}')
+		d.tap_dropped++
+		return
+	}
+	rc_wait := cuda.stream_wait_event(mdl.streams.dma, d.tap_ready_ev[idx])
+	if rc_wait != 0 {
+		eprintln('[engine-synthesis] warning: draft window tap dma wait failed slot=${slot}: rc=${rc_wait}')
+		d.tap_dropped++
+		return
+	}
+	rc_d2h := cuda.memcpy_async(d.tap_host[idx], d.tap_dev[idx], bytes, cuda.cuda_memcpy_device_to_host, mdl.streams.dma)
+	if rc_d2h != 0 {
+		eprintln('[engine-synthesis] warning: draft window tap D2H failed slot=${slot}: rc=${rc_d2h}')
+		d.tap_dropped++
+		return
+	}
+	rc_done := cuda.event_record(d.tap_done_ev[idx], mdl.streams.dma)
+	if rc_done != 0 {
+		// The D2H DMA is already queued on the DMA stream even though its completion
+		// event could not be recorded. Synchronize that stream right now so the staging
+		// buffers are safe to reuse before returning; either commit the completed tap or
+		// quarantine the index when the stream cannot be proven quiescent.
+		rc_sync := cuda.stream_synchronize(mdl.streams.dma)
+		d.handle_failed_done_event(idx, slot, pos, rc_done, rc_sync)
+		return
+	}
+	d.tap_pending[idx] = true
+	d.tap_slot[idx] = slot
+	d.tap_pos[idx] = pos
+	if idx < d.tap_seq.len {
+		d.tap_seq_next++
+		d.tap_seq[idx] = d.tap_seq_next
+	}
+}
+
+// capture_for_slot snapshots the slot's live draft ring for radix-cache persistence after
+// validating the current window can be read back with exact position stamps and binding
+// the page-rounded prefix identities (page_size + per-page prefix hashes) that produced
+// this ring. Callers pass the same page size used by radix-prefix matching so restore can
+// match the actual page-rounded cached prefix rather than the full prompt length.
+pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32, page_size int) bool {
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	ps := draft_page_size_normalized(page_size)
+	if !d.enabled || slot < 0 || slot >= d.pool.slots.len || prefix_tokens.len == 0 {
+		d.capture_failures++
+		return false
+	}
+	d.drain_pending_taps_for_slot(slot) or {
+		d.capture_failures++
+		eprintln('[engine-synthesis] warning: draft window pending tap drain failed slot=${slot}: ${err.msg()}')
+		return false
+	}
+	snap := d.pool.snapshot_slot(slot) or {
+		d.capture_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot failed slot=${slot}: ${err.msg()}')
+		return false
+	}
+	if snap.max_pos < 0 || snap.max_pos < i64(prefix_tokens.len) - 1 {
+		d.capture_failures++
+		return false
+	}
+	w := d.pool.draft_window
+	cnt := if snap.max_pos + 1 < i64(w) { int(snap.max_pos + 1) } else { w }
+	start := snap.max_pos - i64(cnt) + 1
+	rows := d.pool.read_window(slot, start, cnt) or {
+		d.capture_failures++
+		eprintln('[engine-synthesis] warning: draft window read_window failed slot=${slot}: ${err.msg()}')
+		return false
+	}
+	if rows.len != cnt * d.pool.hidden_dim {
+		d.capture_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot row length mismatch slot=${slot}')
+		return false
+	}
+	d.windows[slot] = rows
+	d.snapshots[slot] = DraftWindowSnapshot{
+		snap:        snap
+		prefix_hash: draft_prefix_hash(prefix_tokens)
+		prefix_len:  prefix_tokens.len
+		page_size:   ps
+		page_hashes: draft_prefix_page_hashes(prefix_tokens, ps)
+	}
+	return true
+}
+
+// discard_pending_taps_for_slot retires any in-flight staging entries targeting slot
+// without committing them into the draft ring, preventing stale async DMA taps from
+// overwriting a freshly restored prefix snapshot.
+fn (mut d DraftWindowRuntime) discard_pending_taps_for_slot(slot int) {
+	for i in 0 .. d.tap_pending.len {
+		if !d.tap_pending[i] || i >= d.tap_slot.len || d.tap_slot[i] != slot {
+			continue
+		}
+		d.tap_pending[i] = false
+		d.tap_slot[i] = -1
+		if i < d.tap_pos.len {
+			d.tap_pos[i] = i64(-1)
+		}
+		if i < d.tap_seq.len {
+			d.tap_seq[i] = u64(0)
+		}
+		if cuda.is_cuda_enabled() && i < d.tap_done_ev.len && d.tap_done_ev[i] != unsafe { nil } {
+			rc := cuda.event_synchronize(d.tap_done_ev[i])
+			if rc != 0 {
+				d.tap_dropped++
+				d.mark_tap_unresolved(i)
+				eprintln('[engine-synthesis] warning: draft window discard tap event_synchronize failed slot=${slot} idx=${i} rc=${rc}')
+			} else if i < d.tap_unresolved.len {
+				d.tap_unresolved[i] = false
+			}
+		}
+	}
+}
+
+// restore_for_prefix restores a snapshotted ring on a prefix-cache hit only after the
+// snapshot's page size and page-rounded prefix hash, shape, max_pos and stamped rows are
+// validated against the live cached prefix. A snapshot captured for a longer prompt may
+// be reused for any page-rounded prefix it actually shares (Rule 33: the page-rounded
+// prefix length + hash + page size are the complete key). The live slot is not mutated
+// until every check passes; an empty or unverifiable restore returns false.
+pub fn (mut d DraftWindowRuntime) restore_for_prefix(slot int, cached_prefix int, prefix_tokens []u32, page_size int) bool {
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	ps := draft_page_size_normalized(page_size)
+	if !d.enabled || slot < 0 || slot >= d.pool.slots.len || cached_prefix <= 0
+		|| prefix_tokens.len < cached_prefix {
+		d.restore_failures++
+		return false
+	}
+	if cached_prefix % ps != 0 {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window cached prefix not page aligned slot=${slot} cached=${cached_prefix} page=${ps}')
+		return false
+	}
+	meta := d.snapshots[slot] or {
+		d.restore_failures++
+		return false
+	}
+	if meta.page_size != ps {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot page mismatch slot=${slot} cached=${cached_prefix} snap_page=${meta.page_size} page=${ps}')
+		return false
+	}
+	stored_hash := meta.page_hashes[cached_prefix] or {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot missing page prefix slot=${slot} cached=${cached_prefix} snap_len=${meta.prefix_len}')
+		return false
+	}
+	if stored_hash != draft_prefix_hash(prefix_tokens[..cached_prefix]) {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot prefix mismatch slot=${slot} cached=${cached_prefix} snap_len=${meta.prefix_len}')
+		return false
+	}
+	snap := meta.snap
+	if snap.ring_rows != d.pool.ring_rows || snap.hidden_dim != d.pool.hidden_dim
+		|| snap.written_pos.len != snap.ring_rows || snap.data.len != snap.ring_rows * snap.hidden_dim {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot shape invalid slot=${slot}')
+		return false
+	}
+	ctx := build_fixed_window_context([cached_prefix], d.pool.draft_window) or {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: fixed window context failed: ${err.msg()}')
+		return false
+	}
+	valid_len := ctx.window - ctx.indptr[0]
+	if valid_len <= 0 {
+		d.restore_failures++
+		return false
+	}
+	first_pos := ctx.positions[ctx.indptr[0]]
+	if first_pos < 0 || snap.max_pos < i64(first_pos + valid_len - 1) {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window snapshot max_pos ${snap.max_pos} cannot cover prefix ${cached_prefix} slot=${slot}')
+		return false
+	}
+	mut rows := []f32{len: valid_len * snap.hidden_dim}
+	for i in 0 .. valid_len {
+		logical_pos := i64(first_pos + i)
+		row := int(logical_pos % i64(snap.ring_rows))
+		if row < 0 || row >= snap.ring_rows || snap.written_pos[row] != logical_pos {
+			d.restore_failures++
+			eprintln('[engine-synthesis] warning: draft window snapshot stamp mismatch slot=${slot} row=${row} pos=${logical_pos}')
+			return false
+		}
+		src_base := row * snap.hidden_dim
+		dst_base := i * snap.hidden_dim
+		for j in 0 .. snap.hidden_dim {
+			rows[dst_base + j] = snap.data[src_base + j]
+		}
+	}
+	d.discard_pending_taps_for_slot(slot)
+	d.pool.restore_slot(slot, snap) or {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window restore failed slot=${slot}: ${err.msg()}')
+		return false
+	}
+	verified := d.pool.read_window(slot, i64(first_pos), valid_len) or {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window post-restore read failed slot=${slot}: ${err.msg()}')
+		return false
+	}
+	if verified.len != rows.len {
+		d.restore_failures++
+		eprintln('[engine-synthesis] warning: draft window post-restore row length mismatch slot=${slot}')
+		return false
+	}
+	d.windows[slot] = verified
+	return true
+}

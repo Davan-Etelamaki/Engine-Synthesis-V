@@ -1,5 +1,6 @@
 module kv
 
+import math
 import storage
 
 pub struct GdnCheckpoint {
@@ -9,6 +10,10 @@ pub:
 	ssm_data  []f32
 }
 
+// GdnSlotState is a host-side metadata/shadow tracker for CPU scheduling,
+// staging, checkpointing, and rollback verification. It does NOT hold live
+// GPU recurrent state (which resides in device base_ssm_state/base_conv_state
+// buffers and is snapshotted via on_snapshot_milestone into GdnMilestoneSlab).
 pub struct GdnSlotState {
 pub:
 	slot_id     int
@@ -47,13 +52,28 @@ pub fn (mut m GdnStateManager) enable_loop_pass_pool(max_passes int, gdn_bytes_p
 	m.loop_pass_pool = new_loop_pass_state_pool(slots_n, max_passes, gdn_bytes_per_pass, qsa_pages_per_pass)!
 }
 
+fn gdn_slot_state_checksum(s &GdnSlotState) u64 {
+	mut h := u64(14695981039346656037)
+	h = (h ^ u64(u32(s.base_seq_pos))) * u64(1099511628211)
+	for v in s.conv_state {
+		h = (h ^ u64(math.f32_bits(v))) * u64(1099511628211)
+	}
+	for v in s.ssm_state {
+		h = (h ^ u64(math.f32_bits(v))) * u64(1099511628211)
+	}
+	return h
+}
+
 pub fn new_gdn_slot_state(slot_id int, base_ptr voidptr, stage_ptr voidptr) GdnSlotState {
+	if base_ptr != unsafe { nil } || stage_ptr != unsafe { nil } {
+		panic('GdnSlotState is host-only shadow metadata and cannot manage live GPU pointers (slot_id=${slot_id}); use device base_ssm_state with on_snapshot_milestone')
+	}
 	return GdnSlotState{
 		slot_id:          slot_id
 		allocated:        true
 		staged_mode:      true
-		base_ptr:         base_ptr
-		stage_ptr:        stage_ptr
+		base_ptr:         unsafe { nil }
+		stage_ptr:        unsafe { nil }
 		conv_state:       []f32{len: 16}
 		ssm_state:        []f32{len: 16}
 		stage_conv_state: []f32{len: 16}
@@ -90,7 +110,20 @@ pub fn (mut s GdnSlotState) stage_begin() {
 	}
 }
 
+// Deterministic host-side shadow digest mutation (NOT real GPU/neural GDN recurrence).
+// Used solely so CPU scheduling, partial-accept, checkpoint, and rewind tests can
+// detect state divergence or rollback bugs between staged and sequential execution.
+@[inline]
+fn shadow_advance_token(mut conv []f32, mut ssm []f32, tok u32, n_elems int) {
+	idx := int(tok % u32(n_elems))
+	conv[idx] += f32(0.01)
+	ssm[idx] = ssm[idx] * f32(0.95) + f32(tok % 100) * f32(0.001)
+}
+
 pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
+	if s.base_ptr != unsafe { nil } || s.stage_ptr != unsafe { nil } {
+		panic('GdnSlotState.advance_tokens is host-only shadow metadata and cannot advance live GPU pointers (slot_id=${s.slot_id}); use device GDN kernels on base_ssm_state')
+	}
 	if tokens.len == 0 {
 		return
 	}
@@ -104,9 +137,7 @@ pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
 			s.stage_ssm_state.len
 		}
 		for tok in tokens {
-			idx := int(tok % u32(n_elems))
-			s.stage_conv_state[idx] += f32(0.01)
-			s.stage_ssm_state[idx] = s.stage_ssm_state[idx] * f32(0.95) + f32(tok % 100) * f32(0.001)
+			shadow_advance_token(mut s.stage_conv_state, mut s.stage_ssm_state, tok, n_elems)
 			s.stage_tok_count++
 			s.stage_history << GdnCheckpoint{
 				seq_pos:   s.base_seq_pos + s.stage_tok_count
@@ -133,9 +164,7 @@ pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
 		if s.history.len > 64 {
 			s.history.delete(0)
 		}
-		idx := int(tok % u32(n_elems))
-		s.conv_state[idx] += f32(0.01)
-		s.ssm_state[idx] = s.ssm_state[idx] * f32(0.95) + f32(tok % 100) * f32(0.001)
+		shadow_advance_token(mut s.conv_state, mut s.ssm_state, tok, n_elems)
 		s.base_seq_pos++
 	}
 }
@@ -270,13 +299,17 @@ pub fn new_gdn_state_manager(max_slots int, state_elems int, staged_mode bool) G
 		}
 		free_ids << (n_slots - 1 - i)
 	}
-	return GdnStateManager{
+	mut mgr := GdnStateManager{
 		max_slots:   n_slots
 		state_elems: elems
 		staged_mode: staged_mode
 		slots:       slots
 		free_ids:    free_ids
 	}
+	mgr.enable_loop_pass_pool(1, u64(elems) * 4, 4) or {
+		panic('gdn loop pass pool init failed: ${err}')
+	}
+	return mgr
 }
 
 pub fn (mut m GdnStateManager) alloc_slot() !int {
@@ -299,6 +332,12 @@ pub fn (mut m GdnStateManager) alloc_slot() !int {
 	for i := 0; i < m.slots[sid].ssm_state.len; i++ {
 		m.slots[sid].ssm_state[i] = 0
 		m.slots[sid].stage_ssm_state[i] = 0
+	}
+	if m.loop_pass_pool.max_slots > sid {
+		cleared := m.loop_pass_pool.rollback_slot(sid, 0)!
+		if cleared < 1 || m.loop_pass_pool.pass_qsa_page_base(sid, 0) < 0 {
+			return error('GDN loop pass pool reset failed for slot ${sid}')
+		}
 	}
 	return sid
 }
@@ -380,6 +419,12 @@ pub fn (mut m GdnStateManager) free_slot(slot_id int) ! {
 	if !m.slots[slot_id].allocated {
 		return
 	}
+	if m.loop_pass_pool.max_slots > slot_id {
+		cleared := m.loop_pass_pool.rollback_slot(slot_id, 0)!
+		if cleared < 1 {
+			return error('GDN free_slot cleared 0 loop passes for slot ${slot_id}')
+		}
+	}
 	m.slots[slot_id].allocated = false
 	m.slots[slot_id].staged_active = false
 	m.slots[slot_id].stage_tok_count = 0
@@ -398,6 +443,14 @@ pub fn (mut m GdnStateManager) stage_commit(slot_id int, n_accepted int) ! {
 		return error('GDN slot ${slot_id} not allocated')
 	}
 	m.slots[slot_id].stage_commit(n_accepted)
+	if m.loop_pass_pool.max_slots > slot_id {
+		checksum := gdn_slot_state_checksum(m.slots[slot_id])
+		pass := m.loop_pass_pool.touch_pass(slot_id, 0, n_accepted, checksum)!
+		back := m.loop_pass_pool.get_pass(slot_id, 0)!
+		if pass.checksum != checksum || back.qsa_tokens < 0 {
+			return error('GDN stage_commit loop pass state mismatch for slot ${slot_id}')
+		}
+	}
 }
 
 pub fn (mut m GdnStateManager) stage_discard(slot_id int) ! {
@@ -411,7 +464,24 @@ pub fn (mut m GdnStateManager) rewind(slot_id int, num_tokens int) !int {
 	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
 		return error('GDN slot ${slot_id} not allocated')
 	}
-	return m.slots[slot_id].rewind(num_tokens)
+	prev_pass := if m.loop_pass_pool.max_slots > slot_id {
+		m.loop_pass_pool.get_pass(slot_id, 0)!
+	} else {
+		LoopPassStateSlot{}
+	}
+	kept := m.slots[slot_id].rewind(num_tokens)!
+	if m.loop_pass_pool.max_slots > slot_id {
+		checksum := gdn_slot_state_checksum(m.slots[slot_id])
+		removed := if prev_pass.qsa_tokens > kept { prev_pass.qsa_tokens - kept } else { 0 }
+		pass := m.loop_pass_pool.touch_pass(slot_id, 0, -removed, checksum)!
+		if pass.checksum != checksum {
+			return error('GDN rewind loop pass checksum mismatch for slot ${slot_id}')
+		}
+		if num_tokens > 0 && kept == 0 && m.loop_pass_pool.pass_qsa_page_base(slot_id, 0) < 0 {
+			return error('GDN rewind invalid loop pass QSA page base for slot ${slot_id}')
+		}
+	}
+	return kept
 }
 
 pub fn (mut m GdnStateManager) stash_checkpoint(slot_id int, ckpt_id int) ! {

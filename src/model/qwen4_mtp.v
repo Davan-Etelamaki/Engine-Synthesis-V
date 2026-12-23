@@ -428,28 +428,21 @@ fn (mut m Qwen4ExpModel) ensure_draft_lm32k(hidden_dim int, vocab_size int) bool
 		println('[draft_lm32k] active=false reason=${reason} free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
-	w_ptr := cuda.malloc_device(w_bytes) or {
-		println('[draft_lm32k] active=false reason=malloc_w free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
+	// Draft LM-head weights are persistent model weights: allocate them from the
+	// model's ChunkedWeightArena so ownership/teardown is centralized (freed by
+	// weight_arena.free_all() in close()) and runtime utilization is observable.
+	_, _, draft_arena_base := m.weight_arena.alloc(need) or {
+		println('[draft_lm32k] active=false reason=arena_alloc free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
-	sc_ptr := cuda.malloc_device(sc_bytes) or {
-		cuda.free_device(w_ptr)
-		println('[draft_lm32k] active=false reason=malloc_sc free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
-		return false
-	}
-	id_ptr := cuda.malloc_device(id_bytes) or {
-		cuda.free_device(sc_ptr)
-		cuda.free_device(w_ptr)
-		println('[draft_lm32k] active=false reason=malloc_id free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
-		return false
-	}
+	w_ptr := draft_arena_base
+	sc_ptr := unsafe { voidptr(u64(draft_arena_base) + w_bytes) }
+	id_ptr := unsafe { voidptr(u64(draft_arena_base) + w_bytes + sc_bytes) }
 	rc := cuda.build_draft_lm_head_32k_exl3(m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh,
 		unsafe { &i8(w_ptr) }, sc_ptr, unsafe { &i32(id_ptr) }, i32(hidden_dim), i32(vocab_size),
 		i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), i32(draft_n), m.streams.compute)
 	if rc != 0 {
-		cuda.free_device(id_ptr)
-		cuda.free_device(sc_ptr)
-		cuda.free_device(w_ptr)
+		// Arena-owned buffers are reclaimed by weight_arena.free_all() at close().
 		println('[draft_lm32k] active=false reason=build_rc_${rc} free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
@@ -893,7 +886,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					return error('mtp attn gr_mix_f32 failed: rc=${rc_gm}')
 				}
 			}
-			m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, slot, bsz, bsz, 1, cur_kv_len + s, base_pos + s, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed)!
+			m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, slot, bsz, bsz, 1, cur_kv_len + s, base_pos + s, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, []i32{}, []i32{})!
 			mtp_fuse_mlp := use_mtp_int8 && bsz <= 15 && lw.mlp_hc_norm_w != unsafe { nil }
 				&& lw.mlp_hc_down_i8 != unsafe { nil } && lw.mlp_hc_up_i8 != unsafe { nil } && lw.mlp_hc_inject_i8 != unsafe { nil }
 			if lw.attn_hc_norm_w != unsafe { nil } {

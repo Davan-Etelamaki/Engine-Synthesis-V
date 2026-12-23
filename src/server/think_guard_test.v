@@ -280,6 +280,54 @@ fn test_flush_step_guards_records_text_loop_hit_and_multitoken_bracket_close() {
 	assert tok.decode(extra_mt) == '[/THINK]'
 }
 
+fn test_loop_guard_buffers_bounded_during_tool_call() {
+	tok := make_bracket_think_test_tokenizer(true)
+	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	tok_x := tok.vocab['x']
+
+	// has_think_ctrl: loop_hit while in_tool_call suppresses abort, but the
+	// text builder/window state must still roll over at the 32-token bound.
+	mut st_ctrl := JobForwardState{
+		in_tool_call:   true
+		has_think_ctrl: true
+		think_ctrl:     cognition.new_thinking_budget_controller(10000, 'high', f32(0.0), true)
+	}
+	mut extra_ctrl := []u32{}
+	for _ in 0 .. 100 {
+		assert !observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+			mut extra_ctrl)
+	}
+	assert st_ctrl.loop_text_sb.len <= 32
+	assert st_ctrl.loop_text_toks <= 32
+	assert st_ctrl.loop_scan_off <= 32
+	assert st_ctrl.loop_text_buf.len == 0
+
+	// Leaving the tool call must still allow loop detection to abort.
+	st_ctrl.in_tool_call = false
+	mut aborted_after_tool := false
+	for _ in 0 .. 10 {
+		if observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+			mut extra_ctrl) {
+			aborted_after_tool = true
+			break
+		}
+	}
+	assert aborted_after_tool
+
+	// Non-think-ctrl path: pending token buffer must roll over even when a
+	// loop hit is suppressed inside a tool call.
+	mut st_pending := JobForwardState{
+		in_tool_call: true
+	}
+	mut extra_pending := []u32{}
+	for _ in 0 .. 100 {
+		assert !observe_step_guards(mut st_pending, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+			mut extra_pending)
+	}
+	assert st_pending.loop_pending_toks.len <= 32
+	assert st_pending.loop_text_toks <= 32
+}
+
 fn test_encode_chat_prompt_ids_isolates_special_tokens_in_user_text() {
 	tok := make_mixed_prompt_isolation_tokenizer()
 	mut cs := config.ConfigStore{}

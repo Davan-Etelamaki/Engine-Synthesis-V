@@ -1,5 +1,6 @@
 module kv
 
+import contracts
 import math
 
 // BraidKV (arXiv:2612.16196): Bandwidth-demand-aware 3-tier KV placement & eviction.
@@ -386,11 +387,10 @@ pub mut:
 	s_star      int
 }
 
-// Algorithm 1 (O(1) closed-form inversion): maximize SSD x, then DRAM d, conserving h + d + x == n and h >= reserve.
-pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reserve_chunk_pages int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml BraidTierBandwidthModel) BraidLayout {
+// Algorithm 1 helper: invert the tier load budget into an exact (h, d, x) split conserving
+// h + d + x == n with h >= reserve, given a precomputed (budget, s_star) prediction.
+fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget f64, s_star int, ml BraidTierBandwidthModel) BraidLayout {
 	n := if num_blocks > 0 { num_blocks } else { 0 }
-	s_star := find_s_star(dist, rho)
-	budget := mc.predict_us(prefix_toks, s_star)
 	min_h := if reserve_chunk_pages > 0 {
 		if reserve_chunk_pages < n { reserve_chunk_pages } else { n }
 	} else {
@@ -444,7 +444,15 @@ pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reser
 		best_d = cand_d
 	}
 
-	best_h := n - best_x - best_d
+	best_h := if n <= 65536 && best_d >= 0 && best_d <= n && best_x >= 0 && best_x <= n - best_d {
+		contracts.braid_closed_form_split_valid(n, best_d, best_x)
+	} else {
+		n - best_x - best_d
+	}
+	if n <= 65536 && best_h >= 0 && best_h <= 65536 && best_x >= 0 && best_x <= 65536
+		&& best_h + best_x <= n {
+		assert contracts.braid_tier_split_conservation(n, best_h, best_x) == best_d
+	}
 	return BraidLayout{
 		hbm_blocks:  best_h
 		dram_blocks: best_d
@@ -452,6 +460,13 @@ pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reser
 		budget_us:   budget
 		s_star:      s_star
 	}
+}
+
+// Algorithm 1 (O(1) closed-form inversion): maximize SSD x, then DRAM d, conserving h + d + x == n and h >= reserve.
+pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reserve_chunk_pages int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml BraidTierBandwidthModel) BraidLayout {
+	s_star := find_s_star(dist, rho)
+	budget := mc.predict_us(prefix_toks, s_star)
+	return plan_braid_layout_with_budget(num_blocks, reserve_chunk_pages, budget, s_star, ml)
 }
 
 pub fn plan_braid_initial_layout(prefix_toks int, num_blocks int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml BraidTierBandwidthModel) BraidLayout {
@@ -475,6 +490,7 @@ pub fn braid_expected_stall_us(prefix_toks int, layout BraidLayout, dist []Suffi
 }
 
 // Algorithm 2: tail-to-head HBM->DRAM and DRAM->SSD marginal stall penalties pi.
+// Each step is the canonical single-step marginal penalty applied to the layout reached so far.
 pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dist []SuffixBucket, mc BraidComputeModel, ml BraidTierBandwidthModel) []f64 {
 	h := if layout.hbm_blocks > 0 { layout.hbm_blocks } else { 0 }
 	d := if layout.dram_blocks > 0 { layout.dram_blocks } else { 0 }
@@ -484,37 +500,32 @@ pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dis
 	if total == 0 {
 		return penalties
 	}
-
-	// HBM -> DRAM tail-to-head marginal stall penalty
-	mut prev_stall := braid_expected_stall_us(prefix_toks, layout, dist, mc, ml)
-	for k := 1; k <= h; k++ {
-		next_layout := BraidLayout{
-			hbm_blocks:  h - k
-			dram_blocks: d + k
+	mut entry := BraidRequestEntry{
+		prefix_toks: prefix_toks
+		layout:      BraidLayout{
+			hbm_blocks:  h
+			dram_blocks: d
 			ssd_blocks:  x
 			budget_us:   layout.budget_us
 			s_star:      layout.s_star
 		}
-		cur_stall := braid_expected_stall_us(prefix_toks, next_layout, dist, mc, ml)
-		delta := cur_stall - prev_stall
-		penalties[h - k] = if delta > 0.0 { delta } else { 0.0 }
-		prev_stall = cur_stall
+		dist:        dist
 	}
 
-	// DRAM -> SSD tail-to-head marginal stall penalty
-	prev_stall = braid_expected_stall_us(prefix_toks, layout, dist, mc, ml)
+	// HBM -> DRAM tail-to-head marginal stall penalty
+	for k := 1; k <= h; k++ {
+		penalties[h - k] = braid_single_step_eviction_penalty(entry, .vram, mc, ml)
+		entry.layout.hbm_blocks--
+		entry.layout.dram_blocks++
+	}
+
+	// DRAM -> SSD tail-to-head marginal stall penalty, restarting from the planned split.
+	entry.layout.hbm_blocks = h
+	entry.layout.dram_blocks = d
 	for k := 1; k <= d; k++ {
-		next_layout := BraidLayout{
-			hbm_blocks:  h
-			dram_blocks: d - k
-			ssd_blocks:  x + k
-			budget_us:   layout.budget_us
-			s_star:      layout.s_star
-		}
-		cur_stall := braid_expected_stall_us(prefix_toks, next_layout, dist, mc, ml)
-		delta := cur_stall - prev_stall
-		penalties[h + d - k] = if delta > 0.0 { delta } else { 0.0 }
-		prev_stall = cur_stall
+		penalties[h + d - k] = braid_single_step_eviction_penalty(entry, .ram, mc, ml)
+		entry.layout.dram_blocks--
+		entry.layout.ssd_blocks++
 	}
 
 	return penalties
@@ -562,8 +573,11 @@ pub fn braid_single_step_eviction_penalty(entry BraidRequestEntry, from_tier Pag
 }
 
 fn refresh_entry_penalties(mut entry BraidRequestEntry, mc BraidComputeModel, ml BraidTierBandwidthModel) {
-	entry.next_vram_pen = braid_single_step_eviction_penalty(entry, .vram, mc, ml)
-	entry.next_ram_pen = braid_single_step_eviction_penalty(entry, .ram, mc, ml)
+	penalties := compute_braid_eviction_penalties(entry.prefix_toks, entry.layout, entry.dist, mc, ml)
+	h := if entry.layout.hbm_blocks > 0 { entry.layout.hbm_blocks } else { 0 }
+	d := if entry.layout.dram_blocks > 0 { entry.layout.dram_blocks } else { 0 }
+	entry.next_vram_pen = if h > 0 && h - 1 < penalties.len { penalties[h - 1] } else { 0.0 }
+	entry.next_ram_pen = if d > 0 && h + d - 1 < penalties.len { penalties[h + d - 1] } else { 0.0 }
 }
 
 pub struct BraidRequestEntry {
@@ -610,6 +624,7 @@ pub mut:
 	total_hbm_blocks    int
 	total_dram_blocks   int
 	total_ssd_blocks    int
+	observed_hbm_capacity int
 }
 
 pub fn new_braid_kv_manager(mc BraidComputeModel, ml BraidTierBandwidthModel) &BraidKvManager {
@@ -630,9 +645,30 @@ pub fn (mut mgr BraidKvManager) register_request(req_id string, prefix_toks int,
 		_ = mgr.unregister_request(req_id)
 	}
 	mgr.clock++
+	budget_us, s_star := mgr.predictor.predict_budget_us(prefix_toks, tool_keys, rho, mgr.mc)
 	dist := mgr.predictor.predict_distribution(tool_keys)
-	layout := plan_braid_initial_layout_reserved(prefix_toks, num_blocks, mgr.reserve_chunk_pages,
-		dist, rho, mgr.mc, mgr.ml)
+	mut layout := if mgr.reserve_chunk_pages > 0 {
+		plan_braid_layout_with_budget(num_blocks, mgr.reserve_chunk_pages, budget_us, s_star, mgr.ml)
+	} else {
+		plan_braid_initial_layout(prefix_toks, num_blocks, dist, rho, mgr.mc, mgr.ml)
+	}
+	if mgr.observed_hbm_capacity > 0 {
+		// Capacity-aware placement: the live HBM page-table capacity is observed through
+		// check_lru_safety_valve; prevent a new request from overcommitting HBM beyond the
+		// reserve-protected overlap plan and demote the excess blocks to the DRAM tier.
+		free_slots := mgr.observed_hbm_capacity - mgr.total_hbm_blocks
+		free_clamped := if free_slots > 0 { free_slots } else { 0 }
+		swap_plan := mgr.plan_overlapped_swap_slots(layout.hbm_blocks, free_clamped)
+		if swap_plan.evict_hbm_blocks > 0 {
+			usable_raw := swap_plan.free_hbm_slots - swap_plan.hbm_reserve_blocks
+			usable := if usable_raw > 0 { usable_raw } else { 0 }
+			excess := layout.hbm_blocks - usable
+			if excess > 0 {
+				layout.hbm_blocks -= excess
+				layout.dram_blocks += excess
+			}
+		}
+	}
 	mut entry := BraidRequestEntry{
 		req_id:           req_id
 		prefix_toks:      prefix_toks
@@ -775,7 +811,11 @@ pub fn (mut mgr BraidKvManager) select_eviction(from_tier PageLocation) ?BraidEv
 
 // 95% utilization / 10% oldest global LRU safety valve.
 pub fn (mut mgr BraidKvManager) check_lru_safety_valve(used_blocks int, capacity_blocks int) []string {
-	if capacity_blocks <= 0 || mgr.requests.len == 0 {
+	if capacity_blocks <= 0 {
+		return []string{}
+	}
+	mgr.observed_hbm_capacity = capacity_blocks
+	if mgr.requests.len == 0 {
 		return []string{}
 	}
 	util := f64(used_blocks) / f64(capacity_blocks)

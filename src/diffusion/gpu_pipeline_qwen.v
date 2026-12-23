@@ -379,7 +379,7 @@ pub fn (mut rt GpuQwenImageRuntime) free() {
 		rt.d_nonfinite = unsafe { nil }
 	}
 	if rt.has_stream && rt.stream != unsafe { nil } {
-		cuda.stream_destroy(rt.stream)
+		release_diffusion_stream(rt.stream)
 		rt.stream = unsafe { nil }
 		rt.has_stream = false
 	}

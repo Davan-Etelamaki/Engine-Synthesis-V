@@ -5,6 +5,7 @@ import contracts
 import cuda
 import draft
 import loader
+import os
 import sync
 
 @[heap]
@@ -69,36 +70,6 @@ pub const dflash_banded_band1_end = 248320
 pub const dflash_banded_eff_vocab = 98688
 pub const dflash_banded_offset = 149632
 
-pub fn dflash_remap_banded_token(c u32) u32 {
-	return if c >= u32(dflash_banded_band0_end) && c < u32(dflash_banded_eff_vocab) {
-		c + u32(dflash_banded_offset)
-	} else {
-		c
-	}
-}
-
-pub fn dflash_effective_tap_cap(tap_cap_rows int) int {
-	return if tap_cap_rows >= dflash_min_tap_cap_rows {
-		tap_cap_rows
-	} else {
-		dflash_min_tap_cap_rows
-	}
-}
-
-pub fn dflash_should_chain_block2(b1_probs []f32, min_joint_prob f32) bool {
-	if b1_probs.len == 0 {
-		return false
-	}
-	mut joint := f32(1.0)
-	for p in b1_probs {
-		if p <= 0.0 {
-			return false
-		}
-		joint *= p
-	}
-	return joint >= min_joint_prob
-}
-
 pub struct DFlashConfig {
 pub:
 	active                bool
@@ -161,6 +132,24 @@ pub:
 	parents []i32
 	scores  []f32
 	bucket  int
+}
+
+// DFlashMlpFP8Encoding is the single resolved 1-byte encoding used for the
+// DFlash MLP weights. Production default is row-wise signed INT8 (7-bit
+// mantissa) because E4M3 per-row scaling collapses drafter acceptance; E4M3
+// remains available as a real opt-in for compatibility/benchmarking.
+pub enum DFlashMlpFP8Encoding {
+	int8
+	e4m3
+}
+
+// dflash_mlp_fp8_encoding_from_env resolves the opt-in E4M3 encoding exactly
+// once, when the drafter loads/quantizes its weights. Quantize and forward
+// both read the stored DFlashMlpFP8Encoding field, never the environment, so
+// changing ES_DFLASH_MLP_FP8_E4M3 between load and forward (or between graph
+// capture and replay) cannot silently reinterpret already-encoded weights.
+fn dflash_mlp_fp8_encoding_from_env() DFlashMlpFP8Encoding {
+	return if os.getenv('ES_DFLASH_MLP_FP8_E4M3') == '1' { .e4m3 } else { .int8 }
 }
 
 pub struct DFlashDrafter {
@@ -257,6 +246,7 @@ pub mut:
 	graph_chain_failed            [8][2]bool
 	graph_chain_short_vocab       [8][2]int
 	graph_chain_mlp_fp8           [8][2]bool
+	graph_chain_mlp_enc           [8][2]DFlashMlpFP8Encoding
 	graph_chain_pres_pen          [8][2]bool
 	graph_tree                    [2]cuda.Graph
 	graph_exec_tree               [2]cuda.GraphExec
@@ -265,6 +255,7 @@ pub mut:
 	graph_tree_failed             [2]bool
 	graph_tree_short_vocab        [2]int
 	graph_tree_mlp_fp8            [2]bool
+	graph_tree_mlp_enc            [2]DFlashMlpFP8Encoding
 	graph_tree_pres_pen           [2]bool
 	graph_tree_max_nodes          [2]int
 	graph_tree_bf                 [2]int
@@ -275,6 +266,7 @@ pub mut:
 	graph_fused_chain_failed      [8][2]bool
 	graph_fused_chain_short_vocab [8][2]int
 	graph_fused_chain_mlp_fp8     [8][2]bool
+	graph_fused_chain_mlp_enc     [8][2]DFlashMlpFP8Encoding
 	graph_fused_chain_pres_pen    [8][2]bool
 	graph_fused_chain_prewarmed   [2]bool
 	graph_append                  [8]cuda.Graph
@@ -286,6 +278,10 @@ pub mut:
 	graph_append_pos_ptr          [8]voidptr
 	draft_sync_ev                 cuda.Event = unsafe { nil }
 	mlp_fp8_enabled               bool
+	mlp_fp8_encoding              DFlashMlpFP8Encoding
+	mlp_fp8_encoding_resolved     bool
+	mlp_fp8_weight_encoding       DFlashMlpFP8Encoding
+	mlp_fp8_weights_quantized     bool
 	confidence_thresh             f32  = 0.05
 	block2_enabled                bool = true
 	block2_thresh                 f32  = dflash_chain_block2_thresh
@@ -295,7 +291,6 @@ pub mut:
 	total_block2_chains           u64
 	trimmed_tokens                u64
 	ctx_kv_appends                u64
-	last_draft_us                 f64
 	total_draft_us                f64
 }
 
@@ -303,13 +298,41 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 	if !d.loaded || !d.active || d.gpu_ready || dry_run || !cuda.is_cuda_enabled() {
 		return
 	}
+	mut fitq_file := loader.FitqFile{}
+	fitq_backed := loader.fitq_manifest_is_fitq(&d.manifest)
+	if fitq_backed {
+		fitq_file = d.manifest.fitq_open() or {
+			d.close()
+			return error('dflash load_gpu_weights: FITQ open failed: ${err}')
+		}
+	}
+	exlr8_backed := loader.exlr8_manifest_is_exlr8(&d.manifest)
+	mut exlr8_session := loader.Exlr8DecodeSession{}
+	if exlr8_backed {
+		if fitq_backed {
+			d.close()
+			return error('dflash load_gpu_weights: manifest ${d.manifest.dir} is both FITQ and EXLR8; refusing ambiguous format')
+		}
+		exlr8_session = loader.exlr8_decode_session_open(d.manifest.dir, &d.manifest) or {
+			d.close()
+			return error('dflash load_gpu_weights: EXLR8 open failed: ${err}')
+		}
+	}
 	for name, loc in d.manifest.tensor_index {
 		if loc.meta.length == 0 {
 			continue
 		}
-		raw := loader.read_tensor_loc_bytes(loc) or {
-			d.close()
-			return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
+		mut raw := []u8{}
+		if exlr8_backed {
+			raw = dflash_drafter_exlr8_tensor_bytes(mut exlr8_session, name, loc) or {
+				d.close()
+				return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
+			}
+		} else {
+			raw = dflash_drafter_tensor_bytes(&fitq_file, fitq_backed, name, loc) or {
+				d.close()
+				return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
+			}
 		}
 		if d.cfg.host_pinned_codebooks && is_selector_codebook_tensor(name) {
 			hp := cuda.malloc_host_pinned(u64(raw.len)) or {
@@ -337,95 +360,17 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 		d.close()
 		return err
 	}
+	if !d.mlp_fp8_encoding_resolved {
+		d.set_mlp_fp8_encoding(dflash_mlp_fp8_encoding_from_env()) or {
+			d.close()
+			return err
+		}
+	}
 	d.quantize_mlp_weights_fp8() or {
 		d.close()
 		return err
 	}
 	d.gpu_ready = true
-}
-
-fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() ! {
-	h := i32(d.cfg.hidden_size)
-	inter := i32(d.cfg.intermediate_size)
-	if h <= 0 || inter <= 0 {
-		return
-	}
-	d.invalidate_captured_graphs_before_free()
-	w_bytes := u64(inter) * u64(h)
-	inter_sc_bytes := u64(inter) * 4
-	h_sc_bytes := u64(h) * 4
-	stream := cuda.Stream(unsafe { nil })
-	for li in 0 .. d.layers.len {
-		if d.layers[li].gate_proj_w == unsafe { nil } || d.layers[li].up_proj_w == unsafe { nil }
-			|| d.layers[li].down_proj_w == unsafe { nil } {
-			continue
-		}
-		g_fp8 := cuda.malloc_device(w_bytes) or {
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} gate_proj_fp8 alloc failed: ${err}')
-		}
-		g_sc := cuda.malloc_device(inter_sc_bytes) or {
-			cuda.free_device(g_fp8)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} gate_proj_sc alloc failed: ${err}')
-		}
-		u_fp8 := cuda.malloc_device(w_bytes) or {
-			cuda.free_device(g_fp8)
-			cuda.free_device(g_sc)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} up_proj_fp8 alloc failed: ${err}')
-		}
-		u_sc := cuda.malloc_device(inter_sc_bytes) or {
-			cuda.free_device(g_fp8)
-			cuda.free_device(g_sc)
-			cuda.free_device(u_fp8)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} up_proj_sc alloc failed: ${err}')
-		}
-		d_fp8 := cuda.malloc_device(w_bytes) or {
-			cuda.free_device(g_fp8)
-			cuda.free_device(g_sc)
-			cuda.free_device(u_fp8)
-			cuda.free_device(u_sc)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} down_proj_fp8 alloc failed: ${err}')
-		}
-		d_sc := cuda.malloc_device(h_sc_bytes) or {
-			cuda.free_device(g_fp8)
-			cuda.free_device(g_sc)
-			cuda.free_device(u_fp8)
-			cuda.free_device(u_sc)
-			cuda.free_device(d_fp8)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} down_proj_sc alloc failed: ${err}')
-		}
-		g_fp8_p := unsafe { &u8(g_fp8) }
-		g_sc_p := unsafe { &f32(g_sc) }
-		u_fp8_p := unsafe { &u8(u_fp8) }
-		u_sc_p := unsafe { &f32(u_sc) }
-		d_fp8_p := unsafe { &u8(d_fp8) }
-		d_sc_p := unsafe { &f32(d_sc) }
-		rc_g := cuda.quant_bf16_to_fp8_e4m3_rowwise(d.layers[li].gate_proj_w, g_fp8_p, g_sc_p,
-			inter, h, stream)
-		rc_u := cuda.quant_bf16_to_fp8_e4m3_rowwise(d.layers[li].up_proj_w, u_fp8_p, u_sc_p,
-			inter, h, stream)
-		rc_d := cuda.quant_bf16_to_fp8_e4m3_rowwise(d.layers[li].down_proj_w, d_fp8_p, d_sc_p,
-			h, inter, stream)
-		if rc_g == 0 && rc_u == 0 && rc_d == 0 {
-			d.layers[li].gate_proj_fp8 = g_fp8_p
-			d.layers[li].gate_proj_sc = g_sc_p
-			d.layers[li].up_proj_fp8 = u_fp8_p
-			d.layers[li].up_proj_sc = u_sc_p
-			d.layers[li].down_proj_fp8 = d_fp8_p
-			d.layers[li].down_proj_sc = d_sc_p
-		} else {
-			cuda.free_device(g_fp8)
-			cuda.free_device(g_sc)
-			cuda.free_device(u_fp8)
-			cuda.free_device(u_sc)
-			cuda.free_device(d_fp8)
-			cuda.free_device(d_sc)
-			return error('dflash quantize_mlp_weights_fp8: layer ${li} quantize kernel failed (rc_g=${rc_g}, rc_u=${rc_u}, rc_d=${rc_d})')
-		}
-	}
-	rc_sync := cuda.stream_synchronize(stream)
-	if rc_sync != 0 {
-		return error('dflash quantize_mlp_weights_fp8: stream_synchronize failed: rc=${rc_sync}')
-	}
 }
 
 fn check_manifest_req(index map[string]loader.TensorLoc, label string, names []string, mut matched map[string]bool, mut missing []string) {
@@ -785,6 +730,7 @@ fn (mut d DFlashDrafter) invalidate_captured_graphs_before_free() {
 			}
 			d.graph_chain_ready[i][bi], d.graph_chain_warmed[i][bi], d.graph_chain_failed[i][bi] = false, false, false
 			d.graph_chain_short_vocab[i][bi], d.graph_chain_mlp_fp8[i][bi], d.graph_chain_pres_pen[i][bi] = 0, false, false
+			d.graph_chain_mlp_enc[i][bi] = .int8
 		}
 	}
 	for bi in 0 .. 2 {
@@ -795,6 +741,7 @@ fn (mut d DFlashDrafter) invalidate_captured_graphs_before_free() {
 		d.graph_tree_ready[bi], d.graph_tree_warmed[bi], d.graph_tree_failed[bi] = false, false, false
 		d.graph_tree_max_nodes[bi], d.graph_tree_bf[bi] = 0, 0
 		d.graph_tree_short_vocab[bi], d.graph_tree_mlp_fp8[bi], d.graph_tree_pres_pen[bi] = 0, false, false
+		d.graph_tree_mlp_enc[bi] = .int8
 	}
 	d.invalidate_append_graphs()
 }
@@ -868,6 +815,7 @@ fn (mut d DFlashDrafter) invalidate_append_graphs() {
 			}
 			d.graph_fused_chain_ok[i][bi], d.graph_fused_chain_warmed[i][bi], d.graph_fused_chain_failed[i][bi] = false, false, false
 			d.graph_fused_chain_short_vocab[i][bi], d.graph_fused_chain_mlp_fp8[i][bi], d.graph_fused_chain_pres_pen[i][bi] = 0, false, false
+			d.graph_fused_chain_mlp_enc[i][bi] = .int8
 		}
 	}
 	d.graph_fused_chain_prewarmed[0], d.graph_fused_chain_prewarmed[1] = false, false
@@ -1195,6 +1143,10 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 }
 
 fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, skip_root_row bool, cast_f32 bool, stream cuda.Stream) ! {
+	if d.mlp_fp8_enabled && d.mlp_fp8_weights_quantized
+		&& d.mlp_fp8_encoding != d.mlp_fp8_weight_encoding {
+		return error('dflash: MLP fp8 forward encoding ${d.mlp_fp8_encoding} does not match quantized weight encoding ${d.mlp_fp8_weight_encoding}')
+	}
 	bs := d.cfg.block_size
 	total_rows := i32(bsz * bs)
 	h := i32(d.cfg.hidden_size)
@@ -1326,16 +1278,30 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 			&& lw.down_proj_w != unsafe { nil } {
 			if d.mlp_fp8_enabled && lw.gate_proj_fp8 != unsafe { nil } && lw.up_proj_fp8 != unsafe { nil }
 				&& lw.down_proj_fp8 != unsafe { nil } {
-				rc_gu := cuda.gemv_dense_bf16_fp8_gate_up_swiglu(mlp_in, lw.gate_proj_fp8,
-					lw.gate_proj_sc, lw.up_proj_fp8, lw.up_proj_sc, d.mlp_gate_buf, total_rows,
-					h, inter, stream)
-				if rc_gu != 0 {
-					return error('dflash layer ${li} fp8 gate_up_swiglu failed: rc=${rc_gu}')
-				}
-				rc_d := cuda.gemv_dense_bf16_fp8(d.mlp_gate_buf, lw.down_proj_fp8, lw.down_proj_sc,
-					d.mlp_out_buf, total_rows, inter, h, stream)
-				if rc_d != 0 {
-					return error('dflash layer ${li} fp8 down_proj failed: rc=${rc_d}')
+				if d.mlp_fp8_encoding == .e4m3 {
+					rc_gu := cuda.gemv_dense_bf16_fp8_gate_up_swiglu(mlp_in, lw.gate_proj_fp8,
+						lw.gate_proj_sc, lw.up_proj_fp8, lw.up_proj_sc, d.mlp_gate_buf, total_rows,
+						h, inter, stream)
+					if rc_gu != 0 {
+						return error('dflash layer ${li} e4m3 gate_up_swiglu failed: rc=${rc_gu}')
+					}
+					rc_d := cuda.gemv_dense_bf16_fp8(d.mlp_gate_buf, lw.down_proj_fp8, lw.down_proj_sc,
+						d.mlp_out_buf, total_rows, inter, h, stream)
+					if rc_d != 0 {
+						return error('dflash layer ${li} e4m3 down_proj failed: rc=${rc_d}')
+					}
+				} else {
+					rc_gu := cuda.gemv_dense_bf16_int8_gate_up_swiglu(mlp_in, lw.gate_proj_fp8,
+						lw.gate_proj_sc, lw.up_proj_fp8, lw.up_proj_sc, d.mlp_gate_buf, total_rows,
+						h, inter, stream)
+					if rc_gu != 0 {
+						return error('dflash layer ${li} int8 gate_up_swiglu failed: rc=${rc_gu}')
+					}
+					rc_d := cuda.gemv_dense_bf16_int8(d.mlp_gate_buf, lw.down_proj_fp8, lw.down_proj_sc,
+						d.mlp_out_buf, total_rows, inter, h, stream)
+					if rc_d != 0 {
+						return error('dflash layer ${li} int8 down_proj failed: rc=${rc_d}')
+					}
 				}
 			} else {
 				if cuda.gemv_dense_bf16_gate_up_swiglu(mlp_in, lw.gate_proj_w, lw.up_proj_w,

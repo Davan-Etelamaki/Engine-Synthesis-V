@@ -193,13 +193,26 @@ fn test_expert_offload_cache_embed_host_ple_and_head_alias() {
 	ple_96 := model.plan_ple_gather(96, u64(4) * 1024 * 1024 * 1024, u64(24) * 1024 * 1024 * 1024)
 	assert ple_96.device_resident
 
-	// 4. --prefill-head-alias planner.
-	alias_ok := model.plan_prefill_head_alias(true, 1024, 151936, 2, u64(256) * 1024 * 1024, false)
-	assert alias_ok.aliased
-	assert alias_ok.vram_saved_bytes == u64(256) * 1024 * 1024
+	// 4. --prefill-head-alias planner: aliasing is only claimed when the full
+	// requested logits footprint fits the scratch capacity; saved bytes equal
+	// the dedicated buffer size actually avoided (never capped at scratch size).
+	alias_fit := model.plan_prefill_head_alias(true, 8, 151936, 2, u64(8) * 151936 * 2, false)
+	assert alias_fit.aliased
+	assert alias_fit.head_logits_bytes == u64(8) * 151936 * 2
+	assert alias_fit.vram_saved_bytes == alias_fit.head_logits_bytes
+	alias_too_big := model.plan_prefill_head_alias(true, 1024, 151936, 2, u64(256) * 1024 * 1024, false)
+	assert !alias_too_big.aliased
+	assert alias_too_big.head_logits_bytes == u64(1024) * 151936 * 2
+	assert alias_too_big.vram_saved_bytes == 0
 	alias_all := model.plan_prefill_head_alias(true, 1024, 151936, 2, u64(256) * 1024 * 1024, true)
 	assert !alias_all.aliased
 	assert alias_all.vram_saved_bytes == 0
+	alias_off := model.plan_prefill_head_alias(false, 8, 151936, 2, u64(8) * 151936 * 2, false)
+	assert !alias_off.aliased
+	assert alias_off.vram_saved_bytes == 0
+	alias_zero := model.plan_prefill_head_alias(true, 0, 0, 0, u64(0), false)
+	assert !alias_zero.aliased
+	assert alias_zero.vram_saved_bytes == 0
 }
 
 fn test_disk_tier_probe_volume_priority_queue_flock_and_o_direct() {

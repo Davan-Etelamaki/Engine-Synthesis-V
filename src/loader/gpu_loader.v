@@ -111,6 +111,16 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 }
 
 pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_seq int, kv_bytes_per_tok u64, card_gib f64, total_kv_tokens i64, vram_reserve_gib f64, gdn_state_f16 bool, hc_int8 bool) !ArenaAllocator {
+	// Legacy entry point: callers that do not pass the runtime knob fall back to the
+	// historical env toggle for compatibility. Production callers must use
+	// plan_model_arenas_with_knobs so cfg.gdn_state_int8 is the single source of truth.
+	env_i8 := os.getenv('EXL3_GDN_STATE_INT8').to_lower()
+	gdn_state_int8 := env_i8 == '1' || env_i8 == 'true'
+	return plan_model_arenas_with_knobs(manifest, max_batch, max_seq, kv_bytes_per_tok, card_gib, total_kv_tokens,
+		vram_reserve_gib, gdn_state_f16, hc_int8, gdn_state_int8)
+}
+
+pub fn plan_model_arenas_with_knobs(manifest ModelManifest, max_batch int, max_seq int, kv_bytes_per_tok u64, card_gib f64, total_kv_tokens i64, vram_reserve_gib f64, gdn_state_f16 bool, hc_int8 bool, gdn_state_int8 bool) !ArenaAllocator {
 	// Exclude streamed NVMe PLE table from GPU weight arena, sort non-PLE shards
 	// strictly alphabetically to match plan_parallel_shard_preload, deduplicate
 	// tensors via manifest.tensor_index (so exl3_* overlays override base
@@ -291,8 +301,6 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		// Account for late per-slot allocations outside the main arena only when
 		// enabled; speculative stage + deltalog planes are capped to speculative
 		// slots (min(slots, 8)) rather than every swarm slot.
-		env_i8 := os.getenv('EXL3_GDN_STATE_INT8').to_lower()
-		gdn_state_int8 := env_i8 == '1' || env_i8 == 'true'
 		env_dl := os.getenv('EXL3_GDN_DELTALOG_WINDOW')
 		deltalog_win := if env_dl.len > 0 { env_dl.int() } else { 16 }
 		vh := u64(if manifest.cfg.linear_num_value_heads > 0 {
@@ -1009,6 +1017,9 @@ fn (mut l ShardLoader) ensure_shard_mapped(path string) ?voidptr {
 }
 
 fn (mut l ShardLoader) read_loc_bytes_cached(loc TensorLoc) ![]u8 {
+	if loc.meta.dtype == fitq_decoded_dtype {
+		return error('read_loc_bytes_cached: ${loc.meta.name} is FITQ_DECODED; decode through the FITQ core or preloaded device pointer (raw payload read refused)')
+	}
 	if loc.meta.length == 0 {
 		return []u8{}
 	}
@@ -1094,6 +1105,9 @@ fn (mut l ShardLoader) alloc_staging_slice(bytes u64, sp &cuda.StreamPair) !void
 pub fn (mut l ShardLoader) stage_loc_to_device(loc TensorLoc, sp &cuda.StreamPair) !voidptr {
 	if existing := l.device_ptrs[loc.meta.name] {
 		return existing
+	}
+	if loc.meta.dtype == fitq_decoded_dtype {
+		return error('stage_loc_to_device: ${loc.meta.name} is FITQ_DECODED but no preloaded device pointer exists; FITQ preload must bind it before staging')
 	}
 	aligned := align_up(loc.meta.length, 256)
 	if l.weight_limit > 0 && l.weight_cursor + aligned > l.weight_limit {
@@ -1190,6 +1204,24 @@ pub fn (mut l ShardLoader) alloc_u8_table(vals []u8, sp &cuda.StreamPair) !&u8 {
 }
 
 pub fn (mut l ShardLoader) load_host_f16_tensor(base_name string) ![]u16 {
+	if fitq_manifest_is_fitq(&l.manifest) {
+		f := l.manifest.fitq_open()!
+		plan := fitq_decode_plan(&f, base_name)!
+		info := fitq_tensor(&f, plan.record) or {
+			return error('FITQ host f16 tensor record ${plan.record} missing from parser map')
+		}
+		mut bits := fitq_decode_tensor_f16_bits(&f, plan.record)!
+		if plan.split && plan.num_rows > 0 && info.shape.len == 2 {
+			row_len := int(info.shape[1])
+			start := plan.first_row * row_len
+			count := plan.num_rows * row_len
+			if start < 0 || count <= 0 || start + count > bits.len {
+				return error('FITQ host f16 split ${base_name}: row range [${plan.first_row}, ${plan.first_row + plan.num_rows}) exceeds decoded rows')
+			}
+			bits = bits[start..start + count].clone()
+		}
+		return bits
+	}
 	qdesc := l.manifest.resolve_quant_tensor(base_name) or {
 		return error('host f16 tensor not found: ${base_name}')
 	}
@@ -1244,6 +1276,24 @@ fn f16_bits_to_f32(h u16) f32 {
 // (stage_loc_to_device), so feeding the staged device pointer to an f32 read
 // is garbage. BF16->f32 via bits<<16 is lossless; F16->f32 is exact.
 pub fn (mut l ShardLoader) load_widened_f32(base_name string) ![]f32 {
+	if fitq_manifest_is_fitq(&l.manifest) {
+		f := l.manifest.fitq_open()!
+		plan := fitq_decode_plan(&f, base_name)!
+		info := fitq_tensor(&f, plan.record) or {
+			return error('FITQ widened f32 record ${plan.record} missing from parser map')
+		}
+		mut vals := fitq_decode_tensor_f32(&f, plan.record)!
+		if plan.split && plan.num_rows > 0 && info.shape.len == 2 {
+			row_len := int(info.shape[1])
+			start := plan.first_row * row_len
+			count := plan.num_rows * row_len
+			if start < 0 || count <= 0 || start + count > vals.len {
+				return error('FITQ widened f32 split ${base_name}: row range [${plan.first_row}, ${plan.first_row + plan.num_rows}) exceeds decoded rows')
+			}
+			vals = vals[start..start + count].clone()
+		}
+		return vals
+	}
 	qdesc := l.manifest.resolve_quant_tensor(base_name) or {
 		return error('widened f32 tensor not found: ${base_name}')
 	}
@@ -1297,6 +1347,9 @@ pub fn (mut l ShardLoader) load_quant_tensor(base_name string, sp &cuda.StreamPa
 		if math.is_nan(f64(g_scale)) || math.is_inf(f64(g_scale), 0) || g_scale <= f32(0.0) {
 			return error('NVFP4 tensor ${base_name} has invalid weight_global_scale: ${g_scale}')
 		}
+	}
+	if qdesc.fmt == .fp8_e4m3 && qdesc.scales != none && !has_fp8_block_scale_128(qdesc) {
+		return error('FP8 tensor ${base_name} has scales without 128x128 block-scale geometry (got ${qdesc.block_scale_rows}x${qdesc.block_scale_cols})')
 	}
 	w_ptr := l.stage_loc_to_device(qdesc.weight, sp)!
 	mut sc_ptr := unsafe { nil }

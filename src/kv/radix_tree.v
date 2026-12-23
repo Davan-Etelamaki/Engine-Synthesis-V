@@ -67,18 +67,24 @@ pub mut:
 	lru_heap_ready           bool
 	img_span_hash_cache      map[u64]u64
 	last_replaced_ckpt       int = -1
+	on_evict_gdn_ckpt        fn (ckpt_id int) = unsafe { nil }
+	discarded_gdn_ckpts      []int
 }
 
 pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec string) {
 	if rt.model_fp == model_fp && rt.lora_id == lora_id && rt.kv_codec == kv_codec {
 		return
 	}
-	if rt.tier_pt != unsafe { nil } {
-		mut pids := []int{}
-		for n in rt.nodes {
-			if !n.alive {
-				continue
-			}
+	mut discarded_ckpts := []int{}
+	mut pids := []int{}
+	for n in rt.nodes {
+		if !n.alive {
+			continue
+		}
+		if n.gdn_checkpoint_id >= 0 {
+			discarded_ckpts << n.gdn_checkpoint_id
+		}
+		if rt.tier_pt != unsafe { nil } {
 			if n.page_id >= 0 {
 				pids << n.page_id
 			}
@@ -88,12 +94,18 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 				}
 			}
 		}
-		if pids.len > 0 {
-			unsafe {
-				rt.tier_pt.unpin_pages(pids)
-			}
+	}
+	if rt.tier_pt != unsafe { nil } && pids.len > 0 {
+		unsafe {
+			rt.tier_pt.unpin_pages(pids)
 		}
 	}
+	if rt.on_evict_gdn_ckpt != unsafe { nil } {
+		for ckpt_id in discarded_ckpts {
+			rt.on_evict_gdn_ckpt(ckpt_id)
+		}
+	}
+	rt.discarded_gdn_ckpts = discarded_ckpts
 	rt.model_fp = model_fp
 	rt.lora_id = lora_id
 	rt.kv_codec = kv_codec
@@ -608,101 +620,10 @@ pub fn (mut rt RadixTree) insert_prefix_with_state(tokens []u32, page_ids []int,
 }
 
 pub fn (mut rt RadixTree) insert_prefix_with_state_tracked(tokens []u32, page_ids []int, page_size int, gdn_checkpoint_id int, photon_coarse_len int) (int, []int) {
-	if page_size <= 0 || tokens.len < page_size || page_ids.len == 0 {
-		return -1, []int{}
-	}
-	if rt.nodes.len == 0 {
-		rt.nodes << RadixNode{
-			page_id:  -1
-			parent:   -1
-			children: map[u64]int{}
-			alive:    true
-		}
-	}
-	mut num_blocks := tokens.len / page_size
-	if page_ids.len < num_blocks {
-		num_blocks = page_ids.len
-	}
-	if num_blocks <= 0 {
-		return -1, []int{}
-	}
-	salt := rt.salt_hash()
-	rt.last_replaced_ckpt = -1
-	rt.access_tick++
-	mut cur := 0
-	mut inserted_pids := []int{cap: num_blocks}
-	mut completed := true
-	for b := 0; b < num_blocks; b++ {
-		start := b * page_size
-		block := tokens[start..start + page_size]
-		h := hash_token_block_salted(block, salt)
-		parent_ch := if cur == 0 { salt } else { rt.nodes[cur].chained_hash }
-		ch := chain_page_hash(parent_ch, h)
-		pid := page_ids[b]
-		if child_idx := rt.nodes[cur].children[h] {
-			if rt.nodes[child_idx].alive {
-				if rt.nodes[child_idx].tokens != block {
-					// Hash collision with a different token block: never overwrite live page_id.
-					completed = false
-					break
-				}
-				if rt.nodes[child_idx].chained_hash == 0 {
-					rt.nodes[child_idx].chained_hash = ch
-				}
-				if rt.nodes[child_idx].page_id < 0 {
-					rt.nodes[child_idx].page_id = pid
-					rt.nodes[child_idx].offloaded_phash = 0
-					rt.total_pages++
-					inserted_pids << pid
-					rt.on_node_vram_added(child_idx)
-				}
-				rt.nodes[child_idx].last_access = rt.access_tick
-				rt.nodes[child_idx].access_count++
-				rt.nodes[child_idx].gdsf_base_l = rt.gdsf_clock
-				if rt.lru_heap_ready && rt.nodes[child_idx].vram_child_count == 0
-					&& rt.nodes[child_idx].page_id >= 0 {
-					rt.lru_heap_upsert(child_idx)
-				}
-				cur = child_idx
-				continue
-			}
-		}
-		node := RadixNode{
-			block_hash:   h
-			chained_hash: ch
-			tokens:       block.clone()
-			page_id:      pid
-			parent:       cur
-			children:     map[u64]int{}
-			last_access:  rt.access_tick
-			alive:        true
-			gdsf_base_l:  rt.gdsf_clock
-			size_pages:   1
-		}
-		mut new_idx := -1
-		if rt.free_nodes.len > 0 {
-			new_idx = rt.free_nodes.pop()
-			rt.nodes[new_idx] = node
-		} else {
-			new_idx = rt.nodes.len
-			rt.nodes << node
-		}
-		rt.nodes[cur].children[h] = new_idx
-		rt.total_pages++
-		inserted_pids << pid
-		rt.on_node_vram_added(new_idx)
-		cur = new_idx
-	}
-	if completed && cur > 0 {
-		if gdn_checkpoint_id >= 0 || photon_coarse_len > 0 {
-			_ = rt.attach_state(cur, gdn_checkpoint_id, if photon_coarse_len > 0 {
-				photon_coarse_len
-			} else {
-				-1
-			})
-		}
-	}
-	return if completed { cur } else { -1 }, inserted_pids
+	// Text-only prefix inserts share the canonical multimodal insertion path with
+	// an empty image-span list so key construction and node storage stay identical.
+	return rt.insert_prefix_multimodal(tokens, []RadixImageSpan{}, page_ids, page_size,
+		gdn_checkpoint_id, photon_coarse_len)
 }
 
 pub fn (mut rt RadixTree) clear_gdn_checkpoint(ckpt_id int) {
@@ -750,6 +671,11 @@ pub fn (mut rt RadixTree) match_prefix_full(tokens []u32, page_size int) RadixPr
 // nodes and deeper RAM/DiskTier pages keyed by block chained hashes, preventing
 // a shallower VRAM prefix from shadowing deeper offloaded/disk-persisted pages.
 pub fn (mut rt RadixTree) match_prefix_with_tiers(tokens []u32, page_size int, pt &PageTable) RadixPrefixMatch {
+	if voidptr(pt) == voidptr(rt.tier_pt) {
+		// Canonical production match path: content-keyed lookup (shared with the
+		// multimodal API) followed by tier extension against the attached PageTable.
+		return rt.match_prefix_multimodal(tokens, []RadixImageSpan{}, page_size)
+	}
 	base := rt.match_prefix_vram_only(tokens, page_size)
 	return rt.extend_match_with_tiers(base, tokens, page_size, pt)
 }

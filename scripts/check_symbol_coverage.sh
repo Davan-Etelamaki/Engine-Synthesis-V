@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # check_symbol_coverage.sh — Permanent symbol-level coverage gate for Engine-Synthesis-V.
-# Pure bash + awk + grep (zero Python, zero external dependencies).
+# Delegates scanning to the mmap-backed build/bin/es_gate_scan binary (symbol-coverage).
 #
 # Check 1 (V Symbol-Level Coverage):
 #   Scans every non-test .v file under --src-dir for `pub fn` declarations and verifies
@@ -26,6 +26,7 @@ HEADER_FILE="${REPO_ROOT}/kernels/include/es_kernels.h"
 CUDA_TESTS_DIR="${REPO_ROOT}/tests/cuda"
 SELF_TEST=0
 REPORT_ONLY=0
+CUSTOM_PATHS=0
 
 usage() {
     cat <<'EOF'
@@ -47,21 +48,25 @@ while [[ $# -gt 0 ]]; do
         --src-dir)
             SRC_DIR="${2:-}"
             [[ -n "${SRC_DIR}" ]] || { echo "FATAL: --src-dir requires an argument" >&2; exit 2; }
+            CUSTOM_PATHS=1
             shift 2
             ;;
         --test-dir)
             TEST_DIR="${2:-}"
             [[ -n "${TEST_DIR}" ]] || { echo "FATAL: --test-dir requires an argument" >&2; exit 2; }
+            CUSTOM_PATHS=1
             shift 2
             ;;
         --header)
             HEADER_FILE="${2:-}"
             [[ -n "${HEADER_FILE}" ]] || { echo "FATAL: --header requires an argument" >&2; exit 2; }
+            CUSTOM_PATHS=1
             shift 2
             ;;
         --cuda-tests-dir)
             CUDA_TESTS_DIR="${2:-}"
             [[ -n "${CUDA_TESTS_DIR}" ]] || { echo "FATAL: --cuda-tests-dir requires an argument" >&2; exit 2; }
+            CUSTOM_PATHS=1
             shift 2
             ;;
         --report-only)
@@ -87,6 +92,10 @@ done
 if [[ -z "${TEST_DIR}" ]]; then
     TEST_DIR="${SRC_DIR}"
 fi
+
+# Ensure mmap-backed es_gate_scan binary is built and up to date.
+# shellcheck source=lib/ensure_gate_scan.sh
+source "${REPO_ROOT}/scripts/lib/ensure_gate_scan.sh"
 
 # ---------------------------------------------------------------------------
 # Check 3: --self-test (1 GREEN + 2 RED sabotage arms)
@@ -225,340 +234,29 @@ for req in "${SRC_DIR}" "${TEST_DIR}" "${HEADER_FILE}" "${CUDA_TESTS_DIR}"; do
     fi
 done
 
-WORK_TMP="$(mktemp -d)"
-trap 'rm -rf "${WORK_TMP}"' EXIT
-
-OVERALL_FAIL=0
-
-# ---------------------------------------------------------------------------
-# Check 1: V Symbol-Level Coverage
-# ---------------------------------------------------------------------------
-V_SRC_FILES="${WORK_TMP}/v_src_files.txt"
-V_TEST_FILES="${WORK_TMP}/v_test_files.txt"
-V_PUB_FNS="${WORK_TMP}/v_pub_fns.tsv"
-V_TEST_WORDS="${WORK_TMP}/v_test_words.txt"
-
-find "${SRC_DIR}" -type f -name '*.v' ! -name '*_test.v' | sort > "${V_SRC_FILES}"
-find "${TEST_DIR}" -type f -name '*_test.v' | sort > "${V_TEST_FILES}"
-
-if [[ ! -s "${V_SRC_FILES}" ]]; then
-    echo "FATAL: no non-test .v files found under ${SRC_DIR}" >&2
-    exit 2
+SCAN_ARGS=()
+if [[ "${REPORT_ONLY}" -eq 1 ]]; then
+    SCAN_ARGS+=(--report-only)
 fi
 
-# Extract `pub fn` declarations: `^pub fn (\([^)]+\) )?([a-zA-Z0-9_]+)\(`
-# Output TSV: <rel_dir>\t<rel_file>\t<fn_name>
-xargs -r awk -v root="${SRC_DIR}" '
-BEGIN {
-    root_len = length(root)
-    if (substr(root, root_len, 1) != "/") {
-        root_prefix = root "/"
-    } else {
-        root_prefix = root
-    }
-    plen = length(root_prefix)
-}
-/^pub fn (\([^)]+\) )?[a-zA-Z0-9_]+\(/ {
-    line = $0
-    sub(/^pub fn /, "", line)
-    sub(/^\([^)]+\) /, "", line)
-    if (match(line, /^[a-zA-Z0-9_]+/)) {
-        fn = substr(line, RSTART, RLENGTH)
-        rel = FILENAME
-        if (substr(rel, 1, plen) == root_prefix) {
-            rel = substr(rel, plen + 1)
-        }
-        dir = rel
-        if (index(dir, "/") > 0) {
-            sub(/\/[^\/]+$/, "", dir)
-        } else {
-            dir = "."
-        }
-        print dir "\t" rel "\t" fn
-    }
-}
-' < "${V_SRC_FILES}" | sort -u > "${V_PUB_FNS}"
-
-V_PUB_TOTAL=$(wc -l < "${V_PUB_FNS}" | tr -d ' ')
-if [[ "${V_PUB_TOTAL}" -eq 0 ]]; then
-    echo "FATAL: extracted 0 pub fn symbols from ${SRC_DIR} (extractor broken)" >&2
-    exit 2
+if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
+    exec "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}"
 fi
 
-# Extract all whole-word identifier tokens from non-comment, non-string-literal code in *_test.v
-: > "${V_TEST_WORDS}"
-if [[ -s "${V_TEST_FILES}" ]]; then
-    xargs -r awk '
-    BEGIN { in_blk = 0; str_q = ""; str_raw = 0 }
-    FNR == 1 { in_blk = 0; str_q = ""; str_raw = 0 }
-    {
-        line = $0
-        n = length(line)
-        out = ""
-        i = 1
-        while (i <= n) {
-            c = substr(line, i, 1)
-            c2 = (i < n) ? substr(line, i, 2) : ""
-            if (in_blk) {
-                if (c2 == "*/") { in_blk = 0; i += 2; continue }
-                i++; continue
-            }
-            if (str_q != "") {
-                if (!str_raw && c == "\\") { i += 2; continue }
-                if (c == str_q) { str_q = ""; str_raw = 0; out = out " " }
-                i++; continue
-            }
-            if (c2 == "//") {
-                break
-            }
-            if (c2 == "/*") {
-                in_blk = 1; i += 2; continue
-            }
-            if (c == "r" && i < n) {
-                nxt = substr(line, i + 1, 1)
-                if (nxt == "\x27" || nxt == "\"") {
-                    prev = (i > 1) ? substr(line, i - 1, 1) : ""
-                    if (prev !~ /[a-zA-Z0-9_]/) {
-                        str_q = nxt
-                        str_raw = 1
-                        out = out " "
-                        i += 2
-                        continue
-                    }
-                }
-            }
-            if (c == "\x27" || c == "\"" || c == "`") {
-                str_q = c
-                str_raw = 0
-                out = out " "
-                i++
-                continue
-            }
-            out = out c
-            i++
-        }
-        while (match(out, /[a-zA-Z0-9_]+/)) {
-            w = substr(out, RSTART, RLENGTH)
-            if (!(w in seen)) {
-                seen[w] = 1
-                print w
-            }
-            out = substr(out, RSTART + RLENGTH)
-        }
-    }
-    ' < "${V_TEST_FILES}" > "${V_TEST_WORDS}"
+# Custom directory layout (e.g., --self-test): stage into a temporary standard root
+# so es_gate_scan symbol-coverage runs the exact same production scanner.
+STAGE_TMP="$(mktemp -d)"
+trap 'rm -rf "${STAGE_TMP}"' EXIT
+mkdir -p "${STAGE_TMP}/src" "${STAGE_TMP}/kernels/include" "${STAGE_TMP}/tests/cuda"
+cp -r "${SRC_DIR}"/. "${STAGE_TMP}/src/"
+if [[ "${TEST_DIR}" != "${SRC_DIR}" ]]; then
+    cp -r "${TEST_DIR}"/. "${STAGE_TMP}/src/"
 fi
-
-V_MISSING="${WORK_TMP}/v_missing.txt"
-V_DIR_STATS="${WORK_TMP}/v_dir_stats.txt"
-
-awk -F '\t' -v missing_out="${V_MISSING}" '
-NR == FNR {
-    tested[$1] = 1
-    next
-}
-{
-    dir = $1
-    rel = $2
-    fn  = $3
-    dir_total[dir]++
-    total++
-    if (fn in tested) {
-        dir_cov[dir]++
-        covered++
-    } else {
-        print rel ":" fn > missing_out
-    }
-}
-END {
-    for (d in dir_total) {
-        c = (d in dir_cov) ? dir_cov[d] : 0
-        printf "  %-28s %4d/%-4d\n", d, c, dir_total[d]
-    }
-}
-' "${V_TEST_WORDS}" "${V_PUB_FNS}" | sort > "${V_DIR_STATS}"
-
-: >> "${V_MISSING}"
-V_MISSING_COUNT=$(wc -l < "${V_MISSING}" | tr -d ' ')
-V_COVERED=$((V_PUB_TOTAL - V_MISSING_COUNT))
-
-echo "=== Check 1: V Symbol-Level Coverage (pub fn) ==="
-cat "${V_DIR_STATS}"
-echo "  TOTAL V pub fn: ${V_COVERED}/${V_PUB_TOTAL} (missing: ${V_MISSING_COUNT})"
-
-if [[ "${V_MISSING_COUNT}" -gt 0 ]]; then
-    echo "  Uncovered V pub fn (file:fn):"
-    sed 's/^/    /' "${V_MISSING}"
-    OVERALL_FAIL=1
-fi
-
-# ---------------------------------------------------------------------------
-# Check 2: CUDA Kernel Test Depth (es_* in es_kernels.h vs tests/cuda/**/test_*.cu)
-# ---------------------------------------------------------------------------
-CUDA_EXPORTS="${WORK_TMP}/cuda_exports.txt"
-CUDA_TEST_FILES="${WORK_TMP}/cuda_test_files.txt"
-CUDA_COVERED_SYMS="${WORK_TMP}/cuda_covered_syms.txt"
-CUDA_NO_ASSERT_FILES="${WORK_TMP}/cuda_no_assert_files.txt"
-
-# Extract exported es_* function names from HEADER_FILE and sibling es_kernels/*.h (ignoring comments, #define, typedef)
-HEADER_FILES=("${HEADER_FILE}")
+cp -f "${HEADER_FILE}" "${STAGE_TMP}/kernels/include/es_kernels.h"
 HEADER_SPLIT_DIR="$(dirname "${HEADER_FILE}")/es_kernels"
 if [[ -d "${HEADER_SPLIT_DIR}" ]]; then
-    for _hf in "${HEADER_SPLIT_DIR}"/*.h; do
-        [[ -f "${_hf}" ]] && HEADER_FILES+=("${_hf}")
-    done
+    cp -r "${HEADER_SPLIT_DIR}" "${STAGE_TMP}/kernels/include/es_kernels"
 fi
-awk '
-BEGIN { in_blk = 0 }
-{
-    line = $0
-    out = ""
-    while (length(line) > 0) {
-        if (in_blk) {
-            idx = index(line, "*/")
-            if (idx == 0) { line = ""; break }
-            line = substr(line, idx + 2)
-            in_blk = 0
-        } else {
-            idx_blk = index(line, "/*")
-            idx_sl  = index(line, "//")
-            if (idx_sl > 0 && (idx_blk == 0 || idx_sl < idx_blk)) {
-                out = out substr(line, 1, idx_sl - 1)
-                line = ""
-                break
-            } else if (idx_blk > 0) {
-                out = out substr(line, 1, idx_blk - 1)
-                line = substr(line, idx_blk + 2)
-                in_blk = 1
-            } else {
-                out = out line
-                line = ""
-                break
-            }
-        }
-    }
-    if (out ~ /^[[:space:]]*#/ || out ~ /typedef/) {
-        next
-    }
-    if (match(out, /es_[a-zA-Z0-9_]+[[:space:]]*\(/)) {
-        sym = substr(out, RSTART, RLENGTH)
-        sub(/[[:space:]]*\($/, "", sym)
-        print sym
-    }
-}
-' "${HEADER_FILES[@]}" | sort -u > "${CUDA_EXPORTS}"
+cp -r "${CUDA_TESTS_DIR}"/. "${STAGE_TMP}/tests/cuda/"
 
-CUDA_EXPORT_TOTAL=$(wc -l < "${CUDA_EXPORTS}" | tr -d ' ')
-if [[ "${CUDA_EXPORT_TOTAL}" -eq 0 ]]; then
-    echo "FATAL: extracted 0 es_* exports from ${HEADER_FILE} (extractor broken)" >&2
-    exit 2
-fi
-
-find "${CUDA_TESTS_DIR}" -type f -name 'test_*.cu' | sort > "${CUDA_TEST_FILES}"
-: > "${CUDA_COVERED_SYMS}"
-: > "${CUDA_NO_ASSERT_FILES}"
-
-while IFS= read -r cu_file; do
-    [[ -n "${cu_file}" ]] || continue
-    # Strip C/C++ comments and string/char literals into a per-file clean buffer,
-    # check for assertion patterns, and extract invoked es_* calls (`es_foo(`).
-    cu_clean="${WORK_TMP}/cu_clean.txt"
-    awk '
-    BEGIN { in_blk = 0; str_q = "" }
-    {
-        line = $0
-        n = length(line)
-        out = ""
-        i = 1
-        while (i <= n) {
-            c = substr(line, i, 1)
-            c2 = (i < n) ? substr(line, i, 2) : ""
-            if (in_blk) {
-                if (c2 == "*/") { in_blk = 0; i += 2; continue }
-                i++; continue
-            }
-            if (str_q != "") {
-                if (c == "\\") { i += 2; continue }
-                if (c == str_q) { str_q = ""; out = out " " }
-                i++; continue
-            }
-            if (c2 == "//") {
-                break
-            }
-            if (c2 == "/*") {
-                in_blk = 1; i += 2; continue
-            }
-            if (c == "\"" || c == "\x27") {
-                str_q = c
-                out = out " "
-                i++
-                continue
-            }
-            out = out c
-            i++
-        }
-        print out
-    }
-    ' "${cu_file}" > "${cu_clean}"
-
-    if grep -qE '(\b([A-Z0-9_]*CHECK[A-Z0-9_]*|assert|[A-Z0-9_]*ASSERT[A-Z0-9_]*|[A-Z0-9_]*FAIL[A-Z0-9_]*|max_err|max_abs|rel_l2|tol|err|[A-Z0-9_]*EXPECT[A-Z0-9_]*)\b|exit[[:space:]]*\([[:space:]]*1[[:space:]]*\))' "${cu_clean}"; then
-        awk '
-        {
-            s = $0
-            while (match(s, /es_[a-zA-Z0-9_]+[[:space:]]*\(/)) {
-                sym = substr(s, RSTART, RLENGTH)
-                sub(/[[:space:]]*\($/, "", sym)
-                print sym
-                s = substr(s, RSTART + RLENGTH)
-            }
-        }
-        ' "${cu_clean}" >> "${CUDA_COVERED_SYMS}"
-    else
-        echo "${cu_file}" >> "${CUDA_NO_ASSERT_FILES}"
-    fi
-done < "${CUDA_TEST_FILES}"
-
-sort -u -o "${CUDA_COVERED_SYMS}" "${CUDA_COVERED_SYMS}"
-
-CUDA_MISSING="${WORK_TMP}/cuda_missing.txt"
-awk '
-NR == FNR {
-    cov[$1] = 1
-    next
-}
-{
-    if (!($1 in cov)) {
-        print $1
-    }
-}
-' "${CUDA_COVERED_SYMS}" "${CUDA_EXPORTS}" > "${CUDA_MISSING}"
-
-CUDA_MISSING_COUNT=$(wc -l < "${CUDA_MISSING}" | tr -d ' ')
-CUDA_COVERED_COUNT=$((CUDA_EXPORT_TOTAL - CUDA_MISSING_COUNT))
-
-echo "=== Check 2: CUDA Kernel Test Depth (es_* in test_*.cu) ==="
-echo "  TOTAL CUDA es_* kernels: ${CUDA_COVERED_COUNT}/${CUDA_EXPORT_TOTAL} (missing: ${CUDA_MISSING_COUNT})"
-
-if [[ -s "${CUDA_NO_ASSERT_FILES}" ]]; then
-    echo "  WARNING: CUDA test files without recognized assertions (excluded from coverage):"
-    sed 's/^/    /' "${CUDA_NO_ASSERT_FILES}"
-    OVERALL_FAIL=1
-fi
-
-if [[ "${CUDA_MISSING_COUNT}" -gt 0 ]]; then
-    echo "  Uncovered CUDA es_* kernels:"
-    sed 's/^/    /' "${CUDA_MISSING}"
-    OVERALL_FAIL=1
-fi
-
-if [[ "${OVERALL_FAIL}" -ne 0 ]]; then
-    if [[ "${REPORT_ONLY}" -eq 1 ]]; then
-        echo "VERDICT: REPORT-ONLY (gaps remain: V=${V_MISSING_COUNT}, CUDA=${CUDA_MISSING_COUNT})"
-        exit 0
-    fi
-    echo "VERDICT: RED (symbol-level coverage gaps: V=${V_MISSING_COUNT}, CUDA=${CUDA_MISSING_COUNT})" >&2
-    exit 1
-fi
-
-echo "VERDICT: GREEN (V=${V_COVERED}/${V_PUB_TOTAL}, CUDA=${CUDA_COVERED_COUNT}/${CUDA_EXPORT_TOTAL})"
-exit 0
+"${ES_GATE_SCAN}" symbol-coverage "${STAGE_TMP}" "${SCAN_ARGS[@]}"

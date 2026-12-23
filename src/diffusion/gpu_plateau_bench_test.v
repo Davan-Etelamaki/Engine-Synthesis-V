@@ -1315,6 +1315,8 @@ fn test_plateau_bench_all_8_arches() {
 			}
 		}
 
+		assert asc.rounds.len + arch_rounds.len >= rounds && asc.parity_failures == 0
+		assert arch_rounds.len == rounds
 		for r_val in arch_rounds {
 			r := PbRound{
 				...r_val
@@ -1331,6 +1333,10 @@ fn test_plateau_bench_all_8_arches() {
 		sc.architectures[spec.name] = asc
 	}
 	sc.parity_failures = total_pf
+	assert ordered_names.len == specs.len && ordered_names.len > 0
+	for name in ordered_names {
+		assert sc.architectures[name].rounds.len >= rounds
+	}
 
 	vram_after, _ := cuda.mem_info_bytes() or {
 		panic('gpu_plateau_bench: post mem_info_bytes failed: ${err}')

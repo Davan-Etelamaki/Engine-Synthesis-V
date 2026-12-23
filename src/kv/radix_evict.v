@@ -230,44 +230,20 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []RadixEvictVictim{}
 	}
-	rt.ensure_lru_heap()
-	n_nodes := rt.nodes.len
-	mut victims := []RadixEvictVictim{cap: need_pages}
-	mut skipped_pinned := []int{}
-	for victims.len < need_pages && rt.lru_heap.len > 0 {
-		top := rt.lru_heap_pop_min()
-		best_idx := top.node_idx
-		if best_idx <= 0 || best_idx >= n_nodes {
+	// Offload-aware GDSF eviction is the canonical leaf-victim selector; the
+	// victim is then marked RAM-offloaded with its caller-supplied content hash.
+	gres := rt.evict_vram_gdsf(need_pages, GdsfEvictConfig{})
+	mut victims := []RadixEvictVictim{cap: gres.victims.len}
+	for v in gres.victims {
+		if v.node_idx <= 0 || v.node_idx >= rt.nodes.len || !rt.nodes[v.node_idx].alive {
 			continue
 		}
-		if !rt.nodes[best_idx].alive || rt.nodes[best_idx].page_id < 0
-			|| rt.nodes[best_idx].vram_child_count > 0 {
-			continue
-		}
-		if rt.nodes[best_idx].ref_count > 0 {
-			skipped_pinned << best_idx
-			continue
-		}
-		pid := rt.nodes[best_idx].page_id
-		bh := rt.nodes[best_idx].block_hash
-		ckpt_id := rt.nodes[best_idx].gdn_checkpoint_id
-		raw_ph := phash_fn(best_idx, bh)
+		raw_ph := phash_fn(v.node_idx, v.block_hash)
 		ph := if raw_ph == 0 { u64(1) } else { raw_ph }
-		victims << RadixEvictVictim{
-			node_idx:          best_idx
-			page_id:           pid
-			block_hash:        bh
-			gdn_checkpoint_id: ckpt_id
+		if !rt.mark_node_offloaded_ram(v.node_idx, ph) {
+			continue
 		}
-		rt.nodes[best_idx].page_id = -1
-		_ = rt.mark_node_offloaded_ram(best_idx, ph)
-		if rt.total_pages > 0 {
-			rt.total_pages--
-		}
-		rt.on_node_vram_removed(best_idx)
-	}
-	for sidx in skipped_pinned {
-		rt.lru_heap_upsert(sidx)
+		victims << v
 	}
 	return victims
 }

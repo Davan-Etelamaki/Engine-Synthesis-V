@@ -13,8 +13,20 @@ import net
 import net.http
 import os
 import scheduler
+
 import server
 import sync.stdatomic
+
+fn helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+	if inp.is_prefill {
+		return scheduler.ForwardVerifyOutput{}
+	}
+	return scheduler.ForwardVerifyOutput{
+		accepted_count: 0
+		next_token:     u32(7)
+		finished:       false
+	}
+}
 
 // =============================================================================
 // Shared test helpers (pure CPU / loopback, zero sleeps, zero hardcoded hosts)
@@ -413,6 +425,7 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 	assert single_hits == 1
 	assert outs1[0].prefill_toks == 4
 	sched.clear_forward_fn()
+	sched.set_forward_fn(helper_sched_default_forward)
 
 	// Disable wall-clock time-share debt yielding so prefill-to-decode handoff
 	// is deterministic under parallel test load.

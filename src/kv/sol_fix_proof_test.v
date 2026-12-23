@@ -512,11 +512,18 @@ fn test_radix_tree_set_cache_salt_unpins_tier_pt_pages() {
 	assert pt.pages[p0].ref_count == 2
 	assert pt.pages[p1].ref_count == 2
 
+	mut evicted_ckpts := []int{}
+	evicted_ptr := &evicted_ckpts
 	mut rt := new_radix_tree()
 	rt.tier_pt = &pt
+	rt.on_evict_gdn_ckpt = fn [evicted_ptr] (ckpt_id int) {
+		unsafe {
+			(*evicted_ptr) << ckpt_id
+		}
+	}
 	rt.set_cache_salt(u64(0x1111), 'lora_a', 'nvfp4')
 	_, _ = rt.insert_prefix_with_state_tracked([u32(1), 2, 3, 4, 5, 6, 7, 8], [p0, p1],
-		4, -1, 0)
+		4, 42, 0)
 	_ = rt.compact_interior_checkpoints()
 	rt.gdsf_clock = 5.0
 	rt.last_replaced_ckpt = 9
@@ -527,6 +534,8 @@ fn test_radix_tree_set_cache_salt_unpins_tier_pt_pages() {
 	assert rt.cached_pages() == 0
 	assert rt.gdsf_clock == 0.0
 	assert rt.last_replaced_ckpt == -1
+	assert evicted_ckpts == [42]
+	assert rt.discarded_gdn_ckpts == [42]
 }
 
 fn test_gdn_milestone_contains_and_evict_slot_disk_keys() {
@@ -598,4 +607,31 @@ fn test_enforce_os_ram_floor_retains_ram_on_demote_failure() {
 	assert evicted == 0
 	assert ph in pt.ram_pages
 	assert pt.ram_bytes_used == 1024
+}
+
+fn test_user_branch_nodes_for_pages_spares_primary_and_compacted() {
+	mut rt := new_radix_tree()
+	// Shared root [1..4] -> page 100; ub_leaf -> page 101 (+ compacted 201); norm_leaf -> page 102.
+	ub_leaf := rt.insert_prefix_with_state([u32(1), 2, 3, 4, 10, 11, 12, 13], [100, 101], 4,
+		-1, 0)
+	norm_leaf := rt.insert_prefix_with_state([u32(1), 2, 3, 4, 20, 21, 22, 23], [100, 102], 4,
+		-1, 0)
+	assert ub_leaf > 0 && norm_leaf > 0
+	rt.nodes[ub_leaf].compacted_page_ids = [201]
+	rt.total_pages++
+
+	mut pt := new_page_table(8, 4, false, false)
+	pt.mark_user_branch_pages([201], true)
+	ub_nodes := rt.user_branch_nodes_for_pages(pt.user_branch_pages)
+	assert ub_leaf in ub_nodes
+	assert norm_leaf !in ub_nodes
+
+	policy := PrefixEvictPolicy{
+		bytes_per_page:          262144
+		spare_user_branch_depth: 1
+	}
+	ev, _ := rt.evict_value_per_byte_with_checkpoints(1, policy, ub_nodes)
+	assert ev == [102]
+	assert rt.nodes[ub_leaf].alive
+	assert !rt.nodes[norm_leaf].alive
 }

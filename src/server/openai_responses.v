@@ -169,6 +169,18 @@ fn (mut st ResponsesStreamState) emit(send_event fn (string, string) bool, ev_ty
 	return true
 }
 
+fn (mut st ResponsesStreamState) emit_checked(send_event fn (string, string) bool, ev_type string, body_fields string, resp_id string) {
+	if !st.emit(send_event, ev_type, body_fields) {
+		eprintln('[engine-synthesis] /v1/responses warn=sse_emit_failed event=${ev_type} resp_id=${resp_id}')
+	}
+}
+
+fn (mut st ResponsesStreamState) close_active_item_checked(send_event fn (string, string) bool, item_status string, resp_id string) {
+	if !st.close_active_item(send_event, item_status) {
+		eprintln('[engine-synthesis] /v1/responses warn=close_active_item_failed status=${item_status} resp_id=${resp_id}')
+	}
+}
+
 fn (mut st ResponsesStreamState) flush_delta(send_event fn (string, string) bool) bool {
 	if st.coal_sb.len == 0 { return true }
 	kind, id, idx := st.coal_kind, st.coal_id, st.coal_idx
@@ -549,11 +561,11 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 
 	if status == 'failed' {
 		if st.active_type.len > 0 || st.tc_streaming {
-			_ = st.close_active_item(send_event, 'incomplete')
+			st.close_active_item_checked(send_event, 'incomplete', resp_id)
 		}
 		fail_out_json := st.completed_items.join(',')
 		fail_resp := resp_object_json(resp_id, created, prep.model_name, status, '', err_msg, fail_out_json, st.text_sb.str(), usage_json, prep.previous_response_id, prep.store_flag)
-		_ = st.emit(send_event, 'response.failed', '"error":{"type":"error","message":${jstr(err_msg)},"code":${jstr(err_code)}},"response":${fail_resp}')
+		st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":${jstr(err_msg)},"code":${jstr(err_code)}},"response":${fail_resp}', resp_id)
 		return StoredResponse{
 			id:                   resp_id
 			created_at:           created
@@ -570,7 +582,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 
 	item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
 	if st.active_type.len > 0 || st.tc_streaming {
-		_ = st.close_active_item(send_event, item_status)
+		st.close_active_item_checked(send_event, item_status, resp_id)
 	}
 	if !prep.tool_choice_none && st.tool_calls.len == 0 && st.text_sb.len > 0 && prep.tools.len > 0 {
 		raw_txt := st.text_sb.str()
@@ -607,21 +619,21 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 					return StoredResponse{}, 'error', 0, 0, esv_step, false
 				}
 				raw_inp := extract_custom_tool_input(tc, args_json)
-				_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"input":"","status":"in_progress"}')
-				_ = st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(ctc_id)},"output_index":${idx},"delta":${jstr(raw_inp)}')
-				_ = st.emit(send_event, 'response.custom_tool_call_input.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"input":${jstr(raw_inp)}')
+				st.emit_checked(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"input":"","status":"in_progress"}', resp_id)
+				st.emit_checked(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(ctc_id)},"output_index":${idx},"delta":${jstr(raw_inp)}', resp_id)
+				st.emit_checked(send_event, 'response.custom_tool_call_input.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"input":${jstr(raw_inp)}', resp_id)
 				ctc_item := resp_custom_tool_call_item_json(ctc_id, call_id, tc.name, raw_inp, item_status)
-				_ = st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"item":${ctc_item}')
+				st.emit_checked(send_event, 'response.output_item.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"item":${ctc_item}', resp_id)
 				st.completed_items << ctc_item
 			} else {
 				fc_id := h.next_hex_id('fc') or {
 					return StoredResponse{}, 'error', 0, 0, esv_step, false
 				}
-				_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"arguments":"","status":"in_progress"}')
-				_ = st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(args_json)}')
-				_ = st.emit(send_event, 'response.function_call_arguments.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"arguments":${jstr(args_json)}')
+				st.emit_checked(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"arguments":"","status":"in_progress"}', resp_id)
+				st.emit_checked(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(args_json)}', resp_id)
+				st.emit_checked(send_event, 'response.function_call_arguments.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"arguments":${jstr(args_json)}', resp_id)
 				fc_item := resp_function_call_item_json(fc_id, call_id, tc.name, args_json, item_status)
-				_ = st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"item":${fc_item}')
+				st.emit_checked(send_event, 'response.output_item.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"item":${fc_item}', resp_id)
 				st.completed_items << fc_item
 			}
 			st.output_index++
@@ -632,12 +644,12 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			return StoredResponse{}, 'error', 0, 0, esv_step, false
 		}
 		idx := st.output_index
-		_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}')
-		_ = st.emit(send_event, 'response.content_part.added', '"item_id":${jstr(msg_id)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}')
+		st.emit_checked(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}', resp_id)
+		st.emit_checked(send_event, 'response.content_part.added', '"item_id":${jstr(msg_id)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}', resp_id)
 		st.active_type = 'message'
 		st.active_id = msg_id
 		st.active_sb = strings.new_builder(16)
-		_ = st.close_active_item(send_event, item_status)
+		st.close_active_item_checked(send_event, item_status, resp_id)
 	}
 
 	output_json := st.completed_items.join(',')
@@ -674,9 +686,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 
 	final_resp := resp_object_json(resp_id, created, prep.model_name, status, inc_reason, '', output_json, output_text, usage_json, prep.previous_response_id, prep.store_flag)
 	if status == 'incomplete' {
-		_ = st.emit(send_event, 'response.incomplete', '"response":${final_resp}')
+		st.emit_checked(send_event, 'response.incomplete', '"response":${final_resp}', resp_id)
 	} else {
-		_ = st.emit(send_event, 'response.completed', '"response":${final_resp}')
+		st.emit_checked(send_event, 'response.completed', '"response":${final_resp}', resp_id)
 	}
 	return rec, finish_reason, prompt_toks, comp_toks, esv_step, true
 }
@@ -930,6 +942,9 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 	created := time.now().unix()
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
+	defer {
+		finalize_sse_stream(mut conn, mut emit)
+	}
 	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool { return is_tcp_peer_closed(conn_ptr) }
 	prep.fwd_extras.on_keepalive = fn [mut emit, mut conn_ptr] () bool {
 		if !emit.headers_sent {
@@ -956,15 +971,22 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 			write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
 		} else {
 			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n') or {}
-			write_sse_end(mut conn) or {}
+			finalize_sse_stream(mut conn, mut emit)
 		}
 		return
 	}
-	if !emit.write_ok || !emit.headers_sent {
-		if !emit.write_ok && ok {
+	if !emit.write_ok {
+		if ok {
 			eprintln('[engine-synthesis] /v1/responses sse_write_failed resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
 		}
 		return
 	}
-	write_sse_end(mut conn) or {}
+	if !emit.headers_sent {
+		write_sse_headers(mut conn) or {
+			emit.write_ok = false
+			return
+		}
+		emit.headers_sent = true
+	}
+	finalize_sse_stream(mut conn, mut emit)
 }

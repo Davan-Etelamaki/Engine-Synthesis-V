@@ -4,6 +4,7 @@ import encoding.binary
 import json2
 import math
 import os
+import sync
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -458,11 +459,11 @@ pub:
 
 pub struct PleTable {
 pub:
-	file_path     string
-	data_offset   u64
-	hot_rows_cap  int
 	markov_active bool
 pub mut:
+	hot_rows_cap      int
+	file_path         string
+	data_offset       u64
 	file_open         bool
 	fd                os.File
 	mmap_ptr          voidptr
@@ -489,6 +490,8 @@ pub mut:
 	bf16_miss_sets    []int
 	bf16_raw_scratch  []u8
 	vram_hot_ptrs     map[u32]voidptr
+	vram_hot_order    []u32
+	vram_hot_mu       &sync.Mutex = sync.new_mutex()
 	tick              u64
 	markov_counts     map[u32]map[u32]u32
 	markov_top        map[u32][]u32
@@ -516,6 +519,11 @@ pub mut:
 	head_offsets      []i64
 	layer_multipliers []i64
 	head_bias_f16     []u16
+	// FITQ-backed tables keep the decoded f16/bf16 row payload in memory
+	// (concatenated shards at fitq_shard_offsets) instead of mmapping a file.
+	fitq_backed       bool
+	fitq_rows         []u8
+	fitq_shard_offsets []u64
 }
 
 fn safetensors_dtype_width(dtype string) !u64 {

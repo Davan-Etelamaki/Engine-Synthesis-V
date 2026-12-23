@@ -215,7 +215,7 @@ fn test_qwen21_vae_rgba_alpha_preservation_mid_attn_and_nan_reject() {
 		d := int(dec_op[i * 4 + 3]) - int(dec_tr[i * 4 + 3])
 		alpha_delta += if d >= 0 { d } else { -d }
 	}
-	assert alpha_delta > 0
+	assert alpha_delta > 0 && alpha_delta <= 255 * 64
 
 	// Reject NaN/Inf latent at decode boundary.
 	mut bad_lat := z_op.clone()
@@ -427,7 +427,7 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 		d := int(px_tc[i]) - int(px_no[i])
 		px_delta += if d >= 0 { d } else { -d }
 	}
-	assert px_delta > 0, 'decoder time_conv residual branch must affect decoded pixels'
+	assert px_delta > 0 && px_delta <= 255 * 8 * 8 * 4, 'decoder time_conv residual branch must affect decoded pixels (got ${px_delta})'
 
 	// Staged spatial factor mismatch must fail-fast.
 	bad_cfg := QwenVaeConfig{

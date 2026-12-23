@@ -377,6 +377,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	}
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
+	defer {
+		finalize_sse_stream(mut conn, mut emit)
+	}
 
 	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
 		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
@@ -434,11 +437,13 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	has_ckpts := ckpt_positions.len > 0
 
 	on_start := fn [mut emit, mut conn_ptr, msg_id, model_name, est_cached_prefix, has_ckpts] (prompt_toks int) bool {
-		write_sse_headers(mut conn_ptr) or {
-			emit.write_ok = false
-			return false
+		if !emit.headers_sent {
+			write_sse_headers(mut conn_ptr) or {
+				emit.write_ok = false
+				return false
+			}
+			emit.headers_sent = true
 		}
-		emit.headers_sent = true
 		cache_create := if has_ckpts && prompt_toks > est_cached_prefix {
 			prompt_toks - est_cached_prefix
 		} else {
@@ -453,6 +458,8 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		return true
 	}
 	anth_tc_none := is_anthropic_tool_choice_none(req_map)
+	wire_dialect_len := (req_map['wire_dialect'] or { json2.Any('') }).str().len
+	capture_fallback_content := !anth_tc_none && (tools.len > 0 || wire_dialect_len > 0)
 	mut srv_buf := &StreamServerToolBuf{}
 	srv_tools_on := cfg.server_tools_enabled
 	mut tc_live := false
@@ -464,9 +471,8 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	mut tc_closed_name := ''
 	mut tc_closed_name_ptr := &tc_closed_name
 	mut tc_arg_st := &StreamedToolArgState{}
-	mut stream_content_sb := strings.new_builder(256)
-	mut stream_content_ptr := &stream_content_sb
-	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_live_ptr, mut tc_name_ptr, mut tc_closed_by_delta_ptr, mut tc_closed_name_ptr, mut tc_arg_st, mut stream_content_ptr, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools] (d cognition.StreamDelta) bool {
+	mut stream_content := &StreamFallbackCapture{}
+	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_live_ptr, mut tc_name_ptr, mut tc_closed_by_delta_ptr, mut tc_closed_name_ptr, mut tc_arg_st, mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools, capture_fallback_content] (d cognition.StreamDelta) bool {
 		emit.out_sb.go_back_to(0)
 		if d.reasoning.len > 0 {
 			if emit.blk_type != 'thinking' {
@@ -485,7 +491,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			emit.out_sb.write_string('}}\n\n')
 		}
 		if d.content.len > 0 {
-			stream_content_ptr.write_string(d.content)
+			if capture_fallback_content {
+				stream_content.append(d.content)
+			}
 			if emit.blk_type != 'text' {
 				if emit.blk_type.len > 0 {
 					if emit.blk_type == 'thinking' {
@@ -654,7 +662,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			write_http_response(mut conn, anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded'), false) or {}
 		} else {
 			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded"}}\n\n') or {}
-			write_sse_end(mut conn) or {}
+			finalize_sse_stream(mut conn, mut emit)
 		}
 		return
 	}
@@ -663,12 +671,19 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			write_http_response(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'Inference engine fault'), false) or {}
 		} else {
 			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Inference engine fault"}}\n\n') or {}
-			write_sse_end(mut conn) or {}
+			finalize_sse_stream(mut conn, mut emit)
 		}
 		return
 	}
 	if !emit.write_ok {
 		return
+	}
+	if !emit.headers_sent {
+		write_sse_headers(mut conn) or {
+			emit.write_ok = false
+			return
+		}
+		emit.headers_sent = true
 	}
 	mut stop_reason := if matched_stop.len > 0 {
 		'stop_sequence'
@@ -695,22 +710,8 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		emit.blk_type = ''
 		emit.tool_idx++
 		tc_live = false
-	} else if !anth_tc_none && emit.tool_idx == 0 && stream_content_sb.len > 0 && (tools.len > 0 || (req_map['wire_dialect'] or { json2.Any('') }).str().len > 0) {
-		raw_txt := stream_content_sb.str()
-		mut rec_tcs := []cognition.ParsedToolCall{}
-		if tools.len > 0 {
-			anth_hist := extract_recent_tool_history(msgs)
-			rep_tcs, _, any_rep := finalize_tool_calls_with_repair(rec_tcs, raw_txt, finish_reason, tools, anth_hist)
-			if any_rep {
-				rec_tcs = rep_tcs.clone()
-			}
-		}
-		if rec_tcs.len == 0 {
-			_, _, wd_tcs := apply_nonstream_wire_dialect(req_map, raw_txt, '', true, anth_tc_none, allow_parallel_tools)
-			if wd_tcs.len > 0 {
-				rec_tcs = wd_tcs.clone()
-			}
-		}
+	} else if capture_fallback_content && emit.tool_idx == 0 && stream_content.len() > 0 {
+		rec_tcs := collect_stream_fallback_tool_calls(mut stream_content, tools, finish_reason, msgs, req_map, anth_tc_none, allow_parallel_tools, msg_id, '/v1/messages')
 		for tc in rec_tcs {
 			if !allow_parallel_tools && emit.tool_idx >= 1 {
 				break
@@ -746,5 +747,5 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 	sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
 	write_sse_chunk(mut conn, sb.str()) or { return }
-	write_sse_end(mut conn) or {}
+	finalize_sse_stream(mut conn, mut emit)
 }

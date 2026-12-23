@@ -834,8 +834,8 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
 
 namespace es_internal_sealkv {
 
-bool get_splitkv_buffers(float** out_m, float** out_l, float** out_o) {
-    SealKvSplitScratch* ws = get_splitkv_scratch(nullptr);
+bool get_splitkv_buffers(cudaStream_t stream, float** out_m, float** out_l, float** out_o) {
+    SealKvSplitScratch* ws = get_splitkv_scratch(stream);
     if (!ws) return false;
     *out_m = ws->m;
     *out_l = ws->l;
@@ -916,6 +916,14 @@ void es_set_sealkv_max_splits(int32_t max_splits) {
     g_sealkv_max_splits.store(max_splits, std::memory_order_relaxed);
 }
 
+
+extern "C" es_status_t es_sealkv_prewarm_scratch(es_stream_t stream) {
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    if (es_internal::es_is_stream_capturing(cu_stream)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    return get_splitkv_scratch(cu_stream) ? ES_OK : ES_ERR_CUDA;
+}
 
 es_status_t es_nvfp4_paged_attn_decode(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,

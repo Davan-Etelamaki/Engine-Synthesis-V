@@ -291,6 +291,10 @@ fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
 		}
 	}
 	if !cuda_mapped {
+		reserved := cuda.reserve_host_ram(alloc_sz, 'kv.host_kv_stream.alloc_slab')!
+		defer {
+			cuda.release_host_ram_reservation(reserved)
+		}
 		rc := C.posix_memalign(&ptr, host_kv_slab_bytes, alloc_sz)
 		if rc != 0 || ptr == unsafe { nil } {
 			return error('posix_memalign failed for 2 MiB host KV slab (rc=${rc})')

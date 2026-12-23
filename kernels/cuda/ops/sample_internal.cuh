@@ -199,6 +199,9 @@ struct SampleRowState {
     uint32_t shift;
     uint32_t cnt_above;
     uint32_t cnt_in_bin;
+    int32_t tie_cutoff_id;
+    int32_t tie_cutoff_cta;
+    uint32_t tie_rem_in_cta;
     uint32_t done;
     uint32_t refine_done;
 };
@@ -208,6 +211,11 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     if (u == 0x80000000u) u = 0u;
     uint32_t mask = (uint32_t)(-((int32_t)(u >> 31))) | 0x80000000u;
     return u ^ mask;
+}
+
+__device__ __forceinline__ float ordered_u32_to_float(uint32_t o) {
+    uint32_t mask = ((o >> 31) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(o ^ mask);
 }
 
 __device__ __forceinline__ uint32_t calc_hist_shift(uint32_t diff) {

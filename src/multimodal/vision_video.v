@@ -221,13 +221,30 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 		C.posix_spawn_file_actions_destroy(&actions)
 	}
 	dev_null := '/dev/null'
-	_ = C.posix_spawn_file_actions_addopen(&actions, 0, dev_null.str, C.O_RDONLY, u32(0))
-	_ = C.posix_spawn_file_actions_adddup2(&actions, out_wr, 1)
-	_ = C.posix_spawn_file_actions_adddup2(&actions, err_wr, 2)
-	_ = C.posix_spawn_file_actions_addclose(&actions, out_rd)
-	_ = C.posix_spawn_file_actions_addclose(&actions, out_wr)
-	_ = C.posix_spawn_file_actions_addclose(&actions, err_rd)
-	_ = C.posix_spawn_file_actions_addclose(&actions, err_wr)
+	mut fa_rc := C.posix_spawn_file_actions_addopen(&actions, 0, dev_null.str, C.O_RDONLY, u32(0))
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_adddup2(&actions, out_wr, 1)
+	}
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_adddup2(&actions, err_wr, 2)
+	}
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_addclose(&actions, out_rd)
+	}
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_addclose(&actions, out_wr)
+	}
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_addclose(&actions, err_rd)
+	}
+	if fa_rc == 0 {
+		fa_rc = C.posix_spawn_file_actions_addclose(&actions, err_wr)
+	}
+	if fa_rc != 0 {
+		C.close(out_wr)
+		C.close(err_wr)
+		return error('posix_spawn_file_actions setup failed (rc=${fa_rc})')
+	}
 
 	mut argv_strs := []string{cap: args.len + 1}
 	argv_strs << bin
@@ -273,8 +290,14 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 				n := C.read(out_rd, &tmp[0], u64(tmp.len))
 				if n > 0 {
 					if out_buf.len + int(n) > eff_max_out {
-						_ = C.kill(pid, C.SIGKILL)
-						_ = C.waitpid(pid, &status, 0)
+						kill_rc := C.kill(pid, C.SIGKILL)
+						if kill_rc != 0 {
+							eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed on stdout overflow: rc=${kill_rc}')
+						}
+						wait_rc := C.waitpid(pid, &status, 0)
+						if wait_rc < 0 {
+							eprintln('[multimodal.video] waitpid(${pid}) failed after SIGKILL on stdout overflow')
+						}
 						return error('process ${bin} stdout exceeded ${eff_max_out} byte limit (killed with SIGKILL)')
 					}
 					for i := 0; i < int(n); i++ {
@@ -358,8 +381,14 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 
 		elapsed_ms := time.now().unix_milli() - start_ms
 		if elapsed_ms >= eff_timeout_ms {
-			_ = C.kill(pid, C.SIGKILL)
-			_ = C.waitpid(pid, &status, 0)
+			kill_rc := C.kill(pid, C.SIGKILL)
+			if kill_rc != 0 {
+				eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed on timeout: rc=${kill_rc}')
+			}
+			wait_rc := C.waitpid(pid, &status, 0)
+			if wait_rc < 0 {
+				eprintln('[multimodal.video] waitpid(${pid}) failed after SIGKILL on timeout')
+			}
 			return error('process ${bin} timed out after ${eff_timeout_ms}ms (killed with SIGKILL)')
 		}
 		rem_ms := eff_timeout_ms - elapsed_ms
@@ -373,7 +402,21 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 			fd:     if err_eof { i32(-1) } else { err_rd }
 			events: i16(C.POLLIN)
 		}
-		_ = C.poll(&pfds[0], u64(2), wait_slice)
+		poll_rc := C.poll(&pfds[0], u64(2), wait_slice)
+		if poll_rc < 0 {
+			errno_val := C.errno
+			if errno_val != C.EINTR {
+				kill_rc := C.kill(pid, C.SIGKILL)
+				if kill_rc != 0 {
+					eprintln('[multimodal.video] kill(${pid}, SIGKILL) failed after poll error: rc=${kill_rc}')
+				}
+				wait_rc := C.waitpid(pid, &status, 0)
+				if wait_rc < 0 {
+					eprintln('[multimodal.video] waitpid(${pid}) failed after poll error')
+				}
+				return error('poll() failed while reading ${bin} pipes (errno=${errno_val})')
+			}
+		}
 	}
 	return error('unreachable')
 }

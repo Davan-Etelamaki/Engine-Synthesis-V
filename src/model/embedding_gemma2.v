@@ -149,8 +149,9 @@ pub fn eg2_num_kv_heads(idx int) int {
 // mean-pool over non-masked tokens -> embedding_projection (768x512) ->
 // L2 normalize -> optional MRL truncate+renorm. Retrieval prefixes (caller
 // substitutes placeholders):
+// Matches tokenizer.eg2_format_query('') and tokenizer.eg2_format_document('', '') (model card contract).
 pub const eg2_prefix_query = 'task: search result | query: '
-pub const eg2_prefix_passage = 'title: none | passage: '
+pub const eg2_prefix_passage = 'title: none | text: '
 
 // ---- S2/S3: Selective loader + Host/GPU encode_embeddings entrypoint --------
 

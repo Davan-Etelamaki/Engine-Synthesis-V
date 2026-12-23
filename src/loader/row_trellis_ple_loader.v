@@ -157,9 +157,21 @@ pub fn validate_trellis_v4_manifest(h &TrellisManifestHeader, engine_ver u32, ba
 	if h.manifest_crc32 != calc_crc {
 		return error('manifest CRC32 mismatch: stored=0x${h.manifest_crc32:08x} calc=0x${calc_crc:08x}')
 	}
-	for e_idx, cb in h.expert_codebooks {
+	for e_idx := 0; e_idx < h.expert_codebooks.len; e_idx++ {
+		cb := lookup_expert_codebook(h, e_idx)!
 		if cb > max_codebook_id {
 			return error('expert ${e_idx} codebook id ${cb} exceeds max ${max_codebook_id}')
+		}
+	}
+	mut rkeys := h.rotation_groups.keys()
+	rkeys.sort()
+	for i := 0; i < rkeys.len; i++ {
+		for j := i + 1; j < rkeys.len; j++ {
+			ga := h.rotation_groups[rkeys[i]]
+			gb := h.rotation_groups[rkeys[j]]
+			if ga != .none && ga == gb && !share_input_rotation(h, rkeys[i], rkeys[j]) {
+				return error('rotation group consistency error for ${rkeys[i]} and ${rkeys[j]}')
+			}
 		}
 	}
 	for ov in h.overlays {

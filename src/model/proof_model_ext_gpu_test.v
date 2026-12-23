@@ -345,7 +345,7 @@ fn test_qwen4_arenas_exp_and_specache_gpu() {
 
 	// qwen4_arenas.v: streams_row_capacity, should_pin_ssm_l2, apply_l2_persist_mode,
 	// dynamic_slots_for_reserve, reallocate_kv_gdn_arenas, init_green_context_pair
-	assert m.streams_row_capacity() >= 0
+	assert m.streams_row_capacity() > 0 && m.streams_row_capacity() <= 1 << 30
 	// Hysteresis: currently_pinned=true, batch=4 wants unpin -> needs 4 consecutive steps.
 	p1, d1 := should_pin_ssm_l2(4, true, 0)
 	assert p1 == true && d1 == 1
@@ -397,6 +397,9 @@ fn test_qwen4_arenas_exp_and_specache_gpu() {
 	assert m.has_vision_encoder() == false
 	if _ := m.encode_image_url('data:image/png;base64,AAAA') {
 		assert false, 'expected encode_image_url to fail without vision encoder'
+	}
+	if _ := m.encode_images_urls(['data:image/png;base64,AAAA']) {
+		assert false, 'expected encode_images_urls to fail without vision encoder'
 	}
 	vs, vimg, ve := m.vision_token_ids()
 	assert vs == u32(248053) && vimg == u32(248056) && ve == u32(248054)
@@ -1031,4 +1034,147 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	}, m.streams.compute)
 	assert rc_vq == 0
 	assert cuda.stream_synchronize(m.streams.compute) == 0
+}
+
+// 3. DFlash MLP fp8 encoding is resolved once at load/quantize, never re-read
+// per forward call, and the E4M3 opt-in path still produces E4M3 weights.
+fn test_dflash_mlp_fp8_encoding_resolved_across_env_change() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	prev_env := os.getenv('ES_DFLASH_MLP_FP8_E4M3')
+	defer {
+		if prev_env.len == 0 {
+			os.unsetenv('ES_DFLASH_MLP_FP8_E4M3')
+		} else {
+			os.setenv('ES_DFLASH_MLP_FP8_E4M3', prev_env, true)
+		}
+	}
+	tmp_base := gpucov4_temp_dir('dflash_enc') or {
+		assert false, 'mkdir failed: ${err}'
+		return
+	}
+	defer {
+		os.rmdir_all(tmp_base) or {}
+	}
+	cfg_txt := '{"model_type":"dflash","num_hidden_layers":1,"hidden_size":4,"intermediate_size":4,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":4,"block_size":4}'
+	tiny_bf16 := gpucov4_u16_bytes([]u16{len: 16, init: u16(0x3f80)})
+	req_names := [
+		'fc.weight',
+		'hidden_norm.weight',
+		'norm.weight',
+		'candidate_selector.hidden_projection.weight',
+		'candidate_selector.predecessor_codebook',
+		'candidate_selector.successor_codebook',
+		'layers.0.input_layernorm.weight',
+		'layers.0.post_attention_layernorm.weight',
+		'layers.0.self_attn.q_proj.weight',
+		'layers.0.self_attn.k_proj.weight',
+		'layers.0.self_attn.v_proj.weight',
+		'layers.0.self_attn.o_proj.weight',
+		'layers.0.self_attn.q_norm.weight',
+		'layers.0.self_attn.k_norm.weight',
+		'layers.0.attention_conv.base_kernel',
+		'layers.0.attention_conv.kernel_projection.weight',
+		'layers.0.mlp_conv.base_kernel',
+		'layers.0.mlp_conv.kernel_projection.weight',
+		'layers.0.mlp.gate_proj.weight',
+		'layers.0.mlp.up_proj.weight',
+		'layers.0.mlp.down_proj.weight',
+	]
+	mut dir_i8 := os.join_path(tmp_base, 'int8')
+	os.mkdir_all(dir_i8) or {
+		assert false, 'mkdir int8 failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(dir_i8, 'config.json'), cfg_txt) or {
+		assert false, 'write dflash config failed: ${err}'
+		return
+	}
+	mut tensors_i8 := []GpuCov4Tensor{cap: req_names.len}
+	for tname in req_names {
+		tensors_i8 << GpuCov4Tensor{
+			name:  tname
+			dtype: 'BF16'
+			shape: [i64(4), 4]
+			data:  tiny_bf16
+		}
+	}
+	gpucov4_write_st(os.join_path(dir_i8, 'model.safetensors'), tensors_i8) or {
+		assert false, 'write dflash safetensors failed: ${err}'
+		return
+	}
+	// Default INT8 path: env unset/0 at load resolves to INT8 once.
+	os.setenv('ES_DFLASH_MLP_FP8_E4M3', '0', true)
+	mut d_i8 := load_dflash_drafter(dir_i8, false) or {
+		assert false, 'load_dflash_drafter int8 failed: ${err}'
+		return
+	}
+	defer {
+		d_i8.close()
+	}
+	d_i8.load_gpu_weights(false) or {
+		assert false, 'dflash load_gpu_weights int8 failed: ${err}'
+		return
+	}
+	assert d_i8.mlp_fp8_encoding == .int8
+	assert d_i8.mlp_fp8_encoding_resolved
+	assert d_i8.mlp_fp8_weights_quantized
+	assert d_i8.mlp_fp8_weight_encoding == .int8
+	// 1.0 bf16 row quantized to signed INT8 with row scale ~1/127 => byte 127.
+	mut q_i8 := [u8(0)]
+	assert cuda.memcpy_sync(q_i8.data, d_i8.layers[0].gate_proj_fp8, 1,
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert q_i8[0] == u8(127)
+
+	// Flip the environment AFTER quantize: stored encoding, weight bytes, and
+	// the graph key source stay INT8; the forward mismatch guard rejects E4M3.
+	os.setenv('ES_DFLASH_MLP_FP8_E4M3', '1', true)
+	assert d_i8.mlp_fp8_encoding == .int8
+	assert d_i8.mlp_fp8_weight_encoding == .int8
+	mut q_i8_after := [u8(0)]
+	assert cuda.memcpy_sync(q_i8_after.data, d_i8.layers[0].gate_proj_fp8, 1,
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert q_i8_after[0] == u8(127)
+	mut rejected := false
+	d_i8.set_mlp_fp8_encoding(.e4m3) or { rejected = true }
+	assert rejected
+	assert d_i8.mlp_fp8_encoding == .int8
+
+	// E4M3 opt-in path: env=1 at load resolves to E4M3 and quantizes E4M3 rows.
+	mut dir_fp8 := os.join_path(tmp_base, 'e4m3')
+	os.mkdir_all(dir_fp8) or {
+		assert false, 'mkdir e4m3 failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(dir_fp8, 'config.json'), cfg_txt) or {
+		assert false, 'write dflash config failed: ${err}'
+		return
+	}
+	gpucov4_write_st(os.join_path(dir_fp8, 'model.safetensors'), tensors_i8) or {
+		assert false, 'write dflash safetensors failed: ${err}'
+		return
+	}
+	os.setenv('ES_DFLASH_MLP_FP8_E4M3', '1', true)
+	mut d_fp8 := load_dflash_drafter(dir_fp8, false) or {
+		assert false, 'load_dflash_drafter e4m3 failed: ${err}'
+		return
+	}
+	defer {
+		d_fp8.close()
+	}
+	d_fp8.load_gpu_weights(false) or {
+		assert false, 'dflash load_gpu_weights e4m3 failed: ${err}'
+		return
+	}
+	assert d_fp8.mlp_fp8_encoding == .e4m3
+	assert d_fp8.mlp_fp8_weights_quantized
+	assert d_fp8.mlp_fp8_weight_encoding == .e4m3
+	// 1.0 bf16 row quantized to E4M3 with row scale ~1/448 => E4M3 448 = 0x7e.
+	mut q_fp8 := [u8(0)]
+	assert cuda.memcpy_sync(q_fp8.data, d_fp8.layers[0].gate_proj_fp8, 1,
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert q_fp8[0] == u8(0x7e)
+	// Changing the env to INT8 after quantize still keeps E4M3 state.
+	os.setenv('ES_DFLASH_MLP_FP8_E4M3', '0', true)
+	assert d_fp8.mlp_fp8_encoding == .e4m3
+	assert d_fp8.mlp_fp8_weight_encoding == .e4m3
 }

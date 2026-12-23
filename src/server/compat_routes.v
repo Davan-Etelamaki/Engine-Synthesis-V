@@ -641,8 +641,15 @@ fn (mut h Handler) handle_p3_audio_transcriptions(req http.Request) http.Respons
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/audio/transcriptions', 'method_not_allowed')
 	}
+	max_upload := multimodal.audio_max_upload_bytes()
+	// Size rejection MUST come before backend configuration/validation so an oversized
+	// body can never trigger backend work or be reported as an invalid_audio 400.
+	if req.data.len > max_upload * 2 + 64 * 1024 {
+		return err_resp(.request_entity_too_large, 'Audio payload exceeds size limit', 'payload_too_large')
+	}
 	mut wav_bytes := []u8{}
 	mut lang := 'en'
+	mut include_mel := false
 	if m := decode_json_object(req.data) {
 		b64 := (m['audio_base64'] or { m['file_base64'] or { json2.Any('') } }).str().trim_space()
 		if lv := m['language'] {
@@ -650,26 +657,60 @@ fn (mut h Handler) handle_p3_audio_transcriptions(req http.Request) http.Respons
 				lang = lv.str()
 			}
 		}
+		if ml := m['include_mel'] {
+			include_mel = ml.bool()
+		}
 		if b64.len > 0 {
-			wav_bytes = decode_base64_strict_capped(b64, 16 * 1024 * 1024) or {
-				return err_resp(.bad_request, err.msg(), 'invalid_audio_base64')
+			wav_bytes = decode_base64_strict_capped(b64, max_upload) or {
+				if err.msg().starts_with('decoded base64 payload exceeds') {
+					return err_resp(.request_entity_too_large, 'Audio payload exceeds size limit', 'payload_too_large')
+				}
+				return err_resp(.bad_request, 'Invalid audio_base64 payload', 'invalid_audio_base64')
 			}
 		}
 	} else if req.data.len >= 44 && req.data[0..4] == 'RIFF' {
+		if req.data.len > max_upload {
+			return err_resp(.request_entity_too_large, 'Audio payload exceeds size limit', 'payload_too_large')
+		}
 		wav_bytes = req.data.bytes()
 	}
 	if wav_bytes.len == 0 {
 		return err_resp(.bad_request, 'Provide audio_base64 JSON or raw RIFF/WAVE payload', 'missing_audio')
 	}
-	res := multimodal.transcribe_audio_wav(wav_bytes, lang) or {
-		return err_resp(.bad_request, err.msg(), 'invalid_audio')
+	if wav_bytes.len > max_upload {
+		return err_resp(.request_entity_too_large, 'Audio payload exceeds size limit', 'payload_too_large')
 	}
-	return json_resp(.ok, '{"text":${jstr(res.text)},"language":${jstr(res.language)},"duration":${res.duration_sec:.3f},"voiced_frames":${res.voiced_frames},"total_frames":${res.total_frames},"dmel_bands":${res.dmel_bands}}')
+	configured := multimodal.configure_asr_backend_from_env() or {
+		return err_resp(.bad_request, 'Audio transcription backend is unavailable', 'invalid_audio')
+	}
+	if !configured {
+		return err_resp(.bad_request, 'Audio transcription backend is unavailable', 'invalid_audio')
+	}
+	res := if include_mel {
+		multimodal.transcribe_audio_wav_with_options(wav_bytes, lang, true) or {
+			return err_resp(.bad_request, 'Audio transcription request failed', 'invalid_audio')
+		}
+	} else {
+		multimodal.transcribe_audio_wav(wav_bytes, lang) or {
+			return err_resp(.bad_request, 'Audio transcription request failed', 'invalid_audio')
+		}
+	}
+	return json_resp(.ok, '{"text":${jstr(res.text)},"language":${jstr(res.language)},"duration":${res.duration_sec:.3f},"sample_rate":${res.sample_rate},"voiced_frames":${res.voiced_frames},"total_frames":${res.total_frames},"include_mel":${include_mel},"mel_frames":${res.mel_frames},"mel_rms":${res.mel_rms:.6f}}')
 }
 
 fn (mut h Handler) handle_p3_audio_speech(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/audio/speech', 'method_not_allowed')
+	}
+	// Reject oversized bodies before backend configuration/validation.
+	if req.data.len > 1024 * 1024 {
+		return err_resp(.request_entity_too_large, 'TTS request body exceeds size limit', 'payload_too_large')
+	}
+	configured := multimodal.configure_tts_backend_from_env() or {
+		return err_resp(.bad_request, 'TTS backend is unavailable', 'tts_error')
+	}
+	if !configured {
+		return err_resp(.bad_request, 'TTS backend is unavailable', 'tts_error')
 	}
 	m := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
@@ -679,7 +720,7 @@ fn (mut h Handler) handle_p3_audio_speech(req http.Request) http.Response {
 	speed := if sv := m['speed'] { sv.f64() } else { 1.0 }
 	sr := if srv := m['sample_rate'] { srv.int() } else { 16000 }
 	wav := multimodal.synthesize_tts_lfm3_wav(inp, voice, sr, speed) or {
-		return err_resp(.bad_request, err.msg(), 'tts_error')
+		return err_resp(.bad_request, 'TTS synthesis request failed', 'tts_error')
 	}
 	mut resp := http.Response{
 		status_code: int(http.Status.ok)

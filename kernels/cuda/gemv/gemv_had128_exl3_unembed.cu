@@ -336,13 +336,20 @@ __device__ __forceinline__ half2 decode_pair_pmcgx(uint32_t w20, bool apply_e4m3
     return apply_e4m3 ? round_pair_e4m3(res) : res;
 }
 
-__device__ __forceinline__ half2 decode_pair_pmul1x(uint32_t w20, bool apply_e4m3 = true) {
+__device__ __forceinline__ half2 decode_pair_pmul1x(uint32_t w20, bool apply_e4m3 = true, bool exact_f16 = false) {
     const uint32_t x1 = w20 * 0x13755EC1u;
     const uint32_t x2 = w20 * 0xF8D9B559u;
     const uint32_t t0 = __byte_perm(x1, x2, 0x7610u);
     const uint32_t t1 = __byte_perm(x1, x2, 0x5432u);
     const uint32_t s0 = dp4a_u32(t0, 0x01010101u, 0x6400u);
     const uint32_t s1 = dp4a_u32(t1, 0x01010101u, 0x6400u);
+    if (exact_f16) {
+        // EXLR8 pmul1x-f16 is exactly (S_j - 510) * c, not mul1's fp16 fma.
+        const float c = 0.00676727294921875f;
+        const float v0 = static_cast<float>(static_cast<int>(s0) - 0x6400 - 510) * c;
+        const float v1 = static_cast<float>(static_cast<int>(s1) - 0x6400 - 510) * c;
+        return __floats2half2_rn(v0, v1);
+    }
     const uint32_t pk = __byte_perm(s0, s1, 0x5410u);
     const half2 h01 = *reinterpret_cast<const half2*>(&pk);
     const uint32_t k_inv_u = 0x1eee1eeeu;
@@ -371,6 +378,30 @@ __device__ __forceinline__ uint32_t extract_pair_w20_msb_ring(
     return __funnelshift_l(lo, hi, bit_off) >> 12;
 }
 
+// Explicit spec table for pair codebooks. Never derive pmcgx/pmul1x or E4M3/f16
+// behaviour from parity arithmetic on the codebook id: EXLR8 13 is pmcgx-f16 and
+// 14 is pmul1x-f16, while legacy 0..3 keep their existing meanings.
+struct ExlPairCbSpec {
+    bool valid;
+    bool apply_e4m3;
+    bool use_pmul;
+    bool exact_f16;
+};
+
+__device__ __forceinline__ ExlPairCbSpec exl_pair_cb_spec(int32_t codebook_id) {
+    switch (codebook_id) {
+        case 0:  return {true, true,  false, false};  // legacy pmcgx (E4M3)
+        case 1:  return {true, true,  true,  false};  // legacy pmul1x (E4M3)
+        case 2:  return {true, false, false, false};  // legacy pmcgx (no E4M3)
+        case 3:  return {true, false, true,  true};   // legacy pmul1x exact f16
+        case 8:  return {true, true,  false, false};  // EXLR8 pmcgx E4M3
+        case 9:  return {true, true,  true,  false};  // EXLR8 pmul1x E4M3
+        case 13: return {true, false, false, false};  // EXLR8 pmcgx-f16
+        case 14: return {true, false, true,  true};   // EXLR8 pmul1x-f16
+        default: return {false, false, false, false};
+    }
+}
+
 __global__ __launch_bounds__(128)
 void exl3_pair_codebook_dequant_f16_kernel(
     const uint32_t* __restrict__ trellis_words,
@@ -390,9 +421,16 @@ void exl3_pair_codebook_dequant_f16_kernel(
     const uint32_t* tile_ptr = trellis_words + static_cast<size_t>(tile_idx) * tile_words;
     const uint32_t w20 = extract_pair_w20_msb_ring(tile_ptr, tile_words, bits_x2, pair_idx);
 
-    const bool apply_e4m3 = (codebook_id < 2);
-    const bool use_pmul = ((codebook_id & 1) != 0);
-    half2 val = use_pmul ? decode_pair_pmul1x(w20, apply_e4m3) : decode_pair_pmcgx(w20, apply_e4m3);
+    const ExlPairCbSpec spec = exl_pair_cb_spec(codebook_id);
+    if (!spec.valid) {
+        // Fail closed: unreachable via host validation, but never silently decode
+        // an invalid id as a different codebook.
+        const half nan_h = __ushort_as_half(0x7e00u);
+        out_f16x2[static_cast<size_t>(tile_idx) * 128 + pair_idx] = __halves2half2(nan_h, nan_h);
+        return;
+    }
+    half2 val = spec.use_pmul ? decode_pair_pmul1x(w20, spec.apply_e4m3, spec.exact_f16)
+                              : decode_pair_pmcgx(w20, spec.apply_e4m3);
 
     float sc = global_scale;
     if (scales_f16 != nullptr) {
@@ -426,8 +464,11 @@ void exl3_pair_reconstruct_matrix_f16_kernel(
     const uint32_t* tile_ptr = trellis_words + static_cast<size_t>(tile_idx) * tile_words;
     const uint32_t w20 = extract_pair_w20_msb_ring(tile_ptr, tile_words, bits_x2, pair_idx);
 
-    const bool use_pmul = ((codebook_id & 1) != 0);
-    const half2 val = use_pmul ? decode_pair_pmul1x(w20, true) : decode_pair_pmcgx(w20, true);
+    const ExlPairCbSpec spec = exl_pair_cb_spec(codebook_id);
+    const half2 val = !spec.valid
+        ? __halves2half2(__ushort_as_half(0x7e00u), __ushort_as_half(0x7e00u))
+        : (spec.use_pmul ? decode_pair_pmul1x(w20, spec.apply_e4m3, spec.exact_f16)
+                         : decode_pair_pmcgx(w20, spec.apply_e4m3));
 
     const int32_t r = (pair_idx << 1) >> 4;
     const int32_t c = (pair_idx << 1) & 15;
@@ -1163,11 +1204,22 @@ es_status_t es_exl3_pair_codebook_dequant_f16(
     float global_scale,
     es_stream_t stream)
 {
+    // Explicit legacy 0..3 / EXLR8 8,9,13,14 pair-codebook set (no parity arithmetic).
+    const bool legacy_cb = (codebook_id >= 0 && codebook_id <= 3);
+    const bool exlr8_cb = (codebook_id == 8 || codebook_id == 9 || codebook_id == 13 || codebook_id == 14);
+    const bool f16_cb = (codebook_id == 2 || codebook_id == 3 || codebook_id == 13 || codebook_id == 14);
     if (trellis_bytes == nullptr || out_f16 == nullptr ||
         num_tiles <= 0 || bits_x2 < 1 || bits_x2 > 12 ||
-        codebook_id < 0 || codebook_id > 3)
+        (!legacy_cb && !exlr8_cb))
     {
         return ES_ERR_INVALID_ARG;
+    }
+    if (exlr8_cb) {
+        const int32_t max_k2 = f16_cb ? 12 : 10;
+        if (bits_x2 > max_k2) return ES_ERR_INVALID_ARG;
+        return es_exlr8_tile_dequant_f16(
+            trellis_bytes, num_tiles, 100 + bits_x2, codebook_id, scales_f16,
+            global_scale, out_f16, stream);
     }
     exl3_pair_codebook_dequant_f16_kernel<<<num_tiles, 128, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const uint32_t*>(trellis_bytes),

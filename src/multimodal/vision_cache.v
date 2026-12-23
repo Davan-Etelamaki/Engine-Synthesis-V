@@ -1,58 +1,216 @@
 module multimodal
 
+import crypto.sha256
+import cuda
 import sync
+
+// ---- MultimodalCache: separate typed raw / embed / video entries ----
 
 pub struct MultimodalCache {
 pub:
 	cfg ImagePatchConfig
 pub mut:
-	mu              &sync.Mutex = sync.new_mutex()
-	cached_hashes   map[u64]int
-	cached_ptrs     map[u64]voidptr
-	cached_bytes    map[u64]u64
-	cached_embeds   map[u64]EncodedImageTokens
-	lru_order       []u64
-	sha256_to_hash  map[string]u64
-	hash_to_sha256  map[u64]string
-	cached_videos   map[u64]EncodedVideoTokens
-	video_bytes     map[u64]u64
-	video_lru_order []u64
-	used_bytes      u64
+	mu                &sync.Mutex = sync.new_mutex()
+	cached_hashes     map[string]int
+	cached_ptrs       map[string]voidptr
+	cached_bytes      map[string]u64
+	cached_embeds     map[u64]EncodedImageTokens
+	embed_bytes       map[u64]u64
+	owned_image_bytes map[string][]u8
+	lru_order         []string
+	embed_lru_order   []u64
+	sha256_to_hash    map[string]u64
+	hash_to_sha256    map[u64]string
+	cached_videos     map[u64]EncodedVideoTokens
+	video_bytes       map[u64]u64
+	video_lru_order   []u64
+	used_bytes        u64
 }
 
 pub fn new_multimodal_cache(cfg ImagePatchConfig) MultimodalCache {
 	return MultimodalCache{
-		cfg:             cfg
-		mu:              sync.new_mutex()
-		cached_hashes:   map[u64]int{}
-		cached_ptrs:     map[u64]voidptr{}
-		cached_bytes:    map[u64]u64{}
-		cached_embeds:   map[u64]EncodedImageTokens{}
-		lru_order:       []u64{}
-		sha256_to_hash:  map[string]u64{}
-		hash_to_sha256:  map[u64]string{}
-		cached_videos:   map[u64]EncodedVideoTokens{}
-		video_bytes:     map[u64]u64{}
-		video_lru_order: []u64{}
+		cfg:               cfg
+		mu:                sync.new_mutex()
+		cached_hashes:     map[string]int{}
+		cached_ptrs:       map[string]voidptr{}
+		cached_bytes:      map[string]u64{}
+		cached_embeds:     map[u64]EncodedImageTokens{}
+		embed_bytes:       map[u64]u64{}
+		owned_image_bytes: map[string][]u8{}
+		lru_order:         []string{}
+		embed_lru_order:   []u64{}
+		sha256_to_hash:    map[string]u64{}
+		hash_to_sha256:    map[u64]string{}
+		cached_videos:     map[u64]EncodedVideoTokens{}
+		video_bytes:       map[u64]u64{}
+		video_lru_order:   []u64{}
 	}
 }
 
-pub fn (c &MultimodalCache) get_image_tokens(img_hash u64) ?int {
+fn (c &MultimodalCache) cache_limit_unlocked() u64 {
+	if c.cfg.sysmem_cache_mb > 0 {
+		return u64(c.cfg.sysmem_cache_mb) * 1024 * 1024
+	}
+	return 0
+}
+
+fn (mut c MultimodalCache) remove_raw_entry_unlocked(raw_key string) {
+	if b := c.cached_bytes[raw_key] {
+		if c.used_bytes >= b {
+			c.used_bytes -= b
+		} else {
+			c.used_bytes = 0
+		}
+	}
+	c.cached_hashes.delete(raw_key)
+	c.cached_ptrs.delete(raw_key)
+	c.cached_bytes.delete(raw_key)
+	c.owned_image_bytes.delete(raw_key)
+	for i, h in c.lru_order {
+		if h == raw_key {
+			c.lru_order.delete(i)
+			break
+		}
+	}
+}
+
+fn (mut c MultimodalCache) remove_embed_entry_unlocked(img_hash u64) {
+	c.cached_embeds.delete(img_hash)
+	if b := c.embed_bytes[img_hash] {
+		if c.used_bytes >= b {
+			c.used_bytes -= b
+		} else {
+			c.used_bytes = 0
+		}
+		c.embed_bytes.delete(img_hash)
+	}
+	for i, h in c.embed_lru_order {
+		if h == img_hash {
+			c.embed_lru_order.delete(i)
+			break
+		}
+	}
+	if sha := c.hash_to_sha256[img_hash] {
+		c.sha256_to_hash.delete(sha)
+		c.hash_to_sha256.delete(img_hash)
+	}
+}
+
+fn (mut c MultimodalCache) remove_video_entry_unlocked(video_hash u64) {
+	c.cached_videos.delete(video_hash)
+	if b := c.video_bytes[video_hash] {
+		if c.used_bytes >= b {
+			c.used_bytes -= b
+		} else {
+			c.used_bytes = 0
+		}
+		c.video_bytes.delete(video_hash)
+	}
+	for i, h in c.video_lru_order {
+		if h == video_hash {
+			c.video_lru_order.delete(i)
+			break
+		}
+	}
+}
+
+fn (mut c MultimodalCache) evict_any_until_fit_unlocked(bytes u64) bool {
+	limit := c.cache_limit_unlocked()
+	if limit == 0 {
+		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or { return false }
+		return true
+	}
+	for c.used_bytes + bytes > limit {
+		mut evicted := false
+		if c.lru_order.len > 0 {
+			cand := c.lru_order[0]
+			c.remove_raw_entry_unlocked(cand)
+			evicted = true
+		}
+		if evicted {
+			continue
+		}
+		if c.embed_lru_order.len > 0 {
+			cand := c.embed_lru_order[0]
+			c.remove_embed_entry_unlocked(cand)
+			evicted = true
+		}
+		if evicted {
+			continue
+		}
+		if c.video_lru_order.len > 0 {
+			cand := c.video_lru_order[0]
+			c.remove_video_entry_unlocked(cand)
+			evicted = true
+		}
+		if !evicted {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut c MultimodalCache) evict_raw_to_fit_unlocked(raw_key string, bytes u64) bool {
+	limit := c.cache_limit_unlocked()
+	if raw_key in c.cached_bytes {
+		c.remove_raw_entry_unlocked(raw_key)
+	}
+	if limit == 0 {
+		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or { return false }
+		return true
+	}
+	if bytes > limit {
+		return false
+	}
+	// Raw-image registration is auxiliary to the embed/sha cache: reclaim only other
+	// raw entries so a raw insert can never evict embeddings or video frames.
+	for c.used_bytes + bytes > limit && c.lru_order.len > 0 {
+		cand := c.lru_order[0]
+		c.remove_raw_entry_unlocked(cand)
+	}
+	return c.used_bytes + bytes <= limit
+}
+
+fn (mut c MultimodalCache) evict_embed_to_fit_unlocked(img_hash u64, bytes u64) bool {
+	limit := c.cache_limit_unlocked()
+	if img_hash in c.embed_bytes {
+		c.remove_embed_entry_unlocked(img_hash)
+	}
+	if limit > 0 && bytes > limit {
+		return false
+	}
+	return c.evict_any_until_fit_unlocked(bytes)
+}
+
+fn (mut c MultimodalCache) evict_video_to_fit_unlocked(video_hash u64, bytes u64) bool {
+	limit := c.cache_limit_unlocked()
+	if video_hash in c.video_bytes {
+		c.remove_video_entry_unlocked(video_hash)
+	}
+	if limit > 0 && bytes > limit {
+		return false
+	}
+	return c.evict_any_until_fit_unlocked(bytes)
+}
+
+pub fn (c &MultimodalCache) get_image_tokens(key_in VisionCacheKey) ?int {
+	raw_key := vision_cache_key_string(key_in)
 	mut mu := c.mu
 	mu.lock()
 	defer {
 		mu.unlock()
 	}
-	return c.cached_hashes[img_hash] or { return none }
+	return c.cached_hashes[raw_key] or { return none }
 }
 
-pub fn (c &MultimodalCache) get_image_ptr(img_hash u64) ?voidptr {
+pub fn (c &MultimodalCache) get_image_ptr(key_in VisionCacheKey) ?voidptr {
+	raw_key := vision_cache_key_string(key_in)
 	mut mu := c.mu
 	mu.lock()
 	defer {
 		mu.unlock()
 	}
-	return c.cached_ptrs[img_hash] or { return none }
+	return c.cached_ptrs[raw_key] or { return none }
 }
 
 pub fn (mut c MultimodalCache) get_embeds(img_hash u64) ?EncodedImageTokens {
@@ -61,156 +219,114 @@ pub fn (mut c MultimodalCache) get_embeds(img_hash u64) ?EncodedImageTokens {
 		c.mu.unlock()
 	}
 	tok := c.cached_embeds[img_hash] or { return none }
-	// Touch LRU order
-	for i, h in c.lru_order {
+	for i, h in c.embed_lru_order {
 		if h == img_hash {
-			c.lru_order.delete(i)
-			c.lru_order << img_hash
+			c.embed_lru_order.delete(i)
+			c.embed_lru_order << img_hash
 			break
 		}
 	}
 	return tok
 }
 
-fn (mut c MultimodalCache) remove_image_entry_unlocked(img_hash u64) {
-	c.cached_hashes.delete(img_hash)
-	c.cached_ptrs.delete(img_hash)
-	c.cached_bytes.delete(img_hash)
-	c.cached_embeds.delete(img_hash)
-	if sha := c.hash_to_sha256[img_hash] {
-		c.sha256_to_hash.delete(sha)
-		c.hash_to_sha256.delete(img_hash)
-	}
+fn (mut c MultimodalCache) insert_raw_locked(raw_key string, num_tokens int, host_ptr voidptr, bytes u64) {
+	c.cached_hashes[raw_key] = num_tokens
+	c.cached_ptrs[raw_key] = host_ptr
+	c.cached_bytes[raw_key] = bytes
+	c.lru_order << raw_key
+	c.used_bytes += bytes
 }
 
-fn (mut c MultimodalCache) evict_to_fit_unlocked(img_hash u64, bytes u64) bool {
-	limit := if c.cfg.sysmem_cache_mb > 0 {
-		u64(c.cfg.sysmem_cache_mb) * 1024 * 1024
-	} else {
-		u64(0)
-	}
-	if old_bytes := c.cached_bytes[img_hash] {
-		if c.used_bytes >= old_bytes {
-			c.used_bytes -= old_bytes
-		} else {
-			c.used_bytes = 0
-		}
-		for i, h in c.lru_order {
-			if h == img_hash {
-				c.lru_order.delete(i)
-				break
-			}
-		}
-	}
-	if limit > 0 && bytes > limit {
-		c.remove_image_entry_unlocked(img_hash)
-		return false
-	}
-	if limit > 0 {
-		for c.lru_order.len > 0 && c.used_bytes + bytes > limit {
-			evict := c.lru_order[0]
-			c.lru_order.delete(0)
-			if b := c.cached_bytes[evict] {
-				if c.used_bytes >= b {
-					c.used_bytes -= b
-				} else {
-					c.used_bytes = 0
-				}
-			}
-			c.remove_image_entry_unlocked(evict)
-		}
-		for c.video_lru_order.len > 0 && c.used_bytes + bytes > limit {
-			evict_v := c.video_lru_order[0]
-			c.video_lru_order.delete(0)
-			if b := c.video_bytes[evict_v] {
-				if c.used_bytes >= b {
-					c.used_bytes -= b
-				} else {
-					c.used_bytes = 0
-				}
-			}
-			c.video_bytes.delete(evict_v)
-			c.cached_videos.delete(evict_v)
-		}
-	}
-	return true
-}
-
-fn (mut c MultimodalCache) evict_video_to_fit_unlocked(video_hash u64, bytes u64) bool {
-	limit := if c.cfg.sysmem_cache_mb > 0 {
-		u64(c.cfg.sysmem_cache_mb) * 1024 * 1024
-	} else {
-		u64(0)
-	}
-	if old_bytes := c.video_bytes[video_hash] {
-		if c.used_bytes >= old_bytes {
-			c.used_bytes -= old_bytes
-		} else {
-			c.used_bytes = 0
-		}
-		for i, h in c.video_lru_order {
-			if h == video_hash {
-				c.video_lru_order.delete(i)
-				break
-			}
-		}
-	}
-	if limit > 0 && bytes > limit {
-		c.video_bytes.delete(video_hash)
-		c.cached_videos.delete(video_hash)
-		return false
-	}
-	if limit > 0 {
-		for c.video_lru_order.len > 0 && c.used_bytes + bytes > limit {
-			evict_v := c.video_lru_order[0]
-			c.video_lru_order.delete(0)
-			if b := c.video_bytes[evict_v] {
-				if c.used_bytes >= b {
-					c.used_bytes -= b
-				} else {
-					c.used_bytes = 0
-				}
-			}
-			c.video_bytes.delete(evict_v)
-			c.cached_videos.delete(evict_v)
-		}
-		for c.lru_order.len > 0 && c.used_bytes + bytes > limit {
-			evict := c.lru_order[0]
-			c.lru_order.delete(0)
-			if b := c.cached_bytes[evict] {
-				if c.used_bytes >= b {
-					c.used_bytes -= b
-				} else {
-					c.used_bytes = 0
-				}
-			}
-			c.remove_image_entry_unlocked(evict)
-		}
-	}
-	return true
-}
-
-pub fn (mut c MultimodalCache) insert_image(img_hash u64, num_tokens int, host_ptr voidptr, bytes u64) {
+pub fn (mut c MultimodalCache) insert_image(key_in VisionCacheKey, num_tokens int, host_ptr voidptr, bytes u64) bool {
+	raw_key := vision_cache_key_string(key_in)
 	if !c.cfg.enabled {
-		return
+		return true
+	}
+	if num_tokens <= 0 {
+		return false
 	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
-	if !c.evict_to_fit_unlocked(img_hash, bytes) {
-		return
+	if raw_key in c.owned_image_bytes {
+		existing := c.owned_image_bytes[raw_key]
+		if host_ptr != voidptr(existing.data) {
+			return false
+		}
+		if raw_key in c.cached_ptrs {
+			c.cached_hashes[raw_key] = num_tokens
+			return true
+		}
+		// Owned backing store was registered by insert_owned_image but the cache
+		// entry itself has not been committed yet: fall through to eviction and
+		// insertion under the same mutex.
 	}
-	c.cached_hashes[img_hash] = num_tokens
-	c.cached_ptrs[img_hash] = host_ptr
-	c.cached_bytes[img_hash] = bytes
-	c.lru_order << img_hash
+	if !c.evict_raw_to_fit_unlocked(raw_key, bytes) {
+		return false
+	}
+	c.insert_raw_locked(raw_key, num_tokens, host_ptr, bytes)
+	return true
+}
+
+pub fn (mut c MultimodalCache) insert_owned_image(key_in VisionCacheKey, num_tokens int, raw []u8) bool {
+	raw_key := vision_cache_key_string(key_in)
+	if !c.cfg.enabled {
+		return true
+	}
+	if raw.len == 0 || num_tokens <= 0 {
+		return false
+	}
+	if c.cfg.sysmem_cache_mb <= 0 {
+		cuda.guard_host_ram_alloc(u64(raw.len), 'multimodal.vision_cache') or { return false }
+	}
+	owned := raw.clone()
+	mut ptr := voidptr(unsafe { nil })
+	mut bytes := u64(0)
+	mut created := false
+	c.mu.lock()
+	if raw_key in c.owned_image_bytes {
+		existing := c.owned_image_bytes[raw_key]
+		if existing.len != owned.len {
+			c.mu.unlock()
+			return false
+		}
+		for i in 0 .. owned.len {
+			if existing[i] != owned[i] {
+				c.mu.unlock()
+				return false
+			}
+		}
+		ptr = voidptr(c.owned_image_bytes[raw_key].data)
+		bytes = u64(c.owned_image_bytes[raw_key].len)
+	} else {
+		c.owned_image_bytes[raw_key] = owned
+		created = true
+		ptr = voidptr(c.owned_image_bytes[raw_key].data)
+		bytes = u64(c.owned_image_bytes[raw_key].len)
+	}
+	c.mu.unlock()
+	ok := c.insert_image(key_in, num_tokens, ptr, bytes)
+	if !ok && created {
+		c.mu.lock()
+		if raw_key in c.owned_image_bytes && raw_key !in c.cached_ptrs {
+			c.owned_image_bytes.delete(raw_key)
+		}
+		c.mu.unlock()
+	}
+	return ok
+}
+
+fn (mut c MultimodalCache) insert_embed_locked(img_hash u64, tok EncodedImageTokens, bytes u64) {
+	c.cached_embeds[img_hash] = tok
+	c.embed_bytes[img_hash] = bytes
+	c.embed_lru_order << img_hash
 	c.used_bytes += bytes
 }
 
-pub fn (mut c MultimodalCache) insert_embeds(img_hash u64, tok EncodedImageTokens) {
+pub fn (mut c MultimodalCache) insert_embeds(img_hash u64, tok EncodedImageTokens) bool {
 	if !c.cfg.enabled {
-		return
+		return true
 	}
 	mut bytes := u64(tok.embeds_f16.len) * 2
 	for ds in tok.deepstack_features {
@@ -220,19 +336,11 @@ pub fn (mut c MultimodalCache) insert_embeds(img_hash u64, tok EncodedImageToken
 	defer {
 		c.mu.unlock()
 	}
-	if !c.evict_to_fit_unlocked(img_hash, bytes) {
-		return
+	if !c.evict_embed_to_fit_unlocked(img_hash, bytes) {
+		return false
 	}
-	c.cached_hashes[img_hash] = tok.num_tokens
-	c.cached_ptrs[img_hash] = if tok.embeds_f16.len > 0 {
-		voidptr(tok.embeds_f16.data)
-	} else {
-		unsafe { nil }
-	}
-	c.cached_bytes[img_hash] = bytes
-	c.cached_embeds[img_hash] = tok
-	c.lru_order << img_hash
-	c.used_bytes += bytes
+	c.insert_embed_locked(img_hash, tok, bytes)
+	return true
 }
 
 pub fn (mut c MultimodalCache) register_sha256(sha256_hex string, img_hash u64) {
@@ -256,9 +364,12 @@ pub fn (mut c MultimodalCache) register_sha256(sha256_hex string, img_hash u64) 
 	c.hash_to_sha256[img_hash] = norm
 }
 
-pub fn (mut c MultimodalCache) insert_embeds_with_sha256(img_hash u64, sha256_hex string, tok EncodedImageTokens) {
-	c.insert_embeds(img_hash, tok)
+pub fn (mut c MultimodalCache) insert_embeds_with_sha256(img_hash u64, sha256_hex string, tok EncodedImageTokens) bool {
+	if !c.insert_embeds(img_hash, tok) {
+		return false
+	}
 	c.register_sha256(sha256_hex, img_hash)
+	return true
 }
 
 pub fn (mut c MultimodalCache) get_embeds_by_sha256(sha256_hex string) ?EncodedImageTokens {
@@ -272,10 +383,10 @@ pub fn (mut c MultimodalCache) get_embeds_by_sha256(sha256_hex string) ?EncodedI
 	}
 	img_hash := c.sha256_to_hash[norm] or { return none }
 	tok := c.cached_embeds[img_hash] or { return none }
-	for i, h in c.lru_order {
+	for i, h in c.embed_lru_order {
 		if h == img_hash {
-			c.lru_order.delete(i)
-			c.lru_order << img_hash
+			c.embed_lru_order.delete(i)
+			c.embed_lru_order << img_hash
 			break
 		}
 	}
@@ -298,9 +409,9 @@ pub fn (mut c MultimodalCache) get_video_embeds(video_hash u64) ?EncodedVideoTok
 	return tok
 }
 
-pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVideoTokens) {
+pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVideoTokens) bool {
 	if !c.cfg.enabled {
-		return
+		return true
 	}
 	mut bytes := u64(0)
 	for f in tok.frames {
@@ -311,15 +422,28 @@ pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVi
 		c.mu.unlock()
 	}
 	if !c.evict_video_to_fit_unlocked(video_hash, bytes) {
-		return
+		return false
 	}
 	c.video_bytes[video_hash] = bytes
 	c.cached_videos[video_hash] = tok
 	c.video_lru_order << video_hash
 	c.used_bytes += bytes
+	return true
 }
 
-// ---- Content-Hash VisionEncoderCache (Bounded LRU + Per-Request Row Refcounts) ----
+// ---- Collision-resistant cache identity / content digests ----
+
+pub type VisionCacheKey = u64 | string
+
+fn vision_cache_key_string(key VisionCacheKey) string {
+	if key is u64 {
+		return 'u64:${key}'
+	}
+	if key is string {
+		return 's:${key.len}:${key}'
+	}
+	return ''
+}
 
 const fnv1a_offset_64 = u64(0xcbf29ce484222325)
 const fnv1a_prime_64 = u64(0x100000001b3)
@@ -338,28 +462,55 @@ fn fnv1a_mix_u32_le(h u64, v u32) u64 {
 	return acc
 }
 
-@[inline]
-fn fnv1a_mix_f32_le(h u64, v f32) u64 {
-	norm := if v == 0.0 { f32(0.0) } else { v }
-	bits := unsafe { *(&u32(&norm)) }
-	return fnv1a_mix_u32_le(h, bits)
+fn sha256_hex_text(text string) string {
+	return sha256.sum(text.bytes()).hex()
 }
 
-// vision_cache_config_hash hashes preprocessing and architecture parameters that affect
-// vision patchification and tower outputs so config changes never reuse stale cached entries.
-pub fn vision_cache_config_hash(vcfg VisionModelConfig) u64 {
-	mut h := fnv1a_offset_64
-	h = fnv1a_mix_u32_le(h, u32(vcfg.patch_size))
-	h = fnv1a_mix_u32_le(h, u32(vcfg.temporal_patch_size))
-	h = fnv1a_mix_u32_le(h, u32(vcfg.spatial_merge_size))
-	h = fnv1a_mix_u32_le(h, if vcfg.is_pixtral { u32(1) } else { u32(0) })
-	for i := 0; i < 3; i++ {
-		h = fnv1a_mix_f32_le(h, vcfg.image_mean[i])
+fn vision_f32_digest_text(v f32) string {
+	norm := if v == 0.0 { f32(0.0) } else { v }
+	bits := unsafe { *(&u32(&norm)) }
+	return '${bits:x8}'
+}
+
+// vision_cache_config_hash returns a SHA-256 canonical digest of the complete vision
+// preprocessing / tower / projector / deepstack configuration. Every field that can alter
+// the encoded image representation is included so config changes never reuse stale entries.
+pub fn vision_cache_config_hash(vcfg VisionModelConfig) string {
+	mut sb := ''
+	sb += 'patch=${vcfg.patch_size}|tp=${vcfg.temporal_patch_size}|merge=${vcfg.spatial_merge_size}|pixtral=${vcfg.is_pixtral}|'
+	sb += 'hidden=${vcfg.hidden_size}|out_hidden=${vcfg.out_hidden_size}|heads=${vcfg.num_heads}|head_dim=${vcfg.head_dim}|depth=${vcfg.depth}|intermediate=${vcfg.intermediate_size}|pos_emb=${vcfg.num_position_embeddings}|'
+	sb += 'rope_theta=${vision_f32_digest_text(vcfg.rope_theta)}|layernorm_eps=${vision_f32_digest_text(vcfg.layernorm_eps)}|'
+	sb += 'ln_norm=${vcfg.add_pre_mm_projector_layer_norm}|proj_gelu=${vcfg.projector_gelu_tanh}|key_prefix=${vcfg.key_prefix}|'
+	sb += 'min_pixels=${vcfg.min_pixels}|max_pixels=${vcfg.max_pixels}|max_tokens=${vcfg.max_tokens}|attn=${int(vcfg.attention_mode)}|bypass_prefix=${vcfg.bypass_prefix_cache}|alpha=${int(vcfg.alpha_mode)}|'
+	sb += 'vision_start=${vcfg.vision_start_token_id}|vision_end=${vcfg.vision_end_token_id}|image_token=${vcfg.image_token_id}|image_break=${vcfg.image_break_token_id}|video_token=${vcfg.video_token_id}|'
+	sb += 'deepstack=['
+	for idx in vcfg.deepstack_visual_indexes {
+		sb += '${idx},'
 	}
-	for i := 0; i < 3; i++ {
-		h = fnv1a_mix_f32_le(h, vcfg.image_std[i])
+	sb += ']|mean=['
+	for i in 0 .. 3 {
+		sb += vision_f32_digest_text(vcfg.image_mean[i]) + ','
 	}
-	return h
+	sb += ']|std=['
+	for i in 0 .. 3 {
+		sb += vision_f32_digest_text(vcfg.image_std[i]) + ','
+	}
+	sb += ']'
+	return sha256_hex_text(sb)
+}
+
+// vision_cache_identity_digest binds model/weights identity and dtype/precision into the
+// cache key alongside the full vision configuration.
+fn vision_cache_identity_digest(model_dir string, precision string, vcfg VisionModelConfig) string {
+	cfg := vision_cache_config_hash(vcfg)
+	prec := if precision.len > 0 {
+		precision
+	} else if vcfg.is_pixtral {
+		'bf16'
+	} else {
+		'fp16'
+	}
+	return sha256_hex_text('model_dir=${model_dir}|precision=${prec}|config=${cfg}')
 }
 
 // vision_patch_content_hash computes a 64-bit FNV-1a content hash of (grid_h, grid_w, patch_bytes).
@@ -388,27 +539,61 @@ pub fn vision_patch_f16_content_hash(grid_h int, grid_w int, patches_f16 []u16) 
 	return h
 }
 
-// vision_patch_content_hash_with_config combines the byte content hash with vision config parameters.
-pub fn vision_patch_content_hash_with_config(grid_h int, grid_w int, patch_bytes []u8, vcfg VisionModelConfig) u64 {
-	mut h := vision_patch_content_hash(grid_h, grid_w, patch_bytes)
-	cfg_h := vision_cache_config_hash(vcfg)
-	h = fnv1a_mix_u32_le(h, u32(cfg_h & 0xFFFFFFFF))
-	h = fnv1a_mix_u32_le(h, u32((cfg_h >> 32) & 0xFFFFFFFF))
-	return h
+fn sha256_patch_bytes_digest(grid_h int, grid_w int, patch_bytes []u8, cfg_digest string, fnv u64) string {
+	mut h := sha256.new()
+	h.write('grid=${grid_h}x${grid_w}|cfg=${cfg_digest}|fnv=${fnv:x}|bytes='.bytes()) or {}
+	h.write(patch_bytes) or {}
+	return h.sum([]).hex()
 }
 
-// vision_patch_f16_content_hash_with_config combines the FP16 patch content hash with vision config parameters.
-pub fn vision_patch_f16_content_hash_with_config(grid_h int, grid_w int, patches_f16 []u16, vcfg VisionModelConfig) u64 {
-	mut h := vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
-	cfg_h := vision_cache_config_hash(vcfg)
-	h = fnv1a_mix_u32_le(h, u32(cfg_h & 0xFFFFFFFF))
-	h = fnv1a_mix_u32_le(h, u32((cfg_h >> 32) & 0xFFFFFFFF))
-	return h
+fn sha256_patch_f16_digest(grid_h int, grid_w int, patches_f16 []u16, cfg_digest string, fnv u64) string {
+	mut bytes := []u8{len: patches_f16.len * 2}
+	for i, w in patches_f16 {
+		bytes[i * 2] = u8(w & 0xFF)
+		bytes[i * 2 + 1] = u8((w >> 8) & 0xFF)
+	}
+	return sha256_patch_bytes_digest(grid_h, grid_w, bytes, cfg_digest, fnv)
+}
+
+// vision_patch_content_hash_with_config returns a collision-resistant SHA-256 digest of
+// the byte patches + complete vision config (canonical for single-image and packed paths).
+pub fn vision_patch_content_hash_with_config(grid_h int, grid_w int, patch_bytes []u8, vcfg VisionModelConfig) string {
+	fnv := vision_patch_content_hash(grid_h, grid_w, patch_bytes)
+	return sha256_patch_bytes_digest(grid_h, grid_w, patch_bytes, vision_cache_config_hash(vcfg), fnv)
+}
+
+// vision_patch_f16_content_hash_with_config returns the canonical SHA-256 digest of
+// FP16 patch words + complete vision config (identical byte-level canonicalization to bytes path).
+pub fn vision_patch_f16_content_hash_with_config(grid_h int, grid_w int, patches_f16 []u16, vcfg VisionModelConfig) string {
+	fnv := vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
+	return sha256_patch_f16_digest(grid_h, grid_w, patches_f16, vision_cache_config_hash(vcfg), fnv)
+}
+
+// vision_image_content_key is the single canonical encoder cache key helper for both
+// the single-image and packed GPU paths: model/precision/config identity bound to the
+// FP16 patch content digest (never a path-specific RGB or word-format variant).
+pub fn vision_image_content_key(identity_digest string, grid_h int, grid_w int, patches_f16 []u16, vcfg VisionModelConfig) string {
+	content := vision_patch_f16_content_hash_with_config(grid_h, grid_w, patches_f16, vcfg)
+	return vision_combine_image_key(identity_digest, content)
+}
+
+// vision_combine_image_key binds model/weights identity + precision with the canonical
+// content digest into the final cache key used by both single and packed live paths.
+fn vision_combine_image_key(identity_digest string, content_digest string) string {
+	return sha256_hex_text('identity=${identity_digest}|content=${content_digest}')
+}
+
+// vision_image_content_digest returns the collision-resistant SHA-256 key for raw image
+// bytes bound to the full vision model identity / precision / preprocessing config.
+pub fn vision_image_content_digest(model_dir string, precision string, raw []u8, vcfg VisionModelConfig) string {
+	id := vision_cache_identity_digest(model_dir, precision, vcfg)
+	raw_digest := vision_patch_content_hash_with_config(0, 0, raw, vcfg)
+	return vision_combine_image_key(id, raw_digest)
 }
 
 pub struct VisionEncoderCacheEntry {
 pub mut:
-	key               u64
+	key               string
 	tokens            EncodedImageTokens
 	bytes             u64
 	remaining_rows    map[u64]int // request_id -> remaining unconsumed visual rows
@@ -420,22 +605,26 @@ pub:
 	max_entries int = 64
 	max_bytes   u64 = 512 * 1024 * 1024
 pub mut:
-	mu         &sync.Mutex = sync.new_mutex()
-	entries    map[u64]VisionEncoderCacheEntry
-	lru_order  []u64 // oldest at index 0, most-recently-used at end
-	used_bytes u64
-	hits       u64
-	misses     u64
-	evictions  u64
+	mu               &sync.Mutex = sync.new_mutex()
+	gate_mu          &sync.Mutex = sync.new_mutex() // serializes reverse-index resolution with put/evict
+	entries          map[string]VisionEncoderCacheEntry
+	img_hash_to_keys map[u64][]string // img_hash -> all alias content keys (single+packed)
+	lru_order        []string
+	used_bytes       u64
+	hits             u64
+	misses           u64
+	evictions        u64
 }
 
 pub fn new_vision_encoder_cache(max_entries int, max_bytes u64) VisionEncoderCache {
 	return VisionEncoderCache{
-		max_entries: if max_entries > 0 { max_entries } else { 64 }
-		max_bytes:   max_bytes
-		mu:          sync.new_mutex()
-		entries:     map[u64]VisionEncoderCacheEntry{}
-		lru_order:   []u64{}
+		max_entries:      if max_entries > 0 { max_entries } else { 64 }
+		max_bytes:        max_bytes
+		mu:               sync.new_mutex()
+		gate_mu:          sync.new_mutex()
+		entries:          map[string]VisionEncoderCacheEntry{}
+		img_hash_to_keys: map[u64][]string{}
+		lru_order:        []string{}
 	}
 }
 
@@ -447,7 +636,7 @@ fn encoded_image_tokens_bytes(tok EncodedImageTokens) u64 {
 	return b
 }
 
-fn (mut c VisionEncoderCache) touch_lru_unlocked(key u64) {
+fn (mut c VisionEncoderCache) touch_lru_unlocked(key string) {
 	for i, k in c.lru_order {
 		if k == key {
 			c.lru_order.delete(i)
@@ -456,6 +645,59 @@ fn (mut c VisionEncoderCache) touch_lru_unlocked(key u64) {
 		}
 	}
 	c.lru_order << key
+}
+
+fn (mut c VisionEncoderCache) add_img_alias_unlocked(img_hash u64, key string) {
+	mut list := c.img_hash_to_keys[img_hash] or { []string{} }
+	for k in list {
+		if k == key {
+			c.img_hash_to_keys[img_hash] = list
+			return
+		}
+	}
+	list << key
+	c.img_hash_to_keys[img_hash] = list
+}
+
+fn (mut c VisionEncoderCache) remove_img_alias_unlocked(img_hash u64, key string) {
+	mut list := c.img_hash_to_keys[img_hash] or { return }
+	mut out := []string{cap: list.len}
+	for k in list {
+		if k != key {
+			out << k
+		}
+	}
+	if out.len == 0 {
+		c.img_hash_to_keys.delete(img_hash)
+	} else {
+		c.img_hash_to_keys[img_hash] = out
+	}
+}
+
+fn (mut c VisionEncoderCache) remove_key_aliases_unlocked(key string) {
+	for h, list in c.img_hash_to_keys {
+		mut found := false
+		for k in list {
+			if k == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			continue
+		}
+		mut out := []string{cap: list.len}
+		for k in list {
+			if k != key {
+				out << k
+			}
+		}
+		if out.len == 0 {
+			c.img_hash_to_keys.delete(h)
+		} else {
+			c.img_hash_to_keys[h] = out
+		}
+	}
 }
 
 fn (mut c VisionEncoderCache) evict_unpinned_unlocked(incoming_bytes u64, incoming_is_new bool) bool {
@@ -482,6 +724,7 @@ fn (mut c VisionEncoderCache) evict_unpinned_unlocked(incoming_bytes u64, incomi
 			c.used_bytes = 0
 		}
 		c.entries.delete(cand_key)
+		c.remove_key_aliases_unlocked(cand_key)
 		c.evictions++
 	}
 	over_entries := c.max_entries > 0 && incoming_is_new && c.entries.len >= c.max_entries
@@ -489,22 +732,28 @@ fn (mut c VisionEncoderCache) evict_unpinned_unlocked(incoming_bytes u64, incomi
 	return !over_entries && !over_bytes
 }
 
-pub fn (mut c VisionEncoderCache) get(content_hash u64) ?EncodedImageTokens {
+pub fn (mut c VisionEncoderCache) get(content_key_in VisionCacheKey) ?EncodedImageTokens {
+	content_key := vision_cache_key_string(content_key_in)
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
-	entry := c.entries[content_hash] or {
+	entry := c.entries[content_key] or {
 		c.misses++
 		return none
 	}
 	c.hits++
-	c.touch_lru_unlocked(content_hash)
+	c.touch_lru_unlocked(content_key)
 	return entry.tokens
 }
 
-pub fn (mut c VisionEncoderCache) put(content_hash u64, tok EncodedImageTokens) bool {
+pub fn (mut c VisionEncoderCache) put(content_key_in VisionCacheKey, tok EncodedImageTokens) bool {
+	content_key := vision_cache_key_string(content_key_in)
 	entry_bytes := encoded_image_tokens_bytes(tok)
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
@@ -512,69 +761,166 @@ pub fn (mut c VisionEncoderCache) put(content_hash u64, tok EncodedImageTokens) 
 	if c.max_bytes > 0 && entry_bytes > c.max_bytes {
 		return false
 	}
-	if mut existing := c.entries[content_hash] {
+	new_img_hash := tok.img_hash
+	if mut existing := c.entries[content_key] {
 		old_bytes := existing.bytes
+		old_img_hash := existing.tokens.img_hash
+		// Detach the old entry from entries/LRU and accounting exactly once so eviction
+		// below can never remove the same content_key again.
+		c.entries.delete(content_key)
+		for i, k in c.lru_order {
+			if k == content_key {
+				c.lru_order.delete(i)
+				break
+			}
+		}
 		if c.used_bytes >= old_bytes {
 			c.used_bytes -= old_bytes
 		} else {
 			c.used_bytes = 0
 		}
 		if !c.evict_unpinned_unlocked(entry_bytes, false) {
+			existing.tokens = existing.tokens
+			c.entries[content_key] = existing
+			c.lru_order << content_key
 			c.used_bytes += old_bytes
 			return false
 		}
 		existing.tokens = tok
 		existing.bytes = entry_bytes
-		c.entries[content_hash] = existing
+		c.entries[content_key] = existing
+		if old_img_hash != new_img_hash {
+			c.remove_img_alias_unlocked(old_img_hash, content_key)
+		}
+		c.inherit_alias_pins_locked(new_img_hash, content_key)
+		c.add_img_alias_unlocked(new_img_hash, content_key)
 		c.used_bytes += entry_bytes
-		c.touch_lru_unlocked(content_hash)
+		c.lru_order << content_key
 		return true
 	}
 	if !c.evict_unpinned_unlocked(entry_bytes, true) {
 		return false
 	}
-	c.entries[content_hash] = VisionEncoderCacheEntry{
-		key:               content_hash
+	c.entries[content_key] = VisionEncoderCacheEntry{
+		key:               content_key
 		tokens:            tok
 		bytes:             entry_bytes
 		remaining_rows:    map[u64]int{}
 		total_pinned_rows: 0
 	}
-	c.lru_order << content_hash
+	c.inherit_alias_pins_locked(new_img_hash, content_key)
+	c.add_img_alias_unlocked(new_img_hash, content_key)
+	c.lru_order << content_key
 	c.used_bytes += entry_bytes
 	return true
 }
 
-// pin_rows pins `rows` remaining visual rows for `req_id` so chunked prefill cannot evict
-// the entry before all visual tokens for that request have been consumed.
-pub fn (mut c VisionEncoderCache) pin_rows(content_hash u64, req_id u64, rows int) bool {
-	if rows <= 0 {
+// ensure_image_tokens_resident guarantees that an embed hit served from MultimodalCache
+// remains pinnable by restoring a dedicated VisionEncoderCache entry when the encoder
+// layer was evicted independently.
+pub fn (mut c VisionEncoderCache) ensure_image_tokens_resident(tok EncodedImageTokens) bool {
+	if tok.img_hash == 0 {
 		return false
+	}
+	key := vision_cache_key_string('mm:${tok.img_hash:x}')
+	entry_bytes := encoded_image_tokens_bytes(tok)
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
 	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
-	mut entry := c.entries[content_hash] or { return false }
-	prev := entry.remaining_rows[req_id] or { 0 }
-	entry.remaining_rows[req_id] = prev + rows
-	entry.total_pinned_rows += rows
-	c.entries[content_hash] = entry
-	c.touch_lru_unlocked(content_hash)
+	if keys := c.img_hash_to_keys[tok.img_hash] {
+		if keys.len > 0 {
+			for k in keys {
+				if k in c.entries {
+					return true
+				}
+			}
+		}
+	}
+	if c.max_bytes > 0 && entry_bytes > c.max_bytes {
+		return false
+	}
+	if key in c.entries {
+		c.inherit_alias_pins_locked(tok.img_hash, key)
+		c.add_img_alias_unlocked(tok.img_hash, key)
+		return true
+	}
+	if !c.evict_unpinned_unlocked(entry_bytes, true) {
+		return false
+	}
+	c.entries[key] = VisionEncoderCacheEntry{
+		key:               key
+		tokens:            tok
+		bytes:             entry_bytes
+		remaining_rows:    map[u64]int{}
+		total_pinned_rows: 0
+	}
+	c.inherit_alias_pins_locked(tok.img_hash, key)
+	c.add_img_alias_unlocked(tok.img_hash, key)
+	c.lru_order << key
+	c.used_bytes += entry_bytes
 	return true
 }
 
-// consume_rows decrements the remaining-row refcount for `req_id` by `consumed` and
-// returns the remaining row count for that request (0 once fully consumed).
-pub fn (mut c VisionEncoderCache) consume_rows(content_hash u64, req_id u64, consumed int) int {
+// inherit_alias_pins_locked makes a newly registered alias inherit the currently
+// active request pins of its sibling aliases, so a pixel identity that was already
+// pinned remains consumable when a cache hit registers an additional alias later.
+fn (mut c VisionEncoderCache) inherit_alias_pins_locked(img_hash u64, content_key string) {
+	if img_hash == 0 || content_key !in c.entries {
+		return
+	}
+	keys := c.img_hash_to_keys[img_hash] or { return }
+	mut inherited := map[u64]int{}
+	for key in keys {
+		if key == content_key {
+			continue
+		}
+		src_entry := c.entries[key] or { continue }
+		for req_id, rows in src_entry.remaining_rows {
+			prev := inherited[req_id] or { 0 }
+			if rows > prev {
+				inherited[req_id] = rows
+			}
+		}
+	}
+	if inherited.len == 0 {
+		return
+	}
+	mut entry := c.entries[content_key] or { return }
+	for req_id, rows in inherited {
+		prev := entry.remaining_rows[req_id] or { 0 }
+		if rows > prev {
+			entry.remaining_rows[req_id] = rows
+		}
+	}
+	mut total := 0
+	for _, rows in entry.remaining_rows {
+		total += rows
+	}
+	entry.total_pinned_rows = total
+	c.entries[content_key] = entry
+}
+
+fn (mut c VisionEncoderCache) pin_rows_locked(content_key string, req_id u64, rows int) bool {
+	mut entry := c.entries[content_key] or { return false }
+	prev := entry.remaining_rows[req_id] or { 0 }
+	entry.remaining_rows[req_id] = prev + rows
+	entry.total_pinned_rows += rows
+	c.entries[content_key] = entry
+	c.touch_lru_unlocked(content_key)
+	return true
+}
+
+// consume_rows_locked applies the canonical row-refcount transition under gate_mu + mu.
+fn (mut c VisionEncoderCache) consume_rows_locked(content_key string, req_id u64, consumed int) int {
 	if consumed <= 0 {
 		return 0
 	}
-	c.mu.lock()
-	defer {
-		c.mu.unlock()
-	}
-	mut entry := c.entries[content_hash] or { return 0 }
+	mut entry := c.entries[content_key] or { return 0 }
 	cur := entry.remaining_rows[req_id] or { return 0 }
 	dec := if consumed >= cur { cur } else { consumed }
 	rem := cur - dec
@@ -588,41 +934,163 @@ pub fn (mut c VisionEncoderCache) consume_rows(content_hash u64, req_id u64, con
 	} else {
 		entry.total_pinned_rows = 0
 	}
-	c.entries[content_hash] = entry
+	c.entries[content_key] = entry
 	return rem
 }
 
 // release_request clears all remaining-row pins held by `req_id` across all cached entries.
+// The whole current alias set is cleared while holding gate_mu + mu, so a concurrent
+// register_image_alias (which also takes gate_mu) can neither inherit pins after a snapshot
+// nor leave a newly added alias pinned forever.
 pub fn (mut c VisionEncoderCache) release_request(req_id u64) {
+	if req_id == 0 {
+		return
+	}
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
 	keys := c.entries.keys()
 	for k in keys {
-		mut entry := c.entries[k] or { continue }
-		if cur := entry.remaining_rows[req_id] {
-			entry.remaining_rows.delete(req_id)
-			if entry.total_pinned_rows >= cur {
-				entry.total_pinned_rows -= cur
-			} else {
-				entry.total_pinned_rows = 0
-			}
-			c.entries[k] = entry
+		entry := c.entries[k] or { continue }
+		if req_id in entry.remaining_rows {
+			// consume_rows_locked clamps to the currently pinned row count for this request, so a
+			// large bound clears all rows held by req_id through the canonical transition.
+			_ = c.consume_rows_locked(k, req_id, 1_000_000_000)
 		}
 	}
 }
 
-pub fn (mut c VisionEncoderCache) is_pinned(content_hash u64) bool {
-	return c.pinned_rows(content_hash) > 0
-}
-
-pub fn (mut c VisionEncoderCache) pinned_rows(content_hash u64) int {
+// pin_rows_for_image resolves ALL alias content keys of img_hash and validates the whole
+// alias set before mutating any entry, so failure never leaves partial pins behind.
+pub fn (mut c VisionEncoderCache) pin_rows_for_image(img_hash u64, req_id u64, rows int) bool {
+	if rows <= 0 || req_id == 0 {
+		return false
+	}
+	// Resolve the complete alias set, validate it, and pin every alias under one
+	// gate_mu + mu critical section. register_image_alias and consume_rows_for_image
+	// take the same locks, so an alias can never land between resolution and pinning.
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
 	}
-	entry := c.entries[content_hash] or { return 0 }
+	keys := c.img_hash_to_keys[img_hash] or { return false }
+	if keys.len == 0 {
+		return false
+	}
+	for key in keys {
+		if key !in c.entries {
+			return false
+		}
+	}
+	for key in keys {
+		if !c.pin_rows_locked(key, req_id, rows) {
+			return false
+		}
+	}
+	return true
+}
+
+// consume_rows_for_image validates every alias (existence, pin, agreement) before
+// mutating any entry, then consumes all aliases under the same lock.
+pub fn (mut c VisionEncoderCache) consume_rows_for_image(img_hash u64, req_id u64, consumed int) !int {
+	if consumed <= 0 {
+		return error('consume_rows_for_image requires consumed > 0')
+	}
+	if req_id == 0 {
+		return error('consume_rows_for_image requires a non-zero request id')
+	}
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	keys := c.img_hash_to_keys[img_hash] or {
+		return error('image ${img_hash:x} is not resident in VisionEncoderCache')
+	}
+	if keys.len == 0 {
+		return error('image ${img_hash:x} has no resident cache keys')
+	}
+	mut expected_cur := -1
+	for key in keys {
+		entry := c.entries[key] or {
+			return error('image ${img_hash:x} alias ${key} is missing')
+		}
+		cur := entry.remaining_rows[req_id] or {
+			return error('request ${req_id} holds no pinned rows for image ${img_hash:x} key ${key}')
+		}
+		if consumed > cur {
+			return error('request ${req_id} consumed ${consumed} rows for image ${img_hash:x}, only ${cur} pinned')
+		}
+		if expected_cur < 0 {
+			expected_cur = cur
+		} else if cur != expected_cur {
+			return error('request ${req_id} alias pinned row mismatch for image ${img_hash:x}')
+		}
+	}
+	rem := expected_cur - consumed
+	for key in keys {
+		got_rem := c.consume_rows_locked(key, req_id, consumed)
+		if got_rem != rem {
+			return error('request ${req_id} alias remaining rows mismatch for image ${img_hash:x}')
+		}
+	}
+	return rem
+}
+
+fn vision_cache_key_from_encoded(raw string) VisionCacheKey {
+	if raw.starts_with('u64:') {
+		return raw[4..].u64()
+	}
+	if raw.starts_with('s:') {
+		idx := raw.index_after_(':', 2)
+		if idx >= 0 && idx + 1 <= raw.len {
+			return raw[idx + 1..]
+		}
+	}
+	return raw
+}
+
+// is_image_pinned reports whether every resident alias of img_hash still has pinned rows.
+pub fn (mut c VisionEncoderCache) is_image_pinned(img_hash u64) bool {
+	c.gate_mu.lock()
+	c.mu.lock()
+	keys := (c.img_hash_to_keys[img_hash] or { []string{} }).clone()
+	c.mu.unlock()
+	c.gate_mu.unlock()
+	if keys.len == 0 {
+		return false
+	}
+	for key in keys {
+		if c.pinned_rows(vision_cache_key_from_encoded(key)) <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+pub fn (mut c VisionEncoderCache) pinned_rows(content_key_in VisionCacheKey) int {
+	content_key := vision_cache_key_string(content_key_in)
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	entry := c.entries[content_key] or { return 0 }
 	return entry.total_pinned_rows
 }
 
@@ -632,4 +1100,42 @@ pub fn (mut c VisionEncoderCache) len() int {
 		c.mu.unlock()
 	}
 	return c.entries.len
+}
+
+// register_image_alias maps an additional raw-file identity onto one content-key entry.
+// The content key remains canonical; aliases only drive pin/consume/eviction ownership.
+pub fn (mut c VisionEncoderCache) register_image_alias(img_hash u64, content_key_in VisionCacheKey) bool {
+	if img_hash == 0 {
+		return false
+	}
+	content_key := vision_cache_key_string(content_key_in)
+	c.gate_mu.lock()
+	defer {
+		c.gate_mu.unlock()
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if content_key !in c.entries {
+		return false
+	}
+	c.inherit_alias_pins_locked(img_hash, content_key)
+	c.add_img_alias_unlocked(img_hash, content_key)
+	return true
+}
+
+fn encoded_image_tokens_with_hash(tok EncodedImageTokens, img_hash u64) EncodedImageTokens {
+	return EncodedImageTokens{
+		embeds_f16:         tok.embeds_f16
+		num_tokens:         tok.num_tokens
+		hidden_size:        tok.hidden_size
+		grid_t:             tok.grid_t
+		grid_h:             tok.grid_h
+		grid_w:             tok.grid_w
+		img_hash:           img_hash
+		embeddings:         tok.embeddings
+		deepstack_layers:   tok.deepstack_layers
+		deepstack_features: tok.deepstack_features
+	}
 }

@@ -82,22 +82,24 @@ EOF
 extract_v_fn_body() {
     local file="$1"
     local fn_name="$2"
-    awk -v target="${fn_name}" '
-        { sub(/\r$/, "") }
-        $0 ~ "^(pub[[:space:]]+)?fn[[:space:]]+(\\([^)]*\\)[[:space:]]+)?" target "\\(" {
-            in_fn = 1
-        }
-        in_fn {
-            line = $0
-            sub(/\/\/.*$/, "", line)
-            if (line !~ /^[[:space:]]*$/) {
-                print NR ":" line
-            }
-            if ($0 ~ /^\}/) {
-                in_fn = 0
-            }
-        }
-    ' "${file}"
+    local line stripped nr=0 in_fn=0
+    local pat="^(pub[[:space:]]+)?fn[[:space:]]+(\\([^)]*\\)[[:space:]]+)?${fn_name}\\("
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        nr=$((nr + 1))
+        line="${line%$'\r'}"
+        if [[ "${line}" =~ ${pat} ]]; then
+            in_fn=1
+        fi
+        if (( in_fn )); then
+            stripped="${line%%//*}"
+            if [[ ! "${stripped}" =~ ^[[:space:]]*$ ]]; then
+                printf '%d:%s\n' "${nr}" "${stripped}"
+            fi
+            if [[ "${line}" == "}"* ]]; then
+                in_fn=0
+            fi
+        fi
+    done < "${file}"
 }
 
 run_all_gates() {

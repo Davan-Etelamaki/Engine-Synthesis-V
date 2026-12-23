@@ -170,12 +170,17 @@ fn (mut h Handler) match_radix_prefix_tokens_multimodal(prompt_ids []u32, image_
 		return 0
 	}
 	radix_tokens := build_request_radix_tokens(prompt_ids, image_spans)
+	radix_keys := build_request_radix_keys_u64(prompt_ids, image_spans)
 	mut cached := 0
 	if h.owner != unsafe { nil } {
 		mut sched_ref := h.sched
 		mut out_ref := &cached
-		h.owner.run_barrier(fn [mut sched_ref, radix_tokens, ps, mut out_ref] () {
-			m_rad := sched_ref.radix_tree.match_prefix_full(radix_tokens, ps)
+		h.owner.run_barrier(fn [mut sched_ref, radix_tokens, radix_keys, ps, mut out_ref] () {
+			m_rad := if radix_keys.len == radix_tokens.len {
+				sched_ref.radix_tree.match_prefix_with_keys_u64(radix_keys, ps)
+			} else {
+				sched_ref.radix_tree.match_prefix_full(radix_tokens, ps)
+			}
 			mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 				m_rad.matched_tokens
 			} else {
@@ -194,7 +199,11 @@ fn (mut h Handler) match_radix_prefix_tokens_multimodal(prompt_ids []u32, image_
 		return cached
 	}
 	h.mu.@lock()
-	m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
+	m_rad := if radix_keys.len == radix_tokens.len {
+		h.sched.radix_tree.match_prefix_with_keys_u64(radix_keys, ps)
+	} else {
+		h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
+	}
 	h.mu.unlock()
 	mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 		m_rad.matched_tokens
@@ -316,11 +325,20 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
-	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model)
+	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {
 		h.mu.@lock()
+		// Owner-loop teardown clears the scheduler's forward closure so a stopped
+		// loop never retains live model state. Handler-driven fallback still owns
+		// its explicitly configured forward hook; re-arm it while holding h.mu so
+		// a request routed off the owner thread stays fail-closed and functional.
+		if h.sched.forward_fn == none {
+			if f := h.opts.forward_fn {
+				h.sched.set_forward_fn(f)
+			}
+		}
 		has_sched_fwd = h.sched.forward_fn != none
 		if !bypass_mm_cache && radix_tokens.len > ps {
 			m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
@@ -473,6 +491,36 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	if job_id < 0 && h.opts.infer_fn == none {
 		return []cognition.StreamDelta{}, prompt_ids.len, 0, 0, 0, 'overloaded', esv_step, []f32{}, budget.max_context_tokens, budget.reserved_pages, []TokenLogprob{}, '', cached_prefix
 	}
+	mut mm_req_id := u64(0)
+	mut mm_consumed := map[int]int{}
+	if job_id >= 0 && extras.image_spans.len > 0 {
+		mm_req_id = u64(job_id)
+		if !h.pin_multimodal_request_rows(extras.image_spans, mm_req_id) {
+			eprintln('[engine-synthesis] job=${job_id} rejected: multimodal rows could not be pinned')
+			h.release_multimodal_request_rows(mm_req_id)
+			mm_req_id = 0
+			if h.cancel_pipe != unsafe { nil } && cancel_epoch > 0 {
+				h.cancel_pipe.signal_cancel(job_id, cancel_epoch)
+			}
+			if via_owner && h.owner != unsafe { nil } {
+				cancel_sent = true
+				h.owner.cancel(job_id)
+			} else if h.sched != unsafe { nil } {
+				h.mu.@lock()
+				h.sched.cancel_request(job_id)
+				h.mu.unlock()
+			}
+			h.fwd_state.mu.@lock()
+			h.fwd_state.jobs.delete(job_id)
+			h.fwd_state.mu.unlock()
+			return []cognition.StreamDelta{}, prompt_ids.len, 0, 0, 0, 'error', esv_step, []f32{}, budget.max_context_tokens, budget.reserved_pages, []TokenLogprob{}, '', cached_prefix
+		}
+	}
+	defer {
+		if mm_req_id > 0 {
+			h.release_multimodal_request_rows(mm_req_id)
+		}
+	}
 
 	// Prefill steps through Scheduler.step_batch() — handler-driven path
 	// only; with the owner loop armed, prefill happens on the owner thread
@@ -558,7 +606,14 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		mut last_live_emitted := 0
 		mut capped := false
 		tok_cp := h.tok
-		detok := fn [tok_cp] (toks []u32) string {
+		mut detok_mgr_val := new_stream_detokenize_manager()
+		mut detok_mgr := &detok_mgr_val
+		detok_uid := 'sync-${job_id}'
+		vocab_for_detok := h.vocab_strs
+		detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+			if vocab_for_detok.len > 0 {
+				return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
+			}
 			if tk := tok_cp {
 				return tk.decode(toks)
 			}
@@ -678,6 +733,13 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 				}
 			}
 		}
+		flushed_utf8 := detok_mgr.flush(detok_uid)
+		if flushed_utf8.len > 0 {
+			owner_chunks << flushed_utf8
+		}
+		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected')
+		}
 		res = InferenceResult{
 			chunks:            owner_chunks
 			completion_tokens: emitted_cnt
@@ -694,17 +756,24 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		mut rew_sum := 0
 		mut fin_reason := 'stop'
 		mut miss_spins := 0
+		tok_cp := h.tok
+		mut detok_mgr_val := new_stream_detokenize_manager()
+		mut detok_mgr := &detok_mgr_val
+		detok_uid := 'sync-${job_id}'
+		vocab_for_detok := h.vocab_strs
+		detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+			if vocab_for_detok.len > 0 {
+				return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
+			}
+			if tk := tok_cp {
+				return tk.decode(toks)
+			}
+			return ''
+		}
 		if prefill_err.len > 0 {
 			eprintln('[engine-synthesis] job=${job_id} prefill step_batch error: ${prefill_err}')
 			fin_reason = 'error'
 		} else {
-			tok_cp := h.tok
-			detok := fn [tok_cp] (toks []u32) string {
-				if tk := tok_cp {
-					return tk.decode(toks)
-				}
-				return ''
-			}
 			mut dec := scheduler.new_stream_decoder(job_id, params.stop)
 			mut prefill_done := false
 			for o in prefill_outs {
@@ -854,6 +923,13 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 				}
 			}
 		}
+		flushed_utf8 := detok_mgr.flush(detok_uid)
+		if flushed_utf8.len > 0 {
+			step_chunks << flushed_utf8
+		}
+		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected')
+		}
 		res = InferenceResult{
 			chunks:            step_chunks
 			completion_tokens: emitted_cnt
@@ -979,7 +1055,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 			break
 		}
 	}
-	finish_reason := if res.finish_reason == 'error' || res.finish_reason == 'fault' {
+	mut finish_reason := if res.finish_reason == 'error' || res.finish_reason == 'fault' {
 		res.finish_reason
 	} else if has_tools {
 		'tool_calls'
@@ -1017,5 +1093,15 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	h.fwd_state.mu.unlock()
 	dec_tps_rec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
 	h.record_recent_request(prompt_ids.len, comp_toks, ttft_ms, dec_tps_rec, finish_reason)
+	if mm_req_id > 0 {
+		if !h.consume_multimodal_rows_progress(extras.image_spans, mm_req_id, prompt_ids.len, mut mm_consumed) {
+			eprintln('[engine-synthesis] job=${job_id} final multimodal consume failed')
+			finish_reason = 'error'
+		}
+	}
+	if job_id >= 0 {
+		h.register_pinned_sys_pages(job_id, prompt_ids, extras)
+		h.capture_draft_window_for_job(job_id, prompt_ids, ps)
+	}
 	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason, esv_step, captured_cand_logits, budget.max_context_tokens, budget.reserved_pages, captured_logprobs, matched_stop, cached_prefix
 }

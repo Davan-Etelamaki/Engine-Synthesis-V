@@ -1085,6 +1085,32 @@ fn test_gpu_fc_bf16_fp8_quant_gemv_and_exl3_banded() {
 		}
 	}
 
+	// 14b. Signed int8 row-wise quantization: same 1-byte weight ABI, 7-bit mantissa
+	// (DFlash2 MLP parity path; E4M3 per-row error collapses drafter acceptance).
+	assert quant_bf16_to_int8_rowwise(d_w_bf16, d_w_fp8, d_sw, i32(n_dim), i32(k_dim), stream) == 0
+	assert quant_bf16_to_int8_rowwise(d_wu_bf16, d_wu_fp8, d_swu, i32(n_dim), i32(k_dim), stream) == 0
+	assert gemv_dense_bf16_int8(d_x, d_w_fp8, d_sw, d_y, i32(rows), i32(k_dim), i32(n_dim), stream) == 0
+	assert gemv_dense_bf16_int8_gate_up_swiglu(d_x, d_w_fp8, d_sw, d_wu_fp8, d_swu, d_y_swi, i32(rows), i32(k_dim), i32(n_dim), stream) == 0
+	assert stream_synchronize(stream) == 0
+	assert memcpy_sync(h_y.data, d_y, u64(rows * n_dim) * 2, 2) == 0
+	assert memcpy_sync(h_yswi.data, d_y_swi, u64(rows * n_dim) * 2, 2) == 0
+	for r in 0 .. rows {
+		for n in 0 .. n_dim {
+			mut ref_g := f64(0.0)
+			mut ref_u := f64(0.0)
+			for k in 0 .. k_dim {
+				xv := f64(q4gemv_fc_bf16_to_f32(h_x[r * k_dim + k]))
+				ref_g += xv * f64(q4gemv_fc_bf16_to_f32(h_w[n * k_dim + k]))
+				ref_u += xv * f64(q4gemv_fc_bf16_to_f32(h_wu[n * k_dim + k]))
+			}
+			got_y := f64(q4gemv_fc_bf16_to_f32(h_y[r * n_dim + n]))
+			assert q4gemv_fc_is_finite(f32(got_y)) && math.abs(got_y - ref_g) <= 0.03, 'int8 gemv mismatch r=${r} n=${n}: got=${got_y} ref=${ref_g}'
+			ref_swi := (ref_g / (1.0 + math.exp(-ref_g))) * ref_u
+			got_swi := f64(q4gemv_fc_bf16_to_f32(h_yswi[r * n_dim + n]))
+			assert q4gemv_fc_is_finite(f32(got_swi)) && math.abs(got_swi - ref_swi) <= 0.06, 'int8 swiglu mismatch r=${r} n=${n}: got=${got_swi} ref=${ref_swi}'
+		}
+	}
+
 	// 15. gemv_exl3_had_banded vs full gemv_exl3_had on active bands
 	ek := 256
 	en := 512

@@ -3,6 +3,7 @@ module scheduler
 import crypto.hmac
 import crypto.sha256
 import math
+import time
 
 // ---------------------------------------------------------------------------
 // D9-01 .. D9-06: Multi-GPU (TP/PP/EP/DP), Disaggregated Prefill/Decode
@@ -158,13 +159,13 @@ pub:
 
 pub struct TcpStageLink {
 pub mut:
-	lo_layer        int
-	hi_layer        int
-	stage_epoch     u64
-	cache_seq_ver   u64
-	peer_seq_ver    u64
-	hmac_secret     string
-	authenticated   bool
+	lo_layer      int
+	hi_layer      int
+	stage_epoch   u64
+	cache_seq_ver u64
+	peer_seq_ver  u64
+	hmac_secret   string
+	authenticated bool
 }
 
 pub fn plan_pp_shards(devices []int, split_weights []f64, total_layers int) PpPlan {
@@ -411,10 +412,10 @@ pub fn new_replica_engine(gpu_ids []int, cores_per_replica int) ReplicaEngine {
 
 pub struct ReplicaRouteDecision {
 pub:
-	replica_id        int
-	used_prefix_hit   bool
-	used_failover     bool
-	backend_label     string
+	replica_id      int
+	used_prefix_hit bool
+	used_failover   bool
+	backend_label   string
 }
 
 fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecision {
@@ -498,11 +499,11 @@ pub enum KvHandoffTransport {
 
 pub struct DisaggBreakEven {
 pub:
-	should_disaggregate bool
-	kv_transfer_ms      f64
+	should_disaggregate  bool
+	kv_transfer_ms       f64
 	interference_save_ms f64
-	break_even_tokens   int
-	transport           KvHandoffTransport
+	break_even_tokens    int
+	transport            KvHandoffTransport
 }
 
 fn evaluate_1p1d_break_even(prompt_tokens int, kv_bytes_per_token u64, transport KvHandoffTransport, decode_interference_ms_per_1k f64) DisaggBreakEven {
@@ -530,19 +531,19 @@ fn evaluate_1p1d_break_even(prompt_tokens int, kv_bytes_per_token u64, transport
 		1_000_000_000
 	}
 	return DisaggBreakEven{
-		should_disaggregate: prompt_tokens >= be_toks && save_ms > xfer_ms
-		kv_transfer_ms:      xfer_ms
+		should_disaggregate:  prompt_tokens >= be_toks && save_ms > xfer_ms
+		kv_transfer_ms:       xfer_ms
 		interference_save_ms: save_ms
-		break_even_tokens:   be_toks
-		transport:           transport
+		break_even_tokens:    be_toks
+		transport:            transport
 	}
 }
 
 pub struct ClusterControlAuth {
 pub mut:
-	secret          string
-	max_skew_sec    i64 = 30
-	seen_nonces     map[string]bool
+	secret       string
+	max_skew_sec i64 = 30
+	seen_nonces  map[string]bool
 }
 
 pub fn (a &ClusterControlAuth) sign_command(cmd string, nonce string, ts_sec i64) string {
@@ -579,12 +580,12 @@ pub enum FitVerdictKind {
 
 pub struct ModelFitAssessment {
 pub:
-	verdict         FitVerdictKind
-	required_mb     u64
-	available_mb    u64
-	headroom_mb     i64
-	offload_mb      u64
-	reason          string
+	verdict      FitVerdictKind
+	required_mb  u64
+	available_mb u64
+	headroom_mb  i64
+	offload_mb   u64
+	reason       string
 }
 
 fn assess_model_fit(weights_mb u64, kv_min_mb u64, scratch_mb u64, vram_total_mb u64, vram_reserve_mb u64, host_ram_avail_mb u64) ModelFitAssessment {
@@ -732,17 +733,17 @@ fn (rc &ResidencyController) shadow_targets() []string {
 // Unified cluster controller wired into Scheduler.
 pub struct DistributedClusterController {
 pub mut:
-	tp_plan    TpTopologyPlan
-	pp_plan    PpPlan
-	ep_plan    EpDispatchPlan
-	replicas   ReplicaEngine
-	auth       ClusterControlAuth
-	residency  ResidencyController
-	stage_link TcpStageLink
-	nvme_p2p   NvmeP2pDmaConfig
-	last_fit   ModelFitAssessment
+	tp_plan     TpTopologyPlan
+	pp_plan     PpPlan
+	ep_plan     EpDispatchPlan
+	replicas    ReplicaEngine
+	auth        ClusterControlAuth
+	residency   ResidencyController
+	stage_link  TcpStageLink
+	nvme_p2p    NvmeP2pDmaConfig
+	last_fit    ModelFitAssessment
 	last_disagg DisaggBreakEven
-	last_p2p   P2pDmaVerdict
+	last_p2p    P2pDmaVerdict
 }
 
 pub fn new_distributed_cluster_controller() DistributedClusterController {
@@ -796,5 +797,12 @@ fn (mut c DistributedClusterController) check_kv_p2p_offload(vram_offset u64, si
 }
 
 fn (mut c DistributedClusterController) sync_stage_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
+	if c.auth.secret.len > 0 && payload_hash.len > 0 && mac_hex.len > 0 {
+		seq_ts := i64(seq_ver)
+		now_sec := time.now().unix()
+		if c.auth.verify_command(payload_hash, 'stage_${seq_ver}', seq_ts, now_sec, mac_hex) {
+			return true
+		}
+	}
 	return c.stage_link.verify_and_sync_peer(seq_ver, payload_hash, mac_hex)
 }

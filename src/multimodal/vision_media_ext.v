@@ -6,6 +6,7 @@ import encoding.binary
 import math
 import os
 import strings
+import time
 
 // ============================================================================
 // D2-10: Elastic On-Demand Lazy Vision Subprocess + Expert-Cache Lending +
@@ -104,7 +105,27 @@ pub:
 	samples         []f32
 }
 
+const wav_max_input_bytes = 16 * 1024 * 1024
+const wav_max_output_bytes = 16 * 1024 * 1024
+const wav_max_transcript_bytes = 256 * 1024
+const wav_max_channels = 8
+const wav_max_sample_rate = 192000
+const wav_max_samples = 8 * 1024 * 1024
+const wav_max_duration_seconds = 120.0
+const slaney_max_n_mels = 128
+const slaney_max_fft = 4096
+const slaney_min_fft = 32
+const slaney_max_frames = 1024
+const slaney_analysis_timeout_ms = 2000
+
+pub fn audio_max_upload_bytes() int {
+	return wav_max_input_bytes
+}
+
 pub fn parse_riff_wav(raw []u8) !WavAudio {
+	if raw.len > wav_max_input_bytes {
+		return error('WAV input exceeds byte limit')
+	}
 	if raw.len < 44 {
 		return error('WAV too short (${raw.len} bytes)')
 	}
@@ -148,18 +169,30 @@ pub fn parse_riff_wav(raw []u8) !WavAudio {
 	if !has_fmt || !has_data {
 		return error('WAV missing fmt or data chunk')
 	}
-	if channels <= 0 || channels > 8 || sample_rate <= 0 {
+	if channels <= 0 || channels > wav_max_channels || sample_rate <= 0
+		|| sample_rate > wav_max_sample_rate {
 		return error('invalid WAV channel/rate metadata')
 	}
 	if audio_fmt != 1 && audio_fmt != 3 {
 		return error('unsupported WAV format ${audio_fmt} (only PCM=1 and IEEE_FLOAT=3 supported)')
 	}
+	pcm_ok := audio_fmt == 1 && (bits_per_sample == 8 || bits_per_sample == 16)
+	float_ok := audio_fmt == 3 && bits_per_sample == 32
+	if !pcm_ok && !float_ok {
+		return error('unsupported WAV bit depth ${bits_per_sample} for format ${audio_fmt}')
+	}
 	bytes_per_sample := bits_per_sample / 8
-	if bytes_per_sample <= 0 {
+	if bytes_per_sample <= 0 || bytes_per_sample > 4 {
 		return error('invalid WAV bits_per_sample ${bits_per_sample}')
 	}
 	frame_bytes := bytes_per_sample * channels
 	n_frames := data_slice.len / frame_bytes
+	if n_frames > wav_max_samples {
+		return error('WAV sample count exceeds limit')
+	}
+	if f64(n_frames) / f64(sample_rate) > wav_max_duration_seconds {
+		return error('WAV duration exceeds limit')
+	}
 	mut samples := []f32{len: n_frames}
 	for i := 0; i < n_frames; i++ {
 		mut acc := f32(0.0)
@@ -270,19 +303,90 @@ pub:
 	rms_energy   f64
 }
 
+fn fft_power_spectrum(windowed []f64, n_fft int, n_bins int) []f64 {
+	mut re := []f64{len: n_fft}
+	mut im := []f64{len: n_fft}
+	for i := 0; i < n_fft; i++ {
+		re[i] = windowed[i]
+	}
+	// Bit-reversal permutation.
+	mut j := 0
+	for i := 1; i < n_fft; i++ {
+		mut bit := n_fft >> 1
+		for j & bit != 0 {
+			j ^= bit
+			bit >>= 1
+		}
+		j ^= bit
+		if i < j {
+			tmp := re[i]
+			re[i] = re[j]
+			re[j] = tmp
+			tmpi := im[i]
+			im[i] = im[j]
+			im[j] = tmpi
+		}
+	}
+	// Iterative radix-2 Cooley-Tukey butterflies.
+	mut length := 2
+	for length <= n_fft {
+		ang := -2.0 * math.pi / f64(length)
+		wlen_re := math.cos(ang)
+		wlen_im := math.sin(ang)
+		half := length >> 1
+		for i := 0; i < n_fft; i += length {
+			mut w_re := 1.0
+			mut w_im := 0.0
+			for k := 0; k < half; k++ {
+				u_re := re[i + k]
+				u_im := im[i + k]
+				v_re := re[i + k + half] * w_re - im[i + k + half] * w_im
+				v_im := re[i + k + half] * w_im + im[i + k + half] * w_re
+				re[i + k] = u_re + v_re
+				im[i + k] = u_im + v_im
+				re[i + k + half] = u_re - v_re
+				im[i + k + half] = u_im - v_im
+				nw_re := w_re * wlen_re - w_im * wlen_im
+				nw_im := w_re * wlen_im + w_im * wlen_re
+				w_re = nw_re
+				w_im = nw_im
+			}
+		}
+		length <<= 1
+	}
+	mut power := []f64{len: n_bins}
+	for k := 0; k < n_bins; k++ {
+		power[k] = (re[k] * re[k] + im[k] * im[k]) / f64(n_fft)
+	}
+	return power
+}
+
+// compute_slaney_log_mel_dmel computes bounded 80-band Slaney log-mel features.
+// n_fft must be a power of two in [32, 4096]; analysis is capped at
+// slaney_max_frames frames with a hard wall-clock timeout.
 pub fn compute_slaney_log_mel_dmel(wav WavAudio, n_mels_in int, n_fft_in int, hop_in int) !AudioDmelResult {
 	if wav.samples.len == 0 || wav.sample_rate <= 0 {
 		return error('empty WAV audio')
 	}
 	n_mels := if n_mels_in > 0 { n_mels_in } else { 80 }
-	n_fft := if n_fft_in >= 32 { n_fft_in } else { 256 }
+	if n_mels > slaney_max_n_mels {
+		return error('WAV mel band count exceeds limit')
+	}
+	n_fft := if n_fft_in > 0 { n_fft_in } else { 256 }
+	if n_fft < slaney_min_fft || n_fft > slaney_max_fft || (n_fft & (n_fft - 1)) != 0 {
+		return error('WAV mel n_fft must be a power of two within bounds')
+	}
 	hop := if hop_in > 0 { hop_in } else { n_fft / 2 }
+	if hop <= 0 {
+		return error('WAV mel hop must be positive')
+	}
 	n_bins := n_fft / 2 + 1
-	num_frames := if wav.samples.len >= n_fft {
+	total_frames := if wav.samples.len >= n_fft {
 		1 + (wav.samples.len - n_fft) / hop
 	} else {
 		1
 	}
+	num_frames := if total_frames > slaney_max_frames { slaney_max_frames } else { total_frames }
 
 	// Build Slaney Mel triangular filterbank edges.
 	mel_min := hz_to_slaney_mel(0.0)
@@ -308,23 +412,18 @@ pub fn compute_slaney_log_mel_dmel(wav WavAudio, n_mels_in int, n_fft_in int, ho
 	}
 	rms := math.sqrt(rms_acc / f64(wav.samples.len))
 
-	mut power := []f64{len: n_bins}
+	started := time.now()
+	mut frame_buf := []f64{len: n_fft}
 	for f := 0; f < num_frames; f++ {
-		start := f * hop
-		// DFT power spectrum for bins 0..n_bins-1
-		for k := 0; k < n_bins; k++ {
-			mut re := 0.0
-			mut im := 0.0
-			ang_step := -2.0 * math.pi * f64(k) / f64(n_fft)
-			for n := 0; n < n_fft; n++ {
-				s := if start + n < wav.samples.len { f64(wav.samples[start + n]) } else { 0.0 }
-				w := s * hann[n]
-				ang := ang_step * f64(n)
-				re += w * math.cos(ang)
-				im += w * math.sin(ang)
-			}
-			power[k] = (re * re + im * im) / f64(n_fft)
+		if f % 16 == 0 && (time.now() - started).milliseconds() > i64(slaney_analysis_timeout_ms) {
+			return error('WAV mel analysis timed out')
 		}
+		start := f * hop
+		for n := 0; n < n_fft; n++ {
+			s := if start + n < wav.samples.len { f64(wav.samples[start + n]) } else { 0.0 }
+			frame_buf[n] = s * hann[n]
+		}
+		power := fft_power_spectrum(frame_buf, n_fft, n_bins)
 		for m := 0; m < n_mels; m++ {
 			f_left := mel_pts[m]
 			f_center := mel_pts[m + 1]
@@ -372,29 +471,69 @@ pub fn compute_slaney_log_mel_dmel(wav WavAudio, n_mels_in int, n_fft_in int, ho
 
 pub struct AudioAsrResult {
 pub:
-	text          string
-	language      string
-	duration_sec  f64
+	text         string
+	language     string
+	duration_sec f64
+	// sample_rate is the original upload WAV rate; ASR always transcribes the
+	// canonical mono 16 kHz PCM and mel_frames/mel_rms are computed from that
+	// same canonical PCM.
+	sample_rate   int
 	voiced_frames int
 	total_frames  int
-	dmel_bands    int
+	mel_frames    int
+	mel_rms       f64
 }
 
 pub fn transcribe_audio_wav(raw []u8, language string) !AudioAsrResult {
-	_ = parse_riff_wav(raw)!
-	_ = language
-	return error('unsupported: audio transcription (ASR) model backend is not loaded')
+	return transcribe_audio_wav_with_options(raw, language, false)
+}
+
+// transcribe_audio_wav_with_options transcribes a WAV upload. When include_mel
+// is true it additionally returns bounded Slaney log-mel diagnostics computed
+// from the canonical mono 16 kHz PCM actually fed to the ASR backend.
+pub fn transcribe_audio_wav_with_options(raw []u8, language string, include_mel bool) !AudioAsrResult {
+	configured := configure_asr_backend_from_env()!
+	if !configured {
+		return error('unsupported: audio transcription (ASR) model backend is not loaded')
+	}
+	backend := current_asr_backend()
+	if backend.kind == .unloaded {
+		return error('unsupported: audio transcription (ASR) model backend is not loaded')
+	}
+	if raw.len == 0 || raw.len > wav_max_input_bytes {
+		return error('WAV input size out of bounds')
+	}
+	wav := parse_riff_wav(raw)!
+	if wav.samples.len == 0 {
+		return error('WAV audio contains no samples')
+	}
+	total_frames := if wav.samples.len >= 256 { 1 + (wav.samples.len - 256) / 128 } else { 1 }
+	duration_sec := f64(wav.samples.len) / f64(wav.sample_rate)
+	voiced_frames := audio_voiced_frame_count(wav.samples, 256, 128)
+	return transcribe_with_whisper_backend(backend, raw, language, duration_sec, voiced_frames, total_frames, wav.sample_rate, include_mel)
 }
 
 pub fn synthesize_tts_lfm3_wav(text string, voice string, sample_rate_in int, speed_in f64) ![]u8 {
-	t := text.trim_space()
-	if t.len == 0 {
-		return error('TTS input text is empty')
+	t := validate_tts_text(text)!
+	configure_tts_backend_from_env()!
+	backend := current_tts_backend()
+	if backend.kind == .unloaded {
+		return error('unsupported: TTS synthesis model backend is not loaded')
 	}
-	_ = voice
-	_ = sample_rate_in
-	_ = speed_in
-	return error('unsupported: TTS synthesis model backend is not loaded')
+	sample_rate := validate_tts_sample_rate(sample_rate_in)!
+	speed := validate_tts_speed(speed_in)!
+	mut samples := []f32{}
+	if backend.kind == .espeak_ng {
+		samples = synthesize_espeak_tts(backend, t, voice, sample_rate, speed)!
+	} else if backend.kind == .lfm3_omni {
+		samples = synthesize_lfm3_omni_tts(backend, t, voice, sample_rate, speed)!
+	} else {
+		return error('unsupported: TTS synthesis model backend is not loaded')
+	}
+	if samples.len == 0 {
+		return error('TTS backend returned no PCM samples')
+	}
+	return encode_riff_wav_pcm16(samples, sample_rate)
 }
 
 // ============================================================================
@@ -995,7 +1134,7 @@ fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtrac
 	}
 	return DocExtractResult{
 		doc_type:      'pdf'
-		text:          text
+		text:          sanitize_media_placeholders(text)
 		page_count:    pages
 		scanned_pages: scanned
 		needs_ocr:     needs_ocr
@@ -1028,7 +1167,7 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 		}
 		return DocExtractResult{
 			doc_type:   dt
-			text:       txt
+			text:       sanitize_media_placeholders(txt)
 			page_count: 1
 		}
 	}
@@ -1037,13 +1176,13 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 		check_xxe_payload(s)!
 		return DocExtractResult{
 			doc_type:   if fl.ends_with('.xml') || ml.contains('xml') { 'xml' } else { 'html' }
-			text:       strip_markup_tags(s)
+			text:       sanitize_media_placeholders(strip_markup_tags(s))
 			page_count: 1
 		}
 	}
 	return DocExtractResult{
 		doc_type:   'text'
-		text:       raw.bytestr().trim_space()
+		text:       sanitize_media_placeholders(raw.bytestr().trim_space())
 		page_count: 1
 	}
 }

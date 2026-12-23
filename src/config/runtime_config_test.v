@@ -3,6 +3,7 @@
 // Invariants: invalid enum rejection and boot-only knobs refused during live hot-apply.
 module config
 
+import math
 import os
 
 fn test_draft_mode_knob_descriptor_includes_dflash() {
@@ -238,4 +239,119 @@ fn test_private_runtime_dirs_and_restore_snapshot() {
 	assert restored.served_name == 'orig-model'
 	assert restored.epoch == prev.epoch
 	assert restored.graph_buckets == [1, 2, 4]
+}
+
+fn test_update_knobs_deterministic_sorted_order() {
+	mut store := new_config_store(RuntimeConfig{
+		max_seq_len:       4096
+		chunk_size:        512
+		shared_chunk_size: 256
+	})
+	ep1 := store.update_knobs({
+		'shared_chunk_size': '1024'
+		'chunk_size':        '2048'
+	}) or { panic('sorted update_knobs should apply chunk_size before shared_chunk_size: ${err}') }
+	assert ep1 == 1
+	snap1 := store.snapshot()
+	assert snap1.chunk_size == 2048
+	assert snap1.shared_chunk_size == 1024
+
+	// Reversed dependency: chunk_size=512 applies before shared_chunk_size=1024,
+	// so the batch must deterministically fail without mutating state or epoch.
+	if _ := store.update_knobs({
+		'shared_chunk_size': '1024'
+		'chunk_size':        '512'
+	}) {
+		assert false, 'expected shared_chunk_size > chunk_size to be rejected deterministically'
+	}
+	snap2 := store.snapshot()
+	assert snap2.epoch == ep1
+	assert snap2.chunk_size == 2048
+	assert snap2.shared_chunk_size == 1024
+}
+
+fn test_perf_efficiency_defaults_on_and_opt_out() {
+	cfg := RuntimeConfig{}
+	// Safe perf/efficiency defaults enabled by default.
+	assert cfg.spec_tree_enabled == true
+	assert cfg.dflash_block2_enabled == true
+	assert cfg.ngram_ram == true
+	// Safe row-wise signed INT8 DFlash MLP and scratch-safe prefill head alias.
+	assert cfg.dflash_mlp_fp8 == true
+	assert cfg.prefill_head_alias == true
+	// Unproven/lossy defaults stay off.
+	assert cfg.batch_spec_enabled == false
+	assert cfg.gdn_state_int8 == false
+	assert cfg.async_attn_enabled == false
+	assert cfg.sparse_spec_enabled == false
+	assert cfg.photon_enabled == false
+	assert cfg.qsa_sparse_enabled == false
+	assert cfg.moe_conf_topk == false
+	assert cfg.moe_ballot_verify_enabled == false
+	validate_config(cfg) or { panic('default config should be valid: ${err}') }
+
+	// Explicit opt-out of hot knobs is preserved.
+	mut store := new_config_store(RuntimeConfig{})
+	store.set_knob('spec_tree_enabled', 'false') or { panic('opt-out spec_tree failed: ${err}') }
+	store.set_knob('dflash_block2_enabled', 'false') or { panic('opt-out dflash_block2 failed: ${err}') }
+	store.set_knob('dflash_mlp_fp8', 'false') or { panic('opt-out dflash_mlp_fp8 failed: ${err}') }
+	snap := store.snapshot()
+	assert snap.spec_tree_enabled == false
+	assert snap.dflash_block2_enabled == false
+	assert snap.dflash_mlp_fp8 == false
+	assert snap.knob_json_value('spec_tree_enabled') == 'false'
+	assert snap.knob_json_value('dflash_block2_enabled') == 'false'
+	assert snap.knob_json_value('dflash_mlp_fp8') == 'false'
+
+	// Explicit opt-out of boot-hard ngram_ram is preserved through constructor+snapshot.
+	off := new_config_store(RuntimeConfig{ ngram_ram: false }).snapshot()
+	assert off.ngram_ram == false
+	assert off.knob_json_value('ngram_ram') == 'false'
+	validate_config(off) or { panic('opt-out config should be valid: ${err}') }
+}
+
+fn test_validate_config_vram_reserve_bounds_and_finiteness() {
+	// Boundary-inclusive valid values: 0.0 and 64.0 inclusive.
+	for ok_gib in [f64(0.0), f64(1.5), f64(64.0)] {
+		validate_config(RuntimeConfig{
+			vram_reserve_gib: ok_gib
+		}) or { panic('vram_reserve_gib=${ok_gib} should be valid: ${err}') }
+	}
+	// Both out-of-range directions plus NaN/Inf must be rejected; the lower and
+	// upper bounds are joined by OR, so either side must reject on its own.
+	for bad_gib in [f64(-0.001), f64(-1.0), f64(64.001), f64(128.0), math.nan(),
+		math.inf(1), math.inf(-1)] {
+		mut rejected := false
+		mut msg := ''
+		validate_config(RuntimeConfig{
+			vram_reserve_gib: bad_gib
+		}) or {
+			rejected = true
+			msg = err.msg()
+		}
+		assert rejected, 'vram_reserve_gib=${bad_gib} must be rejected'
+		assert msg.contains('vram_reserve_gib'), 'unexpected error: ${msg}'
+	}
+}
+
+fn test_validate_config_graph_buckets_bounds() {
+	// Empty and inclusive boundary values 1 and 8192 are valid.
+	for ok_buckets in [[]int{}, [1], [8192], [1, 4, 8192]] {
+		validate_config(RuntimeConfig{
+			graph_buckets: ok_buckets
+		}) or { panic('graph_buckets=${ok_buckets} should be valid: ${err}') }
+	}
+	// Each side of `b < 1 || b > 8192` must independently reject (one true + one false).
+	for bad_bucket in [-1, 0, 8193, 16384] {
+		mut rejected := false
+		mut msg := ''
+		validate_config(RuntimeConfig{
+			graph_buckets: [bad_bucket]
+		}) or {
+			rejected = true
+			msg = err.msg()
+		}
+		assert rejected, 'graph_buckets=[${bad_bucket}] must be rejected'
+		assert msg.contains('graph_buckets'), 'unexpected error: ${msg}'
+	}
 }

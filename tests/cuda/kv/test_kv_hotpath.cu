@@ -1169,6 +1169,42 @@ void test_sgf_rerope_qsa_repool_and_mr_gated(int& fails) {
 
         CUDA_CHECK(cudaMemcpy(d_dp, h_dp_pos.data(), n_slots * sizeof(float), cudaMemcpyHostToDevice));
         ES_CHECK(es_sgf_rerope_slots_f16(d_k, d_dp, n_slots, n_kv_heads, head_dim, rot_dim, 10000.0f, 1.0f, nullptr));
+        // Independent CPU oracle: every token row (slot) must rotate by its own delta.
+        std::vector<float> h_fwd_ref(total, 0.0f);
+        for (int s = 0; s < n_slots; ++s) {
+            for (int hh = 0; hh < n_kv_heads; ++hh) {
+                const int64_t base = ((int64_t)s * n_kv_heads + hh) * head_dim;
+                for (int p = 0; p < rot_dim / 2; ++p) {
+                    const double freq = 1.0 / std::pow(10000.0, (2.0 * p) / (double)rot_dim);
+                    const double ang = (double)h_dp_pos[s] * freq;
+                    const float sv = (float)std::sin(ang);
+                    const float cv = (float)std::cos(ang);
+                    const float x0 = f16_to_f32(h_k[base + p]);
+                    const float x1 = f16_to_f32(h_k[base + p + rot_dim / 2]);
+                    h_fwd_ref[base + p] = x0 * cv - x1 * sv;
+                    h_fwd_ref[base + p + rot_dim / 2] = x1 * cv + x0 * sv;
+                }
+                for (int d = rot_dim; d < head_dim; ++d) {
+                    h_fwd_ref[base + d] = f16_to_f32(h_k[base + d]);
+                }
+            }
+        }
+        std::vector<half> h_fwd(total);
+        CUDA_CHECK(cudaMemcpy(h_fwd.data(), d_k, total * sizeof(half), cudaMemcpyDeviceToHost));
+        ErrStats ef = compute_err_f16(h_fwd.data(), h_fwd_ref.data(), total);
+        bool fwd_ok = (ef.max_abs < 5e-3f) && (ef.rel_l2 < 3e-3f);
+        // Rows 1..n_slots-1 must actually differ from the input (not left unrotated).
+        bool multi_row_ok = true;
+        for (int s = 1; s < n_slots; ++s) {
+            float row_diff = 0.0f;
+            for (int hh = 0; hh < n_kv_heads; ++hh) {
+                const int64_t base = ((int64_t)s * n_kv_heads + hh) * head_dim;
+                for (int d = 0; d < rot_dim; ++d) {
+                    row_diff = std::max(row_diff, std::fabs(f16_to_f32(h_fwd[base + d]) - f16_to_f32(h_k[base + d])));
+                }
+            }
+            if (row_diff < 0.01f) multi_row_ok = false;
+        }
         CUDA_CHECK(cudaMemcpy(d_dp, h_dp_neg.data(), n_slots * sizeof(float), cudaMemcpyHostToDevice));
         ES_CHECK(es_sgf_rerope_slots_f16(d_k, d_dp, n_slots, n_kv_heads, head_dim, rot_dim, 10000.0f, 1.0f, nullptr));
         std::vector<half> h_rt(total);
@@ -1177,8 +1213,8 @@ void test_sgf_rerope_qsa_repool_and_mr_gated(int& fails) {
         for (size_t i = 0; i < total; ++i) ref_k[i] = f16_to_f32(h_k[i]);
         ErrStats er = compute_err_f16(h_rt.data(), ref_k.data(), total);
         bool g_ok = (es_sgf_rerope_slots_f16(nullptr, d_dp, n_slots, n_kv_heads, head_dim, rot_dim, 10000.0f, 1.0f, nullptr) == ES_ERR_INVALID_ARG);
-        report_case("es_sgf_rerope_slots_f16", id_ok && g_ok && er.max_abs < 5e-3f && er.rel_l2 < 3e-3f,
-                    er.max_abs, er.rel_l2, 0.0f, 0.0, 0.0, fails);
+        report_case("es_sgf_rerope_slots_f16", id_ok && g_ok && fwd_ok && multi_row_ok && er.max_abs < 5e-3f && er.rel_l2 < 3e-3f,
+                    std::max(er.max_abs, ef.max_abs), er.rel_l2, 0.0f, 0.0, 0.0, fails);
         CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_dp));
     }
 
@@ -1323,6 +1359,10 @@ void test_sgf_rerope_qsa_repool_and_mr_gated(int& fails) {
         law33::report_roofline("decode_mr_roofline_sabotage", (rm.ms > 0.0 && rm.gbs > 0.0 && sab_ok),
                                0.0, 0.0, rm, "NVFP4 decode_mr", fails);
         law33::run_canary_self_test(fails);
+
+        const es_status_t prewarm_rc = es_sealkv_prewarm_scratch(nullptr);
+        report_case("es_sealkv_prewarm_scratch", prewarm_rc == ES_OK,
+                    (float)prewarm_rc, 0.0f, 0.0f, 0.0, 0.0, fails);
 
         CUDA_CHECK(cudaFree(d_sealkv)); CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_gate));
         CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_out_mr)); CUDA_CHECK(cudaFree(d_out_gated));

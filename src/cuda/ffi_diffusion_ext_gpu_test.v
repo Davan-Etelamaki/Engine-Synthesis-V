@@ -38,6 +38,9 @@ fn diff_ext_finite_f32(buf []f32) {
 }
 
 fn test_diff_ext_elementwise_and_layout_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -273,6 +276,9 @@ fn test_diff_ext_elementwise_and_layout_gpu() {
 }
 
 fn test_diff_ext_samplers_and_conversion_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -390,6 +396,9 @@ fn test_diff_ext_samplers_and_conversion_gpu() {
 }
 
 fn test_diff_ext_attention_svdquant_and_fp8_linear_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -484,6 +493,9 @@ fn test_diff_ext_attention_svdquant_and_fp8_linear_gpu() {
 }
 
 fn test_diff_ext_new_wrappers_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()

@@ -681,7 +681,7 @@ constexpr size_t kConvIm2colMaxBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr int kConvMaxStreams = 64;
 
 struct ConvIm2colState {
-    struct RetiredNode { __nv_bfloat16* ptr; RetiredNode* next; };
+    struct RetiredNode { __nv_bfloat16* ptr; RetiredNode* next; size_t bytes; };
     std::mutex mu;
     cudaStream_t streams[16][kConvMaxStreams] = {};
     bool valid[16][kConvMaxStreams] = {};
@@ -724,7 +724,7 @@ __nv_bfloat16* get_conv_im2col_scratch(size_t need_bytes, cudaStream_t s) {
             return nullptr;
         }
         if (st.pinned[dev][slot]) {
-            st.retired[dev][slot] = new ConvIm2colState::RetiredNode{st.ptrs[dev][slot], st.retired[dev][slot]};
+            st.retired[dev][slot] = new ConvIm2colState::RetiredNode{st.ptrs[dev][slot], st.retired[dev][slot], st.caps[dev][slot]};
             st.pinned[dev][slot] = false;
         } else { (void)cudaFree(st.ptrs[dev][slot]); }
     }
@@ -859,6 +859,21 @@ __global__ void conv2d_bias_add_bf16_kernel(
 
 }  // namespace
 namespace es_internal {
+size_t diff_conv_live_workspace_bytes(cudaStream_t stream) {
+    auto& st = conv_im2col_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    size_t total = 0;
+    for (int d = 0; d < 16; ++d) {
+        for (int i = 0; i < kConvMaxStreams; ++i) {
+            if (!st.valid[d][i]) continue;
+            if (stream != nullptr && st.streams[d][i] != stream) continue;
+            if (st.ptrs[d][i]) total += st.caps[d][i];
+            for (auto* n = st.retired[d][i]; n; n = n->next) total += n->bytes;
+        }
+    }
+    return total;
+}
+
 void release_diff_conv_vae_stream(cudaStream_t s) {
     if (!s) return;
     es_diff_internal::release_diff_lt_stream(s);
@@ -880,7 +895,7 @@ void release_diff_conv_vae_stream(cudaStream_t s) {
                 any_found = true;
                 if (st.ptrs[d][i]) {
                     if (n_items < 64) items[n_items++] = {d, st.ptrs[d][i]};
-                    else ret_heads[d] = new ConvIm2colState::RetiredNode{st.ptrs[d][i], ret_heads[d]};
+                    else ret_heads[d] = new ConvIm2colState::RetiredNode{st.ptrs[d][i], ret_heads[d], st.caps[d][i]};
                 }
                 if (st.retired[d][i]) {
                     auto* h = st.retired[d][i];

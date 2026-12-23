@@ -237,6 +237,8 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['page_size'] = desc_hard_i('tokens', 1, 4096)
 	d['ple_hot_rows'] = desc_hard_i('rows', 0, 1048576)
 	d['sysmem_kv_mb'] = desc_int_unit('sysmem_kv_mb', 0, 2097152, 'MiB', false)
+	d['host_ram_reserve_mb'] = desc_hard_i('MiB', 0, 524288)
+	d['host_ram_limit_mb'] = desc_hard_i('MiB', 0, 16777216)
 	d['gs_mmap_path'] = desc_hard_str('')
 	d['disk_tier_path'] = desc_hard_str('')
 	d['weight_keeper_sock'] = desc_hard_str('')
@@ -384,6 +386,23 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 		hot:         true
 		enum_values: ['upscale', 'replace', 'reject']
 	}
+	// KV cache policy knobs: hot-toggleable. DuoAttn/SnapKV/PyramidKV are enabled
+	// by default in RuntimeConfig.v (they only bias VRAM eviction retention; pages
+	// are demoted to RAM with payload intact, never dropped) and can be hot-opted
+	// out via their *_enabled knobs. AsymCache stays disabled by default.
+	d['duo_attn_enabled'] = desc_bool()
+	d['duo_attn_retrieval_head_ratio'] = KnobDescriptor{ typ: 'float', unit: 'ratio', min_v: 0.0, max_v: 1.0, step: 0.05, hot: true }
+	d['duo_attn_sink_tokens'] = desc_int_unit('duo_attn_sink_tokens', 0, 4096, 'tokens', true)
+	d['duo_attn_window_tokens'] = desc_int_unit('duo_attn_window_tokens', 0, 393216, 'tokens', true)
+	d['snap_kv_enabled'] = desc_bool()
+	d['snap_kv_obs_window'] = desc_int_unit('snap_kv_obs_window', 0, 393216, 'tokens', true)
+	d['snap_kv_keep_ratio'] = KnobDescriptor{ typ: 'float', unit: 'ratio', min_v: 0.0, max_v: 1.0, step: 0.05, hot: true }
+	d['pyramid_kv_enabled'] = desc_bool()
+	d['pyramid_kv_num_layers'] = desc_int_unit('pyramid_kv_num_layers', 1, 512, 'layers', true)
+	d['pyramid_kv_base_budget'] = desc_int_unit('pyramid_kv_base_budget', 1, 393216, 'tokens', true)
+	d['pyramid_kv_top_ratio'] = KnobDescriptor{ typ: 'float', unit: 'ratio', min_v: 0.0, max_v: 1.0, step: 0.05, hot: true }
+	d['asym_cache_enabled'] = desc_bool()
+	d['asym_cache_tile_align_pages'] = desc_int_unit('asym_cache_tile_align_pages', 1, 64, 'pages', true)
 	d['braid_kv_enabled'] = desc_bool()
 	d['sgf_orbital_enabled'] = desc_bool()
 	d['relaxkv_rerope'] = desc_bool()

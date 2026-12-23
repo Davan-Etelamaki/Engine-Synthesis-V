@@ -63,6 +63,13 @@ pub mut:
 	max_reserved         int
 	prealloc_signals     u64
 	faults               VmmFaultInjection
+	// backing_pool binds physical capacity to the live ElasticVmmPool. When
+	// require_vmm_backing is set, every committed page owns real reserved slabs
+	// and allocation fails closed if those reservations cannot be acquired.
+	backing_pool         &ElasticVmmPool = unsafe { nil }
+	require_vmm_backing  bool
+	page_slab_ids        map[int][]int
+	damaged_slab_ids     []int
 }
 
 // checked_transaction_bytes computes the total physical byte requirement for
@@ -84,7 +91,10 @@ pub fn checked_transaction_bytes(num_layers int, page_bytes u64) !u64 {
 // new_vmm_atomic_tx_pool constructs a multi-layer VMM transaction pool with
 // configurable hysteresis bounds [min_reserved, max_reserved].
 pub fn new_vmm_atomic_tx_pool(num_layers int, max_pages int, page_bytes u64, budget_limit_bytes u64, min_reserved int, max_reserved int) !VmmAtomicTxPool {
-	_ = checked_transaction_bytes(num_layers, page_bytes)!
+	req_check := checked_transaction_bytes(num_layers, page_bytes)!
+	if req_check == 0 {
+		return error('page transaction size must be > 0')
+	}
 	if max_pages <= 0 {
 		return error('max_pages must be > 0')
 	}
@@ -109,6 +119,8 @@ pub fn new_vmm_atomic_tx_pool(num_layers int, max_pages int, page_bytes u64, bud
 		live_page_handles:    map[int][]u64{}
 		quarantined_page_ids: map[int]bool{}
 		failed_map_cleanup:   []u64{}
+		page_slab_ids:        map[int][]int{}
+		damaged_slab_ids:     []int{}
 		transaction_failed:   false
 		min_reserved:         min_reserved
 		max_reserved:         max_reserved
@@ -184,6 +196,57 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 		}
 	}
 
+	// Bind the transaction to real ElasticVmmPool slab reservations when a
+	// backing pool is required. A failure here leaves no counters or budget
+	// modified and fails closed.
+	mut reserved_slabs := []int{}
+	if p.require_vmm_backing && p.backing_pool == unsafe { nil } {
+		return VmmTxResult{
+			committed: false
+			page_id:   page_id
+			err_msg:   'vmm transaction pool has no real backing pool'
+		}
+	}
+	if p.backing_pool != unsafe { nil } {
+		mut bp := unsafe { p.backing_pool }
+		if bp.slab_bytes == 0 {
+			return VmmTxResult{
+				committed: false
+				page_id:   page_id
+				err_msg:   'backing ElasticVmmPool has zero slab size'
+			}
+		}
+		slabs_needed := int((req_bytes + bp.slab_bytes - 1) / bp.slab_bytes)
+		if slabs_needed <= 0 {
+			return VmmTxResult{
+				committed: false
+				page_id:   page_id
+				err_msg:   'invalid slab requirement for transaction'
+			}
+		}
+		reserved_slabs = bp.reserve_slabs_exact(slabs_needed) or {
+			return VmmTxResult{
+				committed: false
+				page_id:   page_id
+				err_msg:   'backing slab reservation failed: ${err}'
+			}
+		}
+		if reserved_slabs.len != slabs_needed {
+			// Defensive: reserve_slabs_exact normally never returns a wrong count.
+			for sid in reserved_slabs {
+				if !bp.release_slab(sid) {
+					eprintln('[vmm_atomic_tx] WARN reservation count rollback release_slab failed sid=${sid}')
+				}
+			}
+			return VmmTxResult{
+				committed: false
+				page_id:   page_id
+				err_msg:   'backing slab reservation returned ${reserved_slabs.len} ids, required ${slabs_needed}'
+			}
+		}
+		reserved_slabs.sort()
+	}
+
 	// Phase 1: Acquire atomic budget grant and stage all physical handles.
 	p.budget_used_bytes += req_bytes
 	mut staged := []u64{cap: p.num_layers}
@@ -192,6 +255,14 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 			// Zero VA mutation occurred; release all staged handles and refund budget.
 			p.total_releases += u64(staged.len)
 			p.budget_used_bytes -= req_bytes
+			if p.backing_pool != unsafe { nil } && reserved_slabs.len > 0 {
+				mut bp := unsafe { p.backing_pool }
+				for sid in reserved_slabs {
+					if !bp.release_slab(sid) {
+						eprintln('[vmm_atomic_tx] WARN phase1 rollback release_slab failed sid=${sid}')
+					}
+				}
+			}
 			return VmmTxResult{
 				committed:      false
 				page_id:        page_id
@@ -246,9 +317,16 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 
 			if rollback_failed {
 				p.quarantined_page_ids[page_id] = true
-				_ = remove_int_value(mut p.free_page_ids, page_id)
+				if !remove_int_value(mut p.free_page_ids, page_id) {
+					// Page may already have been removed; quarantine is still authoritative.
+				}
 				if remove_int_value(mut p.reserved_page_ids, page_id) {
 					p.reserved_set.delete(page_id)
+				}
+				// Retain the backing slab reservations for damaged mappings
+				// until close(); they must never be reissued.
+				for sid in reserved_slabs {
+					p.damaged_slab_ids << sid
 				}
 				p.transaction_failed = true
 				// Refund only cleanly released layers; damaged handles remain charged until close().
@@ -266,7 +344,15 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 				}
 			}
 
-			// Clean rollback: refund full transaction budget and leave page_id available.
+			// Clean rollback: refund full transaction budget and release backing slabs.
+			if p.backing_pool != unsafe { nil } && reserved_slabs.len > 0 {
+				mut bp := unsafe { p.backing_pool }
+				for sid in reserved_slabs {
+					if !bp.release_slab(sid) {
+						eprintln('[vmm_atomic_tx] WARN map-rollback release_slab failed sid=${sid}')
+					}
+				}
+			}
 			p.budget_used_bytes -= req_bytes
 			return VmmTxResult{
 				committed:          false
@@ -283,8 +369,13 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 		mapped_count++
 	}
 
-	_ = remove_int_value(mut p.free_page_ids, page_id)
+	if !remove_int_value(mut p.free_page_ids, page_id) {
+		eprintln('[vmm_atomic_tx] WARN committed page ${page_id} absent from free_page_ids')
+	}
 	p.live_page_handles[page_id] = staged
+	if reserved_slabs.len > 0 {
+		p.page_slab_ids[page_id] = reserved_slabs
+	}
 	return VmmTxResult{
 		committed:      true
 		page_id:        page_id
@@ -315,7 +406,10 @@ pub fn (mut p VmmAtomicTxPool) prealloc_background_step() int {
 	for p.reserved_page_ids.len < p.max_reserved && p.free_page_ids.len > 0 {
 		pid := p.free_page_ids[p.free_page_ids.len - 1]
 		if p.is_page_quarantined(pid) {
-			_ = p.free_page_ids.pop()
+			dropped := p.free_page_ids.pop()
+			if dropped < 0 {
+				break
+			}
 			continue
 		}
 		res := p.allocate_page_atomic(pid)
@@ -349,7 +443,10 @@ pub fn (mut p VmmAtomicTxPool) fast_alloc_page() !int {
 	for p.free_page_ids.len > 0 {
 		pid := p.free_page_ids[p.free_page_ids.len - 1]
 		if p.is_page_quarantined(pid) {
-			_ = p.free_page_ids.pop()
+			dropped := p.free_page_ids.pop()
+			if dropped < 0 {
+				break
+			}
 			continue
 		}
 		res := p.allocate_page_atomic(pid)
@@ -390,6 +487,17 @@ pub fn (mut p VmmAtomicTxPool) fast_free_page(page_id int) !bool {
 	} else {
 		p.budget_used_bytes = 0
 	}
+	if slab_ids := p.page_slab_ids[page_id] {
+		if p.backing_pool != unsafe { nil } {
+			mut bp := unsafe { p.backing_pool }
+			for sid in slab_ids {
+				if !bp.release_slab(sid) {
+					eprintln('[vmm_atomic_tx] WARN release_slab failed pid=${page_id} sid=${sid}')
+				}
+			}
+		}
+		p.page_slab_ids.delete(page_id)
+	}
 	p.free_page_ids << page_id
 	return true
 }
@@ -406,6 +514,23 @@ pub fn (mut p VmmAtomicTxPool) close() int {
 	p.live_page_handles.clear()
 	p.reserved_page_ids.clear()
 	p.reserved_set.clear()
+	if p.backing_pool != unsafe { nil } {
+		mut bp := unsafe { p.backing_pool }
+		for _, slab_ids in p.page_slab_ids {
+			for sid in slab_ids {
+				if !bp.release_slab(sid) {
+					eprintln('[vmm_atomic_tx] WARN close release_slab failed sid=${sid}')
+				}
+			}
+		}
+		for sid in p.damaged_slab_ids {
+			if !bp.release_slab(sid) {
+				eprintln('[vmm_atomic_tx] WARN close damaged release_slab failed sid=${sid}')
+			}
+		}
+	}
+	p.page_slab_ids.clear()
+	p.damaged_slab_ids.clear()
 
 	if p.retained_cleanup_count() > 0 {
 		p.total_releases += u64(p.failed_map_cleanup.len)

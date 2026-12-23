@@ -11,6 +11,7 @@ import os
 // ---- D7-11: Live Session NVMe Spill, .q4state Strict-Fingerprint Vault, O_DIRECT 16 MiB Snapshots & Boot Replay ----
 
 pub const q4state_magic = 'Q4STATE1'
+const q4state_v2_magic = 'Q4STATE2'
 pub const o_direct_snapshot_chunk_bytes = u64(16 * 1024 * 1024)
 pub const o_direct_snap_magic = 'ESODSNAP'
 
@@ -120,6 +121,37 @@ fn spill_block_hash64(b []u8) u64 {
 	return read_u64_le(d, 0)
 }
 
+fn is_safe_spill_id(id string) bool {
+	if id.len == 0 || id.contains('..') || id.contains('/') || id.contains('\\') {
+		return false
+	}
+	for ch in id.bytes() {
+		ok := (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
+			|| ch == `_` || ch == `-`
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+fn encode_u64_list_le(vals []u64) []u8 {
+	mut out := []u8{cap: vals.len * 8}
+	for v in vals {
+		append_u64_le(mut out, v)
+	}
+	return out
+}
+
+fn decode_u64_list_le(raw []u8) []u64 {
+	n := raw.len / 8
+	mut out := []u64{cap: n}
+	for i := 0; i < n; i++ {
+		out << read_u64_le(raw, i * 8)
+	}
+	return out
+}
+
 pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSpillRecord {
 	if inp.session_id.len == 0 {
 		return error('spill_session requires non-empty session_id')
@@ -153,6 +185,13 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 	}
 	v.sessions[inp.session_id] = rec
 	v.spilled++
+	if v.dir.len > 0 && os.is_dir(v.dir) && is_safe_spill_id(inp.session_id)
+		&& inp.model_fingerprint.len > 0 && inp.blocks.len > 0 {
+		q4_path := os.join_path(v.dir, '${inp.session_id}.q4state')
+		write_q4state_vault_blocks(q4_path, inp.model_fingerprint, '', 'v1', inp.token_ids, inp.blocks) or {
+			eprintln('[session_spill] persist .q4state failed for ${inp.session_id}: ${err}')
+		}
+	}
 	return rec
 }
 
@@ -193,16 +232,124 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 		}
 		v.restored++
 	}
+	if v.dir.len > 0 && os.is_dir(v.dir) && expected_model_fp.len > 0 {
+		entries := os.ls(v.dir) or { []string{} }
+		for fname in entries {
+			if !fname.ends_with('.q4state') {
+				continue
+			}
+			sid := fname.trim_string_right('.q4state')
+			if !is_safe_spill_id(sid) || sid in v.sessions {
+				continue
+			}
+			q4_path := os.join_path(v.dir, fname)
+			toks, blocks := read_q4state_vault_blocks_checked(q4_path, expected_model_fp, '', 'v1') or {
+				continue
+			}
+			mut block_hashes := []u64{cap: blocks.len}
+			mut reconstructed := [][]u8{cap: blocks.len}
+			mut hash_collision := false
+			for blk in blocks {
+				full_sha := sha256_bytes32(blk)
+				h := read_u64_le(full_sha[..], 0)
+				if h in v.block_store {
+					existing_sha := v.block_sha[h] or { [32]u8{} }
+					existing_len := v.block_lens[h] or { -1 }
+					if existing_len != blk.len || !sha256_equal(existing_sha, full_sha) {
+						eprintln('[session_spill] 64-bit dedup hash collision detected on boot restore for ${sid} block 0x${h:016x}')
+						hash_collision = true
+						break
+					}
+				} else {
+					v.block_store[h] = spill_compress_rle(blk)
+					v.block_sha[h] = full_sha
+					v.block_lens[h] = blk.len
+				}
+				block_hashes << h
+				reconstructed << blk
+			}
+			if hash_collision {
+				continue
+			}
+			restored_rec := SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         toks
+				block_hashes:      block_hashes
+				reconstructed:     reconstructed
+				dedup_hits:        0
+			}
+			v.sessions[sid] = SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         toks.clone()
+				block_hashes:      block_hashes.clone()
+				dedup_hits:        0
+			}
+			out << restored_rec
+			v.restored++
+		}
+	}
 	return out
 }
 
 // Strict-fingerprint .q4state vault write & checked read (rejects model/tool/release drift or bit-flips).
-pub fn write_q4state_vault(path string, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
+fn encode_q4state_blocks(blocks [][]u8) ![]u8 {
+	mut total := u64(4)
+	for blk in blocks {
+		if u64(blk.len) > u64(0x7fffffff) - 8 || total > u64(0x7fffffff) - u64(8) - u64(blk.len) {
+			return error('write_q4state_vault_blocks payload exceeds supported size')
+		}
+		total += u64(8) + u64(blk.len)
+	}
+	mut out := []u8{cap: int(total)}
+	append_u32_le(mut out, u32(blocks.len))
+	for blk in blocks {
+		append_u64_le(mut out, u64(blk.len))
+		out << blk
+	}
+	return out
+}
+
+fn decode_q4state_blocks(framed []u8) ![][]u8 {
+	framed_len := u64(framed.len)
+	if framed_len < 4 {
+		return error('.q4state v2 block manifest truncated: ${framed.len} B')
+	}
+	nblocks_u64 := u64(read_u32_le(framed, 0))
+	if nblocks_u64 == 0 {
+		return error('.q4state v2 block manifest has zero blocks')
+	}
+	mut pos := u64(4)
+	if nblocks_u64 > (framed_len - pos) / 8 {
+		return error('.q4state v2 block count ${nblocks_u64} exceeds payload size')
+	}
+	nblocks := int(nblocks_u64)
+	mut blocks := [][]u8{cap: nblocks}
+	for i := 0; i < nblocks; i++ {
+		if framed_len - pos < 8 {
+			return error('.q4state v2 truncated block length at index ${i}')
+		}
+		blen_u64 := read_u64_le(framed, int(pos))
+		pos += 8
+		if blen_u64 > framed_len - pos || blen_u64 > u64(0x7fffffff) {
+			return error('.q4state v2 truncated block payload at index ${i}: len=${blen_u64}, rem=${framed_len - pos}')
+		}
+		blocks << framed[int(pos)..int(pos + blen_u64)].clone()
+		pos += blen_u64
+	}
+	if pos != framed_len {
+		return error('.q4state v2 trailing bytes after block manifest: ${framed_len - pos} B')
+	}
+	return blocks
+}
+
+fn write_q4state_raw(path string, magic string, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
 	if path.len == 0 || model_fp.len == 0 || release_tag.len == 0 {
 		return error('write_q4state_vault requires non-empty path, model_fp, and release_tag')
 	}
 	mut buf := []u8{}
-	buf << q4state_magic.bytes()
+	buf << magic.bytes()
 	append_u32_le(mut buf, u32(model_fp.len))
 	buf << model_fp.bytes()
 	append_u32_le(mut buf, u32(tool_fp.len))
@@ -246,13 +393,30 @@ pub fn write_q4state_vault(path string, model_fp string, tool_fp string, release
 	fsync_parent_dir(os.dir(path))!
 }
 
-pub fn read_q4state_vault_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !([]u32, []u8) {
+pub fn write_q4state_vault(path string, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
+	write_q4state_raw(path, q4state_magic, model_fp, tool_fp, release_tag, tokens, payload)!
+}
+
+fn write_q4state_vault_blocks(path string, model_fp string, tool_fp string, release_tag string, tokens []u32, blocks [][]u8) ! {
+	if blocks.len == 0 {
+		return error('write_q4state_vault_blocks requires at least one block')
+	}
+	if blocks.len == 1 {
+		write_q4state_vault(path, model_fp, tool_fp, release_tag, tokens, blocks[0])!
+		return
+	}
+	framed := encode_q4state_blocks(blocks)!
+	write_q4state_raw(path, q4state_v2_magic, model_fp, tool_fp, release_tag, tokens, framed)!
+}
+
+fn read_q4state_raw_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !(string, []u32, []u8) {
 	raw := os.read_bytes(path)!
 	raw_len := u64(raw.len)
 	if raw_len < 8 + 16 + 8 + 4 + 32 {
 		return error('.q4state vault truncated: ${raw.len} B')
 	}
-	if raw[0..8].bytestr() != q4state_magic {
+	magic := raw[0..8].bytestr()
+	if magic != q4state_magic && magic != q4state_v2_magic {
 		return error('invalid .q4state magic')
 	}
 	mut pos := u64(8)
@@ -316,7 +480,28 @@ pub fn read_q4state_vault_checked(path string, expected_model_fp string, expecte
 	if !sha256_equal(sha256_bytes32(payload), exp_sha) {
 		return error('.q4state payload SHA-256 mismatch')
 	}
-	return toks, payload
+	return magic, toks, payload
+}
+
+pub fn read_q4state_vault_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !([]u32, []u8) {
+	magic, toks, payload := read_q4state_raw_checked(path, expected_model_fp, expected_tool_fp, expected_release)!
+	if magic == q4state_magic {
+		return toks, payload
+	}
+	blocks := decode_q4state_blocks(payload)!
+	if blocks.len != 1 {
+		return error('.q4state v2 vault contains ${blocks.len} blocks; expected single payload')
+	}
+	return toks, blocks[0]
+}
+
+fn read_q4state_vault_blocks_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !([]u32, [][]u8) {
+	magic, toks, payload := read_q4state_raw_checked(path, expected_model_fp, expected_tool_fp, expected_release)!
+	if magic == q4state_magic {
+		return toks, [payload]
+	}
+	blocks := decode_q4state_blocks(payload)!
+	return toks, blocks
 }
 
 // Checked 4 KiB-aligned O_DIRECT snapshot writer/reader (16 MiB chunked streaming with CRC32C + SHA-256).
@@ -464,9 +649,53 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 
 // Harness prefix boot replay: warms any persisted disk pages whose hashes match known boot prefixes.
 pub fn (mut dt DiskTier) replay_harness_prefixes_on_boot(prefix_hashes []u64) int {
-	if prefix_hashes.len == 0 {
+	mut hashes := prefix_hashes.clone()
+	dt.mu.rlock()
+	dir := dt.dir
+	ns_hash := dt.namespace_hash
+	dt.mu.runlock()
+	if hashes.len == 0 && dir.len > 0 {
+		snap_path := os.join_path(dir, 'boot_prefixes.odir')
+		if os.is_file(snap_path) {
+			if raw := read_o_direct_snapshot_checked(snap_path) {
+				hashes = decode_u64_list_le(raw)
+			} else {
+				eprintln('[disk_tier] boot replay snapshot read failed (${snap_path}): ${err}')
+			}
+		}
+	}
+	if hashes.len == 0 {
 		return 0
 	}
-	return dt.prefetch_sparse_pages(prefix_hashes)
+	mut hit_counts := []u32{cap: hashes.len}
+	model_fp := '${ns_hash:016x}'
+	for ph in hashes {
+		hit_counts << dt.record_prefix_access(ph)
+		if dir.len > 0 && !dt.has_page(ph) {
+			mut q4_path := os.join_path(dir, '${ph:016x}.q4state')
+			if !os.is_file(q4_path) {
+				anchor_q4 := os.join_path(dir, 'session_spill', 'anchor_${ph:016x}.q4state')
+				if os.is_file(anchor_q4) {
+					q4_path = anchor_q4
+				}
+			}
+			if os.is_file(q4_path) {
+				if toks, payload := read_q4state_vault_checked(q4_path, model_fp, '', 'v1') {
+					dt.put_page_admitted_with_tokens(ph, payload, toks, true) or {
+						eprintln('[disk_tier] boot replay .q4state admit failed for 0x${ph:016x}: ${err}')
+					}
+				} else {
+					eprintln('[disk_tier] boot replay .q4state read failed (${q4_path}): ${err}')
+				}
+			}
+		}
+	}
+	anchor_idxs := detect_branch_point_anchors(hit_counts, 0.25)
+	for idx in anchor_idxs {
+		if idx >= 0 && idx < hashes.len {
+			dt.should_admit_page(hashes[idx], true)
+		}
+	}
+	return dt.prefetch_sparse_pages(hashes)
 }
 

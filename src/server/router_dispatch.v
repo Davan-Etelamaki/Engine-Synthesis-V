@@ -226,6 +226,9 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 				|| norm_path == '/health/ready')) {
 		return true, .ok, ''
 	}
+	if h.has_valid_session_cookie(req) {
+		return true, .ok, ''
+	}
 	if !h.scoped_auth.is_configured() {
 		if h.check_auth(req, path) {
 			return true, .ok, ''
@@ -397,6 +400,12 @@ fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) boo
 	return true
 }
 
+fn health_hardware_json() string {
+	hw := cuda.probe_hardware_resources('/')
+	denials, _, _ := cuda.host_ram_guard_stats()
+	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
+}
+
 fn (mut h Handler) handle_route(req http.Request, path string, query map[string]string) http.Response {
 	if req.method == .trace || req.method == .connect {
 		return err_resp(.method_not_allowed, 'Method ${req.method.str()} is not allowed', 'method_not_allowed')
@@ -443,7 +452,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if image_engine_is_active() {
 				caps << '"image_gen"'
 			}
-			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"capabilities":[${caps.join(',')}]}')
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
 		}
 		'/' {
 			return h.handle_ollama_root(req)
@@ -550,10 +559,17 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if req.method != .get {
 				return err_resp(.method_not_allowed, 'GET required on /api/expert-heat', 'method_not_allowed')
 			}
-			body := if h.expert_heat != unsafe { nil } {
+			mut body := if h.expert_heat != unsafe { nil } {
 				h.expert_heat.to_json(16)
 			} else {
 				'{"num_layers":0,"num_experts":0,"total_routes":0,"top_experts":[],"layer_entropy":[]}'
+			}
+			mut map_metrics := '"layer_imbalance":[],"layer_entropy_norm":[]'
+			if h.expert_heat_map != unsafe { nil } {
+				map_metrics = expert_heatmap_metrics_json(h.expert_heat_map)
+			}
+			if body.ends_with('}') {
+				body = '${body[..body.len - 1]},${map_metrics}}'
 			}
 			return json_resp(.ok, body)
 		}
@@ -895,6 +911,64 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			}
 			return err_resp(.method_not_allowed, 'method not allowed on /admin/app.js', 'method_not_allowed')
 		}
+		'/admin/session' {
+			if req.method != .post {
+				return err_resp(.method_not_allowed, 'POST required on /admin/session', 'method_not_allowed')
+			}
+			if req.data.trim_space().len > 0 {
+				_ := decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
+			}
+			mut ttl_s := i64(43200)
+			if raw_ttl := query['ttl_s'] {
+				parsed := raw_ttl.trim_space().i64()
+				if parsed >= 60 && parsed <= 86400 {
+					ttl_s = parsed
+				}
+			}
+			expires := time.now().unix() + ttl_s
+			cookie := h.cookie_signer.sign_session('admin', expires) or {
+				return err_resp(.internal_server_error, 'session signing unavailable', 'session_unavailable')
+			}
+			mut r := json_resp(.ok, '{"ok":true,"expires_unix":${expires}}')
+			secure_attr := if h.cookie_secure { '; Secure' } else { '' }
+			r.header.set(.set_cookie, 'esv_session=${cookie}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ttl_s}${secure_attr}')
+			return r
+		}
+		'/admin/remote-ctl/plan' {
+			if req.method != .get && req.method != .post {
+				return err_resp(.method_not_allowed, 'GET or POST required on /admin/remote-ctl/plan', 'method_not_allowed')
+			}
+			host := query['host'] or { '' }
+			user := query['user'] or { '' }
+			mut port := 22
+			if raw_port := query['port'] {
+				parsed := raw_port.trim_space().int()
+				if parsed >= 1 && parsed <= 65535 {
+					port = parsed
+				}
+			}
+			action_raw := (query['action'] or { 'status' }).trim_space().to_lower()
+			action := match action_raw {
+				'status' { substrate.RemoteCtlAction.status }
+				'health' { substrate.RemoteCtlAction.health }
+				'reload' { substrate.RemoteCtlAction.reload }
+				'drain' { substrate.RemoteCtlAction.drain }
+				'version' { substrate.RemoteCtlAction.version }
+				else {
+					return err_resp(.bad_request, 'unknown remote control action', 'invalid_action')
+				}
+			}
+			argv := substrate.build_engine_ctl_ssh_args(host, user, port, action) or {
+				return err_resp(.bad_request, err.msg(), 'invalid_remote_target')
+			}
+			mut argv_json := []string{cap: argv.len}
+			for a in argv {
+				argv_json << jstr(a)
+			}
+			return json_resp(.ok, '{"ok":true,"argv":[${argv_json.join(',')}]}')
+		}
 		'/admin/hosts' {
 			if req.method != .get {
 				return err_resp(.method_not_allowed, 'GET required on /admin/hosts', 'method_not_allowed')
@@ -949,7 +1023,8 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 	ep := h.cfg_store.update_knobs(updates)!
 	next_cfg := h.cfg_store.snapshot()
 	mut mdl_ref := h.opts.model
-	h.run_serialized(fn [next_cfg, mut mdl_ref] () {
+	mut pt_ref := h.pt
+	h.run_serialized(fn [next_cfg, mut mdl_ref, mut pt_ref] () {
 		cuda.set_moe_ballot_verify_enabled(if next_cfg.moe_ballot_verify_enabled {
 			1
 		} else {
@@ -962,6 +1037,9 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 		})
 		cuda.set_moe_lda_enabled(if next_cfg.moe_lda_enabled { 1 } else { 0 })
 		cuda.set_pdl_enabled(if next_cfg.pdl_enabled { 1 } else { 0 })
+		if pt_ref != unsafe { nil } {
+			pt_ref.apply_kv_policy_config(next_cfg)
+		}
 		if mdl_ref != unsafe { nil } {
 			// Always synchronize compute stream BEFORE destroying ANY CUDA graph,
 			// and invalidate both graph_runner and mtp_head.step_graph on knob change.
@@ -979,6 +1057,16 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 	})
 	h.refresh_telemetry_snapshot()
 	return ep
+}
+
+fn expert_heatmap_metrics_json(m &substrate.ExpertHeatmap) string {
+	mut imb := []string{cap: m.num_layers}
+	mut ent := []string{cap: m.num_layers}
+	for layer := 0; layer < m.num_layers; layer++ {
+		imb << '${m.layer_imbalance_ratio(layer):.4f}'
+		ent << '${m.layer_entropy_norm(layer):.4f}'
+	}
+	return '"layer_imbalance":[${imb.join(',')}],"layer_entropy_norm":[${ent.join(',')}]'
 }
 
 fn parse_cluster_hosts_json(raw string) string {

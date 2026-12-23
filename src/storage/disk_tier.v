@@ -543,6 +543,9 @@ pub fn (mut dt DiskTier) put_page_background(phash u64, data []u8) !bool {
 	if dt.should_yield_background_write() {
 		return false
 	}
+	if dt.is_branch_anchor(phash) {
+		return dt.put_page_admitted(phash, data, true)
+	}
 	dt.put_page_impl(phash, data, []u32{})!
 	return true
 }

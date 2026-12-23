@@ -1,5 +1,9 @@
 module scheduler
 
+#include <string.h>
+
+fn C.memcpy(dst voidptr, src voidptr, n u64) voidptr
+
 // Async DMA transfer ring and CUDA Graph shared-pool capture guard:
 // - 3-priority AsyncTransferRing (urgent/normal/background) + CancelEpoch
 //   generation counter + bit-63 fault sentinel for lock-free DMA safety.
@@ -373,6 +377,33 @@ pub fn (r &AsyncTransferRing) pending_counts() (int, int, int) {
 	return r.urgent_ring.len(), r.normal_ring.len(), r.background_ring.len()
 }
 
+// execute_transfer_lifecycle runs a full enqueue -> dispatch -> complete -> read
+// cycle on the ring and returns the verified completion sequence alongside the
+// remaining (urgent, normal, background) pending counts.
+pub fn (mut r AsyncTransferRing) execute_transfer_lifecycle(priority TransferPriority, direction TransferDirection, src_addr u64, dst_addr u64, size_bytes u64, faulted bool) !(u64, int, int, int) {
+	cmd_id := r.enqueue(priority, direction, src_addr, dst_addr, size_bytes)!
+	dispatched := r.dispatch_next()!
+	if dispatched.id != cmd_id {
+		return error('transfer dispatch ordering mismatch: expected=${cmd_id} got=${dispatched.id}')
+	}
+	cookie := r.complete_transfer(cmd_id, faulted)!
+	if faulted && !completion_cookie_is_fault(cookie) {
+		return error('expected fault sentinel bit for cmd_id=${cmd_id}')
+	}
+	seq := r.read_completion_payload_safe(cmd_id)!
+	// Real data movement: a non-faulted transfer copies size_bytes from src_addr
+	// to dst_addr before the caller consumes the destination buffer. Faulted
+	// transfers never copy and fail at the fault-sentinel read above.
+	if !faulted && size_bytes > 0 {
+		if src_addr == 0 || dst_addr == 0 {
+			return error('transfer lifecycle requires non-zero src/dst addresses')
+		}
+		unsafe { C.memcpy(voidptr(dst_addr), voidptr(src_addr), size_bytes) }
+	}
+	u, n, b := r.pending_counts()
+	return seq, u, n, b
+}
+
 // ============================================================================
 // Single-Capture-Stream Shared-Pool CUDA Graph Guard (max_tokens=10240)
 // ============================================================================
@@ -383,10 +414,13 @@ pub:
 	capture_stream_id  u64
 	shared_pool_handle u64
 	max_tokens         int
+	num_model_layers   int
 	full_attn_layers   []int
 	static_kv_seq_cap  int
 pub mut:
 	captured_shapes                map[int]u64
+	captured_graph_keys            map[string]u64
+	capture_key                    string
 	next_graph_id                  u64
 	eager_fallback_count           u64
 	rejected_stream_mismatch_count u64
@@ -401,7 +435,7 @@ pub:
 	reason              string
 }
 
-pub fn new_shared_graph_pool_guard(device_id int, capture_stream_id u64, shared_pool_handle u64, seq_max int, full_attn_layers []int) !SharedGraphPoolGuard {
+pub fn new_shared_graph_pool_guard(device_id int, capture_stream_id u64, shared_pool_handle u64, seq_max int, num_model_layers int, full_attn_layers []int) !SharedGraphPoolGuard {
 	if device_id < 0 {
 		return error('device_id must be non-negative, got ${device_id}')
 	}
@@ -420,16 +454,27 @@ pub fn new_shared_graph_pool_guard(device_id int, capture_stream_id u64, shared_
 		capture_stream_id:  capture_stream_id
 		shared_pool_handle: shared_pool_handle
 		max_tokens:         graph_max_tokens
+		num_model_layers:   num_model_layers
 		full_attn_layers:   full_attn_layers.clone()
-		static_kv_seq_cap:  kv_cap
-		captured_shapes:    map[int]u64{}
-		next_graph_id:      1
+		static_kv_seq_cap:    kv_cap
+		captured_shapes:      map[int]u64{}
+		captured_graph_keys:  map[string]u64{}
+		next_graph_id:        1
 	}
 }
 
 pub fn (mut g SharedGraphPoolGuard) request_capture(token_count int, stream_id u64, pool_handle u64) !GraphCaptureDecision {
 	if token_count <= 0 {
 		return error('token_count must be positive, got ${token_count}')
+	}
+	graph_key := if g.capture_key.len > 0 {
+		'${g.capture_key}|tok=${token_count}|dev=${g.device_id}|stream=${stream_id}|pool=${pool_handle}|kv=${g.static_kv_seq_cap}'
+	} else {
+		'tok=${token_count}|dev=${g.device_id}|stream=${stream_id}|pool=${pool_handle}|kv=${g.static_kv_seq_cap}'
+	}
+	g.capture_key = ''
+	if graph_key.len == 0 {
+		return error('graph_key must be non-empty')
 	}
 	if stream_id != g.capture_stream_id {
 		g.rejected_stream_mismatch_count++
@@ -448,7 +493,7 @@ pub fn (mut g SharedGraphPoolGuard) request_capture(token_count int, stream_id u
 			reason:              'exceeds_graph_max_tokens'
 		}
 	}
-	if existing_id := g.captured_shapes[token_count] {
+	if existing_id := g.captured_graph_keys[graph_key] {
 		return GraphCaptureDecision{
 			should_capture:      true
 			cache_hit:           true
@@ -459,6 +504,7 @@ pub fn (mut g SharedGraphPoolGuard) request_capture(token_count int, stream_id u
 	}
 	gid := g.next_graph_id
 	g.next_graph_id++
+	g.captured_graph_keys[graph_key] = gid
 	g.captured_shapes[token_count] = gid
 	return GraphCaptureDecision{
 		should_capture:      true
@@ -488,12 +534,36 @@ pub fn (g &SharedGraphPoolGuard) validate_pool_invariants() ! {
 	if g.static_kv_seq_cap <= 0 || g.static_kv_seq_cap > g.max_tokens {
 		return error('static_kv_seq_cap=${g.static_kv_seq_cap} out of [1..${g.max_tokens}]')
 	}
+	if g.num_model_layers <= 0 {
+		return error('num_model_layers=${g.num_model_layers} must be positive')
+	}
+	mut seen_layers := map[int]bool{}
+	for layer_idx in g.full_attn_layers {
+		if layer_idx < 0 || layer_idx >= g.num_model_layers {
+			return error('full_attn_layer entry ${layer_idx} out of model layer range [0, ${g.num_model_layers})')
+		}
+		if seen_layers[layer_idx] {
+			return error('duplicate full_attn_layer entry: ${layer_idx}')
+		}
+		if !g.is_full_attn_layer(layer_idx) {
+			return error('full_attn_layer entry ${layer_idx} missing from full-attention layer set')
+		}
+		seen_layers[layer_idx] = true
+	}
 	for shape_toks, gid in g.captured_shapes {
 		if shape_toks <= 0 || shape_toks > g.max_tokens {
 			return error('captured shape token_count=${shape_toks} violates graph_max_tokens=${g.max_tokens}')
 		}
 		if gid == 0 {
 			return error('captured shape token_count=${shape_toks} has invalid graph_id=0')
+		}
+	}
+	for graph_key, gid in g.captured_graph_keys {
+		if graph_key.len == 0 {
+			return error('captured graph key must be non-empty')
+		}
+		if gid == 0 {
+			return error('captured graph key=${graph_key} has invalid graph_id=0')
 		}
 	}
 }

@@ -64,9 +64,12 @@ run_check() {
 
     # 3. Direct #include "es_kernels.h" forbidden in kernels/cuda/**/*.{cu,cuh}
     if [[ -d "${root}/kernels/cuda" ]]; then
-        local bad_incs
-        bad_incs=$(find "${root}/kernels/cuda" -type f \( -name '*.cu' -o -name '*.cuh' \) -print0 \
-            | xargs -0 -r grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]+"es_kernels\.h"' 2>/dev/null || true)
+        local bad_incs="" grep_rc=0
+        bad_incs=$(grep -rnE --include='*.cu' --include='*.cuh' '^[[:space:]]*#[[:space:]]*include[[:space:]]+"es_kernels\.h"' "${root}/kernels/cuda" 2>/dev/null) || grep_rc=$?
+        if [[ "${grep_rc}" -ge 2 ]]; then
+            echo "FAIL: grep error rc=${grep_rc} scanning kernels/cuda for direct es_kernels.h includes" >&2
+            return 1
+        fi
         if [[ -n "${bad_incs}" ]]; then
             echo "FAIL: direct #include \"es_kernels.h\" found in kernels/cuda/:" >&2
             printf '%s\n' "${bad_incs}" >&2

@@ -12,6 +12,11 @@ pub struct ElasticVmmPool {
 pub:
 	slab_bytes u64 = elastic_vmm_slab_bytes
 	max_slabs  int
+	// cap_clamped records that a positive max_bytes requested a smaller cap
+	// than one physical slab; max_slabs is then clamped to one instead of
+	// silently becoming 0 (which would disable the cap).
+	cap_clamped bool
+	requested_max_bytes u64
 pub mut:
 	reserved_slabs        int
 	active_slabs          int
@@ -41,11 +46,34 @@ pub fn new_elastic_vmm_pool(max_bytes u64) ElasticVmmPool {
 			}
 		}
 	}
-	max_s := int(max_bytes / slab_sz)
-	eff_max := if max_s > 0 { max_s } else { 0 }
+	// Bound the requested pool capacity by the usable device memory reported by
+	// the live CUDA runtime. Integrated/unified-memory GPUs under-report free
+	// memory through cudaMemGetInfo (OS page cache is reclaimable), so
+	// effective_vmm_free_bytes substitutes MemAvailable and usable_vmm_bytes
+	// applies the utilization headroom cap before sizing the VA reservation.
+	mut effective_max_bytes := max_bytes
+	if effective_max_bytes > 0 && cuda.is_cuda_enabled() {
+		dev_free, dev_total := cuda.mem_info_bytes() or { u64(0), u64(0) }
+		if dev_total > 0 {
+			is_integrated := cuda.eg2_is_unified_memory()
+			eff_free := effective_vmm_free_bytes(dev_free, dev_total, is_integrated)
+			usable := usable_vmm_bytes(eff_free, dev_total, 0.95)
+			if usable > 0 && usable < effective_max_bytes {
+				effective_max_bytes = usable
+			}
+		}
+	}
+	max_s := int(effective_max_bytes / slab_sz)
+	eff_max := if max_s > 0 { max_s } else if max_bytes > 0 { 1 } else { 0 }
+	clamped := max_bytes > 0 && max_s == 0
+	if clamped {
+		eprintln('[vmm] WARN: requested max_bytes=${max_bytes} is below one slab (${slab_sz}); clamping max_slabs to 1')
+	}
 	mut pool := ElasticVmmPool{
 		slab_bytes:            slab_sz
 		max_slabs:             eff_max
+		cap_clamped:           clamped
+		requested_max_bytes:   max_bytes
 		mapped_phys:           map[int]u64{}
 		active_slab_ids:       map[int]bool{}
 		retained_free_ids:     []int{}
@@ -79,7 +107,27 @@ pub fn new_elastic_vmm_pool(max_bytes u64) ElasticVmmPool {
 					pool.va_reserved_bytes = va_sz
 					pool.zero_page_handle = zero_h
 					pool.vmm_backed = true
-				} else {
+					// Validate the shared zero-page mapping through the canonical
+					// handle-accounting helpers before committing VMM-backed state.
+					if pool.total_physical_alloc_count() != 1 {
+						zero_ok = false
+					} else {
+						for i := 0; i < eff_max; i++ {
+							if !pool.is_slab_zero_backed(i)
+								|| pool.resolve_slab_handle(i) != zero_h {
+								zero_ok = false
+								break
+							}
+						}
+					}
+					if !zero_ok {
+						pool.va_base = 0
+						pool.va_reserved_bytes = 0
+						pool.zero_page_handle = 0
+						pool.vmm_backed = false
+					}
+				}
+				if !zero_ok {
 					for i := 0; i < mapped_zero; i++ {
 						unmap_rc := cuda.vmm_unmap_chunk(va + u64(i) * slab_sz, slab_sz)
 						if unmap_rc != 0 {
@@ -138,6 +186,10 @@ pub fn (mut v ElasticVmmPool) map_slab(slab_id int) !u64 {
 		return error('ElasticVmmPool slab_id ${slab_id} is already active')
 	}
 	if existing_h := v.mapped_phys[slab_id] {
+		resolved_h := v.resolve_slab_handle(slab_id)
+		if resolved_h != existing_h {
+			return error('ElasticVmmPool slab ${slab_id} retained handle resolution mismatch')
+		}
 		if v.remove_retained_free_id(slab_id) {
 			v.free_retained_slabs--
 		}
@@ -147,9 +199,9 @@ pub fn (mut v ElasticVmmPool) map_slab(slab_id int) !u64 {
 		if v.active_slabs > v.peak_slabs {
 			v.peak_slabs = v.active_slabs
 		}
-		return existing_h
+		return resolved_h
 	}
-	if v.max_slabs > 0 && v.reserved_slabs + 1 > v.max_slabs {
+	if v.max_slabs > 0 && v.total_physical_alloc_count() > v.max_slabs {
 		return error('ElasticVmmPool budget exceeded: reserved=${v.reserved_slabs} + new=1 > max=${v.max_slabs}')
 	}
 	mut handle := u64(0)
@@ -194,7 +246,7 @@ pub fn (mut v ElasticVmmPool) map_slab(slab_id int) !u64 {
 	if v.active_slabs > v.peak_slabs {
 		v.peak_slabs = v.active_slabs
 	}
-	return handle
+	return v.resolve_slab_handle(slab_id)
 }
 
 // release_slab marks a specific live slab as retained-free so it can be reused
@@ -240,9 +292,17 @@ pub fn (mut v ElasticVmmPool) unmap_slab(slab_id int) bool {
 			eprintln('host_kv_stream: vmm_release_physical failed: rc=${rel_rc}')
 		}
 	}
+	mut zero_restored := true
+	if v.zero_page_handle != 0 {
+		zero_restored = v.is_slab_zero_backed(slab_id)
+			&& v.resolve_slab_handle(slab_id) == v.zero_page_handle
+		if !zero_restored {
+			eprintln('host_kv_stream: slab ${slab_id} zero-page restore verification failed')
+		}
+	}
 	v.reserved_slabs--
 	v.total_reclaims++
-	return true
+	return zero_restored
 }
 
 // resolve_slab_handle returns the physical allocation handle backing virtual
@@ -278,14 +338,65 @@ pub fn (v &ElasticVmmPool) total_physical_alloc_count() int {
 	return v.live_physical_slab_count() + if v.zero_page_handle != 0 { 1 } else { 0 }
 }
 
+// reserve_slabs_exact reserves exactly `count` slabs and returns the exact slab
+// IDs activated by this transaction so callers can undo only their own slabs.
+// Any partial failure rolls back only the IDs reserved by this call.
+pub fn (mut v ElasticVmmPool) reserve_slabs_exact(count int) ![]int {
+	if count <= 0 {
+		return []int{}
+	}
+	if v.slab_bytes == 0 {
+		return error('ElasticVmmPool slab_bytes must be > 0')
+	}
+	mut got := []int{cap: count}
+	for _ in 0 .. count {
+		sid := if v.retained_free_ids.len > 0 {
+			v.retained_free_ids[v.retained_free_ids.len - 1]
+		} else {
+			v.find_unmapped_slab_id()
+		}
+		if sid < 0 {
+			for rid in got {
+				if !v.release_slab(rid) {
+					eprintln('[vmm] WARN reserve_slabs_exact rollback release_slab failed sid=${rid}')
+				}
+			}
+			return error('ElasticVmmPool has no available slab slots for count=${count}')
+		}
+		if v.active_slab_ids[sid] {
+			for rid in got {
+				if !v.release_slab(rid) {
+					eprintln('[vmm] WARN reserve_slabs_exact rollback release_slab failed sid=${rid}')
+				}
+			}
+			return error('ElasticVmmPool selected already-active slab ${sid}')
+		}
+		v.map_slab(sid) or {
+			for rid in got {
+				if !v.release_slab(rid) {
+					eprintln('[vmm] WARN reserve_slabs_exact rollback release_slab failed sid=${rid}')
+				}
+			}
+			return error('ElasticVmmPool map_slab ${sid} failed: ${err}')
+		}
+		got << sid
+	}
+	got.sort()
+	return got
+}
+
 pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
 	if count <= 0 {
 		return v.active_slabs
 	}
 	reuse := if count < v.free_retained_slabs { count } else { v.free_retained_slabs }
 	need_new := count - reuse
-	if v.max_slabs > 0 && v.reserved_slabs + need_new > v.max_slabs {
-		return error('ElasticVmmPool budget exceeded: reserved=${v.reserved_slabs} + new=${need_new} > max=${v.max_slabs}')
+	if v.max_slabs > 0 {
+		max_cap_bytes := u64(v.max_slabs) * v.slab_bytes
+		need_bytes := u64(need_new) * v.slab_bytes
+		if v.reserved_bytes() > max_cap_bytes || need_bytes > max_cap_bytes - v.reserved_bytes() {
+			return error('ElasticVmmPool budget exceeded: reserved=${v.reserved_slabs} + new=${need_new} > max=${v.max_slabs}')
+		}
 	}
 	mut newly_mapped := []int{cap: need_new}
 	for _ in 0 .. need_new {
@@ -419,7 +530,14 @@ pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
 			break
 		}
 		sid := v.retained_free_ids[v.retained_free_ids.len - 1]
-		_ = v.map_slab(sid) or { break }
+		v.map_slab(sid) or {
+			for rb_sid in newly_mapped {
+				if !v.release_slab(rb_sid) {
+					eprintln('[vmm] WARN reserve_slabs rollback release_slab failed sid=${rb_sid}')
+				}
+			}
+			return error('ElasticVmmPool retained slab ${sid} remap failed: ${err}')
+		}
 	}
 	for sid in newly_mapped {
 		v.active_slab_ids[sid] = true
@@ -434,10 +552,15 @@ pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
 }
 
 pub fn (mut v ElasticVmmPool) release_slabs(count int) int {
-	if count <= 0 || v.active_slabs <= 0 {
+	if count <= 0 {
 		return 0
 	}
-	rel := if count < v.active_slabs { count } else { v.active_slabs }
+	active_bytes_now := v.active_bytes()
+	if active_bytes_now < v.slab_bytes {
+		return 0
+	}
+	active_n := int(active_bytes_now / v.slab_bytes)
+	rel := if count < active_n { count } else { active_n }
 	mut ids := []int{cap: v.active_slab_ids.len}
 	for sid, _ in v.active_slab_ids {
 		ids << sid
@@ -712,7 +835,16 @@ pub fn (mut q DeferredDoneCopyQueue) drain_post_done_copies(mut pool HostChatsPo
 			q.bytes_copied += u64(item.gdn_state_bytes.len) + u64(item.indexer_bytes.len)
 		}
 		if page_size > 0 && item.full_tokens.len >= page_size && item.page_ids.len > 0 {
-			rt.insert_prefix(item.full_tokens, item.page_ids, page_size)
+			mut valid_pids := true
+			for pid in item.page_ids {
+				if pid < 0 {
+					valid_pids = false
+					break
+				}
+			}
+			if valid_pids {
+				rt.insert_prefix(item.full_tokens, item.page_ids, page_size)
+			}
 		}
 		q.committed_count++
 		committed++
@@ -759,7 +891,6 @@ pub mut:
 	depth_increases               u64
 	depth_holds                   u64
 	depth_throttles               u64
-	last_overlap_ratio            f64
 	ewma_overlap_ratio            f64
 	total_hidden_dma_ms           f64
 	total_stall_ms                f64
@@ -907,7 +1038,6 @@ pub fn (mut c InterLayerPrefetchController) complete_mlp_overlap_sample(mlp_comp
 		c.total_hidden_dma_ms += mlp
 		c.total_stall_ms += dma - mlp
 	}
-	c.last_overlap_ratio = overlap
 	if c.mlp_samples == 1 {
 		c.ewma_overlap_ratio = overlap
 	} else {

@@ -5,6 +5,7 @@
 //   - stream-keyed workspaces & scratch pools with capture-safe retire-on-grow.
 
 #include "diffusion_lt.cuh"
+#include "es_kernels/diffusion.h"
 #include "diffusion_common.cuh"
 
 #include <cublasLt.h>
@@ -12,6 +13,10 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <stdint.h>
+
+namespace es_internal {
+size_t diff_conv_live_workspace_bytes(cudaStream_t s);
+}
 
 namespace es_diff_internal {
 namespace {
@@ -111,6 +116,7 @@ inline uint32_t algo_key_hash(const AlgoKey& k) {
 struct RetiredNode {
     void* ptr;
     RetiredNode* next;
+    size_t bytes;
 };
 
 struct StreamBufSlot {
@@ -197,7 +203,7 @@ void* acquire_slot_buf(StreamBufSlot* slots, int32_t dev, size_t need_bytes, siz
             return nullptr;
         }
         if (sl.pinned) {
-            sl.retired = new RetiredNode{sl.ptr, sl.retired};
+            sl.retired = new RetiredNode{sl.ptr, sl.retired, sl.cap};
             sl.pinned = false;
         } else {
             (void)cudaFree(sl.ptr);
@@ -368,7 +374,7 @@ void release_diff_lt_stream(cudaStream_t s) {
                     if (n_items < 128) {
                         items[n_items++] = {d, sl.ptr};
                     } else {
-                        ret_heads[d] = new RetiredNode{sl.ptr, ret_heads[d]};
+                        ret_heads[d] = new RetiredNode{sl.ptr, ret_heads[d], sl.cap};
                     }
                 }
                 if (sl.retired) {
@@ -404,7 +410,7 @@ void release_diff_lt_stream(cudaStream_t s) {
                     if (n_handles < kMaxDevs * 4) {
                         h_items[n_handles++] = {d, hs.handle};
                     } else {
-                        handle_overflow[d] = new RetiredNode{reinterpret_cast<void*>(hs.handle), handle_overflow[d]};
+                        handle_overflow[d] = new RetiredNode{reinterpret_cast<void*>(hs.handle), handle_overflow[d], 0};
                     }
                 }
                 hs.valid = false;
@@ -663,4 +669,50 @@ bool diff_lt_gemm_fp8_to_f32(
     return ok;
 }
 
+size_t diff_lt_live_workspace_bytes(cudaStream_t s) {
+    auto& st = lt_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    size_t total = 0;
+    auto scan = [&](StreamBufSlot (&arr)[kMaxDevs][kMaxStreams]) {
+        for (int d = 0; d < kMaxDevs; ++d) {
+            for (int i = 0; i < kMaxStreams; ++i) {
+                const StreamBufSlot& sl = arr[d][i];
+                if (!sl.valid) continue;
+                if (s != nullptr && sl.stream != s) continue;
+                if (sl.ptr) total += sl.cap;
+                for (RetiredNode* n = sl.retired; n; n = n->next) total += n->bytes;
+            }
+        }
+    };
+    scan(st.ws);
+    for (int p = 0; p < kDiffScratchPoolCount; ++p) scan(st.pools[p]);
+    return total;
+}
+
+uint32_t diff_lt_live_handles(cudaStream_t s) {
+    auto& st = lt_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    uint32_t total = 0;
+    for (int d = 0; d < kMaxDevs; ++d) {
+        for (int i = 0; i < kMaxStreams; ++i) {
+            const HandleSlot& hs = st.handles[d][i];
+            if (!hs.valid) continue;
+            if (s != nullptr && hs.stream != s) continue;
+            ++total;
+        }
+    }
+    return total;
+}
+
 }  // namespace es_diff_internal
+
+extern "C" size_t es_diff_live_workspace_bytes(es_stream_t stream) {
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    return es_diff_internal::diff_lt_live_workspace_bytes(s) +
+           es_internal::diff_conv_live_workspace_bytes(s);
+}
+
+extern "C" uint32_t es_diff_live_lt_handle_count(es_stream_t stream) {
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    return es_diff_internal::diff_lt_live_handles(s);
+}

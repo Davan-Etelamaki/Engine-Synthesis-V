@@ -866,3 +866,11 @@ es_status_t es_gemv_exl3_had_dual_ab(
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+void release_gemv_exl3_dual_stream(cudaStream_t s) {
+    es_dual_detail::release_dual_had_x_group_scratch(s);
+}
+
+}  // namespace es_internal

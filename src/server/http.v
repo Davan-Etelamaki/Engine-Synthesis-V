@@ -132,9 +132,17 @@ pub fn flush_step_guards(mut st JobForwardState, tok_opt ?tokenizer.BpeTokenizer
 		record_loop_guard_text_hit(mut st, chunk)
 		st.loop_pending_toks.clear()
 		st.loop_text_toks = 0
-	} else if st.loop_text_buf.len > 0 {
-		record_loop_guard_text_hit(mut st, st.loop_text_buf)
+	} else if st.loop_text_buf.len > 0 || st.loop_text_sb.len > 0 {
+		chunk := if st.loop_text_buf.len > 0 {
+			st.loop_text_buf
+		} else {
+			st.loop_text_sb.str()
+		}
+		record_loop_guard_text_hit(mut st, chunk)
 		st.loop_text_buf = ''
+		st.loop_text_sb = strings.new_builder(128)
+		st.loop_scan_tail = ''
+		st.loop_scan_off = 0
 		st.loop_text_toks = 0
 	}
 }
@@ -160,11 +168,15 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			tok_s := if tk := tok_opt { tk.decode([tok]) } else { '' }
 			if tok_s.len > 0 {
 				st.loop_text_sb.write_string(tok_s)
-				st.loop_text_buf = st.loop_text_sb.after(0)
 				if !st.guard_toks_single {
-					scan_from := if st.loop_scan_off > 12 { st.loop_scan_off - 12 } else { 0 }
-					update_guard_tags_from_text(mut st, st.loop_text_buf[scan_from..])
-					st.loop_scan_off = st.loop_text_buf.len
+					scan_win := st.loop_scan_tail + tok_s
+					update_guard_tags_from_text(mut st, scan_win)
+					st.loop_scan_tail = if scan_win.len > 12 {
+						scan_win[scan_win.len - 12..].clone()
+					} else {
+						scan_win.clone()
+					}
+					st.loop_scan_off = st.loop_text_sb.len
 				}
 			}
 			mut sig_conf, mut has_sig_conf, mut sig_nll, mut sig_nll_ok := f32(0.0), false, f32(0.0), false
@@ -185,27 +197,40 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 		}
 		st.loop_text_toks++
 		mut loop_hit := st.loop_guard.push_and_check(tok)
-		mut abort_text := st.loop_text_buf
-		if !loop_hit && st.loop_text_toks >= 32 {
+		mut abort_text := ''
+		if st.loop_text_toks >= 32 {
 			if st.has_think_ctrl {
-				loop_hit = st.loop_guard.push_text_and_check(st.loop_text_buf)
+				chunk := st.loop_text_sb.str()
+				if !loop_hit {
+					abort_text = chunk
+					loop_hit = st.loop_guard.push_text_and_check(chunk)
+				} else if !st.in_tool_call {
+					abort_text = chunk
+				}
 				st.loop_text_buf = ''
 				st.loop_text_sb = strings.new_builder(128)
+				st.loop_scan_tail = ''
 				st.loop_scan_off = 0
 			} else {
-				chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
-				abort_text = chunk
-				if !st.guard_toks_single {
-					update_guard_tags_from_text(mut st, chunk)
-				}
-				if chunk.len > 0 {
-					loop_hit = st.loop_guard.push_text_and_check(chunk)
+				if !loop_hit || !st.guard_toks_single {
+					chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
+					abort_text = chunk
+					if !st.guard_toks_single {
+						update_guard_tags_from_text(mut st, chunk)
+					}
+					if !loop_hit && chunk.len > 0 {
+						loop_hit = st.loop_guard.push_text_and_check(chunk)
+					}
 				}
 				st.loop_pending_toks.clear()
 			}
 			st.loop_text_toks = 0
 		}
 		if loop_hit {
+			if abort_text.len == 0 && !st.in_tool_call && st.has_think_ctrl
+				&& st.loop_text_sb.len > 0 {
+				abort_text = st.loop_text_sb.str()
+			}
 			if !st.has_think_ctrl && !st.guard_toks_single && st.loop_pending_toks.len > 0 {
 				chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
 				abort_text = chunk
@@ -333,12 +358,14 @@ pub mut:
 	sched             &scheduler.Scheduler
 	store             &draft.MmapStore
 	disk              &storage.DiskTier
+	spill_vault       &storage.SessionSpillVault = unsafe { nil }
 	tok               ?tokenizer.BpeTokenizer
 	vocab_strs        []string
 	vocab_sig         u64
 	vocab_trie        cognition.TokenizerPrefixTree
 	stop_ids          []u32
 	compaction_secret []u8
+	cookie_signer     substrate.HmacCookieSigner
 	opts              ServerOptions
 	scoped_auth       substrate.ScopedApiKeyStore
 	token_store       substrate.HotTokenStore
@@ -347,6 +374,7 @@ pub mut:
 	api_monitor       substrate.ApiMonitorRing = substrate.new_api_monitor_ring(128)
 	cidr_rules        []substrate.CidrRule
 	trusted_proxies   []substrate.CidrRule
+	cookie_secure     bool
 	metrics           &ServerMetrics
 	fwd_state         &LiveForwardState   = &LiveForwardState{}
 	s1_idem           &SystemOneIdemStore = new_system_one_idem_store()
@@ -369,8 +397,10 @@ pub mut:
 	nvml_probe        &substrate.NvmlProbe              = unsafe { nil }
 	ecu               &substrate.AdaptiveEcu            = unsafe { nil }
 	expert_heat       &substrate.ExpertHeatTracker      = unsafe { nil }
+	expert_heat_map   &substrate.ExpertHeatmap          = unsafe { nil }
 	kernel_watchdog   &substrate.KernelCoverageWatchdog = unsafe { nil }
 	guest_guard       &kv.GuestModeGuard                = unsafe { nil }
+	draft_windows     &DraftWindowRuntime               = unsafe { nil }
 	namespace_hash    u64
 	recent_reqs       []RecentRequestEntry
 	slot_saves        map[int]string
@@ -529,6 +559,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	vocab_trie := cognition.new_tokenizer_prefix_tree(vocab_strs)
 	model.set_cjk_head_block_vocab(vocab_strs)
 	compaction_secret := read_csprng_bytes(32)
+	cookie_signer := substrate.HmacCookieSigner{
+		secret: compaction_secret.bytestr()
+	}
 	mut metrics_ptr := &ServerMetrics{}
 	mut fwd_state := &LiveForwardState{
 		jobs: map[int]JobForwardState{}
@@ -549,6 +582,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		os.join_path(os.temp_dir(), 'es_disk_tier')
 	}
 	mut disk := storage.new_disk_tier(disk_dir, cfg.disk_cache_mb)
+	disk_admit_after := if cfg.disk_cache_mb > 0 && cfg.disk_cache_mb < 4096 { 1 } else { 2 }
+	disk.set_admit_after(disk_admit_after)
 	resolved_model_dir := if cfg.model_dir.len > 0 && os.exists(cfg.model_dir) {
 		os.real_path(cfg.model_dir)
 	} else {
@@ -566,11 +601,30 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	ns_digest := sha256.sum256(ns_str.bytes())
 	ns_hash := binary.big_endian_u64(ns_digest[0..8])
 	disk.set_namespace_hash(ns_hash)
+	spill_dir := os.join_path(disk_dir, 'session_spill')
+	mut spill_vault := storage.new_session_spill_vault(spill_dir)
+	model_fp := '${ns_hash:016x}'
+	restored_sessions := spill_vault.auto_restore_on_boot(model_fp) or {
+		eprintln('[engine-synthesis] error: session spill vault boot restore failed (dir=${spill_dir}): ${err}')
+		[]storage.SessionSpillRecord{}
+	}
+	mut boot_prefix_hashes := []u64{}
+	for rec in restored_sessions {
+		for h in rec.block_hashes {
+			boot_prefix_hashes << h
+		}
+	}
+	warmed_prefixes := disk.replay_harness_prefixes_on_boot(boot_prefix_hashes)
+	if restored_sessions.len > 0 || warmed_prefixes > 0 {
+		println('[engine-synthesis] boot prefix restore: sessions=${restored_sessions.len} warmed_pages=${warmed_prefixes}')
+	}
+	spill_vault_ptr := &spill_vault
 	disk_ptr := &disk
 	pt.set_ram_budget_mb(cfg.sysmem_kv_mb)
 	pt.attach_disk_tier(disk_ptr)
 	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
 	pt.set_cow_snapshots(cfg.cow_snapshots)
+	pt.apply_kv_policy_config(cfg)
 
 	mut nvml_probe := &substrate.NvmlProbe{}
 	mut ecu := &substrate.AdaptiveEcu{
@@ -588,6 +642,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	}
 	mut expert_heat_val := substrate.new_expert_heat_tracker(n_heat_layers, n_heat_experts)
 	mut expert_heat := &expert_heat_val
+	mut expert_heat_map_val := substrate.new_expert_heatmap(n_heat_layers, n_heat_experts)
+	mut expert_heat_map := &expert_heat_map_val
 	mut kernel_watchdog := &substrate.KernelCoverageWatchdog{}
 	mut guest_guard_val := kv.new_guest_mode_guard(kv.guest_mode_max_spill_bytes)
 	mut guest_guard := &guest_guard_val
@@ -676,10 +732,37 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				mdl_io.import_kv_page_bytes(pid, data)!
 			}
 			sched.set_kv_page_io_hooks(exp_fn, imp_fn)
+			// Host-KV async stage hooks are only valid for model families whose
+			// page restore path uses the staged device buffer. NemoChonk DSA pages
+			// use the slice import path and reject these hooks, so leave them
+			// uninstalled there (the scheduler then uses the synchronous restore).
+			if opts.model.active_arch.family != .nemochonk {
+				mut mdl_host := opts.model
+				host_prep_fn := fn [mut mdl_host] () !scheduler.HostKvStage {
+					dev, stream := mdl_host.host_kv_page_stage_prepare()!
+					return scheduler.HostKvStage{
+						dev:    dev
+						stream: stream
+					}
+				}
+				host_fin_fn := fn [mut mdl_host] (pid int, nbytes u64) ! {
+					mdl_host.host_kv_page_stage_finish(pid, nbytes)!
+				}
+				sched.set_kv_host_stage_hooks(host_prep_fn, host_fin_fn)
+			}
 		}
 	}
 	mut tel_bus := new_telemetry_snapshot_bus()
 	mut sched_ptr := &sched
+	mut draft_windows_val := &DraftWindowRuntime{ mu: sync.new_mutex() }
+	if opts.model != unsafe { nil } {
+		if dw := new_draft_window_runtime(opts.model, cfg, sched.gdn_mgr.max_slots) {
+			draft_windows_val = dw
+			fwd_state.draft_windows = draft_windows_val
+		} else {
+			eprintln('[engine-synthesis] warning: draft window pool unavailable: ${err.msg()}')
+		}
+	}
 	if f := opts.forward_fn {
 		sched.set_forward_fn(f)
 	} else if opts.model != unsafe { nil } {
@@ -693,9 +776,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		// snapshot taken at its own top (I2: knobs never tear mid-step).
 		cs_ref := &cfg_store
 		mut sched_ref_fwd := sched_ptr
-		fwd := build_single_forward_fn(mdl, mut pt_ref, sched_ref_fwd, fwd_state, metrics_ptr, kernel_watchdog, expert_heat, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie)
+		fwd := build_single_forward_fn(mdl, mut pt_ref, sched_ref_fwd, fwd_state, metrics_ptr, kernel_watchdog, expert_heat, expert_heat_map, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie)
 		sched.set_forward_fn(fwd)
-		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, metrics_ptr, tel_bus, disk_ptr, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, fwd)
+		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, expert_heat_map, metrics_ptr, tel_bus, disk_ptr, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, fwd)
 		sched.set_forward_batch_fn(fwd_batch)
 	}
 	mut h_ret := Handler{
@@ -704,26 +787,31 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		sched:             sched_ptr
 		store:             store_ptr
 		disk:              disk_ptr
+		spill_vault:       spill_vault_ptr
 		tok:               tok_opt
 		vocab_strs:        vocab_strs
 		vocab_sig:         vocab_sig
 		vocab_trie:        vocab_trie
 		stop_ids:          stop_ids
 		compaction_secret: compaction_secret
+		cookie_signer:     cookie_signer
 		opts:              opts
 		scoped_auth:       scoped_auth
 		token_store:       opts.token_store
 		req_logger:        opts.req_logger
 		cidr_rules:        opts.cidr_rules
 		trusted_proxies:   opts.trusted_proxies
+		cookie_secure:     opts.cookie_secure
 		metrics:           metrics_ptr
 		fwd_state:         fwd_state
 		conn_fds:          map[u64]int{}
 		nvml_probe:        nvml_probe
 		ecu:               ecu
 		expert_heat:       expert_heat
+		expert_heat_map:   expert_heat_map
 		kernel_watchdog:   kernel_watchdog
 		guest_guard:       guest_guard
+		draft_windows:     draft_windows_val,
 		namespace_hash:    ns_hash
 		recent_reqs:       []RecentRequestEntry{}
 		slot_saves:        map[int]string{}

@@ -12,56 +12,33 @@ import time
 
 // ---- Module-level state for P1 Cache, Compaction & Multi-Key Tenant Quotas ----
 
-fn read_csprng_master_key() [32]u8 {
-	mut f := os.open('/dev/urandom') or {
-		panic('fatal: cannot open /dev/urandom for ephemeral cache master key: ${err}')
-	}
-	defer {
-		f.close()
-	}
-	mut buf := []u8{len: 32}
-	mut off := 0
-	for off < 32 {
-		n := f.read(mut buf[off..]) or {
-			panic('fatal: /dev/urandom read failed for ephemeral cache master key: ${err}')
-		}
-		if n <= 0 {
-			panic('fatal: short EOF reading /dev/urandom for ephemeral cache master key')
-		}
-		off += n
-	}
-	mut out := [32]u8{}
-	for i := 0; i < 32; i++ {
-		out[i] = buf[i]
-	}
-	return out
+fn init_ephemeral_cache_global() &kv.EphemeralRunCache {
+	mut cache := kv.new_ephemeral_run_cache(u64(64) * 1024 * 1024, 300)
+	return &cache
 }
 
-const global_ephemeral_cache = &kv.EphemeralRunCache{
-	max_bytes:      u64(64) * 1024 * 1024
-	default_ttl_ns: i64(300) * 1_000_000_000
-	server_master:  read_csprng_master_key()
-	entries:        map[string]kv.EphemeralEntry{}
-	fence:          kv.RunDeletionFence{
-		fenced_runs: map[string]i64{}
-	}
+const global_ephemeral_cache = init_ephemeral_cache_global()
+
+fn init_idle_compact_continuation_global() &kv.IdleCompactContinuation {
+	mut c := kv.new_idle_compact_continuation()
+	return &c
 }
 
-const global_idle_compactions = &kv.IdleCompactContinuation{
-	summaries: map[string]kv.PreparedCompactSummary{}
+fn init_token_calibration_global() &kv.BoundedTokenCalibrationTracker {
+	mut t := kv.new_bounded_token_calibration_tracker(256)
+	return &t
 }
 
-const global_token_calibrator = &kv.BoundedTokenCalibrationTracker{
-	capacity:    256
-	alpha:       0.25
-	default_cpt: 3.5
-	entries:     map[string]kv.TokenCalibrationEntry{}
+fn init_watermark_tracker_global() &kv.BoundedWatermarkTracker {
+	mut t := kv.new_bounded_watermark_tracker(256)
+	return &t
 }
 
-const global_watermark_tracker = &kv.BoundedWatermarkTracker{
-	capacity:   256
-	watermarks: map[string]int{}
-}
+const global_idle_compactions = init_idle_compact_continuation_global()
+
+const global_token_calibrator = init_token_calibration_global()
+
+const global_watermark_tracker = init_watermark_tracker_global()
 
 struct EphemeralRunOwnerRegistry {
 mut:
@@ -453,7 +430,7 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 			explicit_toks
 		} else {
 			enc := h.encode_prompt(content)
-			if enc.len > 0 { enc.len } else { (content.len + 3) / 4 }
+			if enc.len > 0 { enc.len } else { cal.estimate_tokens(session_id, content.len) }
 		}
 		turns << kv.CompactionTurn{
 			role:    role
@@ -485,14 +462,15 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 		} else {
 			kv.summarize_turns_fallback(turns, 0, turns.len, 1024)
 		}
-		ic.prepare_idle_summary(session_id, plan.watermark_tokens, sum_txt, (sum_txt.len + 3) / 4)
+		ic.prepare_idle_summary(session_id, plan.watermark_tokens, sum_txt, cal.estimate_tokens(session_id,
+			sum_txt.len))
 		return json_resp(.ok, '{"ok":true,"prepared":true,"session_id":${jstr(session_id)},"watermark_tokens":${plan.watermark_tokens},"summary_chars":${sum_txt.len}}')
 	}
 
 	mut used_idle := false
 	mut summary := ''
 	mut summary_toks := 0
-	if session_id.len > 0 {
+	if session_id.len > 0 && ic.has_prepared(session_id) {
 		if prep := ic.consume_for_continuation(session_id) {
 			used_idle = true
 			summary = prep.summary
@@ -501,7 +479,7 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 	}
 	if summary.len == 0 && plan.should_compact {
 		summary = kv.summarize_turns_fallback(turns, plan.drop_start_idx, plan.drop_end_idx, 1024)
-		summary_toks = (summary.len + 3) / 4
+		summary_toks = cal.estimate_tokens(session_id, summary.len)
 	}
 	compacted := kv.apply_watermark_compaction(turns, plan, summary, summary_toks)
 	if plan.should_compact && plan.drop_start_idx >= 0 && plan.drop_end_idx <= turns.len
@@ -688,8 +666,9 @@ pub fn (mut h Handler) handle_cache_release(req http.Request) http.Response {
 			}
 		}
 		if evict_pages > 0 {
+			ub_nodes := sched_ref.radix_tree.user_branch_nodes_for_pages(pt_ref.user_branch_pages)
 			ev, ev_ckpts := sched_ref.radix_tree.evict_value_per_byte_with_checkpoints(evict_pages,
-				kv.PrefixEvictPolicy{}, map[int]bool{})
+				kv.PrefixEvictPolicy{}, ub_nodes)
 			for cid in ev_ckpts {
 				sched_ref.gdn_milestones.evict_slot(cid)
 			}
@@ -727,6 +706,9 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 
 	h.run_serialized(fn [mut sched_ref, mut pt_ref, include_pinned, mut cr_ptr, mut cx_ptr, mut ps_ptr] () {
 		ram_cnt := pt_ref.clear_ram_and_host_kv()
+		for pi := 0; pi < pt_ref.pages.len; pi++ {
+			pt_ref.pages[pi].offloaded_to_ram = false
+		}
 		if include_pinned {
 			keys := pt_ref.sys_stash.keys()
 			for k in keys {
@@ -744,7 +726,10 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 		}
 		mut cleared_offloaded := 0
 		for i := 1; i < sched_ref.radix_tree.nodes.len; i++ {
-			if !sched_ref.radix_tree.nodes[i].alive || sched_ref.radix_tree.nodes[i].page_id >= 0 {
+			if !sched_ref.radix_tree.nodes[i].alive || sched_ref.radix_tree.nodes[i].page_id >= 0
+				|| sched_ref.radix_tree.nodes[i].ref_count > 0
+				|| sched_ref.radix_tree.nodes[i].disk_persisted
+				|| sched_ref.radix_tree.nodes[i].compacted_page_ids.len > 0 {
 				continue
 			}
 			if sched_ref.radix_tree.nodes[i].offloaded_phash != 0
@@ -766,7 +751,11 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 			for i := sched_ref.radix_tree.nodes.len - 1; i >= 1; i-- {
 				if sched_ref.radix_tree.nodes[i].alive
 					&& sched_ref.radix_tree.nodes[i].page_id < 0
-					&& sched_ref.radix_tree.nodes[i].children.len == 0 {
+					&& sched_ref.radix_tree.nodes[i].children.len == 0
+					&& sched_ref.radix_tree.nodes[i].ref_count == 0
+					&& !sched_ref.radix_tree.nodes[i].disk_persisted
+					&& sched_ref.radix_tree.nodes[i].gdn_checkpoint_id < 0
+					&& sched_ref.radix_tree.nodes[i].compacted_page_ids.len == 0 {
 					sched_ref.radix_tree.drop_offloaded_node(i)
 					dropped = true
 				}
@@ -780,6 +769,8 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	})
 	mut eph := ephemeral_run_cache()
 	cleared_ephemeral := eph.clear_all()
+	mut idle_cc := idle_compact_continuation()
+	cleared_idle_summaries := idle_cc.invalidate_all()
 	mut owner_reg := ephemeral_run_owner_registry()
 	owner_reg.mu.@lock()
 	for k in owner_reg.owners.keys() {
@@ -788,7 +779,7 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 		}
 	}
 	owner_reg.mu.unlock()
-	return json_resp(.ok, '{"ok":true,"cleared_ram_pages":${cleared_ram},"cleared_radix_pages":${cleared_radix},"cleared_ephemeral_runs":${cleared_ephemeral},"preserved_pinned_sys":${preserved_sys}}')
+	return json_resp(.ok, '{"ok":true,"cleared_ram_pages":${cleared_ram},"cleared_radix_pages":${cleared_radix},"cleared_ephemeral_runs":${cleared_ephemeral},"cleared_idle_summaries":${cleared_idle_summaries},"preserved_pinned_sys":${preserved_sys}}')
 }
 
 pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Response {

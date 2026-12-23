@@ -22,6 +22,62 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_exlr8_tile_dequant_f32(
+    const void* trellis_bytes, int32_t num_tiles, int32_t bits_code,
+    int32_t codebook_id, float global_scale, void* out_f32, es_stream_t stream) {
+    (void)trellis_bytes; (void)num_tiles; (void)bits_code; (void)codebook_id;
+    (void)global_scale; (void)out_f32; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exlr8_tile_dequant_f16(
+    const void* trellis_bytes, int32_t num_tiles, int32_t bits_code,
+    int32_t codebook_id, const void* scales_f16, float global_scale, void* out_f16,
+    es_stream_t stream) {
+    (void)trellis_bytes; (void)num_tiles; (void)bits_code; (void)codebook_id;
+    (void)scales_f16; (void)global_scale; (void)out_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exlr8_gemv_had(
+    const void* x, const void* trellis, const void* suh, const void* svh,
+    void* work_x, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
+    int32_t bits_code, int32_t codebook_id, int32_t layout, es_stream_t stream) {
+    (void)x; (void)trellis; (void)suh; (void)svh; (void)work_x; (void)y;
+    (void)rows; (void)k_dim; (void)n_dim; (void)bits_code; (void)codebook_id;
+    (void)layout; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exlr8_gemv_had_f16_scratch(
+    const void* x, const void* trellis, const void* suh, const void* svh,
+    void* work_x, void* w_f16_scratch, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
+    int32_t bits_code, int32_t codebook_id, int32_t layout, es_stream_t stream) {
+    (void)x; (void)trellis; (void)suh; (void)svh; (void)work_x; (void)w_f16_scratch; (void)y;
+    (void)rows; (void)k_dim; (void)n_dim; (void)bits_code; (void)codebook_id;
+    (void)layout; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exlr8_gemv_had_mixed(
+    const void* x, const void* trellis, const void* suh, const void* svh,
+    void* work_x, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
+    int32_t bits_code, const uint8_t* unit_codebook_ids, int32_t num_units,
+    int32_t unit_axis, int32_t layout, es_stream_t stream) {
+    (void)x; (void)trellis; (void)suh; (void)svh; (void)work_x; (void)y;
+    (void)rows; (void)k_dim; (void)n_dim; (void)bits_code; (void)unit_codebook_ids;
+    (void)num_units; (void)unit_axis; (void)layout; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exlr8_native_unit_dequant_f16(
+    const void* unit_bytes, int32_t store, int32_t proj, int32_t hidden_dim,
+    void* out_f16, es_stream_t stream) {
+    (void)unit_bytes; (void)store; (void)proj; (void)hidden_dim;
+    (void)out_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_gemv_nvfp4(
     const void* x, const void* w_packed, const void* w_scales_e4m3,
     float global_scale, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
@@ -841,6 +897,32 @@ es_status_t es_gemv_dense_bf16_fp8(
     es_stream_t stream) {
     (void)x_bf16; (void)w_fp8; (void)s_f32; (void)y_bf16; (void)rows;
     (void)k_dim; (void)n_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_quant_bf16_to_int8_rowwise(
+    const void* w_bf16, uint8_t* w_i8, float* scales_f32,
+    int32_t rows_n, int32_t cols_k, es_stream_t stream) {
+    (void)w_bf16; (void)w_i8; (void)scales_f32;
+    (void)rows_n; (void)cols_k; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gemv_dense_bf16_int8_gate_up_swiglu(
+    const void* x_bf16, const uint8_t* wg_i8, const float* sg_f32,
+    const uint8_t* wu_i8, const float* su_f32, void* out_bf16,
+    int32_t rows, int32_t k_dim, int32_t inter_dim, es_stream_t stream) {
+    (void)x_bf16; (void)wg_i8; (void)sg_f32; (void)wu_i8; (void)su_f32;
+    (void)out_bf16; (void)rows; (void)k_dim; (void)inter_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gemv_dense_bf16_int8(
+    const void* x_bf16, const uint8_t* w_i8, const float* s_f32,
+    void* y_bf16, int32_t rows, int32_t k_dim, int32_t n_dim,
+    es_stream_t stream) {
+    (void)x_bf16; (void)w_i8; (void)s_f32; (void)y_bf16;
+    (void)rows; (void)k_dim; (void)n_dim; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
 

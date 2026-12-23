@@ -14,6 +14,7 @@ import strconv
 import substrate
 import sync
 import time
+import tokenizer
 
 fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) ! {
 	config.validate_startup_kv_codec(raw_mode)!
@@ -225,6 +226,13 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 		cfg.api_key = v
 		opts.api_key = v
 	}
+	// The HTTP listener is plaintext and expects TLS termination at a reverse
+	// proxy. Set ESV_ADMIN_COOKIE_SECURE=1 when the admin UI is reached through
+	// an HTTPS proxy so esv_session is minted with the `Secure` attribute; the
+	// default (false) keeps the plaintext-LAN admin session working.
+	if v := env_first(['ESV_ADMIN_COOKIE_SECURE']) {
+		opts.cookie_secure = parse_env_bool(v)
+	}
 	if v := env_first(['ESV_MAX_BATCH_SIZE', 'EXL3_MAX_BATCH_SIZE', 'QWEN_EXL3_MAX_RUNNING',
 		'QWEN_EXL3_CONTEXTS', 'MAX_BATCH_SIZE']) {
 		n := parse_env_int_min('ESV_MAX_BATCH_SIZE', v, 1)
@@ -256,6 +264,12 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	}
 	if v := env_first(['EXL3_SYSMEM_MM_MB', 'QWEN_EXL3_SYSMEM_MM_MB']) {
 		cfg.sysmem_multimodal_mb = parse_env_int_min('EXL3_SYSMEM_MM_MB', v, 0)
+	}
+	if v := env_first(['ESV_HOST_RAM_RESERVE_MB']) {
+		cfg.host_ram_reserve_mb = parse_env_int_min('ESV_HOST_RAM_RESERVE_MB', v, 0)
+	}
+	if v := env_first(['ESV_HOST_RAM_LIMIT_MB']) {
+		cfg.host_ram_limit_mb = parse_env_int_min('ESV_HOST_RAM_LIMIT_MB', v, 0)
 	}
 	if v := env_first(['EXL3_RECURRENT_PP', 'QWEN_EXL3_RECURRENT_PP']) {
 		cfg.recurrent_checkpoint_interval_pp = parse_env_int_min('EXL3_RECURRENT_PP', v, 0)
@@ -572,7 +586,7 @@ fn print_help() {
 	println('  --mem-bw-gbs F     Override peak memory bandwidth in GB/s')
 	println('  --device N         CUDA device index for live hardware probe (default: 0)')
 	println('  --json             Emit structured JSON output for --bottlenecks')
-	println('  --inspect          Inspect safetensors manifest, PLE pread, and POSIX mmap store')
+	println('  --inspect          Inspect safetensors manifest, GGUF/split-GGUF, .espack header, FITQ header/tensors, EXLR8 release manifest/tensors, PLE pread, POSIX mmap store')
 	println('  --trace-layers     Trace Qwen4Exp layer specs and arena offsets')
 	println('  --conformance      Run deterministic CPU conformance suite')
 	println('  --verify-mtp       Run fast GPU MTP stage probe and 12-hypothesis acceptance check')
@@ -592,6 +606,8 @@ fn print_help() {
 	println('  --chunk-size N     Prefill chunk size (64..393216)')
 	println('  --sysmem-kv-mb N   Host RAM KV spill pool in MiB (0..2097152)')
 	println('  --sysmem-recurrent-mb N Host RAM recurrent state pool in MiB (0..524288)')
+	println('  --host-ram-reserve-mb N Host RAM safety headroom in MiB (default: 2048)')
+	println('  --host-ram-limit-mb N   Optional hard host RAM cap in MiB (0 = auto)')
 	println('  --recurrent-checkpoint-interval-pp N Recurrent checkpoint interval in tokens (0..262144)')
 	println('  --disk-tier-path PATH Disk KV cache directory')
 	println('  --disk-cache-mb N  Disk KV cache capacity in MiB (0..16777216)')
@@ -806,6 +822,8 @@ fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap config.RuntimeConfig) !int {
 			}
 		}
 	}
+	chunks, alloced, used, util := qm.weight_arena_stats()
+	println('[boot] weight_arena chunks=${chunks} alloced_mib=${alloced / (1024 * 1024)} used_mib=${used / (1024 * 1024)} utilization=${util:.4f}')
 	qm.reset_slot_state(0)
 	return executed
 }
@@ -943,9 +961,210 @@ fn run_tui_mode(snap config.RuntimeConfig) {
 	println(dash)
 }
 
+const inspect_header_read_cap = 64 * 1024 * 1024
+
+fn read_file_prefix_capped(path string, cap_bytes int) ![]u8 {
+	if path.len == 0 {
+		return error('empty file path')
+	}
+	if !os.is_file(path) {
+		return error('file not found: ${path}')
+	}
+	fsize := os.file_size(path)
+	if fsize == 0 {
+		return error('file is empty: ${path}')
+	}
+	to_read := if fsize < u64(cap_bytes) { int(fsize) } else { cap_bytes }
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	buf := f.read_bytes(to_read)
+	if buf.len == 0 {
+		return error('failed to read bytes from: ${path}')
+	}
+	return buf
+}
+
+fn verify_inspect_codec_sample(sample []u8) ! {
+	if sample.len < 16 {
+		return error('codec verify sample too short: ${sample.len} < 16')
+	}
+	mut freq := [256]u32{}
+	for b in sample {
+		freq[int(b)]++
+	}
+	enc := loader.rans256_encode_symbols(sample, freq)!
+	dec := loader.rans256_decode_symbols(enc, freq, sample.len)!
+	if dec != sample {
+		return error('rANS256 round-trip mismatch on ${sample.len}-byte sample')
+	}
+	mut vals := []f32{len: 16}
+	for i := 0; i < 16; i++ {
+		vals[i] = f32(sample[i]) / f32(255.0)
+	}
+	rot := loader.prism_hadamard_rotate(vals)!
+	mut bf16_vals := []u16{len: 16}
+	for i := 0; i < 16; i++ {
+		if math.is_nan(f64(rot[i])) || math.is_inf(f64(rot[i]), 0) {
+			return error('prism_hadamard_rotate produced non-finite value at index ${i}')
+		}
+		bf16_vals[i] = loader.f32_to_bf16(rot[i])
+	}
+	nv := loader.pack_bf16_to_nvfp4(bf16_vals, 16)!
+	dq := loader.dequant_nvfp4_block(nv)
+	if dq.len != bf16_vals.len {
+		return error('NVFP4 dequant length mismatch: got ${dq.len}, expected ${bf16_vals.len}')
+	}
+	for i, v in dq {
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) {
+			return error('dequant_nvfp4_block produced non-finite value at index ${i}')
+		}
+	}
+	if sample.len >= 32 {
+		mxfp8_blk := loader.pack_mxfp8_ue8m0_to_fp8_e4m3(sample[..32], [u8(127)], 32)!
+		if mxfp8_blk.packed_bytes.len != 32 || mxfp8_blk.scales.len != 1 {
+			return error('pack_mxfp8_ue8m0_to_fp8_e4m3 output mismatch')
+		}
+	}
+}
+
+fn print_fitq_header_summary(f loader.FitqFile, label string) {
+	names_list := loader.fitq_enumerate(&f)
+	println('[inspect] fitq=${label} container_version=${f.container_version} snapshot=${f.snapshot} header_bytes=${f.header_len} payload_bytes=${f.payload_len} tensors=${names_list.len} source_files=${f.source_files.len} partial=${f.has_partial} drafter=${f.has_drafter} weights_sha256=${f.weights_sha256}')
+	println('[inspect] fitq_names layers=${f.names.layers} experts=${f.names.experts} embedding=${f.names.embedding} head=${f.names.head}')
+	for name in names_list {
+		info := loader.fitq_tensor(&f, name) or { continue }
+		code := if info.has_code { info.code_name } else { '-' }
+		dtype := if info.dtype.len > 0 { info.dtype } else { '-' }
+		println('[inspect] fitq_tensor name=${name} kind=${info.kind_name} code=${code} dtype=${dtype} shape=${info.shape} role=${info.role} rot_in=${info.rot_in} rot_out=${info.rot_out} layer=${info.layer}')
+	}
+}
+
+fn inspect_fitq_file(path string, label string) ! {
+	head := read_file_prefix_capped(path, 16)!
+	// Auto-detect the container version from the 16-byte prefix and fail closed
+	// on unknown versions before full header validation.
+	loader.fitq_parse_prefix(head)!
+	f := loader.fitq_open_file(path)!
+	print_fitq_header_summary(f, label)
+}
+
+fn inspect_pack_file(path string) !bool {
+	low := path.to_lower()
+	if low.ends_with('.fitq') {
+		inspect_fitq_file(path, os.file_name(path))!
+		return true
+	}
+	if low.ends_with('.gguf') {
+		fsize := os.file_size(path)
+		if fsize > u64(inspect_header_read_cap) {
+			return error('GGUF ${os.file_name(path)} size ${fsize} exceeds inspect header read cap ${inspect_header_read_cap}; refusing partial parse')
+		}
+		raw := read_file_prefix_capped(path, inspect_header_read_cap)!
+		mf := loader.parse_gguf_buffer(raw)!
+		re_raw := loader.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
+		re_mf := loader.parse_gguf_buffer(re_raw)!
+		if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
+			return error('GGUF minimal header re-encode mismatch for ${os.file_name(path)}')
+		}
+		verify_inspect_codec_sample(raw)!
+		println('[inspect] gguf=${os.file_name(path)} version=${mf.version} arch=${mf.arch} split=${mf.split_idx}/${mf.split_count} tensors=${mf.tensors.len}')
+		return true
+	}
+	if low.ends_with('.espack') {
+		raw := read_file_prefix_capped(path, 4096)!
+		hdr := loader.parse_espack_header(raw)!
+		re_raw := loader.encode_espack_header(hdr)
+		re_hdr := loader.parse_espack_header(re_raw)!
+		if re_hdr.crc32c != hdr.crc32c {
+			return error('.espack header re-encode CRC mismatch for ${os.file_name(path)}')
+		}
+		verify_inspect_codec_sample(raw)!
+		println('[inspect] espack=${os.file_name(path)} version=${hdr.version} arch=${hdr.arch} quant=${hdr.quant} tensors=${hdr.tensor_count} payload_bytes=${hdr.payload_bytes} crc32c=0x${hdr.crc32c:08x}')
+		return true
+	}
+	return false
+}
+
 fn run_inspect_mode(cfg config.RuntimeConfig) ! {
 	if cfg.model_dir.len == 0 {
 		return error('--inspect requires --model-dir <path>')
+	}
+	if !os.exists(cfg.model_dir) {
+		return error('--inspect path does not exist: ${cfg.model_dir}')
+	}
+	if os.is_file(cfg.model_dir) {
+		handled := inspect_pack_file(cfg.model_dir)!
+		if !handled {
+			return error('unsupported --inspect file type (expected .fitq, .gguf or .espack): ${cfg.model_dir}')
+		}
+		return
+	}
+	entries := os.ls(cfg.model_dir)!
+	mut gguf_parts := []loader.GgufManifest{}
+	mut gguf_count := 0
+	mut espack_count := 0
+	mut fitq_count := 0
+	if loader.fitq_dir_has_weights(cfg.model_dir) {
+		// Validate the full FITQ model-folder contract (exactly one *.fitq,
+		// required config/tokenizer/stats pairing, hashes) and print the
+		// header + tensor summary. Fail closed on any violation.
+		fitq_file := loader.fitq_validate_model_folder(cfg.model_dir)!
+		print_fitq_header_summary(fitq_file, os.file_name(fitq_file.path))
+		stats_raw := loader.fitq_read_stats_sidecar(&fitq_file)!
+		println('[inspect] fitq_stats_sidecar_bytes=${stats_raw.len} ok=true')
+		for entry in entries {
+			if entry.to_lower().ends_with('.fitq') && os.is_file(os.join_path(cfg.model_dir, entry)) {
+				fitq_count++
+			}
+		}
+	}
+	for name in entries {
+		full := os.join_path(cfg.model_dir, name)
+		if !os.is_file(full) {
+			continue
+		}
+		low := name.to_lower()
+		if low.ends_with('.gguf') {
+			fsize := os.file_size(full)
+			if fsize > u64(inspect_header_read_cap) {
+				return error('GGUF ${name} size ${fsize} exceeds inspect header read cap ${inspect_header_read_cap}; refusing partial parse')
+			}
+			raw := read_file_prefix_capped(full, inspect_header_read_cap)!
+			mf := loader.parse_gguf_buffer(raw)!
+			re_raw := loader.encode_gguf_minimal(mf.arch, mf.tensors, mf.split_idx, mf.split_count)
+			re_mf := loader.parse_gguf_buffer(re_raw)!
+			if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
+				return error('GGUF minimal header re-encode mismatch for ${name}')
+			}
+			verify_inspect_codec_sample(raw)!
+			gguf_count++
+			gguf_parts << mf
+			println('[inspect] gguf=${name} version=${mf.version} arch=${mf.arch} split=${mf.split_idx}/${mf.split_count} tensors=${mf.tensors.len}')
+		} else if low.ends_with('.espack') {
+			raw := read_file_prefix_capped(full, 4096)!
+			hdr := loader.parse_espack_header(raw)!
+			re_raw := loader.encode_espack_header(hdr)
+			re_hdr := loader.parse_espack_header(re_raw)!
+			if re_hdr.crc32c != hdr.crc32c {
+				return error('.espack header re-encode CRC mismatch for ${name}')
+			}
+			verify_inspect_codec_sample(raw)!
+			espack_count++
+			println('[inspect] espack=${name} version=${hdr.version} arch=${hdr.arch} quant=${hdr.quant} tensors=${hdr.tensor_count} payload_bytes=${hdr.payload_bytes} crc32c=0x${hdr.crc32c:08x}')
+		}
+	}
+	if gguf_parts.len > 1 || (gguf_parts.len == 1 && gguf_parts[0].split_count > 1) {
+		total_gguf_tensors := loader.validate_split_gguf_set(gguf_parts)!
+		println('[inspect] split_gguf_valid shards=${gguf_parts.len} total_tensors=${total_gguf_tensors}')
+	}
+	is_exlr8 := loader.exlr8_dir_is_release(cfg.model_dir)
+	if !os.exists(os.join_path(cfg.model_dir, 'config.json')) {
+		if gguf_count == 0 && espack_count == 0 && fitq_count == 0 && !is_exlr8 {
+			return error('no config.json, .fitq, .gguf, .espack, or EXLR8 release found in: ${cfg.model_dir}')
+		}
+		return
 	}
 	m := loader.load_model_manifest(cfg.model_dir)!
 	mut total_tensors := 0
@@ -957,15 +1176,49 @@ fn run_inspect_mode(cfg config.RuntimeConfig) ! {
 		}
 	}
 	total_gib := f64(m.total_bytes) / f64(u64(1) << 30)
+	if is_exlr8 {
+		// EXLR8 releases decode into the engine weight arena from the release
+		// layout, so model.shards is intentionally empty. Report the decoded
+		// tensor index that weight loading will materialize instead of 0.
+		total_tensors = m.tensor_index.len
+		println('[inspect] exlr8=1 manifest_valid=true decoded_tensors=${total_tensors} decoded_bytes=${m.total_bytes}')
+		ref_diff := model.exlr8_dense_cpu_reference_diff(m)!
+		if ref_diff >= 0 {
+			if ref_diff > f32(1e-3) {
+				return error('EXLR8 CPU reference check failed: max_abs=${ref_diff}')
+			}
+			println('[inspect] exlr8_cpu_reference_check=1 max_abs=${ref_diff:.6f}')
+		}
+	}
 	println('[inspect] arch=${m.cfg.arch} type=${m.cfg.model_type} layers=${m.cfg.num_hidden_layers} kv_heads=${m.cfg.num_key_value_heads} head_dim=${m.cfg.head_dim} max_pos=${m.cfg.max_position_embeddings}')
 	println('[inspect] shards=${m.shards.len} tensors=${total_tensors} total=${total_gib:.2f} GiB')
+	kv_h := if m.cfg.num_key_value_heads > 0 { u64(m.cfg.num_key_value_heads) } else { u64(1) }
+	hd := if m.cfg.head_dim > 0 { u64(m.cfg.head_dim) } else { u64(128) }
+	kv_layers := u64(if m.cfg.kv_layer_count() > 0 { m.cfg.kv_layer_count() } else { 1 })
+	kv_bpt := kv_layers * 2 * kv_h * hd * 2
+	card_gib := probe_vram_gib(cfg.model_dir, false)
+	if arena := loader.plan_model_arenas(m, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib, cfg.total_kv_tokens, cfg.vram_reserve_gib) {
+		println('[inspect] arena_plan=${arena.regions.len} regions resolved_max_batch=${arena.resolved_max_batch} cursor_mib=${arena.cursor / (1024 * 1024)} budget_mib=${arena.total_budget / (1024 * 1024)}')
+	} else {
+		eprintln('[inspect] warning: arena planning failed: ${err}')
+	}
 	if m.ple_path.len > 0 {
 		mut ple := loader.new_ple_table(m.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
 		defer {
 			ple.close()
 		}
 		row := ple.read_row_bytes(0, 64)!
-		println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} reads=${ple.disk_reads}')
+		ple_sz := os.file_size(m.ple_path)
+		ple_cfg := loader.PlePlannerConfig{
+			total_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader.ple_min_headroom_bytes * 2 }
+			avail_host_ram_bytes: if ple_sz > 0 { ple_sz * 2 } else { loader.ple_min_headroom_bytes * 2 }
+			ple_shard_bytes:      if ple_sz > 0 { ple_sz } else { u64(row.len) }
+			row_bytes:            u32(row.len)
+			num_threads:          1
+		}
+		ple_plan := loader.plan_ple_gather(ple_cfg, [u32(0)])!
+		gathered := loader.execute_ple_gather_cpu(row, [u32(0)], u32(row.len), &ple_plan)!
+		println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} gather_ok=${gathered == row} mode=${ple_plan.mode} reads=${ple.disk_reads}')
 	}
 	tmp_dir := config.create_private_temp_dir('es_inspect')!
 	defer {
@@ -1000,4 +1253,140 @@ fn run_weight_keeper_mode(cfg config.RuntimeConfig) {
 		eprintln('[engine-synthesis] weight-keeper error: ${err}')
 		exit(1)
 	}
+}
+
+
+fn read_abl_prompts(path string) ![]string {
+	if !os.is_file(path) {
+		return error('prompt file not found: ${path}')
+	}
+	txt := os.read_file(path)!
+	mut out := []string{}
+	for line in txt.split_into_lines() {
+		v := line.trim_space()
+		if v.len > 0 {
+			out << v
+		}
+	}
+	if out.len == 0 {
+		return error('prompt file is empty: ${path}')
+	}
+	return out
+}
+
+fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTokenizer, prompts []string, layer int, class_id int, max_samples int) !int {
+	qm.reset_slot_state(0)
+	qm.steering.reset_activation_capture()
+	qm.steering.begin_activation_capture(layer, class_id, max_samples)!
+	mut captured := 0
+	for pi, prompt in prompts {
+		ids := tok.encode(prompt)
+		if ids.len == 0 {
+			return error('tokenizer produced empty prompt at index ${pi}')
+		}
+		if ids.len > qm.cfg.max_seq_len {
+			return error('prompt ${pi} tokens ${ids.len} exceed max_seq_len ${qm.cfg.max_seq_len}')
+		}
+		mut toks := []u32{cap: ids.len}
+		mut poss := []i32{cap: ids.len}
+		for i, tid in ids {
+			toks << tid
+			poss << i32(i)
+		}
+		before := qm.steering.activation_capture_count()
+		res := qm.forward_step(model.ForwardBatch{
+			token_ids:      toks
+			positions:      poss
+			seq_lens:       [i32(ids.len)]
+			block_table:    [i32(0)]
+			slot_ids:       [i32(0)]
+			extra_tokens:   ids.len
+			sample_last_n:  1
+			is_prefill:     true
+			temperature:    0.0
+			want_logprobs:  false
+			use_cuda_graph: false
+		}) or { return error('abliterate forward failed on prompt ${pi}: ${err}') }
+		if res.next_tokens.len == 0 {
+			return error('abliterate forward returned no tokens for prompt ${pi}')
+		}
+		after := qm.steering.activation_capture_count()
+		if after <= before {
+			return error('abliterate capture recorded no activation for prompt ${pi} at layer ${layer}')
+		}
+		captured += after - before
+	}
+	qm.steering.end_activation_capture()
+	return captured
+}
+
+// run_abliterate_mode runs real forward passes over positive/negative prompt
+// files, captures live layer activations, computes a Fisher-LDA direction, and
+// writes an orthogonalized weight safetensors artifact.
+fn run_abliterate_mode(snap config.RuntimeConfig, layer int, pos_path string, neg_path string, out_path string, tensor_name string, strength f32, second_alpha f32, max_samples int) ! {
+	if snap.model_dir.len == 0 {
+		return error('--abliterate-bake requires --model-dir <path>')
+	}
+	if pos_path.len == 0 || neg_path.len == 0 {
+		return error('--abliterate-bake requires --abl-pos-file and --abl-neg-file')
+	}
+	if out_path.len == 0 {
+		return error('--abliterate-bake requires --abl-out <path>')
+	}
+	if !cuda.is_cuda_enabled() {
+		return error('--abliterate-bake requires a live CUDA runtime for activation capture')
+	}
+	manifest := loader.load_model_manifest(snap.model_dir)!
+	vram_gib := probe_vram_gib(snap.model_dir, true)
+	mut qm := model.build_qwen4_exp(snap, manifest, vram_gib)!
+	defer {
+		qm.close()
+	}
+	qm.init_device_arenas(false)!
+	qm.load_weights(false)!
+	if layer < 0 || layer >= qm.layers.len {
+		return error('--abl-layer ${layer} out of range [0, ${qm.layers.len})')
+	}
+	mut tok := tokenizer.load_bpe_tokenizer(snap.model_dir)!
+	pos_prompts := read_abl_prompts(pos_path)!
+	neg_prompts := read_abl_prompts(neg_path)!
+	eff_max := if max_samples > 0 { max_samples } else { 8 }
+	if pos_prompts.len > eff_max || neg_prompts.len > eff_max {
+		return error('prompt counts (pos=${pos_prompts.len} neg=${neg_prompts.len}) exceed --abl-max-samples=${eff_max}')
+	}
+	pos_n := capture_activation_class(mut qm, mut tok, pos_prompts, layer, 1, eff_max)!
+	neg_n := capture_activation_class(mut qm, mut tok, neg_prompts, layer, 2, eff_max)!
+	dir := qm.steering.calibrate_direction(layer, f32(1e-4), f32(1.0), second_alpha)!
+	mut norm := f64(0.0)
+	for v in dir.primary_dir {
+		norm += f64(v) * f64(v)
+	}
+	norm = math.sqrt(norm)
+	mut tname := tensor_name.trim_space()
+	if tname.len == 0 {
+		for cand in [
+			'model.layers.${layer}.self_attn.o_proj.weight',
+			'model.language_model.layers.${layer}.self_attn.o_proj.weight',
+			'model.layers.${layer}.linear_attn.out_proj.weight',
+			'model.language_model.layers.${layer}.linear_attn.out_proj.weight',
+		] {
+			if _ := manifest.find_tensor(cand) {
+				tname = cand
+				break
+			}
+		}
+	}
+	if tname.len == 0 {
+		return error('no abliteration target weight tensor found for layer ${layer}; pass --abl-tensor <name>')
+	}
+	rep := model.bake_safetensors_tensor(snap.model_dir, tname, dir.primary_dir, strength, out_path)!
+	println('[abliterate] layer=${layer} pos=${pos_n} neg=${neg_n} dir_dim=${dir.primary_dir.len} dir_norm=${norm:.4f} strength=${strength} tensor=${rep.tensor_name} rows=${rep.rows} cols=${rep.cols} residual=${rep.max_direction_residual} out=${rep.out_path}')
+}
+
+fn validate_backend_cli(req model.BackendStartupRequest) {
+	dec := model.validate_backend_startup(req, substrate.probe_host_ram_gib()) or {
+		eprintln('[engine-synthesis] backend configuration error: ${err}')
+		exit(2)
+	}
+	println('[backend] selected=${dec.selected.backend} vendor=${dec.selected.vendor} arch=${dec.selected.arch_tag} detected=${dec.detected.len} vulkan_smem=${dec.vulkan_checked} seismic=${dec.seismic_checked} nvrtc_flags=${dec.nvrtc_flags.len} peer_staged=${dec.peer_plan.requires_host_staging} uma_guard=${dec.uma_checked}')
 }

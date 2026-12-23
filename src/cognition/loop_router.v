@@ -193,8 +193,6 @@ pub mut:
 	tier_idx       int
 	promotions     int
 	cue_count      int
-	last_conf      f32 = 1.0
-	last_nll       f32
 	last_nll_valid bool
 	max_budget_cap int
 	kv_reset_count int
@@ -308,13 +306,7 @@ pub fn (mut s AdaptiveThinkState) observe_signals(think_tokens int, warned_1 boo
 	if has_adaptive_backtrack_cue(tok_text) {
 		s.cue_count++
 	}
-	if has_conf && !math.is_nan(f64(conf)) && !math.is_inf(f64(conf), 0) {
-		s.last_conf = conf
-	}
 	s.last_nll_valid = nll_valid && !math.is_nan(f64(chosen_nll)) && !math.is_inf(f64(chosen_nll), 0)
-	if s.last_nll_valid {
-		s.last_nll = chosen_nll
-	}
 	enough_cues := s.cue_count >= s.cfg.cue_thr
 	if !s.can_promote(think_tokens, warned_1) {
 		if !warned_1 && !has_conf && enough_cues && s.tier_idx + 1 < s.cfg.tier_count {

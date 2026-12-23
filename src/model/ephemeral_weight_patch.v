@@ -75,7 +75,11 @@ fn load_ephemeral_weight_patch_json(path string, class_filter string) !Ephemeral
 			filtered << e
 		}
 	}
-	return new_ephemeral_weight_patch(filtered)
+	p := new_ephemeral_weight_patch(filtered)
+	if p.total_edits() != filtered.len {
+		return error('ephemeral_weight_patch: loaded ${p.total_edits()} edits != expected ${filtered.len} in ${path}')
+	}
+	return p
 }
 
 pub fn (mut p EphemeralWeightPatch) set_edits_for_job(job_id u64, edits []EphemeralUnitEdit) {

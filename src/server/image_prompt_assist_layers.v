@@ -588,47 +588,66 @@ fn svg_find_disallowed_tag(low string) string {
 
 fn svg_style_has_css_escape(low string) bool {
 	mut pos := 0
-	for pos + 5 < low.len {
-		rel := low[pos..].index('style') or { return false }
-		idx := pos + rel
-		prev_ok := idx == 0 || low[idx - 1] in [` `, `\t`, `\r`, `\n`, `\f`, `/`, `"`, `'`]
-		if prev_ok {
-			mut k := idx + 5
-			for k < low.len && low[k] in [` `, `\t`, `\r`, `\n`, `\f`] {
-				k++
+	for pos < low.len {
+		rel := low[pos..].index_u8(`<`)
+		if rel < 0 {
+			return false
+		}
+		mut i := pos + rel + 1
+		if i < low.len && low[i] == `/` {
+			i++
+		}
+		// Skip tag name
+		for i < low.len && low[i] !in [` `, `\t`, `\r`, `\n`, `\f`, `/`, `>`] {
+			i++
+		}
+		// Scan attributes inside tag
+		for i < low.len && low[i] != `>` {
+			for i < low.len && low[i] in [` `, `\t`, `\r`, `\n`, `\f`, `/`] {
+				i++
 			}
-			if k < low.len && low[k] == `=` {
-				k++
-				for k < low.len && low[k] in [` `, `\t`, `\r`, `\n`, `\f`] {
-					k++
+			if i >= low.len || low[i] == `>` {
+				break
+			}
+			// Attribute name
+			for i < low.len && low[i] !in [` `, `\t`, `\r`, `\n`, `\f`, `=`, `/`, `>`] {
+				i++
+			}
+			for i < low.len && low[i] in [` `, `\t`, `\r`, `\n`, `\f`] {
+				i++
+			}
+			if i >= low.len || low[i] != `=` {
+				continue
+			}
+			i++
+			for i < low.len && low[i] in [` `, `\t`, `\r`, `\n`, `\f`] {
+				i++
+			}
+			if i >= low.len {
+				return false
+			}
+			q := low[i]
+			if q == `"` || q == `'` {
+				end := low[i + 1..].index_u8(q)
+				if end < 0 {
+					return true
 				}
-				if k >= low.len {
-					return false
+				if low[i + 1..i + 1 + end].contains('\\') {
+					return true
 				}
-				q := low[k]
-				if q == `"` || q == `'` {
-					end := low[k + 1..].index_u8(q)
-					if end < 0 {
-						return true
-					}
-					if low[k + 1..k + 1 + end].contains('\\') {
-						return true
-					}
-					pos = k + 1 + end + 1
-					continue
-				}
-				mut end := k
+				i = i + 1 + end + 1
+			} else {
+				mut end := i
 				for end < low.len && low[end] !in [` `, `\t`, `\r`, `\n`, `\f`, `>`] {
 					end++
 				}
-				if low[k..end].contains('\\') {
+				if low[i..end].contains('\\') {
 					return true
 				}
-				pos = end
-				continue
+				i = end
 			}
 		}
-		pos = idx + 5
+		pos = if i < low.len { i + 1 } else { low.len }
 	}
 	return false
 }
@@ -700,7 +719,7 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 		return error('svg rejected: forbidden token //')
 	}
 	if svg_style_has_css_escape(scan_low) {
-		return error('svg rejected: CSS backslash escape in style attribute forbidden')
+		return error('svg rejected: CSS backslash escape in attribute forbidden')
 	}
 	if svg_has_external_url(scan_low) {
 		return error('svg rejected: external or invalid url() forbidden')

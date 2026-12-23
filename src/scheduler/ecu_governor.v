@@ -1,5 +1,6 @@
 module scheduler
 
+import cuda
 import os
 import strconv
 
@@ -238,6 +239,15 @@ fn parse_cgroup_mem_value(raw string) u64 {
 }
 
 fn read_cgroup_mem_stats() CgroupMemStats {
+	hw := cuda.probe_hardware_resources('/')
+	if hw.cgroup_active {
+		return CgroupMemStats{
+			current_bytes: hw.cgroup_current_bytes
+			high_bytes:    0
+			max_bytes:     hw.cgroup_limit_bytes
+			valid:         true
+		}
+	}
 	cur_raw := os.read_file('/sys/fs/cgroup/memory.current') or { return CgroupMemStats{} }
 	high_raw := os.read_file('/sys/fs/cgroup/memory.high') or { '' }
 	max_raw := os.read_file('/sys/fs/cgroup/memory.max') or { '' }

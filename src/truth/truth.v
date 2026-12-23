@@ -610,7 +610,7 @@ pub fn verify_http_server_conformance() ConformanceResult {
 		method: .post
 		url:    '/v1/snapshots'
 		header: auth_hdr
-		data:   '{"page_ids":[0,1],"num_toks":256,"gdn_slot":0}'
+		data:   '{"page_ids":[0,1],"num_toks":256,"gdn_slot":-1}'
 	})
 	r_snap_get := h.handle(http.Request{ method: .get, url: '/v1/snapshots', header: auth_hdr })
 	r_snap_del := h.handle(http.Request{
@@ -792,11 +792,13 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 			num_attention_heads:   16
 			num_key_value_heads:   2
 			head_dim:              256
-			hidden_size:           2560
-			num_experts:           512
-			num_experts_per_tok:   8
-			vocab_size:            248320
-			mtp_num_hidden_layers: 1
+			hidden_size:             2560
+			moe_intermediate_size:   640
+			num_experts:             512
+			num_experts_per_tok:     8
+			vocab_size:              248320
+			max_position_embeddings: 393216
+			mtp_num_hidden_layers:   1
 		}
 	}
 	mut qm := model.build_qwen4_exp(cfg, m, 95.6)!

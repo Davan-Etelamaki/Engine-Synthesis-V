@@ -265,30 +265,40 @@ fn translate_mistral(raw string) (string, int) {
 						continue
 					}
 				}
-				sb.write_string(raw[idx..arr_end])
+				// Malformed legacy array: drop the raw marker payload, never leak it.
 				pos = arr_end
 				continue
 			}
-			sb.write_string(raw[idx..])
+			// Unclosed/invalid bracket after the marker: fail closed and drop the remainder.
 			break
 		}
 		args_idx := raw.index_after('[ARGS]', ws_end) or {
-			sb.write_string(raw[idx..after_tag])
-			pos = after_tag
-			continue
+			// Malformed header without [ARGS]: suppress until the next marker (or EOF).
+			if next_tc := raw.index_after('[TOOL_CALLS]', after_tag) {
+				pos = next_tc
+				continue
+			}
+			break
 		}
 		next_tc := raw.index_after('[TOOL_CALLS]', ws_end) or { -1 }
 		if next_tc >= 0 && next_tc < args_idx {
-			sb.write_string(raw[idx..after_tag])
-			pos = after_tag
+			// Malformed header before the next marker: resync on that marker.
+			pos = next_tc
 			continue
 		}
 		name := extract_mistral_v15_name(raw[ws_end..args_idx])
+		if !is_valid_mistral_v15_tool_name(name) {
+			if nb := raw.index_after('[TOOL_CALLS]', args_idx + '[ARGS]'.len) {
+				pos = nb
+				continue
+			}
+			break
+		}
 		mut json_start := args_idx + '[ARGS]'.len
 		for json_start < raw.len && raw[json_start] in [` `, `\t`, `\r`, `\n`] {
 			json_start++
 		}
-		if name.len > 0 && json_start < raw.len && raw[json_start] == `{` {
+		if json_start < raw.len && raw[json_start] == `{` {
 			json_end, ok := skip_json_value_end(raw, json_start, raw.len)
 			if ok {
 				sb.write_string(wire_build_tool_call_tag(name, raw[json_start..json_end]))
@@ -296,11 +306,16 @@ fn translate_mistral(raw string) (string, int) {
 				pos = json_end
 				continue
 			}
+			// Unclosed JSON args: keep canonical text for parser-level fail-closed suppression.
 			sb.write_string(raw[idx..])
 			break
 		}
-		sb.write_string(raw[idx..after_tag])
-		pos = after_tag
+		// Non-JSON args payload: suppress and resync on the next marker.
+		if nb := raw.index_after('[TOOL_CALLS]', args_idx + '[ARGS]'.len) {
+			pos = nb
+			continue
+		}
+		break
 	}
 	return sb.str(), calls
 }

@@ -22,6 +22,26 @@ fn test_single_flight_prefix_hit_abort_timeout_and_cap() {
 	mut ms := draft.new_mmap_store('', 64)
 	mut pt := kv.new_page_table(64, page_size, false, false)
 	mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+	assert effective_prefix_wait_ms(0) == 250
+	assert effective_prefix_wait_ms(7) == 7
+	assert effective_prefix_wait_ms(250) == 250
+	// new_scheduler must canonicalize cfg.prefix_wait_ms (default 0 -> 250 ms).
+	assert sched.prefix_wait_ms == 250
+	// Lookup-session TTL is a separate contract: it must remain the draft store's
+	// 300,000 ms default, never the prefix-coalesce parking wait.
+	assert draft.new_session_pattern_store(0, 64, 12, 8192).ttl_ms == 300_000
+	assert draft.lookup_session_default_ttl_ms == 300_000
+	assert sched.spec_ctrl.session_patterns.ttl_ms == draft.lookup_session_default_ttl_ms
+	mut cs_explicit := config.new_config_store(config.RuntimeConfig{
+		page_size:      page_size
+		chunk_size:     64
+		max_batch_size: 8
+		draft_mode:     'off'
+		prefix_wait_ms: 5000
+	})
+	mut sched_explicit := new_scheduler(cs_explicit, unsafe { &ms }, &pt)
+	assert sched_explicit.prefix_wait_ms == 5000
+	assert sched_explicit.spec_ctrl.session_patterns.ttl_ms == draft.lookup_session_default_ttl_ms
 	sched.prefix_coalesce_min_gap = page_size
 	sched.prefix_wait_ms = 500
 	sched.prefix_registry_cap = 4
@@ -394,4 +414,40 @@ fn test_sample_params_sanitizes_nan_and_inf() {
 	assert n_ok.rep_penalty == f32(1.1)
 	assert n_ok.freq_penalty == f32(0.2)
 	assert n_ok.pres_penalty == f32(-0.1)
+}
+
+fn test_host_stage_hooks_registration_and_fail_closed() {
+	page_size := 4
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		page_size:      page_size
+		chunk_size:     64
+		max_batch_size: 8
+		draft_mode:     'off'
+	})
+	mut ms := draft.new_mmap_store('', 64)
+	mut pt := kv.new_page_table(64, page_size, false, false)
+	mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+	assert sched.on_kv_host_stage_prepare == none
+	assert sched.on_kv_host_stage_finish == none
+	sched.set_kv_host_stage_hooks(stage_prepare_stub, stage_finish_stub)
+	assert sched.on_kv_host_stage_prepare != none
+	assert sched.on_kv_host_stage_finish != none
+	// Missing host page must fail closed through the fallback restore path rather
+	// than reporting success without moving any bytes.
+	mut restore_failed := false
+	_ = sched.restore_host_kv_page(u64(0xdeadbeef), false) or {
+		restore_failed = true
+		0
+	}
+	assert restore_failed
+}
+
+fn stage_prepare_stub() !HostKvStage {
+	return error('unused test hook')
+}
+
+fn stage_finish_stub(pid int, nbytes u64) ! {
+	_ = pid
+	_ = nbytes
+	return error('unused test hook')
 }

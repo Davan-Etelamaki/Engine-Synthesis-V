@@ -25,16 +25,17 @@ fn batch_lane_eligible_for_multi(st &JobForwardState) bool {
 		&& st.tag_gbnf_grammars.len == 0
 }
 
-fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, expert_heat_map_in &substrate.ExpertHeatmap, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
 	mut fwd_state := unsafe { fwd_state_in }
 	mut kernel_watchdog := unsafe { kernel_watchdog_in }
 	mut expert_heat := unsafe { expert_heat_in }
+	mut expert_heat_map := unsafe { expert_heat_map_in }
 	mut metrics_ptr := unsafe { metrics_in }
 	mut tel_bus_ref := unsafe { tel_bus_in }
 	disk_ref := unsafe { disk_ref_in }
-	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 		mut cancel_pipe := unsafe { cancel_in }
 		if inputs.len == 0 {
 			return []scheduler.ForwardVerifyOutput{}
@@ -178,6 +179,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 					staged_gdn:     false
 					loop_passes:    1
 					dry_run:        is_dry
+					// Prefill is never CUDA-graph eligible: can_use_cuda_graph_for_rows requires !is_prefill.
 					use_cuda_graph: false
 					dflash_active:  cfg.draft_mode == 'dflash'
 				})!
@@ -512,6 +514,9 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 		}
 		if res.moe_steps > 0 && mdl.last_routed_experts.len > 0 {
 			expert_heat.record_route(0, mdl.last_routed_experts)
+			for expert_id in mdl.last_routed_experts {
+				expert_heat_map.record_route(0, expert_id, 1)
+			}
 		}
 		for b := 0; b < bsz; b++ {
 			acc_b, nt_b, sh_b, kc_b := verify_batch_spec_lane(res.next_tokens, b, stride,
@@ -522,6 +527,12 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			fwd_state.batch_keep_cnt_scratch << kc_b
 		}
 		if min_draft > 0 {
+			// Verify batches advance SGF last-pos over all speculative rows;
+			// reset each lane's SGF state at the commit/rollback boundary so
+			// the next chunk never observes a stale (often negative) delta.
+			for b := 0; b < bsz; b++ {
+				mdl.clear_sgf_slot_state(int(fwd_state.batch_slot_ids_scratch[b]))
+			}
 			if mdl.active_arch.family == .nemochonk {
 				for b := 0; b < bsz; b++ {
 					kc := int(fwd_state.batch_keep_cnt_scratch[b])
@@ -530,8 +541,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 					mdl.commit_nemochonk_verify_slot(sid, kc, base_pos)!
 				}
 			} else {
-				mdl.replay_proj_keep_many_slots(fwd_state.batch_slot_ids_scratch,
-					fwd_state.batch_keep_cnt_scratch, stride)!
+				if mdl.gdn_bufs.proj_keep_active {
+					mdl.replay_proj_keep_many_slots(fwd_state.batch_slot_ids_scratch,
+						fwd_state.batch_keep_cnt_scratch, stride)!
+				}
 				for b := 0; b < bsz; b++ {
 					kc := int(fwd_state.batch_keep_cnt_scratch[b])
 					mdl.commit_ple_verify_slot_offset(int(fwd_state.batch_slot_ids_scratch[b]), kc,
@@ -732,6 +745,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 									pres_penalty:   st.params.presence_penalty
 									rng_seed:       step_seed_ff
 									dry_run:        is_dry
+									// Prefill is never CUDA-graph eligible: can_use_cuda_graph_for_rows requires !is_prefill.
 									use_cuda_graph: false
 									dflash_active:  cfg.draft_mode == 'dflash'
 								})!
@@ -865,6 +879,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				pres_penalty:   dst.params.presence_penalty
 				rng_seed:       ds_seed
 				dry_run:        is_dry
+				// Prefill is never CUDA-graph eligible: can_use_cuda_graph_for_rows requires !is_prefill.
 				use_cuda_graph: false
 				dflash_active:  cfg.draft_mode == 'dflash'
 			})!

@@ -34,6 +34,10 @@ fn diff_d2h(dst voidptr, src voidptr, bytes u64, stream Stream) {
 	assert memcpy_sync(dst, src, bytes, cuda_memcpy_device_to_host) == 0
 }
 
+fn diff_device_to_host(dst voidptr, src voidptr, bytes u64, stream Stream) {
+	diff_d2h(dst, src, bytes, stream)
+}
+
 fn diff_make_step_rgb_host(h int, w int) []u8 {
 	mut img := []u8{len: h * w * 3}
 	for y in 0 .. h {
@@ -56,6 +60,9 @@ fn diff_assert_all_finite_u16_bf16(buf []u16) {
 }
 
 fn test_diff_check_finite_bf16_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -81,7 +88,7 @@ fn test_diff_check_finite_bf16_gpu() {
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
 		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &int(d_cnt) }, stream) == 0
 		mut h_cnt := int(-1)
-		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
+		diff_device_to_host(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 0
 
 		// Inject one NaN and one +Inf and verify exact count == 2.
@@ -90,12 +97,15 @@ fn test_diff_check_finite_bf16_gpu() {
 		diff_h2d(d_x, h_vals.data, u64(n * 2), stream)
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
 		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &int(d_cnt) }, stream) == 0
-		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
+		diff_device_to_host(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 2
 	}
 }
 
 fn test_diff_check_finite_bf16_accum_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -162,6 +172,9 @@ fn test_diff_check_finite_bf16_accum_gpu() {
 }
 
 fn test_diff_vae_ops_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -304,6 +317,9 @@ fn test_diff_vae_ops_gpu() {
 }
 
 fn test_diff_dit_ops_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -452,6 +468,9 @@ fn test_diff_dit_ops_gpu() {
 }
 
 fn test_diff_lora_hotswap_nondestructive_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -551,6 +570,9 @@ fn test_diff_lora_hotswap_nondestructive_gpu() {
 }
 
 fn test_diff_sampler_ops_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -636,6 +658,9 @@ fn test_diff_sampler_ops_gpu() {
 }
 
 fn test_diff_preproc_ops_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -716,6 +741,9 @@ fn test_diff_preproc_ops_gpu() {
 }
 
 fn test_diff_new_ops_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		stream := stream_create_non_blocking()
@@ -823,6 +851,9 @@ fn test_diff_new_ops_gpu() {
 }
 
 fn test_diff_extended_graph_and_interleaved_mrope_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := stream_create_non_blocking()
 		assert stream != unsafe { nil }

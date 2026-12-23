@@ -6,47 +6,6 @@ import os
 import strconv
 import sync
 
-#include <stdlib.h>
-#include <sys/stat.h>
-
-fn C.mkdtemp(template &char) &char
-fn C.chmod(path &char, mode u32) int
-fn C.geteuid() u32
-
-pub fn private_runtime_base_dir() string {
-	xdg := os.getenv('XDG_RUNTIME_DIR').trim_space()
-	if xdg.len > 0 && os.is_abs_path(xdg) && os.is_dir(xdg) {
-		return os.join_path(xdg, 'engine-synthesis')
-	}
-	return os.join_path(os.temp_dir(), 'engine-synthesis-${C.geteuid()}')
-}
-
-pub fn ensure_private_dir(path string) !string {
-	if path.len == 0 {
-		return error('empty private dir path')
-	}
-	os.mkdir_all(path)!
-	if os.is_link(path) {
-		return error('refusing symlink runtime directory: ${path}')
-	}
-	C.chmod(path.str, 0o700)
-	return path
-}
-
-pub fn create_private_temp_dir(prefix string) !string {
-	safe_pfx := prefix.replace('/', '_').replace('..', '_')
-	tmpl := os.join_path(os.temp_dir(), '${safe_pfx}-XXXXXX').bytes()
-	mut buf := tmpl.clone()
-	buf << 0
-	res := C.mkdtemp(&char(buf.data))
-	if res == unsafe { nil } {
-		return error('mkdtemp failed for prefix ${safe_pfx}')
-	}
-	dir := unsafe { cstring_to_vstring(res) }
-	C.chmod(dir.str, 0o700)
-	return dir
-}
-
 pub const default_contexts = 6
 pub const default_max_seq_len = 393216
 pub const default_page_size = 256
@@ -98,7 +57,8 @@ pub mut:
 	mtp_shortlist_blocks  int
 	prefill_nvfp4_enabled bool = true
 	moe_spec_budget       int
-	spec_tree_enabled     bool
+	// Verified greedy-only tree dispatch (exact parity test; opt-out via knob).
+	spec_tree_enabled     bool = true
 	// Disabled by default: triangle-mix sparse prefill masks middle tokens on 8K needle recall.
 	triangle_mix_start_qsa int
 	uniprefill_keep_ratio  f32 = 1.0
@@ -110,7 +70,8 @@ pub mut:
 	spec_leviathan_enabled            bool = true
 	batch_mr_splitkv_enabled          bool = true
 	batch_homogeneous_sampler_enabled bool = true
-	dflash_block2_enabled             bool
+	// Conditional block-2 chaining gated on joint confidence; opt-out via knob.
+	dflash_block2_enabled             bool = true
 	dflash_block2_thresh              f32 = 0.75
 	dflash_confidence_thresh          f32 = 0.05
 	dflash_tree_row_cost              f32 = 0.025
@@ -119,7 +80,8 @@ pub mut:
 	time_share_window_cap             int  = 1024
 	time_share_decode_share           f32  = 0.70
 	dflash_pres_penalty_enabled       bool = true
-	dflash_mlp_fp8                    bool
+	// Row-wise signed INT8 MLP: rel_l2 4.1e-3 vs BF16 (wired in dflash_drafter.v); opt-out via knob.
+	dflash_mlp_fp8                    bool = true
 	dflash_banded_lm_enabled          bool = true
 	// Enables runtime INT8 decode compression over the base GDN SSM state storage (gdn_state_f16);
 	// not mutually exclusive with gdn_state_f16.
@@ -146,6 +108,8 @@ pub mut:
 	loop_passes                      int   = 1
 	graph_buckets                    []int = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	sysmem_kv_mb                     int   = 32768
+	host_ram_reserve_mb              int   = 2048
+	host_ram_limit_mb                int
 	ev_draft_enabled                 bool  = true
 	photon_enabled                   bool
 	profile_stages                   bool
@@ -159,7 +123,8 @@ pub mut:
 	recurrent_checkpoint_interval_pp int  = 32768
 	sysmem_multimodal_mb             int  = 2048
 	vision_enabled                   bool = true
-	ngram_ram                        bool
+	// MADV_WILLNEED preload of PLE mmap (RAM-admission guarded; opt-out via CLI/env).
+	ngram_ram                        bool = true
 	warmup                           bool   = true
 	default_enable_thinking          string = 'auto'
 	log_prompt                       bool
@@ -184,9 +149,33 @@ pub mut:
 	cjk_head_block                   bool
 	kv_resident_tokens               int
 	embed_host                       bool
-	prefill_head_alias               bool
+	// Wired scratch-safe chunk plan in arena/forward; opt-out only on legacy boot.
+	prefill_head_alias               bool = true
 	kv_codec                         string = 'nvfp4'
-	power_mode                       string = 'auto'
+	// KV cache policy knobs (PageTable). DuoAttn/SnapKV/PyramidKV are enabled by
+	// default: they only bias VRAM eviction retention (sink/window, observation
+	// window + top retrieval-scored prefix, deep-layer budget) and never drop a
+	// page (evictions demote to RAM with payload intact); policy-workload tests
+	// prove preserved pages, budget floors, and ref-count/pin safety. Each is
+	// hot-opt-out via its *_enabled knob.
+	// AsymCache stays disabled: tile-aligning reclaim batches evicts extra cached
+	// RAM pages (measured with ram_tier_limit_pages=4: one-page deficit evicts 4
+	// pages and leaves 1 resident vs 4 resident/1 evicted when disabled), which
+	// regresses cache residency; it is opt-in until a throughput gain is proven.
+	duo_attn_enabled              bool  = true
+	duo_attn_retrieval_head_ratio f32   = 0.25
+	duo_attn_sink_tokens          int   = 4
+	duo_attn_window_tokens        int   = 512
+	snap_kv_enabled               bool  = true
+	snap_kv_obs_window            int   = 32
+	snap_kv_keep_ratio            f32   = 0.5
+	pyramid_kv_enabled            bool  = true
+	pyramid_kv_num_layers         int   = 48
+	pyramid_kv_base_budget        int   = 4096
+	pyramid_kv_top_ratio          f32   = 0.25
+	asym_cache_enabled            bool
+	asym_cache_tile_align_pages   int   = 4
+	power_mode                    string = 'auto'
 	deterministic                    bool
 	prefill_yield_chunks             int
 	gpu_health_interval_s            int  = 5
@@ -360,6 +349,8 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'page_size' { '${c.page_size}' }
 		'ple_hot_rows' { '${c.ple_hot_rows}' }
 		'sysmem_kv_mb' { '${c.sysmem_kv_mb}' }
+		'host_ram_reserve_mb' { '${c.host_ram_reserve_mb}' }
+		'host_ram_limit_mb' { '${c.host_ram_limit_mb}' }
 		'gs_mmap_path' { jstr(c.gs_mmap_path) }
 		'disk_tier_path' { jstr(c.disk_tier_path) }
 		'weight_keeper_sock' { jstr(c.weight_keeper_sock) }
@@ -395,6 +386,19 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'embed_host' { '${c.embed_host}' }
 		'prefill_head_alias' { '${c.prefill_head_alias}' }
 		'kv_codec' { jstr(c.kv_codec) }
+		'duo_attn_enabled' { '${c.duo_attn_enabled}' }
+		'duo_attn_retrieval_head_ratio' { '${c.duo_attn_retrieval_head_ratio:.3f}' }
+		'duo_attn_sink_tokens' { '${c.duo_attn_sink_tokens}' }
+		'duo_attn_window_tokens' { '${c.duo_attn_window_tokens}' }
+		'snap_kv_enabled' { '${c.snap_kv_enabled}' }
+		'snap_kv_obs_window' { '${c.snap_kv_obs_window}' }
+		'snap_kv_keep_ratio' { '${c.snap_kv_keep_ratio:.3f}' }
+		'pyramid_kv_enabled' { '${c.pyramid_kv_enabled}' }
+		'pyramid_kv_num_layers' { '${c.pyramid_kv_num_layers}' }
+		'pyramid_kv_base_budget' { '${c.pyramid_kv_base_budget}' }
+		'pyramid_kv_top_ratio' { '${c.pyramid_kv_top_ratio:.3f}' }
+		'asym_cache_enabled' { '${c.asym_cache_enabled}' }
+		'asym_cache_tile_align_pages' { '${c.asym_cache_tile_align_pages}' }
 		'pooling_mode' { jstr(c.pooling_mode) }
 		'power_mode' { jstr(c.power_mode) }
 		'deterministic' { '${c.deterministic}' }
@@ -546,6 +550,12 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.sysmem_kv_mb < 0 || cfg.sysmem_kv_mb > 2097152 {
 		return error('sysmem_kv_mb must be in 0..2097152, got ${cfg.sysmem_kv_mb}')
 	}
+	if cfg.host_ram_reserve_mb < 0 || cfg.host_ram_reserve_mb > 524288 {
+		return error('host_ram_reserve_mb must be in 0..524288, got ${cfg.host_ram_reserve_mb}')
+	}
+	if cfg.host_ram_limit_mb < 0 || cfg.host_ram_limit_mb > 16777216 {
+		return error('host_ram_limit_mb must be in 0..16777216, got ${cfg.host_ram_limit_mb}')
+	}
 	if cfg.ple_hot_rows < 0 || cfg.ple_hot_rows > 1048576 {
 		return error('ple_hot_rows must be in 0..1048576, got ${cfg.ple_hot_rows}')
 	}
@@ -625,6 +635,36 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.kv_codec !in ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16',
 		'tq3', 'tq4', 'aqua_kv'] {
 		return error('kv_codec must be nvfp4, fp8, fp8_e4m3, q8, k8v8, k8v4, k4v4, turbo4, fp16, tq3, tq4, or aqua_kv, got ${cfg.kv_codec}')
+	}
+	if math.is_nan(f32(cfg.duo_attn_retrieval_head_ratio)) || math.is_inf(f32(cfg.duo_attn_retrieval_head_ratio), 0)
+		|| cfg.duo_attn_retrieval_head_ratio < 0.0 || cfg.duo_attn_retrieval_head_ratio > 1.0 {
+		return error('duo_attn_retrieval_head_ratio must be a finite value in 0.0..1.0, got ${cfg.duo_attn_retrieval_head_ratio}')
+	}
+	if cfg.duo_attn_sink_tokens < 0 || cfg.duo_attn_sink_tokens > 4096 {
+		return error('duo_attn_sink_tokens must be in 0..4096, got ${cfg.duo_attn_sink_tokens}')
+	}
+	if cfg.duo_attn_window_tokens < 0 || cfg.duo_attn_window_tokens > 393216 {
+		return error('duo_attn_window_tokens must be in 0..393216, got ${cfg.duo_attn_window_tokens}')
+	}
+	if cfg.snap_kv_obs_window < 0 || cfg.snap_kv_obs_window > 393216 {
+		return error('snap_kv_obs_window must be in 0..393216, got ${cfg.snap_kv_obs_window}')
+	}
+	if math.is_nan(f32(cfg.snap_kv_keep_ratio)) || math.is_inf(f32(cfg.snap_kv_keep_ratio), 0)
+		|| cfg.snap_kv_keep_ratio < 0.0 || cfg.snap_kv_keep_ratio > 1.0 {
+		return error('snap_kv_keep_ratio must be a finite value in 0.0..1.0, got ${cfg.snap_kv_keep_ratio}')
+	}
+	if cfg.pyramid_kv_num_layers < 1 || cfg.pyramid_kv_num_layers > 512 {
+		return error('pyramid_kv_num_layers must be in 1..512, got ${cfg.pyramid_kv_num_layers}')
+	}
+	if cfg.pyramid_kv_base_budget < 1 || cfg.pyramid_kv_base_budget > 393216 {
+		return error('pyramid_kv_base_budget must be in 1..393216, got ${cfg.pyramid_kv_base_budget}')
+	}
+	if math.is_nan(f32(cfg.pyramid_kv_top_ratio)) || math.is_inf(f32(cfg.pyramid_kv_top_ratio), 0)
+		|| cfg.pyramid_kv_top_ratio < 0.0 || cfg.pyramid_kv_top_ratio > 1.0 {
+		return error('pyramid_kv_top_ratio must be a finite value in 0.0..1.0, got ${cfg.pyramid_kv_top_ratio}')
+	}
+	if cfg.asym_cache_tile_align_pages < 1 || cfg.asym_cache_tile_align_pages > 64 {
+		return error('asym_cache_tile_align_pages must be in 1..64, got ${cfg.asym_cache_tile_align_pages}')
 	}
 	if cfg.pooling_mode !in ['mean', 'last'] {
 		return error('pooling_mode must be mean or last, got ${cfg.pooling_mode}')
@@ -910,8 +950,10 @@ pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	}
 	mut next := s.cfg
 	next.graph_buckets = s.cfg.graph_buckets.clone()
-	for k, v in updates {
-		apply_knob_locked(mut next, k, v)!
+	mut keys := updates.keys()
+	keys.sort()
+	for k in keys {
+		apply_knob_locked(mut next, k, updates[k])!
 	}
 	validate_config(next)!
 	next.epoch = s.cfg.epoch + 1
@@ -1346,6 +1388,45 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			}
 			cfg.image_guard_mode = v
 		}
+		'duo_attn_enabled' {
+			cfg.duo_attn_enabled = parse_bool(val, key)!
+		}
+		'duo_attn_retrieval_head_ratio' {
+			cfg.duo_attn_retrieval_head_ratio = f32(parse_desc_float(val, key)!)
+		}
+		'duo_attn_sink_tokens' {
+			cfg.duo_attn_sink_tokens = parse_desc_int(val, key)!
+		}
+		'duo_attn_window_tokens' {
+			cfg.duo_attn_window_tokens = parse_desc_int(val, key)!
+		}
+		'snap_kv_enabled' {
+			cfg.snap_kv_enabled = parse_bool(val, key)!
+		}
+		'snap_kv_obs_window' {
+			cfg.snap_kv_obs_window = parse_desc_int(val, key)!
+		}
+		'snap_kv_keep_ratio' {
+			cfg.snap_kv_keep_ratio = f32(parse_desc_float(val, key)!)
+		}
+		'pyramid_kv_enabled' {
+			cfg.pyramid_kv_enabled = parse_bool(val, key)!
+		}
+		'pyramid_kv_num_layers' {
+			cfg.pyramid_kv_num_layers = parse_desc_int(val, key)!
+		}
+		'pyramid_kv_base_budget' {
+			cfg.pyramid_kv_base_budget = parse_desc_int(val, key)!
+		}
+		'pyramid_kv_top_ratio' {
+			cfg.pyramid_kv_top_ratio = f32(parse_desc_float(val, key)!)
+		}
+		'asym_cache_enabled' {
+			cfg.asym_cache_enabled = parse_bool(val, key)!
+		}
+		'asym_cache_tile_align_pages' {
+			cfg.asym_cache_tile_align_pages = parse_desc_int(val, key)!
+		}
 		'braid_kv_enabled' {
 			cfg.braid_kv_enabled = parse_bool(val, key)!
 		}
@@ -1367,7 +1448,8 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts',
 		'page_size',
 		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',
-		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'vision_enabled', 'ngram_ram', 'warmup',
+		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'host_ram_reserve_mb', 'host_ram_limit_mb',
+		'vision_enabled', 'ngram_ram', 'warmup',
 		'loop_overlay_path', 'kva_split_layer', 'lora_spec', 'abl_proj_path', 'draft_model_dir',
 		'dflash_model_dir', 'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec',
 		'pooling_mode', 'fault_log_path', 'request_log_path', 'request_log_max_mb', 'demo_tiny',

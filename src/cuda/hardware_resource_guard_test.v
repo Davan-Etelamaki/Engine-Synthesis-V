@@ -1,0 +1,251 @@
+// Scope: Unit and live-host tests for HardwareResourceSnapshot and fail-closed Host RAM Guard.
+// Targets: /proc/meminfo parsing, nested cgroup v2/v1 resolution, PSI/bottleneck classification,
+//          guard_host_ram_alloc, reserve/release race prevention, clamp_host_ram_budget_bytes, and live probe.
+// Invariants: Missing/corrupt meminfo fails closed, nested cgroup limits clamp effective RAM,
+//             and cumulative reservations cannot exceed allocatable headroom.
+module cuda
+
+import os
+
+fn test_parse_proc_meminfo_valid_and_fail_closed() {
+	valid := 'MemTotal:       65536000 kB\nMemFree:        12000000 kB\nMemAvailable:   32768000 kB\nSwapTotal:       8192000 kB\nSwapFree:        4096000 kB\n'
+	m := parse_proc_meminfo(valid)
+	assert m.ok
+	assert m.total_bytes == u64(65536000) * 1024
+	assert m.available_bytes == u64(32768000) * 1024
+	assert m.free_bytes == u64(12000000) * 1024
+	assert m.swap_total_bytes == u64(8192000) * 1024
+	assert m.swap_free_bytes == u64(4096000) * 1024
+
+	// Missing MemAvailable must fail closed (ok == false).
+	no_avail := 'MemTotal:       65536000 kB\nMemFree:        12000000 kB\n'
+	m_no_avail := parse_proc_meminfo(no_avail)
+	assert !m_no_avail.ok
+
+	// Zero MemAvailable must fail closed.
+	zero_avail := 'MemTotal:       65536000 kB\nMemAvailable:          0 kB\n'
+	m_zero := parse_proc_meminfo(zero_avail)
+	assert !m_zero.ok
+
+	// Corrupt / empty meminfo must fail closed.
+	assert !parse_proc_meminfo('').ok
+	assert !parse_proc_meminfo('MemTotal: not_a_number\nMemAvailable: ???\n').ok
+}
+
+fn test_cgroup_v2_and_v1_nested_slice_resolution_and_clamping() {
+	// Path parsing for v2 and v1 (including traversal rejection).
+	assert parse_cgroup_v2_path('0::/user.slice/user-1000.slice/session-2.scope\n') == 'user.slice/user-1000.slice/session-2.scope'
+	assert parse_cgroup_v2_path('0::/\n') == ''
+	assert parse_cgroup_v2_path('0::/../../etc/passwd\n') == ''
+	assert parse_cgroup_v1_memory_path('6:cpu,memory:/kubepods/burstable/pod123\n') == 'kubepods/burstable/pod123'
+	assert parse_cgroup_v1_memory_path('4:memory:/docker/abc\n') == 'docker/abc'
+
+	// Create a synthetic nested cgroup v2 hierarchy where parent slice has a tighter
+	// limit than the leaf ('max') and verify tightest-ancestor resolution.
+	tmp_root := os.join_path(os.temp_dir(), 'esv_cg_test_${os.getpid()}')
+	os.rmdir_all(tmp_root) or {}
+	leaf_dir := os.join_path(tmp_root, 'user.slice', 'app.service')
+	os.mkdir_all(leaf_dir) or { panic('mkdir_all failed: ${err}') }
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	parent_dir := os.join_path(tmp_root, 'user.slice')
+	os.write_file(os.join_path(parent_dir, 'memory.max'), '17179869184\n') or { panic(err) } // 16 GiB
+	os.write_file(os.join_path(parent_dir, 'memory.current'), '4294967296\n') or { panic(err) } // 4 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.max'), 'max\n') or { panic(err) }
+	os.write_file(os.join_path(leaf_dir, 'memory.current'), '1073741824\n') or { panic(err) }
+
+	cg_v2 := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_v2.active
+	assert cg_v2.limit_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_v2.current_bytes == u64(4) * 1024 * 1024 * 1024
+	assert cg_v2.available_bytes == u64(12) * 1024 * 1024 * 1024
+
+	// Verify effective_available clamps to min(mem_avail, cgroup_avail).
+	host_avail := u64(64) * 1024 * 1024 * 1024
+	eff := compute_effective_available(host_avail, cg_v2, 0, 0, 0)
+	assert eff == u64(12) * 1024 * 1024 * 1024
+
+	// Verify configured_limit_bytes caps effective_available further.
+	eff_capped := compute_effective_available(host_avail, cg_v2, u64(8) * 1024 * 1024 * 1024,
+		u64(2) * 1024 * 1024 * 1024, 0)
+	assert eff_capped == u64(6) * 1024 * 1024 * 1024
+
+	// Cgroup v1 fallback when v2 is absent.
+	v1_leaf := os.join_path(tmp_root, 'memory', 'docker', 'cid1')
+	os.mkdir_all(v1_leaf) or { panic(err) }
+	os.write_file(os.join_path(v1_leaf, 'memory.limit_in_bytes'), '8589934592\n') or { panic(err) } // 8 GiB
+	os.write_file(os.join_path(v1_leaf, 'memory.usage_in_bytes'), '2147483648\n') or { panic(err) } // 2 GiB
+	cg_v1 := read_cgroup_mem_for_root('4:memory:/docker/cid1\n', tmp_root)
+	assert cg_v1.active
+	assert cg_v1.limit_bytes == u64(8) * 1024 * 1024 * 1024
+	assert cg_v1.available_bytes == u64(6) * 1024 * 1024 * 1024
+}
+
+fn test_psi_parsing_and_bottleneck_classification() {
+	psi_raw := 'some avg10=12.50 avg60=8.00 avg300=4.00 total=123456\nfull avg10=3.25 avg60=1.00 avg300=0.50 total=7890\n'
+	p := parse_psi_line(psi_raw)
+	assert p.available
+	assert p.some_avg10 > 12.49 && p.some_avg10 < 12.51
+	assert p.full_avg10 > 3.24 && p.full_avg10 < 3.26
+	assert !parse_psi_line('').available
+
+	healthy := HardwareResourceSnapshot{
+		host_ram_total_bytes:    u64(64) << 30
+		allocatable_bytes:       u64(32) << 30
+		meminfo_ok:              true
+		host_ram_headroom_ratio: 0.50
+		gpu_vram_total_bytes:    u64(24) << 30
+		gpu_vram_free_bytes:     u64(12) << 30
+		gpu_vram_headroom_ratio: 0.50
+		disk_total_bytes:        u64(1000) << 30
+		disk_free_bytes:         u64(500) << 30
+		cpu_cores:               16
+		load_avg_1m:             2.0
+	}
+	assert classify_hardware_bottleneck(healthy) == .none
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		meminfo_ok: false
+	}) == .host_ram
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		allocatable_bytes: 0
+	}) == .host_ram
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		psi_memory: PsiPressure{
+			some_avg10: 30.0
+			full_avg10: 12.0
+			available:  true
+		}
+	}) == .memory_pressure
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		gpu_vram_headroom_ratio: 0.04
+	}) == .gpu_vram
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		disk_free_bytes: u64(20) << 30
+	}) == .disk_space
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		psi_io: PsiPressure{
+			some_avg10: 35.0
+			full_avg10: 18.0
+			available:  true
+		}
+	}) == .io_pressure
+	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+		...healthy
+		psi_cpu: PsiPressure{
+			some_avg10: 45.0
+			available:  true
+		}
+	}) == .cpu_pressure
+}
+
+fn test_guard_host_ram_alloc_and_cumulative_reservations() {
+	configure_host_ram_guard(2048, 0)
+	defer {
+		configure_host_ram_guard(2048, 0)
+	}
+	// Zero-byte allocation always passes cleanly.
+	guard_host_ram_alloc(0, 'test.zero') or { panic('0-byte guard failed: ${err}') }
+
+	// Small allocation within headroom passes cleanly.
+	guard_host_ram_alloc(4096, 'test.small') or { panic('4 KiB guard failed: ${err}') }
+
+	// Impossible 1 PiB allocation must fail closed and increment denials_total.
+	denials_before, _, reserve_b := host_ram_guard_stats()
+	assert reserve_b == u64(2048) * 1024 * 1024
+	if _ := guard_host_ram_alloc(u64(1) << 50, 'test.impossible_1pib') {
+		assert false, 'expected 1 PiB allocation to be denied fail-closed'
+	}
+	denials_after, _, _ := host_ram_guard_stats()
+	assert denials_after == denials_before + 1
+
+	// Cumulative reservation race check: two 60% reservations cannot both succeed.
+	snap := probe_hardware_resources('/')
+	assert snap.meminfo_ok
+	assert snap.allocatable_bytes > 1024 * 1024
+	sixty_pct := (snap.allocatable_bytes * 60) / 100
+	res1 := reserve_host_ram(sixty_pct, 'test.concurrent_a') or {
+		panic('first 60% reservation should succeed: ${err}')
+	}
+	assert res1 == sixty_pct
+	_, inflight_mid, _ := host_ram_guard_stats()
+	assert inflight_mid >= sixty_pct
+	if _ := reserve_host_ram(sixty_pct, 'test.concurrent_b') {
+		release_host_ram_reservation(res1)
+		assert false, 'second concurrent 60% reservation must be denied'
+	}
+	release_host_ram_reservation(res1)
+	_, inflight_end, _ := host_ram_guard_stats()
+	assert inflight_end == 0
+
+	// After release, the second 60% reservation succeeds.
+	res2 := reserve_host_ram(sixty_pct, 'test.concurrent_b_retry') or {
+		panic('reservation after release should succeed: ${err}')
+	}
+	release_host_ram_reservation(res2)
+}
+
+fn test_clamp_host_ram_budget_and_live_probe() {
+	configure_host_ram_guard(2048, 0)
+	defer {
+		configure_host_ram_guard(2048, 0)
+	}
+	hw := probe_hardware_resources('/')
+	assert hw.meminfo_ok
+	assert hw.host_ram_total_bytes > 0
+	assert hw.host_ram_available_bytes > 0
+	assert hw.cpu_cores > 0
+	assert hw.disk_total_bytes > 0
+	assert hw.disk_free_bytes > 0
+
+	// Oversized budget (1 PiB) is safely clamped to <= allocatable_bytes.
+	clamped := clamp_host_ram_budget_bytes(u64(1) << 50, 'test.oversized_budget') or {
+		panic('clamp_host_ram_budget_bytes failed: ${err}')
+	}
+	assert clamped > 0
+	assert clamped <= hw.effective_available_bytes
+
+	// Small budget (1 MiB) is preserved intact.
+	small_req := u64(1024 * 1024)
+	kept := clamp_host_ram_budget_bytes(small_req, 'test.small_budget') or {
+		panic('clamp small budget failed: ${err}')
+	}
+	assert kept == small_req
+}
+
+fn test_saturating_and_checked_unit_conversions() {
+	// saturating_sub_u64 boundaries: strictly greater, equal, and strictly less.
+	assert saturating_sub_u64(10, 3) == 7
+	assert saturating_sub_u64(10, 10) == 0
+	assert saturating_sub_u64(3, 10) == 0
+	assert saturating_sub_u64(0, 0) == 0
+	assert saturating_sub_u64(max_u64_val, 1) == max_u64_val - 1
+
+	// saturating_add_u64 boundaries: zero identity, below max, exact max_u64_val, and overflow by 1.
+	assert saturating_add_u64(5, 0) == 5
+	assert saturating_add_u64(0, 5) == 5
+	assert saturating_add_u64(100, 23) == 123
+	assert saturating_add_u64(max_u64_val - 5, 4) == max_u64_val - 1
+	assert saturating_add_u64(max_u64_val - 5, 5) == max_u64_val
+	assert saturating_add_u64(max_u64_val - 5, 6) == max_u64_val
+	assert saturating_add_u64(max_u64_val, 0) == max_u64_val
+	assert saturating_add_u64(max_u64_val, 1) == max_u64_val
+
+	// checked_kib_to_bytes boundaries: zero, exact max non-overflow, and overflow by 1.
+	assert checked_kib_to_bytes(0) == 0
+	assert checked_kib_to_bytes(4) == 4096
+	max_safe_kib := max_u64_val / 1024
+	assert checked_kib_to_bytes(max_safe_kib) == max_safe_kib * 1024
+	assert checked_kib_to_bytes(max_safe_kib + 1) == max_u64_val
+
+	// checked_mib_to_bytes boundaries: negative, zero, and positive.
+	assert checked_mib_to_bytes(-1) == 0
+	assert checked_mib_to_bytes(0) == 0
+	assert checked_mib_to_bytes(2) == u64(2) * 1024 * 1024
+}

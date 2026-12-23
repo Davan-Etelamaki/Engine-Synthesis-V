@@ -1,3 +1,4 @@
+tests/cuda/common/test_host_mem_tracked.cu
 tests/cuda/diffusion/test_diffusion_conv_vae.cu
 tests/cuda/diffusion/test_diffusion_dit_ops.cu
 tests/cuda/diffusion/test_diffusion_fa3_sage2.cu
@@ -33,6 +34,7 @@ tests/cuda/gemv/test_binary_factor_qr_kron.cu
 tests/cuda/gemv/test_exl3_dual_qkv_decode.cu
 tests/cuda/gemv/test_exl3_lru_wy_quant.cu
 tests/cuda/gemv/test_exl3_numerics_and_int8_prefill.cu
+tests/cuda/gemv/test_exlr8_codebooks_and_native.cu
 tests/cuda/gemv/test_exl3_prefill_nvfp4.cu
 tests/cuda/gemv/test_exl3_splitk_moe_mma.cu
 tests/cuda/gemv/test_gemv_exl3_had_concurrent_streams.cu

@@ -2382,7 +2382,7 @@ function openArtifactPreview(code, lang) {
     const toggleBtn = el('artifact_toggle');
     frame.setAttribute('sandbox', '');
     const isSvg = currentArtifactLang === 'svg'
-        || (/^(?:\uFEFF|\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>)*<svg[\s>]/i.test(currentArtifactCode) && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
+        || (/^(?:\uFEFF|\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>)*<svg[\s>]/i.test(currentArtifactCode) && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
     if (isSvg) {
         titleEl.textContent = 'SVG Artifact Preview';
         const sanitized = imgStudioSanitizeSvg(currentArtifactCode);
@@ -9170,6 +9170,8 @@ function imgStudioSanitizeSvg(rawSvg) {
                 const aValLow = aVal.toLowerCase();
                 if (aName === 'xml:base')
                     return 'Disallowed attribute rejected: ' + aName;
+                if (aVal.includes('\\'))
+                    return 'CSS backslash escape rejected in attribute ' + aName;
                 if (aName.startsWith('on'))
                     return 'Event handler attribute rejected: ' + aName;
                 if ((aName === 'href' || aName === 'xlink:href') && !aVal.startsWith('#'))
@@ -10407,7 +10409,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                     });
                     if (typeof imgStudioSetStatus === 'function')
                         imgStudioSetStatus('Server op failed: ' + errMsg, undefined, true);
-                    return false;
+                    return true;
                 }
                 // Explicit offline-only fallback when /v1/image/ops is unreachable and opts.allowLocalFallback === true.
                 let fallbackMutated = false;

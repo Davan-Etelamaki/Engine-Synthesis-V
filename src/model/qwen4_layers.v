@@ -8,6 +8,16 @@ fn (m &Qwen4ExpModel) run_linear_on_stream(x voidptr, t LinearTensor, y voidptr,
 		return cuda.es_err_invalid_arg
 	}
 	if t.is_exl3 {
+		if t.cb >= 6 && t.cb <= 14 {
+			layout := if t.exlr8_layout == 1 { 1 } else { 0 }
+			if t.exlr8_mixed_ids != unsafe { nil } && t.exlr8_mixed_units > 0 {
+				return cuda.exlr8_gemv_had_mixed(x, t.w, t.suh, t.svh, m.act.work_x, y,
+					i32(rows), i32(k_dim), i32(n_dim), i32(t.bpw), t.exlr8_mixed_ids,
+					i32(t.exlr8_mixed_units), i32(t.exlr8_mixed_axis), i32(layout), stream)
+			}
+			return cuda.exlr8_gemv_had(x, t.w, t.suh, t.svh, m.act.work_x, y,
+				i32(rows), i32(k_dim), i32(n_dim), i32(t.bpw), i32(t.cb), i32(layout), stream)
+		}
 		return cuda.gemv_exl3_had(x, t.w, t.suh, t.svh, m.act.work_x, y, i32(rows), i32(k_dim), i32(n_dim), i32(t.bpw), i32(t.cb), stream)
 	}
 	if t.sc == unsafe { nil } {
@@ -76,7 +86,7 @@ pub fn (mut m Qwen4ExpModel) run_specache_proxy_score_step(q_buf voidptr, codes_
 	return true
 }
 
-fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, qsa_n int, slot0 int, bsz int, rows int, extra_tokens int, kv_len int, start_pos int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, use_indexed_kv bool, uniprefill_probe bool, d_tree_mask &u16, desc_ptr &C.EsGraphDesc, out_buf voidptr) ! {
+fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, qsa_n int, slot0 int, bsz int, rows int, extra_tokens int, kv_len int, start_pos int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, use_indexed_kv bool, uniprefill_probe bool, d_tree_mask &u16, desc_ptr &C.EsGraphDesc, out_buf voidptr, slot_ids []i32, positions []i32) ! {
 	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
 		return
 	}
@@ -347,6 +357,9 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				}
 			}
 		}
+	}
+	if !used_fused_qk_kv && (m.aqua_state.enabled || m.aqua_state.sgf_enabled) {
+		m.apply_aqua_kv_pipeline(lw.idx, slot0, rows, hidden_dim, num_kv_heads, head_dim, rotary_dim, theta, start_pos, slot_ids, positions, extra_tokens)!
 	}
 	if !used_fused_qk_kv && (m.cfg.relaxkv_rerope || m.cfg.kv_codec == 'relaxkv') && kv_len > orig_max && m.act.k_buf != unsafe { nil } {
 		rc_rk := cuda.relaxkv_rerope_k_f16(m.act.k_buf, m.act.k_buf, rows, num_kv_heads, head_dim, rotary_dim, kv_len - orig_max, theta, m.yarn_attn_factor(), m.streams.compute)
@@ -972,6 +985,11 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 					return error('${layer_label} moe_spec_budget_f32(folded_shared) failed: rc=${rc_mb}')
 				}
 			}
+			cpu_execs := m.moe_offload_partition(lw, layer_label, rows, hidden_dim, moe_inter_dim, num_experts, top_k + 1)!
+			reordered := m.moe_reorder_observe_and_apply(lw, layer_label, rows, num_experts, top_k + 1)!
+			if reordered && m.reordered_experts.len <= lw.idx {
+				return error('${layer_label} expert reorder reported applied without stored mapping')
+			}
 			t_me0 := m.prof_mark()
 			if m.prof.active {
 				m.prof.moe_route_us += t_me0 - t_mr0
@@ -989,6 +1007,9 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 			rc_ex := cuda.moe_experts_exl3_mixed(m.act.normed, m.act.d_expert_ids, m.act.d_expert_weights, lw.d_gate_trellis, lw.d_gate_suh, lw.d_gate_svh, lw.d_up_trellis, lw.d_up_suh, lw.d_up_svh, lw.d_down_trellis, lw.d_down_suh, lw.d_down_svh, m.act.moe_scratch, m.act.moe_out, i32(rows), i32(hidden_dim), i32(moe_inter_dim), i32(top_k + 1), eff_gu_bpw, eff_dn_bpw, lw.d_gate_bpw, lw.d_up_bpw, lw.d_down_bpw, i32(lw.expert_cb), m.streams.compute)
 			if rc_ex != 0 {
 				return error('${layer_label} moe_experts_exl3(folded_shared) failed: rc=${rc_ex}')
+			}
+			if cpu_execs > 0 {
+				m.moe_offload_finish(layer_label, rows, hidden_dim)!
 			}
 			if m.prof.active {
 				m.prof.moe_experts_us += m.prof_mark() - t_me0
@@ -1060,6 +1081,11 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 				return error('${layer_label} moe_share_redirect_ids failed: rc=${rc_sr}')
 			}
 		}
+		cpu_execs := m.moe_offload_partition(lw, layer_label, rows, hidden_dim, moe_inter_dim, num_experts, top_k)!
+		reordered := m.moe_reorder_observe_and_apply(lw, layer_label, rows, num_experts, top_k)!
+		if reordered && m.reordered_experts.len <= lw.idx {
+			return error('${layer_label} expert reorder reported applied without stored mapping')
+		}
 		t_me0 := m.prof_mark()
 		if m.prof.active {
 			m.prof.moe_route_us += t_me0 - t_mr0
@@ -1076,6 +1102,9 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 		}
 		rc_ex := cuda.moe_experts_exl3_mixed(m.act.normed, m.act.d_expert_ids, m.act.d_expert_weights, lw.d_gate_trellis, lw.d_gate_suh, lw.d_gate_svh, lw.d_up_trellis, lw.d_up_suh, lw.d_up_svh, lw.d_down_trellis, lw.d_down_suh, lw.d_down_svh, m.act.moe_scratch, m.act.moe_out, i32(rows), i32(hidden_dim), i32(moe_inter_dim), i32(top_k), eff_rgu_bpw, eff_rdn_bpw, lw.d_gate_bpw, lw.d_up_bpw, lw.d_down_bpw, i32(lw.expert_cb), m.streams.compute)
 		if rc_ex != 0 { return error('${layer_label} moe_experts_exl3 failed: rc=${rc_ex}') }
+		if cpu_execs > 0 {
+			m.moe_offload_finish(layer_label, rows, hidden_dim)!
+		}
 		if has_shared {
 			t_se0 := m.prof_mark()
 			if m.prof.active { m.prof.moe_experts_us += t_se0 - t_me0 }

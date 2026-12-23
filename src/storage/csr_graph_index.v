@@ -538,8 +538,9 @@ pub fn ldg_partition_and_relayout(g &CsrProximityGraph, cfg LdgPartitionConfig) 
 		}
 	}
 	relayout_graph := build_pruned_csr_graph(new_specs, old_to_new[g.entry_node], g.dim)!
+	verified_graph := deserialize_pruned_csr_graph(relayout_graph.serialize_pruned_bytes())!
 
-	return relayout_graph, LdgRelayoutResult{
+	return verified_graph, LdgRelayoutResult{
 		old_to_new:       old_to_new
 		new_to_old:       new_to_old
 		node_block:       block_of

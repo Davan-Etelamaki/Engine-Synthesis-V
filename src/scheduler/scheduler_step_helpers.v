@@ -1,0 +1,309 @@
+module scheduler
+
+import config
+import contracts
+import draft
+import kv
+import time
+
+// effective_prefix_wait_ms is the single source for prefix-wait semantics:
+// configured 0 means "use the default 250 ms coalesce wait", never "no wait".
+pub fn effective_prefix_wait_ms(configured i64) i64 {
+	return if configured > 0 { configured } else { i64(250) }
+}
+
+// tokens_context_hash hashes the raw little-endian token bytes of a verified
+// prefix into a stable 64-bit context identity for the DFlash prime queue.
+fn tokens_context_hash(tokens []u32) u64 {
+	mut bytes := []u8{cap: tokens.len * 4}
+	for t in tokens {
+		bytes << u8(t & 0xff)
+		bytes << u8((t >> 8) & 0xff)
+		bytes << u8((t >> 16) & 0xff)
+		bytes << u8((t >> 24) & 0xff)
+	}
+	return dst_fnv1a_64(bytes)
+}
+
+fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps int, start_pos int, end_pos int, take int, aligned_toks int, bucket int) StepOutput {
+	chunk_toks := unsafe { j.tokens[start_pos..end_pos] }
+	// Greedy freeze: greedy requests (temp<=0 or top_k==1) must not mutate the
+	// shared n-gram store, so greedy text stays independent of store history.
+	is_greedy := j.sample_params().is_greedy()
+	if cfg.gs_mmap_enabled && !is_greedy {
+		s.store.ingest_sequence(chunk_toks)
+	}
+	if !is_greedy {
+		if s.suffix_drafter.nodes.len >= draft.suffix_tree_max_nodes {
+			s.suffix_drafter.reset()
+		}
+		s.suffix_drafter.ingest(chunk_toks)
+	}
+	prev_ingested := start_pos
+	j.prefill_ingested = end_pos
+	j.prompt_left -= take
+	j.seq_len += take
+	s.total_prefill_tokens += u64(take)
+	if !j.disable_prefix_cache && cfg.uniprefill_keep_ratio >= f32(0.999) {
+		if snap_fn := s.on_snapshot_milestone {
+			snap_toks := j.prefill_ingested
+			if snap_toks >= ps && snap_toks <= aligned_toks && (snap_toks % ps) == 0 {
+				mut hit_cp := false
+				for cp in j.checkpoint_positions {
+					if cp <= snap_toks && cp > prev_ingested {
+						hit_cp = true
+						break
+					}
+				}
+				should_snap_interval := hit_cp
+					|| cfg.recurrent_checkpoint_interval_pp <= 0
+					|| j.prompt_left <= cfg.chunk_size
+					|| (snap_toks == aligned_toks && j.prompt_left <= 2 * cfg.chunk_size)
+					|| (snap_toks % cfg.recurrent_checkpoint_interval_pp) == 0
+					|| j.prompt_left == 0
+				if should_snap_interval {
+					aligned_pages := contracts.kv_page_index_bound(snap_toks, ps)
+					if aligned_pages > 0 && aligned_pages <= j.page_ids.len {
+						j_prefix_keys := if j.radix_tokens.len > 0 {
+							j.radix_tokens
+						} else {
+							j.tokens
+						}
+						existing := s.radix_tree.match_prefix_full(j_prefix_keys[..snap_toks], ps)
+						already_cached := existing.page_ids.len == aligned_pages
+							&& existing.gdn_checkpoint_id >= 0
+							&& s.gdn_milestones.contains(existing.gdn_checkpoint_id)
+						if !already_cached {
+							ckpt_id := s.next_ckpt_id
+							s.next_ckpt_id++
+							if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, snap_toks,
+								[]i64{}, 0) {
+								if s.gdn_milestones.last_evicted_ckpt >= 0
+									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
+									s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+								}
+								if hist, plen := snap_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr) {
+									prefix_pages := unsafe { j.page_ids[..aligned_pages] }
+									mut pages_ok := true
+									if cap_fn := s.on_capture_prefix_pages {
+										cap_fn(j.gdn_slot, prefix_pages, ps) or {
+											eprintln('[scheduler] WARN: prefix page capture failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
+											s.gdn_milestones.evict_slot(ckpt_id)
+											pages_ok = false
+										}
+									}
+									if pages_ok && s.pt.disk_tier == unsafe { nil } && s.on_export_kv_page != none && s.on_import_kv_page != none {
+										// The ring is an optional multi-layer mirror; core prefix capture
+										// stays authoritative when hooks/slabs are not available.
+										if !s.capture_prefix_ring_record(ckpt_id, j.gdn_slot, prefix_pages,
+											ps, j_prefix_keys[..snap_toks]) {
+											eprintln('[scheduler] WARN: prefix ring capture skipped job=${j.id} ckpt=${ckpt_id}')
+										}
+									}
+									if pages_ok {
+										for k, pid in prefix_pages {
+											off := k * ps
+											mut end := off + ps
+											if end > snap_toks {
+												end = snap_toks
+											}
+											if off < end {
+												s.pt.set_page_token_key(pid, j_prefix_keys[off..end]) or {
+													eprintln('[scheduler] WARN: page token key store failed job=${j.id} pid=${pid}: ${err}')
+												}
+											}
+											s.pt.index_page_retrieval_bounds(pid) or {
+												eprintln('[scheduler] WARN: retrieval bounds index failed job=${j.id} pid=${pid}: ${err}')
+											}
+										}
+										slab.slot_id_hist = hist
+										slab.photon_coarse_len = plen
+										ins_node, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..snap_toks], prefix_pages, ps, ckpt_id, plen)
+										if ins_node > 0 {
+											s.radix_tree.set_node_fence_epoch(ins_node, s.step_counter + 1)
+										}
+										if newly_inserted.len > 0 {
+											s.pt.pin_pages(newly_inserted)
+										}
+										if ins_node < 0 {
+											s.gdn_milestones.evict_slot(ckpt_id)
+										} else if s.radix_tree.last_replaced_ckpt >= 0
+											&& s.radix_tree.last_replaced_ckpt != ckpt_id {
+											s.gdn_milestones.evict_slot(s.radix_tree.last_replaced_ckpt)
+											s.radix_tree.last_replaced_ckpt = -1
+										}
+										mut need_phash := false
+										for k := 0; k < prefix_pages.len; k++ {
+											pid := prefix_pages[k]
+											if pid >= 0 && pid < s.pt.pages.len
+												&& s.pt.pages[pid].phash == 0 {
+												need_phash = true
+												break
+											}
+										}
+										if need_phash {
+											chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..snap_toks],
+												ps, s.radix_tree.salt_hash())
+											for k := 0; k < prefix_pages.len
+												&& k < chashes.len; k++ {
+												pid := prefix_pages[k]
+												if pid >= 0 && pid < s.pt.pages.len
+													&& chashes[k] != 0 {
+													s.pt.pages[pid].phash = chashes[k]
+												}
+											}
+										}
+									}
+								} else {
+									eprintln('[scheduler] WARN: milestone snapshot failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
+									s.gdn_milestones.evict_slot(ckpt_id)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if j.prompt_left == 0 {
+		j.ingest_sam_delta(j.prefill_ingested)
+		j.suffix_idx.update(j.tokens[..j.prefill_ingested])
+		j.is_generating = true
+		if !j.disable_prefix_cache && cfg.uniprefill_keep_ratio >= f32(0.999)
+			&& s.on_snapshot_milestone == none {
+			j_prefix_keys := if j.radix_tokens.len > 0 { j.radix_tokens } else { j.tokens }
+			_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..j.prefill_ingested], j.page_ids, ps, -1, 0)
+			if newly_inserted.len > 0 {
+				s.pt.pin_pages(newly_inserted)
+			}
+			full_pages := j.prefill_ingested / ps
+			check_pages := if j.page_ids.len < full_pages {
+				j.page_ids.len
+			} else {
+				full_pages
+			}
+			mut need_phash := false
+			for k := 0; k < check_pages; k++ {
+				pid := j.page_ids[k]
+				if pid >= 0 && pid < s.pt.pages.len && s.pt.pages[pid].phash == 0 {
+					need_phash = true
+					break
+				}
+			}
+			if need_phash {
+				chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..j.prefill_ingested],
+					ps, s.radix_tree.salt_hash())
+				for k := 0; k < j.page_ids.len && k < chashes.len; k++ {
+					pid := j.page_ids[k]
+					if pid >= 0 && pid < s.pt.pages.len && chashes[k] != 0 {
+						s.pt.pages[pid].phash = chashes[k]
+					}
+				}
+			}
+		}
+		final_prefix_keys := if j.radix_tokens.len > 0 { j.radix_tokens } else { j.tokens }
+		for k, pid in j.page_ids {
+			off := k * ps
+			mut end := off + ps
+			if end > j.prefill_ingested {
+				end = j.prefill_ingested
+			}
+			if off < end && off < final_prefix_keys.len {
+				key_end := if end > final_prefix_keys.len { final_prefix_keys.len } else { end }
+				s.pt.set_page_token_key(pid, final_prefix_keys[off..key_end]) or {
+					eprintln('[scheduler] WARN: page token key store failed job=${j.id} pid=${pid}: ${err}')
+				}
+			}
+			s.pt.index_page_retrieval_bounds(pid) or {
+				eprintln('[scheduler] WARN: retrieval bounds index failed job=${j.id} pid=${pid}: ${err}')
+			}
+		}
+		s.complete_in_flight_prefix(j.id, true)
+		if j.gdn_slot >= 0 && (cfg.draft_mode == 'dflash' || cfg.dflash_model_dir.len > 0)
+			&& s.spec_ctrl.has_dflash_prime_consumer() {
+			// Host stage the prefix token bytes through the scheduler scratch pool and
+			// advance the DFlash prime lifecycle for this slot. The registered DFlash
+			// prime consumer receives the claimed payload and primes the drafter state;
+			// the lifecycle never reports success without that consumer.
+			prefix_toks := unsafe { j.tokens[..j.prefill_ingested] }
+			ctx_hash := tokens_context_hash(prefix_toks)
+			required_u64 := u64(prefix_toks.len) * 4
+			if required_u64 == 0 || required_u64 > u64(max_int) || required_u64 > u64(max_u32) {
+				eprintln('[scheduler] ERROR: DFlash prime prefix staging size invalid job=${j.id} tokens=${prefix_toks.len}')
+			} else {
+				required_bytes := int(required_u64)
+				mut scratch := s.scratch_pool.acquire(u32(required_bytes))
+				if !scratch.active || scratch.data.len < required_bytes {
+					eprintln('[scheduler] ERROR: DFlash prime scratch staging insufficient job=${j.id} required=${required_bytes} available=${scratch.data.len}')
+					s.scratch_pool.release(mut scratch)
+				} else {
+					for ti in 0 .. prefix_toks.len {
+						off := ti * 4
+						tv := prefix_toks[ti]
+						scratch.data[off] = u8(tv & 0xff)
+						scratch.data[off + 1] = u8((tv >> 8) & 0xff)
+						scratch.data[off + 2] = u8((tv >> 16) & 0xff)
+						scratch.data[off + 3] = u8((tv >> 24) & 0xff)
+					}
+					tap_layers := if cfg.dflash_target_layer_offset > 0 {
+						cfg.dflash_target_layer_offset
+					} else {
+						1
+					}
+					// Keep the staged buffer alive across the consumer lifecycle and
+					// account the exact written byte length (not bucket capacity).
+					host_bytes := required_u64
+					_, dflash_status, primed := s.spec_ctrl.step_dflash_prime_lifecycle_with_data(j.gdn_slot,
+						j.prefill_ingested, tap_layers, host_bytes, ctx_hash, time.now().unix_milli(),
+						int(j.priority), scratch.data[..required_bytes])
+					s.scratch_pool.release(mut scratch)
+					if !primed || dflash_status != draft.DFlashPrimeStatus.primed {
+						eprintln('[scheduler] WARN: DFlash prime lifecycle did not complete job=${j.id} slot=${j.gdn_slot} primed=${primed}')
+					}
+				}
+			}
+		}
+	}
+	return StepOutput{
+		job_id:       j.id
+		prefill_toks: take
+		graph_bucket: bucket
+	}
+}
+
+// stage_transfer_draft_tokens stages exact proposed*4 bytes through the scratch
+// pool (whose backing block is rounded up to a power-of-two capacity) and transfers
+// strictly proposed*4 bytes into a fresh u32 slice so non-power-of-two lengths
+// never overflow the destination buffer.
+fn (mut s Scheduler) stage_transfer_draft_tokens(job_id int, draft_tokens []u32) ![]u32 {
+	proposed := draft_tokens.len
+	if proposed == 0 {
+		return []u32{}
+	}
+	byte_len := proposed * 4
+	mut stage := s.scratch_pool.acquire(u32(byte_len))
+	if stage.data.len < byte_len {
+		s.scratch_pool.release(mut stage)
+		return error('draft token scratch buffer too small job=${job_id}: got=${stage.data.len} need=${byte_len}')
+	}
+	for ti in 0 .. proposed {
+		off := ti * 4
+		tv := draft_tokens[ti]
+		stage.data[off] = u8(tv & 0xff)
+		stage.data[off + 1] = u8((tv >> 8) & 0xff)
+		stage.data[off + 2] = u8((tv >> 16) & 0xff)
+		stage.data[off + 3] = u8((tv >> 24) & 0xff)
+	}
+	mut transferred_draft := []u32{len: proposed}
+	transfer_seq, tu, tn, tb := s.transfer_ring.execute_transfer_lifecycle(.normal,
+		.host_to_dev, u64(stage.data.data), u64(transferred_draft.data), u64(byte_len),
+		false) or {
+		s.scratch_pool.release(mut stage)
+		return error('draft token transfer lifecycle failed job=${job_id}: ${err.msg()}')
+	}
+	s.scratch_pool.release(mut stage)
+	if transfer_seq == 0 || tu != 0 || tn != 0 || tb != 0 {
+		return error('draft token transfer lifecycle invariant broken job=${job_id}')
+	}
+	return transferred_draft
+}

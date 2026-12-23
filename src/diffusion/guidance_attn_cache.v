@@ -600,7 +600,7 @@ pub fn (mut s MultistepSolverState) step_f64(x_s []f64, model_x0 []f64, alpha_s 
 	}
 	lambda_s := compute_log_snr_f64(alpha_s, sigma_s)!
 	if s.lambdas.len > 0 && lambda_s <= s.lambdas[s.lambdas.len - 1] {
-		return error('multistep_3m: lambda_s=${lambda_s} must strictly exceed previous lambda=${s.lambdas[s.lambdas.len - 1]}')
+		return error('multistep_3m: lambda_s=${lambda_s} must strictly exceed previous lambda=${s.lambdas[s.lambdas.len - 1]} (last_order=${s.last_order})')
 	}
 
 	// Exact terminal limit when sigma_t == 0.0 (lambda_t -> +inf).

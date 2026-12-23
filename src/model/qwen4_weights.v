@@ -4,6 +4,216 @@ import cuda
 import loader
 import os
 
+// FitqWeightsState holds the validated FITQ container for a .fitq model
+// folder. Decoded weights are written into the same device weight arena that
+// ShardLoader uses for safetensors checkpoints, and every decoded tensor is
+// bound into ShardLoader.device_ptrs before any weight lookup runs.
+pub struct FitqWeightsState {
+pub mut:
+	active    bool
+	fitq_file loader.FitqFile
+}
+
+fn fitq_align256(n u64) u64 {
+	return (n + 255) & ~u64(255)
+}
+
+// fitq_decode_engine_f16 decodes a FITQ record to original-basis IEEE f16 bits
+// and applies the stacked-expert gate_up/down split when the engine tensor name
+// refers to a split projection.
+fn (mut m Qwen4ExpModel) fitq_decode_engine_f16(name string) ![]u16 {
+	plan := loader.fitq_decode_plan(&m.fitq_weights.fitq_file, name)!
+	info := loader.fitq_tensor(&m.fitq_weights.fitq_file, plan.record) or {
+		return error('FITQ record ${plan.record} missing from parser map')
+	}
+	mut bits := loader.fitq_decode_tensor_f16_bits(&m.fitq_weights.fitq_file, plan.record)!
+	if info.kind == .exact && info.dtype == 'BF16' {
+		bf := loader.fitq_decode_tensor_bf16_bits(&m.fitq_weights.fitq_file, plan.record)!
+		mut out := []u16{len: bf.len}
+		for i, b in bf {
+			out[i] = loader.fitq_f32_to_f16_bits(loader.fitq_bf16_to_f32(b))
+		}
+		bits = out.clone()
+	}
+	if plan.split {
+		loc := m.manifest.find_tensor(name) or {
+			return error('FITQ split tensor ${name} has no manifest entry')
+		}
+		if loc.meta.shape.len != 2 {
+			return error('FITQ split tensor ${name} has non-2D shape ${loc.meta.shape}')
+		}
+		row_len := int(loc.meta.shape[1])
+		start := plan.first_row * row_len
+		count := plan.num_rows * row_len
+		if start < 0 || count <= 0 || start + count > bits.len {
+			return error('FITQ split tensor ${name}: row range [${plan.first_row}, ${plan.first_row + plan.num_rows}) exceeds decoded rows (${bits.len / row_len})')
+		}
+		bits = bits[start..start + count].clone()
+	}
+	if loc := m.manifest.find_tensor(name) {
+		if u64(bits.len) * 2 != loc.meta.length {
+			return error('FITQ decoded tensor ${name} byte count ${bits.len * 2} != manifest length ${loc.meta.length}')
+		}
+	}
+	return bits
+}
+
+// fitq_stage_engine_bytes copies one decoded engine tensor into the weight arena
+// and binds its device pointer for ShardLoader lookups. The bytes preserve the
+// record's manifest precision exactly (FITQ_DECODED = original-basis F16; exact
+// records = their declared dtype).
+fn (mut m Qwen4ExpModel) fitq_stage_engine_bytes(mut sl loader.ShardLoader, name string, data []u8) !int {
+	loc := m.manifest.find_tensor(name) or {
+		return error('FITQ engine tensor ${name} missing from manifest')
+	}
+	if u64(data.len) != loc.meta.length {
+		return error('FITQ decoded tensor ${name} byte count ${data.len} != manifest length ${loc.meta.length}')
+	}
+	aligned := fitq_align256(loc.meta.length)
+	if sl.weight_limit > 0 && sl.weight_cursor + aligned > sl.weight_limit {
+		return error('weights arena exhausted loading FITQ tensor ${name}')
+	}
+	dst := unsafe { voidptr(u64(sl.weight_base) + sl.weight_cursor) }
+	if !sl.dry_run && data.len > 0 {
+		if !cuda.is_cuda_enabled() {
+			return error('FITQ weight staging requires CUDA when dry_run=false (tensor ${name}); no host staging path exists for the weight arena')
+		}
+		rc := m.streams.dma_h2d_sync(dst, data.data, u64(data.len))
+		if rc != 0 {
+			return error('FITQ H2D copy failed for ${name}: rc=${rc}')
+		}
+	}
+	sl.weight_cursor += aligned
+	sl.loaded_bytes += loc.meta.length
+	sl.loaded_count++
+	sl.device_ptrs[name] = dst
+	return 1
+}
+
+fn fitq_f16_bits_to_bytes(bits []u16) []u8 {
+	mut out := []u8{len: bits.len * 2}
+	for i, b in bits {
+		out[i * 2] = u8(b & 0xff)
+		out[i * 2 + 1] = u8((b >> 8) & 0xff)
+	}
+	return out
+}
+
+// fitq_preload_weights materializes each weight FITQ record exactly once into
+// the weight arena matching the normal safetensors staging contract:
+//   * FITQ_DECODED records decode to original-basis IEEE f16;
+//   * exact BF16 records are converted to IEEE f16 (the kernels consume f16;
+//     binding raw BF16 bytes would reinterpret 1.0 as 1.875). This mirrors
+//     ShardLoader.stage_loc_to_device, which converts BF16 to F16 on staging;
+//   * exact F16/F32/F64/... records copy their exact stored dtype bytes.
+// Dense/embedding/head/MTP tensors are staged directly, while routed-expert
+// gate_up/down records are split into gate_proj/up_proj/down_proj views.
+fn (mut m Qwen4ExpModel) fitq_preload_weights(mut sl loader.ShardLoader) !int {
+	if !m.fitq_weights.active {
+		return error('FITQ preload requested without an opened FITQ container')
+	}
+	f := &m.fitq_weights.fitq_file
+	exp_mod := f.names.experts
+	ple_prefix := loader.fitq_ple_prefix(f)
+	mut count := 0
+	for rec in loader.fitq_enumerate(f) {
+		info := loader.fitq_tensor(f, rec) or {
+			return error('FITQ record ${rec} missing from parser map')
+		}
+		if info.kind == .signs {
+			continue
+		}
+		// PLE table records are decoded by PleTable, not the weight arena.
+		if ple_prefix.len > 0 && rec.starts_with(ple_prefix + '.') {
+			continue
+		}
+		mut full := []u8{}
+		if info.kind == .exact {
+			raw := loader.fitq_read_part(f, rec, 'data')!
+			if info.dtype == 'BF16' {
+				if raw.len % 2 != 0 {
+					return error('FITQ exact BF16 record ${rec} has odd byte length ${raw.len}')
+				}
+				mut conv := []u8{len: raw.len}
+				for bi := 0; bi < raw.len; bi += 2 {
+					bits := u16(raw[bi]) | (u16(raw[bi + 1]) << 8)
+					f16 := bf16_to_f16_bits(bits)
+					conv[bi] = u8(f16 & 0xff)
+					conv[bi + 1] = u8((f16 >> 8) & 0xff)
+				}
+				full = conv.clone()
+			} else {
+				full = raw.clone()
+			}
+		} else {
+			bits := loader.fitq_decode_tensor_f16_bits(f, rec)!
+			full = fitq_f16_bits_to_bytes(bits)
+		}
+		mut handled := false
+		// Direct engine tensor (dense projection, embedding, head, MTP, ...).
+		if _ := m.manifest.find_tensor(rec) {
+			count += m.fitq_stage_engine_bytes(mut sl, rec, full)!
+			handled = true
+		}
+		// Routed experts: stacked gate_up -> gate_proj + up_proj; down -> down_proj.
+		if exp_mod.len > 0 && rec.contains('.${exp_mod}.') {
+			if rec.ends_with('.gate_up') {
+				base := rec[..rec.len - '.gate_up'.len]
+				if info.shape.len != 2 || info.shape[0] % 2 != 0 {
+					return error('FITQ expert record ${rec} is not stacked [2I, D]')
+				}
+				rows := int(info.shape[0])
+				if rows <= 0 || full.len % rows != 0 {
+					return error('FITQ expert record ${rec} decoded length ${full.len} not divisible into ${rows} rows')
+				}
+				row_bytes := full.len / rows
+				i_dim := rows / 2
+				gate_name := '${base}.gate_proj.weight'
+				up_name := '${base}.up_proj.weight'
+				if _ := m.manifest.find_tensor(gate_name) {
+					count += m.fitq_stage_engine_bytes(mut sl, gate_name, full[0..i_dim * row_bytes])!
+					handled = true
+				}
+				if _ := m.manifest.find_tensor(up_name) {
+					count += m.fitq_stage_engine_bytes(mut sl, up_name, full[i_dim * row_bytes..2 * i_dim * row_bytes])!
+					handled = true
+				}
+			} else if rec.ends_with('.down') {
+				base := rec[..rec.len - '.down'.len]
+				down_name := '${base}.down_proj.weight'
+				if _ := m.manifest.find_tensor(down_name) {
+					count += m.fitq_stage_engine_bytes(mut sl, down_name, full)!
+					handled = true
+				}
+			}
+		}
+		if !handled {
+			return error('FITQ decoded record ${rec} has no engine manifest tensor binding')
+		}
+	}
+	return count
+}
+
+// fitq_host_f16_tensor decodes a tensor for host-side readers (PLE projections,
+// embed_host rows, conv weights). The FITQ core decodes any storage kind to
+// original-basis f16 bits.
+fn (mut m Qwen4ExpModel) fitq_host_f16_tensor(base_name string) ![]u16 {
+	qdesc := m.manifest.resolve_quant_tensor(base_name) or {
+		return error('FITQ host f16 tensor not found: ${base_name}')
+	}
+	return m.fitq_decode_engine_f16(qdesc.weight.meta.name)
+}
+
+fn (mut m Qwen4ExpModel) load_host_f16_tensor_or_fitq(mut sl loader.ShardLoader, base_name string) ![]u16 {
+	if m.fitq_weights.active {
+		return m.fitq_host_f16_tensor(base_name)
+	}
+	if m.exlr8_weights.active {
+		return m.exlr8_host_f16_tensor(base_name)
+	}
+	return sl.load_host_f16_tensor(base_name)
+}
+
 fn (mut m Qwen4ExpModel) try_load_ptr(mut sl loader.ShardLoader, base string) (voidptr, voidptr, voidptr, voidptr, bool, int, int, f32, int) {
 	q := sl.load_quant_tensor(base, &m.streams) or {
 		return unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, false, 4, 0, f32(1.0), 0
@@ -412,22 +622,22 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 		pnc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.norm_conv'])
 		pc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.conv1d'])
 		if !sl.dry_run && pk_w != unsafe { nil } {
-			key_proj_f16 := sl.load_host_f16_tensor('${pp}.key_proj') or {
+			key_proj_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.key_proj') or {
 				return error('load_block_weights: failed to load ${pp}.key_proj: ${err}')
 			}
-			val_proj_f16 := sl.load_host_f16_tensor('${pp}.value_proj') or {
+			val_proj_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.value_proj') or {
 				return error('load_block_weights: failed to load ${pp}.value_proj: ${err}')
 			}
-			norm_key_f16 := sl.load_host_f16_tensor('${pp}.norm_key') or {
+			norm_key_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.norm_key') or {
 				return error('load_block_weights: failed to load ${pp}.norm_key: ${err}')
 			}
-			norm_qry_f16 := sl.load_host_f16_tensor('${pp}.norm_query') or {
+			norm_qry_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.norm_query') or {
 				return error('load_block_weights: failed to load ${pp}.norm_query: ${err}')
 			}
-			norm_cnv_f16 := sl.load_host_f16_tensor('${pp}.norm_conv') or {
+			norm_cnv_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.norm_conv') or {
 				return error('load_block_weights: failed to load ${pp}.norm_conv: ${err}')
 			}
-			conv1d_f16 := sl.load_host_f16_tensor('${pp}.conv1d') or {
+			conv1d_f16 := m.load_host_f16_tensor_or_fitq(mut sl, '${pp}.conv1d') or {
 				return error('load_block_weights: failed to load ${pp}.conv1d: ${err}')
 			}
 			m.ple_state.loaded = true
@@ -556,8 +766,88 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 	}
 }
 
+// load_host_embed_rows populates the pinned host embedding table from the real
+// checkpoint embed_tokens tensor (F16/BF16 raw rows) and verifies the round-trip
+// through gather_rows before the UVA-mapped table is handed to the GPU.
+fn (mut m Qwen4ExpModel) load_host_embed_rows() ! {
+	if !m.host_embed.enabled {
+		return
+	}
+	names := ['model.embed_tokens.weight', 'model.language_model.embed_tokens.weight']
+	mut embed_loc := ?loader.TensorLoc(none)
+	for name in names {
+		if found := m.manifest.find_tensor(name) {
+			embed_loc = found
+			break
+		}
+	}
+	loc := embed_loc or {
+		return error('embed_host: embed_tokens tensor not found in manifest')
+	}
+	mut raw := []u8{}
+	mut is_bf16 := false
+	if m.fitq_weights.active {
+		bits := m.fitq_decode_engine_f16(loc.meta.name)!
+		raw = []u8{len: bits.len * 2}
+		for i, b in bits {
+			raw[i * 2] = u8(b & 0xff)
+			raw[i * 2 + 1] = u8((b >> 8) & 0xff)
+		}
+	} else if m.exlr8_weights.active {
+		raw = m.exlr8_decode_engine_manifest_tensor(loc.meta.name)!
+		if loc.meta.dtype != loader.exlr8_decoded_f16 {
+			return error('embed_host: EXLR8 embed_tokens ${loc.meta.name} must decode to f16, got ${loc.meta.dtype}')
+		}
+	} else {
+		if loc.meta.dtype != 'F16' && loc.meta.dtype != 'BF16' {
+			eprintln('[weights] WARN: embed_host raw host copy requires F16/BF16 embed_tokens, got ${loc.meta.dtype}; disabling host embed table')
+			m.host_embed.free()
+			m.host_embed = HostEmbedTable{}
+			return
+		}
+		raw = loader.read_tensor_loc_bytes(loc)!
+		is_bf16 = loc.meta.dtype == 'BF16'
+	}
+	row_sz := m.host_embed.hidden_size * m.host_embed.elem_bytes
+	need := u64(m.host_embed.vocab_size) * u64(row_sz)
+	if u64(raw.len) < need {
+		return error('embed_host: embed_tokens bytes ${raw.len} < required ${need}')
+	}
+	// The host embedding table stores IEEE F16 rows. BF16 checkpoints must be
+	// widened to F16 bits; copying raw BF16 bytes would corrupt every embedding.
+	mut expected := raw[..int(need)].clone()
+	if is_bf16 {
+		mut conv := []u8{len: int(need)}
+		for i := 0; i < int(need); i += 2 {
+			bits := u16(raw[i]) | (u16(raw[i + 1]) << 8)
+			f16_bits := bf16_to_f16_bits(bits)
+			conv[i] = u8(f16_bits & 0xff)
+			conv[i + 1] = u8((f16_bits >> 8) & 0xff)
+		}
+		expected = conv.clone()
+	}
+	for tid := 0; tid < m.host_embed.vocab_size; tid++ {
+		start := tid * row_sz
+		m.host_embed.write_row(tid, expected[start..start + row_sz])!
+	}
+	probe_ids := [0, m.host_embed.vocab_size - 1]
+	probe := m.host_embed.gather_rows(probe_ids)!
+	last_off := (m.host_embed.vocab_size - 1) * row_sz
+	if probe.len != 2 * row_sz || probe[..row_sz] != expected[..row_sz]
+		|| probe[row_sz..] != expected[last_off..last_off + row_sz] {
+		return error('embed_host: host table round-trip verification failed')
+	}
+}
+
 pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	if m.active_arch.family == .nemochonk {
+		if loader.fitq_manifest_is_fitq(&m.manifest) && !m.fitq_weights.active {
+			m.fitq_weights.fitq_file = m.manifest.fitq_open()!
+			m.fitq_weights.active = true
+		}
+		if loader.exlr8_manifest_is_exlr8(&m.manifest) && !m.exlr8_weights.active {
+			m.exlr8_open_session()!
+		}
 		return m.load_nemochonk_weights(dry_run)
 	}
 	if m.device_arena.region_ptrs.len == 0 {
@@ -566,6 +856,23 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	mut sl := loader.new_shard_loader(m.manifest, &m.device_arena, dry_run)
 	defer {
 		sl.cleanup()
+	}
+	fitq_active := loader.fitq_manifest_is_fitq(&m.manifest)
+	if fitq_active {
+		fitq_file := m.manifest.fitq_open()!
+		m.fitq_weights = FitqWeightsState{
+			active:    true
+			fitq_file: fitq_file
+		}
+	}
+	exlr8_active := loader.exlr8_manifest_is_exlr8(&m.manifest)
+	if exlr8_active {
+		if fitq_active {
+			return error('load_weights: manifest ${m.manifest.dir} is both FITQ and EXLR8; refusing ambiguous format')
+		}
+		if !m.exlr8_weights.active {
+			m.exlr8_open_session()!
+		}
 	}
 	// D4-08: Zero-copy pinned host-RAM embed_tokens via CUDA UVA when --embed-host is active.
 	if m.cfg.embed_host && !dry_run {
@@ -580,9 +887,24 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		} else if tbl_host := new_host_embed_table(vocab_sz, hid_sz, 2, true) {
 			m.host_embed = tbl_host
 		}
+		m.load_host_embed_rows()!
 	}
 	skip_embed_preload := m.host_embed.enabled && m.host_embed.uva_mapped && m.host_embed.dev_ptr != unsafe { nil }
-	if m.device_arena.weights_warm {
+	if exlr8_active {
+		// EXLR8 releases decode into the weight arena through the EXLR8
+		// session; the raw shard preload path must never run on one.
+		n_decoded := m.exlr8_preload_weights(mut sl)!
+		if n_decoded == 0 {
+			return error('load_weights: EXLR8 model ${m.manifest.dir} contains no decodable weight tensors')
+		}
+	} else if fitq_active {
+		// FITQ weights are decoded into the weight arena by the FITQ core;
+		// they must not go through the raw-byte savetensors preload path.
+		n_decoded := m.fitq_preload_weights(mut sl)!
+		if n_decoded == 0 {
+			return error('load_weights: FITQ model ${m.manifest.dir} contains no decodable weight tensors')
+		}
+	} else if m.device_arena.weights_warm {
 		_ = sl.populate_warm_device_ptrs(skip_embed_preload)!
 	} else if !dry_run && cuda.is_cuda_enabled() {
 		_ = sl.preload_shards_parallel(&m.streams, skip_embed_preload)!
@@ -615,6 +937,9 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		lm := 'model.language_model.layers.${i}'
 		ml := 'model.layers.${i}'
 		m.layer_weights[i] = m.load_block_weights(mut sl, i, m.layers[i].kind, [lm, ml], n_exp)!
+	}
+	if m.aqua_state.enabled && !dry_run {
+		m.load_aqua_predictors()!
 	}
 	fn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, [
 		'model.language_model.norm',
@@ -1069,4 +1394,73 @@ fn (mut m Qwen4ExpModel) quantize_hc_int8_weights() ! {
 		m.act.final_hc_up_i8 = u_i8
 		m.act.final_hc_up_sc = u_sc
 	}
+}
+
+
+// ---- AQUA-KV predictor storage + SGF per-slot rerotation state ----
+
+pub struct AquaPredictorWeights {
+pub mut:
+	d_in   int
+	d_out  int
+	w_dev  voidptr
+	b_dev  voidptr
+	loaded bool
+}
+
+pub struct AquaKvRuntimeState {
+pub mut:
+	enabled         bool
+	sgf_enabled     bool
+	predictor_path  string
+	loaded          bool
+	predictors      map[int]AquaPredictorWeights
+	fused           map[int]AquaPredictorWeights
+	// SGF rerotation state is keyed by (layer_idx << 32) | uint(slot0): every
+	// QSA layer reropes its own K plane once per forward step, so a slot-only
+	// key made the second and later layers compute a negative delta and rerope
+	// the first layer's tokens again.
+	sgf_delta_dev   map[u64]voidptr
+	sgf_delta_bytes map[u64]int
+	sgf_last_pos    map[u64]int
+	// AQUA-KV per-call work buffers, reused across layers/calls instead of
+	// malloc/free per layer. Keyed by (device_id << 32) ^ stream handle so two
+	// compute streams never share live async scratch (Rule 22).
+	scratch               map[string]AquaKvScratch
+	scratch_allocs        u64
+	scratch_reuses        u64
+	scratch_grows         u64
+	scratch_releases      u64
+}
+
+pub struct AquaKvScratch {
+pub mut:
+	device_id    int
+	stream_handle u64
+	primed       bool
+	pred_bytes   u64
+	codes_bytes  u64
+	scales_bytes u64
+	rec_bytes    u64
+	pred_out     voidptr
+	codes        voidptr
+	scales       voidptr
+	rec_k        voidptr
+	anc_codes    voidptr
+	anc_scales   voidptr
+	anc_mins     voidptr
+	rec_v        voidptr
+	fused_v      voidptr
+}
+
+// sgf_rerope_key binds rerotation state to both the sequence slot and the QSA
+// layer that owns the K plane being reroped.
+pub fn sgf_rerope_key(layer_idx int, slot int) u64 {
+	return (u64(u32(layer_idx)) << 32) | u64(u32(slot))
+}
+
+// aqua_scratch_key binds reusable device scratch to the owning device and
+// compute stream handle (Rule 22: no cross-stream sharing of live async work).
+pub fn aqua_scratch_key(device_id int, stream cuda.Stream) string {
+	return 'd${device_id}:s${u64(stream)}'
 }

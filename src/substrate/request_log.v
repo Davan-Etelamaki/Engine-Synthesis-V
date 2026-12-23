@@ -198,7 +198,7 @@ pub fn drop_model_dir_page_cache(model_dir string) PageCacheDropReport {
 	for name in entries {
 		low := name.to_lower()
 		if !(low.ends_with('.safetensors') || low.ends_with('.bin') || low.ends_with('.gguf')
-			|| low.ends_with('.mmap')) {
+			|| low.ends_with('.fitq') || low.ends_with('.mmap')) {
 			continue
 		}
 		full := os.join_path(model_dir, name)

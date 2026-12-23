@@ -686,7 +686,8 @@ void run_moe_prefill_nvfp4_small_r64(const TestArgs& args, int& fails) {
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [UNSUPPORTED_ARCH] moe_prefill_nvfp4_small_r64 (sm_%d0 < sm_120)\n", major);
+        std::fprintf(stderr, "  FAIL: moe_prefill_nvfp4_small_r64 requires sm_120+ (got sm_%d0)\n", major);
+        ++fails;
         return;
     }
 

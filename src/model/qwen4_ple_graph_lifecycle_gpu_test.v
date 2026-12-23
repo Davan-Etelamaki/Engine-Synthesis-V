@@ -53,6 +53,10 @@ fn vwpg_free_allocs(allocs []voidptr) {
 	}
 }
 
+fn vwpg_device_to_host(dst voidptr, src voidptr, bytes u64) {
+	assert cuda.memcpy_sync(dst, src, bytes, cuda.cuda_memcpy_device_to_host) == 0
+}
+
 fn vwpg_seq_tokens(n int, seed int) []u32 {
 	mut toks := []u32{len: n}
 	for i := 0; i < n; i++ {
@@ -393,7 +397,7 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	assert rc_lin == 0
 	assert cuda.stream_synchronize(m.streams.compute) == 0
 	mut y_got := []u16{len: 16}
-	assert cuda.memcpy_sync(y_got.data, d_y, 16 * 2, cuda.cuda_memcpy_device_to_host) == 0
+	vwpg_device_to_host(y_got.data, d_y, 16 * 2)
 	for r := 0; r < 16; r++ {
 		mut acc := f32(0.0)
 		for k := 0; k < 16; k++ {

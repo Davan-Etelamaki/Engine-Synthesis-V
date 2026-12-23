@@ -17,6 +17,115 @@ fn si_approx_eq(a f64, b f64, eps f64) bool {
 	return math.abs(a - b) <= eps
 }
 
+const si_eg2_expected_query_hello = 'task: search result | query: hello'
+const si_eg2_expected_doc_hello = 'title: none | text: hello'
+const si_eg2_expected_doc_titled = 'title: Doc Title | text: hello'
+const si_eg2_expected_doc_prefixed = 'title: none | text: task: search result | query: hello'
+
+fn si_add_eg2_added_token(mut tok tokenizer.UnigramTokenizer, text string, id u32) {
+	tok.added_tokens[text] = id
+	mut bucket := tok.added_by_first[u8(text[0])] or { []string{} }
+	bucket << text
+	tok.added_by_first[u8(text[0])] = bucket
+}
+
+fn si_eg2_mixing_layer() model.Eg2LayerWeights {
+	hdim := model.eg2_head_dim(0)
+	n_kv := model.eg2_num_kv_heads(0)
+	q_dim := 4 * hdim
+	kv_dim := n_kv * hdim
+	mut lw := model.Eg2LayerWeights{}
+	lw.input_layernorm = []f32{len: model.eg2_hidden_size}
+	lw.post_attention_layernorm = []f32{len: model.eg2_hidden_size}
+	lw.pre_feedforward_layernorm = []f32{len: model.eg2_hidden_size}
+	lw.post_feedforward_layernorm = []f32{len: model.eg2_hidden_size}
+	lw.q_norm = []f32{len: hdim}
+	lw.k_norm = []f32{len: hdim}
+	lw.q_proj = []f32{len: q_dim * model.eg2_hidden_size}
+	lw.k_proj = []f32{len: kv_dim * model.eg2_hidden_size}
+	lw.v_proj = []f32{len: kv_dim * model.eg2_hidden_size}
+	lw.o_proj = []f32{len: model.eg2_hidden_size * q_dim}
+	lw.gate_proj = []f32{len: model.eg2_intermediate * model.eg2_hidden_size}
+	lw.up_proj = []f32{len: model.eg2_intermediate * model.eg2_hidden_size}
+	lw.down_proj = []f32{len: model.eg2_hidden_size * model.eg2_intermediate}
+	for i in 0 .. kv_dim {
+		lw.v_proj[i * model.eg2_hidden_size + i] = 1.0
+	}
+	for h in 0 .. model.eg2_hidden_size {
+		col := if h < hdim { h } else { 2 * hdim + (h - hdim) }
+		if col < q_dim {
+			lw.o_proj[h * q_dim + col] = 1.0
+		}
+	}
+	return lw
+}
+
+fn si_eg2_test_engine() model.EmbeddingGemma2Engine {
+	mut pieces := []tokenizer.UnigramPiece{cap: 48}
+	pieces << tokenizer.UnigramPiece{
+		token: '<pad>'
+		score: 0.0
+	}
+	pieces << tokenizer.UnigramPiece{
+		token: '<eos>'
+		score: 0.0
+	}
+	pieces << tokenizer.UnigramPiece{
+		token: '<bos>'
+		score: 0.0
+	}
+	pieces << tokenizer.UnigramPiece{
+		token: '<unk>'
+		score: 0.0
+	}
+	for i := 4; i < 48; i++ {
+		pieces << tokenizer.UnigramPiece{
+			token: 'p${i}'
+			score: -1.0
+		}
+	}
+	mut tok := tokenizer.new_unigram_tokenizer_from_pieces(pieces)
+	si_add_eg2_added_token(mut tok, si_eg2_expected_query_hello, u32(40))
+	si_add_eg2_added_token(mut tok, si_eg2_expected_doc_hello, u32(41))
+	si_add_eg2_added_token(mut tok, si_eg2_expected_doc_titled, u32(42))
+	si_add_eg2_added_token(mut tok, si_eg2_expected_doc_prefixed, u32(43))
+	mut emb := []f32{len: 48 * model.eg2_hidden_size}
+	for r := 0; r < 48; r++ {
+		for c := 0; c < model.eg2_hidden_size; c++ {
+			emb[r * model.eg2_hidden_size + c] = f32((r * 37 + c * 17 + r * c * 13) % 101 - 50) * 0.01
+		}
+	}
+	return model.EmbeddingGemma2Engine{
+		tok:          tok
+		embed_tokens: emb
+		layers:       [si_eg2_mixing_layer()]
+	}
+}
+
+fn si_embedding_from_body(body string) []f32 {
+	root := (json2.decode[json2.Any](body) or { panic(err) }).as_map()
+	data := (root['data'] or { panic('missing data') }).as_array()
+	em := data[0].as_map()
+	arr := (em['embedding'] or { panic('missing embedding') }).as_array()
+	mut out := []f32{cap: arr.len}
+	for v in arr {
+		out << f32(v.f64())
+	}
+	return out
+}
+
+fn si_vectors_close(a []f32, b []f32) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0 .. a.len {
+		if math.abs(f64(a[i] - b[i])) > 1e-5 {
+			return false
+		}
+	}
+	return true
+}
+
 fn si_new_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{})
 	mut pt := kv.new_page_table(16, 256, true, true)
@@ -512,6 +621,12 @@ fn test_embeddings_parity_token_id_decode_and_batch_validation() {
 	})
 	assert bad_dim.status_code == 400
 	assert bad_dim.body.contains('invalid_dimension')
+	bad_task := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["a"],"task":"passage"}'
+	})
+	assert bad_task.status_code == 400
+	assert bad_task.body.contains('invalid_task')
 
 	// /v1/rerank validation: method, empty query/docs, invalid dimensions
 	assert h.handle_rerank(http.Request{ method: .get }).status_code == 405
@@ -529,6 +644,63 @@ fn test_embeddings_parity_token_id_decode_and_batch_validation() {
 	})
 	assert bad_rerank_dim.status_code == 400
 	assert bad_rerank_dim.body.contains('invalid_dimension')
+}
+
+fn test_eg2_embeddings_endpoint_task_templates_and_rerank() {
+	_, mut h := si_new_handler()
+	mut eng := si_eg2_test_engine()
+	cfg := h.cfg_store.snapshot()
+	h.eg2_model_path = cfg.model_dir
+	h.eg2_engine = &eng
+
+	q_resp := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["hello"],"task":"query"}'
+	})
+	assert q_resp.status_code == 200
+	d_resp := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["hello"],"task":"document"}'
+	})
+	assert d_resp.status_code == 200
+	default_resp := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["hello"]}'
+	})
+	assert default_resp.status_code == 200
+	assert default_resp.body == d_resp.body
+	prefixed_resp := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["task: search result | query: hello"],"task":"document"}'
+	})
+	assert prefixed_resp.status_code == 200
+
+	q_expected := eng.encode_embeddings([si_eg2_expected_query_hello], 768) or { panic(err) }
+	d_expected := eng.encode_embeddings([si_eg2_expected_doc_hello], 768) or { panic(err) }
+	pref_expected := eng.encode_embeddings([si_eg2_expected_doc_prefixed], 768) or { panic(err) }
+	q_body := si_embedding_from_body(q_resp.body)
+	d_body := si_embedding_from_body(d_resp.body)
+	pref_body := si_embedding_from_body(prefixed_resp.body)
+	assert si_vectors_close(q_body, q_expected[0])
+	assert si_vectors_close(d_body, d_expected[0])
+	assert si_vectors_close(pref_body, pref_expected[0])
+	assert !si_vectors_close(q_body, d_body)
+	assert !si_vectors_close(pref_body, q_body)
+
+	r_resp := h.handle_rerank(http.Request{
+		method: .post
+		data:   '{"query":"hello","documents":[{"title":"Doc Title","text":"hello"}]}'
+	})
+	assert r_resp.status_code == 200
+	rm := (json2.decode[json2.Any](r_resp.body) or { panic(err) }).as_map()
+	results := (rm['results'] or { panic('missing results') }).as_array()
+	assert results.len == 1
+	score := (results[0].as_map()['relevance_score'] or { panic('missing relevance_score') }).f64()
+	dq := eng.encode_embeddings([si_eg2_expected_query_hello], 768) or { panic(err) }
+	dd := eng.encode_embeddings([si_eg2_expected_doc_titled], 768) or { panic(err) }
+	expected_score := cosine_similarity(dq[0], dd[0])
+	assert si_approx_eq(score, expected_score, 1e-5)
+	assert dq[0] != dd[0]
 }
 
 // ===== Batched speculative verify (c=2..8) =====

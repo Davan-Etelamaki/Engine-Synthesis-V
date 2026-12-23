@@ -1,0 +1,64 @@
+{
+  "format": "exlr8-v4-manifest",
+  "name": "allwidths",
+  "version": "1.0",
+  "set_id": "synthetic-set-1",
+  "rule": "all-selected-widths",
+  "source": "synthetic",
+  "changelog": [
+    "initial"
+  ],
+  "layers": {
+    "0": {
+      "gate": [
+        [
+          1
+        ],
+        [
+          2.5
+        ]
+      ],
+      "up": [
+        [
+          2
+        ],
+        [
+          3
+        ]
+      ],
+      "down": [
+        3.5,
+        4
+      ],
+      "shared": {
+        "gate": [
+          4.5
+        ],
+        "up": [
+          5.5
+        ],
+        "down": 6
+      }
+    }
+  },
+  "dense": {
+    "0": {
+      "q_proj": 2
+    }
+  },
+  "requires": {
+    "trellis": [
+      "k1 mul1",
+      "k2 mcg",
+      "k2p5 pmcgx",
+      "k3 mul1",
+      "k3p5 pmul1x",
+      "k4 mcg",
+      "k4p5 pmcgx",
+      "k5p5 pmcgx-f16",
+      "k6 mcg-f16"
+    ],
+    "stores": [],
+    "mixing": "width"
+  }
+}

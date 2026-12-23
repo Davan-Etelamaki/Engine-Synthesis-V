@@ -678,6 +678,11 @@ es_status_t es_gemv_exl3_had(
     void* work_x, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
     int32_t bits_per_weight, int32_t codebook_id, es_stream_t stream)
 {
+    if (codebook_id >= 6 && codebook_id <= 14) {
+        return es_exlr8_gemv_had(
+            x, trellis, suh, svh, work_x, y, rows, k_dim, n_dim,
+            bits_per_weight, codebook_id, 0, stream);
+    }
     const bool is_half_bpw = (bits_per_weight == 103 || bits_per_weight == 105 || bits_per_weight == 107);
     if (!x || !trellis || !y || k_dim <= 0 || n_dim <= 0 ||
         (k_dim & 15) != 0 || (n_dim & 15) != 0 ||
@@ -1175,6 +1180,11 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     void* work_x, void* w_f16_scratch, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
     int32_t bits_per_weight, int32_t codebook_id, es_stream_t stream)
 {
+    if (codebook_id >= 6 && codebook_id <= 14) {
+        return es_exlr8_gemv_had_f16_scratch(
+            x, trellis, suh, svh, work_x, w_f16_scratch, y, rows, k_dim, n_dim,
+            bits_per_weight, codebook_id, 0, stream);
+    }
     const bool is_half_bpw = (bits_per_weight == 103 || bits_per_weight == 105 || bits_per_weight == 107);
     if (!x || !trellis || !w_f16_scratch || !y || k_dim <= 0 || n_dim <= 0 ||
         (k_dim & 15) != 0 || (n_dim & 15) != 0 ||

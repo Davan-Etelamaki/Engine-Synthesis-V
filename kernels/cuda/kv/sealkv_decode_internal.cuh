@@ -318,7 +318,7 @@ __device__ __forceinline__ int compute_wide_eff_splits(int total_vtoks, int num_
 // Block: (32, max(4, g_ratio), 1)
 // Supports optional QSA sparse top-K page selection unioned with the local tail window.
 int32_t get_sealkv_max_splits();
-bool get_splitkv_buffers(float** out_m, float** out_l, float** out_o);
+bool get_splitkv_buffers(cudaStream_t stream, float** out_m, float** out_l, float** out_o);
 
 cudaError_t launch_gqa_splitkv_part_mr(
     const half* q, const uint8_t* k_nvfp4, const __nv_fp8_e4m3* k_scales_e4m3,

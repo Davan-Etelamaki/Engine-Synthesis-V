@@ -605,8 +605,9 @@ void proof_gemv_exl3_had_laws(int32_t bpw, const TestArgs& args, int& fails) {
 void proof_gemv_exl3_nvfp4_prefill_blackwell(const TestArgs& args, int& fails) {
     const int major = get_sm_major();
     if (major < 12) {
-        std::printf("[UNSUPPORTED_ARCH] %-42s (sm_%d0 < sm_120 Blackwell FP4 TC)\n",
-                    "gemv_exl3_nvfp4_prefill_zero_homog_r64", major);
+        std::fprintf(stderr, "  FAIL: %-42s requires sm_120 Blackwell FP4 TC (got sm_%d0)\n",
+                     "gemv_exl3_nvfp4_prefill_zero_homog_r64", major);
+        ++fails;
         return;
     }
 

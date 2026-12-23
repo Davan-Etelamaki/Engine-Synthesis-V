@@ -267,6 +267,10 @@ pub fn (mut h Handler) close_resources() {
 	if h.cancel_pipe != unsafe { nil } {
 		h.cancel_pipe.close()
 	}
+	if h.draft_windows != unsafe { nil } {
+		h.draft_windows.close()
+		h.draft_windows = unsafe { nil }
+	}
 	if h.eg2_engine != unsafe { nil } {
 		h.eg2_engine.free_gpu()
 		h.eg2_engine = unsafe { nil }

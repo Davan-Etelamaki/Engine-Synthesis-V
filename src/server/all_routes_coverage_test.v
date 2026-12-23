@@ -518,28 +518,39 @@ fn test_group_b_hf_search() {
 fn test_group_c_runtime_integrations_all_9_routes() {
 	_, mut h := arc_new_handler(arc_mock_infer)
 
-	// 1. /v1/runtime/multimodal
+	// 1. /v1/runtime/multimodal (fails closed 503 when vision encoder is unavailable)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/multimodal', '{"text":"<|image_pad|>hi","request_id":7}'))
-		assert r.status_code == 200
+		assert r.status_code == 503
 		m := arc_json(r)
-		assert (m['cached_tokens'] or { json2.Any(0) }).int() == 4
-		assert (m['has_ptr'] or { json2.Any(false) }).bool() == true
-		assert (m['pinned_before'] or { json2.Any(false) }).bool() == true
-		assert (m['pinned_after'] or { json2.Any(true) }).bool() == false
+		assert m['error'] or { json2.Any('') } is map[string]json2.Any
+		assert 'cached_tokens' !in m
+		assert 'audio_wav_bytes' !in m
 	}
+	assert h.handle(arc_req(.post, '/v1/runtime/multimodal', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/multimodal', '')).status_code == 405
 
-	// 2. /v1/runtime/tokenizer
+	// 2. /v1/runtime/tokenizer (fails closed 503 when tok and vocab_strs are unavailable)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/tokenizer', '{"text":"hello"}'))
-		assert r.status_code == 200
+		assert r.status_code == 503
 		m := arc_json(r)
-		assert 'streamed' in m
-		assert 'reference' in m
-		assert (m['shortcut_mask_words'] or { json2.Any(0) }).int() > 0
+		assert m['error'] or { json2.Any('') } is map[string]json2.Any
+		assert 'shortcut_mask_words' !in m
+		assert 'streamed' !in m
 	}
+	assert h.handle(arc_req(.post, '/v1/runtime/tokenizer', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/tokenizer', '')).status_code == 405
+	mut h_tok := h
+	h_tok.vocab_strs = ['alpha', 'beta']
+	r_tok := h_tok.handle(arc_req(.get, '/v1/runtime/tokenizer', ''))
+	assert r_tok.status_code == 200
+	mtok := arc_json(r_tok)
+	assert (mtok['vocab_size'] or { json2.Any(0) }).int() == 2
+	assert (mtok['tok_attached'] or { json2.Any(true) }).bool() == false
+	assert 'decoded' in mtok
+	assert 'shortcut_mask_words' !in mtok
+	assert 'streamed' !in mtok
 
 	// 3. /v1/runtime/cognition
 	for method in [http.Method.get, http.Method.post] {
@@ -561,28 +572,58 @@ fn test_group_c_runtime_integrations_all_9_routes() {
 	}
 	assert h.handle(arc_req(.delete, '/v1/runtime/cognition/parser-splade', '')).status_code == 405
 
-	// 5. /v1/runtime/kv
+	// 5. /v1/runtime/kv (live PageTable/Scheduler/GuestGuard state; fails closed 503 when absent)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/kv', '{"session_id":"arc-kv"}'))
 		assert r.status_code == 200
 		m := arc_json(r)
-		assert (m['guest_mode'] or { json2.Any(false) }).bool() == true
-		assert (m['mm_inserted_pages'] or { json2.Any(0) }).int() == -1
-		assert (m['mm_matched_tokens'] or { json2.Any(-1) }).int() == 0
+		assert (m['pt_attached'] or { json2.Any(false) }).bool() == true
+		assert 'total_pages' in m
+		assert 'free_pages' in m
+		assert 'page_size' in m
+		assert 'ram_prefix_pages' in m
+		assert 'host_kv_hits' in m
+		assert 'radix_prefix_tokens' in m
+		assert 'guest_mode' !in m
+		assert 'mm_inserted_pages' !in m
+		assert 'mm_matched_tokens' !in m
+		assert 'ephemeral_swept' !in m
 	}
+	assert h.handle(arc_req(.post, '/v1/runtime/kv', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/kv', '')).status_code == 405
+	mut h_kv_unavail := h
+	h_kv_unavail.pt = unsafe { nil }
+	h_kv_unavail.sched = unsafe { nil }
+	h_kv_unavail.guest_guard = unsafe { nil }
+	r_kv_unavail := h_kv_unavail.handle(arc_req(.get, '/v1/runtime/kv', ''))
+	assert r_kv_unavail.status_code == 503
+	assert arc_json(r_kv_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
 
-	// 6. /v1/runtime/storage
+	// 6. /v1/runtime/storage (live PageTable/DiskTier/Scheduler state; fails closed 503 when absent)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/storage', '{}'))
 		assert r.status_code == 200
 		m := arc_json(r)
-		assert (m['relayout_ok'] or { json2.Any(false) }).bool() == true
-		assert (m['drained'] or { json2.Any(0) }).int() == 1
-		assert (m['restored'] or { json2.Any(0) }).int() == 1
-		assert (m['deleted'] or { json2.Any(false) }).bool() == true
+		assert (m['pt_attached'] or { json2.Any(false) }).bool() == true
+		assert (m['disk_attached'] or { json2.Any(false) }).bool() == true
+		assert 'ram_prefix_pages' in m
+		assert 'disk_prefix_pages' in m
+		assert 'disk_total_pages' in m
+		assert 'disk_used_bytes' in m
+		assert 'host_kv_used_bytes' in m
+		assert 'radix_prefix_tokens' in m
+		assert 'drained' !in m
+		assert 'q4_tokens' !in m
 	}
 	assert h.handle(arc_req(.delete, '/v1/runtime/storage', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/runtime/storage', '{bad-json')).status_code == 400
+	mut h_unavail := h
+	h_unavail.pt = unsafe { nil }
+	h_unavail.disk = unsafe { nil }
+	h_unavail.sched = unsafe { nil }
+	r_unavail := h_unavail.handle(arc_req(.get, '/v1/runtime/storage', ''))
+	assert r_unavail.status_code == 503
+	assert arc_json(r_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
 }
 
 fn test_group_c_runtime_observability() {
@@ -591,43 +632,87 @@ fn test_group_c_runtime_observability() {
 		r := h.handle(arc_req(method, '/v1/runtime/observability', '{}'))
 		assert r.status_code == 200
 		m := arc_json(r)
-		assert (m['metrics_tok_ok'] or { json2.Any(false) }).bool() == true
-		assert (m['cookie_ok'] or { json2.Any(false) }).bool() == true
-		assert (m['peer_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['wd_attached'] or { json2.Any(false) }).bool() == true
+		assert (m['heat_attached'] or { json2.Any(false) }).bool() == true
+		assert (m['store_attached'] or { json2.Any(false) }).bool() == true
 		assert (m['grafana_len'] or { json2.Any(0) }).int() > 0
+		assert 'metrics_tok_ok' !in m
+		assert 'cookie_ok' !in m
+		assert 'peer_ok' !in m
 	}
+	assert h.handle(arc_req(.post, '/v1/runtime/observability', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/observability', '')).status_code == 405
+	mut h_unavail := h
+	h_unavail.kernel_watchdog = unsafe { nil }
+	h_unavail.expert_heat = unsafe { nil }
+	h_unavail.store = unsafe { nil }
+	h_unavail.sched = unsafe { nil }
+	h_unavail.nvml_probe = unsafe { nil }
+	h_unavail.ecu = unsafe { nil }
+	h_unavail.tel_bus = unsafe { nil }
+	h_unavail.metrics = unsafe { nil }
+	r_unavail := h_unavail.handle(arc_req(.get, '/v1/runtime/observability', ''))
+	assert r_unavail.status_code == 503
+	assert arc_json(r_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
 }
 
 fn test_group_c_runtime_stream_draft() {
 	_, mut h := arc_new_handler(arc_mock_infer)
-	// 8. /v1/runtime/stream-draft
+	// 8. /v1/runtime/stream-draft (live Scheduler/MmapStore state; fails closed 503 when absent)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/stream-draft', '{}'))
 		assert r.status_code == 200
 		m := arc_json(r)
-		assert (m['prompt_logprobs'] or { json2.Any(0) }).int() == 2
-		assert (m['snap_restored'] or { json2.Any(false) }).bool() == true
-		assert (m['active_before'] or { json2.Any(0) }).int() == 1
-		assert (m['active_after'] or { json2.Any(-1) }).int() == 0
+		assert (m['sched_attached'] or { json2.Any(false) }).bool() == true
+		assert (m['store_attached'] or { json2.Any(false) }).bool() == true
+		assert 'active_jobs' in m
+		assert 'draft_accept_rate' in m
+		assert 'gs_hits' in m
+		assert 'gs_hit_rate' in m
+		assert 'prompt_logprobs' !in m
+		assert 'win_len' !in m
+		assert 'snap_restored' !in m
+		assert 'holdback_max' !in m
 	}
 	// reset_compat forbidden guard:
 	assert h.handle(arc_req(.post, '/v1/runtime/stream-draft', '{"reset_compat":true}')).status_code == 403
+	assert h.handle(arc_req(.post, '/v1/runtime/stream-draft', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/stream-draft', '')).status_code == 405
+	mut h_unavail := h
+	h_unavail.sched = unsafe { nil }
+	h_unavail.store = unsafe { nil }
+	r_unavail := h_unavail.handle(arc_req(.get, '/v1/runtime/stream-draft', ''))
+	assert r_unavail.status_code == 503
+	assert arc_json(r_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
 }
 
 fn test_group_c_runtime_scheduler() {
 	_, mut h := arc_new_handler(arc_mock_infer)
-	// 9. /v1/runtime/scheduler
+	// 9. /v1/runtime/scheduler (live Scheduler/OwnerLoop/PageTable state; fails closed 503 when absent)
 	for method in [http.Method.get, http.Method.post] {
 		r := h.handle(arc_req(method, '/v1/runtime/scheduler', '{}'))
 		assert r.status_code == 200
 		m := arc_json(r)
-		assert (m['cmd_ok'] or { json2.Any(false) }).bool() == true
-		assert (m['topo_ok'] or { json2.Any(false) }).bool() == true
-		assert (m['oracle_violations'] or { json2.Any(-1) }).int() == 0
+		assert (m['sched_attached'] or { json2.Any(false) }).bool() == true
+		assert (m['pt_attached'] or { json2.Any(false) }).bool() == true
+		assert 'faults_contained' in m
+		assert 'free_boundary' in m
+		assert 'active_in_flight_prefixes' in m
+		assert 'radix_prefix_tokens' in m
+		assert 'owner_mode' in m
+		assert 'cmd_ok' !in m
+		assert 'topo_ok' !in m
+		assert 'oracle_violations' !in m
 	}
+	assert h.handle(arc_req(.post, '/v1/runtime/scheduler', '{bad-json')).status_code == 400
 	assert h.handle(arc_req(.delete, '/v1/runtime/scheduler', '')).status_code == 405
+	mut h_unavail := h
+	h_unavail.sched = unsafe { nil }
+	h_unavail.owner = unsafe { nil }
+	h_unavail.pt = unsafe { nil }
+	r_unavail := h_unavail.handle(arc_req(.get, '/v1/runtime/scheduler', ''))
+	assert r_unavail.status_code == 503
+	assert arc_json(r_unavail)['error'] or { json2.Any('') } is map[string]json2.Any
 }
 
 // ===== Group D: Auth Edge Cases & Path Hardening =====
@@ -671,7 +756,12 @@ fn test_group_d_auth_edge_cases_and_path_hardening() {
 		assert h_auth.handle(arc_req(.post, route, '{}')).status_code == 401
 		assert h_auth.handle(arc_req_key(.post, route, 'wrong-key', '{}')).status_code == 401
 		assert h_auth.handle(arc_req_key(.post, route, secret[..6], '{}')).status_code == 401
-		assert h_auth.handle(arc_req_key(.post, route, secret, '{}')).status_code == 200
+		expected_ok := if route in ['/v1/runtime/multimodal', '/v1/runtime/tokenizer'] {
+			503
+		} else {
+			200
+		}
+		assert h_auth.handle(arc_req_key(.post, route, secret, '{}')).status_code == expected_ok
 	}
 
 	// Auth enforcement on /admin/* and /v1/admin/* mutations.
@@ -686,4 +776,10 @@ fn test_group_d_auth_edge_cases_and_path_hardening() {
 		assert h_auth.handle(arc_req_key(.post, route, 'wrong-key', '{}')).status_code == 401
 		assert h_auth.handle(arc_req_key(.post, route, secret[..6], '{}')).status_code == 401
 	}
+}
+
+fn test_export_otlp_recent_requests_empty_endpoint_is_noop() {
+	_, mut h := arc_new_handler(none)
+	assert (h.export_otlp_recent_requests('') or { -1 }) == 0
+	assert (h.export_otlp_recent_requests('   ') or { -1 }) == 0
 }

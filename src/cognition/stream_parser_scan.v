@@ -622,6 +622,23 @@ fn extract_mistral_v15_name(header string) string {
 	return base.trim_space()
 }
 
+// Mistral v15 tool names are single identifiers (e.g. `get_weather`, `functions.bash`).
+// Prose, whitespace, or punctuation in the header means the model emitted a malformed
+// `[TOOL_CALLS]` marker and must not be parsed as a real call or leaked as content.
+fn is_valid_mistral_v15_tool_name(name string) bool {
+	if name.len == 0 || name.len > 128 {
+		return false
+	}
+	for ch in name {
+		if (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
+			|| ch == `_` || ch == `-` || ch == `.` || ch == `:` {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // Parse JSON-format tool call inside `<tool_call>{...}</tool_call>`.
 fn parse_json_tool_call(raw string) ?ParsedToolCall {
 	trimmed := raw.trim_space()

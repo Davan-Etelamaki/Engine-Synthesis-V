@@ -1,6 +1,7 @@
 module model
 
 import cuda
+import loader
 import math
 
 #include <stdlib.h>
@@ -36,13 +37,13 @@ pub:
 	fast_weight    f64 = 0.65
 	slow_weight    f64 = 0.35
 pub mut:
-	step           u64
-	entries        map[u64]ExpertHeatEntry
-	slot_to_key    map[int]u64
-	free_slots     []int
-	hits           u64
-	misses         u64
-	evictions      u64
+	step        u64
+	entries     map[u64]ExpertHeatEntry
+	slot_to_key map[int]u64
+	free_slots  []int
+	hits        u64
+	misses      u64
+	evictions   u64
 }
 
 pub fn new_expert_cache_tracker(max_vram_slots int) ExpertCacheTracker {
@@ -390,13 +391,25 @@ pub fn plan_prefill_head_alias(enabled bool, prefill_tokens int, vocab_size int,
 			reason:            'zero scratch or logits footprint'
 		}
 	}
-	saved := if scratch_bytes < head_bytes { scratch_bytes } else { head_bytes }
+	if scratch_bytes < head_bytes {
+		// The requested prefill logits do not fit in the scratch bands; the
+		// forward path must chunk with per-chunk staging instead of aliasing the
+		// complete prefill logits buffer, so no dedicated-buffer saving is claimed.
+		return PrefillHeadAliasPlan{
+			enabled:           true
+			aliased:           false
+			scratch_bytes:     scratch_bytes
+			head_logits_bytes: head_bytes
+			vram_saved_bytes:  0
+			reason:            'prefill logits exceed scratch capacity; chunked staging required'
+		}
+	}
 	return PrefillHeadAliasPlan{
 		enabled:           true
 		aliased:           true
 		scratch_bytes:     scratch_bytes
 		head_logits_bytes: head_bytes
-		vram_saved_bytes:  saved
+		vram_saved_bytes:  head_bytes
 		reason:            'LM-head logits aliased onto prefill scratch workspace'
 	}
 }
@@ -432,11 +445,11 @@ pub struct MoeManagedExpertBank {
 pub:
 	cfg MoeManagedConfig
 pub mut:
-	step          u64
-	entries       map[u64]ManagedExpertEntry
-	pinned_count  int
-	total_faults  u64
-	total_hits    u64
+	step         u64
+	entries      map[u64]ManagedExpertEntry
+	pinned_count int
+	total_faults u64
+	total_hits   u64
 }
 
 pub fn new_moe_managed_bank(cfg MoeManagedConfig) MoeManagedExpertBank {
@@ -483,7 +496,11 @@ pub fn (mut b MoeManagedExpertBank) access_expert(layer int, expert int) Managed
 			}
 			if found {
 				if mut ve := b.entries[victim_key] {
-					ve.location = if b.cfg.read_mostly { .read_mostly_replicated } else { .host_paged }
+					ve.location = if b.cfg.read_mostly {
+						.read_mostly_replicated
+					} else {
+						.host_paged
+					}
 					b.entries[victim_key] = ve
 				}
 				e.location = .gpu_pinned
@@ -600,12 +617,12 @@ pub struct GpuCpuMailbox {
 pub:
 	capacity int
 pub mut:
-	ring       []GpuCpuMailboxSlot
-	post_seq   u64
-	ack_seq    u64
-	posted     u64
-	completed  u64
-	overruns   u64
+	ring      []GpuCpuMailboxSlot
+	post_seq  u64
+	ack_seq   u64
+	posted    u64
+	completed u64
+	overruns  u64
 }
 
 pub fn new_gpu_cpu_mailbox(capacity int) GpuCpuMailbox {
@@ -681,13 +698,13 @@ pub fn (mb &GpuCpuMailbox) ha_wait(seq u64, max_spins int) !int {
 
 pub struct ContendedLinkParams {
 pub:
-	pcie_bw_gbps        f64 = 32.0 // PCIe Gen4 x16 unidirectional
-	cpu_bw_gbps         f64 = 60.0 // Host DDR5 bandwidth
-	gpu_bw_gbps         f64 = 1000.0
-	expert_bytes        u64 = 16 * 1024 * 1024
-	cpu_launch_us       f64 = 15.0
-	pcie_latency_us     f64 = 8.0
-	active_pcie_streams int = 1
+	pcie_bw_gbps         f64 = 32.0 // PCIe Gen4 x16 unidirectional
+	cpu_bw_gbps          f64 = 60.0 // Host DDR5 bandwidth
+	gpu_bw_gbps          f64 = 1000.0
+	expert_bytes         u64 = 16 * 1024 * 1024
+	cpu_launch_us        f64 = 15.0
+	pcie_latency_us      f64 = 8.0
+	active_pcie_streams  int = 1
 	cpu_flops_per_tok_us f64 = 12.0
 	gpu_flops_per_tok_us f64 = 0.8
 }
@@ -699,11 +716,11 @@ pub enum MoEMissTarget {
 
 pub struct MoEMissDecision {
 pub:
-	expert_id       int
-	token_count     int
-	target          MoEMissTarget
-	gpu_est_us      f64
-	cpu_est_us      f64
+	expert_id   int
+	token_count int
+	target      MoEMissTarget
+	gpu_est_us  f64
+	cpu_est_us  f64
 }
 
 // Contended-link CPU-vs-GPU MoE miss optimizer (D5-17):
@@ -737,4 +754,554 @@ pub fn optimize_contended_moe_miss(params ContendedLinkParams, miss_experts []in
 		}
 	}
 	return out
+}
+
+// ---- Real CPU expert offload store / worker wired into MoE execution ----
+
+pub struct HostExpertWeights {
+pub mut:
+	gate [][]f32 // [moe_inter_dim][hidden_dim]
+	up   [][]f32 // [moe_inter_dim][hidden_dim]
+	down [][]f32 // [hidden_dim][moe_inter_dim]
+}
+
+pub struct HostExpertStore {
+pub mut:
+	loaded      bool
+	layer_idx   int
+	hidden_dim  int
+	inter_dim   int
+	num_experts int
+	experts     []HostExpertWeights
+}
+
+fn host_expert_tensor_candidates(layer_idx int, expert int, suffix string) []string {
+	return [
+		'model.language_model.layers.${layer_idx}.mlp.experts.${expert}.${suffix}',
+		'model.layers.${layer_idx}.mlp.experts.${expert}.${suffix}',
+	]
+}
+
+fn load_host_expert_matrix(manifest loader.ModelManifest, layer_idx int, expert int, suffix string, rows int, cols int) ![][]f32 {
+	mut found := false
+	mut tensor_name := ''
+	mut loc := loader.TensorLoc{}
+	for name in host_expert_tensor_candidates(layer_idx, expert, suffix) {
+		if l := manifest.find_tensor(name) {
+			found = true
+			tensor_name = name
+			loc = l
+			break
+		}
+	}
+	if !found {
+		return error('host expert tensor missing: layer ${layer_idx} expert ${expert} ${suffix}')
+	}
+	if loc.meta.shape.len != 2 || int(loc.meta.shape[0]) != rows || int(loc.meta.shape[1]) != cols {
+		return error('host expert tensor ${tensor_name} shape mismatch: got ${loc.meta.shape}, expected [${rows}, ${cols}]')
+	}
+	raw := loader.read_tensor_loc_bytes(loc)!
+	return raw_tensor_to_f32_rows(tensor_name, loc.meta.dtype, rows, cols, raw)!
+}
+
+// load_host_expert_store materializes real checkpoint expert weights on the host
+// for CPU offload. Fails closed when the checkpoint stores quantized experts.
+pub fn load_host_expert_store(manifest loader.ModelManifest, layer_idx int, hidden_dim int, inter_dim int, num_experts int) !HostExpertStore {
+	if layer_idx < 0 || hidden_dim <= 0 || inter_dim <= 0 || num_experts <= 0 {
+		return error('load_host_expert_store invalid geometry layer=${layer_idx} hidden=${hidden_dim} inter=${inter_dim} experts=${num_experts}')
+	}
+	mut experts := []HostExpertWeights{cap: num_experts}
+	for e := 0; e < num_experts; e++ {
+		g := load_host_expert_matrix(manifest, layer_idx, e, 'gate_proj.weight', inter_dim, hidden_dim)!
+		u := load_host_expert_matrix(manifest, layer_idx, e, 'up_proj.weight', inter_dim, hidden_dim)!
+		d := load_host_expert_matrix(manifest, layer_idx, e, 'down_proj.weight', hidden_dim, inter_dim)!
+		experts << HostExpertWeights{
+			gate: g
+			up:   u
+			down: d
+		}
+	}
+	return HostExpertStore{
+		loaded:      true
+		layer_idx:   layer_idx
+		hidden_dim:  hidden_dim
+		inter_dim:   inter_dim
+		num_experts: num_experts
+		experts:     experts
+	}
+}
+
+fn host_matvec_f32(w [][]f32, x []f32) ![]f32 {
+	out_dim := w.len
+	if out_dim == 0 {
+		return error('host_matvec_f32: empty weight matrix')
+	}
+	in_dim := w[0].len
+	if x.len != in_dim {
+		return error('host_matvec_f32: x len ${x.len} != in_dim ${in_dim}')
+	}
+	mut y := []f32{len: out_dim}
+	for o, row in w {
+		if row.len != in_dim {
+			return error('host_matvec_f32: row ${o} len ${row.len} != ${in_dim}')
+		}
+		mut acc := f64(0.0)
+		for i, xv in x {
+			acc += f64(row[i]) * f64(xv)
+		}
+		y[o] = f32(acc)
+	}
+	return y
+}
+
+// execute_expert computes one routed SwiGLU expert MLP on host weights.
+pub fn (st &HostExpertStore) execute_expert(expert int, x []f32) ![]f32 {
+	if !st.loaded {
+		return error('HostExpertStore is not loaded')
+	}
+	if expert < 0 || expert >= st.experts.len {
+		return error('host expert id ${expert} out of range [0, ${st.experts.len})')
+	}
+	if x.len != st.hidden_dim {
+		return error('host expert input dim ${x.len} != hidden_dim ${st.hidden_dim}')
+	}
+	if st.inter_dim <= 0 {
+		return error('host expert store has non-positive inter_dim ${st.inter_dim}')
+	}
+	for i := 0; i < x.len; i++ {
+		if math.is_nan(x[i]) || math.is_inf(x[i], 0) {
+			return error('host expert input has non-finite value at dim ${i}')
+		}
+	}
+	we := st.experts[expert]
+	if we.gate.len != st.inter_dim || we.up.len != st.inter_dim || we.down.len != st.hidden_dim {
+		return error('host expert ${expert} weight matrix shapes mismatch expected gate/up rows=${st.inter_dim} down rows=${st.hidden_dim}')
+	}
+	g := host_matvec_f32(we.gate, x)!
+	u := host_matvec_f32(we.up, x)!
+	mut act := []f32{len: st.inter_dim}
+	for i := 0; i < st.inter_dim; i++ {
+		gv := f64(g[i])
+		cv := gv / (1.0 + math.exp(-gv))
+		act[i] = f32(cv * f64(u[i]))
+	}
+	y := host_matvec_f32(we.down, act)!
+	for i := 0; i < y.len; i++ {
+		if math.is_nan(y[i]) || math.is_inf(y[i], 0) {
+			return error('host expert ${expert} produced non-finite output at dim ${i}')
+		}
+	}
+	return y
+}
+
+pub fn (st &HostExpertStore) expert_weight_bytes() u64 {
+	if st.hidden_dim <= 0 || st.inter_dim <= 0 {
+		return u64(0)
+	}
+	return u64(st.hidden_dim) * u64(st.inter_dim) * u64(3) * u64(4)
+}
+
+fn f16_dev_to_f32_rows(dev_ptr voidptr, rows int, dim int, streams cuda.StreamPair, label string) ![][]f32 {
+	elems := rows * dim
+	mut h := []u16{len: elems}
+	rc := streams.dma_d2h_sync(h.data, dev_ptr, u64(elems) * 2)
+	if rc != 0 {
+		return error('${label}: D2H(f16) failed: rc=${rc}')
+	}
+	mut out := [][]f32{len: rows}
+	for r := 0; r < rows; r++ {
+		mut row := []f32{len: dim}
+		for d := 0; d < dim; d++ {
+			row[d] = f16_bits_to_f32(h[r * dim + d])
+		}
+		out[r] = row
+	}
+	return out
+}
+
+fn (m &Qwen4ExpModel) core_count_for_expert(decisions []MoEMissDecision, expert int) int {
+	for dec in decisions {
+		if dec.expert_id == expert && dec.target == .cpu_execute {
+			return dec.token_count
+		}
+	}
+	return 0
+}
+
+// moe_offload_partition reads live routed expert ids/weights, partitions misses
+// between GPU fetch and CPU execution (optimize_contended_moe_miss), drives the
+// GPU<->CPU mailbox (ha_post/ha_poll_next/ha_complete/ha_wait), executes CPU
+// experts from the real host expert store, and zeroes their GPU routing weights
+// so the device kernel does not double-count them. Returns the number of CPU
+// expert executions; CPU outputs are staged in m.offload_pending_out.
+fn (mut m Qwen4ExpModel) moe_offload_partition(lw LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, num_experts int, ids_per_row int) !int {
+	if !m.expert_offload_enabled {
+		return 0
+	}
+	if rows <= 0 || ids_per_row <= 0 || num_experts <= 0 {
+		return 0
+	}
+	if m.act.normed == unsafe { nil } || m.act.d_expert_ids == unsafe { nil } || m.act.d_expert_weights == unsafe { nil }
+		|| m.act.moe_out == unsafe { nil } {
+		return error('${layer_label}: expert offload requires live normed/expert ids/weights/moe_out buffers')
+	}
+	if !m.host_expert_store.loaded || m.host_expert_store.layer_idx != lw.idx
+		|| m.host_expert_store.hidden_dim != hidden_dim || m.host_expert_store.inter_dim != moe_inter_dim
+		|| m.host_expert_store.num_experts != num_experts {
+		m.host_expert_store = load_host_expert_store(m.manifest, lw.idx, hidden_dim, moe_inter_dim, num_experts)!
+	}
+	slot_elems := rows * ids_per_row
+	mut ids_host := []i32{len: slot_elems}
+	rc_i := m.streams.dma_d2h_sync(ids_host.data, voidptr(m.act.d_expert_ids), u64(slot_elems) * 4)
+	if rc_i != 0 {
+		return error('${layer_label}: expert offload D2H expert ids failed: rc=${rc_i}')
+	}
+	mut w_host := []f32{len: slot_elems}
+	rc_w := m.streams.dma_d2h_sync(w_host.data, voidptr(m.act.d_expert_weights), u64(slot_elems) * 4)
+	if rc_w != 0 {
+		return error('${layer_label}: expert offload D2H expert weights failed: rc=${rc_w}')
+	}
+	hidden_rows := f16_dev_to_f32_rows(m.act.normed, rows, hidden_dim, m.streams, '${layer_label} expert offload hidden')!
+	// Count token occurrences for non-resident experts.
+	mut miss_idx := map[int]int{}
+	mut miss_experts := []int{}
+	mut token_counts := []int{}
+	for r := 0; r < rows; r++ {
+		for k := 0; k < ids_per_row; k++ {
+			eid := int(ids_host[r * ids_per_row + k])
+			if eid < 0 || eid >= num_experts {
+				continue
+			}
+			if m.expert_cache.is_resident(lw.idx, eid) {
+				continue
+			}
+			if idx := miss_idx[eid] {
+				token_counts[idx]++
+			} else {
+				miss_idx[eid] = miss_experts.len
+				miss_experts << eid
+				token_counts << 1
+			}
+		}
+	}
+	if miss_experts.len == 0 {
+		m.offload_pending_active = false
+		m.offload_pending_out = [][]f32{}
+		return 0
+	}
+	params := ContendedLinkParams{
+		expert_bytes: m.host_expert_store.expert_weight_bytes()
+	}
+	decisions := optimize_contended_moe_miss(params, miss_experts, token_counts)
+	mut cpu_out := [][]f32{len: rows}
+	for r := 0; r < rows; r++ {
+		cpu_out[r] = []f32{len: hidden_dim}
+	}
+	mut cpu_execs := 0
+	mut gpu_targets := []int{}
+	for dec in decisions {
+		if dec.target == .cpu_execute {
+			// Size the CPU worker sharding from the live contended-link decision.
+			worker_cores := m.core_count_for_expert(decisions, dec.expert_id)
+			if worker_cores <= 0 {
+				return error('${layer_label}: expert offload CPU expert ${dec.expert_id} has no assigned worker cores')
+			}
+			mut occurrences := []int{}
+			for r := 0; r < rows; r++ {
+				for k := 0; k < ids_per_row; k++ {
+					idx := r * ids_per_row + k
+					if int(ids_host[idx]) == dec.expert_id && w_host[idx] != 0.0 {
+						occurrences << idx
+					}
+				}
+			}
+			if occurrences.len == 0 {
+				return error('${layer_label}: expert offload CPU expert ${dec.expert_id} has no live routed tokens')
+			}
+			shards := if worker_cores < occurrences.len { worker_cores } else { occurrences.len }
+			// Drive the real SPSC mailbox for the CPU expert work item.
+			seq := m.cpu_mailbox.ha_post(.moe_route, lw.idx, [dec.expert_id], shards)!
+			polled := m.cpu_mailbox.ha_poll_next() or {
+				return error('${layer_label}: expert offload mailbox empty after ha_post seq=${seq}')
+			}
+			if polled.seq != seq || polled.op != .moe_route || polled.layer != lw.idx
+				|| polled.token_count != shards {
+				return error('${layer_label}: expert offload mailbox slot mismatch seq=${polled.seq}/${seq} op=${polled.op} layer=${polled.layer} tokens=${polled.token_count}/${shards}')
+			}
+			mut status := 0
+			for shard := 0; shard < shards; shard++ {
+				for oi := shard; oi < occurrences.len; oi += shards {
+					idx := occurrences[oi]
+					r := idx / ids_per_row
+					y := m.host_expert_store.execute_expert(dec.expert_id, hidden_rows[r])!
+					w := f64(w_host[idx])
+					for d := 0; d < hidden_dim; d++ {
+						cpu_out[r][d] = f32(f64(cpu_out[r][d]) + w * f64(y[d]))
+					}
+					w_host[idx] = 0.0
+					cpu_execs++
+				}
+			}
+			m.cpu_mailbox.ha_complete(seq, status)!
+			waited := m.cpu_mailbox.ha_wait(seq, 1)!
+			status = waited
+			if status != 0 {
+				return error('${layer_label}: expert offload mailbox completion status=${status} for seq=${seq}')
+			}
+		} else {
+			gpu_targets << dec.expert_id
+		}
+	}
+	for eid in gpu_targets {
+		slot_e, resident_e, evicted_e := m.expert_cache.record_and_ensure_resident(lw.idx, eid)
+		if slot_e < 0 || !resident_e {
+			return error('${layer_label}: expert offload could not make GPU expert ${eid} resident (slot=${slot_e})')
+		}
+		if ev := evicted_e {
+			if ev == expert_cache_key(lw.idx, eid) && slot_e < 0 {
+				return error('${layer_label}: expert offload evicted target expert ${eid}')
+			}
+		}
+	}
+	if cpu_execs > 0 {
+		rc_wi := m.streams.dma_h2d_sync(voidptr(m.act.d_expert_weights), w_host.data, u64(slot_elems) * 4)
+		if rc_wi != 0 {
+			return error('${layer_label}: expert offload H2D remapped weights failed: rc=${rc_wi}')
+		}
+	}
+	m.offload_pending_active = cpu_execs > 0
+	m.offload_pending_out = cpu_out
+	return cpu_execs
+}
+
+// moe_offload_finish adds the staged CPU expert outputs into the live moe_out
+// buffer after the device expert kernel has completed.
+fn (mut m Qwen4ExpModel) moe_offload_finish(layer_label string, rows int, hidden_dim int) ! {
+	if !m.offload_pending_active || m.offload_pending_out.len == 0 || m.act.moe_out == unsafe { nil } {
+		m.offload_pending_active = false
+		m.offload_pending_out = [][]f32{}
+		return
+	}
+	if m.offload_pending_out.len != rows {
+		return error('${layer_label}: expert offload pending rows ${m.offload_pending_out.len} != ${rows}')
+	}
+	elems := rows * hidden_dim
+	mut out_h := []u16{len: elems}
+	rc_d := m.streams.dma_d2h_sync(out_h.data, m.act.moe_out, u64(elems) * 2)
+	if rc_d != 0 {
+		return error('${layer_label}: expert offload D2H moe_out failed: rc=${rc_d}')
+	}
+	for r := 0; r < rows; r++ {
+		for d := 0; d < hidden_dim; d++ {
+			cur := f16_bits_to_f32(out_h[r * hidden_dim + d])
+			v := f32(f64(cur) + f64(m.offload_pending_out[r][d]))
+			if math.is_nan(v) || math.is_inf(v, 0) {
+				return error('${layer_label}: expert offload produced non-finite moe_out at row=${r} dim=${d}')
+			}
+			out_h[r * hidden_dim + d] = f32_to_f16_bits(v)
+		}
+	}
+	rc_u := m.streams.dma_h2d_sync(m.act.moe_out, out_h.data, u64(elems) * 2)
+	if rc_u != 0 {
+		return error('${layer_label}: expert offload H2D moe_out failed: rc=${rc_u}')
+	}
+	m.offload_pending_active = false
+	m.offload_pending_out = [][]f32{}
+}
+
+struct StagedExpertTable {
+	dev_ptr   voidptr
+	orig      []u8
+	reordered []u8
+	label     string
+}
+
+fn (m &Qwen4ExpModel) stage_expert_ptr_table(mut staged []StagedExpertTable, dev_tbl &voidptr, re ReorderedNvfp4Experts, num_experts int, table_len int, label string) ! {
+	if dev_tbl == unsafe { nil } {
+		return
+	}
+	table_bytes := u64(table_len) * 8
+	mut orig := []u8{len: int(table_bytes)}
+	rc_d := m.streams.dma_d2h_sync(orig.data, voidptr(dev_tbl), table_bytes)
+	if rc_d != 0 {
+		return error('${label}: D2H pointer table failed: rc=${rc_d}')
+	}
+	mut payload := []u8{len: num_experts * 8}
+	for i := 0; i < num_experts * 8; i++ {
+		payload[i] = orig[i]
+	}
+	reordered_payload := re.reorder_expert_payload(payload, 8)!
+	mut reordered := orig.clone()
+	for i := 0; i < num_experts * 8; i++ {
+		reordered[i] = reordered_payload[i]
+	}
+	staged << StagedExpertTable{
+		dev_ptr:   voidptr(dev_tbl)
+		orig:      orig
+		reordered: reordered
+		label:     label
+	}
+}
+
+fn (m &Qwen4ExpModel) stage_expert_bpw_table(mut staged []StagedExpertTable, dev_tbl &u8, re ReorderedNvfp4Experts, num_experts int, table_len int, label string) ! {
+	if dev_tbl == unsafe { nil } {
+		return
+	}
+	mut orig := []u8{len: table_len}
+	rc_d := m.streams.dma_d2h_sync(orig.data, voidptr(dev_tbl), u64(table_len))
+	if rc_d != 0 {
+		return error('${label}: D2H bpw table failed: rc=${rc_d}')
+	}
+	mut payload := []u8{len: num_experts}
+	for i := 0; i < num_experts; i++ {
+		payload[i] = orig[i]
+	}
+	reordered_payload := re.reorder_expert_payload(payload, 1)!
+	mut reordered := orig.clone()
+	for i := 0; i < num_experts; i++ {
+		reordered[i] = reordered_payload[i]
+	}
+	staged << StagedExpertTable{
+		dev_ptr:   voidptr(dev_tbl)
+		orig:      orig
+		reordered: reordered
+		label:     label
+	}
+}
+
+fn (m &Qwen4ExpModel) rollback_expert_tables(staged []StagedExpertTable, committed int) {
+	for i := 0; i < committed && i < staged.len; i++ {
+		t := staged[i]
+		rc := m.streams.dma_h2d_sync(t.dev_ptr, t.orig.data, u64(t.orig.len))
+		if rc != 0 {
+			eprintln('[moe_reorder] WARN: rollback H2D failed for ${t.label}: rc=${rc}')
+		}
+	}
+}
+
+// moe_reorder_observe_and_apply records live routed expert frequencies and, once
+// the configured minimum steps is reached, physically reorders the layer's NVFP4
+// expert pointer tables and remaps live top-k ids (build_reordered_nvfp4_experts
+// + reorder_expert_payload + remap_topk_ids).
+fn (mut m Qwen4ExpModel) moe_reorder_observe_and_apply(lw LayerRuntimeWeights, layer_label string, rows int, num_experts int, ids_per_row int) !bool {
+	if !m.moe_reorder_enabled || rows <= 0 || ids_per_row <= 0 || num_experts <= 0 {
+		return false
+	}
+	if m.act.d_expert_ids == unsafe { nil } {
+		return error('${layer_label}: expert reorder requires live d_expert_ids')
+	}
+	slot_elems := rows * ids_per_row
+	mut ids_host := []i32{len: slot_elems}
+	rc_i := m.streams.dma_d2h_sync(ids_host.data, voidptr(m.act.d_expert_ids), u64(slot_elems) * 4)
+	if rc_i != 0 {
+		return error('${layer_label}: expert reorder D2H ids failed: rc=${rc_i}')
+	}
+	mut counts := m.moe_reorder_counts[lw.idx] or { []u64{len: num_experts} }
+	if counts.len != num_experts {
+		counts = []u64{len: num_experts}
+	}
+	mut any_in_range := false
+	for id_v in ids_host {
+		eid := int(id_v)
+		if eid >= 0 && eid < num_experts {
+			counts[eid]++
+			any_in_range = true
+		}
+	}
+	m.moe_reorder_counts[lw.idx] = counts
+	m.moe_reorder_steps[lw.idx] = (m.moe_reorder_steps[lw.idx] or { u64(0) }) + 1
+	if m.moe_reorder_applied[lw.idx] {
+		// Already reordered: remap the live top-k ids to physical indices.
+		re := m.reordered_experts[lw.idx]
+		mut logical_ids := []int{}
+		mut positions := []int{}
+		for i in 0 .. slot_elems {
+			eid := int(ids_host[i])
+			if eid >= 0 && eid < num_experts {
+				logical_ids << eid
+				positions << i
+			}
+		}
+		physical := re.remap_topk_ids(logical_ids)!
+		for pi, pos in positions {
+			ids_host[pos] = i32(physical[pi])
+		}
+		rc := m.streams.dma_h2d_sync(voidptr(m.act.d_expert_ids), ids_host.data, u64(slot_elems) * 4)
+		if rc != 0 {
+			return error('${layer_label}: expert reorder H2D remapped ids failed: rc=${rc}')
+		}
+		return true
+	}
+	if !any_in_range || m.moe_reorder_steps[lw.idx] < u64(m.moe_reorder_min_steps) {
+		return false
+	}
+	// Non-trellis layers have no pointer/bpw tables to physically reorder; do not
+	// mark them reordered or remap d_expert_ids against un-permuted weights.
+	has_any_table := lw.d_gate_trellis != unsafe { nil } || lw.d_gate_suh != unsafe { nil }
+		|| lw.d_gate_svh != unsafe { nil } || lw.d_up_trellis != unsafe { nil }
+		|| lw.d_up_suh != unsafe { nil } || lw.d_up_svh != unsafe { nil }
+		|| lw.d_down_trellis != unsafe { nil } || lw.d_down_suh != unsafe { nil }
+		|| lw.d_down_svh != unsafe { nil } || lw.d_gate_bpw != unsafe { nil }
+		|| lw.d_up_bpw != unsafe { nil } || lw.d_down_bpw != unsafe { nil }
+	if !has_any_table {
+		return false
+	}
+	re := build_reordered_nvfp4_experts(counts, m.moe_reorder_hot_prefix)!
+	table_len := if lw.shared_expert_folded { num_experts + 1 } else { num_experts }
+	// Stage all original and reordered tables on host before mutating device VRAM.
+	mut staged := []StagedExpertTable{cap: 12}
+	m.stage_expert_ptr_table(mut staged, lw.d_gate_trellis, re, num_experts, table_len, '${layer_label} gate_trellis')!
+	m.stage_expert_ptr_table(mut staged, lw.d_gate_suh, re, num_experts, table_len, '${layer_label} gate_suh')!
+	m.stage_expert_ptr_table(mut staged, lw.d_gate_svh, re, num_experts, table_len, '${layer_label} gate_svh')!
+	m.stage_expert_ptr_table(mut staged, lw.d_up_trellis, re, num_experts, table_len, '${layer_label} up_trellis')!
+	m.stage_expert_ptr_table(mut staged, lw.d_up_suh, re, num_experts, table_len, '${layer_label} up_suh')!
+	m.stage_expert_ptr_table(mut staged, lw.d_up_svh, re, num_experts, table_len, '${layer_label} up_svh')!
+	m.stage_expert_ptr_table(mut staged, lw.d_down_trellis, re, num_experts, table_len, '${layer_label} down_trellis')!
+	m.stage_expert_ptr_table(mut staged, lw.d_down_suh, re, num_experts, table_len, '${layer_label} down_suh')!
+	m.stage_expert_ptr_table(mut staged, lw.d_down_svh, re, num_experts, table_len, '${layer_label} down_svh')!
+	m.stage_expert_bpw_table(mut staged, lw.d_gate_bpw, re, num_experts, table_len, '${layer_label} gate_bpw')!
+	m.stage_expert_bpw_table(mut staged, lw.d_up_bpw, re, num_experts, table_len, '${layer_label} up_bpw')!
+	m.stage_expert_bpw_table(mut staged, lw.d_down_bpw, re, num_experts, table_len, '${layer_label} down_bpw')!
+	mut logical0 := []int{}
+	mut pos0 := []int{}
+	for i := 0; i < slot_elems; i++ {
+		eid := int(ids_host[i])
+		if eid >= 0 && eid < num_experts {
+			logical0 << eid
+			pos0 << i
+		}
+	}
+	physical0 := re.remap_topk_ids(logical0)!
+	for pi, pos in pos0 {
+		ids_host[pos] = i32(physical0[pi])
+	}
+	// Invalidate captured CUDA graphs and drain compute stream before mutating device tables.
+	m.graph_runner.invalidate_captured()
+	m.mtp_head.step_graph_captured = false
+	if cuda.is_cuda_enabled() {
+		rc_sync := cuda.stream_synchronize(m.streams.compute)
+		if rc_sync != 0 {
+			return error('${layer_label}: expert reorder stream_synchronize failed: rc=${rc_sync}')
+		}
+	}
+	mut committed := 0
+	for t in staged {
+		rc_u := m.streams.dma_h2d_sync(t.dev_ptr, t.reordered.data, u64(t.reordered.len))
+		if rc_u != 0 {
+			m.rollback_expert_tables(staged, committed)
+			return error('${t.label}: H2D table commit failed: rc=${rc_u}')
+		}
+		committed++
+	}
+	rc_ids := m.streams.dma_h2d_sync(voidptr(m.act.d_expert_ids), ids_host.data, u64(slot_elems) * 4)
+	if rc_ids != 0 {
+		m.rollback_expert_tables(staged, committed)
+		return error('${layer_label}: expert reorder H2D initial remap failed: rc=${rc_ids}')
+	}
+	for m.reordered_experts.len <= lw.idx {
+		m.reordered_experts << ReorderedNvfp4Experts{}
+	}
+	m.reordered_experts[lw.idx] = re
+	m.moe_reorder_applied[lw.idx] = true
+	return true
 }

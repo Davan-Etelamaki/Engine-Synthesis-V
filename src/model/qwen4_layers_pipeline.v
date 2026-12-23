@@ -1,7 +1,93 @@
 module model
 
 import cuda
+import kv as kvmod
 import math
+
+// kv_resident_pages_for_layer returns the subset of requested physical KV page
+// ids that are genuinely resident in the target layer's device KV planes.
+// Residency is derived from the live KV plane pointers and per-layer stride page
+// capacities, never from the request list itself, so an out-of-range or
+// unbacked page is reported as non-resident (and fails closed at the prefetch
+// decision instead of being rubber-stamped resident).
+fn (m &Qwen4ExpModel) kv_resident_pages_for_layer(kv_idx int, req_pages []int) []int {
+	mut out := []int{}
+	if m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.k_scales_e4m3 == unsafe { nil }
+		|| m.kv_bufs.k_mean_fp16 == unsafe { nil } || m.kv_bufs.v_nvfp4 == unsafe { nil }
+		|| m.kv_bufs.v_scales_e4m3 == unsafe { nil } {
+		return out
+	}
+	n_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes := m.kv_page_byte_layout()
+	if n_layers <= 0 || total_bytes == 0 || kv_idx < 0 || kv_idx >= n_layers {
+		return out
+	}
+	if k_b == 0 || ks_b == 0 || km_b == 0 || v_b == 0 || vs_b == 0 {
+		return out
+	}
+	mut cap_pages := int(m.kv_bufs.layer_k_stride / k_b)
+	c_ks := int(m.kv_bufs.layer_ks_stride / ks_b)
+	if c_ks < cap_pages {
+		cap_pages = c_ks
+	}
+	c_km := int(m.kv_bufs.layer_km_stride / km_b)
+	if c_km < cap_pages {
+		cap_pages = c_km
+	}
+	c_v := int(m.kv_bufs.layer_v_stride / v_b)
+	if c_v < cap_pages {
+		cap_pages = c_v
+	}
+	c_vs := int(m.kv_bufs.layer_vs_stride / vs_b)
+	if c_vs < cap_pages {
+		cap_pages = c_vs
+	}
+	if cap_pages <= 0 {
+		return out
+	}
+	mut seen := map[int]bool{}
+	for p in req_pages {
+		if p >= 0 && p < cap_pages && p !in seen {
+			seen[p] = true
+			out << p
+		}
+	}
+	return out
+}
+
+// check_inter_layer_prefetch runs the inter-layer KV prefetch decision between
+// layer i's o_proj and its MLP. next_blocks comes from the live block table for
+// the next full-attention layer; resident_next_blocks is derived from that target
+// layer's actual device KV plane residency (never copied from the request list).
+// A non-resident request fails closed because no host-paged KV tier is attached
+// to Qwen4ExpModel; when every page is resident the controller skips via its
+// hysteresis band and no transfer is claimed.
+fn (mut m Qwen4ExpModel) check_inter_layer_prefetch(layer_pos int, next_qsa_kv_idx int, block_table []i32) ! {
+	if layer_pos < 0 || layer_pos + 1 >= m.layers.len {
+		return
+	}
+	if m.layers[layer_pos + 1].kind != .qsa_full_attention || block_table.len == 0 {
+		return
+	}
+	lookahead_depth := m.prefetch_ctrl.recommended_prefetch_depth()
+	mut next_blocks := []int{cap: lookahead_depth}
+	mut seen := map[int]bool{}
+	for bi := 0; bi < block_table.len && next_blocks.len < lookahead_depth; bi++ {
+		pid := int(block_table[bi])
+		if pid < 0 || pid in seen {
+			continue
+		}
+		seen[pid] = true
+		next_blocks << pid
+	}
+	if next_blocks.len == 0 {
+		return
+	}
+	resident_next_blocks := m.kv_resident_pages_for_layer(next_qsa_kv_idx, next_blocks)
+	plan := m.prefetch_ctrl.begin_oproj_prefetch(layer_pos, m.layers.len, next_blocks, resident_next_blocks)
+	if plan.should_prefetch {
+		return error('layer ${m.layers[layer_pos].idx} inter-layer prefetch requested ${plan.blocks_to_fetch.len} non-resident KV blocks (target layer ${plan.target_layer}) with no host-paged KV tier attached')
+	}
+}
 
 fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, inter_dim int, num_experts int, top_k int, ple_dim int, ple_emb []f32, deltalog_verify_active bool, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
 	mut gdn_n := 0
@@ -70,6 +156,10 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 
 	slot0 := if batch.slot_ids.len > 0 { int(batch.slot_ids[0]) } else { 0 }
 	start_pos0 := if batch.positions.len > 0 { int(batch.positions[0]) } else { 0 }
+	if !m.prefetch_ready {
+		m.prefetch_ctrl = kvmod.new_inter_layer_prefetch_controller(kvmod.InterLayerPrefetchConfig{})
+		m.prefetch_ready = true
+	}
 	mut cur_rows := rows
 	uniprefill_eligible := !batch.dry_run && cuda.is_cuda_enabled() && batch.is_prefill && bsz == 1
 		&& m.cfg.uniprefill_keep_ratio < f32(0.999) && rows >= 1024 && start_pos0 == 0
@@ -83,6 +173,15 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			m.streams.join_aux()
 			m.async_attn.aux_in_flight = false
 		}
+	}
+	if !batch.dry_run && m.mhc_sinkhorn_iters > 0 {
+		mhc_stats := m.apply_mhc_stream_projection(cur_rows, hidden_dim, hc_mult)!
+		if cur_rows > 0 && hidden_dim > 0 && !mhc_stats.applied {
+			return error('layer pipeline: mHC Sinkhorn projection did not apply (iterations=${mhc_stats.iterations})')
+		}
+	}
+	if !batch.dry_run && m.depth_attn_enabled {
+		m.depth_attn_reset(cur_rows, hidden_dim, hc_mult)
 	}
 	allow_hc_int4_r1 := true
 	for i, l in m.layers {
@@ -552,7 +651,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				} else {
 					unsafe { &u16(nil) }
 				}
-				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, qsa_n, slot0, bsz, cur_rows, cur_extra, kv_len, start_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, use_indexed_kv, uniprefill_probe, tree_mask_ptr, desc_ptr, m.act.normed)!
+				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, qsa_n, slot0, bsz, cur_rows, cur_extra, kv_len, start_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, use_indexed_kv, uniprefill_probe, tree_mask_ptr, desc_ptr, m.act.normed, batch.slot_ids, batch.positions)!
 			}
 			qsa_layer_idx++
 		}
@@ -564,6 +663,12 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				m.tap_stage('L${l.idx}:attn_out', m.act.normed, cur_rows, hidden_dim, false)!
 			}
 		}
+		// Inter-layer KV prefetch decision point: called between this layer's o_proj and
+		// its MLP. qsa_layer_idx is the target (next) QSA layer's device KV plane index.
+		if !batch.dry_run {
+			m.check_inter_layer_prefetch(i, qsa_layer_idx, batch.block_table)!
+		}
+		t_mlp0 := m.prof_mark()
 		if l.has_hc_mix && !is_dense_arch {
 			gr_n++
 			can_fuse_mlp_norm := m.cfg.hc_int8 && cur_rows <= 16 && lw.mlp_hc_norm_w != unsafe { nil }
@@ -835,6 +940,20 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				}
 			}
 		}
+		// Complete the inter-layer prefetch observation for this MLP window.
+		// mlp_compute_ms is the real synchronized compute window measured above and
+		// dma_transfer_ms is 0 because Qwen4ExpModel has no host-paged KV tier, so the
+		// decision point launched no async KV transfer. Sampling is gated on stage
+		// profiling so the default hot path pays no extra stream synchronization.
+		if !batch.dry_run && m.prof.active {
+			mlp_us := m.prof_mark() - t_mlp0
+			if mlp_us > 0 {
+				overlap := m.prefetch_ctrl.complete_mlp_overlap_sample(f64(mlp_us) / 1000.0, 0.0)
+				if !(overlap >= 0.0) {
+					return error('layer ${l.idx} inter-layer prefetch overlap sample invalid: ${overlap}')
+				}
+			}
+		}
 		if uniprefill_compact_here && m.kv_bufs.d_uniprefill_scores != unsafe { nil } && m.hc_slots.streams_f32 != unsafe { nil } {
 			mut kept_rows_i32 := i32(cur_rows)
 			rc_up := cuda.uniprefill_select_and_compact_f32(m.kv_bufs.d_uniprefill_scores, m.hc_slots.streams_f32, m.kv_bufs.d_positions,
@@ -875,6 +994,25 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				m.tap_stage('L${l.idx}:boundary_hidden', m.act.residual, cur_rows, hidden_dim, false)!
 			} else {
 				m.tap_stage('L${l.idx}:boundary_hidden', m.act.hidden, cur_rows, hidden_dim, false)!
+			}
+		}
+		if !batch.dry_run && m.depth_attn_enabled {
+			dst := m.depth_attn_observe(l.idx)!
+			if m.depth_attn_rows > 0 && m.depth_attn_dim > 0 && !dst.applied {
+				return error('layer ${l.idx}: Block AttnRes depth attention did not apply')
+			}
+		}
+		if !batch.dry_run && m.steering.capture.enabled && m.steering.capture.layer_idx == l.idx {
+			mut cap_ptr := m.act.hidden
+			if l.has_hc_mix && !is_dense_arch && lw.attn_hc_norm_w != unsafe { nil } && m.hc_slots.streams_f32 != unsafe { nil } && m.act.residual != unsafe { nil } {
+				rc_cap := cuda.hc_collapse_f16(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, eps, m.act.residual, i32(cur_rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_cap != 0 {
+					return error('layer ${l.idx} activation capture collapse failed: rc=${rc_cap}')
+				}
+				cap_ptr = m.act.residual
+			}
+			if cap_ptr != unsafe { nil } {
+				m.steering.observe_hidden(l.idx, cap_ptr, true, cur_rows, hidden_dim, m.streams)!
 			}
 		}
 	}

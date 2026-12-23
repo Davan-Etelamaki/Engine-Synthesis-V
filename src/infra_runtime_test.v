@@ -286,6 +286,37 @@ fn test_gpu_loader_plan_model_arenas_with_opts() {
 	assert oom_failed
 }
 
+
+fn test_gpu_loader_plan_model_arenas_with_knobs_gdn_state_int8() {
+	manifest := make_synthetic_manifest(u64(4) * 1024 * 1024 * 1024)
+	// gdn_state_int8 is an explicit planner knob (cfg.gdn_state_int8 single source),
+	// independent of any environment fallback: turning it on must reserve the extra
+	// INT8 GDN state planes and increase the arena footprint.
+	plan_off := loader.plan_model_arenas_with_knobs(manifest, 2, 4096, 16384, 96.0,
+		65536, 8.0, true, true, false) or { panic('plan_off failed: ${err}') }
+	plan_on := loader.plan_model_arenas_with_knobs(manifest, 2, 4096, 16384, 96.0,
+		65536, 8.0, true, true, true) or { panic('plan_on failed: ${err}') }
+	assert plan_off.cursor <= plan_off.total_budget
+	assert plan_on.cursor <= plan_on.total_budget
+	assert find_arena_region(plan_off, 'gdn_base_and_stage') != none
+	assert find_arena_region(plan_on, 'gdn_base_and_stage') != none
+	// INT8 planes enlarge per-slot state, so the same VRAM budget expands to fewer
+	// auto slots while the planner still reserves the explicit INT8 state.
+	assert plan_on.resolved_max_batch < plan_off.resolved_max_batch
+	assert plan_on.cursor != plan_off.cursor
+
+	// Legacy wrapper still honors the env knob for compatibility, but explicit
+	// false must stay false when env is unset.
+	env_was := os.getenv('EXL3_GDN_STATE_INT8')
+	os.setenv('EXL3_GDN_STATE_INT8', '', true)
+	defer {
+		os.setenv('EXL3_GDN_STATE_INT8', env_was, true)
+	}
+	plan_legacy := loader.plan_model_arenas_with_opts(manifest, 2, 4096, 16384, 96.0,
+		65536, 8.0, true, true) or { panic('plan_legacy failed: ${err}') }
+	assert plan_legacy.cursor == plan_off.cursor
+}
+
 fn test_planner_capacity_and_bucket_invariants() {
 	default_cfg := config.RuntimeConfig{}
 

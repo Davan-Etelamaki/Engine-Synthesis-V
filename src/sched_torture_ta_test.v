@@ -1,5 +1,6 @@
 module main
 
+
 // ---------------------------------------------------------------------------
 // sched_torture_ta_test.v — R-3 torture gate T-A′ (contract §8 concurrency
 // arm, QA protocol v2 tiers 8→16→32→64). Lane: Junior Engineer D,
@@ -41,6 +42,17 @@ import config
 import kv
 import draft
 import time
+
+fn helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+	if inp.is_prefill {
+		return scheduler.ForwardVerifyOutput{}
+	}
+	return scheduler.ForwardVerifyOutput{
+		accepted_count: 0
+		next_token:     u32(7)
+		finished:       false
+	}
+}
 
 const ta_tiers = [8, 16, 32, 64]
 const ta_max_batch = 6
@@ -176,6 +188,7 @@ fn reference_stream() []u32 {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	req := scheduler.SubmitReq{
 		prompt_tokens:  ta_prompt.clone()
@@ -248,6 +261,7 @@ fn run_tier(tier int, ref []u32, reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -287,6 +301,7 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -342,6 +357,7 @@ fn run_shutdown_under_load(reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -610,6 +626,7 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut st := draft.new_mmap_store('', 1024)
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 
 	// Sabotaged milestone hook: succeeds on 1st checkpoint, FAILS on 2nd checkpoint (split failure).
@@ -665,6 +682,7 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut pt2 := kv.new_page_table(128, 64, false, false)
 	mut st2 := draft.new_mmap_store('', 1024)
 	mut sched2 := scheduler.new_scheduler(cs2, unsafe { &st2 }, &pt2)
+	sched2.set_forward_fn(helper_sched_default_forward)
 	sched2.set_dry_run_accept_cap(0)
 	mut lp := scheduler.new_owner_loop(&sched2, .serial)
 	lp.start()
@@ -721,6 +739,7 @@ fn test_d8_04_owner_loop_priority_and_inline_control_under_load() {
 	mut pt := kv.new_page_table(128, 64, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	mut lp := scheduler.new_owner_loop(&sched, .serial)
 	lp.start()

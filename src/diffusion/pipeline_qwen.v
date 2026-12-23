@@ -594,6 +594,9 @@ pub fn (mut p QwenImagePipeline) generate(req ImageGenRequest) ![]EncodedImage {
 	}
 	p.dit.invalidate_prefix_cache()
 	p.last_stats = last_stats
+	if p.last_stats.steps_executed <= 0 {
+		return error('qwen pipeline generate completed with zero executed steps')
+	}
 	return images
 }
 
@@ -722,5 +725,8 @@ pub fn (mut p QwenImagePipeline) edit(req ImageEditRequest) ![]EncodedImage {
 	}
 	p.dit.invalidate_prefix_cache()
 	p.last_stats = last_stats
+	if p.last_stats.steps_executed <= 0 {
+		return error('qwen pipeline edit completed with zero executed steps')
+	}
 	return images
 }

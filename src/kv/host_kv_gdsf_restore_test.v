@@ -175,3 +175,33 @@ fn test_host_kv_page_phash_and_drain_pending_ram_demotions() {
 	assert 902 in pt.ram_pages
 	assert pt.ram_bytes_used == u64(b2.len)
 }
+
+fn test_restore_prefix_from_host_consumes_host_pool_entry() {
+	mut pt := new_page_table(4, 4, false, false)
+	pt.configure_host_kv(16, 4)
+	defer {
+		pt.close_pools()
+	}
+	ph1 := u64(0x1234abcd)
+	b1 := []u8{len: 16, init: u8(0x7e)}
+	pt.host_kv_pool.put_page(ph1, 0, b1) or { panic(err) }
+	assert pt.host_kv_pool.has_page(ph1, 0)
+	assert pt.host_kv_pool.used_host_bytes == u64(b1.len)
+
+	pid1 := pt.restore_prefix_from_host(ph1, false) or { panic(err) }
+	assert pt.pages[pid1].data == b1
+	assert !pt.host_kv_pool.has_page(ph1, 0)
+	assert pt.host_kv_pool.used_host_bytes == 0
+
+	// Host-only restore_page path must also consume the host entry.
+	ph2 := u64(0x5678dcba)
+	b2 := []u8{len: 16, init: u8(0x3c)}
+	pt.host_kv_pool.put_page(ph2, 0, b2) or { panic(err) }
+	assert ph2 !in pt.ram_pages
+	assert pt.host_kv_pool.has_page(ph2, 0)
+
+	pid2 := pt.restore_page(ph2, false) or { panic(err) }
+	assert pt.pages[pid2].data == b2
+	assert !pt.host_kv_pool.has_page(ph2, 0)
+	assert pt.host_kv_pool.used_host_bytes == 0
+}

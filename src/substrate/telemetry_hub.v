@@ -3,6 +3,7 @@ module substrate
 import math
 import os
 import strings
+import sync
 
 // D10-05: Multi-node telemetry/replay/alert hub, OTLP JSON exporter, Grafana bundle,
 // RAPL+NVML /power efficiency, live /experts MoE heatmap, ptrace-free stack_sampler,
@@ -195,6 +196,8 @@ pub fn compute_power_efficiency(s PowerSample, tokens_per_sec f64) PowerEfficien
 }
 
 pub struct ExpertHeatmap {
+mut:
+	mu sync.Mutex
 pub mut:
 	num_layers  int
 	num_experts int
@@ -212,6 +215,10 @@ pub fn new_expert_heatmap(num_layers int, num_experts int) ExpertHeatmap {
 }
 
 pub fn (mut h ExpertHeatmap) record_route(layer int, expert int, count u64) bool {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
 	if layer < 0 || layer >= h.num_layers || expert < 0 || expert >= h.num_experts {
 		return false
 	}
@@ -220,6 +227,11 @@ pub fn (mut h ExpertHeatmap) record_route(layer int, expert int, count u64) bool
 }
 
 pub fn (h &ExpertHeatmap) layer_imbalance_ratio(layer int) f64 {
+	mut m := unsafe { h }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
 	if layer < 0 || layer >= h.num_layers || h.num_experts <= 0 {
 		return 0.0
 	}
@@ -241,6 +253,11 @@ pub fn (h &ExpertHeatmap) layer_imbalance_ratio(layer int) f64 {
 }
 
 pub fn (h &ExpertHeatmap) layer_entropy_norm(layer int) f64 {
+	mut m := unsafe { h }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
 	if layer < 0 || layer >= h.num_layers || h.num_experts <= 1 {
 		return 0.0
 	}

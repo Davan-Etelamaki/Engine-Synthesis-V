@@ -120,25 +120,25 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 	for {
 		elapsed := time.since(sess.started_at)
 		if elapsed >= ws_max_conn_duration {
-			_ = sess.send_error(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit reached.', '')
-			_ = sess.write_close(mut conn, 1000)
+			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit reached.', '')
+			sess.write_close_checked(mut conn, 1000)
 			break
 		}
 		rem := ws_max_conn_duration - elapsed
 		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
 		frame := ws_read_frame(mut reader) or {
 			if err.msg().starts_with('protocol_error:') {
-				_ = sess.write_close(mut conn, 1002)
+				sess.write_close_checked(mut conn, 1002)
 			}
 			break
 		}
 		match frame.opcode {
 			0x08 {
-				_ = sess.write_close(mut conn, 1000)
+				sess.write_close_checked(mut conn, 1000)
 				break
 			}
 			0x09 {
-				_ = sess.write_pong(mut conn, frame.payload)
+				sess.write_pong_checked(mut conn, frame.payload)
 				continue
 			}
 			0x0a {
@@ -146,7 +146,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			}
 			0x01, 0x02 {
 				if in_frag {
-					_ = sess.write_close(mut conn, 1002)
+					sess.write_close_checked(mut conn, 1002)
 					break
 				}
 				if frame.fin {
@@ -160,12 +160,12 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			}
 			0x00 {
 				if !in_frag {
-					_ = sess.write_close(mut conn, 1002)
+					sess.write_close_checked(mut conn, 1002)
 					break
 				}
 				if frag_buf.len + frame.payload.len > ws_max_frame_bytes {
-					_ = sess.send_error(mut conn, 400, 'invalid_input', 'Fragmented message exceeds 16 MiB limit.', '')
-					_ = sess.write_close(mut conn, 1009)
+					sess.send_error_checked(mut conn, 400, 'invalid_input', 'Fragmented message exceeds 16 MiB limit.', '')
+					sess.write_close_checked(mut conn, 1009)
 					break
 				}
 				frag_buf << frame.payload
@@ -175,7 +175,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 				in_frag = false
 			}
 			else {
-				_ = sess.write_close(mut conn, 1002)
+				sess.write_close_checked(mut conn, 1002)
 				break
 			}
 		}
@@ -189,7 +189,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 		}
 
 		req_map := decode_json_object(msg_text) or {
-			_ = sess.send_error(mut conn, 400, 'invalid_json', 'Invalid JSON message.', '')
+			sess.send_error_checked(mut conn, 400, 'invalid_json', 'Invalid JSON message.', '')
 			continue
 		}
 
@@ -224,7 +224,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prefill_target, params, loop_dec,
 					false, '', '', RequestForwardExtras{})
 				if fin == 'overloaded' {
-					_ = sess.send_error(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
+					sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
 					continue
 				}
 				prefilled = true
@@ -252,7 +252,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 				commit_prompt = last_prompt
 			}
 			if commit_prompt.len == 0 {
-				_ = sess.send_error(mut conn, 400, 'missing_prompt', 'prompt is required for commit.', '')
+				sess.send_error_checked(mut conn, 400, 'missing_prompt', 'prompt is required for commit.', '')
 				continue
 			}
 			if session_state != 'ready' {
@@ -269,7 +269,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			loop_dec := router.resolve(enable_think, 0, ?bool(none))
 			tools_json, response_format_json := extract_template_json(req_map)
 			fwd_extras := parse_request_budget_extras(req_map, parse_logit_bias(req_map), false, 0) or {
-				_ = sess.send_error(mut conn, 400, 'invalid_request_error', err.msg(), '')
+				sess.send_error_checked(mut conn, 400, 'invalid_request_error', err.msg(), '')
 				continue
 			}
 
@@ -286,7 +286,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			p_toks, c_toks, _, _, fin, _ := h.stream_scheduled_request_opts(commit_prompt, params,
 				loop_dec, false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
 			if fin == 'overloaded' {
-				_ = sess.send_error(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
+				sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
 				continue
 			}
 			done_msg := '{"type":"commit.done","session_state":"ready","prompt_tokens":${p_toks},"completion_tokens":${c_toks},"finish_reason":${jstr(fin)}}'
@@ -296,6 +296,6 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			continue
 		}
 
-		_ = sess.send_error(mut conn, 400, 'invalid_event_type', 'Unsupported prefill WebSocket event type: `${ev_type}`.', '')
+		sess.send_error_checked(mut conn, 400, 'invalid_event_type', 'Unsupported prefill WebSocket event type: `${ev_type}`.', '')
 	}
 }

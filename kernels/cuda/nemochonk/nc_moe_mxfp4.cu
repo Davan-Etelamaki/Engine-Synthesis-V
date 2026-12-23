@@ -14,9 +14,12 @@ namespace {
 constexpr int32_t kSortedActMinRows = 128;
 
 bool moe_fp4tc_opt_in() {
+    // Native sm_120a block-scale FP4 TC path: enabled by default, with the launch
+    // helpers falling back to the WMMA tile path on devices without FP4 TC support.
+    // ES_NC_MOE_FP4TC=0 opts out.
     static const bool enabled = []() {
         const char* v = std::getenv("ES_NC_MOE_FP4TC");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return enabled;
 }

@@ -157,6 +157,31 @@ fn ofd_unlock_byte(fd int, byte_offset i64) ! {
 	return error('OFD byte unlock failed at offset ${byte_offset} (errno=${C.errno})')
 }
 
+// resolve_gpu_pci_bus_id_from_link resolves a DRM device link to the physical
+// PCI bus id (BDF leaf) of its backing PCI device, failing closed on missing
+// links, non-BDF leaves, and non-PCI device paths.
+fn resolve_gpu_pci_bus_id_from_link(link string) !string {
+	if link.trim_space().len == 0 || !os.exists(link) {
+		return error('no DRM card0 device in sysfs: ${link}')
+	}
+	resolved := os.real_path(link)
+	parts := resolved.trim_right('/').split('/')
+	if parts.len == 0 || parts[parts.len - 1].len < 7 {
+		return error('invalid PCI device path: ${resolved}')
+	}
+	bus_id := parts[parts.len - 1]
+	if !bus_id.contains(':') {
+		return error('non-PCI DRM device path: ${bus_id}')
+	}
+	return bus_id
+}
+
+// discover_gpu_pci_bus_id resolves the physical PCI bus id of the primary
+// DRM card from the Linux sysfs device link.
+pub fn discover_gpu_pci_bus_id() !string {
+	return resolve_gpu_pci_bus_id_from_link('/sys/class/drm/card0/device')!
+}
+
 // new_gpu_budget_ledger initializes a PCI-bus-keyed GPU budget ledger backed
 // by a POSIX OFD lock file in base_dir.
 pub fn new_gpu_budget_ledger(base_dir string, pci_bus_id string, total_budget_bytes u64, max_pools int) !GpuBudgetLedger {
@@ -938,4 +963,46 @@ pub fn (o &BroadcastMessageOracle) verify_complete() []BroadcastViolation {
 		}
 	}
 	return out
+}
+
+// execute_grant_lifecycle exercises pool lease acquisition, optional pending
+// grant reservation (when bytes > 0), commit/abort + charged release, and
+// orphan reclamation. Passing bytes == 0 performs lease-guarded orphan
+// reclamation without reserving or blocking any cross-process budget.
+pub fn (mut l GpuBudgetLedger) execute_grant_lifecycle(pool_id int, grant_key GrantKey, bytes u64, commit bool) !u64 {
+	lease_fd := l.try_acquire_pool_lease(pool_id)!
+	defer {
+		release_pool_lease_fd(lease_fd)
+	}
+	if bytes > 0 {
+		l.begin_pending_grant(pool_id, grant_key, bytes)!
+		if commit {
+			l.commit_pending_grant(pool_id, grant_key)!
+			l.release_charged(pool_id, bytes)!
+		} else {
+			l.abort_pending_grant(pool_id, grant_key)!
+		}
+	}
+	return l.recalibrate_reclaim_orphans()!
+}
+
+// verify_broadcast_roundtrip synthesizes a deterministic payload, verifies
+// zero-copy typed reads, and checks multi-consumer delivery against the oracle.
+pub fn verify_broadcast_roundtrip(num_consumers int, channel_id u32, payload_size int, seed u64) ![]BroadcastViolation {
+	payload := dst_generate_payload(1, payload_size, seed)
+	if payload.len >= 8 {
+		view := new_zero_copy_slice_view(payload, 0, u64(payload.len), 1)!
+		b0 := view.read_byte(0)!
+		w0 := view.read_u32_le(0)!
+		q0 := view.read_u64_le(0)!
+		if u8(w0 & 0xff) != b0 || u32(q0 & 0xffffffff) != w0 {
+			return error('zero-copy slice view integrity mismatch')
+		}
+	}
+	mut oracle := new_broadcast_message_oracle(num_consumers, channel_id)!
+	oracle.record_publish(1, payload, seed)
+	for c in 0 .. num_consumers {
+		oracle.record_observe(c, channel_id, 1, payload)
+	}
+	return oracle.verify_complete()
 }

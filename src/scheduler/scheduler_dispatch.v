@@ -41,6 +41,17 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		return error('prompt length ${req.prompt_tokens.len} exceeds max_seq_len ${cfg.max_seq_len}')
 	}
 	ps_check := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+	if s.pt.duo_attn.enabled {
+		mut ret_heads := 0
+		layers := if s.pt.vmm_num_kv_layers > 0 { s.pt.vmm_num_kv_layers } else { 1 }
+		for l in 0 .. layers {
+			ret_heads += s.pt.retrieval_head_count(l, s.pt.vmm_num_kv_heads)
+		}
+		if ret_heads == 0 {
+			eprintln('[scheduler] WARN: duo_attn enabled with zero retrieval heads (layers=${layers} heads=${s.pt.vmm_num_kv_heads})')
+		}
+	}
+	s.pt.set_retrieval_query(req.prompt_tokens)
 	prompt_pages_check := (req.prompt_tokens.len + ps_check - 1) / ps_check
 	if s.pt.pages.len > 0 && prompt_pages_check > s.pt.pages.len {
 		return error('prompt pages ${prompt_pages_check} exceeds total KV pool ${s.pt.pages.len}')
@@ -129,10 +140,15 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 	if s.pt != unsafe { nil } && s.pt.pages.len > 0 {
 		req_pages := (req.prompt_tokens.len + ps - 1) / ps
 		used_pages := s.pt.pages.len - s.pt.free_list.len
-		_ = apply_kv_lease_bound(req_pages, used_pages, s.pt.pages.len, active_jobs_cnt, 1)
+		leased := apply_kv_lease_bound(req_pages, used_pages, s.pt.pages.len, active_jobs_cnt, 1)
+		if leased == 0 && s.should_throttle_prefix_admission(0.0) {
+			eprintln('[scheduler] WARN: kv lease zero job=${job_id}')
+		}
 	}
-	_ = s.cluster_ctrl.on_request_admit(req.prefix_hash, req.prompt_tokens.len, 4096,
-		time.now().unix())
+	route := s.cluster_ctrl.on_request_admit(req.prefix_hash, req.prompt_tokens.len, 4096, time.now().unix())
+	if route.used_failover {
+		eprintln('[scheduler] WARN: failover replica=${route.replica_id} job=${job_id}')
+	}
 	mut borrowed_side_lane := false
 	mut gdn_slot := if s.gdn_mgr.bounded_resident {
 		s.gdn_mgr.alloc_slot_bounded() or {
@@ -241,16 +257,26 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 			eprintln('[scheduler] ERROR: seq_lens missing after fork_sequence job=${job_id} snapshot=${req.snapshot_id}')
 			return error('fork_sequence succeeded without seq_lens entry for job ${job_id} (snapshot ${req.snapshot_id})')
 		}
+		snap := s.pt.snapshots[req.snapshot_id] or {
+			s.pt.free_sequence(job_id)
+			s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'snapshot_missing')
+			return error('snapshot ${req.snapshot_id} missing after fork_sequence for job ${job_id}')
+		}
+		if snap.gdn_milestone_id < 0 {
+			s.pt.free_sequence(job_id)
+			s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'missing_gdn_milestone_id')
+			return error('snapshot ${req.snapshot_id} has no gdn_milestone_id (${snap.gdn_milestone_id})')
+		}
 		mut restored_ms := true
-		s.gdn_milestones.restore_into_slot(req.snapshot_id, mut gdn_state) or {
+		s.gdn_milestones.restore_into_slot(snap.gdn_milestone_id, mut gdn_state) or {
 			restored_ms = false
 			0
 		}
 		if !restored_ms {
-			gdn_state.restore_checkpoint(req.snapshot_id) or {
+			gdn_state.restore_checkpoint(snap.gdn_milestone_id) or {
 				s.pt.free_sequence(job_id)
 				s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'restore_checkpoint')
-				return error('failed to restore GDN snapshot ${req.snapshot_id}: ${err.msg()}')
+				return error('failed to restore GDN milestone ${snap.gdn_milestone_id} for snapshot ${req.snapshot_id}: ${err.msg()}')
 			}
 		}
 	} else {
@@ -369,7 +395,26 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 														}
 													}
 												}
+												if restored && (ckpt_id in s.prefix_ring_records) && !s.restore_prefix_ring_record(ckpt_id, attach_pids) {
+													eprintln('[scheduler] ERROR: disk prefix ring restore failed ckpt=${ckpt_id} job=${job_id}; rolling back prefix restore')
+													restored = false
+												}
 												if restored {
+													for k, rpid in attach_pids {
+														off := k * ps
+														mut end := off + ps
+														if end > skip_toks {
+															end = skip_toks
+														}
+														if off < end {
+															s.pt.set_page_token_key(rpid, prefix_keys[off..end]) or {
+																eprintln('[scheduler] WARN: page token key store failed job=${job_id} pid=${rpid}: ${err}')
+															}
+														}
+														s.pt.index_page_retrieval_bounds(rpid) or {
+															eprintln('[scheduler] WARN: retrieval bounds index failed job=${job_id} pid=${rpid}: ${err}')
+														}
+													}
 													page_ids = attach_pids.clone()
 													initial_seq = skip_toks
 													s.radix_prefix_hits++
@@ -536,7 +581,26 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 												}
 											}
 										}
+										if restored && (m.gdn_checkpoint_id in s.prefix_ring_records) && !s.restore_prefix_ring_record(m.gdn_checkpoint_id, prefix_pids) {
+											eprintln('[scheduler] ERROR: vram prefix ring restore failed ckpt=${m.gdn_checkpoint_id} job=${job_id}; rolling back prefix restore')
+											restored = false
+										}
 										if restored {
+											for k, rpid in prefix_pids {
+												off := k * ps
+												mut end := off + ps
+												if end > skip_toks {
+													end = skip_toks
+												}
+												if off < end {
+													s.pt.set_page_token_key(rpid, prefix_keys[off..end]) or {
+														eprintln('[scheduler] WARN: page token key store failed job=${job_id} pid=${rpid}: ${err}')
+													}
+												}
+												s.pt.index_page_retrieval_bounds(rpid) or {
+													eprintln('[scheduler] WARN: retrieval bounds index failed job=${job_id} pid=${rpid}: ${err}')
+												}
+											}
 											page_ids = prefix_pids.clone()
 											initial_seq = skip_toks
 											s.radix_prefix_hits++
@@ -554,7 +618,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 														for i := 0; i < num_pages; i++ {
 															persist_chashes << s.radix_tree.nodes[m.node_indices[i]].chained_hash
 														}
-														s.radix_tree.nodes[ckpt_nidx].disk_persisted = true
+														// Leave disk_persisted = false until flush_pending_disk_persistence succeeds.
 														s.enqueue_pending_disk_persist(nch,
 															s.radix_tree.nodes[ckpt_nidx].gdn_checkpoint_id,
 															prefix_pids, persist_chashes)
@@ -591,10 +655,14 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		} else {
 			1
 		}
-		_ = submit_bmgr.register_request(req_key, req.prompt_tokens.len, num_blocks, []string{},
-			1.0)
+		layout := submit_bmgr.register_request(req_key, req.prompt_tokens.len, num_blocks, []string{}, 1.0)
+		if layout.hbm_blocks + layout.dram_blocks + layout.ssd_blocks != num_blocks {
+			eprintln('[scheduler] WARN: braid layout mismatch job=${job_id}')
+		}
 		if initial_seq > 0 {
-			_ = submit_bmgr.promote_request(req_key, page_ids.len)
+			if submit_bmgr.promote_request(req_key, page_ids.len) < 0 {
+				eprintln('[scheduler] WARN: braid promote failed job=${job_id}')
+			}
 			submit_bmgr.touch_request(req_key)
 		}
 	}
@@ -637,11 +705,13 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 			now_ms := time.now().unix_milli()
 			if leader_id := s.find_in_flight_leader(req.prefix_hash, pf_hash, initial_seq, now_ms) {
 				parked_leader = leader_id
-				wait_ms := if s.prefix_wait_ms > 0 { s.prefix_wait_ms } else { i64(250) }
+				wait_ms := effective_prefix_wait_ms(s.prefix_wait_ms)
 				parked_until = now_ms + wait_ms
 				s.prefix_coalesce_parks++
 			} else {
-				_ = s.register_in_flight_prefix(job_id, req.prefix_hash, pf_hash, pf_target, now_ms)
+				if !s.register_in_flight_prefix(job_id, req.prefix_hash, pf_hash, pf_target, now_ms) {
+					eprintln('[scheduler] WARN: prefix register failed job=${job_id}')
+				}
 			}
 		}
 	}
@@ -687,6 +757,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		prefix_synced_len:    initial_seq
 		priority:             req.priority
 		prefix_hash:          req.prefix_hash
+		image_spans:          req.image_spans.clone()
 		parked_leader_job_id: parked_leader
 		parked_until_ms:      parked_until
 	}
@@ -783,7 +854,7 @@ fn (s &Scheduler) is_leader_prefilling(job_id int) bool {
 
 fn (s &Scheduler) find_in_flight_leader(salt_hash u64, prefix_hash u64, have_len int, now_ms i64) ?int {
 	min_gap := if s.prefix_coalesce_min_gap > 0 { s.prefix_coalesce_min_gap } else { 256 }
-	max_age := if s.prefix_wait_ms > 0 { s.prefix_wait_ms * 4 } else { i64(1000) }
+	max_age := effective_prefix_wait_ms(s.prefix_wait_ms) * 4
 	for f in s.in_flight_prefixes {
 		if f.salt_hash == salt_hash && f.prefix_hash == prefix_hash
 			&& f.target_len - have_len >= min_gap && now_ms - f.started_ms <= max_age
@@ -795,7 +866,7 @@ fn (s &Scheduler) find_in_flight_leader(salt_hash u64, prefix_hash u64, have_len
 }
 
 fn (mut s Scheduler) register_in_flight_prefix(job_id int, salt_hash u64, prefix_hash u64, target_len int, now_ms i64) bool {
-	max_age := if s.prefix_wait_ms > 0 { s.prefix_wait_ms * 4 } else { i64(1000) }
+	max_age := effective_prefix_wait_ms(s.prefix_wait_ms) * 4
 	mut pruned := []InFlightPrefixFill{cap: s.in_flight_prefixes.len}
 	for f in s.in_flight_prefixes {
 		if f.job_id == job_id {
@@ -817,106 +888,6 @@ fn (mut s Scheduler) register_in_flight_prefix(job_id int, salt_hash u64, prefix
 		target_len:  target_len
 		started_ms:  now_ms
 	}
-	return true
-}
-
-fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) bool {
-	if job_idx < 0 || job_idx >= s.jobs.len || ps <= 0 {
-		return false
-	}
-	j := s.jobs[job_idx]
-	if j.seq_len != 0 || j.prompt_left <= 0 || j.disable_prefix_cache || j.snapshot_id >= 0
-		|| j.tokens.len <= ps {
-		return false
-	}
-	prefix_keys := if j.radix_tokens.len > 0 { j.radix_tokens } else { j.tokens }
-	m := s.radix_tree.match_prefix_full(prefix_keys, ps)
-	if m.matched_tokens < ps {
-		return false
-	}
-	mut skip_toks := if s.on_restore_milestone != none {
-		if m.matched_tokens < m.gdn_matched_tokens {
-			m.matched_tokens
-		} else {
-			m.gdn_matched_tokens
-		}
-	} else {
-		m.matched_tokens
-	}
-	skip_toks = (skip_toks / ps) * ps
-	max_skip := ((j.tokens.len - 1) / ps) * ps
-	if skip_toks > max_skip {
-		skip_toks = max_skip
-	}
-	if skip_toks < ps {
-		return false
-	}
-	num_pages := contracts.kv_page_index_bound(skip_toks, ps)
-	if num_pages <= 0 || num_pages > m.page_ids.len {
-		return false
-	}
-	prefix_pids := m.page_ids[..num_pages]
-	for pid in prefix_pids {
-		if pid < 0 || pid >= s.pt.pages.len || s.pt.pages[pid].state == .free_page {
-			return false
-		}
-	}
-	if rest_fn := s.on_restore_milestone {
-		if j.gdn_slot < 0 || m.gdn_checkpoint_id < 0 {
-			return false
-		}
-		slab := s.gdn_milestones.get_slot_pinned(m.gdn_checkpoint_id) or { return false }
-		defer {
-			s.gdn_milestones.unpin_slot(m.gdn_checkpoint_id)
-		}
-		if slab.seq_len != skip_toks {
-			return false
-		}
-		// Attach prefix pages before mutating GDN/page slot state; on any restore
-		// failure, roll back the page-table attachment so no partial state leaks.
-		s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
-			eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
-			return false
-		}
-		rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
-			slab.photon_coarse_len) or {
-			s.pt.free_sequence(j.id)
-			eprintln('[scheduler] ERROR: waiter milestone restore failed; rolled back prefix pages job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
-			return false
-		}
-		if rest_pg_fn := s.on_restore_prefix_pages {
-			rest_pg_fn(j.gdn_slot, prefix_pids, ps) or {
-				s.pt.free_sequence(j.id)
-				eprintln('[scheduler] ERROR: waiter prefix page restore failed; rolled back prefix pages job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
-				return false
-			}
-		}
-	} else {
-		s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
-			eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
-			return false
-		}
-	}
-	mut wj := &s.jobs[job_idx]
-	wj.page_ids = prefix_pids.clone()
-	wj.seq_len = skip_toks
-	wj.prefill_ingested = skip_toks
-	wj.prefix_synced_len = skip_toks
-	wj.prompt_left = wj.tokens.len - skip_toks
-	wj.kv_noop_limit = prefix_pids.len * ps
-	wj.sam.rewind_to(wj.tokens[..skip_toks])
-	wj.sam_ingested = skip_toks
-	wj.suffix_idx.update(wj.tokens[..skip_toks])
-	if num_pages - 1 < m.node_indices.len {
-		ckpt_nidx := m.node_indices[num_pages - 1]
-		if ckpt_nidx > 0 && ckpt_nidx < s.radix_tree.nodes.len
-			&& s.radix_tree.nodes[ckpt_nidx].alive {
-			s.radix_tree.nodes[ckpt_nidx].reuse_hits++
-		}
-	}
-	s.radix_prefix_hits++
-	stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
-	s.prefix_coalesce_hits++
 	return true
 }
 
@@ -960,12 +931,15 @@ pub fn (s &Scheduler) active_in_flight_prefixes() int {
 pub fn (mut s Scheduler) cancel_request(id int) bool {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == id {
+			if s.is_job_parked_on_prefix(id) { s.prefix_coalesce_fallbacks++ }
 			s.release_job_resources(s.jobs[i])
 			s.jobs[i].cancelled = true
 			s.jobs[i].finished = true
 			s.jobs[i].finish_reason = 'cancelled'
 			s.jobs.delete(i)
 			s.cancelled_jobs++
+			s.transfer_ring.advance_cancel_epoch()
+			s.counters.add_relaxed(counter_slot_cancels, 1)
 			return true
 		}
 	}
@@ -1034,7 +1008,9 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			s.complete_in_flight_prefix(victim.id, false)
 			mut rel_bmgr := s.active_braid_mgr()
 			if rel_bmgr != unsafe { nil } {
-				_ = rel_bmgr.unregister_request('job_${victim.id}')
+				if !rel_bmgr.unregister_request('job_${victim.id}') {
+					eprintln('[scheduler] WARN: braid unregister failed job=${victim.id}')
+				}
 			}
 			s.pt.free_sequence(victim.id)
 			if victim.swap_ckpt_id >= 0 {
@@ -1042,9 +1018,12 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 				victim.swap_ckpt_id = -1
 			}
 			if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == victim.id {
-				_ = s.restore_side_lane_slot() or {
+				if restored := s.restore_side_lane_slot() {
+					if restored.active {
+						eprintln('[scheduler] WARN: lease active after restore job=${victim.id}')
+					}
+				} else {
 					eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${victim.id} ctx=preempt: ${err.msg()}')
-					BorrowedSlotLease{}
 				}
 			} else if s.side_lane.is_owner_borrowed(victim.id) {
 				s.release_exiting_owner_lease(victim.id, 'preempt_side_lane')
@@ -1070,16 +1049,21 @@ fn (mut s Scheduler) release_job_resources(j Job) {
 	s.complete_in_flight_prefix(j.id, false)
 	mut rel_bmgr := s.active_braid_mgr()
 	if rel_bmgr != unsafe { nil } {
-		_ = rel_bmgr.unregister_request('job_${j.id}')
+		if !rel_bmgr.unregister_request('job_${j.id}') {
+			eprintln('[scheduler] WARN: braid unregister failed job=${j.id}')
+		}
 	}
 	s.pt.free_sequence(j.id)
 	if j.swap_ckpt_id >= 0 {
 		s.gdn_milestones.evict_slot(j.swap_ckpt_id)
 	}
 	if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == j.id {
-		_ = s.restore_side_lane_slot() or {
+		if restored := s.restore_side_lane_slot() {
+			if restored.active {
+				eprintln('[scheduler] WARN: lease active after restore job=${j.id}')
+			}
+		} else {
 			eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${j.id} ctx=release: ${err.msg()}')
-			BorrowedSlotLease{}
 		}
 	} else if s.side_lane.is_owner_borrowed(j.id) {
 		s.release_exiting_owner_lease(j.id, 'release_side_lane')
@@ -1402,78 +1386,4 @@ pub fn (mut s Scheduler) step(mtp_short []u32, simulated_accept int) StepSummary
 		draft_width:  max_w
 		skipped_mtp:  skip_mtp
 	}
-}
-
-fn (s &Scheduler) dry_run_mtp_predict(tokens []u32, count int) []u32 {
-	if count <= 0 || tokens.len == 0 {
-		return []u32{}
-	}
-	mut out := []u32{cap: count}
-	mut prev := tokens[tokens.len - 1]
-	for _ in 0 .. count {
-		next_t := u32((u64(prev) + 1) % 50000)
-		out << next_t
-		prev = next_t
-	}
-	return out
-}
-
-fn (mut s Scheduler) dry_run_verify(j &Job, draft_tokens []u32) ForwardVerifyOutput {
-	mut acc := 0
-	max_acc := if s.dry_run_accept_cap >= 0 && s.dry_run_accept_cap < draft_tokens.len {
-		s.dry_run_accept_cap
-	} else {
-		draft_tokens.len
-	}
-	// Verify against deterministic sequence or stop-token boundary
-	for i := 0; i < max_acc; i++ {
-		tok := draft_tokens[i]
-		acc++
-		if tok in j.stop_tokens {
-			return ForwardVerifyOutput{
-				accepted_count: acc
-				next_token:     tok
-				finished:       true
-			}
-		}
-	}
-	last := if acc > 0 {
-		draft_tokens[acc - 1]
-	} else if j.tokens.len > 0 {
-		j.tokens[j.tokens.len - 1]
-	} else {
-		u32(1)
-	}
-	mut next_tok := u32((u64(last) + 1) % 50000)
-	if j.rep_penalty > 1.0 && j.tokens.len > 0 && next_tok == j.tokens[j.tokens.len - 1] {
-		s.rep_penalty_hits++
-		next_tok = u32((u64(next_tok) + 1) % 50000)
-	}
-	mtp := s.dry_run_mtp_predict([next_tok], 4)
-	return ForwardVerifyOutput{
-		accepted_count: acc
-		next_token:     next_tok
-		mtp_tokens:     mtp
-		finished:       next_tok in j.stop_tokens
-	}
-}
-
-fn (mut j Job) ingest_sam_delta(target_len int) {
-	n := if target_len < j.tokens.len { target_len } else { j.tokens.len }
-	if n < j.sam_ingested {
-		j.sam.reset()
-		j.sam_ingested = 0
-	}
-	if n <= j.sam_ingested {
-		return
-	}
-	mut start := j.sam_ingested
-	if j.sam.max_window > 0 && n - start > j.sam.max_window {
-		j.sam.reset()
-		start = n - j.sam.max_window
-	}
-	for i := start; i < n; i++ {
-		j.sam.extend(j.tokens[i])
-	}
-	j.sam_ingested = n
 }

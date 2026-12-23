@@ -1,5 +1,85 @@
 module cognition
 
+import sync
+import tokenizer
+
+struct FreetextMaskCacheEntry {
+	key       u64
+	vocab_len int
+	mask      []u32
+}
+
+struct FreetextMaskMemo {
+mut:
+	mu      sync.Mutex
+	entries []FreetextMaskCacheEntry
+}
+
+const freetext_mask_memo = &FreetextMaskMemo{}
+
+fn freetext_vocab_fingerprint(vocab []string) u64 {
+	mut h := u64(14695981039346656037)
+	h ^= u64(vocab.len)
+	h *= u64(1099511628211)
+	h ^= u64(voidptr(vocab.data))
+	h *= u64(1099511628211)
+	if vocab.len == 0 {
+		return h
+	}
+	step := if vocab.len <= 128 { 1 } else { vocab.len / 64 }
+	for i := 0; i < vocab.len; i += step {
+		tok := vocab[i]
+		h ^= u64(i)
+		h *= u64(1099511628211)
+		for b in tok {
+			h ^= u64(b)
+			h *= u64(1099511628211)
+		}
+		h ^= u64(0xff)
+		h *= u64(1099511628211)
+	}
+	last := vocab[vocab.len - 1]
+	for b in last {
+		h ^= u64(b)
+		h *= u64(1099511628211)
+	}
+	return h
+}
+
+fn cached_json_freetext_shortcut_mask(vocab []string) []u32 {
+	key := freetext_vocab_fingerprint(vocab)
+	mut memo := unsafe { freetext_mask_memo }
+	memo.mu.@lock()
+	for e in memo.entries {
+		if e.key == key && e.vocab_len == vocab.len {
+			mask := e.mask
+			memo.mu.unlock()
+			return mask
+		}
+	}
+	memo.mu.unlock()
+	cache := tokenizer.new_json_freetext_token_cache(vocab)
+	mask := cache.shortcut_mask(0, 0, -1)
+	memo.mu.@lock()
+	for e in memo.entries {
+		if e.key == key && e.vocab_len == vocab.len {
+			existing := e.mask
+			memo.mu.unlock()
+			return existing
+		}
+	}
+	if memo.entries.len >= 8 {
+		memo.entries.delete(0)
+	}
+	memo.entries << FreetextMaskCacheEntry{
+		key:       key
+		vocab_len: vocab.len
+		mask:      mask
+	}
+	memo.mu.unlock()
+	return mask
+}
+
 // VocabBitmask packs per-token grammar admissibility into 32-bit words (XGrammar style).
 pub struct VocabBitmask {
 pub:
@@ -67,31 +147,22 @@ pub fn (b &VocabBitmask) as_u32_words() []u32 {
 	return b.words
 }
 
-@[inline]
-fn is_context_independent_str_token(tok string) bool {
-	if tok.len == 0 {
-		return false
-	}
-	for i := 0; i < tok.len; i++ {
-		ch := tok[i]
-		if ch < 0x20 || ch == `"` || ch == `\\` {
-			return false
-		}
-	}
-	return true
-}
-
 // compile_json_mask builds a split-vocab bitmask for the current JsonGrammarFsm state:
-// context-independent string tokens take the fast path, while structural/boundary tokens
-// are validated against the zero-allocation PDA transition probe.
+// context-independent string tokens take the fast path via the tokenizer's precomputed
+// freetext class cache, while structural/boundary tokens are validated against the
+// zero-allocation PDA transition probe.
 pub fn compile_json_mask(fsm JsonGrammarFsm, vocab []string) VocabBitmask {
 	mut mask := new_vocab_bitmask(vocab.len)
 	fast_str := fsm.in_string && !fsm.escaped && fsm.unicode_hex_rem == 0
+	mut fast_mask := []u32{}
+	if fast_str {
+		fast_mask = cached_json_freetext_shortcut_mask(vocab)
+	}
 	for id, tok in vocab {
 		if tok.len == 0 {
 			continue
 		}
-		if fast_str && is_context_independent_str_token(tok) {
+		if fast_str && tokenizer.json_freetext_mask_contains(fast_mask, id) {
 			mask.set_allowed(id)
 			continue
 		}
@@ -449,12 +520,16 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm
 	}
 	is_enum := f.enum_values.len > 0
 	fast_str := !is_enum && f.field_type == 'string' && ctrl.value_in_string && !ctrl.value_escaped
+	mut fast_mask := []u32{}
+	if fast_str {
+		fast_mask = cached_json_freetext_shortcut_mask(vocab)
+	}
 
 	for id, tok in vocab {
 		if tok.len == 0 {
 			continue
 		}
-		if fast_str && is_context_independent_str_token(tok) {
+		if fast_str && tokenizer.json_freetext_mask_contains(fast_mask, id) {
 			mask.set_allowed(id)
 			continue
 		}

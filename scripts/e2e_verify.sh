@@ -84,6 +84,74 @@ skip() {
 }
 
 E2E_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${E2E_SCRIPT_DIR}/.." && pwd)"
+
+# Receipt file for each e2e mode. ONLY full mode ("all") is the hash-bound live
+# behavioral receipt consumed by review_receipt_gate.sh; subset modes (notably
+# --prod-matrix, invoked by promote_prod.sh after the swap) MUST write distinct
+# receipts so they can never delete or overwrite the bound all-mode receipt.
+e2e_receipt_filename_for_mode() {
+	local mode="$1"
+	case "${mode}" in
+		all) printf 'latest_e2e_receipt.json\n' ;;
+		prod_matrix) printf 'latest_e2e_prod_matrix_receipt.json\n' ;;
+		overlap) printf 'latest_e2e_overlap_receipt.json\n' ;;
+		repeat) printf 'latest_e2e_repeat_receipt.json\n' ;;
+		*) return 1 ;;
+	esac
+}
+
+write_e2e_receipt() {
+	local repo_root="$1" mode="$2" verdict="$3" pass_count="$4" skip_count="$5" fail_count="$6" tree_hash_override="${7:-}"
+	local receipt_name="" receipt_path="" tmp_path="" hash_script="" tree_hash="" now_unix="" now_utc=""
+	if ! receipt_name="$(e2e_receipt_filename_for_mode "${mode}")"; then
+		echo "[e2e_verify] FAIL: unsupported mode '${mode}' for e2e receipt emission" >&2
+		return 1
+	fi
+	if [[ -n "${tree_hash_override}" ]]; then
+		tree_hash="${tree_hash_override}"
+	else
+		hash_script="${E2E_SCRIPT_DIR}/gates/review_receipt_gate.sh"
+		if [[ ! -f "${hash_script}" ]]; then
+			echo "[e2e_verify] FAIL: missing ${hash_script}; cannot emit hash-bound e2e receipt" >&2
+			return 1
+		fi
+		if ! tree_hash="$(bash "${hash_script}" --hash --repo "${repo_root}")"; then
+			echo "[e2e_verify] FAIL: review_receipt_gate.sh --hash failed; refusing to emit unbound e2e receipt" >&2
+			return 1
+		fi
+	fi
+	if [[ ! "${tree_hash}" =~ ^[0-9a-f]{64}$ ]]; then
+		echo "[e2e_verify] FAIL: invalid source tree hash '${tree_hash}'" >&2
+		return 1
+	fi
+	now_unix="$(date +%s)"
+	now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	mkdir -p "${repo_root}/.reviews"
+	receipt_path="${repo_root}/.reviews/${receipt_name}"
+	tmp_path="${receipt_path}.tmp.$$"
+	if ! jq -n \
+		--arg source_tree_sha256 "${tree_hash}" \
+		--arg script "scripts/e2e_verify.sh" \
+		--arg mode "${mode}" \
+		--arg verdict "${verdict}" \
+		--argjson pass_count "${pass_count}" \
+		--argjson fail_count "${fail_count}" \
+		--argjson skip_count "${skip_count}" \
+		--argjson timestamp_unix "${now_unix}" \
+		--arg timestamp_utc "${now_utc}" \
+		'{source_tree_sha256:$source_tree_sha256,script:$script,mode:$mode,verdict:$verdict,pass_count:$pass_count,fail_count:$fail_count,skip_count:$skip_count,timestamp_unix:$timestamp_unix,timestamp_utc:$timestamp_utc}' \
+		> "${tmp_path}"; then
+		rm -f "${tmp_path}"
+		echo "[e2e_verify] FAIL: jq failed writing ${receipt_path}" >&2
+		return 1
+	fi
+	chmod 644 "${tmp_path}"
+	mv -f "${tmp_path}" "${receipt_path}"
+	printf '[e2e_verify] wrote %s (verdict=%s mode=%s pass=%d skip=%d fail=%d sha256=%s)\n' \
+		"${receipt_path}" "${verdict}" "${mode}" "${pass_count}" "${skip_count}" "${fail_count}" "${tree_hash:0:12}"
+}
+
 # shellcheck source=scripts/e2e/checks.sh
 source "${E2E_SCRIPT_DIR}/e2e/checks.sh"
 # shellcheck source=scripts/e2e/self_test.sh
@@ -118,6 +186,16 @@ if [[ "$MODE" == "self_test" ]]; then
 	run_self_test
 	exit $?
 fi
+
+# A real run starts by invalidating any stale receipt FOR ITS OWN MODE ONLY; a crash
+# or abort must never leave a prior GREEN receipt for this mode behind. Subset modes
+# (e.g. --prod-matrix from promote_prod.sh) use distinct receipt files and must not
+# delete the hash-bound all-mode receipt consumed by review_receipt_gate.sh.
+E2E_RECEIPT_NAME="$(e2e_receipt_filename_for_mode "$MODE")" || {
+	echo "[e2e_verify] FAIL: unsupported mode '${MODE}' for receipt emission" >&2
+	exit 1
+}
+rm -f "${REPO_ROOT}/.reviews/${E2E_RECEIPT_NAME}"
 
 TMP_DIR="$(mktemp -d /tmp/esv_e2e_verify_XXXXXX)"
 SAVED_DRAFT_MODE=""
@@ -170,6 +248,14 @@ if (( EXPECT_DFLASH == 1 )); then
 fi
 
 printf '=== e2e_verify.sh Summary: PASS=%d SKIP=%d FAIL=%d ===\n' "$PASS_CNT" "$SKIP_CNT" "$FAIL_CNT"
+
+E2E_VERDICT="GREEN"
+if (( FAIL_CNT > 0 || SKIP_CNT > 0 )); then
+	E2E_VERDICT="RED"
+fi
+if ! write_e2e_receipt "${REPO_ROOT}" "${MODE}" "${E2E_VERDICT}" "${PASS_CNT}" "${SKIP_CNT}" "${FAIL_CNT}"; then
+	exit 1
+fi
 if (( FAIL_CNT > 0 || SKIP_CNT > 0 )); then
 	exit 1
 fi

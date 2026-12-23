@@ -15,6 +15,11 @@ fn C.es_img_warp_rgba_u8(src &u8, dst &u8, w i32, h i32, mode i32, inv_h_9 &f32,
 fn C.es_img_select_morph_u8(rgba &u8, mask_a &u8, mask_b &u8, dst_mask &u8, w i32, h i32, mode i32, params_8 &f32) i32
 fn C.es_img_retouch_rgba_u8(src &u8, dst &u8, mask &u8, w i32, h i32, mode i32, params_12 &f32, pts_2n &f32, num_pts i32) i32
 
+fn img_device_to_host(dst voidptr, src voidptr, bytes u64, stream Stream) {
+	assert memcpy_async(dst, src, bytes, cuda_memcpy_device_to_host, stream) == 0
+	assert stream_synchronize(stream) == 0
+}
+
 fn img_assert_u8_parity(label string, gpu []u8, cpu []u8, max_tol int, must_differ_from []u8) {
 	assert gpu.len == cpu.len
 	assert gpu.len > 0
@@ -37,11 +42,14 @@ fn img_assert_u8_parity(label string, gpu []u8, cpu []u8, max_tol int, must_diff
 	assert !all_poison, '${label}: output buffer remained 0xA5 poison'
 	assert max_diff <= max_tol, '${label}: GPU vs CPU max_diff=${max_diff} > tol=${max_tol}'
 	if must_differ_from.len == gpu.len {
-		assert diff_from_src > 0, '${label}: output is identical to source (degenerate)'
+		assert diff_from_src > 0 && diff_from_src <= gpu.len, '${label}: output identical to source or diff out of range (${diff_from_src}/${gpu.len})'
 	}
 }
 
 fn test_diff_img_ops_ffi_gpu() {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		assert is_cuda_enabled()
 		w := 16
@@ -111,14 +119,13 @@ fn test_diff_img_ops_ffi_gpu() {
 		assert memset_async(d_dst, 0xA5, rgba_bytes, stream) == 0
 		assert diff_img_tone_rgba_u8(p_src, p_dst, p_m1, w, h, &f32(p24.data), unsafe { nil },
 			stream) == 0
-		assert memcpy_async(gpu_rgba.data, d_dst, rgba_bytes, cuda_memcpy_device_to_host,
-			stream) == 0
-		assert stream_synchronize(stream) == 0
+		img_device_to_host(gpu_rgba.data, d_dst, rgba_bytes, stream)
 		for i in 0 .. cpu_rgba.len {
 			cpu_rgba[i] = 0xA5
 		}
 		assert C.es_img_tone_rgba_u8(&u8(src_host.data), &u8(cpu_rgba.data), &u8(mask_host.data),
 			i32(w), i32(h), &f32(p24.data), unsafe { nil }) == 0
+		assert gpu_rgba.len == int(rgba_bytes) && cpu_rgba.len == gpu_rgba.len
 		img_assert_u8_parity('tone', gpu_rgba, cpu_rgba, 1, src_host)
 
 		// 2. Blur (Gaussian mode 0)

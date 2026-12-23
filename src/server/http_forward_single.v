@@ -2,6 +2,7 @@ module server
 
 import cognition
 import config
+import cuda
 import kv
 import math
 import model
@@ -20,17 +21,31 @@ fn prefill_chunk_forward_len(unsynced_len int, has_more bool) int {
 	return unsynced_len - 1
 }
 
-fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &ServerMetrics, watchdog_in &substrate.KernelCoverageWatchdog, heat_in &substrate.ExpertHeatTracker, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie cognition.TokenizerPrefixTree) scheduler.ForwardFn {
+// record_forward_hidden_taps records one hidden-row tap per processed token row so the
+// draft-window ring carries exact logical-position stamps for every prompt/interior/draft
+// verify row, not only the batch's last row. Rows are indexed 0..row_count-1 in the
+// forward batch's hidden buffer and mapped to contiguous logical positions start_pos+k.
+fn record_forward_hidden_taps(mut dw &DraftWindowRuntime, mdl &model.Qwen4ExpModel, slot int, start_pos i64, row_count int) {
+	if dw == unsafe { nil } || slot < 0 || row_count <= 0 || start_pos < 0 {
+		return
+	}
+	for row_idx in 0 .. row_count {
+		dw.record_hidden_tap(mdl, slot, start_pos + i64(row_idx), row_idx)
+	}
+}
+
+fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &ServerMetrics, watchdog_in &substrate.KernelCoverageWatchdog, heat_in &substrate.ExpertHeatTracker, heatmap_in &substrate.ExpertHeatmap, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie cognition.TokenizerPrefixTree) scheduler.ForwardFn {
 	// Capture raw single pointers (T*) by value in the closure context instead of
 	// `mut &T` (which V lowers to T** pointing at the caller's stack frame, causing
 	// use-after-free once new_handler() returns and the owner loop thread runs).
-	return fn [mdl_in, mut pt_ref, sched_in, fwd_state_in, metrics_in, watchdog_in, heat_in, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+	return fn [mdl_in, mut pt_ref, sched_in, fwd_state_in, metrics_in, watchdog_in, heat_in, heatmap_in, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_fwd := unsafe { sched_in }
 	mut fwd_state := unsafe { fwd_state_in }
 	mut metrics_ptr := unsafe { metrics_in }
 	mut kernel_watchdog := unsafe { watchdog_in }
 	mut expert_heat := unsafe { heat_in }
+	mut expert_heat_map := unsafe { heatmap_in }
 	mut cancel_pipe := unsafe { cancel_in }
 	// Seeded state is registered by the submitting handler thread;
 	// under the armed owner loop this read runs on the owner thread,
@@ -61,6 +76,11 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				mdl.reset_mtp_kv(inp.gdn_slot)
 			}
 			mdl.reset_dflash2_kv(inp.gdn_slot)
+			if fwd_state_in.draft_windows != unsafe { nil } {
+				if !fwd_state_in.draft_windows.restore_for_prefix(inp.gdn_slot, inp.prefill_synced_len, inp.prefix, cfg.page_size) {
+					eprintln('[engine-synthesis] warning: draft window prefix restore skipped slot=${inp.gdn_slot} prefix=${inp.prefill_synced_len} page=${cfg.page_size}')
+				}
+			}
 		}
 	}
 	if st.kv_synced_len > inp.prefix.len {
@@ -166,7 +186,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		filter_draft_tokens_by_grammar(&st.gbnf_grammar, st.gbnf_state, inp.draft_tokens, vocab_strs)
 	} else if active_mask.len > 0 && inp.draft_tokens.len > 0 {
 		// Template masks are 1-row only; disable speculative draft rows so bonus row is never unmasked.
-		_ = filter_draft_tokens_by_mask(inp.draft_tokens, active_mask)
+		dropped_drafts := inp.draft_tokens.len - filter_draft_tokens_by_mask(inp.draft_tokens, active_mask).len
+		if dropped_drafts > 0 {
+			eprintln('[engine-synthesis] template_mask_disabled_drafts job_id=${inp.job_id} dropped=${dropped_drafts} total=${inp.draft_tokens.len}')
+		}
 		[]u32{}
 	} else { inp.draft_tokens }
 	if gbnf_engaged && eff_draft_tokens.len > 0 && active_mask.len > 0 {
@@ -271,6 +294,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 					}
 				}
 			}
+			// Prefill prompt-logprob path stays eager: graph replay is decode-only by model contract.
 			sub_res := mdl.forward_step(model.ForwardBatch{
 				token_ids:           pre_toks
 				positions:           pre_positions
@@ -312,6 +336,8 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			for ci, cid in unique_next_toks {
 				cand_pos_map[cid] = ci
 			}
+			vocab_size_lp := mdl.manifest.cfg.vocab_size
+			logits_chunk_cap := lm_head_logits_chunk_cap(mdl, vocab_size_lp)
 			for k := 0; k < pre_toks.len; k++ {
 				t_pos := start_pos + k + 1
 				if t_pos >= inp.prefix.len {
@@ -331,6 +357,27 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				mut actual_lp := top1_lp
 				mut actual_rank := 1
 				mut tops := []TopLogprobEntry{}
+				mut used_full_row := false
+				if can_read_full_prompt_logits_row(is_dry, cuda.is_cuda_enabled(), mdl.act.logits,
+					mdl.streams.compute, vocab_size_lp, pre_toks.len, logits_chunk_cap, start_pos,
+					k) {
+					mut dense_row := []f32{len: vocab_size_lp}
+					src_row := voidptr(u64(mdl.act.logits) + u64(k) * u64(vocab_size_lp) * 4)
+					rc_lp := cuda.memcpy_async(dense_row.data, src_row, u64(vocab_size_lp) * 4,
+						cuda.cuda_memcpy_device_to_host, mdl.streams.compute)
+					if rc_lp == 0 && cuda.stream_synchronize(mdl.streams.compute) == 0 {
+						gathered := gather_prompt_logprobs_from_logits(inp.prefix, start_pos + k,
+							[dense_row], st.prompt_logprobs_n)
+						want_idx := if start_pos + k == 0 { 1 } else { 0 }
+						if gathered.len > want_idx {
+							st.prompt_logprobs << gathered[want_idx]
+							used_full_row = true
+						}
+					}
+				}
+				if used_full_row {
+					continue
+				}
 				if k < sub_res.batch_candidate_logits.len
 					&& sub_res.batch_candidate_logits[k].len == unique_next_toks.len {
 					row_c := sub_res.batch_candidate_logits[k]
@@ -389,7 +436,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				fwd_state.mu.unlock()
 			}
 		} else {
-			_ = mdl.forward_step(model.ForwardBatch{
+			pre_res := mdl.forward_step(model.ForwardBatch{
 				token_ids:      pre_toks
 				positions:      pre_positions
 				seq_lens:       [i32(start_pos)]
@@ -408,6 +455,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				pres_penalty:   st.params.presence_penalty
 				rng_seed:       step_seed
 				dry_run:        is_dry
+				// Prefill is never CUDA-graph eligible: can_use_cuda_graph_for_rows requires !is_prefill.
 				use_cuda_graph: false
 				dflash_active:  cfg.draft_mode == 'dflash'
 				image_spans:    st.image_spans
@@ -416,9 +464,16 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				mdl.cfg.loopcd_ref = prev_lcd_ref
 				return err
 			}
+			if pre_toks.len > 0 && pre_res.next_tokens.len == 0 && !is_dry {
+				eprintln('[engine-synthesis] warn=prefill_empty_next_tokens job_id=${inp.job_id} pre_len=${pre_toks.len}')
+			}
 		}
 		mdl.cfg.loopcd_omega = prev_lcd_omega
 		mdl.cfg.loopcd_ref = prev_lcd_ref
+		if !is_dry && fwd_state_in.draft_windows != unsafe { nil } && inp.gdn_slot >= 0 {
+			mut dw_ptr := fwd_state_in.draft_windows
+			record_forward_hidden_taps(mut dw_ptr, mdl, inp.gdn_slot, i64(start_pos), pre_toks.len)
+		}
 		if mdl.active_arch.family != .nemochonk && cfg.mtp_draft_tokens > 0 && !is_dry {
 			mdl.prefill_mtp_kv(inp.gdn_slot, pre_toks, pre_positions, block_table, start_pos,
 				is_dry)!
@@ -569,6 +624,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	mdl.cfg.loopcd_omega = prev_dec_omega
 	mdl.cfg.loopcd_ref = prev_dec_ref
+	if !is_dry && fwd_state_in.draft_windows != unsafe { nil } && inp.gdn_slot >= 0 {
+		mut dw_ptr := fwd_state_in.draft_windows
+		record_forward_hidden_taps(mut dw_ptr, mdl, inp.gdn_slot, i64(start_pos), batch_toks.len)
+	}
 	t_step_fwd_us := f64(time.sys_mono_now() - t_step_fwd0) / 1000.0
 	mut t_step_commit_us := f64(0.0)
 	mut t_step_aux_us := f64(0.0)
@@ -584,6 +643,9 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	if res.moe_steps > 0 && mdl.last_routed_experts.len > 0 {
 		expert_heat.record_route(0, mdl.last_routed_experts)
+		for expert_id in mdl.last_routed_experts {
+			expert_heat_map.record_route(0, expert_id, 1)
+		}
 	}
 	if res.candidate_logits.len > 0 {
 		st.candidate_logits = res.candidate_logits.clone()
@@ -641,6 +703,13 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		t_cm0 := time.sys_mono_now()
 		keep_n := unsynced.len + accepted
 		keep_end := if keep_n > 0 && keep_n <= batch_toks.len { keep_n } else { 1 }
+		// The verify forward advanced SGF last-pos over every speculative row.
+		// This commit/rollback boundary restores the slot to the accepted
+		// position, so reset SGF delta state for both qwen4 and nemochonk
+		// before any family-specific commit/replay path runs (a stale
+		// last-pos would make the next chunk rerope new K rows by a negative
+		// delta).
+		mdl.clear_sgf_slot_state(inp.gdn_slot)
 		if mdl.active_arch.family == .nemochonk && (batch_toks.len <= 8 || accepted == eff_draft_tokens.len || (inp.gdn_slot >= 0 && inp.gdn_slot < mdl.nc.proj_keep_slot_stride.len && mdl.nc.proj_keep_slot_stride[inp.gdn_slot] >= keep_end)) {
 			mdl.commit_nemochonk_verify_slot(inp.gdn_slot, keep_end, start_pos)!
 		} else if mdl.active_arch.family != .nemochonk && mdl.gdn_bufs.proj_keep_active {
@@ -715,6 +784,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				use_cuda_graph: cfg.graph_buckets.len > 0
 				dflash_active:  cfg.draft_mode == 'dflash'
 			})!
+			if !is_dry && fwd_state_in.draft_windows != unsafe { nil } && inp.gdn_slot >= 0 {
+				mut dw_ptr := fwd_state_in.draft_windows
+				record_forward_hidden_taps(mut dw_ptr, mdl, inp.gdn_slot, i64(start_pos), replay_toks.len)
+			}
 			if rep.next_tokens.len > 0 && rep.next_tokens[0] >= 0 {
 				next_tok = u32(rep.next_tokens[0])
 				replay_used = true
@@ -809,7 +882,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 					if c_idx := td_txt.index(st.tag_close_tag) {
 						after := td_txt[c_idx + st.tag_close_tag.len..]
 						if after.len > 0 {
-							_ = st.tag_dispatcher.feed(after, st.tpl_ctrl.templates)
+							after_ev := st.tag_dispatcher.feed(after, st.tpl_ctrl.templates)
+							if after_ev.matched {
+								eprintln('[engine-synthesis] warn=tag_dispatcher_nested_match job_id=${inp.job_id} target=${after_ev.target_name}')
+							}
 						}
 					}
 				}
@@ -829,8 +905,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 						st.tag_gbnf_engaged = true
 						st.tag_close_tag = ev.target_name
 						if ev.tail.len > 0 {
-							_ = advance_gbnf_utf8_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-								mut st.gbnf_utf8_buf, ev.tail.bytes())
+							if !advance_gbnf_utf8_buffered(&st.gbnf_grammar, mut st.gbnf_state,
+								mut st.gbnf_utf8_buf, ev.tail.bytes()) {
+								eprintln('[engine-synthesis] warn=gbnf_tail_advance_failed job_id=${inp.job_id} target=${ev.target_name} tail_len=${ev.tail.len}')
+							}
 						}
 					} else if g_named := st.tag_gbnf_grammars[ev.target_name] {
 						st.gbnf_grammar = g_named
@@ -843,8 +921,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 						st.tag_gbnf_engaged = true
 						st.tag_close_tag = if ev.in_tool_call { '</tool_call>' } else { '' }
 						if ev.tail.len > 0 {
-							_ = advance_gbnf_utf8_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-								mut st.gbnf_utf8_buf, ev.tail.bytes())
+							if !advance_gbnf_utf8_buffered(&st.gbnf_grammar, mut st.gbnf_state,
+								mut st.gbnf_utf8_buf, ev.tail.bytes()) {
+								eprintln('[engine-synthesis] warn=gbnf_tail_advance_failed job_id=${inp.job_id} target=${ev.target_name} tail_len=${ev.tail.len}')
+							}
 						}
 					}
 				}
@@ -877,8 +957,11 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			}
 			reply_full << next_tok
 			synced_end := if st.kv_synced_len < reply_full.len { st.kv_synced_len } else { reply_full.len }
-			_ = offer_reply_prefix_to_radix_multimodal(mut sched_ref_fwd, mut pt_ref, inp.job_id,
+			offered_toks := offer_reply_prefix_to_radix_multimodal(mut sched_ref_fwd, mut pt_ref, inp.job_id,
 				reply_full[..synced_end], st.image_spans, inp.gdn_slot, cfg.page_size)
+			if offered_toks < 0 {
+				eprintln('[engine-synthesis] warn=radix_reply_prefix_offer_failed job_id=${inp.job_id} rc=${offered_toks}')
+			}
 		}
 	}
 	keep_n_mtp := unsynced.len + accepted
@@ -922,7 +1005,14 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		step_toks << next_tok
 		step_txt := if tk := tok_opt { tk.decode(step_toks) } else { '' }
 		if step_txt.len > 0 {
-			if st.tpl_ctrl.active { st.tpl_ctrl.advance_after_model_token(step_txt) } else { _ = st.tpl_ctrl.on_text_emitted(step_txt) }
+			if st.tpl_ctrl.active {
+				st.tpl_ctrl.advance_after_model_token(step_txt)
+			} else {
+				latched_tpl := st.tpl_ctrl.on_text_emitted(step_txt)
+				if latched_tpl.len > 0 {
+					eprintln('[engine-synthesis] template_latched job_id=${inp.job_id} template=${latched_tpl}')
+				}
+			}
 		}
 		if st.tpl_ctrl.active {
 			tpl_before_ff = st.tpl_ctrl
@@ -954,8 +1044,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			if !ff_is_gbnf { st.tpl_ctrl = tpl_before_ff }
 		} else {
 			if ff_is_gbnf {
-				_ = advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-					mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, ff_toks, tok_opt)
+				if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
+					mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, ff_toks, tok_opt) {
+					eprintln('[engine-synthesis] warn=gbnf_ff_advance_failed job_id=${inp.job_id} ff_len=${ff_toks.len}')
+				}
 				if st.gbnf_grammar.is_complete(st.gbnf_state) { st.gbnf_completed = true }
 			}
 			mut ff_positions := []i32{cap: ingest_toks.len}
@@ -972,7 +1064,8 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				mdl.append_dflash2_context_kv([i32(inp.gdn_slot)], [i32(start_pos)], keep_end_mtp)!
 				deferred_dflash_append = false
 			}
-			_ = mdl.forward_step(model.ForwardBatch{
+			// FF-ingest prefill stays eager: graph replay is decode-only by model contract.
+			ff_res := mdl.forward_step(model.ForwardBatch{
 				token_ids: ingest_toks, positions: ff_positions, rope_positions: ff_rope_positions,
 				seq_lens: [i32(ff_start_pos)], block_table: block_table, slot_ids: [i32(inp.gdn_slot)],
 				extra_tokens: ingest_toks.len, sample_last_n: 1, is_prefill: true, staged_gdn: false,
@@ -982,6 +1075,13 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				rng_seed: step_seed, dry_run: is_dry, use_cuda_graph: false,
 				dflash_active: cfg.draft_mode == 'dflash'
 			})!
+			if !is_dry && fwd_state_in.draft_windows != unsafe { nil } && inp.gdn_slot >= 0 {
+				mut dw_ptr := fwd_state_in.draft_windows
+				record_forward_hidden_taps(mut dw_ptr, mdl, inp.gdn_slot, i64(ff_start_pos), ingest_toks.len)
+			}
+			if ingest_toks.len > 0 && ff_res.next_tokens.len == 0 && !is_dry {
+				eprintln('[engine-synthesis] warn=ff_ingest_empty_next_tokens job_id=${inp.job_id} ff_len=${ingest_toks.len}')
+			}
 			if mdl.active_arch.family != .nemochonk && cfg.mtp_draft_tokens > 0 && !is_dry {
 				mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks, ff_positions, block_table, ff_start_pos, is_dry)!
 			}
@@ -1128,4 +1228,40 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		finished:             stop_hit
 	}
 	}
+}
+
+// lm_head_logits_chunk_cap mirrors model.Qwen4ExpModel.forward_step's LM-head
+// chunk capacity bound so callers never index past the single-chunk logits buffer
+// when a prefill spans multiple LM-head chunks.
+fn lm_head_logits_chunk_cap(mdl &model.Qwen4ExpModel, vocab_size int) int {
+	if vocab_size <= 0 {
+		return 0
+	}
+	mut chunk_cap := (32 * 1024 * 1024) / (vocab_size * 4)
+	if chunk_cap < 1 {
+		chunk_cap = 1
+	}
+	if mdl != unsafe { nil } && mdl.prefill_head_alias_plan.enabled
+		&& mdl.prefill_head_alias_plan.aliased {
+		alias_rows := int(mdl.prefill_head_alias_plan.scratch_bytes / (u64(vocab_size) * 2 + 1))
+		if alias_rows > 0 && alias_rows < chunk_cap {
+			chunk_cap = alias_rows
+		}
+	}
+	return chunk_cap
+}
+
+// can_read_full_prompt_logits_row returns true iff row k of mdl.act.logits holds
+// the live, non-overwritten f32 logits for prefill position start_pos + k.
+fn can_read_full_prompt_logits_row(is_dry bool, cuda_enabled bool, logits_ptr voidptr, stream voidptr, vocab_size int, pre_toks_len int, chunk_cap int, start_pos int, k int) bool {
+	if is_dry || !cuda_enabled || logits_ptr == unsafe { nil } || stream == unsafe { nil } {
+		return false
+	}
+	if vocab_size <= 0 || chunk_cap <= 0 || pre_toks_len <= 0 || pre_toks_len > chunk_cap {
+		return false
+	}
+	if k < 0 || k >= pre_toks_len || start_pos + k < 0 {
+		return false
+	}
+	return true
 }

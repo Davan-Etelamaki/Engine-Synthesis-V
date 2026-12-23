@@ -322,7 +322,8 @@ void run_moe_prefill_nvfp4_bit_exact_determinism_case(
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [UNSUPPORTED_ARCH] %s (sm_%d0 < sm_120)\n", name, major);
+        std::fprintf(stderr, "  FAIL: %s requires sm_120+ (got sm_%d0)\n", name, major);
+        ++fails;
         return;
     }
 
@@ -1040,7 +1041,11 @@ void run_moe_prefill_zero_memset_pruned_dirty_guard(const TestArgs& /*args*/, in
     float worst_rel_l2 = 0.0f;
 
     for (int pi = 0; pi < 3; ++pi) {
-        if (paths[pi].need_sm120 && major < 12) continue;
+        if (paths[pi].need_sm120 && major < 12) {
+            std::fprintf(stderr, "  FAIL: NVFP4 prefill determinism path requires sm_120+ (got sm_%d0)\n", major);
+            ++fails;
+            continue;
+        }
         const int32_t rows = paths[pi].rows;
         const size_t out_elems = (size_t)rows * hidden_dim;
         const size_t out_bytes = out_elems * sizeof(half);

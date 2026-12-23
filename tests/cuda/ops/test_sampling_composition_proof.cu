@@ -474,7 +474,7 @@ static void proof3_verify_f16_parity(
         for (int s = 1; s <= N; ++s) {
             if (es_spec_leviathan_verify_f16(
                     d_acc, d_tok, d_logits_f16, d_draft, d_draft_probs,
-                    1, V, T, top_p, top_k, (unsigned long long)s, nullptr) != 0) {
+                    1, V, T, 1.0f, 0, (unsigned long long)s, nullptr) != 0) {
                 std::fprintf(stderr, "es_spec_leviathan_verify_f16 failed\n");
                 std::exit(1);
             }

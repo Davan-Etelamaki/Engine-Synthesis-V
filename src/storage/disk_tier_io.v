@@ -580,10 +580,56 @@ pub fn (mut dt DiskTier) flush_all() !int {
 }
 
 pub fn (mut dt DiskTier) flush_on_unload() int {
-	return dt.flush_all() or {
+	flushed := dt.flush_all() or {
 		eprintln('[disk_tier] flush_on_unload failed: ${err}')
 		return 0
 	}
+	dt.mu.rlock()
+	dir := dt.dir
+	ns_hash := dt.namespace_hash
+	mut active_hashes := []u64{cap: dt.page_index.len}
+	for ph, _ in dt.page_index {
+		active_hashes << ph
+	}
+	mut anchor_hashes := []u64{}
+	for ph, is_anchor in dt.branch_anchors {
+		if is_anchor && ph in dt.page_index {
+			anchor_hashes << ph
+		}
+	}
+	dt.mu.runlock()
+	if dir.len > 0 && os.is_dir(dir) && active_hashes.len > 0 {
+		snap_path := os.join_path(dir, 'boot_prefixes.odir')
+		write_o_direct_snapshot_checked(snap_path, encode_u64_list_le(active_hashes)) or {
+			eprintln('[disk_tier] flush_on_unload snapshot failed (${snap_path}): ${err}')
+		}
+		if anchor_hashes.len > 0 {
+			spill_dir := os.join_path(dir, 'session_spill')
+			os.mkdir_all(spill_dir) or {
+				eprintln('[disk_tier] flush_on_unload mkdir failed (${spill_dir}): ${err}')
+				return flushed
+			}
+			mut vault := new_session_spill_vault(spill_dir)
+			model_fp := '${ns_hash:016x}'
+			mut inputs := []SessionSpillInput{cap: anchor_hashes.len}
+			for ph in anchor_hashes {
+				if payload := dt.read_page(ph) {
+					inputs << SessionSpillInput{
+						session_id:        'anchor_${ph:016x}'
+						model_fingerprint: model_fp
+						token_ids:         []u32{}
+						blocks:            [payload]
+					}
+				}
+			}
+			if inputs.len > 0 {
+				vault.drain_on_sigterm(inputs) or {
+					eprintln('[disk_tier] flush_on_unload anchor drain failed (${spill_dir}): ${err}')
+				}
+			}
+		}
+	}
+	return flushed
 }
 
 pub fn (dt &DiskTier) stats() DiskTierStats {

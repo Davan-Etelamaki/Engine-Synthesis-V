@@ -390,15 +390,32 @@ pub fn discover_exl3_sharded_layers(dir string) !Exl3ShardedLayout {
 	}
 }
 
-// exl3_linear_forward_f16_gpu validates EXL3 dimensions, alignment, pointers,
+// exl3_linear_forward_f16_gpu validates EXL3/EXLR8 dimensions, alignment, pointers,
 // bits_per_weight, and codebook invariants before dispatching to
-// cuda.gemv_exl3_had_f16_scratch. Returns 0 on success or negative error code.
+// cuda.gemv_exl3_had_f16_scratch (codebook_id 0..5) or
+// cuda.exlr8_gemv_had_f16_scratch (codebook_id 6..14). Returns 0 on success or
+// negative error code.
 pub fn exl3_linear_forward_f16_gpu(desc &Exl3LinearDesc, x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, w_f16_scratch voidptr, y voidptr, rows int, stream cuda.Stream) int {
 	if rows <= 0 || desc.in_features <= 0 || desc.out_features <= 0 {
 		return -1
 	}
 	k_dim := desc.in_features
 	n_dim := desc.out_features
+	if desc.codebook_id >= 6 && desc.codebook_id <= 14 {
+		if (k_dim & 127) != 0 || (n_dim & 127) != 0 {
+			return -2
+		}
+		if x == unsafe { nil } || trellis == unsafe { nil } || w_f16_scratch == unsafe { nil }
+			|| y == unsafe { nil } {
+			return -7
+		}
+		if suh == unsafe { nil } || svh == unsafe { nil } || work_x == unsafe { nil } {
+			return -8
+		}
+		return cuda.exlr8_gemv_had_f16_scratch(x, trellis, suh, svh, work_x, w_f16_scratch, y,
+			i32(rows), i32(k_dim), i32(n_dim), i32(desc.bits_per_weight), i32(desc.codebook_id),
+			i32(0), stream)
+	}
 	if (k_dim & 15) != 0 || (n_dim & 15) != 0 {
 		return -2
 	}

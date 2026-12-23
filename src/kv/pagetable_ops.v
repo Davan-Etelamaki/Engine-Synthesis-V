@@ -28,6 +28,16 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.seq_lens = map[int]int{}
 	pt.seq_hashes = map[int]u64{}
 	pt.page_bounds = map[int]QuestPageBounds{}
+	pt.page_token_keys.clear()
+	pt.prefix_store_failures = 0
+	pt.retrieval_query.clear()
+	for mut old_pool in pt.vmm_tx_pools {
+		old_pool.close()
+	}
+	pt.vmm_tx_pools = []VmmAtomicTxPool{}
+	pt.vmm_tx_page_bytes = 0
+	pt.vmm_tx_layers = 0
+	pt.vmm_tx_geometry_key = 0
 	pt.photon_hier.reset()
 	pt.disk_synced_queue.clear()
 	pt.disk_synced_head = 0
@@ -45,8 +55,15 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.host_chats_pool = new_host_chats_pool_bytes(pt.host_chats_pool.max_bytes)
 	pt.vmm_pool.close()
 	eff_ps := if pt.page_size > 0 { pt.page_size } else { 256 }
-	vmm_bytes := compute_vmm_pool_bytes(pt.kv_codec, n, eff_ps, pt.vmm_num_kv_layers,
-		pt.vmm_num_kv_heads, pt.vmm_head_dim)
+	bpt := pt.bytes_per_token(pt.vmm_num_kv_layers, pt.vmm_num_kv_heads, pt.vmm_head_dim)
+	bpt_ceil := if bpt <= 0.0 {
+		u64(0)
+	} else if bpt > f64(i64(bpt)) {
+		u64(i64(bpt) + 1)
+	} else {
+		u64(i64(bpt))
+	}
+	vmm_bytes := u64(n) * u64(eff_ps) * bpt_ceil
 	pt.vmm_pool = new_elastic_vmm_pool(vmm_bytes)
 }
 
@@ -214,6 +231,7 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	pt.pages[pid].gdsf_base_l = 0.0
 	pt.pages[pid].data = []u8{}
 	pt.page_bounds.delete(pid)
+	pt.page_token_keys.delete(pid)
 	pt.provenance.invalidate_page(pid)
 	if pt.on_free_page != unsafe { nil } {
 		pt.on_free_page(pid)
@@ -255,6 +273,10 @@ pub fn (mut pt PageTable) unseal_page(pid int) bool {
 }
 
 pub fn (mut pt PageTable) create_snapshot(page_ids []int, num_toks int, gdn_slot int) int {
+	return pt.create_snapshot_with_milestone(page_ids, num_toks, gdn_slot, -1)
+}
+
+pub fn (mut pt PageTable) create_snapshot_with_milestone(page_ids []int, num_toks int, gdn_slot int, gdn_milestone_id int) int {
 	mut valid_pids := []int{cap: page_ids.len}
 	mut snap_h := u64(0)
 	for pid in page_ids {
@@ -268,11 +290,12 @@ pub fn (mut pt PageTable) create_snapshot(page_ids []int, num_toks int, gdn_slot
 	id := pt.next_snap_id
 	pt.next_snap_id++
 	pt.snapshots[id] = Snapshot{
-		id:       id
-		page_ids: valid_pids
-		num_toks: num_toks
-		gdn_slot: gdn_slot
-		phash:    snap_h
+		id:               id
+		page_ids:         valid_pids
+		num_toks:         num_toks
+		gdn_slot:         gdn_slot
+		gdn_milestone_id: gdn_milestone_id
+		phash:            snap_h
 	}
 	pt.recurrent_tape.record(.ssm_tape, num_toks, []f32{})
 	return id
@@ -661,4 +684,61 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 	pt.photon_hier.rewind(num_tokens)
 	_ = pt.recurrent_tape.rewind_to(new_len)
 	return new_len
+}
+
+// finalize_host_h2d_restore completes an async H2D host-tier restore after the
+// caller's device finish hook succeeds, achieving tier-removal parity with
+// restore_page / promote_from_ram.
+pub fn (mut pt PageTable) finalize_host_h2d_restore(phash u64, pid int, is_sink bool) {
+	mut was_sink := is_sink
+	mut tok_count := 0
+	if rp := pt.ram_pages[phash] {
+		was_sink = rp.was_sink || is_sink
+		tok_count = rp.tok_count
+		pt.ram_delete_page(phash)
+	}
+	pt.host_kv_pool.remove_page(phash, 0)
+	if pid >= 0 && pid < pt.pages.len {
+		if tok_count > 0 {
+			pt.pages[pid].tok_count = tok_count
+		}
+		if was_sink && pt.sealkv_enabled {
+			pt.pages[pid].state = .fp16_sink
+		}
+	}
+}
+
+pub fn (mut q BranchWriteBehindQueue) enqueue(fence_id u64, branch_id u64, stamp PageStamp, payload []u8) u64 {
+	tid := q.next_task_id
+	q.next_task_id++
+	q.pending << BranchWriteTask{
+		task_id:   tid
+		fence_id:  fence_id
+		branch_id: branch_id
+		stamp:     stamp
+		payload:   payload.clone()
+	}
+	return tid
+}
+
+pub fn (mut q BranchWriteBehindQueue) cancel_fence(fence_id u64) {
+	q.cancelled_fence[fence_id] = true
+}
+
+pub fn (mut q BranchWriteBehindQueue) drain_valid(prov &PageProvenanceTable) []BranchWriteTask {
+	mut ready := []BranchWriteTask{}
+	for t in q.pending {
+		if q.cancelled_fence[t.fence_id] or { false } {
+			q.cancelled_count++
+			continue
+		}
+		if !prov.verify_stamp(t.stamp) {
+			q.cancelled_count++
+			continue
+		}
+		ready << t
+		q.committed_count++
+	}
+	q.pending.clear()
+	return ready
 }

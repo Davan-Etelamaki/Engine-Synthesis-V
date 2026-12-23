@@ -405,7 +405,6 @@ mut:
 	mu sync.Mutex
 pub mut:
 	mode            PowerMode = .auto_mode
-	last_temp_c     int
 	smoothed_temp_c f32
 	throttled_steps u64
 	has_sample      bool
@@ -416,7 +415,6 @@ pub fn (mut ecu AdaptiveEcu) evaluate(temp_c int, active_batch int, is_prefill b
 	defer {
 		ecu.mu.unlock()
 	}
-	ecu.last_temp_c = temp_c
 	if !ecu.has_sample {
 		ecu.smoothed_temp_c = f32(temp_c)
 		ecu.has_sample = true

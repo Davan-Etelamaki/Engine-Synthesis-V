@@ -105,7 +105,16 @@ for spec in "${METRIC_SPECS[@]}"; do
   }')"
   IFS='|' read -r delta verdict <<<"$res"
   sign=""
-  awk -v d="$delta" 'BEGIN{exit !(d > 0)}' && sign="+" || true
+  awk_rc=0
+  if awk -v d="$delta" 'BEGIN{exit !(d > 0)}'; then
+    sign="+"
+  else
+    awk_rc=$?
+    if [[ "${awk_rc}" -ge 2 ]]; then
+      echo "ERROR: awk comparison failed rc=${awk_rc} for delta=${delta}" >&2
+      exit 1
+    fi
+  fi
   printf '| `%s` (%s) | %.2f | %.2f | %s%s%% | **%s** |\n' "$key" "$unit" "$bval" "$cval" "$sign" "$delta" "$verdict"
   if [[ "$verdict" == "REGRESSION" ]]; then
     regressions=$((regressions + 1))
@@ -130,7 +139,16 @@ if [[ -n "$stage_keys" ]]; then
     [[ "$sb" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ && "$sc" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]] || continue
     sdelta="$(awk -v b="$sb" -v c="$sc" 'BEGIN { if (b == 0) printf "%.2f", (c == 0 ? 0.0 : 100.0); else printf "%.2f", ((c - b) / b) * 100.0 }')"
     ssign=""
-    awk -v d="$sdelta" 'BEGIN{exit !(d > 0)}' && ssign="+" || true
+    awk_rc=0
+    if awk -v d="$sdelta" 'BEGIN{exit !(d > 0)}'; then
+      ssign="+"
+    else
+      awk_rc=$?
+      if [[ "${awk_rc}" -ge 2 ]]; then
+        echo "ERROR: awk comparison failed rc=${awk_rc} for stage delta=${sdelta}" >&2
+        exit 1
+      fi
+    fi
     printf '| `%s` | %.3f | %.3f | %s%s%% |\n' "$sk" "$sb" "$sc" "$ssign" "$sdelta"
   done <<<"$stage_keys"
 fi

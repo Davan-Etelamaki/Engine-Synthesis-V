@@ -105,7 +105,10 @@ fn (ve &VisionEncoder) pinned_f16_ptr(name string) voidptr {
 		return unsafe { nil }
 	}
 	loc := ve.find_loc(name) or { return unsafe { nil } }
-	if loc.meta.dtype != 'F16' && loc.meta.dtype != 'BF16' {
+	if loc.meta.dtype != 'F16' && loc.meta.dtype != loader.fitq_decoded_dtype {
+		return unsafe { nil }
+	}
+	if loc.meta.dtype == loader.fitq_decoded_dtype && (loc.meta.length % 2) != 0 {
 		return unsafe { nil }
 	}
 	return ve.device_ptrs[name] or { unsafe { nil } }
@@ -115,6 +118,24 @@ fn (ve &VisionEncoder) resolve_bf16_ptr(name string, dst voidptr, cap u64, strea
 	p := ve.pinned_bf16_ptr(name)
 	if p != unsafe { nil } {
 		return p
+	}
+	if loc := ve.find_loc(name) {
+		if loc.meta.dtype == loader.fitq_decoded_dtype {
+			pf16 := ve.device_ptrs[name] or {
+				return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer')
+			}
+			if pf16 == unsafe { nil } || (loc.meta.length % 2) != 0 {
+				return error('FITQ_DECODED vision tensor ${name} has invalid preloaded pointer/length')
+			}
+			if u64(loc.meta.length) > cap {
+				return error('vision weight scratch overflow for ${name}: need ${loc.meta.length}, cap ${cap}')
+			}
+			rc := cuda.vision_f16_to_bf16(dst, pf16, int(loc.meta.length / 2), stream)
+			if rc != 0 {
+				return error('vision_f16_to_bf16 failed for FITQ_DECODED ${name}: rc=${rc}')
+			}
+			return dst
+		}
 	}
 	ve.load_dense_bf16_into(name, dst, cap, stream)!
 	return dst
@@ -152,6 +173,9 @@ fn (ve &VisionEncoder) find_loc(name string) ?loader.TensorLoc {
 
 fn (ve &VisionEncoder) load_tensor_f32_host(name string) ![]f32 {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
+	if loc.meta.dtype == loader.fitq_decoded_dtype && !cuda.is_cuda_enabled() {
+		return error('FITQ_DECODED vision tensor ${name} requires CUDA preloaded f16 pointer; raw payload read refused')
+	}
 	if cuda.is_cuda_enabled() {
 		p := ve.pinned_f16_ptr(name)
 		if p != unsafe { nil } && loc.meta.length > 0 && (loc.meta.length % 2) == 0 {
@@ -171,6 +195,9 @@ fn (ve &VisionEncoder) load_tensor_f32_host(name string) ![]f32 {
 			}
 			return out
 		}
+	}
+	if loc.meta.dtype == loader.fitq_decoded_dtype {
+		return error('FITQ_DECODED vision tensor ${name} requires a preloaded CUDA f16 device pointer; raw payload read refused')
 	}
 	raw := loader.read_tensor_loc_bytes(loc)!
 	match loc.meta.dtype {
@@ -241,6 +268,9 @@ fn (mut ws VisionWeightScratch) free_all() {
 
 fn (ve &VisionEncoder) load_dense_f16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
+	if loc.meta.dtype == loader.fitq_decoded_dtype {
+		return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer; raw payload read refused')
+	}
 	raw := loader.read_tensor_loc_bytes(loc)!
 	match loc.meta.dtype {
 		'F16' {
@@ -301,6 +331,9 @@ fn f32_to_bf16_bits_rn(v f32) u16 {
 
 fn (ve &VisionEncoder) load_dense_bf16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
+	if loc.meta.dtype == loader.fitq_decoded_dtype {
+		return error('FITQ_DECODED vision tensor ${name} has no preloaded f16 device pointer; raw payload read refused')
+	}
 	raw := loader.read_tensor_loc_bytes(loc)!
 	match loc.meta.dtype {
 		'BF16' {
@@ -501,11 +534,48 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 	}
 }
 
+fn (mut ve VisionEncoder) cached_encoder_tokens_for_hit(cached EncodedImageTokens, img_hash u64, content_key string) !EncodedImageTokens {
+	if !ve.encoder_cache.register_image_alias(img_hash, content_key) {
+		return error('VisionEncoderCache alias registration failed for image ${img_hash:x}')
+	}
+	if cached.img_hash == img_hash {
+		return cached
+	}
+	return encoded_image_tokens_with_hash(cached, img_hash)
+}
+
+// cache_raw_image records the owned raw image bytes in the live MultimodalCache
+// raw-image tier keyed by the config/model/precision-bound content digest, reusing
+// an existing raw entry (and validating its token count) when the same raw image is
+// encoded again. A raw-tier rejection (e.g. over sysmem budget) is non-fatal to the
+// token embedding path and is reported as a structured warning.
+fn (mut ve VisionEncoder) cache_raw_image(raw []u8, result EncodedImageTokens) ! {
+	precision := if ve.vcfg.is_pixtral { 'bf16' } else { 'fp16' }
+	raw_key := vision_image_content_digest(ve.model_dir, precision, raw, ve.vcfg)
+	mut present := false
+	if prev_tokens := ve.cache.get_image_tokens(raw_key) {
+		if _ := ve.cache.get_image_ptr(raw_key) {
+			if prev_tokens != result.num_tokens {
+				return error('multimodal raw image cache token mismatch for key ${raw_key}: cached=${prev_tokens} encoded=${result.num_tokens}')
+			}
+			present = true
+		}
+	}
+	if !present {
+		if !ve.cache.insert_owned_image(raw_key, result.num_tokens, raw) {
+			eprintln('[vision] WARN: multimodal raw image cache rejected key=${raw_key} bytes=${raw.len}')
+		}
+	}
+}
+
 pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	// Zero-transfer hash-only image reference (`es-sha256:<64-hex>`): resolve directly
 	// from MultimodalCache without network fetch, base64 decode, or GPU ViT execution.
 	if sha_hex := parse_content_sha256_ref(url) {
 		if cached := ve.cache.get_embeds_by_sha256(sha_hex) {
+			if cached.img_hash == 0 || !ve.encoder_cache.ensure_image_tokens_resident(cached) {
+				return error('es-sha256:${sha_hex} cached tokens cannot be pinned in VisionEncoderCache')
+			}
 			return cached
 		}
 		return error('es-sha256:${sha_hex} not found in multimodal cache (cache miss; resend full image)')
@@ -518,7 +588,14 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	img_hash := fnv1a_hash_bytes(raw)
 	sha_hex := compute_image_sha256_hex(raw)
 	if cached := ve.cache.get_embeds(img_hash) {
+		if cached.img_hash != img_hash {
+			return error('multimodal cache token identity mismatch for image ${img_hash:x}')
+		}
+		if !ve.encoder_cache.ensure_image_tokens_resident(cached) {
+			return error('multimodal cached tokens cannot be pinned in VisionEncoderCache for image ${img_hash:x}')
+		}
 		ve.cache.register_sha256(sha_hex, img_hash)
+		ve.cache_raw_image(raw, cached)!
 		return cached
 	}
 	if !cuda.is_cuda_enabled() {
@@ -552,10 +629,20 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	seq_len := grid_t * grid_h * grid_w
 
 	// Check content-hash VisionEncoderCache before locking GPU or launching vision tower.
-	content_key := vision_patch_content_hash_with_config(grid_h, grid_w, img.rgb, vcfg)
+	// The canonical key uses FP16 patch content, matching the packed GPU path.
+	identity := vision_cache_identity_digest(ve.model_dir, if ve.vcfg.is_pixtral { 'bf16' } else { 'fp16' }, vcfg)
+	patches_f16, _, pre_gh, pre_gw := preprocess_qwen3_vl_image(img, vcfg)!
+	if pre_gh != grid_h || pre_gw != grid_w {
+		return error('vision preprocess geometry mismatch: ${pre_gh}x${pre_gw} vs ${grid_h}x${grid_w}')
+	}
+	content_key := vision_image_content_key(identity, grid_h, grid_w, patches_f16, vcfg)
 	if cached_enc := ve.encoder_cache.get(content_key) {
-		ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
-		return cached_enc
+		hit := ve.cached_encoder_tokens_for_hit(cached_enc, img_hash, content_key)!
+		if !ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, hit) {
+			return error('multimodal embedding cache rejected cached encoder tokens for image ${img_hash:x}')
+		}
+		ve.cache_raw_image(raw, hit)!
+		return hit
 	}
 
 	ve.gpu_mu.lock()
@@ -578,7 +665,6 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 
 	// Prefer fused GPU bicubic resize + normalize + spatial-merge patchify kernel.
 	mut gpu_patchified := false
-	mut patch_content_key := content_key
 	if img.rgb.len == img.width * img.height * 3 {
 		d_rgb := cuda.malloc_device(u64(img.rgb.len)) or { unsafe { nil } }
 		if d_rgb != unsafe { nil } {
@@ -605,12 +691,6 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 		}
 	}
 	if !gpu_patchified {
-		patches_f16, _, _, _ := preprocess_qwen3_vl_image(img, vcfg)!
-		patch_content_key = vision_patch_f16_content_hash_with_config(grid_h, grid_w, patches_f16, vcfg)
-		if cached_enc := ve.encoder_cache.get(patch_content_key) {
-			ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
-			return cached_enc
-		}
 		if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2, cuda.cuda_memcpy_host_to_device, stream) != 0 {
 			return error('H2D copy failed for vision patches')
 		}
@@ -618,11 +698,16 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 
 	result := ve.encode_device_patches_gpu(d_patches, grid_t, grid_h, grid_w, img_hash, stream)!
 	stream_synced = true
-	ve.encoder_cache.put(content_key, result)
-	if patch_content_key != content_key {
-		ve.encoder_cache.put(patch_content_key, result)
+	if result.img_hash != img_hash {
+		return error('encode_image_gpu: token img_hash ${result.img_hash} != raw content hash ${img_hash}')
 	}
-	ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, result)
+	if !ve.encoder_cache.put(content_key, result) {
+		return error('VisionEncoderCache put failed for image ${img_hash:x}')
+	}
+	if !ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, result) {
+		return error('multimodal embedding cache rejected encoded tokens for image ${img_hash:x}')
+	}
+	ve.cache_raw_image(raw, result)!
 	return result
 }
 
@@ -1126,6 +1211,91 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 }
 
 // Packed multi-image ViT batching entry point using VitPackedInputLayout and VisionEncoderCache.
+// encode_images_gpu is the production multi-image encode entry point: it fetches and
+// decodes the URL list, serves MultimodalCache hits in order, and runs the packed batched
+// vision tower encode for all cache misses.
+pub fn (mut ve VisionEncoder) encode_images_gpu(urls []string) ![]EncodedImageTokens {
+	if urls.len == 0 {
+		return error('VisionEncoder.encode_images_gpu requires at least one image url')
+	}
+	if urls.len == 1 {
+		return [ve.encode_image_gpu(urls[0])!]
+	}
+	if !cuda.is_cuda_enabled() {
+		return error('VisionEncoder.encode_images_gpu requires CUDA build')
+	}
+	if !ve.vidx.has_vision() {
+		return error('model has no vision tower tensors')
+	}
+	mut resolved := []?EncodedImageTokens{len: urls.len}
+	mut hashes := []u64{len: urls.len}
+	mut shas := []string{len: urls.len}
+	mut missing_imgs := []DecodedImage{cap: urls.len}
+	mut missing_hashes := []u64{cap: urls.len}
+	mut missing_idx := []int{cap: urls.len}
+	for i, url in urls {
+		if sha_hex := parse_content_sha256_ref(url) {
+			if cached := ve.cache.get_embeds_by_sha256(sha_hex) {
+				if cached.img_hash == 0 || !ve.encoder_cache.ensure_image_tokens_resident(cached) {
+					return error('es-sha256:${sha_hex} cached tokens cannot be pinned in VisionEncoderCache')
+				}
+				resolved[i] = cached
+				continue
+			}
+			return error('es-sha256:${sha_hex} not found in multimodal cache (cache miss; resend full image)')
+		}
+		if url.trim_space().to_lower().starts_with('es-sha256:') {
+			return error('malformed es-sha256 image reference: expected 64 hex characters')
+		}
+		mime, raw := fetch_image_bytes(url)!
+		img_hash := fnv1a_hash_bytes(raw)
+		sha_hex := compute_image_sha256_hex(raw)
+		hashes[i] = img_hash
+		shas[i] = sha_hex
+		if cached := ve.cache.get_embeds(img_hash) {
+			if cached.img_hash != img_hash {
+				return error('multimodal cache token identity mismatch for image ${img_hash:x}')
+			}
+			if !ve.encoder_cache.ensure_image_tokens_resident(cached) {
+				return error('multimodal cached tokens cannot be pinned in VisionEncoderCache for image ${img_hash:x}')
+			}
+			ve.cache.register_sha256(sha_hex, img_hash)
+			resolved[i] = cached
+			continue
+		}
+		img := decode_image_bytes_with_stream(mime, raw, 0, 0, unsafe { nil })!
+		missing_idx << i
+		missing_imgs << img
+		missing_hashes << img_hash
+	}
+	if missing_imgs.len > 0 {
+		precision := if ve.vcfg.is_pixtral { VitComputePrecision.bf16 } else { VitComputePrecision.fp16 }
+		encoded := ve.encode_images_packed_gpu_with_hashes(missing_imgs, precision, missing_hashes)!
+		if encoded.len != missing_imgs.len {
+			return error('encode_images_gpu: packed encode returned ${encoded.len} results for ${missing_imgs.len} images')
+		}
+		for j, tok in encoded {
+			idx := missing_idx[j]
+			// Single-image encode_image_gpu identifies tokens by fnv1a(raw-file-bytes); the
+			// multi-image path must expose the exact same identity so cache lookups and
+			// pin_rows_for_image(entry.img_hash) resolve identically for the same image.
+			if tok.img_hash != hashes[idx] {
+				return error('encode_images_gpu: packed encode returned img_hash ${tok.img_hash} != content hash ${hashes[idx]}')
+			}
+			resolved[idx] = tok
+			if !ve.cache.insert_embeds_with_sha256(hashes[idx], shas[idx], tok) {
+				return error('multimodal embedding cache rejected packed tokens for image ${hashes[idx]:x}')
+			}
+		}
+	}
+	mut out := []EncodedImageTokens{cap: urls.len}
+	for item in resolved {
+		tok := item or { return error('encode_images_gpu: missing encoded image result') }
+		out << tok
+	}
+	return out
+}
+
 pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, precision VitComputePrecision) ![]EncodedImageTokens {
 	// Honor VitComputePrecision explicitly instead of ignoring it.
 	match precision {
@@ -1145,16 +1315,29 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 	}
 	layout := build_vit_packed_layout(imgs, ve.vcfg, precision)!
 	out_h := ve.vcfg.out_hidden_size
-	mut slice_keys := []u64{len: layout.slices.len}
+	mut slice_keys := []string{len: layout.slices.len}
 	mut cached_results := []?EncodedImageTokens{len: layout.slices.len}
 	mut all_hits := true
+	prec_name := match precision {
+		.fp16 { 'fp16' }
+		.bf16 { 'bf16' }
+		.fp8_e4m3 { 'fp8_e4m3' }
+	}
+	packed_identity := vision_cache_identity_digest(ve.model_dir, prec_name, ve.vcfg)
 	for i, sl in layout.slices {
 		p_start := sl.patch_offset * layout.patch_dim
 		p_end := (sl.patch_offset + sl.patch_len) * layout.patch_dim
-		key := vision_patch_f16_content_hash_with_config(sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end], ve.vcfg)
+		key := vision_image_content_key(packed_identity, sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end], ve.vcfg)
 		slice_keys[i] = key
 		if hit := ve.encoder_cache.get(key) {
-			cached_results[i] = hit
+			if !ve.encoder_cache.register_image_alias(sl.img_hash, key) {
+				return error('VisionEncoderCache packed alias registration failed for slice ${i}')
+			}
+			cached_results[i] = if hit.img_hash == sl.img_hash {
+				hit
+			} else {
+				encoded_image_tokens_with_hash(hit, sl.img_hash)
+			}
 		} else {
 			all_hits = false
 		}
@@ -1218,7 +1401,9 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 		patch_byte_off := u64(sl.patch_offset) * u64(layout.patch_dim) * 2
 		d_slice := voidptr(u64(d_patches) + patch_byte_off)
 		tok := ve.encode_device_patches_gpu(d_slice, sl.grid_t, sl.grid_h, sl.grid_w, sl.img_hash, stream)!
-		ve.encoder_cache.put(slice_keys[i], tok)
+		if !ve.encoder_cache.put(slice_keys[i], tok) {
+			return error('VisionEncoderCache packed put failed for slice ${i}')
+		}
 		packed_embeds << tok.embeds_f16
 		resolved << tok
 	}
@@ -1235,6 +1420,62 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 			deepstack_layers:   resolved[i].deepstack_layers.clone()
 			deepstack_features: resolved[i].deepstack_features.clone()
 		}
+	}
+	return out
+}
+
+// encode_images_packed_gpu_with_hashes runs the core packed encoder and rewrites
+// each token's caller-visible identity to the raw-file content hash, registering the
+// raw identity as an additional alias of the exact content-key entry (never touching
+// sibling entries that share decoded pixels).
+fn (mut ve VisionEncoder) encode_images_packed_gpu_with_hashes(imgs []DecodedImage, precision VitComputePrecision, img_hashes []u64) ![]EncodedImageTokens {
+	encoded := ve.encode_images_packed_gpu(imgs, precision)!
+	if img_hashes.len == 0 {
+		return encoded
+	}
+	if img_hashes.len != encoded.len {
+		return error('encode_images_packed_gpu: hash batch len ${img_hashes.len} does not match image count ${encoded.len}')
+	}
+	layout := build_vit_packed_layout(imgs, ve.vcfg, precision)!
+	if layout.slices.len != encoded.len {
+		return error('encode_images_packed_gpu: layout slice count ${layout.slices.len} does not match image count ${encoded.len}')
+	}
+	prec_name := match precision {
+		.fp16 { 'fp16' }
+		.bf16 { 'bf16' }
+		.fp8_e4m3 { 'fp8_e4m3' }
+	}
+	packed_identity := vision_cache_identity_digest(ve.model_dir, prec_name, ve.vcfg)
+	mut out := []EncodedImageTokens{cap: encoded.len}
+	for i, tok in encoded {
+		new_hash := img_hashes[i]
+		if new_hash == 0 {
+			return error('encode_images_packed_gpu: zero content hash for image ${i}')
+		}
+		sl := layout.slices[i]
+		p_start := sl.patch_offset * layout.patch_dim
+		p_end := (sl.patch_offset + sl.patch_len) * layout.patch_dim
+		key := vision_image_content_key(packed_identity, sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end], ve.vcfg)
+		if !ve.encoder_cache.register_image_alias(new_hash, key) {
+			return error('encode_images_packed_gpu: failed to register raw identity ${new_hash:x} for content key')
+		}
+		if tok.img_hash == new_hash {
+			out << tok
+			continue
+		}
+		rewritten := EncodedImageTokens{
+			embeds_f16:         tok.embeds_f16
+			num_tokens:         tok.num_tokens
+			hidden_size:        tok.hidden_size
+			grid_t:             tok.grid_t
+			grid_h:             tok.grid_h
+			grid_w:             tok.grid_w
+			img_hash:           new_hash
+			embeddings:         tok.embeddings
+			deepstack_layers:   tok.deepstack_layers
+			deepstack_features: tok.deepstack_features
+		}
+		out << rewritten
 	}
 	return out
 }

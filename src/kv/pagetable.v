@@ -1,5 +1,6 @@
 module kv
 
+import config
 import math
 import storage
 
@@ -54,12 +55,13 @@ pub mut:
 
 pub struct Snapshot {
 pub:
-	id       int
-	page_ids []int
-	num_toks int
-	gdn_slot int
-	seq_id   int = -1
-	phash    u64
+	id               int
+	page_ids         []int
+	num_toks         int
+	gdn_slot         int
+	gdn_milestone_id int = -1
+	seq_id           int = -1
+	phash            u64
 }
 
 pub struct DuoAttnConfig {
@@ -262,6 +264,10 @@ pub mut:
 	restores              u64
 	sys_stash             map[string]PinnedSysEntry
 	pinned_sys_pages      map[int]int
+	// page_token_keys stores the real prompt token slice for each live page at
+	// insert/restore time; retrieval bounds are derived only from this key.
+	page_token_keys       map[int][]u32
+	prefix_store_failures u64
 	user_branch_pages     map[int]bool
 	provenance            PageProvenanceTable
 	prefix_ring           DoubleBufferedPrefixRing
@@ -276,6 +282,18 @@ pub mut:
 	disk_synced_head      int
 	host_kv_owners        map[u64]HostKvOwnerLoc
 	pending_ram_demotions []u64
+	// vmm_tx_pools holds one VmmAtomicTxPool per KV layer, sized from the live
+	// PageTable page geometry and bounded by the live ElasticVmmPool capacity.
+	// Multi-layer page allocation runs through vmm_multipool_allocate_atomic so
+	// a failed layer transaction never commits partial layer state.
+	vmm_tx_pools        []VmmAtomicTxPool
+	vmm_tx_page_bytes   u64
+	vmm_tx_layers       int
+	vmm_tx_geometry_key u64
+	// retrieval_query is the live prompt query vector projected into the same
+	// token-feature space as PageTable.page_bounds; eviction consults it through
+	// score_page_quest.
+	retrieval_query []f32
 }
 
 fn compute_vmm_pool_bytes(codec KvCodec, num_pages int, page_size int, kv_layers int, kv_heads int, head_dim int) u64 {
@@ -298,7 +316,7 @@ pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_r
 		free_list << (num_pages - 1 - i)
 	}
 	vmm_bytes := compute_vmm_pool_bytes(.nvfp4, num_pages, eff_ps, 12, 4, 256)
-	return PageTable{
+	mut pt := PageTable{
 		page_size:         eff_ps
 		kv_codec:          .nvfp4
 		photon_hier:       new_photon_hierarchy(PhotonConfig{})
@@ -320,6 +338,7 @@ pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_r
 		disk_pages:        map[u64]ArchivedPage{}
 		sys_stash:         map[string]PinnedSysEntry{}
 		pinned_sys_pages:  map[int]int{}
+		page_token_keys:   map[int][]u32{}
 		user_branch_pages: map[int]bool{}
 		provenance:        new_page_provenance_table()
 		prefix_ring:       new_double_buffered_prefix_ring(prefix_ring_slot_bytes)
@@ -330,6 +349,8 @@ pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_r
 		response_cache:    new_response_cache(256)
 		host_kv_owners:    map[u64]HostKvOwnerLoc{}
 	}
+	pt.apply_kv_policy_config(config.RuntimeConfig{})
+	return pt
 }
 
 pub fn (mut pt PageTable) set_kv_codec(raw string) {
@@ -355,6 +376,32 @@ pub fn (mut pt PageTable) configure_host_chats(sysmem_recurrent_mb int) {
 	pt.host_chats_pool = new_host_chats_pool(sysmem_recurrent_mb)
 }
 
+// apply_kv_policy_config copies the RuntimeConfig KV policy knobs onto the
+// live PageTable so server boot and hot knob updates share one mapping.
+pub fn (mut pt PageTable) apply_kv_policy_config(cfg config.RuntimeConfig) {
+	pt.duo_attn = DuoAttnConfig{
+		enabled:              cfg.duo_attn_enabled
+		retrieval_head_ratio: cfg.duo_attn_retrieval_head_ratio
+		sink_tokens:          cfg.duo_attn_sink_tokens
+		window_tokens:        cfg.duo_attn_window_tokens
+	}
+	pt.snap_kv = SnapKvConfig{
+		enabled:    cfg.snap_kv_enabled
+		obs_window: cfg.snap_kv_obs_window
+		keep_ratio: cfg.snap_kv_keep_ratio
+	}
+	pt.pyramid_kv = PyramidKvConfig{
+		enabled:     cfg.pyramid_kv_enabled
+		num_layers:  cfg.pyramid_kv_num_layers
+		base_budget: cfg.pyramid_kv_base_budget
+		top_ratio:   cfg.pyramid_kv_top_ratio
+	}
+	pt.asym_cache = AsymCacheConfig{
+		enabled:          cfg.asym_cache_enabled
+		tile_align_pages: cfg.asym_cache_tile_align_pages
+	}
+}
+
 pub fn (mut pt PageTable) configure_runtime_knobs(kv_codec_raw string, dual_stream_dma bool, kva_split_layer int, prefill_head_alias bool, photon_enabled bool) {
 	pt.set_kv_codec(kv_codec_raw)
 	pt.dual_stream_dma = dual_stream_dma
@@ -365,8 +412,402 @@ pub fn (mut pt PageTable) configure_runtime_knobs(kv_codec_raw string, dual_stre
 
 pub fn (mut pt PageTable) close_pools() {
 	pt.host_kv_pool.free_all()
+	for mut tx_pool in pt.vmm_tx_pools {
+		tx_pool.close()
+	}
+	pt.vmm_tx_pools = []VmmAtomicTxPool{}
+	pt.vmm_tx_layers = 0
+	pt.vmm_tx_page_bytes = 0
+	pt.vmm_tx_geometry_key = 0
 	pt.vmm_pool.close()
 }
+
+
+// vmm_tx_layer_page_bytes computes the physical byte footprint of one model
+// KV layer for one logical PageTable page from the live codec/head geometry.
+pub fn (pt &PageTable) vmm_tx_layer_page_bytes() u64 {
+	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
+	heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 4 }
+	dim := if pt.vmm_head_dim > 0 { pt.vmm_head_dim } else { 256 }
+	bpt := kv_codec_bytes_per_token(pt.kv_codec, 1, heads, dim)
+	per_page := math.ceil(bpt * f64(ps))
+	if per_page <= 0.0 {
+		return u64(0)
+	}
+	return u64(per_page)
+}
+
+fn (pt &PageTable) vmm_tx_geometry_key(layers int, page_bytes u64) u64 {
+	return (u64(layers) * 0x9e3779b97f4a7c15) ^ (page_bytes * 0xbf58476d1ce4e5b9)
+		^ u64(pt.pages.len)
+}
+
+fn (pt &PageTable) vmm_tx_layer_budget(page_bytes u64) u64 {
+	layers := if pt.vmm_num_kv_layers > 0 { pt.vmm_num_kv_layers } else { 1 }
+	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
+	mut total := compute_vmm_pool_bytes(pt.kv_codec, pt.pages.len, ps, pt.vmm_num_kv_layers,
+		pt.vmm_num_kv_heads, pt.vmm_head_dim)
+	if pt.vmm_pool.max_slabs > 0 {
+		cap_bytes := u64(pt.vmm_pool.max_slabs) * pt.vmm_pool.slab_bytes
+		if cap_bytes > 0 && (total == 0 || cap_bytes < total) {
+			total = cap_bytes
+		}
+	}
+	mut per_layer := total / u64(layers)
+	min_budget := page_bytes * u64(layers)
+	if per_layer < min_budget {
+		per_layer = min_budget
+	}
+	return per_layer
+}
+
+// ensure_vmm_tx_pools builds one VmmAtomicTxPool per live KV layer from the
+// PageTable page geometry and ElasticVmmPool capacity. Every pool is configured
+// with an explicit clean VmmFaultInjection so a rebuilt geometry never inherits
+// stale fault state.
+pub fn (mut pt PageTable) ensure_vmm_tx_pools() ! {
+	page_bytes := pt.vmm_tx_layer_page_bytes()
+	layers := if pt.vmm_num_kv_layers > 0 { pt.vmm_num_kv_layers } else { 1 }
+	key := pt.vmm_tx_geometry_key(layers, page_bytes)
+	// A latched failure or quarantine is permanent for the lifetime of the
+	// PageTable: never clear it or rebuild pools over quarantined pages.
+	for p in pt.vmm_tx_pools {
+		if p.transaction_failed || p.quarantined_page_ids.len > 0 {
+			return error('vmm transaction pool is latched or quarantined; refusing reinitialization')
+		}
+	}
+	if pt.vmm_tx_pools.len == layers && pt.vmm_tx_layers == layers && pt.vmm_tx_page_bytes == page_bytes
+		&& pt.vmm_tx_geometry_key == key {
+		return
+	}
+	for mut old in pt.vmm_tx_pools {
+		old.close()
+	}
+	pt.vmm_tx_pools = []VmmAtomicTxPool{}
+	pt.vmm_tx_layers = layers
+	pt.vmm_tx_page_bytes = page_bytes
+	pt.vmm_tx_geometry_key = key
+	if pt.pages.len == 0 || page_bytes == 0 {
+		return error('invalid vmm transaction geometry: pages=${pt.pages.len} page_bytes=${page_bytes}')
+	}
+	per_layer_budget := pt.vmm_tx_layer_budget(page_bytes)
+	// Bind each layer transaction pool to real VMM slabs only when the live
+	// ElasticVmmPool can back one slab per layer transaction. Pools sized below
+	// that granularity (e.g. a tiny logical PageTable whose byte capacity rounds
+	// to a single slab) still execute the real all-or-nothing multi-layer
+	// transaction but cannot claim per-layer slab ownership; binding them would
+	// fail every allocation after the first slab is consumed.
+	mut bind_backing := false
+	if pt.vmm_pool.max_slabs > 0 && pt.vmm_pool.slab_bytes > 0 {
+		layer_slabs := (page_bytes + pt.vmm_pool.slab_bytes - 1) / pt.vmm_pool.slab_bytes
+		if layer_slabs > 0 && u64(pt.vmm_pool.max_slabs) >= u64(layers) * layer_slabs {
+			bind_backing = true
+		}
+	}
+	mut pools := []VmmAtomicTxPool{cap: layers}
+	for _ in 0 .. layers {
+		mut p := new_vmm_atomic_tx_pool(1, pt.pages.len, page_bytes, per_layer_budget, 0, 0)!
+		p.set_fault_injection(VmmFaultInjection{})
+		if bind_backing {
+			p.backing_pool = &pt.vmm_pool
+			p.require_vmm_backing = true
+		}
+		p.free_page_ids = pt.free_list.clone()
+		pools << p
+	}
+	pt.vmm_tx_pools = pools
+}
+
+// sync_vmm_tx_pools reconciles each layer transaction pool against live
+// PageTable page state before a multi-layer allocation.
+fn (mut pt PageTable) sync_vmm_tx_pools() ! {
+	for mut pool in pt.vmm_tx_pools {
+		if pool.transaction_failed || pool.quarantined_page_ids.len > 0 {
+			return error('vmm transaction pool is latched or quarantined')
+		}
+		// Reconcile only pages that PageTable actually returned to free_list.
+		// Reserved entries and quarantined pages are never cleared or reissued.
+		mut reserved_left := []int{cap: pool.reserved_page_ids.len}
+		for pid in pool.reserved_page_ids {
+			if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+				if pool.is_page_quarantined(pid) {
+					reserved_left << pid
+					continue
+				}
+				pool.reserved_set.delete(pid)
+				pool.fast_free_page(pid) or {
+					eprintln('[pagetable] WARN vmm tx reconcile reserved free failed pid=${pid}: ${err}')
+				}
+			} else {
+				reserved_left << pid
+			}
+		}
+		pool.reserved_page_ids = reserved_left
+		mut live_pids := pool.live_page_handles.keys()
+		for pid in live_pids {
+			if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+				if pool.is_page_quarantined(pid) || pool.reserved_set[pid] {
+					continue
+				}
+				pool.fast_free_page(pid) or {
+					eprintln('[pagetable] WARN vmm tx reconcile free failed pid=${pid}: ${err}')
+				}
+			}
+		}
+		mut free_ids := []int{cap: pt.free_list.len}
+		for pid in pt.free_list {
+			if !pool.is_page_quarantined(pid) {
+				free_ids << pid
+			}
+		}
+		pool.free_page_ids = free_ids
+	}
+}
+
+// alloc_page_atomic allocates one logical PageTable page through a real
+// all-or-nothing multi-layer VmmAtomicTxPool transaction. The returned page is
+// committed by the canonical PageTable alloc_page after every layer allocation
+// matches the selected free slot; any layer failure rolls back all layers.
+pub fn (mut pt PageTable) alloc_page_atomic(is_sink bool) !int {
+	if pt.free_list.len == 0 {
+		return error('no free KV pages')
+	}
+	pt.ensure_vmm_tx_pools()!
+	if pt.vmm_tx_pools.len == 0 {
+		return error('vmm transaction pools unavailable; refusing non-atomic allocation')
+	}
+	pt.sync_vmm_tx_pools()!
+	expect_pid := pt.free_list[pt.free_list.len - 1]
+	mut pages_per_pool := []int{len: pt.vmm_tx_pools.len, init: 1}
+	res := vmm_multipool_allocate_atomic(mut pt.vmm_tx_pools, pages_per_pool)
+	if !res.committed {
+		return error('vmm multipool page allocation failed: ${res.err_msg}')
+	}
+	mut matched := true
+	for entry in res.allocated_pages {
+		if entry.page_id != expect_pid {
+			matched = false
+		}
+	}
+	if !matched {
+		for entry in res.allocated_pages {
+			pt.vmm_tx_pools[entry.pool_idx].fast_free_page(entry.page_id) or {
+				eprintln('[pagetable] vmm tx rollback free failed pool=${entry.pool_idx} pid=${entry.page_id}: ${err}')
+			}
+		}
+		return error('vmm multipool allocated unexpected page id for free slot ${expect_pid}')
+	}
+	pid := pt.alloc_page(is_sink) or {
+		for entry in res.allocated_pages {
+			pt.vmm_tx_pools[entry.pool_idx].fast_free_page(entry.page_id) or {
+				eprintln('[pagetable] vmm tx commit rollback failed pool=${entry.pool_idx} pid=${entry.page_id}: ${err}')
+			}
+		}
+		return err
+	}
+	if pid != expect_pid {
+		pt.free_page(pid)
+		for entry in res.allocated_pages {
+			pt.vmm_tx_pools[entry.pool_idx].fast_free_page(entry.page_id) or {
+				eprintln('[pagetable] vmm tx mismatch rollback failed pool=${entry.pool_idx} pid=${entry.page_id}: ${err}')
+			}
+		}
+		return error('PageTable allocation committed page ${pid}, expected ${expect_pid}')
+	}
+	return pid
+}
+
+// reclaim_free_vmm_slabs releases ElasticVmmPool physical slab pages whose
+// exact logical block interval is entirely free in the PageTable. It uses the
+// canonical block-range and reclaimability helpers so a slab straddling active
+// blocks is never reclaimed.
+pub fn (mut pt PageTable) reclaim_free_vmm_slabs() int {
+	if pt.vmm_pool.slab_bytes == 0 {
+		return 0
+	}
+	active_before := pt.vmm_pool.active_slabs
+	// Reconcile transaction pools first so handles/slabs for pages the
+	// PageTable freed are actually released before reclaimability is judged.
+	if pt.vmm_tx_pools.len > 0 {
+		pt.sync_vmm_tx_pools() or {
+			eprintln('[pagetable] WARN vmm tx sync before slab reclaim failed: ${err}')
+		}
+	}
+	if pt.vmm_pool.active_slabs <= 0 {
+		return active_before - pt.vmm_pool.active_slabs
+	}
+	// Build the exact page->slab ownership map from the live transaction pools.
+	// A slab owned by any live page is protected; a slab whose every owning page
+	// is free is reclaimed by exact slab ID. Untracked slabs are only reclaimed
+	// when the pool's actual slab_bytes-derived block range is fully free.
+	mut live_slabs := map[int]bool{}
+	mut slab_owners := map[int][]int{}
+	for pool in pt.vmm_tx_pools {
+		// Damaged slabs retain live mappings until close(); reclaim must never
+		// release them early (close() releases them exactly once).
+		for sid in pool.damaged_slab_ids {
+			live_slabs[sid] = true
+		}
+		for pid, slab_ids in pool.page_slab_ids {
+			for sid in slab_ids {
+				slab_owners[sid] << pid
+				if pid >= 0 && pid < pt.pages.len && pt.pages[pid].state != .free_page {
+					live_slabs[sid] = true
+				}
+			}
+		}
+	}
+	layers := if pt.vmm_num_kv_layers > 0 { pt.vmm_num_kv_layers } else { 1 }
+	layer_page_bytes := pt.vmm_tx_layer_page_bytes()
+	if layer_page_bytes == 0 {
+		return active_before - pt.vmm_pool.active_slabs
+	}
+	full_page_bytes := u64(layers) * layer_page_bytes
+	slab_bytes := pt.vmm_pool.slab_bytes
+	if slab_bytes == 0 {
+		return active_before - pt.vmm_pool.active_slabs
+	}
+	// Derive the page capacity of one real slab from the pool's actual slab_bytes;
+	// never assume a hardcoded 64-page slab.
+	pages_per_slab := if full_page_bytes > 0 && slab_bytes % full_page_bytes == 0 {
+		int(slab_bytes / full_page_bytes)
+	} else {
+		0
+	}
+	mut free_blocks := map[u64]bool{}
+	for i, pg in pt.pages {
+		if pg.state == .free_page {
+			free_blocks[u64(i)] = true
+		}
+	}
+	mut slab_ids := []int{cap: pt.vmm_pool.active_slab_ids.len}
+	for sid, _ in pt.vmm_pool.active_slab_ids {
+		slab_ids << sid
+	}
+	slab_ids.sort()
+	for sid in slab_ids {
+		if live_slabs[sid] {
+			continue
+		}
+		if sid in slab_owners {
+			if !pt.vmm_pool.release_slab(sid) {
+				eprintln('[pagetable] WARN release_slab failed sid=${sid}')
+			}
+			continue
+		}
+		if pages_per_slab <= 0 {
+			continue
+		}
+		rng := vmm_page_block_range(sid, slab_bytes, full_page_bytes) or {
+			eprintln('[pagetable] WARN vmm slab range failed sid=${sid}: ${err}')
+			continue
+		}
+		if vmm_page_is_reclaimable(rng, free_blocks) {
+			if !pt.vmm_pool.release_slab(sid) {
+				eprintln('[pagetable] WARN release_slab failed sid=${sid}')
+			}
+		}
+	}
+	if pt.vmm_pool.active_slabs != active_before {
+		pt.vmm_pool.reclaim_to_budget(0)
+	}
+	return active_before - pt.vmm_pool.active_slabs
+}
+
+// retrieval_vector_dim bounds the token-feature projection to the model head
+// dimension exposed by PageTable geometry.
+pub fn (pt &PageTable) retrieval_vector_dim() int {
+	dim := pt.vmm_head_dim
+	if dim <= 0 {
+		return 256
+	}
+	if dim > 256 {
+		return 256
+	}
+	return dim
+}
+
+// build_kv_retrieval_vector projects live token IDs into a deterministic
+// signed feature vector over [0, dim); the same projection is used for page key
+// bounds and for the active prompt query vector.
+pub fn build_kv_retrieval_vector(tokens []u32, dim int) []f32 {
+	if dim <= 0 || tokens.len == 0 {
+		return []f32{}
+	}
+	mut vec := []f32{len: dim}
+	dim_u64 := u64(dim)
+	for i, t in tokens {
+		mix := (u64(t) * 2654435761) + u64(i * 131) + (u64(t) >> 7)
+		bin := int(mix % dim_u64)
+		sign := if ((mix >> 11) & 1) == 0 { f32(1.0) } else { f32(-1.0) }
+		mag := f32(1.0) + f32((t >> 8) & 7) * f32(0.125)
+		vec[bin] += sign * mag
+	}
+	scale := f32(1.0) / f32(tokens.len)
+	for i in 0 .. dim {
+		vec[i] *= scale
+	}
+	return vec
+}
+
+// set_page_token_key records the real prompt token slice for a live page.
+// Retrieval bounds are derived exclusively from this explicit key, never from
+// KV payload bytes.
+pub fn (mut pt PageTable) set_page_token_key(pid int, tokens []u32) ! {
+	if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+		return error('cannot set token key for invalid or free page ${pid}')
+	}
+	if tokens.len == 0 {
+		return error('page token key must be non-empty for page ${pid}')
+	}
+	pt.page_token_keys[pid] = tokens.clone()
+}
+
+// index_page_retrieval_bounds rebuilds page_bounds[pid] from the real prompt
+// token key stored at insert/restore time; unavailable keys fail closed.
+pub fn (mut pt PageTable) index_page_retrieval_bounds(pid int) ! {
+	if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+		return error('cannot index retrieval bounds for invalid or free page ${pid}')
+	}
+	toks := pt.page_token_keys[pid] or {
+		return error('missing retrieval token key for page ${pid}')
+	}
+	if toks.len == 0 {
+		return error('empty retrieval token key for page ${pid}')
+	}
+	vec := build_kv_retrieval_vector(toks, pt.retrieval_vector_dim())
+	if vec.len == 0 {
+		return error('retrieval vector unavailable for page ${pid}')
+	}
+	pt.update_page_key_bounds(pid, vec)
+}
+
+// set_retrieval_query installs the live prompt query vector used by eviction
+// scoring through score_page_quest.
+pub fn (mut pt PageTable) set_retrieval_query(tokens []u32) {
+	pt.retrieval_query = build_kv_retrieval_vector(tokens, pt.retrieval_vector_dim())
+}
+
+// retrieval_score returns the current query's upper-bound score for a page.
+pub fn (pt &PageTable) retrieval_score(pid int) f32 {
+	if pt.retrieval_query.len == 0 {
+		return 0.0
+	}
+	return pt.score_page_quest(pid, pt.retrieval_query)
+}
+
+// retrieval_head_count counts retrieval heads for one layer from live DuoAttn
+// config through is_retrieval_head.
+pub fn (pt &PageTable) retrieval_head_count(layer_idx int, num_heads int) int {
+	mut count := 0
+	for head in 0 .. num_heads {
+		if pt.is_retrieval_head(layer_idx, head, num_heads) {
+			count++
+		}
+	}
+	return count
+}
+
 
 // clear_ram_and_host_kv clears all RAM-archived prefix pages, LRU links,
 // pending demotions, owner mappings, and HostKvStreamPool entries/trackers.
@@ -710,7 +1151,15 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 			results[0] = bytes
 			if from_disk {
 				pt.restores++
-				pt.store_offloaded_prefix_page(phash, bytes) or {}
+				// Re-cache a disk-restored prefix page in RAM/host tier only when
+				// its reuse value clears the break-even threshold for one page block.
+				policy := PrefixEvictPolicy{}
+				if pt.check_break_even_prefix(pt.page_size, u64(bytes.len), policy) {
+					pt.store_offloaded_prefix_page(phash, bytes) or {
+						pt.prefix_store_failures++
+						eprintln('[pagetable] WARN prefix RAM re-cache after disk restore failed phash=${phash}: ${err}')
+					}
+				}
 				return results, 0, 1
 			}
 			return results, 1, 0
@@ -771,7 +1220,13 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 			if j < fetched.len && fetched[j].len > 0 {
 				phash := disk_hashes[j]
 				data := fetched[j]
-				pt.store_offloaded_prefix_page_inner(phash, data, true) or {}
+				policy := PrefixEvictPolicy{}
+				if pt.check_break_even_prefix(pt.page_size, u64(data.len), policy) {
+					pt.store_offloaded_prefix_page_inner(phash, data, true) or {
+						pt.prefix_store_failures++
+						eprintln('[pagetable] WARN prefix deferred RAM re-cache after disk restore failed phash=${phash}: ${err}')
+					}
+				}
 				pt.prefix_disk_hits++
 				pt.restores++
 				disk_hits++
@@ -789,7 +1244,10 @@ pub fn (mut pt PageTable) flush_ram_to_disk() int {
 		ready := pt.branch_wb.drain_valid(&pt.provenance)
 		for t in ready {
 			if t.payload.len > 0 && t.branch_id != 0 {
-				pt.store_offloaded_prefix_page(t.branch_id, t.payload) or {}
+				pt.store_offloaded_prefix_page(t.branch_id, t.payload) or {
+					pt.prefix_store_failures++
+					eprintln('[pagetable] WARN branch write-behind prefix store failed branch=${t.branch_id}: ${err}')
+				}
 			}
 		}
 	}

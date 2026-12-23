@@ -1,14 +1,9 @@
 module server
 
 import cognition
-import config
 import kv
-import loader
-import multimodal
 import net.http
-import os
 import storage
-import time
 import tokenizer
 
 // Runtime integration route dispatcher wired from Handler.try_handle_p3_route.
@@ -51,72 +46,46 @@ fn (mut h Handler) handle_runtime_multimodal(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
-	mut raw_text := '<|vision_start|><|image_pad|><|vision_end|>describe image'
-	mut req_id := u64(1)
-	mut run_gpu_pack := false
 	if req.method == .post && req.data.trim_space().len > 0 {
-		m := decode_json_object(req.data) or {
+		_ = decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 		}
-		if tv := m['text'] {
-			raw_text = tv.str()
-		}
-		if rv := m['request_id'] {
-			v := rv.int()
-			if v > 0 {
-				req_id = u64(v)
-			}
-		}
-		if gv := m['encode_gpu_packed'] {
-			run_gpu_pack = gv.bool()
-		}
 	}
-	sanitized := multimodal.sanitize_media_placeholders(raw_text)
-	img_hash := multimodal.fnv1a_hash_bytes(sanitized.bytes())
-
-	mut mm_cache := multimodal.new_multimodal_cache(multimodal.ImagePatchConfig{})
-	mut dummy_buf := [u8(1), 2, 3, 4]
-	mm_cache.insert_image(img_hash, 4, voidptr(dummy_buf.data), u64(dummy_buf.len))
-	cached_tokens := mm_cache.get_image_tokens(img_hash) or { 0 }
-	has_ptr := if _ := mm_cache.get_image_ptr(img_hash) { true } else { false }
-
-	mut ve_cache := multimodal.new_vision_encoder_cache(16, u64(16 * 1024 * 1024))
-	ve_cache.put(img_hash, multimodal.EncodedImageTokens{
-		num_tokens:  4
-		hidden_size: 16
-		embeds_f16:  []u16{len: 64}
-	})
-	_ = ve_cache.pin_rows(img_hash, req_id, 4)
-	pinned_before := ve_cache.is_pinned(img_hash)
-	remaining := ve_cache.consume_rows(img_hash, req_id, 2)
-	ve_cache.release_request(req_id)
-	pinned_after := ve_cache.is_pinned(img_hash)
-
-	mut gpu_packed_count := 0
-	if run_gpu_pack {
-		mut ve := multimodal.new_vision_encoder('', loader.ModelManifest{}, multimodal.VisionTensorIndex{},
-			2048, 16)
-		packed := ve.encode_images_packed_gpu([]multimodal.DecodedImage{}, .bf16) or {
-			[]multimodal.EncodedImageTokens{}
-		}
-		gpu_packed_count = packed.len
+	model_attached := h.opts.model != unsafe { nil }
+	vision_attached := model_attached && h.opts.model.vision_enc != unsafe { nil }
+	if !vision_attached {
+		return err_resp(.service_unavailable, 'runtime multimodal state is unavailable',
+			'unsupported_operation')
 	}
-	audio_pcm := []f32{len: 256, init: f32(0.0)}
-	audio_wav := multimodal.encode_riff_wav_pcm16(audio_pcm, 16000)
-	mut audio_dmel_frames := 0
-	if parsed_wav := multimodal.parse_riff_wav(audio_wav) {
-		if dmel := multimodal.compute_slaney_log_mel_dmel(parsed_wav, 80, 256, 128) {
-			audio_dmel_frames = dmel.num_frames
-		}
-	}
-	return json_resp(.ok, '{"sanitized":${jstr(sanitized)},"cached_tokens":${cached_tokens},"has_ptr":${has_ptr},"pinned_before":${pinned_before},"remaining_rows":${remaining},"pinned_after":${pinned_after},"gpu_packed_count":${gpu_packed_count},"audio_wav_bytes":${audio_wav.len},"audio_dmel_frames":${audio_dmel_frames}}')
+	mut ve := h.opts.model.vision_enc
+	ve.cache.mu.@lock()
+	cached_images := ve.cache.cached_hashes.len
+	cached_embeds := ve.cache.cached_embeds.len
+	cached_videos := ve.cache.cached_videos.len
+	mm_used_bytes := ve.cache.used_bytes
+	mm_cache_mb := ve.cache.cfg.sysmem_cache_mb
+	mm_enabled := ve.cache.cfg.enabled
+	ve.cache.mu.unlock()
+
+	ve.encoder_cache.mu.@lock()
+	ve_entries := ve.encoder_cache.entries.len
+	ve_max_entries := ve.encoder_cache.max_entries
+	ve_used_bytes := ve.encoder_cache.used_bytes
+	ve_max_bytes := ve.encoder_cache.max_bytes
+	ve_hits := ve.encoder_cache.hits
+	ve_misses := ve.encoder_cache.misses
+	ve_evictions := ve.encoder_cache.evictions
+	ve.encoder_cache.mu.unlock()
+
+	vc := ve.vcfg
+	return json_resp(.ok, '{"model_attached":${model_attached},"vision_attached":${vision_attached},"mm_enabled":${mm_enabled},"mm_cache_mb":${mm_cache_mb},"mm_used_bytes":${mm_used_bytes},"cached_images":${cached_images},"cached_embeds":${cached_embeds},"cached_videos":${cached_videos},"ve_entries":${ve_entries},"ve_max_entries":${ve_max_entries},"ve_used_bytes":${ve_used_bytes},"ve_max_bytes":${ve_max_bytes},"ve_hits":${ve_hits},"ve_misses":${ve_misses},"ve_evictions":${ve_evictions},"is_pixtral":${vc.is_pixtral},"patch_size":${vc.patch_size},"max_pixels":${vc.max_pixels},"max_tokens":${vc.max_tokens}}')
 }
 
 fn (mut h Handler) handle_runtime_tokenizer(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
-	mut text := 'hello world'
+	mut text := ''
 	if req.method == .post && req.data.trim_space().len > 0 {
 		m := decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
@@ -125,30 +94,29 @@ fn (mut h Handler) handle_runtime_tokenizer(req http.Request) http.Response {
 			text = tv.str()
 		}
 	}
+	tok_attached := h.tok != none
+	vocab_size := h.vocab_strs.len
+	if !tok_attached && vocab_size == 0 {
+		return err_resp(.service_unavailable, 'runtime tokenizer state is unavailable',
+			'unsupported_operation')
+	}
 	mut seg_ids := []u32{}
+	mut decoded := ''
 	if tok := h.tok {
-		segs := [
-			tokenizer.EncodeSegment{
-				text:          text
-				allow_special: false
-			},
-		]
-		seg_ids = tok.encode_segments(segs)
+		if text.len > 0 {
+			segs := [
+				tokenizer.EncodeSegment{
+					text:          text
+					allow_special: false
+				},
+			]
+			seg_ids = tok.encode_segments(segs)
+			if seg_ids.len > 0 {
+				decoded = tok.decode(seg_ids)
+			}
+		}
 	}
-	vocab := if h.vocab_strs.len > 0 { h.vocab_strs } else { ['hello', ' world', '"', '}'] }
-	ft_cache := tokenizer.new_json_freetext_token_cache(vocab)
-	mask := ft_cache.shortcut_mask(0, 1, 64)
-	allows_zero := tokenizer.json_freetext_mask_contains(mask, 0)
-
-	mut detok := tokenizer.new_incremental_word_detokenizer(vocab, false)
-	sample_ids := if seg_ids.len > 0 { seg_ids } else { [u32(0), u32(1)] }
-	mut streamed := ''
-	for tid in sample_ids {
-		streamed += detok.step_token(tid)
-	}
-	detok.reset()
-	ref_decoded := detok.decode_sequence_reference(sample_ids)
-	return json_resp(.ok, '{"segment_tokens":${seg_ids.len},"shortcut_mask_words":${mask.len},"allows_zero":${allows_zero},"streamed":${jstr(streamed)},"reference":${jstr(ref_decoded)}}')
+	return json_resp(.ok, '{"tok_attached":${tok_attached},"vocab_size":${vocab_size},"vocab_sig":${h.vocab_sig},"stop_ids_count":${h.stop_ids.len},"segment_tokens":${seg_ids.len},"decoded":${jstr(decoded)}}')
 }
 
 fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
@@ -357,7 +325,7 @@ fn (mut h Handler) handle_runtime_kv(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
-	mut session_id := 'default-session'
+	mut session_id := ''
 	if req.method == .post && req.data.trim_space().len > 0 {
 		m := decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
@@ -367,60 +335,75 @@ fn (mut h Handler) handle_runtime_kv(req http.Request) http.Response {
 		}
 	}
 
-	mut icc := kv.new_idle_compact_continuation()
-	has_prep := icc.has_prepared(session_id)
-	icc.invalidate(session_id)
+	pt_attached := h.pt != unsafe { nil }
+	sched_attached := h.sched != unsafe { nil }
+	guest_guard_attached := h.guest_guard != unsafe { nil }
+	if !pt_attached && !sched_attached && !guest_guard_attached {
+		return err_resp(.service_unavailable, 'runtime kv state is unavailable',
+			'unsupported_operation')
+	}
 
-	mut cal := kv.new_bounded_token_calibration_tracker(32)
-	est_toks := cal.estimate_tokens(session_id, 400)
-	_ = kv.new_bounded_watermark_tracker(32)
-
-	mut eph := kv.new_ephemeral_run_cache(u64(4 * 1024 * 1024), 60)
-	swept := eph.sweep_expired_at(time.now().unix_nano())
-
-	guest_mode := kv.should_run_as_guest(kv.GuestModeTriggerInput{
-		prompt_tokens:          128
-		active_resident_tokens: 1024
-		max_context_tokens:     8192
-		is_utility_route:       true
-	})
-
-	mut host_hits := u64(0)
+	mut total_pages := 0
+	mut free_pages := 0
+	mut page_size := 0
+	mut ram_prefix_pages := 0
+	mut disk_prefix_pages := 0
+	mut host_stats := kv.HostKvPoolStats{}
 	mut photon_eff := 0
 	mut photon_save := f32(0.0)
-	mut reclaimed := 0
 	mut pinned_ok := false
-	if h.pt != unsafe { nil } {
+	mut radix_cached_pages := 0
+	mut radix_prefix_tokens := u64(0)
+	mut active_in_flight_prefixes := 0
+	if pt_attached || sched_attached {
 		mut pt_ref := h.pt
-		mut hh_ptr := &host_hits
+		mut sched_ref := h.sched
+		mut tp_ptr := &total_pages
+		mut fp_ptr := &free_pages
+		mut ps_ptr := &page_size
+		mut rpp_ptr := &ram_prefix_pages
+		mut dpp_ptr := &disk_prefix_pages
+		mut hs_ptr := &host_stats
 		mut pe_ptr := &photon_eff
-		mut ps_ptr := &photon_save
+		mut psave_ptr := &photon_save
 		mut po_ptr := &pinned_ok
-		h.run_serialized(fn [mut pt_ref, session_id, mut hh_ptr, mut pe_ptr, mut ps_ptr, mut po_ptr] () {
-			hstats := pt_ref.host_kv_pool_stats()
-			has_pin := if _ := pt_ref.get_pinned_sys('sys:${session_id}') { true } else { false }
-			unsafe {
-				*hh_ptr = hstats.hits
-				*pe_ptr = pt_ref.photon_effective_tokens()
-				*ps_ptr = pt_ref.photon_bandwidth_savings()
-				*po_ptr = has_pin
+		mut rcp_ptr := &radix_cached_pages
+		mut rpt_ptr := &radix_prefix_tokens
+		mut afp_ptr := &active_in_flight_prefixes
+		h.run_serialized(fn [mut pt_ref, sched_ref, pt_attached, sched_attached, session_id, mut tp_ptr, mut fp_ptr, mut ps_ptr, mut rpp_ptr, mut dpp_ptr, mut hs_ptr, mut pe_ptr, mut psave_ptr, mut po_ptr, mut rcp_ptr, mut rpt_ptr, mut afp_ptr] () {
+			if pt_attached {
+				hstats := pt_ref.host_kv_pool_stats()
+				has_pin := if session_id.len > 0 {
+					if _ := pt_ref.get_pinned_sys('sys:${session_id}') { true } else { false }
+				} else {
+					false
+				}
+				unsafe {
+					*tp_ptr = pt_ref.pages.len
+					*fp_ptr = pt_ref.free_list.len
+					*ps_ptr = pt_ref.page_size
+					*rpp_ptr = pt_ref.ram_prefix_pages_count()
+					*dpp_ptr = pt_ref.disk_prefix_pages_count()
+					*hs_ptr = hstats
+					*pe_ptr = pt_ref.photon_effective_tokens()
+					*psave_ptr = pt_ref.photon_bandwidth_savings()
+					*po_ptr = has_pin
+				}
+			}
+			if sched_attached {
+				sm := sched_ref.metrics()
+				rt := sched_ref.radix_prefix_tokens_atomic()
+				af := sched_ref.active_in_flight_prefixes()
+				unsafe {
+					*rcp_ptr = sm.radix_cached_pages
+					*rpt_ptr = rt
+					*afp_ptr = af
+				}
 			}
 		})
 	}
 
-	mut rt := kv.new_radix_tree()
-	spans := [
-		kv.RadixImageSpan{
-			start_pos:  0
-			num_tokens: 2
-			img_hash:   u64(0x1234)
-		},
-	]
-	inserted_pages, _ := rt.insert_prefix_multimodal([u32(10), u32(11), u32(12)], spans,
-		[]int{}, 16, -1, 0)
-	mm_match := rt.match_prefix_multimodal([u32(10), u32(11), u32(12)], spans, 16)
-
-	return json_resp(.ok, '{"has_prepared":${has_prep},"estimated_tokens":${est_toks},"ephemeral_swept":${swept},"guest_mode":${guest_mode},"host_kv_hits":${host_hits},"photon_effective_tokens":${photon_eff},"photon_bandwidth_savings":${photon_save:.4f},"pinned_ok":${pinned_ok},"ram_reclaimed":${reclaimed},"mm_inserted_pages":${inserted_pages},"mm_matched_tokens":${mm_match.matched_tokens}}')
+	return json_resp(.ok, '{"pt_attached":${pt_attached},"sched_attached":${sched_attached},"guest_guard_attached":${guest_guard_attached},"total_pages":${total_pages},"free_pages":${free_pages},"page_size":${page_size},"ram_prefix_pages":${ram_prefix_pages},"disk_prefix_pages":${disk_prefix_pages},"host_kv_resident_pages":${host_stats.resident_pages},"host_kv_stored_pages":${host_stats.stored_pages},"host_kv_used_bytes":${host_stats.used_host_bytes},"host_kv_max_bytes":${host_stats.max_host_bytes},"host_kv_hits":${host_stats.hits},"host_kv_misses":${host_stats.misses},"photon_effective_tokens":${photon_eff},"photon_bandwidth_savings":${photon_save:.4f},"pinned_ok":${pinned_ok},"radix_cached_pages":${radix_cached_pages},"radix_prefix_tokens":${radix_prefix_tokens},"active_in_flight_prefixes":${active_in_flight_prefixes}}')
 }
 
 fn (mut h Handler) handle_runtime_storage(req http.Request) http.Response {
@@ -432,76 +415,40 @@ fn (mut h Handler) handle_runtime_storage(req http.Request) http.Response {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 		}
 	}
-	tmp_root := config.create_private_temp_dir('esv_runtime_storage') or {
-		return err_resp(.internal_server_error, 'failed to create private temp dir: ${err}', 'runtime_dir_error')
-	}
-	defer {
-		os.rmdir_all(tmp_root) or {}
+	pt_attached := h.pt != unsafe { nil }
+	disk_attached := h.disk != unsafe { nil }
+	sched_attached := h.sched != unsafe { nil }
+	if !pt_attached && !disk_attached && !sched_attached {
+		return err_resp(.service_unavailable, 'runtime storage state is unavailable',
+			'unsupported_operation')
 	}
 
-	// CSR proximity graph serialize -> deserialize -> savings -> LDG partition relayout
-	nodes := [
-		storage.CsrGraphNodeSpec{
-			id:     0
-			levels: [[1]]
-		},
-		storage.CsrGraphNodeSpec{
-			id:     1
-			levels: [[0]]
-		},
-	]
-	mut savings := f64(0.0)
-	mut relayout_ok := false
-	if g := storage.build_pruned_csr_graph(nodes, 0, 16) {
-		raw_csr := g.serialize_pruned_bytes()
-		if dg := storage.deserialize_pruned_csr_graph(raw_csr) {
-			savings = dg.storage_savings_ratio(4)
-			if _, _ := storage.ldg_partition_and_relayout(&dg, storage.LdgPartitionConfig{}) {
-				relayout_ok = true
+	mut ram_prefix_pages := 0
+	mut disk_prefix_pages := 0
+	mut host_stats := kv.HostKvPoolStats{}
+	if pt_attached {
+		mut pt_ref := h.pt
+		mut rpp_ptr := &ram_prefix_pages
+		mut dpp_ptr := &disk_prefix_pages
+		mut hs_ptr := &host_stats
+		h.run_serialized(fn [mut pt_ref, mut rpp_ptr, mut dpp_ptr, mut hs_ptr] () {
+			unsafe {
+				*rpp_ptr = pt_ref.ram_prefix_pages_count()
+				*dpp_ptr = pt_ref.disk_prefix_pages_count()
+				*hs_ptr = pt_ref.host_kv_pool_stats()
 			}
-		}
+		})
 	}
 
-	// Session spill vault drain + restore
-	vault_dir := os.join_path(tmp_root, 'spill_vault')
-	mut vault := storage.new_session_spill_vault(vault_dir)
-	drained := vault.drain_on_sigterm([
-		storage.SessionSpillInput{
-			session_id:        'rt-sess-1'
-			model_fingerprint: 'fp-v1'
-			token_ids:         [u32(1), u32(2)]
-			blocks:            [[u8(1), 2, 3, 4]]
-		},
-	]) or { 0 }
-	restored := vault.auto_restore_on_boot('fp-v1') or { []storage.SessionSpillRecord{} }
-
-	// Q4 state vault + O_DIRECT snapshot round-trip
-	q4_path := os.join_path(tmp_root, 'q4state.bin')
-	storage.write_q4state_vault(q4_path, 'fp-v1', 'tool-v1', 'rel-1', [u32(1), u32(2)],
-		[u8(9), 8, 7, 6]) or {}
-	q4_toks, _ := storage.read_q4state_vault_checked(q4_path, 'fp-v1', 'tool-v1', 'rel-1') or {
-		[]u32{}, []u8{}
+	mut disk_stats := storage.DiskTierStats{}
+	if disk_attached {
+		disk_stats = h.disk.stats()
 	}
 
-	snap_path := os.join_path(tmp_root, 'odirect.snap')
-	_ = storage.write_o_direct_snapshot_checked(snap_path, [u8(4), 3, 2, 1]) or { u32(0) }
-	snap_bytes := storage.read_o_direct_snapshot_checked(snap_path) or { []u8{} }
+	mut radix_prefix_tokens := u64(0)
+	if sched_attached {
+		radix_prefix_tokens = h.sched.radix_prefix_tokens_atomic()
+	}
 
-	// DiskTier admission, branch-anchor detection, replay, and delete
-	tier_dir := os.join_path(tmp_root, 'disk_tier')
-	mut dt := storage.new_disk_tier(tier_dir, 16)
-	dt.set_admit_after(1)
-	phash := u64(0xCAFEBABE0001)
-	hits := dt.record_prefix_access(phash)
-	anchors := storage.detect_branch_point_anchors([u32(10), u32(10), u32(2), u32(2)], 0.5)
-	admitted_raw := dt.put_page_admitted(phash, [u8(1), 2, 3, 4], true) or { false }
-	admitted_tok := dt.put_page_admitted_with_tokens(phash + 1, [u8(5), 6, 7, 8], [u32(1)],
-		true) or { false }
-	is_anchor := dt.is_branch_anchor(phash)
-	replayed := dt.replay_harness_prefixes_on_boot([phash])
-	deleted := dt.delete_page(phash)
-	dt.close_all()
-	os.rmdir_all(tmp_root) or {}
-
-	return json_resp(.ok, '{"csr_savings":${savings:.4f},"relayout_ok":${relayout_ok},"drained":${drained},"restored":${restored.len},"q4_tokens":${q4_toks.len},"snap_bytes":${snap_bytes.len},"prefix_hits":${hits},"anchors":${anchors.len},"admitted_raw":${admitted_raw},"admitted_tok":${admitted_tok},"is_anchor":${is_anchor},"replayed":${replayed},"deleted":${deleted}}')
+	return json_resp(.ok, '{"pt_attached":${pt_attached},"disk_attached":${disk_attached},"sched_attached":${sched_attached},"ram_prefix_pages":${ram_prefix_pages},"disk_prefix_pages":${disk_prefix_pages},"host_kv_resident_pages":${host_stats.resident_pages},"host_kv_stored_pages":${host_stats.stored_pages},"host_kv_used_bytes":${host_stats.used_host_bytes},"host_kv_max_bytes":${host_stats.max_host_bytes},"host_kv_puts":${host_stats.puts},"host_kv_hits":${host_stats.hits},"host_kv_misses":${host_stats.misses},"host_kv_restores":${host_stats.restores},"host_kv_gdsf_evictions":${host_stats.gdsf_evictions},"disk_total_pages":${disk_stats.total_pages},"disk_used_bytes":${disk_stats.used_bytes},"disk_max_bytes":${disk_stats.max_bytes},"disk_segments":${disk_stats.segment_count},"disk_hits":${disk_stats.hits},"disk_misses":${disk_stats.misses},"disk_writes":${disk_stats.writes},"disk_evictions":${disk_stats.evictions},"disk_flushes":${disk_stats.flushes},"disk_admit_after":${disk_stats.admit_after},"disk_admission_admitted":${disk_stats.admission_admitted},"disk_admission_rejected":${disk_stats.admission_rejected},"disk_branch_anchor_admits":${disk_stats.branch_anchor_admits},"disk_io_uring_reads":${disk_stats.io_uring_reads},"disk_io_uring_fallbacks":${disk_stats.io_uring_fallbacks},"radix_prefix_tokens":${radix_prefix_tokens}}')
 }

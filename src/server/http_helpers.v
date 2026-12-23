@@ -9,6 +9,7 @@ import net.http
 import os
 import strings
 import sync
+import time
 
 // Replace any invalid or truncated UTF-8 byte sequence with U+FFFD so JSON
 // responses never emit raw invalid UTF-8 bytes from byte-level BPE tokens.
@@ -247,7 +248,8 @@ fn is_sensitive_cors_path(path string) bool {
 		|| path.starts_with('/api/download') || path.starts_with('/api/v1/instances')
 		|| path.starts_with('/v1/image/') || path.starts_with('/sdapi/v1/')
 		|| path == '/metrics' || path == '/v1/telemetry'
-		|| path == '/api/expert-heat' || path == '/debug/kernel-coverage'
+		|| path == '/api/expert-heat' || path == '/debug' || path.starts_with('/debug/')
+		|| path.starts_with('/v1/runtime') || path.starts_with('/api/requests')
 		|| path == '/v1/replica/identity' || path == '/props'
 		|| path == '/v1/status' || path == '/api/system-one/config'
 }
@@ -427,6 +429,42 @@ fn err_resp_status(status int, message string, err_type string) http.Response {
 	return resp
 }
 
+const stream_fallback_capture_max_bytes = 4 * 1024 * 1024
+
+// Bounded prefix capture for the non-streaming fallback tool-call parser.
+// The SSE wire deltas are emitted directly from StreamDelta, so capping this
+// secondary buffer cannot truncate anything sent to the client.
+struct StreamFallbackCapture {
+pub mut:
+	sb        strings.Builder = strings.new_builder(256)
+	truncated bool
+}
+
+fn (mut c StreamFallbackCapture) append(chunk string) {
+	if chunk.len == 0 {
+		return
+	}
+	if c.sb.len >= stream_fallback_capture_max_bytes {
+		c.truncated = true
+		return
+	}
+	remain := stream_fallback_capture_max_bytes - c.sb.len
+	if chunk.len <= remain {
+		c.sb.write_string(chunk)
+	} else {
+		c.sb.write_string(chunk[..remain])
+		c.truncated = true
+	}
+}
+
+fn (mut c StreamFallbackCapture) take() string {
+	return c.sb.str()
+}
+
+fn (c &StreamFallbackCapture) len() int {
+	return c.sb.len
+}
+
 @[heap]
 pub struct ServerBufferPool {
 pub mut:
@@ -471,12 +509,18 @@ pub fn (mut p ServerBufferPool) release(mut buf []u8) {
 		p.mu.@lock()
 		p.drops++
 		p.mu.unlock()
+		// Consume the caller's header so a stale/double release cannot
+		// publish the same backing storage twice.
+		buf = []u8{}
 		return
 	}
 	buf.clear()
+	mut stored := buf
+	// Invalidate the caller before publishing the buffer into the shared pool.
+	buf = []u8{}
 	p.mu.@lock()
 	if p.pool.len < p.max_entries {
-		p.pool << buf
+		p.pool << stored
 		p.releases++
 	} else {
 		p.drops++
@@ -879,6 +923,25 @@ fn (mut h Handler) has_valid_api_key(req http.Request) bool {
 	return constant_time_eq(auth[7..].trim_space(), expected)
 }
 
+fn extract_session_cookie(req http.Request) string {
+	raw := req.header.get(.cookie) or { return '' }
+	for part in raw.split(';') {
+		p := part.trim_space()
+		if p.starts_with('esv_session=') {
+			return p['esv_session='.len..]
+		}
+	}
+	return ''
+}
+
+fn (mut h Handler) has_valid_session_cookie(req http.Request) bool {
+	cookie := extract_session_cookie(req)
+	if cookie.len == 0 {
+		return false
+	}
+	return h.cookie_signer.verify_session(cookie, time.now().unix())
+}
+
 fn (mut h Handler) check_auth(req http.Request, path string) bool {
 	expected := h.active_api_key()
 	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
@@ -899,6 +962,9 @@ fn (mut h Handler) check_auth(req http.Request, path string) bool {
 		return true
 	}
 	if (req.method == .get || req.method == .head) && norm_path == '/favicon.ico' {
+		return true
+	}
+	if h.has_valid_session_cookie(req) {
 		return true
 	}
 	return h.has_valid_api_key(req)

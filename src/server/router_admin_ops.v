@@ -3,6 +3,7 @@ module server
 import cognition
 import config
 import json2
+import kv
 import math
 import net.http
 import os
@@ -11,36 +12,12 @@ import strings
 import substrate
 import tokenizer
 
-#include <unistd.h>
-
-fn C.fsync(fd int) int
-
-fn write_slot_manifest_atomic(slot_file string, manifest string) ! {
-	tmp_path := '${slot_file}.tmp'
-	mut f := os.create(tmp_path)!
-	f.write_string(manifest) or {
-		f.close()
-		os.rm(tmp_path) or {}
-		return err
-	}
-	f.flush()
-	if C.fsync(f.fd) != 0 {
-		f.close()
-		os.rm(tmp_path) or {}
-		return error('fsync failed for ${tmp_path}')
-	}
-	f.close()
-	os.mv(tmp_path, slot_file) or {
-		os.rm(tmp_path) or {}
-		return err
-	}
-}
-
 fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) http.Response {
 	if req.method == .post {
 		mut page_ids := []int{}
 		mut num_toks := 0
 		mut gdn_slot := -1
+		mut gdn_milestone_id := -1
 		if req.data.trim_space().len > 0 {
 			m := decode_json_object(req.data) or {
 				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
@@ -55,11 +32,13 @@ fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) h
 			}
 			num_toks = (m['num_toks'] or { json2.Any(0) }).int()
 			gdn_slot = (m['gdn_slot'] or { json2.Any(-1) }).int()
+			gdn_milestone_id = (m['gdn_milestone_id'] or { json2.Any(-1) }).int()
 		}
 		mut resp := http.Response{}
 		mut pt_ref := h.pt
+		mut sched_ref := h.sched
 		mut resp_ptr := &resp
-		h.run_serialized(fn [mut pt_ref, page_ids, num_toks, gdn_slot, mut resp_ptr] () {
+		h.run_serialized(fn [mut pt_ref, mut sched_ref, page_ids, num_toks, gdn_slot, gdn_milestone_id, mut resp_ptr] () {
 			for pid in page_ids {
 				if pid < 0 || pid >= pt_ref.pages.len {
 					unsafe {
@@ -68,14 +47,39 @@ fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) h
 					return
 				}
 			}
-			snap_id := pt_ref.create_snapshot(page_ids, num_toks, gdn_slot)
+			mut ms_id := gdn_milestone_id
+			if gdn_slot >= 0 {
+				if sched_ref == unsafe { nil } {
+					unsafe {
+						*resp_ptr = err_resp(.conflict, 'Scheduler unavailable to capture GDN milestone for slot ${gdn_slot}', 'gdn_milestone_unavailable')
+					}
+					return
+				}
+				if ms_id >= 0 {
+					if !sched_ref.gdn_milestones.contains(ms_id)
+						&& ms_id !in sched_ref.gdn_milestones.id_to_slot {
+						unsafe {
+							*resp_ptr = err_resp(.bad_request, 'GDN milestone ${ms_id} not found', 'missing_gdn_milestone')
+						}
+						return
+					}
+				} else {
+					ms_id = capture_gdn_milestone_for_slot(mut sched_ref, gdn_slot, num_toks, -1) or {
+						unsafe {
+							*resp_ptr = err_resp(.conflict, err.msg(), 'gdn_milestone_unavailable')
+						}
+						return
+					}
+				}
+			}
+			snap_id := pt_ref.create_snapshot_with_milestone(page_ids, num_toks, gdn_slot, ms_id)
 			snap_page_count := if snap := pt_ref.snapshots[snap_id] {
 				snap.page_ids.len
 			} else {
 				0
 			}
 			unsafe {
-				*resp_ptr = json_resp(.ok, '{"snapshot_id":${snap_id},"num_toks":${num_toks},"page_count":${snap_page_count},"active_snapshots":${pt_ref.snapshots.len}}')
+				*resp_ptr = json_resp(.ok, '{"snapshot_id":${snap_id},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"gdn_milestone_id":${ms_id},"page_count":${snap_page_count},"active_snapshots":${pt_ref.snapshots.len}}')
 			}
 		})
 		return resp
@@ -123,7 +127,7 @@ fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) h
 			for pid in snap.page_ids {
 				pids_s << pid.str()
 			}
-			items << '{"id":${snap.id},"num_toks":${snap.num_toks},"gdn_slot":${snap.gdn_slot},"page_ids":[${pids_s.join(',')}]}'
+			items << '{"id":${snap.id},"num_toks":${snap.num_toks},"gdn_slot":${snap.gdn_slot},"gdn_milestone_id":${snap.gdn_milestone_id},"page_ids":[${pids_s.join(',')}]}'
 		}
 		unsafe {
 			*resp_ptr = json_resp(.ok, '{"active_snapshots":${pt_ref.snapshots.len},"snapshots":[${items.join(',')}]}')
@@ -745,10 +749,43 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 		expert_top_n = h.expert_heat.top_experts(8).len
 		expert_ent0 = h.expert_heat.layer_entropy(0)
 	}
+	h.mu.@lock()
+	mut nvtx_events := []substrate.NvtxTraceEvent{}
+	if h.sched != unsafe { nil } {
+		nvtx_events = h.sched.stage_prof.nvtx.events.clone()
+	}
+	h.mu.unlock()
+	mut nvtx_stack := []string{}
+	mut nvtx_samples := []substrate.StackFrameSample{cap: nvtx_events.len}
+	for ev in nvtx_events {
+		if ev.is_pop {
+			if nvtx_stack.len > 0 {
+				nvtx_stack.pop()
+			}
+			continue
+		}
+		if ev.name.len > 0 {
+			nvtx_stack << ev.name
+		}
+		if nvtx_stack.len > 0 {
+			nvtx_samples << substrate.StackFrameSample{
+				frames: nvtx_stack.clone()
+				weight: 1
+			}
+		}
+	}
+	nvtx_folded := substrate.fold_stack_samples(nvtx_samples)
+	mut nvtx_folded_keys := nvtx_folded.keys()
+	nvtx_folded_keys.sort()
+	mut nvtx_folded_pairs := []string{cap: nvtx_folded_keys.len}
+	for fk in nvtx_folded_keys {
+		nvtx_folded_pairs << '${jstr(fk)}:${nvtx_folded[fk]}'
+	}
+	nvtx_folded_json := '{${nvtx_folded_pairs.join(',')}}'
 	shm_payload := '{"served_name":${jstr(cfg.served_name)},"active_jobs":${active},"requests_total":${reqs},"last_decode_tps":${last_dec_tps:.2f},"vram_used_pages":${used_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages}}'
 	shm_path := substrate.write_shm_telemetry(cfg.port, shm_payload) or { '' }
 	shm_ok := shm_path.len > 0 && (substrate.read_shm_telemetry(cfg.port) or { '' }).len > 0
-	body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f}},"nvml":${nvml_s.to_json()},"ecu":{"mode":${jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${jstr(ecu_act.reason)}},"shm_path":${jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
+	body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_s.to_json()},"ecu":{"mode":${jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${jstr(ecu_act.reason)}},"shm_path":${jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
 	return json_resp(.ok, body)
 }
 
@@ -969,96 +1006,6 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 	return json_resp(.ok, '{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"ram_budget_mb":${cfg.sysmem_kv_mb},"disk_pages":${disk_pages},"disk_used_bytes":${disk_bytes},"disk_cache_mb":${cfg.disk_cache_mb},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"namespace_hash":"${h.namespace_hash:016x}"}')
 }
 
-struct SlotSaveMeta {
-	snapshot_id int
-	filename    string
-	num_toks    int
-	gdn_slot    int
-	page_count  int
-	page_hashes []string
-}
-
-fn encode_slot_save_meta(m SlotSaveMeta) string {
-	mut h_arr := []string{cap: m.page_hashes.len}
-	for hs in m.page_hashes {
-		h_arr << jstr(hs)
-	}
-	return '{"snapshot_id":${m.snapshot_id},"filename":${jstr(m.filename)},"num_toks":${m.num_toks},"gdn_slot":${m.gdn_slot},"page_count":${m.page_count},"page_hashes":[${h_arr.join(',')}]}'
-}
-
-fn decode_slot_save_meta(raw string) ?SlotSaveMeta {
-	if raw.len == 0 {
-		return none
-	}
-	m := decode_json_object(raw) or { return none }
-	mut hashes := []string{}
-	if hv := m['page_hashes'] {
-		if hv is []json2.Any {
-			for item in hv.as_array() {
-				hashes << item.str()
-			}
-		}
-	}
-	return SlotSaveMeta{
-		snapshot_id: (m['snapshot_id'] or { json2.Any(0) }).int()
-		filename:    (m['filename'] or { json2.Any('') }).str()
-		num_toks:    (m['num_toks'] or { json2.Any(0) }).int()
-		gdn_slot:    (m['gdn_slot'] or { json2.Any(-1) }).int()
-		page_count:  (m['page_count'] or { json2.Any(0) }).int()
-		page_hashes: hashes
-	}
-}
-
-fn sanitize_slot_filename(raw string, sid int) !string {
-	t := raw.trim_space()
-	if t.len == 0 {
-		return 'slot_${sid}.json'
-	}
-	if t.len > 128 {
-		return error('invalid slot filename: exceeds 128 characters')
-	}
-	c0 := t[0]
-	if !((c0 >= `A` && c0 <= `Z`) || (c0 >= `a` && c0 <= `z`) || (c0 >= `0` && c0 <= `9`)) {
-		return error('invalid slot filename: must start with ASCII alphanumeric character')
-	}
-	for ch in t.bytes() {
-		ok := (ch >= `A` && ch <= `Z`) || (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`)
-			|| ch == `.` || ch == `_` || ch == `-`
-		if !ok {
-			return error('invalid slot filename: disallowed character (only [A-Za-z0-9._-])')
-		}
-	}
-	if t.contains('..') {
-		return error('invalid slot filename: traversal sequence not allowed')
-	}
-	return t
-}
-
-fn slot_path_confined(save_dir string, fname string) !string {
-	if save_dir.len == 0 || os.is_link(save_dir) {
-		return error('slot save directory is unavailable or a symlink')
-	}
-	full := os.join_path(save_dir, fname)
-	if os.is_link(full) {
-		return error('slot file must not be a symlink')
-	}
-	if os.exists(save_dir) {
-		real_dir := os.real_path(save_dir).trim_right(os.path_separator)
-		real_parent := os.real_path(os.dir(full)).trim_right(os.path_separator)
-		if real_dir.len == 0 || real_parent != real_dir {
-			return error('slot file escapes save directory')
-		}
-	}
-	return full
-}
-
-fn (h &Handler) slot_save_dir() string {
-	if h.disk != unsafe { nil } && h.disk.dir.len > 0 {
-		return os.join_path(h.disk.dir, 'slots')
-	}
-	return os.join_path(os.temp_dir(), 'esv_slots')
-}
-
 fn (mut h Handler) handle_slots_list(req http.Request) http.Response {
 	if req.method != .get {
 		return err_resp(.method_not_allowed, 'GET required on /slots', 'method_not_allowed')
@@ -1122,9 +1069,18 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 
 	match action {
 		'save' {
+			// Validate path/name and prepare the save directory BEFORE any state mutation.
+			slot_file := slot_path_confined(save_dir, safe_fname) or {
+				return err_resp(.bad_request, err.msg(), 'invalid_slot_path')
+			}
+			os.mkdir_all(save_dir) or {
+				return err_resp(.internal_server_error, 'Failed to create slot save dir: ${err}', 'slot_save_failed')
+			}
 			mut snap_id := 0
 			mut num_toks := 0
 			mut gdn_slot := -1
+			mut gdn_milestone_id := -1
+			mut snap_err := ''
 			mut page_hashes := []string{}
 			mut disk_persisted := 0
 			mut sched_ref := h.sched
@@ -1132,22 +1088,28 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 			mut disk_ref := h.disk
 			mut pending_disk_hashes := []u64{}
 			mut pending_disk_payloads := [][]u8{}
+			mut tape_before := []kv.RecurrentTapeFrame{}
 			mut snap_ptr := &snap_id
 			mut toks_ptr := &num_toks
 			mut gdn_ptr := &gdn_slot
+			mut ms_ptr := &gdn_milestone_id
+			mut err_ptr := &snap_err
 			mut hashes_ptr := &page_hashes
 			mut pdh_ptr := &pending_disk_hashes
 			mut pdp_ptr := &pending_disk_payloads
+			mut tape_ptr := &tape_before
 			// Clone/pin page payloads under barrier, then release barrier before disk I/O.
-			h.run_serialized(fn [mut sched_ref, mut pt_ref, sid, mut snap_ptr, mut toks_ptr, mut gdn_ptr, mut hashes_ptr, mut pdh_ptr, mut pdp_ptr] () {
+			h.run_serialized(fn [mut sched_ref, mut pt_ref, sid, mut snap_ptr, mut toks_ptr, mut gdn_ptr, mut ms_ptr, mut err_ptr, mut hashes_ptr, mut pdh_ptr, mut pdp_ptr, mut tape_ptr] () {
 				mut page_ids := []int{}
 				mut nt := 0
 				mut gs := -1
+				mut job_idx := -1
 				for idx, j in sched_ref.jobs {
 					if j.id == sid || idx == sid {
 						page_ids = j.page_ids.clone()
 						nt = j.seq_len
 						gs = j.gdn_slot
+						job_idx = idx
 						break
 					}
 				}
@@ -1164,7 +1126,19 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 						}
 					}
 				}
-				sn_id := pt_ref.create_snapshot(page_ids, nt, gs)
+				mut ms_id := -1
+				if gs >= 0 {
+					ms_id = capture_gdn_milestone_for_slot(mut sched_ref, gs, nt, job_idx) or {
+						unsafe {
+							*err_ptr = err.msg()
+						}
+						return
+					}
+				}
+				unsafe {
+					*tape_ptr = pt_ref.recurrent_tape.frames.clone()
+				}
+				sn_id := pt_ref.create_snapshot_with_milestone(page_ids, nt, gs, ms_id)
 				mut hashes := []string{cap: page_ids.len}
 				mut pd_hashes := []u64{cap: page_ids.len}
 				mut pd_payloads := [][]u8{cap: page_ids.len}
@@ -1187,37 +1161,60 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 					*snap_ptr = sn_id
 					*toks_ptr = nt
 					*gdn_ptr = gs
+					*ms_ptr = ms_id
 					*hashes_ptr = hashes
 					*pdh_ptr = pd_hashes
 					*pdp_ptr = pd_payloads
 				}
 			})
+			if snap_err.len > 0 {
+				return err_resp(.conflict, snap_err, 'gdn_milestone_unavailable')
+			}
 			mut disk_err := ''
+			mut newly_persisted := []u64{}
 			if disk_ref != unsafe { nil } {
+				// Pre-flight unique new page bytes against the disk tier limit so a
+				// failed save cannot evict unrelated cached pages before rollback.
+				mut needed_new := u64(0)
+				mut seen_new := map[u64]bool{}
 				for pi, ph in pending_disk_hashes {
-					if _ := disk_ref.put_page(ph, pending_disk_payloads[pi]) {
-						disk_persisted++
-					} else {
-						disk_err = 'disk page persist failed: ${err}'
-						break
+					if ph in seen_new {
+						continue
+					}
+					seen_new[ph] = true
+					if !disk_ref.has_page(ph) {
+						needed_new += u64(pending_disk_payloads[pi].len)
+					}
+				}
+				dstats := disk_ref.stats()
+				if dstats.max_bytes > 0 && dstats.used_bytes + needed_new > dstats.max_bytes {
+					disk_err = 'disk cache capacity exceeded for slot save (need ${needed_new} new bytes)'
+				} else {
+					for pi, ph in pending_disk_hashes {
+						existed := disk_ref.has_page(ph)
+						if _ := disk_ref.put_page(ph, pending_disk_payloads[pi]) {
+							disk_persisted++
+							if !existed && ph !in newly_persisted {
+								newly_persisted << ph
+							}
+						} else {
+							disk_err = 'disk page persist failed: ${err}'
+							break
+						}
 					}
 				}
 			}
 			if disk_err.len > 0 {
+				h.rollback_slot_save(snap_id, gdn_milestone_id, newly_persisted, tape_before)
 				return err_resp(.internal_server_error, disk_err, 'slot_disk_persist_failed')
 			}
 			mut hashes_json := []string{cap: page_hashes.len}
 			for hs in page_hashes {
 				hashes_json << jstr(hs)
 			}
-			manifest := '{"slot_id":${sid},"snapshot_id":${snap_id},"filename":${jstr(safe_fname)},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"page_count":${page_hashes.len},"page_hashes":[${hashes_json.join(',')}]}'
-			slot_file := slot_path_confined(save_dir, safe_fname) or {
-				return err_resp(.bad_request, err.msg(), 'invalid_slot_path')
-			}
-			os.mkdir_all(save_dir) or {
-				return err_resp(.internal_server_error, 'Failed to create slot save dir: ${err}', 'slot_save_failed')
-			}
+			manifest := '{"slot_id":${sid},"snapshot_id":${snap_id},"filename":${jstr(safe_fname)},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"gdn_milestone_id":${gdn_milestone_id},"page_count":${page_hashes.len},"page_hashes":[${hashes_json.join(',')}]}'
 			write_slot_manifest_atomic(slot_file, manifest) or {
+				h.rollback_slot_save(snap_id, gdn_milestone_id, newly_persisted, tape_before)
 				return err_resp(.internal_server_error, 'Failed to write slot manifest: ${err}', 'slot_save_failed')
 			}
 			encoded_meta := encode_slot_save_meta(SlotSaveMeta{
@@ -1231,7 +1228,7 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 			h.mu.@lock()
 			h.slot_saves[sid] = encoded_meta
 			h.mu.unlock()
-			return json_resp(.ok, '{"ok":true,"slot_id":${sid},"action":"save","snapshot_id":${snap_id},"filename":${jstr(safe_fname)},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"page_count":${page_hashes.len},"disk_persisted":${disk_persisted},"page_hashes":[${hashes_json.join(',')}]}')
+			return json_resp(.ok, '{"ok":true,"slot_id":${sid},"action":"save","snapshot_id":${snap_id},"filename":${jstr(safe_fname)},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"gdn_milestone_id":${gdn_milestone_id},"page_count":${page_hashes.len},"disk_persisted":${disk_persisted},"page_hashes":[${hashes_json.join(',')}]}')
 		}
 		'restore' {
 			h.mu.@lock()

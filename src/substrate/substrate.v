@@ -1,5 +1,6 @@
 module substrate
 
+import cuda
 import os
 
 #include <sys/statvfs.h>
@@ -32,17 +33,12 @@ pub fn check_volume_ready(path string) bool {
 }
 
 pub fn probe_host_ram_gib() f64 {
-	txt := os.read_file('/proc/meminfo') or { return 124.0 }
-	for line in txt.split_into_lines() {
-		if line.starts_with('MemTotal:') {
-			parts := line.fields()
-			if parts.len >= 2 {
-				kb := parts[1].u64()
-				return f64(kb) / (1024.0 * 1024.0)
-			}
-		}
+	hw := cuda.probe_hardware_resources('/')
+	if !hw.meminfo_ok || hw.host_ram_total_bytes == 0 {
+		eprintln('[substrate] WARNING: probe_host_ram_gib failed: /proc/meminfo unavailable')
+		return 0.0
 	}
-	return 124.0
+	return f64(hw.host_ram_total_bytes) / f64(u64(1) << 30)
 }
 
 pub fn probe_nvme_free_gib(path string) f64 {

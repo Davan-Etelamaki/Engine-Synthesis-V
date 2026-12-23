@@ -1313,3 +1313,47 @@ fn test_kv_page_export_import_roundtrip_bit_exact() {
 	assert am0 == am1
 	assert diff < f32(1e-5)
 }
+
+// GPU host-tier KV restore staging: real device staging buffer lifecycle and
+// fail-closed argument/stride checks around host_kv_page_stage_prepare/finish.
+fn test_gpu_host_kv_stage_prepare_finish_fail_closed() {
+	assert cuda.is_cuda_enabled()
+	mut m, allocs := build_tiny_gpu_hybrid_model(config.RuntimeConfig{
+		graph_buckets: []
+	}) or { panic(err) }
+	defer {
+		free_gpu_allocs(allocs)
+	}
+	dev1, stream1 := m.host_kv_page_stage_prepare() or { panic(err) }
+	assert dev1 != unsafe { nil }
+	assert m.kv_host_stage_dev == dev1
+	cap1 := m.kv_host_stage_cap
+	assert cap1 > 0
+	// Reuse path: second prepare returns the same real staging allocation.
+	dev2, _ := m.host_kv_page_stage_prepare() or { panic(err) }
+	assert dev2 == dev1
+	assert m.kv_host_stage_cap == cap1
+
+	// Fail-closed invalid pid and truncated byte length.
+	mut bad_pid_failed := false
+	m.host_kv_page_stage_finish(-1, cap1) or { bad_pid_failed = true }
+	assert bad_pid_failed
+	mut short_failed := false
+	m.host_kv_page_stage_finish(0, 0) or { short_failed = true }
+	assert short_failed
+
+	// Valid scatter accepts staged bytes and writes into the layer KV planes.
+	assert cuda.memset_async(dev1, 0, cap1, stream1) == 0
+	m.host_kv_page_stage_finish(0, cap1) or { panic(err) }
+	assert cuda.memset_async(dev1, 0x11, cap1, stream1) == 0
+	m.host_kv_page_stage_finish(1, cap1) or { panic(err) }
+
+	// Out-of-range page id fails closed on layer stride bounds.
+	mut oob_failed := false
+	m.host_kv_page_stage_finish(100000, cap1) or { oob_failed = true }
+	assert oob_failed
+
+	m.close()
+	assert m.kv_host_stage_dev == unsafe { nil }
+	assert m.kv_host_stage_cap == 0
+}

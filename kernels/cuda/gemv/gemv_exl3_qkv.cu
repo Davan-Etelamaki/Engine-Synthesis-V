@@ -9,6 +9,11 @@ namespace {
 
 constexpr int kQkvMaxStreams = 16;
 
+struct QkvHadXSlot { cudaStream_t stream = nullptr; half* ptr = nullptr; bool assigned = false; };
+struct QkvHadXDevPool { bool ready = false; QkvHadXSlot slots[kQkvMaxStreams] = {}; };
+static std::mutex s_qkv_had_x_mu;
+static QkvHadXDevPool s_qkv_had_x_pool[16];
+
 static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_ptr) {
     *out_ptr = nullptr;
     int dev = 0;
@@ -17,39 +22,51 @@ static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_p
         fprintf(stderr, "[gemv_exl3_qkv] cudaGetDevice failed (dev=%d): %s\n", dev, cudaGetErrorString(err));
         return (err != cudaSuccess) ? err : cudaErrorInvalidDevice;
     }
-    struct Slot { cudaStream_t stream = nullptr; half* ptr = nullptr; bool valid = false; };
-    static std::mutex s_mu;
-    static Slot s_slots[16][kQkvMaxStreams];
-    std::lock_guard<std::mutex> lock(s_mu);
+    // Capture-safe per-stream slots: the whole slot pool is allocated outside
+    // capture (prewarmed on first eager use). A captured stream takes an unassigned
+    // prewarmed slot, so no cudaMalloc happens during capture and concurrent
+    // streams/graphs never alias the same buffer.
+    std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
+    QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
+    if (!pool.ready) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        err = cudaStreamIsCapturing(stream, &cap);
+        if (err != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            if (err != cudaSuccess) (void)cudaGetLastError();
+            fprintf(stderr, "[gemv_exl3_qkv] refusing had_x_group pool allocation during capture (dev=%d)\n", dev);
+            return (err != cudaSuccess) ? err : cudaErrorStreamCaptureUnsupported;
+        }
+        const size_t bytes = es_internal::HAD_X_GROUP_SCRATCH_CAP * sizeof(half);
+        for (int i = 0; i < kQkvMaxStreams; ++i) {
+            err = cudaMalloc(&pool.slots[i].ptr, bytes);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                fprintf(stderr, "[gemv_exl3_qkv] cudaMalloc(had_x_group pool, %zu) failed: %s\n",
+                        bytes, cudaGetErrorString(err));
+                for (int j = 0; j < i; ++j) {
+                    if (pool.slots[j].ptr) (void)cudaFree(pool.slots[j].ptr);
+                    pool.slots[j] = {};
+                }
+                return err;
+            }
+        }
+        pool.ready = true;
+    }
     int free_idx = -1;
     for (int i = 0; i < kQkvMaxStreams; ++i) {
-        if (s_slots[dev][i].valid && s_slots[dev][i].stream == stream) {
-            *out_ptr = s_slots[dev][i].ptr;
+        if (pool.slots[i].assigned && pool.slots[i].stream == stream) {
+            *out_ptr = pool.slots[i].ptr;
             return cudaSuccess;
         }
-        if (!s_slots[dev][i].valid && free_idx < 0) free_idx = i;
+        if (!pool.slots[i].assigned && free_idx < 0) free_idx = i;
     }
     if (free_idx < 0) {
         fprintf(stderr, "[gemv_exl3_qkv] had_x_group slot table full (max=%d, dev=%d)\n", kQkvMaxStreams, dev);
         return cudaErrorInvalidResourceHandle;
     }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    err = cudaStreamIsCapturing(stream, &cap);
-    if (err != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        if (err != cudaSuccess) (void)cudaGetLastError();
-        fprintf(stderr, "[gemv_exl3_qkv] refusing had_x_group cudaMalloc during capture (dev=%d)\n", dev);
-        return (err != cudaSuccess) ? err : cudaErrorStreamCaptureUnsupported;
-    }
-    half* p = nullptr;
-    const size_t bytes = es_internal::HAD_X_GROUP_SCRATCH_CAP * sizeof(half);
-    err = cudaMalloc(&p, bytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        fprintf(stderr, "[gemv_exl3_qkv] cudaMalloc(had_x_group, %zu) failed: %s\n", bytes, cudaGetErrorString(err));
-        return err;
-    }
-    s_slots[dev][free_idx] = {stream, p, true};
-    *out_ptr = p;
+    pool.slots[free_idx].assigned = true;
+    pool.slots[free_idx].stream = stream;
+    *out_ptr = pool.slots[free_idx].ptr;
     return cudaSuccess;
 }
 
@@ -1132,3 +1149,22 @@ es_status_t es_gemv_exl3_had_qkv_deinterleave(
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+void release_gemv_exl3_qkv_stream(cudaStream_t s) {
+    if (!s) return;
+    std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
+    for (int dev = 0; dev < 16; ++dev) {
+        QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
+        if (!pool.ready) continue;
+        for (int i = 0; i < kQkvMaxStreams; ++i) {
+            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+                pool.slots[i].assigned = false;
+                pool.slots[i].stream = nullptr;
+            }
+        }
+    }
+}
+
+}  // namespace es_internal

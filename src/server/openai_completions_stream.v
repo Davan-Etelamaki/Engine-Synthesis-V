@@ -122,6 +122,9 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	}
 	fwd_extras := with_capture_and_media(parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
+	mut comp_extras := fwd_extras
+	comp_prompt_toks := if prompts.len > 0 { h.encode_prompt(prompts[0]).len } else { 0 }
+	h.apply_request_guest_and_sys_policy(mut comp_extras, req, comp_prompt_toks, 0, false)
 	params := parse_sampler_params(req_map)
 	tools_json, response_format_json := extract_template_json(req_map)
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
@@ -151,7 +154,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 				p_toks = h.encode_prompt(prompt).len
 			} else {
 				d_res, pt, ct, ap, rp, fr, step, lp_res, _ := h.run_scheduled_request_with_meta(prompt,
-					params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
+					params, loop_dec, ban_eos, tools_json, response_format_json, comp_extras)
 				if fr == 'overloaded' {
 					return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 				}
@@ -210,7 +213,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 			p_toks = h.encode_prompt(prompt).len
 		} else {
 			d_res, pt, ct, ap, rp, fr, step, lp_res, _ := h.run_scheduled_request_with_meta(prompt,
-				params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
+				params, loop_dec, ban_eos, tools_json, response_format_json, comp_extras)
 			if fr == 'overloaded' {
 				return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 			}
@@ -260,6 +263,44 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	body := '{"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[${choices_json.join(',')}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}},"timings":${req_cap.timings.to_json()}${plp_field}}'
 	budget := h.compute_budget_for_request(total_prompt_toks, params, false, fwd_extras)
 	return with_budget_headers(with_step_header(json_resp(.ok, body), last_step), budget)
+}
+
+fn collect_stream_fallback_tool_calls(mut capture StreamFallbackCapture, tools []tokenizer.ChatTool, finish_reason string, msgs []tokenizer.ChatMessage, req_map map[string]json2.Any, tool_choice_none bool, allow_parallel_tools bool, request_id string, path string) []cognition.ParsedToolCall {
+	if capture.truncated {
+		_ = capture.take()
+		if structured_log_enabled('warn') {
+			log_structured_event(StructuredLogEvent{
+				level:      'warn'
+				event:      'stream_fallback_tool_call_truncated'
+				request_id: request_id
+				method:     'POST'
+				path:       path
+				status:     200
+				stream:     true
+				detail:     'fallback_capture_limit_exceeded'
+			})
+		}
+		return []cognition.ParsedToolCall{}
+	}
+	if capture.len() == 0 {
+		return []cognition.ParsedToolCall{}
+	}
+	raw_txt := capture.take()
+	mut rec_tcs := []cognition.ParsedToolCall{}
+	if tools.len > 0 {
+		recent_tool_hist := extract_recent_tool_history(msgs)
+		rep_tcs, _, any_rep := finalize_tool_calls_with_repair(rec_tcs, raw_txt, finish_reason, tools, recent_tool_hist)
+		if any_rep {
+			rec_tcs = rep_tcs.clone()
+		}
+	}
+	if rec_tcs.len == 0 {
+		_, _, wd_tcs := apply_nonstream_wire_dialect(req_map, raw_txt, '', true, tool_choice_none, allow_parallel_tools)
+		if wd_tcs.len > 0 {
+			rec_tcs = wd_tcs.clone()
+		}
+	}
+	return rec_tcs
 }
 
 fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
@@ -421,6 +462,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	chunk_pfx := 'data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":['
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
+	defer {
+		finalize_sse_stream(mut conn, mut emit)
+	}
 	t_stream_start := time.sys_mono_now()
 	fwd_extras.is_disconnected = fn [conn_ptr] () bool {
 		return is_tcp_peer_closed(conn_ptr)
@@ -465,6 +509,8 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	mut h_ptr := &h
 
 	tool_choice_none := is_openai_tool_choice_none(req_map)
+	wire_dialect_len := (req_map['wire_dialect'] or { json2.Any('') }).str().len
+	capture_stream_content := !tool_choice_none && (tools.len > 0 || wire_dialect_len > 0)
 	for ci := 0; ci < n_choices; ci++ {
 		mut c_params := params
 		if ci > 0 && c_params.seed >= 0 {
@@ -497,11 +543,10 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			return true
 		}
 		mut tc_st := &ChatStreamToolState{}
-		mut stream_content_sb := strings.new_builder(256)
-		mut stream_content_ptr := &stream_content_sb
+		mut stream_content := &StreamFallbackCapture{}
 		mut srv_buf := &StreamServerToolBuf{}
 		srv_tools_on := cfg.server_tools_enabled
-		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_st, mut stream_content_ptr, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
+		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_st, mut stream_content, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools, capture_stream_content] (d cognition.StreamDelta) bool {
 			if d.reasoning.len > 0 {
 				emit.out_sb.go_back_to(0)
 				emit.out_sb.write_string(choice_pfx)
@@ -514,7 +559,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 				}
 			}
 			if d.content.len > 0 {
-				stream_content_ptr.write_string(d.content)
+				if capture_stream_content {
+					stream_content.append(d.content)
+				}
 				mut lp_part := ''
 				if want_logprobs {
 					mut step_lps := []TokenLogprob{}
@@ -585,12 +632,19 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
 			} else {
 				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
-				write_sse_end(mut conn) or {}
+				finalize_sse_stream(mut conn, mut emit)
 			}
 			return
 		}
 		if !emit.write_ok {
 			return
+		}
+		if !emit.headers_sent {
+			write_sse_headers(mut conn) or {
+				emit.write_ok = false
+				return
+			}
+			emit.headers_sent = true
 		}
 		if ci == 0 {
 			total_prompt_toks = prompt_toks
@@ -611,22 +665,8 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			emit.tool_idx++
 			evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
 			write_sse_chunk(mut conn, evt) or { return }
-		} else if !tool_choice_none && emit.tool_idx == 0 && stream_content_sb.len > 0 && (tools.len > 0 || (req_map['wire_dialect'] or { json2.Any('') }).str().len > 0) {
-			raw_txt := stream_content_sb.str()
-			mut rec_tcs := []cognition.ParsedToolCall{}
-			if tools.len > 0 {
-				recent_tool_hist := extract_recent_tool_history(msgs)
-				rep_tcs, _, any_rep := finalize_tool_calls_with_repair(rec_tcs, raw_txt, finish_reason, tools, recent_tool_hist)
-				if any_rep {
-					rec_tcs = rep_tcs.clone()
-				}
-			}
-			if rec_tcs.len == 0 {
-				_, _, wd_tcs := apply_nonstream_wire_dialect(req_map, raw_txt, '', true, tool_choice_none, parallel_tool_calls)
-				if wd_tcs.len > 0 {
-					rec_tcs = wd_tcs.clone()
-				}
-			}
+		} else if capture_stream_content && emit.tool_idx == 0 && stream_content.len() > 0 {
+			rec_tcs := collect_stream_fallback_tool_calls(mut stream_content, tools, finish_reason, msgs, req_map, tool_choice_none, parallel_tool_calls, req_id, '/v1/chat/completions')
 			for tc in rec_tcs {
 				if !parallel_tool_calls && emit.tool_idx >= 1 {
 					break
@@ -659,8 +699,12 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			write_sse_chunk(mut conn, usage_evt) or { return }
 		}
 	}
+	if !emit.headers_sent {
+		write_sse_headers(mut conn) or { return }
+		emit.headers_sent = true
+	}
 	write_sse_chunk(mut conn, 'data: [DONE]\n\n') or { return }
-	write_sse_end(mut conn) or {}
+	finalize_sse_stream(mut conn, mut emit)
 }
 
 struct ChatStreamToolState {
@@ -836,6 +880,9 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 	cmpl_pfx := 'data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":['
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
+	defer {
+		finalize_sse_stream(mut conn, mut emit)
+	}
 	t_cmpl_start := time.sys_mono_now()
 	fwd_extras.is_disconnected = fn [conn_ptr] () bool {
 		return is_tcp_peer_closed(conn_ptr)
@@ -946,12 +993,19 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
 			} else {
 				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
-				write_sse_end(mut conn) or {}
+				finalize_sse_stream(mut conn, mut emit)
 			}
 			return
 		}
 		if !emit.write_ok {
 			return
+		}
+		if !emit.headers_sent {
+			write_sse_headers(mut conn) or {
+				emit.write_ok = false
+				return
+			}
+			emit.headers_sent = true
 		}
 		total_prompt_toks += prompt_toks
 		total_comp_toks += comp_toks
@@ -968,6 +1022,10 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 			write_sse_chunk(mut conn, fin_evt) or { return }
 		}
 	}
+	if !emit.headers_sent {
+		write_sse_headers(mut conn) or { return }
+		emit.headers_sent = true
+	}
 	write_sse_chunk(mut conn, 'data: [DONE]\n\n') or { return }
-	write_sse_end(mut conn) or {}
+	finalize_sse_stream(mut conn, mut emit)
 }

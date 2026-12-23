@@ -36,6 +36,10 @@ fn gr_d2h(dst voidptr, src voidptr, bytes u64, stream cuda.Stream) {
 	assert cuda.memcpy_sync(dst, src, bytes, cuda.cuda_memcpy_device_to_host) == 0
 }
 
+fn gr_device_to_host(dst voidptr, src voidptr, bytes u64, stream cuda.Stream) {
+	gr_d2h(dst, src, bytes, stream)
+}
+
 fn gr_vram_free() u64 {
 	free_b, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
 	return free_b
@@ -65,6 +69,9 @@ fn gr_cpu_bf16_round(v f64) f64 {
 }
 
 fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -183,7 +190,7 @@ fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
 
 		gpu_linear_bf16(d_x, none, w_buf, d_out, rows, k_dim, n_dim, mut ws, [lora_a],
 			stream) or { panic(err) }
-		gr_d2h(out_lora_a.data, d_out, u64(out_lora_a.len * 2), stream)
+		gr_device_to_host(out_lora_a.data, d_out, u64(out_lora_a.len * 2), stream)
 		assert out_lora_a != out_base, 'LoRA A must perturb output'
 
 		gpu_linear_bf16(d_x, none, w_buf, d_out, rows, k_dim, n_dim, mut ws, [lora_b],
@@ -256,6 +263,9 @@ fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
 }
 
 fn test_gpu_dit_attention_block_3d_and_4d_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -388,6 +398,9 @@ fn test_gpu_dit_attention_block_3d_and_4d_gpu() {
 }
 
 fn test_gpu_unet_resnet_and_qwen21_vae_stage_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -587,6 +600,9 @@ fn test_gpu_unet_resnet_and_qwen21_vae_stage_gpu() {
 }
 
 fn test_gpu_denoise_step_f32_euler_and_dpmpp_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -672,6 +688,9 @@ fn test_gpu_denoise_step_f32_euler_and_dpmpp_gpu() {
 }
 
 fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -739,6 +758,9 @@ fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
 }
 
 fn test_check_finite_bf16_accum_and_rmsnorm_2d_gamma_deferred_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -959,6 +981,9 @@ fn gr_rel_l2_and_max_abs(got []u16, ref []f64) (f64, f64) {
 }
 
 fn test_gpu_linear_bf16_fp8_e4m3_parity_and_guards_gpu() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
@@ -1163,6 +1188,9 @@ fn test_gpu_linear_bf16_fp8_e4m3_parity_and_guards_gpu() {
 }
 
 fn test_gpu_svdquant_quant_act_w4_parity_and_guards() {
+	$if !cuda ? {
+		assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }

@@ -10,6 +10,18 @@ import os
 import storage
 import substrate
 
+fn helper_sched_default_forward(inp ForwardVerifyInput) !ForwardVerifyOutput {
+	if inp.is_prefill {
+		return ForwardVerifyOutput{}
+	}
+	return ForwardVerifyOutput{
+		accepted_count: 0
+		next_token:     u32(7)
+		finished:       false
+	}
+}
+
+
 fn make_distinct_prompt(seed u32, length int) []u32 {
 	mut p := []u32{cap: length}
 	for i in 0 .. length {
@@ -37,6 +49,7 @@ fn test_checkpoint_positions_milestone_snapshots() {
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 
 	mut slog := &CpSnapLog{}
 	sa.set_milestone_hooks(
@@ -113,6 +126,7 @@ fn test_rolling_acceptance_bypass_probe_and_forced_draft() {
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 
 	mut bp := &BypassProbe{}
 	sa.set_forward_fn(fn [mut bp] (inp ForwardVerifyInput) !ForwardVerifyOutput {
@@ -208,6 +222,7 @@ fn test_temperature_positive_speculates_and_deferred_disk_persist() {
 	}
 	pt.attach_disk_tier(&dt)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	mut export_calls := 0
 	mut ec_ref := &export_calls
 	sa.set_kv_page_io_hooks(fn [mut ec_ref] (pid int) ![]u8 {
@@ -375,6 +390,7 @@ fn test_replay_not_truncated_by_ev_draft_or_smart_tree() {
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_ev_draft_enabled(true)
 	sa.set_smart_tree_enabled(true)
 
@@ -480,6 +496,7 @@ fn test_d8_01_overlap_scheduler_and_round_runner_invariants() {
 	mut pt := kv.new_page_table(64, 64, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	mut lp := new_owner_loop(&sched, .serial)
 	lp.start()
@@ -546,6 +563,7 @@ fn test_d8_02_time_share_decode_debt_window_cap_and_coalescing() {
 	mut pt := kv.new_page_table(64, 16, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &ms }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	_ = sa.submit_request(SubmitReq{ prompt_tokens: [u32(1), 2, 3, 4], max_new_tokens: 10 }) or {
 		panic(err)
 	}
@@ -569,6 +587,7 @@ fn test_d8_03_side_lane_borrow_preemption_and_sabotage() {
 	mut pt := kv.new_page_table(64, 16, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &ms }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 
 	owner_id := sa.submit_request(SubmitReq{
@@ -689,6 +708,7 @@ fn test_d8_04_priority_lanes_cancel_pruning_affinity_and_inline_control_jobs() {
 	mut pt := kv.new_page_table(64, 64, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+	sched.set_forward_fn(helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	mut lp := new_owner_loop(&sched, .serial)
 	lp.start()
@@ -813,6 +833,7 @@ fn test_d10_02_per_kernel_coverage_nvtx_and_stage_profiler() {
 	mut pt := kv.new_page_table(64, 64, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &ms }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	_ = sa.submit_request(SubmitReq{ prompt_tokens: [u32(1), 2, 3, 4], max_new_tokens: 3 }) or { panic(err) }
 	for _ in 0 .. 10 {
@@ -857,6 +878,7 @@ fn test_d12_05_spec_dist_gate_split_failure_and_stalled_client() {
 	mut pt := kv.new_page_table(32, 16, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut sa := new_scheduler(cs, unsafe { &ms }, &pt)
+	sa.set_forward_fn(helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut snap_calls := 0
 	snap_p := &snap_calls
@@ -887,6 +909,7 @@ fn test_d12_05_spec_dist_gate_split_failure_and_stalled_client() {
 	mut pt2 := kv.new_page_table(128, 64, false, false)
 	mut ms2 := draft.new_mmap_store('', 1024)
 	mut sa2 := new_scheduler(cs2, unsafe { &ms2 }, &pt2)
+	sa2.set_forward_fn(helper_sched_default_forward)
 	sa2.set_dry_run_accept_cap(0)
 	mut lp := new_owner_loop(&sa2, .serial)
 	lp.start()
@@ -986,6 +1009,7 @@ fn test_d8_06_ecu_governor_psi_oomd_commit_and_affinity() {
 	mut pt := kv.new_page_table(64, 64, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut s := new_scheduler(cs, unsafe { &ms }, &pt)
+	s.set_forward_fn(helper_sched_default_forward)
 	// Sabotage arm: disabled ECU supervisor does not mutate ecu_chunk_scale.
 	s.ecu_sup.enabled = false
 	_ = s.apply_ecu_supervision(EcuInputSnapshot{
@@ -1042,6 +1066,7 @@ fn test_d8_07_physics_cost_model_and_cp_placement_solver() {
 	mut pt := kv.new_page_table(128, 64, false, false)
 	mut ms := draft.new_mmap_store('', 1024)
 	mut s := new_scheduler(cs, unsafe { &ms }, &pt)
+	s.set_forward_fn(helper_sched_default_forward)
 	s.placement_solver = new_placement_solver(true, hw, model)
 	sol := s.solve_placement_budget(SolverConstraints{
 		max_batch_upper:   8

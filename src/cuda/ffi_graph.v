@@ -1,5 +1,6 @@
 module cuda
 
+import math
 import sync
 import time
 
@@ -40,7 +41,10 @@ pub fn stream_end_capture_and_instantiate(stream Stream, out_graph &Graph, out_e
 			C.cudaGraphDestroy(gr)
 			return rc_inst
 		}
-		_ = graph_upload(ex, stream)
+		rc_up := graph_upload(ex, stream)
+		if rc_up != 0 {
+			eprintln('[cuda.graph] graph_upload failed during instantiate: rc=${rc_up}')
+		}
 		unsafe {
 			*out_graph = gr
 			*out_exec = ex
@@ -125,6 +129,10 @@ pub:
 	mtp_subvocab           bool   // true = NemoChonk MTP dynamic subvocab active
 	shortlist              bool   // true = NemoChonk MTP shortlist active
 	fp8_active             bool   // true = NemoChonk MTP FP8 linear active
+	loopcd_omega           f32    // loop-CD extrapolation weight (exact float bits in key)
+	loopcd_ref             int    // loop-CD reference pass index
+	loop_recur_gate        f32    // loop-CD recurrence gate (exact float bits in key)
+	loop_cd_enabled        bool   // true = loop-CD active inside graph
 }
 
 pub fn (k GraphBucketKey) str_key() string {
@@ -176,6 +184,10 @@ pub fn (k GraphBucketKey) str_key() string {
 	if k.mtp_subvocab { base += ':msv' }
 	if k.shortlist { base += ':msl' }
 	if k.fp8_active { base += ':fp8' }
+	if k.loop_cd_enabled { base += ':lcd' }
+	if math.f32_bits(k.loopcd_omega) != 0 { base += ':lo${math.f32_bits(k.loopcd_omega):x}' }
+	if k.loopcd_ref != 0 { base += ':lr${k.loopcd_ref}' }
+	if math.f32_bits(k.loop_recur_gate) != 0 { base += ':lrg${math.f32_bits(k.loop_recur_gate):x}' }
 	return base
 }
 
@@ -225,6 +237,10 @@ pub fn (k GraphBucketKey) shape_key() string {
 	if k.mtp_subvocab { base += ':msv' }
 	if k.shortlist { base += ':msl' }
 	if k.fp8_active { base += ':fp8' }
+	if k.loop_cd_enabled { base += ':lcd' }
+	if math.f32_bits(k.loopcd_omega) != 0 { base += ':lo${math.f32_bits(k.loopcd_omega):x}' }
+	if k.loopcd_ref != 0 { base += ':lr${k.loopcd_ref}' }
+	if math.f32_bits(k.loop_recur_gate) != 0 { base += ':lrg${math.f32_bits(k.loop_recur_gate):x}' }
 	return base
 }
 
@@ -266,6 +282,13 @@ pub mut:
 	capture_locked        bool
 	cooldown_until_ms     i64
 	capture_fail_count    int
+	graph_pool                  MemPool
+	graph_pool_device           int
+	graph_pool_ready            bool
+	graph_guard_captured_keys   map[string]u64
+	graph_guard_next_id         u64 = 1
+	graph_guard_eager_fallbacks u64
+	graph_guard_stream_rejects  u64
 	cooldown_ms           i64 = 250
 	aux_stream            Stream
 	dma_stream            Stream
@@ -288,11 +311,12 @@ pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunn
 	mut sorted := buckets.clone()
 	sorted.sort()
 	return GraphBucketRunner{
-		buckets:       sorted
-		max_seq_pages: max_seq_pages
-		entries:       map[string]GraphBucketEntry{}
-		sightings:     map[string]int{}
-		capture_mu:    sync.new_mutex()
+		buckets:                     sorted
+		max_seq_pages:               max_seq_pages
+		entries:                     map[string]GraphBucketEntry{}
+		sightings:                   map[string]int{}
+		graph_guard_captured_keys:   map[string]u64{}
+		capture_mu:                  sync.new_mutex()
 	}
 }
 
@@ -317,19 +341,20 @@ pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
 	return cnt >= need
 }
 
+fn log_cuda_rc(op string, rc int) {
+	if rc != 0 {
+		eprintln('[cuda.graph] ${op} failed: rc=${rc}')
+	}
+}
+
 fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 	$if cuda ? {
-		if r.aux_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.aux_stream)
-		}
-		if r.dma_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.dma_stream)
-		}
+		r.sync_aux_and_dma_streams()
 		if ev.exec != unsafe { nil } || ev.graph != unsafe { nil }
 			|| ev.desc.d_cache_seqlens != unsafe { nil }
 			|| ev.desc.d_block_table != unsafe { nil }
 			|| ev.desc.d_row_ids != unsafe { nil } {
-			_ = C.cudaDeviceSynchronize()
+			log_cuda_rc('free_evicted_entry device sync', C.cudaDeviceSynchronize())
 		}
 		if ev.exec != unsafe { nil } {
 			C.cudaGraphExecDestroy(ev.exec)
@@ -353,6 +378,7 @@ fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 		ev.desc.d_row_ids = unsafe { nil }
 	}
 	ev.captured = false
+	r.graph_guard_captured_keys.delete(ev.key.str_key())
 	r.clear_fast_cache()
 }
 
@@ -576,10 +602,10 @@ fn (mut r GraphBucketRunner) tighten_cap_and_cooldown() {
 fn (mut r GraphBucketRunner) sync_aux_and_dma_streams() {
 	$if cuda ? {
 		if r.aux_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.aux_stream)
+			log_cuda_rc('aux_stream sync', C.cudaStreamSynchronize(r.aux_stream))
 		}
 		if r.dma_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.dma_stream)
+			log_cuda_rc('dma_stream sync', C.cudaStreamSynchronize(r.dma_stream))
 		}
 	}
 }
@@ -609,9 +635,13 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 		}
 		rc := C.cudaStreamBeginCapture(stream, cuda_stream_capture_mode_relaxed)
 		if rc != 0 {
-			_ = C.cudaGetLastError()
+			last_err := C.cudaGetLastError()
+			if last_err != 0 && last_err != rc {
+				eprintln('[cuda.graph] begin_capture(${key.str_key()}) cleared sticky error: rc=${last_err}')
+			}
 			if rc == cuda_err_memory_allocation || rc == cuda_err_not_permitted {
-				_ = r.evict_lru_half(key)
+				evicted := r.evict_lru_half(key)
+				eprintln('[cuda.graph] begin_capture(${key.str_key()}) OOM/not-permitted rc=${rc}; evicted=${evicted} graphs')
 				r.tighten_cap_and_cooldown()
 			}
 			r.capture_mu.unlock()
@@ -656,9 +686,13 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 			if gr != unsafe { nil } {
 				C.cudaGraphDestroy(gr)
 			}
-			_ = C.cudaGetLastError()
+			last_err := C.cudaGetLastError()
+			if last_err != 0 && last_err != rc_end {
+				eprintln('[cuda.graph] end_capture(${key.str_key()}) cleared sticky error: rc=${last_err}')
+			}
 			if rc_end == cuda_err_memory_allocation || rc_end == cuda_err_not_permitted {
-				_ = r.evict_lru_half(key)
+				evicted := r.evict_lru_half(key)
+				eprintln('[cuda.graph] end_capture(${key.str_key()}) OOM/not-permitted rc=${rc_end}; evicted=${evicted} graphs')
 				r.tighten_cap_and_cooldown()
 			}
 			return error('cudaStreamEndCapture(${key.str_key()}) failed: rc=${rc_end}')
@@ -671,9 +705,12 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 				updated_in_place = true
 				r.exec_update_hits++
 				entry.graph = gr
-				_ = graph_upload(entry.exec, stream)
+				log_cuda_rc('graph_upload(${key.str_key()}.update)', graph_upload(entry.exec, stream))
 			} else {
-				_ = C.cudaGetLastError()
+				upd_last := C.cudaGetLastError()
+				if upd_last != 0 && upd_last != rc_upd {
+					eprintln('[cuda.graph] exec_update(${key.str_key()}) cleared sticky error: rc=${upd_last}')
+				}
 				r.exec_update_fallbacks++
 				C.cudaGraphExecDestroy(entry.exec)
 				entry.exec = unsafe { nil }
@@ -684,7 +721,10 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 			mut rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
 			if rc_inst == cuda_err_memory_allocation || rc_inst == cuda_err_not_permitted {
 				// Self-heal on OOM/not-permitted: evict half LRU, tighten cap, retry once.
-				_ = C.cudaGetLastError()
+				inst_last := C.cudaGetLastError()
+				if inst_last != 0 && inst_last != rc_inst {
+					eprintln('[cuda.graph] instantiate(${key.str_key()}) cleared sticky error: rc=${inst_last}')
+				}
 				evicted := r.evict_lru_half(key)
 				if r.max_cached_graphs > 4 {
 					next_cap := r.max_cached_graphs * 3 / 4
@@ -697,14 +737,17 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 				if rc_inst != 0 { r.tighten_cap_and_cooldown() }
 			}
 			if rc_inst != 0 {
-				_ = C.cudaGetLastError()
+				inst_err := C.cudaGetLastError()
+				if inst_err != 0 && inst_err != rc_inst {
+					eprintln('[cuda.graph] instantiate_fail(${key.str_key()}) cleared sticky error: rc=${inst_err}')
+				}
 				C.cudaGraphDestroy(gr)
 				entry.captured = false
 				return error('cudaGraphInstantiate(${key.str_key()}) failed: rc=${rc_inst}')
 			}
 			entry.graph = gr
 			entry.exec = ex
-			_ = graph_upload(ex, stream)
+			log_cuda_rc('graph_upload(${key.str_key()}.instantiate)', graph_upload(ex, stream))
 		}
 	}
 	_ = stream
@@ -746,8 +789,14 @@ pub fn (mut r GraphBucketRunner) abort_capture(stream Stream) {
 	}
 	$if cuda ? {
 		mut gr := voidptr(unsafe { nil })
-		_ = C.cudaStreamEndCapture(stream, &gr)
-		_ = C.cudaGetLastError()
+		rc_end := C.cudaStreamEndCapture(stream, &gr)
+		if rc_end != 0 {
+			eprintln('[cuda.graph] abort_capture end_capture rc=${rc_end}')
+		}
+		last_err := C.cudaGetLastError()
+		if last_err != 0 && last_err != rc_end {
+			eprintln('[cuda.graph] abort_capture cleared sticky error: rc=${last_err}')
+		}
 		if gr != unsafe { nil } {
 			C.cudaGraphDestroy(gr)
 		}
@@ -785,14 +834,7 @@ pub fn (mut r GraphBucketRunner) launch_entry(mut entry GraphBucketEntry, key Gr
 }
 
 pub fn (mut r GraphBucketRunner) invalidate_captured() {
-	$if cuda ? {
-		if r.aux_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.aux_stream)
-		}
-		if r.dma_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.dma_stream)
-		}
-	}
+	r.sync_aux_and_dma_streams()
 	for _, mut entry in r.entries {
 		$if cuda ? {
 			if entry.exec != unsafe { nil } {
@@ -807,18 +849,13 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 		entry.captured = false
 	}
 	r.sightings.clear()
+	r.graph_guard_captured_keys.clear()
+	r.graph_guard_next_id = 1
 	r.clear_fast_cache()
 }
 
 pub fn (mut r GraphBucketRunner) destroy() {
-	$if cuda ? {
-		if r.aux_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.aux_stream)
-		}
-		if r.dma_stream != unsafe { nil } {
-			_ = C.cudaStreamSynchronize(r.dma_stream)
-		}
-	}
+	r.sync_aux_and_dma_streams()
 	for _, mut entry in r.entries {
 		$if cuda ? {
 			if entry.exec != unsafe { nil } {
@@ -846,6 +883,13 @@ pub fn (mut r GraphBucketRunner) destroy() {
 	}
 	r.entries.clear()
 	r.sightings.clear()
+	r.graph_guard_captured_keys.clear()
+	r.graph_guard_next_id = 1
+	// graph_pool is a borrowed device-default mempool owned by the CUDA runtime;
+	// never destroy or trim it here, only drop our reference.
+	r.graph_pool = unsafe { nil }
+	r.graph_pool_device = 0
+	r.graph_pool_ready = false
 	r.clear_fast_cache()
 	if r.d_lane_slots != unsafe { nil } {
 		free_device(r.d_lane_slots)

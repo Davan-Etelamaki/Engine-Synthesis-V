@@ -12,8 +12,13 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
 
-DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server"
+DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal"
 DIRS_RAW=()
+FILE_ARGS=()
+GATE_MODE=0
+GATE_MIN_KILLED=1
+GATE_MAX_SURVIVED=0
+GATE_MIN_KILL_PCT="0"
 MAX_MUTANTS=100
 DEFAULT_JOBS="$(nproc 2>/dev/null || echo 4)"
 if [[ "${DEFAULT_JOBS}" -gt 16 ]]; then
@@ -38,7 +43,14 @@ Usage: mutation_campaign.sh [options]
 
 Options:
   --dir <subdir>       Target subdir (repeatable or comma-separated).
-                       Default: src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server
+                       Default: src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,
+                                src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal
+  --file <rel.v>       Target a single non-test .v file under src/ (repeatable).
+  --gate               Fail-closed gate mode: exit nonzero when zero mutants ran, zero were killed,
+                       killed < --min-killed, survived > --max-survived, or kill rate < --min-kill-pct.
+  --min-killed <N>     Gate minimum KILLED mutants (default: 1).
+  --max-survived <N>   Gate maximum SURVIVED mutants (default: 0).
+  --min-kill-pct <P>   Gate minimum kill rate percent over valid (non-compile-err) mutants (default: 0).
   --max-mutants <N>    Max mutants to execute (default: 100; 0 = all discovered).
   --jobs <J>           Parallel workers (default: nproc capped at 16).
   --seed <S>           Deterministic shuffle seed (default: 42).
@@ -358,6 +370,30 @@ while [[ $# -gt 0 ]]; do
             DIRS_RAW+=("${2}")
             shift 2
             ;;
+        --file)
+            [[ -n "${2:-}" ]] || { echo "FATAL: --file requires a path relative to repo root" >&2; exit 2; }
+            FILE_ARGS+=("${2}")
+            shift 2
+            ;;
+        --gate)
+            GATE_MODE=1
+            shift
+            ;;
+        --min-killed)
+            [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "FATAL: --min-killed requires a non-negative integer" >&2; exit 2; }
+            GATE_MIN_KILLED="${2}"
+            shift 2
+            ;;
+        --max-survived)
+            [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "FATAL: --max-survived requires a non-negative integer" >&2; exit 2; }
+            GATE_MAX_SURVIVED="${2}"
+            shift 2
+            ;;
+        --min-kill-pct)
+            [[ "${2:-}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FATAL: --min-kill-pct requires a non-negative number" >&2; exit 2; }
+            GATE_MIN_KILL_PCT="${2}"
+            shift 2
+            ;;
         --max-mutants)
             [[ -n "${2:-}" ]] || { echo "FATAL: --max-mutants requires an integer" >&2; exit 2; }
             MAX_MUTANTS="${2}"
@@ -636,6 +672,43 @@ select_mutants() {
     ' "${in_tsv}" > "${out_tsv}"
 }
 
+apply_mutation_gate() {
+    local report_file="$1"
+    local discovered="$2"
+    local executed="$3"
+    local gate_stats
+    gate_stats="$(jq -scr '
+        def pct(a; b): if b == 0 then 0 else ((a * 10000 / b) | round / 100) end;
+        . as $rows |
+        ($rows | map(select(.status == "KILLED")) | length) as $killed |
+        ($rows | map(select(.status == "SURVIVED")) | length) as $survived |
+        ($rows | map(select(.status == "COMPILE_ERR")) | length) as $compile_err |
+        ($rows | map(select(.status == "TIMEOUT")) | length) as $timeout |
+        ($killed + $survived + $timeout) as $valid |
+        [$killed, $survived, $compile_err, $timeout, $valid, pct($killed; $valid), ($rows | length)] | @tsv
+    ' "${report_file}")"
+    local g_killed g_survived g_compile_err g_timeout g_valid g_kill_pct g_total
+    IFS=$'\t' read -r g_killed g_survived g_compile_err g_timeout g_valid g_kill_pct g_total <<< "${gate_stats}"
+    local gate_fail=""
+    if [[ "${discovered}" -le 0 || "${executed}" -le 0 || "${g_total}" -le 0 ]]; then
+        gate_fail="zero_executed_mutants"
+    elif [[ "${g_valid}" -le 0 ]]; then
+        gate_fail="zero_valid_mutants(all compile_err/timeout)"
+    elif [[ "${g_killed}" -lt "${GATE_MIN_KILLED}" ]]; then
+        gate_fail="killed=${g_killed}<min_killed=${GATE_MIN_KILLED}"
+    elif [[ "${g_survived}" -gt "${GATE_MAX_SURVIVED}" ]]; then
+        gate_fail="survived=${g_survived}>max_survived=${GATE_MAX_SURVIVED}"
+    elif awk -v p="${g_kill_pct}" -v m="${GATE_MIN_KILL_PCT}" 'BEGIN { exit !(p + 0 < m + 0) }'; then
+        gate_fail="kill_rate=${g_kill_pct}%<min=${GATE_MIN_KILL_PCT}%"
+    fi
+    if [[ -n "${gate_fail}" ]]; then
+        echo "[FAIL] mutation gate: ${gate_fail} (discovered=${discovered} selected=${executed} killed=${g_killed} survived=${g_survived} compile_err=${g_compile_err} timeout=${g_timeout} kill_rate=${g_kill_pct}%)" >&2
+        return 1
+    fi
+    echo "[PASS] mutation gate: discovered=${discovered} selected=${executed} killed=${g_killed} survived=${g_survived} compile_err=${g_compile_err} timeout=${g_timeout} kill_rate=${g_kill_pct}%"
+    return 0
+}
+
 print_scorecard() {
     local report_file="$1"
     local discovered="$2"
@@ -836,7 +909,49 @@ EOF
         cat "${st_out}" >&2
         exit 1
     fi
-    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, snapshot will be cleaned up (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
+
+    # 3. Gate positive + sabotage proofs: killed mutant passes, survivor / compile-err /
+    # timeout-only reports fail closed, and zero executed mutants fail closed.
+    local gp_out="${SNAP_ROOT}/gate_pos.jsonl"
+    local gs_surv="${SNAP_ROOT}/gate_surv.jsonl"
+    local gs_comp="${SNAP_ROOT}/gate_comp.jsonl"
+    local gs_time="${SNAP_ROOT}/gate_time.jsonl"
+    jq -cn '{id:1,file:"src/mut_smoke/sample.v",line:1,kind:"rel_gt",before:" > ",after:" >= ",status:"KILLED",elapsed_ms:5,suite:"s"}' > "${gp_out}"
+    jq -cn '{id:1,file:"src/mut_smoke/sample.v",line:1,kind:"rel_gt",before:" > ",after:" >= ",status:"SURVIVED",elapsed_ms:5,suite:"s"}' > "${gs_surv}"
+    jq -cn '{id:1,file:"src/mut_smoke/sample.v",line:1,kind:"rel_gt",before:" > ",after:" >= ",status:"COMPILE_ERR",elapsed_ms:5,suite:"s"}' > "${gs_comp}"
+    jq -cn '{id:1,file:"src/mut_smoke/sample.v",line:1,kind:"rel_gt",before:" > ",after:" >= ",status:"TIMEOUT",elapsed_ms:5,suite:"s"}' > "${gs_time}"
+    local gate_saved_min_killed="${GATE_MIN_KILLED}" gate_saved_max_surv="${GATE_MAX_SURVIVED}" gate_saved_pct="${GATE_MIN_KILL_PCT}"
+    GATE_MIN_KILLED=1
+    GATE_MAX_SURVIVED=0
+    GATE_MIN_KILL_PCT="50"
+    local gate_pos_rc=0 gate_pos_out="" gate_sab_rc=0 gate_sab_out=""
+    gate_pos_out="$(apply_mutation_gate "${gp_out}" 1 1 2>&1)" || gate_pos_rc=$?
+    if [[ "${gate_pos_rc}" -ne 0 ]] || ! grep -q '^\[PASS\] mutation gate:' <<< "${gate_pos_out}"; then
+        echo "SELF-TEST FAIL: gate positive proof (one killed mutant) failed (rc=${gate_pos_rc})" >&2
+        printf '%s\n' "${gate_pos_out}" >&2
+        exit 1
+    fi
+    for gate_sab_file in "${gs_surv}" "${gs_comp}" "${gs_time}"; do
+        gate_sab_rc=0
+        gate_sab_out="$(apply_mutation_gate "${gate_sab_file}" 1 1 2>&1)" || gate_sab_rc=$?
+        if [[ "${gate_sab_rc}" -ne 1 ]] || ! grep -q '^\[FAIL\] mutation gate:' <<< "${gate_sab_out}"; then
+            echo "SELF-TEST FAIL: gate sabotage proof failed for ${gate_sab_file##*/} (rc=${gate_sab_rc})" >&2
+            printf '%s\n' "${gate_sab_out}" >&2
+            exit 1
+        fi
+    done
+    gate_sab_rc=0
+    gate_sab_out="$(apply_mutation_gate "${gp_out}" 0 0 2>&1)" || gate_sab_rc=$?
+    if [[ "${gate_sab_rc}" -ne 1 ]] || ! grep -q 'zero_executed_mutants' <<< "${gate_sab_out}"; then
+        echo "SELF-TEST FAIL: gate sabotage proof (zero executed mutants) did not fail closed (rc=${gate_sab_rc})" >&2
+        printf '%s\n' "${gate_sab_out}" >&2
+        exit 1
+    fi
+    GATE_MIN_KILLED="${gate_saved_min_killed}"
+    GATE_MAX_SURVIVED="${gate_saved_max_surv}"
+    GATE_MIN_KILL_PCT="${gate_saved_pct}"
+
+    printf 'SELF-TEST PASS: baseline clean, %s mutant(s) killed, gate positive (killed -> GREEN) + sabotage (survivor/compile_err/timeout/zero-exec -> RED), snapshot will be cleaned up (%s)\n' "${killed_cnt}" "${SNAP_ROOT}"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
@@ -860,6 +975,26 @@ SRC_FILES=()
 declare -A DIR_SUITE_ARGS
 declare -A DIR_SUITE_LABEL
 
+FILE_TARGETS=()
+if [[ "${#FILE_ARGS[@]}" -gt 0 ]]; then
+    for rawfile in "${FILE_ARGS[@]}"; do
+        rel="${rawfile#./}"
+        rel="${rel#/}"
+        [[ -f "${SNAP_ROOT}/repo/${rel}" ]] || { echo "FATAL: --file target not found: ${rel}" >&2; exit 2; }
+        case "${rel}" in
+            *.v) [[ "${rel}" != *_test.v && "${rel}" != *_gpu_test.v && "${rel}" != *_gpu_integration_test.v ]] || { echo "FATAL: --file must target a non-test .v source: ${rel}" >&2; exit 2; } ;;
+            *) echo "FATAL: --file must target a .v source: ${rel}" >&2; exit 2 ;;
+        esac
+        FILE_TARGETS+=("${rel}")
+    done
+    TARGET_DIRS=()
+    declare -A seen_fdir=()
+    for rel in "${FILE_TARGETS[@]}"; do
+        fdir="$(dirname "${rel}")"
+        [[ -n "${seen_fdir[${fdir}]:-}" ]] || { seen_fdir["${fdir}"]=1; TARGET_DIRS+=("${fdir}"); }
+    done
+fi
+
 for dir in "${TARGET_DIRS[@]}"; do
     if [[ ! -d "${SNAP_ROOT}/repo/${dir}" ]]; then
         echo "WARN: skipping missing directory: ${dir}" >&2
@@ -878,6 +1013,9 @@ for dir in "${TARGET_DIRS[@]}"; do
     DIR_SUITE_ARGS["${dir}"]="${dir_tests[*]}"
     DIR_SUITE_LABEL["${dir}"]="${dir} (${#dir_tests[@]} tests)"
 
+    if [[ "${#FILE_TARGETS[@]}" -gt 0 ]]; then
+        continue
+    fi
     mapfile -t dir_srcs < <(
         cd "${SNAP_ROOT}/repo"
         find "${dir}" -maxdepth 1 -type f -name '*.v' \
@@ -888,6 +1026,10 @@ for dir in "${TARGET_DIRS[@]}"; do
         SRC_FILES+=("${sf}")
     done
 done
+
+if [[ "${#FILE_TARGETS[@]}" -gt 0 ]]; then
+    SRC_FILES=("${FILE_TARGETS[@]}")
+fi
 
 if [[ "${#SRC_FILES[@]}" -eq 0 ]]; then
     echo "FATAL: no non-test .v source files found in target directories" >&2
@@ -937,3 +1079,9 @@ cat "${SNAP_ROOT}/results/"*.jsonl > "${OUT_TMP}"
 mv -f "${OUT_TMP}" "${OUT_FILE}"
 
 print_scorecard "${OUT_FILE}" "${DISC_COUNT}" "${SEL_COUNT}"
+
+if [[ "${GATE_MODE}" -eq 1 ]]; then
+    if ! apply_mutation_gate "${OUT_FILE}" "${DISC_COUNT}" "${SEL_COUNT}"; then
+        exit 1
+    fi
+fi

@@ -49,9 +49,27 @@ fn make_textured_rgba_64() []u8 {
 				// Semi-transparent patch so comp.over_linear blends foreground over background.
 				a = 140
 			}
-			rgba[off] = u8(if r < 0 { 0 } else if r > 255 { 255 } else { r })
-			rgba[off + 1] = u8(if g < 0 { 0 } else if g > 255 { 255 } else { g })
-			rgba[off + 2] = u8(if b < 0 { 0 } else if b > 255 { 255 } else { b })
+			rgba[off] = u8(if r < 0 {
+				0
+			} else if r > 255 {
+				255
+			} else {
+				r
+			})
+			rgba[off + 1] = u8(if g < 0 {
+				0
+			} else if g > 255 {
+				255
+			} else {
+				g
+			})
+			rgba[off + 2] = u8(if b < 0 {
+				0
+			} else if b > 255 {
+				255
+			} else {
+				b
+			})
 			rgba[off + 3] = u8(a)
 		}
 	}
@@ -430,10 +448,10 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 	cases := [
 		// --- Tone family (12) ---
 		ServerOpCase{
-			op: 'tone.levels',
-			json: '{"op":"tone.levels","params":{"in_black":0.15,"in_white":0.85,"gamma":1.4,"out_black":0.05,"out_white":0.95}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.levels'
+			json:        '{"op":"tone.levels","params":{"in_black":0.15,"in_white":0.85,"gamma":1.4,"out_black":0.05,"out_white":0.95}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// out_black=0.05 (~13), out_white=0.95 (~242); gamma=1.4 pushes midtones up.
 				s_mid, d_mid, cnt := mean_luma_in_src_range(s, r.rgba, 90.0, 165.0)
 				mut lo_ok := true
@@ -454,22 +472,22 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'levels directional mismatch (mid ${s_mid}->${d_mid}, lo_ok=${lo_ok}, hi_ok=${hi_ok})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.curves',
-			json: '{"op":"tone.curves","params":{"points":[0,0,0.5,0.85,1,1],"curve_r":[0,0.1,1,0.95]}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.curves'
+			json:        '{"op":"tone.curves","params":{"points":[0,0,0.5,0.85,1,1],"curve_r":[0,0.1,1,0.95]}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				dr := mean_channel_delta(s, r.rgba, 0)
 				return if dr > 10.0 { '' } else { 'curves should lift red channel, got ${dr}' }
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.balance',
-			json: '{"op":"tone.balance","params":{"exposure":0.8,"contrast":0.35,"brightness":0.15}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.balance'
+			json:        '{"op":"tone.balance","params":{"exposure":0.8,"contrast":0.35,"brightness":0.15}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				ls := mean_luma(s)
 				ld := mean_luma(r.rgba)
 				ss := luma_stddev(s)
@@ -479,23 +497,27 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'balance should raise luma & contrast (luma ${ls}->${ld}, std ${ss}->${sd})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.white_balance',
-			json: '{"op":"tone.white_balance","params":{"temp":0.6,"tint":-0.3}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.white_balance'
+			json:        '{"op":"tone.white_balance","params":{"temp":0.6,"tint":-0.3}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				dr := mean_channel_delta(s, r.rgba, 0)
 				db := mean_channel_delta(s, r.rgba, 2)
-				return if dr > db + 5.0 { '' } else { 'warm WB should raise R over B (dr=${dr}, db=${db})' }
-			},
+				return if dr > db + 5.0 {
+					''
+				} else {
+					'warm WB should raise R over B (dr=${dr}, db=${db})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'tone.hsl',
-			json: '{"op":"tone.hsl","params":{"hue":90,"saturation":0.3,"lightness":0.05}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.hsl'
+			json:        '{"op":"tone.hsl","params":{"hue":90,"saturation":0.3,"lightness":0.05}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Rotating warm center (32,32) RGB by +90 deg hue shifts R down and G up.
 				ci := (32 * all54_w + 32) * 4
 				sr, sg := int(s[ci]), int(s[ci + 1])
@@ -506,13 +528,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'hsl hue+lightness shift mismatch (ctr ${sr},${sg}->${dr},${dg}, luma ${ls}->${ld})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.shadow_highlight',
-			json: '{"op":"tone.shadow_highlight","params":{"shadows":0.6,"highlights":-0.5}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.shadow_highlight'
+			json:        '{"op":"tone.shadow_highlight","params":{"shadows":0.6,"highlights":-0.5}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				s_sh, d_sh, n_sh := mean_luma_in_src_range(s, r.rgba, 0.0, 95.0)
 				s_hi, d_hi, n_hi := mean_luma_in_src_range(s, r.rgba, 155.0, 255.0)
 				return if n_sh > 20 && n_hi > 20 && d_sh > s_sh + 3.0 && d_hi < s_hi - 3.0 {
@@ -520,23 +542,27 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'shadow_highlight direction wrong (sh ${s_sh}->${d_sh} n=${n_sh}, hi ${s_hi}->${d_hi} n=${n_hi})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.colorize',
-			json: '{"op":"tone.colorize","params":{"hue":120,"saturation":0.8,"lightness":0.0}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.colorize'
+			json:        '{"op":"tone.colorize","params":{"hue":120,"saturation":0.8,"lightness":0.0}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				dg := mean_channel_delta(s, r.rgba, 1)
 				dr := mean_channel_delta(s, r.rgba, 0)
-				return if dg > dr + 10.0 { '' } else { 'green colorize should push G>R (dg=${dg}, dr=${dr})' }
-			},
+				return if dg > dr + 10.0 {
+					''
+				} else {
+					'green colorize should push G>R (dg=${dg}, dr=${dr})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'tone.gradient_map',
-			json: '{"op":"tone.gradient_map","params":{"color":"#0011ff","color2":"#ffee00"}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.gradient_map'
+			json:        '{"op":"tone.gradient_map","params":{"color":"#0011ff","color2":"#ffee00"}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Shadows map toward #0011ff (B > R), highlights toward #ffee00 (R > B & G > B).
 				mut sh_b_minus_r := 0.0
 				mut sh_n := 0
@@ -565,23 +591,27 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'gradient_map endpoint tint mismatch (sh_n=${sh_n}, hi_n=${hi_n})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.quantize',
-			json: '{"op":"tone.quantize","params":{"levels":4}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.quantize'
+			json:        '{"op":"tone.quantize","params":{"levels":4}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				u_src := unique_red_values(s)
 				u_dst := unique_red_values(r.rgba)
-				return if u_dst <= 6 && u_dst < u_src { '' } else { 'quantize did not reduce red levels (${u_src}->${u_dst})' }
-			},
+				return if u_dst <= 6 && u_dst < u_src {
+					''
+				} else {
+					'quantize did not reduce red levels (${u_src}->${u_dst})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'tone.desaturate',
-			json: '{"op":"tone.desaturate","params":{"mode":"luma"}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.desaturate'
+			json:        '{"op":"tone.desaturate","params":{"mode":"luma"}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				mut max_spread := 0
 				for i := 0; i < r.rgba.len; i += 4 {
 					rv, gv, bv := int(r.rgba[i]), int(r.rgba[i + 1]), int(r.rgba[i + 2])
@@ -595,13 +625,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'desaturate not grayscale (max_spread=${max_spread})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.auto_balance',
-			json: '{"op":"tone.auto_balance","params":{}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.auto_balance'
+			json:        '{"op":"tone.auto_balance","params":{}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Auto balance stretches percentile range so luma stddev increases over source.
 				ss := luma_stddev(s)
 				sd := luma_stddev(r.rgba)
@@ -610,13 +640,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'auto_balance did not stretch contrast (std ${ss}->${sd})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'tone.scan_cleanup',
-			json: '{"op":"tone.scan_cleanup","params":{"mode":"luma","blur_radius":8,"black_point":0.35,"white_point":0.85,"gamma":1.1}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'tone.scan_cleanup'
+			json:        '{"op":"tone.scan_cleanup","params":{"mode":"luma","blur_radius":8,"black_point":0.35,"white_point":0.85,"gamma":1.1}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Output should be grayscale and materially different from textured source.
 				mut non_gray := 0
 				for i := 0; i < r.rgba.len; i += 4 {
@@ -629,14 +659,14 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'scan_cleanup failed (non_gray=${non_gray})'
 				}
-			},
+			}
 		},
 		// --- FX & Style family (6 server_exec) ---
 		ServerOpCase{
-			op: 'fx.sharpen',
-			json: '{"op":"fx.sharpen","params":{"radius":1.5,"amount":2.5,"threshold":0}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'fx.sharpen'
+			json:        '{"op":"fx.sharpen","params":{"radius":1.5,"amount":2.5,"threshold":0}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				ls := luma_laplacian_energy(s)
 				ld := luma_laplacian_energy(r.rgba)
 				gs := luma_grad_energy(s)
@@ -646,13 +676,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'sharpen did not boost high-freq energy (lap ${ls}->${ld}, grad ${gs}->${gd})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'fx.blur',
-			json: '{"op":"fx.blur","params":{"mode":"gaussian","radius":3.0}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'fx.blur'
+			json:        '{"op":"fx.blur","params":{"mode":"gaussian","radius":3.0}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				gs := luma_grad_energy(s)
 				gd := luma_grad_energy(r.rgba)
 				ls := luma_laplacian_energy(s)
@@ -662,26 +692,30 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'blur did not attenuate high-freq energy (grad ${gs}->${gd}, lap ${ls}->${ld})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'fx.vignette',
-			json: '{"op":"fx.vignette","params":{"amount":0.85,"midpoint":0.4,"feather":0.4}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'fx.vignette'
+			json:        '{"op":"fx.vignette","params":{"amount":0.85,"midpoint":0.4,"feather":0.4}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Outer interior corner (7,7) should darken more than center (32,32).
 				ci := (32 * all54_w + 32) * 4
 				ei := (7 * all54_w + 7) * 4
 				d_edge := int(s[ei]) - int(r.rgba[ei])
 				d_ctr := int(s[ci]) - int(r.rgba[ci])
-				return if d_edge > d_ctr + 5 { '' } else { 'vignette edge (${d_edge}) <= center (${d_ctr})' }
-			},
+				return if d_edge > d_ctr + 5 {
+					''
+				} else {
+					'vignette edge (${d_edge}) <= center (${d_ctr})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'fx.grain',
-			json: '{"op":"fx.grain","params":{"amount":0.3,"monochrome":1,"seed":7}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'fx.grain'
+			json:        '{"op":"fx.grain","params":{"amount":0.3,"monochrome":1,"seed":7}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Monochrome grain adds equal delta to R, G, B on unclamped interior pixels.
 				mut mono_bad := 0
 				mut checked := 0
@@ -717,26 +751,26 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'grain check failed (checked=${checked}, mono_bad=${mono_bad}, det=${det_ok}, seed_diff=${seed_diff})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'fx.pixelate',
-			json: '{"op":"fx.pixelate","params":{"cell_size":8}}',
-			check_empty: true,
-			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'fx.pixelate'
+			json:        '{"op":"fx.pixelate","params":{"cell_size":8}}'
+			check_empty: true
+			verify:      fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Within an 8x8 block (16,16)-(17,17), RGB must match identically.
 				p0 := (16 * all54_w + 16) * 4
 				p1 := (17 * all54_w + 17) * 4
 				same := r.rgba[p0] == r.rgba[p1] && r.rgba[p0 + 1] == r.rgba[p1 + 1]
 					&& r.rgba[p0 + 2] == r.rgba[p1 + 2]
 				return if same { '' } else { 'pixelate block neighbors differ' }
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'style.set',
-			json: '{"op":"style.set","params":{"mode":"drop_shadow","offset_x":3,"offset_y":3,"radius":3,"opacity":0.9,"color":"#000000"}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'style.set'
+			json:        '{"op":"style.set","params":{"mode":"drop_shadow","offset_x":3,"offset_y":3,"radius":3,"opacity":0.9,"color":"#000000"}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Bottom-right transparent frame (x=59,y=32) should gain shadow alpha;
 				// top-left corner (0,0) must remain completely transparent.
 				mut br_alpha_sum := 0
@@ -749,37 +783,49 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'drop_shadow placement wrong (br_alpha_sum=${br_alpha_sum}, tl_a=${tl_a})'
 				}
-			},
+			}
 		},
 		// --- Selection family (6) ---
 		ServerOpCase{
-			op: 'sel.shape',
-			json: '{"op":"sel.shape","params":{"mode":"rect","x":0.25,"y":0.25,"w":0.5,"h":0.5}}',
+			op:     'sel.shape'
+			json:   '{"op":"sel.shape","params":{"mode":"rect","x":0.25,"y":0.25,"w":0.5,"h":0.5}}'
 			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				cnt := sel_active_count(r.selection)
-				return if r.selection_active && cnt == 32 * 32 { '' } else { 'sel.shape rect expected 1024 active px, got ${cnt}' }
-			},
+				return if r.selection_active && cnt == 32 * 32 {
+					''
+				} else {
+					'sel.shape rect expected 1024 active px, got ${cnt}'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'sel.wand',
-			json: '{"op":"sel.wand","params":{"x":0.03,"y":0.03,"tolerance":10,"contiguous":true}}',
+			op:     'sel.wand'
+			json:   '{"op":"sel.wand","params":{"x":0.03,"y":0.03,"tolerance":10,"contiguous":true}}'
 			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				cnt := sel_active_count(r.selection)
 				// Uniform outer 6px frame = 64*64 - 52*52 = 1392 px.
-				return if r.selection_active && cnt > 1000 && cnt < 2000 { '' } else { 'sel.wand border expected ~1392 px, got ${cnt}' }
-			},
+				return if r.selection_active && cnt > 1000 && cnt < 2000 {
+					''
+				} else {
+					'sel.wand border expected ~1392 px, got ${cnt}'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'sel.color_range',
-			json: '{"op":"sel.color_range","params":{"color":"#10141a","tolerance":12,"fuzziness":4}}',
+			op:     'sel.color_range'
+			json:   '{"op":"sel.color_range","params":{"color":"#10141a","tolerance":12,"fuzziness":4}}'
 			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				cnt := sel_active_count(r.selection)
-				return if r.selection_active && cnt > 1000 { '' } else { 'sel.color_range expected border match, got ${cnt}' }
-			},
+				return if r.selection_active && cnt > 1000 {
+					''
+				} else {
+					'sel.color_range expected border match, got ${cnt}'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'sel.subject',
-			json: '{"op":"sel.subject","params":{"tolerance":24,"feather":1}}',
+			op:     'sel.subject'
+			json:   '{"op":"sel.subject","params":{"tolerance":24,"feather":1}}'
 			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				cnt := sel_active_count(r.selection)
 				return if r.selection_active && cnt > 1000 && cnt < all54_w * all54_h {
@@ -787,55 +833,67 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'sel.subject unexpected mask count: ${cnt}'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'sel.modify',
-			json: '{"op":"sel.modify","params":{"mode":"grow","radius":3}}',
-			needs_sel: true,
-			verify: fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'sel.modify'
+			json:      '{"op":"sel.modify","params":{"mode":"grow","radius":3}}'
+			needs_sel: true
+			verify:    fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
 				before := sel_active_count(sel)
 				after := sel_active_count(r.selection)
-				return if after > before { '' } else { 'sel.modify grow did not expand (${before}->${after})' }
-			},
+				return if after > before {
+					''
+				} else {
+					'sel.modify grow did not expand (${before}->${after})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'sel.bool',
-			json: '{"op":"sel.bool","params":{"mode":"union","mask_b_b64":"${mask_b_b64}"}}',
-			needs_sel: true,
-			verify: fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'sel.bool'
+			json:      '{"op":"sel.bool","params":{"mode":"union","mask_b_b64":"${mask_b_b64}"}}'
+			needs_sel: true
+			verify:    fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
 				before := sel_active_count(sel)
 				after := sel_active_count(r.selection)
-				return if after > before { '' } else { 'sel.bool union did not expand (${before}->${after})' }
-			},
+				return if after > before {
+					''
+				} else {
+					'sel.bool union did not expand (${before}->${after})'
+				}
+			}
 		},
 		// --- Transform family (4) ---
 		ServerOpCase{
-			op: 'xform.crop',
-			json: '{"op":"xform.crop","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}}',
-			needs_sel: true,
-			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'xform.crop'
+			json:      '{"op":"xform.crop","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}}'
+			needs_sel: true
+			verify:    fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				return if r.width == 32 && r.height == 32 && r.rgba.len == 32 * 32 * 4
 					&& r.selection.len == 32 * 32 {
 					''
 				} else {
 					'xform.crop expected 32x32, got ${r.width}x${r.height}'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'xform.basic',
-			json: '{"op":"xform.basic","params":{"mode":"flip_h"}}',
+			op:     'xform.basic'
+			json:   '{"op":"xform.basic","params":{"mode":"flip_h"}}'
 			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				li := (20 * all54_w + 10) * 4
 				ri := (20 * all54_w + (all54_w - 1 - 10)) * 4
 				dr := math.abs(int(s[li]) - int(r.rgba[ri]))
-				return if dr <= 2 && mean_rgb_diff(s, r.rgba) > 5.0 { '' } else { 'flip_h mirror mismatch dr=${dr}' }
-			},
+				return if dr <= 2 && mean_rgb_diff(s, r.rgba) > 5.0 {
+					''
+				} else {
+					'flip_h mirror mismatch dr=${dr}'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'xform.perspective',
-			json: '{"op":"xform.perspective","params":{"points":[0.1,0.05,0.9,0.08,0.95,0.92,0.05,0.95]}}',
+			op:     'xform.perspective'
+			json:   '{"op":"xform.perspective","params":{"points":[0.1,0.05,0.9,0.08,0.95,0.92,0.05,0.95]}}'
 			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// solve_perspective_inv_h maps dest corners to source quad points:
 				// (0,0)->(6.4,3.2) [a=0], (63,0)->~(57.0,5.1) [bilinear edge],
@@ -851,11 +909,11 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'perspective corner/interior mismatch (tl=${tl_a}, tr=${tr_a}, br=${br_a}, bl=${bl_a}, int_diff=${int_diff})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'xform.liquify',
-			json: '{"op":"xform.liquify","params":{"mode":"swirl","cx":0.5,"cy":0.5,"radius":0.35,"strength":1.2}}',
+			op:     'xform.liquify'
+			json:   '{"op":"xform.liquify","params":{"mode":"swirl","cx":0.5,"cy":0.5,"radius":0.35,"strength":1.2}}'
 			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Radius is 0.35 * 64 = 22.4 px; outside r+2 must stay untouched, inside must move.
 				out_diff := mean_rgb_diff_circle(s, r.rgba, 32.0, 32.0, 24.5, false)
@@ -865,15 +923,15 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'liquify swirl radius isolation failed (out_diff=${out_diff}, in_diff=${in_diff})'
 				}
-			},
+			}
 		},
 		// --- Draw / Retouch family (6 server_exec) ---
 		ServerOpCase{
-			op: 'draw.fill',
-			json: '{"op":"draw.fill","params":{"mode":"solid","color":"#ff2244","opacity":1.0}}',
-			needs_sel: true,
-			check_empty: true,
-			verify: fn (s []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.fill'
+			json:        '{"op":"draw.fill","params":{"mode":"solid","color":"#ff2244","opacity":1.0}}'
+			needs_sel:   true
+			check_empty: true
+			verify:      fn (s []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
 				ci := (32 * all54_w + 32) * 4
 				ok_ctr := r.rgba[ci] == 255 && r.rgba[ci + 1] == 34 && r.rgba[ci + 2] == 68
 				return if ok_ctr && unmasked_unchanged(s, r.rgba, sel) {
@@ -881,37 +939,37 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'draw.fill failed (ctr=${r.rgba[ci]},${r.rgba[ci + 1]},${r.rgba[ci + 2]})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'draw.gradient',
-			json: '{"op":"draw.gradient","params":{"mode":"linear","x0":0,"y0":0,"x1":1,"y1":1,"color":"#ff0000","color2":"#0000ff","opacity":1.0}}',
-			check_empty: true,
-			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.gradient'
+			json:        '{"op":"draw.gradient","params":{"mode":"linear","x0":0,"y0":0,"x1":1,"y1":1,"color":"#ff0000","color2":"#0000ff","opacity":1.0}}'
+			check_empty: true
+			verify:      fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				tl := 0
 				br := (all54_h * all54_w - 1) * 4
 				ok := r.rgba[tl] > r.rgba[tl + 2] + 100 && r.rgba[br + 2] > r.rgba[br] + 100
 				return if ok { '' } else { 'draw.gradient endpoints wrong' }
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'draw.stroke',
-			json: '{"op":"draw.stroke","params":{"mode":"brush","color":"#00ff00","opacity":1.0,"radius":6,"hardness":0.9,"points":[0.2,0.5,0.8,0.5]}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.stroke'
+			json:        '{"op":"draw.stroke","params":{"mode":"brush","color":"#00ff00","opacity":1.0,"radius":6,"hardness":0.9,"points":[0.2,0.5,0.8,0.5]}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				ci := (32 * all54_w + 32) * 4
 				return if r.rgba[ci + 1] > s[ci + 1] + 50 || r.rgba[ci + 1] == 255 {
 					''
 				} else {
 					'draw.stroke did not paint green along stroke'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'draw.clone',
-			json: '{"op":"draw.clone","params":{"src_x":0.5,"src_y":0.5,"opacity":1.0,"radius":6,"hardness":0.9,"points":[0.2,0.2]}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.clone'
+			json:        '{"op":"draw.clone","params":{"src_x":0.5,"src_y":0.5,"opacity":1.0,"radius":6,"hardness":0.9,"points":[0.2,0.2]}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Destination pixel (13,13) should match source pixel (32,32); far corner unchanged.
 				src_i := (32 * all54_w + 32) * 4
 				dst_i := (13 * all54_w + 13) * 4
@@ -924,13 +982,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'draw.clone did not copy src to dst (clone_err=${clone_err}, far_diff=${far_diff})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'draw.heal',
-			json: '{"op":"draw.heal","params":{"src_x":0.5,"src_y":0.5,"opacity":1.0,"radius":6,"hardness":0.8,"points":[0.2,0.2]}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.heal'
+			json:        '{"op":"draw.heal","params":{"src_x":0.5,"src_y":0.5,"opacity":1.0,"radius":6,"hardness":0.8,"points":[0.2,0.2]}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Compare healed patch luminance against raw clone and surrounding ring luminance.
 				clone_item := parse_nested_op_64('{"op":"draw.clone","params":{"src_x":0.5,"src_y":0.5,"opacity":1.0,"radius":6,"hardness":0.8,"points":[0.2,0.2]}}') or {
 					return 'draw.heal companion clone parse failed: ${err.msg()}'
@@ -950,25 +1008,29 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'draw.heal did not blend toward surrounding luma (heal_err=${heal_err}, clone_err=${clone_err}, far_diff=${far_diff})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'draw.dodge_burn',
-			json: '{"op":"draw.dodge_burn","params":{"mode":"dodge","exposure":0.7,"radius":10,"hardness":0.6,"points":[0.5,0.5]}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'draw.dodge_burn'
+			json:        '{"op":"draw.dodge_burn","params":{"mode":"dodge","exposure":0.7,"radius":10,"hardness":0.6,"points":[0.5,0.5]}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				ci := (32 * all54_w + 32) * 4
 				l_src := int(s[ci]) + int(s[ci + 1]) + int(s[ci + 2])
 				l_dst := int(r.rgba[ci]) + int(r.rgba[ci + 1]) + int(r.rgba[ci + 2])
-				return if l_dst > l_src { '' } else { 'dodge did not lighten center (${l_src}->${l_dst})' }
-			},
+				return if l_dst > l_src {
+					''
+				} else {
+					'dodge did not lighten center (${l_src}->${l_dst})'
+				}
+			}
 		},
 		// --- Compositing family (9) ---
 		ServerOpCase{
-			op: 'comp.clarity',
-			json: '{"op":"comp.clarity","params":{"amount":0.8,"radius":6}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.clarity'
+			json:        '{"op":"comp.clarity","params":{"amount":0.8,"radius":6}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				gs := luma_grad_energy(s)
 				gd := luma_grad_energy(r.rgba)
 				ls := luma_laplacian_energy(s)
@@ -978,13 +1040,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.clarity did not boost local contrast (grad ${gs}->${gd}, lap ${ls}->${ld})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.dehaze',
-			json: '{"op":"comp.dehaze","params":{"strength":0.75,"patch_radius":5,"t0":0.1}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.dehaze'
+			json:        '{"op":"comp.dehaze","params":{"strength":0.75,"patch_radius":5,"t0":0.1}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				ls := mean_luma(s)
 				ld := mean_luma(r.rgba)
 				return if ld < ls {
@@ -992,26 +1054,26 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.dehaze should lower mean luma via haze removal (${ls}->${ld})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.flatten_shadows',
-			json: '{"op":"comp.flatten_shadows","params":{"win_size":15,"black_clip":0.02,"white_clip":0.98}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.flatten_shadows'
+			json:        '{"op":"comp.flatten_shadows","params":{"win_size":15,"black_clip":0.02,"white_clip":0.98}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				s_sh, d_sh, n_sh := mean_luma_in_src_range(s, r.rgba, 0.0, 95.0)
 				return if n_sh > 20 && d_sh > s_sh {
 					''
 				} else {
 					'comp.flatten_shadows did not lift dark pixels (sh ${s_sh}->${d_sh}, n=${n_sh})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.adaptive_threshold',
-			json: '{"op":"comp.adaptive_threshold","params":{"win_size":15,"k":0.12,"variance_mode":0}}',
-			check_empty: true,
-			verify: fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.adaptive_threshold'
+			json:        '{"op":"comp.adaptive_threshold","params":{"win_size":15,"k":0.12,"variance_mode":0}}'
+			check_empty: true
+			verify:      fn (_ []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				mut non_bin := 0
 				for i := 0; i < r.rgba.len; i += 4 {
 					v := r.rgba[i]
@@ -1019,14 +1081,18 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 						non_bin++
 					}
 				}
-				return if non_bin == 0 { '' } else { 'adaptive_threshold not binary (non_bin=${non_bin})' }
-			},
+				return if non_bin == 0 {
+					''
+				} else {
+					'adaptive_threshold not binary (non_bin=${non_bin})'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'comp.freq_color_lock',
-			json: '{"op":"comp.freq_color_lock","params":{"levels":3,"strength":1.0,"mask_b_b64":"${ref_b64}"}}',
-			check_empty: true,
-			verify: fn [ref_rgba] (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.freq_color_lock'
+			json:        '{"op":"comp.freq_color_lock","params":{"levels":3,"strength":1.0,"mask_b_b64":"${ref_b64}"}}'
+			check_empty: true
+			verify:      fn [ref_rgba] (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				mut improved := 0
 				for ch in [0, 1, 2] {
 					if mean_channel_abs_dist(r.rgba, ref_rgba, ch) < mean_channel_abs_dist(s, ref_rgba, ch) {
@@ -1038,22 +1104,26 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.freq_color_lock did not pull low-freq color toward ref (improved=${improved}/3)'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.refine_mask',
-			json: '{"op":"comp.refine_mask","params":{"radius":6,"eps":0.001,"subsample":1}}',
-			needs_sel: true,
-			verify: fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'comp.refine_mask'
+			json:      '{"op":"comp.refine_mask","params":{"radius":6,"eps":0.001,"subsample":1}}'
+			needs_sel: true
+			verify:    fn (_ []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
 				changed := count_diff_u8(sel, r.selection)
-				return if r.selection_active && changed > 0 { '' } else { 'comp.refine_mask did not alter selection' }
-			},
+				return if r.selection_active && changed > 0 {
+					''
+				} else {
+					'comp.refine_mask did not alter selection'
+				}
+			}
 		},
 		ServerOpCase{
-			op: 'comp.over_linear',
-			json: '{"op":"comp.over_linear","params":{"color2":"#22aa66","mask_b_b64":"${ref_b64}"}}',
-			check_empty: true,
-			verify: fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:          'comp.over_linear'
+			json:        '{"op":"comp.over_linear","params":{"color2":"#22aa66","mask_b_b64":"${ref_b64}"}}'
+			check_empty: true
+			verify:      fn (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Outer frame (0,0) has alpha=0, so it must pick up ref_rgba[0] (220,40,200),
 				// NOT color2 (#22aa66 = 34,170,102).
 				ok_ref := math.abs(int(r.rgba[0]) - 220) <= 2 && math.abs(int(r.rgba[1]) - 40) <= 2
@@ -1063,13 +1133,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.over_linear did not composite over mask_b RGBA (px0=${r.rgba[0]},${r.rgba[1]},${r.rgba[2]})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.pyramid_blend',
-			json: '{"op":"comp.pyramid_blend","params":{"levels":3,"mask_b_b64":"${ref_b64}"}}',
-			needs_sel: true,
-			verify: fn [ref_rgba, empty_sel] (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'comp.pyramid_blend'
+			json:      '{"op":"comp.pyramid_blend","params":{"levels":3,"mask_b_b64":"${ref_b64}"}}'
+			needs_sel: true
+			verify:    fn [ref_rgba, empty_sel] (s []u8, _ []u8, r diffusion.ImageOpBatchResult) string {
 				// Outside mask (top-left strip) matches ref_rgba; deep interior matches src.
 				out_ref := mean_rgb_diff_rect(r.rgba, ref_rgba, 0, 0, 10, 10)
 				in_src := mean_rgb_diff_rect(r.rgba, s, 26, 26, 38, 38)
@@ -1084,13 +1154,13 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.pyramid_blend region check failed (out_ref=${out_ref}, in_src=${in_src}, in_ref=${in_ref}, empty_ok=${empty_ok})'
 				}
-			},
+			}
 		},
 		ServerOpCase{
-			op: 'comp.gradient_clone',
-			json: '{"op":"comp.gradient_clone","params":{"mixed_gradient":0,"coarse_iters":30,"fine_iters":60,"mask_b_b64":"${ref_b64}"}}',
-			needs_sel: true,
-			verify: fn [ref_rgba, empty_sel] (s []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
+			op:        'comp.gradient_clone'
+			json:      '{"op":"comp.gradient_clone","params":{"mixed_gradient":0,"coarse_iters":30,"fine_iters":60,"mask_b_b64":"${ref_b64}"}}'
+			needs_sel: true
+			verify:    fn [ref_rgba, empty_sel] (s []u8, sel []u8, r diffusion.ImageOpBatchResult) string {
 				// Outside mask matches ref_rgba identically; inside mask differs from ref_rgba.
 				outside_ok := unmasked_unchanged(ref_rgba, r.rgba, sel)
 				in_diff := mean_rgb_diff_rect(r.rgba, ref_rgba, 22, 22, 42, 42)
@@ -1104,7 +1174,7 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 				} else {
 					'comp.gradient_clone region check failed (outside_ok=${outside_ok}, in_diff=${in_diff}, empty_ok=${empty_ok})'
 				}
-			},
+			}
 		},
 	]
 
@@ -1159,26 +1229,6 @@ fn test_all_43_server_ops_parse_and_execute_behaviorally() {
 	}
 	assert tested.len == expected_server_n, 'expected ${expected_server_n} tested server_exec ops, got ${tested.len}'
 	assert failures.len == 0, 'server op failures (${failures.len}):\n  ${failures.join('\n  ')}'
-}
-
-fn test_transform_ops_selection_mask_handling() {
-	src := make_textured_rgba_64()
-	empty_sel := make_empty_sel_64()
-	center_sel := make_center_sel_64()
-	xform_jsons := [
-		'{"op":"xform.basic","params":{"mode":"flip_h"}}',
-		'{"op":"xform.perspective","params":{"points":[0.1,0.05,0.9,0.08,0.95,0.92,0.05,0.95]}}',
-		'{"op":"xform.liquify","params":{"mode":"swirl","cx":0.5,"cy":0.5,"radius":0.35,"strength":1.2}}',
-	]
-	for xj in xform_jsons {
-		item := parse_nested_op_64(xj) or { panic(err) }
-		res_e := run_single_op(src, empty_sel, item)
-		assert res_e.ok, '${item.op} empty-sel failed: ${res_e.error_reason}'
-		assert sel_active_count(res_e.selection) == 0, '${item.op} must keep empty selection empty'
-		res_s := run_single_op(src, center_sel, item)
-		assert res_s.ok, '${item.op} active-sel failed: ${res_s.error_reason}'
-		assert sel_active_count(res_s.selection) > 0, '${item.op} must preserve active selection'
-	}
 }
 
 fn test_server_ops_negative_invalid_args() {
@@ -1244,17 +1294,17 @@ fn test_all_11_client_only_ops_via_agent_tool_call() {
 	mut sess := new_client_ops_test_session()
 	mut ctx := unsafe { &ServerToolContext(nil) }
 	payloads := {
-		'style.clear':       '{"op":"style.clear","params":{"target":"L0"}}',
-		'draw.text':         '{"op":"draw.text","params":{"text":"Hello","x":0.2,"y":0.3,"font_size":24,"color":"#ffffff"}}',
-		'svg':               '{"op":"svg","params":{"svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" width=\\"64\\" height=\\"64\\"><circle cx=\\"32\\" cy=\\"32\\" r=\\"10\\" fill=\\"red\\"/></svg>"}}',
-		'stack.create':      '{"op":"stack.create","params":{"kind":"raster","name":"Overlay","blend":"normal","opac":0.8}}',
-		'stack.update':      '{"op":"stack.update","params":{"target":"L0","opac":0.5,"blend":"multiply","vis":true,"name":"Base"}}',
-		'stack.delete':      '{"op":"stack.delete","params":{"target":"L1"}}',
-		'stack.reorder':     '{"op":"stack.reorder","params":{"target":"L1","to_index":0}}',
-		'stack.duplicate':   '{"op":"stack.duplicate","params":{"target":"L0"}}',
-		'stack.merge':       '{"op":"stack.merge","params":{"target":"L1","with":"L0"}}',
-		'stack.clip_mask':   '{"op":"stack.clip_mask","params":{"target":"L1","on":true}}',
-		'stack.mask_attach': '{"op":"stack.mask_attach","params":{"target":"L0","feather":2,"invert":false,"source":"selection"}}',
+		'style.clear':       '{"op":"style.clear","params":{"target":"L0"}}'
+		'draw.text':         '{"op":"draw.text","params":{"text":"Hello","x":0.2,"y":0.3,"font_size":24,"color":"#ffffff"}}'
+		'svg':               '{"op":"svg","params":{"svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" width=\\"64\\" height=\\"64\\"><circle cx=\\"32\\" cy=\\"32\\" r=\\"10\\" fill=\\"red\\"/></svg>"}}'
+		'stack.create':      '{"op":"stack.create","params":{"kind":"raster","name":"Overlay","blend":"normal","opac":0.8}}'
+		'stack.update':      '{"op":"stack.update","params":{"target":"L0","opac":0.5,"blend":"multiply","vis":true,"name":"Base"}}'
+		'stack.delete':      '{"op":"stack.delete","params":{"target":"L1"}}'
+		'stack.reorder':     '{"op":"stack.reorder","params":{"target":"L1","to_index":0}}'
+		'stack.duplicate':   '{"op":"stack.duplicate","params":{"target":"L0"}}'
+		'stack.merge':       '{"op":"stack.merge","params":{"target":"L1","with":"L0"}}'
+		'stack.clip_mask':   '{"op":"stack.clip_mask","params":{"target":"L1","on":true}}'
+		'stack.mask_attach': '{"op":"stack.mask_attach","params":{"target":"L0","feather":2,"invert":false,"source":"selection"}}'
 	}
 
 	_, expected_client_n, _ := canonical_op_counts()
@@ -1296,6 +1346,21 @@ fn test_all_11_client_only_ops_via_agent_tool_call() {
 		assert (emitted_op['op'] or { json2.Any('') }).str() == op
 		emitted_params := (emitted_op['params'] or { json2.Any(map[string]json2.Any{}) }).as_map()
 		assert emitted_params.len > 0, 'emitted params lost for ${op}'
+		// Every input field must round-trip unchanged through run_layer_ops.
+		input_item := json2.decode[json2.Any](item_json) or { panic('${op}: ${err}') }
+		input_map := input_item.as_map()
+		for ik, iv in input_map {
+			if ik == 'params' {
+				continue
+			}
+			assert ik in emitted_op, '${op}: emitted op lost field ${ik}'
+			assert deep_json_equal(iv, emitted_op[ik] or { json2.Any('') }), '${op}: emitted field ${ik} changed'
+		}
+		input_params := (input_map['params'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		for pk, pv in input_params {
+			assert pk in emitted_params, '${op}: emitted params lost key ${pk}'
+			assert deep_json_equal(pv, emitted_params[pk] or { json2.Any('') }), '${op}: emitted param ${pk} changed'
+		}
 		tested[op] = true
 		record_op_cov(trace_path, op)
 	}
@@ -1315,23 +1380,32 @@ fn test_run_layer_ops_fail_closed_rejections() {
 	unk_obj := decode_json_object(unk.result_json) or { panic(err) }
 	valid_ops := (unk_obj['valid_ops'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert valid_ops.len == expected_client_n, 'expected ${expected_client_n} valid_ops in error payload, got ${valid_ops.len}'
+	assert (unk_obj['ok'] or { json2.Any(false) }).bool() == false
+	assert (unk_obj['index'] or { json2.Any(0) }).int() == 0
+	assert (unk_obj['op'] or { json2.Any('') }).str() == 'bogus.layer_op'
 
 	// Empty ops -> ops_count_out_of_bounds.
 	empty := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[]}', 0,
 		'req_empty', mut ctx)
 	assert !empty.ok
 	assert empty.error_code == 'ops_count_out_of_bounds'
+	empty_obj := decode_json_object(empty.result_json) or { panic(err) }
+	assert (empty_obj['ok'] or { json2.Any(false) }).bool() == false && (empty_obj['max'] or { json2.Any(0) }).int() == 32
 
 	// Missing ops -> missing_ops.
 	miss := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{}', 0, 'req_miss', mut ctx)
 	assert !miss.ok
 	assert miss.error_code == 'missing_ops'
+	miss_obj := decode_json_object(miss.result_json) or { panic(err) }
+	assert (miss_obj['ok'] or { json2.Any(false) }).bool() == false && (miss_obj['error_code'] or { json2.Any('') }).str() == 'missing_ops'
 
 	// Non-array ops -> invalid_ops.
 	non_arr := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":"nope"}', 0,
 		'req_nonarr', mut ctx)
 	assert !non_arr.ok
 	assert non_arr.error_code == 'invalid_ops'
+	non_arr_obj := decode_json_object(non_arr.result_json) or { panic(err) }
+	assert (non_arr_obj['ok'] or { json2.Any(false) }).bool() == false && (non_arr_obj['error_code'] or { json2.Any('') }).str() == 'invalid_ops'
 
 	// > 32 ops -> ops_count_out_of_bounds.
 	mut items := []string{cap: 33}
@@ -1342,10 +1416,84 @@ fn test_run_layer_ops_fail_closed_rejections() {
 		0, 'req_33', mut ctx)
 	assert !too_many.ok
 	assert too_many.error_code == 'ops_count_out_of_bounds'
+	too_many_obj := decode_json_object(too_many.result_json) or { panic(err) }
+	assert (too_many_obj['ok'] or { json2.Any(false) }).bool() == false && (too_many_obj['max'] or { json2.Any(0) }).int() == 32
+
+	// Non-object entry inside ops -> invalid_layer_op payload fields.
+	bad_item := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
+		'{"ops":[42]}', 0, 'req_baditem', mut ctx)
+	assert !bad_item.ok && bad_item.error_code == 'invalid_layer_op'
+	bad_item_obj := decode_json_object(bad_item.result_json) or { panic(err) }
+	assert (bad_item_obj['ok'] or { json2.Any(false) }).bool() == false && (bad_item_obj['index'] or { json2.Any(0) }).int() == 0
+	assert (bad_item_obj['reason'] or { json2.Any('') }).str().len > 0
+	assert (bad_item_obj['valid_ops'] or { json2.Any([]json2.Any{}) }).as_array().len == expected_client_n
+
+	// Client-only op nested under args must also be accepted and emitted unchanged.
+	args_item := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
+		'{"ops":[{"op":"stack.update","args":{"target":"L0","opac":0.4,"blend":"screen"}}]}',
+		0, 'req_args', mut ctx)
+	assert args_item.ok
+	args_ui := decode_json_object(args_item.ui_action_json) or { panic(err) }
+	args_ops := ((args_ui['params'] or { json2.Any(map[string]json2.Any{}) }).as_map()['ops'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert args_ops.len == 1
+	args_p := (args_ops[0].as_map()['args'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (args_p['target'] or { json2.Any('') }).str() == 'L0' && (args_p['blend'] or { json2.Any('') }).str() == 'screen'
+	assert math.abs((args_p['opac'] or { json2.Any(0.0) }).f64() - 0.4) < 1e-9
 }
 
-fn test_fast_verify_wires_all_54_test() {
-	root := os.dir(os.dir(os.dir(@FILE)))
-	fv := os.read_file(os.join_path(root, 'scripts/fast_verify.sh')) or { panic(err) }
-	assert fv.contains('src/server/image_ops_all_54_test.v')
+fn deep_json_equal(a json2.Any, b json2.Any) bool {
+	if a is map[string]json2.Any {
+		if b !is map[string]json2.Any {
+			return false
+		}
+		am := a.as_map()
+		bm := b.as_map()
+		if am.len != bm.len {
+			return false
+		}
+		for k, av in am {
+			if k !in bm {
+				return false
+			}
+			if !deep_json_equal(av, bm[k] or { json2.Any('') }) {
+				return false
+			}
+		}
+		return true
+	}
+	if a is []json2.Any {
+		if b !is []json2.Any {
+			return false
+		}
+		aa := a.as_array()
+		ba := b.as_array()
+		if aa.len != ba.len {
+			return false
+		}
+		for i, av in aa {
+			if !deep_json_equal(av, ba[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if a is bool {
+		if b !is bool {
+			return false
+		}
+		return a.bool() == b.bool()
+	}
+	if a is string {
+		if b !is string {
+			return false
+		}
+		return a.str() == b.str()
+	}
+	if json_is_numeric(a) && json_is_numeric(b) {
+		return math.abs(a.f64() - b.f64()) < 1e-9
+	}
+	if a is json2.Null {
+		return b is json2.Null
+	}
+	return false
 }

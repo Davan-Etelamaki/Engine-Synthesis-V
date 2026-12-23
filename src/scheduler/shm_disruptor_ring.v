@@ -562,3 +562,40 @@ pub fn (mut s RequiredConsumerSupervisor) evaluate_blocked(producer_seq i64, con
 pub fn (s &RequiredConsumerSupervisor) is_shutdown_triggered() bool {
 	return s.terminal_shutdown.triggered
 }
+
+// broadcast_and_consume publishes payload to the RPC ring and drains it across
+// every worker consumer cursor in the topology.
+pub fn (mut t ShmClusterTopology) broadcast_and_consume(payload []u8) ![]ShmRingSlot {
+	seq := t.rpc_ring.try_publish(payload)!
+	mut out := []ShmRingSlot{cap: t.worker_count}
+	for c in 0 .. t.worker_count {
+		slot := t.rpc_ring.try_consume(c) or {
+			return error('consumer ${c} missed broadcast seq=${seq}')
+		}
+		out << slot
+	}
+	return out
+}
+
+// check_backpressure evaluates consumer progress under ring backpressure and
+// returns both the evaluation result and whether graceful shutdown triggered.
+pub fn (mut s RequiredConsumerSupervisor) check_backpressure(producer_seq i64, consumer_seqs []i64, now_ms i64) !(LivenessEvalResult, bool) {
+	res := s.evaluate_blocked(producer_seq, consumer_seqs, now_ms)!
+	return res, s.is_shutdown_triggered()
+}
+
+// supervise_cluster_rpc_step creates a validated 1-scheduler/N-worker ring
+// topology and consumer supervisor, broadcasts payload, and verifies liveness.
+pub fn supervise_cluster_rpc_step(worker_count int, payload []u8, now_ms i64) !(LivenessEvalResult, bool) {
+	mut topo := new_shm_cluster_topology(worker_count, 8, 8, u64(if payload.len > 64 { payload.len } else { 64 }))!
+	slots := topo.broadcast_and_consume(payload)!
+	if slots.len != worker_count {
+		return error('broadcast slot count mismatch: expected=${worker_count} got=${slots.len}')
+	}
+	mut c_seqs := []i64{cap: worker_count}
+	for i in 0 .. worker_count {
+		c_seqs << topo.rpc_ring.consumer_seqs[i].seq
+	}
+	mut sup := new_required_consumer_supervisor(worker_count, now_ms, RequiredConsumerLivenessConfig{})!
+	return sup.check_backpressure(topo.rpc_ring.producer_seq, c_seqs, now_ms)
+}

@@ -117,10 +117,26 @@ pub fn top_k_p_filter_f32(logits &f32, vocab_size i32, rows i32, temperature f32
 }
 
 pub fn host_alloc_mapped(host_ptr &voidptr, dev_ptr &voidptr, bytes u64) int {
+	if bytes > 0 {
+		reserved := reserve_host_ram(bytes, 'cuda.host_alloc_mapped') or {
+			return cuda_err_memory_allocation
+		}
+		defer {
+			release_host_ram_reservation(reserved)
+		}
+		rc := C.es_host_alloc_mapped(host_ptr, dev_ptr, bytes)
+		if rc == 0 && host_ptr != unsafe { nil } {
+			unsafe {
+				track_pinned_alloc(*host_ptr, bytes)
+			}
+		}
+		return rc
+	}
 	return C.es_host_alloc_mapped(host_ptr, dev_ptr, bytes)
 }
 
 pub fn host_free_mapped(host_ptr voidptr) int {
+	track_pinned_free(host_ptr)
 	return C.es_host_free_mapped(host_ptr)
 }
 
@@ -381,6 +397,10 @@ pub fn nvfp4_paged_attn_decode_gated_suh_had(q voidptr, k_nvfp4 voidptr, k_scale
 
 pub fn gdn_v2_prewarm_scratch(stream Stream) int {
 	return C.es_gdn_v2_prewarm_scratch(stream)
+}
+
+pub fn sealkv_prewarm_scratch(stream Stream) int {
+	return C.es_sealkv_prewarm_scratch(stream)
 }
 
 pub fn gdn_step_v2_f16state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream Stream) int {

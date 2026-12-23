@@ -17,6 +17,7 @@ Mandatory line-by-line review of every subagent diff across all `engine-synthesi
 - Verify portable ISA flags (no `-march=native`/`-mtune=native`; zero `%zmm` in `x86_64` host binary) and rebuild any `tools/` binary older than its `tools/*.v` source.
 - Check V-specific footguns: zero `mut_param = mut_param` struct reassignment and zero raw struct-pointer `==`/`!=` comparisons (always cast with `voidptr(...)` and test two distinct fresh instances).
 - Check V visibility and test-helper placement: reject new `pub fn` declarations without non-test callers (use package-private `fn` for intra-module helpers) and reject `*_for_test` helpers in non-`_test.v` files (move into `*_test.v` to avoid unused-function build notices).
+- **ANTI-FACADE-AND-PROPER-WIRING (Rule 53, highest priority):** Reject any fake reachability / facade wiring (`wire_*_integrations`, `new_*_wiring_state`, disconnected `shadow_*` wiring structs, `unsafe { nil }` CUDA dummy calls, synthetic temp-dir/`0xCAFEBABE` server route handlers, or discarded-return `_ = fn(...)` call stuffing) added to satisfy `check_zero_unwired.sh` or any compliance gate (`scripts/gates/anti_facade_gate.sh` in `scripts/check_compliance.sh`). **NEVER delete real feature code, CUDA kernels, or proof tests EVER** to silence `check_zero_unwired.sh` or any gate — always properly implement and wire them into real production code paths.
 
 ## 2. CUDA Kernels, Graphs, Streams & GPU Memory
 - Enforce bounded reusable GPU arenas (`blocks []GpuArenaBlock`, `cur_idx = 0` on `reset()`, `gpu_buf_arena_max_chunk`); zero per-step `cudaMalloc` leaks/OOMs or `O(N^2)` retired-graveyard growth.
@@ -40,6 +41,7 @@ Mandatory line-by-line review of every subagent diff across all `engine-synthesi
 - Verify multi-slot/multi-entity mutations, swaps, and reallocs are transactional (allocate+validate before freeing old, isolate sibling failures, commit exact validated prefixes only).
 - Enforce cross-parameter bounds (`max_slots < max_verify_stride`, `tap_cap_rows`/`conv_dyn_buf`) and keep state-tracking invariants synced independently of live-toggle feature flags.
 - Require output + internal-state equivalence vs naive sequential oracle across partial/full accept, reject, skip, DFlash2 e2e, and cache-hit transitions.
+- Never pair unmeasured constant cost fields (e.g. `mtp_draft_cost_ms`) with live total wall-clock timers inside EMA latency/width controllers (`observe_latency`), and always run root-level `src/perf_regression_test.v` whenever editing `src/scheduler/` or `src/draft/`.
 
 ## 5. HTTP, OpenAI/Anthropic/Responses API, SSE, Auth & Security
 - Default-DENY absent handlers, hooks, and unknown mutating operations; enforce explicit auth scope on every external HTTP/RPC/CLI/IPC boundary.

@@ -11,6 +11,9 @@ $if cuda ? {
 }
 
 fn gpu_device_is_sm120_plus() bool {
+	$if !cuda ? {
+		assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v: compile with -d cuda'
+	}
 	$if cuda ? {
 		mut dev := 0
 		if C.cudaGetDevice(&dev) != 0 {
@@ -70,6 +73,10 @@ fn gpu_alloc_zero(bytes u64) voidptr {
 	assert memset_async(p, 0, bytes, Stream(unsafe { nil })) == 0
 	assert stream_synchronize(Stream(unsafe { nil })) == 0
 	return p
+}
+
+fn gpu_ext_device_to_host(dst voidptr, src voidptr, bytes u64) {
+	assert memcpy_sync(dst, src, bytes, cuda_memcpy_device_to_host) == 0
 }
 
 // ============================================================================
@@ -141,7 +148,7 @@ fn test_runtime_streams_events_dma_graph_vmm() {
 	assert graph_launch(ge, s) == 0
 	assert stream_synchronize(s) == 0
 	mut check_b := [64]u8{}
-	assert memcpy_sync(&check_b[0], d_buf, 64, cuda_memcpy_device_to_host) == 0
+	gpu_ext_device_to_host(&check_b[0], d_buf, 64)
 	assert check_b[0] == 0x5a
 	assert check_b[63] == 0x5a
 	graph_destroy_pair(g, ge)
@@ -227,6 +234,7 @@ fn test_runtime_streams_events_dma_graph_vmm() {
 // 2. Extended MoE + GEMV + Norm pub fn wrappers in ffi_ext_kernels.v
 // ============================================================================
 fn test_ext_moe_and_gemv_gpu() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	unsafe {
 		s := Stream(nil)
 
@@ -288,12 +296,18 @@ fn test_ext_moe_and_gemv_gpu() {
 		assert memcpy_sync(&h_eids[0], d_eids, 8, cuda_memcpy_device_to_host) == 0
 		assert h_eids[0] == 3
 
-		// 5. moe_monomoe_swapab_f16
+		// 5. moe_monomoe_swapab_f16 (poisoned destination must be fully overwritten)
+		mut h_poison8 := [u16(0x7fc0), 0x7fc0, 0x7fc0, 0x7fc0, 0x7fc0, 0x7fc0, 0x7fc0, 0x7fc0]
+		assert memcpy_sync(d_y, &h_poison8[0], 16, cuda_memcpy_host_to_device) == 0
 		assert moe_monomoe_swapab_f16(d_x, d_w, d_y, 9, 8, 128, s) == es_err_invalid_arg
 		assert moe_monomoe_swapab_f16(d_x, d_w, d_y, 1, 8, 128, s) == es_ok
 		assert stream_synchronize(s) == 0
 		mut h_out8 := [8]u16{}
 		assert memcpy_sync(&h_out8[0], d_y, 16, cuda_memcpy_device_to_host) == 0
+		for i in 0 .. 8 {
+			assert h_out8[i] != u16(0x7fc0), 'moe_monomoe_swapab left NaN poison at ${i}'
+			assert (h_out8[i] & 0x7c00) != 0x7c00, 'moe_monomoe_swapab non-finite output at ${i}'
+		}
 		assert f16_bits_to_f32(h_out8[3]) > 100.0 // 128 * 0.5 * 2.0 = 128.0
 
 		// 6. moe_prefetch_l2
@@ -327,16 +341,24 @@ fn test_ext_moe_and_gemv_gpu() {
 		assert memset_async(d_asf, 0x38, 8, s) == 0 // 1.0 in e4m3
 		assert memset_async(d_bsf, 0x38, 16 * 8, s) == 0
 		assert moe_sm120_nvfp4_grouped_mma_f16(&u8(d_a), &u8(d_asf), &u8(d_b), &u8(d_bsf), &i32(d_offs), &i32(d_eids), d_y, 1, 1, 16, 48, 1.0, s) == es_err_invalid_arg
+		assert memcpy_sync(d_y, &h_poison8[0], 16, cuda_memcpy_host_to_device) == 0
 		assert moe_sm120_nvfp4_grouped_mma_f16(&u8(d_a), &u8(d_asf), &u8(d_b), &u8(d_bsf), &i32(d_offs), &i32(d_eids), d_y, 1, 1, 16, 64, 1.0, s) == es_ok
 		assert stream_synchronize(s) == 0
+		assert memcpy_sync(&h_out8[0], d_y, 16, cuda_memcpy_device_to_host) == 0
+		for i in 0 .. 8 {
+			assert h_out8[i] != u16(0x7fc0), 'nvfp4 grouped mma left NaN poison at ${i}'
+			assert (h_out8[i] & 0x7c00) != 0x7c00, 'nvfp4 grouped mma non-finite output'
+		}
 
 		assert memset_async(d_a, 0x38, 64, s) == 0 // 1.0 in e4m3
 		assert memset_async(d_b, 0x38, 16 * 64, s) == 0
 		assert memset_async(d_asf, 127, 4, s) == 0 // 1.0 in ue8m0
 		assert memset_async(d_bsf, 127, 16 * 4, s) == 0
+		assert memcpy_sync(d_y, &h_poison8[0], 16, cuda_memcpy_host_to_device) == 0
 		assert moe_sm120_mxfp8_grouped_mma_f16(&u8(d_a), &u8(d_asf), &u8(d_b), &u8(d_bsf), &i32(d_offs), &i32(d_eids), d_y, 1, 1, 16, 64, s) == es_ok
 		assert stream_synchronize(s) == 0
 		assert memcpy_sync(&h_out8[0], d_y, 16, cuda_memcpy_device_to_host) == 0
+		assert h_out8[0] != u16(0x7fc0), 'mxfp8 grouped mma left NaN poison at [0]'
 		assert f16_bits_to_f32(h_out8[0]) > 60.0 // 64 * 1.0 * 1.0 = 64.0
 
 		// 10. moe_sublayer_pdl_megakernel_f16
@@ -401,6 +423,7 @@ fn test_ext_moe_and_gemv_gpu() {
 // 3. Extended LM-Head + Sampler + Graph Switch + 3-Stream + DMA + Registry
 // ============================================================================
 fn test_ext_lmhead_sampler_graph_dma_gpu() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	unsafe {
 		s := Stream(nil)
 

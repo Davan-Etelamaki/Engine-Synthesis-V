@@ -307,7 +307,19 @@ pub fn ext_select_runtime_plan(sm_major i32, sm_minor i32, sm_count i32, seq_len
 		plan.swa_4warp_smem_bytes = plan.kv_plan.swa_4warp_smem_bytes
 		plan.num_graph_buckets = plan.kv_plan.num_graph_buckets
 	}
-	plan.backend_cap = select_runtime_backend(int(plan.sm_arch))
+	runtime_cap := select_runtime_backend(int(plan.sm_arch))
+	min_smem := if plan.swa_4warp_smem_bytes > 0 { u32(plan.swa_4warp_smem_bytes) } else { u32(0) }
+	mut available := []BackendCapability{cap: 6}
+	available << runtime_cap
+	for c in default_backend_catalog() {
+		if c.vendor == 'cpu' {
+			available << c
+		}
+	}
+	plan.backend_cap = select_best_backend(available, false, min_smem) or {
+		eprintln('qwen4_ext_dispatch.v: backend selection failed (${err}); using runtime backend ${runtime_cap.arch_tag}')
+		runtime_cap
+	}
 	return plan
 }
 
@@ -710,9 +722,6 @@ pub fn (m &Qwen4ExpModel) ext_init_warmup() ExtRuntimePlan {
 			eprintln('qwen4_ext_dispatch.v: fp8_w8a8_warmup_cache failed: rc=${rc_warm}')
 		}
 	}
-	if m.cfg.profile_stages {
-		m.wire_model_subsystem_integrations()
-	}
 	return plan
 }
 
@@ -727,6 +736,10 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 	head_dim := if dims.head_dim > 0 { i32(dims.head_dim) } else { i32(128) }
 	eff_seq := if seq_len > 0 { i32(seq_len) } else { i32(1) }
 	plan := ext_select_runtime_plan(12, 0, 170, eff_seq, head_dim)
+	if plan.sm_arch > 0 && plan.backend_cap.backend != .cuda {
+		eprintln('qwen4_ext_dispatch.v: selected backend ${plan.backend_cap.arch_tag} is not CUDA; skipping CUDA ext dispatch')
+		return
+	}
 	sm120_mode := if plan.sm_arch >= 120 && m.cfg.kv_codec == 'sm120_mma' { 1 } else { 0 }
 	moe_mode := if m.cfg.moe_conf_topk && m.cfg.kv_codec == 'ext_moe_route' { 1 } else { 0 }
 	gemv_mode := if m.cfg.kv_codec == 'ext_gemv_norm' { 1 } else { 0 }
@@ -735,47 +748,87 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 	qsa_mode := if m.cfg.qsa_sparse_enabled && !is_prefill && m.cfg.kv_codec == 'ext_qsa_kv' { 1 } else { 0 }
 	gdn_mode := if m.cfg.gdn_state_fp8s_mode > 0 && m.cfg.kv_codec == 'ext_gdn' { 1 } else { 0 }
 	ncm_mode := if m.cfg.kv_codec == 'ext_ncm_vq' { 1 } else { 0 }
-	_ = ext_dispatch_moe_routing(ExtMoeRoutingArgs{
-		mode:           moe_mode
-		expert_ids:     m.act.d_expert_ids
-		expert_weights: m.act.d_expert_weights
-		hidden_f16:     m.act.normed
-	}, m.streams.compute)
-	_ = ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
-		mode:       sm120_mode
-		sm_arch:    plan.sm_arch
-		expert_ids: m.act.d_expert_ids
-		x_f16:      m.act.normed
-	}, m.streams.compute)
-	_ = ext_dispatch_gemv_norm(ExtGemvNormArgs{
-		mode:             gemv_mode
-		x_f16:            m.act.normed
-		residual_f16:     m.act.residual
-		out_f16:          m.act.hidden
-		mode3_fp32_accum: if qmmf_use_half_below(rows) { i32(0) } else { i32(1) }
-	}, m.streams.compute)
-	_ = ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
-		mode:  lm_mode
-		x_f16: m.act.normed
-	}, m.streams.compute)
-	_ = ext_dispatch_graph_dma(ExtGraphDmaArgs{
-		mode: dma_mode
-		n:    rows
-	}, m.streams.compute, m.streams.dma, m.streams.dma)
-	_ = ext_dispatch_qsa_kv(ExtQsaKvArgs{
-		mode:     qsa_mode
-		q_in_f16: m.act.q_buf
-		k_in_f16: m.act.k_buf
-		v_in_f16: m.act.v_buf
-	}, m.streams.compute)
-	_ = ext_dispatch_gdn(ExtGdnArgs{
-		mode:   gdn_mode
-		q_bf16: m.act.q_buf
-		k_bf16: m.act.k_buf
-	}, m.streams.compute)
-	_ = ext_dispatch_ncm_vq(ExtNcmVqArgs{
-		mode:            ncm_mode
-		residual_in_f16: m.act.residual
-		num_pos:         i32(rows)
-	}, m.streams.compute)
+	if moe_mode > 0 {
+		rc_moe := ext_dispatch_moe_routing(ExtMoeRoutingArgs{
+			mode:           moe_mode
+			expert_ids:     m.act.d_expert_ids
+			expert_weights: m.act.d_expert_weights
+			hidden_f16:     m.act.normed
+		}, m.streams.compute)
+		if rc_moe != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_moe_routing failed: rc=${rc_moe}')
+		}
+	}
+	if sm120_mode > 0 {
+		rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
+			mode:       sm120_mode
+			sm_arch:    plan.sm_arch
+			expert_ids: m.act.d_expert_ids
+			x_f16:      m.act.normed
+		}, m.streams.compute)
+		if rc_sm120 != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_moe_sm120_mma_pdl failed: rc=${rc_sm120}')
+		}
+	}
+	if gemv_mode > 0 {
+		rc_gemv := ext_dispatch_gemv_norm(ExtGemvNormArgs{
+			mode:             gemv_mode
+			x_f16:            m.act.normed
+			residual_f16:     m.act.residual
+			out_f16:          m.act.hidden
+			mode3_fp32_accum: if qmmf_use_half_below(rows) { i32(0) } else { i32(1) }
+		}, m.streams.compute)
+		if rc_gemv != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_gemv_norm failed: rc=${rc_gemv}')
+		}
+	}
+	if lm_mode > 0 {
+		rc_lm := ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
+			mode:  lm_mode
+			x_f16: m.act.normed
+		}, m.streams.compute)
+		if rc_lm != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_lmhead_sampler failed: rc=${rc_lm}')
+		}
+	}
+	if dma_mode > 0 {
+		rc_dma := ext_dispatch_graph_dma(ExtGraphDmaArgs{
+			mode: dma_mode
+			n:    rows
+		}, m.streams.compute, m.streams.dma, m.streams.dma)
+		if rc_dma != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_graph_dma failed: rc=${rc_dma}')
+		}
+	}
+	if qsa_mode > 0 {
+		rc_qsa := ext_dispatch_qsa_kv(ExtQsaKvArgs{
+			mode:     qsa_mode
+			q_in_f16: m.act.q_buf
+			k_in_f16: m.act.k_buf
+			v_in_f16: m.act.v_buf
+		}, m.streams.compute)
+		if rc_qsa != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_qsa_kv failed: rc=${rc_qsa}')
+		}
+	}
+	if gdn_mode > 0 {
+		rc_gdn := ext_dispatch_gdn(ExtGdnArgs{
+			mode:   gdn_mode
+			q_bf16: m.act.q_buf
+			k_bf16: m.act.k_buf
+		}, m.streams.compute)
+		if rc_gdn != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_gdn failed: rc=${rc_gdn}')
+		}
+	}
+	if ncm_mode > 0 {
+		rc_ncm := ext_dispatch_ncm_vq(ExtNcmVqArgs{
+			mode:            ncm_mode
+			residual_in_f16: m.act.residual
+			num_pos:         i32(rows)
+		}, m.streams.compute)
+		if rc_ncm != 0 {
+			eprintln('qwen4_ext_dispatch.v: ext_dispatch_ncm_vq failed: rc=${rc_ncm}')
+		}
+	}
 }

@@ -56,7 +56,7 @@ fn test_row_samplers_are_homogeneous_invariants() {
 		top_p: 0.95
 		rng_seed: 0
 	}
-	assert can_use_batch_homog_sampler([unseeded_a, unseeded_b])
+	assert !can_use_batch_homog_sampler([unseeded_a, unseeded_b])
 
 	greedy_a := RowSamplerSpec{
 		temperature: 0.0

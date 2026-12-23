@@ -114,4 +114,80 @@ es_status_t es_host_free_mapped(void* host_ptr)
     return cudaFreeHost(host_ptr) == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+// Process-local tracking of device allocations issued through the host API.
+// Deterministic leak oracle for GPU weight load/free tests: unaffected by other
+// processes sharing the GPU (unlike device-global cudaMemGetInfo).
+namespace {
+std::mutex& dev_alloc_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<void*, size_t>& dev_alloc_map() {
+    static std::unordered_map<void*, size_t> m;
+    return m;
+}
+uint64_t g_dev_live_bytes = 0;
+uint64_t g_dev_live_count = 0;
+}  // namespace
+
+int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes) {
+    if (dev_ptr == nullptr) return (int)cudaErrorInvalidValue;
+    void* p = nullptr;
+    cudaError_t err = cudaMalloc(&p, (size_t)bytes);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        *dev_ptr = nullptr;
+        return (int)err;
+    }
+    if (p != nullptr) {
+        std::lock_guard<std::mutex> lock(dev_alloc_mu());
+        dev_alloc_map()[p] = (size_t)bytes;
+        g_dev_live_bytes += (uint64_t)bytes;
+        g_dev_live_count += 1u;
+    }
+    *dev_ptr = p;
+    return (int)cudaSuccess;
+}
+
+int es_cuda_free_tracked(void* dev_ptr) {
+    if (dev_ptr == nullptr) return (int)cudaSuccess;
+    bool had_entry = false;
+    size_t freed_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(dev_alloc_mu());
+        auto& m = dev_alloc_map();
+        auto it = m.find(dev_ptr);
+        if (it != m.end()) {
+            had_entry = true;
+            freed_bytes = it->second;
+            if (g_dev_live_bytes >= freed_bytes) g_dev_live_bytes -= freed_bytes;
+            else g_dev_live_bytes = 0;
+            if (g_dev_live_count > 0) g_dev_live_count -= 1u;
+            m.erase(it);
+        }
+    }
+    cudaError_t err = cudaFree(dev_ptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (had_entry) {
+            std::lock_guard<std::mutex> lock(dev_alloc_mu());
+            dev_alloc_map()[dev_ptr] = freed_bytes;
+            g_dev_live_bytes += (uint64_t)freed_bytes;
+            g_dev_live_count += 1u;
+        }
+        return (int)err;
+    }
+    return (int)cudaSuccess;
+}
+
+uint64_t cuda_host_live_device_bytes(void) {
+    std::lock_guard<std::mutex> lock(dev_alloc_mu());
+    return g_dev_live_bytes;
+}
+
+uint64_t cuda_host_live_device_count(void) {
+    std::lock_guard<std::mutex> lock(dev_alloc_mu());
+    return g_dev_live_count;
+}
+
 }  // extern "C"

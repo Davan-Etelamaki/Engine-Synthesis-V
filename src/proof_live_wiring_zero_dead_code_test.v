@@ -67,13 +67,15 @@ fn test_live_wiring_vision_cache_and_multimodal_radix_isolation() {
 		embeds_f16:  [u16(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 	}
 	assert vcache.put(u64(0x1111), img_tok)
-	assert vcache.pin_rows(u64(0x1111), u64(101), 4)
-	assert vcache.is_pinned(u64(0x1111)) && vcache.pinned_rows(u64(0x1111)) == 4
+	assert vcache.register_image_alias(u64(0x1111), u64(0x1111))
+	assert vcache.pin_rows_for_image(u64(0x1111), u64(101), 4)
+	assert vcache.pinned_rows(u64(0x1111)) == 4
 	hit := vcache.get(u64(0x1111)) or { panic('expected vision cache hit') }
 	assert hit.num_tokens == 4 && vcache.hits == 1
-	assert vcache.consume_rows(u64(0x1111), u64(101), 2) == 2
+	rem := vcache.consume_rows_for_image(u64(0x1111), u64(101), 2) or { panic(err) }
+	assert rem == 2
 	vcache.release_request(u64(101))
-	assert !vcache.is_pinned(u64(0x1111))
+	assert vcache.pinned_rows(u64(0x1111)) == 0
 
 	// Request runner + radix tree multimodal content-hashed isolation
 	prompt := [u32(10), 20, 99, 99, 99, 99, 30]
@@ -229,7 +231,7 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 	gbnf_src, bounds := cognition.compile_json_schema_to_gbnf_src_with_bounds('{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":10}},"required":["n"]}') or {
 		panic(err)
 	}
-	assert gbnf_src.contains('root ::=') && bounds.len >= 0
+	assert gbnf_src.contains('root ::=') && bounds.len == 1 && 'n' in bounds && bounds['n'].has_min && bounds['n'].minimum == 1.0 && bounds['n'].has_max && bounds['n'].maximum == 10.0
 	assert cognition.json_object_gbnf_src().contains('root ::=')
 
 	g := cognition.parse_gbnf(gbnf_src) or { panic(err) }

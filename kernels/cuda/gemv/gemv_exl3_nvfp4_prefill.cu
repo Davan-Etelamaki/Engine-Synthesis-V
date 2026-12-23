@@ -481,8 +481,9 @@ int32_t es_get_prefill_nvfp4_enabled(void) {
     if (!nvfp4_device_is_sm120_plus()) return 0;
     int32_t v = g_prefill_nvfp4_enabled.load(std::memory_order_relaxed);
     if (v < 0) {
+        // Enabled by default on sm_120+ (arch gate above); EXL3_PREFILL_FP4=0 opts out.
         const char* env = getenv("EXL3_PREFILL_FP4");
-        v = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+        v = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
         g_prefill_nvfp4_enabled.store(v, std::memory_order_relaxed);
     }
     return v;

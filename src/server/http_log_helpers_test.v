@@ -259,6 +259,55 @@ fn test_area9_head_omits_body_and_sse_cors_and_outcome() {
 	assert st_clr == 0 && det_clr == ''
 }
 
+fn test_sse_finalizer_emits_terminal_chunk_once() {
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or {}
+	}
+	port := ln.addr() or { panic(err) }.port() or { panic(err) }
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or {}
+	}
+	mut srv := ln.accept() or { panic(err) }
+	defer {
+		srv.close() or {}
+	}
+	cli.set_read_timeout(2 * time.second)
+	set_conn_request_context(srv.handle, 'sse-finalizer-1', http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+	})
+	defer {
+		clear_conn_request_id(srv.handle)
+	}
+
+	mut emit := &SseEmitState{}
+	write_sse_headers(mut srv) or { panic(err) }
+	emit.headers_sent = true
+	write_sse_chunk(mut srv, 'data: test\n\n') or { panic(err) }
+	// Simulate an early return after a failed write: the deferred finalizer must
+	// still emit exactly one terminal chunk.
+	emit.write_ok = false
+	finalize_sse_stream(mut srv, mut emit)
+	finalize_sse_stream(mut srv, mut emit)
+	srv.close() or {}
+
+	mut wire := []u8{}
+	mut buf := []u8{len: 4096}
+	for {
+		n := cli.read(mut buf) or { 0 }
+		if n <= 0 {
+			break
+		}
+		wire << buf[..n]
+	}
+	text := wire.bytestr()
+	assert text.contains('Transfer-Encoding: chunked\r\n')
+	assert text.ends_with('0\r\n\r\n')
+	assert text.count('0\r\n\r\n') == 1
+}
+
 fn test_area9_slowloris_absolute_request_head_deadline() {
 	prev_dl := os.getenv('ESV_READ_DEADLINE_SEC')
 	os.setenv('ESV_READ_DEADLINE_SEC', '1', true)

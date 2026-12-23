@@ -482,3 +482,102 @@ pub fn cascade_select_tier(cfg ExternalCascadeConfig, expected_accept f64, base_
 	}
 	return best
 }
+
+pub struct DrafterDispatchConfig {
+pub:
+	dfly2_cfg            Dfly2CrossQsaConfig
+	requested_width      int
+	batch_size           int
+	markov_max_steps     int
+	markov_min_conf      f32
+	markov_from_tok      u32
+	markov_to_tok        u32
+	markov_prob          f32
+	tree_root_tok        u32
+	tree_edges           []TreeCandidateEdge
+	tree_max_nodes       int
+	tree_max_depth       int
+	code_bridge_boost    f32
+	target_next_at_node  []u32
+	lilicorr_lr          f64
+	lilicorr_margin      f64
+	eagle3_target_vocab  int
+	eagle3_d2t_offsets   []int
+	eagle3_draft_id      int
+	eagle3_target_id     u32
+	cascade_cfg          ExternalCascadeConfig
+	expected_accept      f64
+	base_verify_ms       f64
+	latency_budget_ms    f64
+}
+
+pub struct DrafterDispatchResult {
+pub:
+	selected_profile ?DrafterProfile
+	dfly2_plan       Dfly2GraphPlan
+	markov_tokens    []u32
+	markov_confs     []f32
+	tree             BestFirstTree
+	tree_verify      TreeVerifyResult
+	lilicorr_prob    f64
+	mapped_target_id ?u32
+	mapped_draft_id  int
+	cascade_tier     int
+}
+
+// dispatch_registered_drafter selects the best enabled profile from the registry and
+// dispatches only the configured drafter planner, tree verifier, calibrator, vocab mapper,
+// or cascade tier requested in cfg.
+pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeController, base_decode_ms f64, require_tree bool, cfg DrafterDispatchConfig) DrafterDispatchResult {
+	sel := reg.select_best(base_decode_ms, require_tree)
+	dfly2_plan := if cfg.requested_width > 0 {
+		dfly2_plan_step(cfg.dfly2_cfg, cfg.requested_width, cfg.batch_size)
+	} else {
+		Dfly2GraphPlan{}
+	}
+	mut mtoks := []u32{}
+	mut mconfs := []f32{}
+	if cfg.markov_max_steps > 0 && cfg.markov_prob > f32(0.0) {
+		mut ms := new_dspark_markov_state(cfg.markov_max_steps, cfg.markov_min_conf)
+		ms.set_transition(cfg.markov_from_tok, cfg.markov_to_tok, cfg.markov_prob)
+		mtoks, mconfs = ms.chain_step(cfg.markov_from_tok, cfg.markov_max_steps)
+	}
+	mut tree := BestFirstTree{}
+	mut tver := TreeVerifyResult{}
+	if cfg.tree_edges.len > 0 && cfg.tree_max_nodes > 0 {
+		tree = tree_ctrl.expand_best_first(cfg.tree_root_tok, cfg.tree_edges, cfg.batch_size,
+			cfg.tree_max_nodes, cfg.tree_max_depth, cfg.code_bridge_boost)
+		tver = verify_draft_tree(tree, cfg.target_next_at_node)
+	}
+	lc_prob := if cfg.lilicorr_lr > 0.0 || cfg.lilicorr_margin != 0.0 {
+		lc := new_lilicorr_calibrator(cfg.lilicorr_lr)
+		lc.predict_accept_prob(cfg.lilicorr_margin)
+	} else {
+		0.0
+	}
+	mut mapped_t := ?u32(none)
+	mut mapped_d := -1
+	if cfg.eagle3_d2t_offsets.len > 0 {
+		mapper := new_eagle3_d2t_mapper(cfg.eagle3_target_vocab, cfg.eagle3_d2t_offsets)
+		mapped_t = mapper.draft_to_target(cfg.eagle3_draft_id)
+		mapped_d = mapper.target_to_draft(cfg.eagle3_target_id)
+	}
+	tier := if cfg.cascade_cfg.tiers.len > 0 {
+		cascade_select_tier(cfg.cascade_cfg, cfg.expected_accept, cfg.base_verify_ms,
+			cfg.latency_budget_ms)
+	} else {
+		-1
+	}
+	return DrafterDispatchResult{
+		selected_profile: sel
+		dfly2_plan:       dfly2_plan
+		markov_tokens:    mtoks
+		markov_confs:     mconfs
+		tree:             tree
+		tree_verify:      tver
+		lilicorr_prob:    lc_prob
+		mapped_target_id: mapped_t
+		mapped_draft_id:  mapped_d
+		cascade_tier:     tier
+	}
+}

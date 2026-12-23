@@ -2,6 +2,11 @@
 
 /* CPU-only link stubs for ORIN_EMBED_ONLY builds (kv_cache, kv_attn). */
 
+es_status_t es_sealkv_prewarm_scratch(es_stream_t stream) {
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_sealkv_seal_page(
     const void* sealkv_fp16, const int32_t* page_fp16_slot,
     void* k_nvfp4, void* k_scales_e4m3, void* k_mean_fp16,

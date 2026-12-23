@@ -66,7 +66,8 @@ fn assert_kv_conservation_invariants(pt &kv.PageTable, rt &kv.RadixTree, total_p
 
 	mut unique_allocated := 0
 	for pid, p in pt.pages {
-		assert p.ref_count >= 0, 'step ${step}: negative ref_count=${p.ref_count} on pid=${pid}'
+		assert (p.state == .free_page && p.ref_count == 0)
+			|| (p.state != .free_page && p.ref_count >= 1), 'step ${step}: invalid state=${p.state} ref_count=${p.ref_count} on pid=${pid}'
 		if p.state == .free_page {
 			assert in_free[pid], 'step ${step}: free_page pid=${pid} missing from free_list'
 			assert p.ref_count == 0, 'step ${step}: free_page pid=${pid} has ref_count=${p.ref_count}'

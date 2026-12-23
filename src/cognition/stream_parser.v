@@ -141,6 +141,21 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 		p.reset_json_tc_scan()
 		return out
 	}
+	if p.in_tool {
+		// Residual partial/malformed tool opener (no tool name) at EOF: fail closed and reset.
+		p.in_tool = false
+		p.bare_fn_tool = false
+		p.mistral_v15_tool = false
+		p.tool_name = ''
+		p.cur_param = ''
+		p.param_depth = 0
+		p.args = map[string]string{}
+		p.arg_order = []string{}
+		p.reset_param_scan()
+		p.close_scan_pos = 0
+		p.reset_json_tc_scan()
+		p.buf = ''
+	}
 	if p.json_tc_started {
 		if p.stream_tool_deltas {
 			out << StreamDelta{
@@ -838,19 +853,26 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelta) bool {
 	if p.tool_name.len == 0 {
 		trimmed := p.buf.trim_left(' \n\r\t')
-		lead_ws := p.buf.len - trimmed.len
 		if trimmed.len == 0 {
 			if is_eof {
 				p.in_tool = false
 				p.mistral_v15_tool = false
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + p.buf
-				}
+				// Malformed/partial marker at EOF: fail closed, never leak the raw marker.
+				p.buf = ''
+			} else if p.buf.len > 2048 {
+				// Bounded whitespace-only header buffer (never grow toward the 16MB feed cap).
 				p.buf = ''
 			}
 			return false
+		}
+		if trimmed.starts_with('[TOOL_CALLS]') {
+			// Consecutive/parallel malformed markers: drop the marker and resync the header.
+			p.buf = trimmed[12..]
+			p.close_scan_pos = 0
+			p.reset_json_tc_scan()
+			return true
 		}
 		if trimmed[0] == `[` {
 			arr_end, ok := skip_json_value_end(trimmed, 0, trimmed.len)
@@ -945,21 +967,20 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 					}
 				}
 				if emitted == 0 {
-					out << StreamDelta{
-						content: '[TOOL_CALLS]' + arr_raw
-					}
+					// Malformed legacy array: suppress raw marker payload, no fabricated call.
+					p.close_scan_pos = 0
+					p.reset_json_tc_scan()
 				}
 				return true
 			}
 			if is_eof || p.buf.len > 131072 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
-				p.in_tool = false
-				p.mistral_v15_tool = false
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + p.buf
-				}
 				p.buf = ''
+				if is_eof {
+					p.in_tool = false
+					p.mistral_v15_tool = false
+				}
 			}
 			return false
 		}
@@ -970,25 +991,25 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				p.mistral_v15_tool = false
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + p.buf[..lead_ws + next_tc]
-				}
+				// Malformed header before the next marker: drop the garbage and resync on the marker.
 				p.buf = trimmed[next_tc..]
 				return true
 			}
 		}
 		if args_idx >= 0 {
 			name := extract_mistral_v15_name(trimmed[..args_idx])
-			if name.len == 0 {
-				p.in_tool = false
-				p.mistral_v15_tool = false
+			if !is_valid_mistral_v15_tool_name(name) {
+				// Malformed tool header (prose/punctuation/empty): suppress and resync on next marker.
+				p.tool_name = ''
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + trimmed[..args_idx + 6]
+				rest := trimmed[args_idx + 6..]
+				if nb := rest.index('[TOOL_CALLS]') {
+					p.buf = rest[nb..]
+					return true
 				}
-				p.buf = trimmed[args_idx + 6..]
-				return true
+				p.buf = ''
+				return false
 			}
 			p.tool_name = name
 			p.buf = trimmed[args_idx + 6..]
@@ -997,14 +1018,13 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			return true
 		}
 		if is_eof || trimmed.len > 2048 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
-			p.in_tool = false
-			p.mistral_v15_tool = false
 			p.close_scan_pos = 0
 			p.reset_json_tc_scan()
-			out << StreamDelta{
-				content: '[TOOL_CALLS]' + p.buf
-			}
 			p.buf = ''
+			if is_eof {
+				p.in_tool = false
+				p.mistral_v15_tool = false
+			}
 		}
 		return false
 	}
@@ -1017,36 +1037,14 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 		}
 		if ws == p.buf.len {
 			if is_eof {
-				name := p.tool_name
+				// Partial [TOOL_CALLS]name[ARGS] with no JSON object: fail closed, never
+				// fabricate an executed tool call with empty args.
 				p.in_tool = false
 				p.mistral_v15_tool = false
 				p.tool_name = ''
 				p.buf = ''
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
-				if p.stream_tool_deltas {
-					out << StreamDelta{
-						tool_call_delta: ToolCallDelta{
-							index:    p.tool_call_index
-							name:     name
-							is_start: true
-						}
-					}
-					out << StreamDelta{
-						tool_call_delta: ToolCallDelta{
-							index:  p.tool_call_index
-							name:   name
-							is_end: true
-						}
-					}
-					p.tool_call_index++
-				}
-				out << StreamDelta{
-					tool_call: ParsedToolCall{
-						name: name
-						args: map[string]string{}
-					}
-				}
 			}
 			return false
 		}
@@ -1054,16 +1052,23 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			p.buf = p.buf[ws..]
 		}
 		if p.buf[0] != `{` {
-			name := p.tool_name
+			// Malformed [ARGS] payload (not a JSON object): suppress raw marker/text and resync.
 			p.in_tool = false
 			p.mistral_v15_tool = false
 			p.tool_name = ''
 			p.close_scan_pos = 0
 			p.reset_json_tc_scan()
-			out << StreamDelta{
-				content: '[TOOL_CALLS]' + name + '[ARGS]'
+			if nb := p.buf.index('[TOOL_CALLS]') {
+				p.buf = p.buf[nb..]
+				return true
 			}
-			return true
+			p.buf = ''
+			// Stay suppressed in tool state until a new marker or EOF so continuation junk cannot leak.
+			if !is_eof {
+				p.in_tool = true
+				p.mistral_v15_tool = true
+			}
+			return false
 		}
 		p.json_tc_started = true
 		p.json_tc_name = p.tool_name
@@ -1111,6 +1116,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				}
 			}
 		} else {
+			// Malformed JSON args: close any already-started delta and suppress raw marker text.
 			if p.stream_tool_deltas && was_started {
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
@@ -1120,10 +1126,6 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 					}
 				}
 				p.tool_call_index++
-			} else {
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
-				}
 			}
 		}
 		return true
@@ -1156,6 +1158,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				}
 			}
 		} else {
+			// Malformed JSON args: close any already-started delta and suppress raw marker text.
 			if p.stream_tool_deltas && was_started {
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
@@ -1165,10 +1168,6 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 					}
 				}
 				p.tool_call_index++
-			} else {
-				out << StreamDelta{
-					content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
-				}
 			}
 		}
 	}

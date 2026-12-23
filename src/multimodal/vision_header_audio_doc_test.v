@@ -1227,8 +1227,9 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 	p1, _, gh1, gw1 := preprocess_qwen3_vl_image(img1, vcfg) or { panic(err.msg()) }
 	p2, _, gh2, gw2 := preprocess_qwen3_vl_image(img2, vcfg) or { panic(err.msg()) }
 	assert gh1 == gh2 && gw1 == gw2
-	k1 := vision_patch_f16_content_hash_with_config(gh1, gw1, p1, vcfg)
-	k2 := vision_patch_f16_content_hash_with_config(gh2, gw2, p2, vcfg)
+	packed_id := vision_cache_identity_digest(ve.model_dir, 'fp16', vcfg)
+	k1 := vision_combine_image_key(packed_id, vision_patch_f16_content_hash_with_config(gh1, gw1, p1, vcfg))
+	k2 := vision_combine_image_key(packed_id, vision_patch_f16_content_hash_with_config(gh2, gw2, p2, vcfg))
 	assert k1 != k2
 
 	emb1 := EncodedImageTokens{
@@ -1238,7 +1239,7 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 		grid_t:      1
 		grid_h:      gh1
 		grid_w:      gw1
-		img_hash:    k1
+		img_hash:    u64(0x1111)
 	}
 	emb2 := EncodedImageTokens{
 		embeds_f16:  [u16(0x4000), 0x4000, 0x4000, 0x4000]
@@ -1247,7 +1248,7 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 		grid_t:      1
 		grid_h:      gh2
 		grid_w:      gw2
-		img_hash:    k2
+		img_hash:    u64(0x2222)
 	}
 	ve.encoder_cache.put(k1, emb1)
 	ve.encoder_cache.put(k2, emb2)
@@ -1271,4 +1272,32 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 	assert packed_out.len == 2
 	assert packed_out[0].embeds_f16 == emb1.embeds_f16
 	assert packed_out[1].embeds_f16 == emb2.embeds_f16
+}
+
+fn (mut c VisionEncoderCache) pin_rows(content_key_in VisionCacheKey, req_id u64, rows int) bool {
+	content_key := vision_cache_key_string(content_key_in)
+	if rows <= 0 || req_id == 0 {
+		return false
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	return c.pin_rows_locked(content_key, req_id, rows)
+}
+
+fn (mut c VisionEncoderCache) consume_rows(content_key_in VisionCacheKey, req_id u64, consumed int) int {
+	content_key := vision_cache_key_string(content_key_in)
+	if consumed <= 0 {
+		return 0
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	return c.consume_rows_locked(content_key, req_id, consumed)
+}
+
+fn (mut c VisionEncoderCache) is_pinned(content_key_in VisionCacheKey) bool {
+	return c.pinned_rows(content_key_in) > 0
 }

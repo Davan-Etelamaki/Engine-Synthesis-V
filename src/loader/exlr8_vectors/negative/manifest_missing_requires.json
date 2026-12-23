@@ -1,0 +1,49 @@
+{
+  "format": "exlr8-v4-manifest",
+  "name": "missing-requires",
+  "version": "1.0",
+  "set_id": "synthetic-set-1",
+  "rule": "golden-mixed-widths-native",
+  "source": "synthetic",
+  "changelog": [
+    "initial"
+  ],
+  "layers": {
+    "0": {
+      "gate": [
+        [
+          0.5
+        ],
+        [
+          1.25
+        ]
+      ],
+      "up": [
+        [
+          0.75
+        ],
+        [
+          1.5
+        ]
+      ],
+      "down": [
+        "mxfp4",
+        5.5
+      ],
+      "shared": {
+        "gate": [
+          6
+        ],
+        "up": [
+          5
+        ],
+        "down": "fp8b32"
+      }
+    }
+  },
+  "dense": {
+    "0": {
+      "q_proj": 3
+    }
+  }
+}

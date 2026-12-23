@@ -180,3 +180,60 @@ fn test_run_cpu_chat_missing_dir_errors() {
 		assert false, 'expected error for missing model directory'
 	}
 }
+
+fn test_dflash_mlp_fp8_resolved_encoding_keys_and_mismatch_guard() {
+	mut d := DFlashDrafter{}
+	// Default encoding is INT8 and is resolved lazily (env is read once at load).
+	assert d.mlp_fp8_encoding == .int8
+	assert !d.mlp_fp8_encoding_resolved
+	d.mlp_fp8_enabled = true
+	d.mlp_fp8_encoding = .int8
+	d.mlp_fp8_encoding_resolved = true
+	d.graph_chain_ready[0][0] = true
+	d.graph_chain_mlp_fp8[0][0] = true
+	d.graph_chain_mlp_enc[0][0] = .int8
+	d.graph_fused_chain_ok[3][1] = true
+	d.graph_fused_chain_mlp_fp8[3][1] = true
+	d.graph_fused_chain_mlp_enc[3][1] = .int8
+	d.graph_tree_ready[1] = true
+	d.graph_tree_mlp_fp8[1] = true
+	d.graph_tree_mlp_enc[1] = .int8
+
+	// Same encoding keeps every matching graph key intact.
+	d.set_mlp_fp8_encoding(.int8) or { panic(err) }
+	assert d.mlp_fp8_encoding == .int8
+	assert d.graph_chain_ready[0][0]
+	assert d.graph_fused_chain_ok[3][1]
+	assert d.graph_tree_ready[1]
+
+	// Changing the encoding invalidates every graph captured under the old one.
+	d.set_mlp_fp8_encoding(.e4m3) or { panic(err) }
+	assert d.mlp_fp8_encoding == .e4m3
+	assert !d.graph_chain_ready[0][0]
+	assert !d.graph_fused_chain_ok[3][1]
+	assert !d.graph_tree_ready[1]
+
+	// The enabled toggle compares encoding keys too, even for the same bool value.
+	d.mlp_fp8_enabled = false
+	d.graph_chain_ready[1][0] = true
+	d.graph_chain_mlp_fp8[1][0] = false
+	d.graph_chain_mlp_enc[1][0] = .int8
+	d.set_mlp_fp8_enabled(false)
+	assert !d.graph_chain_ready[1][0]
+
+	// Quantized weights pin the encoding: changing it afterwards fails closed.
+	d.mlp_fp8_weights_quantized = true
+	d.mlp_fp8_weight_encoding = .e4m3
+	mut rejected := false
+	d.set_mlp_fp8_encoding(.int8) or { rejected = true }
+	assert rejected
+	assert d.mlp_fp8_encoding == .e4m3
+
+	// Forward rejects a forward encoding that differs from the quantized weights.
+	noop_lm := fn (_ voidptr, _ voidptr, _ int) ! {}
+	mut fwd_rejected := false
+	d.run_backbone_gpu(1, unsafe { nil }, noop_lm, false, false, unsafe { nil }) or {
+		fwd_rejected = true
+	}
+	assert fwd_rejected
+}

@@ -1,5 +1,6 @@
 module kv
 
+import contracts
 import math
 import storage
 import strings
@@ -15,24 +16,24 @@ pub mut:
 	window_len              int = 16
 	rope_dim                int = 64
 	rotary_dim              int // 0 => fallback to rope_dim (partial RoPE for Qwen3.8/Qwen4)
-	rope_theta              f64 = 10000.0
-	yarn_factor             f32 = 1.0
+	rope_theta              f64  = 10000.0
+	yarn_factor             f32  = 1.0
 	is_full_attention_layer bool = true
-	num_kv_groups           int = 1
-	min_gap                 f64 = 1.0
-	heavy_mass_alpha        f64 = 0.5
-	active_protect_beta     f64 = 1.0
-	cross_topic_penalty     f64 = 2.0
-	sharpness_mass_ratio    f64 = 4.0
-	sharpness_age_gap       f64 = 16.0
-	sharpness_blend         f64 = 0.35
-	read_ema_decay          f64 = 0.25
-	monopoly_share_limit    f32 = 0.65
-	monopoly_steps          int = 3
-	surprisal_threshold     f64 = 1.5
-	idf_weight              f64 = 0.5
-	attn_weight             f64 = 0.35
-	recency_weight          f64 = 0.15
+	num_kv_groups           int  = 1
+	min_gap                 f64  = 1.0
+	heavy_mass_alpha        f64  = 0.5
+	active_protect_beta     f64  = 1.0
+	cross_topic_penalty     f64  = 2.0
+	sharpness_mass_ratio    f64  = 4.0
+	sharpness_age_gap       f64  = 16.0
+	sharpness_blend         f64  = 0.35
+	read_ema_decay          f64  = 0.25
+	monopoly_share_limit    f32  = 0.65
+	monopoly_steps          int  = 3
+	surprisal_threshold     f64  = 1.5
+	idf_weight              f64  = 0.5
+	attn_weight             f64  = 0.35
+	recency_weight          f64  = 0.15
 }
 
 pub struct SgfExactToken {
@@ -114,13 +115,13 @@ mut:
 
 pub fn new_sgf_head_field(cfg SgfConfig) SgfHeadField {
 	return SgfHeadField{
-		cfg: cfg
-		anchor: []SgfExactToken{cap: cfg.anchor_len}
-		gist: []SgfWell{cap: cfg.gist_cap + 1}
-		recalled: []SgfExactToken{cap: cfg.recalled_cap}
-		bridge: []SgfExactToken{cap: cfg.bridge_len}
-		window: []SgfExactToken{cap: cfg.window_len + 1}
-		codebook: SgfTopicCodebook{}
+		cfg:          cfg
+		anchor:       []SgfExactToken{cap: cfg.anchor_len}
+		gist:         []SgfWell{cap: cfg.gist_cap + 1}
+		recalled:     []SgfExactToken{cap: cfg.recalled_cap}
+		bridge:       []SgfExactToken{cap: cfg.bridge_len}
+		window:       []SgfExactToken{cap: cfg.window_len + 1}
+		codebook:     SgfTopicCodebook{}
 		total_tokens: 0
 	}
 }
@@ -277,14 +278,14 @@ fn (mut h SgfHeadField) absorb_bridge(cfg SgfConfig) {
 		}
 	}
 	well := SgfWell{
-		mass: n
+		mass:         n
 		key_centroid: kcent
 		val_centroid: vcent
-		true_pos: p_new
-		frame_pos: p_new
-		birth_pos: min_pos
-		last_pos: max_pos
-		topic_id: best_topic
+		true_pos:     p_new
+		frame_pos:    p_new
+		birth_pos:    min_pos
+		last_pos:     max_pos
+		topic_id:     best_topic
 	}
 	h.bridge.clear()
 	h.gist << well
@@ -375,15 +376,15 @@ pub fn sgf_merge_wells(a SgfWell, b SgfWell, cfg SgfConfig) SgfWell {
 
 	topic := if ma >= mb { a.topic_id } else { b.topic_id }
 	return SgfWell{
-		mass: m_total
-		key_centroid: k_new
-		val_centroid: v_new
-		true_pos: p_new
-		frame_pos: p_new
-		birth_pos: math.min(a.birth_pos, b.birth_pos)
-		last_pos: math.max(a.last_pos, b.last_pos)
-		topic_id: topic
-		read_ema: math.max(a.read_ema, b.read_ema)
+		mass:            m_total
+		key_centroid:    k_new
+		val_centroid:    v_new
+		true_pos:        p_new
+		frame_pos:       p_new
+		birth_pos:       math.min(a.birth_pos, b.birth_pos)
+		last_pos:        math.max(a.last_pos, b.last_pos)
+		topic_id:        topic
+		read_ema:        math.max(a.read_ema, b.read_ema)
 		monopoly_streak: 0
 	}
 }
@@ -431,14 +432,14 @@ pub fn (mut h SgfHeadField) record_attention_feedback(well_weights []f32, cfg Sg
 	for idx in release_indices {
 		w := h.gist[idx]
 		offloaded << SgfOrbitalRecord{
-			mass: w.mass
+			mass:         w.mass
 			key_centroid: w.key_centroid.clone()
 			val_centroid: w.val_centroid.clone()
-			true_pos: w.true_pos
-			birth_pos: w.birth_pos
-			last_pos: w.last_pos
-			topic_id: w.topic_id
-			read_ema: w.read_ema
+			true_pos:     w.true_pos
+			birth_pos:    w.birth_pos
+			last_pos:     w.last_pos
+			topic_id:     w.topic_id
+			read_ema:     w.read_ema
 		}
 	}
 	for idx := release_indices.len - 1; idx >= 0; idx-- {
@@ -479,6 +480,11 @@ pub fn sgf_layer_budget(layer_idx int, num_attn_layers int, base_gist_cap int, b
 	scale := 1.5 - frac
 	g := int(math.max(1.0, math.round(f64(base_gist_cap) * scale)))
 	w := int(math.max(1.0, math.round(f64(base_window_len) * scale)))
+	if layer_idx >= 0 && num_attn_layers <= 1024 && layer_idx < num_attn_layers
+		&& base_gist_cap >= 4 && base_gist_cap <= 4096 {
+		min_bound := contracts.sgf_layer_budget_bounds(layer_idx, num_attn_layers, base_gist_cap)
+		assert min_bound >= 4 && min_bound <= base_gist_cap
+	}
 	return g, w
 }
 
@@ -594,9 +600,18 @@ pub fn (mut h SgfHeadField) compute_frame_positions(cfg SgfConfig) {
 			cfg.min_gap
 		}
 		mut xs := []f64{len: n}
+		gf_i := int(g_far)
+		gn_i := int(g_near)
 		for i in 0 .. n {
 			u := ages[i] / max_age
 			raw_x := g_near - u * (g_near - g_far)
+			if gf_i >= 0 && gn_i >= gf_i && gn_i <= 1048576 {
+				rx_i := int(raw_x)
+				if rx_i >= 0 && rx_i <= 1048576 {
+					slot_b := contracts.sgf_frame_slot_bound(gf_i, gn_i, rx_i)
+					assert slot_b >= gf_i && slot_b <= gn_i
+				}
+			}
 			// Step 1: rank clamp
 			lo := g_far + f64(i) * eff_gap
 			hi := g_near - f64(n - 1 - i) * eff_gap
@@ -631,11 +646,11 @@ pub fn (mut h SgfHeadField) compute_frame_positions(cfg SgfConfig) {
 
 pub fn new_sgf_orbital_controller(cfg SgfConfig, store &storage.NativeMemoryStore) &SgfOrbitalController {
 	return &SgfOrbitalController{
-		cfg: cfg
-		store: store
+		cfg:           cfg
+		store:         store
 		entity_latest: map[string]string{}
-		doc_freq: map[string]int{}
-		doc_count: 0
+		doc_freq:      map[string]int{}
+		doc_count:     0
 	}
 }
 
@@ -718,14 +733,14 @@ pub fn (mut c SgfOrbitalController) write_turn(conv_id string, turn_idx int, tur
 			meta['links'] = links
 		}
 		rec := storage.MemoryRecord{
-			storage_key: key
-			content: unit
-			title: if entity != '' { entity } else { 'turn_${turn_idx}_unit_${idx}' }
-			tags: if entity != '' { ['sgf_orbital', entity] } else { ['sgf_orbital'] }
+			storage_key:     key
+			content:         unit
+			title:           if entity != '' { entity } else { 'turn_${turn_idx}_unit_${idx}' }
+			tags:            if entity != '' { ['sgf_orbital', entity] } else { ['sgf_orbital'] }
 			conversation_id: conv_id
-			record_type: 'sgf_orbital'
-			role: 'user'
-			metadata: meta
+			record_type:     'sgf_orbital'
+			role:            'user'
+			metadata:        meta
 		}
 		if saved_key := c.store.store(rec) {
 			stored_keys << saved_key
@@ -749,7 +764,7 @@ pub fn (mut c SgfOrbitalController) recall_for_prompt(conv_id string, prompt str
 	limit := if c.cfg.recalled_cap > 0 { c.cfg.recalled_cap * 3 } else { 24 }
 	hits := c.store.search(prompt, storage.MemoryFilter{
 		conversation_id: conv_id
-		record_type: 'sgf_orbital'
+		record_type:     'sgf_orbital'
 	}, limit)
 	if hits.len == 0 {
 		return []OrbitalRecallCandidate{}
@@ -836,15 +851,15 @@ pub fn (mut c SgfOrbitalController) recall_for_prompt(conv_id string, prompt str
 		total_score := (c.cfg.idf_weight * idf_score + c.cfg.attn_weight * attn_score +
 			c.cfg.recency_weight * recency + entity_boost) * retired_mult
 		out << OrbitalRecallCandidate{
-			storage_key: rec.storage_key
-			content: rec.content
+			storage_key:    rec.storage_key
+			content:        rec.content
 			preceding_span: rec.metadata['preceding_span']
-			told_day: rec.metadata['told_day']
-			true_pos: tpos
-			turn_idx: rec.metadata['turn_idx'].int()
-			score: total_score
-			retired: retired
-			via_hop: via_hop_map[rec.storage_key]
+			told_day:       rec.metadata['told_day']
+			true_pos:       tpos
+			turn_idx:       rec.metadata['turn_idx'].int()
+			score:          total_score
+			retired:        retired
+			via_hop:        via_hop_map[rec.storage_key]
 		}
 	}
 	out.sort(a.score > b.score)

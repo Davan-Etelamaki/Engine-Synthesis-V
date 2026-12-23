@@ -116,11 +116,35 @@ fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
 	if dims <= 0 || dims !in model.eg2_mrl_dims {
 		return err_resp(.bad_request, 'Invalid dimensions ${dims}; supported dimensions are 128, 256, 512, 768', 'invalid_dimension')
 	}
+	mut task_name := 'document'
+	if task_any := req_map['task'] {
+		match task_any {
+			string {
+				task_name = task_any
+			}
+			else {
+				return err_resp(.bad_request, "task must be 'query' or 'document'", 'invalid_task')
+			}
+		}
+	} else if input_type_any := req_map['input_type'] {
+		match input_type_any {
+			string {
+				task_name = input_type_any
+			}
+			else {
+				return err_resp(.bad_request, "input_type must be 'query' or 'document'", 'invalid_task')
+			}
+		}
+	}
+	if task_name !in ['query', 'document'] {
+		return err_resp(.bad_request, "Unsupported task '${task_name}'; expected 'query' or 'document'", 'invalid_task')
+	}
 	cfg := h.cfg_store.snapshot()
 	eg2 := h.get_eg2_engine(cfg.model_dir) or {
 		return err_resp(.bad_request, 'EmbeddingGemma-2 model not available at ${cfg.model_dir}: ${err}', 'unsupported_model')
 	}
-	vecs := eg2.encode_embeddings(inputs, dims) or {
+	task := if task_name == 'query' { model.Eg2EncodeTask.query } else { model.Eg2EncodeTask.document }
+	vecs := eg2.encode_embeddings_task(inputs, dims, task) or {
 		err_msg := '${err}'
 		if err_msg.contains('dimension') {
 			return err_resp(.bad_request, 'Invalid dimensions: ${err_msg}', 'invalid_dimension')
@@ -192,6 +216,7 @@ fn (mut h Handler) handle_rerank(req http.Request) http.Response {
 		return err_resp(.bad_request, 'query must be a non-empty string', 'invalid_request_error')
 	}
 	mut docs := []string{}
+	mut doc_titles := []string{}
 	if docs_any := req_map['documents'] {
 		match docs_any {
 			[]json2.Any {
@@ -199,12 +224,15 @@ fn (mut h Handler) handle_rerank(req http.Request) http.Response {
 					match item {
 						string {
 							docs << item
+							doc_titles << ''
 						}
 						map[string]json2.Any {
 							docs << (item['text'] or { json2.Any('') }).str()
+							doc_titles << (item['title'] or { json2.Any('') }).str()
 						}
 						else {
 							docs << item.str()
+							doc_titles << ''
 						}
 					}
 				}
@@ -224,23 +252,21 @@ fn (mut h Handler) handle_rerank(req http.Request) http.Response {
 	eg2 := h.get_eg2_engine(cfg.model_dir) or {
 		return err_resp(.bad_request, 'EmbeddingGemma-2 model not available at ${cfg.model_dir}: ${err}', 'unsupported_model')
 	}
-	mut all_inputs := []string{cap: 1 + docs.len}
-	all_inputs << query
-	for doc in docs {
-		all_inputs << doc
+	q_vecs := eg2.encode_queries([query], dims) or {
+		return err_resp(.internal_server_error, 'Rerank query encoding failed: ${err}', 'rerank_failed')
 	}
-	vecs := eg2.encode_embeddings(all_inputs, dims) or {
-		return err_resp(.internal_server_error, 'Rerank encoding failed: ${err}', 'rerank_failed')
+	doc_vecs := eg2.encode_documents(doc_titles, docs, dims) or {
+		return err_resp(.internal_server_error, 'Rerank document encoding failed: ${err}', 'rerank_failed')
 	}
-	if vecs.len < 1 + docs.len {
-		return err_resp(.internal_server_error, 'Rerank encoding returned fewer vectors than inputs', 'rerank_failed')
+	if q_vecs.len != 1 || doc_vecs.len != docs.len {
+		return err_resp(.internal_server_error, 'Rerank encoding returned mismatched vector count', 'rerank_failed')
 	}
-	q_vec := vecs[0]
+	q_vec := q_vecs[0]
 	mut results := []RerankResult{cap: docs.len}
 	for i := 0; i < docs.len; i++ {
 		results << RerankResult{
 			index:           i
-			relevance_score: sanitize_f64(cosine_similarity(q_vec, vecs[1 + i]))
+			relevance_score: sanitize_f64(cosine_similarity(q_vec, doc_vecs[i]))
 		}
 	}
 	results.sort(a.relevance_score > b.relevance_score)
@@ -299,7 +325,22 @@ fn (mut h Handler) handle_detokenize(req http.Request) http.Response {
 			}
 		}
 	}
-	decoded := if tok := h.tok { tok.decode(ids) } else { '' }
+	mut decoded := ''
+	if h.vocab_strs.len > 0 {
+		mut inc := tokenizer.new_incremental_word_detokenizer(h.vocab_strs, false)
+		mut streamed := strings.new_builder(ids.len * 4 + 8)
+		for tid in ids {
+			streamed.write_string(inc.step_token(tid))
+		}
+		inc.reset()
+		reference := inc.decode_sequence_reference(ids)
+		if streamed.str() != reference {
+			return err_resp(.internal_server_error, 'incremental detokenizer diverged from reference', 'detokenize_parity_mismatch')
+		}
+		decoded = reference
+	} else if tok := h.tok {
+		decoded = tok.decode(ids)
+	}
 	return json_resp(.ok, '{"text":${jstr(decoded)}}')
 }
 

@@ -216,7 +216,12 @@ parse_esv_profile() {
   local log_file="$1" bench_json="${2:-}"
   local line=""
   if [[ -r "$log_file" ]]; then
-    line="$(grep -E '\[ESV_PROFILE\]' "$log_file" | tail -n 1 || true)"
+    local grep_rc=0
+    line="$(grep -E '\[ESV_PROFILE\]' "$log_file" | tail -n 1)" || grep_rc=$?
+    if [[ "${grep_rc}" -ge 2 ]]; then
+      echo "ERROR: grep failed rc=${grep_rc} reading ${log_file}" >&2
+      return 1
+    fi
   fi
   if [[ -n "$line" ]]; then
     awk -v s="$line" 'BEGIN {

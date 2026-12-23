@@ -39,16 +39,16 @@ pub:
 
 pub struct LoopAdapterRuntime {
 pub mut:
-	enabled       bool
-	num_passes    int = 1
-	omega         f32
-	mixer         CrossPassMixer
-	sidecar       LoopAdapterMlxSidecar
-	workspace     []WorkspaceEntry
-	state_pool    kvmod.LoopPassStatePool
-	cache_key     u64
-	active_pass   int
-	passes_run    u64
+	enabled     bool
+	num_passes  int = 1
+	omega       f32
+	mixer       CrossPassMixer
+	sidecar     LoopAdapterMlxSidecar
+	workspace   []WorkspaceEntry
+	state_pool  kvmod.LoopPassStatePool
+	cache_key   u64
+	active_pass int
+	passes_run  u64
 }
 
 pub fn new_identity_cross_pass_mixer() CrossPassMixer {
@@ -229,7 +229,7 @@ pub fn new_loop_adapter_runtime(max_slots int, num_passes int, hidden_dim int, o
 			is_active:  np > 1
 		}
 	}
-	sc := LoopAdapterMlxSidecar{
+	mut sc := LoopAdapterMlxSidecar{
 		version:         1
 		num_streams:     u32(loop_adapter_streams)
 		num_passes:      u32(np)
@@ -237,10 +237,14 @@ pub fn new_loop_adapter_runtime(max_slots int, num_passes int, hidden_dim int, o
 		checksum_sha256: 'default'
 	}
 	mut mixer := new_identity_cross_pass_mixer()
-	mixer.sinkhorn_normalize(4) or {}
-	mixer.validate_stability(f32(1e-3)) or {}
+	mixer.sinkhorn_normalize(4) or { panic('loop_adapter identity mixer normalization failed: ${err}') }
+	mixer.validate_stability(f32(1e-3)) or {
+		panic('loop_adapter identity mixer stability validation failed: ${err}')
+	}
 	hdr := encode_loop_adapter_sidecar_header(sc)
-	_ = parse_loop_adapter_sidecar_header(hdr) or { sc }
+	sc = parse_loop_adapter_sidecar_header(hdr) or {
+		panic('loop_adapter sidecar header roundtrip failed: ${err}')
+	}
 	return LoopAdapterRuntime{
 		enabled:    np > 1
 		num_passes: np
@@ -306,6 +310,74 @@ pub fn (r &LoopAdapterRuntime) pass_kv_slot(base_slot int, pass_idx int) int {
 	return r.state_pool.pass_kv_slot(base_slot, pass_idx)
 }
 
+// record_pass_state tracks live per-(slot, pass) token progress and re-reads the slot
+// to verify the stored state checksum round-trips.
+pub fn (mut r LoopAdapterRuntime) record_pass_state(slot_id int, pass_idx int, tokens_delta int, state_checksum u64) !kvmod.LoopPassStateSlot {
+	touched := r.state_pool.touch_pass(slot_id, pass_idx, tokens_delta, state_checksum)!
+	check := r.state_pool.get_pass(slot_id, pass_idx)!
+	if check.checksum != state_checksum || check.pass_idx != pass_idx || check.slot_id != slot_id {
+		return error('loop pass state checksum mismatch for slot ${slot_id} pass ${pass_idx}')
+	}
+	if check.gdn_epoch != touched.gdn_epoch || check.qsa_tokens != touched.qsa_tokens
+		|| check.dirty != touched.dirty {
+		return error('loop pass state write/read mismatch for slot ${slot_id} pass ${pass_idx}')
+	}
+	return touched
+}
+
+// pass_qsa_page_base exposes the runtime QSA page offset for a (slot, pass) pair.
+pub fn (r &LoopAdapterRuntime) pass_qsa_page_base(base_slot int, pass_idx int) int {
+	return r.state_pool.pass_qsa_page_base(base_slot, pass_idx)
+}
+
+// reset_slot_pass_state rolls every recurrent pass of a recycled slot back to clean state.
+pub fn (mut r LoopAdapterRuntime) reset_slot_pass_state(slot_id int) !int {
+	return r.state_pool.rollback_slot(slot_id, 0)
+}
+
+// advance_delayed_hc_pass mirrors the delayed Hyper-Connection accumulation across the
+// configured hybrid layers for one recurrent pass and commits the mixed streams.
+pub fn (mut r LoopAdapterRuntime) advance_delayed_hc_pass(pass_idx int, layer_kinds []HybridLayerKind) ! {
+	if r.workspace.len < loop_adapter_streams {
+		return error('advance_delayed_hc_pass requires ${loop_adapter_streams} workspace streams, got ${r.workspace.len}')
+	}
+	mut streams := [4][]f32{}
+	for s := 0; s < loop_adapter_streams; s++ {
+		if r.workspace[s].data.len == 0 {
+			return error('advance_delayed_hc_pass requires populated workspace stream ${s}')
+		}
+		streams[s] = r.workspace[s].data.clone()
+	}
+	mut hc := new_delayed_hc_state(streams[0])!
+	for layer_idx, kind in layer_kinds {
+		if kind == .gdn_linear {
+			hc.accumulate_gdn_deferred(streams[layer_idx % loop_adapter_streams])!
+		} else {
+			fired := r.mixer.apply_at_layer_boundary(layer_idx, kind, pass_idx, mut streams, mut hc)!
+			if fired {
+				// apply_at_layer_boundary leaves hc.hidden as the pre-mix residual
+				// (its documented contract). The recurrent pass loop must continue
+				// accumulating deferred GDN residuals against the mixed stream 0, so
+				// sync hc.hidden to stream 0 here; otherwise the final commit would
+				// overwrite the mixer output with stale pre-mix hidden state.
+				hc.hidden = streams[0].clone()
+				for s := 0; s < loop_adapter_streams; s++ {
+					r.workspace[s].data = streams[s].clone()
+				}
+			}
+		}
+	}
+	// pass 0 is a bit-exact passthrough: no deferred HC or mixer runs. For
+	// recurrent passes, flush any trailing GDN residual (after the last QSA
+	// boundary) into stream 0 so it actually reaches the workspace streams.
+	if pass_idx >= 1 {
+		commit_delayed_hc_to_streams(mut streams, mut hc)!
+	}
+	for s := 0; s < loop_adapter_streams; s++ {
+		r.workspace[s].data = streams[s].clone()
+	}
+}
+
 // ============================================================================
 // QSA-boundary-only CrossPassMixer with delayed-HC preservation across GDN
 // ============================================================================
@@ -355,21 +427,32 @@ pub fn (mut s DelayedHcState) accumulate_gdn_deferred(block_output []f32) ! {
 	s.gdn_steps_deferred++
 }
 
-// apply_at_layer_boundary fires CrossPassMixer ONLY at QSA full-attention boundaries
-// for pass_idx >= 1, materializing any deferred Hyper-Connection residual delta first.
-// On GDN linear-attention layers (or pass 0), it is a bit-exact passthrough no-op.
-pub fn (m &CrossPassMixer) apply_at_layer_boundary(layer_idx int, kind HybridLayerKind, pass_idx int, mut streams [4][]f32, mut hc DelayedHcState) !bool {
-	if !is_qsa_mixer_boundary(layer_idx, kind, pass_idx) {
-		return false
-	}
+// commit_delayed_hc_to_streams materializes pending GDN residual into hc.hidden,
+// zeroes pending_delta and commits the hidden residual into stream[0].
+fn commit_delayed_hc_to_streams(mut streams [4][]f32, mut hc DelayedHcState) ! {
 	if hc.hidden.len != hc.pending_delta.len {
 		return error('DelayedHcState dimension mismatch: hidden=${hc.hidden.len} pending=${hc.pending_delta.len}')
+	}
+	if streams[0].len != hc.hidden.len {
+		return error('stream[0] length ${streams[0].len} != delayed hc hidden length ${hc.hidden.len}')
 	}
 	for d := 0; d < hc.hidden.len; d++ {
 		hc.hidden[d] += hc.pending_delta[d]
 		hc.pending_delta[d] = f32(0.0)
 	}
 	hc.gdn_steps_deferred = 0
+	streams[0] = hc.hidden.clone()
+}
+
+// apply_at_layer_boundary fires CrossPassMixer ONLY at QSA full-attention boundaries
+// for pass_idx >= 1, materializing any deferred Hyper-Connection residual delta first
+// and committing the hidden residual back into stream[0] before mixing.
+// On GDN linear-attention layers (or pass 0), it is a bit-exact passthrough no-op.
+pub fn (m &CrossPassMixer) apply_at_layer_boundary(layer_idx int, kind HybridLayerKind, pass_idx int, mut streams [4][]f32, mut hc DelayedHcState) !bool {
+	if !is_qsa_mixer_boundary(layer_idx, kind, pass_idx) {
+		return false
+	}
+	commit_delayed_hc_to_streams(mut streams, mut hc)!
 	m.apply_mix(mut streams)!
 	hc.qsa_mixes_applied++
 	return true

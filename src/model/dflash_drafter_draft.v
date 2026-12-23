@@ -40,7 +40,8 @@ pub fn (mut d DFlashDrafter) set_draft_vocab_map(short_vocab int, vocab_map &i32
 pub fn (mut d DFlashDrafter) set_mlp_fp8_enabled(en bool) {
 	for i in 0 .. dflash_max_batch {
 		for bi in 0 .. 2 {
-			if d.graph_chain_ready[i][bi] && d.graph_chain_mlp_fp8[i][bi] != en {
+			if d.graph_chain_ready[i][bi]
+				&& (d.graph_chain_mlp_fp8[i][bi] != en || d.graph_chain_mlp_enc[i][bi] != d.mlp_fp8_encoding) {
 				if d.graph_chain[i][bi] != unsafe { nil } || d.graph_exec_chain[i][bi] != unsafe { nil } {
 					cuda.graph_destroy_pair(d.graph_chain[i][bi], d.graph_exec_chain[i][bi])
 				}
@@ -50,7 +51,8 @@ pub fn (mut d DFlashDrafter) set_mlp_fp8_enabled(en bool) {
 	}
 	for i in 0 .. 8 {
 		for bi in 0 .. 2 {
-			if d.graph_fused_chain_ok[i][bi] && d.graph_fused_chain_mlp_fp8[i][bi] != en {
+			if d.graph_fused_chain_ok[i][bi]
+				&& (d.graph_fused_chain_mlp_fp8[i][bi] != en || d.graph_fused_chain_mlp_enc[i][bi] != d.mlp_fp8_encoding) {
 				if d.graph_fused_chain[i][bi] != unsafe { nil } || d.graph_exec_fused_chain[i][bi] != unsafe { nil } {
 					cuda.graph_destroy_pair(d.graph_fused_chain[i][bi], d.graph_exec_fused_chain[i][bi])
 				}
@@ -60,12 +62,52 @@ pub fn (mut d DFlashDrafter) set_mlp_fp8_enabled(en bool) {
 		}
 	}
 	for bi in 0 .. 2 {
-		if d.graph_tree_ready[bi] && d.graph_tree_mlp_fp8[bi] != en {
+		if d.graph_tree_ready[bi]
+			&& (d.graph_tree_mlp_fp8[bi] != en || d.graph_tree_mlp_enc[bi] != d.mlp_fp8_encoding) {
 			if d.graph_tree[bi] != unsafe { nil } || d.graph_exec_tree[bi] != unsafe { nil } { cuda.graph_destroy_pair(d.graph_tree[bi], d.graph_exec_tree[bi]) }
 			d.graph_tree[bi], d.graph_exec_tree[bi], d.graph_tree_ready[bi], d.graph_tree_warmed[bi] = unsafe { nil }, unsafe { nil }, false, false
 		}
 	}
 	d.mlp_fp8_enabled = en
+}
+
+pub fn (mut d DFlashDrafter) set_mlp_fp8_encoding(enc DFlashMlpFP8Encoding) ! {
+	if d.mlp_fp8_weights_quantized && d.mlp_fp8_weight_encoding != enc {
+		return error('dflash: MLP fp8 encoding cannot change from ${d.mlp_fp8_weight_encoding} to ${enc} after weights were quantized')
+	}
+	if d.mlp_fp8_encoding != enc {
+		for i in 0 .. dflash_max_batch {
+			for bi in 0 .. 2 {
+				if d.graph_chain_ready[i][bi] && d.graph_chain_mlp_enc[i][bi] != enc {
+					if d.graph_chain[i][bi] != unsafe { nil } || d.graph_exec_chain[i][bi] != unsafe { nil } {
+						cuda.graph_destroy_pair(d.graph_chain[i][bi], d.graph_exec_chain[i][bi])
+					}
+					d.graph_chain[i][bi], d.graph_exec_chain[i][bi], d.graph_chain_ready[i][bi], d.graph_chain_warmed[i][bi] = unsafe { nil }, unsafe { nil }, false, false
+				}
+			}
+		}
+		for i in 0 .. 8 {
+			for bi in 0 .. 2 {
+				if d.graph_fused_chain_ok[i][bi] && d.graph_fused_chain_mlp_enc[i][bi] != enc {
+					if d.graph_fused_chain[i][bi] != unsafe { nil } || d.graph_exec_fused_chain[i][bi] != unsafe { nil } {
+						cuda.graph_destroy_pair(d.graph_fused_chain[i][bi], d.graph_exec_fused_chain[i][bi])
+					}
+					d.graph_fused_chain[i][bi], d.graph_exec_fused_chain[i][bi], d.graph_fused_chain_ok[i][bi], d.graph_fused_chain_warmed[i][bi] = unsafe { nil }, unsafe { nil }, false, false
+					d.graph_fused_chain_prewarmed[bi] = false
+				}
+			}
+		}
+		for bi in 0 .. 2 {
+			if d.graph_tree_ready[bi] && d.graph_tree_mlp_enc[bi] != enc {
+				if d.graph_tree[bi] != unsafe { nil } || d.graph_exec_tree[bi] != unsafe { nil } {
+					cuda.graph_destroy_pair(d.graph_tree[bi], d.graph_exec_tree[bi])
+				}
+				d.graph_tree[bi], d.graph_exec_tree[bi], d.graph_tree_ready[bi], d.graph_tree_warmed[bi] = unsafe { nil }, unsafe { nil }, false, false
+			}
+		}
+	}
+	d.mlp_fp8_encoding = enc
+	d.mlp_fp8_encoding_resolved = true
 }
 
 fn (mut d DFlashDrafter) run_or_capture_graph(is_tree bool, bsz int, stream cuda.Stream, body fn () !) ! {
@@ -108,9 +150,9 @@ fn (mut d DFlashDrafter) run_or_capture_graph(is_tree bool, bsz int, stream cuda
 		return
 	}
 	if is_tree {
-		d.graph_tree[bi], d.graph_exec_tree[bi], d.graph_tree_ready[bi], d.graph_tree_short_vocab[bi], d.graph_tree_mlp_fp8[bi], d.graph_tree_pres_pen[bi] = gr, ex, true, d.draft_short_vocab, d.mlp_fp8_enabled, !d.pres_penalty_cleared
+		d.graph_tree[bi], d.graph_exec_tree[bi], d.graph_tree_ready[bi], d.graph_tree_short_vocab[bi], d.graph_tree_mlp_fp8[bi], d.graph_tree_mlp_enc[bi], d.graph_tree_pres_pen[bi] = gr, ex, true, d.draft_short_vocab, d.mlp_fp8_enabled, d.mlp_fp8_encoding, !d.pres_penalty_cleared
 	} else {
-		d.graph_chain[slot][bi], d.graph_exec_chain[slot][bi], d.graph_chain_ready[slot][bi], d.graph_chain_short_vocab[slot][bi], d.graph_chain_mlp_fp8[slot][bi], d.graph_chain_pres_pen[slot][bi] = gr, ex, true, d.draft_short_vocab, d.mlp_fp8_enabled, !d.pres_penalty_cleared
+		d.graph_chain[slot][bi], d.graph_exec_chain[slot][bi], d.graph_chain_ready[slot][bi], d.graph_chain_short_vocab[slot][bi], d.graph_chain_mlp_fp8[slot][bi], d.graph_chain_mlp_enc[slot][bi], d.graph_chain_pres_pen[slot][bi] = gr, ex, true, d.draft_short_vocab, d.mlp_fp8_enabled, d.mlp_fp8_encoding, !d.pres_penalty_cleared
 	}
 	rc_gl := cuda.graph_launch(ex, stream)
 	if rc_gl != 0 { return error('dflash2 ${tag} cudaGraphLaunch(first) failed: rc=${rc_gl}') }
@@ -402,6 +444,7 @@ pub fn (mut d DFlashDrafter) prewarm_fused_chain_graphs(embed_w voidptr, lm_head
 			d.graph_fused_chain_ok[idx][bi] = true
 			d.graph_fused_chain_short_vocab[idx][bi] = d.draft_short_vocab
 			d.graph_fused_chain_mlp_fp8[idx][bi] = d.mlp_fp8_enabled
+			d.graph_fused_chain_mlp_enc[idx][bi] = d.mlp_fp8_encoding
 			d.graph_fused_chain_pres_pen[idx][bi] = !d.pres_penalty_cleared
 		}
 	}
@@ -521,6 +564,7 @@ pub fn (mut d DFlashDrafter) forward_append_and_draft_block(root_token i32, slot
 					d.graph_fused_chain_ok[idx][bi] = true
 					d.graph_fused_chain_short_vocab[idx][bi] = d.draft_short_vocab
 					d.graph_fused_chain_mlp_fp8[idx][bi] = d.mlp_fp8_enabled
+					d.graph_fused_chain_mlp_enc[idx][bi] = d.mlp_fp8_encoding
 					d.graph_fused_chain_pres_pen[idx][bi] = !d.pres_penalty_cleared
 					rc_gl := cuda.graph_launch(ex, stream)
 					if rc_gl != 0 {
@@ -586,7 +630,6 @@ pub fn (mut d DFlashDrafter) forward_append_and_draft_block(root_token i32, slot
 		}
 	}
 	us := f64(time.sys_mono_now() - t0) / 1000.0
-	d.last_draft_us = us
 	d.total_draft_us += us
 	d.total_drafts++
 	return DFlashChainResult{
@@ -634,7 +677,6 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		}
 	}
 	us := f64(time.sys_mono_now() - t0) / 1000.0
-	d.last_draft_us = us
 	d.total_draft_us += us
 	d.total_drafts += u64(bsz)
 	return DFlashChainResult{
@@ -822,7 +864,6 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		scores = scores[..n]
 	}
 	us := f64(time.sys_mono_now() - t0) / 1000.0
-	d.last_draft_us = us
 	d.total_draft_us += us
 	d.total_drafts++
 	return DFlashTreeResult{

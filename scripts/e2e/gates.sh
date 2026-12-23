@@ -62,9 +62,9 @@ gate_1_health() {
 			fail "Gate 1: /health wiring_alarms_total=${h_alarms} (expected 0)"
 			return
 		fi
-		img_enabled="$(jq -r 'if (type == "object") and has("image_engine") and ((.image_engine | type) == "object") and (.image_engine | has("enabled")) and ((.image_engine.enabled | type) == "boolean") then (.image_engine.enabled | tostring) else "false" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
-		if [[ "$img_enabled" == "invalid" ]]; then
-			fail "Gate 1: /health invalid JSON while checking image_engine"
+		img_enabled="$(jq -r 'if (type == "object") | not then "invalid" elif (has("image_engine") | not) then "false" elif (.image_engine | type) != "object" then "invalid_image_engine" elif (.image_engine | has("enabled") | not) then "invalid_image_engine" elif (.image_engine.enabled | type) != "boolean" then "invalid_image_engine" else (.image_engine.enabled | tostring) end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+		if [[ "$img_enabled" == "invalid" || "$img_enabled" == "invalid_image_engine" ]]; then
+			fail "Gate 1: /health invalid or malformed image_engine (${img_enabled})"
 			return
 		fi
 		if [[ "$img_enabled" == "true" ]]; then

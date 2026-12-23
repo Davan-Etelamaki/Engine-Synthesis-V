@@ -283,6 +283,9 @@ __global__ void sample_stats_stage2_kernel(
         st.argmax_id = gid;
         st.cnt_above = 0u;
         st.cnt_in_bin = 0u;
+        st.tie_cutoff_id = -1;
+        st.tie_cutoff_cta = -1;
+        st.tie_rem_in_cta = 0u;
         if (!isfinite(gmax) || !isfinite(gmin) || gsum <= 0.0f || gid < 0) {
             st.u_lo = 0u;
             st.u_hi = 0u;
@@ -497,6 +500,7 @@ __global__ void sample_top_p_cta_mass_kernel(
     SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_warps[32];
+    __shared__ uint32_t sh_cnt[32];
 
     const int b = blockIdx.y;
     const SampleRowState st = ws->sample_state[b];
@@ -504,9 +508,11 @@ __global__ void sample_top_p_cta_mass_kernel(
 
     const int cta = blockIdx.x;
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
     const int num_warps = blockDim.x >> 5;
     const float* row = logits + (int64_t)b * vocab_size;
-    const uint32_t u_tau = st.u_lo;
+    const uint32_t u_ex = st.u_lo;
     const float gmax = st.global_max;
 
     const int chunk = (vocab_size + ARGMAX_GRID_X - 1) / ARGMAX_GRID_X;
@@ -514,9 +520,15 @@ __global__ void sample_top_p_cta_mass_kernel(
     const int c_end = min(vocab_size, c_start + chunk);
 
     float local_sum = 0.0f;
+    uint32_t local_tie = 0u;
     auto accum = [&](float lv) {
-        if (isfinite(lv) && float_to_ordered_u32(lv) >= u_tau) {
-            local_sum += expf((lv - gmax) * inv_temp);
+        if (isfinite(lv)) {
+            uint32_t u = float_to_ordered_u32(lv);
+            if (u > u_ex) {
+                local_sum += expf((lv - gmax) * inv_temp);
+            } else if (u == u_ex) {
+                ++local_tie;
+            }
         }
     };
 
@@ -550,8 +562,129 @@ __global__ void sample_top_p_cta_mass_kernel(
     }
 
     float cta_mass = sample_block_sum(local_sum, sh_warps, num_warps);
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        local_tie += __shfl_xor_sync(0xFFFFFFFFu, local_tie, m);
+    }
+    if (lane == 0) sh_cnt[warp_id] = local_tie;
+    __syncthreads();
     if (tid == 0) {
+        uint32_t cta_tie = 0u;
+        for (int w = 0; w < num_warps; ++w) cta_tie += sh_cnt[w];
         ws->argmax_partial_sum[b * ARGMAX_GRID_X + cta] = cta_mass;
+        ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + cta] = cta_tie;
+    }
+}
+
+__global__ void sample_top_p_tie_resolve_kernel(
+    const float* __restrict__ logits,
+    int32_t vocab_size,
+    float inv_temp,
+    SampleTopKScratch* __restrict__ ws)
+{
+    __shared__ uint32_t sh_cnt[ARGMAX_GRID_X];
+    __shared__ uint8_t sh_flag[256];
+    __shared__ int32_t sh_target_cta;
+    __shared__ uint32_t sh_rem_in_cta;
+    __shared__ int32_t sh_cutoff_id;
+    __shared__ int32_t sh_done;
+
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const SampleRowState st = ws->sample_state[b];
+    if (st.done) return;
+
+    if (tid < ARGMAX_GRID_X) sh_cnt[tid] = ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid];
+    __syncthreads();
+
+    const uint32_t u_ex = st.u_lo;
+    if (tid == 0) {
+        float strict_mass = 0.0f;
+        for (int c = 0; c < ARGMAX_GRID_X; ++c) {
+            float sm = ws->argmax_partial_sum[b * ARGMAX_GRID_X + c];
+            if (sm > 0.0f) strict_mass += sm;
+        }
+        float w_ex = expf((ordered_u32_to_float(u_ex) - st.global_max) * inv_temp);
+        float rem = st.target_mass - strict_mass;
+        uint32_t tie_need = 0u;
+        if (rem <= 0.0f) {
+            tie_need = (strict_mass > 0.0f) ? 0u : 1u;
+        } else if (w_ex > 0.0f && isfinite(w_ex)) {
+            tie_need = (uint32_t)fmaxf(1.0f, fminf((float)vocab_size, ceilf(rem / w_ex)));
+            while (tie_need > 1u && ((float)(tie_need - 1u) * w_ex) >= rem) --tie_need;
+        } else {
+            tie_need = 1u;
+        }
+
+        sh_target_cta = -1;
+        sh_rem_in_cta = 0u;
+        sh_cutoff_id = -1;
+        sh_done = 1;
+        if (tie_need > 0u) {
+            uint32_t pref = 0u;
+            int32_t t_cta = -1;
+            uint32_t rem_c = 0u;
+            for (int c = 0; c < ARGMAX_GRID_X; ++c) {
+                uint32_t cc = sh_cnt[c];
+                if (cc > 0u) {
+                    if (pref + cc >= tie_need) {
+                        t_cta = c;
+                        rem_c = tie_need - pref;
+                        break;
+                    }
+                    pref += cc;
+                }
+            }
+            if (t_cta < 0) {
+                sh_target_cta = ARGMAX_GRID_X;
+                sh_cutoff_id = vocab_size - 1;
+            } else {
+                sh_target_cta = t_cta;
+                sh_rem_in_cta = rem_c;
+                sh_done = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (!sh_done) {
+        const int chunk = (vocab_size + ARGMAX_GRID_X - 1) / ARGMAX_GRID_X;
+        const int c_start = sh_target_cta * chunk;
+        const int c_end = min(vocab_size, c_start + chunk);
+        const float* row = logits + (int64_t)b * vocab_size;
+        uint32_t seen = 0u;
+        const uint32_t rem_c = sh_rem_in_cta;
+        for (int pos = c_start; pos < c_end; pos += blockDim.x) {
+            int tok = pos + tid;
+            uint8_t hit = 0u;
+            if (tok < c_end) {
+                float lv = row[tok];
+                if (isfinite(lv) && float_to_ordered_u32(lv) == u_ex) hit = 1u;
+            }
+            sh_flag[tid] = hit;
+            __syncthreads();
+            if (tid == 0) {
+                for (int j = 0; j < blockDim.x && (pos + j) < c_end; ++j) {
+                    if (sh_flag[j]) {
+                        ++seen;
+                        if (seen == rem_c) {
+                            sh_cutoff_id = pos + j;
+                            sh_done = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (sh_done) break;
+        }
+    }
+
+    if (tid == 0) {
+        SampleRowState* st_mut = &ws->sample_state[b];
+        st_mut->tie_cutoff_id = sh_cutoff_id;
+        st_mut->tie_cutoff_cta = sh_target_cta;
+        st_mut->tie_rem_in_cta = sh_rem_in_cta;
     }
 }
 
@@ -576,8 +709,21 @@ __global__ void sample_top_p_select_kernel(
     const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
+    const uint32_t u_ex = st.u_lo;
+    const int32_t tie_cutoff_id = st.tie_cutoff_id;
+    const int32_t tie_cutoff_cta = st.tie_cutoff_cta;
+    const uint32_t tie_rem_in_cta = st.tie_rem_in_cta;
+
     if (tid < ARGMAX_GRID_X) {
-        sh_cta_w[tid] = ws->argmax_partial_sum[b * ARGMAX_GRID_X + tid];
+        float cw = ws->argmax_partial_sum[b * ARGMAX_GRID_X + tid];
+        float lv_ex = ordered_u32_to_float(u_ex);
+        float w_ex = expf((lv_ex - st.global_max) * inv_temp);
+        if (tid < tie_cutoff_cta) {
+            cw += (float)ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid] * w_ex;
+        } else if (tid == tie_cutoff_cta) {
+            cw += (float)tie_rem_in_cta * w_ex;
+        }
+        sh_cta_w[tid] = cw;
     }
     __syncthreads();
 
@@ -620,7 +766,6 @@ __global__ void sample_top_p_select_kernel(
     const int c_start = sh_target_cta * chunk;
     const int c_end = min(vocab_size, c_start + chunk);
     const float* row = logits + (int64_t)b * vocab_size;
-    const uint32_t u_tau = st.u_lo;
     const float gmax = st.global_max;
     const float u_rem = sh_u_rem;
     float pref = 0.0f;
@@ -631,8 +776,11 @@ __global__ void sample_top_p_select_kernel(
             float w = 0.0f;
             if (tok < c_end) {
                 float lv = row[tok];
-                if (isfinite(lv) && float_to_ordered_u32(lv) >= u_tau) {
-                    w = expf((lv - gmax) * inv_temp);
+                if (isfinite(lv)) {
+                    uint32_t u = float_to_ordered_u32(lv);
+                    if (u > u_ex || (u == u_ex && tok <= tie_cutoff_id)) {
+                        w = expf((lv - gmax) * inv_temp);
+                    }
                 }
             }
             sh_w[tid] = w;
@@ -927,13 +1075,9 @@ __global__ void sample_topk_finalize_kernel(
         }
         if (chosen < 0) chosen = (st.argmax_id >= 0) ? st.argmax_id : 0;
         d_out_tokens[b] = chosen;
-        if (d_out_logprobs) {
-            d_out_logprobs[b] = row[chosen] * inv_temp - st.log_z;
-        }
+        if (d_out_logprobs) d_out_logprobs[b] = row[chosen] * inv_temp - st.log_z;
     }
 }
-
-
 
 __global__ void sample_topk_filter_resolve_kernel(
     const float* __restrict__ logits,
@@ -950,6 +1094,7 @@ __global__ void sample_topk_filter_resolve_kernel(
     __shared__ uint32_t sh_exact_u;
     __shared__ int32_t sh_n_cand;
     __shared__ uint32_t sh_tie_rem;
+    __shared__ int32_t sh_keep_n;
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1108,11 +1253,12 @@ __global__ void sample_topk_filter_resolve_kernel(
                 }
             }
         }
+        sh_keep_n = keep_n;
         ws->sample_strict_cnt[b] = (uint32_t)keep_n;
     }
     __syncthreads();
 
-    const int keep_n = (int)ws->sample_strict_cnt[b];
+    const int keep_n = sh_keep_n;
     if (tid < keep_n) {
         ws->sample_cand_id[cand_base + tid] = sh_cand_id[tid];
         ws->sample_cand_val[cand_base + tid] = sh_cand_val[tid];
@@ -1174,7 +1320,8 @@ __global__ void sample_top_p_mask_kernel(
     const int cta = blockIdx.x;
     const int tid = threadIdx.x;
     float* row = logits + (int64_t)b * vocab_size;
-    const uint32_t u_tau = st.u_lo;
+    const uint32_t u_ex = st.u_lo;
+    const int32_t tie_cutoff_id = st.tie_cutoff_id;
     const int32_t argmax_id = st.argmax_id;
 
     const int chunk = (vocab_size + ARGMAX_GRID_X - 1) / ARGMAX_GRID_X;
@@ -1182,8 +1329,11 @@ __global__ void sample_top_p_mask_kernel(
     const int c_end = min(vocab_size, c_start + chunk);
     for (int v = c_start + tid; v < c_end; v += blockDim.x) {
         float lv = row[v];
-        if (v != argmax_id && isfinite(lv) && float_to_ordered_u32(lv) < u_tau) {
-            row[v] = -INFINITY;
+        if (v != argmax_id && isfinite(lv)) {
+            uint32_t u = float_to_ordered_u32(lv);
+            if (u < u_ex || (u == u_ex && v > tie_cutoff_id)) {
+                row[v] = -INFINITY;
+            }
         }
     }
 }
@@ -1257,15 +1407,17 @@ es_status_t es_sample_top_k_p(
             sample_pure_temp_stage2_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
                 logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed, ws);
         } else {
-            // Multi-CTA top-p nucleus sampling: 3-pass 256-bin mass histogram + chunked CDF select.
+            // Multi-CTA top-p nucleus sampling: 4-pass 256-bin histogram (exact 1-ULP on pass 3) + tie cutoff + CDF select.
             sample_stats_stage2_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
                 d_out_tokens, d_out_logprobs, inv_temp, top_p, ws);
-            for (int pass = 0; pass < 3; ++pass) {
+            for (int pass = 0; pass < 4; ++pass) {
                 sample_hist_pass_kernel<true><<<grid1, 256, 0, (cudaStream_t)stream>>>(
                     logits, vocab_size, inv_temp, ws);
                 sample_hist_step_kernel<true><<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(top_k, ws);
             }
             sample_top_p_cta_mass_kernel<<<grid1, 256, 0, (cudaStream_t)stream>>>(
+                logits, vocab_size, inv_temp, ws);
+            sample_top_p_tie_resolve_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
                 logits, vocab_size, inv_temp, ws);
             sample_top_p_select_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
                 logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed, ws);
@@ -1320,11 +1472,15 @@ es_status_t es_top_k_p_filter_f32(
             sample_mask_all_minus_inf_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size, ws);
             sample_scatter_kept_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(logits, vocab_size, ws);
         } else {
-            for (int pass = 0; pass < 3; ++pass) {
+            for (int pass = 0; pass < 4; ++pass) {
                 sample_hist_pass_kernel<true><<<grid1, 256, 0, cu_stream>>>(
                     logits, vocab_size, inv_temp, ws);
                 sample_hist_step_kernel<true><<<(unsigned)rows, 256, 0, cu_stream>>>(top_k, ws);
             }
+            sample_top_p_cta_mass_kernel<<<grid1, 256, 0, cu_stream>>>(
+                logits, vocab_size, inv_temp, ws);
+            sample_top_p_tie_resolve_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(
+                logits, vocab_size, inv_temp, ws);
             sample_top_p_mask_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size, ws);
         }
         return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;

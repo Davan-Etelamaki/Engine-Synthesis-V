@@ -591,7 +591,8 @@ es_status_t es_moe_gpu_lru_cache_update(
     if (num_experts <= 0 || num_slots <= 0 || num_req <= 0 || num_req > num_slots) {
         return ES_ERR_INVALID_ARG;
     }
-    moe_gpu_lru_cache_update_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+    moe_gpu_lru_cache_update_kernel<<<1, 32, 0, cu_stream>>>(
         expert_slot,
         slot_expert,
         slot_stamp,
@@ -604,7 +605,15 @@ es_status_t es_moe_gpu_lru_cache_update(
         num_experts,
         num_slots,
         num_req);
-    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+    if (cudaGetLastError() != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+    // Hot path is fully stream-ordered: no D2H copy and no stream sync (graph
+    // capturable). All failure modes are rejected by the host-side argument checks
+    // above BEFORE the kernel mutates any state; the kernel itself only writes a
+    // non-negative miss count (or -1 if no evictable slot exists, invariant-guarded
+    // device-side) and callers read out_miss_count after their own stream ordering.
+    return ES_OK;
 }
 
 es_status_t es_gdn_fused_gate_m1_f32(

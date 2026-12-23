@@ -63,14 +63,18 @@ scan_repo() {
     if [[ -d "${src_dir}" ]]; then
         # Anchor to struct field declarations, skip comments and fn/return/pub/mut/const lines.
         local raw_a=""
+        local raw_rc=0
         raw_a="$(grep -rnE \
             --include='*.v' \
             --exclude='*_test.v' \
             --exclude='test_*.v' \
             '^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]+(\?|!|\?\[\]|map\[[^]]+\])?(Gpu[A-Za-z0-9_]*(Context|State|Pool|Session|Engine|Handle|Runtime|Weights)|CudaStream|VaeEngine)\b' \
             "${src_dir}" 2>/dev/null \
-            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/\*|\*|fn[[:space:]]|pub[[:space:]]|return[[:space:]]|mut[[:space:]]|const[[:space:]])' \
-            || true)"
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/\*|\*|fn[[:space:]]|pub[[:space:]]|return[[:space:]]|mut[[:space:]]|const[[:space:]])')" || raw_rc=$?
+        if [[ "${raw_rc}" -ge 2 ]]; then
+            echo "ERROR: grep failed rc=${raw_rc} scanning lifetime/handle globals" >&2
+            return 1
+        fi
         local filtered_a=""
         local seen_bl=""
         if [[ -n "${raw_a}" ]]; then
@@ -127,6 +131,7 @@ scan_repo() {
             \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
             ! -name '*_test.*' ! -name 'test_*' | sort)
         if [[ "${#b_files[@]}" -gt 0 ]]; then
+            local awk_rc=0
             hits_b="$(awk '
                 function strip_c(s,    out, rest, ps, pl, p) {
                     out = ""; rest = s
@@ -166,7 +171,11 @@ scan_repo() {
                         }
                     }
                 }
-            ' "${b_files[@]}" || true)"
+            ' "${b_files[@]}")" || awk_rc=$?
+            if [[ "${awk_rc}" -ne 0 ]]; then
+                echo "ERROR: awk failed rc=${awk_rc} scanning thread-local GPU handles" >&2
+                return 1
+            fi
         fi
         if [[ -n "${hits_b}" ]]; then
             count_b="$(printf '%s\n' "${hits_b}" | wc -l | tr -d ' ')"

@@ -26,6 +26,99 @@ es_status_t es_gemv_exl3_had(
     int32_t codebook_id,
     es_stream_t stream);
 
+/* EXLR8 (kindlingai/exlr8 FORMAT.md v4) codebook/width support.
+ * Codebook ids extend the EXL3 0..5 space (unchanged):
+ *   6 mcg(E4M3), 7 mul1(E4M3), 8 pmcgx(E4M3), 9 pmul1x(E4M3), 10 q7x(E4M3),
+ *   11 mcg-f16, 12 mul1-f16, 13 pmcgx-f16, 14 pmul1x-f16.
+ * Width code: plain K 1..6 for 16-bit codebooks and integer-K pair codebooks;
+ * 100+2K (101..112) for pair codebooks at half-integer K; 200+4K (203..205)
+ * for q7x K0.75/K1/K1.25. Every E4M3 value is rounded round-to-nearest-even
+ * and clamped to +-448; EXL3 ids 0..5 keep their unrounded behaviour.
+ * Layout: 0 = grouped (gate/up, row-major tile grid), 1 = item128 (down). */
+es_status_t es_exlr8_tile_dequant_f32(
+    const void* trellis_bytes,
+    int32_t num_tiles,
+    int32_t bits_code,
+    int32_t codebook_id,
+    float global_scale,
+    void* out_f32,
+    es_stream_t stream);
+
+/* scales_f16 (optional, num_tiles half values) applies per-tile scale exactly like
+ * the legacy EXL3 pair dequant path; nullptr means global_scale only. */
+es_status_t es_exlr8_tile_dequant_f16(
+    const void* trellis_bytes,
+    int32_t num_tiles,
+    int32_t bits_code,
+    int32_t codebook_id,
+    const void* scales_f16,
+    float global_scale,
+    void* out_f16,
+    es_stream_t stream);
+
+es_status_t es_exlr8_gemv_had(
+    const void* x,
+    const void* trellis,
+    const void* suh,
+    const void* svh,
+    void* work_x,
+    void* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_code,
+    int32_t codebook_id,
+    int32_t layout,
+    es_stream_t stream);
+
+es_status_t es_exlr8_gemv_had_f16_scratch(
+    const void* x,
+    const void* trellis,
+    const void* suh,
+    const void* svh,
+    void* work_x,
+    void* w_f16_scratch,
+    void* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_code,
+    int32_t codebook_id,
+    int32_t layout,
+    es_stream_t stream);
+
+/* Mixed-codebook file: unit_codebook_ids is a device u8[] of EXLR8 codebook ids
+ * (num_units entries). unit_axis 0 = output 128-channel units (gate/up grouped),
+ * 1 = input 128-channel units (down item128). Invalid ids write NaN tiles
+ * (fail closed, never a silently wrong codebook). */
+es_status_t es_exlr8_gemv_had_mixed(
+    const void* x,
+    const void* trellis,
+    const void* suh,
+    const void* svh,
+    void* work_x,
+    void* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_code,
+    const uint8_t* unit_codebook_ids,
+    int32_t num_units,
+    int32_t unit_axis,
+    int32_t layout,
+    es_stream_t stream);
+
+/* Native stores (FORMAT.md "Native stores"): dequantize one unit (HF
+ * orientation) to row-major fp16. store 0 = mxfp4, 1 = fp8b32;
+ * proj 0/1 = gate/up (out=128, in=hidden), 2 = down (out=hidden, in=128). */
+es_status_t es_exlr8_native_unit_dequant_f16(
+    const void* unit_bytes,
+    int32_t store,
+    int32_t proj,
+    int32_t hidden_dim,
+    void* out_f16,
+    es_stream_t stream);
+
 es_status_t es_gemv_exl3_had_banded(
     const void* x, const void* trellis, const void* suh, const void* svh,
     void* work_x, void* y,
@@ -200,6 +293,41 @@ es_status_t es_gemv_dense_bf16_fp8_gate_up_swiglu(
 es_status_t es_gemv_dense_bf16_fp8(
     const void* x_bf16,
     const uint8_t* w_fp8,
+    const float* s_f32,
+    void* y_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    es_stream_t stream);
+
+/* Row-wise BF16 -> signed int8 quantization, same 1-byte weight + f32 row-scale
+ * layout as the FP8 path but 7-bit mantissa (much lower quantization error for
+ * sensitive drafters such as DFlash2 where E4M3 per-row scaling collapses acceptance). */
+es_status_t es_quant_bf16_to_int8_rowwise(
+    const void* w_bf16,
+    uint8_t* w_i8,
+    float* scales_f32,
+    int32_t rows_n,
+    int32_t cols_k,
+    es_stream_t stream);
+
+/* Fused W8A16 (signed int8 weights, BF16 activations) gate+up+SwiGLU GEMV. */
+es_status_t es_gemv_dense_bf16_int8_gate_up_swiglu(
+    const void* x_bf16,
+    const uint8_t* wg_i8,
+    const float* sg_f32,
+    const uint8_t* wu_i8,
+    const float* su_f32,
+    void* out_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t inter_dim,
+    es_stream_t stream);
+
+/* W8A16 (signed int8 weights, BF16 activations) dense GEMV. */
+es_status_t es_gemv_dense_bf16_int8(
+    const void* x_bf16,
+    const uint8_t* w_i8,
     const float* s_f32,
     void* y_bf16,
     int32_t rows,

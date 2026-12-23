@@ -60,6 +60,85 @@ inline size_t es_drain_retired_bufs(EsRetiredBuf** retired, std::mutex& mu, int 
     return freed;
 }
 
+// Device-wide safe reclaim for buffers owned by device-global caches that can be in
+// flight on ANY stream/graph of `dev`. A single-stream sync is never sufficient:
+// detach the retired list first (so buffers retired afterwards stay queued), then
+// synchronize the whole device, and only free the detached list if the device is
+// confirmed idle. On sync failure the list is restored untouched -- live buffers are
+// never freed.
+inline size_t es_drain_retired_bufs_device_wide(EsRetiredBuf** retired, std::mutex& mu, int dev) {
+    if (retired == nullptr || dev < 0 || dev >= kEsMaxDevices) {
+        return 0;
+    }
+    EsRetiredBuf* head = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        head = retired[dev];
+        retired[dev] = nullptr;
+    }
+    if (head == nullptr) {
+        return 0;
+    }
+    auto restore_list = [&]() {
+        std::lock_guard<std::mutex> lock(mu);
+        EsRetiredBuf* tail = head;
+        while (tail->next != nullptr) tail = tail->next;
+        tail->next = retired[dev];
+        retired[dev] = head;
+    };
+    int cur_dev = -1;
+    bool switched = false;
+    cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) {
+        fprintf(stderr, "es_drain_retired_bufs_device_wide: cudaGetDevice failed for dev=%d: %s\n",
+                dev, cudaGetErrorString(dev_err));
+        (void)cudaGetLastError();
+        restore_list();
+        return 0;
+    }
+    if (cur_dev != dev) {
+        cudaError_t set_err = cudaSetDevice(dev);
+        if (set_err != cudaSuccess) {
+            fprintf(stderr, "es_drain_retired_bufs_device_wide: cudaSetDevice(%d) failed: %s\n",
+                    dev, cudaGetErrorString(set_err));
+            (void)cudaGetLastError();
+            restore_list();
+            return 0;
+        }
+        switched = true;
+    }
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err != cudaSuccess) {
+        fprintf(stderr, "es_drain_retired_bufs_device_wide: cudaDeviceSynchronize failed on dev=%d: %s\n",
+                dev, cudaGetErrorString(sync_err));
+        (void)cudaGetLastError();
+        if (switched) {
+            (void)cudaSetDevice(cur_dev);
+        }
+        restore_list();
+        return 0;
+    }
+    size_t freed = 0;
+    while (head != nullptr) {
+        EsRetiredBuf* next = head->next;
+        if (head->ptr != nullptr) {
+            cudaError_t err = cudaFree(head->ptr);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "es_drain_retired_bufs_device_wide: cudaFree failed on dev=%d: %s\n",
+                        dev, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+            }
+        }
+        delete head;
+        head = next;
+        ++freed;
+    }
+    if (switched) {
+        (void)cudaSetDevice(cur_dev);
+    }
+    return freed;
+}
+
 template <typename T>
 inline T* es_get_stream_buf_slot(
     EsStreamBufSlot slots[kEsMaxDevices][kEsMaxStreams],
@@ -129,9 +208,11 @@ inline T* es_get_stream_buf_slot(
         return nullptr;
     }
     if (zero_on_alloc) {
-        err = cudaMemset(new_ptr, 0, bytes);
+        // Use stream-ordered memset on `stream` (never legacy-stream cudaMemset,
+        // which can race against cudaStreamNonBlocking kernels and poison barrier counters).
+        err = cudaMemsetAsync(new_ptr, 0, bytes, stream);
         if (err != cudaSuccess) {
-            fprintf(stderr, "es_get_stream_buf_slot: cudaMemset(%zu) failed on dev=%d: %s\n",
+            fprintf(stderr, "es_get_stream_buf_slot: cudaMemsetAsync(%zu) failed on dev=%d: %s\n",
                     bytes, dev, cudaGetErrorString(err));
             (void)cudaGetLastError();
             (void)cudaFree(new_ptr);
@@ -141,7 +222,6 @@ inline T* es_get_stream_buf_slot(
 
     void* result_ptr = nullptr;
     void* unused_new_ptr = nullptr;
-    void* old_ptr_to_sync_free = nullptr;
     {
         std::lock_guard<std::mutex> lock(mu);
         int match = -1;
@@ -164,12 +244,10 @@ inline T* es_get_stream_buf_slot(
                 result_ptr = sl.ptr;
                 unused_new_ptr = new_ptr;
             } else {
+                // Always retire replaced non-symbol buffers under mu so another thread
+                // holding the previous pointer on the same stream cannot hit a UAF.
                 if (sl.ptr != nullptr && !sl.is_symbol) {
-                    if (sl.pinned_by_graph) {
-                        retired[dev] = new EsRetiredBuf{sl.ptr, retired[dev]};
-                    } else {
-                        old_ptr_to_sync_free = sl.ptr;
-                    }
+                    retired[dev] = new EsRetiredBuf{sl.ptr, retired[dev]};
                 }
                 sl.ptr = new_ptr;
                 sl.cap = need_elems;
@@ -208,25 +286,6 @@ inline T* es_get_stream_buf_slot(
             fprintf(stderr, "es_get_stream_buf_slot: cudaFree(unused) failed on dev=%d: %s\n",
                     dev, cudaGetErrorString(free_err));
             (void)cudaGetLastError();
-        }
-    }
-    if (old_ptr_to_sync_free != nullptr) {
-        cudaError_t sync_err = cudaDeviceSynchronize();
-        if (sync_err != cudaSuccess) {
-            fprintf(stderr,
-                    "es_get_stream_buf_slot: cudaDeviceSynchronize failed on dev=%d (%s); "
-                    "retiring old buffer for deferred reclaim via es_drain_retired_bufs\n",
-                    dev, cudaGetErrorString(sync_err));
-            (void)cudaGetLastError();
-            std::lock_guard<std::mutex> lock(mu);
-            retired[dev] = new EsRetiredBuf{old_ptr_to_sync_free, retired[dev]};
-        } else {
-            cudaError_t free_err = cudaFree(old_ptr_to_sync_free);
-            if (free_err != cudaSuccess) {
-                fprintf(stderr, "es_get_stream_buf_slot: cudaFree(old) failed on dev=%d: %s\n",
-                        dev, cudaGetErrorString(free_err));
-                (void)cudaGetLastError();
-            }
         }
     }
     return static_cast<T*>(result_ptr);

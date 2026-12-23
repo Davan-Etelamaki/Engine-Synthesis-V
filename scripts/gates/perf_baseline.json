@@ -1,0 +1,47 @@
+{
+  "schema": "esv-process-efficiency-baseline",
+  "schema_version": 1,
+  "min_baseline_samples": 3,
+  "window": 20,
+  "processes": {
+    "fast_verify": {
+      "metrics": {
+        "total_ms": {
+          "relative_pct": 25.0,
+          "absolute_floor_ms": 500
+        },
+        "stage.tests": {
+          "relative_pct": 25.0,
+          "absolute_floor_ms": 500
+        },
+        "stage.line_coverage": {
+          "relative_pct": 25.0,
+          "absolute_floor_ms": 250
+        },
+        "stage.compliance": {
+          "relative_pct": 25.0,
+          "absolute_floor_ms": 250
+        }
+      }
+    },
+    "check_compliance": {
+      "metrics": {
+        "total_ms": {
+          "relative_pct": 25.0,
+          "absolute_floor_ms": 1000,
+          "baseline_ms": 20000
+        },
+        "stage.gpu_contracts_gate": {
+          "relative_pct": 30.0,
+          "absolute_floor_ms": 250,
+          "baseline_ms": 6000
+        },
+        "stage.scorecard_scan": {
+          "relative_pct": 30.0,
+          "absolute_floor_ms": 250,
+          "baseline_ms": 6000
+        }
+      }
+    }
+  }
+}

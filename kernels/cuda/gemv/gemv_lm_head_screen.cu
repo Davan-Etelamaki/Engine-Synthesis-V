@@ -16,7 +16,11 @@ inline constexpr int32_t SCREEN_MAX_ROWS = 16;
 inline constexpr int32_t SCREEN_MAX_BLOCKS = 4096;
 inline constexpr int32_t SCREEN_RESCORE_CTAS = 188;
 
+inline constexpr int32_t kLmScreenMaxStreams = 16;
+
 struct LmScreenScratch {
+    bool assigned = false;
+    cudaStream_t stream = nullptr;
     float* d_block_u = nullptr;      // [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
     float* d_block_l = nullptr;      // [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
     int32_t* d_surv_blocks = nullptr;// [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
@@ -30,24 +34,21 @@ struct LmScreenScratch {
     int32_t* d_sx_q = nullptr;       // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 128)]
     float* d_red_vals = nullptr;     // [DRAFT_MAX_CTAS + DRAFT_MAX_SUPP]
     int32_t* d_red_idxs = nullptr;   // [DRAFT_MAX_CTAS + DRAFT_MAX_SUPP]
-    std::atomic<bool> ready{false};
+    half* d_had_x = nullptr;         // [HAD_X_SCRATCH_CAP]
 };
 
-static LmScreenScratch s_screen_scratch[16];
+// Per-(device, stream) scratch slots. The full slot pool is prewarmed outside
+// capture on the first eager call, so any captured stream gets its own exclusive
+// prewarmed slot with zero capture-time cudaMalloc (no cross-stream/graph aliasing).
+struct LmScreenDevPool {
+    bool ready = false;
+    LmScreenScratch slots[kLmScreenMaxStreams];
+};
+
+static LmScreenDevPool s_screen_pool[16];
 static std::mutex s_screen_scratch_mu;
 
-static LmScreenScratch* get_lm_screen_scratch(cudaStream_t cu_stream) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    LmScreenScratch& sc = s_screen_scratch[dev];
-    if (sc.ready.load(std::memory_order_acquire)) return &sc;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(s_screen_scratch_mu);
-    if (sc.ready.load(std::memory_order_relaxed)) return &sc;
+static bool lm_screen_alloc_slot(LmScreenScratch& sc) {
     const size_t blk_cap = (size_t)SCREEN_MAX_ROWS * (size_t)SCREEN_MAX_BLOCKS;
     const size_t q_cap = (size_t)SCREEN_MAX_ROWS * (size_t)(DRAFT_MAX_K / 8);
     const size_t g_cap = (size_t)SCREEN_MAX_ROWS * (size_t)(DRAFT_MAX_K / 128);
@@ -64,18 +65,81 @@ static LmScreenScratch* get_lm_screen_scratch(cudaStream_t cu_stream) {
         cudaMalloc(&sc.d_sx2, g_cap * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.d_sx_q, g_cap * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&sc.d_red_vals, red_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_red_idxs, red_cap * sizeof(int32_t)) != cudaSuccess) {
+        cudaMalloc(&sc.d_red_idxs, red_cap * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&sc.d_had_x, es_internal::HAD_X_SCRATCH_CAP * sizeof(half)) != cudaSuccess) {
         (void)cudaGetLastError();
         auto free_p = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         free_p(sc.d_block_u); free_p(sc.d_block_l); free_p(sc.d_surv_blocks);
         free_p(sc.d_num_surv); free_p(sc.d_best_key); free_p(sc.d_done_cnt);
         free_p(sc.d_xq_e); free_p(sc.d_xq_o); free_p(sc.d_xs); free_p(sc.d_sx2); free_p(sc.d_sx_q);
-        free_p(sc.d_red_vals); free_p(sc.d_red_idxs);
-        return nullptr;
+        free_p(sc.d_red_vals); free_p(sc.d_red_idxs); free_p(sc.d_had_x);
+        return false;
     }
-    sc.ready.store(true, std::memory_order_release);
-    return &sc;
+    return true;
 }
+
+static LmScreenScratch* get_lm_screen_scratch(cudaStream_t cu_stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    LmScreenDevPool& pool = s_screen_pool[dev];
+    std::lock_guard<std::mutex> lock(s_screen_scratch_mu);
+    if (!pool.ready) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        for (int i = 0; i < kLmScreenMaxStreams; ++i) {
+            if (!lm_screen_alloc_slot(pool.slots[i])) {
+                for (int j = 0; j < i; ++j) {
+                    LmScreenScratch& s = pool.slots[j];
+                    auto free_p = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+                    free_p(s.d_block_u); free_p(s.d_block_l); free_p(s.d_surv_blocks);
+                    free_p(s.d_num_surv); free_p(s.d_best_key); free_p(s.d_done_cnt);
+                    free_p(s.d_xq_e); free_p(s.d_xq_o); free_p(s.d_xs); free_p(s.d_sx2); free_p(s.d_sx_q);
+                    free_p(s.d_red_vals); free_p(s.d_red_idxs); free_p(s.d_had_x);
+                    s = LmScreenScratch{};
+                }
+                return nullptr;
+            }
+        }
+        pool.ready = true;
+    }
+    int free_idx = -1;
+    for (int i = 0; i < kLmScreenMaxStreams; ++i) {
+        if (pool.slots[i].assigned && pool.slots[i].stream == cu_stream) {
+            return &pool.slots[i];
+        }
+        if (!pool.slots[i].assigned && free_idx < 0) free_idx = i;
+    }
+    if (free_idx < 0) return nullptr;
+    pool.slots[free_idx].assigned = true;
+    pool.slots[free_idx].stream = cu_stream;
+    return &pool.slots[free_idx];
+}
+
+}  // namespace
+
+namespace es_internal {
+
+void release_lm_head_screen_stream(cudaStream_t s) {
+    if (!s) return;
+    std::lock_guard<std::mutex> lock(s_screen_scratch_mu);
+    for (int dev = 0; dev < 16; ++dev) {
+        LmScreenDevPool& pool = s_screen_pool[dev];
+        if (!pool.ready) continue;
+        for (int i = 0; i < kLmScreenMaxStreams; ++i) {
+            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+                pool.slots[i].assigned = false;
+                pool.slots[i].stream = nullptr;
+            }
+        }
+    }
+}
+
+}  // namespace es_internal
+
+namespace {
 
 // ============================================================================
 // Shared EXL3 128x128 tile decoder: decodes Q[k0..k0+127, n0..n0+127] into
@@ -1223,7 +1287,11 @@ es_status_t es_draft_lm_head_32k_argmax_v2(
         const half* fast_x = (const half*)x_f16;
         const half* fast_suh = (const half*)full_suh;
         if (full_suh != nullptr && (size_t)k <= es_internal::HAD_X_SCRATCH_CAP) {
-            half* d_had_x = es_internal::get_had_x_scratch(cu_stream);
+            // Use this API's own per-device scratch (allocated with the screen scratch)
+            // rather than the stream-keyed global HAD scratch: the stream-keyed allocator
+            // cannot allocate during CUDA graph capture, which made persistent-graph
+            // capture fail with ES_ERR_CUDA on any stream that did not already own it.
+            half* d_had_x = sc->d_had_x;
             if (!d_had_x) return ES_ERR_CUDA;
             if (es_internal::es_exl3_launch_had128(
                     true, false, false, true,
@@ -1348,7 +1416,8 @@ es_status_t es_lm_head_screen_argmax_f16_rows(
     const half* fast_x = (const half*)x_f16;
     const half* fast_suh = (const half*)full_suh;
     if (full_suh != nullptr && (k & 127) == 0 && (size_t)rows * (size_t)k <= es_internal::HAD_X_SCRATCH_CAP) {
-        half* d_had_x = es_internal::get_had_x_scratch(cu_stream);
+        // Owned per-device scratch avoids the stream-keyed global HAD allocator during CUDA graph capture.
+        half* d_had_x = sc->d_had_x;
         if (!d_had_x) return ES_ERR_CUDA;
         if (es_internal::es_exl3_launch_had128(
                 true, false, false, true,

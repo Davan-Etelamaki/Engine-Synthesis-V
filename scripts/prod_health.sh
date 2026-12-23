@@ -67,7 +67,11 @@ if [ -n "$PID" ]; then
         if ! FDLIST=$(ls -l "/proc/$PID/fd" 2>/dev/null); then
             TREE_FAULT="fd list unreadable for pid $PID — tree-integrity leg NOT MEASURED (an absent listing is not a clean listing)"
         else
-            DEL_FDS=$(printf '%s\n' "$FDLIST" | grep -c "(deleted)" || true)
+            DEL_RC=0
+            DEL_FDS=$(printf '%s\n' "$FDLIST" | grep -c "(deleted)") || DEL_RC=$?
+            if [ "${DEL_RC}" -ge 2 ]; then
+                TREE_FAULT="grep failed rc=${DEL_RC} counting deleted fds for pid $PID"
+            fi
             [ "${DEL_FDS:-0}" -gt 0 ] && TREE_FAULT="$DEL_FDS open fd(s) on deleted files"
         fi
     fi

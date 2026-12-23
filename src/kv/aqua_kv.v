@@ -1,5 +1,6 @@
 module kv
 
+import contracts
 import math
 
 // AQUA-KV (arXiv:2501.19392v4): Cross-layer linear predictor + 2-bit residual KV cache codec.
@@ -12,12 +13,12 @@ pub:
 	num_layers    int
 	d_k           int
 	d_v           int
-	group_size    int = 32
-	sink_tokens   int = 4
-	recent_window int = 16
-	ridge_lambda  f64 = 1e-3
+	group_size    int  = 32
+	sink_tokens   int  = 4
+	recent_window int  = 16
+	ridge_lambda  f64  = 1e-3
 	use_rht       bool = true
-	rht_seed      u64 = 0x9e3779b97f4a7c15
+	rht_seed      u64  = 0x9e3779b97f4a7c15
 	pre_rope_keys bool = true
 }
 
@@ -259,7 +260,11 @@ pub fn aqua_quantize_residual_2bit(residual []f32, group_size int, use_rht bool,
 	}
 	gs := if group_size > 0 { group_size } else { 32 }
 	num_groups := (n + gs - 1) / gs
-	num_bytes := (n + 3) / 4
+	num_bytes := if n >= 0 && n <= 65536 {
+		contracts.aqua_2bit_packed_bytes(n)
+	} else {
+		(n + 3) / 4
+	}
 	mut codes := []u8{len: num_bytes}
 
 	if use_rht {
@@ -586,6 +591,7 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 	mut preds := []AquaLayerPredictor{cap: n_kv}
 	mut k_prev_rec := [][]f32{}
 	mut v_prev_rec := [][]f32{}
+	mut last_anchor_idx := 0
 
 	for kv_idx in 0 .. n_kv {
 		model_layer := attn_layer_indices[kv_idx]
@@ -598,6 +604,7 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 
 		is_anchor := kv_idx == 0 || (anchor_stride > 0 && (kv_idx % anchor_stride) == 0)
 		if is_anchor {
+			last_anchor_idx = kv_idx
 			preds << AquaLayerPredictor{
 				layer_idx:        model_layer
 				kv_layer_idx:     kv_idx
@@ -626,6 +633,10 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 		}
 
 		// Chain from previous full-attention KV layer (kv_idx - 1) -> kv_idx.
+		if n_kv >= 1 && n_kv <= 1024 && last_anchor_idx >= 0 && last_anchor_idx < n_kv
+			&& kv_idx >= last_anchor_idx && kv_idx < n_kv {
+			assert contracts.aqua_hybrid_chain_acyclic(kv_idx, last_anchor_idx, n_kv) == kv_idx - last_anchor_idx
+		}
 		mut acc_k := new_aqua_ridge_accum(cfg.d_k, cfg.d_k)
 		for t in cfg.sink_tokens .. seq_len {
 			acc_k.add_sample(k_prev_rec[t], k_cur[t])

@@ -904,3 +904,33 @@ int es_dflash2_kv_ring_append_multi_bf16(
 void es_cublas_release_stream(es_stream_t stream) {
     (void)stream;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes) {
+    (void)dev_ptr; (void)bytes;
+    return (int)ES_ERR_UNSUPPORTED;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+int es_cuda_free_tracked(void* dev_ptr) {
+    (void)dev_ptr;
+    return (int)ES_ERR_UNSUPPORTED;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+uint64_t cuda_host_live_device_bytes(void) {
+    return 0;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
+uint64_t cuda_host_live_device_count(void) {
+    return 0;
+}

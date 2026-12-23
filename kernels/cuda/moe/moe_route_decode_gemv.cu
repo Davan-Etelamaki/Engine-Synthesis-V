@@ -13,12 +13,84 @@ struct OneWaveRouteScratch {
     unsigned int done[1];
 };
 
+// Capture-safe per-stream scratch pool. All slots are prewarmed on the first eager
+// (non-capture) call so that a graph captured on a new stream takes an unassigned
+// prewarmed slot instead of calling cudaMalloc during cudaStreamBeginCapture().
+struct OneWaveRouteScratchSlot {
+    bool assigned = false;
+    cudaStream_t stream = nullptr;
+    OneWaveRouteScratch* ptr = nullptr;
+};
+
+struct OneWaveRouteScratchPool {
+    bool ready = false;
+    OneWaveRouteScratchSlot slots[es_internal::kEsMaxStreams];
+};
+
+static std::mutex s_1wave_route_mu;
+static OneWaveRouteScratchPool s_1wave_route_pools[es_internal::kEsMaxDevices];
+
 static OneWaveRouteScratch* get_1wave_route_scratch(cudaStream_t stream) {
-    static std::mutex s_mu;
-    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
-    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
-    return es_internal::es_get_stream_buf_slot<OneWaveRouteScratch>(
-        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    const bool capturing = es_internal::es_is_stream_capturing(stream);
+    std::lock_guard<std::mutex> lock(s_1wave_route_mu);
+    OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
+    if (!pool.ready) {
+        if (capturing) {
+            fprintf(stderr, "[moe_1wave_route] refusing route scratch prewarm during capture (dev=%d)\n", dev);
+            return nullptr;
+        }
+        for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+            if (cudaMalloc(reinterpret_cast<void**>(&pool.slots[i].ptr),
+                           sizeof(OneWaveRouteScratch)) != cudaSuccess || pool.slots[i].ptr == nullptr) {
+                fprintf(stderr, "[moe_1wave_route] cudaMalloc(%zu) failed on dev=%d: %s\n",
+                        sizeof(OneWaveRouteScratch), dev, cudaGetErrorString(cudaGetLastError()));
+                for (int j = 0; j < i; ++j) {
+                    (void)cudaFree(pool.slots[j].ptr);
+                    pool.slots[j].ptr = nullptr;
+                }
+                return nullptr;
+            }
+            if (cudaMemset(pool.slots[i].ptr, 0, sizeof(OneWaveRouteScratch)) != cudaSuccess) {
+                fprintf(stderr, "[moe_1wave_route] cudaMemset failed on dev=%d: %s\n",
+                        dev, cudaGetErrorString(cudaGetLastError()));
+                for (int j = 0; j <= i; ++j) {
+                    (void)cudaFree(pool.slots[j].ptr);
+                    pool.slots[j].ptr = nullptr;
+                }
+                return nullptr;
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            fprintf(stderr, "[moe_1wave_route] prewarm cudaDeviceSynchronize failed on dev=%d: %s\n",
+                    dev, cudaGetErrorString(cudaGetLastError()));
+            for (int j = 0; j < es_internal::kEsMaxStreams; ++j) {
+                (void)cudaFree(pool.slots[j].ptr);
+                pool.slots[j].ptr = nullptr;
+            }
+            return nullptr;
+        }
+        pool.ready = true;
+    }
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        if (pool.slots[i].assigned && pool.slots[i].stream == stream) {
+            return pool.slots[i].ptr;
+        }
+    }
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        if (!pool.slots[i].assigned) {
+            pool.slots[i].assigned = true;
+            pool.slots[i].stream = stream;
+            return pool.slots[i].ptr;
+        }
+    }
+    fprintf(stderr, "[moe_1wave_route] no free scratch slot for stream %p (dev=%d)\n",
+            static_cast<void*>(stream), dev);
+    return nullptr;
 }
 
 // 1-wave fused router GEMV + last-arriver TopK for hidden_dim in {2048, 2560}, num_experts == 512, has_shared == 1, rows == 1.
@@ -512,3 +584,22 @@ es_status_t launch_moe_route_1wave(
 }
 
 }  // namespace es_internal_moe_route
+
+namespace es_internal {
+
+void release_moe_route_decode_stream(cudaStream_t s) {
+    if (!s) return;
+    std::lock_guard<std::mutex> lock(s_1wave_route_mu);
+    for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+        OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
+        if (!pool.ready) continue;
+        for (int i = 0; i < kEsMaxStreams; ++i) {
+            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+                pool.slots[i].assigned = false;
+                pool.slots[i].stream = nullptr;
+            }
+        }
+    }
+}
+
+}  // namespace es_internal

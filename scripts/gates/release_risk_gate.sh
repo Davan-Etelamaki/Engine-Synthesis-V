@@ -88,6 +88,12 @@ record_blocker() {
     echo "BLOCKER [${risk_blockers}]: ${msg}" >&2
 }
 
+sha256_file_hex() {
+    local file="$1" out=""
+    out="$(sha256sum -- "${file}")" || return 1
+    printf '%s\n' "${out%% *}"
+}
+
 cmd_check() {
     local repo="$1" allow_dirty="$2"
     local repo_real=""
@@ -129,9 +135,89 @@ cmd_check() {
                 record_blocker "git status failed (rc=${git_rc})"
             elif [[ -n "${dirty_tracked}" ]]; then
                 record_blocker "dirty tracked git files detected:"
-                printf '%s\n' "${dirty_tracked}" | sed 's/^/  /' >&2
+                local dirty_line=""
+                while IFS= read -r dirty_line; do
+                    printf '  %s\n' "${dirty_line}" >&2
+                done <<< "${dirty_tracked}"
             fi
         fi
+    fi
+
+    # 1b. Release-critical gate scripts must be tracked in git (untracked copies are not deliverable).
+    # The explicit list covers the integrity/compliance/mutation/review chain; additional gate/lib
+    # scripts referenced by fast_verify/compliance/e2e are derived dynamically and must also be tracked.
+    if git -C "${repo_real}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        local -a required_scripts=(
+            "scripts/gates/anti_facade_gate.sh"
+            "scripts/gates/anti_facade_scan.v"
+            "scripts/gates/anti_facade_scan_lex.v"
+            "scripts/gates/anti_facade_scan_cuda.v"
+            "scripts/gates/anti_facade_scan_checks.v"
+            "scripts/gates/test_integrity_gate.sh"
+            "scripts/gates/test_integrity_scan.v"
+            "scripts/gates/test_integrity_scan_checks.v"
+            "scripts/gates/escape_rca_scan.v"
+            "scripts/gates/fitq_exlr8_format_gate.sh"
+            "scripts/gates/fitq_exlr8_format_gate.v"
+            "scripts/gates/perf_baseline.json"
+            "scripts/gates/release_risk_gate.sh"
+            "scripts/gates/review_receipt_gate.sh"
+            "scripts/gates/mutation_gate.sh"
+            "scripts/lib/fast_verify_helpers.sh"
+            "scripts/fast_verify.sh"
+            "scripts/check_compliance.sh"
+            "scripts/e2e_verify.sh"
+        )
+        local ref_src="" ref="" ref_line="" ref_rest="" ref_match="" ref_rc=0
+        local script_ref_re='scripts/(gates|lib)/[A-Za-z0-9_.-]+\.(sh|v|json)'
+        local gate_dir_ref_re='[$][{]SCRIPT_DIR[}]/[A-Za-z0-9_.-]+\.(sh|v|json)'
+        for ref_src in \
+            "${repo_real}/scripts/fast_verify.sh" \
+            "${repo_real}/scripts/check_compliance.sh" \
+            "${repo_real}/scripts/e2e_verify.sh" \
+            "${repo_real}/scripts/gates/mutation_gate.sh" \
+            "${repo_real}/scripts/gates/anti_facade_gate.sh" \
+            "${repo_real}/scripts/gates/escape_rca_gates_ext.sh" \
+            "${repo_real}/scripts/gates/test_integrity_gate.sh" \
+            "${repo_real}/scripts/gates/fitq_exlr8_format_gate.sh" \
+            "${repo_real}/scripts/gates/agentic_safety_gates.sh" \
+            "${repo_real}/scripts/gates/solution_hardening_gates.sh" \
+            "${repo_real}/scripts/gates/process_efficiency_gate.sh"; do
+            [[ -f "${ref_src}" ]] || continue
+            if [[ ! -r "${ref_src}" ]]; then
+                ref_rc=2
+                record_blocker "grep error rc=${ref_rc} deriving release-critical scripts from ${ref_src#"${repo_real}/"}"
+                continue
+            fi
+            while IFS= read -r ref_line || [[ -n "${ref_line}" ]]; do
+                ref_rest="${ref_line}"
+                while [[ "${ref_rest}" =~ ${script_ref_re} ]]; do
+                    ref_match="${BASH_REMATCH[0]}"
+                    required_scripts+=("${ref_match}")
+                    ref_rest="${ref_rest#*"${ref_match}"}"
+                done
+                ref_rest="${ref_line}"
+                while [[ "${ref_rest}" =~ ${gate_dir_ref_re} ]]; do
+                    ref_match="${BASH_REMATCH[0]}"
+                    required_scripts+=("scripts/gates/${ref_match##*/}")
+                    ref_rest="${ref_rest#*"${ref_match}"}"
+                done
+            done < "${ref_src}"
+        done
+        local seen="|" script_rel="" ls_rc=0
+        for script_rel in "${required_scripts[@]}"; do
+            [[ "${seen}" == *"|${script_rel}|"* ]] && continue
+            seen+="${script_rel}|"
+            if [[ ! -f "${repo_real}/${script_rel}" ]]; then
+                record_blocker "release-critical script missing on disk: ${script_rel}"
+                continue
+            fi
+            ls_rc=0
+            git -C "${repo_real}" ls-files --error-unmatch -- "${script_rel}" >/dev/null 2>&1 || ls_rc=$?
+            if [[ "${ls_rc}" -ne 0 ]]; then
+                record_blocker "required gate script is not tracked in git: ${script_rel}"
+            fi
+        done
     fi
 
     # Compute live source tree hash via review_receipt_gate.sh.
@@ -205,12 +291,27 @@ cmd_check() {
     local admin_js="${repo_real}/web/admin.js"
     if [[ -f "${admin_js}" ]]; then
         local bad_ops=("tone.shadows_highlights" "fx.unsharp_mask" "sel.cutout")
-        local op="" hit=""
+        local op="" hit="" hit_line="" scan_line="" scan_no=0 hit_rc=0
         for op in "${bad_ops[@]}"; do
-            hit="$(grep -nF "${op}" "${admin_js}" 2>/dev/null || true)"
+            hit=""
+            scan_no=0
+            if [[ ! -r "${admin_js}" ]]; then
+                hit_rc=2
+                record_blocker "grep error rc=${hit_rc} scanning rejected quick-op '${op}' in web/admin.js"
+                continue
+            fi
+            while IFS= read -r scan_line || [[ -n "${scan_line}" ]]; do
+                scan_no=$((scan_no + 1))
+                if [[ "${scan_line}" == *"${op}"* ]]; then
+                    hit+="${scan_no}:${scan_line}"$'\n'
+                fi
+            done < "${admin_js}"
+            hit="${hit%$'\n'}"
             if [[ -n "${hit}" ]]; then
                 record_blocker "rejected stale quick-op '${op}' present in web/admin.js:"
-                printf '%s\n' "${hit}" | sed 's/^/  /' >&2
+                while IFS= read -r hit_line; do
+                    printf '  %s\n' "${hit_line}" >&2
+                done <<< "${hit}"
             fi
         done
     fi
@@ -225,17 +326,57 @@ cmd_check() {
 
 write_valid_verify_receipt() {
     local repo="$1" tree_hash="$2" verdict="${3:-GREEN}"
-    local now_epoch="" now_utc=""
+    local now_epoch="" now_utc="" cpu_sha="" sym_sha="" full_sha="" spill_sha=""
     now_epoch="$(date +%s)"
     now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     mkdir -p "${repo}/.reviews"
+    # Executed-coverage artifacts bound by review_receipt_gate.sh --verify.
+    printf 'LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=fixture\nEXECUTED_LINES: 10\nTOTAL_EXECUTABLE_LINES: 10\nCOVERAGE_PCT: 100.00\n' \
+        > "${repo}/.reviews/latest_cpu_line_coverage_report.txt"
+    printf 'V_SYMBOL_COVERAGE: 100%% (fixture)\nCUDA_SYMBOL_COVERAGE: 100%% (fixture)\n' \
+        > "${repo}/.reviews/latest_v_cuda_symbol_coverage_report.txt"
+    printf 'PASS [fixture:full-coverage]\nVERDICT: GREEN\n' \
+        > "${repo}/.reviews/latest_full_coverage_gate_report.txt"
+    printf 'KERNEL_SPILLS: PASS (fixture) STACK:0 LOCAL:0\n' \
+        > "${repo}/.reviews/latest_kernel_spills_report.txt"
+    cpu_sha="$(sha256_file_hex "${repo}/.reviews/latest_cpu_line_coverage_report.txt")"
+    sym_sha="$(sha256_file_hex "${repo}/.reviews/latest_v_cuda_symbol_coverage_report.txt")"
+    full_sha="$(sha256_file_hex "${repo}/.reviews/latest_full_coverage_gate_report.txt")"
+    spill_sha="$(sha256_file_hex "${repo}/.reviews/latest_kernel_spills_report.txt")"
     jq -n \
         --arg h "${tree_hash}" \
         --arg v "${verdict}" \
         --argjson ts "${now_epoch}" \
         --arg utc "${now_utc}" \
-        '{source_tree_sha256:$h,verdict:$v,compliance_ok:true,tests_ok:true,timestamp_epoch:$ts,timestamp_utc:$utc}' \
+        --arg cpu_sha "${cpu_sha}" \
+        --arg sym_sha "${sym_sha}" \
+        --arg full_sha "${full_sha}" \
+        --arg spill_sha "${spill_sha}" \
+        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
         > "${repo}/.reviews/latest_verify_receipt.json"
+}
+
+write_valid_e2e_receipt() {
+    local repo="$1" tree_hash="$2" verdict="${3:-GREEN}" ts_override="${4:-}"
+    local ts_unix="" ts_utc="" fail_count=0
+    if [[ -n "${ts_override}" ]]; then
+        ts_unix="${ts_override}"
+    else
+        ts_unix="$(date +%s)"
+    fi
+    ts_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [[ "${verdict}" != "GREEN" ]]; then
+        fail_count=1
+    fi
+    mkdir -p "${repo}/.reviews"
+    jq -n \
+        --arg h "${tree_hash}" \
+        --arg v "${verdict}" \
+        --argjson ts "${ts_unix}" \
+        --arg utc "${ts_utc}" \
+        --argjson fail_count "${fail_count}" \
+        '{source_tree_sha256:$h,verdict:$v,script:"scripts/e2e_verify.sh",mode:"all",pass_count:15,fail_count:$fail_count,skip_count:0,timestamp_unix:$ts,timestamp_utc:$utc}' \
+        > "${repo}/.reviews/latest_e2e_receipt.json"
 }
 
 assert_check_fails() {
@@ -248,11 +389,11 @@ assert_check_fails() {
         echo "SELF-TEST FAIL [${label}]: expected RED exit, got rc=0: ${out}" >&2
         return 1
     fi
-    if ! grep -qF "${token}" <<< "${out}"; then
+    if [[ "${out}" != *"${token}"* ]]; then
         echo "SELF-TEST FAIL [${label}]: missing token '${token}' in output: ${out}" >&2
         return 1
     fi
-    if ! grep -qF "VERDICT: RED (risk_blockers=" <<< "${out}"; then
+    if [[ "${out}" != *"VERDICT: RED (risk_blockers="* ]]; then
         echo "SELF-TEST FAIL [${label}]: missing RED verdict summary: ${out}" >&2
         return 1
     fi
@@ -267,13 +408,40 @@ run_self_test() {
     rr_gate="${SCRIPT_DIR}/review_receipt_gate.sh"
     [[ -f "${rr_gate}" ]] || { echo "SELF-TEST FAIL: missing ${rr_gate}" >&2; return 1; }
 
-    mkdir -p "${repo}/src" "${repo}/web" "${repo}/.agents/rules" "${repo}/scripts/gates"
+    mkdir -p "${repo}/src" "${repo}/web" "${repo}/.agents/rules" "${repo}/scripts/gates" "${repo}/scripts/lib"
     cp -f "${rr_gate}" "${repo}/scripts/gates/review_receipt_gate.sh"
-    chmod +x "${repo}/scripts/gates/review_receipt_gate.sh"
+    cp -f "${SCRIPT_DIR}/anti_facade_gate.sh" "${repo}/scripts/gates/anti_facade_gate.sh"
+    chmod +x "${repo}/scripts/gates/review_receipt_gate.sh" "${repo}/scripts/gates/anti_facade_gate.sh"
+    local req_script="" req_asset=""
+    for req_script in \
+        scripts/gates/test_integrity_gate.sh \
+        scripts/gates/fitq_exlr8_format_gate.sh \
+        scripts/gates/release_risk_gate.sh \
+        scripts/gates/mutation_gate.sh \
+        scripts/lib/fast_verify_helpers.sh \
+        scripts/fast_verify.sh \
+        scripts/check_compliance.sh \
+        scripts/e2e_verify.sh; do
+        printf '#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n' > "${repo}/${req_script}"
+        chmod +x "${repo}/${req_script}"
+    done
+    for req_asset in \
+        scripts/gates/anti_facade_scan.v \
+        scripts/gates/anti_facade_scan_lex.v \
+        scripts/gates/anti_facade_scan_cuda.v \
+        scripts/gates/anti_facade_scan_checks.v \
+        scripts/gates/escape_rca_scan.v \
+        scripts/gates/test_integrity_scan.v \
+        scripts/gates/test_integrity_scan_checks.v \
+        scripts/gates/fitq_exlr8_format_gate.v; do
+        printf 'module main\n' > "${repo}/${req_asset}"
+    done
+    printf '{"schema":"esv-process-efficiency-baseline","schema_version":1}\n' > "${repo}/scripts/gates/perf_baseline.json"
     printf 'fn main() {}\n' > "${repo}/src/main.v"
     printf '<html></html>\n' > "${repo}/web/admin.html"
     printf 'const ops = ["tone.exposure"];\n' > "${repo}/web/admin.js"
     printf '# Checklist\n- 1_diff_hygiene\n- 8_release_protocol\n' > "${repo}/.agents/rules/orchestrator-review.md"
+    printf '.reviews/\n' > "${repo}/.gitignore"
 
     git -C "${repo}" init -q
     git -C "${repo}" config user.email "selftest@example.org"
@@ -283,6 +451,7 @@ run_self_test() {
 
     tree_hash="$(bash "${repo}/scripts/gates/review_receipt_gate.sh" --hash --repo "${repo}")"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
     bash "${repo}/scripts/gates/review_receipt_gate.sh" --stamp \
         --repo "${repo}" --reviewer "selftest" --findings 0 \
         --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
@@ -290,9 +459,54 @@ run_self_test() {
     # Positive control: clean repo + fresh GREEN verify + valid review + clean admin.js.
     out="$(bash "${self_bin}" --repo "${repo}" 2>&1)" \
         || { echo "SELF-TEST FAIL [positive]: expected GREEN, got: ${out}" >&2; return 1; }
-    grep -qF "VERDICT: GREEN (risk_blockers=0)" <<< "${out}" \
+    [[ "${out}" == *"VERDICT: GREEN (risk_blockers=0)"* ]] \
         || { echo "SELF-TEST FAIL [positive]: missing GREEN verdict: ${out}" >&2; return 1; }
     echo "SELF-TEST PASS [positive-green]: VERDICT: GREEN (risk_blockers=0)"
+
+    # Post-stamp prod-matrix e2e run writes its own receipt; the bound all-mode
+    # e2e receipt and review_receipt_gate --verify must remain valid.
+    printf '{"source_tree_sha256":"%s","verdict":"GREEN","script":"scripts/e2e_verify.sh","mode":"prod_matrix","pass_count":2,"fail_count":0,"skip_count":0,"timestamp_unix":%s}\n' "${tree_hash}" "$(date +%s)" \
+        > "${repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+    if ! out="$(bash "${repo}/scripts/gates/review_receipt_gate.sh" --verify --repo "${repo}" 2>&1)"; then
+        echo "SELF-TEST FAIL [positive-prod-matrix-preserves-all-e2e]: review_receipt_gate --verify failed after prod_matrix receipt: ${out}" >&2
+        return 1
+    fi
+    rm -f "${repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+    echo "SELF-TEST PASS [positive-prod-matrix-preserves-all-e2e]: distinct prod_matrix receipt did not invalidate bound all-mode receipt"
+
+    # Sabotage: anti_facade_gate.sh present on disk but untracked must block release.
+    # Tree content is unchanged (review hash covers working-tree files), so the
+    # existing valid receipts remain bound while git tracks the removal.
+    git -C "${repo}" rm -q --cached scripts/gates/anti_facade_gate.sh
+    git -C "${repo}" commit -q -m "selftest: untrack anti_facade_gate.sh (file left on disk)"
+    assert_check_fails "sabotage-untracked-anti-facade-gate" "${repo}" "required gate script is not tracked in git: scripts/gates/anti_facade_gate.sh"
+    git -C "${repo}" add scripts/gates/anti_facade_gate.sh
+    git -C "${repo}" commit -q -m "selftest: restore tracked anti_facade_gate.sh"
+
+    # Sabotage: newly release-critical gate/helper scripts present on disk but untracked must block release.
+    git -C "${repo}" rm -q --cached scripts/gates/mutation_gate.sh
+    git -C "${repo}" commit -q -m "selftest: untrack mutation_gate.sh (file left on disk)"
+    assert_check_fails "sabotage-untracked-mutation-gate" "${repo}" "required gate script is not tracked in git: scripts/gates/mutation_gate.sh"
+    git -C "${repo}" add scripts/gates/mutation_gate.sh
+    git -C "${repo}" commit -q -m "selftest: restore tracked mutation_gate.sh"
+
+    git -C "${repo}" rm -q --cached scripts/lib/fast_verify_helpers.sh
+    git -C "${repo}" commit -q -m "selftest: untrack fast_verify_helpers.sh (file left on disk)"
+    assert_check_fails "sabotage-untracked-fast-verify-helpers" "${repo}" "required gate script is not tracked in git: scripts/lib/fast_verify_helpers.sh"
+    git -C "${repo}" add scripts/lib/fast_verify_helpers.sh
+    git -C "${repo}" commit -q -m "selftest: restore tracked fast_verify_helpers.sh"
+
+    git -C "${repo}" rm -q --cached scripts/gates/anti_facade_scan.v
+    git -C "${repo}" commit -q -m "selftest: untrack anti_facade_scan.v (file left on disk)"
+    assert_check_fails "sabotage-untracked-anti-facade-scan-v" "${repo}" "required gate script is not tracked in git: scripts/gates/anti_facade_scan.v"
+    git -C "${repo}" add scripts/gates/anti_facade_scan.v
+    git -C "${repo}" commit -q -m "selftest: restore tracked anti_facade_scan.v"
+
+    git -C "${repo}" rm -q --cached scripts/gates/perf_baseline.json
+    git -C "${repo}" commit -q -m "selftest: untrack perf_baseline.json (file left on disk)"
+    assert_check_fails "sabotage-untracked-perf-baseline-json" "${repo}" "required gate script is not tracked in git: scripts/gates/perf_baseline.json"
+    git -C "${repo}" add scripts/gates/perf_baseline.json
+    git -C "${repo}" commit -q -m "selftest: restore tracked perf_baseline.json"
 
     # Sabotage 1: dirty tracked file.
     printf 'fn main() { /* dirty */ }\n' > "${repo}/src/main.v"
@@ -305,6 +519,16 @@ run_self_test() {
     write_valid_verify_receipt "${repo}" "0000000000000000000000000000000000000000000000000000000000000000" "GREEN"
     assert_check_fails "sabotage-2b-stale-verify-receipt" "${repo}" "verify receipt source_tree_sha256 mismatch"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+
+    # Sabotage 2c: missing executed live e2e receipt must fail closed via review receipt verify.
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${repo}/scripts/gates/review_receipt_gate.sh" --stamp \
+        --repo "${repo}" --reviewer "selftest" --findings 0 \
+        --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    rm -f "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_check_fails "sabotage-2c-missing-e2e-receipt" "${repo}" "missing bound e2e receipt"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
 
     # Sabotage 3: missing/non-zero-findings review receipt.
     rm -f "${repo}/.reviews/latest_review_receipt.json"
@@ -320,16 +544,24 @@ run_self_test() {
         --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
 
     # Sabotage 4: stale rejected quick-op in web/admin.js.
+    # The fixture is committed first so the reviewed tree is clean when stamped
+    # (stamp now refuses dirty trees); the stale quick-op must still block.
     printf 'const ops = ["tone.shadows_highlights", "fx.unsharp_mask", "sel.cutout"];\n' > "${repo}/web/admin.js"
+    git -C "${repo}" add web/admin.js
+    git -C "${repo}" commit -q -m "selftest: stale quick-op fixture"
     tree_hash="$(bash "${repo}/scripts/gates/review_receipt_gate.sh" --hash --repo "${repo}")"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
     bash "${repo}/scripts/gates/review_receipt_gate.sh" --stamp \
         --repo "${repo}" --reviewer "selftest" --findings 0 \
         --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
     assert_check_fails "sabotage-4-stale-quick-op" "${repo}" "rejected stale quick-op"
-    git -C "${repo}" checkout -q -- web/admin.js
+    printf 'const ops = ["tone.exposure"];\n' > "${repo}/web/admin.js"
+    git -C "${repo}" add web/admin.js
+    git -C "${repo}" commit -q -m "selftest: restore admin.js"
     tree_hash="$(bash "${repo}/scripts/gates/review_receipt_gate.sh" --hash --repo "${repo}")"
     write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_valid_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
     bash "${repo}/scripts/gates/review_receipt_gate.sh" --stamp \
         --repo "${repo}" --reviewer "selftest" --findings 0 \
         --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
@@ -376,13 +608,13 @@ run_self_test() {
     ad_out="$(bash "${self_bin}" --repo "${repo}" --allow-dirty 2>&1)"
     ad_rc=$?
     set -e
-    if [[ "${ad_rc}" -eq 0 ]] || ! grep -qF "restricted strictly to --self-test" <<< "${ad_out}"; then
+    if [[ "${ad_rc}" -eq 0 ]] || [[ "${ad_out}" != *"restricted strictly to --self-test"* ]]; then
         echo "SELF-TEST FAIL [sabotage-9-allow-dirty-outside-selftest]: expected refusal (rc=${ad_rc}): ${ad_out}" >&2
         return 1
     fi
     echo "SELF-TEST PASS [sabotage-9-allow-dirty-outside-selftest]: rejected RED"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 9 sabotage categories / 15 RED proofs passed)"
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 11 sabotage categories / 21 RED proofs passed)"
 }
 
 case "${ACTION}" in

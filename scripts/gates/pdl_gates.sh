@@ -308,7 +308,9 @@ check_gate_7_pdl_mutable_ldg() {
         return 1
     fi
     local pdl_files
-    pdl_files="$(grep -rl "launch_kernel_pdl" "${kernels_dir}" --include='*.cu' 2>/dev/null | sort || true)"
+    local pdl_rc=0
+    pdl_files="$(grep -rl "launch_kernel_pdl" "${kernels_dir}" --include='*.cu' 2>/dev/null | sort)" || pdl_rc=$?
+    if [[ "${pdl_rc}" -ge 2 ]]; then echo "  [FAIL] Gate 7: grep error rc=${pdl_rc} scanning PDL files" >&2; return 1; fi
     if [[ -f "${kernels_dir}/gemv/gemv_wide_common.cuh" ]]; then
         pdl_files="$(printf '%s\n%s\n' "${pdl_files}" "${kernels_dir}/gemv/gemv_wide_common.cuh" | sed '/^$/d' | sort -u)"
     fi
@@ -321,7 +323,9 @@ check_gate_7_pdl_mutable_ldg() {
     while IFS= read -r f; do
         [[ -n "${f}" && -f "${f}" ]] || continue
         local fh
-        fh="$(grep -nE "${pat}" "${f}" | grep -v '^[0-9]*:[[:space:]]*//' || true)"
+        local fh_rc=0
+        fh="$(grep -nE "${pat}" "${f}" | grep -v '^[0-9]*:[[:space:]]*//')" || fh_rc=$?
+        if [[ "${fh_rc}" -ge 2 ]]; then echo "  [FAIL] Gate 7: grep error rc=${fh_rc} scanning ${f}" >&2; return 1; fi
         if [[ -n "${fh}" ]]; then
             hits+="${f}:${fh}"$'\n'
         fi

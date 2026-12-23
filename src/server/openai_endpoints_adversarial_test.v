@@ -497,6 +497,8 @@ fn test_responses_streaming_sse_lifecycle() {
 	assert raw_resp.contains('event: response.output_text.done\n')
 	assert raw_resp.contains('event: response.completed\n')
 	assert raw_resp.contains('"output_text":"Hello, world!"')
+	assert raw_resp.contains('Transfer-Encoding: chunked')
+	assert raw_resp.ends_with('0\r\n\r\n')
 }
 
 // =========================================================================

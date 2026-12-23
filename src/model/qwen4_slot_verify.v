@@ -254,6 +254,12 @@ pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot(slot int, keep_n int, accept
 }
 
 pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot_offset(slot int, keep_n int, accepted_row int, row_offset int, accepted_toks []u32) ! {
+	// Verify commit boundary: reset SGF delta state for the committed slot
+	// (also for nemochonk before its early return) so a partial speculative
+	// accept cannot leave sgf_last_pos ahead of the next chunk start.
+	if slot >= 0 {
+		m.clear_sgf_slot_state(slot)
+	}
 	if m.active_arch.family == .nemochonk || slot < 0 {
 		return
 	}
@@ -390,6 +396,9 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 	if slot < 0 {
 		return
 	}
+	// Canonical verify commit path for both families: reset SGF delta state
+	// for this slot before the family-specific commit.
+	m.clear_sgf_slot_state(slot)
 	if m.active_arch.family == .nemochonk {
 		if !m.device_arena.dry_run && cuda.is_cuda_enabled() && m.nc.loaded && slot < m.nc.max_slots
 			&& slot < m.nc.stage_slot_valid.len && m.nc.stage_slot_valid[slot] {
@@ -523,6 +532,11 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 }
 
 pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int, accept_path []i32) ! {
+	// Tree verify commit boundary: reset the slot's SGF delta state so a
+	// partial branch accept cannot leave sgf_last_pos ahead of the next chunk.
+	if slot >= 0 {
+		m.clear_sgf_slot_state(slot)
+	}
 	if m.active_arch.family == .nemochonk || slot < 0 {
 		return
 	}
@@ -853,6 +867,11 @@ fn (mut m Qwen4ExpModel) defer_milestone_snapshot_async(slot int, gdn_dst voidpt
 }
 
 pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_coarse_len int) ! {
+	// Prefix restore moves the slot back to a saved sequence position; a stale
+	// SGF last-pos would produce a wrong (often negative) delta on the next chunk.
+	if slot >= 0 {
+		m.clear_sgf_slot_state(slot)
+	}
 	if m.active_arch.family == .nemochonk {
 		_ = ple_src
 		m.restore_nc_slot_milestone(slot, gdn_src, hist, photon_coarse_len)!

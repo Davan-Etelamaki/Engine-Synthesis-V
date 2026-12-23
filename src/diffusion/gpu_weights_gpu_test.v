@@ -16,6 +16,50 @@ struct GwgTensorData {
 	bytes []u8
 }
 
+// Process-local, deterministic leak diagnostics. Device-global cudaMemGetInfo
+// jitters when another process shares the GPU, so it cannot prove zero leak.
+// We instead assert exact equality of the process-local device allocation
+// accounting (cuda.live_device_alloc_bytes/count, tracking every malloc_device/
+// free_device in this process) plus the diffusion workspace/handle lifetime
+// diagnostics (es_diff_live_workspace_bytes/es_diff_live_lt_handle_count).
+fn C.cuda_host_live_device_bytes() u64
+fn C.cuda_host_live_device_count() u64
+
+fn gwg_live_alloc_bytes() u64 {
+	return C.cuda_host_live_device_bytes()
+}
+
+fn gwg_live_alloc_count() u64 {
+	return C.cuda_host_live_device_count()
+}
+
+struct GwgLeakSnapshot {
+	device_bytes u64
+	device_count u64
+	workspace    u64
+	handles      u32
+}
+
+fn gwg_leak_snapshot(stream cuda.Stream) GwgLeakSnapshot {
+	return GwgLeakSnapshot{
+		device_bytes: gwg_live_alloc_bytes()
+		device_count: gwg_live_alloc_count()
+		workspace:    cuda.es_diff_live_workspace_bytes(stream)
+		handles:      cuda.es_diff_live_lt_handle_count(stream)
+	}
+}
+
+fn gwg_assert_no_leak(label string, before GwgLeakSnapshot, stream cuda.Stream) {
+	after := gwg_leak_snapshot(stream)
+	assert after.device_bytes == before.device_bytes
+		&& after.device_count == before.device_count,
+		'${label}: tracked device allocation leak: bytes ${before.device_bytes}->${after.device_bytes}, count ${before.device_count}->${after.device_count}'
+	assert after.workspace == before.workspace && after.handles == before.handles,
+		'${label}: diffusion workspace/handle leak: ws ${before.workspace}->${after.workspace}, handles ${before.handles}->${after.handles}'
+	assert after.workspace == 0 && after.handles == 0,
+		'${label}: residual diffusion workspace=${after.workspace} handles=${after.handles}'
+}
+
 fn gwg_pattern(length u64, seed u8) []u8 {
 	mut out := []u8{len: int(length)}
 	mut s := u32(seed) * 1664525 + 1013904223
@@ -687,7 +731,8 @@ fn test_gpu_workspace_growth_rollback_and_hotswap_zero_leak() {
 	free_gpu_weights(mut warmup)
 	assert cuda.stream_synchronize(stream) == 0
 
-	free_before, _ := cuda.mem_info_bytes() or { panic(err) }
+	snap_before := gwg_leak_snapshot(stream)
+	assert snap_before.workspace == 0 && snap_before.handles == 0
 
 	// Mid-load rollback checks across manifest, sharded, and subset (bad length).
 	if _ := load_gpu_exl3_manifest_weights(m_bad_dir, .qwen_image_21, stream) {
@@ -706,11 +751,19 @@ fn test_gpu_workspace_growth_rollback_and_hotswap_zero_leak() {
 	}
 
 	assert cuda.stream_synchronize(stream) == 0
-	free_after_rollback, _ := cuda.mem_info_bytes() or { panic(err) }
-	assert free_after_rollback == free_before, 'VRAM leak after mid-load rollback: before=${free_before} after=${free_after_rollback}'
+	gwg_assert_no_leak('VRAM leak after mid-load rollback', snap_before, stream)
 
-	// 10 rapid hot-swap load/workspace-grow/free cycles with exact 0 leaked VRAM bytes.
-	for i := 0; i < 10; i++ {
+	// Positive control: the deterministic diagnostic must observe a live allocation
+	// while weights are loaded (proves the leak oracle is not vacuous).
+	mut probe := load_gpu_safetensors_subset(good_sub, '', stream) or { panic(err) }
+	assert gwg_live_alloc_count() > snap_before.device_count,
+		'leak diagnostic did not observe live weight allocation'
+	free_gpu_weights(mut probe)
+	assert cuda.stream_synchronize(stream) == 0
+	gwg_assert_no_leak('VRAM leak after probe load/free', snap_before, stream)
+
+	// 10 rapid hot-swap load/workspace-grow/free cycles with exact 0 leaked VMEM bytes.
+	hot_swap_cycle := fn [good_sub, s_good_dir, sf_good_path, stream] () {
 		mut ws := load_gpu_safetensors_subset(good_sub, '', stream) or { panic(err) }
 		p1 := ensure_gpu_workspace(mut ws, 4096) or { panic(err) }
 		assert p1 != unsafe { nil }
@@ -728,9 +781,13 @@ fn test_gpu_workspace_growth_rollback_and_hotswap_zero_leak() {
 
 		mut wsf := load_gpu_singlefile_weights(sf_good_path, stream) or { panic(err) }
 		free_gpu_weights(mut wsf)
+		assert cuda.stream_synchronize(stream) == 0
+	}
+	for i := 0; i < 10; i++ {
+		hot_swap_cycle()
+		gwg_assert_no_leak('VRAM leak after hot-swap cycle ${i + 1}', snap_before, stream)
 	}
 
 	assert cuda.stream_synchronize(stream) == 0
-	free_final, _ := cuda.mem_info_bytes() or { panic(err) }
-	assert free_final == free_before, 'VRAM leak after 10 hot-swap cycles: before=${free_before} final=${free_final}'
+	gwg_assert_no_leak('VRAM leak after 10 hot-swap cycles', snap_before, stream)
 }

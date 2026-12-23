@@ -1,0 +1,145 @@
+// Data-URL multimodal cache regression tests: cache-full registration is best-effort,
+// the encoder cache path is reused, and no duplicate raw-cache insertion can evict embeds.
+module server
+
+import config
+import encoding.base64
+import kv
+import loader
+import model
+import multimodal
+
+fn vdurl_vision_model(limit_mb int) multimodal.VisionEncoder {
+	return multimodal.VisionEncoder{
+		vcfg:          multimodal.VisionModelConfig{
+			patch_size:            16
+			temporal_patch_size:   2
+			spatial_merge_size:    2
+			is_pixtral:            false
+			out_hidden_size:       4
+			vision_start_token_id: 900
+			image_token_id:        901
+			vision_end_token_id:   902
+			image_mean:            [f32(0.5), f32(0.5), f32(0.5)]!
+			image_std:             [f32(0.5), f32(0.5), f32(0.5)]!
+		}
+		cache:         multimodal.new_multimodal_cache(multimodal.ImagePatchConfig{
+			enabled:         true
+			sysmem_cache_mb: limit_mb
+		})
+		encoder_cache: multimodal.new_vision_encoder_cache(8, u64(64 * 1024 * 1024))
+	}
+}
+
+fn vdurl_model_with_vision() &model.Qwen4ExpModel {
+	return &model.Qwen4ExpModel{
+		vision_idx: multimodal.VisionTensorIndex{
+			tensors: {
+				'dummy.vision.weight': loader.TensorLoc{}
+			}
+		}
+	}
+}
+
+fn vdurl_tokens_for(raw []u8, n_embeds int) (multimodal.EncodedImageTokens, u64, string) {
+	img_hash := multimodal.fnv1a_hash_bytes(raw)
+	sha := multimodal.compute_image_sha256_hex(raw)
+	tok := multimodal.EncodedImageTokens{
+		embeds_f16:  []u16{len: n_embeds, init: u16(0x3c00)}
+		num_tokens:  4
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      2
+		grid_w:      2
+		img_hash:    img_hash
+	}
+	return tok, img_hash, sha
+}
+
+fn test_multimodal_data_url_cache_full_is_nonfatal_and_reusable() {
+	// A 2 MiB data-URL image exceeds a 1 MiB MultimodalCache. The old path re-fetched the
+	// URL and made raw-cache insertion a fatal request error. Now the encoder's embed+sha
+	// cache serves the request, and the request is reused without capacity failures.
+	raw := []u8{len: 2 * 1024 * 1024, init: u8(7)}
+	tok, img_hash, sha := vdurl_tokens_for(raw, 16)
+	mut ve := vdurl_vision_model(1)
+	assert ve.cache.insert_embeds_with_sha256(img_hash, sha, tok)
+	mut mdl := vdurl_model_with_vision()
+	mdl.vision_enc = &ve
+	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'vision-cache-test' })
+	mut pt := kv.new_page_table(8, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		model:   mdl
+		dry_run: true
+	})
+	defer {
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+			h.owner = unsafe { nil }
+		}
+	}
+	url := 'data:image/png;base64,' + base64.encode(raw)
+	media := [MediaAttachment{
+		kind: 'image'
+		url:  url
+	}]
+	ids, spans := h.prepare_multimodal_tokens('look <|esv_media_0|>', media) or {
+		assert false, 'cache-full data URL request must not fail: ${err}'
+		return
+	}
+	assert ids.len > 0
+	assert spans.len == 1
+	assert spans[0].img_hash == img_hash
+	assert spans[0].num_tokens == tok.num_tokens
+	assert ve.cache.get_embeds_by_sha256(sha) != none
+	assert ve.cache.get_embeds(img_hash) != none
+
+	ids2, spans2 := h.prepare_multimodal_tokens('look <|esv_media_0|>', media) or {
+		assert false, 'second data URL request must reuse cache: ${err}'
+		return
+	}
+	assert ids2 == ids
+	assert spans2.len == 1 && spans2[0].img_hash == img_hash
+	assert ve.cache.get_embeds_by_sha256(sha) != none
+}
+
+fn test_multimodal_data_url_raw_insert_does_not_evict_embeddings() {
+	// Embedding entry is 600 KB (300000 u16) in a 1 MiB cache; the raw 600 KB image would
+	// previously be inserted as an auxiliary raw entry and evict the embedding it was
+	// meant to accompany. With the unused insertion removed the embed survives reuse.
+	raw := []u8{len: 600 * 1024, init: u8(9)}
+	tok, img_hash, sha := vdurl_tokens_for(raw, 300000)
+	mut ve := vdurl_vision_model(1)
+	assert ve.cache.insert_embeds_with_sha256(img_hash, sha, tok)
+	// Pre-existing raw entry is also preserved/accounted independently.
+	mut mdl := vdurl_model_with_vision()
+	mdl.vision_enc = &ve
+	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'vision-cache-test-2' })
+	mut pt := kv.new_page_table(8, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		model:   mdl
+		dry_run: true
+	})
+	defer {
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+			h.owner = unsafe { nil }
+		}
+	}
+	url := 'data:image/png;base64,' + base64.encode(raw)
+	media := [MediaAttachment{
+		kind: 'image'
+		url:  url
+	}]
+	_, spans := h.prepare_multimodal_tokens('look <|esv_media_0|>', media) or {
+		assert false, 'data URL request must succeed while cache is near capacity: ${err}'
+		return
+	}
+	assert spans.len == 1 && spans[0].img_hash == img_hash
+	embed := ve.cache.get_embeds_by_sha256(sha) or {
+		assert false, 'embedding/sha entry must survive data URL request'
+		return
+	}
+	assert embed.img_hash == img_hash
+	assert embed.embeds_f16.len == 300000
+}

@@ -568,7 +568,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
     // 4. Edge-detector (Gaussian -> Sobel -> NMS -> 16-pass hysteresis).
     dout.poison_and_verify(0x50u);
     dscr.poison_and_verify(0x51u);
-    ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f, 140.0f, stream));
+    ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     hout = dout.download();
 
@@ -587,7 +587,7 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
                           edge_pixels < static_cast<size_t>(h * w / 2) &&
                           dout.verify_canaries("canny_out") && dscr.verify_canaries("canny_scr");
     const RooflineMetrics rm_cn = measure_roofline_stream(stream, warmup, iters, static_cast<double>(rgb_sz) * 2.0, [&]() {
-        ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f, 140.0f, stream));
+        ES_CHECK(es_diff_preproc_canny_u8(din.cptr(), dout.ptr(), dscr.ptr(), h, w, 60.0f / 255.0f, 140.0f / 255.0f, stream));
     });
     Err e_cn;
     e_cn.max_abs = canny_ok ? 0.0 : 1.0;

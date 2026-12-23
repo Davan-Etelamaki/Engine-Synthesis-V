@@ -12,6 +12,10 @@ pub fn run_weight_author(out_path string) ! {
 }
 
 pub fn run_weight_translate_exl3(in_path string, out_path string) ! {
+	if out_path.to_lower().ends_with('.q4bin') {
+		translate_exl3_to_q4bin(in_path, out_path)!
+		return
+	}
 	translate_exl3_to_safetensors(in_path, out_path)!
 }
 

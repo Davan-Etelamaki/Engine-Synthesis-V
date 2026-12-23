@@ -188,7 +188,7 @@ static uint8_t* gr_ensure_lt_ws_locked(cudaStream_t stream, size_t& out_bytes) {
 struct GrLtState {
     std::mutex mu;
     cublasLtHandle_t handles[16] = {};
-    es_internal::EsRetiredBuf* retired_weights = nullptr;
+    es_internal::EsRetiredBuf* retired_weights[es_internal::kEsMaxDevices] = {};
     std::unordered_map<GrLtShapeKey, cublasLtMatmulAlgo_t, GrLtShapeHash> algos;
     std::unordered_map<GrLtPlanKey, GrLtPlan, GrLtPlanHash> plans;
     std::unordered_map<GrFp8WeightKey, GrFp8WeightEntry, GrFp8WeightHash> weight_cache;
@@ -241,7 +241,11 @@ static bool gr_get_or_quant_fp8_weight(
     if (gr_stream_is_capturing(stream)) return false;
     void* w_ptr = nullptr; void* sc_ptr = nullptr;
     if (cudaMalloc(&w_ptr, gr_align256(elems)) != cudaSuccess) { cudaGetLastError(); return false; }
-    if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) { cudaGetLastError(); cudaFree(w_ptr); return false; }
+    if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(w_ptr);
+        return false;
+    }
 
     uint8_t* w_fp8 = reinterpret_cast<uint8_t*>(w_ptr);
     float* sc_buf = reinterpret_cast<float*>(sc_ptr);
@@ -266,12 +270,14 @@ static bool gr_get_or_quant_fp8_weight(
     }
 
     if (it != lts.weight_cache.end()) {
-        // Retire replaced cached buffers instead of freeing them after syncing only one stream.
-        if (it->second.w_fp8) {
-            lts.retired_weights = new es_internal::EsRetiredBuf{it->second.w_fp8, lts.retired_weights};
-        }
-        if (it->second.d_scale_buf) {
-            lts.retired_weights = new es_internal::EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights};
+        // Retire replaced cached buffers for deferred reclaim on teardown.
+        if (dev >= 0 && dev < es_internal::kEsMaxDevices) {
+            if (it->second.w_fp8) {
+                lts.retired_weights[dev] = new es_internal::EsRetiredBuf{it->second.w_fp8, lts.retired_weights[dev]};
+            }
+            if (it->second.d_scale_buf) {
+                lts.retired_weights[dev] = new es_internal::EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights[dev]};
+            }
         }
         it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems};
     } else {
@@ -1200,8 +1206,7 @@ es_status_t es_gr_apply_and_norm_inject_prefill_f32(
     cudaStream_t cu_stream = (cudaStream_t)stream;
     GrWorkspace* ws_ptr = gr_workspace(cu_stream);
     if (!ws_ptr) {
-        return es_gr_apply_f32(
-            streams_f32, sublayer_out_f16, prev_post_f32, rows, hidden_dim, hc_mult, stream);
+        return ES_ERR_CUDA;
     }
     GrWorkspace& ws = *ws_ptr;
     GrPrefillPrenormState& pst = ws.prenorm;
@@ -1220,8 +1225,7 @@ es_status_t es_gr_apply_and_norm_inject_prefill_f32(
     pst.post_valid = false;
     half* norm_s_f16 = gr_ensure_prenorm_buf_locked(pst, need_bytes, cu_stream);
     if (!norm_s_f16) {
-        return es_gr_apply_f32(
-            streams_f32, sublayer_out_f16, prev_post_f32, rows, hidden_dim, hc_mult, stream);
+        return ES_ERR_CUDA;
     }
 
     dim3 grid((unsigned)((rows + 15) / 16), 1u, 1u);
@@ -1272,3 +1276,22 @@ es_status_t es_gr_mix_prenorm_f32(
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+void release_gr_mix_prefill_stream(cudaStream_t s) {
+    // retired_weights is a DEVICE-GLOBAL cache shared by every stream and captured
+    // graph. Releasing one stream (whose sync only ordered that stream) must never
+    // free buffers another stream may still be reading: reclaim device-wide only
+    // after a full-device sync proves the device idle.
+    (void)s;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kEsMaxDevices) {
+        (void)cudaGetLastError();
+        return;
+    }
+    GrLtState& lts = gr_lt_state();
+    (void)es_drain_retired_bufs_device_wide(lts.retired_weights, lts.mu, dev);
+}
+
+}  // namespace es_internal

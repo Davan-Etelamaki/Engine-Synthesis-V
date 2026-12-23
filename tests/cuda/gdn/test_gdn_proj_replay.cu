@@ -471,6 +471,8 @@ int main(int argc, char** argv) {
         const int32_t gf = vh / kh, num_layers = 1, slots = 4, layer_idx = 0;
         const int32_t conv_dim = 2 * kh * dk + vh * dv;
         const size_t conv_plane = (size_t)conv_dim * 4;
+        // Contract layout of conv_hist_init: per-lane [conv_dim, 3] tapped halfs.
+        const size_t hist_plane = (size_t)conv_dim * 3;
         const size_t ssm_plane = (size_t)vh * dk * dv;
         const size_t total_rows = (size_t)bsz * seqlen;
 
@@ -510,11 +512,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_kq, total_rows * conv_dim * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_ka, total_rows * vh * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_kb, total_rows * vh * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_ch, (size_t)bsz * conv_plane * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ch, (size_t)bsz * hist_plane * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_kq2, total_rows * conv_dim * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_ka2, total_rows * vh * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_kb2, total_rows * vh * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_ch2, (size_t)bsz * conv_plane * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ch2, (size_t)bsz * hist_plane * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_out, total_rows * vh * dv * sizeof(half)));
         CUDA_CHECK(cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t)));
         CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(half), cudaMemcpyHostToDevice));
@@ -528,6 +530,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_bssm, h_bssm.data(), h_bssm.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemset(d_out, 0x7E, total_rows * vh * dv * sizeof(half)));
+        // Poison capture scratch so every contract element must be written.
+        CUDA_CHECK(cudaMemset(d_ch, 0x7E, (size_t)bsz * hist_plane * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_ch2, 0x7E, (size_t)bsz * hist_plane * sizeof(half)));
 
         int rc_cap = es_gdn_proj_keep_capture_batch_v2(
             d_qkv, d_a, d_b, d_bconv, d_kq, d_ka, d_kb, d_ch,
@@ -548,7 +553,7 @@ int main(int argc, char** argv) {
         std::vector<half> got_kq(total_rows * conv_dim), got_kq2(total_rows * conv_dim);
         std::vector<half> got_ka(total_rows * vh), got_ka2(total_rows * vh);
         std::vector<half> got_kb(total_rows * vh), got_kb2(total_rows * vh);
-        std::vector<half> got_ch((size_t)bsz * conv_plane), got_ch2((size_t)bsz * conv_plane);
+        std::vector<half> got_ch((size_t)bsz * hist_plane), got_ch2((size_t)bsz * hist_plane);
         std::vector<half> after_bconv(h_bconv.size()), got_out(total_rows * vh * dv);
         std::vector<float> after_bssm(h_bssm.size());
         CUDA_CHECK(cudaMemcpy(got_kq.data(), d_kq, got_kq.size() * sizeof(half), cudaMemcpyDeviceToHost));
@@ -563,10 +568,24 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(after_bssm.data(), d_bssm, after_bssm.size() * sizeof(float), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
 
+        // Independent oracle for the 3-tap conv history: source conv state slice [1..3]
+        // of each lane's slot, laid out as [b, channel, 3] (contract stride conv_dim*3).
+        std::vector<half> exp_ch((size_t)bsz * hist_plane);
+        for (int32_t b = 0; b < bsz; ++b) {
+            const half* src = h_bconv.data() + (size_t)h_slots[b] * conv_plane;
+            half* dst = exp_ch.data() + (size_t)b * hist_plane;
+            for (int32_t c = 0; c < conv_dim; ++c) {
+                dst[(size_t)c * 3 + 0] = src[(size_t)c * 4 + 1];
+                dst[(size_t)c * 3 + 1] = src[(size_t)c * 4 + 2];
+                dst[(size_t)c * 3 + 2] = src[(size_t)c * 4 + 3];
+            }
+        }
         bool exact_cap = (std::memcmp(got_kq.data(), h_qkv.data(), got_kq.size() * sizeof(half)) == 0) &&
                          (std::memcmp(got_kq.data(), got_kq2.data(), got_kq.size() * sizeof(half)) == 0) &&
                          (std::memcmp(got_ka.data(), got_ka2.data(), got_ka.size() * sizeof(half)) == 0) &&
                          (std::memcmp(got_kb.data(), got_kb2.data(), got_kb.size() * sizeof(half)) == 0) &&
+                         (std::memcmp(got_ch.data(), exp_ch.data(), got_ch.size() * sizeof(half)) == 0) &&
+                         (std::memcmp(got_ch2.data(), exp_ch.data(), got_ch2.size() * sizeof(half)) == 0) &&
                          (std::memcmp(got_ch.data(), got_ch2.data(), got_ch.size() * sizeof(half)) == 0);
         bool base_ok = (std::memcmp(after_bconv.data(), h_bconv.data(), after_bconv.size() * sizeof(half)) == 0) &&
                        (std::memcmp(after_bssm.data(), h_bssm.data(), after_bssm.size() * sizeof(float)) == 0);

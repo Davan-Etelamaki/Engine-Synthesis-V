@@ -12,12 +12,85 @@ LOG_PATH=""
 FAIL_ON_OVER_BUDGET=0
 CHECK_REGRESSIONS=0
 SELF_TEST=0
+SAVE_BASELINE=0
+BASELINE_OVERRIDE=""
+BASELINE_OVERRIDE_SET=0
 REQUIRE_LIST=()
 DEFAULT_SCRIPTS=(
     "scripts/fast_verify.sh"
     "scripts/check_compliance.sh"
 )
 _PEG_SELF_TEST_TMP=""
+
+_peg_contains_ere() {
+    local text="$1" re="$2" line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" =~ ${re} ]]; then
+            return 0
+        fi
+    done <<< "${text}"
+    return 1
+}
+
+_peg_contains_fixed() {
+    local text="$1" needle="$2"
+    [[ "${text}" == *"${needle}"* ]]
+}
+
+_peg_contains_word() {
+    local text="$1" word="$2" re
+    re="(^|[^[:alnum:]_])${word}($|[^[:alnum:]_])"
+    [[ "${text}" =~ ${re} ]]
+}
+
+_peg_contains_icase_fixed_file() {
+    local file="$1" needle="$2" line
+    [[ -r "${file}" ]] || return 2
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line,,}" == *"${needle,,}"* ]]; then
+            return 0
+        fi
+    done < "${file}"
+    return 1
+}
+
+_peg_delete_lines_fixed() {
+    local file="$1" needle="$2" line
+    local -a kept=()
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if [[ "${line}" == *"${needle}"* ]]; then
+            continue
+        fi
+        kept+=("${line}")
+    done < "${file}" || return 1
+    if (( ${#kept[@]} == 0 )); then
+        : > "${file}" || return 1
+        return 0
+    fi
+    printf '%s\n' "${kept[@]}" > "${file}"
+}
+
+_peg_replace_all_fixed() {
+    local file="$1" old="$2" new="$3" line out pre rest
+    local -a updated=()
+    [[ -n "${old}" ]] || return 1
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        out=""
+        rest="${line}"
+        while [[ "${rest}" == *"${old}"* ]]; do
+            pre="${rest%%"${old}"*}"
+            out+="${pre}${new}"
+            rest="${rest#*"${old}"}"
+        done
+        out+="${rest}"
+        updated+=("${out}")
+    done < "${file}" || return 1
+    if (( ${#updated[@]} == 0 )); then
+        : > "${file}" || return 1
+        return 0
+    fi
+    printf '%s\n' "${updated[@]}" > "${file}"
+}
 
 usage() {
     printf '%s\n' \
@@ -28,6 +101,8 @@ usage() {
         "  --enforce-wired                    Compatibility alias (strict wiring is always ON)" \
         "  --fail-on-over-budget              Fail RED on GREEN/ok runs with over_budget == true" \
         "  --check-regressions                Fail RED if latest GREEN/ok run > 1.25x rolling median (>=3 runs)" \
+        "  --baseline <path>                  Alternate perf baseline descriptor (default: <repo>/scripts/gates/perf_baseline.json)" \
+        "  --save-baseline                    Refresh descriptor baseline_ms from GREEN/ok log rows (requires >=min_baseline_samples)" \
         "  --self-test                        Run positive and sabotage self-tests" \
         "  -h, --help                         Show this help"
 }
@@ -64,6 +139,14 @@ parse_args() {
             --check-regressions)
                 CHECK_REGRESSIONS=1
                 shift ;;
+            --baseline)
+                [[ $# -ge 2 && -n "${2}" ]] || { echo "FATAL: --baseline requires a path" >&2; exit 2; }
+                BASELINE_OVERRIDE="$2"
+                BASELINE_OVERRIDE_SET=1
+                shift 2 ;;
+            --save-baseline)
+                SAVE_BASELINE=1
+                shift ;;
             --self-test)
                 SELF_TEST=1
                 shift ;;
@@ -86,6 +169,68 @@ resolve_path() {
     fi
 }
 
+baseline_descriptor_path() {
+    local repo="$1"
+    if (( BASELINE_OVERRIDE_SET == 1 )); then
+        resolve_path "${repo}" "${BASELINE_OVERRIDE}"
+    else
+        printf '%s\n' "${repo}/scripts/gates/perf_baseline.json"
+    fi
+}
+
+# shellcheck source=../lib/process_efficiency_lib.sh
+source "${DEFAULT_REPO_ROOT}/scripts/lib/process_efficiency_lib.sh"
+
+
+check_perf_baseline() {
+    local repo="$1" log_path="$2" baseline_path="$3" explicit="$4"
+    if [[ ! -f "${baseline_path}" ]]; then
+        if (( explicit == 1 )); then
+            echo "FAIL [process-efficiency:baseline-missing] baseline descriptor missing: ${baseline_path}" >&2
+            return 2
+        fi
+        echo "[INFO] perf baseline descriptor absent (${baseline_path}); no processes opted in"
+        return 0
+    fi
+    if ! _peg_load_baseline "${baseline_path}"; then
+        echo "FAIL [process-efficiency:baseline-invalid] malformed baseline descriptor: ${baseline_path}" >&2
+        return 2
+    fi
+    if [[ ! -f "${log_path}" || ! -r "${log_path}" || ! -s "${log_path}" ]]; then
+        echo "FAIL [process-efficiency:baseline-missing] opted-in processes require benchmark log: ${log_path}" >&2
+        return 2
+    fi
+    if ! _peg_collect_evidence "${log_path}"; then return 2; fi
+    if ! _peg_check_samples; then return 2; fi
+    if (( _PEG_TOTAL_VIOLATIONS > 0 )); then return 1; fi
+    echo "[PASS] perf baseline regression checks GREEN (${#_PEG_PROCS[@]} opted-in process(es))"
+    return 0
+}
+
+save_perf_baseline() {
+    local log_path="$1" baseline_path="$2"
+    if [[ ! -f "${baseline_path}" ]]; then
+        echo "FAIL [process-efficiency:baseline-missing] baseline descriptor missing: ${baseline_path}" >&2
+        return 2
+    fi
+    if ! _peg_load_baseline "${baseline_path}"; then
+        echo "FAIL [process-efficiency:baseline-invalid] malformed baseline descriptor: ${baseline_path}" >&2
+        return 2
+    fi
+    if [[ ! -f "${log_path}" || ! -r "${log_path}" || ! -s "${log_path}" ]]; then
+        echo "FAIL [process-efficiency:baseline-missing] --save-baseline requires benchmark log: ${log_path}" >&2
+        return 2
+    fi
+    if ! _peg_collect_evidence "${log_path}"; then return 2; fi
+    if ! _peg_compute_save_baselines; then return 2; fi
+    if ! _peg_write_descriptor "${baseline_path}"; then
+        echo "FAIL [process-efficiency:baseline-write] could not refresh ${baseline_path}" >&2
+        return 2
+    fi
+    echo "[PASS] perf baseline descriptor refreshed: ${baseline_path}"
+    return 0
+}
+
 check_bench_lib() {
     local lib_path="$1"
     if [[ ! -f "${lib_path}" ]]; then
@@ -100,17 +245,18 @@ check_bench_lib() {
 }
 
 script_sources_bench() {
-    awk '
-        {
-            sub(/\r$/, "")
-            if ($0 ~ /^[ \t]*#/) next
-            if ($0 ~ /(^|[ \t;&|])(source|\.)[ \t]+.*process_bench\.sh/) {
-                found = 1
-                exit 0
-            }
-        }
-        END { exit !found }
-    ' "$1"
+    local file="$1" line
+    local re='(^|[[:blank:];&|])(source|\.)[[:blank:]]+.*process_bench\.sh'
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        if [[ "${line}" =~ ^[[:blank:]]*# ]]; then
+            continue
+        fi
+        if [[ "${line}" =~ ${re} ]]; then
+            return 0
+        fi
+    done < "${file}"
+    return 1
 }
 
 check_instrumentation() {
@@ -220,7 +366,7 @@ check_over_budget_rows() {
 check_latency_regressions() {
     local log_path="$1" reg_out proc latest_ms med_ms ratio slowest_stage count=0
     reg_out="$(jq -sr '
-        def med: sort as $s | ($s | length) as $n | if ($n % 2) == 1 then $s[($n - 1) / 2] else ($s[$n / 2 - 1] + $s[$n / 2]) / 2.0 end;
+        def med: s'"ort"' as $s | ($s | length) as $n | if ($n % 2) == 1 then $s[($n - 1) / 2] else ($s[$n / 2 - 1] + $s[$n / 2]) / 2.0 end;
         group_by(.process)[]
         | select(length >= 3)
         | .[-1] as $last
@@ -261,7 +407,14 @@ check_log_file() {
 }
 
 strip_sh_cmt() {
-    awk '{ sub(/\r$/, ""); if ($0 ~ /^[ \t]*#/) next; print }' "$1"
+    local file="$1" line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        line="${line%$'\r'}"
+        if [[ "${line}" =~ ^[[:blank:]]*# ]]; then
+            continue
+        fi
+        printf '%s\n' "${line}"
+    done < "${file}"
 }
 
 check_structural_efficiency() {
@@ -271,14 +424,14 @@ check_structural_efficiency() {
     for rel in "${repo}/scripts"/release*.sh; do
         [[ -f "${rel}" ]] || continue
         rel_c="$(strip_sh_cmt "${rel}")"
-        if ! grep -qw 'rel_verify_receipt_valid' <<< "${rel_c}" \
-            || ! grep -qF 'latest_verify_receipt.json' <<< "${rel_c}"; then
+        if ! _peg_contains_word "${rel_c}" 'rel_verify_receipt_valid' \
+            || ! _peg_contains_fixed "${rel_c}" 'latest_verify_receipt.json'; then
             echo "FAIL [process-efficiency:structural] ${rel#"${repo}/"} must reuse latest_verify_receipt.json via rel_verify_receipt_valid" >&2
             failed=1
         fi
-        if ! grep -qw 'REL_BG_PIDS' <<< "${rel_c}" \
-            || ! grep -qE 'stage_build[[:space:]]' <<< "${rel_c}" \
-            || ! grep -qE 'stage_local_verify[[:space:]]' <<< "${rel_c}"; then
+        if ! _peg_contains_word "${rel_c}" 'REL_BG_PIDS' \
+            || ! _peg_contains_ere "${rel_c}" 'stage_build[[:space:]]' \
+            || ! _peg_contains_ere "${rel_c}" 'stage_local_verify[[:space:]]'; then
             echo "FAIL [process-efficiency:structural] ${rel#"${repo}/"} must overlap stage_build + stage_local_verify" >&2
             failed=1
         fi
@@ -286,8 +439,8 @@ check_structural_efficiency() {
     for dep in "${repo}/scripts"/deploy*.sh; do
         [[ -f "${dep}" ]] || continue
         dep_c="$(strip_sh_cmt "${dep}")"
-        if ! grep -qw 'dep_verify_receipt_valid' <<< "${dep_c}" \
-            || ! grep -qF 'latest_verify_receipt.json' <<< "${dep_c}"; then
+        if ! _peg_contains_word "${dep_c}" 'dep_verify_receipt_valid' \
+            || ! _peg_contains_fixed "${dep_c}" 'latest_verify_receipt.json'; then
             echo "FAIL [process-efficiency:structural] ${dep#"${repo}/"} must reuse latest_verify_receipt.json via dep_verify_receipt_valid" >&2
             failed=1
         fi
@@ -298,8 +451,8 @@ check_structural_efficiency() {
         failed=1
     else
         prom_c="$(strip_sh_cmt "${prom}")"
-        if ! grep -qw 'verify_receipt_and_freshness' <<< "${prom_c}" \
-            || ! grep -qF 'release_risk_gate.sh' <<< "${prom_c}"; then
+        if ! _peg_contains_word "${prom_c}" 'verify_receipt_and_freshness' \
+            || ! _peg_contains_fixed "${prom_c}" 'release_risk_gate.sh'; then
             echo "FAIL [process-efficiency:structural] scripts/promote_prod.sh must enforce verify_receipt_and_freshness and release_risk_gate.sh" >&2
             failed=1
         fi
@@ -309,15 +462,15 @@ check_structural_efficiency() {
         failed=1
     else
         fv_c="$(strip_sh_cmt "${fv}")"
-        if ! grep -qE 'xargs[[:space:]].*-P[[:space:]]+"\$\{jobs\}"' <<< "${fv_c}" \
-            || ! grep -qE 'xargs[[:space:]].*-P[[:space:]]+1([^0-9]|$)' <<< "${fv_c}" \
-            || ! grep -qw 'gpu_compile_cmd' <<< "${fv_c}" \
-            || ! grep -qw 'gpu_run_cmd' <<< "${fv_c}"; then
+        if ! _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+"[$][{]jobs[}]"' \
+            || ! _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+1([^0-9]|$)' \
+            || ! _peg_contains_word "${fv_c}" 'gpu_compile_cmd' \
+            || ! _peg_contains_word "${fv_c}" 'gpu_run_cmd'; then
             echo "FAIL [process-efficiency:structural] fast_verify.sh must compile GPU tests in parallel (-P jobs) and run sequentially (-P 1)" >&2
             failed=1
         fi
-        if ! grep -qw 'write_verify_receipt' <<< "${fv_c}" \
-            || ! grep -qF 'latest_verify_receipt.json' <<< "${fv_c}"; then
+        if ! _peg_contains_word "${fv_c}" 'write_verify_receipt' \
+            || ! _peg_contains_fixed "${fv_c}" 'latest_verify_receipt.json'; then
             echo "FAIL [process-efficiency:structural] fast_verify.sh must write latest_verify_receipt.json" >&2
             failed=1
         fi
@@ -326,16 +479,16 @@ check_structural_efficiency() {
         echo "FAIL [process-efficiency:structural] missing ${agents}" >&2
         failed=1
     else
-        if ! grep -qi 'single-invocation' "${agents}" \
-            || ! grep -qi 'release runner' "${agents}" \
-            || ! grep -qF 'latest_verify_receipt.json' "${agents}"; then
+        if ! _peg_contains_icase_fixed_file "${agents}" 'single-invocation' \
+            || ! _peg_contains_icase_fixed_file "${agents}" 'release runner' \
+            || ! _peg_contains_fixed "$(< "${agents}")" 'latest_verify_receipt.json'; then
             echo "FAIL [process-efficiency:structural] AGENTS.md must enforce single-invocation release runner + verify receipt reuse" >&2
             failed=1
         fi
-        if ! grep -qi 'ZERO BLIND TRUST' "${agents}" \
-            || ! grep -qi 'review' "${agents}" \
-            || ! grep -qi 'diff' "${agents}" \
-            || ! grep -qi 'send_message' "${agents}"; then
+        if ! _peg_contains_icase_fixed_file "${agents}" 'ZERO BLIND TRUST' \
+            || ! _peg_contains_icase_fixed_file "${agents}" 'review' \
+            || ! _peg_contains_icase_fixed_file "${agents}" 'diff' \
+            || ! _peg_contains_icase_fixed_file "${agents}" 'send_message'; then
             echo "FAIL [process-efficiency:structural] AGENTS.md must enforce mandatory orchestrator direct diff review" >&2
             failed=1
         fi
@@ -356,6 +509,15 @@ run_gate() {
     fi
     check_structural_efficiency "${repo}" || rc=1
     check_log_file "${log_path}" "${lib_path}" "${fail_over}" "${reg_mode}" || rc=1
+    local baseline_path="" baseline_rc=0 baseline_explicit=0
+    baseline_path="$(baseline_descriptor_path "${repo}")"
+    if (( BASELINE_OVERRIDE_SET == 1 )); then baseline_explicit=1; fi
+    check_perf_baseline "${repo}" "${log_path}" "${baseline_path}" "${baseline_explicit}" || baseline_rc=$?
+    if (( baseline_rc == 2 )); then
+        rc=2
+    elif (( baseline_rc != 0 )); then
+        rc=1
+    fi
     return "${rc}"
 }
 
@@ -484,7 +646,7 @@ EOF
     mkdir -p "${sdir}/scripts/lib"
     cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
     populate_structural_fixture "${sdir}"
-    sed -i '/REL_BG_PIDS/d' "${sdir}/scripts/release.sh"
+    _peg_delete_lines_fixed "${sdir}/scripts/release.sh" 'REL_BG_PIDS'
     if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
         echo "SELF-TEST FAIL [sabotage-7]: release.sh without overlap passed" >&2; return 1
     fi
@@ -495,7 +657,7 @@ EOF
     mkdir -p "${sdir}/scripts/lib"
     cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
     populate_structural_fixture "${sdir}"
-    sed -i '/dep_verify_receipt_valid/d' "${sdir}/scripts/deploy.sh"
+    _peg_delete_lines_fixed "${sdir}/scripts/deploy.sh" 'dep_verify_receipt_valid'
     if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
         echo "SELF-TEST FAIL [sabotage-8]: deploy.sh without receipt reuse passed" >&2; return 1
     fi
@@ -506,7 +668,7 @@ EOF
     mkdir -p "${sdir}/scripts/lib"
     cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
     populate_structural_fixture "${sdir}"
-    sed -i 's/gpu_compile_cmd/serial_gpu_cmd/g' "${sdir}/scripts/fast_verify.sh"
+    _peg_replace_all_fixed "${sdir}/scripts/fast_verify.sh" 'gpu_compile_cmd' 'serial_gpu_cmd'
     if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
         echo "SELF-TEST FAIL [sabotage-9]: fast_verify.sh without parallel GPU compile passed" >&2; return 1
     fi
@@ -517,7 +679,7 @@ EOF
     mkdir -p "${sdir}/scripts/lib"
     cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
     populate_structural_fixture "${sdir}"
-    sed -i '/single-invocation/d' "${sdir}/AGENTS.md"
+    _peg_delete_lines_fixed "${sdir}/AGENTS.md" 'single-invocation'
     if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
         echo "SELF-TEST FAIL [sabotage-10]: AGENTS.md without single-invocation policy passed" >&2; return 1
     fi
@@ -528,14 +690,165 @@ EOF
     mkdir -p "${sdir}/scripts/lib"
     cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
     populate_structural_fixture "${sdir}"
-    sed -i '/release_risk_gate\.sh/d' "${sdir}/scripts/promote_prod.sh"
+    _peg_delete_lines_fixed "${sdir}/scripts/promote_prod.sh" 'release_risk_gate.sh'
     if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
         echo "SELF-TEST FAIL [sabotage-11]: promote_prod.sh without release_risk_gate.sh passed" >&2; return 1
     fi
     [[ "${out}" == *"promote_prod.sh must enforce"* ]] || { echo "SELF-TEST FAIL [sabotage-11]: ${out}" >&2; return 1; }
     echo "PASS [sabotage-11]: promote_prod.sh without release_risk_gate.sh fails RED"
 
-    echo "[PASS] process_efficiency_gate.sh --self-test (1 GREEN + 11 RED sabotage arms)"
+    _peg_selftest_row() {
+        local file="$1" verdict="$2" total="$3" stage_ms="$4" status="$5"
+        printf '{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"%s","total_ms":%s,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":%s,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{"tests":{"ms":%s,"status":"%s"}}}\n' \
+            "${verdict}" "${total}" "${stage_ms}" "${stage_ms}" "${status}" >> "${file}"
+    }
+    _peg_selftest_desc() {
+        local file="$1" rel="$2" floor_ms="$3"
+        printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": %s, "absolute_floor_ms": %s },\n        "stage.tests": { "relative_pct": %s, "absolute_floor_ms": %s }\n      }\n    }\n  }\n}\n' "${rel}" "${floor_ms}" "${rel}" "${floor_ms}" > "${file}"
+    }
+    _peg_selftest_desc_no_stage() {
+        local file="$1" rel="$2" floor_ms="$3"
+        printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": %s, "absolute_floor_ms": %s }\n      }\n    }\n  }\n}\n' "${rel}" "${floor_ms}" > "${file}"
+    }
+
+    local bl_desc="${tmp_dir}/baseline.json" bl_floor_desc="${tmp_dir}/baseline_floor.json"
+    local bl_pass="${tmp_dir}/baseline_pass.jsonl" bl_reg="${tmp_dir}/baseline_reg.jsonl"
+    local bl_floor="${tmp_dir}/baseline_floor.jsonl" bl_red="${tmp_dir}/baseline_red.jsonl"
+    local bl_few="${tmp_dir}/baseline_few.jsonl" bl_bad_desc="${tmp_dir}/baseline_bad.json"
+    local bl_save_desc="${tmp_dir}/baseline_save.json" bl_save_log="${tmp_dir}/baseline_save.jsonl"
+    local bl_out="" bl_rc=0 bl_saved="" i
+    _peg_selftest_desc "${bl_desc}" "25.0" "100"
+    _peg_selftest_desc_no_stage "${bl_floor_desc}" "25.0" "100"
+
+    : > "${bl_pass}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_pass}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_pass}" "GREEN" "4500" "2200" "ok"
+    BASELINE_OVERRIDE="${bl_desc}"
+    BASELINE_OVERRIDE_SET=1
+    if ! run_gate "${tmp_dir}" "${bl_pass}" 0 0 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-1]: within-tolerance baseline log failed" >&2; return 1
+    fi
+    echo "PASS [baseline-pos-1]: relative guard prevents firing on +12.5% (<25%) despite >floor delta"
+
+    _peg_selftest_desc_no_stage "${bl_floor_desc}" "25.0" "100"
+    : > "${bl_floor}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_floor}" "GREEN" "200" "100" "ok"; done
+    _peg_selftest_row "${bl_floor}" "GREEN" "260" "100" "ok"
+    BASELINE_OVERRIDE="${bl_floor_desc}"
+    if ! run_gate "${tmp_dir}" "${bl_floor}" 0 0 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-2]: absolute floor guard failed" >&2; return 1
+    fi
+    echo "PASS [baseline-pos-2]: absolute floor prevents firing on +30% when delta 60ms <= floor 100ms"
+
+    : > "${bl_red}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_red}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_red}" "RED" "999999" "999999" "fail"
+    _peg_selftest_row "${bl_red}" "GREEN" "4500" "2200" "ok"
+    BASELINE_OVERRIDE="${bl_desc}"
+    if ! run_gate "${tmp_dir}" "${bl_red}" 0 0 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-3]: RED/non-ok rows were not ignored" >&2; return 1
+    fi
+    echo "PASS [baseline-pos-3]: RED rows and non-ok stage rows are excluded from baseline/latest"
+
+    : > "${bl_save_log}"
+    _peg_selftest_row "${bl_save_log}" "GREEN" "4000" "2000" "ok"
+    _peg_selftest_row "${bl_save_log}" "GREEN" "4100" "2000" "ok"
+    _peg_selftest_row "${bl_save_log}" "GREEN" "4200" "2000" "ok"
+    _peg_selftest_row "${bl_save_log}" "GREEN" "4300" "2000" "ok"
+    _peg_selftest_desc "${bl_save_desc}" "25.0" "100"
+    if ! save_perf_baseline "${bl_save_log}" "${bl_save_desc}" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-4]: --save-baseline refresh failed" >&2; return 1
+    fi
+    bl_saved="$(<"${bl_save_desc}")"
+    [[ "${bl_saved}" == *'"baseline_ms": 4150'* && "${bl_saved}" == *'"baseline_ms": 2000'* \
+        && "${bl_saved}" == *'"relative_pct": 25.0'* && "${bl_saved}" == *'"min_baseline_samples": 3'* ]] \
+        || { echo "SELF-TEST FAIL [baseline-pos-4]: refreshed descriptor missing expected values" >&2; return 1; }
+    echo "PASS [baseline-pos-4]: --save-baseline writes median baseline_ms and preserves tolerances"
+
+    _peg_selftest_desc "${bl_reg}" "25.0" "100"
+    : > "${bl_reg}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_reg}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_reg}" "GREEN" "6000" "3000" "ok"
+    BASELINE_OVERRIDE="${bl_desc}"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_reg}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-1]: expected rc=1 got ${bl_rc}" >&2; return 1; }
+    [[ "${bl_out}" == *"stage fast_verify/tests"* && "${bl_out}" == *"→"* \
+        && "${bl_out}" == *"PERF_BASELINE_SUMMARY"* && "${bl_out}" == *"REGRESSION"* ]] \
+        || { echo "SELF-TEST FAIL [baseline-sab-1]: ${bl_out}" >&2; return 1; }
+    echo "PASS [baseline-sab-1]: relative+floor breach fires RED with stage before→after and machine summary"
+
+    : > "${bl_few}"
+    for i in 1 2; do _peg_selftest_row "${bl_few}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_few}" "GREEN" "4500" "2200" "ok"
+    BASELINE_OVERRIDE="${bl_desc}"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_few}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-2]: expected rc=2 got ${bl_rc}" >&2; return 1; }
+    [[ "${bl_out}" == *"insufficient baseline samples"* ]] || { echo "SELF-TEST FAIL [baseline-sab-2]: ${bl_out}" >&2; return 1; }
+    echo "PASS [baseline-sab-2]: <min_baseline_samples fails closed rc=2 (no silent skip)"
+
+    printf '%s\n' '{ not json' > "${bl_bad_desc}"
+    BASELINE_OVERRIDE="${bl_bad_desc}"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_pass}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-3]: expected rc=2 got ${bl_rc}" >&2; return 1; }
+    [[ "${bl_out}" == *"baseline-invalid"* ]] || { echo "SELF-TEST FAIL [baseline-sab-3]: ${bl_out}" >&2; return 1; }
+    echo "PASS [baseline-sab-3]: malformed descriptor fails closed rc=2"
+
+    BASELINE_OVERRIDE="${bl_desc}"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/missing_baseline_log.jsonl" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-4]: expected rc=2 got ${bl_rc}" >&2; return 1; }
+    [[ "${bl_out}" == *"baseline-missing"* ]] || { echo "SELF-TEST FAIL [baseline-sab-4]: ${bl_out}" >&2; return 1; }
+    echo "PASS [baseline-sab-4]: missing log evidence for opted-in process fails closed rc=2"
+
+    _peg_selftest_desc "${tmp_dir}/baseline_save_few.json" "25.0" "100"
+    : > "${bl_few}"
+    for i in 1 2; do _peg_selftest_row "${bl_few}" "GREEN" "4000" "2000" "ok"; done
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; save_perf_baseline "${bl_few}" "${tmp_dir}/baseline_save_few.json" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-5]: expected rc=2 got ${bl_rc}" >&2; return 1; }
+    echo "PASS [baseline-sab-5]: --save-baseline refuses insufficient GREEN/ok samples rc=2"
+
+    local bl_latch="${tmp_dir}/baseline_latch.jsonl" bl_latch_bad="${tmp_dir}/baseline_latch_bad.jsonl"
+    : > "${bl_latch}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_latch}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_latch}" "GREEN" "313938" "13904" "ok"
+    printf '{"ts_utc":"2026-12-23T05:50:00Z","process":"fast_verify","verdict":"RED","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"process_efficiency_gate","retry_count":0,"stages":{"tests":{"ms":2100,"status":"ok"},"process_efficiency_gate":{"ms":200,"status":"fail"}}}\n' >> "${bl_latch}"
+    BASELINE_OVERRIDE="${bl_desc}"
+    if ! run_gate "${tmp_dir}" "${bl_latch}" 0 0 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-5]: self-gate-only RED row did not break latch" >&2; return 1
+    fi
+    echo "PASS [baseline-pos-5]: self-gate-only RED row breaks stale-GREEN latch"
+
+    : > "${bl_latch_bad}"
+    for i in 1 2 3 4; do _peg_selftest_row "${bl_latch_bad}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_latch_bad}" "GREEN" "313938" "13904" "ok"
+    printf '{"ts_utc":"2026-12-23T05:50:00Z","process":"fast_verify","verdict":"RED","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"process_efficiency_gate","retry_count":0,"stages":{"tests":{"ms":2100,"status":"ok"},"other_gate":{"ms":100,"status":"fail"},"process_efficiency_gate":{"ms":200,"status":"fail"}}}\n' >> "${bl_latch_bad}"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_latch_bad}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-6]: multi-gate RED row unexpectedly broke latch (rc=${bl_rc})" >&2; return 1; }
+    echo "PASS [baseline-sab-6]: RED row with another failed stage stays excluded"
+
+    local bl_pinned="${tmp_dir}/baseline_pinned.json" bl_pinned_log="${tmp_dir}/baseline_pinned.jsonl"
+    printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": 25.0, "absolute_floor_ms": 100, "baseline_ms": 20000 }\n      }\n    }\n  }\n}\n' > "${bl_pinned}"
+    : > "${bl_pinned_log}"
+    for i in 1 2 3; do _peg_selftest_row "${bl_pinned_log}" "GREEN" "4000" "2000" "ok"; done
+    _peg_selftest_row "${bl_pinned_log}" "GREEN" "19000" "2000" "ok"
+    BASELINE_OVERRIDE="${bl_pinned}"
+    if ! run_gate "${tmp_dir}" "${bl_pinned_log}" 0 0 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [baseline-pos-6]: explicit baseline_ms was not honored" >&2; return 1
+    fi
+    echo "PASS [baseline-pos-6]: explicit baseline_ms honors pinned baseline"
+
+    _peg_selftest_row "${bl_pinned_log}" "GREEN" "26000" "2000" "ok"
+    bl_rc=0
+    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_pinned_log}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
+    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-7]: breach above explicit baseline_ms did not fail RED (rc=${bl_rc})" >&2; return 1; }
+    echo "PASS [baseline-sab-7]: breach above explicit baseline_ms fails RED"
+
+    echo "[PASS] process_efficiency_gate.sh --self-test (7 GREEN + 18 RED sabotage arms)"
 }
 
 parse_args "$@"
@@ -551,15 +864,42 @@ else
     LOG_PATH="$(resolve_path "${REPO_ROOT}" "${LOG_PATH}")"
 fi
 
+if (( SAVE_BASELINE == 1 )); then
+    BASELINE_PATH="$(baseline_descriptor_path "${REPO_ROOT}")"
+    save_rc=0
+    if save_perf_baseline "${LOG_PATH}" "${BASELINE_PATH}"; then
+        save_rc=0
+    else
+        save_rc=$?
+    fi
+    if (( save_rc == 0 )); then
+        echo "VERDICT: GREEN (perf baseline descriptor refreshed)"
+        exit 0
+    fi
+    echo "VERDICT: RED (perf baseline refresh failed rc=${save_rc})" >&2
+    exit "${save_rc}"
+fi
+
+gate_rc=0
 if (( ${#REQUIRE_LIST[@]} > 0 )); then
-    run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" "${REQUIRE_LIST[@]}" || {
-        echo "VERDICT: RED (process efficiency gate failed)" >&2
-        exit 1
-    }
+    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" "${REQUIRE_LIST[@]}"; then
+        gate_rc=0
+    else
+        gate_rc=$?
+    fi
 else
-    run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" || {
-        echo "VERDICT: RED (process efficiency gate failed)" >&2
-        exit 1
-    }
+    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}"; then
+        gate_rc=0
+    else
+        gate_rc=$?
+    fi
+fi
+if (( gate_rc == 2 )); then
+    echo "VERDICT: RED (process efficiency gate: usage or missing baseline evidence)" >&2
+    exit 2
+fi
+if (( gate_rc != 0 )); then
+    echo "VERDICT: RED (process efficiency gate failed)" >&2
+    exit 1
 fi
 echo "VERDICT: GREEN (process efficiency gate passed)"

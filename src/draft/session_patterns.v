@@ -1,5 +1,8 @@
 module draft
 
+// Canonical TTL for cross-turn lookup-session patterns (5 minutes).
+pub const lookup_session_default_ttl_ms = i64(300_000)
+
 // D6-08: Cross-turn per-session pattern store (SessionPatternStore with TTL),
 // polynomial numeric progression drafter (degree 0..3), & Jacobi free-prediction
 // probe (JacobiProbe / DraftWidthController).
@@ -15,7 +18,7 @@ pub mut:
 
 pub struct SessionPatternStore {
 pub:
-	ttl_ms       i64 = 300_000 // 5 minutes default TTL
+	ttl_ms       i64 = lookup_session_default_ttl_ms
 	max_sessions int = 64
 	tree_depth   int = 12
 	tree_nodes   int = 8192
@@ -27,7 +30,7 @@ pub mut:
 
 pub fn new_session_pattern_store(ttl_ms i64, max_sessions int, tree_depth int, tree_nodes int) SessionPatternStore {
 	return SessionPatternStore{
-		ttl_ms:       if ttl_ms > 0 { ttl_ms } else { i64(300_000) }
+		ttl_ms:       if ttl_ms > 0 { ttl_ms } else { lookup_session_default_ttl_ms }
 		max_sessions: if max_sessions > 0 { max_sessions } else { 64 }
 		tree_depth:   if tree_depth > 0 { tree_depth } else { 12 }
 		tree_nodes:   if tree_nodes > 0 { tree_nodes } else { 8192 }

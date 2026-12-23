@@ -3,6 +3,7 @@
 // fail-closed rejection of empty, mismatched, or non-finite inputs.
 module diffusion
 
+import cuda
 import math
 
 fn test_blend_reference_latents_f32() {
@@ -53,5 +54,34 @@ fn test_blend_reference_latents_f32() {
 	}
 	if _ := validate_reference_images_b64(['a', '  ']) {
 		assert false, 'expected blank reference_images_b64 error'
+	}
+}
+
+fn test_release_diffusion_stream_and_live_diagnostics() {
+	// Teardown predicate is fail-closed on both residual byte and handle counts.
+	assert diffusion_stream_teardown_is_clean(0, 0)
+	assert !diffusion_stream_teardown_is_clean(1, 0)
+	assert !diffusion_stream_teardown_is_clean(0, 1)
+	assert !diffusion_stream_teardown_is_clean(33554432, 1)
+	assert !diffusion_stream_teardown_is_clean(u64(1) << 32, 0)
+
+	// nil stream is a no-op; diagnostics must be callable and report zero when idle.
+	release_diffusion_stream(unsafe { nil })
+	assert cuda.es_diff_live_workspace_bytes(unsafe { nil }) == 0
+	assert cuda.es_diff_live_lt_handle_count(unsafe { nil }) == 0
+
+	if cuda.is_cuda_enabled() {
+		stream := cuda.stream_create_non_blocking()
+		assert stream != unsafe { nil }
+		// Fresh stream owns no diffusion workspaces/handles yet.
+		assert cuda.es_diff_live_workspace_bytes(stream) == 0
+		assert cuda.es_diff_live_lt_handle_count(stream) == 0
+		release_diffusion_stream(stream)
+		// Production teardown reporting clean means zero residual ownership.
+		ws := cuda.es_diff_live_workspace_bytes(stream)
+		handles := cuda.es_diff_live_lt_handle_count(stream)
+		assert diffusion_stream_teardown_is_clean(ws, handles)
+		assert ws == 0
+		assert handles == 0
 	}
 }

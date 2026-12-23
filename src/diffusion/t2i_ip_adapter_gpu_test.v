@@ -300,3 +300,108 @@ fn test_t2i_spatial_hint_visual_cross_attn_and_control_rank_gpu_parity() {
 	tipg_assert_parity(cr_batch[0], cr_ref, 0.02, 0.05, 'apply_control_rank_batch_0')
 	tipg_assert_parity(cr_batch[1], cr_ref, 0.02, 0.05, 'apply_control_rank_batch_1')
 }
+
+// Fail-closed non-finite propagation: a poisoned weight or input must surface as an
+// error (never a silently returned NaN output), and the valid path must keep d_nonfinite==0.
+fn test_t2i_ip_adapter_nan_poison_fail_closed_gpu() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	stream := cuda.stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		cuda.stream_destroy(stream)
+	}
+	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	defer {
+		cuda.free_device(d_nf)
+	}
+	d_nf_ptr := unsafe { &int(d_nf) }
+	nan := math.f32_from_bits(0x7fc00000)
+
+	ad := SpatialHintAdapter{
+		config:    SpatialHintConfig{
+			in_channels:       1
+			downscale_factor:  2
+			channels:          [2, 4]
+			nums_rb:           1
+			ksize:             3
+			sk:                false
+			light_mode:        false
+			activation:        .relu
+			downsample_stages: [false, true]
+		}
+		conv_in_w: tipg_fill(2 * 4 * 3 * 3, 2.0, 0.2)
+		conv_in_b: tipg_fill(2, 3.0, 0.1)
+		stages:    [
+			SpatialHintStage{
+				downsample_before: false
+				in_ch:             2
+				out_ch:            2
+				resnets:           [
+					SpatialHintResBlock{
+						in_ch:    2
+						out_ch:   2
+						mid_ch:   2
+						ksize:    3
+						block1_w: tipg_fill(2 * 2 * 3 * 3, 4.0, 0.15)
+						block1_b: tipg_fill(2, 5.0, 0.05)
+						block2_w: tipg_fill(2 * 2 * 3 * 3, 6.0, 0.15)
+						block2_b: tipg_fill(2, 7.0, 0.05)
+					},
+				]
+			},
+			SpatialHintStage{
+				downsample_before: true
+				in_ch:             2
+				out_ch:            4
+				resnets:           [
+					SpatialHintResBlock{
+						in_ch:       2
+						out_ch:      4
+						mid_ch:      4
+						ksize:       3
+						has_in_conv: true
+						in_conv_k:   3
+						in_conv_w:   tipg_fill(4 * 2 * 3 * 3, 8.0, 0.25)
+						in_conv_b:   tipg_fill(4, 9.0, 0.05)
+						block1_w:    tipg_fill(4 * 4 * 3 * 3, 10.0, 0.1)
+						block1_b:    tipg_fill(4, 11.0, 0.05)
+						block2_w:    tipg_fill(4 * 4 * 3 * 3, 12.0, 0.1)
+						block2_b:    tipg_fill(4, 13.0, 0.05)
+					},
+				]
+			},
+		]
+	}
+	x_clean := tipg_fill(1 * 1 * 8 * 8, 1.5, 0.8)
+
+	// Valid call: must succeed and report zero non-finite elements (D2H readback).
+	_ = spatial_hint_forward_gpu_bf16(&ad, x_clean, 1, 8, 8, d_nf_ptr, stream) or {
+		panic('clean spatial hint forward failed: ${err}')
+	}
+	assert cuda.stream_synchronize(stream) == 0
+	mut nf_count := int(-1)
+	assert cuda.memcpy_sync(voidptr(&nf_count), d_nf, u64(sizeof(int)), cuda.cuda_memcpy_device_to_host) == 0
+	assert nf_count == 0, 'clean spatial hint call reported ${nf_count} non-finite elements'
+
+	// Poisoned input: NaN in x must be detected and fail closed (no silent NaN output).
+	mut x_nan := x_clean.clone()
+	x_nan[13] = nan
+	mut input_caught := false
+	_ = spatial_hint_forward_gpu_bf16(&ad, x_nan, 1, 8, 8, d_nf_ptr, stream) or {
+		input_caught = true
+		[]SpatialHintFeatureMap{}
+	}
+	assert input_caught, 'NaN input must fail closed in spatial_hint_forward_gpu_bf16'
+
+	// Poisoned weight: NaN in conv weights must be detected and fail closed.
+	mut ad_nan := ad
+	unsafe {
+		ad_nan.conv_in_w[5] = nan
+	}
+	mut weight_caught := false
+	_ = spatial_hint_forward_gpu_bf16(&ad_nan, x_clean, 1, 8, 8, d_nf_ptr, stream) or {
+		weight_caught = true
+		[]SpatialHintFeatureMap{}
+	}
+	assert weight_caught, 'NaN weight must fail closed in spatial_hint_forward_gpu_bf16'
+}

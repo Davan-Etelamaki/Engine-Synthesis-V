@@ -23,6 +23,8 @@ $if cuda ? {
 
 	fn C.cudaMalloc(devPtr &voidptr, size u64) int
 	fn C.cudaFree(devPtr voidptr) int
+	fn C.es_cuda_malloc_tracked(devPtr &voidptr, bytes u64) int
+	fn C.es_cuda_free_tracked(devPtr voidptr) int
 	fn C.cudaHostAlloc(pHost &voidptr, size u64, flags u32) int
 	fn C.cudaFreeHost(ptr voidptr) int
 	fn C.cudaMemcpyAsync(dst voidptr, src voidptr, count u64, kind int, stream voidptr) int
@@ -31,6 +33,8 @@ $if cuda ? {
 	fn C.cudaStreamCreateWithPriority(pStream &voidptr, flags u32, priority int) int
 	fn C.cudaStreamDestroy(stream voidptr) int
 	fn C.es_cublas_release_stream(stream voidptr)
+	fn C.es_diff_live_workspace_bytes(stream voidptr) u64
+	fn C.es_diff_live_lt_handle_count(stream voidptr) u32
 	fn C.cudaStreamSynchronize(stream voidptr) int
 	fn C.cudaEventCreateWithFlags(pEvent &voidptr, flags u32) int
 	fn C.cudaEventDestroy(event voidptr) int
@@ -48,6 +52,7 @@ $if cuda ? {
 	fn C.cudaGraphLaunch(graphExec voidptr, stream voidptr) int
 	fn C.cudaGraphExecDestroy(graphExec voidptr) int
 	fn C.cudaGraphDestroy(graph voidptr) int
+	fn C.cudaDeviceGetDefaultMemPool(memPool &voidptr, device int) int
 	fn C.cudaGetDeviceCount(count &int) int
 	fn C.cudaGetDevice(device &int) int
 	fn C.cudaDeviceGetAttribute(value &int, attr int, device int) int
@@ -67,6 +72,7 @@ pub type Stream = voidptr
 pub type Event = voidptr
 pub type Graph = voidptr
 pub type GraphExec = voidptr
+pub type MemPool = voidptr
 
 pub const es_ok = 0
 pub const es_err_invalid_arg = 1
@@ -193,6 +199,7 @@ fn C.es_nvfp4_paged_attn_decode_mr_gated(q voidptr, k_nvfp4 voidptr, k_scales_e4
 fn C.es_flash_attn_prefill_flat_f16(q_f16 voidptr, k_flat_f16 voidptr, v_flat_f16 voidptr, out_f16 voidptr, q_len i32, kv_len i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, causal_offset i32, stream voidptr) int
 fn C.es_nvfp4_paged_attn_decode_gated_suh_had(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, gate_buf voidptr, o_suh voidptr, out_had voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, stream voidptr) int
 fn C.es_gdn_v2_prewarm_scratch(stream voidptr) int
+fn C.es_sealkv_prewarm_scratch(stream voidptr) int
 fn C.es_gdn_step_v2_f16state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream voidptr) int
 fn C.es_gdn_step_v2_f16state_ckpt_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, stream voidptr) int
 fn C.es_gdn_step_v2_int8state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_i8 voidptr, base_ssm_scales voidptr, base_ssm_err_i4 voidptr, stage_conv_state voidptr, stage_ssm_i8 voidptr, stage_ssm_scales voidptr, stage_ssm_err_i4 voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream voidptr) int
@@ -324,6 +331,61 @@ pub fn is_cuda_enabled() bool {
 	return false
 }
 
+pub fn current_device() !int {
+	$if cuda ? {
+		mut dev := -1
+		rc := C.cudaGetDevice(&dev)
+		if rc != 0 {
+			return error('cudaGetDevice failed: rc=${rc}')
+		}
+		if dev < 0 {
+			return error('cudaGetDevice returned invalid device=${dev}')
+		}
+		return dev
+	}
+	return error('CUDA device query unavailable in CPU stub build')
+}
+
+pub fn device_multi_processor_count(device_id int) !int {
+	if !is_cuda_enabled() {
+		return error('device_multi_processor_count requires a CUDA build')
+	}
+	if device_id < 0 {
+		return error('device_id must be non-negative, got ${device_id}')
+	}
+	$if cuda ? {
+		mut count := 0
+		rc := C.cudaDeviceGetAttribute(&count, 16, device_id) // cudaDevAttrMultiProcessorCount
+		if rc != 0 {
+			return error('cudaDeviceGetAttribute(MultiProcessorCount) failed: rc=${rc}')
+		}
+		if count <= 0 {
+			return error('invalid multiProcessorCount=${count} for device ${device_id}')
+		}
+		return count
+	} $else {
+		return error('device_multi_processor_count requires a CUDA build')
+	}
+}
+
+pub fn device_default_mem_pool(device_id int) !MemPool {
+	if device_id < 0 {
+		return error('device_default_mem_pool requires non-negative device_id, got ${device_id}')
+	}
+	$if cuda ? {
+		mut pool := voidptr(unsafe { nil })
+		rc := C.cudaDeviceGetDefaultMemPool(&pool, device_id)
+		if rc != 0 {
+			return error('cudaDeviceGetDefaultMemPool(device=${device_id}) failed: rc=${rc}')
+		}
+		if pool == unsafe { nil } {
+			return error('cudaDeviceGetDefaultMemPool(device=${device_id}) returned null mempool handle')
+		}
+		return pool
+	}
+	return error('CUDA memory pool unavailable in CPU stub build')
+}
+
 pub fn device_count() int {
 	$if cuda ? {
 		mut cnt := 0
@@ -353,7 +415,7 @@ pub fn malloc_device(bytes u64) !voidptr {
 	}
 	$if cuda ? {
 		mut ptr := voidptr(unsafe { nil })
-		rc := C.cudaMalloc(&ptr, bytes)
+		rc := C.es_cuda_malloc_tracked(&ptr, bytes)
 		if rc != 0 {
 			return error('cudaMalloc(${bytes}) failed: rc=${rc}')
 		}
@@ -367,20 +429,27 @@ pub fn free_device(ptr voidptr) {
 		return
 	}
 	$if cuda ? {
-		C.cudaFree(ptr)
+		C.es_cuda_free_tracked(ptr)
 	}
 }
+
+
 
 pub fn malloc_host_pinned(bytes u64) !voidptr {
 	if bytes == 0 {
 		return unsafe { nil }
 	}
 	$if cuda ? {
+		reserved := reserve_host_ram(bytes, 'cuda.malloc_host_pinned')!
+		defer {
+			release_host_ram_reservation(reserved)
+		}
 		mut ptr := voidptr(unsafe { nil })
 		rc := C.cudaHostAlloc(&ptr, bytes, 0)
 		if rc != 0 {
 			return error('cudaHostAlloc(${bytes}) failed: rc=${rc}')
 		}
+		track_pinned_alloc(ptr, bytes)
 		return ptr
 	}
 	return error('cudaHostAlloc unavailable in CPU stub build')
@@ -391,6 +460,7 @@ pub fn free_host_pinned(ptr voidptr) {
 		return
 	}
 	$if cuda ? {
+		track_pinned_free(ptr)
 		C.cudaFreeHost(ptr)
 	}
 }
@@ -524,6 +594,20 @@ pub fn stream_create_non_blocking() Stream {
 		return s
 	}
 	return unsafe { nil }
+}
+
+pub fn es_diff_live_workspace_bytes(stream Stream) u64 {
+	$if cuda ? {
+		return C.es_diff_live_workspace_bytes(stream)
+	}
+	return 0
+}
+
+pub fn es_diff_live_lt_handle_count(stream Stream) u32 {
+	$if cuda ? {
+		return C.es_diff_live_lt_handle_count(stream)
+	}
+	return 0
 }
 
 pub fn stream_destroy(s Stream) {

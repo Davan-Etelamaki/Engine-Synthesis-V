@@ -1,5 +1,6 @@
 module loader
 
+import cuda
 import encoding.binary
 import math
 import os
@@ -8,11 +9,27 @@ import os
 #include <sys/mman.h>
 #include <unistd.h>
 
+fn ple_checked_madvise(addr voidptr, len u64, advice int, label string) int {
+	rc := C.madvise(addr, len, advice)
+	if rc != 0 {
+		eprintln('[ple_table] WARNING: madvise(${label}, advice=${advice}, len=${len}) returned ${rc}')
+	}
+	return rc
+}
+
+fn ple_checked_fadvise(fd int, offset i64, len i64, advice int, label string) int {
+	rc := C.posix_fadvise(fd, offset, len, advice)
+	if rc != 0 {
+		eprintln('[ple_table] WARNING: posix_fadvise(${label}, advice=${advice}, off=${offset}, len=${len}) returned ${rc}')
+	}
+	return rc
+}
+
 fn (mut p PleTable) try_mmap_and_advise() {
 	if !p.file_open || p.fd.fd < 0 {
 		return
 	}
-	_ = C.posix_fadvise(p.fd.fd, 0, 0, C.POSIX_FADV_RANDOM)
+	ple_checked_fadvise(p.fd.fd, 0, 0, C.POSIX_FADV_RANDOM, 'try_mmap_random')
 	if p.mmap_ptr != unsafe { nil } {
 		return
 	}
@@ -26,7 +43,7 @@ fn (mut p PleTable) try_mmap_and_advise() {
 	}
 	p.mmap_ptr = ptr
 	p.mmap_len = fsize
-	_ = C.madvise(ptr, fsize, C.MADV_RANDOM)
+	ple_checked_madvise(ptr, fsize, C.MADV_RANDOM, 'try_mmap_random')
 }
 
 pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov_active bool) PleTable {
@@ -62,8 +79,20 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 }
 
 pub fn (mut p PleTable) close() {
+	p.vram_hot_mu.lock()
+	p.vram_hot_ptrs.clear()
+	p.vram_hot_order.clear()
+	p.vram_hot_mu.unlock()
+	if p.fitq_backed {
+		p.fitq_rows = []u8{}
+		p.fitq_shard_offsets = []u64{}
+		return
+	}
 	if p.mmap_ptr != unsafe { nil } && p.mmap_len > 0 {
-		_ = p.trim_mmap_rss()
+		trimmed := p.trim_mmap_rss()
+		if trimmed <= 0 {
+			eprintln('[ple_table] WARNING: trim_mmap_rss on ${p.file_path} returned ${trimmed}')
+		}
 		C.munmap(p.mmap_ptr, p.mmap_len)
 		p.mmap_ptr = unsafe { nil }
 		p.mmap_len = 0
@@ -74,28 +103,48 @@ pub fn (mut p PleTable) close() {
 	}
 }
 
-fn read_host_mem_available_bytes() u64 {
-	raw := os.read_file('/proc/meminfo') or { return 0 }
-	for line in raw.split_into_lines() {
-		if line.starts_with('MemAvailable:') {
-			fields := line.fields()
-			if fields.len >= 2 {
-				return fields[1].u64() * 1024
-			}
-		}
-	}
-	return 0
-}
-
 pub fn (mut pt PleTable) preload_ram() int {
+	if pt.fitq_backed {
+		// FITQ rows are already decoded in memory; nothing to page in.
+		return 0
+	}
 	if pt.mmap_ptr == unsafe { nil } {
 		pt.try_mmap_and_advise()
 	}
 	if pt.mmap_ptr == unsafe { nil } || pt.mmap_len == 0 {
 		return 0
 	}
-	avail_ram := read_host_mem_available_bytes()
-	if avail_ram > 0 && !ple_resident_admit(pt.mmap_len, avail_ram, ple_min_headroom_bytes) {
+	mut preload_bytes := pt.mmap_len
+	if pt.shards.len > 0 {
+		page_mask := ~u64(4095)
+		mut shard_bytes := u64(0)
+		for s in pt.shards {
+			abs_off := pt.data_offset + s.offset
+			if s.length == 0 || abs_off >= pt.mmap_len {
+				continue
+			}
+			p_start := abs_off & page_mask
+			mut p_end := (abs_off + s.length + u64(4095)) & page_mask
+			if p_end > pt.mmap_len {
+				p_end = pt.mmap_len
+			}
+			if p_end > p_start {
+				shard_bytes += p_end - p_start
+			}
+		}
+		if shard_bytes == 0 {
+			return 0
+		}
+		preload_bytes = if shard_bytes < pt.mmap_len { shard_bytes } else { pt.mmap_len }
+	}
+	cuda.guard_host_ram_alloc(preload_bytes, 'loader.ple_table.preload_ram') or {
+		eprintln('[ple_table] preload_ram skipped: ${err}')
+		return 0
+	}
+	hw := cuda.probe_hardware_resources('/')
+	if !hw.meminfo_ok
+		|| !ple_resident_admit(preload_bytes, hw.effective_available_bytes, ple_min_headroom_bytes) {
+		eprintln('[ple_table] preload_ram skipped: host RAM admission denied (req=${preload_bytes}, avail=${hw.effective_available_bytes}, meminfo_ok=${hw.meminfo_ok})')
 		return 0
 	}
 	mut advised := 0
@@ -112,14 +161,14 @@ pub fn (mut pt PleTable) preload_ram() int {
 				p_end = pt.mmap_len
 			}
 			if p_end > p_start {
-				_ = C.madvise(unsafe { voidptr(u64(pt.mmap_ptr) + p_start) }, p_end - p_start,
-					3 /* MADV_WILLNEED */)
+				ple_checked_madvise(unsafe { voidptr(u64(pt.mmap_ptr) + p_start) }, p_end - p_start,
+					3 /* MADV_WILLNEED */, 'preload_ram_shard')
 				advised++
 			}
 		}
 		return advised
 	}
-	_ = C.madvise(pt.mmap_ptr, pt.mmap_len, 3 /* MADV_WILLNEED */)
+	ple_checked_madvise(pt.mmap_ptr, pt.mmap_len, 3 /* MADV_WILLNEED */, 'preload_ram_full')
 	return 1
 }
 
@@ -202,13 +251,102 @@ pub fn (p &PleTable) predict_top4(prev_tok u32) []u32 {
 }
 
 pub fn (mut p PleTable) is_vram_hot(tok_id u32) bool {
+	p.vram_hot_mu.lock()
+	defer {
+		p.vram_hot_mu.unlock()
+	}
 	return tok_id in p.vram_hot_ptrs
 }
 
-pub fn (mut p PleTable) promote_to_vram_hot(tok_id u32, dev_ptr voidptr) {
-	if dev_ptr != unsafe { nil } {
-		p.vram_hot_ptrs[tok_id] = dev_ptr
+// vram_hot_drop_unlocked removes a row from both the pointer map and the LRU order
+// (including any duplicate/stale order entries) so the two stay one invariant.
+fn (mut p PleTable) vram_hot_drop_unlocked(tok_id u32) {
+	p.vram_hot_ptrs.delete(tok_id)
+	mut i := 0
+	for i < p.vram_hot_order.len {
+		if p.vram_hot_order[i] == tok_id {
+			p.vram_hot_order.delete(i)
+		} else {
+			i++
+		}
 	}
+}
+
+// vram_hot_order_unlocked repairs the map/order invariant before a VRAM-hot
+// update: duplicate order entries are collapsed to their first occurrence, and
+// if the order still outnumbers the map every stale entry is dropped.
+fn (mut p PleTable) vram_hot_order_unlocked() {
+	mut seen := map[u32]bool{}
+	mut i := 0
+	for i < p.vram_hot_order.len {
+		tok := p.vram_hot_order[i]
+		if tok in seen {
+			p.vram_hot_order.delete(i)
+		} else {
+			seen[tok] = true
+			i++
+		}
+	}
+	if p.vram_hot_order.len > p.vram_hot_ptrs.len {
+		mut j := 0
+		for j < p.vram_hot_order.len {
+			if p.vram_hot_order[j] !in p.vram_hot_ptrs {
+				p.vram_hot_order.delete(j)
+			} else {
+				j++
+			}
+		}
+	}
+}
+
+pub fn (mut p PleTable) promote_to_vram_hot(tok_id u32, dev_ptr voidptr) {
+	if dev_ptr == unsafe { nil } {
+		return
+	}
+	p.vram_hot_mu.lock()
+	defer {
+		p.vram_hot_mu.unlock()
+	}
+	if p.hot_rows_cap <= 0 {
+		return
+	}
+	p.vram_hot_order_unlocked()
+	if tok_id in p.vram_hot_ptrs {
+		p.vram_hot_ptrs[tok_id] = dev_ptr
+		// LRU touch: drop every existing occurrence and re-append at the MRU end.
+		mut i := 0
+		for i < p.vram_hot_order.len {
+			if p.vram_hot_order[i] == tok_id {
+				p.vram_hot_order.delete(i)
+			} else {
+				i++
+			}
+		}
+		p.vram_hot_order << tok_id
+		return
+	}
+	for p.vram_hot_ptrs.len >= p.hot_rows_cap {
+		if p.vram_hot_order.len > 0 {
+			victim := p.vram_hot_order[0]
+			p.vram_hot_drop_unlocked(victim)
+		} else {
+			// Defensive: if the order list ever missed entries, evict an arbitrary
+			// map key through the same helper so order and map cannot desync.
+			mut victim := u32(0)
+			mut found := false
+			for k, _ in p.vram_hot_ptrs {
+				victim = k
+				found = true
+				break
+			}
+			if !found {
+				break
+			}
+			p.vram_hot_drop_unlocked(victim)
+		}
+	}
+	p.vram_hot_ptrs[tok_id] = dev_ptr
+	p.vram_hot_order << tok_id
 }
 
 fn (mut p PleTable) evict_lru_one() {
@@ -235,6 +373,19 @@ fn (mut p PleTable) evict_lru_one() {
 }
 
 pub fn (mut p PleTable) read_row_bytes(rel_offset u64, nbytes int) ![]u8 {
+	if p.fitq_backed {
+		if nbytes <= 0 {
+			return []u8{}
+		}
+		off := rel_offset
+		if off > u64(p.fitq_rows.len) || u64(nbytes) > u64(p.fitq_rows.len) - off {
+			return error('FITQ PLE row read out of range: off=${off} nbytes=${nbytes} total=${p.fitq_rows.len}')
+		}
+		mut buf := []u8{len: nbytes}
+		unsafe { C.memcpy(buf.data, voidptr(u64(p.fitq_rows.data) + off), nbytes) }
+		p.disk_reads++
+		return buf
+	}
 	if !p.file_open || p.fd.fd < 0 {
 		opened := os.open(p.file_path)!
 		if opened.fd < 0 {
@@ -247,8 +398,11 @@ pub fn (mut p PleTable) read_row_bytes(rel_offset u64, nbytes int) ![]u8 {
 	if nbytes <= 0 {
 		return []u8{}
 	}
+	if rel_offset > ~u64(0) - p.data_offset {
+		return error('PLE row read offset overflow: data_offset=${p.data_offset} rel_offset=${rel_offset}')
+	}
 	abs_off := p.data_offset + rel_offset
-	if p.mmap_ptr != unsafe { nil } && abs_off + u64(nbytes) <= p.mmap_len {
+	if p.mmap_ptr != unsafe { nil } && abs_off <= p.mmap_len && u64(nbytes) <= p.mmap_len - abs_off {
 		mut buf := []u8{len: nbytes}
 		unsafe {
 			C.memcpy(buf.data, voidptr(u64(p.mmap_ptr) + abs_off), nbytes)
@@ -325,7 +479,7 @@ pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
 	mut loaded := 0
 	page_mask := ~u64(4095)
 	for tok in preds {
-		if tok in p.hot_cache || tok in p.vram_hot_ptrs {
+		if tok in p.hot_cache || p.is_vram_hot(tok) {
 			continue
 		}
 		abs_off := p.data_offset + u64(tok) * u64(row_bytes)
@@ -339,13 +493,14 @@ pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
 				p_end = p.mmap_len
 			}
 			if p_end > p_start {
-				_ = C.madvise(unsafe { voidptr(u64(p.mmap_ptr) + p_start) }, p_end - p_start,
-					C.MADV_WILLNEED)
+				ple_checked_madvise(unsafe { voidptr(u64(p.mmap_ptr) + p_start) }, p_end - p_start,
+					C.MADV_WILLNEED, 'prefetch_next')
 				p.prefetched++
 				loaded++
 			}
 		} else if p.fd.fd >= 0 && p_end > p_start {
-			_ = C.posix_fadvise(p.fd.fd, i64(p_start), i64(p_end - p_start), C.POSIX_FADV_WILLNEED)
+			ple_checked_fadvise(p.fd.fd, i64(p_start), i64(p_end - p_start), C.POSIX_FADV_WILLNEED,
+				'prefetch_next')
 			p.prefetched++
 			loaded++
 		}
@@ -399,6 +554,10 @@ fn ple_f16_to_f32(h u16) f32 {
 }
 
 pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size int, heads_per_ngram int, ple_embed_dim int, eos_token_id int) ! {
+	p.vram_hot_mu.lock()
+	p.vram_hot_ptrs.clear()
+	p.vram_hot_order.clear()
+	p.vram_hot_mu.unlock()
 	if manifest.ple_path.len == 0 {
 		return error('no ngram_embedding.safetensors path in manifest')
 	}
@@ -801,8 +960,19 @@ fn ple_f32_to_f16_u16(f f32) u16 {
 // or falls back to POSIX pread into caller-owned fallback_buf. Safe across threads.
 pub fn (p &PleTable) shard_row_ptr(global_row i64, fallback_buf &u8, fallback_len int) ?&u8 {
 	_, _, rel_off := p.shard_row_offset(global_row) or { return none }
+	if p.fitq_backed {
+		if p.row_bytes < 0 || rel_off > u64(p.fitq_rows.len)
+			|| u64(p.row_bytes) > u64(p.fitq_rows.len) - rel_off {
+			return none
+		}
+		return unsafe { &u8(u64(p.fitq_rows.data) + rel_off) }
+	}
+	if p.row_bytes < 0 || rel_off > ~u64(0) - p.data_offset {
+		return none
+	}
 	abs_off := p.data_offset + rel_off
-	if p.mmap_ptr != unsafe { nil } && abs_off + u64(p.row_bytes) <= p.mmap_len {
+	if p.mmap_ptr != unsafe { nil } && abs_off <= p.mmap_len
+		&& u64(p.row_bytes) <= p.mmap_len - abs_off {
 		return unsafe { &u8(u64(p.mmap_ptr) + abs_off) }
 	}
 	if p.file_open && fallback_buf != unsafe { nil } && fallback_len >= p.row_bytes {
@@ -976,6 +1146,9 @@ struct PleAdviseSpan {
 // Compute file offsets for row_ids[start_idx..end_idx], sort page-aligned offsets
 // ascending, and issue coalesced batched MADV_WILLNEED / POSIX_FADV_WILLNEED in LBA order.
 pub fn (pt &PleTable) ple_advise_rows_ptr(row_ids &i64, start_idx int, end_idx int) {
+	if pt.fitq_backed {
+		return
+	}
 	if !pt.metadata_loaded || row_ids == unsafe { nil } || end_idx <= start_idx || pt.row_bytes <= 0 {
 		return
 	}
@@ -1045,22 +1218,22 @@ pub fn (pt &PleTable) ple_advise_rows_ptr(row_ids &i64, start_idx int, end_idx i
 			}
 		} else {
 			if has_mmap {
-				_ = C.madvise(unsafe { voidptr(u64(pt.mmap_ptr) + cur_start) }, cur_end - cur_start,
-					C.MADV_WILLNEED)
+				ple_checked_madvise(unsafe { voidptr(u64(pt.mmap_ptr) + cur_start) }, cur_end - cur_start,
+					C.MADV_WILLNEED, 'advise_rows_span')
 			} else {
-				_ = C.posix_fadvise(pt.fd.fd, i64(cur_start), i64(cur_end - cur_start),
-					C.POSIX_FADV_WILLNEED)
+				ple_checked_fadvise(pt.fd.fd, i64(cur_start), i64(cur_end - cur_start),
+					C.POSIX_FADV_WILLNEED, 'advise_rows_span')
 			}
 			cur_start = spans[i].start
 			cur_end = spans[i].end
 		}
 	}
 	if has_mmap {
-		_ = C.madvise(unsafe { voidptr(u64(pt.mmap_ptr) + cur_start) }, cur_end - cur_start,
-			C.MADV_WILLNEED)
+		ple_checked_madvise(unsafe { voidptr(u64(pt.mmap_ptr) + cur_start) }, cur_end - cur_start,
+			C.MADV_WILLNEED, 'advise_rows_tail')
 	} else {
-		_ = C.posix_fadvise(pt.fd.fd, i64(cur_start), i64(cur_end - cur_start),
-			C.POSIX_FADV_WILLNEED)
+		ple_checked_fadvise(pt.fd.fd, i64(cur_start), i64(cur_end - cur_start),
+			C.POSIX_FADV_WILLNEED, 'advise_rows_tail')
 	}
 }
 

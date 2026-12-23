@@ -203,7 +203,11 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 			}
 		}
 	}
-	manifest := loader.load_model_manifest(trimmed)!
+	manifest := if loader.fitq_dir_has_weights(trimmed) {
+		loader.load_fitq_drafter_manifest(trimmed)!
+	} else {
+		loader.load_model_manifest(trimmed)!
+	}
 	mut tap_map := map[int]int{}
 	for idx, lid in cfg.target_layer_ids {
 		tap_map[lid] = idx

@@ -95,11 +95,11 @@ static bool run_sabotage_self_check(int& fails) {
     uint16_t bits = 0;
     std::memcpy(&bits, &sab_flip[19], sizeof(bits));
     bits ^= 0x0001u;
-    std::memcpy(&sab_flip[19], &bits, sizeof(bits));
+    std::memcpy(static_cast<void*>(&sab_flip[19]), &bits, sizeof(bits));
 
     std::vector<half> sab_nan = ref;
     uint16_t nan_bits = law33::kPoisonNanF16;
-    std::memcpy(&sab_nan[5], &nan_bits, sizeof(nan_bits));
+    std::memcpy(static_cast<void*>(&sab_nan[5]), &nan_bits, sizeof(nan_bits));
 
     const BitDiff d_clean = compare_f16_exact(ref, ref);
     const BitDiff d_flip = compare_f16_exact(sab_flip, ref);

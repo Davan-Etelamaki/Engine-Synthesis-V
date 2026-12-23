@@ -71,11 +71,20 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
-	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model)
+	bypass_mm_cache := should_bypass_prefix_cache_for_model(extras.image_spans, h.opts.model) || extras.guest_request
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {
 		h.mu.@lock()
+		// Owner-loop teardown clears the scheduler's forward closure so a stopped
+		// loop never retains live model state. Handler-driven fallback still owns
+		// its explicitly configured forward hook; re-arm it while holding h.mu so
+		// a request routed off the owner thread stays fail-closed and functional.
+		if h.sched.forward_fn == none {
+			if f := h.opts.forward_fn {
+				h.sched.set_forward_fn(f)
+			}
+		}
 		has_sched_fwd = h.sched.forward_fn != none
 		if !bypass_mm_cache && radix_tokens.len > ps {
 			m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
@@ -226,6 +235,36 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	if job_id < 0 && h.opts.infer_fn == none {
 		return prompt_ids.len, 0, 0, 0, 'overloaded', esv_step, '', cached_prefix
 	}
+	mut mm_req_id := u64(0)
+	mut mm_consumed := map[int]int{}
+	if job_id >= 0 && extras.image_spans.len > 0 {
+		mm_req_id = u64(job_id)
+		if !h.pin_multimodal_request_rows(extras.image_spans, mm_req_id) {
+			eprintln('[engine-synthesis] job=${job_id} rejected: multimodal rows could not be pinned')
+			h.release_multimodal_request_rows(mm_req_id)
+			mm_req_id = 0
+			if h.cancel_pipe != unsafe { nil } && cancel_epoch > 0 {
+				h.cancel_pipe.signal_cancel(job_id, cancel_epoch)
+			}
+			if via_owner && h.owner != unsafe { nil } {
+				cancel_sent = true
+				h.owner.cancel(job_id)
+			} else if h.sched != unsafe { nil } {
+				h.mu.@lock()
+				h.sched.cancel_request(job_id)
+				h.mu.unlock()
+			}
+			h.fwd_state.mu.@lock()
+			h.fwd_state.jobs.delete(job_id)
+			h.fwd_state.mu.unlock()
+			return prompt_ids.len, 0, 0, 0, 'error', esv_step, '', cached_prefix
+		}
+	}
+	defer {
+		if mm_req_id > 0 {
+			h.release_multimodal_request_rows(mm_req_id)
+		}
+	}
 
 	mut write_ok := on_start(prompt_ids.len)
 	if !write_ok && via_owner && job_id >= 0 && !cancel_sent {
@@ -294,6 +333,16 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 				} else {
 					0
 				}
+				if mm_req_id > 0 {
+					if !h.consume_multimodal_rows_progress(extras.image_spans, mm_req_id,
+						processed, mut mm_consumed) {
+						write_ok = false
+						if h.cancel_pipe != unsafe { nil } && cancel_epoch > 0 {
+							h.cancel_pipe.signal_cancel(job_id, cancel_epoch)
+						}
+						break
+					}
+				}
 				if prog_cb := extras.on_progress {
 					if !prog_cb(processed, prompt_ids.len, cached_prefix) {
 						write_ok = false
@@ -340,6 +389,12 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	parser.in_think = (prompt.ends_with('<think>\n') || prompt.ends_with('<think>')
 		|| prompt.ends_with('[THINK]\n') || prompt.ends_with('[THINK]'))
 		&& !prompt.ends_with('</think>') && !prompt.ends_with('[/THINK]')
+	mut stop_parser := new_bounded_stream_holdback_parser(StreamHoldbackConfig{
+		think_start: ''
+		think_end:   ''
+		tool_start:  ''
+		stop_strs:   params.stop
+	})
 	mut has_tools := false
 	mut stop_hit := false
 	mut matched_stop := ''
@@ -458,13 +513,20 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		mut last_live_emitted := 0
 		mut capped := false
 		tok_cp := h.tok
-		detok := fn [tok_cp] (toks []u32) string {
+		mut detok_mgr_val := new_stream_detokenize_manager()
+		mut detok_mgr := &detok_mgr_val
+		detok_uid := 'stream-${job_id}'
+		vocab_for_detok := h.vocab_strs
+		detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+			if vocab_for_detok.len > 0 {
+				return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
+			}
 			if tk := tok_cp {
 				return tk.decode(toks)
 			}
 			return ''
 		}
-		mut dec := scheduler.new_stream_decoder(job_id, params.stop)
+		mut dec := scheduler.new_stream_decoder(job_id, []string{})
 		mut idle_ticks := 0
 		mut last_emit_ns := time.sys_mono_now()
 		for {
@@ -550,13 +612,44 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 				}
 				h.metrics.last_ttft_ms = ttft_ms
 				h.metrics.mu.unlock()
+				if mm_req_id > 0 {
+					if !h.consume_multimodal_rows_progress(extras.image_spans, mm_req_id,
+						prompt_ids.len, mut mm_consumed) {
+						write_ok = false
+						fin_reason = 'error'
+						if !cancel_sent {
+							cancel_sent = true
+							h.owner.cancel(job_id)
+						}
+					}
+				}
 			}
 			fo := dec.on_step(frame, detok)
 			if fo.error_msg.len > 0 {
 				eprintln('[engine-synthesis] job=${job_id} stream frame error: ${fo.error_msg}')
 			}
 			if fo.content.len > 0 && !capped && write_ok {
-				step_deltas := parser.feed(fo.content)
+				mut feed_text := fo.content
+				sbh := stop_parser.feed(fo.content)
+				feed_text = sbh.content
+				if sbh.stopped {
+					stop_hit = true
+					fin_reason = 'stop'
+					if matched_stop.len == 0 {
+						matched_stop = sbh.matched_stop
+					}
+					if !cancel_sent {
+						cancel_sent = true
+						if h.owner != unsafe { nil } {
+							h.owner.cancel(job_id)
+						} else if h.sched != unsafe { nil } {
+							h.mu.@lock()
+							h.sched.cancel_request(job_id)
+							h.mu.unlock()
+						}
+					}
+				}
+				step_deltas := parser.feed(feed_text)
 				if step_deltas.len == 0 {
 					now_ns := time.sys_mono_now()
 					if now_ns - last_emit_ns >= u64(2_000_000_000) {
@@ -641,6 +734,40 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 				}
 			}
 		}
+		flushed_utf8 := detok_mgr.flush(detok_uid)
+		if flushed_utf8.len > 0 && write_ok && !capped && !stop_parser.stopped {
+			sbh := stop_parser.feed(flushed_utf8)
+			if sbh.stopped {
+				stop_hit = true
+				fin_reason = 'stop'
+				if matched_stop.len == 0 {
+					matched_stop = sbh.matched_stop
+				}
+				if !cancel_sent {
+					cancel_sent = true
+					if h.owner != unsafe { nil } {
+						h.owner.cancel(job_id)
+					} else if h.sched != unsafe { nil } {
+						h.mu.@lock()
+						h.sched.cancel_request(job_id)
+						h.mu.unlock()
+					}
+				}
+			}
+			for d in parser.feed(sbh.content) {
+				if _ := d.tool_call {
+					has_tools = true
+				}
+				if !on_delta(d) {
+					write_ok = false
+					fin_reason = 'cancelled'
+					break
+				}
+			}
+		}
+		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
+			eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected')
+		}
 	} else if has_sched_fwd && job_id >= 0 && write_ok {
 		if prefill_err.len > 0 {
 			eprintln('[engine-synthesis] job=${job_id} prefill step_batch error: ${prefill_err}')
@@ -648,13 +775,20 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		} else {
 			mut miss_spins := 0
 			tok_cp := h.tok
-			detok := fn [tok_cp] (toks []u32) string {
+			mut detok_mgr_val := new_stream_detokenize_manager()
+			mut detok_mgr := &detok_mgr_val
+			detok_uid := 'stream-${job_id}'
+			vocab_for_detok := h.vocab_strs
+			detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+				if vocab_for_detok.len > 0 {
+					return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
+				}
 				if tk := tok_cp {
 					return tk.decode(toks)
 				}
 				return ''
 			}
-			mut dec := scheduler.new_stream_decoder(job_id, params.stop)
+			mut dec := scheduler.new_stream_decoder(job_id, []string{})
 			mut prefill_done := false
 			for o in prefill_outs {
 				emitted_cnt += o.new_tokens.len
@@ -678,7 +812,27 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 				}
 				fo := dec.on_step(step_o, detok)
 				if fo.content.len > 0 && write_ok {
-					step_deltas := parser.feed(fo.content)
+					mut feed_text := fo.content
+					sbh := stop_parser.feed(fo.content)
+					feed_text = sbh.content
+					if sbh.stopped {
+						stop_hit = true
+						fin_reason = 'stop'
+						if matched_stop.len == 0 {
+							matched_stop = sbh.matched_stop
+						}
+						if !cancel_sent {
+							cancel_sent = true
+							if h.owner != unsafe { nil } {
+								h.owner.cancel(job_id)
+							} else if h.sched != unsafe { nil } {
+								h.mu.@lock()
+								h.sched.cancel_request(job_id)
+								h.mu.unlock()
+							}
+						}
+					}
+					step_deltas := parser.feed(feed_text)
 					for d in step_deltas {
 						if _ := d.tool_call {
 							has_tools = true
@@ -689,7 +843,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 						}
 					}
 				}
-				if fo.finished || o.finished || !write_ok {
+				if fo.finished || o.finished || !write_ok || stop_parser.stopped {
 					prefill_done = true
 					if o.error_msg.len > 0 {
 						eprintln('[engine-synthesis] job=${job_id} finished=${o.finish_reason}: ${o.error_msg}')
@@ -748,7 +902,27 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 						}
 						fo := dec.on_step(step_o, detok)
 						if fo.content.len > 0 && write_ok {
-							step_deltas := parser.feed(fo.content)
+							mut feed_text := fo.content
+							sbh := stop_parser.feed(fo.content)
+							feed_text = sbh.content
+							if sbh.stopped {
+								stop_hit = true
+								fin_reason = 'stop'
+								if matched_stop.len == 0 {
+									matched_stop = sbh.matched_stop
+								}
+								if !cancel_sent {
+									cancel_sent = true
+									if h.owner != unsafe { nil } {
+										h.owner.cancel(job_id)
+									} else if h.sched != unsafe { nil } {
+										h.mu.@lock()
+										h.sched.cancel_request(job_id)
+										h.mu.unlock()
+									}
+								}
+							}
+							step_deltas := parser.feed(feed_text)
 							for d in step_deltas {
 								if _ := d.tool_call {
 									has_tools = true
@@ -759,7 +933,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 								}
 							}
 						}
-						if fo.finished || o.finished {
+						if fo.finished || o.finished || stop_parser.stopped {
 							done = true
 							if o.error_msg.len > 0 {
 								eprintln('[engine-synthesis] job=${job_id} finished=${o.finish_reason}: ${o.error_msg}')
@@ -801,9 +975,62 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 					miss_spins = 0
 				}
 			}
+			flushed_utf8 := detok_mgr.flush(detok_uid)
+			if flushed_utf8.len > 0 && write_ok && !stop_parser.stopped {
+				sbh := stop_parser.feed(flushed_utf8)
+				if sbh.stopped {
+					stop_hit = true
+					fin_reason = 'stop'
+					if matched_stop.len == 0 {
+						matched_stop = sbh.matched_stop
+					}
+					if !cancel_sent {
+						cancel_sent = true
+						if h.owner != unsafe { nil } {
+							h.owner.cancel(job_id)
+						} else if h.sched != unsafe { nil } {
+							h.mu.@lock()
+							h.sched.cancel_request(job_id)
+							h.mu.unlock()
+						}
+					}
+				}
+				for d in parser.feed(sbh.content) {
+					if _ := d.tool_call {
+						has_tools = true
+					}
+					if !on_delta(d) {
+						write_ok = false
+						break
+					}
+				}
+			}
+			if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
+				eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected')
+			}
 		}
 	}
 
+	if !stop_parser.stopped {
+		sbf := stop_parser.flush()
+		if sbf.content.len > 0 {
+			for d in parser.feed(sbf.content) {
+				if _ := d.tool_call {
+					has_tools = true
+				}
+				if write_ok && !on_delta(d) {
+					write_ok = false
+				}
+			}
+		}
+	}
+	if mm_req_id > 0 {
+		if !h.consume_multimodal_rows_progress(extras.image_spans, mm_req_id, prompt_ids.len,
+			mut mm_consumed) {
+			eprintln('[engine-synthesis] job=${job_id} final multimodal consume failed')
+			fin_reason = 'error'
+		}
+	}
 	flushed := parser.flush()
 	for d in flushed {
 		if _ := d.tool_call {
@@ -887,5 +1114,48 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	h.fwd_state.mu.unlock()
 	dec_tps_rec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
 	h.record_recent_request(prompt_ids.len, comp_toks, ttft_ms, dec_tps_rec, finish_reason)
+	if job_id >= 0 {
+		h.register_pinned_sys_pages(job_id, prompt_ids, extras)
+		h.capture_draft_window_for_job(job_id, prompt_ids, ps)
+	}
 	return prompt_ids.len, comp_toks, acc_sum, rejected, finish_reason, esv_step, matched_stop, cached_prefix
+}
+
+// capture_draft_window_for_job snapshots the job's draft window while the scheduler
+// still owns the slot (inside owner.run_barrier or under h.mu) so a concurrent request
+// cannot be reassigned the same GDN slot and have its hidden states captured under this
+// job's prompt_ids.
+fn (mut h Handler) capture_draft_window_for_job(job_id int, prompt_ids []u32, ps int) {
+	if job_id < 0 || h.draft_windows == unsafe { nil } || h.sched == unsafe { nil } {
+		return
+	}
+	mut dw := h.draft_windows
+	mut sched_ref := h.sched
+	if h.owner != unsafe { nil } {
+		h.owner.run_barrier(fn [sched_ref, mut dw, job_id, prompt_ids, ps] () {
+			for j in sched_ref.jobs {
+				if j.id == job_id {
+					if j.gdn_slot >= 0 {
+						if !dw.capture_for_slot(j.gdn_slot, prompt_ids, ps) {
+							eprintln('[engine-synthesis] warning: draft window capture skipped slot=${j.gdn_slot} job=${job_id} page=${ps}')
+						}
+					}
+					break
+				}
+			}
+		})
+	} else {
+		h.mu.@lock()
+		for j in sched_ref.jobs {
+			if j.id == job_id {
+				if j.gdn_slot >= 0 {
+					if !dw.capture_for_slot(j.gdn_slot, prompt_ids, ps) {
+						eprintln('[engine-synthesis] warning: draft window capture skipped slot=${j.gdn_slot} job=${job_id} page=${ps}')
+					}
+				}
+				break
+			}
+		}
+		h.mu.unlock()
+	}
 }

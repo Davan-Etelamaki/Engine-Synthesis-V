@@ -1,8 +1,13 @@
 module model
 
+import crypto.rand
+import kv as kvmod
 import loader
 import math
+import os
+import storage
 import time
+import tokenizer
 import weight_reader
 
 #flag -I @VMODROOT/kernels/include
@@ -86,6 +91,233 @@ mut:
 	k_cache    [][]f32
 	v_cache    [][]f32
 	max_seq    int
+	kv_rt      CpuKvRuntime
+}
+
+struct CpuKvOptions {
+mut:
+	k4v4        bool
+	split_kv    int
+	sgf         bool
+	photon      bool
+	tsp         bool
+	value_index bool
+	aqua        bool
+	loop_passes int
+	milestones  bool
+	profile     bool
+}
+
+fn (o &CpuKvOptions) any_attention() bool {
+	return o.k4v4 || o.split_kv > 1 || o.sgf || o.photon || o.tsp || o.value_index || o.aqua
+		|| o.loop_passes > 1 || o.profile
+}
+
+fn cpu_env_flag(name string) bool {
+	v := os.getenv(name).trim_space().to_lower()
+	return v == '1' || v == 'true' || v == 'yes' || v == 'on'
+}
+
+fn cpu_env_int(name string, def int) int {
+	raw := os.getenv(name).trim_space()
+	if raw.len == 0 {
+		return def
+	}
+	n := raw.int()
+	return if n > 0 { n } else { def }
+}
+
+fn new_cpu_kv_options() CpuKvOptions {
+	codec := os.getenv('ES_CPU_KV_CODEC').trim_space().to_lower()
+	k4v4 := codec == 'k4v4' || codec == 'k4v4_kvlinc' || codec == 'kvlinc'
+	split := cpu_env_int('ES_CPU_KV_SPLIT', 1)
+	mut loop_passes := cpu_env_int('ES_CPU_LOOP_PASSES', 1)
+	if loop_passes > 4 {
+		loop_passes = 4
+	}
+	return CpuKvOptions{
+		k4v4:        k4v4
+		split_kv:    if split >= 2 { split } else { 0 }
+		sgf:         cpu_env_flag('ES_CPU_SGF')
+		photon:      cpu_env_flag('ES_CPU_PHOTON')
+		tsp:         cpu_env_flag('ES_CPU_TSP')
+		value_index: cpu_env_flag('ES_CPU_VALUE_INDEX')
+		aqua:        cpu_env_flag('ES_CPU_AQUA')
+		loop_passes: loop_passes
+		milestones:  cpu_env_flag('ES_CPU_GDN_MILESTONES')
+		profile:     cpu_env_flag('ES_CPU_LAYER_PROFILE')
+	}
+}
+
+struct CpuKvRuntime {
+mut:
+	opts                 CpuKvOptions
+	num_full_layers      int
+	num_gdn_layers       int
+	kv_dim               int
+	head_dim             int
+	num_kv_heads         int
+	head_group           int
+	full_layer_kv_idx    []int
+	gdn_layer_slot       []int
+	loop_passes          int
+	loop_pools           []kvmod.LoopSwaPool
+	loop_state_pool      kvmod.LoopPassStatePool
+	loop_key             u64
+	loop_touched         u64
+	loop_rollbacks       int
+	sgf_fields           []kvmod.SgfHeadField
+	sgf_cfgs             []kvmod.SgfConfig
+	sgf_active_query_pos f64
+	sgf_rerotated        int
+	sgf_rehydrated       int
+	sgf_offloaded        int
+	sgf_stored           int
+	value_idxs           []kvmod.ValueBlockIndex
+	gdn_tables           []kvmod.GdnRadixMilestoneTable
+	gdn_branch_hashes    map[int]u64
+	gdn_branch_hash      u64
+	gdn_milestone_cap    int
+	fatal_error          string
+	aqua_cfg             kvmod.AquaKvConfig
+	aqua_preds           []kvmod.AquaLayerPredictor
+	aqua_ready           bool
+	aqua_k_rec           [][][]f32
+	aqua_v_rec           [][][]f32
+	hs_cache             kvmod.HsCache
+	hs_wk                [][][]f32
+	hs_wv                [][][]f32
+	photon_gate          f64
+	profile_samples      []kvmod.RetrievalLayerSample
+	layer_profiles       []kvmod.RetrievalLayerProfile
+	header_span_start    int
+	header_span_end      int
+	active_span_start    int
+	active_span_end      int
+	has_spans            bool
+}
+
+fn new_cpu_kv_runtime(m &CpuQwen35Model) !CpuKvRuntime {
+	opts := new_cpu_kv_options()
+	if opts.k4v4 && (m.head_dim <= 0 || (m.head_dim & (m.head_dim - 1)) != 0) {
+		return error('cpu_backend: ES_CPU_KV_CODEC=k4v4_kvlinc requires power-of-2 head_dim, got ${m.head_dim}')
+	}
+	kv_dim := m.num_kv_heads * m.head_dim
+	head_group := m.num_q_heads / m.num_kv_heads
+	mut full_idx := []int{len: m.num_layers, init: -1}
+	mut gdn_slot := []int{len: m.num_layers, init: -1}
+	mut num_full := 0
+	mut num_gdn := 0
+	for l in 0 .. m.num_layers {
+		if ((l + 1) % m.full_attn_interval) == 0 {
+			full_idx[l] = num_full
+			num_full++
+		} else {
+			gdn_slot[l] = num_gdn
+			num_gdn++
+		}
+	}
+	mut sgf_fields := []kvmod.SgfHeadField{cap: num_full}
+	mut sgf_cfgs := []kvmod.SgfConfig{cap: num_full}
+	for fi in 0 .. num_full {
+		gist_cap, win := kvmod.sgf_layer_budget(fi, num_full, 16, 16)
+		cfg := kvmod.SgfConfig{
+			gist_cap:      gist_cap
+			window_len:    win
+			rope_dim:      m.rotary_dim
+			rotary_dim:    m.rotary_dim
+			rope_theta:    f64(m.rope_theta)
+			num_kv_groups: head_group
+		}
+		sgf_cfgs << cfg
+		sgf_fields << kvmod.new_sgf_head_field(cfg)
+	}
+	mut loop_pools := []kvmod.LoopSwaPool{cap: num_full * m.num_kv_heads}
+	for _ in 0 .. num_full {
+		for _ in 0 .. m.num_kv_heads {
+			loop_pools << kvmod.new_loop_swa_pool(opts.loop_passes, m.head_dim, 64)!
+		}
+	}
+	mut value_idxs := []kvmod.ValueBlockIndex{cap: num_full}
+	for _ in 0 .. num_full {
+		value_idxs << kvmod.new_value_block_index(kvmod.ValueBlockIndexConfig{
+			num_layers: m.num_kv_heads
+			head_dim:   m.head_dim
+			block_size: 16
+			eps:        1e-6
+		})!
+	}
+	gdn_kdim := m.gdn_num_k_heads * m.gdn_k_head_dim
+	gdn_vdim := m.gdn_num_v_heads * m.gdn_v_head_dim
+	gdn_qkv_dim := 2 * gdn_kdim + gdn_vdim
+	conv_len := gdn_qkv_dim * m.gdn_conv_kernel
+	rec_len := m.gdn_num_v_heads * m.gdn_k_head_dim * m.gdn_v_head_dim
+	mut gdn_tables := []kvmod.GdnRadixMilestoneTable{cap: num_gdn}
+	for _ in 0 .. num_gdn {
+		gdn_tables << kvmod.new_gdn_radix_milestone_table(conv_len, rec_len, 8)!
+	}
+	state_elems := conv_len + rec_len
+	mut milestone_cap := if state_elems > 0 { 1_000_000 / state_elems } else { 8 }
+	if milestone_cap < 2 {
+		milestone_cap = 2
+	}
+	if milestone_cap > 16 {
+		milestone_cap = 16
+	}
+	gdn_bytes := u64((conv_len + rec_len) * 4) * u64(if num_gdn > 0 { num_gdn } else { 1 })
+	mut loop_pool := kvmod.new_loop_pass_state_pool(1, opts.loop_passes, gdn_bytes,
+		if num_gdn > 0 { num_gdn } else { 1 })!
+	rollbacks := loop_pool.rollback_slot(0, 0)!
+	loop_key := kvmod.loop_adapter_cache_key(opts.loop_passes, f32(1.0), 'cpu-qwen35')
+	mut hs_wk := [][][]f32{cap: num_full}
+	mut hs_wv := [][][]f32{cap: num_full}
+	mut aqua_k_rec := [][][]f32{cap: num_full}
+	mut aqua_v_rec := [][][]f32{cap: num_full}
+	for _ in 0 .. num_full {
+		hs_wk << [][]f32{}
+		hs_wv << [][]f32{}
+		aqua_k_rec << [][]f32{}
+		aqua_v_rec << [][]f32{}
+	}
+	return CpuKvRuntime{
+		opts:              opts
+		num_full_layers:   num_full
+		num_gdn_layers:    num_gdn
+		kv_dim:            kv_dim
+		head_dim:          m.head_dim
+		num_kv_heads:      m.num_kv_heads
+		head_group:        head_group
+		full_layer_kv_idx: full_idx
+		gdn_layer_slot:    gdn_slot
+		loop_passes:       opts.loop_passes
+		loop_pools:        loop_pools
+		loop_state_pool:   loop_pool
+		loop_key:          loop_key
+		loop_rollbacks:    rollbacks
+		sgf_fields:        sgf_fields
+		sgf_cfgs:          sgf_cfgs
+		value_idxs:        value_idxs
+		gdn_tables:        gdn_tables
+		gdn_branch_hashes: map[int]u64{}
+		gdn_milestone_cap: milestone_cap
+		fatal_error: ''
+		aqua_cfg:          kvmod.AquaKvConfig{
+			num_layers:    num_full
+			d_k:           kv_dim
+			d_v:           kv_dim
+			group_size:    32
+			sink_tokens:   4
+			recent_window: 16
+			ridge_lambda:  1e-3
+			use_rht:       true
+			pre_rope_keys: true
+		}
+		aqua_k_rec:   aqua_k_rec
+		aqua_v_rec:   aqua_v_rec
+		hs_cache:     kvmod.new_hs_cache(256)
+		hs_wk:        hs_wk
+		hs_wv:        hs_wv
+	}
 }
 
 @[inline]
@@ -285,7 +517,7 @@ fn load_cpu_qwen35_model(served_name string, model_dir string, plain_st_path str
 	}
 }
 
-fn new_cpu_qwen35_state(m &CpuQwen35Model, max_seq int) CpuQwen35State {
+fn new_cpu_qwen35_state(m &CpuQwen35Model, max_seq int) !CpuQwen35State {
 	kv_dim := m.num_kv_heads * m.head_dim
 	gdn_qkv_dim := 2 * m.gdn_num_k_heads * m.gdn_k_head_dim + m.gdn_num_v_heads * m.gdn_v_head_dim
 	mut conv_state := [][]f32{len: m.num_layers}
@@ -301,20 +533,228 @@ fn new_cpu_qwen35_state(m &CpuQwen35Model, max_seq int) CpuQwen35State {
 			ssm_state[l] = []f32{len: m.gdn_num_v_heads * m.gdn_k_head_dim * m.gdn_v_head_dim}
 		}
 	}
+	rt := new_cpu_kv_runtime(m)!
 	return CpuQwen35State{
 		conv_state: conv_state
 		ssm_state:  ssm_state
 		k_cache:    k_cache
 		v_cache:    v_cache
 		max_seq:    max_seq
+		kv_rt:      rt
 	}
 }
 
-fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State, patch ?&EphemeralWeightPatch, compute_logits bool) int {
+
+fn cpu_proj_matrix_from_bf16(weights []u16, out_d int, in_d int) [][]f32 {
+	mut out := [][]f32{len: out_d}
+	for r in 0 .. out_d {
+		mut row := []f32{len: in_d}
+		base := r * in_d
+		for c in 0 .. in_d {
+			if base + c < weights.len {
+				row[c] = cpu_bf16_to_f32(weights[base + c])
+			}
+		}
+		out[r] = row
+	}
+	return out
+}
+
+fn cpu_manual_attention(q []f32, keys [][]f32, vals [][]f32, biases []f32, scale f32) ([]f32, []f32) {
+	dim := q.len
+	mut out := []f32{len: dim}
+	if keys.len == 0 {
+		return out, []f32{}
+	}
+	mut scores := []f32{len: keys.len}
+	mut max_s := f32(-1e30)
+	for i in 0 .. keys.len {
+		mut dot := f32(0.0)
+		for d in 0 .. dim {
+			dot += q[d] * keys[i][d]
+		}
+		mut s := dot * scale
+		if i < biases.len {
+			s += biases[i]
+		}
+		scores[i] = s
+		if s > max_s {
+			max_s = s
+		}
+	}
+	mut sum_e := f32(0.0)
+	for i in 0 .. keys.len {
+		e := f32(math.exp(f64(scores[i] - max_s)))
+		scores[i] = e
+		sum_e += e
+	}
+	if sum_e > 0 {
+		inv := f32(1.0) / sum_e
+		for i in 0 .. keys.len {
+			p := scores[i] * inv
+			scores[i] = p
+			for d in 0 .. dim {
+				out[d] += p * vals[i][d]
+			}
+		}
+	}
+	return out, scores
+}
+
+fn (m &CpuQwen35Model) cpu_codec_k4v4(k_src []f32, v_src []f32, seq_len int) ([]f32, []f32) {
+	rt_kv_dim := m.num_kv_heads * m.head_dim
+	head_dim := m.head_dim
+	mut k_out := k_src.clone()
+	mut v_out := v_src.clone()
+	if head_dim <= 0 || (head_dim & (head_dim - 1)) != 0 || m.num_kv_heads <= 0 {
+		return k_out, v_out
+	}
+	for kvh in 0 .. m.num_kv_heads {
+		mut kb := []f32{len: seq_len * head_dim}
+		mut vb := []f32{len: seq_len * head_dim}
+		for t in 0 .. seq_len {
+			for d in 0 .. head_dim {
+				kb[t * head_dim + d] = k_src[t * rt_kv_dim + kvh * head_dim + d]
+				vb[t * head_dim + d] = v_src[t * rt_kv_dim + kvh * head_dim + d]
+			}
+		}
+		blk := kvmod.k4v4_kvlinc_encode(kb, vb, seq_len, head_dim, u64(0x14141414)) or {
+			panic('cpu_backend: k4v4_kvlinc_encode: ${err}')
+		}
+		dk, dv := kvmod.k4v4_kvlinc_decode(blk) or {
+			panic('cpu_backend: k4v4_kvlinc_decode: ${err}')
+		}
+		for t in 0 .. seq_len {
+			for d in 0 .. head_dim {
+				k_out[t * rt_kv_dim + kvh * head_dim + d] = dk[t * head_dim + d]
+				v_out[t * rt_kv_dim + kvh * head_dim + d] = dv[t * head_dim + d]
+			}
+		}
+	}
+	return k_out, v_out
+}
+
+fn (mut st CpuQwen35State) cpu_aqua_calibrate(m &CpuQwen35Model, seq_len int) {
+	n_full := st.kv_rt.num_full_layers
+	if n_full <= 0 || seq_len < 2 {
+		return
+	}
+	mut k_by := [][][]f32{cap: n_full}
+	mut v_by := [][][]f32{cap: n_full}
+	for l in 0 .. m.num_layers {
+		if st.kv_rt.full_layer_kv_idx[l] < 0 {
+			continue
+		}
+		mut kl := [][]f32{len: seq_len}
+		mut vl := [][]f32{len: seq_len}
+		for t in 0 .. seq_len {
+			mut kr := []f32{len: st.kv_rt.kv_dim}
+			mut vr := []f32{len: st.kv_rt.kv_dim}
+			for d in 0 .. st.kv_rt.kv_dim {
+				kr[d] = st.k_cache[l][t * st.kv_rt.kv_dim + d]
+				vr[d] = st.v_cache[l][t * st.kv_rt.kv_dim + d]
+			}
+			kl[t] = kr
+			vl[t] = vr
+		}
+		k_by << kl
+		v_by << vl
+	}
+	if st.kv_rt.num_gdn_layers == 0 {
+		pset := kvmod.aqua_calibrate_model(st.kv_rt.aqua_cfg, k_by, v_by) or {
+			eprintln('[cpu_backend] aqua_calibrate_model failed: ${err}')
+			st.kv_rt.opts.aqua = false
+			return
+		}
+		st.kv_rt.aqua_preds = pset.layers
+	} else {
+		mut attn_idx := []int{cap: n_full}
+		for l in 0 .. m.num_layers {
+			if st.kv_rt.full_layer_kv_idx[l] >= 0 {
+				attn_idx << l
+			}
+		}
+		preds := kvmod.aqua_calibrate_hybrid_model(attn_idx, 4, k_by, v_by, st.kv_rt.aqua_cfg) or {
+			eprintln('[cpu_backend] aqua_calibrate_hybrid_model failed: ${err}')
+			st.kv_rt.opts.aqua = false
+			return
+		}
+		st.kv_rt.aqua_preds = preds
+	}
+	st.kv_rt.aqua_ready = true
+}
+
+fn (m &CpuQwen35Model) cpu_aqua_apply(mut st CpuQwen35State, kv_idx int, seq_len int, k_src []f32, v_src []f32) ([]f32, []f32) {
+	kv_dim := st.kv_rt.kv_dim
+	mut k_layer := [][]f32{len: seq_len}
+	mut v_layer := [][]f32{len: seq_len}
+	for t in 0 .. seq_len {
+		mut kr := []f32{len: kv_dim}
+		mut vr := []f32{len: kv_dim}
+		for d in 0 .. kv_dim {
+			kr[d] = k_src[t * kv_dim + d]
+			vr[d] = v_src[t * kv_dim + d]
+		}
+		k_layer[t] = kr
+		v_layer[t] = vr
+	}
+	prev_k := if kv_idx > 0 { st.kv_rt.aqua_k_rec[kv_idx - 1] } else { [][]f32{} }
+	prev_v := if kv_idx > 0 { st.kv_rt.aqua_v_rec[kv_idx - 1] } else { [][]f32{} }
+	pred := st.kv_rt.aqua_preds[kv_idx]
+	enc, k_rec, v_rec := kvmod.aqua_encode_layer(pred, st.kv_rt.aqua_cfg, k_layer, v_layer, prev_k,
+		prev_v)
+	kd, vd := kvmod.aqua_decode_layer(enc, pred, st.kv_rt.aqua_cfg, prev_k, prev_v)
+	mut krec_all := st.kv_rt.aqua_k_rec.clone()
+	mut vrec_all := st.kv_rt.aqua_v_rec.clone()
+	krec_all[kv_idx] = k_rec.clone()
+	vrec_all[kv_idx] = v_rec.clone()
+	st.kv_rt.aqua_k_rec = krec_all
+	st.kv_rt.aqua_v_rec = vrec_all
+	mut k_out := []f32{len: seq_len * kv_dim}
+	mut v_out := []f32{len: seq_len * kv_dim}
+	for t in 0 .. seq_len {
+		for d in 0 .. kv_dim {
+			k_out[t * kv_dim + d] = kd[t][d]
+			v_out[t * kv_dim + d] = vd[t][d]
+		}
+	}
+	return k_out, v_out
+}
+
+
+fn (mut st CpuQwen35State) cpu_sgf_prepare(tok &BPETokenizer, prompt string) ! {
+	if !st.kv_rt.opts.sgf || st.kv_rt.num_full_layers == 0 {
+		return
+	}
+	store := storage.new_native_memory_store('')!
+	mut ctrl := kvmod.new_sgf_orbital_controller(st.kv_rt.sgf_cfgs[0], store)
+	keys := ctrl.write_turn('cpu_chat', 0, prompt, '', i64(0), []f64{}, '')
+	st.kv_rt.sgf_stored += keys.len
+	rehydrate := fn [tok] (cand kvmod.OrbitalRecallCandidate, system_prompt string) []kvmod.SgfExactToken {
+		ids := tok.encode(cand.content)
+		mut out := []kvmod.SgfExactToken{cap: ids.len}
+		for i, id in ids {
+			out << kvmod.SgfExactToken{
+				token_id: id
+				true_pos: f64(cand.true_pos) + f64(i)
+			}
+		}
+		return out
+	}
+	mut field := st.kv_rt.sgf_fields[0]
+	n := ctrl.run_turn_lifecycle(mut field, 'cpu_chat', 1, '', prompt, false, rehydrate)
+	st.kv_rt.sgf_rehydrated += n
+	st.kv_rt.sgf_fields[0] = field
+	store.close()
+}
+
+fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State, patch ?&EphemeralWeightPatch, compute_logits bool, mut out_logits []f32) int {
+	if st.kv_rt.fatal_error.len > 0 {
+		return -1
+	}
 	h := m.hidden_size
 	q_dim := m.num_q_heads * m.head_dim
 	kv_dim := m.num_kv_heads * m.head_dim
-	head_group := m.num_q_heads / m.num_kv_heads
 	half_rot := m.rotary_dim / 2
 	gdn_qk_dim := m.gdn_num_k_heads * m.gdn_k_head_dim
 	gdn_v_dim := m.gdn_num_v_heads * m.gdn_v_head_dim
@@ -323,6 +763,10 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 	emb_off := i64(tok_id) * i64(h)
 	for i in 0 .. h {
 		x[i] = cpu_bf16_to_f32(m.embed_tokens[int(emb_off) + i])
+	}
+	st.kv_rt.gdn_branch_hash = st.kv_rt.gdn_branch_hash * u64(1099511628211) + u64(tok_id + 1)
+	if st.kv_rt.opts.aqua && !st.kv_rt.aqua_ready && pos >= 8 {
+		st.cpu_aqua_calibrate(m, pos)
 	}
 
 	for l in 0 .. m.num_layers {
@@ -373,49 +817,123 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				st.k_cache[l][kv_off + i] = k[i]
 				st.v_cache[l][kv_off + i] = v[i]
 			}
-			mut o := []f32{len: q_dim}
-			scale := f32(1.0 / math.sqrt(f64(m.head_dim)))
+			fi := st.kv_rt.full_layer_kv_idx[l]
 			seq_len := pos + 1
-			mut scores := []f32{len: seq_len}
-			for hd in 0 .. m.num_q_heads {
-				kvh := hd / head_group
-				q_off := hd * m.head_dim
-				mut max_s := f32(-1e30)
-				for t in 0 .. seq_len {
-					k_off := t * kv_dim + kvh * m.head_dim
-					mut dot := f32(0.0)
-					for d in 0 .. m.head_dim {
-						dot += q[q_off + d] * st.k_cache[l][k_off + d]
-					}
-					s := dot * scale
-					scores[t] = s
-					if s > max_s {
-						max_s = s
+			layer_input := x.clone()
+			mut k_eff := st.k_cache[l]
+			mut v_eff := st.v_cache[l]
+			if st.kv_rt.opts.any_attention() {
+				k_eff = st.k_cache[l][0..seq_len * kv_dim].clone()
+				v_eff = st.v_cache[l][0..seq_len * kv_dim].clone()
+			}
+			if st.kv_rt.opts.k4v4 {
+				k_eff, v_eff = m.cpu_codec_k4v4(k_eff, v_eff, seq_len)
+			}
+			if st.kv_rt.opts.aqua && st.kv_rt.aqua_ready && fi >= 0 && fi < st.kv_rt.aqua_preds.len {
+				k_eff, v_eff = m.cpu_aqua_apply(mut st, fi, seq_len, k_eff, v_eff)
+			}
+			if st.kv_rt.opts.loop_passes > 1 {
+				mut pools := st.kv_rt.loop_pools.clone()
+				for kvh in 0 .. m.num_kv_heads {
+					k_head := k[kvh * m.head_dim..kvh * m.head_dim + m.head_dim].clone()
+					v_head := v[kvh * m.head_dim..kvh * m.head_dim + m.head_dim].clone()
+					pool_idx := fi * m.num_kv_heads + kvh
+					ring_slots := st.kv_rt.opts.loop_passes - 1
+					for p in 0 .. st.kv_rt.opts.loop_passes {
+						if p == 0 || (pos % ring_slots) == (p - 1) {
+							pools[pool_idx].append_kv(p, pos, k_head, v_head) or {
+								panic('cpu_backend: append_kv: ${err}')
+							}
+						}
+						cnt := pools[pool_idx].kv_entry_count(p) or {
+							panic('cpu_backend: kv_entry_count: ${err}')
+						}
+						if p == 0 {
+							if cnt != pos + 1 {
+								panic('cpu_backend: pass-0 KV entry count mismatch ${cnt} != ${pos + 1}')
+							}
+						} else if cnt > 64 {
+							panic('cpu_backend: SWA ring entry count ${cnt} exceeds window 64')
+						}
 					}
 				}
-				mut sum_e := f32(0.0)
-				for t in 0 .. seq_len {
-					e := f32(math.exp(f64(scores[t] - max_s)))
-					scores[t] = e
-					sum_e += e
+				st.kv_rt.loop_pools = pools
+			}
+			if st.kv_rt.opts.value_index || st.kv_rt.opts.photon {
+				mut lv := [][]f32{len: m.num_kv_heads}
+				for kvh in 0 .. m.num_kv_heads {
+					lv[kvh] = v_eff[pos * kv_dim + kvh * m.head_dim..pos * kv_dim + kvh * m.head_dim + m.head_dim].clone()
 				}
-				inv_s := f32(1.0) / sum_e
-				for t in 0 .. seq_len {
-					p := scores[t] * inv_s
-					v_off := t * kv_dim + kvh * m.head_dim
-					for d in 0 .. m.head_dim {
-						o[q_off + d] += p * st.v_cache[l][v_off + d]
+				mut vix := st.kv_rt.value_idxs.clone()
+				vix[fi].add_token_values(pos, lv) or {
+					panic('cpu_backend: add_token_values: ${err}')
+				}
+				st.kv_rt.value_idxs = vix
+			}
+			if st.kv_rt.opts.photon {
+				if st.kv_rt.hs_wk[fi].len == 0 {
+					mut wk := st.kv_rt.hs_wk.clone()
+					mut wv := st.kv_rt.hs_wv.clone()
+					wk[fi] = cpu_proj_matrix_from_bf16(lw.k_proj, kv_dim, h)
+					wv[fi] = cpu_proj_matrix_from_bf16(lw.v_proj, kv_dim, h)
+					st.kv_rt.hs_wk = wk
+					st.kv_rt.hs_wv = wv
+				}
+				bid := pos / 16
+				if !st.kv_rt.hs_cache.has_block(fi, bid) {
+					st.kv_rt.hs_cache.stash_pruned_block(fi, bid, h_norm) or {
+						eprintln('[cpu_backend] hs_cache stash skipped: ${err}')
 					}
-				}
-				for d in 0 .. m.head_dim {
-					o[q_off + d] *= cpu_sigmoid(gate[q_off + d])
 				}
 			}
+			mut downstream_gdn := false
+			for l2 in l + 1 .. m.num_layers {
+				if !m.layers[l2].is_full_attn {
+					downstream_gdn = true
+					break
+				}
+			}
+			o := m.cpu_attention_forward(l, fi, mut st, q, gate, k_eff, v_eff, pos, seq_len,
+				tok_id, downstream_gdn)
 			attn_out := cpu_bf16_matvec(lw.o_proj, o, h, q_dim)
 			for i in 0 .. h {
 				x[i] += attn_out[i]
 			}
+			if st.kv_rt.opts.photon {
+				logit := (st.kv_rt.photon_gate - 0.5) * 2.0
+				blend := kvmod.photon_fine_skip_blend(layer_input, x, logit) or {
+					panic('cpu_backend: photon_fine_skip_blend: ${err}')
+				}
+				for i in 0 .. h {
+					x[i] = blend.fused[i]
+				}
+			}
 		} else {
+			gslot := st.kv_rt.gdn_layer_slot[l]
+			if st.kv_rt.opts.milestones && gslot >= 0 {
+				mut tbl := st.kv_rt.gdn_tables[gslot]
+				if pos > 0 && ((pos - 1) % tbl.milestone_stride) == 0 {
+					plan := cpu_plan_gdn_milestone_restore(pos, &tbl, st.kv_rt.gdn_branch_hashes) or {
+						st.kv_rt.fatal_error = 'layer ${l}: ${err}'
+						return -1
+					}
+					st.conv_state[l] = plan.checkpoint.conv_state.clone()
+					st.ssm_state[l] = plan.checkpoint.recurrent_state.clone()
+				}
+				removed := tbl.prune_after(pos)
+				if removed > 0 {
+					mut bh := map[int]u64{}
+					for cp in tbl.checkpoints {
+						if cp.token_pos <= pos {
+							bh[cp.token_pos] = cp.prefix_hash
+						}
+					}
+					st.kv_rt.gdn_branch_hashes = bh
+				}
+				mut tbls := st.kv_rt.gdn_tables.clone()
+				tbls[gslot] = tbl
+				st.kv_rt.gdn_tables = tbls
+			}
 			qkv := cpu_bf16_matvec(lw.in_proj_qkv, h_norm, gdn_qkv_dim, h)
 			z := cpu_bf16_matvec(lw.in_proj_z, h_norm, gdn_v_dim, h)
 			a := cpu_bf16_matvec(lw.in_proj_a, h_norm, m.gdn_num_v_heads, h)
@@ -498,6 +1016,45 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 			for i in 0 .. h {
 				x[i] += attn_out[i]
 			}
+			if st.kv_rt.opts.milestones && gslot >= 0 {
+				mut tbl := st.kv_rt.gdn_tables[gslot]
+				if (pos % tbl.milestone_stride) == 0 {
+					ph := st.kv_rt.gdn_branch_hash
+					tbl.record_milestone(pos, ph, st.conv_state[l], st.ssm_state[l]) or {
+						st.kv_rt.fatal_error = 'layer ${l}: GDN milestone record failed: ${err}'
+						return -1
+					}
+					if tbl.checkpoints.len > st.kv_rt.gdn_milestone_cap {
+						keep_from := tbl.checkpoints.len - st.kv_rt.gdn_milestone_cap
+						tbl.checkpoints = tbl.checkpoints[keep_from..].clone()
+					}
+					mut bh := map[int]u64{}
+					for cp in tbl.checkpoints {
+						bh[cp.token_pos] = cp.prefix_hash
+					}
+					st.kv_rt.gdn_branch_hashes = bh
+				}
+				mut tbls := st.kv_rt.gdn_tables.clone()
+				tbls[gslot] = tbl
+				st.kv_rt.gdn_tables = tbls
+			}
+			checksum := kvmod.gdn_checkpoint_checksum(st.conv_state[l], st.ssm_state[l])
+			for p in 0 .. st.kv_rt.opts.loop_passes {
+				pslot := st.kv_rt.loop_state_pool.touch_pass(0, p, 1, u64(checksum)) or {
+					panic('cpu_backend: touch_pass: ${err}')
+				}
+				pinfo := st.kv_rt.loop_state_pool.get_pass(0, p) or {
+					panic('cpu_backend: get_pass: ${err}')
+				}
+				kv_slot := st.kv_rt.loop_state_pool.pass_kv_slot(0, p)
+				page_base := st.kv_rt.loop_state_pool.pass_qsa_page_base(0, p)
+				if kv_slot < 0 || page_base < 0 || !pinfo.dirty {
+					panic('cpu_backend: invalid loop pass state pool slot/page')
+				}
+				if pslot.checksum == u64(checksum) {
+					st.kv_rt.loop_touched += 1
+				}
+			}
 		}
 
 		// SwiGLU MLP with live per-call ephemeral weight patching (base weights strictly immutable)
@@ -525,11 +1082,36 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 			x[i] += mlp_out[i]
 		}
 	}
+	if st.kv_rt.opts.profile && st.kv_rt.profile_samples.len > 0 {
+		profs := kvmod.profile_retrieval_layers_one_pass(st.kv_rt.profile_samples, kvmod.RetrievalProfilerConfig{
+			critical_fraction:   0.25
+			full_top_k_blocks:   4
+			non_critical_blocks: 1
+			drift_weight:        0.7
+			sharpness_weight:    0.3
+		}) or { panic('cpu_backend: profile_retrieval_layers_one_pass: ${err}') }
+		st.kv_rt.layer_profiles = profs
+		st.kv_rt.profile_samples.clear()
+	}
 
 	if !compute_logits {
 		return -1
 	}
 	x_final := cpu_rms_norm_1plus(x, m.final_norm, m.eps)
+	if out_logits.len > 0 {
+		if out_logits.len != m.vocab_size {
+			return -1
+		}
+		// Non-greedy CPU sampling path: materialize f32 logits for the nucleus
+		// sampler (temperature/top_k/top_p).
+		logits := cpu_bf16_matvec(m.lm_head, x_final, m.vocab_size, h)
+		for i in 0 .. m.vocab_size {
+			out_logits[i] = logits[i]
+		}
+		return 0
+	}
+	// Greedy CPU decode: argmax directly from the bf16 lm_head weights without
+	// materializing the full f32 logits vector.
 	return cpu_bf16_argmax(m.lm_head, x_final, m.vocab_size, h)
 }
 
@@ -541,16 +1123,29 @@ pub:
 	ms      i64
 }
 
-fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tokens int, patch ?&EphemeralWeightPatch) CpuGenResult {
+fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tokens int, patch ?&EphemeralWeightPatch) !CpuGenResult {
 	sw := time.new_stopwatch()
 	prompt_ids := tok.encode(prompt)
 	max_seq := prompt_ids.len + max_tokens + 4
-	mut st := new_cpu_qwen35_state(m, max_seq)
+	mut st := new_cpu_qwen35_state(m, max_seq)!
+	st.kv_rt.header_span_start = 0
+	st.kv_rt.header_span_end = if prompt_ids.len >= 4 { 4 } else { prompt_ids.len }
+	st.kv_rt.active_span_start = if prompt_ids.len >= 8 { prompt_ids.len - 8 } else { 0 }
+	st.kv_rt.active_span_end = prompt_ids.len
+	st.kv_rt.has_spans = prompt_ids.len > 0
+	st.cpu_sgf_prepare(tok, prompt)!
 	mut next_tok := 0
+	mut empty_logits := []f32{}
 	for i, tid in prompt_ids {
 		is_last := (i == prompt_ids.len - 1)
-		res := m.forward_token(tid, i, mut st, patch, is_last)
+		res := m.forward_token(tid, i, mut st, patch, is_last, mut empty_logits)
+		if st.kv_rt.fatal_error.len > 0 {
+			return error('cpu_backend: ${st.kv_rt.fatal_error}')
+		}
 		if is_last {
+			if res < 0 {
+				return error('cpu_backend: prompt forward_token failed')
+			}
 			next_tok = res
 		}
 	}
@@ -563,7 +1158,136 @@ fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tok
 		}
 		gen << next_tok
 		pos := prompt_ids.len + step
-		next_tok = m.forward_token(next_tok, pos, mut st, patch, true)
+		next_tok = m.forward_token(next_tok, pos, mut st, patch, true, mut empty_logits)
+		if st.kv_rt.fatal_error.len > 0 {
+			return error('cpu_backend: ${st.kv_rt.fatal_error}')
+		}
+		if next_tok < 0 {
+			return error('cpu_backend: decode forward_token failed')
+		}
+	}
+	return CpuGenResult{
+		tokens:  gen
+		text:    tok.decode(gen)
+		hit_eos: hit_eos
+		ms:      sw.elapsed().milliseconds()
+	}
+}
+
+struct CpuSampleRng {
+mut:
+	s [4]u64
+}
+
+fn cpu_random_seed() !u64 {
+	raw := rand.bytes(8) or { return error('cpu_backend: CSPRNG seed unavailable: ${err}') }
+	if raw.len != 8 {
+		return error('cpu_backend: CSPRNG returned ${raw.len} bytes, expected 8')
+	}
+	mut seed := u64(0)
+	for i in 0 .. 8 {
+		seed |= u64(raw[i]) << u64(i * 8)
+	}
+	if seed == 0 {
+		return error('cpu_backend: CSPRNG returned a zero seed')
+	}
+	return seed
+}
+
+fn new_cpu_sample_rng(seed u64) CpuSampleRng {
+	mut x := seed
+	mut st := [4]u64{}
+	for i in 0 .. 4 {
+		x += u64(0x9e3779b97f4a7c15)
+		mut z := x
+		z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+		z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+		z = z ^ (z >> 31)
+		st[i] = z
+	}
+	return CpuSampleRng{ s: st }
+}
+
+// xoshiro256** generator; returns top 53 bits mapped into [0, 1).
+fn (mut r CpuSampleRng) next_u01() f64 {
+	s := r.s
+	res := (((s[1] * 5) << 7) | ((s[1] * 5) >> 57)) * 9
+	t := s[1] << 17
+	r.s[2] = r.s[2] ^ s[0]
+	r.s[3] = r.s[3] ^ s[1]
+	r.s[1] = r.s[1] ^ r.s[2]
+	r.s[0] = r.s[0] ^ r.s[3]
+	r.s[2] = r.s[2] ^ t
+	r.s[3] = (r.s[3] << 45) | (r.s[3] >> 19)
+	return f64(res >> 11) / f64(u64(1) << 53)
+}
+
+fn cpu_validate_sample_id(id i32, vocab_size int, where string) !int {
+	if id < 0 || int(id) >= vocab_size {
+		return error('cpu_backend: sampler returned invalid token id ${id} (vocab_size=${vocab_size}) during ${where}')
+	}
+	return int(id)
+}
+
+// generate_sampled runs the config-driven non-greedy CPU path: temperature > 0
+// materializes f32 logits and decodes with ext_cpu_sample_logits (top_k/top_p).
+fn (m &CpuQwen35Model) generate_sampled(tok &BPETokenizer, prompt string, max_tokens int, patch ?&EphemeralWeightPatch, temperature f32, top_k int, top_p f32) !CpuGenResult {
+	if math.is_nan(temperature) || math.is_inf(temperature, 0) || temperature <= 0.0 {
+		return error('cpu_backend: generate_sampled requires finite positive temperature, got ${temperature}')
+	}
+	if math.is_nan(top_p) || math.is_inf(top_p, 0) || top_p <= 0.0 || top_p > 1.0 {
+		return error('cpu_backend: generate_sampled requires finite top_p in (0, 1], got ${top_p}')
+	}
+	if top_k < 0 {
+		return error('cpu_backend: generate_sampled requires top_k >= 0, got ${top_k}')
+	}
+	sw := time.new_stopwatch()
+	prompt_ids := tok.encode(prompt)
+	max_seq := prompt_ids.len + max_tokens + 4
+	mut st := new_cpu_qwen35_state(m, max_seq)!
+	st.kv_rt.header_span_start = 0
+	st.kv_rt.header_span_end = if prompt_ids.len >= 4 { 4 } else { prompt_ids.len }
+	st.kv_rt.active_span_start = if prompt_ids.len >= 8 { prompt_ids.len - 8 } else { 0 }
+	st.kv_rt.active_span_end = prompt_ids.len
+	st.kv_rt.has_spans = prompt_ids.len > 0
+	st.cpu_sgf_prepare(tok, prompt)!
+	mut rng := new_cpu_sample_rng(cpu_random_seed()!)
+	mut logits := []f32{len: m.vocab_size}
+	for i, tid in prompt_ids {
+		is_last := (i == prompt_ids.len - 1)
+		ft_res := m.forward_token(tid, i, mut st, patch, is_last, mut logits)
+		if st.kv_rt.fatal_error.len > 0 {
+			return error('cpu_backend: ${st.kv_rt.fatal_error}')
+		}
+		if is_last && ft_res < 0 {
+			return error('cpu_backend: prompt forward_token failed to materialize logits')
+		}
+	}
+	mut next_tok := 0
+	if prompt_ids.len > 0 {
+		u_val := rng.next_u01()
+		sampled_id, _ := ext_cpu_sample_logits(logits, temperature, top_k, top_p, 0.0, u_val)
+		next_tok = cpu_validate_sample_id(sampled_id, m.vocab_size, 'prompt sampling')!
+	}
+	mut gen := []int{cap: max_tokens}
+	mut hit_eos := false
+	for step in 0 .. max_tokens {
+		if next_tok == tok.im_end_id || next_tok == tok.eos_id {
+			hit_eos = true
+			break
+		}
+		gen << next_tok
+		pos := prompt_ids.len + step
+		ft_res2 := m.forward_token(next_tok, pos, mut st, patch, true, mut logits)
+		if st.kv_rt.fatal_error.len > 0 {
+			return error('cpu_backend: ${st.kv_rt.fatal_error}')
+		}
+		if ft_res2 < 0 {
+			return error('cpu_backend: decode forward_token failed to materialize logits')
+		}
+		u_val2 := rng.next_u01()
+		sampled_id, _ := ext_cpu_sample_logits(logits, temperature, top_k, top_p, 0.0, u_val2)
+		next_tok = cpu_validate_sample_id(sampled_id, m.vocab_size, 'decode sampling')!
 	}
 	return CpuGenResult{
 		tokens:  gen
@@ -576,6 +1300,15 @@ fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tok
 pub fn run_cpu_chat(model_dir string, plain_weights string, user_prompt string, max_tokens int, patch_path string) ! {
 	tok := load_bpe_tokenizer(model_dir)!
 	m := load_cpu_qwen35_model('qwen35-cpu', model_dir, plain_weights)!
+	mut reg := CpuModelRegistry{}
+	reg.register('qwen35-cpu', &m)
+	names := reg.list_names()
+	if names.len == 0 {
+		return error('cpu_backend: CpuModelRegistry has no registered models after load')
+	}
+	model_ptr := reg.models[names[0]] or {
+		return error('cpu_backend: registered model ${names[0]} missing from registry map')
+	}
 	mut patch_val := EphemeralWeightPatch{}
 	mut has_p := false
 	if patch_path.len > 0 {
@@ -584,7 +1317,35 @@ pub fn run_cpu_chat(model_dir string, plain_weights string, user_prompt string, 
 	}
 	prompt := '<|im_start|>user\n${user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
 	p_opt := if has_p { ?&EphemeralWeightPatch(&patch_val) } else { ?&EphemeralWeightPatch(none) }
-	res := m.generate_greedy(&tok, prompt, max_tokens, p_opt)
+	gen_cfg := tokenizer.load_generation_config(model_dir)
+	if math.is_nan(gen_cfg.temperature) || math.is_inf(gen_cfg.temperature, 0)
+		|| (gen_cfg.temperature < 0.0 && gen_cfg.temperature != f32(-1.0)) {
+		return error('cpu_backend: invalid generation_config temperature=${gen_cfg.temperature}')
+	}
+	use_sampling := gen_cfg.temperature > 0.0
+	mut top_p := f32(1.0)
+	mut top_k := 0
+	if use_sampling {
+		raw_top_p := gen_cfg.top_p
+		if math.is_nan(raw_top_p) || math.is_inf(raw_top_p, 0) {
+			return error('cpu_backend: invalid generation_config top_p=${raw_top_p}')
+		}
+		if raw_top_p != f32(-1.0) && (raw_top_p <= 0.0 || raw_top_p > 1.0) {
+			return error('cpu_backend: invalid generation_config top_p=${raw_top_p}')
+		}
+		top_p = if raw_top_p > 0.0 { raw_top_p } else { f32(1.0) }
+		if gen_cfg.top_k > 0 {
+			top_k = gen_cfg.top_k
+		}
+		if gen_cfg.repetition_penalty > 0.0 && gen_cfg.repetition_penalty != 1.0 {
+			return error('cpu_backend: generation_config repetition_penalty=${gen_cfg.repetition_penalty} is unsupported by the CPU sampler')
+		}
+	}
+	res := if use_sampling {
+		model_ptr.generate_sampled(&tok, prompt, max_tokens, p_opt, gen_cfg.temperature, top_k, top_p)!
+	} else {
+		model_ptr.generate_greedy(&tok, prompt, max_tokens, p_opt)!
+	}
 	tps := if res.ms > 0 { f64(res.tokens.len) * 1000.0 / f64(res.ms) } else { 0.0 }
 	println('ENGINE_SYNTHESIS_CPU_CHAT tokens=${res.tokens.len} hit_eos=${res.hit_eos} ms=${res.ms} tok_s=${tps:.2f} patched=${has_p}')
 	println('RESPONSE: ${res.text}')

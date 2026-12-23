@@ -149,6 +149,39 @@ pub fn (mut g OutputLoopGuard) push_text_and_check(chunk string) bool {
 			}
 		}
 	}
+	// Runaway malformed tool-call marker storm: consecutive [TOOL_CALLS] headers that
+	// never reach [ARGS] before the next marker. Only fully-delimited segments count so
+	// a valid in-flight marker (whose [ARGS] has not streamed yet) is never flagged.
+	if g.text_tail.len >= 64 && g.text_tail.contains('[TOOL_CALLS]') {
+		mut malformed := 0
+		mut pos := 0
+		for {
+			mi := g.text_tail.index_after('[TOOL_CALLS]', pos) or { break }
+			seg_start := mi + '[TOOL_CALLS]'.len
+			next_m := g.text_tail.index_after('[TOOL_CALLS]', seg_start) or { -1 }
+			if next_m < 0 {
+				break
+			}
+			seg := g.text_tail[seg_start..next_m]
+			if !seg.contains('[ARGS]') {
+				// Legacy `[TOOL_CALLS][{...}]` arrays legitimately have no [ARGS].
+				mut valid_legacy := false
+				seg_trim := seg.trim_space()
+				if seg_trim.starts_with('[') {
+					_, ok := skip_json_value_end(seg_trim, 0, seg_trim.len)
+					valid_legacy = ok
+				}
+				if !valid_legacy {
+					malformed++
+				}
+			}
+			pos = next_m
+		}
+		if malformed >= 4 {
+			g.last_cause = 'malformed_tool_call_marker_storm'
+			return true
+		}
+	}
 	if g.text_tail.len >= 256 {
 		sample := if g.text_tail.len > 512 {
 			g.text_tail[g.text_tail.len - 512..]

@@ -1,6 +1,7 @@
 module loader
 
 import math
+import os
 
 // Native GGUF/split-GGUF & .espack loaders, 37 quant formats,
 // Prism Hadamard rotation, 256-stream rANS, & load-time BF16/MXFP8->FP8/NVFP4 packer.
@@ -13,6 +14,7 @@ pub enum ContainerFormat {
 	safetensors
 	gguf
 	espack
+	fitq
 	q4bin
 }
 
@@ -153,6 +155,9 @@ pub fn detect_container_format(path string) ContainerFormat {
 	if pl.ends_with('.espack') {
 		return .espack
 	}
+	if fitq_is_extension(path) {
+		return .fitq
+	}
 	if pl.ends_with('.q4bin') {
 		return .q4bin
 	}
@@ -160,6 +165,70 @@ pub fn detect_container_format(path string) ContainerFormat {
 		return .safetensors
 	}
 	return .unknown
+}
+
+// detect_container_format_strict is the fail-closed form used by loader entry
+// points: an unrecognized extension is an error, never a silent `.unknown`.
+pub fn detect_container_format_strict(path string) !ContainerFormat {
+	fmt := detect_container_format(path)
+	if fmt == .unknown {
+		return error('unrecognized container format for ${path} (expected .fitq/.gguf/.espack/.q4bin/.safetensors)')
+	}
+	return fmt
+}
+
+// fitq_parse_prefix reads the 16-byte FITQ container prefix and returns the
+// container version (bytes 4..7 little-endian) plus header length (bytes
+// 8..15). Only container version 1 is supported: the version is validated
+// through fitq_parse_container_version (fitq_supported_container_versions), so
+// the declared v2 wire version is rejected fail-closed like any other
+// unsupported version.
+pub struct FitqPrefixInfo {
+pub:
+	version      u32
+	header_bytes u64
+}
+
+pub fn fitq_parse_prefix(head []u8) !FitqPrefixInfo {
+	if head.len < 16 {
+		return error('FITQ container prefix truncated: ${head.len} < 16 bytes')
+	}
+	if !fitq_detect_magic(head) {
+		return error('invalid FITQ magic: expected FITQ, got 0x${head[0]:02x}${head[1]:02x}${head[2]:02x}${head[3]:02x}')
+	}
+	version := rd_u32_le(head, 4)
+	// Version dispatch is delegated to the FITQ core so every entry point uses
+	// one supported-version contract (currently container version 1 only; an
+	// unknown/future version fails closed instead of being misread as v1).
+	_ := fitq_parse_container_version(version) or {
+		return error('unsupported FITQ container version ${version} (supported: ${fitq_supported_container_versions()}; no v2 wire spec is published)')
+	}
+	hlen := rd_u64_le(head, 8)
+	if hlen == 0 {
+		return error('invalid FITQ header length 0')
+	}
+	if hlen > (u64(1) << 40) {
+		return error('FITQ header length ${hlen} exceeds 1 TiB safety cap')
+	}
+	return FitqPrefixInfo{
+		version:      version
+		header_bytes: hlen
+	}
+}
+
+// fitq_detect_container_version_path reads only the 16-byte prefix of a .fitq
+// file and returns the auto-detected container version. Fail-closed.
+pub fn fitq_detect_container_version_path(path string) !u32 {
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	head := f.read_bytes_at(16, 0)
+	if head.len < 16 {
+		return error('FITQ file ${path} shorter than 16-byte container prefix')
+	}
+	info := fitq_parse_prefix(head)!
+	return info.version
 }
 
 // --- Native GGUF v2/v3 & Split-GGUF ---

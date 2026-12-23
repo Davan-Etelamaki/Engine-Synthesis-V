@@ -796,22 +796,40 @@ int main(int argc, char** argv) {
     test_linear_bf16(quick, warmup, iters, stream);
     test_check_finite_accum(quick, warmup, iters, stream);
 
-    // Exact 0-byte VRAM leak proof for GopsLtApi 32 MiB per-(dev, stream) workspace.
+    // Exact 0-byte workspace-lifetime proof for GopsLtApi 32 MiB per-(dev, stream)
+    // workspace. Uses the process-local diffusion workspace accounting oracle
+    // (es_diff_live_workspace_bytes / es_diff_live_lt_handle_count) instead of
+    // device-global cudaMemGetInfo, which is perturbed by concurrent processes
+    // (live inference service, weight-keeper, parallel CUDA proof tests).
     {
-        size_t free_b = 0, total_b = 0, free_a = 0;
+        GuardedBuf<__nv_bfloat16> lx(64 * 128), lw(128 * 128), lb(128), lo(64 * 128);
         cudaStream_t ls = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&ls, cudaStreamNonBlocking));
-        GuardedBuf<__nv_bfloat16> lx(64 * 128), lw(128 * 128), lb(128), lo(64 * 128);
-        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        const size_t total_before = es_diff_live_workspace_bytes(nullptr);
+        const size_t ws_before = es_diff_live_workspace_bytes(ls);
+        const uint32_t handles_before = es_diff_live_lt_handle_count(ls);
         ES_CHECK(es_diff_linear_bf16(lx.cptr(), lw.cptr(), lb.cptr(), lo.ptr(), 64, 128, 128, ls));
+        const size_t ws_during = es_diff_live_workspace_bytes(ls);
+        const uint32_t handles_during = es_diff_live_lt_handle_count(ls);
         CUDA_CHECK(cudaStreamSynchronize(ls));
         es_cublas_release_stream(ls);
         CUDA_CHECK(cudaStreamDestroy(ls));
-        CUDA_CHECK(cudaMemGetInfo(&free_a, &total_b));
-        Err el; el.max_abs = std::fabs(static_cast<double>(static_cast<int64_t>(free_b) - static_cast<int64_t>(free_a)));
-        char lnote[64];
-        std::snprintf(lnote, sizeof(lnote), "delta_bytes=%lld", static_cast<long long>(static_cast<int64_t>(free_a) - static_cast<int64_t>(free_b)));
-        report("linear_bf16_stream_ws_zero_leak", free_a == free_b, el, 0.0, 0.0, lnote);
+        const size_t ws_after = es_diff_live_workspace_bytes(ls);
+        const uint32_t handles_after = es_diff_live_lt_handle_count(ls);
+        const size_t total_after = es_diff_live_workspace_bytes(nullptr);
+        const bool leak_ok = ws_before == 0 && ws_during > 0 && ws_after == 0 &&
+                             handles_before == 0 && handles_during > 0 && handles_after == 0 &&
+                             total_after == total_before;
+        Err el;
+        el.max_abs = leak_ok ? 0.0 : 1.0;
+        char lnote[192];
+        std::snprintf(lnote, sizeof(lnote),
+                      "ws_before=%zu ws_during=%zu ws_after=%zu handles=%u->%u->%u total_delta=%lld",
+                      ws_before, ws_during, ws_after,
+                      static_cast<unsigned>(handles_before), static_cast<unsigned>(handles_during),
+                      static_cast<unsigned>(handles_after),
+                      static_cast<long long>(static_cast<int64_t>(total_after) - static_cast<int64_t>(total_before)));
+        report("linear_bf16_stream_ws_zero_leak", leak_ok, el, 0.0, 0.0, lnote);
     }
 
     es_cublas_release_stream(stream);

@@ -297,7 +297,7 @@ void test_graph_pdl_flush() {
                     "mixed PDL add_deps_flushed failed");
             REQUIRE(flushes == 3, "mixed {0, 1, 0} batch must flush 3 times");
         } else {
-            std::printf("  [UNSUPPORTED_ARCH] mixed PDL graph edge test requires sm_90+ (found sm_%d)\n",
+            std::printf("  sm_%d: exercising default-only PDL graph edge fallback (programmatic edges need sm_90+)\n",
                         cc_major * 10 + cc_minor);
             int32_t types[3] = { 0, 0, 0 };  // Default-only on < sm_90
             REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,

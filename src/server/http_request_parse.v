@@ -2,12 +2,15 @@ module server
 
 import cognition
 import json2
+import kv
 import model
 import multimodal
 import net.http
 import scheduler
 import strings
+import substrate
 import sync.stdatomic
+import time
 import tokenizer
 
 fn parse_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
@@ -137,7 +140,11 @@ fn extract_media_attachment(pm map[string]json2.Any) ?MediaAttachment {
 					data := (sm['data'] or { json2.Any('') }).str().trim_space()
 					return MediaAttachment{
 						kind: 'image'
-						url:  if data.len > 0 { 'data:${mt};base64,${data}' } else { 'data:${mt};base64,' }
+						url:  if data.len > 0 {
+							'data:${mt};base64,${data}'
+						} else {
+							'data:${mt};base64,'
+						}
 					}
 				}
 				if stype == 'url' {
@@ -487,6 +494,10 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 				spans << frame_spans
 			}
 		} else {
+			// The encoder fetches/decodes the URL once and registers the resulting
+			// embedding + SHA-256 cache entry itself (insert_embeds_with_sha256). Raw-cache
+			// insertion is intentionally not required here: it duplicated the base64
+			// fetch/decode and made auxiliary cache capacity a fatal request error.
 			enc := h.opts.model.encode_image_url(att.url)!
 			if h.kernel_watchdog != unsafe { nil } {
 				h.kernel_watchdog.record_vision_call()
@@ -565,19 +576,44 @@ fn extract_grammar_spec(req_map map[string]json2.Any) string {
 
 fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
 	mut p := cognition.SamplerParams{}
-	if v := req_map['temperature'] { if f := parse_finite_f32_any(v) { p.temperature = f } }
-	if v := req_map['top_p'] { if f := parse_finite_f32_any(v) { p.top_p = f } }
-	if 'top_p' !in req_map { if v := req_map['typical_p'] { if f := parse_finite_f32_any(v) { p.top_p = f } } }
-	if v := req_map['top_k'] { if n := parse_strict_int_any(v) { p.top_k = n } }
-	if v := req_map['min_p'] { if f := parse_finite_f32_any(v) { p.min_p = f } }
-	if v := req_map['repetition_penalty'] { if f := parse_finite_f32_any(v) { p.repetition_penalty = f } }
-	if v := req_map['presence_penalty'] { if f := parse_finite_f32_any(v) { p.presence_penalty = f } }
-	if v := req_map['frequency_penalty'] { if f := parse_finite_f32_any(v) { p.frequency_penalty = f } }
-	if v := req_map['seed'] { if s := parse_strict_i64_any(v) { p.seed = s } }
+	if v := req_map['temperature'] {
+		if f := parse_finite_f32_any(v) { p.temperature = f }
+	}
+	if v := req_map['top_p'] {
+		if f := parse_finite_f32_any(v) { p.top_p = f }
+	}
+	if 'top_p' !in req_map {
+		if v := req_map['typical_p'] {
+			if f := parse_finite_f32_any(v) { p.top_p = f }
+		}
+	}
+	if v := req_map['top_k'] {
+		if n := parse_strict_int_any(v) { p.top_k = n }
+	}
+	if v := req_map['min_p'] {
+		if f := parse_finite_f32_any(v) { p.min_p = f }
+	}
+	if v := req_map['repetition_penalty'] {
+		if f := parse_finite_f32_any(v) { p.repetition_penalty = f }
+	}
+	if v := req_map['presence_penalty'] {
+		if f := parse_finite_f32_any(v) { p.presence_penalty = f }
+	}
+	if v := req_map['frequency_penalty'] {
+		if f := parse_finite_f32_any(v) { p.frequency_penalty = f }
+	}
+	if v := req_map['seed'] {
+		if s := parse_strict_i64_any(v) { p.seed = s }
+	}
 	mut has_max_toks := false
 	for mk in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
 		if !has_max_toks {
-			if v := req_map[mk] { if n := parse_strict_int_any(v) { p.max_tokens = n; has_max_toks = true } }
+			if v := req_map[mk] {
+				if n := parse_strict_int_any(v) {
+					p.max_tokens = n
+					has_max_toks = true
+				}
+			}
 		}
 	}
 	if s := req_map['stop'] {
@@ -897,15 +933,31 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 			}
 		}
 	}
-	mut think_budget := (req_map['thinking_budget_tokens'] or { json2.Any(0) }).int()
-	if th_any := req_map['thinking'] {
-		thm := th_any.as_map()
-		if bt := thm['budget_tokens'] {
-			think_budget = bt.int()
+	mut think_budget := 0
+	if tb_any := req_map['thinking_budget_tokens'] {
+		if !(tb_any is json2.Null) {
+			think_budget = parse_strict_int_any(tb_any) or {
+				return error('thinking_budget_tokens must be an integer')
+			}
+			if think_budget < 0 {
+				return error('thinking_budget_tokens must be non-negative')
+			}
 		}
 	}
-	if think_budget < 0 {
-		think_budget = 0
+	if th_any := req_map['thinking'] {
+		if !(th_any is json2.Null) {
+			thm := th_any.as_map()
+			if bt := thm['budget_tokens'] {
+				if !(bt is json2.Null) {
+					think_budget = parse_strict_int_any(bt) or {
+						return error('thinking.budget_tokens must be an integer')
+					}
+					if think_budget < 0 {
+						return error('thinking.budget_tokens must be non-negative')
+					}
+				}
+			}
+		}
 	}
 	grammar_src := extract_grammar_spec(req_map)
 	prompt_lp_n := parse_prompt_logprobs_opt(req_map)
@@ -979,4 +1031,229 @@ fn with_step_header(resp http.Response, esv_step int) http.Response {
 fn (mut h Handler) next_req_id(prefix string) string {
 	seq := stdatomic.add_i64(&h.req_seq, 1)
 	return '${prefix}-${seq}'
+}
+
+// guest_header_requested reports an explicit x-es-guest client header on a live request.
+fn guest_header_requested(req http.Request) bool {
+	raw := (req.header.get_custom('x-es-guest') or {
+		req.header.get_custom('X-Es-Guest') or { '' }
+	}).trim_space().to_lower()
+	return raw == '1' || raw == 'true' || raw == 'yes'
+}
+
+// authenticated_session_stash_key derives the pinned-system-prompt stash key from a
+// verified request credential (signed session cookie, master API key, or recognized
+// scoped API key) and never from arbitrary client-supplied session/run headers. An
+// unauthenticated caller receives no stash key and therefore cannot grow or replace
+// another session's pinned KV pages.
+fn (mut h Handler) authenticated_session_stash_key(req http.Request) string {
+	cookie := extract_session_cookie(req)
+	if cookie.len > 0 && h.cookie_signer.verify_session(cookie, time.now().unix()) {
+		return 'session:${substrate.sha256_hex_str(cookie)}'
+	}
+	presented := extract_presented_api_key(req)
+	if presented.len == 0 {
+		return ''
+	}
+	expected := h.active_api_key()
+	if expected.len > 0 && constant_time_eq(presented, expected) {
+		return 'apikey:${substrate.sha256_hex_str(presented)}'
+	}
+	if h.scoped_auth.is_configured() {
+		recognized, _ := h.scoped_auth.authorize_status(presented, .inference)
+		if recognized {
+			return 'scoped:${substrate.sha256_hex_str(presented)}'
+		}
+	}
+	return ''
+}
+
+// guest_mode_decision evaluates the live guest-mode trigger against active resident
+// sessions in the scheduler (longest resident context) and the request's prompt size.
+fn (mut h Handler) guest_mode_decision(req http.Request, prompt_tokens int, is_utility_route bool) bool {
+	cfg := h.cfg_store.snapshot()
+	mut resident := 0
+	if h.owner != unsafe { nil } && h.sched != unsafe { nil } {
+		mut sched_ref := h.sched
+		mut out_ref := &resident
+		h.owner.run_barrier(fn [sched_ref, mut out_ref] () {
+			mut max_len := 0
+			for j in sched_ref.jobs {
+				if !j.finished && !j.cancelled && !j.faulted && j.seq_len > max_len {
+					max_len = j.seq_len
+				}
+			}
+			unsafe {
+				*out_ref = max_len
+			}
+		})
+	} else if h.sched != unsafe { nil } {
+		h.mu.@lock()
+		for j in h.sched.jobs {
+			if !j.finished && !j.cancelled && !j.faulted && j.seq_len > resident {
+				resident = j.seq_len
+			}
+		}
+		h.mu.unlock()
+	}
+	return kv.should_run_as_guest(kv.GuestModeTriggerInput{
+		prompt_tokens:             prompt_tokens
+		active_resident_tokens:    resident
+		max_context_tokens:        cfg.max_seq_len
+		is_utility_route:          is_utility_route
+		has_explicit_guest_header: guest_header_requested(req)
+	})
+}
+
+// apply_request_guest_and_sys_policy stamps guest-mode and pinned-system-prompt policy
+// onto live request extras before dispatch.
+fn (mut h Handler) apply_request_guest_and_sys_policy(mut extras RequestForwardExtras, req http.Request, prompt_tokens int, sys_tokens int, is_utility_route bool) {
+	if h.guest_mode_decision(req, prompt_tokens, is_utility_route) {
+		extras.guest_request = true
+	}
+	key := h.authenticated_session_stash_key(req)
+	if key.len > 0 && sys_tokens > 0 {
+		extras.sys_stash_key = 'sys:${key}'
+		extras.sys_prompt_tokens = sys_tokens
+	}
+}
+
+// pin_multimodal_request_rows pins live VisionEncoderCache rows for the request so
+// chunked prefill cannot evict an image entry before its visual tokens are consumed.
+fn (mut h Handler) pin_multimodal_request_rows(image_spans []model.ImageEmbedSpan, req_id u64) bool {
+	if req_id == 0 || image_spans.len == 0 {
+		return image_spans.len == 0
+	}
+	if h.opts.model == unsafe { nil } || h.opts.model.vision_enc == unsafe { nil } {
+		eprintln('[engine-synthesis] multimodal pin failed: model/vision cache unavailable (req=${req_id})')
+		return false
+	}
+	mut per_image := map[u64]int{}
+	for sp in image_spans {
+		if sp.img_hash == 0 || sp.num_tokens <= 0 {
+			continue
+		}
+		per_image[sp.img_hash] = (per_image[sp.img_hash] or { 0 }) + sp.num_tokens
+	}
+	if per_image.len == 0 {
+		return true
+	}
+	mut venc := h.opts.model.vision_enc
+	mut ec := &venc.encoder_cache
+	for hash, rows in per_image {
+		if !ec.pin_rows_for_image(hash, req_id, rows) {
+			eprintln('[engine-synthesis] multimodal pin failed: image ${hash:x} not resident in VisionEncoderCache (req=${req_id})')
+			ec.release_request(req_id)
+			return false
+		}
+		if !ec.is_image_pinned(hash) {
+			eprintln('[engine-synthesis] multimodal pin failed: image ${hash:x} pin not reflected (req=${req_id})')
+			ec.release_request(req_id)
+			return false
+		}
+	}
+	return true
+}
+
+// consume_multimodal_rows_progress releases visual rows as chunked prefill advances.
+fn (mut h Handler) consume_multimodal_rows_progress(image_spans []model.ImageEmbedSpan, req_id u64, processed int, mut consumed map[int]int) bool {
+	if req_id == 0 || image_spans.len == 0 {
+		return true
+	}
+	if h.opts.model == unsafe { nil } || h.opts.model.vision_enc == unsafe { nil } {
+		eprintln('[engine-synthesis] multimodal consume failed: model/vision cache unavailable (req=${req_id})')
+		return false
+	}
+	mut venc := h.opts.model.vision_enc
+	mut ec := &venc.encoder_cache
+	for i, sp in image_spans {
+		if sp.img_hash == 0 || sp.num_tokens <= 0 {
+			continue
+		}
+		span_end := sp.start_pos + sp.num_tokens
+		target := if processed >= span_end {
+			sp.num_tokens
+		} else if processed > sp.start_pos {
+			processed - sp.start_pos
+		} else {
+			0
+		}
+		prev := consumed[i] or { 0 }
+		if target > prev {
+			rem := ec.consume_rows_for_image(sp.img_hash, req_id, target - prev) or {
+				eprintln('[engine-synthesis] multimodal consume failed req=${req_id} image=${sp.img_hash:x}: ${err.msg()}')
+				return false
+			}
+			consumed[i] = target
+			mut expected_rem := 0
+			for j, other in image_spans {
+				if other.img_hash == sp.img_hash {
+					expected_rem += other.num_tokens - (consumed[j] or { 0 })
+				}
+			}
+			if rem != expected_rem {
+				eprintln('[engine-synthesis] multimodal consume mismatch req=${req_id} image=${sp.img_hash:x}: remaining=${rem} expected=${expected_rem}')
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// release_multimodal_request_rows drops every remaining pin held by a finished request.
+fn (mut h Handler) release_multimodal_request_rows(req_id u64) {
+	if req_id == 0 || h.opts.model == unsafe { nil } || h.opts.model.vision_enc == unsafe { nil } {
+		return
+	}
+	mut venc := h.opts.model.vision_enc
+	mut ec := &venc.encoder_cache
+	ec.release_request(req_id)
+}
+
+// register_pinned_sys_pages stores the live prompt's leading system-prompt KV pages in
+// the PageTable sys stash keyed by the caller's session stash key.
+fn (mut h Handler) register_pinned_sys_pages(job_id int, prompt_ids []u32, extras RequestForwardExtras) {
+	if job_id < 0 || extras.sys_stash_key.len == 0 || extras.sys_prompt_tokens <= 0
+		|| h.pt == unsafe { nil } {
+		return
+	}
+	mut pt_ref := h.pt
+	mut sched_ref := h.sched
+	key := extras.sys_stash_key
+	sys_toks := extras.sys_prompt_tokens
+	h.run_serialized(fn [mut pt_ref, mut sched_ref, job_id, key, sys_toks, prompt_ids] () {
+		pids := pt_ref.seq_pages[job_id] or { return }
+		if pids.len == 0 {
+			return
+		}
+		ps := if pt_ref.page_size > 0 { pt_ref.page_size } else { 256 }
+		mut n_pages := (sys_toks + ps - 1) / ps
+		if n_pages < 1 {
+			n_pages = 1
+		}
+		if n_pages > pids.len {
+			n_pages = pids.len
+		}
+		mut tok_n := n_pages * ps
+		if tok_n > prompt_ids.len {
+			tok_n = prompt_ids.len
+		}
+		if n_pages == 1 && tok_n > sys_toks {
+			tok_n = sys_toks
+		}
+		if tok_n < 1 {
+			return
+		}
+		mut gdn_slot := -1
+		for j in sched_ref.jobs {
+			if j.id == job_id {
+				gdn_slot = j.gdn_slot
+				break
+			}
+		}
+		_ = pt_ref.stash_pinned_sys(key, pids[..n_pages], prompt_ids[..tok_n], gdn_slot) or {
+			eprintln('[engine-synthesis] warning: pinned sys stash failed for key=${key}: ${err.msg()}')
+			kv.PinnedSysEntry{}
+		}
+	})
 }

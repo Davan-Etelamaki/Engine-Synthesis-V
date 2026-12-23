@@ -192,6 +192,47 @@ fn test_streamed_tool_args_raw_json_empty_and_backslash() {
 	_ := json2.decode[json2.Any](out) or { panic('invalid streamed json: ${out} (${err})') }
 }
 
+fn test_truncated_stream_fallback_emits_no_tool_calls() {
+	tools := [
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:       'get_weather'
+				parameters: '{"type":"object","properties":{"city":{"type":"string"}}}'
+			}
+		},
+	]
+	raw_prefix := '[TOOL_CALLS] [{"name":"get_weather","arguments":{"city":"Paris"}}]'
+	req_map := {
+		'wire_dialect': json2.Any('mistral')
+	}
+
+	// Positive control: the prefix parses into one tool call when capture is intact.
+	mut control_cap := StreamFallbackCapture{}
+	control_cap.append(raw_prefix)
+	control := collect_stream_fallback_tool_calls(mut control_cap, tools, 'stop',
+		[]tokenizer.ChatMessage{}, req_map, false, true, 'req_ok', '/v1/chat/completions')
+	assert control.len == 1
+	assert control[0].name == 'get_weather'
+	assert control_cap.len() == 0
+
+	// Force truncation with the same valid prefix at the start of the capture.
+	mut cap := StreamFallbackCapture{}
+	cap.append(raw_prefix)
+	fill_chunk := '0123456789abcdef'
+	fill_loops := stream_fallback_capture_max_bytes / fill_chunk.len
+	for _ in 0 .. fill_loops {
+		cap.append(fill_chunk)
+	}
+	cap.append('x')
+	assert cap.truncated
+	assert cap.len() == stream_fallback_capture_max_bytes
+	truncated := collect_stream_fallback_tool_calls(mut cap, tools, 'stop',
+		[]tokenizer.ChatMessage{}, req_map, false, true, 'req_trunc', '/v1/chat/completions')
+	assert truncated.len == 0
+	assert cap.len() == 0
+}
+
 fn test_nonstream_choice_post_processing() {
 	tools := [
 		tokenizer.ChatTool{
@@ -346,4 +387,48 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 	p1 := decode_json_object(pargs[1]) or { panic('invalid parallel args[1]: ${pargs[1]} (${err})') }
 	assert (p0['city'] or { json2.Any('') }).str() == 'Rome'
 	assert (p1['city'] or { json2.Any('') }).str() == 'Rome'
+}
+
+fn test_stop_holdback_flush_feeds_marker_parser() {
+	// Stop holdback must release buffered suffix through the marker-aware parser,
+	// not by appending raw text to parser.buf. A completed tool call followed by a
+	// held stop-prefix exercises both the streaming tool parser and the final flush.
+	mut stop_parser := new_bounded_stream_holdback_parser(StreamHoldbackConfig{
+		think_start: ''
+		think_end:   ''
+		tool_start:  ''
+		stop_strs:   ['STOP']
+	})
+	mut parser := cognition.new_streaming_tool_parser()
+	first := stop_parser.feed('hello <tool_call>{"name":"plan_trip","arguments":{"city":"Paris"}}</tool_call>ST')
+	assert !first.stopped
+	mut saw_tool_call := false
+	mut first_text := ''
+	for d in parser.feed(first.content) {
+		if _ := d.tool_call {
+			saw_tool_call = true
+		}
+		first_text += d.content
+	}
+	assert saw_tool_call
+	assert first_text == 'hello '
+	flushed := stop_parser.flush()
+	assert flushed.content == 'ST'
+	mut trailing := ''
+	mut extra_tool := false
+	for d in parser.feed(flushed.content) {
+		if _ := d.tool_call {
+			extra_tool = true
+		}
+		trailing += d.content
+	}
+	assert !extra_tool
+	for d in parser.flush() {
+		if _ := d.tool_call {
+			extra_tool = true
+		}
+		trailing += d.content
+	}
+	assert !extra_tool
+	assert trailing == 'ST'
 }

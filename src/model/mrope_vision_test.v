@@ -721,7 +721,7 @@ fn test_d5_18_multi_vendor_backends_guards_simd_and_peer_graphs() {
 	}, select_runtime_backend(89)) {
 		assert false, 'NVFP4 Seismic plan must be rejected on sm_89'
 	}
-	flags := build_nvrtc_flags(120, true, true)
+	flags := build_nvrtc_flags(120, true, true) or { panic(err) }
 	assert '--gpu-architecture=compute_120a' in flags && '-DES_ENABLE_FP8=1' in flags
 
 	// CPU SIMD dot & RMSNorm mathematical invariants.

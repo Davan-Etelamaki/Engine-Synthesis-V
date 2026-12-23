@@ -45,6 +45,11 @@ fn aqua_alloc_zero(bytes u64) voidptr {
 	return p
 }
 
+fn aqua_device_to_host(dst voidptr, src voidptr, bytes u64, s Stream) {
+	assert memcpy_async(dst, src, bytes, cuda_memcpy_device_to_host, s) == 0
+	assert stream_synchronize(s) == 0
+}
+
 fn test_aqua_kv_predict_quant_dequant_gpu() {
 	assert is_cuda_enabled()
 	s := Stream(unsafe { nil })
@@ -108,12 +113,10 @@ fn test_aqua_kv_predict_quant_dequant_gpu() {
 		d_out, s) == es_ok
 
 	mut h_pred := []u16{len: n_elems}
-	assert memcpy_async(h_pred.data, d_pred, u64(n_elems * 2), cuda_memcpy_device_to_host, s) == 0
-	assert stream_synchronize(s) == 0
+	aqua_device_to_host(h_pred.data, d_pred, u64(n_elems * 2), s)
 	for i in 0 .. n_elems {
 		expected := aqua_f16_bits_to_f32(h_xa[i]) + 0.5
-		got := aqua_f16_bits_to_f32(h_pred[i])
-		assert math.abs(got - expected) < 0.05
+		assert math.abs(aqua_f16_bits_to_f32(h_pred[i]) - expected) < 0.05
 	}
 
 	// 2. Quantize 2-bit residual + 3. Dequantize & reconstruct (both Lloyd-Max and uniform modes)

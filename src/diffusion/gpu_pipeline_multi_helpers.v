@@ -334,6 +334,29 @@ fn dir_has_quant_manifest(dir string) bool {
 
 // resolve_multi_backbone_dir resolves a checkpoint path to its concrete
 // single-file .safetensors path or backbone directory. Enforces default-DENY.
+// release_diffusion_stream releases all per-stream diffusion workspaces/handles
+// and destroys the CUDA stream, then verifies with the process-local diagnostics
+// that zero workspace bytes and zero cublasLt handles remain bound to this stream.
+// A non-zero residual is a teardown leak and fails loudly instead of leaking VRAM.
+// diffusion_stream_teardown_is_clean is the fail-closed predicate used by
+// release_diffusion_stream: any residual workspace bytes or cublasLt handles
+// bound to a destroyed stream is a leak.
+fn diffusion_stream_teardown_is_clean(workspace_bytes u64, cublaslt_handles u32) bool {
+	return workspace_bytes == 0 && cublaslt_handles == 0
+}
+
+pub fn release_diffusion_stream(stream cuda.Stream) {
+	if stream == unsafe { nil } {
+		return
+	}
+	cuda.stream_destroy(stream)
+	ws := cuda.es_diff_live_workspace_bytes(stream)
+	handles := cuda.es_diff_live_lt_handle_count(stream)
+	if !diffusion_stream_teardown_is_clean(ws, handles) {
+		panic('diffusion stream teardown leak: workspace_bytes=${ws} cublaslt_handles=${handles}')
+	}
+}
+
 pub fn resolve_multi_backbone_dir(model_path string) !string {
 	clean := model_path.trim_space()
 	if clean.len == 0 {

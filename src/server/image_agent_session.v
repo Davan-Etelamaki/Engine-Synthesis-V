@@ -155,6 +155,12 @@ fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json s
 	return true
 }
 
+fn emit_agent_sse_checked(mut conn net.TcpConn, event_name string, payload_json string) {
+	if !write_agent_sse_event(mut conn, event_name, payload_json) {
+		eprintln('[image-agent] warn=sse_write_failed event=${event_name}')
+	}
+}
+
 fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, images []ImageAgentAttachment) {
 	mut merged_content := content.trim_space()
 	mut popped_imgs := [][]ImageAgentAttachment{}
@@ -963,11 +969,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 
 	url, model, api_key, allow_nets := read_prompt_assist_config()
 	if url.len == 0 {
-		_ = write_agent_sse_event(mut conn, 'error', '{"code":"prompt_assist_unconfigured","message":"Agent LLM endpoint is not configured"}')
+		emit_agent_sse_checked(mut conn, 'error', '{"code":"prompt_assist_unconfigured","message":"Agent LLM endpoint is not configured"}')
 		return
 	}
 	target := validate_prompt_assist_url_with_policy(url, allow_nets) or {
-		_ = write_agent_sse_event(mut conn, 'error', '{"code":"prompt_assist_invalid_url","message":"Configured LLM endpoint rejected by egress policy"}')
+		emit_agent_sse_checked(mut conn, 'error', '{"code":"prompt_assist_invalid_url","message":"Configured LLM endpoint rejected by egress policy"}')
 		return
 	}
 	session_id := sanitize_agent_session_id(if v := m['session_id'] { v.str() } else { '' })
@@ -987,7 +993,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
 	ref_imgs := parse_agent_reference_images(m) or {
 		detail := sanitize_agent_error_detail(err.msg(), 'Invalid reference image attachment')
-		_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_attachment","error_code":"invalid_attachment","message":${jstr(detail)}}')
+		emit_agent_sse_checked(mut conn, 'error', '{"code":"invalid_attachment","error_code":"invalid_attachment","message":${jstr(detail)}}')
 		return
 	}
 
@@ -1010,11 +1016,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		raw_img := img_v.str().trim_space()
 		if raw_img.len > 0 {
 			px := decode_bounded_image_b64(raw_img, 'agent_base') or {
-				_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_image","message":"Invalid base image payload"}')
+				emit_agent_sse_checked(mut conn, 'error', '{"code":"invalid_image","message":"Invalid base image payload"}')
 				return
 			}
 			rgba := to_rgba_u8(px) or {
-				_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_image","message":"Unsupported image channels"}')
+				emit_agent_sse_checked(mut conn, 'error', '{"code":"invalid_image","message":"Unsupported image channels"}')
 				return
 			}
 			has_new_img = true
@@ -1100,7 +1106,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		sess.turns_since_inspect = 0
 	} else if sess.messages.len == 0 {
 		sess.mu.unlock()
-		_ = write_agent_sse_event(mut conn, 'error', '{"code":"missing_instruction","message":"instruction or user_reply is required"}')
+		emit_agent_sse_checked(mut conn, 'error', '{"code":"missing_instruction","message":"instruction or user_reply is required"}')
 		return
 	}
 	if gv := m['grounding_every_edits'] {
@@ -1143,14 +1149,14 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.status = 'cancelled'
 			staged_cnt := sess.staged.len
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+			emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 			return
 		}
 		if time.sys_mono_now() >= total_deadline_ns {
 			sess.mu.@lock()
 			sess.status = 'error'
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_deadline_exceeded","message":"Agent session exceeded total deadline"}')
+			emit_agent_sse_checked(mut conn, 'error', '{"code":"session_deadline_exceeded","message":"Agent session exceeded total deadline"}')
 			return
 		}
 		turns_run = turn
@@ -1177,7 +1183,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.mu.@lock()
 			sess.status = if code == 'client_disconnected' { 'cancelled' } else { 'error' }
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":${jstr(code)},"message":${jstr(err_msg)}}')
+			emit_agent_sse_checked(mut conn, 'error', '{"code":${jstr(code)},"message":${jstr(err_msg)}}')
 			return
 		}
 		sess.mu.@lock()
@@ -1190,7 +1196,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		if turn_res.finish_reason == 'length' {
 			sess.status = 'error'
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
+			emit_agent_sse_checked(mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
 			return
 		}
 		if turn_res.tool_calls.len == 0 {
@@ -1205,7 +1211,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.status = 'completed'
 			staged_cnt := sess.staged.len
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"completed","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+			emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"completed","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 			return
 		}
 		sess.mu.unlock()
@@ -1224,11 +1230,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				sess.status = 'cancelled'
 				staged_cnt := sess.staged.len
 				sess.mu.unlock()
-				_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 				return
 			}
 			start_summary := summarize_agent_tool_call(tc.name, tc.arguments)
-			_ = write_agent_sse_event(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
+			emit_agent_sse_checked(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
 			t0 := time.sys_mono_now()
 			outcome := if blocked := check_agent_tool_guards(mut sess, tc.name, tc.arguments,
 				turn_diffusion_calls)
@@ -1254,7 +1260,10 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.mu.unlock()
 			eprintln('[image-agent] tool=${tc.name} ok=${outcome.ok} err=${outcome.error_code} ms=${elapsed_ms:.2f} diff_calls=${diff_calls_now}')
 			if tc.name !in ['web_search', 'web_fetch'] {
-				_ = log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
+				tool_log_line := log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
+				if tool_log_line.len == 0 {
+					eprintln('[image-agent] warn=empty_tool_log tool=${tc.name}')
+				}
 			}
 
 			mut staged_id := ''
@@ -1265,7 +1274,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if sl := outcome.staged_layer {
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
-				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)},"png_b64":${jstr(sl.png_b64)}}')
+				emit_agent_sse_checked(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)},"png_b64":${jstr(sl.png_b64)}}')
 				if sl.thumb_b64.len > 0 {
 					batch_visuals << ImageAgentAttachment{
 						b64:   sl.thumb_b64
@@ -1290,10 +1299,10 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				}
 			}
 			if outcome.ui_action_json.len > 0 {
-				_ = write_agent_sse_event(mut conn, 'ui_action', outcome.ui_action_json)
+				emit_agent_sse_checked(mut conn, 'ui_action', outcome.ui_action_json)
 			}
 			err_detail := if outcome.ok { '' } else { outcome.summary }
-			_ = write_agent_sse_event(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)},"error_detail":${jstr(err_detail)}}')
+			emit_agent_sse_checked(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)},"error_detail":${jstr(err_detail)}}')
 			sess.mu.@lock()
 			sess.messages << ImageAgentMessage{
 				role:         'tool'
@@ -1319,8 +1328,8 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				for opt in outcome.ask_options {
 					opt_json << jstr(opt)
 				}
-				_ = write_agent_sse_event(mut conn, 'ask_user', '{"session_id":${jstr(session_id)},"question":${jstr(outcome.ask_question)},"options":[${opt_json.join(',')}],"allow_free_text":${outcome.allow_free_text}}')
-				_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"waiting_user","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+				emit_agent_sse_checked(mut conn, 'ask_user', '{"session_id":${jstr(session_id)},"question":${jstr(outcome.ask_question)},"options":[${opt_json.join(',')}],"allow_free_text":${outcome.allow_free_text}}')
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"waiting_user","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 				return
 			}
 			sess.mu.unlock()
@@ -1362,7 +1371,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	sess.status = 'max_turns'
 	staged_cnt := sess.staged.len
 	sess.mu.unlock()
-	_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+	emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 }
 
 fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {

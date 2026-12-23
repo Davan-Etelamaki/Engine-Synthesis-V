@@ -6,6 +6,12 @@ module cuda
 // Hadamard TC MMA, EXL3 pair codebook, bitplane LM-head, SealKV CPTC10
 fn C.es_had128_tc_mma_f16(x voidptr, y voidptr, pre_scale voidptr, post_scale voidptr, rows i32, cols i32, scale f32, stream voidptr) int
 fn C.es_exl3_pair_codebook_dequant_f16(trellis_bytes voidptr, scales_f16 voidptr, out_f16 voidptr, num_tiles i32, bits_x2 i32, codebook_id i32, global_scale f32, stream voidptr) int
+fn C.es_exlr8_tile_dequant_f32(trellis_bytes voidptr, num_tiles i32, bits_code i32, codebook_id i32, global_scale f32, out_f32 voidptr, stream voidptr) int
+fn C.es_exlr8_tile_dequant_f16(trellis_bytes voidptr, num_tiles i32, bits_code i32, codebook_id i32, scales_f16 voidptr, global_scale f32, out_f16 voidptr, stream voidptr) int
+fn C.es_exlr8_gemv_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, codebook_id i32, layout i32, stream voidptr) int
+fn C.es_exlr8_gemv_had_f16_scratch(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, w_f16_scratch voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, codebook_id i32, layout i32, stream voidptr) int
+fn C.es_exlr8_gemv_had_mixed(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, unit_codebook_ids &u8, num_units i32, unit_axis i32, layout i32, stream voidptr) int
+fn C.es_exlr8_native_unit_dequant_f16(unit_bytes voidptr, store i32, proj i32, hidden_dim i32, out_f16 voidptr, stream voidptr) int
 fn C.es_lmhead_bitplane_prune_f16(x_f16 voidptr, w_planes &u32, row_scales_f16 voidptr, out_logits &f32, out_topk_ids &i32, out_topk_vals &f32, out_survivor_count &i32, vocab_size i32, k_dim i32, top_k i32, softcap f32, stream voidptr) int
 fn C.es_sealkv_cptc10_encode_f16(src_f16 voidptr, out_codes &u8, out_meta_f16 voidptr, num_vecs i32, head_dim i32, stream voidptr) int
 fn C.es_sealkv_cptc10_decode_attn_f16(q_f16 voidptr, sink_k_f16 voidptr, sink_v_f16 voidptr, sealed_k_codes &u8, sealed_k_meta_f16 voidptr, sealed_v_codes &u8, sealed_v_meta_f16 voidptr, ring_k_f16 voidptr, ring_v_f16 voidptr, out_f16 voidptr, seq_len i32, sink_len i32, sealed_tokens i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, stream voidptr) int
@@ -39,6 +45,30 @@ pub fn had128_tc_mma_f16(x voidptr, y voidptr, pre_scale voidptr, post_scale voi
 
 pub fn exl3_pair_codebook_dequant_f16(trellis_bytes voidptr, scales_f16 voidptr, out_f16 voidptr, num_tiles i32, bits_x2 i32, codebook_id i32, global_scale f32, stream Stream) int {
 	return C.es_exl3_pair_codebook_dequant_f16(trellis_bytes, scales_f16, out_f16, num_tiles, bits_x2, codebook_id, global_scale, stream)
+}
+
+pub fn exlr8_tile_dequant_f32(trellis_bytes voidptr, num_tiles i32, bits_code i32, codebook_id i32, global_scale f32, out_f32 voidptr, stream Stream) int {
+	return C.es_exlr8_tile_dequant_f32(trellis_bytes, num_tiles, bits_code, codebook_id, global_scale, out_f32, stream)
+}
+
+pub fn exlr8_tile_dequant_f16(trellis_bytes voidptr, num_tiles i32, bits_code i32, codebook_id i32, scales_f16 voidptr, global_scale f32, out_f16 voidptr, stream Stream) int {
+	return C.es_exlr8_tile_dequant_f16(trellis_bytes, num_tiles, bits_code, codebook_id, scales_f16, global_scale, out_f16, stream)
+}
+
+pub fn exlr8_gemv_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, codebook_id i32, layout i32, stream Stream) int {
+	return C.es_exlr8_gemv_had(x, trellis, suh, svh, work_x, y, rows, k_dim, n_dim, bits_code, codebook_id, layout, stream)
+}
+
+pub fn exlr8_gemv_had_f16_scratch(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, w_f16_scratch voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, codebook_id i32, layout i32, stream Stream) int {
+	return C.es_exlr8_gemv_had_f16_scratch(x, trellis, suh, svh, work_x, w_f16_scratch, y, rows, k_dim, n_dim, bits_code, codebook_id, layout, stream)
+}
+
+pub fn exlr8_gemv_had_mixed(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_code i32, unit_codebook_ids &u8, num_units i32, unit_axis i32, layout i32, stream Stream) int {
+	return C.es_exlr8_gemv_had_mixed(x, trellis, suh, svh, work_x, y, rows, k_dim, n_dim, bits_code, unit_codebook_ids, num_units, unit_axis, layout, stream)
+}
+
+pub fn exlr8_native_unit_dequant_f16(unit_bytes voidptr, store i32, proj i32, hidden_dim i32, out_f16 voidptr, stream Stream) int {
+	return C.es_exlr8_native_unit_dequant_f16(unit_bytes, store, proj, hidden_dim, out_f16, stream)
 }
 
 pub fn lmhead_bitplane_prune_f16(x_f16 voidptr, w_planes &u32, row_scales_f16 voidptr, out_logits &f32, out_topk_ids &i32, out_topk_vals &f32, out_survivor_count &i32, vocab_size i32, k_dim i32, top_k i32, softcap f32, stream Stream) int {

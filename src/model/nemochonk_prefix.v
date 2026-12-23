@@ -305,20 +305,9 @@ fn (mut m Qwen4ExpModel) restore_nc_slot_milestone(slot int, gdn_src voidptr, hi
 			return error('restore_slot_milestone(nemochonk) stream_synchronize failed: rc=${rc_sync}')
 		}
 	}
-	if slot < m.nc.stage_slot_valid.len {
-		m.nc.stage_slot_valid[slot] = false
-	}
+	m.clear_nemochonk_slot_verify_state(slot)
 	if slot < m.nc.mtp_dsa_kv_lens.len {
 		m.nc.mtp_dsa_kv_lens[slot] = 0
-	}
-	if slot < m.nc.pending_mtp_valid.len {
-		m.nc.pending_mtp_valid[slot] = false
-	}
-	if slot < m.nc.pending_mtp_pos.len {
-		m.nc.pending_mtp_pos[slot] = 0
-	}
-	if slot < m.nc.verify_slot_toks.len {
-		m.nc.verify_slot_toks[slot].clear()
 	}
 }
 
@@ -346,24 +335,39 @@ fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, page_si
 	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
 	if m.nc.mtp.active {
 		mtp_len := if sid < m.nc.mtp_dsa_kv_lens.len { m.nc.mtp_dsa_kv_lens[sid] } else { 0 }
-		if mtp_len > start_tok {
-			avail := mtp_len - start_tok
-			mtp_rows = if avail < page_size { avail } else { page_size }
+		// Only the two invariant-preserving coverage shapes are cacheable:
+		//   (1) mtp_len == end_tok            -> full page, pending=false on restore
+		//   (2) mtp_len == end_tok - 1 + pending hidden at end_tok-1
+		//                                       -> pending=true on restore
+		// Any other coverage (a hole behind the page, or a one-row tail with no
+		// pending hidden) cannot be advanced by the next forward and must never
+		// enter the page cache.
+		if mtp_len <= start_tok {
+			return error('export_nc_dsa_page_slice: slot=${sid} page=${page_idx} has no MTP KV coverage (mtp_len=${mtp_len} start_tok=${start_tok})')
 		}
-		if mtp_rows > 0 {
-			mtp_cap := if sid < m.nc.mtp_dsa_slot_caps.len {
-				m.nc.mtp_dsa_slot_caps[sid]
-			} else {
-				0
-			}
-			if start_tok + mtp_rows > mtp_cap {
-				return error('export_nc_dsa_page_slice: slot=${sid} MTP range ${start_tok}..${start_tok + mtp_rows} exceeds mtp_dsa_slot_cap=${mtp_cap}')
-			}
+		avail := mtp_len - start_tok
+		mtp_rows = if avail < page_size { avail } else { page_size }
+		if mtp_rows < page_size && mtp_len != end_tok - 1 {
+			return error('export_nc_dsa_page_slice: slot=${sid} page=${page_idx} partial MTP coverage rows=${mtp_rows} mtp_len=${mtp_len} end_tok=${end_tok} is not restorable')
 		}
-		has_pending_mtp_h = pend_h_bytes > 0 && mtp_rows == page_size - 1
-			&& sid < m.nc.pending_mtp_valid.len && m.nc.pending_mtp_valid[sid]
-			&& sid < m.nc.pending_mtp_pos.len && m.nc.pending_mtp_pos[sid] == end_tok - 1
-			&& sid < m.nc.pending_mtp_h.len && m.nc.pending_mtp_h[sid] != unsafe { nil }
+		mtp_cap := if sid < m.nc.mtp_dsa_slot_caps.len {
+			m.nc.mtp_dsa_slot_caps[sid]
+		} else {
+			0
+		}
+		if start_tok + mtp_rows > mtp_cap {
+			return error('export_nc_dsa_page_slice: slot=${sid} MTP range ${start_tok}..${start_tok + mtp_rows} exceeds mtp_dsa_slot_cap=${mtp_cap}')
+		}
+		if mtp_rows == page_size - 1 {
+			pending_ok := pend_h_bytes > 0 && sid < m.nc.pending_mtp_valid.len
+				&& m.nc.pending_mtp_valid[sid] && sid < m.nc.pending_mtp_pos.len
+				&& m.nc.pending_mtp_pos[sid] == end_tok - 1 && sid < m.nc.pending_mtp_h.len
+				&& m.nc.pending_mtp_h[sid] != unsafe { nil }
+			if !pending_ok {
+				return error('export_nc_dsa_page_slice: slot=${sid} page=${page_idx} partial MTP page rows=${mtp_rows} has no pending_mtp_h at pos ${end_tok - 1} (pending_valid=${sid < m.nc.pending_mtp_valid.len && m.nc.pending_mtp_valid[sid]})')
+			}
+			has_pending_mtp_h = true
+		}
 	}
 	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(m.manifest.cfg, dsa_use_fp8)
 	payload_bytes := nc_dsa_page_payload_bytes(n_dsa, page_size, mtp_rows, has_pending_mtp_h,
@@ -710,6 +714,31 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 		}
 	}
 	skip_toks := page_ids.len * page_size
+	if m.nc.mtp.active && nc_dsa_layer_count(m) > 0 {
+		mut mtp_ok := false
+		if restored_mtp_len == skip_toks {
+			mtp_ok = !restored_pend_valid
+		} else if restored_mtp_len == skip_toks - 1 && skip_toks >= 1 && restored_pend_valid
+			&& restored_pend_pos == skip_toks - 1 {
+			mtp_ok = true
+		}
+		if !mtp_ok {
+			// A restored prefix whose MTP KV coverage is neither full nor a
+			// single pending-hidden tail would leave mtp_dsa_kv_lens behind
+			// dsa_kv_lens with no pending hidden to flush -> every later propose
+			// would skip forever. Reject it so the scheduler falls back to a
+			// clean re-prefill instead of poisoning MTP liveness.
+			m.clear_nemochonk_slot_verify_state(sid)
+			if sid < m.nc.dsa_kv_lens.len {
+				m.nc.dsa_kv_lens[sid] = 0
+			}
+			if sid < m.nc.mtp_dsa_kv_lens.len {
+				m.nc.mtp_dsa_kv_lens[sid] = 0
+			}
+			return error('restore_nc_prefix_pages: MTP KV coverage desync slot=${sid} skip_toks=${skip_toks} restored_mtp_len=${restored_mtp_len} pending_valid=${restored_pend_valid} pending_pos=${restored_pend_pos}')
+		}
+	}
+	m.clear_nemochonk_slot_verify_state(sid)
 	if sid < m.nc.dsa_kv_lens.len {
 		m.nc.dsa_kv_lens[sid] = skip_toks
 	}
@@ -725,9 +754,6 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 		} else {
 			0
 		}
-	}
-	if sid < m.nc.verify_slot_toks.len {
-		m.nc.verify_slot_toks[sid].clear()
 	}
 }
 

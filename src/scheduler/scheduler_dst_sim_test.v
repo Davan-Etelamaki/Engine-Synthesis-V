@@ -245,7 +245,7 @@ fn dst_count_slabs(c &kv.GdnMilestoneCache) (int, int) {
 	for s in c.slabs {
 		if s.in_use {
 			active++
-			assert s.pin_count >= 0, 'negative slab pin_count id=${s.id} pin=${s.pin_count}'
+			assert s.pin_count == 0 || s.pin_count >= 1, 'negative slab pin_count id=${s.id} pin=${s.pin_count}'
 			if s.pin_count > 0 {
 				pinned++
 			}

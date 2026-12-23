@@ -162,15 +162,16 @@ pub:
 @[heap]
 pub struct OwnerLoop {
 mut:
-	inbox       chan OwnerCmd
-	stopped     chan bool
-	alive       bool
-	started     bool
-	stop_sent   i64 // atomic: 1 once stop() has enqueued .shutdown
-	closed_flag i64 // atomic: 1 once shutdown begins or inbox is closed
-	mode        SchedMode
-	step_no     i64 // atomic counter
-	admit_fn    AdmissionFn = unsafe { nil } // always set by new_owner_loop; nil default satisfies the fn-field notice
+	inbox              chan OwnerCmd
+	stopped            chan bool
+	alive              bool
+	started            bool
+	stop_sent          i64 // atomic: 1 once stop() has enqueued .shutdown
+	shutdown_requested i64 // atomic: 1 once stop() requests shutdown (independent of inbox capacity)
+	closed_flag        i64 // atomic: 1 once shutdown begins or inbox is closed
+	mode               SchedMode
+	step_no            i64 // atomic counter
+	admit_fn           AdmissionFn = unsafe { nil } // always set by new_owner_loop; nil default satisfies the fn-field notice
 	// §2 preemption hook, handed to the admission callee per boundary
 	// (C's bridge calls it when admit() flags forced admits past the page
 	// budget). nil => the debt is recorded loop-side only; http.v wires
@@ -210,7 +211,6 @@ mut:
 	ecu_last_action       substrate.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap        OverlapScheduler
-	wiring         &SpecKvWiringState = unsafe { nil }
 	cancelled_wait map[int]bool
 	// Idempotent Receiver (Vernon 2015, Ch. 9, p. 383): tracks bounded retired job ids
 	// so duplicate cancel/preempt/retire signals are strict no-ops without unbounded growth.
@@ -271,14 +271,13 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.retired_jobs = map[int]bool{}
 	o.retired_order = []int{}
 	o.overlap = new_overlap_scheduler()
-	o.wiring = new_spec_kv_wiring_state()
 	o.mode = mode
 	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
 	// page-budget preflight bridge. my_admission fails open to default_admit
 	// when unwired, and the whole OwnerLoop is only constructed behind
 	// ESV_SCHED_OWNER=1 at the http.v seam (§7.2), so toggle-off default is
 	// untouched. Sink enforces the §2 victim law (newest non-checkpointed).
-	o.admit_fn = my_admission
+	o.set_admission_fn(my_admission)
 	o.forced_sink = default_forced_sink
 	o.sched = unsafe { sched }
 	return o
@@ -419,6 +418,11 @@ fn (mut o OwnerLoop) exec_control_job_inline(job ControlJob) ControlJobResult {
 		}
 		.hibernate {
 			flushed = unsafe { o.sched.flush_pending_disk_persistence(0) }
+			unsafe {
+				o.sched.check_runtime_subsystems(0) or {
+					eprintln('[owner_loop] WARN: runtime subsystem check failed: ${err.msg()}')
+				}
+			}
 			detail = 'hibernate_inline_non_draining'
 		}
 	}
@@ -533,6 +537,7 @@ pub fn (mut o OwnerLoop) start() {
 		return
 	}
 	stdatomic.store_i64(&o.stop_sent, 0)
+	stdatomic.store_i64(&o.shutdown_requested, 0)
 	stdatomic.store_i64(&o.closed_flag, 0)
 	o.started = true
 	o.alive = true
@@ -547,19 +552,47 @@ pub fn (mut o OwnerLoop) stop() {
 	if !o.started {
 		return
 	}
-	if stdatomic.add_i64(&o.stop_sent, 1) == 1 {
-		o.inbox_mu.@lock()
-		if !o.is_closed() {
-			select {
-				o.inbox <- OwnerCmd{ kind: .shutdown } {
+	stdatomic.store_i64(&o.shutdown_requested, 1)
+	first := stdatomic.add_i64(&o.stop_sent, 1) == 1
+	deadline := time.sys_mono_now() + 10 * i64(time.second)
+	mut stopped := false
+	for !stopped {
+		if first && !o.is_closed() {
+			o.inbox_mu.@lock()
+			if !o.is_closed() {
+				select {
+					o.inbox <- OwnerCmd{
+						kind: .shutdown
+					} {
+					}
+					else {
+					}
 				}
-				else {
+			}
+			o.inbox_mu.unlock()
+		}
+		select {
+			_ := <-o.stopped {
+				stopped = true
+			}
+			2 * time.millisecond {
+				if time.sys_mono_now() >= deadline {
+					eprintln('[owner_loop] WARN: stop() timed out waiting for owner loop teardown')
+					break
 				}
 			}
 		}
-		o.inbox_mu.unlock()
 	}
-	_ = <-o.stopped
+	if !stopped {
+		return
+	}
+	if res := o.submit_control_job(ControlJob{ kind: .hibernate }) {
+		if !res.ok {
+			eprintln('[owner_loop] WARN: hibernate control job failed on stop: ${res.detail}')
+		}
+	} else {
+		eprintln('[owner_loop] WARN: submit_control_job failed on stop: ${err.msg()}')
+	}
 }
 
 // submit posts a request and returns the created per-job out-channel.
@@ -710,10 +743,14 @@ fn (mut o OwnerLoop) send_frame_nonblocking(ch chan StepOutput, fr StepOutput) b
 // run — the owner loop. ONE thread executes every scheduler mutation.
 fn (mut o OwnerLoop) run() {
 	defer {
+		unsafe {
+			o.sched.clear_forward_fn()
+			o.sched.clear_forward_batch_fn()
+		}
 		o.stopped.close()
 	}
 	for o.alive {
-		if stdatomic.load_i64(&o.stop_sent) > 0 {
+		if stdatomic.load_i64(&o.shutdown_requested) > 0 || stdatomic.load_i64(&o.stop_sent) > 0 {
 			o.alive = false
 			break
 		}
@@ -727,6 +764,11 @@ fn (mut o OwnerLoop) run() {
 			if unsafe { o.sched.pending_disk_persists.len > 0 } {
 				unsafe { o.sched.flush_pending_disk_persistence(1) }
 				continue
+			}
+			if stdatomic.load_i64(&o.shutdown_requested) > 0
+				|| stdatomic.load_i64(&o.stop_sent) > 0 {
+				o.alive = false
+				break
 			}
 			// Idle: block on inbox receive instead of busy-polling.
 			cmd := <-o.inbox or {
@@ -844,13 +886,6 @@ fn (mut o OwnerLoop) run() {
 		}
 		_ = o.overlap.prepare_next(ctx.step_index, o.stage_pre_buf, o.stage_dec_buf,
 			draft_width_ceiling(&ctx, unsafe { o.sched }), ctx.cfg.mtp_draft_tokens > 0, acc_rate)
-		if o.wiring != unsafe { nil } {
-			o.wiring.on_stage_batch(ctx.step_index, o.stage_pre_buf.len, o.stage_dec_buf.len,
-				acc_rate)
-			ps_wire := if ctx.cfg.page_size > 0 { ctx.cfg.page_size } else { 16 }
-			o.wiring.on_step_boundary(stdatomic.load_i64(&o.step_no), ps_wire,
-				o.stage_pre_buf.len + o.stage_dec_buf.len)
-		}
 		// 4. Drive exactly one step using the boundary's single config snapshot.
 		outs := unsafe { o.sched.step_batch_with_cfg(ctx.cfg) } or {
 			step_err := err.msg()
@@ -877,9 +912,6 @@ fn (mut o OwnerLoop) run() {
 		// 5. Distribute frames non-blockingly to per-job out-channels; retire
 		//    finished jobs (owner-side close, I3).
 		cur_step := o.step_index()
-		if o.wiring != unsafe { nil } {
-			o.wiring.on_step_outputs(cur_step, outs)
-		}
 		for out in outs {
 			mut fr := out
 			fr.step_index = cur_step
@@ -959,6 +991,10 @@ fn (mut o OwnerLoop) coalesce_idle_submit_burst(window_ns i64) {
 	}
 	deadline := time.sys_mono_now() + window_ns
 	for o.alive && time.sys_mono_now() < deadline {
+		if stdatomic.load_i64(&o.shutdown_requested) > 0 || stdatomic.load_i64(&o.stop_sent) > 0 {
+			o.alive = false
+			return
+		}
 		mut got_cmd := false
 		select {
 			next_cmd := <-o.inbox {
@@ -982,6 +1018,10 @@ fn (mut o OwnerLoop) drain_inbox() bool {
 	mut drained := false
 	mut keep_going := true
 	for keep_going {
+		if stdatomic.load_i64(&o.shutdown_requested) > 0 || stdatomic.load_i64(&o.stop_sent) > 0 {
+			o.alive = false
+			break
+		}
 		select {
 			cmd := <-o.inbox {
 				drained = true

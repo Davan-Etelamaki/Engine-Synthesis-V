@@ -120,39 +120,155 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+_rr_files=()
+
+collect_repo_files() {
+    local dir="$1" prefix="$2" mode="$3"
+    local -a entries=()
+    local entry="" base="" include=0
+    [[ -d "${dir}" ]] || return 0
+    entries=("${dir}"/*)
+    for entry in "${entries[@]}"; do
+        base="${entry##*/}"
+        if [[ -d "${entry}" && ! -L "${entry}" ]]; then
+            [[ "${mode}" == "css_top" ]] && continue
+            collect_repo_files "${entry}" "${prefix}${base}/" "${mode}"
+            continue
+        fi
+        [[ -f "${entry}" && ! -L "${entry}" ]] || continue
+        include=0
+        case "${mode}" in
+            vch)
+                [[ "${base}" == *.v || "${base}" == *.c || "${base}" == *.h ]] && include=1
+                ;;
+            css_top)
+                [[ "${base}" == *.css ]] && include=1
+                ;;
+            scripts_all)
+                [[ "${base}" != *.tmp && "${base}" != *.log && "${base}" != *.pyc ]] && include=1
+                ;;
+            docs_all)
+                [[ "${base}" != *.tmp && "${base}" != *.log ]] && include=1
+                ;;
+            kernels_cuda)
+                [[ "${base}" == *.cu || "${base}" == *.cuh || "${base}" == *.h ]] && include=1
+                ;;
+            kernels_include)
+                [[ "${base}" == *.h || "${base}" == *.cuh ]] && include=1
+                ;;
+            kernels_c)
+                [[ "${base}" == *.c ]] && include=1
+                ;;
+            tests_all)
+                case "${base}" in
+                    *.cu|*.cuh|*.v|*.c|*.h|*.sh|*.json) include=1 ;;
+                esac
+                ;;
+        esac
+        if [[ "${include}" -eq 1 ]]; then
+            _rr_files+=("${prefix}${base}")
+        fi
+    done
+}
+
+sort_unique_c() {
+    local -n _arr_ref="$1"
+    local _n="${#_arr_ref[@]}" _i=0 _j=0 _gap=1 _tmp="" _prev_idx=0
+    local LC_ALL=C
+    if (( _n < 2 )); then
+        if (( _n == 0 )); then
+            _arr_ref=()
+        fi
+        return 0
+    fi
+    local -a _a=("${_arr_ref[@]}")
+    while (( _gap < _n )); do
+        _gap=$((_gap * 2))
+    done
+    while (( _gap > 1 )); do
+        _gap=$((_gap / 2))
+        for (( _i = _gap; _i < _n; _i++ )); do
+            _tmp="${_a[_i]}"
+            _j=${_i}
+            while (( _j >= _gap )); do
+                _prev_idx=$((_j - _gap))
+                [[ "${_tmp}" < "${_a[_prev_idx]}" ]] || break
+                _a[_j]="${_a[_prev_idx]}"
+                _j=${_prev_idx}
+            done
+            _a[_j]="${_tmp}"
+        done
+    done
+    local -a _uniq=()
+    local _have=0
+    _prev=""
+    for (( _i = 0; _i < _n; _i++ )); do
+        if (( _have == 0 )) || [[ "${_a[_i]}" != "${_prev}" ]]; then
+            _uniq+=("${_a[_i]}")
+            _prev="${_a[_i]}"
+            _have=1
+        fi
+    done
+    _arr_ref=("${_uniq[@]}")
+}
+
+sha256_file_hex() {
+    local file="$1" out=""
+    out="$(sha256sum -- "${file}")" || return 1
+    printf '%s\n' "${out%% *}"
+}
+
 compute_source_tree_hash() {
     local repo="$1" tmp_dir="" list_file="" tree_hash=""
     [[ -d "${repo}" ]] || { echo "FAIL [review_receipt] repo directory not found: ${repo}" >&2; return 1; }
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/rr_hash.XXXXXX")"
     RR_TMP_DIRS+=("${tmp_dir}")
     list_file="${tmp_dir}/files.list"
-    {
-        [[ -d "${repo}/src" ]] && (cd "${repo}" && find src -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \))
-        [[ -f "${repo}/web/admin.html" ]] && printf '%s\n' "web/admin.html"
-        [[ -f "${repo}/web/admin.js" ]] && printf '%s\n' "web/admin.js"
-        [[ -d "${repo}/web" ]] && (cd "${repo}" && find web -maxdepth 1 -type f -name '*.css')
-        [[ -d "${repo}/tools" ]] && (cd "${repo}" && find tools -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \))
-        [[ -d "${repo}/scripts" ]] && (cd "${repo}" && find scripts -type f ! -name '*.tmp' ! -name '*.log' ! -name '*.pyc')
-        [[ -d "${repo}/docs" ]] && (cd "${repo}" && find docs -type f ! -name '*.tmp' ! -name '*.log')
-        [[ -d "${repo}/.agents/rules" ]] && (cd "${repo}" && find .agents/rules -type f ! -name '*.tmp' ! -name '*.log')
-        [[ -f "${repo}/AGENTS.md" ]] && printf '%s\n' "AGENTS.md"
-        [[ -d "${repo}/kernels/cuda" ]] && (cd "${repo}" && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' \))
-        [[ -d "${repo}/kernels/include" ]] && (cd "${repo}" && find kernels/include -type f \( -name '*.h' -o -name '*.cuh' \))
-        [[ -d "${repo}/kernels" ]] && (cd "${repo}" && find kernels -type f -name '*.c')
-        [[ -d "${repo}/tests" ]] && (cd "${repo}" && find tests -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.v' -o -name '*.c' -o -name '*.h' -o -name '*.sh' -o -name '*.json' \))
-        if [[ -f "${repo}/Makefile" ]]; then
-            printf '%s\n' "Makefile"
-        fi
-    } | LC_ALL=C sort -u > "${list_file}"
-    [[ -s "${list_file}" ]] || { echo "FAIL [review_receipt] no hashable source files found in ${repo}" >&2; return 1; }
-    tree_hash="$(
-        cd "${repo}"
-        xargs -d '\n' sha256sum < "${list_file}" \
-            | awk '{ h = $1; sub(/^[^ ]+[ ]+/, ""); print $0 " " h }' \
-            | LC_ALL=C sort \
-            | sha256sum \
-            | awk '{print $1}'
-    )"
+    local old_nullglob=0 old_dotglob=0
+    if shopt -q nullglob; then old_nullglob=1; fi
+    if shopt -q dotglob; then old_dotglob=1; fi
+    shopt -s nullglob dotglob
+    _rr_files=()
+    collect_repo_files "${repo}/src" "src/" "vch"
+    [[ -f "${repo}/web/admin.html" ]] && _rr_files+=("web/admin.html")
+    [[ -f "${repo}/web/admin.js" ]] && _rr_files+=("web/admin.js")
+    collect_repo_files "${repo}/web" "web/" "css_top"
+    collect_repo_files "${repo}/tools" "tools/" "vch"
+    collect_repo_files "${repo}/scripts" "scripts/" "scripts_all"
+    collect_repo_files "${repo}/docs" "docs/" "docs_all"
+    collect_repo_files "${repo}/.agents/rules" ".agents/rules/" "docs_all"
+    [[ -f "${repo}/AGENTS.md" ]] && _rr_files+=("AGENTS.md")
+    collect_repo_files "${repo}/kernels/cuda" "kernels/cuda/" "kernels_cuda"
+    collect_repo_files "${repo}/kernels/include" "kernels/include/" "kernels_include"
+    collect_repo_files "${repo}/kernels" "kernels/" "kernels_c"
+    collect_repo_files "${repo}/tests" "tests/" "tests_all"
+    if [[ -f "${repo}/Makefile" ]]; then
+        _rr_files+=("Makefile")
+    fi
+    if [[ "${old_nullglob}" -eq 0 ]]; then shopt -u nullglob; fi
+    if [[ "${old_dotglob}" -eq 0 ]]; then shopt -u dotglob; fi
+    local -a files=("${_rr_files[@]}")
+    sort_unique_c files
+    [[ "${#files[@]}" -gt 0 ]] || { echo "FAIL [review_receipt] no hashable source files found in ${repo}" >&2; return 1; }
+    printf '%s\n' "${files[@]}" > "${list_file}"
+    local -a hashes=() entries=()
+    local chunk_size=200 idx=0 raw="" line="" h=""
+    while (( idx < ${#files[@]} )); do
+        local -a chunk=("${files[@]:idx:chunk_size}")
+        raw="$(cd "${repo}" && sha256sum -- "${chunk[@]}")"
+        while IFS= read -r line; do
+            h="${line:0:64}"
+            hashes+=("${h}")
+        done <<< "${raw}"
+        idx=$((idx + chunk_size))
+    done
+    [[ "${#hashes[@]}" -eq "${#files[@]}" ]] || { echo "FAIL [review_receipt] sha256sum output count mismatch in ${repo}" >&2; return 1; }
+    for (( idx = 0; idx < ${#files[@]}; idx++ )); do
+        entries+=("${files[idx]} ${hashes[idx]}")
+    done
+    sort_unique_c entries
+    tree_hash="$(printf '%s\n' "${entries[@]}" | sha256sum)"
+    tree_hash="${tree_hash%% *}"
     rm -rf "${tmp_dir}"
     [[ "${tree_hash}" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL [review_receipt] invalid computed hash: '${tree_hash}'" >&2; return 1; }
     printf '%s\n' "${tree_hash}"
@@ -164,7 +280,7 @@ compute_checklist_hash() {
         echo "FAIL [review_receipt] missing or empty checklist: ${checklist_path}" >&2
         return 1
     fi
-    checklist_hash="$(sha256sum "${checklist_path}" | awk '{print $1}')"
+    checklist_hash="$(sha256_file_hex "${checklist_path}")"
     if [[ ! "${checklist_hash}" =~ ^[0-9a-f]{64}$ ]]; then
         echo "FAIL [review_receipt] invalid checklist sha256: '${checklist_hash}'" >&2
         return 1
@@ -250,6 +366,92 @@ verify_bound_verify_receipt() {
         echo "FAIL [review_receipt] verify receipt tests_ok must be true" >&2
         return 1
     fi
+    local vr_mode=""
+    vr_mode="$(jq -r 'if (.mode | type == "string") then .mode else "" end' "${verify_path}")"
+    if [[ "${vr_mode}" != "required" ]]; then
+        echo "FAIL [review_receipt] verify receipt mode is '${vr_mode}' (expected required)" >&2
+        return 1
+    fi
+    if ! jq -e '.include_cuda == true' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt include_cuda must be true" >&2
+        return 1
+    fi
+    if ! jq -e '.cuda_proofs == true' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt cuda_proofs must be true" >&2
+        return 1
+    fi
+    if ! jq -e '.full_coverage_ok == true' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt full_coverage_ok must be true" >&2
+        return 1
+    fi
+    if ! jq -e '.kernel_spills_ok == true' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt kernel_spills_ok must be true" >&2
+        return 1
+    fi
+    if ! jq -e '(.test_count | type == "number") and (.test_count | floor == .) and (.test_count > 0)' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt test_count must be an integer > 0" >&2
+        return 1
+    fi
+    if ! jq -e '(.gpu_test_count | type == "number") and (.gpu_test_count | floor == .) and (.gpu_test_count > 0)' >/dev/null 2>&1 < "${verify_path}"; then
+        echo "FAIL [review_receipt] verify receipt gpu_test_count must be an integer > 0" >&2
+        return 1
+    fi
+    local cov_field="" cov_sha="" cov_art="" cov_live_sha=""
+    for cov_field in cpu_line_coverage_ok v_cuda_symbol_coverage_ok full_coverage_gate_ok full_coverage_ok; do
+        if ! jq -e --arg f "${cov_field}" '.[$f] == true' >/dev/null 2>&1 < "${verify_path}"; then
+            echo "FAIL [review_receipt] verify receipt ${cov_field} must be true" >&2
+            return 1
+        fi
+    done
+    for cov_art in "cpu_line_coverage_report_sha256:latest_cpu_line_coverage_report.txt" "v_cuda_symbol_coverage_report_sha256:latest_v_cuda_symbol_coverage_report.txt" "full_coverage_gate_report_sha256:latest_full_coverage_gate_report.txt"; do
+        cov_field="${cov_art%%:*}"
+        cov_art="${cov_art#*:}"
+        cov_sha="$(jq -r --arg f "${cov_field}" 'if (.[$f] | type == "string") then .[$f] else "" end' "${verify_path}")"
+        if [[ ! "${cov_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "FAIL [review_receipt] verify receipt missing/invalid ${cov_field}" >&2
+            return 1
+        fi
+        if [[ ! -f "${repo}/.reviews/${cov_art}" ]]; then
+            echo "FAIL [review_receipt] missing executed coverage artifact: .reviews/${cov_art}" >&2
+            return 1
+        fi
+        cov_live_sha="$(sha256_file_hex "${repo}/.reviews/${cov_art}")"
+        if [[ ! "${cov_live_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "FAIL [review_receipt] invalid coverage artifact sha256 for ${cov_art}: '${cov_live_sha}'" >&2
+            return 1
+        fi
+        if [[ "${cov_sha}" != "${cov_live_sha}" ]]; then
+            echo "FAIL [review_receipt] coverage artifact hash mismatch for ${cov_art} (receipt=${cov_sha:0:12}, live=${cov_live_sha:0:12})" >&2
+            return 1
+        fi
+        if [[ ! -s "${repo}/.reviews/${cov_art}" ]]; then
+            echo "FAIL [review_receipt] empty coverage artifact: .reviews/${cov_art}" >&2
+            return 1
+        fi
+    done
+    local spill_sha="" spill_live_sha=""
+    spill_sha="$(jq -r 'if (.kernel_spills_report_sha256 | type == "string") then .kernel_spills_report_sha256 else "" end' "${verify_path}")"
+    if [[ ! "${spill_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "FAIL [review_receipt] verify receipt missing/invalid kernel_spills_report_sha256" >&2
+        return 1
+    fi
+    if [[ ! -f "${repo}/.reviews/latest_kernel_spills_report.txt" ]]; then
+        echo "FAIL [review_receipt] missing executed kernel spills artifact: .reviews/latest_kernel_spills_report.txt" >&2
+        return 1
+    fi
+    if [[ ! -s "${repo}/.reviews/latest_kernel_spills_report.txt" ]]; then
+        echo "FAIL [review_receipt] empty kernel spills artifact: .reviews/latest_kernel_spills_report.txt" >&2
+        return 1
+    fi
+    spill_live_sha="$(sha256_file_hex "${repo}/.reviews/latest_kernel_spills_report.txt")"
+    if [[ ! "${spill_live_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "FAIL [review_receipt] invalid kernel spills artifact sha256: '${spill_live_sha}'" >&2
+        return 1
+    fi
+    if [[ "${spill_sha}" != "${spill_live_sha}" ]]; then
+        echo "FAIL [review_receipt] kernel spills artifact hash mismatch for latest_kernel_spills_report.txt (receipt=${spill_sha:0:12}, live=${spill_live_sha:0:12})" >&2
+        return 1
+    fi
     vr_hash="$(jq -r 'if (.source_tree_sha256 | type == "string") then .source_tree_sha256 else "" end' "${verify_path}")"
     if [[ ! "${vr_hash}" =~ ^[0-9a-f]{64}$ ]]; then
         echo "FAIL [review_receipt] verify receipt missing/invalid source_tree_sha256" >&2
@@ -275,9 +477,77 @@ verify_bound_verify_receipt() {
         echo "FAIL [review_receipt] verify receipt expired (age=${vr_age}s > max_age=${max_age_sec}s)" >&2
         return 1
     fi
-    vr_sha="$(sha256sum "${verify_path}" | awk '{print $1}')"
+    vr_sha="$(sha256_file_hex "${verify_path}")"
     [[ "${vr_sha}" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL [review_receipt] invalid verify receipt sha256: '${vr_sha}'" >&2; return 1; }
     printf '%s\n' "${vr_sha}"
+}
+
+verify_bound_e2e_receipt() {
+    local repo="$1" max_age_sec="$2" expected_tree_hash="$3"
+    local e2e_path="${repo}/.reviews/latest_e2e_receipt.json"
+    local er_verdict="" er_hash="" er_ts="" now_epoch="" er_age=0 er_sha=""
+    if [[ ! -f "${e2e_path}" ]]; then
+        echo "FAIL [review_receipt] missing bound e2e receipt: ${e2e_path}" >&2
+        return 1
+    fi
+    jq -e 'type == "object"' >/dev/null 2>&1 < "${e2e_path}" \
+        || { echo "FAIL [review_receipt] invalid JSON in e2e receipt: ${e2e_path}" >&2; return 1; }
+    er_verdict="$(jq -r 'if (.verdict | type == "string") then .verdict else "" end' "${e2e_path}")"
+    if [[ "${er_verdict}" != "GREEN" ]]; then
+        echo "FAIL [review_receipt] e2e receipt verdict is '${er_verdict}' (expected GREEN)" >&2
+        return 1
+    fi
+    local er_script="" er_mode=""
+    er_script="$(jq -r 'if (.script | type == "string") then .script else "" end' "${e2e_path}")"
+    if [[ "${er_script}" != "scripts/e2e_verify.sh" ]]; then
+        echo "FAIL [review_receipt] e2e receipt script is '${er_script}' (expected scripts/e2e_verify.sh)" >&2
+        return 1
+    fi
+    er_mode="$(jq -r 'if (.mode | type == "string") then .mode else "" end' "${e2e_path}")"
+    if [[ "${er_mode}" != "all" ]]; then
+        echo "FAIL [review_receipt] e2e receipt mode is '${er_mode}' (expected all: full live e2e gate run)" >&2
+        return 1
+    fi
+    if ! jq -e '(.pass_count | type == "number") and (.pass_count | floor == .) and (.pass_count > 0)' >/dev/null 2>&1 < "${e2e_path}"; then
+        echo "FAIL [review_receipt] e2e receipt pass_count must be an integer > 0 (no executed gates)" >&2
+        return 1
+    fi
+    if ! jq -e '(.fail_count | type == "number") and (.fail_count == 0)' >/dev/null 2>&1 < "${e2e_path}"; then
+        echo "FAIL [review_receipt] e2e receipt fail_count must be 0" >&2
+        return 1
+    fi
+    if ! jq -e '(.skip_count | type == "number") and (.skip_count == 0)' >/dev/null 2>&1 < "${e2e_path}"; then
+        echo "FAIL [review_receipt] e2e receipt skip_count must be 0 (skips are not passing proof)" >&2
+        return 1
+    fi
+    er_hash="$(jq -r 'if (.source_tree_sha256 | type == "string") then .source_tree_sha256 else "" end' "${e2e_path}")"
+    if [[ ! "${er_hash}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "FAIL [review_receipt] e2e receipt missing/invalid source_tree_sha256" >&2
+        return 1
+    fi
+    if [[ "${er_hash}" != "${expected_tree_hash}" ]]; then
+        echo "FAIL [review_receipt] e2e receipt source_tree_sha256 mismatch (e2e=${er_hash:0:12}, live=${expected_tree_hash:0:12})" >&2
+        return 1
+    fi
+    er_ts="$(jq -r 'if (.timestamp_unix | type == "number" and floor == .) then (.timestamp_unix | tostring) else "" end' "${e2e_path}")"
+    if [[ ! "${er_ts}" =~ ^[0-9]+$ ]]; then
+        echo "FAIL [review_receipt] e2e receipt missing/invalid timestamp_unix" >&2
+        return 1
+    fi
+    now_epoch="$(date +%s)"
+    if [[ "${er_ts}" -gt $((now_epoch + 60)) ]]; then
+        echo "FAIL [review_receipt] e2e receipt timestamp is in the future (ts=${er_ts}, now=${now_epoch})" >&2
+        return 1
+    fi
+    er_age=$((now_epoch - er_ts))
+    [[ "${er_age}" -lt 0 ]] && er_age=0
+    if [[ "${er_age}" -gt "${max_age_sec}" ]]; then
+        echo "FAIL [review_receipt] e2e receipt expired (age=${er_age}s > max_age=${max_age_sec}s)" >&2
+        return 1
+    fi
+    er_sha="$(sha256_file_hex "${e2e_path}")"
+    [[ "${er_sha}" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL [review_receipt] invalid e2e receipt sha256: '${er_sha}'" >&2; return 1; }
+    printf '%s\n' "${er_sha}"
 }
 
 cmd_stamp() {
@@ -289,7 +559,22 @@ cmd_stamp() {
     [[ "${findings}" -eq 0 ]] || { echo "FAIL [review_receipt] refusing findings_count=${findings} (must be 0)" >&2; return 1; }
     [[ "${cuda_pass}" -eq 1 ]] || { echo "FAIL [review_receipt] refusing cuda-pass=${cuda_pass} (must be 1)" >&2; return 1; }
     [[ "${live_pass}" -eq 1 ]] || { echo "FAIL [review_receipt] refusing live-behavioral-pass=${live_pass} (must be 1)" >&2; return 1; }
-    local domains_json="" checklist_hash="" domain_count=0 verify_receipt_sha=""
+    if [[ -d "${repo}/.git" || -f "${repo}/.git" ]]; then
+        local git_status=""
+        if ! git_status="$(git -C "${repo}" status --porcelain)"; then
+            echo "FAIL [review_receipt] git status failed in ${repo}" >&2
+            return 1
+        fi
+        if [[ -n "${git_status}" ]]; then
+            echo "FAIL [review_receipt] refusing to stamp dirty git working tree (commit or clean first)" >&2
+            local git_line=""
+            while IFS= read -r git_line; do
+                printf '  %s\n' "${git_line}" >&2
+            done <<< "${git_status}"
+            return 1
+        fi
+    fi
+    local domains_json="" checklist_hash="" domain_count=0 verify_receipt_sha="" e2e_receipt_sha=""
     domains_json="$(resolve_domains_json "${domains_csv}" "${all_domains}")"
     checklist_hash="$(compute_checklist_hash "${repo}")"
     domain_count="$(jq -r 'length' <<< "${domains_json}")"
@@ -298,25 +583,42 @@ cmd_stamp() {
     RR_TMP_FILES+=("${tmp_path}")
     tree_hash="$(compute_source_tree_hash "${repo}")"
     verify_receipt_sha="$(verify_bound_verify_receipt "${repo}" "${MAX_AGE_SEC}" "${tree_hash}")"
+    e2e_receipt_sha="$(verify_bound_e2e_receipt "${repo}" "${MAX_AGE_SEC}" "${tree_hash}")"
+    local cuda_gpu_test_pass_json="false"
+    if jq -e '.include_cuda == true and .cuda_proofs == true and .tests_ok == true and (.gpu_test_count | type == "number") and (.gpu_test_count > 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_verify_receipt.json"; then
+        cuda_gpu_test_pass_json="true"
+    else
+        echo "FAIL [review_receipt] bound verify receipt does not attest include_cuda && cuda_proofs && tests_ok && gpu_test_count>0" >&2
+        return 1
+    fi
+    local live_behavioral_pass_json="false"
+    if jq -e '.verdict == "GREEN" and .mode == "all" and .script == "scripts/e2e_verify.sh" and (.pass_count | type == "number") and (.pass_count > 0) and (.fail_count == 0) and (.skip_count == 0)' >/dev/null 2>&1 < "${repo}/.reviews/latest_e2e_receipt.json"; then
+        live_behavioral_pass_json="true"
+    else
+        echo "FAIL [review_receipt] bound e2e receipt does not attest executed GREEN live run (verdict=GREEN, mode=all, pass_count>0, fail_count=0, skip_count=0)" >&2
+        return 1
+    fi
     now_epoch="$(date +%s)"
     now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     mkdir -p "${receipt_dir}"
+    # live_behavioral_pass is derived strictly from the bound latest_e2e_receipt.json (never trusted from caller flag).
     jq -n \
         --arg source_tree_sha256 "${tree_hash}" \
         --arg verify_receipt_sha256 "${verify_receipt_sha}" \
+        --arg e2e_receipt_sha256 "${e2e_receipt_sha}" \
         --arg checklist_sha256 "${checklist_hash}" \
         --argjson checklist_domains_checked "${domains_json}" \
         --argjson findings_count 0 \
-        --argjson cuda_gpu_test_pass true \
-        --argjson live_behavioral_pass true \
+        --argjson cuda_gpu_test_pass "${cuda_gpu_test_pass_json}" \
+        --argjson live_behavioral_pass "${live_behavioral_pass_json}" \
         --arg reviewer "${reviewer}" \
         --argjson timestamp_epoch "${now_epoch}" \
         --arg timestamp_utc "${now_utc}" \
-        '{source_tree_sha256:$source_tree_sha256,verify_receipt_sha256:$verify_receipt_sha256,checklist_sha256:$checklist_sha256,checklist_domains_checked:$checklist_domains_checked,findings_count:$findings_count,cuda_gpu_test_pass:$cuda_gpu_test_pass,live_behavioral_pass:$live_behavioral_pass,reviewer:$reviewer,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
+        '{source_tree_sha256:$source_tree_sha256,verify_receipt_sha256:$verify_receipt_sha256,e2e_receipt_sha256:$e2e_receipt_sha256,checklist_sha256:$checklist_sha256,checklist_domains_checked:$checklist_domains_checked,findings_count:$findings_count,cuda_gpu_test_pass:$cuda_gpu_test_pass,live_behavioral_pass:$live_behavioral_pass,reviewer:$reviewer,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
         > "${tmp_path}"
     chmod 644 "${tmp_path}"
     mv -f "${tmp_path}" "${receipt_path}"
-    echo "PASS [review_receipt] stamped ${receipt_path} (sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=true, reviewer=${reviewer}, utc=${now_utc})"
+    echo "PASS [review_receipt] stamped ${receipt_path} (sha256=${tree_hash:0:12}, verify=${verify_receipt_sha:0:12}, e2e=${e2e_receipt_sha:0:12}, checklist=${checklist_hash:0:12}, domains=${domain_count}, live=${live_behavioral_pass_json}, reviewer=${reviewer}, utc=${now_utc})"
 }
 
 cmd_verify() {
@@ -374,7 +676,14 @@ cmd_verify() {
     live_verify_sha="$(verify_bound_verify_receipt "${repo}" "${max_age_sec}" "${live_hash}")"
     [[ "${stamped_verify_sha}" == "${live_verify_sha}" ]] \
         || { echo "FAIL [review_receipt] verify_receipt_sha256 mismatch (receipt=${stamped_verify_sha:0:12}, live=${live_verify_sha:0:12})" >&2; return 1; }
-    echo "PASS [review_receipt] verified (sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
+    local stamped_e2e_sha="" live_e2e_sha=""
+    stamped_e2e_sha="$(jq -r 'if (.e2e_receipt_sha256 | type == "string") then .e2e_receipt_sha256 else "" end' "${receipt_path}")"
+    [[ "${stamped_e2e_sha}" =~ ^[0-9a-f]{64}$ ]] \
+        || { echo "FAIL [review_receipt] missing/invalid e2e_receipt_sha256 in ${receipt_path}" >&2; return 1; }
+    live_e2e_sha="$(verify_bound_e2e_receipt "${repo}" "${max_age_sec}" "${live_hash}")"
+    [[ "${stamped_e2e_sha}" == "${live_e2e_sha}" ]] \
+        || { echo "FAIL [review_receipt] e2e_receipt_sha256 mismatch (receipt=${stamped_e2e_sha:0:12}, live=${live_e2e_sha:0:12})" >&2; return 1; }
+    echo "PASS [review_receipt] verified (sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${live_e2e_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
 }
 
 assert_verify_fails() {
@@ -383,7 +692,7 @@ assert_verify_fails() {
     out="$(bash "${BASH_SOURCE[0]}" --verify --repo "${repo}" 2>&1)"
     rc=$?
     set -e
-    if [[ "${rc}" -eq 0 ]] || ! grep -qF "${token}" <<< "${out}"; then
+    if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"${token}"* ]]; then
         echo "SELF-TEST FAIL: ${label} did not fail with '${token}' (rc=${rc}): ${out}" >&2
         return 1
     fi
@@ -397,7 +706,7 @@ assert_stamp_fails() {
     out="$(bash "${BASH_SOURCE[0]}" --stamp "$@" 2>&1)"
     rc=$?
     set -e
-    if [[ "${rc}" -eq 0 ]] || ! grep -qF "${token}" <<< "${out}"; then
+    if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"${token}"* ]]; then
         echo "SELF-TEST FAIL: ${label} did not fail with '${token}' (rc=${rc}): ${out}" >&2
         return 1
     fi
@@ -406,17 +715,50 @@ assert_stamp_fails() {
 
 write_fixture_verify_receipt() {
     local repo="$1" tree_hash="$2" verdict="${3:-GREEN}"
-    local now_epoch="" now_utc=""
+    local now_epoch="" now_utc="" cpu_sha="" sym_sha="" full_sha="" spill_sha=""
     now_epoch="$(date +%s)"
     now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     mkdir -p "${repo}/.reviews"
+    printf 'LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=fixture\nEXECUTED_LINES: 10\nTOTAL_EXECUTABLE_LINES: 10\nCOVERAGE_PCT: 100.00\n' \
+        > "${repo}/.reviews/latest_cpu_line_coverage_report.txt"
+    printf 'V_SYMBOL_COVERAGE: 100%% (fixture)\nCUDA_SYMBOL_COVERAGE: 100%% (fixture)\n' \
+        > "${repo}/.reviews/latest_v_cuda_symbol_coverage_report.txt"
+    printf 'PASS [fixture:full-coverage]\nVERDICT: GREEN\n' \
+        > "${repo}/.reviews/latest_full_coverage_gate_report.txt"
+    printf 'KERNEL_SPILLS: PASS (fixture) STACK:0 LOCAL:0\n' \
+        > "${repo}/.reviews/latest_kernel_spills_report.txt"
+    cpu_sha="$(sha256_file_hex "${repo}/.reviews/latest_cpu_line_coverage_report.txt")"
+    sym_sha="$(sha256_file_hex "${repo}/.reviews/latest_v_cuda_symbol_coverage_report.txt")"
+    full_sha="$(sha256_file_hex "${repo}/.reviews/latest_full_coverage_gate_report.txt")"
+    spill_sha="$(sha256_file_hex "${repo}/.reviews/latest_kernel_spills_report.txt")"
     jq -n \
         --arg h "${tree_hash}" \
         --arg v "${verdict}" \
         --argjson ts "${now_epoch}" \
         --arg utc "${now_utc}" \
-        '{source_tree_sha256:$h,verdict:$v,compliance_ok:true,tests_ok:true,timestamp_epoch:$ts,timestamp_utc:$utc}' \
+        --arg cpu_sha "${cpu_sha}" \
+        --arg sym_sha "${sym_sha}" \
+        --arg full_sha "${full_sha}" \
+        --arg spill_sha "${spill_sha}" \
+        '{source_tree_sha256:$h,verdict:$v,mode:"required",include_cuda:true,cuda_proofs:true,full_coverage_ok:true,kernel_spills_ok:true,kernel_spills_report_sha256:$spill_sha,test_count:1,gpu_test_count:1,compliance_ok:true,tests_ok:true,cpu_line_coverage_ok:true,v_cuda_symbol_coverage_ok:true,full_coverage_gate_ok:true,cpu_line_coverage_report_sha256:$cpu_sha,v_cuda_symbol_coverage_report_sha256:$sym_sha,full_coverage_gate_report_sha256:$full_sha,timestamp_epoch:$ts,timestamp_utc:$utc}' \
         > "${repo}/.reviews/latest_verify_receipt.json"
+}
+
+write_fixture_e2e_receipt() {
+    local repo="$1" tree_hash="$2" verdict="${3:-GREEN}" ts_override="${4:-}"
+    local ts_unix=""
+    if [[ -n "${ts_override}" ]]; then
+        ts_unix="${ts_override}"
+    else
+        ts_unix="$(date +%s)"
+    fi
+    mkdir -p "${repo}/.reviews"
+    jq -n \
+        --arg h "${tree_hash}" \
+        --arg v "${verdict}" \
+        --argjson ts "${ts_unix}" \
+        '{source_tree_sha256:$h,verdict:$v,script:"scripts/e2e_verify.sh",mode:"all",pass_count:15,fail_count:0,skip_count:0,timestamp_unix:$ts}' \
+        > "${repo}/.reviews/latest_e2e_receipt.json"
 }
 
 run_self_test() {
@@ -450,11 +792,34 @@ run_self_test() {
     tree_hash="$(bash "${self_bin}" --hash --repo "${repo}")"
     write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
 
+    # Sabotage 0b: stamping --live-behavioral-pass 1 without a bound e2e receipt must fail closed.
+    assert_stamp_fails "sabotage-0b-stamp-missing-e2e-receipt" "missing bound e2e receipt" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "RED"
+    assert_stamp_fails "sabotage-0c-stamp-e2e-verdict-red" "e2e receipt verdict is 'RED'" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "0000000000000000000000000000000000000000000000000000000000000000" "GREEN"
+    assert_stamp_fails "sabotage-0d-stamp-e2e-hash-mismatch" "e2e receipt source_tree_sha256 mismatch" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN" "$(( $(date +%s) - 7205 ))"
+    assert_stamp_fails "sabotage-0e-stamp-e2e-expired" "e2e receipt expired" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+
     out="$(bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains 2>&1)" \
         || { echo "SELF-TEST FAIL: positive --all-domains stamp failed: ${out}" >&2; return 1; }
     out="$(bash "${self_bin}" --verify --repo "${repo}" --max-age-sec 7200 2>&1)" \
         || { echo "SELF-TEST FAIL: positive --all-domains verify failed: ${out}" >&2; return 1; }
     echo "SELF-TEST PASS [positive-all-domains]: valid receipt verified GREEN"
+
+    # A post-stamp prod-matrix e2e run writes a distinct receipt and must never
+    # invalidate the bound all-mode e2e receipt.
+    printf '{"source_tree_sha256":"%s","verdict":"GREEN","script":"scripts/e2e_verify.sh","mode":"prod_matrix","pass_count":2,"fail_count":0,"skip_count":0,"timestamp_unix":%s}\n' "${tree_hash}" "$(date +%s)" \
+        > "${repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+    out="$(bash "${self_bin}" --verify --repo "${repo}" --max-age-sec 7200 2>&1)" \
+        || { echo "SELF-TEST FAIL: subset prod_matrix receipt invalidated all-mode verify: ${out}" >&2; return 1; }
+    rm -f "${repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+    echo "SELF-TEST PASS [positive-prod-matrix-receipt-does-not-invalidate-all]: distinct subset receipt preserved all-mode verification"
 
     out="$(bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --domains "1_diff_hygiene,5_http_sse_security,8_release_protocol" 2>&1)" \
         || { echo "SELF-TEST FAIL: subset --domains stamp failed: ${out}" >&2; return 1; }
@@ -593,19 +958,144 @@ run_self_test() {
     mv -f "${repo}/.reviews/latest.tmp" "${repo}/.reviews/latest_review_receipt.json"
     assert_verify_fails "sabotage-32-mismatched-verify-receipt-sha" "${repo}" "verify_receipt_sha256 mismatch"
 
+    # Sabotage forged verify receipt missing required/cuda/proofs/test_count invariants.
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.mode = "changed"' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-33-verify-mode-not-required" "verify receipt mode is 'changed' (expected required)" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.include_cuda = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-34-verify-include-cuda-false" "verify receipt include_cuda must be true" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.cuda_proofs = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-35-verify-cuda-proofs-false" "verify receipt cuda_proofs must be true" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.test_count = 0' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-36-verify-test-count-zero" "verify receipt test_count must be an integer > 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.full_coverage_ok = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-37-verify-full-coverage-false" "verify receipt full_coverage_ok must be true" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.kernel_spills_ok = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-38-verify-kernel-spills-false" "verify receipt kernel_spills_ok must be true" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    # Sabotage 40-42: executed CUDA/coverage evidence must be real and artifact-bound.
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.gpu_test_count = 0' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-40-verify-gpu-test-count-zero" "verify receipt gpu_test_count must be an integer > 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    printf '\n[PASS] tampered-after-the-fact\n' >> "${repo}/.reviews/latest_cpu_line_coverage_report.txt"
+    assert_stamp_fails "sabotage-41-coverage-artifact-tampered" "coverage artifact hash mismatch" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    rm -f "${repo}/.reviews/latest_full_coverage_gate_report.txt"
+    assert_stamp_fails "sabotage-42-full-coverage-artifact-missing" "missing executed coverage artifact" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    # Sabotage 42a-42e: kernel_spills_ok must be backed by a real executed spill report artifact.
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    rm -f "${repo}/.reviews/latest_kernel_spills_report.txt"
+    assert_stamp_fails "sabotage-42a-kernel-spills-artifact-missing" "missing executed kernel spills artifact" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    printf '\n[PASS] tampered-after-the-fact\n' >> "${repo}/.reviews/latest_kernel_spills_report.txt"
+    assert_stamp_fails "sabotage-42b-kernel-spills-artifact-tampered" "kernel spills artifact hash mismatch" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.kernel_spills_report_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-42c-kernel-spills-sha-mismatch" "kernel spills artifact hash mismatch" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq 'del(.kernel_spills_report_sha256)' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-42d-kernel-spills-sha-missing" "missing/invalid kernel_spills_report_sha256" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    : > "${repo}/.reviews/latest_kernel_spills_report.txt"
+    assert_stamp_fails "sabotage-42e-kernel-spills-artifact-empty" "empty kernel spills artifact" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.cpu_line_coverage_ok = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_stamp_fails "sabotage-43-verify-cpu-line-coverage-false" "verify receipt cpu_line_coverage_ok must be true" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    # Sabotage 44-48: e2e receipt must prove a full executed live run (no skip, non-empty pass set).
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.pass_count = 0' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_stamp_fails "sabotage-44-e2e-pass-count-zero" "e2e receipt pass_count must be an integer > 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.skip_count = 1' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_stamp_fails "sabotage-45-e2e-skip-count-one" "e2e receipt skip_count must be 0" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.mode = "prod_matrix"' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_stamp_fails "sabotage-46-e2e-mode-subset" "e2e receipt mode is 'prod_matrix' (expected all" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.script = "scripts/fake_e2e.sh"' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_stamp_fails "sabotage-47-e2e-wrong-script" "e2e receipt script is 'scripts/fake_e2e.sh'" --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_e2e_receipt "${repo}" "${tree_hash}" "GREEN"
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    jq '.pass_count = 16' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+    assert_verify_fails "sabotage-48-post-stamp-e2e-receipt-changed" "${repo}" "e2e_receipt_sha256 mismatch"
+    jq '.pass_count = 15' "${repo}/.reviews/latest_e2e_receipt.json" > "${repo}/.reviews/e2e.tmp"
+    mv -f "${repo}/.reviews/e2e.tmp" "${repo}/.reviews/latest_e2e_receipt.json"
+
+    jq 'del(.e2e_receipt_sha256)' "${repo}/.reviews/latest_review_receipt.json" > "${repo}/.reviews/rr.tmp"
+    mv -f "${repo}/.reviews/rr.tmp" "${repo}/.reviews/latest_review_receipt.json"
+    assert_verify_fails "sabotage-49-missing-e2e-receipt-sha" "${repo}" "missing/invalid e2e_receipt_sha256"
+
+    # Sabotage 39: stamping inside a dirty git repo must fail closed.
+    local git_repo="${base_tmp}/git_repo"
+    cp -r "${repo}" "${git_repo}"
+    rm -rf "${git_repo}/.reviews"
+    git -C "${git_repo}" init -q
+    git -C "${git_repo}" config user.email "selftest@example.invalid"
+    git -C "${git_repo}" config user.name "selftest"
+    git -C "${git_repo}" add -A
+    git -C "${git_repo}" commit -q -m "clean fixture commit"
+    local git_tree_hash=""
+    git_tree_hash="$(bash "${self_bin}" --hash --repo "${git_repo}")"
+    write_fixture_verify_receipt "${git_repo}" "${git_tree_hash}" "GREEN"
+    printf 'fn main() { println("dirty") }\n' > "${git_repo}/src/diffusion/main.v"
+    assert_stamp_fails "sabotage-39-stamp-dirty-git-tree" "dirty git working tree" --repo "${git_repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains
+
+    write_fixture_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+
     for bad_age in 0 7201 999999; do
         set +e
         out="$(bash "${self_bin}" --verify --repo "${repo}" --max-age-sec "${bad_age}" 2>&1)"
         rc=$?
         set -e
-        if [[ "${rc}" -eq 0 ]] || ! grep -qF "1..7200" <<< "${out}"; then
+        if [[ "${rc}" -eq 0 ]] || [[ "${out}" != *"1..7200"* ]]; then
             echo "SELF-TEST FAIL: sabotage-20-max-age-${bad_age} did not fail with '1..7200' (rc=${rc}): ${out}" >&2
             return 1
         fi
         echo "SELF-TEST PASS [sabotage-20-max-age-${bad_age}]: rejected RED"
     done
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 39 sabotage RED proofs passed)"
+    echo "SELF-TEST VERDICT: GREEN (positive + 65 sabotage RED proofs passed)"
 }
 
 case "${ACTION}" in

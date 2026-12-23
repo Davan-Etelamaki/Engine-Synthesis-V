@@ -1,9 +1,211 @@
 # Scope: Whole-repo runtime safety, lifetime, oracle, and swallow gates (Gates 17-24).
 # Uses shrink-only scripts/legacy_gpu_debt.baseline for non-nemochonk/non-gemv legacy debt.
-# Pure bash/awk implementation (zero dynamic scripting interpreters).
+# Pure Bash builtins implementation (zero dynamic scripting interpreters).
 # Sourced by scripts/check_gpu_contracts.sh.
+_ES_RE_SEMI=';[[:blank:]]*$'
+_ES_RE_NCUDA='!=[[:blank:]]*cudaSuccess'
+_ES_RE_PARENS='^\([^()]*\)[[:blank:]]*'
+_ES_RE_RECV='^\([^)]*\)[[:blank:]]*'
+_ES_RE_PIN='(\.|->|\[)'
 
-# Enforce shrink-only legacy baseline for a gate prefix (e.g. gate17, gate20, gate21, gate23).
+# Trim leading/trailing space and tab into _es_trimmed (and _ES_TRIMMED for hygiene_layout_gates.sh).
+_es_trim() {
+    local s="$1" lead trail
+    lead="${s%%[![:blank:]]*}"
+    s="${s#"$lead"}"
+    trail="${s##*[![:blank:]]}"
+    _es_trimmed="${s%"$trail"}"
+    _ES_TRIMMED="${_es_trimmed}"
+}
+
+# Count occurrences of single character $2 in string $1 into _es_count.
+_es_count() {
+    local t="${1//"$2"/}"
+    _es_count=$(( ${#1} - ${#t} ))
+}
+
+# Strip C comments from one line, updating block-comment state _es_cb; result _es_clean.
+_es_strip_c_comments() {
+    local raw="$1" out="" rest="$1" ps pl pre
+    while [[ -n "$rest" ]]; do
+        if (( _es_cb )); then
+            if [[ "$rest" == *"*/"* ]]; then
+                rest="${rest#*"*/"}"
+                _es_cb=0
+            else
+                rest=""
+                break
+            fi
+        else
+            ps=-1; pl=-1
+            if [[ "$rest" == *"/*"* ]]; then pre="${rest%%"/*"*}"; ps=${#pre}; fi
+            if [[ "$rest" == *"//"* ]]; then pre="${rest%%"//"*}"; pl=${#pre}; fi
+            if (( pl >= 0 && (ps < 0 || pl < ps) )); then
+                out+="${rest:0:pl}"; rest=""
+            elif (( ps >= 0 )); then
+                out+="${rest:0:ps}"; rest="${rest:ps+2}"; _es_cb=1
+            else
+                out+="$rest"; rest=""
+            fi
+        fi
+    done
+    _es_clean="$out"
+}
+
+# Replace every regex match $2 in string $1 with literal $3; result _es_blank_out.
+_es_blank_matches() {
+    local s="$1" re="$2" repl="$3" out="" m prefix
+    while [[ "$s" =~ $re ]]; do
+        m="${BASH_REMATCH[0]}"
+        prefix="${s%%"$m"*}"
+        out+="$prefix$repl"
+        s="${s:${#prefix}+${#m}}"
+    done
+    out+="$s"
+    _es_blank_out="$out"
+}
+
+_es_files_rec() {
+    local dir="$1" maxdepth="$2" depth="$3"; shift 3
+    local -a pats=("$@") ents=() files=()
+    local e b p
+    shopt -s nullglob dotglob
+    ents=("$dir"/*)
+    for e in "${ents[@]}"; do
+        if [[ -d "$e" ]]; then
+            if [[ ! -L "$e" ]] && { [[ "$maxdepth" -lt 0 ]] || [[ $((depth + 1)) -lt "$maxdepth" ]]; }; then
+                _es_files_rec "$e" "$maxdepth" $((depth + 1)) "${pats[@]}"
+            fi
+        elif [[ -f "$e" && ! -L "$e" ]]; then
+            b="${e##*/}"
+            for p in "${pats[@]}"; do
+                if [[ "$b" == $p ]]; then printf '%s\n' "$e"; break; fi
+            done
+        fi
+    done
+}
+
+_es_sort_array() {
+    local -n _es_sa="$1"
+    local n=${#_es_sa[@]} width i left mid right j k out
+    [[ "$n" -gt 1 ]] || return 0
+    local -a _es_sb=()
+    for ((i = 0; i < n; i++)); do _es_sb[i]="${_es_sa[i]}"; done
+    for ((width = 1; width < n; width *= 2)); do
+        for ((left = 0; left < n; left += 2 * width)); do
+            mid=$((left + width)); (( mid > n )) && mid=$n
+            right=$((left + 2 * width)); (( right > n )) && right=$n
+            j=$left; k=$mid; out=$left
+            while (( j < mid && k < right )); do
+                if [[ "${_es_sa[j]}" > "${_es_sa[k]}" ]]; then
+                    _es_sb[out]="${_es_sa[k]}"; k=$((k + 1))
+                else
+                    _es_sb[out]="${_es_sa[j]}"; j=$((j + 1))
+                fi
+                out=$((out + 1))
+            done
+            while (( j < mid )); do _es_sb[out]="${_es_sa[j]}"; j=$((j + 1)); out=$((out + 1)); done
+            while (( k < right )); do _es_sb[out]="${_es_sa[k]}"; k=$((k + 1)); out=$((out + 1)); done
+        done
+        for ((i = 0; i < n; i++)); do _es_sa[i]="${_es_sb[i]}"; done
+    done
+}
+
+_es_collect_sorted_files() {
+    local -n _es_csf="$1"
+    local d="$2" m="$3"; shift 3
+    local -a t=()
+    local l
+    while IFS= read -r l; do [[ -n "$l" ]] && t+=("$l"); done < <(_es_files_rec "$d" "$m" 0 "$@")
+    _es_sort_array t
+    _es_csf=("${t[@]}")
+}
+
+# Pre-filter file list with ripgrep (rc=0 match, rc=1 no match, rc>=2 fail-closed).
+_es_rg_prefilter() {
+    local pcre=0
+    if [[ "${1:-}" == "-P" ]]; then
+        pcre=1
+        shift
+    fi
+    local pat="$1"
+    local -n _es_rg_out="$2"
+    shift 2
+    _es_rg_out=()
+    [[ "$#" -gt 0 ]] || return 0
+    if ! command -v rg >/dev/null 2>&1; then
+        _es_rg_out=("$@")
+        return 0
+    fi
+    local rc=0 raw=""
+    if (( pcre )); then
+        raw="$(rg -P -l --no-messages -e "${pat}" -- "$@")" || rc=$?
+    else
+        raw="$(rg -l --no-messages -e "${pat}" -- "$@")" || rc=$?
+    fi
+    if (( rc >= 2 )); then
+        echo "FATAL: rg pre-filter failed rc=${rc}" >&2
+        return 2
+    fi
+    if (( rc == 0 )) && [[ -n "${raw}" ]]; then
+        local line
+        while IFS= read -r line; do
+            [[ -n "${line}" ]] && _es_rg_out+=("${line}")
+        done <<< "${raw}"
+        _es_sort_array _es_rg_out
+    fi
+    return 0
+}
+
+# Run a stateless per-file scanner in parallel chunks across available CPUs.
+_es_parallel_scan() {
+    local fn="$1" root="$2"
+    shift 2
+    local -a files=("$@")
+    local n="${#files[@]}"
+    (( n == 0 )) && return 0
+    local jobs
+    jobs="$(nproc 2>/dev/null || echo 8)"
+    (( jobs > n )) && jobs=$n
+    if (( jobs <= 1 || n <= 4 )); then
+        "${fn}" "${root}" "${files[@]}"
+        return $?
+    fi
+    local tmpd
+    tmpd="$(mktemp -d)"
+    local chunk=$(( (n + jobs - 1) / jobs ))
+    local -a pids=() parts=() rcs=()
+    local i=0 j=0 end
+    while (( i < n )); do
+        end=$((i + chunk))
+        (( end > n )) && end=$n
+        parts+=("${tmpd}/out.${j}")
+        rcs+=("${tmpd}/rc.${j}")
+        (
+            set +e
+            "${fn}" "${root}" "${files[@]:i:end-i}" >"${tmpd}/out.${j}"
+            printf '%d\n' "$?" >"${tmpd}/rc.${j}"
+            exit 0
+        ) &
+        pids+=($!)
+        j=$((j + 1))
+        i=$end
+    done
+    local pid rc=0 k crc
+    for pid in "${pids[@]}"; do wait "${pid}"; done
+    for ((k = 0; k < j; k++)); do
+        [[ -s "${parts[k]}" ]] && cat "${parts[k]}"
+        crc="$(cat "${rcs[k]}" 2>/dev/null || echo 1)"
+        if (( crc != 0 && rc == 0 )); then rc="${crc}"; fi
+    done
+    rm -rf "${tmpd}"
+    return "${rc}"
+}
+
+# Remove trailing CR from $1 into _es_nocr.
+_es_nocr() { _es_nocr_val="${1%$'\r'}"; }
+
+# Legacy debt baseline check.
 # Input: stdin lines of "<prefix>:<relpath>:<symbol>\t<human detail>"
 es_check_legacy_debt_baseline() {
     local root="$1"
@@ -18,7 +220,16 @@ es_check_legacy_debt_baseline() {
     if [[ ! -f "${baseline_file}" ]]; then
         if [[ -s "${tmp_hits}" ]]; then
             echo "  [FAIL] ${label}:" >&2
-            awk -F'\t' '{ print "    " $2 }' "${tmp_hits}" >&2
+            local line detail rest
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                if [[ "$line" == *$'\t'* ]]; then
+                    rest="${line#*$'\t'}"
+                    detail="${rest%%$'\t'*}"
+                else
+                    detail=""
+                fi
+                printf '    %s\n' "${detail}" >&2
+            done < "${tmp_hits}"
             rm -f "${tmp_hits}"
             return 1
         fi
@@ -26,52 +237,163 @@ es_check_legacy_debt_baseline() {
         return 0
     fi
 
-    local eval_out=""
-    eval_out="$(awk -F'\t' -v pfx="${prefix}:" '
-        FILENAME == ARGV[1] {
-            line = $0
-            sub(/\r$/, "", line)
-            sub(/#.*$/, "", line)
-            gsub(/^[ \t]+|[ \t]+$/, "", line)
-            if (line == "" || index(line, pfx) != 1) next
-            # Forbid any debt in nemochonk/ or gemv/ or nemochonk*.v
-            if (line ~ /:kernels\/cuda\/nemochonk\// ||
-                line ~ /:kernels\/cuda\/gemv\// ||
-                line ~ /:src\/model\/nemochonk[^:]*\.v:/) {
-                printf "    FORBIDDEN baseline debt in guarded scope: %s\n", line
-                bad++
-                next
-            }
-            base[line] = 1
-            next
-        }
-        {
-            key = $1
-            detail = $2
-            seen[key] = 1
-            if (!(key in base)) {
-                printf "    %s [key=%s]\n", detail, key
-                bad++
-            }
-        }
-        END {
-            for (b in base) {
-                if (!(b in seen)) {
-                    printf "    STALE baseline entry (violation fixed; shrink legacy_gpu_debt.baseline): %s\n", b
-                    bad++
-                }
-            }
-            if (bad > 0) exit 1
-        }
-    ' "${baseline_file}" "${tmp_hits}" 2>&1)" || {
+    if [[ ! -r "${baseline_file}" || ! -r "${tmp_hits}" ]]; then
         echo "  [FAIL] ${label}:" >&2
-        printf '%s\n' "${eval_out}" >&2
+        printf '%s\n' "    cannot read baseline or scan results" >&2
         rm -f "${tmp_hits}"
         return 1
-    }
+    fi
+
+    local pfx="${prefix}:"
+    local bad=0 eval_out="" line key base_line rest detail b
+    local -A base=()
+    local -A seen=()
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _es_nocr "$line"; line="${_es_nocr_val}"
+        line="${line%%#*}"
+        _es_trim "$line"; line="${_es_trimmed}"
+        [[ -z "$line" ]] && continue
+        if [[ "${line:0:${#pfx}}" != "${pfx}" ]]; then continue; fi
+        if [[ "$line" == *":kernels/cuda/nemochonk/"* ||
+              "$line" == *":kernels/cuda/gemv/"* ||
+              "$line" =~ :src/model/nemochonk[^:]*\.v: ]]; then
+            eval_out+="    FORBIDDEN baseline debt in guarded scope: ${line}"$'\n'
+            bad=$((bad + 1))
+            continue
+        fi
+        base["$line"]=1
+    done < "${baseline_file}"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == *$'\t'* ]]; then
+            key="${line%%$'\t'*}"
+            rest="${line#*$'\t'}"
+            detail="${rest%%$'\t'*}"
+        else
+            key="$line"
+            detail=""
+        fi
+        seen["$key"]=1
+        if [[ -z "${base[$key]+x}" ]]; then
+            eval_out+="    ${detail} [key=${key}]"$'\n'
+            bad=$((bad + 1))
+        fi
+    done < "${tmp_hits}"
+
+    for b in "${!base[@]}"; do
+        if [[ -z "${seen[$b]+x}" ]]; then
+            eval_out+="    STALE baseline entry (violation fixed; shrink legacy_gpu_debt.baseline): ${b}"$'\n'
+            bad=$((bad + 1))
+        fi
+    done
+
+    if (( bad > 0 )); then
+        echo "  [FAIL] ${label}:" >&2
+        printf '%s\n' "${eval_out%$'\n'}" >&2
+        rm -f "${tmp_hits}"
+        return 1
+    fi
 
     rm -f "${tmp_hits}"
     return 0
+}
+
+# Gate 17 scanner: prints gate17 hit lines.
+_es_gate17_scan() {
+    local root="$1"; shift
+    local -A allow=()
+    local asym
+    for asym in g_had_x_scratch g_exl3_splitk_buf g_exl3_splitk_done g_mma_splitk_buf \
+        g_mma_splitk_done g_fp8_scale_buf g_wide_splitk_buf g_wide_splitk_done \
+        g_nc_splitk_buf g_nc_splitk_done g_nc_gemm_row_exp g_lm_argmax_val \
+        g_lm_argmax_idx g_dense_splitk_f32; do
+        allow["$asym"]=1
+    done
+    local -a allow_list=(g_had_x_scratch g_exl3_splitk_buf g_exl3_splitk_done g_mma_splitk_buf \
+        g_mma_splitk_done g_fp8_scale_buf g_wide_splitk_buf g_wide_splitk_done \
+        g_nc_splitk_buf g_nc_splitk_done g_nc_gemm_row_exp g_lm_argmax_val \
+        g_lm_argmax_idx g_dense_splitk_f32)
+    local f rel raw clean tmp decl sym cand
+    local FNR
+    local re_ws='(^|[^A-Za-z0-9_])ws_ptrs[[:blank:]]*\[[[:blank:]]*16[[:blank:]]*\][[:blank:]]*(=|;|,)'
+    local re_dev='^[[:blank:]]*(static[[:blank:]]+)?__device__[[:blank:]]+'
+    local re_const='(^|[^A-Za-z0-9_])__constant__([^A-Za-z0-9_]|$)'
+    local re_constexpr='(^|[^A-Za-z0-9_])constexpr([^A-Za-z0-9_]|$)'
+    local re_constkw='(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)'
+    local re_extern='^[[:blank:]]*extern[[:blank:]]+'
+    local re_funclike='\([[:blank:]]*[^)]*\)[[:blank:]]*(\{|;|const|noexcept)'
+    local re_decl='^[A-Za-z_][A-Za-z0-9_:*<>[:blank:]]*[[:blank:]]+[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*(\[|=|;)'
+    local re_cgsa='cudaGetSymbolAddress[[:blank:]]*\('
+    local i cut ch c idx last
+    for f in "$@"; do
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        _es_cb=0; FNR=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; clean="$_es_clean"
+            [[ "$clean" =~ ^[[:blank:]]*$ ]] && continue
+            if [[ "$clean" =~ $re_ws ]]; then
+                printf 'gate17:%s:ws_ptrs\t%s:%d: per-device-only ws_ptrs[16] (must be stream-keyed [16][MAX_STREAMS])\n' "$rel" "$rel" "$FNR"
+            fi
+            if [[ "$clean" =~ $re_dev ]] &&
+               [[ ! "$clean" =~ __forceinline__ ]] &&
+               [[ ! "$clean" =~ __inline__ ]] &&
+               [[ ! "$clean" =~ $re_const ]] &&
+               [[ ! "$clean" =~ $re_constexpr ]] &&
+               [[ ! "$clean" =~ $re_constkw ]] &&
+               [[ ! "$clean" =~ $re_extern ]] &&
+               [[ ! "$clean" =~ $re_funclike ]]; then
+                tmp="$clean"
+                if [[ "$tmp" =~ $re_dev ]]; then tmp="${tmp:${#BASH_REMATCH[0]}}"; fi
+                if [[ "$tmp" =~ $re_decl ]]; then
+                    decl="$tmp"
+                    cut=-1
+                    for ((i = 0; i < ${#decl}; i++)); do
+                        ch="${decl:i:1}"
+                        if [[ "$ch" == "=" || "$ch" == ";" ]]; then cut=$i; break; fi
+                    done
+                    if (( cut >= 0 )); then
+                        while (( cut > 0 )); do
+                            ch="${decl:cut-1:1}"
+                            if [[ "$ch" == " " || "$ch" == $'\t' ]]; then cut=$((cut - 1)); else break; fi
+                        done
+                        decl="${decl:0:cut}"
+                    fi
+                    for ((i = 0; i < ${#decl}; i++)); do
+                        if [[ "${decl:i:1}" == "[" ]]; then decl="${decl:0:i}"; break; fi
+                    done
+                    if [[ -z "$decl" ]]; then
+                        sym=""
+                    else
+                        last="${decl: -1}"
+                        if [[ "$last" == " " || "$last" == $'\t' || "$last" == "*" || "$last" == "&" ]]; then
+                            sym=""
+                        else
+                            idx=-1
+                            for ((i = 0; i < ${#decl}; i++)); do
+                                ch="${decl:i:1}"
+                                if [[ "$ch" == " " || "$ch" == $'\t' || "$ch" == "*" || "$ch" == "&" ]]; then idx=$i; fi
+                            done
+                            sym="${decl:idx+1}"
+                        fi
+                    fi
+                    if [[ -n "$sym" && -z "${allow[$sym]+x}" ]]; then
+                        printf 'gate17:%s:%s\t%s:%d: un-keyed mutable __device__ global %s\n' "$rel" "$sym" "$rel" "$FNR" "$sym"
+                    fi
+                fi
+            else
+                for asym in "${allow_list[@]}"; do
+                    cand="(^|[^A-Za-z0-9_])${asym}([^A-Za-z0-9_]|$)"
+                    if [[ "$clean" =~ $cand && ! "$clean" =~ $re_cgsa ]]; then
+                        printf 'gate17:%s:%s\t%s:%d: direct access to backing symbol %s outside cudaGetSymbolAddress\n' "$rel" "$asym" "$rel" "$FNR" "$asym"
+                    fi
+                done
+            fi
+        done < "$f"
+    done
 }
 
 # Gate 17: Whole-repo multi-stream CUDA __device__ globals & ws_ptrs isolation
@@ -83,107 +405,63 @@ check_gate_17_stream_isolated_device_globals() {
         return 1
     fi
 
-    local files=()
-    local f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && files+=("${f}")
-    done < <(find "${kernels_dir}" -type f \( -name '*.cu' -o -name '*.cuh' \) | sort)
+    local -a files=()
+    _es_collect_sorted_files files "${kernels_dir}" -1 '*.cu' '*.cuh'
 
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 17: scanned 0 files under kernels/cuda/" >&2
         return 1
     fi
 
+    local -a cand_files=()
+    _es_rg_prefilter -P 'ws_ptrs|^[ \t]*(static[ \t]+)?__device__[ \t]+(?!(?:__forceinline__|__inline__|__constant__|const\b|constexpr\b))|g_had_x_scratch|g_exl3_splitk_buf|g_exl3_splitk_done|g_mma_splitk_buf|g_mma_splitk_done|g_fp8_scale_buf|g_wide_splitk_buf|g_wide_splitk_done|g_nc_splitk_buf|g_nc_splitk_done|g_nc_gemm_row_exp|g_lm_argmax_val|g_lm_argmax_idx|g_dense_splitk_f32' cand_files "${files[@]}" || return 1
+
     local hits=""
-    hits="$(awk -v root="${root}" '
-        BEGIN {
-            allow["g_had_x_scratch"] = 1
-            allow["g_exl3_splitk_buf"] = 1
-            allow["g_exl3_splitk_done"] = 1
-            allow["g_mma_splitk_buf"] = 1
-            allow["g_mma_splitk_done"] = 1
-            allow["g_fp8_scale_buf"] = 1
-            allow["g_wide_splitk_buf"] = 1
-            allow["g_wide_splitk_done"] = 1
-            allow["g_nc_splitk_buf"] = 1
-            allow["g_nc_splitk_done"] = 1
-            allow["g_nc_gemm_row_exp"] = 1
-            allow["g_lm_argmax_val"] = 1
-            allow["g_lm_argmax_idx"] = 1
-            allow["g_dense_splitk_f32"] = 1
-            in_block = 0
-        }
-        FNR == 1 {
-            in_block = 0
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0
-            sub(/\r$/, "", raw)
-            clean = ""
-            rest = raw
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/")
-                    if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2)
-                    in_block = 0
-                } else {
-                    ps = index(rest, "/*")
-                    pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) {
-                        clean = clean substr(rest, 1, pl - 1)
-                        rest = ""
-                    } else if (ps > 0) {
-                        clean = clean substr(rest, 1, ps - 1)
-                        rest = substr(rest, ps + 2)
-                        in_block = 1
-                    } else {
-                        clean = clean rest
-                        rest = ""
-                    }
-                }
-            }
-            if (clean ~ /^[ \t]*$/) next
-
-            if (clean ~ /(^|[^A-Za-z0-9_])ws_ptrs[ \t]*\[[ \t]*16[ \t]*\][ \t]*(=|;|,)/) {
-                printf "gate17:%s:ws_ptrs\t%s:%d: per-device-only ws_ptrs[16] (must be stream-keyed [16][MAX_STREAMS])\n", rel, rel, FNR
-            }
-
-            if (clean ~ /^[ \t]*(static[ \t]+)?__device__[ \t]+/ &&
-                clean !~ /__forceinline__/ &&
-                clean !~ /__inline__/ &&
-                clean !~ /(^|[^A-Za-z0-9_])__constant__([^A-Za-z0-9_]|$)/ &&
-                clean !~ /(^|[^A-Za-z0-9_])constexpr([^A-Za-z0-9_]|$)/ &&
-                clean !~ /(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)/ &&
-                clean !~ /^[ \t]*extern[ \t]+/ &&
-                clean !~ /\([ \t]*[^)]*\)[ \t]*(\{|;|const|noexcept)/) {
-                tmp = clean
-                sub(/^[ \t]*(static[ \t]+)?__device__[ \t]+/, "", tmp)
-                if (tmp ~ /^[A-Za-z_][A-Za-z0-9_:*<> \t]*[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(\[|=|;)/) {
-                    decl = tmp
-                    sub(/[ \t]*(=|;).*$/, "", decl)
-                    sub(/\[.*$/, "", decl)
-                    n = split(decl, toks, /[ \t*&]+/)
-                    sym = toks[n]
-                    if (sym != "" && !(sym in allow)) {
-                        printf "gate17:%s:%s\t%s:%d: un-keyed mutable __device__ global %s\n", rel, sym, rel, FNR, sym
-                    }
-                }
-            } else {
-                for (asym in allow) {
-                    pat = "(^|[^A-Za-z0-9_])" asym "([^A-Za-z0-9_]|$)"
-                    if (clean ~ pat && clean !~ /cudaGetSymbolAddress[ \t]*\(/) {
-                        printf "gate17:%s:%s\t%s:%d: direct access to backing symbol %s outside cudaGetSymbolAddress\n", rel, asym, rel, FNR, asym
-                    }
-                }
-            }
-        }
-    ' "${files[@]}")"
+    hits="$(_es_parallel_scan _es_gate17_scan "${root}" "${cand_files[@]}")"
 
     printf '%s' "${hits}" | es_check_legacy_debt_baseline "${root}" "gate17" \
         "Gate 17: un-keyed mutable __device__ globals / per-device-only ws_ptrs[16]"
+}
+
+# Gate 18 scanner: prints violation lines and returns 1 if any.
+_es_gate18_scan() {
+    local root="$1"; shift
+    local f rel raw clean
+    local FNR depth=0 tf_line=0 tf_depth=0 fails=0 opens closes new_depth
+    local re_tf='__threadfence[[:blank:]]*\([[:blank:]]*\)'
+    local re_tfb='__threadfence_block[[:blank:]]*\('
+    local re_atom='atom\.[A-Za-z0-9_.]*\.gpu([^A-Za-z0-9_]|$)'
+    local re_nc='(^|[^A-Za-z0-9_])nc_atom_add_acq_rel_gpu[[:blank:]]*\('
+    local re_wide='(^|[^A-Za-z0-9_])wide_atom_add_acq_rel_gpu[[:blank:]]*\('
+    local re_mma='(^|[^A-Za-z0-9_])es_mma_atom_add_acq_rel_gpu[[:blank:]]*\('
+    local lbrace='{' rbrace='}'
+    for f in "$@"; do
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        _es_cb=0; FNR=0; depth=0; tf_line=0; tf_depth=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; clean="$_es_clean"
+            [[ "$clean" =~ ^[[:blank:]]*$ ]] && continue
+            if (( tf_line > 0 && (FNR - tf_line) > 40 )); then tf_line=0; fi
+            if [[ "$clean" =~ $re_tf ]]; then tf_line=0; fi
+            if [[ "$clean" =~ $re_tfb ]]; then tf_line=$FNR; tf_depth=$depth; fi
+            if (( tf_line > 0 )) && { [[ "$clean" =~ $re_atom ]] || [[ "$clean" =~ $re_nc ]] || [[ "$clean" =~ $re_wide ]] || [[ "$clean" =~ $re_mma ]]; }; then
+                printf '    %s:%d: __threadfence_block() at line %d precedes GPU-scope atomic (use __threadfence())\n' "$rel" "$FNR" "$tf_line"
+                fails=$((fails + 1))
+                tf_line=0
+            fi
+            _es_count "$clean" "$lbrace"; opens=$_es_count
+            _es_count "$clean" "$rbrace"; closes=$_es_count
+            new_depth=$((depth + opens - closes))
+            (( new_depth < 0 )) && new_depth=0
+            if (( tf_line > 0 && new_depth < tf_depth )); then tf_line=0; fi
+            depth=$new_depth
+        done < "$f"
+    done
+    (( fails > 0 )) && return 1
+    return 0
 }
 
 # Gate 18: Whole-repo GPU-scope __threadfence() before GPU-scope atomics (0 debt)
@@ -195,64 +473,95 @@ check_gate_18_gpu_fence_before_gpu_atomic() {
         return 1
     fi
 
-    local files=()
-    local f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && files+=("${f}")
-    done < <(find "${kernels_dir}" -type f \( -name '*.cu' -o -name '*.cuh' \) | sort)
+    local -a files=()
+    _es_collect_sorted_files files "${kernels_dir}" -1 '*.cu' '*.cuh'
 
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 18: scanned 0 files under ${kernels_dir}" >&2
         return 1
     fi
 
+    local -a cand_files=()
+    _es_rg_prefilter '__threadfence_block' cand_files "${files[@]}" || return 1
+
     local bad=""
-    bad="$(awk -v root="${root}" '
-        BEGIN { in_block = 0; depth = 0; tf_line = 0; tf_depth = 0; fails = 0 }
-        FNR == 1 {
-            in_block = 0; depth = 0; tf_line = 0; tf_depth = 0
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw)
-            clean = ""; rest = raw
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2); in_block = 0
-                } else {
-                    ps = index(rest, "/*"); pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) { clean = clean substr(rest, 1, pl - 1); rest = "" }
-                    else if (ps > 0) { clean = clean substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                    else { clean = clean rest; rest = "" }
-                }
-            }
-            if (clean ~ /^[ \t]*$/) next
-            if (tf_line > 0 && (FNR - tf_line) > 40) tf_line = 0
-            if (clean ~ /__threadfence[ \t]*\([ \t]*\)/) tf_line = 0
-            if (clean ~ /__threadfence_block[ \t]*\(/) { tf_line = FNR; tf_depth = depth }
-            if (tf_line > 0 &&
-                (clean ~ /atom\.[A-Za-z0-9_.]*\.gpu([^A-Za-z0-9_]|$)/ ||
-                 clean ~ /(^|[^A-Za-z0-9_])nc_atom_add_acq_rel_gpu[ \t]*\(/ ||
-                 clean ~ /(^|[^A-Za-z0-9_])wide_atom_add_acq_rel_gpu[ \t]*\(/ ||
-                 clean ~ /(^|[^A-Za-z0-9_])es_mma_atom_add_acq_rel_gpu[ \t]*\(/)) {
-                printf "    %s:%d: __threadfence_block() at line %d precedes GPU-scope atomic (use __threadfence())\n", rel, FNR, tf_line
-                fails++
-                tf_line = 0
-            }
-            opens = gsub(/\{/, "{", clean)
-            closes = gsub(/\}/, "}", clean)
-            depth += (opens - closes)
-            if (depth < 0) depth = 0
-            if (tf_line > 0 && depth < tf_depth) tf_line = 0
-        }
-        END { if (fails > 0) exit 1 }
-    ' "${files[@]}" 2>&1)" || {
+    if ! bad="$(_es_parallel_scan _es_gate18_scan "${root}" "${cand_files[@]}")"; then
         echo "  [FAIL] Gate 18: __threadfence_block() precedes GPU-scope atomic:" >&2
         printf '%s\n' "${bad}" >&2
         return 1
-    }
+    fi
+    return 0
+}
+
+# Gate 19 target checker helper state and callbacks.
+_g19_finish_target() {
+    if [[ "${_g19_cur}" == "bin/libes_kernels.so" ]]; then
+        _g19_seen_so=1
+        if [[ ! "${_g19_body}" =~ xargs[[:blank:]]+-P ]]; then
+            printf '    Makefile: bin/libes_kernels.so (nc-spill-gate) missing xargs -P\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+        if [[ ! "${_g19_body}" =~ \.tmp ]] || [[ ! "${_g19_body}" =~ mv[[:blank:]]+-f ]]; then
+            printf '    Makefile: bin/libes_kernels.so missing atomic .tmp + mv -f link\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+    elif [[ "${_g19_cur}" == '$(OUT_BIN)' || "${_g19_cur}" == "bin/engine-synthesis" ]]; then
+        _g19_seen_bin=1
+        if [[ ! "${_g19_body}" =~ \.tmp ]] || [[ ! "${_g19_body}" =~ mv[[:blank:]]+-f ]]; then
+            printf '    Makefile: bin/engine-synthesis ($(OUT_BIN)) missing atomic .tmp + mv -f link\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+    elif [[ "${_g19_cur}" == "check-c" ]]; then
+        _g19_seen_cc=1
+        if [[ ! "${_g19_body}" =~ xargs[[:blank:]]+-P ]]; then
+            printf '    Makefile: check-c missing xargs -P\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+    elif [[ "${_g19_cur}" == "test-cuda" ]]; then
+        _g19_seen_tc=1
+        if [[ ! "${_g19_body}" =~ xargs[[:blank:]]+-P ]]; then
+            printf '    Makefile: test-cuda missing xargs -P\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+    elif [[ "${_g19_cur}" == "test-model-gpu" ]]; then
+        _g19_seen_tmg=1
+        if [[ ! "${_g19_body}" =~ xargs[[:blank:]]+-P ]]; then
+            printf '    Makefile: test-model-gpu missing xargs -P\n'
+            _g19_fails=$((_g19_fails + 1))
+        fi
+    fi
+}
+
+_g19_target_checks() {
+    local mk="$1" line
+    local re_target='^[A-Za-z0-9_.$()/-]+:([^=]|$)'
+    _g19_cur=""; _g19_body=""; _g19_seen_so=0; _g19_seen_bin=0; _g19_seen_cc=0; _g19_seen_tc=0; _g19_seen_tmg=0; _g19_fails=0
+    if [[ ! -r "$mk" ]]; then
+        printf '    Makefile: cannot read %s\n' "$mk"
+        return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ $re_target ]]; then
+            _g19_finish_target
+            _g19_cur="$line"
+            _g19_cur="${_g19_cur%%:*}"
+            _g19_body=""
+        elif [[ -n "$_g19_cur" && "$line" == $'\t'* ]]; then
+            _g19_body+=$'\n'"$line"
+        elif [[ -n "$_g19_cur" && ! "$line" =~ ^[[:blank:]]*$ && "$line" != \#* ]]; then
+            _g19_finish_target
+            _g19_cur=""
+            _g19_body=""
+        fi
+    done < "$mk"
+    _g19_finish_target
+    if (( _g19_seen_so == 0 )); then printf '    Makefile: missing target bin/libes_kernels.so\n'; _g19_fails=$((_g19_fails + 1)); fi
+    if (( _g19_seen_bin == 0 )); then printf '    Makefile: missing target $(OUT_BIN) / bin/engine-synthesis\n'; _g19_fails=$((_g19_fails + 1)); fi
+    if (( _g19_seen_cc == 0 )); then printf '    Makefile: missing target check-c\n'; _g19_fails=$((_g19_fails + 1)); fi
+    if (( _g19_seen_tc == 0 )); then printf '    Makefile: missing target test-cuda\n'; _g19_fails=$((_g19_fails + 1)); fi
+    if (( _g19_seen_tmg == 0 )); then printf '    Makefile: missing target test-model-gpu\n'; _g19_fails=$((_g19_fails + 1)); fi
+    (( _g19_fails > 0 )) && return 1
     return 0
 }
 
@@ -264,71 +573,79 @@ check_gate_19_makefile_parallel_atomic() {
         echo "  [FAIL] Gate 19: missing ${mk}" >&2
         return 1
     fi
+    if [[ ! -r "${mk}" ]]; then
+        echo "  [FAIL] Gate 19: cannot read ${mk}" >&2
+        return 1
+    fi
 
-    local errs=""
-    if ! grep -Eq '^[[:space:]]*MAKEFLAGS[[:space:]]*\+=[[:space:]]*-j' "${mk}"; then
+    local errs="" line
+    local has_makeflags=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*MAKEFLAGS[[:space:]]*\+=[[:space:]]*-j ]]; then
+            has_makeflags=1
+            break
+        fi
+    done < "${mk}"
+    if (( has_makeflags == 0 )); then
         errs+="    Makefile: missing MAKEFLAGS += -j parallel default"$'\n'
     fi
-    local bypass_hits=""
-    bypass_hits="$(grep -nE '^[[:space:]]*[^#].*\b[A-Z0-9_]*SKIP_[A-Z0-9_]*' "${mk}" | grep -vE 'SKIP_CNT\b' || true)"
-    if [[ -n "${bypass_hits}" ]]; then
-        while IFS= read -r bh; do
-            errs+="    Makefile:${bh}: forbidden gate bypass flag"$'\n'
-        done <<< "${bypass_hits}"
-    fi
+
+    local re_bypass2='(^|[^A-Za-z0-9_])[A-Z0-9_]*SKIP_[A-Z0-9_]*'
+    local re_skipcnt='SKIP_CNT([^A-Za-z0-9_]|$)'
+    local lineno=0 bh
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        lineno=$((lineno + 1))
+        if [[ "$line" =~ ^[[:space:]]*[^#] ]] && [[ "$line" =~ $re_bypass2 ]] && [[ ! "$line" =~ $re_skipcnt ]]; then
+            errs+="    Makefile:${lineno}:${line}: forbidden gate bypass flag"$'\n'
+        fi
+    done < "${mk}"
+
     if [[ -d "${root}/scripts" ]]; then
-        local sh_bypass=""
-        sh_bypass="$(grep -rnE --include='*.sh' --exclude='*self_test*' --exclude='*selftest*' --exclude='runtime_safety_gates.sh' \
-            '^[[:space:]]*[^#].*\b[A-Z0-9_]*SKIP_[A-Z0-9_]*' "${root}/scripts" 2>/dev/null \
-            | grep -vE 'SKIP_CNT\b' || true)"
-        if [[ -n "${sh_bypass}" ]]; then
-            while IFS= read -r sbh; do
-                errs+="    ${sbh#"${root}/"}: forbidden SKIP_* bypass flag in script"$'\n'
-            done <<< "${sh_bypass}"
+        if command -v rg >/dev/null 2>&1; then
+            local rg_rc=0 rg_hits=""
+            rg_hits="$(rg -n --glob '*.sh' --glob '!*self_test*' --glob '!*selftest*' --glob '!runtime_safety_gates.sh' \
+                '(^|[^A-Za-z0-9_])[A-Z0-9_]*SKIP_[A-Z0-9_]*' "${root}/scripts")" || rg_rc=$?
+            if (( rg_rc >= 2 )); then
+                errs+="    scripts/: rg bypass scan failed (rc=${rg_rc})"$'\n'
+            elif (( rg_rc == 0 )) && [[ -n "${rg_hits}" ]]; then
+                local rline rrel rrest rln rtxt
+                while IFS= read -r rline || [[ -n "${rline}" ]]; do
+                    [[ -n "${rline}" ]] || continue
+                    rrel="${rline%%:*}"
+                    rrest="${rline#*:}"
+                    rln="${rrest%%:*}"
+                    rtxt="${rrest#*:}"
+                    rrel="${rrel#"$root"/}"
+                    if [[ "${rtxt}" =~ ^[[:space:]]*[^#] ]] && [[ ! "${rtxt}" =~ $re_skipcnt ]]; then
+                        errs+="    ${rrel}:${rln}:${rtxt}: forbidden SKIP_* bypass flag in script"$'\n'
+                    fi
+                done <<< "${rg_hits}"
+            fi
+        else
+            local -a sh_files=()
+            _es_collect_sorted_files sh_files "${root}/scripts" -1 '*.sh'
+            local f rel
+            for f in "${sh_files[@]}"; do
+                rel="${f#"$root"/}"
+                case "${f##*/}" in
+                    *self_test*|*selftest*|runtime_safety_gates.sh) continue ;;
+                esac
+                if [[ ! -r "$f" ]]; then continue; fi
+                lineno=0
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                    lineno=$((lineno + 1))
+                    if [[ "$line" =~ ^[[:space:]]*[^#] ]] && [[ "$line" =~ $re_bypass2 ]] && [[ ! "$line" =~ $re_skipcnt ]]; then
+                        errs+="    ${rel}:${lineno}:${line}: forbidden SKIP_* bypass flag in script"$'\n'
+                    fi
+                done < "$f"
+            done
         fi
     fi
 
     local target_checks=""
-    target_checks="$(awk '
-        function finish_target() {
-            if (cur == "bin/libes_kernels.so") {
-                seen_so = 1
-                if (body !~ /xargs[ \t]+-P/) { print "    Makefile: bin/libes_kernels.so (nc-spill-gate) missing xargs -P"; fails++ }
-                if (body !~ /\.tmp/ || body !~ /mv[ \t]+-f/) { print "    Makefile: bin/libes_kernels.so missing atomic .tmp + mv -f link"; fails++ }
-            } else if (cur == "$(OUT_BIN)" || cur == "bin/engine-synthesis") {
-                seen_bin = 1
-                if (body !~ /\.tmp/ || body !~ /mv[ \t]+-f/) { print "    Makefile: bin/engine-synthesis ($(OUT_BIN)) missing atomic .tmp + mv -f link"; fails++ }
-            } else if (cur == "check-c") {
-                seen_cc = 1
-                if (body !~ /xargs[ \t]+-P/) { print "    Makefile: check-c missing xargs -P"; fails++ }
-            } else if (cur == "test-cuda") {
-                seen_tc = 1
-                if (body !~ /xargs[ \t]+-P/) { print "    Makefile: test-cuda missing xargs -P"; fails++ }
-            } else if (cur == "test-model-gpu") {
-                seen_tmg = 1
-                if (body !~ /xargs[ \t]+-P/) { print "    Makefile: test-model-gpu missing xargs -P"; fails++ }
-            }
-        }
-        {
-            sub(/\r$/, "")
-            if ($0 ~ /^[A-Za-z0-9_.$()\/-]+:([^=]|$)/) {
-                finish_target(); cur = $0; sub(/:.*/, "", cur); body = ""
-            } else if (cur != "" && $0 ~ /^\t/) {
-                body = body "\n" $0
-            } else if (cur != "" && $0 !~ /^[ \t]*$/ && $0 !~ /^#/) {
-                finish_target(); cur = ""; body = ""
-            }
-        }
-        END {
-            finish_target()
-            if (!seen_so)  { print "    Makefile: missing target bin/libes_kernels.so"; fails++ }
-            if (!seen_bin) { print "    Makefile: missing target $(OUT_BIN) / bin/engine-synthesis"; fails++ }
-            if (!seen_cc)  { print "    Makefile: missing target check-c"; fails++ }
-            if (!seen_tc)  { print "    Makefile: missing target test-cuda"; fails++ }
-            if (!seen_tmg) { print "    Makefile: missing target test-model-gpu"; fails++ }
-            if (fails > 0) exit 1
-        }
-    ' "${mk}" 2>&1)" || errs+="${target_checks}"$'\n'
+    if ! target_checks="$(_g19_target_checks "${mk}")"; then
+        errs+="${target_checks}"$'\n'
+    fi
 
     if [[ -n "${errs}" ]]; then
         echo "  [FAIL] Gate 19: Makefile serial, non-atomic, or bypass regression:" >&2
@@ -336,6 +653,168 @@ check_gate_19_makefile_parallel_atomic() {
         return 1
     fi
     return 0
+}
+
+# Gate 20 state and helpers.
+declare -A _g20_local_ptrs=() _g20_static_ptrs=()
+_g20_reset_fn() {
+    _g20_in_fn=0; _g20_fn_has_malloc=0; _g20_fn_has_pinned=0; _g20_fn_has_retired=0; _g20_fn_name=""
+    _g20_n_frees=0; _g20_free_line=(); _g20_free_arg=(); _g20_free_persistent=()
+    _g20_local_ptrs=(); _g20_static_ptrs=(); _g20_err_sp=0; _g20_in_err_if=0; _g20_in_err_single=0
+    _g20_err_stack=()
+}
+
+_g20_is_persistent() {
+    local a="$1"
+    _es_trim "$a"; a="${_es_trimmed}"
+    while [[ "$a" =~ $_ES_RE_PARENS ]]; do a="${a:${#BASH_REMATCH[0]}}"; done
+    if [[ "$a" =~ $_ES_RE_PIN ]]; then return 0; fi
+    if [[ -n "$a" && -n "${_g20_static_ptrs[$a]+x}" ]]; then return 0; fi
+    if [[ -n "$a" && -n "${_g20_local_ptrs[$a]+x}" ]]; then return 1; fi
+    return 0
+}
+
+_g20_finish_fn() {
+    local nm i arg
+    if (( _g20_fn_has_malloc && _g20_n_frees > 0 )); then
+        nm="${_g20_fn_name:-<fn>}"
+        for ((i = 1; i <= _g20_n_frees; i++)); do
+            arg="${_g20_free_arg[i]}"
+            if [[ "${_g20_free_persistent[i]}" == "1" ]] || _g20_is_persistent "$arg"; then
+                if ! (( _g20_fn_has_pinned && _g20_fn_has_retired )); then
+                    printf 'gate20:%s:%s\t%s:%d: cudaFree(%s) in resizable scratch function %s without pinned_by_graph/retired protection\n' \
+                        "${_g20_rel}" "$nm" "${_g20_rel}" "${_g20_free_line[i]}" "$arg" "$nm"
+                fi
+            fi
+        done
+    fi
+    _g20_reset_fn
+}
+
+_g20_record_ptr_decls() {
+    local stmt="$1" is_stat=0 rest tok m
+    local re_skip='^[[:blank:]]*(if|for|while|switch|return|else|case|sizeof|alignof)([^A-Za-z0-9_]|$)'
+    local re_static='(^|[^A-Za-z0-9_])static([^A-Za-z0-9_]|$)'
+    local re_ptr='\*[[:blank:]]*[A-Za-z_][A-Za-z0-9_]*'
+    local re_decl1='^[[:blank:]]*(static[[:blank:]]+|const[[:blank:]]+|volatile[[:blank:]]+|unsigned[[:blank:]]+|signed[[:blank:]]+|struct[[:blank:]]+)*[A-Za-z_][A-Za-z0-9_:<>]*[[:blank:]]*[*]+[[:blank:]]*[A-Za-z_]'
+    local re_decl2='^[[:blank:]]*(static[[:blank:]]+|const[[:blank:]]+|volatile[[:blank:]]+|unsigned[[:blank:]]+|signed[[:blank:]]+|struct[[:blank:]]+)*[A-Za-z_][A-Za-z0-9_:<>]*[[:blank:]]+[*][[:blank:]]*[A-Za-z_]'
+    [[ "$stmt" =~ $re_skip ]] && return 0
+    [[ "$stmt" =~ $re_static ]] && is_stat=1
+    [[ "$stmt" =~ $re_ptr ]] || return 0
+    if [[ "$stmt" =~ cudaFree[[:blank:]]*\( ]] || [[ "$stmt" =~ cudaMalloc[[:blank:]]*\( ]]; then return 0; fi
+    if ! [[ "$stmt" =~ $re_decl1 ]] && ! [[ "$stmt" =~ $re_decl2 ]]; then return 0; fi
+    rest="$stmt"
+    while [[ "$rest" =~ $re_ptr ]]; do
+        m="${BASH_REMATCH[0]}"
+        tok="${m:1}"
+        while [[ "$tok" == " "* || "$tok" == $'\t'* ]]; do tok="${tok:1}"; done
+        if [[ -n "$tok" && "$tok" != "const" && "$tok" != "volatile" && "$tok" != "restrict" ]]; then
+            if (( is_stat )); then _g20_static_ptrs["$tok"]=1; else _g20_local_ptrs["$tok"]=1; fi
+        fi
+        rest="${rest#*"$m"}"
+    done
+}
+
+# Gate 20 scanner: prints gate20 hit lines.
+_es_gate20_scan() {
+    local root="$1"; shift
+    local f rel raw clean code tmp_sig
+    local FNR depth=0 prev_sig="" opens closes new_depth
+    local re_ns='^[[:blank:]]*namespace([^A-Za-z0-9_]|$)'
+    local re_hash='^[[:blank:]]*#'
+    local re_struct='^[[:blank:]]*(struct|class|enum|namespace|union)([^A-Za-z0-9_]|$)'
+    local re_dq='"([^"\\]|\\.)*"'
+    local re_pinned1='pinned_by_graph'
+    local re_pinned2='(^|[^A-Za-z0-9_])pinned([^A-Za-z0-9_]|$)'
+    local re_if1='if[[:blank:]]*\([^;]*(cudaMalloc|cudaDeviceSynchronize|cudaMemsetAsync|cudaMemcpyAsync|cudaMemcpy)[^;]*!=[[:blank:]]*cudaSuccess'
+    local re_if2='if[[:blank:]]*\([^;]*(^|[^A-Za-z0-9_])err[[:blank:]]*!=[[:blank:]]*cudaSuccess'
+    local re_if3='if[[:blank:]]*\([^;]*(cudaMalloc|cudaMemsetAsync|cudaMemcpyAsync|cudaMemcpy)[[:blank:]]*\('
+    local re_if3b='\)[[:blank:]]*\{'
+    local re_cudafree='cudaFree[[:blank:]]*\([^)]*\)'
+    local lbrace='{' rbrace='}'
+    _g20_reset_fn
+    for f in "$@"; do
+        if (( _g20_in_fn )); then _g20_finish_fn; fi
+        _es_cb=0; depth=0; prev_sig=""; _g20_reset_fn
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        _g20_rel="$rel"; FNR=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; clean="$_es_clean"
+            [[ "$clean" =~ ^[[:blank:]]*$ ]] && continue
+            _es_blank_matches "$clean" "$re_dq" '""'; code="$_es_blank_out"
+            if (( depth == 0 )); then
+                if [[ "$code" =~ $re_hash || "$code" =~ $re_ns ]]; then
+                    :
+                elif [[ "$code" == *"("* && ! "$code" =~ $_ES_RE_SEMI ]]; then
+                    tmp_sig="$code"
+                    if [[ "$tmp_sig" == *"{"* ]]; then tmp_sig="${tmp_sig%%"{"*}"; fi
+                    if [[ "$tmp_sig" =~ [A-Za-z_][A-Za-z0-9_]*[[:blank:]]*\( ]]; then
+                        prev_sig="${BASH_REMATCH[0]}"
+                        prev_sig="${prev_sig%(*}"
+                        while [[ "$prev_sig" == *" " || "$prev_sig" == *$'\t' ]]; do prev_sig="${prev_sig%?}"; done
+                    fi
+                fi
+            fi
+            _es_count "$code" "$lbrace"; opens=$_es_count
+            _es_count "$code" "$rbrace"; closes=$_es_count
+            new_depth=$((depth + opens - closes))
+            if (( depth == 0 && opens > 0 )) && [[ -n "$prev_sig" ]] && [[ ! "$code" =~ $re_struct ]]; then
+                _g20_reset_fn; _g20_in_fn=1; _g20_fn_name="$prev_sig"; prev_sig=""
+            fi
+            if (( _g20_in_fn )); then
+                if [[ "$code" =~ cudaMalloc[[:blank:]]*\( ]]; then _g20_fn_has_malloc=1; fi
+                if [[ "$code" =~ $re_pinned1 || "$code" =~ $re_pinned2 ]]; then _g20_fn_has_pinned=1; fi
+                if [[ "$code" =~ retired || "$code" =~ Retired ]]; then _g20_fn_has_retired=1; fi
+                if [[ "$code" =~ $re_if1 || "$code" =~ $re_if2 ]]; then
+                    if (( opens > 0 )); then
+                        _g20_err_sp=$((_g20_err_sp + 1)); _g20_err_stack[_g20_err_sp]=$((depth + 1))
+                    else
+                        _g20_in_err_single=1
+                    fi
+                elif [[ "$code" =~ $re_if3 ]] && [[ ! "$code" =~ $re_if3b ]]; then
+                    _g20_in_err_if=1
+                elif (( _g20_in_err_if )); then
+                    if [[ "$code" =~ $_ES_RE_NCUDA ]]; then _g20_in_err_if=2; fi
+                    if (( opens > 0 )); then
+                        if (( _g20_in_err_if == 2 )); then
+                            _g20_err_sp=$((_g20_err_sp + 1)); _g20_err_stack[_g20_err_sp]=$((depth + 1))
+                        fi
+                        _g20_in_err_if=0
+                    elif [[ "$code" =~ $_ES_RE_SEMI ]]; then
+                        _g20_in_err_if=0
+                    fi
+                fi
+                _g20_record_ptr_decls "$code"
+                if [[ "$code" =~ cudaFree[[:blank:]]*\( ]]; then
+                    local in_err=0 rest arg call
+                    if (( _g20_err_sp > 0 || _g20_in_err_single )); then in_err=1; fi
+                    rest="$code"
+                    while [[ "$rest" =~ $re_cudafree ]]; do
+                        call="${BASH_REMATCH[0]}"
+                        arg="$call"
+                        if [[ "$arg" =~ ^cudaFree[[:blank:]]*\( ]]; then arg="${arg:${#BASH_REMATCH[0]}}"; fi
+                        if [[ "$arg" == *")" ]]; then arg="${arg%?}"; fi
+                        _es_trim "$arg"; arg="${_es_trimmed}"
+                        if (( ! in_err )); then
+                            _g20_n_frees=$((_g20_n_frees + 1))
+                            _g20_free_line[_g20_n_frees]="$FNR"
+                            _g20_free_arg[_g20_n_frees]="$arg"
+                            if _g20_is_persistent "$arg"; then _g20_free_persistent[_g20_n_frees]=1; else _g20_free_persistent[_g20_n_frees]=0; fi
+                        fi
+                        rest="${rest#*"$call"}"
+                    done
+                fi
+                if (( _g20_in_err_single )) && [[ "$code" =~ $_ES_RE_SEMI ]] && (( opens == 0 )); then _g20_in_err_single=0; fi
+                while (( _g20_err_sp > 0 && new_depth < _g20_err_stack[_g20_err_sp] )); do _g20_err_sp=$((_g20_err_sp - 1)); done
+            fi
+            depth=$new_depth
+            if (( depth <= 0 )); then depth=0; if (( _g20_in_fn )); then _g20_finish_fn; fi; fi
+        done < "$f"
+    done
+    if (( _g20_in_fn )); then _g20_finish_fn; fi
 }
 
 # Gate 20: Whole-repo resizable CUDA scratch graph-lifetime retire
@@ -347,140 +826,87 @@ check_gate_20_cuda_scratch_graph_retire() {
         return 1
     fi
 
-    local files=()
-    local f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && files+=("${f}")
-    done < <(find "${kernels_dir}" -type f -name '*.cu' | sort)
+    local -a files=()
+    _es_collect_sorted_files files "${kernels_dir}" -1 '*.cu'
 
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 20: scanned 0 .cu files under kernels/cuda/" >&2
         return 1
     fi
 
+    local -a cand1=() cand_files=()
+    _es_rg_prefilter 'cudaFree[[:space:]]*\(' cand1 "${files[@]}" || return 1
+    _es_rg_prefilter 'cudaMalloc[[:space:]]*\(' cand_files "${cand1[@]}" || return 1
+
     local hits=""
-    hits="$(awk -v root="${root}" '
-        function reset_fn() {
-            in_fn = 0; fn_has_malloc = 0; fn_has_pinned = 0; fn_has_retired = 0; fn_name = ""
-            n_frees = 0; delete free_line; delete free_arg; delete free_persistent
-            delete local_ptrs; delete static_ptrs; err_sp = 0; in_err_if = 0; in_err_single = 0
-        }
-        function is_persistent_arg(arg,    a) {
-            a = arg; gsub(/^[ \t]+|[ \t]+$/, "", a)
-            while (a ~ /^\([^()]*\)[ \t]*/) sub(/^\([^()]*\)[ \t]*/, "", a)
-            if (a ~ /(\.|->|\[)/) return 1
-            if (a in static_ptrs) return 1
-            if (a in local_ptrs) return 0
-            return 1
-        }
-        function finish_fn(    i, arg, nm) {
-            if (fn_has_malloc && n_frees > 0) {
-                nm = (fn_name != "" ? fn_name : "<fn>")
-                for (i = 1; i <= n_frees; i++) {
-                    arg = free_arg[i]
-                    if (free_persistent[i] || is_persistent_arg(arg)) {
-                        if (!(fn_has_pinned && fn_has_retired)) {
-                            printf "gate20:%s:%s\t%s:%d: cudaFree(%s) in resizable scratch function %s without pinned_by_graph/retired protection\n", rel, nm, rel, free_line[i], arg, nm
-                        }
-                    }
-                }
-            }
-            reset_fn()
-        }
-        function strip_comments(line,    out, rest, ps, pl, p) {
-            out = ""; rest = line
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2); in_block = 0
-                } else {
-                    ps = index(rest, "/*"); pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                    else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                    else { out = out rest; rest = "" }
-                }
-            }
-            return out
-        }
-        function record_ptr_decls(stmt,    is_stat, rest, tok) {
-            if (stmt ~ /^[ \t]*(if|for|while|switch|return|else|case|sizeof|alignof)([^A-Za-z0-9_]|$)/) return
-            is_stat = (stmt ~ /(^|[^A-Za-z0-9_])static([^A-Za-z0-9_]|$)/) ? 1 : 0
-            if (stmt !~ /\*[ \t]*[A-Za-z_][A-Za-z0-9_]*/) return
-            if (stmt ~ /cudaFree[ \t]*\(/ || stmt ~ /cudaMalloc[ \t]*\(/) return
-            if (stmt !~ /^[ \t]*(static[ \t]+|const[ \t]+|volatile[ \t]+|unsigned[ \t]+|signed[ \t]+|struct[ \t]+)*[A-Za-z_][A-Za-z0-9_:<>]*[ \t]*\*+[ \t]*[A-Za-z_]/ &&
-                stmt !~ /^[ \t]*(static[ \t]+|const[ \t]+|volatile[ \t]+|unsigned[ \t]+|signed[ \t]+|struct[ \t]+)*[A-Za-z_][A-Za-z0-9_:<>]*[ \t]+\*[ \t]*[A-Za-z_]/) return
-            rest = stmt
-            while (match(rest, /\*[ \t]*[A-Za-z_][A-Za-z0-9_]*/)) {
-                tok = substr(rest, RSTART + 1, RLENGTH - 1); gsub(/^[ \t]+/, "", tok)
-                if (tok != "" && tok != "const" && tok != "volatile" && tok != "restrict") {
-                    if (is_stat) static_ptrs[tok] = 1
-                    else local_ptrs[tok] = 1
-                }
-                rest = substr(rest, RSTART + RLENGTH)
-            }
-        }
-        BEGIN { in_block = 0; depth = 0; prev_sig = ""; reset_fn() }
-        FNR == 1 {
-            if (in_fn) finish_fn()
-            in_block = 0; depth = 0; prev_sig = ""; reset_fn()
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw); clean = strip_comments(raw)
-            if (clean ~ /^[ \t]*$/) next
-            code = clean; gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
-            if (depth == 0) {
-                if (code ~ /^[ \t]*#/ || code ~ /^[ \t]*namespace([^A-Za-z0-9_]|$)/) {}
-                else if (code ~ /\(/ && code !~ /;[ \t]*$/) {
-                    tmp_sig = code; sub(/\{.*$/, "", tmp_sig)
-                    if (match(tmp_sig, /[A-Za-z_][A-Za-z0-9_]*[ \t]*\(/)) {
-                        prev_sig = substr(tmp_sig, RSTART, RLENGTH); sub(/[ \t]*\($/, "", prev_sig)
-                    }
-                }
-            }
-            opens = gsub(/\{/, "{", code); closes = gsub(/\}/, "}", code); new_depth = depth + opens - closes
-            if (depth == 0 && opens > 0 && prev_sig != "" && code !~ /^[ \t]*(struct|class|enum|namespace|union)([^A-Za-z0-9_]|$)/) {
-                reset_fn(); in_fn = 1; fn_name = prev_sig; prev_sig = ""
-            }
-            if (in_fn) {
-                if (code ~ /cudaMalloc[ \t]*\(/) fn_has_malloc = 1
-                if (code ~ /pinned_by_graph/ || code ~ /(^|[^A-Za-z0-9_])pinned([^A-Za-z0-9_]|$)/) fn_has_pinned = 1
-                if (code ~ /retired/ || code ~ /Retired/) fn_has_retired = 1
-                if (code ~ /if[ \t]*\([^;]*(cudaMalloc|cudaDeviceSynchronize|cudaMemsetAsync|cudaMemcpyAsync|cudaMemcpy)[^;]*!=[ \t]*cudaSuccess/ ||
-                    code ~ /if[ \t]*\([^;]*(^|[^A-Za-z0-9_])err[ \t]*!=[ \t]*cudaSuccess/) {
-                    if (opens > 0) { err_sp++; err_stack[err_sp] = depth + 1 } else { in_err_single = 1 }
-                } else if (code ~ /if[ \t]*\([^;]*(cudaMalloc|cudaMemsetAsync|cudaMemcpyAsync|cudaMemcpy)[ \t]*\(/ && code !~ /\)[ \t]*\{/) {
-                    in_err_if = 1
-                } else if (in_err_if) {
-                    if (code ~ /!=[ \t]*cudaSuccess/) in_err_if = 2
-                    if (opens > 0) { if (in_err_if == 2) { err_sp++; err_stack[err_sp] = depth + 1 }; in_err_if = 0 }
-                    else if (code ~ /;[ \t]*$/) in_err_if = 0
-                }
-                record_ptr_decls(code)
-                if (code ~ /cudaFree[ \t]*\(/) {
-                    in_err = (err_sp > 0 || in_err_single) ? 1 : 0; rest = code
-                    while (match(rest, /cudaFree[ \t]*\([^)]*\)/)) {
-                        call = substr(rest, RSTART, RLENGTH); arg = call
-                        sub(/^cudaFree[ \t]*\(/, "", arg); sub(/\)$/, "", arg); gsub(/^[ \t]+|[ \t]+$/, "", arg)
-                        if (!in_err) {
-                            n_frees++; free_line[n_frees] = FNR; free_arg[n_frees] = arg
-                            free_persistent[n_frees] = is_persistent_arg(arg)
-                        }
-                        rest = substr(rest, RSTART + RLENGTH)
-                    }
-                }
-                if (in_err_single && code ~ /;[ \t]*$/ && opens == 0) in_err_single = 0
-                while (err_sp > 0 && new_depth < err_stack[err_sp]) err_sp--
-            }
-            depth = new_depth
-            if (depth <= 0) { depth = 0; if (in_fn) finish_fn() }
-        }
-        END { if (in_fn) finish_fn() }
-    ' "${files[@]}")"
+    hits="$(_es_parallel_scan _es_gate20_scan "${root}" "${cand_files[@]}")"
 
     printf '%s' "${hits}" | es_check_legacy_debt_baseline "${root}" "gate20" \
         "Gate 20: un-pinned cudaFree() in resizable CUDA scratch function"
+}
+
+# Gate 21 scanner.
+_es_gate21_is_excluded_fn() {
+    local name="$1"
+    [[ "$name" == free_nemochonk* ]] && return 0
+    [[ "$name" == free_nc_* ]] && return 0
+    case "$name" in nc_free_dev|nc_free_ptr_table_ref|nc_grow_dsa_buffer) return 0 ;; esac
+    return 1
+}
+
+_es_gate21_scan() {
+    local root="$1"; shift
+    local f rel raw clean code sig
+    local FNR depth=0 fn_name="" fn_has_invalidate=0 err_sp=0 nm
+    local opens closes new_depth
+    local re_fn='^[[:blank:]]*(pub[[:blank:]]+)?fn[[:blank:]]+'
+    local re_dq='"([^"\\]|\\.)*"'
+    local re_sq="'([^'\\\\]|\\\\.)*'"
+    local re_or='(^|[^A-Za-z0-9_])or[[:blank:]]*\{'
+    local re_rc_if='if[[:blank:]]+rc[[:blank:]]*!=[[:blank:]]*0[[:blank:]]*\{'
+    local lbrace='{' rbrace='}'
+    local -a err_stack=()
+    for f in "$@"; do
+        _es_cb=0; FNR=0; depth=0; fn_name=""; fn_has_invalidate=0; err_sp=0; err_stack=()
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; clean="$_es_clean"
+            [[ "$clean" =~ ^[[:blank:]]*$ ]] && continue
+            code="$clean"
+            _es_blank_matches "$code" "$re_sq" "''"; code="$_es_blank_out"
+            _es_blank_matches "$code" "$re_dq" '""'; code="$_es_blank_out"
+            if (( depth == 0 )) && [[ "$code" =~ $re_fn ]]; then
+                if [[ "$code" =~ ^[[:blank:]]*(pub[[:blank:]]+)?fn[[:blank:]]+ ]]; then
+                    sig="${code:${#BASH_REMATCH[0]}}"
+                else
+                    sig="$code"
+                fi
+                if [[ "$sig" =~ $_ES_RE_RECV ]]; then sig="${sig:${#BASH_REMATCH[0]}}"; fi
+                if [[ "$sig" == *"("* ]]; then sig="${sig%%"("*}"; fi
+                _es_trim "$sig"; fn_name="${_es_trimmed}"
+                fn_has_invalidate=0; err_sp=0
+            fi
+            _es_count "$code" "$lbrace"; opens=$_es_count
+            _es_count "$code" "$rbrace"; closes=$_es_count
+            new_depth=$((depth + opens - closes))
+            if [[ "$code" =~ $re_or || "$code" =~ $re_rc_if ]]; then
+                err_sp=$((err_sp + 1)); err_stack[err_sp]=$((depth + 1))
+            fi
+            if [[ "$code" =~ invalidate_captured || "$code" =~ invalidate_nc_graphs_before_free ]]; then fn_has_invalidate=1; fi
+            if [[ "$code" =~ cuda\.free_device[[:blank:]]*\( ]]; then
+                nm="${fn_name:-<fn>}"
+                if ! _es_gate21_is_excluded_fn "$fn_name" && (( err_sp == 0 && ! fn_has_invalidate )); then
+                    printf 'gate21:%s:%s\t%s:%d: cuda.free_device() in %s without preceding invalidate_captured/invalidate_nc_graphs_before_free\n' "$rel" "$nm" "$rel" "$FNR" "$nm"
+                fi
+            fi
+            while (( err_sp > 0 && new_depth < err_stack[err_sp] )); do err_sp=$((err_sp - 1)); done
+            depth=$new_depth
+            if (( depth <= 0 )); then depth=0; fn_name=""; fn_has_invalidate=0; err_sp=0; fi
+        done < "$f"
+    done
 }
 
 # Gate 21: Whole-repo V cuda.free_device() graph invalidation
@@ -492,95 +918,112 @@ check_gate_21_v_free_device_graph_invalidate() {
         return 1
     fi
 
-    local files=()
+    local -a all_files=() files=()
+    _es_collect_sorted_files all_files "${model_dir}" 1 '*.v'
     local f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && files+=("${f}")
-    done < <(find "${model_dir}" -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' | sort)
+    for f in "${all_files[@]}"; do
+        [[ "${f##*/}" == *_test.v ]] && continue
+        files+=("$f")
+    done
 
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 21: scanned 0 prod src/model/*.v files" >&2
         return 1
     fi
 
+    local -a cand_files=()
+    _es_rg_prefilter 'cuda\.free_device[[:space:]]*\(' cand_files "${files[@]}" || return 1
+
     local hits=""
-    hits="$(awk -v root="${root}" '
-        function is_excluded_fn(name) {
-            if (name ~ /^free_nemochonk/) return 1
-            if (name ~ /^free_nc_/) return 1
-            if (name == "nc_free_dev") return 1
-            if (name == "nc_free_ptr_table_ref") return 1
-            if (name == "nc_grow_dsa_buffer") return 1
-            return 0
-        }
-        function strip_comments(line,    out, rest, ps, pl, p) {
-            out = ""; rest = line
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2); in_block = 0
-                } else {
-                    ps = index(rest, "/*"); pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                    else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                    else { out = out rest; rest = "" }
-                }
-            }
-            return out
-        }
-        BEGIN { in_block = 0; depth = 0; fn_name = ""; fn_has_invalidate = 0; err_sp = 0 }
-        FNR == 1 {
-            in_block = 0; depth = 0; fn_name = ""; fn_has_invalidate = 0; err_sp = 0
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw); clean = strip_comments(raw)
-            if (clean ~ /^[ \t]*$/) next
-            code = clean
-            gsub(/\x27([^\x27\\]|\\.)*\x27/, "\x27\x27", code)
-            gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
-            if (depth == 0 && code ~ /^[ \t]*(pub[ \t]+)?fn[ \t]+/) {
-                sig = code; sub(/^[ \t]*(pub[ \t]+)?fn[ \t]+/, "", sig)
-                sub(/^\([^)]*\)[ \t]*/, "", sig); sub(/\(.*/, "", sig); gsub(/^[ \t]+|[ \t]+$/, "", sig)
-                fn_name = sig; fn_has_invalidate = 0; err_sp = 0
-            }
-            opens = gsub(/\{/, "{", code); closes = gsub(/\}/, "}", code); new_depth = depth + opens - closes
-            if (code ~ /(^|[^A-Za-z0-9_])or[ \t]*\{/ || code ~ /if[ \t]+rc[ \t]*!=[ \t]*0[ \t]*\{/) {
-                err_sp++; err_stack[err_sp] = depth + 1
-            }
-            if (code ~ /invalidate_captured/ || code ~ /invalidate_nc_graphs_before_free/) fn_has_invalidate = 1
-            if (code ~ /cuda\.free_device[ \t]*\(/) {
-                nm = (fn_name != "" ? fn_name : "<fn>")
-                if (!is_excluded_fn(fn_name) && err_sp == 0 && !fn_has_invalidate) {
-                    printf "gate21:%s:%s\t%s:%d: cuda.free_device() in %s without preceding invalidate_captured/invalidate_nc_graphs_before_free\n", rel, nm, rel, FNR, nm
-                }
-            }
-            while (err_sp > 0 && new_depth < err_stack[err_sp]) err_sp--
-            depth = new_depth
-            if (depth <= 0) { depth = 0; fn_name = ""; fn_has_invalidate = 0; err_sp = 0 }
-        }
-    ' "${files[@]}")"
+    hits="$(_es_parallel_scan _es_gate21_scan "${root}" "${cand_files[@]}")"
 
     printf '%s' "${hits}" | es_check_legacy_debt_baseline "${root}" "gate21" \
         "Gate 21: un-invalidated cuda.free_device() in src/model/*.v"
+}
+
+# Gate 22 scanner.
+_es_gate22_scan() {
+    local root="$1"; shift
+    local f rel raw c trimmed
+    local n_lines=0 n_circ=0 fails=0
+    local -a lines=() circ_ln=() circ_txt=()
+    local i j lo hi has_ref
+    local re_circ='(^|[^A-Za-z0-9_])assert[[:blank:]]+.*after[A-Za-z0-9_]*[[:blank:]]*==[[:blank:]]*.*before[A-Za-z0-9_]*'
+    local re_assert='(assert|EXPECT|CHECK)'
+    local re_ref='(ref|oracle|seq|v_last|vssm|verify_|rel_l2|max_err|!=)'
+    local cur_rel=""
+    _es_gate22_flush() {
+        local i j lo hi has_ref
+        for ((i = 1; i <= n_circ; i++)); do
+            lo=$((circ_ln[i] - 20)); (( lo < 1 )) && lo=1
+            hi=$((circ_ln[i] + 20)); (( hi > n_lines )) && hi=$n_lines
+            has_ref=0
+            for ((j = lo; j <= hi; j++)); do
+                (( j == circ_ln[i] )) && continue
+                if [[ "${lines[j]}" =~ $re_assert && "${lines[j]}" =~ $re_ref ]]; then has_ref=1; break; fi
+            done
+            if (( ! has_ref )); then
+                printf '    %s:%d: circular assert without independent reference oracle nearby: %s\n' "$cur_rel" "${circ_ln[i]}" "${circ_txt[i]}"
+                fails=$((fails + 1))
+            fi
+        done
+        n_lines=0; n_circ=0; lines=(); circ_ln=(); circ_txt=()
+    }
+    for f in "$@"; do
+        if [[ -n "$cur_rel" ]]; then _es_gate22_flush; fi
+        cur_rel="$f"
+        if [[ "$cur_rel" == "$root/"* ]]; then cur_rel="${cur_rel#"$root"/}"; fi
+        _es_cb=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; c="$_es_clean"
+            n_lines=$((n_lines + 1))
+            lines[n_lines]="$c"
+            if [[ "$c" =~ $re_circ ]]; then
+                _es_trim "$raw"; trimmed="${_es_trimmed}"
+                n_circ=$((n_circ + 1))
+                circ_ln[n_circ]=$n_lines
+                circ_txt[n_circ]="$trimmed"
+            fi
+        done < "$f"
+    done
+    if [[ -n "$cur_rel" ]]; then _es_gate22_flush; fi
+    (( fails > 0 )) && return 1
+    return 0
+}
+
+_es_file_has_re() {
+    local file="$1" re="$2" line
+    [[ -r "$file" ]] || return 2
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $re ]]; then return 0; fi
+    done < "$file"
+    return 1
+}
+
+_es_file_has_re_ci() {
+    local file="$1" re="$2" line
+    [[ -r "$file" ]] || return 2
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line,,}"
+        if [[ "$line" =~ $re ]]; then return 0; fi
+    done < "$file"
+    return 1
 }
 
 # Gate 22: Independent oracle / anti-circular-test guard
 check_gate_22_independent_oracle() {
     local root="$1"
     local errs=""
-    local test_files=()
+    local -a test_files=() src_files=() cu_files=()
     local f
     if [[ -d "${root}/src" ]]; then
-        while IFS= read -r f; do
-            [[ -n "${f}" ]] && test_files+=("${f}")
-        done < <(find "${root}/src" -type f -name '*_gpu_test.v' | sort)
+        _es_collect_sorted_files src_files "${root}/src" -1 '*_gpu_test.v'
+        test_files+=("${src_files[@]}")
     fi
     if [[ -d "${root}/tests/cuda" ]]; then
-        while IFS= read -r f; do
-            [[ -n "${f}" ]] && test_files+=("${f}")
-        done < <(find "${root}/tests/cuda" -type f -name '*.cu' | sort)
+        _es_collect_sorted_files cu_files "${root}/tests/cuda" -1 '*.cu'
+        test_files+=("${cu_files[@]}")
     fi
 
     if [[ "${#test_files[@]}" -eq 0 ]]; then
@@ -588,74 +1031,20 @@ check_gate_22_independent_oracle() {
         return 1
     fi
 
-    local circ=""
-    circ="$(awk -v root="${root}" '
-        function strip_comments(line,    out, rest, ps, pl, p) {
-            out = ""; rest = line
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2); in_block = 0
-                } else {
-                    ps = index(rest, "/*"); pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                    else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                    else { out = out rest; rest = "" }
-                }
-            }
-            return out
-        }
-        function flush_file(    i, j, lo, hi, has_ref) {
-            for (i = 1; i <= n_circ; i++) {
-                lo = circ_ln[i] - 20; if (lo < 1) lo = 1
-                hi = circ_ln[i] + 20; if (hi > n_lines) hi = n_lines
-                has_ref = 0
-                for (j = lo; j <= hi; j++) {
-                    if (j == circ_ln[i]) continue
-                    if (lines[j] ~ /(assert|EXPECT|CHECK)/ &&
-                        lines[j] ~ /(ref|oracle|seq|v_last|vssm|verify_|rel_l2|max_err|!=)/) {
-                        has_ref = 1
-                        break
-                    }
-                }
-                if (!has_ref) {
-                    printf "    %s:%d: circular assert without independent reference oracle nearby: %s\n", cur_rel, circ_ln[i], circ_txt[i]
-                    fails++
-                }
-            }
-            n_lines = 0; n_circ = 0; delete lines; delete circ_ln; delete circ_txt
-        }
-        FNR == 1 {
-            if (cur_rel != "") flush_file()
-            cur_rel = FILENAME
-            if (index(cur_rel, root "/") == 1) cur_rel = substr(cur_rel, length(root) + 2)
-            in_block = 0
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw)
-            c = strip_comments(raw)
-            n_lines++
-            lines[n_lines] = c
-            if (c ~ /(^|[^A-Za-z0-9_])assert[ \t]+.*after[A-Za-z0-9_]*[ \t]*==[ \t]*.*before[A-Za-z0-9_]*/) {
-                trimmed = raw; gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-                n_circ++
-                circ_ln[n_circ] = n_lines
-                circ_txt[n_circ] = trimmed
-            }
-        }
-        END {
-            if (cur_rel != "") flush_file()
-            if (fails > 0) exit 1
-        }
-    ' "${test_files[@]}" 2>&1)" || errs+="${circ}"$'\n'
+    local -a cand_files=()
+    _es_rg_prefilter 'assert[[:space:]]+.*after[A-Za-z0-9_]*[[:space:]]*==[[:space:]]*.*before' cand_files "${test_files[@]}" || return 1
 
-    # Verify required oracle anchors in nemochonk_mtp_lifecycle_gpu_test.v & ffi_nemochonk_gdp_dsa_batched_gpu_test.v
+    local circ=""
+    if ! circ="$(_es_parallel_scan _es_gate22_scan "${root}" "${cand_files[@]}")"; then
+        errs+="${circ}"$'\n'
+    fi
+
     local mtp_t="${root}/src/model/nemochonk_mtp_lifecycle_gpu_test.v"
     if [[ ! -f "${mtp_t}" ]]; then
         errs+="    missing ${mtp_t}"$'\n'
     else
-        if ! grep -qiE 'sequential.*(reference|oracle)|independent.*oracle' "${mtp_t}" \
-            || ! grep -qE 'assert[[:space:]]+.*(v_last_h|vssm_last|!=|seq_|ref_)' "${mtp_t}"; then
+        if ! _es_file_has_re_ci "${mtp_t}" 'sequential.*(reference|oracle)|independent.*oracle' ||
+           ! _es_file_has_re "${mtp_t}" 'assert[[:space:]]+.*(v_last_h|vssm_last|!=|seq_|ref_)'; then
             errs+="    src/model/nemochonk_mtp_lifecycle_gpu_test.v: missing live-state vs sequential-reference oracle assertions"$'\n'
         fi
     fi
@@ -664,8 +1053,8 @@ check_gate_22_independent_oracle() {
     if [[ ! -f "${gdp_t}" ]]; then
         errs+="    missing ${gdp_t}"$'\n'
     else
-        if ! grep -qE 'cpu_ref|nc_gd_rel_l2_f32|rel_l2' "${gdp_t}" \
-            || ! grep -qE 'assert[[:space:]]+.*(ref|rel_l2)' "${gdp_t}"; then
+        if ! _es_file_has_re "${gdp_t}" 'cpu_ref|nc_gd_rel_l2_f32|rel_l2' ||
+           ! _es_file_has_re "${gdp_t}" 'assert[[:space:]]+.*(ref|rel_l2)'; then
             errs+="    src/cuda/ffi_nemochonk_gdp_dsa_batched_gpu_test.v: missing live-state vs CPU/reference oracle assertions"$'\n'
         fi
     fi
@@ -678,6 +1067,158 @@ check_gate_22_independent_oracle() {
     return 0
 }
 
+# Gate 23 state and helpers.
+_g23_reset_fn() {
+    _g23_in_fn=0; _g23_fn_name=""; _g23_n_stat=0; _g23_n_matmul=0; _g23_n_locks=0
+    _g23_stat_line=(); _g23_stat_sym=(); _g23_matmul_locked=()
+    _g23_lock_depth=(); _g23_lock_unlocked=()
+}
+
+_g23_is_any_locked() {
+    local k
+    for ((k = 1; k <= _g23_n_locks; k++)); do
+        if (( _g23_lock_depth[k] > 0 && ! _g23_lock_unlocked[k] )); then return 0; fi
+    done
+    return 1
+}
+
+_g23_finish_fn() {
+    local i j any_unlk nm
+    if (( _g23_n_stat > 0 && _g23_n_matmul > 0 )); then
+        any_unlk=0
+        for ((j = 1; j <= _g23_n_matmul; j++)); do
+            if (( ! _g23_matmul_locked[j] )); then any_unlk=1; break; fi
+        done
+        if (( any_unlk )); then
+            for ((i = 1; i <= _g23_n_stat; i++)); do
+                nm="${_g23_fn_name:-<fn>}"
+                printf 'gate23:%s:%s\t%s:%d: mutable static %s used in %s with matmul/cublas call outside stream-keyed slot or mutex lock\n' \
+                    "${_g23_rel}" "${_g23_stat_sym[i]}" "${_g23_rel}" "${_g23_stat_line[i]}" "${_g23_stat_sym[i]}" "$nm"
+            done
+        fi
+    fi
+    _g23_reset_fn
+}
+
+# Gate 23 scanner.
+_es_gate23_scan() {
+    local root="$1"; shift
+    local f rel raw clean code tmp_sig
+    local FNR depth=0 prev_sig="" opens closes new_depth sym k
+    local re_ns='^[[:blank:]]*(struct|class|enum|namespace|union)([^A-Za-z0-9_]|$)'
+    local re_dq='"([^"\\]|\\.)*"'
+    local re_lockguard='std::(lock_guard|unique_lock)[[:blank:]]*<[^>]*>[[:blank:]]*[A-Za-z_][A-Za-z0-9_]*'
+    local re_unlock='\.unlock[[:blank:]]*\([[:blank:]]*\)'
+    local re_lock='\.lock[[:blank:]]*\([[:blank:]]*\)'
+    local re_static='(^|[^A-Za-z0-9_])static[[:blank:]]+'
+    local re_const='(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)'
+    local re_constexpr='(^|[^A-Za-z0-9_])constexpr([^A-Za-z0-9_]|$)'
+    local re_2d='\[[^]]+\][[:blank:]]*\[[^]]+\]'
+    local re_handles='(cublasHandle_t|cublasLtHandle_t|cublasLtMatmulDesc_t|cublasLtMatrixLayout_t|cublasLtMatmulPreference_t|cublasLtMatmulAlgo_t|cublasLtMatmulHeuristicResult_t|cudnnHandle_t)'
+    local re_cache='[A-Za-z0-9_]*(PlanCache|LtCache|AlgoCache|DescCache)[A-Za-z0-9_]*[[:blank:]]+[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*\['
+    local re_matmul='(api\.matmul|cublasLtMatmul|cublasGemmEx|cublasSgemm|cublasHgemm|cublasGemmStridedBatchedEx)[[:blank:]]*\('
+    local lbrace='{' rbrace='}'
+    _g23_reset_fn
+    for f in "$@"; do
+        if (( _g23_in_fn )); then _g23_finish_fn; fi
+        _es_cb=0; depth=0; prev_sig=""; _g23_reset_fn
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        _g23_rel="$rel"; FNR=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; clean="$_es_clean"
+            [[ "$clean" =~ ^[[:blank:]]*$ ]] && continue
+            _es_blank_matches "$clean" "$re_dq" '""'; code="$_es_blank_out"
+            if (( depth == 0 )) && [[ "$code" == *"("* && ! "$code" =~ $_ES_RE_SEMI ]]; then
+                tmp_sig="$code"
+                if [[ "$tmp_sig" == *"{"* ]]; then tmp_sig="${tmp_sig%%"{"*}"; fi
+                if [[ "$tmp_sig" =~ [A-Za-z_][A-Za-z0-9_]*[[:blank:]]*\( ]]; then
+                    prev_sig="${BASH_REMATCH[0]}"
+                    prev_sig="${prev_sig%(*}"
+                    while [[ "$prev_sig" == *" " || "$prev_sig" == *$'\t' ]]; do prev_sig="${prev_sig%?}"; done
+                fi
+            fi
+            _es_count "$code" "$lbrace"; opens=$_es_count
+            _es_count "$code" "$rbrace"; closes=$_es_count
+            new_depth=$((depth + opens - closes))
+            if (( depth == 0 && opens > 0 )) && [[ -n "$prev_sig" ]] && [[ ! "$code" =~ $re_ns ]]; then
+                _g23_reset_fn; _g23_in_fn=1; _g23_fn_name="$prev_sig"; prev_sig=""
+            fi
+            if (( _g23_in_fn )); then
+                if [[ "$code" =~ $re_lockguard ]]; then
+                    _g23_n_locks=$((_g23_n_locks + 1))
+                    _g23_lock_depth[_g23_n_locks]=$depth
+                    _g23_lock_unlocked[_g23_n_locks]=0
+                fi
+                if [[ "$code" =~ $re_unlock ]]; then
+                    for ((k = _g23_n_locks; k >= 1; k--)); do
+                        if (( _g23_lock_depth[k] > 0 )); then _g23_lock_unlocked[k]=1; break; fi
+                    done
+                fi
+                if [[ "$code" =~ $re_lock ]]; then
+                    for ((k = _g23_n_locks; k >= 1; k--)); do
+                        if (( _g23_lock_depth[k] > 0 )); then _g23_lock_unlocked[k]=0; break; fi
+                    done
+                fi
+                if [[ "$code" =~ $re_static && ! "$code" =~ $re_const && ! "$code" =~ $re_constexpr && ! "$code" =~ $re_2d ]] &&
+                   { [[ "$code" =~ $re_handles ]] || [[ "$code" =~ $re_cache ]]; }; then
+                    tmp_sig="$code"
+                    sym=""
+                    # strip from first '=' or ';' (removing preceding blanks), then from first '['
+                    local cut ch i
+                    cut=-1
+                    for ((i = 0; i < ${#tmp_sig}; i++)); do
+                        ch="${tmp_sig:i:1}"
+                        if [[ "$ch" == "=" || "$ch" == ";" ]]; then cut=$i; break; fi
+                    done
+                    if (( cut >= 0 )); then
+                        while (( cut > 0 )); do
+                            ch="${tmp_sig:cut-1:1}"
+                            if [[ "$ch" == " " || "$ch" == $'\t' ]]; then cut=$((cut - 1)); else break; fi
+                        done
+                        tmp_sig="${tmp_sig:0:cut}"
+                    fi
+                    for ((i = 0; i < ${#tmp_sig}; i++)); do
+                        if [[ "${tmp_sig:i:1}" == "[" ]]; then tmp_sig="${tmp_sig:0:i}"; break; fi
+                    done
+                    if [[ -z "$tmp_sig" ]]; then
+                        sym=""
+                    else
+                        local last="${tmp_sig: -1}"
+                        if [[ "$last" == " " || "$last" == $'\t' || "$last" == "*" || "$last" == "&" ]]; then
+                            sym=""
+                        else
+                            local idx=-1
+                            for ((i = 0; i < ${#tmp_sig}; i++)); do
+                                ch="${tmp_sig:i:1}"
+                                if [[ "$ch" == " " || "$ch" == $'\t' || "$ch" == "*" || "$ch" == "&" ]]; then idx=$i; fi
+                            done
+                            sym="${tmp_sig:idx+1}"
+                        fi
+                    fi
+                    if [[ -n "$sym" ]]; then
+                        _g23_n_stat=$((_g23_n_stat + 1))
+                        _g23_stat_line[_g23_n_stat]=$FNR
+                        _g23_stat_sym[_g23_n_stat]="$sym"
+                    fi
+                fi
+                if [[ "$code" =~ $re_matmul ]]; then
+                    _g23_n_matmul=$((_g23_n_matmul + 1))
+                    if _g23_is_any_locked; then _g23_matmul_locked[_g23_n_matmul]=1; else _g23_matmul_locked[_g23_n_matmul]=0; fi
+                fi
+                for ((k = 1; k <= _g23_n_locks; k++)); do
+                    if (( _g23_lock_depth[k] > 0 && new_depth < _g23_lock_depth[k] )); then _g23_lock_depth[k]=0; fi
+                done
+            fi
+            depth=$new_depth
+            if (( depth <= 0 )); then depth=0; if (( _g23_in_fn )); then _g23_finish_fn; fi; fi
+        done < "$f"
+    done
+    if (( _g23_in_fn )); then _g23_finish_fn; fi
+}
+
 # Gate 23: Host-side per-device-only mutable static CUDA/cuBLAS/cuBLASLt handle/desc/plan cache guard
 check_gate_23_host_static_handle_desc_guard() {
     local root="$1"
@@ -687,146 +1228,83 @@ check_gate_23_host_static_handle_desc_guard() {
         return 1
     fi
 
-    local files=()
-    local f
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] && files+=("${f}")
-    done < <(find "${kernels_dir}" -type f -name '*.cu' | sort)
+    local -a files=()
+    _es_collect_sorted_files files "${kernels_dir}" -1 '*.cu'
 
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 23: scanned 0 .cu files under kernels/cuda/" >&2
         return 1
     fi
 
-    local hits=""
-    hits="$(awk -v root="${root}" '
-        function strip_comments(line,    out, rest, ps, pl, p) {
-            out = ""; rest = line
-            while (length(rest) > 0) {
-                if (in_block) {
-                    p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                    rest = substr(rest, p + 2); in_block = 0
-                } else {
-                    ps = index(rest, "/*"); pl = index(rest, "//")
-                    if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                    else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                    else { out = out rest; rest = "" }
-                }
-            }
-            return out
-        }
-        function reset_fn() {
-            in_fn = 0; fn_name = ""; n_stat = 0; n_matmul = 0; n_locks = 0
-            delete stat_line; delete stat_sym; delete matmul_ln; delete matmul_locked
-            delete lock_kind; delete lock_depth; delete lock_unlocked
-        }
-        function is_any_locked(    k) {
-            for (k = 1; k <= n_locks; k++) {
-                if (lock_depth[k] > 0 && !lock_unlocked[k]) return 1
-            }
-            return 0
-        }
-        function finish_fn(    i, j, any_unlk) {
-            if (n_stat > 0 && n_matmul > 0) {
-                any_unlk = 0
-                for (j = 1; j <= n_matmul; j++) {
-                    if (!matmul_locked[j]) { any_unlk = 1; break }
-                }
-                if (any_unlk) {
-                    for (i = 1; i <= n_stat; i++) {
-                        printf "gate23:%s:%s\t%s:%d: mutable static %s used in %s with matmul/cublas call outside stream-keyed slot or mutex lock\n", rel, stat_sym[i], rel, stat_line[i], stat_sym[i], (fn_name != "" ? fn_name : "<fn>")
-                    }
-                }
-            }
-            reset_fn()
-        }
-        BEGIN { in_block = 0; depth = 0; prev_sig = ""; reset_fn() }
-        FNR == 1 {
-            if (in_fn) finish_fn()
-            in_block = 0; depth = 0; prev_sig = ""; reset_fn()
-            rel = FILENAME
-            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-        }
-        {
-            raw = $0; sub(/\r$/, "", raw); clean = strip_comments(raw)
-            if (clean ~ /^[ \t]*$/) next
-            code = clean; gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
-            if (depth == 0) {
-                if (code ~ /\(/ && code !~ /;[ \t]*$/) {
-                    tmp = code; sub(/\{.*$/, "", tmp)
-                    if (match(tmp, /[A-Za-z_][A-Za-z0-9_]*[ \t]*\(/)) {
-                        prev_sig = substr(tmp, RSTART, RLENGTH); sub(/[ \t]*\($/, "", prev_sig)
-                    }
-                }
-                # File-scope mutable static handles/caches without mutex/stream key
-                if (code ~ /^[ \t]*static[ \t]+(cublasHandle_t|cublasLtHandle_t|cublasLtMatmulDesc_t|cublasLtMatrixLayout_t|cublasLtMatmulPreference_t|cublasLtMatmulAlgo_t|cublasLtMatmulHeuristicResult_t|cudnnHandle_t)[ \t]+/ &&
-                    code !~ /\[[ \t]*[0-9]+[ \t]*\][ \t]*\[/) {
-                    file_has_mu = (file_mu_seen) ? 1 : 0
-                    tmp = code; sub(/[ \t]*(=|;).*$/, "", tmp); sub(/\[.*$/, "", tmp)
-                    k = split(tmp, toks, /[ \t*&]+/); sym = toks[k]
-                    file_stat_n++
-                    file_stat_sym[file_stat_n] = sym
-                    file_stat_ln[file_stat_n] = FNR
-                }
-                if (code ~ /std::mutex/) file_mu_seen = 1
-            }
+    local -a cand_files=()
+    _es_rg_prefilter 'cublasHandle_t|cublasLtHandle_t|cublasLtMatmulDesc_t|cublasLtMatrixLayout_t|cublasLtMatmulPreference_t|cublasLtMatmulAlgo_t|cublasLtMatmulHeuristicResult_t|cudnnHandle_t|PlanCache|LtCache|AlgoCache|DescCache' cand_files "${files[@]}" || return 1
 
-            opens = gsub(/\{/, "{", code); closes = gsub(/\}/, "}", code); new_depth = depth + opens - closes
-            if (depth == 0 && opens > 0 && prev_sig != "" && code !~ /^[ \t]*(struct|class|enum|namespace|union)([^A-Za-z0-9_]|$)/) {
-                reset_fn(); in_fn = 1; fn_name = prev_sig; prev_sig = ""
-            }
-            if (in_fn) {
-                # Track lock_guard / unique_lock scopes
-                if (code ~ /std::lock_guard[ \t]*<[^>]*>[ \t]*[A-Za-z_][A-Za-z0-9_]*/ ||
-                    code ~ /std::unique_lock[ \t]*<[^>]*>[ \t]*[A-Za-z_][A-Za-z0-9_]*/) {
-                    n_locks++
-                    lock_depth[n_locks] = depth
-                    lock_unlocked[n_locks] = 0
-                }
-                if (code ~ /\.unlock[ \t]*\([ \t]*\)/) {
-                    for (k = n_locks; k >= 1; k--) {
-                        if (lock_depth[k] > 0) { lock_unlocked[k] = 1; break }
-                    }
-                }
-                if (code ~ /\.lock[ \t]*\([ \t]*\)/) {
-                    for (k = n_locks; k >= 1; k--) {
-                        if (lock_depth[k] > 0) { lock_unlocked[k] = 0; break }
-                    }
-                }
-                # Detect per-device-only mutable static handle/desc/plan cache (skip 2D [dev][stream] arrays and const)
-                if (code ~ /(^|[^A-Za-z0-9_])static[ \t]+/ &&
-                    code !~ /(^|[^A-Za-z0-9_])const([^A-Za-z0-9_]|$)/ &&
-                    code !~ /(^|[^A-Za-z0-9_])constexpr([^A-Za-z0-9_]|$)/ &&
-                    code !~ /\[[^]]+\][ \t]*\[[^]]+\]/ &&
-                    (code ~ /(cublasHandle_t|cublasLtHandle_t|cublasLtMatmulDesc_t|cublasLtMatrixLayout_t|cublasLtMatmulPreference_t|cublasLtMatmulAlgo_t|cublasLtMatmulHeuristicResult_t|cudnnHandle_t)/ ||
-                     code ~ /[A-Za-z0-9_]*(PlanCache|LtCache|AlgoCache|DescCache)[A-Za-z0-9_]*[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\[/)) {
-                    tmp = code; sub(/[ \t]*(=|;).*$/, "", tmp); sub(/\[.*$/, "", tmp)
-                    k = split(tmp, toks, /[ \t*&]+/); sym = toks[k]
-                    if (sym != "") {
-                        n_stat++
-                        stat_line[n_stat] = FNR
-                        stat_sym[n_stat] = sym
-                    }
-                }
-                # Detect matmul / cublas GEMM invocations
-                if (code ~ /(api\.matmul|cublasLtMatmul|cublasGemmEx|cublasSgemm|cublasHgemm|cublasGemmStridedBatchedEx)[ \t]*\(/) {
-                    n_matmul++
-                    matmul_ln[n_matmul] = FNR
-                    matmul_locked[n_matmul] = is_any_locked()
-                }
-                # Expire locks leaving their brace scope
-                for (k = 1; k <= n_locks; k++) {
-                    if (lock_depth[k] > 0 && new_depth < lock_depth[k]) lock_depth[k] = 0
-                }
-            }
-            depth = new_depth
-            if (depth <= 0) { depth = 0; if (in_fn) finish_fn() }
-        }
-        END { if (in_fn) finish_fn() }
-    ' "${files[@]}")"
+    local hits=""
+    hits="$(_es_parallel_scan _es_gate23_scan "${root}" "${cand_files[@]}")"
 
     printf '%s' "${hits}" | es_check_legacy_debt_baseline "${root}" "gate23" \
         "Gate 23: host static per-device-only CUDA/cuBLAS handle/descriptor/plan cache unguarded during matmul"
+}
+
+# Gate 24a scanner.
+_es_gate24a_scan() {
+    local root="$1"; shift
+    local f rel raw c trimmed fails=0 FNR=0
+    local re_swallow='(propose_|commit_|forward_|verify_)[A-Za-z0-9_]*\(.*(^|[^A-Za-z0-9_])or[[:blank:]]*\{[[:blank:]]*(\[\][A-Za-z0-9_]+\{\}|nil|false|0)?[[:blank:]]*\}'
+    local re_loop='(^[[:blank:]]*|\{[[:blank:]]*|;[[:blank:]]*)(_[[:blank:]]*=[[:blank:]]*)?[A-Za-z0-9_.]*loop_guard\.push_text_and_check[[:blank:]]*\('
+    for f in "$@"; do
+        rel="$f"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        _es_cb=0; FNR=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            FNR=$((FNR + 1))
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; c="$_es_clean"
+            [[ "$c" =~ ^[[:blank:]]*$ ]] && continue
+            if [[ "$c" =~ $re_swallow ]]; then
+                _es_trim "$raw"; trimmed="${_es_trimmed}"
+                printf '    %s:%d: silent error swallow on critical call: %s\n' "$rel" "$FNR" "$trimmed"
+                fails=$((fails + 1))
+            fi
+            if [[ "$c" =~ $re_loop ]]; then
+                _es_trim "$raw"; trimmed="${_es_trimmed}"
+                printf '    %s:%d: discarded loop_guard.push_text_and_check() result: %s\n' "$rel" "$FNR" "$trimmed"
+                fails=$((fails + 1))
+            fi
+        done < "$f"
+    done
+    (( fails > 0 )) && return 1
+    return 0
+}
+
+# Gate 24b scanner.
+_es_gate24b_scan() {
+    local root="$1"; shift
+    local f rel raw c prev="" has_xml=0 has_br_open=0 has_br_close=0 fails=0
+    for f in "$@"; do
+        if [[ -n "$prev" ]] && (( has_xml && ! (has_br_open && has_br_close) )); then
+            rel="$prev"
+            if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+            printf '    %s: references <think>/</think> without handling both [THINK] and [/THINK]\n' "$rel"
+            fails=$((fails + 1))
+        fi
+        prev="$f"; _es_cb=0; has_xml=0; has_br_open=0; has_br_close=0
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            _es_nocr "$raw"; raw="${_es_nocr_val}"
+            _es_strip_c_comments "$raw"; c="$_es_clean"
+            if [[ "$c" == *"<think>"* || "$c" == *"</think>"* ]]; then has_xml=1; fi
+            if [[ "$c" == *"[THINK]"* ]]; then has_br_open=1; fi
+            if [[ "$c" == *"[/THINK]"* ]]; then has_br_close=1; fi
+        done < "$f"
+    done
+    if [[ -n "$prev" ]] && (( has_xml && ! (has_br_open && has_br_close) )); then
+        rel="$prev"
+        if [[ "$rel" == "$root/"* ]]; then rel="${rel#"$root"/}"; fi
+        printf '    %s: references <think>/</think> without handling both [THINK] and [/THINK]\n' "$rel"
+        fails=$((fails + 1))
+    fi
+    (( fails > 0 )) && return 1
+    return 0
 }
 
 # Gate 24: Zero silent model/server swallows & canonical thinking-tag dialect guard
@@ -834,102 +1312,42 @@ check_gate_24_no_swallows_and_think_dialect() {
     local root="$1"
     local errs=""
 
-    # 24a: Silent error swallowing on propose_*/commit_*/forward_*/verify_* and discarded loop_guard.push_text_and_check(
-    local sw_files=()
-    local f d
+    local -a sw_files=() th_files=() d_files=()
+    local d f
     for d in "${root}/src/model" "${root}/src/server"; do
-        [[ -d "${d}" ]] || continue
-        while IFS= read -r f; do
-            [[ -n "${f}" ]] && sw_files+=("${f}")
-        done < <(find "${d}" -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' | sort)
+        [[ -d "$d" ]] || continue
+        _es_collect_sorted_files d_files "$d" 1 '*.v'
+        for f in "${d_files[@]}"; do
+            [[ "${f##*/}" == *_test.v ]] && continue
+            sw_files+=("$f")
+        done
     done
     if [[ "${#sw_files[@]}" -gt 0 ]]; then
+        local -a sw_cands=()
+        _es_rg_prefilter 'propose_|commit_|forward_|verify_|loop_guard\.push_text_and_check' sw_cands "${sw_files[@]}" || return 1
         local sw_hits=""
-        sw_hits="$(awk -v root="${root}" '
-            function strip_comments(line,    out, rest, ps, pl, p) {
-                out = ""; rest = line
-                while (length(rest) > 0) {
-                    if (in_block) {
-                        p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                        rest = substr(rest, p + 2); in_block = 0
-                    } else {
-                        ps = index(rest, "/*"); pl = index(rest, "//")
-                        if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                        else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                        else { out = out rest; rest = "" }
-                    }
-                }
-                return out
-            }
-            FNR == 1 {
-                in_block = 0
-                rel = FILENAME
-                if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-            }
-            {
-                raw = $0; sub(/\r$/, "", raw); c = strip_comments(raw)
-                if (c ~ /^[ \t]*$/) next
-                # Silent or { } / or { []int{} } / or { 0 } / or { false } / or { nil } on critical calls
-                if (c ~ /(propose_|commit_|forward_|verify_)[A-Za-z0-9_]*\(.*(^|[^A-Za-z0-9_])or[ \t]*\{[ \t]*(\[\][A-Za-z0-9_]+\{\}|nil|false|0)?[ \t]*\}/) {
-                    trimmed = raw; gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-                    printf "    %s:%d: silent error swallow on critical call: %s\n", rel, FNR, trimmed
-                    fails++
-                }
-                # Discarded loop_guard.push_text_and_check( call
-                if (c ~ /(^[ \t]*|\{[ \t]*|;[ \t]*)(_[ \t]*=[ \t]*)?[A-Za-z0-9_.]*loop_guard\.push_text_and_check[ \t]*\(/) {
-                    trimmed = raw; gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
-                    printf "    %s:%d: discarded loop_guard.push_text_and_check() result: %s\n", rel, FNR, trimmed
-                    fails++
-                }
-            }
-            END { if (fails > 0) exit 1 }
-        ' "${sw_files[@]}" 2>&1)" || errs+="${sw_hits}"$'\n'
+        if ! sw_hits="$(_es_parallel_scan _es_gate24a_scan "${root}" "${sw_cands[@]}")"; then
+            errs+="${sw_hits}"$'\n'
+        fi
     fi
 
-    # 24b: Canonical thinking-tag dialect guard in src/server/*.v & src/cognition/*.v
-    local th_files=()
     for d in "${root}/src/server" "${root}/src/cognition"; do
-        [[ -d "${d}" ]] || continue
-        while IFS= read -r f; do
-            [[ -n "${f}" ]] && th_files+=("${f}")
-        done < <(find "${d}" -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' | sort)
+        [[ -d "$d" ]] || continue
+        th_files=()
+        _es_collect_sorted_files d_files "$d" 1 '*.v'
+        for f in "${d_files[@]}"; do
+            [[ "${f##*/}" == *_test.v ]] && continue
+            th_files+=("$f")
+        done
+        if [[ "${#th_files[@]}" -gt 0 ]]; then
+            local -a th_cands=()
+            _es_rg_prefilter '<think>|</think>' th_cands "${th_files[@]}" || return 1
+            local th_hits=""
+            if ! th_hits="$(_es_parallel_scan _es_gate24b_scan "${root}" "${th_cands[@]}")"; then
+                errs+="${th_hits}"$'\n'
+            fi
+        fi
     done
-    if [[ "${#th_files[@]}" -gt 0 ]]; then
-        local th_hits=""
-        th_hits="$(awk -v root="${root}" '
-            function strip_comments(line,    out, rest, ps, pl, p) {
-                out = ""; rest = line
-                while (length(rest) > 0) {
-                    if (in_block) {
-                        p = index(rest, "*/"); if (p == 0) { rest = ""; break }
-                        rest = substr(rest, p + 2); in_block = 0
-                    } else {
-                        ps = index(rest, "/*"); pl = index(rest, "//")
-                        if (pl > 0 && (ps == 0 || pl < ps)) { out = out substr(rest, 1, pl - 1); rest = "" }
-                        else if (ps > 0) { out = out substr(rest, 1, ps - 1); rest = substr(rest, ps + 2); in_block = 1 }
-                        else { out = out rest; rest = "" }
-                    }
-                }
-                return out
-            }
-            function flush_file() {
-                if (prev != "" && has_xml && !(has_br_open && has_br_close)) {
-                    rel = prev
-                    if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
-                    printf "    %s: references <think>/</think> without handling both [THINK] and [/THINK]\n", rel
-                    fails++
-                }
-            }
-            FNR == 1 { flush_file(); prev = FILENAME; in_block = 0; has_xml = 0; has_br_open = 0; has_br_close = 0 }
-            {
-                raw = $0; sub(/\r$/, "", raw); c = strip_comments(raw)
-                if (c ~ /<think>/ || c ~ /<\/think>/) has_xml = 1
-                if (c ~ /\[THINK\]/) has_br_open = 1
-                if (c ~ /\[\/THINK\]/) has_br_close = 1
-            }
-            END { flush_file(); if (fails > 0) exit 1 }
-        ' "${th_files[@]}" 2>&1)" || errs+="${th_hits}"$'\n'
-    fi
 
     if [[ -n "${errs}" ]]; then
         echo "  [FAIL] Gate 24: silent swallow or single-dialect thinking-tag violation:" >&2
@@ -942,54 +1360,68 @@ check_gate_24_no_swallows_and_think_dialect() {
 run_runtime_safety_gates() {
     local root="$1"
     local fails=0
+    local rt_tmp
+    rt_tmp="$(mktemp -d)"
+    es_gates_register_tmp "${rt_tmp}"
 
-    if check_gate_17_stream_isolated_device_globals "${root}"; then
-        echo "  [PASS] Gate 17: Whole-repo multi-stream CUDA __device__ globals & ws_ptrs isolation"
-    else
-        fails=$((fails + 1))
-    fi
+    local -a g_fns=(
+        check_gate_17_stream_isolated_device_globals
+        check_gate_18_gpu_fence_before_gpu_atomic
+        check_gate_19_makefile_parallel_atomic
+        check_gate_20_cuda_scratch_graph_retire
+        check_gate_21_v_free_device_graph_invalidate
+        check_gate_22_independent_oracle
+        check_gate_23_host_static_handle_desc_guard
+        check_gate_24_no_swallows_and_think_dialect
+    )
+    local -a g_msgs=(
+        "  [PASS] Gate 17: Whole-repo multi-stream CUDA __device__ globals & ws_ptrs isolation"
+        "  [PASS] Gate 18: Whole-repo GPU-scope __threadfence() before GPU-scope atomics"
+        "  [PASS] Gate 19: Parallel/atomic/zero-bypass Makefile (MAKEFLAGS -j, xargs -P, .tmp+mv)"
+        "  [PASS] Gate 20: Whole-repo resizable CUDA scratch pins & retires graph-captured pointers"
+        "  [PASS] Gate 21: Whole-repo V cuda.free_device() guarded by graph invalidation"
+        "  [PASS] Gate 22: Independent oracle & anti-circular-test guard"
+        "  [PASS] Gate 23: Host static per-device CUDA/cuBLAS handle/desc/plan cache guard"
+        "  [PASS] Gate 24: Zero silent swallows & canonical [THINK]/<think> dialect guard"
+    )
+    local -a pids=()
+    local i
+    for ((i = 0; i < ${#g_fns[@]}; i++)); do
+        (
+            set +e
+            "${g_fns[i]}" "${root}" >"${rt_tmp}/${i}.out" 2>"${rt_tmp}/${i}.err"
+            printf '%d\n' "$?" >"${rt_tmp}/${i}.rc"
+            exit 0
+        ) &
+        pids+=($!)
+    done
+    local pid
+    for pid in "${pids[@]}"; do wait "${pid}"; done
 
-    if check_gate_18_gpu_fence_before_gpu_atomic "${root}"; then
-        echo "  [PASS] Gate 18: Whole-repo GPU-scope __threadfence() before GPU-scope atomics"
-    else
-        fails=$((fails + 1))
-    fi
+    local grc
+    for ((i = 0; i < ${#g_fns[@]}; i++)); do
+        [[ -s "${rt_tmp}/${i}.out" ]] && cat "${rt_tmp}/${i}.out"
+        [[ -s "${rt_tmp}/${i}.err" ]] && cat "${rt_tmp}/${i}.err" >&2
+        grc="$(cat "${rt_tmp}/${i}.rc" 2>/dev/null || echo 1)"
+        if [[ "${grc}" -eq 0 ]]; then
+            echo "${g_msgs[i]}"
+        else
+            fails=$((fails + 1))
+        fi
+    done
 
-    if check_gate_19_makefile_parallel_atomic "${root}"; then
-        echo "  [PASS] Gate 19: Parallel/atomic/zero-bypass Makefile (MAKEFLAGS -j, xargs -P, .tmp+mv)"
-    else
-        fails=$((fails + 1))
-    fi
-
-    if check_gate_20_cuda_scratch_graph_retire "${root}"; then
-        echo "  [PASS] Gate 20: Whole-repo resizable CUDA scratch pins & retires graph-captured pointers"
-    else
-        fails=$((fails + 1))
-    fi
-
-    if check_gate_21_v_free_device_graph_invalidate "${root}"; then
-        echo "  [PASS] Gate 21: Whole-repo V cuda.free_device() guarded by graph invalidation"
-    else
-        fails=$((fails + 1))
-    fi
-
-    if check_gate_22_independent_oracle "${root}"; then
-        echo "  [PASS] Gate 22: Independent oracle & anti-circular-test guard"
-    else
-        fails=$((fails + 1))
-    fi
-
-    if check_gate_23_host_static_handle_desc_guard "${root}"; then
-        echo "  [PASS] Gate 23: Host static per-device CUDA/cuBLAS handle/desc/plan cache guard"
-    else
-        fails=$((fails + 1))
-    fi
-
-    if check_gate_24_no_swallows_and_think_dialect "${root}"; then
-        echo "  [PASS] Gate 24: Zero silent swallows & canonical [THINK]/<think> dialect guard"
-    else
-        fails=$((fails + 1))
-    fi
-
+    rm -rf "${rt_tmp}"
     return "${fails}"
 }
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" && "${1:-}" == "--self-test" ]]; then
+    _rt_gate_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    # shellcheck source=/dev/null
+    source "${_rt_gate_dir}/common.sh"
+    # shellcheck source=/dev/null
+    source "${_rt_gate_dir}/runtime_safety_self_test.sh"
+    _rt_rc=0
+    run_runtime_safety_self_tests || _rt_rc=$?
+    es_gates_cleanup_tmp
+    exit "${_rt_rc}"
+fi

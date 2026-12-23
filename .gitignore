@@ -21,3 +21,4 @@ vendor/
 /tools/gen_quality
 /tools/gen_vision_fixtures
 /tools/image_coherence_check
+.v3cache/

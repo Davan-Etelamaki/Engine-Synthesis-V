@@ -2,6 +2,7 @@ module model
 
 import cuda
 import math
+import tokenizer
 
 // Validate and apply Matryoshka Representation Learning (MRL) truncation
 // followed by L2 renormalization. Supported dims: 128, 256, 512, 768 (0 => 768).
@@ -65,15 +66,24 @@ pub fn eg2_geglu_tanh_f32_host(gate []f32, up []f32) []f32 {
 
 fn eg2_rmsnorm_row(x []f32, w []f32, eps f64) []f32 {
 	n := x.len
-	mut sq := f64(0.0)
-	for v in x {
-		sq += f64(v) * f64(v)
+	if n == 0 {
+		return []f32{}
 	}
-	inv := f32(1.0 / math.sqrt(sq / f64(n) + eps))
-	mut out := []f32{len: n}
+	mut scale := []f32{len: n}
 	for i := 0; i < n; i++ {
-		scale := if i < w.len { f32(1.0) + w[i] } else { f32(1.0) }
-		out[i] = x[i] * inv * scale
+		scale[i] = if i < w.len { f32(1.0) + w[i] } else { f32(1.0) }
+	}
+	out := cpu_simd_rmsnorm_f32(x, scale, f32(eps)) or {
+		mut sq := f64(0.0)
+		for v in x {
+			sq += f64(v) * f64(v)
+		}
+		inv := f32(1.0 / math.sqrt(sq / f64(n) + eps))
+		mut fb := []f32{len: n}
+		for i := 0; i < n; i++ {
+			fb[i] = x[i] * inv * scale[i]
+		}
+		return fb
 	}
 	return out
 }
@@ -82,11 +92,14 @@ fn eg2_matvec(w []f32, x []f32, out_dim int, in_dim int) []f32 {
 	mut out := []f32{len: out_dim}
 	for r := 0; r < out_dim; r++ {
 		base := r * in_dim
-		mut acc := f32(0.0)
-		for c := 0; c < in_dim; c++ {
-			acc += w[base + c] * x[c]
+		row := w[base..base + in_dim]
+		out[r] = cpu_simd_dot_f32(row, x) or {
+			mut acc := f32(0.0)
+			for c := 0; c < in_dim; c++ {
+				acc += w[base + c] * x[c]
+			}
+			acc
 		}
-		out[r] = acc
 	}
 	return out
 }
@@ -856,9 +869,36 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_cpu(texts []string, dimensions i
 	return results
 }
 
+// Explicit retrieval task for the EG2 encoder. Pooling is independent of this value.
+pub enum Eg2EncodeTask {
+	query
+	document
+}
+
+// encode_embeddings_task applies the caller-selected EG2 retrieval template to every
+// input before encoding. It never infers task from pooling_mode and never treats a
+// user-authored prefix as an opt-out: all inputs are formatted exactly once.
+pub fn (e &EmbeddingGemma2Engine) encode_embeddings_task(texts []string, dimensions int, task Eg2EncodeTask) ![][]f32 {
+	mut formatted := []string{cap: texts.len}
+	for text in texts {
+		match task {
+			.query {
+				formatted << tokenizer.eg2_format_query(text)
+			}
+			.document {
+				formatted << tokenizer.eg2_format_document('', text)
+			}
+		}
+	}
+	return e.encode_embeddings(formatted, dimensions)
+}
+
 // End-to-end EmbeddingGemma-2 encoder:
-// tokenize (<bos> ... <eos>) -> 24 bidirectional layers -> masked mean-pool
+// tokenize (<bos> ... <eos>) -> 24 bidirectional layers -> masked mean/last-pool
 // -> 768x512 embedding_projection -> L2 norm -> MRL truncate+renorm (128/256/512/768).
+// Retrieval formatting is the caller's explicit responsibility via
+// encode_embeddings_task / encode_queries / encode_documents; this low-level API
+// encodes preformatted token text verbatim.
 pub fn (e &EmbeddingGemma2Engine) encode_embeddings(texts []string, dimensions int) ![][]f32 {
 	// Validate requested MRL dimension up front before allocating GPU staging buffers.
 	target := if dimensions <= 0 { eg2_embedding_dim } else { dimensions }
@@ -897,4 +937,21 @@ pub fn (e &EmbeddingGemma2Engine) encode_embeddings(texts []string, dimensions i
 		}
 	}
 	return e.encode_embeddings_cpu(texts, dimensions)
+}
+
+// Format retrieval queries using tokenizer.eg2_format_query and encode them.
+pub fn (e &EmbeddingGemma2Engine) encode_queries(queries []string, dimensions int) ![][]f32 {
+	return e.encode_embeddings_task(queries, dimensions, .query)
+}
+
+// Format retrieval documents using tokenizer.eg2_format_document and encode them.
+pub fn (e &EmbeddingGemma2Engine) encode_documents(titles []string, contents []string, dimensions int) ![][]f32 {
+	if titles.len != contents.len {
+		return error('encode_documents: titles len ${titles.len} != contents len ${contents.len}')
+	}
+	mut formatted := []string{cap: contents.len}
+	for i := 0; i < contents.len; i++ {
+		formatted << tokenizer.eg2_format_document(titles[i], contents[i])
+	}
+	return e.encode_embeddings(formatted, dimensions)
 }

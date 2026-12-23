@@ -40,7 +40,18 @@ fn test_nvml_desktop_safe_gate() {
 
 fn test_shm_telemetry_roundtrip() {
 	assert os.is_dir('/dev/shm'), '/dev/shm must exist on Linux for SHM telemetry test'
-	port := 59991
+	orig_xdg := os.getenv('XDG_RUNTIME_DIR')
+	defer {
+		if orig_xdg.len > 0 {
+			os.setenv('XDG_RUNTIME_DIR', orig_xdg, true)
+		} else {
+			os.unsetenv('XDG_RUNTIME_DIR')
+		}
+	}
+	// Isolate from a host XDG_RUNTIME_DIR (which may be full on live hosts) so
+	// this test exercises the /dev/shm path it asserts above.
+	os.unsetenv('XDG_RUNTIME_DIR')
+	port := 50000 + (os.getpid() % 10000)
 	path := shm_telemetry_path(port)
 	defer {
 		os.rm(path) or {}

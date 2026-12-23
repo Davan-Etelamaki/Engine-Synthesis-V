@@ -81,9 +81,12 @@ fn scan_nested_manifest_models(mut eng DiffusionEngine, mut live_names map[strin
 			}
 			eng.model_archs[name] = arch
 			if resolve_nested_quant_dir(full).len > 0 {
-				_ = inspect_exl3_model_dir(full, arch) or {
+				layer_cnt := inspect_exl3_model_dir(full, arch) or {
 					errs << 'exl3 manifest validation warning for ${name}: ${err}'
-					0
+					-1
+				}
+				if layer_cnt == 0 {
+					errs << 'exl3 manifest validation warning for ${name}: 0 descriptors'
 				}
 			}
 			eng.model_paths[name] = full
@@ -120,10 +123,16 @@ fn inspect_exl3_model_dir(model_dir string, arch DiffusionArch) !int {
 	match arch {
 		.qwen_image_21, .qwen_image_v1 {
 			preset := qwen_dit_preset(arch)!
-			_ = validate_qwen21_dit_exl3_manifest(&manifest, preset.num_layers)!
+			dit_layers := validate_qwen21_dit_exl3_manifest(&manifest, preset.num_layers)!
+			if dit_layers <= 0 {
+				return error('qwen dit exl3 manifest has 0 layers for ${arch.str()}')
+			}
 			vae_dir := resolve_runtime_vae_dir(model_dir, quant_dir)
 			if os.is_dir(vae_dir) {
-				_ = load_qwen21_vae_config_local(vae_dir)!
+				vae_cfg := load_qwen21_vae_config_local(vae_dir)!
+				if vae_cfg.base_dim <= 0 {
+					return error('qwen vae config has invalid base_dim for ${arch.str()}')
+				}
 			}
 		}
 		.flux3_klein {
@@ -133,19 +142,29 @@ fn inspect_exl3_model_dir(model_dir string, arch DiffusionArch) !int {
 				keys << d.name
 			}
 			flux3_klein_validate_exl3_manifest(keys, cfg)!
-			_ = flux3_klein_flow_map_sigmas(cfg.default_steps, cfg.default_shift)!
+			pairs := flux3_klein_flow_map_sigmas(cfg.default_steps, cfg.default_shift)!
+			if pairs.len == 0 { return error('flux3_klein flow-map schedule is empty') }
 		}
 		.flux1, .flux2 {
-			_ = build_arch_flux_config(arch, false)!
-			_ = build_arch_vae_kl_config(arch)!
+			fc := build_arch_flux_config(arch, false)!
+			vc := build_arch_vae_kl_config(arch)!
+			if fc.hidden_size <= 0 || vc.z_channels <= 0 {
+				return error('invalid flux/vae config for ${arch.str()}')
+			}
 		}
 		.sd35 {
-			_ = build_arch_sd35_config('large')!
-			_ = build_arch_vae_kl_config(arch)!
+			sc := build_arch_sd35_config('large')!
+			vc := build_arch_vae_kl_config(arch)!
+			if sc.hidden_size <= 0 || vc.z_channels <= 0 {
+				return error('invalid sd35/vae config for ${arch.str()}')
+			}
 		}
 		.sdxl, .sd15 {
-			_ = build_arch_unet_config(arch)!
-			_ = build_arch_vae_kl_config(arch)!
+			uc := build_arch_unet_config(arch)!
+			vc := build_arch_vae_kl_config(arch)!
+			if uc.in_channels <= 0 || vc.z_channels <= 0 {
+				return error('invalid unet/vae config for ${arch.str()}')
+			}
 		}
 	}
 	return descs.len
@@ -159,7 +178,10 @@ fn inspect_text_encoder_exl3_dir(dir string, arch DiffusionArch) !int {
 			layout := load_qwen_text_encoder_exl3_layout(dir)!
 			if os.is_file(os.join_path(dir, 'config.json')) {
 				cfg := load_qwen_text_encoder_config_local(dir, .exl3)!
-				_ = build_qwen_text_encoder_tensor_map(&cfg)
+				tmap := build_qwen_text_encoder_tensor_map(&cfg)
+				if tmap.layer_keys.len == 0 {
+					return error('qwen text encoder tensor map is empty in ${dir}')
+				}
 			}
 			return layout.layers.len
 		}
@@ -177,7 +199,10 @@ fn inspect_lora_safetensors_header(path string, name string, arch DiffusionArch,
 	parsed := parse_lora_safetensors(path, name)!
 	mut mapped := 0
 	for pair in parsed.pairs {
-		_ = remap_lora_key(pair.target_key, arch)
+		remapped := remap_lora_key(pair.target_key, arch)
+		if remapped.len == 0 {
+			return error('failed to remap lora key ${pair.target_key} for ${arch.str()}')
+		}
 		if verify_payloads {
 			_, _ := load_lora_weights_f32_pair(path, pair)!
 		}
@@ -255,9 +280,9 @@ pub fn (mut e DiffusionEngine) evict_adapter(kind string, name string) {
 			}
 		}
 		'embedding', 'embeddings', 'textual_inversion' {
-			_ = e.embeddings.remove(clean)
-			if base != clean {
-				_ = e.embeddings.remove(base)
+			removed := e.embeddings.remove(clean)
+			if base != clean && !e.embeddings.remove(base) && !removed {
+				eprintln('[diffusion] evict_adapter: embedding ${clean} not present')
 			}
 		}
 		else {}
@@ -431,7 +456,8 @@ fn (mut e DiffusionEngine) load_gpu_lora_cached_pinned(name string, path string,
 		e.lora_lru[key] = meta
 		return
 	}
-	_ = inspect_lora_safetensors_header(path, key, e.active_arch, false)!
+	pair_cnt := inspect_lora_safetensors_header(path, key, e.active_arch, false)!
+	if pair_cnt <= 0 { return error('load_gpu_lora_cached: lora ${key} contains 0 tensor pairs') }
 	$if cuda ? {
 		mut loaded := load_gpu_safetensors_subset(path, '', stream)!
 		e.lora_lru_seq++
@@ -572,8 +598,9 @@ fn validate_flux3_klein_cpu_contract(cfg Flux3KleinConfig, weights Flux3KleinWei
 	}
 	empty_loras := FluxLoraBundle{}
 	p0 := pairs[0]
-	_ = model.forward_flow_map([]f32{}, 1, 1, []f32{}, 1, 1, []f32{}, 1, f32(p0.t),
+	vel := model.forward_flow_map([]f32{}, 1, 1, []f32{}, 1, 1, []f32{}, 1, f32(p0.t),
 		f32(p0.target_t), f32(0.0), &empty_loras, []Flux3KleinControlInput{})!
+	if vel.len == 0 { return error('flux3_klein forward_flow_map returned empty velocity') }
 	return error('flux3_klein GPU runtime backend wiring requires CUDA build')
 }
 
@@ -829,7 +856,10 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 				t2i_adapters: plan.t2i_adapters
 				ip_adapters:  plan.ip_adapters
 			}
-			_ = resolve_live_optional_adapters(eng, &no_ctrl, arch)!
+			opt := resolve_live_optional_adapters(eng, &no_ctrl, arch)!
+			if opt.has_t2i || opt.has_ip {
+				eprintln('[diffusion] optional adapters active for ${arch.str()}: t2i=${opt.has_t2i} ip=${opt.has_ip}')
+			}
 		}
 	}
 	// Pin every active LoRA and Control-LoRA key in this request so LRU eviction cannot UAF.
@@ -1293,7 +1323,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								controlnets: cns
 								rescale_phi: plan.rescale_phi
 							}
-							_ = run_sd35_denoising(&pipe, Sd35DenoiseParams{
+							res := run_sd35_denoising(&pipe, Sd35DenoiseParams{
 								width:     st.width
 								height:    st.height
 								steps:     st.steps
@@ -1302,6 +1332,9 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								sampler:   st.sampler
 								seed:      u64(seed)
 							})!
+							if res.latent.len == 0 {
+								return error('sd35 CPU backend: denoising returned empty latent')
+							}
 						}
 						return error('sd35 CPU backend: VAE decode weights unavailable on non-CUDA build')
 					}
@@ -1332,7 +1365,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								controlnets: cns
 								rescale_phi: plan.rescale_phi
 							}
-							_ = run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+							res := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
 								width:     st.width
 								height:    st.height
 								steps:     st.steps
@@ -1341,6 +1374,9 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								sampler:   st.sampler
 								seed:      u64(seed)
 							})!
+							if res.latent.len == 0 {
+								return error('${arch.str()} CPU backend: denoising returned empty latent')
+							}
 						}
 						return error('${arch.str()} CPU backend: VAE decode weights unavailable on non-CUDA build')
 					}
@@ -1351,123 +1387,4 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 			}
 		}
 	}
-}
-
-// wire_gpu_checkpoint_weights loads a diffusion checkpoint's EXL3 or dense
-// tensors onto device, ensures a bounded reusable workspace, and registers
-// GPU residency on eng. Ownership of all device buffers transfers strictly to
-// eng.active_gpu_weights; previously active GPU weights are freed first so
-// model swaps never leak VRAM. Returns the total resident VRAM bytes loaded.
-pub fn wire_gpu_checkpoint_weights(mut eng DiffusionEngine, model_name string, arch DiffusionArch, path string, stream cuda.Stream) !u64 {
-	if model_name.trim_space().len == 0 {
-		return error('wire_gpu_checkpoint_weights: model_name must not be empty')
-	}
-	if path.trim_space().len == 0 {
-		return error('wire_gpu_checkpoint_weights: empty path for ${model_name}')
-	}
-	mut loaded := if os.is_file(path) && path.ends_with('.safetensors') {
-		load_gpu_singlefile_weights(path, stream)!
-	} else if os.is_dir(path) {
-		nested_quant := resolve_nested_quant_dir(path)
-		if nested_quant.len > 0 {
-			load_gpu_exl3_manifest_weights(nested_quant, arch, stream)!
-		} else if os.is_file(os.join_path(path, 'model.safetensors.index.json')) {
-			load_gpu_sharded_exl3_weights(path, arch, stream)!
-		} else if os.is_file(os.join_path(path, 'model.safetensors')) {
-			load_gpu_safetensors_subset(os.join_path(path, 'model.safetensors'), '', stream)!
-		} else {
-			load_gpu_sharded_exl3_weights(path, arch, stream)!
-		}
-	} else {
-		return error('wire_gpu_checkpoint_weights: path does not exist for ${model_name}: ${path}')
-	}
-	// Reserve a baseline reusable scratch allocation when the checkpoint has tensors.
-	if loaded.workspace_bytes == 0 && (loaded.exl3_layers.len > 0 || loaded.dense_tensors.len > 0) {
-		ensure_gpu_workspace(mut loaded, u64(4096)) or {
-			free_gpu_weights(mut loaded)
-			return err
-		}
-	}
-	if eng.active_gpu_weights != unsafe { nil } {
-		free_gpu_weights(mut eng.active_gpu_weights)
-		eng.active_gpu_weights = unsafe { nil }
-	}
-	eng.active_gpu_weights = &GpuModelWeights{
-		...loaded
-	}
-	eng.active_model = model_name
-	eng.active_arch = arch
-	eng.has_active_model = true
-	eng.model_archs[model_name] = arch
-	eng.model_paths[model_name] = path
-	eng.model_sizes[model_name] = loaded.total_vram_bytes
-	return loaded.total_vram_bytes
-}
-
-// run_gpu_stage_step dispatches one architecture-appropriate GPU runner stage
-// against the active loaded GPU weights, updating engine GPU execution telemetry.
-pub fn (mut e DiffusionEngine) run_gpu_stage_step(x_bf16 voidptr, norm_out voidptr, w_conv voidptr, b_conv voidptr, conv_out voidptr, up_out voidptr, gamma voidptr, beta voidptr, mean &f32, std &f32, shift voidptr, scale voidptr, gate voidptr, q voidptr, k voidptr, v voidptr, attn_out voidptr, out_bf16 voidptr, pos_buf &int, rope_dims []int, theta f32, n int, c_in int, h_in int, w_in int, c_out int, num_heads int, head_dim int, eps f32, sm_scale f32, d_nonfinite &int, stream cuda.Stream) ! {
-	if e.active_gpu_weights != unsafe { nil } {
-		gw := e.active_gpu_weights
-		match gw.arch {
-			.qwen_image_21 {
-				gpu_qwen21_vae_stage(x_bf16, gamma, norm_out, w_conv, b_conv, conv_out, mean,
-					std, up_out, n, c_in, h_in, w_in, c_out, eps, true, up_out != unsafe { nil },
-					mean != unsafe { nil } && std != unsafe { nil }, d_nonfinite, stream)!
-				e.gpu_run_stats.finite_checks++
-			}
-			.sdxl, .sd15 {
-				gpu_unet_resnet_step(x_bf16, gamma, beta, norm_out, w_conv, b_conv, conv_out,
-					unsafe { nil }, up_out, n, c_in, h_in, w_in, c_out, 32, eps,
-					up_out != unsafe { nil }, d_nonfinite, stream)!
-				e.gpu_run_stats.finite_checks++
-			}
-			.flux3_klein, .flux2, .flux1, .sd35, .qwen_image_v1 {
-				is_4d := gw.arch == .flux3_klein
-				seq_len := h_in * w_in
-				gpu_dit_attention_block(x_bf16, shift, scale, gate, norm_out, q, k, v, attn_out,
-					out_bf16, pos_buf, is_4d, rope_dims, theta, seq_len, seq_len, num_heads,
-					head_dim, 0, eps, sm_scale, d_nonfinite, stream)!
-				e.gpu_run_stats.finite_checks++
-			}
-		}
-		e.gpu_run_stats.steps++
-		return
-	}
-	return error('run_gpu_stage_step: no active GPU weights loaded')
-}
-
-// run_gpu_linear_and_denoise invokes gpu_linear_bf16 on a named EXL3 or dense
-// layer from active_gpu_weights and optionally runs a single FP32 denoise step.
-pub fn (mut e DiffusionEngine) run_gpu_linear_and_denoise(layer_name string, x_bf16 voidptr, out_bf16 voidptr, rows int, k_dim int, n_dim int, loras []GpuLoraAdapter, x_f32 &f32, uncond_f32 &f32, cond_f32 &f32, cfg_out_f32 &f32, d_prev_f32 &f32, next_x_f32 &f32, lat_n i64, guidance_scale f32, dt f32, use_dpmpp bool, stream cuda.Stream) ! {
-	if e.active_gpu_weights != unsafe { nil } {
-		mut gw := e.active_gpu_weights
-		exl3_opt := if layer := gw.exl3_layers[layer_name] {
-			?GpuExl3Layer(layer)
-		} else {
-			?GpuExl3Layer(none)
-		}
-		dense_opt := if d := gw.dense_tensors[layer_name] {
-			?GpuTensorBuf(d)
-		} else {
-			?GpuTensorBuf(none)
-		}
-		gpu_linear_bf16(x_bf16, exl3_opt, dense_opt, out_bf16, rows, k_dim, n_dim, mut gw,
-			loras, stream)!
-		e.gpu_run_stats.linear_calls++
-		e.gpu_run_stats.lora_calls += u64(loras.len)
-		if lat_n > 0 {
-			c_cur := if use_dpmpp && d_prev_f32 != unsafe { nil } { f32(1.5) * dt } else { dt }
-			c_prev := if use_dpmpp && d_prev_f32 != unsafe { nil } {
-				f32(-0.5) * dt
-			} else {
-				f32(0.0)
-			}
-			gpu_denoise_step_f32(x_f32, uncond_f32, cond_f32, cfg_out_f32, d_prev_f32, next_x_f32,
-				lat_n, guidance_scale, e.default_rescale_phi, dt, use_dpmpp, 1.0, c_cur, c_prev, stream)!
-			e.gpu_run_stats.steps++
-		}
-		return
-	}
-	return error('run_gpu_linear_and_denoise: no active GPU weights loaded')
 }

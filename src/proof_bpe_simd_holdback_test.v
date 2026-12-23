@@ -501,6 +501,35 @@ fn test_proof_bounded_stream_holdback_and_utf8_guard() {
 	assert mgr.active_count() == 0
 }
 
+fn test_proof_detokenize_eos_flush_trailing_replacement_and_discard() {
+	// Split multibyte prefix, literal trailing U+FFFD held until more text/EOS, and
+	// exact emitted text at flush. Policy: flush emits the held complete U+FFFD at EOS
+	// (and drops only an incomplete trailing multibyte sequence).
+	vocab := [
+		'ok',
+		[u8(0xF0), 0x9F].bytestr(),
+		'\uFFFD',
+		'!',
+	]
+	mut mgr := server.new_stream_detokenize_manager()
+	assert mgr.feed_token('eos-1', 0, vocab) == 'ok'
+	assert mgr.feed_token('eos-1', 2, vocab) == ''
+	assert mgr.feed_token('eos-1', 3, vocab) == '\uFFFD!'
+	assert mgr.feed_token('eos-1', 1, vocab) == ''
+	assert mgr.flush('eos-1') == ''
+	assert mgr.active_count() == 1
+	// Trailing complete U+FFFD alone is emitted by flush at EOS.
+	mut mgr2 := server.new_stream_detokenize_manager()
+	assert mgr2.feed_token('eos-2', 0, vocab) == 'ok'
+	assert mgr2.feed_token('eos-2', 2, vocab) == ''
+	assert mgr2.flush('eos-2') == '\uFFFD'
+	assert mgr2.flush('eos-2') == ''
+	assert mgr2.discard('eos-2')
+	assert !mgr2.discard('eos-2')
+	assert mgr.discard('eos-1')
+	assert mgr.active_count() == 0
+}
+
 // ============================================================================
 // 7. Pressure-Aware Asymmetric HRW Router & Concurrent Per-Lane Admission Proof
 // ============================================================================

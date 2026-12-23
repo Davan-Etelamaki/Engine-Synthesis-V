@@ -211,6 +211,9 @@ fn with_grammar_src(base RequestForwardExtras, grammar_src string) RequestForwar
 		is_disconnected:        base.is_disconnected
 		on_keepalive:           base.on_keepalive
 		on_progress:            base.on_progress
+		guest_request:          base.guest_request
+		sys_stash_key:          base.sys_stash_key
+		sys_prompt_tokens:      base.sys_prompt_tokens
 	}
 }
 
@@ -297,6 +300,9 @@ fn with_capture_and_media(base RequestForwardExtras, cap &JobCapture, mm_spans [
 		is_disconnected:        base.is_disconnected
 		on_keepalive:           base.on_keepalive
 		on_progress:            base.on_progress
+		guest_request:          base.guest_request
+		sys_stash_key:          base.sys_stash_key
+		sys_prompt_tokens:      base.sys_prompt_tokens
 	}
 }
 
@@ -574,6 +580,15 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort)) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
 	}
+	mut sys_prompt_toks := 0
+	for m in msgs {
+		if m.role == 'system' {
+			sys_prompt_toks = h.encode_prompt(m.content).len
+			break
+		}
+	}
+	h.apply_request_guest_and_sys_policy(mut fwd_extras, req, h.encode_prompt(prompt).len,
+		sys_prompt_toks, false)
 	mut init_extras := fwd_extras
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {

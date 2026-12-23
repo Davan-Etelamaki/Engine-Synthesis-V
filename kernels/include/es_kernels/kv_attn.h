@@ -9,6 +9,9 @@ extern "C" {
 
 /* Paged, Flash, Split-KV, Cluster, Hydragen, and SealKV Attention Kernels */
 
+/* Pre-allocate per-stream split-KV scratch before CUDA graph capture. */
+es_status_t es_sealkv_prewarm_scratch(es_stream_t stream);
+
 /* Online-dequant NVFP4 paged attention decode (reads SealKV sink/tail FP16 + sealed NVFP4).
  * sealkv_fp16 layout: [num_slots, 2, page_size, num_kv_heads, head_dim] (plane 0 = K, plane 1 = V). */
 es_status_t es_nvfp4_paged_attn_decode(

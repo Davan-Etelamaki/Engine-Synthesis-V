@@ -343,7 +343,10 @@ inline void test_graph_capture_and_roofline_bench(bool bench) {
     GuardedBuf<uint32_t> gt(trellis_u32);
     GuardedBuf<float> gsv(256);
     GuardedBuf<int32_t> gsi(256), gout_eager(1), gout_graph(1);
-    gx.upload(h_x); gsuh.upload(h_suh); gsvh.upload(h_svh); gt.upload(h_t);
+    gx.upload(h_x);
+    gsuh.upload(h_suh);
+    gsvh.upload(h_svh);
+    gt.upload(h_t);
     gout_eager.poison_and_verify(1);
     gout_graph.poison_and_verify(2);
 
@@ -434,8 +437,13 @@ inline void test_subvocab_int8_parity_and_bench(bool bench) {
         GuardedBuf<int8_t> gw(h_w.size());
         GuardedBuf<float> gsc(active_cap), gsv(512);
         GuardedBuf<int32_t> gids(active_cap), gsi(512), gout(1);
-        gx.upload(h_x); gw.upload(h_w); gsc.upload(h_sc); gids.upload(h_ids);
-        gsv.poison_and_verify(1); gsi.poison_and_verify(2); gout.poison_and_verify(3);
+        gx.upload(h_x);
+        gw.upload(h_w);
+        gsc.upload(h_sc);
+        gids.upload(h_ids);
+        gsv.poison_and_verify(1);
+        gsi.poison_and_verify(2);
+        gout.poison_and_verify(3);
 
         ES_CHECK(es_nc_mtp_subvocab_int8_argmax_f16(
             gx.cptr(), gw.cptr(), gsc.cptr(), gids.cptr(), active_cap, k_dim,
@@ -477,7 +485,10 @@ inline void test_subvocab_int8_parity_and_bench(bool bench) {
     GuardedBuf<int8_t> gw(bytes);
     GuardedBuf<float> gsc(cap), gsv(512);
     GuardedBuf<int32_t> gids(cap), gsi(512), gout_e(1), gout_g(1);
-    gx.upload(h_x); gw.upload(h_w); gsc.upload(h_sc); gids.upload(h_ids);
+    gx.upload(h_x);
+    gw.upload(h_w);
+    gsc.upload(h_sc);
+    gids.upload(h_ids);
     gout_e.poison_and_verify(4); gout_g.poison_and_verify(5);
 
     cudaStream_t st = nullptr;

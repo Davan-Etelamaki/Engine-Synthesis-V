@@ -542,6 +542,63 @@ run_self_test() {
 		pass "self-test Gate 11 dflash_delta RED zero-delta arm rejected 0/0"
 	fi
 
+	# 51. Receipt emission per mode: only ALL mode binds latest_e2e_receipt.json.
+	# Subset modes (including --prod-matrix, invoked by promote_prod.sh after the
+	# swap) MUST write distinct receipts and never delete/overwrite the all-mode
+	# receipt that review_receipt_gate.sh binds.
+	local rcpt_repo="${tmp}/receipt_repo"
+	local all_receipt="" all_sha="" prod_receipt="" mode_pair="" mode_name="" mode_file="" receipt_ok=0
+	mkdir -p "${rcpt_repo}/src"
+	printf 'fn main() {}\n' > "${rcpt_repo}/src/main.v"
+	all_receipt="${rcpt_repo}/.reviews/latest_e2e_receipt.json"
+	if write_e2e_receipt "${rcpt_repo}" all GREEN 15 0 0 >/dev/null 2>&1 && [[ -f "${all_receipt}" ]]; then
+		pass "self-test e2e receipt all-mode emitted at latest_e2e_receipt.json"
+	else
+		fail "self-test e2e receipt all-mode emission failed"
+	fi
+	local sha_rc=0
+	all_sha="$(sha256sum "${all_receipt}" 2>/dev/null | awk '{print $1}')" || sha_rc=$?
+	if [[ "${sha_rc}" -ge 2 ]]; then fail "self-test sha256sum failed rc=${sha_rc} on ${all_receipt}"; fi
+	if jq -e '.script == "scripts/e2e_verify.sh" and .mode == "all" and .verdict == "GREEN" and .pass_count == 15 and .fail_count == 0 and .skip_count == 0 and (.source_tree_sha256 | test("^[0-9a-f]{64}$")) and (.timestamp_unix | type == "number") and (.timestamp_utc | type == "string")' "${all_receipt}" >/dev/null 2>&1; then
+		pass "self-test e2e receipt all-mode field names/contract"
+	else
+		fail "self-test e2e receipt all-mode field names/contract"
+	fi
+	prod_receipt="${rcpt_repo}/.reviews/latest_e2e_prod_matrix_receipt.json"
+	if write_e2e_receipt "${rcpt_repo}" prod_matrix GREEN 2 0 0 >/dev/null 2>&1; then
+		pass "self-test e2e receipt prod_matrix mode emitted distinct receipt"
+	else
+		fail "self-test e2e receipt prod_matrix mode emission failed"
+	fi
+	if [[ -f "${prod_receipt}" && -f "${all_receipt}" ]] \
+		&& jq -e '.script == "scripts/e2e_verify.sh" and .mode == "prod_matrix" and .verdict == "GREEN" and .pass_count == 2 and .fail_count == 0 and .skip_count == 0' "${prod_receipt}" >/dev/null 2>&1 \
+		&& [[ "$(sha256sum "${all_receipt}" | awk '{print $1}')" == "${all_sha}" ]]; then
+		pass "self-test e2e prod_matrix receipt is distinct and leaves all-mode receipt byte-identical"
+	else
+		fail "self-test e2e prod_matrix receipt shadowed/changed all-mode receipt"
+	fi
+	for mode_pair in "overlap:latest_e2e_overlap_receipt.json" "repeat:latest_e2e_repeat_receipt.json"; do
+		mode_name="${mode_pair%%:*}"
+		mode_file="${mode_pair#*:}"
+		receipt_ok=0
+		if write_e2e_receipt "${rcpt_repo}" "${mode_name}" GREEN 1 0 0 >/dev/null 2>&1 \
+			&& [[ -f "${rcpt_repo}/.reviews/${mode_file}" ]] \
+			&& jq -e --arg m "${mode_name}" '.mode == $m and .verdict == "GREEN" and .pass_count == 1' "${rcpt_repo}/.reviews/${mode_file}" >/dev/null 2>&1 \
+			&& [[ "$(sha256sum "${all_receipt}" | awk '{print $1}')" == "${all_sha}" ]]; then
+			receipt_ok=1
+		fi
+		if [[ "${receipt_ok}" -eq 1 ]]; then
+			pass "self-test e2e ${mode_name} receipt is distinct (${mode_file}) and leaves all-mode receipt intact"
+		else
+			fail "self-test e2e ${mode_name} receipt isolation contract failed"
+		fi
+	done
+	if write_e2e_receipt "${rcpt_repo}" bogus_mode GREEN 1 0 0 >/dev/null 2>&1; then
+		fail "self-test e2e unsupported receipt mode failed to reject"
+	else
+		pass "self-test e2e unsupported receipt mode rejected fail-closed"
+	fi
+
 	printf '=== e2e_verify.sh self-test summary: PASS=%d FAIL=%d ===\n' "$PASS_CNT" "$FAIL_CNT"
 	(( FAIL_CNT == 0 ))
 }

@@ -299,7 +299,7 @@ fn test_endpoints_auth_multimodal_and_grammar() {
 }
 
 fn test_responses_api_null_fields_developer_role_and_reasoning_none() {
-	_, mut h := cov_new_handler(none)
+	_, mut h := cov_new_handler(cov_p0_mock_infer)
 	req_body := '{"model":"test-model","instructions":"Be concise.","input":[{"role":"developer","content":"Use English."},{"role":"user","content":"Hi"}],"tools":null,"temperature":null,"top_p":null,"max_output_tokens":null,"text":null,"stop":null,"store":null,"stream":null,"background":null,"reasoning":{"effort":"none"},"stream_options":{"include_obfuscation":false}}'
 	m := decode_json_object(req_body) or { panic('${err}') }
 	prep := h.prepare_responses_prompt(m, none, false) or {

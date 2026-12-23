@@ -301,7 +301,7 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 	if print_stages {
 		println(fmt_stat('7_after_attn_grmix', m.stat_dev_f16(m.act.normed, hidden_dim)))
 	}
-	m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, 0, 1, 1, 1, eff_kv, rope_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, hcfg.qknorm_unit_offset, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed)!
+	m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, 0, 1, 1, 1, eff_kv, rope_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, hcfg.qknorm_unit_offset, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, []i32{}, []i32{})!
 	if print_stages {
 		println(fmt_stat('8_after_qsa_attn', m.stat_dev_f16(m.act.normed, hidden_dim)))
 	}
@@ -558,4 +558,26 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 	for s := 0; s < 4; s++ {
 		println('[verify-mtp] depth s=${s} (d=${s + 1}): per_pos=${depth_hits[s]:2d}/${n_ms} (${f64(depth_hits[s]) * 100.0 / f64(n_ms):5.1f}%) | exact_prefix=${prefix_hits[s]:2d}/${n_ms} (${f64(prefix_hits[s]) * 100.0 / f64(n_ms):5.1f}%)')
 	}
+
+	// 6. Candidate-token scoring probe: score the observed trunk tokens on the real
+	//    prompt through the candidate logit path and require finite logits.
+	m.reset_slot_state(0)
+	cand_ids := [gt_out[0], gt_out[n_steps - 1]]
+	cand_scores := m.score_next_token_logits(prompt_toks, cand_ids, 0, block_table, 0, false)!
+	if cand_scores.len != cand_ids.len {
+		return error('verify-mtp: candidate scoring returned ${cand_scores.len} scores for ${cand_ids.len} candidates')
+	}
+	mut nonzero_scores := 0
+	for ci, sc in cand_scores {
+		if math.is_nan(f64(sc)) || math.is_inf(f64(sc), 0) || sc <= f32(-1.0e8) {
+			return error('verify-mtp: candidate ${cand_ids[ci]} score invalid: ${sc}')
+		}
+		if sc != 0.0 {
+			nonzero_scores++
+		}
+	}
+	if nonzero_scores == 0 {
+		return error('verify-mtp: candidate scoring returned only zero-placeholder logits (${cand_scores}); real logits readback required')
+	}
+	println('[verify-mtp] candidate_scores=${cand_scores}')
 }

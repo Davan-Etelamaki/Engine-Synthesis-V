@@ -496,6 +496,7 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 	}
 
 	mut in_flight := []int{cap: num_slabs}
+	mut moe_q := new_moe_prefetch_queue(plan.chunks.len)
 	mut first_err := ''
 	for _ in 0 .. plan.chunks.len {
 		msg := <-done_ch
@@ -511,6 +512,11 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 			continue
 		}
 		ch := plan.chunks[msg.chunk_idx]
+		for si, sl in ch.slices {
+			if sl.name.contains('.experts.') {
+				moe_q.enqueue(msg.chunk_idx, si, sl.file_off, sl.length)
+			}
+		}
 		if ch.gpu_len > 0 {
 			rc := cuda.memcpy_async(ch.gpu_dst, slabs[msg.slab_idx], ch.gpu_len, cuda.cuda_memcpy_host_to_device, sp.dma)
 			if rc != 0 {
@@ -532,9 +538,11 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 				if rc_ev != 0 && first_err.len == 0 {
 					first_err = 'cuda.event_synchronize(preload) failed: rc=${rc_ev}'
 				}
+				moe_q.drain_ready()
 				free_ch <- old
 			}
 		} else {
+			moe_q.drain_ready()
 			free_ch <- msg.slab_idx
 		}
 	}
@@ -543,8 +551,10 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 		if rc_ev != 0 && first_err.len == 0 {
 			first_err = 'cuda.event_synchronize(preload drain) failed: rc=${rc_ev}'
 		}
+		moe_q.drain_ready()
 		free_ch <- old
 	}
+	moe_q.drain_ready()
 	free_ch.close()
 	for t in threads {
 		t.wait()
@@ -567,6 +577,8 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	gib := f64(plan.total_bytes) / (1024.0 * 1024.0 * 1024.0)
 	gb_s := if elapsed_ms > 0.0 { f64(plan.total_bytes) / (elapsed_ms * 1e6) } else { 0.0 }
-	println('[loader] parallel preload: ${plan.tensor_count} tensors (${gib:.2f} GiB) in ${elapsed_ms:.0f} ms (${gb_s:.2f} GB/s, workers=${num_workers}, chunks=${plan.chunks.len})')
+	moe_enq, moe_bytes := moe_q.stats()
+	moe_suffix := if moe_enq > 0 { ', moe_prefetched=${moe_enq}/${moe_bytes}B' } else { '' }
+	println('[loader] parallel preload: ${plan.tensor_count} tensors (${gib:.2f} GiB) in ${elapsed_ms:.0f} ms (${gb_s:.2f} GB/s, workers=${num_workers}, chunks=${plan.chunks.len}${moe_suffix})')
 	return plan.tensor_count
 }

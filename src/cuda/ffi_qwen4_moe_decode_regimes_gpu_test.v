@@ -794,7 +794,7 @@ fn test_wave204b_moe_exl3_b3_smem_staged_decode_and_grouped() {
 						assert g_out[n_elems + c] == canary_h, 'wave204b graph canary corrupted rows=${nrows} bpw=${bpw} cb=${cb} rep=${rep} c=${c}'
 					}
 					for i in 0 .. n_elems {
-						assert g_out[i] == eager_out[i], 'wave204b graph mismatch rows=${nrows} bpw=${bpw} cb=${cb} rep=${rep} i=${i}'
+						assert g_out[i] == eager_out[i], 'wave204b graph mismatch rows=${nrows} bpw=${bpw} cb=${cb} rep=${rep} i=${i} g=${g_out[i]} e=${eager_out[i]}'
 					}
 				}
 				graph_destroy_pair(gr, ex)

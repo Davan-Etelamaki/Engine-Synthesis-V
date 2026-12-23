@@ -2,10 +2,238 @@ module kv
 
 import cuda
 
+// SnapRetentionScore ranks a prefix page for SnapKV retention.
+struct SnapRetentionScore {
+	pid         int
+	score       f64
+	last_access u64
+}
+
+// policy_snap_kept_pages computes the SnapKV retained prefix page set once per
+// eviction scan instead of rescanning every prefix page per candidate, keeping
+// retention selection O(P log P) rather than O(P^2).
+fn (pt &PageTable) policy_snap_kept_pages() map[int]bool {
+	mut kept := map[int]bool{}
+	if !pt.snap_kv.enabled || pt.snap_kv.obs_window <= 0 {
+		return kept
+	}
+	mut visited := map[int]bool{}
+	for p in pt.pages {
+		if p.state == .free_page || p.seq_id < 0 || visited[p.seq_id] {
+			continue
+		}
+		visited[p.seq_id] = true
+		pids := pt.seq_pages[p.seq_id] or { continue }
+		if pids.len == 0 {
+			continue
+		}
+		ps := if pt.page_size > 0 { pt.page_size } else { 1 }
+		seq_len := pt.seq_lens[p.seq_id] or { pids.len * ps }
+		if seq_len <= pt.snap_kv.obs_window {
+			continue
+		}
+		mut obs_pages := (pt.snap_kv.obs_window + ps - 1) / ps
+		if obs_pages > pids.len {
+			obs_pages = pids.len
+		}
+		obs_start := pids.len - obs_pages
+		budget := pt.effective_kv_budget(seq_len)
+		kept_tokens := if budget > pt.snap_kv.obs_window {
+			budget - pt.snap_kv.obs_window
+		} else {
+			0
+		}
+		mut kept_pages := if kept_tokens > 0 { (kept_tokens + ps - 1) / ps } else { 0 }
+		if kept_pages > obs_start {
+			kept_pages = obs_start
+		}
+		if kept_pages <= 0 {
+			continue
+		}
+		mut scored := []SnapRetentionScore{cap: obs_start}
+		for j in 0 .. obs_start {
+			qpid := pids[j]
+			if qpid < 0 || qpid >= pt.pages.len {
+				continue
+			}
+			scored << SnapRetentionScore{
+				pid:         qpid
+				score:       f64(pt.retrieval_score(qpid))
+				last_access: pt.pages[qpid].last_access
+			}
+		}
+		if scored.len == 0 {
+			continue
+		}
+		scored.sort_with_compare(fn (a &SnapRetentionScore, b &SnapRetentionScore) int {
+			if a.score > b.score {
+				return -1
+			}
+			if a.score < b.score {
+				return 1
+			}
+			if a.last_access > b.last_access {
+				return -1
+			}
+			if a.last_access < b.last_access {
+				return 1
+			}
+			return 0
+		})
+		if kept_pages >= scored.len {
+			for sc in scored {
+				kept[sc.pid] = true
+			}
+		} else {
+			cut := scored[kept_pages - 1]
+			for sc in scored {
+				// Match the original strictly-better rank rule: every page tied
+				// with the cutoff keeps its retained slot.
+				if sc.score > cut.score || (sc.score == cut.score && sc.last_access >= cut.last_access) {
+					kept[sc.pid] = true
+				}
+			}
+		}
+	}
+	return kept
+}
+
+// SeqPolicyBonus holds the per-sequence policy constants computed once per
+// eviction scan so each candidate page's retention bonus is O(1).
+struct SeqPolicyBonus {
+mut:
+	n_pages         int
+	sink_pages      int
+	window_pages    int
+	is_duo          bool
+	ret_frac        f64
+	effective_pages int
+	is_pyramid      bool
+	deep_pages      int
+	is_snap         bool
+	obs_start       int
+}
+
+// policy_seq_bonus computes the sequence-level policy constants once: budgets,
+// head-rotation fraction, and observation-window boundaries depend only on the
+// sequence length, once per candidate instead of once per candidate page.
+fn (pt &PageTable) policy_seq_bonus(seq_id int, pids []int) SeqPolicyBonus {
+	ps := if pt.page_size > 0 { pt.page_size } else { 1 }
+	seq_len := pt.seq_lens[seq_id] or { pids.len * ps }
+	n_pages := pids.len
+	mut c := SeqPolicyBonus{
+		n_pages: n_pages
+	}
+	// DuoAttention: every head needs the sink and local streaming window; the
+	// remaining prefix pages are needed only by the rotated retrieval heads.
+	// Head rotation is a permutation per layer, so every layer has the same
+	// retrieval head count; one layer count is the exact average fraction.
+	if pt.duo_attn.enabled && n_pages > 1 {
+		c.is_duo = true
+		c.sink_pages = if pt.duo_attn.sink_tokens > 0 {
+			(pt.duo_attn.sink_tokens + ps - 1) / ps
+		} else {
+			0
+		}
+		c.window_pages = if pt.duo_attn.window_tokens > 0 {
+			(pt.duo_attn.window_tokens + ps - 1) / ps
+		} else {
+			0
+		}
+		heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 1 }
+		c.ret_frac = f64(pt.retrieval_head_count(0, heads)) / f64(heads)
+		effective := pt.effective_kv_budget(seq_len)
+		c.effective_pages = if effective > 0 { (effective + ps - 1) / ps } else { 0 }
+	}
+	// PyramidKV: upper layers keep only a shrinking token budget; pages within
+	// the deepest layer budget are retained ahead of pages only lower layers use.
+	if pt.pyramid_kv.enabled {
+		c.is_pyramid = true
+		layers := if pt.pyramid_kv.num_layers > 0 { pt.pyramid_kv.num_layers } else { 1 }
+		deep_budget := pt.layer_kv_budget(layers - 1, seq_len)
+		c.deep_pages = if deep_budget > 0 { (deep_budget + ps - 1) / ps } else { 0 }
+	}
+	// SnapKV: always retain the observation window boundary; retained prefix
+	// pages additionally use the precomputed snap_kept set.
+	if pt.snap_kv.enabled && pt.snap_kv.obs_window > 0 && seq_len > pt.snap_kv.obs_window {
+		c.is_snap = true
+		mut obs_pages := (pt.snap_kv.obs_window + ps - 1) / ps
+		if obs_pages > n_pages {
+			obs_pages = n_pages
+		}
+		c.obs_start = n_pages - obs_pages
+	}
+	return c
+}
+
+// policy_bonus_at evaluates the active KV policy protection weight for one page
+// from the precomputed sequence constants and SnapKV kept set. Higher values
+// make GDSF/LRU eviction pick other pages first; disabled policies contribute
+// 0.0, preserving the historical LRU/GDSF order.
+fn (pt &PageTable) policy_bonus_at(pi int, pid int, c SeqPolicyBonus, snap_kept map[int]bool) f64 {
+	mut bonus := 0.0
+	if c.is_duo {
+		is_sink := pi < c.sink_pages
+		is_window := c.window_pages > 0 && pi >= c.n_pages - c.window_pages
+		if is_sink || is_window {
+			bonus += 2.0
+		} else {
+			weight := if pi < c.effective_pages { 1.0 } else { 0.25 }
+			bonus += c.ret_frac * weight
+		}
+	}
+	if c.is_pyramid && pi < c.deep_pages {
+		bonus += 1.0
+	}
+	if c.is_snap {
+		if pi >= c.obs_start {
+			bonus += 3.0
+		} else if snap_kept[pid] {
+			bonus += 2.0
+		}
+	}
+	return bonus
+}
+
+// policy_retention_bonus_map precomputes the active KV policy protection weight
+// for every live page in one O(P) pass per eviction scan. Sequence metadata
+// (budgets, head-rotation fraction, window boundaries) is computed once per
+// sequence instead of once per candidate page, and the page's sequence index is
+// obtained by scanning each sequence's page list once.
+fn (pt &PageTable) policy_retention_bonus_map(snap_kept map[int]bool) map[int]f64 {
+	mut out := map[int]f64{}
+	for sid, pids in pt.seq_pages {
+		if pids.len == 0 {
+			continue
+		}
+		c := pt.policy_seq_bonus(sid, pids)
+		for pi, pid in pids {
+			if pid < 0 || pid >= pt.pages.len {
+				continue
+			}
+			if pt.pages[pid].seq_id != sid {
+				continue
+			}
+			if pid in out {
+				// Keep the first matching index, mirroring the original linear scan.
+				continue
+			}
+			out[pid] = pt.policy_bonus_at(pi, pid, c, snap_kept)
+		}
+	}
+	return out
+}
+
 pub fn (pt &PageTable) find_cold_vram_page() ?int {
+	snap_kept := pt.policy_snap_kept_pages()
+	bonus_map := pt.policy_retention_bonus_map(snap_kept)
 	mut best_pid := -1
 	mut best_tick := u64(0xffffffffffffffff)
-	for pass := 0; pass < 2; pass++ {
+	mut best_bonus := f64(1e300)
+	for pass := 0; pass < 3; pass++ {
+		best_pid = -1
+		best_tick = u64(0xffffffffffffffff)
+		best_bonus = f64(1e300)
 		for p in pt.pages {
 			if p.state == .free_page || p.tier != .vram || p.ref_count != 1 {
 				continue
@@ -13,13 +241,18 @@ pub fn (pt &PageTable) find_cold_vram_page() ?int {
 			if pt.is_page_pinned_sys(p.page_id) {
 				continue
 			}
-			if pass == 0 && p.state != .nvfp4_sealed {
+			if pass == 0 && (p.state != .nvfp4_sealed || pt.is_user_branch_page(p.page_id)) {
 				continue
 			}
-			if pass == 1 && p.state == .fp16_sink {
+			if pass == 1 && (p.state == .fp16_sink || pt.is_user_branch_page(p.page_id)) {
 				continue
 			}
-			if p.last_access < best_tick {
+			if pass == 2 && p.state == .fp16_sink {
+				continue
+			}
+			bonus := bonus_map[p.page_id] or { 0.0 }
+			if bonus < best_bonus || (bonus == best_bonus && p.last_access < best_tick) {
+				best_bonus = bonus
 				best_tick = p.last_access
 				best_pid = p.page_id
 			}
@@ -36,17 +269,27 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 		|| incoming_phash in pt.ram_pages {
 		return
 	}
-	mut oldest_k := u64(0)
-	mut oldest_tick := u64(0xffffffffffffffff)
-	mut found := false
-	for k, rp in pt.ram_pages {
-		if rp.last_access < oldest_tick {
-			oldest_tick = rp.last_access
-			oldest_k = k
-			found = true
-		}
+	mut need := pt.ram_pages.len - pt.ram_tier_limit_pages + 1
+	// Asymmetric cache reclaims in tile-aligned batches so later admissions do
+	// not pay per-page eviction synchronization on the same tile group.
+	if pt.asym_cache.enabled {
+		need = pt.aligned_evict_pages(need)
 	}
-	if found {
+	mut evicted := 0
+	for evicted < need && pt.ram_pages.len > 0 {
+		mut oldest_k := u64(0)
+		mut oldest_tick := u64(0xffffffffffffffff)
+		mut found := false
+		for k, rp in pt.ram_pages {
+			if rp.last_access < oldest_tick {
+				oldest_tick = rp.last_access
+				oldest_k = k
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(oldest_k) or {
 				eprintln('[pagetable] demote_ram_to_disk failed for page ${oldest_k}: ${err}; retaining in RAM')
@@ -56,6 +299,7 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 			pt.ram_delete_page(oldest_k)
 			pt.host_kv_pool.remove_page(oldest_k, 0)
 		}
+		evicted++
 	}
 }
 
@@ -93,6 +337,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 			stored_in_pool = true
 		}
 	}
+	if p.data.len > 0 && !stored_in_pool { cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier')! }
 	pt.ram_insert_page(phash, ArchivedPage{
 		phash:       phash
 		tier:        .ram
@@ -151,7 +396,7 @@ pub fn (mut pt PageTable) promote_from_ram(phash u64) !int {
 	if !found {
 		return error('page ${phash} not in RAM tier')
 	}
-	pid := pt.alloc_page(was_sink)!
+	pid := pt.alloc_page_atomic(was_sink)!
 	pt.pages[pid].phash = phash
 	pt.pages[pid].tok_count = tok_count
 	pt.pages[pid].data = data
@@ -186,6 +431,12 @@ pub fn (mut pt PageTable) restore_page_from_host(seq_id u64, page_idx int, is_si
 pub fn (mut pt PageTable) restore_page_from_host_h2d(seq_id u64, page_idx int, is_sink bool, dst_dev voidptr, stream cuda.Stream) !int {
 	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
 		nbytes := pt.host_kv_pool.get_page_h2d_async(seq_id, page_idx, dst_dev, stream)!
+		// The host slot may be released by the caller immediately after return;
+		// synchronize the copy so the slab cannot be reused while DMA is in flight.
+		sync_rc := cuda.stream_synchronize(stream)
+		if sync_rc != 0 {
+			return error('cudaStreamSynchronize after H2D restore failed for seq=${seq_id} page=${page_idx} (rc=${sync_rc})')
+		}
 		pid := pt.alloc_page(is_sink)!
 		tok_count := if nbytes / 4 <= pt.page_size { nbytes / 4 } else { pt.page_size }
 		pt.pages[pid].phash = pt.host_kv_pool.page_phash(seq_id, page_idx)
@@ -200,27 +451,36 @@ pub fn (mut pt PageTable) restore_page_from_host_h2d(seq_id u64, page_idx int, i
 	return pt.restore_page_from_host(seq_id, page_idx, is_sink)
 }
 
-// restore_prefix_from_host restores an offloaded prefix page keyed by phash from
-// HostKvStreamPool back into VRAM.
+// restore_prefix_from_host restores an offloaded prefix page keyed by phash using
+// the same tier contract as restore_page: RAM metadata promotes from ram_pages
+// (with or without a host-pool backing), host-only entries use the synchronous
+// HostKvStreamPool restore, and unknown pages fail closed. The source tier entry
+// is consumed transactionally only after the destination page is allocated.
 pub fn (mut pt PageTable) restore_prefix_from_host(phash u64, is_sink bool) !int {
-	data := pt.host_kv_pool.get_page_tracked(phash, 0)!
-	mut was_sink := is_sink
-	mut tok_count := if data.len / 4 <= pt.page_size { data.len / 4 } else { pt.page_size }
-	if rp := pt.ram_pages[phash] {
-		was_sink = rp.was_sink || is_sink
-		if rp.tok_count > 0 {
+	if phash in pt.ram_pages {
+		mut was_sink := is_sink
+		mut tok_count := 0
+		if rp := pt.ram_pages[phash] {
+			was_sink = rp.was_sink || is_sink
 			tok_count = rp.tok_count
 		}
-		pt.ram_delete_page(phash)
+		pid := pt.promote_from_ram(phash)!
+		if tok_count > 0 {
+			pt.pages[pid].tok_count = tok_count
+		}
+		if was_sink && pt.sealkv_enabled {
+			pt.pages[pid].state = .fp16_sink
+		}
+		return pid
 	}
-	pid := pt.alloc_page(was_sink)!
-	pt.pages[pid].phash = phash
-	pt.pages[pid].tok_count = tok_count
-	pt.pages[pid].data = data
-	pt.pages[pid].tier = .vram
-	pt.pages[pid].disk_synced = false
-	pt.prefix_ram_hits++
-	pt.restores++
+	if !pt.host_kv_pool.has_page(phash, 0) {
+		return error('page ${phash} not in RAM tier or host pool')
+	}
+	pid := pt.restore_page_from_host(phash, 0, is_sink)!
+	pt.host_kv_pool.remove_page(phash, 0)
+	if is_sink && pt.sealkv_enabled {
+		pt.pages[pid].state = .fp16_sink
+	}
 	return pid
 }
 
@@ -294,6 +554,8 @@ pub fn (mut pt PageTable) mark_page_offloaded_copy(pid int, in_ram bool) bool {
 // DMA/offload fence has retired, advances the monotonic GDSF clock L, and demotes
 // the victim to host RAM.
 pub fn (mut pt PageTable) evict_vram_gdsf_to_ram(cfg GdsfEvictConfig) !int {
+	snap_kept := pt.policy_snap_kept_pages()
+	bonus_map := pt.policy_retention_bonus_map(snap_kept)
 	mut best_pid := -1
 	mut best_h := f64(1e300)
 	mut best_tick := u64(0xffffffffffffffff)
@@ -330,7 +592,16 @@ pub fn (mut pt PageTable) evict_vram_gdsf_to_ram(cfg GdsfEvictConfig) !int {
 				cfg.recompute_cost_ns
 			}
 			freq := u32(1) + p.access_count
-			h_p := compute_gdsf_priority(p.gdsf_base_l, freq, cost_p, 1)
+			mut h_p := compute_gdsf_priority(p.gdsf_base_l, freq, cost_p, 1)
+			if pt.retrieval_query.len > 0 {
+				// GDSF selects the lowest priority for eviction; add positive
+				// retrieval protection so high-scoring pages survive longer.
+				retrieval := f64(pt.retrieval_score(p.page_id))
+				if retrieval > 0.0 {
+					h_p += 4.0 * retrieval
+				}
+			}
+			h_p += bonus_map[p.page_id] or { 0.0 }
 			if h_p < best_h || (h_p == best_h && p.last_access < best_tick) {
 				best_h = h_p
 				best_tick = p.last_access
@@ -438,46 +709,38 @@ pub fn (mut pt PageTable) demote_ram_to_disk(phash u64) !u64 {
 }
 
 pub fn (mut pt PageTable) restore_page(phash u64, is_sink bool) !int {
-	mut data := []u8{}
+	if phash in pt.ram_pages {
+		pid := pt.promote_from_ram(phash)!
+		if is_sink && pt.sealkv_enabled {
+			pt.pages[pid].state = .fp16_sink
+		}
+		return pid
+	}
+	if pt.host_kv_pool.has_page(phash, 0) {
+		pid := pt.restore_prefix_from_host(phash, is_sink)!
+		if is_sink && pt.sealkv_enabled {
+			pt.pages[pid].state = .fp16_sink
+		}
+		return pid
+	}
+	if pt.disk_tier == unsafe { nil } {
+		return error('page ${phash} not in RAM and no DiskTier attached')
+	}
 	mut tok_count := 0
 	mut was_sink := is_sink
-	mut from_disk := false
-	if pt.host_kv_pool.has_page(phash, 0) {
-		data = pt.host_kv_pool.get_page_tracked(phash, 0)!
-		if rp := pt.ram_pages[phash] {
-			tok_count = rp.tok_count
-			was_sink = rp.was_sink || is_sink
-			pt.ram_delete_page(phash)
-		} else {
-			tok_count = if data.len / 4 <= pt.page_size { data.len / 4 } else { pt.page_size }
-		}
-		pt.host_kv_pool.remove_page(phash, 0)
-		pt.prefix_ram_hits++
-	} else if rp := pt.ram_pages[phash] {
-		data = rp.data
-		tok_count = rp.tok_count
-		was_sink = rp.was_sink || is_sink
-		pt.ram_delete_page(phash)
-		pt.prefix_ram_hits++
-	} else {
-		if pt.disk_tier == unsafe { nil } {
-			return error('page ${phash} not in RAM and no DiskTier attached')
-		}
-		mut dt := unsafe { pt.disk_tier }
-		data = dt.get_page(phash)!
-		if dp := pt.disk_pages[phash] {
-			tok_count = dp.tok_count
-			was_sink = dp.was_sink || is_sink
-		}
-		from_disk = true
-		pt.prefix_disk_hits++
+	mut dt := unsafe { pt.disk_tier }
+	data := dt.get_page(phash)!
+	if dp := pt.disk_pages[phash] {
+		tok_count = dp.tok_count
+		was_sink = dp.was_sink || is_sink
 	}
+	pt.prefix_disk_hits++
 	pid := pt.alloc_page(was_sink)!
 	pt.pages[pid].phash = phash
 	pt.pages[pid].tok_count = tok_count
 	pt.pages[pid].data = data
 	pt.pages[pid].tier = .vram
-	pt.pages[pid].disk_synced = from_disk
+	pt.pages[pid].disk_synced = true
 	pt.restores++
 	return pid
 }
@@ -603,25 +866,97 @@ pub fn (pt &PageTable) is_page_pinned_sys(pid int) bool {
 	return (pt.pinned_sys_pages[pid] or { 0 }) > 0
 }
 
+pub const max_pinned_sys_entries = 64
+pub const max_pinned_sys_pages = 4096
+pub const max_pinned_sys_key_len = 128
+
+fn (pt &PageTable) sys_stash_lru_victim(except_key string) string {
+	mut victim := ''
+	mut oldest := u64(0xffffffffffffffff)
+	for k, e in pt.sys_stash {
+		if k == except_key {
+			continue
+		}
+		if victim.len == 0 || e.pinned_at < oldest {
+			oldest = e.pinned_at
+			victim = k
+		}
+	}
+	return victim
+}
+
 pub fn (mut pt PageTable) stash_pinned_sys(key string, page_ids []int, tokens []u32, gdn_slot int) !PinnedSysEntry {
-	k := if key.trim_space().len > 0 { key.trim_space() } else { 'sys' }
+	k := key.trim_space()
+	if k.len == 0 || k.len > max_pinned_sys_key_len {
+		return error('invalid sys stash key length: ${k.len}')
+	}
+	if k.contains('\n') || k.contains('\r') || k.contains('\x00') {
+		return error('invalid control character in sys stash key')
+	}
 	if page_ids.len == 0 {
 		return error('stash_pinned_sys requires at least one page_id')
 	}
+	if page_ids.len > max_pinned_sys_pages {
+		return error('sys stash entry exceeds pinned page limit: ${page_ids.len}')
+	}
+	mut seen := map[int]bool{}
 	for pid in page_ids {
 		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
 			return error('cannot pin invalid or free page ${pid} in sys stash')
 		}
+		if seen[pid] {
+			return error('duplicate page ${pid} in sys stash entry')
+		}
+		seen[pid] = true
+		// Reject cross-owner page theft: a page already pinned by another key
+		// cannot silently be reassigned by an untrusted caller.
+		if existing := pt.owner_of_pinned_sys_page(pid) {
+			if existing != k {
+				return error('page ${pid} is already pinned by sys stash key')
+			}
+		}
 	}
-	if k in pt.sys_stash {
-		_ = pt.release_pinned_sys(k)
+	has_old := k in pt.sys_stash
+	old := pt.sys_stash[k] or { PinnedSysEntry{} }
+	mut old_set := map[int]bool{}
+	if has_old {
+		for pid in old.page_ids {
+			old_set[pid] = true
+		}
 	}
-	mut last_h := u64(0)
+	mut new_only := []int{}
 	for pid in page_ids {
+		if !old_set[pid] {
+			new_only << pid
+		}
+	}
+	mut old_only := []int{}
+	if has_old {
+		for pid in old.page_ids {
+			if !seen[pid] {
+				old_only << pid
+			}
+		}
+	}
+	net_delta := new_only.len - old_only.len
+	for (!has_old && pt.sys_stash.len >= max_pinned_sys_entries)
+		|| (pt.pinned_sys_pages.len + net_delta > max_pinned_sys_pages) {
+		victim := pt.sys_stash_lru_victim(k)
+		if victim.len == 0 {
+			break
+		}
+		if !pt.release_pinned_sys(victim) {
+			return error('failed to evict LRU sys stash entry')
+		}
+	}
+	if pt.pinned_sys_pages.len + net_delta > max_pinned_sys_pages {
+		return error('sys stash pinned page limit ${max_pinned_sys_pages} exceeded')
+	}
+	for pid in new_only {
 		pt.pages[pid].ref_count++
 		pt.pinned_sys_pages[pid] = (pt.pinned_sys_pages[pid] or { 0 }) + 1
-		last_h = pt.pages[pid].phash
 	}
+	last_h := pt.pages[page_ids[page_ids.len - 1]].phash
 	pt.access_tick++
 	entry := PinnedSysEntry{
 		key:       k
@@ -632,17 +967,53 @@ pub fn (mut pt PageTable) stash_pinned_sys(key string, page_ids []int, tokens []
 		pinned_at: pt.access_tick
 	}
 	pt.sys_stash[k] = entry
+	if old_only.len > 0 {
+		mut freed_pids := []int{}
+		for pid in old_only {
+			cur := pt.pinned_sys_pages[pid] or { 0 }
+			if cur <= 1 {
+				pt.pinned_sys_pages.delete(pid)
+			} else {
+				pt.pinned_sys_pages[pid] = cur - 1
+			}
+			pt.free_page(pid)
+			if pid >= 0 && pid < pt.pages.len && pt.pages[pid].state == .free_page {
+				freed_pids << pid
+			}
+		}
+		if freed_pids.len > 0 {
+			pt.mark_user_branch_pages(freed_pids, false)
+		}
+	}
 	return entry
 }
 
+fn (pt &PageTable) owner_of_pinned_sys_page(pid int) ?string {
+	for k, e in pt.sys_stash {
+		for p in e.page_ids {
+			if p == pid {
+				return k
+			}
+		}
+	}
+	return none
+}
+
 pub fn (pt &PageTable) get_pinned_sys(key string) ?PinnedSysEntry {
-	k := if key.trim_space().len > 0 { key.trim_space() } else { 'sys' }
+	k := key.trim_space()
+	if k.len == 0 {
+		return none
+	}
 	return pt.sys_stash[k] or { return none }
 }
 
 pub fn (mut pt PageTable) release_pinned_sys(key string) bool {
-	k := if key.trim_space().len > 0 { key.trim_space() } else { 'sys' }
+	k := key.trim_space()
+	if k.len == 0 {
+		return false
+	}
 	entry := pt.sys_stash[k] or { return false }
+	mut freed_pids := []int{}
 	for pid in entry.page_ids {
 		cur := pt.pinned_sys_pages[pid] or { 0 }
 		if cur <= 1 {
@@ -651,6 +1022,14 @@ pub fn (mut pt PageTable) release_pinned_sys(key string) bool {
 			pt.pinned_sys_pages[pid] = cur - 1
 		}
 		pt.free_page(pid)
+		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].state == .free_page {
+			freed_pids << pid
+		}
+	}
+	if freed_pids.len > 0 {
+		// Reclaim stale user-branch protection for page IDs that were actually freed,
+		// so a recycled slot is not permanently spared from eviction.
+		pt.mark_user_branch_pages(freed_pids, false)
 	}
 	pt.sys_stash.delete(k)
 	return true
@@ -714,7 +1093,17 @@ pub fn (mut pt PageTable) enforce_os_ram_floor(avail_os_ram_bytes u64, floor_byt
 	mut deficit := floor_bytes - avail_os_ram_bytes
 	mut evicted := 0
 	mut failed_demotes := map[u64]bool{}
-	for deficit > 0 && pt.ram_pages.len > 0 {
+	// When asymmetric-cache tile alignment is enabled, round the reclaim batch up
+	// to the configured tile-aligned page count derived from live RAM pressure.
+	mut aligned_evict_target := 0
+	if pt.asym_cache.enabled && pt.ram_pages.len > 0 && pt.ram_bytes_used > 0 {
+		avg_page_bytes := pt.ram_bytes_used / u64(pt.ram_pages.len)
+		if avg_page_bytes > 0 {
+			raw_pages := int((deficit + avg_page_bytes - 1) / avg_page_bytes)
+			aligned_evict_target = pt.aligned_evict_pages(raw_pages)
+		}
+	}
+	for (deficit > 0 || evicted < aligned_evict_target) && pt.ram_pages.len > 0 {
 		mut best_k := u64(0)
 		mut best_val := f64(1e300)
 		mut best_tick := u64(0xffffffffffffffff)
@@ -774,6 +1163,33 @@ fn (rt &RadixTree) node_depth(node_idx int) int {
 		guard++
 	}
 	return d
+}
+
+// user_branch_nodes_for_pages maps PageTable.user_branch_pages (page IDs) to
+// RadixTree node indices covering either page_id or compacted_page_ids without
+// conflating page ID and node index namespaces.
+pub fn (rt &RadixTree) user_branch_nodes_for_pages(user_branch_pages map[int]bool) map[int]bool {
+	mut nodes := map[int]bool{}
+	if user_branch_pages.len == 0 {
+		return nodes
+	}
+	for i := 1; i < rt.nodes.len; i++ {
+		n := rt.nodes[i]
+		if !n.alive {
+			continue
+		}
+		if n.page_id >= 0 && (user_branch_pages[n.page_id] or { false }) {
+			nodes[i] = true
+			continue
+		}
+		for cpid in n.compacted_page_ids {
+			if cpid >= 0 && (user_branch_pages[cpid] or { false }) {
+				nodes[i] = true
+				break
+			}
+		}
+	}
+	return nodes
 }
 
 // evict_value_per_byte_with_checkpoints evicts leaf pages from RadixTree by lowest
@@ -1046,39 +1462,4 @@ pub fn new_branch_write_behind_queue() BranchWriteBehindQueue {
 		pending:         []BranchWriteTask{}
 		cancelled_fence: map[u64]bool{}
 	}
-}
-
-pub fn (mut q BranchWriteBehindQueue) enqueue(fence_id u64, branch_id u64, stamp PageStamp, payload []u8) u64 {
-	tid := q.next_task_id
-	q.next_task_id++
-	q.pending << BranchWriteTask{
-		task_id:   tid
-		fence_id:  fence_id
-		branch_id: branch_id
-		stamp:     stamp
-		payload:   payload.clone()
-	}
-	return tid
-}
-
-pub fn (mut q BranchWriteBehindQueue) cancel_fence(fence_id u64) {
-	q.cancelled_fence[fence_id] = true
-}
-
-pub fn (mut q BranchWriteBehindQueue) drain_valid(prov &PageProvenanceTable) []BranchWriteTask {
-	mut ready := []BranchWriteTask{}
-	for t in q.pending {
-		if q.cancelled_fence[t.fence_id] or { false } {
-			q.cancelled_count++
-			continue
-		}
-		if !prov.verify_stamp(t.stamp) {
-			q.cancelled_count++
-			continue
-		}
-		ready << t
-		q.committed_count++
-	}
-	q.pending.clear()
-	return ready
 }

@@ -246,3 +246,30 @@ fn test_replay_sam_sticky_follow_1023_burst() {
 	m4 := sam.match_sticky_follow(corpus[845..849], 1023)
 	assert m4.draft.len == 1023 && sam.follow_streak == 4
 }
+
+fn test_spec_controller_zero_stale_probe_interval_never_probes() {
+	// stale_probe_interval == 0 disables stale probing entirely. Armed mode with
+	// best_w < max_width must increment the below-max counter and keep best_w,
+	// not reset the counter and force best_w + 1.
+	mut sc := new_spec_controller(4, false, true)
+	sc.q = []f64{len: 4, init: 0.05}
+	sc.stale_probe_interval = 0
+	assert sc.spec_armed
+	dec := sc.recommend(1, false, 0)
+	assert dec.policy == .mtp
+	assert dec.draft_width == 1, 'zero stale interval must keep best width 1, got ${dec.draft_width}'
+	assert sc.steps_below_max_width == 1
+	assert dec.expected_tok_per_ms == (1.0 + sc.expected_extra_tokens(1)) / sc.predict_step_ms(.mtp, 1, 1)
+
+	// Positive interval still probes at the exact boundary: interval 2 yields
+	// width 1 on the first step and probes width 2 on the second.
+	mut sc2 := new_spec_controller(4, false, true)
+	sc2.q = []f64{len: 4, init: 0.05}
+	sc2.stale_probe_interval = 2
+	d1 := sc2.recommend(1, false, 0)
+	assert d1.policy == .mtp && d1.draft_width == 1
+	assert sc2.steps_below_max_width == 1
+	d2 := sc2.recommend(1, false, 0)
+	assert d2.policy == .mtp && d2.draft_width == 2
+	assert sc2.steps_below_max_width == 0
+}

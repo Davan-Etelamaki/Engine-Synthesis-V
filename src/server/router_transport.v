@@ -315,6 +315,7 @@ fn (mut h Handler) run_serialized(work fn ()) {
 struct SseEmitState {
 pub mut:
 	headers_sent bool
+	ended        bool
 	write_ok     bool = true
 	tool_idx     int
 	seq_num      int
@@ -364,7 +365,14 @@ fn write_sse_chunk(mut conn net.TcpConn, data string) ! {
 	}
 }
 
-fn encode_sse_chunk_frame(payload []u8) []u8 {
+fn encode_sse_chunk_frame(payload []u8) ![]u8 {
+	if payload.len <= 0 {
+		return error('invalid sse chunk payload length')
+	}
+	header_len := 18
+	if payload.len > max_int - header_len - 2 {
+		return error('sse chunk payload length overflow')
+	}
 	hex := '0123456789abcdef'
 	mut hdr := [20]u8{}
 	mut pos := 18
@@ -376,7 +384,8 @@ fn encode_sse_chunk_frame(payload []u8) []u8 {
 		hdr[pos] = hex[int(v & 0x0f)]
 		v >>= 4
 	}
-	mut frame := []u8{cap: (20 - pos) + payload.len + 2}
+	frame_len := (20 - pos) + payload.len + 2
+	mut frame := []u8{cap: frame_len}
 	frame << hdr[pos..20]
 	frame << payload
 	frame << `\r`
@@ -391,7 +400,7 @@ fn write_sse_chunk_sb(mut conn net.TcpConn, mut sb strings.Builder) ! {
 	defer {
 		sb.go_back_to(0)
 	}
-	frame := encode_sse_chunk_frame(sb)
+	frame := encode_sse_chunk_frame(sb)!
 	conn.write(frame) or {
 		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
 		return err
@@ -404,6 +413,14 @@ fn write_sse_end(mut conn net.TcpConn) ! {
 		return err
 	}
 	set_conn_sse_outcome_if_unset(conn.handle, 200, '')
+}
+
+fn finalize_sse_stream(mut conn net.TcpConn, mut emit SseEmitState) {
+	if !emit.headers_sent || emit.ended {
+		return
+	}
+	emit.ended = true
+	write_sse_end(mut conn) or {}
 }
 
 fn write_http_response_pooled_ex(mut conn net.TcpConn, mut pool ServerBufferPool, orig http.Response, keep_alive bool, omit_body bool) ! {
@@ -445,6 +462,9 @@ fn write_http_response_pooled_ex(mut conn net.TcpConn, mut pool ServerBufferPool
 	total_len := head_prefix.len + hdr_str.len + 2 + body_len
 	if pool != unsafe { nil } {
 		mut buf := pool.acquire(total_len)
+		defer {
+			pool.release(mut buf)
+		}
 		buf << head_prefix.bytes()
 		buf << hdr_str.bytes()
 		buf << `\r`
@@ -452,11 +472,7 @@ fn write_http_response_pooled_ex(mut conn net.TcpConn, mut pool ServerBufferPool
 		if !omit_body {
 			buf << resp.body.bytes()
 		}
-		conn.write(buf) or {
-			pool.release(mut buf)
-			return err
-		}
-		pool.release(mut buf)
+		conn.write(buf) or { return err }
 		return
 	}
 	mut sb := strings.new_builder(total_len)
