@@ -452,7 +452,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if image_engine_is_active() {
 				caps << '"image_gen"'
 			}
-			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
 		}
 		'/' {
 			return h.handle_ollama_root(req)

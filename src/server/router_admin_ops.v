@@ -579,7 +579,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	accept_hdr := req.header.get(.accept) or { '' }
 	want_json := (query['format'] or { '' }).to_lower() == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"mtp_desync_skips_total":${mtp_desync_skips},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
+		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -657,6 +657,10 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_mtp_desync_skips_total NemoChonk MTP draft skips caused by KV length desync\n')
 	sb.write_string('# TYPE es_mtp_desync_skips_total counter\n')
 	sb.write_string('es_mtp_desync_skips_total ${mtp_desync_skips}\n')
+	eager_fb_val := if eager_fb { 1 } else { 0 }
+	sb.write_string('# HELP es_eager_fallback Whether scheduler recovery is currently in eager fallback mode (1 or 0)\n')
+	sb.write_string('# TYPE es_eager_fallback gauge\n')
+	sb.write_string('es_eager_fallback ${eager_fb_val}\n')
 	sb.write_string('# HELP es_sysmem_kv_mb Configured host system memory budget for KV cache in MiB\n')
 	sb.write_string('# TYPE es_sysmem_kv_mb gauge\n')
 	sb.write_string('es_sysmem_kv_mb ${cfg.sysmem_kv_mb}\n')

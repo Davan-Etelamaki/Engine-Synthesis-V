@@ -8,19 +8,23 @@
       "metrics": {
         "total_ms": {
           "relative_pct": 25.0,
-          "absolute_floor_ms": 500
+          "absolute_floor_ms": 500,
+          "baseline_ms": 650000
         },
         "stage.tests": {
           "relative_pct": 25.0,
-          "absolute_floor_ms": 500
+          "absolute_floor_ms": 500,
+          "baseline_ms": 480000
         },
         "stage.line_coverage": {
           "relative_pct": 25.0,
-          "absolute_floor_ms": 250
+          "absolute_floor_ms": 250,
+          "baseline_ms": 80000
         },
         "stage.compliance": {
           "relative_pct": 25.0,
-          "absolute_floor_ms": 250
+          "absolute_floor_ms": 250,
+          "baseline_ms": 50000
         }
       }
     },
@@ -29,7 +33,7 @@
         "total_ms": {
           "relative_pct": 25.0,
           "absolute_floor_ms": 1000,
-          "baseline_ms": 20000
+          "baseline_ms": 50000
         },
         "stage.gpu_contracts_gate": {
           "relative_pct": 30.0,

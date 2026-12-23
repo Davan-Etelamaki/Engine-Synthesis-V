@@ -838,7 +838,9 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	// init allocates no GPU state, so it must not advertise the planned slot count to
 	// downstream host-side structures (scheduler slot pools, draft-window rings), which
 	// size per-slot state from cfg.max_batch_size.
-	if !dry_run && m.arena.resolved_max_batch > m.cfg.max_batch_size {
+	if !dry_run && m.arena.resolved_max_batch > 0
+		&& (m.arena.resolved_max_batch > m.cfg.max_batch_size
+		|| m.active_arch.family == .nemochonk) {
 		m.cfg.max_batch_size = m.arena.resolved_max_batch
 	}
 	mut attached_warm := false
@@ -856,6 +858,13 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.device_arena = loader.allocate_device_arena(m.arena, dry_run)!
 	}
 	if m.active_arch.family == .nemochonk {
+		if !dry_run && m.cfg.max_batch_size > 0 {
+			if m.nc.max_slots == 0 {
+				m.nc.max_slots = m.cfg.max_batch_size
+			} else if m.nc.max_slots < m.cfg.max_batch_size {
+				m.resize_nemochonk_slots(m.cfg.max_batch_size)!
+			}
+		}
 		if !dry_run && cuda.is_cuda_enabled() {
 			rc_sync := cuda.stream_synchronize(m.streams.compute)
 			if rc_sync != 0 {

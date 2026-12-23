@@ -4,6 +4,16 @@ module model
 import cuda
 import math
 
+fn resolve_nemochonk_max_slots(nc_max_slots int, cfg_max_batch int) int {
+	if nc_max_slots > 0 {
+		return nc_max_slots
+	}
+	if cfg_max_batch > 0 {
+		return cfg_max_batch
+	}
+	return 16
+}
+
 fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 	cfg := m.manifest.cfg
 	h := if cfg.hidden_size > 0 { cfg.hidden_size } else { 4096 }
@@ -45,7 +55,7 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 			n_dsa++
 		}
 	}
-	max_slots := if m.nc.max_slots > 0 { m.nc.max_slots } else { 16 }
+	max_slots := resolve_nemochonk_max_slots(m.nc.max_slots, m.cfg.max_batch_size)
 	m.nc.max_slots = max_slots
 	if m.nc.dsa_kv_lens.len < max_slots {
 		m.nc.dsa_kv_lens = []int{len: max_slots, init: 0}

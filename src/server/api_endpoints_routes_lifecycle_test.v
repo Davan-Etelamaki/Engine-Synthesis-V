@@ -12,6 +12,7 @@ import multimodal
 import net
 import net.http
 import os
+import substrate
 import time
 
 // =========================================================================
@@ -1085,4 +1086,54 @@ fn test_logprobs_multi_entry_top_logprobs_json() {
 	ctop1 := ctops[1].as_map()
 	assert ctop1.len == 1
 	assert 'D' in ctop1
+}
+
+fn test_health_and_metrics_expose_live_eager_fallback_state() {
+	_, mut h := cov_new_handler(none)
+
+	// 1. Default healthy state: /health eager_fallback == false (boolean),
+	//    /metrics emits es_eager_fallback 0, /metrics?format=json has eager_fallback: false.
+	r_h0 := h.handle(cov_get('/health'))
+	assert r_h0.status_code == 200
+	h0_m := decode_json_object(r_h0.body) or { panic('bad /health json: ${err}') }
+	assert 'eager_fallback' in h0_m, 'missing eager_fallback in /health: ${r_h0.body}'
+	assert !(h0_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
+
+	r_m0 := h.handle(cov_get('/metrics'))
+	assert r_m0.status_code == 200
+	assert r_m0.body.contains('es_eager_fallback 0\n'), 'missing es_eager_fallback 0 in /metrics'
+
+	r_mj0 := h.handle(cov_get('/metrics?format=json'))
+	assert r_mj0.status_code == 200
+	mj0_m := decode_json_object(r_mj0.body) or { panic('bad /metrics?format=json: ${err}') }
+	assert 'eager_fallback' in mj0_m, 'missing eager_fallback in /metrics?format=json'
+	assert !(mj0_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
+
+	// 2. Flip real scheduler recovery state -> eager_fallback = true and verify
+	//    live propagation on /health and /metrics (text + JSON).
+	assert h.sched != unsafe { nil }
+	h.sched.recovery.eager_fallback = true
+	h.refresh_telemetry_snapshot()
+	r_h1 := h.handle(cov_get('/health'))
+	assert r_h1.status_code == 200
+	h1_m := decode_json_object(r_h1.body) or { panic('bad /health json (eager): ${err}') }
+	assert (h1_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
+
+	r_m1 := h.handle(cov_get('/metrics'))
+	assert r_m1.status_code == 200
+	assert r_m1.body.contains('es_eager_fallback 1\n'), 'expected es_eager_fallback 1 in /metrics'
+
+	r_mj1 := h.handle(cov_get('/metrics?format=json'))
+	assert r_mj1.status_code == 200
+	mj1_m := decode_json_object(r_mj1.body) or { panic('bad /metrics?format=json (eager): ${err}') }
+	assert (mj1_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
+}
+
+fn test_request_client_key_trusted_all_trusted_xff_uses_rightmost_hop() {
+	trusted := substrate.parse_cidr_list(['10.0.0.0/8'])
+	mut req := cov_get('/health')
+	req.header.add_custom('X-Forwarded-For', '10.0.0.1, 10.0.0.2') or { panic(err) }
+	// When all XFF hops are within trusted proxies, must select the rightmost non-empty hop (10.0.0.2), not peer_ip.
+	got := request_client_key_trusted(req, '10.0.0.3', trusted)
+	assert got == '10.0.0.2', 'expected rightmost hop 10.0.0.2, got ${got}'
 }
