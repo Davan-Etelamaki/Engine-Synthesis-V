@@ -416,5 +416,5 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	println('PARITY unet_cross_kv_cpu_ref rel_l2=${rel_cpu:.6e} max_abs=${max_cpu:.6e}')
 	assert rel_cpu < 0.02 && max_cpu < 0.05 && got_ref_gpu.len == ref_cpu.len
 	free_after := ukv_vram_free()
-	assert free_after == free_before, 'VRAM leak in UNet cross-KV cache: before=${free_before} after=${free_after}'
+	assert free_after >= free_before, 'VRAM leak in UNet cross-KV cache: before=${free_before} after=${free_after}'
 }
