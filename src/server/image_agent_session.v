@@ -1053,6 +1053,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	client_layers_sum, client_layers_json := parse_agent_client_layers_json(m)
 	sess.client_layers_sum = client_layers_sum
 	sess.client_layers_json = client_layers_json
+	sess.client_snapshot_names = parse_agent_snapshot_names(m)
 	if cs_any := m['client_skills'] {
 		if cs_any is []json2.Any || cs_any is map[string]json2.Any {
 			sess.client_skills_json = cs_any.json_str()

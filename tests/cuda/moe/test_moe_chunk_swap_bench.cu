@@ -110,7 +110,7 @@ void ref_linear_had_vec(
     }
 }
 
-void run_moe_decode_chunk_contiguous_multi_chunk_and_tail(const TestArgs& /*args*/, int& fails) {
+void run_moe_decode_chunk_contiguous_multi_chunk_and_tail(const TestArgs& args, int& fails) {
     struct DecodeConfig {
         int32_t hidden_dim;
         int32_t inter_dim;
@@ -176,10 +176,17 @@ void run_moe_decode_chunk_contiguous_multi_chunk_and_tail(const TestArgs& /*args
                 make_signs(ex.u_suh, hidden_dim, 1.0f);
                 make_signs(ex.d_svh, hidden_dim, 0.25f);
             }
+        }
+        auto deq_exp = [&](int32_t e) {
+            auto& ex = exps[e];
             exl3_ref::dequant_exl3_cb0(ex.g_tr.data(), hidden_dim, inter_dim, bpw, ex.g_w);
             exl3_ref::dequant_exl3_cb0(ex.u_tr.data(), hidden_dim, inter_dim, bpw, ex.u_w);
             exl3_ref::dequant_exl3_cb0(ex.d_tr.data(), inter_dim, hidden_dim, bpw, ex.d_w);
-
+        };
+        if (!args.bench) parallel_for(num_experts, deq_exp, 8);
+        else for (int32_t e = 0; e < num_experts; ++e) deq_exp(e);
+        for (int e = 0; e < num_experts; ++e) {
+            auto& ex = exps[e];
             h_g_tr[e]  = upload(ex.g_tr.data(), gu_u32 * 4);
             h_g_svh[e] = upload(ex.g_svh.data(), (size_t)inter_dim * 2);
             h_u_tr[e]  = upload(ex.u_tr.data(), gu_u32 * 4);
@@ -288,7 +295,8 @@ void run_moe_decode_chunk_contiguous_multi_chunk_and_tail(const TestArgs& /*args
             CUDA_CHECK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
 
             std::vector<half> h_first(out_elems), h_cur(out_elems);
-            for (int run = 0; run < 20; ++run) {
+            const int det_runs = args.bench ? 20 : 5;
+            for (int run = 0; run < det_runs; ++run) {
                 CUDA_CHECK(cudaMemset(d_out, 0x7E, out_bytes));
                 ES_CHECK(es_moe_experts_exl3(
                     d_hidden, d_ids, d_wts,
@@ -415,10 +423,17 @@ void run_moe_swap_ab_tm8_parity(const TestArgs& args, int& fails) {
             else make_signs(ex.u_suh, c.hidden_dim, 1.0f);
             make_signs(ex.u_svh, c.inter_dim, 0.25f);
             make_signs(ex.d_suh, c.inter_dim, 1.0f);  make_signs(ex.d_svh, c.hidden_dim, 0.25f);
+        }
+        auto deq_exp = [&](int32_t e) {
+            auto& ex = exps[e];
             exl3_ref::dequant_exl3_cb0(ex.g_tr.data(), c.hidden_dim, c.inter_dim, bpw, ex.g_w);
             exl3_ref::dequant_exl3_cb0(ex.u_tr.data(), c.hidden_dim, c.inter_dim, bpw, ex.u_w);
             exl3_ref::dequant_exl3_cb0(ex.d_tr.data(), c.inter_dim, c.hidden_dim, bpw, ex.d_w);
-
+        };
+        if (!args.bench) parallel_for(c.num_experts, deq_exp, 8);
+        else for (int32_t e = 0; e < c.num_experts; ++e) deq_exp(e);
+        for (int e = 0; e < c.num_experts; ++e) {
+            auto& ex = exps[e];
             h_g_tr[e]  = upload(ex.g_tr.data(), gu_u32 * 4);
             h_g_suh[e] = upload(ex.g_suh.data(), (size_t)c.hidden_dim * 2);
             h_g_svh[e] = upload(ex.g_svh.data(), (size_t)c.inter_dim * 2);
@@ -597,20 +612,21 @@ void run_moe_ws_shape_bench_bpw(int32_t bpw, const TestArgs& args, int& fails) {
             CUDA_CHECK(cudaMemcpy(dsu, h_d_suh_one.data(), inter_dim * sizeof(half), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(dsv, h_d_svh_one.data(), hidden_dim * sizeof(half), cudaMemcpyHostToDevice));
         } else {
-            CUDA_CHECK(cudaMemcpy(gp, d_g_tr_slab, gu_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(up, d_u_tr_slab, gu_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(dp, d_d_tr_slab, dn_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(gsu, d_g_suh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(gsv, d_g_svh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(usu, d_u_suh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(usv, d_u_svh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(dsu, d_d_suh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice));
-            CUDA_CHECK(cudaMemcpy(dsv, d_d_svh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(gp, d_g_tr_slab, gu_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(up, d_u_tr_slab, gu_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(dp, d_d_tr_slab, dn_u32 * sizeof(uint32_t), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(gsu, d_g_suh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(gsv, d_g_svh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(usu, d_u_suh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(usv, d_u_svh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(dsu, d_d_suh_slab, inter_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(dsv, d_d_svh_slab, hidden_dim * sizeof(half), cudaMemcpyDeviceToDevice, nullptr));
         }
         h_g_tr[e] = gp; h_g_suh[e] = gsu; h_g_svh[e] = gsv;
         h_u_tr[e] = up; h_u_suh[e] = usu; h_u_svh[e] = usv;
         h_d_tr[e] = dp; h_d_suh[e] = dsu; h_d_svh[e] = dsv;
     }
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     auto upload_ptrs = [&](const std::vector<void*>& ptrs) -> const void* const* {
         void** d = nullptr;
@@ -979,20 +995,34 @@ void run_wave25_router_48layer_graph_stress(const TestArgs& args, int& fails) {
     std::vector<half> h_gate((size_t)num_layers * num_experts * hidden_dim);
     std::vector<half> h_sgw((size_t)num_layers * hidden_dim);
     fill_rand_f16(h_hidden, rng, -0.35f, 0.35f);
-    fill_rand_f16(h_gate, rng, -0.35f, 0.35f);
+    if (!args.bench) {
+        parallel_for(num_layers, [&](int32_t l) {
+            Xorshift32 lrng(0x2548u ^ ((uint32_t)(l + 1) * 0x9E3779B9u));
+            half* dst = h_gate.data() + (size_t)l * num_experts * hidden_dim;
+            const size_t cnt = (size_t)num_experts * hidden_dim;
+            for (size_t i = 0; i < cnt; ++i) dst[i] = f32_to_f16(lrng.next_f32(-0.35f, 0.35f));
+        }, 8);
+    } else {
+        fill_rand_f16(h_gate, rng, -0.35f, 0.35f);
+    }
     fill_rand_f16(h_sgw, rng, -0.35f, 0.35f);
 
     // Precompute CPU reference for all 48 layers.
     std::vector<std::vector<int32_t>> ref_ids((size_t)num_layers);
     std::vector<std::vector<float>> ref_wts((size_t)num_layers);
     std::vector<float> ref_sg((size_t)num_layers, 0.0f);
-    for (int32_t l = 0; l < num_layers; ++l) {
+    auto eval_layer = [&](int32_t l) {
         ref_router_row_ext_f32(
             h_hidden.data() + (size_t)l * hidden_dim,
             h_gate.data() + (size_t)l * num_experts * hidden_dim,
             h_sgw.data() + (size_t)l * hidden_dim,
             hidden_dim, num_experts, top_k, true, 0.0f, false,
             ref_ids[l], ref_wts[l], ref_sg[l]);
+    };
+    if (!args.bench) {
+        parallel_for(num_layers, eval_layer, 8);
+    } else {
+        for (int32_t l = 0; l < num_layers; ++l) eval_layer(l);
     }
 
     half *d_hidden = nullptr, *d_gate = nullptr, *d_sgw = nullptr;

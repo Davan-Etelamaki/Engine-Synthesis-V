@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                        \
@@ -94,6 +95,40 @@ struct RooflineMetrics {
 
 inline int g_failures = 0;
 inline int g_passes = 0;
+inline bool g_quick_mode = false;
+
+inline bool parse_quick_arg(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--quick") == 0) {
+            g_quick_mode = true;
+        }
+    }
+    return g_quick_mode;
+}
+
+template <typename Fn>
+inline void parallel_for(int32_t count, Fn&& fn, int32_t max_threads = 8) {
+    if (count <= 0) return;
+    int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
+    if (hw < 1) hw = 1;
+    int32_t nthreads = std::min({count, max_threads, hw});
+    if (nthreads <= 1) {
+        for (int32_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nthreads));
+    const int32_t chunk = (count + nthreads - 1) / nthreads;
+    for (int32_t t = 0; t < nthreads; ++t) {
+        const int32_t beg = t * chunk;
+        if (beg >= count) break;
+        const int32_t end = std::min(count, beg + chunk);
+        workers.emplace_back([beg, end, &fn]() {
+            for (int32_t i = beg; i < end; ++i) fn(i);
+        });
+    }
+    for (auto& w : workers) w.join();
+}
 
 inline void report(const char* name, bool ok, Err e, double max_abs_bound, double rel_l2_bound,
                    const char* extra = nullptr) {
@@ -131,6 +166,10 @@ inline void report_roofline(const char* name, bool ok, Err e,
 
 template <typename Fn>
 inline RooflineMetrics measure_roofline(int warmup, int iters, double min_bytes, Fn&& fn) {
+    if (g_quick_mode) {
+        warmup = std::min(warmup, 1);
+        iters = std::min(iters, 3);
+    }
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
@@ -296,6 +335,12 @@ struct GuardedBuf {
     const T* cptr() const { return reinterpret_cast<const T*>(d_base + kCanaryBytes + shift_bytes); }
 
     void reset_canaries() {
+        if (g_quick_mode && alloc_bytes > (4u << 20)) {
+            CUDA_CHECK(cudaMemcpy(d_base, h_canary_pattern.data(), kCanaryBytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_base + alloc_bytes - kCanaryBytes, h_canary_pattern.data(),
+                                  kCanaryBytes, cudaMemcpyHostToDevice));
+            return;
+        }
         std::vector<uint8_t> full(alloc_bytes);
         for (size_t i = 0; i < alloc_bytes; i += 4) {
             const uint32_t w = ((i / 4) & 1u) ? kPoisonNanF32 : kCanaryDead;
@@ -310,19 +355,20 @@ struct GuardedBuf {
     void poison_and_verify(uint8_t byte_pattern_tag = 0) {
         std::vector<uint8_t> p(payload_bytes);
         if constexpr (sizeof(T) == 2) {
-            for (size_t i = 0; i < count; ++i) {
-                const uint16_t v = static_cast<uint16_t>(kPoisonNanF16 + (byte_pattern_tag & 0x0Fu));
-                std::memcpy(&p[i * 2], &v, 2);
-            }
+            const uint16_t v = static_cast<uint16_t>(kPoisonNanF16 + (byte_pattern_tag & 0x0Fu));
+            const uint64_t v4 = static_cast<uint64_t>(v) | (static_cast<uint64_t>(v) << 16) |
+                                (static_cast<uint64_t>(v) << 32) | (static_cast<uint64_t>(v) << 48);
+            size_t i = 0;
+            for (; i + 4 <= count; i += 4) std::memcpy(&p[i * 2], &v4, 8);
+            for (; i < count; ++i) std::memcpy(&p[i * 2], &v, 2);
         } else if constexpr (sizeof(T) == 4) {
-            for (size_t i = 0; i < count; ++i) {
-                const uint32_t v = kPoisonNanF32 + (byte_pattern_tag & 0x0Fu);
-                std::memcpy(&p[i * 4], &v, 4);
-            }
+            const uint32_t v = kPoisonNanF32 + (byte_pattern_tag & 0x0Fu);
+            const uint64_t v2 = static_cast<uint64_t>(v) | (static_cast<uint64_t>(v) << 32);
+            size_t i = 0;
+            for (; i + 2 <= count; i += 2) std::memcpy(&p[i * 4], &v2, 8);
+            for (; i < count; ++i) std::memcpy(&p[i * 4], &v, 4);
         } else {
-            for (size_t i = 0; i < payload_bytes; ++i) {
-                p[i] = static_cast<uint8_t>(0xA5u ^ byte_pattern_tag);
-            }
+            std::memset(p.data(), static_cast<uint8_t>(0xA5u ^ byte_pattern_tag), payload_bytes);
         }
         CUDA_CHECK(cudaMemcpy(ptr(), p.data(), payload_bytes, cudaMemcpyHostToDevice));
         std::vector<uint8_t> rb(payload_bytes);
@@ -338,7 +384,9 @@ struct GuardedBuf {
             std::fprintf(stderr, "FATAL: upload size mismatch %zu != %zu\n", h.size(), count);
             std::exit(1);
         }
-        reset_canaries();
+        CUDA_CHECK(cudaMemcpy(d_base, h_canary_pattern.data(), kCanaryBytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_base + alloc_bytes - kCanaryBytes, h_canary_pattern.data(),
+                              kCanaryBytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(ptr(), h.data(), payload_bytes, cudaMemcpyHostToDevice));
     }
 

@@ -286,4 +286,73 @@ fn test_schemas_expose_layer_ops_diffusion_and_region_fields() {
 	for k in ['region', 'x1', 'y1', 'x2', 'y2', 'layer_id'] {
 		assert k in an_props, 'analyze_image_region missing schema field: ${k}'
 	}
+
+	// Verify stack.align fields in run_layer_ops and snapshot actions in control_studio.
+	for k in ['h', 'v', 'margin'] {
+		assert k in item_props, 'run_layer_ops missing stack.align field: ${k}'
+	}
+	op_enum := (item_props['op'] or { panic('no op') }).as_map()['enum'] or { panic('no op enum') }
+	mut has_stack_align := false
+	for v in op_enum.as_array() {
+		if v.str() == 'stack.align' {
+			has_stack_align = true
+		}
+	}
+	assert has_stack_align, 'run_layer_ops enum missing stack.align'
+	ctrl_enum := (((by_name['control_studio']['parameters'] or { panic('no params') }).as_map()['properties'] or {
+		panic('no props')
+	}).as_map()['action'] or { panic('no action') }).as_map()['enum'] or { panic('no enum') }
+	mut ctrl_set := map[string]bool{}
+	for v in ctrl_enum.as_array() {
+		ctrl_set[v.str()] = true
+	}
+	for snap_act in ['snapshot_save', 'snapshot_restore', 'snapshot_list'] {
+		assert ctrl_set[snap_act], 'control_studio enum missing ${snap_act}'
+	}
+}
+
+fn test_stack_align_and_snapshot_actions_and_studio_state() {
+	req_map := decode_json_object('{"snapshot_names":["before_bg","after_grade","before_bg","bad name!"]}') or {
+		panic(err)
+	}
+	snaps := parse_agent_snapshot_names(req_map)
+	assert snaps == ['before_bg', 'after_grade', 'bad_name_']
+
+	mut sess := make_history_test_session(32, 32, [u8(40), 40, 40]!, [u8(200), 200, 200]!)
+	sess.client_snapshot_names = snaps.clone()
+	mut ctx := unsafe { &ServerToolContext(nil) }
+
+	// stack.align accepted by run_layer_ops.
+	align_out := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[{"op":"stack.align","target":"L1","h":"center","v":"bottom","margin":0.05}]}',
+		0, 'al1', mut ctx)
+	assert align_out.ok
+	assert align_out.ui_action_json.contains('"op":"stack.align"')
+
+	// snapshot_save / snapshot_restore / snapshot_list accepted by control_studio and studio_state includes snapshot_names.
+	save_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"snapshot_save","params":{"name":"final_pass"}}',
+		0, 'sn1', mut ctx)
+	assert save_out.ok
+	assert save_out.ui_action_json.contains('"action":"snapshot_save"')
+	save_res := decode_json_object(save_out.result_json) or { panic(err) }
+	save_ss := (save_res['studio_state'] or { panic('missing studio_state') }).as_map()
+	ss_snaps := (save_ss['snapshot_names'] or { panic('missing snapshot_names') }).as_array()
+	assert ss_snaps.len == 4
+	assert ss_snaps[3].str() == 'final_pass'
+
+	rest_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"snapshot_restore","params":{"name":"before_bg"}}',
+		0, 'sn2', mut ctx)
+	assert rest_out.ok && rest_out.ui_action_json.contains('"action":"snapshot_restore"')
+	list_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"snapshot_list"}',
+		0, 'sn3', mut ctx)
+	assert list_out.ok && list_out.ui_action_json.contains('"action":"snapshot_list"')
+
+	// Verify snapshot_names cap at 32 (kills < -> <= mutant on client_snapshot_names.len < 32).
+	for i := sess.client_snapshot_names.len; i < 32; i++ {
+		sess.client_snapshot_names << 'cap_${i}'
+	}
+	assert sess.client_snapshot_names.len == 32
+	cap_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"snapshot_save","params":{"name":"snap_over_cap"}}',
+		0, 'sn4', mut ctx)
+	assert cap_out.ok
+	assert sess.client_snapshot_names.len == 32
 }

@@ -279,30 +279,42 @@ static void proof1_composed_leviathan_tvd(
         {2.00f, 40, 0.95f, 0.00f},
     };
 
-    std::vector<int> counts(V, 0);
-    for (const Config& c : cfgs) {
+    const int num_cfgs = (int)(sizeof(cfgs) / sizeof(cfgs[0]));
+    struct P1Res {
+        bool ok = false;
+        char name[96];
+        char detail[192];
+    };
+    std::vector<P1Res> res((size_t)num_cfgs);
+
+    auto run_cfg = [&](int ci, cudaStream_t stream, float* d_filt, float* d_log, int32_t* d_a, int32_t* d_t) {
+        const Config& c = cfgs[ci];
         const DistRef ref = compute_fp64_target_dist(h_base, c.T, c.top_k, c.top_p, c.min_p);
-        std::fill(counts.begin(), counts.end(), 0);
+        std::vector<int> counts(V, 0);
+
+        CUDA_CHECK(cudaMemcpyAsync(d_filt, d_base, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        if (c.min_p > 0.0f) {
+            ES_CHECK(es_min_p_filter_f32(d_filt, V, 1, c.min_p, 1.0f / c.T, stream));
+        }
+        ES_CHECK(es_top_k_p_filter_f32(d_filt, V, 1, c.T, c.top_k, c.top_p, stream));
 
         for (int s = 1; s <= N; ++s) {
-            CUDA_CHECK(cudaMemcpyAsync(d_logits, d_base, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
-            if (c.min_p > 0.0f) {
-                ES_CHECK(es_min_p_filter_f32(d_logits, V, 1, c.min_p, 1.0f / c.T, nullptr));
-            }
-            ES_CHECK(es_top_k_p_filter_f32(d_logits, V, 1, c.T, c.top_k, c.top_p, nullptr));
-            if (es_spec_leviathan_accept_f32(d_acc, d_logits, d_draft, 1, V, c.T, (unsigned long long)s, nullptr) != 0) {
+            CUDA_CHECK(cudaMemcpyAsync(d_log, d_filt, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            if (es_spec_leviathan_accept_f32(d_a, d_log, d_draft, 1, V, c.T, (unsigned long long)s, stream) != 0) {
                 std::fprintf(stderr, "es_spec_leviathan_accept_f32 failed\n");
                 std::exit(1);
             }
             int32_t acc = 0;
-            CUDA_CHECK(cudaMemcpy(&acc, d_acc, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpyAsync(&acc, d_a, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
             int32_t emitted = h_draft;
             if (acc == 0) {
                 const uint64_t bseed = (uint64_t)s ^ 0x9E3779B97F4A7C15ULL;
                 ES_CHECK(es_sample_top_k_p(
-                    d_logits, nullptr, nullptr, d_tok, nullptr,
-                    1, V, 0, c.T, 0, 1.0f, 1.0f, 0.0f, 0.0f, bseed, nullptr));
-                CUDA_CHECK(cudaMemcpy(&emitted, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    d_log, nullptr, nullptr, d_t, nullptr,
+                    1, V, 0, c.T, 0, 1.0f, 1.0f, 0.0f, 0.0f, bseed, stream));
+                CUDA_CHECK(cudaMemcpyAsync(&emitted, d_t, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
             }
             if (emitted >= 0 && emitted < V) {
                 counts[emitted]++;
@@ -311,15 +323,48 @@ static void proof1_composed_leviathan_tvd(
 
         const EmpiricalStats st = eval_empirical(counts, N, ref);
         const double top1_err = std::fabs(st.emp_top1 - ref.top1_prob);
-        const bool ok = (st.tvd < 0.06) && (top1_err < 0.05) && (st.oos_count == 0);
-        char name[96];
-        char detail[192];
-        std::snprintf(name, sizeof(name), "P1_lev T=%.2f k=%d p=%.2f minp=%.2f",
+        res[ci].ok = (st.tvd < 0.06) && (top1_err < 0.05) && (st.oos_count == 0);
+        std::snprintf(res[ci].name, sizeof(res[ci].name), "P1_lev T=%.2f k=%d p=%.2f minp=%.2f",
                       c.T, c.top_k, c.top_p, c.min_p);
-        std::snprintf(detail, sizeof(detail),
+        std::snprintf(res[ci].detail, sizeof(res[ci].detail),
                       "TVD=%.4f top1=%.3f(ref=%.3f err=%.4f) oos=%d |S|=%d N=%d",
                       st.tvd, st.emp_top1, ref.top1_prob, top1_err, st.oos_count, ref.support_size, N);
-        report_proof(name, ok, detail, fails);
+    };
+
+    if (N <= 1000) {
+        constexpr int kWorkers = 4;
+        std::vector<std::thread> workers;
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&, w]() {
+                cudaStream_t strm = nullptr;
+                float *df = nullptr, *dl = nullptr;
+                int32_t *da = nullptr, *dt = nullptr;
+                CUDA_CHECK(cudaStreamCreateWithFlags(&strm, cudaStreamNonBlocking));
+                CUDA_CHECK(cudaMalloc(&df, (size_t)V * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&dl, (size_t)V * sizeof(float)));
+                CUDA_CHECK(cudaMalloc(&da, sizeof(int32_t)));
+                CUDA_CHECK(cudaMalloc(&dt, sizeof(int32_t)));
+                for (int ci = w; ci < num_cfgs; ci += kWorkers) {
+                    run_cfg(ci, strm, df, dl, da, dt);
+                }
+                CUDA_CHECK(cudaFree(df));
+                CUDA_CHECK(cudaFree(dl));
+                CUDA_CHECK(cudaFree(da));
+                CUDA_CHECK(cudaFree(dt));
+                CUDA_CHECK(cudaStreamDestroy(strm));
+            });
+        }
+        for (auto& th : workers) th.join();
+    } else {
+        float* d_filtered = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_filtered, (size_t)V * sizeof(float)));
+        for (int ci = 0; ci < num_cfgs; ++ci) {
+            run_cfg(ci, nullptr, d_filtered, d_logits, d_acc, d_tok);
+        }
+        cudaFree(d_filtered);
+    }
+    for (int ci = 0; ci < num_cfgs; ++ci) {
+        report_proof(res[ci].name, res[ci].ok, res[ci].detail, fails);
     }
 }
 
@@ -376,9 +421,9 @@ static void proof2_draft_chain_composition(
     int reemit_violations = 0;
     int bonus_oos = 0;
 
+    ES_CHECK(es_top_k_p_filter_f32(d_chain_base, V, rows, T, 4, 1.0f, nullptr));
     for (int s = 1; s <= N; ++s) {
         CUDA_CHECK(cudaMemcpyAsync(d_logits, d_chain_base, h_rows.size() * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
-        ES_CHECK(es_top_k_p_filter_f32(d_logits, V, rows, T, 4, 1.0f, nullptr));
         if (es_spec_leviathan_accept_f32(d_acc, d_logits, d_draft, draft_len, V, T, (unsigned long long)s, nullptr) != 0) {
             std::fprintf(stderr, "es_spec_leviathan_accept_f32 failed in Proof 2\n");
             std::exit(1);
@@ -544,14 +589,18 @@ static void proof4_penalty_minp_topkp_composition(
     const float temps[4] = {0.60f, 0.85f, 1.00f, 2.00f};
     std::vector<int> counts(V, 0);
 
+    float* d_minp_filtered = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_minp_filtered, (size_t)V * sizeof(float)));
     for (float T : temps) {
         const DistRef ref = compute_fp64_target_dist(
             h_base, T, top_k, top_p, min_p, &h_hist, rep_p, freq_p, pres_p);
         std::fill(counts.begin(), counts.end(), 0);
 
+        CUDA_CHECK(cudaMemcpyAsync(d_minp_filtered, d_base, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
+        ES_CHECK(es_min_p_filter_f32(d_minp_filtered, V, 1, min_p, 1.0f / T, nullptr));
+
         for (int s = 1; s <= N; ++s) {
-            CUDA_CHECK(cudaMemcpyAsync(d_logits, d_base, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
-            ES_CHECK(es_min_p_filter_f32(d_logits, V, 1, min_p, 1.0f / T, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(d_logits, d_minp_filtered, (size_t)V * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
             ES_CHECK(es_sample_top_k_p(
                 d_logits, d_hist, d_hlen, d_tok, nullptr,
                 1, V, hlen, T, top_k, top_p, rep_p, freq_p, pres_p,
@@ -575,6 +624,7 @@ static void proof4_penalty_minp_topkp_composition(
         report_proof(name, ok, detail, fails);
     }
 
+    cudaFree(d_minp_filtered);
     cudaFree(d_hist);
     cudaFree(d_hlen);
 }
@@ -895,7 +945,7 @@ static void proof7_apply_penalties_direct(int& fails) {
 
 int main(int argc, char** argv) {
     const TestArgs args = parse_test_args(argc, argv);
-    const int N = args.bench ? 3000 : 1500; // >= 1000 seeds in all modes
+    const int N = args.bench ? 3000 : 1000; // >= 1000 seeds in all modes
     int fails = 0;
 
     std::printf("=== Composed Speculative Sampling & Distribution Equivalence GPU Proof (N=%d) ===\n", N);

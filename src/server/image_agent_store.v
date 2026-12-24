@@ -19,7 +19,8 @@ const image_agent_max_history_seed = 20
 const image_agent_max_history_item_chars = 2000
 const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_controlnet',
 	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask', 'open_export',
-	'run_layer_ops', 'save_skill', 'delete_skill']
+	'run_layer_ops', 'save_skill', 'delete_skill', 'snapshot_save', 'snapshot_restore',
+	'snapshot_list']
 
 struct ImageAgentStagedLayer {
 	layer_id         string
@@ -104,6 +105,7 @@ mut:
 	client_undo_depth      int
 	client_redo_depth      int
 	client_active_layer_id string
+	client_snapshot_names  []string
 	original_goal          string
 	messages               []ImageAgentMessage
 	staged                 []ImageAgentStagedLayer
@@ -522,6 +524,55 @@ fn parse_agent_client_layers_json(req_map map[string]json2.Any) (string, string)
 		return '', '[]'
 	}
 	return '${rows.len} client layer(s)', '[${rows.join(',')}]'
+}
+
+fn sanitize_agent_snapshot_name(raw string) string {
+	tr := raw.trim_space()
+	if tr.len == 0 {
+		return ''
+	}
+	mut out := []u8{cap: if tr.len < 48 { tr.len } else { 48 }}
+	for b in tr.bytes() {
+		if out.len >= 48 {
+			break
+		}
+		if (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
+			|| b == `.` || b == `_` || b == `-` {
+			out << b
+		} else {
+			out << `_`
+		}
+	}
+	return out.bytestr()
+}
+
+fn parse_agent_snapshot_names(req_map map[string]json2.Any) []string {
+	raw_any := req_map['snapshot_names'] or { return []string{} }
+	if raw_any is json2.Null || raw_any !is []json2.Any {
+		return []string{}
+	}
+	arr := raw_any.as_array()
+	if arr.len == 0 {
+		return []string{}
+	}
+	max_items := 32
+	mut out := []string{cap: if arr.len < max_items { arr.len } else { max_items }}
+	mut seen := map[string]bool{}
+	for item in arr {
+		if out.len >= max_items {
+			break
+		}
+		if item is json2.Null {
+			continue
+		}
+		clean := sanitize_agent_snapshot_name(item.str())
+		if clean.len == 0 || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out << clean
+	}
+	return out
 }
 
 fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, string) {

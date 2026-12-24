@@ -39,11 +39,12 @@ static void cpu_vision_sdpa_rows_f64(
 {
     const int64_t stride_s = static_cast<int64_t>(num_heads) * head_dim;
     out_rows.assign(q_rows.size() * static_cast<size_t>(stride_s), 0.0);
-    std::vector<double> scores(static_cast<size_t>(seq_len));
 
-    for (size_t ri = 0; ri < q_rows.size(); ++ri) {
+    auto do_row = [&](int32_t ri_i) {
+        const size_t ri = static_cast<size_t>(ri_i);
         const int qi = q_rows[ri];
         const int64_t out_row_base = static_cast<int64_t>(ri) * stride_s;
+        std::vector<double> scores(static_cast<size_t>(seq_len));
         for (int h = 0; h < num_heads; ++h) {
             const int64_t h_off = static_cast<int64_t>(h) * head_dim;
             const int64_t q_base = static_cast<int64_t>(qi) * stride_s + h_off;
@@ -77,6 +78,11 @@ static void cpu_vision_sdpa_rows_f64(
                 out_rows[static_cast<size_t>(out_row_base + h_off + d)] = acc * inv_l;
             }
         }
+    };
+    if (nc_proof::g_quick_mode && q_rows.size() >= 8) {
+        nc_proof::parallel_for(static_cast<int32_t>(q_rows.size()), do_row, 8);
+    } else {
+        for (int32_t ri = 0; ri < static_cast<int32_t>(q_rows.size()); ++ri) do_row(ri);
     }
 }
 
@@ -214,7 +220,8 @@ static void run_case(const char* label,
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    nc_proof::parse_quick_arg(argc, argv);
     print_vram_header("test_vision_tc_sdpa (es_vision_sdpa_f16)");
     run_canary_self_test();
     check_invalid_and_zero_seq();

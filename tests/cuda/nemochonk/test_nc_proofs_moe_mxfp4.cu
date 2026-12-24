@@ -80,6 +80,27 @@ struct Mxfp4WeightSet {
         if (d_sc_ptrs) (void)cudaFree(d_sc_ptrs);
     }
 
+    double dot_row_f64_x(const double* x_f64, int32_t eid, int32_t n,
+                         bool sabotage_drop_last_group = false) const {
+        double acc = 0.0;
+        const uint8_t* w_row = h_w[eid].data() + static_cast<size_t>(n) * (in_dim / 2);
+        const uint8_t* s_row = h_sc[eid].data() + static_cast<size_t>(n) * num_groups;
+        const int32_t limit = sabotage_drop_last_group ? (num_groups - 1) : num_groups;
+        for (int32_t g = 0; g < limit; ++g) {
+            const double sc = d_ue8m0(s_row[g]);
+            double gsum = 0.0;
+            const double* xg = x_f64 + g * 32;
+            const uint8_t* wg = w_row + g * 16;
+            for (int32_t j = 0; j < 16; ++j) {
+                const uint8_t b = wg[j];
+                gsum += d_e2m1(b & 0x0Fu) * xg[j * 2 + 0];
+                gsum += d_e2m1((b >> 4) & 0x0Fu) * xg[j * 2 + 1];
+            }
+            acc += gsum * sc;
+        }
+        return acc;
+    }
+
     double dot_row_f64(const half* x_row, int32_t eid, int32_t n,
                        bool sabotage_drop_last_group = false) const {
         double acc = 0.0;
@@ -439,16 +460,41 @@ static void test_moe_mxfp4_wmma_prefill_512_and_prewarm() {
     std::vector<half> ref_w1_f16(static_cast<size_t>(rows) * top_k * moe_inter);
     bool w1_bounds_ok = true;
     const double max_clamp = static_cast<double>(clamp_scale) * clamp_scale + 0.05;
-    for (int32_t r = 0; r < rows; ++r) {
-        for (int32_t k = 0; k < top_k; ++k) {
-            const int32_t rk = r * top_k + k;
-            const int32_t eid = h_ids[rk];
-            for (int32_t n = 0; n < moe_inter; ++n) {
-                const double v = d_clamped_sq_relu(
-                    w1.dot_row_f64(hx.data() + static_cast<size_t>(r) * latent_dim, eid, n),
-                    clamp_scale);
-                ref_w1_f16[static_cast<size_t>(rk) * moe_inter + n] = f32_to_h(static_cast<float>(v));
-                ref_w1_sum[eid] += v;
+    if (g_quick_mode) {
+        std::vector<double> row_sums(static_cast<size_t>(rows) * top_k, 0.0);
+        parallel_for(rows, [&](int32_t r) {
+            std::vector<double> x_f64(static_cast<size_t>(latent_dim));
+            const half* xr = hx.data() + static_cast<size_t>(r) * latent_dim;
+            for (int32_t d = 0; d < latent_dim; ++d) x_f64[d] = h_to_d(xr[d]);
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t rk = r * top_k + k;
+                const int32_t eid = h_ids[rk];
+                double rsum = 0.0;
+                half* dst = ref_w1_f16.data() + static_cast<size_t>(rk) * moe_inter;
+                for (int32_t n = 0; n < moe_inter; ++n) {
+                    const double v = d_clamped_sq_relu(
+                        w1.dot_row_f64_x(x_f64.data(), eid, n), clamp_scale);
+                    dst[n] = f32_to_h(static_cast<float>(v));
+                    rsum += v;
+                }
+                row_sums[rk] = rsum;
+            }
+        }, 16);
+        for (int32_t rk = 0; rk < rows * top_k; ++rk) {
+            ref_w1_sum[h_ids[rk]] += row_sums[rk];
+        }
+    } else {
+        for (int32_t r = 0; r < rows; ++r) {
+            for (int32_t k = 0; k < top_k; ++k) {
+                const int32_t rk = r * top_k + k;
+                const int32_t eid = h_ids[rk];
+                for (int32_t n = 0; n < moe_inter; ++n) {
+                    const double v = d_clamped_sq_relu(
+                        w1.dot_row_f64(hx.data() + static_cast<size_t>(r) * latent_dim, eid, n),
+                        clamp_scale);
+                    ref_w1_f16[static_cast<size_t>(rk) * moe_inter + n] = f32_to_h(static_cast<float>(v));
+                    ref_w1_sum[eid] += v;
+                }
             }
         }
     }
@@ -926,22 +972,53 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
     const size_t w2_w_each = static_cast<size_t>(kLatent) * (kInter / 2);
     const size_t w2_s_each = static_cast<size_t>(kLatent) * (kInter / 32);
 
-    std::vector<uint8_t> h_w1_w(kNumExperts * w1_w_each), h_w1_s(kNumExperts * w1_s_each);
-    std::vector<uint8_t> h_w2_w(kNumExperts * w2_w_each), h_w2_s(kNumExperts * w2_s_each);
-    for (auto& b : h_w1_w) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
-    for (auto& s : h_w1_s) s = static_cast<uint8_t>(120 + (rng.next_u32() % 5u));
-    for (auto& b : h_w2_w) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
-    for (auto& s : h_w2_s) s = static_cast<uint8_t>(118 + (rng.next_u32() % 5u));
+    const int32_t h_experts = g_quick_mode ? 16 : kNumExperts;
+    std::vector<uint8_t> h_w1_w(static_cast<size_t>(h_experts) * w1_w_each);
+    std::vector<uint8_t> h_w1_s(static_cast<size_t>(h_experts) * w1_s_each);
+    std::vector<uint8_t> h_w2_w(static_cast<size_t>(h_experts) * w2_w_each);
+    std::vector<uint8_t> h_w2_s(static_cast<size_t>(h_experts) * w2_s_each);
+    if (g_quick_mode) {
+        parallel_for(h_experts, [&](int32_t e) {
+            Rng erng(7077u ^ (static_cast<uint32_t>(e + 1) * 0x9E3779B9u));
+            uint32_t* w1p = reinterpret_cast<uint32_t*>(h_w1_w.data() + static_cast<size_t>(e) * w1_w_each);
+            for (size_t i = 0; i < w1_w_each / 4; ++i) w1p[i] = erng.next_u32();
+            uint8_t* s1p = h_w1_s.data() + static_cast<size_t>(e) * w1_s_each;
+            for (size_t i = 0; i < w1_s_each; ++i) s1p[i] = static_cast<uint8_t>(120 + (erng.next_u32() % 5u));
+            uint32_t* w2p = reinterpret_cast<uint32_t*>(h_w2_w.data() + static_cast<size_t>(e) * w2_w_each);
+            for (size_t i = 0; i < w2_w_each / 4; ++i) w2p[i] = erng.next_u32();
+            uint8_t* s2p = h_w2_s.data() + static_cast<size_t>(e) * w2_s_each;
+            for (size_t i = 0; i < w2_s_each; ++i) s2p[i] = static_cast<uint8_t>(118 + (erng.next_u32() % 5u));
+        }, 8);
+    } else {
+        for (auto& b : h_w1_w) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+        for (auto& s : h_w1_s) s = static_cast<uint8_t>(120 + (rng.next_u32() % 5u));
+        for (auto& b : h_w2_w) b = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+        for (auto& s : h_w2_s) s = static_cast<uint8_t>(118 + (rng.next_u32() % 5u));
+    }
 
     uint8_t *d_w1_w = nullptr, *d_w1_s = nullptr, *d_w2_w = nullptr, *d_w2_s = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_w1_w, h_w1_w.size()));
-    CUDA_CHECK(cudaMalloc(&d_w1_s, h_w1_s.size()));
-    CUDA_CHECK(cudaMalloc(&d_w2_w, h_w2_w.size()));
-    CUDA_CHECK(cudaMalloc(&d_w2_s, h_w2_s.size()));
+    const size_t full_w1_w = static_cast<size_t>(kNumExperts) * w1_w_each;
+    const size_t full_w1_s = static_cast<size_t>(kNumExperts) * w1_s_each;
+    const size_t full_w2_w = static_cast<size_t>(kNumExperts) * w2_w_each;
+    const size_t full_w2_s = static_cast<size_t>(kNumExperts) * w2_s_each;
+    CUDA_CHECK(cudaMalloc(&d_w1_w, full_w1_w));
+    CUDA_CHECK(cudaMalloc(&d_w1_s, full_w1_s));
+    CUDA_CHECK(cudaMalloc(&d_w2_w, full_w2_w));
+    CUDA_CHECK(cudaMalloc(&d_w2_s, full_w2_s));
     CUDA_CHECK(cudaMemcpy(d_w1_w, h_w1_w.data(), h_w1_w.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_w1_s, h_w1_s.data(), h_w1_s.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_w2_w, h_w2_w.data(), h_w2_w.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_w2_s, h_w2_s.data(), h_w2_s.size(), cudaMemcpyHostToDevice));
+    if (h_experts < kNumExperts) {
+        for (int32_t off = h_experts; off < kNumExperts; off += h_experts) {
+            const int32_t cnt = std::min(h_experts, kNumExperts - off);
+            CUDA_CHECK(cudaMemcpyAsync(d_w1_w + static_cast<size_t>(off) * w1_w_each, d_w1_w, static_cast<size_t>(cnt) * w1_w_each, cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(d_w1_s + static_cast<size_t>(off) * w1_s_each, d_w1_s, static_cast<size_t>(cnt) * w1_s_each, cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(d_w2_w + static_cast<size_t>(off) * w2_w_each, d_w2_w, static_cast<size_t>(cnt) * w2_w_each, cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(d_w2_s + static_cast<size_t>(off) * w2_s_each, d_w2_s, static_cast<size_t>(cnt) * w2_s_each, cudaMemcpyDeviceToDevice, nullptr));
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     std::vector<void*> hw1(kNumExperts), hs1(kNumExperts), hw2(kNumExperts), hs2(kNumExperts);
     for (int32_t e = 0; e < kNumExperts; ++e) {
@@ -1006,14 +1083,16 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
         auto got_out = gout.download();
 
         const int32_t sample_rows[] = {0, rows / 2, rows - 1};
-        std::vector<half> got_sub;
-        std::vector<double> ref_sub;
-        std::vector<half> act_row(kInter);
-        for (int32_t r : sample_rows) {
+        constexpr int32_t kNumSample = 3;
+        std::vector<half> got_sub(static_cast<size_t>(kNumSample) * kLatent);
+        std::vector<double> ref_sub(static_cast<size_t>(kNumSample) * kLatent, 0.0);
+        auto eval_sample_row = [&](int32_t si) {
+            const int32_t r = sample_rows[si];
             std::vector<double> acc(kLatent, 0.0);
+            std::vector<half> act_row(kInter);
             for (int32_t k = 0; k < kTopK; ++k) {
                 const int32_t rk = r * kTopK + k;
-                const int32_t eid = h_ids[rk];
+                const int32_t eid = h_ids[rk] % h_experts;
                 for (int32_t n = 0; n < kInter; ++n) {
                     const double y = d_clamped_sq_relu(
                         dot_row(h_w1_w.data() + static_cast<size_t>(eid) * w1_w_each,
@@ -1030,14 +1109,19 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
                 }
             }
             for (int32_t n = 0; n < kLatent; ++n) {
-                got_sub.push_back(got_out[static_cast<size_t>(r) * kLatent + n]);
-                ref_sub.push_back(acc[n]);
+                got_sub[static_cast<size_t>(si) * kLatent + n] = got_out[static_cast<size_t>(r) * kLatent + n];
+                ref_sub[static_cast<size_t>(si) * kLatent + n] = acc[n];
             }
+        };
+        if (g_quick_mode) {
+            parallel_for(kNumSample, eval_sample_row, kNumSample);
+        } else {
+            for (int32_t si = 0; si < kNumSample; ++si) eval_sample_row(si);
         }
         Err e = compare_f16_vs_f64(got_sub, ref_sub);
 
         const double total_bytes =
-            static_cast<double>(h_w1_w.size() + h_w1_s.size() + h_w2_w.size() + h_w2_s.size()) +
+            static_cast<double>(full_w1_w + full_w1_s + full_w2_w + full_w2_s) +
             static_cast<double>(hx.size() + total_rk * kInter * 2 + static_cast<size_t>(rows) * kLatent) * 2.0;
         RooflineMetrics rm = measure_roofline(3, 15, total_bytes, [&]() {
             ES_CHECK(es_nc_moe_mxfp4_w1_act_f16(
@@ -1083,7 +1167,8 @@ static int run_fp4tc_opt_in_child() {
     return WEXITSTATUS(status);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    nc_proof::parse_quick_arg(argc, argv);
     const char* env_fp4 = std::getenv("ES_NC_MOE_FP4TC");
     const bool parent_is_opt_out = (env_fp4 != nullptr && env_fp4[0] == '0' && env_fp4[1] == '\0');
     int fp4tc_rc = 0;

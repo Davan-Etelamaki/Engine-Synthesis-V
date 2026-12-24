@@ -389,14 +389,18 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 			client_only: true
 			summary: 'Attach active selection as a layer mask.'
 		},
+		ImageOpSchemaSpec{
+			op: 'stack.align', family: 'stack'
+			numeric_params: ['margin']
+			top_level_fields: ['target', 'h', 'v', 'margin']
+			client_only: true
+			summary: 'Align a layer horizontally/vertically within the canvas.'
+		},
 	]
 }
 
 pub fn is_canonical_server_op(op_name string) bool {
 	norm := op_name.trim_space().to_lower()
-	if norm.len == 0 {
-		return false
-	}
 	for spec in canonical_image_op_schemas() {
 		if spec.op == norm {
 			return spec.server_exec
@@ -407,9 +411,6 @@ pub fn is_canonical_server_op(op_name string) bool {
 
 pub fn is_canonical_editor_op(op_name string) bool {
 	norm := op_name.trim_space().to_lower()
-	if norm.len == 0 {
-		return false
-	}
 	for spec in canonical_image_op_schemas() {
 		if spec.op == norm {
 			return spec.server_exec || spec.client_only

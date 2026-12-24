@@ -859,7 +859,7 @@ run_cuda_proofs() {
             if [[ -n "${work_tmp}" ]]; then
                 cp_ff="${work_tmp}/fail_fast"
             fi
-            echo "[cuda-proofs] Running content-hashed CUDA proofs (arch=${cuda_arch}, compile@-P${jobs}, run@-P8)"
+            echo "[cuda-proofs] Running content-hashed CUDA proofs (arch=${cuda_arch}, compile@-P${jobs}, run@-P16)"
             "${runner_bin}" \
                 --repo "${root}" \
                 --mode cuda_proofs \
@@ -868,7 +868,7 @@ run_cuda_proofs() {
                 --work-tmp "${cp_tmp}" \
                 --fail-fast "${cp_ff}" \
                 --jobs "${jobs}" \
-                --run-jobs 8 \
+                --run-jobs 16 \
                 --local-cuda-dir "${local_cuda_dir}" \
                 --local-cuda-sha "${local_cuda_sha}" \
                 --cuda-arch "${cuda_arch}" \
@@ -1181,7 +1181,7 @@ _fv_run_gpu_tests_fast() {
     cc_mode="$(_fv_resolve_gpu_cc_mode "${v_bin}")"
     local runner_bin=""
     if runner_bin="$(_fv_ensure_test_runner 2>/dev/null)" && [[ -x "${runner_bin}" ]]; then
-        local gpu_run_jobs=4
+        local gpu_run_jobs=9
         if [[ -z "${local_cuda_dir}" ]]; then
             gpu_run_jobs="${jobs}"
         fi

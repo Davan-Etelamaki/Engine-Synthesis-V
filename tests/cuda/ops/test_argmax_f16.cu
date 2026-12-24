@@ -5,17 +5,17 @@
 
 namespace {
 
-static bool check_case(const char* name, int rows, int vocab, bool inject_tie_and_nan, int& fails) {
+static bool check_case(const char* name, int rows, int vocab, bool inject_tie_and_nan, const TestArgs& args, int& fails) {
     Xorshift32 rng(0xA16F1601u ^ (uint32_t)(rows * 131 + vocab));
     std::vector<half> h_logits((size_t)rows * (size_t)vocab);
     std::vector<int32_t> expected(rows, 0);
 
-    for (int r = 0; r < rows; ++r) {
+    auto build_row = [&](int r, Xorshift32& rrng) {
         half* row = h_logits.data() + (size_t)r * (size_t)vocab;
         for (int v = 0; v < vocab; ++v) {
-            row[v] = f32_to_f16(rng.next_f32(-6.0f, 6.0f));
+            row[v] = f32_to_f16(rrng.next_f32(-6.0f, 6.0f));
         }
-        int target = (int)(rng.next_u32() % (uint32_t)vocab);
+        int target = (int)(rrng.next_u32() % (uint32_t)vocab);
         row[target] = f32_to_f16(12.5f);
         if (inject_tie_and_nan && vocab >= 16) {
             int tie_hi = (target + 7) % vocab;
@@ -36,6 +36,17 @@ static bool check_case(const char* name, int rows, int vocab, bool inject_tie_an
             }
         }
         expected[r] = (best_i >= 0) ? best_i : 0;
+    };
+
+    if (!args.bench && rows >= 8) {
+        parallel_for(rows, [&](int32_t r) {
+            Xorshift32 rrng(0xA16F1601u ^ (uint32_t)(rows * 131 + vocab) ^ ((uint32_t)(r + 1) * 0x9E3779B9u));
+            build_row(r, rrng);
+        }, 8);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            build_row(r, rng);
+        }
     }
 
     law33::GuardedBuf<half> d_logits(h_logits.size());
@@ -56,7 +67,7 @@ static bool check_case(const char* name, int rows, int vocab, bool inject_tie_an
         }
     }
     const double bytes_moved = (double)h_logits.size() * sizeof(half) + (double)rows * sizeof(int32_t);
-    const law33::RooflineMetrics rm = law33::measure_roofline(2, 5, bytes_moved, [&]() {
+    const law33::RooflineMetrics rm = law33::measure_roofline(args.bench ? 2 : 1, args.bench ? 5 : 2, bytes_moved, [&]() {
         ES_CHECK(es_argmax_f16_rows(d_logits.ptr(), d_out.ptr(), rows, vocab, nullptr));
     });
     const bool bench_canary_ok = d_out.verify_canaries(name);
@@ -73,14 +84,14 @@ int main(int argc, char** argv) {
     std::printf("=== test_argmax_f16 (%s) ===\n", args.bench ? "bench" : "quick");
     int fails = 0;
 
-    check_case("argmax_f16_rows1_v248320", 1, 248320, true, fails);
-    check_case("argmax_f16_rows4_v248320", 4, 248320, true, fails);
-    check_case("argmax_f16_rows8_v248320", 8, 248320, false, fails);
-    check_case("argmax_f16_rows128_v248320", 128, 248320, true, fails);
-    check_case("argmax_f16_rows256_v248320", 256, 248320, true, fails);
-    check_case("argmax_f16_rows512_v248320", 512, 248320, true, fails);
-    check_case("argmax_f16_rows4_v5003_unaligned", 4, 5003, true, fails);
-    check_case("argmax_f16_rows4_v127_small", 4, 127, true, fails);
+    check_case("argmax_f16_rows1_v248320", 1, 248320, true, args, fails);
+    check_case("argmax_f16_rows4_v248320", 4, 248320, true, args, fails);
+    check_case("argmax_f16_rows8_v248320", 8, 248320, false, args, fails);
+    check_case("argmax_f16_rows128_v248320", 128, 248320, true, args, fails);
+    check_case("argmax_f16_rows256_v248320", 256, 248320, true, args, fails);
+    check_case("argmax_f16_rows512_v248320", 512, 248320, true, args, fails);
+    check_case("argmax_f16_rows4_v5003_unaligned", 4, 5003, true, args, fails);
+    check_case("argmax_f16_rows4_v127_small", 4, 127, true, args, fails);
 
     law33::GuardedBuf<int32_t> d_dummy(1);
     d_dummy.poison_and_verify();

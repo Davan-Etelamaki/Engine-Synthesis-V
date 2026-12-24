@@ -138,13 +138,23 @@ void ref_paged_attn_wide_row_f32(
         }
     }
 
-    std::vector<float> kv(head_dim), vv(head_dim), acc(head_dim);
-    for (int32_t qh = 0; qh < num_q_heads; ++qh) {
-        const int32_t kvh = qh / g_ratio;
-        const half* q_ptr = q_row + static_cast<size_t>(qh) * head_dim;
+    std::vector<float> kv(head_dim), vv(head_dim);
+    std::vector<float> q_f32(static_cast<size_t>(g_ratio) * head_dim);
+    std::vector<float> acc(static_cast<size_t>(g_ratio) * head_dim);
+    std::vector<float> m_max(static_cast<size_t>(g_ratio));
+    std::vector<float> l_sum(static_cast<size_t>(g_ratio));
+
+    for (int32_t kvh = 0; kvh < num_kv_heads; ++kvh) {
+        for (int32_t g = 0; g < g_ratio; ++g) {
+            const int32_t qh = kvh * g_ratio + g;
+            const half* q_ptr = q_row + static_cast<size_t>(qh) * head_dim;
+            for (int32_t d = 0; d < head_dim; ++d) {
+                q_f32[static_cast<size_t>(g) * head_dim + d] = f16_to_f32(q_ptr[d]);
+            }
+            m_max[g] = -1e30f;
+            l_sum[g] = 0.0f;
+        }
         std::fill(acc.begin(), acc.end(), 0.0f);
-        float m_max = -1e30f;
-        float l_sum = 0.0f;
 
         for (int32_t p : active_pages) {
             const int32_t phys = block_table[p];
@@ -183,26 +193,34 @@ void ref_paged_attn_wide_row_f32(
                     }
                 }
 
-                float dot = 0.0f;
-                for (int32_t d = 0; d < head_dim; ++d) {
-                    dot += f16_to_f32(q_ptr[d]) * kv[d];
+                for (int32_t g = 0; g < g_ratio; ++g) {
+                    const float* qg = q_f32.data() + static_cast<size_t>(g) * head_dim;
+                    float* accg = acc.data() + static_cast<size_t>(g) * head_dim;
+                    float dot = 0.0f;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        dot += qg[d] * kv[d];
+                    }
+                    const float score = dot * sm_scale;
+                    const float m_new = std::max(m_max[g], score);
+                    const float alpha = std::exp(m_max[g] - m_new);
+                    const float w = std::exp(score - m_new);
+                    l_sum[g] = l_sum[g] * alpha + w;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        accg[d] = accg[d] * alpha + w * vv[d];
+                    }
+                    m_max[g] = m_new;
                 }
-                const float score = dot * sm_scale;
-                const float m_new = std::max(m_max, score);
-                const float alpha = std::exp(m_max - m_new);
-                const float w = std::exp(score - m_new);
-                l_sum = l_sum * alpha + w;
-                for (int32_t d = 0; d < head_dim; ++d) {
-                    acc[d] = acc[d] * alpha + w * vv[d];
-                }
-                m_max = m_new;
             }
         }
 
-        float* o_ptr = out_row + static_cast<size_t>(qh) * head_dim;
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        for (int32_t d = 0; d < head_dim; ++d) {
-            o_ptr[d] = acc[d] * inv_l;
+        for (int32_t g = 0; g < g_ratio; ++g) {
+            const int32_t qh = kvh * g_ratio + g;
+            float* o_ptr = out_row + static_cast<size_t>(qh) * head_dim;
+            const float* accg = acc.data() + static_cast<size_t>(g) * head_dim;
+            const float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            for (int32_t d = 0; d < head_dim; ++d) {
+                o_ptr[d] = accg[d] * inv_l;
+            }
         }
     }
 }
@@ -405,7 +423,7 @@ void run_wide_verify_case(
     CUDA_CHECK(cudaMemcpy(got.data(), d_out, q_n * sizeof(half), cudaMemcpyDeviceToHost));
 
     std::vector<float> ref(q_n, 0.0f);
-    for (int32_t r = 0; r < rows; ++r) {
+    auto eval_row = [&](int32_t r) {
         ref_paged_attn_wide_row_f32(
             h_q.data() + static_cast<size_t>(r) * num_q_heads * kv.head_dim,
             kv.h_knv, kv.h_ksc, kv.h_kmean, kv.h_vnv, kv.h_vsc, kv.h_fp16, kv.h_live_slots,
@@ -413,6 +431,11 @@ void run_wide_verify_case(
             num_q_heads, kv.num_kv_heads, kv.head_dim, kv.page_size, sm_scale,
             topk_list ? topk_list->data() : nullptr, top_k, local_tail_pages,
             ref.data() + static_cast<size_t>(r) * num_q_heads * kv.head_dim);
+    };
+    if (!args.bench) {
+        parallel_for(rows, eval_row, 8);
+    } else {
+        for (int32_t r = 0; r < rows; ++r) eval_row(r);
     }
 
     if (gated_had) {

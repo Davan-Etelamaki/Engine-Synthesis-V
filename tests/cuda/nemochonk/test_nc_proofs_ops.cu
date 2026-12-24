@@ -1156,7 +1156,8 @@ static void test_router_defer_sigmoid_and_extremes() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    nc_proof::parse_quick_arg(argc, argv);
     print_vram_header("test_nc_proofs_ops");
     run_canary_self_test();
     test_layernorm_inplace();

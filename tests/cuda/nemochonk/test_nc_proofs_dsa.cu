@@ -385,24 +385,28 @@ static void test_dsa_indexer_topk_nan_ties_and_393k() {
         for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
 
         std::vector<half> hk(static_cast<size_t>(kv_len) * d_idx);
-        for (size_t i = 0; i < hk.size(); ++i) {
-            hk[i] = f32_to_h(rng.uniform(-0.25f, 0.25f));
-        }
-
         const float w_scale = 1.0f / std::sqrt(static_cast<float>(h_idx * d_idx));
         std::vector<std::pair<float, int32_t>> ref_scores(kv_len);
-        for (int32_t j = 0; j < kv_len; ++j) {
+        auto score_j = [&](int32_t j) {
             float sc = 0.0f;
             const half* kv = hk.data() + static_cast<size_t>(j) * d_idx;
             for (int32_t h = 0; h < h_idx; ++h) {
-                float dot = 0.0f;
-                const half* qv = hq.data() + h * d_idx;
-                for (int32_t d = 0; d < d_idx; ++d) {
-                    dot += __half2float(kv[d]) * __half2float(qv[d]);
-                }
+                float dot = 0.0f; const half* qv = hq.data() + h * d_idx;
+                for (int32_t d = 0; d < d_idx; ++d) dot += __half2float(kv[d]) * __half2float(qv[d]);
                 sc += (__half2float(hw[h]) * w_scale) * (dot > 0.0f ? dot : 0.0f);
             }
             ref_scores[j] = {sc, j};
+        };
+        if (g_quick_mode) {
+            parallel_for(kv_len, [&](int32_t j) {
+                Rng lrng(9009u ^ (static_cast<uint32_t>(j + 1) * 0x9E3779B9u));
+                half* kv = hk.data() + static_cast<size_t>(j) * d_idx;
+                for (int32_t d = 0; d < d_idx; ++d) kv[d] = f32_to_h(lrng.uniform(-0.25f, 0.25f));
+                score_j(j);
+            }, 8);
+        } else {
+            for (size_t i = 0; i < hk.size(); ++i) hk[i] = f32_to_h(rng.uniform(-0.25f, 0.25f));
+            for (int32_t j = 0; j < kv_len; ++j) score_j(j);
         }
         std::partial_sort(
             ref_scores.begin(), ref_scores.begin() + topk, ref_scores.end(),
@@ -1221,12 +1225,14 @@ static void test_dsa_4k_prefill_preserves_decode_graph() {
 }
 static void quant_host_fp8(const std::vector<half>& src, int32_t rows, int32_t dim, std::vector<uint8_t>& dst, std::vector<float>& sc) {
     dst.assign(static_cast<size_t>(rows) * dim, 0u); sc.assign(static_cast<size_t>(rows), 1e-6f);
-    for (int32_t r = 0; r < rows; ++r) {
+    auto do_row = [&](int32_t r) {
         float amax = 0.0f; const size_t base = static_cast<size_t>(r) * dim;
         for (int32_t d = 0; d < dim; ++d) { const float v = __half2float(src[base + d]); if (std::isfinite(v)) amax = std::max(amax, std::fabs(v)); }
         const float s = es_nc_dsa_fp8::nc_compute_row_scale(amax), inv = 1.0f / s; sc[r] = s;
         for (int32_t d = 0; d < dim; ++d) { const float v = __half2float(src[base + d]); dst[base + d] = es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(std::isfinite(v) ? v * inv : 0.0f); }
-    }
+    };
+    if (g_quick_mode && rows >= 1024) parallel_for(rows, do_row, 8);
+    else for (int32_t r = 0; r < rows; ++r) do_row(r);
 }
 static void test_dsa_fp8_poison_and_kv_append() {
     GuardedBuf<uint8_t> ubuf(256); ubuf.poison_and_verify(0x03u);
@@ -1320,8 +1326,9 @@ static void test_dsa_mqa_and_fp8_attn_proofs() {
     for (int32_t kv_len : {24576, 393216}) {
         std::vector<half> hq(q_h * hd), hk(static_cast<size_t>(kv_len) * hd), hv(static_cast<size_t>(kv_len) * hd);
         for (auto& v : hq) v = f32_to_h(rng.uniform(-0.35f, 0.35f));
-        for (size_t i = 0; i < hk.size(); ++i) hk[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 7 % 29) - 14) * 0.02f);
-        for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 11 % 31) - 15) * 0.02f);
+        auto fill_kv = [&](int32_t r) { const size_t base = static_cast<size_t>(r) * hd; for (int32_t d = 0; d < hd; ++d) { const size_t i = base + d; hk[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 7 % 29) - 14) * 0.02f); hv[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 11 % 31) - 15) * 0.02f); } };
+        if (g_quick_mode) parallel_for(kv_len, fill_kv, 8);
+        else for (int32_t r = 0; r < kv_len; ++r) fill_kv(r);
         std::vector<int32_t> hidx(topk); for (int32_t j = 0; j < topk; ++j) hidx[j] = (j * (kv_len / topk)) % kv_len;
         std::vector<uint8_t> hk8, hv8; std::vector<float> hks, hvs; quant_host_fp8(hk, kv_len, hd, hk8, hks); quant_host_fp8(hv, kv_len, hd, hv8, hvs);
         GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), go16(hq.size()), go8(hq.size());
@@ -1410,7 +1417,8 @@ static void test_dsa_fp8_indexer_4k_h16_and_393k() {
     for (int32_t kv_len : {24576, 393216}) {
         const int32_t h_idx = 4; std::vector<half> hq(h_idx * d_idx), hw(h_idx), hk(static_cast<size_t>(kv_len) * d_idx);
         for (auto& v : hq) v = f32_to_h(rng.uniform(-0.5f, 0.5f)); for (auto& v : hw) v = f32_to_h(rng.uniform(0.3f, 1.0f));
-        for (int32_t j = 0; j < kv_len; ++j) { const float amp = ((j % 64) == 0) ? 1.5f : 0.25f; for (int32_t d = 0; d < d_idx; ++d) hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(rng.uniform(-amp, amp)); }
+        if (g_quick_mode) { parallel_for(kv_len, [&](int32_t j) { Rng lrng(7301u ^ (static_cast<uint32_t>(j + 1) * 0x9E3779B9u)); const float amp = ((j % 64) == 0) ? 1.5f : 0.25f; for (int32_t d = 0; d < d_idx; ++d) hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(lrng.uniform(-amp, amp)); }, 8); }
+        else { for (int32_t j = 0; j < kv_len; ++j) { const float amp = ((j % 64) == 0) ? 1.5f : 0.25f; for (int32_t d = 0; d < d_idx; ++d) hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(rng.uniform(-amp, amp)); } }
         std::vector<uint8_t> hk8; std::vector<float> hks; quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
         GuardedBuf<half> gq(hq.size()), gw(hw.size()), gk16(hk.size()); GuardedBuf<uint8_t> gk8(hk8.size()); GuardedBuf<float> gks(hks.size()); GuardedBuf<int32_t> go16(topk), go8(topk);
         gq.upload(hq); gw.upload(hw); gk16.upload(hk); gk8.upload(hk8); gks.upload(hks);
@@ -1466,7 +1474,8 @@ static void test_dsa_fp8_graph_capture_24k_and_4k_pf() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    nc_proof::parse_quick_arg(argc, argv);
     print_vram_header("test_nc_proofs_dsa");
     run_canary_self_test();
     test_dsa_prewarm_and_graph_capture_24k();

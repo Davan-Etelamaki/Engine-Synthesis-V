@@ -858,6 +858,7 @@ fn test_diff_ext_new_wrappers_gpu() {
 			}
 			assert memcpy_sync(d_ts_curr, hc.data, u64(ts_n * 4), cuda_memcpy_host_to_device) == 0
 			assert diff_taylorseer_record_f32(unsafe { &f32(d_ts_curr) }, unsafe { &f32(d_ts_ring) }, kf, ts_gap, ts_n, stream) == 0
+			assert stream_synchronize(stream) == 0
 		}
 		assert diff_taylorseer_forecast_f32(unsafe { &f32(d_ts_ring) }, unsafe { &f32(d_ts_out) }, 2, 1, ts_n, stream) == 0
 		assert stream_synchronize(stream) == 0

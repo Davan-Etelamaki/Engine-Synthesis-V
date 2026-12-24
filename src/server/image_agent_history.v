@@ -19,9 +19,6 @@ fn agent_working_layer_meta_locked(s &ImageAgentSession) (string, int, int) {
 fn parse_client_layers_for_studio_state(s &ImageAgentSession) (string, string) {
 	raw := s.client_layers_json.trim_space()
 	mut active_id := s.client_active_layer_id.trim_space()
-	if raw.len == 0 || raw == '[]' {
-		return '[]', active_id
-	}
 	dec := json2.decode[json2.Any](raw) or { return '[]', active_id }
 	if dec !is []json2.Any {
 		return '[]', active_id
@@ -38,7 +35,7 @@ fn parse_client_layers_for_studio_state(s &ImageAgentSession) (string, string) {
 		im := item.as_map()
 		layer := parse_single_agent_client_layer(im)
 		is_active := layer.active || (active_id.len > 0 && layer.id == active_id)
-		if is_active && active_id.len == 0 && layer.id.len > 0 {
+		if is_active && active_id.len == 0 {
 			active_id = layer.id
 		}
 		rows << '{"id":${jstr(layer.id)},"name":${jstr(layer.name)},"kind":${jstr(layer.kind)},"visible":${layer.visible},"opacity":${layer.opacity:.3f},"blend":${jstr(layer.blend)},"active":${is_active},"is_base":${layer.is_base},"is_base_mask":${layer.is_base_mask},"clip":${layer.clip},"has_mask":${layer.has_mask},"agent_layer_id":${jstr(layer.agent_layer_id)}}'
@@ -62,7 +59,11 @@ fn build_agent_studio_state_json(s &ImageAgentSession) string {
 		staged_rows << '{"id":${jstr(st.layer_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"dims":"${st.width}x${st.height}","active":${is_active}}'
 	}
 	layers_json, active_layer_id := parse_client_layers_for_studio_state(s)
-	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
+	mut snap_rows := []string{cap: s.client_snapshot_names.len}
+	for sn in s.client_snapshot_names {
+		snap_rows << jstr(sn)
+	}
+	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"snapshot_names":[${snap_rows.join(',')}],"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
 }
 
 fn is_sel_clear_op_sequence(ops []diffusion.ImageOpItem) bool {
@@ -137,9 +138,18 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	mut params_json := '{}'
+	mut saved_snap_name := ''
 	if pv := args_map['params'] {
 		if pv is map[string]json2.Any {
 			params_json = pv.json_str()
+			if action == 'snapshot_save' {
+				pm := pv.as_map()
+				if nv := pm['name'] {
+					if nv !is json2.Null {
+						saved_snap_name = sanitize_agent_snapshot_name(nv.str())
+					}
+				}
+			}
 		} else if pv !is json2.Null {
 			return ImageAgentToolOutcome{
 				ok:          false
@@ -155,6 +165,9 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 		s.mask_b64 = ''
 		s.selection_coverage = 0.0
 		s.canvas_epoch++
+	} else if action == 'snapshot_save' && saved_snap_name.len > 0
+		&& saved_snap_name !in s.client_snapshot_names && s.client_snapshot_names.len < 32 {
+		s.client_snapshot_names << saved_snap_name
 	}
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()

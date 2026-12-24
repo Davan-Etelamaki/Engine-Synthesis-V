@@ -69,11 +69,17 @@ struct FileHashEntry {
 }
 
 struct TestJob {
-	idx           int
-	tfile         string
-	bin_path      string
-	cc_tier       string
-	exclusive_gpu bool
+	idx              int
+	tfile            string
+	bin_path         string
+	cc_tier          string
+	exclusive_gpu    bool
+	bundle_pkg       string
+	bundle_mod       string
+	bundle_files     []string
+	proof_sym_ids    []string
+	proof_takes_args []bool
+	proof_obj_paths  []string
 }
 
 struct TestResult {
@@ -102,12 +108,13 @@ struct RunnerState {
 	has_lld    bool
 mut:
 	q_mu        &sync.Mutex = sync.new_mutex()
-	out_mu      &sync.Mutex = sync.new_mutex()
-	excl_mu     &sync.Mutex = sync.new_mutex()
-	run_sem     &sync.Semaphore
-	next_idx    int
-	failed      bool
-	results     []TestResult
+	out_mu           &sync.Mutex = sync.new_mutex()
+	excl_mu          &sync.Mutex = sync.new_mutex()
+	run_sem          &sync.Semaphore
+	next_idx         int
+	failed           bool
+	active_tmp_files map[string]bool
+	results          []TestResult
 	hits        int
 	misses      int
 	sum_comp_ms i64
@@ -119,8 +126,7 @@ fn bytes_need_exclusive_gpu(data []u8) bool {
 		return false
 	}
 	s := unsafe { tos(data.data, data.len) }
-	return s.contains('mem_get_info') || s.contains('VRAM leak') || s.contains('free_vram')
-		|| s.contains('vram_free')
+	return s.contains('mem_get_info') || s.contains('free_vram') || s.contains('vram_free')
 }
 
 fn hash_file_fast(abs_path string) !(string, []string, bool) {
@@ -203,7 +209,8 @@ fn walk_collect(base_dir string, prefix string, exts []string, mut out []string)
 	}
 	entries := os.ls(base_dir) or { return }
 	for name in entries {
-		if name.starts_with('.') {
+		if name.starts_with('.') || name.starts_with('_es_gpu_bundle_')
+			|| name.starts_with('_es_bundle_') {
 			continue
 		}
 		full := os.join_path(base_dir, name)
@@ -603,13 +610,42 @@ fn (mut st RunnerState) compile_cuda_proof(job TestJob, worker_id int) (bool, i6
 
 fn (mut st RunnerState) compile_test(job TestJob, worker_id int) (bool, i64, string) {
 	if st.cfg.mode == 'cuda_proofs' {
+		if job.bundle_files.len > 1 {
+			return st.compile_cuda_proof_bundle(job, worker_id)
+		}
 		return st.compile_cuda_proof(job, worker_id)
 	}
 	sw := time.new_stopwatch()
-	slug := job.tfile.replace('/', '__')
+	slug := job.tfile.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
 	vtmp := os.join_path(st.cfg.work_tmp, 'vt_${st.cfg.mode}_${worker_id}_${job.idx}')
 	os.mkdir_all(vtmp) or {}
 	tmp_bin := os.join_path(st.cfg.cache_dir, '.tmp.${slug}.${os.getpid()}.${job.idx}')
+	mut target_v_file := job.tfile
+	mut temp_bundle_abs := ''
+	if job.bundle_files.len > 1 {
+		src_text := assemble_gpu_bundle_source(st.cfg.repo, job.bundle_mod, job.bundle_files) or {
+			os.rmdir_all(vtmp) or {}
+			return false, sw.elapsed().milliseconds(), 'bundle assemble failed: ${err}'
+		}
+		bundle_rel := os.join_path(job.bundle_pkg, '_es_bundle_${os.getpid()}_${worker_id}_${job.idx}_test.v')
+		temp_bundle_abs = os.join_path(st.cfg.repo, bundle_rel)
+		os.write_file(temp_bundle_abs, src_text) or {
+			os.rmdir_all(vtmp) or {}
+			return false, sw.elapsed().milliseconds(), 'bundle write failed: ${err}'
+		}
+		st.q_mu.lock()
+		st.active_tmp_files[temp_bundle_abs] = true
+		st.q_mu.unlock()
+		target_v_file = bundle_rel
+	}
+	defer {
+		if temp_bundle_abs.len > 0 {
+			os.rm(temp_bundle_abs) or {}
+			st.q_mu.lock()
+			st.active_tmp_files.delete(temp_bundle_abs)
+			st.q_mu.unlock()
+		}
+	}
 	env := build_gpu_env(st.base_env, if st.cfg.mode == 'gpu' {
 		st.cfg.local_cuda_dir
 	} else {
@@ -662,7 +698,7 @@ fn (mut st RunnerState) compile_test(job TestJob, worker_id int) (bool, i64, str
 		args << 'src:@vlib:@vmodules'
 		args << '-o'
 		args << tmp_bin
-		args << job.tfile
+		args << target_v_file
 
 		rc, out := run_proc_capture(st.cfg.v_bin, args, st.cfg.repo, env)
 		last_rc = rc
@@ -778,7 +814,13 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 			return
 		}
 		st.out_mu.lock()
-		println('PASS [test] ${job.tfile}')
+		if job.bundle_files.len > 1 {
+			for mf in job.bundle_files {
+				println('PASS [test] ${mf}')
+			}
+		} else {
+			println('PASS [test] ${job.tfile}')
+		}
 		st.results[idx] = TestResult{
 			tfile:      job.tfile
 			cc_tier:    job.cc_tier
@@ -923,9 +965,9 @@ fn parse_args(args []string) !RunnerConfig {
 	}
 	if cfg.run_jobs < 1 {
 		cfg.run_jobs = if cfg.mode == 'gpu' {
-			1
+			9
 		} else if cfg.mode == 'cuda_proofs' {
-			8
+			16
 		} else {
 			cfg.jobs
 		}
@@ -1061,21 +1103,101 @@ fn main() {
 		(os.find_abs_path_of_executable('gcc') or { '' }).len > 0
 	}
 	timings := load_timings(cfg.cache_dir)
-	test_files = order_lpt(test_files, cfg.mode, file_excl_gpu, timings)
 	mut jobs_list := []TestJob{cap: test_files.len}
-	for idx, tfile in test_files {
-		tkey := '${cfg.mode}:${tfile}'
-		mut job_cc_tier := if cfg.mode == 'cuda_proofs' { 'nvcc_o3' } else { cfg.cc_mode }
-		if has_gcc {
-			if rec := timings[tkey] {
-				if rec.cc_tier == 'gcc_o2' || rec.run_ms >= auto_o2_threshold_ms {
+	if cfg.mode == 'gpu' {
+		specs := plan_gpu_bundles(cfg.repo, test_files, file_excl_gpu, timings)
+		for idx, spec in specs {
+			is_bundle := spec.files.len > 1
+			mut job_cc_tier := cfg.cc_mode
+			if has_gcc {
+				if cfg.local_cuda_dir.len > 0 {
 					job_cc_tier = 'gcc_o2'
+				} else if rec := timings['gpu:${spec.label}'] {
+					if rec.cc_tier == 'gcc_o2' || rec.run_ms >= auto_o2_threshold_ms {
+						job_cc_tier = 'gcc_o2'
+					}
 				}
 			}
+			// Transitive closure of local packages reachable from spec.pkg + all member imports.
+			mut visited := map[string]bool{}
+			mut queue := []string{cap: 16}
+			visited[spec.pkg] = true
+			queue << spec.pkg
+			for mf in spec.files {
+				for imp in file_imports[mf] {
+					if target := mod_to_pkg[imp] {
+						if !visited[target] {
+							visited[target] = true
+							queue << target
+						}
+					}
+				}
+			}
+			mut qi := 0
+			for qi < queue.len {
+				cur := queue[qi]
+				qi++
+				for imp in pkg_imports[cur] {
+					if target := mod_to_pkg[imp] {
+						if !visited[target] {
+							visited[target] = true
+							queue << target
+						}
+					}
+				}
+			}
+			queue.sort()
+			mut key_sb := strings.new_builder(1024)
+			key_sb.write_string(if is_bundle { 'es_gpu_bundle_v1\n' } else { 'es_test_runner_v1\n' })
+			key_sb.write_string(cfg.v_bin)
+			key_sb.write_u8(`:`)
+			key_sb.write_string(compiler_ver)
+			key_sb.write_u8(`\n`)
+			key_sb.write_string(cfg.mode)
+			key_sb.write_u8(`:`)
+			key_sb.write_string(job_cc_tier)
+			key_sb.write_u8(`\n`)
+			key_sb.write_string(cfg.local_cuda_dir)
+			key_sb.write_u8(`:`)
+			key_sb.write_string(cfg.local_cuda_sha)
+			key_sb.write_u8(`\n`)
+			key_sb.write_string(shared_c_hash)
+			key_sb.write_u8(`\n`)
+			for mf in spec.files {
+				key_sb.write_string(mf)
+				key_sb.write_u8(`:`)
+				key_sb.write_string(file_hash[mf])
+				key_sb.write_u8(`\n`)
+			}
+			for p in queue {
+				if ph := pkg_hash[p] {
+					key_sb.write_string(p)
+					key_sb.write_u8(`:`)
+					key_sb.write_string(ph)
+					key_sb.write_u8(`\n`)
+				}
+			}
+			key_hex := sha256.sum(key_sb.str().bytes()).hex()
+			slug := spec.label.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
+			bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
+			jobs_list << TestJob{
+				idx:           idx
+				tfile:         spec.label
+				bin_path:      bin_path
+				cc_tier:       job_cc_tier
+				exclusive_gpu: spec.excl_gpu
+				bundle_pkg:    spec.pkg
+				bundle_mod:    spec.mod_name
+				bundle_files:  if is_bundle { spec.files } else { []string{} }
+			}
 		}
-		mut key_sb := strings.new_builder(512)
-		if cfg.mode == 'cuda_proofs' {
-			key_sb.write_string('es_cuda_proof_v1\n')
+	} else if cfg.mode == 'cuda_proofs' {
+		specs := plan_cuda_proof_bundles(cfg.repo, test_files, timings)
+		obj_dir := os.join_path(cfg.repo, '.v3cache', 'cuda_proof_objs')
+		for idx, spec in specs {
+			is_bundle := spec.files.len > 1
+			mut key_sb := strings.new_builder(1024)
+			key_sb.write_string(if is_bundle { 'es_cuda_proof_bundle_v2\n' } else { 'es_cuda_proof_v1\n' })
 			key_sb.write_string(nvcc_bin)
 			key_sb.write_u8(`:`)
 			key_sb.write_string(compiler_ver)
@@ -1088,11 +1210,61 @@ fn main() {
 			key_sb.write_u8(`\n`)
 			key_sb.write_string(shared_c_hash)
 			key_sb.write_u8(`\n`)
-			key_sb.write_string(tfile)
-			key_sb.write_u8(`:`)
-			key_sb.write_string(file_hash[tfile])
-			key_sb.write_u8(`\n`)
-		} else {
+			mut obj_paths := []string{cap: if is_bundle { spec.files.len } else { 0 }}
+			for mi, mf in spec.files {
+				key_sb.write_string(mf)
+				key_sb.write_u8(`:`)
+				key_sb.write_string(file_hash[mf])
+				key_sb.write_u8(`\n`)
+				if is_bundle {
+					mut ok_sb := strings.new_builder(256)
+					ok_sb.write_string('es_cuda_proof_obj_v1\n')
+					ok_sb.write_string(nvcc_bin)
+					ok_sb.write_u8(`:`)
+					ok_sb.write_string(compiler_ver)
+					ok_sb.write_u8(`\n`)
+					ok_sb.write_string(cfg.cuda_arch)
+					ok_sb.write_u8(`\n`)
+					ok_sb.write_string(shared_c_hash)
+					ok_sb.write_u8(`\n`)
+					ok_sb.write_string(spec.sym_ids[mi])
+					ok_sb.write_u8(`:`)
+					ok_sb.write_string(mf)
+					ok_sb.write_u8(`:`)
+					ok_sb.write_string(file_hash[mf])
+					ok_sb.write_u8(`\n`)
+					ok_hex := sha256.sum(ok_sb.str().bytes()).hex()
+					mslug := mf.replace('/', '__')
+					obj_paths << os.join_path(obj_dir, '${mslug}.${ok_hex[..32]}.o')
+				}
+			}
+			key_hex := sha256.sum(key_sb.str().bytes()).hex()
+			slug := spec.label.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
+			bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
+			jobs_list << TestJob{
+				idx:              idx
+				tfile:            spec.label
+				bin_path:         bin_path
+				cc_tier:          'nvcc_o3'
+				bundle_files:     if is_bundle { spec.files } else { []string{} }
+				proof_sym_ids:    if is_bundle { spec.sym_ids } else { []string{} }
+				proof_takes_args: if is_bundle { spec.takes_args } else { []bool{} }
+				proof_obj_paths:  obj_paths
+			}
+		}
+	} else {
+		test_files = order_lpt(test_files, cfg.mode, file_excl_gpu, timings)
+		for idx, tfile in test_files {
+			tkey := '${cfg.mode}:${tfile}'
+			mut job_cc_tier := cfg.cc_mode
+			if has_gcc {
+				if rec := timings[tkey] {
+					if rec.cc_tier == 'gcc_o2' || rec.run_ms >= auto_o2_threshold_ms {
+						job_cc_tier = 'gcc_o2'
+					}
+				}
+			}
+			mut key_sb := strings.new_builder(512)
 			pkg := os.dir(tfile)
 			// Transitive closure of local packages reachable from pkg + tfile imports.
 			mut visited := map[string]bool{}
@@ -1130,12 +1302,6 @@ fn main() {
 			key_sb.write_u8(`:`)
 			key_sb.write_string(job_cc_tier)
 			key_sb.write_u8(`\n`)
-			if cfg.mode == 'gpu' {
-				key_sb.write_string(cfg.local_cuda_dir)
-				key_sb.write_u8(`:`)
-				key_sb.write_string(cfg.local_cuda_sha)
-				key_sb.write_u8(`\n`)
-			}
 			key_sb.write_string(shared_c_hash)
 			key_sb.write_u8(`\n`)
 			key_sb.write_string(tfile)
@@ -1150,16 +1316,16 @@ fn main() {
 					key_sb.write_u8(`\n`)
 				}
 			}
-		}
-		key_hex := sha256.sum(key_sb.str().bytes()).hex()
-		slug := tfile.replace('/', '__')
-		bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
-		jobs_list << TestJob{
-			idx:           idx
-			tfile:         tfile
-			bin_path:      bin_path
-			cc_tier:       job_cc_tier
-			exclusive_gpu: file_excl_gpu[tfile] or { false }
+			key_hex := sha256.sum(key_sb.str().bytes()).hex()
+			slug := tfile.replace('/', '__')
+			bin_path := os.join_path(cfg.cache_dir, '${slug}.${key_hex[..32]}')
+			jobs_list << TestJob{
+				idx:           idx
+				tfile:         tfile
+				bin_path:      bin_path
+				cc_tier:       job_cc_tier
+				exclusive_gpu: file_excl_gpu[tfile] or { false }
+			}
 		}
 	}
 	hash_ms := hash_sw.elapsed().milliseconds()
@@ -1188,6 +1354,11 @@ fn main() {
 	threads.wait()
 
 	if st.is_failed() {
+		st.q_mu.lock()
+		for p, _ in st.active_tmp_files {
+			os.rm(p) or {}
+		}
+		st.q_mu.unlock()
 		exit(1)
 	}
 	save_timings(cfg.cache_dir, cfg.mode, timings, st.results, has_gcc, st.misses == 0)
@@ -1201,7 +1372,7 @@ fn main() {
 			o2_count++
 		}
 	}
-	println('[test_runner] mode=${cfg.mode} total=${jobs_list.len} hits=${st.hits} misses=${st.misses} o2=${o2_count} hash_ms=${hash_ms} compile_ms=${st.sum_comp_ms} run_ms=${st.sum_run_ms} wall_ms=${wall_ms}')
+	println('[test_runner] mode=${cfg.mode} total=${test_files.len} procs=${jobs_list.len} hits=${st.hits} misses=${st.misses} o2=${o2_count} hash_ms=${hash_ms} compile_ms=${st.sum_comp_ms} run_ms=${st.sum_run_ms} wall_ms=${wall_ms}')
 	mut slow := []TestResult{}
 	for r in st.results {
 		if r.ok && r.run_ms > cfg.slow_ms {

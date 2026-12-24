@@ -3934,6 +3934,8 @@ let imgStudioMaskBuf = null;
 let imgStudioMaskCtx = null;
 let imgStudioUndoStack = [];
 let imgStudioRedoStack = [];
+const IMG_STUDIO_MAX_SNAPSHOTS = 12;
+let imgStudioSnapshots = new Map();
 let imgStudioUserEditedSinceAgent = false;
 let imgStudioAgentApplyingAction = false;
 let imgStudioMaskDirty = true;
@@ -10698,6 +10700,100 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             clientMutated = true;
             out.appliedOps.push('stack.merge(' + lastId + ')');
         }
+        else if (opName === 'stack.align') {
+            const rawRef = String(op.layer || op.target || op.id || '').trim();
+            let tgt = rawRef ? imgStudioResolveLayerByIdOrName(rawRef, lastId) : null;
+            if (!tgt && !rawRef) {
+                tgt = imgStudioLayers.find((l) => l && l.id === imgStudioActiveLayerId && !l.isBase && !l.isBaseMask) || null;
+            }
+            if (!tgt) {
+                out.skippedOps.push('stack.align: target not found');
+                continue;
+            }
+            const c = tgt.isBase ? base : tgt.canvas;
+            const ctx = c ? c.getContext('2d') : null;
+            if (!c || !ctx || c.width <= 0 || c.height <= 0) {
+                out.skippedOps.push('stack.align: canvas unavailable');
+                continue;
+            }
+            const ap = (op.params && typeof op.params === 'object') ? op.params : op;
+            const rawH = String((op.h !== undefined ? op.h : (ap.h !== undefined ? ap.h : (op.horizontal !== undefined ? op.horizontal : ap.horizontal))) || '').trim().toLowerCase();
+            const rawV = String((op.v !== undefined ? op.v : (ap.v !== undefined ? ap.v : (op.vertical !== undefined ? op.vertical : ap.vertical))) || '').trim().toLowerCase();
+            const hAlign = (rawH === 'left' || rawH === 'center' || rawH === 'right') ? rawH : '';
+            const vAlign = (rawV === 'top' || rawV === 'middle' || rawV === 'center' || rawV === 'bottom') ? (rawV === 'center' ? 'middle' : rawV) : '';
+            if (!hAlign && !vAlign) {
+                out.skippedOps.push('stack.align: missing h/v alignment');
+                continue;
+            }
+            const cw = c.width;
+            const ch = c.height;
+            const rawMargin = op.margin !== undefined ? Number(op.margin) : (ap.margin !== undefined ? Number(ap.margin) : 0);
+            const marginVal = (Number.isFinite(rawMargin) && rawMargin > 0) ? rawMargin : 0;
+            const marginX = marginVal > 1 ? Math.min(Math.floor(cw * 0.4), Math.round(marginVal)) : Math.round(Math.min(0.4, marginVal) * cw);
+            const marginY = marginVal > 1 ? Math.min(Math.floor(ch * 0.4), Math.round(marginVal)) : Math.round(Math.min(0.4, marginVal) * ch);
+            const imgData = ctx.getImageData(0, 0, cw, ch);
+            const px = imgData.data;
+            let minX = cw;
+            let minY = ch;
+            let maxX = -1;
+            let maxY = -1;
+            for (let py = 0; py < ch; py++) {
+                const rowOff = py * cw * 4;
+                for (let pxIdx = 0; pxIdx < cw; pxIdx++) {
+                    if (px[rowOff + pxIdx * 4 + 3] > 8) {
+                        if (pxIdx < minX) minX = pxIdx;
+                        if (pxIdx > maxX) maxX = pxIdx;
+                        if (py < minY) minY = py;
+                        if (py > maxY) maxY = py;
+                    }
+                }
+            }
+            if (maxX < minX || maxY < minY) {
+                out.skippedOps.push('stack.align: layer is empty');
+                continue;
+            }
+            const boxW = maxX - minX + 1;
+            const boxH = maxY - minY + 1;
+            let dstX = minX;
+            let dstY = minY;
+            if (hAlign === 'left')
+                dstX = marginX;
+            else if (hAlign === 'center')
+                dstX = Math.round((cw - boxW) / 2);
+            else if (hAlign === 'right')
+                dstX = cw - marginX - boxW;
+            if (vAlign === 'top')
+                dstY = marginY;
+            else if (vAlign === 'middle')
+                dstY = Math.round((ch - boxH) / 2);
+            else if (vAlign === 'bottom')
+                dstY = ch - marginY - boxH;
+            const dx = Math.round(dstX - minX);
+            const dy = Math.round(dstY - minY);
+            if (dx !== 0 || dy !== 0) {
+                const tmp = document.createElement('canvas');
+                tmp.width = cw;
+                tmp.height = ch;
+                const tc = tmp.getContext('2d');
+                if (tc) {
+                    tc.drawImage(c, 0, 0);
+                    ctx.clearRect(0, 0, cw, ch);
+                    ctx.drawImage(tmp, dx, dy);
+                }
+                if (tgt.layerOp && tgt.layerOp.dst_region) {
+                    const clamp01 = (v) => Math.max(0, Math.min(1, v));
+                    tgt.layerOp.dst_region = {
+                        x1: clamp01((minX + dx) / cw),
+                        y1: clamp01((minY + dy) / ch),
+                        x2: clamp01((maxX + 1 + dx) / cw),
+                        y2: clamp01((maxY + 1 + dy) / ch),
+                    };
+                }
+            }
+            lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
+            out.appliedOps.push('stack.align(' + lastId + (hAlign ? ':' + hAlign : '') + (vAlign ? ':' + vAlign : '') + ')');
+        }
         else if (opName === 'stack.clip_mask') {
             const tgt = resolveTarget(op.layer || op.target || op.id);
             if (!tgt || tgt.isBase || tgt.isBaseMask) {
@@ -13373,6 +13469,55 @@ function imgStudioAgentHandleUiAction(ev) {
             summaryParts.push('layer ops unavailable');
         }
     }
+    else if (action === 'snapshot_save') {
+        const sanitizeSnapName = (raw, fallback) => {
+            const s = String(raw || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+            return s || fallback;
+        };
+        const snap = (typeof imgStudioCaptureCanvasSnapshot === 'function') ? imgStudioCaptureCanvasSnapshot() : null;
+        if (!snap) {
+            summaryParts.push('unavailable');
+        }
+        else {
+            const name = sanitizeSnapName(p.name, 'snap_' + (imgStudioSnapshots.size + 1));
+            if (imgStudioSnapshots.has(name))
+                imgStudioSnapshots.delete(name);
+            while (imgStudioSnapshots.size >= IMG_STUDIO_MAX_SNAPSHOTS) {
+                const oldestKey = imgStudioSnapshots.keys().next().value;
+                if (oldestKey === undefined)
+                    break;
+                imgStudioSnapshots.delete(oldestKey);
+            }
+            imgStudioSnapshots.set(name, snap);
+            summaryParts.push('saved:' + name);
+        }
+    }
+    else if (action === 'snapshot_restore') {
+        const name = String(p.name || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
+        const snap = name ? imgStudioSnapshots.get(name) : null;
+        if (!snap) {
+            summaryParts.push('not_found:' + (name || '(empty)'));
+        }
+        else if (typeof imgStudioRestoreCanvasSnapshot === 'function') {
+            if (typeof imgStudioPushUndo === 'function')
+                imgStudioPushUndo({ fromAgent: true });
+            imgStudioRestoreCanvasSnapshot(snap);
+            imgStudioUserEditedSinceAgent = false;
+            if (typeof imgStudioCompositeLayersPreview === 'function')
+                imgStudioCompositeLayersPreview();
+            if (typeof imgStudioRenderLayersList === 'function')
+                imgStudioRenderLayersList();
+            if (typeof imgStudioSyncUndoButtons === 'function')
+                imgStudioSyncUndoButtons();
+            summaryParts.push('restored:' + name);
+        }
+        else {
+            summaryParts.push('unavailable');
+        }
+    }
+    else if (action === 'snapshot_list') {
+        summaryParts.push('snapshots:' + Array.from(imgStudioSnapshots.keys()).join(','));
+    }
     else if (action === 'save_skill') {
         const saved = imgStudioAgentUpsertSessionSkill({
             id: p.id,
@@ -13717,6 +13862,7 @@ async function imgStudioAgentRun(opts) {
     body.redo_depth = Array.isArray(imgStudioRedoStack) ? imgStudioRedoStack.length : 0;
     body.active_layer_id = imgStudioActiveLayerId || '';
     body.client_skills = imgStudioAgentLoadSessionSkills();
+    body.snapshot_names = imgStudioSnapshots instanceof Map ? Array.from(imgStudioSnapshots.keys()) : [];
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)

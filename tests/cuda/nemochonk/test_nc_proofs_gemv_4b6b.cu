@@ -150,10 +150,9 @@ static std::vector<double> ref_mul24_gemv(
     }
 
     std::vector<double> out(static_cast<size_t>(rows) * static_cast<size_t>(out_n), 0.0);
-    std::vector<double> col_acc(static_cast<size_t>(rows) * 128u, 0.0);
 
-    for (int32_t nb = 0; nb < n_blocks; ++nb) {
-        std::fill(col_acc.begin(), col_acc.end(), 0.0);
+    auto do_nb = [&](int32_t nb) {
+        std::vector<double> col_acc(static_cast<size_t>(rows) * 128u, 0.0);
         for (int32_t kb = 0; kb < k_blocks; ++kb) {
             for (int32_t kt_loc = 0; kt_loc < 8; ++kt_loc) {
                 const int32_t kt = kb * 8 + kt_loc;
@@ -191,6 +190,11 @@ static std::vector<double> ref_mul24_gemv(
                 out[static_cast<size_t>(r) * out_n + nb * 128 + i] = v;
             }
         }
+    };
+    if (g_quick_mode && n_blocks >= 4) {
+        parallel_for(n_blocks, do_nb, 8);
+    } else {
+        for (int32_t nb = 0; nb < n_blocks; ++nb) do_nb(nb);
     }
     return out;
 }
@@ -972,13 +976,14 @@ static void test_pillar5_4k_graph_replay_dual_stream() {
         CUDA_CHECK(cudaStreamEndCapture(s0, &graph));
         CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
+        const int graph_iters = g_quick_mode ? 64 : 4096;
         auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < 4096; ++it) {
+        for (int it = 0; it < graph_iters; ++it) {
             CUDA_CHECK(cudaGraphLaunch(exec, s0));
         }
         CUDA_CHECK(cudaStreamSynchronize(s0));
         auto t1 = std::chrono::steady_clock::now();
-        double ms_per_iter = std::chrono::duration<double, std::milli>(t1 - t0).count() / 4096.0;
+        double ms_per_iter = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(graph_iters);
 
         CUDA_CHECK(cudaGraphExecDestroy(exec));
         CUDA_CHECK(cudaGraphDestroy(graph));
@@ -1112,10 +1117,11 @@ static void test_dense_pair_5pillars() {
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), na, gwb.cptr(), gyb.ptr(), nb, rows, k, s));
         CUDA_CHECK(cudaStreamEndCapture(s, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+        const int dp_iters = g_quick_mode ? 64 : 4096;
         auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < 4096; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
+        for (int it = 0; it < dp_iters; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
-        double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4096.0;
+        double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / static_cast<double>(dp_iters);
         CUDA_CHECK(cudaGraphExecDestroy(ex)); CUDA_CHECK(cudaGraphDestroy(gr)); CUDA_CHECK(cudaStreamDestroy(s));
         Err ega = compare_f16_bits(gya.download(), ref_ea), egb = compare_f16_bits(gyb.download(), ref_eb);
         Err eg{std::max(ega.max_abs, egb.max_abs), std::max(ega.rel_l2, egb.rel_l2), ega.has_nan_inf || egb.has_nan_inf};
@@ -1228,10 +1234,11 @@ static void test_gemm_4b6b_prefill_5pillars() {
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, 4, s));
         CUDA_CHECK(cudaStreamEndCapture(s, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+        const int gm_iters = g_quick_mode ? 64 : 4096;
         auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < 4096; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
+        for (int it = 0; it < gm_iters; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
-        double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4096.0;
+        double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / static_cast<double>(gm_iters);
         CUDA_CHECK(cudaGraphExecDestroy(ex)); CUDA_CHECK(cudaGraphDestroy(gr)); CUDA_CHECK(cudaStreamDestroy(s));
         Err eg = compare_f16_bits(gy.download(), ref_g);
         char note[64]; std::snprintf(note, sizeof(note), "4096 iters, %.4f ms/call bit-exact", ms_it);
@@ -1399,7 +1406,8 @@ static void test_lane9d_parity_and_extensions() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    nc_proof::parse_quick_arg(argc, argv);
     print_vram_header("test_nc_proofs_gemv_4b6b");
     run_canary_self_test();
     test_pillar5_unprewarmed_and_undersized_capture();
