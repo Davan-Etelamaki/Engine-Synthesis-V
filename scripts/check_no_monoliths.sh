@@ -4,6 +4,10 @@ trap 'echo "[check_no_monoliths] ERR at ${BASH_SOURCE[0]}:${LINENO}: ${BASH_COMM
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+fi
 BASELINE_FILE="${SCRIPT_DIR}/monolith_ratchet.baseline"
 
 UMBRELLA_MAX=100
@@ -104,23 +108,25 @@ run_check() {
         done < <(find "${root}/kernels/cuda" -type f -name '*.cu' | sort)
     fi
 
-    local f rel n allowed
-    for f in "${scan_files[@]}"; do
-        rel="${f#"${root}/"}"
-        n=$(wc -l < "${f}" | tr -d ' ')
-        if [[ "${n}" -gt "${RATCHET_LIMIT}" ]]; then
-            if [[ -n "${max_lines_map[${rel}]+x}" ]]; then
-                allowed="${max_lines_map[${rel}]}"
-                if [[ "${n}" -gt "${allowed}" ]]; then
-                    echo "FAIL: ratcheted monolith ${rel} grew from ${allowed} to ${n} lines (+$((n - allowed)))" >&2
+    if [[ "${#scan_files[@]}" -gt 0 ]]; then
+        local loc_line n rel allowed
+        while IFS=$'\t' read -r n f; do
+            [[ -n "${f}" ]] || continue
+            rel="${f#"${root}/"}"
+            if [[ "${n}" -gt "${RATCHET_LIMIT}" ]]; then
+                if [[ -n "${max_lines_map[${rel}]+x}" ]]; then
+                    allowed="${max_lines_map[${rel}]}"
+                    if [[ "${n}" -gt "${allowed}" ]]; then
+                        echo "FAIL: ratcheted monolith ${rel} grew from ${allowed} to ${n} lines (+$((n - allowed)))" >&2
+                        fail=1
+                    fi
+                else
+                    echo "FAIL: new monolith ${rel} has ${n} lines (limit ${RATCHET_LIMIT}, not in baseline)" >&2
                     fail=1
                 fi
-            else
-                echo "FAIL: new monolith ${rel} has ${n} lines (limit ${RATCHET_LIMIT}, not in baseline)" >&2
-                fail=1
             fi
-        fi
-    done
+        done < <(wc -l "${scan_files[@]}" | awk 'NF >= 2 && $2 != "total" { n = $1; $1 = ""; sub(/^[ \t]+/, ""); print n "\t" $0 }')
+    fi
 
     if [[ "${fail}" -ne 0 ]]; then
         return 1
@@ -251,5 +257,32 @@ done
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     run_self_test
 else
-    run_check "${REPO_ROOT}" "${BASELINE_FILE}"
+    nm_cache_hash=""
+    if [[ -d "${REPO_ROOT}" && -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        nm_root_abs="$(cd "${REPO_ROOT}" && pwd)"
+        nm_self_hash="$(gate_cache_hash_files "${SCRIPT_DIR}" "check_no_monoliths.sh" "lib/gate_cache.sh" "${BASELINE_FILE}")" || nm_self_hash=""
+        if [[ -n "${nm_self_hash}" ]]; then
+            nm_cache_hash="$(
+                (
+                    cd "${nm_root_abs}"
+                    [[ -f kernels/include/es_kernels.h ]] && printf 'kernels/include/es_kernels.h\0'
+                    [[ -d kernels/include/es_kernels ]] && find kernels/include/es_kernels -maxdepth 1 -type f -name '*.h' -print0
+                    [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+                    [[ -d src ]] && find src -type f -name '*.v' ! -name '*_test.v' -print0
+                ) | gate_cache_hash_nul_stdin "${nm_root_abs}" "no_monoliths:${nm_self_hash}"
+            )" || nm_cache_hash=""
+            if [[ -n "${nm_cache_hash}" ]] && gate_cache_try_hit "${nm_root_abs}" "no_monoliths_gate" "${nm_cache_hash}"; then
+                exit 0
+            fi
+        fi
+    fi
+    nm_out="$(mktemp "${TMPDIR:-/tmp}/es_nm_out.XXXXXX")"
+    nm_rc=0
+    run_check "${REPO_ROOT}" "${BASELINE_FILE}" > "${nm_out}" || nm_rc=$?
+    cat "${nm_out}"
+    if [[ "${nm_rc}" -eq 0 && -n "${nm_cache_hash}" ]]; then
+        gate_cache_store "${nm_root_abs}" "no_monoliths_gate" "${nm_cache_hash}" "${nm_out}"
+    fi
+    rm -f "${nm_out}"
+    exit "${nm_rc}"
 fi

@@ -482,12 +482,10 @@ run_verify() {
                 gpu_test_count="${gpu_count}"
                 local cpu_jobs="${jobs}" gpu_jobs="${jobs}"
                 if [[ -f "${root}/scripts/check_line_coverage.sh" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
-                    cpu_jobs=$(( jobs / 2 ))
-                    if [[ "${cpu_jobs}" -lt 2 ]]; then cpu_jobs=2; fi
-                    gpu_jobs=$(( jobs / 4 ))
+                    gpu_jobs=$(( jobs / 2 ))
                     if [[ "${gpu_jobs}" -lt 2 ]]; then gpu_jobs=2; fi
                 fi
-                echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${cpu_jobs}, gpu=${gpu_count} compile@-P${gpu_jobs}/run@flock-P1, cuda=${include_cuda})"
+                echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${cpu_jobs}, gpu=${gpu_count} compile@-P${gpu_jobs}/run@bounded, cuda=${include_cuda})"
             fi
         elif [[ "${tests_rc}" -eq 0 ]]; then
             echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
@@ -519,6 +517,10 @@ run_verify() {
     local fail_fast_file="${WORK_TMP}/fail_fast"
 
     if [[ "${aborted_early}" -eq 0 ]]; then
+        local reused_v_cov_pct=""
+        if [[ "${comp_rc}" -eq 0 && -r "${comp_out}" ]]; then
+            reused_v_cov_pct="$(_fv_extract_compliance_v_cov_pct "${comp_out}")"
+        fi
         local -a active_pids=()
         local lane_pid=""
         if [[ "${cpu_count}" -gt 0 ]]; then
@@ -541,13 +543,13 @@ run_verify() {
             printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
         fi
         if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || "${mode}" == "required" ]]; then
-            ( _fv_run_gpu_chain_lane "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" ) &
+            ( _fv_run_gpu_chain_lane "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" "${local_cuda_lib_sha}" ) &
             lane_pid=$!
             GPU_PID="${lane_pid}"
             active_pids+=("${lane_pid}")
             printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
         fi
-        ( _fv_run_coverage_lane "${root}" "${WORK_TMP}" "${mode}" ) &
+        ( _fv_run_coverage_lane "${root}" "${WORK_TMP}" "${mode}" "${reused_v_cov_pct}" ) &
         lane_pid=$!
         active_pids+=("${lane_pid}")
         printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"

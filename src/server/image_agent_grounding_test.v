@@ -1,7 +1,7 @@
 // Unit tests for image-agent grounding, media-budget compaction, and loop-safety helpers.
 // Targets: find_largest_empty_region_rgba, detect_and_trim_tail_repetition,
 // step_down_reasoning_effort, check_and_record_failed_op, plan_agent_vision_budget,
-// build_agent_upstream_request_json_ex, analyze_image_region empty_region output.
+// suggest_agent_skills_hint, AgentRepeatErrorGuard, coerce_agent_tool_args_json.
 module server
 
 import json2
@@ -210,4 +210,242 @@ fn test_dual_threshold_vision_byte_budget_compaction() {
 	assert req_json.contains('[earlier preview omitted to stay within media budget]')
 	// Stepped-down reasoning_effort 'none' is preserved in upstream JSON.
 	assert req_json.contains('"reasoning_effort":"none"')
+}
+
+fn test_empty_region_exact_channel_diff_boundary() {
+	// Exact boundary check for image_agent_empty_channel_diff (14):
+	// Background (100,100,100) quantizes to bin center (100,100,100) exactly.
+	// Right half has G = 114 (adg == 14, NOT > 14), so entire canvas must remain empty.
+	// Mutating `adg > 14` to `adg >= 14` marks right half busy and halves area_pct.
+	w := 100
+	h := 100
+	mut rgba := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			rgba[idx] = 100
+			rgba[idx + 1] = if x < 60 { u8(100) } else { u8(114) }
+			rgba[idx + 2] = 100
+			rgba[idx + 3] = 255
+		}
+	}
+	res := find_largest_empty_region_rgba(rgba, w, h)
+	assert res.found
+	assert res.area_pct >= 99.0
+	assert res.x0 <= 0.01 && res.x1 >= 0.99
+}
+
+fn test_plan_agent_vision_budget_orig_anchor_first_match_only() {
+	// Exact boundary check for orig_msg_idx < 0 && orig_b64.len > 0 && img.b64 == orig_b64:
+	// - msg 0 has a non-matching image (kills second && -> ||)
+	// - msg 1 has the first orig_b64 match
+	// - msg 2 has a duplicate orig_b64 (kills first && -> || which would overwrite orig_msg_idx=2)
+	orig_b64 := 'ORIG_ANCHOR_EXACT'
+	sess := ImageAgentSession{
+		session_id:         'grounding-anchor-boundary'
+		original_thumb_b64: orig_b64
+		base_thumb_b64:     orig_b64
+		messages:           [
+			ImageAgentMessage{
+				role:   'user'
+				images: [ImageAgentAttachment{ b64: 'NON_MATCHING_FRAME' }]
+			},
+			ImageAgentMessage{
+				role:   'user'
+				images: [ImageAgentAttachment{ b64: orig_b64 }]
+			},
+			ImageAgentMessage{
+				role:   'user'
+				images: [ImageAgentAttachment{ b64: orig_b64 }]
+			},
+		]
+	}
+	plan := plan_agent_vision_budget(&sess)
+	assert plan.orig_msg_idx == 1
+	assert plan.orig_img_idx == 0
+}
+
+fn test_suggest_agent_skills_hint_scoring_and_thresholds() {
+	skills := [
+		ImageAgentSkill{
+			id:      'localized_masked_inpaint'
+			title:   'Localized Masked Inpaint'
+			summary: 'Use tight feathering and mask regions for clean object replacement.'
+			tags:    ['inpaint', 'mask', 'object']
+		},
+		ImageAgentSkill{
+			id:      'portrait_skin_retouch'
+			title:   'Portrait Skin Retouch'
+			summary: 'Preserve natural skin texture while balancing studio lighting.'
+			tags:    ['portrait', 'skin', 'retouch', 'lighting']
+		},
+		ImageAgentSkill{
+			id:      'cinematic_color_grade'
+			title:   'Cinematic Color Grade'
+			summary: 'Warm highlights and cool shadows for dramatic color grading.'
+			tags:    ['color', 'grade', 'shadows', 'highlights']
+		},
+		ImageAgentSkill{
+			id:      'background_cutout_replace'
+			title:   'Background Cutout Replace'
+			summary: 'Isolate foreground subjects and swap studio backdrops cleanly.'
+			tags:    ['background', 'cutout', 'subject', 'backdrop']
+		},
+	]
+
+	// Positive: multiple matching words -> ranks id/tag matches highest, returns compact 1-line hint.
+	hint := suggest_agent_skills_hint('Please retouch portrait skin and balance studio lighting for this image',
+		skills)
+	assert hint.starts_with('Suggested skills (call read_skill if helpful): ')
+	assert !hint.contains('\n')
+	assert hint.contains('portrait_skin_retouch (Preserve natural skin texture while balancing studio lighting.)')
+	assert !hint.contains('localized_masked_inpaint')
+
+	// Positive: exact skill id mention succeeds even with only 1 token or exact-length message.
+	exact_hint := suggest_agent_skills_hint('Run localized_masked_inpaint please', skills)
+	assert exact_hint.contains('localized_masked_inpaint')
+	exact_len_hint := suggest_agent_skills_hint('localized_masked_inpaint', skills)
+	assert exact_len_hint.contains('localized_masked_inpaint')
+
+	// Positive: deterministic tie-breaking when two skills have identical score and match_cnt.
+	tied_skills := [
+		ImageAgentSkill{
+			id:      'zeta_retouch'
+			title:   'Zeta Retouch'
+			summary: 'Smooth portrait skin tone.'
+			tags:    ['portrait', 'skin']
+		},
+		ImageAgentSkill{
+			id:      'alpha_retouch'
+			title:   'Alpha Retouch'
+			summary: 'Smooth portrait skin tone.'
+			tags:    ['portrait', 'skin']
+		},
+	]
+	tied_hint := suggest_agent_skills_hint('portrait skin', tied_skills)
+	assert tied_hint.index('alpha_retouch') or { 999 } < tied_hint.index('zeta_retouch') or { 0 }
+
+	// Positive: top-3 cap when all 4 skills match >= 2 distinct words.
+	all_hint := suggest_agent_skills_hint('inpaint mask portrait skin color grade background cutout',
+		skills)
+	assert all_hint.starts_with('Suggested skills (call read_skill if helpful): ')
+	items := all_hint.all_after('Suggested skills (call read_skill if helpful): ').split('; ')
+	assert items.len == 3
+
+	// Negative: stopwords only or < 2 distinct matching words returns ''.
+	assert suggest_agent_skills_hint('please make this image from that with the and for into',
+		skills) == ''
+	assert suggest_agent_skills_hint('adjust exposure on shadows', skills) == ''
+	assert suggest_agent_skills_hint('', skills) == ''
+	assert suggest_agent_skills_hint('portrait skin retouch', []ImageAgentSkill{}) == ''
+}
+
+fn test_agent_repeat_error_guard_circuit_breaker() {
+	mut guard := AgentRepeatErrorGuard{}
+	assert guard.threshold == 3
+
+	// 1st and 2nd identical failures do not trip circuit yet.
+	assert !guard.record_outcome('run_diffusion_edit', false, 'invalid_mask', '{"strength":0.5}')
+	assert guard.consecutive == 1
+	assert !guard.record_outcome('run_diffusion_edit', false, 'invalid_mask', '  {"strength":0.5}  ')
+	assert guard.consecutive == 2
+
+	// 3rd identical failure trips circuit.
+	assert guard.record_outcome('run_diffusion_edit', false, 'invalid_mask', '{"strength":0.5}')
+	assert guard.consecutive == 3
+
+	// Different error_code or args resets consecutive count to 1 (does not stay tripped).
+	assert !guard.record_outcome('run_diffusion_edit', false, 'oom', '{"strength":0.5}')
+	assert guard.consecutive == 1
+	assert !guard.record_outcome('run_diffusion_edit', false, 'oom', '{"strength":0.7}')
+	assert guard.consecutive == 1
+
+	// Success resets guard completely.
+	assert !guard.record_outcome('run_diffusion_edit', true, '', '{"strength":0.7}')
+	assert guard.consecutive == 0
+	assert guard.last_sig == ''
+
+	// Custom threshold = 2 trips on second consecutive identical error.
+	mut short_guard := AgentRepeatErrorGuard{
+		threshold: 2
+	}
+	assert !short_guard.record_outcome('apply_deterministic_ops', false, 'bad_op', '{}')
+	assert short_guard.record_outcome('apply_deterministic_ops', false, 'bad_op', '{}')
+}
+
+fn test_coerce_agent_tool_args_json_unwraps_structured_keys_only() {
+	// Positive: stringified array & object for known structured keys are unwrapped,
+	// while non-structured string fields (prompt, label, text) stay untouched even if JSON-like.
+	raw := '{"ops":"[{\\"op\\":\\"tone.exposure\\",\\"value\\":0.2}]","params":"{\\"radius\\":4}","region":"[0.1,0.2,0.8,0.9]","layer_ids":"[\\"L0\\",\\"L1\\"]","loras":"[{\\"name\\":\\"detail\\",\\"weight\\":0.6}]","mask_shapes":"[{\\"type\\":\\"rect\\"}]","prompt":"{\\"keep\\":\\"as_string\\"}","label":"[1,2,3]","text":"{\\"raw\\":true}"}'
+	coerced := coerce_agent_tool_args_json(raw)
+	dec := json2.decode[json2.Any](coerced) or { panic('coerced json invalid: ${err}') }
+	m := dec.as_map()
+
+	ops := m['ops'] or { panic('missing ops') }
+	assert ops is []json2.Any
+	assert ops.as_array().len == 1
+
+	params := m['params'] or { panic('missing params') }
+	assert params is map[string]json2.Any
+	assert (params.as_map()['radius'] or { json2.Any(0) }).int() == 4
+
+	region := m['region'] or { panic('missing region') }
+	assert region is []json2.Any
+	assert region.as_array().len == 4
+
+	layer_ids := m['layer_ids'] or { panic('missing layer_ids') }
+	assert layer_ids is []json2.Any
+	assert layer_ids.as_array().len == 2
+
+	loras := m['loras'] or { panic('missing loras') }
+	assert loras is []json2.Any
+	assert loras.as_array().len == 1
+
+	mask_shapes := m['mask_shapes'] or { panic('missing mask_shapes') }
+	assert mask_shapes is []json2.Any
+	assert mask_shapes.as_array().len == 1
+
+	// Non-structured keys MUST remain untouched strings.
+	prompt_v := m['prompt'] or { panic('missing prompt') }
+	assert prompt_v is string
+	assert prompt_v.str() == '{"keep":"as_string"}'
+	label_v := m['label'] or { panic('missing label') }
+	assert label_v is string
+	assert label_v.str() == '[1,2,3]'
+	text_v := m['text'] or { panic('missing text') }
+	assert text_v is string
+	assert text_v.str() == '{"raw":true}'
+
+	// Negative: malformed inner JSON, non-object/array JSON string, already-structured JSON,
+	// or invalid outer JSON must return original raw string unchanged.
+	malformed_inner := '{"ops":"[{\\"op\\":broken"}'
+	assert coerce_agent_tool_args_json(malformed_inner) == malformed_inner
+
+	half_bracket := '{"ops":"{foo","params":"[1,2}","region":"bar}"}'
+	assert coerce_agent_tool_args_json(half_bracket) == half_bracket
+
+	primitive_inner := '{"ops":"123","params":"true"}'
+	assert coerce_agent_tool_args_json(primitive_inner) == primitive_inner
+
+	already_structured := '{"ops":[{"op":"tone.exposure"}],"prompt":"brighten sky"}'
+	assert coerce_agent_tool_args_json(already_structured) == already_structured
+
+	invalid_outer := 'not json at all'
+	assert coerce_agent_tool_args_json(invalid_outer) == invalid_outer
+}
+
+fn test_build_agent_upstream_request_appends_suggested_skills_hint() {
+	mut sess := ImageAgentSession{
+		session_id:         'grounding-skill-hint-wire'
+		client_skills_json: '[{"id":"custom_neon_sign_glow","title":"Neon Sign Glow","summary":"Add crisp neon bloom and night reflections.","body":"Apply controlled bloom and wet night reflections.","tags":["neon","sign","glow","night"]}]'
+		messages:           [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Please add neon sign glow with night reflections'
+			},
+		]
+	}
+	req_json := build_agent_upstream_request_json_ex('test-vlm', 'medium', &sess, false, false)
+	assert req_json.contains('Suggested skills (call read_skill if helpful): ')
+	assert req_json.contains('custom_neon_sign_glow')
 }

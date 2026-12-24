@@ -638,7 +638,48 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
         echo "FAIL: self-test RED multi-stream PDL dual sabotage arm did not trigger" >&2
         exit 1
     fi
-    echo "[PASS] check_kernel_spills.sh --self-test (7 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + 13 RED sabotage arms)"
+    # SHA256 receipt cache self-test (hit on unchanged .so + script, miss on 1-byte .so or script mutation, never cached on failure)
+    rc_tmp="$(mktemp -d /tmp/es_spills_rc_st_XXXXXX)"
+    TMP_DIRS+=("${rc_tmp}")
+    mkdir -p "${rc_tmp}/repo/scripts" "${rc_tmp}/repo/build/lib/sm_89" "${rc_tmp}/bin"
+    cp -f "${BASH_SOURCE[0]}" "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
+    chmod +x "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
+    printf 'ELF_FAKE_SO_V1\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
+    printf '0\n' > "${rc_tmp}/calls"
+    cat > "${rc_tmp}/bin/cuobjdump" <<'MOCKEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cnt_file="$(dirname "$0")/../calls"
+c="$(cat "${cnt_file}")"
+printf '%d\n' "$((c + 1))" > "${cnt_file}"
+if [[ "${MOCK_SPILL_FAIL:-0}" -eq 1 ]]; then
+    printf 'arch = sm_89\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:16 SHARED:0 LOCAL:0\n'
+else
+    printf 'arch = sm_89\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:0 SHARED:0 LOCAL:0\n'
+fi
+MOCKEOF
+    chmod +x "${rc_tmp}/bin/cuobjdump"
+    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
+    [[ "$(cat "${rc_tmp}/calls")" -eq 1 ]] || { echo "FAIL: self-test receipt miss on first run expected 1 cuobjdump call" >&2; exit 1; }
+    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
+    [[ "$(cat "${rc_tmp}/calls")" -eq 1 ]] || { echo "FAIL: self-test receipt hit on unchanged .so should not re-run cuobjdump" >&2; exit 1; }
+    printf 'ELF_FAKE_SO_V2\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
+    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
+    [[ "$(cat "${rc_tmp}/calls")" -eq 2 ]] || { echo "FAIL: self-test RED 1-byte .so mutation did not invalidate receipt" >&2; exit 1; }
+    printf '\n# script mutation\n' >> "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
+    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
+    [[ "$(cat "${rc_tmp}/calls")" -eq 3 ]] || { echo "FAIL: self-test RED script mutation did not invalidate receipt" >&2; exit 1; }
+    printf 'ELF_FAKE_SO_V3\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
+    if MOCK_SPILL_FAIL=1 PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null 2>&1; then
+        echo "FAIL: self-test RED failing spill run should exit non-zero" >&2
+        exit 1
+    fi
+    if MOCK_SPILL_FAIL=1 PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null 2>&1; then
+        echo "FAIL: self-test RED failing spill run must never write a cached pass receipt" >&2
+        exit 1
+    fi
+    [[ "$(cat "${rc_tmp}/calls")" -eq 5 ]] || { echo "FAIL: self-test RED failing runs must not cache (expected 5 calls, got $(cat "${rc_tmp}/calls"))" >&2; exit 1; }
+    echo "[PASS] check_kernel_spills.sh --self-test (8 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + receipt cache + 16 RED sabotage arms)"
     exit 0
 fi
 
@@ -668,6 +709,100 @@ CUOBJDUMP="$(find_cuobjdump)" || {
     echo "FATAL: cuobjdump not found in PATH or standard CUDA install directories" >&2
     exit 2
 }
+
+SPILLS_RECEIPT_SHA=""
+SPILLS_RECEIPT_FILE=""
+SPILLS_CAPTURE_OUT=""
+SPILLS_SELF_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+SPILLS_SELF_SHA=""
+SPILLS_CU_META=""
+
+compute_spills_receipt() {
+    [[ "${REPORT_ONLY}" -eq 0 ]] || return 0
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    SPILLS_SELF_SHA="$(sha256sum "${SPILLS_SELF_PATH}" | awk '{print $1}')" || return 0
+    SPILLS_CU_META="$(stat -c '%n:%Y:%s' "${CUOBJDUMP}" 2>/dev/null || printf '%s' "${CUOBJDUMP}")"
+    local -a hash_files=()
+    local -a norm_targets=()
+    local t abs_t obj_dir spec sname srel spat sexcl d f
+    if [[ "${#TARGETS[@]}" -gt 0 ]]; then
+        for t in "${TARGETS[@]}"; do
+            [[ -f "${t}" ]] || return 0
+            abs_t="$(cd "$(dirname "${t}")" && pwd)/$(basename "${t}")"
+            norm_targets+=("${abs_t#"${REPO_ROOT}/"}")
+            hash_files+=("${abs_t}")
+            if [[ "${abs_t}" == "${REPO_ROOT}/build/lib/"*/libes_kernels.so ]]; then
+                obj_dir="${REPO_ROOT}/build/obj/$(basename "$(dirname "${abs_t}")")"
+                for spec in "${PDL_OBJ_SPECS[@]}"; do
+                    IFS=':' read -r sname srel spat sexcl <<< "${spec}"
+                    [[ -f "${obj_dir}/${srel}" ]] && hash_files+=("${obj_dir}/${srel}")
+                done
+            fi
+        done
+    else
+        shopt -s nullglob
+        for f in "${REPO_ROOT}"/build/lib/*/libes_kernels.so; do
+            [[ -f "${f}" ]] || continue
+            hash_files+=("${f}")
+            obj_dir="${REPO_ROOT}/build/obj/$(basename "$(dirname "${f}")")"
+            for spec in "${PDL_OBJ_SPECS[@]}"; do
+                IFS=':' read -r sname srel spat sexcl <<< "${spec}"
+                [[ -f "${obj_dir}/${srel}" ]] && hash_files+=("${obj_dir}/${srel}")
+            done
+        done
+        for d in "${REPO_ROOT}"/build/obj/*/diffusion; do
+            [[ -d "${d}" ]] || continue
+            for f in "${d}"/*.o; do
+                [[ -f "${f}" ]] && hash_files+=("${f}")
+            done
+        done
+        shopt -u nullglob
+    fi
+    local jobs file_hashes="" mode_sig
+    jobs="$(nproc 2>/dev/null || echo 8)"
+    mode_sig="v2|self=${SPILLS_SELF_SHA}|diff=${DIFFUSION_ONLY}|arches=${ARCH_KEYS[*]}|targets=${norm_targets[*]}|cu=${SPILLS_CU_META}"
+    if [[ "${#hash_files[@]}" -gt 0 ]]; then
+        file_hashes="$(printf '%s\0' "${hash_files[@]}" | xargs -0 -P "${jobs}" -n 4 sha256sum | LC_ALL=C sort)" || return 0
+    fi
+    SPILLS_RECEIPT_SHA="$(printf '%s\n%s\n' "${mode_sig}" "${file_hashes}" | sha256sum | awk '{print $1}')"
+    SPILLS_RECEIPT_FILE="${REPO_ROOT}/.v3cache/spills_${SPILLS_RECEIPT_SHA}.ok"
+    if [[ -f "${SPILLS_RECEIPT_FILE}" ]]; then
+        local hdr=""
+        IFS= read -r hdr < "${SPILLS_RECEIPT_FILE}" || hdr=""
+        if [[ "${hdr}" == "SPILLS_RECEIPT_V1 PASS ${SPILLS_RECEIPT_SHA}" ]]; then
+            tail -n +2 "${SPILLS_RECEIPT_FILE}"
+            echo "[PASS] check_kernel_spills.sh: SHA256 receipt cache hit (.v3cache/spills_${SPILLS_RECEIPT_SHA:0:12}.ok)"
+            exit 0
+        fi
+    fi
+    local cap_dir
+    cap_dir="$(mktemp -d /tmp/es_spills_cap_XXXXXX)"
+    TMP_DIRS+=("${cap_dir}")
+    SPILLS_CAPTURE_OUT="${cap_dir}/stdout"
+}
+
+finish_spills_receipt() {
+    local rc="$1"
+    if [[ -n "${SPILLS_CAPTURE_OUT}" && -f "${SPILLS_CAPTURE_OUT}" ]]; then
+        exec 1>&3 3>&-
+        cat "${SPILLS_CAPTURE_OUT}"
+        if [[ "${rc}" -eq 0 && -n "${SPILLS_RECEIPT_FILE}" ]]; then
+            mkdir -p "${REPO_ROOT}/.v3cache"
+            local tmp_r="${SPILLS_RECEIPT_FILE}.tmp.$$"
+            {
+                printf 'SPILLS_RECEIPT_V1 PASS %s\n' "${SPILLS_RECEIPT_SHA}"
+                cat "${SPILLS_CAPTURE_OUT}"
+            } > "${tmp_r}" && mv -f "${tmp_r}" "${SPILLS_RECEIPT_FILE}"
+        fi
+    fi
+    exit "${rc}"
+}
+
+compute_spills_receipt
+if [[ -n "${SPILLS_CAPTURE_OUT}" ]]; then
+    exec 3>&1
+    exec > "${SPILLS_CAPTURE_OUT}"
+fi
 
 overall_rc=0
 diffusion_cu_has_global() {
@@ -843,9 +978,9 @@ if [[ "${DIFFUSION_ONLY}" -eq 1 ]]; then
     done
     if [[ "${found_any}" -eq 0 && "${REPORT_ONLY}" -eq 0 ]]; then
         echo "FATAL: no diffusion kernel artifacts found for requested arch key(s): ${ARCH_KEYS[*]}" >&2
-        exit 2
+        finish_spills_receipt 2
     fi
-    exit "${overall_rc}"
+    finish_spills_receipt "${overall_rc}"
 fi
 
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
@@ -918,14 +1053,63 @@ fi
 
 check_one_target() {
     local bin="$1"
-    local rc=0
     if [[ ! -f "${bin}" ]]; then
         echo "FAIL: target artifact not found: ${bin}" >&2
         return 1
     fi
-    local abs_bin rel res_out="" obj_dir="" all_objs_present=1 spec sname srel spat sexcl sobj
+    local abs_bin rel obj_dir spec sname srel spat sexcl
     abs_bin="$(cd "$(dirname "${bin}")" && pwd)/$(basename "${bin}")"
-    rel="${bin#"${REPO_ROOT}/"}"
+    rel="${abs_bin#"${REPO_ROOT}/"}"
+    local tgt_sha="" tgt_receipt="" tgt_cap=""
+    if [[ "${REPORT_ONLY}" -eq 0 && -n "${SPILLS_SELF_SHA}" ]] && command -v sha256sum >/dev/null 2>&1; then
+        local -a tgt_files=("${abs_bin}")
+        if [[ "${abs_bin}" == "${REPO_ROOT}/build/lib/"*/libes_kernels.so ]]; then
+            obj_dir="${REPO_ROOT}/build/obj/$(basename "$(dirname "${abs_bin}")")"
+            for spec in "${PDL_OBJ_SPECS[@]}"; do
+                IFS=':' read -r sname srel spat sexcl <<< "${spec}"
+                [[ -f "${obj_dir}/${srel}" ]] && tgt_files+=("${obj_dir}/${srel}")
+            done
+        fi
+        local tgt_hashes=""
+        tgt_hashes="$(sha256sum "${tgt_files[@]}" 2>/dev/null | LC_ALL=C sort)" || tgt_hashes=""
+        if [[ -n "${tgt_hashes}" ]]; then
+            tgt_sha="$(printf 'tgt_v1|self=%s|cu=%s|rel=%s\n%s\n' "${SPILLS_SELF_SHA}" "${SPILLS_CU_META}" "${rel}" "${tgt_hashes}" | sha256sum | awk '{print $1}')"
+            tgt_receipt="${REPO_ROOT}/.v3cache/spills_tgt_${tgt_sha}.ok"
+            if [[ -f "${tgt_receipt}" ]]; then
+                local thdr=""
+                IFS= read -r thdr < "${tgt_receipt}" || thdr=""
+                if [[ "${thdr}" == "SPILLS_TGT_V1 PASS ${tgt_sha}" ]]; then
+                    tail -n +2 "${tgt_receipt}"
+                    return 0
+                fi
+            fi
+            tgt_cap="$(mktemp /tmp/es_spills_tgtcap_XXXXXX)"
+        fi
+    fi
+    local rc=0
+    if [[ -n "${tgt_cap}" ]]; then
+        _check_one_target_uncached "${bin}" "${abs_bin}" "${rel}" > "${tgt_cap}" || rc=$?
+        cat "${tgt_cap}"
+        if [[ "${rc}" -eq 0 && -n "${tgt_receipt}" ]]; then
+            mkdir -p "${REPO_ROOT}/.v3cache"
+            local tmp_t="${tgt_receipt}.tmp.$$"
+            {
+                printf 'SPILLS_TGT_V1 PASS %s\n' "${tgt_sha}"
+                cat "${tgt_cap}"
+            } > "${tmp_t}" && mv -f "${tmp_t}" "${tgt_receipt}"
+        fi
+        rm -f "${tgt_cap}"
+        return "${rc}"
+    fi
+    _check_one_target_uncached "${bin}" "${abs_bin}" "${rel}"
+}
+
+_check_one_target_uncached() {
+    local bin="$1"
+    local abs_bin="$2"
+    local rel="$3"
+    local rc=0
+    local res_out="" obj_dir="" all_objs_present=1 spec sname srel spat sexcl sobj
     if ! res_out="$("${CUOBJDUMP}" --dump-resource-usage "${bin}" | check_resource_stream "${rel}")"; then
         if [[ -n "${res_out}" ]]; then
             printf '%s\n' "${res_out}"
@@ -1005,4 +1189,4 @@ elif [[ "${#TARGETS[@]}" -gt 1 ]]; then
     fi
 fi
 
-exit "${overall_rc}"
+finish_spills_receipt "${overall_rc}"

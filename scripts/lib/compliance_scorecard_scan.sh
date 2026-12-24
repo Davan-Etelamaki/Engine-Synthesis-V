@@ -1,7 +1,56 @@
 # Scope: run_scorecard_scan extracted from scripts/check_compliance.sh to keep the
 #        compliance driver under the 1500-LOC monolith limit. Sourced with
 #        SCRIPT_DIR/DEFAULT_REPO_ROOT/STATIC_ONLY/COMPLIANCE_TMP_PATHS already defined.
+if [[ -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
+    # shellcheck source=gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+fi
+
 run_scorecard_scan() {
+    local root="$1"
+    local strict_mode="$2"
+    local sc_cache_hash=""
+    if [[ "${SELF_TEST:-0}" -eq 0 && "${root}" == "${DEFAULT_REPO_ROOT:-}" && -f "${root}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local sc_self_hash=""
+        local sc_bin_rel="bin/engine-synthesis"
+        sc_self_hash="$(gate_cache_hash_files "${root}" \
+            "scripts/lib/compliance_scorecard_scan.sh" \
+            "scripts/lib/gate_cache.sh" \
+            "scripts/semi_cram_ratchet.baseline" \
+            "Makefile" \
+            "${sc_bin_rel}")" || sc_self_hash=""
+        if [[ -n "${sc_self_hash}" ]]; then
+            sc_cache_hash="$(
+                (
+                    cd "${root}"
+                    local -a sdirs=()
+                    [[ -d src ]] && sdirs+=(src)
+                    [[ -d tests ]] && sdirs+=(tests)
+                    [[ -d scripts ]] && sdirs+=(scripts)
+                    [[ -d kernels ]] && sdirs+=(kernels)
+                    if [[ "${#sdirs[@]}" -gt 0 ]]; then
+                        find "${sdirs[@]}" -type f \( -name '*.v' -o -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.sh' \) -print0
+                    fi
+                ) | gate_cache_hash_nul_stdin "${root}" "scorecard_scan:${sc_self_hash}:strict=${strict_mode}:static=${STATIC_ONLY:-0}"
+            )" || sc_cache_hash=""
+            if [[ -n "${sc_cache_hash}" ]] && gate_cache_try_hit "${root}" "scorecard_scan" "${sc_cache_hash}"; then
+                return 0
+            fi
+        fi
+    fi
+    local sc_out=""
+    sc_out="$(mktemp "${TMPDIR:-/tmp}/es_scorecard_out.XXXXXX")"
+    local sc_rc=0
+    _run_scorecard_scan_uncached "${root}" "${strict_mode}" > "${sc_out}" || sc_rc=$?
+    cat "${sc_out}"
+    if [[ "${sc_rc}" -eq 0 && -n "${sc_cache_hash}" ]]; then
+        gate_cache_store "${root}" "scorecard_scan" "${sc_cache_hash}" "${sc_out}"
+    fi
+    rm -f "${sc_out}"
+    return "${sc_rc}"
+}
+
+_run_scorecard_scan_uncached() {
     local root="$1"
     local strict_mode="$2"
 

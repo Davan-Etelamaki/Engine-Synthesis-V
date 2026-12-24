@@ -1,7 +1,14 @@
 # Scope: Source hygiene, layout, docblock, and monolith ratchet gates (Gates 14-16).
 # Covers zero stub markers, repo layout/domain naming/docblocks, full-stack proofs, and <= 1500 LOC ratchet.
-# Pure bash implementation (zero dynamic scripting interpreters).
+# Pure bash + POSIX tools (zero dynamic scripting interpreters).
 # Sourced by scripts/check_gpu_contracts.sh.
+
+_HL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_HL_GATE_CACHE_LIB="${_HL_SCRIPT_DIR}/../lib/gate_cache.sh"
+if [[ -f "${_HL_GATE_CACHE_LIB}" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${_HL_GATE_CACHE_LIB}"
+fi
 
 _ES_WS=$' \t'
 
@@ -76,124 +83,34 @@ _es_collect_files() {
     local mode="$2"
     local outvar="$3"
     local -n _es_out="$outvar"
-    local -a entries=()
-    local had_null=0 had_dot=0
-    shopt -q nullglob && had_null=1
-    shopt -q dotglob && had_dot=1
-    shopt -s nullglob dotglob
-    entries=("${dir}"/*)
-    (( had_null == 0 )) && shopt -u nullglob
-    (( had_dot == 0 )) && shopt -u dotglob
-    local entry bn
-    for entry in "${entries[@]}"; do
-        if [[ -L "${entry}" ]]; then
-            continue
-        fi
-        if [[ -d "${entry}" ]]; then
-            bn="${entry##*/}"
-            if [[ "${mode}" == "gate14" ]]; then
-                case "${bn}" in
-                    tests|third_party|vendor|.git) continue ;;
-                esac
-            fi
-            _es_collect_files "${entry}" "${mode}" "${outvar}"
-        elif [[ -f "${entry}" ]]; then
-            bn="${entry##*/}"
-            case "${mode}" in
-                gate14)
-                    case "${bn}" in
-                        *_test.v|*_test.cu|*_test.cuh|test_*) continue ;;
-                    esac
-                    case "${bn}" in
-                        *.cu|*.cuh|*.v|*.c|*.h|*.cpp|*.hpp) _es_out+=("${entry}") ;;
-                    esac
-                    ;;
-                all)
-                    _es_out+=("${entry}")
-                    ;;
-                cu)
-                    [[ "${bn}" == *.cu ]] && _es_out+=("${entry}")
-                    ;;
-                vtest)
-                    [[ "${bn}" == *_test.v ]] && _es_out+=("${entry}")
-                    ;;
-            esac
-        fi
-    done
-}
-
-_es_match_word_cs() {
-    local s="$1"
-    local pat="$2"
-    local re="(^|[^A-Za-z0-9_])(${pat})([^A-Za-z0-9_]|\$)"
-    if [[ "${s}" =~ ${re} ]]; then
-        _ES_WORD="${BASH_REMATCH[2]}"
-        return 0
-    fi
-    _ES_WORD=""
-    return 1
-}
-
-_es_match_word_ci() {
-    local s="$1"
-    local pat="$2"
-    local had_ci=0
-    local re="(^|[^A-Za-z0-9_])(${pat})([^A-Za-z0-9_]|\$)"
-    shopt -q nocasematch && had_ci=1
-    shopt -s nocasematch
-    if [[ "${s}" =~ ${re} ]]; then
-        _ES_WORD="${BASH_REMATCH[2]}"
-        (( had_ci == 0 )) && shopt -u nocasematch
-        return 0
-    fi
-    (( had_ci == 0 )) && shopt -u nocasematch
-    _ES_WORD=""
-    return 1
-}
-
-_es_strip_line() {
-    local line="$1"
-    local out="" i=0 n=${#line} ch nxt
-    while (( i < n )); do
-        ch="${line:i:1}"
-        nxt=""
-        if (( i + 1 < n )); then nxt="${line:i+1:1}"; fi
-        if (( _ES_IN_BLOCK )); then
-            if [[ "${ch}" == "*" && "${nxt}" == "/" ]]; then
-                _ES_IN_BLOCK=0
-                i=$((i + 2))
-            else
-                i=$((i + 1))
-            fi
-            continue
-        fi
-        if [[ -n "${_ES_IN_STR}" ]]; then
-            out+="${ch}"
-            if [[ "${ch}" == "\\" && $((i + 1)) -lt $n ]]; then
-                out+="${nxt}"
-                i=$((i + 2))
-                continue
-            fi
-            if [[ "${ch}" == "${_ES_IN_STR}" ]]; then _ES_IN_STR=""; fi
-            i=$((i + 1))
-            continue
-        fi
-        if [[ "${ch}" == "/" && "${nxt}" == "/" ]]; then break; fi
-        if [[ "${ch}" == "/" && "${nxt}" == "*" ]]; then
-            _ES_IN_BLOCK=1
-            i=$((i + 2))
-            continue
-        fi
-        if [[ "${ch}" == "'" || "${ch}" == '"' ]]; then
-            _ES_IN_STR="${ch}"
-            out+="${ch}"
-            i=$((i + 1))
-            continue
-        fi
-        out+="${ch}"
-        i=$((i + 1))
-    done
-    _ES_STRIPPED="${out}"
+    local f
+    case "${mode}" in
+        gate14)
+            while IFS= read -r f; do
+                [[ -n "${f}" ]] && _es_out+=("${f}")
+            done < <(
+                find "${dir}" \
+                    \( -type d \( -name tests -o -name third_party -o -name vendor -o -name .git \) -prune \) -o \
+                    \( -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.v' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) \
+                       ! -name '*_test.v' ! -name '*_test.cu' ! -name '*_test.cuh' ! -name 'test_*' -print \) | LC_ALL=C sort
+            )
+            ;;
+        all)
+            while IFS= read -r f; do
+                [[ -n "${f}" ]] && _es_out+=("${f}")
+            done < <(find "${dir}" -type f -print | LC_ALL=C sort)
+            ;;
+        cu)
+            while IFS= read -r f; do
+                [[ -n "${f}" ]] && _es_out+=("${f}")
+            done < <(find "${dir}" -type f -name '*.cu' -print | LC_ALL=C sort)
+            ;;
+        vtest)
+            while IFS= read -r f; do
+                [[ -n "${f}" ]] && _es_out+=("${f}")
+            done < <(find "${dir}" -type f -name '*_test.v' -print | LC_ALL=C sort)
+            ;;
+    esac
 }
 
 _es_scan_gate14() {
@@ -201,76 +118,120 @@ _es_scan_gate14() {
     shift
     local -a files=("$@")
     local total=${#files[@]}
-    local LC_ALL=C
-    local -a msgs=()
-    local hits=0 f rel raw trimmed code m mc nr fh re
-    local fh_re='^[[:blank:]]*(//|/\*)'
-    for f in "${files[@]}"; do
-        rel="$f"
-        if [[ "${rel}" == "${root}/"* ]]; then rel="${rel#"${root}/"}"; fi
-        _ES_IN_BLOCK=0
-        _ES_IN_STR=""
-        nr=0
-        while IFS= read -r raw || [[ -n "${raw}" ]]; do
-            nr=$((nr + 1))
-            raw="${raw%$'\r'}"
-            _es_strip_line "${raw}"
-            code="${_ES_STRIPPED}"
-            m=""
-            if _es_match_word_cs "${raw}" "TODO|FIXME|HACK|STUB|NotImplementedException"; then
-                m="${_ES_WORD}"
-            elif _es_match_word_ci "${raw}" "todo|fixme|hack|not[ _-]+implemented"; then
-                m="${_ES_WORD}"
-            fi
-            if [[ -n "${m}" ]]; then
-                hits=$((hits + 1))
-                if (( hits <= 40 )); then
-                    _es_trim "${raw}"
-                    trimmed="${_ES_TRIMMED}"
-                    msgs+=("    - ${rel}:${nr}: banned stub marker '${m}': ${trimmed}")
-                fi
-                continue
-            fi
-            if _es_match_word_ci "${code}" "unimplemented"; then
-                mc="${_ES_WORD}"
-                hits=$((hits + 1))
-                if (( hits <= 40 )); then
-                    _es_trim "${raw}"
-                    trimmed="${_ES_TRIMMED}"
-                    msgs+=("    - ${rel}:${nr}: banned code marker '${mc}': ${trimmed}")
-                fi
-            fi
-        done < "${f}"
-    done
-    if (( hits > 0 )); then
-        printf '  [FAIL] Gate 14 (Zero stubs/placeholders: %d hit(s) in %d files):\n' "${hits}" "${total}"
-        local lim="${hits}"
-        (( lim > 40 )) && lim=40
-        local i
-        for ((i = 0; i < lim; i++)); do
-            printf '%s\n' "${msgs[i]}"
-        done
-        if (( hits > 40 )); then
-            printf '    ... (%d more)\n' "$((hits - 40))"
-        fi
+    local -a cand_files=()
+    local cf="" greprc=0
+    local grep_out=""
+    grep_out="$(LC_ALL=C grep -ilE '(todo|fixme|hack|stub|notimplementedexception|not[ _-]+implemented|unimplemented)' "${files[@]}")" || greprc=$?
+    if [[ "${greprc}" -ge 2 ]]; then
+        echo "  [FAIL] Gate 14: grep pre-filter failed (rc=${greprc})" >&2
         return 1
     fi
-    return 0
+    if [[ -z "${grep_out}" ]]; then
+        return 0
+    fi
+    while IFS= read -r cf; do
+        [[ -n "${cf}" ]] && cand_files+=("${cf}")
+    done <<< "${grep_out}"
+    if [[ "${#cand_files[@]}" -eq 0 ]]; then
+        return 0
+    fi
+    LC_ALL=C awk -v root="${root}" -v total="${total}" '
+        function strip_line(line,    out, i, n, ch, nxt) {
+            out = ""
+            i = 1
+            n = length(line)
+            while (i <= n) {
+                ch = substr(line, i, 1)
+                nxt = (i < n) ? substr(line, i + 1, 1) : ""
+                if (in_block) {
+                    if (ch == "*" && nxt == "/") { in_block = 0; i += 2 }
+                    else { i++ }
+                    continue
+                }
+                if (in_str != "") {
+                    out = out ch
+                    if (ch == "\\" && i < n) { out = out nxt; i += 2; continue }
+                    if (ch == in_str) { in_str = "" }
+                    i++; continue
+                }
+                if (ch == "/" && nxt == "/") { break }
+                if (ch == "/" && nxt == "*") { in_block = 1; i += 2; continue }
+                if (ch == "\x27" || ch == "\"") { in_str = ch; out = out ch; i++; continue }
+                out = out ch
+                i++
+            }
+            return out
+        }
+        function word_match_cs(s, pat,    t) {
+            if (match(s, "(^|[^A-Za-z0-9_])(" pat ")([^A-Za-z0-9_]|$)")) {
+                t = substr(s, RSTART, RLENGTH)
+                sub(/^[^A-Za-z0-9_]+/, "", t)
+                sub(/[^A-Za-z0-9_]+$/, "", t)
+                return t
+            }
+            return ""
+        }
+        function word_match_ci(s, pat,    ls, t) {
+            ls = tolower(s)
+            if (match(ls, "(^|[^a-z0-9_])(" pat ")([^a-z0-9_]|$)")) {
+                t = substr(s, RSTART, RLENGTH)
+                sub(/^[^A-Za-z0-9_]+/, "", t)
+                sub(/[^A-Za-z0-9_]+$/, "", t)
+                return t
+            }
+            return ""
+        }
+        FNR == 1 {
+            in_block = 0
+            in_str = ""
+            rel = FILENAME
+            if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
+        }
+        {
+            raw = $0
+            sub(/\r$/, "", raw)
+            code = strip_line(raw)
+            m = word_match_cs(raw, "TODO|FIXME|HACK|STUB|NotImplementedException")
+            if (m == "") m = word_match_ci(raw, "todo|fixme|hack|not[ _-]+implemented")
+            if (m != "") {
+                hits++
+                if (hits <= 40) {
+                    trimmed = raw
+                    gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
+                    msgs[hits] = sprintf("    - %s:%d: banned stub marker \x27%s\x27: %s", rel, FNR, m, trimmed)
+                }
+                next
+            }
+            mc = word_match_ci(code, "unimplemented")
+            if (mc != "") {
+                hits++
+                if (hits <= 40) {
+                    trimmed = raw
+                    gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
+                    msgs[hits] = sprintf("    - %s:%d: banned code marker \x27%s\x27: %s", rel, FNR, mc, trimmed)
+                }
+            }
+        }
+        END {
+            if (hits > 0) {
+                printf "  [FAIL] Gate 14 (Zero stubs/placeholders: %d hit(s) in %d files):\n", hits, total
+                lim = (hits > 40) ? 40 : hits
+                for (i = 1; i <= lim; i++) print msgs[i]
+                if (hits > 40) printf "    ... (%d more)\n", (hits - 40)
+                exit 1
+            }
+        }
+    ' "${cand_files[@]}"
 }
 
 # Gate 14: Zero Stub / Placeholder Markers in Production Source
 check_gate_14_zero_stubs() {
     local root="$1"
     local files=()
-    local d f
+    local d
     for d in "${root}/kernels/cuda" "${root}/src"; do
         [[ -d "${d}" ]] || continue
-        local group=()
-        _es_collect_files "${d}" "gate14" group
-        if (( ${#group[@]} > 0 )); then
-            _es_order_paths "${group[@]}"
-            files+=("${_ES_ORDERED[@]}")
-        fi
+        _es_collect_files "${d}" "gate14" files
     done
 
     if [[ "${#files[@]}" -eq 0 ]]; then
@@ -278,11 +239,26 @@ check_gate_14_zero_stubs() {
         return 1
     fi
 
+    local cache_hash=""
+    if [[ "${_HL_NO_CACHE:-0}" -eq 0 ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local self_hash=""
+        self_hash="$(gate_cache_hash_files "${_HL_SCRIPT_DIR}" "hygiene_layout_gates.sh" "../lib/gate_cache.sh")" || self_hash=""
+        if [[ -n "${self_hash}" ]]; then
+            cache_hash="$(printf '%s\0' "${files[@]}" | gate_cache_hash_nul_stdin "${root}" "gate14:${self_hash}")" || cache_hash=""
+            if [[ -n "${cache_hash}" ]] && gate_cache_try_hit "${root}" "gate14_zero_stubs" "${cache_hash}" >/dev/null; then
+                return 0
+            fi
+        fi
+    fi
+
     local out=""
     out="$(_es_scan_gate14 "${root}" "${files[@]}" 2>&1)" || {
         printf '%s\n' "${out}" >&2
         return 1
     }
+    if [[ -n "${cache_hash}" ]]; then
+        gate_cache_store "${root}" "gate14_zero_stubs" "${cache_hash}" ""
+    fi
     return 0
 }
 
@@ -299,13 +275,27 @@ check_gate_15_repo_layout_naming_docblocks() {
     local -a layout_files=()
     for d in "${root}/src" "${root}/tests"; do
         [[ -d "${d}" ]] || continue
-        local group=()
-        _es_collect_files "${d}" "all" group
-        if (( ${#group[@]} > 0 )); then
-            _es_order_paths "${group[@]}"
-            layout_files+=("${_ES_ORDERED[@]}")
-        fi
+        _es_collect_files "${d}" "all" layout_files
     done
+
+    local cache_hash=""
+    if [[ "${_HL_NO_CACHE:-0}" -eq 0 ]] && [[ "${#layout_files[@]}" -gt 0 ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local self_hash="" paths_hash=""
+        self_hash="$(gate_cache_hash_files "${_HL_SCRIPT_DIR}" "hygiene_layout_gates.sh" "../lib/gate_cache.sh")" || self_hash=""
+        paths_hash="$(printf '%s\n' "${layout_files[@]}" | sha256sum)" || paths_hash=""
+        paths_hash="${paths_hash%% *}"
+        if [[ -n "${self_hash}" && -n "${paths_hash}" ]]; then
+            local -a g15_doc_files=()
+            [[ -d "${root}/tests/cuda" ]] && _es_collect_files "${root}/tests/cuda" "cu" g15_doc_files
+            [[ -d "${root}/src" ]] && _es_collect_files "${root}/src" "vtest" g15_doc_files
+            if [[ "${#g15_doc_files[@]}" -gt 0 ]]; then
+                cache_hash="$(printf '%s\0' "${g15_doc_files[@]}" | gate_cache_hash_nul_stdin "${root}" "gate15:${self_hash}:${paths_hash}")" || cache_hash=""
+                if [[ -n "${cache_hash}" ]] && gate_cache_try_hit "${root}" "gate15_layout_docblocks" "${cache_hash}" >/dev/null; then
+                    return 0
+                fi
+            fi
+        fi
+    fi
     for p in "${layout_files[@]}"; do
         [[ -n "${p}" ]] || continue
         total_scanned=$((total_scanned + 1))
@@ -342,10 +332,6 @@ check_gate_15_repo_layout_naming_docblocks() {
 
         local cu_files=()
         _es_collect_files "${tests_cuda}" "cu" cu_files
-        if (( ${#cu_files[@]} > 0 )); then
-            _es_order_paths "${cu_files[@]}"
-            cu_files=("${_ES_ORDERED[@]}")
-        fi
         for p in "${cu_files[@]}"; do
             [[ -n "${p}" ]] || continue
             rel="${p#"${tests_cuda}/"}"
@@ -371,10 +357,6 @@ check_gate_15_repo_layout_naming_docblocks() {
     if [[ -d "${root}/src" ]]; then
         local vt_files=()
         _es_collect_files "${root}/src" "vtest" vt_files
-        if (( ${#vt_files[@]} > 0 )); then
-            _es_order_paths "${vt_files[@]}"
-            vt_files=("${_ES_ORDERED[@]}")
-        fi
         for p in "${vt_files[@]}"; do
             [[ -n "${p}" ]] || continue
             rel="${p#"${root}/"}"
@@ -389,33 +371,21 @@ check_gate_15_repo_layout_naming_docblocks() {
 
     if [[ "${#doc_check_files[@]}" -gt 0 ]]; then
         local doc_missing=""
-        local doc_re='^[[:blank:]]*(//|/\*)'
-        local line ln ok got eof
-        for p in "${doc_check_files[@]}"; do
-            ln=0
-            ok=0
-            got=0
-            eof=0
-            while (( ln < 5 && eof == 0 )); do
-                if IFS= read -r line; then
-                    :
-                else
-                    if [[ -z "${line}" ]]; then
-                        break
-                    fi
-                    eof=1
-                fi
-                got=1
-                ln=$((ln + 1))
-                if [[ "${line}" =~ ${doc_re} ]]; then
-                    ok=1
-                fi
-            done < "${p}"
-            if (( got == 1 && ok == 0 )); then
-                rel="${p#"${root}/"}"
-                doc_missing+="${rel}"$'\n'
-            fi
-        done
+        doc_missing="$(LC_ALL=C awk -v root="${root}" '
+            function flush_prev() {
+                if (prev != "" && got && !ok) {
+                    rel = prev
+                    if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
+                    print rel
+                }
+            }
+            FNR == 1 { flush_prev(); prev = FILENAME; got = 0; ok = 0 }
+            FNR <= 5 {
+                got = 1
+                if ($0 ~ /^[ \t]*(\/\/|\/\*)/) ok = 1
+            }
+            END { flush_prev() }
+        ' "${doc_check_files[@]}")"
         if [[ -n "${doc_missing}" ]]; then
             local mrel
             while IFS= read -r mrel; do
@@ -435,6 +405,9 @@ check_gate_15_repo_layout_naming_docblocks() {
             echo "    ... ($(( ${#violations[@]} - 40 )) more)" >&2
         fi
         return 1
+    fi
+    if [[ -n "${cache_hash}" ]]; then
+        gate_cache_store "${root}" "gate15_layout_docblocks" "${cache_hash}" ""
     fi
     return 0
 }
@@ -624,11 +597,9 @@ _es_extract_tmg() {
 
 _es_count_lines() {
     local f="$1"
-    local n=0 line
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        n=$((n + 1))
-    done < "${f}"
-    _ES_LOC="${n}"
+    local n
+    n="$(wc -l < "${f}")"
+    _ES_LOC="${n// /}"
 }
 
 # Gate 16: Full-Stack Proofs & Zero-New-Monolith Ratchet (> 1500 LOC)
@@ -636,6 +607,30 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
     local root="$1"
     local errors=()
     local mk="${root}/Makefile"
+    local g16_cache_hash=""
+    if [[ "${_HL_NO_CACHE:-0}" -eq 0 && -f "${mk}" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local g16_self_hash=""
+        g16_self_hash="$(gate_cache_hash_files "${_HL_SCRIPT_DIR}" "hygiene_layout_gates.sh" "../lib/gate_cache.sh")" || g16_self_hash=""
+        if [[ -n "${g16_self_hash}" ]]; then
+            local -a g16_inputs=("${mk}")
+            [[ -f "${root}/src/tokenizer/tekken_encode_test.v" ]] && g16_inputs+=("${root}/src/tokenizer/tekken_encode_test.v")
+            [[ -f "${root}/src/model/nemochonk_mtp_lifecycle_gpu_test.v" ]] && g16_inputs+=("${root}/src/model/nemochonk_mtp_lifecycle_gpu_test.v")
+            local _gp
+            shopt -s nullglob
+            for _gp in \
+                "${root}"/kernels/cuda/nemochonk/* \
+                "${root}"/src/model/nemochonk* \
+                "${root}"/src/tokenizer/tekken* \
+                "${root}"/tests/cuda/nemochonk/*; do
+                [[ -f "${_gp}" ]] && g16_inputs+=("${_gp}")
+            done
+            shopt -u nullglob
+            g16_cache_hash="$(printf '%s\0' "${g16_inputs[@]}" | gate_cache_hash_nul_stdin "${root}" "gate16:${g16_self_hash}")" || g16_cache_hash=""
+            if [[ -n "${g16_cache_hash}" ]] && gate_cache_try_hit "${root}" "gate16_fullstack_monolith" "${g16_cache_hash}" >/dev/null; then
+                return 0
+            fi
+        fi
+    fi
     local v_test_raw="" v_gpu_raw="" tmg_raw=""
     local ord_tok=$'\x73\x6f\x72\x74'
     local pat_shell='$(shell'
@@ -792,6 +787,9 @@ check_gate_16_fullstack_proofs_and_monolith_ratchet() {
         done
         return 1
     fi
+    if [[ -n "${g16_cache_hash}" ]]; then
+        gate_cache_store "${root}" "gate16_fullstack_monolith" "${g16_cache_hash}" ""
+    fi
     return 0
 }
 
@@ -846,6 +844,7 @@ EOF
 
 _hl_run_self_test() {
     set -euo pipefail
+    local _HL_NO_CACHE=1
     local base="${_HL_SELFTEST_DIR}"
     local rc=0
 

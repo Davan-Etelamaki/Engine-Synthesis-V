@@ -54,9 +54,6 @@ fn find_largest_empty_region_rgba(rgba []u8, w int, h int) EmptyRegionResult {
 			}
 		}
 	}
-	if best_cnt == 0 {
-		return EmptyRegionResult{}
-	}
 	bg_r := ((best_bin & 31) << 3) + 4
 	bg_g := (((best_bin >> 5) & 31) << 3) + 4
 	bg_b := (((best_bin >> 10) & 31) << 3) + 4
@@ -89,9 +86,9 @@ fn find_largest_empty_region_rgba(rgba []u8, w int, h int) EmptyRegionResult {
 					dr := int(rgba[idx]) - bg_r
 					dg := int(rgba[idx + 1]) - bg_g
 					db := int(rgba[idx + 2]) - bg_b
-					adr := if dr < 0 { -dr } else { dr }
-					adg := if dg < 0 { -dg } else { dg }
-					adb := if db < 0 { -db } else { db }
+					adr := int(math.abs(f64(dr)))
+					adg := int(math.abs(f64(dg)))
+					adb := int(math.abs(f64(db)))
 					if adr > image_agent_empty_channel_diff
 						|| adg > image_agent_empty_channel_diff
 						|| adb > image_agent_empty_channel_diff {
@@ -308,4 +305,248 @@ fn plan_agent_vision_budget(s &ImageAgentSession) AgentVisionBudgetPlan {
 		skip_pinned:     skip_pinned
 		keep_non_anchor: keep_non_anchor
 	}
+}
+
+const agent_skill_hint_max_results = 3
+const agent_skill_hint_max_summary_runes = 80
+
+fn is_agent_skill_stopword(w string) bool {
+	return match w {
+		'the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'make', 'image', 'please',
+		'are', 'was', 'were', 'has', 'have', 'had', 'can', 'could', 'would', 'should', 'will',
+		'not', 'but', 'all', 'any', 'you', 'your', 'our', 'its', 'out', 'off', 'too', 'very',
+		'just', 'want', 'need' {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
+fn tokenize_agent_skill_words(text string) map[string]bool {
+	lower := text.to_lower()
+	mut words := map[string]bool{}
+	mut start := -1
+	for i := 0; i <= lower.len; i++ {
+		is_alnum := i < lower.len
+			&& ((lower[i] >= `a` && lower[i] <= `z`) || (lower[i] >= `0` && lower[i] <= `9`))
+		if is_alnum {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			w := lower[start..i]
+			if w.len >= 3 && !is_agent_skill_stopword(w) {
+				words[w] = true
+			}
+			start = -1
+		}
+	}
+	return words
+}
+
+fn text_mentions_exact_skill_id(lower_msg string, skill_id string) bool {
+	needle := skill_id.trim_space().to_lower()
+	if needle.len == 0 || lower_msg.len < needle.len {
+		return false
+	}
+	mut offset := 0
+	for offset <= lower_msg.len - needle.len {
+		idx := lower_msg.index_after_(needle, offset)
+		if idx < 0 {
+			return false
+		}
+		left_ok := idx == 0 || !is_skill_id_char(lower_msg[idx - 1])
+		end_idx := idx + needle.len
+		right_ok := end_idx >= lower_msg.len || !is_skill_id_char(lower_msg[end_idx])
+		if left_ok && right_ok {
+			return true
+		}
+		offset = idx + 1
+	}
+	return false
+}
+
+fn is_skill_id_char(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `0` && b <= `9`) || b == `_`
+}
+
+fn compact_skill_hint_summary(summary string, title string) string {
+	raw := if summary.trim_space().len > 0 { summary.trim_space() } else { title.trim_space() }
+	mut flat := []u8{cap: raw.len}
+	mut prev_space := false
+	for i := 0; i < raw.len; i++ {
+		c := raw[i]
+		if c == `\n` || c == `\r` || c == `\t` || c == ` ` {
+			if !prev_space {
+				flat << ` `
+				prev_space = true
+			}
+		} else {
+			flat << c
+			prev_space = false
+		}
+	}
+	cleaned := flat.bytestr().trim_space()
+	runes := cleaned.runes()
+	if runes.len <= agent_skill_hint_max_summary_runes {
+		return cleaned
+	}
+	return runes[..agent_skill_hint_max_summary_runes - 3].string().trim_right(' ') + '...'
+}
+
+struct AgentSkillHintMatch {
+	id         string
+	summary    string
+	score      int
+	match_cnt  int
+}
+
+fn suggest_agent_skills_hint(user_msg string, skills []ImageAgentSkill) string {
+	if user_msg.trim_space().len == 0 || skills.len == 0 {
+		return ''
+	}
+	query_words := tokenize_agent_skill_words(user_msg)
+	lower_msg := user_msg.to_lower()
+	mut matches := []AgentSkillHintMatch{}
+	for sk in skills {
+		if sk.id.trim_space().len == 0 {
+			continue
+		}
+		exact_id := text_mentions_exact_skill_id(lower_msg, sk.id)
+		id_words := tokenize_agent_skill_words(sk.id)
+		mut tag_words := map[string]bool{}
+		for tag in sk.tags {
+			for tw, _ in tokenize_agent_skill_words(tag) {
+				tag_words[tw] = true
+			}
+		}
+		text_words := tokenize_agent_skill_words('${sk.title} ${sk.summary}')
+		mut score := if exact_id { 10 } else { 0 }
+		mut distinct_hits := 0
+		for qw, _ in query_words {
+			mut hit := false
+			if qw in id_words {
+				score += 3
+				hit = true
+			}
+			if qw in tag_words {
+				score += 2
+				hit = true
+			}
+			if qw in text_words {
+				score += 1
+				hit = true
+			}
+			if hit {
+				distinct_hits++
+			}
+		}
+		if exact_id || distinct_hits >= 2 {
+			matches << AgentSkillHintMatch{
+				id:        sk.id.trim_space()
+				summary:   compact_skill_hint_summary(sk.summary, sk.title)
+				score:     score
+				match_cnt: distinct_hits
+			}
+		}
+	}
+	if matches.len == 0 {
+		return ''
+	}
+	matches.sort_with_compare(fn (a &AgentSkillHintMatch, b &AgentSkillHintMatch) int {
+		if a.score > b.score {
+			return -1
+		}
+		if a.score < b.score {
+			return 1
+		}
+		if a.match_cnt > b.match_cnt {
+			return -1
+		}
+		if a.match_cnt < b.match_cnt {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	limit := int(math.min(f64(matches.len), f64(agent_skill_hint_max_results)))
+	mut parts := []string{cap: limit}
+	for i := 0; i < limit; i++ {
+		m := matches[i]
+		if m.summary.len > 0 {
+			parts << '${m.id} (${m.summary})'
+		} else {
+			parts << m.id
+		}
+	}
+	return 'Suggested skills (call read_skill if helpful): ' + parts.join('; ')
+}
+
+struct AgentRepeatErrorGuard {
+mut:
+	last_sig    string
+	consecutive int
+	threshold   int = 3
+}
+
+fn (mut g AgentRepeatErrorGuard) record_outcome(tool_name string, ok bool, error_code string, args_json string) bool {
+	if ok {
+		g.last_sig = ''
+		g.consecutive = 0
+		return false
+	}
+	sig := '${tool_name.trim_space()}|${error_code.trim_space()}|${args_json.trim_space()}'
+	if sig == g.last_sig {
+		g.consecutive++
+	} else {
+		g.last_sig = sig
+		g.consecutive = 1
+	}
+	limit := if g.threshold > 0 { g.threshold } else { 3 }
+	return g.consecutive >= limit
+}
+
+fn is_structured_agent_arg_key(key string) bool {
+	return match key {
+		'ops', 'params', 'region', 'layer_ids', 'loras', 'mask_shapes', 'sample_point' { true }
+		else { false }
+	}
+}
+
+fn coerce_agent_tool_args_json(raw string) string {
+	trimmed := raw.trim_space()
+	if trimmed.len < 2 || trimmed[0] != `{` {
+		return raw
+	}
+	decoded := json2.decode[json2.Any](trimmed) or { return raw }
+	if decoded !is map[string]json2.Any {
+		return raw
+	}
+	obj := decoded.as_map()
+	mut out := map[string]json2.Any{}
+	mut changed := false
+	for k, v in obj {
+		mut val := v
+		if is_structured_agent_arg_key(k) && v is string {
+			inner := v.trim_space()
+			if parsed := json2.decode[json2.Any](inner) {
+				if parsed is map[string]json2.Any || parsed is []json2.Any {
+					val = parsed
+					changed = true
+				}
+			}
+		}
+		out[k] = val
+	}
+	if !changed {
+		return raw
+	}
+	return json2.Any(out).str()
 }

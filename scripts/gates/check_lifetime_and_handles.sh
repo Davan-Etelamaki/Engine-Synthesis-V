@@ -15,6 +15,10 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 
 CLH_TMP_PATHS=()
 clh_register_tmp() {
@@ -383,4 +387,31 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     exit $?
 fi
 
-scan_repo "${REPO_ROOT}"
+clh_cache_hash=""
+if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    clh_root_abs="$(cd "${REPO_ROOT}" && pwd)"
+    clh_self_hash="$(gate_cache_hash_files "${DEFAULT_REPO_ROOT}" "scripts/gates/check_lifetime_and_handles.sh" "scripts/lib/gate_cache.sh")" || clh_self_hash=""
+    if [[ -n "${clh_self_hash}" ]]; then
+        clh_cache_hash="$(
+            (
+                cd "${clh_root_abs}"
+                [[ -f scripts/lifetime_handle_ratchet.baseline ]] && printf 'scripts/lifetime_handle_ratchet.baseline\0'
+                [[ -d src ]] && find src -type f \( -name '*.v' -o -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) ! -name '*_test.*' ! -name 'test_*' -print0
+                [[ -d kernels ]] && find kernels -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) ! -name '*_test.*' ! -name 'test_*' -print0
+            ) | gate_cache_hash_nul_stdin "${clh_root_abs}" "lifetime_handles:${clh_self_hash}"
+        )" || clh_cache_hash=""
+        if [[ -n "${clh_cache_hash}" ]] && gate_cache_try_hit "${clh_root_abs}" "lifetime_handles_gate" "${clh_cache_hash}"; then
+            exit 0
+        fi
+    fi
+fi
+
+clh_out="$(mktemp "${TMPDIR:-/tmp}/es_clh_out.XXXXXX")"
+clh_rc=0
+scan_repo "${REPO_ROOT}" > "${clh_out}" || clh_rc=$?
+cat "${clh_out}"
+if [[ "${clh_rc}" -eq 0 && -n "${clh_cache_hash}" ]]; then
+    gate_cache_store "${clh_root_abs}" "lifetime_handles_gate" "${clh_cache_hash}" "${clh_out}"
+fi
+rm -f "${clh_out}"
+exit "${clh_rc}"

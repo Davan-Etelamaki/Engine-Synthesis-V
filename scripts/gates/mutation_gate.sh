@@ -12,6 +12,10 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
 MAX_MUTANTS=6
@@ -185,12 +189,14 @@ module_has_host_tests() {
 
 module_has_direct_host_test() {
     local root="$1" path="$2"
-    local dir base f
-    dir="$(dirname "${path}")"
-    base="$(basename "${path}" .v)"
+    local dir="${path%/*}"
+    local base="${path##*/}"
+    base="${base%.v}"
+    local f bn
     for f in "${root}/${dir}/${base}_test.v" "${root}/${dir}/${base}_"*_test.v; do
         [[ -f "${f}" ]] || continue
-        case "$(basename "${f}")" in
+        bn="${f##*/}"
+        case "${bn}" in
             *_gpu_test.v|*_gpu_integration_test.v) ;;
             *) return 0 ;;
         esac
@@ -275,9 +281,21 @@ choose_targets() {
     else
         # Clean worktree: still run a deterministic representative sample of the
         # project's host-testable modules so the gate is never vacuously green.
+        local -A host_test_dirs=()
+        local _tf _td _bn
+        while IFS= read -r _tf; do
+            [[ -n "${_tf}" ]] || continue
+            _td="${_tf%/*}"
+            host_test_dirs["${_td}"]=1
+        done < <(cd "${root}" && find src -type f -name '*_test.v' ! -name '*_gpu_test.v' ! -name '*_gpu_integration_test.v')
         while IFS= read -r p; do
             [[ -n "${p}" ]] || continue
-            if module_has_host_tests "${root}" "${p}"; then
+            _bn="${p##*/}"
+            case "${_bn}" in
+                *_test.v|*_gpu_test.v|*_gpu_integration_test.v|admin_assets.v) continue ;;
+            esac
+            _td="${p%/*}"
+            if [[ -n "${host_test_dirs[${_td}]+x}" ]]; then
                 candidates+=("${p}")
             fi
         done < <(cd "${root}" && find src -type f -name '*.v' ! -name '*_test.v' | sort)
@@ -291,7 +309,7 @@ choose_targets() {
     local -a subs=()
     local sub
     for p in "${candidates[@]}"; do
-        sub="$(dirname "${p}")"
+        sub="${p%/*}"
         if [[ -z "${sub_primary[${sub}]+x}" && -z "${sub_fallback[${sub}]+x}" && -z "${sub_expensive[${sub}]+x}" ]]; then
             subs+=("${sub}")
         fi
@@ -408,9 +426,55 @@ run_gate_for_repo() {
     fi
 
     local next_idx=0 active=0 idx t
+    local -a target_hashes=()
+    local -a target_slugs=()
+    local -a target_cached=()
+    local mut_script_hash=""
+    if [[ "${SELF_TEST}" -eq 0 && -f "${root}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        mut_script_hash="$(gate_cache_hash_files "${root}" "scripts/gates/mutation_gate.sh" "scripts/mutation_campaign.sh" "scripts/lib/gate_cache.sh")" || mut_script_hash=""
+    fi
+
+    for ((idx = 0; idx < ntargets; idx++)); do
+        t="${targets[${idx}]}"
+        local budget="${base}"
+        if [[ "${idx}" -lt "${rem}" ]]; then budget=$((budget + 1)); fi
+        if [[ "${budget}" -lt 1 ]]; then budget=1; fi
+        local t_slug="${t//\//_}"
+        target_slugs+=("${t_slug}")
+        local t_hash=""
+        local t_hit=0
+        if [[ -n "${mut_script_hash}" ]]; then
+            t_hash="$(
+                {
+                    gate_cache_emit_v_pkg_closure_nul "${root}" "${t}"
+                    if [[ -d "${root}/kernels/include" || -d "${root}/kernels/cpu" ]]; then
+                        (
+                            cd "${root}"
+                            local -a kdirs=()
+                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
+                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
+                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
+                        )
+                    fi
+                } | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}"
+            )" || t_hash=""
+            if [[ -n "${t_hash}" ]] && gate_cache_try_copy "${root}" "mut_${t_slug}" "${t_hash}" "${tmp_dir}/report_${idx}.jsonl"; then
+                printf '0\n' > "${tmp_dir}/rc_${idx}.txt"
+                printf 'cache_hit %s\n' "${t_hash}" > "${tmp_dir}/campaign_${idx}.log"
+                t_hit=1
+            fi
+        fi
+        target_hashes+=("${t_hash}")
+        target_cached+=("${t_hit}")
+    done
+
     while [[ "${next_idx}" -lt "${ntargets}" || "${active}" -gt 0 ]]; do
         while [[ "${active}" -lt "${target_parallel}" && "${next_idx}" -lt "${ntargets}" ]]; do
             idx="${next_idx}"
+            if [[ "${target_cached[${idx}]}" -eq 1 ]]; then
+                next_idx=$((next_idx + 1))
+                continue
+            fi
             t="${targets[${idx}]}"
             local budget="${base}"
             if [[ "${idx}" -lt "${rem}" ]]; then budget=$((budget + 1)); fi
@@ -495,6 +559,12 @@ run_gate_for_repo() {
                 echo "FAIL [mutation_gate] target=${t} killed=${pk} survived=${ps}" >&2
                 tail -n 25 "${log_file}" >&2
                 failures=$((failures + 1))
+            elif [[ "${rc}" -eq 0 && "${target_cached[${idx}]}" -eq 0 && -n "${target_hashes[${idx}]}" ]]; then
+                local pt
+                pt="$(jq -s 'map(select(.status == "TIMEOUT")) | length' "${out_file}")"
+                if [[ "${pt}" -eq 0 ]]; then
+                    gate_cache_store "${root}" "mut_${target_slugs[${idx}]}" "${target_hashes[${idx}]}" "${out_file}"
+                fi
             fi
         fi
     done

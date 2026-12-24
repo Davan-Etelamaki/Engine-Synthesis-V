@@ -1,6 +1,6 @@
 // Scope: Behavioral tests for the dual-store Image Agent Skills Library (base, server, session).
 // Targets: builtin_image_agent_skills, server CRUD/reload, fail-closed validation, HTTP routes, and 4 agent tools.
-// Invariants: 8 read-only base skills, atomic persistence via ES_AGENT_SKILLS_PATH, zero host path leaks,
+// Invariants: 12 read-only base skills, atomic persistence via ES_AGENT_SKILLS_PATH, zero host path leaks,
 // fail-closed invalid slug/size/base-overwrite/base-delete rejections, and session/server scope isolation.
 // Every test restores ES_AGENT_SKILLS_PATH and cleans up its isolated temp file on exit.
 module server
@@ -22,6 +22,10 @@ const skills_test_expected_base_ids = [
 	'lora_controlnet_arch_match',
 	'multi_pass_edit_decomp',
 	'final_upscale_detail',
+	'visual_qa_and_rollback',
+	'seamless_compositing_and_blend',
+	'layer_stack_management',
+	'object_removal_and_cleanup',
 ]
 
 fn skills_test_with_temp_store(tag string) (string, string) {
@@ -79,18 +83,64 @@ fn test_builtin_base_skills_and_server_crud_reload() {
 		skills_test_restore_store(old_env, tmp_path)
 	}
 
-	// Verify all 8 built-in base skills are present with source == 'base'.
+	// Verify all 12 built-in base skills are present with source == 'base'.
 	base := builtin_image_agent_skills()
-	assert base.len == 8
+	assert base.len == 12
 	mut base_seen := map[string]bool{}
+	mut base_by_id := map[string]ImageAgentSkill{}
 	for sk in base {
 		assert sk.source == 'base'
 		assert sk.title.len > 0
+		assert sk.summary.len > 0
 		assert sk.body.len > 0
+		assert sk.tags.len > 0
 		base_seen[sk.id] = true
+		base_by_id[sk.id] = sk
 	}
 	for expected_id in skills_test_expected_base_ids {
 		assert expected_id in base_seen, 'missing expected base skill: ${expected_id}'
+	}
+
+	// Verify key contracts in the 4 new editing-profile base skills and audited skills.
+	for sk in base {
+		assert !sk.body.contains('manage_history'), 'base skill ${sk.id} must not reference manage_history'
+	}
+	qa_sk := base_by_id['visual_qa_and_rollback']
+	assert qa_sk.body.contains('is_noop') && qa_sk.body.contains('changed_outside_mask_pct')
+	assert qa_sk.body.contains('inspect_result') && qa_sk.body.contains('diff_overlay=true')
+	assert qa_sk.body.contains('control_studio(action="undo"|"redo")')
+	assert qa_sk.body.contains('run_diffusion_edit(source_layer_id="base")')
+	assert qa_sk.body.contains('clear_mask') && qa_sk.body.contains('sel.modify(mode="clear")')
+
+	comp_sk := base_by_id['seamless_compositing_and_blend']
+	assert comp_sk.body.contains('comp.refine_mask') && comp_sk.body.contains('comp.pyramid_blend')
+	assert comp_sk.body.contains('comp.gradient_clone')
+		&& comp_sk.body.contains('comp.freq_color_lock')
+	assert comp_sk.body.contains('comp.over_linear') && comp_sk.body.contains('[0..1]')
+
+	layer_sk := base_by_id['layer_stack_management']
+	assert layer_sk.body.contains('run_layer_ops') && layer_sk.body.contains('stack.create')
+	assert layer_sk.body.contains('stack.reorder') && layer_sk.body.contains('to_index')
+	assert layer_sk.body.contains('S1..Sn') && layer_sk.body.contains('L0..Ln')
+	assert layer_sk.body.contains('soft_light') && layer_sk.body.contains('luminosity')
+
+	rem_sk := base_by_id['object_removal_and_cleanup']
+	assert rem_sk.body.contains('sel.modify') && rem_sk.body.contains('clear_mask')
+	assert rem_sk.body.contains('control_studio(action="undo")')
+	assert rem_sk.body.contains('run_diffusion_edit(source_layer_id="base")')
+	assert rem_sk.body.contains('diff_overlay=true')
+
+	// Audited existing skills: no broken sel.modify expand mode; clarify set_controlnet UI-only scope.
+	assert !base_by_id['localized_masked_inpaint'].body.contains('expand/feather')
+	assert base_by_id['localized_masked_inpaint'].body.contains('sel.modify(mode="clear")')
+	assert base_by_id['lora_controlnet_arch_match'].body.contains('does NOT attach a ControlNet')
+
+	// Verify agent_skills_prompt_summary emits concise `id: <1-line trigger>` entries.
+	prompt_sum := agent_skills_prompt_summary('')
+	assert prompt_sum.contains('Skills (12)')
+	assert prompt_sum.contains('read_skill(id=')
+	for sk in base {
+		assert prompt_sum.contains('- ${sk.id}: '), 'prompt summary missing trigger line for ${sk.id}'
 	}
 
 	// Initially server store is empty.
@@ -211,7 +261,7 @@ fn test_agent_skills_http_routes() {
 	assert r_base_post.status_code == 400
 	assert r_base_post.body.contains('readonly_base_skill')
 
-	// GET /v1/image/agent/skills -> 200 with all 8 base skills + saved server skill.
+	// GET /v1/image/agent/skills -> 200 with all 12 base skills + saved server skill.
 	r_get := h.handle(skills_test_req(.get, '/v1/image/agent/skills', ''))
 	assert r_get.status_code == 200
 	get_obj := skills_test_decode_obj(r_get.body)
@@ -229,7 +279,7 @@ fn test_agent_skills_http_routes() {
 			found_server = true
 		}
 	}
-	assert base_count == 8, 'expected 8 base skills, got ${base_count}'
+	assert base_count == 12, 'expected 12 base skills, got ${base_count}'
 	assert found_server, 'expected saved server skill http_grade in GET response'
 
 	// DELETE base skill ID -> 400
@@ -268,12 +318,12 @@ fn test_agent_skills_tools_via_executor() {
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()
 
-	// 1. list_skills sees base (8) + server (1) + session (1) = 10.
+	// 1. list_skills sees base (12) + server (1) + session (1) = 14.
 	ls := execute_agent_tool_call_with_ctx(mut sess, 'list_skills', '{}', epoch, 'req-ls', mut
 		nil_ctx)
 	assert ls.ok
 	ls_obj := skills_test_decode_obj(ls.result_json)
-	assert (ls_obj['count'] or { json2.Any(0) }).int() == 10
+	assert (ls_obj['count'] or { json2.Any(0) }).int() == 14
 	assert ls.result_json.contains('localized_masked_inpaint')
 	assert ls.result_json.contains('srv_seed_skill')
 	assert ls.result_json.contains('sess_seed_skill')

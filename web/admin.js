@@ -3934,6 +3934,8 @@ let imgStudioMaskBuf = null;
 let imgStudioMaskCtx = null;
 let imgStudioUndoStack = [];
 let imgStudioRedoStack = [];
+let imgStudioUserEditedSinceAgent = false;
+let imgStudioAgentApplyingAction = false;
 let imgStudioMaskDirty = true;
 let imgStudioMaskHasContentCache = false;
 let imgStudioTokenSeq = 0;
@@ -6856,13 +6858,16 @@ function imgStudioPerformRedo() {
     imgStudioSyncUndoButtons();
     return true;
 }
-function imgStudioPushUndo() {
+function imgStudioPushUndo(opts) {
     const snap = imgStudioCaptureCanvasSnapshot();
     if (!snap)
         return;
     imgStudioUndoStack.push(snap);
     imgStudioTrimUndoStack(imgStudioUndoStack);
     imgStudioRedoStack = [];
+    const fromAgent = !!(imgStudioAgentApplyingAction || (opts && (opts.fromAgent || opts.fromAiEdit)));
+    if (!fromAgent)
+        imgStudioUserEditedSinceAgent = true;
     imgStudioSyncUndoButtons();
 }
 function imgStudioLoadDataUrlOntoCanvas(dataUrl, opts) {
@@ -10120,6 +10125,31 @@ function imgStudioEnsureLayerShortIds() {
         used.add(l.shortId);
     });
 }
+function imgStudioResolveLayerByIdOrName(ref, lastLayerId) {
+    imgStudioEnsureLayerShortIds();
+    if (!Array.isArray(imgStudioLayers))
+        return null;
+    const raw = String(ref || '').trim();
+    if (!raw)
+        return null;
+    const resolved = raw === '$last' ? String(lastLayerId || '').trim() : raw;
+    if (!resolved)
+        return null;
+    const exactIdMatch = imgStudioLayers.find((l) => l && (l.id === resolved || l.shortId === resolved || l.agentLayerId === resolved));
+    if (exactIdMatch)
+        return exactIdMatch;
+    const resLow = resolved.toLowerCase();
+    if (resLow === 'l0' || resLow === 'base' || resLow === 'original' || resLow === 'layer_base') {
+        return imgStudioLayers.find((l) => l && (l.isBase || l.id === 'layer_base')) || imgStudioLayers[0] || null;
+    }
+    const ciIdMatch = imgStudioLayers.find((l) => l && ((l.id && String(l.id).toLowerCase() === resLow) || (l.shortId && String(l.shortId).toLowerCase() === resLow) || (l.agentLayerId && String(l.agentLayerId).toLowerCase() === resLow)));
+    if (ciIdMatch)
+        return ciIdMatch;
+    const nameMatches = imgStudioLayers.filter((l) => l && l.name !== undefined && l.name !== null && String(l.name).trim().toLowerCase() === resLow);
+    if (nameMatches.length === 1)
+        return nameMatches[0];
+    return null;
+}
 function imgStudioFindLayerById(idOrShort, lastLayerId) {
     imgStudioEnsureLayerShortIds();
     if (!Array.isArray(imgStudioLayers))
@@ -10268,8 +10298,11 @@ async function imgStudioExecuteEditorOps(ops, opts) {
     if (typeof imgStudioEnsureLayers === 'function')
         imgStudioEnsureLayers();
     imgStudioEnsureLayerShortIds();
+    const fromAgentOp = !!(o.fromAgent || o.fromAiEdit);
     if (!o.skipUndo && typeof imgStudioPushUndo === 'function')
-        imgStudioPushUndo();
+        imgStudioPushUndo({ fromAgent: fromAgentOp });
+    if (fromAgentOp)
+        imgStudioUserEditedSinceAgent = false;
     const base = document.getElementById('img_canvas');
     const bw = (base && base.width > 0) ? base.width : 512;
     const bh = (base && base.height > 0) ? base.height : 512;
@@ -10278,9 +10311,9 @@ async function imgStudioExecuteEditorOps(ops, opts) {
     let clientMutated = false;
     let dirtySinceServer = false;
     const resolveTarget = (raw) => {
-        const found = imgStudioFindLayerById(raw, lastId);
-        if (found)
-            return found;
+        const refStr = String(raw || '').trim();
+        if (refStr)
+            return imgStudioResolveLayerByIdOrName(refStr, lastId);
         const active = imgStudioLayers.find((l) => l && l.id === imgStudioActiveLayerId);
         if (active)
             return active;
@@ -10567,7 +10600,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             out.appliedOps.push('stack.update(' + lastId + ')');
         }
         else if (opName === 'stack.delete') {
-            const tgt = imgStudioFindLayerById(op.layer || op.target || op.id, lastId);
+            const tgt = imgStudioResolveLayerByIdOrName(op.layer || op.target || op.id, lastId);
             if (!tgt || tgt.isBase || tgt.isBaseMask) {
                 out.skippedOps.push('stack.delete: protected or missing layer');
                 continue;
@@ -10580,7 +10613,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             out.appliedOps.push('stack.delete(' + (tgt.shortId || tgt.id) + ')');
         }
         else if (opName === 'stack.reorder') {
-            const tgt = imgStudioFindLayerById(op.layer || op.target || op.id, lastId);
+            const tgt = imgStudioResolveLayerByIdOrName(op.layer || op.target || op.id, lastId);
             const curIdx = tgt ? imgStudioLayers.indexOf(tgt) : -1;
             if (curIdx < 0) {
                 out.skippedOps.push('stack.reorder: layer not found');
@@ -12818,7 +12851,8 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
                 return;
             }
             if (typeof imgStudioPushUndo === 'function')
-                imgStudioPushUndo();
+                imgStudioPushUndo({ fromAgent: true });
+            imgStudioUserEditedSinceAgent = false;
             if (typeof imgStudioEnsureLayers === 'function')
                 imgStudioEnsureLayers();
             if (typeof imgStudioEnsureLayerShortIds === 'function')
@@ -13178,9 +13212,32 @@ function imgStudioAgentHandleUiAction(ev) {
         }
     }
     else if (action === 'undo') {
-        if (typeof imgStudioPerformUndo === 'function') {
-            imgStudioPerformUndo();
-            summaryParts.push('done');
+        if (imgStudioUserEditedSinceAgent && !p.force) {
+            summaryParts.push('refused: user has manual edits since last AI action');
+        }
+        else if (typeof imgStudioPerformUndo === 'function') {
+            const rawSteps = (p.steps !== undefined && p.steps !== null) ? p.steps : ((p.count !== undefined && p.count !== null) ? p.count : 1);
+            const stepsNum = Number(rawSteps);
+            const steps = (Number.isFinite(stepsNum) && stepsNum >= 1) ? Math.min(20, Math.round(stepsNum)) : 1;
+            let applied = 0;
+            for (let i = 0; i < steps; i++) {
+                if (!imgStudioPerformUndo())
+                    break;
+                applied++;
+            }
+            if (applied > 0) {
+                imgStudioUserEditedSinceAgent = false;
+                if (typeof imgStudioCompositeLayersPreview === 'function')
+                    imgStudioCompositeLayersPreview();
+                if (typeof imgStudioRenderLayersList === 'function')
+                    imgStudioRenderLayersList();
+                if (typeof imgStudioSyncUndoButtons === 'function')
+                    imgStudioSyncUndoButtons();
+                summaryParts.push(applied === 1 ? 'done' : ('undid ' + applied + ' steps'));
+            }
+            else {
+                summaryParts.push('nothing to undo');
+            }
         }
         else {
             summaryParts.push('unavailable');
@@ -13188,8 +13245,27 @@ function imgStudioAgentHandleUiAction(ev) {
     }
     else if (action === 'redo') {
         if (typeof imgStudioPerformRedo === 'function') {
-            imgStudioPerformRedo();
-            summaryParts.push('done');
+            const rawSteps = (p.steps !== undefined && p.steps !== null) ? p.steps : ((p.count !== undefined && p.count !== null) ? p.count : 1);
+            const stepsNum = Number(rawSteps);
+            const steps = (Number.isFinite(stepsNum) && stepsNum >= 1) ? Math.min(20, Math.round(stepsNum)) : 1;
+            let applied = 0;
+            for (let i = 0; i < steps; i++) {
+                if (!imgStudioPerformRedo())
+                    break;
+                applied++;
+            }
+            if (applied > 0) {
+                if (typeof imgStudioCompositeLayersPreview === 'function')
+                    imgStudioCompositeLayersPreview();
+                if (typeof imgStudioRenderLayersList === 'function')
+                    imgStudioRenderLayersList();
+                if (typeof imgStudioSyncUndoButtons === 'function')
+                    imgStudioSyncUndoButtons();
+                summaryParts.push(applied === 1 ? 'done' : ('redid ' + applied + ' steps'));
+            }
+            else {
+                summaryParts.push('nothing to redo');
+            }
         }
         else {
             summaryParts.push('unavailable');
@@ -13197,7 +13273,14 @@ function imgStudioAgentHandleUiAction(ev) {
     }
     else if (action === 'flatten') {
         if (typeof imgStudioFlattenLayersToCanvas === 'function') {
-            imgStudioFlattenLayersToCanvas();
+            imgStudioAgentApplyingAction = true;
+            try {
+                imgStudioFlattenLayersToCanvas();
+                imgStudioUserEditedSinceAgent = false;
+            }
+            finally {
+                imgStudioAgentApplyingAction = false;
+            }
             summaryParts.push('done');
         }
         else {
@@ -13211,6 +13294,7 @@ function imgStudioAgentHandleUiAction(ev) {
         imgStudioAutoSelectionApplied = false;
         imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
         imgStudioMaskDirty = true;
+        imgStudioUserEditedSinceAgent = false;
         if (typeof imgStudioRenderMaskOverlay === 'function') imgStudioRenderMaskOverlay();
         if (typeof imgStudioRenderSelectionOverlay === 'function') imgStudioRenderSelectionOverlay();
         if (typeof imgStudioUpdateMaskBadge === 'function') imgStudioUpdateMaskBadge();
@@ -13484,6 +13568,12 @@ function imgStudioAgentLayersMeta() {
             blend_mode: normBlend(l.blend || l.blend_mode || 'normal'),
             width: (l.canvas && Number(l.canvas.width) > 0) ? Math.round(Number(l.canvas.width)) : (Number.isFinite(Number(l.width)) && Number(l.width) > 0 ? Math.round(Number(l.width)) : cw),
             height: (l.canvas && Number(l.canvas.height) > 0) ? Math.round(Number(l.canvas.height)) : (Number.isFinite(Number(l.height)) && Number(l.height) > 0 ? Math.round(Number(l.height)) : ch),
+            active: (l.id === imgStudioActiveLayerId),
+            is_base: Boolean(l.isBase),
+            is_base_mask: Boolean(l.isBaseMask),
+            clip: Boolean(l.clip),
+            has_mask: Boolean(l.maskCanvas || l.maskB64),
+            agent_layer_id: l.agentLayerId ? String(l.agentLayerId).slice(0, 64) : '',
         }));
 }
 async function imgStudioAgentRun(opts) {
@@ -13623,6 +13713,9 @@ async function imgStudioAgentRun(opts) {
     const layersMeta = imgStudioAgentLayersMeta();
     if (layersMeta.length > 0)
         body.layers = layersMeta;
+    body.undo_depth = Array.isArray(imgStudioUndoStack) ? imgStudioUndoStack.length : 0;
+    body.redo_depth = Array.isArray(imgStudioRedoStack) ? imgStudioRedoStack.length : 0;
+    body.active_layer_id = imgStudioActiveLayerId || '';
     body.client_skills = imgStudioAgentLoadSessionSkills();
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);

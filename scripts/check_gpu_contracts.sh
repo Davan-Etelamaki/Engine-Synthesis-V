@@ -266,10 +266,47 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     exit $?
 fi
 
-echo "=== check_gpu_contracts.sh ==="
-echo "Repo: ${REPO_ROOT}"
+_gc_cache_hash=""
+_gc_cap_out=""
+if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+fi
+if [[ -d "${REPO_ROOT}" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    _gc_self_hash="$(
+        (
+            cd "${REPO_ROOT}"
+            printf '%s\0' "scripts/check_gpu_contracts.sh" "scripts/lib/gate_cache.sh"
+            [[ -f scripts/legacy_gpu_debt.baseline ]] && printf '%s\0' "scripts/legacy_gpu_debt.baseline"
+            [[ -f Makefile ]] && printf '%s\0' "Makefile"
+            find scripts/gates -maxdepth 1 -type f -name '*.sh' -print0
+        ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "gpu_contracts_scripts_v1"
+    )" || _gc_self_hash=""
+    if [[ -n "${_gc_self_hash}" ]]; then
+        _gc_cache_hash="$(
+            (
+                cd "${REPO_ROOT}"
+                [[ -d src ]] && find src -type f -name '*.v' -print0
+                [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) -print0
+                [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
+                [[ -d tests/cuda ]] && find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+            ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "gpu_contracts_v1:${_gc_self_hash}"
+        )" || _gc_cache_hash=""
+        if [[ -n "${_gc_cache_hash}" ]] && gate_cache_try_hit "${REPO_ROOT}" "gpu_contracts_gate" "${_gc_cache_hash}"; then
+            exit 0
+        fi
+    fi
+fi
+
 _par_tmp="$(mktemp -d)"
 es_gates_register_tmp "${_par_tmp}"
+if [[ -n "${_gc_cache_hash}" ]]; then
+    _gc_cap_out="${_par_tmp}/captured.out"
+    exec 3>&1
+    exec > "${_gc_cap_out}"
+fi
+echo "=== check_gpu_contracts.sh ==="
+echo "Repo: ${REPO_ROOT}"
 _run_par_gate() {
     local idx="$1"
     shift
@@ -422,8 +459,17 @@ else
 fi
 if [[ "${total_rc}" -eq 0 ]]; then
     echo "VERDICT: GREEN (all 26 GPU contract gates passed)"
+    if [[ -n "${_gc_cap_out}" && -f "${_gc_cap_out}" ]]; then
+        exec 1>&3 3>&-
+        cat "${_gc_cap_out}"
+        gate_cache_store "${REPO_ROOT}" "gpu_contracts_gate" "${_gc_cache_hash}" "${_gc_cap_out}"
+    fi
     exit 0
 else
+    if [[ -n "${_gc_cap_out}" && -f "${_gc_cap_out}" ]]; then
+        exec 1>&3 3>&-
+        cat "${_gc_cap_out}"
+    fi
     echo "VERDICT: RED (GPU contract violations detected)" >&2
     exit 1
 fi

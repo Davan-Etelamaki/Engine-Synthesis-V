@@ -43,6 +43,10 @@ SCAN_PARTS=(
   "${SCRIPT_DIR}/test_integrity_scan_checks.v"
 )
 source "${SCRIPT_DIR}/../lib/test_integrity_gpu_skip_scan.sh"
+if [[ -f "${SCRIPT_DIR}/../lib/gate_cache.sh" ]]; then
+  # shellcheck source=../lib/gate_cache.sh
+  source "${SCRIPT_DIR}/../lib/gate_cache.sh"
+fi
 
 ensure_scan_bin() {
   if [[ -n "${SCAN_BIN}" && -x "${SCAN_BIN}" ]]; then
@@ -860,8 +864,41 @@ case "${1:-}" in
     run_self_test
     ;;
   "")
+    ti_cache_hash=""
+    if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+      ti_self_hash="$(gate_cache_hash_files "${REPO_ROOT}" \
+        "scripts/gates/test_integrity_gate.sh" \
+        "scripts/gates/test_integrity_scan.v" \
+        "scripts/gates/test_integrity_scan_checks.v" \
+        "scripts/lib/test_integrity_gpu_skip_scan.sh" \
+        "scripts/lib/gate_cache.sh")" || ti_self_hash=""
+      if [[ -n "${ti_self_hash}" ]]; then
+        ti_cache_hash="$(
+          (
+            cd "${REPO_ROOT}"
+            local_dirs=()
+            [[ -d src ]] && local_dirs+=(src)
+            [[ -d kernels ]] && local_dirs+=(kernels)
+            [[ -d tests/cuda ]] && local_dirs+=(tests/cuda)
+            [[ -d scripts ]] && local_dirs+=(scripts)
+            if [[ "${#local_dirs[@]}" -gt 0 ]]; then
+              find "${local_dirs[@]}" -type f \( -name '*.v' -o -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.sh' \) -print0
+            fi
+          ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "test_integrity:${ti_self_hash}"
+        )" || ti_cache_hash=""
+        if [[ -n "${ti_cache_hash}" ]] && gate_cache_try_hit "${REPO_ROOT}" "test_integrity_gate" "${ti_cache_hash}"; then
+          exit 0
+        fi
+      fi
+    fi
     gate_rc=0
-    run_checks "${REPO_ROOT}" 0 || gate_rc=$?
+    ti_out_file="$(mktemp "${TMPDIR:-/tmp}/es_ti_out.XXXXXX")"
+    run_checks "${REPO_ROOT}" 0 > "${ti_out_file}" || gate_rc=$?
+    cat "${ti_out_file}"
+    if [[ "${gate_rc}" -eq 0 && -n "${ti_cache_hash}" ]]; then
+      gate_cache_store "${REPO_ROOT}" "test_integrity_gate" "${ti_cache_hash}" "${ti_out_file}"
+    fi
+    rm -f "${ti_out_file}"
     exit "${gate_rc}"
     ;;
   *)

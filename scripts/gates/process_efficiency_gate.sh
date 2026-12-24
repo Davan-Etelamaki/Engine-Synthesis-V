@@ -7,6 +7,10 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 LOG_PATH=""
 FAIL_ON_OVER_BUDGET=0
@@ -891,26 +895,61 @@ if (( SAVE_BASELINE == 1 )); then
     exit "${save_rc}"
 fi
 
+peg_cache_hash=""
+if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_files >/dev/null 2>&1; then
+    peg_root_abs="$(cd "${REPO_ROOT}" && pwd)"
+    peg_bl_path="$(baseline_descriptor_path "${peg_root_abs}")"
+    peg_scripts=("${DEFAULT_SCRIPTS[@]}")
+    if (( ${#REQUIRE_LIST[@]} > 0 )); then
+        peg_scripts=("${REQUIRE_LIST[@]}")
+    fi
+    peg_key_extra="peg:fob=${FAIL_ON_OVER_BUDGET}:cr=${CHECK_REGRESSIONS}:bo=${BASELINE_OVERRIDE_SET}:${peg_bl_path}:${peg_scripts[*]}"
+    peg_cache_hash="$(gate_cache_hash_files "${peg_root_abs}" \
+        "${DEFAULT_REPO_ROOT}/scripts/gates/process_efficiency_gate.sh" \
+        "${DEFAULT_REPO_ROOT}/scripts/lib/process_efficiency_lib.sh" \
+        "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" \
+        "scripts/lib/process_bench.sh" \
+        "${peg_bl_path}" \
+        "${LOG_PATH}" \
+        "${peg_scripts[@]}")" || peg_cache_hash=""
+    if [[ -n "${peg_cache_hash}" ]]; then
+        peg_cache_hash="$(printf '%s:%s\n' "${peg_key_extra}" "${peg_cache_hash}" | sha256sum)" || peg_cache_hash=""
+        peg_cache_hash="${peg_cache_hash%% *}"
+    fi
+    if [[ -n "${peg_cache_hash}" ]] && gate_cache_try_hit "${peg_root_abs}" "process_efficiency_gate" "${peg_cache_hash}"; then
+        exit 0
+    fi
+fi
+
+peg_out="$(mktemp "${TMPDIR:-/tmp}/es_peg_out.XXXXXX")"
 gate_rc=0
 if (( ${#REQUIRE_LIST[@]} > 0 )); then
-    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" "${REQUIRE_LIST[@]}"; then
+    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" "${REQUIRE_LIST[@]}" > "${peg_out}"; then
         gate_rc=0
     else
         gate_rc=$?
     fi
 else
-    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}"; then
+    if run_gate "${REPO_ROOT}" "${LOG_PATH}" "${FAIL_ON_OVER_BUDGET}" "${CHECK_REGRESSIONS}" > "${peg_out}"; then
         gate_rc=0
     else
         gate_rc=$?
     fi
 fi
+cat "${peg_out}"
 if (( gate_rc == 2 )); then
+    rm -f "${peg_out}"
     echo "VERDICT: RED (process efficiency gate: usage or missing baseline evidence)" >&2
     exit 2
 fi
 if (( gate_rc != 0 )); then
+    rm -f "${peg_out}"
     echo "VERDICT: RED (process efficiency gate failed)" >&2
     exit 1
 fi
+echo "VERDICT: GREEN (process efficiency gate passed)" >> "${peg_out}"
 echo "VERDICT: GREEN (process efficiency gate passed)"
+if [[ -n "${peg_cache_hash}" ]]; then
+    gate_cache_store "${peg_root_abs}" "process_efficiency_gate" "${peg_cache_hash}" "${peg_out}"
+fi
+rm -f "${peg_out}"

@@ -114,11 +114,27 @@ _es_sort_array() {
 _es_collect_sorted_files() {
     local -n _es_csf="$1"
     local d="$2" m="$3"; shift 3
-    local -a t=()
+    _es_csf=()
+    [[ -d "$d" ]] || return 0
+    local -a find_args=("$d")
+    if [[ "$m" -ge 0 ]]; then
+        find_args+=(-maxdepth "$m")
+    fi
+    find_args+=(-type f)
+    if [[ $# -gt 0 ]]; then
+        find_args+=(\()
+        local first=1 p
+        for p in "$@"; do
+            if (( ! first )); then find_args+=(-o); fi
+            find_args+=(-name "$p")
+            first=0
+        done
+        find_args+=(\))
+    fi
     local l
-    while IFS= read -r l; do [[ -n "$l" ]] && t+=("$l"); done < <(_es_files_rec "$d" "$m" 0 "$@")
-    _es_sort_array t
-    _es_csf=("${t[@]}")
+    while IFS= read -r l; do
+        [[ -n "$l" ]] && _es_csf+=("$l")
+    done < <(find "${find_args[@]}" | LC_ALL=C sort)
 }
 
 # Pre-filter file list with ripgrep (rc=0 match, rc=1 no match, rc>=2 fail-closed).

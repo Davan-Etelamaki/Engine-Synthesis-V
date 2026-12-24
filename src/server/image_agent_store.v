@@ -61,44 +61,65 @@ struct ImageAgentToolCall {
 	arguments string
 }
 
+struct ImageAgentClientLayer {
+	id             string
+	name           string
+	kind           string
+	visible        bool
+	opacity        f64
+	blend          string
+	width          int
+	height         int
+	active         bool
+	is_base        bool
+	is_base_mask   bool
+	clip           bool
+	has_mask       bool
+	agent_layer_id string
+}
+
 struct ImageAgentSession {
 mut:
-	mu                    sync.Mutex
-	in_flight             int
-	edit_active           bool
-	session_id            string
-	status                string // 'running' | 'waiting_user' | 'completed' | 'cancelled' | 'error'
-	created_ms            i64
-	last_access_ms        i64
-	active_model          string
-	original_image_b64    string
-	original_thumb_b64    string
-	base_image_b64        string
-	base_thumb_b64        string
-	base_width            int
-	base_height           int
-	base_rgba             []u8
-	mask_b64              string
-	selection_b64         string
-	client_layers_sum     string
-	client_layers_json    string
-	client_skills_json    string
-	original_goal         string
-	messages              []ImageAgentMessage
-	staged                []ImageAgentStagedLayer
-	staged_seq            int
-	staged_bytes          i64
-	turns_used            int
-	canvas_epoch          int
-	diffusion_calls       int
-	edits_since_inspect   int
-	turns_since_inspect   int
-	grounding_every_edits int
-	grounding_every_turns int
-	pending_question      string
-	pending_options       []string
-	seen_mutating_calls   map[string]bool
-	last_failed_op_sig    string
+	mu                     sync.Mutex
+	in_flight              int
+	edit_active            bool
+	session_id             string
+	status                 string // 'running' | 'waiting_user' | 'completed' | 'cancelled' | 'error'
+	created_ms             i64
+	last_access_ms         i64
+	active_model           string
+	original_image_b64     string
+	original_thumb_b64     string
+	base_image_b64         string
+	base_thumb_b64         string
+	base_width             int
+	base_height            int
+	base_rgba              []u8
+	mask_b64               string
+	selection_b64          string
+	selection_coverage     f64
+	client_layers_sum      string
+	client_layers_json     string
+	client_skills_json     string
+	client_undo_depth      int
+	client_redo_depth      int
+	client_active_layer_id string
+	original_goal          string
+	messages               []ImageAgentMessage
+	staged                 []ImageAgentStagedLayer
+	staged_seq             int
+	staged_bytes           i64
+	turns_used             int
+	canvas_epoch           int
+	diffusion_calls        int
+	edits_since_inspect    int
+	turns_since_inspect    int
+	grounding_every_edits  int
+	grounding_every_turns  int
+	pending_question       string
+	pending_options        []string
+	seen_mutating_calls    map[string]bool
+	last_failed_op_sig     string
 }
 
 fn (s &ImageAgentSession) canvas_state_id() string {
@@ -359,6 +380,123 @@ fn parse_agent_chat_history(req_map map[string]json2.Any) []ImageAgentMessage {
 	return valid
 }
 
+fn parse_single_agent_client_layer(im map[string]json2.Any) ImageAgentClientLayer {
+	id := sanitize_agent_attachment_label(if v := im['id'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	})
+	raw_name := if v := im['name'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else if v := im['label'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	}
+	name := sanitize_agent_attachment_label(raw_name)
+	kind := sanitize_agent_attachment_label(if v := im['kind'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	})
+	visible := if v := im['visible'] {
+		if v is bool { v } else { true }
+	} else if v := im['vis'] {
+		if v is bool { v } else { true }
+	} else {
+		true
+	}
+	opacity := if v := im['opacity'] {
+		if v is json2.Null { 1.0 } else { clamp_unit_f64(v.f64(), 1.0) }
+	} else if v := im['opac'] {
+		if v is json2.Null { 1.0 } else { clamp_unit_f64(v.f64(), 1.0) }
+	} else {
+		1.0
+	}
+	raw_blend := if v := im['blend'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else if v := im['blend_mode'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	}
+	blend := sanitize_agent_attachment_label(raw_blend)
+	width := if v := im['width'] {
+		if v is json2.Null {
+			0
+		} else {
+			w := v.int()
+			if w > 0 { w } else { 0 }
+		}
+	} else {
+		0
+	}
+	height := if v := im['height'] {
+		if v is json2.Null {
+			0
+		} else {
+			h := v.int()
+			if h > 0 { h } else { 0 }
+		}
+	} else {
+		0
+	}
+	active := if v := im['active'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	is_base := if v := im['is_base'] {
+		if v is bool { v } else { false }
+	} else if v := im['isBase'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	is_base_mask := if v := im['is_base_mask'] {
+		if v is bool { v } else { false }
+	} else if v := im['isBaseMask'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	clip := if v := im['clip'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	has_mask := if v := im['has_mask'] {
+		if v is bool { v } else { false }
+	} else if v := im['hasMask'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	raw_agent_lid := if v := im['agent_layer_id'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else if v := im['agentLayerId'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	}
+	return ImageAgentClientLayer{
+		id:             id
+		name:           name
+		kind:           kind
+		visible:        visible
+		opacity:        opacity
+		blend:          blend
+		width:          width
+		height:         height
+		active:         active
+		is_base:        is_base
+		is_base_mask:   is_base_mask
+		clip:           clip
+		has_mask:       has_mask
+		agent_layer_id: sanitize_agent_attachment_label(raw_agent_lid)
+	}
+}
+
 fn parse_agent_client_layers_json(req_map map[string]json2.Any) (string, string) {
 	raw_any := req_map['layers'] or { return '', '[]' }
 	if raw_any is json2.Null || raw_any !is []json2.Any {
@@ -377,58 +515,8 @@ fn parse_agent_client_layers_json(req_map map[string]json2.Any) (string, string)
 		if item !is map[string]json2.Any {
 			continue
 		}
-		im := item.as_map()
-		id := sanitize_agent_attachment_label(if v := im['id'] {
-			if v is json2.Null { '' } else { v.str() }
-		} else {
-			''
-		})
-		label := sanitize_agent_attachment_label(if v := im['label'] {
-			if v is json2.Null { '' } else { v.str() }
-		} else {
-			''
-		})
-		kind := sanitize_agent_attachment_label(if v := im['kind'] {
-			if v is json2.Null { '' } else { v.str() }
-		} else {
-			''
-		})
-		visible := if v := im['visible'] {
-			if v is bool { v } else { true }
-		} else {
-			true
-		}
-		opacity := if v := im['opacity'] {
-			if v is json2.Null { 1.0 } else { clamp_unit_f64(v.f64(), 1.0) }
-		} else {
-			1.0
-		}
-		blend_mode := sanitize_agent_attachment_label(if v := im['blend_mode'] {
-			if v is json2.Null { '' } else { v.str() }
-		} else {
-			''
-		})
-		width := if v := im['width'] {
-			if v is json2.Null {
-				0
-			} else {
-				w := v.int()
-				if w > 0 { w } else { 0 }
-			}
-		} else {
-			0
-		}
-		height := if v := im['height'] {
-			if v is json2.Null {
-				0
-			} else {
-				h := v.int()
-				if h > 0 { h } else { 0 }
-			}
-		} else {
-			0
-		}
-		rows << '{"id":${jstr(id)},"label":${jstr(label)},"kind":${jstr(kind)},"visible":${visible},"opacity":${opacity:.3f},"blend_mode":${jstr(blend_mode)},"width":${width},"height":${height}}'
+		l := parse_single_agent_client_layer(item.as_map())
+		rows << '{"id":${jstr(l.id)},"name":${jstr(l.name)},"label":${jstr(l.name)},"kind":${jstr(l.kind)},"visible":${l.visible},"opacity":${l.opacity:.3f},"blend":${jstr(l.blend)},"blend_mode":${jstr(l.blend)},"width":${l.width},"height":${l.height},"active":${l.active},"is_base":${l.is_base},"is_base_mask":${l.is_base_mask},"clip":${l.clip},"has_mask":${l.has_mask},"agent_layer_id":${jstr(l.agent_layer_id)}}'
 	}
 	if rows.len == 0 {
 		return '', '[]'
@@ -825,6 +913,12 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 			return 'Inspecting canvas and staged layer stack'
 		}
 		'analyze_image_region' {
+			if rv := args_map['region'] {
+				if rv is []json2.Any && rv.as_array().len == 4 {
+					ra := rv.as_array()
+					return 'analyze_image_region [${ra[0].f64():.2f},${ra[1].f64():.2f},${ra[2].f64():.2f},${ra[3].f64():.2f}]'
+				}
+			}
 			x1 := if v := args_map['x1'] { v.f64() } else { 0.0 }
 			y1 := if v := args_map['y1'] { v.f64() } else { 0.0 }
 			x2 := if v := args_map['x2'] { v.f64() } else { 1.0 }

@@ -92,6 +92,10 @@ CHECK4_LEGACY_RATCHET=(
 
 # shellcheck source=../lib/agentic_safety_gates_lib.sh
 source "${DEFAULT_REPO_ROOT}/scripts/lib/agentic_safety_gates_lib.sh"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 
 _asg_b64_sha256() {
     local file="$1"
@@ -851,4 +855,36 @@ if [[ "${MODE}" == "self-test" ]]; then
     run_self_test || exit $?
     exit 0
 fi
-scan_repo "${TARGET_REPO}" || exit $?
+
+asg_cache_hash=""
+if [[ -d "${TARGET_REPO}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    asg_root_abs="$(cd "${TARGET_REPO}" && pwd)"
+    asg_self_hash="$(gate_cache_hash_files "${DEFAULT_REPO_ROOT}" "scripts/gates/agentic_safety_gates.sh" "scripts/lib/agentic_safety_gates_lib.sh" "scripts/lib/gate_cache.sh")" || asg_self_hash=""
+    if [[ -n "${asg_self_hash}" ]]; then
+        asg_cache_hash="$(
+            (
+                cd "${asg_root_abs}"
+                [[ -d src ]] && find src -type f -name '*.v' -print0
+                [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+                [[ -f web/admin.html ]] && printf 'web/admin.html\0'
+                [[ -f web/admin.js ]] && printf 'web/admin.js\0'
+                if [[ -d scripts ]]; then
+                    find scripts -maxdepth 1 -type f \( -name 'release*.sh' -o -name 'deploy*.sh' \) -print0
+                fi
+            ) | gate_cache_hash_nul_stdin "${asg_root_abs}" "agentic_safety:${asg_self_hash}"
+        )" || asg_cache_hash=""
+        if [[ -n "${asg_cache_hash}" ]] && gate_cache_try_hit "${asg_root_abs}" "agentic_safety_gate" "${asg_cache_hash}"; then
+            exit 0
+        fi
+    fi
+fi
+
+asg_out="$(mktemp "${TMPDIR:-/tmp}/es_asg_out.XXXXXX")"
+asg_register_tmp "${asg_out}"
+asg_rc=0
+scan_repo "${TARGET_REPO}" > "${asg_out}" || asg_rc=$?
+cat "${asg_out}"
+if [[ "${asg_rc}" -eq 0 && -n "${asg_cache_hash}" ]]; then
+    gate_cache_store "${asg_root_abs}" "agentic_safety_gate" "${asg_cache_hash}" "${asg_out}"
+fi
+exit "${asg_rc}"

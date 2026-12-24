@@ -453,3 +453,132 @@ fn test_reasoning_content_only_assistant_turn_emits_valid_json() {
 	}
 	assert found_rc_only
 }
+
+fn test_agent_tool_call_name_normalization_and_upstream_id_remapping() {
+	// 1. Live-prod mangled tool names with `call_chatcmpl-*` suffixes recover cleanly.
+	assert normalize_agent_tool_call_name('inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert normalize_agent_tool_call_name('run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
+	assert normalize_agent_tool_call_name('inspect_result_nocall_chatcmpl-25_0') == 'inspect_result'
+	assert normalize_agent_tool_call_name('inspect_resultcall_chatcmpl-25_0') == 'inspect_result'
+
+	// 2. Cumulative / single-chunk SSE merge keeps known names intact and normalizes mangled chunks.
+	assert merge_agent_tool_call_name('', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert merge_agent_tool_call_name('', 'run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
+	assert merge_agent_tool_call_name('inspect_result', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_', 'result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert merge_agent_tool_call_name('run_diffusion_', 'edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
+
+	// 3. Negative controls: unknown tools or overlong/non-separator glue MUST remain rejected.
+	assert normalize_agent_tool_call_name('shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
+	assert normalize_agent_tool_call_name('delete_everything_call_chatcmpl-1_0') == 'delete_everything_call_chatcmpl-1_0'
+	assert normalize_agent_tool_call_name('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0') == 'inspect_result_too_long_glue_suffix_call_chatcmpl-1_0'
+	assert normalize_agent_tool_call_name('inspect_resultnocall_chatcmpl-25_0') == 'inspect_resultnocall_chatcmpl-25_0'
+	assert merge_agent_tool_call_name('', 'shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
+
+	// Verify genuine unknown tool with `call_chatcmpl-*` suffix still fails closed in dispatcher.
+	mut reject_sess := ImageAgentSession{
+		session_id: 'sess-reject-unknown'
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	rej := execute_agent_tool_call_with_ctx(mut reject_sess, normalize_agent_tool_call_name('shell_exec_call_chatcmpl-1_0'),
+		'{}', get_image_interrupt_epoch(), 'req-reject-unknown', mut nil_ctx)
+	assert !rej.ok && rej.error_code == 'unknown_tool'
+
+	// 4. SSE stream path: single-chunk mangled names normalize to canonical tool names.
+	mut srv := net.TcpConn{}
+	mut reasoning_sb := strings.new_builder(16)
+	mut content_sb := strings.new_builder(16)
+	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut slot_redirects := map[int]int{}
+	mut fr := []string{}
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-26_0","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_chatcmpl-21_0","function":{"name":"run_diffusion_edit-yetcall_chatcmpl-21_0","arguments":"{\\"prompt\\":\\"fix\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert tc_builders[0].name == 'inspect_result'
+	assert tc_builders[1].name == 'run_diffusion_edit'
+
+	// 5. Upstream request serialization remaps `call_chatcmpl-*` IDs deterministically to 9-char
+	// alphanumeric IDs consistently across paired assistant.tool_calls[].id and tool.tool_call_id,
+	// while leaving short non-chatcmpl IDs unchanged.
+	sess := ImageAgentSession{
+		session_id:  'sess-id-remap'
+		base_width:  64
+		base_height: 64
+		messages:    [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Inspect and edit'
+			},
+			ImageAgentMessage{
+				role:       'assistant'
+				tool_calls: [
+					ImageAgentToolCall{
+						id:        'call_chatcmpl-21_0'
+						name:      'run_diffusion_edit'
+						arguments: '{"prompt":"clean sky"}'
+					},
+					ImageAgentToolCall{
+						id:        'call_chatcmpl-26_0'
+						name:      'inspect_result'
+						arguments: '{}'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: 'call_chatcmpl-21_0'
+				content:      '{"ok":true}'
+			},
+			ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: 'call_chatcmpl-26_0'
+				content:      '{"ok":true}'
+			},
+			ImageAgentMessage{
+				role:       'assistant'
+				tool_calls: [
+					ImageAgentToolCall{
+						id:        'c2'
+						name:      'inspect_layer_stack'
+						arguments: '{}'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: 'c2'
+				content:      '{"ok":true}'
+			},
+		]
+	}
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert !body.contains('call_chatcmpl-21_0'), 'long hyphenated call_chatcmpl ID must not leak upstream'
+	assert !body.contains('call_chatcmpl-26_0'), 'long hyphenated call_chatcmpl ID must not leak upstream'
+	dec := json2.decode[json2.Any](body) or {
+		assert false, 'upstream JSON malformed: ${err}'
+		return
+	}
+	msgs := (dec.as_map()['messages'] or { panic('missing messages') }).as_array()
+	// messages[0]=system, [1]=user, [2]=assistant(2 tcs), [3]=tool0, [4]=tool1, [5]=assistant(c2), [6]=tool(c2)
+	asst_tcs := (msgs[2].as_map()['tool_calls'] or { panic('missing tool_calls') }).as_array()
+	id0 := (asst_tcs[0].as_map()['id'] or { json2.Null{} }).str()
+	id1 := (asst_tcs[1].as_map()['id'] or { json2.Null{} }).str()
+	assert id0 == 'c00000001' && id0.len == 9
+	assert id1 == 'c00000002' && id1.len == 9
+	assert (msgs[3].as_map()['tool_call_id'] or { json2.Null{} }).str() == 'c00000001'
+	assert (msgs[4].as_map()['tool_call_id'] or { json2.Null{} }).str() == 'c00000002'
+	c2_tcs := (msgs[5].as_map()['tool_calls'] or { panic('missing tool_calls') }).as_array()
+	assert (c2_tcs[0].as_map()['id'] or { json2.Null{} }).str() == 'c2'
+	assert (msgs[6].as_map()['tool_call_id'] or { json2.Null{} }).str() == 'c2'
+
+	// 6. System prompt documents client-side undo/redo, clear_mask, source_layer_id="base",
+	// and never references removed server-side manage_history.
+	sys_prompt := build_agent_system_prompt_ex(&sess, false, false)
+	assert !sys_prompt.contains('manage_history')
+	assert sys_prompt.contains('control_studio(action="undo"|"redo")')
+	assert sys_prompt.contains('control_studio(action="clear_mask")')
+	assert sys_prompt.contains('sel.modify(mode="clear")')
+	assert sys_prompt.contains('source_layer_id="base"')
+	assert sys_prompt.contains('studio_state')
+}

@@ -166,6 +166,7 @@ struct ImageAgentToolOutcome {
 fn (mut s ImageAgentSession) clear_stale_masks_on_dim_change(new_w int, new_h int, prev_w int, prev_h int) {
 	if prev_w > 0 && prev_h > 0 && (new_w != prev_w || new_h != prev_h) {
 		s.selection_b64 = ''
+		s.selection_coverage = 0.0
 	}
 	if s.base_width > 0 && s.base_height > 0 && (new_w != s.base_width || new_h != s.base_height) {
 		s.mask_b64 = ''
@@ -201,8 +202,9 @@ fn clamp_unit_f64(v f64, fallback f64) f64 {
 }
 
 fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, args_json string, entry_epoch i64, req_id string, mut tool_ctx &ServerToolContext) ImageAgentToolOutcome {
-	args_map := if args_json.trim_space().len > 0 {
-		decode_json_object(args_json) or {
+	coerced_args := coerce_agent_tool_args_json(args_json)
+	args_map := if coerced_args.trim_space().len > 0 {
+		decode_json_object(coerced_args) or {
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'invalid_tool_args'
@@ -245,11 +247,12 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			for st in s.staged {
 				rows << '{"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},"committed":${st.committed}}'
 			}
+			studio_state := build_agent_studio_state_json(s)
 			res := '{"ok":true,"base_width":${s.base_width},"base_height":${s.base_height},"has_mask":${s.mask_b64.len > 0},"has_selection":${s.selection_b64.len > 0},"active_model":${jstr(s.active_model)},"staged_layers":[${rows.join(',')}],"client_layers":${if s.client_layers_json.len > 0 {
 				s.client_layers_json
 			} else {
 				'[]'
-			}},"client_layers_summary":${jstr(s.client_layers_sum)}}'
+			}},"client_layers_summary":${jstr(s.client_layers_sum)},"studio_state":${studio_state}}'
 			staged_len := s.staged.len
 			s.mu.unlock()
 			return ImageAgentToolOutcome{
@@ -260,41 +263,9 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 		}
 		'analyze_image_region' {
 			target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
-			mut rgba := []u8{}
-			mut w := 0
-			mut h := 0
-			mut lid := ''
-			mut not_found := false
 			s.mu.@lock()
-			if target_id.len == 0 {
-				_, rgba, w, h, lid = s.current_working_image()
-			} else if target_id == 'base' {
-				rgba = s.base_rgba.clone()
-				w = s.base_width
-				h = s.base_height
-				lid = 'base'
-			} else {
-				mut matched := false
-				for st in s.staged {
-					if st.layer_id == target_id && st.png_b64.len > 0 {
-						if px := decode_bounded_image_b64(st.png_b64, 'agent_analyze') {
-							if dec_rgba := to_rgba_u8(px) {
-								rgba = dec_rgba.clone()
-								w = px.width
-								h = px.height
-								lid = st.layer_id
-								matched = true
-							}
-						}
-						break
-					}
-				}
-				if !matched {
-					not_found = true
-				}
-			}
-			s.mu.unlock()
-			if not_found {
+			_, rgba, w, h, lid := resolve_agent_source_layer_locked(mut s, target_id) or {
+				s.mu.unlock()
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'layer_not_found'
@@ -302,6 +273,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 					summary:     'Layer not found: ${target_id}'
 				}
 			}
+			s.mu.unlock()
 			if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
 				return ImageAgentToolOutcome{
 					ok:          false
@@ -310,10 +282,15 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 					summary:     'No image available to analyze'
 				}
 			}
-			x1 := parse_unit_region_coord(args_map, 'x1', 0.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord x1' } }
-			y1 := parse_unit_region_coord(args_map, 'y1', 0.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord y1' } }
-			x2 := parse_unit_region_coord(args_map, 'x2', 1.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord x2' } }
-			y2 := parse_unit_region_coord(args_map, 'y2', 1.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord y2' } }
+			x1, y1, x2, y2 := parse_agent_analyze_region(args_map) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'invalid_region')
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_region'
+					result_json: '{"ok":false,"error_code":"invalid_region","detail":${jstr(detail)}}'
+					summary:     detail
+				}
+			}
 			px0 := int(math.floor(math.min(x1, x2) * f64(w)))
 			py0 := int(math.floor(math.min(y1, y2) * f64(h)))
 			px1 := int(math.min(f64(w), math.max(f64(px0 + 1), math.ceil(math.max(x1, x2) * f64(w)))))
@@ -363,7 +340,22 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			} else {
 				'null'
 			}
-			res := '{"ok":true,"layer_id":${jstr(lid)},"pixels":${cnt},"mean_r":${sr / fc:.2f},"mean_g":${sg / fc:.2f},"mean_b":${sb / fc:.2f},"mean_luma":${ml:.2f},"std_luma":${std_l:.2f},"min_luma":${mn},"max_luma":${mx},"empty_region":${empty_reg_json},"empty_region_area_pct":${empty_reg.area_pct:.2f}}'
+			has_sample, sp_x, sp_y, sp_rad := parse_agent_sample_point(args_map) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'invalid_sample_point')
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_sample_point'
+					result_json: '{"ok":false,"error_code":"invalid_sample_point","detail":${jstr(detail)}}'
+					summary:     detail
+				}
+			}
+			sampled_kv := if has_sample {
+				',"sampled_color":${sample_agent_image_color_json(rgba, w, h, sp_x, sp_y, sp_rad)}'
+			} else {
+				''
+			}
+			quality_audit_json := audit_agent_image_quality_json(rgba, w, h)
+			res := '{"ok":true,"layer_id":${jstr(lid)},"pixels":${cnt},"mean_r":${sr / fc:.2f},"mean_g":${sg / fc:.2f},"mean_b":${sb / fc:.2f},"mean_luma":${ml:.2f},"std_luma":${std_l:.2f},"min_luma":${mn},"max_luma":${mx},"empty_region":${empty_reg_json},"empty_region_area_pct":${empty_reg.area_pct:.2f}${sampled_kv},"quality_audit":${quality_audit_json}}'
 			thumb := make_thumb_b64(rgba, w, h)
 			return ImageAgentToolOutcome{
 				ok:                true
@@ -407,7 +399,10 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				out_ops << item.json_str()
 			}
 			ui_payload := '{"action":"run_layer_ops","params":{"ops":[${out_ops.join(',')}]}}'
-			return ImageAgentToolOutcome{ ok: true, ui_action_json: ui_payload, result_json: '{"ok":true,"queued":${arr.len},"emitted":true,"note":"Client-only stack mutation queued; subsequent server edits in this turn still see the pre-run_layer_ops image, so run stack/text/svg ops after server pixel edits."}', summary: 'Queued ${arr.len} layer op(s)' }
+			s.mu.@lock()
+			studio_state := build_agent_studio_state_json(s)
+			s.mu.unlock()
+			return ImageAgentToolOutcome{ ok: true, ui_action_json: ui_payload, result_json: '{"ok":true,"queued":${arr.len},"emitted":true,"note":"Client-only stack mutation queued; subsequent server edits in this turn still see the pre-run_layer_ops image, so run stack/text/svg ops after server pixel edits.","studio_state":${studio_state}}', summary: 'Queued ${arr.len} layer op(s)' }
 		}
 		'run_preprocessor_preview' {
 			return exec_agent_preprocessor_preview(mut s, args_map, entry_epoch)
@@ -419,40 +414,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			return exec_agent_upscale_detail(mut s, args_map)
 		}
 		'control_studio' {
-			action := (if v := args_map['action'] { v.str() } else { '' }).trim_space().to_lower()
-			if action !in image_agent_allowed_ui_actions {
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'invalid_ui_action'
-					result_json: '{"ok":false,"error_code":"invalid_ui_action","action":${jstr(action)}}'
-					summary:     'Rejected unknown studio UI action'
-				}
-			}
-			mut params_json := '{}'
-			if pv := args_map['params'] {
-				if pv is map[string]json2.Any {
-					params_json = pv.json_str()
-				} else if pv !is json2.Null {
-					return ImageAgentToolOutcome{
-						ok:          false
-						error_code:  'invalid_ui_params'
-						result_json: '{"ok":false,"error_code":"invalid_ui_params"}'
-						summary:     'control_studio params must be an object'
-					}
-				}
-			}
-			ui_payload := '{"action":${jstr(action)},"params":${params_json}}'
-			next_kv := if action in ['set_controlnet', 'set_params', 'set_prompt'] {
-				',"next_step":"UI updated; continue if pixel/diffusion edits remain."'
-			} else {
-				''
-			}
-			return ImageAgentToolOutcome{
-				ok:             true
-				ui_action_json: ui_payload
-				result_json:    '{"ok":true,"action":${jstr(action)},"emitted":true${next_kv}}'
-				summary:        'Emitted studio UI action ${action}'
-			}
+			return exec_agent_control_studio(mut s, args_map)
 		}
 		'inspect_result' {
 			return exec_agent_inspect_result(mut s, args_map)
@@ -687,6 +649,20 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		if sel_only { 'Selection Mask' } else { 'Ops Edit' }
 	}
 	if sel_only {
+		if is_sel_clear_op_sequence(ops) {
+			s.mu.@lock()
+			s.selection_b64 = ''
+			s.selection_coverage = 0.0
+			s.canvas_epoch++
+			state_id := s.canvas_state_id()
+			studio_state := build_agent_studio_state_json(s)
+			s.mu.unlock()
+			return ImageAgentToolOutcome{
+				ok:          true
+				result_json: '{"ok":true,"state_id":${jstr(state_id)},"selection_active":false,"selection_coverage":0.0,"cleared":true,"applied_count":${res.applied_count},"studio_state":${studio_state}}'
+				summary:     'Cleared selection mask (${res.applied_count} ops)'
+			}
+		}
 		if !res.selection_active || res.selection_coverage <= 0.0 {
 			return ImageAgentToolOutcome{ ok: false, error_code: 'empty_selection', result_json: '{"ok":false,"error_code":"empty_selection","selection_coverage":0}', summary: 'Selection matched 0 pixels' }
 		}
@@ -709,6 +685,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		}
 		s.mu.@lock()
 		s.selection_b64 = new_sel_b64
+		s.selection_coverage = res.selection_coverage
 		staged := s.stage_layer(label, 'mask', mask_rgba, res.width, res.height, parent_id) or {
 			s.mu.unlock()
 			return ImageAgentToolOutcome{
@@ -718,11 +695,12 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 				summary:     'Failed to stage mask'
 			}
 		}
+		studio_state := build_agent_studio_state_json(s)
 		s.mu.unlock()
 		return ImageAgentToolOutcome{
 			ok:           true
 			staged_layer: staged
-			result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"mask","selection_active":${res.selection_active},"selection_coverage":${res.selection_coverage:.6f},"applied_count":${res.applied_count},"next_step":"Selection mask staged; now apply the edit (e.g. run_diffusion_edit) unless only a mask was requested."}'
+			result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"mask","selection_active":${res.selection_active},"selection_coverage":${res.selection_coverage:.6f},"applied_count":${res.applied_count},"next_step":"Selection mask staged; now apply the edit (e.g. run_diffusion_edit) unless only a mask was requested.","studio_state":${studio_state}}'
 			summary:      'Staged mask ${staged.layer_id} (${res.applied_count} ops)'
 		}
 	}
@@ -755,7 +733,12 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		s.clear_stale_masks_on_dim_change(res.width, res.height, w, h)
 	} else if res.selection.len == res.width * res.height {
 		s.selection_b64 = encode_selection_mask_b64(res.selection, res.width, res.height) or { s.selection_b64 }
+		s.selection_coverage = res.selection_coverage
+	} else if is_sel_clear_op_sequence(ops) {
+		s.selection_b64 = ''
+		s.selection_coverage = 0.0
 	}
+	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
 	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
 	pdiff_fields := format_agent_pixel_diff_json(pdiff)
@@ -763,7 +746,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"applied_count":${res.applied_count},${diff_fields},${pdiff_fields}${warn_kv}}'
+		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"applied_count":${res.applied_count},${diff_fields},${pdiff_fields}${warn_kv},"studio_state":${studio_state}}'
 		summary:      'Staged ${staged.layer_id} (${res.applied_count} ops)'
 	}
 }
@@ -971,15 +954,39 @@ fn sanitize_agent_error_detail(raw string, fallback string) string {
 }
 
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
+	source_layer_id := if v := args_map['source_layer_id'] {
+		if v is json2.Null { '' } else { v.str().trim_space() }
+	} else {
+		''
+	}
+	ignore_selection := if v := args_map['ignore_selection'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
 	s.mu.@lock()
 	if agent_grounding_required(s) {
 		blocked := agent_grounding_block_outcome(s)
 		s.mu.unlock()
 		return blocked
 	}
-	img_b64, pre_rgba, w, h, parent_id := s.current_working_image()
+	img_b64, pre_rgba, w, h, parent_id := resolve_agent_source_layer_locked(mut s, source_layer_id) or {
+		s.mu.unlock()
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'layer_not_found'
+			result_json: '{"ok":false,"error_code":"layer_not_found","source_layer_id":${jstr(source_layer_id)}}'
+			summary:     'Source layer not found: ${source_layer_id}'
+		}
+	}
 	active_model := s.active_model
-	chosen_mask := if s.selection_b64.len > 0 { s.selection_b64 } else { s.mask_b64 }
+	chosen_mask := if ignore_selection {
+		''
+	} else if s.selection_b64.len > 0 {
+		s.selection_b64
+	} else {
+		s.mask_b64
+	}
 	s.mu.unlock()
 	is_t2i := img_b64.len == 0
 	if !is_t2i && chosen_mask.len > 0 {
@@ -1208,6 +1215,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	s.edits_since_inspect++
 	diff_calls_used := s.diffusion_calls
 	s.clear_stale_masks_on_dim_change(dec.width, dec.height, w, h)
+	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
 	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
 	pdiff_fields := format_agent_pixel_diff_json(pdiff)
@@ -1215,7 +1223,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"steps":${steps},"cfg_scale":${cfg_sc:.2f},"is_distilled":${defs.is_distilled},"params_clamped":${params_clamped},"diffusion_calls_used":${diff_calls_used},${diff_fields},${pdiff_fields}${warn_kv}}'
+		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"source_layer_id":${jstr(parent_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"steps":${steps},"cfg_scale":${cfg_sc:.2f},"is_distilled":${defs.is_distilled},"params_clamped":${params_clamped},"diffusion_calls_used":${diff_calls_used},${diff_fields},${pdiff_fields}${warn_kv},"studio_state":${studio_state}}'
 		summary:      'Staged diffusion edit ${staged.layer_id}'
 	}
 }
@@ -1402,12 +1410,13 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	state_id := s.canvas_state_id()
 	s.edits_since_inspect++
 	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)
+	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
 	pdiff_fields := format_agent_pixel_diff_json(pdiff)
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},${pdiff_fields}}'
+		result_json:  '{"ok":true,"state_id":${jstr(state_id)},"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},${pdiff_fields},"studio_state":${studio_state}}'
 		summary:      'Staged upscale ${staged.layer_id} (${staged.width}x${staged.height})'
 	}
 }

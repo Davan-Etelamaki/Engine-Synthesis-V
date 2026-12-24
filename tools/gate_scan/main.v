@@ -70,6 +70,8 @@ fn print_usage() {
 	eprintln('  zero-unwired <repo_root> [--report-only] [--json]')
 	eprintln('  monoliths <repo_root> [--max-loc 1500]')
 	eprintln('  arch-health <repo_root> [--json]')
+	eprintln('  escape-rca <repo_root> [--with-ext] [--no-ext]')
+	eprintln('  escape-rca-ext <repo_root>')
 }
 
 fn main() {
@@ -141,6 +143,21 @@ fn main() {
 				}
 			}
 			exit(run_arch_health(repo_root, json_out))
+		}
+		'escape-rca' {
+			mut force_ext := false
+			mut no_ext := false
+			for a in rest {
+				if a == '--with-ext' {
+					force_ext = true
+				} else if a == '--no-ext' {
+					no_ext = true
+				}
+			}
+			exit(run_escape_rca(repo_root, force_ext, no_ext))
+		}
+		'escape-rca-ext' {
+			exit(run_escape_rca_ext(repo_root))
 		}
 		else {
 			eprintln('Unknown subcommand: ${cmd}')

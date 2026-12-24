@@ -543,6 +543,34 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 	} else {
 		false
 	}
+	want_grid := if gv := args_map['grid'] {
+		if gv is bool { gv } else { false }
+	} else {
+		false
+	}
+	mut grid_step := 0.2
+	if sv := args_map['grid_step'] {
+		if sv !is json2.Null {
+			if !json_any_is_num(sv) {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_grid_step'
+					result_json: '{"ok":false,"error_code":"invalid_grid_step","reason":"grid_step must be a number in [0.1, 0.5]"}'
+					summary:     'Invalid grid_step: must be a number in [0.1, 0.5]'
+				}
+			}
+			v := sv.f64()
+			if math.is_nan(v) || math.is_inf(v, 0) || v < 0.1 || v > 0.5 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_grid_step'
+					result_json: '{"ok":false,"error_code":"invalid_grid_step","reason":"grid_step must be in [0.1, 0.5]"}'
+					summary:     'Invalid grid_step: must be in [0.1, 0.5]'
+				}
+			}
+			grid_step = v
+		}
+	}
 	target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
 	mut found := ?ImageAgentStagedLayer(none)
 	mut fallback_used := false
@@ -604,7 +632,7 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		out_layer_id = st.layer_id
 		out_preview_b64 = st.thumb_b64
 		out_dims = '${st.width}x${st.height}'
-		if has_region || want_diff_overlay {
+		if has_region || want_diff_overlay || want_grid {
 			target_rgba, target_w, target_h = decode_staged_layer_rgba(st)
 		}
 		out_ref_b64 = if orig_ref_thumb.len > 0 && st.thumb_b64.len > 0
@@ -677,6 +705,38 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		base_summary += ' [zoom ${crop.crop_w}x${crop.crop_h}]'
 	}
 
+	if want_grid {
+		mut grid_src_rgba := target_rgba.clone()
+		mut grid_w := target_w
+		mut grid_h := target_h
+		if has_region && out_preview_b64.len > 0 {
+			if px_c := decode_bounded_image_b64(out_preview_b64, 'agent_grid_crop') {
+				if rgba_c := to_rgba_u8(px_c) {
+					grid_src_rgba = rgba_c.clone()
+					grid_w = px_c.width
+					grid_h = px_c.height
+				}
+			}
+		}
+		if grid_w > 0 && grid_h > 0 && grid_src_rgba.len >= grid_w * grid_h * 4 {
+			gridded := draw_agent_coord_grid_rgba(grid_src_rgba, grid_w, grid_h, grid_step)
+			grid_b64 := if has_region {
+				if gpng := diffusion.encode_png(gridded, grid_w, grid_h, 4) {
+					base64.encode(gpng)
+				} else {
+					''
+				}
+			} else {
+				make_agent_preview_b64(gridded, grid_w, grid_h)
+			}
+			if grid_b64.len > 0 {
+				out_preview_b64 = grid_b64
+				extra_json += ',"grid_overlay":true,"grid_step":${grid_step:.2f}'
+				base_summary += ' [grid ${grid_step:.2f}]'
+			}
+		}
+	}
+
 	if want_diff_overlay {
 		mut ref_rgba := base_rgba.clone()
 		mut ref_w := base_w
@@ -720,4 +780,321 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		extra_visuals:         extra_visuals
 		summary:               base_summary
 	}
+}
+
+fn agent_blend_pixel_rgba(mut rgba []u8, w int, h int, x int, y int, r u8, g u8, b u8, alpha f64) {
+	if x < 0 || x >= w || y < 0 || y >= h {
+		return
+	}
+	idx := (y * w + x) * 4
+	if idx + 3 >= rgba.len {
+		return
+	}
+	a := math.min(1.0, math.max(0.0, alpha))
+	inv := 1.0 - a
+	rgba[idx] = u8(math.min(255.0, math.max(0.0, math.round(f64(rgba[idx]) * inv + f64(r) * a))))
+	rgba[idx + 1] = u8(math.min(255.0, math.max(0.0, math.round(f64(rgba[idx + 1]) * inv + f64(g) * a))))
+	rgba[idx + 2] = u8(math.min(255.0, math.max(0.0, math.round(f64(rgba[idx + 2]) * inv + f64(b) * a))))
+	rgba[idx + 3] = 255
+}
+
+fn agent_bitmap_glyph_3x5(ch u8) [5]u8 {
+	return match ch {
+		`0` { [u8(7), 5, 5, 5, 7]! }
+		`1` { [u8(2), 6, 2, 2, 7]! }
+		`2` { [u8(7), 1, 7, 4, 7]! }
+		`3` { [u8(7), 1, 7, 1, 7]! }
+		`4` { [u8(5), 5, 7, 1, 1]! }
+		`5` { [u8(7), 4, 7, 1, 7]! }
+		`6` { [u8(7), 4, 7, 5, 7]! }
+		`7` { [u8(7), 1, 2, 2, 2]! }
+		`8` { [u8(7), 5, 7, 5, 7]! }
+		`9` { [u8(7), 5, 7, 1, 7]! }
+		`.` { [u8(0), 0, 0, 0, 2]! }
+		else { [u8(0), 0, 0, 0, 0]! }
+	}
+}
+
+fn agent_format_grid_tick(val f64) string {
+	s := '${val:.2f}'
+	if s.ends_with('0') && s.len > 3 {
+		return s[..s.len - 1]
+	}
+	return s
+}
+
+fn agent_draw_bitmap_label(mut rgba []u8, w int, h int, bx int, by int, text string, scale int) {
+	if text.len == 0 || scale <= 0 {
+		return
+	}
+	pad := scale
+	glyph_w := 3 * scale
+	glyph_h := 5 * scale
+	spacing := scale
+	text_w := text.len * glyph_w + (text.len - 1) * spacing
+	box_w := text_w + pad * 2
+	box_h := glyph_h + pad * 2
+	mut x0 := bx
+	mut y0 := by
+	if x0 + box_w > w {
+		x0 = w - box_w
+	}
+	if y0 + box_h > h {
+		y0 = h - box_h
+	}
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	for dy := 0; dy < box_h; dy++ {
+		for dx := 0; dx < box_w; dx++ {
+			agent_blend_pixel_rgba(mut rgba, w, h, x0 + dx, y0 + dy, 12, 16, 20, 0.82)
+		}
+	}
+	mut cur_x := x0 + pad
+	text_y := y0 + pad
+	for i := 0; i < text.len; i++ {
+		glyph := agent_bitmap_glyph_3x5(text[i])
+		for row := 0; row < 5; row++ {
+			bits := glyph[row]
+			for col := 0; col < 3; col++ {
+				mask := u8(1) << u8(2 - col)
+				if (bits & mask) != 0 {
+					for sy := 0; sy < scale; sy++ {
+						for sx := 0; sx < scale; sx++ {
+							agent_blend_pixel_rgba(mut rgba, w, h, cur_x + col * scale + sx,
+								text_y + row * scale + sy, 255, 255, 255, 1.0)
+						}
+					}
+				}
+			}
+		}
+		cur_x += glyph_w + spacing
+	}
+}
+
+// Draws a high-contrast semi-transparent normalized [0..1] coordinate grid
+// with dark-backed 3x5 bitmap numeric labels along the top and left edges.
+// Returns a new RGBA buffer without mutating the input.
+fn draw_agent_coord_grid_rgba(rgba []u8, w int, h int, step f64) []u8 {
+	if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
+		return rgba.clone()
+	}
+	mut s := step
+	if math.is_nan(s) || math.is_inf(s, 0) || s <= 0.0 {
+		s = 0.2
+	}
+	if s < 0.1 {
+		s = 0.1
+	} else if s > 0.5 {
+		s = 0.5
+	}
+	mut out := rgba.clone()
+	min_dim := if w < h { w } else { h }
+	label_scale := if min_dim >= 600 { 2 } else { 1 }
+	mut ticks := []f64{}
+	for k := 1; k < 20; k++ {
+		t := f64(k) * s
+		if t >= 0.9999 {
+			break
+		}
+		ticks << t
+	}
+	for t in ticks {
+		mut gx := int(math.round(t * f64(w)))
+		if gx < 0 {
+			gx = 0
+		} else if gx >= w {
+			gx = w - 1
+		}
+		for y := 0; y < h; y++ {
+			if gx + 1 < w {
+				agent_blend_pixel_rgba(mut out, w, h, gx + 1, y, 12, 16, 20, 0.45)
+			}
+			agent_blend_pixel_rgba(mut out, w, h, gx, y, 0, 220, 255, 0.65)
+		}
+		mut gy := int(math.round(t * f64(h)))
+		if gy < 0 {
+			gy = 0
+		} else if gy >= h {
+			gy = h - 1
+		}
+		for x := 0; x < w; x++ {
+			if gy + 1 < h {
+				agent_blend_pixel_rgba(mut out, w, h, x, gy + 1, 12, 16, 20, 0.45)
+			}
+			agent_blend_pixel_rgba(mut out, w, h, x, gy, 0, 220, 255, 0.65)
+		}
+	}
+	for t in ticks {
+		label := agent_format_grid_tick(t)
+		mut gx := int(math.round(t * f64(w)))
+		if gx < 0 {
+			gx = 0
+		} else if gx >= w {
+			gx = w - 1
+		}
+		mut gy := int(math.round(t * f64(h)))
+		if gy < 0 {
+			gy = 0
+		} else if gy >= h {
+			gy = h - 1
+		}
+		agent_draw_bitmap_label(mut out, w, h, gx + 2, 2, label, label_scale)
+		agent_draw_bitmap_label(mut out, w, h, 2, gy + 2, label, label_scale)
+	}
+	return out
+}
+
+fn parse_agent_sample_point(args_map map[string]json2.Any) !(bool, f64, f64, int) {
+	raw := args_map['sample_point'] or { return false, 0.0, 0.0, 1 }
+	if raw is json2.Null {
+		return false, 0.0, 0.0, 1
+	}
+	if raw !is []json2.Any {
+		return error('sample_point must be a 2-number array [x, y]')
+	}
+	arr := raw.as_array()
+	if arr.len != 2 || !json_any_is_num(arr[0]) || !json_any_is_num(arr[1]) {
+		return error('sample_point must contain exactly 2 numbers [x, y]')
+	}
+	nx := arr[0].f64()
+	ny := arr[1].f64()
+	if math.is_nan(nx) || math.is_inf(nx, 0) || math.is_nan(ny) || math.is_inf(ny, 0)
+		|| nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0 {
+		return error('sample_point coordinates must be in [0, 1]')
+	}
+	mut radius := 1
+	if rv := args_map['sample_radius'] {
+		if rv !is json2.Null {
+			if !json_any_is_num(rv) {
+				return error('sample_radius must be an integer in [0, 8]')
+			}
+			radius = rv.int()
+		}
+	}
+	return true, nx, ny, radius
+}
+
+// Samples the mean RGB color at normalized (nx, ny) in [0..1] over a square
+// neighborhood with radius clamped to 0..8 pixels.
+fn sample_agent_image_color_json(rgba []u8, w int, h int, nx f64, ny f64, radius int) string {
+	if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
+		return '{"ok":false,"error_code":"no_image"}'
+	}
+	if math.is_nan(nx) || math.is_inf(nx, 0) || math.is_nan(ny) || math.is_inf(ny, 0)
+		|| nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0 {
+		return '{"ok":false,"error_code":"invalid_coordinates"}'
+	}
+	mut rad := radius
+	if rad < 0 {
+		rad = 0
+	} else if rad > 8 {
+		rad = 8
+	}
+	mut ix := int(math.floor(nx * f64(w)))
+	mut iy := int(math.floor(ny * f64(h)))
+	if ix < 0 {
+		ix = 0
+	} else if ix >= w {
+		ix = w - 1
+	}
+	if iy < 0 {
+		iy = 0
+	} else if iy >= h {
+		iy = h - 1
+	}
+	x0 := if ix - rad > 0 { ix - rad } else { 0 }
+	x1 := if ix + rad < w - 1 { ix + rad } else { w - 1 }
+	y0 := if iy - rad > 0 { iy - rad } else { 0 }
+	y1 := if iy + rad < h - 1 { iy + rad } else { h - 1 }
+	mut sum_r := i64(0)
+	mut sum_g := i64(0)
+	mut sum_b := i64(0)
+	mut count := i64(0)
+	for y := y0; y <= y1; y++ {
+		row_off := y * w
+		for x := x0; x <= x1; x++ {
+			idx := (row_off + x) * 4
+			sum_r += i64(rgba[idx])
+			sum_g += i64(rgba[idx + 1])
+			sum_b += i64(rgba[idx + 2])
+			count++
+		}
+	}
+	if count <= 0 {
+		return '{"ok":false,"error_code":"no_image"}'
+	}
+	mr := int(math.min(255.0, math.max(0.0, math.round(f64(sum_r) / f64(count)))))
+	mg := int(math.min(255.0, math.max(0.0, math.round(f64(sum_g) / f64(count)))))
+	mb := int(math.min(255.0, math.max(0.0, math.round(f64(sum_b) / f64(count)))))
+	hex := '#${mr:02X}${mg:02X}${mb:02X}'
+	luma := (0.2126 * f64(mr) + 0.7152 * f64(mg) + 0.0722 * f64(mb)) / 255.0
+	return '{"ok":true,"x":${nx:.4f},"y":${ny:.4f},"px":[${ix},${iy}],"radius":${rad},"hex":${jstr(hex)},"rgb":[${mr},${mg},${mb}],"luminance":${luma:.4f}}'
+}
+
+// Deterministic pre-flight image quality audit computing luminance, clipped
+// shadow/highlight percentages, mean saturation, neutral-relative color cast,
+// and actionable quality warnings.
+fn audit_agent_image_quality_json(rgba []u8, w int, h int) string {
+	if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
+		return '{"ok":false,"error_code":"no_image"}'
+	}
+	total_px := w * h
+	mut luma_sum := 0.0
+	mut sat_sum := 0.0
+	mut sum_r := 0.0
+	mut sum_g := 0.0
+	mut sum_b := 0.0
+	mut shadows_clipped := 0
+	mut highlights_clipped := 0
+	for i := 0; i < total_px; i++ {
+		idx := i * 4
+		r := f64(rgba[idx])
+		g := f64(rgba[idx + 1])
+		b := f64(rgba[idx + 2])
+		luma_255 := 0.2126 * r + 0.7152 * g + 0.0722 * b
+		luma_sum += luma_255 / 255.0
+		if luma_255 <= 4.0 {
+			shadows_clipped++
+		}
+		if luma_255 >= 251.0 {
+			highlights_clipped++
+		}
+		max_c := math.max(r, math.max(g, b))
+		min_c := math.min(r, math.min(g, b))
+		if max_c > 0.0 {
+			sat_sum += (max_c - min_c) / max_c
+		}
+		sum_r += r
+		sum_g += g
+		sum_b += b
+	}
+	n := f64(total_px)
+	mean_luma := luma_sum / n
+	shadows_pct := (f64(shadows_clipped) * 100.0) / n
+	highlights_pct := (f64(highlights_clipped) * 100.0) / n
+	sat_mean := sat_sum / n
+	mean_r := sum_r / (n * 255.0)
+	mean_g := sum_g / (n * 255.0)
+	mean_b := sum_b / (n * 255.0)
+	neutral := (mean_r + mean_g + mean_b) / 3.0
+	cast_r := mean_r - neutral
+	cast_g := mean_g - neutral
+	cast_b := mean_b - neutral
+	max_cast := math.max(math.abs(cast_r), math.max(math.abs(cast_g), math.abs(cast_b)))
+	mut warnings := []string{}
+	if highlights_pct > 3.0 {
+		warnings << 'highlights_clipped'
+	}
+	if shadows_pct > 8.0 {
+		warnings << 'shadows_clipped'
+	}
+	if max_cast > 0.12 {
+		warnings << 'strong_color_cast'
+	}
+	warn_json := warnings.map(jstr(it)).join(',')
+	return '{"ok":true,"width":${w},"height":${h},"mean_luminance":${mean_luma:.4f},"shadows_clipped_pct":${shadows_pct:.2f},"highlights_clipped_pct":${highlights_pct:.2f},"saturation_mean":${sat_mean:.4f},"color_cast":{"r":${cast_r:.4f},"g":${cast_g:.4f},"b":${cast_b:.4f}},"warnings":[${warn_json}]}'
 }

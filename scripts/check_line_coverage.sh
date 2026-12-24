@@ -86,6 +86,10 @@ done
 # Pure-Bash helpers for collection, ordering, matching, and report construction.
 # shellcheck source=lib/line_coverage_helpers.sh
 source "${SCRIPT_DIR}/lib/line_coverage_helpers.sh"
+if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_cache.sh
+    source "${SCRIPT_DIR}/lib/gate_cache.sh"
+fi
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     self_bin="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
@@ -544,6 +548,38 @@ measure_target() {
 
     local target_tmp="${TMP_DIR}/${target_base}"
     mkdir -p "${target_tmp}"
+    local c_cache_hash=""
+    local c_cache_hit=0
+    local cov_report=""
+    if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local c_script_hash=""
+        c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/gate_cache.sh")" || c_script_hash=""
+        if [[ -n "${c_script_hash}" ]]; then
+            local tests_key
+            tests_key="$(IFS=,; echo "${test_rels[*]}")"
+            c_cache_hash="$(
+                {
+                    printf '%s\0' "${target_rel}"
+                    gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${test_rels[@]}"
+                    if [[ -d "${REPO_ROOT}/kernels/include" || -d "${REPO_ROOT}/kernels/cpu" ]]; then
+                        (
+                            cd "${REPO_ROOT}"
+                            local -a kdirs=()
+                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
+                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
+                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
+                        )
+                    fi
+                } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "ccov:${c_script_hash}:${target_rel}:top=${TOP_RANGES}:tests=${tests_key}"
+            )" || c_cache_hash=""
+            if [[ -n "${c_cache_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cached_report.txt"; then
+                cov_report="$(<"${target_tmp}/cached_report.txt")"
+                c_cache_hit=1
+            fi
+        fi
+    fi
+
+    if [[ "${c_cache_hit}" -eq 0 ]]; then
     local cov_wrap="${target_tmp}/gcc_cov_wrap.sh"
     local obj_file="${target_tmp}/${target_base}.o"
     local gcno_file="${target_tmp}/${target_base}.gcno"
@@ -721,7 +757,12 @@ EOF
 
     # Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
     build_c_coverage_report "${gcov_file}" "${target_rel}" "${tests_summary}" "${linked_summary}" "${TOP_RANGES}"
-    local cov_report="${COV_REPORT}"
+    cov_report="${COV_REPORT}"
+    if [[ -n "${c_cache_hash}" ]]; then
+        printf '%s\n' "${cov_report}" > "${target_tmp}/cov_report.txt"
+        gate_cache_store "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cov_report.txt"
+    fi
+    fi
     printf '%s\n' "${cov_report}"
 
     local rc=0
@@ -788,7 +829,14 @@ measure_v_targets() {
     command -v jq >/dev/null 2>&1 || { echo "FATAL: jq is required for --v-target" >&2; return 1; }
     local vtmp_root="${TMP_DIR}/vcov_all_$$"
     mkdir -p "${vtmp_root}"
-    local -a pids=() run_dirs=()
+    local v_script_hash=""
+    if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        v_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/gate_cache.sh")" || v_script_hash=""
+    fi
+
+    local -a vt_hashes=()
+    local -a vt_slugs=()
+    local -a vt_cached=()
     local i rel run_dir
     for i in "${!vtargets[@]}"; do
         rel="${vtargets[$i]}"
@@ -796,9 +844,75 @@ measure_v_targets() {
             echo "FATAL: V coverage test not found: ${REPO_ROOT}/${rel}" >&2
             return 1
         fi
+        local vslug="${rel//\//_}"
+        vt_slugs+=("${vslug}")
+        local vh=""
+        if [[ -n "${v_script_hash}" ]]; then
+            vh="$(
+                {
+                    gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${rel}"
+                    if [[ -d "${REPO_ROOT}/kernels/include" || -d "${REPO_ROOT}/kernels/cpu" ]]; then
+                        (
+                            cd "${REPO_ROOT}"
+                            local -a kdirs=()
+                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
+                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
+                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
+                        )
+                    fi
+                } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "vcov_t:${v_script_hash}:${rel}"
+            )" || vh=""
+        fi
+        vt_hashes+=("${vh}")
+        vt_cached+=(0)
+    done
+
+    local v_merged_hash=""
+    local report=""
+    if [[ -n "${v_script_hash}" ]]; then
+        local _vh_joined
+        _vh_joined="$(printf '%s\n' "${vt_hashes[@]}")"
+        v_merged_hash="$(printf 'vcov_m:%s:%s:%s:%s\n%s\n' "${v_script_hash}" "${V_SCOPE_LABEL}" "${TOP_RANGES}" "${count}" "${_vh_joined}" | sha256sum)" || v_merged_hash=""
+        v_merged_hash="${v_merged_hash%% *}"
+        if [[ -n "${v_merged_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/cached_report.txt"; then
+            report="$(<"${vtmp_root}/cached_report.txt")"
+            printf '%s\n' "${report}"
+            V_COVERAGE_MEASURED=1
+            local _vrep_line _vchecked=0
+            V_COVERAGE_PCT=""
+            while IFS= read -r _vrep_line || [[ -n "${_vrep_line}" ]]; do
+                if (( ! _vchecked )) && [[ "${_vrep_line}" == "V_COVERAGE_PCT:"* ]]; then
+                    _vchecked=1
+                    if [[ "${_vrep_line}" =~ ^V_COVERAGE_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
+                        V_COVERAGE_PCT="${BASH_REMATCH[1]}"
+                    fi
+                fi
+            done <<< "${report}"
+            if [[ -z "${V_COVERAGE_PCT}" ]]; then
+                echo "FATAL: V coverage report missing V_COVERAGE_PCT for scope=${V_SCOPE_LABEL},tests=${count}" >&2
+                return 1
+            fi
+            if [[ -n "${MIN_V_PCT}" ]]; then
+                if decimal_lt "${V_COVERAGE_PCT}" "${MIN_V_PCT}"; then
+                    echo "[FAIL] v line coverage ${V_COVERAGE_PCT}% < min ${MIN_V_PCT}% (scope=${V_SCOPE_LABEL},tests=${count})" >&2
+                    return 1
+                fi
+                echo "[PASS] v line coverage ${V_COVERAGE_PCT}% >= min ${MIN_V_PCT}% (scope=${V_SCOPE_LABEL},tests=${count})"
+            fi
+            return 0
+        fi
+    fi
+
+    local -a pids=() pid_idxs=() run_dirs=()
+    for i in "${!vtargets[@]}"; do
+        rel="${vtargets[$i]}"
         run_dir="${vtmp_root}/run_${i}"
         mkdir -p "${run_dir}/cov" "${run_dir}/vtmp" "${run_dir}/vcache"
         run_dirs+=("${run_dir}")
+        if [[ -n "${vt_hashes[${i}]}" ]] && gate_cache_try_copy "${REPO_ROOT}" "vcov_t_${vt_slugs[${i}]}" "${vt_hashes[${i}]}" "${run_dir}/cached_bundle.tsv"; then
+            vt_cached[${i}]=1
+            continue
+        fi
         (
             cd "${REPO_ROOT}"
             VTMP="${run_dir}/vtmp" V3CACHE="${run_dir}/vcache" timeout --foreground -k 5 75 "${v_bin}" -coverage "${run_dir}/cov" \
@@ -808,10 +922,12 @@ measure_v_targets() {
             fi
         ) > "${run_dir}/vtest.log" 2>&1 &
         pids+=("$!")
+        pid_idxs+=("${i}")
     done
-    local fail=0 csv_n meta_n
-    for i in "${!pids[@]}"; do
-        if ! wait "${pids[${i}]}"; then
+    local fail=0 csv_n meta_n p_idx
+    for p_idx in "${!pids[@]}"; do
+        i="${pid_idxs[${p_idx}]}"
+        if ! wait "${pids[${p_idx}]}"; then
             echo "FATAL: V coverage test failed: ${vtargets[${i}]}" >&2
             tail -n 30 "${run_dirs[${i}]}/vtest.log" >&2
             fail=1
@@ -829,67 +945,62 @@ measure_v_targets() {
         return 1
     fi
 
-    local csv_list="${vtmp_root}/csv.list" meta_list="${vtmp_root}/meta.list" meta_dedup="${vtmp_root}/meta.dedup"
-    local -a _vtmp_files=()
-    list_entries_ordered "${vtmp_root}" _vtmp_files f
-    local -a csv_arr=()
-    local -a meta_arr=()
-    local _vf
-    for _vf in "${_vtmp_files[@]}"; do
-        if [[ "${_vf}" == */cov/vcounters_*.csv ]]; then
-            csv_arr+=("${_vf}")
-        fi
-        if [[ "${_vf}" == */cov/meta/*.json ]]; then
-            meta_arr+=("${_vf}")
-        fi
-    done
-    write_lines_file "${csv_list}" csv_arr
-    write_lines_file "${meta_list}" meta_arr
-    local -a meta_dedup_arr=()
-    local -A _meta_base_seen=()
-    local _mf _mb
-    for _mf in "${meta_arr[@]}"; do
-        _mb="${_mf##*/}"
-        if [[ -z "${_meta_base_seen["${_mb}"]+x}" ]]; then
-            _meta_base_seen["${_mb}"]=1
-            meta_dedup_arr+=("${_mf}")
-        fi
-    done
-    write_lines_file "${meta_dedup}" meta_dedup_arr
-    [[ -s "${csv_list}" && -s "${meta_dedup}" ]] || {
-        echo "FATAL: V coverage produced no merged counters/meta for ${count} test(s)" >&2
-        return 1
-    }
-
     local hits_file="${vtmp_root}/hits.txt" points_file="${vtmp_root}/points.tsv"
     local unc_raw="${vtmp_root}/uncovered_raw.tsv"
-    local -a readable_csvs=()
-    local cf
-    for cf in "${csv_arr[@]}"; do
-        [[ -n "${cf}" && -r "${cf}" ]] && readable_csvs+=("${cf}")
-    done
-    if [[ "${#readable_csvs[@]}" -gt 0 ]]; then
-        awk -F',' '
-            FNR <= 1 { next }
-            $1 ~ /^#/ { next }
-            $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && ($3 + 0) > 0 {
-                k = $1 ":" $2
-                if (!(k in seen)) {
-                    seen[k] = 1
-                    print k
-                }
-            }
-        ' "${readable_csvs[@]}" > "${hits_file}"
-    else
-        : > "${hits_file}"
-    fi
-
+    local all_hits_raw="${vtmp_root}/hits_raw.txt" all_points_raw="${vtmp_root}/points_raw.tsv"
+    : > "${all_hits_raw}"
+    : > "${all_points_raw}"
     local root_arg="${REPO_ROOT}"
-    xargs -r -d '\n' jq -r --arg root "${root_arg}" '
-        select(.file != null and (.file | startswith($root + "/src/"))) |
-        .fhash as $h | .file as $f | .points | to_entries[] |
-        "\($h)\t\(.key)\t\(.value)\t\($f)"
-    ' < "${meta_dedup}" > "${points_file}"
+    for i in "${!vtargets[@]}"; do
+        run_dir="${run_dirs[${i}]}"
+        if [[ "${vt_cached[${i}]}" -eq 1 ]]; then
+            awk -v hf="${all_hits_raw}" -v pf="${all_points_raw}" '
+                $0 == "---VCOV_POINTS---" { mode = 1; next }
+                mode == 0 { print >> hf }
+                mode == 1 { print >> pf }
+            ' "${run_dir}/cached_bundle.tsv"
+        else
+            local -a t_csvs=() t_metas=()
+            local _tf
+            for _tf in "${run_dir}/cov"/vcounters_*.csv; do
+                [[ -r "${_tf}" ]] && t_csvs+=("${_tf}")
+            done
+            for _tf in "${run_dir}/cov/meta"/*.json; do
+                [[ -r "${_tf}" ]] && t_metas+=("${_tf}")
+            done
+            : > "${run_dir}/t_hits.txt"
+            if [[ "${#t_csvs[@]}" -gt 0 ]]; then
+                awk -F',' '
+                    FNR <= 1 { next }
+                    $1 ~ /^#/ { next }
+                    $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && ($3 + 0) > 0 {
+                        k = $1 ":" $2
+                        if (!(k in seen)) { seen[k] = 1; print k }
+                    }
+                ' "${t_csvs[@]}" > "${run_dir}/t_hits.txt"
+            fi
+            : > "${run_dir}/t_points.tsv"
+            if [[ "${#t_metas[@]}" -gt 0 ]]; then
+                jq -r --arg root "${root_arg}" '
+                    select(.file != null and (.file | startswith($root + "/src/"))) |
+                    .fhash as $h | .file as $f | .points | to_entries[] |
+                    "\($h)\t\(.key)\t\(.value)\t\($f)"
+                ' "${t_metas[@]}" > "${run_dir}/t_points.tsv"
+            fi
+            cat "${run_dir}/t_hits.txt" >> "${all_hits_raw}"
+            cat "${run_dir}/t_points.tsv" >> "${all_points_raw}"
+            if [[ -n "${vt_hashes[${i}]}" ]]; then
+                {
+                    cat "${run_dir}/t_hits.txt"
+                    printf '%s\n' "---VCOV_POINTS---"
+                    cat "${run_dir}/t_points.tsv"
+                } > "${run_dir}/bundle.tsv"
+                gate_cache_store "${REPO_ROOT}" "vcov_t_${vt_slugs[${i}]}" "${vt_hashes[${i}]}" "${run_dir}/bundle.tsv"
+            fi
+        fi
+    done
+    LC_ALL=C sort -u "${all_hits_raw}" > "${hits_file}"
+    awk -F'\t' '{ k = $1 "\t" $2; if (!(k in seen)) { seen[k] = 1; print } }' "${all_points_raw}" > "${points_file}"
     local total_points
     total_points="$(count_records_file "${points_file}")"
     if [[ "${total_points}" -le 0 ]]; then
@@ -981,8 +1092,11 @@ measure_v_targets() {
             done <<< "${_ranges_out}"
         fi
     fi
-    local report
     report="$(printf '%s\n' "${_vlines[@]}")"
+    if [[ -n "${v_merged_hash}" ]]; then
+        printf '%s\n' "${report}" > "${vtmp_root}/merged_report.txt"
+        gate_cache_store "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/merged_report.txt"
+    fi
     printf '%s\n' "${report}"
     V_COVERAGE_MEASURED=1
     local _vrep_line _vchecked=0

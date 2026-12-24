@@ -240,6 +240,37 @@ if [[ "${REPORT_ONLY}" -eq 1 ]]; then
 fi
 
 if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
+    if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+        # shellcheck source=lib/gate_cache.sh
+        source "${REPO_ROOT}/scripts/lib/gate_cache.sh"
+        SC_SELF_HASH="$(gate_cache_hash_files "${REPO_ROOT}" \
+            "scripts/check_symbol_coverage.sh" \
+            "scripts/lib/ensure_gate_scan.sh" \
+            "scripts/lib/gate_cache.sh" \
+            "${ES_GATE_SCAN}")" || SC_SELF_HASH=""
+        if [[ -n "${SC_SELF_HASH}" ]]; then
+            SC_CACHE_HASH="$(
+                (
+                    cd "${REPO_ROOT}"
+                    find src -type f -name '*.v' -print0
+                    find kernels/include -type f -name '*.h' -print0
+                    find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+                ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "symbol_coverage:${SC_SELF_HASH}:ro=${REPORT_ONLY}"
+            )" || SC_CACHE_HASH=""
+            if [[ -n "${SC_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "symbol_coverage_gate" "${SC_CACHE_HASH}"; then
+                exit 0
+            fi
+        fi
+        SC_OUT="$(mktemp "${TMPDIR:-/tmp}/es_sc_out.XXXXXX")"
+        SC_RC=0
+        "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}" > "${SC_OUT}" || SC_RC=$?
+        cat "${SC_OUT}"
+        if [[ "${SC_RC}" -eq 0 && -n "${SC_CACHE_HASH:-}" ]]; then
+            gate_cache_store "${REPO_ROOT}" "symbol_coverage_gate" "${SC_CACHE_HASH}" "${SC_OUT}"
+        fi
+        rm -f "${SC_OUT}"
+        exit "${SC_RC}"
+    fi
     exec "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}"
 fi
 

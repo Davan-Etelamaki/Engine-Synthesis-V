@@ -39,16 +39,16 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 		ImageAgentSkill{
 			id:      'localized_masked_inpaint'
 			title:   'Localized Masked Inpaint'
-			summary: 'Build a tight selection mask before running diffusion edits to prevent unintended global drift.'
-			body:    '1. Inspect the canvas and identify the exact edit region.\n2. Call run_selection_mask using sel.subject, sel.shape (rect|rectangle|ellipse|circle|lasso|polygon), sel.bool, or sel.wand, then refine with sel.modify (expand/feather).\n3. Confirm the mask visually from the returned thumbnail.\n4. Call run_diffusion_edit with a focused prompt describing only the desired change inside the mask; keep strength calibrated to preserve surrounding lighting and perspective.\n5. Inspect the result against the original reference before committing.'
+			summary: 'Build a tight selection mask before running localized diffusion edits to prevent global drift.'
+			body:    '1. Inspect the canvas and identify the exact edit region.\n2. Call run_selection_mask using sel.subject, sel.shape (rect|rectangle|ellipse|circle|lasso|polygon), sel.bool, or sel.wand, then refine with sel.modify(mode="grow"|"shrink"|"feather", params={"radius": 4}).\n3. Confirm the mask visually from the returned thumbnail.\n4. Call run_diffusion_edit with a focused prompt describing only the desired change inside the mask; keep strength calibrated to preserve surrounding lighting and perspective.\n5. Inspect the result with inspect_result(region=..., diff_overlay=true) to verify zero mask leakage, and clear the mask via sel.modify(mode="clear") or control_studio(action="clear_mask") before any follow-up global pass.'
 			tags:    ['inpaint', 'mask', 'selection', 'diffusion']
 			source:  'base'
 		},
 		ImageAgentSkill{
 			id:      'background_swap'
 			title:   'Background Swap'
-			summary: 'Protect the foreground subject, invert the selection mask, and match lighting on the new background.'
-			body:    '1. Select the foreground subject via run_selection_mask (sel.subject or precise sel.shape/sel.wand).\n2. Invert the selection with sel.modify(mode="invert") and apply a light feather (2-6 px) for clean edge integration.\n3. Run run_diffusion_edit describing the new background, depth of field, and lighting direction consistent with the subject.\n4. Use analyze_image_region on subject vs background borders to verify color temperature and luma match.\n5. Adjust tone slightly with run_deterministic_ops if edges appear pasted or over-contrasted.'
+			summary: 'Protect the foreground subject, invert the mask, match lighting on the new background, and clear the mask.'
+			body:    '1. Select the foreground subject via run_selection_mask (sel.subject or precise sel.shape/sel.wand), and optionally run comp.refine_mask for clean hair/edge matting.\n2. Invert the selection with sel.modify(mode="invert") and apply a light feather via sel.modify(mode="feather", params={"radius": 4}) for clean edge integration.\n3. Run run_diffusion_edit describing the new background, depth of field, and lighting direction consistent with the subject.\n4. Use analyze_image_region and inspect_result(diff_overlay=true) on subject vs background borders to verify color temperature, luma match, and zero subject drift.\n5. Adjust tone slightly with run_deterministic_ops if edges appear pasted, then clear the mask via sel.modify(mode="clear") or control_studio(action="clear_mask") when done.'
 			tags:    ['background', 'mask', 'invert', 'composite']
 			source:  'base'
 		},
@@ -72,7 +72,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'overlay_text_svg_last'
 			title:   'Overlay Text and SVG Last'
 			summary: 'Queue client-only layer stack, text, and SVG overlays after all server pixel edits complete.'
-			body:    '1. Complete all server-side deterministic ops, masks, diffusion edits, and upscaling first.\n2. Call run_layer_ops (stack.*, style.clear, draw.text, svg) last because client-only mutations are queued and subsequent server edits in the same turn still read pre-run_layer_ops pixels.\n3. Keep SVG markup strictly self-contained with inert xmlns and local fragment refs only.'
+			body:    '1. Complete all server-side deterministic ops, masks, diffusion edits, and upscaling (staged checkpoints S1..Sn) first.\n2. Call run_layer_ops (stack.*, style.clear, draw.text, svg) last on client composite layers (L0..Ln) because client-only mutations are queued and subsequent server edits in the same turn still read pre-run_layer_ops pixels.\n3. Keep SVG markup strictly self-contained with inert xmlns and local fragment refs only.'
 			tags:    ['text', 'svg', 'layers', 'overlay']
 			source:  'base'
 		},
@@ -80,7 +80,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'lora_controlnet_arch_match'
 			title:   'LoRA and ControlNet Arch Match'
 			summary: 'Verify active_arch from list_assets before selecting LoRAs, ControlNets, or model parameters.'
-			body:    '1. Call list_assets before recommending or applying models, LoRAs, or ControlNets.\n2. Only pair LoRAs and ControlNets whose architecture matches active_arch.\n3. Omit steps/cfg_scale in run_diffusion_edit to use calibrated model defaults, especially for distilled/turbo models.\n4. Use run_preprocessor_preview to verify edge/depth/pose maps before configuring ControlNet.'
+			body:    '1. Call list_assets before recommending or applying models, LoRAs, or ControlNets.\n2. Only pair LoRAs and ControlNets whose architecture matches active_arch.\n3. Omit steps/cfg_scale in run_diffusion_edit to use calibrated model defaults, especially for distilled/turbo models; pass arch-matching loras directly in run_diffusion_edit.\n4. Use run_preprocessor_preview to inspect edge/depth/pose maps. Note that control_studio(action="set_controlnet", ...) only updates the browser Studio UI controls for interactive generation and does NOT attach a ControlNet to server-side run_diffusion_edit passes.'
 			tags:    ['lora', 'controlnet', 'arch', 'assets']
 			source:  'base'
 		},
@@ -88,7 +88,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'multi_pass_edit_decomp'
 			title:   'Multi-Pass Edit Decomposition'
 			summary: 'Decompose complex edit goals into ordered, independently inspected staged passes.'
-			body:    '1. Break multi-part requests into discrete passes: geometry -> global tone -> localized object/region edits -> fine polish -> overlays/upscale.\n2. Execute one cohesive pass per tool call so staged layers S1..Sn remain easy to compare or reject.\n3. Call inspect_result after major edits to verify silhouette, lighting, proportions, and zero unrequested drift against the original reference.\n4. Adjust parameters if a pass produces soft errors or visual artifacts instead of restarting from scratch.'
+			body:    '1. Break multi-part requests into discrete passes: geometry -> global tone -> localized object/region edits -> fine polish -> overlays/upscale.\n2. Execute one cohesive pass per tool call so staged layers S1..Sn remain easy to compare or reject.\n3. Call inspect_result after major edits to verify silhouette, lighting, proportions, and zero unrequested drift against the original reference.\n4. If a pass regresses or drifts, undo on the client via control_studio(action="undo") or retry cleanly from a clean layer via run_diffusion_edit(source_layer_id="base") with adjusted parameters instead of stacking edits over a degraded artifact.'
 			tags:    ['workflow', 'planning', 'multi-pass', 'inspect']
 			source:  'base'
 		},
@@ -98,6 +98,38 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			summary: 'Reserve run_upscale_detail for the final pass with controlled sharpening and optional film grain.'
 			body:    '1. Perform all content, tone, and localized inpaint edits at working resolution first.\n2. Call run_upscale_detail as the final pixel pass using lanczos3 or bicubic resampling.\n3. Apply gentle cas_amount or sharpen_amount to restore crisp detail without ringing halos, and optional low grain_intensity to avoid plastic smoothness.\n4. Inspect the final staged result to verify sharpness and absence of edge artifacts.'
 			tags:    ['upscale', 'sharpen', 'grain', 'final']
+			source:  'base'
+		},
+		ImageAgentSkill{
+			id:      'visual_qa_and_rollback'
+			title:   'Visual QA and Rollback'
+			summary: 'Inspect diff metrics, native-res crops, and heatmaps after edits; undo or retry from a clean layer on regression.'
+			body:    '1. After every edit, inspect the returned pixel-diff metrics: verify is_noop is false (when a visible change was expected) and changed_outside_mask_pct stays near 0 for masked edits.\n2. Call inspect_result(region=[x0,y0,x1,y1], diff_overlay=true) to inspect native-resolution crops on seams, faces, hands, or text alongside the red/magenta change heatmap vs base.\n3. Use inspect_result(layer_ids=["base","S1","S2"]) for rapid side-by-side comparison across staged checkpoints.\n4. Undo/redo is client-side: use control_studio(action="undo"|"redo") to step client history, and when retrying a regressed or drifted diffusion pass, pass run_diffusion_edit(source_layer_id="base") (or an earlier clean staged layer ID) with adjusted mask, strength, or prompt.\n5. Never stack another run_diffusion_edit pass on top of a degraded diffusion artifact; clear stale masks via control_studio(action="clear_mask") or sel.modify(mode="clear").'
+			tags:    ['qa', 'inspect', 'rollback', 'history']
+			source:  'base'
+		},
+		ImageAgentSkill{
+			id:      'seamless_compositing_and_blend'
+			title:   'Seamless Compositing and Blend'
+			summary: 'Use edge-aware mask refinement, multi-band pyramid blend, Poisson clone, and color lock instead of hard pastes.'
+			body:    '1. Build the selection mask in normalized [0..1] coordinates (sel.shape with x/y/w/h or cx/cy/rx/ry, sel.wand, sel.subject), then call comp.refine_mask (params: radius, eps, subsample) via run_deterministic_ops for edge-aware guided mask matting (updates the active selection mask without modifying RGBA pixels).\n2. For smooth multi-band transitions across lighting and texture seams, use comp.pyramid_blend (params: levels; top-level: mask_b_b64 reference RGBA PNG) with the active selection mask.\n3. For seamless gradient-domain insertion that adapts to target illumination, use comp.gradient_clone (params: mixed_gradient, coarse_iters, fine_iters; top-level: mask_b_b64 destination RGBA PNG) with the active selection mask.\n4. To match low-frequency color/lighting from a reference image while preserving fine texture, use comp.freq_color_lock (params: levels, strength; top-level: mask_b_b64).\n5. For premultiplied linear-light alpha compositing over a background image or solid color, use comp.over_linear (top-level: mask_b_b64 or color2). All comp.* ops also accept optional dirty_x, dirty_y, dirty_w, dirty_h bounds. Clear the mask via sel.modify(mode="clear") or control_studio(action="clear_mask") when compositing is complete.'
+			tags:    ['composite', 'blend', 'mask', 'poisson']
+			source:  'base'
+		},
+		ImageAgentSkill{
+			id:      'layer_stack_management'
+			title:   'Layer Stack Management'
+			summary: 'Manage client composite layers (L0..Ln), blend modes, masks, and overlays separately from server checkpoints (S1..Sn).'
+			body:    '1. Distinguish server pixel checkpoints (S1..Sn, created by server pixel/diffusion/upscale tools and inspected via inspect_layer_stack) from client composite layers (L0..Ln, managed in the browser via run_layer_ops and client-side control_studio undo/redo).\n2. Supported run_layer_ops: stack.create (kind, name, opac, blend, ref), stack.update (target, opac, blend, vis, name), stack.delete (target), stack.reorder (target, to_index or direction="up"|"down"), stack.duplicate (target), stack.merge (target, with), stack.clip_mask (target, on), stack.mask_attach (target, source, feather, invert), style.clear, draw.text (text, x, y, color, font_size), and svg (svg).\n3. Standard blend modes: normal, multiply, screen, overlay, soft_light, hard_light, darken, lighten, color, and luminosity.\n4. Queue run_layer_ops after all server pixel edits finish because browser layer mutations execute after server steps.'
+			tags:    ['layers', 'stack', 'blend', 'client']
+			source:  'base'
+		},
+		ImageAgentSkill{
+			id:      'object_removal_and_cleanup'
+			title:   'Object Removal and Cleanup'
+			summary: 'Remove unwanted objects or blemishes with tight dilated masks, seamless fill, and diff-overlay verification.'
+			body:    '1. Select the unwanted object or blemish tightly via run_selection_mask (sel.shape, sel.wand, or sel.subject), then expand slightly to cover shadows/fringes with sel.modify(mode="grow", params={"radius": 4}) and soften edges with sel.modify(mode="feather", params={"radius": 3}).\n2. For small spots or repetitive textures, prefer deterministic retouch (draw.heal, draw.clone) or comp.gradient_clone via run_deterministic_ops.\n3. For larger objects or complex backgrounds, call run_diffusion_edit describing only the clean background/surface that should replace the masked object.\n4. Call inspect_result(region=[x0,y0,x1,y1], diff_overlay=true) to confirm clean removal, natural texture continuity, and zero mask leakage (changed_outside_mask_pct).\n5. If artifacts appear, undo on the client via control_studio(action="undo") and retry cleanly with run_diffusion_edit(source_layer_id="base"); once clean, clear the mask via control_studio(action="clear_mask") or sel.modify(mode="clear") so follow-up global edits are not masked.'
+			tags:    ['removal', 'cleanup', 'mask', 'retouch']
 			source:  'base'
 		},
 	]
@@ -474,11 +506,18 @@ fn merge_agent_skills(client_skills []ImageAgentSkill) []ImageAgentSkill {
 fn agent_skills_prompt_summary(client_skills_json string) string {
 	client := parse_client_skills_json(client_skills_json)
 	all := merge_agent_skills(client)
-	mut ids := []string{cap: all.len}
+	mut entries := []string{cap: all.len}
 	for sk in all {
-		ids << sk.id
+		raw_trigger := if sk.summary.trim_space().len > 0 {
+			sk.summary
+		} else {
+			sk.title
+		}
+		flat := raw_trigger.replace('\r', ' ').replace('\n', ' ').trim_space()
+		trigger := truncate_utf8_safe(flat, 120)
+		entries << '${sk.id}: ${trigger}'
 	}
-	return 'Skills (${all.len}): ${ids.join(', ')}. Use list_skills/read_skill before complex edits; save_skill/delete_skill accept scope="session"|"server" (default "session").'
+	return 'Skills (${all.len}) — call read_skill(id="<id>") when relevant:\n- ${entries.join('\n- ')}\nUse list_skills to filter by tag/source; save_skill/delete_skill accept scope="session"|"server" (default "session").'
 }
 
 fn handle_image_agent_skills_list(req http.Request) http.Response {

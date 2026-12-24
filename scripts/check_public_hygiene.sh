@@ -137,4 +137,32 @@ fi
 if [[ "${#EXPLICIT_FILES[@]}" -gt 0 ]]; then
     exec "${ES_GATE_SCAN}" public-hygiene "${REPO_ROOT}" --files "${EXPLICIT_FILES[@]}"
 fi
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" && -d "${REPO_ROOT}/.git" ]]; then
+    # shellcheck source=lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+    PH_ROOT_ABS="$(cd "${REPO_ROOT}" && pwd)"
+    PH_SELF_HASH="$(gate_cache_hash_files "${DEFAULT_REPO_ROOT}" \
+        "scripts/check_public_hygiene.sh" \
+        "scripts/lib/ensure_gate_scan.sh" \
+        "scripts/lib/gate_cache.sh" \
+        "${ES_GATE_SCAN}")" || PH_SELF_HASH=""
+    if [[ -n "${PH_SELF_HASH}" ]]; then
+        PH_CACHE_HASH="$(
+            git -C "${PH_ROOT_ABS}" ls-files -co --exclude-standard -z |
+            gate_cache_hash_nul_stdin "${PH_ROOT_ABS}" "public_hygiene:${PH_SELF_HASH}"
+        )" || PH_CACHE_HASH=""
+        if [[ -n "${PH_CACHE_HASH}" ]] && gate_cache_try_hit "${PH_ROOT_ABS}" "public_hygiene_gate" "${PH_CACHE_HASH}"; then
+            exit 0
+        fi
+    fi
+    PH_OUT="$(mktemp "${TMPDIR:-/tmp}/es_ph_out.XXXXXX")"
+    PH_RC=0
+    "${ES_GATE_SCAN}" public-hygiene "${REPO_ROOT}" > "${PH_OUT}" || PH_RC=$?
+    cat "${PH_OUT}"
+    if [[ "${PH_RC}" -eq 0 && -n "${PH_CACHE_HASH:-}" ]]; then
+        gate_cache_store "${PH_ROOT_ABS}" "public_hygiene_gate" "${PH_CACHE_HASH}" "${PH_OUT}"
+    fi
+    rm -f "${PH_OUT}"
+    exit "${PH_RC}"
+fi
 exec "${ES_GATE_SCAN}" public-hygiene "${REPO_ROOT}"

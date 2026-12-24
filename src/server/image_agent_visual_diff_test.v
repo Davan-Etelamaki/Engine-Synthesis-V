@@ -279,3 +279,314 @@ fn test_inspect_result_region_diff_overlay_sweep_and_canvas_epoch() {
 	assert sys_prompt.contains('changed_outside_mask_pct')
 	assert sys_prompt.contains('NEVER claim an edit succeeded')
 }
+
+fn test_draw_agent_coord_grid_rgba_lines_labels_and_non_mutation() {
+	// 1. Dark image with default step <= 0 (defaults to 0.2 -> lines at 20, 40, 60, 80).
+	w := 100
+	h := 100
+	dark := vdiff_make_solid_rgba(w, h, 10, 10, 10)
+	dark_snapshot := dark.clone()
+	out_dark := draw_agent_coord_grid_rgba(dark, w, h, 0.0)
+	assert dark == dark_snapshot, 'draw_agent_coord_grid_rgba must not mutate input'
+	assert out_dark.len == dark.len
+	// Grid lines at x=20,40,60,80 and y=20,40,60,80 have high contrast vs (10,10,10).
+	for pos in [20, 40, 60, 80] {
+		v_idx := (50 * w + pos) * 4
+		h_idx := (pos * w + 50) * 4
+		assert out_dark[v_idx + 2] > 140, 'expected bright cyan grid line at x=${pos}'
+		assert out_dark[h_idx + 2] > 140, 'expected bright cyan grid line at y=${pos}'
+	}
+	// Non-grid interior pixel (50, 50) remains untouched.
+	mid_idx := (50 * w + 50) * 4
+	assert out_dark[mid_idx] == 10 && out_dark[mid_idx + 1] == 10 && out_dark[mid_idx + 2] == 10
+	// Top-edge label near (x=22..38, y=2..9) and left-edge label near (x=2..18, y=22..29)
+	// must contain bright white (255,255,255) glyph pixels.
+	mut top_white := 0
+	for y := 2; y < 10; y++ {
+		for x := 22; x < 40; x++ {
+			idx := (y * w + x) * 4
+			if out_dark[idx] == 255 && out_dark[idx + 1] == 255 && out_dark[idx + 2] == 255 {
+				top_white++
+			}
+		}
+	}
+	mut left_white := 0
+	for y := 22; y < 30; y++ {
+		for x := 2; x < 20; x++ {
+			idx := (y * w + x) * 4
+			if out_dark[idx] == 255 && out_dark[idx + 1] == 255 && out_dark[idx + 2] == 255 {
+				left_white++
+			}
+		}
+	}
+	assert top_white >= 10, 'expected 3x5 bitmap label pixels on top edge, got ${top_white}'
+	assert left_white >= 10, 'expected 3x5 bitmap label pixels on left edge, got ${left_white}'
+
+	// 2. Light image with step=0.25: both dark backdrop and grid lines are visible on white.
+	light := vdiff_make_solid_rgba(w, h, 245, 245, 245)
+	out_light := draw_agent_coord_grid_rgba(light, w, h, 0.25)
+	l_idx := (60 * w + 50) * 4
+	assert out_light[l_idx] < 120, 'expected visible cyan grid line on light image at x=50'
+	mut backdrop_dark := 0
+	for y := 2; y < 10; y++ {
+		for x := 27; x < 45; x++ {
+			idx := (y * w + x) * 4
+			if out_light[idx] < 80 && out_light[idx + 1] < 80 && out_light[idx + 2] < 80 {
+				backdrop_dark++
+			}
+		}
+	}
+	assert backdrop_dark >= 10, 'expected dark label backdrop on light image, got ${backdrop_dark}'
+
+	// 3. Step clamping: step=0.01 clamps to 0.1 (line at x=10, not x=1); step=0.9 clamps to 0.5 (line at x=50, not x=90).
+	out_min := draw_agent_coord_grid_rgba(dark, w, h, 0.01)
+	assert out_min[(5 * w + 10) * 4 + 2] > 140
+	assert out_min[(5 * w + 1) * 4 + 2] == 10
+	out_max := draw_agent_coord_grid_rgba(dark, w, h, 0.9)
+	assert out_max[(55 * w + 50) * 4 + 2] > 140
+	assert out_max[(55 * w + 90) * 4 + 2] == 10
+
+	// 4. Negative control: empty/invalid dimensions returns safely without panic.
+	empty_out := draw_agent_coord_grid_rgba([]u8{}, 0, 0, 0.2)
+	assert empty_out.len == 0
+}
+
+fn test_sample_agent_image_color_json_exact_hex_radius_and_bounds() {
+	// 1. 4-quadrant image with exact known hex colors.
+	w := 16
+	h := 16
+	mut quad := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			if x < 8 && y < 8 {
+				quad[idx] = 0x12
+				quad[idx + 1] = 0x34
+				quad[idx + 2] = 0x56
+			} else if x >= 8 && y < 8 {
+				quad[idx] = 0xAB
+				quad[idx + 1] = 0xCD
+				quad[idx + 2] = 0xEF
+			} else if x < 8 && y >= 8 {
+				quad[idx] = 0xFF
+				quad[idx + 1] = 0x00
+				quad[idx + 2] = 0x80
+			} else {
+				quad[idx] = 0x00
+				quad[idx + 1] = 0xFF
+				quad[idx + 2] = 0x40
+			}
+			quad[idx + 3] = 255
+		}
+	}
+	s_tl := vdiff_decode_obj(sample_agent_image_color_json(quad, w, h, 0.25, 0.25, 0))
+	assert (s_tl['ok'] or { json2.Any(false) }).bool() == true
+	assert (s_tl['hex'] or { json2.Any('') }).str() == '#123456'
+	assert (s_tl['radius'] or { json2.Any(-1) }).int() == 0
+	px_tl := (s_tl['px'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert px_tl.len == 2 && px_tl[0].int() == 4 && px_tl[1].int() == 4
+	rgb_tl := (s_tl['rgb'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert rgb_tl.len == 3 && rgb_tl[0].int() == 0x12 && rgb_tl[1].int() == 0x34
+		&& rgb_tl[2].int() == 0x56
+	exp_luma := (0.2126 * f64(0x12) + 0.7152 * f64(0x34) + 0.0722 * f64(0x56)) / 255.0
+	assert math.abs((s_tl['luminance'] or { json2.Any(0.0) }).f64() - exp_luma) < 1e-3
+
+	s_tr := vdiff_decode_obj(sample_agent_image_color_json(quad, w, h, 0.75, 0.25, -5))
+	assert (s_tr['ok'] or { json2.Any(false) }).bool() == true
+	assert (s_tr['hex'] or { json2.Any('') }).str() == '#ABCDEF'
+	assert (s_tr['radius'] or { json2.Any(-1) }).int() == 0
+
+	s_bl := vdiff_decode_obj(sample_agent_image_color_json(quad, w, h, 0.25, 0.75, 0))
+	assert (s_bl['hex'] or { json2.Any('') }).str() == '#FF0080'
+
+	s_br := vdiff_decode_obj(sample_agent_image_color_json(quad, w, h, 0.75, 0.75, 0))
+	assert (s_br['hex'] or { json2.Any('') }).str() == '#00FF40'
+
+	// 2. Radius averaging + clamping (radius=99 clamped to 8; radius=1 over 3x3 average).
+	mut patch := vdiff_make_solid_rgba(10, 10, 100, 100, 100)
+	// Center pixel (5,5) set to (190, 100, 10) -> over 3x3 (9 pixels), mean R = (8*100+190)/9 = 110, B = (8*100+10)/9 = 90.
+	c_idx := (5 * 10 + 5) * 4
+	patch[c_idx] = 190
+	patch[c_idx + 2] = 10
+	s_rad := vdiff_decode_obj(sample_agent_image_color_json(patch, 10, 10, 0.5, 0.5, 1))
+	assert (s_rad['ok'] or { json2.Any(false) }).bool() == true
+	assert (s_rad['radius'] or { json2.Any(-1) }).int() == 1
+	rgb_rad := (s_rad['rgb'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert rgb_rad[0].int() == 110 && rgb_rad[1].int() == 100 && rgb_rad[2].int() == 90
+	assert (s_rad['hex'] or { json2.Any('') }).str() == '#6E645A'
+
+	s_clamp := vdiff_decode_obj(sample_agent_image_color_json(patch, 10, 10, 0.5, 0.5, 99))
+	assert (s_clamp['radius'] or { json2.Any(-1) }).int() == 8
+
+	// 3. Negative controls: out-of-bounds / NaN coordinates and empty image.
+	for bad in [
+		sample_agent_image_color_json(quad, w, h, -0.01, 0.5, 0),
+		sample_agent_image_color_json(quad, w, h, 0.5, 1.01, 0),
+		sample_agent_image_color_json(quad, w, h, math.nan(), 0.5, 0),
+		sample_agent_image_color_json(quad, w, h, 0.5, math.inf(1), 0),
+	] {
+		obj := vdiff_decode_obj(bad)
+		assert (obj['ok'] or { json2.Any(true) }).bool() == false
+		assert (obj['error_code'] or { json2.Any('') }).str() == 'invalid_coordinates'
+	}
+	no_img := vdiff_decode_obj(sample_agent_image_color_json([]u8{}, 0, 0, 0.5, 0.5, 0))
+	assert (no_img['ok'] or { json2.Any(true) }).bool() == false
+	assert (no_img['error_code'] or { json2.Any('') }).str() == 'no_image'
+}
+
+fn test_audit_agent_image_quality_json_positive_and_negative_controls() {
+	// 1. Negative control: balanced neutral mid-gray -> zero warnings, zero clipping, zero cast.
+	w := 20
+	h := 10
+	neutral := vdiff_make_solid_rgba(w, h, 128, 128, 128)
+	a_ok := vdiff_decode_obj(audit_agent_image_quality_json(neutral, w, h))
+	assert (a_ok['ok'] or { json2.Any(false) }).bool() == true
+	assert math.abs((a_ok['mean_luminance'] or { json2.Any(0.0) }).f64() - (128.0 / 255.0)) < 1e-3
+	assert (a_ok['shadows_clipped_pct'] or { json2.Any(1.0) }).f64() == 0.0
+	assert (a_ok['highlights_clipped_pct'] or { json2.Any(1.0) }).f64() == 0.0
+	assert (a_ok['saturation_mean'] or { json2.Any(1.0) }).f64() == 0.0
+	cc_ok := (a_ok['color_cast'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert math.abs((cc_ok['r'] or { json2.Any(1.0) }).f64()) < 1e-4
+	assert math.abs((cc_ok['g'] or { json2.Any(1.0) }).f64()) < 1e-4
+	assert math.abs((cc_ok['b'] or { json2.Any(1.0) }).f64()) < 1e-4
+	w_ok := (a_ok['warnings'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert w_ok.len == 0
+
+	// 2. Positive control: highlights clipped (> 3%: 20 of 200 pixels = 10%).
+	mut hi := neutral.clone()
+	for i := 0; i < 20; i++ {
+		idx := i * 4
+		hi[idx] = 254
+		hi[idx + 1] = 254
+		hi[idx + 2] = 254
+	}
+	a_hi := vdiff_decode_obj(audit_agent_image_quality_json(hi, w, h))
+	assert math.abs((a_hi['highlights_clipped_pct'] or { json2.Any(0.0) }).f64() - 10.0) < 0.01
+	w_hi := (a_hi['warnings'] or { json2.Any([]json2.Any{}) }).as_array().map(it.str())
+	assert 'highlights_clipped' in w_hi
+	assert 'shadows_clipped' !in w_hi
+	assert 'strong_color_cast' !in w_hi
+
+	// Sub-threshold highlights (2% <= 3%) -> no warning.
+	mut hi_low := neutral.clone()
+	for i := 0; i < 4; i++ {
+		idx := i * 4
+		hi_low[idx] = 255
+		hi_low[idx + 1] = 255
+		hi_low[idx + 2] = 255
+	}
+	a_hi_low := vdiff_decode_obj(audit_agent_image_quality_json(hi_low, w, h))
+	assert (a_hi_low['warnings'] or { json2.Any([]json2.Any{}) }).as_array().len == 0
+
+	// 3. Positive control: shadows clipped (> 8%: 24 of 200 pixels = 12%).
+	mut sh := neutral.clone()
+	for i := 0; i < 24; i++ {
+		idx := i * 4
+		sh[idx] = 2
+		sh[idx + 1] = 2
+		sh[idx + 2] = 2
+	}
+	a_sh := vdiff_decode_obj(audit_agent_image_quality_json(sh, w, h))
+	assert math.abs((a_sh['shadows_clipped_pct'] or { json2.Any(0.0) }).f64() - 12.0) < 0.01
+	w_sh := (a_sh['warnings'] or { json2.Any([]json2.Any{}) }).as_array().map(it.str())
+	assert 'shadows_clipped' in w_sh
+	assert 'highlights_clipped' !in w_sh
+	assert 'strong_color_cast' !in w_sh
+
+	// Sub-threshold shadows (5% <= 8%) -> no warning.
+	mut sh_low := neutral.clone()
+	for i := 0; i < 10; i++ {
+		idx := i * 4
+		sh_low[idx] = 0
+		sh_low[idx + 1] = 0
+		sh_low[idx + 2] = 0
+	}
+	a_sh_low := vdiff_decode_obj(audit_agent_image_quality_json(sh_low, w, h))
+	assert (a_sh_low['warnings'] or { json2.Any([]json2.Any{}) }).as_array().len == 0
+
+	// 4. Positive control: strong color cast (red-heavy (220, 100, 100) -> cast_r ~ +0.31 > 0.12).
+	cast_img := vdiff_make_solid_rgba(w, h, 220, 100, 100)
+	a_cast := vdiff_decode_obj(audit_agent_image_quality_json(cast_img, w, h))
+	assert (a_cast['saturation_mean'] or { json2.Any(0.0) }).f64() > 0.5
+	cc := (a_cast['color_cast'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (cc['r'] or { json2.Any(0.0) }).f64() > 0.25
+	assert (cc['g'] or { json2.Any(0.0) }).f64() < -0.10
+	assert (cc['b'] or { json2.Any(0.0) }).f64() < -0.10
+	w_cast := (a_cast['warnings'] or { json2.Any([]json2.Any{}) }).as_array().map(it.str())
+	assert 'strong_color_cast' in w_cast
+	assert 'highlights_clipped' !in w_cast
+	assert 'shadows_clipped' !in w_cast
+
+	// 5. Negative control: invalid/empty image.
+	a_bad := vdiff_decode_obj(audit_agent_image_quality_json([]u8{}, 0, 0))
+	assert (a_bad['ok'] or { json2.Any(true) }).bool() == false
+	assert (a_bad['error_code'] or { json2.Any('') }).str() == 'no_image'
+}
+
+fn test_inspect_result_grid_and_analyze_image_region_live_wiring() {
+	w := 100
+	h := 100
+	mut base_rgba := vdiff_make_solid_rgba(w, h, 20, 20, 20)
+	// Top-left 50x50 quadrant painted exact #336699 for sample_point verification.
+	for y := 0; y < 50; y++ {
+		for x := 0; x < 50; x++ {
+			idx := (y * w + x) * 4
+			base_rgba[idx] = 0x33
+			base_rgba[idx + 1] = 0x66
+			base_rgba[idx + 2] = 0x99
+		}
+	}
+	base_png := diffusion.encode_png(base_rgba, w, h, 4) or { panic(err) }
+	base_b64 := base64.encode(base_png)
+	mut sess := ImageAgentSession{
+		session_id:         'vdiff-ergonomics-live'
+		original_image_b64: base_b64
+		original_thumb_b64: make_agent_preview_b64(base_rgba, w, h)
+		base_image_b64:     base_b64
+		base_thumb_b64:     make_agent_preview_b64(base_rgba, w, h)
+		base_width:         w
+		base_height:        h
+		base_rgba:          base_rgba
+	}
+	epoch := get_image_interrupt_epoch()
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+
+	// 1. inspect_result with grid=true overlays cyan grid lines onto returned preview.
+	ir_grid := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result',
+		'{"layer_id":"base","grid":true,"grid_step":0.25}', epoch, 'req-grid', mut nil_ctx)
+	assert ir_grid.ok
+	ig_obj := vdiff_decode_obj(ir_grid.result_json)
+	assert (ig_obj['grid_overlay'] or { json2.Any(false) }).bool() == true
+	assert math.abs((ig_obj['grid_step'] or { json2.Any(0.0) }).f64() - 0.25) < 1e-6
+	g_px := decode_bounded_image_b64(ir_grid.preview_thumb_b64, 'test_grid_out') or { panic(err) }
+	g_rgba := to_rgba_u8(g_px) or { panic(err) }
+	assert g_rgba[(60 * w + 50) * 4 + 2] > 140, 'expected cyan grid line at x=50'
+
+	// Negative: invalid grid_step fails closed.
+	ir_bad_grid := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result',
+		'{"layer_id":"base","grid":true,"grid_step":0.01}', epoch, 'req-grid-bad', mut nil_ctx)
+	assert !ir_bad_grid.ok && ir_bad_grid.error_code == 'invalid_grid_step'
+
+	// 2. analyze_image_region with sample_point + always-present quality_audit (incl. coerced stringified sample_point).
+	an := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"sample_point":"[0.25, 0.25]","sample_radius":0}', epoch, 'req-an-sp', mut nil_ctx)
+	assert an.ok
+	an_obj := vdiff_decode_obj(an.result_json)
+	sc := (an_obj['sampled_color'] or { panic('missing sampled_color') }).as_map()
+	assert (sc['ok'] or { json2.Any(false) }).bool() == true
+	assert (sc['hex'] or { json2.Any('') }).str() == '#336699'
+	qa := (an_obj['quality_audit'] or { panic('missing quality_audit') }).as_map()
+	assert (qa['ok'] or { json2.Any(false) }).bool() == true
+	assert 'warnings' in qa
+
+	// Negative: out-of-range sample_point fails closed.
+	an_bad := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"sample_point":[1.5,0.2]}', epoch, 'req-an-bad', mut nil_ctx)
+	assert !an_bad.ok && an_bad.error_code == 'invalid_sample_point'
+
+	// 3. Schemas advertise grid/grid_step on inspect_result and sample_point/sample_radius on analyze_image_region.
+	schemas := image_agent_tool_schemas_json_ex(false, false)
+	assert schemas.contains('"grid_step"')
+	assert schemas.contains('"sample_point"')
+	assert schemas.contains('"sample_radius"')
+}

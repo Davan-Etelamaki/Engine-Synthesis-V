@@ -1035,6 +1035,10 @@ fi
 # Delegate heavy repo scan to mmap-backed build/bin/es_gate_scan (zero-unwired).
 # shellcheck source=lib/ensure_gate_scan.sh
 source "${REPO_ROOT}/scripts/lib/ensure_gate_scan.sh"
+if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=lib/gate_cache.sh
+    source "${REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 
 ZW_SCAN_ARGS=()
 if [[ "${REPORT_ONLY}" -eq 1 ]]; then
@@ -1044,8 +1048,39 @@ if [[ "${JSON_OUT}" -eq 1 ]]; then
     ZW_SCAN_ARGS+=(--json)
 fi
 
+ZW_CACHE_HASH=""
+if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    ZW_SELF_HASH="$(gate_cache_hash_files "${REPO_ROOT}" \
+        "scripts/check_zero_unwired.sh" \
+        "scripts/lib/zero_unwired_cuda_managed_scan.sh" \
+        "scripts/lib/ensure_gate_scan.sh" \
+        "scripts/lib/gate_cache.sh" \
+        "scripts/wiring_ratchet.baseline" \
+        "${ES_GATE_SCAN}")" || ZW_SELF_HASH=""
+    if [[ -n "${ZW_SELF_HASH}" ]]; then
+        ZW_CACHE_HASH="$(
+            (
+                cd "${REPO_ROOT}"
+                find kernels/include -type f -name '*.h' -print0
+                find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' \) -print0
+                find src -type f -name '*.v' -print0
+                find scripts -type f -name '*.sh' -print0
+                find src kernels scripts tests -type f -name '*.py' -print0
+            ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "zero_unwired:${ZW_SELF_HASH}:ro=${REPORT_ONLY}:j=${JSON_OUT}"
+        )" || ZW_CACHE_HASH=""
+        if [[ -n "${ZW_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}"; then
+            exit 0
+        fi
+    fi
+fi
+
 ZW_RC=0
-"${ES_GATE_SCAN}" zero-unwired "${REPO_ROOT}" "${ZW_SCAN_ARGS[@]}" || ZW_RC=$?
+ZW_OUT="${TMP_DIR}/zw.out"
+"${ES_GATE_SCAN}" zero-unwired "${REPO_ROOT}" "${ZW_SCAN_ARGS[@]}" > "${ZW_OUT}" || ZW_RC=$?
+cat "${ZW_OUT}"
+if [[ "${ZW_RC}" -eq 0 && -n "${ZW_CACHE_HASH}" && -z "${LIVE_COVERAGE_URL}" ]]; then
+    gate_cache_store "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}" "${ZW_OUT}"
+fi
 
 # Optional live kernel-coverage watchdog (--live-coverage <BASE_URL>)
 if [[ -n "${LIVE_COVERAGE_URL}" ]]; then

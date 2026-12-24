@@ -45,6 +45,10 @@ else
     SCRIPT_DIR="$(pwd)"
 fi
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
+fi
 SCAN_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
 
@@ -692,4 +696,35 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     exit $?
 fi
 
-run_scan "${SCAN_ROOT}"
+af_cache_hash=""
+if [[ -d "${SCAN_ROOT}/src" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    af_root_abs="$(cd "${SCAN_ROOT}" && pwd)"
+    af_self_hash="$(gate_cache_hash_files "${DEFAULT_REPO_ROOT}" \
+        "scripts/gates/anti_facade_gate.sh" \
+        "scripts/gates/anti_facade_scan.v" \
+        "scripts/gates/anti_facade_scan_lex.v" \
+        "scripts/gates/anti_facade_scan_cuda.v" \
+        "scripts/gates/anti_facade_scan_checks.v" \
+        "scripts/lib/gate_cache.sh")" || af_self_hash=""
+    if [[ -n "${af_self_hash}" ]]; then
+        af_cache_hash="$(
+            (
+                cd "${af_root_abs}"
+                find src -type f -name '*.v' ! -name '*_test.v' -print0
+            ) | gate_cache_hash_nul_stdin "${af_root_abs}" "anti_facade:${af_self_hash}"
+        )" || af_cache_hash=""
+        if [[ -n "${af_cache_hash}" ]] && gate_cache_try_hit "${af_root_abs}" "anti_facade_gate" "${af_cache_hash}"; then
+            exit 0
+        fi
+    fi
+fi
+
+af_out_file="$(mktemp "${TMPDIR:-/tmp}/es_af_out.XXXXXX")"
+af_rc=0
+run_scan "${SCAN_ROOT}" > "${af_out_file}" || af_rc=$?
+cat "${af_out_file}"
+if [[ "${af_rc}" -eq 0 && -n "${af_cache_hash}" ]]; then
+    gate_cache_store "${af_root_abs}" "anti_facade_gate" "${af_cache_hash}" "${af_out_file}"
+fi
+rm -f "${af_out_file}"
+exit "${af_rc}"

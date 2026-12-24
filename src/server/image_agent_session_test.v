@@ -1,0 +1,175 @@
+// Purpose: Unit and mutation-boundary tests for src/server/image_agent_session.v.
+// Targets: build_agent_system_prompt_ex, build_inspect_visual_attachments,
+//          process_upstream_sse_event_data, merge_agent_tool_call_name,
+//          normalize_agent_tool_call_name, remap_agent_upstream_tool_call_id,
+//          build_agent_upstream_request_json_ex, and agent_grounding_required.
+module server
+
+import net
+import strings
+import x.json2
+
+fn session_test_loopback_pair() (&net.TcpListener, &net.TcpConn, &net.TcpConn) {
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	addr := ln.addr() or { panic(err) }
+	mut cli := net.dial_tcp(addr.str()) or { panic(err) }
+	mut srv := ln.accept() or { panic(err) }
+	return ln, srv, cli
+}
+
+fn test_session_system_prompt_earlier_goal_and_tools() {
+	base_sess := ImageAgentSession{
+		session_id:    'sess-prompt-goal'
+		base_width:    512
+		base_height:   512
+		original_goal: 'Brighten sky'
+		messages:      [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Brighten sky'
+			},
+		]
+	}
+	// Equal goal: must NOT emit earlier-goal context (kills `!= -> ==` mutant on line 257).
+	p_same := build_agent_system_prompt_ex(&base_sess, false, false)
+	assert !p_same.contains('Earlier goal context')
+	assert !p_same.contains(', web_search')
+	assert !p_same.contains(', web_fetch')
+
+	// Changed goal: MUST emit earlier-goal context.
+	diff_sess := ImageAgentSession{
+		...base_sess
+		messages: [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Switch to moody sunset'
+			},
+		]
+	}
+	p_diff := build_agent_system_prompt_ex(&diff_sess, true, true)
+	assert p_diff.contains('Earlier goal context (prioritize the latest user message if it changes direction): Brighten sky.')
+	assert p_diff.contains(', web_search')
+	assert p_diff.contains(', web_fetch')
+}
+
+fn test_session_inspect_visual_attachments_goal_boundary() {
+	outcome := ImageAgentToolOutcome{
+		ok:                    true
+		preview_layer_id:      'S1'
+		preview_dims:          '64x64'
+		preview_ref_thumb_b64: 'REF_B64'
+		preview_thumb_b64:     'CUR_B64'
+		extra_visuals:         [
+			ImageAgentAttachment{
+				b64:   ''
+				label: 'empty'
+			},
+			ImageAgentAttachment{
+				b64:   'DIFF_B64'
+				label: 'diff'
+			},
+		]
+	}
+	// Empty goal: kills `goal.len > 0` -> `>= 0` mutant on line 387 and empty-b64 filter.
+	empty_sess := ImageAgentSession{
+		session_id:  'sess-no-goal'
+		base_width:  64
+		base_height: 64
+	}
+	atts_empty, lead_empty := build_inspect_visual_attachments(&empty_sess, outcome)
+	assert atts_empty.len == 3
+	assert atts_empty[0].b64 == 'REF_B64'
+	assert atts_empty[1].b64 == 'CUR_B64'
+	assert atts_empty[2].b64 == 'DIFF_B64'
+	assert lead_empty == 'Grounding check — compare the original reference and current output:'
+
+	// Non-empty goal: includes goal suffix.
+	goal_sess := ImageAgentSession{
+		session_id:    'sess-with-goal'
+		base_width:    64
+		base_height:   64
+		original_goal: 'Sharpen eyes'
+	}
+	_, lead_goal := build_inspect_visual_attachments(&goal_sess, outcome)
+	assert lead_goal == 'Grounding check — compare the original reference and current output against the user goal: Sharpen eyes'
+}
+
+fn test_session_sse_tool_call_id_preservation_and_name_normalization() {
+	mut pair_ln, mut srv, mut cli := session_test_loopback_pair()
+	defer {
+		pair_ln.close() or {}
+		srv.close() or {}
+		cli.close() or {}
+	}
+	mut reasoning_sb := strings.new_builder(16)
+	mut content_sb := strings.new_builder(16)
+	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut slot_redirects := map[int]int{}
+	mut fr := []string{}
+
+	// Chunk 1 sets id="call_1" and name="inspect_result_edcall_chatcmpl-26_0".
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	// Chunk 2 omits id (id_str.len == 0): must NOT wipe b.id (kills `id_str.len > 0` -> `>= 0` on line 661).
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+
+	assert tc_builders.len == 1
+	assert tc_builders[0].id == 'call_1'
+	assert tc_builders[0].name == 'inspect_result'
+	assert tc_builders[0].args == '{"layer_id":"S1"}'
+
+	// Direct normalization + merge checks including negative controls.
+	assert normalize_agent_tool_call_name('run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
+	assert normalize_agent_tool_call_name('shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
+	assert merge_agent_tool_call_name('inspect_result', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
+}
+
+fn test_session_upstream_id_remapping_and_grounding_thresholds() {
+	sess := ImageAgentSession{
+		session_id:            'sess-remap-ground'
+		base_width:            64
+		base_height:           64
+		edits_since_inspect:   0
+		turns_since_inspect:   9
+		grounding_every_edits: 3
+		grounding_every_turns: 8
+		messages:              [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Refine portrait'
+			},
+			ImageAgentMessage{
+				role:       'assistant'
+				tool_calls: [
+					ImageAgentToolCall{
+						id:        'call_chatcmpl-26_0'
+						name:      'inspect_result'
+						arguments: '{}'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: 'call_chatcmpl-26_0'
+				content:      '{"ok":true}'
+			},
+		]
+	}
+	// Zero edits since inspect never triggers grounding even when turns_since_inspect > threshold.
+	assert !agent_grounding_required(&sess)
+	sess_due := ImageAgentSession{
+		...sess
+		edits_since_inspect: 3
+		turns_since_inspect: 1
+	}
+	assert agent_grounding_required(&sess_due)
+
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert !body.contains('call_chatcmpl-26_0')
+	dec := json2.decode[json2.Any](body) or { panic(err) }
+	msgs := (dec.as_map()['messages'] or { panic('missing messages') }).as_array()
+	tcs := (msgs[2].as_map()['tool_calls'] or { panic('missing tool_calls') }).as_array()
+	assert (tcs[0].as_map()['id'] or { json2.Null{} }).str() == 'c00000001'
+	assert (msgs[3].as_map()['tool_call_id'] or { json2.Null{} }).str() == 'c00000001'
+}

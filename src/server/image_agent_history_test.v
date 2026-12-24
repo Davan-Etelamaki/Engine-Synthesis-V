@@ -1,0 +1,289 @@
+// Scope: Unit and contract tests for stateless studio_state feedback, enriched client layers,
+// sel.modify(clear|none), control_studio(clear_mask|undo|redo), source_layer_id, region alias,
+// and run_layer_ops/run_diffusion_edit schema parity.
+module server
+
+import diffusion
+import encoding.base64
+import json2
+
+fn make_history_test_session(w int, h int, left_rgb [3]u8, right_rgb [3]u8) ImageAgentSession {
+	mut rgba := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			c := if x < w / 2 { left_rgb } else { right_rgb }
+			rgba[idx] = c[0]
+			rgba[idx + 1] = c[1]
+			rgba[idx + 2] = c[2]
+			rgba[idx + 3] = 255
+		}
+	}
+	png := diffusion.encode_png(rgba, w, h, 4) or { panic('encode_png failed: ${err}') }
+	b64 := base64.encode(png)
+	return ImageAgentSession{
+		session_id:     'hist_test'
+		status:         'running'
+		base_image_b64: b64
+		base_rgba:      rgba
+		base_width:     w
+		base_height:    h
+	}
+}
+
+fn test_parse_agent_client_layers_enriched_and_studio_state() {
+	raw_req := '{"layers":[{"id":"L0","name":"Background","kind":"raster","vis":true,"opac":1.0,"blend":"normal","width":64,"height":64,"isBase":true,"active":false},{"id":"L1","label":"Color Grade","kind":"adjustment","visible":true,"opacity":0.65,"blend_mode":"multiply","clip":true,"hasMask":true,"active":true,"agentLayerId":"S1"}]}'
+	req_map := decode_json_object(raw_req) or { panic('decode req failed') }
+	sum, layers_json := parse_agent_client_layers_json(req_map)
+	assert sum == '2 client layer(s)'
+	dec := json2.decode[json2.Any](layers_json) or { panic('decode layers failed') }
+	arr := dec.as_array()
+	assert arr.len == 2
+	l0 := arr[0].as_map()
+	assert (l0['is_base'] or { json2.Any(false) }).bool() == true
+	assert (l0['name'] or { json2.Any('') }).str() == 'Background'
+	l1 := arr[1].as_map()
+	assert (l1['active'] or { json2.Any(false) }).bool() == true
+	assert (l1['clip'] or { json2.Any(false) }).bool() == true
+	assert (l1['has_mask'] or { json2.Any(false) }).bool() == true
+	assert (l1['blend'] or { json2.Any('') }).str() == 'multiply'
+	assert (l1['agent_layer_id'] or { json2.Any('') }).str() == 'S1'
+
+	mut sess := make_history_test_session(32, 32, [u8(40), 40, 40]!, [u8(200), 200, 200]!)
+	sess.client_layers_sum = sum
+	sess.client_layers_json = layers_json
+	sess.client_undo_depth = 4
+	sess.client_redo_depth = 2
+	sess.client_active_layer_id = 'L1'
+	mut ctx := unsafe { &ServerToolContext(nil) }
+	out := execute_agent_tool_call_with_ctx(mut sess, 'inspect_layer_stack', '{}', 0, 'req1', mut ctx)
+	assert out.ok
+	res := decode_json_object(out.result_json) or { panic('decode inspect failed') }
+	ss := (res['studio_state'] or { panic('missing studio_state') }).as_map()
+	assert (ss['state_id'] or { json2.Any('') }).str() == 'canvas_v0'
+	assert (ss['undo_depth'] or { json2.Any(0) }).int() == 4
+	assert (ss['redo_depth'] or { json2.Any(0) }).int() == 2
+	assert (ss['active_layer_id'] or { json2.Any('') }).str() == 'L1'
+	assert (ss['working_layer_id'] or { json2.Any('') }).str() == 'base'
+	dims := (ss['canvas_dims'] or { panic('missing canvas_dims') }).as_map()
+	assert (dims['width'] or { json2.Any(0) }).int() == 32
+	assert (dims['height'] or { json2.Any(0) }).int() == 32
+	ss_layers := (ss['layers'] or { panic('missing layers') }).as_array()
+	assert ss_layers.len == 2
+
+	// Verify run_layer_ops and run_upscale_detail also attach studio_state.
+	lops := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[{"op":"stack.update","target":"L1","blend":"screen","opac":0.5}]}',
+		0, 'req2', mut ctx)
+	assert lops.ok
+	lops_res := decode_json_object(lops.result_json) or { panic('decode lops failed') }
+	assert 'studio_state' in lops_res
+
+	up := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail', '{"scale":1.5}', 0,
+		'req3', mut ctx)
+	assert up.ok
+	up_res := decode_json_object(up.result_json) or { panic('decode upscale failed') }
+	up_ss := (up_res['studio_state'] or { panic('missing studio_state on upscale') }).as_map()
+	up_dims := (up_ss['canvas_dims'] or { panic('missing canvas_dims') }).as_map()
+	assert (up_dims['width'] or { json2.Any(0) }).int() == 48
+	assert (up_ss['working_layer_id'] or { json2.Any('') }).str() == 'S1'
+}
+
+fn test_sel_modify_clear_and_none_succeed_without_empty_selection() {
+	mut sess := make_history_test_session(32, 32, [u8(20), 20, 20]!, [u8(220), 220, 220]!)
+	mut ctx := unsafe { &ServerToolContext(nil) }
+	// First establish a non-empty rectangular selection covering 50% of the canvas.
+	sel_out := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask', '{"ops":[{"op":"sel.shape","mode":"rect","params":{"x":0.0,"y":0.0,"w":0.5,"h":1.0}}]}',
+		0, 'r1', mut ctx)
+	assert sel_out.ok
+	assert sess.selection_b64.len > 0
+	assert sess.selection_coverage > 0.45 && sess.selection_coverage < 0.55
+	sel_res := decode_json_object(sel_out.result_json) or { panic('decode sel failed') }
+	sel_ss := (sel_res['studio_state'] or { panic('missing studio_state') }).as_map()
+	sel_mask := (sel_ss['active_mask'] or { panic('missing active_mask') }).as_map()
+	assert (sel_mask['has_selection'] or { json2.Any(false) }).bool() == true
+	assert (sel_mask['coverage_pct'] or { json2.Any(0.0) }).f64() > 45.0
+
+	// Clear via sel.modify(mode="clear"): must succeed, NOT fail with empty_selection.
+	epoch_before := sess.canvas_epoch
+	clr_out := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask', '{"ops":[{"op":"sel.modify","mode":"clear"}]}',
+		0, 'r2', mut ctx)
+	assert clr_out.ok
+	assert clr_out.error_code == ''
+	assert sess.selection_b64 == ''
+	assert sess.selection_coverage == 0.0
+	assert sess.canvas_epoch == epoch_before + 1
+	clr_res := decode_json_object(clr_out.result_json) or { panic('decode clear failed') }
+	assert (clr_res['selection_active'] or { json2.Any(true) }).bool() == false
+	assert (clr_res['cleared'] or { json2.Any(false) }).bool() == true
+	clr_ss := (clr_res['studio_state'] or { panic('missing studio_state') }).as_map()
+	clr_mask := (clr_ss['active_mask'] or { panic('missing active_mask') }).as_map()
+	assert (clr_mask['has_selection'] or { json2.Any(true) }).bool() == false
+	assert (clr_mask['coverage_pct'] or { json2.Any(1.0) }).f64() == 0.0
+
+	// Also verify mode="none" clears cleanly.
+	sel_out2 := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask', '{"ops":[{"op":"sel.shape","mode":"rect","params":{"x":0.0,"y":0.0,"w":0.5,"h":1.0}}]}',
+		0, 'r3', mut ctx)
+	assert sel_out2.ok && sess.selection_b64.len > 0
+	none_out := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask', '{"ops":[{"op":"sel.modify","mode":"none"}]}',
+		0, 'r4', mut ctx)
+	assert none_out.ok
+	assert sess.selection_b64 == ''
+	assert sess.selection_coverage == 0.0
+}
+
+fn test_control_studio_clear_mask_and_client_side_undo_redo() {
+	mut sess := make_history_test_session(32, 32, [u8(60), 60, 60]!, [u8(180), 180, 180]!)
+	mut ctx := unsafe { &ServerToolContext(nil) }
+	// Stage a deterministic edit and set transient masks.
+	det_out := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops', '{"ops":[{"op":"tone.hsl","params":{"lightness":0.2}}]}',
+		0, 'c1', mut ctx)
+	assert det_out.ok
+	assert sess.staged.len == 1
+	sess.selection_b64 = 'dummy_sel'
+	sess.mask_b64 = 'dummy_mask'
+	sess.selection_coverage = 0.5
+	sess.client_undo_depth = 3
+	sess.client_redo_depth = 1
+
+	// control_studio(action="clear_mask") must clear transient server masks AND emit ui_action.
+	epoch_before := sess.canvas_epoch
+	cm_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"clear_mask"}',
+		0, 'c2', mut ctx)
+	assert cm_out.ok
+	assert cm_out.ui_action_json.contains('"action":"clear_mask"')
+	assert sess.selection_b64 == ''
+	assert sess.mask_b64 == ''
+	assert sess.selection_coverage == 0.0
+	assert sess.canvas_epoch == epoch_before + 1
+	cm_res := decode_json_object(cm_out.result_json) or { panic('decode clear_mask failed') }
+	cm_ss := (cm_res['studio_state'] or { panic('missing studio_state') }).as_map()
+	cm_mask := (cm_ss['active_mask'] or { panic('missing active_mask') }).as_map()
+	assert (cm_mask['has_selection'] or { json2.Any(true) }).bool() == false
+	assert (cm_mask['has_user_mask'] or { json2.Any(true) }).bool() == false
+
+	// control_studio(action="undo"|"redo") stays strictly client-side (does NOT mutate sess.staged).
+	undo_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"undo"}',
+		0, 'c3', mut ctx)
+	assert undo_out.ok
+	assert undo_out.ui_action_json == '{"action":"undo","params":{}}'
+	assert sess.staged.len == 1
+	redo_out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"redo"}',
+		0, 'c4', mut ctx)
+	assert redo_out.ok
+	assert redo_out.ui_action_json == '{"action":"redo","params":{}}'
+	assert sess.staged.len == 1
+}
+
+fn test_resolve_source_layer_and_diffusion_args() {
+	mut sess := make_history_test_session(32, 32, [u8(10), 10, 10]!, [u8(20), 20, 20]!)
+	mut ctx := unsafe { &ServerToolContext(nil) }
+	d1 := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops', '{"label":"Bright1","ops":[{"op":"tone.hsl","params":{"lightness":0.4}}]}',
+		0, 's1', mut ctx)
+	assert d1.ok
+	d2 := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops', '{"label":"Bright2","ops":[{"op":"tone.hsl","params":{"lightness":0.4}}]}',
+		0, 's2', mut ctx)
+	assert d2.ok
+
+	// Default resolves to latest staged (S2), 'base' resolves to base, 'S1' resolves to S1.
+	_, rgba_def, _, _, id_def := resolve_agent_source_layer_locked(mut sess, '') or { panic('${err}') }
+	assert id_def == 'S2'
+	_, rgba_base, _, _, id_base := resolve_agent_source_layer_locked(mut sess, 'base') or { panic('${err}') }
+	assert id_base == 'base'
+	assert rgba_base[0] == 10
+	_, rgba_s1, _, _, id_s1 := resolve_agent_source_layer_locked(mut sess, 'S1') or { panic('${err}') }
+	assert id_s1 == 'S1'
+	assert rgba_s1[0] > rgba_base[0]
+	assert rgba_def[0] > rgba_s1[0]
+
+	// Missing source_layer_id fails closed in both helper and run_diffusion_edit.
+	if _, _, _, _, _ := resolve_agent_source_layer_locked(mut sess, 'S99') {
+		assert false, 'expected layer_not_found'
+	}
+	bad_diff := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit', '{"prompt":"test","source_layer_id":"S99"}',
+		0, 's3', mut ctx)
+	assert !bad_diff.ok
+	assert bad_diff.error_code == 'layer_not_found'
+
+	// Verify ignore_selection=true bypasses mask decoding (even with an invalid/mismatched selection_b64).
+	sess.selection_b64 = 'not_a_valid_png_b64'
+	no_ign := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit', '{"prompt":"test"}',
+		0, 's4', mut ctx)
+	assert !no_ign.ok && no_ign.error_code == 'mask_dimension_mismatch'
+	with_ign := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit', '{"prompt":"test","ignore_selection":true}',
+		0, 's5', mut ctx)
+	assert with_ign.error_code != 'mask_dimension_mismatch'
+}
+
+fn test_analyze_image_region_alias_and_validation() {
+	mut sess := make_history_test_session(32, 32, [u8(20), 20, 20]!, [u8(220), 220, 220]!)
+	mut ctx := unsafe { &ServerToolContext(nil) }
+	// Left half via region=[0,0,0.5,1] should have mean_luma ~20.
+	left_out := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"region":[0.0,0.0,0.5,1.0]}',
+		0, 'a1', mut ctx)
+	assert left_out.ok
+	left_res := decode_json_object(left_out.result_json) or { panic('decode left failed') }
+	assert (left_res['mean_luma'] or { json2.Any(0.0) }).f64() < 25.0
+
+	// Right half via legacy x1,y1,x2,y2 should have mean_luma ~220.
+	right_out := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"x1":0.5,"y1":0.0,"x2":1.0,"y2":1.0}',
+		0, 'a2', mut ctx)
+	assert right_out.ok
+	right_res := decode_json_object(right_out.result_json) or { panic('decode right failed') }
+	assert (right_res['mean_luma'] or { json2.Any(0.0) }).f64() > 210.0
+
+	// Invalid region array fails closed.
+	bad1 := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"region":[0.0,0.0,1.5,1.0]}',
+		0, 'a3', mut ctx)
+	assert !bad1.ok && bad1.error_code == 'invalid_region'
+	bad2 := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"region":[0.0,0.5]}',
+		0, 'a4', mut ctx)
+	assert !bad2.ok && bad2.error_code == 'invalid_region'
+
+	// Summary helper handles region alias cleanly.
+	sum := summarize_agent_tool_call('analyze_image_region', '{"region":[0.1,0.2,0.8,0.9]}')
+	assert sum == 'analyze_image_region [0.10,0.20,0.80,0.90]'
+}
+
+fn test_schemas_expose_layer_ops_diffusion_and_region_fields() {
+	raw := image_agent_tool_schemas_json_ex(false, false)
+	dec := json2.decode[json2.Any](raw) or { panic('schema JSON invalid: ${err}') }
+	arr := dec.as_array()
+	mut by_name := map[string]map[string]json2.Any{}
+	for item in arr {
+		fn_obj := (item.as_map()['function'] or { continue }).as_map()
+		name := (fn_obj['name'] or { continue }).str()
+		by_name[name] = fn_obj
+	}
+	assert 'run_layer_ops' in by_name
+	assert 'run_diffusion_edit' in by_name
+	assert 'analyze_image_region' in by_name
+
+	// Verify run_layer_ops exposes all web/admin.js fields + blend enum.
+	lops_props := (((by_name['run_layer_ops']['parameters'] or { panic('no params') }).as_map()['properties'] or {
+		panic('no props')
+	}).as_map()['ops'] or { panic('no ops') }).as_map()['items'] or { panic('no items') }
+	item_props := (lops_props.as_map()['properties'] or { panic('no item props') }).as_map()
+	for req_key in ['to_index', 'direction', 'blend', 'clip', 'mask_shapes', 'region', 'x', 'y',
+		'font_size', 'color', 'vis', 'visible', 'opac', 'opacity'] {
+		assert req_key in item_props, 'run_layer_ops missing schema field: ${req_key}'
+	}
+	blend_enum := (item_props['blend'] or { panic('no blend') }).as_map()['enum'] or {
+		panic('blend missing enum')
+	}
+	assert blend_enum.as_array().len == 27
+
+	// Verify run_diffusion_edit exposes source_layer_id and ignore_selection.
+	diff_props := ((by_name['run_diffusion_edit']['parameters'] or { panic('no params') }).as_map()['properties'] or {
+		panic('no props')
+	}).as_map()
+	assert 'source_layer_id' in diff_props
+	assert 'ignore_selection' in diff_props
+
+	// Verify analyze_image_region exposes region + x1,y1,x2,y2.
+	an_props := ((by_name['analyze_image_region']['parameters'] or { panic('no params') }).as_map()['properties'] or {
+		panic('no props')
+	}).as_map()
+	for k in ['region', 'x1', 'y1', 'x2', 'y2', 'layer_id'] {
+		assert k in an_props, 'analyze_image_region missing schema field: ${k}'
+	}
+}

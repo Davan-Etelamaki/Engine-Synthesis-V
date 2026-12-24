@@ -8,9 +8,17 @@ module diffusion
 import cuda
 import math
 
-fn ukv_vram_free() u64 {
-	free_b, _ := cuda.mem_info_bytes() or { panic('mem_info_bytes failed: ${err}') }
-	return free_b
+// Process-local tracked device allocation counters (immune to shared-GPU
+// concurrent VRAM allocations from other processes that jitter cudaMemGetInfo).
+fn C.cuda_host_live_device_bytes() u64
+fn C.cuda_host_live_device_count() u64
+
+fn ukv_live_device_bytes() u64 {
+	return C.cuda_host_live_device_bytes()
+}
+
+fn ukv_live_device_count() u64 {
+	return C.cuda_host_live_device_count()
 }
 
 fn ukv_f32_to_bf16(x f32) u16 {
@@ -331,7 +339,8 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	}, stream) or { panic(err) }
 	assert cuda.stream_synchronize(stream) == 0
 
-	free_before := ukv_vram_free()
+	live_bytes_before := ukv_live_device_bytes()
+	live_count_before := ukv_live_device_count()
 	mut kv_cache := GpuUnetCrossKvCache{}
 	for si, sigma in sigmas {
 		sf := f32(si) / f32(sigmas.len - 1)
@@ -391,6 +400,11 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	}, stream) or { mismatch_err = true }
 	assert mismatch_err, 'mismatched d_context into bound GpuUnetCrossKvCache must fail fast'
 
+	// Positive control: populated kv_cache must hold live tracked device allocations.
+	live_bytes_populated := ukv_live_device_bytes()
+	live_count_populated := ukv_live_device_count()
+	assert live_bytes_populated > live_bytes_before && live_count_populated > live_count_before, 'positive control: expected populated GpuUnetCrossKvCache to hold live tracked device bytes/count: before=(${live_bytes_before}, ${live_count_before}) populated=(${live_bytes_populated}, ${live_count_populated})'
+
 	// Verify per-request cleanup frees 100% of VRAM (idempotent free) + independent CPU oracle check.
 	kv_cache.free()
 	kv_cache.free()
@@ -415,6 +429,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	rel_cpu, max_cpu := ukv_rel_l2_and_max(got_ref_gpu, ref_cpu)
 	println('PARITY unet_cross_kv_cpu_ref rel_l2=${rel_cpu:.6e} max_abs=${max_cpu:.6e}')
 	assert rel_cpu < 0.02 && max_cpu < 0.05 && got_ref_gpu.len == ref_cpu.len
-	free_after := ukv_vram_free()
-	assert free_after >= free_before, 'VRAM leak in UNet cross-KV cache: before=${free_before} after=${free_after}'
+	live_bytes_after := ukv_live_device_bytes()
+	live_count_after := ukv_live_device_count()
+	assert live_bytes_after == live_bytes_before && live_count_after == live_count_before, 'VRAM leak in UNet cross-KV cache: before=(${live_bytes_before} B, ${live_count_before} allocs) after=(${live_bytes_after} B, ${live_count_after} allocs)'
 }

@@ -7,6 +7,7 @@ import config
 import draft
 import kv
 import substrate
+import sync.stdatomic
 import time
 
 struct TreeVerifyProbe {
@@ -248,4 +249,67 @@ fn test_owner_loop_close_nvml_bounded_skips_when_refresh_inflight() {
 	ol.nvml_refresh_inflight = false
 	ol.nvml_cache_mu.unlock()
 	assert ol.close_nvml_bounded(20 * i64(time.millisecond))
+}
+
+fn test_owner_loop_retire_eviction_shutdown_and_coalesce_bounds() {
+	mut pt := kv.new_page_table(16, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+
+	// 1. Below max_retired_jobs, retiring a second job must NOT evict the first.
+	ol.retire_job_channel(101)
+	ol.retire_job_channel(102)
+	assert 101 in ol.retired_jobs
+	assert 102 in ol.retired_jobs
+	assert ol.retired_jobs.len == 2
+	assert ol.retired_order.len == 2
+
+	// 2. coalesce_idle_submit_burst must handle non-shutdown commands while staying
+	//    alive, and exit with alive=false on .shutdown.
+	ol.alive = true
+	mut burst_probe := &RetireProbe{}
+	burst_done := chan bool{cap: 1}
+	ol.inbox <- OwnerCmd{
+		kind: .barrier
+		work: fn [mut burst_probe] () {
+			burst_probe.calls++
+		}
+		done: burst_done
+	}
+	ol.coalesce_idle_submit_burst(2 * i64(time.millisecond))
+	assert burst_probe.calls == 1
+	assert ol.alive
+	burst_ok := <-burst_done
+	assert burst_ok
+
+	ol.inbox <- OwnerCmd{
+		kind: .shutdown
+	}
+	ol.coalesce_idle_submit_burst(5 * i64(time.millisecond))
+	assert !ol.alive
+
+	// 3. run() must exit immediately on shutdown_requested even while stop_sent == 0,
+	//    rejecting buffered submits during teardown without executing any step.
+	mut ol2 := new_owner_loop(&sched, .serial)
+	ol2.alive = true
+	stdatomic.store_i64(&ol2.shutdown_requested, 1)
+	stdatomic.store_i64(&ol2.stop_sent, 0)
+	sub_ack := chan int{cap: 1}
+	sub_slot := chan chan StepOutput{cap: 1}
+	ol2.inbox <- OwnerCmd{
+		kind:     .submit
+		req:      SubmitReq{ prompt_tokens: [u32(1), 2], max_new_tokens: 2 }
+		ack:      sub_ack
+		out_slot: sub_slot
+	}
+	ol2.inbox <- OwnerCmd{
+		kind: .shutdown
+	}
+	ol2.run()
+	assert !ol2.alive
+	assert ol2.step_index() == 0
+	sub_ack_val := <-sub_ack
+	assert sub_ack_val == -1
 }

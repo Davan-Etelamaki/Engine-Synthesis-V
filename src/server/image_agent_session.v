@@ -120,30 +120,77 @@ fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut sl
 	return 0
 }
 
+fn normalize_agent_tool_call_name(raw string) string {
+	name := raw.trim_space()
+	if name.len == 0 || is_known_agent_tool_name(name) {
+		return name
+	}
+	marker_idx := name.index('call_chatcmpl-') or { return name }
+	prefix := name[..marker_idx]
+	mut best := ''
+	for known in image_agent_known_tool_names {
+		if !prefix.starts_with(known) || known.len <= best.len {
+			continue
+		}
+		glue := prefix[known.len..]
+		if glue.len == 0 {
+			best = known
+			continue
+		}
+		if glue.len <= 12 && glue[0] in [`_`, `-`, `.`, ` `] {
+			best = known
+		}
+	}
+	if best.len > 0 {
+		return best
+	}
+	return name
+}
+
+fn remap_agent_upstream_tool_call_id(raw_id string, mut id_map map[string]string) string {
+	trimmed := raw_id.trim_space()
+	if trimmed.len == 0 {
+		return trimmed
+	}
+	if mapped := id_map[trimmed] {
+		return mapped
+	}
+	if !trimmed.contains('call_chatcmpl-') {
+		return trimmed
+	}
+	// Mistral-style `[TOOL_CALLS]<name>[CALL_ID]<id>` templates can bleed long hyphenated
+	// `call_chatcmpl-<N>_<idx>` IDs into `function.name` on subsequent turns. Remap them
+	// deterministically to compact 9-char alphanumeric IDs (`c00000001`) across paired calls.
+	next_num := id_map.len + 1
+	mapped := 'c${next_num:08d}'
+	id_map[trimmed] = mapped
+	return mapped
+}
+
 fn merge_agent_tool_call_name(cur string, chunk string) string {
 	t := chunk.trim_space()
 	if t.len == 0 {
 		return cur
 	}
 	if cur.len == 0 {
-		return t
+		return normalize_agent_tool_call_name(t)
 	}
 	if t == cur {
-		return cur
-	}
-	// Cumulative name streaming (e.g. "inspect_" then "inspect_result").
-	if t.starts_with(cur) {
-		return t
-	}
-	// Ignore shorter prefix repeats.
-	if cur.starts_with(t) {
 		return cur
 	}
 	// Never blindly append extra text or call-id boundaries onto an already-complete valid tool name.
 	if is_known_agent_tool_name(cur) {
 		return cur
 	}
-	return cur + t
+	// Cumulative name streaming (e.g. "inspect_" then "inspect_result").
+	if t.starts_with(cur) {
+		return normalize_agent_tool_call_name(t)
+	}
+	// Ignore shorter prefix repeats.
+	if cur.starts_with(t) {
+		return cur
+	}
+	return normalize_agent_tool_call_name(cur + t)
 }
 
 fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json string) bool {
@@ -229,10 +276,11 @@ fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, en
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
 		'Available tools: ${avail_tools}. ' +
 		'${agent_skills_prompt_summary(s.client_skills_json)} ' +
-		'Layer workflow: inspect_layer_stack returns both client_layers metadata and staged layers S1..Sn; server edits chain off the latest uncommitted image layer; use control_studio with action="flatten" to merge layers on the client. ' +
-		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets whose arch matches active_arch. ' +
+		'Layer & state workflow: distinguish server pixel checkpoints (S1..Sn, sequential server-side pixel snapshots that server edits chain off) from client composite layers (L0..Ln, interactive UI layers edited via run_layer_ops). inspect_layer_stack returns both client_layers (L0..Ln) and staged server checkpoints (S1..Sn); inspect studio_state returned on every mutating tool call to verify active checkpoint, selection, and mask state. Use run_layer_ops for client-side layer stack CRUD (L0..Ln) and control_studio(action="flatten") to merge client layers. ' +
+		'Rollback, retry & mask clearing: undo/redo is client-side via control_studio(action="undo"|"redo"). NEVER stack another run_diffusion_edit on top of a broken or drifted diffusion checkpoint — use run_diffusion_edit(source_layer_id="base") for a clean retry from the base image without stacking artifacts, or control_studio(action="undo") for client-side rollback. Clear stale masks/selections before global passes using control_studio(action="clear_mask") and sel.modify(mode="clear"). ' +
+		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets listed as compatible with active_arch (including universal ControlNets marked compatible for active_arch). ' +
 		'Run deterministic cleanup, tone, geometry, and alignment ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) before diffusion; save run_upscale_detail for the final pass. ' +
-		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale selections/masks before global passes. ' +
+		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale masks/selections via control_studio(action="clear_mask") / sel.modify(mode="clear") before global passes. ' +
 		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
 		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
 		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
@@ -352,16 +400,26 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 	plan := plan_agent_vision_budget(s)
 	mut seen_pinned := 0
 	mut msgs := []string{cap: s.messages.len + 1}
-	sys_prompt := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
+	mut upstream_id_map := map[string]string{}
+	mut sys_prompt := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
+	latest_user_msg := latest_agent_user_message_text_locked(s)
+	if latest_user_msg.len > 0 {
+		skills_hint := suggest_agent_skills_hint(latest_user_msg, merge_agent_skills(parse_client_skills_json(s.client_skills_json)))
+		if skills_hint.len > 0 {
+			sys_prompt = '${sys_prompt} ${skills_hint}'
+		}
+	}
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
 	for mi, m in s.messages {
 		if m.role == 'tool' {
-			msgs << '{"role":"tool","tool_call_id":${jstr(m.tool_call_id)},"content":${jstr(m.content)}}'
+			wire_id := remap_agent_upstream_tool_call_id(m.tool_call_id, mut upstream_id_map)
+			msgs << '{"role":"tool","tool_call_id":${jstr(wire_id)},"content":${jstr(m.content)}}'
 		} else if m.role == 'assistant' && m.tool_calls.len > 0 {
 			mut tcs := []string{cap: m.tool_calls.len}
 			for tc in m.tool_calls {
 				args_val := if tc.arguments.trim_space().len > 0 { tc.arguments } else { '{}' }
-				tcs << '{"id":${jstr(tc.id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
+				wire_id := remap_agent_upstream_tool_call_id(tc.id, mut upstream_id_map)
+				tcs << '{"id":${jstr(wire_id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
 			}
 			rc_field := if m.reasoning.len > 0 {
 				',"reasoning_content":${jstr(m.reasoning)}'
@@ -846,14 +904,15 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	mut calls := []ImageAgentToolCall{cap: idxs.len}
 	for idx in idxs {
 		b := tc_builders[idx]
-		if b.name.trim_space().len == 0 {
+		norm_name := normalize_agent_tool_call_name(b.name)
+		if norm_name.len == 0 {
 			eprintln('[image-agent] warn=empty_tool_call_name turn=${turn} slot=${idx} has_id=${b.id.trim_space().len > 0} args_len=${b.args.len}')
 			continue
 		}
 		cid := if b.id.trim_space().len > 0 { b.id } else { 'call_${turn}_${idx}' }
 		calls << ImageAgentToolCall{
 			id:        cid
-			name:      b.name.trim_space()
+			name:      norm_name
 			arguments: b.args
 		}
 	}
@@ -1097,6 +1156,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	mut turns_run := 0
 	mut last_turn_setup_only := false
 	mut setup_nudge_sent := false
+	mut repeat_guard := AgentRepeatErrorGuard{}
 
 	for turn := 1; max_turns <= 0 || turn <= max_turns; turn++ {
 		if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
@@ -1189,6 +1249,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		mut all_setup_only := true
 		mut any_setup_ok := false
 		mut turn_diffusion_calls := 0
+		mut repeat_trip_warning := ''
 		for tc_idx, tc in turn_res.tool_calls {
 			if !is_setup_only_agent_tool(tc.name) {
 				all_setup_only = false
@@ -1201,23 +1262,38 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 				return
 			}
-			start_summary := summarize_agent_tool_call(tc.name, tc.arguments)
+			coerced_args := coerce_agent_tool_args_json(tc.arguments)
+			start_summary := summarize_agent_tool_call(tc.name, coerced_args)
 			emit_agent_sse_checked(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
 			t0 := time.sys_mono_now()
-			outcome := if blocked := check_agent_tool_guards(mut sess, tc.name, tc.arguments,
+			outcome := if blocked := check_agent_tool_guards(mut sess, tc.name, coerced_args,
 				turn_diffusion_calls)
 			{
 				blocked
 			} else {
-				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
+				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, coerced_args,
 					entry_epoch, req_id, mut tool_ctx)
 				if exec_out.ok {
-					record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
+					record_agent_mutating_call_fingerprint(mut sess, tc.name, coerced_args)
 				}
 				if should_count_diffusion_attempt(tc.name, exec_out) {
 					turn_diffusion_calls++
 				}
 				exec_out
+			}
+			repeat_tripped := repeat_guard.record_outcome(tc.name, outcome.ok, outcome.error_code,
+				coerced_args)
+			mut tool_result_json := outcome.result_json
+			mut err_detail := if outcome.ok { '' } else { outcome.summary }
+			if repeat_tripped {
+				warn_msg := 'Repeated identical error (${tc.name}: ${outcome.error_code}) 3 times in a row. Stop retrying the same arguments and change strategy (adjust parameters, inspect the image, or use a different tool).'
+				eprintln('[image-agent] warn=repeat_error_circuit_tripped turn=${turn} tool=${tc.name} err=${outcome.error_code}')
+				if tool_result_json.ends_with('}') {
+					tool_result_json = tool_result_json[..tool_result_json.len - 1] +
+						',"repeat_error_circuit_tripped":true,"warning":${jstr(warn_msg)}}'
+				}
+				err_detail = if err_detail.len > 0 { '${err_detail}; ${warn_msg}' } else { warn_msg }
+				repeat_trip_warning = warn_msg
 			}
 			if is_setup_only_agent_tool(tc.name) && outcome.ok {
 				any_setup_ok = true
@@ -1276,13 +1352,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if outcome.ui_action_json.len > 0 {
 				emit_agent_sse_checked(mut conn, 'ui_action', outcome.ui_action_json)
 			}
-			err_detail := if outcome.ok { '' } else { outcome.summary }
 			emit_agent_sse_checked(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)},"error_detail":${jstr(err_detail)}}')
 			sess.mu.@lock()
 			sess.messages << ImageAgentMessage{
 				role:         'tool'
 				tool_call_id: tc.id
-				content:      outcome.result_json
+				content:      tool_result_json
 			}
 			if outcome.pause_for_user {
 				// Emit deferred placeholders for any remaining tool calls in this batch so
@@ -1339,6 +1414,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				content: lead_label
 				images:  kept_visuals
 			}
+			sess.mu.unlock()
+		}
+		if repeat_trip_warning.len > 0 {
+			sess.mu.@lock()
+			append_agent_user_message(mut sess.messages, repeat_trip_warning, []ImageAgentAttachment{})
 			sess.mu.unlock()
 		}
 	}

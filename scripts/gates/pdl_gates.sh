@@ -10,18 +10,37 @@ check_gate_5_pdl_wait_completeness() {
         return 1
     fi
 
-    local cu_files
-    cu_files="$(find "${kernels_dir}" -type f -name '*.cu' | sort)"
-    if [[ -z "${cu_files}" ]]; then
-        echo "  [FAIL] Gate 5: no .cu files found under ${kernels_dir}" >&2
-        return 1
+    local cu_files=""
+    if command -v rg >/dev/null 2>&1; then
+        local rg_rc=0
+        cu_files="$(rg -l --fixed-strings --glob '*.cu' 'launch_kernel_pdl(' "${kernels_dir}" | LC_ALL=C sort)" || rg_rc=$?
+        if (( rg_rc >= 2 )); then
+            echo "  [FAIL] Gate 5: rg error rc=${rg_rc} scanning ${kernels_dir}" >&2
+            return 1
+        fi
+        if [[ -z "${cu_files}" ]]; then
+            # Still fail closed if 0 .cu files exist at all under kernels_dir.
+            if ! find "${kernels_dir}" -type f -name '*.cu' -print -quit | grep -q .; then
+                echo "  [FAIL] Gate 5: no .cu files found under ${kernels_dir}" >&2
+                return 1
+            fi
+            return 0
+        fi
+    else
+        cu_files="$(find "${kernels_dir}" -type f -name '*.cu' | sort)"
+        if [[ -z "${cu_files}" ]]; then
+            echo "  [FAIL] Gate 5: no .cu files found under ${kernels_dir}" >&2
+            return 1
+        fi
     fi
 
     local violations=""
     local cu_file file_violations
     while IFS= read -r cu_file; do
         [[ -n "${cu_file}" ]] || continue
-        grep -q 'launch_kernel_pdl(' "${cu_file}" || continue
+        if ! command -v rg >/dev/null 2>&1; then
+            grep -q 'launch_kernel_pdl(' "${cu_file}" || continue
+        fi
         file_violations="$(awk -v fname="${cu_file}" '
             {
                 raw = $0
@@ -167,11 +186,27 @@ check_gate_6_pdl_trigger_safety() {
         return 1
     fi
 
-    local cu_files
-    cu_files="$(find "${kernels_dir}" -type f \( -name '*.cu' -o -name '*.cuh' \) | sort)"
-    if [[ -z "${cu_files}" ]]; then
-        echo "  [FAIL] Gate 6: no .cu/.cuh files found under ${kernels_dir}" >&2
-        return 1
+    local cu_files=""
+    if command -v rg >/dev/null 2>&1; then
+        local rg_rc=0
+        cu_files="$(rg -l --glob '*.cu' --glob '*.cuh' -e 'cudaTriggerProgrammaticLaunchCompletion|es_pdl_trigger' "${kernels_dir}" | LC_ALL=C sort)" || rg_rc=$?
+        if (( rg_rc >= 2 )); then
+            echo "  [FAIL] Gate 6: rg error rc=${rg_rc} scanning ${kernels_dir}" >&2
+            return 1
+        fi
+        if [[ -z "${cu_files}" ]]; then
+            if ! find "${kernels_dir}" -type f \( -name '*.cu' -o -name '*.cuh' \) -print -quit | grep -q .; then
+                echo "  [FAIL] Gate 6: no .cu/.cuh files found under ${kernels_dir}" >&2
+                return 1
+            fi
+            return 0
+        fi
+    else
+        cu_files="$(find "${kernels_dir}" -type f \( -name '*.cu' -o -name '*.cuh' \) | sort)"
+        if [[ -z "${cu_files}" ]]; then
+            echo "  [FAIL] Gate 6: no .cu/.cuh files found under ${kernels_dir}" >&2
+            return 1
+        fi
     fi
 
     local violations=""
@@ -179,7 +214,9 @@ check_gate_6_pdl_trigger_safety() {
     while IFS= read -r cu_file; do
         [[ -n "${cu_file}" ]] || continue
         [[ "${cu_file}" == */es_pdl.cuh || "${cu_file}" == */gdn_common.cuh || "${cu_file}" == */gr_mix_common.cuh || "${cu_file}" == */sealkv_common.cuh ]] && continue
-        grep -qE 'cudaTriggerProgrammaticLaunchCompletion|es_pdl_trigger' "${cu_file}" || continue
+        if ! command -v rg >/dev/null 2>&1; then
+            grep -qE 'cudaTriggerProgrammaticLaunchCompletion|es_pdl_trigger' "${cu_file}" || continue
+        fi
         file_violations="$(awk -v fname="${cu_file}" '
             {
                 raw = $0

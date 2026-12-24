@@ -10,6 +10,10 @@
 _g25_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=diffusion_parity_gate25b.sh
 source "${_g25_dir}/diffusion_parity_gate25b.sh"
+if [[ -f "${_g25_dir}/../lib/gate_cache.sh" ]]; then
+    # shellcheck source=../lib/gate_cache.sh
+    source "${_g25_dir}/../lib/gate_cache.sh"
+fi
 
 check_gate_25a_no_fake_diffusion_gpu() {
     local root="$1"
@@ -28,6 +32,25 @@ check_gate_25a_no_fake_diffusion_gpu() {
     if [[ "${#files[@]}" -eq 0 ]]; then
         echo "  [FAIL] Gate 25a: scanned 0 non-test src/diffusion/*.v files" >&2
         return 1
+    fi
+
+    local -a scan_files=("${files[@]}")
+    if command -v rg >/dev/null 2>&1; then
+        local rg_rc=0 rg_out=""
+        rg_out="$(rg -i -l --no-messages -e 'arbitrary synthetic weights|make_bf16_const|make_bf16_vec|center_w|h_(shift|scale|gate)|seq_len[[:space:]]*:=[[:space:]]*4|num_heads[[:space:]]*:=[[:space:]]*2|pick_dit_exl3_layer|pick_dit_dense_layer|find_vae_gamma|find_vae_conv|pack_latent_to_tokens|unpack_tokens_to_latent' -- "${files[@]}")" || rg_rc=$?
+        if (( rg_rc >= 2 )); then
+            echo "  [FAIL] Gate 25a: rg prefilter failed (rc=${rg_rc})" >&2
+            return 1
+        fi
+        scan_files=()
+        if (( rg_rc == 0 )) && [[ -n "${rg_out}" ]]; then
+            while IFS= read -r f; do
+                [[ -n "${f}" ]] && scan_files+=("${f}")
+            done <<< "${rg_out}"
+        fi
+        if [[ "${#scan_files[@]}" -eq 0 ]]; then
+            return 0
+        fi
     fi
 
     local hits=""
@@ -116,7 +139,7 @@ check_gate_25a_no_fake_diffusion_gpu() {
             }
         }
         END { if (fails > 0) exit 1 }
-    ' "${files[@]}" 2>&1)" || {
+    ' "${scan_files[@]}" 2>&1)" || {
         echo "  [FAIL] Gate 25a: fabricated weights / dummy shortcuts in prod src/diffusion/*.v:" >&2
         printf '%s\n' "${hits}" >&2
         return 1
@@ -850,11 +873,34 @@ check_gate_25e_ptr_identity_and_git_sha() {
 check_gate_25_diffusion_parity() {
     local root="$1"
     local rc=0
-    check_gate_25a_no_fake_diffusion_gpu "${root}" || rc=1
-    check_gate_25b_diffusion_gpu_cpu_parity "${root}" || rc=1
-    check_gate_25c_anti_deception_shortcuts "${root}" || rc=1
-    check_gate_25d_runtime_wiring_invariants "${root}" || rc=1
-    check_gate_25e_ptr_identity_and_git_sha "${root}" || rc=1
+    local g25_tmp
+    g25_tmp="$(mktemp -d)"
+    local -a g25_fns=(
+        check_gate_25a_no_fake_diffusion_gpu
+        check_gate_25b_diffusion_gpu_cpu_parity
+        check_gate_25c_anti_deception_shortcuts
+        check_gate_25d_runtime_wiring_invariants
+        check_gate_25e_ptr_identity_and_git_sha
+    )
+    local -a g25_pids=()
+    local i pid grc
+    for ((i = 0; i < ${#g25_fns[@]}; i++)); do
+        (
+            set +e
+            "${g25_fns[i]}" "${root}" >"${g25_tmp}/${i}.out" 2>"${g25_tmp}/${i}.err"
+            printf '%d\n' "$?" >"${g25_tmp}/${i}.rc"
+            exit 0
+        ) &
+        g25_pids+=($!)
+    done
+    for pid in "${g25_pids[@]}"; do wait "${pid}"; done
+    for ((i = 0; i < ${#g25_fns[@]}; i++)); do
+        [[ -s "${g25_tmp}/${i}.out" ]] && cat "${g25_tmp}/${i}.out"
+        [[ -s "${g25_tmp}/${i}.err" ]] && cat "${g25_tmp}/${i}.err" >&2
+        grc="$(cat "${g25_tmp}/${i}.rc" 2>/dev/null || echo 1)"
+        [[ "${grc}" -ne 0 ]] && rc=1
+    done
+    rm -rf "${g25_tmp}"
     if [[ "${rc}" -eq 0 ]]; then
         echo "  [PASS] Gate 25: Zero fabricated/shortcut/deceptive diffusion GPU pipelines, runtime wiring/ptr-identity/git-sha invariants clean & 13/13 GPU-vs-CPU parity tests"
         return 0
@@ -1175,5 +1221,32 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         run_gate_25_self_test
         exit $?
     fi
-    check_gate_25_diffusion_parity "${_g25_repo_root}"
+    _g25_cache_hash=""
+    if [[ -d "${_g25_repo_root}" && -f "${_g25_dir}/../lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        _g25_root_abs="$(cd "${_g25_repo_root}" && pwd)"
+        _g25_self_hash="$(gate_cache_hash_files "${_g25_dir}" "diffusion_parity_gates.sh" "diffusion_parity_gate25b.sh" "../lib/gate_cache.sh")" || _g25_self_hash=""
+        if [[ -n "${_g25_self_hash}" ]]; then
+            _g25_cache_hash="$(
+                (
+                    cd "${_g25_root_abs}"
+                    [[ -d src ]] && find src -type f -name '*.v' -print0
+                    [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+                    [[ -d tests/cuda ]] && find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
+                    [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
+                ) | gate_cache_hash_nul_stdin "${_g25_root_abs}" "diffusion_parity:${_g25_self_hash}"
+            )" || _g25_cache_hash=""
+            if [[ -n "${_g25_cache_hash}" ]] && gate_cache_try_hit "${_g25_root_abs}" "diffusion_parity_gate" "${_g25_cache_hash}"; then
+                exit 0
+            fi
+        fi
+    fi
+    _g25_out="$(mktemp "${TMPDIR:-/tmp}/es_g25_out.XXXXXX")"
+    _g25_rc=0
+    check_gate_25_diffusion_parity "${_g25_repo_root}" > "${_g25_out}" || _g25_rc=$?
+    cat "${_g25_out}"
+    if [[ "${_g25_rc}" -eq 0 && -n "${_g25_cache_hash}" ]]; then
+        gate_cache_store "${_g25_root_abs}" "diffusion_parity_gate" "${_g25_cache_hash}" "${_g25_out}"
+    fi
+    rm -f "${_g25_out}"
+    exit "${_g25_rc}"
 fi
