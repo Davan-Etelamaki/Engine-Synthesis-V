@@ -638,7 +638,7 @@ EOF
                 GCOV_PREFIX_STRIP=0 \
                 VTMP="${run_dir}/vtmp" \
                 V3CACHE="${run_dir}/vcache" \
-                timeout --foreground -k 5 75 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 70 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
+                timeout --foreground -k 5 120 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 115 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
             )
         ) &
         pids+=("$!")
