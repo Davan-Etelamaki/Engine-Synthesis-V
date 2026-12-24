@@ -3,6 +3,8 @@
 // Invariants: high acceptance stays armed, low acceptance probes boundedly, and relock survives appends.
 module draft
 
+import math
+
 fn test_spec_controller_high_accept_stays_armed() {
 	mut sc := new_spec_controller(8, true, true)
 	assert sc.spec_armed
@@ -326,4 +328,147 @@ fn test_row_cost_learner_boundaries() {
 	assert sc_df.park_dflash_prefill(1, 32, 4, u64(1024), u64(0x1234), i64(100), 1)
 	sc_df.spec_armed = false
 	assert sc_df.claim_dflash_prime(1, u64(0x1234)) == none
+}
+
+fn test_spec_controller_econ_gate_and_latency_debt_live_parking_and_reprobe() {
+	// 1. SpecEconGate 64-round >5% loss parks live recommend() to width 0, then re-probes after 64 off-rounds.
+	mut sc := new_spec_controller(8, true, true)
+	for _ in 0 .. 16 {
+		sc.observe(.plain, 0, 0, 10.0)
+	}
+	// Feed 64 losing rounds (18 ms for 1 token vs 10 ms W=1 baseline) while keeping spec_armed=true
+	// so we isolate the live econ_gate parking path.
+	for _ in 0 .. 64 {
+		sc.observe(.dflash, 4, 0, 18.0)
+		if sc.econ_gate.state == .disabled {
+			break
+		}
+	}
+	sc.spec_armed = true
+	assert sc.econ_gate.state == .disabled
+	dec_park := sc.recommend(1, false, 0)
+	assert dec_park.policy == .plain && dec_park.draft_width == 0
+	dec_det_park := sc.recommend_deterministic(1, false, 0)
+	assert dec_det_park.policy == .plain && dec_det_park.draft_width == 0
+
+	// Reset latency debt and advance 64 off-rounds -> econ_gate transitions to .probing and resumes drafting.
+	sc.latency_debt = new_latency_debt_guard()
+	sc.adaptive_depth.parked = false
+	sc.adaptive_depth.alpha_ema = 0.85
+	for _ in 0 .. econ_gate_off_rounds {
+		sc.observe(.plain, 0, 0, 10.0)
+	}
+	assert sc.econ_gate.state == .probing
+	dec_probe := sc.recommend(1, false, 0)
+	assert dec_probe.policy == .dflash && dec_probe.draft_width >= 1
+
+	// 2. LatencyDebtGuard 3-round cooldown parks live recommend() to width 0, then resumes.
+	mut sc_debt := new_spec_controller(8, true, true)
+	for _ in 0 .. 10 {
+		sc_debt.observe(.plain, 0, 0, 10.0)
+	}
+	for _ in 0 .. 3 {
+		sc_debt.observe(.dflash, 4, 0, 15.0)
+	}
+	sc_debt.spec_armed = true
+	sc_debt.adaptive_depth.parked = false
+	assert sc_debt.latency_debt.cooldown_rounds == 3
+	for _ in 0 .. 3 {
+		d_cd := sc_debt.recommend(1, false, 0)
+		assert d_cd.policy == .plain && d_cd.draft_width == 0
+	}
+	// After 3 cooldown rounds expire, live recommend() resumes drafting.
+	d_resume := sc_debt.recommend(1, false, 0)
+	assert d_resume.policy == .dflash && d_resume.draft_width >= 1
+
+	// 3. AdaptiveDepthController parked state in recommend_deterministic:
+	//    probe_round == 0 must park to .plain (width 0); probe_round == 1 must allow probing.
+	sc_debt.adaptive_depth.parked = true
+	sc_debt.adaptive_depth.probe_round = 0
+	d_ad_park := sc_debt.recommend_deterministic(1, false, 0)
+	assert d_ad_park.policy == .plain && d_ad_park.draft_width == 0
+	sc_debt.adaptive_depth.probe_round = 1
+	d_ad_probe := sc_debt.recommend_deterministic(1, false, 0)
+	assert d_ad_probe.policy == .dflash && d_ad_probe.draft_width >= 1
+}
+
+fn test_spec_controller_marginal_ring_staircase_and_decision_metadata() {
+	// 1. Tile-boundary refinement via marginal_ring + staircase_verify_cut.
+	mut sc := new_spec_controller(12, true, true)
+	for _ in 0 .. 8 {
+		sc.observe(.plain, 0, 0, 10.0)
+		sc.observe(.dflash, 4, 4, 14.0) // marginal slope = 1.0 ms/row -> steep tile-16 cost
+	}
+	assert sc.marginal_ring.ema.initialized && sc.marginal_ring.count >= 6
+	// Strong positions 0..6, weak tail 7..11: crossing tile 8 (7 nodes) to tile 16 (15 rows) loses throughput.
+	sc.q = [0.95, 0.92, 0.90, 0.88, 0.85, 0.82, 0.80, 0.05, 0.05, 0.05, 0.05, 0.05]
+	sc.spec_armed = true
+	// After 16 observations, econ_gate is on an anchor calibration round (rounds % 16 == 0):
+	// recommend() must return .plain with draft_width == 0 so calibration probes run.
+	anchor_dec := sc.recommend(1, false, 0)
+	assert anchor_dec.policy == .plain && anchor_dec.draft_width == 0
+	sc.observe(.plain, 0, 0, 10.0)
+	dec := sc.recommend(1, false, 0)
+	assert dec.policy == .dflash
+	assert dec.draft_width <= 7
+
+	// 2. Live SpecDecision exposes verify_mode_chooser and drafter_arb decisions without .meta_plan.
+	v_rows := 1 + dec.draft_width
+	for _ in 0 .. verify_mode_explore {
+		m := sc.verify_mode_chooser.choose(v_rows)
+		tps := if m == .multi_block_hier { 1600.0 } else { 800.0 }
+		sc.verify_mode_chooser.observe(v_rows, m, tps)
+	}
+	for _ in 0 .. 5 {
+		sc.drafter_arb.observe(2200, .cheap, 1.0)
+	}
+	assert sc.drafter_arb.trigger_shadow_probe(2200)
+	for _ in 0 .. arb_shadow_probe_steps {
+		sc.drafter_arb.observe(2200, .mtp, 1.4)
+	}
+	dec_meta := sc.recommend_deterministic(1, false, 0)
+	assert dec_meta.verify_mode == .multi_block_hier
+	assert dec_meta.drafter_kind == .mtp
+}
+
+fn test_spec_controller_nan_inf_guards_and_anchor_round() {
+	mut rcl := RowCostLearner{}
+	assert rcl.observe(0, 10.0)
+	assert !rcl.observe(2, math.nan())
+	assert !rcl.observe(2, math.inf(1))
+	assert !rcl.observe(2, math.inf(-1))
+	assert !math.is_nan(rcl.w_sum) && !math.is_nan(rcl.wy_sum) && !math.is_nan(rcl.plain_ema_ms)
+
+	mut sc := new_spec_controller(8, true, true)
+	sc.spec_armed = true
+	for _ in 0 .. 16 {
+		sc.observe(.dflash, 2, 2, 10.0)
+	}
+	// Round 16 is an econ_gate anchor round: both recommend and recommend_deterministic yield .plain W=0.
+	assert sc.recommend(1, false, 0).policy == .plain
+	assert sc.recommend_deterministic(1, false, 0).policy == .plain
+
+	// NaN and +/-Inf step_ms must not poison base_decode_ms, gamma, or row_cost_learner.
+	sc.observe(.plain, 0, 0, math.nan())
+	sc.observe(.dflash, 2, 1, math.inf(1))
+	sc.observe(.dflash, 2, 1, math.inf(-1))
+	assert !math.is_nan(sc.base_decode_ms) && !math.is_inf(sc.base_decode_ms, 0)
+	assert !math.is_nan(sc.gamma) && !math.is_inf(sc.gamma, 0)
+
+	// NaN and +/-Inf probabilities must be rejected in update_calibration and calibrate_prob.
+	sc.update_calibration([math.nan(), math.inf(1), math.inf(-1), 0.7], 3)
+	assert !math.is_nan(sc.obs_pred_ema) && !math.is_nan(sc.cal_alpha)
+	assert sc.calibrate_prob(math.nan()) == 0.0
+	assert sc.calibrate_prob(math.inf(1)) == 0.0
+	assert sc.calibrate_prob(math.inf(-1)) == 0.0
+
+	// Zero-proposed lookup observation must NOT enter the proposed > 0 branch (0/0 NaN guard).
+	prev_lkp := sc.lookup_accept_ema
+	sc.observe(.lookup, 0, 0, 10.0)
+	assert !math.is_nan(sc.lookup_accept_ema) && sc.lookup_accept_ema == prev_lkp
+
+	// Zero step_ms must be ignored by the latency model (step_ms > 0.0 guard).
+	prev_base := sc.base_decode_ms
+	sc.observe(.plain, 0, 0, 0.0)
+	assert sc.base_decode_ms == prev_base
 }

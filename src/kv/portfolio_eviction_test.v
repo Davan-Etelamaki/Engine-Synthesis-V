@@ -109,6 +109,7 @@ fn test_quadratic_prefill_vs_h2d_cost_model_and_64_req_portfolio_evaluator() {
 
 	// RadixTree production integration: tag shape + match demand + portfolio evict.
 	mut rt := new_radix_tree()
+	assert rt.portfolio_evict_enabled
 	toks_a := []u32{len: 16, init: u32(index + 1)}
 	toks_b := []u32{len: 16, init: u32(index + 100)}
 	rt.insert_prefix(toks_a, [0], 16)
@@ -117,9 +118,19 @@ fn test_quadratic_prefill_vs_h2d_cost_model_and_64_req_portfolio_evaluator() {
 	assert m_a.node_indices.len == 1
 	_ = rt.tag_node_request_shape(m_a.node_indices[0], [u32(1), 2], [u32(3)], 3, [64, 96, 256, 600])
 	assert rt.planned_taps.len > 0
-	ev_pages, _ := rt.evict_portfolio_with_checkpoints(1, 0, 32, u64(262144))
-	// Primary multi-turn node (page 0) is spared; unshaped leaf (page 1) is evicted.
+	assert rt.has_planned_tap_in_range(0, 64)
+	assert !rt.has_planned_tap_in_range(64, 96)
+	ev_pages, _ := rt.evict_lru_with_checkpoints(1)
+	// Primary multi-turn node (page 0) is spared by default-ON portfolio eviction; unshaped leaf (page 1) is evicted.
 	assert ev_pages == [1]
+
+	// Empty demand history falls back safely to standard LRU without regressions.
+	mut rt_lru := new_radix_tree()
+	assert rt_lru.portfolio_evict_enabled
+	rt_lru.insert_prefix(toks_a, [10], 16)
+	rt_lru.insert_prefix(toks_b, [11], 16)
+	lru_ev := rt_lru.evict_lru(1)
+	assert lru_ev == [10]
 }
 
 fn test_exponential_ladder_tap_planner_and_asymmetric_left_coverage() {
@@ -172,12 +183,36 @@ fn test_layerwise_kv_precision_host_spill_threshold_and_hybrid_pool_budget() {
 	assert budget.bytes_per_token == u64(6144)
 	assert budget.max_tokens_in_budget == u64(1000)
 
-	// HostKvStreamPool initializes measured spill_threshold in production constructor.
+	// HostKvStreamPool initializes measured spill_threshold in production constructor
+	// and consumes it in should_spill_to_disk.
 	mut hpool := new_host_kv_stream_pool(4, 16)
 	defer {
 		hpool.free_all()
 	}
 	assert hpool.spill_threshold > 1.0 && hpool.spill_threshold < 1.34
+	// At 80% of 16 MiB: slow SSD (threshold ~1.30) does NOT spill, fast SSD (threshold 1.0) DOES spill.
+	eighty_pct := u64(16 * 1024 * 1024 * 80 / 100)
+	assert !hpool.should_spill_to_disk(eighty_pct)
+	hpool.spill_threshold = host_spill_threshold(64.0, 64.0) // 1.0 -> spills at 75%
+	assert hpool.should_spill_to_disk(eighty_pct)
+
+	// PageTable.layer_kv_precision_for keeps anchor layers FP16/BF16 and steps middle
+	// layers down to k4v4 under high VRAM pressure (>= 85% resident).
+	mut pt := new_page_table(10, 64, false, false)
+	defer {
+		pt.close_pools()
+	}
+	assert pt.layer_kv_precision_for(0) == .full_kv_bf16
+	assert pt.layer_kv_precision_for(47) == .full_kv_bf16
+	assert pt.layer_kv_precision_for(12) == pt.mixed_prec_policy.default_codec
+	normal_bytes := pt.mixed_precision_page_bytes()
+	assert normal_bytes > 0
+	for _ in 0 .. 9 {
+		_ = pt.alloc_page(false) or { panic(err.msg()) }
+	}
+	assert pt.layer_kv_precision_for(0) == .full_kv_bf16
+	assert pt.layer_kv_precision_for(47) == .full_kv_bf16
+	assert pt.layer_kv_precision_for(12) == .k4v4
 }
 
 fn append_u32_le_test(mut out []u8, v u32) {

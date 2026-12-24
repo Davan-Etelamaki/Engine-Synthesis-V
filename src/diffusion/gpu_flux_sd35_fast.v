@@ -766,7 +766,7 @@ fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w GpuModelWeights, cfg &FluxC
 	w_epoch := unet_weights_epoch(&w)
 	nf_ptr := voidptr(d_nonfinite)
 
-	key_match := g.captured && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
+	key_match := g.captured && g.stream == stream && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
 		&& g.arch == cfg.arch && g.hidden_size == cfg.hidden_size && g.num_heads == cfg.num_heads
 		&& g.head_dim == cfg.head_dim && g.num_double_blocks == cfg.num_double_blocks
 		&& g.num_single_blocks == cfg.num_single_blocks && g.in_channels == cfg.in_channels
@@ -1119,7 +1119,7 @@ fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &Sd35Config, mut w GpuModelWe
 	w_epoch := unet_weights_epoch(&w)
 	nf_ptr := voidptr(params_cond.d_nonfinite)
 
-	key_match := g.captured && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
+	key_match := g.captured && g.stream == stream && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
 		&& g.depth == cfg.depth && g.hidden_size == cfg.hidden_size && g.num_heads == cfg.num_heads
 		&& g.head_dim == cfg.head_dim && g.patch_size == cfg.patch_size
 		&& g.in_channels == cfg.in_channels && g.out_channels == cfg.out_channels

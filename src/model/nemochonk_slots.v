@@ -244,6 +244,9 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_dsa_slot_cap(sid int, needed_pos int) 
 			copy_kv_sc_bytes := u64(copy_rows) * kv_scale_row_bytes
 			copy_ik_sc_bytes := u64(copy_rows) * idx_k_scale_row_bytes
 			replace_live := has_all && old_cap > 0
+			if replace_live {
+				m.invalidate_nc_graphs_before_free('ensure_nemochonk_dsa_slot_cap_live')!
+			}
 			for m.nc.dsa_k_cache[sid].len < n_dsa {
 				m.nc.dsa_k_cache[sid] << voidptr(0)
 			}
@@ -344,6 +347,8 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_dsa_slot_cap(sid int, needed_pos int) 
 		}
 		old_mtp_cap := m.nc.mtp_dsa_slot_caps[sid]
 		has_mtp := m.nc.mtp_dsa_k_cache[sid] != unsafe { nil }
+			&& m.nc.mtp_dsa_v_cache[sid] != unsafe { nil }
+			&& m.nc.mtp_dsa_idx_k_cache[sid] != unsafe { nil }
 			&& (!dsa_use_fp8 || (m.nc.mtp_dsa_k_scale[sid] != unsafe { nil }
 				&& m.nc.mtp_dsa_v_scale[sid] != unsafe { nil }
 				&& m.nc.mtp_dsa_idx_k_scale[sid] != unsafe { nil }))
@@ -354,6 +359,9 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_dsa_slot_cap(sid int, needed_pos int) 
 			new_kv_sc_bytes := u64(new_mtp_cap) * kv_scale_row_bytes
 			new_ik_sc_bytes := u64(new_mtp_cap) * idx_k_scale_row_bytes
 			replace_mtp := has_mtp && old_mtp_cap > 0
+			if replace_mtp {
+				m.invalidate_nc_mtp_graph()
+			}
 			mut copy_rows := 0
 			if replace_mtp {
 				copy_rows = if sid < m.nc.mtp_dsa_kv_lens.len && m.nc.mtp_dsa_kv_lens[sid] > 0 {
@@ -453,6 +461,20 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_verify_slot(sid int) ! {
 	conv_v_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dv) * u64(gdp_k) * 2
 	ssm_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_dv) * 4
 	n_gdp := m.nc.gdp_ssm_state[sid].len
+	mut allocs := []voidptr{cap: 8 * n_gdp * 4 + 1}
+	mut committed := false
+	defer {
+		if !committed && allocs.len > 0 {
+			m.invalidate_nc_graphs_before_free('ensure_nemochonk_verify_slot_rollback') or {
+				eprintln('[nemochonk_slots] WARN: invalidate_nc_graphs_before_free(verify_slot_rollback) failed: ${err}')
+			}
+			for p in allocs {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+	}
 	mut vq := [][]voidptr{cap: 8}
 	mut vk := [][]voidptr{cap: 8}
 	mut vv := [][]voidptr{cap: 8}
@@ -463,22 +485,33 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_verify_slot(sid int) ! {
 		mut sv := []voidptr{cap: n_gdp}
 		mut ss := []&f32{cap: n_gdp}
 		for _ in 0 .. n_gdp {
-			sq << cuda.malloc_device(conv_q_bytes)!
-			sk << cuda.malloc_device(conv_k_bytes)!
-			sv << cuda.malloc_device(conv_v_bytes)!
-			ss << unsafe { &f32(cuda.malloc_device(ssm_bytes)!) }
+			pq := cuda.malloc_device(conv_q_bytes)!
+			allocs << pq
+			sq << pq
+			pk := cuda.malloc_device(conv_k_bytes)!
+			allocs << pk
+			sk << pk
+			pv := cuda.malloc_device(conv_v_bytes)!
+			allocs << pv
+			sv << pv
+			ps := cuda.malloc_device(ssm_bytes)!
+			allocs << ps
+			ss << unsafe { &f32(ps) }
 		}
 		vq << sq
 		vk << sk
 		vv << sv
 		vs << ss
 	}
+	v_hid := cuda.malloc_device(u64(8) * u64(h) * 2)!
+	allocs << v_hid
 	m.nc.verify_gdp_conv_q[sid] = vq
 	m.nc.verify_gdp_conv_k[sid] = vk
 	m.nc.verify_gdp_conv_v[sid] = vv
 	m.nc.verify_gdp_ssm_state[sid] = vs
-	m.nc.verify_hidden_f16[sid] = cuda.malloc_device(u64(8) * u64(h) * 2)!
+	m.nc.verify_hidden_f16[sid] = v_hid
 	m.nc.verify_slot_allocated[sid] = true
+	committed = true
 
 	if n_gdp > 0 {
 		total_ptrs := m.nc.max_slots * 8
@@ -555,21 +588,44 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_stage_slot(sid int) ! {
 	conv_v_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dv) * u64(gdp_k) * 2
 	ssm_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_dv) * 4
 	n_gdp := m.nc.gdp_ssm_state[sid].len
+	mut allocs := []voidptr{cap: n_gdp * 4}
+	mut committed := false
+	defer {
+		if !committed && allocs.len > 0 {
+			m.invalidate_nc_graphs_before_free('ensure_nemochonk_stage_slot_rollback') or {
+				eprintln('[nemochonk_slots] WARN: invalidate_nc_graphs_before_free(stage_slot_rollback) failed: ${err}')
+			}
+			for p in allocs {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+	}
 	mut sq := []voidptr{cap: n_gdp}
 	mut sk := []voidptr{cap: n_gdp}
 	mut sv := []voidptr{cap: n_gdp}
 	mut ss := []&f32{cap: n_gdp}
 	for _ in 0 .. n_gdp {
-		sq << cuda.malloc_device(conv_q_bytes)!
-		sk << cuda.malloc_device(conv_k_bytes)!
-		sv << cuda.malloc_device(conv_v_bytes)!
-		ss << unsafe { &f32(cuda.malloc_device(ssm_bytes)!) }
+		pq := cuda.malloc_device(conv_q_bytes)!
+		allocs << pq
+		sq << pq
+		pk := cuda.malloc_device(conv_k_bytes)!
+		allocs << pk
+		sk << pk
+		pv := cuda.malloc_device(conv_v_bytes)!
+		allocs << pv
+		sv << pv
+		ps := cuda.malloc_device(ssm_bytes)!
+		allocs << ps
+		ss << unsafe { &f32(ps) }
 	}
 	m.nc.stage_gdp_conv_q[sid] = sq
 	m.nc.stage_gdp_conv_k[sid] = sk
 	m.nc.stage_gdp_conv_v[sid] = sv
 	m.nc.stage_gdp_ssm_state[sid] = ss
 	m.nc.stage_slot_allocated[sid] = true
+	committed = true
 	m.update_nc_stage_gdp_slot_ptrs(sid)!
 }
 

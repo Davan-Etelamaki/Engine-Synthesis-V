@@ -287,6 +287,7 @@ fn (mut h Handler) maybe_run_responses_server_tools(prep PreparedResponsesReques
 		round_extras := RequestForwardExtras{
 			...prep.fwd_extras
 			override_prompt_ids: []u32{}
+			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
 		}
 		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
 			prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
@@ -638,6 +639,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 		round_extras := RequestForwardExtras{
 			...prep.fwd_extras
 			override_prompt_ids: []u32{}
+			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
 		}
 		pt, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, prep.params,
 			prep.loop_dec, false, prep.tools_json, prep.response_format_json, round_extras,

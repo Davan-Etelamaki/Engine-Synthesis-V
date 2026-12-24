@@ -1,0 +1,846 @@
+module server
+
+import crypto.sha512
+import encoding.base64
+import os
+import strings
+import sync
+import sync.stdatomic
+import time
+
+// ============================================================================
+// 1. O(N) ReDoS-Free RFC 9309 robots.txt Matcher
+// ============================================================================
+
+pub struct RobotsRule {
+pub:
+	allow    bool
+	pattern  string
+	norm_len int
+}
+
+pub struct RobotsPolicy {
+pub:
+	rules        []RobotsRule
+	fetch_status int = 200
+}
+
+fn hex_nibble_val(b u8) int {
+	if b >= `0` && b <= `9` {
+		return int(b - `0`)
+	}
+	if b >= `a` && b <= `f` {
+		return int(b - `a`) + 10
+	}
+	if b >= `A` && b <= `F` {
+		return int(b - `A`) + 10
+	}
+	return -1
+}
+
+const robots_hex_digits = '0123456789ABCDEF'
+
+fn write_pct_hex(mut sb strings.Builder, b u8) {
+	sb.write_u8(`%`)
+	sb.write_u8(robots_hex_digits[b >> 4])
+	sb.write_u8(robots_hex_digits[b & 0x0f])
+}
+
+// normalize_robots_percent canonicalizes percent-encoding to uppercase hex and
+// percent-encodes raw non-ASCII bytes per RFC 9309 §2.2.2.
+fn normalize_robots_percent(s string) string {
+	mut sb := strings.new_builder(s.len + 16)
+	bytes := s.bytes()
+	mut i := 0
+	for i < bytes.len {
+		b := bytes[i]
+		if b == `%` && i + 2 < bytes.len {
+			hi := hex_nibble_val(bytes[i + 1])
+			lo := hex_nibble_val(bytes[i + 2])
+			if hi >= 0 && lo >= 0 {
+				val := u8((hi << 4) | lo)
+				write_pct_hex(mut sb, val)
+				i += 3
+				continue
+			}
+		}
+		if b >= 0x80 || b <= 0x20 {
+			write_pct_hex(mut sb, b)
+		} else {
+			sb.write_u8(b)
+		}
+		i++
+	}
+	return sb.str()
+}
+
+// robots_pattern_match executes linear O(N) non-backtracking wildcard matching
+// per RFC 9309 §2.2.2 (zero ReDoS risk on adversarial `*a*a*...*b` patterns).
+fn robots_pattern_match(pattern string, target string) bool {
+	if pattern.len == 0 {
+		return false
+	}
+	norm_pat := normalize_robots_percent(pattern)
+	norm_tgt := normalize_robots_percent(target)
+	anchored_end := norm_pat.ends_with('$')
+	core := if anchored_end { norm_pat[..norm_pat.len - 1] } else { norm_pat }
+	if !core.contains('*') {
+		return if anchored_end { norm_tgt == core } else { norm_tgt.starts_with(core) }
+	}
+	segs := core.split('*')
+	// Segment 0 must match prefix at index 0.
+	first := segs[0]
+	if first.len > 0 && !norm_tgt.starts_with(first) {
+		return false
+	}
+	mut pos := first.len
+	last_idx := segs.len - 1
+	// Interior segments matched greedily left-to-right.
+	for i in 1 .. last_idx {
+		seg := segs[i]
+		if seg.len == 0 {
+			continue
+		}
+		found := norm_tgt.index_after(seg, pos) or { return false }
+		pos = found + seg.len
+	}
+	last_seg := segs[last_idx]
+	if anchored_end {
+		if last_seg.len == 0 {
+			return true
+		}
+		if norm_tgt.len - pos < last_seg.len {
+			return false
+		}
+		return norm_tgt[norm_tgt.len - last_seg.len..] == last_seg
+	}
+	if last_seg.len == 0 {
+		return true
+	}
+	_ = norm_tgt.index_after(last_seg, pos) or { return false }
+	return true
+}
+
+fn robots_ua_matches(group_ua string, req_ua string) int {
+	g := group_ua.trim_space().to_lower()
+	if g.len == 0 {
+		return 0
+	}
+	if g == '*' {
+		return 1
+	}
+	r := req_ua.trim_space().to_lower()
+	if r.contains(g) {
+		return 100 + g.len
+	}
+	return 0
+}
+
+// parse_robots_txt parses a robots.txt body per RFC 9309, selecting the most
+// specific matching User-agent group (falling back to `*`).
+pub fn parse_robots_txt(body string, user_agent string, fetch_status int) RobotsPolicy {
+	if fetch_status >= 500 || fetch_status == 0 {
+		return RobotsPolicy{
+			rules:        []RobotsRule{}
+			fetch_status: fetch_status
+		}
+	}
+	if fetch_status >= 400 && fetch_status < 500 {
+		return RobotsPolicy{
+			rules:        []RobotsRule{}
+			fetch_status: fetch_status
+		}
+	}
+	mut best_score := 0
+	mut best_rules := []RobotsRule{}
+	mut cur_score := 0
+	mut cur_rules := []RobotsRule{}
+	mut saw_rule := false
+
+	for raw_line in body.split('\n') {
+		mut line := raw_line.trim_right('\r')
+		if hash := line.index('#') {
+			line = line[..hash]
+		}
+		line = line.trim_space()
+		if line.len == 0 {
+			continue
+		}
+		colon := line.index(':') or { continue }
+		field := line[..colon].trim_space().to_lower()
+		val := line[colon + 1..].trim_space()
+		if field == 'user-agent' {
+			if saw_rule {
+				if cur_score > best_score {
+					best_score = cur_score
+					best_rules = cur_rules.clone()
+				}
+				cur_score = 0
+				cur_rules = []RobotsRule{}
+				saw_rule = false
+			}
+			sc := robots_ua_matches(val, user_agent)
+			if sc > cur_score {
+				cur_score = sc
+			}
+		} else if field == 'allow' || field == 'disallow' {
+			saw_rule = true
+			if cur_score == 0 {
+				continue
+			}
+			if val.len == 0 {
+				// Empty Disallow means allow all; ignore empty Allow.
+				continue
+			}
+			norm := normalize_robots_percent(val)
+			cur_rules << RobotsRule{
+				allow:    field == 'allow'
+				pattern:  val
+				norm_len: norm.len
+			}
+		}
+	}
+	if cur_score > best_score {
+		best_score = cur_score
+		best_rules = cur_rules.clone()
+	}
+	return RobotsPolicy{
+		rules:        best_rules
+		fetch_status: fetch_status
+	}
+}
+
+// robots_is_allowed evaluates path_and_query against a parsed RFC 9309 policy:
+//   - 5xx/0 fetch_status fails closed (false)
+//   - 4xx fetch_status allows (true)
+//   - Longest matching normalized pattern wins; Allow beats Disallow on ties.
+pub fn robots_is_allowed(policy RobotsPolicy, path_and_query string) bool {
+	if policy.fetch_status >= 500 || policy.fetch_status == 0 {
+		return false
+	}
+	if policy.fetch_status >= 400 && policy.fetch_status < 500 {
+		return true
+	}
+	target := if path_and_query.starts_with('/') { path_and_query } else { '/' + path_and_query }
+	mut best_len := -1
+	mut best_allow := true
+	for rule in policy.rules {
+		if robots_pattern_match(rule.pattern, target) {
+			if rule.norm_len > best_len || (rule.norm_len == best_len && rule.allow) {
+				best_len = rule.norm_len
+				best_allow = rule.allow
+			}
+		}
+	}
+	return best_allow
+}
+
+// ============================================================================
+// 2. All-Address SSRF & URL Hardening Helpers
+// ============================================================================
+
+// unwrap_and_normalize_fetch_url blocks data:/blob: URLs (unwrapping blob inner
+// origin for diagnostics) and strips trailing FQDN dots from hostnames.
+pub fn unwrap_and_normalize_fetch_url(raw_url string) !string {
+	u := raw_url.trim_space()
+	lower := u.to_lower()
+	if lower.starts_with('data:') {
+		return error('ssrf_refused: data: URL scheme blocked')
+	}
+	if lower.starts_with('blob:') {
+		inner := u[5..].trim_space()
+		inner_redacted := redact_url_for_log(inner)
+		return error('ssrf_refused: blob: URL scheme blocked (inner: ${inner_redacted})')
+	}
+	scheme_end := u.index('://') or {
+		return error('unsupported URL scheme (only http/https allowed)')
+	}
+	scheme := u[..scheme_end].to_lower()
+	if scheme != 'http' && scheme != 'https' {
+		return error('unsupported URL scheme: ${scheme} (only http/https allowed)')
+	}
+	rest := u[scheme_end + 3..]
+	mut auth_end := rest.len
+	for i, ch in rest.bytes() {
+		if ch == `/` || ch == `?` || ch == `#` {
+			auth_end = i
+			break
+		}
+	}
+	mut authority := rest[..auth_end]
+	tail := rest[auth_end..]
+	mut userinfo := ''
+	if at_idx := authority.last_index('@') {
+		userinfo = authority[..at_idx + 1]
+		authority = authority[at_idx + 1..]
+	}
+	mut host := ''
+	mut port_part := ''
+	if authority.starts_with('[') {
+		close_idx := authority.index(']') or { return error('invalid IPv6 host in URL') }
+		host = authority[..close_idx + 1]
+		port_part = authority[close_idx + 1..]
+	} else if colon_idx := authority.last_index(':') {
+		host = authority[..colon_idx].trim_right('.')
+		port_part = authority[colon_idx..]
+	} else {
+		host = authority.trim_right('.')
+	}
+	if host.len == 0 {
+		return error('URL has no host')
+	}
+	return '${scheme}://${userinfo}${host}${port_part}${tail}'
+}
+
+// redact_url_for_log strips userinfo, query string, and fragment so tokens or
+// credentials in URLs never leak into logs or error diagnostics.
+pub fn redact_url_for_log(raw_url string) string {
+	mut u := raw_url.trim_space()
+	if hash := u.index('#') {
+		u = u[..hash]
+	}
+	if q := u.index('?') {
+		u = u[..q]
+	}
+	scheme_end := u.index('://') or { return u }
+	rest := u[scheme_end + 3..]
+	mut auth_end := rest.len
+	for i, ch in rest.bytes() {
+		if ch == `/` {
+			auth_end = i
+			break
+		}
+	}
+	authority := rest[..auth_end]
+	if at_idx := authority.last_index('@') {
+		return u[..scheme_end + 3] + authority[at_idx + 1..] + rest[auth_end..]
+	}
+	return u
+}
+
+// ============================================================================
+// 3. Partitioned O(expired) Lazy-Expiry DNS Cache + Singleflight Coalescing
+// ============================================================================
+
+const dns_cache_shards = 16
+const dns_cache_default_ttl_ms = i64(30_000)
+
+struct DnsCacheEntry {
+	ips           []string
+	expires_at_ms i64
+}
+
+struct DnsInflightCall {
+mut:
+	done    chan bool
+	ips     []string
+	err_msg string
+}
+
+struct DnsCacheShard {
+mut:
+	mu           sync.Mutex
+	entries      map[string]DnsCacheEntry
+	expiry_order []i64
+	buckets      map[i64][]string
+	inflight     map[string]&DnsInflightCall
+}
+
+@[heap]
+pub struct PartitionedDnsCache {
+mut:
+	shards [16]DnsCacheShard
+	ttl_ms i64 = dns_cache_default_ttl_ms
+}
+
+fn fnv1a_u64(s string) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	for b in s.bytes() {
+		h ^= u64(b)
+		h *= u64(0x100000001b3)
+	}
+	return h
+}
+
+fn (mut s DnsCacheShard) evict_expired_unlocked(now_ms i64) int {
+	now_sec := now_ms / 1000
+	mut evicted := 0
+	mut keep_from := 0
+	for keep_from < s.expiry_order.len && s.expiry_order[keep_from] <= now_sec {
+		sec := s.expiry_order[keep_from]
+		if keys := s.buckets[sec] {
+			for k in keys {
+				if entry := s.entries[k] {
+					if entry.expires_at_ms <= now_ms {
+						s.entries.delete(k)
+						evicted++
+					}
+				}
+			}
+			s.buckets.delete(sec)
+		}
+		keep_from++
+	}
+	if keep_from > 0 {
+		s.expiry_order = s.expiry_order[keep_from..].clone()
+	}
+	return evicted
+}
+
+fn (mut s DnsCacheShard) insert_unlocked(key string, ips []string, expires_at_ms i64) {
+	s.entries[key] = DnsCacheEntry{
+		ips:           ips.clone()
+		expires_at_ms: expires_at_ms
+	}
+	sec := expires_at_ms / 1000
+	if sec !in s.buckets {
+		s.buckets[sec] = [key]
+		// Insert sec in ascending order (usually appends at tail).
+		mut pos := s.expiry_order.len
+		for pos > 0 && s.expiry_order[pos - 1] > sec {
+			pos--
+		}
+		s.expiry_order.insert(pos, sec)
+	} else {
+		s.buckets[sec] << key
+	}
+}
+
+pub fn (mut c PartitionedDnsCache) resolve(hostname string, resolver fn (string) ![]string) ![]string {
+	norm := hostname.trim_space().trim_right('.').to_lower()
+	if norm.len == 0 {
+		return error('ssrf_refused: empty hostname')
+	}
+	// RFC 6761 §6.4: short-circuit .invalid locally without touching OS DNS.
+	if norm == 'invalid' || norm.ends_with('.invalid') {
+		return error('ssrf_refused: RFC 6761 .invalid domain blocked (${norm})')
+	}
+	shard_idx := int(fnv1a_u64(norm) % u64(dns_cache_shards))
+	now_ms := time.sys_mono_now() / 1_000_000
+
+	c.shards[shard_idx].mu.@lock()
+	_ = c.shards[shard_idx].evict_expired_unlocked(now_ms)
+	if entry := c.shards[shard_idx].entries[norm] {
+		if entry.expires_at_ms > now_ms {
+			ips := entry.ips.clone()
+			c.shards[shard_idx].mu.unlock()
+			return ips
+		}
+	}
+	if existing := c.shards[shard_idx].inflight[norm] {
+		c.shards[shard_idx].mu.unlock()
+		_ = <-existing.done
+		if existing.err_msg.len > 0 {
+			return error(existing.err_msg)
+		}
+		return existing.ips.clone()
+	}
+	mut call := &DnsInflightCall{
+		done: chan bool{cap: 1}
+	}
+	c.shards[shard_idx].inflight[norm] = call
+	c.shards[shard_idx].mu.unlock()
+
+	// Resolve outside shard mutex so concurrent lookups on other hosts proceed.
+	res := resolver(norm) or {
+		call.err_msg = err.msg()
+		c.shards[shard_idx].mu.@lock()
+		c.shards[shard_idx].inflight.delete(norm)
+		c.shards[shard_idx].mu.unlock()
+		call.done.close()
+		return error(call.err_msg)
+	}
+	call.ips = res.clone()
+	done_now := time.sys_mono_now() / 1_000_000
+	ttl := if c.ttl_ms > 0 { c.ttl_ms } else { dns_cache_default_ttl_ms }
+	c.shards[shard_idx].mu.@lock()
+	c.shards[shard_idx].insert_unlocked(norm, res, done_now + ttl)
+	c.shards[shard_idx].inflight.delete(norm)
+	c.shards[shard_idx].mu.unlock()
+	call.done.close()
+	return res
+}
+
+const global_dns_cache = &PartitionedDnsCache{}
+
+pub fn resolve_host_ips_cached(hostname string) ![]string {
+	mut cache := unsafe { global_dns_cache }
+	return cache.resolve(hostname, resolve_host_ips)
+}
+
+// ============================================================================
+// 4. RFC 9111 304 Not Modified Header Merge + Hysteresis Eviction HTTP Cache
+// ============================================================================
+
+const static_hop_by_hop_headers = [
+	'connection',
+	'keep-alive',
+	'proxy-authenticate',
+	'proxy-authorization',
+	'te',
+	'trailer',
+	'transfer-encoding',
+	'upgrade',
+	'content-length',
+]
+
+// merge_not_modified_headers implements RFC 9111 §3.2 / §4.3.4 header merging:
+// strips static hop-by-hop headers, Content-Length, and any headers dynamically
+// nominated by the 304 response's Connection header.
+pub fn merge_not_modified_headers(cached map[string]string, resp_304 map[string]string) map[string]string {
+	mut excluded := map[string]bool{}
+	for h in static_hop_by_hop_headers {
+		excluded[h] = true
+	}
+	for k, v in resp_304 {
+		if k.to_lower() == 'connection' {
+			for tok in v.split(',') {
+				t := tok.trim_space().to_lower()
+				if t.len > 0 {
+					excluded[t] = true
+				}
+			}
+		}
+	}
+	mut merged := map[string]string{}
+	for k, v in cached {
+		merged[k.to_lower()] = v
+	}
+	for k, v in resp_304 {
+		lk := k.to_lower()
+		if lk in excluded {
+			continue
+		}
+		merged[lk] = v
+	}
+	return merged
+}
+
+pub struct HttpCacheEntry {
+pub mut:
+	url           string
+	status_code   int
+	headers       map[string]string
+	body          string
+	etag          string
+	last_modified string
+	byte_size     int
+	used_at_ms    i64
+	protected     bool
+}
+
+@[heap]
+pub struct HysteresisHttpCache {
+mut:
+	mu                sync.Mutex
+	entries           map[string]HttpCacheEntry
+	used_bytes        int
+	max_bytes         int = 16 * 1024 * 1024
+	trim_target_bytes int = 12 * 1024 * 1024
+}
+
+pub fn (mut c HysteresisHttpCache) get(url string) ?HttpCacheEntry {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut e := c.entries[url] or { return none }
+	e.used_at_ms = time.sys_mono_now() / 1_000_000
+	c.entries[url] = e
+	return e
+}
+
+pub fn (mut c HysteresisHttpCache) put(entry HttpCacheEntry) {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut e := entry
+	if e.byte_size <= 0 {
+		e.byte_size = e.body.len + e.url.len
+	}
+	if e.used_at_ms == 0 {
+		e.used_at_ms = time.sys_mono_now() / 1_000_000
+	}
+	if old := c.entries[e.url] {
+		c.used_bytes -= old.byte_size
+	}
+	c.entries[e.url] = e
+	c.used_bytes += e.byte_size
+	if c.used_bytes > c.max_bytes {
+		c.prune_hysteresis_unlocked()
+	}
+}
+
+pub fn (mut c HysteresisHttpCache) revalidate_304(url string, resp_304_headers map[string]string) ?HttpCacheEntry {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut e := c.entries[url] or { return none }
+	e.headers = merge_not_modified_headers(e.headers, resp_304_headers)
+	if et := e.headers['etag'] {
+		if et.len > 0 {
+			e.etag = et
+		}
+	}
+	if lm := e.headers['last-modified'] {
+		if lm.len > 0 {
+			e.last_modified = lm
+		}
+	}
+	e.used_at_ms = time.sys_mono_now() / 1_000_000
+	c.entries[url] = e
+	return e
+}
+
+fn (mut c HysteresisHttpCache) prune_hysteresis_unlocked() {
+	target := if c.trim_target_bytes > 0 && c.trim_target_bytes <= c.max_bytes {
+		c.trim_target_bytes
+	} else {
+		c.max_bytes * 3 / 4
+	}
+	if c.used_bytes <= target {
+		return
+	}
+	mut keys := []string{cap: c.entries.len}
+	for k, e in c.entries {
+		if !e.protected {
+			keys << k
+		}
+	}
+	// Sort unprotected candidates by oldest used_at_ms first.
+	keys.sort_with_compare(fn [c] (a &string, b &string) int {
+		ea := c.entries[*a] or { HttpCacheEntry{} }
+		eb := c.entries[*b] or { HttpCacheEntry{} }
+		if ea.used_at_ms < eb.used_at_ms {
+			return -1
+		}
+		if ea.used_at_ms > eb.used_at_ms {
+			return 1
+		}
+		return 0
+	})
+	for k in keys {
+		if c.used_bytes <= target {
+			break
+		}
+		if e := c.entries[k] {
+			c.used_bytes -= e.byte_size
+			c.entries.delete(k)
+		}
+	}
+}
+
+const global_http_fetch_cache = &HysteresisHttpCache{}
+
+// ============================================================================
+// 5. RFC 9421 Lock-Free Domain-Separated Counter Nonces
+// ============================================================================
+
+@[heap]
+struct Rfc9421NonceGen {
+mut:
+	seed_ready i64
+	seed_mu    sync.Mutex
+	seed       [32]u8
+	counter    i64
+}
+
+fn init_nonce_seed(mut g Rfc9421NonceGen) {
+	if stdatomic.load_i64(&g.seed_ready) == 1 {
+		return
+	}
+	g.seed_mu.@lock()
+	defer {
+		g.seed_mu.unlock()
+	}
+	if stdatomic.load_i64(&g.seed_ready) == 1 {
+		return
+	}
+	mut filled := false
+	if mut f := os.open('/dev/urandom') {
+		mut buf := []u8{len: 32}
+		n := f.read(mut buf) or { 0 }
+		f.close()
+		if n == 32 {
+			for i in 0 .. 32 {
+				g.seed[i] = buf[i]
+			}
+			filled = true
+		}
+	}
+	if !filled {
+		t := u64(time.now().unix_nano()) ^ (u64(os.getpid()) << 32)
+		digest := sha512.sum512('esv-fallback-seed:${t}'.bytes())
+		for i in 0 .. 32 {
+			g.seed[i] = digest[i]
+		}
+	}
+	stdatomic.store_i64(&g.seed_ready, 1)
+}
+
+const global_rfc9421_nonce_gen = &Rfc9421NonceGen{}
+
+// next_rfc9421_nonce generates a lock-free 64-byte cryptographic nonce using
+// SHA-512("esv-rfc9421-nonce\0" || 32B_seed || be64(atomic_counter)).
+pub fn next_rfc9421_nonce() string {
+	mut gen := unsafe { global_rfc9421_nonce_gen }
+	init_nonce_seed(mut gen)
+	seq := u64(stdatomic.add_i64(&gen.counter, 1))
+	mut preimage := []u8{cap: 18 + 32 + 8}
+	preimage << 'esv-rfc9421-nonce'.bytes()
+	preimage << u8(0)
+	for i in 0 .. 32 {
+		preimage << gen.seed[i]
+	}
+	for shift in [56, 48, 40, 32, 24, 16, 8, 0] {
+		preimage << u8((seq >> u64(shift)) & 0xff)
+	}
+	digest := sha512.sum512(preimage)
+	return base64.url_encode(digest[..])
+}
+
+// ============================================================================
+// 6. Atomic PENDING -> COMMITTED / CANCELLED CAS Cancellation State Machine
+//    + Generational Writer Tokens
+// ============================================================================
+
+pub const fetch_cancel_pending = u64(0)
+pub const fetch_cancel_committed = u64(1)
+pub const fetch_cancel_cancelled = u64(2)
+
+@[heap]
+pub struct FetchCancelState {
+mut:
+	state      u64
+	generation i64
+	parent     &FetchCancelState = unsafe { nil }
+}
+
+pub struct FetchWriterToken {
+pub:
+	state      &FetchCancelState = unsafe { nil }
+	generation i64
+}
+
+pub fn new_fetch_cancel_state() &FetchCancelState {
+	return &FetchCancelState{
+		state:      fetch_cancel_pending
+		generation: 0
+		parent:     unsafe { nil }
+	}
+}
+
+pub fn (s &FetchCancelState) child_for_subrequest() &FetchCancelState {
+	return &FetchCancelState{
+		state:      fetch_cancel_pending
+		generation: 0
+		parent:     unsafe { s }
+	}
+}
+
+pub fn (s &FetchCancelState) is_cancelled() bool {
+	if stdatomic.load_u64(&s.state) == fetch_cancel_cancelled {
+		return true
+	}
+	if s.parent != unsafe { nil } {
+		return s.parent.is_cancelled()
+	}
+	return false
+}
+
+fn (s &FetchCancelState) current_state() u64 {
+	return stdatomic.load_u64(&s.state)
+}
+
+// cancel_if_pending atomically arbitrates PENDING -> CANCELLED via CAS.
+// Returns true iff this call transitioned PENDING -> CANCELLED.
+pub fn (mut s FetchCancelState) cancel_if_pending() bool {
+	return stdatomic.compare_and_swap_u64(&s.state, fetch_cancel_pending, fetch_cancel_cancelled)
+}
+
+// begin_attempt mints an owned generational writer token; any prior attempt's
+// token immediately becomes stale and can never commit.
+pub fn (mut s FetchCancelState) begin_attempt() FetchWriterToken {
+	gen := stdatomic.add_i64(&s.generation, 1)
+	return FetchWriterToken{
+		state:      s
+		generation: gen
+	}
+}
+
+pub fn (t FetchWriterToken) is_stale() bool {
+	if t.state == unsafe { nil } {
+		return true
+	}
+	if stdatomic.load_i64(&t.state.generation) != t.generation {
+		return true
+	}
+	return t.state.is_cancelled()
+}
+
+// try_commit atomically transitions PENDING -> COMMITTED iff this token is
+// still the active generation and neither this state nor any parent is cancelled.
+pub fn (t FetchWriterToken) try_commit() bool {
+	if t.is_stale() {
+		return false
+	}
+	return stdatomic.compare_and_swap_u64(&t.state.state, fetch_cancel_pending, fetch_cancel_committed)
+}
+
+fn resolve_redirect_url(base_url string, location string) string {
+	loc := location.trim_space()
+	loc_lower := loc.to_lower()
+	if loc_lower.starts_with('http://') || loc_lower.starts_with('https://') {
+		return loc
+	}
+	mut clean_base := base_url
+	if h := clean_base.index('#') {
+		clean_base = clean_base[..h]
+	}
+	if q := clean_base.index('?') {
+		clean_base = clean_base[..q]
+	}
+	scheme_end := clean_base.index('://') or { return loc }
+	scheme := clean_base[..scheme_end]
+	if loc.starts_with('//') {
+		return '${scheme}:${loc}'
+	}
+	rest := clean_base[scheme_end + 3..]
+	slash_idx := rest.index('/') or { rest.len }
+	origin := clean_base[..scheme_end + 3 + slash_idx]
+	if loc.starts_with('/') {
+		return '${origin}${loc}'
+	}
+	last_slash := clean_base.last_index('/') or { return '${origin}/${loc}' }
+	if last_slash < scheme_end + 3 {
+		return '${origin}/${loc}'
+	}
+	return clean_base[..last_slash + 1] + loc
+}
+
+fn check_robots_for_fetch(target_url string, cfg WebToolsConfig, parent_cancel &FetchCancelState) ! {
+	child_cancel := parent_cancel.child_for_subrequest()
+	tok := child_cancel.begin_attempt()
+	scheme_end := target_url.index('://') or { return }
+	rest := target_url[scheme_end + 3..]
+	slash_idx := rest.index('/') or { rest.len }
+	origin := target_url[..scheme_end + 3 + slash_idx]
+	path_and_query := if slash_idx < rest.len { rest[slash_idx..] } else { '/' }
+	robots_url := '${origin}/robots.txt'
+	fetched := fetch_url_pinned_ex(robots_url, cfg.allowed_nets, web_fetch_ua, 65536) or {
+		_ = child_cancel.cancel_if_pending()
+		if err.msg().starts_with('ssrf_refused:') {
+			return err
+		}
+		return
+	}
+	if tok.is_stale() || !tok.try_commit() {
+		return error('fetch cancelled during robots.txt check')
+	}
+	policy := parse_robots_txt(fetched.resp.body, web_fetch_ua, fetched.resp.status_code)
+	if !robots_is_allowed(policy, path_and_query) {
+		return error('robots_disallowed: origin robots.txt disallows ${redact_url_for_log(target_url)}')
+	}
+}

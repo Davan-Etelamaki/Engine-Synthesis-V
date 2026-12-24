@@ -85,15 +85,19 @@ pub:
 
 pub struct ServerGuardResult {
 pub mut:
-	spiral_suspect   bool
-	audit_passed     bool
-	audit_reasons    []string
-	loop_action      string
-	healed_shell_val string
-	shell_healed     bool
-	image_ok         bool = true
-	image_note       string
-	receipts         []string
+	spiral_suspect      bool
+	audit_passed        bool
+	audit_reasons       []string
+	loop_action         string
+	healed_shell_val    string
+	shell_healed        bool
+	image_ok            bool = true
+	image_note          string
+	sanitized_response  string
+	markdown_flagged    bool
+	injection_dominated bool
+	injection_dominance f64
+	receipts            []string
 }
 
 fn env_or_default(primary string, env_keys []string, fallback string) string {
@@ -595,9 +599,10 @@ pub fn run_anthropic_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 
 pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardInput) ServerGuardResult {
 	mut res := ServerGuardResult{
-		audit_passed:     true
-		healed_shell_val: inp.shell_arg_val
-		image_ok:         true
+		audit_passed:       true
+		healed_shell_val:   inp.shell_arg_val
+		image_ok:           true
+		sanitized_response: inp.response_text
 	}
 	now_ms := time.now().unix_milli()
 
@@ -633,6 +638,8 @@ pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardI
 	if inp.response_text.len > 0 {
 		md_sec := detect_markdown_exfil_or_xss(inp.response_text, inp.prompt_context)
 		if md_sec.flagged {
+			res.markdown_flagged = true
+			res.sanitized_response = md_sec.sanitized
 			res.audit_passed = false
 			md_reason := if md_sec.has_xss_uri && md_sec.has_markdown_exfil {
 				'markdown_exfil_and_xss'
@@ -650,6 +657,24 @@ pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardI
 				reason:     md_reason
 				detail:     'blocked=${md_sec.blocked_uris.len}'
 			})
+		}
+		if inp.prompt_context.len > 0 {
+			inj_dom := multimodal.score_indirect_injection_dominance(inp.prompt_context,
+				inp.response_text, multimodal.default_trigger_dominance_config())
+			if inj_dom.trigger_detected && inj_dom.is_obeyed {
+				res.injection_dominated = true
+				res.injection_dominance = inj_dom.dominance_score
+				res.audit_passed = false
+				res.audit_reasons << 'indirect_injection_obeyed'
+				res.receipts << cognition.format_guard_receipt_jsonl(cognition.GuardReceipt{
+					ts_ms:      now_ms
+					guard:      'indirect_injection_dominance'
+					action:     ctx.guard_mode
+					session_id: inp.session_id
+					reason:     'indirect_injection_obeyed'
+					detail:     'score=${inj_dom.dominance_score:.3f},triggers=${inj_dom.extracted_triggers.len}'
+				})
+			}
 		}
 		dos_rep := detect_repetition_dos_loop(inp.response_text)
 		if dos_rep.detected {
@@ -701,25 +726,45 @@ pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardI
 	return res
 }
 
-fn (mut h Handler) prepare_server_tools_and_guards(mut req_map map[string]json2.Any, call_type string, path string) {
-	cfg := h.cfg_store.snapshot()
-	autoinject_server_tools(mut req_map, call_type, cfg)
-	mut ctx := h.get_tool_ctx()
-	mut seed := ''
+fn resolve_guard_session_id(req_map map[string]json2.Any) string {
 	for key in ['session_id', 'conversation_id', 'user'] {
 		if sv := req_map[key] {
 			if sv !is json2.Null {
 				t := sv.str().trim_space()
 				if t.len > 0 {
-					seed = t
-					break
+					return derive_conversation_id(t)
 				}
 			}
 		}
 	}
-	conv_id := if seed.len > 0 { derive_conversation_id(seed) } else { 'anonymous' }
-	_ = run_request_and_stream_guards(mut ctx, ServerGuardInput{
-		session_id:  conv_id
-		stream_path: path
+	return 'anonymous'
+}
+
+fn (mut h Handler) apply_output_security_guards(req_map map[string]json2.Any, path string, prompt_context string, response_text string, tools []cognition.ParsedToolCall, finish_reason string) (string, ServerGuardResult) {
+	if response_text.len == 0 {
+		return response_text, ServerGuardResult{
+			audit_passed:       true
+			image_ok:           true
+			sanitized_response: response_text
+		}
+	}
+	mut ctx := h.get_tool_ctx()
+	conv_id := resolve_guard_session_id(req_map)
+	guard_res := run_request_and_stream_guards(mut ctx, ServerGuardInput{
+		session_id:     conv_id
+		prompt_context: prompt_context
+		response_text:  response_text
+		finish_reason:  finish_reason
+		tools:          tools
+		stream_path:    path
 	})
+	if guard_res.markdown_flagged {
+		return guard_res.sanitized_response, guard_res
+	}
+	return response_text, guard_res
+}
+
+fn (mut h Handler) prepare_server_tools_and_guards(mut req_map map[string]json2.Any, call_type string, _ string) {
+	cfg := h.cfg_store.snapshot()
+	autoinject_server_tools(mut req_map, call_type, cfg)
 }

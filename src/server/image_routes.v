@@ -1399,6 +1399,9 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 		'/v1/image/agent/commit' {
 			return h.handle_image_agent_commit(req)
 		}
+		'/v1/image/agent/steer' {
+			return h.handle_image_agent_steer(req)
+		}
 		'/v1/image/agent/skills' {
 			return if req.method == .post {
 				handle_image_agent_skills_save(req)

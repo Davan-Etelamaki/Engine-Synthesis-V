@@ -80,10 +80,12 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 }
 
 pub fn (mut p PleTable) close() {
+	p.fp32_hot_mu.lock()
 	if p.fp32_hot_cache != unsafe { nil } {
 		p.fp32_hot_cache.free()
 		p.fp32_hot_cache = unsafe { nil }
 	}
+	p.fp32_hot_mu.unlock()
 	p.vram_hot_mu.lock()
 	p.vram_hot_ptrs.clear()
 	p.vram_hot_order.clear()
@@ -725,6 +727,7 @@ pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size in
 		init_raw_len := if p.row_bytes > 0 { p.row_bytes } else { copy_bytes }
 		p.bf16_raw_scratch = []u8{len: init_raw_len}
 	}
+	p.init_fp32_hot_cache()
 	p.metadata_loaded = true
 }
 
@@ -1000,6 +1003,12 @@ pub fn (p &PleTable) dequant_shard_row_into(global_row i64, head_idx int, dst_f1
 	if dim <= 0 {
 		return
 	}
+	use_fp32_cache := p.fp32_hot_cache != unsafe { nil } && (!p.raw_f16 || dst_f16 == unsafe { nil })
+	mut cached_f32 := if use_fp32_cache { []f32{len: dim} } else { []f32{} }
+	if use_fp32_cache && p.fp32_hot_cache_try_hit(global_row, head_idx, dst_f16, dst_f32, mut cached_f32) {
+		return
+	}
+	eff_f32 := if dst_f32 != unsafe { nil } { dst_f32 } else if use_fp32_cache { unsafe { &f32(cached_f32.data) } } else { unsafe { &f32(nil) } }
 	row_ptr := p.shard_row_ptr(global_row, raw_buf.data, raw_buf.len) or {
 		unsafe {
 			if dst_f16 != nil {
@@ -1040,10 +1049,13 @@ pub fn (p &PleTable) dequant_shard_row_into(global_row i64, head_idx int, dst_f1
 				if dst_f16 != nil {
 					dst_f16[i] = ple_f32_to_f16_u16(v)
 				}
-				if dst_f32 != nil {
-					dst_f32[i] = v
+				if eff_f32 != nil {
+					eff_f32[i] = v
 				}
 			}
+		}
+		if use_fp32_cache {
+			p.fp32_hot_cache_store(global_row, head_idx, dst_f32, mut cached_f32)
 		}
 		return
 	}
@@ -1071,10 +1083,13 @@ pub fn (p &PleTable) dequant_shard_row_into(global_row i64, head_idx int, dst_f1
 				if dst_f16 != nil {
 					dst_f16[i] = h
 				}
-				if dst_f32 != nil {
-					dst_f32[i] = ple_f16_to_f32(h)
+				if eff_f32 != nil {
+					eff_f32[i] = ple_f16_to_f32(h)
 				}
 			}
+		}
+		if use_fp32_cache {
+			p.fp32_hot_cache_store(global_row, head_idx, dst_f32, mut cached_f32)
 		}
 		return
 	}
@@ -1133,10 +1148,13 @@ pub fn (p &PleTable) dequant_shard_row_into(global_row i64, head_idx int, dst_f1
 			if dst_f16 != nil {
 				dst_f16[i] = ple_f32_to_f16_u16(v)
 			}
-			if dst_f32 != nil {
-				dst_f32[i] = v
+			if eff_f32 != nil {
+				eff_f32[i] = v
 			}
 		}
+	}
+	if use_fp32_cache {
+		p.fp32_hot_cache_store(global_row, head_idx, dst_f32, mut cached_f32)
 	}
 }
 

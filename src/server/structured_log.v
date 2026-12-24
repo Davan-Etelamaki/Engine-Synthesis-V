@@ -198,11 +198,10 @@ fn get_conn_sse_outcome(fd int) (int, string) {
 
 fn sse_headers_string_for_req_with_id(req http.Request, req_id string) string {
 	orig := (req.header.get(.origin) or { '' }).trim_space()
-	base := if req.url.len == 0 && orig.len == 0 {
-		sse_headers_string()
-	} else {
-		sse_headers_string_for_req(req)
+	if req.url.len == 0 && orig.len == 0 {
+		return sse_headers_string_with_req_id(req_id)
 	}
+	base := sse_headers_string_for_req(req)
 	if req_id.len == 0 {
 		return base
 	}
@@ -217,7 +216,18 @@ fn sse_headers_string_for_req_with_id(req http.Request, req_id string) string {
 }
 
 pub fn sse_headers_string_with_req_id(req_id string) string {
-	return sse_headers_string_for_req_with_id(http.Request{}, req_id)
+	base := sse_headers_string()
+	if req_id.len == 0 {
+		return base
+	}
+	clean := sanitize_request_id(req_id)
+	if clean.len == 0 {
+		return base
+	}
+	if base.ends_with('\r\n\r\n') {
+		return base[..base.len - 2] + 'X-Request-Id: ${clean}\r\n\r\n'
+	}
+	return base
 }
 
 fn parse_log_level(raw string) int {

@@ -76,7 +76,9 @@ pub fn handle_ws_prefill_message(mut h Handler, payload string) string {
 			passes:          1
 		}
 		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(stable, params, loop_dec, false, '', '',
-			RequestForwardExtras{})
+			RequestForwardExtras{
+				request_id: h.next_req_id('prefill')
+			})
 		if fin != 'overloaded' {
 			prefilled = true
 		}
@@ -222,7 +224,9 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 					passes:          1
 				}
 				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prefill_target, params, loop_dec,
-					false, '', '', RequestForwardExtras{})
+					false, '', '', RequestForwardExtras{
+						request_id: h.next_req_id('wsprefill')
+					})
 				if fin == 'overloaded' {
 					sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
 					continue
@@ -268,14 +272,16 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 			loop_dec := router.resolve(enable_think, 0, ?bool(none))
 			tools_json, response_format_json := extract_template_json(req_map)
-			fwd_extras := parse_request_budget_extras(req_map, parse_logit_bias(req_map), false, 0) or {
+			mut fwd_extras := parse_request_budget_extras(req_map, parse_logit_bias(req_map), false, 0) or {
 				sess.send_error_checked(mut conn, 400, 'invalid_request_error', err.msg(), '')
 				continue
 			}
+			ws_req_id := h.next_req_id('wscommit')
+			fwd_extras.request_id = ws_req_id
 
 			mut conn_ptr := &conn
-			on_start := fn [mut sess, mut conn_ptr] (prompt_toks int) bool {
-				return sess.write_text_frame(mut conn_ptr, '{"type":"commit.started","session_state":"ready","prompt_tokens":${prompt_toks}}')
+			on_start := fn [mut sess, mut conn_ptr, ws_req_id] (prompt_toks int) bool {
+				return sess.write_text_frame(mut conn_ptr, '{"type":"commit.started","request_id":${jstr(ws_req_id)},"session_state":"ready","prompt_tokens":${prompt_toks}}')
 			}
 			on_delta := fn [mut sess, mut conn_ptr] (d cognition.StreamDelta) bool {
 				if d.content.len == 0 && d.reasoning.len == 0 {

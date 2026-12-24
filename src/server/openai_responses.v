@@ -15,6 +15,7 @@ struct PreparedResponsesRequest {
 	model_name                  string
 	sys_instructions            string
 	previous_response_id        string
+	owner_key_hash              string
 	store_flag                  bool
 	stream                      bool
 	msgs                        []tokenizer.ChatMessage
@@ -284,6 +285,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	mut h_ptr := &h
 	custom_names := prep.custom_tool_names.clone()
 	mut run_extras := prep.fwd_extras
+	if run_extras.request_id.len == 0 {
+		run_extras.request_id = resp_id
+	}
 	if prep.return_progress {
 		run_extras.on_progress = fn [mut st, send_event] (processed int, total int, cached int) bool {
 			return st.emit(send_event, 'response.prefill.progress', '"processed_tokens":${processed},"total_tokens":${total},"cached_tokens":${cached}')
@@ -576,6 +580,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			output_tokens:        comp_toks
 			instructions:         prep.sys_instructions
 			previous_response_id: prep.previous_response_id
+			owner_key_hash:       prep.owner_key_hash
 			stored:               false
 		}, finish_reason, prompt_toks, comp_toks, esv_step, true
 	}
@@ -653,7 +658,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	}
 
 	output_json := st.completed_items.join(',')
-	output_text := st.text_sb.str()
+	raw_output_text := st.text_sb.str()
+	output_text, _ := h.apply_output_security_guards(map[string]json2.Any{}, '/v1/responses',
+		prep.prompt, raw_output_text, []cognition.ParsedToolCall{}, finish_reason)
 
 	mut full_msgs := prep.msgs.clone()
 	full_msgs << tokenizer.ChatMessage{
@@ -678,6 +685,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		output_tokens:        comp_toks
 		instructions:         prep.sys_instructions
 		previous_response_id: prep.previous_response_id
+		owner_key_hash:       prep.owner_key_hash
 		stored:               prep.store_flag
 	}
 	if prep.store_flag {
@@ -753,11 +761,13 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
 	}
 
-	prep := h.prepare_responses_prompt(m, none, false) or {
+	mut prep := h.prepare_responses_prompt_for_req(req, m, none, false) or {
 		eprintln('[engine-synthesis] /v1/responses prepare_failed: ${err}')
 		return responses_err_from('${err}', 'input')
 	}
 
+	active_req_id := resolve_request_id(req)
+	prep.fwd_extras.request_id = active_req_id
 	resp_id := h.next_hex_id('resp') or {
 		return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
 	}
@@ -774,7 +784,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 		}
 		budget := h.compute_budget_for_request(prompt_toks, prep.params, prep.enable_think, prep.fwd_extras)
-		return with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget)
+		return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget), active_req_id)
 	}
 
 	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, mut finish_reason, esv_step, _, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
@@ -818,6 +828,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		parsed_tcs << resp_wd_tcs
 	}
 	text, reasoning_txt, finish_reason, prompt_toks, comp_toks = h.maybe_run_responses_server_tools(prep, resp_id, text, reasoning_txt, mut parsed_tcs, finish_reason, prompt_toks, comp_toks)
+	guarded_resp_text, resp_guard := h.apply_output_security_guards(m, '/v1/responses',
+		prep.prompt, text, parsed_tcs, finish_reason)
+	text = guarded_resp_text
+	guarded_resp_reason, resp_reason_guard := h.apply_output_security_guards(m, '/v1/responses',
+		prep.prompt, reasoning_txt, []cognition.ParsedToolCall{}, finish_reason)
+	reasoning_txt = guarded_resp_reason
 	mut tcalls := []tokenizer.ChatToolCall{}
 	mut fc_items := []string{}
 	for tc in parsed_tcs {
@@ -925,11 +941,14 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	}
 
 	body := resp_object_json(resp_id, created, prep.model_name, status, inc_reason, '', output_json, text, usage_json, prep.previous_response_id, prep.store_flag)
-	return with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
+	mut resp_out := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
+	resp_out.header.add_custom('X-ESV-Audit-Passed', if resp_guard.audit_passed && resp_reason_guard.audit_passed { 'true' } else { 'false' }) or {}
+	return apply_request_id_header(resp_out, active_req_id)
 }
 
 fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.TcpConn) {
-	mut prep := h.prepare_responses_prompt(m, none, false) or {
+	conn_req_id, conn_req := get_conn_request_context(conn.handle)
+	mut prep := h.prepare_responses_prompt_for_req(conn_req, m, none, false) or {
 		eprintln('[engine-synthesis] /v1/responses prepare_failed stream=true: ${err}')
 		write_http_response(mut conn, responses_err_from('${err}', 'input'), false) or {}
 		return
@@ -939,6 +958,7 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 		write_http_response(mut conn, err_resp(.internal_server_error, 'ID generation failed', 'server_error'), false) or {}
 		return
 	}
+	prep.fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { resp_id }
 	created := time.now().unix()
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn

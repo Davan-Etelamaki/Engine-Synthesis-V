@@ -256,12 +256,13 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 	redir_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/bounce-ssrf"}', cfg)
 	assert json2.decode[json2.Any](redir_out) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'ssrf_refused'
 
-	// Clean HTML stripping
+	// Clean HTML-to-Markdown extraction
 	ok_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/ok"}', cfg)
 	ok_obj := json2.decode[json2.Any](ok_out) or { panic(err) }.as_map()
 	assert ok_obj['success'] or { json2.Any(false) }.bool() == true
 	content := ok_obj['content'] or { json2.Any('') }.str()
-	assert content.starts_with("Hello & 'World! Clean text ")
+	assert content.contains("# Hello & 'World!")
+	assert content.contains('Clean text ')
 	assert !content.contains('evil()')
 	assert !content.contains('nojs')
 	assert !content.contains('color:red')

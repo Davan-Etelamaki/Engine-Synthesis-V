@@ -5,6 +5,7 @@ import config
 import draft
 import kv
 import multimodal
+import recovery
 import time
 
 // tag_decode_page_fences tags every speculative decode page and faults the job
@@ -66,9 +67,13 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		}
 		s.last_cognition_plan = plan
 	}
+	if s.radix_tree.seal_slot == unsafe { nil } {
+		s.radix_tree.seal_slot = &s.recovery.seal_slot
+	}
 	if s.cognition_guard_cfg.margin_enabled || s.cognition_guard_cfg.ppr_enabled
 		|| s.cognition_guard_cfg.gdn_audit_enabled || s.cognition_guard_cfg.moe_audit_enabled
-		|| s.cognition_guard_cfg.quant_audit_enabled || s.cognition_guard_cfg.cert_enabled {
+		|| s.cognition_guard_cfg.quant_audit_enabled || s.cognition_guard_cfg.cert_enabled
+		|| s.cognition_guard_cfg.retrieval_sketch_enabled {
 		guard_res := cognition.cognition_policy_guard(s.cognition_guard_cfg) or {
 			s.counters.add_relaxed(counter_slot_policy_errors, 1)
 			return err
@@ -176,7 +181,9 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 		}
 	}
-	draft_enabled := cfg.draft_mode != 'off'
+	ctrl := s.recovery.control_slot.read_or_fallback(s.step_counter, recovery.default_local_control_advice())
+	ctrl_spec_off := ctrl.from_control_plane && !ctrl.advice.spec_enabled
+	draft_enabled := !ctrl_spec_off && cfg.draft_mode != 'off'
 		&& (cfg.draft_mode == 'ngram' || cfg.draft_mode == 'dflash' || cfg.draft_mode == 'hybrid' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
 	dflash_active := cfg.draft_mode == 'dflash' || cfg.dflash_model_dir.len > 0
 		|| cfg.draft_model_dir.len > 0
@@ -210,8 +217,11 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 		}
 	}
+	if ctrl.from_control_plane && ctrl.advice.max_draft_width > 0 && max_w > ctrl.advice.max_draft_width {
+		max_w = ctrl.advice.max_draft_width
+	}
 	total_rows := dec_n * (max_w + 1) + pre_ids.len * (if chunk > 0 { chunk } else { 1 })
-	bucket := if s.recovery.is_eager_fallback() {
+	bucket := if s.recovery.is_eager_fallback() || ctrl_spec_off {
 		0
 	} else {
 		select_graph_bucket(total_rows, cfg.graph_buckets)
@@ -792,9 +802,9 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					} else {
 						s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
 					}
-					if spec_dec.policy == .plain && draft_tokens.len > 1 {
-						draft_tokens = draft_tokens[..1]
-					} else if spec_dec.draft_width > 0 && spec_dec.draft_width < draft_tokens.len {
+					if spec_dec.policy == .plain || spec_dec.draft_width <= 0 {
+						draft_tokens = []u32{}
+					} else if spec_dec.draft_width < draft_tokens.len {
 						draft_tokens = draft_tokens[..spec_dec.draft_width]
 					}
 					// Registry drafter dispatch constrains the proposal to the selected profile width.
@@ -1232,10 +1242,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			j.gdn_state.advance_tokens(kept_extra)
 		}
 
-		for t in emitted {
+		for ti, t in emitted {
 			j.tokens << t
 			j.seq_len++
 			j.generated_tokens++
+			wd := s.recovery.observe_decoded_token(t, proposed > 0, ti < kept_drafts)
+			if wd.triggered && wd.should_quarantine {
+				eprintln('[scheduler] WARN: coherence watchdog triggered job=${j.id} reason=${wd.reason}')
+			}
 		}
 		j.last_mtp_tokens = vout.mtp_tokens.clone()
 		j.last_mtp_parents = vout.mtp_parents.clone()

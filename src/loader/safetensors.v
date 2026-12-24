@@ -505,6 +505,7 @@ pub mut:
 	metadata_loaded   bool
 	raw_bf16          bool
 	fp32_hot_cache    &substrate.PleHotRowCache = unsafe { nil }
+	fp32_hot_mu       &sync.Mutex = sync.new_mutex()
 	raw_f16           bool
 	ngram_size        int = 3
 	heads_per_ngram   int = 8

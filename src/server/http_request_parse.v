@@ -1,6 +1,8 @@
 module server
 
 import cognition
+import encoding.utf8
+import io
 import json2
 import kv
 import model
@@ -1048,6 +1050,7 @@ fn guest_header_requested(req http.Request) bool {
 // unauthenticated caller receives no stash key and therefore cannot grow or replace
 // another session's pinned KV pages.
 fn (mut h Handler) authenticated_session_stash_key(req http.Request) string {
+	validate_localhost_origin_csrf(req, true) or { return '' }
 	cookie := extract_session_cookie(req)
 	if cookie.len > 0 && h.cookie_signer.verify_session(cookie, time.now().unix()) {
 		return 'session:${substrate.sha256_hex_str(cookie)}'
@@ -1257,4 +1260,166 @@ fn (mut h Handler) register_pinned_sys_pages(job_id int, prompt_ids []u32, extra
 			kv.PinnedSysEntry{}
 		}
 	})
+}
+
+// ============================================================================
+// Bounded Streaming HTTP Header Reader + Localhost Origin-Header CSRF Block
+// ============================================================================
+
+pub const http_max_header_line_bytes = 16 * 1024
+pub const http_max_header_block_bytes = 64 * 1024
+pub const http_max_header_count = 128
+
+// read_http_header_line_bounded reads a single CRLF/LF-terminated HTTP header
+// line from r without unbounded allocation, enforcing max_line_bytes, UTF-8
+// validity, and a monotonic deadline.
+pub fn read_http_header_line_bounded(mut r io.Reader, max_line_bytes int, deadline_ns i64) !string {
+	limit := if max_line_bytes > 0 { max_line_bytes } else { http_max_header_line_bytes }
+	mut line := []u8{cap: 128}
+	mut one := [1]u8{}
+	for {
+		if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
+			return error('header_read_timeout: request header read deadline exceeded')
+		}
+		n := r.read(mut one[..]) or {
+			if err is io.Eof {
+				if line.len == 0 {
+					return error('header_read_eof: unexpected EOF before header line')
+				}
+				break
+			}
+			emsg := err.msg().to_lower()
+			if emsg.contains('eof') || emsg.contains('closed') {
+				if line.len == 0 {
+					return error('header_read_eof: connection closed before header line')
+				}
+				break
+			}
+			return error('header_read_io: ${err.msg()}')
+		}
+		if n <= 0 {
+			if line.len == 0 {
+				return error('header_read_eof: zero bytes before header line')
+			}
+			break
+		}
+		b := one[0]
+		if b == `\n` {
+			break
+		}
+		if line.len >= limit {
+			return error('header_line_too_long: header line exceeded ${limit} byte cap')
+		}
+		line << b
+	}
+	if line.len > 0 && line[line.len - 1] == `\r` {
+		line.delete_last()
+	}
+	for b in line {
+		if b == `\r` || b == 0 || (b < 0x20 && b != `\t`) || b == 0x7f {
+			return error('header_invalid_ctl: disallowed control byte in HTTP header line')
+		}
+	}
+	if !utf8.validate(line.data, line.len) {
+		return error('header_invalid_utf8: non-UTF-8 bytes in HTTP header line')
+	}
+	return line.bytestr()
+}
+
+// read_http_header_block_bounded streams HTTP start-line and headers until the
+// blank terminator line, bounding per-line bytes, total bytes, header count,
+// and monotonic read deadline.
+pub fn read_http_header_block_bounded(mut r io.Reader, max_line_bytes int, max_total_bytes int, max_headers int, deadline_ns i64) ![]string {
+	total_cap := if max_total_bytes > 0 { max_total_bytes } else { http_max_header_block_bytes }
+	count_cap := if max_headers > 0 { max_headers } else { http_max_header_count }
+	mut lines := []string{cap: 16}
+	mut total_bytes := 0
+	for {
+		line := read_http_header_line_bounded(mut r, max_line_bytes, deadline_ns)!
+		total_bytes += line.len + 2
+		if total_bytes > total_cap {
+			return error('header_block_too_large: HTTP header block exceeded ${total_cap} byte cap')
+		}
+		if line.len == 0 {
+			break
+		}
+		if lines.len > count_cap {
+			return error('header_count_exceeded: HTTP header count exceeded ${count_cap}')
+		}
+		lines << line
+	}
+	return lines
+}
+
+fn is_loopback_origin_host(host string) bool {
+	h := host.trim_space().trim_right('.').to_lower()
+	return h == 'localhost' || h == '127.0.0.1' || h == '::1' || h == '[::1]'
+}
+
+// validate_localhost_origin_csrf blocks cross-origin browser CSRF requests
+// targeting loopback-bound endpoints by inspecting Origin and Sec-Fetch-Site.
+pub fn validate_localhost_origin_csrf(req http.Request, bound_is_loopback bool) ! {
+	if !bound_is_loopback {
+		return
+	}
+	origin_raw := (req.header.get_custom('origin') or {
+		req.header.get_custom('Origin') or { '' }
+	}).trim_space()
+	if origin_raw.len > 0 {
+		ol := origin_raw.to_lower()
+		if ol == 'null' {
+			return error('csrf_origin_blocked: null Origin header rejected on localhost endpoint')
+		}
+		scheme_end := origin_raw.index('://') or {
+			return error('csrf_origin_blocked: malformed Origin header on localhost endpoint')
+		}
+		scheme := origin_raw[..scheme_end].to_lower()
+		if scheme != 'http' && scheme != 'https' {
+			return error('csrf_origin_blocked: unsupported Origin scheme on localhost endpoint')
+		}
+		rest := origin_raw[scheme_end + 3..]
+		mut host_end := rest.len
+		for i, ch in rest.bytes() {
+			if ch == `/` || ch == `?` || ch == `#` {
+				host_end = i
+				break
+			}
+		}
+		authority := rest[..host_end]
+		if authority.contains('@') {
+			return error('csrf_origin_blocked: userinfo rejected in Origin header')
+		}
+		mut host := ''
+		if authority.starts_with('[') {
+			close_idx := authority.index(']') or {
+				return error('csrf_origin_blocked: malformed IPv6 Origin host')
+			}
+			host = authority[1..close_idx]
+			after := authority[close_idx + 1..]
+			if after.len > 0 {
+				if !after.starts_with(':') {
+					return error('csrf_origin_blocked: invalid IPv6 Origin authority suffix')
+				}
+				parse_strict_port(after[1..]) or {
+					return error('csrf_origin_blocked: invalid IPv6 Origin port')
+				}
+			}
+		} else if colon_idx := authority.last_index(':') {
+			host = authority[..colon_idx]
+			parse_strict_port(authority[colon_idx + 1..]) or {
+				return error('csrf_origin_blocked: invalid Origin port')
+			}
+		} else {
+			host = authority
+		}
+		if !is_loopback_origin_host(host) {
+			return error('csrf_origin_blocked: non-loopback Origin rejected on localhost endpoint')
+		}
+	}
+	sfs := (req.header.get_custom('sec-fetch-site') or {
+		req.header.get_custom('Sec-Fetch-Site') or { '' }
+	}).trim_space().to_lower()
+	if sfs == 'cross-site' && req.method in [.post, .put, .delete, .patch] {
+		return error('csrf_origin_blocked: cross-site Sec-Fetch-Site rejected on localhost mutating endpoint')
+	}
 }

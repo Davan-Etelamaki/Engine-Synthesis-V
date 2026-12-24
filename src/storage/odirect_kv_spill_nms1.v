@@ -585,6 +585,48 @@ pub fn write_cold_session_ckpt_atomic(path string, spec ColdSessionCkptSpec, tok
 	}
 }
 
+// Reads and validates the fixed 36-byte checkpoint header dimensions and RoPE
+// layout so boot restore does not hardcode head_dim or tensor shape.
+fn read_cold_session_ckpt_header_spec(path string) !ColdSessionCkptSpec {
+	mut fd := C.open(&char(path.str), C.O_RDONLY, u32(0))
+	if fd < 0 {
+		return error('read_cold_session_ckpt_header_spec: open failed for ${path}')
+	}
+	defer {
+		_ = C.close(fd)
+	}
+	mut hdr := []u8{len: 36}
+	nr := pread_all(fd, hdr.data, 36, 0)
+	if nr < 36 {
+		return error('read_cold_session_ckpt_header_spec: truncated header (${nr}/36 B)')
+	}
+	if hdr[0..8].bytestr() != cold_session_ckpt_magic {
+		return error('read_cold_session_ckpt_header_spec: invalid magic')
+	}
+	ver := read_u32_le(hdr, 8)
+	if ver != cold_session_ckpt_version {
+		return error('read_cold_session_ckpt_header_spec: unsupported version ${ver}')
+	}
+	flags := read_u32_le(hdr, 12)
+	if (flags & ~cold_ckpt_valid_flags_mask) != 0 {
+		return error('read_cold_session_ckpt_header_spec: unknown flags 0x${flags:08x}')
+	}
+	rope_layout := decode_rope_layout_checked(read_u32_le(hdr, 16))!
+	num_layers := read_u32_le(hdr, 20)
+	num_kv_heads := read_u32_le(hdr, 24)
+	head_dim := read_u32_le(hdr, 28)
+	seq_len := read_u32_le(hdr, 32)
+	_ = checked_ckpt_elem_count(num_layers, num_kv_heads, head_dim, seq_len)!
+	return ColdSessionCkptSpec{
+		num_layers:   num_layers
+		num_kv_heads: num_kv_heads
+		head_dim:     head_dim
+		seq_len:      seq_len
+		rope_layout:  rope_layout
+		flags:        flags
+	}
+}
+
 // Fail-closed verified cold session checkpoint reader: validates magic, version, flags,
 // RoPE layout, tensor shape, fingerprints, max_decode_count bomb cap, and header+payload CRCs.
 pub fn read_cold_session_ckpt_verified(path string, expected ColdSessionCkptSpec) !ColdSessionCkptData {

@@ -48,7 +48,7 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps 
 		if snap_fn := s.on_snapshot_milestone {
 			snap_toks := j.prefill_ingested
 			if snap_toks >= ps && snap_toks <= aligned_toks && (snap_toks % ps) == 0 {
-				mut hit_cp := false
+				mut hit_cp := s.radix_tree.has_planned_tap_in_range(prev_ingested, snap_toks)
 				for cp in j.checkpoint_positions {
 					if cp <= snap_toks && cp > prev_ingested {
 						hit_cp = true

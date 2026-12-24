@@ -176,9 +176,9 @@ pub:
 	return_progress        bool
 	return_timings         bool
 	cancel_epoch           i64
-	request_id             string
 	capture                &JobCapture = unsafe { nil }
 pub mut:
+	request_id          string
 	is_disconnected     ?fn () bool
 	on_keepalive        ?fn () bool
 	on_progress         ?fn (int, int, int) bool

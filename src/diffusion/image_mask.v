@@ -287,8 +287,18 @@ pub fn apply_inpaint_fill(init_img &DecodedPixels, mask &DecodedPixels, mode Inp
 	gray := mask_extract_gray(mask)
 	mut out := init_img.pixels.clone()
 	rgb_ch := 3
-	// Both .fill_blur and .latent_noise apply a deterministic smooth blur fill before VAE.encode
-	// so pixel-space RGB noise is never stacked on top of latent-space noise added post-encode.
+	// Both .fill_blur and .latent_noise initialize masked pixels via deterministic multi-scale
+	// patch-correspondence fill (falling back to 3-pass box blur when too few clean source patches
+	// exist) so diffusion inpainting starts from coherent structure instead of gray/noise.
+	if pm_out := content_aware_preinpaint_decoded(init_img, gray) {
+		return DecodedPixels{
+			pixels:   pm_out
+			width:    w
+			height:   h
+			channels: ch
+			mime:     init_img.mime
+		}
+	}
 	min_dim := if w < h { w } else { h }
 	blur_r := mask_clamp_int(min_dim / 16, 4, 32)
 	blurred := mask_box_blur_3pass_rgb(init_img.pixels, w, h, ch, blur_r)
@@ -442,6 +452,17 @@ fn mask_resize_bilinear(img &DecodedPixels, target_w int, target_h int) DecodedP
 		}
 	}
 	ch := img.channels
+	if ch == 4 {
+		if premul_px := resize_rgba_premul_bilinear(img.pixels, img.width, img.height, target_w, target_h) {
+			return DecodedPixels{
+				pixels:   premul_px
+				width:    target_w
+				height:   target_h
+				channels: ch
+				mime:     img.mime
+			}
+		}
+	}
 	mut out := []u8{len: target_w * target_h * ch}
 	sx := f32(img.width) / f32(target_w)
 	sy := f32(img.height) / f32(target_h)

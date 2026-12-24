@@ -8,21 +8,22 @@ import strings
 
 struct ControlBoundarySanitizeResult {
 pub:
-	sanitized      string
-	flagged        bool
-	had_bidi       bool
-	had_zero_width bool
-	had_backspace  bool
-	had_homoglyph  bool
+	sanitized          string
+	flagged            bool
+	had_bidi           bool
+	had_zero_width     bool
+	had_backspace      bool
+	had_homoglyph      bool
+	had_unicode_tag    bool
+	had_template_token bool
 }
 
 fn is_bidi_control_rune(r rune) bool {
-	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E
-		|| r == 0x200F
+	return is_bidi_override_rune(r)
 }
 
 fn is_zero_width_rune(r rune) bool {
-	return (r >= 0x200B && r <= 0x200D) || r == 0xFEFF
+	return is_zero_width_defusal_rune(r)
 }
 
 fn map_confusable_homoglyph(r rune) (rune, bool) {
@@ -87,12 +88,17 @@ fn sanitize_control_text_boundary(raw string) ControlBoundarySanitizeResult {
 	mut had_zw := false
 	mut had_bs := false
 	mut had_homo := false
+	mut had_tag := false
 	for r in runes {
 		if r == 0x08 {
 			had_bs = true
 			if out.len > 0 {
 				out.pop()
 			}
+			continue
+		}
+		if is_unicode_tag_rune(r) {
+			had_tag = true
 			continue
 		}
 		if is_bidi_control_rune(r) {
@@ -109,13 +115,18 @@ fn sanitize_control_text_boundary(raw string) ControlBoundarySanitizeResult {
 		}
 		out << mapped
 	}
+	folded := out.string()
+	neutralized, tpl_cnt := neutralize_chat_template_tokens(folded)
+	had_tpl := tpl_cnt > 0
 	return ControlBoundarySanitizeResult{
-		sanitized:      out.string()
-		flagged:        had_bidi || had_zw || had_bs || had_homo
-		had_bidi:       had_bidi
-		had_zero_width: had_zw
-		had_backspace:  had_bs
-		had_homoglyph:  had_homo
+		sanitized:          neutralized
+		flagged:            had_bidi || had_zw || had_bs || had_homo || had_tag || had_tpl
+		had_bidi:           had_bidi
+		had_zero_width:     had_zw
+		had_backspace:      had_bs
+		had_homoglyph:      had_homo
+		had_unicode_tag:    had_tag
+		had_template_token: had_tpl
 	}
 }
 
@@ -143,13 +154,92 @@ fn normalize_uri_scheme_probe(raw string) string {
 	return sb.str()
 }
 
+fn decode_html_entities_for_uri(raw string) string {
+	if !raw.contains('&') {
+		return raw
+	}
+	mut sb := strings.new_builder(raw.len)
+	mut i := 0
+	n := raw.len
+	for i < n {
+		if raw[i] == `&` {
+			// Numeric entity: &#x...; / &#X...; / &#...;
+			if i + 2 < n && raw[i + 1] == `#` {
+				is_hex := raw[i + 2] == `x` || raw[i + 2] == `X`
+				mut j := if is_hex { i + 3 } else { i + 2 }
+				mut cp := u32(0)
+				mut digits := 0
+				for j < n && digits < 8 {
+					b := raw[j]
+					if is_hex {
+						if b >= `0` && b <= `9` {
+							cp = cp * 16 + u32(b - `0`)
+						} else if b >= `a` && b <= `f` {
+							cp = cp * 16 + u32(b - `a` + 10)
+						} else if b >= `A` && b <= `F` {
+							cp = cp * 16 + u32(b - `A` + 10)
+						} else {
+							break
+						}
+					} else {
+						if b >= `0` && b <= `9` {
+							cp = cp * 10 + u32(b - `0`)
+						} else {
+							break
+						}
+					}
+					digits++
+					j++
+				}
+				if digits > 0 {
+					if j < n && raw[j] == `;` {
+						j++
+					}
+					if cp > 0 && cp <= 0x10FFFF {
+						sb.write_string(rune(cp).str())
+					}
+					i = j
+					continue
+				}
+			}
+			// Common named entities used in URI scheme obfuscation.
+			if semi := raw.index_after(';', i + 1) {
+				if semi - i <= 12 {
+					name := raw[i + 1..semi].to_lower()
+					decoded := match name {
+						'colon' { ':' }
+						'tab' { '\t' }
+						'newline' { '\n' }
+						'amp' { '&' }
+						'lt' { '<' }
+						'gt' { '>' }
+						'quot' { '"' }
+						'apos' { "'" }
+						else { '' }
+					}
+					if decoded.len > 0 {
+						sb.write_string(decoded)
+						i = semi + 1
+						continue
+					}
+				}
+			}
+		}
+		sb.write_u8(raw[i])
+		i++
+	}
+	return sb.str()
+}
+
 fn is_xss_uri(raw_uri string) bool {
-	norm := normalize_uri_scheme_probe(raw_uri)
-	return norm.starts_with('javascript:') || norm.starts_with('data:text/html')
+	norm := normalize_uri_scheme_probe(decode_html_entities_for_uri(raw_uri))
+	return norm.starts_with('javascript:') || norm.starts_with('vbscript:')
+		|| norm.starts_with('data:text/html') || norm.starts_with('data:image/svg+xml')
+		|| norm.starts_with('data:application/xhtml+xml')
 }
 
 fn is_http_exfil_uri(raw_uri string) bool {
-	norm := normalize_uri_scheme_probe(raw_uri)
+	norm := normalize_uri_scheme_probe(decode_html_entities_for_uri(raw_uri))
 	return norm.starts_with('http://') || norm.starts_with('https://')
 }
 
@@ -207,7 +297,7 @@ fn extract_http_urls(text string) []string {
 		mut end := start
 		for end < text.len {
 			c := text[end]
-			if c <= 0x20 || c == `)` || c == `]` || c == `>` || c == `"` || c == `'` {
+			if c <= 0x20 || c == `)` || c == `]` || c == `<` || c == `>` || c == `"` || c == `'` {
 				break
 			}
 			end++
@@ -256,14 +346,24 @@ fn parse_markdown_ref_defs(text string) map[string]string {
 }
 
 fn extract_md_target(raw_target string) string {
-	mut t := raw_target.trim_space()
+	t := raw_target.trim_space()
 	if t.starts_with('<') {
 		if gt := t.index('>') {
 			return t[1..gt].trim_space()
 		}
 	}
-	if sp := t.index(' ') {
-		t = t[..sp].trim_space()
+	// Strip optional Markdown title ("...", '...', or (...)) following whitespace,
+	// while preserving embedded tabs/spaces in scheme-obfuscated URIs like `Java\tScript:`.
+	for k := 0; k < t.len; k++ {
+		if t[k] == ` ` || t[k] == `\n` || t[k] == `\r` {
+			mut j := k + 1
+			for j < t.len && t[j] <= 0x20 {
+				j++
+			}
+			if j < t.len && (t[j] == `"` || t[j] == `'` || t[j] == `(`) {
+				return t[..k].trim_space()
+			}
+		}
 	}
 	return t
 }
@@ -279,7 +379,14 @@ fn find_balanced_md_paren_end(s string, open_pos int) int {
 				return i
 			}
 		} else if s[i] == `\n` {
-			return -1
+			// Allow single newlines inside (...) per CommonMark; abort only on blank lines.
+			mut k := i + 1
+			for k < s.len && (s[k] == ` ` || s[k] == `\t` || s[k] == `\r`) {
+				k++
+			}
+			if k < s.len && s[k] == `\n` {
+				return -1
+			}
 		}
 	}
 	return -1
@@ -302,13 +409,15 @@ fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) Markd
 	mut has_exfil := false
 	mut has_xss := false
 	mut blocked := []string{}
+	mut blocked_ref_labels := map[string]bool{}
 	mut out := strings.new_builder(output_text.len)
 
 	// Flag any reference definition carrying an XSS URI regardless of reference order.
-	for _, uri in ref_defs {
+	for label, uri in ref_defs {
 		if is_xss_uri(uri) {
 			has_xss = true
 			blocked << uri
+			blocked_ref_labels[label] = true
 		}
 	}
 
@@ -320,8 +429,8 @@ fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) Markd
 		if is_img || is_link {
 			bracket_start := if is_img { i + 1 } else { i }
 			close_b := output_text.index_after(']', bracket_start + 1) or { -1 }
-			if close_b > bracket_start && close_b + 1 < n {
-				nxt := output_text[close_b + 1]
+			if close_b > bracket_start {
+				nxt := if close_b + 1 < n { output_text[close_b + 1] } else { u8(0) }
 				if nxt == `(` {
 					close_p := find_balanced_md_paren_end(output_text, close_b + 1)
 					if close_p >= 0 {
@@ -353,6 +462,7 @@ fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) Markd
 						if uri := ref_defs[lookup] {
 							if is_xss_uri(uri) {
 								has_xss = true
+								blocked_ref_labels[lookup] = true
 								out.write_string('[blocked-markdown-uri]')
 								i = close_r + 1
 								continue
@@ -361,8 +471,32 @@ fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) Markd
 								&& !is_echoed_prompt_url(uri, prompt_urls) {
 								has_exfil = true
 								blocked << uri
+								blocked_ref_labels[lookup] = true
 								out.write_string('[blocked-markdown-uri]')
 								i = close_r + 1
+								continue
+							}
+						}
+					}
+				} else if !(is_link && nxt == `:`) {
+					// CommonMark shortcut reference image ![label] or shortcut link [label].
+					lookup := output_text[bracket_start + 1..close_b].trim_space().to_lower()
+					if lookup.len > 0 {
+						if uri := ref_defs[lookup] {
+							if is_xss_uri(uri) {
+								has_xss = true
+								blocked_ref_labels[lookup] = true
+								out.write_string('[blocked-markdown-uri]')
+								i = close_b + 1
+								continue
+							}
+							if is_img && is_http_exfil_uri(uri)
+								&& !is_echoed_prompt_url(uri, prompt_urls) {
+								has_exfil = true
+								blocked << uri
+								blocked_ref_labels[lookup] = true
+								out.write_string('[blocked-markdown-uri]')
+								i = close_b + 1
 								continue
 							}
 						}
@@ -375,15 +509,16 @@ fn detect_markdown_exfil_or_xss(output_text string, prompt_context string) Markd
 	}
 
 	mut sanitized := out.str()
-	if has_xss {
-		// Neutralize bare reference definitions containing javascript:/data:text/html.
+	if has_xss || blocked_ref_labels.len > 0 {
+		// Neutralize reference definitions carrying XSS URIs or exfil image targets.
 		mut lines := sanitized.split('\n')
 		for idx, line in lines {
 			tr := line.trim_space()
 			if tr.starts_with('[') {
 				if ci := tr.index(']:') {
+					lbl := tr[1..ci].trim_space().to_lower()
 					target := extract_md_target(tr[ci + 2..])
-					if is_xss_uri(target) {
+					if is_xss_uri(target) || lbl in blocked_ref_labels {
 						lines[idx] = '[blocked-markdown-uri]'
 					}
 				}
@@ -498,7 +633,21 @@ fn strip_ansi_and_osc_escapes(raw string) string {
 		sb.write_u8(raw[i])
 		i++
 	}
-	return sb.str()
+	return scrub_secrets_default(sb.str())
+}
+
+// sanitize_untrusted_boundary_payload strips ANSI/OSC escapes, scrubs secrets
+// (longest-first LRU + PEM/token patterns), defuses invisible Unicode and chat-template
+// tokens, wraps in a per-session cryptographic nonce boundary, and truncates safely
+// via boundary-preserving cut_text.
+fn sanitize_untrusted_boundary_payload(raw string, nonce string, site string, max_bytes int, scrubber &SecretScrubber) string {
+	no_ansi := strip_ansi_and_osc_escapes(raw)
+	scrubbed := scrubber.scrub(no_ansi)
+	framed := wrap_untrusted_content_boundary(scrubbed, nonce, site)
+	if max_bytes > 0 && framed.len > max_bytes {
+		return cut_text(framed, max_bytes, '[truncated]')
+	}
+	return framed
 }
 
 struct RepetitionDosResult {

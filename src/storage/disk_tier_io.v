@@ -619,6 +619,8 @@ pub fn (mut dt DiskTier) flush_on_unload() int {
 						model_fingerprint: model_fp
 						token_ids:         []u32{}
 						blocks:            [payload]
+						format:            .q4state
+						has_format:        true
 					}
 				}
 			}

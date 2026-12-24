@@ -1179,8 +1179,10 @@ extern "C" es_status_t es_diff_conv2d_bf16(
                 const int32_t chunk_lim = static_cast<int32_t>(max_chunk_p);
                 const int32_t khw = kh * kw;
                 const bool s1 = (stride_h == 1 && stride_w == 1);
+                const bool defer_bias = (chunk_lim < ldc && bias != nullptr);
+                const void* lt_bias = defer_bias ? nullptr : bias;
                 bool ok = true;
-                bool need_bias_add = false;
+                bool need_bias_add = defer_bias;
                 for (int32_t ni = 0; ni < n && ok; ++ni) {
                     const __nv_bfloat16* x_ni =
                         static_cast<const __nv_bfloat16*>(x) + static_cast<int64_t>(ni) * c_in * hw_in;
@@ -1202,7 +1204,7 @@ extern "C" es_status_t es_diff_conv2d_bf16(
                                 x_ni, col, h_in, w_in, kw, stride_h, stride_w, pad_h, pad_w, w_out, p0, chunk_p);
                         }
                         if (cudaGetLastError() != cudaSuccess) { ok = false; break; }
-                        if (!es_diff_internal::diff_lt_conv_row_bf16(weight, col, bias, o_ni + p0, c_out, chunk_p, k_dim, ldc, s)) {
+                        if (!es_diff_internal::diff_lt_conv_row_bf16(weight, col, lt_bias, o_ni + p0, c_out, chunk_p, k_dim, ldc, s)) {
                             if (!cublas_h_queried) {
                                 cublas_h = es_internal::get_es_cublas_handle(s);
                                 cublas_h_queried = true;

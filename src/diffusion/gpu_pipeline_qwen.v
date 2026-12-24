@@ -766,6 +766,27 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 			i64(n), stream), 'cfg_zero_star.combine_gpu')!
 		return
 	}
+	if eff_mode == .apg {
+		c32 := qp_d2h_f32(d_cond_vel, n, stream, 'guidance.cond')!
+		uncond32 := if use_cfg {
+			qp_d2h_f32(d_uncond_vel, n, stream, 'guidance.uncond')!
+		} else {
+			c32.clone()
+		}
+		mut out32 := apply_projected_guidance_f32(mut apg_state, c32, uncond32,
+			ProjectedGuidanceConfig{
+			guidance_scale:  f64(eff_guidance)
+			parallel_weight: f64(plan.apg_parallel_weight)
+			momentum_beta:   f64(plan.apg_momentum)
+			norm_threshold:  f64(plan.apg_norm_threshold)
+		}, f32(0.0))!
+		if use_blur {
+			out32 = apply_blur_contrast_guidance_f32(out32, token_rows, lat_h, lat_w,
+				plan.blur_contrast)!
+		}
+		qp_h2d_f32(d_cfg, out32, stream, 'guidance.out')!
+		return
+	}
 	c64 := qp_f32_to_f64(qp_d2h_f32(d_cond_vel, n, stream, 'guidance.cond')!)
 	uncond64 := if use_cfg {
 		qp_f32_to_f64(qp_d2h_f32(d_uncond_vel, n, stream, 'guidance.uncond')!)
@@ -792,12 +813,7 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 			})!
 		}
 		.apg {
-			apply_projected_guidance_f64(mut apg_state, c64, uncond64, ProjectedGuidanceConfig{
-				guidance_scale:  f64(eff_guidance)
-				parallel_weight: f64(plan.apg_parallel_weight)
-				momentum_beta:   f64(plan.apg_momentum)
-				norm_threshold:  f64(plan.apg_norm_threshold)
-			})!
+			c64
 		}
 		.nag {
 			// Note: applies normalized guidance in latent velocity token space as an

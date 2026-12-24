@@ -1237,6 +1237,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },
 			false, RequestForwardExtras{
 				is_decision_only: true
+				request_id:       req_id
 			})
 		return with_budget_headers(s1_json_resp(.ok, body, req_id, false), budget)
 	}
@@ -1300,6 +1301,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		is_extraction:        true
 		extraction_fields:    fields.len
 		prefilled_tpl_prefix: init_prefix
+		request_id:           req_id
 	}
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(false, 0, ?bool(none))

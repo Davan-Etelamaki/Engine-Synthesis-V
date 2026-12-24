@@ -478,3 +478,153 @@ fn test_side_lane_borrow_restore_preserves_gdn_state_contents() {
 	assert pt.free_list.len == base_pages
 	assert sa.gdn_mgr.free_ids.len == base_slots_hook
 }
+
+fn test_restore_side_lane_slot_failure_unwedges_frees_and_faults_owner() {
+	mut pt := kv.new_page_table(32, 16, false, false)
+	mut st := draft.new_mmap_store('', 2048)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 4
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
+			return error('simulated device restore failure')
+		},
+		2,
+		16,
+		8,
+	)
+	base_slots := sa.gdn_mgr.free_ids.len
+	base_slabs := count_active_gdn_slabs(&sa.gdn_milestones)
+
+	owner_id := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(91, 16)
+		max_new_tokens: 16
+	}) or { panic('owner submit failed: ${err}') }
+	sa.jobs[0].seq_len = 16
+	lease := sa.borrow_side_lane_slot(4001, 16, 8) or { panic('borrow failed: ${err}') }
+	assert lease.active && lease.saved_gdn_ckpt_id >= 0
+
+	mut failed := false
+	_ = sa.restore_side_lane_slot() or {
+		failed = true
+		BorrowedSlotLease{}
+	}
+	assert failed, 'restore_side_lane_slot must return error on hook failure'
+	assert !sa.side_lane.active_lease.active, 'side_lane lease must be cleared after failed restore'
+	assert count_active_gdn_slabs(&sa.gdn_milestones) == base_slabs, 'failed restore leaked pinned milestone slab'
+	assert sa.gdn_mgr.free_ids.len == base_slots, 'failed restore leaked unowned GDN slot'
+	assert sa.jobs[0].id == owner_id && sa.jobs[0].faulted && sa.jobs[0].finished
+		&& sa.jobs[0].finish_reason == 'fault', 'owner job must be cleanly faulted on restore failure'
+}
+
+fn test_ensure_free_pages_protecting_stops_without_demoting_protected_pages() {
+	mut pt := kv.new_page_table(4, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	jid1 := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(101, 32)
+		max_new_tokens: 4
+	}) or { panic('jid1 submit failed: ${err}') }
+	// Single active job (s.jobs.len == 1 so Braid preemption is skipped) plus an
+	// unprotected sequence in pt so all 4 pages are active (ref_count == 1).
+	unprotected_seq := 999
+	pt.append_tokens_kv(jid1, fault_test_prompt(101, 32)) or { panic(err) }
+	pt.append_tokens_kv(unprotected_seq, fault_test_prompt(201, 32)) or { panic(err) }
+	assert pt.free_list.len == 0
+
+	// Active pages have ref_count == 1, so demote_to_ram does not reclaim free_list pages.
+	// ensure_free_pages_protecting must NOT demote protected jid1 and must stop after 1 non-reclaiming step.
+	ok := sa.ensure_free_pages_protecting(1, [jid1])
+	assert !ok
+	for pid in pt.seq_pages[jid1] {
+		assert pt.pages[pid].tier == .vram, 'protected job page ${pid} was demoted'
+	}
+	mut unprot_vram := 0
+	for pid in pt.seq_pages[unprotected_seq] {
+		if pt.pages[pid].tier == .vram {
+			unprot_vram++
+		}
+	}
+	assert unprot_vram >= 1, 'ensure_free_pages_protecting demoted all pages without freeing free_list'
+}
+
+struct PlainSpecProbe {
+mut:
+	draft_lens []int
+}
+
+fn test_scheduler_step_plain_spec_policy_proposes_zero_draft_tokens() {
+	mut pt := kv.new_page_table(16, 16, false, false)
+	mut st := draft.new_mmap_store('', 2048)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+		draft_tokens:   4
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	// Force spec_ctrl to return .plain with draft_width == 0 via disabled econ_gate.
+	sa.spec_ctrl = draft.new_spec_controller(4, true, false)
+	sa.spec_ctrl.spec_armed = true
+	sa.spec_ctrl.econ_gate.state = .disabled
+
+	mut probe := &PlainSpecProbe{}
+	sa.set_forward_fn(fn [mut probe] (r ForwardVerifyInput) !ForwardVerifyOutput {
+		if !r.is_prefill {
+			probe.draft_lens << r.draft_tokens.len
+		}
+		return ForwardVerifyOutput{
+			next_token: 14
+			mtp_tokens: [u32(15), 16, 17]
+		}
+	})
+	_ := sa.submit_request(SubmitReq{
+		prompt_tokens:  [u32(10), 11, 12, 13]
+		max_new_tokens: 4
+	}) or { panic(err) }
+	// Step 1: prefill (emits mtp_tokens [15, 16, 17] for next decode step).
+	// Step 2: decode with .plain policy -> must propose 0 draft tokens, not 1.
+	_ = sa.step_batch() or { panic(err) }
+	_ = sa.step_batch() or { panic(err) }
+	assert probe.draft_lens.len >= 1
+	assert probe.draft_lens[0] == 0, 'expected 0 draft tokens under .plain policy, got ${probe.draft_lens[0]}'
+}
+
+fn test_reset_radix_cache_clears_pending_disk_persists_and_preserves_hooks() {
+	mut pt := kv.new_page_table(8, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sa := new_scheduler(cs, unsafe { &st }, &pt)
+	sa.pending_disk_persists << PendingDiskPersist{
+		nch:      0x1234
+		ckpt_id:  -1
+		page_ids: [1]
+		chashes:  [u64(0x1234)]
+	}
+	mut cb_called := 0
+	cb := fn [mut cb_called] (ckpt_id int) {
+		cb_called += ckpt_id
+	}
+	sa.radix_tree.on_evict_gdn_ckpt = cb
+	orig_seal := sa.radix_tree.seal_slot
+
+	sa.reset_radix_cache()
+	assert sa.pending_disk_persists.len == 0, 'reset_radix_cache must clear pending_disk_persists'
+	assert voidptr(sa.radix_tree.seal_slot) == voidptr(orig_seal), 'reset_radix_cache must preserve seal_slot'
+	assert sa.radix_tree.on_evict_gdn_ckpt != unsafe { nil }, 'reset_radix_cache must preserve on_evict_gdn_ckpt'
+}

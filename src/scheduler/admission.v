@@ -253,7 +253,6 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 			need := effective_need(head, ctx.draft_width, ctx.page_size)
 			if need <= budget {
 				res.admitted << head.job_id
-				a.last_eligible_step.delete(head.job_id)
 			}
 		}
 		return res
@@ -318,7 +317,6 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 					res.forced_deficit = -budget
 				}
 				a.forced_count[wj.job_id] += 1
-				a.last_eligible_step.delete(wj.job_id)
 				break
 			}
 			// Non-blocking backfill: keep aging wj and continue scanning so
@@ -332,7 +330,6 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 		}
 		running++
 		budget -= need
-		a.last_eligible_step.delete(wj.job_id)
 	}
 	return res
 }

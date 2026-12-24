@@ -526,7 +526,14 @@ fn parse_prompt_assist_layer_stack(raw json2.Any) string {
 				}
 				bb := if v := lm['bbox'] { format_bbox_short(v, cw, ch) } else { '' }
 				bb_s := if bb.len > 0 { ' bbox=${bb}' } else { '' }
-				sb.write_string('- ${id} [${kind}] "${name}" vis=${vis} opac=${opac:.2f} blend=${blend}${flags}${bb_s}\n')
+				role := infer_agent_layer_role(ImageAgentClientLayer{
+					id:           id
+					name:         name
+					kind:         kind
+					is_base:      i == 0
+					is_base_mask: kind == 'mask'
+				}, cw, ch)
+				sb.write_string('- ${id} [${kind}] "${name}" vis=${vis} opac=${opac:.2f} blend=${blend}${flags}${bb_s} role=${role.str()}\n')
 			}
 		}
 	}

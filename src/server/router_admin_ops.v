@@ -822,7 +822,9 @@ fn (mut h Handler) handle_prewarm(req http.Request) http.Response {
 			passes:          1
 		}
 		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, params, loop_dec, false, '', '',
-			RequestForwardExtras{})
+			RequestForwardExtras{
+				request_id: resolve_request_id(req)
+			})
 		if fin == 'overloaded' {
 			return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 		}

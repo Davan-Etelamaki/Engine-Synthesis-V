@@ -106,8 +106,8 @@ __device__ __forceinline__ float qsa_score_v2_page(
     float score = 0.0f;
     #pragma unroll 1
     for (int g = 0; g < QSA_IDX_DIM / 8; ++g) {
-        const uint4 mn = __ldg(kmin4 + g);
-        const uint4 mx = __ldg(kmax4 + g);
+        const uint4 mn = kmin4[g];
+        const uint4 mx = kmax4[g];
         const uint32_t mnw[4] = {mn.x, mn.y, mn.z, mn.w};
         const uint32_t mxw[4] = {mx.x, mx.y, mx.z, mx.w};
         const int base = g * 8;
@@ -134,8 +134,8 @@ __device__ __forceinline__ float qsa_score_v3_page(
     float score = 0.0f;
     #pragma unroll 1
     for (int g = 0; g < QSA_IDX_DIM / 8; ++g) {
-        const uint4 mn = __ldg(kmin4 + g);
-        const uint4 mx = __ldg(kmax4 + g);
+        const uint4 mn = kmin4[g];
+        const uint4 mx = kmax4[g];
         const uint32_t mnw[4] = {mn.x, mn.y, mn.z, mn.w};
         const uint32_t mxw[4] = {mx.x, mx.y, mx.z, mx.w};
         const int base = g * 8;

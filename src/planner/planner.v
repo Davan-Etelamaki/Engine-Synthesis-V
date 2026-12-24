@@ -28,9 +28,11 @@ pub:
 	gdn_staged           bool
 	kv_codec             string
 	recommended_buckets  []int
-	host_plan            HostMemoryPlan
-	kv_pool_plan         KVFamilyPoolPlan
-	from_manifest        bool
+	host_plan              HostMemoryPlan
+	kv_pool_plan           KVFamilyPoolPlan
+	hw_fingerprint         string
+	recommended_loop_depth int
+	from_manifest          bool
 }
 
 fn safetensors_dtype_bytes(dtype string) u64 {
@@ -238,6 +240,59 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	}
 	rec_buckets := recommend_buckets(cfg.max_batch_size, cfg.mtp_draft_tokens)
 	host_plan := plan_host_memory(card_gib, ple_file_bytes)
+	hw_spec := probe_hardware_live(0, hbm_bw_gbs) or {
+		mut fallback_hw := HardwareSpec{
+			arch:              'offline'
+			device_name:       'plan_${card_gib:.1f}GiB'
+			mem_bw_gbs:        hbm_bw_gbs
+			mem_bw_overridden: hbm_bw_gbs > 0.0
+			source:            'plan_fallback'
+		}
+		fallback_hw.fingerprint = hardware_spec_fingerprint(fallback_hw, 'plan_vram=${card_gib:.2f}')
+		fallback_hw
+	}
+	max_loops := if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }
+	mut rec_loop_depth := 1
+	if max_loops > 1 {
+		n_heads := max_loops - 1
+		mut raw_w := [][]f64{cap: n_heads}
+		mut raw_b := []f64{cap: n_heads}
+		mut thresholds := []f64{cap: n_heads}
+		for t := 0; t < n_heads; t++ {
+			raw_w << [1.2, 0.8, 1.0, 0.6]
+			raw_b << (0.4 - 0.35 * f64(t))
+			thresholds << 0.5
+		}
+		if router := new_pass1_depth_router(2, max_loops, raw_w, raw_b, [0.25, 0.5, 0.25, 0.5],
+			[0.5, 0.5, 0.5, 0.5], thresholds) {
+			spare_ratio := if card_gib > 0.0 {
+				raw_sr := spare / card_gib
+				if raw_sr < -1.0 {
+					-1.0
+				} else if raw_sr > 1.0 {
+					1.0
+				} else {
+					raw_sr
+				}
+			} else {
+				0.0
+			}
+			ctx_norm := if cfg.max_seq_len > 0 {
+				raw_cn := f64(cfg.max_seq_len) / 131072.0
+				if raw_cn > 1.0 { 1.0 } else { raw_cn }
+			} else {
+				0.25
+			}
+			depth_sig := if cfg.loop_cd_enabled {
+				(1.0 - f64(cfg.loop_cd_conf_thresh)) + ctx_norm
+			} else {
+				0.5 + ctx_norm
+			}
+			if dec := router.route_pass1([spare_ratio, depth_sig, spare_ratio, ctx_norm], 2) {
+				rec_loop_depth = dec.selected_depth
+			}
+		}
+	}
 
 	return PlanReport{
 		weights_gib: weights_gib
@@ -263,6 +318,8 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 		recommended_buckets: rec_buckets
 		host_plan: host_plan
 		kv_pool_plan: kv_pool_plan
+		hw_fingerprint: hw_spec.fingerprint
+		recommended_loop_depth: rec_loop_depth
 		from_manifest: from_manifest
 	}
 }
@@ -359,5 +416,7 @@ pub fn print_plan(r PlanReport, cfg config.RuntimeConfig) {
 	println('  spare     : ${r.spare_gib:.2f} GiB (card=${r.card_gib:.2f} GiB, fits=${r.fits})')
 	println('  buckets   : ${r.buckets} (recommended=${r.recommended_buckets})')
 	println('  host_ram  : avail=${r.host_plan.mem_available_gib:.1f} GiB effective=${r.host_plan.effective_avail_gib:.1f} GiB low_ram_offload=${r.host_plan.recommend_low_ram_offload} prefill_rows=${r.host_plan.recommended_prefill_rows}')
+	println('  hw_fp     : ${r.hw_fingerprint}')
+	println('  loop_depth: ${r.recommended_loop_depth}/${cfg.loop_passes}')
 	println('  roofline  : 0k=${r.roofline_0k_tps:.1f} | 64k=${r.roofline_64k_tps:.1f} | max=${r.roofline_max_tps:.1f} step/s')
 }

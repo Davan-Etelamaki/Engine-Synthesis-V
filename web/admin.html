@@ -4753,6 +4753,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 }
 #img_canvas_minimap.visible { display: block; }
 #img_layers_preview,
+#img_stroke_overlay,
 #img_zones_overlay {
 	position: absolute;
 	inset: 0;
@@ -4761,9 +4762,22 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	pointer-events: none;
 }
 #img_layers_preview { z-index: 1; }
-#img_shape_overlay { z-index: 2; }
-#img_mask_canvas { z-index: 3; }
-#img_zones_overlay { z-index: 4; }
+#img_stroke_overlay { z-index: 2; }
+#img_shape_overlay { z-index: 3; }
+#img_mask_canvas { z-index: 4; }
+#img_zones_overlay { z-index: 5; }
+.md-remote-img-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin: 3px 0;
+	font-size: 11px;
+}
+.md-link-host {
+	font-size: 11px;
+	color: var(--warn, #f59e0b);
+	font-family: var(--font-mono, monospace);
+}
 .img-studio-layer-row,
 .img-studio-zone-row {
 	display: grid;
@@ -6372,6 +6386,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_dock_sel_rect" type="button" class="img-studio-dock-btn" data-pc-tool="sel_rect" title="Rectangle selection (GPU sel.shape rect)">Rect</button>
 								<button id="img_dock_sel_ellipse" type="button" class="img-studio-dock-btn" data-pc-tool="sel_ellipse" title="Ellipse selection (GPU sel.shape ellipse)">Ellipse</button>
 								<button id="img_dock_sel_lasso" type="button" class="img-studio-dock-btn" data-pc-tool="sel_lasso" title="Polygon lasso selection (click vertices, double-click or click start to close)">Lasso</button>
+								<button id="img_dock_sel_magnetic" type="button" class="img-studio-dock-btn" data-pc-tool="sel_magnetic" title="Magnetic Lasso: live-wire edge-snapping selection (click anchors, double-click or click start to close)">Magnetic</button>
 								<button id="img_dock_sel_wand" type="button" class="img-studio-dock-btn" data-pc-tool="sel_wand" title="Magic Wand color selection (GPU sel.wand)">Wand</button>
 								<button id="img_dock_sel_color" type="button" class="img-studio-dock-btn" data-pc-tool="sel_color" title="Color Range selection (click pixel, GPU sel.color_range)">Color</button>
 								<button id="img_dock_sel_subject" type="button" class="img-studio-dock-btn" data-pc-tool="sel_subject" title="1-click GPU Subject Selection (sel.subject)">Subject</button>
@@ -6382,6 +6397,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_dock_eraser" type="button" class="img-studio-dock-btn" data-pc-tool="pc_eraser" title="Eraser Brush (GPU draw.stroke eraser)">Eraser</button>
 								<button id="img_dock_clone" type="button" class="img-studio-dock-btn" data-pc-tool="pc_clone" title="Clone Stamp (Alt+Click sets source, GPU draw.clone)">Clone</button>
 								<button id="img_dock_heal" type="button" class="img-studio-dock-btn" data-pc-tool="pc_heal" title="Healing Brush (Alt+Click sets source, GPU draw.heal)">Heal</button>
+								<button id="img_dock_spot_heal" type="button" class="img-studio-dock-btn" data-pc-tool="pc_spot_heal" title="Spot Heal: stroke blemish to auto-fill (clean.spot_heal)">Spot Heal</button>
+								<button id="img_dock_content_aware" type="button" class="img-studio-dock-btn" data-pc-tool="pc_content_aware" title="Content-Aware Fill active selection/mask (clean.content_aware_fill)">Content Fill</button>
+								<button id="img_dock_history_brush" type="button" class="img-studio-dock-btn" data-pc-tool="pc_history_brush" title="History Restore Brush: paint pixels back from any prior undo or saved snapshot">History Brush</button>
 								<button id="img_dock_dodge_burn" type="button" class="img-studio-dock-btn" data-pc-tool="pc_dodge_burn" title="Dodge / Burn brush (GPU draw.dodge_burn)">Dodge/Burn</button>
 								<button id="img_dock_fill" type="button" class="img-studio-dock-btn" data-pc-tool="pc_fill" title="Bucket Fill (GPU draw.fill flood)">Fill</button>
 								<button id="img_dock_gradient" type="button" class="img-studio-dock-btn" data-pc-tool="pc_gradient" title="Gradient drag start to end (GPU draw.gradient)">Gradient</button>
@@ -6392,6 +6410,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_dock_crop" type="button" class="img-studio-dock-btn" data-pc-tool="pc_crop" title="Interactive Crop drag box (xform.crop)">Crop</button>
 								<button id="img_dock_transform" type="button" class="img-studio-dock-btn" data-pc-tool="pc_transform" title="Flip, Rotate, Scale &amp; Skew (xform.basic)">Transform</button>
 								<button id="img_dock_perspective" type="button" class="img-studio-dock-btn" data-pc-tool="pc_perspective" title="4-corner Perspective Warp (GPU xform.perspective)">Perspective</button>
+								<button id="img_dock_mesh_warp" type="button" class="img-studio-dock-btn" data-pc-tool="pc_mesh_warp" title="Bicubic Mesh Warp presets (xform.mesh_warp)">Mesh Warp</button>
 								<button id="img_dock_liquify" type="button" class="img-studio-dock-btn" data-pc-tool="pc_liquify" title="Liquify Push/Bloat/Pinch/Swirl strokes (GPU xform.liquify)">Liquify</button>
 							</div>
 						</div>
@@ -6456,6 +6475,19 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<label>Radius <input id="img_pc_liq_radius" type="number" min="0.03" max="0.6" step="0.02" value="0.18"></label>
 								<label>Strength <input id="img_pc_liq_strength" type="number" min="0.05" max="1" step="0.05" value="0.6"></label>
 							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="magnetic">
+								<label>Snap R <input id="img_pc_mag_radius" type="number" min="2" max="24" step="1" value="8"></label>
+								<span id="img_pc_mag_hint" class="meta mono">Click edge anchors &middot; dbl-click to close</span>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="history_brush">
+								<label>Source <select id="img_pc_hist_source" aria-label="History Restore Brush source state"></select></label>
+								<span id="img_pc_hist_info" class="meta mono">Select prior undo or snapshot</span>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="mesh_warp">
+								<label>Preset <select id="img_pc_warp_preset"><option value="arc">Arc</option><option value="bulge">Bulge</option><option value="flag">Flag</option><option value="wave">Wave</option><option value="fish">Fish</option><option value="rise">Rise</option><option value="inflate">Inflate</option><option value="twist">Twist</option></select></label>
+								<label>Bend <input id="img_pc_warp_bend" type="number" min="-1" max="1" step="0.05" value="0.35"></label>
+								<button id="img_pc_warp_apply" type="button" class="sm primary">Apply Warp</button>
+							</div>
 						</div>
 
 						<!-- Canvas Stage -->
@@ -6463,6 +6495,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<div id="img_canvas_stage" class="img-studio-canvas-stage">
 								<canvas id="img_canvas" width="512" height="512"></canvas>
 								<canvas id="img_layers_preview" width="512" height="512"></canvas>
+								<canvas id="img_stroke_overlay" class="img-studio-mask-overlay" width="512" height="512"></canvas>
 								<canvas id="img_shape_overlay" class="img-studio-mask-overlay" width="512" height="512"></canvas>
 								<canvas id="img_mask_canvas" class="img-studio-mask-overlay" width="512" height="512"></canvas>
 								<canvas id="img_zones_overlay" width="512" height="512"></canvas>

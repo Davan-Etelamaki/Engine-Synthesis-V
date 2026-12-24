@@ -111,3 +111,30 @@ fn test_validate_plan_fits_and_rejects_oversized() {
 	}
 	assert failed
 }
+
+fn test_compute_plan_hw_fingerprint_and_loop_depth_routing() {
+	base_cfg := config.RuntimeConfig{
+		max_batch_size: 4
+		contexts:       4
+		max_seq_len:    65536
+		page_size:      256
+		kv_codec:       'nvfp4'
+		loop_passes:    1
+	}
+	rep1 := compute_plan(base_cfg, 96.0, 1792.0)
+	rep1_bw := compute_plan(base_cfg, 96.0, 1008.0)
+	assert rep1.hw_fingerprint.len == 64
+	assert rep1_bw.hw_fingerprint.len == 64
+	assert rep1.hw_fingerprint != rep1_bw.hw_fingerprint
+	assert rep1.recommended_loop_depth == 1
+
+	// Looped-depth model routes pass-1 depth via Pass1DepthRouter in [1..loop_passes].
+	mut looped_cfg := base_cfg
+	looped_cfg.loop_passes = 4
+	rep_spacious := compute_plan(looped_cfg, 256.0, 1792.0)
+	assert rep_spacious.recommended_loop_depth >= 1 && rep_spacious.recommended_loop_depth <= 4
+
+	rep_tight := compute_plan(looped_cfg, 48.0, 1792.0)
+	assert rep_tight.recommended_loop_depth >= 1 && rep_tight.recommended_loop_depth <= 4
+	assert rep_tight.recommended_loop_depth <= rep_spacious.recommended_loop_depth
+}

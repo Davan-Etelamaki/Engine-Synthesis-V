@@ -561,3 +561,73 @@ fn test_plan_cognition_step_gate_readout_requires_both_nonempty_inputs() {
 		assert plan.gate_readout_scores.len == 0
 	}
 }
+
+fn test_cognition_policy_guard_retrieval_sketch_standalone_and_fail_closed() {
+	// Standalone retrieval_sketch_enabled works cleanly with PDF/Unicode consensus.
+	res := cognition_policy_guard(CognitionPolicyGuardConfig{
+		retrieval_sketch_enabled: true
+		sketch_capacity:          4
+		sketch_documents:         ['o\uFB03ce 東京タワー']
+		sketch_probe_term:        'office'
+		sketch_top_k:             2
+		consensus_samples:        ['o\uFB03ce', 'Office!', '  office  ']
+		consensus_cfg:            ConsensusInvariantConfig{
+			max_risk:            0.25
+			min_modal_dominance: 0.75
+			min_sample_count:    3
+			require_non_empty:   true
+		}
+	}) or {
+		assert false, 'standalone retrieval_sketch_enabled failed: ${err}'
+		return
+	}
+	assert res.sketch_probe_count == 2
+	assert res.guarded_consensus.accepted
+	assert res.guarded_consensus.consensus.cluster_count == 1
+
+	// sketch_capacity == 0 is valid (skips heavy-hitters sketch while keeping recall/RRF/consensus active).
+	zero_cap := cognition_policy_guard(CognitionPolicyGuardConfig{
+		retrieval_sketch_enabled: true
+		sketch_capacity:          0
+	}) or {
+		assert false, 'sketch_capacity=0 should not error: ${err}'
+		return
+	}
+	assert zero_cap.sketch_total_observations == 0
+
+	// Negative sketch_capacity must fail closed.
+	mut neg_failed := false
+	_ := cognition_policy_guard(CognitionPolicyGuardConfig{
+		retrieval_sketch_enabled: true
+		sketch_capacity:          -1
+	}) or {
+		neg_failed = err.msg().contains('sketch_capacity')
+		CognitionPolicyGuardResult{}
+	}
+	assert neg_failed
+}
+
+fn test_plan_cognition_step_gauge_empty_tensors_skip_cleanly() {
+	// Gauge groups enabled with empty g1/g2/g3 tensors must skip equilibration rather than
+	// calling equilibrate_g{1,2,3} on zero-length inputs (kills len > 0 -> len >= 0 mutants).
+	plan := plan_cognition_step(CognitionStepConfig{
+		loop_gear: CognitionLoopGearConfig{
+			enabled:      true
+			gauge_groups: [
+				GaugeGroup.g1_rmsnorm_linear,
+				GaugeGroup.g2_rope_qk_pair,
+				GaugeGroup.g3_lora_conjugation,
+			]
+		}
+	}) or {
+		assert false, 'empty gauge tensors must skip cleanly: ${err}'
+		return
+	}
+	assert plan.gauge_report.g1_applied
+	assert plan.gauge_report.g2_applied
+	assert plan.gauge_report.g3_applied
+	assert plan.g1_gamma.len == 0
+	assert plan.g2_q.len == 0
+	assert plan.g2_k.len == 0
+	assert plan.g3_lora_a.len == 0
+}

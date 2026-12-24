@@ -224,6 +224,79 @@ pub fn top_p_lower_bound_filter_f32(probs []f32, top_p f32) []int {
 	return kept
 }
 
+// filter_top_p_nucleus_f32 performs exact CPU/fallback top-p nucleus filtering using
+// top_p_lower_bound_filter_f32 as a mathematically lossless pre-filter before sorting
+// only the surviving candidates. Returns (renormalized_probs, nucleus_indices).
+pub fn filter_top_p_nucleus_f32(probs []f32, top_p f32) ([]f32, []int) {
+	if probs.len == 0 {
+		return []f32{}, []int{}
+	}
+	candidates := top_p_lower_bound_filter_f32(probs, top_p)
+	if candidates.len == 0 {
+		return []f32{}, []int{}
+	}
+	mut sum := f32(0.0)
+	for p in probs {
+		if p == p && p > f32(0.0) {
+			sum += p
+		}
+	}
+	if sum <= f32(0.0) {
+		mut out := []f32{len: probs.len}
+		out[candidates[0]] = f32(1.0)
+		return out, [candidates[0]]
+	}
+	clamped_p := if top_p <= f32(0.0) {
+		f32(0.0)
+	} else if top_p > f32(1.0) {
+		f32(1.0)
+	} else {
+		top_p
+	}
+	mut sorted := candidates.clone()
+	sorted.sort_with_compare(fn [probs] (a &int, b &int) int {
+		pa := probs[*a]
+		pb := probs[*b]
+		if pa > pb {
+			return -1
+		}
+		if pa < pb {
+			return 1
+		}
+		if *a < *b {
+			return -1
+		}
+		if *a > *b {
+			return 1
+		}
+		return 0
+	})
+	target_mass := clamped_p * sum
+	mut nucleus := []int{cap: sorted.len}
+	mut acc := f32(0.0)
+	for idx in sorted {
+		p := probs[idx]
+		if p != p || p <= f32(0.0) {
+			continue
+		}
+		nucleus << idx
+		acc += p
+		if acc >= target_mass {
+			break
+		}
+	}
+	if nucleus.len == 0 {
+		nucleus << sorted[0]
+		acc = if probs[sorted[0]] > f32(0.0) { probs[sorted[0]] } else { f32(1.0) }
+	}
+	mut out := []f32{len: probs.len}
+	inv_acc := f32(1.0) / acc
+	for idx in nucleus {
+		out[idx] = probs[idx] * inv_acc
+	}
+	return out, nucleus
+}
+
 pub struct PointMassVerifyResult {
 pub:
 	accepted     bool
@@ -634,9 +707,10 @@ pub fn (b &SpecTreeBuilder) build(rank_probs []f64) []SpecTreeNode {
 		for i := 1; i < frontier.len; i++ {
 			a := frontier[i]
 			c := frontier[best_i]
+			ap := a.parent
+			cp := c.parent
 			if a.survival > c.survival || (a.survival == c.survival && (a.depth < c.depth
-				|| (a.depth == c.depth && (a.parent < c.parent
-				|| (a.parent == c.parent && a.rank < c.rank))))) {
+				|| (a.depth == c.depth && (ap < cp || (ap == cp && a.rank < c.rank))))) {
 				best_i = i
 			}
 		}

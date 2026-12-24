@@ -291,6 +291,17 @@ fn test_fail_closed_invalid_inputs_and_bottleneck_autotune_wiring() {
 	an := analyze_bottlenecks(hw, wp, '', '', 'autotune') or { panic(err) }
 	assert an.counterfactual != 'baseline'
 	assert an.regimes.len >= 12
+	assert an.autotune.enabled
+	assert an.autotune.fingerprint.len == 64
+	assert an.autotune.selected_cf == an.counterfactual
+	assert an.autotune.decisions.len == 5
+	assert an.autotune.accepted_knobs['cf'] == an.counterfactual
+	rep_txt := format_bottleneck_report(an, []ReconciliationRow{})
+	assert rep_txt.contains('Spread-Gated Autotune Recommendations')
+	assert rep_txt.contains('HW-FP    : ${hw.fingerprint}')
+	rep_json := format_bottleneck_json(an, []ReconciliationRow{})
+	assert rep_json.contains('"autotune"')
+	assert rep_json.contains('"selected_cf"')
 }
 
 fn test_baseline_spread_direct() {

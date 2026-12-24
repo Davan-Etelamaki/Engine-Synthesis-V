@@ -99,3 +99,133 @@ fn test_radix_insert_and_match_prefix_with_keys_u64() {
 	assert m_part.matched_tokens == 2
 	assert m_part.page_ids == [10]
 }
+
+fn test_match_prefix_full_tier_only_minus_one_node_index_no_oob() {
+	mut pt := new_page_table(8, 2, false, false)
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = true
+	rt.tier_pt = &pt
+
+	toks := [u32(50), 51]
+	ph := chain_page_hash(rt.salt_hash(), hash_token_block_salted(toks, rt.salt_hash()))
+	pt.ram_pages[ph] = ArchivedPage{
+		phash:     ph
+		tier:      .ram
+		tok_count: 2
+		byte_len:  8
+		data:      [u8(1), 2, 3, 4, 5, 6, 7, 8]
+	}
+
+	// VRAM has 0 matching nodes; tier extension appends -1 to node_indices.
+	// Must not panic indexing rt.nodes[-1].
+	res := rt.match_prefix_full(toks, 2)
+	assert res.matched_tokens == 2
+	assert res.node_indices == [-1]
+}
+
+fn test_gdsf_evict_compacted_node_emits_all_pages_and_drop_offloaded_guard() {
+	mut rt := new_radix_tree()
+	leaf := rt.insert_prefix_with_state([u32(70), 71, 72, 73], [301, 302], 2, -1, 0)
+	assert leaf > 0
+	assert rt.cached_pages() == 2
+
+	comp := rt.compact_interior_checkpoints()
+	assert comp.compacted_nodes == 1
+	assert rt.nodes[leaf].compacted_page_ids == [301]
+
+	// drop_offloaded_node must never drop a node with non-empty compacted_page_ids.
+	saved_pid := rt.nodes[leaf].page_id
+	rt.nodes[leaf].page_id = -1
+	rt.drop_offloaded_node(leaf)
+	assert rt.nodes[leaf].alive
+	assert rt.nodes[leaf].compacted_page_ids == [301]
+	rt.nodes[leaf].page_id = saved_pid
+
+	// GDSF eviction must emit both compacted page 301 and leaf page 302,
+	// clear compacted_page_ids, and decrement total_pages to 0.
+	res := rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert res.victims.len == 2
+	mut pids := res.victims.map(it.page_id)
+	pids.sort()
+	assert pids == [301, 302]
+	assert rt.nodes[leaf].compacted_page_ids.len == 0
+	assert rt.cached_pages() == 0
+}
+
+fn test_portfolio_evict_respects_fence_epoch_and_preserves_interior_demand() {
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = true
+
+	leaf1 := rt.insert_prefix_with_state([u32(80), 81, 82, 83], [401, 402], 2, -1, 0)
+	leaf2 := rt.insert_prefix_with_state([u32(90), 91], [403], 2, -1, 0)
+	parent_idx := rt.nodes[leaf1].parent
+	assert parent_idx > 0
+
+	// Populate demand_mask on parent_idx, leaf1, and leaf2.
+	_ = rt.match_prefix_full([u32(80), 81, 82, 83], 2)
+	_ = rt.match_prefix_full([u32(90), 91], 2)
+	mut parent_mask_before := u64(0)
+	for entry in rt.portfolio.entries {
+		if entry.id == parent_idx {
+			parent_mask_before = entry.demand_mask
+		}
+	}
+	assert parent_mask_before != 0
+
+	// Make leaf1 look strictly older/cheaper than leaf2, but fence leaf1 on epoch 10.
+	rt.nodes[leaf1].last_access = 1
+	rt.nodes[leaf2].last_access = 100
+	assert rt.set_node_fence_epoch(leaf1, 10)
+
+	ev_pages, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev_pages == [403], 'fenced leaf1 must not be evicted; leaf2 must be evicted instead'
+	assert rt.nodes[leaf1].alive && rt.nodes[leaf1].page_id == 402
+
+	// Interior parent_idx must still retain its demand_mask history in rt.portfolio.entries,
+	// while evicted leaf2 must be removed.
+	mut found_parent := false
+	mut found_leaf2 := false
+	for entry in rt.portfolio.entries {
+		if entry.id == parent_idx {
+			found_parent = true
+			assert entry.demand_mask == parent_mask_before
+		}
+		if entry.id == leaf2 {
+			found_leaf2 = true
+		}
+	}
+	assert found_parent, 'interior node demand_mask history was wiped by portfolio eviction'
+	assert !found_leaf2, 'evicted leaf2 should be removed from portfolio entries'
+}
+
+fn test_gdsf_evict_clears_ckpt_recycles_leaf_and_refuses_compacted_single_hash_offload() {
+	// 1. Direct evict_vram_gdsf must clear gdn_checkpoint_id/photon_coarse_len and
+	//    unlink/recycle non-offloaded leaves into free_nodes (zero zombie leaves).
+	mut rt := new_radix_tree()
+	leaf := rt.insert_prefix_with_state([u32(110), 111], [501], 2, 42, 6)
+	assert leaf > 0
+	assert rt.nodes[leaf].gdn_checkpoint_id == 42 && rt.nodes[leaf].photon_coarse_len == 6
+	res := rt.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert res.victims.len == 1 && res.victims[0].page_id == 501 && res.victims[0].gdn_checkpoint_id == 42
+	assert rt.nodes[leaf].gdn_checkpoint_id == -1 && rt.nodes[leaf].photon_coarse_len == 0
+	assert !rt.nodes[leaf].alive, 'non-offloaded evicted leaf must be unlinked and recycled, not left as zombie'
+	assert leaf in rt.free_nodes
+	assert rt.nodes[0].children.len == 0
+
+	// 2. evict_vram_lru_to_offload on a compacted (span_blocks > 1) node must emit all
+	//    pages and refuse single-hash offload (offloaded_phash == 0, offloaded_to_ram == false).
+	mut rt2 := new_radix_tree()
+	cleaf := rt2.insert_prefix_with_state([u32(120), 121, 122, 123], [601, 602], 2, 77, 4)
+	comp := rt2.compact_interior_checkpoints()
+	assert comp.compacted_nodes == 1 && rt2.nodes[cleaf].size_pages > 1
+	victims := rt2.evict_vram_lru_to_offload(1, fn (nidx int, bh u64) u64 {
+		return if bh != 0 { bh } else { u64(99) }
+	})
+	assert victims.len == 2
+	mut vpids := victims.map(it.page_id)
+	vpids.sort()
+	assert vpids == [601, 602]
+	assert rt2.nodes[cleaf].gdn_checkpoint_id == -1 && rt2.nodes[cleaf].photon_coarse_len == 0
+	assert rt2.nodes[cleaf].offloaded_phash == 0 && !rt2.nodes[cleaf].offloaded_to_ram
+	assert rt2.cached_pages() == 0
+}

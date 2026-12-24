@@ -45,11 +45,29 @@ pub mut:
 	watchdog           CoherenceWatchdog = new_coherence_watchdog()
 	control_slot       SeqlockControlSlot
 	seal_slot          SealWindowSlot
+	journal            IntentJournal
 	mu                 &sync.Mutex = sync.new_mutex()
 }
 
 pub fn new_recovery_manager(backup_dir string) RecoveryManager {
 	dir := if backup_dir.trim_space().len > 0 { backup_dir } else { '/tmp/es_quarantine' }
+	return new_recovery_manager_durable(dir, '') or {
+		RecoveryManager{
+			backup_dir:       dir
+			faults:           []FaultRecord{}
+			quarantined_jobs: map[int]FaultRecord{}
+			watchdog:         new_coherence_watchdog()
+			control_slot:     new_seqlock_control_slot()
+			seal_slot:        new_seal_window_slot()
+			mu:               sync.new_mutex()
+		}
+	}
+}
+
+// Creates a RecoveryManager backed by a durable on-disk WAL intent journal.
+fn new_recovery_manager_durable(backup_dir string, journal_path string) !RecoveryManager {
+	dir := if backup_dir.trim_space().len > 0 { backup_dir } else { '/tmp/es_quarantine' }
+	journal := new_intent_journal(journal_path)!
 	return RecoveryManager{
 		backup_dir:       dir
 		faults:           []FaultRecord{}
@@ -57,6 +75,7 @@ pub fn new_recovery_manager(backup_dir string) RecoveryManager {
 		watchdog:         new_coherence_watchdog()
 		control_slot:     new_seqlock_control_slot()
 		seal_slot:        new_seal_window_slot()
+		journal:          journal
 		mu:               sync.new_mutex()
 	}
 }
@@ -112,6 +131,9 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 		r.last_sealed_gen = guard.claimed_gen
 	}
 	action := decide_recovery(stage)
+	tx_id := r.journal.begin_intent(.fault_job, 'job:${job_id}:${stage}', []u8{}, message.bytes()) or {
+		u64(0)
+	}
 	rec := FaultRecord{
 		job_id: job_id
 		stage: stage
@@ -136,17 +158,33 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 		.graceful_drain {}
 		.reap_job {
 			if job_id >= 0 {
-				wd := r.watchdog.observe_step(u32(job_id), stage == 'spec_verify', false)
-				if wd.triggered && wd.rollback_allowed {
-					rewound := r.watchdog.rewind(1)
-					r.watchdog_rollbacks += rewound
-				}
 				r.quarantined_jobs[job_id] = rec
 			}
 		}
 	}
 	r.job_faults++
+	if tx_id != 0 {
+		r.journal.commit_intent(tx_id) or {}
+		if r.journal.durable_writes >= 64 && r.journal.durable_writes % 64 == 0 {
+			_ = r.journal.compact() or { CompactionStats{} }
+		}
+	}
 	return rec
+}
+
+// observe_decoded_token feeds a real decoded token and speculative acceptance
+// outcome into the O(1) CoherenceWatchdog, applying bounded rollback if tripped.
+pub fn (mut r RecoveryManager) observe_decoded_token(tok_id u32, is_spec bool, accepted bool) WatchdogDecision {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	wd := r.watchdog.observe_step(tok_id, is_spec, accepted)
+	if wd.triggered && wd.rollback_allowed {
+		rewound := r.watchdog.rewind(1)
+		r.watchdog_rollbacks += rewound
+	}
+	return wd
 }
 
 pub fn (mut r RecoveryManager) is_job_quarantined(job_id int) bool {
@@ -158,10 +196,9 @@ pub fn (mut r RecoveryManager) is_job_quarantined(job_id int) bool {
 }
 
 pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
+	mut should_compact := false
 	r.mu.@lock()
-	defer {
-		r.mu.unlock()
-	}
+	tx_id := r.journal.begin_intent(.clear_fault, 'job:${job_id}', []u8{}, []u8{}) or { u64(0) }
 	r.quarantined_jobs.delete(job_id)
 	if r.seal_slot.try_bump_generation() {
 		r.last_sealed_gen = r.seal_slot.generation()
@@ -169,20 +206,41 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 	if r.quarantined_jobs.len == 0 {
 		r.watchdog.reset()
 	}
+	if tx_id != 0 {
+		r.journal.commit_intent(tx_id) or {}
+		should_compact = r.journal.durable_writes >= 64 && r.journal.durable_writes % 64 == 0
+	}
+	r.mu.unlock()
+	if should_compact {
+		_ = r.compact_intent_journal() or { CompactionStats{} }
+	}
 }
 
 pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int) !(string, draft.MmapStore) {
 	backup_dir := r.backup_dir
+	r.mu.@lock()
+	tx_id := r.journal.begin_intent(.quarantine_file, path, path.bytes(), backup_dir.bytes()) or {
+		u64(0)
+	}
+	r.mu.unlock()
 	mut quarantined := ''
 	if os.exists(path) {
 		quarantined = quarantine_corrupt_file(path, backup_dir) or {
 			eprintln('[recovery] quarantine_corrupt_file failed for ${path} -> ${backup_dir}: ${err}')
+			if tx_id != 0 {
+				r.mu.@lock()
+				r.journal.abort_intent(tx_id, 'quarantine_mv_failed') or {}
+				r.mu.unlock()
+			}
 			return err
 		}
 	}
 	store := draft.open_mmap_file(path, cap) or {
 		eprintln('[recovery] open_mmap_file failed after quarantine for ${path} (quarantined=${quarantined}): ${err}')
 		r.mu.@lock()
+		if tx_id != 0 {
+			r.journal.abort_intent(tx_id, 'reopen_failed') or {}
+		}
 		r.mmap_quarantines++
 		r.append_fault_locked(FaultRecord{
 			job_id: -1
@@ -194,6 +252,9 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 		return err
 	}
 	r.mu.@lock()
+	if tx_id != 0 {
+		r.journal.commit_intent(tx_id) or {}
+	}
 	r.mmap_quarantines++
 	r.append_fault_locked(FaultRecord{
 		job_id: -1
@@ -203,6 +264,14 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 	})
 	r.mu.unlock()
 	return quarantined, store
+}
+
+fn (mut r RecoveryManager) compact_intent_journal() !CompactionStats {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	return r.journal.compact()
 }
 
 pub fn (mut r RecoveryManager) handle_graph_capture_failure(err_msg string) FaultRecord {

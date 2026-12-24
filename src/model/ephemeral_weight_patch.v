@@ -178,6 +178,55 @@ fn (p &EphemeralWeightPatch) total_edits() int {
 	return n
 }
 
+fn free_ephemeral_layer_dev(p &EphemeralWeightPatch, mut lp EphemeralLayerPatch) {
+	p.invalidate_captured_before_free()
+	if lp.d_units != unsafe { nil } {
+		cuda.free_device(lp.d_units)
+		lp.d_units = unsafe { nil }
+	}
+	if lp.d_sg != unsafe { nil } {
+		cuda.free_device(lp.d_sg)
+		lp.d_sg = unsafe { nil }
+	}
+	if lp.d_mug != unsafe { nil } {
+		cuda.free_device(lp.d_mug)
+		lp.d_mug = unsafe { nil }
+	}
+	if lp.d_sd != unsafe { nil } {
+		cuda.free_device(lp.d_sd)
+		lp.d_sd = unsafe { nil }
+	}
+}
+
+fn upload_ephemeral_layer_dev(p &EphemeralWeightPatch, mut lp EphemeralLayerPatch) bool {
+	n := lp.units.len
+	sz := u64(n) * 4
+	mut ok := false
+	defer {
+		if !ok {
+			free_ephemeral_layer_dev(p, mut lp)
+		}
+	}
+	lp.d_units = cuda.malloc_device(sz) or { return false }
+	lp.d_sg = cuda.malloc_device(sz) or { return false }
+	lp.d_mug = cuda.malloc_device(sz) or { return false }
+	lp.d_sd = cuda.malloc_device(sz) or { return false }
+	if cuda.memcpy_sync(lp.d_units, lp.units.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
+		return false
+	}
+	if cuda.memcpy_sync(lp.d_sg, lp.scale_gate.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
+		return false
+	}
+	if cuda.memcpy_sync(lp.d_mug, lp.mix_up_to_gate.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
+		return false
+	}
+	if cuda.memcpy_sync(lp.d_sd, lp.scale_down.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
+		return false
+	}
+	ok = true
+	return true
+}
+
 pub fn (mut p EphemeralWeightPatch) apply_mlp_layer(layer_idx int, gate_buf voidptr, up_buf voidptr, out_buf voidptr, rows int, inter_dim int, stream cuda.Stream) int {
 	if !p.active || rows <= 0 {
 		return 0
@@ -190,22 +239,7 @@ pub fn (mut p EphemeralWeightPatch) apply_mlp_layer(layer_idx int, gate_buf void
 		return 0
 	}
 	if !lp.uploaded {
-		n := lp.units.len
-		sz := u64(n) * 4
-		lp.d_units = cuda.malloc_device(sz) or { return -1 }
-		lp.d_sg = cuda.malloc_device(sz) or { return -1 }
-		lp.d_mug = cuda.malloc_device(sz) or { return -1 }
-		lp.d_sd = cuda.malloc_device(sz) or { return -1 }
-		if cuda.memcpy_sync(lp.d_units, lp.units.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
-			return -1
-		}
-		if cuda.memcpy_sync(lp.d_sg, lp.scale_gate.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
-			return -1
-		}
-		if cuda.memcpy_sync(lp.d_mug, lp.mix_up_to_gate.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
-			return -1
-		}
-		if cuda.memcpy_sync(lp.d_sd, lp.scale_down.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
+		if !upload_ephemeral_layer_dev(&p, mut lp) {
 			return -1
 		}
 		lp.uploaded = true

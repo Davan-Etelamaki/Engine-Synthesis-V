@@ -342,3 +342,54 @@ fn test_controller_sampling_tree_pipeline_wired() {
 	out2 := sc.execute_pipeline_mode(req, mut sam) or { panic(err) }
 	assert !out2.sampling_tree.verdict_applied
 }
+
+fn test_filter_top_p_nucleus_f32_lossless_parity_with_full_sort() {
+	mut probs := []f32{len: 100, init: f32(0.04 / 96.0)}
+	probs[0] = f32(0.45)
+	probs[1] = f32(0.30)
+	probs[2] = f32(0.15)
+	probs[3] = f32(0.06)
+
+	for tp in [f32(0.0), f32(0.50), f32(0.85), f32(0.90), f32(0.95), f32(1.0)] {
+		got_probs, got_idx := filter_top_p_nucleus_f32(probs, tp)
+		// Naive full-vocab sort oracle (no pre-filter).
+		mut all_idx := []int{len: probs.len, init: index}
+		all_idx.sort_with_compare(fn [probs] (a &int, b &int) int {
+			pa := probs[*a]
+			pb := probs[*b]
+			if pa > pb {
+				return -1
+			}
+			if pa < pb {
+				return 1
+			}
+			return if *a < *b { -1 } else if *a > *b { 1 } else { 0 }
+		})
+		mut total := f32(0.0)
+		for p in probs {
+			total += p
+		}
+		mut exp_idx := []int{}
+		mut acc := f32(0.0)
+		for i in all_idx {
+			exp_idx << i
+			acc += probs[i]
+			if acc >= tp * total {
+				break
+			}
+		}
+		assert got_idx == exp_idx, 'top_p=${tp}: got ${got_idx}, want ${exp_idx}'
+		assert got_probs.len == probs.len
+		mut sum_out := f32(0.0)
+		for i in 0 .. probs.len {
+			sum_out += got_probs[i]
+			if i in exp_idx {
+				want_p := probs[i] / acc
+				assert math.abs(f64(got_probs[i] - want_p)) < 1e-6
+			} else {
+				assert got_probs[i] == f32(0.0)
+			}
+		}
+		assert math.abs(f64(sum_out) - 1.0) < 1e-5
+	}
+}

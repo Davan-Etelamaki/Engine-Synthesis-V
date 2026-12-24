@@ -279,7 +279,11 @@ fn query_searxng(searxng_url string, allowed_nets string, query string) ![]Searc
 				} else {
 					''
 				}
-				snippet := if content.len > 500 { content[..500] } else { content }
+				snippet := if content.len > 500 {
+					content[..utf8_safe_floor_idx(content, 500)]
+				} else {
+					content
+				}
 				items << SearchResultItem{
 					title:   title
 					url:     u
@@ -425,16 +429,24 @@ fn parse_ip_net(cidr string) !IpNet {
 	}
 	addr_part := s[..slash].trim_space()
 	prefix_str := s[slash + 1..].trim_space()
-	if prefix_str.len == 0 {
-		return error('missing prefix length')
+	if prefix_str.len == 0 || prefix_str.len > 3 {
+		return error('invalid prefix length')
 	}
 	for ch in prefix_str.bytes() {
 		if ch < `0` || ch > `9` {
 			return error('invalid prefix length')
 		}
 	}
-	prefix := prefix_str.int()
+	mut prefix := prefix_str.int()
 	ip := parse_ip_addr(addr_part)!
+	// If addr_part was an IPv4-mapped IPv6 CIDR (e.g. ::ffff:10.0.0.0/104),
+	// parse_ip_addr unwrapped it to IPv4; adjust /96..128 prefix to IPv4 /0..32.
+	if !ip.is_v6 && addr_part.contains(':') {
+		if prefix < 96 || prefix > 128 {
+			return error('prefix length out of range for IPv4-mapped IPv6 CIDR')
+		}
+		prefix -= 96
+	}
 	max_bits := if ip.is_v6 { 128 } else { 32 }
 	if prefix < 0 || prefix > max_bits {
 		return error('prefix length out of range')
@@ -591,6 +603,10 @@ fn is_ip_global(ip IpAddr) bool {
 	if ip.v6[0] == 0x20 && ip.v6[1] == 0x01 && ip.v6[2] == 0x00 && ip.v6[3] == 0x00 {
 		return false
 	}
+	// IPv6 documentation range 2001:db8::/32 (RFC 3849)
+	if ip.v6[0] == 0x20 && ip.v6[1] == 0x01 && ip.v6[2] == 0x0d && ip.v6[3] == 0xb8 {
+		return false
+	}
 	// Only global unicast 2000::/3 is globally routable
 	return (ip.v6[0] & 0xe0) == 0x20
 }
@@ -699,8 +715,9 @@ fn extract_scheme_and_host(raw_url string) !(string, string) {
 }
 
 pub fn validate_fetch_url(raw_url string, allowed_nets string) !string {
-	_, host := extract_scheme_and_host(raw_url)!
-	ips := resolve_host_ips(host)!
+	norm_url := unwrap_and_normalize_fetch_url(raw_url)!
+	_, host := extract_scheme_and_host(norm_url)!
+	ips := resolve_host_ips_cached(host)!
 	allowed := parse_allowed_nets(allowed_nets)
 	for ip_str in ips {
 		ip := parse_ip_addr(ip_str) or {
@@ -712,37 +729,8 @@ pub fn validate_fetch_url(raw_url string, allowed_nets string) !string {
 }
 
 // ============================================================================
-// HTML Stripping & Block-Page Detection
+// HTML Entity Decoding & Block-Page Detection
 // ============================================================================
-
-fn strip_html_block_tag(src string, tag string) string {
-	lower := src.to_lower()
-	open_pat := '<${tag}'
-	close_pat := '</${tag}>'
-	mut sb := strings.new_builder(src.len)
-	mut pos := 0
-	for pos < src.len {
-		idx := lower.index_after(open_pat, pos) or {
-			sb.write_string(src[pos..])
-			break
-		}
-		// Ensure tag boundary (space, >, /, \t, \n, \r)
-		after_open := idx + open_pat.len
-		if after_open < lower.len {
-			nb := lower[after_open]
-			if nb != `>` && nb != ` ` && nb != `\t` && nb != `\n` && nb != `\r` && nb != `/` {
-				sb.write_string(src[pos..after_open])
-				pos = after_open
-				continue
-			}
-		}
-		sb.write_string(src[pos..idx])
-		sb.write_u8(` `)
-		end_idx := lower.index_after(close_pat, after_open) or { break }
-		pos = end_idx + close_pat.len
-	}
-	return sb.str()
-}
 
 fn decode_html_entities(s string) string {
 	mut sb := strings.new_builder(s.len)
@@ -819,27 +807,6 @@ fn collapse_whitespace(s string) string {
 	}
 	res := sb.str()
 	return res.trim_space()
-}
-
-fn strip_html(raw string) string {
-	mut text := strip_html_block_tag(raw, 'script')
-	text = strip_html_block_tag(text, 'style')
-	text = strip_html_block_tag(text, 'noscript')
-	text = strip_html_block_tag(text, 'svg')
-	// Replace remaining tags with space
-	mut sb := strings.new_builder(text.len)
-	mut in_tag := false
-	for b in text.bytes() {
-		if b == `<` {
-			in_tag = true
-			sb.write_u8(` `)
-		} else if b == `>` && in_tag {
-			in_tag = false
-		} else if !in_tag {
-			sb.write_u8(b)
-		}
-	}
-	return collapse_whitespace(decode_html_entities(sb.str()))
 }
 
 fn extract_page_title(raw string) string {
@@ -965,30 +932,6 @@ pub fn detect_fetch_block(status int, headers map[string]string, raw_html string
 // Web Fetch + Headless Render Ladder (Obscura)
 // ============================================================================
 
-fn resolve_redirect_url(base_url string, location string) string {
-	loc := location.trim_space()
-	loc_lower := loc.to_lower()
-	if loc_lower.starts_with('http://') || loc_lower.starts_with('https://') {
-		return loc
-	}
-	scheme_end := base_url.index('://') or { return loc }
-	scheme := base_url[..scheme_end]
-	if loc.starts_with('//') {
-		return '${scheme}:${loc}'
-	}
-	rest := base_url[scheme_end + 3..]
-	slash_idx := rest.index('/') or { rest.len }
-	origin := base_url[..scheme_end + 3 + slash_idx]
-	if loc.starts_with('/') {
-		return '${origin}${loc}'
-	}
-	last_slash := base_url.last_index('/') or { return '${origin}/${loc}' }
-	if last_slash < scheme_end + 3 {
-		return '${origin}/${loc}'
-	}
-	return base_url[..last_slash + 1] + loc
-}
-
 fn resolve_obscura_bin(cfg WebToolsConfig) string {
 	if cfg.obscura_bin.trim_space().len > 0 {
 		p := cfg.obscura_bin.trim_space()
@@ -1102,29 +1045,59 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		return encode_json_error('invalid_request', 'url is required', map[string]json2.Any{})
 	}
 	obj := raw_any.as_map()
-	url := if uv := obj['url'] {
+	raw_url := if uv := obj['url'] {
 		if uv is json2.Null { '' } else { uv.str().trim_space() }
 	} else {
 		''
 	}
-	if url.len == 0 {
+	if raw_url.len == 0 {
 		return encode_json_error('invalid_request', 'url is required', map[string]json2.Any{})
+	}
+	url := unwrap_and_normalize_fetch_url(raw_url) or {
+		msg := err.msg()
+		code := if msg.starts_with('ssrf_refused:') { 'ssrf_refused' } else { 'fetch_failed' }
+		return encode_json_error(code, 'fetch refused: ${msg}', {
+			'url': json2.Any(redact_url_for_log(raw_url))
+		})
+	}
+	mut cancel_state := new_fetch_cancel_state()
+	check_robots_for_fetch(url, cfg, cancel_state) or {
+		_ = cancel_state.cancel_if_pending()
+		msg := err.msg()
+		if msg.starts_with('ssrf_refused:') {
+			return encode_json_error('ssrf_refused', 'fetch refused: ${msg}', {
+				'url': json2.Any(redact_url_for_log(url))
+			})
+		}
+		if msg.starts_with('robots_disallowed:') {
+			return encode_json_error('robots_disallowed', msg, {
+				'url': json2.Any(redact_url_for_log(url))
+			})
+		}
 	}
 
 	mut cur_url := url
 	mut resp := http.Response{}
 	mut fetch_truncated := false
 	mut got_final := false
+	mut active_token := FetchWriterToken{}
 	for _ in 0 .. web_fetch_max_redirects + 1 {
+		if cancel_state.is_cancelled() {
+			return encode_json_error('fetch_cancelled', 'fetch cancelled', {
+				'url': json2.Any(redact_url_for_log(url))
+			})
+		}
+		active_token = cancel_state.begin_attempt()
 		fetched := fetch_url_pinned_ex(cur_url, cfg.allowed_nets, web_fetch_ua, web_fetch_max_bytes) or {
+			_ = cancel_state.cancel_if_pending()
 			msg := err.msg()
 			if msg.starts_with('ssrf_refused:') {
 				return encode_json_error('ssrf_refused', 'fetch refused: ${msg}', {
-					'url': json2.Any(url)
+					'url': json2.Any(redact_url_for_log(url))
 				})
 			}
 			return encode_json_error('fetch_failed', 'fetch failed: ${msg}', {
-				'url': json2.Any(url)
+				'url': json2.Any(redact_url_for_log(url))
 			})
 		}
 		resp = fetched.resp
@@ -1137,8 +1110,17 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 			}
 			next_url := resolve_redirect_url(cur_url, loc)
 			if cur_url.to_lower().starts_with('https://') && next_url.to_lower().starts_with('http://') {
+				_ = cancel_state.cancel_if_pending()
 				return encode_json_error('ssrf_refused', 'fetch refused: HTTPS to HTTP redirect downgrade blocked', {
-					'url': json2.Any(url)
+					'url': json2.Any(redact_url_for_log(url))
+				})
+			}
+			check_robots_for_fetch(next_url, cfg, cancel_state) or {
+				_ = cancel_state.cancel_if_pending()
+				rmsg := err.msg()
+				rc := if rmsg.starts_with('ssrf_refused:') { 'ssrf_refused' } else { 'robots_disallowed' }
+				return encode_json_error(rc, rmsg, {
+					'url': json2.Any(redact_url_for_log(url))
 				})
 			}
 			cur_url = next_url
@@ -1147,9 +1129,12 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		got_final = true
 		break
 	}
-	if !got_final {
+	safe_url := redact_url_for_log(url)
+	if !got_final || active_token.is_stale() || !active_token.try_commit()
+		|| cancel_state.current_state() != fetch_cancel_committed {
+		_ = cancel_state.cancel_if_pending()
 		return encode_json_error('fetch_failed', 'fetch failed: too many redirects', {
-			'url': json2.Any(url)
+			'url': json2.Any(safe_url)
 		})
 	}
 
@@ -1161,9 +1146,13 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 	}
 	ct := resp.header.get(.content_type) or { '' }
 	truncated_bytes := fetch_truncated || resp.body.len > web_fetch_max_bytes
-	raw := if resp.body.len > web_fetch_max_bytes { resp.body[..web_fetch_max_bytes] } else { resp.body }
+	raw := if resp.body.len > web_fetch_max_bytes {
+		resp.body[..utf8_safe_floor_idx(resp.body, web_fetch_max_bytes)]
+	} else {
+		resp.body
+	}
 	is_html := ct.to_lower().contains('html')
-	mut text := if is_html { strip_html(raw) } else { raw.trim_space() }
+	mut text := if is_html { html_to_markdown_synth(raw) } else { raw.trim_space() }
 
 	is_blocked, block_reason, block_detail := detect_fetch_block(resp.status_code, hdr_map,
 		raw, text)
@@ -1172,13 +1161,13 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 			{
 				'block_reason': json2.Any(block_reason)
 				'http_status':  json2.Any(resp.status_code)
-				'url':          json2.Any(url)
+				'url':          json2.Any(safe_url)
 			})
 	}
 	if resp.status_code >= 400 {
 		return encode_json_error('fetch_failed', 'fetch failed: HTTP Error ${resp.status_code}',
 			{
-				'url': json2.Any(url)
+				'url': json2.Any(safe_url)
 			})
 	}
 
@@ -1197,13 +1186,13 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		suffix := if rendered { ' after rendering' } else { ' (renderer unavailable or failed)' }
 		return encode_json_error('empty_response', 'no readable content: HTML response yielded ${text.len} readable chars${suffix} — nothing to read, the content was NOT retrieved',
 			{
-				'url': json2.Any(url)
+				'url': json2.Any(safe_url)
 			})
 	}
 
 	truncated_chars := text.len > web_fetch_max_chars
 	if truncated_chars {
-		text = text[..web_fetch_max_chars]
+		text = text[..utf8_safe_floor_idx(text, web_fetch_max_chars)]
 	}
 	if truncated_bytes || truncated_chars {
 		text += '\n\n[content truncated]'
@@ -1211,7 +1200,7 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 
 	mut out := map[string]json2.Any{}
 	out['success'] = json2.Any(true)
-	out['url'] = json2.Any(url)
+	out['url'] = json2.Any(safe_url)
 	out['content'] = json2.Any(text)
 	return json2.Any(out).json_str()
 }

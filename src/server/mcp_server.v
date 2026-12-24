@@ -3,9 +3,13 @@ module server
 import cognition
 import json2
 import net.http
+import os
 import storage
 import strings
 import substrate
+
+const mcp_max_response_bytes = 256 * 1024
+const mcp_untrusted_text_max_bytes = 64 * 1024
 
 fn mcp_id_json(m map[string]json2.Any) string {
 	if v := m['id'] {
@@ -18,12 +22,47 @@ fn mcp_ok_resp(id_json string, result_json string) http.Response {
 	return json_resp(.ok, '{"jsonrpc":"2.0","id":${id_json},"result":${result_json}}')
 }
 
-fn mcp_err_resp(id_json string, code int, msg string) http.Response {
-	return json_resp(.ok, '{"jsonrpc":"2.0","id":${id_json},"error":{"code":${code},"message":${jstr(msg)}}}')
+fn mcp_err_resp_scrubbed(id_json string, code int, msg string, scrubber &SecretScrubber) http.Response {
+	clean_msg := scrubber.scrub(msg)
+	prefix := '{"jsonrpc":"2.0","id":${id_json},"error":{"code":${code},"message":"'
+	suffix := '"}}'
+	mut buf := []u8{len: clean_msg.len, cap: prefix.len + clean_msg.len * 2 + suffix.len}
+	for i := 0; i < clean_msg.len; i++ {
+		buf[i] = clean_msg[i]
+	}
+	framed := json_escape_string_inplace_between(mut buf, prefix, suffix, mcp_max_response_bytes) or {
+		return json_resp(.ok, '{"jsonrpc":"2.0","id":${id_json},"error":{"code":${code},"message":"response_limit_exceeded"}}')
+	}
+	return json_resp(.ok, framed.bytestr())
 }
 
-fn mcp_tool_result(id_json string, text string, is_error bool) http.Response {
-	return mcp_ok_resp(id_json, '{"content":[{"type":"text","text":${jstr(text)}}],"isError":${is_error}}')
+fn mcp_err_resp(id_json string, code int, msg string) http.Response {
+	scrubber := new_secret_scrubber(default_scrubber_max_secrets, default_scrubber_min_secret_len)
+	return mcp_err_resp_scrubbed(id_json, code, msg, &scrubber)
+}
+
+fn mcp_tool_result_scrubbed(id_json string, text string, is_error bool, scrubber &SecretScrubber) http.Response {
+	mut clean_text := scrubber.scrub(text)
+	if clean_text.len > mcp_untrusted_text_max_bytes {
+		clean_text = cut_text(clean_text, mcp_untrusted_text_max_bytes, '[truncated]')
+	}
+	prefix := '{"jsonrpc":"2.0","id":${id_json},"result":{"content":[{"type":"text","text":"'
+	suffix := '"}],"isError":${is_error}}}'
+	mut buf := []u8{len: clean_text.len, cap: prefix.len + clean_text.len * 2 + suffix.len}
+	for i := 0; i < clean_text.len; i++ {
+		buf[i] = clean_text[i]
+	}
+	framed := json_escape_string_inplace_between(mut buf, prefix, suffix, mcp_max_response_bytes) or {
+		return mcp_err_resp_scrubbed(id_json, -32002, 'MCP tool response exceeded byte limit',
+			scrubber)
+	}
+	return json_resp(.ok, framed.bytestr())
+}
+
+fn is_mcp_path_knob_key(key string) bool {
+	k := key.to_lower()
+	return k.ends_with('_path') || k.ends_with('_dir') || k.ends_with('_file') || k == 'path'
+		|| k == 'dir'
 }
 
 fn mcp_tools_list_json() string {
@@ -85,9 +124,20 @@ pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 		return mcp_err_resp('null', -32700, 'Parse error: invalid JSON')
 	}
 	id_json := mcp_id_json(m)
-	method := if v := m['method'] { v.str() } else { '' }
+	raw_method := if v := m['method'] { v.str() } else { '' }
+	method := sanitize_control_text_boundary(raw_method).sanitized.trim_space()
 	if method.len == 0 {
 		return mcp_err_resp(id_json, -32600, 'Invalid Request: missing method')
+	}
+	session_nonce := generate_content_boundary_nonce()
+	mut scrubber := new_secret_scrubber(default_scrubber_max_secrets, default_scrubber_min_secret_len)
+	presented_key := extract_presented_api_key(req)
+	if presented_key.len > 0 {
+		scrubber.remember_secret(presented_key)
+	}
+	active_key := h.active_api_key()
+	if active_key.len > 0 {
+		scrubber.remember_secret(active_key)
 	}
 	match method {
 		'initialize' {
@@ -101,33 +151,37 @@ pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 		}
 		'tools/call' {
 			params_any := m['params'] or {
-				return mcp_err_resp(id_json, -32602, 'Invalid params: missing params object')
+				return mcp_err_resp_scrubbed(id_json, -32602, 'Invalid params: missing params object',
+					&scrubber)
 			}
 			if params_any !is map[string]json2.Any {
-				return mcp_err_resp(id_json, -32602, 'Invalid params: params must be an object')
+				return mcp_err_resp_scrubbed(id_json, -32602, 'Invalid params: params must be an object',
+					&scrubber)
 			}
 			params := params_any.as_map()
-			tool_name := if v := params['name'] { v.str() } else { '' }
+			raw_tool_name := if v := params['name'] { v.str() } else { '' }
+			tool_name := sanitize_control_text_boundary(raw_tool_name).sanitized.trim_space()
 			mut args := map[string]json2.Any{}
 			if v := params['arguments'] {
 				if v !is map[string]json2.Any {
-					return mcp_err_resp(id_json, -32602, 'Invalid params: arguments must be an object')
+					return mcp_err_resp_scrubbed(id_json, -32602, 'Invalid params: arguments must be an object',
+						&scrubber)
 				}
 				args = v.as_map()
 			}
-			return h.dispatch_mcp_tool(req, id_json, tool_name, args)
+			return h.dispatch_mcp_tool(req, id_json, tool_name, args, session_nonce, &scrubber)
 		}
 		else {
-			return mcp_err_resp(id_json, -32601, 'Method not found: ${method}')
+			return mcp_err_resp_scrubbed(id_json, -32601, 'Method not found: ${method}', &scrubber)
 		}
 	}
 }
 
-fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name string, args map[string]json2.Any) http.Response {
+fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name string, args map[string]json2.Any, session_nonce string, scrubber &SecretScrubber) http.Response {
 	req_scope := mcp_required_scope_for_tool(tool_name)
 	auth_ok, auth_msg := h.authorize_mcp_scope(req, req_scope)
 	if !auth_ok {
-		return mcp_err_resp(id_json, -32001, auth_msg)
+		return mcp_err_resp_scrubbed(id_json, -32001, auth_msg, scrubber)
 	}
 	match tool_name {
 		'esv_status' {
@@ -135,7 +189,7 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				method: .get
 				url:    '/v1/status'
 			})
-			return mcp_tool_result(id_json, resp.body, resp.status_code >= 400)
+			return mcp_tool_result_scrubbed(id_json, resp.body, resp.status_code >= 400, scrubber)
 		}
 		'esv_telemetry' {
 			cfg := h.cfg_store.snapshot()
@@ -150,43 +204,67 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 			h.metrics.mu.unlock()
 			sm := h.sched.metrics()
 			body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"radix_prefix_hits":${sm.radix_prefix_hits},"radix_prefix_tokens":${sm.radix_prefix_tokens},"radix_cached_pages":${sm.radix_cached_pages},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}}'
-			return mcp_tool_result(id_json, body, false)
+			return mcp_tool_result_scrubbed(id_json, body, false, scrubber)
 		}
 		'esv_knobs_get' {
 			cfg := h.cfg_store.snapshot()
-			return mcp_tool_result(id_json, cfg.knobs_json(true), false)
+			return mcp_tool_result_scrubbed(id_json, cfg.knobs_json(true), false, scrubber)
 		}
 		'esv_knobs_set' {
 			if k := args['knobs'] {
 				if k !is map[string]json2.Any {
-					return mcp_err_resp(id_json, -32602, 'Invalid params: knobs must be an object')
+					return mcp_err_resp_scrubbed(id_json, -32602, 'Invalid params: knobs must be an object',
+						scrubber)
 				}
 			}
+			if 'confined_root' in args {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"confined_root is server-controlled and cannot be supplied by clients"}',
+					true, scrubber)
+			}
+			server_root := os.getwd()
 			src := if k := args['knobs'] { k.as_map() } else { args }
 			mut updates := map[string]string{}
 			for k, v in src {
-				updates[k] = v.str()
+				clean_k := sanitize_control_text_boundary(k).sanitized.trim_space()
+				if clean_k == 'confined_root' {
+					return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"confined_root is server-controlled and cannot be supplied by clients"}',
+						true, scrubber)
+				}
+				val_s := v.str()
+				if is_mcp_path_knob_key(clean_k) && val_s.len > 0 {
+					confined := confine_path_to_root(server_root, val_s) or {
+						return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":${jstr(err.msg())}}',
+							true, scrubber)
+					}
+					updates[clean_k] = confined
+				} else {
+					updates[clean_k] = val_s
+				}
 			}
 			if updates.len == 0 {
-				return mcp_tool_result(id_json, '{"ok":false,"error":"no knobs provided"}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"no knobs provided"}',
+					true, scrubber)
 			}
 			ep := h.apply_knobs_and_sync(updates) or {
-				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":${jstr(err.msg())}}',
+					true, scrubber)
 			}
-			return mcp_tool_result(id_json, '{"ok":true,"epoch":${ep},"updated":${updates.len}}',
-				false)
+			return mcp_tool_result_scrubbed(id_json, '{"ok":true,"epoch":${ep},"updated":${updates.len}}',
+				false, scrubber)
 		}
 		'esv_benchmark' {
 			resp := h.handle_route(http.Request{
 				method: .get
 				url:    '/admin/benchmark'
 			}, '/admin/benchmark', map[string]string{})
-			return mcp_tool_result(id_json, resp.body, resp.status_code >= 400)
+			return mcp_tool_result_scrubbed(id_json, resp.body, resp.status_code >= 400, scrubber)
 		}
 		'esv_prewarm' {
-			prompt := if p := args['prompt'] { p.str() } else { '' }
+			raw_prompt := if p := args['prompt'] { p.str() } else { '' }
+			prompt := defuse_untrusted_text(raw_prompt, session_nonce).sanitized
 			if prompt.len == 0 {
-				return mcp_tool_result(id_json, '{"ok":false,"error":"prompt is required"}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"prompt is required"}',
+					true, scrubber)
 			}
 			toks := h.encode_prompt(prompt)
 			mut prefilled := false
@@ -200,35 +278,44 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 					passes:          1
 				}
 				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, params, loop_dec, false,
-					'', '', RequestForwardExtras{})
+					'', '', RequestForwardExtras{
+						request_id: h.next_req_id('mcp')
+					})
 				if fin == 'overloaded' {
-					return mcp_tool_result(id_json, '{"ok":false,"error":"Scheduler queue/batch capacity exceeded"}', true)
+					return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"Scheduler queue/batch capacity exceeded"}',
+						true, scrubber)
 				}
 				prefilled = true
 			}
-			return mcp_tool_result(id_json, '{"ok":true,"chars":${prompt.len},"tokens":${toks.len},"prefilled":${prefilled}}',
-				false)
+			return mcp_tool_result_scrubbed(id_json, '{"ok":true,"chars":${prompt.len},"tokens":${toks.len},"prefilled":${prefilled}}',
+				false, scrubber)
 		}
 		'esv_csr_search' {
-			query := if q := args['query'] { q.str() } else { '' }
+			raw_query := if q := args['query'] { q.str() } else { '' }
+			query := defuse_untrusted_text(raw_query, session_nonce).sanitized
 			if query.len == 0 {
-				return mcp_tool_result(id_json, '{"ok":false,"error":"query is required"}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"query is required"}',
+					true, scrubber)
 			}
 			passages_any := args['passages'] or {
-				return mcp_tool_result(id_json, '{"ok":false,"error":"passages array is required"}',
-					true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"passages array is required"}',
+					true, scrubber)
 			}
 			if passages_any !is []json2.Any {
-				return mcp_err_resp(id_json, -32602, 'Invalid params: passages must be an array')
+				return mcp_err_resp_scrubbed(id_json, -32602, 'Invalid params: passages must be an array',
+					scrubber)
 			}
 			passages_arr := passages_any.as_array()
 			if passages_arr.len == 0 {
-				return mcp_tool_result(id_json, '{"ok":false,"error":"passages must be non-empty"}',
-					true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"passages must be non-empty"}',
+					true, scrubber)
 			}
+			mut defused_passages := []string{cap: passages_arr.len}
 			mut raw_passages := [][]u8{cap: passages_arr.len}
 			for item in passages_arr {
-				raw_passages << item.str().bytes()
+				dp := defuse_untrusted_text(item.str(), session_nonce).sanitized
+				defused_passages << dp
+				raw_passages << dp.bytes()
 			}
 			top_k_req := if tk := args['top_k'] { tk.int() } else { 5 }
 			top_k := if top_k_req > 0 && top_k_req <= raw_passages.len {
@@ -266,10 +353,12 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				}
 			}
 			raw_graph := storage.build_pruned_csr_graph(nodes, 0, dim) or {
-				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":${jstr(err.msg())}}',
+					true, scrubber)
 			}
 			graph, relayout := storage.ldg_partition_and_relayout(&raw_graph, storage.LdgPartitionConfig{}) or {
-				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":${jstr(err.msg())}}',
+					true, scrubber)
 			}
 			savings_ratio := graph.storage_savings_ratio(4)
 			mut relayout_passages := [][]u8{cap: raw_passages.len}
@@ -294,10 +383,12 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				top_k:     top_k
 				ef_search: if top_k * 2 > 8 { top_k * 2 } else { 8 }
 			}, embed_fn) or {
-				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":${jstr(err.msg())}}',
+					true, scrubber)
 			}
 			mut hits_sb := strings.new_builder(hits.len * 48 + 2)
 			hits_sb.write_u8(`[`)
+			mut top_passage_raw := ''
 			for hi, hit in hits {
 				if hi > 0 {
 					hits_sb.write_u8(`,`)
@@ -307,14 +398,23 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				} else {
 					hit.passage_id
 				}
+				if hi == 0 && orig_pid >= 0 && orig_pid < defused_passages.len {
+					top_passage_raw = defused_passages[orig_pid]
+				}
 				hits_sb.write_string('{"passage_id":${orig_pid},"distance":${hit.distance:.6f}}')
 			}
 			hits_sb.write_u8(`]`)
-			body := '{"ok":true,"hits":${hits_sb.str()},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches},"storage_savings_ratio":${savings_ratio:.6f},"cut_edges_before":${relayout.cut_edges_before},"cut_edges_after":${relayout.cut_edges_after},"num_blocks":${relayout.num_blocks}}'
-			return mcp_tool_result(id_json, body, false)
+			framed_top := if top_passage_raw.len > 0 {
+				sanitize_untrusted_boundary_payload(top_passage_raw, session_nonce, 'mcp:esv_csr_search',
+					4096, scrubber)
+			} else {
+				''
+			}
+			body := '{"ok":true,"hits":${hits_sb.str()},"framed_top_passage":${jstr(framed_top)},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches},"storage_savings_ratio":${savings_ratio:.6f},"cut_edges_before":${relayout.cut_edges_before},"cut_edges_after":${relayout.cut_edges_after},"num_blocks":${relayout.num_blocks}}'
+			return mcp_tool_result_scrubbed(id_json, body, false, scrubber)
 		}
 		else {
-			return mcp_err_resp(id_json, -32602, 'Unknown tool: ${tool_name}')
+			return mcp_err_resp_scrubbed(id_json, -32602, 'Unknown tool: ${tool_name}', scrubber)
 		}
 	}
 }

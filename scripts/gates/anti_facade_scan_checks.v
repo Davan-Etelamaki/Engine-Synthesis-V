@@ -473,3 +473,318 @@ fn check_dry_run_facade(files []ScannedFile, mut hits []string) {
 		}
 	}
 }
+
+fn collect_struct_ptr_fields(files []ScannedFile) map[string]map[string]bool {
+	mut out := map[string]map[string]bool{}
+	for sf in files {
+		mut in_struct := false
+		mut depth := 0
+		mut sname := ''
+		for c in sf.stripped_lines {
+			if !in_struct {
+				if is_struct_start(c) {
+					in_struct = true
+					sname = extract_struct_name(c)
+					if !(sname in out) {
+						out[sname] = map[string]bool{}
+					}
+					depth = count_byte(c, 123) - count_byte(c, 125)
+					if depth <= 0 {
+						in_struct = false
+					}
+				}
+			} else {
+				trimmed := trim_ws(c)
+				if trimmed.len > 0 && !ends_with_str(trimmed, ':') && trimmed != '}' {
+					mut i := 0
+					for i < trimmed.len && is_ident_char(trimmed[i]) {
+						i++
+					}
+					if i > 0 && i < trimmed.len && is_space(trimmed[i]) {
+						fname := trimmed[0..i]
+						j := skip_spaces(trimmed, i)
+						if j < trimmed.len {
+							mut k := j
+							for k < trimmed.len && !is_space(trimmed[k]) {
+								k++
+							}
+							ftype := trimmed[j..k]
+							if ftype == 'voidptr' || starts_with_str(ftype, '&') {
+								out[sname][fname] = true
+							}
+						}
+					}
+				}
+				depth += count_byte(c, 123) - count_byte(c, 125)
+				if depth <= 0 {
+					in_struct = false
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn is_dispatch_or_wiring_file(rel string) bool {
+	if !ends_with_str(rel, '.v') {
+		return false
+	}
+	return ends_with_str(rel, '_dispatch.v') || has_substr(rel, '_wiring')
+}
+
+fn extract_fn_name_from_decl(c string) (string, bool) {
+	pre := match_pub_fn_prefix(c)
+	if !pre.ok {
+		return '', false
+	}
+	mut pos := pre.pos
+	if pos < c.len && c[pos] == 40 {
+		p := index_from(c, pos, ')')
+		if p < 0 {
+			return '', false
+		}
+		q := p + 1
+		if q >= c.len || !is_space(c[q]) {
+			return '', false
+		}
+		pos = skip_spaces(c, q)
+	}
+	start := pos
+	if pos >= c.len || !is_ident_start(c[pos]) {
+		return '', false
+	}
+	pos++
+	for pos < c.len && is_ident_char(c[pos]) {
+		pos++
+	}
+	name := c[start..pos]
+	pos = skip_spaces(c, pos)
+	if pos >= c.len || c[pos] != 40 {
+		return '', false
+	}
+	return name, true
+}
+
+fn is_nil_rhs(expr string) bool {
+	t := strip_all_spaces(expr)
+	return t == '' || t == 'nil' || t == 'unsafe{nil}' || t == '0' || t == 'voidptr(0)'
+		|| t == 'voidptr(nil)' || has_substr(t, 'unsafe{nil}')
+}
+
+fn looks_like_ptr_assignment(field string, expr string) bool {
+	if is_nil_rhs(expr) {
+		return false
+	}
+	if has_substr(expr, '.act.') || has_substr(expr, '.kv_bufs.') || has_substr(expr, '.gdn_bufs.')
+		|| has_substr(expr, '.arena.') || has_substr(expr, 'voidptr(')
+		|| starts_with_str(trim_ws(expr), 'd_') {
+		return true
+	}
+	return ends_with_str(field, '_buf') || ends_with_str(field, '_ptr')
+		|| ends_with_str(field, '_in') || ends_with_str(field, '_out')
+		|| ends_with_str(field, '_f16') || ends_with_str(field, '_f32')
+		|| ends_with_str(field, '_bf16') || ends_with_str(field, '_i8')
+		|| ends_with_str(field, '_u8') || ends_with_str(field, '_i32')
+		|| field == 'x' || field == 'y' || field == 'q' || field == 'k' || field == 'v'
+		|| field == 'out' || field == 'scratch' || field == 'state'
+}
+
+fn count_struct_ptr_assigns(body string, struct_type string, ptr_table map[string]map[string]bool) int {
+	has_schema := struct_type in ptr_table && ptr_table[struct_type].len > 0
+	mut count := 0
+	mut i := 0
+	n := body.len
+	for i < n {
+		for i < n && (is_space(body[i]) || body[i] == 44) {
+			i++
+		}
+		if i >= n || !is_ident_start(body[i]) {
+			mut depth := 0
+			for i < n {
+				ch := body[i]
+				if ch == 40 || ch == 123 || ch == 91 {
+					depth++
+				} else if ch == 41 || ch == 125 || ch == 93 {
+					if depth > 0 {
+						depth--
+					}
+				} else if depth == 0 && (ch == 44 || ch == 10) {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		fstart := i
+		for i < n && is_ident_char(body[i]) {
+			i++
+		}
+		fname := body[fstart..i]
+		i = skip_spaces(body, i)
+		if i >= n || body[i] != 58 {
+			continue
+		}
+		i++
+		vstart := i
+		mut depth := 0
+		for i < n {
+			ch := body[i]
+			if ch == 40 || ch == 123 || ch == 91 {
+				depth++
+			} else if ch == 41 || ch == 125 || ch == 93 {
+				if depth > 0 {
+					depth--
+				}
+			} else if depth == 0 && (ch == 44 || ch == 10) {
+				break
+			}
+			if depth == 0 && is_space(ch) {
+				ns := skip_spaces(body, i)
+				if ns < n && is_ident_start(body[ns]) {
+					mut nk := ns
+					for nk < n && is_ident_char(body[nk]) {
+						nk++
+					}
+					nk = skip_spaces(body, nk)
+					if nk < n && body[nk] == 58 {
+						break
+					}
+				}
+			}
+			i++
+		}
+		val := trim_ws(body[vstart..i])
+		if has_schema {
+			if fname in ptr_table[struct_type] && !is_nil_rhs(val) {
+				count++
+			}
+		} else if looks_like_ptr_assignment(fname, val) {
+			count++
+		}
+	}
+	return count
+}
+
+fn check_nil_pointer_dispatch_facade(files []ScannedFile, mut hits []string) {
+	ptr_table := collect_struct_ptr_fields(files)
+	for sf in files {
+		rel := sf.rel
+		if !is_dispatch_or_wiring_file(rel) {
+			continue
+		}
+		mut fn_names := []string{len: sf.stripped_lines.len + 1}
+		mut fn_lines := []int{len: sf.stripped_lines.len + 1}
+		mut cur_fn := ''
+		mut cur_fn_line := 0
+		mut depth := 0
+		for idx, c in sf.stripped_lines {
+			line_no := idx + 1
+			if depth == 0 {
+				name, ok := extract_fn_name_from_decl(c)
+				if ok {
+					cur_fn = name
+					cur_fn_line = line_no
+				}
+			}
+			if cur_fn != '' {
+				fn_names[line_no] = cur_fn
+				fn_lines[line_no] = cur_fn_line
+			}
+			depth += count_byte(c, 123) - count_byte(c, 125)
+			if depth <= 0 {
+				depth = 0
+				cur_fn = ''
+				cur_fn_line = 0
+			}
+		}
+		mut fn_disc_calls := map[string]int{}
+		mut fn_ptr_assigns := map[string]int{}
+		mut fn_first_line := map[string]int{}
+		for st in sf.stmts {
+			segs := split_statements(st.s)
+			for seg in segs {
+				ms := mask_strings(seg)
+				mut i := skip_spaces(ms, 0)
+				if i >= ms.len || ms[i] != 95 {
+					continue
+				}
+				i++
+				if i < ms.len && is_ident_char(ms[i]) {
+					continue
+				}
+				i = skip_spaces(ms, i)
+				if i >= ms.len || ms[i] != 61 {
+					continue
+				}
+				i++
+				i = skip_spaces(ms, i)
+				if !starts_with_at(ms, i, 'dispatch_') {
+					continue
+				}
+				mut j := i + 9
+				for j < ms.len && is_ident_char(ms[j]) {
+					j++
+				}
+				j = skip_spaces(ms, j)
+				if j >= ms.len || ms[j] != 40 {
+					continue
+				}
+				mut k := skip_spaces(ms, j + 1)
+				if k >= ms.len || !is_ident_start(ms[k]) {
+					continue
+				}
+				tstart := k
+				for k < ms.len && is_ident_char(ms[k]) {
+					k++
+				}
+				struct_type := ms[tstart..k]
+				k = skip_spaces(ms, k)
+				if k >= ms.len || ms[k] != 123 {
+					continue
+				}
+				bstart := k + 1
+				mut bd := 1
+				mut p := bstart
+				for p < ms.len && bd > 0 {
+					if ms[p] == 123 {
+						bd++
+					} else if ms[p] == 125 {
+						bd--
+					}
+					p++
+				}
+				if bd != 0 {
+					continue
+				}
+				body := seg[bstart..p - 1]
+				if struct_type in ptr_table && ptr_table[struct_type].len == 0 {
+					continue
+				}
+				fname := if st.line < fn_names.len && fn_names[st.line] != '' {
+					fn_names[st.line]
+				} else {
+					'<top>'
+				}
+				fline := if st.line < fn_lines.len && fn_lines[st.line] > 0 {
+					fn_lines[st.line]
+				} else {
+					st.line
+				}
+				key := '${fname}@${fline}'
+				fn_disc_calls[key] = fn_disc_calls[key] + 1
+				if !(key in fn_first_line) {
+					fn_first_line[key] = st.line
+				}
+				fn_ptr_assigns[key] = fn_ptr_assigns[key] + count_struct_ptr_assigns(body,
+					struct_type, ptr_table)
+			}
+		}
+		for key, dcnt in fn_disc_calls {
+			if dcnt > 0 && fn_ptr_assigns[key] == 0 {
+				lno := fn_first_line[key]
+				hits << '${rel}:${lno}: nil-pointer dispatch facade in ${key} (${dcnt} discarded _ = dispatch_* call(s) with 0 device-pointer assignments)'
+			}
+		}
+	}
+}

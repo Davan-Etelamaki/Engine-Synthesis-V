@@ -185,3 +185,40 @@ fn test_lexical_consensus_microbenchmark_1000_evals_under_50ms() {
 	assert checksum > 0.0
 	assert elapsed_ms < 50.0, 'expected 1000 evaluations of K=8 in <50ms, took ${elapsed_ms:.3f}ms'
 }
+
+fn test_lexical_consensus_pdf_cjk_unicode_and_ascii_fast_path() {
+	// Zero-alloc ASCII fast path returns identical canonical string.
+	clean := 'already normalized 42'
+	assert normalize_consensus_text(clean) == clean
+
+	// PDF ligatures, soft-hyphen line wraps, and fullwidth ASCII collapse into one cluster.
+	pdf_samples := ['o\uFB03ce', 'Office!', '  office  ', 'o\uFB03ce.']
+	pdf_res := evaluate_lexical_consensus(pdf_samples, default_consensus_alpha, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert pdf_res.cluster_count == 1
+	assert pdf_res.winning_count == 4
+	assert approx_eq_consensus(pdf_res.risk_score, 0.0, 1e-12)
+	assert pdf_res.clusters[0].normalized == 'office'
+
+	wrap_samples := ['inter\u00AD\nnational', 'International.', '  INTERNATIONAL ']
+	wrap_res := evaluate_lexical_consensus(wrap_samples, default_consensus_alpha, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert wrap_res.cluster_count == 1
+	assert wrap_res.clusters[0].normalized == 'international'
+
+	fw_samples := ['Ｈｅｌｌｏ\u3000Ｗｏｒｌｄ', 'hello world', '  Hello World! ']
+	fw_res := evaluate_lexical_consensus(fw_samples, default_consensus_alpha, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert fw_res.cluster_count == 1
+	assert fw_res.clusters[0].normalized == 'hello world'
+
+	cjk_samples := ['東京タワー', '  東京タワー  ', '東京タワー.']
+	cjk_res := evaluate_lexical_consensus(cjk_samples, default_consensus_alpha, 0.25) or {
+		panic('unexpected error: ${err}')
+	}
+	assert cjk_res.cluster_count == 1
+	assert cjk_res.clusters[0].normalized == '東京 京タ タワ ワー'
+}

@@ -207,6 +207,7 @@ fn with_grammar_src(base RequestForwardExtras, grammar_src string) RequestForwar
 		return_progress:        base.return_progress
 		return_timings:         base.return_timings
 		cancel_epoch:           base.cancel_epoch
+		request_id:             base.request_id
 		capture:                base.capture
 		is_disconnected:        base.is_disconnected
 		on_keepalive:           base.on_keepalive
@@ -296,6 +297,7 @@ fn with_capture_and_media(base RequestForwardExtras, cap &JobCapture, mm_spans [
 		return_progress:        base.return_progress
 		return_timings:         base.return_timings
 		cancel_epoch:           base.cancel_epoch
+		request_id:             base.request_id
 		capture:                if cap != unsafe { nil } { cap } else { base.capture }
 		is_disconnected:        base.is_disconnected
 		on_keepalive:           base.on_keepalive
@@ -497,12 +499,14 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	}
 	prog_hdr := req.header.get_custom('X-ES-Include-Progress') or { '' }
 	return_progress := parse_return_progress_opt(req_map, prog_hdr)
+	active_req_id := resolve_request_id(req)
 	mut req_cap := &JobCapture{}
 	parsed_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
 	}
 	mut fwd_extras := with_capture_and_media(parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
+	fwd_extras.request_id = active_req_id
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	if fwd_extras.grammar_src.len > 0 {
@@ -658,6 +662,13 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 				stream_parsed_tcs = repaired_tcs.clone()
 			}
 		}
+		raw_stream_text := if any_rep { stream_content_repaired } else { stream_content_sb.str() }
+		guarded_stream_text, stream_guard := h.apply_output_security_guards(req_map,
+			'/v1/chat/completions', prompt, raw_stream_text, stream_parsed_tcs, finish_reason)
+		if stream_guard.markdown_flagged {
+			any_rep = true
+			stream_content_repaired = guarded_stream_text
+		}
 		mut tool_idx := 0
 		mut lp_sent := false
 		for d in deltas {
@@ -716,7 +727,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		}
 		kv_keep_s := should_keep_decoded_stream(req_cap.first_forced_at, finish_reason)
 		stream_resp.header.add_custom('X-ESV-KV-Prefix-Preserved', if kv_keep_s { 'true' } else { 'false' }) or {}
-		return stream_resp
+		return apply_request_id_header(stream_resp, active_req_id)
 	}
 
 	tool_choice_none := is_openai_tool_choice_none(req_map)
@@ -805,7 +816,14 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 			}
 		}
 	}
+	guarded_content, out_guard := h.apply_output_security_guards(req_map, '/v1/chat/completions',
+		prompt, content_str, parsed_tcs, finish_reason)
+	content_str = guarded_content
+	guarded_reason, reason_guard := h.apply_output_security_guards(req_map, '/v1/chat/completions',
+		prompt, reason_str, []cognition.ParsedToolCall{}, finish_reason)
+	reason_str = guarded_reason
 	audit_res := cognition.audit_before_submit(content_str, parsed_tcs, false)
+	audit_ok := audit_res.passed && out_guard.audit_passed && reason_guard.audit_passed
 	mut msg_sb := strings.new_builder(256)
 	msg_sb.write_string('{"role":"assistant","content":${jstr(content_str)}')
 	if reason_str.len > 0 {
@@ -841,8 +859,10 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		total_rej_pred += c_rej
 		cp := process_nonstream_chat_choice(req_map, msgs, tools, c_deltas, c_fin, req_id, ci,
 			tool_choice_none, parallel_tool_calls)
-		c_content_str := cp.content_str
-		c_reason_str := cp.reason_str
+		c_content_str, _ := h.apply_output_security_guards(req_map, '/v1/chat/completions', prompt,
+			cp.content_str, cp.parsed_tcs, cp.finish_reason)
+		c_reason_str, _ := h.apply_output_security_guards(req_map, '/v1/chat/completions', prompt,
+			cp.reason_str, []cognition.ParsedToolCall{}, cp.finish_reason)
 		c_tcs := cp.tc_json_list
 		c_eff_fin := cp.finish_reason
 		mut c_msg := strings.new_builder(256)
@@ -871,7 +891,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	body := '{"id":${jstr(req_id)},"object":"chat.completion","created":${created},"model":${jstr(model_name)},"choices":[${choices_json.join(',')}],"usage":{"prompt_tokens":${prompt_toks},"prompt_tokens_details":{"cached_tokens":${cached_prefix}},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred},"loop_passes":${loop_dec.passes}},"timings":${req_cap.timings.to_json()}${plp_field}}'
 	budget := h.compute_budget_for_request(prompt_toks, params, enable_think, fwd_extras)
 	mut final_resp := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	final_resp.header.add_custom('X-ESV-Audit-Passed', if audit_res.passed { 'true' } else { 'false' }) or {}
+	final_resp.header.add_custom('X-ESV-Audit-Passed', if audit_ok { 'true' } else { 'false' }) or {}
 	if fwd_extras.reasoning_effort == 'auto' || fwd_extras.reasoning_effort == 'adaptive' {
 		final_resp.header.add_custom('X-ESV-Adaptive-Think', 'true') or {}
 	}
@@ -883,5 +903,5 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	if want_quorum {
 		final_resp.header.add_custom('X-ESV-Quorum-Reached', if quorum_reached { 'true' } else { 'false' }) or {}
 	}
-	return final_resp
+	return apply_request_id_header(final_resp, active_req_id)
 }

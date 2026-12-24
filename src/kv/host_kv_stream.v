@@ -234,6 +234,7 @@ pub mut:
 	slabs              []HostSlab
 	pages              map[u64]HostPageEntry
 	free_slots         []HostKvSlabEntry
+	extent_alloc       ExtentAllocator = new_extent_allocator()
 	hot_tracker        HotSlotTracker
 	staged_prefill     map[u64][]int
 	used_host_bytes    u64
@@ -259,6 +260,7 @@ pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostK
 		slabs:                 []HostSlab{}
 		pages:                 map[u64]HostPageEntry{}
 		free_slots:            []HostKvSlabEntry{}
+		extent_alloc:          new_extent_allocator()
 		hot_tracker:           new_hot_slot_tracker(resident_budget_pages)
 		staged_prefill:        map[u64][]int{}
 		spill_threshold:       host_spill_threshold(7.0, 64.0)
@@ -332,6 +334,19 @@ pub fn (p &HostKvStreamPool) page_phash(seq_id u64, page_idx int) u64 {
 	return entry.phash
 }
 
+fn (mut p HostKvStreamPool) sync_free_slots_from_extent_alloc() {
+	spans := p.extent_alloc.list_free_extents_by_offset()
+	mut slots := []HostKvSlabEntry{cap: spans.len}
+	for s in spans {
+		slots << HostKvSlabEntry{
+			slab_idx: s.slab_idx
+			offset:   s.offset
+			size:     int(s.size)
+		}
+	}
+	p.free_slots = slots
+}
+
 pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! {
 	if data.len <= 0 {
 		return error('cannot store empty host KV page')
@@ -351,11 +366,10 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 			return
 		}
 		prev_freq = existing.access_count
-		p.free_slots << HostKvSlabEntry{
-			slab_idx: existing.slab_idx
-			offset:   existing.offset
-			size:     existing.length
+		_ = p.extent_alloc.free_extent(existing.slab_idx, existing.offset, u64(existing.length)) or {
+			ExtentSpan{}
 		}
+		p.sync_free_slots_from_extent_alloc()
 		if p.used_host_bytes >= u64(existing.length) {
 			p.used_host_bytes -= u64(existing.length)
 		} else {
@@ -363,39 +377,37 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 		}
 		p.pages.delete(key)
 	}
-	mut best_idx := -1
-	mut best_size := int(0x7fffffff)
-	for i := p.free_slots.len - 1; i >= 0; i-- {
-		slot := p.free_slots[i]
-		if slot.size >= data.len && slot.slab_idx >= 0 && slot.slab_idx < p.slabs.len {
-			if slot.size == data.len {
-				best_idx = i
-				break
+	ext_st := p.extent_alloc.stats()
+	if ext_st.free_extents > 0 && ext_st.free_bytes >= need {
+		if mut res := p.extent_alloc.reserve_best_fit(need) {
+			span := res.span
+			if span.slab_idx >= 0 && span.slab_idx < p.slabs.len
+				&& p.slabs[span.slab_idx].base != unsafe { nil } {
+				dst := unsafe { voidptr(u64(p.slabs[span.slab_idx].base) + u64(span.offset)) }
+				unsafe { C.memcpy(dst, data.data, need) }
+				p.extent_alloc.commit_reservation(mut res) or {
+					p.extent_alloc.latch_write_error()
+					return err
+				}
+				p.sync_free_slots_from_extent_alloc()
+				p.used_host_bytes += need
+				p.puts++
+				p.pages[key] = HostPageEntry{
+					seq_id:       seq_id
+					page_idx:     page_idx
+					slab_idx:     span.slab_idx
+					offset:       span.offset
+					length:       data.len
+					last_access:  p.access_tick
+					access_count: prev_freq + 1
+					gdsf_base_l:  p.gdsf_clock
+				}
+				return
 			}
-			if slot.size < best_size {
-				best_size = slot.size
-				best_idx = i
-			}
+			_ = p.extent_alloc.abort_reservation(mut res) or { ExtentSpan{} }
+			p.extent_alloc.latch_write_error()
+			p.sync_free_slots_from_extent_alloc()
 		}
-	}
-	if best_idx >= 0 {
-		slot := p.free_slots[best_idx]
-		p.free_slots.delete(best_idx)
-		dst := unsafe { voidptr(u64(p.slabs[slot.slab_idx].base) + u64(slot.offset)) }
-		unsafe { C.memcpy(dst, data.data, need) }
-		p.used_host_bytes += need
-		p.puts++
-		p.pages[key] = HostPageEntry{
-			seq_id:       seq_id
-			page_idx:     page_idx
-			slab_idx:     slot.slab_idx
-			offset:       slot.offset
-			length:       data.len
-			last_access:  p.access_tick
-			access_count: prev_freq + 1
-			gdsf_base_l:  p.gdsf_clock
-		}
-		return
 	}
 	mut target_slab := -1
 	for i := p.slabs.len - 1; i >= 0; i-- {
@@ -529,11 +541,10 @@ pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst
 pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
 	key := host_kv_page_key(seq_id, page_idx)
 	if entry := p.pages[key] {
-		p.free_slots << HostKvSlabEntry{
-			slab_idx: entry.slab_idx
-			offset:   entry.offset
-			size:     entry.length
+		_ = p.extent_alloc.free_extent(entry.slab_idx, entry.offset, u64(entry.length)) or {
+			ExtentSpan{}
 		}
+		p.sync_free_slots_from_extent_alloc()
 		if p.used_host_bytes >= u64(entry.length) {
 			p.used_host_bytes -= u64(entry.length)
 		} else {
@@ -567,6 +578,26 @@ pub fn (p &HostKvStreamPool) has_page(seq_id u64, page_idx int) bool {
 	return host_kv_page_key(seq_id, page_idx) in p.pages
 }
 
+// should_spill_to_disk reports whether host RAM usage plus extra_bytes crosses
+// the bandwidth-calibrated spill threshold (1.0 + (1 - ssd_bw/ram_bw) / 3.0).
+// Faster SSDs (threshold near 1.0) trigger proactive spilling earlier (75% of
+// budget), while slow SSDs (threshold near 4/3) wait until 100% of budget.
+pub fn (p &HostKvStreamPool) should_spill_to_disk(extra_bytes u64) bool {
+	if p.max_host_bytes == 0 {
+		return false
+	}
+	max_thresh := 1.0 + 1.0 / 3.0
+	mut thresh := p.spill_threshold
+	if math.is_nan(thresh) || math.is_inf(thresh, 0) || thresh < 1.0 {
+		thresh = 1.0
+	} else if thresh > max_thresh {
+		thresh = max_thresh
+	}
+	trigger_bytes := u64(f64(p.max_host_bytes) * (thresh / max_thresh))
+	effective_bytes := p.used_host_bytes + extra_bytes
+	return effective_bytes > 0 && effective_bytes >= trigger_bytes
+}
+
 pub fn (mut p HostKvStreamPool) touch_hot_slot(seq_id u64, page_idx int) (bool, ?u64) {
 	return p.hot_tracker.touch(host_kv_page_key(seq_id, page_idx))
 }
@@ -589,6 +620,8 @@ pub fn (mut p HostKvStreamPool) free_all() {
 	p.slabs = []HostSlab{}
 	p.pages = map[u64]HostPageEntry{}
 	p.free_slots = []HostKvSlabEntry{}
+	p.extent_alloc.reset()
+	p.hot_tracker = new_hot_slot_tracker(p.resident_budget_pages)
 	p.staged_prefill = map[u64][]int{}
 	p.used_host_bytes = 0
 }

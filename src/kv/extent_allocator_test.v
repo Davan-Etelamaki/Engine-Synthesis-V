@@ -1,0 +1,174 @@
+// Dual-index O(log N) extent allocator & bidirectional coalescing proofs.
+// Targets: ExtentAllocator.free_extent, alloc_best_fit, reserve_best_fit,
+// commit_reservation, abort_reservation, latch_write_error, AVL height bounds,
+// and live wiring in HostKvStreamPool.
+module kv
+
+fn test_extent_allocator_best_fit_split_and_tie_break() {
+	mut a := new_extent_allocator()
+	_ = a.free_extent(0, 0, 1024) or { panic(err) }
+	_ = a.free_extent(0, 2048, 256) or { panic(err) }
+	_ = a.free_extent(0, 4096, 256) or { panic(err) }
+	_ = a.free_extent(0, 8192, 512) or { panic(err) }
+
+	// Exact best-fit picks size 256 with lowest offset (2048 over 4096).
+	s1 := a.alloc_best_fit(256) or { panic('expected 256B fit') }
+	assert s1.slab_idx == 0 && s1.offset == 2048 && s1.size == 256
+
+	// Best-fit with split: need 300 -> picks 512 at 8192, splits remainder [8492, 212).
+	s2 := a.alloc_best_fit(300) or { panic('expected 300B fit') }
+	assert s2.offset == 8192 && s2.size == 300
+	st := a.stats()
+	assert st.split_count == 1
+	assert st.free_extents == 3
+	assert st.free_bytes == 1024 + 256 + 212
+
+	// Allocate exact remainder 212 -> picks 8492.
+	s3 := a.alloc_best_fit(212) or { panic('expected 212B fit') }
+	assert s3.offset == 8492 && s3.size == 212
+	assert a.stats().free_extents == 2
+}
+
+fn test_extent_allocator_bidirectional_coalescing_and_cross_slab_isolation() {
+	mut a := new_extent_allocator()
+	// Insert left [0, 100) and right [200, 150) on slab 0, plus [350, 50) on slab 1.
+	_ = a.free_extent(0, 0, 100) or { panic(err) }
+	_ = a.free_extent(0, 200, 150) or { panic(err) }
+	_ = a.free_extent(1, 350, 50) or { panic(err) }
+	assert a.stats().free_extents == 3
+
+	// Free middle [100, 100) on slab 0 -> must coalesce BOTH left and right into [0, 350)!
+	merged := a.free_extent(0, 100, 100) or { panic(err) }
+	assert merged.slab_idx == 0 && merged.offset == 0 && merged.size == 350
+	st := a.stats()
+	assert st.free_extents == 2 // [0, 350) on slab 0 + [350, 50) on slab 1 (must NOT merge across slabs)
+	assert st.coalesce_merges == 2
+	assert st.free_bytes == 400
+
+	// Now allocate 350 -> must succeed from coalesced slab 0 extent.
+	got := a.alloc_best_fit(350) or { panic('expected 350B coalesced allocation') }
+	assert got.slab_idx == 0 && got.offset == 0 && got.size == 350
+}
+
+fn test_extent_allocator_fail_closed_overlap_bounds_and_write_latch() {
+	mut a := new_extent_allocator()
+	_ = a.free_extent(0, 100, 100) or { panic(err) }
+
+	// Double-free / overlap with predecessor and successor fail closed.
+	mut err_dup := false
+	_ = a.free_extent(0, 100, 50) or { err_dup = true; ExtentSpan{} }
+	assert err_dup
+	mut err_left := false
+	_ = a.free_extent(0, 150, 100) or { err_left = true; ExtentSpan{} }
+	assert err_left
+	mut err_right := false
+	_ = a.free_extent(0, 50, 60) or { err_right = true; ExtentSpan{} }
+	assert err_right
+	mut err_zero := false
+	_ = a.free_extent(0, 500, 0) or { err_zero = true; ExtentSpan{} }
+	assert err_zero
+	mut err_neg := false
+	_ = a.free_extent(-1, 0, 64) or { err_neg = true; ExtentSpan{} }
+	assert err_neg
+
+	// Transactional reservation commit + abort with coalescing.
+	mut res := a.reserve_best_fit(40) or { panic(err) }
+	assert res.span.offset == 100 && res.span.size == 40
+	assert a.stats().active_reserves == 1
+	reclaimed := a.abort_reservation(mut res) or { panic(err) }
+	assert reclaimed.offset == 100 && reclaimed.size == 100
+	assert a.stats().free_extents == 1 && a.stats().active_reserves == 0
+
+	// Write error latch fails closed on allocations & reservations.
+	a.latch_write_error()
+	assert a.alloc_best_fit(16) == none
+	mut latched_err := false
+	_ = a.reserve_best_fit(16) or { latched_err = true; ExtentReservation{} }
+	assert latched_err
+}
+
+fn test_extent_allocator_avl_logarithmic_height_at_scale() {
+	mut a := new_extent_allocator()
+	// Insert 256 disjoint extents in ascending order (worst case for unbalanced BST).
+	for i := 0; i < 256; i++ {
+		_ = a.free_extent(0, u64(i * 128), 64) or { panic(err) }
+	}
+	st := a.stats()
+	assert st.free_extents == 256
+	// AVL max height for N=256 is <= 12 (strictly O(log N)).
+	assert st.offset_tree_height <= 12
+	assert st.size_tree_height <= 12
+
+	// Free all 256 gaps [i*128 + 64, 64) -> entire range must coalesce into 1 extent!
+	for i := 0; i < 256; i++ {
+		_ = a.free_extent(0, u64(i * 128 + 64), 64) or { panic(err) }
+	}
+	st2 := a.stats()
+	assert st2.free_extents == 1
+	assert st2.free_bytes == u64(256 * 128)
+}
+
+fn test_extent_allocator_live_wired_in_host_kv_stream_pool() {
+	mut pool := new_host_kv_stream_pool(4, 16)
+	defer {
+		pool.free_all()
+	}
+	p0 := []u8{len: 256, init: u8(0x11)}
+	p1 := []u8{len: 256, init: u8(0x22)}
+	pool.put_page(1, 0, p0) or { panic(err) }
+	pool.put_page(1, 1, p1) or { panic(err) }
+	assert pool.remove_page(1, 0)
+	assert pool.remove_page(1, 1)
+	// Adjacent 256B + 256B extents must coalesce into a single 512B free extent!
+	st := pool.extent_alloc.stats()
+	assert st.free_extents == 1
+	assert st.free_bytes == 512
+	assert st.coalesce_merges >= 1
+
+	// Putting a 512B page must reuse the coalesced extent without advancing slab tail.
+	slab_used_before := pool.slabs[0].used
+	p_big := []u8{len: 512, init: u8(0x5a)}
+	pool.put_page(2, 0, p_big) or { panic(err) }
+	assert pool.slabs[0].used == slab_used_before
+	assert pool.extent_alloc.stats().free_extents == 0
+	got := pool.get_page(2, 0) or { panic(err) }
+	assert got.len == 512 && got[0] == u8(0x5a) && got[511] == u8(0x5a)
+}
+
+fn test_extent_allocator_transactional_free_preserves_pred_on_succ_overlap() {
+	mut a := new_extent_allocator()
+	_ = a.free_extent(0, 0, 100) or { panic(err) }
+	_ = a.free_extent(0, 200, 100) or { panic(err) }
+	assert a.stats().free_extents == 2
+	assert a.stats().free_bytes == 200
+
+	// [100, 250) touches pred [0, 100) cleanly but overlaps succ [200, 300).
+	// Must fail closed WITHOUT deleting pred [0, 100) or bumping coalesce_merges.
+	mut failed := false
+	_ = a.free_extent(0, 100, 150) or { failed = true; ExtentSpan{} }
+	assert failed
+
+	st := a.stats()
+	assert st.free_extents == 2
+	assert st.free_bytes == 200
+	assert st.coalesce_merges == 0
+	extents := a.list_free_extents_by_offset()
+	assert extents.len == 2
+	assert extents[0].offset == 0 && extents[0].size == 100
+	assert extents[1].offset == 200 && extents[1].size == 100
+
+	// Confirm [0, 100) is still present in the size tree too.
+	s := a.alloc_best_fit(100) or { panic('expected [0,100) intact in size tree') }
+	assert s.offset == 0 && s.size == 100
+}
+
+fn test_host_kv_stream_pool_free_all_resets_hot_tracker() {
+	mut pool := new_host_kv_stream_pool(4, 16)
+	_, _ = pool.touch_hot_slot(1, 0)
+	_, _ = pool.touch_hot_slot(1, 1)
+	assert pool.hot_tracker.resident_count() == 2
+	assert pool.hot_tracker.is_resident(host_kv_page_key(1, 0))
+	pool.free_all()
+	assert pool.hot_tracker.resident_count() == 0
+	assert !pool.hot_tracker.is_resident(host_kv_page_key(1, 0))
+}

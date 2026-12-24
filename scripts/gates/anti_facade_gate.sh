@@ -15,6 +15,9 @@
 #            plus synthetic `dry_run_*` facade helper definitions and call paths in any non-test
 #            src/**/*.v. Legitimate dry-run simulation controlled by a `dry_run bool` flag/field
 #            (e.g. `if dry_run`, `dry_run: false`, `load_weights(dry_run)`) is NOT flagged.
+#   Check 7: Nil-pointer dispatch facades (`*_dispatch.v` or `*_wiring*.v` functions that construct
+#            dispatch config structs with 0 real device-pointer assignments while discarding
+#            `_ = dispatch_*`).
 # Thin bash launcher: all scanning/lexing is implemented in compiled anti_facade_scan.v.
 set -euo pipefail
 
@@ -272,6 +275,23 @@ EOF
 module server
 pub fn cli_tmp() {
     _ = create_private_temp_dir('ok')
+}
+EOF
+    # Positive control for CHECK 7: real device-pointer assignment + checked return code in *_dispatch.v.
+    cat > "${clean}/src/model/ok_dispatch.v" <<'EOF'
+module model
+struct GoodDispatchArgs {
+    mode      int
+    k_in      &f32 = unsafe { nil }
+    num_heads i32
+}
+fn ok_step_dispatch(d_k &f32, mode int) int {
+    rc := dispatch_good_kv(GoodDispatchArgs{
+        mode:      mode
+        k_in:      d_k
+        num_heads: 4
+    })
+    return rc
 }
 EOF
     # Non-prod *_test.v may contain all sabotaged patterns without failing.
@@ -686,6 +706,62 @@ fn dispatch(m &Model) {
 }
 EOF
     expect_sabotage_red "Sabotage 6f (dry_run_* call in src/model/)" "${sab_6f}" "synthetic dry_run_* facade call"
+
+    # Sabotage 7a: *_dispatch.v discarding _ = dispatch_* with 0 device-pointer assignments
+    local sab_7a="${TMP_DIR}/sab_7a"
+    cp -r "${clean}" "${sab_7a}"
+    cat > "${sab_7a}/src/model/bad_synth_dispatch.v" <<'EOF'
+module model
+struct BadKvDispatchArgs {
+    mode      int
+    k_in      &f32 = unsafe { nil }
+    num_heads i32
+}
+fn bad_step_dispatch(mode int) {
+    _ = dispatch_bad_kv(BadKvDispatchArgs{
+        mode:      mode
+        num_heads: 4
+    })
+}
+EOF
+    expect_sabotage_red "Sabotage 7a (*_dispatch.v _ = dispatch_* with 0 ptr assignments)" "${sab_7a}" "CHECK 7"
+
+    # Sabotage 7b: *_wiring*.v discarding _ = dispatch_* with 0 device-pointer assignments
+    local sab_7b="${TMP_DIR}/sab_7b"
+    cp -r "${clean}" "${sab_7b}"
+    cat > "${sab_7b}/src/model/bad_kernel_wiring.v" <<'EOF'
+module model
+struct BadOpsArgs {
+    mode int
+    x    voidptr
+    rows i32
+}
+fn step_wire(mode int) {
+    _ = dispatch_bad_ops(BadOpsArgs{
+        mode: mode
+        rows: 1
+    })
+}
+EOF
+    expect_sabotage_red "Sabotage 7b (*_wiring*.v _ = dispatch_* with 0 ptr assignments)" "${sab_7b}" "CHECK 7"
+
+    # Sabotage 7c: *_dispatch.v assigning explicit unsafe { nil } to pointer field while discarding _ = dispatch_*
+    local sab_7c="${TMP_DIR}/sab_7c"
+    cp -r "${clean}" "${sab_7c}"
+    cat > "${sab_7c}/src/model/bad_nil_ptr_dispatch.v" <<'EOF'
+module model
+struct BadNilArgs {
+    mode int
+    k_in &f32 = unsafe { nil }
+}
+fn bad_nil_dispatch(mode int) {
+    _ = dispatch_bad_nil(BadNilArgs{
+        mode: mode
+        k_in: unsafe { nil }
+    })
+}
+EOF
+    expect_sabotage_red "Sabotage 7c (*_dispatch.v _ = dispatch_* with explicit unsafe { nil } ptr)" "${sab_7c}" "CHECK 7"
 
     echo "VERDICT: SELF-TEST GREEN"
     return 0

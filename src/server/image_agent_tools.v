@@ -155,6 +155,7 @@ struct ImageAgentToolOutcome {
 	preview_ref_thumb_b64 string
 	extra_visuals         []ImageAgentAttachment
 	ui_action_json        string
+	extra_ui_actions      []string
 	error_code            string
 	summary               string
 	pause_for_user        bool
@@ -355,7 +356,11 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				''
 			}
 			quality_audit_json := audit_agent_image_quality_json(rgba, w, h)
-			res := '{"ok":true,"layer_id":${jstr(lid)},"pixels":${cnt},"mean_r":${sr / fc:.2f},"mean_g":${sg / fc:.2f},"mean_b":${sb / fc:.2f},"mean_luma":${ml:.2f},"std_luma":${std_l:.2f},"min_luma":${mn},"max_luma":${mx},"empty_region":${empty_reg_json},"empty_region_area_pct":${empty_reg.area_pct:.2f}${sampled_kv},"quality_audit":${quality_audit_json}}'
+			s.mu.@lock()
+			cur_layers := parse_client_layers_structs(s.client_layers_json)
+			s.mu.unlock()
+			fit_report := evaluate_agent_visual_fit(rgba, w, h, cur_layers, []PromptAssistRegion{})
+			res := '{"ok":true,"layer_id":${jstr(lid)},"pixels":${cnt},"mean_r":${sr / fc:.2f},"mean_g":${sg / fc:.2f},"mean_b":${sb / fc:.2f},"mean_luma":${ml:.2f},"std_luma":${std_l:.2f},"min_luma":${mn},"max_luma":${mx},"empty_region":${empty_reg_json},"empty_region_area_pct":${empty_reg.area_pct:.2f}${sampled_kv},"quality_audit":${quality_audit_json},"fit_critic":${fit_report.to_json()}}'
 			thumb := make_thumb_b64(rgba, w, h)
 			return ImageAgentToolOutcome{
 				ok:                true
@@ -460,6 +465,9 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 		}
 		'list_skills', 'read_skill', 'save_skill', 'delete_skill' {
 			return exec_agent_skill_tool(mut s, tool_name, args_map)
+		}
+		'batch' {
+			return exec_agent_batch_tool(mut s, args_map, entry_epoch, req_id, mut tool_ctx)
 		}
 		'web_search', 'web_fetch' {
 			if voidptr(tool_ctx) == unsafe { nil } || !tool_ctx.enabled {
@@ -577,16 +585,22 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	}
 	mut ops := []diffusion.ImageOpItem{cap: arr.len}
 	mut needs_subject := false
+	mut has_sel_op := false
 	for i, raw_item in arr {
 		parsed := parse_image_op_item(raw_item, w, h) or {
 			valid_enum := canonical_agent_op_enum_json(sel_only)
 			reason := err.msg()
+			repair := repair_agent_ops_on_scratch(arr, w, h)
+			fix_kv := if repair.repaired { ',"repair_hint":${jstr(repair.diagnostic)}' } else { '' }
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'invalid_op'
-				result_json: '{"ok":false,"error_code":"invalid_op","index":${i},"reason":${jstr(reason)},"valid_ops":${valid_enum}}'
+				result_json: '{"ok":false,"error_code":"invalid_op","index":${i},"reason":${jstr(reason)}${fix_kv},"valid_ops":${valid_enum}}'
 				summary:     'Invalid op[${i}]: ${reason}'
 			}
+		}
+		if parsed.op.to_lower().starts_with('sel.') {
+			has_sel_op = true
 		}
 		if sel_only && !parsed.op.to_lower().starts_with('sel.') {
 			valid_enum := canonical_agent_op_enum_json(true)
@@ -614,14 +628,39 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	} else {
 		[]u8{}
 	}
-	res := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
-		rgba:       rgba
-		width:      w
-		height:     h
-		selection:  sel
-		ops:        ops
-		subject_fn: if needs_subject { try_neural_subject_mask } else { unsafe { nil } }
-	})
+	cache_eligible := !sel_only && !has_sel_op
+	cache_key, cache_ids := build_alpha_equiv_ops_key(rgba, w, h, active_mask_b64, parent_id, args_map)
+	mut cache_hit := false
+	mut res := diffusion.ImageOpBatchResult{}
+	if cache_eligible {
+		s.mu.@lock()
+		if ent, _ := s.op_cache.get(cache_key, cache_ids) {
+			res = diffusion.ImageOpBatchResult{
+				ok:            true
+				rgba:          ent.result_rgba.clone()
+				width:         ent.width
+				height:        ent.height
+				applied_count: ops.len
+			}
+			cache_hit = true
+		}
+		s.mu.unlock()
+	}
+	if !cache_hit {
+		res = diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+			rgba:       rgba
+			width:      w
+			height:     h
+			selection:  sel
+			ops:        ops
+			subject_fn: if needs_subject { try_neural_subject_mask } else { unsafe { nil } }
+		})
+		if res.ok && cache_eligible {
+			s.mu.@lock()
+			s.op_cache.put(cache_key, res.rgba, res.width, res.height, 1)
+			s.mu.unlock()
+		}
+	}
 	args_sig := build_agent_op_args_sig(args_map, active_mask_b64)
 	if !res.ok {
 		err_op := sanitize_agent_error_detail(res.error_op, 'unknown')
@@ -725,6 +764,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	}
 	if !pdiff.is_noop {
 		s.canvas_epoch++
+		s.stale_tracker.mark_mutated(s.canvas_epoch)
 	}
 	retry_warn := check_and_record_failed_op(mut s, 'run_deterministic_ops', args_sig, pdiff.is_noop)
 	state_id := s.canvas_state_id()
@@ -1208,6 +1248,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	if !pdiff.is_noop {
 		s.canvas_epoch++
+		s.stale_tracker.mark_mutated(s.canvas_epoch)
 	}
 	retry_warn := check_and_record_failed_op(mut s, 'run_diffusion_edit', args_sig, pdiff.is_noop)
 	state_id := s.canvas_state_id()
@@ -1407,6 +1448,7 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	s.canvas_epoch++
+	s.stale_tracker.mark_mutated(s.canvas_epoch)
 	state_id := s.canvas_state_id()
 	s.edits_since_inspect++
 	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)

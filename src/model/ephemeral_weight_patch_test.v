@@ -72,3 +72,22 @@ fn test_cpu_model_registry_multi_model() {
 	got := reg.models['qwen35-0.8b'] or { panic('missing model') }
 	assert got.served_name == 'qwen35-0.8b'
 }
+
+fn test_ephemeral_layer_dev_cleanup_on_failure() {
+	p := EphemeralWeightPatch{}
+	mut lp := EphemeralLayerPatch{
+		units:          [i32(1), 2]
+		scale_gate:     [f32(1.0), 1.0]
+		mix_up_to_gate: [f32(0.0), 0.0]
+		scale_down:     [f32(1.0), 1.0]
+	}
+	// On CPU (without CUDA), upload_ephemeral_layer_dev fails closed and leaves all device pointers nil.
+	assert !upload_ephemeral_layer_dev(&p, mut lp)
+	assert lp.d_units == unsafe { nil }
+	assert lp.d_sg == unsafe { nil }
+	assert lp.d_mug == unsafe { nil }
+	assert lp.d_sd == unsafe { nil }
+	// free_ephemeral_layer_dev is idempotent on nil pointers.
+	free_ephemeral_layer_dev(&p, mut lp)
+	assert lp.d_units == unsafe { nil }
+}

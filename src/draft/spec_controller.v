@@ -14,6 +14,8 @@ pub:
 	policy              SpecPolicy
 	draft_width         int
 	expected_tok_per_ms f64
+	verify_mode         VerifyMode
+	drafter_kind        ArbDrafterKind
 }
 
 pub struct SpeculationController {
@@ -85,7 +87,7 @@ pub mut:
 }
 
 pub fn (mut r RowCostLearner) observe(extra_rows int, step_ms f64) bool {
-	if step_ms <= 0.0 {
+	if math.is_nan(step_ms) || math.is_inf(step_ms, 0) || step_ms <= 0.0 {
 		return false
 	}
 	x := math.max(f64(extra_rows), 0.0)
@@ -246,6 +248,66 @@ fn (sc &SpeculationController) draft_cost_for(policy SpecPolicy) f64 {
 	}
 }
 
+fn (sc &SpeculationController) effective_marginal_gamma(d f64) f64 {
+	base_gamma := sc.row_cost_learner.row_cost_ratio(sc.gamma)
+	if sc.marginal_ring.ema.initialized && sc.marginal_ring.count >= 6
+		&& sc.marginal_ring.ema.value > 0.0 && d > 1e-4 {
+		return clamp_f64(sc.marginal_ring.ema.value / d, 0.005, 0.50)
+	}
+	return base_gamma
+}
+
+fn (sc &SpeculationController) current_drafter_arb_decision() ArbDrafterKind {
+	eff_pos := if sc.drafter_arb.mtp_init || sc.drafter_arb.probe_steps_left > 0
+		|| sc.drafter_arb.switches > 0 {
+		if int(sc.observations) > sc.drafter_arb.window_edge_pos {
+			int(sc.observations)
+		} else {
+			sc.drafter_arb.window_edge_pos
+		}
+	} else {
+		int(sc.observations)
+	}
+	return sc.drafter_arb.select_drafter(eff_pos)
+}
+
+fn (sc &SpeculationController) make_decision(policy SpecPolicy, draft_width int, expected_tok_per_ms f64) SpecDecision {
+	verify_rows := if policy == .plain || draft_width <= 0 { 1 } else { 1 + draft_width }
+	return SpecDecision{
+		policy:              policy
+		draft_width:         draft_width
+		expected_tok_per_ms: expected_tok_per_ms
+		verify_mode:         sc.verify_mode_chooser.choose(verify_rows)
+		drafter_kind:        sc.current_drafter_arb_decision()
+	}
+}
+
+fn (sc &SpeculationController) refine_width_tile_boundary(neural_policy SpecPolicy, cand_w int, bs int) int {
+	if cand_w <= 7 || sc.observations < 8 || !sc.marginal_ring.ema.initialized
+		|| sc.marginal_ring.count < 6 || sc.q.len < 8 {
+		return cand_w
+	}
+	d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
+	eff_g := sc.effective_marginal_gamma(d)
+	b_scale := if bs > 1 { 1.0 + 0.05 * f64(bs - 1) } else { 1.0 }
+	cfg := StaircaseCutConfig{
+		verify_ms: [
+			d * (1.0 + eff_g * b_scale * 7.0),
+			d * (1.0 + eff_g * b_scale * 15.0),
+			d * (1.0 + eff_g * b_scale * 23.0),
+			d * (1.0 + eff_g * b_scale * 31.0),
+		]!
+		draft_ms:  sc.draft_cost_for(neural_policy)
+		commit_ms: 0.0
+	}
+	lim := if cand_w < sc.q.len { cand_w } else { sc.q.len }
+	cut := staircase_verify_cut(sc.q[..lim], &sc.q_cal, cfg)
+	if cut.kept_draft_nodes >= 1 && cut.kept_draft_nodes < cand_w {
+		return cut.kept_draft_nodes
+	}
+	return cand_w
+}
+
 fn (sc &SpeculationController) predict_step_ms(policy SpecPolicy, width int, batch_size int) f64 {
 	d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
 	if policy == .plain || width <= 0 {
@@ -254,7 +316,7 @@ fn (sc &SpeculationController) predict_step_ms(policy SpecPolicy, width int, bat
 	b_scale := if batch_size > 1 { 1.0 + 0.05 * f64(batch_size - 1) } else { 1.0 }
 	t := f64(width)
 	c_kappa := sc.draft_cost_for(policy)
-	eff_gamma := sc.row_cost_learner.row_cost_ratio(sc.gamma)
+	eff_gamma := sc.effective_marginal_gamma(d)
 	// L(T) = D * (1 + gamma * T) + c * kappa * T
 	return d * (1.0 + eff_gamma * b_scale * t) + c_kappa * t
 }
@@ -305,33 +367,50 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 		e_tokens := 1.0 + f64(w) * sc.calibrate_prob(sc.lookup_accept_ema)
 		lookup_tps := e_tokens / l_ms
 		if lookup_tps > plain_tps {
-			return SpecDecision{
-				policy:              .lookup
-				draft_width:         w
-				expected_tok_per_ms: lookup_tps
-			}
+			return sc.make_decision(.lookup, w, lookup_tps)
 		}
 	}
 
 	// 2. Neural draft policy (DFlash preferred over MTP when available).
 	if !sc.has_dflash && !sc.has_mtp {
-		return SpecDecision{
-			policy:              .plain
-			draft_width:         0
-			expected_tok_per_ms: plain_tps
-		}
+		return sc.make_decision(.plain, 0, plain_tps)
 	}
 	neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
 	best_w, best_tps, _, _ := sc.best_neural_width(neural_policy, bs)
 
 	if sc.spec_armed {
 		sc.plain_steps_since_probe = 0
+		// 2a. Economics gate (64-round window >5% loss -> parked, re-probes per SpecEconGate schedule,
+		// and periodic anchor-only calibration rounds return plain W=0).
+		if !sc.econ_gate.should_draft() {
+			return sc.make_decision(.plain, 0, plain_tps)
+		}
+		// 2b. Latency-debt cooldown / retirement guard (engages after warm-up).
+		if sc.observations >= 8 && !sc.latency_debt.should_allow_spec() {
+			return sc.make_decision(.plain, 0, plain_tps)
+		}
 		mut rec_w := best_w
+		// 2c. AdaptiveDepthController One-SE parking, 2-round steady probe, and depth refinement.
+		if sc.observations >= 8 && sc.adaptive_depth.trials >= 16
+			&& sc.adaptive_depth.depth_cost_ema.len > 0 && sc.adaptive_depth.depth_cost_ema[0].initialized {
+			ad_k := sc.adaptive_depth.decide()
+			if ad_k <= 0 {
+				return sc.make_decision(.plain, 0, plain_tps)
+			}
+			if sc.adaptive_depth.parked && (sc.adaptive_depth.probe_round == 1
+				|| sc.adaptive_depth.probe_round == 2) {
+				rec_w = if ad_k <= sc.max_width { ad_k } else { sc.max_width }
+			} else if ad_k < rec_w {
+				rec_w = ad_k
+			}
+		}
+		// 2d. GPU tensor-core tile-boundary refinement (staircase_verify_cut + marginal_ring).
+		rec_w = sc.refine_width_tile_boundary(neural_policy, rec_w, bs)
 		if rec_w < sc.max_width {
 			sc.steps_below_max_width++
 			if sc.stale_probe_interval > 0 && sc.steps_below_max_width >= sc.stale_probe_interval {
 				sc.steps_below_max_width = 0
-				rec_w = best_w + 1
+				rec_w = rec_w + 1
 			}
 		} else {
 			sc.steps_below_max_width = 0
@@ -341,11 +420,7 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 		} else {
 			(1.0 + sc.expected_extra_tokens(rec_w)) / sc.predict_step_ms(neural_policy, rec_w, bs)
 		}
-		return SpecDecision{
-			policy:              neural_policy
-			draft_width:         rec_w
-			expected_tok_per_ms: rec_tps
-		}
+		return sc.make_decision(neural_policy, rec_w, rec_tps)
 	}
 
 	// Disarmed: honor <= 0.4% probe budget (1 probe per 250 plain steps).
@@ -354,18 +429,10 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 		sc.plain_steps_since_probe = 0
 		probe_w := if sc.max_width >= 1 { 1 } else { 0 }
 		probe_tps := (1.0 + sc.expected_extra_tokens(probe_w)) / sc.predict_step_ms(neural_policy, probe_w, bs)
-		return SpecDecision{
-			policy:              neural_policy
-			draft_width:         probe_w
-			expected_tok_per_ms: probe_tps
-		}
+		return sc.make_decision(neural_policy, probe_w, probe_tps)
 	}
 
-	return SpecDecision{
-		policy:              .plain
-		draft_width:         0
-		expected_tok_per_ms: plain_tps
-	}
+	return sc.make_decision(.plain, 0, plain_tps)
 }
 
 // recommend_deterministic evaluates the speculative policy without mutating
@@ -380,34 +447,33 @@ pub fn (sc &SpeculationController) recommend_deterministic(batch_size int, has_l
 		l_ms := sc.predict_step_ms(.lookup, w, bs)
 		lookup_tps := (1.0 + f64(w) * sc.lookup_accept_ema) / l_ms
 		if lookup_tps > plain_tps {
-			return SpecDecision{
-				policy:              .lookup
-				draft_width:         w
-				expected_tok_per_ms: lookup_tps
-			}
+			return sc.make_decision(.lookup, w, lookup_tps)
 		}
 	}
 	if !sc.has_dflash && !sc.has_mtp {
-		return SpecDecision{
-			policy:              .plain
-			draft_width:         0
-			expected_tok_per_ms: plain_tps
-		}
+		return sc.make_decision(.plain, 0, plain_tps)
 	}
 	neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
 	best_w, best_tps, _, _ := sc.best_neural_width(neural_policy, bs)
 	if sc.spec_armed {
-		return SpecDecision{
-			policy:              neural_policy
-			draft_width:         best_w
-			expected_tok_per_ms: best_tps
+		if !sc.econ_gate.should_draft() {
+			return sc.make_decision(.plain, 0, plain_tps)
 		}
+		if sc.observations >= 8 && (sc.latency_debt.retired || sc.latency_debt.cooldown_rounds > 0) {
+			return sc.make_decision(.plain, 0, plain_tps)
+		}
+		if sc.observations >= 8 && sc.adaptive_depth.parked && sc.adaptive_depth.probe_round == 0 {
+			return sc.make_decision(.plain, 0, plain_tps)
+		}
+		rec_w := sc.refine_width_tile_boundary(neural_policy, best_w, bs)
+		rec_tps := if rec_w == best_w {
+			best_tps
+		} else {
+			(1.0 + sc.expected_extra_tokens(rec_w)) / sc.predict_step_ms(neural_policy, rec_w, bs)
+		}
+		return sc.make_decision(neural_policy, rec_w, rec_tps)
 	}
-	return SpecDecision{
-		policy:              .plain
-		draft_width:         0
-		expected_tok_per_ms: plain_tps
-	}
+	return sc.make_decision(.plain, 0, plain_tps)
 }
 
 pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, accepted int, step_ms f64) {
@@ -421,7 +487,7 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 	}
 
 	// 1. Update online weighted-OLS row_cost learner, stall-proof metacontroller, and NLMS latency model.
-	if step_ms > 0.0 {
+	if !math.is_nan(step_ms) && !math.is_inf(step_ms, 0) && step_ms > 0.0 {
 		extra_rows := if policy == .plain || proposed <= 0 { 0 } else { proposed }
 		sc.row_cost_learner.observe(extra_rows, step_ms)
 		est_ms, est_ok := sc.marginal_ring.push_and_estimate(0, 1, 1, extra_rows, step_ms)
@@ -436,6 +502,10 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 		if extra_rows > 0 {
 			sc.q_cal.observe(sc.expected_extra_tokens(extra_rows), f64(acc))
 			sc.latency_debt.observe(step_ms * 1000.0, acc, sc.base_decode_ms * 1000.0)
+			if policy == .mtp || policy == .dflash {
+				arb_kind := if policy == .mtp { ArbDrafterKind.mtp } else { ArbDrafterKind.cheap }
+				sc.drafter_arb.observe(int(sc.observations), arb_kind, f64(1 + acc) / step_ms)
+			}
 		}
 		expected_ms := sc.predict_step_ms(policy, proposed, 1)
 		max_clamp := if expected_ms > 0.1 { 5.0 * expected_ms } else { 500.0 }
@@ -477,12 +547,7 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 			lim := if proposed < sc.q.len { proposed } else { sc.q.len }
 			for i := 0; i < lim; i++ {
 				hit := if i < acc { 1.0 } else { 0.0 }
-				sc.q[i] = (1.0 - ema_alpha) * sc.q[i] + ema_alpha * hit
-				if sc.q[i] < 0.0 {
-					sc.q[i] = 0.0
-				} else if sc.q[i] > 1.0 {
-					sc.q[i] = 1.0
-				}
+				sc.q[i] = math.clamp((1.0 - ema_alpha) * sc.q[i] + ema_alpha * hit, 0.0, 1.0)
 			}
 			// Enforce monotone non-increasing marginal acceptance probability across draft positions.
 			// Untested tail positions (q[lim..]) are bounded above by q[lim-1] without false decay.
@@ -493,6 +558,7 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 			}
 			// 3. Schmitt-trigger (+/-10% hysteresis) on online speculative breakeven e*.
 			_, _, best_e_acc, best_e_star := sc.best_neural_width(policy, 1)
+			was_armed := sc.spec_armed
 			if sc.spec_armed {
 				if sc.observations >= 8 && best_e_acc <= 0.90 * best_e_star {
 					sc.spec_armed = false
@@ -501,6 +567,12 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 				if best_e_acc >= 1.10 * best_e_star {
 					sc.spec_armed = true
 				}
+			}
+			if !was_armed && sc.spec_armed {
+				sc.latency_debt = new_latency_debt_guard()
+				sc.adaptive_depth.parked = false
+				sc.adaptive_depth.probe_round = 0
+				sc.adaptive_depth.park_steps = 0
 			}
 		}
 	}
@@ -697,6 +769,9 @@ pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accep
 	for i := 0; i < n_obs; i++ {
 		hit := if i < acc { 1.0 } else { 0.0 }
 		mut p := pred_probs[i]
+		if math.is_nan(p) || math.is_inf(p, 0) {
+			continue
+		}
 		if p < 1e-4 {
 			p = 1e-4
 		} else if p > 1.0 - 1e-4 {
@@ -720,6 +795,9 @@ pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accep
 		sc.obs_pred_ema
 	}
 	raw_alpha := math.log(acc_c) / math.log(pred_c)
+	if math.is_nan(raw_alpha) || math.is_inf(raw_alpha, 0) {
+		return
+	}
 	sc.cal_alpha = if raw_alpha < 0.98 {
 		0.98
 	} else if raw_alpha > 1.45 {
@@ -731,27 +809,18 @@ pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accep
 
 // Applies the survival-censored log-space power calibration: p_cal = p_raw ^ cal_alpha.
 pub fn (sc &SpeculationController) calibrate_prob(p_raw f64) f64 {
-	if p_raw <= 0.0 {
+	if math.is_nan(p_raw) || math.is_inf(p_raw, 0) || p_raw <= 0.0 {
 		return 0.0
 	}
 	if p_raw >= 1.0 {
 		return 1.0
 	}
-	alpha := if sc.cal_alpha < 0.98 {
-		0.98
-	} else if sc.cal_alpha > 1.45 {
-		1.45
-	} else {
-		sc.cal_alpha
-	}
+	alpha := math.clamp(sc.cal_alpha, 0.98, 1.45)
 	cal := math.pow(p_raw, alpha)
-	return if cal < 0.0 {
-		0.0
-	} else if cal > 1.0 {
-		1.0
-	} else {
-		cal
+	if math.is_nan(cal) || math.is_inf(cal, 0) {
+		return 0.0
 	}
+	return math.clamp(cal, 0.0, 1.0)
 }
 
 // Online 10-bin probability decile hit-rate calibrator (TandemEngine StairCut / ProbDeciles).
@@ -892,11 +961,7 @@ pub fn staircut_admit_merged_tree(spine_toks []u32, spine_probs []f32, sib_toks 
 			q_chain *= f32(0.95)
 		}
 	}
-	final_ev := if toks.len > 0 {
-		(f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
-	} else {
-		f32(0.0)
-	}
+	final_ev := (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
 	return MergedTreePlan{
 		tokens:  toks
 		parents: parents
@@ -1160,8 +1225,9 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			cfg := req.sampling_tree
 			sampled := gumbel_max_sample_f32(cfg.logits, cfg.temperature, cfg.block_id,
 				cfg.pos, cfg.stream_tag, cfg.seed)
-			kept := top_p_lower_bound_filter_f32(cfg.probs, cfg.top_p)
-			pm := point_mass_reject_verify_f32(cfg.probs, cfg.draft_tok, cfg.block_id,
+			filtered_probs, kept := filter_top_p_nucleus_f32(cfg.probs, cfg.top_p)
+			verify_probs := if filtered_probs.len > 0 { filtered_probs } else { cfg.probs }
+			pm := point_mass_reject_verify_f32(verify_probs, cfg.draft_tok, cfg.block_id,
 				cfg.pos, cfg.seed)
 			shadow_started := if cfg.trigger_shadow {
 				sc.drafter_arb.trigger_shadow_probe(cfg.seq_pos)

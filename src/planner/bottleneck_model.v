@@ -47,18 +47,30 @@ pub mut:
 	dominant_bottleneck    string
 }
 
+pub struct AutotuneRecommendation {
+pub:
+	enabled         bool
+	fingerprint     string
+	selected_cf     string
+	baseline_spread f64
+	accepted_knobs  map[string]string
+	decisions       []AutotuneDecision
+}
+
 pub struct BottleneckAnalysis {
 pub mut:
-	hw               HardwareSpec
-	weights          ModelWeightProfile
-	counterfactual   string
-	microbench_arch  string
-	microbench_count int
-	op_dag           []OpDagNode
-	regimes          []RegimeBreakdown
-	cuobjdump        CuobjdumpReport
-	has_cuobjdump    bool
-	warnings         []string
+	hw                HardwareSpec
+	weights           ModelWeightProfile
+	counterfactual    string
+	microbench_arch   string
+	microbench_count  int
+	op_dag            []OpDagNode
+	regimes           []RegimeBreakdown
+	cuobjdump         CuobjdumpReport
+	has_cuobjdump     bool
+	autotune          AutotuneRecommendation
+	routed_loop_depth int
+	warnings          []string
 }
 
 pub fn coupon_collector_expected_unique(num_experts int, top_k int, rows int) f64 {
@@ -381,6 +393,8 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 	if floors.len == 0 && microbench_json.len > 0 {
 		warnings << 'no calibrated microbench floors found for arch=${hw.arch} in ${microbench_json}; using conservative defaults'
 	}
+	mut autotune_rec := AutotuneRecommendation{}
+	mut routed_depth := 0
 	if cf == 'autotune' {
 		mut tuner := new_spread_gated_autotuner(hw, SpreadAutotunerConfig{
 			margin:           0.01
@@ -402,7 +416,7 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 			r_pf := eval_regime('prefill_4k', 1, 4096, 0, 0, active_cf, hw, wp, floors)
 			return r_dec.t_model_ms + r_pf.t_model_ms
 		}
-		_ := tuner.run(cands, measure_cf)!
+		decisions := tuner.run(cands, measure_cf)!
 		chosen := tuner.accepted_knobs()
 		spread := tuner.baseline_spread()
 		if best_cf := chosen['cf'] {
@@ -410,6 +424,14 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 		} else {
 			cf = 'baseline'
 			warnings << 'autotune retained baseline (spread=${spread:.4f}ms)'
+		}
+		autotune_rec = AutotuneRecommendation{
+			enabled:         true
+			fingerprint:     tuner.journal.fingerprint
+			selected_cf:     cf
+			baseline_spread: spread
+			accepted_knobs:  chosen
+			decisions:       decisions
 		}
 	} else if cf == 'loop_routed' {
 		router := new_pass1_depth_router(2, 4, [
@@ -420,6 +442,7 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 		h_norm := f64(wp.hidden_size) / 4096.0
 		l_norm := f64(wp.n_layers) / 64.0
 		route := router.route_pass1([h_norm, l_norm, h_norm, l_norm], 2)!
+		routed_depth = route.selected_depth
 		warnings << 'loop_routed selected depth=${route.selected_depth}/${router.max_loops}'
 	}
 	if cf == 'moe_native_mxfp4_tc' && hw.tc_fp4_flops_per_sm_cycle <= 0.0 {
@@ -454,6 +477,7 @@ pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_js
 	return BottleneckAnalysis{
 		hw: hw, weights: wp, counterfactual: cf, microbench_arch: hw.arch
 		microbench_count: floors.len, op_dag: build_op_dag(wp), regimes: regimes
-		cuobjdump: cu_rep, has_cuobjdump: has_cu, warnings: warnings
+		cuobjdump: cu_rep, has_cuobjdump: has_cu, autotune: autotune_rec
+		routed_loop_depth: routed_depth, warnings: warnings
 	}
 }

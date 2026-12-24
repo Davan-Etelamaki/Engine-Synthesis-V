@@ -6,6 +6,7 @@ module server
 import cognition
 import config
 import kv
+import model
 import net.http
 import substrate
 import tokenizer
@@ -269,4 +270,52 @@ fn test_branch_readout_memo_wired_into_decisions_and_cache_clear() {
 	clr := h.handle(tc_http_req(.post, '/v1/cache/clear', '{"include_pinned":false}', ''))
 	assert clr.status_code == 200
 	assert h.branch_memo.stats().size == 0
+}
+
+fn test_live_request_forward_extras_answer_now_registration_and_signal() {
+	// Helper preservation: with_grammar_src and with_capture_and_media must preserve request_id.
+	base_ex := RequestForwardExtras{
+		request_id: 'req-preserve-99'
+	}
+	assert with_grammar_src(base_ex, 'root ::= "ok"').request_id == 'req-preserve-99'
+	assert with_capture_and_media(base_ex, unsafe { nil }, []model.ImageEmbedSpan{}, []u32{}).request_id == 'req-preserve-99'
+
+	mut h := tc_make_handler(substrate.new_scoped_api_key_store())
+	mut h_ptr := &h
+	mut active_id_box := ['']
+	mut signaled_ok := [false]
+	mut consumed_ok := [false]
+	h.opts.infer_fn = fn [mut h_ptr, mut active_id_box, mut signaled_ok, mut consumed_ok] (_ []u32, _ cognition.SamplerParams, _ cognition.LoopDecision) InferenceResult {
+		target_id := active_id_box[0]
+		if target_id.len > 0 && h_ptr.answer_now.signal(target_id) {
+			signaled_ok[0] = true
+			consumed_ok[0] = h_ptr.answer_now.consume_signal(target_id)
+		}
+		return InferenceResult{
+			chunks:            ['done']
+			completion_tokens: 1
+			finish_reason:     'stop'
+		}
+	}
+
+	endpoints := [
+		['/v1/chat/completions', '{"model":"tc-test-model","messages":[{"role":"user","content":"think"}]}', 'trace-an-chat-1'],
+		['/v1/messages', '{"model":"tc-test-model","max_tokens":16,"messages":[{"role":"user","content":"think"}]}', 'trace-an-msg-2'],
+		['/v1/responses', '{"model":"tc-test-model","input":"think"}', 'trace-an-resp-3'],
+	]
+	for ep in endpoints {
+		active_id_box[0] = ep[2]
+		signaled_ok[0] = false
+		consumed_ok[0] = false
+		mut req := tc_http_req(.post, ep[0], ep[1], '')
+		req.header.add_custom('X-Request-Id', ep[2]) or {}
+		resp := h.handle(req)
+		assert resp.status_code == 200
+		assert (resp.header.get_custom('X-Request-Id') or { '' }) == ep[2]
+		assert signaled_ok[0]
+		assert consumed_ok[0]
+		// Cleanly unregistered after request finishes.
+		assert h.answer_now.active_count() == 0
+		assert !h.answer_now.signal(ep[2])
+	}
 }

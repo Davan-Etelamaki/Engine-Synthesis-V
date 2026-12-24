@@ -427,12 +427,15 @@ pub fn forward_attn(m WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2
 	if w_k.rows != w_v.rows || w_k.cols != w_v.cols || w_k.cols != w_q.cols {
 		return error('attn k/v shape mismatch: k=[${w_k.rows},${w_k.cols}] v=[${w_v.rows},${w_v.cols}] q_cols=${w_q.cols}')
 	}
+	if w_q.rows <= 0 || w_k.rows <= 0 || w_q.cols <= 0 {
+		return error('attn empty weight matrix: q=[${w_q.rows},${w_q.cols}] k=[${w_k.rows},${w_k.cols}]')
+	}
 	if head_dim <= 0 || w_q.rows % head_dim != 0 || w_k.rows % head_dim != 0 {
 		return error('attn head_dim=${head_dim} does not divide q_rows=${w_q.rows} or kv_rows=${w_k.rows}')
 	}
 	n_q := w_q.rows / head_dim
 	n_kv := w_k.rows / head_dim
-	if n_q % n_kv != 0 {
+	if n_q <= 0 || n_kv <= 0 || n_q % n_kv != 0 {
 		return error('attn GQA mismatch: n_q=${n_q} not divisible by n_kv=${n_kv}')
 	}
 	rep := n_q / n_kv

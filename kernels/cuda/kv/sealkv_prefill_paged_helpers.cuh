@@ -392,10 +392,10 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
                     qa3 = q_frag[ks][3];
                 } else {
                     int d0 = ks * 16 + tid_in_group * 2;
-                    qa0 = (has_r0 && d0 < head_dim) ? __ldg(reinterpret_cast<const uint32_t*>(q + calc_q_base0() + d0)) : 0u;
-                    qa2 = (has_r0 && d0 < head_dim) ? __ldg(reinterpret_cast<const uint32_t*>(q + calc_q_base0() + d0 + 8)) : 0u;
-                    qa1 = (has_r1 && d0 < head_dim) ? __ldg(reinterpret_cast<const uint32_t*>(q + calc_q_base1() + d0)) : 0u;
-                    qa3 = (has_r1 && d0 < head_dim) ? __ldg(reinterpret_cast<const uint32_t*>(q + calc_q_base1() + d0 + 8)) : 0u;
+                    qa0 = (has_r0 && d0 < head_dim) ? *reinterpret_cast<const uint32_t*>(q + calc_q_base0() + d0) : 0u;
+                    qa2 = (has_r0 && d0 < head_dim) ? *reinterpret_cast<const uint32_t*>(q + calc_q_base0() + d0 + 8) : 0u;
+                    qa1 = (has_r1 && d0 < head_dim) ? *reinterpret_cast<const uint32_t*>(q + calc_q_base1() + d0) : 0u;
+                    qa3 = (has_r1 && d0 < head_dim) ? *reinterpret_cast<const uint32_t*>(q + calc_q_base1() + d0 + 8) : 0u;
                 }
             };
             if constexpr (Q_ROWS == 8) {

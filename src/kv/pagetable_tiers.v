@@ -225,6 +225,10 @@ fn (pt &PageTable) policy_retention_bonus_map(snap_kept map[int]bool) map[int]f6
 }
 
 pub fn (pt &PageTable) find_cold_vram_page() ?int {
+	return pt.find_cold_vram_page_excluding([]int{})
+}
+
+fn (pt &PageTable) find_cold_vram_page_excluding(protect_seq_ids []int) ?int {
 	snap_kept := pt.policy_snap_kept_pages()
 	bonus_map := pt.policy_retention_bonus_map(snap_kept)
 	mut best_pid := -1
@@ -238,7 +242,10 @@ pub fn (pt &PageTable) find_cold_vram_page() ?int {
 			if p.state == .free_page || p.tier != .vram || p.ref_count != 1 {
 				continue
 			}
-			if pt.is_page_pinned_sys(p.page_id) {
+			if pt.is_page_pinned_sys(p.page_id) || !pt.is_page_fence_retired(p.page_id) {
+				continue
+			}
+			if protect_seq_ids.len > 0 && p.seq_id in protect_seq_ids {
 				continue
 			}
 			if pass == 0 && (p.state != .nvfp4_sealed || pt.is_user_branch_page(p.page_id)) {
@@ -489,6 +496,10 @@ pub fn (pt &PageTable) host_kv_pool_stats() HostKvPoolStats {
 }
 
 pub fn (mut pt PageTable) evict_lru_to_ram() !int {
+	return pt.evict_lru_to_ram_excluding([]int{})
+}
+
+pub fn (mut pt PageTable) evict_lru_to_ram_excluding(protect_seq_ids []int) !int {
 	mut best_pid := -1
 	mut best_tick := u64(0xffffffffffffffff)
 	// First check unreferenced (ref_count == 0) pages that can be reclaimed to free_list immediately,
@@ -497,7 +508,10 @@ pub fn (mut pt PageTable) evict_lru_to_ram() !int {
 		if p.state == .free_page || p.tier != .vram || p.ref_count != 0 {
 			continue
 		}
-		if pt.is_page_pinned_sys(p.page_id) {
+		if pt.is_page_pinned_sys(p.page_id) || !pt.is_page_fence_retired(p.page_id) {
+			continue
+		}
+		if protect_seq_ids.len > 0 && p.seq_id in protect_seq_ids {
 			continue
 		}
 		if p.last_access < best_tick {
@@ -506,7 +520,11 @@ pub fn (mut pt PageTable) evict_lru_to_ram() !int {
 		}
 	}
 	if best_pid < 0 {
-		if cold := pt.find_cold_vram_page() {
+		if protect_seq_ids.len == 0 {
+			if cold := pt.find_cold_vram_page() {
+				best_pid = cold
+			}
+		} else if cold := pt.find_cold_vram_page_excluding(protect_seq_ids) {
 			best_pid = cold
 		}
 	}
@@ -554,6 +572,10 @@ pub fn (mut pt PageTable) mark_page_offloaded_copy(pid int, in_ram bool) bool {
 // DMA/offload fence has retired, advances the monotonic GDSF clock L, and demotes
 // the victim to host RAM.
 pub fn (mut pt PageTable) evict_vram_gdsf_to_ram(cfg GdsfEvictConfig) !int {
+	return pt.evict_vram_gdsf_to_ram_excluding(cfg, []int{})
+}
+
+pub fn (mut pt PageTable) evict_vram_gdsf_to_ram_excluding(cfg GdsfEvictConfig, protect_seq_ids []int) !int {
 	snap_kept := pt.policy_snap_kept_pages()
 	bonus_map := pt.policy_retention_bonus_map(snap_kept)
 	mut best_pid := -1
@@ -568,6 +590,9 @@ pub fn (mut pt PageTable) evict_vram_gdsf_to_ram(cfg GdsfEvictConfig) !int {
 				continue
 			}
 			if !pt.is_page_fence_retired(p.page_id) {
+				continue
+			}
+			if protect_seq_ids.len > 0 && p.seq_id in protect_seq_ids {
 				continue
 			}
 			if pass == 0 {

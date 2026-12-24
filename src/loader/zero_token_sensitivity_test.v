@@ -4,7 +4,9 @@
 // sensitivity scorer, and streaming 1-shard FP32 LoRA delta fusion.
 module loader
 
+import encoding.binary
 import math
+import os
 
 fn test_ridge_damped_expert_imatrix_formula_and_cold_prior() {
 	i_e := [10.0, 20.0, 30.0]
@@ -190,4 +192,111 @@ fn test_apply_lora_delta_fp32_shard_exact_matmul() {
 	mut dim_err := false
 	apply_lora_delta_fp32_shard(mut w, [f32(1.0)], a, 2, 3, 2, f32(0.5)) or { dim_err = true }
 	assert dim_err
+}
+
+fn test_ple_table_fp32_hot_cache_default_on_bit_exact_and_close() {
+	tmp_dir := '/tmp/es_ple_hot_cache_test_${os.getpid()}'
+	os.mkdir_all(tmp_dir) or { panic('mkdir failed: ${err}') }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	ple_path := os.join_path(tmp_dir, 'ngram_embedding.safetensors')
+	// Build a minimal real BF16 PLE safetensors file: 4 heads, head_dim=4, 4 rows.
+	mut payload := []u8{}
+	append_i64_le := fn (mut b []u8, vals []i64) (u64, u64) {
+		start := u64(b.len)
+		for v in vals {
+			mut tmp := []u8{len: 8}
+			binary.little_endian_put_u64(mut tmp, u64(v))
+			b << tmp
+		}
+		return start, u64(b.len)
+	}
+	ho_s, ho_e := append_i64_le(mut payload, [i64(0), 1, 2, 3])
+	hv_s, hv_e := append_i64_le(mut payload, [i64(1), 1, 1, 1])
+	lm_s, lm_e := append_i64_le(mut payload, [i64(1), 3, 5])
+	sh_s := u64(payload.len)
+	// 4 rows x 4 BF16 values (distinct non-zero dyadic floats).
+	bf16_rows := [
+		[u16(0x3f80), u16(0xc000), u16(0x4040), u16(0xbf00)], // 1.0, -2.0, 3.0, -0.5
+		[u16(0x4080), u16(0xc0a0), u16(0x3e80), u16(0x4100)], // 4.0, -5.0, 0.25, 8.0
+		[u16(0xbf80), u16(0x4000), u16(0xc040), u16(0x3f00)],
+		[u16(0x4120), u16(0xc140), u16(0x3fc0), u16(0xbfc0)],
+	]
+	for row in bf16_rows {
+		for h in row {
+			payload << u8(h & 0xff)
+			payload << u8((h >> 8) & 0xff)
+		}
+	}
+	sh_e := u64(payload.len)
+	hdr := '{"ple.head_offsets":{"dtype":"I64","shape":[4],"data_offsets":[${ho_s},${ho_e}]},"ple.head_vocab_sizes":{"dtype":"I64","shape":[4],"data_offsets":[${hv_s},${hv_e}]},"ple.layer_multipliers":{"dtype":"I64","shape":[3],"data_offsets":[${lm_s},${lm_e}]},"ple.shard_0.weight":{"dtype":"BF16","shape":[4,4],"data_offsets":[${sh_s},${sh_e}]}}'
+	mut file_bytes := []u8{len: 8}
+	binary.little_endian_put_u64(mut file_bytes, u64(hdr.len))
+	file_bytes << hdr.bytes()
+	file_bytes << payload
+	os.write_file_array(ple_path, file_bytes) or { panic('write ple safetensors failed: ${err}') }
+
+	sf := open_safetensors_header(ple_path) or { panic('open_safetensors_header failed: ${err}') }
+	manifest := ModelManifest{
+		shards:   [sf]
+		ple_path: ple_path
+	}
+	mut pt := new_ple_table(ple_path, sf.data_offset, 16, false)
+	pt.load_ple_metadata(&manifest, 3, 2, 16, 2) or { panic('load_ple_metadata failed: ${err}') }
+	assert pt.fp32_hot_cache != unsafe { nil }
+	assert pt.fp32_hot_cache.row_dim == 4
+	assert pt.fp32_hot_cache.num_slots == 16
+
+	mut raw_buf := []u8{len: pt.row_bytes}
+	mut stream_buf := []u32{len: 4}
+	mut sym_buf := []u32{len: 4}
+	mut miss_f32 := []f32{len: 4}
+	mut miss_f16 := []u16{len: 4}
+	pt.dequant_shard_row_into(1, 0, miss_f16.data, miss_f32.data, mut raw_buf, mut stream_buf, mut sym_buf)
+	h0, m0 := pt.fp32_hot_cache.stats()
+	assert h0 == 0 && m0 == 1
+
+	mut hit_f32 := []f32{len: 4}
+	mut hit_f16 := []u16{len: 4}
+	pt.dequant_shard_row_into(1, 0, hit_f16.data, hit_f32.data, mut raw_buf, mut stream_buf, mut sym_buf)
+	h1, m1 := pt.fp32_hot_cache.stats()
+	assert h1 == 1 && m1 == 1
+	for i := 0; i < 4; i++ {
+		assert hit_f32[i] == miss_f32[i]
+		assert hit_f16[i] == miss_f16[i]
+	}
+
+	pt.close()
+	assert pt.fp32_hot_cache == unsafe { nil }
+}
+
+fn test_eval_quant_codes_and_mse_high_dynamic_range_clamps_without_overflow() {
+	// High dynamic range +1e20 / -1e20 divided by tiny scale overflows 32-bit int
+	// if converted before clamping in f64; +1e20 MUST clamp to +qmax, never -qmax.
+	qmax := 7
+	codes, mse := eval_quant_codes_and_mse([f32(1e20), f32(-1e20), f32(0.0)], []f64{},
+		f32(1e-6), qmax)
+	assert codes.len == 3
+	assert codes[0] == i8(qmax)
+	assert codes[1] == i8(-qmax)
+	assert codes[2] == i8(0)
+	assert !math.is_nan(mse)
+}
+
+fn test_sens_f32_to_fp16_rne_subnormal_boundary() {
+	// exp == -25 (biased exp = 102): exact tie 2^-25 (mant == 0) rounds to even (0x0000).
+	exact_half := math.f32_from_bits(u32(102) << 23)
+	assert sens_f32_to_fp16_rne(exact_half) == u16(0x0000)
+	assert sens_f32_to_fp16_rne(-exact_half) == u16(0x8000)
+
+	// exp == -25 && mant > 0: strictly above 2^-25 rounds up to smallest FP16 subnormal 0x0001.
+	above_half := math.f32_from_bits((u32(102) << 23) | u32(1))
+	assert sens_f32_to_fp16_rne(above_half) == u16(0x0001)
+	assert sens_f32_to_fp16_rne(-above_half) == u16(0x8001)
+
+	// exp < -25 (biased exp = 101): strictly below 2^-25 flushes to signed zero.
+	below_half := math.f32_from_bits((u32(101) << 23) | u32(0x7fffff))
+	assert sens_f32_to_fp16_rne(below_half) == u16(0x0000)
+	assert sens_f32_to_fp16_rne(-below_half) == u16(0x8000)
 }

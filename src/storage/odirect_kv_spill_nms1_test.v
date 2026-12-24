@@ -397,31 +397,93 @@ fn test_session_spill_vault_wired_odirect_ckpt_and_packed_index() {
 		os.rmdir_all(tmp_dir) or {}
 	}
 	mut vault := new_session_spill_vault(tmp_dir)
-	mut f32_raw := []u8{len: 16}
-	vals := [f32(1.0), -2.5, 3.25, 0.5]
+	// 16 floats across 2 tokens => head_dim == 8 (!= 1), proving boot restore reads stored head_dim.
+	vals := [
+		f32(1.0),
+		-2.5,
+		3.25,
+		0.5,
+		-1.5,
+		2.0,
+		0.25,
+		-0.75,
+		4.0,
+		-3.0,
+		1.25,
+		-0.5,
+		0.75,
+		2.5,
+		-1.25,
+		3.0,
+	]
+	mut f32_raw := []u8{len: vals.len * 4}
 	unsafe {
-		C.memcpy(f32_raw.data, vals.data, u64(16))
+		C.memcpy(f32_raw.data, vals.data, u64(f32_raw.len))
 	}
-	_ = vault.spill_session(SessionSpillInput{
-		session_id:        'sess1_ckpt'
+	rec_ckpt := vault.spill_session(SessionSpillInput{
+		session_id:        'sess_cold_alpha'
 		model_fingerprint: 'fp-wired'
-		token_ids:         [u32(10), 20, 30, 40]
+		token_ids:         [u32(10), 20]
 		blocks:            [f32_raw]
-	}) or { panic('spill _ckpt failed: ${err}') }
-	assert os.is_file(os.join_path(tmp_dir, 'sess1_ckpt.ckpt'))
+		format:            .cold_ckpt
+		has_format:        true
+	}) or { panic('spill .cold_ckpt failed: ${err}') }
+	assert rec_ckpt.format == .cold_ckpt
+	assert os.is_file(os.join_path(tmp_dir, 'sess_cold_alpha.ckpt'))
 	assert vault.packed_index.len >= 1
 
-	_ = vault.spill_session(SessionSpillInput{
-		session_id:        'sess2_odirect'
+	// Re-spilling the same block must hit packed_index via rank_before dedup.
+	rec_bf16 := vault.spill_session(SessionSpillInput{
+		session_id:        'sess_bf16_beta'
+		model_fingerprint: 'fp-wired'
+		token_ids:         [u32(10), 20]
+		blocks:            [f32_raw]
+		format:            .bf16_kv
+		has_format:        true
+	}) or { panic('spill .bf16_kv failed: ${err}') }
+	assert rec_bf16.format == .bf16_kv
+	assert rec_bf16.dedup_hits == 1
+	assert vault.packed_index_hits >= 1
+	assert os.is_file(os.join_path(tmp_dir, 'sess_bf16_beta.bf16kv'))
+
+	rec_odir := vault.spill_session(SessionSpillInput{
+		session_id:        'sess_odir_gamma'
 		model_fingerprint: 'fp-wired'
 		token_ids:         [u32(7), 8]
 		blocks:            [[]u8{len: 4096, init: u8(0x5a)}, []u8{len: 4096, init: u8(0xa5)}]
-	}) or { panic('spill _odirect failed: ${err}') }
+		format:            .odirect_ephemeral
+		has_format:        true
+	}) or { panic('spill .odirect_ephemeral failed: ${err}') }
+	assert rec_odir.format == .odirect_ephemeral
+	assert vault.coalesced_io_runs >= 1
 
 	restored := vault.auto_restore_on_boot('fp-wired') or {
 		panic('auto_restore_on_boot failed: ${err}')
 	}
-	assert restored.len == 2
+	assert restored.len == 3
+
+	// Fresh vault simulating process restart: must restore both .ckpt (head_dim=8) and .bf16kv from disk.
+	mut fresh_vault := new_session_spill_vault(tmp_dir)
+	disk_restored := fresh_vault.auto_restore_on_boot('fp-wired') or {
+		panic('fresh auto_restore_on_boot failed: ${err}')
+	}
+	assert disk_restored.len == 2
+	mut saw_ckpt := false
+	mut saw_bf16 := false
+	for r in disk_restored {
+		if r.session_id == 'sess_cold_alpha' {
+			assert r.format == .cold_ckpt
+			assert r.token_ids == [u32(10), 20]
+			assert r.reconstructed.len == 1 && r.reconstructed[0] == f32_raw
+			saw_ckpt = true
+		} else if r.session_id == 'sess_bf16_beta' {
+			assert r.format == .bf16_kv
+			assert r.reconstructed.len == 1 && r.reconstructed[0] == f32_raw
+			saw_bf16 = true
+		}
+	}
+	assert saw_ckpt && saw_bf16
+	assert fresh_vault.packed_index.len >= 1
 
 	drained := vault.drain_on_sigterm([]) or { panic('drain_on_sigterm failed: ${err}') }
 	assert drained == 0

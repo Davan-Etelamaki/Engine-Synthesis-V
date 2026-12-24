@@ -44,16 +44,18 @@ pub:
 }
 
 struct BottleneckJsonPayload {
-	hw              HardwareSpec
-	counterfactual  string
-	microbench_arch string
-	microbench_n    int
-	weights         ModelWeightProfile
-	op_dag          []OpDagNode
-	regimes         []RegimeBreakdown
-	ranked          []RankedBottleneck
-	reconciliation  []ReconciliationRow
-	warnings        []string
+	hw                HardwareSpec
+	counterfactual    string
+	microbench_arch   string
+	microbench_n      int
+	weights           ModelWeightProfile
+	op_dag            []OpDagNode
+	regimes           []RegimeBreakdown
+	ranked            []RankedBottleneck
+	reconciliation    []ReconciliationRow
+	autotune          AutotuneRecommendation
+	routed_loop_depth int
+	warnings          []string
 }
 
 fn find_regime(analysis BottleneckAnalysis, name string) ?RegimeBreakdown {
@@ -234,6 +236,12 @@ pub fn format_bottleneck_report(analysis BottleneckAnalysis, rows []Reconciliati
 	wp := analysis.weights
 	sb.writeln('=== Bottleneck & Complexity Proof Report ===')
 	sb.writeln('Hardware : arch=${hw.arch} dev=${hw.device_index} sms=${hw.sms} cc=${hw.cc_major}.${hw.cc_minor} clk=${hw.sm_clock_khz}kHz bw=${hw.mem_bw_gbs:.1f}GB/s fp16=${hw.peak_fp16_tflops:.1f}TF fp8=${hw.peak_fp8_tflops:.1f}TF fp4=${hw.peak_fp4_tflops:.1f}TF src=${hw.source}')
+	if hw.fingerprint.len > 0 {
+		sb.writeln('HW-FP    : ${hw.fingerprint}')
+	}
+	if analysis.routed_loop_depth > 0 {
+		sb.writeln('LoopDepth: ${analysis.routed_loop_depth}')
+	}
 	sb.writeln('Model    : layers=${wp.n_layers} (gdp=${wp.n_gdp_layers} dsa=${wp.n_dsa_layers} moe=${wp.n_moe_layers} dense=${wp.n_dense_layers}) E=${wp.n_experts} k=${wp.top_k} mtp_d=${wp.mtp_depth}')
 	sb.writeln('Weights  : exl3=${f64(wp.hot_exl3_bytes) / 1e9:.3f}GB mxfp4=${f64(wp.hot_mxfp4_bytes) / 1e9:.3f}GB bf16_hot=${f64(wp.hot_bf16_bytes) / 1e6:.2f}MB lmhead=${f64(wp.lmhead_bytes) / 1e6:.2f}MB mtp_active=${f64(wp.mtp_active_bytes) / 1e6:.2f}MB (tot=${f64(wp.mtp_bytes) / 1e6:.2f}MB) vision=${f64(wp.vision_bytes) / 1e9:.3f}GB embed=${f64(wp.embed_bytes) / 1e9:.3f}GB')
 	sb.writeln('ActiveC1 : total=${f64(wp.active_c1_bytes) / 1e9:.3f}GB (exl3=${f64(wp.active_exl3_bytes) / 1e9:.3f} routed=${f64(wp.active_mxfp4_routed_b) / 1e9:.3f} other=${f64(wp.active_bf16_bytes) / 1e9:.3f}) | cf=${analysis.counterfactual} | microbench=${analysis.microbench_arch}(${analysis.microbench_count})')
@@ -257,6 +265,14 @@ pub fn format_bottleneck_report(analysis BottleneckAnalysis, rows []Reconciliati
 	for rb in rank_bottlenecks(analysis) {
 		sb.writeln('  #${rb.rank:2} ${rb.name:-22} ${rb.recoverable:7.3f}ms [${rb.regime:-10}] (${rb.class}) ${rb.action}')
 	}
+	if analysis.autotune.enabled {
+		at := analysis.autotune
+		sb.writeln('\n-- Spread-Gated Autotune Recommendations --')
+		sb.writeln('  selected_cf=${at.selected_cf} spread=${at.baseline_spread:.4f}ms fp=${at.fingerprint}')
+		for d in at.decisions {
+			sb.writeln('  ${d.knob_name}=${d.value} accepted=${d.accepted} confirmed=${d.confirmed} gain=${d.gain:.4f}ms spread=${d.spread:.4f}ms (${d.reason})')
+		}
+	}
 	if analysis.has_cuobjdump {
 		cu := analysis.cuobjdump
 		sb.writeln('\n-- cuobjdump Resource Audit --')
@@ -274,16 +290,18 @@ pub fn format_bottleneck_report(analysis BottleneckAnalysis, rows []Reconciliati
 
 pub fn format_bottleneck_json(analysis BottleneckAnalysis, rows []ReconciliationRow) string {
 	payload := BottleneckJsonPayload{
-		hw:              analysis.hw
-		counterfactual:  analysis.counterfactual
-		microbench_arch: analysis.microbench_arch
-		microbench_n:    analysis.microbench_count
-		weights:         analysis.weights
-		op_dag:          analysis.op_dag
-		regimes:         analysis.regimes
-		ranked:          rank_bottlenecks(analysis)
-		reconciliation:  rows
-		warnings:        analysis.warnings
+		hw:                analysis.hw
+		counterfactual:    analysis.counterfactual
+		microbench_arch:   analysis.microbench_arch
+		microbench_n:      analysis.microbench_count
+		weights:           analysis.weights
+		op_dag:            analysis.op_dag
+		regimes:           analysis.regimes
+		ranked:            rank_bottlenecks(analysis)
+		reconciliation:    rows
+		autotune:          analysis.autotune
+		routed_loop_depth: analysis.routed_loop_depth
+		warnings:          analysis.warnings
 	}
 	return json2.encode(payload, prettify: true)
 }

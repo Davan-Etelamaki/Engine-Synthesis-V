@@ -146,7 +146,13 @@ fn exec_scan_cleanup(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8
 	return dst
 }
 
-fn eval_dirty_tile_plan(w int, h int, op_name string, params map[string]f64, halo_px int) []TileKey {
+struct DirtyTilePlan {
+	tile_keys        []TileKey
+	drift_report     VisualEditDriftReport
+	clamped_strength f32
+}
+
+fn eval_dirty_tile_plan(w int, h int, op_name string, params map[string]f64, halo_px int) DirtyTilePlan {
 	bounds := RectI{ x: 0, y: 0, w: w, h: h }
 	rx := param_int(params, 'dirty_x', 0)
 	ry := param_int(params, 'dirty_y', 0)
@@ -154,17 +160,17 @@ fn eval_dirty_tile_plan(w int, h int, op_name string, params map[string]f64, hal
 	rh := param_int(params, 'dirty_h', h)
 	region := RectI{ x: rx, y: ry, w: rw, h: rh }
 	if !rects_overlap(region, bounds) {
-		return []TileKey{}
+		return DirtyTilePlan{}
 	}
 	nodes := [
 		EditNode{ id: 1, kind: .source_layer, op_name: 'source', region: bounds },
 		EditNode{
-			id:      2
-			kind:    .adjustment
+			id:        2
+			kind:      .adjustment
 			parent_id: 1
-			op_name: op_name
-			region:  region
-			halo_px: halo_px
+			op_name:   op_name
+			region:    region
+			halo_px:   halo_px
 		},
 	]
 	mut tracker := DirtyTracker{}
@@ -173,7 +179,11 @@ fn eval_dirty_tile_plan(w int, h int, op_name string, params map[string]f64, hal
 	for r in dirty {
 		keys << tile_keys_for_rect(r, 256, 0, 2, u64(op_name.len))
 	}
-	return keys
+	return DirtyTilePlan{
+		tile_keys:        keys
+		drift_report:     tracker.last_drift_report
+		clamped_strength: tracker.clamped_strength
+	}
 }
 
 fn rgba_decoded(rgba []u8, w int, h int) DecodedPixels {
@@ -205,7 +215,8 @@ fn blend_comp_with_mask(src []u8, dst []u8, mask []u8, w int, h int, ch int) []u
 
 fn dispatch_compositing_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	halo := param_int(item.params, 'radius', param_int(item.params, 'win_size', 8))
-	if eval_dirty_tile_plan(w, h, op_name, item.params, halo).len == 0 {
+	tile_plan := eval_dirty_tile_plan(w, h, op_name, item.params, halo)
+	if tile_plan.tile_keys.len == 0 {
 		return rgba.clone()
 	}
 	src := rgba_decoded(rgba, w, h)

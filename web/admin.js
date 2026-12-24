@@ -2248,6 +2248,49 @@ function formatMathLatex(tex) {
     s = s.replace(/_([A-Za-z0-9])/g, '<sub>$1</sub>');
     return s;
 }
+function mdExtractHost(rawUrl) {
+    try {
+        const u = new URL(String(rawUrl || ''));
+        return String(u.hostname || '').toLowerCase();
+    }
+    catch (_e) {
+        return '';
+    }
+}
+function mdTextNamesDifferentHost(labelText, targetHost) {
+    if (!targetHost)
+        return false;
+    const raw = String(labelText || '').trim();
+    if (!raw)
+        return false;
+    const urlMatch = raw.match(/https?:\/\/([^\s/?#]+)/i);
+    if (urlMatch && urlMatch[1]) {
+        const claimed = mdExtractHost('https://' + urlMatch[1]);
+        return !!(claimed && claimed !== targetHost);
+    }
+    const domMatch = raw.match(/\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\b/i);
+    if (domMatch && domMatch[1]) {
+        const claimed = mdExtractHost('https://' + domMatch[1]);
+        return !!(claimed && claimed !== targetHost);
+    }
+    return false;
+}
+function mdSlugId(text, usedIds) {
+    const base = String(text || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'section';
+    const prefixed = 'md-' + base;
+    if (!usedIds)
+        return prefixed;
+    let cand = prefixed;
+    let n = 2;
+    while (usedIds.has(cand)) {
+        cand = prefixed + '-' + String(n++);
+    }
+    usedIds.add(cand);
+    return cand;
+}
 function renderInlineMd(text) {
     // Split out inline code spans first so formatting does not touch code
     const parts = text.split(/(`[^`\n]+`)/g);
@@ -2273,7 +2316,28 @@ function renderInlineMd(text) {
                 }
             }
             let seg = escapeHtml(mp);
-            seg = seg.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+            // Click-to-load gate for remote images (never auto-fetch untrusted remote URLs).
+            seg = seg.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, altEsc, urlEsc) => {
+                const rawUrl = urlEsc.replace(/&amp;/g, '&');
+                const host = mdExtractHost(rawUrl) || 'remote';
+                const label = altEsc ? (': ' + altEsc) : '';
+                return '<button type="button" class="sm md-remote-img-btn" data-md-remote-src="' + urlEsc + '" data-md-remote-alt="' + altEsc + '">Load remote image (' + escapeHtml(host) + ')' + label + '</button>';
+            });
+            // External links with host-mismatch suffixing against spoofing.
+            seg = seg.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, labelEsc, urlEsc) => {
+                const rawUrl = urlEsc.replace(/&amp;/g, '&');
+                const targetHost = mdExtractHost(rawUrl);
+                const plainLabel = labelEsc.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"');
+                const suffix = mdTextNamesDifferentHost(plainLabel, targetHost)
+                    ? '<span class="md-link-host"> (' + escapeHtml(targetHost) + ')</span>'
+                    : '';
+                return '<a href="' + urlEsc + '" target="_blank" rel="noopener noreferrer">' + labelEsc + '</a>' + suffix;
+            });
+            // Prefix fragment links with md- to avoid clobbering Admin UI DOM IDs.
+            seg = seg.replace(/\[([^\]]+)\]\(#([A-Za-z0-9_-]+)\)/g, (_m, labelEsc, frag) => {
+                const safeFrag = frag.startsWith('md-') ? frag : ('md-' + frag.toLowerCase());
+                return '<a href="#' + safeFrag + '">' + labelEsc + '</a>';
+            });
             seg = seg.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
             seg = seg.replace(/~~([^~]+)~~/g, '<del>$1</del>');
             seg = seg.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
@@ -2282,7 +2346,7 @@ function renderInlineMd(text) {
     }
     return out;
 }
-function appendProseMd(container, text) {
+function appendProseMd(container, text, usedHeadingIds) {
     const lines = text.split('\n');
     let i = 0;
     while (i < lines.length) {
@@ -2302,6 +2366,7 @@ function appendProseMd(container, text) {
         const hm = /^(#{1,4})\s+(.*)$/.exec(trimmed);
         if (hm !== null) {
             const h = document.createElement('h' + String(hm[1].length));
+            h.id = mdSlugId(hm[2], usedHeadingIds);
             h.innerHTML = renderInlineMd(hm[2]);
             container.appendChild(h);
             i++;
@@ -2423,13 +2488,14 @@ function renderMarkdownInto(container, md) {
     if (md.length === 0) {
         return;
     }
+    const usedHeadingIds = new Set();
     // Parse fenced code blocks (including an unclosed trailing fence while streaming)
     const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)(?:```|$)/g;
     let lastIdx = 0;
     let m = fenceRe.exec(md);
     while (m !== null) {
         if (m.index > lastIdx) {
-            appendProseMd(container, md.slice(lastIdx, m.index));
+            appendProseMd(container, md.slice(lastIdx, m.index), usedHeadingIds);
         }
         const lang = (m[1] || 'text').trim();
         const rawCode = m[2].replace(/\n$/, '');
@@ -2476,7 +2542,27 @@ function renderMarkdownInto(container, md) {
         m = fenceRe.exec(md);
     }
     if (lastIdx < md.length) {
-        appendProseMd(container, md.slice(lastIdx));
+        appendProseMd(container, md.slice(lastIdx), usedHeadingIds);
+    }
+    // Wire click-to-load handlers for gated remote images.
+    if (typeof container.querySelectorAll === 'function') {
+        container.querySelectorAll('.md-remote-img-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const src = String(btn.getAttribute('data-md-remote-src') || '').trim();
+                if (!/^https?:\/\//i.test(src))
+                    return;
+                const img = document.createElement('img');
+                img.src = src;
+                img.alt = String(btn.getAttribute('data-md-remote-alt') || 'Remote image');
+                img.referrerPolicy = 'no-referrer';
+                img.loading = 'lazy';
+                img.style.maxWidth = '100%';
+                img.style.borderRadius = '6px';
+                img.style.display = 'block';
+                img.style.margin = '6px 0';
+                btn.replaceWith(img);
+            });
+        });
     }
 }
 // ---------- Client-Side Image Auto-Downscale & Document Attachments ----------
@@ -6238,17 +6324,478 @@ function imgStudioRenderMaskOverlay(immediate) {
         imgStudioRenderMaskOverlayNow();
     });
 }
+// ---------- Interactive Concurrency Lock, ActionWindow Coalescer, Live-Wire Lasso & History Brush ----------
+const imgStudioInteractionLock = {
+    active: false,
+    reason: '',
+    startedAt: 0,
+    waiters: [],
+    safetyTimer: null,
+    begin(reason) {
+        this.active = true;
+        this.reason = String(reason || 'drag');
+        this.startedAt = Date.now();
+        if (this.safetyTimer) {
+            clearTimeout(this.safetyTimer);
+            this.safetyTimer = null;
+        }
+        // Bounded 20s cap so a lost pointerup can never deadlock incoming agent ops.
+        this.safetyTimer = setTimeout(() => {
+            this.end();
+        }, 20000);
+    },
+    end() {
+        this.active = false;
+        this.reason = '';
+        if (this.safetyTimer) {
+            clearTimeout(this.safetyTimer);
+            this.safetyTimer = null;
+        }
+        if (this.waiters.length > 0) {
+            const pending = this.waiters.splice(0, this.waiters.length);
+            for (let i = 0; i < pending.length; i++) {
+                try { pending[i](); } catch (_e) { }
+            }
+        }
+    },
+    whenIdle(maxWaitMs) {
+        if (!this.active)
+            return Promise.resolve();
+        const cap = Number.isFinite(Number(maxWaitMs)) && Number(maxWaitMs) > 0 ? Number(maxWaitMs) : 20000;
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+                if (done)
+                    return;
+                done = true;
+                clearTimeout(t);
+                resolve();
+            };
+            const t = setTimeout(finish, cap);
+            this.waiters.push(finish);
+        });
+    },
+};
+class ImgStudioActionWindow {
+    constructor() {
+        this.queue = [];
+        this.nextSeq = 1;
+        this.rafId = 0;
+    }
+    push(action) {
+        if (!action || typeof action.fn !== 'function')
+            return 0;
+        const seq = this.nextSeq++;
+        const kind = action.kind === 'discrete' || action.kind === 'barrier' ? action.kind : 'continuous';
+        const scope = String(action.scope || 'global');
+        if (kind === 'barrier') {
+            this.flushBarrier();
+            action.fn();
+            return seq;
+        }
+        if (kind === 'continuous') {
+            const tail = this.queue.length > 0 ? this.queue[this.queue.length - 1] : null;
+            if (tail && tail.kind === 'continuous' && tail.scope === scope) {
+                tail.fn = action.fn;
+                tail.seq = seq;
+                tail.count = (tail.count || 1) + 1;
+            }
+            else {
+                this.queue.push({ kind: 'continuous', scope, seq, fn: action.fn, count: 1 });
+            }
+        }
+        else {
+            // Deduplicate prior discrete action on same scope and re-coalesce adjacent continuous runs.
+            for (let i = this.queue.length - 1; i >= 0; i--) {
+                if (this.queue[i].kind === 'discrete' && this.queue[i].scope === scope) {
+                    this.queue.splice(i, 1);
+                    break;
+                }
+            }
+            this.queue.push({ kind: 'discrete', scope, seq, fn: action.fn, count: 1 });
+            this.normalizeRuns();
+        }
+        this.scheduleFrame();
+        return seq;
+    }
+    normalizeRuns() {
+        const merged = [];
+        for (let i = 0; i < this.queue.length; i++) {
+            const cur = this.queue[i];
+            const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+            if (prev && prev.kind === 'continuous' && cur.kind === 'continuous' && prev.scope === cur.scope) {
+                prev.fn = cur.fn;
+                prev.seq = cur.seq;
+                prev.count = (prev.count || 1) + (cur.count || 1);
+            }
+            else {
+                merged.push(cur);
+            }
+        }
+        this.queue = merged;
+    }
+    scheduleFrame() {
+        if (this.rafId)
+            return;
+        if (typeof requestAnimationFrame === 'function') {
+            this.rafId = requestAnimationFrame(() => {
+                this.rafId = 0;
+                this.flush();
+            });
+        }
+        else {
+            this.flush();
+        }
+    }
+    flush() {
+        if (this.queue.length === 0)
+            return;
+        const batch = this.queue.splice(0, this.queue.length);
+        for (let i = 0; i < batch.length; i++) {
+            try { batch[i].fn(); } catch (_e) { }
+        }
+    }
+    flushBarrier() {
+        if (this.rafId && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = 0;
+        }
+        this.flush();
+    }
+    cancelScope(scope) {
+        const target = String(scope || '');
+        const retired = [];
+        const kept = [];
+        for (let i = 0; i < this.queue.length; i++) {
+            const item = this.queue[i];
+            if (!target || item.scope === target || item.scope.startsWith(target + ':')) {
+                retired.push(item.seq);
+            }
+            else {
+                kept.push(item);
+            }
+        }
+        this.queue = kept;
+        this.normalizeRuns();
+        return retired;
+    }
+}
+const imgStudioActionWindow = new ImgStudioActionWindow();
+function imgStudioCoalescedEvents(ev) {
+    if (ev && typeof ev.getCoalescedEvents === 'function') {
+        const list = ev.getCoalescedEvents();
+        if (Array.isArray(list) && list.length > 0)
+            return list;
+    }
+    return ev ? [ev] : [];
+}
+let imgStudioGradCache = null;
+function imgStudioBuildGradientMap(canvas) {
+    if (!canvas || canvas.width < 2 || canvas.height < 2)
+        return null;
+    const rev = (typeof imgStudioCanvasRev === 'number' ? imgStudioCanvasRev : 0) + ':' + canvas.width + 'x' + canvas.height;
+    if (imgStudioGradCache && imgStudioGradCache.rev === rev)
+        return imgStudioGradCache;
+    const maxDim = 512;
+    const scale = Math.min(1, maxDim / Math.max(canvas.width, canvas.height));
+    const gw = Math.max(2, Math.round(canvas.width * scale));
+    const gh = Math.max(2, Math.round(canvas.height * scale));
+    const tmp = document.createElement('canvas');
+    tmp.width = gw;
+    tmp.height = gh;
+    const tctx = tmp.getContext('2d');
+    if (!tctx)
+        return null;
+    tctx.drawImage(canvas, 0, 0, gw, gh);
+    const layersPreview = document.getElementById('img_layers_preview');
+    if (layersPreview && layersPreview.width > 0 && layersPreview.height > 0) {
+        tctx.drawImage(layersPreview, 0, 0, gw, gh);
+    }
+    const rgba = tctx.getImageData(0, 0, gw, gh).data;
+    const luma = new Float32Array(gw * gh);
+    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+        luma[i] = 0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2];
+    }
+    const grad = new Float32Array(gw * gh);
+    let maxG = 1e-6;
+    for (let y = 1; y < gh - 1; y++) {
+        const row = y * gw;
+        for (let x = 1; x < gw - 1; x++) {
+            const tl = luma[row - gw + x - 1], tc = luma[row - gw + x], tr = luma[row - gw + x + 1];
+            const ml = luma[row + x - 1], mr = luma[row + x + 1];
+            const bl = luma[row + gw + x - 1], bc = luma[row + gw + x], br = luma[row + gw + x + 1];
+            const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+            const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+            const mag = Math.hypot(gx, gy);
+            grad[row + x] = mag;
+            if (mag > maxG)
+                maxG = mag;
+        }
+    }
+    const invMax = 1.0 / maxG;
+    for (let i = 0; i < grad.length; i++)
+        grad[i] *= invMax;
+    imgStudioGradCache = { rev, w: gw, h: gh, grad };
+    return imgStudioGradCache;
+}
+function imgStudioSnapToEdge(gmap, nx, ny, snapRadiusPx) {
+    if (!gmap)
+        return { x: nx, y: ny };
+    const cx = Math.max(0, Math.min(gmap.w - 1, Math.round(nx * (gmap.w - 1))));
+    const cy = Math.max(0, Math.min(gmap.h - 1, Math.round(ny * (gmap.h - 1))));
+    const r = Math.max(1, Math.min(24, Math.round(snapRadiusPx || 8)));
+    let bestX = cx, bestY = cy, bestG = gmap.grad[cy * gmap.w + cx];
+    const x0 = Math.max(1, cx - r), x1 = Math.min(gmap.w - 2, cx + r);
+    const y0 = Math.max(1, cy - r), y1 = Math.min(gmap.h - 2, cy + r);
+    for (let y = y0; y <= y1; y++) {
+        const row = y * gmap.w;
+        for (let x = x0; x <= x1; x++) {
+            const g = gmap.grad[row + x];
+            if (g > bestG) {
+                bestG = g;
+                bestX = x;
+                bestY = y;
+            }
+        }
+    }
+    return { x: bestX / Math.max(1, gmap.w - 1), y: bestY / Math.max(1, gmap.h - 1) };
+}
+function imgStudioLiveWirePath(gmap, aNorm, bNorm, padPx) {
+    if (!gmap || !aNorm || !bNorm)
+        return [aNorm, bNorm].filter(Boolean);
+    const gw = gmap.w, gh = gmap.h;
+    const x0 = Math.max(0, Math.min(gw - 1, Math.round(aNorm.x * (gw - 1))));
+    const y0 = Math.max(0, Math.min(gh - 1, Math.round(aNorm.y * (gh - 1))));
+    const x1 = Math.max(0, Math.min(gw - 1, Math.round(bNorm.x * (gw - 1))));
+    const y1 = Math.max(0, Math.min(gh - 1, Math.round(bNorm.y * (gh - 1))));
+    if (x0 === x1 && y0 === y1)
+        return [aNorm, bNorm];
+    const pad = Math.max(12, Math.min(48, Math.round(padPx || 24)));
+    const bx0 = Math.max(0, Math.min(x0, x1) - pad);
+    const by0 = Math.max(0, Math.min(y0, y1) - pad);
+    const bx1 = Math.min(gw - 1, Math.max(x0, x1) + pad);
+    const by1 = Math.min(gh - 1, Math.max(y0, y1) + pad);
+    const bw = bx1 - bx0 + 1;
+    const bh = by1 - by0 + 1;
+    const n = bw * bh;
+    const dist = new Float32Array(n);
+    dist.fill(1e30);
+    const prev = new Int32Array(n);
+    prev.fill(-1);
+    const visited = new Uint8Array(n);
+    const heapNode = new Int32Array(n);
+    const heapDist = new Float32Array(n);
+    const heapPos = new Int32Array(n);
+    heapPos.fill(-1);
+    let hLen = 0;
+    const hPush = (node, d) => {
+        let i = heapPos[node];
+        if (i >= 0) {
+            // In-place decrease-key guarantees hLen <= n with zero buffer overflow.
+            if (d >= heapDist[i])
+                return;
+            heapDist[i] = d;
+        }
+        else {
+            i = hLen++;
+            heapNode[i] = node;
+            heapDist[i] = d;
+            heapPos[node] = i;
+        }
+        while (i > 0) {
+            const p = (i - 1) >> 1;
+            if (heapDist[p] <= heapDist[i])
+                break;
+            const pn = heapNode[p], pd = heapDist[p];
+            const cn = heapNode[i], cd = heapDist[i];
+            heapNode[p] = cn; heapDist[p] = cd; heapPos[cn] = p;
+            heapNode[i] = pn; heapDist[i] = pd; heapPos[pn] = i;
+            i = p;
+        }
+    };
+    const hPop = () => {
+        const top = heapNode[0];
+        heapPos[top] = -1;
+        hLen--;
+        if (hLen > 0) {
+            const lastNode = heapNode[hLen];
+            heapNode[0] = lastNode;
+            heapDist[0] = heapDist[hLen];
+            heapPos[lastNode] = 0;
+            let i = 0;
+            while (true) {
+                const l = (i << 1) + 1, r = l + 1;
+                let s = i;
+                if (l < hLen && heapDist[l] < heapDist[s]) s = l;
+                if (r < hLen && heapDist[r] < heapDist[s]) s = r;
+                if (s === i) break;
+                const sn = heapNode[s], sd = heapDist[s];
+                const cn = heapNode[i], cd = heapDist[i];
+                heapNode[s] = cn; heapDist[s] = cd; heapPos[cn] = s;
+                heapNode[i] = sn; heapDist[i] = sd; heapPos[sn] = i;
+                i = s;
+            }
+        }
+        return top;
+    };
+    const startIdx = (y0 - by0) * bw + (x0 - bx0);
+    const goalIdx = (y1 - by0) * bw + (x1 - bx0);
+    dist[startIdx] = 0;
+    hPush(startIdx, 0);
+    const dxs = [-1, 0, 1, -1, 1, -1, 0, 1];
+    const dys = [-1, -1, -1, 0, 0, 1, 1, 1];
+    const lens = [Math.SQRT2, 1, Math.SQRT2, 1, 1, Math.SQRT2, 1, Math.SQRT2];
+    const grad = gmap.grad;
+    while (hLen > 0) {
+        const u = hPop();
+        if (visited[u])
+            continue;
+        visited[u] = 1;
+        if (u === goalIdx)
+            break;
+        const ux = u % bw;
+        const uy = (u - ux) / bw;
+        const du = dist[u];
+        for (let k = 0; k < 8; k++) {
+            const vx = ux + dxs[k];
+            const vy = uy + dys[k];
+            if (vx < 0 || vx >= bw || vy < 0 || vy >= bh)
+                continue;
+            const v = vy * bw + vx;
+            if (visited[v])
+                continue;
+            const gx = bx0 + vx;
+            const gy = by0 + vy;
+            const cost = lens[k] * (0.05 + (1.0 - grad[gy * gw + gx]));
+            const nd = du + cost;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                prev[v] = u;
+                hPush(v, nd);
+            }
+        }
+    }
+    if (prev[goalIdx] < 0)
+        return [aNorm, bNorm];
+    const revPts = [];
+    let cur = goalIdx;
+    let guard = 0;
+    while (cur >= 0 && guard++ < n + 2) {
+        const lx = cur % bw;
+        const ly = (cur - lx) / bw;
+        revPts.push({ x: (bx0 + lx) / Math.max(1, gw - 1), y: (by0 + ly) / Math.max(1, gh - 1) });
+        if (cur === startIdx)
+            break;
+        cur = prev[cur];
+    }
+    revPts.reverse();
+    // Subsample dense pixel path to clean polyline while preserving corners.
+    const out = [];
+    const stride = Math.max(1, Math.floor(revPts.length / 64));
+    for (let i = 0; i < revPts.length; i += stride)
+        out.push(revPts[i]);
+    if (out.length === 0 || out[out.length - 1] !== revPts[revPts.length - 1])
+        out.push(revPts[revPts.length - 1]);
+    return out;
+}
+function imgStudioRefreshHistoryBrushSources() {
+    const sel = document.getElementById('img_pc_hist_source');
+    const info = document.getElementById('img_pc_hist_info');
+    if (!sel)
+        return;
+    const prevVal = sel.value;
+    sel.innerHTML = '';
+    const items = [];
+    if (Array.isArray(imgStudioUndoStack)) {
+        for (let i = imgStudioUndoStack.length - 1; i >= 0; i--) {
+            items.push({ value: 'undo:' + i, label: 'Undo #' + (i + 1) + (i === imgStudioUndoStack.length - 1 ? ' (latest)' : '') });
+        }
+    }
+    if (imgStudioSnapshots instanceof Map) {
+        imgStudioSnapshots.forEach((_snap, name) => {
+            items.push({ value: 'snap:' + name, label: 'Snapshot: ' + name });
+        });
+    }
+    if (items.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '(no prior states yet)';
+        sel.appendChild(opt);
+        if (info)
+            info.textContent = 'Make an edit or save a snapshot first';
+        return;
+    }
+    items.forEach((it) => {
+        const opt = document.createElement('option');
+        opt.value = it.value;
+        opt.textContent = it.label;
+        sel.appendChild(opt);
+    });
+    if (prevVal && items.some((it) => it.value === prevVal))
+        sel.value = prevVal;
+    else
+        sel.value = items[0].value;
+    if (info)
+        info.textContent = items.length + ' prior state(s) available';
+}
+function imgStudioResolveHistorySourceCanvas(sourceKey, targetW, targetH) {
+    const key = String(sourceKey || '').trim();
+    let snap = null;
+    if (key.startsWith('undo:')) {
+        const idx = parseInt(key.slice(5), 10);
+        if (Array.isArray(imgStudioUndoStack) && idx >= 0 && idx < imgStudioUndoStack.length)
+            snap = imgStudioUndoStack[idx];
+    }
+    else if (key.startsWith('snap:')) {
+        const name = key.slice(5);
+        if (imgStudioSnapshots instanceof Map && imgStudioSnapshots.has(name))
+            snap = imgStudioSnapshots.get(name);
+    }
+    if (!snap)
+        return null;
+    const activeL = typeof imgStudioActiveLayer === 'function' ? imgStudioActiveLayer() : null;
+    let srcData = snap.base || null;
+    let sw = snap.w || targetW;
+    let sh = snap.h || targetH;
+    if (activeL && !activeL.isBase && !activeL.isBaseMask && Array.isArray(snap.extraLayers)) {
+        const match = snap.extraLayers.find((el) => el && el.id === activeL.id && el.data);
+        if (match) {
+            srcData = match.data;
+            sw = match.w || sw;
+            sh = match.h || sh;
+        }
+    }
+    if (!srcData)
+        return null;
+    const rawCvs = document.createElement('canvas');
+    rawCvs.width = sw;
+    rawCvs.height = sh;
+    const rctx = rawCvs.getContext('2d');
+    if (!rctx)
+        return null;
+    rctx.putImageData(srcData, 0, 0);
+    if (sw === targetW && sh === targetH)
+        return rawCvs;
+    const scaled = document.createElement('canvas');
+    scaled.width = targetW;
+    scaled.height = targetH;
+    const sctx = scaled.getContext('2d');
+    if (sctx)
+        sctx.drawImage(rawCvs, 0, 0, targetW, targetH);
+    return scaled;
+}
 function imgStudioSyncCanvasDimsUI() {
     const canvas = document.getElementById('img_canvas');
     const stage = document.getElementById('img_canvas_stage');
     const layersPreview = document.getElementById('img_layers_preview');
+    const strokeOverlay = document.getElementById('img_stroke_overlay');
     const shapeOverlay = document.getElementById('img_shape_overlay');
     const maskOverlay = document.getElementById('img_mask_canvas');
     const zonesOverlay = document.getElementById('img_zones_overlay');
     const chip = document.getElementById('img_canvas_dims_chip');
     if (!canvas)
         return;
-    [layersPreview, shapeOverlay, maskOverlay, zonesOverlay].forEach((ov) => {
+    [layersPreview, strokeOverlay, shapeOverlay, maskOverlay, zonesOverlay].forEach((ov) => {
         if (ov && (ov.width !== canvas.width || ov.height !== canvas.height)) {
             ov.width = canvas.width;
             ov.height = canvas.height;
@@ -6635,6 +7182,7 @@ function imgStudioTrimUndoStack(stack) {
     }
 }
 function imgStudioCaptureCanvasSnapshot() {
+    imgStudioActionWindow.flushBarrier();
     const canvas = document.getElementById('img_canvas');
     if (!canvas)
         return null;
@@ -6833,6 +7381,8 @@ function imgStudioSyncUndoButtons() {
         if (b)
             b.disabled = imgStudioRedoStack.length === 0;
     });
+    if (typeof imgStudioRefreshHistoryBrushSources === 'function')
+        imgStudioRefreshHistoryBrushSources();
 }
 function imgStudioPerformUndo() {
     if (imgStudioUndoStack.length === 0)
@@ -10227,7 +10777,8 @@ const IMG_STUDIO_SERVER_EXEC_OPS = new Set([
     'fx.sharpen', 'fx.blur', 'fx.vignette', 'fx.grain', 'fx.pixelate',
     'style.set',
     'sel.shape', 'sel.wand', 'sel.color_range', 'sel.subject', 'sel.modify', 'sel.bool',
-    'xform.perspective', 'xform.liquify',
+    'xform.perspective', 'xform.liquify', 'xform.mesh_warp',
+    'clean.content_aware_fill', 'clean.spot_heal',
     'draw.fill', 'draw.clone', 'draw.heal', 'draw.dodge_burn',
     'comp.clarity', 'comp.dehaze', 'comp.flatten_shadows', 'comp.adaptive_threshold',
     'comp.freq_color_lock', 'comp.refine_mask', 'comp.over_linear', 'comp.pyramid_blend',
@@ -10239,6 +10790,7 @@ function imgStudioIsServerPixelOp(opName) {
         || k.startsWith('tone.')
         || k.startsWith('fx.')
         || k.startsWith('sel.')
+        || k.startsWith('clean.')
         || k.startsWith('comp.');
 }
 function imgStudioFlattenPoints(pts) {
@@ -10301,6 +10853,10 @@ async function imgStudioExecuteEditorOps(ops, opts) {
         imgStudioEnsureLayers();
     imgStudioEnsureLayerShortIds();
     const fromAgentOp = !!(o.fromAgent || o.fromAiEdit);
+    imgStudioActionWindow.flushBarrier();
+    if (fromAgentOp && imgStudioInteractionLock.active) {
+        await imgStudioInteractionLock.whenIdle();
+    }
     if (!o.skipUndo && typeof imgStudioPushUndo === 'function')
         imgStudioPushUndo({ fromAgent: fromAgentOp });
     if (fromAgentOp)
@@ -11867,6 +12423,9 @@ const imgStudioAgentState = {
     turnThinkEls: new Map(),
     pendingAskEl: null,
     activeAbort: null,
+    lastEventSeq: 0,
+    steeringQueue: [],
+    reconnectAttempts: 0,
 };
 const IMG_STUDIO_AGENT_CTX_KEY = 'esv_img_agent_ctx_v1';
 const IMG_STUDIO_AGENT_SKILLS_KEY = 'esv_img_agent_skills_v1';
@@ -12280,11 +12839,70 @@ function imgStudioAgentSyncBadge() {
         runBtn.textContent = isRunning ? 'Agent Running...' : 'Agent Chat (Tools)';
     }
     const sendBtn = document.getElementById('img_agent_send_btn');
-    if (sendBtn)
-        sendBtn.disabled = isRunning;
+    if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = isRunning ? 'Steer' : 'Send';
+        sendBtn.title = isRunning
+            ? 'Send mid-run steering note (unsent drafts return to composer on Stop)'
+            : 'Send message in the current agent chat thread';
+    }
     const stopBtn = document.getElementById('img_agent_stop_btn');
     if (stopBtn)
         stopBtn.disabled = !isRunning;
+}
+function imgStudioAgentReturnPendingSteeringDrafts() {
+    if (!Array.isArray(imgStudioAgentState.steeringQueue) || imgStudioAgentState.steeringQueue.length === 0)
+        return 0;
+    const unconsumed = imgStudioAgentState.steeringQueue.filter((it) => it && !it.consumed && String(it.text || '').trim().length > 0);
+    imgStudioAgentState.steeringQueue = [];
+    if (unconsumed.length === 0)
+        return 0;
+    const compEl = document.getElementById('img_agent_composer_input');
+    if (compEl) {
+        const returnedText = unconsumed.map((it) => String(it.text || '').trim()).join('\n');
+        const cur = String(compEl.value || '').trim();
+        compEl.value = cur ? (returnedText + '\n' + cur) : returnedText;
+        imgStudioAgentResizeComposer();
+    }
+    return unconsumed.length;
+}
+async function imgStudioAgentQueueSteer(rawText) {
+    const clean = String(rawText || '').trim();
+    if (!clean)
+        return false;
+    const entry = { id: 'steer_' + Date.now() + '_' + (imgStudioAgentState.steeringQueue.length + 1), text: clean, sent: false, consumed: false };
+    imgStudioAgentState.steeringQueue.push(entry);
+    const compEl = document.getElementById('img_agent_composer_input');
+    if (compEl && compEl.value.trim() === clean) {
+        compEl.value = '';
+        imgStudioAgentResizeComposer();
+    }
+    const logEl = document.getElementById('img_agent_chat_log');
+    if (logEl) {
+        const chip = document.createElement('div');
+        chip.className = 'img-agent-ui-action-chip';
+        chip.textContent = 'Steering queued: ' + clean;
+        logEl.appendChild(chip);
+        imgStudioAgentScrollLog();
+    }
+    imgStudioAgentSetStatus('Steering queued (' + imgStudioAgentState.steeringQueue.length + ')', false);
+    if (imgStudioAgentState.sessionId) {
+        try {
+            const resp = await reqRaw('/v1/image/agent/steer', 'POST', JSON.stringify({
+                session_id: imgStudioAgentState.sessionId,
+                message: clean,
+            }));
+            if (resp && resp.ok) {
+                entry.sent = true;
+                entry.consumed = true;
+                imgStudioAgentSetStatus('Steering delivered to active run', false);
+            }
+        }
+        catch (_e) {
+            // Keep queued locally for automatic follow-up or draft-return on Stop.
+        }
+    }
+    return true;
 }
 function imgStudioAgentClearToolTimers() {
     imgStudioAgentState.toolCards.forEach((rec) => {
@@ -12330,7 +12948,8 @@ function imgStudioAgentStopRun() {
         if (typeof imgStudioEndAbortableOp === 'function')
             imgStudioEndAbortableOp(curAbort);
     }
-    imgStudioAgentSetStatus('Stopped', false);
+    const returnedCount = imgStudioAgentReturnPendingSteeringDrafts();
+    imgStudioAgentSetStatus(returnedCount > 0 ? ('Stopped — returned ' + returnedCount + ' steering draft(s)') : 'Stopped', false);
     imgStudioAgentSyncBadge();
     const compEl = document.getElementById('img_agent_composer_input');
     if (compEl)
@@ -12398,6 +13017,9 @@ function imgStudioAgentClearLocalUi(resetSession) {
         imgStudioAgentState.originalImageB64 = '';
         imgStudioAgentState.chatHistory = [];
         imgStudioAgentState.turnTextBuf.clear();
+        imgStudioAgentState.lastEventSeq = 0;
+        imgStudioAgentState.steeringQueue = [];
+        imgStudioAgentState.reconnectAttempts = 0;
         imgStudioAgentState.attachEpoch++;
         imgStudioAgentState.attachInFlight = 0;
         try {
@@ -13435,7 +14057,11 @@ function imgStudioAgentHandleUiAction(ev) {
             const queuedOps = prevQueue.then(() => {
                 if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
                     return false;
-                return imgStudioExecuteEditorOps(opsArr, { fromAgent: true, fromAiEdit: true, commitToCanvas: true });
+                return imgStudioInteractionLock.whenIdle().then(() => {
+                    if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
+                        return false;
+                    return imgStudioExecuteEditorOps(opsArr, { fromAgent: true, fromAiEdit: true, commitToCanvas: true });
+                });
             }).then((res) => {
                 if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq || res === false)
                     return res;
@@ -13489,6 +14115,8 @@ function imgStudioAgentHandleUiAction(ev) {
                 imgStudioSnapshots.delete(oldestKey);
             }
             imgStudioSnapshots.set(name, snap);
+            if (typeof imgStudioRefreshHistoryBrushSources === 'function')
+                imgStudioRefreshHistoryBrushSources();
             summaryParts.push('saved:' + name);
         }
     }
@@ -13499,17 +14127,26 @@ function imgStudioAgentHandleUiAction(ev) {
             summaryParts.push('not_found:' + (name || '(empty)'));
         }
         else if (typeof imgStudioRestoreCanvasSnapshot === 'function') {
-            if (typeof imgStudioPushUndo === 'function')
-                imgStudioPushUndo({ fromAgent: true });
-            imgStudioRestoreCanvasSnapshot(snap);
-            imgStudioUserEditedSinceAgent = false;
-            if (typeof imgStudioCompositeLayersPreview === 'function')
-                imgStudioCompositeLayersPreview();
-            if (typeof imgStudioRenderLayersList === 'function')
-                imgStudioRenderLayersList();
-            if (typeof imgStudioSyncUndoButtons === 'function')
-                imgStudioSyncUndoButtons();
-            summaryParts.push('restored:' + name);
+            const applyRestore = () => {
+                if (typeof imgStudioPushUndo === 'function')
+                    imgStudioPushUndo({ fromAgent: true });
+                imgStudioRestoreCanvasSnapshot(snap);
+                imgStudioUserEditedSinceAgent = false;
+                if (typeof imgStudioCompositeLayersPreview === 'function')
+                    imgStudioCompositeLayersPreview();
+                if (typeof imgStudioRenderLayersList === 'function')
+                    imgStudioRenderLayersList();
+                if (typeof imgStudioSyncUndoButtons === 'function')
+                    imgStudioSyncUndoButtons();
+            };
+            if (imgStudioInteractionLock.active) {
+                imgStudioInteractionLock.whenIdle().then(applyRestore);
+                summaryParts.push('queued_restore:' + name);
+            }
+            else {
+                applyRestore();
+                summaryParts.push('restored:' + name);
+            }
         }
         else {
             summaryParts.push('unavailable');
@@ -13591,6 +14228,21 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentSetStatus('Waiting for your reply…', false);
         imgStudioAgentRenderAskUser(ev);
     }
+    else if (eventName === 'replay_reset') {
+        imgStudioAgentFlushTurnText();
+        imgStudioAgentClearToolTimers();
+        imgStudioAgentState.lastEventSeq = 0;
+        imgStudioAgentState.toolCards.clear();
+        imgStudioAgentState.turnMsgEls.clear();
+        imgStudioAgentState.turnThinkEls.clear();
+        imgStudioAgentState.turnTextBuf.clear();
+        if (typeof imgStudioCompositeLayersPreview === 'function')
+            imgStudioCompositeLayersPreview();
+        if (typeof imgStudioRenderLayersList === 'function')
+            imgStudioRenderLayersList();
+        imgStudioAgentSetStatus('Stream replay window expired — resyncing live session…', false);
+        imgStudioAgentSyncBadge();
+    }
     else if (eventName === 'done') {
         imgStudioAgentFlushTurnText();
         imgStudioAgentClearToolTimers();
@@ -13626,15 +14278,19 @@ async function imgStudioAgentParseSseStream(response, onEvent) {
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let curEvent = 'message';
+    let curId = '';
     let curData = [];
     const dispatch = () => {
         if (curData.length === 0) {
             curEvent = 'message';
+            curId = '';
             return;
         }
         const raw = curData.join('\n');
         const evt = curEvent;
+        const idStr = curId;
         curEvent = 'message';
+        curId = '';
         curData = [];
         let parsed = null;
         try {
@@ -13643,16 +14299,20 @@ async function imgStudioAgentParseSseStream(response, onEvent) {
         catch (_e) {
             const snippet = raw.slice(0, 200);
             if (evt === 'done') {
-                onEvent('error', { code: 'sse_parse_error', message: 'Malformed done event: ' + snippet, parse_error: true });
+                onEvent('error', { code: 'sse_parse_error', message: 'Malformed done event: ' + snippet, parse_error: true }, 0);
                 return;
             }
             if (evt === 'error') {
-                onEvent('error', { code: 'sse_parse_error', message: snippet || 'Malformed error event', parse_error: true });
+                onEvent('error', { code: 'sse_parse_error', message: snippet || 'Malformed error event', parse_error: true }, 0);
                 return;
             }
             parsed = { delta: raw, parse_error: true };
         }
-        onEvent(evt, parsed);
+        const idNum = idStr ? parseInt(idStr, 10) : NaN;
+        const seqNum = (Number.isFinite(idNum) && idNum > 0)
+            ? idNum
+            : ((parsed && Number.isFinite(Number(parsed.seq)) && Number(parsed.seq) > 0) ? Math.floor(Number(parsed.seq)) : 0);
+        onEvent(evt, parsed, seqNum);
     };
     const processLine = (rawLine) => {
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
@@ -13661,6 +14321,9 @@ async function imgStudioAgentParseSseStream(response, onEvent) {
         }
         else if (line.startsWith(':')) {
             // SSE comment heartbeat
+        }
+        else if (line.startsWith('id:')) {
+            curId = line.slice(3).trim();
         }
         else if (line.startsWith('event:')) {
             curEvent = line.slice(6).trim() || 'message';
@@ -13723,21 +14386,23 @@ function imgStudioAgentLayersMeta() {
 }
 async function imgStudioAgentRun(opts) {
     const o = (opts && typeof opts === 'object') ? opts : {};
+    const isReconnect = !!o.reconnect;
     const userReply = typeof o.userReply === 'string' ? o.userReply.trim() : '';
     const explicitInstr = typeof o.instruction === 'string' ? o.instruction.trim() : '';
     const compEl = document.getElementById('img_agent_composer_input');
-    const instruction = userReply ? '' : (explicitInstr || (compEl ? compEl.value.trim() : ''));
-    if (!instruction && !userReply) {
+    const instruction = (userReply || isReconnect) ? '' : (explicitInstr || (compEl ? compEl.value.trim() : ''));
+    if (!instruction && !userReply && !isReconnect) {
         imgStudioAgentShowPanel(true);
         imgStudioAgentSetStatus('Enter a message first', true);
         if (compEl)
             compEl.focus();
         return;
     }
-    if (imgStudioAgentState.running && !userReply) {
-        imgStudioAgentSetStatus('Agent running — wait or click Stop before sending', false);
+    if (imgStudioAgentState.running && !userReply && !isReconnect) {
+        await imgStudioAgentQueueSteer(instruction);
         return;
     }
+    imgStudioActionWindow.flushBarrier();
     const preAwaitSeq = imgStudioAgentState.runSeq;
     imgStudioAgentState.running = true;
     if (typeof window !== 'undefined' && window._imgStudioAgentApplyQueue) {
@@ -13762,46 +14427,53 @@ async function imgStudioAgentRun(opts) {
     imgStudioAgentState.activeAbort = aiAbort;
     imgStudioAgentState.running = true;
     imgStudioAgentClearToolTimers();
-    imgStudioAgentState.toolCards.clear();
-    imgStudioAgentState.turnMsgEls.clear();
-    imgStudioAgentState.turnThinkEls.clear();
-    imgStudioAgentState.turnTextBuf.clear();
+    if (!isReconnect) {
+        imgStudioAgentState.reconnectAttempts = 0;
+        imgStudioAgentState.toolCards.clear();
+        imgStudioAgentState.turnMsgEls.clear();
+        imgStudioAgentState.turnThinkEls.clear();
+        imgStudioAgentState.turnTextBuf.clear();
+    }
     imgStudioAgentShowPanel(true);
     imgStudioAgentSyncBadge();
-    const pendingAttachments = (!o.skipAttachments && Array.isArray(imgStudioAgentState.attachments))
+    const pendingAttachments = (!isReconnect && !o.skipAttachments && Array.isArray(imgStudioAgentState.attachments))
         ? imgStudioAgentState.attachments.slice(0, IMG_STUDIO_AGENT_MAX_REFS)
         : [];
     const referenceImagesPayload = pendingAttachments.map((att) => ({
         image_b64: att.dataUrl,
         label: att.name,
     }));
-    if (!o.skipAttachments && pendingAttachments.length > 0) {
+    if (!isReconnect && !o.skipAttachments && pendingAttachments.length > 0) {
         imgStudioAgentState.attachments = [];
         imgStudioAgentRenderAttachments();
     }
-    if (userReply) {
-        imgStudioAgentAddUserMsg(userReply, pendingAttachments);
-    }
-    else {
-        imgStudioAgentAddUserMsg(instruction, pendingAttachments);
-        if (compEl && (!explicitInstr || explicitInstr === compEl.value.trim())) {
-            compEl.value = '';
-            imgStudioAgentResizeComposer();
+    if (!isReconnect) {
+        if (userReply) {
+            imgStudioAgentAddUserMsg(userReply, pendingAttachments);
+        }
+        else {
+            imgStudioAgentAddUserMsg(instruction, pendingAttachments);
+            if (compEl && (!explicitInstr || explicitInstr === compEl.value.trim())) {
+                compEl.value = '';
+                imgStudioAgentResizeComposer();
+            }
         }
     }
-    imgStudioAgentSetStatus('Thinking…', false);
+    imgStudioAgentSetStatus(isReconnect ? ('Reconnecting from seq ' + imgStudioAgentState.lastEventSeq + '…') : 'Thinking…', false);
     const effortEl = document.getElementById('img_agent_reasoning_effort');
     const reasoningEffort = (effortEl && (effortEl.value === 'low' || effortEl.value === 'medium' || effortEl.value === 'high')) ? effortEl.value : 'medium';
     const info = typeof imgStudioActiveModelInfo === 'function' ? imgStudioActiveModelInfo() : { name: '' };
     const hasMask = typeof imgStudioMaskHasContent === 'function' ? imgStudioMaskHasContent() : false;
-    const isFollowUp = !!userReply || (!!imgStudioAgentState.sessionId && !o.forceNewSession);
+    const isFollowUp = isReconnect || !!userReply || (!!imgStudioAgentState.sessionId && !o.forceNewSession);
     const priorHistory = Array.isArray(imgStudioAgentState.chatHistory)
         ? imgStudioAgentState.chatHistory.slice(-20)
         : [];
-    if (!imgStudioAgentState.originalGoal && !userReply && instruction) {
+    if (!imgStudioAgentState.originalGoal && !userReply && !isReconnect && instruction) {
         imgStudioAgentState.originalGoal = String(instruction).trim().slice(0, 2000);
     }
-    imgStudioAgentRecordHistory('user', userReply || instruction);
+    if (!isReconnect) {
+        imgStudioAgentRecordHistory('user', userReply || instruction);
+    }
     const currentCanvasB64 = typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : '';
     if (!isFollowUp || !imgStudioAgentState.originalImageB64) {
         imgStudioAgentState.originalImageB64 = currentCanvasB64;
@@ -13863,6 +14535,10 @@ async function imgStudioAgentRun(opts) {
     body.active_layer_id = imgStudioActiveLayerId || '';
     body.client_skills = imgStudioAgentLoadSessionSkills();
     body.snapshot_names = imgStudioSnapshots instanceof Map ? Array.from(imgStudioSnapshots.keys()) : [];
+    if (isReconnect && imgStudioAgentState.lastEventSeq > 0)
+        body.since_seq = imgStudioAgentState.lastEventSeq;
+    let shouldReconnect = false;
+    let nextPendingSteer = '';
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
@@ -13872,17 +14548,43 @@ async function imgStudioAgentRun(opts) {
             throw new Error('/v1/image/agent/edit -> HTTP ' + resp.status + ': ' + txt.slice(0, 400));
         }
         let sawTerminalEvent = false;
-        await imgStudioAgentParseSseStream(resp, (evName, payload) => {
+        await imgStudioAgentParseSseStream(resp, (evName, payload, seqNum) => {
             if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
                 return;
+            if (evName === 'replay_reset') {
+                imgStudioAgentState.lastEventSeq = 0;
+                imgStudioAgentHandleEvent(evName, payload);
+                return;
+            }
+            if (seqNum > 0) {
+                if (seqNum <= imgStudioAgentState.lastEventSeq)
+                    return;
+                imgStudioAgentState.lastEventSeq = seqNum;
+            }
             if ((evName === 'done' || evName === 'error') && !(payload && payload.parse_error))
                 sawTerminalEvent = true;
             imgStudioAgentHandleEvent(evName, payload);
         });
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
             return;
-        if (!sawTerminalEvent)
-            throw new Error('Connection lost (server restarted or crashed mid-run).');
+        if (!sawTerminalEvent) {
+            if (imgStudioAgentState.sessionId && imgStudioAgentState.reconnectAttempts < 2) {
+                imgStudioAgentState.reconnectAttempts++;
+                shouldReconnect = true;
+            }
+            else {
+                throw new Error('Connection lost (server restarted or crashed mid-run).');
+            }
+        }
+        else {
+            imgStudioAgentState.reconnectAttempts = 0;
+            const queuedLocal = Array.isArray(imgStudioAgentState.steeringQueue)
+                ? imgStudioAgentState.steeringQueue.filter((it) => it && !it.consumed && String(it.text || '').trim().length > 0)
+                : [];
+            imgStudioAgentState.steeringQueue = [];
+            if (queuedLocal.length > 0)
+                nextPendingSteer = queuedLocal.map((it) => String(it.text || '').trim()).join('\n');
+        }
     }
     catch (e) {
         if (mySeq !== imgStudioAgentState.runSeq)
@@ -13890,12 +14592,18 @@ async function imgStudioAgentRun(opts) {
         imgStudioAgentFlushTurnText();
         if (e && e.name === 'AbortError') {
             imgStudioAgentFailRunningTools('stopped');
-            imgStudioAgentSetStatus('Stopped', false);
+            const retCnt = imgStudioAgentReturnPendingSteeringDrafts();
+            imgStudioAgentSetStatus(retCnt > 0 ? ('Stopped — returned ' + retCnt + ' steering draft(s)') : 'Stopped', false);
+        }
+        else if (imgStudioAgentState.sessionId && imgStudioAgentState.reconnectAttempts < 2) {
+            imgStudioAgentState.reconnectAttempts++;
+            shouldReconnect = true;
         }
         else {
             const msg = e && e.message ? e.message : String(e);
             imgStudioAgentFailRunningTools('interrupted');
-            imgStudioAgentSetStatus(msg, true);
+            const retCnt = imgStudioAgentReturnPendingSteeringDrafts();
+            imgStudioAgentSetStatus(retCnt > 0 ? (msg + ' (returned ' + retCnt + ' draft(s))') : msg, true);
             const body = imgStudioAgentGetOrCreateAssistantMsg('err_' + Date.now() + '_' + (++imgStudioAgentErrSeq));
             if (body)
                 body.textContent = msg;
@@ -13914,9 +14622,16 @@ async function imgStudioAgentRun(opts) {
             imgStudioEndAbortableOp(aiAbort);
         imgStudioAgentSyncBadge();
     }
+    if (shouldReconnect && mySeq === imgStudioAgentState.runSeq) {
+        imgStudioAgentRun({ reconnect: true });
+    }
+    else if (nextPendingSteer && mySeq === imgStudioAgentState.runSeq) {
+        imgStudioAgentRun({ userReply: nextPendingSteer });
+    }
 }
 async function imgStudioClearAiEdits(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
+    imgStudioActionWindow.cancelScope('');
     const restoreOriginal = o.restoreOriginal !== false;
     const keepChat = !!o.keepChat;
     ++imgStudioAssistSeq;
@@ -16049,10 +16764,16 @@ function imgStudioRenderLayersList() {
             armOpUndo();
             l.opacity = Math.max(0, Math.min(1, imgStudioIntOr(opRng.value, 0) / 100));
             opTxt.textContent = Math.round(l.opacity * 100) + '%';
-            if (l.type === 'mask')
-                imgStudioRenderMaskOverlay();
-            else
-                imgStudioCompositeLayersPreview();
+            imgStudioActionWindow.push({
+                kind: 'continuous',
+                scope: 'layer_opacity:' + l.id,
+                fn: () => {
+                    if (l.type === 'mask')
+                        imgStudioRenderMaskOverlay();
+                    else
+                        imgStudioCompositeLayersPreview();
+                },
+            });
         });
         const blendSel = document.createElement('select');
         blendSel.style.fontSize = '11px';
@@ -16157,7 +16878,11 @@ function imgStudioRenderLayersList() {
                     const nv = Number(aRng.value);
                     adj.value = Number.isFinite(nv) ? nv : def.def;
                     aVal.textContent = adj.value.toFixed(2);
-                    imgStudioCompositeLayersPreview();
+                    imgStudioActionWindow.push({
+                        kind: 'continuous',
+                        scope: 'layer_adj:' + l.id + ':' + adj.type,
+                        fn: () => { imgStudioCompositeLayersPreview(); },
+                    });
                 });
                 const aRm = imgStudioMkBtn('×', 'sm', () => {
                     if (typeof imgStudioPushUndo === 'function')
@@ -17023,8 +17748,39 @@ function wireImageStudio() {
         const rect = canvas.getBoundingClientRect();
         return { x: (ev.clientX - rect.left) * (canvas.width / rect.width), y: (ev.clientY - rect.top) * (canvas.height / rect.height) };
     };
+    const strokeOverlay = document.getElementById('img_stroke_overlay');
+    const stCtx = strokeOverlay ? strokeOverlay.getContext('2d') : null;
     const shapeOverlay = document.getElementById('img_shape_overlay');
     const sCtx = shapeOverlay ? shapeOverlay.getContext('2d') : null;
+    const clearStrokeOverlay = () => {
+        if (stCtx && strokeOverlay)
+            stCtx.clearRect(0, 0, strokeOverlay.width, strokeOverlay.height);
+    };
+    const stampHistoryDab = (tCtx, srcCanvas, x, y, r, opacity, hardness) => {
+        if (!tCtx || !srcCanvas)
+            return;
+        const rad = Math.max(1, r);
+        const dim = Math.max(2, Math.ceil(rad * 2) + 2);
+        const dab = document.createElement('canvas');
+        dab.width = dim;
+        dab.height = dim;
+        const dctx = dab.getContext('2d');
+        if (!dctx)
+            return;
+        const ox = Math.floor(x - dim / 2);
+        const oy = Math.floor(y - dim / 2);
+        dctx.drawImage(srcCanvas, ox, oy, dim, dim, 0, 0, dim, dim);
+        dctx.globalCompositeOperation = 'destination-in';
+        const grad = dctx.createRadialGradient(dim / 2, dim / 2, rad * hardness * 0.85, dim / 2, dim / 2, rad);
+        grad.addColorStop(0, 'rgba(0,0,0,' + opacity + ')');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        dctx.fillStyle = grad;
+        dctx.fillRect(0, 0, dim, dim);
+        tCtx.save();
+        tCtx.globalCompositeOperation = 'source-over';
+        tCtx.drawImage(dab, ox, oy);
+        tCtx.restore();
+    };
     const getBrushParams = () => {
         const bsEl = document.getElementById('img_brush_size');
         const opEl = document.getElementById('img_brush_opacity');
@@ -17559,6 +18315,7 @@ function wireImageStudio() {
             return;
         }
         imgStudioDrawing = true;
+        imgStudioInteractionLock.begin('canvas_draw');
         imgStudioLastPt = pt;
         if (imgStudioTool === 'line' || imgStudioTool === 'rect' || imgStudioTool === 'ellipse') {
             imgStudioShapeStart = pt;
@@ -17612,8 +18369,12 @@ function wireImageStudio() {
         }
         if (!imgStudioLastPt)
             return;
-        drawStroke(imgStudioLastPt, pt);
-        imgStudioLastPt = pt;
+        const coalesced = imgStudioCoalescedEvents(ev);
+        for (let ci = 0; ci < coalesced.length; ci++) {
+            const cpt = getPt(coalesced[ci]);
+            drawStroke(imgStudioLastPt, cpt);
+            imgStudioLastPt = cpt;
+        }
     });
     const stopDraw = (ev) => {
         if (imgStudioPanning) {
@@ -17622,6 +18383,7 @@ function wireImageStudio() {
             const vp = document.getElementById('img_canvas_viewport');
             if (vp)
                 vp.classList.remove('panning');
+            imgStudioInteractionLock.end();
             return;
         }
         if (imgStudioZoneDrawing && imgStudioZoneStart) {
@@ -17640,6 +18402,7 @@ function wireImageStudio() {
             }
             imgStudioZoneStart = null;
             imgStudioRenderZonesOverlay();
+            imgStudioInteractionLock.end();
             return;
         }
         if (imgStudioDrawing && imgStudioShapeStart) {
@@ -17665,9 +18428,11 @@ function wireImageStudio() {
             if (sCtx && shapeOverlay)
                 sCtx.clearRect(0, 0, shapeOverlay.width, shapeOverlay.height);
         }
+        clearStrokeOverlay();
         imgStudioDrawing = false;
         imgStudioLastPt = null;
         imgStudioShapeStart = null;
+        imgStudioInteractionLock.end();
     };
     canvas.addEventListener('pointerup', stopDraw);
     canvas.addEventListener('pointercancel', stopDraw);
@@ -17677,6 +18442,7 @@ function wireImageStudio() {
         sel_rect: ['select'],
         sel_ellipse: ['select'],
         sel_lasso: ['select'],
+        sel_magnetic: ['select', 'magnetic'],
         sel_wand: ['select'],
         sel_color: ['select'],
         sel_subject: ['select'],
@@ -17684,6 +18450,9 @@ function wireImageStudio() {
         pc_eraser: ['paint'],
         pc_clone: ['paint', 'clone'],
         pc_heal: ['paint', 'clone'],
+        pc_spot_heal: ['paint'],
+        pc_content_aware: ['select'],
+        pc_history_brush: ['paint', 'history_brush'],
         pc_dodge_burn: ['paint', 'dodge_burn'],
         pc_fill: ['paint', 'select'],
         pc_gradient: ['paint', 'gradient'],
@@ -17691,6 +18460,7 @@ function wireImageStudio() {
         pc_crop: ['crop'],
         pc_transform: ['transform'],
         pc_perspective: ['perspective'],
+        pc_mesh_warp: ['mesh_warp'],
         pc_liquify: ['liquify'],
     };
     const pcToolLabels = {
@@ -17698,6 +18468,7 @@ function wireImageStudio() {
         sel_rect: 'Select Rect',
         sel_ellipse: 'Select Ellipse',
         sel_lasso: 'Select Lasso',
+        sel_magnetic: 'Magnetic Lasso',
         sel_wand: 'Magic Wand',
         sel_color: 'Color Range',
         sel_subject: 'Select Subject',
@@ -17705,6 +18476,9 @@ function wireImageStudio() {
         pc_eraser: 'Eraser',
         pc_clone: 'Clone Stamp',
         pc_heal: 'Healing Brush',
+        pc_spot_heal: 'Spot Heal',
+        pc_content_aware: 'Content-Aware Fill',
+        pc_history_brush: 'History Brush',
         pc_dodge_burn: 'Dodge / Burn',
         pc_fill: 'Bucket Fill',
         pc_gradient: 'Gradient',
@@ -17712,6 +18486,7 @@ function wireImageStudio() {
         pc_crop: 'Crop',
         pc_transform: 'Transform',
         pc_perspective: 'Perspective',
+        pc_mesh_warp: 'Mesh Warp',
         pc_liquify: 'Liquify',
     };
     const pcNum = (id, fb) => {
@@ -17805,6 +18580,11 @@ function wireImageStudio() {
     let pcStrokePts = [];
     let pcPerspDragIdx = -1;
     let pcLassoHover = null;
+    let pcMagAnchors = [];
+    let pcMagCommittedPath = [];
+    let pcMagPreviewSeg = [];
+    let pcHistSrcCanvas = null;
+    let pcHistLastPt = null;
     const pcCommitCropInfo = () => {
         const el = document.getElementById('img_pc_crop_info');
         if (!el) return;
@@ -17816,7 +18596,64 @@ function wireImageStudio() {
         const ph = Math.round(imgStudioPcCropRect.h * canvas.height);
         el.textContent = pw + 'x' + ph + ' (' + Math.round(imgStudioPcCropRect.x * 100) + '%,' + Math.round(imgStudioPcCropRect.y * 100) + '%)';
     };
-    const pcPaintTools = new Set(['pc_brush', 'pc_eraser', 'pc_clone', 'pc_heal', 'pc_dodge_burn']);
+    const pcPaintTools = new Set(['pc_brush', 'pc_eraser', 'pc_clone', 'pc_heal', 'pc_spot_heal', 'pc_history_brush', 'pc_dodge_burn']);
+    const pcRenderMagneticOverlay = () => {
+        imgStudioRenderSelectionOverlay((pCtx, ow, oh) => {
+            if (pcMagCommittedPath.length === 0 && pcMagAnchors.length === 0)
+                return;
+            pCtx.save();
+            pCtx.lineWidth = Math.max(1.5, Math.min(ow, oh) / 340);
+            if (pcMagCommittedPath.length > 1) {
+                pCtx.strokeStyle = '#22d3ee';
+                pCtx.beginPath();
+                pCtx.moveTo(pcMagCommittedPath[0].x * ow, pcMagCommittedPath[0].y * oh);
+                for (let i = 1; i < pcMagCommittedPath.length; i++)
+                    pCtx.lineTo(pcMagCommittedPath[i].x * ow, pcMagCommittedPath[i].y * oh);
+                pCtx.stroke();
+            }
+            if (pcMagPreviewSeg.length > 1) {
+                pCtx.strokeStyle = '#facc15';
+                pCtx.setLineDash([4, 3]);
+                pCtx.beginPath();
+                pCtx.moveTo(pcMagPreviewSeg[0].x * ow, pcMagPreviewSeg[0].y * oh);
+                for (let i = 1; i < pcMagPreviewSeg.length; i++)
+                    pCtx.lineTo(pcMagPreviewSeg[i].x * ow, pcMagPreviewSeg[i].y * oh);
+                pCtx.stroke();
+                pCtx.setLineDash([]);
+            }
+            pcMagAnchors.forEach((a, idx) => {
+                pCtx.fillStyle = idx === 0 ? '#facc15' : '#ffffff';
+                pCtx.strokeStyle = '#0f172a';
+                pCtx.beginPath();
+                pCtx.arc(a.x * ow, a.y * oh, idx === 0 ? 5 : 3.5, 0, Math.PI * 2);
+                pCtx.fill();
+                pCtx.stroke();
+            });
+            pCtx.restore();
+        });
+    };
+    const pcCloseMagneticLasso = () => {
+        if (pcMagAnchors.length < 3) {
+            pcMagAnchors = [];
+            pcMagCommittedPath = [];
+            pcMagPreviewSeg = [];
+            imgStudioRenderSelectionOverlay();
+            return;
+        }
+        const gmap = imgStudioBuildGradientMap(canvas);
+        const closing = gmap
+            ? imgStudioLiveWirePath(gmap, pcMagAnchors[pcMagAnchors.length - 1], pcMagAnchors[0], 24)
+            : [pcMagAnchors[pcMagAnchors.length - 1], pcMagAnchors[0]];
+        const fullPath = pcMagCommittedPath.concat(closing.slice(1));
+        const flat = [];
+        for (let i = 0; i < fullPath.length; i++)
+            flat.push(fullPath[i].x, fullPath[i].y);
+        pcMagAnchors = [];
+        pcMagCommittedPath = [];
+        pcMagPreviewSeg = [];
+        imgStudioRenderSelectionOverlay();
+        pcRunOp([{ op: 'sel.shape', mode: 'lasso', points: flat }], 'magnetic lasso selection');
+    };
     const pcAdjustBrushSize = (delta) => {
         const el = document.getElementById('img_pc_brush_size');
         if (!el) return;
@@ -17827,15 +18664,22 @@ function wireImageStudio() {
             el.dispatchEvent(new Event('input', { bubbles: true }));
     };
     const pcCancelActive = () => {
-        const hadState = imgStudioPcLassoPts.length > 0 || pcDragActive || pcStrokePts.length > 0 || !!imgStudioPcCropRect || pcPerspDragIdx >= 0;
+        const hadState = imgStudioPcLassoPts.length > 0 || pcMagAnchors.length > 0 || pcDragActive || pcStrokePts.length > 0 || !!imgStudioPcCropRect || pcPerspDragIdx >= 0;
         if (!hadState) return;
         imgStudioPcLassoPts = [];
         pcLassoHover = null;
+        pcMagAnchors = [];
+        pcMagCommittedPath = [];
+        pcMagPreviewSeg = [];
         pcDragActive = false;
         pcDragStart = null;
         pcStrokePts = [];
         pcPerspDragIdx = -1;
+        pcHistSrcCanvas = null;
+        pcHistLastPt = null;
         imgStudioPcCropRect = null;
+        clearStrokeOverlay();
+        imgStudioInteractionLock.end();
         pcCommitCropInfo();
         if (imgStudioPcTool === 'pc_perspective')
             imgStudioRenderSelectionOverlay((pCtx, ow, oh) => pcDrawPerspOverlay(pCtx, ow, oh));
@@ -17844,6 +18688,8 @@ function wireImageStudio() {
     };
     const imgStudioSetPcTool = (tool, opts) => {
         const o = opts && typeof opts === 'object' ? opts : {};
+        if (pcDragActive || pcPerspDragIdx >= 0)
+            imgStudioInteractionLock.end();
         imgStudioPcTool = tool || 'mask';
         pcDragActive = false;
         pcDragStart = null;
@@ -17851,6 +18697,12 @@ function wireImageStudio() {
         pcPerspDragIdx = -1;
         pcLassoHover = null;
         imgStudioPcLassoPts = [];
+        pcMagAnchors = [];
+        pcMagCommittedPath = [];
+        pcMagPreviewSeg = [];
+        pcHistSrcCanvas = null;
+        pcHistLastPt = null;
+        clearStrokeOverlay();
         document.querySelectorAll('[data-pc-tool]').forEach((b) => {
             const active = b.getAttribute('data-pc-tool') === imgStudioPcTool;
             b.classList.toggle('active', active);
@@ -17896,6 +18748,16 @@ function wireImageStudio() {
                 imgStudioSetStatus('load or draw an image before selecting subject', undefined, true);
             else
                 pcRunOp([{ op: 'sel.subject' }], 'subject selection');
+        }
+        else if (imgStudioPcTool === 'pc_history_brush') {
+            imgStudioRefreshHistoryBrushSources();
+        }
+        else if (imgStudioPcTool === 'pc_content_aware') {
+            const hasSelOrMask = !!(imgStudioSelection && imgStudioSelection.active) || (typeof imgStudioMaskHasContent === 'function' && imgStudioMaskHasContent());
+            if (!hasSelOrMask)
+                imgStudioSetStatus('create a selection or mask before Content-Aware Fill', undefined, true);
+            else
+                pcRunOp([{ op: 'clean.content_aware_fill', params: { patch_radius: 4, iterations: 5 } }], 'content-aware fill');
         }
     };
     const pcCloseLasso = () => {
@@ -17953,9 +18815,15 @@ function wireImageStudio() {
     ['img_pc_persp_tlx', 'img_pc_persp_tly', 'img_pc_persp_trx', 'img_pc_persp_try', 'img_pc_persp_brx', 'img_pc_persp_bry', 'img_pc_persp_blx', 'img_pc_persp_bly'].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('input', () => {
-            pcReadPerspInputs();
-            if (imgStudioPcTool === 'pc_perspective')
-                imgStudioRenderSelectionOverlay((pCtx, ow, oh) => pcDrawPerspOverlay(pCtx, ow, oh));
+            imgStudioActionWindow.push({
+                kind: 'continuous',
+                scope: 'persp_preview',
+                fn: () => {
+                    pcReadPerspInputs();
+                    if (imgStudioPcTool === 'pc_perspective')
+                        imgStudioRenderSelectionOverlay((pCtx, ow, oh) => pcDrawPerspOverlay(pCtx, ow, oh));
+                },
+            });
         });
     });
     wirePcBtn('img_pc_persp_reset', () => {
@@ -17964,9 +18832,16 @@ function wireImageStudio() {
         imgStudioRenderSelectionOverlay((pCtx, ow, oh) => pcDrawPerspOverlay(pCtx, ow, oh));
     });
     wirePcBtn('img_pc_persp_apply', () => {
+        imgStudioActionWindow.flushBarrier();
         pcReadPerspInputs();
         const flat = imgStudioPcPerspCorners.reduce((acc, c) => acc.concat([c[0], c[1]]), []);
         pcRunOp([{ op: 'xform.perspective', points: flat }], 'perspective warp');
+    });
+    wirePcBtn('img_pc_warp_apply', () => {
+        const presetEl = document.getElementById('img_pc_warp_preset');
+        const preset = presetEl ? String(presetEl.value || 'arc') : 'arc';
+        const bend = Math.max(-1, Math.min(1, pcNum('img_pc_warp_bend', 0.35)));
+        pcRunOp([{ op: 'xform.mesh_warp', mode: preset, params: { preset, bend } }], 'mesh warp (' + preset + ')');
     });
     const pcShouldIntercept = (ev) => {
         if (imgStudioPcTool === 'mask') return false;
@@ -17982,6 +18857,31 @@ function wireImageStudio() {
         const pt = getPt(ev);
         const np = pcNormPt(pt);
         const tool = imgStudioPcTool;
+        if (tool === 'sel_magnetic') {
+            const snapR = Math.max(2, Math.min(24, pcNum('img_pc_mag_radius', 8)));
+            const gmap = imgStudioBuildGradientMap(canvas);
+            const snapped = gmap ? imgStudioSnapToEdge(gmap, np.x, np.y, snapR) : np;
+            if (pcMagAnchors.length >= 3) {
+                const f = pcMagAnchors[0];
+                if (Math.hypot((snapped.x - f.x) * canvas.width, (snapped.y - f.y) * canvas.height) <= Math.max(10, 14 / imgStudioViewZoom)) {
+                    pcCloseMagneticLasso();
+                    return;
+                }
+            }
+            if (pcMagAnchors.length === 0) {
+                pcMagAnchors.push(snapped);
+                pcMagCommittedPath = [snapped];
+            }
+            else {
+                const prevAnchor = pcMagAnchors[pcMagAnchors.length - 1];
+                const seg = gmap ? imgStudioLiveWirePath(gmap, prevAnchor, snapped, 24) : [prevAnchor, snapped];
+                pcMagAnchors.push(snapped);
+                pcMagCommittedPath = pcMagCommittedPath.concat(seg.slice(1));
+            }
+            pcMagPreviewSeg = [];
+            pcRenderMagneticOverlay();
+            return;
+        }
         if (tool === 'sel_lasso') {
             if (imgStudioPcLassoPts.length >= 3) {
                 const f = imgStudioPcLassoPts[0];
@@ -18057,6 +18957,39 @@ function wireImageStudio() {
             imgStudioSetStatus('source set (' + Math.round(np.x * 100) + '%, ' + Math.round(np.y * 100) + '%)', undefined, false);
             return;
         }
+        if (tool === 'pc_content_aware') {
+            const hasSelOrMask = !!(imgStudioSelection && imgStudioSelection.active) || (typeof imgStudioMaskHasContent === 'function' && imgStudioMaskHasContent());
+            if (!hasSelOrMask)
+                imgStudioSetStatus('create a selection or mask before Content-Aware Fill', undefined, true);
+            else
+                pcRunOp([{ op: 'clean.content_aware_fill', params: { patch_radius: 4, iterations: 5 } }], 'content-aware fill');
+            return;
+        }
+        if (tool === 'pc_history_brush') {
+            const srcKey = String((document.getElementById('img_pc_hist_source') || {}).value || '').trim();
+            pcHistSrcCanvas = imgStudioResolveHistorySourceCanvas(srcKey, canvas.width, canvas.height);
+            if (!pcHistSrcCanvas) {
+                imgStudioSetStatus('no prior undo or snapshot selected for History Brush', undefined, true);
+                return;
+            }
+            imgStudioPushUndo();
+            pcDragActive = true;
+            pcDragStart = np;
+            pcHistLastPt = pt;
+            imgStudioInteractionLock.begin('pc_history_brush');
+            const activeL = imgStudioActiveLayer();
+            const targetCtx = (activeL && !activeL.isBase && !activeL.isBaseMask && activeL.canvas) ? activeL.canvas.getContext('2d') : ctx;
+            const sz = Math.max(1, Math.min(128, pcNum('img_pc_brush_size', 18)));
+            const hard = Math.max(0, Math.min(1, pcNum('img_pc_brush_hard', 100) / 100));
+            const opac = Math.max(0.01, Math.min(1, pcNum('img_pc_brush_opac', 100) / 100));
+            stampHistoryDab(targetCtx, pcHistSrcCanvas, pt.x, pt.y, sz / 2, opac, hard);
+            if (activeL && !activeL.isBase)
+                imgStudioCompositeLayersPreview();
+            if (typeof canvas.setPointerCapture === 'function') {
+                try { canvas.setPointerCapture(ev.pointerId); } catch (_e) { }
+            }
+            return;
+        }
         if (tool === 'pc_perspective') {
             let bestIdx = -1;
             let bestDist = 0.08;
@@ -18068,14 +19001,18 @@ function wireImageStudio() {
                 }
             });
             pcPerspDragIdx = bestIdx;
-            if (bestIdx >= 0 && typeof canvas.setPointerCapture === 'function') {
-                try { canvas.setPointerCapture(ev.pointerId); } catch (_e) { }
+            if (bestIdx >= 0) {
+                imgStudioInteractionLock.begin('pc_perspective');
+                if (typeof canvas.setPointerCapture === 'function') {
+                    try { canvas.setPointerCapture(ev.pointerId); } catch (_e) { }
+                }
             }
             return;
         }
         pcDragActive = true;
         pcDragStart = np;
         pcStrokePts = [np.x, np.y];
+        imgStudioInteractionLock.begin('pc_' + tool);
         if (typeof canvas.setPointerCapture === 'function') {
             try { canvas.setPointerCapture(ev.pointerId); } catch (_e) { }
         }
@@ -18086,15 +19023,29 @@ function wireImageStudio() {
             ev.preventDefault();
             pcCloseLasso();
         }
+        else if (imgStudioPcTool === 'sel_magnetic' && pcMagAnchors.length >= 3) {
+            ev.stopPropagation();
+            ev.preventDefault();
+            pcCloseMagneticLasso();
+        }
     }, true);
     canvas.addEventListener('pointermove', (ev) => {
         if (imgStudioPcTool === 'mask') return;
         const zoneToggle = document.getElementById('img_zones_draw_toggle');
         if (imgStudioSpaceHeld || (zoneToggle && zoneToggle.checked)) return;
-        if (!pcDragActive && pcPerspDragIdx < 0 && !(imgStudioPcTool === 'sel_lasso' && imgStudioPcLassoPts.length > 0)) return;
+        if (!pcDragActive && pcPerspDragIdx < 0 && !(imgStudioPcTool === 'sel_lasso' && imgStudioPcLassoPts.length > 0) && !(imgStudioPcTool === 'sel_magnetic' && pcMagAnchors.length > 0)) return;
         ev.stopPropagation();
         const np = pcNormPt(getPt(ev));
         const tool = imgStudioPcTool;
+        if (tool === 'sel_magnetic' && pcMagAnchors.length > 0) {
+            const snapR = Math.max(2, Math.min(24, pcNum('img_pc_mag_radius', 8)));
+            const gmap = imgStudioBuildGradientMap(canvas);
+            const snapped = gmap ? imgStudioSnapToEdge(gmap, np.x, np.y, snapR) : np;
+            const lastAnchor = pcMagAnchors[pcMagAnchors.length - 1];
+            pcMagPreviewSeg = gmap ? imgStudioLiveWirePath(gmap, lastAnchor, snapped, 24) : [lastAnchor, snapped];
+            pcRenderMagneticOverlay();
+            return;
+        }
         if (tool === 'pc_perspective' && pcPerspDragIdx >= 0) {
             imgStudioPcPerspCorners[pcPerspDragIdx] = [np.x, np.y];
             pcSyncPerspInputs();
@@ -18187,25 +19138,64 @@ function wireImageStudio() {
             });
             return;
         }
-        if (tool === 'pc_brush' || tool === 'pc_eraser' || tool === 'pc_clone' || tool === 'pc_heal' || tool === 'pc_dodge_burn') {
-            const n = pcStrokePts.length;
-            if (n < 2 || Math.hypot(np.x - pcStrokePts[n - 2], np.y - pcStrokePts[n - 1]) > 0.004)
-                pcStrokePts.push(np.x, np.y);
+        if (tool === 'pc_history_brush' && pcHistSrcCanvas) {
+            const activeL = imgStudioActiveLayer();
+            const targetCtx = (activeL && !activeL.isBase && !activeL.isBaseMask && activeL.canvas) ? activeL.canvas.getContext('2d') : ctx;
+            const sz = Math.max(1, Math.min(128, pcNum('img_pc_brush_size', 18)));
+            const hard = Math.max(0, Math.min(1, pcNum('img_pc_brush_hard', 100) / 100));
+            const opac = Math.max(0.01, Math.min(1, pcNum('img_pc_brush_opac', 100) / 100));
+            const coalesced = imgStudioCoalescedEvents(ev);
+            for (let ci = 0; ci < coalesced.length; ci++) {
+                const cpt = getPt(coalesced[ci]);
+                const prev = pcHistLastPt || cpt;
+                const dist = Math.hypot(cpt.x - prev.x, cpt.y - prev.y);
+                const step = Math.max(1, sz * 0.25);
+                const nSteps = Math.max(1, Math.ceil(dist / step));
+                for (let si = 1; si <= nSteps; si++) {
+                    const t = si / nSteps;
+                    stampHistoryDab(targetCtx, pcHistSrcCanvas, prev.x + (cpt.x - prev.x) * t, prev.y + (cpt.y - prev.y) * t, sz / 2, opac, hard);
+                }
+                pcHistLastPt = cpt;
+            }
+            if (activeL && !activeL.isBase) {
+                imgStudioActionWindow.push({
+                    kind: 'continuous',
+                    scope: 'history_brush_preview',
+                    fn: () => { imgStudioCompositeLayersPreview(); },
+                });
+            }
+            return;
+        }
+        if (tool === 'pc_brush' || tool === 'pc_eraser' || tool === 'pc_clone' || tool === 'pc_heal' || tool === 'pc_spot_heal' || tool === 'pc_dodge_burn') {
+            const coalesced = imgStudioCoalescedEvents(ev);
+            for (let ci = 0; ci < coalesced.length; ci++) {
+                const cnp = pcNormPt(getPt(coalesced[ci]));
+                const n = pcStrokePts.length;
+                if (n < 2 || Math.hypot(cnp.x - pcStrokePts[n - 2], cnp.y - pcStrokePts[n - 1]) > 0.002)
+                    pcStrokePts.push(cnp.x, cnp.y);
+            }
             const sz = Math.max(1, Math.min(128, pcNum('img_pc_brush_size', 18)));
             const colHex = (document.getElementById('img_pc_color') || {}).value || '#38bdf8';
-            imgStudioRenderSelectionOverlay((pCtx, ow, oh) => {
-                pCtx.save();
-                pCtx.strokeStyle = tool === 'pc_eraser' ? 'rgba(248, 250, 252, 0.85)' : (tool === 'pc_dodge_burn' ? 'rgba(250, 204, 21, 0.8)' : colHex);
-                pCtx.lineWidth = Math.max(1.5, sz);
-                pCtx.lineCap = 'round';
-                pCtx.lineJoin = 'round';
-                pCtx.globalAlpha = 0.55;
-                pCtx.beginPath();
-                pCtx.moveTo(pcStrokePts[0] * ow, pcStrokePts[1] * oh);
-                for (let i = 2; i < pcStrokePts.length; i += 2) pCtx.lineTo(pcStrokePts[i] * ow, pcStrokePts[i + 1] * oh);
-                pCtx.stroke();
-                pCtx.restore();
-            });
+            // Render high-Hz live stroke directly onto dedicated dual-canvas #img_stroke_overlay.
+            if (stCtx && strokeOverlay && pcStrokePts.length >= 2) {
+                const ow = strokeOverlay.width;
+                const oh = strokeOverlay.height;
+                stCtx.clearRect(0, 0, ow, oh);
+                stCtx.save();
+                stCtx.strokeStyle = tool === 'pc_eraser'
+                    ? 'rgba(248, 250, 252, 0.85)'
+                    : (tool === 'pc_dodge_burn' ? 'rgba(250, 204, 21, 0.8)' : (tool === 'pc_spot_heal' ? 'rgba(244, 114, 182, 0.78)' : colHex));
+                stCtx.lineWidth = Math.max(1.5, sz);
+                stCtx.lineCap = 'round';
+                stCtx.lineJoin = 'round';
+                stCtx.globalAlpha = 0.55;
+                stCtx.beginPath();
+                stCtx.moveTo(pcStrokePts[0] * ow, pcStrokePts[1] * oh);
+                for (let i = 2; i < pcStrokePts.length; i += 2)
+                    stCtx.lineTo(pcStrokePts[i] * ow, pcStrokePts[i + 1] * oh);
+                stCtx.stroke();
+                stCtx.restore();
+            }
         }
     }, true);
     const pcEndDrag = (ev) => {
@@ -18213,6 +19203,7 @@ function wireImageStudio() {
         if (pcPerspDragIdx >= 0) {
             ev.stopPropagation();
             pcPerspDragIdx = -1;
+            imgStudioInteractionLock.end();
             return;
         }
         if (!pcDragActive || !pcDragStart) return;
@@ -18224,6 +19215,20 @@ function wireImageStudio() {
         pcDragActive = false;
         pcDragStart = null;
         pcStrokePts = [];
+        clearStrokeOverlay();
+        if (tool === 'pc_history_brush') {
+            pcHistSrcCanvas = null;
+            pcHistLastPt = null;
+            imgStudioActionWindow.flushBarrier();
+            imgStudioManualEditRev++;
+            imgStudioCanvasRev++;
+            imgStudioCompositeLayersPreview();
+            imgStudioRenderMinimap();
+            imgStudioSetStatus('history restore applied', undefined, false);
+            imgStudioInteractionLock.end();
+            return;
+        }
+        imgStudioInteractionLock.end();
         if (tool === 'sel_rect' || tool === 'sel_ellipse') {
             const x = Math.min(start.x, np.x);
             const y = Math.min(start.y, np.y);
@@ -18269,6 +19274,9 @@ function wireImageStudio() {
         if (pts.length < 2) return;
         if (tool === 'pc_brush' || tool === 'pc_eraser') {
             pcRunOp([{ op: 'draw.stroke', mode: tool === 'pc_eraser' ? 'eraser' : 'brush', color: pcHexToRgba(colHex, 1), points: pts, params: { radius: sz / 2, hardness: hard, opacity: opac } }], tool === 'pc_eraser' ? 'eraser' : 'brush');
+        }
+        else if (tool === 'pc_spot_heal') {
+            pcRunOp([{ op: 'clean.spot_heal', points: pts, params: { radius: sz / 2, hardness: hard } }], 'spot heal');
         }
         else if (tool === 'pc_clone' || tool === 'pc_heal') {
             if (!imgStudioPcCloneSrc) {
@@ -19130,7 +20138,9 @@ function wireImageStudio() {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 if (imgStudioAgentState.running) {
-                    imgStudioAgentSetStatus('Agent running — wait or click Stop before sending', false);
+                    const txt = agentComposerEl.value.trim();
+                    if (txt)
+                        imgStudioAgentQueueSteer(txt);
                     return;
                 }
                 imgStudioAgentRun({});

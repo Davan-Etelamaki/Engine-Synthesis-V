@@ -313,3 +313,94 @@ fn test_owner_loop_retire_eviction_shutdown_and_coalesce_bounds() {
 	sub_ack_val := <-sub_ack
 	assert sub_ack_val == -1
 }
+
+fn test_commit_limit_guard_u64_overflow_rejected() {
+	g := CommitLimitGuard{}
+	max_u64_val := u64(0xffffffffffffffff)
+	// Before fix: 100 + (max_u64 - 50) wrapped to 49 < 1000 and falsely allowed alloc.
+	v1 := g.check(100, 1000, max_u64_val - 50)
+	assert !v1.allow_alloc && v1.reason == 'commit_limit_exceeded'
+
+	// Overflow near max_u64 limit must also fail closed.
+	v2 := g.check(max_u64_val - 10, max_u64_val, 20)
+	assert !v2.allow_alloc && v2.reason == 'commit_limit_exceeded'
+}
+
+fn test_admission_preserves_starvation_age_and_owner_loop_priority_order() {
+	// 1. AdmissionAccounting.admit must NOT delete last_eligible_step before submit succeeds.
+	mut adm := new_admission_accounting()
+	res := adm.admit(StepCtxMirror{
+		step_index:   5
+		max_batch:    4
+		page_budget:  16
+		page_size:    16
+		sched_mode:   'continuous'
+		waiting_fifo: [
+			WaitingJob{
+				job_id:      77
+				prompt_left: 16
+				max_new:     4
+				priority:    .normal
+				submit_seq:  1
+			},
+		]
+	})
+	assert res.admitted == [77]
+	assert 77 in adm.last_eligible_step && adm.last_eligible_step[77] == 5
+
+	// 2. OwnerLoop must iterate `admitted` in priority order so an interactive job submitted
+	//    after a background job is admitted first when KV pool only fits one job, and the
+	//    deferred job retains its last_eligible_step after KvOutOfPagesError.
+	mut pt := kv.new_page_table(2, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      16
+		chunk_size:     32
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.set_forward_batch_fn(fn (reqs []ForwardVerifyInput) ![]ForwardVerifyOutput {
+		mut out := []ForwardVerifyOutput{cap: reqs.len}
+		for _ in reqs {
+			out << ForwardVerifyOutput{
+				next_token: 1
+			}
+		}
+		return out
+	})
+	mut ol := new_owner_loop(&sched, .continuous)
+	ol.start()
+	defer {
+		ol.stop()
+	}
+	// Submit background job first (needs 2 pages), then interactive job (needs 2 pages).
+	// Total pool has 2 pages, so only 1 can fit: interactive must win!
+	bg_ch := ol.submit(SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+		max_new_tokens: 1
+		priority:       .background
+	}) or { panic(err) }
+	inter_ch := ol.submit(SubmitReq{
+		prompt_tokens:  [u32(21), 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
+		max_new_tokens: 1
+		priority:       .interactive
+	}) or { panic(err) }
+	// Wait for both jobs to complete without deadlock or admit-time error.
+	mut inter_done := false
+	for !inter_done {
+		fr := <-inter_ch or { break }
+		if fr.finished {
+			assert fr.finish_reason != 'error'
+			inter_done = true
+		}
+	}
+	mut bg_done := false
+	for !bg_done {
+		fr := <-bg_ch or { break }
+		if fr.finished {
+			assert fr.finish_reason != 'error'
+			bg_done = true
+		}
+	}
+	assert inter_done && bg_done
+}

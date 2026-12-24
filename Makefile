@@ -375,7 +375,7 @@ test-v:
 
 $(CUDA_TEST_DIR)/%.o: tests/cuda/%.cu tests/cuda/common/test_common.cuh tests/cuda/common/exl3_ref.cuh tests/cuda/common/nc_proof_common.cuh $(ES_KERNEL_HDRS)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -Wall,-Wextra,-Werror,-pipe $(CUDA_GENCODE) -I kernels/include -I tests/cuda/common -c $< -o $@
+	$(CCACHE) $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -Wall,-Wextra,-Werror,-pipe $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -I tests/cuda/common -c $< -o $@
 
 $(CUDA_TEST_DIR)/%: $(CUDA_TEST_DIR)/%.o | bin/libes_kernels.so
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)

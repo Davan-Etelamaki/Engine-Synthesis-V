@@ -459,9 +459,9 @@ fn (pt &PageTable) vmm_tx_layer_budget(page_bytes u64) u64 {
 	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
 	mut total := compute_vmm_pool_bytes(pt.kv_codec, pt.pages.len, ps, pt.vmm_num_kv_layers,
 		pt.vmm_num_kv_heads, pt.vmm_head_dim)
-	if pt.vmm_pool.max_slabs > 0 {
+	if pt.vmm_pool.max_slabs > 0 && pt.vmm_pool.slab_bytes > 0 {
 		cap_bytes := u64(pt.vmm_pool.max_slabs) * pt.vmm_pool.slab_bytes
-		if cap_bytes > 0 && (total == 0 || cap_bytes < total) {
+		if total == 0 || cap_bytes < total {
 			total = cap_bytes
 		}
 	}
@@ -871,6 +871,59 @@ pub fn (pt &PageTable) layer_kv_budget(layer_idx int, seq_len int) int {
 	return base
 }
 
+// layer_kv_precision_for returns the active KV precision codec for layer_idx
+// from PageTable.mixed_prec_policy: anchor layers stay FP16/BF16 while interior
+// layers respect the active precision policy and step down to Mid-Q4 under high
+// VRAM pressure (>= metastability.max_resident_ratio).
+pub fn (pt &PageTable) layer_kv_precision_for(layer_idx int) KvCodec {
+	if ov := pt.mixed_prec_policy.layer_overrides[layer_idx] {
+		return ov
+	}
+	n_layers := if pt.mixed_prec_policy.num_layers > 0 {
+		pt.mixed_prec_policy.num_layers
+	} else if pt.vmm_num_kv_layers > 0 {
+		pt.vmm_num_kv_layers
+	} else {
+		1
+	}
+	high_pressure := pt.pages.len > 0
+		&& f32(pt.pages.len - pt.free_list.len) / f32(pt.pages.len) >= pt.metastability.max_resident_ratio
+	base := select_layerwise_kv_precision(layer_idx, n_layers, false, high_pressure)
+	if base == .fp16 {
+		return .fp16
+	}
+	if high_pressure {
+		return base
+	}
+	return pt.mixed_prec_policy.default_codec
+}
+
+// mixed_precision_page_bytes computes the physical byte size of one logical
+// PageTable page summed across all layers under layer_kv_precision_for.
+pub fn (pt &PageTable) mixed_precision_page_bytes() u64 {
+	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
+	layers := if pt.mixed_prec_policy.num_layers > 0 {
+		pt.mixed_prec_policy.num_layers
+	} else if pt.vmm_num_kv_layers > 0 {
+		pt.vmm_num_kv_layers
+	} else {
+		12
+	}
+	heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 4 }
+	dim := if pt.vmm_head_dim > 0 { pt.vmm_head_dim } else { 256 }
+	mut total_bpt := f64(0.0)
+	for l := 0; l < layers; l++ {
+		codec := pt.layer_kv_precision_for(l)
+		total_bpt += kv_codec_bytes_per_token(codec, 1, heads, dim)
+	}
+	per_page := math.ceil(total_bpt * f64(ps))
+	return if per_page > 0.0 && !math.is_nan(per_page) && !math.is_inf(per_page, 0) {
+		u64(per_page)
+	} else {
+		u64(0)
+	}
+}
+
 pub fn (pt &PageTable) aligned_evict_pages(raw_pages int) int {
 	return pt.asym_cache.align_evict_count(raw_pages)
 }
@@ -1069,7 +1122,9 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		u64(0)
 	}
 	for pt.max_ram_bytes > 0 && pt.ram_bytes_used > pending_bytes
-		&& pt.ram_bytes_used - pending_bytes > pt.max_ram_bytes && pt.ram_lru_len > 1 {
+		&& (pt.ram_bytes_used - pending_bytes > pt.max_ram_bytes
+			|| (pt.disk_tier != unsafe { nil } && pt.host_kv_pool.should_spill_to_disk(0)))
+		&& pt.ram_lru_len > 1 {
 		old_h := pt.ram_lru_pop_head()
 		if old_h == 0 {
 			break

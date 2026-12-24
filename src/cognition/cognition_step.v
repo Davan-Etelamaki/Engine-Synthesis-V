@@ -437,7 +437,8 @@ pub:
 
 // cognition_policy_guard evaluates fail-closed margin qualification, typed local PPR
 // budgets, GDN decay half-life audits, MoE router health & co-routing prefetch,
-// quantization fragility tripwires, and Cauchy-Schwarz top-K certificates.
+// quantization fragility tripwires, Cauchy-Schwarz top-K certificates, and
+// retrieval sketch / recall confidence / dual-channel RRF+MMR / guarded consensus.
 pub fn cognition_policy_guard(cfg CognitionPolicyGuardConfig) !CognitionPolicyGuardResult {
 	mut res := CognitionPolicyGuardResult{}
 
@@ -534,6 +535,9 @@ pub fn cognition_policy_guard(cfg CognitionPolicyGuardConfig) !CognitionPolicyGu
 	}
 
 	if cfg.retrieval_sketch_enabled {
+		if cfg.sketch_capacity < 0 {
+			return error('cognition_policy_guard sketch_capacity must be >= 0, got ${cfg.sketch_capacity}')
+		}
 		mut top_hitters := []HeavyHitterEntry{}
 		mut probe_cnt := u64(0)
 		mut probe_err := u64(0)

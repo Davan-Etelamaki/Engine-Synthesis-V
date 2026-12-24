@@ -63,7 +63,7 @@ fn build_agent_studio_state_json(s &ImageAgentSession) string {
 	for sn in s.client_snapshot_names {
 		snap_rows << jstr(sn)
 	}
-	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"snapshot_names":[${snap_rows.join(',')}],"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
+	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"stale_export":${s.stale_tracker.is_export_stale()},"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"snapshot_names":[${snap_rows.join(',')}],"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
 }
 
 fn is_sel_clear_op_sequence(ops []diffusion.ImageOpItem) bool {
@@ -165,6 +165,8 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 		s.mask_b64 = ''
 		s.selection_coverage = 0.0
 		s.canvas_epoch++
+	} else if action == 'open_export' {
+		s.stale_tracker.mark_exported(s.canvas_epoch)
 	} else if action == 'snapshot_save' && saved_snap_name.len > 0
 		&& saved_snap_name !in s.client_snapshot_names && s.client_snapshot_names.len < 32 {
 		s.client_snapshot_names << saved_snap_name

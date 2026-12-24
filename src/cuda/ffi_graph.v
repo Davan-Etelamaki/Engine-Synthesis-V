@@ -410,7 +410,7 @@ fn (mut r GraphBucketRunner) evict_shape_tier_if_full(key GraphBucketKey) {
 		}
 		mut ev := r.entries[oldest_k] or { break }
 		r.free_evicted_entry(mut ev)
-		r.entries[oldest_k] = ev
+		r.entries.delete(oldest_k)
 		r.tier_evictions++
 	}
 }
@@ -539,7 +539,7 @@ fn (mut r GraphBucketRunner) evict_lru_if_full(exclude_key string) {
 		}
 		mut ev := r.entries[oldest_k] or { break }
 		r.free_evicted_entry(mut ev)
-		r.entries[oldest_k] = ev
+		r.entries.delete(oldest_k)
 	}
 }
 
@@ -583,7 +583,7 @@ fn (mut r GraphBucketRunner) evict_lru_half(keep_key GraphBucketKey) int {
 		k := keys[i]
 		mut ev := r.entries[k] or { continue }
 		r.free_evicted_entry(mut ev)
-		r.entries[k] = ev
+		r.entries.delete(k)
 		evicted++
 	}
 	return evicted
@@ -655,17 +655,21 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 
 pub fn (mut r GraphBucketRunner) evict_other_graphs(keep_key GraphBucketKey) int {
 	keep := keep_key.str_key()
-	mut evicted := 0
-	for k, _ in r.entries {
+	mut to_evict := []string{}
+	for k, e in r.entries {
 		if k == keep {
 			continue
 		}
-		mut e := r.entries[k] or { continue }
 		if !e.captured && e.exec == unsafe { nil } && e.graph == unsafe { nil } {
 			continue
 		}
+		to_evict << k
+	}
+	mut evicted := 0
+	for k in to_evict {
+		mut e := r.entries[k] or { continue }
 		r.free_evicted_entry(mut e)
-		r.entries[k] = e
+		r.entries.delete(k)
 		evicted++
 	}
 	return evicted
@@ -835,6 +839,18 @@ pub fn (mut r GraphBucketRunner) launch_entry(mut entry GraphBucketEntry, key Gr
 
 pub fn (mut r GraphBucketRunner) invalidate_captured() {
 	r.sync_aux_and_dma_streams()
+	$if cuda ? {
+		mut needs_sync := false
+		for _, entry in r.entries {
+			if entry.exec != unsafe { nil } || entry.graph != unsafe { nil } {
+				needs_sync = true
+				break
+			}
+		}
+		if needs_sync {
+			log_cuda_rc('invalidate_captured device sync', C.cudaDeviceSynchronize())
+		}
+	}
 	for _, mut entry in r.entries {
 		$if cuda ? {
 			if entry.exec != unsafe { nil } {
@@ -856,6 +872,23 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 
 pub fn (mut r GraphBucketRunner) destroy() {
 	r.sync_aux_and_dma_streams()
+	$if cuda ? {
+		mut needs_sync := r.d_lane_slots != unsafe { nil }
+		if !needs_sync {
+			for _, entry in r.entries {
+				if entry.exec != unsafe { nil } || entry.graph != unsafe { nil }
+					|| entry.desc.d_cache_seqlens != unsafe { nil }
+					|| entry.desc.d_block_table != unsafe { nil }
+					|| entry.desc.d_row_ids != unsafe { nil } {
+					needs_sync = true
+					break
+				}
+			}
+		}
+		if needs_sync {
+			log_cuda_rc('destroy device sync', C.cudaDeviceSynchronize())
+		}
+	}
 	for _, mut entry in r.entries {
 		$if cuda ? {
 			if entry.exec != unsafe { nil } {

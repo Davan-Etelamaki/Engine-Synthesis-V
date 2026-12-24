@@ -685,7 +685,7 @@ pub fn required_scope_for_route(method string, raw_path string) ApiKeyScope {
 		'/v1/consensus/select', '/v1/audio/transcriptions', '/v1/audio/speech', '/v1/images/generations',
 		'/v1/images/edits', '/v1/image/preprocess', '/v1/image/postprocess', '/v1/image/loopback',
 		'/v1/image/prompt-assist', '/v1/image/tokenize', '/v1/image/ops', '/v1/image/agent/edit',
-		'/v1/image/agent/commit', '/doc/extract', '/sdapi/v1/txt2img',
+		'/v1/image/agent/commit', '/v1/image/agent/steer', '/doc/extract', '/sdapi/v1/txt2img',
 		'/sdapi/v1/img2img'] {
 		return .inference
 	}

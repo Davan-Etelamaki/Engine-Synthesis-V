@@ -266,12 +266,17 @@ pub fn open_q4bin_image(path string) !Q4BinManifest {
 	if ver != q4bin_version {
 		return error('unsupported q4bin version: ${ver}')
 	}
-	t_count := int(binary.little_endian_u32(raw[12..16]))
+	t_count_u32 := binary.little_endian_u32(raw[12..16])
 	data_start := binary.little_endian_u64(raw[16..24])
 	total_bytes := binary.little_endian_u64(raw[24..32])
-	if u64(raw.len) < total_bytes || data_start > total_bytes {
-		return error('truncated q4bin image: file=${raw.len}, header_total=${total_bytes}')
+	if u64(raw.len) < total_bytes || data_start < 64 || data_start > total_bytes {
+		return error('truncated q4bin image: file=${raw.len}, data_start=${data_start}, header_total=${total_bytes}')
 	}
+	max_entries := (data_start - 64) / 28
+	if u64(t_count_u32) > max_entries {
+		return error('invalid q4bin tensor count ${t_count_u32} exceeds directory capacity ${max_entries} (data_start=${data_start})')
+	}
+	t_count := int(t_count_u32)
 	fp_hex := raw[32..64].hex()
 
 	mut pos := 64
@@ -381,9 +386,28 @@ pub fn read_q4bin_tensor_o_direct(manifest Q4BinManifest, name string) ![]u8 {
 	defer {
 		C.close(fd)
 	}
-	nread := C.pread(fd, raw_buf, aligned_len, i64(e.data_offset))
-	if nread < i64(e.length) {
-		return error('short pread for ${name}: got ${nread} B, need ${e.length} B')
+	max_chunk := u64(0x7ffff000)
+	mut total_read := u64(0)
+	for total_read < e.length {
+		mut rem := aligned_len - total_read
+		if rem > max_chunk {
+			rem = max_chunk
+		}
+		dst := unsafe { voidptr(u64(raw_buf) + total_read) }
+		n := C.pread(fd, dst, rem, i64(e.data_offset + total_read))
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('pread failed for ${name} at offset ${e.data_offset + total_read}: errno=${C.errno}')
+		}
+		if n == 0 {
+			break
+		}
+		total_read += u64(n)
+	}
+	if total_read < e.length {
+		return error('short pread for ${name}: got ${total_read} B, need ${e.length} B')
 	}
 	mut out := []u8{len: int(e.length)}
 	unsafe {

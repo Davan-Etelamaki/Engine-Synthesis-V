@@ -240,7 +240,7 @@ void raw_f16_topk_hist_kernel(
     __syncthreads();
 
     if (sh_is_last) {
-        const uint32_t h0 = ws->hist[tid];
+        const uint32_t h0 = __ldcg(&ws->hist[tid]);
         ws->hist[tid] = 0u;
         sh_hist[tid] = h0;
         __syncthreads();
@@ -283,7 +283,9 @@ void raw_f16_topk_hist_kernel(
                 ws->topk_done = 0;
             }
         }
+        __threadfence();
     }
+    __syncthreads();
     es_internal::es_pdl_trigger();
 }
 
@@ -307,7 +309,7 @@ void raw_f16_topk_collect_sample_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     es_internal::es_pdl_wait();
-    const uint32_t cut_ord1 = ws->cut_ord1;
+    const uint32_t cut_ord1 = __ldcg(&ws->cut_ord1);
 
     auto emit_elem = [&](half hv, int32_t id) {
         const uint32_t ord1 = raw_half_to_ordered_u32(hv);

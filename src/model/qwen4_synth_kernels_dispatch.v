@@ -509,40 +509,628 @@ pub fn dispatch_synth_gemv_moe(args SynthGemvMoeDispatchArgs, stream cuda.Stream
 	return 0
 }
 
+struct SynthScratchBump {
+	base u64
+	cap  u64
+mut:
+	off u64
+}
+
+fn synth_align256(bytes u64) !u64 {
+	if bytes == 0 {
+		return error('synth scratch allocation size must be > 0')
+	}
+	aligned := (bytes + 255) & ~u64(255)
+	if aligned < bytes {
+		return error('synth scratch size overflow: ${bytes}')
+	}
+	return aligned
+}
+
+fn new_synth_scratch_bump(ptr voidptr, cap u64) !SynthScratchBump {
+	if ptr == unsafe { nil } || cap == 0 {
+		return error('synth scratch buffer is nil or zero-capacity')
+	}
+	return SynthScratchBump{
+		base: u64(ptr)
+		cap:  cap
+		off:  0
+	}
+}
+
+fn (mut b SynthScratchBump) alloc(bytes u64) !voidptr {
+	aligned := synth_align256(bytes)!
+	if b.off > b.cap || aligned > b.cap - b.off {
+		avail := if b.cap >= b.off { b.cap - b.off } else { u64(0) }
+		return error('synth scratch capacity exceeded: need=${aligned} avail=${avail} cap=${b.cap}')
+	}
+	ptr := unsafe { voidptr(b.base + b.off) }
+	b.off += aligned
+	return ptr
+}
+
+fn (b &SynthScratchBump) remaining() (voidptr, u64) {
+	if b.off >= b.cap {
+		return unsafe { nil }, 0
+	}
+	return unsafe { voidptr(b.base + b.off) }, b.cap - b.off
+}
+
+fn synth_cast_f16_to_f32_checked(src voidptr, dst &f32, elems int, stream cuda.Stream, label string) ! {
+	if src == unsafe { nil } || dst == unsafe { nil } || elems <= 0 {
+		return error('${label}: invalid f16->f32 cast args (elems=${elems})')
+	}
+	rc := cuda.cast_f16_to_f32(src, dst, i32(elems), stream)
+	if rc != 0 {
+		return error('${label}: cast_f16_to_f32 failed rc=${rc}')
+	}
+}
+
+fn synth_check_src_cap(elems int, elem_bytes u64, cap u64, label string) ! {
+	if elems <= 0 || elem_bytes == 0 {
+		return error('${label}: invalid source size (elems=${elems})')
+	}
+	need := u64(elems) * elem_bytes
+	if need > cap {
+		return error('${label}: source buffer capacity exceeded (need=${need} B > cap=${cap} B)')
+	}
+}
+
+fn synth_cast_f16_to_bf16_checked(src voidptr, dst voidptr, elems int, stream cuda.Stream, label string) ! {
+	if src == unsafe { nil } || dst == unsafe { nil } || elems <= 0 {
+		return error('${label}: invalid f16->bf16 cast args (elems=${elems})')
+	}
+	rc := cuda.vision_f16_to_bf16(dst, src, elems, stream)
+	if rc != 0 {
+		return error('${label}: vision_f16_to_bf16 failed rc=${rc}')
+	}
+}
+
 // synth_kernels_step_dispatch provides the live, runtime-gated dispatch hook
 // invoked from forward_step for synthesized KV, GDN/ops, and GEMV/MoE paths.
-pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_prefill bool, dry_run bool) {
+// Default production codecs (empty/'fp16'/'q8'/'nvfp4'/'aqua') exit on the
+// first branch with zero overhead. When an explicit synth codec is active on
+// live CUDA, FP16 activation buffers are converted into non-aliasing,
+// bounds-checked FP32/BF16 scratch sub-slices inside act.moe_scratch (and
+// shared_inter_buf/shared_out_buf when present), and errors fail closed.
+pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_prefill bool, dry_run bool) ! {
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	dims := m.model_dims()
-	kv_mode := if m.cfg.kv_codec == 'synth_prerope_compact' {
-		1
-	} else if m.cfg.kv_codec == 'synth_varbal_k4v2' && !is_prefill {
-		6
-	} else {
-		0
+	codec := m.cfg.kv_codec
+	if codec != 'varbal_k4v2' && codec != 'synth_varbal_k4v2' && codec != 'prerope_compact'
+		&& codec != 'synth_prerope_compact' && codec != 'trellis_kv' && codec != 'synth_trellis_kv'
+		&& codec != 'kv_page_integrity' && codec != 'synth_kv_integrity' && codec != 'gdn_wy'
+		&& codec != 'synth_gdn_wy' && codec != 'gdn_neumann' && codec != 'synth_gdn_neumann'
+		&& codec != 'subspace_steer' && codec != 'synth_subspace_steer' && codec != 'hist_topk'
+		&& codec != 'synth_hist_topk' && codec != 'synth_gemv_shortk' && codec != 'synth_moe_top8'
+		&& codec != 'synth_moe_bucket' {
+		return
 	}
-	_ = dispatch_synth_kv(SynthKvDispatchArgs{
-		mode:      kv_mode
-		num_heads: i32(dims.num_kv_heads)
-		seq_len:   i32(seq_len)
-		head_dim:  i32(dims.head_dim)
-	}, m.streams.compute)
-	gdn_mode := if m.cfg.kv_codec == 'synth_gdn_wy' && is_prefill { 1 } else { 0 }
-	_ = dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
-		mode:      gdn_mode
-		bsz:       i32(rows)
-		num_heads: i32(dims.num_q_heads)
-		seqlen:    i32(seq_len)
-		k_dim:     i32(dims.head_dim)
-		v_dim:     i32(dims.head_dim)
-	}, m.streams.compute)
-	gm_mode := if m.cfg.kv_codec == 'synth_gemv_shortk' && !is_prefill { 1 } else { 0 }
-	_ = dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
-		mode:  gm_mode
-		bsz:   i32(rows)
-		n_out: i32(dims.hidden_dim)
-		n_in:  i32(dims.hidden_dim)
-	}, m.streams.compute)
+	dims := m.model_dims()
+	stream := m.streams.compute
+	layout := act_arena_layout(m.act_region_size())
+	eff_seq := if seq_len > 0 { seq_len } else { rows }
+	kv_heads := if dims.num_kv_heads > 0 { dims.num_kv_heads } else { 1 }
+	q_heads := if dims.num_q_heads > 0 { dims.num_q_heads } else { 1 }
+	head_dim := if dims.head_dim > 0 { dims.head_dim } else { 64 }
+	hidden_dim := if dims.hidden_dim > 0 { dims.hidden_dim } else { head_dim }
+	k_buf_len := layout.v_buf_off - layout.k_buf_off
+	v_buf_len := layout.attn_out_off - layout.v_buf_off
+	q_buf_len := layout.q_buf_len
+	residual_len := layout.normed_off - layout.residual_off
+	normed_len := layout.q_buf_off - layout.normed_off
+	work_x_len := layout.work_x_len
+	gdn_a_len := layout.gdn_b_off - layout.gdn_a_off
+	gdn_b_len := layout.gdn_alog_off - layout.gdn_b_off
+
+	match codec {
+		'varbal_k4v2', 'synth_varbal_k4v2' {
+			if m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.v_nvfp4 == unsafe { nil }
+				|| m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required KV/arena device buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			pool_seq := if m.cfg.max_seq_len > 0 { m.cfg.max_seq_len } else { eff_seq }
+			if rows > pool_seq || eff_seq > pool_seq {
+				return error('synth_kernels_step_dispatch(${codec}): step rows=${rows}/eff_seq=${eff_seq} exceeds pool_seq=${pool_seq}')
+			}
+			meta_bytes := u64(kv_heads) * u64(pool_seq) * 4
+			col_bytes := u64(kv_heads) * u64(head_dim) * 4
+			k_scale_ptr := unsafe { &f32(moe_bump.alloc(meta_bytes)!) }
+			k_zp_ptr := unsafe { &f32(moe_bump.alloc(meta_bytes)!) }
+			v_scale_ptr := unsafe { &f32(moe_bump.alloc(meta_bytes)!) }
+			v_zp_ptr := unsafe { &f32(moe_bump.alloc(meta_bytes)!) }
+			col_sc_ptr := unsafe { &f32(moe_bump.alloc(col_bytes)!) }
+			if is_prefill {
+				if m.act.k_buf == unsafe { nil } || m.act.v_buf == unsafe { nil } {
+					return error('synth_kernels_step_dispatch(${codec}): required prefill KV buffers are nil')
+				}
+				kv_elems := kv_heads * rows * head_dim
+				synth_check_src_cap(kv_elems, 2, k_buf_len,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_check_src_cap(kv_elems, 2, v_buf_len,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				k_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				v_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, kv_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_cast_f16_to_f32_checked(m.act.v_buf, v_f32, kv_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				need_sc := cuda.kv_varbal_quant_scratch_bytes(i32(kv_heads), i32(rows),
+					i32(head_dim))
+				rem_ptr, rem_bytes := moe_bump.remaining()
+				if rem_ptr == unsafe { nil } || rem_bytes < need_sc {
+					return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for varbal quant (need=${need_sc} avail=${rem_bytes})')
+				}
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:          5
+					k_in:          k_f32
+					v_in:          v_f32
+					k4_buf:        unsafe { &u8(m.kv_bufs.k_nvfp4) }
+					k_scale:       k_scale_ptr
+					k_zp:          k_zp_ptr
+					v2_buf:        unsafe { &u8(m.kv_bufs.v_nvfp4) }
+					v_scale:       v_scale_ptr
+					v_zp:          v_zp_ptr
+					col_scale:     col_sc_ptr
+					scratch:       rem_ptr
+					scratch_bytes: rem_bytes
+					num_heads:     i32(kv_heads)
+					seq_len:       i32(rows)
+					head_dim:      i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_varbal_quant_k4v2 failed rc=${rc}')
+				}
+			} else {
+				if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil }
+					|| m.kv_bufs.d_seqlens == unsafe { nil } {
+					return error('synth_kernels_step_dispatch(${codec}): required decode device buffers are nil')
+				}
+				q_elems := rows * kv_heads * head_dim
+				synth_check_src_cap(q_elems, 2, q_buf_len,
+					'synth_kernels_step_dispatch(${codec}) q_buf')!
+				q_f32 := unsafe { &f32(moe_bump.alloc(u64(q_elems) * 4)!) }
+				out_f32 := unsafe { &f32(moe_bump.alloc(u64(q_elems) * 4)!) }
+				req_row_bytes := u64(rows) * 4
+				req_row_ptr := unsafe { &i32(moe_bump.alloc(req_row_bytes)!) }
+				synth_cast_f16_to_f32_checked(m.act.q_buf, q_f32, q_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) q_buf')!
+				rc_zero := cuda.memset_async(voidptr(req_row_ptr), 0, req_row_bytes, stream)
+				if rc_zero != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): memset_async(req_row_ptr) failed rc=${rc_zero}')
+				}
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:        6
+					q_in:        q_f32
+					k4_buf:      unsafe { &u8(m.kv_bufs.k_nvfp4) }
+					k_scale:     k_scale_ptr
+					k_zp:        k_zp_ptr
+					v2_buf:      unsafe { &u8(m.kv_bufs.v_nvfp4) }
+					v_scale:     v_scale_ptr
+					v_zp:        v_zp_ptr
+					col_scale:   col_sc_ptr
+					req_row_ptr: req_row_ptr
+					seq_len_ptr: m.kv_bufs.d_seqlens
+					out_f32:     out_f32
+					num_queries: i32(rows)
+					num_reqs:    i32(1)
+					num_heads:   i32(kv_heads)
+					max_seq_len: i32(pool_seq)
+					head_dim:    i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_varbal_decode_indirect_f32 failed rc=${rc}')
+				}
+			}
+		}
+		'prerope_compact', 'synth_prerope_compact' {
+			if m.act.k_buf == unsafe { nil } || m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): act.k_buf or act.moe_scratch is nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			kv_elems := kv_heads * rows * head_dim
+			synth_check_src_cap(kv_elems, 2, k_buf_len,
+				'synth_kernels_step_dispatch(${codec}) k_buf')!
+			k_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+			synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, kv_elems, stream,
+				'synth_kernels_step_dispatch(${codec}) k_buf')!
+			if is_prefill {
+				if m.act.v_buf == unsafe { nil } || m.kv_bufs.d_positions == unsafe { nil } {
+					return error('synth_kernels_step_dispatch(${codec}): required prerope compact buffers are nil')
+				}
+				synth_check_src_cap(kv_elems, 2, v_buf_len,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				target_len := if rows > 1 { rows / 2 } else { 1 }
+				out_elems := kv_heads * target_len * head_dim
+				v_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				k_out_f32 := unsafe { &f32(moe_bump.alloc(u64(out_elems) * 4)!) }
+				v_out_f32 := unsafe { &f32(moe_bump.alloc(u64(out_elems) * 4)!) }
+				synth_cast_f16_to_f32_checked(m.act.v_buf, v_f32, kv_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				bias_bytes := u64(kv_heads) * u64(target_len) * 4
+				attn_bias_ptr := unsafe { &f32(moe_bump.alloc(bias_bytes)!) }
+				out_pos_ptr := unsafe { &i32(moe_bump.alloc(bias_bytes)!) }
+				need_sc := cuda.kv_compact_prerope_scratch_bytes(i32(kv_heads), i32(rows),
+					i32(head_dim))
+				rem_ptr, rem_bytes := moe_bump.remaining()
+				if rem_ptr == unsafe { nil } || rem_bytes < need_sc {
+					return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for prerope compact (need=${need_sc} avail=${rem_bytes})')
+				}
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:          1
+					k_in:          k_f32
+					v_in:          v_f32
+					pos_in:        m.kv_bufs.d_positions
+					k_out:         k_out_f32
+					v_out:         v_out_f32
+					attn_bias_out: attn_bias_ptr
+					out_pos:       out_pos_ptr
+					scratch:       rem_ptr
+					scratch_bytes: rem_bytes
+					num_heads:     i32(kv_heads)
+					seq_len:       i32(rows)
+					target_len:    i32(target_len)
+					head_dim:      i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_compact_prerope_f32 failed rc=${rc}')
+				}
+			} else {
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:      2
+					k_inout:   k_f32
+					num_heads: i32(kv_heads)
+					seq_len:   i32(rows)
+					head_dim:  i32(head_dim)
+					delta_pos: i32(1)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_shift_rope_f32 failed rc=${rc}')
+				}
+			}
+		}
+		'trellis_kv', 'synth_trellis_kv' {
+			if m.act.k_buf == unsafe { nil } || m.kv_bufs.k_nvfp4 == unsafe { nil }
+				|| m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required trellis KV buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			t_rows := rows * kv_heads
+			t_elems := t_rows * head_dim
+			scale_bytes := u64(t_rows) * 4
+			scales_f32 := unsafe { &f32(moe_bump.alloc(scale_bytes)!) }
+			k_f32 := unsafe { &f32(moe_bump.alloc(u64(t_elems) * 4)!) }
+			if is_prefill {
+				synth_check_src_cap(t_elems, 2, k_buf_len,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, t_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:       3
+					k_in:       k_f32
+					codes_i8:   unsafe { &i8(m.kv_bufs.k_nvfp4) }
+					scales_f32: scales_f32
+					num_rows:   i32(t_rows)
+					dim:        i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_trellis_encode_i8 failed rc=${rc}')
+				}
+			} else {
+				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+					mode:       4
+					codes_i8:   unsafe { &i8(m.kv_bufs.k_nvfp4) }
+					scales_f32: scales_f32
+					out_f32:    k_f32
+					num_rows:   i32(t_rows)
+					dim:        i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): kv_trellis_decode_f32 failed rc=${rc}')
+				}
+			}
+		}
+		'kv_page_integrity', 'synth_kv_integrity' {
+			if m.kv_bufs.k_nvfp4 == unsafe { nil } || m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required KV page integrity buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			pg_bytes := u64(if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }) * u64(head_dim)
+			num_pgs := i32(if rows > 0 { rows } else { 1 })
+			hash_bytes := u64(num_pgs) * 8
+			out_hashes := unsafe { &u64(moe_bump.alloc(hash_bytes)!) }
+			scratch_u64 := unsafe { &u64(moe_bump.alloc(hash_bytes)!) }
+			rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				mode:          8
+				page_data:     unsafe { &u8(m.kv_bufs.k_nvfp4) }
+				out_hashes:    out_hashes
+				scratch_u64:   scratch_u64
+				num_pages:     num_pgs
+				page_bytes:    pg_bytes
+				blocks_per_pg: i32(1)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): kv_page_xor_xxhash64 failed rc=${rc}')
+			}
+		}
+		'gdn_wy', 'synth_gdn_wy' {
+			if m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): act.moe_scratch is nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			if is_prefill {
+				if m.act.k_buf == unsafe { nil } || m.act.v_buf == unsafe { nil }
+					|| m.act.gdn_b_buf == unsafe { nil } || m.act.gdn_a_buf == unsafe { nil } {
+					return error('synth_kernels_step_dispatch(${codec}): required GDN WY/WU prefill buffers are nil')
+				}
+				kv_elems := q_heads * rows * head_dim
+				gate_elems := q_heads * rows
+				synth_check_src_cap(kv_elems, 2, k_buf_len,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_check_src_cap(kv_elems, 2, v_buf_len,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				synth_check_src_cap(gate_elems, 2, gdn_b_len,
+					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
+				synth_check_src_cap(gate_elems, 2, gdn_a_len,
+					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
+				k_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				v_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				beta_f32 := unsafe { &f32(moe_bump.alloc(u64(gate_elems) * 4)!) }
+				g_f32 := unsafe { &f32(moe_bump.alloc(u64(gate_elems) * 4)!) }
+				w_out_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				u_out_f32 := unsafe { &f32(moe_bump.alloc(u64(kv_elems) * 4)!) }
+				synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, kv_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_cast_f16_to_f32_checked(m.act.v_buf, v_f32, kv_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				synth_cast_f16_to_f32_checked(m.act.gdn_b_buf, beta_f32, gate_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
+				synth_cast_f16_to_f32_checked(m.act.gdn_a_buf, g_f32, gate_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
+				rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+					mode:       1
+					k:          k_f32
+					v:          v_f32
+					beta:       beta_f32
+					g:          g_f32
+					w_out:      w_out_f32
+					u_out:      u_out_f32
+					bsz:        i32(1)
+					num_heads:  i32(q_heads)
+					seqlen:     i32(rows)
+					k_dim:      i32(head_dim)
+					v_dim:      i32(head_dim)
+					chunk_size: i32(64)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): gdn_prepare_wy_wu_smem_f32 failed rc=${rc}')
+				}
+			} else {
+				if m.act.q_buf == unsafe { nil } || m.act.k_buf == unsafe { nil }
+					|| m.act.v_buf == unsafe { nil } || m.act.gdn_a_buf == unsafe { nil }
+					|| m.act.gdn_b_buf == unsafe { nil }
+					|| m.gdn_bufs.base_ssm_state == unsafe { nil } {
+					return error('synth_kernels_step_dispatch(${codec}): required GDN transposed decode buffers are nil')
+				}
+				qk_elems := rows * kv_heads * head_dim
+				v_elems := rows * q_heads * head_dim
+				gate_elems := rows * q_heads
+				synth_check_src_cap(qk_elems, 2, q_buf_len,
+					'synth_kernels_step_dispatch(${codec}) q_buf')!
+				synth_check_src_cap(qk_elems, 2, k_buf_len,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_check_src_cap(v_elems, 2, v_buf_len,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				synth_check_src_cap(gate_elems, 2, gdn_a_len,
+					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
+				synth_check_src_cap(gate_elems, 2, gdn_b_len,
+					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
+				q_f32 := unsafe { &f32(moe_bump.alloc(u64(qk_elems) * 4)!) }
+				k_f32 := unsafe { &f32(moe_bump.alloc(u64(qk_elems) * 4)!) }
+				v_f32 := unsafe { &f32(moe_bump.alloc(u64(v_elems) * 4)!) }
+				g_f32 := unsafe { &f32(moe_bump.alloc(u64(gate_elems) * 4)!) }
+				beta_f32 := unsafe { &f32(moe_bump.alloc(u64(gate_elems) * 4)!) }
+				out_f32 := unsafe { &f32(moe_bump.alloc(u64(v_elems) * 4)!) }
+				synth_cast_f16_to_f32_checked(m.act.q_buf, q_f32, qk_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) q_buf')!
+				synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, qk_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) k_buf')!
+				synth_cast_f16_to_f32_checked(m.act.v_buf, v_f32, v_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) v_buf')!
+				synth_cast_f16_to_f32_checked(m.act.gdn_a_buf, g_f32, gate_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
+				synth_cast_f16_to_f32_checked(m.act.gdn_b_buf, beta_f32, gate_elems, stream,
+					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
+				rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+					mode:        2
+					q:           q_f32
+					k:           k_f32
+					v:           v_f32
+					g:           g_f32
+					beta:        beta_f32
+					state:       unsafe { &f32(m.gdn_bufs.base_ssm_state) }
+					out_f32:     out_f32
+					bsz:         i32(rows)
+					num_k_heads: i32(kv_heads)
+					num_v_heads: i32(q_heads)
+					k_dim:       i32(head_dim)
+					v_dim:       i32(head_dim)
+				}, stream)
+				if rc != 0 {
+					return error('synth_kernels_step_dispatch(${codec}): gdn_decode_transposed_f32 failed rc=${rc}')
+				}
+			}
+		}
+		'gdn_neumann', 'synth_gdn_neumann' {
+			if m.act.work_x == unsafe { nil } || m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required GDN Neumann buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			valid_len := if eff_seq > 64 { i32(64) } else { i32(eff_seq) }
+			mat_elems := rows * 64 * 64
+			synth_check_src_cap(mat_elems, 2, work_x_len,
+				'synth_kernels_step_dispatch(${codec}) work_x')!
+			x_f32 := unsafe { &f32(moe_bump.alloc(u64(mat_elems) * 4)!) }
+			out_f32 := unsafe { &f32(moe_bump.alloc(u64(mat_elems) * 4)!) }
+			synth_cast_f16_to_f32_checked(m.act.work_x, x_f32, mat_elems, stream,
+				'synth_kernels_step_dispatch(${codec}) work_x')!
+			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+				mode:      8
+				x:         x_f32
+				out_f32:   out_f32
+				num_mats:  i32(rows)
+				valid_len: valid_len
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): gdn_neumann_inv64_f32 failed rc=${rc}')
+			}
+		}
+		'subspace_steer', 'synth_subspace_steer' {
+			if m.act.residual == unsafe { nil } || m.act.normed == unsafe { nil }
+				|| m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required residual steering buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			res_elems := rows * hidden_dim
+			synth_check_src_cap(res_elems, 2, residual_len,
+				'synth_kernels_step_dispatch(${codec}) residual')!
+			synth_check_src_cap(hidden_dim, 2, normed_len,
+				'synth_kernels_step_dispatch(${codec}) normed')!
+			res_f32 := unsafe { &f32(moe_bump.alloc(u64(res_elems) * 4)!) }
+			steer_f32 := unsafe { &f32(moe_bump.alloc(u64(hidden_dim) * 4)!) }
+			out_f32 := unsafe { &f32(moe_bump.alloc(u64(res_elems) * 4)!) }
+			synth_cast_f16_to_f32_checked(m.act.residual, res_f32, res_elems, stream,
+				'synth_kernels_step_dispatch(${codec}) residual')!
+			synth_cast_f16_to_f32_checked(m.act.normed, steer_f32, hidden_dim, stream,
+				'synth_kernels_step_dispatch(${codec}) normed')!
+			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+				mode:       6
+				residual:   res_f32
+				steer_vec:  steer_f32
+				out_f32:    out_f32
+				rows:       i32(rows)
+				dim:        i32(hidden_dim)
+				layer_idx:  i32(0)
+				band_start: i32(0)
+				band_end:   i32(1)
+				alpha:      f32(1.0)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): residual_steer_add_f32 failed rc=${rc}')
+			}
+		}
+		'hist_topk', 'synth_hist_topk' {
+			if m.act.router_logits == unsafe { nil } || m.act.d_expert_weights == unsafe { nil }
+				|| m.act.d_expert_ids == unsafe { nil } || m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required hist_topk buffers are nil')
+			}
+			n_exp := if dims.num_experts > 0 { dims.num_experts } else { 8 }
+			k_sel := if dims.top_k > 0 && dims.top_k <= n_exp { dims.top_k } else { 1 }
+			need_sc := cuda.hist_topk_scratch_bytes(i32(rows), i32(n_exp), i32(k_sel))
+			if layout.moe_scratch_len < need_sc {
+				return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for hist_topk (need=${need_sc} cap=${layout.moe_scratch_len})')
+			}
+			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+				mode:          7
+				scores:        unsafe { &f32(m.act.router_logits) }
+				out_f32:       m.act.d_expert_weights
+				out_idx:       m.act.d_expert_ids
+				scratch:       m.act.moe_scratch
+				scratch_bytes: layout.moe_scratch_len
+				rows:          i32(rows)
+				n_elems:       i32(n_exp)
+				top_k:         i32(k_sel)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): hist_topk_f32 failed rc=${rc}')
+			}
+		}
+		'synth_gemv_shortk' {
+			if m.act.lm_head_exl3 {
+				return error('synth_kernels_step_dispatch(${codec}): lm_head_w is EXL3-quantized, not dense FP16/BF16')
+			}
+			if m.act.lm_head_w == unsafe { nil } || m.act.normed == unsafe { nil }
+				|| m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required GEMV shortk buffers are nil')
+			}
+			if dims.vocab_size > 0 && dims.vocab_size < hidden_dim {
+				return error('synth_kernels_step_dispatch(${codec}): vocab_size=${dims.vocab_size} < hidden_dim=${hidden_dim}')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			w_elems := hidden_dim * hidden_dim
+			x_elems := rows * hidden_dim
+			synth_check_src_cap(x_elems, 2, normed_len,
+				'synth_kernels_step_dispatch(${codec}) normed')!
+			w_bf16 := moe_bump.alloc(u64(w_elems) * 2)!
+			x_bf16 := moe_bump.alloc(u64(x_elems) * 2)!
+			out_f32 := unsafe { &f32(moe_bump.alloc(u64(x_elems) * 4)!) }
+			synth_cast_f16_to_bf16_checked(m.act.lm_head_w, w_bf16, w_elems, stream,
+				'synth_kernels_step_dispatch(${codec}) lm_head_w')!
+			synth_cast_f16_to_bf16_checked(m.act.normed, x_bf16, x_elems, stream,
+				'synth_kernels_step_dispatch(${codec}) normed')!
+			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+				mode:    1
+				w_bf16:  w_bf16
+				x_bf16:  x_bf16
+				out_f32: out_f32
+				bsz:     i32(rows)
+				n_out:   i32(hidden_dim)
+				n_in:    i32(hidden_dim)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): gemv_shortk_subwarp_f32 failed rc=${rc}')
+			}
+		}
+		'synth_moe_top8' {
+			if m.act.router_logits == unsafe { nil } || m.act.d_expert_ids == unsafe { nil }
+				|| m.act.d_expert_weights == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required MoE top8 buffers are nil')
+			}
+			n_exp := if dims.num_experts >= 8 { dims.num_experts } else { 8 }
+			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+				mode:            14
+				logits_f32:      unsafe { &f32(m.act.router_logits) }
+				out_ids_i32:     m.act.d_expert_ids
+				out_weights_f32: m.act.d_expert_weights
+				num_tokens:      i32(rows)
+				num_experts:     i32(n_exp)
+				renorm:          i32(1)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): moe_warp_top8_f32 failed rc=${rc}')
+			}
+		}
+		'synth_moe_bucket' {
+			if m.act.d_expert_ids == unsafe { nil } || m.act.moe_scratch == unsafe { nil } {
+				return error('synth_kernels_step_dispatch(${codec}): required MoE bucket sort buffers are nil')
+			}
+			mut moe_bump := new_synth_scratch_bump(m.act.moe_scratch, layout.moe_scratch_len)!
+			n_exp := if dims.num_experts > 0 { dims.num_experts } else { 8 }
+			k_sel := if dims.top_k > 0 { dims.top_k } else { 2 }
+			slot_bytes := u64(n_exp + 1) * 4
+			sorted_experts := unsafe { &i32(moe_bump.alloc(slot_bytes)!) }
+			sorted_counts := unsafe { &i32(moe_bump.alloc(slot_bytes)!) }
+			expert_offsets := unsafe { &i32(moe_bump.alloc(slot_bytes)!) }
+			bucket_max := unsafe { &i32(moe_bump.alloc(4)!) }
+			num_active := unsafe { &i32(moe_bump.alloc(4)!) }
+			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+				mode:           5
+				expert_ids:     m.act.d_expert_ids
+				sorted_experts: sorted_experts
+				sorted_counts:  sorted_counts
+				expert_offsets: expert_offsets
+				bucket_max:     bucket_max
+				num_active:     num_active
+				num_tokens:     i32(rows)
+				top_k:          i32(k_sel)
+				num_experts:    i32(n_exp)
+			}, stream)
+			if rc != 0 {
+				return error('synth_kernels_step_dispatch(${codec}): moe_bucket_sort_experts failed rc=${rc}')
+			}
+		}
+		else {}
+	}
 }

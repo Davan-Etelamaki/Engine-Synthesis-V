@@ -354,8 +354,8 @@ pub fn (g &CommitLimitGuard) check(commit_charge_bytes u64, commit_limit_bytes u
 			reason:        'unlimited'
 		}
 	}
-	projected := commit_charge_bytes + requested_bytes
-	if projected >= commit_limit_bytes {
+	if requested_bytes >= commit_limit_bytes
+		|| commit_charge_bytes >= commit_limit_bytes - requested_bytes {
 		return CommitLimitVerdict{
 			allow_alloc:   false
 			chunk_scale:   0.25
@@ -363,6 +363,7 @@ pub fn (g &CommitLimitGuard) check(commit_charge_bytes u64, commit_limit_bytes u
 			reason:        'commit_limit_exceeded'
 		}
 	}
+	projected := commit_charge_bytes + requested_bytes
 	rem := commit_limit_bytes - projected
 	ratio := f32(f64(projected) / f64(commit_limit_bytes))
 	if rem < g.min_headroom_bytes || ratio > g.max_commit_ratio {

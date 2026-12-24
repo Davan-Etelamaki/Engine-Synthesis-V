@@ -17,6 +17,7 @@ mut:
 	content       string
 	tool_calls    []ImageAgentToolCall
 	finish_reason string
+	prompt_tokens int
 }
 
 struct AgentToolCallBuilder {
@@ -26,99 +27,7 @@ mut:
 	args string
 }
 
-fn next_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder) int {
-	mut next_idx := 0
-	for k, _ in tc_builders {
-		if k >= next_idx {
-			next_idx = k + 1
-		}
-	}
-	return next_idx
-}
-
-fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, has_index bool, raw_idx int, id_str string, fn_name string) int {
-	if has_index && raw_idx >= 0 {
-		if redirected := slot_redirects[raw_idx] {
-			if rb := tc_builders[redirected] {
-				if id_str.len == 0 && fn_name.len == 0 {
-					return redirected
-				}
-				if id_str.len > 0 && rb.id == id_str {
-					return redirected
-				}
-				if id_str.len == 0 && fn_name.len > 0
-					&& (rb.name.len == 0 || rb.name == fn_name || !is_known_agent_tool_name(rb.name)) {
-					return redirected
-				}
-			}
-		}
-		if b := tc_builders[raw_idx] {
-			if id_str.len > 0 && b.id.len > 0 && id_str != b.id {
-				for k, eb in tc_builders {
-					if eb.id == id_str {
-						slot_redirects[raw_idx] = k
-						return k
-					}
-				}
-				new_slot := next_agent_tool_call_slot(tc_builders)
-				slot_redirects[raw_idx] = new_slot
-				return new_slot
-			}
-			if fn_name.len > 0 && b.name.len > 0 && is_known_agent_tool_name(b.name)
-				&& is_known_agent_tool_name(fn_name) && fn_name != b.name {
-				new_slot := next_agent_tool_call_slot(tc_builders)
-				slot_redirects[raw_idx] = new_slot
-				return new_slot
-			}
-		}
-		if redirected := slot_redirects[raw_idx] {
-			if rb := tc_builders[redirected] {
-				if id_str.len > 0 && rb.id.len > 0 && id_str != rb.id {
-					for k, eb in tc_builders {
-						if eb.id == id_str {
-							slot_redirects[raw_idx] = k
-							return k
-						}
-					}
-					new_slot := next_agent_tool_call_slot(tc_builders)
-					slot_redirects[raw_idx] = new_slot
-					return new_slot
-				}
-			}
-		}
-		return raw_idx
-	}
-	if id_str.len > 0 {
-		for k, eb in tc_builders {
-			if eb.id == id_str {
-				return k
-			}
-		}
-		if tc_builders.len > 0 {
-			return next_agent_tool_call_slot(tc_builders)
-		}
-		return 0
-	}
-	if tc_builders.len == 0 {
-		return 0
-	}
-	mut max_idx := -1
-	for k, _ in tc_builders {
-		if k > max_idx {
-			max_idx = k
-		}
-	}
-	if max_idx >= 0 {
-		if b := tc_builders[max_idx] {
-			if fn_name.len > 0 && b.name.len > 0 && is_known_agent_tool_name(b.name)
-				&& is_known_agent_tool_name(fn_name) && fn_name != b.name {
-				return max_idx + 1
-			}
-		}
-		return max_idx
-	}
-	return 0
-}
+// Tool-call slot resolution helpers live in image_agent_op_cache.v.
 
 fn normalize_agent_tool_call_name(raw string) string {
 	name := raw.trim_space()
@@ -203,194 +112,17 @@ fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json s
 }
 
 fn emit_agent_sse_checked(mut conn net.TcpConn, event_name string, payload_json string) {
+	ring := get_conn_sse_ring(conn.handle)
+	if voidptr(ring) != unsafe { nil } {
+		emit_agent_sse_with_ring(mut conn, ring, event_name, payload_json)
+		return
+	}
 	if !write_agent_sse_event(mut conn, event_name, payload_json) {
 		eprintln('[image-agent] warn=sse_write_failed event=${event_name}')
 	}
 }
 
-fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, images []ImageAgentAttachment) {
-	mut merged_content := content.trim_space()
-	mut popped_imgs := [][]ImageAgentAttachment{}
-	for msgs.len > 0 && msgs[msgs.len - 1].role == 'user' {
-		prev := msgs.pop()
-		if prev.images.len > 0 {
-			popped_imgs << prev.images
-		}
-		prev_txt := prev.content.trim_space()
-		if prev_txt.len > 0 {
-			merged_content = if merged_content.len > 0 {
-				'${prev_txt}\n\n${merged_content}'
-			} else {
-				prev_txt
-			}
-		}
-	}
-	mut merged_imgs := []ImageAgentAttachment{}
-	for i := popped_imgs.len - 1; i >= 0; i-- {
-		for img in popped_imgs[i] {
-			merged_imgs << img
-		}
-	}
-	for img in images {
-		merged_imgs << img
-	}
-	msgs << ImageAgentMessage{
-		role:    'user'
-		content: merged_content
-		images:  merged_imgs
-	}
-}
-
-fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
-	active_arch := lookup_image_model_arch(s.active_model)
-	arch_guidance := prompt_assist_arch_guidance(active_arch)
-	mut model_defaults_note := ''
-	if s.active_model.trim_space().len > 0 {
-		defs := recommended_image_defaults(s.active_model, active_arch)
-		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, native_base_px=${defs.native_base_px}, max_recommended_px=${defs.max_recommended_px}. ' +
-			'run_diffusion_edit defaults to current canvas dimensions unless width/height are passed (snapped to model stride and capped at max_recommended_px). ' +
-			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
-	}
-	mut orig_goal_note := ''
-	orig_goal_clean := sanitize_agent_history_text(s.original_goal, 600)
-	latest_msg_goal := latest_agent_user_message_text_locked(s)
-	if orig_goal_clean.len > 0 && orig_goal_clean != latest_msg_goal {
-		orig_goal_note = ' Earlier goal context (prioritize the latest user message if it changes direction): ${orig_goal_clean}.'
-	}
-	mut layers_note := ''
-	if s.client_layers_sum.len > 0 {
-		compact := compact_client_layers_summary(s.client_layers_json)
-		layers_note = if compact.len > 0 {
-			' Live client layers (${s.client_layers_sum}): [${compact}].'
-		} else {
-			' Live client layers: ${s.client_layers_sum}.'
-		}
-	}
-	mut avail_tools := 'list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill'
-	if enable_web_search {
-		avail_tools += ', web_search'
-	}
-	if enable_web_fetch {
-		avail_tools += ', web_fetch'
-	}
-	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
-		'Available tools: ${avail_tools}. ' +
-		'${agent_skills_prompt_summary(s.client_skills_json)} ' +
-		'Layer & state workflow: distinguish server pixel checkpoints (S1..Sn, sequential server-side pixel snapshots that server edits chain off) from client composite layers (L0..Ln, interactive UI layers edited via run_layer_ops). inspect_layer_stack returns both client_layers (L0..Ln) and staged server checkpoints (S1..Sn); inspect studio_state returned on every mutating tool call to verify active checkpoint, selection, and mask state. Use run_layer_ops for client-side layer stack CRUD (L0..Ln) and control_studio(action="flatten") to merge client layers. ' +
-		'Rollback, retry & mask clearing: undo/redo is client-side via control_studio(action="undo"|"redo"). NEVER stack another run_diffusion_edit on top of a broken or drifted diffusion checkpoint — use run_diffusion_edit(source_layer_id="base") for a clean retry from the base image without stacking artifacts, or control_studio(action="undo") for client-side rollback. Clear stale masks/selections before global passes using control_studio(action="clear_mask") and sel.modify(mode="clear"). ' +
-		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets listed as compatible with active_arch (including universal ControlNets marked compatible for active_arch). ' +
-		'Run deterministic cleanup, tone, geometry, and alignment ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) before diffusion; save run_upscale_detail for the final pass. ' +
-		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale masks/selections via control_studio(action="clear_mask") / sel.modify(mode="clear") before global passes. ' +
-		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
-		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
-		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
-		'Tool visual previews arrive at adaptive resolution (<=${image_agent_max_preview_dim}px / <=1.3MP for active images, <=${image_agent_max_thumb_dim}px for masks/previews) in the follow-up message after tool execution. ' +
-		'Visual verification & grounding: actively verify edits using inspect_result — use region=[x0,y0,x1,y1] for native-res zoom on seams, faces, hands, text, or fine details; diff_overlay=true to visualize exact changed pixels and mask leakage; and layer_ids=["base","S1",...] for a rapid multi-layer sweep. ' +
-		'Check the returned pixel-diff metrics (is_noop, changed_pct, changed_bbox, changed_outside_mask_pct): if is_noop is true or changed_outside_mask_pct shows unwanted mask leakage, fix it before finishing. ' +
-		'NEVER claim an edit succeeded without verifying the visual output against the original reference (silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and zero unrequested drift). ' +
-		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${layers_note}${model_defaults_note}${orig_goal_note} ' +
-		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
-		'If the instruction is ambiguous, call ask_user with concise options.'
-}
-
-const image_agent_max_kept_vision_frames = 6
-const image_agent_grounding_every_edits = 3
-const image_agent_grounding_every_turns = 8
-
-fn resolve_agent_grounding_thresholds(s &ImageAgentSession) (int, int) {
-	edits_thr := if s.grounding_every_edits > 0 {
-		s.grounding_every_edits
-	} else {
-		image_agent_grounding_every_edits
-	}
-	turns_thr := if s.grounding_every_turns > 0 {
-		s.grounding_every_turns
-	} else {
-		image_agent_grounding_every_turns
-	}
-	return edits_thr, turns_thr
-}
-
-fn agent_grounding_required(s &ImageAgentSession) bool {
-	if s.edits_since_inspect <= 0 {
-		return false
-	}
-	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
-	return s.edits_since_inspect >= edits_thr || s.turns_since_inspect >= turns_thr
-}
-
-fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
-	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
-	msg := 'Grounding checkpoint: call inspect_result (omit layer_id or pass "base") to compare the current output against the original reference and user goal, then continue working toward the original goal (do not stop or treat this as a fatal error).'
-	return ImageAgentToolOutcome{
-		ok:          false
-		error_code:  'grounding_required'
-		result_json: '{"ok":false,"error_code":"grounding_required","edits_since_inspect":${s.edits_since_inspect},"turns_since_inspect":${s.turns_since_inspect},"grounding_every_edits":${edits_thr},"grounding_every_turns":${turns_thr},"next_action":"inspect_result","message":${jstr(msg)}}'
-		summary:     msg
-	}
-}
-
-fn latest_agent_user_message_text_locked(s &ImageAgentSession) string {
-	for i := s.messages.len - 1; i >= 0; i-- {
-		m := s.messages[i]
-		if m.role == 'user' && m.images.len == 0 {
-			txt := m.content.trim_space()
-			if txt.len > 0 && !is_synthetic_vision_message(txt) {
-				return txt
-			}
-		} else if m.role == 'user' && m.images.len > 0 {
-			txt := strip_synthetic_vision_paragraphs(m.content)
-			if txt.len > 0 {
-				return txt
-			}
-		}
-	}
-	return ''
-}
-
-fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
-	latest := latest_agent_user_message_text_locked(s)
-	if latest.len > 0 {
-		return sanitize_agent_history_text(latest, 200)
-	}
-	return sanitize_agent_history_text(s.original_goal, 200)
-}
-
-fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
-	goal := latest_agent_user_goal_locked(s)
-	if outcome.preview_layer_id == 'sweep' && outcome.extra_visuals.len > 0 {
-		lead := if goal.len > 0 {
-			'Grounding check — multi-layer sweep compared against the user goal: ${goal}'
-		} else {
-			'Grounding check — multi-layer visual sweep:'
-		}
-		return outcome.extra_visuals.clone(), lead
-	}
-	mut out := []ImageAgentAttachment{}
-	if outcome.preview_ref_thumb_b64.len > 0 {
-		out << ImageAgentAttachment{
-			b64:   outcome.preview_ref_thumb_b64
-			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of original reference (${s.base_width}x${s.base_height}):'
-		}
-	}
-	if outcome.preview_thumb_b64.len > 0 {
-		out << ImageAgentAttachment{
-			b64:   outcome.preview_thumb_b64
-			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of current output (${outcome.preview_layer_id}, full ${outcome.preview_dims}):'
-		}
-	}
-	for ev in outcome.extra_visuals {
-		if ev.b64.len > 0 {
-			out << ev
-		}
-	}
-	lead := if goal.len > 0 {
-		'Grounding check — compare the original reference and current output against the user goal: ${goal}'
-	} else {
-		'Grounding check — compare the original reference and current output:'
-	}
-	return out, lead
-}
+// build_agent_system_prompt_ex and grounding/attachment helpers live in image_agent_context_compact.v.
 
 fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
 	// Always pin BOTH the original anchor image (first occurrence) AND the latest working image
@@ -401,13 +133,18 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 	mut seen_pinned := 0
 	mut msgs := []string{cap: s.messages.len + 1}
 	mut upstream_id_map := map[string]string{}
-	mut sys_prompt := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
-	latest_user_msg := latest_agent_user_message_text_locked(s)
-	if latest_user_msg.len > 0 {
-		skills_hint := suggest_agent_skills_hint(latest_user_msg, merge_agent_skills(parse_client_skills_json(s.client_skills_json)))
-		if skills_hint.len > 0 {
-			sys_prompt = '${sys_prompt} ${skills_hint}'
+	mut sys_prompt := if s.frozen_system_prompt.len > 0 {
+		s.frozen_system_prompt
+	} else {
+		mut sp := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
+		latest_user_msg := latest_agent_user_message_text_locked(s)
+		if latest_user_msg.len > 0 {
+			skills_hint := suggest_agent_skills_hint(latest_user_msg, merge_agent_skills(parse_client_skills_json(s.client_skills_json)))
+			if skills_hint.len > 0 {
+				sp = '${sp} ${skills_hint}'
+			}
 		}
+		sp
 	}
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
 	for mi, m in s.messages {
@@ -564,6 +301,26 @@ fn process_upstream_sse_event_data(data string, turn int, mut reasoning_sb strin
 				}
 			}
 			return error(err_msg)
+		}
+	}
+	if usage_any := root['usage'] {
+		if usage_any is map[string]json2.Any {
+			um := usage_any.as_map()
+			pt := if pv := um['prompt_tokens'] {
+				pv.int()
+			} else if iv := um['input_tokens'] {
+				iv.int()
+			} else {
+				0
+			}
+			if pt > 0 {
+				if finish_reason_out.len < 2 {
+					for finish_reason_out.len < 2 {
+						finish_reason_out << ''
+					}
+				}
+				finish_reason_out[1] = '${pt}'
+			}
 		}
 	}
 	choices_any := root['choices'] or { return true }
@@ -917,17 +674,18 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 		}
 	}
 	fr := if finish_reason_out.len > 0 { finish_reason_out[0] } else { '' }
+	pt_reported := if finish_reason_out.len > 1 { finish_reason_out[1].int() } else { 0 }
 	return AgentTurnStreamResult{
 		reasoning:     reasoning_sb.str()
 		content:       content_sb.str()
 		tool_calls:    calls
 		finish_reason: fr
+		prompt_tokens: pt_reported
 	}
 }
 
 fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id string, mut conn net.TcpConn) {
-	hdr := sse_headers_string_with_req_id(req_id)
-	conn.write_string(hdr) or { return }
+	write_sse_headers(mut conn) or { return }
 	defer {
 		write_sse_end(mut conn) or {}
 	}
@@ -1119,29 +877,45 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		append_agent_user_message(mut sess.messages, instruction, turn1_imgs)
 		sess.turns_since_inspect = 0
+	}
+	sess.sse_ring = agent_sse_ring_for_session(session_id)
+	register_conn_sse_ring(conn.handle, sess.sse_ring)
+	defer {
+		clear_conn_sse_ring(conn.handle)
+	}
+	since_seq := if sv := m['since_seq'] {
+		u64(if sv.i64() > 0 { sv.i64() } else { 0 })
+	} else if sv := m['sinceSeq'] {
+		u64(if sv.i64() > 0 { sv.i64() } else { 0 })
+	} else {
+		u64(0)
+	}
+	if stv := m['steering_message'] {
+		agent_steering_enqueue(session_id, stv.str())
+	}
+	if since_seq > 0 {
+		replay_agent_sse_since_seq(mut conn, sess.sse_ring, since_seq)
+		if instruction.trim_space().len == 0 && user_reply.trim_space().len == 0 {
+			sess.mu.unlock()
+			return
+		}
 	} else if sess.messages.len == 0 {
 		sess.mu.unlock()
 		emit_agent_sse_checked(mut conn, 'error', '{"code":"missing_instruction","message":"instruction or user_reply is required"}')
 		return
 	}
 	if gv := m['grounding_every_edits'] {
-		if gv.int() > 0 {
-			sess.grounding_every_edits = gv.int()
-		}
+		if gv.int() > 0 { sess.grounding_every_edits = gv.int() }
 	}
 	if gv := m['grounding_every_turns'] {
-		if gv.int() > 0 {
-			sess.grounding_every_turns = gv.int()
-		}
+		if gv.int() > 0 { sess.grounding_every_turns = gv.int() }
 	}
 	trim_agent_messages_locked(mut sess)
 	sess.diffusion_calls = 0
 	sess.status = 'running'
 	sess.mu.unlock()
 
-	if !write_agent_sse_event(mut conn, 'session', '{"session_id":${jstr(session_id)},"status":"running","max_turns":${max_turns}}') {
-		return
-	}
+	emit_agent_sse_checked(mut conn, 'session', '{"session_id":${jstr(session_id)},"status":"running","max_turns":${max_turns}}')
 
 	cfg := h.cfg_store.snapshot()
 	mut tool_ctx := if cfg.server_tools_enabled {
@@ -1151,6 +925,14 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	}
 	enable_web_fetch := voidptr(tool_ctx) != unsafe { nil } && tool_ctx.enabled
 	enable_web_search := enable_web_fetch && tool_ctx.web_cfg.searxng_url.trim_space().len > 0
+
+	sess.mu.@lock()
+	if sess.frozen_system_prompt.len == 0 {
+		arch := lookup_image_model_arch(sess.active_model)
+		sess.frozen_system_prompt = build_agent_immutable_system_prompt(sess.active_model, arch,
+			enable_web_search, enable_web_fetch, agent_skills_prompt_summary(sess.client_skills_json))
+	}
+	sess.mu.unlock()
 
 	entry_epoch := get_image_interrupt_epoch()
 	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
@@ -1177,7 +959,18 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		turns_run = turn
 		sess.mu.@lock()
+		if turn > 1 {
+			hdr_txt := build_agent_canvas_state_header(sess, turn, sess.prev_layers_json)
+			sess.prev_layers_json = sess.client_layers_json
+			append_agent_user_message(mut sess.messages, hdr_txt, []ImageAgentAttachment{})
+		} else {
+			sess.prev_layers_json = sess.client_layers_json
+		}
+		sys_toks := estimate_agent_text_tokens(sess.frozen_system_prompt)
+		sess.compactor.compact_messages(mut sess.messages, sys_toks, turn)
 		trim_agent_messages_locked(mut sess)
+		sess.token_ledger.account_turn(sess.frozen_system_prompt, sess.messages, sess.base_width,
+			sess.base_height)
 		sess.turns_used++
 		req_body := build_agent_upstream_request_json_ex(model, reasoning_effort, sess,
 			enable_web_search, enable_web_fetch)
@@ -1207,11 +1000,19 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			eprintln('[image-agent] warn=tail_repetition_trimmed turn=${turn}')
 		}
 		sess.mu.@lock()
+		if sess.token_ledger.record_reported_usage(turn_res.prompt_tokens, sess.compactor.context_window) {
+			sys_toks_ov := estimate_agent_text_tokens(sess.frozen_system_prompt)
+			sess.compactor.recover_from_overflow(mut sess.messages, sys_toks_ov, turn, 0)
+		}
 		sess.messages << ImageAgentMessage{
 			role:       'assistant'
 			content:    clean_content
 			reasoning:  turn_res.reasoning
-			tool_calls: turn_res.tool_calls
+			tool_calls: if turn_res.finish_reason == 'length' {
+				[]ImageAgentToolCall{}
+			} else {
+				turn_res.tool_calls
+			}
 		}
 		if turn_res.finish_reason == 'length' {
 			next_eff := step_down_reasoning_effort(reasoning_effort)
@@ -1237,10 +1038,23 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				sess.mu.unlock()
 				continue
 			}
-			sess.status = 'completed'
+			verdict := sess.verify_debt.check_completion(true)
+			if verdict.decision == .refuse_verify && (max_turns <= 0 || turn < max_turns) {
+				append_agent_user_message(mut sess.messages, verdict.message, []ImageAgentAttachment{})
+				sess.mu.unlock()
+				continue
+			}
+			sess.status = if verdict.decision == .downgrade_partial { 'partial' } else { 'completed' }
 			staged_cnt := sess.staged.len
+			done_tail := format_agent_done_telemetry_tail(session_id, &sess.token_ledger,
+				verdict.unverified_lines)
+			is_partial := verdict.decision == .downgrade_partial
 			sess.mu.unlock()
-			emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"completed","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+			if is_partial {
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"partial","turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
+			} else {
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"completed","turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
+			}
 			return
 		}
 		sess.mu.unlock()
@@ -1251,7 +1065,37 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		mut any_setup_ok := false
 		mut turn_diffusion_calls := 0
 		mut repeat_trip_warning := ''
-		for tc_idx, tc in turn_res.tool_calls {
+		mut guard_stop_reason := ''
+		mut removed_refs := map[string]bool{}
+		sched := plan_agent_tool_batch(turn_res.tool_calls, turn_res.finish_reason)
+		mut answered_ids := map[string]bool{}
+		mut tc_idx := 0
+		for wave_idx, wave in sched.waves {
+			if agent_steering_has_pending(session_id) {
+				steered := agent_steering_drain(session_id)
+				mut rem_ids := []string{}
+				for rw in sched.waves[wave_idx..] {
+					for rtc in rw.calls {
+						rem_ids << rtc.id
+					}
+				}
+				rem_ids << sched.skipped_ids
+				sess.mu.@lock()
+				append_unanswered_tool_replies_locked(mut sess.messages, rem_ids, mut answered_ids,
+					'preempted_by_steering')
+				for sm in steered {
+					append_agent_user_message(mut sess.messages, '[user steering] ${sm}',
+						[]ImageAgentAttachment{})
+				}
+				sess.mu.unlock()
+				break
+			}
+			mut wave_outcomes := []ImageAgentToolOutcome{}
+			if wave.parallel && wave.calls.len > 1 {
+				wave_outcomes = execute_agent_read_wave_parallel(mut sess, wave.calls, entry_epoch,
+					req_id, mut tool_ctx)
+			}
+			for w_i, tc in wave.calls {
 			if !is_setup_only_agent_tool(tc.name) {
 				all_setup_only = false
 			}
@@ -1259,15 +1103,26 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				sess.mu.@lock()
 				sess.status = 'cancelled'
 				staged_cnt := sess.staged.len
+				done_tail := format_agent_done_telemetry_tail(session_id, &sess.token_ledger,
+					sess.verify_debt.unverified_lines())
 				sess.mu.unlock()
-				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
 				return
 			}
 			coerced_args := coerce_agent_tool_args_json(tc.arguments)
 			start_summary := summarize_agent_tool_call(tc.name, coerced_args)
 			emit_agent_sse_checked(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
 			t0 := time.sys_mono_now()
-			outcome := if blocked := check_agent_tool_guards(mut sess, tc.name, coerced_args,
+			outcome := if tool_targets_removed_ref(coerced_args, removed_refs) {
+				ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'removed_ref_skipped'
+					result_json: '{"ok":false,"error_code":"removed_ref_skipped"}'
+					summary:     'Skipped ${tc.name} targeting removed layer ref'
+				}
+			} else if wave.parallel && w_i < wave_outcomes.len {
+				wave_outcomes[w_i]
+			} else if blocked := check_agent_tool_guards(mut sess, tc.name, coerced_args,
 				turn_diffusion_calls)
 			{
 				blocked
@@ -1282,10 +1137,33 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				}
 				exec_out
 			}
+			for rref in extract_removed_layer_refs(outcome.result_json) {
+				removed_refs[rref] = true
+				sess.mu.@lock()
+				sess.verify_debt.mark_target_destroyed(rref)
+				sess.mu.unlock()
+			}
+			is_noop_res := outcome.result_json.contains('"is_noop":true')
+			sess.mu.@lock()
+			cur_rev := sess.canvas_epoch
+			target_id := if sl := outcome.staged_layer { sl.layer_id } else { outcome.preview_layer_id }
+			sess.verify_debt.record_tool_effect(tc.id, tc.name, target_id, outcome.ok, is_noop_res,
+				false, cur_rev)
+			guard_sig := sess.loop_guards.record_call(tc.name, coerced_args, target_id,
+				outcome.ok, outcome.error_code, is_noop_res)
+			sess.compactor.record_ledger_action(turn, tc.name, target_id, outcome.ok, outcome.summary)
+			sess.mu.unlock()
+			if guard_sig.should_stop {
+				guard_stop_reason = guard_sig.stop_reason
+			}
 			repeat_tripped := repeat_guard.record_outcome(tc.name, outcome.ok, outcome.error_code,
 				coerced_args)
 			mut tool_result_json := outcome.result_json
 			mut err_detail := if outcome.ok { '' } else { outcome.summary }
+			if guard_sig.note.len > 0 && tool_result_json.ends_with('}') {
+				tool_result_json = tool_result_json[..tool_result_json.len - 1] +
+					',"guard_note":${jstr(guard_sig.note)}}'
+			}
 			if repeat_tripped {
 				warn_msg := 'Repeated identical error (${tc.name}: ${outcome.error_code}) 3 times in a row. Stop retrying the same arguments and change strategy (adjust parameters, inspect the image, or use a different tool).'
 				eprintln('[image-agent] warn=repeat_error_circuit_tripped turn=${turn} tool=${tc.name} err=${outcome.error_code}')
@@ -1353,23 +1231,26 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if outcome.ui_action_json.len > 0 {
 				emit_agent_sse_checked(mut conn, 'ui_action', outcome.ui_action_json)
 			}
+			for extra_ua in outcome.extra_ui_actions {
+				if extra_ua.len > 0 {
+					emit_agent_sse_checked(mut conn, 'ui_action', extra_ua)
+				}
+			}
 			emit_agent_sse_checked(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)},"error_detail":${jstr(err_detail)}}')
 			sess.mu.@lock()
+			answered_ids[tc.id] = true
 			sess.messages << ImageAgentMessage{
 				role:         'tool'
 				tool_call_id: tc.id
 				content:      tool_result_json
 			}
 			if outcome.pause_for_user {
-				// Emit deferred placeholders for any remaining tool calls in this batch so
-				// every assistant tool_call_id has a matching role: "tool" message on resume.
+				mut def_ids := []string{}
 				for rem_tc in turn_res.tool_calls[tc_idx + 1..] {
-					sess.messages << ImageAgentMessage{
-						role:         'tool'
-						tool_call_id: rem_tc.id
-						content:      '{"ok":false,"error_code":"deferred_waiting_user"}'
-					}
+					def_ids << rem_tc.id
 				}
+				append_unanswered_tool_replies_locked(mut sess.messages, def_ids, mut answered_ids,
+					'deferred_waiting_user')
 				sess.status = 'waiting_user'
 				sess.pending_question = outcome.ask_question
 				sess.pending_options = outcome.ask_options.clone()
@@ -1384,6 +1265,32 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				return
 			}
 			sess.mu.unlock()
+			tc_idx++
+			}
+		}
+		if sched.skipped_ids.len > 0 {
+			sess.mu.@lock()
+			append_unanswered_tool_replies_locked(mut sess.messages, sched.skipped_ids, mut
+				answered_ids, 'skipped_after_control')
+			sess.mu.unlock()
+		}
+		if guard_stop_reason.len > 0 {
+			sess.mu.@lock()
+			salvage_body := build_agent_salvage_done_request_json(model, sess, guard_stop_reason,
+				sess.verify_debt.unverified_lines())
+			sess.status = 'partial'
+			staged_cnt := sess.staged.len
+			done_tail := format_agent_done_telemetry_tail(session_id, &sess.token_ledger,
+				sess.verify_debt.unverified_lines())
+			sess.mu.unlock()
+			salvage_res := stream_agent_turn_http(target, api_key, salvage_body, turn + 1,
+				total_deadline_ns, entry_epoch, mut conn) or { AgentTurnStreamResult{} }
+			salvage_sum := extract_salvage_done_summary(salvage_res)
+			if salvage_sum.len > 0 {
+				emit_agent_sse_checked(mut conn, 'message', '{"turn":${turn + 1},"delta":${jstr(salvage_sum)}}')
+			}
+			emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"partial","reason":${jstr(guard_stop_reason)},"turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
+			return
 		}
 		if !turn_called_inspect {
 			sess.mu.@lock()
@@ -1424,10 +1331,22 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 	}
 	sess.mu.@lock()
+	salvage_body := build_agent_salvage_done_request_json(model, sess, 'max_turns',
+		sess.verify_debt.unverified_lines())
 	sess.status = 'max_turns'
 	staged_cnt := sess.staged.len
+	done_tail := format_agent_done_telemetry_tail(session_id, &sess.token_ledger,
+		sess.verify_debt.unverified_lines())
 	sess.mu.unlock()
-	emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+	if time.sys_mono_now() < total_deadline_ns {
+		salvage_res := stream_agent_turn_http(target, api_key, salvage_body, turns_run + 1,
+			total_deadline_ns, entry_epoch, mut conn) or { AgentTurnStreamResult{} }
+		salvage_sum := extract_salvage_done_summary(salvage_res)
+		if salvage_sum.len > 0 {
+			emit_agent_sse_checked(mut conn, 'message', '{"turn":${turns_run + 1},"delta":${jstr(salvage_sum)}}')
+		}
+	}
+	emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
 }
 
 fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {

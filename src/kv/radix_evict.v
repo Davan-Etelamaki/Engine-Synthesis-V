@@ -230,12 +230,20 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []RadixEvictVictim{}
 	}
-	// Offload-aware GDSF eviction is the canonical leaf-victim selector; the
-	// victim is then marked RAM-offloaded with its caller-supplied content hash.
-	gres := rt.evict_vram_gdsf(need_pages, GdsfEvictConfig{})
+	// Offload-aware GDSF eviction is the canonical leaf-victim selector; single-block
+	// victims are then marked RAM-offloaded with their caller-supplied content hash,
+	// while multi-block compacted nodes refuse single-hash offload so distinct pages
+	// never collide under one offloaded_phash.
+	gres := rt.evict_vram_gdsf_core(need_pages, GdsfEvictConfig{}, true)
 	mut victims := []RadixEvictVictim{cap: gres.victims.len}
 	for v in gres.victims {
 		if v.node_idx <= 0 || v.node_idx >= rt.nodes.len || !rt.nodes[v.node_idx].alive {
+			continue
+		}
+		if rt.nodes[v.node_idx].size_pages > 1 {
+			rt.nodes[v.node_idx].offloaded_phash = 0
+			rt.nodes[v.node_idx].offloaded_to_ram = false
+			victims << v
 			continue
 		}
 		raw_ph := phash_fn(v.node_idx, v.block_hash)
@@ -268,7 +276,7 @@ pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
 		return
 	}
 	if !rt.nodes[node_idx].alive || rt.nodes[node_idx].page_id >= 0
-		|| rt.nodes[node_idx].children.len > 0 {
+		|| rt.nodes[node_idx].children.len > 0 || rt.nodes[node_idx].compacted_page_ids.len > 0 {
 		return
 	}
 	parent_idx := rt.nodes[node_idx].parent
@@ -378,9 +386,16 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}
-	if rt.portfolio_evict_enabled {
+	if rt.seal_slot != unsafe { nil } {
+		mut slot := unsafe { rt.seal_slot }
+		if !slot.try_bump_generation() {
+			return []int{}, []int{}
+		}
+	}
+	if rt.portfolio_evict_enabled && rt.has_portfolio_demand() {
+		bpp := rt.portfolio_bytes_per_page()
 		return rt.evict_portfolio_with_checkpoints(need_pages, rt.active_shape_hash, rt.active_prompt_tokens,
-			u64(262144))
+			bpp)
 	}
 	rt.ensure_lru_heap()
 	n_nodes := rt.nodes.len
@@ -412,6 +427,90 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 
 pub fn (rt &RadixTree) cached_pages() int {
 	return rt.total_pages
+}
+
+// has_planned_tap_in_range reports whether any planned exponential-ladder tap
+// falls in (prev_pos, cur_pos], guiding checkpoint/prefix milestone selection.
+pub fn (rt &RadixTree) has_planned_tap_in_range(prev_pos int, cur_pos int) bool {
+	if rt.planned_taps.len == 0 || cur_pos <= prev_pos {
+		return false
+	}
+	for tap in rt.planned_taps {
+		if tap > prev_pos && tap <= cur_pos {
+			return true
+		}
+	}
+	return false
+}
+
+fn (rt &RadixTree) should_preserve_tap_node(node_idx int) bool {
+	if rt.planned_taps.len == 0 || node_idx <= 0 || node_idx >= rt.nodes.len {
+		return false
+	}
+	mut depth_toks := 0
+	mut cur := node_idx
+	mut hops := 0
+	for cur > 0 && cur < rt.nodes.len && hops < rt.nodes.len {
+		depth_toks += rt.nodes[cur].tokens.len
+		cur = rt.nodes[cur].parent
+		hops++
+	}
+	for tap in rt.planned_taps {
+		if tap == depth_toks {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut rt RadixTree) ensure_portfolio_entries(node_indices []int) {
+	mut existing := map[int]bool{}
+	for entry in rt.portfolio.entries {
+		existing[entry.id] = true
+	}
+	bpp := rt.portfolio_bytes_per_page()
+	for nidx in node_indices {
+		if nidx <= 0 || nidx >= rt.nodes.len || !rt.nodes[nidx].alive || existing[nidx] {
+			continue
+		}
+		n := rt.nodes[nidx]
+		toks := if n.tokens.len > 0 { n.tokens.len } else { 1 }
+		pages := if n.size_pages > 0 { n.size_pages } else { 1 }
+		rt.portfolio.entries << PortfolioEntry{
+			id:            nidx
+			prefix_tokens: toks
+			kv_bytes:      u64(pages) * bpp
+			shape_hash:    n.shape_hash
+			turn_count:    n.turn_count
+			pinned:        n.ref_count > 0
+			last_access:   n.last_access
+		}
+		existing[nidx] = true
+	}
+}
+
+fn (rt &RadixTree) has_portfolio_demand() bool {
+	for entry in rt.portfolio.entries {
+		if entry.demand_mask != 0 {
+			return true
+		}
+	}
+	for i := 1; i < rt.nodes.len; i++ {
+		if rt.nodes[i].alive && rt.nodes[i].shape_hash != 0 && rt.nodes[i].turn_count >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+fn (rt &RadixTree) portfolio_bytes_per_page() u64 {
+	if rt.tier_pt != unsafe { nil } {
+		b := rt.tier_pt.mixed_precision_page_bytes()
+		if b > 0 {
+			return b
+		}
+	}
+	return u64(262144)
 }
 
 // tag_node_request_shape records the FNV-1a system/tool request-shape hash and
@@ -450,6 +549,9 @@ fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_
 			if !n.alive || n.page_id < 0 || n.vram_child_count > 0 {
 				continue
 			}
+			if !rt.is_node_fence_retired(i) {
+				continue
+			}
 			toks := if n.tokens.len > 0 { n.tokens.len } else { 1 }
 			pages := if n.size_pages > 0 { n.size_pages } else { 1 }
 			candidates << PortfolioEntry{
@@ -463,12 +565,21 @@ fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_
 				last_access:   n.last_access
 			}
 		}
-		rt.portfolio.entries = candidates
-		victim_idx := rt.portfolio.select_eviction_victim(incoming_shape_hash, incoming_prompt_tokens)
+		if candidates.len == 0 {
+			break
+		}
+		eval := KvPortfolioEvaluator{
+			cost_model:    rt.portfolio.cost_model
+			entries:       candidates
+			next_req_slot: rt.portfolio.next_req_slot
+			tick:          rt.portfolio.tick
+		}
+		victim_idx := eval.select_eviction_victim(incoming_shape_hash, incoming_prompt_tokens)
 		if victim_idx <= 0 || victim_idx >= rt.nodes.len {
 			break
 		}
 		rt.evict_node_vram_with_checkpoints(victim_idx, mut evicted, mut evicted_ckpts)
+		rt.portfolio.entries = rt.portfolio.entries.filter(it.id != victim_idx)
 	}
 	return evicted, evicted_ckpts
 }
@@ -621,10 +732,23 @@ fn gdsf_node_priority(n RadixNode, cfg GdsfEvictConfig) f64 {
 // Greedy-Dual-Size-Frequency (GDSF) clock priority H_p = L + (freq * cost_p) / size_p
 // using the persistent VRAM-leaf candidate set and vram_child_count.
 pub fn (mut rt RadixTree) evict_vram_gdsf(need_pages int, cfg GdsfEvictConfig) GdsfEvictResult {
+	return rt.evict_vram_gdsf_core(need_pages, cfg, false)
+}
+
+fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, keep_for_offload bool) GdsfEvictResult {
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return GdsfEvictResult{
 			victims:     []RadixEvictVictim{}
 			clock_after: rt.gdsf_clock
+		}
+	}
+	if rt.seal_slot != unsafe { nil } {
+		mut slot := unsafe { rt.seal_slot }
+		if !slot.try_bump_generation() {
+			return GdsfEvictResult{
+				victims:     []RadixEvictVictim{}
+				clock_after: rt.gdsf_clock
+			}
 		}
 	}
 	rt.ensure_lru_heap()
@@ -665,6 +789,25 @@ pub fn (mut rt RadixTree) evict_vram_gdsf(need_pages int, cfg GdsfEvictConfig) G
 		bh := rt.nodes[best_idx].block_hash
 		ckpt_id := rt.nodes[best_idx].gdn_checkpoint_id
 		parent_idx := rt.nodes[best_idx].parent
+		compacted_ev := rt.nodes[best_idx].compacted_page_ids.clone()
+		is_multi_block := compacted_ev.len > 0 || rt.nodes[best_idx].size_pages > 1
+		rt.nodes[best_idx].compacted_page_ids = []int{}
+		rt.nodes[best_idx].compacted_offloaded_phashes = []u64{}
+		rt.nodes[best_idx].gdn_checkpoint_id = -1
+		rt.nodes[best_idx].photon_coarse_len = 0
+		for cpid in compacted_ev {
+			if cpid >= 0 {
+				victims << RadixEvictVictim{
+					node_idx:          best_idx
+					page_id:           cpid
+					block_hash:        bh
+					gdn_checkpoint_id: -1
+				}
+				if rt.total_pages > 0 {
+					rt.total_pages--
+				}
+			}
+		}
 		victims << RadixEvictVictim{
 			node_idx:          best_idx
 			page_id:           pid
@@ -672,7 +815,11 @@ pub fn (mut rt RadixTree) evict_vram_gdsf(need_pages int, cfg GdsfEvictConfig) G
 			gdn_checkpoint_id: ckpt_id
 		}
 		rt.nodes[best_idx].page_id = -1
-		if rt.nodes[best_idx].offloaded_phash == 0 && rt.nodes[best_idx].offloaded_to_ram {
+		if is_multi_block {
+			// Never collapse a multi-block compacted node onto a single offloaded_phash.
+			rt.nodes[best_idx].offloaded_phash = 0
+			rt.nodes[best_idx].offloaded_to_ram = false
+		} else if rt.nodes[best_idx].offloaded_phash == 0 && rt.nodes[best_idx].offloaded_to_ram {
 			rt.nodes[best_idx].offloaded_phash = if bh != 0 { bh } else { u64(1) }
 		}
 		if rt.total_pages > 0 {
@@ -680,6 +827,22 @@ pub fn (mut rt RadixTree) evict_vram_gdsf(need_pages int, cfg GdsfEvictConfig) G
 		}
 		rt.gdsf_evictions++
 		rt.on_node_vram_removed(best_idx)
+		if !keep_for_offload && !rt.nodes[best_idx].offloaded_to_ram
+			&& rt.nodes[best_idx].offloaded_phash == 0 && rt.nodes[best_idx].children.len == 0 {
+			if parent_idx >= 0 && parent_idx < n_nodes {
+				rt.nodes[parent_idx].children.delete(bh)
+			}
+			rt.nodes[best_idx].alive = false
+			rt.nodes[best_idx].chained_hash = 0
+			rt.nodes[best_idx].tokens = []u32{}
+			rt.nodes[best_idx].keys_u64 = []u64{}
+			rt.nodes[best_idx].access_count = 0
+			rt.nodes[best_idx].reuse_hits = 0
+			rt.nodes[best_idx].disk_persisted = false
+			rt.nodes[best_idx].vram_child_count = 0
+			rt.free_nodes << best_idx
+			rt.prune_empty_interior_ancestors(parent_idx)
+		}
 		if parent_idx > 0 && parent_idx < n_nodes && rt.nodes[parent_idx].vram_child_count == 0 {
 			pn := rt.nodes[parent_idx]
 			if pn.alive && pn.page_id >= 0 && pn.ref_count <= 0 {
@@ -720,7 +883,7 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 			if rt.nodes[i].children.len != 1 {
 				continue
 			}
-			if rt.nodes[i].gdn_checkpoint_id >= 0 {
+			if rt.nodes[i].gdn_checkpoint_id >= 0 || rt.should_preserve_tap_node(i) {
 				continue
 			}
 			if rt.nodes[i].ref_count > 0 {

@@ -116,6 +116,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	_, _, _, _ := parse_loopcd_overrides(req_map) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_loopcd')
 	}
+	active_req_id := resolve_request_id(req)
 	mut req_cap := &JobCapture{}
 	parsed_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
@@ -123,6 +124,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	fwd_extras := with_capture_and_media(parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
 	mut comp_extras := fwd_extras
+	comp_extras.request_id = active_req_id
 	comp_prompt_toks := if prompts.len > 0 { h.encode_prompt(prompts[0]).len } else { 0 }
 	h.apply_request_guest_and_sys_policy(mut comp_extras, req, comp_prompt_toks, 0, false)
 	params := parse_sampler_params(req_map)
@@ -457,6 +459,8 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	loop_dec := router.resolve(enable_think, req_loops, req_cd)
 
 	req_id := h.next_req_id('chatcmpl')
+	conn_req_id, _ := get_conn_request_context(conn.handle)
+	fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { req_id }
 	created := time.now().unix()
 	model_name := (req_map['model'] or { json2.Any(cfg.served_name) }).str()
 	chunk_pfx := 'data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":['
@@ -875,6 +879,8 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 	loop_dec := router.resolve(false, req_loops, req_cd)
 
 	req_id := h.next_req_id('cmpl')
+	conn_req_id, _ := get_conn_request_context(conn.handle)
+	fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { req_id }
 	created := time.now().unix()
 	model_name := (req_map['model'] or { json2.Any(cfg.served_name) }).str()
 	cmpl_pfx := 'data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":['

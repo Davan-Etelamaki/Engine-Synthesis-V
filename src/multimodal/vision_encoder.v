@@ -263,7 +263,9 @@ fn (mut ws VisionWeightScratch) free_all() {
 	ws.aux1 = unsafe { nil }
 	ws.aux2 = unsafe { nil }
 	ws.pad_x = unsafe { nil }
+	ws.pad_x_cap = 0
 	ws.pad_y = unsafe { nil }
+	ws.pad_y_cap = 0
 }
 
 fn (ve &VisionEncoder) load_dense_f16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
@@ -451,6 +453,8 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 						return error('stream_synchronize before free(pad_x) failed for ${base_name}: rc=${rc_sx}')
 					}
 					cuda.free_device(ws.pad_x)
+					ws.pad_x = unsafe { nil }
+					ws.pad_x_cap = 0
 				}
 				ws.pad_x = cuda.malloc_device(x_pad_bytes)!
 				ws.pad_x_cap = x_pad_bytes
@@ -477,6 +481,8 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 						return error('stream_synchronize before free(pad_y) failed for ${base_name}: rc=${rc_sy}')
 					}
 					cuda.free_device(ws.pad_y)
+					ws.pad_y = unsafe { nil }
+					ws.pad_y_cap = 0
 				}
 				ws.pad_y = cuda.malloc_device(y_pad_bytes)!
 				ws.pad_y_cap = y_pad_bytes
@@ -493,6 +499,8 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 					return error('stream_synchronize before free(w_recon) failed for ${base_name}: rc=${rc_sr}')
 				}
 				cuda.free_device(ws.w_recon)
+				ws.w_recon = unsafe { nil }
+				ws.w_recon_cap = 0
 			}
 			ws.w_recon = cuda.malloc_device(recon_bytes)!
 			ws.w_recon_cap = recon_bytes

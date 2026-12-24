@@ -7,6 +7,7 @@ import crypto.sha256
 import encoding.base64
 import json2
 import multimodal
+import net.http
 import os
 import strings
 import sync
@@ -679,6 +680,10 @@ fn parse_responses_input_items_with_media(m map[string]json2.Any, allow_empty bo
 }
 
 fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_store ?map[string]StoredResponse, allow_empty_input bool) !PreparedResponsesRequest {
+	return h.prepare_responses_prompt_for_req(http.Request{}, m_in, local_store, allow_empty_input)
+}
+
+fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[string]json2.Any, local_store ?map[string]StoredResponse, allow_empty_input bool) !PreparedResponsesRequest {
 	cfg := h.cfg_store.snapshot()
 	mut m := m_in.clone()
 
@@ -779,12 +784,16 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 		if prev_id.len > 0 {
 			if ls := local_store {
 				if found := ls[prev_id] {
-					parent_rec = found
+					if h.caller_can_access_response(req, found.owner_key_hash) {
+						parent_rec = found
+					}
 				}
 			}
 			if parent_rec == none {
 				if found := h.resp_store.get(prev_id) {
-					parent_rec = found
+					if h.caller_can_access_response(req, found.owner_key_hash) {
+						parent_rec = found
+					}
 				}
 			}
 			if parent_rec == none {
@@ -970,6 +979,7 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 		model_name:                  model_name
 		sys_instructions:            sys_instructions
 		previous_response_id:        prev_id
+		owner_key_hash:              request_owner_key_hash(req)
 		store_flag:                  store_flag
 		stream:                      stream
 		msgs:                        msgs

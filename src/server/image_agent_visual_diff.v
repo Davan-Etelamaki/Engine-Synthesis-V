@@ -755,12 +755,35 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 			overlay_b64 := render_agent_diff_overlay_b64(ref_rgba, target_rgba, target_w, target_h)
 			mask_rgba := decode_agent_mask_rgba(mask_b64, target_w, target_h)
 			pdiff := compute_agent_pixel_diff(ref_rgba, target_rgba, mask_rgba, target_w, target_h)
+			_, sev_counts := render_agent_severity_heatmap_rgba(ref_rgba, target_rgba, mask_rgba,
+				target_w, target_h)
 			if overlay_b64.len > 0 {
 				extra_visuals << ImageAgentAttachment{
 					b64:   overlay_b64
 					label: 'Visual diff heatmap (L_inf > ${image_agent_diff_linf_threshold} highlighted in red/magenta) for ${out_layer_id} vs reference:'
 				}
-				extra_json += ',"diff_overlay_attached":true,${format_agent_pixel_diff_json(pdiff)}'
+				extra_json += ',"diff_overlay_attached":true,${format_agent_pixel_diff_json(pdiff)},"severity_slots":{"ok":${sev_counts[0]},"info":${sev_counts[1]},"bridge":${sev_counts[2]},"warning":${sev_counts[3]},"critical":${sev_counts[4]}}'
+				if has_region && pdiff.has_changed_bbox {
+					met_rep := evaluate_feature_metrology_1to1([
+						AgentMetrologyRequirement{
+							id:    'inspect_region'
+							label: 'inspect_region'
+							x0:    region_coords[0]
+							y0:    region_coords[1]
+							x1:    region_coords[2]
+							y1:    region_coords[3]
+						},
+					], [
+						AgentDetectedRegion{
+							id: 'changed_bbox'
+							x0: pdiff.changed_bbox[0]
+							y0: pdiff.changed_bbox[1]
+							x1: pdiff.changed_bbox[2]
+							y1: pdiff.changed_bbox[3]
+						},
+					])
+					extra_json += ',"metrology_passed":${met_rep.all_passed}'
+				}
 			} else {
 				extra_json += ',"diff_overlay_attached":false,"diff_overlay_status":"encode_failed"'
 			}
@@ -768,6 +791,14 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 			status := if ref_w <= 0 || ref_h <= 0 { 'no_reference' } else { 'dimension_mismatch' }
 			extra_json += ',"diff_overlay_attached":false,"diff_overlay_status":${jstr(status)}'
 		}
+	}
+	s.mu.@lock()
+	s.stale_tracker.mark_rendered(s.canvas_epoch)
+	insp_layers := parse_client_layers_structs(s.client_layers_json)
+	s.mu.unlock()
+	if target_w > 0 && target_h > 0 && target_rgba.len >= target_w * target_h * 4 {
+		fit_rep := evaluate_agent_visual_fit(target_rgba, target_w, target_h, insp_layers, []PromptAssistRegion{})
+		extra_json += ',"fit_critic":${fit_rep.to_json()}'
 	}
 
 	return ImageAgentToolOutcome{

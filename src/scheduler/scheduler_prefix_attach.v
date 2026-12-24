@@ -1,7 +1,9 @@
 module scheduler
 
 import contracts
+import kv
 import sync.stdatomic
+import time
 
 fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) bool {
 	if job_idx < 0 || job_idx >= s.jobs.len || ps <= 0 {
@@ -156,5 +158,171 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 	stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
 	s.prefix_coalesce_hits++
 	return true
+}
+
+fn (mut s Scheduler) ensure_free_pages(need int) bool {
+	return s.ensure_free_pages_for(need, 0)
+}
+
+fn (mut s Scheduler) ensure_free_pages_for(need int, protect_jid int) bool {
+	if protect_jid != 0 {
+		return s.ensure_free_pages_protecting(need, [protect_jid])
+	}
+	return s.ensure_free_pages_protecting(need, []int{})
+}
+
+// maybe_reclaim_vmm_slabs releases physically-free VMM slabs only when the
+// allocation actually needs free pages. The normal growth path (free_list has
+// enough pages) skips the O(layers*pages) reclaim scan entirely.
+fn (mut s Scheduler) maybe_reclaim_vmm_slabs(need int) {
+	if s.pt.free_list.len >= need || s.pt.vmm_pool.slab_bytes == 0 {
+		return
+	}
+	s.vmm_slabs_reclaimed += u64(s.pt.reclaim_free_vmm_slabs())
+}
+
+fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) bool {
+	if s.pt.free_list.len >= need {
+		return true
+	}
+	s.maybe_reclaim_vmm_slabs(need)
+	_ = s.cluster_ctrl.on_vram_pressure(s.cluster_ctrl.residency.vram_reserve_mb, '',
+		time.now().unix())
+	for s.pt.free_list.len < need && s.radix_tree.cached_pages() > 0 {
+		deficit := need - s.pt.free_list.len
+		if exp_fn := s.on_export_kv_page {
+			if s.pt.max_ram_bytes > 0 || s.pt.disk_tier != unsafe { nil } {
+				rt_ptr := &s.radix_tree
+				victims := s.radix_tree.evict_vram_lru_to_offload(deficit, fn [rt_ptr] (nidx int, bh u64) u64 {
+					h := rt_ptr.node_chained_hash(nidx)
+					return if h != 0 { h } else { bh }
+				})
+				if victims.len == 0 {
+					break
+				}
+				for v in victims {
+					phash := s.radix_tree.nodes[v.node_idx].offloaded_phash
+					mut offloaded_ok := false
+					if data := exp_fn(v.page_id) {
+						_ = s.cluster_ctrl.check_kv_p2p_offload(u64(v.page_id) * 4096, u64(data.len))
+						mut stored := true
+						s.pt.store_offloaded_prefix_page(phash, data) or {
+							stored = false
+						}
+						if stored
+							&& (phash in s.pt.ram_pages || (s.pt.disk_tier != unsafe { nil } && phash in s.pt.disk_pages)) {
+							offloaded_ok = true
+						}
+					}
+					s.pt.unpin_pages([v.page_id])
+					if !offloaded_ok {
+						s.radix_tree.drop_offloaded_node(v.node_idx)
+						if v.gdn_checkpoint_id >= 0 {
+							s.gdn_milestones.evict_slot(v.gdn_checkpoint_id)
+						}
+					}
+				}
+				continue
+			}
+		}
+		if !s.radix_tree.portfolio_evict_enabled {
+			gres := s.radix_tree.evict_vram_gdsf(deficit, kv.GdsfEvictConfig{})
+			if gres.victims.len == 0 {
+				break
+			}
+			for v in gres.victims {
+				s.pt.unpin_pages([v.page_id])
+				if v.gdn_checkpoint_id >= 0 {
+					s.gdn_milestones.evict_slot(v.gdn_checkpoint_id)
+				}
+			}
+			continue
+		}
+		ev_pages, ev_ckpts := s.radix_tree.evict_lru_with_checkpoints(deficit)
+		if ev_pages.len == 0 {
+			break
+		}
+		s.pt.unpin_pages(ev_pages)
+		for cid in ev_ckpts {
+			s.gdn_milestones.evict_slot(cid)
+		}
+	}
+	if s.pt.free_list.len >= need {
+		return true
+	}
+	// Offload-aware VRAM pressure relief: GDSF victim first, then LRU.
+	// Use zero-filter fast path when protect_jids is empty; never demote protected
+	// jobs' pages, and stop immediately if a demotion does not reclaim any free_list page.
+	for s.pt.free_list.len < need {
+		before_free := s.pt.free_list.len
+		if protect_jids.len == 0 {
+			if gdsf_pid := s.pt.evict_vram_gdsf_to_ram(kv.GdsfEvictConfig{}) {
+				if gdsf_pid < 0 || s.pt.free_list.len <= before_free {
+					break
+				}
+			} else if lru_pid := s.pt.evict_lru_to_ram() {
+				if lru_pid < 0 || s.pt.free_list.len <= before_free {
+					break
+				}
+			} else {
+				break
+			}
+		} else {
+			if gdsf_pid := s.pt.evict_vram_gdsf_to_ram_excluding(kv.GdsfEvictConfig{}, protect_jids) {
+				if gdsf_pid < 0 || s.pt.free_list.len <= before_free {
+					break
+				}
+			} else if lru_pid := s.pt.evict_lru_to_ram_excluding(protect_jids) {
+				if lru_pid < 0 || s.pt.free_list.len <= before_free {
+					break
+				}
+			} else {
+				break
+			}
+		}
+	}
+	if s.pt.free_list.len >= need {
+		return true
+	}
+	mut bmgr := s.active_braid_mgr()
+	if bmgr != unsafe { nil } && s.jobs.len > 1 {
+		used_blocks := s.pt.pages.len - s.pt.free_list.len
+		valve_rids := bmgr.check_lru_safety_valve(used_blocks, s.pt.pages.len)
+		for rid in valve_rids {
+			if s.pt.free_list.len >= need || s.jobs.len <= 1 {
+				break
+			}
+			if jid := parse_braid_job_id(rid) {
+				if jid in protect_jids {
+					continue
+				}
+				if _ := s.preempt_job(jid) {
+					s.braid_evictions++
+				}
+			}
+		}
+		for s.pt.free_list.len < need && s.jobs.len > 1 {
+			cand := bmgr.select_eviction(.vram) or { break }
+			jid := parse_braid_job_id(cand.req_id) or { break }
+			if jid in protect_jids {
+				break
+			}
+			t0 := time.now().unix_micro()
+			s.preempt_job(jid) or { break }
+			elapsed_us := f64(time.now().unix_micro() - t0)
+			bmgr.ml.update_observed(cand.to_tier, 1, elapsed_us)
+			s.braid_evictions++
+		}
+	}
+	if s.pt.free_list.len >= need {
+		return true
+	}
+	for s.pt.free_list.len < need {
+		if _ := s.pt.reclaim_disk_synced() {
+			continue
+		}
+		break
+	}
+	return s.pt.free_list.len >= need
 }
 

@@ -210,8 +210,11 @@ mut:
 	nvml_refresh_inflight bool
 	ecu_last_action       substrate.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
-	overlap        OverlapScheduler
-	cancelled_wait map[int]bool
+	overlap             OverlapScheduler
+	last_host_launch_ns i64
+	last_step_dur_ns    i64
+	last_lead_ns        i64
+	cancelled_wait      map[int]bool
 	// Idempotent Receiver (Vernon 2015, Ch. 9, p. 383): tracks bounded retired job ids
 	// so duplicate cancel/preempt/retire signals are strict no-ops without unbounded growth.
 	retired_jobs       map[int]bool
@@ -781,7 +784,11 @@ fn (mut o OwnerLoop) run() {
 			}
 			o.handle_cmd(cmd)
 			if cmd.kind == .submit && o.alive {
-				o.coalesce_idle_submit_burst(idle_burst_coalesce_ns)
+				mut coalesce_ns := idle_burst_coalesce_ns
+				if o.last_lead_ns > 0 && o.last_lead_ns < coalesce_ns {
+					coalesce_ns = o.last_lead_ns
+				}
+				o.coalesce_idle_submit_burst(coalesce_ns)
 			}
 			continue
 		}
@@ -817,7 +824,17 @@ fn (mut o OwnerLoop) run() {
 				}
 			}
 		}
-		// 2b. Pre-admission cancel pruning (D8-04) before building StepCtx.
+		// 2b. Pre-admission cancel pruning (D8-04) and late-commit overlap pacing
+		// before building StepCtx.
+		if o.last_step_dur_ns > 0 && o.waiting.len == 0 && unsafe { o.sched.jobs.len > 0 } {
+			rem_ns := o.last_step_dur_ns - o.last_lead_ns
+			if o.overlap.can_late_commit_prompt(rem_ns, o.last_host_launch_ns, o.last_step_dur_ns) {
+				_ = o.drain_inbox()
+				if !o.alive {
+					break
+				}
+			}
+		}
 		if o.cancelled_wait.len > 0 {
 			o.waiting = prune_cancelled_waiting(o.waiting, o.cancelled_wait)
 			for cid, _ in o.cancelled_wait {
@@ -830,8 +847,9 @@ fn (mut o OwnerLoop) run() {
 		admitted := o.admit_fn(&ctx)
 		if admitted.len > 0 {
 			mut actually_admitted := []int{cap: admitted.len}
-			for pid in o.waiting {
-				if pid !in admitted || pid !in o.pending {
+			mut adm_ptr := unsafe { o.adm }
+			for pid in admitted {
+				if pid !in o.pending {
 					continue
 				}
 				if unsafe { o.sched.recovery.is_job_quarantined(pid) } {
@@ -858,6 +876,9 @@ fn (mut o OwnerLoop) run() {
 					o.pending.delete(pid)
 					actually_admitted << pid
 					continue
+				}
+				if adm_ptr != unsafe { nil } {
+					adm_ptr.last_eligible_step.delete(pid)
 				}
 				o.pending.delete(pid)
 				actually_admitted << pid
@@ -911,7 +932,9 @@ fn (mut o OwnerLoop) run() {
 		host_launch_ns := t_step_start - t_stage_start
 		step_dur_ns := t_step_end - t_step_start
 		overrun := !o.overlap.can_late_commit_prompt(step_dur_ns, host_launch_ns, step_dur_ns)
-		_ = o.overlap.observe_step_timing(host_launch_ns, step_dur_ns, overrun)
+		o.last_host_launch_ns = host_launch_ns
+		o.last_step_dur_ns = step_dur_ns
+		o.last_lead_ns = o.overlap.observe_step_timing(host_launch_ns, step_dur_ns, overrun)
 		_ = o.overlap.commit_and_swap()
 		unsafe {
 			o.sched.overlap = o.overlap

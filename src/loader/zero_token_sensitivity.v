@@ -93,8 +93,11 @@ fn sens_f32_to_fp16_rne(v f32) u16 {
 	if exp > 15 {
 		return sign | u16(0x7bff) // clamp to max finite FP16 for scale safety
 	}
-	if exp < -24 {
+	if exp < -25 {
 		return sign
+	}
+	if exp == -25 {
+		return if mant > 0 { sign | u16(1) } else { sign }
 	}
 	if exp < -14 {
 		full_m := mant | u32(0x800000)
@@ -160,13 +163,15 @@ fn eval_quant_codes_and_mse(weights []f32, imatrix []f64, scale_f32 f32, qmax in
 		mut q := 0
 		if scale_f32 > 0.0 {
 			qf := math.round(f64(w) * inv_s)
-			qi := int(qf)
-			q = if qi > qmax {
+			qmax_f := f64(qmax)
+			q = if math.is_nan(qf) {
+				0
+			} else if qf >= qmax_f {
 				qmax
-			} else if qi < -qmax {
+			} else if qf <= -qmax_f {
 				-qmax
 			} else {
-				qi
+				int(qf)
 			}
 		}
 		codes[i] = i8(q)

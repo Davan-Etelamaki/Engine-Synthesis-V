@@ -483,15 +483,15 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 	}
 	compacted := kv.apply_watermark_compaction(turns, plan, summary, summary_toks)
 	if plan.should_compact && plan.drop_start_idx >= 0 && plan.drop_end_idx <= turns.len
-		&& plan.drop_start_idx < plan.drop_end_idx && h.tool_ctx != unsafe { nil } {
+		&& plan.drop_start_idx < plan.drop_end_idx {
 		dropped := turns[plan.drop_start_idx..plan.drop_end_idx].clone()
 		conv_id := if session_id.len > 0 { session_id } else { 'compact_default' }
-		h.mu.@lock()
-		if h.tool_ctx.sgf_ctrl != unsafe { nil } {
+		h.tool_ctx_mu.@lock()
+		if h.tool_ctx != unsafe { nil } && h.tool_ctx.sgf_ctrl != unsafe { nil } {
 			mut sgf_c := h.tool_ctx.sgf_ctrl
 			_ = kv.offload_compacted_turns_to_sgf(mut sgf_c, conv_id, dropped, plan.drop_start_idx)
 		}
-		h.mu.unlock()
+		h.tool_ctx_mu.unlock()
 	}
 	mut out_msgs := []string{cap: compacted.len}
 	for t in compacted {
@@ -1005,8 +1005,7 @@ pub fn compute_replica_identity_proof(h &Handler) ReplicaIdentityProof {
 	mut probe_toks := 0
 	for p in probes {
 		ids := if tok := h.tok {
-			mut tok_copy := tok
-			tok_copy.encode(p)
+			tok.encode_readonly(p)
 		} else {
 			mut fallback := []u32{cap: p.len}
 			for b in p.bytes() {

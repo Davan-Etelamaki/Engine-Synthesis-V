@@ -58,6 +58,7 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 	extras := RequestForwardExtras{
 		candidate_token_ids: candidate_token_ids.clone()
 		is_decision_only:    true
+		request_id:          h.next_req_id('dec')
 	}
 	deltas, prompt_tokens, _, _, _, finish_reason, _, cand_logits, max_ctx, res_pages := h.run_scheduled_request_full(prompt,
 		params, loop_dec, false, '', '', extras)
@@ -373,7 +374,10 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	}
 	has_think_ctrl, think_ctrl := resolve_thinking_budget_controller(extras.thinking_budget_tokens,
 		extras.reasoning_effort, params.max_tokens, cfg_snap.answer_temp, loop_dec.enable_thinking)
-	an_req_id := extras.request_id.trim_space()
+	mut an_req_id := extras.request_id.trim_space()
+	if an_req_id.len == 0 {
+		an_req_id = h.next_req_id('req')
+	}
 	if an_req_id.len > 0 && h.answer_now != unsafe { nil } {
 		h.answer_now.register(an_req_id)
 	}

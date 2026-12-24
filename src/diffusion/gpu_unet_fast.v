@@ -712,7 +712,7 @@ fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModel
 
 	c_in := f32(1.0 / math.sqrt(f64(params.sigma) * f64(params.sigma) + 1.0))
 
-	mut key_match := g.captured && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
+	mut key_match := g.captured && g.stream == stream && g.weights_ptr == w_ptr && g.weights_epoch == w_epoch
 		&& g.lora_epoch == req_lora_epoch && g.scope_active == scope.active
 		&& g.scope_capacity == scope.capacity && g.d_nonfinite_ptr == nf_ptr
 		&& g.cross_kv_ptr == kv_ptr && g.use_kv_cache == use_kv_cache

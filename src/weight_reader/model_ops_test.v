@@ -214,3 +214,30 @@ fn test_eval_swiglu_readout_and_patched_equivalence() {
 	assert l2_diff_rms(patched, applied) < f32(1e-5)
 	assert l2_diff_rms(base, patched) > f32(1e-3)
 }
+
+fn test_forward_attn_rejects_zero_rows_without_div_zero() {
+	path, m := with_authored_model('attn_zero')
+	defer {
+		os.rm(path) or {}
+	}
+	w_q := make_balanced_matrix(8, 8, 1)
+	w_o := make_balanced_matrix(8, 8, 2)
+	w_k_empty := Tensor2D{rows: 0, cols: 8, data: []f32{}}
+	w_v_empty := Tensor2D{rows: 0, cols: 8, data: []f32{}}
+	mut err_k := ''
+	_ = forward_attn(m, w_q, w_k_empty, w_v_empty, w_o, 4) or {
+		err_k = err.msg()
+		AttnReadResult{}
+	}
+	assert err_k.contains('empty weight matrix')
+
+	w_q_empty := Tensor2D{rows: 0, cols: 8, data: []f32{}}
+	w_o_empty := Tensor2D{rows: 8, cols: 0, data: []f32{}}
+	w_k := make_balanced_matrix(8, 8, 3)
+	mut err_q := ''
+	_ = forward_attn(m, w_q_empty, w_k, w_k, w_o_empty, 4) or {
+		err_q = err.msg()
+		AttnReadResult{}
+	}
+	assert err_q.contains('empty weight matrix')
+}

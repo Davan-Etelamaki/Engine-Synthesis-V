@@ -227,9 +227,19 @@ fn test_recovery_manager_wiring_with_control_and_seal() {
 	assert ctrl_on.advice.spec_enabled
 	assert !rm.stats().eager_fallback
 
-	// Fault containment + clear bumps seal generation.
+	// Fault containment + clear bumps seal generation without feeding bogus job_id tokens into watchdog.
+	steps_before_fault := rm.watchdog.total_steps
 	_ = rm.contain_job_fault(7, 'decode_step', 'loop')
+	assert rm.watchdog.total_steps == steps_before_fault
 	gen_before := rm.seal_slot.generation()
 	rm.clear_job_fault(7)
 	assert rm.seal_slot.generation() == gen_before + 1
+
+	// Real decoded tokens feed CoherenceWatchdog via observe_decoded_token.
+	_ = rm.observe_decoded_token(101, true, true)
+	_ = rm.observe_decoded_token(101, true, true)
+	d3 := rm.observe_decoded_token(101, true, true)
+	assert d3.triggered
+	assert d3.reason == .ngram_period_loop
+	assert rm.watchdog_rollbacks >= 1
 }

@@ -334,7 +334,11 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 	}
 	t0 := time.sys_mono_now()
 	req_id := resolve_request_id(req)
-	resp := apply_request_id_header(apply_cors_for_req(h.handle_route(req, path, query), req, path), req_id)
+	mut routed_req := req
+	if (routed_req.header.get_custom('X-Request-Id') or { '' }).trim_space().len == 0 {
+		routed_req.header.add_custom('X-Request-Id', req_id) or {}
+	}
+	resp := apply_request_id_header(apply_cors_for_req(h.handle_route(routed_req, path, query), req, path), req_id)
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
 	h.api_monitor_mu.@lock()
@@ -350,6 +354,20 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 	return log_http_completion(req, path, req_id, resp, t0)
 }
 
+fn is_strict_port(p string) bool {
+	if p.len == 0 || p.len > 5 {
+		return false
+	}
+	mut val := 0
+	for b in p.bytes() {
+		if b < `0` || b > `9` {
+			return false
+		}
+		val = val * 10 + int(b - `0`)
+	}
+	return val >= 1 && val <= 65535
+}
+
 fn is_loopback_host(host_raw string) bool {
 	mut h := host_raw.trim_space().to_lower()
 	if h.len == 0 {
@@ -363,17 +381,35 @@ fn is_loopback_host(host_raw string) bool {
 	if slash := h.index('/') {
 		h = h[..slash]
 	}
+	if h.len == 0 || h.contains('@') || h.contains('?') || h.contains('#') || h.contains('\\')
+		|| h.contains(' ') || h.contains('\t') {
+		return false
+	}
 	if h.starts_with('[') {
-		if rb := h.index(']') {
-			h = h[1..rb]
+		rb := h.index(']') or { return false }
+		suffix := h[rb + 1..]
+		if suffix.len > 0 {
+			if !suffix.starts_with(':') || !is_strict_port(suffix[1..]) {
+				return false
+			}
 		}
-	} else if colon := h.index(':') {
-		h = h[..colon]
+		h = h[1..rb]
+	} else if h != '::1' && h != '::ffff:127.0.0.1' {
+		if colon := h.index(':') {
+			port_str := h[colon + 1..]
+			if !is_strict_port(port_str) {
+				return false
+			}
+			h = h[..colon]
+		}
 	}
 	if h == '::ffff:127.0.0.1' {
 		h = '127.0.0.1'
 	}
-	return h == 'localhost' || h == '127.0.0.1' || h == '::1' || h.ends_with('.localhost')
+	if h == 'localhost' || h == '127.0.0.1' || h == '::1' {
+		return true
+	}
+	return h.len > '.localhost'.len && h.ends_with('.localhost') && !h.starts_with('.')
 }
 
 fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) bool {

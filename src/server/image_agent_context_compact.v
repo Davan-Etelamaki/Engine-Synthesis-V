@@ -1,0 +1,671 @@
+// KV prefix-cache-preserving immutable system prompt, dynamic <canvas-state>
+// turn headers, 4-stage progressive context compaction with deterministic
+// code-written Action Ledger and 2-turn cooldown, silent-truncation detection,
+// and 5-bucket session token ledger.
+module server
+
+import json2
+import math
+import strings
+
+const agent_default_context_window = 32768
+const agent_default_max_output_tokens = 4096
+const agent_compaction_cooldown_turns = 2
+const agent_shorten_max_recent_msgs = 6
+const agent_shorten_tool_result_chars = 2000
+
+struct AgentTokenLedger {
+pub mut:
+	system_tokens               int
+	user_tokens                 int
+	assistant_tokens            int
+	tool_result_tokens          int
+	image_tokens                int
+	cached_prefix_replay_tokens int
+	reported_input_tokens       int
+	silent_truncation_events    int
+}
+
+struct AgentActionLedgerEntry {
+pub:
+	turn    int
+	tool    string
+	kind    string // 'read' | 'mutate' | 'diffusion' | 'save' | 'unverified'
+	target  string
+	ok      bool
+	summary string
+}
+
+struct AgentContextCompactor {
+pub mut:
+	context_window      int = agent_default_context_window
+	max_output_tokens   int = agent_default_max_output_tokens
+	cooldown_until_turn int
+	overflow_stage      int
+	compactions_run     int
+	elisions_run        int
+	ledger              []AgentActionLedgerEntry
+}
+
+struct AgentCompactionOutcome {
+pub:
+	stage_applied   int
+	tokens_before   int
+	tokens_after    int
+	ledger_rendered string
+	cooldown_active bool
+	should_stop     bool
+}
+
+fn estimate_agent_text_tokens(text string) int {
+	if text.len == 0 {
+		return 0
+	}
+	return (text.len + 3) / 4
+}
+
+// Vision token estimate: max(85, ceil((w * h) / 750)).
+fn estimate_agent_image_tokens(w int, h int) int {
+	if w <= 0 || h <= 0 {
+		return 85
+	}
+	px := i64(w) * i64(h)
+	est := int((px + 749) / 750)
+	return if est < 85 { 85 } else { est }
+}
+
+fn (mut l AgentTokenLedger) account_turn(sys_prompt string, msgs []ImageAgentMessage, base_w int, base_h int) int {
+	sys_toks := estimate_agent_text_tokens(sys_prompt)
+	mut usr_toks := 0
+	mut asst_toks := 0
+	mut tool_toks := 0
+	mut img_toks := 0
+	for m in msgs {
+		match m.role {
+			'user' {
+				usr_toks += estimate_agent_text_tokens(m.content)
+				for img in m.images {
+					if img.b64.len > 0 {
+						img_toks += estimate_agent_image_tokens(base_w, base_h)
+					}
+				}
+			}
+			'assistant' {
+				asst_toks += estimate_agent_text_tokens(m.content) +
+					estimate_agent_text_tokens(m.reasoning)
+				for tc in m.tool_calls {
+					asst_toks += estimate_agent_text_tokens(tc.name) +
+						estimate_agent_text_tokens(tc.arguments)
+				}
+			}
+			'tool' {
+				tool_toks += estimate_agent_text_tokens(m.content)
+			}
+			else {}
+		}
+	}
+	if l.system_tokens > 0 && sys_toks == l.system_tokens {
+		l.cached_prefix_replay_tokens += sys_toks
+	}
+	l.system_tokens = sys_toks
+	l.user_tokens += usr_toks
+	l.assistant_tokens += asst_toks
+	l.tool_result_tokens += tool_toks
+	l.image_tokens += img_toks
+	return sys_toks + usr_toks + asst_toks + tool_toks + img_toks
+}
+
+// Detects silent upstream truncation when provider-reported input tokens exceed context_window.
+fn (mut l AgentTokenLedger) record_reported_usage(reported_input int, context_window int) bool {
+	if reported_input <= 0 {
+		return false
+	}
+	l.reported_input_tokens = reported_input
+	if context_window > 0 && reported_input > context_window {
+		l.silent_truncation_events++
+		return true
+	}
+	return false
+}
+
+fn (l &AgentTokenLedger) total_tokens() int {
+	return l.system_tokens + l.user_tokens + l.assistant_tokens + l.tool_result_tokens +
+		l.image_tokens
+}
+
+fn (l &AgentTokenLedger) to_json() string {
+	return '{"system":${l.system_tokens},"user":${l.user_tokens},"assistant":${l.assistant_tokens},"tool_results":${l.tool_result_tokens},"images":${l.image_tokens},"total":${l.total_tokens()},"cached_prefix_replay":${l.cached_prefix_replay_tokens},"reported_input":${l.reported_input_tokens},"silent_truncations":${l.silent_truncation_events}}'
+}
+
+fn compaction_ratio_for_window(window int) f64 {
+	if window <= 32768 {
+		return 0.65
+	}
+	if window <= 65536 {
+		return 0.70
+	}
+	if window <= 131072 {
+		return 0.75
+	}
+	return 0.80
+}
+
+fn (c &AgentContextCompactor) effective_threshold_tokens() int {
+	w := if c.context_window > 0 { c.context_window } else { agent_default_context_window }
+	max_out := if c.max_output_tokens > 0 {
+		c.max_output_tokens
+	} else {
+		agent_default_max_output_tokens
+	}
+	quarter := w / 4
+	reserve := if max_out < quarter { max_out } else { quarter }
+	hard_limit := w - reserve
+	ratio_limit := int(math.floor(f64(w) * compaction_ratio_for_window(w)))
+	return if ratio_limit < hard_limit { ratio_limit } else { hard_limit }
+}
+
+// Builds a strictly immutable system prompt for KV prefix-cache stability across turns.
+// Dynamic canvas dimensions, masks, selection, and layer stack live in <canvas-state>
+// turn headers appended to the message stream rather than mutating the system prompt.
+fn build_agent_immutable_system_prompt(active_model string, active_arch string, enable_web_search bool, enable_web_fetch bool, skills_summary string) string {
+	arch_guidance := prompt_assist_arch_guidance(active_arch)
+	mut model_defaults_note := ''
+	if active_model.trim_space().len > 0 {
+		defs := recommended_image_defaults(active_model, active_arch)
+		model_defaults_note = ' Active model defaults (${active_model}, arch=${active_arch}): steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, native_base_px=${defs.native_base_px}, max_recommended_px=${defs.max_recommended_px}.'
+	}
+	mut avail_tools := 'list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill, batch'
+	if enable_web_search {
+		avail_tools += ', web_search'
+	}
+	if enable_web_fetch {
+		avail_tools += ', web_fetch'
+	}
+	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
+		'Available tools: ${avail_tools}. ' +
+		'${skills_summary} ' +
+		'Per-turn dynamic canvas dimensions, active masks, staged checkpoints, semantic layer roles, and open verification debt are delivered in <canvas-state> headers appended to the conversation. ' +
+		'Use batch to execute multiple validated steps in one round-trip when appropriate. ' +
+		'Run deterministic pixel ops before diffusion; prefer localized masked passes; never stack diffusion retries on drifted checkpoints (branch from source_layer_id="base"). ' +
+		'Always verify mutations with inspect_result before finishing. ${arch_guidance}${model_defaults_note}'
+}
+
+fn diff_layer_lists_semantic(prev_json string, cur_json string) string {
+	prev_dec := json2.decode[json2.Any](prev_json.trim_space()) or { return '' }
+	cur_dec := json2.decode[json2.Any](cur_json.trim_space()) or { return '' }
+	if prev_dec !is []json2.Any || cur_dec !is []json2.Any {
+		return ''
+	}
+	mut prev_map := map[string]string{}
+	for item in prev_dec.as_array() {
+		if item !is map[string]json2.Any {
+			continue
+		}
+		l := parse_single_agent_client_layer(item.as_map())
+		if l.id.len > 0 {
+			prev_map[l.id] = '${l.name}(${l.kind},vis=${l.visible},opac=${l.opacity:.2f})'
+		}
+	}
+	mut cur_map := map[string]string{}
+	mut lines := []string{}
+	for item in cur_dec.as_array() {
+		if item !is map[string]json2.Any {
+			continue
+		}
+		l := parse_single_agent_client_layer(item.as_map())
+		if l.id.len == 0 {
+			continue
+		}
+		sig := '${l.name}(${l.kind},vis=${l.visible},opac=${l.opacity:.2f})'
+		cur_map[l.id] = sig
+		if old_sig := prev_map[l.id] {
+			if old_sig != sig {
+				lines << '~ ${l.id} ${sig} (was: ${old_sig})'
+			}
+		} else {
+			lines << '+ ${l.id} ${sig}'
+		}
+	}
+	for id, old_sig in prev_map {
+		if id !in cur_map {
+			lines << '- ${id} ${old_sig}'
+		}
+	}
+	return lines.join('; ')
+}
+
+fn build_agent_canvas_state_header(s &ImageAgentSession, turn int, prev_layers_json string) string {
+	working_id, w, h := agent_working_layer_meta_locked(s)
+	mut sb := strings.new_builder(256)
+	sb.write_string('<canvas-state turn="${turn}" state_id="${s.canvas_state_id()}" dims="${w}x${h}" working="${working_id}" has_selection="${s.selection_b64.len > 0}" has_mask="${s.mask_b64.len > 0}" staged="${s.staged.len}" open_debt="${s.verify_debt.open_count()}" stale_render="${s.stale_tracker.is_render_stale()}">')
+	if prev_layers_json.len > 0 && s.client_layers_json.len > 0 && prev_layers_json != s.client_layers_json {
+		ldiff := diff_layer_lists_semantic(prev_layers_json, s.client_layers_json)
+		if ldiff.len > 0 {
+			sb.write_string(' layers_diff: ${ldiff};')
+		}
+	} else if s.client_layers_json.len > 2 {
+		layers := parse_client_layers_structs(s.client_layers_json)
+		if layers.len > 0 {
+			sb.write_string(' layers: ${format_semantic_layer_stack_summary(layers, w, h)};')
+		}
+	}
+	sb.write_string('</canvas-state>')
+	return sb.str()
+}
+
+fn (mut c AgentContextCompactor) record_ledger_action(turn int, tool_name string, target string, ok bool, summary string) {
+	kind := match tool_name {
+		'run_diffusion_edit' {
+			'diffusion'
+		}
+		'save_skill', 'control_studio' {
+			'save'
+		}
+		'list_assets', 'inspect_layer_stack', 'analyze_image_region', 'inspect_result',
+		'list_skills', 'read_skill', 'web_search', 'web_fetch' {
+			'read'
+		}
+		else {
+			'mutate'
+		}
+	}
+	c.ledger << AgentActionLedgerEntry{
+		turn:    turn
+		tool:    tool_name
+		kind:    kind
+		target:  if target.trim_space().len > 0 { target.trim_space() } else { 'canvas' }
+		ok:      ok
+		summary: sanitize_agent_error_detail(summary, tool_name)
+	}
+}
+
+// Deterministic code-written Action Ledger with budget-aware read-line merging.
+// NEVER merges mutate, diffusion, save, or unverified lines!
+fn (c &AgentContextCompactor) render_and_merge_action_ledger(max_chars int) string {
+	if c.ledger.len == 0 {
+		return ''
+	}
+	mut lines := []string{cap: c.ledger.len}
+	for e in c.ledger {
+		st := if e.ok { 'ok' } else { 'err' }
+		lines << 'T${e.turn} [${e.kind}] ${e.tool}(${e.target})=${st}: ${e.summary}'
+	}
+	full := lines.join('\n')
+	if max_chars <= 0 || full.len <= max_chars {
+		return '<action-ledger>\n${full}\n</action-ledger>'
+	}
+	// Budget exceeded: collapse only read lines into per-target counts; preserve all
+	// mutate, diffusion, save, and unverified lines verbatim.
+	mut read_counts := map[string]int{}
+	mut kept := []string{}
+	for e in c.ledger {
+		if e.kind == 'read' {
+			key := '${e.tool}:${e.target}'
+			read_counts[key] = (read_counts[key] or { 0 }) + 1
+		} else {
+			st := if e.ok { 'ok' } else { 'err' }
+			kept << 'T${e.turn} [${e.kind}] ${e.tool}(${e.target})=${st}: ${e.summary}'
+		}
+	}
+	mut read_keys := read_counts.keys()
+	read_keys.sort()
+	mut merged_reads := []string{cap: read_keys.len}
+	for k in read_keys {
+		merged_reads << '[reads-merged] ${k} x${read_counts[k]}'
+	}
+	mut all_out := []string{cap: merged_reads.len + kept.len}
+	all_out << merged_reads
+	all_out << kept
+	return '<action-ledger>\n${all_out.join('\n')}\n</action-ledger>'
+}
+
+fn cut_agent_text_preserving_boundary(text string, max_chars int, hint string) string {
+	if max_chars <= 0 || text.len <= max_chars {
+		return text
+	}
+	mut cut := max_chars
+	for cut > 0 && (text[cut] & 0xc0) == 0x80 {
+		cut--
+	}
+	head := text[..cut].trim_right(' \t\r\n')
+	return '${head}\n${hint}'
+}
+
+fn estimate_messages_tokens(msgs []ImageAgentMessage) int {
+	mut total := 0
+	for m in msgs {
+		total += estimate_agent_text_tokens(m.content) + estimate_agent_text_tokens(m.reasoning)
+		for tc in m.tool_calls {
+			total += estimate_agent_text_tokens(tc.name) + estimate_agent_text_tokens(tc.arguments)
+		}
+	}
+	return total
+}
+
+// 4-stage progressive context compaction:
+// Stage 1: Elide older large tool payloads (> threshold/2).
+// Stage 2: Atomic-unit compaction with deterministic Action Ledger + 2-turn cooldown (> threshold).
+// Stage 3: Shorten recent window to <= 6 messages & truncate tool results to 2000 chars.
+fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int) AgentCompactionOutcome {
+	threshold := c.effective_threshold_tokens()
+	tokens_before := sys_prompt_tokens + estimate_messages_tokens(msgs)
+	if tokens_before <= threshold / 2 {
+		return AgentCompactionOutcome{
+			stage_applied: 0
+			tokens_before: tokens_before
+			tokens_after:  tokens_before
+		}
+	}
+	// Stage 1: Elision of older large tool results (> 1500 chars), keeping the newest 2 tool results intact.
+	mut tool_indices := []int{}
+	for i, m in msgs {
+		if m.role == 'tool' && m.content.len > 1500 {
+			tool_indices << i
+		}
+	}
+	mut stage_applied := 0
+	if tool_indices.len > 2 {
+		elide_end := tool_indices.len - 2
+		for idx_pos := 0; idx_pos < elide_end; idx_pos++ {
+			mi := tool_indices[idx_pos]
+			msgs[mi] = ImageAgentMessage{
+				role:         msgs[mi].role
+				tool_call_id: msgs[mi].tool_call_id
+				content:      cut_agent_text_preserving_boundary(msgs[mi].content, 512,
+					'[elided older tool payload]')
+			}
+		}
+		c.elisions_run++
+		stage_applied = 1
+	}
+	mut tokens_now := sys_prompt_tokens + estimate_messages_tokens(msgs)
+	if tokens_now <= threshold {
+		return AgentCompactionOutcome{
+			stage_applied: stage_applied
+			tokens_before: tokens_before
+			tokens_after:  tokens_now
+		}
+	}
+	// Stage 2: Compaction with deterministic Action Ledger, respecting 2-turn cooldown.
+	if current_turn < c.cooldown_until_turn {
+		return AgentCompactionOutcome{
+			stage_applied:   stage_applied
+			tokens_before:   tokens_before
+			tokens_after:    tokens_now
+			cooldown_active: true
+		}
+	}
+	ledger_budget_chars := if c.context_window > 0 { (c.context_window * 4) / 10 } else { 4096 }
+	ledger_text := c.render_and_merge_action_ledger(ledger_budget_chars)
+	// Keep first user anchor + recent ~30% of window (atomic tool-call boundaries) + all real user messages.
+	recent_budget := int(math.max(2048.0, f64(c.context_window) * 0.30))
+	mut cut_idx := msgs.len
+	mut acc := 0
+	for i := msgs.len - 1; i >= 1; i-- {
+		acc += estimate_agent_text_tokens(msgs[i].content) + 16
+		if acc >= recent_budget && msgs[i].role != 'tool' {
+			cut_idx = i
+			break
+		}
+	}
+	if cut_idx > 1 && cut_idx < msgs.len {
+		// Never split an assistant(tool_calls) from its following tool messages.
+		for cut_idx < msgs.len && msgs[cut_idx].role == 'tool' {
+			cut_idx++
+		}
+		mut compacted := []ImageAgentMessage{}
+		compacted << msgs[0]
+		if ledger_text.len > 0 {
+			compacted << ImageAgentMessage{
+				role:    'user'
+				content: 'Compacted earlier turns (code-generated ledger; verify current pixels before trusting prior text):\n${ledger_text}'
+			}
+		}
+		// Preserve all real user text messages from the evicted middle.
+		for i := 1; i < cut_idx; i++ {
+			if msgs[i].role == 'user' && !is_synthetic_vision_message(msgs[i].content)
+				&& !msgs[i].content.starts_with('<canvas-state') {
+				compacted << ImageAgentMessage{
+					role:    'user'
+					content: msgs[i].content
+				}
+			}
+		}
+		if cut_idx < msgs.len {
+			compacted << msgs[cut_idx..]
+		}
+		msgs = compacted.clone()
+		c.compactions_run++
+		c.cooldown_until_turn = current_turn + agent_compaction_cooldown_turns
+		stage_applied = 2
+	}
+	tokens_now = sys_prompt_tokens + estimate_messages_tokens(msgs)
+	if tokens_now <= threshold {
+		return AgentCompactionOutcome{
+			stage_applied:   stage_applied
+			tokens_before:   tokens_before
+			tokens_after:    tokens_now
+			ledger_rendered: ledger_text
+		}
+	}
+	// Stage 3: Shorten recent window to <= 6 messages & truncate remaining tool results to 2000 chars.
+	if msgs.len > agent_shorten_max_recent_msgs + 1 {
+		mut tail_start := msgs.len - agent_shorten_max_recent_msgs
+		for tail_start < msgs.len && msgs[tail_start].role == 'tool' {
+			tail_start++
+		}
+		mut shortened := []ImageAgentMessage{}
+		shortened << msgs[0]
+		if ledger_text.len > 0 {
+			shortened << ImageAgentMessage{
+				role:    'user'
+				content: ledger_text
+			}
+		}
+		if tail_start < msgs.len {
+			shortened << msgs[tail_start..]
+		}
+		msgs = shortened.clone()
+	}
+	for i := 0; i < msgs.len; i++ {
+		if msgs[i].role == 'tool' && msgs[i].content.len > agent_shorten_tool_result_chars {
+			msgs[i] = ImageAgentMessage{
+				role:         msgs[i].role
+				tool_call_id: msgs[i].tool_call_id
+				content:      cut_agent_text_preserving_boundary(msgs[i].content,
+					agent_shorten_tool_result_chars, '[truncated tool result]')
+			}
+		}
+	}
+	tokens_now = sys_prompt_tokens + estimate_messages_tokens(msgs)
+	c.cooldown_until_turn = current_turn + agent_compaction_cooldown_turns
+	return AgentCompactionOutcome{
+		stage_applied:   3
+		tokens_before:   tokens_before
+		tokens_after:    tokens_now
+		ledger_rendered: ledger_text
+	}
+}
+
+// Stage 4: Dynamic overflow / silent-truncation recovery.
+fn (mut c AgentContextCompactor) recover_from_overflow(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int, stated_limit int) AgentCompactionOutcome {
+	est := sys_prompt_tokens + estimate_messages_tokens(msgs)
+	if stated_limit > 0 && stated_limit < c.context_window {
+		c.context_window = stated_limit
+	} else {
+		shrunk := int(math.floor(f64(est) * 0.90))
+		if shrunk > 2048 && shrunk < c.context_window {
+			c.context_window = shrunk
+		}
+	}
+	c.overflow_stage++
+	if c.overflow_stage >= 3 {
+		return AgentCompactionOutcome{
+			stage_applied: 4
+			tokens_before: est
+			tokens_after:  est
+			should_stop:   true
+		}
+	}
+	// Bypass cooldown during emergency overflow recovery.
+	c.cooldown_until_turn = 0
+	res := c.compact_messages(mut msgs, sys_prompt_tokens, current_turn)
+	return AgentCompactionOutcome{
+		stage_applied:   if res.stage_applied > 0 { res.stage_applied } else { 4 }
+		tokens_before:   est
+		tokens_after:    res.tokens_after
+		ledger_rendered: res.ledger_rendered
+		should_stop:     false
+	}
+}
+
+const image_agent_max_kept_vision_frames = 6
+const image_agent_grounding_every_edits = 3
+const image_agent_grounding_every_turns = 8
+
+fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
+	active_arch := lookup_image_model_arch(s.active_model)
+	arch_guidance := prompt_assist_arch_guidance(active_arch)
+	mut model_defaults_note := ''
+	if s.active_model.trim_space().len > 0 {
+		defs := recommended_image_defaults(s.active_model, active_arch)
+		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, native_base_px=${defs.native_base_px}, max_recommended_px=${defs.max_recommended_px}. ' +
+			'run_diffusion_edit defaults to current canvas dimensions unless width/height are passed (snapped to model stride and capped at max_recommended_px). ' +
+			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
+	}
+	mut orig_goal_note := ''
+	orig_goal_clean := sanitize_agent_history_text(s.original_goal, 600)
+	latest_msg_goal := latest_agent_user_message_text_locked(s)
+	if orig_goal_clean.len > 0 && orig_goal_clean != latest_msg_goal {
+		orig_goal_note = ' Earlier goal context (prioritize the latest user message if it changes direction): ${orig_goal_clean}.'
+	}
+	mut layers_note := ''
+	if s.client_layers_sum.len > 0 {
+		compact := compact_client_layers_summary(s.client_layers_json)
+		layers_note = if compact.len > 0 {
+			' Live client layers (${s.client_layers_sum}): [${compact}].'
+		} else {
+			' Live client layers: ${s.client_layers_sum}.'
+		}
+	}
+	mut avail_tools := 'list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill, batch'
+	if enable_web_search {
+		avail_tools += ', web_search'
+	}
+	if enable_web_fetch {
+		avail_tools += ', web_fetch'
+	}
+	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
+		'Available tools: ${avail_tools}. ' +
+		'${agent_skills_prompt_summary(s.client_skills_json)} ' +
+		'Layer & state workflow: distinguish server pixel checkpoints (S1..Sn, sequential server-side pixel snapshots that server edits chain off) from client composite layers (L0..Ln, interactive UI layers edited via run_layer_ops). inspect_layer_stack returns both client_layers (L0..Ln) and staged server checkpoints (S1..Sn); inspect studio_state returned on every mutating tool call to verify active checkpoint, selection, and mask state. Use run_layer_ops for client-side layer stack CRUD (L0..Ln) and control_studio(action="flatten") to merge client layers. ' +
+		'Rollback, retry & mask clearing: undo/redo is client-side via control_studio(action="undo"|"redo"). NEVER stack another run_diffusion_edit on top of a broken or drifted diffusion checkpoint — use run_diffusion_edit(source_layer_id="base") for a clean retry from the base image without stacking artifacts, or control_studio(action="undo") for client-side rollback. Clear stale masks/selections before global passes using control_studio(action="clear_mask") and sel.modify(mode="clear"). ' +
+		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets listed as compatible with active_arch (including universal ControlNets marked compatible for active_arch). ' +
+		'Run deterministic cleanup, tone, geometry, and alignment ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) before diffusion; save run_upscale_detail for the final pass. ' +
+		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale masks/selections via control_studio(action="clear_mask") / sel.modify(mode="clear") before global passes. ' +
+		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
+		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
+		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
+		'Tool visual previews arrive at adaptive resolution (<=${image_agent_max_preview_dim}px / <=1.3MP for active images, <=${image_agent_max_thumb_dim}px for masks/previews) in the follow-up message after tool execution. ' +
+		'Visual verification & grounding: actively verify edits using inspect_result — use region=[x0,y0,x1,y1] for native-res zoom on seams, faces, hands, text, or fine details; diff_overlay=true to visualize exact changed pixels and mask leakage; and layer_ids=["base","S1",...] for a rapid multi-layer sweep. ' +
+		'Check the returned pixel-diff metrics (is_noop, changed_pct, changed_bbox, changed_outside_mask_pct): if is_noop is true or changed_outside_mask_pct shows unwanted mask leakage, fix it before finishing. ' +
+		'NEVER claim an edit succeeded without verifying the visual output against the original reference (silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and zero unrequested drift). ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${layers_note}${model_defaults_note}${orig_goal_note} ' +
+		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
+		'If the instruction is ambiguous, call ask_user with concise options.'
+}
+
+fn resolve_agent_grounding_thresholds(s &ImageAgentSession) (int, int) {
+	edits_thr := if s.grounding_every_edits > 0 {
+		s.grounding_every_edits
+	} else {
+		image_agent_grounding_every_edits
+	}
+	turns_thr := if s.grounding_every_turns > 0 {
+		s.grounding_every_turns
+	} else {
+		image_agent_grounding_every_turns
+	}
+	return edits_thr, turns_thr
+}
+
+fn agent_grounding_required(s &ImageAgentSession) bool {
+	if s.edits_since_inspect <= 0 {
+		return false
+	}
+	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
+	return s.edits_since_inspect >= edits_thr || s.turns_since_inspect >= turns_thr
+}
+
+fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
+	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
+	msg := 'Grounding checkpoint: call inspect_result (omit layer_id or pass "base") to compare the current output against the original reference and user goal, then continue working toward the original goal (do not stop or treat this as a fatal error).'
+	return ImageAgentToolOutcome{
+		ok:          false
+		error_code:  'grounding_required'
+		result_json: '{"ok":false,"error_code":"grounding_required","edits_since_inspect":${s.edits_since_inspect},"turns_since_inspect":${s.turns_since_inspect},"grounding_every_edits":${edits_thr},"grounding_every_turns":${turns_thr},"next_action":"inspect_result","message":${jstr(msg)}}'
+		summary:     msg
+	}
+}
+
+fn latest_agent_user_message_text_locked(s &ImageAgentSession) string {
+	for i := s.messages.len - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.role == 'user' && m.images.len == 0 {
+			txt := m.content.trim_space()
+			if txt.len > 0 && !is_synthetic_vision_message(txt) {
+				return txt
+			}
+		} else if m.role == 'user' && m.images.len > 0 {
+			txt := strip_synthetic_vision_paragraphs(m.content)
+			if txt.len > 0 {
+				return txt
+			}
+		}
+	}
+	return ''
+}
+
+fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
+	latest := latest_agent_user_message_text_locked(s)
+	if latest.len > 0 {
+		return sanitize_agent_history_text(latest, 200)
+	}
+	return sanitize_agent_history_text(s.original_goal, 200)
+}
+
+fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
+	goal := latest_agent_user_goal_locked(s)
+	if outcome.preview_layer_id == 'sweep' && outcome.extra_visuals.len > 0 {
+		lead := if goal.len > 0 {
+			'Grounding check — multi-layer sweep compared against the user goal: ${goal}'
+		} else {
+			'Grounding check — multi-layer visual sweep:'
+		}
+		return outcome.extra_visuals.clone(), lead
+	}
+	mut out := []ImageAgentAttachment{}
+	if outcome.preview_ref_thumb_b64.len > 0 {
+		out << ImageAgentAttachment{
+			b64:   outcome.preview_ref_thumb_b64
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of original reference (${s.base_width}x${s.base_height}):'
+		}
+	}
+	if outcome.preview_thumb_b64.len > 0 {
+		out << ImageAgentAttachment{
+			b64:   outcome.preview_thumb_b64
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of current output (${outcome.preview_layer_id}, full ${outcome.preview_dims}):'
+		}
+	}
+	for ev in outcome.extra_visuals {
+		if ev.b64.len > 0 {
+			out << ev
+		}
+	}
+	lead := if goal.len > 0 {
+		'Grounding check — compare the original reference and current output against the user goal: ${goal}'
+	} else {
+		'Grounding check — compare the original reference and current output:'
+	}
+	return out, lead
+}

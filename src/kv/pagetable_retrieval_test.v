@@ -505,4 +505,32 @@ fn test_vmm_tx_layer_page_bytes_codecs_geometry_and_defaults() {
 	assert compute_vmm_pool_bytes(.fp16, -1, 64, 1, 1, 64) == u64(0)
 	assert compute_vmm_pool_bytes(.fp16, 4, -1, 1, 1, 64) == u64(0)
 	assert compute_vmm_pool_bytes(.fp16, 4, 64, 1, 1, 64) == u64(4 * 64 * 256)
+
+	// vmm_tx_layer_budget: zero max_slabs or zero slab_bytes must not cap total to 0
+	// (kills > -> >= mutants on max_slabs and slab_bytes).
+	mut pt_b := new_page_table(16, 256, false, false)
+	defer {
+		pt_b.close_pools()
+	}
+	pt_b.kv_codec = .fp16
+	pt_b.vmm_num_kv_layers = 2
+	pt_b.vmm_num_kv_heads = 4
+	pt_b.vmm_head_dim = 256
+	pb := pt_b.vmm_tx_layer_page_bytes()
+	assert pb == u64(1048576)
+	pt_b.vmm_pool = ElasticVmmPool{
+		max_slabs:  0
+		slab_bytes: u64(2 * 1024 * 1024)
+	}
+	assert pt_b.vmm_tx_layer_budget(pb) == u64(16 * 1024 * 1024)
+	pt_b.vmm_pool = ElasticVmmPool{
+		max_slabs:  4
+		slab_bytes: 0
+	}
+	assert pt_b.vmm_tx_layer_budget(pb) == u64(16 * 1024 * 1024)
+	pt_b.vmm_pool = ElasticVmmPool{
+		max_slabs:  4
+		slab_bytes: u64(2 * 1024 * 1024)
+	}
+	assert pt_b.vmm_tx_layer_budget(pb) == u64(4 * 1024 * 1024)
 }

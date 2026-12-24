@@ -544,3 +544,34 @@ fn test_pyramid_kv_workload_preserves_deep_layer_budget_pages() {
 	restored := pt.restore_prefix_from_host(pt.pages[v4].phash, false) or { panic(err) }
 	assert pt.pages[restored].data == original[v4]
 }
+
+fn test_evict_lru_and_cold_page_respect_fence_and_protect_seq_ids() {
+	mut pt := new_page_table(4, 4, false, false)
+	pt.append_tokens_kv(1, [u32(1), 2, 3, 4]) or { panic(err) }
+	pt.append_tokens_kv(2, [u32(5), 6, 7, 8]) or { panic(err) }
+	pid1 := pt.seq_pages[1][0]
+	pid2 := pt.seq_pages[2][0]
+	pt.pages[pid1].last_access = 1
+	pt.pages[pid2].last_access = 100
+
+	// Fence both pages: neither evict_lru_to_ram nor find_cold_vram_page may bypass fence retirement.
+	assert pt.tag_page_fence_epoch(pid1, 10)
+	assert pt.tag_page_fence_epoch(pid2, 10)
+	if _ := pt.find_cold_vram_page() {
+		assert false, 'find_cold_vram_page must skip non-retired fenced pages'
+	}
+	if _ := pt.evict_lru_to_ram() {
+		assert false, 'evict_lru_to_ram must skip non-retired fenced pages'
+	}
+
+	// Retire epoch 10, then protect seq 1: only seq 2 may be demoted.
+	_ = pt.advance_page_fence_epoch(10)
+	ev := pt.evict_lru_to_ram_excluding([1]) or { panic(err) }
+	assert ev == pid2
+	assert pt.pages[pid1].tier == .vram
+	// With seq 1 protected and seq 2 already in RAM, no evictable page remains.
+	if _ := pt.evict_vram_gdsf_to_ram_excluding(GdsfEvictConfig{}, [1]) {
+		assert false, 'evict_vram_gdsf_to_ram_excluding must never demote protected seq 1'
+	}
+	assert pt.pages[pid1].tier == .vram
+}

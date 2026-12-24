@@ -107,6 +107,7 @@ fn main() {
 	mut c4 := []string{}
 	mut c5 := []string{}
 	mut c6 := []string{}
+	mut c7 := []string{}
 	if files.len > 0 {
 		scanned := load_scanned_files(files, root)
 		check_shadow_wiring(scanned, mut c1)
@@ -116,6 +117,8 @@ fn main() {
 		check_write_only_fields(scanned, mut c5)
 		c5.sort()
 		check_dry_run_facade(scanned, mut c6)
+		check_nil_pointer_dispatch_facade(scanned, mut c7)
+		c7.sort()
 	}
 	println('=== anti_facade_gate.sh ===')
 	println('root: ${root} (files=${files.len})')
@@ -125,6 +128,7 @@ fn main() {
 	println('check4_synthetic_server_fixtures: ${c4.len}')
 	println('check5_write_only_last_fields: ${c5.len}')
 	println('check6_dry_run_facade: ${c6.len}')
+	println('check7_nil_pointer_dispatch_facade: ${c7.len}')
 	mut failed := false
 	if c1.len > 0 {
 		eprintln('[FAIL] CHECK 1 (shadow-state wiring facade):')
@@ -164,6 +168,13 @@ fn main() {
 	if c6.len > 0 {
 		eprintln('[FAIL] CHECK 6 (hardcoded dry_run: true / synthetic dry_run_* facade helper or call):')
 		for h in c6 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c7.len > 0 {
+		eprintln('[FAIL] CHECK 7 (nil-pointer dispatch facade: _ = dispatch_* with 0 device-pointer assignments):')
+		for h in c7 {
 			eprintln(h)
 		}
 		failed = true

@@ -205,11 +205,32 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'xform.liquify', family: 'xform'
-			modes: ['push', 'bloat', 'pinch', 'swirl', 'twirl']
-			numeric_params: ['cx', 'cy', 'dx', 'dy', 'radius', 'strength']
+			modes: ['push', 'bloat', 'pinch', 'swirl', 'twirl', 'reconstruct', 'field', 'twirl_ccw']
+			numeric_params: ['cx', 'cy', 'dx', 'dy', 'radius', 'strength', 'pressure', 'density', 'field']
 			top_level_fields: ['strokes']
 			server_exec: true
 			summary: 'Displacement-field liquify warp strokes.'
+		},
+		ImageOpSchemaSpec{
+			op: 'xform.mesh_warp', family: 'xform'
+			modes: ['none', 'identity', 'arc', 'bulge', 'flag', 'wave', 'fish', 'rise', 'inflate', 'twist']
+			numeric_params: ['bend', 'subdiv']
+			top_level_fields: ['points']
+			server_exec: true
+			summary: '4x4 bicubic Bezier patch mesh warp with anti-seam triangle overlap.'
+		},
+		// Cleanup / Inpainting family (server GPU/SIMD executable)
+		ImageOpSchemaSpec{
+			op: 'clean.content_aware_fill', family: 'clean'
+			numeric_params: ['patch_size', 'patch', 'color_adapt']
+			server_exec: true
+			summary: 'Multi-scale PatchMatch content-aware hole fill with Gaussian EM voting.'
+		},
+		ImageOpSchemaSpec{
+			op: 'clean.spot_heal', family: 'clean'
+			numeric_params: ['radius', 'hardness']
+			server_exec: true
+			summary: 'Hierarchical push-pull spot healing with Jacobi smoothing and texture transfer.'
 		},
 		// Draw / Retouch family
 		ImageOpSchemaSpec{

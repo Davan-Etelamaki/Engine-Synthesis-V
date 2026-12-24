@@ -302,6 +302,75 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	assert plan.edit_quantiles.strength_max <= 1.0
 	assert plan.edit_quantiles.strength_min < plan.edit_quantiles.strength_max
 	assert plan.edit_quantiles.cfg_min >= 5.0 && plan.edit_quantiles.cfg_max <= 7.0
+	// Explicit in-quantile user values are preserved verbatim.
+	assert math.abs(f64(plan.stages[0].denoise) - 0.65) < 1e-6
+	assert math.abs(f64(plan.stages[0].cfg_scale) - 6.0) < 1e-6
+
+	// Out-of-range strength/cfg are clamped to empirical [2%..98%] quantiles.
+	plan_lo := build_edit_workflow_plan(ImageEditRequest{
+		base:      ImageGenRequest{
+			model:     'test-sdxl'
+			prompt:    'subtle touchup'
+			width:     512
+			height:    512
+			steps:     20
+			cfg_scale: f32(0.0)
+		}
+		image_b64: 'AAAA'
+		strength:  f32(0.05)
+	}, .sdxl) or { panic(err) }
+	assert math.abs(f64(plan_lo.stages[0].denoise - plan_lo.edit_quantiles.strength_min)) < 1e-6
+	assert math.abs(f64(plan_lo.stages[0].cfg_scale - plan_lo.edit_quantiles.cfg_min)) < 1e-6
+
+	plan_hi := build_edit_workflow_plan(ImageEditRequest{
+		base:      ImageGenRequest{
+			model:     'test-sdxl'
+			prompt:    'strong rework'
+			width:     512
+			height:    512
+			steps:     20
+			cfg_scale: f32(18.0)
+		}
+		image_b64: 'AAAA'
+		strength:  f32(1.0)
+	}, .sdxl) or { panic(err) }
+	assert math.abs(f64(plan_hi.stages[0].denoise - plan_hi.edit_quantiles.strength_max)) < 1e-6
+	assert math.abs(f64(plan_hi.stages[0].cfg_scale - plan_hi.edit_quantiles.cfg_max)) < 1e-6
+
+	// Distilled/turbo cfg_scale == 1.0 (CFG disabled) is preserved.
+	plan_distilled := build_edit_workflow_plan(ImageEditRequest{
+		base:      ImageGenRequest{
+			model:     'test-qwen'
+			prompt:    'turbo edit'
+			width:     512
+			height:    512
+			steps:     8
+			cfg_scale: f32(1.0)
+		}
+		image_b64: 'AAAA'
+		strength:  f32(0.65)
+	}, .qwen_image_21) or { panic(err) }
+	assert math.abs(f64(plan_distilled.stages[0].cfg_scale) - 1.0) < 1e-6
+
+	// Verify eval_dirty_tile_plan exposes drift_report and clamped_strength on DirtyTilePlan.
+	tp_hit := eval_dirty_tile_plan(128, 128, 'comp.clarity', {
+		'dirty_x': 16.0
+		'dirty_y': 16.0
+		'dirty_w': 64.0
+		'dirty_h': 64.0
+	}, 8)
+	assert tp_hit.tile_keys.len > 0
+	assert tp_hit.drift_report.pass_index == 1
+	assert tp_hit.clamped_strength >= VisualEditQuantileBounds{}.strength_min
+	assert tp_hit.clamped_strength <= VisualEditQuantileBounds{}.strength_max
+	tp_miss := eval_dirty_tile_plan(128, 128, 'comp.clarity', {
+		'dirty_x': 256.0
+		'dirty_y': 256.0
+		'dirty_w': 32.0
+		'dirty_h': 32.0
+	}, 8)
+	assert tp_miss.tile_keys.len == 0
+	assert tp_miss.drift_report.pass_index == 0
 
 	// Verify edit_graph.v dirty_propagate initializes drift_guard and tracks pass telemetry.
 	bounds := RectI{

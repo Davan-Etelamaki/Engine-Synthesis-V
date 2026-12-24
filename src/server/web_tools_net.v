@@ -48,6 +48,15 @@ fn has_unsafe_header_or_uri_bytes(s string) bool {
 	return false
 }
 
+fn is_safe_outbound_header_val(s string) bool {
+	for b in s.bytes() {
+		if b == `\r` || b == `\n` || b == 0 || (b < 0x20 && b != `\t`) || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 fn is_obfuscated_ip_literal(host string) bool {
 	mut h := host.trim_space().to_lower()
 	if h.ends_with('.') && h.len > 1 {
@@ -122,7 +131,7 @@ fn is_obfuscated_ip_literal(host string) bool {
 }
 
 fn parse_pinned_url_target(raw_url string, allowed_nets string) !PinnedUrlTarget {
-	u := raw_url.trim_space()
+	u := unwrap_and_normalize_fetch_url(raw_url)!
 	scheme_end := u.index('://') or {
 		return error('unsupported URL scheme (only http/https allowed)')
 	}
@@ -174,8 +183,9 @@ fn parse_pinned_url_target(raw_url string, allowed_nets string) !PinnedUrlTarget
 	if has_unsafe_header_or_uri_bytes(host) {
 		return error('invalid control/whitespace/non-ASCII character in URL host')
 	}
-	// Resolve once and validate ALL resolved addresses before pinning the first IP.
-	ips := resolve_host_ips(host)!
+	// Resolve once via partitioned lazy-expiry DNS cache + singleflight coalescing,
+	// and validate ALL resolved addresses before pinning the first IP.
+	ips := resolve_host_ips_cached(host)!
 	allowed := parse_allowed_nets(allowed_nets)
 	mut pinned_ip := ''
 	mut pinned_v6 := false
@@ -254,6 +264,9 @@ fn read_all_capped_ex(mut r io.Reader, max_bytes int, deadline_ns i64) !([]u8, b
 // eliminating DNS-rebinding TOCTOU while preserving Host header and TLS SNI/cert verification.
 fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, max_bytes int) !PinnedFetchResult {
 	target := parse_pinned_url_target(raw_url, allowed_nets)!
+	cache_key := '${target.scheme}://${target.host_header}${target.request_uri}'
+	mut http_cache := unsafe { global_http_fetch_cache }
+	cached_opt := http_cache.get(cache_key)
 	dial_addr := if target.is_v6 {
 		'[${target.pinned_ip}]:${target.port}'
 	} else {
@@ -267,15 +280,25 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 	}
 	conn.set_read_timeout(timeout)
 	conn.set_write_timeout(timeout)
-	mut req_sb := strings.new_builder(256)
+	req_nonce := next_rfc9421_nonce()
+	mut req_sb := strings.new_builder(320)
 	req_sb.write_string('GET ${target.request_uri} HTTP/1.1\r\n')
 	req_sb.write_string('Host: ${target.host_header}\r\n')
 	req_sb.write_string('User-Agent: ${user_agent}\r\n')
+	req_sb.write_string('X-ESV-Request-Nonce: ${req_nonce}\r\n')
+	if ce := cached_opt {
+		if ce.etag.len > 0 && is_safe_outbound_header_val(ce.etag) {
+			req_sb.write_string('If-None-Match: ${ce.etag}\r\n')
+		}
+		if ce.last_modified.len > 0 && is_safe_outbound_header_val(ce.last_modified) {
+			req_sb.write_string('If-Modified-Since: ${ce.last_modified}\r\n')
+		}
+	}
 	req_sb.write_string('Accept-Encoding: identity\r\n')
 	req_sb.write_string('Connection: close\r\n\r\n')
 	req_bytes := req_sb.str().bytes()
-	max_raw := max_bytes + 65536
-	mut raw_bytes := []u8{}
+	mut header_lines := []string{}
+	mut body_bytes := []u8{}
 	mut raw_truncated := false
 	if target.scheme == 'https' {
 		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
@@ -284,15 +307,60 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 		}
 		ssl_conn.connect(mut conn, target.host)!
 		ssl_conn.write(req_bytes)!
-		raw_bytes, raw_truncated = read_all_capped_ex(mut ssl_conn, max_raw, deadline_ns)!
+		header_lines = read_http_header_block_bounded(mut ssl_conn, http_max_header_line_bytes,
+			http_max_header_block_bytes, http_max_header_count, deadline_ns)!
+		body_bytes, raw_truncated = read_all_capped_ex(mut ssl_conn, max_bytes, deadline_ns)!
 	} else {
 		conn.write(req_bytes)!
-		raw_bytes, raw_truncated = read_all_capped_ex(mut conn, max_raw, deadline_ns)!
+		header_lines = read_http_header_block_bounded(mut conn, http_max_header_line_bytes,
+			http_max_header_block_bytes, http_max_header_count, deadline_ns)!
+		body_bytes, raw_truncated = read_all_capped_ex(mut conn, max_bytes, deadline_ns)!
 	}
-	if raw_bytes.len == 0 {
+	if header_lines.len == 0 {
 		return error('empty response from origin')
 	}
-	resp := http.parse_response(raw_bytes.bytestr())!
+	mut raw_resp_sb := strings.new_builder(header_lines.len * 32 + body_bytes.len + 8)
+	for hl in header_lines {
+		raw_resp_sb.write_string(hl)
+		raw_resp_sb.write_string('\r\n')
+	}
+	raw_resp_sb.write_string('\r\n')
+	raw_resp_sb.write_string(body_bytes.bytestr())
+	mut resp := http.parse_response(raw_resp_sb.str())!
+	mut resp_hdrs := map[string]string{}
+	for k in resp.header.keys() {
+		if v := resp.header.get_custom(k) {
+			resp_hdrs[k.to_lower()] = v
+		}
+	}
+	if resp.status_code == 304 {
+		if reval := http_cache.revalidate_304(cache_key, resp_hdrs) {
+			resp.status_code = reval.status_code
+			resp.body = reval.body
+			for k, v in reval.headers {
+				resp.header.set_custom(k, v) or {}
+			}
+			return PinnedFetchResult{
+				resp:      resp
+				truncated: reval.body.len > max_bytes
+			}
+		}
+	} else if resp.status_code == 200 && !raw_truncated {
+		etag := resp_hdrs['etag'] or { '' }
+		last_mod := resp_hdrs['last-modified'] or { '' }
+		if etag.len > 0 || last_mod.len > 0 {
+			http_cache.put(HttpCacheEntry{
+				url:           cache_key
+				status_code:   resp.status_code
+				headers:       resp_hdrs
+				body:          resp.body
+				etag:          etag
+				last_modified: last_mod
+				byte_size:     resp.body.len + cache_key.len
+				protected:     false
+			})
+		}
+	}
 	return PinnedFetchResult{
 		resp:      resp
 		truncated: raw_truncated || resp.body.len > max_bytes

@@ -304,7 +304,7 @@ __global__ __launch_bounds__(256) void mtp_lm_head_kernel(
         const uint4* h4 = reinterpret_cast<const uint4*>(h_row);
         const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
         for (int i = lane; i < vec_n; i += 32) {
-            const uint4 hv = __ldg(h4 + i);
+            const uint4 hv = h4[i];
             const uint4 wv = __ldcs(w4 + i);
             const half2* hp = reinterpret_cast<const half2*>(&hv);
             const half2* wp = reinterpret_cast<const half2*>(&wv);

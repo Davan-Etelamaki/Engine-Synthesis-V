@@ -841,6 +841,7 @@ fn (mut h Handler) handle_openai_decisions(req http.Request) http.Response {
 	budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },
 		false, RequestForwardExtras{
 		is_decision_only: true
+		request_id:       dec_id
 	})
 	return with_budget_headers(json_resp(.ok, body), budget)
 }

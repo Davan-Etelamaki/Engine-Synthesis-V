@@ -75,12 +75,21 @@ pub fn spill_decompress_rle(src []u8, expected_len int) ![]u8 {
 	return out
 }
 
+pub enum SpillFormat {
+	q4state
+	bf16_kv
+	cold_ckpt
+	odirect_ephemeral
+}
+
 pub struct SessionSpillInput {
 pub:
 	session_id        string
 	model_fingerprint string
 	token_ids         []u32
 	blocks            [][]u8
+	format            SpillFormat = .q4state
+	has_format        bool
 }
 
 pub struct SessionSpillRecord {
@@ -91,31 +100,66 @@ pub:
 	block_hashes      []u64
 	reconstructed     [][]u8
 	dedup_hits        int
+	format            SpillFormat = .q4state
 }
 
 pub struct SessionSpillVault {
 pub:
-	dir string
+	dir            string
+	default_format SpillFormat = .q4state
 pub mut:
-	block_store     map[u64][]u8 // deduped compressed blocks keyed by 64-bit block checksum
-	block_sha       map[u64][32]u8 // full SHA-256 digest to guard against 64-bit hash collisions
-	block_lens      map[u64]int
-	sessions        map[string]SessionSpillRecord
-	ephemeral_spill &UnlinkedKvSpillStore = unsafe { nil }
-	packed_index    PackedSortedIndex101
-	dedup_saved     u64
-	spilled         u64
-	restored        u64
+	block_store       map[u64][]u8 // deduped compressed blocks keyed by 64-bit block checksum
+	block_sha         map[u64][32]u8 // full SHA-256 digest to guard against 64-bit hash collisions
+	block_lens        map[u64]int
+	sessions          map[string]SessionSpillRecord
+	ephemeral_spill   &UnlinkedKvSpillStore = unsafe { nil }
+	packed_index      PackedSortedIndex101
+	residency         ParkableResidencyMachine = new_parkable_residency_machine(ResidencyPolicy{
+		hysteresis_ticks: 0
+		restore_cooldown: 0
+	})
+	residency_tick    u64
+	packed_index_hits u64
+	coalesced_io_runs u64
+	dedup_saved       u64
+	spilled           u64
+	restored          u64
 }
 
 pub fn new_session_spill_vault(dir string) SessionSpillVault {
 	return SessionSpillVault{
-		dir:         dir
-		block_store: map[u64][]u8{}
-		block_sha:   map[u64][32]u8{}
-		block_lens:  map[u64]int{}
-		sessions:    map[string]SessionSpillRecord{}
+		dir:            dir
+		default_format: .q4state
+		block_store:    map[u64][]u8{}
+		block_sha:      map[u64][32]u8{}
+		block_lens:     map[u64]int{}
+		sessions:       map[string]SessionSpillRecord{}
 	}
+}
+
+@[inline]
+fn make_spill_packed_key(h u64, blk_len int) PackedKey101 {
+	return PackedKey101{
+		offset: h & packed_key101_max_50bit
+		bank:   u64(blk_len) & packed_key101_max_50bit
+		side:   u8(h & u64(1))
+	}
+}
+
+fn (v &SessionSpillVault) has_packed_block_key(pk PackedKey101) bool {
+	rank := v.packed_index.rank_before(pk)
+	if rank >= v.packed_index.len {
+		return false
+	}
+	existing := v.packed_index.get(rank) or { return false }
+	return existing == pk
+}
+
+fn (mut v SessionSpillVault) index_packed_block_key(pk PackedKey101) {
+	if v.has_packed_block_key(pk) || v.packed_index.len >= packed_index101_max_keys {
+		return
+	}
+	_ = v.packed_index.apply_symdiff_atomic([pk]) or { v.packed_index.len }
 }
 
 fn spill_block_hash64(b []u8) u64 {
@@ -158,114 +202,169 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 	if inp.session_id.len == 0 {
 		return error('spill_session requires non-empty session_id')
 	}
+	fmt := if inp.has_format || inp.format != .q4state { inp.format } else { v.default_format }
 	mut hashes := []u64{cap: inp.blocks.len}
 	mut dedup_hits := 0
+	if v.residency.stats().resident_bytes > v.residency.policy.high_water_bytes {
+		v.residency_tick++
+		sweep := v.residency.sweep_pressure(v.residency_tick, 500)
+		if sweep.evicted > 0 {
+			for ev_id, _ in v.residency.evicted_ids.clone() {
+				if v.residency.unregister(ev_id) {
+					v.block_store.delete(ev_id)
+					v.block_sha.delete(ev_id)
+					v.block_lens.delete(ev_id)
+				}
+			}
+		}
+	}
 	for blk in inp.blocks {
 		full_sha := sha256_bytes32(blk)
 		mut h := u64(full_sha[0]) | (u64(full_sha[1]) << 8) | (u64(full_sha[2]) << 16) | (u64(full_sha[3]) << 24) | (u64(full_sha[4]) << 32) | (u64(full_sha[5]) << 40) | (u64(full_sha[6]) << 48) | (u64(full_sha[7]) << 56)
-		if h in v.block_store {
+		pk := make_spill_packed_key(h, blk.len)
+		in_packed := v.has_packed_block_key(pk)
+		if in_packed || h in v.block_store {
 			existing_sha := v.block_sha[h] or { [32]u8{} }
 			existing_len := v.block_lens[h] or { -1 }
-			if existing_len != blk.len || !sha256_equal(existing_sha, full_sha) {
+			if h !in v.block_store || existing_len != blk.len || !sha256_equal(existing_sha, full_sha) {
 				return error('SessionSpillVault 64-bit dedup hash collision detected for block 0x${h:016x}')
 			}
 			dedup_hits++
 			v.dedup_saved += u64(blk.len)
+			v.residency_tick++
+			v.residency.touch(h, v.residency_tick) or {}
+			if in_packed {
+				v.packed_index_hits++
+			} else {
+				v.index_packed_block_key(pk)
+			}
 		} else {
-			v.block_store[h] = spill_compress_rle(blk)
+			comp := spill_compress_rle(blk)
+			v.block_store[h] = comp
 			v.block_sha[h] = full_sha
 			v.block_lens[h] = blk.len
-		}
-		pk := PackedKey101{
-			offset: h & packed_key101_max_50bit
-			bank:   u64(blk.len) & packed_key101_max_50bit
-			side:   u8(h & u64(1))
-		}
-		rank := v.packed_index.rank_before(pk)
-		mut already_indexed := false
-		if rank < v.packed_index.len {
-			if existing := v.packed_index.get(rank) {
-				already_indexed = existing == pk
+			v.index_packed_block_key(pk)
+			if blk.len > 0 {
+				v.residency_tick++
+				t := v.residency_tick
+				comp_sz := if comp.len > 0 { u64(comp.len) } else { u64(1) }
+				if st := v.residency.state_of(h) {
+					if st == .evicted {
+						v.residency.unregister(h)
+					}
+				}
+				v.residency.register_resident(h, u64(blk.len), t) or {}
+				v.residency.mark_parkable(h, t) or {}
+				v.residency.park_compressed(h, comp_sz, t) or {}
 			}
-		}
-		if !already_indexed && v.packed_index.len < packed_index101_max_keys {
-			_ = v.packed_index.apply_symdiff_atomic([pk]) or { v.packed_index.len }
 		}
 		hashes << h
 	}
+	v.residency.verify_invariants()!
 	rec := SessionSpillRecord{
 		session_id:        inp.session_id
 		model_fingerprint: inp.model_fingerprint
 		token_ids:         inp.token_ids.clone()
 		block_hashes:      hashes
 		dedup_hits:        dedup_hits
+		format:            fmt
 	}
 	v.sessions[inp.session_id] = rec
 	v.spilled++
 	if v.dir.len > 0 && os.is_dir(v.dir) && is_safe_spill_id(inp.session_id)
 		&& inp.model_fingerprint.len > 0 && inp.blocks.len > 0 {
-		if inp.session_id.ends_with('_bf16kv') && inp.blocks[0].len > 0
-			&& inp.blocks[0].len % 4 == 0 {
-			n_f32 := inp.blocks[0].len / 4
-			mut f32_vals := []f32{len: n_f32}
-			unsafe {
-				C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
-			}
-			bf16_path := os.join_path(v.dir, '${inp.session_id}.bf16kv')
-			write_bf16_kv_spill_atomic(bf16_path, inp.model_fingerprint, inp.session_id,
-				1, n_f32, f32_vals) or {
-				eprintln('[session_spill] persist .bf16kv failed for ${inp.session_id}: ${err}')
-			}
-		} else if inp.session_id.ends_with('_ckpt') && inp.blocks[0].len > 0
-			&& inp.blocks[0].len % 4 == 0 {
-			n_f32 := inp.blocks[0].len / 4
-			mut f32_vals := []f32{len: n_f32}
-			unsafe {
-				C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
-			}
-			toks := if inp.token_ids.len > 0 && n_f32 % inp.token_ids.len == 0 {
-				inp.token_ids
-			} else {
-				[u32(0)]
-			}
-			ckpt_spec := ColdSessionCkptSpec{
-				model_fp:     inp.model_fingerprint
-				session_id:   inp.session_id
-				num_layers:   1
-				num_kv_heads: 1
-				head_dim:     u32(n_f32 / toks.len)
-				seq_len:      u32(toks.len)
-				rope_layout:  .neox
-				flags:        cold_ckpt_flag_bf16_gist
-			}
-			ckpt_path := os.join_path(v.dir, '${inp.session_id}.ckpt')
-			write_cold_session_ckpt_atomic(ckpt_path, ckpt_spec, toks, f32_vals) or {
-				eprintln('[session_spill] persist .ckpt failed for ${inp.session_id}: ${err}')
-			}
-		} else if inp.session_id.ends_with('_odirect') {
-			if v.ephemeral_spill == unsafe { nil } {
-				v.ephemeral_spill = open_unlinked_kv_spill_store(UnlinkedKvSpillConfig{
-					dir: v.dir
-				}) or {
-					eprintln('[session_spill] open unlinked spill failed for ${inp.session_id}: ${err}')
-					unsafe { nil }
+		match fmt {
+			.bf16_kv {
+				if inp.blocks[0].len > 0 && inp.blocks[0].len % 4 == 0 {
+					n_f32 := inp.blocks[0].len / 4
+					mut f32_vals := []f32{len: n_f32}
+					unsafe {
+						C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
+					}
+					bf16_path := os.join_path(v.dir, '${inp.session_id}.bf16kv')
+					write_bf16_kv_spill_atomic(bf16_path, inp.model_fingerprint, inp.session_id,
+						1, n_f32, f32_vals) or {
+						eprintln('[session_spill] persist .bf16kv failed for ${inp.session_id}: ${err}')
+					}
 				}
 			}
-			if v.ephemeral_spill != unsafe { nil } {
-				mut page_offs := []u64{len: inp.blocks.len}
-				for bi := 0; bi < inp.blocks.len; bi++ {
-					page_offs[bi] = u64(bi) * kv_spill_page_align_bytes
-				}
-				_ = coalesce_aligned_page_runs(page_offs, kv_spill_page_align_bytes) or { []KvPageRun{} }
-				prefix_id := spill_block_hash64(inp.session_id.bytes())
-				v.ephemeral_spill.spill_prefix_layers(prefix_id, inp.blocks) or {
-					eprintln('[session_spill] ephemeral O_DIRECT spill failed for ${inp.session_id}: ${err}')
+			.cold_ckpt {
+				if inp.blocks[0].len > 0 && inp.blocks[0].len % 4 == 0 {
+					n_f32 := inp.blocks[0].len / 4
+					mut f32_vals := []f32{len: n_f32}
+					unsafe {
+						C.memcpy(f32_vals.data, inp.blocks[0].data, u64(inp.blocks[0].len))
+					}
+					toks := if inp.token_ids.len > 0 && n_f32 % inp.token_ids.len == 0 {
+						inp.token_ids
+					} else {
+						[u32(0)]
+					}
+					ckpt_spec := ColdSessionCkptSpec{
+						model_fp:     inp.model_fingerprint
+						session_id:   inp.session_id
+						num_layers:   1
+						num_kv_heads: 1
+						head_dim:     u32(n_f32 / toks.len)
+						seq_len:      u32(toks.len)
+						rope_layout:  .neox
+						flags:        cold_ckpt_flag_bf16_gist
+					}
+					ckpt_path := os.join_path(v.dir, '${inp.session_id}.ckpt')
+					write_cold_session_ckpt_atomic(ckpt_path, ckpt_spec, toks, f32_vals) or {
+						eprintln('[session_spill] persist .ckpt failed for ${inp.session_id}: ${err}')
+					}
 				}
 			}
-		} else {
-			q4_path := os.join_path(v.dir, '${inp.session_id}.q4state')
-			write_q4state_vault_blocks(q4_path, inp.model_fingerprint, '', 'v1', inp.token_ids, inp.blocks) or {
-				eprintln('[session_spill] persist .q4state failed for ${inp.session_id}: ${err}')
+			.odirect_ephemeral {
+				if v.ephemeral_spill == unsafe { nil } {
+					v.ephemeral_spill = open_unlinked_kv_spill_store(UnlinkedKvSpillConfig{
+						dir: v.dir
+					}) or {
+						eprintln('[session_spill] open unlinked spill failed for ${inp.session_id}: ${err}')
+						unsafe { nil }
+					}
+				}
+				if v.ephemeral_spill != unsafe { nil } {
+					base_off := align4k(v.ephemeral_spill.next_offset)
+					mut page_offs := []u64{len: inp.blocks.len}
+					for bi := 0; bi < inp.blocks.len; bi++ {
+						page_offs[bi] = base_off + u64(bi) * kv_spill_page_align_bytes
+					}
+					runs := coalesce_aligned_page_runs(page_offs, kv_spill_page_align_bytes) or {
+						eprintln('[session_spill] coalesce_aligned_page_runs failed for ${inp.session_id}: ${err}')
+						[]KvPageRun{}
+					}
+					if runs.len > 0 {
+						mut ordered_blocks := [][]u8{cap: inp.blocks.len}
+						for run in runs {
+							if run.byte_len == u64(run.page_indices.len) * kv_spill_page_align_bytes {
+								for idx in run.page_indices {
+									if idx >= 0 && idx < inp.blocks.len {
+										ordered_blocks << inp.blocks[idx]
+									}
+								}
+							}
+						}
+						if ordered_blocks.len == inp.blocks.len {
+							v.coalesced_io_runs += u64(runs.len)
+							prefix_id := spill_block_hash64(inp.session_id.bytes())
+							handle := v.ephemeral_spill.spill_prefix_layers(prefix_id, ordered_blocks) or {
+								eprintln('[session_spill] ephemeral O_DIRECT spill failed for ${inp.session_id}: ${err}')
+								KvSpillPrefixHandle{}
+							}
+							if handle.coalesced_runs == 0 {
+								eprintln('[session_spill] ephemeral O_DIRECT spill produced zero runs for ${inp.session_id}')
+							}
+						}
+					}
+				}
+			}
+			.q4state {
+				q4_path := os.join_path(v.dir, '${inp.session_id}.q4state')
+				write_q4state_vault_blocks(q4_path, inp.model_fingerprint, '', 'v1', inp.token_ids, inp.blocks) or {
+					eprintln('[session_spill] persist .q4state failed for ${inp.session_id}: ${err}')
+				}
 			}
 		}
 	}
@@ -295,7 +394,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 		}
 		mut blocks := [][]u8{cap: rec.block_hashes.len}
 		mut restored_from_ephemeral := false
-		if rec.session_id.ends_with('_odirect') && v.ephemeral_spill != unsafe { nil } {
+		if rec.format == .odirect_ephemeral && v.ephemeral_spill != unsafe { nil } {
 			prefix_id := spill_block_hash64(rec.session_id.bytes())
 			if layers := v.ephemeral_spill.restore_prefix_layers(prefix_id) {
 				blocks = layers.clone()
@@ -310,7 +409,13 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				if spill_block_hash64(raw) != h {
 					return error('corrupt dedup block 0x${h:016x} detected during boot restore')
 				}
+				v.residency_tick++
+				v.residency.restore(h, v.residency_tick) or {}
+				pinned_cnt := v.residency.pin(h) or { u32(0) }
 				blocks << raw
+				if pinned_cnt > 0 {
+					_ = v.residency.unpin(h) or { u32(0) }
+				}
 			}
 		}
 		out << SessionSpillRecord{
@@ -320,6 +425,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			block_hashes:      rec.block_hashes.clone()
 			reconstructed:     blocks
 			dedup_hits:        rec.dedup_hits
+			format:            rec.format
 		}
 		v.restored++
 	}
@@ -355,6 +461,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 					v.block_store[h] = spill_compress_rle(blk)
 					v.block_sha[h] = full_sha
 					v.block_lens[h] = blk.len
+					v.index_packed_block_key(make_spill_packed_key(h, blk.len))
 				}
 				block_hashes << h
 				reconstructed << blk
@@ -369,6 +476,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				block_hashes:      block_hashes
 				reconstructed:     reconstructed
 				dedup_hits:        0
+				format:            .q4state
 			}
 			v.sessions[sid] = SessionSpillRecord{
 				session_id:        sid
@@ -376,6 +484,53 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				token_ids:         toks.clone()
 				block_hashes:      block_hashes.clone()
 				dedup_hits:        0
+				format:            .q4state
+			}
+			out << restored_rec
+			v.restored++
+		}
+		for fname in entries {
+			if !fname.ends_with('.bf16kv') {
+				continue
+			}
+			sid := fname.trim_string_right('.bf16kv')
+			if !is_safe_spill_id(sid) || sid in v.sessions {
+				continue
+			}
+			bf16_path := os.join_path(v.dir, fname)
+			bf_data := read_bf16_kv_spill_verified(bf16_path, expected_model_fp, sid) or {
+				continue
+			}
+			mut raw_bytes := []u8{len: bf_data.fp32_values.len * 4}
+			if raw_bytes.len > 0 {
+				unsafe {
+					C.memcpy(raw_bytes.data, bf_data.fp32_values.data, u64(raw_bytes.len))
+				}
+			}
+			full_sha := sha256_bytes32(raw_bytes)
+			h := read_u64_le(full_sha[..], 0)
+			if h !in v.block_store {
+				v.block_store[h] = spill_compress_rle(raw_bytes)
+				v.block_sha[h] = full_sha
+				v.block_lens[h] = raw_bytes.len
+				v.index_packed_block_key(make_spill_packed_key(h, raw_bytes.len))
+			}
+			restored_rec := SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         []u32{}
+				block_hashes:      [h]
+				reconstructed:     [raw_bytes]
+				dedup_hits:        0
+				format:            .bf16_kv
+			}
+			v.sessions[sid] = SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         []u32{}
+				block_hashes:      [h]
+				dedup_hits:        0
+				format:            .bf16_kv
 			}
 			out << restored_rec
 			v.restored++
@@ -389,14 +544,17 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				continue
 			}
 			ckpt_path := os.join_path(v.dir, fname)
+			hdr_spec := read_cold_session_ckpt_header_spec(ckpt_path) or {
+				continue
+			}
 			ckpt := read_cold_session_ckpt_verified(ckpt_path, ColdSessionCkptSpec{
 				model_fp:     expected_model_fp
 				session_id:   sid
-				num_layers:   1
-				num_kv_heads: 1
-				head_dim:     1
-				seq_len:      0
-				rope_layout:  .neox
+				num_layers:   hdr_spec.num_layers
+				num_kv_heads: hdr_spec.num_kv_heads
+				head_dim:     hdr_spec.head_dim
+				seq_len:      hdr_spec.seq_len
+				rope_layout:  hdr_spec.rope_layout
 			}) or {
 				continue
 			}
@@ -411,6 +569,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			v.block_store[h] = spill_compress_rle(raw_bytes)
 			v.block_sha[h] = full_sha
 			v.block_lens[h] = raw_bytes.len
+			v.index_packed_block_key(make_spill_packed_key(h, raw_bytes.len))
 			restored_rec := SessionSpillRecord{
 				session_id:        sid
 				model_fingerprint: expected_model_fp
@@ -418,6 +577,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				block_hashes:      [h]
 				reconstructed:     [raw_bytes]
 				dedup_hits:        0
+				format:            .cold_ckpt
 			}
 			v.sessions[sid] = SessionSpillRecord{
 				session_id:        sid
@@ -425,6 +585,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				token_ids:         ckpt.token_ids.clone()
 				block_hashes:      [h]
 				dedup_hits:        0
+				format:            .cold_ckpt
 			}
 			out << restored_rec
 			v.restored++

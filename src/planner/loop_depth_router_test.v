@@ -229,4 +229,7 @@ fn test_planner_compute_plan_and_bottleneck_loop_routed_wiring() {
 	}
 	an := analyze_bottlenecks(hw, wp, '', '', 'loop_routed') or { panic(err) }
 	assert an.warnings.any(it.contains('loop_routed selected depth='))
+	assert an.routed_loop_depth >= 1 && an.routed_loop_depth <= 4
+	txt := format_bottleneck_report(an, []ReconciliationRow{})
+	assert txt.contains('LoopDepth: ${an.routed_loop_depth}')
 }

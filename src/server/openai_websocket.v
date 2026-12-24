@@ -28,6 +28,7 @@ struct WsFrame {
 
 @[heap]
 struct WsResponsesSession {
+	req            http.Request
 mut:
 	write_mu       sync.Mutex
 	state_mu       sync.Mutex
@@ -379,7 +380,7 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 			else {}
 		}
 	}
-	prep := h.prepare_responses_prompt(req_map, local_snap, false) or {
+	prep := h.prepare_responses_prompt_for_req(sess.req, req_map, local_snap, false) or {
 		if store_false {
 			sess.evict_lane_state(stream_id)
 		}
@@ -442,6 +443,7 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 			output_tokens:        0
 			instructions:         prep.sys_instructions
 			previous_response_id: prep.previous_response_id
+			owner_key_hash:       prep.owner_key_hash
 			stored:               prep.store_flag
 		}
 		sess.record_local(stream_id, rec)
@@ -490,6 +492,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 	conn.set_read_timeout(ws_idle_read_timeout)
 
 	mut sess := &WsResponsesSession{
+		req:           req
 		local_store:   map[string]StoredResponse{}
 		local_order:   []string{}
 		lane_last_ids: map[string][]string{}

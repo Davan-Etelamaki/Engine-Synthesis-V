@@ -664,16 +664,6 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 			return error('tiled_upscale.denoise must be finite in (0.0, 1.0], got ${req.tiled_upscale.denoise}')
 		}
 	}
-	has_mask := req.mask_b64.trim_space().len > 0
-	default_kind := if has_mask { StageKind.inpaint } else { StageKind.img2img }
-	plan := validate_and_finalize_workflow(req.base, arch, true, has_mask, default_kind,
-		req.strength)!
-	eff_refs := if req.reference_images_b64.len > 0 {
-		req.reference_images_b64.clone()
-	} else {
-		plan.reference_images_b64.clone()
-	}
-	validate_reference_images_b64(eff_refs)!
 	presets := builtin_task_mode_presets()
 	mut strength_samples := []f64{cap: presets.len}
 	mut cfg_samples := []f64{cap: presets.len}
@@ -690,11 +680,158 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 		0.5,
 		0.85,
 	])!
+	clamped_strength := clamp_f32_range(req.strength, edit_quantiles.strength_min,
+		edit_quantiles.strength_max)
+	has_mask := req.mask_b64.trim_space().len > 0
+	default_kind := if has_mask { StageKind.inpaint } else { StageKind.img2img }
+	plan := validate_and_finalize_workflow(req.base, arch, true, has_mask, default_kind,
+		clamped_strength)!
+	mut clamped_stages := []WorkflowStage{cap: plan.stages.len}
+	for s in plan.stages {
+		eff_denoise := clamp_f32_range(s.denoise, edit_quantiles.strength_min,
+			edit_quantiles.strength_max)
+		// Preserve cfg_scale == 1.0 (distilled / CFG-disabled mode); clamp active or zero CFG to empirical [2%..98%] quantiles.
+		eff_cfg := if s.cfg_scale != 1.0 {
+			clamp_f32_range(s.cfg_scale, edit_quantiles.cfg_min, edit_quantiles.cfg_max)
+		} else {
+			s.cfg_scale
+		}
+		clamped_stages << WorkflowStage{
+			...s
+			denoise:   eff_denoise
+			cfg_scale: eff_cfg
+		}
+	}
+	eff_refs := if req.reference_images_b64.len > 0 {
+		req.reference_images_b64.clone()
+	} else {
+		plan.reference_images_b64.clone()
+	}
+	validate_reference_images_b64(eff_refs)!
 	return WorkflowPlan{
 		...plan
+		stages:               clamped_stages
 		reference_images_b64: eff_refs
 		soft_blend:           req.soft_blend
 		tiled_upscale:        req.tiled_upscale
 		edit_quantiles:       edit_quantiles
 	}
+}
+
+// WorkflowFilterKind selects a classical deterministic image filter for workflow post/pre-processing.
+pub enum WorkflowFilterKind {
+	erode
+	dilate
+	open
+	close
+	median
+	kuwahara
+	lindeberg_gaussian
+	box_blur_3pass
+}
+
+// apply_workflow_image_filter_u8 runs a deterministic classical image filter over an 8-bit image
+// (van Herk morphology, Huang sliding-histogram median, integral-image Kuwahara, Lindeberg
+// exact discrete Gaussian, or 3-pass box blur).
+pub fn apply_workflow_image_filter_u8(pixels []u8, width int, height int, channels int, kind WorkflowFilterKind, radius int, sigma f64) ![]u8 {
+	validate_u8_image_dims(pixels, width, height, channels)!
+	match kind {
+		.erode {
+			return morph_erode_u8(pixels, width, height, channels, radius)
+		}
+		.dilate {
+			return morph_dilate_u8(pixels, width, height, channels, radius)
+		}
+		.open {
+			return morph_open_u8(pixels, width, height, channels, radius)
+		}
+		.close {
+			return morph_close_u8(pixels, width, height, channels, radius)
+		}
+		.median {
+			return huang_median_filter_u8(pixels, width, height, channels, radius)
+		}
+		.kuwahara {
+			return kuwahara_filter_u8(pixels, width, height, channels, radius)
+		}
+		.lindeberg_gaussian, .box_blur_3pass {
+			mut fbuf := []f32{len: pixels.len}
+			for i, b in pixels {
+				fbuf[i] = f32(b) / 255.0
+			}
+			blurred := if kind == .lindeberg_gaussian {
+				lindeberg_gaussian_blur_f32(fbuf, width, height, channels, sigma)!
+			} else {
+				box_blur_3pass_f32(fbuf, width, height, channels, sigma)!
+			}
+			mut out := []u8{len: blurred.len}
+			for i, v in blurred {
+				scaled := int(v * 255.0 + 0.5)
+				out[i] = u8(clamp_i(scaled, 0, 255))
+			}
+			return out
+		}
+	}
+}
+
+// build_workflow_preview_png downscales an RGBA8 workflow output using premultiplied-alpha
+// exact integer area downscaling (when exceeding max_side) and encodes it via the L1-streaming
+// 2-row PNG encoder.
+pub fn build_workflow_preview_png(rgba []u8, src_w int, src_h int, max_side int) ![]u8 {
+	validate_u8_image_dims(rgba, src_w, src_h, 4)!
+	if max_side <= 0 {
+		return error('max_side must be > 0, got ${max_side}')
+	}
+	mut dst_w := src_w
+	mut dst_h := src_h
+	if src_w > max_side || src_h > max_side {
+		if src_w >= src_h {
+			dst_w = max_side
+			dst_h = clamp_i((src_h * max_side + src_w / 2) / src_w, 1, max_side)
+		} else {
+			dst_h = max_side
+			dst_w = clamp_i((src_w * max_side + src_h / 2) / src_h, 1, max_side)
+		}
+	}
+	scaled := if dst_w != src_w || dst_h != src_h {
+		downscale_area_premul_rgba(rgba, src_w, src_h, dst_w, dst_h)!
+	} else {
+		rgba
+	}
+	return encode_png_streaming_2row(scaled, dst_w, dst_h, 4)
+}
+
+// prepare_workflow_geodesic_mask applies optional van Herk morphological expansion/contraction
+// followed by gradient-weighted geodesic edge-aware feathering for workflow inpainting masks.
+pub fn prepare_workflow_geodesic_mask(mask []f32, guide_rgb []u8, width int, height int, expand_px int, feather_px f32, edge_weight f32) ![]f32 {
+	if width <= 0 || height <= 0 {
+		return error('mask dimensions must be positive, got ${width}x${height}')
+	}
+	n := width * height
+	if mask.len != n {
+		return error('mask length mismatch: got ${mask.len}, expected ${n}')
+	}
+	mut cur_mask := mask.clone()
+	if expand_px != 0 {
+		mut mask_u8 := []u8{len: n}
+		for i in 0 .. n {
+			v := int(cur_mask[i] * 255.0 + 0.5)
+			mask_u8[i] = u8(clamp_i(v, 0, 255))
+		}
+		morphed := if expand_px > 0 {
+			morph_dilate_u8(mask_u8, width, height, 1, expand_px)!
+		} else {
+			morph_erode_u8(mask_u8, width, height, 1, -expand_px)!
+		}
+		for i in 0 .. n {
+			cur_mask[i] = f32(morphed[i]) / 255.0
+		}
+	}
+	return geodesic_feather_mask(cur_mask, guide_rgb, width, height, feather_px, edge_weight)
+}
+
+// resolve_workflow_zone_layout solves multi-layer 2D layout constraints for regional
+// workflow composition via damped Levenberg-Marquardt with DOF & conflict reporting.
+pub fn resolve_workflow_zone_layout(boxes []LayoutBox, constraints []LayoutConstraint, canvas_w f64, canvas_h f64) !LayoutSolveResult {
+	return solve_layout_lm(boxes, constraints, canvas_w, canvas_h, 64)
 }

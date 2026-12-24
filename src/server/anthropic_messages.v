@@ -65,9 +65,11 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		params = cognition.normalize_sampler_params(params)
 	}
 
+	active_req_id := resolve_request_id(req)
 	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg())
 	}
+	fwd_extras.request_id = active_req_id
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
@@ -126,7 +128,12 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 			return_progress:        fwd_extras.return_progress
 			return_timings:         fwd_extras.return_timings
 			cancel_epoch:           fwd_extras.cancel_epoch
+			request_id:             fwd_extras.request_id
 			capture:                fwd_extras.capture
+			weight_edits:           fwd_extras.weight_edits
+			guest_request:          fwd_extras.guest_request
+			sys_stash_key:          fwd_extras.sys_stash_key
+			sys_prompt_tokens:      fwd_extras.sys_prompt_tokens
 			is_disconnected:        fwd_extras.is_disconnected
 			on_keepalive:           fwd_extras.on_keepalive
 			on_progress:            fwd_extras.on_progress
@@ -233,7 +240,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 		sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
 		budget := h.compute_budget_for_request(prompt_toks, params, enable_think, fwd_extras)
-		return with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step), budget)
+		return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step), budget), active_req_id)
 	}
 
 	mut reason_sb := strings.new_builder(256)
@@ -274,6 +281,12 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		stop_reason = 'tool_use'
 	}
 	anth_text, anth_reason, stop_reason, prompt_toks, comp_toks = h.maybe_run_anthropic_server_tools(msgs, tools, enable_think, params, loop_dec, tools_json, response_format_json, fwd_extras, msg_id, anth_text, anth_reason, mut anth_parsed_tcs, stop_reason, prompt_toks, comp_toks)
+	guarded_anth_text, anth_guard := h.apply_output_security_guards(req_map, '/v1/messages',
+		prompt, anth_text, anth_parsed_tcs, stop_reason)
+	anth_text = guarded_anth_text
+	guarded_anth_reason, anth_reason_guard := h.apply_output_security_guards(req_map, '/v1/messages',
+		prompt, anth_reason, []cognition.ParsedToolCall{}, stop_reason)
+	anth_reason = guarded_anth_reason
 	if anth_reason.len > 0 {
 		sig := anthropic_thinking_signature(msg_id, anth_reason)
 		content_blocks << '{"type":"thinking","thinking":${jstr(anth_reason)},"signature":${jstr(sig)}}'
@@ -296,11 +309,12 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	}
 	stop_reason = finalize_anthropic_stop_reason(stop_reason, tool_idx)
 	anth_audit := cognition.audit_before_submit(anth_text, anth_parsed_tcs, false)
+	anth_audit_ok := anth_audit.passed && anth_guard.audit_passed && anth_reason_guard.audit_passed
 	body := '{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[${content_blocks.join(',')}],"model":${jstr(model_name)},"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json},"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks},"output_tokens":${comp_toks}}}'
 	budget := h.compute_budget_for_request(prompt_toks, params, enable_think, fwd_extras)
 	mut anth_resp := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	anth_resp.header.add_custom('X-ESV-Audit-Passed', if anth_audit.passed { 'true' } else { 'false' }) or {}
-	return anth_resp
+	anth_resp.header.add_custom('X-ESV-Audit-Passed', if anth_audit_ok { 'true' } else { 'false' }) or {}
+	return apply_request_id_header(anth_resp, active_req_id)
 }
 
 fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
@@ -381,6 +395,8 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		finalize_sse_stream(mut conn, mut emit)
 	}
 
+	conn_req_id, _ := get_conn_request_context(conn.handle)
+	fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { msg_id }
 	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
 		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
 	}
@@ -426,7 +442,12 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			return_progress:        fwd_extras.return_progress
 			return_timings:         fwd_extras.return_timings
 			cancel_epoch:           fwd_extras.cancel_epoch
+			request_id:             fwd_extras.request_id
 			capture:                fwd_extras.capture
+			weight_edits:           fwd_extras.weight_edits
+			guest_request:          fwd_extras.guest_request
+			sys_stash_key:          fwd_extras.sys_stash_key
+			sys_prompt_tokens:      fwd_extras.sys_prompt_tokens
 			is_disconnected:        fwd_extras.is_disconnected
 			on_keepalive:           fwd_extras.on_keepalive
 			on_progress:            fwd_extras.on_progress
@@ -462,180 +483,12 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	capture_fallback_content := !anth_tc_none && (tools.len > 0 || wire_dialect_len > 0)
 	mut srv_buf := &StreamServerToolBuf{}
 	srv_tools_on := cfg.server_tools_enabled
-	mut tc_live := false
-	mut tc_live_ptr := &tc_live
-	mut tc_name := ''
-	mut tc_name_ptr := &tc_name
-	mut tc_closed_by_delta := false
-	mut tc_closed_by_delta_ptr := &tc_closed_by_delta
-	mut tc_closed_name := ''
-	mut tc_closed_name_ptr := &tc_closed_name
-	mut tc_arg_st := &StreamedToolArgState{}
+	mut tc_st := &AnthropicToolStreamState{}
 	mut stream_content := &StreamFallbackCapture{}
-	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_live_ptr, mut tc_name_ptr, mut tc_closed_by_delta_ptr, mut tc_closed_name_ptr, mut tc_arg_st, mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools, capture_fallback_content] (d cognition.StreamDelta) bool {
-		emit.out_sb.go_back_to(0)
-		if d.reasoning.len > 0 {
-			if emit.blk_type != 'thinking' {
-				if emit.blk_type.len > 0 {
-					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-					emit.blk_idx++
-				}
-				sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"thinking","thinking":""}}')
-				emit.blk_type = 'thinking'
-			}
-			emit.text_sb.write_string(d.reasoning)
-			emit.out_sb.write_string('event: content_block_delta\ndata: {"type":"content_block_delta","index":')
-			emit.out_sb.write_string(emit.blk_idx.str())
-			emit.out_sb.write_string(',"delta":{"type":"thinking_delta","thinking":')
-			write_json_escaped(mut emit.out_sb, d.reasoning)
-			emit.out_sb.write_string('}}\n\n')
-		}
-		if d.content.len > 0 {
-			if capture_fallback_content {
-				stream_content.append(d.content)
-			}
-			if emit.blk_type != 'text' {
-				if emit.blk_type.len > 0 {
-					if emit.blk_type == 'thinking' {
-						sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
-						emit.text_sb.go_back_to(0)
-						sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
-					}
-					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-					emit.blk_idx++
-				}
-				sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"text","text":""}}')
-				emit.blk_type = 'text'
-			}
-			emit.out_sb.write_string('event: content_block_delta\ndata: {"type":"content_block_delta","index":')
-			emit.out_sb.write_string(emit.blk_idx.str())
-			emit.out_sb.write_string(',"delta":{"type":"text_delta","text":')
-			write_json_escaped(mut emit.out_sb, d.content)
-			emit.out_sb.write_string('}}\n\n')
-		}
-		if td := d.tool_call_delta {
-			if !(srv_tools_on && is_server_tool(td.name)) && !anth_tc_none && (allow_parallel_tools || emit.tool_idx < 1) {
-				if td.is_start && !unsafe { *tc_live_ptr } {
-					if emit.blk_type.len > 0 {
-						if emit.blk_type == 'thinking' {
-							sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
-							emit.text_sb.go_back_to(0)
-							sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
-						}
-						sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-						emit.blk_idx++
-					}
-					tu_id := 'toolu_${msg_id}_${emit.tool_idx}'
-					emit.blk_type = 'tool_use'
-					tc_arg_st.reset()
-					unsafe {
-						*tc_live_ptr = true
-						*tc_name_ptr = td.name
-						*tc_closed_by_delta_ptr = false
-						*tc_closed_name_ptr = ''
-					}
-					sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"tool_use","id":${jstr(tu_id)},"name":${jstr(td.name)},"input":{}}}')
-					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":"{"}}')
-				}
-				if unsafe { *tc_live_ptr } && td.arg_key.len > 0 {
-					schema := find_tool_schema_json(tools, unsafe { *tc_name_ptr })
-					frag := advance_streamed_tool_arg(mut tc_arg_st, td, schema)
-					if frag.len > 0 {
-						sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(frag)}}}')
-					}
-				}
-				if td.is_end && unsafe { *tc_live_ptr } {
-					schema := find_tool_schema_json(tools, unsafe { *tc_name_ptr })
-					close_frag := closing_tool_args_fragment(*tc_arg_st, schema)
-					tc_arg_st.reset()
-					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
-					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-					emit.blk_idx++
-					emit.blk_type = ''
-					emit.tool_idx++
-					closed_name := if td.name.len > 0 { td.name } else { unsafe { *tc_name_ptr } }
-					unsafe {
-						*tc_live_ptr = false
-						*tc_name_ptr = ''
-						*tc_closed_by_delta_ptr = true
-						*tc_closed_name_ptr = closed_name
-					}
-				}
-			}
-		}
-		if tc := d.tool_call {
-			if srv_tools_on && is_server_tool(tc.name) {
-				srv_buf.tcs << tc
-				if emit.out_sb.len > 0 {
-					write_sse_chunk_sb(mut conn_ptr, mut emit.out_sb) or {
-						emit.write_ok = false
-						return false
-					}
-				}
-				return true
-			}
-			if anth_tc_none || (!allow_parallel_tools && emit.tool_idx >= 1) {
-				tc_arg_st.reset()
-				unsafe {
-					*tc_live_ptr = false
-					*tc_name_ptr = ''
-					*tc_closed_by_delta_ptr = false
-					*tc_closed_name_ptr = ''
-				}
-				return true
-			}
-			if unsafe { *tc_live_ptr } {
-				schema := find_tool_schema_json(tools, unsafe { *tc_name_ptr })
-				close_frag := closing_tool_args_fragment(*tc_arg_st, schema)
-				tc_arg_st.reset()
-				sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
-				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-				emit.blk_idx++
-				emit.blk_type = ''
-				emit.tool_idx++
-				unsafe {
-					*tc_live_ptr = false
-					*tc_name_ptr = ''
-					*tc_closed_by_delta_ptr = false
-					*tc_closed_name_ptr = ''
-				}
-			} else if unsafe { *tc_closed_by_delta_ptr && ((*tc_closed_name_ptr).len == 0 || *tc_closed_name_ptr == tc.name) } {
-				unsafe {
-					*tc_closed_by_delta_ptr = false
-					*tc_closed_name_ptr = ''
-				}
-			} else {
-				unsafe {
-					*tc_closed_by_delta_ptr = false
-					*tc_closed_name_ptr = ''
-				}
-				if emit.blk_type.len > 0 {
-					if emit.blk_type == 'thinking' {
-						sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
-						emit.text_sb.go_back_to(0)
-						sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
-					}
-					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-					emit.blk_idx++
-					emit.blk_type = ''
-				}
-				rep := cognition.repair_tool_call(tc, tools, []string{})
-				args_json := cognition.normalize_tool_args_json(rep.args, find_tool_schema_json(tools, rep.name))
-				tu_id := 'toolu_${msg_id}_${emit.tool_idx}'
-				emit.tool_idx++
-				sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"tool_use","id":${jstr(tu_id)},"name":${jstr(rep.name)},"input":{}}}')
-				sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(args_json)}}}')
-				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-				emit.blk_idx++
-			}
-		}
-		if emit.out_sb.len > 0 {
-			write_sse_chunk_sb(mut conn_ptr, mut emit.out_sb) or {
-				emit.write_ok = false
-				return false
-			}
-		}
-		return true
+	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_st, mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools, capture_fallback_content] (d cognition.StreamDelta) bool {
+		return emit_anthropic_stream_delta(d, mut emit, mut conn_ptr, mut srv_buf, mut tc_st,
+			mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools,
+			capture_fallback_content)
 	}
 
 	fwd_extras.is_disconnected = fn [conn_ptr] () bool {
@@ -700,16 +553,16 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	}
 	stop_seq_json := if matched_stop.len > 0 { jstr(matched_stop) } else { 'null' }
 	mut sb := strings.new_builder(512)
-	if tc_live {
-		schema := find_tool_schema_json(tools, tc_name)
-		close_frag := closing_tool_args_fragment(*tc_arg_st, schema)
-		tc_arg_st.reset()
+	if tc_st.tc_live {
+		schema := find_tool_schema_json(tools, tc_st.tc_name)
+		close_frag := closing_tool_args_fragment(tc_st.tc_arg_st, schema)
+		tc_st.tc_arg_st.reset()
 		sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
 		sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
 		emit.blk_idx++
 		emit.blk_type = ''
 		emit.tool_idx++
-		tc_live = false
+		tc_st.tc_live = false
 	} else if capture_fallback_content && emit.tool_idx == 0 && stream_content.len() > 0 {
 		rec_tcs := collect_stream_fallback_tool_calls(mut stream_content, tools, finish_reason, msgs, req_map, anth_tc_none, allow_parallel_tools, msg_id, '/v1/messages')
 		for tc in rec_tcs {
@@ -748,4 +601,190 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
 	write_sse_chunk(mut conn, sb.str()) or { return }
 	finalize_sse_stream(mut conn, mut emit)
+}
+
+@[heap]
+struct AnthropicToolStreamState {
+mut:
+	tc_live            bool
+	tc_name            string
+	tc_closed_by_delta bool
+	tc_closed_name     string
+	tc_arg_st          StreamedToolArgState
+}
+
+fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, mut conn net.TcpConn, mut srv_buf StreamServerToolBuf, mut st AnthropicToolStreamState, mut stream_content StreamFallbackCapture, srv_tools_on bool, msg_id string, allow_parallel_tools bool, anth_tc_none bool, tools []tokenizer.ChatTool, capture_fallback_content bool) bool {
+	emit.out_sb.go_back_to(0)
+	if d.reasoning.len > 0 {
+		if emit.blk_type != 'thinking' {
+			if emit.blk_type.len > 0 {
+				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+				emit.blk_idx++
+			}
+			sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"thinking","thinking":""}}')
+			emit.blk_type = 'thinking'
+		}
+		emit.text_sb.write_string(d.reasoning)
+		emit.out_sb.write_string('event: content_block_delta\ndata: {"type":"content_block_delta","index":')
+		emit.out_sb.write_string(emit.blk_idx.str())
+		emit.out_sb.write_string(',"delta":{"type":"thinking_delta","thinking":')
+		write_json_escaped(mut emit.out_sb, d.reasoning)
+		emit.out_sb.write_string('}}\n\n')
+	}
+	if d.content.len > 0 {
+		if capture_fallback_content {
+			stream_content.append(d.content)
+		}
+		if emit.blk_type != 'text' {
+			if emit.blk_type.len > 0 {
+				if emit.blk_type == 'thinking' {
+					sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+					emit.text_sb.go_back_to(0)
+					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
+				}
+				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+				emit.blk_idx++
+			}
+			sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"text","text":""}}')
+			emit.blk_type = 'text'
+		}
+		emit.out_sb.write_string('event: content_block_delta\ndata: {"type":"content_block_delta","index":')
+		emit.out_sb.write_string(emit.blk_idx.str())
+		emit.out_sb.write_string(',"delta":{"type":"text_delta","text":')
+		write_json_escaped(mut emit.out_sb, d.content)
+		emit.out_sb.write_string('}}\n\n')
+	}
+	if td := d.tool_call_delta {
+		if !(srv_tools_on && is_server_tool(td.name)) && !anth_tc_none && (allow_parallel_tools || emit.tool_idx < 1) {
+			if td.is_start {
+				if st.tc_live {
+					schema := find_tool_schema_json(tools, st.tc_name)
+					close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+					st.tc_arg_st.reset()
+					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
+					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+					emit.blk_idx++
+					emit.blk_type = ''
+					emit.tool_idx++
+					st.tc_live = false
+					st.tc_name = ''
+					st.tc_closed_by_delta = false
+					st.tc_closed_name = ''
+				}
+				if allow_parallel_tools || emit.tool_idx < 1 {
+					if emit.blk_type.len > 0 {
+						if emit.blk_type == 'thinking' {
+							sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+							emit.text_sb.go_back_to(0)
+							sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
+						}
+						sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+						emit.blk_idx++
+					}
+					tu_id := 'toolu_${msg_id}_${emit.tool_idx}'
+					emit.blk_type = 'tool_use'
+					st.tc_arg_st.reset()
+					st.tc_live = true
+					st.tc_name = td.name
+					st.tc_closed_by_delta = false
+					st.tc_closed_name = ''
+					sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"tool_use","id":${jstr(tu_id)},"name":${jstr(td.name)},"input":{}}}')
+					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":"{"}}')
+				}
+			}
+			if st.tc_live && td.arg_key.len > 0 {
+				schema := find_tool_schema_json(tools, st.tc_name)
+				frag := advance_streamed_tool_arg(mut st.tc_arg_st, td, schema)
+				if frag.len > 0 {
+					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(frag)}}}')
+				}
+			}
+			if td.is_end && st.tc_live {
+				schema := find_tool_schema_json(tools, st.tc_name)
+				close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+				st.tc_arg_st.reset()
+				sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
+				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+				emit.blk_idx++
+				emit.blk_type = ''
+				emit.tool_idx++
+				closed_name := if td.name.len > 0 { td.name } else { st.tc_name }
+				st.tc_live = false
+				st.tc_name = ''
+				st.tc_closed_by_delta = true
+				st.tc_closed_name = closed_name
+			}
+		}
+	}
+	if tc := d.tool_call {
+		if srv_tools_on && is_server_tool(tc.name) {
+			srv_buf.tcs << tc
+			if emit.out_sb.len > 0 {
+				write_sse_chunk_sb(mut conn, mut emit.out_sb) or {
+					emit.write_ok = false
+					return false
+				}
+			}
+			return true
+		}
+		if anth_tc_none || (!allow_parallel_tools && emit.tool_idx >= 1) {
+			st.tc_arg_st.reset()
+			st.tc_live = false
+			st.tc_name = ''
+			st.tc_closed_by_delta = false
+			st.tc_closed_name = ''
+			if emit.out_sb.len > 0 {
+				write_sse_chunk_sb(mut conn, mut emit.out_sb) or {
+					emit.write_ok = false
+					return false
+				}
+			}
+			return true
+		}
+		if st.tc_live {
+			schema := find_tool_schema_json(tools, st.tc_name)
+			close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+			st.tc_arg_st.reset()
+			sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
+			sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+			emit.blk_idx++
+			emit.blk_type = ''
+			emit.tool_idx++
+			st.tc_live = false
+			st.tc_name = ''
+			st.tc_closed_by_delta = false
+			st.tc_closed_name = ''
+		} else if st.tc_closed_by_delta && (st.tc_closed_name.len == 0 || st.tc_closed_name == tc.name) {
+			st.tc_closed_by_delta = false
+			st.tc_closed_name = ''
+		} else {
+			st.tc_closed_by_delta = false
+			st.tc_closed_name = ''
+			if emit.blk_type.len > 0 {
+				if emit.blk_type == 'thinking' {
+					sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+					emit.text_sb.go_back_to(0)
+					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
+				}
+				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+				emit.blk_idx++
+				emit.blk_type = ''
+			}
+			rep := cognition.repair_tool_call(tc, tools, []string{})
+			args_json := cognition.normalize_tool_args_json(rep.args, find_tool_schema_json(tools, rep.name))
+			tu_id := 'toolu_${msg_id}_${emit.tool_idx}'
+			emit.tool_idx++
+			sse_named_event(mut emit.out_sb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"tool_use","id":${jstr(tu_id)},"name":${jstr(rep.name)},"input":{}}}')
+			sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(args_json)}}}')
+			sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+			emit.blk_idx++
+		}
+	}
+	if emit.out_sb.len > 0 {
+		write_sse_chunk_sb(mut conn, mut emit.out_sb) or {
+			emit.write_ok = false
+			return false
+		}
+	}
+	return true
 }

@@ -1,4 +1,4 @@
-// Scope: End-to-end executor behavioral coverage for all 18 tools in image_agent_known_tool_names.
+// Scope: End-to-end executor behavioral coverage for all 19 tools in image_agent_known_tool_names.
 // Targets: execute_agent_tool_call_with_ctx across catalog, layer stack, region analysis, ops, selection, preprocessor, diffusion, upscale, UI control, inspect, ask_user, skills library, and web tools.
 // Invariants: positive state/pixel mutations verified for every tool, fail-closed error codes on invalid inputs, SSRF default-deny, and zero stub/skip bypasses.
 module server
@@ -266,7 +266,7 @@ fn record_tool_cov(trace_path string, tool string) {
 
 fn test_all_14_tools_covered_list_assets_and_inspect_layer_stack() {
 	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
-	assert image_agent_known_tool_names.len == 18
+	assert image_agent_known_tool_names.len == 19
 	old_snap := read_image_catalog_snapshot()
 	defer {
 		all_tools_set_catalog_snapshot(old_snap)
@@ -823,7 +823,7 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 
 fn test_control_studio_inspect_result_and_ask_user() {
 	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
-	assert image_agent_allowed_ui_actions.len == 13
+	assert image_agent_allowed_ui_actions.len == 16
 	mut sess := all_tools_make_session_from_rgba('all-tools-ui', all_tools_make_split_rgba(16,
 		16), 16, 16)
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
@@ -1307,4 +1307,10 @@ fn test_edits_since_inspect_tracks_deterministic_ops_and_upscale() {
 		nil_ctx)
 	assert ir_out.ok
 	assert sess.edits_since_inspect == 0
+
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	b_out := execute_agent_tool_call_with_ctx(mut sess, 'batch', '{"steps":[{"tool":"inspect_layer_stack","arguments":{}}]}',
+		epoch, 'req-cnt-batch', mut nil_ctx)
+	assert b_out.ok
+	record_tool_cov(trace_path, 'batch')
 }

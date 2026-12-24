@@ -122,6 +122,15 @@ mut:
 	pending_options        []string
 	seen_mutating_calls    map[string]bool
 	last_failed_op_sig     string
+	frozen_system_prompt   string
+	prev_layers_json       string
+	verify_debt            AgentVerifyDebtState
+	loop_guards            AgentLoopGuards
+	compactor              AgentContextCompactor
+	token_ledger           AgentTokenLedger
+	stale_tracker          AgentStaleRenderTracker
+	op_cache               AgentOpCache
+	sse_ring               &AgentSseEventRing = unsafe { nil }
 }
 
 fn (s &ImageAgentSession) canvas_state_id() string {
@@ -655,6 +664,7 @@ const image_agent_known_tool_names = [
 	'read_skill',
 	'save_skill',
 	'delete_skill',
+	'batch',
 	'web_search',
 	'web_fetch',
 ]
@@ -1151,6 +1161,14 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 		'delete_skill' {
 			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
 			return if id.len > 0 { 'Deleting skill ${id}' } else { 'Deleting agent skill' }
+		}
+		'batch' {
+			if sv := args_map['steps'] {
+				if sv is []json2.Any {
+					return 'Running batch (${sv.as_array().len} steps)'
+				}
+			}
+			return 'Running batched tool steps'
 		}
 		'web_search' {
 			return 'Searching the web'

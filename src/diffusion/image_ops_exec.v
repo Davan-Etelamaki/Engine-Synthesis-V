@@ -1107,24 +1107,33 @@ fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int,
 			run_select_morph_kernel(rgba, cur_sel, []u8{}, w, h, 0, sp)!
 		}
 		'sel.subject' {
-			mut sm_out := []u8{}
-			if subject_fn != unsafe { nil } {
-				if sm := subject_fn(rgba, w, h) {
-					if sm.len == w * h {
-						sm_out = sm.clone()
+			smode := item.mode.trim_space().to_lower()
+			if smode == 'sky' {
+				grabcut_select_sky(rgba, w, h)!
+			} else if smode == 'grabcut' {
+				grabcut_select_subject(rgba, w, h)!
+			} else {
+				mut sm_out := []u8{}
+				if subject_fn != unsafe { nil } {
+					if sm := subject_fn(rgba, w, h) {
+						if sm.len == w * h {
+							sm_out = sm.clone()
+						}
 					}
 				}
-			}
-			if sm_out.len == w * h {
-				sm_out.clone()
-			} else {
-				px := DecodedPixels{ width: w, height: h, channels: 4, pixels: rgba }
-				fg := extract_foreground_alpha(&px, param_int(item.params, 'tolerance', 24), param_int(item.params, 'feather', 1))!
-				mut m := []u8{len: w * h}
-				for i := 0; i < w * h; i++ {
-					m[i] = fg.pixels[i * 4 + 3]
+				if sm_out.len == w * h {
+					sm_out.clone()
+				} else if gc_m := grabcut_select_subject(rgba, w, h) {
+					gc_m.clone()
+				} else {
+					px := DecodedPixels{ width: w, height: h, channels: 4, pixels: rgba }
+					fg := extract_foreground_alpha(&px, param_int(item.params, 'tolerance', 24), param_int(item.params, 'feather', 1))!
+					mut m := []u8{len: w * h}
+					for i := 0; i < w * h; i++ {
+						m[i] = fg.pixels[i * 4 + 3]
+					}
+					m.clone()
 				}
-				m.clone()
 			}
 		}
 		'sel.modify' {
@@ -1229,6 +1238,17 @@ fn exec_draw_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h
 			return run_retouch_kernel(rgba, mask, w, h, rmode, rp, scale_norm_pts(item.points, w, h))
 		}
 		'draw.clone', 'draw.heal' {
+			if op_name == 'draw.heal'
+				&& (item.mode.trim_space().to_lower() in ['freq_sep', 'frequency']
+				|| param_f64(item.params, 'freq_sep', 0.0) != 0.0) {
+				dx_n := if item.points.len >= 2 { f64(item.points[0]) } else { param_f64(item.params, 'dst_x', 0.5) }
+				dy_n := if item.points.len >= 2 { f64(item.points[1]) } else { param_f64(item.params, 'dst_y', 0.5) }
+				return frequency_separated_heal_rgba(rgba, w, h,
+					param_f64(item.params, 'src_x', 0.25) * f64(w),
+					param_f64(item.params, 'src_y', 0.25) * f64(h), dx_n * f64(w), dy_n * f64(h),
+					param_f64(item.params, 'radius', 10.0), param_int(item.params, 'blur_radius', 0),
+					param_f64(item.params, 'opacity', 1.0), mask)
+			}
 			rmode := if op_name == 'draw.clone' { 2 } else { 3 }
 			if item.points.len < 2 || item.points.len % 2 != 0 {
 				return error('${item.op} requires >= 1 destination point pair [x, y]')
@@ -1301,86 +1321,24 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 			cur_rgba = exec_draw_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
+		} else if op_name.starts_with('clean.') {
+			cur_rgba = exec_clean_filter_or_synth_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+				return op_err(idx, item.op, err.msg())
+			}
+		} else if op_name == 'mask.geodesic_feather' {
+			cur_sel = exec_geodesic_mask_op(item, cur_rgba, mask, cur_w, cur_h) or {
+				return op_err(idx, item.op, err.msg())
+			}
 		} else if op_name.starts_with('comp.') {
-			comp_out := dispatch_compositing_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			next_rgba, next_sel := exec_synth_comp_op(op_name, item, cur_rgba, cur_sel, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
-			if op_name == 'comp.refine_mask' {
-				n_px := cur_w * cur_h
-				mut refined_sel := []u8{len: n_px}
-				for i := 0; i < n_px; i++ {
-					refined_sel[i] = comp_out[i * 4]
-				}
-				cur_sel = refined_sel.clone()
-			} else {
-				cur_rgba = comp_out.clone()
-			}
-		} else if op_name == 'xform.crop' {
-			new_rgba, new_sel, nw, nh := crop_rgba_and_sel(cur_rgba, cur_sel, cur_w, cur_h, item.params) or {
+			cur_rgba, cur_sel = next_rgba.clone(), next_sel.clone()
+		} else if op_name.starts_with('xform.') {
+			next_rgba, next_sel, nw, nh := exec_synth_xform_op(op_name, item, cur_rgba, cur_sel, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
-			cur_rgba, cur_sel, cur_w, cur_h = new_rgba.clone(), new_sel.clone(), nw, nh
-		} else if op_name == 'xform.basic' {
-			params := apply_xform_basic_mode(item.params, item.mode) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			inv_h := build_affine_inv_h(params, cur_w, cur_h) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 0, inv_h, []f32{}) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
-				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 0, inv_h, []f32{}) or {
-					return op_err(idx, item.op, err.msg())
-				}
-			}
-		} else if op_name == 'xform.perspective' {
-			inv_h := solve_perspective_inv_h(item.points, cur_w, cur_h) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 0, inv_h, []f32{}) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
-				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 0, inv_h, []f32{}) or {
-					return op_err(idx, item.op, err.msg())
-				}
-			}
-		} else if op_name == 'xform.liquify' {
-			mut strokes := item.strokes.clone()
-			if strokes.len == 0 {
-				kind := match item.mode.trim_space().to_lower() {
-					'', 'push' { f32(0.0) }
-					'bloat' { f32(1.0) }
-					'pinch' { f32(2.0) }
-					'swirl', 'twirl' { f32(3.0) }
-					else { return op_err(idx, item.op, 'unsupported xform.liquify mode: ${item.mode}') }
-				}
-				min_dim := math.min(cur_w, cur_h)
-				mut r_norm := param_f32(item.params, 'radius', 0.15)
-				if r_norm > 1.0 && min_dim > 0 {
-					r_norm = r_norm / f32(min_dim)
-				}
-				r_norm = clamp_f32(r_norm, 0.03, 0.6)
-				rad := clamp_f32(r_norm * f32(min_dim), 1.0, f32(max_image_ops_dim))
-				strokes = [kind, param_f32(item.params, 'cx', 0.5) * f32(cur_w),
-					param_f32(item.params, 'cy', 0.5) * f32(cur_h),
-					param_f32(item.params, 'dx', 0.05) * f32(cur_w),
-					param_f32(item.params, 'dy', 0.0) * f32(cur_h), rad,
-					clamp_f32(param_f32(item.params, 'strength', 0.5), -2.0, 2.0)]
-			}
-			if strokes.len % 7 != 0 {
-				return op_err(idx, item.op, 'xform.liquify strokes must be multiples of 7 floats')
-			}
-			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 1, [9]f32{}, strokes) or {
-				return op_err(idx, item.op, err.msg())
-			}
-			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
-				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 1, [9]f32{}, strokes) or {
-					return op_err(idx, item.op, err.msg())
-				}
-			}
+			cur_rgba, cur_sel, cur_w, cur_h = next_rgba.clone(), next_sel.clone(), nw, nh
 		} else {
 			return op_err(idx, item.op, 'unknown image op: ${item.op}')
 		}

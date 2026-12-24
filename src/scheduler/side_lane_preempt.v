@@ -325,6 +325,26 @@ fn (mut s Scheduler) release_submit_gdn_slot(borrowed_side_lane bool, gdn_slot i
 	}
 }
 
+fn (mut s Scheduler) abort_failed_side_lane_restore(owner_idx int, err_msg string) {
+	lease := s.side_lane.active_lease
+	s.side_lane.active_lease = BorrowedSlotLease{}
+	if lease.saved_gdn_ckpt_id >= 0 {
+		s.gdn_milestones.unpin_slot(lease.saved_gdn_ckpt_id)
+		s.gdn_milestones.evict_slot(lease.saved_gdn_ckpt_id)
+	}
+	if lease.saved_gdn_slot >= 0 {
+		if !s.is_slot_held_by_live_job(lease.borrower_job_id, lease.saved_gdn_slot) {
+			s.gdn_mgr.free_slot(lease.saved_gdn_slot) or {
+				eprintln('[scheduler] WARN: free_slot failed owner=${lease.owner_job_id} slot=${lease.saved_gdn_slot} ctx=restore_abort: ${err.msg()}')
+			}
+		}
+	}
+	if owner_idx >= 0 && owner_idx < s.jobs.len && !s.jobs[owner_idx].finished
+		&& !s.jobs[owner_idx].cancelled && !s.jobs[owner_idx].faulted {
+		_ = s.fault_job(owner_idx, 'side_lane_restore', err_msg, 0)
+	}
+}
+
 fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 	if !s.side_lane.active_lease.active {
 		return error('no active side-lane borrow lease')
@@ -336,13 +356,19 @@ fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 			slot_id := s.side_lane.active_lease.saved_gdn_slot
 			if ckpt_id >= 0 {
 				rest_fn := s.on_restore_milestone or {
-					return error('cannot restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id} without on_restore_milestone')
+					msg := 'cannot restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id} without on_restore_milestone'
+					s.abort_failed_side_lane_restore(i, msg)
+					return error(msg)
 				}
 				slab := s.gdn_milestones.get_slot(ckpt_id) or {
-					return error('borrowed gdn milestone ${ckpt_id} missing for owner job ${owner_id}')
+					msg := 'borrowed gdn milestone ${ckpt_id} missing for owner job ${owner_id}'
+					s.abort_failed_side_lane_restore(i, msg)
+					return error(msg)
 				}
 				rest_fn(slot_id, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist, slab.photon_coarse_len) or {
-					return error('failed to restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id}: ${err.msg()}')
+					msg := 'failed to restore borrowed gdn_slot=${slot_id} milestone=${ckpt_id} for owner job ${owner_id}: ${err.msg()}'
+					s.abort_failed_side_lane_restore(i, msg)
+					return error(msg)
 				}
 				s.gdn_milestones.unpin_slot(ckpt_id)
 				s.gdn_milestones.evict_slot(ckpt_id)

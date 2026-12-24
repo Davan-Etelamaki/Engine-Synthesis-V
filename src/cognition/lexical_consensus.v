@@ -32,6 +32,8 @@ pub:
 	normalized_entropy f64
 	risk_score         f64
 	uncertain          bool
+	bandit_arm         int
+	bandit_score       i32
 	clusters           []ConsensusCluster
 }
 
@@ -60,10 +62,16 @@ fn is_outer_quote_delim(b u8) bool {
 }
 
 // Canonicalizes a response so semantically identical short or structured
-// answers map to the same equivalence class.
+// answers map to the same equivalence class. Uses the zero-alloc ASCII fast
+// path from normalize_lexical_query for already-normalized inputs and delegates
+// non-ASCII text (PDF ligatures, soft hyphens, fullwidth ASCII, CJK bigrams)
+// to normalize_lexical_query for stronger multilingual/PDF consensus.
 fn normalize_consensus_text(s string) string {
 	if s.len == 0 {
 		return ''
+	}
+	if is_normalized_ascii_fast(s) {
+		return normalize_lexical_query(s)
 	}
 	mut start := 0
 	mut end := s.len
@@ -91,10 +99,19 @@ fn normalize_consensus_text(s string) string {
 	if start >= end {
 		return ''
 	}
-	mut sb := strings.new_builder(end - start)
+	trimmed := s[start..end]
+	for i := 0; i < trimmed.len; i++ {
+		if trimmed[i] >= 0x80 {
+			return normalize_lexical_query(trimmed)
+		}
+	}
+	if is_normalized_ascii_fast(trimmed) {
+		return normalize_lexical_query(trimmed)
+	}
+	mut sb := strings.new_builder(trimmed.len)
 	mut prev_space := false
-	for i := start; i < end; i++ {
-		b := s[i]
+	for i := 0; i < trimmed.len; i++ {
+		b := trimmed[i]
 		if is_ascii_space(b) {
 			if !prev_space {
 				sb.write_u8(` `)
@@ -157,6 +174,13 @@ fn insert_consensus_sample(mut clusters []MutableConsensusCluster, mut buckets m
 // Evaluates lexical consensus across K sampled responses and returns
 // normalized Shannon entropy, modal dominance, and a bounded risk score.
 pub fn evaluate_lexical_consensus(samples []string, alpha f64, threshold f64) !LexicalConsensusResult {
+	mut bandit := new_int4_contextual_bandit()
+	return evaluate_lexical_consensus_with_bandit(samples, alpha, threshold, mut bandit, none)
+}
+
+// Evaluates lexical consensus using a live stateful 832-byte int4 contextual
+// bandit for policy arm selection and optional online integer reward update.
+fn evaluate_lexical_consensus_with_bandit(samples []string, alpha f64, threshold f64, mut bandit Int4ContextualBandit, reward_q7 ?i32) !LexicalConsensusResult {
 	if samples.len == 0 {
 		return error('lexical consensus requires at least one sample')
 	}
@@ -215,6 +239,15 @@ pub fn evaluate_lexical_consensus(samples []string, alpha f64, threshold f64) !L
 	winner := clusters[0]
 	modal_dominance := clamp_unit(f64(winner.count) / k_f)
 	risk_score := clamp_unit(alpha * norm_entropy + (1.0 - alpha) * (1.0 - modal_dominance))
+	uncertain := risk_score > threshold
+
+	feats := encode_consensus_bandit_features(k, clusters.len, winner.count,
+		int(risk_score * 1000.0 + 0.5), int(norm_entropy * 1000.0 + 0.5),
+		int(modal_dominance * 1000.0 + 0.5), uncertain)
+	dec := bandit.select_arm(feats)
+	if r := reward_q7 {
+		bandit.update_reward(feats, dec.arm, r)!
+	}
 
 	return LexicalConsensusResult{
 		sample_count:       k
@@ -224,7 +257,9 @@ pub fn evaluate_lexical_consensus(samples []string, alpha f64, threshold f64) !L
 		modal_dominance:    modal_dominance
 		normalized_entropy: norm_entropy
 		risk_score:         risk_score
-		uncertain:          risk_score > threshold
+		uncertain:          uncertain
+		bandit_arm:         dec.arm
+		bandit_score:       dec.score
 		clusters:           clusters
 	}
 }
