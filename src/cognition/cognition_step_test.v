@@ -323,6 +323,47 @@ fn test_cognition_policy_guard_all_enabled() {
 		cert_top_k:             1
 		cert_machine_eps:       1e-6
 		cert_exact_scores:      [f64(10.0), 1.0, 0.5]
+		retrieval_sketch_enabled: true
+		sketch_capacity:          4
+		sketch_documents:         ['o\uFB03ce o\uFB03ce 東京駅']
+		sketch_probe_term:        'o\uFB03ce'
+		sketch_top_k:             2
+		recall_input:             RecallConfidenceInput{
+			query:            'office'
+			doc_freq:         {
+				'office': 3
+			}
+			corpus_size:      500
+			top_dense_scores: [0.9, 0.3]
+			hubness_z:        0.0
+		}
+		rrf_candidates:           [
+			RetrievalCandidate{
+				doc_id:        'd1'
+				dense_score:   0.8
+				dense_hubness: 0.1
+				bm25_score:    5.0
+				embedding:     [1.0, 0.0]
+			},
+			RetrievalCandidate{
+				doc_id:        'd2'
+				dense_score:   0.6
+				dense_hubness: 0.2
+				bm25_score:    2.0
+				embedding:     [0.0, 1.0]
+			},
+		]
+		rrf_top_k:                2
+		consensus_samples:        ['Paris', 'paris.', 'PARIS']
+		consensus_cfg:            ConsensusInvariantConfig{
+			max_risk:            0.35
+			min_modal_dominance: 0.70
+			min_sample_count:    3
+			require_non_empty:   true
+		}
+		cue_states:               [f32(3.0), f32(4.0)]
+		cue_dir:                  [f32(0.0), f32(2.0)]
+		cue_gain:                 0.2
 	}) or {
 		assert false, 'cognition_policy_guard failed: ${err}'
 		return
@@ -344,6 +385,86 @@ fn test_cognition_policy_guard_all_enabled() {
 	assert math.abs(res.quant_tail25_kl) < 1e-9
 	assert res.cert_report.total_items == 3
 	assert res.cert_verification.certified_sound
+	assert res.sketch_probe_count == 3
+	assert res.sketch_total_observations == 5
+	assert res.sketch_top_hitters.len == 2
+	assert !res.recall_assessment.needs_rerank
+	assert res.rrf_ranked_candidates.len == 2
+	assert res.rrf_ranked_candidates[0].doc_id == 'd1'
+	assert res.guarded_consensus.accepted
+	assert math.abs(f64(res.steered_states[1]) - (4.0 + 0.2 * math.sqrt(12.5))) <= 1e-5
+}
+
+fn test_cognition_step_zero_boundary_guards() {
+	// Empty riccati_prev, echolock_t_min == 0 with non-empty df, and echolock_df.len == 0 with t_min > 0
+	// must all skip cleanly without calling inner validators that error on zero/empty inputs.
+	p1 := plan_cognition_step(CognitionStepConfig{
+		loop_gear: CognitionLoopGearConfig{
+			enabled:        true
+			echolock_t_min: 0
+			echolock_df:    [f64(1.0)]
+		}
+	}) or {
+		assert false, 'loop_gear with empty riccati_prev and t_min=0 should not error: ${err}'
+		return
+	}
+	assert p1.riccati_result.damped_state.len == 0
+
+	p2 := plan_cognition_step(CognitionStepConfig{
+		loop_gear: CognitionLoopGearConfig{
+			enabled:            true
+			echolock_t_min:     2
+			echolock_ema_alpha: 0.5
+			echolock_df:        []f64{}
+		}
+	}) or {
+		assert false, 'loop_gear with empty echolock_df should not error: ${err}'
+		return
+	}
+	assert !p2.echolock_result.should_halt
+
+	// gdn_rms_start == 0.0 returns gdn_zero_write_ok == false.
+	g0 := cognition_policy_guard(CognitionPolicyGuardConfig{
+		gdn_audit_enabled: true
+		gdn_rms_start:     0.0
+		gdn_rms_end:       0.0
+		gdn_steps:         2
+		gdn_const:         -1.0
+		gdn_rel_tol:       1e-6
+	}) or {
+		assert false, 'gdn_audit with rms_start=0 should not error: ${err}'
+		return
+	}
+	assert !g0.gdn_zero_write_ok
+
+	// cohort_ctrl zero-boundary guards for jump_noise_bank and fold_head_subset_matrix.
+	c1 := plan_cognition_step(CognitionStepConfig{
+		cohort_ctrl: CognitionCohortCtrlConfig{
+			enabled:         true
+			jump_num_draws:  0
+			jump_hidden_dim: 4
+			fold_draft_ids:  [0]
+		}
+	}) or {
+		assert false, 'cohort_ctrl with jump_num_draws=0 and partial fold inputs should not error: ${err}'
+		return
+	}
+	assert c1.jump_draw_vec.len == 0
+	assert c1.folded_head_subset_matrix.len == 0
+
+	c2 := plan_cognition_step(CognitionStepConfig{
+		cohort_ctrl: CognitionCohortCtrlConfig{
+			enabled:           true
+			jump_num_draws:    4
+			jump_hidden_dim:   0
+			fold_lm_head_rows: [[f64(1.0), 2.0]]
+		}
+	}) or {
+		assert false, 'cohort_ctrl with jump_hidden_dim=0 and partial fold inputs should not error: ${err}'
+		return
+	}
+	assert c2.jump_draw_vec.len == 0
+	assert c2.folded_head_subset_matrix.len == 0
 }
 
 fn test_cognition_policy_guard_error_on_mismatched_quant() {

@@ -109,10 +109,14 @@ fn record_loop_guard_text_hit(mut st JobForwardState, text string) {
 	if text.len == 0 {
 		return
 	}
-	if st.loop_guard.push_text_and_check(text) && !st.loop_detected && !st.in_tool_call {
+	dos_hit := detect_repetition_dos_loop(text)
+	if (st.loop_guard.push_text_and_check(text) || dos_hit.detected) && !st.loop_detected
+		&& !st.in_tool_call {
 		st.loop_detected = true
 		st.loop_cause = if st.loop_guard.last_cause.len > 0 {
 			st.loop_guard.last_cause
+		} else if dos_hit.detected {
+			dos_hit.reason
 		} else {
 			'text_repeat'
 		}
@@ -163,6 +167,21 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			st.in_think = true
 		} else if st.has_tok_close_think && tok == st.tok_close_think {
 			st.in_think = false
+		}
+		if st.answer_now != unsafe { nil } && st.request_id.len > 0
+			&& st.answer_now.consume_signal(st.request_id) {
+			if st.in_think || (st.has_think_ctrl && st.think_ctrl.in_thinking) {
+				if st.has_tok_close_think {
+					extra << st.tok_close_think
+				} else if tk := tok_opt {
+					extra << tk.encode_readonly('</think>')
+				}
+				st.in_think = false
+				if st.has_think_ctrl {
+					st.think_ctrl.in_thinking = false
+				}
+				record_forced_intervention(mut st, st.decoded_tokens + idx)
+			}
 		}
 		if st.has_think_ctrl {
 			tok_s := if tk := tok_opt { tk.decode([tok]) } else { '' }
@@ -410,6 +429,8 @@ pub mut:
 	lane_admission    &LaneAdmissionController   = new_lane_admission_controller()
 	loop_breaker      cognition.LoopBreakerTable = cognition.new_loop_breaker_table()
 	tel_bus           &TelemetrySnapshotBus      = new_telemetry_snapshot_bus()
+	answer_now        &AnswerNowRegistry         = new_answer_now_registry(default_answer_now_max_entries)
+	branch_memo       &BranchReadoutMemo         = new_branch_readout_memo(default_branch_memo_cap)
 	drain_ch          chan bool                  = chan bool{cap: 1}
 }
 

@@ -50,6 +50,17 @@ pub mut:
 	cal_alpha               f64 = 1.0
 	row_cost_learner        RowCostLearner
 	session_patterns        SessionPatternStore
+	marginal_ring           MarginalCostRing
+	adaptive_depth          AdaptiveDepthController
+	q_cal                   QCalibration
+	latency_debt            LatencyDebtGuard
+	verify_mode_chooser     VerifyModeChooser
+	prompt_strategy         PromptSpecStrategy = .draft
+	last_marginal_cost_ms   f64
+	econ_gate               SpecEconGate
+	drafter_arb             HybridDrafterArbitrator
+	suffix_table            SuffixDraftTable
+	verdict_dedup           StepVerdictDedup
 }
 
 // TensorFold online weighted-OLS row_cost slope learner with >3.5x graph-capture
@@ -77,7 +88,7 @@ pub fn (mut r RowCostLearner) observe(extra_rows int, step_ms f64) bool {
 	if step_ms <= 0.0 {
 		return false
 	}
-	x := if extra_rows > 0 { f64(extra_rows) } else { 0.0 }
+	x := math.max(f64(extra_rows), 0.0)
 	y := step_ms
 
 	// >3.5x CUDA-graph-capture spike rejection against current reference latency.
@@ -201,8 +212,17 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		jacobi_width:       new_draft_width_controller(2, w, if w >= 4 { 4 } else { w })
 		capture_buf:        new_drafter_capture_buffer(1024)
 		suffix_policy:      new_suffix_policy()
-		prob_deciles:       new_prob_deciles()
-		session_patterns:   new_session_pattern_store(lookup_session_default_ttl_ms, 64, 12, 8192)
+		prob_deciles:        new_prob_deciles()
+		session_patterns:    new_session_pattern_store(lookup_session_default_ttl_ms, 64, 12, 8192)
+		marginal_ring:       new_marginal_cost_ring()
+		adaptive_depth:      new_adaptive_depth_controller(w)
+		q_cal:               new_q_calibration()
+		latency_debt:        new_latency_debt_guard()
+		verify_mode_chooser: new_verify_mode_chooser()
+		econ_gate:           new_spec_econ_gate()
+		drafter_arb:         new_hybrid_drafter_arbitrator(arb_default_window_edge_pos)
+		suffix_table:        new_suffix_draft_table(4096)
+		verdict_dedup:       new_step_verdict_dedup(256)
 	}
 }
 
@@ -400,10 +420,23 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 		accepted
 	}
 
-	// 1. Update online weighted-OLS row_cost learner and NLMS latency model.
+	// 1. Update online weighted-OLS row_cost learner, stall-proof metacontroller, and NLMS latency model.
 	if step_ms > 0.0 {
 		extra_rows := if policy == .plain || proposed <= 0 { 0 } else { proposed }
 		sc.row_cost_learner.observe(extra_rows, step_ms)
+		est_ms, est_ok := sc.marginal_ring.push_and_estimate(0, 1, 1, extra_rows, step_ms)
+		if est_ok {
+			sc.last_marginal_cost_ms = est_ms
+		}
+		sc.adaptive_depth.observe(extra_rows, acc, step_ms)
+		verify_rows := 1 + extra_rows
+		sc.econ_gate.observe(verify_rows, 1 + acc, step_ms * 1000.0)
+		vmode := sc.verify_mode_chooser.choose(verify_rows)
+		sc.verify_mode_chooser.observe(verify_rows, vmode, f64(1 + acc) * 1000.0 / step_ms)
+		if extra_rows > 0 {
+			sc.q_cal.observe(sc.expected_extra_tokens(extra_rows), f64(acc))
+			sc.latency_debt.observe(step_ms * 1000.0, acc, sc.base_decode_ms * 1000.0)
+		}
 		expected_ms := sc.predict_step_ms(policy, proposed, 1)
 		max_clamp := if expected_ms > 0.1 { 5.0 * expected_ms } else { 500.0 }
 		eff_step_ms := if step_ms > max_clamp {
@@ -415,10 +448,7 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 		}
 		if policy == .plain || proposed <= 0 {
 			alpha_d := 0.15
-			sc.base_decode_ms = (1.0 - alpha_d) * sc.base_decode_ms + alpha_d * eff_step_ms
-			if sc.base_decode_ms < 0.1 {
-				sc.base_decode_ms = 0.1
-			}
+			sc.base_decode_ms = math.max((1.0 - alpha_d) * sc.base_decode_ms + alpha_d * eff_step_ms, 0.1)
 		} else {
 			d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
 			t := f64(proposed)
@@ -630,7 +660,7 @@ pub fn (sc &SpeculationController) should_select_suffix(match_len int, suffix_wi
 	}
 	d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
 	bs := if batch_size > 0 { batch_size } else { 1 }
-	b_scale := if bs > 1 { 1.0 + 0.05 * f64(bs - 1) } else { 1.0 }
+	b_scale := 1.0 + 0.05 * f64(bs - 1)
 	rc := sc.row_cost_learner.row_cost_ratio(sc.gamma) * b_scale + sc.lookup_draft_cost_ms / d
 	mut neural_norm_tps := 1.0
 	if sc.spec_armed && (sc.has_dflash || sc.has_mtp) {
@@ -885,6 +915,63 @@ pub enum DraftPipelineMode {
 	coupled_verify
 	lookup_session
 	sparse_rejection
+	meta_plan
+	sampling_tree_plan
+}
+
+pub struct SamplingTreePlanConfig {
+pub:
+	logits           []f32
+	probs            []f32
+	temperature      f32
+	top_p            f32 = 0.95
+	block_id         u32
+	pos              u32
+	stream_tag       u32
+	seed             u64
+	draft_tok        int
+	seq_pos          int
+	obs_drafter      ArbDrafterKind
+	obs_tok_per_ms   f64
+	trigger_shadow   bool
+	tree_builder     SpecTreeBuilder
+	rank_probs       []f64
+	node_experts     [][]int
+	max_expert_ratio f64 = 2.0
+	suffix_ingest    []u32
+	suffix_context   []u32
+	suffix_max_len   int = 8
+	verdict          StepVerdict
+	has_verdict      bool
+}
+
+pub struct SamplingTreePlanOutcome {
+pub:
+	sampled_tok       int
+	top_p_kept        []int
+	point_mass_verify PointMassVerifyResult
+	econ_should_draft bool
+	econ_is_anchor    bool
+	econ_w1_us        f64
+	selected_drafter  ArbDrafterKind
+	shadow_started    bool
+	tree_nodes        []SpecTreeNode
+	tree_expected_tok f64
+	moe_pruned        MoePruneResult
+	suffix_draft      []u32
+	cached_verdict    ?StepVerdict
+	verdict_applied   bool
+}
+
+pub struct MetaPlanOutcome {
+pub:
+	prompt_sketch    PromptSketchFeatures
+	adaptive_depth   int
+	staircase        StaircaseCutResult
+	batch_admission  BatchAdmissionResult
+	verify_mode      VerifyMode
+	debt_allows_spec bool
+	marginal_cost_ms f64
 }
 
 pub struct DraftPipelineRequest {
@@ -922,6 +1009,12 @@ pub:
 	logits_rows      [][]f64
 	temperature      f64
 	sparse_inp       SparseRejectionBatchInput
+	prompt_tokens    []u32
+	tree_node_probs  []f64
+	staircase_cfg    StaircaseCutConfig
+	batch_req_probs  [][]f64
+	batch_sps_fn     ?fn (int) f64
+	sampling_tree    SamplingTreePlanConfig
 }
 
 pub struct DraftPipelineOutcome {
@@ -936,6 +1029,8 @@ pub:
 	coupled          CoupledVerifyOutcome
 	lookup           LookupSessionResult
 	sparse_rejection []SparseRejectionRowResult
+	meta_plan        MetaPlanOutcome
+	sampling_tree    SamplingTreePlanOutcome
 }
 
 // execute_pipeline_mode dispatches the selected speculative drafting or verification
@@ -1020,6 +1115,96 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 				mode:             .sparse_rejection
 				executed:         true
 				sparse_rejection: res
+			}
+		}
+		.meta_plan {
+			sketch := classify_prompt_spec_strategy(req.prompt_tokens)
+			if req.prompt_tokens.len > 0 {
+				sc.prompt_strategy = sketch.strategy
+			}
+			depth := sc.adaptive_depth.decide()
+			cut := staircase_verify_cut(req.tree_node_probs, &sc.q_cal, req.staircase_cfg)
+			base_d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
+			eff_g := sc.row_cost_learner.row_cost_ratio(sc.gamma)
+			sps_cb := req.batch_sps_fn or {
+				fn [base_d, eff_g] (b int) f64 {
+					extra := if b > 1 { f64(b - 1) } else { 0.0 }
+					return 1000.0 / (base_d * (1.0 + eff_g * extra))
+				}
+			}
+			admit := admit_batch_spec_candidates(req.batch_req_probs, sps_cb)
+			v_rows := if admit.total_batch_rows > 0 {
+				admit.total_batch_rows
+			} else if cut.tile_rows > 0 {
+				cut.tile_rows
+			} else {
+				1 + depth
+			}
+			vmode := sc.verify_mode_chooser.choose(v_rows)
+			debt_ok := sc.latency_debt.should_allow_spec()
+			return DraftPipelineOutcome{
+				mode:      .meta_plan
+				executed:  true
+				meta_plan: MetaPlanOutcome{
+					prompt_sketch:    sketch
+					adaptive_depth:   depth
+					staircase:        cut
+					batch_admission:  admit
+					verify_mode:      vmode
+					debt_allows_spec: debt_ok
+					marginal_cost_ms: sc.last_marginal_cost_ms
+				}
+			}
+		}
+		.sampling_tree_plan {
+			cfg := req.sampling_tree
+			sampled := gumbel_max_sample_f32(cfg.logits, cfg.temperature, cfg.block_id,
+				cfg.pos, cfg.stream_tag, cfg.seed)
+			kept := top_p_lower_bound_filter_f32(cfg.probs, cfg.top_p)
+			pm := point_mass_reject_verify_f32(cfg.probs, cfg.draft_tok, cfg.block_id,
+				cfg.pos, cfg.seed)
+			shadow_started := if cfg.trigger_shadow {
+				sc.drafter_arb.trigger_shadow_probe(cfg.seq_pos)
+			} else {
+				false
+			}
+			if cfg.obs_tok_per_ms > 0.0 {
+				sc.drafter_arb.observe(cfg.seq_pos, cfg.obs_drafter, cfg.obs_tok_per_ms)
+			}
+			drafter := sc.drafter_arb.select_drafter(cfg.seq_pos)
+			tree := cfg.tree_builder.build(cfg.rank_probs)
+			exp_tok := spec_tree_expected_tokens(tree)
+			pruned := prune_moe_tree_leaves(tree, cfg.node_experts, cfg.max_expert_ratio)
+			if cfg.suffix_ingest.len > 0 {
+				sc.suffix_table.ingest(cfg.suffix_ingest)
+			}
+			suf := sc.suffix_table.propose(cfg.suffix_context, cfg.suffix_max_len)
+			mut cached := sc.verdict_dedup.lookup(cfg.verdict.step_id)
+			mut applied := false
+			if cfg.has_verdict {
+				cv, ok := sc.verdict_dedup.commit_once(cfg.verdict)
+				cached = cv
+				applied = ok
+			}
+			return DraftPipelineOutcome{
+				mode:          .sampling_tree_plan
+				executed:      true
+				sampling_tree: SamplingTreePlanOutcome{
+					sampled_tok:       sampled
+					top_p_kept:        kept
+					point_mass_verify: pm
+					econ_should_draft: sc.econ_gate.should_draft()
+					econ_is_anchor:    sc.econ_gate.is_anchor_round()
+					econ_w1_us:        sc.econ_gate.fitted_w1_us()
+					selected_drafter:  drafter
+					shadow_started:    shadow_started
+					tree_nodes:        tree
+					tree_expected_tok: exp_tok
+					moe_pruned:        pruned
+					suffix_draft:      suf
+					cached_verdict:    cached
+					verdict_applied:   applied
+				}
 			}
 		}
 	}

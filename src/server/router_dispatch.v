@@ -627,6 +627,9 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 		'/v1/cache/clear' {
 			return h.handle_cache_clear(req)
 		}
+		'/v1/answer_now' {
+			return h.handle_answer_now(req)
+		}
 		'/v1/admin/hibernate' {
 			return h.handle_admin_hibernate(req)
 		}

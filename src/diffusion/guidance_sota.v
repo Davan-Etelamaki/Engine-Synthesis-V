@@ -336,6 +336,29 @@ pub fn apply_projected_guidance_f64(mut state ProjectedGuidanceState, cond []f64
 	return out
 }
 
+// apply_projected_guidance_f32 dispatches zero-weight-copy tangential CFG/NAG
+// projection directly on FP32 slices when momentum and norm clipping are inactive,
+// otherwise executes stateful FP64 momentum projected guidance.
+fn apply_projected_guidance_f32(mut state ProjectedGuidanceState, cond []f32, uncond []f32, cfg ProjectedGuidanceConfig, cap_ratio f32) ![]f32 {
+	if cfg.momentum_beta == 0.0 && cfg.norm_threshold == 0.0 {
+		return apply_tangential_guidance_f32(cond, uncond, TangentialGuidanceConfig{
+			guidance_scale: f32(cfg.guidance_scale)
+			parallel_scale: f32(cfg.parallel_weight)
+			perp_scale:     f32(1.0)
+			cap_ratio:      cap_ratio
+			norm_eps:       f32(cfg.norm_eps)
+		})
+	}
+	c64 := f32_slice_to_f64(cond)
+	u64_arr := f32_slice_to_f64(uncond)
+	out64 := apply_projected_guidance_f64(mut state, c64, u64_arr, cfg)!
+	mut out := []f32{len: out64.len}
+	for i, v in out64 {
+		out[i] = f32(v)
+	}
+	return out
+}
+
 // ============================================================================
 // 3. Timestep-Modulated Residual Caching (https://arxiv.org/abs/2411.19108)
 // ============================================================================

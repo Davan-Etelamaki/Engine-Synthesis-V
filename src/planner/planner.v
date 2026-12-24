@@ -29,6 +29,7 @@ pub:
 	kv_codec             string
 	recommended_buckets  []int
 	host_plan            HostMemoryPlan
+	kv_pool_plan         KVFamilyPoolPlan
 	from_manifest        bool
 }
 
@@ -190,9 +191,33 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 		bytes_per_tok *= f64(cfg.kv_resident_tokens) / pool_tokens
 	}
 	gib := f64(u64(1) << 30)
-	kv_pool_gib := (pool_tokens * bytes_per_tok) / gib
 	rec_per_ctx := compute_recurrent_bytes_per_ctx(&loaded_cfg, from_manifest, cfg.gdn_staged)
-	recurrent_gib := (f64(ctx_count) * f64(rec_per_ctx)) / gib
+	mut rec_specs := []StateSlotSpec{}
+	if rec_per_ctx > 0 && ctx_count > 0 {
+		rec_specs << StateSlotSpec{
+			family_name:         'recurrent_state'
+			is_recurrent:        true
+			window_tokens:       0
+			fixed_bytes_per_ctx: rec_per_ctx
+			owner_loops:         [0]
+		}
+	}
+	bpt_per_layer := if num_kv_layers > 0 { bytes_per_tok / f64(num_kv_layers) } else { 0.0 }
+	kv_layout := build_loop_cache_layout(1, LoopKvPolicy{ kind: .per_loop }, num_kv_layers,
+		num_kv_heads, head_dim, bpt_per_layer, rec_specs) or { LoopCacheLayout{} }
+	ctx_for_pool := if ctx_count > 0 { ctx_count } else { 1 }
+	per_ctx_seq := if pool_tokens_i64 > 0 { pool_tokens_i64 / i64(ctx_for_pool) } else { i64(cfg.max_seq_len) }
+	kv_pool_plan := plan_kv_family_pools(kv_layout, ctx_for_pool, per_ctx_seq) or { KVFamilyPoolPlan{} }
+	kv_pool_gib := if kv_pool_plan.total_kv_bytes > 0 {
+		f64(kv_pool_plan.total_kv_bytes) / gib
+	} else {
+		(pool_tokens * bytes_per_tok) / gib
+	}
+	recurrent_gib := if ctx_count > 0 && kv_pool_plan.total_recurrent_bytes > 0 {
+		f64(kv_pool_plan.total_recurrent_bytes) / gib
+	} else {
+		(f64(ctx_count) * f64(rec_per_ctx)) / gib
+	}
 	staging_bytes := compute_staging_bytes(&cfg, hidden_size, vocab_size, rec_per_ctx, ctx_count)
 	staging_gib := f64(staging_bytes) / gib
 	reserve_gib := if cfg.vram_reserve_gib > 0.0 { cfg.vram_reserve_gib } else { 6.00 }
@@ -237,6 +262,7 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 		kv_codec: kv.kv_codec_name(codec)
 		recommended_buckets: rec_buckets
 		host_plan: host_plan
+		kv_pool_plan: kv_pool_plan
 		from_manifest: from_manifest
 	}
 }

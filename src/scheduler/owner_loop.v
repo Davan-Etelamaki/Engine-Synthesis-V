@@ -867,6 +867,7 @@ fn (mut o OwnerLoop) run() {
 			}
 		}
 		// 3b. Double-buffered OverlapScheduler stage (D8-01) into inactive BufferSlot A/B.
+		t_stage_start := time.sys_mono_now()
 		o.stage_pre_buf.clear()
 		o.stage_dec_buf.clear()
 		for j in unsafe { o.sched.jobs } {
@@ -886,6 +887,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		_ = o.overlap.prepare_next(ctx.step_index, o.stage_pre_buf, o.stage_dec_buf,
 			draft_width_ceiling(&ctx, unsafe { o.sched }), ctx.cfg.mtp_draft_tokens > 0, acc_rate)
+		t_step_start := time.sys_mono_now()
 		// 4. Drive exactly one step using the boundary's single config snapshot.
 		outs := unsafe { o.sched.step_batch_with_cfg(ctx.cfg) } or {
 			step_err := err.msg()
@@ -905,6 +907,11 @@ fn (mut o OwnerLoop) run() {
 			}
 			fault_outs
 		}
+		t_step_end := time.sys_mono_now()
+		host_launch_ns := t_step_start - t_stage_start
+		step_dur_ns := t_step_end - t_step_start
+		overrun := !o.overlap.can_late_commit_prompt(step_dur_ns, host_launch_ns, step_dur_ns)
+		_ = o.overlap.observe_step_timing(host_launch_ns, step_dur_ns, overrun)
 		_ = o.overlap.commit_and_swap()
 		unsafe {
 			o.sched.overlap = o.overlap

@@ -25,6 +25,8 @@ pub mut:
 	gdsf_base_l                 f64
 	size_pages                  int = 1
 	vram_child_count            int
+	shape_hash                  u64
+	turn_count                  int
 }
 
 pub struct RadixEvictVictim {
@@ -69,6 +71,11 @@ pub mut:
 	last_replaced_ckpt       int = -1
 	on_evict_gdn_ckpt        fn (ckpt_id int) = unsafe { nil }
 	discarded_gdn_ckpts      []int
+	portfolio                KvPortfolioEvaluator = new_kv_portfolio_evaluator(PrefillCostModel{})
+	portfolio_evict_enabled  bool
+	active_shape_hash        u64
+	active_prompt_tokens     int
+	planned_taps             []int
 }
 
 pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec string) {
@@ -127,6 +134,8 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.lru_heap_pos = map[int]int{}
 	rt.lru_heap_ready = true
 	rt.img_span_hash_cache = map[u64]u64{}
+	rt.portfolio = new_kv_portfolio_evaluator(PrefillCostModel{})
+	rt.planned_taps = []int{}
 }
 
 pub fn (rt &RadixTree) salt_hash() u64 {
@@ -164,6 +173,8 @@ pub fn new_radix_tree() RadixTree {
 		lru_heap_pos:        map[int]int{}
 		lru_heap_ready:      true
 		img_span_hash_cache: map[u64]u64{}
+		portfolio:           new_kv_portfolio_evaluator(PrefillCostModel{})
+		planned_taps:        []int{}
 	}
 }
 
@@ -661,10 +672,19 @@ pub fn (mut rt RadixTree) match_prefix(tokens []u32, page_size int) (int, []int)
 }
 
 pub fn (mut rt RadixTree) match_prefix_full(tokens []u32, page_size int) RadixPrefixMatch {
-	if rt.tier_pt != unsafe { nil } {
-		return rt.match_prefix_with_tiers(tokens, page_size, rt.tier_pt)
+	rt.active_prompt_tokens = tokens.len
+	res := if rt.tier_pt != unsafe { nil } {
+		rt.match_prefix_with_tiers(tokens, page_size, rt.tier_pt)
+	} else {
+		rt.match_prefix_vram_only(tokens, page_size)
 	}
-	return rt.match_prefix_vram_only(tokens, page_size)
+	if res.node_indices.len > 0 {
+		_ = rt.portfolio.record_request_demand(res.node_indices)
+		if rt.portfolio_evict_enabled && rt.nodes[res.node_indices[0]].shape_hash == 0 {
+			_ = rt.tag_node_request_shape(res.node_indices[0], tokens, []u32{}, 1, [res.matched_tokens])
+		}
+	}
+	return res
 }
 
 // match_prefix_with_tiers matches the deepest prefix across resident RadixTree

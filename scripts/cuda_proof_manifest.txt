@@ -17,9 +17,11 @@ tests/cuda/draft/test_photon_qsa_loopcd.cu
 tests/cuda/draft/test_turbo_kernels.cu
 tests/cuda/gdn/test_gdn_codec_splitkv.cu
 tests/cuda/gdn/test_gdn_deltalog.cu
+tests/cuda/gdn/test_gdn_fused_smem_proof.cu
 tests/cuda/gdn/test_gdn_hotpath.cu
 tests/cuda/gdn/test_gdn_int8_and_ef.cu
 tests/cuda/gdn/test_gdn_kh_prefill_and_fp8s.cu
+tests/cuda/gdn/test_gdn_neumann_sparse_proof.cu
 tests/cuda/gdn/test_gdn_proj_replay.cu
 tests/cuda/gdn/test_gdn_tree_and_multilane.cu
 tests/cuda/gdn/test_gdn_v2_replay_unwrite.cu
@@ -39,7 +41,9 @@ tests/cuda/gemv/test_exl3_prefill_nvfp4.cu
 tests/cuda/gemv/test_exl3_splitk_moe_mma.cu
 tests/cuda/gemv/test_gemv_exl3_had_concurrent_streams.cu
 tests/cuda/gemv/test_gemv_exl3_mma.cu
+tests/cuda/gemv/test_gemv_nvfp4_lattice_proof.cu
 tests/cuda/gemv/test_gemv_ops_hotpath.cu
+tests/cuda/gemv/test_gemv_soa_subwarp_proof.cu
 tests/cuda/gemv/test_had128_exl3_sealkv.cu
 tests/cuda/gemv/test_lowrank_mxfp4_trellis.cu
 tests/cuda/gemv/test_math_proofs_gemv_had.cu
@@ -51,6 +55,7 @@ tests/cuda/kv/test_kv_qsa_hydragen_reuse.cu
 tests/cuda/kv/test_kv_relaxkv_specache_pillar.cu
 tests/cuda/kv/test_kv_sealkv_fa2_photon.cu
 tests/cuda/kv/test_kv_sealkv_mr4_graph.cu
+tests/cuda/kv/test_kv_synth_proofs.cu
 tests/cuda/kv/test_math_proofs_attn_causality.cu
 tests/cuda/kv/test_math_proofs_qsa_nvfp4.cu
 tests/cuda/kv/test_qsa_trained_indexer.cu
@@ -58,8 +63,10 @@ tests/cuda/kv/test_sealkv_paged_tc_prefill.cu
 tests/cuda/kv/test_sealkv_wide_verify.cu
 tests/cuda/moe/test_fp8_exl3_moe.cu
 tests/cuda/moe/test_moe_ballot_lda_evict.cu
+tests/cuda/moe/test_moe_bucket_mxfp4_proof.cu
 tests/cuda/moe/test_moe_chunk_swap_bench.cu
 tests/cuda/moe/test_moe_determinism_graph.cu
+tests/cuda/moe/test_moe_entropy_router_proof.cu
 tests/cuda/moe/test_moe_hotpath.cu
 tests/cuda/moe/test_moe_router_and_treewy.cu
 tests/cuda/nemochonk/test_nc_gemm_4b6b_concurrent_streams.cu
@@ -81,6 +88,8 @@ tests/cuda/ops/test_ops_sampling_graph_dequant.cu
 tests/cuda/ops/test_pdl_and_moe_fused.cu
 tests/cuda/ops/test_philox_gumbel_sample.cu
 tests/cuda/ops/test_sampling_composition_proof.cu
+tests/cuda/ops/test_subspace_steer_topk_proof.cu
+tests/cuda/ops/test_tp_lamport_e4m3_proof.cu
 tests/cuda/vision/test_vision_convert_mrope_patch.cu
 tests/cuda/vision/test_vision_norm_rope_sdpa.cu
 tests/cuda/vision/test_vision_tc_sdpa.cu

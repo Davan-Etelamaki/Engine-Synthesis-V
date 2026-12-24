@@ -300,9 +300,13 @@ fn compute_vmm_pool_bytes(codec KvCodec, num_pages int, page_size int, kv_layers
 	if num_pages <= 0 || page_size <= 0 {
 		return 0
 	}
-	bpt := kv_codec_bytes_per_token(codec, kv_layers, kv_heads, head_dim)
-	bpt_u64 := u64(math.ceil(bpt))
-	return u64(num_pages) * u64(page_size) * bpt_u64
+	layers := if kv_layers > 0 { kv_layers } else { 12 }
+	heads := if kv_heads > 0 { kv_heads } else { 4 }
+	dim := if head_dim > 0 { head_dim } else { 256 }
+	full_flags := []bool{len: layers, init: true}
+	dims := []int{len: layers, init: dim}
+	budget := compute_hybrid_kv_pool_budget(full_flags, heads, dims, codec, 0)
+	return u64(num_pages) * u64(page_size) * budget.bytes_per_token
 }
 
 pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_reclaim bool) PageTable {
@@ -400,6 +404,14 @@ pub fn (mut pt PageTable) apply_kv_policy_config(cfg config.RuntimeConfig) {
 		enabled:          cfg.asym_cache_enabled
 		tile_align_pages: cfg.asym_cache_tile_align_pages
 	}
+	n_layers := if cfg.pyramid_kv_num_layers > 0 { cfg.pyramid_kv_num_layers } else { 48 }
+	mut anchor_layers := []int{}
+	for l := 0; l < n_layers; l++ {
+		if select_layerwise_kv_precision(l, n_layers, false, false) == .fp16 {
+			anchor_layers << l
+		}
+	}
+	pt.mixed_prec_policy = new_mixed_precision_kv_policy(n_layers, pt.kv_codec, anchor_layers)
 }
 
 pub fn (mut pt PageTable) configure_runtime_knobs(kv_codec_raw string, dual_stream_dma bool, kva_split_layer int, prefill_head_alias bool, photon_enabled bool) {

@@ -37,6 +37,12 @@ fn test_inflate_and_intersect_rect() {
 		h: 7
 	}
 	assert inflate_rect(RectI{ x: 0, y: 0, w: 0, h: 10 }, 4, bounds) == RectI{}
+	// Disjoint on X axis only (overlapping Y) must clamp to empty RectI{}.
+	assert inflate_rect(RectI{ x: 120, y: 10, w: 10, h: 10 }, 4, bounds) == RectI{}
+	// Disjoint on Y axis only (overlapping X) must clamp to empty RectI{}.
+	assert inflate_rect(RectI{ x: 10, y: 100, w: 10, h: 10 }, 4, bounds) == RectI{}
+	// Negative pad shrinking width to <= 0 while height stays > 0 must clamp to empty RectI{}.
+	assert inflate_rect(RectI{ x: 10, y: 10, w: 6, h: 20 }, -4, bounds) == RectI{}
 }
 
 fn test_coalesce_dirty_rects() {
@@ -121,6 +127,26 @@ fn test_dirty_propagate_halo_and_revs() {
 	assert tracker.node_rev[3] == 1
 	assert tracker.dirty_rects.len == 1
 	assert tracker.dirty_rects[0] == out[0]
+	assert tracker.drift_guard.initialized
+	assert tracker.last_drift_report.pass_index == 1
+	assert tracker.last_drift_report.edit_delta > 0.0
+	assert tracker.clamped_strength >= tracker.drift_guard.cfg.quantiles.strength_min
+
+	// Empty-region root produces coalesced.len == 0 and leaves drift_guard uninitialized.
+	mut empty_tracker := DirtyTracker{
+		node_rev: map[u64]u64{}
+	}
+	empty_out := dirty_propagate([
+		EditNode{
+			id:        10
+			kind:      .source_layer
+			parent_id: 0
+			op_name:   'empty'
+			region:    RectI{ x: 0, y: 0, w: 0, h: 0 }
+		},
+	], 10, bounds, mut empty_tracker)
+	assert empty_out.len == 0
+	assert !empty_tracker.drift_guard.initialized
 }
 
 fn test_tile_keys_for_rect_grid_and_mip() {

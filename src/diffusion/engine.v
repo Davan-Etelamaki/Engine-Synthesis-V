@@ -548,13 +548,14 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 							})!
 						}
 						.apg {
-							apply_projected_guidance_f64(mut apg_state, c64, u64_arr,
-								ProjectedGuidanceConfig{
-									guidance_scale:  f64(stage.cfg_scale)
-									parallel_weight: f64(plan.apg_parallel_weight)
-									momentum_beta:   f64(plan.apg_momentum)
-									norm_threshold:  f64(plan.apg_norm_threshold)
-								})!
+							apg_f32 := apply_projected_guidance_f32(mut apg_state, pred_cond,
+								pred_uncond, ProjectedGuidanceConfig{
+								guidance_scale:  f64(stage.cfg_scale)
+								parallel_weight: f64(plan.apg_parallel_weight)
+								momentum_beta:   f64(plan.apg_momentum)
+								norm_threshold:  f64(plan.apg_norm_threshold)
+							}, f32(0.0))!
+							f32_slice_to_f64(apg_f32)
 						}
 						.nag {
 							apply_normalized_attn_guidance_f64(c64, u64_arr, AttnGuidanceConfig{

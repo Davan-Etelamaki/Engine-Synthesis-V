@@ -4,6 +4,7 @@ import cuda
 import encoding.binary
 import math
 import os
+import substrate
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -79,6 +80,10 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 }
 
 pub fn (mut p PleTable) close() {
+	if p.fp32_hot_cache != unsafe { nil } {
+		p.fp32_hot_cache.free()
+		p.fp32_hot_cache = unsafe { nil }
+	}
 	p.vram_hot_mu.lock()
 	p.vram_hot_ptrs.clear()
 	p.vram_hot_order.clear()
@@ -411,10 +416,7 @@ pub fn (mut p PleTable) read_row_bytes(rel_offset u64, nbytes int) ![]u8 {
 		return buf
 	}
 	mut buf := []u8{len: nbytes}
-	got := C.pread(p.fd.fd, buf.data, u64(nbytes), i64(abs_off))
-	if got < i64(nbytes) {
-		return error('short pread on ${p.file_path}: got ${got}/${nbytes}')
-	}
+	_ = substrate.pread_all_eintr(p.fd.fd, buf.data, u64(nbytes), abs_off)!
 	p.disk_reads++
 	return buf
 }
@@ -476,6 +478,24 @@ pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
 		return 0
 	}
 	preds := p.predict_top4(prev_tok)
+	if p.mmap_ptr != unsafe { nil } {
+		mut offs := []u64{cap: preds.len}
+		for tok in preds {
+			if tok in p.hot_cache || p.is_vram_hot(tok) {
+				continue
+			}
+			abs_off := p.data_offset + u64(tok) * u64(row_bytes)
+			if abs_off + u64(row_bytes) <= p.mmap_len {
+				offs << abs_off
+			}
+		}
+		if offs.len == 0 {
+			return 0
+		}
+		_ = substrate.prefetch_mmap_pages_dedup(p.mmap_ptr, p.mmap_len, offs, u64(row_bytes))
+		p.prefetched += u64(offs.len)
+		return offs.len
+	}
 	mut loaded := 0
 	page_mask := ~u64(4095)
 	for tok in preds {
@@ -484,21 +504,8 @@ pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
 		}
 		abs_off := p.data_offset + u64(tok) * u64(row_bytes)
 		p_start := abs_off & page_mask
-		mut p_end := (abs_off + u64(row_bytes) + u64(4095)) & page_mask
-		if p.mmap_ptr != unsafe { nil } {
-			if abs_off + u64(row_bytes) > p.mmap_len {
-				continue
-			}
-			if p_end > p.mmap_len {
-				p_end = p.mmap_len
-			}
-			if p_end > p_start {
-				ple_checked_madvise(unsafe { voidptr(u64(p.mmap_ptr) + p_start) }, p_end - p_start,
-					C.MADV_WILLNEED, 'prefetch_next')
-				p.prefetched++
-				loaded++
-			}
-		} else if p.fd.fd >= 0 && p_end > p_start {
+		p_end := (abs_off + u64(row_bytes) + u64(4095)) & page_mask
+		if p.fd.fd >= 0 && p_end > p_start {
 			ple_checked_fadvise(p.fd.fd, i64(p_start), i64(p_end - p_start), C.POSIX_FADV_WILLNEED,
 				'prefetch_next')
 			p.prefetched++
@@ -976,14 +983,9 @@ pub fn (p &PleTable) shard_row_ptr(global_row i64, fallback_buf &u8, fallback_le
 		return unsafe { &u8(u64(p.mmap_ptr) + abs_off) }
 	}
 	if p.file_open && fallback_buf != unsafe { nil } && fallback_len >= p.row_bytes {
-		mut got_total := i64(0)
-		for got_total < i64(p.row_bytes) {
-			got := C.pread(p.fd.fd, unsafe { voidptr(u64(fallback_buf) + u64(got_total)) }, u64(i64(p.row_bytes) - got_total), i64(abs_off + u64(got_total)))
-			if got <= 0 {
-				eprintln('[ple_table] ERROR: short pread row=${global_row} off=${abs_off}: ${got_total}/${p.row_bytes} rc=${got}')
-				return none
-			}
-			got_total += got
+		substrate.pread_all_eintr(p.fd.fd, fallback_buf, u64(p.row_bytes), abs_off) or {
+			eprintln('[ple_table] ERROR: pread row=${global_row} off=${abs_off}: ${err}')
+			return none
 		}
 		return fallback_buf
 	}

@@ -375,11 +375,52 @@ fn eval_regime(name string, b int, s int, d int, ctx int, cf string, hw Hardware
 }
 
 pub fn analyze_bottlenecks(hw HardwareSpec, wp ModelWeightProfile, microbench_json string, cuobjdump_file string, counterfactual string) !BottleneckAnalysis {
-	cf := if counterfactual.len > 0 { counterfactual } else { 'baseline' }
+	mut cf := if counterfactual.len > 0 { counterfactual } else { 'baseline' }
 	mut warnings := hw.warnings.clone()
 	floors := load_microbench_floors(microbench_json, hw.arch)
 	if floors.len == 0 && microbench_json.len > 0 {
 		warnings << 'no calibrated microbench floors found for arch=${hw.arch} in ${microbench_json}; using conservative defaults'
+	}
+	if cf == 'autotune' {
+		mut tuner := new_spread_gated_autotuner(hw, SpreadAutotunerConfig{
+			margin:           0.01
+			interleave_every: 2
+			confirm_pairs:    2
+			higher_is_better: false
+			content_tag:      'bottleneck_cf:${wp.n_layers}:${wp.hidden_size}'
+		})!
+		cands := [
+			AutotuneCandidate{ knob_name: 'cf', value: '9a_m64' },
+			AutotuneCandidate{ knob_name: 'cf', value: '9a_m128' },
+			AutotuneCandidate{ knob_name: 'cf', value: 'fusion_decode' },
+			AutotuneCandidate{ knob_name: 'cf', value: 'gemv_4b6b_1600gbs' },
+			AutotuneCandidate{ knob_name: 'cf', value: 'moe_native_mxfp4_tc' },
+		]
+		measure_cf := fn [hw, wp, floors] (knobs map[string]string) !f64 {
+			active_cf := knobs['cf'] or { 'baseline' }
+			r_dec := eval_regime('c1_decode', 1, 1, 0, 0, active_cf, hw, wp, floors)
+			r_pf := eval_regime('prefill_4k', 1, 4096, 0, 0, active_cf, hw, wp, floors)
+			return r_dec.t_model_ms + r_pf.t_model_ms
+		}
+		_ := tuner.run(cands, measure_cf)!
+		chosen := tuner.accepted_knobs()
+		spread := tuner.baseline_spread()
+		if best_cf := chosen['cf'] {
+			cf = best_cf
+		} else {
+			cf = 'baseline'
+			warnings << 'autotune retained baseline (spread=${spread:.4f}ms)'
+		}
+	} else if cf == 'loop_routed' {
+		router := new_pass1_depth_router(2, 4, [
+			[1.2, 0.8, 0.5, 0.5],
+			[0.9, 0.6, 0.4, 0.4],
+			[0.7, 0.5, 0.3, 0.3],
+		], [0.2, 0.0, -0.3], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [0.5, 0.5, 0.5])!
+		h_norm := f64(wp.hidden_size) / 4096.0
+		l_norm := f64(wp.n_layers) / 64.0
+		route := router.route_pass1([h_norm, l_norm, h_norm, l_norm], 2)!
+		warnings << 'loop_routed selected depth=${route.selected_depth}/${router.max_loops}'
 	}
 	if cf == 'moe_native_mxfp4_tc' && hw.tc_fp4_flops_per_sm_cycle <= 0.0 {
 		warnings << 'counterfactual moe_native_mxfp4_tc is a no-op on ${hw.arch} (tc_fp4_flops_per_sm_cycle=0)'

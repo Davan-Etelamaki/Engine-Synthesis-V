@@ -52,6 +52,7 @@ fn build_ctx_mirror(ctx &StepCtx, sched &Scheduler) StepCtxMirror {
 		mut max_context_tokens := 0
 		mut priority := PriorityLane.normal
 		mut prefix_hash := u64(0)
+		mut uncached_prefix_hash := u64(0)
 		mut found := false
 		if lp != unsafe { nil } {
 			if req := lp.pending[id] {
@@ -61,6 +62,7 @@ fn build_ctx_mirror(ctx &StepCtx, sched &Scheduler) StepCtxMirror {
 				max_context_tokens = req.max_context_tokens
 				priority = req.priority
 				prefix_hash = req.prefix_hash
+				uncached_prefix_hash = uncached_leading_block_hash(req.prompt_tokens, 0)
 				found = true
 			}
 		}
@@ -78,14 +80,15 @@ fn build_ctx_mirror(ctx &StepCtx, sched &Scheduler) StepCtxMirror {
 			}
 		}
 		jobs << WaitingJob{
-			job_id:             id
-			prompt_left:        prompt_left
-			max_new:            max_new
-			submit_seq:         id // next_job_id is monotone: id order == submit order
-			reserved_pages:     reserved_pages
-			max_context_tokens: max_context_tokens
-			priority:           priority
-			prefix_hash:        prefix_hash
+			job_id:               id
+			prompt_left:          prompt_left
+			max_new:              max_new
+			submit_seq:           id // next_job_id is monotone: id order == submit order
+			reserved_pages:       reserved_pages
+			max_context_tokens:   max_context_tokens
+			priority:             priority
+			prefix_hash:          prefix_hash
+			uncached_prefix_hash: uncached_prefix_hash
 		}
 	}
 	mut running := map[int]bool{}

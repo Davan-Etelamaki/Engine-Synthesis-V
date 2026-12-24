@@ -57,6 +57,7 @@ pub:
 	attribute_cutoff     AttributeCutoff
 	tiled_upscale        TiledUpscaleConfig
 	prompt_schedule      []StepPromptEntry
+	edit_quantiles       VisualEditQuantileBounds
 	stateless            bool = true
 }
 
@@ -617,6 +618,7 @@ pub fn (p WorkflowPlan) with_rescale_phi(phi f32) !WorkflowPlan {
 		attribute_cutoff:     p.attribute_cutoff
 		tiled_upscale:        p.tiled_upscale
 		prompt_schedule:      p.prompt_schedule.clone()
+		edit_quantiles:       p.edit_quantiles
 		stateless:            p.stateless
 	}
 }
@@ -672,10 +674,27 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 		plan.reference_images_b64.clone()
 	}
 	validate_reference_images_b64(eff_refs)!
+	presets := builtin_task_mode_presets()
+	mut strength_samples := []f64{cap: presets.len}
+	mut cfg_samples := []f64{cap: presets.len}
+	for tp in presets {
+		strength_samples << f64(tp.strength)
+		cfg_samples << f64(tp.cfg)
+	}
+	edit_quantiles := fit_visual_edit_quantile_bounds(strength_samples, cfg_samples, [
+		-0.85,
+		-0.5,
+		-0.25,
+		0.0,
+		0.25,
+		0.5,
+		0.85,
+	])!
 	return WorkflowPlan{
 		...plan
 		reference_images_b64: eff_refs
 		soft_blend:           req.soft_blend
 		tiled_upscale:        req.tiled_upscale
+		edit_quantiles:       edit_quantiles
 	}
 }

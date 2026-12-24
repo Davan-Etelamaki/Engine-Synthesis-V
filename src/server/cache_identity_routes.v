@@ -695,6 +695,9 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 		}
 		include_pinned = (m['include_pinned'] or { json2.Any(false) }).bool()
 	}
+	if h.branch_memo != unsafe { nil } {
+		h.branch_memo.clear()
+	}
 	mut cleared_ram := 0
 	mut cleared_radix := 0
 	mut preserved_sys := 0

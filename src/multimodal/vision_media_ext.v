@@ -1142,6 +1142,18 @@ fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtrac
 	}
 }
 
+fn append_indirect_injection_warning(text string, existing []string) []string {
+	mut out := existing.clone()
+	if text.len == 0 {
+		return out
+	}
+	td := score_indirect_injection_dominance(text, '', default_trigger_dominance_config())
+	if td.trigger_detected {
+		out << 'indirect_injection_trigger_detected'
+	}
+	return out
+}
+
 pub fn extract_document(filename string, mime string, raw []u8, limits DocExtractLimits) !DocExtractResult {
 	if raw.len == 0 {
 		return error('empty document payload')
@@ -1152,7 +1164,15 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 	fl := filename.to_lower().trim_space()
 	ml := mime.to_lower().trim_space()
 	if fl.ends_with('.pdf') || ml == 'application/pdf' || (raw.len >= 5 && raw[0..5].bytestr() == '%PDF-') {
-		return extract_pdf_text_and_scan_pages(raw, limits)
+		pdf_res := extract_pdf_text_and_scan_pages(raw, limits)!
+		return DocExtractResult{
+			doc_type:      pdf_res.doc_type
+			text:          pdf_res.text
+			page_count:    pdf_res.page_count
+			scanned_pages: pdf_res.scanned_pages
+			needs_ocr:     pdf_res.needs_ocr
+			warnings:      append_indirect_injection_warning(pdf_res.text, pdf_res.warnings)
+		}
 	}
 	if fl.ends_with('.docx') || fl.ends_with('.odt') || fl.ends_with('.pptx') || ml.contains('officedocument')
 		|| ml.contains('opendocument') || (raw.len >= 4 && raw[0] == 0x50 && raw[1] == 0x4b && raw[2] == 0x03 && raw[3] == 0x04) {
@@ -1165,24 +1185,30 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 		} else {
 			'docx'
 		}
+		clean := sanitize_media_placeholders(txt)
 		return DocExtractResult{
 			doc_type:   dt
-			text:       sanitize_media_placeholders(txt)
+			text:       clean
 			page_count: 1
+			warnings:   append_indirect_injection_warning(clean, []string{})
 		}
 	}
 	if fl.ends_with('.html') || fl.ends_with('.htm') || fl.ends_with('.xml') || ml.contains('html') || ml.contains('xml') {
 		s := raw.bytestr()
 		check_xxe_payload(s)!
+		clean := sanitize_media_placeholders(strip_markup_tags(s))
 		return DocExtractResult{
 			doc_type:   if fl.ends_with('.xml') || ml.contains('xml') { 'xml' } else { 'html' }
-			text:       sanitize_media_placeholders(strip_markup_tags(s))
+			text:       clean
 			page_count: 1
+			warnings:   append_indirect_injection_warning(clean, []string{})
 		}
 	}
+	clean_txt := sanitize_media_placeholders(raw.bytestr().trim_space())
 	return DocExtractResult{
 		doc_type:   'text'
-		text:       sanitize_media_placeholders(raw.bytestr().trim_space())
+		text:       clean_txt
 		page_count: 1
+		warnings:   append_indirect_injection_warning(clean_txt, []string{})
 	}
 }

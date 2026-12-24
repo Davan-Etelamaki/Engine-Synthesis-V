@@ -220,7 +220,7 @@ fn parse_responses_tools(m map[string]json2.Any) !([]tokenizer.ChatTool, string,
 			continue
 		}
 		if ttype == 'custom' {
-			cname := (tm['name'] or { json2.Any('') }).str().trim_space()
+			cname := sanitize_control_text_boundary((tm['name'] or { json2.Any('') }).str()).sanitized.trim_space()
 			if cname.len == 0 {
 				return error('tools|invalid_input|`custom` tool requires a non-empty `name`.')
 			}
@@ -274,6 +274,7 @@ fn parse_responses_tools(m map[string]json2.Any) !([]tokenizer.ChatTool, string,
 				params_str = p.json_str()
 			}
 		}
+		name = sanitize_control_text_boundary(name).sanitized.trim_space()
 		if name.len == 0 {
 			continue
 		}

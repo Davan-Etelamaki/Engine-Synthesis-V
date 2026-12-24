@@ -228,3 +228,14 @@ pub fn evaluate_lexical_consensus(samples []string, alpha f64, threshold f64) !L
 		clusters:           clusters
 	}
 }
+
+// Evaluates lexical consensus with explicit invariant guards and optional
+// soft residual cue steering when consensus is accepted.
+pub fn evaluate_guarded_lexical_consensus(samples []string, alpha f64, cfg ConsensusInvariantConfig, states []f32, cue_dir []f32, cue_gain f64) !(GuardedConsensusOutcome, []f32) {
+	outcome := filter_consensus_with_invariants(samples, alpha, cfg)!
+	if !outcome.accepted || states.len == 0 || cue_dir.len != states.len {
+		return outcome, states.clone()
+	}
+	steered := apply_soft_residual_cue(states, cue_dir, cue_gain)!
+	return outcome, steered
+}

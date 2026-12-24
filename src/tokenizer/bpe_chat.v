@@ -133,10 +133,11 @@ fn render_custom_template_single_pass(tpl string, sys_txt string, tools_block st
 }
 
 fn escape_chat_control_tags(s string) string {
-	if s.index_u8(`<`) < 0 {
-		return s
+	sanitized := detect_glitch_or_smuggled_tokens(s).sanitized
+	if sanitized.index_u8(`<`) < 0 {
+		return sanitized
 	}
-	mut out := s
+	mut out := sanitized
 	for tag, esc in {
 		'<|endoftext|>':   '<\\|endoftext\\|>'
 		'<|im_start|>':    '<\\|im_start\\|>'

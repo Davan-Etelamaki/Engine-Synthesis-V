@@ -20,7 +20,8 @@ fn parse_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
 		tm := item.as_map()
 		ttype := (tm['type'] or { json2.Any('function') }).str()
 		fn_map := (tm['function'] or { json2.Any(map[string]json2.Any{}) }).as_map()
-		name := (fn_map['name'] or { json2.Any('') }).str()
+		raw_name := (fn_map['name'] or { json2.Any('') }).str()
+		name := sanitize_control_text_boundary(raw_name).sanitized.trim_space()
 		if name.len == 0 {
 			continue
 		}

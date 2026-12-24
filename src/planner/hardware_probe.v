@@ -62,6 +62,7 @@ pub mut:
 	peak_fp16_tflops           f64
 	peak_fp8_tflops            f64
 	peak_fp4_tflops            f64
+	fingerprint                string
 	source                     string
 	warnings                   []string
 }
@@ -98,6 +99,7 @@ fn recompute_peak_tflops(mut spec HardwareSpec) {
 	spec.peak_fp4_tflops = (sms_f * cycles_per_s * spec.tc_fp4_flops_per_sm_cycle) / 1e12
 	spec.has_fp8_tc = spec.tc_fp8_flops_per_sm_cycle > 0.0
 	spec.has_fp4_tc = spec.tc_fp4_flops_per_sm_cycle > 0.0
+	spec.fingerprint = hardware_spec_fingerprint(spec, 'hw_spec')
 }
 
 fn compute_peak_mem_bw_gbs(mem_clock_khz i64, bus_width_bits int) f64 {

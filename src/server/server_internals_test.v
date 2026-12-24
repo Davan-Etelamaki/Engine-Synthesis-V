@@ -815,7 +815,7 @@ fn test_r8_w1_numeric_parsing_extra_body_and_thinking_budget() {
 	has_high, ctrl_high := resolve_thinking_budget_controller(0, 'high', 32768, -1.0, true)
 	assert has_high && ctrl_high.budget_tokens == 12288
 	has_clamped, ctrl_clamped := resolve_thinking_budget_controller(0, 'high', 512, -1.0, true)
-	assert has_clamped && ctrl_clamped.budget_tokens == 384 // 512 - 128 answer reserve
+	assert has_clamped && ctrl_clamped.budget_tokens == 326 // 512 - 170 (max_tokens/3) - 16 close-tag headroom
 	has_min, ctrl_min := resolve_thinking_budget_controller(0, 'minimal', 4096, -1.0, true)
 	assert has_min && ctrl_min.budget_tokens == 256
 	has_off, ctrl_off := resolve_thinking_budget_controller(0, 'off', 4096, -1.0, true)

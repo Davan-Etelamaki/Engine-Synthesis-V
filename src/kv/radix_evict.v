@@ -378,6 +378,10 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []int{}, []int{}
 	}
+	if rt.portfolio_evict_enabled {
+		return rt.evict_portfolio_with_checkpoints(need_pages, rt.active_shape_hash, rt.active_prompt_tokens,
+			u64(262144))
+	}
 	rt.ensure_lru_heap()
 	n_nodes := rt.nodes.len
 	mut evicted := []int{cap: need_pages}
@@ -408,6 +412,65 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 
 pub fn (rt &RadixTree) cached_pages() int {
 	return rt.total_pages
+}
+
+// tag_node_request_shape records the FNV-1a system/tool request-shape hash and
+// conversation turn count on a RadixTree node, and updates exponential-ladder
+// message-boundary tap planning when boundaries are supplied.
+fn (mut rt RadixTree) tag_node_request_shape(node_idx int, system_tokens []u32, tool_schema_tokens []u32, turn_count int, msg_boundaries []int) u64 {
+	shape := compute_request_shape_hash(system_tokens, tool_schema_tokens)
+	if node_idx > 0 && node_idx < rt.nodes.len && rt.nodes[node_idx].alive {
+		rt.nodes[node_idx].shape_hash = shape
+		rt.nodes[node_idx].turn_count = turn_count
+	}
+	if msg_boundaries.len > 0 {
+		rt.planned_taps = plan_message_boundary_taps(msg_boundaries, 64, 16)
+	}
+	return shape
+}
+
+// evict_portfolio_with_checkpoints evicts VRAM leaf pages using the 64-request
+// demand-bitmask portfolio evaluator and request-shape auxiliary gating,
+// delegating physical removal to the canonical evict_node_vram_with_checkpoints.
+fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_shape_hash u64, incoming_prompt_tokens int, bytes_per_page u64) ([]int, []int) {
+	if need_pages <= 0 || rt.total_pages <= 0 {
+		return []int{}, []int{}
+	}
+	bpp := if bytes_per_page > 0 { bytes_per_page } else { u64(262144) }
+	mut prev_masks := map[int]u64{}
+	for entry in rt.portfolio.entries {
+		prev_masks[entry.id] = entry.demand_mask
+	}
+	mut evicted := []int{cap: need_pages}
+	mut evicted_ckpts := []int{}
+	for evicted.len < need_pages {
+		mut candidates := []PortfolioEntry{}
+		for i := 1; i < rt.nodes.len; i++ {
+			n := rt.nodes[i]
+			if !n.alive || n.page_id < 0 || n.vram_child_count > 0 {
+				continue
+			}
+			toks := if n.tokens.len > 0 { n.tokens.len } else { 1 }
+			pages := if n.size_pages > 0 { n.size_pages } else { 1 }
+			candidates << PortfolioEntry{
+				id:            i
+				prefix_tokens: toks
+				kv_bytes:      u64(pages) * bpp
+				shape_hash:    n.shape_hash
+				turn_count:    n.turn_count
+				demand_mask:   prev_masks[i] or { u64(0) }
+				pinned:        n.ref_count > 0
+				last_access:   n.last_access
+			}
+		}
+		rt.portfolio.entries = candidates
+		victim_idx := rt.portfolio.select_eviction_victim(incoming_shape_hash, incoming_prompt_tokens)
+		if victim_idx <= 0 || victim_idx >= rt.nodes.len {
+			break
+		}
+		rt.evict_node_vram_with_checkpoints(victim_idx, mut evicted, mut evicted_ckpts)
+	}
+	return evicted, evicted_ckpts
 }
 
 // ---- Offload-Aware GDSF Clock VRAM Eviction, Interior Compaction & Fence Retirement ----

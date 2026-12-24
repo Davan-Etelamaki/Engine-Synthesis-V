@@ -500,4 +500,9 @@ fn test_vmm_tx_layer_page_bytes_codecs_geometry_and_defaults() {
 	}
 	// 8 * 512 * 2.0 = 8192 B/token * 16 = 131072.
 	assert pt_big.vmm_tx_layer_page_bytes() == u64(131072)
+
+	// Guard non-positive num_pages or page_size independently (kills || -> && mutant).
+	assert compute_vmm_pool_bytes(.fp16, -1, 64, 1, 1, 64) == u64(0)
+	assert compute_vmm_pool_bytes(.fp16, 4, -1, 1, 1, 64) == u64(0)
+	assert compute_vmm_pool_bytes(.fp16, 4, 64, 1, 1, 64) == u64(4 * 64 * 256)
 }

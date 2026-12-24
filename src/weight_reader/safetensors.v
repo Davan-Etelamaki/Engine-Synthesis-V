@@ -577,3 +577,52 @@ pub fn write_safetensors_index(path string, weight_map map[string]string) ! {
 	body := '{"metadata":{},"weight_map":{${parts.join(",")}}}'
 	os.write_file(path, body)!
 }
+
+pub struct QuantColumnSeekOffset {
+pub:
+	byte_offset   u64
+	block_index   u64
+	elem_in_block u32
+	block_bytes   u32
+}
+
+// Compute the exact byte offset and intra-block element index for a single column
+// inside a row-major quantized tensor without decoding surrounding blocks.
+pub fn calc_quant_column_block_offset(tensor_base_offset u64, row_idx u64, col_idx u64, cols_per_row u64, block_size u32, type_bytes u32) !QuantColumnSeekOffset {
+	if block_size == 0 || type_bytes == 0 {
+		return error('calc_quant_column_block_offset: block_size (${block_size}) and type_bytes (${type_bytes}) must be non-zero')
+	}
+	bs_u64 := u64(block_size)
+	tb_u64 := u64(type_bytes)
+	if cols_per_row == 0 || cols_per_row % bs_u64 != 0 {
+		return error('calc_quant_column_block_offset: cols_per_row (${cols_per_row}) must be a positive multiple of block_size (${block_size})')
+	}
+	if col_idx >= cols_per_row {
+		return error('calc_quant_column_block_offset: col_idx ${col_idx} >= cols_per_row ${cols_per_row}')
+	}
+	blocks_per_row := cols_per_row / bs_u64
+	block_in_row := col_idx / bs_u64
+	elem_in_block := u32(col_idx % bs_u64)
+	max_u64 := ~u64(0)
+	if row_idx > max_u64 / blocks_per_row {
+		return error('calc_quant_column_block_offset: row block index overflow')
+	}
+	row_blocks := row_idx * blocks_per_row
+	if row_blocks > max_u64 - block_in_row {
+		return error('calc_quant_column_block_offset: global block index overflow')
+	}
+	global_block := row_blocks + block_in_row
+	if global_block > max_u64 / tb_u64 {
+		return error('calc_quant_column_block_offset: byte span overflow')
+	}
+	rel_bytes := global_block * tb_u64
+	if tensor_base_offset > max_u64 - rel_bytes {
+		return error('calc_quant_column_block_offset: absolute byte offset overflow')
+	}
+	return QuantColumnSeekOffset{
+		byte_offset:   tensor_base_offset + rel_bytes
+		block_index:   global_block
+		elem_in_block: elem_in_block
+		block_bytes:   type_bytes
+	}
+}

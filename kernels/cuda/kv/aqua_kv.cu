@@ -7,7 +7,7 @@
 
 namespace {
 
-__device__ __constant__ float kAquaLm2Centroids[4] = {
+__device__ const float kAquaLm2Centroids[4] = {
     -1.5104f, -0.4528f, 0.4528f, 1.5104f
 };
 

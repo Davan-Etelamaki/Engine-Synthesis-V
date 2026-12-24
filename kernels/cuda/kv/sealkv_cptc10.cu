@@ -23,7 +23,7 @@ constexpr int32_t k_cptc10_delta = 208;
 constexpr float k_cptc10_tab_sigma = 2.0f;
 
 // 64-entry symmetric E2M5 quantization table (m / 2^k, m < 64 => bit-exact in FP16 and BF16).
-__device__ __constant__ float k_cptc10_tab64[64] = {
+__device__ const float k_cptc10_tab64[64] = {
     -4.875f,     -4.0f,       -3.5f,       -3.1875f,    -2.9375f,    -2.75f,      -2.5625f,    -2.375f,
     -2.25f,      -2.0625f,    -1.96875f,   -1.84375f,   -1.71875f,   -1.59375f,   -1.5f,       -1.40625f,
     -1.3125f,    -1.21875f,   -1.125f,     -1.03125f,   -0.9375f,    -0.84375f,   -0.765625f,  -0.671875f,

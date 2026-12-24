@@ -18,6 +18,11 @@
 #include "es_kernels/moe.h"
 #include "es_kernels/nemochonk.h"
 #include "es_kernels/ops.h"
+#include "es_kernels/es_kv_synth.h"
+#include "es_kernels/es_gdn_ops_synth.h"
+#include "es_kernels/es_gemv_moe_synth.h"
+#include "es_kernels/es_gemv_moe_gap.h"
+#include "es_kernels/es_gdn_tp_gap.h"
 
 #ifdef __cplusplus
 extern "C" {

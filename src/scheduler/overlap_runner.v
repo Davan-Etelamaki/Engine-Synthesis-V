@@ -79,6 +79,8 @@ pub:
 	mtp_pack_cnt    u64
 	rowcopy_cnt     u64
 	plain_cnt       u64
+	last_lead_ns    i64
+	pacer_overruns  u64
 }
 
 pub struct OverlapScheduler {
@@ -92,6 +94,8 @@ pub mut:
 	mtp_pack_cnt    u64
 	rowcopy_cnt     u64
 	plain_cnt       u64
+	pacer           LateCommitPacer = new_late_commit_pacer()
+	last_lead_ns    i64
 }
 
 pub fn new_overlap_scheduler() OverlapScheduler {
@@ -101,7 +105,21 @@ pub fn new_overlap_scheduler() OverlapScheduler {
 			OverlapBatchSlot{ slot: .slot_b },
 		]!
 		active: .slot_a
+		pacer:  new_late_commit_pacer()
 	}
+}
+
+// observe_step_timing updates the embedded LateCommitPacer from measured host
+// staging and step durations, shrinking lead_factor by 0.9 on overrun.
+pub fn (mut o OverlapScheduler) observe_step_timing(host_launch_ns i64, step_dur_ns i64, overrun bool) i64 {
+	o.last_lead_ns = o.pacer.observe_step(host_launch_ns, step_dur_ns, overrun)
+	return o.last_lead_ns
+}
+
+// can_late_commit_prompt reports whether remaining_step_ns covers the current
+// LateCommitPacer lead window so a newly arrived prompt can join behind step N.
+pub fn (o &OverlapScheduler) can_late_commit_prompt(remaining_step_ns i64, host_launch_ns i64, step_dur_ns i64) bool {
+	return o.pacer.can_late_commit(remaining_step_ns, host_launch_ns, step_dur_ns)
 }
 
 // select_round_lane chooses the execution lane for a prepared batch:
@@ -178,5 +196,7 @@ pub fn (o &OverlapScheduler) stats() OverlapStats {
 		mtp_pack_cnt:    o.mtp_pack_cnt
 		rowcopy_cnt:     o.rowcopy_cnt
 		plain_cnt:       o.plain_cnt
+		last_lead_ns:    o.last_lead_ns
+		pacer_overruns:  o.pacer.overrun_count
 	}
 }

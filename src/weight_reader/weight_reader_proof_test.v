@@ -187,3 +187,31 @@ fn test_run_weight_selftest_end_to_end() {
 	author_weight_reader_v1(tmp_model) or { panic(err) }
 	run_weight_selftest(tmp_model) or { panic(err) }
 }
+
+fn test_calc_quant_column_block_offset_exact_and_guards() {
+	// Q4_0: block_size=32, type_bytes=18, cols_per_row=128 (4 blocks/row), base=1024.
+	// Row 3, col 70 -> block_in_row = 2, elem_in_block = 6, global_block = 3*4 + 2 = 14.
+	off := calc_quant_column_block_offset(1024, 3, 70, 128, 32, 18) or {
+		panic('calc_quant_column_block_offset failed: ${err}')
+	}
+	assert off.block_index == 14
+	assert off.elem_in_block == 6
+	assert off.block_bytes == 18
+	assert off.byte_offset == 1024 + 14 * 18
+
+	// Out-of-bounds col_idx fails closed.
+	mut oob := false
+	_ = calc_quant_column_block_offset(0, 0, 128, 128, 32, 18) or {
+		oob = true
+		QuantColumnSeekOffset{}
+	}
+	assert oob
+
+	// Non-divisible cols_per_row fails closed.
+	mut bad_div := false
+	_ = calc_quant_column_block_offset(0, 0, 5, 100, 32, 18) or {
+		bad_div = true
+		QuantColumnSeekOffset{}
+	}
+	assert bad_div
+}

@@ -119,6 +119,15 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	}
 	has_think_ctrl, think_ctrl := resolve_thinking_budget_controller(extras.thinking_budget_tokens,
 		extras.reasoning_effort, params.max_tokens, cfg_snap.answer_temp, loop_dec.enable_thinking)
+	an_req_id := extras.request_id.trim_space()
+	if an_req_id.len > 0 && h.answer_now != unsafe { nil } {
+		h.answer_now.register(an_req_id)
+	}
+	defer {
+		if an_req_id.len > 0 && h.answer_now != unsafe { nil } {
+			h.answer_now.unregister(an_req_id)
+		}
+	}
 	mut cap := if extras.capture != unsafe { nil } { extras.capture } else { &JobCapture{} }
 	seed_state := JobForwardState{
 		kv_synced_len:          0
@@ -154,6 +163,8 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		has_loopcd_ref:         extras.has_loopcd_ref
 		loopcd_ref:             extras.loopcd_ref
 		cancel_epoch:           extras.cancel_epoch
+		request_id:             an_req_id
+		answer_now:             h.answer_now
 		capture:                cap
 	}
 	mut fs_ref := h.fwd_state

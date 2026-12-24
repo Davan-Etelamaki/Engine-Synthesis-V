@@ -27,28 +27,37 @@ pub:
 	graph_resets     int
 	eager_fallback   bool
 	quarantined_jobs int
+	sealed_gen       u64
 }
 
 pub struct RecoveryManager {
 pub:
 	backup_dir string = '/tmp/es_quarantine'
 pub mut:
-	faults           []FaultRecord
-	quarantined_jobs map[int]FaultRecord
-	eager_fallback   bool
-	graph_resets     int
-	mmap_quarantines int
-	job_faults       int
-	mu               &sync.Mutex = sync.new_mutex()
+	faults             []FaultRecord
+	quarantined_jobs   map[int]FaultRecord
+	eager_fallback     bool
+	graph_resets       int
+	mmap_quarantines   int
+	job_faults         int
+	watchdog_rollbacks int
+	last_sealed_gen    u64
+	watchdog           CoherenceWatchdog = new_coherence_watchdog()
+	control_slot       SeqlockControlSlot
+	seal_slot          SealWindowSlot
+	mu                 &sync.Mutex = sync.new_mutex()
 }
 
 pub fn new_recovery_manager(backup_dir string) RecoveryManager {
 	dir := if backup_dir.trim_space().len > 0 { backup_dir } else { '/tmp/es_quarantine' }
 	return RecoveryManager{
-		backup_dir: dir
-		faults: []FaultRecord{}
+		backup_dir:       dir
+		faults:           []FaultRecord{}
 		quarantined_jobs: map[int]FaultRecord{}
-		mu: sync.new_mutex()
+		watchdog:         new_coherence_watchdog()
+		control_slot:     new_seqlock_control_slot()
+		seal_slot:        new_seal_window_slot()
+		mu:               sync.new_mutex()
 	}
 }
 
@@ -95,6 +104,13 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 	defer {
 		r.mu.unlock()
 	}
+	mut guard := r.seal_slot.try_claim_seal(seal_window_max_retries)
+	defer {
+		guard.release()
+	}
+	if guard.claimed {
+		r.last_sealed_gen = guard.claimed_gen
+	}
 	action := decide_recovery(stage)
 	rec := FaultRecord{
 		job_id: job_id
@@ -107,6 +123,12 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 		.reset_cuda_graph {
 			r.eager_fallback = true
 			r.graph_resets++
+			r.control_slot.publish(ControlPlaneAdvice{
+				max_draft_width:  1
+				spec_enabled:     false
+				temp_scale_milli: 1000
+				valid_until_step: r.watchdog.total_steps + 64
+			})
 		}
 		.quarantine_store {
 			r.mmap_quarantines++
@@ -114,6 +136,11 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 		.graceful_drain {}
 		.reap_job {
 			if job_id >= 0 {
+				wd := r.watchdog.observe_step(u32(job_id), stage == 'spec_verify', false)
+				if wd.triggered && wd.rollback_allowed {
+					rewound := r.watchdog.rewind(1)
+					r.watchdog_rollbacks += rewound
+				}
 				r.quarantined_jobs[job_id] = rec
 			}
 		}
@@ -136,6 +163,12 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 		r.mu.unlock()
 	}
 	r.quarantined_jobs.delete(job_id)
+	if r.seal_slot.try_bump_generation() {
+		r.last_sealed_gen = r.seal_slot.generation()
+	}
+	if r.quarantined_jobs.len == 0 {
+		r.watchdog.reset()
+	}
 }
 
 pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int) !(string, draft.MmapStore) {
@@ -179,6 +212,12 @@ pub fn (mut r RecoveryManager) handle_graph_capture_failure(err_msg string) Faul
 	}
 	r.eager_fallback = true
 	r.graph_resets++
+	r.control_slot.publish(ControlPlaneAdvice{
+		max_draft_width:  1
+		spec_enabled:     false
+		temp_scale_milli: 1000
+		valid_until_step: r.watchdog.total_steps + 64
+	})
 	rec := FaultRecord{
 		job_id: -1
 		stage: 'cuda_graph_capture'
@@ -203,6 +242,12 @@ pub fn (mut r RecoveryManager) clear_eager_fallback() {
 		r.mu.unlock()
 	}
 	r.eager_fallback = false
+	r.control_slot.publish(ControlPlaneAdvice{
+		max_draft_width:  8
+		spec_enabled:     true
+		temp_scale_milli: 1000
+		valid_until_step: r.watchdog.total_steps + 64
+	})
 }
 
 pub fn (mut r RecoveryManager) recent_faults(limit int) []FaultRecord {
@@ -221,12 +266,15 @@ pub fn (mut r RecoveryManager) stats() RecoveryStats {
 	defer {
 		r.mu.unlock()
 	}
+	ctrl := r.control_slot.read_or_fallback(r.watchdog.total_steps, default_local_control_advice())
+	eager := r.eager_fallback || (ctrl.from_control_plane && !ctrl.advice.spec_enabled && r.graph_resets > 0)
 	return RecoveryStats{
-		total_faults: r.faults.len
-		job_faults: r.job_faults
+		total_faults:     r.faults.len
+		job_faults:       r.job_faults
 		mmap_quarantines: r.mmap_quarantines
-		graph_resets: r.graph_resets
-		eager_fallback: r.eager_fallback
+		graph_resets:     r.graph_resets
+		eager_fallback:   eager
 		quarantined_jobs: r.quarantined_jobs.len
+		sealed_gen:       r.last_sealed_gen
 	}
 }

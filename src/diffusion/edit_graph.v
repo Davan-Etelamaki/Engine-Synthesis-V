@@ -1,5 +1,7 @@
 module diffusion
 
+import math
+
 // RectI represents a half-open integer rectangle [x, x+w) x [y, y+h).
 struct RectI {
 	x int
@@ -38,11 +40,17 @@ struct TileKey {
 	mip_level int
 }
 
-// DirtyTracker accumulates pending dirty rectangles and per-node revision counters.
+// DirtyTracker accumulates pending dirty rectangles, per-node revision counters,
+// and visual edit drift / quantile-clamped parameter state across graph passes.
 struct DirtyTracker {
 mut:
-	dirty_rects []RectI
-	node_rev    map[u64]u64
+	dirty_rects       []RectI
+	node_rev          map[u64]u64
+	drift_guard       VisualEditDriftGuard
+	last_drift_report VisualEditDriftReport
+	clamped_strength  f32
+	clamped_cfg       f32
+	clamped_adjust    f32
 }
 
 fn rect_is_empty(r RectI) bool {
@@ -60,14 +68,14 @@ fn intersect_rect(a RectI, b RectI) RectI {
 	if rect_is_empty(a) || rect_is_empty(b) {
 		return RectI{}
 	}
-	x0 := if a.x > b.x { a.x } else { b.x }
-	y0 := if a.y > b.y { a.y } else { b.y }
+	x0 := math.max(a.x, b.x)
+	y0 := math.max(a.y, b.y)
 	ax1 := i64(a.x) + i64(a.w)
 	bx1 := i64(b.x) + i64(b.w)
-	x1 := if ax1 < bx1 { ax1 } else { bx1 }
+	x1 := math.min(ax1, bx1)
 	ay1 := i64(a.y) + i64(a.h)
 	by1 := i64(b.y) + i64(b.h)
-	y1 := if ay1 < by1 { ay1 } else { by1 }
+	y1 := math.min(ay1, by1)
 	if x1 <= i64(x0) || y1 <= i64(y0) {
 		return RectI{}
 	}
@@ -86,14 +94,14 @@ fn union_rect(a RectI, b RectI) RectI {
 	if rect_is_empty(b) {
 		return a
 	}
-	x0 := if a.x < b.x { a.x } else { b.x }
-	y0 := if a.y < b.y { a.y } else { b.y }
+	x0 := math.min(a.x, b.x)
+	y0 := math.min(a.y, b.y)
 	ax1 := i64(a.x) + i64(a.w)
 	bx1 := i64(b.x) + i64(b.w)
-	x1 := if ax1 > bx1 { ax1 } else { bx1 }
+	x1 := math.max(ax1, bx1)
 	ay1 := i64(a.y) + i64(a.h)
 	by1 := i64(b.y) + i64(b.h)
-	y1 := if ay1 > by1 { ay1 } else { by1 }
+	y1 := math.max(ay1, by1)
 	return RectI{
 		x: x0
 		y: y0
@@ -130,17 +138,14 @@ fn inflate_rect(r RectI, pad int, bounds RectI) RectI {
 	y0 := i64(r.y) - p
 	x1 := i64(r.x) + i64(r.w) + p
 	y1 := i64(r.y) + i64(r.h) + p
-	if x1 <= x0 || y1 <= y0 {
-		return RectI{}
-	}
 	bx0 := i64(bounds.x)
 	by0 := i64(bounds.y)
 	bx1 := bx0 + i64(bounds.w)
 	by1 := by0 + i64(bounds.h)
-	cx0 := if x0 > bx0 { x0 } else { bx0 }
-	cy0 := if y0 > by0 { y0 } else { by0 }
-	cx1 := if x1 < bx1 { x1 } else { bx1 }
-	cy1 := if y1 < by1 { y1 } else { by1 }
+	cx0 := math.max(x0, bx0)
+	cy0 := math.max(y0, by0)
+	cx1 := math.min(x1, bx1)
+	cy1 := math.min(y1, by1)
 	if cx1 <= cx0 || cy1 <= cy0 {
 		return RectI{}
 	}
@@ -270,6 +275,50 @@ fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut tracker D
 		tracker.dirty_rects << r
 	}
 	tracker.dirty_rects = coalesce_dirty_rects(tracker.dirty_rects, 64)
+	if coalesced.len > 0 {
+		mut union_dirty := coalesced[0]
+		for k := 1; k < coalesced.len; k++ {
+			union_dirty = union_rect(union_dirty, coalesced[k])
+		}
+		// Exact <2, 3, 3> integer transform mapping [x, y, w] -> [x0, y0, x1] for both
+		// source (root_dirty) and propagated (union_dirty) boxes without rounding drift.
+		box_mat := [i32(root_dirty.x), i32(root_dirty.y), i32(root_dirty.w), i32(union_dirty.x),
+			i32(union_dirty.y), i32(union_dirty.w)]
+		edge_xform := [i32(1), 0, 1, 0, 1, 0, 0, 0, 1]
+		if edges := bilinear_2x_exact_i32(box_mat, edge_xform, 3, 3) {
+			bw := f64(bounds.w)
+			bh := f64(bounds.h)
+			src_desc := [f64(edges[0]) / bw, f64(edges[1]) / bh, f64(edges[2]) / bw,
+				f64(root_dirty.h) / bh]
+			curr_desc := [f64(edges[3]) / bw, f64(edges[4]) / bh, f64(edges[5]) / bw,
+				f64(union_dirty.h) / bh]
+			goal_desc := [f64(bounds.x) / bw, f64(bounds.y) / bh,
+				f64(bounds.x + bounds.w) / bw, 1.0]
+			if !tracker.drift_guard.initialized {
+				if guard := new_visual_edit_drift_guard(src_desc, goal_desc, VisualEditDriftConfig{}) {
+					tracker.drift_guard = guard
+				}
+			}
+			if tracker.drift_guard.initialized {
+				if rep := tracker.drift_guard.evaluate_pass(curr_desc) {
+					tracker.last_drift_report = rep
+				}
+				area_ratio := f32(f64(rect_area_i64(union_dirty)) / f64(rect_area_i64(bounds)))
+				base_strength := if tracker.last_drift_report.drift_exceeded {
+					area_ratio * f32(0.5)
+				} else {
+					area_ratio
+				}
+				if cs, cc, ca := tracker.drift_guard.clamp_edit_params(base_strength, f32(6.5),
+					f32(0.0))
+				{
+					tracker.clamped_strength = cs
+					tracker.clamped_cfg = cc
+					tracker.clamped_adjust = ca
+				}
+			}
+		}
+	}
 	return coalesced
 }
 

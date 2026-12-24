@@ -35,12 +35,16 @@ pub mut:
 	// forced_count[job_id] = how many times admission was forced for this
 	// job (telemetry; QA starvation gate reads it).
 	forced_count map[int]int
+	// prefix_holdback defers same-round duplicate uncached 32-token prefixes
+	// by 1 round so duplicate prefills convert into prefix-cache hits.
+	prefix_holdback BatchPrefixHoldback = new_batch_prefix_holdback()
 }
 
 pub fn new_admission_accounting() AdmissionAccounting {
 	return AdmissionAccounting{
 		last_eligible_step: map[int]int{}
 		forced_count:       map[int]int{}
+		prefix_holdback:    new_batch_prefix_holdback()
 	}
 }
 
@@ -103,14 +107,15 @@ pub fn (p PriorityLane) rank() int {
 
 pub struct WaitingJob {
 pub:
-	job_id             int
-	prompt_left        int
-	max_new            int
-	submit_seq         int
-	reserved_pages     int
-	max_context_tokens int
-	priority           PriorityLane = .normal
-	prefix_hash        u64
+	job_id               int
+	prompt_left          int
+	max_new              int
+	submit_seq           int
+	reserved_pages       int
+	max_context_tokens   int
+	priority             PriorityLane = .normal
+	prefix_hash          u64
+	uncached_prefix_hash u64
 }
 
 pub struct SlotAffinityEntry {
@@ -259,6 +264,28 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 	// Decode rows already running hold their own worst-case reservation in the
 	// loop's accounting; this preflight covers NEW admissions only.
 	ordered_waiting := order_waiting_by_priority(ctx.waiting_fifo, ctx.warm_prefixes)
+	// Batch-aware refill gating: when max_batch >= 128 and slots are mostly
+	// occupied, defer refill until max_batch/8 slots free up or a job starves.
+	mut has_starving := false
+	for wj in ordered_waiting {
+		if wj.job_id in a.last_eligible_step {
+			base := a.last_eligible_step[wj.job_id]
+			if int(ctx.step_index - u64(base)) >= w {
+				has_starving = true
+				break
+			}
+		}
+	}
+	if !should_admit_refill(running, slot_cap, ordered_waiting.len, has_starving) {
+		for wj in ordered_waiting {
+			if wj.job_id !in a.last_eligible_step {
+				a.last_eligible_step[wj.job_id] = int(ctx.step_index)
+			}
+			res.starvation_ages[wj.job_id] = int(ctx.step_index - u64(a.last_eligible_step[wj.job_id]))
+		}
+		return res
+	}
+	mut admitted_prefix_blocks := map[u64]bool{}
 	for wj in ordered_waiting {
 		if running >= slot_cap {
 			break // slot exhaustion — queue only at exhaustion (§1.4c)
@@ -273,11 +300,18 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 			a.last_eligible_step[wj.job_id] = int(ctx.step_index)
 		}
 		res.starvation_ages[wj.job_id] = age
+		if age < w && wj.uncached_prefix_hash != 0
+			&& a.prefix_holdback.should_hold_back(wj.job_id, wj.uncached_prefix_hash, admitted_prefix_blocks, ctx.step_index) {
+			continue
+		}
 		if need > budget {
 			// fail-open: stays in waiting; only the I5 bound can override
 			if age >= w {
 				res.admitted << wj.job_id
 				res.forced << wj.job_id
+				if wj.uncached_prefix_hash != 0 {
+					admitted_prefix_blocks[wj.uncached_prefix_hash] = true
+				}
 				running++
 				budget -= need // may go negative — loop settles via preemption
 				if budget < 0 {
@@ -293,6 +327,9 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 			continue
 		}
 		res.admitted << wj.job_id
+		if wj.uncached_prefix_hash != 0 {
+			admitted_prefix_blocks[wj.uncached_prefix_hash] = true
+		}
 		running++
 		budget -= need
 		a.last_eligible_step.delete(wj.job_id)
@@ -305,6 +342,7 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 pub fn (mut a AdmissionAccounting) retire(job_id int) {
 	a.last_eligible_step.delete(job_id)
 	a.forced_count.delete(job_id)
+	a.prefix_holdback.retire(job_id)
 }
 
 // free_pages_at_boundary is the page_budget reader the spine uses when it

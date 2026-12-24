@@ -194,6 +194,10 @@ pub mut:
 	eow_byte_id            [256]u32
 	has_eow_byte_id        [256]bool
 	missing_byte_count     int
+	cross_bridge_target    &BpeTokenizer = unsafe { nil }
+	cross_bridge_mode      CrossBridgeMode = .transparent
+	ngram_24head_cfg       ?Ngram24HeadConfig
+	on_ngram_24head_rows   ?fn ([]u32)
 }
 
 fn (mut t BpeTokenizer) build_decode_arena() {
@@ -1137,6 +1141,17 @@ pub fn (t &BpeTokenizer) encode_segments(segs []EncodeSegment) []u32 {
 		} else {
 			ids << t.encode_plain_readonly(seg.text)
 		}
+	}
+	if cb := t.on_ngram_24head_rows {
+		ncfg := t.ngram_24head_cfg or { default_ngram_24head_config(u32(t.vocab.len)) }
+		if rows := compute_ngram_24head_row_ids(ids, ncfg) {
+			cb(rows)
+		}
+	}
+	if t.cross_bridge_target != unsafe { nil } && ids.len > 0 {
+		bridged := bridge_cross_tokenizer_suffix(t, t.cross_bridge_target, ids, t.cross_bridge_mode,
+			8)
+		return bridged.bridged_ids
 	}
 	return ids
 }

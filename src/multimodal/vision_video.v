@@ -635,10 +635,22 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 	}
 
 	num_pairs := (frame_urls.len + tp - 1) / tp
+	mut pair_windows := [][]int{cap: num_pairs}
+	for p := 0; p < num_pairs; p++ {
+		idx_a := p * tp
+		idx_b := if tp > 1 && idx_a + 1 < frame_urls.len { idx_a + 1 } else { idx_a }
+		if idx_b != idx_a {
+			pair_windows << [idx_a, idx_b]
+		} else {
+			pair_windows << [idx_a]
+		}
+	}
+	frame_union := compute_sparse_frame_union(pair_windows, frame_urls.len)!
 	mut fetched_mimes := []string{len: frame_urls.len}
 	mut fetched_raws := [][]u8{len: frame_urls.len}
 	mut raw_hashes := []u64{len: frame_urls.len}
-	for i, u in frame_urls {
+	for i in frame_union.unique_frames {
+		u := frame_urls[i]
 		if i == 0 && have_pre0 {
 			fetched_mimes[0] = pre_mime0
 			fetched_raws[0] = pre_raw0

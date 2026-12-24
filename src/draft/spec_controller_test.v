@@ -273,3 +273,57 @@ fn test_spec_controller_zero_stale_probe_interval_never_probes() {
 	assert d2.policy == .mtp && d2.draft_width == 2
 	assert sc2.steps_below_max_width == 0
 }
+
+fn test_spec_controller_base_decode_ms_floor_clamp() {
+	// Plain EMA updates must clamp base_decode_ms at the 0.1 ms floor when
+	// tiny step latencies pull the EMA below 0.1, while leaving normal >0.1 ms
+	// latencies unclamped.
+	mut sc := new_spec_controller(4, false, true)
+	sc.base_decode_ms = 0.10
+	sc.observe(.plain, 0, 0, 0.05)
+	assert sc.base_decode_ms == 0.1, 'expected base_decode_ms floor clamp 0.1, got ${sc.base_decode_ms}'
+
+	mut sc_hi := new_spec_controller(4, false, true)
+	sc_hi.base_decode_ms = 10.0
+	sc_hi.observe(.plain, 0, 0, 10.0)
+	assert sc_hi.base_decode_ms > 9.9 && sc_hi.base_decode_ms < 10.1
+
+	// Exact max_width boundary: when all positions have 1.0 acceptance and low
+	// marginal verify cost, best_neural_width must evaluate and pick w == max_width.
+	mut sc_max := new_spec_controller(4, true, false)
+	sc_max.base_decode_ms = 10.0
+	sc_max.gamma = 0.01
+	sc_max.dflash_draft_cost_ms = 0.01
+	sc_max.q = [1.0, 1.0, 1.0, 1.0]
+	dec_max := sc_max.recommend(1, false, 0)
+	assert dec_max.policy == .dflash && dec_max.draft_width == 4
+}
+
+fn test_row_cost_learner_boundaries() {
+	// Decay boundary: decay == 0.5 must fall back to 0.96, not use 0.5.
+	mut r_dec := RowCostLearner{
+		decay: 0.5
+	}
+	assert r_dec.observe(0, 10.0)
+	assert r_dec.observe(0, 10.0)
+	// With d=0.96: w_sum = 1.0*0.96 + 1.0 = 1.96 (with d=0.5 it would be 1.5).
+	assert r_dec.w_sum > 1.90 && r_dec.w_sum < 2.0
+
+	// Zero-slope boundary: constant latency across x=0 and x=4 yields beta==0, se_beta==0;
+	// strict beta > 0.0 gate must keep ols_valid == false.
+	mut r_flat := RowCostLearner{}
+	for _ in 0 .. 4 {
+		assert r_flat.observe(0, 10.0)
+	}
+	for _ in 0 .. 4 {
+		assert r_flat.observe(4, 10.0)
+	}
+	assert !r_flat.ols_valid
+
+	// claim_dflash_prime must return none when has_dflash==true but spec_armed==false
+	// (kills || -> && mutation on !sc.has_dflash || !sc.spec_armed).
+	mut sc_df := new_spec_controller(4, true, false)
+	assert sc_df.park_dflash_prefill(1, 32, 4, u64(1024), u64(0x1234), i64(100), 1)
+	sc_df.spec_armed = false
+	assert sc_df.claim_dflash_prime(1, u64(0x1234)) == none
+}

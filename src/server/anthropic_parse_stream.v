@@ -293,7 +293,8 @@ fn parse_anthropic_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
 	tools_any := req_map['tools'] or { return out }
 	for item in tools_any.as_array() {
 		tm := item.as_map()
-		name := (tm['name'] or { json2.Any('') }).str()
+		raw_name := (tm['name'] or { json2.Any('') }).str()
+		name := sanitize_control_text_boundary(raw_name).sanitized.trim_space()
 		if name.len == 0 {
 			continue
 		}
@@ -846,21 +847,8 @@ fn is_thinking_disabled_effort(effort string) bool {
 }
 
 fn clamp_thinking_budget_for_max_tokens(budget int, max_tokens int, explicit_reserve int) int {
-	if budget <= 0 || max_tokens <= 0 { return budget }
-	mut reserve := explicit_reserve
-	if reserve <= 0 {
-		q := max_tokens / 4
-		reserve = if q < 256 { q } else { 256 }
-		if reserve < 16 && max_tokens >= 32 { reserve = 16 }
-	}
-	avail := max_tokens - reserve
-	return if avail <= 0 {
-		0
-	} else if budget > avail {
-		avail
-	} else {
-		budget
-	}
+	return compute_effective_thinking_budget(budget, max_tokens, explicit_reserve,
+		default_think_close_headroom)
 }
 
 // resolve_thinking_budget_controller resolves fixed `reasoning_effort` levels to `budget_tokens`,

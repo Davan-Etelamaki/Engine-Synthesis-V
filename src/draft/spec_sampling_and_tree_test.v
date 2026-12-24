@@ -1,0 +1,344 @@
+// Scope: Deterministic T>0 Philox Gumbel-Max, top-p pre-filter, point-mass rejection,
+// OLS economics gate, dual-drafter arbitration, greedy tree + MoE pruning, suffix table, and dedup.
+// Targets: philox4x32_10, exact_log1p_f32, gumbel_max_sample_f32, top_p_lower_bound_filter_f32,
+// SpecEconGate, HybridDrafterArbitrator, SpecTreeBuilder, SuffixDraftTable, prune_moe_tree_leaves, StepVerdictDedup.
+// Invariants: bit-exact RNG/log1p, lossless sampling, exact OLS/state transitions, valid pruned trees, exactly-once verdicts.
+module draft
+
+import math
+
+fn test_philox_namespaces_unit_bounds_and_exact_log1p() {
+	// Unit mapping strictly in (0, 1) even at extreme 32-bit word boundaries.
+	u_min := philox_u32_to_unit_f32(u32(0))
+	u_max := philox_u32_to_unit_f32(u32(0xFFFF_FFFF))
+	assert u_min > f32(0.0) && u_min < f32(1e-6)
+	assert u_max < f32(1.0) && u_max > f32(0.999999)
+
+	// Bit-disjoint proposal RNG namespaces produce distinct outputs.
+	key := [u32(0x1234_5678), u32(0x9ABC_DEF0)]!
+	w_tgt := philox4x32_10([u32(7), u32(42), rng_stream_target, u32(0)]!, key)
+	w_mtp := philox4x32_10([u32(7), u32(42), rng_stream_mtp, u32(0)]!, key)
+	w_chp := philox4x32_10([u32(7), u32(42), rng_stream_cheap, u32(0)]!, key)
+	assert w_tgt != w_mtp
+	assert w_tgt != w_chp
+	assert w_mtp != w_chp
+	// Determinism check.
+	assert w_tgt == philox4x32_10([u32(7), u32(42), rng_stream_target, u32(0)]!, key)
+
+	// Frozen hex-exact FP32 log1p accuracy against f64 math.log(1 + x).
+	samples := [f32(-0.99), -0.5, -0.29, -0.01, -1e-6, 0.0, 1e-6, 0.01, 0.41, 1.0, 10.0, 1000.0]
+	for x in samples {
+		got := exact_log1p_f32(x)
+		ref := f32(math.log(1.0 + f64(x)))
+		diff := math.abs(f64(got) - f64(ref))
+		tol := 2e-6 * (1.0 + math.abs(f64(ref)))
+		assert diff <= tol, 'exact_log1p_f32(${x})=${got}, ref=${ref}, diff=${diff}'
+	}
+	assert math.is_inf(f64(exact_log1p_f32(f32(-1.0))), -1)
+	assert math.is_nan(f64(exact_log1p_f32(f32(-1.5))))
+}
+
+fn test_gumbel_max_determinism_and_softmax_distribution() {
+	logits := [f32(0.0), 1.0, 2.0]
+	// T <= 0 -> deterministic argmax.
+	assert gumbel_max_sample_f32(logits, f32(0.0), 1, 0, rng_stream_target, 99) == 2
+
+	// T > 0 -> deterministic across repeated calls with identical coordinates.
+	t1 := gumbel_max_sample_f32(logits, f32(1.0), 3, 17, rng_stream_target, 0xCAFE_BABE)
+	t2 := gumbel_max_sample_f32(logits, f32(1.0), 3, 17, rng_stream_target, 0xCAFE_BABE)
+	assert t1 == t2
+
+	// Empirical frequencies over 8000 positions match exact softmax distribution.
+	mut counts := [3]int{}
+	n := 8000
+	for pos in 0 .. n {
+		tok := gumbel_max_sample_f32(logits, f32(1.0), 0, u32(pos), rng_stream_target, 0x1337_BEEF)
+		assert tok >= 0 && tok < 3
+		counts[tok]++
+	}
+	e0 := math.exp(0.0)
+	e1 := math.exp(1.0)
+	e2 := math.exp(2.0)
+	z := e0 + e1 + e2
+	expected := [e0 / z, e1 / z, e2 / z]
+	for i in 0 .. 3 {
+		emp := f64(counts[i]) / f64(n)
+		assert math.abs(emp - expected[i]) < 0.025, 'tok ${i}: emp=${emp}, exp=${expected[i]}'
+	}
+}
+
+fn test_top_p_lower_bound_prefilter_and_point_mass_rejection() {
+	// 100-token distribution: 4 heavy tokens summing to 0.96, 96 tiny tail tokens of 0.04/96 = 0.0004167.
+	// With top_p = 0.90, floor = (1 - 0.90) * 1.0 / 100 = 0.001 -> all 96 tiny tail tokens provably excluded!
+	mut probs := []f32{len: 100, init: f32(0.04 / 96.0)}
+	probs[0] = f32(0.50)
+	probs[1] = f32(0.25)
+	probs[2] = f32(0.15)
+	probs[3] = f32(0.06)
+	kept := top_p_lower_bound_filter_f32(probs, f32(0.90))
+	assert kept.len == 4
+	assert kept == [0, 1, 2, 3]
+	assert top_p_lower_bound_filter_f32(probs, f32(0.0)) == [0]
+	assert top_p_lower_bound_filter_f32([]f32{}, f32(0.9)).len == 0
+
+	// One-uniform point-mass rejection preserves exact target distribution [0.10, 0.30, 0.60].
+	target := [f32(0.10), 0.30, 0.60]
+	draft_tok := 1
+	mut accepted := 0
+	mut emitted := [3]int{}
+	n := 8000
+	for pos in 0 .. n {
+		res := point_mass_reject_verify_f32(target, draft_tok, 5, u32(pos), 0xABCD_1234)
+		assert res.uniform_used > f32(0.0) && res.uniform_used < f32(1.0)
+		assert res.emitted_tok >= 0 && res.emitted_tok < 3
+		if res.accepted {
+			assert res.emitted_tok == draft_tok
+			accepted++
+		} else {
+			assert res.emitted_tok != draft_tok
+		}
+		emitted[res.emitted_tok]++
+	}
+	assert math.abs(f64(accepted) / f64(n) - 0.30) < 0.025
+	assert math.abs(f64(emitted[0]) / f64(n) - 0.10) < 0.025
+	assert math.abs(f64(emitted[1]) / f64(n) - 0.30) < 0.025
+	assert math.abs(f64(emitted[2]) / f64(n) - 0.60) < 0.025
+}
+
+fn test_spec_econ_gate_ols_anchor_disable_and_probe() {
+	mut g := new_spec_econ_gate()
+	assert g.should_draft()
+
+	// Calibrate true linear model: verify_us = 800 + 200 * verify_rows -> W=1 pace = 1000 us.
+	mut saw_anchor := false
+	for r in 0 .. 32 {
+		if g.is_anchor_round() {
+			saw_anchor = true
+			assert !g.should_draft()
+			g.observe(1, 1, 1000.0)
+		} else {
+			rows := if r % 2 == 0 { 4 } else { 8 }
+			g.observe(rows, rows, 800.0 + 200.0 * f64(rows))
+		}
+	}
+	assert saw_anchor
+	assert g.ols_valid
+	assert math.abs(g.fitted_w1_us() - 1000.0) < 15.0
+	assert g.state == .enabled
+
+	// Feed losing rounds (>5% slower than W=1 baseline: 1800 us for 1 token vs 1000 us baseline)
+	// until the 64-round window trips the gate to .disabled.
+	for _ in 0 .. 64 {
+		g.observe(5, 1, 1800.0)
+		if g.state == .disabled {
+			break
+		}
+	}
+	assert g.state == .disabled
+	assert g.off_rounds == 0
+	assert !g.should_draft()
+
+	// Run 63 off-rounds: still disabled.
+	for _ in 0 .. 63 {
+		g.observe(1, 1, 1000.0)
+	}
+	assert g.state == .disabled
+	// 64th off-round transitions into 8-round probe.
+	g.observe(1, 1, 1000.0)
+	assert g.state == .probing
+	assert g.should_draft()
+	assert g.probe_rounds_left == 8
+
+	// Probe fails (still >5% loss) -> returns to disabled.
+	for _ in 0 .. 8 {
+		g.observe(5, 1, 1800.0)
+	}
+	assert g.state == .disabled
+
+	// Next 64 off-rounds -> probe again, this time winning -> re-enables.
+	for _ in 0 .. 64 {
+		g.observe(1, 1, 1000.0)
+	}
+	assert g.state == .probing
+	for _ in 0 .. 8 {
+		g.observe(5, 4, 1800.0) // 1800 us for 4 tokens vs 4000 us baseline -> big win!
+	}
+	assert g.state == .enabled
+	assert g.should_draft()
+}
+
+fn test_hybrid_drafter_arbitrator_edge_probe_hysteresis_and_cooldown() {
+	mut arb := new_hybrid_drafter_arbitrator(2048)
+	// Below window edge: always cheap, shadow probes rejected.
+	assert arb.select_drafter(1024) == .cheap
+	assert !arb.trigger_shadow_probe(1024)
+	assert arb.observe(1024, .cheap, 1.0) == .cheap
+
+	// Past window edge: seed cheap EWMA at 1.0 tok/ms.
+	for _ in 0 .. 5 {
+		arb.observe(2100, .cheap, 1.0)
+	}
+	assert arb.select_drafter(2100) == .cheap
+
+	// Trigger 6-step shadow probe where MTP is only +2% better (< 3% hysteresis) -> no switch.
+	assert arb.trigger_shadow_probe(2100)
+	for step in 0 .. 6 {
+		assert arb.select_drafter(2100) == .mtp, 'step ${step} must probe inactive mtp'
+		arb.observe(2100, .mtp, 1.02)
+	}
+	assert arb.active == .cheap
+	assert arb.switches == 0
+	assert arb.cooldown_remaining == 24
+	assert !arb.trigger_shadow_probe(2100)
+
+	// Drain 24-step cooldown.
+	for _ in 0 .. 24 {
+		arb.observe(2100, .cheap, 1.0)
+	}
+	assert arb.cooldown_remaining == 0
+
+	// Trigger 6-step shadow probe where MTP is +25% better (> 3% hysteresis) -> switches to MTP.
+	assert arb.trigger_shadow_probe(2100)
+	for _ in 0 .. 6 {
+		arb.observe(2100, .mtp, 1.25)
+	}
+	assert arb.active == .mtp
+	assert arb.switches == 1
+	assert arb.cooldown_remaining == 24
+}
+
+fn test_spec_tree_builder_suffix_table_moe_prune_and_dedup() {
+	// 1. Greedy DP tree builder beats a naive single-chain of equal budget when rank-1 is strong.
+	builder := SpecTreeBuilder{
+		max_nodes:     8
+		max_depth:     6
+		branch_factor: 3
+	}
+	rank_probs := [0.60, 0.35, 0.05]
+	nodes := builder.build(rank_probs)
+	assert nodes.len == 8
+	assert nodes[0].parent == -1 && nodes[0].depth == 0
+	for i := 1; i < nodes.len; i++ {
+		assert nodes[i].parent >= 0 && nodes[i].parent < i
+		assert nodes[i].depth == nodes[nodes[i].parent].depth + 1
+	}
+	// Compare against 7-token linear chain expected tokens: sum_{d=1..7} 0.6^d = 1.4580...
+	mut chain_exp := 0.0
+	mut p := 0.60
+	for _ in 0 .. 7 {
+		chain_exp += p
+		p *= 0.60
+	}
+	assert spec_tree_expected_tokens(nodes) > chain_exp
+
+	// 2. Lossless MoE leaf pruning keeps unique experts <= 2.0x best chain and preserves best chain.
+	// Build a small 6-node tree: root(0), chain 0->1->2 (experts {0,1}), off-chain leaves 3,4,5 (experts {2,3},{4,5},{6,7}).
+	moe_nodes := [
+		SpecTreeNode{parent: -1, depth: 0, rank: 0, survival: 1.0},
+		SpecTreeNode{parent: 0, depth: 1, rank: 0, survival: 0.8},
+		SpecTreeNode{parent: 1, depth: 2, rank: 0, survival: 0.64},
+		SpecTreeNode{parent: 0, depth: 1, rank: 1, survival: 0.15},
+		SpecTreeNode{parent: 0, depth: 1, rank: 2, survival: 0.05},
+		SpecTreeNode{parent: 1, depth: 2, rank: 1, survival: 0.10},
+	]
+	node_experts := [
+		[0],
+		[0, 1],
+		[1],
+		[2, 3],
+		[4, 5],
+		[6, 7],
+	]
+	pruned := prune_moe_tree_leaves(moe_nodes, node_experts, 2.0)
+	assert pruned.best_chain_experts == 2
+	assert pruned.unique_experts <= 4
+	assert pruned.pruned_count == 2
+	// Lowest-survival off-chain leaves (4 and 5) pruned; highest-survival off-chain leaf (3) + best chain (0,1,2) kept!
+	assert pruned.kept_indices == [0, 1, 2, 3]
+	assert pruned.nodes.len == 4
+	assert pruned.nodes[0].parent == -1
+	assert pruned.nodes[1].parent == 0
+	assert pruned.nodes[2].parent == 1
+	assert pruned.nodes[3].parent == 0
+
+	// 3. Order-8 rolling-hash SuffixDraftTable disambiguates longest suffix.
+	mut st := new_suffix_draft_table(256)
+	// Sequence A ends with [10,20,30,40,50,60,70,80] -> 999
+	// Sequence B ends with [11,20,30,40,50,60,70,80] -> 888 (shares order-7 suffix!)
+	st.ingest([u32(10), 20, 30, 40, 50, 60, 70, 80, 999, 1000])
+	st.ingest([u32(11), 20, 30, 40, 50, 60, 70, 80, 888, 889])
+	p_a := st.propose([u32(10), 20, 30, 40, 50, 60, 70, 80], 2)
+	p_b := st.propose([u32(11), 20, 30, 40, 50, 60, 70, 80], 2)
+	assert p_a == [u32(999), 1000]
+	assert p_b == [u32(888), 889]
+	assert st.propose([u32(77777)], 4).len == 0
+
+	// 4. Exactly-once step_id StepVerdictDedup cache with bounded eviction.
+	mut dedup := new_step_verdict_dedup(3)
+	v1 := StepVerdict{step_id: 101, accepted_count: 3, bonus_token: 42, drafter_tag: rng_stream_mtp}
+	got1, applied1 := dedup.commit_once(v1)
+	assert applied1 && got1.bonus_token == 42
+	// Duplicate step_id with different payload must NOT overwrite and must return applied=false.
+	v1_dup := StepVerdict{step_id: 101, accepted_count: 9, bonus_token: 99, drafter_tag: rng_stream_cheap}
+	got2, applied2 := dedup.commit_once(v1_dup)
+	assert !applied2 && got2.bonus_token == 42 && got2.accepted_count == 3
+	if lk := dedup.lookup(101) {
+		assert lk.bonus_token == 42
+	} else {
+		assert false, 'expected cached step_id 101'
+	}
+	// Evict step_id 101 after 3 newer commits.
+	_, _ = dedup.commit_once(StepVerdict{step_id: 102, accepted_count: 1, bonus_token: 1})
+	_, _ = dedup.commit_once(StepVerdict{step_id: 103, accepted_count: 1, bonus_token: 2})
+	_, _ = dedup.commit_once(StepVerdict{step_id: 104, accepted_count: 1, bonus_token: 3})
+	assert dedup.lookup(101) == none
+}
+
+fn test_controller_sampling_tree_pipeline_wired() {
+	mut sc := new_spec_controller(8, true, true)
+	mut sam := new_replay_sam(256)
+	sc.observe(.plain, 0, 0, 1.0)
+	sc.observe(.dflash, 4, 3, 1.6)
+	req := DraftPipelineRequest{
+		mode:          .sampling_tree_plan
+		sampling_tree: SamplingTreePlanConfig{
+			logits:           [f32(0.1), 2.5, 0.3]
+			probs:            [f32(0.05), 0.85, 0.10]
+			temperature:      f32(0.8)
+			top_p:            f32(0.9)
+			block_id:         1
+			pos:              10
+			stream_tag:       rng_stream_target
+			seed:             42
+			draft_tok:        1
+			seq_pos:          2200
+			obs_drafter:      .cheap
+			obs_tok_per_ms:   1.5
+			trigger_shadow:   true
+			tree_builder:     SpecTreeBuilder{max_nodes: 5, max_depth: 3, branch_factor: 2}
+			rank_probs:       [0.7, 0.2]
+			node_experts:     [[0], [0, 1], [1], [2, 3], [4, 5]]
+			max_expert_ratio: 2.0
+			suffix_ingest:    [u32(1), 2, 3, 4, 5]
+			suffix_context:   [u32(1), 2, 3]
+			suffix_max_len:   2
+			verdict:          StepVerdict{step_id: 55, accepted_count: 2, bonus_token: 9}
+			has_verdict:      true
+		}
+	}
+	out1 := sc.execute_pipeline_mode(req, mut sam) or { panic(err) }
+	assert out1.executed
+	assert out1.sampling_tree.sampled_tok >= 0 && out1.sampling_tree.sampled_tok < 3
+	assert out1.sampling_tree.top_p_kept.len >= 1
+	assert out1.sampling_tree.shadow_started
+	assert out1.sampling_tree.selected_drafter == .mtp
+	assert out1.sampling_tree.tree_nodes.len == 5
+	assert out1.sampling_tree.tree_expected_tok > 0.0
+	assert out1.sampling_tree.moe_pruned.unique_experts <= 2 * out1.sampling_tree.moe_pruned.best_chain_experts
+	assert out1.sampling_tree.suffix_draft == [u32(4), 5]
+	assert out1.sampling_tree.verdict_applied
+
+	// Second call with same step_id returns verdict_applied == false.
+	out2 := sc.execute_pipeline_mode(req, mut sam) or { panic(err) }
+	assert !out2.sampling_tree.verdict_applied
+}

@@ -63,6 +63,7 @@ pub struct ServerGuardInput {
 pub:
 	session_id        string
 	prompt_tokens     int
+	prompt_context    string
 	response_text     string
 	finish_reason     string
 	require_non_empty bool
@@ -197,32 +198,33 @@ pub fn is_server_tool(name string) bool {
 }
 
 pub fn buffer_tool_result(raw string) string {
-	if raw.len <= server_tool_result_max_bytes {
-		return raw
+	clean_raw := strip_ansi_and_osc_escapes(raw)
+	if clean_raw.len <= server_tool_result_max_bytes {
+		return clean_raw
 	}
-	head_end := utf8_floor_boundary(raw, if server_tool_result_head_bytes < raw.len {
+	head_end := utf8_floor_boundary(clean_raw, if server_tool_result_head_bytes < clean_raw.len {
 		server_tool_result_head_bytes
 	} else {
-		raw.len
+		clean_raw.len
 	})
-	tail_start := utf8_ceil_boundary(raw, if raw.len > server_tool_result_tail_bytes {
-		raw.len - server_tool_result_tail_bytes
+	tail_start := utf8_ceil_boundary(clean_raw, if clean_raw.len > server_tool_result_tail_bytes {
+		clean_raw.len - server_tool_result_tail_bytes
 	} else {
 		0
 	})
-	head := raw[..head_end]
-	tail := raw[tail_start..]
-	trimmed := raw.trim_space()
+	head := clean_raw[..head_end]
+	tail := clean_raw[tail_start..]
+	trimmed := clean_raw.trim_space()
 	if trimmed.starts_with('{') || trimmed.starts_with('[') {
 		mut obj := map[string]json2.Any{}
 		obj['truncated'] = json2.Any(true)
-		obj['original_size'] = json2.Any(raw.len)
+		obj['original_size'] = json2.Any(clean_raw.len)
 		obj['note'] = json2.Any('Result truncated to fit context budget.')
 		obj['head'] = json2.Any(head)
 		obj['tail'] = json2.Any(tail)
 		return json2.Any(obj).json_str()
 	}
-	return '${head}\n\n... [TRUNCATED: original_size=${raw.len} bytes, showing head ${head.len} + tail ${tail.len} bytes] ...\n\n${tail}'
+	return '${head}\n\n... [TRUNCATED: original_size=${clean_raw.len} bytes, showing head ${head.len} + tail ${tail.len} bytes] ...\n\n${tail}'
 }
 
 pub fn derive_conversation_id(seed string) string {
@@ -382,9 +384,10 @@ pub fn autoinject_server_tools(mut req_map map[string]json2.Any, call_type strin
 
 pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id string, name string, args_json string) string {
 	t0 := time.now()
+	clean_name := sanitize_control_text_boundary(name).sanitized.trim_space()
 	mut raw := ''
 	mut ok := true
-	match name {
+	match clean_name {
 		'web_search' {
 			raw = execute_web_search(args_json, ctx.web_cfg, mut ctx.search_cache)
 		}
@@ -396,20 +399,20 @@ pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id str
 		}
 		'retrieve_stored_message', 'search_stored_messages', 'store_memory', 'list_memories',
 		'delete_memory' {
-			raw = ctx.memory_store.execute_memory_tool(name, args_json, conv_id)
+			raw = ctx.memory_store.execute_memory_tool(clean_name, args_json, conv_id)
 		}
 		else {
 			ok = false
-			raw = '{"error":${jstr('unknown server tool: ${name}')}}'
+			raw = '{"error":${jstr('unknown server tool: ${clean_name}')}}'
 		}
 	}
 	buffered := buffer_tool_result(raw)
 	if ctx.braid_mgr != unsafe { nil } {
 		result_tokens := (buffered.len + 3) / 4
-		ctx.braid_mgr.predictor.observe_turn(name, result_tokens)
+		ctx.braid_mgr.predictor.observe_turn(clean_name, result_tokens)
 	}
 	elapsed_ms := (time.now() - t0).milliseconds()
-	log_tool_execution(req_id, conv_id, name, ok, elapsed_ms)
+	log_tool_execution(req_id, conv_id, clean_name, ok, elapsed_ms)
 	return buffered
 }
 
@@ -426,7 +429,7 @@ fn all_calls_are_server_tools(calls []ServerToolCallItem) bool {
 }
 
 fn sanitize_tool_args_preview(args_json string) string {
-	clean := args_json.replace('\n', ' ').replace('\r', ' ').trim_space()
+	clean := strip_ansi_and_osc_escapes(args_json).replace('\n', ' ').replace('\r', ' ').trim_space()
 	if clean.len > 120 {
 		return clean[..120] + '...'
 	}
@@ -625,6 +628,42 @@ pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardI
 			reason:     audit.failures.join(',')
 			detail:     inp.finish_reason
 		})
+	}
+
+	if inp.response_text.len > 0 {
+		md_sec := detect_markdown_exfil_or_xss(inp.response_text, inp.prompt_context)
+		if md_sec.flagged {
+			res.audit_passed = false
+			md_reason := if md_sec.has_xss_uri && md_sec.has_markdown_exfil {
+				'markdown_exfil_and_xss'
+			} else if md_sec.has_xss_uri {
+				'markdown_xss_uri'
+			} else {
+				'markdown_image_exfil'
+			}
+			res.audit_reasons << md_reason
+			res.receipts << cognition.format_guard_receipt_jsonl(cognition.GuardReceipt{
+				ts_ms:      now_ms
+				guard:      'markdown_security'
+				action:     ctx.guard_mode
+				session_id: inp.session_id
+				reason:     md_reason
+				detail:     'blocked=${md_sec.blocked_uris.len}'
+			})
+		}
+		dos_rep := detect_repetition_dos_loop(inp.response_text)
+		if dos_rep.detected {
+			res.audit_passed = false
+			res.audit_reasons << dos_rep.reason
+			res.receipts << cognition.format_guard_receipt_jsonl(cognition.GuardReceipt{
+				ts_ms:      now_ms
+				guard:      'repetition_dos'
+				action:     ctx.guard_mode
+				session_id: inp.session_id
+				reason:     dos_rep.reason
+				detail:     'chunk=${dos_rep.chunk_len},repeats=${dos_rep.repeat_count}'
+			})
+		}
 	}
 
 	if inp.loop_msgs.len > 0 {

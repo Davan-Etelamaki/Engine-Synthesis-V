@@ -247,6 +247,7 @@ pub mut:
 	access_tick        u64
 	gdsf_clock         f64
 	gdsf_evictions     u64
+	spill_threshold    f64 = host_spill_threshold(7.0, 64.0)
 }
 
 pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostKvStreamPool {
@@ -260,6 +261,7 @@ pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostK
 		free_slots:            []HostKvSlabEntry{}
 		hot_tracker:           new_hot_slot_tracker(resident_budget_pages)
 		staged_prefill:        map[u64][]int{}
+		spill_threshold:       host_spill_threshold(7.0, 64.0)
 	}
 }
 

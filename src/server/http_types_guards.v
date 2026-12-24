@@ -176,6 +176,7 @@ pub:
 	return_progress        bool
 	return_timings         bool
 	cancel_epoch           i64
+	request_id             string
 	capture                &JobCapture = unsafe { nil }
 pub mut:
 	is_disconnected     ?fn () bool
@@ -292,6 +293,8 @@ pub mut:
 	has_loopcd_ref          bool
 	loopcd_ref              int
 	cancel_epoch            i64
+	request_id              string
+	answer_now              &AnswerNowRegistry = unsafe { nil }
 	first_forced_at         int = -1
 	prompt_len              int
 	decoded_tokens          int

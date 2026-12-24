@@ -4,6 +4,7 @@ import encoding.binary
 import json2
 import math
 import os
+import substrate
 import sync
 
 #include <fcntl.h>
@@ -503,6 +504,7 @@ pub mut:
 	ple_prefix        string
 	metadata_loaded   bool
 	raw_bf16          bool
+	fp32_hot_cache    &substrate.PleHotRowCache = unsafe { nil }
 	raw_f16           bool
 	ngram_size        int = 3
 	heads_per_ngram   int = 8

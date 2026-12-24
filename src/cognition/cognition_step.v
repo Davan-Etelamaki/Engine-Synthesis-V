@@ -279,9 +279,7 @@ pub fn plan_cognition_step(cfg CognitionStepConfig) !CognitionStepPlan {
 		if cc.cascade_table_bytes > 0 && cc.cascade_neural_k > 0 && cc.cascade_min_ngram > 0 {
 			mut arb := new_draft_cascade_arbiter(cc.cascade_table_bytes, cc.cascade_n_min,
 				cc.cascade_n_match, cc.cascade_n_max, cc.cascade_neural_k, cc.cascade_min_ngram)!
-			if cc.cascade_tokens.len > 0 {
-				arb.ingest_verified(cc.cascade_tokens)
-			}
+			arb.ingest_verified(cc.cascade_tokens)
 			cas_dec = arb.propose(cc.cascade_context, cc.cascade_max_draft)
 		}
 		mut beta_init := 0.0
@@ -392,25 +390,49 @@ pub:
 	cert_top_k              int
 	cert_machine_eps        f64
 	cert_exact_scores       []f64
+	retrieval_sketch_enabled bool
+	sketch_capacity          int
+	sketch_documents         []string
+	sketch_probe_term        string
+	sketch_top_k             int
+	recall_input             RecallConfidenceInput
+	rrf_candidates           []RetrievalCandidate
+	rrf_top_k                int
+	rrf_mmr_lambda           f64 = 0.7
+	rrf_k                    f64 = default_rrf_k
+	consensus_samples        []string
+	consensus_alpha          f64 = default_consensus_alpha
+	consensus_cfg            ConsensusInvariantConfig
+	cue_states               []f32
+	cue_dir                  []f32
+	cue_gain                 f64
 }
 
 pub struct CognitionPolicyGuardResult {
 pub:
-	margin_verdict        MarginGateVerdict
-	margin_winner_idx     int
-	ppr_top_nodes         []PprRankedNode
-	gdn_decay_report      GdnHeadDecayReport
-	gdn_zero_write_ok     bool
-	moe_reap_importance   f64
-	moe_prefetch          MoePrefetchRecommendation
-	moe_health            MoeRouterHealthSummary
-	moe_prune_mask        []bool
-	quant_ideal_sqnr_db   f64
-	quant_qdq_zero_frac   f64
-	quant_tail25_kl       f64
-	quant_report          QuantFragilityReport
-	cert_report           RetrievalCertReport
-	cert_verification     RetrievalCertVerification
+	margin_verdict            MarginGateVerdict
+	margin_winner_idx         int
+	ppr_top_nodes             []PprRankedNode
+	gdn_decay_report          GdnHeadDecayReport
+	gdn_zero_write_ok         bool
+	moe_reap_importance       f64
+	moe_prefetch              MoePrefetchRecommendation
+	moe_health                MoeRouterHealthSummary
+	moe_prune_mask            []bool
+	quant_ideal_sqnr_db       f64
+	quant_qdq_zero_frac       f64
+	quant_tail25_kl           f64
+	quant_report              QuantFragilityReport
+	cert_report               RetrievalCertReport
+	cert_verification         RetrievalCertVerification
+	sketch_top_hitters        []HeavyHitterEntry
+	sketch_probe_count        u64
+	sketch_probe_err          u64
+	sketch_total_observations u64
+	recall_assessment         RecallConfidenceAssessment
+	rrf_ranked_candidates     []RankedCandidate
+	guarded_consensus         GuardedConsensusOutcome
+	steered_states            []f32
 }
 
 // cognition_policy_guard evaluates fail-closed margin qualification, typed local PPR
@@ -445,12 +467,8 @@ pub fn cognition_policy_guard(cfg CognitionPolicyGuardConfig) !CognitionPolicyGu
 		gcfg := default_gdn_decay_audit_config()
 		rep := eval_gdn_static_head_decay(cfg.gdn_layer_idx, cfg.gdn_head_idx, cfg.gdn_a_log,
 			cfg.gdn_dt_bias, gcfg)
-		zw_ok := if cfg.gdn_rms_start > 0.0 {
-			verify_gdn_zero_write_decay(cfg.gdn_rms_start, cfg.gdn_rms_end, cfg.gdn_steps,
-				cfg.gdn_const, cfg.gdn_rel_tol)
-		} else {
-			false
-		}
+		zw_ok := verify_gdn_zero_write_decay(cfg.gdn_rms_start, cfg.gdn_rms_end, cfg.gdn_steps,
+			cfg.gdn_const, cfg.gdn_rel_tol)
 		res = CognitionPolicyGuardResult{
 			...res
 			gdn_decay_report:  rep
@@ -512,6 +530,48 @@ pub fn cognition_policy_guard(cfg CognitionPolicyGuardConfig) !CognitionPolicyGu
 			...res
 			cert_report:       crep
 			cert_verification: cver
+		}
+	}
+
+	if cfg.retrieval_sketch_enabled {
+		mut top_hitters := []HeavyHitterEntry{}
+		mut probe_cnt := u64(0)
+		mut probe_err := u64(0)
+		mut total_obs := u64(0)
+		if cfg.sketch_capacity > 0 {
+			mut sketch := new_heavy_hitters_sketch(cfg.sketch_capacity)!
+			for doc in cfg.sketch_documents {
+				sketch.observe_document(doc)
+			}
+			if cfg.sketch_probe_term.len > 0 {
+				norm_probe := normalize_lexical_query(cfg.sketch_probe_term)
+				sketch.observe(norm_probe)
+				probe_cnt, probe_err = sketch.estimate(norm_probe)
+			}
+			if cfg.sketch_top_k > 0 {
+				top_hitters = sketch.top_k(cfg.sketch_top_k)
+			}
+			total_obs = sketch.total_observations()
+		}
+		recall_res := assess_recall_confidence(cfg.recall_input)
+		rrf_res := rank_dual_channel_rrf_mmr(cfg.rrf_candidates, cfg.rrf_top_k,
+			cfg.rrf_mmr_lambda, cfg.rrf_k)!
+		mut guarded := GuardedConsensusOutcome{}
+		mut steered := []f32{}
+		if cfg.consensus_samples.len > 0 {
+			guarded, steered = evaluate_guarded_lexical_consensus(cfg.consensus_samples,
+				cfg.consensus_alpha, cfg.consensus_cfg, cfg.cue_states, cfg.cue_dir, cfg.cue_gain)!
+		}
+		res = CognitionPolicyGuardResult{
+			...res
+			sketch_top_hitters:        top_hitters
+			sketch_probe_count:        probe_cnt
+			sketch_probe_err:          probe_err
+			sketch_total_observations: total_obs
+			recall_assessment:         recall_res
+			rrf_ranked_candidates:     rrf_res
+			guarded_consensus:         guarded
+			steered_states:            steered
 		}
 	}
 

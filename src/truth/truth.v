@@ -1161,6 +1161,7 @@ pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	results << verify_qwen4exp_config_and_routing()!
 	results << verify_ple_ngram_hash_conformance()!
 	results << verify_admin_surface_conformance()
+	results << verify_calibrated_eval_conformance()
 	return results
 }
 

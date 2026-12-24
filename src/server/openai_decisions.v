@@ -466,6 +466,38 @@ fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
 }
 
 fn (mut h Handler) eval_oai_decision_question(shared_prefix string, q OaiDecisionQuestion) OaiDecisionEvalResult {
+	mut memo_key := Digest128{}
+	use_memo := h.branch_memo != unsafe { nil }
+	if use_memo {
+		cfg_snap := h.cfg_store.snapshot()
+		mut parts := ['${h.namespace_hash:016x}', '${cfg_snap.epoch}', shared_prefix, q.qtype,
+			q.name, q.instructions]
+		for ch in q.choices {
+			parts << '${ch.value_json}\x1f${ch.display}\x1f${ch.desc}'
+		}
+		for lv in q.levels {
+			parts << '${lv.label}\x1f${lv.desc}'
+		}
+		memo_key = compute_digest128_parts(parts)
+		if cached := h.branch_memo.get(memo_key) {
+			return OaiDecisionEvalResult{
+				answer_json:  cached.payload
+				input_tokens: cached.input_tokens
+			}
+		}
+	}
+	res := h.eval_oai_decision_question_uncached(shared_prefix, q)
+	if use_memo && res.err_msg.len == 0 && res.answer_json.len > 0 {
+		h.branch_memo.put(memo_key, BranchReadoutValue{
+			payload:       res.answer_json
+			input_tokens:  res.input_tokens
+			output_tokens: 1
+		})
+	}
+	return res
+}
+
+fn (mut h Handler) eval_oai_decision_question_uncached(shared_prefix string, q OaiDecisionQuestion) OaiDecisionEvalResult {
 	mut pb := strings.new_builder(shared_prefix.len + 256)
 	// Place shared_prefix FIRST so RadixTree caches the `input` KV pages across all questions.
 	pb.write_string(shared_prefix)
