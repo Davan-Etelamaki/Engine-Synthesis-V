@@ -428,3 +428,47 @@ fn test_shared_component_id_swap_with_distinct_and_identical_fingerprints() {
 		mgr.release(l)!
 	}
 }
+
+fn test_touch_controlnet_skips_lora_header_check_and_resize_rejects_zero_target_dims() ! {
+	tmp_root := os.join_path(os.temp_dir(), 'esv_assets_mut_guard_${os.getpid()}')
+	cn_dir := os.join_path(tmp_root, 'controlnets')
+	os.mkdir_all(cn_dir)!
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	// Non-LoRA ControlNet file: touch_controlnet must NOT invoke LoRA header inspection.
+	os.write_file(os.join_path(cn_dir, 'cn_non_lora.safetensors'), 'not-a-lora-safetensors-header')!
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		controlnet_dir:         cn_dir
+		controlnet_cache_bytes: media.default_controlnet_cache_bytes
+	})
+	eng.touch_controlnet('cn_non_lora')!
+	assert 'cn_non_lora' in eng.controlnet_lru
+
+	// resize_pixels_for_edit_mode must fail closed with 'invalid target dims' on zero target_w or target_h.
+	src := DecodedPixels{
+		pixels:   []u8{len: 2 * 2 * 3, init: u8(128)}
+		width:    2
+		height:   2
+		channels: 3
+		mime:     'image/png'
+	}
+	pad := [u8(0), 0, 0, 255]!
+	mut zero_w_err := false
+	if _ := resize_pixels_for_edit_mode(&src, 0, 4, .stretch, pad, false) {
+		assert false, 'target_w == 0 must fail closed'
+	} else {
+		zero_w_err = true
+		assert err.msg().contains('invalid target dims')
+	}
+	assert zero_w_err
+
+	mut zero_h_err := false
+	if _ := resize_pixels_for_edit_mode(&src, 4, 0, .stretch, pad, false) {
+		assert false, 'target_h == 0 must fail closed'
+	} else {
+		zero_h_err = true
+		assert err.msg().contains('invalid target dims')
+	}
+	assert zero_h_err
+}

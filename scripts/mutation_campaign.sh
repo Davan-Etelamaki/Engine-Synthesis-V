@@ -249,7 +249,10 @@ resolve_test_suite() {
 
     local -a chosen=()
     local label=""
-    if [[ "${#exact_matches[@]}" -gt 0 || "${#prefix_matches[@]}" -gt 0 ]]; then
+    if [[ "${rel_file}" == "src/main.v" ]] && [[ " ${all_tests_str} " == *" src/main_modes_test.v "* ]]; then
+        chosen=("src/main_modes_test.v")
+        label="src/main_modes_test.v"
+    elif [[ "${#exact_matches[@]}" -gt 0 || "${#prefix_matches[@]}" -gt 0 ]]; then
         chosen=("${exact_matches[@]}" "${prefix_matches[@]}")
         if [[ "${#chosen[@]}" -eq 1 ]]; then
             label="${chosen[0]}"
@@ -335,7 +338,7 @@ run_one_mutant() {
     (
         cd "${worker_dir}"
         VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
-            "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
+            "${V_BIN}" -cc tcc -enable-globals -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
             "${test_targets[@]}"
     ) > "${log_file}" 2>&1 || rc=$?
     end_ns="$(date +%s%N)"
@@ -855,7 +858,7 @@ EOF
     (
         cd "${st_repo}"
         VTMP="${SNAP_ROOT}/.base_vtmp" V3CACHE="${SNAP_ROOT}/.base_vcache" \
-            timeout -k 3 "${TIMEOUT_SEC}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" \
+            timeout -k 3 "${TIMEOUT_SEC}" "${V_BIN}" -cc tcc -enable-globals -path "src:@vlib:@vmodules" \
             test -timeout "${TIMEOUT_SEC}" src/mut_smoke/sample_test.v
     ) > "${SNAP_ROOT}/baseline.log" 2>&1 || base_rc=$?
     if [[ "${base_rc}" -ne 0 ]]; then

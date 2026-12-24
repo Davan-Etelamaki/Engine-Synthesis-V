@@ -923,8 +923,8 @@ fn (mut e DiffusionEngine) evict_cached_adapter_by_id(id string, role media.Comp
 			}
 			free_gpu_weights(mut w)
 			e.gpu_lora_cache.delete(id)
-			e.lora_lru.delete(id)
 		}
+		e.lora_lru.delete(id)
 	} else if role == .controlnet {
 		if mut w := e.gpu_controlnet_cache[id] {
 			if act_stream != unsafe { nil } {
@@ -935,7 +935,7 @@ fn (mut e DiffusionEngine) evict_cached_adapter_by_id(id string, role media.Comp
 			}
 			free_gpu_weights(mut w)
 			e.gpu_controlnet_cache.delete(id)
-			e.controlnet_lru.delete(id)
 		}
+		e.controlnet_lru.delete(id)
 	}
 }

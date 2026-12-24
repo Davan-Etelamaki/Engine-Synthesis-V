@@ -123,6 +123,11 @@ pub fn resolve_confined_safetensors_path(base_dir string, rel_name string) !stri
 	return canon
 }
 
+pub const default_lora_cache_mb = 4096
+pub const default_controlnet_cache_mb = 8192
+pub const default_lora_cache_bytes = u64(default_lora_cache_mb) * 1024 * 1024
+pub const default_controlnet_cache_bytes = u64(default_controlnet_cache_mb) * 1024 * 1024
+
 pub enum MediaKind {
 	image
 	audio

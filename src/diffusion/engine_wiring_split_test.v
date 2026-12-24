@@ -7,6 +7,7 @@
 module diffusion
 
 import cuda
+import media
 import os
 
 fn make_split_test_buf(name string, bytes u64) GpuTensorBuf {
@@ -373,4 +374,73 @@ fn test_touch_role_cache_fails_closed_when_missing_and_refreshes_new_file() {
 	os.write_file_array(os.join_path(lora_dir, 'fresh_lora.safetensors'), raw) or { panic(err) }
 	eng.touch_lora('fresh_lora') or { panic('expected touch_lora to refresh and find fresh_lora: ${err}') }
 	assert 'fresh_lora' in eng.lora_lru
+}
+
+fn create_sparse_test_file(path string, size_bytes i64) ! {
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	if size_bytes > 0 {
+		f.seek(size_bytes - 1, .start)!
+		f.write([u8(0)])!
+	}
+}
+
+fn test_touch_role_cache_default_controlnet_budget_lru_and_oversized_fail_closed() {
+	tmp := os.join_path(os.temp_dir(), 'esv_cn_budget_${os.getpid()}')
+	cn_dir := os.join_path(tmp, 'controlnets')
+	os.mkdir_all(cn_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cn_real_sz := i64(2_755_341_352)
+	cn_4g_sz := i64(4) * 1024 * 1024 * 1024
+	cn_over_sz := i64(media.default_controlnet_cache_bytes) + 1
+
+	create_sparse_test_file(os.join_path(cn_dir, 'cn_union_2_57g.safetensors'), cn_real_sz) or {
+		panic(err)
+	}
+	create_sparse_test_file(os.join_path(cn_dir, 'cn_4g_a.safetensors'), cn_4g_sz) or { panic(err) }
+	create_sparse_test_file(os.join_path(cn_dir, 'cn_4g_b.safetensors'), cn_4g_sz) or { panic(err) }
+	create_sparse_test_file(os.join_path(cn_dir, 'cn_oversized.safetensors'), cn_over_sz) or {
+		panic(err)
+	}
+
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		controlnet_dir:         cn_dir
+		lora_cache_bytes:       media.default_lora_cache_bytes
+		controlnet_cache_bytes: media.default_controlnet_cache_bytes
+	})
+	_ = eng.refresh_assets() or { panic(err) }
+
+	// 2,755,341,352-byte ControlNet and 4 GiB ControlNet both fit concurrently under the 8 GiB default budget.
+	eng.touch_controlnet('cn_union_2_57g') or {
+		panic('expected 2,755,341,352-byte ControlNet to be accepted: ${err}')
+	}
+	eng.touch_controlnet('cn_4g_a') or {
+		panic('expected 4 GiB ControlNet to fit alongside 2.57 GiB ControlNet: ${err}')
+	}
+	st1 := eng.health_summary()
+	assert st1.controlnet_cache_bytes == media.default_controlnet_cache_bytes
+	assert st1.controlnet_resident_bytes == u64(cn_real_sz) + u64(cn_4g_sz)
+	assert st1.evict_count == 0
+
+	// Touching a second 4 GiB ControlNet evicts the oldest cached ControlNet (cn_union_2_57g) via LRU.
+	eng.touch_controlnet('cn_4g_b') or {
+		panic('expected LRU eviction to allow second 4 GiB ControlNet: ${err}')
+	}
+	st2 := eng.health_summary()
+	assert st2.controlnet_resident_bytes == u64(cn_4g_sz) * 2
+	assert st2.evict_count == 1
+	assert 'cn_union_2_57g' !in eng.controlnet_lru
+	assert 'cn_4g_a' in eng.controlnet_lru && 'cn_4g_b' in eng.controlnet_lru
+
+	// Genuinely oversized ControlNet (> 8 GiB) still fails closed cleanly.
+	mut failed_closed := false
+	eng.touch_controlnet('cn_oversized') or {
+		failed_closed = true
+		assert err.msg().contains('exceeds role cache budget')
+	}
+	assert failed_closed, 'oversized ControlNet exceeding role cache budget must fail closed'
 }

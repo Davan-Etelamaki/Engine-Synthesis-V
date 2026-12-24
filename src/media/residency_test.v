@@ -626,3 +626,100 @@ fn test_flux1_prefix_stripping_and_nested_dir_discovery() {
 	assert backbones[1].name == 'sharded_flux.flux1'
 	assert backbones[1].size_bytes == u64(unet_w.len)
 }
+
+fn test_default_role_cache_budgets_accept_large_controlnet_and_fail_closed() {
+	assert default_lora_cache_mb == 4096
+	assert default_controlnet_cache_mb == 8192
+	assert default_lora_cache_bytes == u64(4096) * 1024 * 1024
+	assert default_controlnet_cache_bytes == u64(8192) * 1024 * 1024
+
+	mut mgr := new_residency_manager(u64(0), default_lora_cache_bytes, default_controlnet_cache_bytes)
+	mut log := &TestEventLog{}
+	noop_load := fn (_ ComponentSpec) ! {}
+	on_evict := fn [mut log] (id string, role ComponentRole, _ u64) {
+		log.evicted << '${role.str()}:${id}'
+	}
+
+	// Real 2.57 GiB (2,755,341,352 B) and 4 GiB ControlNets fit concurrently within the 8 GiB default budget.
+	cn_union_sz := u64(2_755_341_352)
+	cn_4g_sz := u64(4) * 1024 * 1024 * 1024
+	c1 := mgr.acquire(ComponentSpec{
+		id:          'cn_union_2_57g'
+		role:        .controlnet
+		fingerprint: 'cn_union_2_57g'
+		size_bytes:  cn_union_sz
+		shared:      true
+	}, noop_load, on_evict) or { panic('expected 2.57 GiB ControlNet to fit default budget: ${err}') }
+	mgr.release(c1) or { panic(err) }
+
+	c2 := mgr.acquire(ComponentSpec{
+		id:          'cn_4g_a'
+		role:        .controlnet
+		fingerprint: 'cn_4g_a'
+		size_bytes:  cn_4g_sz
+		shared:      true
+	}, noop_load, on_evict) or { panic('expected 4 GiB ControlNet to fit alongside 2.57 GiB: ${err}') }
+	mgr.release(c2) or { panic(err) }
+	assert log.evicted.len == 0
+	assert mgr.stats().controlnet_resident_bytes == cn_union_sz + cn_4g_sz
+
+	// Loading another 4 GiB ControlNet triggers LRU eviction of the oldest ControlNet (cn_union_2_57g).
+	c3 := mgr.acquire(ComponentSpec{
+		id:          'cn_4g_b'
+		role:        .controlnet
+		fingerprint: 'cn_4g_b'
+		size_bytes:  cn_4g_sz
+		shared:      true
+	}, noop_load, on_evict) or { panic('expected LRU eviction to make room for second 4 GiB ControlNet: ${err}') }
+	mgr.release(c3) or { panic(err) }
+	assert log.evicted == ['controlnet:cn_union_2_57g']
+	assert mgr.stats().controlnet_resident_bytes == cn_4g_sz * 2
+
+	// Genuinely oversized ControlNet (> 8 GiB) still fails closed.
+	mut cn_oversized := false
+	if _ := mgr.acquire(ComponentSpec{
+		id:          'cn_too_big'
+		role:        .controlnet
+		fingerprint: 'cn_too_big'
+		size_bytes:  default_controlnet_cache_bytes + 1
+		shared:      true
+	}, noop_load, on_evict)
+	{
+		assert false, 'ControlNet exceeding 8 GiB role cache budget must fail closed'
+	} else {
+		cn_oversized = true
+		assert err.msg().contains('exceeds role cache budget')
+	}
+	assert cn_oversized
+
+	// Non-adapter roles (e.g. 6.3 GiB text_encoder, 8.1 GiB backbone) have no artificial role cap.
+	te_sz := u64(6_764_573_491)
+	te_lease := mgr.acquire(ComponentSpec{
+		id:          'te_8b_exl3'
+		role:        .text_encoder
+		fingerprint: 'te_8b_exl3'
+		size_bytes:  te_sz
+		shared:      true
+	}, noop_load, on_evict) or { panic('expected 6.3 GiB text_encoder to be accepted: ${err}') }
+	mgr.release(te_lease) or { panic(err) }
+
+	// Double-release on an already-released lease must fail closed.
+	mut double_rel_failed := false
+	mgr.release(te_lease) or {
+		double_rel_failed = true
+		assert err.msg().contains('double release')
+	}
+	assert double_rel_failed, 'double release must fail closed'
+
+	// Releasing an unknown component lease must fail closed.
+	mut unknown_rel_failed := false
+	mgr.release(ComponentLease{
+		id:    'never_acquired_component'
+		role:  .controlnet
+		epoch: 1
+	}) or {
+		unknown_rel_failed = true
+		assert err.msg().contains('unknown component lease')
+	}
+	assert unknown_rel_failed, 'unknown component lease release must fail closed'
+}

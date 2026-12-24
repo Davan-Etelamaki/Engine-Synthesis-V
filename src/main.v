@@ -3,6 +3,7 @@ module main
 import config
 import kv
 import loader
+import media
 import model
 import os
 import planner
@@ -180,8 +181,8 @@ fn run_main_with_args(args []string) {
 	mut img_lora_dir := ''
 	mut img_emb_dir := ''
 	mut img_cn_dir := ''
-	mut img_lora_mb := 1024
-	mut img_cn_mb := 2048
+	mut img_lora_mb := media.default_lora_cache_mb
+	mut img_cn_mb := media.default_controlnet_cache_mb
 	mut img_vram_mb := 0
 	mut allowed_model_roots := ''
 	mut pa_url := ''
