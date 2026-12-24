@@ -12,8 +12,9 @@ const image_agent_control_studio_actions = ['set_params', 'set_prompt', 'set_con
 	'snapshot_save', 'snapshot_restore', 'snapshot_list']
 
 struct AgentStudioSessionOverrides {
-	loras       []diffusion.LoraUnit
-	controlnets []diffusion.ControlNetUnit
+	loras           []diffusion.LoraUnit
+	controlnets     []diffusion.ControlNetUnit
+	has_controlnets bool
 }
 
 @[heap]
@@ -52,8 +53,9 @@ fn get_agent_studio_overrides(session_id string) AgentStudioSessionOverrides {
 	}
 	if ov := store.by_s[session_id] {
 		return AgentStudioSessionOverrides{
-			loras:       ov.loras.clone()
-			controlnets: ov.controlnets.clone()
+			loras:           ov.loras.clone()
+			controlnets:     ov.controlnets.clone()
+			has_controlnets: ov.has_controlnets
 		}
 	}
 	return AgentStudioSessionOverrides{}
@@ -73,8 +75,9 @@ fn set_agent_studio_loras(session_id string, loras []diffusion.LoraUnit) {
 	}
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
 	store.by_s[session_id] = AgentStudioSessionOverrides{
-		loras:       loras.clone()
-		controlnets: prev.controlnets.clone()
+		loras:           loras.clone()
+		controlnets:     prev.controlnets.clone()
+		has_controlnets: prev.has_controlnets
 	}
 }
 
@@ -92,8 +95,9 @@ fn set_agent_studio_controlnets(session_id string, cns []diffusion.ControlNetUni
 	}
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
 	store.by_s[session_id] = AgentStudioSessionOverrides{
-		loras:       prev.loras.clone()
-		controlnets: cns.clone()
+		loras:           prev.loras.clone()
+		controlnets:     cns.clone()
+		has_controlnets: true
 	}
 }
 

@@ -767,10 +767,10 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	if !pdiff.is_noop {
 		s.canvas_epoch++
 		s.stale_tracker.mark_mutated(s.canvas_epoch)
+		s.edits_since_inspect++
 	}
 	retry_warn := check_and_record_failed_op(mut s, 'run_deterministic_ops', args_sig, pdiff.is_noop)
 	state_id := s.canvas_state_id()
-	s.edits_since_inspect++
 	if res.width != w || res.height != h {
 		s.clear_stale_masks_on_dim_change(res.width, res.height, w, h)
 	} else if res.selection.len == res.width * res.height {
@@ -1023,6 +1023,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	active_model := s.active_model
+	orig_img_b64 := if s.original_image_b64.len > 0 { s.original_image_b64 } else { s.base_image_b64 }
+	client_cns_json := s.client_controlnets_json
 	chosen_mask := if ignore_selection {
 		''
 	} else if s.selection_b64.len > 0 {
@@ -1105,10 +1107,11 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	model_name, resolved_arch := resolve_agent_diffusion_model(requested_model, active_model, st.engine) or {
 		hs := st.engine.health_summary()
 		loaded_model := hs.active_model.trim_space()
+		avail_models_json := '[${st.engine.list_models().map(jstr(it.name)).join(',')}]'
 		bad_model := if requested_model.len > 0 { requested_model } else { active_model }
 		detail := sanitize_agent_error_detail(err.msg(), 'model_not_loaded')
 		st.mu.unlock()
-		return ImageAgentToolOutcome{ ok: false, error_code: 'model_not_loaded', result_json: '{"ok":false,"error_code":"model_not_loaded","requested_model":${jstr(bad_model)},"loaded_model":${jstr(loaded_model)},"detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'Diffusion edit failed (model_not_loaded): ${detail}' }
+		return ImageAgentToolOutcome{ ok: false, error_code: 'model_not_loaded', result_json: '{"ok":false,"error_code":"model_not_loaded","requested_model":${jstr(bad_model)},"loaded_model":${jstr(loaded_model)},"available_models":${avail_models_json},"detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'Diffusion edit failed (model_not_loaded): ${detail}' }
 	}
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
@@ -1137,7 +1140,15 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	seed := json_opt_i64(args_map, 'seed', i64(-1))
 	neg := json_opt_str(args_map, 'negative_prompt', '')
-	req_cns := if extra.has_controlnets { extra.controlnets } else { studio_ov.controlnets }
+	mut cn_src_b64 := img_b64
+	if cn_src_b64.trim_space().len == 0 && w > 0 && h > 0 && pre_rgba.len >= w * h * 4 {
+		if png_bytes := diffusion.encode_png(pre_rgba, w, h, 4) { cn_src_b64 = base64.encode(png_bytes) }
+	}
+	req_cns := resolve_agent_diffusion_controlnets(args_map, studio_ov, client_cns_json, cn_src_b64, orig_img_b64) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'invalid_diffusion_params')
+		st.mu.unlock()
+		return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_diffusion_params', result_json: '{"ok":false,"error_code":"invalid_diffusion_params","reason":${jstr(detail)}}', summary: 'Invalid controlnet params: ${detail}' }
+	}
 	base_req := diffusion.ImageGenRequest{
 		model:           model_name
 		prompt:          prompt
@@ -1256,11 +1267,11 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	if !pdiff.is_noop {
 		s.canvas_epoch++
 		s.stale_tracker.mark_mutated(s.canvas_epoch)
+		s.edits_since_inspect++
 	}
 	retry_warn := check_and_record_failed_op(mut s, 'run_diffusion_edit', args_sig, pdiff.is_noop)
 	state_id := s.canvas_state_id()
 	s.diffusion_calls++
-	s.edits_since_inspect++
 	diff_calls_used := s.diffusion_calls
 	s.clear_stale_masks_on_dim_change(dec.width, dec.height, w, h)
 	studio_state := build_agent_studio_state_json(s)
@@ -1453,9 +1464,9 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	if !pdiff.is_noop || cur.width != w || cur.height != h {
 		s.canvas_epoch++
 		s.stale_tracker.mark_mutated(s.canvas_epoch)
+		s.edits_since_inspect++
 	}
 	state_id := s.canvas_state_id()
-	s.edits_since_inspect++
 	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()

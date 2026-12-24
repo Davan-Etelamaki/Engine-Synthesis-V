@@ -7914,15 +7914,22 @@ function imgStudioCollectCns(overrideImgB64, origImgB64) {
     });
     return out;
 }
-function imgStudioActiveControlNetsPayload() {
+function imgStudioActiveControlNetsPayload(includeCustomImg) {
     return imgStudioCnUnits
-        .filter((u) => u && u.enabled && u.model)
-        .map((u) => ({
-            model: u.model,
-            preprocessor: u.preprocessor || 'none',
-            weight: Number(u.weight),
-            source: imgStudioNormCnSource(u.source),
-        }));
+        .filter((u) => u && u.enabled && String(u.model || '').trim().length > 0 && !(Number(u.weight) <= 0))
+        .map((u) => {
+            const srcMode = imgStudioNormCnSource(u.source);
+            const item = {
+                enabled: true,
+                model: String(u.model).trim(),
+                preprocessor: u.preprocessor || 'none',
+                weight: Number(u.weight),
+                source: srcMode,
+            };
+            if (includeCustomImg && srcMode === 'custom' && u.image_b64)
+                item.image_b64 = u.image_b64;
+            return item;
+        });
 }
 function imgStudioFormatBytes(n) {
     const v = Number(n);
@@ -15067,7 +15074,7 @@ async function imgStudioAgentRun(opts) {
     if (layersMeta.length > 0)
         body.layers = layersMeta;
     body.loras = typeof imgStudioCollectLoras === 'function' ? imgStudioCollectLoras() : [];
-    body.controlnets = typeof imgStudioActiveControlNetsPayload === 'function' ? imgStudioActiveControlNetsPayload() : [];
+    body.controlnets = typeof imgStudioActiveControlNetsPayload === 'function' ? imgStudioActiveControlNetsPayload(true) : [];
     body.undo_depth = Array.isArray(imgStudioUndoStack) ? imgStudioUndoStack.length : 0;
     body.redo_depth = Array.isArray(imgStudioRedoStack) ? imgStudioRedoStack.length : 0;
     const activeL = Array.isArray(imgStudioLayers) ? imgStudioLayers.find((l) => l && l.id === imgStudioActiveLayerId) : null;

@@ -479,14 +479,14 @@ pub fn (mut f LiquifyField) apply_dab(kind string, cx f64, cy f64, radius f64, p
 					qy = f64(y) - ry * s
 				}
 				'twirl_cw', 'swirl', 'twirl' {
-					a := -wgt * rt * 0.12
+					a := -wgt * rt * (math.pi * 0.28)
 					ca := math.cos(a)
 					sa := math.sin(a)
 					qx = cx + rx * ca - ry * sa
 					qy = cy + rx * sa + ry * ca
 				}
 				'twirl_ccw' {
-					a := wgt * rt * 0.12
+					a := wgt * rt * (math.pi * 0.28)
 					ca := math.cos(a)
 					sa := math.sin(a)
 					qx = cx + rx * ca - ry * sa

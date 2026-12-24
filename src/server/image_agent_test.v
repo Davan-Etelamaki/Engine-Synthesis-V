@@ -966,13 +966,13 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 		content: 'Keep the subject face intact while warming the background'
 	}
 
-	// Below default thresholds (edits < 3, turns < 5): grounding is not required.
+	// Below default thresholds (edits < 6, turns < 12): grounding is not required.
 	assert !agent_grounding_required(&s)
 	s.edits_since_inspect = image_agent_grounding_every_edits - 1
 	s.turns_since_inspect = image_agent_grounding_every_turns - 1
 	assert !agent_grounding_required(&s)
 
-	// Hit edits_since_inspect == 3 -> run_diffusion_edit soft-blocks with grounding_required.
+	// Hit edits_since_inspect == image_agent_grounding_every_edits (6) -> run_diffusion_edit soft-blocks with grounding_required.
 	s.edits_since_inspect = image_agent_grounding_every_edits
 	s.turns_since_inspect = 0
 	assert agent_grounding_required(&s)
@@ -981,12 +981,13 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert !b_edits.ok
 	assert b_edits.error_code == 'grounding_required'
 	assert b_edits.summary.contains('inspect_result')
+	assert !b_edits.summary.contains('pass "base"')
 	be_map := decode_json_object(b_edits.result_json) or { panic(err) }
 	assert (be_map['error_code'] or { json2.Any('') }).str() == 'grounding_required'
 	assert (be_map['next_action'] or { json2.Any('') }).str() == 'inspect_result'
-	assert (be_map['edits_since_inspect'] or { json2.Any(0) }).int() == 3
+	assert (be_map['edits_since_inspect'] or { json2.Any(0) }).int() == image_agent_grounding_every_edits
 
-	// 0 edits never triggers grounding_required at turns threshold (8); 1 edit does.
+	// 0 edits never triggers grounding_required at turns threshold (12); 1 edit does.
 	s.edits_since_inspect = 0
 	s.turns_since_inspect = image_agent_grounding_every_turns
 	assert !agent_grounding_required(&s)
@@ -998,7 +999,7 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert b_turns.error_code == 'grounding_required'
 	bt_map := decode_json_object(b_turns.result_json) or { panic(err) }
 	assert (bt_map['error_code'] or { json2.Any('') }).str() == 'grounding_required'
-	assert (bt_map['turns_since_inspect'] or { json2.Any(0) }).int() == 8
+	assert (bt_map['turns_since_inspect'] or { json2.Any(0) }).int() == image_agent_grounding_every_turns
 
 	// Stage a distinct layer (S1) and call inspect_result: resets both counters and attaches
 	// both the original reference thumbnail and the current output thumbnail.
@@ -1181,7 +1182,7 @@ fn test_agent_audit_ab_regressions() {
 	trim_agent_messages_locked(mut ts)
 	assert ts.messages.len <= image_agent_max_messages
 	assert ts.messages[0].role == 'user'
-	assert ts.messages[0].content == 'Original turn 1 goal'
+	assert ts.messages[0].content.starts_with('Original turn 1 goal')
 	req_json := build_agent_upstream_request_json('test', 'medium', &ts)
 	assert req_json.contains('BASE_THUMB')
 	sys_p := build_agent_system_prompt_ex(&ImageAgentSession{

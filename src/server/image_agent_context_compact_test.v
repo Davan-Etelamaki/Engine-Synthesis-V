@@ -31,6 +31,10 @@ fn test_immutable_system_prompt_and_dynamic_canvas_state_header() {
 	assert hdr.contains('open_debt="1"')
 	assert hdr.contains('stale_render="true"')
 	assert hdr.contains('+ L1 Title')
+
+	// Empty-id layers in prev_json must be ignored (never emitted as removed `- `).
+	empty_prev := '[{"id":"","name":"Ghost","kind":"image","vis":true,"opac":1.0},{"id":"L0","name":"Background","kind":"image","vis":true,"opac":1.0}]'
+	assert diff_layer_lists_semantic(empty_prev, prev_layers) == ''
 }
 
 fn test_five_bucket_token_ledger_and_silent_truncation() {
@@ -65,6 +69,17 @@ fn test_five_bucket_token_ledger_and_silent_truncation() {
 	assert ledger.tool_result_tokens > 0
 	assert ledger.image_tokens >= 85
 	assert ledger.cached_prefix_replay_tokens == 0
+
+	// Empty image b64 must contribute 0 image tokens.
+	mut empty_img_ledger := AgentTokenLedger{}
+	_ = empty_img_ledger.account_turn('sys', [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'hi'
+			images:  [ImageAgentAttachment{ b64: '' }]
+		},
+	], 512, 512)
+	assert empty_img_ledger.image_tokens == 0
 
 	// Second turn with identical system prompt accrues prefix-cache replay tokens.
 	_ = ledger.account_turn('immutable system prompt', msgs, 512, 512)
@@ -168,6 +183,7 @@ fn test_estimate_messages_tokens_includes_images_and_compaction_rescues_images()
 		images:  [
 			ImageAgentAttachment{ b64: 'ORIG_ANCHOR_IMG', label: 'ORIGINAL source image:' },
 			ImageAgentAttachment{ b64: 'PINNED_REF_IMG', label: 'User reference 1', pinned: true },
+			ImageAgentAttachment{ b64: '', label: 'Empty pinned ref', pinned: true },
 		]
 	}
 	msgs << ImageAgentMessage{
@@ -201,4 +217,67 @@ fn test_estimate_messages_tokens_includes_images_and_compaction_rescues_images()
 	assert all_b64['ORIG_ANCHOR_IMG'], 'original anchor image must be rescued'
 	assert all_b64['PINNED_REF_IMG'], 'pinned reference image must be rescued'
 	assert all_b64['LATEST_WORK_IMG'], 'latest working image must be rescued'
+	assert '' !in all_b64, 'empty pinned attachment must never be rescued'
+}
+
+fn test_recover_from_overflow_equal_stated_limit_falls_back_to_shrink() {
+	// Boundary test for `stated_limit < c.context_window`:
+	// when stated_limit == context_window, recovery must fall through to the 0.90x shrink branch.
+	mut comp := AgentContextCompactor{
+		context_window:    4096
+		max_output_tokens: 512
+	}
+	mut msgs := [
+		ImageAgentMessage{ role: 'user', content: 'Anchor' },
+		ImageAgentMessage{ role: 'user', content: 'x'.repeat(1000) },
+	]
+	_ = comp.recover_from_overflow(mut msgs, 2700, 2, 4096)
+	assert comp.context_window < 4096 && comp.context_window > 2048
+}
+
+fn test_stage2_exact_threshold_boundary_skips_stage3() {
+	// Boundary test for `tokens_now <= threshold` after Stage 2:
+	// when Stage 2 lands at `tokens_now == threshold` with `msgs.len > 7`,
+	// Stage 3 must NOT execute (`stage_applied == 2`, not 3).
+	mut probe := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	threshold := probe.effective_threshold_tokens()
+	chunk := 'a'.repeat(1200)
+	mut base_msgs := []ImageAgentMessage{}
+	base_msgs << ImageAgentMessage{ role: 'user', content: 'Anchor goal' }
+	for i := 0; i < 8; i++ {
+		base_msgs << ImageAgentMessage{
+			role:       'assistant'
+			content:    chunk
+			tool_calls: [ImageAgentToolCall{ id: 'c${i}', name: 'analyze_image_region', arguments: '{}' }]
+		}
+		base_msgs << ImageAgentMessage{
+			role:         'tool'
+			tool_call_id: 'c${i}'
+			content:      chunk
+		}
+	}
+	// First run with sys_prompt_tokens that guarantees Stage 2 stops well below threshold
+	// to measure the exact post-Stage-2 message token count.
+	mut measure_msgs := base_msgs.clone()
+	measure_sys := threshold - estimate_messages_tokens(measure_msgs) + 200
+	m_res := probe.compact_messages(mut measure_msgs, measure_sys, 3)
+	assert m_res.stage_applied == 2
+	assert measure_msgs.len > agent_shorten_max_recent_msgs + 1
+	post_s2_tokens := estimate_messages_tokens(measure_msgs)
+	exact_sys := threshold - post_s2_tokens
+	assert exact_sys > 0
+
+	// Now run with exact_sys so post-Stage-2 tokens_now == threshold exactly.
+	mut comp := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	mut msgs := base_msgs.clone()
+	res := comp.compact_messages(mut msgs, exact_sys, 3)
+	assert res.tokens_after == threshold
+	assert res.stage_applied == 2
+	assert msgs.len == measure_msgs.len
 }

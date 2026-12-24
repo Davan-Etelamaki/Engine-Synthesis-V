@@ -795,17 +795,21 @@ pub fn prepare_workflow_geodesic_mask(mask []f32, guide_rgb []u8, width int, hei
 		return error('mask length mismatch: got ${mask.len}, expected ${n}')
 	}
 	mut cur_mask := mask.clone()
-	if expand_px != 0 {
+	if expand_px > 0 {
+		expanded := geodesic_feather_mask(cur_mask, guide_rgb, width, height, f32(expand_px) + f32(1e-3),
+			edge_weight)!
+		for i in 0 .. n {
+			if expanded[i] > f32(1e-4) {
+				cur_mask[i] = 1.0
+			}
+		}
+	} else if expand_px < 0 {
 		mut mask_u8 := []u8{len: n}
 		for i in 0 .. n {
 			v := int(cur_mask[i] * 255.0 + 0.5)
 			mask_u8[i] = u8(clamp_i(v, 0, 255))
 		}
-		morphed := if expand_px > 0 {
-			morph_dilate_u8(mask_u8, width, height, 1, expand_px)!
-		} else {
-			morph_erode_u8(mask_u8, width, height, 1, -expand_px)!
-		}
+		morphed := morph_erode_u8(mask_u8, width, height, 1, -expand_px)!
 		for i in 0 .. n {
 			cur_mask[i] = f32(morphed[i]) / 255.0
 		}

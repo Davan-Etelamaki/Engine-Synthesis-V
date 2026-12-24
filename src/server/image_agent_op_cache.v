@@ -184,39 +184,63 @@ fn build_alpha_equiv_ops_key(src_rgba []u8, w int, h int, mask_b64 string, paren
 // Isolated transaction savepoint decoupled from user-visible undo/redo stacks.
 struct AgentSavepoint {
 pub:
-	canvas_epoch        int
-	staged              []ImageAgentStagedLayer
-	staged_bytes        i64
-	staged_seq          int
-	selection_b64       string
-	selection_coverage  f64
-	mask_b64            string
-	edits_since_inspect int
-	turns_since_inspect int
-	diffusion_calls     int
-	verify_debt         AgentVerifyDebtState
-	stale_tracker       AgentStaleRenderTracker
-	seen_mutating_calls map[string]bool
+	canvas_epoch          int
+	staged                []ImageAgentStagedLayer
+	staged_bytes          i64
+	staged_seq            int
+	selection_b64         string
+	selection_coverage    f64
+	mask_b64              string
+	edits_since_inspect   int
+	turns_since_inspect   int
+	diffusion_calls       int
+	verify_debt           AgentVerifyDebtState
+	stale_tracker         AgentStaleRenderTracker
+	seen_mutating_calls   map[string]bool
+	client_snapshot_names []string
+	active_model          string
+	client_skills_json    string
+	has_studio_overrides  bool
+	studio_overrides      AgentStudioSessionOverrides
 }
 
 fn capture_agent_savepoint(s &ImageAgentSession) AgentSavepoint {
+	mut has_ov := false
+	mut ov := AgentStudioSessionOverrides{}
+	if s.session_id.len > 0 {
+		mut store := unsafe { global_agent_studio_overrides }
+		store.mu.@lock()
+		if existing := store.by_s[s.session_id] {
+			has_ov = true
+			ov = AgentStudioSessionOverrides{
+				loras:       existing.loras.clone()
+				controlnets: existing.controlnets.clone()
+			}
+		}
+		store.mu.unlock()
+	}
 	return AgentSavepoint{
-		canvas_epoch:        s.canvas_epoch
-		staged:              s.staged.clone()
-		staged_bytes:        s.staged_bytes
-		staged_seq:          s.staged_seq
-		selection_b64:       s.selection_b64
-		selection_coverage:  s.selection_coverage
-		mask_b64:            s.mask_b64
-		edits_since_inspect: s.edits_since_inspect
-		turns_since_inspect: s.turns_since_inspect
-		diffusion_calls:     s.diffusion_calls
-		verify_debt:         AgentVerifyDebtState{
+		canvas_epoch:          s.canvas_epoch
+		staged:                s.staged.clone()
+		staged_bytes:          s.staged_bytes
+		staged_seq:            s.staged_seq
+		selection_b64:         s.selection_b64
+		selection_coverage:    s.selection_coverage
+		mask_b64:              s.mask_b64
+		edits_since_inspect:   s.edits_since_inspect
+		turns_since_inspect:   s.turns_since_inspect
+		diffusion_calls:       s.diffusion_calls
+		verify_debt:           AgentVerifyDebtState{
 			entries:       s.verify_debt.entries.clone()
 			refusal_count: s.verify_debt.refusal_count
 		}
-		stale_tracker:       s.stale_tracker
-		seen_mutating_calls: s.seen_mutating_calls.clone()
+		stale_tracker:         s.stale_tracker
+		seen_mutating_calls:   s.seen_mutating_calls.clone()
+		client_snapshot_names: s.client_snapshot_names.clone()
+		active_model:          s.active_model
+		client_skills_json:    s.client_skills_json
+		has_studio_overrides:  has_ov
+		studio_overrides:      ov
 	}
 }
 
@@ -237,6 +261,22 @@ fn restore_agent_savepoint(mut s ImageAgentSession, sp AgentSavepoint) {
 	}
 	s.stale_tracker = sp.stale_tracker
 	s.seen_mutating_calls = sp.seen_mutating_calls.clone()
+	s.client_snapshot_names = sp.client_snapshot_names.clone()
+	s.active_model = sp.active_model
+	s.client_skills_json = sp.client_skills_json
+	if s.session_id.len > 0 {
+		mut store := unsafe { global_agent_studio_overrides }
+		store.mu.@lock()
+		if sp.has_studio_overrides {
+			store.by_s[s.session_id] = AgentStudioSessionOverrides{
+				loras:       sp.studio_overrides.loras.clone()
+				controlnets: sp.studio_overrides.controlnets.clone()
+			}
+		} else {
+			store.by_s.delete(s.session_id)
+		}
+		store.mu.unlock()
+	}
 }
 
 // Stale-render and stale-export revision tracker.

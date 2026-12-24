@@ -7,6 +7,9 @@ import math
 
 fn exec_synth_comp_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel []u8, mask []u8, cur_w int, cur_h int) !([]u8, []u8) {
 	mode := item.mode.trim_space().to_lower()
+	if op_name == 'comp.refine_mask' && mode.len > 0 && mode !in ['guided', 'grabcut', 'geodesic'] {
+		return error('unsupported comp.refine_mask mode: ${item.mode}')
+	}
 	if op_name == 'comp.refine_mask' && mode == 'grabcut' {
 		if mask.len != cur_w * cur_h {
 			return error('comp.refine_mask grabcut requires active selection mask')
@@ -65,20 +68,24 @@ fn exec_clean_filter_or_synth_op(op_name string, item ImageOpItem, rgba []u8, ma
 					WorkflowFilterKind.median
 				}
 				else {
-					match item.mode.trim_space().to_lower() {
+					mmode := item.mode.trim_space().to_lower()
+					match mmode {
 						'erode' { WorkflowFilterKind.erode }
 						'dilate' { WorkflowFilterKind.dilate }
-						'open' { WorkflowFilterKind.open }
+						'', 'open' { WorkflowFilterKind.open }
 						'close' { WorkflowFilterKind.close }
 						'gaussian', 'lindeberg' { WorkflowFilterKind.lindeberg_gaussian }
 						'box' { WorkflowFilterKind.box_blur_3pass }
-						else { WorkflowFilterKind.open }
+						else { return error('unsupported clean.morph mode: ${item.mode}') }
 					}
 				}
 			}
 			radius := param_int(item.params, 'radius', 2)
 			sigma := param_f64(item.params, 'sigma', 1.5)
-			filtered := apply_workflow_image_filter_u8(rgba, w, h, 4, kind, radius, sigma)!
+			mut filtered := apply_workflow_image_filter_u8(rgba, w, h, 4, kind, radius, sigma)!
+			for i := 0; i < w * h; i++ {
+				filtered[i * 4 + 3] = rgba[i * 4 + 3]
+			}
 			return blend_comp_with_mask(rgba, filtered, mask, w, h, 4)
 		}
 		'clean.preview_png' {
@@ -129,10 +136,10 @@ fn exec_synth_xform_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel 
 			solved := resolve_workflow_zone_layout(boxes, constraints, f64(cur_w), f64(cur_h))!
 			sb := solved.boxes[0]
 			crop_p := {
-				'x':      sb.x
-				'y':      sb.y
-				'w':      sb.w
-				'h':      sb.h
+				'x':      math.round(sb.x)
+				'y':      math.round(sb.y)
+				'w':      math.round(sb.w)
+				'h':      math.round(sb.h)
 				'pixels': 1.0
 			}
 			return crop_rgba_and_sel(cur_rgba, cur_sel, cur_w, cur_h, crop_p)

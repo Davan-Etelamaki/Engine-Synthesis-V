@@ -590,7 +590,7 @@ __global__ __launch_bounds__(256) void img_warp_liquify_kernel(
         int32_t kind = static_cast<int32_t>(rintf(s[0]));
         float cx = s[1], cy = s[2], dx = s[3], dy = s[4];
         float rad = fmaxf(s[5], 1.0f);
-        float str = clamp01(s[6]);
+        float str = fminf(fmaxf(s[6], -2.0f), 2.0f);
         float rx = sx - cx, ry = sy - cy;
         float d2 = rx * rx + ry * ry;
         if (d2 < rad * rad) {

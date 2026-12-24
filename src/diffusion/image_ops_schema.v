@@ -86,11 +86,12 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'tone.scan_cleanup', family: 'tone'
-			modes: ['luma', 'luminance', 'average', 'avg', 'lightness']
+			modes: ['luma', 'color', 'luminance', 'ink', 'bw', 'grayscale', 'gray', 'average',
+				'avg', 'lightness']
 			numeric_params: ['blur_radius', 'radius', 'black_point', 'in_black', 'white_point',
 				'in_white', 'gamma']
 			server_exec: true
-			summary: 'Desaturate, flatten background lighting, and crush ink/paper levels.'
+			summary: 'Flatten paper lighting and clean scan background (luma/color preserves colored strokes; ink/bw/grayscale outputs monochrome line art).'
 		},
 		// FX & Style family
 		ImageOpSchemaSpec{

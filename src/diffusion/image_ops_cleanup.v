@@ -79,10 +79,16 @@ fn box_blur_plane_f64_ops(src []f64, w int, h int, radius int) []f64 {
 }
 
 // exec_scan_cleanup performs deterministic Scan-to-Art cleanup:
-// desaturate -> multi-pass box blur background estimate -> divide blend -> levels crush.
+// multi-pass box blur background estimate -> divide blend -> levels crush.
+// Modes '' / 'luma' / 'luminance' / 'color' preserve RGB color and protect
+// high-chroma strokes/fills (e.g. yellow, pink) from clipping to white paper.
+// Explicit monochrome modes ('ink', 'bw', 'grayscale', 'gray', 'average', 'avg', 'lightness')
+// output grayscale line art.
 fn exec_scan_cleanup(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	mode := item.mode.trim_space().to_lower()
-	if mode !in ['', 'luma', 'luminance', 'average', 'avg', 'lightness'] {
+	is_color_preserve := mode in ['', 'luma', 'luminance', 'color']
+	is_mono := mode in ['ink', 'bw', 'grayscale', 'gray', 'average', 'avg', 'lightness']
+	if !is_color_preserve && !is_mono {
 		return error('unsupported scan_cleanup mode: ${item.mode}')
 	}
 	blur_r_raw := param_int(item.params, 'blur_radius', param_int(item.params, 'radius', 60))
@@ -128,18 +134,43 @@ fn exec_scan_cleanup(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8
 		if math.abs(gamma - 1.0) > 1e-5 {
 			v = math.pow(v, inv_gamma)
 		}
-		out_v := v * 255.0
+		mut out_r := v * 255.0
+		mut out_g := out_r
+		mut out_b := out_r
+		if is_color_preserve {
+			r := f64(rgba[off]) / 255.0
+			g := f64(rgba[off + 1]) / 255.0
+			b := f64(rgba[off + 2]) / 255.0
+			max_c := math.max(r, math.max(g, b))
+			min_c := math.min(r, math.min(g, b))
+			chroma := max_c - min_c
+			if chroma > 0.06 {
+				// Smooth Hermite ramp protects colored strokes/fills while letting low-chroma
+				// off-white paper (chroma <= 0.06) and neutral black ink follow the clean levels curve.
+				t := clamp_f64((chroma - 0.06) / 0.12, 0.0, 1.0)
+				chroma_w := t * t * (3.0 - 2.0 * t)
+				inv_cw := 1.0 - chroma_w
+				bg_floor := math.max(bg[i], 0.35)
+				raw_gain := clamp_f64(1.0 / bg_floor, 1.0, 1.25)
+				gain := if max_c > 1e-4 { math.min(raw_gain, 1.0 / max_c) } else { 1.0 }
+				col_r := clamp_f64(r * gain, 0.0, 1.0) * 255.0
+				col_g := clamp_f64(g * gain, 0.0, 1.0) * 255.0
+				col_b := clamp_f64(b * gain, 0.0, 1.0) * 255.0
+				out_r = out_r * inv_cw + col_r * chroma_w
+				out_g = out_g * inv_cw + col_g * chroma_w
+				out_b = out_b * inv_cw + col_b * chroma_w
+			}
+		}
 		if has_mask {
 			m := f64(mask[i]) / 255.0
 			inv_m := 1.0 - m
-			dst[off] = clamp_u8_val(f64(rgba[off]) * inv_m + out_v * m)
-			dst[off + 1] = clamp_u8_val(f64(rgba[off + 1]) * inv_m + out_v * m)
-			dst[off + 2] = clamp_u8_val(f64(rgba[off + 2]) * inv_m + out_v * m)
+			dst[off] = clamp_u8_val(f64(rgba[off]) * inv_m + out_r * m)
+			dst[off + 1] = clamp_u8_val(f64(rgba[off + 1]) * inv_m + out_g * m)
+			dst[off + 2] = clamp_u8_val(f64(rgba[off + 2]) * inv_m + out_b * m)
 		} else {
-			gv := clamp_u8_val(out_v)
-			dst[off] = gv
-			dst[off + 1] = gv
-			dst[off + 2] = gv
+			dst[off] = clamp_u8_val(out_r)
+			dst[off + 1] = clamp_u8_val(out_g)
+			dst[off + 2] = clamp_u8_val(out_b)
 		}
 		dst[off + 3] = rgba[off + 3]
 	}

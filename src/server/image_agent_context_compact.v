@@ -58,9 +58,6 @@ pub:
 }
 
 fn estimate_agent_text_tokens(text string) int {
-	if text.len == 0 {
-		return 0
-	}
 	return (text.len + 3) / 4
 }
 
@@ -536,9 +533,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 				}
 			}
 		}
-		if cut_idx < msgs.len {
-			compacted << msgs[cut_idx..]
-		}
+		compacted << msgs[cut_idx..]
 		rescue_evicted_agent_images(msgs, cut_idx, mut compacted)
 		msgs = merge_adjacent_agent_user_messages(compacted)
 		c.compactions_run++
@@ -601,8 +596,8 @@ fn (mut c AgentContextCompactor) recover_from_overflow(mut msgs []ImageAgentMess
 		c.context_window = stated_limit
 	} else {
 		shrunk := int(math.floor(f64(est) * 0.90))
-		if shrunk > 2048 && shrunk < c.context_window {
-			c.context_window = shrunk
+		if shrunk > 2048 {
+			c.context_window = int(math.min(f64(c.context_window), f64(shrunk)))
 		}
 	}
 	c.overflow_stage++
@@ -627,8 +622,8 @@ fn (mut c AgentContextCompactor) recover_from_overflow(mut msgs []ImageAgentMess
 }
 
 const image_agent_max_kept_vision_frames = 6
-const image_agent_grounding_every_edits = 3
-const image_agent_grounding_every_turns = 8
+const image_agent_grounding_every_edits = 6
+const image_agent_grounding_every_turns = 12
 
 fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
 	active_arch := lookup_image_model_arch(s.active_model)
@@ -706,7 +701,7 @@ fn agent_grounding_required(s &ImageAgentSession) bool {
 
 fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
 	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
-	msg := 'Grounding checkpoint: call inspect_result (omit layer_id or pass "base") to compare the current output against the original reference and user goal, then continue working toward the original goal (do not stop or treat this as a fatal error).'
+	msg := 'Grounding checkpoint: call inspect_result (omit layer_id to inspect the latest staged output) to compare the current output against the original reference and user goal, then continue working toward the original goal (do not stop or treat this as a fatal error).'
 	return ImageAgentToolOutcome{
 		ok:          false
 		error_code:  'grounding_required'

@@ -189,12 +189,45 @@ fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) 
 	return sw, sh
 }
 
-fn normalize_diffusion_model_key(name string) string {
-	low := name.trim_space().to_lower()
-	if low.ends_with('.safetensors') {
-		return low[..low.len - '.safetensors'.len]
+fn strip_diffusion_model_ext(low string) string {
+	for ext in ['.safetensors', '.gguf', '.ckpt', '.pt', '.bin'] {
+		if low.ends_with(ext) {
+			return low[..low.len - ext.len]
+		}
 	}
 	return low
+}
+
+fn normalize_diffusion_model_full_key(name string) string {
+	low := name.trim_space().replace('\\', '/').to_lower()
+	return strip_diffusion_model_ext(low)
+}
+
+fn normalize_diffusion_model_key(name string) string {
+	mut low := name.trim_space().replace('\\', '/').to_lower()
+	if idx := low.last_index('/') {
+		low = low[idx + 1..]
+	}
+	return strip_diffusion_model_ext(low)
+}
+
+fn match_agent_diffusion_model(query string, models []diffusion.ModelInfo, avail map[string]string, full_norm map[string]int, base_norm map[string]int) ?(string, string) {
+	if arch := avail[query] {
+		return query, arch
+	}
+	fk := normalize_diffusion_model_full_key(query)
+	if fk.len > 0 {
+		if idx := full_norm[fk] {
+			return models[idx].name, models[idx].arch
+		}
+	}
+	bk := normalize_diffusion_model_key(query)
+	if bk.len > 0 {
+		if idx := base_norm[bk] {
+			return models[idx].name, models[idx].arch
+		}
+	}
+	return none
 }
 
 fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
@@ -204,32 +237,53 @@ fn resolve_agent_diffusion_model(requested string, session_active string, eng &d
 	loaded_m := hs.active_model.trim_space()
 	models := eng.list_models()
 	mut avail := map[string]string{}
-	mut norm_avail := map[string]int{}
+	mut full_norm := map[string]int{}
+	mut base_norm := map[string]int{}
+	mut installed_names := []string{cap: models.len}
 	for i, m in models {
 		avail[m.name] = m.arch
-		norm_k := normalize_diffusion_model_key(m.name)
-		if norm_k.len > 0 && norm_k !in norm_avail {
-			norm_avail[norm_k] = i
+		if installed_names.len < 12 {
+			installed_names << m.name
+		}
+		fk := normalize_diffusion_model_full_key(m.name)
+		if fk.len > 0 && fk !in full_norm {
+			full_norm[fk] = i
+		}
+		bk := normalize_diffusion_model_key(m.name)
+		if bk.len > 0 && bk !in base_norm {
+			base_norm[bk] = i
+		}
+		if m.path.trim_space().len > 0 {
+			pk := normalize_diffusion_model_key(m.path)
+			if pk.len > 0 && pk !in base_norm {
+				base_norm[pk] = i
+			}
 		}
 	}
 	if req_m.len > 0 {
-		if arch := avail[req_m] {
-			return req_m, arch
-		}
-		if idx := norm_avail[normalize_diffusion_model_key(req_m)] {
-			return models[idx].name, models[idx].arch
+		if matched_name, matched_arch := match_agent_diffusion_model(req_m, models, avail,
+			full_norm, base_norm)
+		{
+			return matched_name, matched_arch
 		}
 		if loaded_m.len > 0 {
-			return error('requested model "${req_m}" is not loaded/available; currently loaded model is "${loaded_m}". Retry with model="${loaded_m}" or ask the user to switch models.')
+			avail_hint := if installed_names.len > 0 {
+				' Installed models: [${installed_names.join(', ')}].'
+			} else {
+				''
+			}
+			return error('requested model "${req_m}" is not in installed catalog; currently loaded model is "${loaded_m}".${avail_hint}')
+		}
+		if installed_names.len > 0 {
+			return error('requested model "${req_m}" is not in installed catalog. Installed models: [${installed_names.join(', ')}].')
 		}
 		return error('requested model "${req_m}" is not loaded/available and no diffusion model is currently loaded.')
 	}
 	if sess_m.len > 0 {
-		if arch := avail[sess_m] {
-			return sess_m, arch
-		}
-		if idx := norm_avail[normalize_diffusion_model_key(sess_m)] {
-			return models[idx].name, models[idx].arch
+		if matched_name, matched_arch := match_agent_diffusion_model(sess_m, models, avail,
+			full_norm, base_norm)
+		{
+			return matched_name, matched_arch
 		}
 	}
 	if loaded_m.len > 0 {
@@ -324,9 +378,98 @@ struct AgentDiffusionExtraOpts {
 	inpaint_fill     diffusion.InpaintFillMode = .original
 	mask_feather     int                       = 4
 	invert_mask      bool
-	controlnets      []diffusion.ControlNetUnit
-	has_controlnets  bool
 	params_clamped   bool
+}
+
+fn parse_and_resolve_agent_controlnets_json(raw json2.Any, src_img_b64 string, orig_img_b64 string) ![]diffusion.ControlNetUnit {
+	if raw !is []json2.Any {
+		return error('controlnets must be a JSON array')
+	}
+	mut out := []diffusion.ControlNetUnit{}
+	for item in raw.as_array() {
+		if item !is map[string]json2.Any {
+			return error('each controlnet entry must be an object')
+		}
+		m := item.as_map()
+		enabled := parse_opt_bool(m, 'enabled', true)!
+		if !enabled {
+			continue
+		}
+		model_str := if v := m['model'] {
+			if v is json2.Null { '' } else { v.str().trim_space() }
+		} else {
+			''
+		}
+		if model_str.len == 0 {
+			continue
+		}
+		parsed := parse_json_controlnet_units(json2.Any([item]))!
+		if parsed.len == 0 {
+			continue
+		}
+		unit := parsed[0]
+		if !unit.enabled || unit.model.trim_space().len == 0 || unit.weight <= 0.0 {
+			continue
+		}
+		if unit.image_b64.trim_space().len > 0 {
+			out << unit
+			continue
+		}
+		src_mode := json_opt_str(m, 'source', '').trim_space().to_lower()
+		default_img := if src_mode == 'original' && orig_img_b64.trim_space().len > 0 {
+			orig_img_b64
+		} else if src_img_b64.trim_space().len > 0 {
+			src_img_b64
+		} else {
+			orig_img_b64
+		}
+		out << diffusion.ControlNetUnit{
+			...unit
+			image_b64: default_img
+		}
+	}
+	return out
+}
+
+fn normalize_agent_controlnet_units(units []diffusion.ControlNetUnit, src_img_b64 string, orig_img_b64 string) []diffusion.ControlNetUnit {
+	mut out := []diffusion.ControlNetUnit{cap: units.len}
+	default_img := if src_img_b64.trim_space().len > 0 { src_img_b64 } else { orig_img_b64 }
+	for unit in units {
+		if !unit.enabled || unit.model.trim_space().len == 0 || unit.weight <= 0.0 {
+			continue
+		}
+		if unit.image_b64.trim_space().len > 0 {
+			out << unit
+		} else {
+			out << diffusion.ControlNetUnit{
+				...unit
+				image_b64: default_img
+			}
+		}
+	}
+	return out
+}
+
+fn resolve_agent_diffusion_controlnets(args_map map[string]json2.Any, studio_ov AgentStudioSessionOverrides, client_controlnets_json string, src_img_b64 string, orig_img_b64 string) ![]diffusion.ControlNetUnit {
+	if cv := args_map['controlnets'] {
+		if cv !is json2.Null {
+			return parse_and_resolve_agent_controlnets_json(cv, src_img_b64, orig_img_b64)!
+		}
+	}
+	if studio_ov.has_controlnets {
+		return normalize_agent_controlnet_units(studio_ov.controlnets, src_img_b64, orig_img_b64)
+	}
+	trimmed_client := client_controlnets_json.trim_space()
+	if trimmed_client.len > 0 {
+		if decoded := json2.decode[json2.Any](trimmed_client) {
+			if decoded is []json2.Any {
+				return parse_and_resolve_agent_controlnets_json(decoded, src_img_b64, orig_img_b64) or {
+					[]diffusion.ControlNetUnit{}
+				}
+			}
+		}
+	}
+	return []diffusion.ControlNetUnit{}
 }
 
 fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs ImagePresetDefaults) !AgentDiffusionExtraOpts {
@@ -393,14 +536,6 @@ fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs ImagePre
 	} else {
 		false
 	}
-	mut cns := []diffusion.ControlNetUnit{}
-	mut has_cns := false
-	if cv := args_map['controlnets'] {
-		if cv !is json2.Null {
-			has_cns = true
-			cns = parse_json_controlnet_units(cv)!
-		}
-	}
 	return AgentDiffusionExtraOpts{
 		sampler:          sampler
 		scheduler:        scheduler
@@ -410,8 +545,6 @@ fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs ImagePre
 		inpaint_fill:     inpaint_fill
 		mask_feather:     mask_feather
 		invert_mask:      invert_mask
-		controlnets:      cns
-		has_controlnets:  has_cns
 		params_clamped:   clamped
 	}
 }

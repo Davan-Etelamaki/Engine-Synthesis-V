@@ -163,11 +163,12 @@ fn dst_assert_invariants(seed u64, step int, op string, mut s ImageAgentSession,
 		}
 	}
 
+	mask_hash := agent_active_mask_hash_locked(&s)
 	for _, raw in failed_calls {
 		sep := raw.index('|') or { continue }
 		tname := raw[..sep]
 		targs := raw[sep + 1..]
-		fp := agent_tool_call_fingerprint(tname, targs)
+		fp := agent_tool_call_fingerprint_with_state(tname, targs, s.canvas_epoch, mask_hash)
 		assert !s.seen_mutating_calls[fp], '${ctx} failed ${tname} poisoned seen_mutating_calls'
 		if blocked := check_agent_tool_guards(mut s, tname, targs, 0) {
 			assert blocked.error_code != 'duplicate_tool_call', '${ctx} failed ${tname} blocked retry as duplicate_tool_call'
@@ -177,7 +178,7 @@ fn dst_assert_invariants(seed u64, step int, op string, mut s ImageAgentSession,
 		sep := raw.index('|') or { continue }
 		tname := raw[..sep]
 		targs := raw[sep + 1..]
-		fp := agent_tool_call_fingerprint(tname, targs)
+		fp := agent_tool_call_fingerprint_with_state(tname, targs, s.canvas_epoch, mask_hash)
 		assert s.seen_mutating_calls[fp], '${ctx} succeeded ${tname} missing from seen_mutating_calls'
 		blocked := check_agent_tool_guards(mut s, tname, targs, 0) or {
 			assert false, '${ctx} duplicate succeeded ${tname} was not blocked'

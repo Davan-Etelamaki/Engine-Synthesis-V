@@ -157,3 +157,142 @@ fn test_agent_tools_run_layer_ops_and_control_studio() {
 	sp := execute_agent_tool_call_with_ctx(mut s, 'control_studio', '{"action":"set_prompt","params":{"prompt":"sunset"}}', 0, 'r10', mut ctx)
 	assert sp.ok && sp.result_json.contains('"next_step"') && sp.ui_action_json.contains('"action":"set_prompt"')
 }
+
+fn test_agent_diffusion_edit_controlnets_default_image_and_filtering() {
+	mut s := make_tools_test_session(64, 64)
+	// Create a distinct original image vs staged working image.
+	mut orig_rgba := []u8{len: 64 * 64 * 4, init: 32}
+	for i := 0; i < 64 * 64; i++ {
+		orig_rgba[i * 4 + 3] = 255
+	}
+	orig_png := diffusion.encode_png(orig_rgba, 64, 64, 4) or { panic(err) }
+	orig_b64 := base64.encode(orig_png)
+	s.original_image_b64 = orig_b64
+
+	mut staged_rgba := []u8{len: 64 * 64 * 4, init: 200}
+	for i := 0; i < 64 * 64; i++ {
+		staged_rgba[i * 4 + 3] = 255
+	}
+	staged := s.stage_layer('WorkingEdit', 'image', staged_rgba, 64, 64, 'base') or { panic(err) }
+	assert staged.png_b64.len > 0 && staged.png_b64 != orig_b64
+
+	// 1. Explicit controlnets: skips disabled, empty-model, and zero-weight; defaults empty image_b64
+	//    to working image (or original image when source == 'original'); preserves custom image_b64.
+	explicit_raw := '{"controlnets":[' +
+		'{"enabled":false,"model":"disabled_cn","weight":0.8},' +
+		'{"enabled":true,"model":"   ","weight":0.8},' +
+		'{"enabled":true,"model":"zero_w_cn","weight":0.0},' +
+		'{"enabled":true,"model":"canny_latest","preprocessor":"canny","weight":0.7,"source":"latest"},' +
+		'{"enabled":true,"model":"depth_orig","preprocessor":"depth","weight":0.6,"source":"original"},' +
+		'{"enabled":true,"model":"custom_cn","preprocessor":"none","weight":0.9,"image_b64":"${orig_b64}"}' +
+		']}'
+	explicit_map := decode_json_object(explicit_raw) or { panic(err) }
+	resolved_exp := resolve_agent_diffusion_controlnets(explicit_map, AgentStudioSessionOverrides{},
+		'', staged.png_b64, orig_b64) or { panic(err) }
+	assert resolved_exp.len == 3
+	assert resolved_exp[0].model == 'canny_latest' && resolved_exp[0].image_b64 == staged.png_b64
+	assert resolved_exp[1].model == 'depth_orig' && resolved_exp[1].image_b64 == orig_b64
+	assert resolved_exp[2].model == 'custom_cn' && resolved_exp[2].image_b64 == orig_b64
+	for u in resolved_exp {
+		diffusion.validate_controlnet_unit(u, .sdxl) or { panic(err) }
+	}
+
+	// 2. Inherited from s.client_controlnets_json: skips disabled/empty-model/zero-weight and defaults empty image_b64.
+	s.client_controlnets_json = '[{"enabled":false,"model":"off_cn","weight":1.0},{"enabled":true,"model":"","weight":1.0},{"enabled":true,"model":"client_canny","preprocessor":"canny","weight":0.65,"source":"auto"},{"enabled":true,"model":"client_orig","preprocessor":"canny","weight":0.5,"source":"original"}]'
+	resolved_cli := resolve_agent_diffusion_controlnets(map[string]json2.Any{}, AgentStudioSessionOverrides{},
+		s.client_controlnets_json, staged.png_b64, orig_b64) or { panic(err) }
+	assert resolved_cli.len == 2
+	assert resolved_cli[0].model == 'client_canny' && resolved_cli[0].image_b64 == staged.png_b64
+	assert resolved_cli[1].model == 'client_orig' && resolved_cli[1].image_b64 == orig_b64
+
+	// 3. End-to-end through exec_agent_diffusion_edit with inherited client_controlnets_json and explicit controlnets:
+	//    must NOT fail with "controlnet image_b64 must not be empty".
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	model_a := 'RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors'
+	dummy_gen := fn (plan diffusion.WorkflowPlan, seed i64, init_img ?diffusion.DecodedPixels, mask_img ?diffusion.DecodedPixels, refs []diffusion.EncodedImage, strength f32, idx int) !diffusion.EncodedImage {
+		mut out_rgba := []u8{len: 64 * 64 * 4, init: 150}
+		for i := 0; i < 64 * 64; i++ {
+			out_rgba[i * 4 + 3] = 255
+		}
+		return diffusion.encode_image(out_rgba, 64, 64, 4, .png, 90, 0)
+	}
+	eng.register_backend(model_a, diffusion.RegisteredBackend{
+		arch:        .sdxl
+		name:        model_a
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	_ = eng.load_model(model_a) or { panic(err) }
+	configure_image_engine(mut eng)
+	s.active_model = model_a
+	mut ctx := &ServerToolContext(unsafe { nil })
+	// Inherited client_controlnets_json (no image_b64 on client units).
+	out_inh := execute_agent_tool_call_with_ctx(mut s, 'run_diffusion_edit', '{"prompt":"enhance lighting"}',
+		get_image_interrupt_epoch(), 'req-cn-inh', mut ctx)
+	assert out_inh.ok, 'inherited controlnets should default image_b64 cleanly, got: ${out_inh.summary}'
+	// Explicit controlnets (no image_b64 + disabled unit).
+	out_exp := execute_agent_tool_call_with_ctx(mut s, 'run_diffusion_edit',
+		'{"prompt":"enhance edges","controlnets":[{"enabled":false,"model":"skip_me"},{"enabled":true,"model":"canny_unit","preprocessor":"canny","weight":0.6}]}',
+		get_image_interrupt_epoch(), 'req-cn-exp', mut ctx)
+	assert out_exp.ok, 'explicit controlnets should default image_b64 cleanly, got: ${out_exp.summary}'
+}
+
+fn test_agent_diffusion_edit_hot_switches_installed_unloaded_model() {
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	loaded_model := 'RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors'
+	unloaded_qwen := 'Qwen-Image-Edit-2511-EXL3-5bit.safetensors'
+	unloaded_subdir := 'qwen/Qwen-Image-Edit-2511-Subdir-EXL3-5bit.safetensors'
+	dummy_gen := fn (plan diffusion.WorkflowPlan, seed i64, init_img ?diffusion.DecodedPixels, mask_img ?diffusion.DecodedPixels, refs []diffusion.EncodedImage, strength f32, idx int) !diffusion.EncodedImage {
+		mut out_rgba := []u8{len: 64 * 64 * 4, init: 120}
+		for i := 0; i < 64 * 64; i++ {
+			out_rgba[i * 4 + 3] = 255
+		}
+		return diffusion.encode_image(out_rgba, 64, 64, 4, .png, 90, 0)
+	}
+	eng.register_backend(loaded_model, diffusion.RegisteredBackend{
+		arch:        .sdxl
+		name:        loaded_model
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	eng.register_backend(unloaded_qwen, diffusion.RegisteredBackend{
+		arch:        .qwen_image_21
+		name:        unloaded_qwen
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	eng.register_backend(unloaded_subdir, diffusion.RegisteredBackend{
+		arch:        .qwen_image_21
+		name:        unloaded_subdir
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	// Only loaded_model is currently loaded; Qwen models are installed in catalog but unloaded.
+	_ = eng.load_model(loaded_model) or { panic(err) }
+	assert eng.health_summary().active_model == loaded_model
+	configure_image_engine(mut eng)
+
+	// 1. Installed-but-unloaded exact match succeeds and hot-switches active model.
+	mut s := make_tools_test_session(64, 64)
+	s.active_model = loaded_model
+	mut ctx := &ServerToolContext(unsafe { nil })
+	out_qwen := execute_agent_tool_call_with_ctx(mut s, 'run_diffusion_edit',
+		'{"prompt":"change jacket to blue","model":"${unloaded_qwen}"}', get_image_interrupt_epoch(),
+		'req-hotswitch-exact', mut ctx)
+	assert out_qwen.ok, 'installed unloaded model must hot-switch cleanly, got: ${out_qwen.summary}'
+	assert s.active_model == unloaded_qwen
+	assert eng.health_summary().active_model == unloaded_qwen
+
+	// 2. Installed-but-unloaded case-insensitive basename match resolves and hot-switches cleanly.
+	out_sub := execute_agent_tool_call_with_ctx(mut s, 'run_diffusion_edit',
+		'{"prompt":"add rim light","model":"qwen-image-edit-2511-subdir-exl3-5bit.safetensors"}',
+		get_image_interrupt_epoch(), 'req-hotswitch-base', mut ctx)
+	assert out_sub.ok, 'installed subdir model basename must hot-switch cleanly, got: ${out_sub.summary}'
+	assert s.active_model == unloaded_subdir
+	assert eng.health_summary().active_model == unloaded_subdir
+
+	// 3. Genuinely unknown model is rejected fail-closed with model_not_loaded and lists installed models.
+	out_bad := execute_agent_tool_call_with_ctx(mut s, 'run_diffusion_edit',
+		'{"prompt":"test","model":"Totally_Unknown_Model_XYZ.safetensors"}',
+		get_image_interrupt_epoch(), 'req-unknown-model', mut ctx)
+	assert !out_bad.ok && out_bad.error_code == 'model_not_loaded'
+	assert out_bad.result_json.contains('"available_models"')
+	assert out_bad.result_json.contains(unloaded_qwen)
+	assert out_bad.summary.contains(loaded_model) || out_bad.summary.contains(unloaded_qwen)
+}

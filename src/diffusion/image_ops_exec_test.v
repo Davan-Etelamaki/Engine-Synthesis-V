@@ -194,6 +194,107 @@ fn test_tone_scan_cleanup_evens_lighting_and_crushes_ink() {
 	assert res.rgba[(32 * w + 208) * 4] == 0
 }
 
+fn test_tone_scan_cleanup_luma_preserves_yellow_pink_and_cleans_paper() {
+	w := 128
+	h := 64
+	mut src := []u8{len: w * h * 4}
+	// Off-white paper background (230, 226, 220), black ink bar, bright yellow stroke, bright pink stroke.
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			mut r := u8(230)
+			mut g := u8(226)
+			mut b := u8(220)
+			if y >= 14 && y <= 18 && x >= 16 && x < 112 {
+				// Black ink stroke
+				r, g, b = 30, 30, 30
+			} else if y >= 30 && y <= 36 && x >= 16 && x < 112 {
+				// Bright yellow stroke (high luma Y ~= 0.85, high chroma)
+				r, g, b = 250, 225, 40
+			} else if y >= 46 && y <= 52 && x >= 16 && x < 112 {
+				// Bright pink stroke (moderate-high luma, high chroma)
+				r, g, b = 245, 130, 185
+			}
+			off := (y * w + x) * 4
+			src[off] = r
+			src[off + 1] = g
+			src[off + 2] = b
+			src[off + 3] = 255
+		}
+	}
+	res := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:   src
+		width:  w
+		height: h
+		ops:    [
+			ImageOpItem{
+				op:     'tone.scan_cleanup'
+				mode:   'luma'
+				params: {
+					'blur_radius': 32.0
+					'black_point': 0.45
+					'white_point': 0.85
+				}
+			},
+		]
+	})
+	assert res.ok, res.error_reason
+	// Paper background cleans to near-pure white (>= 248 on all channels).
+	paper_off := (4 * w + 64) * 4
+	assert res.rgba[paper_off] >= 248
+	assert res.rgba[paper_off + 1] >= 248
+	assert res.rgba[paper_off + 2] >= 248
+	// Black ink stays dark (<= 45 on all channels).
+	ink_off := (16 * w + 64) * 4
+	assert res.rgba[ink_off] <= 45
+	assert res.rgba[ink_off + 1] <= 45
+	assert res.rgba[ink_off + 2] <= 45
+	// Yellow stroke stays strongly yellow (not washed out to white or collapsed to gray).
+	yel_off := (33 * w + 64) * 4
+	yr := int(res.rgba[yel_off])
+	yg := int(res.rgba[yel_off + 1])
+	yb := int(res.rgba[yel_off + 2])
+	assert yr >= 220 && yg >= 190 && yb <= 90 && (yr - yb) >= 130, 'yellow washed out: (${yr},${yg},${yb})'
+	// Pink stroke stays strongly pink (not washed out to white or collapsed to gray).
+	pnk_off := (49 * w + 64) * 4
+	pr := int(res.rgba[pnk_off])
+	pg := int(res.rgba[pnk_off + 1])
+	pb := int(res.rgba[pnk_off + 2])
+	assert pr >= 210 && pg <= 165 && pb >= 150 && (pr - pg) >= 60, 'pink washed out: (${pr},${pg},${pb})'
+
+	// Explicit monochrome ink mode outputs grayscale line art.
+	res_ink := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:   src
+		width:  w
+		height: h
+		ops:    [
+			ImageOpItem{
+				op:     'tone.scan_cleanup'
+				mode:   'ink'
+				params: {
+					'blur_radius': 32.0
+					'black_point': 0.45
+					'white_point': 0.85
+				}
+			},
+		]
+	})
+	assert res_ink.ok, res_ink.error_reason
+	for i := 0; i < res_ink.rgba.len; i += 4 {
+		assert res_ink.rgba[i] == res_ink.rgba[i + 1] && res_ink.rgba[i + 1] == res_ink.rgba[i + 2]
+	}
+	assert res_ink.rgba[paper_off] >= 248
+	assert res_ink.rgba[ink_off] <= 45
+
+	// Invalid mode fails closed.
+	bad := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:   src
+		width:  w
+		height: h
+		ops:    [ImageOpItem{ op: 'tone.scan_cleanup', mode: 'bogus_mode' }]
+	})
+	assert !bad.ok
+}
+
 fn test_build_affine_inv_h_exact_flip_center() {
 	w := 10
 	h := 6

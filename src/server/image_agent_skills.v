@@ -56,7 +56,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'cleanup_and_tone_first'
 			title:   'Cleanup and Tone First'
 			summary: 'Run deterministic tone, exposure, denoise, and color corrections before invoking diffusion.'
-			body:    '1. Analyze overall and regional luma/RGB statistics with analyze_image_region.\n2. Prefer deterministic ops (tone.levels, tone.curves, tone.hsl, tone.white_balance, fx.blur(mode="surface"|"bilateral"), clean.median, clean.kuwahara, clean.morph, clean.freq_heal, tone.scan_cleanup, fx.sharpen) via run_deterministic_ops.\n3. Keep adjustments incremental and reversible across staged layers.\n4. Only escalate to run_diffusion_edit if structural content must be synthesized or removed cleanly.'
+			body:    '1. Analyze overall and regional luma/RGB statistics with analyze_image_region.\n2. Prefer deterministic ops (tone.levels, tone.curves, tone.hsl, tone.white_balance, fx.blur(mode="surface"|"bilateral"), clean.median, clean.kuwahara, clean.morph, clean.freq_heal, tone.scan_cleanup(mode="luma"|"color" for color-preserving cleanup; mode="ink"|"bw"|"grayscale" for B&W line art), fx.sharpen) via run_deterministic_ops.\n3. Keep adjustments incremental and reversible across staged layers.\n4. Only escalate to run_diffusion_edit if structural content must be synthesized or removed cleanly.'
 			tags:    ['tone', 'cleanup', 'deterministic', 'color']
 			source:  'base'
 		},

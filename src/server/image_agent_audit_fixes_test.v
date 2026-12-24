@@ -230,7 +230,7 @@ fn test_trim_agent_messages_anchors_base_and_pinned_refs() {
 	}
 	trim_agent_messages_locked(mut sess)
 	assert sess.messages.len <= image_agent_max_messages
-	assert sess.messages[0].content == 'Current edit'
+	assert sess.messages[0].content.starts_with('Current edit')
 	assert sess.messages[0].images.len == 2
 	assert sess.messages[0].images[0].b64 == 'BASE_THUMB'
 	assert sess.messages[0].images[1].b64 == 'PINNED_REF'
