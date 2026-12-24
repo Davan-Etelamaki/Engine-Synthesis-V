@@ -25,7 +25,7 @@ fn tokens_context_hash(tokens []u32) u64 {
 	return dst_fnv1a_64(bytes)
 }
 
-fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps int, start_pos int, end_pos int, take int, aligned_toks int, bucket int) StepOutput {
+fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps int, start_pos int, end_pos int, take int, aligned_toks int, bucket int) StepOutput {
 	chunk_toks := unsafe { j.tokens[start_pos..end_pos] }
 	// Greedy freeze: greedy requests (temp<=0 or top_k==1) must not mutate the
 	// shared n-gram store, so greedy text stays independent of store history.
@@ -306,4 +306,61 @@ fn (mut s Scheduler) stage_transfer_draft_tokens(job_id int, draft_tokens []u32)
 		return error('draft token transfer lifecycle invariant broken job=${job_id}')
 	}
 	return transferred_draft
+}
+
+// tag_decode_page_fences tags every speculative decode page and faults the job
+// at most once; false means the caller must skip the rest of this job iteration.
+fn (mut s Scheduler) tag_decode_page_fences(job_idx int, page_ids []int, fence_epoch u64, bucket int, mut outputs []StepOutput) bool {
+	for pid in page_ids {
+		if !s.pt.tag_page_fence_epoch(pid, fence_epoch) {
+			outputs << s.fault_job(job_idx, 'kv_fence_tag', 'failed to tag page fence epoch pid=${pid}',
+				bucket)
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut s Scheduler) finalize_step_batch_epilogue(step_t0 i64, step_now i64, decode_t0 i64, prefill_ns i64, prefill_toks_step int, decode_toks_step int, pre_count int, dec_n int, bucket int, total_proposed_step int, ps int) {
+	decode_ns := if decode_toks_step > 0 { step_now - decode_t0 } else { i64(0) }
+	if decode_toks_step > 0 {
+		s.counters.add_relaxed(counter_slot_decode_toks, u64(decode_toks_step))
+		dec_us := f64(decode_ns) / 1000.0
+		s.stage_prof.record_stage('decode_step', dec_us, decode_toks_step)
+		s.kernel_cov.record_kernel_launch('decode_verify', decode_toks_step * 16, dec_us)
+	}
+	if bucket > 0 {
+		s.kernel_cov.record_graph_hit()
+	} else if s.recovery.is_eager_fallback() {
+		s.kernel_cov.record_eager_fallback()
+	} else if prefill_toks_step > 0 || decode_toks_step > 0 {
+		s.kernel_cov.record_graph_miss()
+	}
+	s.time_share.record_step(prefill_ns, decode_ns)
+	step_ms := f32(step_now - step_t0) / f32(1e6)
+	s.last_step_ms = step_ms
+	if s.cohort_fair_enabled && (prefill_toks_step > 0 || decode_toks_step > 0) {
+		demand_rate := f64(pre_count + dec_n)
+		cap_rate := f64(if decode_toks_step + prefill_toks_step / 64 > 0 {
+			decode_toks_step + prefill_toks_step / 64
+		} else {
+			1
+		})
+		dt := if step_ms > 0.001 { f64(step_ms) * 0.001 } else { 0.01 }
+		new_price := s.service_price.observe(demand_rate, cap_rate, dt) or {
+			eprintln('[scheduler] WARN: service_price observe failed: ${err.msg()}')
+			s.service_price.price()
+		}
+		if new_price < 0.0 {
+			eprintln('[scheduler] WARN: negative service_price=${new_price}')
+		}
+	}
+	if total_proposed_step < 0 {
+		eprintln('[scheduler] WARN: negative total_proposed_step=${total_proposed_step}')
+	}
+	// Retire page/node fence epochs for the completed step and drain post-decode
+	// host snapshots into the live HostChatsPool + RadixTree.
+	s.pt.advance_page_fence_epoch(s.step_counter)
+	s.radix_tree.advance_fence_epoch(s.step_counter)
+	_ = s.deferred_copies.drain_post_done_copies(mut s.host_chats, mut s.radix_tree, ps)
 }

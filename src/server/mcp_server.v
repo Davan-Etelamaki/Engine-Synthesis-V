@@ -2,6 +2,7 @@ module server
 
 import cognition
 import json2
+import model
 import net.http
 import os
 import storage
@@ -73,7 +74,7 @@ fn mcp_tools_list_json() string {
 		'{"name":"esv_knobs_set","description":"Hot-update one or more runtime knobs without restarting the engine.","inputSchema":{"type":"object","properties":{"knobs":{"type":"object","description":"Map of knob name to new value"}}}},' +
 		'{"name":"esv_benchmark","description":"Read live benchmark counters and 10-stage GPU profiler breakdown.","inputSchema":{"type":"object","properties":{}}},' +
 		'{"name":"esv_prewarm","description":"Tokenize and prewarm a prompt prefix to prime tokenizer and prefix caches.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt text to prewarm"}},"required":["prompt"]}},' +
-		'{"name":"esv_csr_search","description":"Run embedding-pruned CSR proximity graph beam search over passages with on-demand embedding recomputation.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Query text"},"passages":{"type":"array","items":{"type":"string"},"description":"Passage strings to index and search"},"top_k":{"type":"integer","description":"Maximum number of nearest passages to return"}},"required":["query","passages"]}}' +
+		'{"name":"esv_csr_search","description":"Run embedding-pruned CSR proximity graph beam search over passages using the live embedding model (fails closed if no embedding model is loaded).","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Query text"},"passages":{"type":"array","items":{"type":"string"},"description":"Passage strings to index and search"},"top_k":{"type":"integer","description":"Maximum number of nearest passages to return"},"dimensions":{"type":"integer","description":"Embedding dimension (128, 256, 512, or 768; default 768)"}},"required":["query","passages"]}}' +
 		']}'
 }
 
@@ -277,8 +278,8 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 					enable_thinking: false
 					passes:          1
 				}
-				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, params, loop_dec, false,
-					'', '', RequestForwardExtras{
+				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, &params, loop_dec, false,
+					'', '', &RequestForwardExtras{
 						request_id: h.next_req_id('mcp')
 					})
 				if fin == 'overloaded' {
@@ -325,16 +326,25 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 			} else {
 				5
 			}
-			dim := 16
-			embed_bytes := fn (data []u8, d int) []f32 {
-				mut vec := []f32{len: d, init: f32(0.0)}
-				for i, b in data {
-					slot := (int(b) + i * 31) % d
-					vec[slot] += f32(1.0)
-				}
-				vec[0] += f32(1e-3)
-				return vec
+			dim := if d := args['dimensions'] { d.int() } else { 768 }
+			if dim <= 0 || dim !in model.eg2_mrl_dims {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"invalid_dimension","detail":"supported dimensions are 128, 256, 512, 768"}',
+					true, scrubber)
 			}
+			cfg := h.cfg_store.snapshot()
+			eg2 := h.get_eg2_engine(cfg.model_dir) or {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"embedding_model_unavailable","detail":${jstr(err.msg())}}',
+					true, scrubber)
+			}
+			q_vecs := eg2.encode_embeddings_task([query], dim, .query) or {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"embedding_failed","detail":${jstr(err.msg())}}',
+					true, scrubber)
+			}
+			if q_vecs.len != 1 || q_vecs[0].len != dim {
+				return mcp_tool_result_scrubbed(id_json, '{"ok":false,"error":"embedding_failed","detail":"unexpected query embedding shape"}',
+					true, scrubber)
+			}
+			q_vec := q_vecs[0]
 			mut nodes := []storage.CsrGraphNodeSpec{cap: raw_passages.len}
 			for i := 0; i < raw_passages.len; i++ {
 				mut nbs := []int{}
@@ -371,13 +381,12 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 				relayout_passages << raw_passages[orig_id]
 			}
 			pmap := storage.build_passage_offset_map(relayout_passages)
-			q_vec := embed_bytes(query.bytes(), dim)
-			embed_fn := fn [dim, embed_bytes] (_ []int, batch_passages [][]u8) ![][]f32 {
-				mut out := [][]f32{cap: batch_passages.len}
+			embed_fn := fn [eg2, dim] (_ []int, batch_passages [][]u8) ![][]f32 {
+				mut texts := []string{cap: batch_passages.len}
 				for bp in batch_passages {
-					out << embed_bytes(bp, dim)
+					texts << bp.bytestr()
 				}
-				return out
+				return eg2.encode_embeddings_task(texts, dim, .document)!
 			}
 			hits, stats := storage.beam_search_on_demand(&graph, &pmap, q_vec, storage.BeamSearchConfig{
 				top_k:     top_k

@@ -93,7 +93,7 @@ fn test_handle_compact_continuation_tool_ctx_mu_concurrent_safety() {
 		defer {
 			wg.done()
 		}
-		mut ctx := new_server_tool_context(config.RuntimeConfig{})
+		mut ctx := new_server_tool_context(&config.RuntimeConfig{})
 		for i in 0 .. 25 {
 			h_ptr.tool_ctx_mu.@lock()
 			if i % 2 == 0 {

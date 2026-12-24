@@ -5,7 +5,7 @@ import cuda
 import loader
 import math
 
-fn (m &Qwen4ExpModel) nc_spec_read_params(spec loader.LayerSpec) (&f32, voidptr) {
+fn (m &Qwen4ExpModel) nc_spec_read_params(spec &loader.LayerSpec) (&f32, voidptr) {
 	lw := m.nc.layers[spec.weight_layer_idx]
 	if spec.has_gdp || spec.has_dsa {
 		return lw.attn_conn.read_logit, lw.attention_norm
@@ -16,7 +16,7 @@ fn (m &Qwen4ExpModel) nc_spec_read_params(spec loader.LayerSpec) (&f32, voidptr)
 	return unsafe { nil }, unsafe { nil }
 }
 
-fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, slot_ids []int, stride i32, use_dpos bool, record_verify bool, record_proj_keep bool, skip_read bool, next_read_logit &f32, next_norm_w voidptr, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec &loader.LayerSpec, rows i32, slot_ids []int, stride i32, use_dpos bool, record_verify bool, record_proj_keep bool, skip_read bool, next_read_logit &f32, next_norm_w voidptr, stream cuda.Stream) ! {
 	cfg := m.manifest.cfg
 	h := i32(cfg.hidden_size)
 	num_res := i32(if cfg.wide_residual_num_residuals > 0 {
@@ -55,9 +55,9 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 		gdp_k_dim := gdp_hv * n_hh * gdp_dk
 		gdp_v_dim := gdp_hv * n_hh * gdp_dv
 		gdp_g_dim := gdp_hv * gdp_dv
-		if rows >= 1 && rows <= 8 && (h & 127) == 0 && nc_is_gemv_4b6b(lw.gdp_wq, h, gdp_q_dim)
-			&& nc_is_gemv_4b6b(lw.gdp_wk, h, gdp_k_dim) && nc_is_gemv_4b6b(lw.gdp_wv, h, gdp_v_dim)
-			&& nc_is_gemv_4b6b(lw.gdp_wo_gate, h, gdp_g_dim) {
+		if rows >= 1 && rows <= 8 && (h & 127) == 0 && nc_is_gemv_4b6b(&lw.gdp_wq, h, gdp_q_dim)
+			&& nc_is_gemv_4b6b(&lw.gdp_wk, h, gdp_k_dim) && nc_is_gemv_4b6b(&lw.gdp_wv, h, gdp_v_dim)
+			&& nc_is_gemv_4b6b(&lw.gdp_wo_gate, h, gdp_g_dim) {
 			if lw.gdp_wq.suh == lw.gdp_wk.suh && lw.gdp_wq.suh == lw.gdp_wv.suh
 				&& lw.gdp_wq.suh == lw.gdp_wo_gate.suh {
 				nc_check(cuda.nc_gemv_4b6b_qkvgate_f16(m.nc.norm_buf, lw.gdp_wq.suh,
@@ -68,21 +68,21 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 					i32(lw.gdp_wo_gate.bpw), unsafe { nil }, rows, h, stream),
 					'nc_gemv_4b6b_qkvgate_f16(gdp_qkvo)')!
 			} else {
-				projs := [nc_make_gemv_proj(lw.gdp_wq, m.nc.q_buf, gdp_q_dim),
-					nc_make_gemv_proj(lw.gdp_wk, m.nc.k_buf, gdp_k_dim),
-					nc_make_gemv_proj(lw.gdp_wv, m.nc.v_buf, gdp_v_dim),
-					nc_make_gemv_proj(lw.gdp_wo_gate, m.nc.gdp_gate_buf, gdp_g_dim)]
+				projs := [nc_make_gemv_proj(&lw.gdp_wq, m.nc.q_buf, gdp_q_dim),
+					nc_make_gemv_proj(&lw.gdp_wk, m.nc.k_buf, gdp_k_dim),
+					nc_make_gemv_proj(&lw.gdp_wv, m.nc.v_buf, gdp_v_dim),
+					nc_make_gemv_proj(&lw.gdp_wo_gate, m.nc.gdp_gate_buf, gdp_g_dim)]
 				nc_check(cuda.nc_gemv_4b6b_fused_f16(m.nc.norm_buf, &projs[0], 4, rows, h, 0, stream),
 					'nc_gemv_4b6b_fused_f16(gdp_qkvo)')!
 			}
 		} else {
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_wq, m.nc.q_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_wq, m.nc.q_buf, m.nc.exl3_work_x, rows, h,
 				gdp_q_dim, stream), 'nc_linear_proj(gdp_wq)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_wk, m.nc.k_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_wk, m.nc.k_buf, m.nc.exl3_work_x, rows, h,
 				gdp_k_dim, stream), 'nc_linear_proj(gdp_wk)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_wv, m.nc.v_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_wv, m.nc.v_buf, m.nc.exl3_work_x, rows, h,
 				gdp_v_dim, stream), 'nc_linear_proj(gdp_wv)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_wo_gate, m.nc.gdp_gate_buf,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_wo_gate, m.nc.gdp_gate_buf,
 				m.nc.exl3_work_x, rows, h, gdp_g_dim, stream), 'nc_linear_proj(gdp_wo_gate)')!
 		}
 		if rows >= 1 && rows <= 8 && !lw.gdp_w_decay.is_exl3 && lw.gdp_w_decay.sc == unsafe { nil }
@@ -91,9 +91,9 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				gdp_hv, lw.gdp_w_beta.w, m.nc.gdp_beta_buf, gdp_hv * n_hh, rows, h, stream),
 				'nc_gemv_dense_pair_f16(gdp_decay_beta)')!
 		} else {
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_w_decay, m.nc.gdp_decay_buf, m.nc.exl3_work_x,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_w_decay, m.nc.gdp_decay_buf, m.nc.exl3_work_x,
 				rows, h, gdp_hv, stream), 'nc_linear_proj(gdp_w_decay)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.gdp_w_beta, m.nc.gdp_beta_buf, m.nc.exl3_work_x,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.gdp_w_beta, m.nc.gdp_beta_buf, m.nc.exl3_work_x,
 				rows, h, gdp_hv * n_hh, stream), 'nc_linear_proj(gdp_w_beta)')!
 		}
 		if m.nc.prof.active {
@@ -202,7 +202,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 		if m.nc.prof.active {
 			m.nc.prof.gdp_step_ms += m.nc.prof.tick(stream)!
 		}
-		nc_check(nc_linear_proj(m.nc.attn_out_buf, lw.gdp_wo, m.nc.sub_out_buf, m.nc.exl3_work_x,
+		nc_check(nc_linear_proj(m.nc.attn_out_buf, &lw.gdp_wo, m.nc.sub_out_buf, m.nc.exl3_work_x,
 			rows, gdp_hv * gdp_dv, h, stream), 'nc_linear_proj(gdp_wo)')!
 		if m.nc.prof.active {
 			m.nc.prof.gdp_proj_ms += m.nc.prof.tick(stream)!
@@ -256,29 +256,29 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 		dsa_q_dim := q_heads * hd
 		dsa_kv_dim := kv_heads * hd
 		mut idx_wk_fused := false
-		if rows >= 1 && rows <= 8 && (h & 127) == 0 && nc_is_gemv_4b6b(lw.dsa_wq, h, dsa_q_dim)
-			&& nc_is_gemv_4b6b(lw.dsa_wk, h, dsa_kv_dim) && nc_is_gemv_4b6b(lw.dsa_wv, h, dsa_kv_dim) {
-			if lw.dsa_idx_wk.w != unsafe { nil } && nc_is_gemv_4b6b(lw.dsa_idx_wk, h, dsa_hd) {
-				projs := [nc_make_gemv_proj(lw.dsa_wq, m.nc.q_buf, dsa_q_dim),
-					nc_make_gemv_proj(lw.dsa_wk, m.nc.k_buf, dsa_kv_dim),
-					nc_make_gemv_proj(lw.dsa_wv, m.nc.v_buf, dsa_kv_dim),
-					nc_make_gemv_proj(lw.dsa_idx_wk, m.nc.idx_k_buf, dsa_hd)]
+		if rows >= 1 && rows <= 8 && (h & 127) == 0 && nc_is_gemv_4b6b(&lw.dsa_wq, h, dsa_q_dim)
+			&& nc_is_gemv_4b6b(&lw.dsa_wk, h, dsa_kv_dim) && nc_is_gemv_4b6b(&lw.dsa_wv, h, dsa_kv_dim) {
+			if lw.dsa_idx_wk.w != unsafe { nil } && nc_is_gemv_4b6b(&lw.dsa_idx_wk, h, dsa_hd) {
+				projs := [nc_make_gemv_proj(&lw.dsa_wq, m.nc.q_buf, dsa_q_dim),
+					nc_make_gemv_proj(&lw.dsa_wk, m.nc.k_buf, dsa_kv_dim),
+					nc_make_gemv_proj(&lw.dsa_wv, m.nc.v_buf, dsa_kv_dim),
+					nc_make_gemv_proj(&lw.dsa_idx_wk, m.nc.idx_k_buf, dsa_hd)]
 				nc_check(cuda.nc_gemv_4b6b_fused_f16(m.nc.norm_buf, &projs[0], 4, rows, h, 0, stream),
 					'nc_gemv_4b6b_fused_f16(dsa_qkv_idxk)')!
 				idx_wk_fused = true
 			} else {
-				projs := [nc_make_gemv_proj(lw.dsa_wq, m.nc.q_buf, dsa_q_dim),
-					nc_make_gemv_proj(lw.dsa_wk, m.nc.k_buf, dsa_kv_dim),
-					nc_make_gemv_proj(lw.dsa_wv, m.nc.v_buf, dsa_kv_dim)]
+				projs := [nc_make_gemv_proj(&lw.dsa_wq, m.nc.q_buf, dsa_q_dim),
+					nc_make_gemv_proj(&lw.dsa_wk, m.nc.k_buf, dsa_kv_dim),
+					nc_make_gemv_proj(&lw.dsa_wv, m.nc.v_buf, dsa_kv_dim)]
 				nc_check(cuda.nc_gemv_4b6b_fused_f16(m.nc.norm_buf, &projs[0], 3, rows, h, 0, stream),
 					'nc_gemv_4b6b_fused_f16(dsa_qkv)')!
 			}
 		} else {
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.dsa_wq, m.nc.q_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dsa_wq, m.nc.q_buf, m.nc.exl3_work_x, rows, h,
 				dsa_q_dim, stream), 'nc_linear_proj(dsa_wq)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, rows, h,
 				dsa_kv_dim, stream), 'nc_linear_proj(dsa_wk)')!
-			nc_check(nc_linear_proj(m.nc.norm_buf, lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, rows, h,
+			nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, rows, h,
 				dsa_kv_dim, stream), 'nc_linear_proj(dsa_wv)')!
 		}
 
@@ -317,7 +317,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				}
 				q_in_ptr = m.nc.ffn_h_buf
 			}
-			nc_check(nc_linear_proj(q_in_ptr, lw.dsa_idx_wq_b, m.nc.idx_q_buf, m.nc.exl3_work_x,
+			nc_check(nc_linear_proj(q_in_ptr, &lw.dsa_idx_wq_b, m.nc.idx_q_buf, m.nc.exl3_work_x,
 				rows, h, dsa_nh * dsa_hd, stream), 'nc_linear_proj(dsa_idx_wq_b)')!
 			if !idx_wk_fused && rows >= 1 && rows <= 8
 				&& !lw.dsa_idx_wk.is_exl3 && lw.dsa_idx_wk.sc == unsafe { nil }
@@ -333,7 +333,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				}
 			} else {
 				if !idx_wk_fused {
-					nc_check(nc_linear_proj(m.nc.norm_buf, lw.dsa_idx_wk, m.nc.idx_k_buf,
+					nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dsa_idx_wk, m.nc.idx_k_buf,
 						m.nc.exl3_work_x, rows, h, dsa_hd, stream), 'nc_linear_proj(dsa_idx_wk)')!
 				}
 				if lw.dsa_idx_k_norm_w != unsafe { nil } {
@@ -344,7 +344,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				if lw.dsa_idx_weights_proj.w == unsafe { nil } {
 					return error('nemochonk DSA indexer missing dsa_idx_weights_proj.w')
 				}
-				nc_check(nc_linear_proj(m.nc.norm_buf, lw.dsa_idx_weights_proj, m.nc.idx_w_buf,
+				nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dsa_idx_weights_proj, m.nc.idx_w_buf,
 					m.nc.exl3_work_x, rows, h, dsa_nh, stream),
 					'nc_linear_proj(dsa_idx_weights_proj)')!
 			}
@@ -485,7 +485,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 		if m.nc.prof.active {
 			m.nc.prof.dsa_attn_ms += m.nc.prof.tick(stream)!
 		}
-		nc_check(nc_linear_proj(m.nc.attn_out_buf, lw.dsa_wo, m.nc.sub_out_buf, m.nc.exl3_work_x,
+		nc_check(nc_linear_proj(m.nc.attn_out_buf, &lw.dsa_wo, m.nc.sub_out_buf, m.nc.exl3_work_x,
 			rows, q_heads * hd, h, stream), 'nc_linear_proj(dsa_wo)')!
 		if m.nc.prof.active {
 			m.nc.prof.dsa_proj_ms += m.nc.prof.tick(stream)!
@@ -527,11 +527,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				m.nc.prof.wide_res_ms += m.nc.prof.tick(stream)!
 			}
 		}
-		nc_check(nc_linear_proj(m.nc.norm_buf, lw.dense_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, rows,
+		nc_check(nc_linear_proj(m.nc.norm_buf, &lw.dense_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, rows,
 			h, inter, stream), 'nc_linear_proj(dense_w1)')!
 		nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.ffn_h_buf, m.nc.ffn_act_buf, i64(rows) * i64(inter),
 			clamp_scale, stream), 'nc_clamped_squared_relu_f16(dense_ffn)')!
-		nc_check(nc_linear_proj(m.nc.ffn_act_buf, lw.dense_w2, m.nc.sub_out_buf, m.nc.exl3_work_x,
+		nc_check(nc_linear_proj(m.nc.ffn_act_buf, &lw.dense_w2, m.nc.sub_out_buf, m.nc.exl3_work_x,
 			rows, inter, h, stream), 'nc_linear_proj(dense_w2)')!
 		if m.nc.prof.active {
 			m.nc.prof.dense_ffn_ms += m.nc.prof.tick(stream)!
@@ -590,10 +590,10 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 			&& lw.moe_use_gpu_mxfp4 && !m.nc.prof.active && stream == m.streams.compute
 			&& m.streams.aux != unsafe { nil } && m.streams.aux_fork_ev != unsafe { nil }
 			&& m.streams.aux_join_ev != unsafe { nil }
-			&& nc_is_gemv_4b6b(lw.routed_expert_down_proj, h, latent_dim)
-			&& nc_is_gemv_4b6b(lw.shared_w1, h, shared_inter)
-			&& nc_is_gemv_4b6b(lw.shared_w2, shared_inter, h)
-			&& nc_is_gemv_4b6b(lw.routed_expert_up_proj, latent_dim, h)
+			&& nc_is_gemv_4b6b(&lw.routed_expert_down_proj, h, latent_dim)
+			&& nc_is_gemv_4b6b(&lw.shared_w1, h, shared_inter)
+			&& nc_is_gemv_4b6b(&lw.shared_w2, shared_inter, h)
+			&& nc_is_gemv_4b6b(&lw.routed_expert_up_proj, latent_dim, h)
 		can_overlap_prefill_moe := rows > 8
 			&& (lw.moe_use_gpu_mxfp4
 				|| (lw.moe_use_gpu_batched && (latent_dim & 127) == 0 && (moe_inter & 127) == 0))
@@ -608,13 +608,13 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 			mut main_err := ''
 			if routed_in == m.nc.norm_buf {
 				projs := [
-					nc_make_gemv_proj(lw.routed_expert_down_proj, m.nc.moe_latent_buf, latent_dim),
-					nc_make_gemv_proj(lw.shared_w1, m.nc.ffn_h_buf, shared_inter),
+					nc_make_gemv_proj(&lw.routed_expert_down_proj, m.nc.moe_latent_buf, latent_dim),
+					nc_make_gemv_proj(&lw.shared_w1, m.nc.ffn_h_buf, shared_inter),
 				]
 				nc_check(cuda.nc_gemv_4b6b_fused_f16(m.nc.norm_buf, &projs[0], 2, rows, h, 0, stream),
 					'nc_gemv_4b6b_fused_f16(moe_down_shared_w1)')!
 				m.streams.fork_aux()
-				m.run_nc_moe_aux_branch(lw, rows, top_k, n_exp, latent_dim, moe_inter, h, clamp_scale,
+				m.run_nc_moe_aux_branch(&lw, rows, top_k, n_exp, latent_dim, moe_inter, h, clamp_scale,
 					rms_eps, m.streams.aux) or { aux_err = err.msg() }
 			} else {
 				// shortcut_moe uses distinct routed/shared inputs: fork/join via CUDA events (graph-safe).
@@ -626,7 +626,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				if down_rc != 0 {
 					aux_err = 'nc_gemv_4b6b_f16(routed_expert_down_proj_aux) rc=${down_rc}'
 				} else {
-					m.run_nc_moe_aux_branch(lw, rows, top_k, n_exp, latent_dim, moe_inter, h,
+					m.run_nc_moe_aux_branch(&lw, rows, top_k, n_exp, latent_dim, moe_inter, h,
 						clamp_scale, rms_eps, m.streams.aux) or { aux_err = err.msg() }
 				}
 				main_rc = cuda.nc_gemv_4b6b_f16(m.nc.norm_buf, lw.shared_w1.w, lw.shared_w1.suh,
@@ -661,7 +661,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 			mut aux_rc := 0
 			mut latent_in := voidptr(routed_in)
 			if lw.routed_expert_down_proj.w != unsafe { nil } {
-				aux_rc = nc_linear_proj(routed_in, lw.routed_expert_down_proj, m.nc.moe_latent_buf,
+				aux_rc = nc_linear_proj(routed_in, &lw.routed_expert_down_proj, m.nc.moe_latent_buf,
 					m.nc.exl3_work_x_aux, rows, h, latent_dim, aux)
 				if aux_rc != 0 {
 					aux_err = 'nc_linear_proj(routed_expert_down_proj_aux) rc=${aux_rc}'
@@ -711,7 +711,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 			}
 			if aux_rc == 0 {
 				if lw.routed_expert_up_proj.w != unsafe { nil } {
-					aux_rc = nc_linear_proj(up_in, lw.routed_expert_up_proj, m.nc.sub_out_buf,
+					aux_rc = nc_linear_proj(up_in, &lw.routed_expert_up_proj, m.nc.sub_out_buf,
 						m.nc.exl3_work_x_aux, rows, latent_dim, h, aux)
 					if aux_rc != 0 {
 						aux_err = 'nc_linear_proj(routed_expert_up_proj_aux) rc=${aux_rc}'
@@ -724,7 +724,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 					}
 				}
 			}
-			mut main_rc := nc_linear_proj(m.nc.norm_buf, lw.shared_w1, m.nc.ffn_h_buf,
+			mut main_rc := nc_linear_proj(m.nc.norm_buf, &lw.shared_w1, m.nc.ffn_h_buf,
 				m.nc.exl3_work_x, rows, h, shared_inter, stream)
 			mut main_err := if main_rc != 0 {
 				'nc_linear_proj(shared_w1_main) rc=${main_rc}'
@@ -739,7 +739,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				}
 			}
 			if main_rc == 0 {
-				main_rc = nc_linear_proj(m.nc.ffn_act_buf, lw.shared_w2, m.nc.moe_exp_out_buf,
+				main_rc = nc_linear_proj(m.nc.ffn_act_buf, &lw.shared_w2, m.nc.moe_exp_out_buf,
 					m.nc.exl3_work_x, rows, shared_inter, h, stream)
 				if main_rc != 0 {
 					main_err = 'nc_linear_proj(shared_w2_main) rc=${main_rc}'
@@ -757,7 +757,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 		} else {
 			mut latent_in := voidptr(routed_in)
 			if lw.routed_expert_down_proj.w != unsafe { nil } {
-				nc_check(nc_linear_proj(routed_in, lw.routed_expert_down_proj, m.nc.moe_latent_buf,
+				nc_check(nc_linear_proj(routed_in, &lw.routed_expert_down_proj, m.nc.moe_latent_buf,
 					m.nc.exl3_work_x, rows, h, latent_dim, stream),
 					'nc_linear_proj(routed_expert_down_proj)')!
 				latent_in = m.nc.moe_latent_buf
@@ -824,11 +824,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 							continue
 						}
 						exp := lw.experts[eid]
-						nc_check(nc_linear_proj(row_in, exp.w1, m.nc.moe_exp_h_buf, m.nc.exl3_work_x, 1,
+						nc_check(nc_linear_proj(row_in, &exp.w1, m.nc.moe_exp_h_buf, m.nc.exl3_work_x, 1,
 							latent_dim, moe_inter, stream), 'nc_linear_proj(moe_expert_w1)')!
 						nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.moe_exp_h_buf, m.nc.moe_exp_act_buf,
 							i64(moe_inter), clamp_scale, stream), 'nc_clamped_squared_relu_f16(moe_expert)')!
-						nc_check(nc_linear_proj(m.nc.moe_exp_act_buf, exp.w2, m.nc.moe_exp_out_buf,
+						nc_check(nc_linear_proj(m.nc.moe_exp_act_buf, &exp.w2, m.nc.moe_exp_out_buf,
 							m.nc.exl3_work_x, 1, moe_inter, latent_dim, stream),
 							'nc_linear_proj(moe_expert_w2)')!
 						w_dev := unsafe { &f32(u64(m.nc.moe_weights_buf) + u64(r * int(top_k) + k) * 4) }
@@ -850,7 +850,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 				up_in = m.nc.moe_norm_buf
 			}
 			if lw.routed_expert_up_proj.w != unsafe { nil } {
-				nc_check(nc_linear_proj(up_in, lw.routed_expert_up_proj, m.nc.sub_out_buf, m.nc.exl3_work_x,
+				nc_check(nc_linear_proj(up_in, &lw.routed_expert_up_proj, m.nc.sub_out_buf, m.nc.exl3_work_x,
 					rows, latent_dim, h, stream), 'nc_linear_proj(routed_expert_up_proj)')!
 			} else {
 				nc_check(cuda.memcpy_async(m.nc.sub_out_buf, up_in, u64(rows) * u64(h) * 2, 3, stream),
@@ -861,12 +861,12 @@ fn (mut m Qwen4ExpModel) run_nemochonk_layer(spec loader.LayerSpec, rows i32, sl
 			}
 
 			if lw.shared_w1.w != unsafe { nil } && lw.shared_w2.w != unsafe { nil } {
-				nc_check(nc_linear_proj(m.nc.norm_buf, lw.shared_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x,
+				nc_check(nc_linear_proj(m.nc.norm_buf, &lw.shared_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x,
 					rows, h, shared_inter, stream), 'nc_linear_proj(shared_w1)')!
 				nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.ffn_h_buf, m.nc.ffn_act_buf,
 					i64(rows) * i64(shared_inter), clamp_scale, stream),
 					'nc_clamped_squared_relu_f16(shared_ffn)')!
-				nc_check(nc_linear_proj(m.nc.ffn_act_buf, lw.shared_w2, m.nc.moe_exp_out_buf,
+				nc_check(nc_linear_proj(m.nc.ffn_act_buf, &lw.shared_w2, m.nc.moe_exp_out_buf,
 					m.nc.exl3_work_x, rows, shared_inter, h, stream), 'nc_linear_proj(shared_w2)')!
 				nc_check(cuda.residual_add_f16(m.nc.sub_out_buf, m.nc.moe_exp_out_buf, rows * h, stream),
 					'residual_add_f16(shared_ffn)')!

@@ -89,16 +89,17 @@ fn (p &PleTable) fp32_hot_cache_insert(global_row i64, head_idx int, row []f32) 
 	if p.fp32_hot_cache == unsafe { nil } || p.head_dim <= 0 || row.len != p.head_dim {
 		return
 	}
-	key := ple_fp32_cache_key(global_row, head_idx) or { return }
-	mut mp := unsafe { &PleTable(p) }
-	mp.fp32_hot_mu.lock()
-	defer {
-		mp.fp32_hot_mu.unlock()
+	if key := ple_fp32_cache_key(global_row, head_idx) {
+		mut mp := unsafe { &PleTable(p) }
+		mp.fp32_hot_mu.lock()
+		defer {
+			mp.fp32_hot_mu.unlock()
+		}
+		if mp.fp32_hot_cache == unsafe { nil } {
+			return
+		}
+		_ = mp.fp32_hot_cache.insert(key, row)
 	}
-	if mp.fp32_hot_cache == unsafe { nil } {
-		return
-	}
-	_ = mp.fp32_hot_cache.insert(key, row)
 }
 
 fn (p &PleTable) fp32_hot_cache_try_hit(global_row i64, head_idx int, dst_f16 &u16, dst_f32 &f32, mut scratch []f32) bool {

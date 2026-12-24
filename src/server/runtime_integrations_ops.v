@@ -339,6 +339,7 @@ fn (mut m ServerMetrics) record_step_us_ema(fwd_us f64, commit_us f64, aux_us f6
 	} else {
 		m.step_draft_us * 0.8 + draft_us * 0.2
 	}
+	m.publish_snapshot_locked()
 	m.mu.unlock()
 }
 
@@ -352,6 +353,7 @@ fn (mut m ServerMetrics) sync_dflash_metrics(d &model.DFlashDrafter) {
 	if d.total_drafts > 0 {
 		m.dflash_avg_draft_us = d.total_draft_us / f64(d.total_drafts)
 	}
+	m.publish_snapshot_locked()
 	m.mu.unlock()
 }
 

@@ -10,7 +10,7 @@ struct PleStageOut {
 	ple_gpu_gather_deferred bool
 }
 
-fn (mut m Qwen4ExpModel) stage_ple_for_step(batch ForwardBatch, bsz int, rows int, hidden_dim int, hc_mult int, passes int, slot0 int, skip_lm_head bool) !PleStageOut {
+fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows int, hidden_dim int, hc_mult int, passes int, slot0 int, skip_lm_head bool) !PleStageOut {
 	mut ple_emb := []f32{}
 	mut ple_dim_cur := 0
 	mut ple_cast_deferred := false
@@ -576,9 +576,10 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch ForwardBatch, bsz int, rows in
 				}
 			}
 		} else {
+			empty_u8 := []u8{}
 			for idx, tok in batch.token_ids {
 				if ple.file_open {
-					_ = ple.fetch_token_row(tok, m.ple_row_bytes) or { []u8{} }
+					_ = ple.fetch_token_row(tok, m.ple_row_bytes) or { empty_u8 }
 					if idx > 0 {
 						ple.update_markov(batch.token_ids[idx - 1], tok)
 					}

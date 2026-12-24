@@ -486,7 +486,7 @@ fn test_text_encoders_weighted_prompt_parity_and_delta() {
 		pad_token_id:            u32(0)
 		weight_format:           .bf16
 	}
-	mut clip_enc := new_clip_encoder(clip_cfg, ps_make_clip_weights(clip_cfg, 17)) or {
+	mut clip_enc := new_clip_encoder(&clip_cfg, ps_make_clip_weights(clip_cfg, 17)) or {
 		panic(err)
 	}
 	bpe := make_test_bpe_tok()
@@ -526,7 +526,7 @@ fn test_text_encoders_weighted_prompt_parity_and_delta() {
 		pad_token_id:          u32(0)
 		weight_format:         .bf16
 	}
-	mut t5_enc := new_t5_encoder(t5_cfg, ps_make_t5_weights(t5_cfg, 29)) or { panic(err) }
+	mut t5_enc := new_t5_encoder(&t5_cfg, ps_make_t5_weights(t5_cfg, 29)) or { panic(err) }
 	uni := make_test_unigram_tok()
 	t5_enc.set_unigram_tokenizer(&uni)
 
@@ -551,7 +551,7 @@ fn test_text_encoders_weighted_prompt_parity_and_delta() {
 	q_vocab['e'] = u32(12)
 	q_vocab['f'] = u32(13)
 	mut q_tok := tokenizer.new_bpe_tokenizer(q_vocab, []string{}, map[string]u32{})
-	q_base := new_qwen_text_encoder(q_cfg, ps_make_qwen_weights(q_cfg, 41)) or { panic(err) }
+	q_base := new_qwen_text_encoder(&q_cfg, ps_make_qwen_weights(q_cfg, 41)) or { panic(err) }
 	q_enc := QwenTextEncoder{
 		cfg:     q_base.cfg
 		weights: q_base.weights

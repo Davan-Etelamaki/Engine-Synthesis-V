@@ -802,9 +802,9 @@ fn test_websocket_local_session_store_lru_and_eviction() {
 		model:       'test-model'
 		output_text: 'two'
 	}
-	assert estimate_stored_response_bytes(r1) > 256
-	sess.record_local('laneA', r1)
-	sess.record_local('laneB', r2)
+	assert estimate_stored_response_bytes(&r1) > 256
+	sess.record_local('laneA', &r1)
+	sess.record_local('laneB', &r2)
 	got1 := sess.lookup_local('resp_1') or { panic('expected resp_1') }
 	assert got1.output_text == 'one'
 	// Touching resp_1 moves it to the back of LRU
@@ -1082,7 +1082,7 @@ fn test_http_helpers_complete_surface() {
 	})
 	assert tj.len > 0 && rfj.contains('response_format') && rfj.contains('response_templates')
 	b_resp := with_step_header(with_budget_headers(json_resp(.ok, '{}'), h.compute_budget_for_request(10,
-		sp, false, extras)), 7)
+		&sp, false, &extras)), 7)
 	assert (b_resp.header.get_custom('x-esv-step-index') or { '' }) == '7'
 	assert (b_resp.header.get_custom('X-ESV-Max-Context-Tokens') or { '' }).len > 0
 	no_step := with_step_header(json_resp(.ok, '{}'), -1)

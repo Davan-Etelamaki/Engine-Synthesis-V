@@ -147,7 +147,7 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.tap_unresolved = []bool{}
 }
 
-pub fn new_draft_window_runtime(mdl &model.Qwen4ExpModel, cfg config.RuntimeConfig, slot_cap int) !&DraftWindowRuntime {
+pub fn new_draft_window_runtime(mdl &model.Qwen4ExpModel, cfg &config.RuntimeConfig, slot_cap int) !&DraftWindowRuntime {
 	mcfg := mdl.manifest.cfg
 	hidden_dim := mcfg.hidden_size
 	if hidden_dim <= 0 {

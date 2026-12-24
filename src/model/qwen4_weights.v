@@ -127,8 +127,7 @@ fn (mut m Qwen4ExpModel) fitq_preload_weights(mut sl loader.ShardLoader) !int {
 		if ple_prefix.len > 0 && rec.starts_with(ple_prefix + '.') {
 			continue
 		}
-		mut full := []u8{}
-		if info.kind == .exact {
+		full := if info.kind == .exact {
 			raw := loader.fitq_read_part(f, rec, 'data')!
 			if info.dtype == 'BF16' {
 				if raw.len % 2 != 0 {
@@ -141,13 +140,13 @@ fn (mut m Qwen4ExpModel) fitq_preload_weights(mut sl loader.ShardLoader) !int {
 					conv[bi] = u8(f16 & 0xff)
 					conv[bi + 1] = u8((f16 >> 8) & 0xff)
 				}
-				full = conv.clone()
+				conv
 			} else {
-				full = raw.clone()
+				raw
 			}
 		} else {
 			bits := loader.fitq_decode_tensor_f16_bits(f, rec)!
-			full = fitq_f16_bits_to_bytes(bits)
+			fitq_f16_bits_to_bytes(bits)
 		}
 		mut handled := false
 		// Direct engine tensor (dense projection, embedding, head, MTP, ...).

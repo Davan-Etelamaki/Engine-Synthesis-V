@@ -122,7 +122,7 @@ fn payload_make_web_ctx(enabled bool, searxng_url string, allowed_nets string) (
 	cfg.memory_data_dir = tmp_dir
 	cfg.guard_score_mode = 'shadow'
 	cfg.image_guard_mode = 'note'
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 	ctx.web_cfg = WebToolsConfig{
 		searxng_url:  searxng_url
 		allowed_nets: allowed_nets

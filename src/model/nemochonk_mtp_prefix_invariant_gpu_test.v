@@ -261,7 +261,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 		}
 	}
 	ps := 4
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4, 5, 6, 7, 8]
 		positions:   [i32(0), 1, 2, 3, 4, 5, 6, 7]
 		slot_ids:    [i32(0)]
@@ -303,7 +303,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 	assert mdl.nc.saved_mtp_dsa_kv_lens[1] == 0
 
 	// Prefix restore followed by multi-token prefill must advance MTP in lockstep.
-	cf := mdl.run_nemochonk_forward(ForwardBatch{
+	cf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(9), 10, 11]
 		positions:   [i32(8), 9, 10]
 		slot_ids:    [i32(1)]
@@ -333,7 +333,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 	mdl.restore_nc_prefix_pages(1, [20, 21], ps) or { panic(err) }
 	assert mdl.nc.dsa_kv_lens[1] == 8 && mdl.nc.mtp_dsa_kv_lens[1] == 8
 	assert !mdl.nc.pending_mtp_valid[1]
-	cf2 := mdl.run_nemochonk_forward(ForwardBatch{
+	cf2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(3), 4, 5]
 		positions:   [i32(8), 9, 10]
 		slot_ids:    [i32(1)]
@@ -352,7 +352,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 	// Full-page restore followed by a stride=1 decode also advances consistently.
 	mdl.restore_nc_prefix_pages(1, [20, 21], ps) or { panic(err) }
 	assert mdl.nc.dsa_kv_lens[1] == 8 && mdl.nc.mtp_dsa_kv_lens[1] == 8
-	dc := mdl.run_nemochonk_forward(ForwardBatch{
+	dc := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(7)]
 		positions:   [i32(8)]
 		slot_ids:    [i32(1)]
@@ -377,7 +377,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 
 	// A legacy cached page with a one-row MTP tail but flag=0 must be rejected on
 	// restore (not silently restored into a permanent desync), leaving the slot clean.
-	pend_h_bytes := nc_mtp_pending_h_bytes(mdl.manifest.cfg)
+	pend_h_bytes := nc_mtp_pending_h_bytes(&mdl.manifest.cfg)
 	assert pend_h_bytes > 0 && raw11.len > int(pend_h_bytes)
 	mut legacy11 := raw11[..raw11.len - int(pend_h_bytes)].clone()
 	nc_put_u32_le(mut legacy11, 40, u32(0))
@@ -393,7 +393,7 @@ fn test_nemochonk_mtp_prefix_restore_prefill_invariant_gpu() {
 	assert mdl.nc.verify_slot_stride[1] == 0 && mdl.nc.proj_keep_slot_stride[1] == 0
 
 	// Scheduler fallback after a rejected restore: clean re-prefill + draft work.
-	rf := mdl.run_nemochonk_forward(ForwardBatch{
+	rf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4, 5, 6, 7, 8]
 		positions:   [i32(0), 1, 2, 3, 4, 5, 6, 7]
 		slot_ids:    [i32(1)]

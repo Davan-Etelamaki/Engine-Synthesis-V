@@ -34,6 +34,8 @@ MIN_PCT=""
 MIN_BRANCH_PCT="70.0"
 V_TARGET_REQS=()
 MIN_V_PCT=""
+EMIT_ENCOUNTERS_ARG=".v3cache/coverage_encounters.json"
+SUITE_NAME_ARG=""
 SELF_TEST=0
 
 while [[ $# -gt 0 ]]; do
@@ -68,12 +70,22 @@ while [[ $# -gt 0 ]]; do
             [[ "${MIN_V_PCT}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FATAL: --min-v-pct requires a non-negative number" >&2; exit 2; }
             shift 2
             ;;
+        --emit-encounters)
+            EMIT_ENCOUNTERS_ARG="${2:-}"
+            [[ -n "${EMIT_ENCOUNTERS_ARG}" ]] || { echo "FATAL: --emit-encounters requires a path or 'none'" >&2; exit 2; }
+            shift 2
+            ;;
+        --suite)
+            SUITE_NAME_ARG="${2:-}"
+            [[ -n "${SUITE_NAME_ARG}" ]] || { echo "FATAL: --suite requires a non-empty suite name" >&2; exit 2; }
+            shift 2
+            ;;
         --self-test)
             SELF_TEST=1
             shift
             ;;
         -h|--help)
-            echo "Usage: check_line_coverage.sh [--target <basename|all|none>] [--top N] [--min-pct FLOAT] [--min-branch-pct FLOAT] [--v-target <repo-relative-test.v|derived|all>] [--min-v-pct FLOAT] [--self-test]"
+            echo "Usage: check_line_coverage.sh [--target <basename|all|none>] [--top N] [--min-pct FLOAT] [--min-branch-pct FLOAT] [--v-target <repo-relative-test.v|derived|all>] [--min-v-pct FLOAT] [--emit-encounters <path|none>] [--suite <name>] [--self-test]"
             exit 0
             ;;
         *)
@@ -86,6 +98,8 @@ done
 # Pure-Bash helpers for collection, ordering, matching, and report construction.
 # shellcheck source=lib/line_coverage_helpers.sh
 source "${SCRIPT_DIR}/lib/line_coverage_helpers.sh"
+# shellcheck source=lib/coverage_encounters.sh
+source "${SCRIPT_DIR}/lib/coverage_encounters.sh"
 if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
     # shellcheck source=lib/gate_cache.sh
     source "${SCRIPT_DIR}/lib/gate_cache.sh"
@@ -95,8 +109,8 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     self_bin="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
     pos_rc=0
     sab_rc=0
-    pos_out="$(bash "${self_bin}" --min-pct 0.1 --top 5 2>&1)" || pos_rc=$?
-    sab_rc_out="$(bash "${self_bin}" --min-pct 99.9 --top 5 2>&1)" || sab_rc=$?
+    pos_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-pct 0.1 --top 5 --emit-encounters none 2>&1)" || pos_rc=$?
+    sab_rc_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-pct 99.9 --top 5 --emit-encounters none 2>&1)" || sab_rc=$?
     if [[ "${pos_rc}" -ne 0 ]] || ! output_has_line_regex "${pos_out}" '^\[PASS\] line coverage '; then
         echo "SELF-TEST FAIL: positive control (--min-pct 0.1) failed (rc=${pos_rc})" >&2
         printf '%s\n' "${pos_out}" >&2
@@ -118,7 +132,7 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
         exit 1
     fi
     sab_br_rc=0
-    sab_br_out="$(bash "${self_bin}" --min-branch-pct 99.9 --top 5 2>&1)" || sab_br_rc=$?
+    sab_br_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-branch-pct 99.9 --top 5 --emit-encounters none 2>&1)" || sab_br_rc=$?
     if [[ "${sab_br_rc}" -ne 1 ]] || ! output_has_line_regex "${sab_br_out}" '^\[FAIL\] branch coverage '; then
         echo "SELF-TEST FAIL: sabotage control (--min-branch-pct 99.9) did not exit 1 with [FAIL] branch coverage (rc=${sab_br_rc})" >&2
         printf '%s\n' "${sab_br_out}" >&2
@@ -137,6 +151,7 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     mkdir -p "${st_repo}/scripts/lib" "${st_repo}/kernels/cpu" "${st_repo}/src/diffusion" "${st_repo}/src/server" "${st_bin}"
     cp -f "${self_bin}" "${st_repo}/scripts/check_line_coverage.sh"
     cp -f "${SCRIPT_DIR}/lib/line_coverage_helpers.sh" "${st_repo}/scripts/lib/line_coverage_helpers.sh"
+    cp -f "${SCRIPT_DIR}/lib/coverage_encounters.sh" "${st_repo}/scripts/lib/coverage_encounters.sh"
     chmod +x "${st_repo}/scripts/check_line_coverage.sh"
     cat > "${st_repo}/kernels/cpu/es_image_ops_cpu.c" <<'EOF'
 int es_cov_st_fn(int x) {
@@ -263,10 +278,117 @@ EOF
         exit 1
     fi
     st_vmissing_rc=0
-    st_vmissing_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=unlinked bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v 2>&1)" || st_vmissing_rc=$?
+    st_vmissing_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=unlinked bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters none 2>&1)" || st_vmissing_rc=$?
     if [[ "${st_vmissing_rc}" -ne 1 ]] || ! output_has_line_regex "${st_vmissing_out}" '^FATAL: V coverage instrumentation produced no counters/meta'; then
         echo "SELF-TEST FAIL: V coverage missing-counters sabotage did not exit 1 (rc=${st_vmissing_rc})" >&2
         printf '%s\n' "${st_vmissing_out}" >&2
+        exit 1
+    fi
+
+    # Positive + incremental merge + #line mapping + sabotage proof for --emit-encounters.
+    st_enc_json="${TMP_DIR}/encounters_merge.json"
+    st_enc1_rc=0
+    st_enc1_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters "${st_enc_json}" --suite suite_alpha 2>&1)" || st_enc1_rc=$?
+    if [[ "${st_enc1_rc}" -ne 0 ]] || [[ ! -f "${st_enc_json}" ]]; then
+        echo "SELF-TEST FAIL: --emit-encounters run 1 failed (rc=${st_enc1_rc})" >&2
+        printf '%s\n' "${st_enc1_out}" >&2
+        exit 1
+    fi
+    if ! jq -e '
+        .schema_version == 1 and
+        .suite == "suite_alpha" and
+        (.generated_at_ms | type == "number" and . > 0) and
+        ([.files[] | select(.file == "src/vtiny/add.v")] | length == 1) and
+        ([.files[] | select(.file == "src/vtiny/add.v")][0] |
+            .covered_lines > 0 and
+            .executable_lines >= .covered_lines and
+            (.covered_line_ranges | length > 0) and
+            (.uncovered_ranges | length > 0) and
+            .suites == ["suite_alpha"] and
+            .last_hit_ms > 0
+        )
+    ' "${st_enc_json}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: --emit-encounters run 1 JSON schema/content invalid" >&2
+        cat "${st_enc_json}" >&2
+        exit 1
+    fi
+    st_cov1="$(jq -r '[.files[] | select(.file == "src/vtiny/add.v")][0].covered_lines' "${st_enc_json}")"
+    st_hit1="$(jq -r '[.files[] | select(.file == "src/vtiny/add.v")][0].last_hit_ms' "${st_enc_json}")"
+
+    cat > "${st_repo}/src/vtiny/add_hi_test.v" <<'EOF'
+module vtiny
+
+fn test_add_hi() {
+	assert add(5, 2) == 5
+}
+EOF
+    st_enc2_rc=0
+    st_enc2_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_hi_test.v --emit-encounters "${st_enc_json}" --suite suite_beta 2>&1)" || st_enc2_rc=$?
+    if [[ "${st_enc2_rc}" -ne 0 ]]; then
+        echo "SELF-TEST FAIL: --emit-encounters incremental merge run 2 failed (rc=${st_enc2_rc})" >&2
+        printf '%s\n' "${st_enc2_out}" >&2
+        exit 1
+    fi
+    if ! jq -e --argjson prev_cov "${st_cov1}" --argjson prev_hit "${st_hit1}" '
+        .schema_version == 1 and
+        .suite == "suite_beta" and
+        ([.files[] | select(.file == "src/vtiny/add.v")][0] |
+            .covered_lines > $prev_cov and
+            .suites == ["suite_alpha", "suite_beta"] and
+            .last_hit_ms >= $prev_hit
+        )
+    ' "${st_enc_json}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: --emit-encounters incremental merge did not union covered lines/suites" >&2
+        cat "${st_enc_json}" >&2
+        exit 1
+    fi
+
+    # Verify #line directive mapping from generated C .gcov back to .v source paths and line numbers.
+    st_gcov_fixture="${TMP_DIR}/v_gen.c.gcov"
+    st_gcov_tsv="${TMP_DIR}/v_gen.tsv"
+    st_gcov_json="${TMP_DIR}/v_gen_encounters.json"
+    cat > "${st_gcov_fixture}" <<EOF
+        -:    0:Source:${st_repo}/build/v_gen.c
+        -:    1:#include <stdio.h>
+        -:    2:#line 10 "${st_repo}/src/vtiny/add.v"
+        3:    3:int vtiny__add(int a, int b) {
+        3:    4:    if (a > b) {
+branch  0 taken 0 (fallthrough)
+branch  1 taken 3
+    #####:    5:        return a;
+        -:    6:    }
+        3:    7:    return b;
+        -:    8:}
+        -:    9:#line 50 "/usr/include/stdio.h"
+        1:   10:int ext_hdr_fn(void) { return 0; }
+EOF
+    extract_gcov_encounters_tsv "${st_gcov_fixture}" "build/v_gen.c" "${st_repo}" "${st_gcov_tsv}"
+    merge_and_emit_coverage_encounters "${st_gcov_json}" "gcov_line_map" "$(date +%s%3N)" "${st_gcov_tsv}"
+    if ! jq -e '
+        .schema_version == 1 and
+        (.files | length == 1) and
+        .files[0].file == "src/vtiny/add.v" and
+        .files[0].covered_lines == 3 and
+        .files[0].executable_lines == 4 and
+        .files[0].covered_line_ranges == ["10-11", "14"] and
+        .files[0].uncovered_ranges == ["12"] and
+        .files[0].covered_branches == 1 and
+        .files[0].total_branches == 2 and
+        .files[0].branch_pct == 50
+    ' "${st_gcov_json}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: #line directive mapping from generated C .gcov to .v failed" >&2
+        cat "${st_gcov_json}" >&2
+        exit 1
+    fi
+
+    # Sabotage RED proof: corrupt existing encounters JSON must fail closed.
+    st_bad_json="${TMP_DIR}/corrupt_encounters.json"
+    printf '{not valid json\n' > "${st_bad_json}"
+    st_bad_rc=0
+    st_bad_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters "${st_bad_json}" --suite suite_bad 2>&1)" || st_bad_rc=$?
+    if [[ "${st_bad_rc}" -eq 0 ]] || ! output_has_line_regex "${st_bad_out}" '^FATAL: invalid or incompatible existing coverage encounters JSON:'; then
+        echo "SELF-TEST FAIL: sabotage control (corrupt encounters JSON) did not fail closed (rc=${st_bad_rc})" >&2
+        printf '%s\n' "${st_bad_out}" >&2
         exit 1
     fi
 
@@ -274,6 +396,9 @@ EOF
     echo "SELF-TEST PASS [sabotage]: --min-pct 99.9 exited 1"
     echo "SELF-TEST PASS [sabotage]: --min-branch-pct 99.9 exited 1 ([FAIL] branch coverage)"
     echo "SELF-TEST PASS [positive]: real V -coverage line measurement exited 0 (V_COVERAGE_PCT)"
+    echo "SELF-TEST PASS [positive]: --emit-encounters emitted valid JSON and incrementally merged suites/covered lines"
+    echo "SELF-TEST PASS [positive]: #line directive mapping attributed generated C gcov lines/branches to .v paths"
+    echo "SELF-TEST PASS [sabotage]: corrupt existing encounters JSON failed closed (exit != 0)"
     echo "SELF-TEST PASS [sabotage]: failing V coverage test exited 1"
     echo "SELF-TEST PASS [sabotage]: V coverage threshold 99.9% exited 1"
     echo "SELF-TEST PASS [sabotage]: unlinked test exited 1"
@@ -405,6 +530,16 @@ else
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_line_cov.XXXXXX")"
+mkdir -p "${TMP_DIR}/encounters_tsv"
+
+EMIT_ENCOUNTERS_PATH=""
+if [[ "${EMIT_ENCOUNTERS_ARG}" != "none" ]]; then
+    if [[ "${EMIT_ENCOUNTERS_ARG}" == /* ]]; then
+        EMIT_ENCOUNTERS_PATH="${EMIT_ENCOUNTERS_ARG}"
+    else
+        EMIT_ENCOUNTERS_PATH="${REPO_ROOT}/${EMIT_ENCOUNTERS_ARG}"
+    fi
+fi
 
 V_TARGETS=()
 V_SCOPE_LABEL=""
@@ -553,7 +688,7 @@ measure_target() {
     local cov_report=""
     if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
         local c_script_hash=""
-        c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/gate_cache.sh")" || c_script_hash=""
+        c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || c_script_hash=""
         if [[ -n "${c_script_hash}" ]]; then
             local tests_key
             tests_key="$(IFS=,; echo "${test_rels[*]}")"
@@ -573,7 +708,12 @@ measure_target() {
                 } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "ccov:${c_script_hash}:${target_rel}:top=${TOP_RANGES}:tests=${tests_key}"
             )" || c_cache_hash=""
             if [[ -n "${c_cache_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cached_report.txt"; then
-                cov_report="$(<"${target_tmp}/cached_report.txt")"
+                awk -v rf="${target_tmp}/cached_rep_only.txt" -v ef="${TMP_DIR}/encounters_tsv/c_${target_base}.tsv" '
+                    $0 == "---COV_ENCOUNTERS---" { mode = 1; next }
+                    mode == 0 { print > rf }
+                    mode == 1 { print > ef }
+                ' "${target_tmp}/cached_report.txt"
+                cov_report="$(<"${target_tmp}/cached_rep_only.txt")"
                 c_cache_hit=1
             fi
         fi
@@ -758,8 +898,14 @@ EOF
     # Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
     build_c_coverage_report "${gcov_file}" "${target_rel}" "${tests_summary}" "${linked_summary}" "${TOP_RANGES}"
     cov_report="${COV_REPORT}"
+    extract_gcov_encounters_tsv "${gcov_file}" "${target_rel}" "${REPO_ROOT}" "${target_tmp}/encounters.tsv"
+    cp -f "${target_tmp}/encounters.tsv" "${TMP_DIR}/encounters_tsv/c_${target_base}.tsv"
     if [[ -n "${c_cache_hash}" ]]; then
-        printf '%s\n' "${cov_report}" > "${target_tmp}/cov_report.txt"
+        {
+            printf '%s\n' "${cov_report}"
+            printf '%s\n' "---COV_ENCOUNTERS---"
+            cat "${target_tmp}/encounters.tsv"
+        } > "${target_tmp}/cov_report.txt"
         gate_cache_store "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cov_report.txt"
     fi
     fi
@@ -831,7 +977,7 @@ measure_v_targets() {
     mkdir -p "${vtmp_root}"
     local v_script_hash=""
     if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-        v_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/gate_cache.sh")" || v_script_hash=""
+        v_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || v_script_hash=""
     fi
 
     local -a vt_hashes=()
@@ -875,7 +1021,12 @@ measure_v_targets() {
         v_merged_hash="$(printf 'vcov_m:%s:%s:%s:%s\n%s\n' "${v_script_hash}" "${V_SCOPE_LABEL}" "${TOP_RANGES}" "${count}" "${_vh_joined}" | sha256sum)" || v_merged_hash=""
         v_merged_hash="${v_merged_hash%% *}"
         if [[ -n "${v_merged_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/cached_report.txt"; then
-            report="$(<"${vtmp_root}/cached_report.txt")"
+            awk -v rf="${vtmp_root}/cached_rep_only.txt" -v ef="${TMP_DIR}/encounters_tsv/v_targets.tsv" '
+                $0 == "---COV_ENCOUNTERS---" { mode = 1; next }
+                mode == 0 { print > rf }
+                mode == 1 { print > ef }
+            ' "${vtmp_root}/cached_report.txt"
+            report="$(<"${vtmp_root}/cached_rep_only.txt")"
             printf '%s\n' "${report}"
             V_COVERAGE_MEASURED=1
             local _vrep_line _vchecked=0
@@ -1093,8 +1244,14 @@ measure_v_targets() {
         fi
     fi
     report="$(printf '%s\n' "${_vlines[@]}")"
+    extract_v_encounters_tsv "${hits_file}" "${points_file}" "${REPO_ROOT}" "${vtmp_root}/encounters.tsv"
+    cp -f "${vtmp_root}/encounters.tsv" "${TMP_DIR}/encounters_tsv/v_targets.tsv"
     if [[ -n "${v_merged_hash}" ]]; then
-        printf '%s\n' "${report}" > "${vtmp_root}/merged_report.txt"
+        {
+            printf '%s\n' "${report}"
+            printf '%s\n' "---COV_ENCOUNTERS---"
+            cat "${vtmp_root}/encounters.tsv"
+        } > "${vtmp_root}/merged_report.txt"
         gate_cache_store "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/merged_report.txt"
     fi
     printf '%s\n' "${report}"
@@ -1202,6 +1359,54 @@ fi
 if [[ "${#TARGET_RELS[@]}" -eq 0 && "${#V_TARGET_REQS[@]}" -eq 0 ]]; then
     echo "FATAL: --target none requires --v-target" >&2
     exit 2
+fi
+resolve_suite_name() {
+    if [[ -n "${SUITE_NAME_ARG}" ]]; then
+        printf '%s' "${SUITE_NAME_ARG}"
+        return 0
+    fi
+    local c_part="" v_part=""
+    if [[ "${#TARGET_RELS[@]}" -gt 0 ]]; then
+        if [[ "${TARGET_ARG}" == "all" ]]; then
+            c_part="c:all"
+        else
+            c_part="c:$(basename "${TARGET_ARG}" .c)"
+        fi
+    fi
+    if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
+        if [[ "${#V_TARGETS[@]}" -eq 1 && "${V_SCOPE_LABEL}" == "explicit" ]]; then
+            v_part="v:${V_TARGETS[0]}"
+        elif [[ -n "${V_SCOPE_LABEL}" ]]; then
+            v_part="v:${V_SCOPE_LABEL}"
+        else
+            v_part="v:targets"
+        fi
+    fi
+    if [[ -n "${c_part}" && -n "${v_part}" ]]; then
+        printf '%s+%s' "${c_part}" "${v_part}"
+    elif [[ -n "${c_part}" ]]; then
+        printf '%s' "${c_part}"
+    elif [[ -n "${v_part}" ]]; then
+        printf '%s' "${v_part}"
+    else
+        printf 'default'
+    fi
+}
+
+if [[ -n "${EMIT_ENCOUNTERS_PATH}" ]]; then
+    _enc_tsvs=()
+    for _et in "${TMP_DIR}/encounters_tsv"/*.tsv; do
+        [[ -f "${_et}" ]] && _enc_tsvs+=("${_et}")
+    done
+    if [[ "${#_enc_tsvs[@]}" -gt 0 ]]; then
+        _resolved_suite="$(resolve_suite_name)"
+        _now_ms="$(date +%s%3N)"
+        if merge_and_emit_coverage_encounters "${EMIT_ENCOUNTERS_PATH}" "${_resolved_suite}" "${_now_ms}" "${_enc_tsvs[@]}"; then
+            echo "COVERAGE_ENCOUNTERS: path=${EMIT_ENCOUNTERS_PATH} suite=${_resolved_suite}"
+        else
+            OVERALL_RC=1
+        fi
+    fi
 fi
 print_coverage_scope_gaps
 exit "${OVERALL_RC}"

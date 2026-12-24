@@ -752,7 +752,7 @@ fn estimate_msg_tokens(m CompactionMessage210k, cpt f64) int {
 	return int(math.ceil(f64(total_chars) / cpt))
 }
 
-fn apply_stale_compaction_up_to(msgs []CompactionMessage210k, wm int, first_user_idx int, cfg Compaction210kConfig, cpt f64) ([]CompactionMessage210k, int, int, int, int) {
+fn apply_stale_compaction_up_to(msgs []CompactionMessage210k, wm int, first_user_idx int, cfg &Compaction210kConfig, cpt f64) ([]CompactionMessage210k, int, int, int, int) {
 	mut out := msgs.clone()
 	mut reasoning_cnt := 0
 	mut tool_cnt := 0
@@ -878,9 +878,9 @@ pub fn compact_stale_reasoning_210k(msgs []CompactionMessage210k, cfg Compaction
 	mut best_after := est_before
 	for wm in wms {
 		cand_msgs, r_cnt, t_cnt, saved, after_toks := apply_stale_compaction_up_to(msgs, wm,
-			first_user_idx, cfg, cpt)
+			first_user_idx, &cfg, cpt)
 		chosen_wm = wm
-		best_msgs = cand_msgs.clone()
+		best_msgs = unsafe { cand_msgs }
 		best_r_cnt = r_cnt
 		best_t_cnt = t_cnt
 		best_saved = saved

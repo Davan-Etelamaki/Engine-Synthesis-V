@@ -1,0 +1,10 @@
+# Canonical RuntimeConfig hot-knob & boot-hard behavioral proof manifest.
+# Every entry MUST emit a post-assertion `PASS|knob|<name>|<test>` receipt
+# during runtime_behavioral_gate.sh and check_zero_unwired.sh execution (fail-closed).
+knob.metrics_token_live_rehash
+knob.allowed_cidrs_live_rules
+knob.pagetable_scheduler_live_sync
+knob.non_hot_boot_hard_400
+knob.sleep_wake_503_gating
+knob.unwired_mutators_501_vram_reserve
+knob.memory_data_dir_hot_reload

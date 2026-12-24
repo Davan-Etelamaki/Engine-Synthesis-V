@@ -329,31 +329,17 @@ fn test_group_a_snapshots_and_kv_import_pivot() {
 	assert (arc_json(r_del)['released'] or { json2.Any(0) }).int() == sid
 	assert h.handle(arc_req(.delete, '/v1/snapshots?snapshot_id=${sid}', '')).status_code == 404
 
-	// /v1/kv/import
+	// /v1/kv/import (unwired -> fail-closed 501; GET -> 405)
 	r_imp := h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_size":256,"seq_len":128,"page_hashes":["0000000000000001"]}'))
-	assert r_imp.status_code == 200
-	mi := arc_json(r_imp)
-	assert (mi['ok'] or { json2.Any(false) }).bool() == true
-	assert (mi['status'] or { json2.Any('') }).str() == 'imported'
-	assert (mi['page_count'] or { json2.Any(0) }).int() == 1
-
+	assert r_imp.status_code == 501
+	assert r_imp.body.contains('unsupported_operation')
 	assert h.handle(arc_req(.get, '/v1/kv/import', '')).status_code == 405
-	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":0,"page_hashes":["abc"]}')).status_code == 400
-	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_hashes":[]}')).status_code == 400
-	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_size":512,"page_hashes":["abc"]}')).status_code == 400
 
-	// /v1/kv/pivot
+	// /v1/kv/pivot (unwired -> fail-closed 501; GET -> 405)
 	r_piv := h.handle(arc_req(.post, '/v1/kv/pivot', '{"snapshot_id":"s1","split_layer":8,"prefill_load":0.25,"decode_load":0.75}'))
-	assert r_piv.status_code == 200
-	mv := arc_json(r_piv)
-	assert (mv['ok'] or { json2.Any(false) }).bool() == true
-	assert (mv['status'] or { json2.Any('') }).str() == 'pivoted'
-	assert (mv['split_layer'] or { json2.Any(-1) }).int() == 8
-	assert (mv['recommended_split_layer'] or { json2.Any(-1) }).int() == 10
-
+	assert r_piv.status_code == 501
+	assert r_piv.body.contains('unsupported_operation')
 	assert h.handle(arc_req(.get, '/v1/kv/pivot', '')).status_code == 405
-	assert h.handle(arc_req(.post, '/v1/kv/pivot', '{"split_layer":9999}')).status_code == 400
-	assert h.handle(arc_req(.post, '/v1/kv/pivot', '{"split_layer":4,"prefill_load":-1.0}')).status_code == 400
 }
 
 fn test_group_a_compact_cache_and_hibernate() {

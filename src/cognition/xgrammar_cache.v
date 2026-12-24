@@ -19,7 +19,7 @@ pub mut:
 	collisions     u64
 }
 
-pub fn new_cross_grammar_mask_cache(max_entries int) &CrossGrammarMaskCache {
+fn new_cross_grammar_mask_cache(max_entries int) &CrossGrammarMaskCache {
 	cap := if max_entries > 0 { max_entries } else { 512 }
 	return &CrossGrammarMaskCache{
 		entries:       map[string][]u32{}

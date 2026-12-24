@@ -152,11 +152,11 @@ pub fn rope_rotate_half(vec []f32, pos f64, rope_dim int, theta f64, inverse boo
 	return out
 }
 
-fn effective_rotary_dim(cfg SgfConfig) int {
+fn effective_rotary_dim(cfg &SgfConfig) int {
 	return if cfg.rotary_dim > 0 { cfg.rotary_dim } else { cfg.rope_dim }
 }
 
-fn rope_rotate_half_cfg(vec []f32, pos f64, cfg SgfConfig, inverse bool) []f32 {
+fn rope_rotate_half_cfg(vec []f32, pos f64, cfg &SgfConfig, inverse bool) []f32 {
 	rot_dim := effective_rotary_dim(cfg)
 	if cfg.yarn_factor <= 1.0 {
 		return rope_rotate_half(vec, pos, rot_dim, cfg.rope_theta, inverse)
@@ -214,12 +214,12 @@ pub fn (mut h SgfHeadField) append_token(tok SgfExactToken, cfg SgfConfig) {
 		h.window.delete(0)
 		h.bridge << evicted
 		if h.bridge.len >= cfg.bridge_len {
-			h.absorb_bridge(cfg)
+			h.absorb_bridge(&cfg)
 		}
 	}
 }
 
-fn (mut h SgfHeadField) absorb_bridge(cfg SgfConfig) {
+fn (mut h SgfHeadField) absorb_bridge(cfg &SgfConfig) {
 	if !h.cfg.is_full_attention_layer || !cfg.is_full_attention_layer {
 		return
 	}
@@ -295,7 +295,7 @@ fn (mut h SgfHeadField) absorb_bridge(cfg SgfConfig) {
 		mut best_cost := math.inf(1)
 		for i in 0 .. h.gist.len {
 			for j in i + 1 .. h.gist.len {
-				c := sgf_merge_cost(h.gist[i], h.gist[j], cfg)
+				c := sgf_merge_cost(&h.gist[i], &h.gist[j], cfg)
 				if c < best_cost {
 					best_cost = c
 					best_i = i
@@ -303,13 +303,13 @@ fn (mut h SgfHeadField) absorb_bridge(cfg SgfConfig) {
 				}
 			}
 		}
-		merged := sgf_merge_wells(h.gist[best_i], h.gist[best_j], cfg)
+		merged := sgf_merge_wells(&h.gist[best_i], &h.gist[best_j], cfg)
 		h.gist[best_i] = merged
 		h.gist.delete(best_j)
 	}
 }
 
-pub fn sgf_merge_cost(a SgfWell, b SgfWell, cfg SgfConfig) f64 {
+pub fn sgf_merge_cost(a &SgfWell, b &SgfWell, cfg &SgfConfig) f64 {
 	dist := key_centroid_distance(a.key_centroid, b.key_centroid)
 	min_mass := math.min(math.max(1.0, a.mass), math.max(1.0, b.mass))
 	heavy_pen := 1.0 + cfg.heavy_mass_alpha * math.log1p(min_mass)
@@ -322,7 +322,7 @@ pub fn sgf_merge_cost(a SgfWell, b SgfWell, cfg SgfConfig) f64 {
 	return dist * heavy_pen * active_pen * cross_pen
 }
 
-pub fn sgf_merge_wells(a SgfWell, b SgfWell, cfg SgfConfig) SgfWell {
+pub fn sgf_merge_wells(a &SgfWell, b &SgfWell, cfg &SgfConfig) SgfWell {
 	ma := if a.mass > 0.0 { a.mass } else { 1.0 }
 	mb := if b.mass > 0.0 { b.mass } else { 1.0 }
 	m_total := ma + mb
@@ -496,7 +496,7 @@ pub fn (mut h SgfHeadField) apply_frame_rerotation() int {
 	for i in 0 .. h.anchor.len {
 		delta := h.anchor[i].frame_pos - h.anchor[i].true_pos
 		if math.abs(delta) > 1e-9 && h.anchor[i].key.len > 0 {
-			h.anchor[i].key = rope_rotate_half_cfg(h.anchor[i].key, delta, h.cfg, false)
+			h.anchor[i].key = rope_rotate_half_cfg(h.anchor[i].key, delta, &h.cfg, false)
 			rotated += 1
 		}
 	}
@@ -504,28 +504,28 @@ pub fn (mut h SgfHeadField) apply_frame_rerotation() int {
 		delta := h.gist[i].frame_pos - h.gist[i].true_pos
 		if math.abs(delta) > 1e-9 && h.gist[i].key_centroid.len > 0 {
 			h.gist[i].key_centroid = rope_rotate_half_cfg(h.gist[i].key_centroid, delta,
-				h.cfg, false)
+				&h.cfg, false)
 			rotated += 1
 		}
 	}
 	for i in 0 .. h.recalled.len {
 		delta := h.recalled[i].frame_pos - h.recalled[i].true_pos
 		if math.abs(delta) > 1e-9 && h.recalled[i].key.len > 0 {
-			h.recalled[i].key = rope_rotate_half_cfg(h.recalled[i].key, delta, h.cfg, false)
+			h.recalled[i].key = rope_rotate_half_cfg(h.recalled[i].key, delta, &h.cfg, false)
 			rotated += 1
 		}
 	}
 	for i in 0 .. h.bridge.len {
 		delta := h.bridge[i].frame_pos - h.bridge[i].true_pos
 		if math.abs(delta) > 1e-9 && h.bridge[i].key.len > 0 {
-			h.bridge[i].key = rope_rotate_half_cfg(h.bridge[i].key, delta, h.cfg, false)
+			h.bridge[i].key = rope_rotate_half_cfg(h.bridge[i].key, delta, &h.cfg, false)
 			rotated += 1
 		}
 	}
 	for i in 0 .. h.window.len {
 		delta := h.window[i].frame_pos - h.window[i].true_pos
 		if math.abs(delta) > 1e-9 && h.window[i].key.len > 0 {
-			h.window[i].key = rope_rotate_half_cfg(h.window[i].key, delta, h.cfg, false)
+			h.window[i].key = rope_rotate_half_cfg(h.window[i].key, delta, &h.cfg, false)
 			rotated += 1
 		}
 	}
@@ -714,7 +714,9 @@ pub fn (mut c SgfOrbitalController) write_turn(conv_id string, turn_idx int, tur
 				if mut prev_rec := c.store.retrieve(prev_key) {
 					prev_rec.metadata['retired'] = 'true'
 					prev_rec.metadata['superseded_by'] = key
-					c.store.store(prev_rec) or {}
+					c.store.store(prev_rec) or {
+						eprintln('[sgf_orbital] WARN: failed to persist retired record ${prev_key}: ${err}')
+					}
 				}
 			}
 			c.entity_latest[ent_map_key] = key
@@ -819,6 +821,7 @@ pub fn (mut c SgfOrbitalController) recall_for_prompt(conv_id string, prompt str
 	}
 
 	mut out := []OrbitalRecallCandidate{cap: pool.len}
+	mut doc_ent_set := map[string]bool{}
 	for rec in pool {
 		idf_score := if c.doc_count > 0 {
 			idf_lexical_score(q_tokens, rec.content, c.doc_freq, c.doc_count)
@@ -832,7 +835,7 @@ pub fn (mut c SgfOrbitalController) recall_for_prompt(conv_id string, prompt str
 		if q_entities.len > 0 {
 			doc_entities := extract_code_entities(rec.content)
 			if doc_entities.len > 0 {
-				mut doc_ent_set := map[string]bool{}
+				doc_ent_set.clear()
 				for de in doc_entities {
 					doc_ent_set[de] = true
 				}
@@ -869,7 +872,7 @@ pub fn (mut c SgfOrbitalController) recall_for_prompt(conv_id string, prompt str
 	return out
 }
 
-pub fn (mut c SgfOrbitalController) run_turn_lifecycle(mut field SgfHeadField, conv_id string, turn_idx int, system_prompt string, prompt string, is_followup bool, rehydrate RehydrateFn) int {
+pub fn (mut c SgfOrbitalController) run_turn_lifecycle(mut field SgfHeadField, conv_id string, _turn_idx int, system_prompt string, prompt string, is_followup bool, rehydrate RehydrateFn) int {
 	field.recalled.clear()
 	window_start_pos := if field.window.len > 0 {
 		i64(field.window[0].true_pos)

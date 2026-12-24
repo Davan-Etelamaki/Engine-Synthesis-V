@@ -736,7 +736,7 @@ fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
 	return sanitize_agent_history_text(s.original_goal, 200)
 }
 
-fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
+fn build_inspect_visual_attachments(s &ImageAgentSession, outcome &ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
 	goal := latest_agent_user_goal_locked(s)
 	if outcome.preview_layer_id == 'sweep' && outcome.extra_visuals.len > 0 {
 		lead := if goal.len > 0 {

@@ -88,7 +88,7 @@ fn bootstrap_flag_or_env(flag string, env_key string) string {
 	return os.getenv(env_key).trim_space()
 }
 
-fn run_verify_mtp_mode(snap config.RuntimeConfig) {
+fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 	if snap.model_dir.len == 0 {
 		eprintln('[engine-synthesis] --verify-mtp requires --model-dir')
 		exit(1)
@@ -98,7 +98,7 @@ fn run_verify_mtp_mode(snap config.RuntimeConfig) {
 		exit(1)
 	}
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(snap, manifest, vram_gib) or {
+	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib) or {
 		eprintln('[engine-synthesis] model build error: ${err}')
 		exit(1)
 	}
@@ -146,7 +146,7 @@ fn run_verify_mtp_mode(snap config.RuntimeConfig) {
 	prof.reset()
 }
 
-fn run_conformance_mode(cfg config.RuntimeConfig) {
+fn run_conformance_mode(cfg &config.RuntimeConfig) {
 	vec_dir := os.join_path(os.dir(os.executable()), '..', 'tests', 'conformance')
 	fallback_dir := 'tests/conformance'
 	dir := if os.is_dir(fallback_dir) { fallback_dir } else { vec_dir }
@@ -155,7 +155,8 @@ fn run_conformance_mode(cfg config.RuntimeConfig) {
 		exit(1)
 	}
 	mut all_ok := true
-	for r in results {
+	for i := 0; i < results.len; i++ {
+		r := results[i]
 		status := if r.passed { 'PASS' } else { 'FAIL' }
 		println('[conformance] ${status} ${r.vector_name} (max_err=${r.max_abs_err}, ${r.detail})')
 		if !r.passed {
@@ -225,7 +226,7 @@ fn kld_resolve_eval_ids(tokenizer_ids []u32, ref_ids []u32) []u32 {
 	return tokenizer_ids.clone()
 }
 
-fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string, kld_base_out string, kld_ref_path string) {
+fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string, kld_base_out string, kld_ref_path string) {
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
 	}
@@ -244,7 +245,7 @@ fn run_kld_mode(snap config.RuntimeConfig, dry_run bool, kld_corpus_path string,
 		exit(1)
 	}
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(snap, manifest, vram_gib) or {
+	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib) or {
 		eprintln('[engine-synthesis] --kld model build error: ${err}')
 		exit(1)
 	}
@@ -403,7 +404,7 @@ fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_by
 	return new_k, new_r, new_m, true
 }
 
-fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, sopt ServeBootstrapOptions) {
+fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, sopt &ServeBootstrapOptions) {
 	mut snap := store.snapshot()
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
@@ -447,7 +448,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			eprintln('[engine-synthesis] manifest error: ${err}')
 			exit(1)
 		}
-		is_embed_only = is_embedding_only_model(manifest.cfg)
+		is_embed_only = is_embedding_only_model(&manifest.cfg)
 		manifest_opt = manifest
 	}
 	mut total_kv_toks := config.total_context_tokens(snap)
@@ -541,7 +542,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				println('[engine-synthesis] runtime options: prefix_wait_ms=${snap.prefix_wait_ms} cjk_head_block=${snap.cjk_head_block} gdn_fp8s_mode=${snap.gdn_state_fp8s_mode} fp32_mask=0x${snap.gdn_state_fp32_mask:x}')
 			}
 			if snap.warmup && !opts.dry_run && cuda.is_cuda_enabled() {
-				warm_shapes := run_boot_warmup(mut qm, snap) or {
+				warm_shapes := run_boot_warmup(mut qm, &snap) or {
 					eprintln('[engine-synthesis] ${err}')
 					exit(1)
 				}
@@ -608,7 +609,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	os.signal_opt(.term, on_shutdown_signal) or {
 		eprintln('[engine-synthesis] warning: failed to register SIGTERM handler: ${err}')
 	}
-	mut token_store, cidr_rules, trusted_proxies := validate_and_build_security_opts(snap)
+	mut token_store, cidr_rules, trusted_proxies := validate_and_build_security_opts(&snap)
 	http_tok_file := os.getenv('ESV_HTTP_TOKEN_FILE').trim_space()
 	if http_tok_file.len > 0 {
 		raw_tok := os.read_file(http_tok_file) or {
@@ -867,8 +868,23 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	}
 	boot_sw := time.new_stopwatch()
 	mut deny_limiter := substrate.new_login_rate_limiter(120, 60)
+	mut gh_interval := snap.gpu_health_interval_s
+	mut gh_stall := snap.stall_sentinel_s
+	mut gh_exit := snap.exit_if_gpu_dead
 	handler.sched.stage_prof.nvtx.push_range('serve_loop')
 	for !shutdown_requested() {
+		loop_cfg := store.snapshot()
+		if loop_cfg.gpu_health_interval_s != gh_interval || loop_cfg.stall_sentinel_s != gh_stall
+			|| loop_cfg.exit_if_gpu_dead != gh_exit {
+			gh_interval = loop_cfg.gpu_health_interval_s
+			gh_stall = loop_cfg.stall_sentinel_s
+			gh_exit = loop_cfg.exit_if_gpu_dead
+			gpu_health = substrate.new_gpu_health_probe(gh_interval, gh_stall, gh_exit,
+				loop_cfg.fault_log_path)
+			handler.metrics.mu.@lock()
+			handler.metrics.gpu_health = gpu_health
+			handler.metrics.mu.unlock()
+		}
 		if !check_serve_watchdogs(mut gpu_health, mut lifeline, snap.lifeline_ppid) {
 			break
 		}
@@ -885,8 +901,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			eprintln('[engine-synthesis] accept() failed: ${err}')
 			continue
 		}
-		peer_ip := conn.peer_ip() or { '' }
-		if cidr_rules.len > 0 && !substrate.cidr_allows_ip(cidr_rules, peer_ip) {
+		peer_ip := conn.peer_ip() or {
+			eprintln('[engine-synthesis] warning: peer_ip() failed: ${err}')
+			''
+		}
+		live_cidrs := handler.live_cidr_rules()
+		if live_cidrs.len > 0 && !substrate.cidr_allows_ip(live_cidrs, peer_ip) {
 			if !deny_limiter.allow_attempt(peer_ip, time.now().unix()) {
 				eprintln('[engine-synthesis] warning: repeated CIDR-denied attempts from ${peer_ip}')
 			}
@@ -1023,8 +1043,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	} else {
 		0.0
 	}
+	shutdown_cfg := store.snapshot()
 	fired_alerts := hub.ingest(substrate.NodeTelemetrySample{
-		node_id:     snap.served_name
+		node_id:     shutdown_cfg.served_name
 		ts_unix:     time.now().unix()
 		tps:         avg_tps
 		vram_pct:    vram_pct
@@ -1035,17 +1056,17 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	for al in fired_alerts {
 		eprintln('[engine-synthesis] alert=${al.rule_name} node=${al.node_id} metric=${al.metric} value=${al.value:.2f} threshold=${al.threshold:.2f}')
 	}
-	replayed := hub.replay_node(snap.served_name, 0)
+	replayed := hub.replay_node(shutdown_cfg.served_name, 0)
 	if replayed.len > 0 {
 		println('[engine-synthesis] shutdown: telemetry_hub samples=${replayed.len} alerts=${fired_alerts.len}')
 	}
-	if snap.otlp_endpoint.len > 0 {
-		exported_otlp := handler.export_otlp_recent_requests(snap.otlp_endpoint) or {
+	if shutdown_cfg.otlp_endpoint.len > 0 {
+		exported_otlp := handler.export_otlp_recent_requests(shutdown_cfg.otlp_endpoint) or {
 			eprintln('[engine-synthesis] warning: OTLP export failed: ${err}')
 			0
 		}
 		if exported_otlp > 0 {
-			println('[engine-synthesis] shutdown: exported ${exported_otlp} OTLP span(s) to ${snap.otlp_endpoint}')
+			println('[engine-synthesis] shutdown: exported ${exported_otlp} OTLP span(s) to ${shutdown_cfg.otlp_endpoint}')
 		}
 	}
 	if nvml_sample.available && nvml_sample.power_w > 0.0 && avg_tps > 0.0 {
@@ -1054,9 +1075,9 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		}, avg_tps)
 		println('[engine-synthesis] shutdown: power_eff watts=${eff.total_watts:.1f} j_per_tok=${eff.joules_per_tok:.4f} tok_per_w=${eff.tok_per_watt:.2f}')
 	}
-	if snap.usage_json_path.len > 0 {
-		prev_usage := if os.is_file(snap.usage_json_path) {
-			substrate.load_usage_json(snap.usage_json_path) or {
+	if shutdown_cfg.usage_json_path.len > 0 {
+		prev_usage := if os.is_file(shutdown_cfg.usage_json_path) {
+			substrate.load_usage_json(shutdown_cfg.usage_json_path) or {
 				eprintln('[engine-synthesis] warning: usage ledger load failed: ${err}')
 				substrate.UsageLedger{}
 			}
@@ -1070,15 +1091,15 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			requests:          prev_usage.requests + run_requests
 			uptime_s:          prev_usage.uptime_s + uptime_s
 		}
-		substrate.persist_usage_json(snap.usage_json_path, usage_out) or {
+		substrate.persist_usage_json(shutdown_cfg.usage_json_path, usage_out) or {
 			eprintln('[engine-synthesis] warning: usage ledger persist failed: ${err}')
 		}
 	}
-	if snap.ledger_path.len > 0 {
-		substrate.append_ledger_jsonl(snap.ledger_path, substrate.LedgerEntry{
+	if shutdown_cfg.ledger_path.len > 0 {
+		substrate.append_ledger_jsonl(shutdown_cfg.ledger_path, substrate.LedgerEntry{
 			run_id:  'shutdown'
 			commit:  'runtime'
-			regime:  snap.prefill_profile
+			regime:  shutdown_cfg.prefill_profile
 			metric:  'uptime_s'
 			value:   f64(uptime_s)
 			passed:  true
@@ -1087,8 +1108,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			eprintln('[engine-synthesis] warning: ledger append failed: ${err}')
 		}
 	}
-	if snap.drop_cache_on_exit && snap.model_dir.len > 0 {
-		drop_rep := substrate.drop_model_dir_page_cache(snap.model_dir)
+	if shutdown_cfg.drop_cache_on_exit && shutdown_cfg.model_dir.len > 0 {
+		drop_rep := substrate.drop_model_dir_page_cache(shutdown_cfg.model_dir)
 		println('[engine-synthesis] dropped OS page cache on exit: files=${drop_rep.files_dropped} bytes=${drop_rep.bytes_dropped} errors=${drop_rep.errors}')
 	}
 	println('[engine-synthesis] shutdown: done')

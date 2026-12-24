@@ -8,18 +8,6 @@ import multimodal
 import recovery
 import time
 
-// tag_decode_page_fences tags every speculative decode page and faults the job
-// at most once; false means the caller must skip the rest of this job iteration.
-fn (mut s Scheduler) tag_decode_page_fences(job_idx int, page_ids []int, fence_epoch u64, bucket int, mut outputs []StepOutput) bool {
-	for pid in page_ids {
-		if !s.pt.tag_page_fence_epoch(pid, fence_epoch) {
-			outputs << s.fault_job(job_idx, 'kv_fence_tag', 'failed to tag page fence epoch pid=${pid}', bucket)
-			return false
-		}
-	}
-	return true
-}
-
 pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 	cfg := s.cfg_store.snapshot()
 	return s.step_batch_with_cfg(cfg)
@@ -48,12 +36,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	}
 	// Periodic cross-process GPU budget orphan reclamation (zero reservation).
 	if s.gpu_budget_ledger_ready && (s.step_counter & 63) == 0 {
-		gkey := GrantKey{
-			dev: s.gpu_budget_grant_dev
-			ino: s.gpu_budget_grant_ino
-		}
-		s.gpu_budget_ledger.execute_grant_lifecycle(s.gpu_budget_grant_pool, gkey, 0,
-			false) or {
+		gkey := GrantKey{ dev: s.gpu_budget_grant_dev, ino: s.gpu_budget_grant_ino }
+		s.gpu_budget_ledger.execute_grant_lifecycle(s.gpu_budget_grant_pool, gkey, 0, false) or {
 			eprintln('[scheduler] WARN: gpu budget orphan reclamation failed: ${err.msg()}')
 			s.counters.add_relaxed(counter_slot_policy_errors, 1)
 		}
@@ -89,7 +73,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	s.set_spec_pv_enabled(cfg.sparse_spec_enabled)
 	if s.ecu_sup.enabled && (s.decode_age_steps & 255) == 0 {
 		cg := read_cgroup_mem_stats()
-		ecu_verdict := s.apply_ecu_supervision(EcuInputSnapshot{
+		ecu_verdict := s.apply_ecu_supervision(&EcuInputSnapshot{
 			cgroup: cg
 		})
 		if ecu_verdict.pause_admissions {
@@ -382,7 +366,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 									mut j := &s.jobs[j_idx]
 									start_pos := prep_starts[pi]
 									end_pos := start_pos + common_len
-									outputs << s.finish_prefill_job(mut j, cfg, ps, start_pos, end_pos, common_len, prep_aligned[pi], bucket)
+									outputs << s.finish_prefill_job(mut j, &cfg, ps, start_pos, end_pos, common_len, prep_aligned[pi], bucket)
 									prefill_toks_step += common_len
 								}
 							}
@@ -485,7 +469,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					continue
 				}
 			}
-			outputs << s.finish_prefill_job(mut j, cfg, ps, start_pos, end_pos, take, aligned_toks, bucket)
+			outputs << s.finish_prefill_job(mut j, &cfg, ps, start_pos, end_pos, take, aligned_toks, bucket)
 			prefill_toks_step += take
 		}
 	}
@@ -499,6 +483,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	}
 
 	// Pass 2a: Prepare decode jobs (propose -> merge -> speculative KV/GDN advance)
+	empty_u32 := []u32{}
+	empty_f64 := []f64{}
+	empty_int := []int{}
+	empty_u8 := []u8{}
 	decode_t0 := time.sys_mono_now()
 	mut decode_toks_step := 0
 	mut all_dec_ids := []int{cap: dec_n}
@@ -550,7 +538,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			j.finished = true
 			j.finish_reason = 'length'
 			s.completed_jobs++
-			s.release_job_resources(*j)
+			s.release_job_resources(j)
 			outputs << StepOutput{
 				job_id:        j.id
 				finished:      true
@@ -567,11 +555,13 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		mut draft_source := draft.DraftSource.none
 		mut job_bypass_mtp := false
 		mut replay_matched := 0
-		if j.forced_draft_tokens.len > 0 {
+		job_nospec := j.decode_mode == 'nospec'
+		job_draft_on := !job_nospec && (draft_enabled || (j.decode_mode == 'spec' && !ctrl_spec_off && (dflash_active || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0 || cfg.suffix_replay_enabled)))
+		if !job_nospec && j.forced_draft_tokens.len > 0 {
 			draft_tokens = j.forced_draft_tokens.clone()
-			j.forced_draft_tokens = []u32{}
+			j.forced_draft_tokens.clear()
 			draft_source = .replay
-		} else if draft_enabled && batch_suppress_spec && j.loop_passes == 1 {
+		} else if job_draft_on && batch_suppress_spec && j.loop_passes == 1 {
 			// Multi-lane decode: batch normal lanes into one forward_batch_fn call
 			// instead of serializing per-lane speculation. Only peel off a lane for
 			// proven high-confidence long literal context replay (>= 16 matched tokens),
@@ -617,8 +607,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						replay_skip_mtp:      cfg.replay_skip_mtp
 						suffix_policy_active: policy_ok
 					}
-					peel_mtp := if s.forward_fn != none { j.last_mtp_tokens } else { []u32{} }
-					merged_peel := draft.merge_drafts(peel_mtp, []u32{}, sm.draft, peel_state)
+					peel_mtp := if s.forward_fn != none { j.last_mtp_tokens } else { empty_u32 }
+					merged_peel := draft.merge_drafts(peel_mtp, empty_u32, sm.draft, peel_state)
 					if merged_peel.used_replay && merged_peel.tokens.len > 0 {
 						draft_tokens = merged_peel.tokens
 						used_replay = true
@@ -627,7 +617,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					}
 				}
 			}
-		} else if draft_enabled {
+		} else if job_draft_on {
 			is_dflash := cfg.draft_mode == 'dflash'
 			if !is_dflash && j.adapt_bypass_steps > 0 {
 				j.adapt_bypass_steps--
@@ -656,12 +646,12 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 			replay_matched = sm.matched
 			mtp_cand := if skip_mtp || job_bypass_mtp {
-				[]u32{}
+				empty_u32
 			} else if s.forward_fn != none {
 				j.last_mtp_tokens
 			} else {
 				// No live forward backend: propose no MTP tokens rather than fabricating them.
-				[]u32{}
+				empty_u32
 			}
 			min_gs := if cfg.min_gs_draft_len > 0 { cfg.min_gs_draft_len } else { 3 }
 			mut has_gs_multitok_match := false
@@ -780,7 +770,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						}
 						session_cand := draft.DraftCandidate{
 							kind:       .session
-							tokens:     []u32{}
+							tokens:     empty_u32
 							confidence: 0.0
 						}
 						sel := s.spec_ctrl.select_candidate_policy(dec_n, neural_cand, suffix_cand,
@@ -789,7 +779,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 							bypass_threshold: cfg.hybrid_tokens
 							min_confidence:   0.25
 							eos_tokens:       j.stop_tokens
-						}, s.smart_tree.enabled, int(last_tok), none, []f64{}, []f64{}, 0, 0.0, 0.0,
+						}, s.smart_tree.enabled, int(last_tok), none, empty_f64, empty_f64, 0, 0.0, 0.0,
 							0.0) or {
 							return error('select_candidate_policy failed job=${j.id}: ${err.msg()}')
 						}
@@ -803,7 +793,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
 					}
 					if spec_dec.policy == .plain || spec_dec.draft_width <= 0 {
-						draft_tokens = []u32{}
+						draft_tokens.clear()
 					} else if spec_dec.draft_width < draft_tokens.len {
 						draft_tokens = draft_tokens[..spec_dec.draft_width]
 					}
@@ -814,7 +804,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						dres := s.spec_ctrl.drafter_registry.dispatch_registered_drafter(&s.smart_tree,
 							s.spec_ctrl.base_decode_ms, s.smart_tree.enabled, draft.DrafterDispatchConfig{
 							dfly2_cfg: draft.Dfly2CrossQsaConfig{
-								tap_layers:    []int{}
+								tap_layers:    empty_int
 								graph_buckets: cfg.graph_buckets
 								zero_kv:       true
 							}
@@ -959,7 +949,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			loop_passes:        j.loop_passes
 			use_partial_kv:     use_partial
 			partial_kv_ratio:   if use_partial { s.spec_pv.partial_kv_ratio } else { f32(1.0) }
-			skip_mtp:           skip_mtp || job_bypass_mtp
+			skip_mtp:           skip_mtp || job_bypass_mtp || job_nospec
 				|| (used_template && j.tpl_extrap.streak >= 1)
 				|| (used_replay && cfg.replay_skip_mtp
 					&& (j.bandit.full_copy_streak >= 1 || replay_matched >= 16))
@@ -1053,6 +1043,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		prep_jids << p.jid
 	}
 	mut total_proposed_step := 0
+	mut acc_idxs := []int{}
 	for p in preps {
 		mut idx := s.find_job_idx(p.jid)
 		if idx < 0 {
@@ -1094,7 +1085,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			vout.accepted_count
 		}
 		if accepted > 0 {
-			mut acc_idxs := []int{cap: accepted}
+			acc_idxs.clear()
 			for ai in 0 .. accepted {
 				acc_idxs << ai
 			}
@@ -1163,14 +1154,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			remaining_budget = 0
 		}
 		if emitted.len > remaining_budget {
-			emitted = emitted[..remaining_budget].clone()
+			emitted.trim(remaining_budget)
 		}
 		kept_drafts := if emitted.len < accepted_kept { emitted.len } else { accepted_kept }
 		kept_bonus := has_bonus && emitted.len > kept_drafts
 		kept_extra := if emitted.len > extra_start {
 			emitted[extra_start..].clone()
 		} else {
-			[]u32{}
+			empty_u32
 		}
 		rewound := proposed - kept_drafts
 
@@ -1353,7 +1344,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						accepted, obs_ms)
 					s.counterfactual_evals += u64(cf_n)
 					if s.accept_drift.max_window >= 4 {
-						drifted := s.accept_drift.observe(f64(accepted) / f64(proposed)) or { false }
+						drifted := s.accept_drift.observe(f64(accepted) / f64(proposed)) or {
+							eprintln('[scheduler] WARN: accept_drift.observe failed: ${err}')
+							false
+						}
 						if drifted {
 							s.cohort_bandit.reset_all()
 						}
@@ -1406,14 +1400,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				_ = s.deferred_copies.enqueue_post_done_copy(kv.PostDecodeSnapshot{
 					chat_id:         'job_${j.id}'
 					full_tokens:     j.tokens.clone()
-					page_ids:        []int{}
-					gdn_state_bytes: []u8{}
-					indexer_bytes:   []u8{}
+					page_ids:        empty_int
+					gdn_state_bytes: empty_u8
+					indexer_bytes:   empty_u8
 					hygiene:         hygiene
 				})
 			}
 			s.completed_jobs++
-			s.release_job_resources(*j)
+			s.release_job_resources(j)
 		}
 		outputs << StepOutput{
 			job_id:          j.id
@@ -1446,46 +1440,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		s.jobs = active
 	}
 	step_now := time.sys_mono_now()
-	decode_ns := if decode_toks_step > 0 { step_now - decode_t0 } else { i64(0) }
-	if decode_toks_step > 0 {
-		s.counters.add_relaxed(counter_slot_decode_toks, u64(decode_toks_step))
-		dec_us := f64(decode_ns) / 1000.0
-		s.stage_prof.record_stage('decode_step', dec_us, decode_toks_step)
-		s.kernel_cov.record_kernel_launch('decode_verify', decode_toks_step * 16, dec_us)
-	}
-	if bucket > 0 {
-		s.kernel_cov.record_graph_hit()
-	} else if s.recovery.is_eager_fallback() {
-		s.kernel_cov.record_eager_fallback()
-	} else if prefill_toks_step > 0 || decode_toks_step > 0 {
-		s.kernel_cov.record_graph_miss()
-	}
-	s.time_share.record_step(prefill_ns, decode_ns)
-	step_ms := f32(step_now - step_t0) / f32(1e6)
-	s.last_step_ms = step_ms
-	if s.cohort_fair_enabled && (prefill_toks_step > 0 || decode_toks_step > 0) {
-		demand_rate := f64(pre_ids.len + dec_n)
-		cap_rate := f64(if decode_toks_step + prefill_toks_step / 64 > 0 {
-			decode_toks_step + prefill_toks_step / 64
-		} else {
-			1
-		})
-		dt := if step_ms > 0.001 { f64(step_ms) * 0.001 } else { 0.01 }
-		new_price := s.service_price.observe(demand_rate, cap_rate, dt) or {
-			eprintln('[scheduler] WARN: service_price observe failed: ${err.msg()}')
-			s.service_price.price()
-		}
-		if new_price < 0.0 {
-			eprintln('[scheduler] WARN: negative service_price=${new_price}')
-		}
-	}
-	if total_proposed_step < 0 {
-		eprintln('[scheduler] WARN: negative total_proposed_step=${total_proposed_step}')
-	}
-	// Retire page/node fence epochs for the completed step and drain post-decode
-	// host snapshots into the live HostChatsPool + RadixTree.
-	s.pt.advance_page_fence_epoch(s.step_counter)
-	s.radix_tree.advance_fence_epoch(s.step_counter)
-	_ = s.deferred_copies.drain_post_done_copies(mut s.host_chats, mut s.radix_tree, ps)
+	s.finalize_step_batch_epilogue(step_t0, step_now, decode_t0, prefill_ns, prefill_toks_step,
+		decode_toks_step, pre_ids.len, dec_n, bucket, total_proposed_step, ps)
 	return outputs
 }

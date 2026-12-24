@@ -361,14 +361,15 @@ fn test_d2_14_multi_family_vision_towers_and_mmproj_discovery() {
 
 	// Invariant: grid_t * merged_h * merged_w == total_tokens and respects max_grid_tokens.
 	qspec := vision_tower_spec_for(.qwen_vl)
-	gt, gh, gw, tot := compute_vision_grid_tokens(qspec, 448, 448, 1) or { panic('${err}') }
+	gt, gh, gw, tot := compute_vision_grid_tokens(&qspec, 448, 448, 1) or { panic('${err}') }
 	assert gt == 1 && gh == 16 && gw == 16 && tot == gt * gh * gw
 
 	// Adversarial/sabotage: zero dims & exceeding max_grid_tokens must fail.
-	if _, _, _, _ := compute_vision_grid_tokens(qspec, 0, 448, 1) {
+	if _, _, _, _ := compute_vision_grid_tokens(&qspec, 0, 448, 1) {
 		assert false, 'zero width must fail'
 	}
-	if _, _, _, _ := compute_vision_grid_tokens(vision_tower_spec_for(.gemma4_v), 8192, 8192, 4) {
+	g4_spec := vision_tower_spec_for(.gemma4_v)
+	if _, _, _, _ := compute_vision_grid_tokens(&g4_spec, 8192, 8192, 4) {
 		assert false, 'exceeding max_grid_tokens must fail'
 	}
 
@@ -715,10 +716,11 @@ fn test_d5_18_multi_vendor_backends_guards_simd_and_peer_graphs() {
 	sm120 := select_runtime_backend(120)
 	validate_seismic_plan(SeismicKernelPlan{
 		op: .gemv_quant, tile_m: 16, tile_n: 8, tile_k: 64, smem_bytes: 65536, requires_fp8: true, requires_nvfp4: true
-	}, sm120) or { panic('valid sm120 seismic plan failed: ${err}') }
+	}, &sm120) or { panic('valid sm120 seismic plan failed: ${err}') }
+	sm89 := select_runtime_backend(89)
 	if _ := validate_seismic_plan(SeismicKernelPlan{
 		op: .gemv_quant, tile_m: 16, tile_n: 8, tile_k: 64, smem_bytes: 65536, requires_nvfp4: true
-	}, select_runtime_backend(89)) {
+	}, &sm89) {
 		assert false, 'NVFP4 Seismic plan must be rejected on sm_89'
 	}
 	flags := build_nvrtc_flags(120, true, true) or { panic(err) }

@@ -153,7 +153,7 @@ pub mut:
 	deployed_global_scale f32
 }
 
-pub fn dispatch_streamk_quant_wht(args StreamKQuantWhtArgs, stream cuda.Stream) int {
+pub fn dispatch_streamk_quant_wht(args &StreamKQuantWhtArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -209,7 +209,7 @@ pub fn dispatch_streamk_quant_wht(args StreamKQuantWhtArgs, stream cuda.Stream) 
 	return 0
 }
 
-pub fn dispatch_ranked_scan_kdtree(args RankedScanKdTreeArgs, stream cuda.Stream) int {
+pub fn dispatch_ranked_scan_kdtree(args &RankedScanKdTreeArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -284,11 +284,11 @@ pub fn (m &Qwen4ExpModel) streamk_scan_step_dispatch(rows int, seq_len int, is_p
 	}
 	sk_mode := if m.cfg.lora_spec.len > 0 && m.cfg.kv_codec == 'streamk_lora_wht' { 1 } else { 0 }
 	scan_mode := if !is_prefill && seq_len > 0 && m.cfg.kv_codec == 'ranked_scan_kdtree' { 1 } else { 0 }
-	_ = dispatch_streamk_quant_wht(StreamKQuantWhtArgs{
+	_ = dispatch_streamk_quant_wht(&StreamKQuantWhtArgs{
 		mode: sk_mode
 		x:    m.act.normed
 	}, m.streams.compute)
-	_ = dispatch_ranked_scan_kdtree(RankedScanKdTreeArgs{
+	_ = dispatch_ranked_scan_kdtree(&RankedScanKdTreeArgs{
 		mode: scan_mode
 	}, m.streams.compute)
 }

@@ -1,0 +1,357 @@
+// Runtime behavioral propagation tests for W-AUDIT-2 LLM API, sampling,
+// regex-to-GBNF, seed determinism, min_tokens, logprobs, n/best_of, audio
+// fail-closed, video_fps/image detail, embeddings base64, and responses metadata.
+module server
+
+import cognition
+import config
+import draft
+import encoding.base64
+import kv
+import math
+import net.http
+import os
+import scheduler
+
+fn lpw_emit_param_receipt(name string, test_name string) {
+	dir := os.getenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+	if dir.len == 0 {
+		return
+	}
+	os.mkdir_all(dir) or { panic('failed to create receipt dir ${dir}: ${err}') }
+	path := os.join_path(dir, 'llm_param_wiring.receipt')
+	mut f := os.open_append(path) or { panic('failed to open receipt ${path}: ${err}') }
+	f.writeln('PASS|param_prop|${name}|${test_name}') or {
+		f.close()
+		panic('failed to write receipt ${path}: ${err}')
+	}
+	f.close()
+}
+
+fn make_wiring_test_handler(infer_fn ?InferenceHook) (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		max_seq_len: 4096
+		page_size:   64
+	})
+	mut pt := kv.new_page_table(32, 64, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run:  true
+		infer_fn: infer_fn
+	})
+	h.vocab_strs = ['<pad>', 'hello', 'world', 'forbidden', 'ok']
+	return cs, h
+}
+
+fn wiring_post(path string, body string) http.Request {
+	return http.Request{
+		method: .post
+		url:    path
+		data:   body
+	}
+}
+
+fn wiring_get(path string) http.Request {
+	return http.Request{
+		method: .get
+		url:    path
+	}
+}
+
+fn test_decode_mode_nospec_suppresses_drafting_in_scheduler() {
+	m := decode_json_object('{"decode_mode":"nospec","min_tokens":5}') or { panic(err) }
+	ex := parse_request_budget_extras(m, map[int]f32{}, false, 0) or { panic(err) }
+	assert ex.decode_mode == 'nospec'
+	assert ex.min_tokens == 5
+
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		page_size:     64
+		max_seq_len:   2048
+		draft_mode:    'ngram'
+		hybrid_tokens: 4
+		draft_tokens:  4
+	})
+	mut pt := kv.new_page_table(32, 64, true, true)
+	gs := draft.new_mmap_store('', 64)
+	mut sched := scheduler.new_scheduler(cs, &gs, &pt)
+	mut seen_draft_lens := []int{}
+	mut seen_skip_mtp := []bool{}
+	mut dl_ptr := &seen_draft_lens
+	mut sm_ptr := &seen_skip_mtp
+	sched.set_forward_fn(fn [mut dl_ptr, mut sm_ptr] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		if !inp.is_prefill {
+			unsafe {
+				*dl_ptr << inp.draft_tokens.len
+				*sm_ptr << inp.skip_mtp
+			}
+		}
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: 0
+			next_token:     u32(7)
+			finished:       false
+		}
+	})
+	jid := sched.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3, 4]
+		max_new_tokens: 4
+		decode_mode:    'nospec'
+		top_k:          1
+		temperature:    f32(0.8)
+	}) or { panic(err) }
+	sched.set_job_decode_mode(jid, 'nospec')
+	// Force draft tokens on the job to prove nospec suppresses even forced drafts.
+	for mut j in sched.jobs {
+		if j.id == jid {
+			j.forced_draft_tokens = [u32(10), 11, 12]
+		}
+	}
+	// Step 1: prefill; Step 2: decode
+	_ = sched.step_batch() or { panic(err) }
+	_ = sched.step_batch() or { panic(err) }
+	assert seen_draft_lens.len > 0
+	assert seen_draft_lens[0] == 0, 'nospec must force draft_w=0, got ${seen_draft_lens[0]}'
+	assert seen_skip_mtp[0] == true, 'nospec must set skip_mtp=true'
+	lpw_emit_param_receipt('llm.decode_mode_nospec_scheduler', 'test_decode_mode_nospec_suppresses_drafting_in_scheduler')
+}
+
+fn test_submit_req_top_k_1_is_greedy_and_sampling_fields() {
+	req := scheduler.SubmitReq{
+		prompt_tokens: [u32(1), 2]
+		temperature:   f32(0.8)
+		top_p:         f32(0.9)
+		top_k:         1
+		min_p:         f32(0.05)
+		freq_penalty:  f32(0.3)
+		pres_penalty:  f32(0.2)
+		seed:          u64(42)
+		decode_mode:   'spec'
+	}
+	sp := req.sample_params()
+	assert sp.is_greedy(), 'top_k=1 must mark SubmitReq greedy even with temperature=0.8'
+	assert sp.top_k == 1
+	assert math.abs(f64(sp.min_p) - 0.05) < 1e-5
+	assert math.abs(f64(sp.freq_penalty) - 0.3) < 1e-5
+	assert math.abs(f64(sp.pres_penalty) - 0.2) < 1e-5
+	assert sp.seed == u64(42)
+	lpw_emit_param_receipt('llm.submit_req_top_k_1_greedy', 'test_submit_req_top_k_1_is_greedy_and_sampling_fields')
+}
+
+fn test_explicit_seed_determinism_across_job_ids() {
+	s1 := compute_step_rng_seed(f32(0.8), i64(42), 1, u64(1))
+	s2 := compute_step_rng_seed(f32(0.8), i64(42), 9999, u64(1))
+	assert s1 != 0
+	assert s1 == s2, 'explicit seed=42 must produce identical step_seed across different job_ids'
+	s3 := compute_step_rng_seed(f32(0.8), i64(42), 1, u64(2))
+	assert s3 != s1, 'distinct rng_step must advance deterministic seed'
+	// Unseeded (seed = -1) diverges across job_ids
+	u1 := compute_step_rng_seed(f32(0.8), i64(-1), 1, u64(1))
+	u2 := compute_step_rng_seed(f32(0.8), i64(-1), 2, u64(1))
+	assert u1 != u2
+	// Greedy (temp <= 0) yields 0
+	assert compute_step_rng_seed(f32(0.0), i64(42), 1, u64(1)) == u64(0)
+	lpw_emit_param_receipt('llm.explicit_seed_determinism', 'test_explicit_seed_determinism_across_job_ids')
+}
+
+fn test_min_tokens_masks_eos_and_blocks_batch_bypass() {
+	stop_ids := [u32(2), u32(151645)]
+	base := {
+		10: f32(1.5)
+	}
+	// While decoded_tokens < min_tokens, EOS/stop IDs are masked to -1e9
+	masked := effective_logit_bias_with_min_tokens(base, 5, 2, stop_ids)
+	assert masked[2] <= f32(-1e8)
+	assert masked[151645] <= f32(-1e8)
+	assert masked[10] == f32(1.5)
+	// Once decoded_tokens >= min_tokens, stop IDs are no longer masked
+	unmasked := effective_logit_bias_with_min_tokens(base, 5, 5, stop_ids)
+	assert 2 !in unmasked
+	assert 151645 !in unmasked
+	// Batch eligibility routes active min_tokens lanes to single-forward
+	mut st := JobForwardState{
+		min_tokens:     5
+		decoded_tokens: 2
+	}
+	assert !batch_lane_eligible_for_multi(&st)
+	st.decoded_tokens = 5
+	assert batch_lane_eligible_for_multi(&st)
+	lpw_emit_param_receipt('llm.min_tokens_eos_mask_and_batch', 'test_min_tokens_masks_eos_and_blocks_batch_bypass')
+}
+
+fn test_guided_regex_and_structured_outputs_regex_compile_to_gbnf() {
+	m1 := decode_json_object('{"guided_regex":"[0-9]+"}') or { panic(err) }
+	g1_src := extract_grammar_spec(m1) or { panic(err) }
+	g1 := cognition.parse_gbnf(g1_src) or { panic('parse_gbnf failed for `${g1_src}`: ${err}') }
+	mut st := g1.new_state()
+	for b in '12345'.bytes() {
+		st = g1.advance_byte(st, b) or { panic('expected digit match') }
+	}
+	assert g1.is_complete(st)
+	mut st_bad := g1.new_state()
+	if _ := g1.advance_byte(st_bad, `a`) {
+		assert false, 'expected [0-9]+ grammar to reject "a"'
+	}
+
+	m2 := decode_json_object('{"structured_outputs":{"regex":"(yes|no)"}}') or { panic(err) }
+	g2_src := extract_grammar_spec(m2) or { panic(err) }
+	g2 := cognition.parse_gbnf(g2_src) or { panic(err) }
+	mut st2 := g2.new_state()
+	for b in 'yes'.bytes() {
+		st2 = g2.advance_byte(st2, b) or { panic('expected yes match') }
+	}
+	assert g2.is_complete(st2)
+
+	// Invalid regex fails closed
+	mbad := decode_json_object('{"guided_regex":"[unclosed"}') or { panic(err) }
+	if _ := extract_grammar_spec(mbad) {
+		assert false, 'expected malformed guided_regex to fail closed'
+	}
+	lpw_emit_param_receipt('llm.guided_regex_gbnf', 'test_guided_regex_and_structured_outputs_regex_compile_to_gbnf')
+}
+
+fn test_audio_input_fails_closed_400_across_endpoints() {
+	_, mut h := make_wiring_test_handler(fn (_ []u32, _ cognition.SamplerParams, _ cognition.LoopDecision) InferenceResult {
+		return InferenceResult{
+			chunks:            ['ok']
+			completion_tokens: 1
+		}
+	})
+	// 1. /v1/chat/completions with input_audio
+	r_chat := h.handle_chat_completions(wiring_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}]}'))
+	assert r_chat.status_code == 400
+	assert r_chat.body.contains('unsupported_feature')
+
+	// 2. /v1/responses with audio_url
+	r_resp := h.handle_responses(wiring_post('/v1/responses', '{"model":"test-model","input":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"https://example.com/a.wav"}}]}]}'))
+	assert r_resp.status_code == 400
+	assert r_resp.body.contains('unsupported_feature')
+
+	// 3. Anthropic parser with input_audio
+	am := decode_json_object('{"messages":[{"role":"user","content":[{"type":"input_audio","source":{"type":"base64","data":"AAAA"}}]}]}') or {
+		panic(err)
+	}
+	if _, _, _ := parse_anthropic_messages_full_validated(am) {
+		assert false, 'expected Anthropic parser to reject input_audio'
+	}
+	lpw_emit_param_receipt('llm.audio_input_fail_closed_400', 'test_audio_input_fails_closed_400_across_endpoints')
+}
+
+fn test_video_fps_image_detail_and_text_logit_bias() {
+	req_m := decode_json_object('{"video_fps":5.0,"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.com/v.mp4"}},{"type":"video_url","video_fps":12.0,"video_url":{"url":"https://example.com/v2.mp4"}},{"type":"image_url","image_url":{"url":"https://example.com/i.png","detail":"low"}}]}]}') or {
+		panic(err)
+	}
+	_, media := parse_messages_with_media_validated(req_m) or { panic(err) }
+	assert media.len == 3
+	assert math.abs(f64(media[0].fps) - 5.0) < 1e-4, 'top-level video_fps must propagate'
+	assert math.abs(f64(media[1].fps) - 12.0) < 1e-4, 'part-level video_fps must override top-level'
+	assert media[2].detail == 'low', 'image_url.detail must be parsed onto MediaAttachment'
+
+	_, h := make_wiring_test_handler(none)
+	lb_m := decode_json_object('{"logit_bias":{"1":2.5,"forbidden":-50.0}}') or { panic(err) }
+	lb := h.parse_logit_bias_with_text(lb_m)
+	assert math.abs(f64(lb[1]) - 2.5) < 1e-4
+	assert math.abs(f64(lb[3]) - (-50.0)) < 1e-4, 'text key "forbidden" must resolve to vocab index 3'
+	lpw_emit_param_receipt('llm.video_fps_image_detail_text_logit_bias', 'test_video_fps_image_detail_and_text_logit_bias')
+}
+
+fn test_completions_n_best_of_stream_options_and_real_logprob_slicing() {
+	_, mut h := make_wiring_test_handler(fn (_ []u32, params cognition.SamplerParams, _ cognition.LoopDecision) InferenceResult {
+		return InferenceResult{
+			chunks:            ['seed_${params.seed}']
+			completion_tokens: 1
+		}
+	})
+	// best_of > 1 with stream=true fails closed 400
+	r_bad := h.handle_completions(wiring_post('/v1/completions', '{"model":"test-model","prompt":"hi","stream":true,"best_of":2}'))
+	assert r_bad.status_code == 400
+
+	// n=2 non-streaming returns 2 choices with indices 0 and 1
+	r_n2 := h.handle_completions(wiring_post('/v1/completions', '{"model":"test-model","prompt":"hi","n":2,"seed":10}'))
+	assert r_n2.status_code == 200
+	assert r_n2.body.contains('"index":0') && r_n2.body.contains('"index":1')
+
+	// stream_options.include_usage=false omits usage on /v1/completions stream
+	r_no_u := h.handle_completions(wiring_post('/v1/completions', '{"model":"test-model","prompt":"hi","stream":true,"stream_options":{"include_usage":false}}'))
+	assert r_no_u.status_code == 200
+	assert !r_no_u.body.contains('"usage":')
+
+	// Buffered streaming /v1/chat/completions n=2 emits both choice indices
+	r_chat_n2 := h.handle_chat_completions(wiring_post('/v1/chat/completions', '{"model":"test-model","stream":true,"n":2,"messages":[{"role":"user","content":"hi"}]}'))
+	assert r_chat_n2.status_code == 200
+	assert r_chat_n2.body.contains('"index":0') && r_chat_n2.body.contains('"index":1')
+
+	// Real logprob cursor slicing preserves non-zero logprobs across chunks
+	real_lps := [
+		TokenLogprob{ token_id: 1, logprob: f32(-0.25) },
+		TokenLogprob{ token_id: 2, logprob: f32(-1.75) },
+	]
+	mut cur := 0
+	s0, c1 := h.slice_real_logprobs_for_chunk(real_lps, cur, 'a', false)
+	cur = c1
+	s1, _ := h.slice_real_logprobs_for_chunk(real_lps, cur, 'b', true)
+	assert s0.len == 1 && math.abs(f64(s0[0].logprob) - (-0.25)) < 1e-5
+	assert s1.len == 1 && math.abs(f64(s1[0].logprob) - (-1.75)) < 1e-5
+	lpw_emit_param_receipt('llm.completions_n_best_of_stream_logprobs', 'test_completions_n_best_of_stream_options_and_real_logprob_slicing')
+}
+
+fn test_responses_n_reject_logprobs_prompt_cache_key_and_metadata() {
+	_, mut h := make_wiring_test_handler(fn (_ []u32, _ cognition.SamplerParams, _ cognition.LoopDecision) InferenceResult {
+		return InferenceResult{
+			chunks:            ['hello']
+			completion_tokens: 1
+		}
+	})
+	// n > 1 fails closed 400 on /v1/responses
+	r_bad_n := h.handle_responses(wiring_post('/v1/responses', '{"model":"test-model","input":"hi","n":2}'))
+	assert r_bad_n.status_code == 400
+
+	// prompt_cache_key wires into fwd_extras.sys_stash_key + logit_bias & top_logprobs parsed
+	m_prep := decode_json_object('{"model":"test-model","input":"hi","prompt_cache_key":"sess_abc","logit_bias":{"1":3.0,"forbidden":-9.0},"top_logprobs":2,"metadata":{"env":"prod","tier":"gold"}}') or {
+		panic(err)
+	}
+	prep := h.prepare_responses_prompt(m_prep, none, false) or { panic(err) }
+	assert prep.fwd_extras.sys_stash_key == 'pck:sess_abc'
+	assert prep.fwd_extras.want_logprobs
+	assert prep.fwd_extras.top_logprobs == 2
+	assert math.abs(f64(prep.fwd_extras.logit_bias[1]) - 3.0) < 1e-4
+	assert math.abs(f64(prep.fwd_extras.logit_bias[3]) - (-9.0)) < 1e-4
+	assert prep.metadata_json.contains('"env":"prod"')
+
+	// POST /v1/responses echoes metadata + output_text logprobs; GET /v1/responses/:id preserves metadata
+	r_post := h.handle_responses(wiring_post('/v1/responses', '{"model":"test-model","input":"hi","store":true,"top_logprobs":2,"metadata":{"trace":"t-123"}}'))
+	assert r_post.status_code == 200
+	assert r_post.body.contains('"metadata":{"trace":"t-123"}')
+	assert r_post.body.contains('"logprobs":[')
+	post_obj := decode_json_object(r_post.body) or { panic(err) }
+	rid := (post_obj['id'] or { panic('missing id') }).str()
+	r_get := h.handle_get_response(wiring_get('/v1/responses/${rid}'), rid)
+	assert r_get.status_code == 200
+	assert r_get.body.contains('"metadata":{"trace":"t-123"}')
+	lpw_emit_param_receipt('llm.responses_n_logprobs_cache_key_metadata', 'test_responses_n_reject_logprobs_prompt_cache_key_and_metadata')
+}
+
+fn test_embeddings_base64_and_invalid_encoding_format() {
+	vec := [f32(1.0), f32(-2.5), f32(0.25)]
+	b64 := encode_embedding_f32_base64(vec)
+	raw := base64.decode(b64)
+	assert raw.len == 12
+	for i, want in vec {
+		off := i * 4
+		bits := u32(raw[off]) | (u32(raw[off + 1]) << 8) | (u32(raw[off + 2]) << 16) | (u32(raw[off + 3]) << 24)
+		got := math.f32_from_bits(bits)
+		assert math.abs(f64(got) - f64(want)) < 1e-6
+	}
+	_, mut h := make_wiring_test_handler(none)
+	r_bad := h.handle_embeddings(wiring_post('/v1/embeddings', '{"input":"hello","encoding_format":"xml"}'))
+	assert r_bad.status_code == 400
+
+	// /v1/rerank return_documents: true includes document text & title; false omits it
+	res := [RerankResult{ index: 1, relevance_score: 0.9 }, RerankResult{ index: 0, relevance_score: 0.2 }]
+	docs := ['alpha doc', 'beta doc']
+	titles := ['', 'Beta Title']
+	with_docs := format_rerank_results_json(res, docs, titles, 2, true)
+	assert with_docs.contains('"document":{"text":"beta doc","title":"Beta Title"}')
+	assert with_docs.contains('"document":{"text":"alpha doc"}')
+	without_docs := format_rerank_results_json(res, docs, titles, 2, false)
+	assert !without_docs.contains('"document":')
+	lpw_emit_param_receipt('llm.embeddings_base64_rerank_docs', 'test_embeddings_base64_and_invalid_encoding_format')
+}

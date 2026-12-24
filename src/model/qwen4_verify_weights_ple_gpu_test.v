@@ -547,7 +547,7 @@ fn test_mtp_verify_stats_rank_and_guards() {
 	assert math.is_inf(f64(st16.v3), -1)
 
 	// fmt_stat formatting
-	line := fmt_stat('stage_probe_test', st16)
+	line := fmt_stat('stage_probe_test', &st16)
 	assert line.starts_with('[verify-mtp] stage=stage_probe_test')
 	assert line.contains('nan=2')
 	assert line.contains('rms=')
@@ -620,14 +620,14 @@ fn test_gpu_mtp_verify_single_step_and_full_matrix() {
 	}
 	bt := [i32(0), i32(1)]
 
-	top1_i8, _, top1_v_i8, top5_i8 := m.mtp_eval_single_step(MtpHypCfg{
+	top1_i8, _, top1_v_i8, top5_i8 := m.mtp_eval_single_step(&MtpHypCfg{
 		name: 'H0_int8'
 	}, streams_host, u32(42), 8, 8, bt, false) or { panic(err) }
 	assert top1_i8 >= 0 && top1_i8 < m.manifest.cfg.vocab_size
 	assert !math.is_nan(f64(top1_v_i8)) && !math.is_inf(f64(top1_v_i8), 0)
 	assert top5_i8.len == 5 && top5_i8[0] == top1_i8
 
-	top1_fp16, _, top1_v_fp16, top5_fp16 := m.mtp_eval_single_step(MtpHypCfg{
+	top1_fp16, _, top1_v_fp16, top5_fp16 := m.mtp_eval_single_step(&MtpHypCfg{
 		name:     'H11_fp16'
 		no_int8:  true
 	}, streams_host, u32(42), 8, 8, bt, false) or { panic(err) }
@@ -635,7 +635,7 @@ fn test_gpu_mtp_verify_single_step_and_full_matrix() {
 	assert !math.is_nan(f64(top1_v_fp16)) && !math.is_inf(f64(top1_v_fp16), 0)
 	assert top5_fp16.len == 5 && top5_fp16[0] == top1_fp16
 
-	top1_col, _, _, _ := m.mtp_eval_single_step(MtpHypCfg{
+	top1_col, _, _, _ := m.mtp_eval_single_step(&MtpHypCfg{
 		name:                 'H6_collapsed'
 		use_collapsed_hidden: true
 		skip_mtp_kv:          true

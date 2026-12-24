@@ -244,7 +244,7 @@ fn capture_agent_savepoint(s &ImageAgentSession) AgentSavepoint {
 	}
 }
 
-fn restore_agent_savepoint(mut s ImageAgentSession, sp AgentSavepoint) {
+fn restore_agent_savepoint(mut s ImageAgentSession, sp &AgentSavepoint) {
 	s.canvas_epoch = sp.canvas_epoch
 	s.staged = sp.staged.clone()
 	s.staged_bytes = sp.staged_bytes

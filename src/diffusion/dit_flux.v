@@ -256,7 +256,7 @@ fn flux_validate_mlp2(m FluxMlp2Weights, expected_in int, expected_out int, labe
 	flux_check_vec(m.b2, m.out_dim, '${label}.b2')!
 }
 
-fn flux_validate_double_block(b FluxDoubleBlockWeights, h int, hd int, mlp_h int, label string) ! {
+fn flux_validate_double_block(b &FluxDoubleBlockWeights, h int, hd int, mlp_h int, label string) ! {
 	flux_check_vec(b.img_mod_w, 6 * h * h, '${label}.img_mod_w')!
 	flux_check_vec(b.img_mod_b, 6 * h, '${label}.img_mod_b')!
 	flux_check_vec(b.img_qkv_w, 3 * h * h, '${label}.img_qkv_w')!
@@ -283,7 +283,7 @@ fn flux_validate_double_block(b FluxDoubleBlockWeights, h int, hd int, mlp_h int
 	flux_check_vec(b.txt_mlp_fc2_b, h, '${label}.txt_mlp_fc2_b')!
 }
 
-fn flux_validate_single_block(b FluxSingleBlockWeights, h int, hd int, mlp_h int, label string) ! {
+fn flux_validate_single_block(b &FluxSingleBlockWeights, h int, hd int, mlp_h int, label string) ! {
 	flux_check_vec(b.mod_w, 3 * h * h, '${label}.mod_w')!
 	flux_check_vec(b.mod_b, 3 * h, '${label}.mod_b')!
 	flux_check_vec(b.linear1_w, (3 * h + mlp_h) * h, '${label}.linear1_w')!
@@ -295,7 +295,7 @@ fn flux_validate_single_block(b FluxSingleBlockWeights, h int, hd int, mlp_h int
 }
 
 // new_flux_model validates FluxConfig and FluxModelWeights and returns a ready model.
-pub fn new_flux_model(cfg FluxConfig, weights FluxModelWeights) !FluxModel {
+pub fn new_flux_model(cfg &FluxConfig, weights &FluxModelWeights) !FluxModel {
 	if cfg.in_channels <= 0 || cfg.out_channels <= 0 || cfg.hidden_size <= 0 || cfg.num_heads <= 0
 		|| cfg.head_dim <= 0 {
 		return error('flux config dims must be positive')
@@ -345,21 +345,21 @@ pub fn new_flux_model(cfg FluxConfig, weights FluxModelWeights) !FluxModel {
 		return error('flux.double_blocks len ${weights.double_blocks.len} != ${cfg.num_double_blocks}')
 	}
 	for i, db in weights.double_blocks {
-		flux_validate_double_block(db, h, hd, mlp_h, 'flux.double[${i}]')!
+		flux_validate_double_block(&db, h, hd, mlp_h, 'flux.double[${i}]')!
 	}
 	if weights.single_blocks.len != cfg.num_single_blocks {
 		return error('flux.single_blocks len ${weights.single_blocks.len} != ${cfg.num_single_blocks}')
 	}
 	for i, sb in weights.single_blocks {
-		flux_validate_single_block(sb, h, hd, mlp_h, 'flux.single[${i}]')!
+		flux_validate_single_block(&sb, h, hd, mlp_h, 'flux.single[${i}]')!
 	}
 	flux_check_vec(weights.final_mod_w, 2 * h * h, 'flux.final_mod_w')!
 	flux_check_vec(weights.final_mod_b, 2 * h, 'flux.final_mod_b')!
 	flux_check_vec(weights.final_linear_w, cfg.out_channels * h, 'flux.final_linear_w')!
 	flux_check_vec(weights.final_linear_b, cfg.out_channels, 'flux.final_linear_b')!
 	return FluxModel{
-		cfg:     cfg
-		weights: weights
+		cfg:     *cfg
+		weights: *weights
 	}
 }
 
@@ -658,7 +658,7 @@ fn flux_build_pos_ids(txt_len int, patch_h int, patch_w int) []int {
 	return pos
 }
 
-fn flux_run_double_block(img_in []f32, txt_in []f32, img_len int, txt_len int, vec_silu []f32, b FluxDoubleBlockWeights, cfg FluxConfig, pos_3d []int, block_prefix string, loras &FluxLoraBundle) !([]f32, []f32) {
+fn flux_run_double_block(img_in []f32, txt_in []f32, img_len int, txt_len int, vec_silu []f32, b &FluxDoubleBlockWeights, cfg &FluxConfig, pos_3d []int, block_prefix string, loras &FluxLoraBundle) !([]f32, []f32) {
 	h := cfg.hidden_size
 	hd := cfg.head_dim
 	nh := cfg.num_heads
@@ -742,7 +742,7 @@ fn flux_run_double_block(img_in []f32, txt_in []f32, img_len int, txt_len int, v
 	return img, txt
 }
 
-fn flux_run_single_block(joint_in []f32, total_len int, vec_silu []f32, mod_cache []f32, b FluxSingleBlockWeights, cfg FluxConfig, pos_3d []int, block_prefix string, loras &FluxLoraBundle) !([]f32, []f32) {
+fn flux_run_single_block(joint_in []f32, total_len int, vec_silu []f32, mod_cache []f32, b &FluxSingleBlockWeights, cfg &FluxConfig, pos_3d []int, block_prefix string, loras &FluxLoraBundle) !([]f32, []f32) {
 	h := cfg.hidden_size
 	hd := cfg.head_dim
 	nh := cfg.num_heads
@@ -795,7 +795,7 @@ fn flux_run_single_block(joint_in []f32, total_len int, vec_silu []f32, mod_cach
 	return out, mod_vec
 }
 
-fn flux_prepare_control_hint(ctrl FluxControlInput, img_in []f32, img_len int, lat_h int, lat_w int, cfg FluxConfig) ![]f32 {
+fn flux_prepare_control_hint(ctrl FluxControlInput, img_in []f32, img_len int, lat_h int, lat_w int, cfg &FluxConfig) ![]f32 {
 	h := cfg.hidden_size
 	cw := ctrl.control_weights
 	if cw == unsafe { nil } {
@@ -886,19 +886,19 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 		if ctrl.unit.weight == 0.0 {
 			continue
 		}
-		eff_any := controlnet_effective_weight(ctrl.unit, step_frac, 0, total_blocks)
+		eff_any := controlnet_effective_weight(&ctrl.unit, step_frac, 0, total_blocks)
 		if eff_any == 0.0 {
 			continue
 		}
 		ctrl_active[ci] = true
-		mut c_img := flux_prepare_control_hint(ctrl, img, img_len, lat_h, lat_w, cfg)!
+		mut c_img := flux_prepare_control_hint(ctrl, img, img_len, lat_h, lat_w, &cfg)!
 		mut c_txt := txt.clone()
 		cw := ctrl.control_weights
 		for bi := 0; bi < cfg.num_double_blocks; bi++ {
 			if bi < cw.double_blocks.len {
-				c_img, c_txt = flux_run_double_block(c_img, c_txt, img_len, txt_len, vec_silu, cw.double_blocks[bi], cfg, pos_3d, 'control_double.${bi}', loras)!
+				c_img, c_txt = flux_run_double_block(c_img, c_txt, img_len, txt_len, vec_silu, &cw.double_blocks[bi], &cfg, pos_3d, 'control_double.${bi}', loras)!
 			}
-			eff_w := controlnet_effective_weight(ctrl.unit, step_frac, bi, total_blocks)
+			eff_w := controlnet_effective_weight(&ctrl.unit, step_frac, bi, total_blocks)
 			if eff_w > 0.0 && bi < cw.double_proj_w.len {
 				res := flux_linear(c_img, cw.double_proj_w[bi], cw.double_proj_b[bi], img_len, h, h, ctrl.control_lora['double_proj.${bi}'] or { []RuntimeLoraLayer{} })!
 				ctrl_double_res[bi] << res
@@ -906,7 +906,7 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 			}
 		}
 		for si := 0; si < cfg.num_single_blocks; si++ {
-			eff_w := controlnet_effective_weight(ctrl.unit, step_frac, cfg.num_double_blocks + si, total_blocks)
+			eff_w := controlnet_effective_weight(&ctrl.unit, step_frac, cfg.num_double_blocks + si, total_blocks)
 			if eff_w > 0.0 && si < cw.single_proj_w.len {
 				res := flux_linear(c_img, cw.single_proj_w[si], cw.single_proj_b[si], img_len, h, h, ctrl.control_lora['single_proj.${si}'] or { []RuntimeLoraLayer{} })!
 				ctrl_single_res[si] << res
@@ -916,7 +916,7 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	}
 
 	for bi, db in m.weights.double_blocks {
-		img, txt = flux_run_double_block(img, txt, img_len, txt_len, vec_silu, db, cfg, pos_3d, 'double_blocks.${bi}', loras)!
+		img, txt = flux_run_double_block(img, txt, img_len, txt_len, vec_silu, &db, &cfg, pos_3d, 'double_blocks.${bi}', loras)!
 		if ctrl_double_res[bi].len > 0 {
 			accumulate_control_residuals_f32(mut img, ctrl_double_res[bi], ctrl_double_w[bi])!
 		}
@@ -928,7 +928,7 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	copy(mut joint[txt_len * h..], img)
 	mut shared_mod := []f32{}
 	for si, sb in m.weights.single_blocks {
-		joint, shared_mod = flux_run_single_block(joint, total_len, vec_silu, shared_mod, sb, cfg, pos_3d, 'single_blocks.${si}', loras)!
+		joint, shared_mod = flux_run_single_block(joint, total_len, vec_silu, shared_mod, &sb, &cfg, pos_3d, 'single_blocks.${si}', loras)!
 		if ctrl_single_res[si].len > 0 {
 			mut img_slice := joint[txt_len * h..].clone()
 			accumulate_control_residuals_f32(mut img_slice, ctrl_single_res[si], ctrl_single_w[si])!
@@ -1077,7 +1077,7 @@ fn flux_bilin_resize_chw(src []f32, c int, sh int, sw int, dh int, dw int) []f32
 }
 
 // generate_txt2img runs stateless text-to-image generation and encodes the image in memory.
-pub fn (mut p FluxPipeline) generate_txt2img(req ImageGenRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
+pub fn (mut p FluxPipeline) generate_txt2img(req &ImageGenRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
 	p.require_components()!
 	lat_w, lat_h := p.validate_target_dims(req.width, req.height)!
 	lat_c := p.model.cfg.in_channels / 4
@@ -1112,7 +1112,7 @@ fn flux_sigma_blend_init(src_lat []f32, noise []f32, scheduler SchedulerKind, st
 }
 
 // generate_img2img runs stateless image-to-image denoising starting from a base64-encoded image.
-pub fn (mut p FluxPipeline) generate_img2img(req ImageEditRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
+pub fn (mut p FluxPipeline) generate_img2img(req &ImageEditRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
 	p.require_components()!
 	if !is_finite_f32(req.strength) || req.strength <= 0.0 || req.strength > 1.0 {
 		return error('flux img2img strength must be finite in (0.0, 1.0]')
@@ -1130,7 +1130,7 @@ pub fn (mut p FluxPipeline) generate_img2img(req ImageEditRequest, loras &FluxLo
 }
 
 // generate_inpaint runs masked latent inpainting compositing preserved source regions with denoised output.
-pub fn (mut p FluxPipeline) generate_inpaint(req ImageEditRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
+pub fn (mut p FluxPipeline) generate_inpaint(req &ImageEditRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
 	p.require_components()!
 	if req.mask_b64.trim_space().len == 0 {
 		return error('flux inpaint requires non-empty mask_b64')
@@ -1168,7 +1168,7 @@ pub fn (mut p FluxPipeline) generate_inpaint(req ImageEditRequest, loras &FluxLo
 }
 
 // generate_hires_refine executes a base txt2img pass followed by latent bilinear upscale and second-pass refinement.
-pub fn (mut p FluxPipeline) generate_hires_refine(req ImageGenRequest, refine_width int, refine_height int, refine_steps int, denoise f32, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
+pub fn (mut p FluxPipeline) generate_hires_refine(req &ImageGenRequest, refine_width int, refine_height int, refine_steps int, denoise f32, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
 	p.require_components()!
 	base_lw, base_lh := p.validate_target_dims(req.width, req.height)!
 	ref_lw, ref_lh := p.validate_target_dims(refine_width, refine_height)!

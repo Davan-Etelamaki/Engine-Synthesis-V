@@ -9,7 +9,7 @@ const nc_dsa_page_version = u32(2)
 const nc_dsa_page_hdr_bytes = 44
 const nc_dsa_page_flag_pending_mtp_h = u32(1)
 
-fn nc_gdp_layer_strides(cfg loader.ModelConfig) (u64, u64, u64, u64) {
+fn nc_gdp_layer_strides(cfg &loader.ModelConfig) (u64, u64, u64, u64) {
 	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
 	gdp_dk := if cfg.gdp_qk_head_dim > 0 { cfg.gdp_qk_head_dim } else { 128 }
 	gdp_dv := if cfg.gdp_v_head_dim > 0 { cfg.gdp_v_head_dim } else { 64 }
@@ -55,7 +55,7 @@ fn nc_dsa_layer_count(m &Qwen4ExpModel) int {
 	return 0
 }
 
-fn nc_dsa_row_bytes(cfg loader.ModelConfig, dsa_use_fp8 bool) (u64, u64, u64, u64) {
+fn nc_dsa_row_bytes(cfg &loader.ModelConfig, dsa_use_fp8 bool) (u64, u64, u64, u64) {
 	kv_heads := if cfg.num_key_value_heads > 0 { cfg.num_key_value_heads } else { 1 }
 	hd := if cfg.head_dim > 0 { cfg.head_dim } else { 256 }
 	dsa_hd := if cfg.dsa_head_dim > 0 { cfg.dsa_head_dim } else { 128 }
@@ -66,7 +66,7 @@ fn nc_dsa_row_bytes(cfg loader.ModelConfig, dsa_use_fp8 bool) (u64, u64, u64, u6
 	return kv_row_bytes, idx_k_row_bytes, kv_scale_row_bytes, idx_k_scale_row_bytes
 }
 
-fn nc_mtp_pending_h_bytes(cfg loader.ModelConfig) u64 {
+fn nc_mtp_pending_h_bytes(cfg &loader.ModelConfig) u64 {
 	h := if cfg.hidden_size > 0 { cfg.hidden_size } else { 0 }
 	return u64(h) * 2
 }
@@ -149,7 +149,7 @@ fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, int, boo
 		return error('nc_dsa_page: invalid header fields ps=${page_size} n_dsa=${n_dsa} fp8=${fp8_flag} mtp_rows=${mtp_rows} flags=${flags}')
 	}
 	has_pending_mtp_h := (flags & nc_dsa_page_flag_pending_mtp_h) != 0
-	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
+	pend_h_bytes := nc_mtp_pending_h_bytes(&m.manifest.cfg)
 	if has_pending_mtp_h && (pend_h_bytes == 0 || mtp_rows != page_size - 1) {
 		return error('nc_dsa_page: invalid pending_mtp_h flag mtp_rows=${mtp_rows} ps=${page_size} pend_h_bytes=${pend_h_bytes}')
 	}
@@ -165,7 +165,7 @@ fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, int, boo
 	ik_rb := u64(nc_get_u32_le(data, 24))
 	kvs_rb := u64(nc_get_u32_le(data, 28))
 	iks_rb := u64(nc_get_u32_le(data, 32))
-	exp_kv, exp_ik, exp_kvs, exp_iks := nc_dsa_row_bytes(m.manifest.cfg, dsa_use_fp8)
+	exp_kv, exp_ik, exp_kvs, exp_iks := nc_dsa_row_bytes(&m.manifest.cfg, dsa_use_fp8)
 	if kv_rb != exp_kv || ik_rb != exp_ik || kvs_rb != exp_kvs || iks_rb != exp_iks {
 		return error('nc_dsa_page: row bytes mismatch')
 	}
@@ -184,7 +184,7 @@ fn (m &Qwen4ExpModel) nc_gdp_milestone_bytes() u64 {
 		|| m.nc.gdp_conv_k.len == 0 || m.nc.gdp_conv_v.len == 0 {
 		return 0
 	}
-	cq_b, ck_b, cv_b, ssm_b := nc_gdp_layer_strides(m.manifest.cfg)
+	cq_b, ck_b, cv_b, ssm_b := nc_gdp_layer_strides(&m.manifest.cfg)
 	return u64(n_gdp) * (cq_b + ck_b + cv_b + ssm_b)
 }
 
@@ -204,7 +204,7 @@ fn (m &Qwen4ExpModel) collect_nc_gdp_milestone_transfers(slot int, host_buf void
 		|| m.nc.gdp_conv_v[slot].len < n_gdp || m.nc.gdp_ssm_state[slot].len < n_gdp {
 		return error('nc_gdp_milestone: slot ${slot} layer buffer len < n_gdp=${n_gdp}')
 	}
-	cq_b, ck_b, cv_b, ssm_b := nc_gdp_layer_strides(m.manifest.cfg)
+	cq_b, ck_b, cv_b, ssm_b := nc_gdp_layer_strides(&m.manifest.cfg)
 	mut dsts := []voidptr{cap: n_gdp * 4}
 	mut srcs := []voidptr{cap: n_gdp * 4}
 	mut sizes := []u64{cap: n_gdp * 4}
@@ -332,7 +332,7 @@ fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, page_si
 	dsa_use_fp8 := m.nc.dsa_use_fp8
 	mut mtp_rows := 0
 	mut has_pending_mtp_h := false
-	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
+	pend_h_bytes := nc_mtp_pending_h_bytes(&m.manifest.cfg)
 	if m.nc.mtp.active {
 		mtp_len := if sid < m.nc.mtp_dsa_kv_lens.len { m.nc.mtp_dsa_kv_lens[sid] } else { 0 }
 		// Only the two invariant-preserving coverage shapes are cacheable:
@@ -369,7 +369,7 @@ fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, page_si
 			has_pending_mtp_h = true
 		}
 	}
-	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(m.manifest.cfg, dsa_use_fp8)
+	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(&m.manifest.cfg, dsa_use_fp8)
 	payload_bytes := nc_dsa_page_payload_bytes(n_dsa, page_size, mtp_rows, has_pending_mtp_h,
 		pend_h_bytes, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb)
 	total_bytes := u64(nc_dsa_page_hdr_bytes) + payload_bytes
@@ -530,7 +530,7 @@ fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []
 	needed_pos := start_tok + page_size - 1
 	restore_mtp := m.nc.mtp.active && mtp_rows > 0
 	restore_pend_h := m.nc.mtp.active && has_pending_mtp_h
-	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
+	pend_h_bytes := nc_mtp_pending_h_bytes(&m.manifest.cfg)
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 		m.ensure_nemochonk_dsa_slot_cap(sid, needed_pos)!
 		if restore_pend_h {

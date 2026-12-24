@@ -17,7 +17,7 @@ import sync
 fn test_draft_window_runtime_rejects_invalid_geometry_and_disabled_slots() {
 	mut empty_model := model.Qwen4ExpModel{}
 	cfg := config.RuntimeConfig{}
-	new_draft_window_runtime(&empty_model, cfg, 2) or {
+	new_draft_window_runtime(&empty_model, &cfg, 2) or {
 		assert err.msg().contains('positive hidden_size')
 		{
 			mut d := DraftWindowRuntime{
@@ -670,7 +670,7 @@ fn test_pin_multimodal_failure_cancels_job_and_cleans_fwd_state() {
 	// Sync path: pinning fails because model/vision cache is unavailable; job must be cancelled
 	// and fwd_state must have zero orphaned entries.
 	_, _, _, _, _, fin_sync, _, _, _, _, _, _, _ := h.run_scheduled_request_full_meta('hello',
-		params, loop_dec, false, '', '', extras)
+		&params, loop_dec, false, '', '', &extras)
 	assert fin_sync == 'error'
 	mut sync_jobs_len := -1
 	if h.owner != unsafe { nil } {
@@ -688,8 +688,8 @@ fn test_pin_multimodal_failure_cancels_job_and_cleans_fwd_state() {
 	assert h.fwd_state.jobs.len == 0
 
 	// Stream path: same contract.
-	_, _, _, _, fin_stream, _, _, _ := h.stream_scheduled_request_with_cache('hello', params,
-		loop_dec, false, '', '', extras, fn (_ int) bool {
+	_, _, _, _, fin_stream, _, _, _ := h.stream_scheduled_request_with_cache('hello', &params,
+		loop_dec, false, '', '', &extras, fn (_ int) bool {
 		return true
 	}, fn (_ cognition.StreamDelta) bool {
 		return true

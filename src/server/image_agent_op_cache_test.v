@@ -90,7 +90,7 @@ fn test_isolated_savepoint_and_stale_render_tracker() {
 	sess.staged << ImageAgentStagedLayer{ layer_id: 'S2' }
 	sess.staged_bytes = 250
 	sess.selection_b64 = ''
-	restore_agent_savepoint(mut sess, sp)
+	restore_agent_savepoint(mut sess, &sp)
 	assert sess.canvas_epoch == 3
 	assert sess.staged.len == 1
 	assert sess.staged_bytes == 100

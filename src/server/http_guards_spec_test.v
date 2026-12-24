@@ -231,9 +231,8 @@ fn make_multi_tok_think_test_tokenizer() tokenizer.BpeTokenizer {
 fn test_init_guard_tokens_bracket_think_and_abort_text_index_zero() {
 	// 1. Bracket [THINK]/[/THINK] fallback when <think>/</think> are not single tokens (http.v:61).
 	btok := make_bracket_think_test_tokenizer()
-	btok_opt := ?tokenizer.BpeTokenizer(btok)
 	mut st_br := JobForwardState{}
-	resolve_guard_special_tokens(mut st_br, btok_opt)
+	resolve_guard_special_tokens(mut st_br, &btok)
 	assert st_br.has_tok_open_think
 	assert st_br.tok_open_think == u32(3)
 	assert st_br.has_tok_close_think

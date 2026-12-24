@@ -103,16 +103,16 @@ fn test_psi_parsing_and_bottleneck_classification() {
 		cpu_cores:               16
 		load_avg_1m:             2.0
 	}
-	assert classify_hardware_bottleneck(healthy) == .none
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&healthy) == .none
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		meminfo_ok: false
 	}) == .host_ram
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		allocatable_bytes: 0
 	}) == .host_ram
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		psi_memory: PsiPressure{
 			some_avg10: 30.0
@@ -120,15 +120,15 @@ fn test_psi_parsing_and_bottleneck_classification() {
 			available:  true
 		}
 	}) == .memory_pressure
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		gpu_vram_headroom_ratio: 0.04
 	}) == .gpu_vram
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		disk_free_bytes: u64(20) << 30
 	}) == .disk_space
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		psi_io: PsiPressure{
 			some_avg10: 35.0
@@ -136,7 +136,7 @@ fn test_psi_parsing_and_bottleneck_classification() {
 			available:  true
 		}
 	}) == .io_pressure
-	assert classify_hardware_bottleneck(HardwareResourceSnapshot{
+	assert classify_hardware_bottleneck(&HardwareResourceSnapshot{
 		...healthy
 		psi_cpu: PsiPressure{
 			some_avg10: 45.0

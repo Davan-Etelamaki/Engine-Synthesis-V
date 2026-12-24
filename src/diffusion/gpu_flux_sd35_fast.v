@@ -339,7 +339,7 @@ fn gpu_flux_forward_cfg_batched(mut w GpuModelWeights, cfg &FluxConfig, mut scra
 
 // gpu_sd35_forward_cfg_core is the canonical single-source SD3.5 forward pass for bsz==2
 // CFG (cond + uncond sharing joint MMDiT blocks and batched GEMMs/QK-RMSNorm/MLP kernels).
-fn gpu_sd35_forward_cfg_core(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params_cond GpuSd35ForwardParams, d_uncond_ctx voidptr, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, uncond_ctx_hash u64, uncond_pool_hash u64, stream cuda.Stream) ! {
+fn gpu_sd35_forward_cfg_core(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params_cond &GpuSd35ForwardParams, d_uncond_ctx voidptr, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, uncond_ctx_hash u64, uncond_pool_hash u64, stream cuda.Stream) ! {
 	cfg.validate()!
 	if params_cond.d_latent == unsafe { nil } || params_cond.d_context == unsafe { nil }
 		|| params_cond.d_pooled == unsafe { nil } || params_cond.d_out_vel == unsafe { nil }
@@ -556,7 +556,7 @@ fn gpu_sd35_forward_cfg_core(cfg &Sd35Config, mut w GpuModelWeights, mut scope G
 // gpu_sd35_forward_cfg_batched runs conditional and unconditional SD3.5 MMDiT CFG passes.
 // Uses single bsz=2 batched execution when cond_txt_len == uncond_txt_len and no dynamic
 // ControlNet is attached; otherwise falls back to two bsz=1 calls to gpu_sd35_forward_with_scope.
-fn gpu_sd35_forward_cfg_batched(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params_cond GpuSd35ForwardParams, d_uncond_ctx voidptr, uncond_txt_len int, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, stream cuda.Stream) ! {
+fn gpu_sd35_forward_cfg_batched(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params_cond &GpuSd35ForwardParams, d_uncond_ctx voidptr, uncond_txt_len int, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, stream cuda.Stream) ! {
 	if params_cond.txt_len == uncond_txt_len && params_cond.control_units.len == 0 {
 		gpu_sd35_forward_cfg_core(cfg, mut w, mut scope, params_cond, d_uncond_ctx,
 			d_uncond_pooled, d_uncond_out, kv_uncond, 0, 0, stream)!
@@ -583,7 +583,7 @@ fn gpu_sd35_forward_cfg_batched(cfg &Sd35Config, mut w GpuModelWeights, mut scop
 		in_graph:        params_cond.in_graph
 		d_t_val:         params_cond.d_t_val
 	}
-	gpu_sd35_forward_with_scope(cfg, mut w, mut scope, params_unc, stream)!
+	gpu_sd35_forward_with_scope(cfg, mut w, mut scope, &params_unc, stream)!
 }
 
 // GpuFluxStepGraph owns a request-local CUDA Graph capturing the steady Flux.1/Flux.2
@@ -1043,7 +1043,7 @@ fn (mut g GpuSd35StepGraph) free_gpu(stream cuda.Stream) {
 
 // gpu_sd35_graph_step captures (on first call or cache-key mismatch) and replays an SD3.5
 // MMDiT denoising step inside a request-local CUDA Graph. Dynamic ControlNet is rejected.
-fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, bsz int, params_cond GpuSd35ForwardParams, d_uncond_ctx voidptr, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, stream cuda.Stream) ! {
+fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, bsz int, params_cond &GpuSd35ForwardParams, d_uncond_ctx voidptr, d_uncond_pooled voidptr, d_uncond_out voidptr, kv_uncond &GpuSd35TextKvCache, stream cuda.Stream) ! {
 	if bsz != 1 && bsz != 2 {
 		return error('gpu_sd35_graph_step: invalid bsz=${bsz} (expected 1 or 2)')
 	}
@@ -1235,7 +1235,7 @@ fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &Sd35Config, mut w GpuModelWe
 		}
 		scope.reset()
 		if bsz == 1 {
-			gpu_sd35_forward_with_scope(cfg, mut w, mut scope, gp, stream) or {
+			gpu_sd35_forward_with_scope(cfg, mut w, mut scope, &gp, stream) or {
 				mut tmp_gr := cuda.Graph(unsafe { nil })
 				mut tmp_ex := cuda.GraphExec(unsafe { nil })
 				rc_ab := cuda.stream_end_capture_and_instantiate(stream, &tmp_gr, &tmp_ex)
@@ -1244,7 +1244,7 @@ fn gpu_sd35_graph_step(mut g GpuSd35StepGraph, cfg &Sd35Config, mut w GpuModelWe
 				return error('gpu_sd35_graph_step: capture body failed (${err}; abort_rc=${rc_ab})')
 			}
 		} else {
-			gpu_sd35_forward_cfg_core(cfg, mut w, mut scope, gp, d_uncond_ctx, d_uncond_pooled,
+			gpu_sd35_forward_cfg_core(cfg, mut w, mut scope, &gp, d_uncond_ctx, d_uncond_pooled,
 				g.d_uncond_out, kv_uncond, u_ctx_hash, u_pool_hash, stream) or {
 				mut tmp_gr := cuda.Graph(unsafe { nil })
 				mut tmp_ex := cuda.GraphExec(unsafe { nil })

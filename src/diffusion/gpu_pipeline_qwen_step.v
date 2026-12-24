@@ -53,7 +53,7 @@ fn resolve_denoise_sigmas_tail(sigmas []f64, denoise f32, steps int) []f64 {
 	return sigmas[start_idx..].clone()
 }
 
-fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {
+fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {
 	ps := rt.dit_cfg.patch_size
 	z_dim := rt.vae_cfg.z_dim
 	ph := lat_h / ps
@@ -256,7 +256,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 			}
 			ctrl_img := qp_normalize_control_map_rgb(&raw_ctrl_img, stage_w, stage_h,
 				enabled_units[0].resize_mode)!
-			d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, enabled_units[0],
+			u0 := enabled_units[0]
+			d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, &u0,
 				&ctrl_img, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
 				mut step_scope)!
 		} else {
@@ -293,7 +294,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 					weight:      1.0
 					resize_mode: .just_resize
 				}
-				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, fusion_unit,
+				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, &fusion_unit,
 					&blended_ctrl, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
 					mut step_scope)!
 			}
@@ -354,7 +355,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 	}
 	prompt_cache.seed_borrowed_keyed(plan.prompt, emb_patch, &plan.attribute_cutoff,
 		plan.token_merge_ratio, cond_buf, cond_hash, cond_len)
-	stage_prompt_sched := qp_compile_stage_prompt_schedule(&plan, total_steps)!
+	stage_prompt_sched := qp_compile_stage_prompt_schedule(plan, total_steps)!
 	has_prompt_switch := stage_prompt_sched.len > 1
 		|| (stage_prompt_sched.len == 1 && stage_prompt_sched[0].prompt != plan.prompt)
 
@@ -409,7 +410,10 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 		}
 		host_ref_lat = blend_reference_latents_f32(host_ref_lat, extra_lats)!
 	}
-	use_ref_adain := use_ref_req && host_ref_lat.len == lat_elems
+	if use_ref_req && host_ref_lat.len != lat_elems {
+		return error('generate_gpu: reference_guide.weight=${plan.reference_guide.weight} requires a reference latent (init_image, reference_images_b64, or prior stage latent)')
+	}
+	use_ref_adain := use_ref_req
 	cache_thresh := if plan.cache_thresh > 0.0 { f64(plan.cache_thresh) } else { 0.15 }
 	cache_interval := if plan.cache_interval > 0 { plan.cache_interval } else { 2 }
 	cache_order := if plan.cache_order >= 1 && plan.cache_order <= 4 { plan.cache_order } else { 2 }
@@ -445,7 +449,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 		interval:     cache_interval
 	}
 	mut deep_cache := if plan.cache_mode == .deepcache {
-		new_skip_branch_cache_state(deep_cfg)!
+		new_skip_branch_cache_state(&deep_cfg)!
 	} else {
 		SkipBranchCacheState{}
 	}
@@ -459,6 +463,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 		&& !use_regional && !use_ref_adain && !use_ctrl_hint
 	mut h_prev := f64(0.0)
 	mut have_prev_d := false
+	empty_f32 := []f32{}
+	mut zone_preds := [][]f32{cap: zone_entries.len}
 
 	for si := start_idx; si < sigmas.len - 1; si++ {
 		if rt.cancel_check != unsafe { nil } && rt.cancel_check() {
@@ -499,7 +505,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 					weight:      1.0
 					resize_mode: .just_resize
 				}
-				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, fusion_u,
+				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, &fusion_u,
 					&blended_step, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
 					mut step_scope)!
 				last_fun_sig = sig
@@ -612,7 +618,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 					}
 				}
 				.deepcache {
-					dec := deep_cache.begin_step(step_idx, deep_cfg)!
+					dec := deep_cache.begin_step(step_idx, &deep_cfg)!
 					if !dec.recompute {
 						qwen_dit_checked_ok(cuda.memcpy_async(d_cfg, d_cache_buf, lat_bytes,
 							cuda.cuda_memcpy_device_to_device, rt.stream), 'deepcache.hit')!
@@ -663,7 +669,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 			}
 			if use_regional {
 				base_cond_h := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'regional.base_cond')!
-				mut zone_preds := [][]f32{cap: zone_entries.len}
+				zone_preds.clear()
 				for zi, ze in zone_entries {
 					qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_model_in,
 						lat_h, lat_w, f32(sigma), ze.buf.dev_ptr, ze.length, ze.hash,
@@ -681,7 +687,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 				u_h_ref := if use_cfg {
 					qp_d2h_f32(d_uncond_vel, lat_elems, rt.stream, 'ref_adain.uncond')!
 				} else {
-					[]f32{}
+					empty_f32
 				}
 				adj_c, adj_u := qp_apply_reference_adain_flow_f32(c_h_ref, u_h_ref, lat_h_ref,
 					host_ref_lat, z_dim, lat_h * lat_w, f32(sigma), use_cfg, plan.reference_guide)!
@@ -821,16 +827,16 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 					}
 					if use_regional {
 						base_c2 := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'regional.h2_base')!
-						mut zp2 := [][]f32{cap: zone_entries.len}
+						zone_preds.clear()
 						for zi, ze in zone_entries {
 							qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_heun_in,
 								lat_h, lat_w, f32(sigma_next), ze.buf.dev_ptr, ze.length, ze.hash,
 								mut zone_kvs[zi], use_prefix_kv, true, eff_loras, eff_lora_epoch,
 								&ctrl_input, d_zone_vel, d_nf, rt.stream)!
-							zp2 << qp_d2h_f32(d_zone_vel, lat_elems, rt.stream,
+							zone_preds << qp_d2h_f32(d_zone_vel, lat_elems, rt.stream,
 								'regional.h2_zone_${zi}')!
 						}
-						bc2 := blend_regional_latents_f32(base_c2, zp2, zone_masks, z_dim, lat_h,
+						bc2 := blend_regional_latents_f32(base_c2, zone_preds, zone_masks, z_dim, lat_h,
 							lat_w)!
 						qp_h2d_f32(d_cond_vel, bc2, rt.stream, 'regional.h2_out')!
 					}
@@ -840,7 +846,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 						u_h2 := if use_cfg {
 							qp_d2h_f32(d_uncond_vel, lat_elems, rt.stream, 'ref_adain.h2_uncond')!
 						} else {
-							[]f32{}
+							empty_f32
 						}
 						ac2, au2 := qp_apply_reference_adain_flow_f32(c_h2, u_h2, lat_h2,
 							host_ref_lat, z_dim, lat_h * lat_w, f32(sigma_next), use_cfg,
@@ -1055,7 +1061,7 @@ fn blend_multi_control_maps_f32(imgs []DecodedPixels, units []ControlNetUnit, ta
 			weights[i] = 0.0
 			continue
 		}
-		eff := f64(controlnet_effective_weight(u, step_frac, 0, 1))
+		eff := f64(controlnet_effective_weight(&u, step_frac, 0, 1))
 		if !is_finite_f64(eff) || eff < 0.0 {
 			return error('blend_multi_control_maps_f32: unit[${i}] invalid effective weight ${eff}')
 		}
@@ -1112,7 +1118,7 @@ fn blend_multi_control_maps_f32(imgs []DecodedPixels, units []ControlNetUnit, ta
 	}
 }
 
-fn qp_fun_control_weights_for_step(stage WorkflowStage, num_layers int, step_frac f32) ![]f32 {
+fn qp_fun_control_weights_for_step(stage &WorkflowStage, num_layers int, step_frac f32) ![]f32 {
 	mut enabled := []ControlNetUnit{}
 	for u in stage.controlnets {
 		if u.enabled {
@@ -1126,7 +1132,7 @@ fn qp_fun_control_weights_for_step(stage WorkflowStage, num_layers int, step_fra
 	for l := 0; l < num_layers; l++ {
 		mut sum := 0.0
 		for u in enabled {
-			sum += f64(controlnet_effective_weight(u, step_frac, l, num_layers))
+			sum += f64(controlnet_effective_weight(&u, step_frac, l, num_layers))
 		}
 		if sum > 4.0 {
 			sum = 4.0

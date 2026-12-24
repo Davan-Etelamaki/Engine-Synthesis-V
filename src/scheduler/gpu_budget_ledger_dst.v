@@ -222,7 +222,9 @@ pub fn new_gpu_budget_ledger(base_dir string, pci_bus_id string, total_budget_by
 pub fn (mut l GpuBudgetLedger) close() {
 	if l.lock_fd >= 0 {
 		if l.calibration_held {
-			ofd_unlock_byte(l.lock_fd, 0) or {}
+			ofd_unlock_byte(l.lock_fd, 0) or {
+				eprintln('[gpu_budget_ledger] WARN: close() ofd_unlock_byte failed: ${err}')
+			}
 			l.calibration_held = false
 		}
 		C.close(l.lock_fd)
@@ -298,7 +300,9 @@ pub fn (l &GpuBudgetLedger) is_pool_lease_alive(pool_id int) bool {
 	}
 	acquired := ofd_try_lock_byte(probe_fd, i64(1 + pool_id)) or { return false }
 	if acquired {
-		ofd_unlock_byte(probe_fd, i64(1 + pool_id)) or {}
+		ofd_unlock_byte(probe_fd, i64(1 + pool_id)) or {
+			eprintln('[gpu_budget_ledger] WARN: is_pool_lease_alive(${pool_id}) ofd_unlock_byte failed: ${err}')
+		}
 		return false
 	}
 	return true
@@ -407,7 +411,9 @@ pub fn (mut l GpuBudgetLedger) recalibrate_reclaim_orphans() !u64 {
 		return error('calibration lease held by another process')
 	}
 	defer {
-		l.release_calibration_lease() or {}
+		l.release_calibration_lease() or {
+			eprintln('[gpu_budget_ledger] WARN: recalibrate_reclaim_orphans release_calibration_lease failed: ${err}')
+		}
 	}
 	mut reclaimed := u64(0)
 	for i in 0 .. l.pools.len {
@@ -819,11 +825,8 @@ pub fn new_broadcast_message_oracle(num_consumers int, channel_id u32) !Broadcas
 	if num_consumers <= 0 {
 		return error('num_consumers must be > 0')
 	}
-	mut seen := []map[u64]bool{len: num_consumers}
-	mut last_ok := []i64{len: num_consumers, init: -1}
-	for i in 0 .. num_consumers {
-		seen[i] = map[u64]bool{}
-	}
+	seen := []map[u64]bool{len: num_consumers}
+	last_ok := []i64{len: num_consumers, init: -1}
 	return BroadcastMessageOracle{
 		num_consumers:    num_consumers
 		channel_id:       channel_id

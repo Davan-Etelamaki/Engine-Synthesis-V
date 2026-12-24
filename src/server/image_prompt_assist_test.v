@@ -14,7 +14,7 @@ import net
 import net.http
 
 fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
-	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
 
@@ -271,8 +271,8 @@ fn test_plan_edit_sd15_undistilled_clamping_and_auto_controlnet() {
 
 	// Upstream body must carry model/arch/distilled/defaults, filter out unconfigured depth CN,
 	// advertise canny CN, and explicitly forbid unconfigured neural preprocessors.
-	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', ctx, 'studio portrait',
-		'blurry', 'change lighting to sunset', '', '', '', '', '', PromptAssistReviewCtx{})
+	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', &ctx, 'studio portrait',
+		'blurry', 'change lighting to sunset', '', '', '', '', '', &PromptAssistReviewCtx{})
 	assert body.contains('AnalogMadness_v7-EXL3-5bit.safetensors')
 	assert body.contains('is_distilled=false')
 	assert body.contains('COMPLETE VISUAL DESCRIPTION')
@@ -362,8 +362,8 @@ fn test_plan_edit_qwen_turbo_cfg_clamp_and_incompatible_cn_swap() {
 	assert qwen_ctx.cfg_scale == 1.0
 	assert qwen_ctx.scheduler == 'flow_match_turbo'
 
-	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', qwen_ctx, 'red car', '',
-		'change car color to blue', '', '', '', '', '', PromptAssistReviewCtx{})
+	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', &qwen_ctx, 'red car', '',
+		'change car color to blue', '', '', '', '', '', &PromptAssistReviewCtx{})
 	assert body.contains('Qwen-Image-2.1-Turbo-EXL3-5bit.safetensors')
 	assert body.contains('cfg_scale=1.0')
 	assert body.contains('flow_match_turbo')
@@ -448,8 +448,8 @@ fn test_plan_edit_multi_cn_manual_mask_global_auto_cn_and_loras() {
 		false, sd15_cns, loras)
 
 	// Upstream prompt advertises full toolset including LoRAs and clip_skip support.
-	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', ctx, 'scene', '',
-		'restyle scene', '', '', '', '', '', PromptAssistReviewCtx{})
+	body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', &ctx, 'scene', '',
+		'restyle scene', '', '', '', '', '', &PromptAssistReviewCtx{})
 	assert body.contains('invert_mask')
 	assert body.contains('suggested_controlnets')
 	assert body.contains('suggested_loras')
@@ -548,9 +548,9 @@ fn test_review_edit_recursive_multipass_and_dual_image_payload() {
 	}
 
 	// Dual-image multimodal payload attaches edited image first, original image second.
-	body := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', ctx, 'navy jacket',
+	body := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', &ctx, 'navy jacket',
 		'blurry', 'also add brass buttons', '', 'image/png', 'QUZURVI=', 'image/jpeg', 'QkVGT1JF',
-		rev)
+		&rev)
 	bm := (json2.decode[json2.Any](body) or { panic(err) }).as_map()
 	msgs := (bm['messages'] or { panic('missing') }).as_array()
 	sys_content := (msgs[0].as_map()['content'] or { panic('missing') }).str()
@@ -716,10 +716,10 @@ fn test_plan_and_review_ready_preprocessors_depth_gating() {
 	// Edit rules teach Qwen Union multi-mode, SD1.5/SDXL task-to-CN matching, and populate example CN when ready.
 	qwen_u_ctx := resolve_prompt_assist_model_context('Qwen-Image-2.1-Turbo-EXL3-5bit.safetensors',
 		'qwen_image_21', false, ['Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit'], [])
-	q_rules := prompt_assist_plan_edit_rules(qwen_u_ctx)
+	q_rules := prompt_assist_plan_edit_rules(&qwen_u_ctx)
 	assert q_rules.contains('all-in-one multi-mode Union ControlNet')
 	assert q_rules.contains('"suggested_controlnets":[{"model":"Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit"')
-	sdxl_rules := prompt_assist_plan_edit_rules(sdxl_depth_ctx)
+	sdxl_rules := prompt_assist_plan_edit_rules(&sdxl_depth_ctx)
 	assert sdxl_rules.contains('depth/normal for 3D geometry & lighting')
 	assert sdxl_rules.contains('guidance_end 0.50..0.75')
 	assert sdxl_rules.contains('pure object removals or drastic silhouette changes')
@@ -868,7 +868,7 @@ fn test_prompt_assist_enums_promax_manual_mask_and_bounds() {
 	assert normalize_prompt_assist_guidance_mode('bogus_mode') == ''
 
 	// Prompt rules advertise canonical enums and no legacy "standard"/"latent_nothing" values.
-	rules := prompt_assist_plan_edit_rules(base_ctx)
+	rules := prompt_assist_plan_edit_rules(&base_ctx)
 	assert rules.contains('"guidance_mode":"cfg"')
 	assert rules.contains('"nag"')
 	assert !rules.contains('"cfg_rescale"')
@@ -968,8 +968,8 @@ fn test_review_edit_max_passes_50_and_omitted_satisfied() {
 	// Default max_passes is 8; system prompt & user text report remaining passes clearly.
 	def_rev := PromptAssistReviewCtx{}
 	assert def_rev.max_passes == 8
-	body_rem := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', ctx, 'cat', '',
-		'refine fur', '', '', '', '', '', PromptAssistReviewCtx{
+	body_rem := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', &ctx, 'cat', '',
+		'refine fur', '', '', '', '', '', &PromptAssistReviewCtx{
 			pass_index: 2
 			max_passes: 5
 		})
@@ -1056,9 +1056,9 @@ fn test_plan_and_review_original_prompt_and_cn_guidance() {
 	}
 
 	// plan_edit forwards Original prompt + Instruction and does not bias template toward Canny.
-	plan_body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', ctx,
+	plan_body := build_prompt_assist_upstream_body_ex('vision-llm', 'plan_edit', &ctx,
 		'portrait of woman in red wool coat on snowy street', 'blurry', 'change coat to green', '',
-		'image/png', 'SU1H', '', '', rev)
+		'image/png', 'SU1H', '', '', &rev)
 	p_bm := (json2.decode[json2.Any](plan_body) or { panic(err) }).as_map()
 	p_msgs := (p_bm['messages'] or { panic('missing') }).as_array()
 	p_sys := (p_msgs[0].as_map()['content'] or { panic('missing') }).str()
@@ -1076,9 +1076,9 @@ fn test_plan_and_review_original_prompt_and_cn_guidance() {
 	assert p_txt.contains('Prompt: portrait of woman in red wool coat on snowy street')
 
 	// review_edit forwards Original prompt, Current pass prompt (not bare Prompt:), Instruction, and BOTH images.
-	rev_body := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', ctx,
+	rev_body := build_prompt_assist_upstream_body_ex('vision-llm', 'review_edit', &ctx,
 		'portrait of woman in dark emerald wool coat on snowy street', 'blurry',
-		'change coat to green', '', 'image/png', 'QUZURVI=', 'image/png', 'QkVGT1JF', rev)
+		'change coat to green', '', 'image/png', 'QUZURVI=', 'image/png', 'QkVGT1JF', &rev)
 	r_bm := (json2.decode[json2.Any](rev_body) or { panic(err) }).as_map()
 	r_msgs := (r_bm['messages'] or { panic('missing') }).as_array()
 	r_sys := (r_msgs[0].as_map()['content'] or { panic('missing') }).str()
@@ -1190,8 +1190,8 @@ fn test_plan_and_review_fail_closed_on_truncated_or_unclosed_think() {
 fn test_prompt_assist_reasoning_effort_none_and_empty_content_diagnostics() {
 	ctx := resolve_prompt_assist_model_context('AnalogMadness_v7-EXL3-5bit.safetensors', 'sd15',
 		false, [], [])
-	body := build_prompt_assist_upstream_body_ex('workstation', 'review_edit', ctx, 'red coat',
-		'blurry', 'change coat to emerald', '', '', '', '', '', PromptAssistReviewCtx{
+	body := build_prompt_assist_upstream_body_ex('workstation', 'review_edit', &ctx, 'red coat',
+		'blurry', 'change coat to emerald', '', '', '', '', '', &PromptAssistReviewCtx{
 			pass_index:      1
 			max_passes:      4
 			original_prompt: 'woman in red coat'
@@ -1309,8 +1309,8 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 		user_feedback: 'keep the jacket darker navy'
 	}
 	for act in ['plan_edit', 'review_edit'] {
-		b_with := build_prompt_assist_upstream_body_ex('workstation', act, ctx, 'jacket', '',
-			'update jacket', '', '', '', '', '', rev_with)
+		b_with := build_prompt_assist_upstream_body_ex('workstation', act, &ctx, 'jacket', '',
+			'update jacket', '', '', '', '', '', &rev_with)
 		assert b_with.contains('Latest user correction:')
 		assert b_with.contains('Conversation history:')
 		assert b_with.contains('User: make the sky warmer')
@@ -1318,8 +1318,8 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 		assert b_with.contains('"reasoning_effort":"none"')
 		assert !b_with.contains('"response_format"')
 
-		b_without := build_prompt_assist_upstream_body_ex('workstation', act, ctx, 'jacket', '',
-			'update jacket', '', '', '', '', '', PromptAssistReviewCtx{})
+		b_without := build_prompt_assist_upstream_body_ex('workstation', act, &ctx, 'jacket', '',
+			'update jacket', '', '', '', '', '', &PromptAssistReviewCtx{})
 		assert !b_without.contains('Conversation history:\n')
 		assert !b_without.contains('Latest user correction: ')
 	}
@@ -1415,7 +1415,7 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 		panic('missing')
 	}.str() == 'latest'
 	// Prompt rules require contour-hugging mask_shapes (no dummy 0.25..0.75) and foreground-subject invert_mask warning.
-	rules := prompt_assist_plan_edit_rules(ctx)
+	rules := prompt_assist_plan_edit_rules(&ctx)
 	assert rules.contains('tight contour-hugging "mask_shapes"')
 	assert rules.contains('NEVER dummy 0.25..0.75')
 	assert rules.contains('FOREGROUND SUBJECT')

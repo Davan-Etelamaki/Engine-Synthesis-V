@@ -187,12 +187,12 @@ fn test_depth_vit_loader_and_forward() {
 		os.rm(tmp_trunc) or {}
 	}
 	// Default-DENY: nonexistent file.
-	if _ := load_depth_weights('/nonexistent/depth_model.safetensors', cfg) {
+	if _ := load_depth_weights('/nonexistent/depth_model.safetensors', &cfg) {
 		assert false, 'expected missing file error'
 	}
 	// Default-DENY: truncated file.
 	os.write_file_array(tmp_trunc, [u8(1), 2, 3, 4])!
-	if _ := load_depth_weights(tmp_trunc, cfg) {
+	if _ := load_depth_weights(tmp_trunc, &cfg) {
 		assert false, 'expected truncated file error'
 	}
 	// Default-DENY: missing required tensor.
@@ -200,12 +200,12 @@ fn test_depth_vit_loader_and_forward() {
 	mut incomplete := tensors.clone()
 	incomplete.delete('head.conv3.weight')
 	pn_write_safetensors(tmp_miss, incomplete)!
-	if _ := load_depth_weights(tmp_miss, cfg) {
+	if _ := load_depth_weights(tmp_miss, &cfg) {
 		assert false, 'expected missing tensor error'
 	}
 	// Valid full-graph forward pass (non-square/resized 8x8 -> 4x4 patch grid).
 	pn_write_safetensors(tmp_ok, tensors)!
-	model := load_depth_weights(tmp_ok, cfg)!
+	model := load_depth_weights(tmp_ok, &cfg)!
 	mut rgb := []u8{len: 8 * 8 * 3}
 	for i in 0 .. rgb.len {
 		rgb[i] = u8((i * 37) % 256)
@@ -277,8 +277,8 @@ fn test_depth_vit_loader_and_forward() {
 		os.rm(tmp_in) or {}
 	}
 	pn_write_safetensors(tmp_in, tensors_in)!
-	model_in := load_depth_weights(tmp_in, cfg_in)!
-	model_mi := load_depth_weights(tmp_in, cfg)!
+	model_in := load_depth_weights(tmp_in, &cfg_in)!
+	model_mi := load_depth_weights(tmp_in, &cfg)!
 	depth_in := depth_preprocess_rgb(&model_in, rgb, 8, 8, false)!
 	assert depth_in.len == 8 * 8 * 3
 	// Confirm ImageNet normalization produces distinct input tensor and output from MiDaS.
@@ -313,7 +313,7 @@ fn test_depth_vit_loader_and_forward() {
 		norm_mean:       [f32(0.5), 0.5, 0.5]!
 		norm_std:        [f32(0.5), 0.0, 0.5]!
 	}
-	if _ := load_depth_weights(tmp_ok, cfg_bad_norm) {
+	if _ := load_depth_weights(tmp_ok, &cfg_bad_norm) {
 		assert false, 'expected invalid custom norm_std rejection'
 	}
 }
@@ -726,8 +726,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 		base_grid_w:     2
 	}
 	pn_write_safetensors(tmp_d, build_tiny_depth_tensors(dcfg))!
-	d_out := preprocess_rgb_cpu_with_neural(.depth, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	d_out := preprocess_rgb_cpu_with_neural(.depth, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			depth_path: tmp_d
 			depth_cfg:  &dcfg
 		})!
@@ -744,8 +744,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 	pn_add_conv(mut nm, 'normal.conv2', 4, 4, 3, true, false, 601)
 	pn_add_conv(mut nm, 'normal.conv3', 3, 4, 1, true, false, 602)
 	pn_write_safetensors(tmp_n, nm)!
-	n_out := preprocess_rgb_cpu_with_neural(.normal, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	n_out := preprocess_rgb_cpu_with_neural(.normal, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			normal_path: tmp_n
 			normal_cfg:  ncfg
 		})!
@@ -768,8 +768,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 	pn_add_conv(mut pm, 'pose.stage.0.paf.1', 4, 4, 3, true, false, 616)
 	pn_add_conv(mut pm, 'pose.stage.0.paf.2', 38, 4, 1, true, false, 617)
 	pn_write_safetensors(tmp_p, pm)!
-	p_out := preprocess_rgb_cpu_with_neural(.openpose, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	p_out := preprocess_rgb_cpu_with_neural(.openpose, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			pose_path: tmp_p
 			pose_cfg:  pcfg
 		})!
@@ -794,8 +794,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 	pn_add_conv(mut lm, 'lineseg.head.score', 1, 4, 1, true, false, 662)
 	pn_add_conv(mut lm, 'lineseg.head.disp', 4, 4, 1, true, false, 663)
 	pn_write_safetensors(tmp_l, lm)!
-	l_out := preprocess_rgb_cpu_with_neural(.mlsd, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	l_out := preprocess_rgb_cpu_with_neural(.mlsd, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			line_seg_path: tmp_l
 			line_seg_cfg:  lcfg
 		})!
@@ -820,8 +820,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 	pn_add_conv(mut sm, 'seg.cls', 150, 4, 1, true, false, 720)
 	pn_write_safetensors(tmp_s, sm)!
 	mut no_feat_err := false
-	_ := preprocess_rgb_cpu_with_neural(.seg, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	_ := preprocess_rgb_cpu_with_neural(.seg, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			seg_path: tmp_s
 			seg_cfg:  scfg
 		}) or {
@@ -835,8 +835,8 @@ fn test_preprocess_rgb_cpu_with_neural_all_branches() {
 		pn_det_vals(732, 4 * 2 * 2, 0.2),
 		pn_det_vals(733, 4 * 1 * 1, 0.2),
 	]
-	s_out := preprocess_rgb_cpu_with_neural(.seg, rgb8, 8, 8, PreprocParams{},
-		NeuralPreprocPaths{
+	s_out := preprocess_rgb_cpu_with_neural(.seg, rgb8, 8, 8, &PreprocParams{},
+		&NeuralPreprocPaths{
 			seg_path:     tmp_s
 			seg_cfg:      scfg
 			seg_features: seg_feats
@@ -894,7 +894,7 @@ fn test_depth_anything_v2_small_config_and_optional_layers() {
 	pn_add_conv(mut tensors, 'head.conv3', 1, 6, 1, true, false, 142)
 	// Ensure head biases/weights can produce distinct positive non-flat outputs.
 	pn_write_safetensors(tmp_base, tensors)!
-	m_base := load_depth_weights(tmp_base, cfg)!
+	m_base := load_depth_weights(tmp_base, &cfg)!
 	assert m_base.head_c2.c_out == 6 && m_base.head_c3.c_in == 6
 
 	mut with_ls := tensors.clone()
@@ -909,21 +909,21 @@ fn test_depth_anything_v2_small_config_and_optional_layers() {
 			0.2]}
 	}
 	pn_write_safetensors(tmp_ls, with_ls)!
-	m_ls := load_depth_weights(tmp_ls, cfg)!
+	m_ls := load_depth_weights(tmp_ls, &cfg)!
 	assert m_ls.blocks[0].ls1.len == 4 && m_ls.blocks[0].ls2.len == 4
 
 	mut with_bln := with_ls.clone()
 	with_bln['backbone.layernorm.weight'] = PnTestTensor{[i64(4)], [f32(1.3), 0.7, 1.1, 0.9]}
 	with_bln['backbone.layernorm.bias'] = PnTestTensor{[i64(4)], [f32(0.1), -0.2, 0.15, -0.05]}
 	pn_write_safetensors(tmp_bln, with_bln)!
-	m_bln := load_depth_weights(tmp_bln, cfg)!
+	m_bln := load_depth_weights(tmp_bln, &cfg)!
 	assert m_bln.backbone_ln.w.len == 4 && m_bln.backbone_ln.b.len == 4
 
 	// Partial backbone.layernorm (weight without bias) must fail loudly.
 	mut bad_bln := with_ls.clone()
 	bad_bln['backbone.layernorm.weight'] = PnTestTensor{[i64(4)], [f32(1.0), 1.0, 1.0, 1.0]}
 	pn_write_safetensors(tmp_bad_bln, bad_bln)!
-	if _ := load_depth_weights(tmp_bad_bln, cfg) {
+	if _ := load_depth_weights(tmp_bad_bln, &cfg) {
 		assert false, 'expected incomplete backbone.layernorm error'
 	}
 
@@ -1019,7 +1019,7 @@ fn test_neural_preproc_runtime_ready_and_engine_preprocess() {
 	assert e.ready_neural_preprocessors() == ['depth', 'normal']
 
 	// 5. End-to-end engine.preprocess_image for .depth and .normal via cached model.
-	tiny_model := load_depth_weights(fb_model, cfg)!
+	tiny_model := load_depth_weights(fb_model, &cfg)!
 	e.neural_preproc = &NeuralPreprocCache{
 		loaded:      true
 		path:        fb_model

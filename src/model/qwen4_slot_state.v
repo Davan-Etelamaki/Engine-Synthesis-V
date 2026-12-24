@@ -160,7 +160,10 @@ pub fn (mut m Qwen4ExpModel) snapshot_ple_slot(slot int) {
 			m.ple_state.stage_conv_state_dev[slot] = unsafe { nil }
 			m.ple_state.stage_conv_bytes[slot] = 0
 		}
-		buf := cuda.malloc_device(slot_bytes) or { return }
+		buf := cuda.malloc_device(slot_bytes) or {
+			eprintln('[ple] WARN: save_ple_slot(${slot}) malloc_device(${slot_bytes}) failed: ${err}')
+			return
+		}
 		m.ple_state.stage_conv_state_dev[slot] = buf
 		m.ple_state.stage_conv_bytes[slot] = slot_bytes
 	}

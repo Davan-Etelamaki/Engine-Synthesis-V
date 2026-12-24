@@ -455,7 +455,7 @@ fn test_fast_step_graph_flags_reset_and_guards() {
 	mut bsz_rejected := false
 	gpu_flux_graph_step(mut fg2, mut w, &cfg, mut fs, 3, false, unsafe { nil },
 		unsafe { nil }, fake_ptr, 4, 4, fake_ptr, fake_ptr, 4, fake_ptr, fake_ptr, f32(0.5),
-		f32(1.0), []GpuLoraAdapter{}, fake_ptr, fake_ptr, &nf, nil_stream) or {
+		f32(1.0), map[string][]GpuLoraAdapter{}, fake_ptr, fake_ptr, &nf, nil_stream) or {
 		bsz_rejected = true
 		bsz_msg = err.msg()
 	}
@@ -471,7 +471,7 @@ fn test_fast_step_graph_flags_reset_and_guards() {
 	mut scratch_rejected := false
 	gpu_flux_graph_step(mut fg2, mut w, &cfg2, mut fs, 1, false, unsafe { nil },
 		unsafe { nil }, fake_ptr, 4, 4, fake_ptr, unsafe { nil }, 4, fake_ptr, unsafe { nil },
-		f32(0.5), f32(1.0), []GpuLoraAdapter{}, fake_ptr, unsafe { nil }, &nf, nil_stream) or {
+		f32(0.5), f32(1.0), map[string][]GpuLoraAdapter{}, fake_ptr, unsafe { nil }, &nf, nil_stream) or {
 		scratch_rejected = true
 		scratch_msg = err.msg()
 	}

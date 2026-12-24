@@ -1,0 +1,381 @@
+// Scope: Unit, backpressure, HTTP route, and Admin UI DOM/wire contract tests for live_trace.v.
+// Targets: LiveTraceCollector (lazy interning, 3-state chunk pool, all/recent snapshots),
+//          GET /v1/admin/trace/activity, GET /v1/admin/trace/treemap, and web/admin.{html,js}.
+// Invariants: bounded capacity with atomic dropped_events (no panics/OOM), exact window filtering,
+//             admin auth scope, graceful absent-treemap 200 JSON, and 100% DOM ID/layer parity.
+module server
+
+import config
+import json2
+import kv
+import net.http
+import os
+import substrate
+
+fn lt_new_handler(api_key string) (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'lt-test-model'
+		api_key:           api_key
+		max_seq_len:       4096
+		chunk_size:        1024
+		shared_chunk_size: 512
+		page_size:         256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	return cs, h
+}
+
+fn lt_req(method http.Method, url string, api_key string) http.Request {
+	mut hdr := http.new_header()
+	if api_key.len > 0 {
+		hdr.set(.authorization, 'Bearer ${api_key}')
+	}
+	return http.Request{
+		method: method
+		url:    url
+		header: hdr
+	}
+}
+
+fn test_live_trace_lazy_interning_idempotency_and_capacity_overflow() {
+	mut c := new_live_trace_collector_with_caps(4, 4, 8)
+	assert c.intern_symbol('', 'empty_kind') == -1
+	assert c.intern_symbol('route', '   ') == -1
+
+	id0 := c.intern_symbol('route', 'GET /health')
+	id1 := c.intern_symbol('image_op', 'tone.exposure')
+	id2 := c.intern_symbol('agent_tool', 'list_assets')
+	id3 := c.intern_symbol('diffusion_stage', 'denoise_step')
+	assert id0 == 0
+	assert id1 == 1
+	assert id2 == 2
+	assert id3 == 3
+
+	// Idempotent re-interning returns exact same dense IDs.
+	assert c.intern_symbol('route', 'GET /health') == id0
+	assert c.intern_symbol('image_op', 'tone.exposure') == id1
+	assert c.intern_symbol('agent_tool', 'list_assets') == id2
+
+	// Overflow beyond max_symbols (4) fails closed with -1 and increments dropped_events on record.
+	assert c.intern_symbol('llm_stage', 'prefill_overflow') == -1
+	assert !c.record_hit_at('llm_stage', 'prefill_overflow', 1_000_000)
+	assert !c.record_hit_at('llm_stage', 'decode_overflow', 1_000_001)
+	snap := c.snapshot_activity_at('all', 60_000, 1_000_010)
+	assert snap.total_symbols == 4
+	assert snap.dropped_events == 2
+}
+
+fn test_live_trace_chunk_pool_backpressure_and_drain_recovery() {
+	// 2 chunks x 3 slots = 6 total buffered encounters before backpressure kicks in.
+	mut c := new_live_trace_collector_with_caps(16, 2, 3)
+	for i in 0 .. 6 {
+		ok := c.record_hit_at('route', 'GET /v1/models', 500_000 + i64(i))
+		assert ok, 'hit ${i} should fit in bounded 2x3 chunk pool'
+	}
+	// 7th and 8th hits without drain must drop atomically without blocking or panicking.
+	assert !c.record_hit_at('route', 'GET /v1/models', 500_010)
+	assert !c.record_hit_at('route', 'GET /v1/models', 500_011)
+
+	snap1 := c.snapshot_activity_at('all', 60_000, 500_100)
+	assert snap1.total_hits == 6
+	assert snap1.dropped_events == 2
+	assert snap1.entries.len == 1
+	assert snap1.entries[0].hits == 6
+
+	// After drain, chunks reset to empty and new hits are accepted cleanly.
+	assert c.record_hit_at('route', 'GET /v1/models', 500_200)
+	snap2 := c.snapshot_activity_at('all', 60_000, 500_250)
+	assert snap2.total_hits == 7
+	assert snap2.dropped_events == 2
+}
+
+fn test_live_trace_all_vs_recent_window_filtering() {
+	mut c := new_live_trace_collector_with_caps(32, 4, 16)
+	now_ms := i64(2_000_000)
+	assert c.record_hit_at('route', 'GET /old', now_ms - 120_000)
+	assert c.record_hit_at('image_op', 'tone.contrast', now_ms - 10_000)
+	assert c.record_hit_at('image_op', 'tone.contrast', now_ms - 5_000)
+	assert c.record_hit_at('agent_tool', 'apply_ops', now_ms - 1_000)
+
+	all_snap := c.snapshot_activity_at('all', 60_000, now_ms)
+	assert all_snap.mode == 'all'
+	assert all_snap.total_symbols == 3
+	assert all_snap.total_hits == 4
+	assert all_snap.entries.len == 3
+
+	mut old_active := true
+	mut contrast_hits := i64(0)
+	for e in all_snap.entries {
+		if e.name == 'GET /old' {
+			old_active = e.active_recent
+		}
+		if e.name == 'tone.contrast' {
+			contrast_hits = e.hits
+			assert e.active_recent
+		}
+	}
+	assert !old_active, 'stale symbol outside 60s window must have active_recent == false'
+	assert contrast_hits == 2
+
+	recent_snap := c.snapshot_activity_at('recent', 60_000, now_ms)
+	assert recent_snap.mode == 'recent'
+	assert recent_snap.entries.len == 2
+	for e in recent_snap.entries {
+		assert e.active_recent
+		assert e.name != 'GET /old'
+	}
+}
+
+fn test_live_trace_http_routes_auth_and_treemap_overlay() {
+	// Verify admin auth scope for both new routes.
+	assert substrate.required_scope_for_route('GET', '/v1/admin/trace/activity') == .admin
+	assert substrate.required_scope_for_route('GET', '/v1/admin/trace/treemap') == .admin
+
+	secret := 'lt-admin-secret-key'
+	_, mut h_auth := lt_new_handler(secret)
+	assert h_auth.handle(lt_req(.get, '/v1/admin/trace/activity', '')).status_code == 401
+	assert h_auth.handle(lt_req(.get, '/v1/admin/trace/treemap', '')).status_code == 401
+
+	// Authenticated GET /ping populates a real route hit in the global tracer.
+	r_ping := h_auth.handle(lt_req(.get, '/ping', secret))
+	assert r_ping.status_code == 200
+
+	// Method guard: POST -> 405.
+	assert h_auth.handle(lt_req(.post, '/v1/admin/trace/activity', secret)).status_code == 405
+	assert h_auth.handle(lt_req(.post, '/v1/admin/trace/treemap', secret)).status_code == 405
+
+	// GET /v1/admin/trace/activity returns valid JSON with expected fields and real hits.
+	r_act := h_auth.handle(lt_req(.get, '/v1/admin/trace/activity?mode=all&window_ms=60000',
+		secret))
+	assert r_act.status_code == 200
+	act_obj := decode_json_object(r_act.body) or { panic('invalid activity JSON: ${err}') }
+	assert act_obj['mode'] or { json2.Any('') }.str() == 'all'
+	assert act_obj['window_ms'] or { json2.Any(0) }.i64() == 60_000
+	assert act_obj['total_symbols'] or { json2.Any(0) }.int() >= 1
+	assert act_obj['total_hits'] or { json2.Any(0) }.i64() >= 1
+	assert 'dropped_events' in act_obj
+	entries := (act_obj['entries'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert entries.len >= 1
+
+	// GET /v1/admin/trace/treemap never 500s even when treemap JSON is absent.
+	r_tm := h_auth.handle(lt_req(.get, '/v1/admin/trace/treemap?mode=recent&window_ms=30000',
+		secret))
+	assert r_tm.status_code == 200
+	tm_obj := decode_json_object(r_tm.body) or { panic('invalid treemap JSON: ${err}') }
+	assert 'available' in tm_obj
+	assert 'nodes' in tm_obj
+
+	// Verify graceful absent response and live overlay against a real temp treemap JSON file.
+	mut c := new_live_trace_collector_with_caps(32, 4, 16)
+	c.record_hit('route', 'GET /v1/models')
+	absent_json := build_trace_treemap_json(mut c, '/tmp/nonexistent_esv_treemap_999999.json',
+		'all', 60_000)
+	absent_obj := decode_json_object(absent_json) or { panic('bad absent json: ${err}') }
+	assert absent_obj['available'] or { json2.Any(true) }.bool() == false
+	assert absent_obj['reason'] or { json2.Any('') }.str() == 'treemap_not_generated'
+
+	tmp_path := os.join_path(os.temp_dir(), 'esv_live_trace_treemap_test_${os.getpid()}.json')
+	defer {
+		os.rm(tmp_path) or {}
+	}
+	os.write_file(tmp_path, '{"nodes":[{"id":"n1","name":"GET /v1/models","kind":"route","module":"server","loc":42,"cc":5,"line_cov_pct":91.5,"branch_cov_pct":80.0,"suites":["unit","e2e"],"is_surface":true}]}') or {
+		panic('write temp treemap failed: ${err}')
+	}
+	ov_json := build_trace_treemap_json(mut c, tmp_path, 'all', 60_000)
+	ov_obj := decode_json_object(ov_json) or { panic('bad overlay json: ${err}') }
+	assert ov_obj['available'] or { json2.Any(false) }.bool() == true
+	ov_nodes := (ov_obj['nodes'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert ov_nodes.len == 1
+	n0 := ov_nodes[0].as_map()
+	assert n0['hits'] or { json2.Any(0) }.i64() == 1
+	assert n0['active_recent'] or { json2.Any(false) }.bool() == true
+}
+
+fn test_live_trace_admin_ui_dom_and_wire_contract() {
+	html := os.read_file('web/admin.html') or { panic('read web/admin.html failed: ${err}') }
+	js := os.read_file('web/admin.js') or { panic('read web/admin.js failed: ${err}') }
+
+	// 1. Every trace_tm_* getElementById(...) in web/admin.js must exist verbatim in web/admin.html.
+	marker := "getElementById('trace_tm_"
+	mut pos := 0
+	mut checked := 0
+	for {
+		idx := js.index_after(marker, pos) or { break }
+		id_start := idx + "getElementById('".len
+		id_end := js.index_after("'", id_start) or { break }
+		dom_id := js[id_start..id_end]
+		assert html.contains('id="${dom_id}"'), 'missing DOM id="${dom_id}" in web/admin.html'
+		checked++
+		pos = id_end + 1
+	}
+	assert checked >= 8, 'expected >= 8 trace_tm_* DOM lookups in web/admin.js, got ${checked}'
+
+	// 2. All 4 layered SVG groups must exist in both HTML and JS.
+	for layer in ['tm-base', 'tm-surface', 'tm-hover', 'tm-pulse'] {
+		assert html.contains('class="${layer}"'), 'missing SVG layer ${layer} in web/admin.html'
+		assert js.contains('g.${layer}'), 'missing SVG layer selector g.${layer} in web/admin.js'
+	}
+
+	// 3. Coalesced single-flight poller + slow-render guard + AbortController must be present.
+	assert js.contains('pendingTrigger')
+	assert js.contains('AbortController')
+	assert js.contains('performance.now()')
+	assert js.contains('/v1/admin/trace/activity')
+	assert js.contains('/v1/admin/trace/treemap')
+
+	// 4. Zero duplicate id="..." attributes across web/admin.html.
+	mut seen_ids := map[string]bool{}
+	mut hpos := 0
+	for {
+		idx := html.index_after(' id="', hpos) or { break }
+		vstart := idx + 5
+		vend := html.index_after('"', vstart) or { break }
+		id_val := html[vstart..vend]
+		assert id_val !in seen_ids, 'duplicate HTML id="${id_val}" in web/admin.html'
+		seen_ids[id_val] = true
+		hpos = vend + 1
+	}
+}
+
+fn lt_post_json(url string, api_key string, body string) http.Request {
+	mut hdr := http.new_header()
+	hdr.set(.content_type, 'application/json')
+	if api_key.len > 0 {
+		hdr.set(.authorization, 'Bearer ${api_key}')
+	}
+	return http.Request{
+		method: .post
+		url:    url
+		header: hdr
+		data:   body
+	}
+}
+
+fn test_live_trace_short_span_rewinding_and_disabled_fast_path() {
+	mut c := new_live_trace_collector_with_caps(32, 4, 16)
+	sid, _ := c.span_enter('route', 'GET /fast', u64(7))
+	assert sid >= 0
+
+	// Sub-threshold spans (< 5000 ns) are rewound and omitted from the ring.
+	assert !c.span_record_window(sid, u64(7), u64(10_000), u64(10_500))
+	assert !c.span_record_window(sid, u64(7), u64(20_000), u64(24_999))
+	assert c.snapshot_spans().len == 0
+
+	// Spans >= 5000 ns are retained in the ring.
+	assert c.span_record_window(sid, u64(7), u64(30_000), u64(35_000))
+	assert c.span_record_window(sid, u64(7), u64(40_000), u64(65_000))
+	spans := c.snapshot_spans()
+	assert spans.len == 2
+	assert spans[0].duration_ns == 5_000
+	assert spans[1].duration_ns == 25_000
+
+	tog := decode_json_object(c.toggle_state_json()) or { panic('bad toggle json: ${err}') }
+	assert tog['enabled'] or { json2.Any(false) }.bool() == true
+	assert tog['rewind_threshold_ns'] or { json2.Any(0) }.i64() == 5_000
+	assert tog['rewound_spans'] or { json2.Any(0) }.i64() == 2
+
+	// Disabled fast-path returns (-1, 0) immediately without recording.
+	c.spans_enabled = 0
+	dis_id, dis_start := c.span_enter('route', 'GET /disabled', u64(7))
+	assert dis_id == -1
+	assert dis_start == 0
+}
+
+fn test_live_trace_account_percentiles_and_exports() {
+	mut c := new_live_trace_collector_with_caps(32, 4, 16)
+	c.rewind_threshold_ns = 0
+	sid, _ := c.span_enter('route', 'GET /v1/models', u64(42))
+	sid2, _ := c.span_enter('image_op', 'tone.exposure', u64(42))
+	assert sid >= 0 && sid2 >= 0
+
+	// Record 100 exact spans from 10us..1000us (step 10us) for deterministic p50/p90/p99.
+	for i in 1 .. 101 {
+		dur_ns := u64(i) * u64(10_000)
+		start := u64(1_000_000) + u64(i) * u64(1_000_000)
+		assert c.span_record_window(sid, u64(42), start, start + dur_ns)
+	}
+	assert c.span_record_window(sid2, u64(42), u64(200_000_000), u64(200_050_000))
+
+	acc_json := c.build_account_json('p99', 10)
+	acc := decode_json_object(acc_json) or { panic('bad account json: ${err}') }
+	assert acc['total_spans'] or { json2.Any(0) }.int() == 101
+	rows := (acc['rows'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert rows.len == 2
+	r0 := rows[0].as_map()
+	assert r0['name'] or { json2.Any('') }.str() == 'GET /v1/models'
+	assert r0['count'] or { json2.Any(0) }.int() == 100
+	assert r0['min_us'] or { json2.Any(0.0) }.f64() == 10.0
+	assert r0['med_us'] or { json2.Any(0.0) }.f64() == 500.0
+	assert r0['p90_us'] or { json2.Any(0.0) }.f64() == 900.0
+	assert r0['p99_us'] or { json2.Any(0.0) }.f64() == 990.0
+	assert r0['max_us'] or { json2.Any(0.0) }.f64() == 1000.0
+	assert r0['sum_us'] or { json2.Any(0.0) }.f64() == 50500.0
+
+	// Trace Event JSON export with deduplicated stackFrames.
+	te_json := c.build_trace_event_export_json()
+	te := decode_json_object(te_json) or { panic('bad trace_event json: ${err}') }
+	assert te['displayTimeUnit'] or { json2.Any('') }.str() == 'ns'
+	events := (te['traceEvents'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert events.len == 101
+	frames := (te['stackFrames'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert frames.len == 2
+
+	// Folded stack export.
+	folded := c.build_folded_export_text()
+	assert folded.contains('thread_42;route:GET_/v1/models 50500\n')
+	assert folded.contains('thread_42;image_op:tone.exposure 50\n')
+}
+
+fn test_live_trace_flight_recorder_http_routes() {
+	assert substrate.required_scope_for_route('GET', '/v1/admin/trace/account') == .admin
+	assert substrate.required_scope_for_route('GET', '/v1/admin/trace/export') == .admin
+	assert substrate.required_scope_for_route('POST', '/v1/admin/trace/toggle') == .admin
+
+	secret := 'lt-flight-secret'
+	_, mut h := lt_new_handler(secret)
+	assert h.handle(lt_req(.get, '/v1/admin/trace/account', '')).status_code == 401
+	assert h.handle(lt_req(.get, '/v1/admin/trace/export?format=folded', '')).status_code == 401
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', '', '{"enabled":false}')).status_code == 401
+
+	// Method guards.
+	assert h.handle(lt_post_json('/v1/admin/trace/account', secret, '{}')).status_code == 405
+	assert h.handle(lt_post_json('/v1/admin/trace/export', secret, '{}')).status_code == 405
+	assert h.handle(lt_req(.get, '/v1/admin/trace/toggle', secret)).status_code == 405
+
+	// Toggle off -> disabled fast-path -> restore enabled + threshold=0 to capture route span.
+	r_off := h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"enabled":false,"rewind_threshold_ns":1234}'))
+	assert r_off.status_code == 200
+	off_obj := decode_json_object(r_off.body) or { panic('bad toggle off: ${err}') }
+	assert off_obj['enabled'] or { json2.Any(true) }.bool() == false
+	assert off_obj['rewind_threshold_ns'] or { json2.Any(0) }.i64() == 1234
+
+	// Negative threshold rejected with 400.
+	assert h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"rewind_threshold_ns":-1}')).status_code == 400
+
+	// Re-enable with threshold 0 so /ping span is guaranteed retained, then restore default 5000ns.
+	r_on := h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"enabled":true,"rewind_threshold_ns":0}'))
+	assert r_on.status_code == 200
+	defer {
+		h.handle(lt_post_json('/v1/admin/trace/toggle', secret, '{"enabled":true,"rewind_threshold_ns":5000}'))
+	}
+	assert h.handle(lt_req(.get, '/ping', secret)).status_code == 200
+
+	r_acc := h.handle(lt_req(.get, '/v1/admin/trace/account?sort=p99&top=30', secret))
+	assert r_acc.status_code == 200
+	acc_obj := decode_json_object(r_acc.body) or { panic('bad /account json: ${err}') }
+	assert acc_obj['total_spans'] or { json2.Any(0) }.int() >= 1
+
+	r_te := h.handle(lt_req(.get, '/v1/admin/trace/export?format=trace_event', secret))
+	assert r_te.status_code == 200
+	te_obj := decode_json_object(r_te.body) or { panic('bad /export trace_event: ${err}') }
+	assert te_obj['displayTimeUnit'] or { json2.Any('') }.str() == 'ns'
+
+	r_fl := h.handle(lt_req(.get, '/v1/admin/trace/export?format=folded', secret))
+	assert r_fl.status_code == 200
+	assert r_fl.body.contains('route:GET_/ping')
+
+	assert h.handle(lt_req(.get, '/v1/admin/trace/export?format=unknown', secret)).status_code == 400
+}

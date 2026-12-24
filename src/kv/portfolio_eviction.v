@@ -163,7 +163,7 @@ pub fn (mut e KvPortfolioEvaluator) record_request_demand(matched_entry_ids []in
 	return bit
 }
 
-pub fn (e &KvPortfolioEvaluator) entry_value_per_byte(entry PortfolioEntry) f64 {
+pub fn (e &KvPortfolioEvaluator) entry_value_per_byte(entry &PortfolioEntry) f64 {
 	if entry.kv_bytes == 0 {
 		return 0.0
 	}
@@ -194,7 +194,7 @@ pub fn (e &KvPortfolioEvaluator) select_eviction_victim(incoming_shape_hash u64,
 				&& should_gate_auxiliary_eviction(incoming_shape_hash, incoming_prompt_tokens, entry.shape_hash, entry.turn_count, 256) {
 				continue
 			}
-			vpb := e.entry_value_per_byte(entry)
+			vpb := e.entry_value_per_byte(&entry)
 			if vpb < best_vpb || (vpb == best_vpb && entry.last_access < best_tick)
 				|| (vpb == best_vpb && entry.last_access == best_tick && entry.id < best_id) {
 				best_vpb = vpb

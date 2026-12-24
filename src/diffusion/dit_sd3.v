@@ -969,7 +969,7 @@ pub fn sd35_forward(pipe &Sd35Pipeline, latent []f32, width int, height int, sig
 				if cn_res_list[ui].len <= bi {
 					continue
 				}
-				eff_w := controlnet_effective_weight(unit, step_frac, bi, pipe.cfg.depth)
+				eff_w := controlnet_effective_weight(&unit, step_frac, bi, pipe.cfg.depth)
 				res_slices << cn_res_list[ui][bi]
 				res_weights << eff_w
 			}
@@ -1047,7 +1047,7 @@ pub fn sd35_denoise_step_rescaled(pipe &Sd35Pipeline, latent []f32, width int, h
 }
 
 // run_sd35_denoising executes a complete deterministic Flow-Match denoising loop.
-pub fn run_sd35_denoising(pipe &Sd35Pipeline, params Sd35DenoiseParams) !Sd35DenoiseResult {
+pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35DenoiseResult {
 	pipe.cfg.validate()!
 	if params.steps < 1 || params.steps > 1000 {
 		return error('run_sd35_denoising: steps=${params.steps} out of bounds [1, 1000]')
@@ -1062,7 +1062,7 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params Sd35DenoiseParams) !Sd35Den
 	if params.scheduler != .flow_match && params.scheduler != .flow_match_turbo {
 		return error('run_sd35_denoising: unsupported scheduler ${params.scheduler}')
 	}
-	adapter_outs := sd35_apply_optional_cpu_adapters(&params)!
+	adapter_outs := sd35_apply_optional_cpu_adapters(params)!
 	latent_elems := pipe.cfg.in_channels * params.height * params.width
 	seq_len := (params.height / pipe.cfg.patch_size) * (params.width / pipe.cfg.patch_size)
 	sigmas := build_sigmas(params.scheduler, params.steps, seq_len)!
@@ -1258,7 +1258,7 @@ fn sd35_det_block(cfg &Sd35Config, seed u64, has_dual bool) Sd35JointBlockWeight
 
 // init_sd35_controlnet_deterministic builds a deterministic MMDiT ControlNet matching cfg.
 // Output projections are initialized with small non-zero scale when out_scale > 0 (or exact zeros for 0.0).
-pub fn init_sd35_controlnet_deterministic(cfg Sd35Config, name string, seed u64, num_blocks int, out_scale f32) !Sd35ControlNet {
+pub fn init_sd35_controlnet_deterministic(cfg &Sd35Config, name string, seed u64, num_blocks int, out_scale f32) !Sd35ControlNet {
 	cfg.validate()!
 	if name.trim_space().len == 0 {
 		return error('init_sd35_controlnet_deterministic: name must not be empty')
@@ -1271,7 +1271,7 @@ pub fn init_sd35_controlnet_deterministic(cfg Sd35Config, name string, seed u64,
 	mut blocks := []Sd35JointBlockWeights{cap: num_blocks}
 	mut zero_projs := []Sd35Linear{cap: num_blocks}
 	for i := 0; i < num_blocks; i++ {
-		blocks << sd35_det_block(&cfg, seed + u64((i + 1) * 200), cfg.has_dual_attn(i))
+		blocks << sd35_det_block(cfg, seed + u64((i + 1) * 200), cfg.has_dual_attn(i))
 		if out_scale == 0.0 {
 			zero_projs << Sd35Linear{
 				weight:  []f32{len: h * h}

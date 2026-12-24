@@ -77,7 +77,7 @@ fn test_http_core_setup_and_bounded_conn() {
 			'<|im_end|>': u32(20)
 		}
 	}
-	custom_stops := resolve_stop_tokens_from_tok(tok)
+	custom_stops := resolve_stop_tokens_from_tok(&tok)
 	assert custom_stops == [u32(10), u32(20)]
 
 	// sched_owner_mode_from_env
@@ -444,7 +444,7 @@ fn test_responses_previous_response_id_multimodal_media_preservation_and_no_blee
 		url:  'data:image/png;base64,IMAGE_A_BASE64_PAYLOAD'
 	}
 	att_b_url := 'data:image/png;base64,IMAGE_B_BASE64_PAYLOAD'
-	h.resp_store.put(StoredResponse{
+	h.resp_store.put(&StoredResponse{
 		id:          'resp_turn1_img_a'
 		created_at:  time.now().unix()
 		model:       'test-model'
@@ -598,8 +598,8 @@ fn test_compute_mrope_pos_delta_and_stored_response_media_bytes() {
 			},
 		]
 	}
-	base_sz := estimate_stored_response_bytes(base)
-	media_sz := estimate_stored_response_bytes(with_media)
+	base_sz := estimate_stored_response_bytes(&base)
+	media_sz := estimate_stored_response_bytes(&with_media)
 	assert media_sz > base_sz
 	assert media_sz - base_sz == 'image'.len + img_url.len + 32 + frame_url.len + 16
 }

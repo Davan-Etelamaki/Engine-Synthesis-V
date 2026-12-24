@@ -339,7 +339,9 @@ pub fn (mut m Qwen4ExpModel) clear_sgf_slot_state(slot int) {
 // memory; steady-state calls reuse the same nine device buffers per layer.
 fn (mut m Qwen4ExpModel) ensure_aqua_scratch(layer_idx int, pred_bytes u64, codes_bytes u64, scales_bytes u64, rec_bytes u64) !AquaKvScratch {
 	mut st := &m.aqua_state
-	dev_id := cuda.current_device() or { 0 }
+	dev_id := cuda.current_device() or {
+		return error('AQUA layer ${layer_idx}: current_device failed: ${err}')
+	}
 	skey := aqua_scratch_key(dev_id, m.streams.compute)
 	mut sc := st.scratch[skey] or {
 		AquaKvScratch{
@@ -587,6 +589,7 @@ fn (mut m Qwen4ExpModel) apply_aqua_kv_pipeline(layer_idx int, slot0 int, rows i
 		mut pending_keys := []u64{}
 		mut pending_pos := []int{}
 		row_stride_bytes := u64(num_kv_heads) * u64(head_dim) * 2
+		mut d_host := []f32{}
 		for seg in segs {
 			key := sgf_rerope_key(layer_idx, seg.slot)
 			prev := st.sgf_last_pos[key] or { -1 }
@@ -614,7 +617,10 @@ fn (mut m Qwen4ExpModel) apply_aqua_kv_pipeline(layer_idx int, slot0 int, rows i
 			}
 			// Every token row owned by this slot reropes by the slot's delta:
 			// stage one delta entry per row and rotate the contiguous row slice.
-			mut d_host := []f32{len: seg.row_count, init: delta}
+			d_host.clear()
+			for _ in 0 .. seg.row_count {
+				d_host << delta
+			}
 			rc_dh := m.streams.dma_h2d_sync(d_dev, d_host.data, u64(delta_bytes))
 			if rc_dh != 0 {
 				return error('SGF layer ${layer_idx} slot ${seg.slot}: delta_pos H2D failed: rc=${rc_dh}')

@@ -155,15 +155,15 @@ fn test_flux3_schedule_and_generate_guards() {
 	}
 	empty_patch := PromptEmbeddingPatch{}
 	mut failed := false
-	_ = rt.generate_gpu(empty_plan, 1, none, none, []EncodedImage{}, []GpuLoraAdapter{},
+	_ = rt.generate_gpu(&empty_plan, 1, none, none, []EncodedImage{}, []GpuLoraAdapter{},
 		&empty_patch) or {
 		failed = true
 		EncodedImage{}
 	}
 	assert failed
 	failed = false
-	_ = rt.generate_gpu_full(empty_plan, 1, none, none, []EncodedImage{}, &empty_patch,
-		GpuMultiArchGenerateConfig{}) or {
+	_ = rt.generate_gpu_full(&empty_plan, 1, none, none, []EncodedImage{}, &empty_patch,
+		&GpuMultiArchGenerateConfig{}) or {
 		failed = true
 		EncodedImage{}
 	}
@@ -308,7 +308,7 @@ fn test_multi_step_cache_tracker_all_modes_and_variation_plan() {
 			cache_order:    2
 			cache_interval: 2
 		}
-		tr := new_multi_step_cache_tracker(cp, 6, 16)!
+		tr := new_multi_step_cache_tracker(&cp, 6, 16)!
 		assert tr.mode == mode
 		assert tr.total_steps == 6
 	}
@@ -331,25 +331,26 @@ fn test_multi_step_cache_tracker_all_modes_and_variation_plan() {
 }
 
 fn test_multi_ext_feature_validation_and_pag_support() {
-	// PAG supported for SD1.5, SDXL, SD3.5, FLUX.1, FLUX.2; rejected for FLUX.3 Klein.
-	for arch in [DiffusionArch.sd15, .sdxl, .sd35, .flux1, .flux2] {
+	// PAG supported for all 6 multi-arch pipelines including FLUX.3 Klein.
+	for arch in [DiffusionArch.sd15, .sdxl, .sd35, .flux1, .flux2, .flux3_klein] {
 		assert multi_arch_supports_pag(arch)
 		p := WorkflowPlan{
-			token_merge_ratio: 0.25
+			token_merge_ratio: if arch in [.sd15, .sdxl] { f32(0.25) } else { f32(0.0) }
 		}
 		multi_validate_plan_features(arch, &p, true)!
 		multi_validate_plan_features(arch, &p, false)!
 	}
-	assert !multi_arch_supports_pag(.flux3_klein)
-	p_ok := WorkflowPlan{
-		token_merge_ratio: 0.0
+	// ToMe > 0 rejected on DiT arches (sd35, flux1, flux2, flux3_klein).
+	for dit_arch in [DiffusionArch.sd35, .flux1, .flux2, .flux3_klein] {
+		p_tome := WorkflowPlan{
+			token_merge_ratio: 0.25
+		}
+		if _ := multi_validate_plan_features(dit_arch, &p_tome, false) {
+			assert false, 'expected token_merge_ratio rejection for ${dit_arch.str()}'
+		}
 	}
-	if _ := multi_validate_plan_features(.flux3_klein, &p_ok, true) {
-		assert false, 'expected PAG rejection for flux3_klein'
-	}
-	multi_validate_plan_features(.flux3_klein, &p_ok, false)!
 
-	// ToMe bounds [0.0, 0.7] enforced fail-closed.
+	// ToMe bounds [0.0, 0.7] enforced fail-closed on UNet arches.
 	p_max := WorkflowPlan{
 		token_merge_ratio: 0.7
 	}

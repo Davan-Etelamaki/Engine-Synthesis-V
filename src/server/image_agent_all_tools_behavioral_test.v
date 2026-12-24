@@ -12,6 +12,21 @@ import math
 import net
 import os
 
+fn beh_emit_tool_receipt(tool_name string, test_name string) {
+	dir := os.getenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+	if dir.len == 0 {
+		return
+	}
+	os.mkdir_all(dir) or { panic('failed to create receipt dir ${dir}: ${err}') }
+	path := os.join_path(dir, 'image_agent_tools.receipt')
+	mut f := os.open_append(path) or { panic('failed to open receipt ${path}: ${err}') }
+	f.writeln('PASS|agent_tool|${tool_name}|${test_name}') or {
+		f.close()
+		panic('failed to write receipt ${path}: ${err}')
+	}
+	f.close()
+}
+
 fn beh_make_rich_quadrant_rgba(w int, h int) []u8 {
 	mut rgba := []u8{len: w * h * 4, init: 255}
 	for y := 0; y < h; y++ {
@@ -197,6 +212,7 @@ fn test_behavioral_catalog_and_layer_stack_rich_state() {
 	assert (la_obj['active_arch'] or { json2.Any('') }).str() == 'sdxl'
 	assert la.result_json.contains('cn-canny-sdxl.safetensors')
 	assert la.result_json.contains('detail-enhancer.safetensors')
+	beh_emit_tool_receipt('list_assets', 'test_behavioral_catalog_and_layer_stack_rich_state')
 
 	// 2. inspect_layer_stack
 	ils := execute_agent_tool_call_with_ctx(mut sess, 'inspect_layer_stack', '{}', epoch,
@@ -214,6 +230,7 @@ fn test_behavioral_catalog_and_layer_stack_rich_state() {
 	assert (ss_map['redo_depth'] or { json2.Any(0) }).int() == 1
 	assert (ss_map['working_layer_id'] or { json2.Any('') }).str() == 'S1'
 	assert (ss_map['active_layer_id'] or { json2.Any('') }).str() == 'L1'
+	beh_emit_tool_receipt('inspect_layer_stack', 'test_behavioral_catalog_and_layer_stack_rich_state')
 }
 
 fn test_behavioral_multistep_selection_ops_inspect_analyze_workflow() {
@@ -340,6 +357,10 @@ fn test_behavioral_multistep_selection_ops_inspect_analyze_workflow() {
 	clr := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask',
 		'{"ops":[{"op":"sel.modify","mode":"clear"}]}', epoch, 'beh-sel-clr', mut nil_ctx)
 	assert clr.ok && sess.selection_b64.len == 0
+	beh_emit_tool_receipt('run_selection_mask', 'test_behavioral_multistep_selection_ops_inspect_analyze_workflow')
+	beh_emit_tool_receipt('run_deterministic_ops', 'test_behavioral_multistep_selection_ops_inspect_analyze_workflow')
+	beh_emit_tool_receipt('inspect_result', 'test_behavioral_multistep_selection_ops_inspect_analyze_workflow')
+	beh_emit_tool_receipt('analyze_image_region', 'test_behavioral_multistep_selection_ops_inspect_analyze_workflow')
 }
 
 fn test_behavioral_preprocessor_diffusion_and_upscale() {
@@ -477,6 +498,9 @@ fn test_behavioral_preprocessor_diffusion_and_upscale() {
 	up_bad := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail', '{"scale":5.0}',
 		epoch, 'beh-up-bad', mut nil_ctx)
 	assert !up_bad.ok && up_bad.error_code == 'invalid_scale'
+	beh_emit_tool_receipt('run_preprocessor_preview', 'test_behavioral_preprocessor_diffusion_and_upscale')
+	beh_emit_tool_receipt('run_diffusion_edit', 'test_behavioral_preprocessor_diffusion_and_upscale')
+	beh_emit_tool_receipt('run_upscale_detail', 'test_behavioral_preprocessor_diffusion_and_upscale')
 }
 
 fn test_behavioral_layer_ops_all_12_and_svg_sanitization() {
@@ -540,6 +564,7 @@ fn test_behavioral_layer_ops_all_12_and_svg_sanitization() {
 	lo_srv := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
 		'{"ops":[{"op":"tone.hsl"}]}', epoch, 'beh-lo-srv', mut nil_ctx)
 	assert !lo_srv.ok && lo_srv.error_code == 'invalid_layer_op'
+	beh_emit_tool_receipt('run_layer_ops', 'test_behavioral_layer_ops_all_12_and_svg_sanitization')
 }
 
 fn test_behavioral_control_studio_all_13_and_reject_internal() {
@@ -599,6 +624,7 @@ fn test_behavioral_control_studio_all_13_and_reject_internal() {
 			'{"action":"${forbidden}","params":{}}', epoch, 'beh-cs-rej-${forbidden}', mut nil_ctx)
 		assert !rej.ok && rej.error_code == 'invalid_ui_action', 'control_studio must reject internal action ${forbidden}'
 	}
+	beh_emit_tool_receipt('control_studio', 'test_behavioral_control_studio_all_13_and_reject_internal')
 }
 
 fn test_behavioral_batch_atomic_rollback_extra_layers_and_ui_actions() {
@@ -663,6 +689,7 @@ fn test_behavioral_batch_atomic_rollback_extra_layers_and_ui_actions() {
 		epoch, 'beh-b-val', mut nil_ctx)
 	assert !b_val.ok && b_val.error_code == 'batch_validation_failed'
 	assert sess.staged.len == pre_staged_len
+	beh_emit_tool_receipt('batch', 'test_behavioral_batch_atomic_rollback_extra_layers_and_ui_actions')
 }
 
 fn test_behavioral_skills_ask_user_web_tools_and_done() {
@@ -752,7 +779,7 @@ fn test_behavioral_skills_ask_user_web_tools_and_done() {
 	cfg.memory_data_dir = tmp_dir
 	cfg.guard_score_mode = 'shadow'
 	cfg.image_guard_mode = 'note'
-	mut wctx := new_server_tool_context(cfg)
+	mut wctx := new_server_tool_context(&cfg)
 	wctx.web_cfg = WebToolsConfig{
 		searxng_url:  'http://127.0.0.1:${port}'
 		allowed_nets: '127.0.0.0/8'
@@ -787,6 +814,13 @@ fn test_behavioral_skills_ask_user_web_tools_and_done() {
 	done_direct := execute_agent_tool_call_with_ctx(mut sess, 'done', '{"outcome":"partial","summary":"x"}',
 		epoch, 'beh-done-direct', mut nil_ctx)
 	assert !done_direct.ok && done_direct.error_code == 'unknown_tool'
+	beh_emit_tool_receipt('list_skills', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('read_skill', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('save_skill', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('delete_skill', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('ask_user', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('web_search', 'test_behavioral_skills_ask_user_web_tools_and_done')
+	beh_emit_tool_receipt('web_fetch', 'test_behavioral_skills_ask_user_web_tools_and_done')
 }
 
 fn test_behavioral_json2_null_optional_params_alpha_cutout_and_verify_debt() {

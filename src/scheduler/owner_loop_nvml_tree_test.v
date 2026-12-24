@@ -136,7 +136,7 @@ fn test_owner_loop_message_expiration_rejects_expired_cmds() {
 	// Expired .submit must reject before KV reservation or admission
 	ack := chan int{cap: 1}
 	slot := chan chan StepOutput{cap: 1}
-	ol.handle_cmd(OwnerCmd{
+	ol.handle_cmd(&OwnerCmd{
 		kind:        .submit
 		req:         SubmitReq{ prompt_tokens: [u32(1), 2], max_new_tokens: 4 }
 		ack:         ack
@@ -156,7 +156,7 @@ fn test_owner_loop_message_expiration_rejects_expired_cmds() {
 	// Expired .barrier must not run work and must signal done=false
 	mut ran := false
 	done := chan bool{cap: 1}
-	ol.handle_cmd(OwnerCmd{
+	ol.handle_cmd(&OwnerCmd{
 		kind:        .barrier
 		work:        fn [mut ran] () {
 			ran = true
@@ -170,7 +170,7 @@ fn test_owner_loop_message_expiration_rejects_expired_cmds() {
 
 	// Expired .control_job must return ok=false without executing
 	res_ch := chan ControlJobResult{cap: 1}
-	ol.handle_cmd(OwnerCmd{
+	ol.handle_cmd(&OwnerCmd{
 		kind:        .control_job
 		ctrl_job:    ControlJob{ kind: .hibernate }
 		ctrl_result: res_ch
@@ -202,7 +202,7 @@ fn test_owner_loop_idempotent_cancel_preempt_retire() {
 
 	ack := chan int{cap: 1}
 	slot := chan chan StepOutput{cap: 1}
-	ol.handle_cmd(OwnerCmd{
+	ol.handle_cmd(&OwnerCmd{
 		kind:     .submit
 		req:      SubmitReq{ prompt_tokens: [u32(1), 2, 3], max_new_tokens: 4 }
 		ack:      ack
@@ -215,10 +215,10 @@ fn test_owner_loop_idempotent_cancel_preempt_retire() {
 	assert jid in ol.outs
 
 	// Duplicate cancel + duplicate retire + preempt after cancel must be strictly idempotent
-	ol.handle_cmd(OwnerCmd{ kind: .cancel, job_id: jid })
-	ol.handle_cmd(OwnerCmd{ kind: .cancel, job_id: jid })
+	ol.handle_cmd(&OwnerCmd{ kind: .cancel, job_id: jid })
+	ol.handle_cmd(&OwnerCmd{ kind: .cancel, job_id: jid })
 	ol.retire_job_channel(jid)
-	ol.handle_cmd(OwnerCmd{ kind: .preempt, job_id: jid })
+	ol.handle_cmd(&OwnerCmd{ kind: .preempt, job_id: jid })
 
 	assert probe.calls == 1
 	assert jid !in ol.pending

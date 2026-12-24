@@ -109,14 +109,14 @@ fn (mut p JExprParser) parse_not() !JVal {
 	return p.parse_compare()
 }
 
-fn jval_contains(container JVal, item JVal) bool {
+fn jval_contains(container &JVal, item &JVal) bool {
 	return match container.kind {
 		.j_str {
 			container.s.contains(item.to_str())
 		}
 		.j_list {
 			for el in container.list {
-				if jval_eq(el, item) {
+				if jval_eq(&el, item) {
 					return true
 				}
 			}
@@ -138,37 +138,37 @@ fn (mut p JExprParser) parse_compare() !JVal {
 		if t.kind == .eq {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_eq(left, r))
+			left = j_bool(jval_eq(&left, &r))
 		} else if t.kind == .neq {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(!jval_eq(left, r))
+			left = j_bool(!jval_eq(&left, &r))
 		} else if t.kind == .lt {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_cmp(left, r) < 0)
+			left = j_bool(jval_cmp(&left, &r) < 0)
 		} else if t.kind == .lte {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_cmp(left, r) <= 0)
+			left = j_bool(jval_cmp(&left, &r) <= 0)
 		} else if t.kind == .gt {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_cmp(left, r) > 0)
+			left = j_bool(jval_cmp(&left, &r) > 0)
 		} else if t.kind == .gte {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_cmp(left, r) >= 0)
+			left = j_bool(jval_cmp(&left, &r) >= 0)
 		} else if t.kind == .ident && t.val == 'in' {
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(jval_contains(r, left))
+			left = j_bool(jval_contains(&r, &left))
 		} else if t.kind == .ident && t.val == 'not' && p.peek_at(1).kind == .ident
 			&& p.peek_at(1).val == 'in' {
 			p.next()
 			p.next()
 			r := p.parse_concat()!
-			left = j_bool(!jval_contains(r, left))
+			left = j_bool(!jval_contains(&r, &left))
 		} else if t.kind == .ident && t.val == 'is' {
 			p.next()
 			mut neg := false
@@ -332,7 +332,7 @@ fn (mut p JExprParser) parse_call_args() !([]JVal, map[string]JVal) {
 	return pos_args, kw_args
 }
 
-fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) JVal {
+fn apply_jinja_filter(val &JVal, fname string, args []JVal, kw map[string]JVal) JVal {
 	match fname {
 		'tojson' {
 			return j_str(val.to_json())
@@ -362,7 +362,7 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 		}
 		'int' {
 			return match val.kind {
-				.j_int { val }
+				.j_int { *val }
 				.j_float { j_int(i64(val.f)) }
 				.j_str { j_int(val.s.i64()) }
 				.j_bool { j_int(if val.b { 1 } else { 0 }) }
@@ -375,7 +375,7 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 			if val.kind == .j_undef || (check_bool && !val.is_truthy()) {
 				return def_v
 			}
-			return val
+			return *val
 		}
 		'join' {
 			sep := if args.len > 0 { args[0].to_str() } else { '' }
@@ -392,7 +392,7 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 			if args.len >= 2 {
 				return j_str(val.to_str().replace(args[0].to_str(), args[1].to_str()))
 			}
-			return val
+			return *val
 		}
 		'items' {
 			if val.kind == .j_dict {
@@ -429,7 +429,7 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 		}
 		'list' {
 			if val.kind == .j_list {
-				return val
+				return *val
 			}
 			if val.kind == .j_str {
 				mut out := []JVal{cap: val.s.len}
@@ -460,11 +460,11 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 				}
 				return j_list(out)
 			}
-			return val
+			return *val
 		}
 		'selectattr', 'rejectattr' {
 			if val.kind != .j_list || args.len == 0 {
-				return val
+				return *val
 			}
 			attr := args[0].to_str()
 			keep_on_match := fname == 'selectattr'
@@ -479,9 +479,9 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 					op := args[1].to_str()
 					target := args[2]
 					if op == 'equalto' || op == 'eq' || op == '==' {
-						matched = jval_eq(av, target)
+						matched = jval_eq(&av, &target)
 					} else if op == 'ne' || op == '!=' {
-						matched = !jval_eq(av, target)
+						matched = !jval_eq(&av, &target)
 					}
 				}
 				if matched == keep_on_match {
@@ -491,12 +491,12 @@ fn apply_jinja_filter(val JVal, fname string, args []JVal, kw map[string]JVal) J
 			return j_list(out)
 		}
 		else {
-			return val
+			return *val
 		}
 	}
 }
 
-fn call_jinja_method(obj JVal, method string, args []JVal) JVal {
+fn call_jinja_method(obj &JVal, method string, args []JVal) JVal {
 	if obj.kind == .j_str {
 		match method {
 			'strip' {
@@ -536,7 +536,7 @@ fn call_jinja_method(obj JVal, method string, args []JVal) JVal {
 				if args.len >= 2 {
 					return j_str(obj.s.replace(args[0].to_str(), args[1].to_str()))
 				}
-				return obj
+				return *obj
 			}
 			'split' {
 				sep := if args.len > 0 { args[0].to_str() } else { ' ' }
@@ -585,7 +585,7 @@ fn (mut p JExprParser) parse_postfix() !JVal {
 			attr := p.next().val
 			if p.peek().kind == .lparen {
 				args, _ := p.parse_call_args()!
-				val = call_jinja_method(val, attr, args)
+				val = call_jinja_method(&val, attr, args)
 			} else if val.kind == .j_dict {
 				val = val.dict[attr] or { j_undef() }
 			} else {
@@ -689,7 +689,7 @@ fn (mut p JExprParser) parse_postfix() !JVal {
 			if p.peek().kind == .lparen {
 				fargs, fkw = p.parse_call_args()!
 			}
-			val = apply_jinja_filter(val, fname, fargs, fkw)
+			val = apply_jinja_filter(&val, fname, fargs, fkw)
 		} else {
 			break
 		}
@@ -745,7 +745,7 @@ fn (mut p JExprParser) parse_primary() !JVal {
 					p.next()
 				}
 				v := p.eval_expr()!
-				d.dict_set(k.to_str(), v)
+				d.dict_set(k.to_str(), &v)
 				if p.peek().kind == .comma {
 					p.next()
 				} else {
@@ -788,7 +788,7 @@ fn (mut p JExprParser) call_builtin_or_macro(name string, args []JVal, kw map[st
 		'namespace' {
 			mut ns := j_dict_empty()
 			for k, v in kw {
-				ns.dict_set(k, v)
+				ns.dict_set(k, &v)
 			}
 			return ns
 		}
@@ -800,7 +800,7 @@ fn (mut p JExprParser) call_builtin_or_macro(name string, args []JVal, kw map[st
 			if args.len == 0 {
 				return j_int(0)
 			}
-			return apply_jinja_filter(args[0], 'length', [], map[string]JVal{})
+			return apply_jinja_filter(&args[0], 'length', [], map[string]JVal{})
 		}
 		'range' {
 			mut start := i64(0)
@@ -835,11 +835,12 @@ fn (mut p JExprParser) call_builtin_or_macro(name string, args []JVal, kw map[st
 				p.env.push_scope()
 				for idx, pname in mac.params {
 					if idx < args.len {
-						p.env.set_local(pname, args[idx])
+						p.env.set_local(pname, &args[idx])
 					} else if kv := kw[pname] {
-						p.env.set_local(pname, kv)
+						p.env.set_local(pname, &kv)
 					} else {
-						p.env.set_local(pname, j_undef())
+						undef_v := j_undef()
+						p.env.set_local(pname, &undef_v)
 					}
 				}
 				mut sb := strings.new_builder(64)
@@ -909,9 +910,9 @@ fn eval_jinja_tokens(toks []JTplTok, start int, end int, mut env JinjaEnv, mut o
 				if dot_idx := lhs.index('.') {
 					ns_name := lhs[..dot_idx].trim_space()
 					attr := lhs[dot_idx + 1..].trim_space()
-					env.set_namespace_attr(ns_name, attr, val)
+					env.set_namespace_attr(ns_name, attr, &val)
 				} else {
-					env.set_local(lhs, val)
+					env.set_local(lhs, &val)
 				}
 			}
 			i++
@@ -996,20 +997,20 @@ fn eval_jinja_tokens(toks []JTplTok, start int, end int, mut env JinjaEnv, mut o
 					return error('jinja2: max loop iteration limit exceeded')
 				}
 				if var_names.len == 2 && item.kind == .j_list && item.list.len >= 2 {
-					env.set_local(var_names[0], item.list[0])
-					env.set_local(var_names[1], item.list[1])
+					env.set_local(var_names[0], &item.list[0])
+					env.set_local(var_names[1], &item.list[1])
 				} else if var_names.len >= 1 {
-					env.set_local(var_names[0], item)
+					env.set_local(var_names[0], &item)
 				}
 				mut loop_obj := j_dict_empty()
-				loop_obj.dict_set('index', j_int(idx + 1))
-				loop_obj.dict_set('index0', j_int(idx))
-				loop_obj.dict_set('first', j_bool(idx == 0))
-				loop_obj.dict_set('last', j_bool(idx == n - 1))
-				loop_obj.dict_set('length', j_int(n))
-				loop_obj.dict_set('revindex', j_int(n - idx))
-				loop_obj.dict_set('revindex0', j_int(n - idx - 1))
-				env.set_local('loop', loop_obj)
+				loop_obj.dict_set_int('index', idx + 1)
+				loop_obj.dict_set_int('index0', idx)
+				loop_obj.dict_set_bool('first', idx == 0)
+				loop_obj.dict_set_bool('last', idx == n - 1)
+				loop_obj.dict_set_int('length', n)
+				loop_obj.dict_set_int('revindex', n - idx)
+				loop_obj.dict_set_int('revindex0', n - idx - 1)
+				env.set_local('loop', &loop_obj)
 				eval_jinja_tokens(toks, i + 1, end_for, mut env, mut out, mut gen_spans)!
 			}
 			env.pop_scope()
@@ -1058,60 +1059,66 @@ fn build_chat_jinja_env(messages []tokenizer.ChatMessage, opts JinjaChatRenderOp
 	mut msg_vals := []JVal{cap: messages.len}
 	for m in messages {
 		mut md := j_dict_empty()
-		md.dict_set('role', j_str(m.role))
-		md.dict_set('content', j_str(m.content))
+		md.dict_set_str('role', m.role)
+		md.dict_set_str('content', m.content)
 		if m.reasoning_content.len > 0 {
-			md.dict_set('reasoning_content', j_str(m.reasoning_content))
+			md.dict_set_str('reasoning_content', m.reasoning_content)
 		}
 		if m.name.len > 0 {
-			md.dict_set('name', j_str(m.name))
+			md.dict_set_str('name', m.name)
 		}
 		if m.tool_call_id.len > 0 {
-			md.dict_set('tool_call_id', j_str(m.tool_call_id))
+			md.dict_set_str('tool_call_id', m.tool_call_id)
 		}
 		if m.tool_calls.len > 0 {
 			mut tcs := []JVal{cap: m.tool_calls.len}
 			for tc in m.tool_calls {
 				mut tcd := j_dict_empty()
-				tcd.dict_set('id', j_str(tc.id))
-				tcd.dict_set('type', j_str(if tc.call_type.len > 0 { tc.call_type } else { 'function' }))
+				tcd.dict_set_str('id', tc.id)
+				tcd.dict_set_str('type', if tc.call_type.len > 0 { tc.call_type } else { 'function' })
 				mut fnd := j_dict_empty()
-				fnd.dict_set('name', j_str(tc.name))
+				fnd.dict_set_str('name', tc.name)
 				if decoded := json2.decode[json2.Any](tc.arguments) {
-					fnd.dict_set('arguments', jval_from_json_any(decoded))
+					arg_v := jval_from_json_any(decoded)
+					fnd.dict_set('arguments', &arg_v)
 				} else {
-					fnd.dict_set('arguments', j_str(tc.arguments))
+					fnd.dict_set_str('arguments', tc.arguments)
 				}
-				tcd.dict_set('function', fnd)
+				tcd.dict_set('function', &fnd)
 				tcs << tcd
 			}
-			md.dict_set('tool_calls', j_list(tcs))
+			tcs_list := j_list(tcs)
+			md.dict_set('tool_calls', &tcs_list)
 		}
 		msg_vals << md
 	}
-	env.set_local('messages', j_list(msg_vals))
-	env.set_local('add_generation_prompt', j_bool(opts.add_generation_prompt))
-	env.set_local('enable_thinking', j_bool(opts.enable_thinking && !opts.pure_content))
-	env.set_local('pure_content', j_bool(opts.pure_content))
-	env.set_local('bos_token', j_str(opts.bos_token))
-	env.set_local('eos_token', j_str(opts.eos_token))
+	msgs_list := j_list(msg_vals)
+	env.set_local('messages', &msgs_list)
+	env.set_local_bool('add_generation_prompt', opts.add_generation_prompt)
+	env.set_local_bool('enable_thinking', opts.enable_thinking && !opts.pure_content)
+	env.set_local_bool('pure_content', opts.pure_content)
+	env.set_local_str('bos_token', opts.bos_token)
+	env.set_local_str('eos_token', opts.eos_token)
 	if opts.tools.len > 0 {
 		mut tvals := []JVal{cap: opts.tools.len}
 		for t in opts.tools {
 			mut td := j_dict_empty()
-			td.dict_set('type', j_str(if t.tool_type.len > 0 { t.tool_type } else { 'function' }))
+			td.dict_set_str('type', if t.tool_type.len > 0 { t.tool_type } else { 'function' })
 			mut fd := j_dict_empty()
-			fd.dict_set('name', j_str(t.function.name))
-			fd.dict_set('description', j_str(t.function.description))
+			fd.dict_set_str('name', t.function.name)
+			fd.dict_set_str('description', t.function.description)
 			if decoded := json2.decode[json2.Any](t.function.parameters) {
-				fd.dict_set('parameters', jval_from_json_any(decoded))
+				params_v := jval_from_json_any(decoded)
+				fd.dict_set('parameters', &params_v)
 			} else {
-				fd.dict_set('parameters', j_dict_empty())
+				empty_d := j_dict_empty()
+				fd.dict_set('parameters', &empty_d)
 			}
-			td.dict_set('function', fd)
+			td.dict_set('function', &fd)
 			tvals << td
 		}
-		env.set_local('tools', j_list(tvals))
+		tools_list := j_list(tvals)
+		env.set_local('tools', &tools_list)
 	}
 	return env
 }

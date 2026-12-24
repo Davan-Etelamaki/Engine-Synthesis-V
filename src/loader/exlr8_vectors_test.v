@@ -431,8 +431,8 @@ fn exlr8_test_dense_file_expected(
 		} else {
 			m = f.matrices[name] or { panic('EXLR8 dense ${selected_name}: matrix ${name} missing') }
 		}
-		exlr8_dense_verify_matrix_checksum(f, m)!
-		got := exlr8_dense_decode(f, m)!
+		exlr8_dense_verify_matrix_checksum(f, &m)!
+		got := exlr8_dense_decode(f, &m)!
 		if m.format.kind in [.trellis, .row_trellis] {
 			exlr8_test_check_sig_ref(got, ev.as_map(), '${selected_name}:${name}', f32bin)
 		} else {
@@ -652,7 +652,7 @@ fn exlr8_test_expert_oracle(
 			'down' { 2 }
 			else { panic('EXLR8: bad projection ${proj}') }
 		}
-		off, ulen := exlr8_expert_block_entry(b, e, proj_i, uunit)!
+		off, ulen := exlr8_expert_block_entry(&b, e, proj_i, uunit)!
 		layer_tag := if case_name == 'layer000' { 'layer-000' } else { 'layer-003' }
 		file_name := 'exlr8-${layer_tag}.${token}.safetensors'
 		wpath := os.join_path(root, 'experts', file_name)
@@ -694,7 +694,7 @@ fn exlr8_test_expert_oracle(
 			// id 0 = pmcgx, id 1 = pmcgx-f16 (fixture codebooks order).
 			extra = [if cb_name == 'pmcgx-f16' { u8(1) } else { u8(0) }]
 		}
-		want_cks := exlr8_expert_block_checksum(b, e, proj_i, uunit)!
+		want_cks := exlr8_expert_block_checksum(&b, e, proj_i, uunit)!
 		got_cks := exlr8_expert_checksum_xxh64(raw, chan, blk, extra)
 		assert got_cks == want_cks, 'EXLR8 ${case_name}: checksum ${token}/${e}/${proj}/${uunit}'
 		// Decode the unit with core codec + reconstruct and compare to the
@@ -758,7 +758,7 @@ fn test_exlr8_expert_units_and_native() {
 			'down' { 2 }
 			else { panic('EXLR8: bad projection ${proj}') }
 		}
-		off, ulen := exlr8_expert_block_entry(b, e, proj_i, uunit)!
+		off, ulen := exlr8_expert_block_entry(&b, e, proj_i, uunit)!
 		fname := if store == 'mxfp4' {
 			'exlr8-layer-000.mxfp4.safetensors'
 		} else {
@@ -768,7 +768,7 @@ fn test_exlr8_expert_units_and_native() {
 		raw := raw_file[int(off)..int(off + ulen)]
 		assert sha256.sum(raw).hex() == exlr8_test_jget(m, 'raw_sha256').str(),
 			'EXLR8 native: raw sha256 ${store}/${e}/${proj}'
-		want_cks := exlr8_expert_block_checksum(b, e, proj_i, uunit)!
+		want_cks := exlr8_expert_block_checksum(&b, e, proj_i, uunit)!
 		got_cks := exlr8_expert_checksum_xxh64(raw, []f32{}, []f32{}, []u8{})
 		assert got_cks == want_cks, 'EXLR8 native: checksum ${store}/${e}/${proj}'
 		dec := exlr8_decode_native_unit(raw, store, proj, idx000.hidden_size)!
@@ -831,13 +831,13 @@ fn test_exlr8_release_discovery_and_hashes() {
 	bad_idx := exlr8_expert_index_load(os.join_path(neg,
 		'bad_expert_checksum_index.safetensors'))!
 	bad_b := bad_idx.blocks['k4p5'] or { panic('bad index missing k4p5') }
-	off, ulen := exlr8_expert_block_entry(bad_b, 0, 0, 0)!
+	off, ulen := exlr8_expert_block_entry(&bad_b, 0, 0, 0)!
 	wbytes := os.read_file(os.join_path(valid_root, 'experts',
 		'exlr8-layer-000.k4p5.safetensors'))!.bytes()
 	raw := wbytes[int(off)..int(off + ulen)]
 	chan := bad_b.gate_svh[0..128]
 	blk := bad_b.gate_su_block[0..1]
-	want := exlr8_expert_block_checksum(bad_b, 0, 0, 0)!
+	want := exlr8_expert_block_checksum(&bad_b, 0, 0, 0)!
 	mut cks_failed := false
 	exlr8_expert_checksum_verify(raw, chan, blk, []u8{}, want) or { cks_failed = true }
 	exlr8_test_expect_error(!cks_failed, 'bad expert checksum index')
@@ -1306,7 +1306,7 @@ fn eng_nr_projection_bits(idx &Exlr8ExpertIndex, root string, e int, proj int) !
 		tok := eng_nr_plan_token(e, proj, u)
 		block_key := if e < 0 { 'shared.${tok}' } else { tok }
 		b := idx.blocks[block_key] or { return error('missing block ${block_key}') }
-		off, ulen := exlr8_expert_block_entry(b, e, proj, u)!
+		off, ulen := exlr8_expert_block_entry(&b, e, proj, u)!
 		fname := os.join_path(root, 'experts', 'exlr8-layer-000.${tok}.safetensors')
 		mut fbytes := []u8{}
 		if fname in files {

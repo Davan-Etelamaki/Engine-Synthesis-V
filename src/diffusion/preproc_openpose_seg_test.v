@@ -292,7 +292,7 @@ fn test_segformer_b0_loader_forward_and_nonflat_rgb() {
 	tensors := build_tiny_segformer_tensors(cfg)
 	pos_write_safetensors(ok_path, tensors)!
 	validate_segformer_model_header(ok_path)!
-	model := load_segformer_b0_weights_with_config(ok_path, cfg)!
+	model := load_segformer_b0_weights_with_config(ok_path, &cfg)!
 
 	// Reject incomplete header.
 	mut bad := tensors.clone()
@@ -301,7 +301,7 @@ fn test_segformer_b0_loader_forward_and_nonflat_rgb() {
 	if _ := validate_segformer_model_header(bad_path) {
 		assert false, 'missing dec.cls.weight must fail'
 	}
-	if _ := load_segformer_b0_weights_with_config(bad_path, cfg) {
+	if _ := load_segformer_b0_weights_with_config(bad_path, &cfg) {
 		assert false, 'incomplete segformer weights must fail'
 	}
 
@@ -361,7 +361,7 @@ fn test_segformer_b0_loader_forward_and_nonflat_rgb() {
 	rev_t['dec.cls.bias'] = PosTestTensor{[i64(cfg.num_classes)], []f32{len: cfg.num_classes, init: f32(0.0)}}
 	rev_path := os.join_path(tmp_dir, 'rev_concat_seg.safetensors')
 	pos_write_safetensors(rev_path, rev_t)!
-	rev_model := load_segformer_b0_weights_with_config(rev_path, cfg)!
+	rev_model := load_segformer_b0_weights_with_config(rev_path, &cfg)!
 	rev_logits, rh, rw := segformer_b0_forward_nchw(&rev_model, []f32{len: 3 * 32 * 32, init: f32(0.1)},
 		32, 32)!
 	assert rh == 8 && rw == 8
@@ -445,7 +445,7 @@ fn test_ready_neural_preprocessors_all_subsets_and_dispatch() {
 
 	// Pre-populate cached openpose + seg models and verify end-to-end engine.preprocess_image dispatch.
 	op_model := load_cmu_openpose_weights(pose_path)!
-	sf_model := load_segformer_b0_weights_with_config(seg_path, seg_cfg)!
+	sf_model := load_segformer_b0_weights_with_config(seg_path, &seg_cfg)!
 	e.neural_preproc = &NeuralPreprocCache{
 		openpose_path:  pose_path
 		openpose_model: &op_model
@@ -674,7 +674,7 @@ fn test_preproc_cooperative_cancellation() {
 	}
 	seg_path := os.join_path(tmp_dir, preproc_segformer_b0_filename)
 	pos_write_safetensors(seg_path, build_tiny_segformer_tensors(seg_cfg))!
-	seg_model := load_segformer_b0_weights_with_config(seg_path, seg_cfg)!
+	seg_model := load_segformer_b0_weights_with_config(seg_path, &seg_cfg)!
 	t1 := time.now()
 	if _, _, _ := segformer_b0_forward_nchw(&seg_model, []f32{len: 3 * 32 * 32, init: f32(0.1)},
 		32, 32,
@@ -731,7 +731,7 @@ fn test_preproc_cooperative_cancellation() {
 		]
 	}
 	t3 := time.now()
-	if _ := eng.prepare_control_previews(plan) {
+	if _ := eng.prepare_control_previews(&plan) {
 		assert false, 'expected prepare_control_previews to abort on cancel_check'
 	} else {
 		assert err.msg().contains('cancelled')

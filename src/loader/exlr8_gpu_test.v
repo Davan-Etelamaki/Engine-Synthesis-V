@@ -644,7 +644,7 @@ fn test_exlr8_decode_native_expert_gpu_f16_dispatch() ! {
 	// decode with the test-side oracle, then compare to GPU f16 output bits.
 	idx := s.expert_idx[0]
 	block := idx.blocks['shared.fp8b32'] or { panic('missing shared.fp8b32 block') }
-	off, ulen := exlr8_expert_block_entry(block, -1, 2, 0)!
+	off, ulen := exlr8_expert_block_entry(&block, -1, 2, 0)!
 	layer_base := '${s.root}/experts/exlr8-layer-${shared_layer:03d}'
 	wfile := os.read_file('${layer_base}.fp8b32.safetensors')!.bytes()
 	raw := wfile[int(off)..int(off + ulen)]
@@ -967,7 +967,7 @@ fn eg_nr_projection_bits(idx &Exlr8ExpertIndex, root string, e int, proj int) ![
 		tok := eg_nr_plan_token(e, proj, u)
 		block_key := if e < 0 { 'shared.${tok}' } else { tok }
 		b := idx.blocks[block_key] or { return error('missing block ${block_key}') }
-		off, ulen := exlr8_expert_block_entry(b, e, proj, u)!
+		off, ulen := exlr8_expert_block_entry(&b, e, proj, u)!
 		fname := os.join_path(root, 'experts', 'exlr8-layer-000.${tok}.safetensors')
 		mut fbytes := []u8{}
 		if fname in files {

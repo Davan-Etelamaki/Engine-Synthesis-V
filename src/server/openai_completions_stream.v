@@ -101,7 +101,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	} else {
 		false
 	}
-	logit_bias := parse_logit_bias(req_map)
+	logit_bias := h.parse_logit_bias_with_text(req_map)
 	want_logprobs, top_logprobs := parse_logprobs_opts(req_map)
 	if logit_bias.len > 0 {
 		stop_ids_check := h.cached_stop_ids(false)
@@ -121,10 +121,31 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	parsed_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
 	}
-	fwd_extras := with_capture_and_media(parsed_extras,
+	fwd_extras := with_capture_and_media(&parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
 	mut comp_extras := fwd_extras
 	comp_extras.request_id = active_req_id
+	n_choices := if fwd_extras.n_branches > 1 { fwd_extras.n_branches } else { 1 }
+	if n_choices > 16 {
+		return err_resp(.bad_request, 'n must be in 1..16', 'invalid_n')
+	}
+	if fwd_extras.best_of > 1 && stream {
+		return err_resp(.bad_request, 'best_of > 1 is not supported with stream=true', 'invalid_request_error')
+	}
+	if fwd_extras.best_of > 1 && fwd_extras.best_of < n_choices {
+		return err_resp(.bad_request, 'best_of must be >= n', 'invalid_request_error')
+	}
+	best_of_n := if fwd_extras.best_of > n_choices { fwd_extras.best_of } else { n_choices }
+	mut include_usage := true
+	if so := req_map['stream_options'] {
+		if so is map[string]json2.Any {
+			if iu := so['include_usage'] {
+				if !(iu is json2.Null) {
+					include_usage = iu.bool()
+				}
+			}
+		}
+	}
 	comp_prompt_toks := if prompts.len > 0 { h.encode_prompt(prompts[0]).len } else { 0 }
 	h.apply_request_guest_and_sys_policy(mut comp_extras, req, comp_prompt_toks, 0, false)
 	params := parse_sampler_params(req_map)
@@ -145,18 +166,118 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	if stream {
 		cmpl_pfx := 'data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":['
 		mut sb := strings.new_builder(512)
-		for ci, prompt in prompts {
+		total_slots := prompts.len * n_choices
+		mut slot_idx := 0
+		for prompt in prompts {
+			for ni := 0; ni < n_choices; ni++ {
+				ci := slot_idx
+				slot_idx++
+				mut c_params := params
+				if ni > 0 && c_params.seed >= 0 {
+					c_params.seed += i64(ni)
+				}
+				mut deltas := []cognition.StreamDelta{}
+				mut p_toks := 0
+				mut c_toks := 0
+				mut acc := 0
+				mut rej := 0
+				mut fin := 'length'
+				mut lps := []TokenLogprob{}
+				if zero_max_tokens {
+					p_toks = h.encode_prompt(prompt).len
+				} else {
+					d_res, pt, ct, ap, rp, fr, step, lp_res, _ := h.run_scheduled_request_with_meta(prompt,
+						&c_params, loop_dec, ban_eos, tools_json, response_format_json, &comp_extras)
+					if fr == 'overloaded' {
+						return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
+					}
+					deltas = d_res.clone()
+					p_toks = pt
+					c_toks = ct
+					acc = ap
+					rej = rp
+					fin = fr
+					last_step = step
+					lps = lp_res.clone()
+				}
+				total_prompt_toks += p_toks
+				total_comp_toks += c_toks
+				total_acc_pred += acc
+				total_rej_pred += rej
+				if echo && prompt.len > 0 {
+					sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(prompt)},"finish_reason":null}]}\n\n')
+				}
+				mut last_txt_idx := -1
+				for di, d in deltas {
+					if d.reasoning.len + d.content.len > 0 {
+						last_txt_idx = di
+					}
+				}
+				mut lp_cursor := 0
+				for di, d in deltas {
+					chunk_txt := d.reasoning + d.content
+					if chunk_txt.len > 0 {
+						mut lp_part := ''
+						if want_logprobs {
+							mut step_lps, next_cur := h.slice_real_logprobs_for_chunk(lps, lp_cursor, chunk_txt, di == last_txt_idx)
+							lp_cursor = next_cur
+							if step_lps.len == 0 && lps.len == 0 && h.opts.infer_fn != none {
+								step_lps = h.synthesize_logprobs_for_text(chunk_txt)
+							}
+							if step_lps.len > 0 {
+								lp_part = ',"logprobs":${h.format_completion_logprobs_json(step_lps, top_logprobs)}'
+							}
+						}
+						sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(chunk_txt)}${lp_part},"finish_reason":null}]}\n\n')
+					}
+				}
+				if suffix.len > 0 {
+					sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(suffix)},"finish_reason":null}]}\n\n')
+				}
+				if slot_idx < total_slots || !include_usage {
+					sb.write_string('${cmpl_pfx}{"index":${ci},"text":"","finish_reason":${jstr(fin)}}]}\n\n')
+				} else {
+					total_toks := total_prompt_toks + total_comp_toks
+					sb.write_string('${cmpl_pfx}{"index":${ci},"text":"","finish_reason":${jstr(fin)}}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n')
+				}
+			}
+		}
+		sb.write_string('data: [DONE]\n\n')
+		budget := h.compute_budget_for_request(total_prompt_toks, &params, false, &fwd_extras)
+		return with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), last_step), budget)
+	}
+
+	mut choices_json := []string{cap: prompts.len * n_choices}
+	mut rank_extras := comp_extras
+	if best_of_n > n_choices && !rank_extras.want_logprobs {
+		rank_extras = RequestForwardExtras{
+			...comp_extras
+			want_logprobs: true
+		}
+	}
+	for pi, prompt in prompts {
+		mut cand_texts := []string{cap: best_of_n}
+		mut cand_fins := []string{cap: best_of_n}
+		mut cand_lps := [][]TokenLogprob{cap: best_of_n}
+		mut cand_scores := []f64{cap: best_of_n}
+		mut cand_order := []int{cap: best_of_n}
+		for bi := 0; bi < best_of_n; bi++ {
+			mut c_params := params
+			if bi > 0 && c_params.seed >= 0 {
+				c_params.seed += i64(bi)
+			}
 			mut deltas := []cognition.StreamDelta{}
 			mut p_toks := 0
 			mut c_toks := 0
 			mut acc := 0
 			mut rej := 0
 			mut fin := 'length'
+			mut lps := []TokenLogprob{}
 			if zero_max_tokens {
 				p_toks = h.encode_prompt(prompt).len
 			} else {
 				d_res, pt, ct, ap, rp, fr, step, lp_res, _ := h.run_scheduled_request_with_meta(prompt,
-					params, loop_dec, ban_eos, tools_json, response_format_json, comp_extras)
+					&c_params, loop_dec, ban_eos, tools_json, response_format_json, &rank_extras)
 				if fr == 'overloaded' {
 					return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 				}
@@ -167,94 +288,62 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 				rej = rp
 				fin = fr
 				last_step = step
-				_ = lp_res
+				lps = lp_res.clone()
 			}
 			total_prompt_toks += p_toks
 			total_comp_toks += c_toks
 			total_acc_pred += acc
 			total_rej_pred += rej
-			if echo && prompt.len > 0 {
-				sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(prompt)},"finish_reason":null}]}\n\n')
+			mut txt_sb := strings.new_builder(256)
+			if echo {
+				txt_sb.write_string(prompt)
 			}
 			for d in deltas {
-				chunk_txt := d.reasoning + d.content
-				if chunk_txt.len > 0 {
-					lp_part := if want_logprobs {
-						',"logprobs":${h.format_completion_logprobs_json(h.synthesize_logprobs_for_text(chunk_txt), top_logprobs)}'
-					} else {
-						''
-					}
-					sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(chunk_txt)}${lp_part},"finish_reason":null}]}\n\n')
-				}
+				txt_sb.write_string(d.reasoning)
+				txt_sb.write_string(d.content)
 			}
 			if suffix.len > 0 {
-				sb.write_string('${cmpl_pfx}{"index":${ci},"text":${jstr(suffix)},"finish_reason":null}]}\n\n')
+				txt_sb.write_string(suffix)
 			}
-			if ci < prompts.len - 1 {
-				sb.write_string('${cmpl_pfx}{"index":${ci},"text":"","finish_reason":${jstr(fin)}}]}\n\n')
+			mut score := f64(0.0)
+			for lp in lps {
+				score += f64(sanitize_f32(lp.logprob))
+			}
+			cand_order << bi
+			cand_texts << txt_sb.str()
+			cand_fins << fin
+			cand_lps << lps
+			cand_scores << score
+		}
+		if best_of_n > n_choices {
+			for a := 0; a < cand_order.len; a++ {
+				for b := a + 1; b < cand_order.len; b++ {
+					if cand_scores[cand_order[b]] > cand_scores[cand_order[a]] {
+						tmp := cand_order[a]
+						cand_order[a] = cand_order[b]
+						cand_order[b] = tmp
+					}
+				}
+			}
+		}
+		for ni := 0; ni < n_choices; ni++ {
+			pick := cand_order[ni]
+			txt_str := cand_texts[pick]
+			lps := cand_lps[pick]
+			fin := cand_fins[pick]
+			eff_lps := if want_logprobs && lps.len == 0 && txt_str.len > 0 && h.opts.infer_fn != none {
+				h.synthesize_logprobs_for_text(txt_str)
 			} else {
-				total_toks := total_prompt_toks + total_comp_toks
-				sb.write_string('${cmpl_pfx}{"index":${ci},"text":"","finish_reason":${jstr(fin)}}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n')
+				lps
 			}
-		}
-		sb.write_string('data: [DONE]\n\n')
-		budget := h.compute_budget_for_request(total_prompt_toks, params, false, fwd_extras)
-		return with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), last_step), budget)
-	}
-
-	mut choices_json := []string{cap: prompts.len}
-	for ci, prompt in prompts {
-		mut deltas := []cognition.StreamDelta{}
-		mut p_toks := 0
-		mut c_toks := 0
-		mut acc := 0
-		mut rej := 0
-		mut fin := 'length'
-		mut lps := []TokenLogprob{}
-		if zero_max_tokens {
-			p_toks = h.encode_prompt(prompt).len
-		} else {
-			d_res, pt, ct, ap, rp, fr, step, lp_res, _ := h.run_scheduled_request_with_meta(prompt,
-				params, loop_dec, ban_eos, tools_json, response_format_json, comp_extras)
-			if fr == 'overloaded' {
-				return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
+			lp_field := if want_logprobs {
+				',"logprobs":${h.format_completion_logprobs_json(eff_lps, top_logprobs)}'
+			} else {
+				''
 			}
-			deltas = d_res.clone()
-			p_toks = pt
-			c_toks = ct
-			acc = ap
-			rej = rp
-			fin = fr
-			last_step = step
-			lps = lp_res.clone()
+			choice_idx := pi * n_choices + ni
+			choices_json << '{"index":${choice_idx},"text":${jstr(txt_str)}${lp_field},"finish_reason":${jstr(fin)}}'
 		}
-		total_prompt_toks += p_toks
-		total_comp_toks += c_toks
-		total_acc_pred += acc
-		total_rej_pred += rej
-		mut txt_sb := strings.new_builder(256)
-		if echo {
-			txt_sb.write_string(prompt)
-		}
-		for d in deltas {
-			txt_sb.write_string(d.reasoning)
-			txt_sb.write_string(d.content)
-		}
-		if suffix.len > 0 {
-			txt_sb.write_string(suffix)
-		}
-		txt_str := txt_sb.str()
-		eff_lps := if want_logprobs && lps.len == 0 && txt_str.len > 0 {
-			h.synthesize_logprobs_for_text(txt_str)
-		} else {
-			lps
-		}
-		lp_field := if want_logprobs {
-			',"logprobs":${h.format_completion_logprobs_json(eff_lps, top_logprobs)}'
-		} else {
-			''
-		}
-		choices_json << '{"index":${ci},"text":${jstr(txt_str)}${lp_field},"finish_reason":${jstr(fin)}}'
 	}
 	total_toks := total_prompt_toks + total_comp_toks
 	plp_field := if fwd_extras.prompt_logprobs_n > 0 {
@@ -263,7 +352,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 		''
 	}
 	body := '{"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[${choices_json.join(',')}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}},"timings":${req_cap.timings.to_json()}${plp_field}}'
-	budget := h.compute_budget_for_request(total_prompt_toks, params, false, fwd_extras)
+	budget := h.compute_budget_for_request(total_prompt_toks, &params, false, &fwd_extras)
 	return with_budget_headers(with_step_header(json_resp(.ok, body), last_step), budget)
 }
 
@@ -271,7 +360,7 @@ fn collect_stream_fallback_tool_calls(mut capture StreamFallbackCapture, tools [
 	if capture.truncated {
 		_ = capture.take()
 		if structured_log_enabled('warn') {
-			log_structured_event(StructuredLogEvent{
+			log_structured_event(&StructuredLogEvent{
 				level:      'warn'
 				event:      'stream_fallback_tool_call_truncated'
 				request_id: request_id
@@ -332,7 +421,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		1
 	}
 	if n_choices < 1 || n_choices > 16 {
-		write_http_response(mut conn, err_resp(.bad_request, 'n must be in 1..16', 'invalid_n'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, 'n must be in 1..16', 'invalid_n'), false, '/v1/chat/completions')
 		return
 	}
 	mut ban_eos := if bv := req_map['ban_eos_token'] {
@@ -340,7 +429,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	} else {
 		false
 	}
-	logit_bias := parse_logit_bias(req_map)
+	logit_bias := h.parse_logit_bias_with_text(req_map)
 	want_logprobs, top_logprobs := parse_logprobs_opts(req_map)
 	if logit_bias.len > 0 {
 		stop_ids_check := h.cached_stop_ids(false)
@@ -353,19 +442,19 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		}
 	}
 	_, _, _, _ := parse_loopcd_overrides(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_loopcd'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_loopcd'), false, '/v1/chat/completions')
 		return
 	}
 	return_progress := parse_return_progress_opt(req_map, '')
 	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false, '/v1/chat/completions')
 		return
 	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
-			write_http_response(mut conn, err_resp(.bad_request, 'Invalid GBNF grammar: ${err}', 'invalid_grammar'), false) or {}
+			write_http_response_logged(mut conn, err_resp(.bad_request, 'Invalid GBNF grammar: ${err}', 'invalid_grammar'), false, '/v1/chat/completions')
 			return
 		}
 	}
@@ -383,12 +472,15 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 
 	parallel_tool_calls := parse_parallel_tool_calls(req_map)
 	mut msgs, media := parse_messages_with_media_validated(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_multimodal_role'), false) or {}
+		code := if err.msg().starts_with('unsupported_feature:') { 'unsupported_feature' } else { 'invalid_multimodal_role' }
+		write_http_response(mut conn, err_resp(.bad_request, err.msg(), code), false) or {
+			eprintln('[server] stream_chat_completions error write failed: ${err}')
+		}
 		return
 	}
 	mut tools := cognition.canonicalize_tools(parse_tools(req_map))
 	apply_openai_tool_choice(req_map, mut tools, mut msgs) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_tool_choice'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_tool_choice'), false, '/v1/chat/completions')
 		return
 	}
 	if rf_any := req_map['response_format'] {
@@ -405,18 +497,18 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 					if fwd_extras.grammar_src.len == 0 {
 						gsrc, _ := validate_and_compile_response_format_grammar(rf_type, rfm)
 						if gsrc.len > 0 {
-							fwd_extras = with_grammar_src(fwd_extras, gsrc)
+							fwd_extras = with_grammar_src(&fwd_extras, gsrc)
 						}
 					}
 				}
 				'json_schema' {
 					gsrc, verr_opt := validate_and_compile_response_format_grammar(rf_type, rfm)
 					if verr := verr_opt {
-						write_http_response(mut conn, verr, false) or {}
+						write_http_response_logged(mut conn, verr, false, '/v1/chat/completions')
 						return
 					}
 					if fwd_extras.grammar_src.len == 0 && gsrc.len > 0 {
-						fwd_extras = with_grammar_src(fwd_extras, gsrc)
+						fwd_extras = with_grammar_src(&fwd_extras, gsrc)
 					}
 					schema_str := if js := rfm['json_schema'] { js.json_str() } else { '{}' }
 					msgs << tokenizer.ChatMessage{
@@ -425,7 +517,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 					}
 				}
 				else {
-					write_http_response(mut conn, err_resp(.bad_request, 'Unsupported response_format type: ${rf_type}', 'unsupported_feature'), false) or {}
+					write_http_response_logged(mut conn, err_resp(.bad_request, 'Unsupported response_format type: ${rf_type}', 'unsupported_feature'), false, '/v1/chat/completions')
 					return
 				}
 			}
@@ -441,16 +533,16 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	prompt := h.apply_auto_truncation_if_needed(req_map, cfg.max_seq_len, mut msgs, tools,
 		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt_with_effort(msgs,
 			tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort)) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false, '/v1/chat/completions')
 		return
 	}
 	mut init_seg_ids := []u32{}
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {
-			write_http_response(mut conn, err_resp(.bad_request, 'Multimodal input error: ${err}', 'invalid_multimodal_input'), false) or {}
+			write_http_response_logged(mut conn, err_resp(.bad_request, 'Multimodal input error: ${err}', 'invalid_multimodal_input'), false, '/v1/chat/completions')
 			return
 		}
-		fwd_extras = with_capture_and_media(fwd_extras, unsafe { nil }, mm_spans, mm_ids)
+		fwd_extras = with_capture_and_media(&fwd_extras, unsafe { nil }, mm_spans, mm_ids)
 	} else {
 		init_seg_ids = h.encode_chat_prompt_ids(msgs, tools, enable_think, preserve_think,
 			custom_tpl, fwd_extras.reasoning_effort)
@@ -524,9 +616,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		mut lp_cap := &JobCapture{}
 		mut lp_cursor := 0
 		mut lp_cur_ptr := &lp_cursor
-		c_extras := with_capture_and_media(fwd_extras, lp_cap, []model.ImageEmbedSpan{}, []u32{})
+		c_extras := with_capture_and_media(&fwd_extras, lp_cap, []model.ImageEmbedSpan{}, []u32{})
 		c_extras_init := if media.len == 0 && init_seg_ids.len > 0 {
-			with_capture_and_media(c_extras, lp_cap, []model.ImageEmbedSpan{}, init_seg_ids)
+			with_capture_and_media(&c_extras, lp_cap, []model.ImageEmbedSpan{}, init_seg_ids)
 		} else {
 			c_extras
 		}
@@ -600,7 +692,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			}
 			if td := d.tool_call_delta {
 				if srv_tools_on && is_server_tool(td.name) { return true }
-				evts, next_idx := process_chat_stream_tool_call_delta(mut tc_st, emit.tool_idx, td, tools, req_id, ci, choice_pfx, parallel_tool_calls, tool_choice_none)
+				evts, next_idx := process_chat_stream_tool_call_delta(mut tc_st, emit.tool_idx, &td, tools, req_id, ci, choice_pfx, parallel_tool_calls, tool_choice_none)
 				emit.tool_idx = next_idx
 				for evt in evts {
 					write_sse_chunk(mut conn_ptr, evt) or {
@@ -627,15 +719,17 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		}
 
 		mut prompt_toks, mut comp_toks, mut acc_pred, mut rej_pred, mut finish_reason, _, _, cached_prefix := h.stream_scheduled_request_with_cache(prompt,
-			c_params, loop_dec, ban_eos, tools_json, response_format_json, c_extras_init, on_start, on_delta)
+			&c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras_init, on_start, on_delta)
 		if srv_buf.tcs.len > 0 && emit.tool_idx == 0 && emit.write_ok {
-			finish_reason, prompt_toks, comp_toks, acc_pred, rej_pred = h.stream_chat_server_tool_followup(mut conn, mut emit, choice_pfx, msgs, tools, enable_think, preserve_think, custom_tpl, c_params, loop_dec, ban_eos, tools_json, response_format_json, c_extras, req_id, srv_buf.tcs, prompt_toks, comp_toks, acc_pred, rej_pred)
+			finish_reason, prompt_toks, comp_toks, acc_pred, rej_pred = h.stream_chat_server_tool_followup(mut conn, mut emit, choice_pfx, msgs, tools, enable_think, preserve_think, custom_tpl, &c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras, req_id, srv_buf.tcs, prompt_toks, comp_toks, acc_pred, rej_pred)
 		}
 		if finish_reason == 'overloaded' {
 			if !emit.headers_sent {
-				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
+				write_http_response_logged(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false, '/v1/chat/completions')
 			} else {
-				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
+				if !write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n', '/v1/chat/completions') {
+					emit.write_ok = false
+				}
 				finalize_sse_stream(mut conn, mut emit)
 			}
 			return
@@ -660,7 +754,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		if tc_st.live {
 			idx := emit.tool_idx
 			schema := find_tool_schema_json(tools, tc_st.name)
-			close_frag := closing_tool_args_fragment(tc_st.arg_st, schema)
+			close_frag := closing_tool_args_fragment(&tc_st.arg_st, schema)
 			tc_st.arg_st.reset()
 			tc_st.live = false
 			tc_st.name = ''
@@ -668,7 +762,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			tc_st.closed_name = ''
 			emit.tool_idx++
 			evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
-			write_sse_chunk(mut conn, evt) or { return }
+			if !write_sse_chunk_logged(mut conn, evt, '/v1/chat/completions') {
+				return
+			}
 		} else if capture_stream_content && emit.tool_idx == 0 && stream_content.len() > 0 {
 			rec_tcs := collect_stream_fallback_tool_calls(mut stream_content, tools, finish_reason, msgs, req_map, tool_choice_none, parallel_tool_calls, req_id, '/v1/chat/completions')
 			for tc in rec_tcs {
@@ -685,7 +781,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 				tc_json := encode_tool_call_json_with_schema(tc, idx, call_id, schema)
 				emit.tool_idx++
 				evt := '${choice_pfx}{"tool_calls":[${tc_json}]},"finish_reason":null}]}\n\n'
-				write_sse_chunk(mut conn, evt) or { return }
+				if !write_sse_chunk_logged(mut conn, evt, '/v1/chat/completions') {
+					return
+				}
 			}
 		}
 		eff_finish := if emit.tool_idx > 0 && finish_reason != 'length' {
@@ -696,18 +794,26 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			finish_reason
 		}
 		fin_evt := '${choice_pfx}{},"finish_reason":${jstr(eff_finish)}}]}\n\n'
-		write_sse_chunk(mut conn, fin_evt) or { return }
+		if !write_sse_chunk_logged(mut conn, fin_evt, '/v1/chat/completions') {
+			return
+		}
 		if ci == n_choices - 1 && include_usage {
 			total_toks := total_prompt_toks + total_comp_toks
 			usage_evt := '${chunk_pfx}],"usage":{"prompt_tokens":${total_prompt_toks},"prompt_tokens_details":{"cached_tokens":${total_cached_prefix}},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred},"loop_passes":${loop_dec.passes}},"timings":${lp_cap.timings.to_json()}}\n\n'
-			write_sse_chunk(mut conn, usage_evt) or { return }
+			if !write_sse_chunk_logged(mut conn, usage_evt, '/v1/chat/completions') {
+				return
+			}
 		}
 	}
 	if !emit.headers_sent {
-		write_sse_headers(mut conn) or { return }
+		if !write_sse_headers_logged(mut conn, '/v1/chat/completions') {
+			return
+		}
 		emit.headers_sent = true
 	}
-	write_sse_chunk(mut conn, 'data: [DONE]\n\n') or { return }
+	if !write_sse_chunk_logged(mut conn, 'data: [DONE]\n\n', '/v1/chat/completions') {
+		return
+	}
 	finalize_sse_stream(mut conn, mut emit)
 }
 
@@ -722,7 +828,7 @@ mut:
 	arg_st          StreamedToolArgState
 }
 
-fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int, td cognition.ToolCallDelta, tools []tokenizer.ChatTool, req_id string, ci int, choice_pfx string, parallel_tool_calls bool, tool_choice_none bool) ([]string, int) {
+fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int, td &cognition.ToolCallDelta, tools []tokenizer.ChatTool, req_id string, ci int, choice_pfx string, parallel_tool_calls bool, tool_choice_none bool) ([]string, int) {
 	mut evts := []string{}
 	mut cur_idx := tool_idx
 	if tool_choice_none || (!parallel_tool_calls && cur_idx >= 1) {
@@ -731,7 +837,7 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 	if td.is_start {
 		if st.live {
 			prev_schema := find_tool_schema_json(tools, st.name)
-			prev_close := closing_tool_args_fragment(st.arg_st, prev_schema)
+			prev_close := closing_tool_args_fragment(&st.arg_st, prev_schema)
 			evts << '${choice_pfx}{"tool_calls":[{"index":${cur_idx},"function":{"arguments":${jstr(prev_close)}}}]},"finish_reason":null}]}\n\n'
 			st.arg_st.reset()
 			st.live = false
@@ -770,7 +876,7 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 	}
 	if td.is_end && st.live {
 		schema := find_tool_schema_json(tools, st.name)
-		close_frag := closing_tool_args_fragment(st.arg_st, schema)
+		close_frag := closing_tool_args_fragment(&st.arg_st, schema)
 		closed_name := if st.name.len > 0 { st.name } else { td.name }
 		closed_raw := if st.raw_name.len > 0 { st.raw_name } else { td.name }
 		st.arg_st.reset()
@@ -801,7 +907,7 @@ fn process_chat_stream_tool_call(mut st ChatStreamToolState, tool_idx int, tc co
 	}
 	if st.live {
 		schema := find_tool_schema_json(tools, st.name)
-		close_frag := closing_tool_args_fragment(st.arg_st, schema)
+		close_frag := closing_tool_args_fragment(&st.arg_st, schema)
 		st.arg_st.reset()
 		st.live = false
 		st.name = ''
@@ -844,15 +950,15 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 	cfg := h.cfg_store.snapshot()
 
 	prompts := parse_completions_prompts(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_prompt'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_prompt'), false, '/v1/completions')
 		return
 	}
 	suffix := parse_completions_suffix(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_suffix'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_suffix'), false, '/v1/completions')
 		return
 	}
 	zero_max_tokens := parse_completions_zero_max_tokens(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_max_tokens'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_max_tokens'), false, '/v1/completions')
 		return
 	}
 	echo := if ev := req_map['echo'] { !(ev is json2.Null) && ev.bool() } else { false }
@@ -872,7 +978,7 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 	} else {
 		false
 	}
-	logit_bias := parse_logit_bias(req_map)
+	logit_bias := h.parse_logit_bias_with_text(req_map)
 	want_logprobs, top_logprobs := parse_logprobs_opts(req_map)
 	if logit_bias.len > 0 {
 		stop_ids_check := h.cached_stop_ids(false)
@@ -885,13 +991,36 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 		}
 	}
 	_, _, _, _ := parse_loopcd_overrides(req_map) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_loopcd'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_loopcd'), false, '/v1/completions')
 		return
 	}
 	return_progress := parse_return_progress_opt(req_map, '')
 	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
-		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false, '/v1/completions')
 		return
+	}
+	n_choices := if fwd_extras.n_branches > 1 { fwd_extras.n_branches } else { 1 }
+	if n_choices > 16 {
+		write_http_response(mut conn, err_resp(.bad_request, 'n must be in 1..16', 'invalid_n'), false) or {
+			eprintln('[server] stream_completions invalid_n write failed: ${err}')
+		}
+		return
+	}
+	if fwd_extras.best_of > 1 {
+		write_http_response(mut conn, err_resp(.bad_request, 'best_of > 1 is not supported with stream=true', 'invalid_request_error'), false) or {
+			eprintln('[server] stream_completions best_of write failed: ${err}')
+		}
+		return
+	}
+	mut include_usage := true
+	if so := req_map['stream_options'] {
+		if so is map[string]json2.Any {
+			if iu := so['include_usage'] {
+				if !(iu is json2.Null) {
+					include_usage = iu.bool()
+				}
+			}
+		}
 	}
 	params := parse_sampler_params(req_map)
 	tools_json, response_format_json := extract_template_json(req_map)
@@ -950,108 +1079,174 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 	mut total_acc_pred := 0
 	mut total_rej_pred := 0
 
-	for ci, prompt in prompts {
-		choice_pfx := '${cmpl_pfx}{"index":${ci},"text":'
-		if zero_max_tokens {
+	total_slots := prompts.len * n_choices
+	mut slot_idx := 0
+	for prompt in prompts {
+		for ni := 0; ni < n_choices; ni++ {
+			ci := slot_idx
+			slot_idx++
+			mut c_params := params
+			if ni > 0 && c_params.seed >= 0 {
+				c_params.seed += i64(ni)
+			}
+			choice_pfx := '${cmpl_pfx}{"index":${ci},"text":'
+			if zero_max_tokens {
+				if !emit.headers_sent {
+					write_sse_headers(mut conn_ptr) or {
+						emit.write_ok = false
+						return
+					}
+					emit.headers_sent = true
+				}
+				total_prompt_toks += h.encode_prompt(prompt).len
+				if echo && prompt.len > 0 {
+					write_sse_chunk(mut conn, '${choice_pfx}${jstr(prompt)},"finish_reason":null}]}\n\n') or {
+						emit.write_ok = false
+						eprintln('[server] stream_completions zero_max_tokens echo write failed: ${err}')
+						return
+					}
+				}
+				if suffix.len > 0 {
+					write_sse_chunk(mut conn, '${choice_pfx}${jstr(suffix)},"finish_reason":null}]}\n\n') or {
+						emit.write_ok = false
+						eprintln('[server] stream_completions zero_max_tokens suffix write failed: ${err}')
+						return
+					}
+				}
+				if slot_idx < total_slots || !include_usage {
+					write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":"length"}]}\n\n') or {
+						emit.write_ok = false
+						eprintln('[server] stream_completions zero_max_tokens finish write failed: ${err}')
+						return
+					}
+				} else {
+					total_toks := total_prompt_toks + total_comp_toks
+					write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":"length"}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n') or {
+						emit.write_ok = false
+						eprintln('[server] stream_completions zero_max_tokens usage write failed: ${err}')
+						return
+					}
+				}
+				continue
+			}
+
+			mut lp_cap := &JobCapture{}
+			mut lp_cursor := 0
+			mut lp_cur_ptr := &lp_cursor
+			c_extras := with_capture_and_media(&fwd_extras, lp_cap, []model.ImageEmbedSpan{}, []u32{})
+			on_start := fn [mut emit, mut conn_ptr, choice_pfx, echo, prompt] (_prompt_toks int) bool {
+				if !emit.headers_sent {
+					write_sse_headers(mut conn_ptr) or {
+						emit.write_ok = false
+						return false
+					}
+					emit.headers_sent = true
+				}
+				if echo && prompt.len > 0 {
+					write_sse_chunk(mut conn_ptr, '${choice_pfx}${jstr(prompt)},"finish_reason":null}]}\n\n') or {
+						emit.write_ok = false
+						return false
+					}
+				}
+				return true
+			}
+			mut h_ptr2 := &h
+			on_delta := fn [mut emit, mut conn_ptr, mut h_ptr2, mut lp_cap, mut lp_cur_ptr, choice_pfx, want_logprobs, top_logprobs] (d cognition.StreamDelta) bool {
+				chunk_txt := d.reasoning + d.content
+				if chunk_txt.len > 0 {
+					emit.out_sb.go_back_to(0)
+					emit.out_sb.write_string(choice_pfx)
+					write_json_escaped(mut emit.out_sb, chunk_txt)
+					if want_logprobs {
+						mut step_lps := []TokenLogprob{}
+						h_ptr2.fwd_state.mu.@lock()
+						cur := unsafe { *lp_cur_ptr }
+						if lp_cap.logprobs.len > cur {
+							step_lps = lp_cap.logprobs[cur..].clone()
+							unsafe {
+								*lp_cur_ptr = lp_cap.logprobs.len
+							}
+						}
+						h_ptr2.fwd_state.mu.unlock()
+						if step_lps.len == 0 && h_ptr2.opts.infer_fn != none {
+							step_lps = h_ptr2.synthesize_logprobs_for_text(chunk_txt)
+						}
+						if step_lps.len > 0 {
+							emit.out_sb.write_string(',"logprobs":')
+							emit.out_sb.write_string(h_ptr2.format_completion_logprobs_json(step_lps, top_logprobs))
+						}
+					}
+					emit.out_sb.write_string(',"finish_reason":null}]}\n\n')
+					write_sse_chunk_sb(mut conn_ptr, mut emit.out_sb) or {
+						emit.write_ok = false
+						return false
+					}
+				}
+				return true
+			}
+
+			prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, _ := h.stream_scheduled_request_opts(prompt,
+				&c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras, on_start, on_delta)
+			if finish_reason == 'overloaded' {
+				if !emit.headers_sent {
+					write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {
+						eprintln('[server] stream_completions overloaded response write failed: ${err}')
+					}
+				} else {
+					write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {
+						emit.write_ok = false
+						eprintln('[server] stream_completions overloaded sse write failed: ${err}')
+					}
+					finalize_sse_stream(mut conn, mut emit)
+				}
+				return
+			}
+			if !emit.write_ok {
+				return
+			}
 			if !emit.headers_sent {
-				write_sse_headers(mut conn_ptr) or {
+				write_sse_headers(mut conn) or {
 					emit.write_ok = false
 					return
 				}
 				emit.headers_sent = true
 			}
-			total_prompt_toks += h.encode_prompt(prompt).len
-			if echo && prompt.len > 0 {
-				write_sse_chunk(mut conn, '${choice_pfx}${jstr(prompt)},"finish_reason":null}]}\n\n') or { return }
-			}
+			total_prompt_toks += prompt_toks
+			total_comp_toks += comp_toks
+			total_acc_pred += acc_pred
+			total_rej_pred += rej_pred
 			if suffix.len > 0 {
-				write_sse_chunk(mut conn, '${choice_pfx}${jstr(suffix)},"finish_reason":null}]}\n\n') or { return }
+				write_sse_chunk(mut conn, '${choice_pfx}${jstr(suffix)},"finish_reason":null}]}\n\n') or {
+					emit.write_ok = false
+					eprintln('[server] stream_completions suffix sse write failed: ${err}')
+					return
+				}
 			}
-			if ci < prompts.len - 1 {
-				write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":"length"}]}\n\n') or { return }
+			if slot_idx < total_slots || !include_usage {
+				write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":${jstr(finish_reason)}}]}\n\n') or {
+					emit.write_ok = false
+					eprintln('[server] stream_completions finish sse write failed: ${err}')
+					return
+				}
 			} else {
 				total_toks := total_prompt_toks + total_comp_toks
-				write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":"length"}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n') or { return }
-			}
-			continue
-		}
-
-		on_start := fn [mut emit, mut conn_ptr, choice_pfx, echo, prompt] (_prompt_toks int) bool {
-			if !emit.headers_sent {
-				write_sse_headers(mut conn_ptr) or {
+				fin_evt := '${choice_pfx}"","finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n'
+				write_sse_chunk(mut conn, fin_evt) or {
 					emit.write_ok = false
-					return false
-				}
-				emit.headers_sent = true
-			}
-			if echo && prompt.len > 0 {
-				write_sse_chunk(mut conn_ptr, '${choice_pfx}${jstr(prompt)},"finish_reason":null}]}\n\n') or {
-					emit.write_ok = false
-					return false
+					eprintln('[server] stream_completions usage sse write failed: ${err}')
+					return
 				}
 			}
-			return true
-		}
-		mut h_ptr2 := &h
-		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr2, choice_pfx, want_logprobs, top_logprobs] (d cognition.StreamDelta) bool {
-			chunk_txt := d.reasoning + d.content
-			if chunk_txt.len > 0 {
-				emit.out_sb.go_back_to(0)
-				emit.out_sb.write_string(choice_pfx)
-				write_json_escaped(mut emit.out_sb, chunk_txt)
-				if want_logprobs {
-					emit.out_sb.write_string(',"logprobs":')
-					emit.out_sb.write_string(h_ptr2.format_completion_logprobs_json(h_ptr2.synthesize_logprobs_for_text(chunk_txt), top_logprobs))
-				}
-				emit.out_sb.write_string(',"finish_reason":null}]}\n\n')
-				write_sse_chunk_sb(mut conn_ptr, mut emit.out_sb) or {
-					emit.write_ok = false
-					return false
-				}
-			}
-			return true
-		}
-
-		prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, _ := h.stream_scheduled_request_opts(prompt,
-			params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras, on_start, on_delta)
-		if finish_reason == 'overloaded' {
-			if !emit.headers_sent {
-				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
-			} else {
-				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
-				finalize_sse_stream(mut conn, mut emit)
-			}
-			return
-		}
-		if !emit.write_ok {
-			return
-		}
-		if !emit.headers_sent {
-			write_sse_headers(mut conn) or {
-				emit.write_ok = false
-				return
-			}
-			emit.headers_sent = true
-		}
-		total_prompt_toks += prompt_toks
-		total_comp_toks += comp_toks
-		total_acc_pred += acc_pred
-		total_rej_pred += rej_pred
-		if suffix.len > 0 {
-			write_sse_chunk(mut conn, '${choice_pfx}${jstr(suffix)},"finish_reason":null}]}\n\n') or { return }
-		}
-		if ci < prompts.len - 1 {
-			write_sse_chunk(mut conn, '${choice_pfx}"","finish_reason":${jstr(finish_reason)}}]}\n\n') or { return }
-		} else {
-			total_toks := total_prompt_toks + total_comp_toks
-			fin_evt := '${choice_pfx}"","finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${total_prompt_toks},"completion_tokens":${total_comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${total_acc_pred},"rejected_prediction_tokens":${total_rej_pred}}}\n\n'
-			write_sse_chunk(mut conn, fin_evt) or { return }
 		}
 	}
 	if !emit.headers_sent {
-		write_sse_headers(mut conn) or { return }
+		if !write_sse_headers_logged(mut conn, '/v1/completions') {
+			return
+		}
 		emit.headers_sent = true
 	}
-	write_sse_chunk(mut conn, 'data: [DONE]\n\n') or { return }
+	if !write_sse_chunk_logged(mut conn, 'data: [DONE]\n\n', '/v1/completions') {
+		return
+	}
 	finalize_sse_stream(mut conn, mut emit)
 }

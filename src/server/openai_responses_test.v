@@ -175,7 +175,7 @@ fn test_responses_previous_response_id_blocks_cross_tenant_adoption() {
 	req_b := resp_idor_req(.post, '/v1/responses', tenant_b, '')
 
 	// Seed Tenant A's response in h.resp_store with Tenant A's owner_key_hash.
-	h.resp_store.put(StoredResponse{
+	h.resp_store.put(&StoredResponse{
 		id:             'resp_tenant_a_secret'
 		created_at:     time.now().unix()
 		model:          'test-model'

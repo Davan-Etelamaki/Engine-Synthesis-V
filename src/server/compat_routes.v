@@ -1,13 +1,10 @@
 module server
 
 import config
-import crypto.sha256
 import encoding.base64
 import json2
-import math
 import multimodal
 import net.http
-import os
 import strings
 import sync
 import time
@@ -158,13 +155,7 @@ pub fn p3_compat_state() &P3CompatState {
 
 // ---- D1-25 Histogram & Request Recording ----
 
-const p3_max_instances = 64
-const p3_max_downloads = 128
-const p3_max_mcp_servers = 64
 const p3_max_tool_media = 128
-const p3_max_extensions = 64
-const p3_max_learned_400 = 128
-const p3_max_settings = 256
 
 const vllm_ttft_bounds = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0]!
 const vllm_tpot_bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]!
@@ -329,27 +320,6 @@ pub fn learn_400_enum_values(err_body string) []string {
 	return []string{}
 }
 
-fn validate_hf_repo_id(repo_id string) ! {
-	r := repo_id.trim_space()
-	if r.len < 3 || r.len > 128 {
-		return error('invalid HF repo_id length')
-	}
-	if r.contains('..') || r.starts_with('/') || r.contains('\\') || r.contains('://') {
-		return error('unsafe HF repo_id rejected')
-	}
-	parts := r.split('/')
-	if parts.len != 2 || parts[0].len == 0 || parts[1].len == 0 {
-		return error('HF repo_id must be org/model')
-	}
-	for ch in r {
-		ok := (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
-			|| ch in [`/`, `-`, `_`, `.`]
-		if !ok {
-			return error('invalid character in HF repo_id')
-		}
-	}
-}
-
 fn is_safe_asset_id(id string) bool {
 	if id.len == 0 || id.len > 128 || id.contains('..') || id.contains('/') || id.contains('\\') {
 		return false
@@ -376,31 +346,6 @@ fn (mut h Handler) sample_measured_vram_mb() (bool, int, int, string) {
 		return false, 0, 0, reason
 	}
 	return true, int(s.vram_used_mib), int(s.vram_total_mib), ''
-}
-
-fn validate_mcp_stdio_endpoint(endpoint string) ! {
-	allow_raw := os.getenv('ESV_MCP_STDIO_ALLOWLIST').trim_space()
-	if allow_raw.len == 0 {
-		return error('stdio MCP transport disabled: ESV_MCP_STDIO_ALLOWLIST is not configured')
-	}
-	if !os.is_abs_path(endpoint) || endpoint.contains('..') || endpoint.contains('\x00')
-		|| endpoint.contains('\r') || endpoint.contains('\n') {
-		return error('stdio MCP endpoint must be a canonical absolute executable path')
-	}
-	clean := os.real_path(endpoint)
-	if !os.is_abs_path(clean) || !os.is_executable(clean) {
-		return error('stdio MCP endpoint is not an executable file')
-	}
-	for entry in allow_raw.split(',') {
-		cand := entry.trim_space()
-		if cand.len == 0 || !os.is_abs_path(cand) {
-			continue
-		}
-		if os.real_path(cand) == clean || cand == endpoint {
-			return
-		}
-	}
-	return error('stdio MCP endpoint is not in ESV_MCP_STDIO_ALLOWLIST')
 }
 
 fn decode_base64_strict_capped(raw string, max_decoded_bytes int) ![]u8 {
@@ -456,6 +401,9 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 		m := decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 		}
+		if 'vram_total_mb' in m || 'expert_cache_mb' in m {
+			return err_resp_status(501, 'Direct vram_total_mb and expert_cache_mb mutations are not wired to live GPU memory controller; use vram_reserve_gib or POST /admin/reallocate', 'unsupported_operation')
+		}
 		mut applied_reserve := false
 		mut cur_cfg := h.cfg_store.snapshot()
 		if v := m['vram_reserve_gib'] {
@@ -472,27 +420,19 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 					return err_resp(.bad_request, 'Invalid vram_reserve_gib: ${err.msg()}', 'invalid_vram_reserve_gib')
 				}
 				cur_cfg = next_cfg
+				mut mdl_ref := h.opts.model
+				h.run_serialized(fn [next_cfg, mut mdl_ref] () {
+					if mdl_ref != unsafe { nil } {
+						mdl_ref.cfg = next_cfg
+					}
+				})
 				applied_reserve = true
 			}
 		}
-		mut applied_total := false
-		mut applied_expert := false
 		st.mu.@lock()
 		if ok_vram {
 			st.vram_total_mb = live_total
 			st.vram_used_mb = live_used
-		}
-		if v := m['vram_total_mb'] {
-			if v.int() > 0 {
-				st.vram_total_mb = v.int()
-				applied_total = true
-			}
-		}
-		if v := m['expert_cache_mb'] {
-			if v.int() >= 0 {
-				st.elastic_vision_ctrl.expert_cache_mb = v.int()
-				applied_expert = true
-			}
 		}
 		free_mb := if st.vram_total_mb >= st.vram_used_mb {
 			st.vram_total_mb - st.vram_used_mb
@@ -506,7 +446,7 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 		st.mu.unlock()
 		eff_res_gib := config.effective_vram_reserve_gib(cur_cfg.vram_reserve_gib,
 			f64(tot) / 1024.0)
-		return json_resp(.ok, '{"ok":true,"non_draining":true,"vram_measured":${ok_vram},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"elastic_vision_state":${jstr(ev_state)},"vram_reserve_gib":${cur_cfg.vram_reserve_gib:.2f},"effective_vram_reserve_gib":${eff_res_gib:.2f},"epoch":${cur_cfg.epoch},"applied":{"vram_reserve_gib":${applied_reserve},"vram_total_mb":${applied_total},"expert_cache_mb":${applied_expert}}}')
+		return json_resp(.ok, '{"ok":true,"non_draining":true,"vram_measured":${ok_vram},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"elastic_vision_state":${jstr(ev_state)},"vram_reserve_gib":${cur_cfg.vram_reserve_gib:.2f},"effective_vram_reserve_gib":${eff_res_gib:.2f},"epoch":${cur_cfg.epoch},"applied":{"vram_reserve_gib":${applied_reserve},"vram_total_mb":false,"expert_cache_mb":false}}')
 	}
 	if req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required on /v1/vram', 'method_not_allowed')
@@ -559,44 +499,9 @@ fn (mut h Handler) handle_p3_instances(req http.Request, instance_id string) htt
 		}
 		return json_resp(.ok, '{"instances":[${items.join(',')}],"count":${items.len},"preferred_instance":${jstr(pref_inst)}}')
 	}
-	if req.method == .post {
-		m := decode_json_object(req.data) or {
-			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-		}
-		id := (m['id'] or { json2.Any('inst_${time.now().unix_milli()}') }).str().trim_space()
-		if !is_safe_asset_id(id) {
-			return err_resp(.bad_request, 'Invalid instance id', 'invalid_instance_id')
-		}
-		mdl := (m['model'] or { json2.Any(h.cfg_store.snapshot().served_name) }).str().trim_space()
-		vram := if vv := m['vram_mb'] { vv.int() } else { 4096 }
-		entry := ModelInstanceEntry{
-			id:         id
-			model_name: mdl
-			state:      'running'
-			vram_mb:    vram
-			created_at: time.now().unix()
-		}
-		st.mu.@lock()
-		if id !in st.instances && st.instances.len >= p3_max_instances {
-			st.mu.unlock()
-			return err_resp(.too_many_requests, 'instance registry capacity reached (${p3_max_instances})', 'capacity_exceeded')
-		}
-		st.instances[id] = entry
-		st.mu.unlock()
-		return json_resp(.ok, '{"ok":true,"id":${jstr(id)},"model":${jstr(mdl)},"state":"running","vram_mb":${vram}}')
-	}
-	if req.method == .delete {
-		if instance_id.len == 0 {
-			return err_resp(.bad_request, 'Instance id required for DELETE', 'missing_instance_id')
-		}
-		st.mu.@lock()
-		existed := instance_id in st.instances
-		st.instances.delete(instance_id)
-		st.mu.unlock()
-		if !existed {
-			return err_resp(.not_found, 'Instance not found', 'instance_not_found')
-		}
-		return json_resp(.ok, '{"ok":true,"deleted":${jstr(instance_id)}}')
+	if req.method == .post || req.method == .delete {
+		_ = instance_id
+		return err_resp_status(501, 'Instance lifecycle mutation on /api/v1/instances is not wired to a live process manager', 'unsupported_operation')
 	}
 	return err_resp(.method_not_allowed, 'Method not allowed on /api/v1/instances', 'method_not_allowed')
 }
@@ -629,31 +534,7 @@ fn (mut h Handler) handle_p3_hf_and_download(req http.Request, path string) http
 			return json_resp(.ok, '{"downloads":[${jobs.join(',')}]}')
 		}
 		if req.method == .post {
-			m := decode_json_object(req.data) or {
-				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-			}
-			repo_id := (m['repo_id'] or { json2.Any('') }).str().trim_space()
-			validate_hf_repo_id(repo_id) or {
-				return err_resp(.bad_request, err.msg(), 'invalid_repo_id')
-			}
-			rev := (m['revision'] or { json2.Any('main') }).str().trim_space()
-			jid := 'dl_${sha256.hexhash('${repo_id}|${rev}|${time.now().unix_nano()}')[..12]}'
-			job := HfDownloadJob{
-				id:         jid
-				repo_id:    repo_id
-				revision:   if rev.len > 0 { rev } else { 'main' }
-				status:     'queued'
-				progress:   0.0
-				created_at: time.now().unix()
-			}
-			st.mu.@lock()
-			if jid !in st.downloads && st.downloads.len >= p3_max_downloads {
-				st.mu.unlock()
-				return err_resp(.too_many_requests, 'download queue capacity reached (${p3_max_downloads})', 'capacity_exceeded')
-			}
-			st.downloads[jid] = job
-			st.mu.unlock()
-			return json_resp(.ok, '{"ok":true,"id":${jstr(jid)},"repo_id":${jstr(repo_id)},"revision":${jstr(job.revision)},"status":"queued"}')
+			return err_resp_status(501, 'Model download queueing on /api/download is not wired to a live downloader', 'unsupported_operation')
 		}
 		return err_resp(.method_not_allowed, 'GET or POST required on /api/download', 'method_not_allowed')
 	}
@@ -839,47 +720,7 @@ fn (mut h Handler) handle_p3_mcp_hub(req http.Request, path string) http.Respons
 			return json_resp(.ok, '{"servers":[${arr.join(',')}],"count":${arr.len}}')
 		}
 		if req.method == .post {
-			m := decode_json_object(req.data) or {
-				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-			}
-			name := (m['name'] or { json2.Any('') }).str().trim_space()
-			if !is_safe_asset_id(name) {
-				return err_resp(.bad_request, 'Invalid MCP server name', 'invalid_mcp_name')
-			}
-			transport := (m['transport'] or { json2.Any('stdio') }).str().trim_space().to_lower()
-			if transport !in ['stdio', 'streamable_http'] {
-				return err_resp(.bad_request, 'transport must be stdio or streamable_http', 'invalid_transport')
-			}
-			endpoint := (m['endpoint'] or { json2.Any('') }).str().trim_space()
-			if endpoint.len == 0 {
-				return err_resp(.bad_request, 'endpoint is required', 'missing_endpoint')
-			}
-			if transport == 'streamable_http' {
-				validate_fetch_url(endpoint, h.cfg_store.snapshot().web_fetch_allowed_nets) or {
-					return err_resp(.bad_request, 'Invalid MCP HTTP endpoint: ${err}', 'ssrf_refused')
-				}
-			} else if transport == 'stdio' {
-				validate_mcp_stdio_endpoint(endpoint) or {
-					return err_resp(.forbidden, 'Invalid MCP stdio endpoint: ${err}', 'stdio_forbidden')
-				}
-			}
-			max_r := if mr := m['max_restarts'] { mr.int() } else { 5 }
-			srv := McpUpstreamServer{
-				name:         name
-				transport:    transport
-				endpoint:     endpoint
-				auto_restart: if ar := m['auto_restart'] { ar.bool() } else { true }
-				max_restarts: if max_r > 0 { max_r } else { 5 }
-				healthy:      true
-			}
-			st.mu.@lock()
-			if name !in st.mcp_servers && st.mcp_servers.len >= p3_max_mcp_servers {
-				st.mu.unlock()
-				return err_resp(.too_many_requests, 'MCP hub server capacity reached (${p3_max_mcp_servers})', 'capacity_exceeded')
-			}
-			st.mcp_servers[name] = srv
-			st.mu.unlock()
-			return json_resp(.ok, '{"ok":true,"name":${jstr(name)},"transport":${jstr(transport)},"healthy":true}')
+			return err_resp_status(501, 'Outbound MCP hub server registration is not wired to a live MCP client supervisor', 'unsupported_operation')
 		}
 		return err_resp(.method_not_allowed, 'GET or POST required on /v1/mcp/hub/servers', 'method_not_allowed')
 	}
@@ -887,29 +728,7 @@ fn (mut h Handler) handle_p3_mcp_hub(req http.Request, path string) http.Respons
 		if req.method != .post {
 			return err_resp(.method_not_allowed, 'POST required on /v1/mcp/hub/restart', 'method_not_allowed')
 		}
-		m := decode_json_object(req.data) or {
-			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-		}
-		name := (m['name'] or { json2.Any('') }).str().trim_space()
-		st.mu.@lock()
-		if mut sv := st.mcp_servers[name] {
-			if !sv.auto_restart || sv.restart_count >= sv.max_restarts {
-				sv.healthy = false
-				st.mcp_servers[name] = sv
-				rc := sv.restart_count
-				mr := sv.max_restarts
-				st.mu.unlock()
-				return err_resp(.service_unavailable, 'MCP server ${name} exceeded max_restarts (${rc}/${mr})', 'mcp_circuit_open')
-			}
-			sv.restart_count++
-			sv.healthy = true
-			st.mcp_servers[name] = sv
-			rc := sv.restart_count
-			st.mu.unlock()
-			return json_resp(.ok, '{"ok":true,"name":${jstr(name)},"restart_count":${rc},"healthy":true}')
-		}
-		st.mu.unlock()
-		return err_resp(.not_found, 'MCP server not found', 'mcp_server_not_found')
+		return err_resp_status(501, 'Outbound MCP hub server restart is not wired to a live MCP client supervisor', 'unsupported_operation')
 	}
 	if path.starts_with('/tool-media/') {
 		media_id := path.all_after('/tool-media/').trim_space()
@@ -985,46 +804,7 @@ fn (mut h Handler) handle_p3_extensions_and_proxy(req http.Request, path string)
 			return json_resp(.ok, '{"extensions":[${arr.join(',')}],"count":${arr.len}}')
 		}
 		if req.method == .post {
-			m := decode_json_object(req.data) or {
-				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-			}
-			id := (m['id'] or { json2.Any('') }).str().trim_space()
-			if !is_safe_asset_id(id) {
-				return err_resp(.bad_request, 'Invalid extension id', 'invalid_extension_id')
-			}
-			ver := (m['api_version'] or { json2.Any('engine-ext-v1') }).str().trim_space()
-			if ver != 'engine-ext-v1' {
-				return err_resp(.bad_request, 'Unsupported extension api_version: ${ver}', 'unsupported_ext_version')
-			}
-			mut sps := []string{}
-			if spa := m['service_points'] {
-				if spa !is []json2.Any {
-					return err_resp(.bad_request, 'service_points must be an array', 'invalid_service_point')
-				}
-				for item in spa.as_array() {
-					sp := item.str().trim_space().to_upper()
-					if sp !in ['SP1', 'SP2', 'SP3', 'SP4'] {
-						return err_resp(.bad_request, 'Invalid service point ${sp} (expected SP1..SP4)', 'invalid_service_point')
-					}
-					sps << sp
-				}
-			}
-			if sps.len == 0 {
-				sps = ['SP1']
-			}
-			st.mu.@lock()
-			if id !in st.extensions && st.extensions.len >= p3_max_extensions {
-				st.mu.unlock()
-				return err_resp(.too_many_requests, 'extension registry capacity reached (${p3_max_extensions})', 'capacity_exceeded')
-			}
-			st.extensions[id] = EngineExtensionEntry{
-				id:             id
-				api_version:    ver
-				service_points: sps
-				enabled:        true
-			}
-			st.mu.unlock()
-			return json_resp(.ok, '{"ok":true,"id":${jstr(id)},"api_version":"engine-ext-v1","service_points_count":${sps.len}}')
+			return err_resp_status(501, 'Extension host registration on /v1/extensions is not wired to live service-point hooks', 'unsupported_operation')
 		}
 		return err_resp(.method_not_allowed, 'GET or POST required on /v1/extensions', 'method_not_allowed')
 	}
@@ -1045,33 +825,15 @@ fn (mut h Handler) handle_p3_extensions_and_proxy(req http.Request, path string)
 		if req.method != .post {
 			return err_resp(.method_not_allowed, 'POST required on /v1/proxy/learn-400', 'method_not_allowed')
 		}
-		m := decode_json_object(req.data) or {
-			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		mut detail := '400-enum auto-learning on /v1/proxy/learn-400 is not wired to live upstream proxy rewriting'
+		if m := decode_json_object(req.data) {
+			err_msg := (m['error_body'] or { json2.Any('') }).str()
+			vals := learn_400_enum_values(err_msg)
+			if vals.len > 0 {
+				detail = '${detail} (parsed ${vals.len} candidate value(s) but proxy persistence is disabled)'
+			}
 		}
-		param := (m['param'] or { json2.Any('') }).str().trim_space()
-		err_msg := (m['error_body'] or { json2.Any('') }).str()
-		if param.len > 128 || err_msg.len > 16384 {
-			return err_resp(.bad_request, 'learn-400 param or error_body exceeds size cap', 'payload_too_large')
-		}
-		vals := learn_400_enum_values(err_msg)
-		if param.len == 0 || vals.len == 0 {
-			return err_resp(.bad_request, 'No enum values learned from error_body', 'no_enum_learned')
-		}
-		if vals.len > 64 {
-			return err_resp(.bad_request, 'Too many learned enum values (max 64)', 'too_many_values')
-		}
-		st.mu.@lock()
-		if param !in st.learned_400_map && st.learned_400_map.len >= p3_max_learned_400 {
-			st.mu.unlock()
-			return err_resp(.too_many_requests, 'learned 400 map capacity reached (${p3_max_learned_400})', 'capacity_exceeded')
-		}
-		st.learned_400_map[param] = vals.clone()
-		st.mu.unlock()
-		mut vs := []string{}
-		for v in vals {
-			vs << jstr(v)
-		}
-		return json_resp(.ok, '{"ok":true,"param":${jstr(param)},"learned_values":[${vs.join(',')}]}')
+		return err_resp_status(501, detail, 'unsupported_operation')
 	}
 	return err_resp(.not_found, 'Unknown extension/proxy route ${path}', 'not_found')
 }
@@ -1096,42 +858,7 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 		}
 		'/settings', '/config' {
 			if req.method == .post {
-				m := decode_json_object(req.data) or {
-					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-				}
-				// Validate all keys, value sizes, and total capacity BEFORE mutating (transactional).
-				mut pending := map[string]string{}
-				for k, v in m {
-					kt := k.trim_space()
-					if kt.len == 0 {
-						continue
-					}
-					if kt.len > 128 {
-						return err_resp(.bad_request, 'settings key exceeds 128 byte limit', 'invalid_setting_key')
-					}
-					vs := v.str()
-					if vs.len > 4096 {
-						return err_resp(.bad_request, 'settings value for ${kt} exceeds 4096 byte limit', 'setting_value_too_large')
-					}
-					pending[kt] = vs
-				}
-				st.mu.@lock()
-				mut new_keys := 0
-				for kt, _ in pending {
-					if kt !in st.settings {
-						new_keys++
-					}
-				}
-				if st.settings.len + new_keys > p3_max_settings {
-					st.mu.unlock()
-					return err_resp(.too_many_requests, 'settings store capacity reached (${p3_max_settings})', 'capacity_exceeded')
-				}
-				for kt, vs in pending {
-					st.settings[kt] = vs
-				}
-				cnt := st.settings.len
-				st.mu.unlock()
-				return json_resp(.ok, '{"ok":true,"updated_count":${cnt}}')
+				return err_resp_status(501, 'Runtime settings mutation via ${path} is not wired; use POST /admin/knobs', 'unsupported_operation')
 			}
 			if req.method != .get {
 				return err_resp(.method_not_allowed, 'GET or POST required on ${path}', 'method_not_allowed')
@@ -1239,40 +966,10 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 		}
 		'/v1/laya/control', '/v1/narrator/control', '/v1/shadow/control' {
 			if req.method == .post {
-				m := decode_json_object(req.data) or {
-					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-				}
-				st.mu.@lock()
-				if path == '/v1/laya/control' {
-					if ev := m['enabled'] {
-						st.control_modes.laya_enabled = ev.bool()
-					}
-					if pv := m['profile'] {
-						st.control_modes.laya_profile = pv.str()
-					}
-				} else if path == '/v1/narrator/control' {
-					if ev := m['enabled'] {
-						st.control_modes.narrator_enabled = ev.bool()
-					}
-					if vv := m['voice'] {
-						st.control_modes.narrator_voice = vv.str()
-					}
-				} else {
-					if ev := m['enabled'] {
-						st.control_modes.shadow_enabled = ev.bool()
-					}
-					if sv := m['sample_pct'] {
-						sp := sv.f64()
-						if math.is_nan(sp) || math.is_inf(sp, 0) || sp < 0.0 || sp > 100.0 {
-							st.mu.unlock()
-							return err_resp(.bad_request, 'sample_pct must be finite in [0.0, 100.0]', 'invalid_sample_pct')
-						}
-						st.control_modes.shadow_sample_pc = sp
-					}
-				}
-				cm := st.control_modes
-				st.mu.unlock()
-				return json_resp(.ok, '{"ok":true,"laya":{"enabled":${cm.laya_enabled},"profile":${jstr(cm.laya_profile)}},"narrator":{"enabled":${cm.narrator_enabled},"voice":${jstr(cm.narrator_voice)}},"shadow":{"enabled":${cm.shadow_enabled},"sample_pct":${cm.shadow_sample_pc:.2f}}}')
+				return err_resp_status(501, 'Control plane mutator ${path} is not wired to live engine subsystem', 'unsupported_operation')
+			}
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET, HEAD, or POST required on ${path}', 'method_not_allowed')
 			}
 			st.mu.@lock()
 			cm := st.control_modes

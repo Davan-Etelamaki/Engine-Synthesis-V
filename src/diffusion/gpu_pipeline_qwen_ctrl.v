@@ -252,18 +252,24 @@ fn qp_ctrl_project_blocks(rt &GpuQwenImageRuntime, d_feat voidptr, img_len int, 
 	return residuals
 }
 
-fn qp_prepare_controlnet_residuals(mut rt GpuQwenImageRuntime, stage WorkflowStage, control_maps []EncodedImage, ph int, pw int, mut scope GpuBufScope) !([]voidptr, bool) {
+fn qp_prepare_controlnet_residuals(mut rt GpuQwenImageRuntime, stage &WorkflowStage, control_maps []EncodedImage, ph int, pw int, mut scope GpuBufScope) !([]voidptr, bool) {
 	if control_maps.len == 0 {
 		return []voidptr{}, false
 	}
 	if !rt.has_controlnet {
 		return error('generate_gpu: control_maps requested (${control_maps.len}) without loaded real ControlNet weights')
 	}
-	if control_maps.len > 1 {
-		return error('generate_gpu: multiple control_maps (${control_maps.len}) unsupported on Qwen single-branch ControlNet; refusing to ignore control_maps[1..]')
+	mut active_units := []ControlNetUnit{}
+	for u in stage.controlnets {
+		if u.enabled {
+			active_units << u
+		}
 	}
-	if stage.controlnets.len == 0 {
+	if active_units.len == 0 {
 		return error('generate_gpu: control_maps requested without stage.controlnets unit weights; refusing to default weights to 1.0')
+	}
+	if control_maps.len > active_units.len {
+		return error('generate_gpu: control_maps count (${control_maps.len}) exceeds enabled stage.controlnets units (${active_units.len})')
 	}
 	has_cond_in := 'controlnet_cond_in.weight' in rt.controlnet_weights.dense_tensors
 	has_hint := 'input_hint_block.0.weight' in rt.controlnet_weights.dense_tensors
@@ -273,25 +279,51 @@ fn qp_prepare_controlnet_residuals(mut rt GpuQwenImageRuntime, stage WorkflowSta
 	if ph <= 0 || pw <= 0 {
 		return error('generate_gpu: invalid ControlNet patch grid ${pw}x${ph}')
 	}
-	raw_ctrl_img := decode_image(control_maps[0].data) or {
-		return error('generate_gpu: failed to decode control_maps[0]: ${err}')
-	}
 	stride := rt.vae_cfg.scale_factor_spatial * rt.dit_cfg.patch_size
 	stage_w := pw * stride
 	stage_h := ph * stride
-	mut resize_mode := ControlResizeMode.crop
-	for u in stage.controlnets {
-		if u.enabled {
-			resize_mode = u.resize_mode
-			break
+	img_len := ph * pw
+	hidden := rt.dit_cfg.hidden_size
+	mut accum := []voidptr{}
+	mut base_w := f32(0.0)
+	for ci, cm in control_maps {
+		unit := active_units[ci]
+		if !is_finite_f32(unit.weight) || unit.weight < 0.0 || unit.weight > 4.0 {
+			return error('generate_gpu: control_maps[${ci}] invalid weight ${unit.weight}')
+		}
+		if unit.weight == 0.0 {
+			continue
+		}
+		raw_ctrl_img := decode_image(cm.data) or {
+			return error('generate_gpu: failed to decode control_maps[${ci}]: ${err}')
+		}
+		ctrl_img := qp_normalize_control_map_rgb(&raw_ctrl_img, stage_w, stage_h, unit.resize_mode)!
+		d_feat := if has_cond_in {
+			qp_ctrl_encode_cond_in(mut rt, &ctrl_img, stage_w, stage_h, ph, pw, mut scope)!
+		} else {
+			qp_ctrl_encode_hint_block(mut rt, &ctrl_img, stage_w, stage_h, ph, pw, mut scope)!
+		}
+		res_i := qp_ctrl_project_blocks(&rt, d_feat, img_len, mut scope)!
+		if accum.len == 0 {
+			accum = res_i.clone()
+			base_w = unit.weight
+			continue
+		}
+		rel_w := if base_w > 0.0 { unit.weight / base_w } else { unit.weight }
+		for l := 0; l < res_i.len && l < accum.len; l++ {
+			if res_i[l] == unsafe { nil } {
+				continue
+			}
+			if accum[l] == unsafe { nil } {
+				accum[l] = res_i[l]
+			} else {
+				qwen_dit_checked_ok(cuda.diff_add_bias_bf16(accum[l], res_i[l], accum[l],
+					img_len, hidden, 0, rel_w, rt.stream), 'ctrl.accum_${ci}_${l}')!
+			}
 		}
 	}
-	ctrl_img := qp_normalize_control_map_rgb(&raw_ctrl_img, stage_w, stage_h, resize_mode)!
-	d_feat := if has_cond_in {
-		qp_ctrl_encode_cond_in(mut rt, &ctrl_img, stage_w, stage_h, ph, pw, mut scope)!
-	} else {
-		qp_ctrl_encode_hint_block(mut rt, &ctrl_img, stage_w, stage_h, ph, pw, mut scope)!
+	if accum.len == 0 {
+		return []voidptr{}, false
 	}
-	residuals := qp_ctrl_project_blocks(&rt, d_feat, ph * pw, mut scope)!
-	return residuals, true
+	return accum, true
 }

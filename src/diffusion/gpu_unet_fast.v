@@ -645,7 +645,7 @@ fn unet_write_t_silu_gpu(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope Gpu
 // Updates pre-scaled latent, context (when !use_kv_cache), and d_t_silu outside
 // capture so every replay executes against exact runtime step inputs.
 // Calls the canonical unet_sd_forward_core helper (zero duplicated layer math).
-fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params GpuSdUnetForwardParams, stream cuda.Stream) ! {
+fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params &GpuSdUnetForwardParams, stream cuda.Stream) ! {
 	cfg.validate()!
 	if params.d_latent == unsafe { nil } || params.d_context == unsafe { nil }
 		|| params.d_out_eps == unsafe { nil } {
@@ -664,7 +664,7 @@ fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModel
 	if params.tome_ratio > f32(0.0) {
 		return error('gpu_unet_graph_step: token_merge_ratio > 0 requires dynamic merge maps and cannot be captured in CUDA Graph')
 	}
-	has_cn := unet_has_active_controlnet(&params)
+	has_cn := unet_has_active_controlnet(params)
 	if has_cn {
 		return error('gpu_unet_graph_step: active ControlNet residuals are rejected inside CUDA Graph capture')
 	}
@@ -784,7 +784,7 @@ fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModel
 			}
 		}
 		warm_prom_snap := unet_capture_prom_snap(&w, w_epoch)
-		unet_sd_forward_core(cfg, mut w, mut scope, cap_params, unsafe { nil }, unsafe { nil },
+		unet_sd_forward_core(cfg, mut w, mut scope, &cap_params, unsafe { nil }, unsafe { nil },
 			false, true, stream) or {
 			g.free_on_stream(stream)
 			return err
@@ -824,7 +824,7 @@ fn gpu_unet_graph_step(mut g GpuUnetStepGraph, cfg &SdUnetConfig, mut w GpuModel
 			g.free_on_stream(stream)
 			return error('gpu_unet_graph_step: stream_begin_capture failed rc=${rc_begin}')
 		}
-		unet_sd_forward_core(cfg, mut w, mut scope, cap_params, g.d_scaled_lat, g.d_t_silu,
+		unet_sd_forward_core(cfg, mut w, mut scope, &cap_params, g.d_scaled_lat, g.d_t_silu,
 			true, false, stream) or {
 			mut tmp_gr := cuda.Graph(unsafe { nil })
 			mut tmp_ex := cuda.GraphExec(unsafe { nil })
@@ -1151,7 +1151,7 @@ fn unet_bind_cross_kv(ck_in &GpuUnetCrossKvCache, w_ptr voidptr, w_epoch u64, d_
 // gpu_unet_forward_cfg_batched executes cond + uncond CFG in a single batched
 // bsz=2 pass across convs, norms, projections, GEGLU FF, and residuals while
 // reusing per-branch GpuUnetCrossKvCache and canonical gpu_unet_sd.v helpers.
-fn gpu_unet_forward_cfg_batched(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params GpuSdUnetCfgBatchedParams, stream cuda.Stream) ! {
+fn gpu_unet_forward_cfg_batched(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params &GpuSdUnetCfgBatchedParams, stream cuda.Stream) ! {
 	cfg.validate()!
 	if params.d_latent == unsafe { nil } || params.d_pos_ctx == unsafe { nil }
 		|| params.d_neg_ctx == unsafe { nil } || params.d_out_pos == unsafe { nil }
@@ -1364,7 +1364,7 @@ fn gpu_unet_forward_cfg_batched(cfg &SdUnetConfig, mut w GpuModelWeights, mut sc
 				if !cn_active[ui] || cn_pos[ui].down_res.len <= k {
 					continue
 				}
-				eff := controlnet_effective_weight(unit, params.step_frac, k, total_res)
+				eff := controlnet_effective_weight(&unit, params.step_frac, k, total_res)
 				if eff == 0.0 {
 					continue
 				}
@@ -1380,7 +1380,7 @@ fn gpu_unet_forward_cfg_batched(cfg &SdUnetConfig, mut w GpuModelWeights, mut sc
 			if !cn_active[ui] || cn_pos[ui].mid_res == unsafe { nil } {
 				continue
 			}
-			eff := controlnet_effective_weight(unit, params.step_frac, total_res - 1, total_res)
+			eff := controlnet_effective_weight(&unit, params.step_frac, total_res - 1, total_res)
 			if eff == 0.0 {
 				continue
 			}

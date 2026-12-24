@@ -112,7 +112,7 @@ fn test_image_agent_web_tools_fail_closed_when_disabled() {
 	defer {
 		os.rmdir_all(tmp_dir) or {}
 	}
-	mut disabled_ctx := new_server_tool_context(cfg)
+	mut disabled_ctx := new_server_tool_context(&cfg)
 	ws_dis := execute_agent_tool_call_with_ctx(mut sess, 'web_search', '{"query":"test"}',
 		epoch, 'req-dis-ws', mut disabled_ctx)
 	assert !ws_dis.ok
@@ -132,7 +132,7 @@ fn test_image_agent_web_tools_empty_searxng_and_ssrf_blocked() {
 	defer {
 		os.rmdir_all(tmp_dir) or {}
 	}
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 	ctx.web_cfg = WebToolsConfig{
 		searxng_url: ''
 	}
@@ -236,7 +236,7 @@ fn test_agent_distilled_model_defaults_and_clamping() {
 		'steps':     json2.Any(54)
 		'cfg_scale': json2.Any(7.5)
 	}
-	t_steps, t_cfg, t_clamped := resolve_agent_edit_steps_cfg(high_args, turbo_defs)
+	t_steps, t_cfg, t_clamped := resolve_agent_edit_steps_cfg(high_args, &turbo_defs)
 	assert t_steps == 12
 	assert t_cfg == f32(3.5)
 	assert t_clamped
@@ -247,7 +247,7 @@ fn test_agent_distilled_model_defaults_and_clamping() {
 		'steps':     json2.Any(30)
 		'cfg_scale': json2.Any(7.0)
 	}
-	s_steps, s_cfg, s_clamped := resolve_agent_edit_steps_cfg(sdxl_args, sdxl_defs)
+	s_steps, s_cfg, s_clamped := resolve_agent_edit_steps_cfg(sdxl_args, &sdxl_defs)
 	assert s_steps == 30
 	assert s_cfg == f32(7.0)
 	assert !s_clamped
@@ -423,19 +423,19 @@ fn test_agent_schema_and_validation_fixes() {
 	defs := recommended_image_defaults('SDXL-Base-1.0', 'sdxl')
 	s1, _, c1 := resolve_agent_edit_steps_cfg({
 		'steps': json2.Any(0)
-	}, defs)
+	}, &defs)
 	assert s1 == defs.steps && c1
 	s2, _, c2 := resolve_agent_edit_steps_cfg({
 		'steps': json2.Any(150)
-	}, defs)
+	}, &defs)
 	assert s2 == defs.steps && c2
 	_, g1, c3 := resolve_agent_edit_steps_cfg({
 		'cfg_scale': json2.Any(-1.0)
-	}, defs)
+	}, &defs)
 	assert g1 == defs.cfg_scale && c3
 	_, g2, c4 := resolve_agent_edit_steps_cfg({
 		'cfg_scale': json2.Any(40.0)
-	}, defs)
+	}, &defs)
 	assert g2 == defs.cfg_scale && c4
 
 	// run_upscale_detail: scale: null defaults to 1.5, negative grain_seed & non-numeric sharpen fail closed.

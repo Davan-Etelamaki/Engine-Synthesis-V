@@ -345,7 +345,7 @@ fn exlr8_dense_ceil_div(a int, b int) int {
 	return (a + b - 1) / b
 }
 
-fn exlr8_dense_validate_matrix(header &SafetensorsFile, m Exlr8DenseMatrix, out int, inp int) ! {
+fn exlr8_dense_validate_matrix(header &SafetensorsFile, m &Exlr8DenseMatrix, out int, inp int) ! {
 	base := m.base
 	side := m.side
 	fmt := m.format
@@ -688,9 +688,11 @@ fn exlr8_dense_matrix_from_base(header &SafetensorsFile, names []string, base st
 	last := base.last_index('.') or { -1 }
 	if last > 0 {
 		w := base[last + 1..]
-		if exlr8_name_width(w) or { 0 } > 0 {
-			stored = base[..last]
-			width_token = w
+		if k4 := exlr8_name_width(w) {
+			if k4 > 0 {
+				stored = base[..last]
+				width_token = w
+			}
 		}
 	}
 	m := Exlr8DenseMatrix{
@@ -710,7 +712,7 @@ fn exlr8_dense_matrix_from_base(header &SafetensorsFile, names []string, base st
 		checksum_tensor: '${base}.checksum'
 		record_tensor:   '${base}.record'
 	}
-	exlr8_dense_validate_matrix(header, m, int(rec[1]), int(rec[2]))!
+	exlr8_dense_validate_matrix(header, &m, int(rec[1]), int(rec[2]))!
 	if m.checksum_tensor !in header.tensors {
 		return error('EXLR8 ${header.path}: matrix ${base} missing checksum tensor')
 	}
@@ -749,11 +751,13 @@ fn exlr8_dense_file_load(path string) !Exlr8DenseFile {
 		last := base.last_index('.') or { -1 }
 		if last > 0 {
 			tail := base[last + 1..]
-			if exlr8_name_width(tail) or { 0 } > 0 {
-				parent := base[..last]
-				if '${parent}.record' !in header.tensors {
-					g = parent
-					w = tail
+			if k4 := exlr8_name_width(tail) {
+				if k4 > 0 {
+					parent := base[..last]
+					if '${parent}.record' !in header.tensors {
+						g = parent
+						w = tail
+					}
 				}
 			}
 		}
@@ -878,7 +882,10 @@ fn exlr8_dense_select(f &Exlr8DenseFile, widths map[string]string) !map[string]E
 			return error('EXLR8 ${f.path}: ${g} is stored at multiple widths and the manifest picks none')
 		}
 		tok := widths[g]
-		if exlr8_name_width(tok) or { 0 } <= 0 {
+		tok_k4 := exlr8_name_width(tok) or {
+			return error('EXLR8 ${f.path}: manifest width ${tok} for ${g} is not a kK name: ${err}')
+		}
+		if tok_k4 <= 0 {
 			return error('EXLR8 ${f.path}: manifest width ${tok} for ${g} is not a kK name')
 		}
 		mut chosen_base := ''
@@ -958,7 +965,7 @@ fn exlr8_dense_hash_rows(mut h Exlr8Xxh64, header &SafetensorsFile, name string,
 
 // exlr8_dense_verify_matrix_checksum recomputes a dense matrix's checksum from
 // stored data tensors and compares it with its U64 checksum tensor.
-fn exlr8_dense_verify_matrix_checksum(f &Exlr8DenseFile, m Exlr8DenseMatrix) ! {
+fn exlr8_dense_verify_matrix_checksum(f &Exlr8DenseFile, m &Exlr8DenseMatrix) ! {
 	header := f.header
 	fmt := m.format
 	side := m.side
@@ -1034,7 +1041,7 @@ fn exlr8_dense_verify_matrix_checksum(f &Exlr8DenseFile, m Exlr8DenseMatrix) ! {
 // exlr8_dense_file_verify_checksums verifies every matrix in the file.
 fn exlr8_dense_file_verify_checksums(f &Exlr8DenseFile) ! {
 	for _, m in f.matrices {
-		exlr8_dense_verify_matrix_checksum(f, m)!
+		exlr8_dense_verify_matrix_checksum(f, &m)!
 	}
 }
 
@@ -1055,18 +1062,18 @@ fn exlr8_dense_e8m0(b u8) !f32 {
 }
 
 // exlr8_dense_decode decodes one dense matrix to fp32 HF orientation (out, in).
-fn exlr8_dense_decode(f &Exlr8DenseFile, m Exlr8DenseMatrix) ![]f32 {
+fn exlr8_dense_decode(f &Exlr8DenseFile, m &Exlr8DenseMatrix) ![]f32 {
 	return exlr8_dense_decode_impl(f, m, map[string][]u8{})
 }
 
 // exlr8_dense_decode_overlay decodes one dense matrix with qheal overlay
 // tensors substituted in memory (base checksums are verified separately on the
 // unmodified file before this decode).
-fn exlr8_dense_decode_overlay(f &Exlr8DenseFile, m Exlr8DenseMatrix, overlays map[string][]u8) ![]f32 {
+fn exlr8_dense_decode_overlay(f &Exlr8DenseFile, m &Exlr8DenseMatrix, overlays map[string][]u8) ![]f32 {
 	return exlr8_dense_decode_impl(f, m, overlays)
 }
 
-fn exlr8_dense_decode_impl(f &Exlr8DenseFile, m Exlr8DenseMatrix, overlays map[string][]u8) ![]f32 {
+fn exlr8_dense_decode_impl(f &Exlr8DenseFile, m &Exlr8DenseMatrix, overlays map[string][]u8) ![]f32 {
 	header := f.header
 	fmt := m.format
 	side := m.side

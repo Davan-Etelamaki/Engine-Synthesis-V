@@ -525,8 +525,8 @@ fn test_request_runner_split_stop_sequence_trimming() {
 		enable_thinking: false
 		passes:          1
 	}
-	deltas, _, _, _, _, fin1, _, _, matched1 := h1.run_scheduled_request_with_meta('hi', params,
-		loop_dec, false, '', '', RequestForwardExtras{})
+	deltas, _, _, _, _, fin1, _, _, matched1 := h1.run_scheduled_request_with_meta('hi', &params,
+		loop_dec, false, '', '', &RequestForwardExtras{})
 	mut out1 := strings.new_builder(64)
 	for d in deltas {
 		out1.write_string(d.content)
@@ -548,8 +548,8 @@ fn test_request_runner_split_stop_sequence_trimming() {
 	})
 	mut s_out := strings.new_builder(64)
 	mut s_out_ptr := &s_out
-	_, _, _, _, fin2, _, matched2, _ := h2.stream_scheduled_request_with_cache('hi', params, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin2, _, matched2, _ := h2.stream_scheduled_request_with_cache('hi', &params, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut s_out_ptr] (d cognition.StreamDelta) bool {
 		s_out_ptr.write_string(d.content)
@@ -572,8 +572,8 @@ fn test_request_runner_split_stop_sequence_trimming() {
 	})
 	mut f_out := strings.new_builder(64)
 	mut f_out_ptr := &f_out
-	_, _, _, _, _, _, matched3, _ := h3.stream_scheduled_request_with_cache('hi', params, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, _, _, matched3, _ := h3.stream_scheduled_request_with_cache('hi', &params, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut f_out_ptr] (d cognition.StreamDelta) bool {
 		f_out_ptr.write_string(d.content)
@@ -619,8 +619,8 @@ fn test_request_runner_split_stop_sequence_trimming() {
 		'MORE':  u32(14)
 	}, []string{}, map[string]u32{})
 
-	d4, _, _, _, _, fin4, _, _, matched4 := h4.run_scheduled_request_with_meta('Hi', params,
-		loop_dec, false, '', '', RequestForwardExtras{})
+	d4, _, _, _, _, fin4, _, _, matched4 := h4.run_scheduled_request_with_meta('Hi', &params,
+		loop_dec, false, '', '', &RequestForwardExtras{})
 	mut out4 := strings.new_builder(64)
 	for d in d4 {
 		out4.write_string(d.content)
@@ -652,12 +652,12 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	p1 := cognition.normalize_sampler_params(cognition.SamplerParams{
 		max_tokens: 1
 	})
-	_, _, _, _, _, fin_err1, _, _, _ := h_err.run_scheduled_request_with_meta('hi', p1, loop_dec,
-		false, '', '', RequestForwardExtras{})
+	_, _, _, _, _, fin_err1, _, _, _ := h_err.run_scheduled_request_with_meta('hi', &p1, loop_dec,
+		false, '', '', &RequestForwardExtras{})
 	assert fin_err1 == 'error', 'non-stream error finish_reason was masked as: ${fin_err1}'
 
-	_, _, _, _, fin_err2, _, _, _ := h_err.stream_scheduled_request_with_cache('hi', p1, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin_err2, _, _, _ := h_err.stream_scheduled_request_with_cache('hi', &p1, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn (_ cognition.StreamDelta) bool {
 		return true
@@ -682,12 +682,12 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	p5 := cognition.normalize_sampler_params(cognition.SamplerParams{
 		max_tokens: 5
 	})
-	_, _, _, _, _, fin_fe1, _, _, _ := h_fwd_err.run_scheduled_request_with_meta('hi', p5,
-		loop_dec, false, '', '', RequestForwardExtras{})
+	_, _, _, _, _, fin_fe1, _, _, _ := h_fwd_err.run_scheduled_request_with_meta('hi', &p5,
+		loop_dec, false, '', '', &RequestForwardExtras{})
 	assert fin_fe1 == 'fault' || fin_fe1 == 'error', 'forward_fn error must propagate as fault/error (non-stream), got: ${fin_fe1}'
 
-	_, _, _, _, fin_fe2, _, _, _ := h_fwd_err.stream_scheduled_request_with_cache('hi', p5, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin_fe2, _, _, _ := h_fwd_err.stream_scheduled_request_with_cache('hi', &p5, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn (_ cognition.StreamDelta) bool {
 		return true
@@ -707,8 +707,8 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut got_chunks := []string{}
 	mut got_ptr := &got_chunks
-	_, _, _, _, fin_can, _, _, _ := h_can.stream_scheduled_request_with_cache('hi', p5, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin_can, _, _, _ := h_can.stream_scheduled_request_with_cache('hi', &p5, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut got_ptr] (d cognition.StreamDelta) bool {
 		if d.content.len > 0 {
@@ -741,8 +741,8 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut delta_ran := false
 	mut delta_ran_ptr := &delta_ran
-	_, _, _, _, fin_sc, _, _, _ := h_start_can.stream_scheduled_request_with_cache('hi', p5, loop_dec,
-		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin_sc, _, _, _ := h_start_can.stream_scheduled_request_with_cache('hi', &p5, loop_dec,
+		false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return false
 	}, fn [mut delta_ran_ptr] (_ cognition.StreamDelta) bool {
 		unsafe {
@@ -785,8 +785,8 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut recv_n := 0
 	mut recv_n_ptr := &recv_n
-	_, _, _, _, fin_sched_can, _, _, _ := h_sched_can.stream_scheduled_request_with_cache('x', p20,
-		loop_dec, false, '', '', RequestForwardExtras{}, fn (_ int) bool {
+	_, _, _, _, fin_sched_can, _, _, _ := h_sched_can.stream_scheduled_request_with_cache('x', &p20,
+		loop_dec, false, '', '', &RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut recv_n_ptr] (d cognition.StreamDelta) bool {
 		if d.content.len > 0 {

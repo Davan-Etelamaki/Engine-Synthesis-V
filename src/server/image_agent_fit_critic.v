@@ -101,7 +101,7 @@ fn (r AgentLayerRole) str() string {
 	}
 }
 
-fn infer_agent_layer_role(layer ImageAgentClientLayer, canvas_w int, canvas_h int) AgentLayerRole {
+fn infer_agent_layer_role(layer &ImageAgentClientLayer, canvas_w int, canvas_h int) AgentLayerRole {
 	kind_low := layer.kind.trim_space().to_lower()
 	name_low := layer.name.trim_space().to_lower()
 	if layer.is_base_mask || kind_low == 'mask' || name_low.contains('mask') {
@@ -157,7 +157,7 @@ fn format_semantic_layer_stack_summary(layers []ImageAgentClientLayer, canvas_w 
 	}
 	mut parts := []string{cap: layers.len}
 	for l in layers {
-		role := infer_agent_layer_role(l, canvas_w, canvas_h)
+		role := infer_agent_layer_role(&l, canvas_w, canvas_h)
 		vis := if l.visible { 'vis' } else { 'hid' }
 		id_str := if l.id.len > 0 { l.id } else { 'L?' }
 		name_str := if l.name.len > 0 { l.name } else { role.str() }
@@ -399,7 +399,7 @@ fn evaluate_agent_visual_fit(rgba []u8, w int, h int, layers []ImageAgentClientL
 		}
 		mut hidden_text_overlays := 0
 		for l in layers {
-			role := infer_agent_layer_role(l, w, h)
+			role := infer_agent_layer_role(&l, w, h)
 			if !l.visible && (role == .text || role == .overlay) {
 				hidden_text_overlays++
 			}

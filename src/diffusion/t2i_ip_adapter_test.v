@@ -190,7 +190,7 @@ fn test_spatial_hint_pixel_unshuffle_and_default_config() {
 		activation:        .relu
 		downsample_stages: []bool{}
 	}
-	flags := resolve_spatial_downsample_flags(empty_ds_cfg) or { panic(err) }
+	flags := resolve_spatial_downsample_flags(&empty_ds_cfg) or { panic(err) }
 	assert flags == [false, true, true, true]
 
 	// End-to-end SD1.5 pyramid check: 64x64 input -> [8x8, 4x4, 2x2, 1x1] = [H/8, H/16, H/32, H/64].
@@ -361,7 +361,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	]
 	p := os.join_path(dir, 'full_diffusers.safetensors')
 	write_specs_safetensors(p, specs)
-	ad := load_spatial_hint_adapter_safetensors(p, cfg) or { panic(err) }
+	ad := load_spatial_hint_adapter_safetensors(p, &cfg) or { panic(err) }
 
 	// Forward on [1, 1, 8, 8] -> unshuffle [1, 4, 4, 4] -> stage0 [1, 2, 4, 4] -> stage1 [1, 4, 2, 2]
 	x := ref_fill(1 * 1 * 8 * 8, 1.5, 0.8)
@@ -455,7 +455,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	]
 	lp := os.join_path(dir, 'light_flat.safetensors')
 	write_specs_safetensors(lp, lspecs)
-	lad := load_spatial_hint_adapter_safetensors(lp, lcfg) or { panic(err) }
+	lad := load_spatial_hint_adapter_safetensors(lp, &lcfg) or { panic(err) }
 	lf := spatial_hint_forward_cpu_f32(&lad, ref_fill(16, 1.0, 0.5), 1, 4, 4) or { panic(err) }
 	assert lf.len == 1 && lf[0].channels == 4 && lf[0].height == 2 && lf[0].width == 2
 
@@ -463,7 +463,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	miss_p := os.join_path(dir, 'miss.safetensors')
 	write_specs_safetensors(miss_p, specs[..specs.len - 1])
 	mut rejected := false
-	load_spatial_hint_adapter_safetensors(miss_p, cfg) or { rejected = true }
+	load_spatial_hint_adapter_safetensors(miss_p, &cfg) or { rejected = true }
 	assert rejected
 
 	// sk=true expects 1x1 in_conv and optional [out_ch, cur_in, 1, 1] separate .sk branch.
@@ -500,7 +500,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	]
 	sk_p := os.join_path(dir, 'sk_true.safetensors')
 	write_specs_safetensors(sk_p, sk_specs)
-	sk_ad := load_spatial_hint_adapter_safetensors(sk_p, sk_cfg) or { panic(err) }
+	sk_ad := load_spatial_hint_adapter_safetensors(sk_p, &sk_cfg) or { panic(err) }
 	assert sk_ad.stages[1].resnets[0].in_conv_k == 1
 	assert sk_ad.stages[1].resnets[0].has_sk_conv
 	sk_maps := spatial_hint_forward_cpu_f32(&sk_ad, x, 1, 8, 8) or { panic(err) }
@@ -511,7 +511,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	shape_p := os.join_path(dir, 'bad_shape.safetensors')
 	write_specs_safetensors(shape_p, bad_specs)
 	rejected = false
-	load_spatial_hint_adapter_safetensors(shape_p, cfg) or { rejected = true }
+	load_spatial_hint_adapter_safetensors(shape_p, &cfg) or { rejected = true }
 	assert rejected
 
 	mut nan_w := cin_w.clone()
@@ -521,7 +521,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	nan_p := os.join_path(dir, 'nan.safetensors')
 	write_specs_safetensors(nan_p, nan_specs)
 	rejected = false
-	load_spatial_hint_adapter_safetensors(nan_p, cfg) or { rejected = true }
+	load_spatial_hint_adapter_safetensors(nan_p, &cfg) or { rejected = true }
 	assert rejected
 }
 
@@ -604,7 +604,7 @@ fn test_visual_encoder_and_linear_perceiver_adapters() {
 	]
 	lp := os.join_path(dir, 'ip_linear.safetensors')
 	write_specs_safetensors(lp, lspecs)
-	lad := load_visual_condition_adapter_safetensors(lp, lcfg, 2) or { panic(err) }
+	lad := load_visual_condition_adapter_safetensors(lp, &lcfg, 2) or { panic(err) }
 	pooled := v_out[0..4]
 	tokens, nt := visual_project_tokens_cpu_f32(&lad, pooled, 1) or { panic(err) }
 	assert nt == 2 && tokens.len == 8
@@ -652,7 +652,7 @@ fn test_visual_encoder_and_linear_perceiver_adapters() {
 	]
 	pp := os.join_path(dir, 'ip_resampler.safetensors')
 	write_specs_safetensors(pp, pspecs)
-	pad := load_visual_condition_adapter_safetensors(pp, pcfg, 1) or { panic(err) }
+	pad := load_visual_condition_adapter_safetensors(pp, &pcfg, 1) or { panic(err) }
 	ptoks, pnt := visual_project_tokens_cpu_f32(&pad, v_out, v_seq) or { panic(err) }
 	assert pnt == 2 && ptoks.len == 8
 	for val in ptoks {
@@ -663,7 +663,7 @@ fn test_visual_encoder_and_linear_perceiver_adapters() {
 	mp := os.join_path(dir, 'ip_missing.safetensors')
 	write_specs_safetensors(mp, lspecs[..lspecs.len - 1])
 	mut miss_kv := false
-	load_visual_condition_adapter_safetensors(mp, lcfg, 2) or { miss_kv = true }
+	load_visual_condition_adapter_safetensors(mp, &lcfg, 2) or { miss_kv = true }
 	assert miss_kv
 }
 
@@ -851,7 +851,7 @@ fn test_apply_t2i_and_ip_adapter_cpu_dispatch() {
 	]
 	tp := os.join_path(dir, 't2i.safetensors')
 	write_specs_safetensors(tp, specs)
-	tad := load_spatial_hint_adapter_safetensors(tp, t2i_cfg) or { panic(err) }
+	tad := load_spatial_hint_adapter_safetensors(tp, &t2i_cfg) or { panic(err) }
 	hint := ref_fill(16, 11.0, 0.5)
 	fref := spatial_hint_forward_cpu_f32(&tad, hint, 1, 4, 4) or { panic(err) }
 	mut u_ref := [fref[0].data.clone(), fref[1].data.clone()]

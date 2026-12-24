@@ -925,7 +925,7 @@ fn scale_norm_pts(pts []f32, w int, h int) []f32 {
 	return out
 }
 
-fn exec_tone_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_tone_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	mut p := default_tone_params()
 	match op_name {
 		'tone.levels' {
@@ -1018,7 +1018,7 @@ fn exec_tone_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h
 	return run_tone_kernel(rgba, mask, w, h, p, []u8{})
 }
 
-fn exec_fx_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_fx_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	match op_name {
 		'fx.sharpen' {
 			return run_blur_sharpen_kernel(rgba, mask, w, h, 3,
@@ -1077,7 +1077,7 @@ fn exec_fx_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h i
 	}
 }
 
-fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int, subject_fn fn ([]u8, int, int) ![]u8) ![]u8 {
+fn exec_sel_op(op_name string, item &ImageOpItem, rgba []u8, cur_sel []u8, w int, h int, subject_fn fn ([]u8, int, int) ![]u8) ![]u8 {
 	mut dst_m := match op_name {
 		'sel.shape' {
 			m := rasterize_shape_mask(w, h, item.mode, item.params, item.points)!
@@ -1185,7 +1185,7 @@ fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int,
 	return dst_m
 }
 
-fn exec_draw_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_draw_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	match op_name {
 		'draw.fill' {
 			mut fill_mask := mask.clone()
@@ -1301,44 +1301,43 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 	mut cur_w, mut cur_h := req.width, req.height
 	mut cur_rgba := req.rgba.clone()
 	mut cur_sel := if req.selection.len == cur_w * cur_h { req.selection.clone() } else { []u8{} }
+	empty_mask := []u8{}
 
 	for idx, item in req.ops {
 		op_name := item.op.trim_space().to_lower()
-		mask := if item.use_selection && cur_sel.len == cur_w * cur_h { cur_sel } else { []u8{} }
+		mask := if item.use_selection && cur_sel.len == cur_w * cur_h { cur_sel } else { empty_mask }
 		if op_name.starts_with('tone.') {
-			cur_rgba = exec_tone_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			cur_rgba = exec_tone_op(op_name, &item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('fx.') || op_name == 'style.set' {
-			cur_rgba = exec_fx_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			cur_rgba = exec_fx_op(op_name, &item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('sel.') {
-			cur_sel = exec_sel_op(op_name, item, cur_rgba, cur_sel, cur_w, cur_h, req.subject_fn) or {
+			cur_sel = exec_sel_op(op_name, &item, cur_rgba, cur_sel, cur_w, cur_h, req.subject_fn) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('draw.') {
-			cur_rgba = exec_draw_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			cur_rgba = exec_draw_op(op_name, &item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('clean.') {
-			cur_rgba = exec_clean_filter_or_synth_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			cur_rgba = exec_clean_filter_or_synth_op(op_name, &item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name == 'mask.geodesic_feather' {
-			cur_sel = exec_geodesic_mask_op(item, cur_rgba, mask, cur_w, cur_h) or {
+			cur_sel = exec_geodesic_mask_op(&item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('comp.') {
-			next_rgba, next_sel := exec_synth_comp_op(op_name, item, cur_rgba, cur_sel, mask, cur_w, cur_h) or {
+			cur_rgba, cur_sel = exec_synth_comp_op(op_name, &item, cur_rgba, cur_sel, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
-			cur_rgba, cur_sel = next_rgba.clone(), next_sel.clone()
 		} else if op_name.starts_with('xform.') {
-			next_rgba, next_sel, nw, nh := exec_synth_xform_op(op_name, item, cur_rgba, cur_sel, cur_w, cur_h) or {
+			cur_rgba, cur_sel, cur_w, cur_h = exec_synth_xform_op(op_name, &item, cur_rgba, cur_sel, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
-			cur_rgba, cur_sel, cur_w, cur_h = next_rgba.clone(), next_sel.clone(), nw, nh
 		} else {
 			return op_err(idx, item.op, 'unknown image op: ${item.op}')
 		}

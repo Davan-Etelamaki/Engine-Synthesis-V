@@ -1016,7 +1016,7 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert insp.preview_ref_thumb_b64 == s.base_thumb_b64
 	assert insp.preview_thumb_b64.len > 0
 	assert insp.preview_ref_thumb_b64 != insp.preview_thumb_b64
-	imgs, lead := build_inspect_visual_attachments(&s, insp)
+	imgs, lead := build_inspect_visual_attachments(&s, &insp)
 	assert imgs.len == 2
 	assert imgs[0].label == 'Downscaled preview thumbnail (<=1400px) of original reference (8x8):'
 	assert imgs[0].b64 == s.base_thumb_b64

@@ -1389,6 +1389,55 @@ td.bad { color: var(--bad); font-weight: 700; }
 .stale_bad { color: var(--bad); }
 .stack-gap { display: flex; flex-direction: column; gap: 14px; }
 
+/* ---------- Code Coverage & Live Execution Map ---------- */
+.tm-panel { margin-top: 14px; }
+.tm-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tm-legend {
+	display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+	gap: 8px 14px; margin: 8px 0 10px; font-size: 11px; color: var(--dim);
+}
+.tm-legend-items { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.tm-swatch {
+	display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+	margin-right: 4px; vertical-align: -1px;
+}
+.tm-wrap {
+	position: relative; width: 100%; background: var(--bg);
+	border: 1px solid var(--border); border-radius: var(--radius-sm);
+	overflow: hidden; min-height: 260px;
+}
+.tm-svg { display: block; width: 100%; height: 420px; user-select: none; }
+.tm-node-rect { stroke: rgba(15, 23, 42, 0.85); stroke-width: 1; cursor: pointer; }
+.tm-node-label {
+	fill: #f8fafc; font-family: var(--font-mono); font-size: 10.5px;
+	pointer-events: none;
+}
+.tm-surface-ring { fill: none; stroke: #38bdf8; stroke-width: 1.5; stroke-dasharray: 4 2; pointer-events: none; }
+.tm-surface-badge { fill: #0284c7; pointer-events: none; }
+.tm-surface-text { fill: #f0f9ff; font-family: var(--font-mono); font-size: 8.5px; font-weight: 700; pointer-events: none; }
+.tm-hover-ring { fill: none; stroke: #f8fafc; stroke-width: 2; pointer-events: none; }
+.tm-pulse-ring {
+	fill: none; stroke: #22d3ee; stroke-width: 2.2; pointer-events: none;
+	animation: tm-pulse-anim 1.6s ease-in-out infinite;
+}
+@keyframes tm-pulse-anim {
+	0%, 100% { stroke-opacity: 0.95; }
+	50% { stroke-opacity: 0.25; }
+}
+.tm-tooltip {
+	position: absolute; z-index: 20; pointer-events: none;
+	background: rgba(15, 23, 42, 0.96); border: 1px solid var(--border);
+	border-radius: var(--radius-sm); padding: 8px 10px; max-width: 320px;
+	font-family: var(--font-mono); font-size: 11px; color: var(--fg);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); white-space: pre-line;
+}
+.tm-empty {
+	position: absolute; inset: 0; display: flex; align-items: center;
+	justify-content: center; text-align: center; padding: 16px;
+}
+.tm-empty[hidden] { display: none; }
+.tm-activity-scroll { max-height: 220px; overflow-y: auto; margin-top: 10px; }
+
 /* ---------- Level-3: Silicon Strip, Per-SM Phase Grid, MoE Heat, DVR & Math ---------- */
 .silicon-strip {
 	display: flex;
@@ -5569,6 +5618,51 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				</div>
 			</div>
 		</div>
+
+		<div id="trace_tm_panel" class="panel tm-panel">
+			<div class="panel-head">
+				<h2 class="panel-title">Code Coverage &amp; Live Execution Map</h2>
+				<div class="tm-toolbar">
+					<label class="ctrl-group">window
+						<select id="trace_tm_mode">
+							<option value="all" selected>All Activity</option>
+							<option value="recent">Recent (60s)</option>
+						</select>
+					</label>
+					<input id="trace_tm_filter" type="search" placeholder="Filter module or symbol…" style="min-width:190px;">
+					<button id="trace_tm_refresh" type="button" class="sm primary">Refresh</button>
+					<label class="ctrl-group"><input id="trace_tm_autopoll" type="checkbox"> Live Poll</label>
+				</div>
+			</div>
+			<div class="tm-legend">
+				<div class="tm-legend-items">
+					<span><span class="tm-swatch" style="background:#15803d;"></span>Cov &ge; 80%</span>
+					<span><span class="tm-swatch" style="background:#b45309;"></span>Cov 50–79%</span>
+					<span><span class="tm-swatch" style="background:#b91c1c;"></span>Cov &lt; 50%</span>
+					<span><span class="tm-swatch" style="background:#334155;"></span>Live-only</span>
+					<span><span class="tm-swatch" style="background:#0284c7;"></span>Surface / Route</span>
+					<span><span class="tm-swatch" style="background:#22d3ee;"></span>Active Recent</span>
+				</div>
+				<span id="trace_tm_perf" class="mono">idle</span>
+			</div>
+			<div id="trace_tm_meta" class="meta mono" style="margin-bottom:8px;">Awaiting live execution trace…</div>
+			<div id="trace_tm_wrap" class="tm-wrap">
+				<svg id="trace_tm_svg" class="tm-svg" viewBox="0 0 960 420" role="img" aria-label="Code Coverage and Live Execution Treemap">
+					<g class="tm-base"></g>
+					<g class="tm-surface"></g>
+					<g class="tm-hover"></g>
+					<g class="tm-pulse"></g>
+				</svg>
+				<div id="trace_tm_tooltip" class="tm-tooltip" hidden></div>
+				<div id="trace_tm_empty" class="tm-empty meta mono" hidden></div>
+			</div>
+			<div class="tm-activity-scroll">
+				<table aria-label="Live execution activity">
+					<thead><tr><th>kind</th><th>symbol</th><th>hits</th><th>recent</th></tr></thead>
+					<tbody id="trace_tm_activity_body"></tbody>
+				</table>
+			</div>
+		</div>
 	</section>
 
 	<!-- ==================== TAB 5: CLUSTER & MULTI-GPU (D9-01..D9-06) ==================== -->
@@ -5577,8 +5671,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-01: Tensor Parallelism -->
 			<div class="panel" id="d9_tp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Tensor Parallelism &amp; Link Probe (D9-01 · Offline Planner)</h2>
-					<span class="meta mono" id="d9_tp_status">offline planner</span>
+					<h2 class="panel-title">Tensor Parallelism &amp; Link Estimator (D9-01 · Offline Calculator)</h2>
+					<span class="meta mono" id="d9_tp_status">offline-estimate</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">World <input id="d9_tp_world" type="number" min="1" max="8" value="2" style="width:60px;"></label>
@@ -5590,61 +5684,61 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<option value="vulkan_collective">Vulkan Collective</option>
 						</select>
 					</label>
-					<button id="d9_tp_probe_btn" type="button" class="sm primary">Probe Links &amp; Plan TP</button>
+					<button id="d9_tp_probe_btn" type="button" class="sm primary">Estimate TP Plan</button>
 				</div>
-				<pre id="d9_tp_out" class="json-box">Click "Probe Links &amp; Plan TP" to compute pairwise link bandwidth &amp; LM-head vocab shard.</pre>
+				<pre id="d9_tp_out" class="json-box">Offline calculator: click "Estimate TP Plan" to model pairwise link bandwidth &amp; LM-head vocab shard.</pre>
 			</div>
 
 			<!-- D9-02: Pipeline Parallelism -->
 			<div class="panel" id="d9_pp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Pipeline Parallelism &amp; TCP Stage (D9-02 · Offline Planner)</h2>
-					<span class="meta mono" id="d9_pp_status">offline planner</span>
+					<h2 class="panel-title">Pipeline Parallelism &amp; TCP Stage (D9-02 · Offline Calculator)</h2>
+					<span class="meta mono" id="d9_pp_status">offline-estimate</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">--device <input id="d9_pp_devices" type="text" value="0,1" size="10"></label>
 					<label class="ctrl-group">--split <input id="d9_pp_split" type="text" value="1,1" size="10"></label>
 					<label class="ctrl-group">--stage <input id="d9_pp_stage_range" type="text" value="0:32" size="8"></label>
-					<button id="d9_pp_plan_btn" type="button" class="sm primary">Plan PP Shards</button>
+					<button id="d9_pp_plan_btn" type="button" class="sm primary">Estimate PP Plan</button>
 				</div>
-				<pre id="d9_pp_out" class="json-box">Supports up to 16-GPU sharding &amp; 2-node authenticated TCP --stage LO:HI dual-stage cache sync.</pre>
+				<pre id="d9_pp_out" class="json-box">Offline calculator: models up to 16-GPU sharding &amp; 2-node authenticated TCP --stage LO:HI dual-stage cache sync.</pre>
 			</div>
 
 			<!-- D9-03: Expert Parallelism & P2PDMA -->
 			<div class="panel" id="d9_ep_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Expert Parallelism &amp; xolp2p P2PDMA (D9-03 · Offline Planner)</h2>
-					<span class="meta mono" id="d9_ep_status">offline planner</span>
+					<h2 class="panel-title">Expert Parallelism &amp; xolp2p P2PDMA (D9-03 · Offline Calculator)</h2>
+					<span class="meta mono" id="d9_ep_status">offline-estimate</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">GPUs <input id="d9_ep_gpus" type="number" min="1" max="8" value="2" style="width:56px;"></label>
 					<label class="ctrl-group">Experts <input id="d9_ep_experts" type="number" min="8" max="256" value="128" style="width:68px;"></label>
 					<label class="ctrl-group"><input id="d9_ep_p2pdma" type="checkbox" checked> xolp2p/p2pgate NVMe&rarr;VRAM</label>
-					<button id="d9_ep_plan_btn" type="button" class="sm primary">Plan UniEP Q8</button>
+					<button id="d9_ep_plan_btn" type="button" class="sm primary">Estimate EP Plan</button>
 				</div>
-				<pre id="d9_ep_out" class="json-box">UniEP Q8 dispatch/gather + peer/remote experts + xolp2p BAR1 P2PDMA validator.</pre>
+				<pre id="d9_ep_out" class="json-box">Offline calculator: models UniEP Q8 dispatch/gather + peer/remote experts + xolp2p BAR1 P2PDMA layout.</pre>
 			</div>
 
 			<!-- D9-04: Data-Parallel Replicas & Failover -->
 			<div class="panel" id="d9_dp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Data-Parallel Replicas &amp; Failover (D9-04 · Offline Planner)</h2>
-					<span class="meta mono" id="d9_dp_status">offline planner</span>
+					<h2 class="panel-title">Data-Parallel Replicas &amp; Failover (D9-04 · Offline Calculator)</h2>
+					<span class="meta mono" id="d9_dp_status">offline-estimate</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">Replicas <input id="d9_dp_replicas" type="number" min="1" max="8" value="2" style="width:56px;"></label>
 					<label class="ctrl-group">Prefix Hash <input id="d9_dp_prefix" type="text" value="0x51a9" size="10"></label>
-					<button id="d9_dp_route_btn" type="button" class="sm primary">Route Prefix</button>
-					<button id="d9_dp_failover_btn" type="button" class="sm danger">Test Failover</button>
+					<button id="d9_dp_route_btn" type="button" class="sm primary">Simulate Prefix Route</button>
+					<button id="d9_dp_failover_btn" type="button" class="sm danger">Simulate Failover</button>
 				</div>
-				<pre id="d9_dp_out" class="json-box">Prefix-affinity routing, disjoint CPU affinity, shared /dev/shm expert arena &amp; auto-heal.</pre>
+				<pre id="d9_dp_out" class="json-box">Offline calculator: simulates prefix-affinity routing, disjoint CPU affinity, and failover selection.</pre>
 			</div>
 
 			<!-- D9-05: 1P1D Disaggregation & RDMA -->
 			<div class="panel" id="d9_1p1d_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">1P1D Disaggregation &amp; qwen4-rdma (D9-05 · Offline Planner)</h2>
-					<span class="meta mono" id="d9_1p1d_status">offline planner</span>
+					<h2 class="panel-title">1P1D Disaggregation &amp; qwen4-rdma (D9-05 · Offline Calculator)</h2>
+					<span class="meta mono" id="d9_1p1d_status">offline-estimate</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">Transport
@@ -5655,34 +5749,27 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						</select>
 					</label>
 					<label class="ctrl-group">Prompt Toks <input id="d9_1p1d_prompt_len" type="number" min="128" max="262144" step="512" value="8192" style="width:84px;"></label>
-					<button id="d9_1p1d_eval_btn" type="button" class="sm primary">Eval Break-Even</button>
+					<button id="d9_1p1d_eval_btn" type="button" class="sm primary">Estimate 1P1D</button>
 				</div>
-				<pre id="d9_1p1d_out" class="json-box">1P1D prefill/decode disaggregation break-even &amp; HMAC local cluster control plane.</pre>
+				<pre id="d9_1p1d_out" class="json-box">Offline calculator: estimates 1P1D prefill/decode disaggregation break-even latency.</pre>
 			</div>
 
-			<!-- D9-06: Multi-Model Residency, Hot Swap & Conductor -->
+			<!-- D9-06: Live Residency, VRAM & Reallocation -->
 			<div class="panel" id="d9_residency_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Residency, Hot Swap &amp; Conductor (D9-06)</h2>
-					<span class="meta mono" id="d9_res_status">ready</span>
+					<h2 class="panel-title">Live Residency &amp; VRAM Control (D9-06)</h2>
+					<span class="meta mono" id="d9_res_status">live: unqueried</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
-					<label class="ctrl-group">Model <input id="d9_res_model" type="text" value="primary-qwen4" size="14"></label>
+					<label class="ctrl-group">Active Model <input id="d9_res_model" type="text" value="—" size="18" readonly title="Read-only live served model from GET /v1/status"></label>
 					<label class="ctrl-group">VRAM Reserve GiB <input id="d9_res_vram_gib" type="number" min="0.5" max="24" step="0.5" value="1.5" style="width:64px;"></label>
-					<label class="ctrl-group">Role
-						<select id="d9_res_role">
-							<option value="laya">Laya (Primary)</option>
-							<option value="narrator">Narrator</option>
-							<option value="shadow">Shadow</option>
-						</select>
-					</label>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<button id="d9_res_assess_btn" type="button" class="sm">Assess Fit</button>
-					<button id="d9_res_swap_btn" type="button" class="sm primary">Hot Swap</button>
+					<button id="d9_res_swap_btn" type="button" class="sm primary">Reallocate KV (/admin/reallocate)</button>
 					<button id="d9_res_vram_btn" type="button" class="sm">Live /v1/vram Resize</button>
 				</div>
-				<pre id="d9_res_out" class="json-box">Process-isolated residency, ModelAssessor pre-load fit, non-draining /v1/vram &amp; Conductor.</pre>
+				<pre id="d9_res_out" class="json-box">Queries live GET /v1/vram + GET /v1/status, POST /v1/vram (non-draining), and POST /admin/reallocate.</pre>
 			</div>
 		</div>
 	</section>

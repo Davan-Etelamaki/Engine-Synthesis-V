@@ -383,8 +383,8 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 		header: auth
 		data:   '{"vram_reserve_gib":10.5}'
 	})
-	assert r_vr.status_code == 200
-	assert cs.snapshot().vram_reserve_gib == 10.5
+	assert r_vr.status_code == 400
+	assert r_vr.body.contains('"reason":"boot_hard"')
 }
 
 fn test_prod_launcher_parity_knobs() {
@@ -698,20 +698,18 @@ fn test_w4d_p3_config_knobs_roundtrip_write_only_and_boot_hard() {
 	mut auth := http.new_header()
 	auth.add(.authorization, 'Bearer admin-key')
 
-	// Hot-apply write_only metrics_token and ui_locale enum knobs.
+	// Hot-apply write_only metrics_token, allowed_cidrs, and otlp_endpoint knobs.
 	r_post := h.handle(http.Request{
 		method: .post
 		url:    '/admin/knobs'
 		header: auth
-		data:   '{"metrics_token":"m-secret-99","allowed_cidrs":"10.0.0.0/8","otlp_endpoint":"http://127.0.0.1:4318","tui_sixel":true,"ui_locale":"fr"}'
+		data:   '{"metrics_token":"m-secret-99","allowed_cidrs":"10.0.0.0/8","otlp_endpoint":"http://127.0.0.1:4318"}'
 	})
 	assert r_post.status_code == 200
 	snap := cs.snapshot()
 	assert snap.metrics_token == 'm-secret-99'
 	assert snap.allowed_cidrs == '10.0.0.0/8'
 	assert snap.otlp_endpoint == 'http://127.0.0.1:4318'
-	assert snap.tui_sixel == true
-	assert snap.ui_locale == 'fr'
 
 	// write_only secret redaction proof: GET /admin/knobs must NEVER leak metrics_token.
 	r_get := h.handle(http.Request{
@@ -722,22 +720,11 @@ fn test_w4d_p3_config_knobs_roundtrip_write_only_and_boot_hard() {
 	assert r_get.status_code == 200
 	assert !r_get.body.contains('m-secret-99')
 	assert r_get.body.contains('"allowed_cidrs":"10.0.0.0/8"')
-	assert r_get.body.contains('"ui_locale":"fr"')
-	assert r_get.body.contains('"tui_sixel":true')
 
-	// Adversarial invalid ui_locale enum must reject with 400 enum_values.
-	r_bad_loc := h.handle(http.Request{
-		method: .post
-		url:    '/admin/knobs'
-		header: auth
-		data:   '{"ui_locale":"klingon"}'
-	})
-	assert r_bad_loc.status_code == 400
-	assert r_bad_loc.body.contains('"reason":"enum_values"')
-
-	// Boot-hard substrate knobs must reject with 400 boot_hard.
-	for hard_body in ['{"tls_cert_path":"/etc/esv/c.pem"}', '{"tls_key_path":"/etc/esv/k.pem"}',
-		'{"usage_json_path":"/tmp/u.json"}', '{"lifeline_ppid":1234}', '{"ledger_path":"/tmp/l.jsonl"}'] {
+	// Boot-hard knobs (including tui_sixel and ui_locale) must reject with 400 boot_hard.
+	for hard_body in ['{"tui_sixel":true}', '{"ui_locale":"fr"}', '{"tls_cert_path":"/etc/esv/c.pem"}',
+		'{"tls_key_path":"/etc/esv/k.pem"}', '{"usage_json_path":"/tmp/u.json"}',
+		'{"lifeline_ppid":1234}', '{"ledger_path":"/tmp/l.jsonl"}'] {
 		rh := h.handle(http.Request{
 			method: .post
 			url:    '/admin/knobs'

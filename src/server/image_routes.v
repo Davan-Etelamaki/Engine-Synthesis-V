@@ -151,7 +151,7 @@ pub fn (mut h Handler) handle_metrics_with_image(req http.Request, query map[str
 	if !image_engine_is_active() || resp.status_code != 200 {
 		return resp
 	}
-	ct := resp.header.get(.content_type) or { '' }
+	ct := header_get_opt(resp.header, .content_type)
 	if ct.contains('application/json') && resp.body.ends_with('}') {
 		ij := image_engine_health_json()
 		return json_resp(.ok, '${resp.body[..resp.body.len - 1]},"image_engine":${ij}}')
@@ -303,7 +303,7 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 	} else {
 		defs.scheduler
 	}
-	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, &defs)
 	mut fmt := diffusion.OutputFormat.png
 	if v := m['output_format'] {
 		fmt = diffusion.parse_output_format(v.str())!
@@ -337,7 +337,8 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 		[]diffusion.WorkflowStage{}
 	}
 	adv := parse_image_advanced_params(m)!
-	return apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
+	ref_imgs := parse_json_reference_images_b64(m)!
+	base_req := apply_image_advanced_params(&diffusion.ImageGenRequest{
 		model:                  if v := m['model'] { v.str() } else { '' }
 		prompt:                 if v := m['prompt'] { v.str() } else { '' }
 		negative_prompt:        if v := m['negative_prompt'] { v.str() } else { '' }
@@ -360,33 +361,13 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 		loras:                  loras
 		embeddings:             embs
 		controlnets:            cns
-		t2i_adapters:           adv.t2i_adapters
-		ip_adapters:            adv.ip_adapters
-		control_lora:           adv.control_lora
 		stages:                 stages
 		preset:                 if v := m['preset'] { v.str() } else { '' }
 		return_control_preview: if v := m['return_control_preview'] { v.bool() } else { false }
-		guidance_mode:          adv.guidance_mode
-		rescale_phi:            adv.rescale_phi
-		zero_init_steps:        adv.zero_init_steps
-		apg_momentum:           adv.apg_momentum
-		apg_norm_threshold:     adv.apg_norm_threshold
-		apg_parallel_weight:    adv.apg_parallel_weight
-		pag_scale:              adv.pag_scale
-		nag_scale:              adv.nag_scale
-		nag_tau:                adv.nag_tau
-		nag_alpha:              adv.nag_alpha
-		clip_skip:              adv.clip_skip
-		enforce_zero_snr:       adv.enforce_zero_snr
-		edm_precond:            adv.edm_precond
-		cache_mode:             adv.cache_mode
-		cache_thresh:           adv.cache_thresh
-		cache_order:            adv.cache_order
-		cache_interval:         adv.cache_interval
-		attn_backend:           adv.attn_backend
-		use_hadamard:           adv.use_hadamard
-		quant_mode:             adv.quant_mode
-	}, m)
+	}, &adv)!
+	raw_req := apply_wave_params_to_gen_req(&base_req, normalize_wave_alias_map(m))!
+	eff_req, _ := attach_edit_reference_images(&raw_req, ref_imgs)
+	return eff_req
 }
 
 fn parse_json_reference_images_b64(m map[string]json2.Any) ![]string {
@@ -415,9 +396,9 @@ fn parse_json_reference_images_b64(m map[string]json2.Any) ![]string {
 	return out
 }
 
-fn attach_edit_reference_images(base diffusion.ImageGenRequest, ref_imgs []string) (diffusion.ImageGenRequest, []string) {
+fn attach_edit_reference_images(base &diffusion.ImageGenRequest, ref_imgs []string) (diffusion.ImageGenRequest, []string) {
 	if ref_imgs.len == 0 {
-		return base, []string{}
+		return *base, []string{}
 	}
 	ref_guide := if base.reference_guide.weight > 0.0 {
 		base.reference_guide
@@ -428,7 +409,7 @@ fn attach_edit_reference_images(base diffusion.ImageGenRequest, ref_imgs []strin
 		}
 	}
 	return diffusion.ImageGenRequest{
-		...base
+		...(*base)
 		reference_guide:      ref_guide
 		reference_images_b64: ref_imgs.clone()
 	}, ref_imgs.clone()
@@ -467,7 +448,7 @@ fn multipart_opt_int(fields map[string]string, key string, fallback int) int {
 	return fallback
 }
 
-fn sync_image_snapshots_after_run_locked(st &ImageServerState, prev diffusion.EngineHealthSummary, used_adapters bool) {
+fn sync_image_snapshots_after_run_locked(st &ImageServerState, prev &diffusion.EngineHealthSummary, used_adapters bool) {
 	update_image_health_snapshot_locked(st)
 	cur := st.engine.health_summary()
 	if used_adapters || cur.active_model != prev.active_model
@@ -547,7 +528,7 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 	} else {
 		defs.scheduler
 	}
-	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, &defs)
 	mut fmt := diffusion.OutputFormat.png
 	if s := fields['output_format'] {
 		fmt = diffusion.parse_output_format(s)!
@@ -595,9 +576,10 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 			stages = parse_json_stages(json2.decode[json2.Any](s)!, w, h, steps, cfg_sc)!
 		}
 	}
+	t2i_adapters, ip_adapters, control_lora := parse_multipart_adapters(fields)!
 	mut wave_m := map[string]json2.Any{}
-	for key in ['reference_images_b64', 'soft_blend', 'tiled_upscale', 'regional_zones',
-		'guidance_clamp', 'blur_contrast', 'spectral_balance'] {
+	for key in ['reference_images_b64', 'soft_blend', 'differential_diffusion', 'tiled_upscale',
+		'regional_zones', 'guidance_clamp', 'blur_contrast', 'sag', 'spectral_balance', 'freeu'] {
 		if s := fields[key] {
 			if s.len > 0 {
 				wave_m[key] = json2.decode[json2.Any](s) or {
@@ -620,11 +602,12 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 			}
 		}
 	}
-	ref_imgs := parse_json_reference_images_b64(wave_m)!
+	wave_norm := normalize_wave_alias_map(wave_m)
+	ref_imgs := parse_json_reference_images_b64(wave_norm)!
 	defaults := get_image_runtime_options()
 	rescale_phi := multipart_opt_f32(fields, 'rescale_phi', defaults.rescale_phi)!
 	diffusion.validate_rescale_phi(rescale_phi)!
-	raw_base := apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
+	raw_base := apply_wave_params_to_gen_req(&diffusion.ImageGenRequest{
 		model:                  fields['model'] or { '' }
 		prompt:                 fields['prompt'] or { '' }
 		negative_prompt:        fields['negative_prompt'] or { '' }
@@ -637,12 +620,15 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 		scheduler:              sched
 		seed:                   if s := fields['seed'] { s.i64() } else { i64(-1) }
 		output_format:          fmt
-		output_compression:     resolve_output_compression(wave_m)
+		output_compression:     resolve_output_compression(wave_norm)
 		background:             bg
 		response_format:        fields['response_format'] or { 'b64_json' }
 		loras:                  loras
 		embeddings:             embs
 		controlnets:            cns
+		t2i_adapters:           t2i_adapters
+		ip_adapters:            ip_adapters
+		control_lora:           control_lora
 		stages:                 stages
 		preset:                 fields['preset'] or { '' }
 		return_control_preview: (fields['return_control_preview'] or { '' }) == 'true'
@@ -690,25 +676,14 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 			defaults.use_hadamard
 		}
 		quant_mode:             fields['quant_mode'] or { defaults.quant_mode }
-	}, wave_m)!
-	eff_base, eff_refs := attach_edit_reference_images(raw_base, ref_imgs)
-	return apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
-		base:                     eff_base
-		image_b64:                image_b64
-		mask_b64:                 mask_b64
-		strength:                 eopts.strength
-		mask_feather:             eopts.mask_feather
-		mask_expand:              eopts.mask_expand
-		invert_mask:              eopts.invert_mask
-		inpaint_fill:             eopts.inpaint_fill
-		inpaint_full_res:         eopts.inpaint_full_res
-		inpaint_full_res_padding: eopts.inpaint_full_res_padding
-		resize_mode:              resize_mode
-		reference_images_b64:     eff_refs
-	}, wave_m)
+	}, wave_norm)!
+	eff_base, eff_refs := attach_edit_reference_images(&raw_base, ref_imgs)
+	edit_base := build_edit_req_from_opts(&eff_base, image_b64, mask_b64,
+		&eopts, resize_mode, eff_refs)
+	return apply_wave_opts_to_edit_req(&edit_base, wave_norm)
 }
 
-fn format_image_gen_result_json(res diffusion.ImageGenResult) string {
+fn format_image_gen_result_json(res &diffusion.ImageGenResult) string {
 	mut data_items := []string{cap: res.images.len}
 	for img in res.images {
 		if res.plan.response_format == 'url' {
@@ -795,7 +770,7 @@ fn parse_a1111_base_request(m map[string]json2.Any) !diffusion.ImageGenRequest {
 	} else {
 		defs.scheduler
 	}
-	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, &defs)
 	batch_size := if v := m['batch_size'] { v.int() } else { 1 }
 	if batch_size < 1 || batch_size > 16 {
 		return error('batch_size must be in [1, 16], got ${batch_size}')
@@ -856,47 +831,28 @@ fn parse_a1111_base_request(m map[string]json2.Any) !diffusion.ImageGenRequest {
 			upscale_factor: hr_scale
 		}
 	}
-	return apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
-		model:               model_name
-		prompt:              if v := m['prompt'] { v.str() } else { '' }
-		negative_prompt:     if v := m['negative_prompt'] { v.str() } else { '' }
-		n:                   if batch_size > 0 { batch_size } else { 1 }
-		width:               w
-		height:              h
-		steps:               steps
-		cfg_scale:           cfg_sc
-		sampler:             sampler
-		scheduler:           sched
-		seed:                if v := m['seed'] { v.i64() } else { i64(-1) }
-		output_format:       .png
-		loras:               loras
-		embeddings:          embs
-		controlnets:         cns
-		t2i_adapters:        adv.t2i_adapters
-		ip_adapters:         adv.ip_adapters
-		control_lora:        adv.control_lora
-		stages:              stages
-		guidance_mode:       adv.guidance_mode
-		rescale_phi:         adv.rescale_phi
-		zero_init_steps:     adv.zero_init_steps
-		apg_momentum:        adv.apg_momentum
-		apg_norm_threshold:  adv.apg_norm_threshold
-		apg_parallel_weight: adv.apg_parallel_weight
-		pag_scale:           adv.pag_scale
-		nag_scale:           adv.nag_scale
-		nag_tau:             adv.nag_tau
-		nag_alpha:           adv.nag_alpha
-		clip_skip:           adv.clip_skip
-		enforce_zero_snr:    adv.enforce_zero_snr
-		edm_precond:         adv.edm_precond
-		cache_mode:          adv.cache_mode
-		cache_thresh:        adv.cache_thresh
-		cache_order:         adv.cache_order
-		cache_interval:      adv.cache_interval
-		attn_backend:        adv.attn_backend
-		use_hadamard:        adv.use_hadamard
-		quant_mode:          adv.quant_mode
-	}, m)
+	ref_imgs := parse_json_reference_images_b64(m)!
+	base_req := apply_image_advanced_params(&diffusion.ImageGenRequest{
+		model:           model_name
+		prompt:          if v := m['prompt'] { v.str() } else { '' }
+		negative_prompt: if v := m['negative_prompt'] { v.str() } else { '' }
+		n:               if batch_size > 0 { batch_size } else { 1 }
+		width:           w
+		height:          h
+		steps:           steps
+		cfg_scale:       cfg_sc
+		sampler:         sampler
+		scheduler:       sched
+		seed:            if v := m['seed'] { v.i64() } else { i64(-1) }
+		output_format:   .png
+		loras:           loras
+		embeddings:      embs
+		controlnets:     cns
+		stages:          stages
+	}, &adv)!
+	raw_req := apply_wave_params_to_gen_req(&base_req, normalize_wave_alias_map(m))!
+	eff_req, _ := attach_edit_reference_images(&raw_req, ref_imgs)
+	return eff_req
 }
 
 fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
@@ -906,7 +862,7 @@ fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
 	m := decode_json_object(req.data) or {
 		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
-	accept_hdr := (req.header.get(.accept) or { '' }).to_lower()
+	accept_hdr := header_get_opt(req.header, .accept).to_lower()
 	gen_req := parse_openai_image_gen_request(m, accept_hdr) or {
 		return image_err_resp(.bad_request, err.msg(), 'invalid_image_request')
 	}
@@ -927,12 +883,14 @@ fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
 		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
 	}
 	prev_sum := st.engine.health_summary()
-	used_adapters := gen_req.loras.len > 0 || gen_req.embeddings.len > 0 || gen_req.controlnets.len > 0
+	used_adapters := gen_req.loras.len > 0 || gen_req.embeddings.len > 0
+		|| gen_req.controlnets.len > 0 || gen_req.t2i_adapters.len > 0
+		|| gen_req.ip_adapters.len > 0 || gen_req.control_lora.len > 0
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
 	res := st.engine.generate(gen_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
-		sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
 		if timed_out {
 			return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -943,7 +901,7 @@ fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
 		return image_err_resp(.bad_request, err.msg(), 'image_generation_failed')
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')
-	sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+	sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 	st.mu.unlock()
 	if timed_out {
 		return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -951,15 +909,15 @@ fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
 	if req_accepts_image(req) && res.images.len > 0 {
 		return image_binary_resp(res.images[0])
 	}
-	return image_json_resp(.ok, format_image_gen_result_json(res))
+	return image_json_resp(.ok, format_image_gen_result_json(&res))
 }
 
 fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 	if req.method != .post {
 		return image_err_resp(.method_not_allowed, 'POST required on /v1/images/edits', 'method_not_allowed')
 	}
-	ct := (req.header.get(.content_type) or { '' }).trim_space()
-	accept_hdr := (req.header.get(.accept) or { '' }).to_lower()
+	ct := header_get_opt(req.header, .content_type).trim_space()
+	accept_hdr := header_get_opt(req.header, .accept).to_lower()
 	edit_req := if ct.to_lower().contains('multipart/form-data') {
 		parse_multipart_edit_request(req, ct, accept_hdr) or {
 			return image_err_resp(.bad_request, err.msg(), 'invalid_multipart_request')
@@ -967,6 +925,9 @@ fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 	} else {
 		m := decode_json_object(req.data) or {
 			return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+		ref_imgs := parse_json_reference_images_b64(m) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
 		}
 		base := parse_openai_image_gen_request(m, accept_hdr) or {
 			return image_err_resp(.bad_request, err.msg(), 'invalid_image_request')
@@ -991,24 +952,10 @@ fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 		resize_mode := parse_json_edit_resize_mode(m) or {
 			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
 		}
-		ref_imgs := parse_json_reference_images_b64(m) or {
-			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
-		}
-		eff_base, eff_refs := attach_edit_reference_images(base, ref_imgs)
-		apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
-			base:                     eff_base
-			image_b64:                img_b64
-			mask_b64:                 mask_b64
-			strength:                 eopts.strength
-			mask_feather:             eopts.mask_feather
-			mask_expand:              eopts.mask_expand
-			invert_mask:              eopts.invert_mask
-			inpaint_fill:             eopts.inpaint_fill
-			inpaint_full_res:         eopts.inpaint_full_res
-			inpaint_full_res_padding: eopts.inpaint_full_res_padding
-			resize_mode:              resize_mode
-			reference_images_b64:     eff_refs
-		}, m) or {
+		eff_base, eff_refs := attach_edit_reference_images(&base, ref_imgs)
+		edit_base := build_edit_req_from_opts(&eff_base, img_b64, mask_b64,
+			&eopts, resize_mode, eff_refs)
+		apply_wave_opts_to_edit_req(&edit_base, normalize_wave_alias_map(m)) or {
 			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
 		}
 	}
@@ -1030,7 +977,7 @@ fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 	begin_image_gen_watchdog(timeout_ms)
 	res := st.engine.edit(edit_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
-		sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
 		if timed_out {
 			return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1041,7 +988,7 @@ fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 		return image_err_resp(.bad_request, err.msg(), 'image_edit_failed')
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')
-	sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+	sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 	st.mu.unlock()
 	if timed_out {
 		return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1049,7 +996,7 @@ fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
 	if req_accepts_image(req) && res.images.len > 0 {
 		return image_binary_resp(res.images[0])
 	}
-	return image_json_resp(.ok, format_image_gen_result_json(res))
+	return image_json_resp(.ok, format_image_gen_result_json(&res))
 }
 
 fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
@@ -1074,12 +1021,14 @@ fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
 		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
 	}
 	prev_sum := st.engine.health_summary()
-	used_adapters := gen_req.loras.len > 0 || gen_req.embeddings.len > 0 || gen_req.controlnets.len > 0
+	used_adapters := gen_req.loras.len > 0 || gen_req.embeddings.len > 0
+		|| gen_req.controlnets.len > 0 || gen_req.t2i_adapters.len > 0
+		|| gen_req.ip_adapters.len > 0 || gen_req.control_lora.len > 0
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
 	res := st.engine.generate(gen_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
-		sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
 		if timed_out {
 			return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1090,7 +1039,7 @@ fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
 		return image_err_resp(.bad_request, err.msg(), 'sdapi_txt2img_failed')
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')
-	sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+	sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 	st.mu.unlock()
 	if timed_out {
 		return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1099,7 +1048,7 @@ fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
 	for im in res.images {
 		imgs << jstr(base64.encode(im.data))
 	}
-	params := format_sdapi_sanitized_params_json(gen_req, false, 1.0, false)
+	params := format_sdapi_sanitized_params_json(&gen_req, false, 1.0, false)
 	info := '{"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps":${res.steps_completed},"stateless":true}'
 	return image_json_resp(.ok, '{"images":[${imgs.join(',')}],"parameters":${params},"info":${jstr(info)}}')
 }
@@ -1147,21 +1096,10 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 	ref_imgs := parse_json_reference_images_b64(m) or {
 		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
 	}
-	eff_base, eff_refs := attach_edit_reference_images(base, ref_imgs)
-	edit_req := apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
-		base:                     eff_base
-		image_b64:                init_b64
-		mask_b64:                 mask_b64
-		strength:                 eopts.strength
-		mask_feather:             eopts.mask_feather
-		mask_expand:              eopts.mask_expand
-		invert_mask:              eopts.invert_mask
-		inpaint_fill:             eopts.inpaint_fill
-		inpaint_full_res:         eopts.inpaint_full_res
-		inpaint_full_res_padding: eopts.inpaint_full_res_padding
-		resize_mode:              resize_mode
-		reference_images_b64:     eff_refs
-	}, m) or {
+	eff_base, eff_refs := attach_edit_reference_images(&base, ref_imgs)
+	edit_base := build_edit_req_from_opts(&eff_base, init_b64, mask_b64,
+		&eopts, resize_mode, eff_refs)
+	edit_req := apply_wave_opts_to_edit_req(&edit_base, normalize_wave_alias_map(m)) or {
 		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
 	}
 	entry_epoch := get_image_interrupt_epoch()
@@ -1182,7 +1120,7 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 	begin_image_gen_watchdog(timeout_ms)
 	res := st.engine.edit(edit_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
-		sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
 		if timed_out {
 			return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1193,7 +1131,7 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 		return image_err_resp(.bad_request, err.msg(), 'sdapi_img2img_failed')
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')
-	sync_image_snapshots_after_run_locked(st, prev_sum, used_adapters)
+	sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 	st.mu.unlock()
 	if timed_out {
 		return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
@@ -1202,7 +1140,7 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 	for im in res.images {
 		imgs << jstr(base64.encode(im.data))
 	}
-	params := format_sdapi_sanitized_params_json(base, true, edit_req.strength, edit_req.mask_b64.len > 0)
+	params := format_sdapi_sanitized_params_json(&base, true, edit_req.strength, edit_req.mask_b64.len > 0)
 	info := '{"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps":${res.steps_completed},"stateless":true}'
 	return image_json_resp(.ok, '{"images":[${imgs.join(',')}],"parameters":${params},"info":${jstr(info)}}')
 }
@@ -1404,7 +1342,7 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 			return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
 		}
 		'/v1/images/edits' {
-			ct := (req.header.get(.content_type) or { '' }).to_lower()
+			ct := header_get_opt(req.header, .content_type).to_lower()
 			if image_engine_is_active() || ct.contains('multipart/form-data') {
 				return h.handle_image_edit_v1(req)
 			}

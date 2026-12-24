@@ -598,7 +598,7 @@ pub fn jev_extract_features(messages []LoopTurnMsg, window int) ?JevFeatures {
 	}
 }
 
-pub fn jev_score(feats JevFeatures) f64 {
+pub fn jev_score(feats &JevFeatures) f64 {
 	raw := [
 		f64(feats.reps),
 		f64(feats.distinct),
@@ -624,7 +624,7 @@ pub fn jev_score(feats JevFeatures) f64 {
 	return 1.0 / (1.0 + math.exp(-z))
 }
 
-pub fn jev_verdict(feats JevFeatures) string {
+pub fn jev_verdict(feats &JevFeatures) string {
 	p := jev_score(feats)
 	if p >= jev_block_at {
 		return 'block'
@@ -644,7 +644,7 @@ pub fn jev_depth_scores(messages []LoopTurnMsg) []JevDepthScore {
 			out << JevDepthScore{
 				depth: d
 				valid: true
-				prob:  jev_score(feats)
+				prob:  jev_score(&feats)
 			}
 		} else {
 			out << JevDepthScore{
@@ -657,7 +657,7 @@ pub fn jev_depth_scores(messages []LoopTurnMsg) []JevDepthScore {
 	return out
 }
 
-pub fn jev_filters(feats JevFeatures, depths []JevDepthScore) JevFilterLeans {
+pub fn jev_filters(feats &JevFeatures, depths []JevDepthScore) JevFilterLeans {
 	m_lean := jev_verdict(feats)
 	frac := feats.dom_err_frac
 	err_lean := if frac >= 0.75 {
@@ -757,9 +757,9 @@ pub fn jev_stacked_verdict(messages []LoopTurnMsg) JevStackedResult {
 			score:   1.0
 		}
 	}
-	p := jev_score(feats)
+	p := jev_score(&feats)
 	ds := jev_depth_scores(messages)
-	f := jev_filters(feats, ds)
+	f := jev_filters(&feats, ds)
 	return JevStackedResult{
 		verdict: jev_aggregate(f)
 		score:   p

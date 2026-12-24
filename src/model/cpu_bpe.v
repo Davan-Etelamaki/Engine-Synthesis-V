@@ -238,6 +238,7 @@ fn (t &BPETokenizer) bpe_encode_piece(piece string) []int {
 	for b in piece.bytes() {
 		syms << t.byte_enc[b]
 	}
+	mut next := []string{cap: syms.len}
 	for syms.len >= 2 {
 		mut best_rank := 1 << 30
 		mut best_idx := -1
@@ -254,7 +255,7 @@ fn (t &BPETokenizer) bpe_encode_piece(piece string) []int {
 			break
 		}
 		merged := syms[best_idx] + syms[best_idx + 1]
-		mut next := []string{cap: syms.len - 1}
+		next.clear()
 		mut i := 0
 		for i < syms.len {
 			if i == best_idx {
@@ -265,7 +266,8 @@ fn (t &BPETokenizer) bpe_encode_piece(piece string) []int {
 				i++
 			}
 		}
-		syms = unsafe { next }
+		syms.clear()
+		syms << next
 	}
 	mut ids := []int{cap: syms.len}
 	for s in syms {

@@ -344,7 +344,7 @@ fn default_forced_sink(forced []int, ctx &StepCtx) {
 		freed_pages += victim_pages
 		// Preempted victim is removed from sched.jobs; emit explicit frame and retire channel cleanly.
 		if ch := lp.outs[victim] {
-			lp.send_frame_nonblocking(ch, StepOutput{
+			lp.send_frame_nonblocking(ch, &StepOutput{
 				job_id:        victim
 				finished:      true
 				finish_reason: 'preempted'
@@ -395,7 +395,7 @@ pub fn (mut o OwnerLoop) submit_control_job(job ControlJob) !ControlJobResult {
 		return o.exec_control_job_inline(job)
 	}
 	res_ch := chan ControlJobResult{cap: 1}
-	if !o.send_cmd_if_open(OwnerCmd{
+	if !o.send_cmd_if_open(&OwnerCmd{
 		kind:        .control_job
 		ctrl_job:    job
 		ctrl_result: res_ch
@@ -447,7 +447,7 @@ fn (o &OwnerLoop) is_closed() bool {
 // send_cmd_if_open guards the is_closed() check and inbox send under inbox_mu
 // to prevent send-after-close panics without holding inbox_mu while blocked on
 // a full inbox channel (avoiding deadlock with shutdown).
-fn (mut o OwnerLoop) send_cmd_if_open(cmd OwnerCmd) bool {
+fn (mut o OwnerLoop) send_cmd_if_open(cmd &OwnerCmd) bool {
 	for {
 		o.inbox_mu.@lock()
 		if o.is_closed() {
@@ -455,7 +455,7 @@ fn (mut o OwnerLoop) send_cmd_if_open(cmd OwnerCmd) bool {
 			return false
 		}
 		select {
-			o.inbox <- cmd {
+			o.inbox <- *cmd {
 				o.inbox_mu.unlock()
 				return true
 			}
@@ -481,7 +481,7 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 		work: work
 		done: done
 	}
-	if !o.send_cmd_if_open(cmd) {
+	if !o.send_cmd_if_open(&cmd) {
 		work()
 		return
 	}
@@ -610,7 +610,7 @@ pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
 	}
 	ack := chan int{}
 	slot := chan chan StepOutput{}
-	if !o.send_cmd_if_open(OwnerCmd{
+	if !o.send_cmd_if_open(&OwnerCmd{
 		kind:     .submit
 		req:      req
 		ack:      ack
@@ -642,7 +642,7 @@ pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
 	}
 	ack := chan int{}
 	slot := chan chan StepOutput{}
-	if !o.send_cmd_if_open(OwnerCmd{
+	if !o.send_cmd_if_open(&OwnerCmd{
 		kind:     .submit
 		req:      req
 		ack:      ack
@@ -661,13 +661,13 @@ pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
 }
 
 pub fn (mut o OwnerLoop) cancel(job_id int) {
-	if !o.send_cmd_if_open(OwnerCmd{ kind: .cancel, job_id: job_id }) {
+	if !o.send_cmd_if_open(&OwnerCmd{ kind: .cancel, job_id: job_id }) {
 		return
 	}
 }
 
 pub fn (mut o OwnerLoop) preempt(job_id int) {
-	if !o.send_cmd_if_open(OwnerCmd{ kind: .preempt, job_id: job_id }) {
+	if !o.send_cmd_if_open(&OwnerCmd{ kind: .preempt, job_id: job_id }) {
 		return
 	}
 }
@@ -724,10 +724,10 @@ fn (mut o OwnerLoop) retire_job_channel(jid int) {
 // send_frame_nonblocking delivers a frame without ever wedging the owner loop.
 // If the consumer channel is full (stalled consumer), the job is cancelled and
 // retired cleanly.
-fn (mut o OwnerLoop) send_frame_nonblocking(ch chan StepOutput, fr StepOutput) bool {
+fn (mut o OwnerLoop) send_frame_nonblocking(ch chan StepOutput, fr &StepOutput) bool {
 	mut sent := false
 	select {
-		ch <- fr {
+		ch <- *fr {
 			sent = true
 		}
 		else {
@@ -752,6 +752,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		o.stopped.close()
 	}
+	mut actually_admitted := []int{}
 	for o.alive {
 		if stdatomic.load_i64(&o.shutdown_requested) > 0 || stdatomic.load_i64(&o.stop_sent) > 0 {
 			o.alive = false
@@ -782,7 +783,7 @@ fn (mut o OwnerLoop) run() {
 				o.alive = false
 				break
 			}
-			o.handle_cmd(cmd)
+			o.handle_cmd(&cmd)
 			if cmd.kind == .submit && o.alive {
 				mut coalesce_ns := idle_burst_coalesce_ns
 				if o.last_lead_ns > 0 && o.last_lead_ns < coalesce_ns {
@@ -842,11 +843,11 @@ fn (mut o OwnerLoop) run() {
 			}
 			o.cancelled_wait.clear()
 		}
-		ctx := o.build_step_ctx_with_cfg(snap_cfg, has_snap_cfg)
+		ctx := o.build_step_ctx_with_cfg(&snap_cfg, has_snap_cfg)
 		// 3. Admission at the step boundary (§2 seam).
 		admitted := o.admit_fn(&ctx)
 		if admitted.len > 0 {
-			mut actually_admitted := []int{cap: admitted.len}
+			actually_admitted.clear()
 			mut adm_ptr := unsafe { o.adm }
 			for pid in admitted {
 				if pid !in o.pending {
@@ -867,7 +868,7 @@ fn (mut o OwnerLoop) run() {
 							finish_reason: 'error'
 							error_msg:     'admit-time submit failed: ${err.msg()}'
 						}
-						if o.send_frame_nonblocking(ch, fr) {
+						if o.send_frame_nonblocking(ch, &fr) {
 							o.retire_job_channel(pid)
 						}
 					} else {
@@ -946,7 +947,7 @@ fn (mut o OwnerLoop) run() {
 			mut fr := out
 			fr.step_index = cur_step
 			if ch := o.outs[fr.job_id] {
-				if o.send_frame_nonblocking(ch, fr) && out.finished {
+				if o.send_frame_nonblocking(ch, &fr) && out.finished {
 					o.retire_job_channel(out.job_id)
 				}
 			}
@@ -1033,7 +1034,7 @@ fn (mut o OwnerLoop) coalesce_idle_submit_burst(window_ns i64) {
 					o.alive = false
 					return
 				}
-				o.handle_cmd(next_cmd)
+				o.handle_cmd(&next_cmd)
 			}
 			else {
 			}
@@ -1059,7 +1060,7 @@ fn (mut o OwnerLoop) drain_inbox() bool {
 					o.alive = false
 					keep_going = false
 				} else {
-					o.handle_cmd(cmd)
+					o.handle_cmd(&cmd)
 				}
 			}
 			else {
@@ -1070,10 +1071,10 @@ fn (mut o OwnerLoop) drain_inbox() bool {
 	return drained
 }
 
-fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
+fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 	// Message Expiration (Vernon 2015, Ch. 6, p. 219): discard/fail expired
 	// commands immediately before KV page reservation or admission.
-	if cmd.kind != .shutdown && is_cmd_expired(&cmd) {
+	if cmd.kind != .shutdown && is_cmd_expired(cmd) {
 		match cmd.kind {
 			.submit {
 				cmd.out_slot.close()
@@ -1175,7 +1176,7 @@ fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 			unsafe { o.sched.preempt_job(cmd.job_id) } or { preempted = false }
 			if preempted {
 				if ch := o.outs[cmd.job_id] {
-					o.send_frame_nonblocking(ch, StepOutput{
+					o.send_frame_nonblocking(ch, &StepOutput{
 						job_id:        cmd.job_id
 						finished:      true
 						finish_reason: 'preempted'
@@ -1200,7 +1201,7 @@ fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 	}
 }
 
-fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg config.RuntimeConfig, has_cfg bool) StepCtx {
+fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg &config.RuntimeConfig, has_cfg bool) StepCtx {
 	mut max_b := if has_cfg { cfg.max_batch_size } else { 6 }
 	o.running_buf.clear()
 	for j in unsafe { o.sched.jobs } {
@@ -1243,7 +1244,7 @@ fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg config.RuntimeConfig, has_cfg b
 		page_budget:  page_budget
 		waiting_fifo: waiting_fifo
 		running_set:  o.running_buf
-		cfg:          cfg
+		cfg:          *cfg
 		has_cfg:      has_cfg
 		adm:          o.adm
 		sched:        o.sched

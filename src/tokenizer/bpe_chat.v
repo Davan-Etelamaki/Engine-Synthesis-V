@@ -30,7 +30,15 @@ pub fn format_tools_declaration(tools []ChatTool) string {
 		desc_esc := json2.encode(tool.function.description)
 		name_esc := json2.encode(tool.function.name)
 		ttype_esc := json2.encode(if tool.tool_type.len > 0 { tool.tool_type } else { 'function' })
-		sb.write_string('{"type": ${ttype_esc}, "function": {"name": ${name_esc}, "description": ${desc_esc}, "parameters": ${params}}}\n')
+		sb.write_string('{"type": ')
+		sb.write_string(ttype_esc)
+		sb.write_string(', "function": {"name": ')
+		sb.write_string(name_esc)
+		sb.write_string(', "description": ')
+		sb.write_string(desc_esc)
+		sb.write_string(', "parameters": ')
+		sb.write_string(params)
+		sb.write_string('}}\n')
 	}
 	sb.write_string('</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>')
 	return sb.str()
@@ -132,30 +140,37 @@ fn render_custom_template_single_pass(tpl string, sys_txt string, tools_block st
 	return sb.str()
 }
 
+struct ControlTagEscapePair {
+	tag string
+	esc string
+}
+
+const chat_control_tag_escapes = [
+	ControlTagEscapePair{'<|endoftext|>', '<\\|endoftext\\|>'},
+	ControlTagEscapePair{'<|im_start|>', '<\\|im_start\\|>'},
+	ControlTagEscapePair{'<|im_end|>', '<\\|im_end\\|>'},
+	ControlTagEscapePair{'<|image_pad|>', '<\\|image_pad\\|>'},
+	ControlTagEscapePair{'<|video_pad|>', '<\\|video_pad\\|>'},
+	ControlTagEscapePair{'<|vision_start|>', '<\\|vision_start\\|>'},
+	ControlTagEscapePair{'<|vision_end|>', '<\\|vision_end\\|>'},
+	ControlTagEscapePair{'<|audio_pad|>', '<\\|audio_pad\\|>'},
+	ControlTagEscapePair{'<think>', '<\\think>'},
+	ControlTagEscapePair{'</think>', '<\\/think>'},
+	ControlTagEscapePair{'<tool_call>', '<\\tool_call>'},
+	ControlTagEscapePair{'</tool_call>', '<\\/tool_call>'},
+	ControlTagEscapePair{'<tool_response>', '<\\tool_response>'},
+	ControlTagEscapePair{'</tool_response>', '<\\/tool_response>'},
+]
+
 fn escape_chat_control_tags(s string) string {
 	sanitized := detect_glitch_or_smuggled_tokens(s).sanitized
 	if sanitized.index_u8(`<`) < 0 {
 		return sanitized
 	}
 	mut out := sanitized
-	for tag, esc in {
-		'<|endoftext|>':   '<\\|endoftext\\|>'
-		'<|im_start|>':    '<\\|im_start\\|>'
-		'<|im_end|>':      '<\\|im_end\\|>'
-		'<|image_pad|>':   '<\\|image_pad\\|>'
-		'<|video_pad|>':   '<\\|video_pad\\|>'
-		'<|vision_start|>': '<\\|vision_start\\|>'
-		'<|vision_end|>':  '<\\|vision_end\\|>'
-		'<|audio_pad|>':   '<\\|audio_pad\\|>'
-		'<think>':         '<\\think>'
-		'</think>':        '<\\/think>'
-		'<tool_call>':     '<\\tool_call>'
-		'</tool_call>':    '<\\/tool_call>'
-		'<tool_response>': '<\\tool_response>'
-		'</tool_response>': '<\\/tool_response>'
-	} {
-		if out.contains(tag) {
-			out = out.replace(tag, esc)
+	for pair in chat_control_tag_escapes {
+		if out.contains(pair.tag) {
+			out = out.replace(pair.tag, pair.esc)
 		}
 	}
 	return out

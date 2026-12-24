@@ -700,8 +700,10 @@ fn test_main_cli_helpers_and_env_overrides() {
 	mut opts_cm := server.ServerOptions{}
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'FP16')
 	assert opts_cm.cache_mode == 'FP16'
+	assert cfg_cm.kv_codec == 'fp16'
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'nvfp4')
 	assert opts_cm.cache_mode == 'NVFP4'
+	assert cfg_cm.kv_codec == 'nvfp4'
 	mut bad_cm := false
 	sync_cache_mode_checked(mut cfg_cm, mut opts_cm, 'bogus_codec') or {
 		bad_cm = true
@@ -709,23 +711,23 @@ fn test_main_cli_helpers_and_env_overrides() {
 	assert bad_cm, 'expected sync_cache_mode_checked to reject bogus_codec'
 
 	// infer_gpu_bw_gbs across named GPUs and compute_cap fallbacks
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'NVIDIA B200' }) == 8000.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'NVIDIA H200' }) == 4800.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'NVIDIA H100' }) == 3350.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'NVIDIA RTX PRO 6000' }) == 1792.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'RTX 4090' }) == 1008.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'A100 40GB' }) == 1555.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'A100 80GB' }) == 2039.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'Jetson Orin' }) == 204.8
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: '', compute_cap: '12.0' }) == 1792.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: '', compute_cap: '8.9' }) == 1008.0
-	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: '', compute_cap: 'unknown' }) == 1008.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'NVIDIA B200' }) == 8000.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'NVIDIA H200' }) == 4800.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'NVIDIA H100' }) == 3350.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'NVIDIA RTX PRO 6000' }) == 1792.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'RTX 4090' }) == 1008.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'A100 40GB' }) == 1555.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'A100 80GB' }) == 2039.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: 'Jetson Orin' }) == 204.8
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: '', compute_cap: '12.0' }) == 1792.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: '', compute_cap: '8.9' }) == 1008.0
+	assert infer_gpu_bw_gbs(&substrate.HostCapabilities{ gpu_name: '', compute_cap: 'unknown' }) == 1008.0
 
 	// is_embedding_only_model
-	assert is_embedding_only_model(loader.ModelConfig{ model_type: 'embedding_gemma2' })
-	assert is_embedding_only_model(loader.ModelConfig{ model_type: 'embedding_gemma2_text' })
-	assert is_embedding_only_model(loader.ModelConfig{ model_type: 'gemma3_text', arch: 'Gemma3Embedding' })
-	assert !is_embedding_only_model(loader.ModelConfig{ model_type: 'qwen4', arch: 'Qwen4ForCausalLM' })
+	assert is_embedding_only_model(&loader.ModelConfig{ model_type: 'embedding_gemma2' })
+	assert is_embedding_only_model(&loader.ModelConfig{ model_type: 'embedding_gemma2_text' })
+	assert is_embedding_only_model(&loader.ModelConfig{ model_type: 'gemma3_text', arch: 'Gemma3Embedding' })
+	assert !is_embedding_only_model(&loader.ModelConfig{ model_type: 'qwen4', arch: 'Qwen4ForCausalLM' })
 
 	// require_flag_val, parse_cli_int_range, parse_cli_f64_range
 	v1, i1 := require_flag_val('--port', true, '9000', ['--port=9000'], 0)

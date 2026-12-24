@@ -6,8 +6,46 @@ import json2
 import net
 import net.http
 import strings
+import sync
 import time
 import tokenizer
+
+@[heap]
+struct ResponsesMetadataStore {
+mut:
+	mu   sync.Mutex
+	meta map[string]string
+}
+
+const g_responses_meta_store = &ResponsesMetadataStore{}
+
+fn responses_meta_put(id string, meta_json string) {
+	if id.len == 0 {
+		return
+	}
+	mut st := unsafe { g_responses_meta_store }
+	st.mu.@lock()
+	if st.meta.len >= 2048 {
+		st.meta.clear()
+	}
+	st.meta[id] = if meta_json.len > 0 { meta_json } else { '{}' }
+	st.mu.unlock()
+}
+
+fn responses_meta_get(id string) string {
+	mut st := unsafe { g_responses_meta_store }
+	st.mu.@lock()
+	v := st.meta[id] or { '{}' }
+	st.mu.unlock()
+	return v
+}
+
+fn responses_meta_delete(id string) {
+	mut st := unsafe { g_responses_meta_store }
+	st.mu.@lock()
+	st.meta.delete(id)
+	st.mu.unlock()
+}
 
 // ===== /v1/responses — Full OpenAI Responses API Parity + State Store =====
 
@@ -34,6 +72,7 @@ struct PreparedResponsesRequest {
 	response_format_json        string
 	prompt                      string
 	loop_dec                    cognition.LoopDecision
+	metadata_json               string = '{}'
 mut:
 	fwd_extras                  RequestForwardExtras
 }
@@ -70,7 +109,12 @@ fn resp_reasoning_item_json_enc(rs_id string, status string, text string, enc_co
 }
 
 fn resp_item_json(msg_id string, status string, text string) string {
-	return '{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":${jstr(status)},"content":[{"type":"output_text","text":${jstr(text)},"annotations":[]}]}'
+	return resp_item_json_with_logprobs(msg_id, status, text, '')
+}
+
+fn resp_item_json_with_logprobs(msg_id string, status string, text string, logprobs_json string) string {
+	lp_part := if logprobs_json.len > 0 { ',"logprobs":${logprobs_json}' } else { '' }
+	return '{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":${jstr(status)},"content":[{"type":"output_text","text":${jstr(text)},"annotations":[]${lp_part}}]}'
 }
 
 fn resp_function_call_item_json(fc_id string, call_id string, name string, args_json string, status string) string {
@@ -94,9 +138,14 @@ fn extract_custom_tool_input(tc cognition.ParsedToolCall, fallback_json string) 
 }
 
 fn resp_object_json(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, output_json string, output_text string, usage_json string, prev_id string, store_flag bool) string {
+	return resp_object_json_with_meta(id, created, srv_model, status, inc_reason, err_msg, output_json, output_text, usage_json, prev_id, store_flag, '{}')
+}
+
+fn resp_object_json_with_meta(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, output_json string, output_text string, usage_json string, prev_id string, store_flag bool, metadata_json string) string {
 	mut sb := strings.new_builder(512)
 	prev_val := if prev_id.len > 0 { jstr(prev_id) } else { 'null' }
-	sb.write_string('{"id":${jstr(id)},"object":"response","created_at":${created},"created":${created},"model":${jstr(srv_model)},"status":${jstr(status)},"previous_response_id":${prev_val},"store":${store_flag}')
+	meta_val := if metadata_json.len > 0 { metadata_json } else { '{}' }
+	sb.write_string('{"id":${jstr(id)},"object":"response","created_at":${created},"created":${created},"model":${jstr(srv_model)},"status":${jstr(status)},"previous_response_id":${prev_val},"store":${store_flag},"metadata":${meta_val}')
 	if inc_reason.len > 0 {
 		sb.write_string(',"incomplete_details":{"reason":${jstr(inc_reason)}}')
 	}
@@ -277,7 +326,7 @@ fn (mut st ResponsesStreamState) close_active_item(send_event fn (string, string
 	return true
 }
 
-fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id string, created i64, send_event fn (string, string) bool) (StoredResponse, string, int, int, int, bool) {
+fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id string, created i64, send_event fn (string, string) bool) (StoredResponse, string, int, int, int, bool) {
 	mut st := &ResponsesStreamState{
 		include_encrypted_reasoning: prep.include_encrypted_reasoning
 		compaction_secret:           effective_compaction_secret(h.compaction_secret)
@@ -409,7 +458,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 						cur_is_raw:   st.tc_cur_is_raw
 						emitted_keys: st.tc_param_idx
 					}
-					frag := advance_streamed_tool_arg(mut arg_st, td, st.tc_cur_schema)
+					frag := advance_streamed_tool_arg(mut arg_st, &td, st.tc_cur_schema)
 					st.tc_cur_key = arg_st.cur_key
 					st.tc_cur_val = arg_st.cur_val
 					st.tc_cur_args = arg_st.cur_args
@@ -492,7 +541,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') or { return false } }
 				if was_streaming {
 					cur_args := st.tc_args_sb.str()
-					close_frag := closing_tool_args_fragment(StreamedToolArgState{
+					close_frag := closing_tool_args_fragment(&StreamedToolArgState{
 						cur_key:      st.tc_cur_key
 						cur_val:      st.tc_cur_val
 						cur_args:     cur_args
@@ -525,8 +574,8 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	}
 
 	mut prompt_toks, mut comp_toks, _, _, mut finish_reason, esv_step, _, cached_prefix := h.stream_scheduled_request_with_cache(prep.prompt,
-		prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
-		run_extras, on_start, on_delta)
+		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
+		&run_extras, on_start, on_delta)
 	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok { finish_reason, prompt_toks, comp_toks = h.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks) }
 
 	if finish_reason == 'overloaded' && !st.started {
@@ -689,10 +738,11 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		stored:               prep.store_flag
 	}
 	if prep.store_flag {
-		h.resp_store.put(rec)
+		h.resp_store.put(&rec)
+		responses_meta_put(resp_id, prep.metadata_json)
 	}
 
-	final_resp := resp_object_json(resp_id, created, prep.model_name, status, inc_reason, '', output_json, output_text, usage_json, prep.previous_response_id, prep.store_flag)
+	final_resp := resp_object_json_with_meta(resp_id, created, prep.model_name, status, inc_reason, '', output_json, output_text, usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json)
 	if status == 'incomplete' {
 		st.emit_checked(send_event, 'response.incomplete', '"response":${final_resp}', resp_id)
 	} else {
@@ -735,7 +785,7 @@ fn (mut h Handler) handle_get_response(req http.Request, id string) http.Respons
 	if !h.caller_can_access_response(req, rec.owner_key_hash) {
 		return responses_err(.not_found, 'Response `${id}` not found.', 'invalid_request_error', '', 'resource_not_found')
 	}
-	body := resp_object_json(rec.id, rec.created_at, rec.model, rec.status, rec.incomplete_reason, '', rec.output_json, rec.output_text, rec.usage_json, rec.previous_response_id, rec.stored)
+	body := resp_object_json_with_meta(rec.id, rec.created_at, rec.model, rec.status, rec.incomplete_reason, '', rec.output_json, rec.output_text, rec.usage_json, rec.previous_response_id, rec.stored, responses_meta_get(rec.id))
 	return json_resp(.ok, body)
 }
 
@@ -749,6 +799,7 @@ fn (mut h Handler) handle_delete_response(req http.Request, id string) http.Resp
 	if !h.resp_store.delete(id) {
 		return responses_err(.not_found, 'Response `${id}` not found.', 'invalid_request_error', '', 'resource_not_found')
 	}
+	responses_meta_delete(id)
 	return json_resp(.ok, '{"id":${jstr(id)},"object":"response","deleted":true}')
 }
 
@@ -779,16 +830,16 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			sse_named_event(mut emit.text_sb, ev_type, payload)
 			return true
 		}
-		_, finish_reason, prompt_toks, _, esv_step, ok := h.run_responses_stream(prep, resp_id, created, send_ev)
+		_, finish_reason, prompt_toks, _, esv_step, ok := h.run_responses_stream(&prep, resp_id, created, send_ev)
 		if !ok && finish_reason == 'overloaded' {
 			return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 		}
-		budget := h.compute_budget_for_request(prompt_toks, prep.params, prep.enable_think, prep.fwd_extras)
+		budget := h.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
 		return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget), active_req_id)
 	}
 
-	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, mut finish_reason, esv_step, _, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
-		prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras)
+	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, mut finish_reason, esv_step, resp_lps, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
+		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, &prep.fwd_extras)
 	if finish_reason == 'overloaded' {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
 		return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
@@ -827,7 +878,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	if resp_wd_tcs.len > 0 {
 		parsed_tcs << resp_wd_tcs
 	}
-	text, reasoning_txt, finish_reason, prompt_toks, comp_toks = h.maybe_run_responses_server_tools(prep, resp_id, text, reasoning_txt, mut parsed_tcs, finish_reason, prompt_toks, comp_toks)
+	text, reasoning_txt, finish_reason, prompt_toks, comp_toks = h.maybe_run_responses_server_tools(&prep, resp_id, text, reasoning_txt, mut parsed_tcs, finish_reason, prompt_toks, comp_toks)
 	guarded_resp_text, resp_guard := h.apply_output_security_guards(m, '/v1/responses',
 		prep.prompt, text, parsed_tcs, finish_reason)
 	text = guarded_resp_text
@@ -882,7 +933,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		}
 	}
 
-	budget := h.compute_budget_for_request(prompt_toks, prep.params, prep.enable_think, prep.fwd_extras)
+	budget := h.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
 	if status == 'failed' {
 		body := resp_object_json(resp_id, created, prep.model_name, status, '', err_msg, '', '', usage_json, prep.previous_response_id, prep.store_flag)
 		return with_budget_headers(with_step_header(json_resp(.internal_server_error, body), esv_step), budget)
@@ -905,7 +956,21 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		msg_id := h.next_hex_id('msg') or {
 			return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
 		}
-		out_items << resp_item_json(msg_id, item_status, text)
+		lp_json := if prep.fwd_extras.want_logprobs {
+			eff_rlps := if resp_lps.len == 0 && text.len > 0 && h.opts.infer_fn != none {
+				h.synthesize_logprobs_for_text(text)
+			} else {
+				resp_lps
+			}
+			if eff_rlps.len > 0 {
+				h.format_responses_logprobs_array_json(eff_rlps, prep.fwd_extras.top_logprobs)
+			} else {
+				'[]'
+			}
+		} else {
+			''
+		}
+		out_items << resp_item_json_with_logprobs(msg_id, item_status, text, lp_json)
 	}
 	for fci in fc_items {
 		out_items << fci
@@ -920,7 +985,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		tool_calls:        tcalls
 	}
 	if prep.store_flag {
-		h.resp_store.put(StoredResponse{
+		h.resp_store.put(&StoredResponse{
 			id:                   resp_id
 			created_at:           created
 			model:                prep.model_name
@@ -938,11 +1003,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			owner_key_hash:       request_owner_key_hash(req)
 			stored:               true
 		})
+		responses_meta_put(resp_id, prep.metadata_json)
 	}
 
-	body := resp_object_json(resp_id, created, prep.model_name, status, inc_reason, '', output_json, text, usage_json, prep.previous_response_id, prep.store_flag)
+	body := resp_object_json_with_meta(resp_id, created, prep.model_name, status, inc_reason, '', output_json, text, usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json)
 	mut resp_out := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	resp_out.header.add_custom('X-ESV-Audit-Passed', if resp_guard.audit_passed && resp_reason_guard.audit_passed { 'true' } else { 'false' }) or {}
+	header_add_custom_logged(mut resp_out.header, 'X-ESV-Audit-Passed', if resp_guard.audit_passed && resp_reason_guard.audit_passed { 'true' } else { 'false' })
 	return apply_request_id_header(resp_out, active_req_id)
 }
 
@@ -950,12 +1016,12 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 	conn_req_id, conn_req := get_conn_request_context(conn.handle)
 	mut prep := h.prepare_responses_prompt_for_req(conn_req, m, none, false) or {
 		eprintln('[engine-synthesis] /v1/responses prepare_failed stream=true: ${err}')
-		write_http_response(mut conn, responses_err_from('${err}', 'input'), false) or {}
+		write_http_response_logged(mut conn, responses_err_from('${err}', 'input'), false, '/v1/responses')
 		return
 	}
 
 	resp_id := h.next_hex_id('resp') or {
-		write_http_response(mut conn, err_resp(.internal_server_error, 'ID generation failed', 'server_error'), false) or {}
+		write_http_response_logged(mut conn, err_resp(.internal_server_error, 'ID generation failed', 'server_error'), false, '/v1/responses')
 		return
 	}
 	prep.fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { resp_id }
@@ -985,12 +1051,14 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 		return true
 	}
 
-	_, finish_reason, prompt_toks, comp_toks, _, ok := h.run_responses_stream(prep, resp_id, created, send_ev)
+	_, finish_reason, prompt_toks, comp_toks, _, ok := h.run_responses_stream(&prep, resp_id, created, send_ev)
 	if !ok && finish_reason == 'overloaded' {
 		if !emit.headers_sent {
-			write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
+			write_http_response_logged(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false, '/v1/responses')
 		} else {
-			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n') or {}
+			if !write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n', '/v1/responses') {
+				emit.write_ok = false
+			}
 			finalize_sse_stream(mut conn, mut emit)
 		}
 		return

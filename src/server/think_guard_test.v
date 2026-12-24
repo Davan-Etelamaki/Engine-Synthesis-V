@@ -107,7 +107,7 @@ fn make_mixed_prompt_isolation_tokenizer() tokenizer.BpeTokenizer {
 fn test_resolve_guard_special_tokens_bracket_think() {
 	tok := make_bracket_think_test_tokenizer(true)
 	mut st := JobForwardState{}
-	resolve_guard_special_tokens(mut st, ?tokenizer.BpeTokenizer(tok))
+	resolve_guard_special_tokens(mut st, &tok)
 	assert st.guard_toks_resolved
 	assert st.has_tok_open_think
 	assert st.has_tok_close_think

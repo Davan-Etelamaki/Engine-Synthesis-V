@@ -53,7 +53,7 @@ fn (mut h Handler) handle_responses_input_tokens(req http.Request) http.Response
 	}
 	toks := h.encode_prompt_tokens(prep.prompt)
 	total_toks := toks.len + h.estimate_media_tokens(prep.media)
-	budget := h.compute_budget_for_request(total_toks, prep.params, prep.enable_think, prep.fwd_extras)
+	budget := h.compute_budget_for_request(total_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
 	return with_budget_headers(json_resp(.ok, '{"object":"response.input_tokens","input_tokens":${total_toks}}'), budget)
 }
 
@@ -85,7 +85,7 @@ fn (mut h Handler) handle_anthropic_count_tokens(req http.Request) http.Response
 	toks := h.encode_prompt_tokens(prompt)
 	total_toks := toks.len + h.estimate_media_tokens(media)
 	params := parse_sampler_params(req_map)
-	budget := h.compute_budget_for_request(total_toks, params, enable_think, fwd_extras)
+	budget := h.compute_budget_for_request(total_toks, &params, enable_think, &fwd_extras)
 	return with_budget_headers(json_resp(.ok, '{"input_tokens":${total_toks}}'), budget)
 }
 
@@ -143,7 +143,7 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 	}
 	compact_req_id := resolve_request_id(req)
 	deltas, prompt_toks, comp_toks, _, _, finish_reason, esv_step := h.run_scheduled_request_opts(compact_prompt,
-		params, loop_dec, false, '', '', RequestForwardExtras{
+		&params, loop_dec, false, '', '', &RequestForwardExtras{
 			request_id: compact_req_id
 		})
 	if finish_reason == 'overloaded' {
@@ -187,7 +187,7 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 	tot_toks := prompt_toks + out_toks
 	cmp_item := '{"id":${jstr(cmp_id)},"type":"compaction","encrypted_content":${jstr(encrypted)}}'
 	body := '{"id":${jstr(resp_id)},"object":"response.compaction","created_at":${created},"output":[${cmp_item}],"usage":{"input_tokens":${prompt_toks},"output_tokens":${out_toks},"total_tokens":${tot_toks}}}'
-	budget := h.compute_budget_for_request(prompt_toks, params, false, RequestForwardExtras{
+	budget := h.compute_budget_for_request(prompt_toks, &params, false, &RequestForwardExtras{
 		request_id: compact_req_id
 	})
 	return with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)

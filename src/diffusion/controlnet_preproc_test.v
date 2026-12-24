@@ -59,42 +59,42 @@ fn test_preprocess_rgb_cpu_all_variants() {
 		blur_radius:   1
 	}
 
-	none_out := preprocess_rgb_cpu(.none, img, h, w, params) or { panic(err) }
+	none_out := preprocess_rgb_cpu(.none, img, h, w, &params) or { panic(err) }
 	assert none_out == img
 
-	inv_out := preprocess_rgb_cpu(.invert, img, h, w, params) or { panic(err) }
+	inv_out := preprocess_rgb_cpu(.invert, img, h, w, &params) or { panic(err) }
 	assert inv_out[0] == 255
 	assert inv_out[(h * w - 1) * 3] == 0
 
-	thr_out := preprocess_rgb_cpu(.threshold, img, h, w, params) or { panic(err) }
+	thr_out := preprocess_rgb_cpu(.threshold, img, h, w, &params) or { panic(err) }
 	assert thr_out[0] == 0
 	assert thr_out[(w / 2) * 3] == 255
 
-	scr_out := preprocess_rgb_cpu(.scribble, img, h, w, params) or { panic(err) }
+	scr_out := preprocess_rgb_cpu(.scribble, img, h, w, &params) or { panic(err) }
 	assert scr_out.len == img.len
 	// Flat interior stays 0 while step boundary triggers dilated white stroke.
 	assert scr_out[(8 * w + 1) * 3] == 0
 	assert scr_out[(8 * w + w / 2) * 3] == 255
 
-	sk_out := preprocess_rgb_cpu(.sketch, img, h, w, params) or { panic(err) }
+	sk_out := preprocess_rgb_cpu(.sketch, img, h, w, &params) or { panic(err) }
 	// Sketch is inverted scribble: flat interior is white, dilated step edge is black.
 	assert sk_out[(8 * w + 1) * 3] == 255
 	assert sk_out[(8 * w + w / 2) * 3] == 0
 
-	se_out := preprocess_rgb_cpu(.softedge, img, h, w, params) or { panic(err) }
+	se_out := preprocess_rgb_cpu(.softedge, img, h, w, &params) or { panic(err) }
 	assert se_out[(8 * w + 1) * 3] == 0
 	assert se_out[(8 * w + w / 2) * 3] > 0
 
-	la_out := preprocess_rgb_cpu(.lineart, img, h, w, params) or { panic(err) }
+	la_out := preprocess_rgb_cpu(.lineart, img, h, w, &params) or { panic(err) }
 	assert la_out[(8 * w + 1) * 3] == 0
 	assert la_out[(8 * w + w / 2) * 3] > 0
 
-	tile_out := preprocess_rgb_cpu(.tile, img, h, w, params) or { panic(err) }
+	tile_out := preprocess_rgb_cpu(.tile, img, h, w, &params) or { panic(err) }
 	assert tile_out[(8 * w + 1) * 3] == 0
 	boundary_mid := tile_out[(8 * w + w / 2) * 3]
 	assert boundary_mid > 0 && boundary_mid < 255
 
-	canny_out := preprocess_rgb_cpu(.canny, img, h, w, params) or { panic(err) }
+	canny_out := preprocess_rgb_cpu(.canny, img, h, w, &params) or { panic(err) }
 	mut edge_pixels := 0
 	for i in 0 .. h * w {
 		if canny_out[i * 3] == 255 {
@@ -107,14 +107,14 @@ fn test_preprocess_rgb_cpu_all_variants() {
 
 fn test_preprocess_validation_and_gpu_guards() {
 	mut ok := false
-	_ := preprocess_rgb_cpu(.none, [u8(0)], 2, 2, PreprocParams{}) or {
+	_ := preprocess_rgb_cpu(.none, [u8(0)], 2, 2, &PreprocParams{}) or {
 		ok = true
 		[]u8{}
 	}
 	assert ok
 
 	mut bad_rad := false
-	_ := preprocess_rgb_cpu(.tile, make_step_edge_rgb(4, 4), 4, 4, PreprocParams{
+	_ := preprocess_rgb_cpu(.tile, make_step_edge_rgb(4, 4), 4, 4, &PreprocParams{
 		blur_radius: 17
 	}) or {
 		bad_rad = true
@@ -124,14 +124,14 @@ fn test_preprocess_validation_and_gpu_guards() {
 
 	mut gpu_rejected := false
 	dummy := u8(0)
-	preprocess_rgb_gpu(.invert, &dummy, &dummy, unsafe { nil }, 4, 4, PreprocParams{},
+	preprocess_rgb_gpu(.invert, &dummy, &dummy, unsafe { nil }, 4, 4, &PreprocParams{},
 		cuda.Stream(unsafe { nil })) or {
 		gpu_rejected = true
 	}
 	assert gpu_rejected
 
 	mut nil_scratch_rejected := false
-	preprocess_rgb_gpu(.canny, &dummy, &dummy, unsafe { nil }, 4, 4, PreprocParams{},
+	preprocess_rgb_gpu(.canny, &dummy, &dummy, unsafe { nil }, 4, 4, &PreprocParams{},
 		cuda.Stream(unsafe { nil })) or {
 		nil_scratch_rejected = true
 	}
@@ -142,15 +142,15 @@ fn test_preprocess_validation_and_gpu_guards() {
 	for kind in [PreprocessorKind.depth, PreprocessorKind.normal, PreprocessorKind.openpose,
 		PreprocessorKind.seg] {
 		mut missing_err := false
-		_ := preprocess_rgb_cpu_with_neural(kind, img4, 4, 4, PreprocParams{},
-			NeuralPreprocPaths{}) or {
+		_ := preprocess_rgb_cpu_with_neural(kind, img4, 4, 4, &PreprocParams{},
+			&NeuralPreprocPaths{}) or {
 			missing_err = true
 			[]u8{}
 		}
 		assert missing_err, 'expected fail-fast error for ${kind} without neural weights'
 	}
-	mask_out := preprocess_rgb_cpu_with_neural(.seg, make_step_edge_rgb(2, 2), 2, 2, PreprocParams{},
-		NeuralPreprocPaths{
+	mask_out := preprocess_rgb_cpu_with_neural(.seg, make_step_edge_rgb(2, 2), 2, 2, &PreprocParams{},
+		&NeuralPreprocPaths{
 			seg_mask: [0, 2, 12, 149]
 		}) or { panic(err) }
 	assert mask_out[0..3] == [u8(120), 120, 120]

@@ -232,7 +232,9 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 			dedup_hits++
 			v.dedup_saved += u64(blk.len)
 			v.residency_tick++
-			v.residency.touch(h, v.residency_tick) or {}
+			v.residency.touch(h, v.residency_tick) or {
+				eprintln('[disk_tier_spill] WARN: residency.touch(0x${h:016x}) failed: ${err}')
+			}
 			if in_packed {
 				v.packed_index_hits++
 			} else {
@@ -253,9 +255,15 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 						v.residency.unregister(h)
 					}
 				}
-				v.residency.register_resident(h, u64(blk.len), t) or {}
-				v.residency.mark_parkable(h, t) or {}
-				v.residency.park_compressed(h, comp_sz, t) or {}
+				v.residency.register_resident(h, u64(blk.len), t) or {
+					eprintln('[disk_tier_spill] WARN: residency.register_resident(0x${h:016x}) failed: ${err}')
+				}
+				v.residency.mark_parkable(h, t) or {
+					eprintln('[disk_tier_spill] WARN: residency.mark_parkable(0x${h:016x}) failed: ${err}')
+				}
+				v.residency.park_compressed(h, comp_sz, t) or {
+					eprintln('[disk_tier_spill] WARN: residency.park_compressed(0x${h:016x}) failed: ${err}')
+				}
 			}
 		}
 		hashes << h
@@ -410,7 +418,9 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 					return error('corrupt dedup block 0x${h:016x} detected during boot restore')
 				}
 				v.residency_tick++
-				v.residency.restore(h, v.residency_tick) or {}
+				v.residency.restore(h, v.residency_tick) or {
+					eprintln('[disk_tier_spill] WARN: residency.restore(0x${h:016x}) failed: ${err}')
+				}
 				pinned_cnt := v.residency.pin(h) or { u32(0) }
 				blocks << raw
 				if pinned_cnt > 0 {

@@ -226,7 +226,7 @@ fn test_telemetry_latency_ms_status_lockfree_and_vram_reserve() {
 	assert lat_ms > 524.9 && lat_ms < 525.1, 'expected ~525.0ms latency_ms, got ${lat_ms}'
 
 	// 2. /v1/status reads lock-free TelemetrySnapshot directly.
-	h.tel_bus.publish(TelemetrySnapshot{
+	h.tel_bus.publish(&TelemetrySnapshot{
 		seq:         7
 		total_pages: 64
 		used_pages:  12

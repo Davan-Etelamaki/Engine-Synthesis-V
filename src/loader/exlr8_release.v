@@ -260,10 +260,15 @@ fn exlr8_release_discover(root string) !Exlr8Release {
 				}
 				if exlr8_is_native_store(token) {
 					expert_store_files << full
-				} else if exlr8_name_width(token) or { 0 } > 0 {
-					expert_trellis_files << full
 				} else {
-					return error('EXLR8: unknown expert store/width ${token} in ${name}')
+					tok_k4 := exlr8_name_width(token) or {
+						return error('EXLR8: unknown expert store/width ${token} in ${name}: ${err}')
+					}
+					if tok_k4 > 0 {
+						expert_trellis_files << full
+					} else {
+						return error('EXLR8: unknown expert store/width ${token} in ${name}')
+					}
 				}
 			}
 		}
@@ -335,7 +340,10 @@ fn exlr8_release_discover(root string) !Exlr8Release {
 				return error('EXLR8: invalid index-slice path ${s}')
 			}
 			if !exlr8_is_native_store(parts[1]) {
-				if (exlr8_name_width(parts[1]) or { 0 }) <= 0 {
+				slice_k4 := exlr8_name_width(parts[1]) or {
+					return error('EXLR8: invalid index-slice store ${parts[1]}: ${err}')
+				}
+				if slice_k4 <= 0 {
 					return error('EXLR8: invalid index-slice store ${parts[1]}')
 				}
 			}
@@ -942,7 +950,7 @@ fn exlr8_expert_load_block(header &SafetensorsFile, prefix string, token string,
 
 // exlr8_expert_index_unit_offset returns (offset, length) for expert e (or
 // shared when e<0), projection 0=gate/1=up/2=down, unit h.
-fn exlr8_expert_block_entry(b Exlr8ExpertBlock, e int, proj int, unit int) !( i64, i64 ) {
+fn exlr8_expert_block_entry(b &Exlr8ExpertBlock, e int, proj int, unit int) !( i64, i64 ) {
 	j := if e < 0 { 0 } else { e }
 	n_units := if b.entries > 0 { b.checksums.len / (b.entries * 3) } else { 0 }
 	if j < 0 || j >= b.entries || proj < 0 || proj > 2 || unit < 0 || unit >= n_units {
@@ -953,7 +961,7 @@ fn exlr8_expert_block_entry(b Exlr8ExpertBlock, e int, proj int, unit int) !( i6
 }
 
 // exlr8_expert_block_checksum returns the stored checksum for one unit.
-fn exlr8_expert_block_checksum(b Exlr8ExpertBlock, e int, proj int, unit int) !u64 {
+fn exlr8_expert_block_checksum(b &Exlr8ExpertBlock, e int, proj int, unit int) !u64 {
 	j := if e < 0 { 0 } else { e }
 	n_units := if b.entries > 0 { b.checksums.len / (b.entries * 3) } else { 0 }
 	if j < 0 || j >= b.entries || proj < 0 || proj > 2 || unit < 0 || unit >= n_units {

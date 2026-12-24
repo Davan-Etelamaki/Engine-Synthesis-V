@@ -86,7 +86,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 
 	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
-		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
+		fwd_extras = with_grammar_src(&fwd_extras, out_gbnf_src)
 	}
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
@@ -140,7 +140,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		}
 	}
 	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step, _, matched_stop, cached_prefix := h.run_scheduled_request_with_cache(prompt,
-		params, loop_dec, false, tools_json, response_format_json, fwd_extras)
+		&params, loop_dec, false, tools_json, response_format_json, &fwd_extras)
 	if finish_reason == 'overloaded' {
 		return anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded')
 	}
@@ -239,7 +239,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		stop_reason = finalize_anthropic_stop_reason(stop_reason, tool_idx)
 		sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 		sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
-		budget := h.compute_budget_for_request(prompt_toks, params, enable_think, fwd_extras)
+		budget := h.compute_budget_for_request(prompt_toks, &params, enable_think, &fwd_extras)
 		return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step), budget), active_req_id)
 	}
 
@@ -280,7 +280,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		&& stop_reason != 'tool_use' {
 		stop_reason = 'tool_use'
 	}
-	anth_text, anth_reason, stop_reason, prompt_toks, comp_toks = h.maybe_run_anthropic_server_tools(msgs, tools, enable_think, params, loop_dec, tools_json, response_format_json, fwd_extras, msg_id, anth_text, anth_reason, mut anth_parsed_tcs, stop_reason, prompt_toks, comp_toks)
+	anth_text, anth_reason, stop_reason, prompt_toks, comp_toks = h.maybe_run_anthropic_server_tools(msgs, tools, enable_think, &params, loop_dec, tools_json, response_format_json, &fwd_extras, msg_id, anth_text, anth_reason, mut anth_parsed_tcs, stop_reason, prompt_toks, comp_toks)
 	guarded_anth_text, anth_guard := h.apply_output_security_guards(req_map, '/v1/messages',
 		prompt, anth_text, anth_parsed_tcs, stop_reason)
 	anth_text = guarded_anth_text
@@ -311,9 +311,9 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	anth_audit := cognition.audit_before_submit(anth_text, anth_parsed_tcs, false)
 	anth_audit_ok := anth_audit.passed && anth_guard.audit_passed && anth_reason_guard.audit_passed
 	body := '{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[${content_blocks.join(',')}],"model":${jstr(model_name)},"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json},"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks},"output_tokens":${comp_toks}}}'
-	budget := h.compute_budget_for_request(prompt_toks, params, enable_think, fwd_extras)
+	budget := h.compute_budget_for_request(prompt_toks, &params, enable_think, &fwd_extras)
 	mut anth_resp := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	anth_resp.header.add_custom('X-ESV-Audit-Passed', if anth_audit_ok { 'true' } else { 'false' }) or {}
+	header_add_custom_logged(mut anth_resp.header, 'X-ESV-Audit-Passed', if anth_audit_ok { 'true' } else { 'false' })
 	return apply_request_id_header(anth_resp, active_req_id)
 }
 
@@ -323,20 +323,20 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	cfg := h.cfg_store.snapshot()
 
 	if !has_non_empty_anthropic_messages(req_map) {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array'), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array'), false, '/v1/messages')
 		return
 	}
 	mut msgs, media, ckpt_idxs := parse_anthropic_messages_full_validated(req_map) or {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
 	mut tools := cognition.canonicalize_tools(parse_anthropic_tools(req_map))
 	allow_parallel_tools := apply_anthropic_tool_choice(req_map, mut tools, mut msgs) or {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
 	out_sys_inst, out_rf_json, out_gbnf_src := parse_anthropic_output_config(req_map) or {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
 	if out_sys_inst.len > 0 {
@@ -346,7 +346,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		}
 	}
 	_, _, _, _ := parse_loopcd_overrides(req_map) or {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
 	model_name := (req_map['model'] or { json2.Any(cfg.served_name) }).str()
@@ -371,7 +371,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		params = cognition.normalize_sampler_params(params)
 	}
 	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or {
-		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
@@ -386,7 +386,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 
 	msg_id := h.next_hex_id('msg') or {
-		write_http_response(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'ID generation failed'), false) or {}
+		write_http_response_logged(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'ID generation failed'), false, '/v1/messages')
 		return
 	}
 	mut emit := &SseEmitState{}
@@ -398,11 +398,11 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	conn_req_id, _ := get_conn_request_context(conn.handle)
 	fwd_extras.request_id = if conn_req_id.len > 0 { conn_req_id } else { msg_id }
 	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
-		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
+		fwd_extras = with_grammar_src(&fwd_extras, out_gbnf_src)
 	}
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
-			write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid GBNF grammar: ${err}'), false) or {}
+			write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid GBNF grammar: ${err}'), false, '/v1/messages')
 			return
 		}
 	}
@@ -410,7 +410,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	mut mm_spans := []model.ImageEmbedSpan{}
 	if media.len > 0 {
 		mm_ids, mm_spans = h.prepare_multimodal_tokens(prompt, media) or {
-			write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Multimodal input error: ${err}'), false) or {}
+			write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Multimodal input error: ${err}'), false, '/v1/messages')
 			return
 		}
 	}
@@ -508,22 +508,26 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		}
 		return true
 	}
-	_, mut comp_toks, _, _, finish_reason, _, matched_stop, _ := h.stream_scheduled_request_with_cache(prompt, params,
-		loop_dec, false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
+	_, mut comp_toks, _, _, finish_reason, _, matched_stop, _ := h.stream_scheduled_request_with_cache(prompt, &params,
+		loop_dec, false, tools_json, response_format_json, &fwd_extras, on_start, on_delta)
 	if finish_reason == 'overloaded' {
 		if !emit.headers_sent {
-			write_http_response(mut conn, anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded'), false) or {}
+			write_http_response_logged(mut conn, anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded'), false, '/v1/messages')
 		} else {
-			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded"}}\n\n') or {}
+			if !write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded"}}\n\n', '/v1/messages') {
+				emit.write_ok = false
+			}
 			finalize_sse_stream(mut conn, mut emit)
 		}
 		return
 	}
 	if finish_reason == 'fault' {
 		if !emit.headers_sent {
-			write_http_response(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'Inference engine fault'), false) or {}
+			write_http_response_logged(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'Inference engine fault'), false, '/v1/messages')
 		} else {
-			write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Inference engine fault"}}\n\n') or {}
+			if !write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Inference engine fault"}}\n\n', '/v1/messages') {
+				emit.write_ok = false
+			}
 			finalize_sse_stream(mut conn, mut emit)
 		}
 		return
@@ -549,13 +553,13 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		}
 	}
 	if srv_buf.tcs.len > 0 && emit.tool_idx == 0 {
-		stop_reason, comp_toks = h.stream_anthropic_server_tool_followup(mut conn, mut emit, msg_id, msgs, tools, enable_think, params, loop_dec, tools_json, response_format_json, fwd_extras, srv_buf.tcs, comp_toks)
+		stop_reason, comp_toks = h.stream_anthropic_server_tool_followup(mut conn, mut emit, msg_id, msgs, tools, enable_think, &params, loop_dec, tools_json, response_format_json, &fwd_extras, srv_buf.tcs, comp_toks)
 	}
 	stop_seq_json := if matched_stop.len > 0 { jstr(matched_stop) } else { 'null' }
 	mut sb := strings.new_builder(512)
 	if tc_st.tc_live {
 		schema := find_tool_schema_json(tools, tc_st.tc_name)
-		close_frag := closing_tool_args_fragment(tc_st.tc_arg_st, schema)
+		close_frag := closing_tool_args_fragment(&tc_st.tc_arg_st, schema)
 		tc_st.tc_arg_st.reset()
 		sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
 		sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
@@ -599,7 +603,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	}
 	sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 	sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
-	write_sse_chunk(mut conn, sb.str()) or { return }
+	if !write_sse_chunk_logged(mut conn, sb.str(), '/v1/messages') {
+		return
+	}
 	finalize_sse_stream(mut conn, mut emit)
 }
 
@@ -659,7 +665,7 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 			if td.is_start {
 				if st.tc_live {
 					schema := find_tool_schema_json(tools, st.tc_name)
-					close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+					close_frag := closing_tool_args_fragment(&st.tc_arg_st, schema)
 					st.tc_arg_st.reset()
 					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
 					sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
@@ -694,14 +700,14 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 			}
 			if st.tc_live && td.arg_key.len > 0 {
 				schema := find_tool_schema_json(tools, st.tc_name)
-				frag := advance_streamed_tool_arg(mut st.tc_arg_st, td, schema)
+				frag := advance_streamed_tool_arg(mut st.tc_arg_st, &td, schema)
 				if frag.len > 0 {
 					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(frag)}}}')
 				}
 			}
 			if td.is_end && st.tc_live {
 				schema := find_tool_schema_json(tools, st.tc_name)
-				close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+				close_frag := closing_tool_args_fragment(&st.tc_arg_st, schema)
 				st.tc_arg_st.reset()
 				sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
 				sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
@@ -743,7 +749,7 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 		}
 		if st.tc_live {
 			schema := find_tool_schema_json(tools, st.tc_name)
-			close_frag := closing_tool_args_fragment(st.tc_arg_st, schema)
+			close_frag := closing_tool_args_fragment(&st.tc_arg_st, schema)
 			st.tc_arg_st.reset()
 			sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"input_json_delta","partial_json":${jstr(close_frag)}}}')
 			sse_named_event(mut emit.out_sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')

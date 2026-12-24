@@ -708,7 +708,10 @@ fn (mut dt DiskTier) load_index_locked() {
 	if !os.is_file(idx_path) {
 		return
 	}
-	buf := os.read_bytes(idx_path) or { return }
+	buf := os.read_bytes(idx_path) or {
+		eprintln('[disk_tier] WARN: failed to read index ${idx_path}: ${err}')
+		return
+	}
 	if buf.len < 36 {
 		return
 	}

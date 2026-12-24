@@ -327,16 +327,19 @@ run_verify() {
         fi
         local req_test
         local -a required_tests=(
+            "src/cognition/gbnf_regex_test.v"
             "src/cognition/linucb_cohort_ctrl_edge_test.v"
             "src/cognition/stream_parser_dst_fuzz_test.v"
             "src/diffusion/controlnet_loader_test.v"
             "src/diffusion/controlnet_test.v"
             "src/diffusion/diffusion_dst_sim_test.v"
+            "src/diffusion/diffusion_param_wiring_test.v"
             "src/diffusion/edit_graph_test.v"
             "src/diffusion/engine_assets_test.v"
             "src/diffusion/engine_test.v"
             "src/diffusion/engine_wiring_split_test.v"
             "src/diffusion/gpu_pipeline_multi_test.v"
+            "src/diffusion/gpu_pipeline_param_wiring_test.v"
             "src/diffusion/gpu_pipeline_qwen_gpu_test.v"
             "src/diffusion/gpu_pipeline_qwen_test.v"
             "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
@@ -345,6 +348,8 @@ run_verify() {
             "src/diffusion/image_context_crop_test.v"
             "src/diffusion/image_ops_edge_test.v"
             "src/diffusion/image_ops_exec_test.v"
+            "src/diffusion/image_ops_sel_xform_draw_oracle_test.v"
+            "src/diffusion/image_ops_tone_comp_oracle_test.v"
             "src/diffusion/lora_arch_test.v"
             "src/diffusion/lora_test.v"
             "src/diffusion/preproc_openpose_seg_test.v"
@@ -362,6 +367,7 @@ run_verify() {
             "src/server/dynamic_contract_sweep_test.v"
             "src/server/dynamic_http_routes_sweep_test.v"
             "src/server/http_batch_forward_parity_test.v"
+            "src/server/image_agent_all_tools_behavioral_test.v"
             "src/server/image_agent_all_tools_test.v"
             "src/server/image_agent_audit_fixes_test.v"
             "src/server/image_agent_dst_sim_test.v"
@@ -373,6 +379,7 @@ run_verify() {
             "src/server/image_edit_smart_test.v"
             "src/server/image_ops_all_54_test.v"
             "src/server/image_ops_54_contract_extra_test.v"
+            "src/server/image_ops_routes_test.v"
             "src/server/image_ops_test.v"
             "src/server/image_prompt_assist_compose_test.v"
             "src/server/image_prompt_assist_layers_test.v"
@@ -380,7 +387,9 @@ run_verify() {
             "src/server/image_prompt_assist_wire_contract_test.v"
             "src/server/image_routes_test.v"
             "src/server/image_routes_validation_test.v"
+            "src/server/llm_param_wiring_test.v"
             "src/server/nemochonk_prefix_sync_test.v"
+            "src/server/runtime_knob_wiring_test.v"
             "src/loader/fitq_core_test.v"
             "src/loader/fitq_codec_json_test.v"
             "src/loader/fitq_vectors_test.v"
@@ -514,6 +523,8 @@ run_verify() {
     local kernel_spills_report="${WORK_TMP}/kernel_spills_report.txt"
     local mutation_gate_script="${root}/scripts/gates/mutation_gate.sh"
     local mutation_gate_report="${WORK_TMP}/mutation_gate_report.txt"
+    local rbg_script="${root}/scripts/gates/runtime_behavioral_gate.sh"
+    local rbg_report="${WORK_TMP}/runtime_behavioral_gate_report.txt"
     local fail_fast_file="${WORK_TMP}/fail_fast"
 
     if [[ "${aborted_early}" -eq 0 ]]; then
@@ -572,6 +583,14 @@ run_verify() {
                 printf 'PASS [mutation_gate] reused PASS from check_compliance.sh --strict\n' > "${mutation_gate_report}"
             else
                 ( _fv_run_script_stage_lane "${WORK_TMP}" "mutation_gate" "mutation_gate" "${mutation_gate_script}" "${mutation_gate_report}" --repo "${root}" ) &
+                lane_pid=$!
+                active_pids+=("${lane_pid}")
+                printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+            fi
+            if [[ "${comp_rc}" -eq 0 && -f "${rbg_script}" ]] && _fv_file_matches_re "${comp_out}" '^runtime_behavioral_gate: PASS$'; then
+                printf '0\n' > "${WORK_TMP}/rbg.rc"
+            elif [[ -f "${rbg_script}" ]]; then
+                ( _fv_run_script_stage_lane "${WORK_TMP}" "rbg" "runtime_behavioral_gate" "${rbg_script}" "${rbg_report}" --repo "${root}" ) &
                 lane_pid=$!
                 active_pids+=("${lane_pid}")
                 printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
@@ -768,6 +787,11 @@ run_verify() {
                 pb_record_stage_ms "mutation_gate" "${mutation_gate_ms}" "$([[ "${mutation_gate_rc}" -eq 0 ]] && echo ok || echo fail)"
             elif [[ "${mutation_gate_rc}" -ne 0 ]]; then
                 pb_record_stage_ms "mutation_gate" "0" "fail"
+            fi
+            if [[ -f "${WORK_TMP}/rbg.rc" && "$(cat "${WORK_TMP}/rbg.rc")" -ne 0 ]]; then
+                echo "FAIL [runtime_behavioral_gate] scripts/gates/runtime_behavioral_gate.sh failed" >&2
+                [[ -s "${rbg_report}" ]] && tail -n 20 "${rbg_report}" >&2
+                comp_rc=1
             fi
         else
             pb_mark_skipped "kernel_spills"

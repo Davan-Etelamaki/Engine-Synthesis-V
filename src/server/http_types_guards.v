@@ -9,6 +9,7 @@ import scheduler
 import strings
 import substrate
 import sync
+import sync.stdatomic
 import tokenizer
 
 pub struct ServerOptions {
@@ -59,6 +60,44 @@ pub type InferenceHook = fn (prompt_tokens []u32, params cognition.SamplerParams
 // figures in handle_metrics, double-counting every event (and the owner-loop
 // path populated only one of the two ledgers). handle_metrics therefore sums two
 // disjoint populations: scheduler-global + injection-seam.
+// ServerMetricsSnapshot is a lock-free immutable copy of ServerMetrics scalar
+// counters/gauges read by GET /metrics without acquiring ServerMetrics.mu.
+pub struct ServerMetricsSnapshot {
+pub:
+	requests_total              u64
+	active_jobs                 int
+	prompt_tokens_total         u64
+	completion_tokens_total     u64
+	hook_accepted_draft         u64
+	hook_proposed_draft         u64
+	hook_gs_hits                u64
+	hook_gs_lookups             u64
+	hook_gdn_discards           u64
+	ttft_ms_sum                 f64
+	ttft_samples                u64
+	decode_ms_sum               f64
+	disk_tier_bytes             u64
+	last_prefill_tokens         int
+	last_prefill_ms             f64
+	last_prefill_tps            f64
+	last_decode_tokens          int
+	last_decode_ms              f64
+	last_decode_tps             f64
+	last_ttft_ms                f64
+	tpl_ff_chunks               u64
+	tpl_ff_tokens               u64
+	dflash_drafts_total         u64
+	dflash_trimmed_tokens_total u64
+	dflash_ctx_kv_appends_total u64
+	dflash_avg_draft_us         f64
+	dflash_lm32k_active         int
+	dflash_block2_chains_total  u64
+	step_fwd_us                 f64
+	step_commit_us              f64
+	step_aux_us                 f64
+	step_draft_us               f64
+}
+
 pub struct ServerMetrics {
 pub mut:
 	mu                          sync.Mutex
@@ -96,6 +135,56 @@ pub mut:
 	step_draft_us               f64
 	gpu_health                  &substrate.GpuHealthProbe = unsafe { nil }
 	alarm_logged                map[string]bool
+mut:
+	snap_active u64
+	snap_slots  [2]ServerMetricsSnapshot
+}
+
+fn (mut m ServerMetrics) publish_snapshot_locked() {
+	next_idx := int((stdatomic.load_u64(&m.snap_active) + 1) & 1)
+	m.snap_slots[next_idx] = ServerMetricsSnapshot{
+		requests_total:              m.requests_total
+		active_jobs:                 m.active_jobs
+		prompt_tokens_total:         m.prompt_tokens_total
+		completion_tokens_total:     m.completion_tokens_total
+		hook_accepted_draft:         m.hook_accepted_draft
+		hook_proposed_draft:         m.hook_proposed_draft
+		hook_gs_hits:                m.hook_gs_hits
+		hook_gs_lookups:             m.hook_gs_lookups
+		hook_gdn_discards:           m.hook_gdn_discards
+		ttft_ms_sum:                 m.ttft_ms_sum
+		ttft_samples:                m.ttft_samples
+		decode_ms_sum:               m.decode_ms_sum
+		disk_tier_bytes:             m.disk_tier_bytes
+		last_prefill_tokens:         m.last_prefill_tokens
+		last_prefill_ms:             m.last_prefill_ms
+		last_prefill_tps:            m.last_prefill_tps
+		last_decode_tokens:          m.last_decode_tokens
+		last_decode_ms:              m.last_decode_ms
+		last_decode_tps:             m.last_decode_tps
+		last_ttft_ms:                m.last_ttft_ms
+		tpl_ff_chunks:               m.tpl_ff_chunks
+		tpl_ff_tokens:               m.tpl_ff_tokens
+		dflash_drafts_total:         m.dflash_drafts_total
+		dflash_trimmed_tokens_total: m.dflash_trimmed_tokens_total
+		dflash_ctx_kv_appends_total: m.dflash_ctx_kv_appends_total
+		dflash_avg_draft_us:         m.dflash_avg_draft_us
+		dflash_lm32k_active:         m.dflash_lm32k_active
+		dflash_block2_chains_total:  m.dflash_block2_chains_total
+		step_fwd_us:                 m.step_fwd_us
+		step_commit_us:              m.step_commit_us
+		step_aux_us:                 m.step_aux_us
+		step_draft_us:               m.step_draft_us
+	}
+	stdatomic.store_u64(&m.snap_active, u64(next_idx))
+}
+
+fn (m &ServerMetrics) read_snapshot() ServerMetricsSnapshot {
+	if m == unsafe { nil } {
+		return ServerMetricsSnapshot{}
+	}
+	idx := int(stdatomic.load_u64(&m.snap_active) & 1)
+	return m.snap_slots[idx]
 }
 
 pub struct ApiServer {
@@ -158,6 +247,7 @@ pub:
 	min_tokens             int
 	n_branches             int = 1
 	best_of                int = 1
+	decode_mode            string
 	thinking_budget_tokens int
 	reasoning_effort       string
 	is_decision_only       bool
@@ -185,6 +275,34 @@ pub mut:
 	guest_request       bool
 	sys_stash_key       string
 	sys_prompt_tokens   int
+}
+
+// compute_step_rng_seed derives the per-step RNG seed. When an explicit seed >= 0
+// is supplied, it is deterministic across different job_id values and depends only
+// on (seed, rng_step). When unseeded (seed < 0), job_id mixes distinct streams.
+fn compute_step_rng_seed(temperature f32, seed i64, job_id int, rng_step u64) u64 {
+	if temperature <= 0.0 {
+		return u64(0)
+	}
+	s := if seed >= 0 {
+		u64(seed) ^ (rng_step * 0x9E3779B97F4A7C15)
+	} else {
+		u64(1) ^ (u64(job_id) * 0x9E3779B97F4A7C15) ^ rng_step
+	}
+	return if s == 0 { u64(1) } else { s }
+}
+
+// effective_logit_bias_with_min_tokens masks stop/EOS token IDs while fewer than
+// min_tokens have been decoded, returning base unmodified once satisfied.
+fn effective_logit_bias_with_min_tokens(base map[int]f32, min_tokens int, decoded_tokens int, stop_ids []u32) map[int]f32 {
+	if min_tokens <= 0 || decoded_tokens >= min_tokens || stop_ids.len == 0 {
+		return base
+	}
+	mut out := base.clone()
+	for sid in stop_ids {
+		out[int(sid)] = f32(-1e9)
+	}
+	return out
 }
 
 fn arch_uses_mrope(family model.ArchFamily) bool {
@@ -462,7 +580,10 @@ pub fn advance_trigger_grammar_with_spec(mut trigger_fsm cognition.TriggerGramma
 		}
 		rejected := draft_tokens.len - accepted
 		if rejected > 0 {
-			gr_rollbacks := trigger_fsm.rollback(rejected) or { 0 }
+			gr_rollbacks := trigger_fsm.rollback(rejected) or {
+				eprintln('[server] warning: trigger_fsm.rollback(${rejected}) failed: ${err}')
+				0
+			}
 			for _ in 0 .. gr_rollbacks {
 				if state_hist.len > 0 {
 					g_state = state_hist.pop()

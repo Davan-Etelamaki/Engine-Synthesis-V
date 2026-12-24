@@ -246,10 +246,10 @@ fn test_gpu_preprocess_control_fallback_and_validation() {
 
 	// CPU-only kinds always execute via preprocess_rgb_cpu identically on CPU & GPU builds.
 	for kind in [PreprocessorKind.none, .invert, .threshold, .xdog] {
-		got := gpu_preprocess_control(kind, rgb, h, w, PreprocParams{
+		got := gpu_preprocess_control(kind, rgb, h, w, &PreprocParams{
 			threshold: 120
 		}, stream) or { panic('gpu_preprocess_control(${kind}) failed: ${err}') }
-		ref := preprocess_rgb_cpu(kind, rgb, h, w, PreprocParams{
+		ref := preprocess_rgb_cpu(kind, rgb, h, w, &PreprocParams{
 			threshold: 120
 		}) or { panic(err) }
 		assert got == ref, 'mismatch for CPU-fallback kind ${kind}'
@@ -257,11 +257,11 @@ fn test_gpu_preprocess_control_fallback_and_validation() {
 
 	// Invalid dims / length rejected loudly.
 	mut ok := true
-	gpu_preprocess_control(.canny, rgb, 0, w, PreprocParams{}, stream) or { ok = false }
+	gpu_preprocess_control(.canny, rgb, 0, w, &PreprocParams{}, stream) or { ok = false }
 	runner_expect_err(ok, 'preprocess h=0')
 
 	ok = true
-	gpu_preprocess_control(.tile, [u8(1), 2, 3], h, w, PreprocParams{}, stream) or {
+	gpu_preprocess_control(.tile, [u8(1), 2, 3], h, w, &PreprocParams{}, stream) or {
 		ok = false
 	}
 	runner_expect_err(ok, 'preprocess length mismatch')

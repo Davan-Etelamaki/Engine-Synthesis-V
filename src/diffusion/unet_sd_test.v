@@ -486,13 +486,13 @@ fn test_sd_unet_fp64_parity_sdxl_and_sd15() {
 fn test_classic_multi_controlnet_identity_and_linearity() {
 	cfg := tiny_sdxl_cfg()
 	weights := init_sd_unet_deterministic_weights(cfg, 400) or { panic(err) }
-	cn_zero := init_classic_controlnet_deterministic(cfg, 'zero-cn', 410, [2], 0.0) or {
+	cn_zero := init_classic_controlnet_deterministic(&cfg, 'zero-cn', 410, [2], 0.0) or {
 		panic(err)
 	}
-	cn_a := init_classic_controlnet_deterministic(cfg, 'edge-cn', 420, [2], 0.4) or {
+	cn_a := init_classic_controlnet_deterministic(&cfg, 'edge-cn', 420, [2], 0.4) or {
 		panic(err)
 	}
-	cn_b := init_classic_controlnet_deterministic(cfg, 'depth-cn', 430, [2], 0.4) or {
+	cn_b := init_classic_controlnet_deterministic(&cfg, 'depth-cn', 430, [2], 0.4) or {
 		panic(err)
 	}
 	pipe := SdUnetPipeline{
@@ -677,7 +677,7 @@ fn test_sd_unet_lora_and_karras_ddim_denoising() {
 	}
 
 	// Karras deterministic denoising
-	k1 := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+	k1 := run_sd_unet_denoising(&pipe, &SdUnetDenoiseParams{
 		width:       4
 		height:      4
 		steps:       4
@@ -693,7 +693,7 @@ fn test_sd_unet_lora_and_karras_ddim_denoising() {
 		neg_pooled:  neg_p
 		micro_cond:  micro
 	}) or { panic(err) }
-	k2 := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+	k2 := run_sd_unet_denoising(&pipe, &SdUnetDenoiseParams{
 		width:       4
 		height:      4
 		steps:       4
@@ -717,7 +717,7 @@ fn test_sd_unet_lora_and_karras_ddim_denoising() {
 	for i := 0; i < 8; i++ {
 		mask[i] = 1.0
 	}
-	ddim_res := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+	ddim_res := run_sd_unet_denoising(&pipe, &SdUnetDenoiseParams{
 		width:        4
 		height:       4
 		steps:        4
@@ -1153,7 +1153,7 @@ fn test_unet_cpu_dpmpp_2m_ve_coordinates_analytical_oracle() {
 	}
 	ctx := philox_randn_f32(u64(123), 2 * 4)
 	neg_ctx := philox_randn_f32(u64(124), 2 * 4)
-	res := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+	res := run_sd_unet_denoising(&pipe, &SdUnetDenoiseParams{
 		width:       4
 		height:      4
 		steps:       4

@@ -18,6 +18,7 @@ fn (pt &PageTable) policy_snap_kept_pages() map[int]bool {
 		return kept
 	}
 	mut visited := map[int]bool{}
+	mut scored := []SnapRetentionScore{}
 	for p in pt.pages {
 		if p.state == .free_page || p.seq_id < 0 || visited[p.seq_id] {
 			continue
@@ -50,7 +51,7 @@ fn (pt &PageTable) policy_snap_kept_pages() map[int]bool {
 		if kept_pages <= 0 {
 			continue
 		}
-		mut scored := []SnapRetentionScore{cap: obs_start}
+		scored.clear()
 		for j in 0 .. obs_start {
 			qpid := pids[j]
 			if qpid < 0 || qpid >= pt.pages.len {
@@ -170,7 +171,7 @@ fn (pt &PageTable) policy_seq_bonus(seq_id int, pids []int) SeqPolicyBonus {
 // from the precomputed sequence constants and SnapKV kept set. Higher values
 // make GDSF/LRU eviction pick other pages first; disabled policies contribute
 // 0.0, preserving the historical LRU/GDSF order.
-fn (pt &PageTable) policy_bonus_at(pi int, pid int, c SeqPolicyBonus, snap_kept map[int]bool) f64 {
+fn (pt &PageTable) policy_bonus_at(pi int, pid int, c &SeqPolicyBonus, snap_kept map[int]bool) f64 {
 	mut bonus := 0.0
 	if c.is_duo {
 		is_sink := pi < c.sink_pages
@@ -218,7 +219,7 @@ fn (pt &PageTable) policy_retention_bonus_map(snap_kept map[int]bool) map[int]f6
 				// Keep the first matching index, mirroring the original linear scan.
 				continue
 			}
-			out[pid] = pt.policy_bonus_at(pi, pid, c, snap_kept)
+			out[pid] = pt.policy_bonus_at(pi, pid, &c, snap_kept)
 		}
 	}
 	return out
@@ -345,7 +346,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 		}
 	}
 	if p.data.len > 0 && !stored_in_pool { cuda.guard_host_ram_alloc(u64(p.data.len), 'kv.pagetable.ram_tier')! }
-	pt.ram_insert_page(phash, ArchivedPage{
+	pt.ram_insert_page(phash, &ArchivedPage{
 		phash:       phash
 		tier:        .ram
 		was_sink:    p.state == .fp16_sink

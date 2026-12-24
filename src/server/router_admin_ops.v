@@ -4,7 +4,6 @@ import cognition
 import config
 import json2
 import kv
-import math
 import net.http
 import os
 import scheduler
@@ -192,100 +191,14 @@ fn (mut h Handler) handle_kv_import(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/kv/import', 'method_not_allowed')
 	}
-	m := decode_json_object(req.data) or {
-		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-	}
-	snap_id := (m['snapshot_id'] or { json2.Any(0) }).int()
-	if snap_id <= 0 {
-		return err_resp(.bad_request, 'snapshot_id is required', 'missing_snapshot_id')
-	}
-	raw_hashes := m['page_hashes'] or {
-		return err_resp(.bad_request, 'page_hashes array is required', 'missing_page_hashes')
-	}
-	if raw_hashes !is []json2.Any {
-		return err_resp(.bad_request, 'page_hashes must be an array', 'invalid_page_hashes')
-	}
-	hash_arr := raw_hashes.as_array()
-	if hash_arr.len == 0 {
-		return err_resp(.bad_request, 'page_hashes must be non-empty', 'empty_page_hashes')
-	}
-	mut parsed_hashes := []string{cap: hash_arr.len}
-	for item in hash_arr {
-		hs := item.str().trim_space().to_lower()
-		if hs.len == 0 {
-			return err_resp(.bad_request, 'Invalid empty page hash in manifest', 'invalid_page_hash')
-		}
-		parsed_hashes << hs
-	}
-	req_page_size := (m['page_size'] or { json2.Any(0) }).int()
-	seq_len := (m['seq_len'] or { json2.Any(0) }).int()
-	mut resp := http.Response{}
-	mut pt_ref := h.pt
-	mut resp_ptr := &resp
-	h.run_serialized(fn [mut pt_ref, snap_id, req_page_size, seq_len, parsed_hashes, mut resp_ptr] () {
-		if req_page_size > 0 && req_page_size != pt_ref.page_size {
-			unsafe {
-				*resp_ptr = err_resp(.bad_request, 'page_size mismatch: got ${req_page_size}, expected ${pt_ref.page_size}', 'page_size_mismatch')
-			}
-			return
-		}
-		mut local_hashes := map[string]bool{}
-		for p in pt_ref.pages {
-			if p.state != .free_page && p.phash != 0 {
-				local_hashes['${p.phash:016x}'] = true
-			}
-		}
-		for ph, _ in pt_ref.ram_pages {
-			local_hashes['${ph:016x}'] = true
-		}
-		for ph, _ in pt_ref.disk_pages {
-			local_hashes['${ph:016x}'] = true
-		}
-		mut matched := 0
-		for hs in parsed_hashes {
-			if hs in local_hashes {
-				matched++
-			}
-		}
-		unsafe {
-			*resp_ptr = json_resp(.ok, '{"ok":true,"status":"imported","snapshot_id":${snap_id},"page_count":${parsed_hashes.len},"matched_pages":${matched},"seq_len":${seq_len},"page_size":${pt_ref.page_size}}')
-		}
-	})
-	return resp
+	return err_resp_status(501, 'KV page import is not wired to live GPU page table', 'unsupported_operation')
 }
 
 fn (mut h Handler) handle_kv_pivot(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/kv/pivot', 'method_not_allowed')
 	}
-	m := decode_json_object(req.data) or {
-		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
-	}
-	split_layer := (m['split_layer'] or { json2.Any(0) }).int()
-	if split_layer < 0 || split_layer > 1024 {
-		return err_resp(.bad_request, 'split_layer must be in [0, 1024]', 'invalid_split_layer')
-	}
-	snapshot_id := (m['snapshot_id'] or { json2.Any('') }).str().trim_space()
-	prefill_load := (m['prefill_load'] or { json2.Any(0.0) }).f64()
-	decode_load := (m['decode_load'] or { json2.Any(0.0) }).f64()
-	if math.is_nan(prefill_load) || math.is_inf(prefill_load, 0) || prefill_load < 0.0
-		|| math.is_nan(decode_load) || math.is_inf(decode_load, 0) || decode_load < 0.0 {
-		return err_resp(.bad_request, 'prefill_load and decode_load must be finite and >= 0', 'invalid_load')
-	}
-	total_load := prefill_load + decode_load
-	mut recommended := split_layer
-	if total_load > 0.0 {
-		ratio := decode_load / total_load
-		if split_layer > 0 {
-			recommended = int(f64(split_layer) * (0.5 + ratio))
-		} else if decode_load > prefill_load {
-			recommended = 1
-		}
-	}
-	if recommended < 0 {
-		recommended = 0
-	}
-	return json_resp(.ok, '{"ok":true,"status":"pivoted","snapshot_id":${jstr(snapshot_id)},"split_layer":${split_layer},"recommended_split_layer":${recommended},"prefill_load":${prefill_load:.4f},"decode_load":${decode_load:.4f}}')
+	return err_resp_status(501, 'KV split-layer pivot is not wired to live disaggregated scheduler', 'unsupported_operation')
 }
 
 pub struct WiringAlarm {
@@ -317,7 +230,7 @@ pub:
 	mtp_desync_skips     u64
 }
 
-pub fn evaluate_wiring_alarms_from_input(inp WiringAlarmInput) []WiringAlarm {
+pub fn evaluate_wiring_alarms_from_input(inp &WiringAlarmInput) []WiringAlarm {
 	mut alarms := []WiringAlarm{}
 	want_dflash := inp.cfg.dflash_model_dir.len > 0 || inp.cfg.draft_model_dir.len > 0
 		|| inp.cfg.draft_mode == 'dflash'
@@ -442,7 +355,7 @@ fn (mut h Handler) log_new_wiring_alarms(alarms []WiringAlarm) {
 	}
 }
 
-fn (mut h Handler) collect_wiring_alarms(cfg config.RuntimeConfig, sched_m scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) []WiringAlarm {
+fn (mut h Handler) collect_wiring_alarms(cfg &config.RuntimeConfig, sched_m &scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) []WiringAlarm {
 	has_mdl := h.opts.model != unsafe { nil }
 	df_ready := has_mdl && h.opts.model.dflash_ready()
 	df_bs := if df_ready { h.opts.model.dflash.cfg.block_size } else { 0 }
@@ -450,7 +363,7 @@ fn (mut h Handler) collect_wiring_alarms(cfg config.RuntimeConfig, sched_m sched
 	p3.mu.@lock()
 	vllm_ttft_n := p3.ttft_hist_count
 	p3.mu.unlock()
-	alarms := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+	alarms := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                  cfg
 		has_model:            has_mdl
 		dflash_ready:         df_ready
@@ -489,34 +402,33 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sched_m := tel.sched_m
 	rider_txt := tel.rider_prom
 
-	h.metrics.mu.@lock()
-	req_tot := h.metrics.requests_total
-	prompt_toks := h.metrics.prompt_tokens_total
-	comp_toks := h.metrics.completion_tokens_total
-	dec_ms := h.metrics.decode_ms_sum
-	ttft_sum := h.metrics.ttft_ms_sum
-	ttft_ms := if h.metrics.ttft_samples > 0 {
-		h.metrics.ttft_ms_sum / f64(h.metrics.ttft_samples)
-	} else if h.metrics.last_ttft_ms > 0.0 {
-		h.metrics.last_ttft_ms
+	ms := h.metrics.read_snapshot()
+	req_tot := ms.requests_total
+	prompt_toks := ms.prompt_tokens_total
+	comp_toks := ms.completion_tokens_total
+	dec_ms := ms.decode_ms_sum
+	ttft_sum := ms.ttft_ms_sum
+	ttft_ms := if ms.ttft_samples > 0 {
+		ms.ttft_ms_sum / f64(ms.ttft_samples)
+	} else if ms.last_ttft_ms > 0.0 {
+		ms.last_ttft_ms
 	} else {
 		0.0
 	}
-	ld_tps := h.metrics.last_decode_tps
-	lp_tps := h.metrics.last_prefill_tps
-	hook_acc := h.metrics.hook_accepted_draft
-	hook_prop := h.metrics.hook_proposed_draft
-	hook_gs_h := h.metrics.hook_gs_hits
-	hook_gs_l := h.metrics.hook_gs_lookups
-	hook_gdn := h.metrics.hook_gdn_discards
-	tpl_ff_chunks := h.metrics.tpl_ff_chunks
-	tpl_ff_toks := h.metrics.tpl_ff_tokens
-	dflash_drafts := h.metrics.dflash_drafts_total
-	dflash_trimmed := h.metrics.dflash_trimmed_tokens_total
-	dflash_ctx_appends := h.metrics.dflash_ctx_kv_appends_total
-	dflash_avg_us := h.metrics.dflash_avg_draft_us
-	dflash_lm32k, dflash_b2 := h.metrics.dflash_lm32k_active, h.metrics.dflash_block2_chains_total
-	h.metrics.mu.unlock()
+	ld_tps := ms.last_decode_tps
+	lp_tps := ms.last_prefill_tps
+	hook_acc := ms.hook_accepted_draft
+	hook_prop := ms.hook_proposed_draft
+	hook_gs_h := ms.hook_gs_hits
+	hook_gs_l := ms.hook_gs_lookups
+	hook_gdn := ms.hook_gdn_discards
+	tpl_ff_chunks := ms.tpl_ff_chunks
+	tpl_ff_toks := ms.tpl_ff_tokens
+	dflash_drafts := ms.dflash_drafts_total
+	dflash_trimmed := ms.dflash_trimmed_tokens_total
+	dflash_ctx_appends := ms.dflash_ctx_kv_appends_total
+	dflash_avg_us := ms.dflash_avg_draft_us
+	dflash_lm32k, dflash_b2 := ms.dflash_lm32k_active, ms.dflash_block2_chains_total
 
 	radix_hits := sched_m.radix_prefix_hits
 	radix_toks := sched_m.radix_prefix_tokens
@@ -553,7 +465,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 
 	eager_fb := tel.eager_fallback
 	mtp_desync_skips := tel.mtp_desync_skips
-	alarms := h.collect_wiring_alarms(cfg, sched_m, req_tot, acc_tot, prop_tot, dflash_drafts,
+	alarms := h.collect_wiring_alarms(&cfg, &sched_m, req_tot, acc_tot, prop_tot, dflash_drafts,
 		dflash_ctx_appends, eager_fb)
 	alarms_json := wiring_alarms_json(alarms)
 
@@ -576,7 +488,10 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	} else {
 		0.0
 	}
-	accept_hdr := req.header.get(.accept) or { '' }
+	mut accept_hdr := ''
+	if a := req.header.get(.accept) {
+		accept_hdr = a
+	}
 	want_json := (query['format'] or { '' }).to_lower() == 'json' || accept_hdr.contains('application/json')
 	if want_json {
 		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"prefill_tok_per_sec":${prefill_tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"kv_pages_total":${total_pages},"kv_cache_utilization_ratio":${kv_util_ratio:.4f},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"dflash_lm32k_active":${dflash_lm32k},"dflash_block2_chains_total":${dflash_b2},"eager_fallback":${eager_fb},"mtp_desync_skips_total":${mtp_desync_skips},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
@@ -793,8 +708,19 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 	}
 	nvtx_folded_json := '{${nvtx_folded_pairs.join(',')}}'
 	shm_payload := '{"served_name":${jstr(cfg.served_name)},"active_jobs":${active},"requests_total":${reqs},"last_decode_tps":${last_dec_tps:.2f},"vram_used_pages":${used_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages}}'
-	shm_path := substrate.write_shm_telemetry(cfg.port, shm_payload) or { '' }
-	shm_ok := shm_path.len > 0 && (substrate.read_shm_telemetry(cfg.port) or { '' }).len > 0
+	shm_path := substrate.write_shm_telemetry(cfg.port, shm_payload) or {
+		eprintln('[engine-synthesis] /v1/telemetry write_shm_telemetry failed: ${err}')
+		''
+	}
+	shm_ok := if shm_path.len > 0 {
+		read_back := substrate.read_shm_telemetry(cfg.port) or {
+			eprintln('[engine-synthesis] /v1/telemetry read_shm_telemetry failed: ${err}')
+			''
+		}
+		read_back.len > 0
+	} else {
+		false
+	}
 	body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_s.to_json()},"ecu":{"mode":${jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${jstr(ecu_act.reason)}},"shm_path":${jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
 	return json_resp(.ok, body)
 }
@@ -827,8 +753,8 @@ fn (mut h Handler) handle_prewarm(req http.Request) http.Response {
 			enable_thinking: false
 			passes:          1
 		}
-		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, params, loop_dec, false, '', '',
-			RequestForwardExtras{
+		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prompt, &params, loop_dec, false, '', '',
+			&RequestForwardExtras{
 				request_id: resolve_request_id(req)
 			})
 		if fin == 'overloaded' {

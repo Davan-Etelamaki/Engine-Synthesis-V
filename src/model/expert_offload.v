@@ -64,7 +64,7 @@ pub fn (mut c ExpertCacheTracker) advance_step() {
 	c.step++
 }
 
-fn (c &ExpertCacheTracker) decayed_score_for_entry(e ExpertHeatEntry) f64 {
+fn (c &ExpertCacheTracker) decayed_score_for_entry(e &ExpertHeatEntry) f64 {
 	dt := if c.step > e.last_step { f64(c.step - e.last_step) } else { 0.0 }
 	fast := e.fast_heat * math.pow(c.fast_decay, dt)
 	slow := e.slow_heat * math.pow(c.slow_decay, dt)
@@ -74,7 +74,7 @@ fn (c &ExpertCacheTracker) decayed_score_for_entry(e ExpertHeatEntry) f64 {
 pub fn (c &ExpertCacheTracker) effective_score(layer int, expert int) f64 {
 	key := expert_cache_key(layer, expert)
 	e := c.entries[key] or { return 0.0 }
-	return c.decayed_score_for_entry(e)
+	return c.decayed_score_for_entry(&e)
 }
 
 pub fn (c &ExpertCacheTracker) is_resident(layer int, expert int) bool {
@@ -934,7 +934,7 @@ fn (m &Qwen4ExpModel) core_count_for_expert(decisions []MoEMissDecision, expert 
 // experts from the real host expert store, and zeroes their GPU routing weights
 // so the device kernel does not double-count them. Returns the number of CPU
 // expert executions; CPU outputs are staged in m.offload_pending_out.
-fn (mut m Qwen4ExpModel) moe_offload_partition(lw LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, num_experts int, ids_per_row int) !int {
+fn (mut m Qwen4ExpModel) moe_offload_partition(lw &LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, num_experts int, ids_per_row int) !int {
 	if !m.expert_offload_enabled {
 		return 0
 	}
@@ -1183,7 +1183,7 @@ fn (m &Qwen4ExpModel) rollback_expert_tables(staged []StagedExpertTable, committ
 // the configured minimum steps is reached, physically reorders the layer's NVFP4
 // expert pointer tables and remaps live top-k ids (build_reordered_nvfp4_experts
 // + reorder_expert_payload + remap_topk_ids).
-fn (mut m Qwen4ExpModel) moe_reorder_observe_and_apply(lw LayerRuntimeWeights, layer_label string, rows int, num_experts int, ids_per_row int) !bool {
+fn (mut m Qwen4ExpModel) moe_reorder_observe_and_apply(lw &LayerRuntimeWeights, layer_label string, rows int, num_experts int, ids_per_row int) !bool {
 	if !m.moe_reorder_enabled || rows <= 0 || ids_per_row <= 0 || num_experts <= 0 {
 		return false
 	}

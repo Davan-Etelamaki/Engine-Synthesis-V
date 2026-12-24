@@ -272,11 +272,18 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 	mut dg := cognition.new_json_degeneration_guard(cognition.JsonDegenerationGuardConfig{})
 	filtered := dg.filter_allowed_bytes([u64(0xffffffffffffffff), 0xffffffffffffffff, 0, 0]!)
 	dg.enter_array(8, 0)
-	dg.record_array_item() or {}
-	dg.exit_array() or {}
+	dg.record_array_item() or {
+		eprintln('[runtime_integrations] record_array_item failed: ${err}')
+	}
+	dg.exit_array() or {
+		eprintln('[runtime_integrations] exit_array failed: ${err}')
+	}
 
 	arena := cognition.new_prefix_parser_arena(0, filtered, 'root')
-	rb_id := arena.rollback_to_depth(0, 0) or { 0 }
+	rb_id := arena.rollback_to_depth(0, 0) or {
+		eprintln('[runtime_integrations] rollback_to_depth failed: ${err}')
+		0
+	}
 	st_at := arena.state_at(rb_id) or { cognition.ImmutableParserState{} }
 	union_key := cognition.compose_union_cache_key(['a', 'b'])
 	seq_key := cognition.compose_sequence_cache_key(['a', 'b'])

@@ -106,7 +106,7 @@ pub fn apply_request_id_header(orig http.Response, req_id string) http.Response 
 	}
 	mut resp := orig
 	resp.header.delete_custom('X-Request-Id')
-	resp.header.add_custom('X-Request-Id', req_id) or {}
+	header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
 	return resp
 }
 
@@ -197,7 +197,7 @@ fn get_conn_sse_outcome(fd int) (int, string) {
 }
 
 fn sse_headers_string_for_req_with_id(req http.Request, req_id string) string {
-	orig := (req.header.get(.origin) or { '' }).trim_space()
+	orig := header_get_opt(req.header, .origin).trim_space()
 	if req.url.len == 0 && orig.len == 0 {
 		return sse_headers_string_with_req_id(req_id)
 	}
@@ -273,7 +273,7 @@ pub fn configure_structured_log(format string, level string) {
 	box.st.mu.unlock()
 }
 
-fn format_structured_log_text(ev StructuredLogEvent, lvl string, lat f64) string {
+fn format_structured_log_text(ev &StructuredLogEvent, lvl string, lat f64) string {
 	ttft := sanitize_log_f64(ev.ttft_ms)
 	itl := sanitize_log_f64(ev.itl_ms)
 	pf_tps := sanitize_log_f64(ev.prefill_tps)
@@ -319,7 +319,7 @@ fn structured_log_enabled(lvl string) bool {
 }
 
 // Formats a compact single-line structured event (JSONL or human-readable text).
-pub fn log_structured_event(ev StructuredLogEvent) string {
+pub fn log_structured_event(ev &StructuredLogEvent) string {
 	lvl := if ev.level.len > 0 { ev.level } else { 'info' }
 	lat := sanitize_log_f64(ev.latency_ms)
 	mut box := unsafe { req_id_state_box }
@@ -395,7 +395,7 @@ fn log_http_completion(req http.Request, path string, req_id string, resp http.R
 		return resp
 	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-	log_structured_event(StructuredLogEvent{
+	log_structured_event(&StructuredLogEvent{
 		level:      lvl
 		event:      'http_request'
 		request_id: req_id
@@ -457,7 +457,7 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 	}
 	if structured_log_enabled(lvl) {
 		elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-		log_structured_event(StructuredLogEvent{
+		log_structured_event(&StructuredLogEvent{
 			level:      lvl
 			event:      'sse_stream'
 			request_id: req_id
@@ -655,8 +655,8 @@ fn build_loop_hardstop_chat_resp(req_id string, model_name string, stream bool, 
 		body := '{"id":${jstr(req_id)},"object":"chat.completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"message":{"role":"assistant","content":${jstr(msg)}},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}'
 		json_resp(.ok, body)
 	}
-	resp.header.add_custom('X-ESV-Loop-Action', dec.action) or {}
-	resp.header.add_custom('X-ESV-Loop-Sig', dec.sig) or {}
+	header_add_custom_logged(mut resp.header, 'X-ESV-Loop-Action', dec.action)
+	header_add_custom_logged(mut resp.header, 'X-ESV-Loop-Sig', dec.sig)
 	return resp
 }
 
@@ -664,8 +664,8 @@ fn build_loop_hardstop_anthropic_resp(req_id string, model_name string, dec cogn
 	msg := '[Agent Loop Hardstop] Repeated identical tool call blocked (sig=${dec.sig}, reason=${dec.reason}). Change strategy or parameters before retrying.'
 	body := '{"id":${jstr(req_id)},"type":"message","role":"assistant","model":${jstr(model_name)},"content":[{"type":"text","text":${jstr(msg)}}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}'
 	mut resp := json_resp(.ok, body)
-	resp.header.add_custom('X-ESV-Loop-Action', dec.action) or {}
-	resp.header.add_custom('X-ESV-Loop-Sig', dec.sig) or {}
+	header_add_custom_logged(mut resp.header, 'X-ESV-Loop-Action', dec.action)
+	header_add_custom_logged(mut resp.header, 'X-ESV-Loop-Sig', dec.sig)
 	return resp
 }
 

@@ -76,7 +76,7 @@ fn test_session_inspect_visual_attachments_goal_boundary() {
 		base_width:  64
 		base_height: 64
 	}
-	atts_empty, lead_empty := build_inspect_visual_attachments(&empty_sess, outcome)
+	atts_empty, lead_empty := build_inspect_visual_attachments(&empty_sess, &outcome)
 	assert atts_empty.len == 3
 	assert atts_empty[0].b64 == 'REF_B64'
 	assert atts_empty[1].b64 == 'CUR_B64'
@@ -90,7 +90,7 @@ fn test_session_inspect_visual_attachments_goal_boundary() {
 		base_height:   64
 		original_goal: 'Sharpen eyes'
 	}
-	_, lead_goal := build_inspect_visual_attachments(&goal_sess, outcome)
+	_, lead_goal := build_inspect_visual_attachments(&goal_sess, &outcome)
 	assert lead_goal == 'Grounding check — compare the original reference and current output against the user goal: Sharpen eyes'
 }
 

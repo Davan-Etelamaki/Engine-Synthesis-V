@@ -452,7 +452,7 @@ fn compute_effective_available(mem_avail u64, cg CgroupMemReading, configured_li
 	return eff
 }
 
-fn classify_hardware_bottleneck(snap HardwareResourceSnapshot) HardwareBottleneckKind {
+fn classify_hardware_bottleneck(snap &HardwareResourceSnapshot) HardwareBottleneckKind {
 	if !snap.meminfo_ok || snap.allocatable_bytes == 0
 		|| (snap.host_ram_total_bytes > 0 && snap.host_ram_headroom_ratio < 0.08) {
 		return .host_ram
@@ -534,7 +534,10 @@ fn track_pinned_free(ptr voidptr) {
 }
 
 pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
-	mem_raw := os.read_file('/proc/meminfo') or { '' }
+	mem_raw := os.read_file('/proc/meminfo') or {
+		eprintln('[cuda] WARN: probe_hardware_resources failed reading /proc/meminfo: ${err}')
+		''
+	}
 	mem := parse_proc_meminfo(mem_raw)
 	cg := read_live_cgroup_mem()
 	rss_b := read_live_vm_rss_bytes()
@@ -558,7 +561,10 @@ pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
 	mut gpu_free_b := u64(0)
 	mut gpu_total_b := u64(0)
 	if is_cuda_enabled() && device_count() > 0 {
-		dev_id := current_device() or { 0 }
+		dev_id := current_device() or {
+			eprintln('[cuda] WARN: probe_hardware_resources current_device failed: ${err}')
+			0
+		}
 		if free_b, total_b := mem_info_bytes() {
 			gpu_devs << GpuDeviceMemInfo{
 				device_id:   dev_id
@@ -572,7 +578,10 @@ pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
 	gpu_live_b := saturating_sub_u64(gpu_total_b, gpu_free_b)
 
 	resolved_disk, disk_free_b, disk_total_b := probe_disk_space(disk_path)
-	load_raw := os.read_file('/proc/loadavg') or { '' }
+	load_raw := os.read_file('/proc/loadavg') or {
+		eprintln('[cuda] WARN: probe_hardware_resources failed reading /proc/loadavg: ${err}')
+		''
+	}
 	load_1m := parse_loadavg_1m(load_raw)
 	psi_mem := read_psi_file('/proc/pressure/memory')
 	psi_cpu := read_psi_file('/proc/pressure/cpu')
@@ -622,7 +631,7 @@ pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
 	}
 	return HardwareResourceSnapshot{
 		...snap
-		bottleneck: classify_hardware_bottleneck(snap)
+		bottleneck: classify_hardware_bottleneck(&snap)
 	}
 }
 
@@ -646,7 +655,10 @@ pub fn guard_host_ram_alloc(bytes u64, purpose string) ! {
 	if bytes == 0 {
 		return
 	}
-	mem_raw := os.read_file('/proc/meminfo') or { '' }
+	mem_raw := os.read_file('/proc/meminfo') or {
+		eprintln('[cuda] WARN: guard_host_ram_alloc failed reading /proc/meminfo: ${err}')
+		''
+	}
 	mem := parse_proc_meminfo(mem_raw)
 	cg := read_live_cgroup_mem()
 	rss_b := read_live_vm_rss_bytes()
@@ -662,7 +674,10 @@ pub fn reserve_host_ram(bytes u64, purpose string) !u64 {
 	if bytes == 0 {
 		return 0
 	}
-	mem_raw := os.read_file('/proc/meminfo') or { '' }
+	mem_raw := os.read_file('/proc/meminfo') or {
+		eprintln('[cuda] WARN: reserve_host_ram failed reading /proc/meminfo: ${err}')
+		''
+	}
 	mem := parse_proc_meminfo(mem_raw)
 	cg := read_live_cgroup_mem()
 	rss_b := read_live_vm_rss_bytes()
@@ -689,7 +704,9 @@ pub fn release_host_ram_reservation(bytes u64) {
 }
 
 pub fn clamp_host_ram_budget_bytes(requested u64, purpose string) !u64 {
-	mem_raw := os.read_file('/proc/meminfo') or { '' }
+	mem_raw := os.read_file('/proc/meminfo') or {
+		return error('host RAM budget clamp failed for ${purpose}: /proc/meminfo unreadable: ${err}')
+	}
 	mem := parse_proc_meminfo(mem_raw)
 	if !mem.ok {
 		return error('host RAM budget clamp failed for ${purpose}: /proc/meminfo unreadable or MemAvailable=0')

@@ -622,8 +622,8 @@ pub fn paste_feathered_crop(base &DecodedPixels, patch &DecodedPixels, mask &Dec
 
 // prepare_wired_edit_args applies single-stage strength and mask feathering for
 // wired GPU backends (and direct backend.generate_fn callers).
-fn prepare_wired_edit_args(plan WorkflowPlan, init_image ?DecodedPixels, mask ?DecodedPixels, strength f32, mask_feather int) !(WorkflowPlan, ?DecodedPixels) {
-	mut eff_plan := plan
+fn prepare_wired_edit_args(plan &WorkflowPlan, init_image ?DecodedPixels, mask ?DecodedPixels, strength f32, mask_feather int) !(WorkflowPlan, ?DecodedPixels) {
+	mut eff_plan := *plan
 	if init_image != none {
 		if !is_finite_f32(strength) || strength <= 0.0 || strength > 1.0 {
 			return error('prepare_wired_edit_args: strength must be finite in (0.0, 1.0], got ${strength}')
@@ -645,7 +645,7 @@ fn prepare_wired_edit_args(plan WorkflowPlan, init_image ?DecodedPixels, mask ?D
 		}
 		if changed {
 			eff_plan = WorkflowPlan{
-				...plan
+				...(*plan)
 				stages: stages
 			}
 		}

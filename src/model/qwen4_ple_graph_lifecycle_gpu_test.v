@@ -386,14 +386,14 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	}
 
 	// 1. run_linear nil guard + dense GPU vs CPU exact check
-	assert m.run_linear(m.act.normed, LinearTensor{}, m.act.q_buf, 1, 16, 16) == cuda.es_err_invalid_arg
+	assert m.run_linear(m.act.normed, &LinearTensor{}, m.act.q_buf, 1, 16, 16) == cuda.es_err_invalid_arg
 	x_f16 := vwpg_det_f16_weights(16, 201, 0.5, 0.0)
 	w_f16 := vwpg_det_f16_weights(16 * 16, 202, 0.25, 0.0)
 	d_x := vwpg_upload_f16(x_f16, mut extra_allocs) or { panic(err) }
 	d_w := vwpg_upload_f16(w_f16, mut extra_allocs) or { panic(err) }
 	d_y := cuda.malloc_device(16 * 2) or { panic(err) }
 	extra_allocs << d_y
-	rc_lin := m.run_linear(d_x, LinearTensor{ w: d_w, sc: unsafe { nil }, is_exl3: false }, d_y, 1, 16, 16)
+	rc_lin := m.run_linear(d_x, &LinearTensor{ w: d_w, sc: unsafe { nil }, is_exl3: false }, d_y, 1, 16, 16)
 	assert rc_lin == 0
 	assert cuda.stream_synchronize(m.streams.compute) == 0
 	mut y_got := []u16{len: 16}
@@ -454,25 +454,25 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	// Guard: loaded=false and ple_dim=0 must be clean no-ops
 	m.ple_state.loaded = false
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(init_streams.len) * 4)
-	m.execute_ple_injection(ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
 	mut after_noop := []f32{len: init_streams.len}
 	m.streams.dma_d2h_sync(after_noop.data, voidptr(m.hc_slots.streams_f32), u64(after_noop.len) * 4)
 	assert vwpg_max_abs_diff(after_noop, init_streams) == f32(0.0)
 
 	m.ple_state.loaded = true
-	m.execute_ple_injection(ple_lw, [i32(0)], rows_seq, hidden, hc_mult, 0, []f32{}, false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, [i32(0)], rows_seq, hidden, hc_mult, 0, []f32{}, false, unsafe { &i32(nil) }) or { panic(err) }
 
 	// Single-slot sequence (rows=3): GPU path vs CPU reference path
 	m.ple_state.gpu_ready = true
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(init_streams.len) * 4)
-	m.execute_ple_injection(ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
 	mut gpu_out := []f32{len: init_streams.len}
 	m.streams.dma_d2h_sync(gpu_out.data, voidptr(m.hc_slots.streams_f32), u64(gpu_out.len) * 4)
 
 	m.ple_state.gpu_ready = false
 	m.ple_state.slot_conv_st = map[int][]f32{}
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(init_streams.len) * 4)
-	m.execute_ple_injection(ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, false, unsafe { &i32(nil) }) or { panic(err) }
 	mut cpu_out := []f32{len: init_streams.len}
 	m.streams.dma_d2h_sync(cpu_out.data, voidptr(m.hc_slots.streams_f32), u64(cpu_out.len) * 4)
 
@@ -485,7 +485,7 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	assert cuda.memset_async(conv_dev, 0, conv_bytes, m.streams.compute) == 0
 	m.ple_state.gpu_ready = true
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(init_streams.len) * 4)
-	m.execute_ple_injection(ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, true, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, [i32(0)], rows_seq, hidden, hc_mult, ple_dim, emb_f32, true, unsafe { &i32(nil) }) or { panic(err) }
 	mut verify_out := []f32{len: init_streams.len}
 	m.streams.dma_d2h_sync(verify_out.data, voidptr(m.hc_slots.streams_f32), u64(verify_out.len) * 4)
 	assert vwpg_max_abs_diff(verify_out, gpu_out) < f32(1e-5)
@@ -496,14 +496,14 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	m.streams.dma_h2d_sync(voidptr(m.kv_bufs.d_slots), ms_slots.data, u64(ms_slots.len) * 4)
 	m.ple_state.gpu_ready = true
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(2 * hc_hidden) * 4)
-	m.execute_ple_injection(ple_lw, ms_slots, 2, hidden, hc_mult, ple_dim, emb_f32[0..2 * ple_dim], false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, ms_slots, 2, hidden, hc_mult, ple_dim, emb_f32[0..2 * ple_dim], false, unsafe { &i32(nil) }) or { panic(err) }
 	mut ms_gpu := []f32{len: 2 * hc_hidden}
 	m.streams.dma_d2h_sync(ms_gpu.data, voidptr(m.hc_slots.streams_f32), u64(ms_gpu.len) * 4)
 
 	m.ple_state.gpu_ready = false
 	m.ple_state.slot_conv_st = map[int][]f32{}
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(2 * hc_hidden) * 4)
-	m.execute_ple_injection(ple_lw, ms_slots, 2, hidden, hc_mult, ple_dim, emb_f32[0..2 * ple_dim], false, unsafe { &i32(nil) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, ms_slots, 2, hidden, hc_mult, ple_dim, emb_f32[0..2 * ple_dim], false, unsafe { &i32(nil) }) or { panic(err) }
 	mut ms_cpu := []f32{len: 2 * hc_hidden}
 	m.streams.dma_d2h_sync(ms_cpu.data, voidptr(m.hc_slots.streams_f32), u64(ms_cpu.len) * 4)
 	ple_ms_err := vwpg_max_abs_diff(ms_gpu, ms_cpu)
@@ -518,7 +518,7 @@ fn test_gpu_ple_injection_and_diagnostics() {
 	tree_slots := [i32(0), i32(0), i32(0)]
 	m.streams.dma_h2d_sync(voidptr(m.kv_bufs.d_slots), tree_slots.data, u64(tree_slots.len) * 4)
 	m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), init_streams.data, u64(rows_seq * hc_hidden) * 4)
-	m.execute_ple_injection(ple_lw, tree_slots, rows_seq, hidden, hc_mult, ple_dim, emb_f32, true, unsafe { &i32(d_par) }) or { panic(err) }
+	m.execute_ple_injection(&ple_lw, tree_slots, rows_seq, hidden, hc_mult, ple_dim, emb_f32, true, unsafe { &i32(d_par) }) or { panic(err) }
 	mut tree_out := []f32{len: rows_seq * hc_hidden}
 	m.streams.dma_d2h_sync(tree_out.data, voidptr(m.hc_slots.streams_f32), u64(tree_out.len) * 4)
 	for v in tree_out {
@@ -774,8 +774,8 @@ fn test_gpu_cross_phase_cuda_graph_lifecycle() {
 	assert total_diff_bits == 0
 
 	// Direct qwen4_layers.v helper coverage: run_linear_on_stream valid + nil guard
-	assert m_gr.run_linear_on_stream(m_gr.act.normed, LinearTensor{}, m_gr.act.q_buf, 1, m_gr.manifest.cfg.hidden_size, m_gr.manifest.cfg.hidden_size, m_gr.streams.compute) == cuda.es_err_invalid_arg
-	rc_lin := m_gr.run_linear_on_stream(m_gr.act.normed, LinearTensor{ w: m_gr.layer_weights[1].q_proj }, m_gr.act.q_buf, 1, m_gr.manifest.cfg.hidden_size, m_gr.manifest.cfg.hidden_size, m_gr.streams.compute)
+	assert m_gr.run_linear_on_stream(m_gr.act.normed, &LinearTensor{}, m_gr.act.q_buf, 1, m_gr.manifest.cfg.hidden_size, m_gr.manifest.cfg.hidden_size, m_gr.streams.compute) == cuda.es_err_invalid_arg
+	rc_lin := m_gr.run_linear_on_stream(m_gr.act.normed, &LinearTensor{ w: m_gr.layer_weights[1].q_proj }, m_gr.act.q_buf, 1, m_gr.manifest.cfg.hidden_size, m_gr.manifest.cfg.hidden_size, m_gr.streams.compute)
 	assert rc_lin == 0
 	assert cuda.stream_synchronize(m_gr.streams.compute) == 0
 

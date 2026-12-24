@@ -4,6 +4,7 @@ import cuda
 import math
 import os
 import strconv
+import substrate
 import sync
 
 pub const default_contexts = 6
@@ -880,13 +881,13 @@ pub fn effective_sealkv_max_splits(cfg RuntimeConfig) i32 {
 	return i32(0)
 }
 
-fn sync_cuda_atomics(cfg RuntimeConfig) {
+fn sync_cuda_atomics(cfg &RuntimeConfig) {
 	cuda.set_prefill_nvfp4_enabled(if cfg.prefill_nvfp4_enabled { 1 } else { 0 })
 	cuda.set_moe_ballot_verify_enabled(if cfg.moe_ballot_verify_enabled { 1 } else { 0 })
 	cuda.set_nvfp4_4over6_enabled(if cfg.nvfp4_4over6_enabled { 1 } else { 0 })
 	cuda.set_moe_lda_enabled(if cfg.moe_lda_enabled { 1 } else { 0 })
 	cuda.set_pdl_enabled(if cfg.pdl_enabled { 1 } else { 0 })
-	cuda.set_sealkv_max_splits(effective_sealkv_max_splits(cfg))
+	cuda.set_sealkv_max_splits(effective_sealkv_max_splits(*cfg))
 	cuda.set_deterministic_mode(cfg.deterministic)
 }
 
@@ -958,7 +959,7 @@ pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
 	validate_config(next)!
 	next.epoch = s.cfg.epoch + 1
 	s.cfg = next
-	sync_cuda_atomics(next)
+	sync_cuda_atomics(&next)
 	return s.cfg.epoch
 }
 
@@ -1164,9 +1165,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'moe_lda_enabled' {
 			cfg.moe_lda_enabled = parse_bool(val, key)!
 		}
-		'ple_gpu_resident' {
-			cfg.ple_gpu_resident = parse_bool(val, key)!
-		}
 		'gdn_state_ef_enabled' {
 			cfg.gdn_state_ef_enabled = parse_bool(val, key)!
 		}
@@ -1185,9 +1183,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'dual_stream_dma' {
 			cfg.dual_stream_dma = parse_bool(val, key)!
 		}
-		'ple_markov_pref' {
-			cfg.ple_markov_pref = parse_bool(val, key)!
-		}
 		'moe_conf_topk' {
 			cfg.moe_conf_topk = parse_bool(val, key)!
 		}
@@ -1201,19 +1196,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'graph_buckets' {
 			cfg.graph_buckets = parse_buckets(val)!
 		}
-		'disk_tier_limit_gb' {
-			gb := parse_desc_int(val, key)!
-			cfg.disk_tier_limit_gb = gb
-			cfg.disk_cache_mb = gb * 1024
-		}
-		'disk_cache_mb' {
-			mb := parse_desc_int(val, key)!
-			cfg.disk_cache_mb = mb
-			cfg.disk_tier_limit_gb = (mb + 1023) / 1024
-		}
-		'sysmem_kv_mb' {
-			cfg.sysmem_kv_mb = parse_desc_int(val, key)!
-		}
 		'ev_draft_enabled' {
 			cfg.ev_draft_enabled = parse_bool(val, key)!
 		}
@@ -1225,10 +1207,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'sloweave_target_itl_ms' {
 			cfg.sloweave_target_itl_ms = parse_desc_int(val, key)!
-		}
-		'vram_reserve_gib' {
-			f := parse_desc_float(val, key)!
-			cfg.vram_reserve_gib = f
 		}
 		'recurrent_checkpoint_interval_pp' {
 			cfg.recurrent_checkpoint_interval_pp = parse_desc_int(val, key)!
@@ -1317,21 +1295,15 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.metrics_token = val.trim_space()
 		}
 		'allowed_cidrs' {
-			cfg.allowed_cidrs = val.trim_space()
+			trimmed := val.trim_space()
+			substrate.parse_cidr_list(trimmed) or {
+				return error(tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
+					'parse', '{"type":"string"}'))
+			}
+			cfg.allowed_cidrs = trimmed
 		}
 		'otlp_endpoint' {
 			cfg.otlp_endpoint = val.trim_space()
-		}
-		'tui_sixel' {
-			cfg.tui_sixel = parse_bool(val, key)!
-		}
-		'ui_locale' {
-			v := val.trim_space().to_lower()
-			if v !in ['en', 'es', 'de', 'fr', 'ja'] {
-				return error(tag_violation('ui_locale must be en, es, de, fr, or ja: ${val}',
-					'ui_locale', 'enum_values', '{"enum_values":["en","es","de","fr","ja"]}'))
-			}
-			cfg.ui_locale = v
 		}
 		'gdn_state_fp32_mask' {
 			s := val.trim_space()
@@ -1445,15 +1417,22 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'swarm_dynamic_batch_enabled' {
 			cfg.swarm_dynamic_batch_enabled = parse_bool(val, key)!
 		}
+		'vram_reserve_gib' {
+			return error(tag_violation('boot-hard knob requires restart or POST /admin/reallocate: vram_reserve_gib',
+				key, 'boot_hard', '{}'))
+		}
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts',
 		'page_size',
-		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',
+		'ple_hot_rows', 'ple_markov_pref', 'ple_gpu_resident', 'disk_tier_limit_gb',
+		'disk_cache_mb', 'sysmem_kv_mb', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock',
+		'gdn_state_f16',
 		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'host_ram_reserve_mb', 'host_ram_limit_mb',
 		'vision_enabled', 'ngram_ram', 'warmup',
 		'loop_overlay_path', 'kva_split_layer', 'lora_spec', 'abl_proj_path', 'draft_model_dir',
 		'dflash_model_dir', 'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec',
 		'pooling_mode', 'fault_log_path', 'request_log_path', 'request_log_max_mb', 'demo_tiny',
-		'tls_cert_path', 'tls_key_path', 'usage_json_path', 'lifeline_ppid', 'ledger_path' {
+		'tls_cert_path', 'tls_key_path', 'usage_json_path', 'tui_sixel', 'ui_locale',
+		'lifeline_ppid', 'ledger_path' {
 			return error(tag_violation('boot-hard knob requires restart: ${key}', key,
 				'boot_hard', '{}'))
 		}

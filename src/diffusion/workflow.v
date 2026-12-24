@@ -341,7 +341,7 @@ fn validate_lora_unit(u LoraUnit) ! {
 	}
 }
 
-fn validate_workflow_stage(stage WorkflowStage, arch DiffusionArch, stride int, has_image bool, has_mask bool) ! {
+fn validate_workflow_stage(stage &WorkflowStage, arch DiffusionArch, stride int, has_image bool, has_mask bool) ! {
 	if stage.width <= 0 || stage.height <= 0 {
 		return error('stage dimensions must be positive, got ${stage.width}x${stage.height}')
 	}
@@ -378,7 +378,7 @@ fn validate_workflow_stage(stage WorkflowStage, arch DiffusionArch, stride int, 
 	}
 }
 
-fn validate_and_finalize_workflow(req ImageGenRequest, arch DiffusionArch, has_image bool, has_mask bool, default_kind StageKind, default_denoise f32) !WorkflowPlan {
+fn validate_and_finalize_workflow(req &ImageGenRequest, arch DiffusionArch, has_image bool, has_mask bool, default_kind StageKind, default_denoise f32) !WorkflowPlan {
 	cleaned_prompt, prompt_loras := extract_prompt_loras(req.prompt)
 	merged_loras := merge_lora_units(req.loras, prompt_loras)
 	for lu in merged_loras {
@@ -398,8 +398,8 @@ fn validate_and_finalize_workflow(req ImageGenRequest, arch DiffusionArch, has_i
 	if req.n < 1 || req.n > 16 {
 		return error('n must be in [1, 16], got ${req.n}')
 	}
-	validate_guidance_params(&req)!
-	validate_cache_and_attn_params(&req)!
+	validate_guidance_params(req)!
+	validate_cache_and_attn_params(req)!
 	for a in req.t2i_adapters {
 		validate_adapter_spec(a, 't2i_adapter')!
 	}
@@ -490,7 +490,7 @@ fn validate_and_finalize_workflow(req ImageGenRequest, arch DiffusionArch, has_i
 		// or allow caller-defined pipeline validation if later stage follows txt2img.
 		stage_has_img := has_image || final_stages.len > 0
 		stage_has_mask := has_mask || (s.kind == .inpaint && final_stages.len > 0 && req.stages.len > 0)
-		validate_workflow_stage(normalized, arch, stride, stage_has_img, stage_has_mask)!
+		validate_workflow_stage(&normalized, arch, stride, stage_has_img, stage_has_mask)!
 		final_stages << normalized
 	}
 
@@ -626,12 +626,12 @@ pub fn (p WorkflowPlan) with_rescale_phi(phi f32) !WorkflowPlan {
 // build_workflow_plan normalizes flat requests, named presets, or explicit
 // multi-stage pipelines into a single validated stateless WorkflowPlan.
 pub fn build_workflow_plan(req ImageGenRequest, arch DiffusionArch) !WorkflowPlan {
-	return validate_and_finalize_workflow(req, arch, false, false, .txt2img, f32(1.0))
+	return validate_and_finalize_workflow(&req, arch, false, false, .txt2img, f32(1.0))
 }
 
 // build_edit_workflow_plan normalizes img2img and inpaint edit requests through
 // the same canonical workflow validator as build_workflow_plan.
-pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !WorkflowPlan {
+pub fn build_edit_workflow_plan(req &ImageEditRequest, arch DiffusionArch) !WorkflowPlan {
 	if req.image_b64.trim_space().len == 0 {
 		return error('image edit request requires non-empty image_b64')
 	}
@@ -684,7 +684,7 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 	// verbatim (supports distilled SD1.5/SDXL CFG 1.8..2.5 and subtle strength 0.20..0.30).
 	has_mask := req.mask_b64.trim_space().len > 0
 	default_kind := if has_mask { StageKind.inpaint } else { StageKind.img2img }
-	plan := validate_and_finalize_workflow(req.base, arch, true, has_mask, default_kind,
+	plan := validate_and_finalize_workflow(&req.base, arch, true, has_mask, default_kind,
 		req.strength)!
 	eff_refs := if req.reference_images_b64.len > 0 {
 		req.reference_images_b64.clone()

@@ -1014,7 +1014,7 @@ fn sd35_controlnet_residuals_gpu(cfg &Sd35Config, cn &GpuSd35ControlNet, mut sco
 
 // gpu_sd35_forward_with_scope executes full-graph BF16 SD3.5 MMDiT velocity prediction
 // using a caller-owned reusable GpuBufScope bump arena so denoising loops avoid per-step alloc/free.
-fn gpu_sd35_forward_with_scope(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params GpuSd35ForwardParams, stream cuda.Stream) ! {
+fn gpu_sd35_forward_with_scope(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuBufScope, params &GpuSd35ForwardParams, stream cuda.Stream) ! {
 	cfg.validate()!
 	if params.d_latent == unsafe { nil } || params.d_context == unsafe { nil }
 		|| params.d_pooled == unsafe { nil } || params.d_out_vel == unsafe { nil } {
@@ -1155,7 +1155,7 @@ fn gpu_sd35_forward_with_scope(cfg &Sd35Config, mut w GpuModelWeights, mut scope
 			if cn_res_list[ui].len <= bi {
 				continue
 			}
-			eff_w := controlnet_effective_weight(unit, params.step_frac, bi, cfg.depth)
+			eff_w := controlnet_effective_weight(&unit, params.step_frac, bi, cfg.depth)
 			if eff_w == 0.0 {
 				continue
 			}

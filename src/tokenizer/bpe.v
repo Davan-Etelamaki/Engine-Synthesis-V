@@ -356,6 +356,14 @@ fn index_added_tokens(added map[string]u32) map[u8][]string {
 	return by_first
 }
 
+fn bpe_byte_hex_token(b int) string {
+	return '<0x${b:02X}>'
+}
+
+fn bpe_warn_missing_byte(b u8, hex_tok string) {
+	eprintln('[bpe] WARNING: missing byte token for 0x${b:02X} (${hex_tok}) in vocab')
+}
+
 pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens map[string]u32) BpeTokenizer {
 	b2r, r2b := build_byte_unicode()
 	mut v := vocab.clone()
@@ -413,7 +421,7 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 			byte_id[b_int] = id
 			has_byte_id[b_int] = true
 		} else {
-			hex_tok := '<0x${b_int:02X}>'
+			hex_tok := bpe_byte_hex_token(b_int)
 			if bid := v[hex_tok] {
 				byte_id[b_int] = bid
 				has_byte_id[b_int] = true
@@ -697,11 +705,11 @@ fn (t &BpeTokenizer) word_to_initial_ids(w string) []u32 {
 				ids << id
 			} else {
 				// Byte fallback (<0xNN>) if vocab omits GPT-2 byte-unicode piece.
-				hex_tok := '<0x${b:02X}>'
+				hex_tok := bpe_byte_hex_token(int(b))
 				if bid := t.vocab[hex_tok] {
 					ids << bid
 				} else {
-					eprintln('[bpe] WARNING: missing byte token for 0x${b:02X} (${hex_tok}) in vocab')
+					bpe_warn_missing_byte(b, hex_tok)
 				}
 			}
 		}
@@ -739,12 +747,12 @@ fn (t &BpeTokenizer) word_to_initial_ids_short(w string, mut out [16]u32) int {
 				n++
 			} else {
 				// Byte fallback (<0xNN>) if vocab omits GPT-2 byte-unicode piece.
-				hex_tok := '<0x${b:02X}>'
+				hex_tok := bpe_byte_hex_token(int(b))
 				if bid := t.vocab[hex_tok] {
 					out[n] = bid
 					n++
 				} else {
-					eprintln('[bpe] WARNING: missing byte token for 0x${b:02X} (${hex_tok}) in vocab')
+					bpe_warn_missing_byte(b, hex_tok)
 				}
 			}
 		}
@@ -1144,7 +1152,7 @@ pub fn (t &BpeTokenizer) encode_segments(segs []EncodeSegment) []u32 {
 	}
 	if cb := t.on_ngram_24head_rows {
 		ncfg := t.ngram_24head_cfg or { default_ngram_24head_config(u32(t.vocab.len)) }
-		if rows := compute_ngram_24head_row_ids(ids, ncfg) {
+		if rows := compute_ngram_24head_row_ids(ids, &ncfg) {
 			cb(rows)
 		}
 	}
@@ -1160,6 +1168,7 @@ pub fn (t &BpeTokenizer) decode(ids []u32) string {
 	use_arena := t.decode_off.len > 0 && t.decode_len.len == t.decode_off.len
 	if use_arena {
 		mut sb := strings.new_builder(ids.len * 4)
+		mut tmp := []u8{cap: 64}
 		for id in ids {
 			idx := int(id)
 			if idx >= 0 && idx < t.decode_off.len {
@@ -1178,7 +1187,7 @@ pub fn (t &BpeTokenizer) decode(ids []u32) string {
 				sb.write_string(tok)
 				continue
 			}
-			mut tmp := []u8{cap: tok.len}
+			tmp.clear()
 			t.decode_token_bytes(tok, mut tmp)
 			if tmp.len > 0 {
 				unsafe { sb.write_ptr(tmp.data, tmp.len) }

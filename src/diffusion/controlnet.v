@@ -36,7 +36,7 @@ pub fn compatible_controlnet_kind(arch DiffusionArch) ControlNetKind {
 // effective_canny_thresholds resolves the canonical [0.0, 1.0] Canny thresholds
 // for unit, honoring preprocessor_low/preprocessor_high when > 0 (and scaling
 // both values together by 1/255 when either is in (1.0, 255.0]).
-pub fn effective_canny_thresholds(unit ControlNetUnit) (f32, f32) {
+pub fn effective_canny_thresholds(unit &ControlNetUnit) (f32, f32) {
 	raw_low := if unit.preprocessor_low > 0.0 { unit.preprocessor_low } else { unit.low_thresh }
 	raw_high := if unit.preprocessor_high > 0.0 { unit.preprocessor_high } else { unit.high_thresh }
 	if (raw_low > 1.0 && raw_low <= 255.0) || (raw_high > 1.0 && raw_high <= 255.0) {
@@ -77,7 +77,7 @@ pub fn validate_controlnet_unit(unit ControlNetUnit, arch DiffusionArch) ! {
 		return error('controlnet blur_radius must be >= 0, got ${unit.blur_radius}')
 	}
 	if unit.preprocessor == .canny {
-		low, high := effective_canny_thresholds(unit)
+		low, high := effective_canny_thresholds(&unit)
 		if !is_finite_f32(low) || !is_finite_f32(high) || low < 0.0 || high > 1.0 || high < low {
 			return error('invalid canny thresholds [${low}, ${high}]')
 		}
@@ -86,7 +86,7 @@ pub fn validate_controlnet_unit(unit ControlNetUnit, arch DiffusionArch) ! {
 
 // controlnet_timestep_envelope evaluates the per-step schedule envelope in [0.0, 1.0]
 // for unit at normalized denoising step step_frac.
-fn controlnet_timestep_envelope(unit ControlNetUnit, step_frac f32) f32 {
+fn controlnet_timestep_envelope(unit &ControlNetUnit, step_frac f32) f32 {
 	if !is_finite_f32(step_frac) || !is_finite_f32(unit.guidance_start)
 		|| !is_finite_f32(unit.guidance_end) {
 		return 0.0
@@ -180,7 +180,7 @@ fn clamp_unit_f32(v f32) f32 {
 
 // controlnet_effective_weight computes the effective residual scale for a ControlNet
 // unit at normalized denoising step step_frac and transformer/UNet block index.
-pub fn controlnet_effective_weight(unit ControlNetUnit, step_frac f32, block_index int, total_blocks int) f32 {
+pub fn controlnet_effective_weight(unit &ControlNetUnit, step_frac f32, block_index int, total_blocks int) f32 {
 	if !unit.enabled || !is_finite_f32(unit.weight) || !is_finite_f32(step_frac)
 		|| unit.weight <= 0.0 {
 		return 0.0
@@ -222,7 +222,7 @@ fn resolve_multi_branch_weights(units []ControlNetUnit, step_frac f32, block_ind
 	mut weights := []f32{len: units.len}
 	mut total := f32(0.0)
 	for i, u in units {
-		w := controlnet_effective_weight(u, step_frac, block_index, total_blocks)
+		w := controlnet_effective_weight(&u, step_frac, block_index, total_blocks)
 		weights[i] = w
 		total += w
 	}
@@ -250,7 +250,7 @@ pub fn schedule_controlnets_for_step(units []ControlNetUnit, arch DiffusionArch,
 		eff := if units.len >= 2 {
 			resolved[i]
 		} else {
-			controlnet_effective_weight(u, step_frac, block_index, total_blocks)
+			controlnet_effective_weight(&u, step_frac, block_index, total_blocks)
 		}
 		out << ControlNetSchedule{
 			model:            u.model

@@ -38,9 +38,9 @@ fn test_jev_score_matches_calibrated_model_math() {
 		tool_arg_variants: 1
 		others_unique:     0
 	}
-	p_stuck := jev_score(f_stuck)
+	p_stuck := jev_score(&f_stuck)
 	assert p_stuck > 0.95
-	assert jev_verdict(f_stuck) == 'block'
+	assert jev_verdict(&f_stuck) == 'block'
 
 	// Healthy progressing poll: high distinct, others_unique=1, no errors.
 	f_poll := JevFeatures{
@@ -55,9 +55,9 @@ fn test_jev_score_matches_calibrated_model_math() {
 		tool_arg_variants: 1
 		others_unique:     1
 	}
-	p_poll := jev_score(f_poll)
+	p_poll := jev_score(&f_poll)
 	assert p_poll < 0.15
-	assert jev_verdict(f_poll) == 'pass'
+	assert jev_verdict(&f_poll) == 'pass'
 
 	// Exact analytic check for a known feature vector.
 	f_mid := JevFeatures{
@@ -72,7 +72,7 @@ fn test_jev_score_matches_calibrated_model_math() {
 		tool_arg_variants: 1
 		others_unique:     1
 	}
-	p_mid := jev_score(f_mid)
+	p_mid := jev_score(&f_mid)
 	assert p_mid > 0.0 && p_mid < 1.0
 	assert !math.is_nan(p_mid)
 }
@@ -292,7 +292,7 @@ fn test_holtzman_degradation_axes_and_fullwidth_folding() {
 	]
 	feats := jev_extract_features(stuck_msgs, 10) or { panic('expected features') }
 	depths := jev_depth_scores(stuck_msgs)
-	leans := jev_filters(feats, depths)
+	leans := jev_filters(&feats, depths)
 	assert feats.reps >= 3
 	assert depths.len >= 1
 	assert leans.model == 'block'
@@ -304,28 +304,28 @@ fn test_holtzman_degradation_axes_and_fullwidth_folding() {
 		distinct:      4
 		reps:          0
 	}
-	assert jev_filters(f_others_only, []JevDepthScore{}).progress == 'defer'
+	assert jev_filters(&f_others_only, []JevDepthScore{}).progress == 'defer'
 
 	f_distinct_only := JevFeatures{
 		others_unique: 0
 		distinct:      5
 		reps:          0
 	}
-	assert jev_filters(f_distinct_only, []JevDepthScore{}).progress == 'defer'
+	assert jev_filters(&f_distinct_only, []JevDepthScore{}).progress == 'defer'
 
 	f_prog_pass := JevFeatures{
 		others_unique: 1
 		distinct:      5
 		reps:          0
 	}
-	assert jev_filters(f_prog_pass, []JevDepthScore{}).progress == 'pass'
+	assert jev_filters(&f_prog_pass, []JevDepthScore{}).progress == 'pass'
 
 	f_prog_block := JevFeatures{
 		others_unique: 0
 		distinct:      2
 		reps:          4
 	}
-	assert jev_filters(f_prog_block, []JevDepthScore{}).progress == 'block'
+	assert jev_filters(&f_prog_block, []JevDepthScore{}).progress == 'block'
 }
 
 fn test_loop_breaker_session_scoping_and_live_tail_reset() {

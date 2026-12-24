@@ -456,7 +456,7 @@ pub fn (d &FitqJsonDoc) obj_get(obj_idx int, key string) ?int {
 }
 
 // Parse a JSON integer (arbitrary-size safe) into i64, refusing overflow.
-pub fn fitq_json_i64(n FitqJsonNode) !i64 {
+pub fn fitq_json_i64(n &FitqJsonNode) !i64 {
 	if n.kind != .intv {
 		return error('FITQ header JSON: integer expected')
 	}
@@ -471,7 +471,7 @@ pub fn fitq_json_i64(n FitqJsonNode) !i64 {
 	return v
 }
 
-pub fn fitq_json_u64(n FitqJsonNode) !u64 {
+pub fn fitq_json_u64(n &FitqJsonNode) !u64 {
 	if n.kind != .intv || n.int_raw.starts_with('-') {
 		return error('FITQ header JSON: non-negative integer expected')
 	}

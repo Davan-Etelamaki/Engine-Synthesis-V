@@ -147,7 +147,7 @@ pub fn bound_reservoir_state_norm(mut state []f32, max_norm f32) f32 {
 	return max_norm
 }
 
-pub fn dispatch_givens_reservoir(args GivensReservoirArgs, stream cuda.Stream) int {
+pub fn dispatch_givens_reservoir(args &GivensReservoirArgs, stream cuda.Stream) int {
 	mut eff_global_scale := args.global_scale
 	if args.reservoir_weights.len > 0 && args.reservoir_dim > 0 {
 		mut w_buf := unsafe { args.reservoir_weights }
@@ -219,7 +219,7 @@ pub fn (m &Qwen4ExpModel) givens_reservoir_step_dispatch(rows int, seq_len int, 
 	} else {
 		0
 	}
-	_ = dispatch_givens_reservoir(GivensReservoirArgs{
+	_ = dispatch_givens_reservoir(&GivensReservoirArgs{
 		mode:       gr_mode
 		in_f16:     m.act.normed
 		out_f16:    m.act.hidden

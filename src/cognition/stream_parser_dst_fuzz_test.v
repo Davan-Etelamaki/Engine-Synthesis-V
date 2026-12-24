@@ -343,9 +343,16 @@ fn check_stream_invariants(seed u64, case_idx int, chunk_sz int, fc FuzzCase) {
 
 	content := content_sb.str()
 
-	// 1. Balanced is_start == is_end on tool_call_delta.
-	assert starts == ends, '${ctx} unbalanced tool_call_delta: starts=${starts} ends=${ends} stream_len=${fc.stream.len}'
-	assert active_depth == 0, '${ctx} non-zero active tool_call_delta depth=${active_depth}'
+	// 1. Balanced is_start == is_end on tool_call_delta for non-truncated streams;
+	// on EOF-truncated streams, Mistral v15 intentionally suppresses fabricated is_end: true
+	// for unparseable truncated JSON args (so at most 1 trailing call may remain open).
+	if fc.has_truncated {
+		assert starts >= ends && starts - ends <= 1, '${ctx} invalid truncated tool_call_delta balance: starts=${starts} ends=${ends} stream_len=${fc.stream.len}'
+		assert active_depth == starts - ends, '${ctx} inconsistent truncated active tool_call_delta depth=${active_depth} (starts=${starts} ends=${ends})'
+	} else {
+		assert starts == ends, '${ctx} unbalanced tool_call_delta: starts=${starts} ends=${ends} stream_len=${fc.stream.len}'
+		assert active_depth == 0, '${ctx} non-zero active tool_call_delta depth=${active_depth}'
+	}
 
 	// 2. Zero raw [TOOL_CALLS] leaked into content whenever is_start was emitted for that call.
 	for _, sname in start_names {

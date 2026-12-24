@@ -106,6 +106,14 @@ fn hex_nibble(c u8) ?u8 {
 	return none
 }
 
+fn unigram_err_expected_colon(ctx string, key string) IError {
+	return error('expected : after ${ctx}key ${key}')
+}
+
+fn unigram_err_expected_at(what string, pos int) IError {
+	return error('expected ${what} at ${pos}')
+}
+
 // Load a HuggingFace `tokenizer.json` with a SentencePiece Unigram `"model": { "vocab": [[piece, score], ...] }`.
 pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 	check_tokenizer_file_size(path)!
@@ -146,7 +154,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 		key := j.read_str()!
 		j.skip_ws()
 		if j.p >= j.s.len || j.s[j.p] != `:` {
-			return error('expected : after key ${key}')
+			return unigram_err_expected_colon('', key)
 		}
 		j.p++
 		if key == 'added_tokens' {
@@ -186,7 +194,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							ak := j.read_str()!
 							j.skip_ws()
 							if j.p >= j.s.len || j.s[j.p] != `:` {
-								return error('expected : after added_tokens key ${ak}')
+								return unigram_err_expected_colon('added_tokens ', ak)
 							}
 							j.p++
 							if ak == 'content' {
@@ -229,7 +237,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 				mk := j.read_str()!
 				j.skip_ws()
 				if j.p >= j.s.len || j.s[j.p] != `:` {
-					return error('expected : after model key ${mk}')
+					return unigram_err_expected_colon('model ', mk)
 				}
 				j.p++
 				if mk == 'vocab' {
@@ -251,19 +259,19 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 								continue
 							}
 							if j.s[j.p] != `[` {
-								return error('expected "[" for unigram vocab entry at ${j.p}')
+								return unigram_err_expected_at('"[" for unigram vocab entry', j.p)
 							}
 							j.p++
 							tok_str := j.read_str()!
 							j.skip_ws()
 							if j.p >= j.s.len || j.s[j.p] != `,` {
-								return error('expected "," after unigram token at ${j.p}')
+								return unigram_err_expected_at('"," after unigram token', j.p)
 							}
 							j.p++
 							score := j.read_f64()!
 							j.skip_ws()
 							if j.p >= j.s.len || j.s[j.p] != `]` {
-								return error('expected "]" after unigram score at ${j.p}')
+								return unigram_err_expected_at('"]" after unigram score', j.p)
 							}
 							j.p++
 							pieces << UnigramPiece{
@@ -291,7 +299,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							vk := j.read_str()!
 							j.skip_ws()
 							if j.p >= j.s.len || j.s[j.p] != `:` {
-								return error('expected : after vocab key ${vk}')
+								return unigram_err_expected_colon('vocab ', vk)
 							}
 							j.p++
 							vid := j.read_int()!
@@ -331,7 +339,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 									return error('unexpected EOF in unigram tokenizer.json merges pair')
 								}
 								if j.s[j.p] != `,` {
-									return error('expected "," in unigram merges pair at ${j.p}')
+									return unigram_err_expected_at('"," in unigram merges pair', j.p)
 								}
 								j.p++
 								r_str := j.read_str()!
@@ -340,7 +348,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 									return error('unexpected EOF in unigram tokenizer.json merges pair')
 								}
 								if j.s[j.p] != `]` {
-									return error('expected "]" in unigram merges pair at ${j.p}')
+									return unigram_err_expected_at('"]" in unigram merges pair', j.p)
 								}
 								j.p++
 								merges_l << l_str

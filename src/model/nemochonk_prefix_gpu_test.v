@@ -185,7 +185,7 @@ fn run_nc_dsa_page_roundtrip_case(use_fp8 bool) {
 	mdl.ensure_nemochonk_dsa_slot_cap(0, total_toks - 1) or { panic(err) }
 	mdl.ensure_nemochonk_pending_mtp_slot(0) or { panic(err) }
 
-	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(mdl.manifest.cfg, use_fp8)
+	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(&mdl.manifest.cfg, use_fp8)
 	kv_bytes := total_toks * int(kv_rb)
 	ik_bytes := total_toks * int(ik_rb)
 	mtp_rows_valid := total_toks - 1

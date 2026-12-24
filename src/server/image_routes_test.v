@@ -1195,12 +1195,12 @@ fn test_image_recommended_defaults_and_override_preservation() {
 	assert d_sd35_t.steps == 4 && d_sd35_t.cfg_scale == 1.0 && d_sd35_t.scheduler == .flow_match
 
 	// Verify shared JSON contract serializer output.
-	j_sd15 := recommended_defaults_json(d_sd15)
+	j_sd15 := recommended_defaults_json(&d_sd15)
 	assert j_sd15.contains('"width":512,"height":512,"steps":20,"cfg_scale":7.00')
 	assert j_sd15.contains('"sampler":"dpmpp_2m","scheduler":"karras","is_distilled":false')
 	assert j_sd15.contains('"native_base_px":512') && j_sd15.contains('"valid_schedulers":[')
 	assert j_sd15.contains('"supports_clip_skip":${d_sd15.supports_clip_skip}')
-	j_qwen_t := recommended_defaults_json(d_qwen_t)
+	j_qwen_t := recommended_defaults_json(&d_qwen_t)
 	assert j_qwen_t.contains('"steps":8,"cfg_scale":1.00')
 	assert j_qwen_t.contains('"scheduler":"flow_match_turbo","is_distilled":true')
 
@@ -1484,7 +1484,7 @@ fn test_image_preview_and_wave_params_roundtrip() {
 	assert req.color_match == 'histogram'
 	assert req.regional_zones.len == 1 && req.regional_zones[0].prompt == 'sky'
 
-	edit := apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
+	edit := apply_wave_opts_to_edit_req(&diffusion.ImageEditRequest{
 		base:      req
 		image_b64: 'x'
 	}, m) or { panic(err) }

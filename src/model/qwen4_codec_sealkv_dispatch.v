@@ -156,7 +156,7 @@ pub mut:
 	preserve_rms     bool
 }
 
-pub fn dispatch_quant_sealkv(args CodecQuantSealArgs, stream cuda.Stream) int {
+pub fn dispatch_quant_sealkv(args &CodecQuantSealArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -198,7 +198,7 @@ pub fn dispatch_quant_sealkv(args CodecQuantSealArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn dispatch_runtime_codec(args RuntimeCodecArgs, stream cuda.Stream) int {
+pub fn dispatch_runtime_codec(args &RuntimeCodecArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -246,7 +246,7 @@ pub fn dispatch_runtime_codec(args RuntimeCodecArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn dispatch_photon_qsa_loop(args PhotonQsaLoopArgs, stream cuda.Stream) int {
+pub fn dispatch_photon_qsa_loop(args &PhotonQsaLoopArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -312,18 +312,18 @@ pub fn (m &Qwen4ExpModel) codec_sealkv_step_dispatch(rows int, seq_len int, is_p
 	} else {
 		0
 	}
-	_ = dispatch_quant_sealkv(CodecQuantSealArgs{
+	_ = dispatch_quant_sealkv(&CodecQuantSealArgs{
 		mode:    quant_mode
 		x:       m.act.normed
 		y:       m.act.attn_out
 		out_f16: m.act.attn_out
 	}, m.streams.compute)
-	_ = dispatch_runtime_codec(RuntimeCodecArgs{
+	_ = dispatch_runtime_codec(&RuntimeCodecArgs{
 		mode:         codec_mode
 		transfer_sms: i32(4)
 		aux_sms:      i32(4)
 	}, m.streams.compute)
-	_ = dispatch_photon_qsa_loop(PhotonQsaLoopArgs{
+	_ = dispatch_photon_qsa_loop(&PhotonQsaLoopArgs{
 		mode:     photon_mode
 		q:        m.act.q_buf
 		k_fine:   m.kv_bufs.photon_fine_k_ring

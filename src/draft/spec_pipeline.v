@@ -301,7 +301,7 @@ pub:
 
 // run_bidir_markov_draft_step runs a single read-only prefix bidirectional draft block
 // with validated slot0-clean mask and top-256 factored Markov head update/proposal.
-pub fn run_bidir_markov_draft_step(cfg BidirMarkovStepConfig) !BidirMarkovStepResult {
+pub fn run_bidir_markov_draft_step(cfg &BidirMarkovStepConfig) !BidirMarkovStepResult {
 	mut st := new_bidir_prefix_draft_state(cfg.prefix_len, cfg.max_draft_k, cfg.mask_token_id)!
 	mask := st.begin_draft_block(cfg.anchor_token_id, cfg.block_k)!
 	validate_slot0_clean_bidir_mask(&mask)!
@@ -357,7 +357,7 @@ pub:
 
 // run_gdn_shortlist_draft_step executes a GDN replay ring step (push/commit/rollback/migrate)
 // together with dynamic draft shortlist ingestion and 4-stage radix Top-K selection.
-pub fn run_gdn_shortlist_draft_step(mut ring GdnReplayRing, cfg GdnShortlistStepConfig) GdnShortlistStepResult {
+pub fn run_gdn_shortlist_draft_step(mut ring GdnReplayRing, cfg &GdnShortlistStepConfig) GdnShortlistStepResult {
 	pushed := ring.push_spec_step(cfg.seq_pos, cfg.token_id, cfg.conv_sample)
 	committed := if pushed && !cfg.do_rollback {
 		ring.commit_up_to(cfg.accepted_pos)
@@ -422,7 +422,7 @@ pub:
 
 // run_hybrid_mtp_draft_step validates a virtual head-packed drafter KV plan, resolves the
 // requested draft head slot, evaluates adaptive-tau MTP continuation, and guards suffix grafting.
-pub fn run_hybrid_mtp_draft_step(cfg HybridMtpStepConfig) !HybridMtpStepResult {
+pub fn run_hybrid_mtp_draft_step(cfg &HybridMtpStepConfig) !HybridMtpStepResult {
 	plan := build_hybrid_drafter_kv_plan(cfg.target_attn_layers, cfg.target_kv_heads,
 		cfg.target_head_size, cfg.draft_kv_heads, cfg.draft_head_dim, cfg.elem_bytes)!
 	validate_hybrid_drafter_kv_plan(&plan)!
@@ -466,7 +466,7 @@ pub:
 
 // run_ncm_draft_step constructs the multiscale NCM schedule, executes residual VQ
 // encode/decode, builds the block-diagonal mask, and produces a coarse-to-fine draft proposal.
-pub fn run_ncm_draft_step(cfg NcmDraftStepConfig) !NcmDraftStepResult {
+pub fn run_ncm_draft_step(cfg &NcmDraftStepConfig) !NcmDraftStepResult {
 	sched := if cfg.levels.len > 0 {
 		new_ncm_level_schedule(cfg.levels, cfg.alpha)!
 	} else {
@@ -565,7 +565,7 @@ pub:
 // run_recgen_draft_step executes zero-MTP RecGen drafting including active-token dedup
 // bucketing, adaptive split-K planning, inter-pass norm tracking, verified-only ring KV,
 // fused HC RMSNorm, small-M GEMV, and horizontal feedback.
-pub fn run_recgen_draft_step(cfg RecGenStepConfig) !RecGenStepResult {
+pub fn run_recgen_draft_step(cfg &RecGenStepConfig) !RecGenStepResult {
 	dict := build_active_token_base_dict(cfg.context_tokens)!
 	buckets := partition_hot_cold_cta_buckets(&dict, cfg.max_hot_types, cfg.cold_types_per_cta)!
 	dedup_out, type_mass := compute_dedup_base_attention(&dict, cfg.query, cfg.base_keys,
@@ -676,7 +676,7 @@ pub fn run_lookup_session_splice(corpus []u32, verified_prefix []u32, neural_spi
 
 // run_sparse_rejection_step normalizes target logits via softmax_logits_f64 and executes
 // lossless sparse rejection verification over the batch.
-pub fn run_sparse_rejection_step(logits_rows [][]f64, temperature f64, inp SparseRejectionBatchInput) ![]SparseRejectionRowResult {
+pub fn run_sparse_rejection_step(logits_rows [][]f64, temperature f64, inp &SparseRejectionBatchInput) ![]SparseRejectionRowResult {
 	mut probs := []f64{cap: inp.target_probs.len}
 	if logits_rows.len > 0 {
 		for row in logits_rows {
@@ -686,7 +686,7 @@ pub fn run_sparse_rejection_step(logits_rows [][]f64, temperature f64, inp Spars
 		probs = inp.target_probs.clone()
 	}
 	batch_inp := SparseRejectionBatchInput{
-		...inp
+		...(*inp)
 		target_probs: probs
 	}
 	return sparse_rejection_verify_batch(batch_inp)

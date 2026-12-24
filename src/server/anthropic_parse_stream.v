@@ -240,6 +240,8 @@ fn parse_anthropic_tool_result_blocks(v json2.Any, role string, mut media []Medi
 						btype := (bm['type'] or { json2.Any('text') }).str()
 						if btype == 'text' {
 							sb.write_string((bm['text'] or { json2.Any('') }).str())
+						} else if is_audio_content_part_type(btype) {
+							return error('unsupported_feature: audio input (${btype}) is not supported')
 						} else if att := extract_media_attachment(bm) {
 							multimodal.validate_media_role(role)!
 							midx := media.len
@@ -521,7 +523,9 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 									}
 								}
 								else {
-									if att := extract_media_attachment(bm) {
+									if is_audio_content_part_type(btype) {
+										return error('unsupported_feature: audio input (${btype}) is not supported')
+									} else if att := extract_media_attachment(bm) {
 										multimodal.validate_media_role(role)!
 										midx := media.len
 										media << att
@@ -1000,7 +1004,7 @@ fn (s &StreamedToolArgState) cur_args_str() string {
 	return s.cur_args
 }
 
-fn advance_streamed_tool_arg(mut s StreamedToolArgState, td cognition.ToolCallDelta, schema string) string {
+fn advance_streamed_tool_arg(mut s StreamedToolArgState, td &cognition.ToolCallDelta, schema string) string {
 	if td.arg_key.len == 0 {
 		return ''
 	}
@@ -1089,7 +1093,7 @@ fn (mut s StreamedToolArgState) cur_v_clear() {
 	s.cur_val = ''
 }
 
-fn closing_tool_args_fragment(s StreamedToolArgState, schema string) string {
+fn closing_tool_args_fragment(s &StreamedToolArgState, schema string) string {
 	if s.cur_key.len == 0 || s.ignore_cur {
 		return '}'
 	}
@@ -1265,7 +1269,7 @@ fn (mut st ResponsesStreamState) close_active_tool_item(send_event fn (string, s
 		st.completed_items << ctc_item
 	} else {
 		mut cur_args := st.tc_args_sb.str()
-		close_frag := closing_tool_args_fragment(StreamedToolArgState{
+		close_frag := closing_tool_args_fragment(&StreamedToolArgState{
 			cur_key:      st.tc_cur_key
 			cur_val:      st.tc_cur_val
 			cur_args:     cur_args

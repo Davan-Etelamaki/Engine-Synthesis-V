@@ -389,7 +389,7 @@ pub mut:
 
 // Algorithm 1 helper: invert the tier load budget into an exact (h, d, x) split conserving
 // h + d + x == n with h >= reserve, given a precomputed (budget, s_star) prediction.
-fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget f64, s_star int, ml BraidTierBandwidthModel) BraidLayout {
+fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget f64, s_star int, ml &BraidTierBandwidthModel) BraidLayout {
 	n := if num_blocks > 0 { num_blocks } else { 0 }
 	min_h := if reserve_chunk_pages > 0 {
 		if reserve_chunk_pages < n { reserve_chunk_pages } else { n }
@@ -463,18 +463,18 @@ fn plan_braid_layout_with_budget(num_blocks int, reserve_chunk_pages int, budget
 }
 
 // Algorithm 1 (O(1) closed-form inversion): maximize SSD x, then DRAM d, conserving h + d + x == n and h >= reserve.
-pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reserve_chunk_pages int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml BraidTierBandwidthModel) BraidLayout {
+pub fn plan_braid_initial_layout_reserved(prefix_toks int, num_blocks int, reserve_chunk_pages int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml &BraidTierBandwidthModel) BraidLayout {
 	s_star := find_s_star(dist, rho)
 	budget := mc.predict_us(prefix_toks, s_star)
 	return plan_braid_layout_with_budget(num_blocks, reserve_chunk_pages, budget, s_star, ml)
 }
 
-pub fn plan_braid_initial_layout(prefix_toks int, num_blocks int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml BraidTierBandwidthModel) BraidLayout {
+pub fn plan_braid_initial_layout(prefix_toks int, num_blocks int, dist []SuffixBucket, rho f64, mc BraidComputeModel, ml &BraidTierBandwidthModel) BraidLayout {
 	return plan_braid_initial_layout_reserved(prefix_toks, num_blocks, 0, dist, rho, mc, ml)
 }
 
 // Eq. 5: E_{s ~ dist}[ max(0, T_load(h, d, x) - M_C(p, s)) ]
-pub fn braid_expected_stall_us(prefix_toks int, layout BraidLayout, dist []SuffixBucket, mc BraidComputeModel, ml BraidTierBandwidthModel) f64 {
+pub fn braid_expected_stall_us(prefix_toks int, layout BraidLayout, dist []SuffixBucket, mc BraidComputeModel, ml &BraidTierBandwidthModel) f64 {
 	t_load := ml.layout_load_us(layout.hbm_blocks, layout.dram_blocks, layout.ssd_blocks)
 	if t_load <= 0.0 || dist.len == 0 {
 		return 0.0
@@ -491,7 +491,7 @@ pub fn braid_expected_stall_us(prefix_toks int, layout BraidLayout, dist []Suffi
 
 // Algorithm 2: tail-to-head HBM->DRAM and DRAM->SSD marginal stall penalties pi.
 // Each step is the canonical single-step marginal penalty applied to the layout reached so far.
-pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dist []SuffixBucket, mc BraidComputeModel, ml BraidTierBandwidthModel) []f64 {
+pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dist []SuffixBucket, mc BraidComputeModel, ml &BraidTierBandwidthModel) []f64 {
 	h := if layout.hbm_blocks > 0 { layout.hbm_blocks } else { 0 }
 	d := if layout.dram_blocks > 0 { layout.dram_blocks } else { 0 }
 	x := if layout.ssd_blocks > 0 { layout.ssd_blocks } else { 0 }
@@ -514,7 +514,7 @@ pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dis
 
 	// HBM -> DRAM tail-to-head marginal stall penalty
 	for k := 1; k <= h; k++ {
-		penalties[h - k] = braid_single_step_eviction_penalty(entry, .vram, mc, ml)
+		penalties[h - k] = braid_single_step_eviction_penalty(&entry, .vram, mc, ml)
 		entry.layout.hbm_blocks--
 		entry.layout.dram_blocks++
 	}
@@ -523,7 +523,7 @@ pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dis
 	entry.layout.hbm_blocks = h
 	entry.layout.dram_blocks = d
 	for k := 1; k <= d; k++ {
-		penalties[h + d - k] = braid_single_step_eviction_penalty(entry, .ram, mc, ml)
+		penalties[h + d - k] = braid_single_step_eviction_penalty(&entry, .ram, mc, ml)
 		entry.layout.dram_blocks--
 		entry.layout.ssd_blocks++
 	}
@@ -533,7 +533,7 @@ pub fn compute_braid_eviction_penalties(prefix_toks int, layout BraidLayout, dis
 
 // Single-step marginal stall penalty (O(|D|)) for evicting the next tail block
 // from from_tier (.vram -> .ram or .ram -> .disk).
-pub fn braid_single_step_eviction_penalty(entry BraidRequestEntry, from_tier PageLocation, mc BraidComputeModel, ml BraidTierBandwidthModel) f64 {
+pub fn braid_single_step_eviction_penalty(entry &BraidRequestEntry, from_tier PageLocation, mc BraidComputeModel, ml &BraidTierBandwidthModel) f64 {
 	h := if entry.layout.hbm_blocks > 0 { entry.layout.hbm_blocks } else { 0 }
 	d := if entry.layout.dram_blocks > 0 { entry.layout.dram_blocks } else { 0 }
 	x := if entry.layout.ssd_blocks > 0 { entry.layout.ssd_blocks } else { 0 }
@@ -572,7 +572,7 @@ pub fn braid_single_step_eviction_penalty(entry BraidRequestEntry, from_tier Pag
 	return if delta > 0.0 { delta } else { 0.0 }
 }
 
-fn refresh_entry_penalties(mut entry BraidRequestEntry, mc BraidComputeModel, ml BraidTierBandwidthModel) {
+fn refresh_entry_penalties(mut entry BraidRequestEntry, mc BraidComputeModel, ml &BraidTierBandwidthModel) {
 	penalties := compute_braid_eviction_penalties(entry.prefix_toks, entry.layout, entry.dist, mc, ml)
 	h := if entry.layout.hbm_blocks > 0 { entry.layout.hbm_blocks } else { 0 }
 	d := if entry.layout.dram_blocks > 0 { entry.layout.dram_blocks } else { 0 }
@@ -648,9 +648,9 @@ pub fn (mut mgr BraidKvManager) register_request(req_id string, prefix_toks int,
 	budget_us, s_star := mgr.predictor.predict_budget_us(prefix_toks, tool_keys, rho, mgr.mc)
 	dist := mgr.predictor.predict_distribution(tool_keys)
 	mut layout := if mgr.reserve_chunk_pages > 0 {
-		plan_braid_layout_with_budget(num_blocks, mgr.reserve_chunk_pages, budget_us, s_star, mgr.ml)
+		plan_braid_layout_with_budget(num_blocks, mgr.reserve_chunk_pages, budget_us, s_star, &mgr.ml)
 	} else {
-		plan_braid_initial_layout(prefix_toks, num_blocks, dist, rho, mgr.mc, mgr.ml)
+		plan_braid_initial_layout(prefix_toks, num_blocks, dist, rho, mgr.mc, &mgr.ml)
 	}
 	if mgr.observed_hbm_capacity > 0 {
 		// Capacity-aware placement: the live HBM page-table capacity is observed through
@@ -677,7 +677,7 @@ pub fn (mut mgr BraidKvManager) register_request(req_id string, prefix_toks int,
 		last_access:      mgr.clock
 		shared_ref_count: 1
 	}
-	refresh_entry_penalties(mut entry, mgr.mc, mgr.ml)
+	refresh_entry_penalties(mut entry, mgr.mc, &mgr.ml)
 	mgr.requests[req_id] = entry
 	mgr.total_hbm_blocks += layout.hbm_blocks
 	mgr.total_dram_blocks += layout.dram_blocks
@@ -731,7 +731,7 @@ pub fn (mut m BraidKvManager) promote_request(req_id string, promoted_blocks int
 	m.total_hbm_blocks += total_promoted
 	m.clock++
 	entry.last_access = m.clock
-	refresh_entry_penalties(mut entry, m.mc, m.ml)
+	refresh_entry_penalties(mut entry, m.mc, &m.ml)
 	m.requests[req_id] = entry
 	return total_promoted
 }
@@ -797,7 +797,7 @@ pub fn (mut mgr BraidKvManager) select_eviction(from_tier PageLocation) ?BraidEv
 		mgr.total_dram_blocks--
 		mgr.total_ssd_blocks++
 	}
-	refresh_entry_penalties(mut updated, mgr.mc, mgr.ml)
+	refresh_entry_penalties(mut updated, mgr.mc, &mgr.ml)
 	mgr.requests[best_req] = updated
 
 	return BraidEvictionCandidate{

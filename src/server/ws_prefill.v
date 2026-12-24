@@ -75,8 +75,8 @@ pub fn handle_ws_prefill_message(mut h Handler, payload string) string {
 			enable_thinking: false
 			passes:          1
 		}
-		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(stable, params, loop_dec, false, '', '',
-			RequestForwardExtras{
+		_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(stable, &params, loop_dec, false, '', '',
+			&RequestForwardExtras{
 				request_id: h.next_req_id('prefill')
 			})
 		if fin != 'overloaded' {
@@ -97,10 +97,13 @@ pub fn handle_ws_prefill_message(mut h Handler, payload string) string {
 // handles incremental {"type":"prefill","prompt":"..."} frames by warming KV/RadixTree
 // via a 1-token scheduled prefill, and streams live deltas for {"type":"commit",...}.
 fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.BufferedReader, mut conn net.TcpConn) {
-	ws_key := req.header.get_custom('Sec-WebSocket-Key') or { '' }
+	ws_key := header_get_custom_opt(req.header, 'Sec-WebSocket-Key')
 	accept := ws_accept_key(ws_key)
 	handshake := 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n'
-	conn.write_string(handshake) or { return }
+	_ = conn.write_string(handshake) or {
+		eprintln('[ws_prefill] warning: websocket handshake write failed: ${err}')
+		return
+	}
 	conn.set_write_timeout(ws_write_timeout)
 	conn.set_read_timeout(ws_idle_read_timeout)
 
@@ -223,8 +226,8 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 					enable_thinking: false
 					passes:          1
 				}
-				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prefill_target, params, loop_dec,
-					false, '', '', RequestForwardExtras{
+				_, _, _, _, _, fin, _ := h.run_scheduled_request_opts(prefill_target, &params, loop_dec,
+					false, '', '', &RequestForwardExtras{
 						request_id: h.next_req_id('wsprefill')
 					})
 				if fin == 'overloaded' {
@@ -289,8 +292,8 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 				}
 				return sess.write_text_frame(mut conn_ptr, '{"type":"commit.delta","content":${jstr(d.content)},"reasoning":${jstr(d.reasoning)}}')
 			}
-			p_toks, c_toks, _, _, fin, _ := h.stream_scheduled_request_opts(commit_prompt, params,
-				loop_dec, false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
+			p_toks, c_toks, _, _, fin, _ := h.stream_scheduled_request_opts(commit_prompt, &params,
+				loop_dec, false, tools_json, response_format_json, &fwd_extras, on_start, on_delta)
 			if fin == 'overloaded' {
 				sess.send_error_checked(mut conn, 503, 'overloaded', 'Scheduler queue/batch capacity exceeded', '')
 				continue

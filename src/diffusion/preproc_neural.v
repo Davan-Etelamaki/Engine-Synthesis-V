@@ -630,14 +630,14 @@ pub struct DepthModelWeights {
 }
 
 // load_depth_weights loads and strictly validates a vision-transformer multi-scale depth model.
-pub fn load_depth_weights(path string, cfg DepthVitConfig) !DepthModelWeights {
+pub fn load_depth_weights(path string, cfg &DepthVitConfig) !DepthModelWeights {
 	if cfg.patch_size <= 0 || cfg.embed_dim <= 0 || cfg.num_heads <= 0
 		|| cfg.embed_dim % cfg.num_heads != 0 || cfg.mlp_dim <= 0 || cfg.num_layers <= 0
 		|| cfg.fusion_dim < 4 || cfg.base_grid_h <= 0 || cfg.base_grid_w <= 0
 		|| (cfg.readout_mode != 'project' && cfg.readout_mode != 'add' && cfg.readout_mode != 'ignore') {
 		return error('load_depth_weights: invalid DepthVitConfig')
 	}
-	depth_norm_params(&cfg)!
+	depth_norm_params(cfg)!
 	for i in 0 .. 4 {
 		if cfg.hook_layers[i] < 0 || cfg.hook_layers[i] >= cfg.num_layers
 			|| cfg.reassemble_dims[i] <= 0 {
@@ -709,7 +709,7 @@ pub fn load_depth_weights(path string, cfg DepthVitConfig) !DepthModelWeights {
 		}
 	}
 	return DepthModelWeights{
-		cfg:           cfg
+		cfg:           *cfg
 		patch_embed:   pn_load_conv(&hdr, 'backbone.patch_embed', 3, d, ps, ps, 0, 1, true, false)!
 		cls_token:     pn_load_tensor(&hdr, 'backbone.cls_token', [i64(1), i64(d)])!
 		pos_embed:     pn_load_tensor(&hdr, 'backbone.pos_embed', [

@@ -416,7 +416,7 @@ pub fn validate_segformer_model_header(path string) ! {
 }
 
 // load_segformer_b0_weights_with_config strictly loads SegFormer-B0 weights matching cfg.
-pub fn load_segformer_b0_weights_with_config(path string, cfg SegFormerB0Config) !SegFormerB0Weights {
+pub fn load_segformer_b0_weights_with_config(path string, cfg &SegFormerB0Config) !SegFormerB0Weights {
 	if cfg.mlp_ratio <= 0 || cfg.dec_dim <= 0 || cfg.num_classes <= 0 || cfg.num_classes > 150
 		|| !is_finite_f32(cfg.eps) || cfg.eps <= 0.0 {
 		return error('load_segformer_b0_weights: invalid SegFormerB0Config')
@@ -493,7 +493,7 @@ pub fn load_segformer_b0_weights_with_config(path string, cfg SegFormerB0Config)
 		in_c = d
 	}
 	return SegFormerB0Weights{
-		cfg:    cfg
+		cfg:    *cfg
 		stages: stages
 		dec_c:  dec_c
 		fuse:   pn_load_conv(&hdr, 'dec.fuse', 4 * cfg.dec_dim, cfg.dec_dim, 1, 1, 0, 1, true,
@@ -505,7 +505,8 @@ pub fn load_segformer_b0_weights_with_config(path string, cfg SegFormerB0Config)
 
 // load_segformer_b0_weights loads canonical SegFormer-B0 ADE20K weights from safetensors.
 pub fn load_segformer_b0_weights(path string) !SegFormerB0Weights {
-	return load_segformer_b0_weights_with_config(path, segformer_b0_ade20k_config())
+	cfg := segformer_b0_ade20k_config()
+	return load_segformer_b0_weights_with_config(path, &cfg)
 }
 
 fn segformer_block_forward(tokens []f32, h int, w int, dim int, num_heads int, sr_ratio int, blk &SfBlock, eps f32) ![]f32 {

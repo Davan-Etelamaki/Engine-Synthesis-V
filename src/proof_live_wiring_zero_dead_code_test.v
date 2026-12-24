@@ -320,10 +320,68 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 		method: .post
 		url:    '/mcp'
 		header: http.new_header(key: .authorization, value: 'Bearer test-key')
-		data:   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"esv_csr_search","arguments":{"query":"paged attention","passages":["paged attention kv cache","weather forecast tomorrow"],"top_k":1}}}'
+		data:   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"esv_csr_search","arguments":{"query":"paged attention","passages":["paged attention kv cache","weather forecast tomorrow"],"top_k":1,"dimensions":128}}}'
 	}
+	// Fail-closed check: bare handler without an embedding model must return embedding_model_unavailable.
+	mcp_fail := h.handle_mcp(mcp_req)
+	assert mcp_fail.status_code == 200 && mcp_fail.body.contains('"isError":true')
+		&& mcp_fail.body.contains('embedding_model_unavailable')
+
+	// Positive check: attach a live EmbeddingGemma-2 engine and verify real CSR beam search.
+	mut eg2_pieces := []tokenizer.UnigramPiece{cap: 16}
+	for tok_s in ['<pad>', '<eos>', '<bos>', '<unk>', 'paged', 'attention', 'kv', 'cache', 'weather',
+		'forecast', 'tomorrow', 'query', 'text', 'title', 'none', ' '] {
+		eg2_pieces << tokenizer.UnigramPiece{
+			token: tok_s
+			score: -1.0
+		}
+	}
+	eg2_tok := tokenizer.new_unigram_tokenizer_from_pieces(eg2_pieces)
+	mut eg2_emb := []f32{len: eg2_pieces.len * model.eg2_hidden_size}
+	for r := 0; r < eg2_pieces.len; r++ {
+		for c := 0; c < model.eg2_hidden_size; c++ {
+			eg2_emb[r * model.eg2_hidden_size + c] = f32(((r + 1) * 37 + (c + 1) * 17) % 97 - 48) * 0.01
+		}
+	}
+	eg2_hdim := model.eg2_head_dim(0)
+	eg2_nkv := model.eg2_num_kv_heads(0)
+	eg2_qdim := 4 * eg2_hdim
+	eg2_kvdim := eg2_nkv * eg2_hdim
+	mut eg2_lw := model.Eg2LayerWeights{
+		input_layernorm:            []f32{len: model.eg2_hidden_size}
+		post_attention_layernorm:   []f32{len: model.eg2_hidden_size}
+		pre_feedforward_layernorm:  []f32{len: model.eg2_hidden_size}
+		post_feedforward_layernorm: []f32{len: model.eg2_hidden_size}
+		q_norm:                     []f32{len: eg2_hdim}
+		k_norm:                     []f32{len: eg2_hdim}
+		q_proj:                     []f32{len: eg2_qdim * model.eg2_hidden_size}
+		k_proj:                     []f32{len: eg2_kvdim * model.eg2_hidden_size}
+		v_proj:                     []f32{len: eg2_kvdim * model.eg2_hidden_size}
+		o_proj:                     []f32{len: model.eg2_hidden_size * eg2_qdim}
+		gate_proj:                  []f32{len: model.eg2_intermediate * model.eg2_hidden_size}
+		up_proj:                    []f32{len: model.eg2_intermediate * model.eg2_hidden_size}
+		down_proj:                  []f32{len: model.eg2_hidden_size * model.eg2_intermediate}
+	}
+	for i in 0 .. eg2_kvdim {
+		eg2_lw.v_proj[i * model.eg2_hidden_size + i] = 1.0
+	}
+	for hi in 0 .. model.eg2_hidden_size {
+		col := if hi < eg2_hdim { hi } else { 2 * eg2_hdim + (hi - eg2_hdim) }
+		if col < eg2_qdim {
+			eg2_lw.o_proj[hi * eg2_qdim + col] = 1.0
+		}
+	}
+	mut eg2_eng := model.EmbeddingGemma2Engine{
+		tok:          eg2_tok
+		embed_tokens: eg2_emb
+		layers:       [eg2_lw]
+	}
+	h.eg2_model_path = cs.snapshot().model_dir
+	h.eg2_engine = &eg2_eng
+
 	mcp_resp := h.handle_mcp(mcp_req)
-	assert mcp_resp.status_code == 200 && mcp_resp.body.contains('passage_id') && mcp_resp.body.contains('recomputed_nodes')
+	assert mcp_resp.status_code == 200 && mcp_resp.body.contains('"isError":false')
+		&& mcp_resp.body.contains('passage_id') && mcp_resp.body.contains('recomputed_nodes')
 }
 
 // =========================================================================

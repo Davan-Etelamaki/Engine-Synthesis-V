@@ -130,7 +130,7 @@ fn test_batch_forward_excludes_unsafe_lanes_and_skips_cancelled() {
 		}
 	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
-		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
 	inps := [
@@ -220,7 +220,7 @@ fn test_batch_forward_hetero_decision_only_and_normal_lane() {
 		}
 	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
-		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
 	inps := [
@@ -330,7 +330,7 @@ fn test_batch_forward_mrope_and_template_ff_exclusion_multistep() {
 		}
 	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
-		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
 	// 1. image_spans + mrope_pos_delta lane paired with normal lane MUST be excluded from bsz>=2.
@@ -464,7 +464,7 @@ fn test_batch_forward_nemochonk_prefix_hit_both_initial_restore() {
 		}
 	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
-		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
 	// 1. Both jobs have kv_synced_len == 0 && prefill_synced_len > 0 with matching dsa_kv_lens.

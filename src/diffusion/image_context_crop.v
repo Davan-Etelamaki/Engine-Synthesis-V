@@ -386,7 +386,7 @@ fn gaussian_feather_mask_gray(gray []u8, w int, h int, feather_px int) []u8 {
 // compute_context_crop_box filters low-level mask dust, optionally fills
 // enclosed holes, applies symmetric context expansion with edge-shift recovery,
 // grows the box per sizing_mode, and aligns the rectangle outward to stride.
-fn compute_context_crop_box(mask_gray []u8, img_w int, img_h int, cfg ContextCropConfig) ContextStitchRecord {
+fn compute_context_crop_box(mask_gray []u8, img_w int, img_h int, cfg &ContextCropConfig) ContextStitchRecord {
 	n := img_w * img_h
 	if img_w <= 0 || img_h <= 0 || mask_gray.len != n {
 		safe_w := if img_w > 0 { img_w } else { 0 }
@@ -672,7 +672,7 @@ fn engine_apply_context_inpaint_setup(init_px &DecodedPixels, raw_mask &DecodedP
 	} else {
 		f32(1.25)
 	}
-	rec := compute_context_crop_box(noise_gray, init_px.width, init_px.height, ContextCropConfig{
+	rec := compute_context_crop_box(noise_gray, init_px.width, init_px.height, &ContextCropConfig{
 		expand_pixels:       expand_px
 		expand_factor:       expand_fac
 		fill_enclosed_holes: true

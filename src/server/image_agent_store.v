@@ -682,7 +682,7 @@ fn format_diff_value_and_status(diff f64, status string) (string, string) {
 	return 'null', 'null'
 }
 
-fn format_staged_diff_fields_json(st ImageAgentStagedLayer, base_w int, base_h int) string {
+fn format_staged_diff_fields_json(st &ImageAgentStagedLayer, base_w int, base_h int) string {
 	base_status := if st.diff_base_status.len > 0 {
 		st.diff_base_status
 	} else if st.diff_vs_base >= 0.0 {
@@ -1017,7 +1017,7 @@ fn compact_client_layers_summary(client_layers_json string) string {
 	return parts.join(', ')
 }
 
-fn should_count_diffusion_attempt(tool_name string, outcome ImageAgentToolOutcome) bool {
+fn should_count_diffusion_attempt(tool_name string, outcome &ImageAgentToolOutcome) bool {
 	if tool_name != 'run_diffusion_edit' {
 		return false
 	}

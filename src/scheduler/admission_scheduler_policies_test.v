@@ -979,7 +979,7 @@ fn test_d8_06_ecu_governor_psi_oomd_commit_and_affinity() {
 	assert cg.utilization_ratio() > 0.94
 
 	mut pacer := OomdPacer{}
-	pv := pacer.evaluate(psi, cg, 40.0)
+	pv := pacer.evaluate(&psi, cg, 40.0)
 	assert pv.pause_admissions && pv.reason == 'psi_full_avg10'
 
 	guard := CommitLimitGuard{ min_headroom_bytes: u64(2) * 1024 * 1024 * 1024, max_commit_ratio: 0.90 }
@@ -1012,7 +1012,7 @@ fn test_d8_06_ecu_governor_psi_oomd_commit_and_affinity() {
 	s.set_forward_fn(helper_sched_default_forward)
 	// Sabotage arm: disabled ECU supervisor does not mutate ecu_chunk_scale.
 	s.ecu_sup.enabled = false
-	_ = s.apply_ecu_supervision(EcuInputSnapshot{
+	_ = s.apply_ecu_supervision(&EcuInputSnapshot{
 		gpu:            PowerClockTelemetry{ temp_c: 95.0, thermal_hw_slow: true }
 		psi:            psi
 		cgroup:         cg
@@ -1021,7 +1021,7 @@ fn test_d8_06_ecu_governor_psi_oomd_commit_and_affinity() {
 	assert s.ecu_chunk_scale == f32(1.0)
 	// Live arm: enabled ECU supervisor throttles Scheduler live state.
 	s.ecu_sup.enabled = true
-	ev := s.apply_ecu_supervision(EcuInputSnapshot{
+	ev := s.apply_ecu_supervision(&EcuInputSnapshot{
 		gpu:            PowerClockTelemetry{ temp_c: 95.0, thermal_hw_slow: true }
 		psi:            psi
 		cgroup:         cg
@@ -1048,7 +1048,7 @@ fn test_d8_07_physics_cost_model_and_cp_placement_solver() {
 		kv_bytes_per_tok_layer: 1024
 		scratch_mb:             1536.0
 	}
-	cm := new_physics_cost_model(hw, model)
+	cm := new_physics_cost_model(&hw, model)
 
 	// Roofline invariants: offload layers add PCIe latency; larger batch increases decode ms.
 	dec_gpu := cm.estimate_decode_step(1, 4096, 64, 0)
@@ -1067,7 +1067,7 @@ fn test_d8_07_physics_cost_model_and_cp_placement_solver() {
 	mut ms := draft.new_mmap_store('', 1024)
 	mut s := new_scheduler(cs, unsafe { &ms }, &pt)
 	s.set_forward_fn(helper_sched_default_forward)
-	s.placement_solver = new_placement_solver(true, hw, model)
+	s.placement_solver = new_placement_solver(true, &hw, model)
 	sol := s.solve_placement_budget(SolverConstraints{
 		max_batch_upper:   8
 		min_chunk:         64

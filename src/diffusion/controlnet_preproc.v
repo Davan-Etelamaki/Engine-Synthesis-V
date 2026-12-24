@@ -154,7 +154,7 @@ pub fn preproc_canny_scratch_len(h int, w int) !i64 {
 }
 
 // preprocess_rgb_gpu dispatches an RGB8 HxWx3 conditioning preprocessor on the GPU.
-pub fn preprocess_rgb_gpu(kind PreprocessorKind, rgb_in &u8, rgb_out &u8, scratch_f32 &f32, h int, w int, params PreprocParams, stream cuda.Stream) ! {
+pub fn preprocess_rgb_gpu(kind PreprocessorKind, rgb_in &u8, rgb_out &u8, scratch_f32 &f32, h int, w int, params &PreprocParams, stream cuda.Stream) ! {
 	if rgb_in == unsafe { nil } || rgb_out == unsafe { nil } {
 		return error('preprocess_rgb_gpu: rgb_in and rgb_out must be non-nil')
 	}
@@ -589,14 +589,14 @@ fn rgb_u8_to_nchw_f32(rgb []u8, h int, w int, offset f32, scale f32) []f32 {
 }
 
 // preprocess_rgb_cpu runs the pure-V CPU reference implementation for any PreprocessorKind.
-pub fn preprocess_rgb_cpu(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams) ![]u8 {
-	return preprocess_rgb_cpu_with_neural(kind, rgb, h, w, params, NeuralPreprocPaths{})
+pub fn preprocess_rgb_cpu(kind PreprocessorKind, rgb []u8, h int, w int, params &PreprocParams) ![]u8 {
+	return preprocess_rgb_cpu_with_neural(kind, rgb, h, w, params, &NeuralPreprocPaths{})
 }
 
 // preprocess_rgb_cpu_with_neural dispatches CPU conditioning preprocessors, loading real
 // neural weights when checkpoint paths are supplied in neural and falling back/erroring
 // per the existing contract when absent.
-pub fn preprocess_rgb_cpu_with_neural(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams, neural NeuralPreprocPaths) ![]u8 {
+pub fn preprocess_rgb_cpu_with_neural(kind PreprocessorKind, rgb []u8, h int, w int, params &PreprocParams, neural &NeuralPreprocPaths) ![]u8 {
 	if h <= 0 || w <= 0 {
 		return error('preprocess_rgb_cpu: invalid image dims ${w}x${h}')
 	}
@@ -714,7 +714,7 @@ pub fn preprocess_rgb_cpu_with_neural(kind PreprocessorKind, rgb []u8, h int, w 
 				if neural.depth_cfg == unsafe { nil } {
 					return error('preprocess_rgb_cpu(depth): depth_cfg required when depth_path is set')
 				}
-				model := load_depth_weights(neural.depth_path, *neural.depth_cfg)!
+				model := load_depth_weights(neural.depth_path, neural.depth_cfg)!
 				return depth_preprocess_rgb(&model, rgb, h, w, params.invert)!
 			}
 			return error('preprocess_rgb_cpu(depth): neural depth ViT safetensors weights not configured (required by load_depth_weights)')

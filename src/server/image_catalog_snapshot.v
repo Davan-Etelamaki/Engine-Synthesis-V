@@ -48,7 +48,8 @@ fn update_image_catalog_snapshot_locked(st &ImageServerState) {
 			if m.name.len > 0 && m.arch.len > 0 && m.arch != 'unknown' {
 				model_arches[m.name] = m.arch.trim_space().to_lower()
 			}
-			rec := recommended_defaults_json(recommended_image_defaults(m.name, m.arch))
+			defs := recommended_image_defaults(m.name, m.arch)
+			rec := recommended_defaults_json(&defs)
 			model_rows << '{"name":${jstr(m.name)},"arch":${jstr(m.arch)},"size_bytes":${m.size_bytes},"mtime_sec":${m.mtime_sec},"loaded":${m.loaded},"supports_rgba":${m.supports_rgba},"supports_edit":${m.supports_edit},"supports_controlnet":${m.supports_controlnet},"recommended":${rec}}'
 		}
 		for p in st.pipelines.list() {

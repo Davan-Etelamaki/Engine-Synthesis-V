@@ -85,11 +85,14 @@ pub fn new_json_freetext_token_cache(vocab []string) JsonFreetextTokenCache {
 		}
 	}
 
+	mut reg_backing := []u32{len: (max_len + 1) * word_count, init: u32(0)}
+	mut quo_backing := []u32{len: (max_len + 1) * word_count, init: u32(0)}
 	mut reg_masks := [][]u32{len: max_len + 1}
 	mut quo_masks := [][]u32{len: max_len + 1}
 	for l := 0; l <= max_len; l++ {
-		reg_masks[l] = []u32{len: word_count, init: u32(0)}
-		quo_masks[l] = []u32{len: word_count, init: u32(0)}
+		off := l * word_count
+		reg_masks[l] = reg_backing[off..off + word_count]
+		quo_masks[l] = quo_backing[off..off + word_count]
 	}
 
 	// Populate exact-length buckets first.

@@ -345,7 +345,7 @@ fn test_arch_pixel_stride_and_edit_dim_snapping() {
 			},
 		]
 	}
-	aligned_plan, pw, ph, p_use := resolve_edit_plan_and_dims(plan, 648, 408, false)
+	aligned_plan, pw, ph, p_use := resolve_edit_plan_and_dims(&plan, 648, 408, false)
 	assert pw == 640 && ph == 384 && p_use == true
 	assert aligned_plan.stages.len == 3
 	assert aligned_plan.stages[0].width == 640 && aligned_plan.stages[0].height == 384

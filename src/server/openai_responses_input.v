@@ -639,6 +639,8 @@ fn parse_responses_input_items_with_media(m map[string]json2.Any, allow_empty bo
 								text_sb.write_string(ptext)
 							} else if ptype == 'refusal' {
 								text_sb.write_string((pm['refusal'] or { pm['text'] or { json2.Any('') } }).str())
+							} else if is_audio_content_part_type(ptype) {
+								return error('input|unsupported_feature|Audio content part `${ptype}` is not supported.')
 							} else {
 								if att := extract_media_attachment(pm) {
 									multimodal.validate_media_role(role) or {
@@ -694,8 +696,8 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty',
 		'response_format', 'response_templates', 'generate', 'stream_id', 'type', 'tool_choice',
 		'metadata', 'truncation', 'parallel_tool_calls', 'include', 'user', 'prompt_cache_key',
-		'service_tier', 'max_tool_calls', 'safety_identifier', 'top_logprobs', 'logit_bias',
-		'context_management', 'loopcd_omega', 'loopcd_ref', 'return_progress', 'timings_per_token']
+		'service_tier', 'max_tool_calls', 'safety_identifier', 'logprobs', 'top_logprobs', 'logit_bias',
+		'decode_mode', 'context_management', 'loopcd_omega', 'loopcd_ref', 'return_progress', 'timings_per_token']
 	mut unk := []string{}
 	for k, _ in m {
 		if !known_fields.contains(k) {
@@ -925,11 +927,36 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		}
 	}
 
-	mut fwd_extras := parse_request_budget_extras(m, map[int]f32{}, false, 0) or {
+	logit_bias := h.parse_logit_bias_with_text(m)
+	want_lp, top_lp := parse_logprobs_opts(m)
+	mut fwd_extras := parse_request_budget_extras(m, logit_bias, want_lp, top_lp) or {
 		return error('request|invalid_input|${err.msg()}')
 	}
+	if fwd_extras.n_branches > 1 {
+		return error('n|invalid_input|/v1/responses does not support n > 1.')
+	}
+	if pck_any := m['prompt_cache_key'] {
+		if !(pck_any is json2.Null) {
+			pck := pck_any.str().trim_space()
+			if pck.len > 0 {
+				fwd_extras.sys_stash_key = 'pck:${pck}'
+			}
+		}
+	}
+	mut metadata_json := '{}'
+	if md_any := m['metadata'] {
+		match md_any {
+			map[string]json2.Any {
+				metadata_json = md_any.json_str()
+			}
+			json2.Null {}
+			else {
+				return error('metadata|invalid_input|`metadata` must be a JSON object.')
+			}
+		}
+	}
 	if fwd_extras.grammar_src.len == 0 && fmt_gbnf_src.len > 0 {
-		fwd_extras = with_grammar_src(fwd_extras, fmt_gbnf_src)
+		fwd_extras = with_grammar_src(&fwd_extras, fmt_gbnf_src)
 	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(m,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
@@ -965,12 +992,12 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, all_media) or {
 			return error('input|invalid_input|Multimodal input error: ${err}')
 		}
-		fwd_extras = with_capture_and_media(fwd_extras, unsafe { nil }, mm_spans, mm_ids)
+		fwd_extras = with_capture_and_media(&fwd_extras, unsafe { nil }, mm_spans, mm_ids)
 	} else {
 		seg_ids := h.encode_chat_prompt_ids(msgs, canon_tools, enable_think, preserve_think,
 			custom_tpl, tpl_effort)
 		if seg_ids.len > 0 {
-			fwd_extras = with_capture_and_media(fwd_extras, unsafe { nil },
+			fwd_extras = with_capture_and_media(&fwd_extras, unsafe { nil },
 				[]model.ImageEmbedSpan{}, seg_ids)
 		}
 	}
@@ -998,6 +1025,7 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		response_format_json:        response_format_json
 		prompt:                      prompt
 		loop_dec:                    loop_dec
+		metadata_json:               metadata_json
 		fwd_extras:                  fwd_extras
 	}
 }

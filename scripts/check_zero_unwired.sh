@@ -1068,18 +1068,138 @@ if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]
                 find src kernels scripts tests -type f -name '*.py' -print0
             ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "zero_unwired:${ZW_SELF_HASH}:ro=${REPORT_ONLY}:j=${JSON_OUT}"
         )" || ZW_CACHE_HASH=""
-        if [[ -n "${ZW_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}"; then
-            exit 0
-        fi
     fi
 fi
 
+# Check 10: Real compiled/runtime config & knob behavioral verification (never lexical-only).
+run_runtime_config_knob_verification() {
+    local repo_root="$1"
+    local work_tmp="$2"
+    local -a suites=()
+    local cand
+    for cand in \
+        "src/config/runtime_config_test.v" \
+        "src/config/runtime_config_perf_knobs_test.v" \
+        "src/config/feature_flags_validation_test.v" \
+        "src/server/runtime_knob_wiring_test.v"; do
+        [[ -f "${repo_root}/${cand}" ]] && suites+=("${cand}")
+    done
+    if [[ "${#suites[@]}" -eq 0 ]]; then
+        echo "FAIL [runtime_config_knobs] no runtime config/knob test suites found" >&2
+        return 1
+    fi
+    local knob_manifest="${repo_root}/scripts/gates/knob_runtime_manifest.txt"
+    local knob_hash=""
+    if declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local meta=""
+        meta="$(gate_cache_hash_files "${repo_root}" \
+            "scripts/check_zero_unwired.sh" \
+            "scripts/lib/gate_cache.sh" \
+            "scripts/gates/knob_runtime_manifest.txt")" || meta=""
+        if [[ -n "${meta}" ]]; then
+            local -a pkg_roots=("src/config")
+            [[ -f "${repo_root}/src/server/runtime_knob_wiring_test.v" ]] && pkg_roots+=("src/server")
+            knob_hash="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "${pkg_roots[@]}" | \
+                gate_cache_hash_nul_stdin "${repo_root}" "zw_runtime_knobs_v1:${meta}")" || knob_hash=""
+            if [[ -n "${knob_hash}" ]] && gate_cache_try_hit "${repo_root}" "zw_runtime_knobs" "${knob_hash}"; then
+                return 0
+            fi
+        fi
+    fi
+
+    local v_bin=""
+    if [[ -n "${V:-}" && -x "${V}" ]]; then v_bin="${V}"
+    elif command -v v >/dev/null 2>&1; then v_bin="$(command -v v)"
+    elif [[ -x "${HOME}/.local/bin/v" ]]; then v_bin="${HOME}/.local/bin/v"
+    else echo "FAIL [runtime_config_knobs] V compiler not found" >&2; return 1; fi
+
+    local cc_mode="gcc_o0" v_real="" v_dir=""
+    v_real="$(readlink -f "${v_bin}" 2>/dev/null || printf '%s' "${v_bin}")"
+    v_dir="$(dirname "${v_real}")"
+    [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]] && cc_mode="tcc"
+
+    local cache_base="/tmp"
+    if [[ -w /dev/shm ]]; then cache_base="/dev/shm"; elif [[ -n "${TMPDIR:-}" ]]; then cache_base="${TMPDIR}"; fi
+    local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+    local receipt_dir="${work_tmp}/knob_receipts"
+    local run_out="${work_tmp}/knob_run.out"
+    local payload="${work_tmp}/knob_payload.out"
+    mkdir -p "${vcache}" "${receipt_dir}" "${work_tmp}/knob_logs"
+
+    local list_file="${work_tmp}/knob_suites.list"
+    printf '%s\n' "${suites[@]}" > "${list_file}"
+    local runner_bin="${repo_root}/build/bin/es_test_runner"
+    local rc=0
+    if [[ -x "${runner_bin}" ]]; then
+        set +e
+        ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" "${runner_bin}" \
+            --repo "${repo_root}" --mode cpu --list "${list_file}" \
+            --v-bin "${v_bin}" --vcache "${vcache}" --cache-dir "${repo_root}/.v3cache/test_bins" \
+            --work-tmp "${work_tmp}/knob_logs" --fail-fast "${work_tmp}/knob_ff" \
+            --jobs 4 --run-jobs 4 --cc-mode "${cc_mode}" --timeout 30 --slow-ms 5000 > "${run_out}" 2>&1
+        rc=$?
+        set -e
+    else
+        local -a cc_flags=()
+        [[ "${cc_mode}" == "tcc" ]] && cc_flags=(-cc tcc)
+        mkdir -p "${work_tmp}/knob_vtmp"
+        set +e
+        (cd "${repo_root}" && ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" \
+            VTMP="${work_tmp}/knob_vtmp" V3CACHE="${vcache}" VJOBS=4 \
+            "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${suites[@]}") > "${run_out}" 2>&1
+        rc=$?
+        set -e
+    fi
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "FAIL [runtime_config_knobs] runtime config/knob suites failed (rc=${rc})" >&2
+        tail -n 30 "${run_out}" >&2
+        return 1
+    fi
+    local manifest_msg="manifest=absent"
+    if [[ -f "${knob_manifest}" ]]; then
+        local expected="" actual="" missing="" exp_cnt=0 miss_cnt=0
+        expected="$(awk '!/^[[:space:]]*#/ && NF > 0 { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }' "${knob_manifest}" | LC_ALL=C sort -u)"
+        exp_cnt="$(printf '%s\n' "${expected}" | awk 'NF > 0 { n++ } END { print n + 0 }')"
+        if [[ "${exp_cnt}" -gt 0 ]]; then
+            local -a rfiles=()
+            local rf
+            for rf in "${receipt_dir}"/*.receipt; do [[ -f "${rf}" ]] && rfiles+=("${rf}"); done
+            if [[ "${#rfiles[@]}" -gt 0 ]]; then
+                actual="$(awk -F'|' '$1 == "PASS" && $2 == "knob" && NF >= 4 && length($3) > 0 { print $3 }' "${rfiles[@]}" | LC_ALL=C sort -u)"
+            fi
+            missing="$(LC_ALL=C comm -23 <(printf '%s\n' "${expected}") <(printf '%s\n' "${actual}") | awk 'NF > 0')"
+            miss_cnt="$(printf '%s\n' "${missing}" | awk 'NF > 0 { n++ } END { print n + 0 }')"
+            if [[ "${miss_cnt}" -gt 0 ]]; then
+                echo "FAIL [runtime_config_knobs] missing ${miss_cnt}/${exp_cnt} knob runtime receipts: $(printf '%s\n' "${missing}" | head -n 10 | paste -sd ',' -)" >&2
+                return 1
+            fi
+            manifest_msg="knob_receipts=${exp_cnt}/${exp_cnt}"
+        fi
+    fi
+    printf 'PASS [runtime_config_knobs] executed %d live config/knob suite(s) (%s)\n' "${#suites[@]}" "${manifest_msg}" > "${payload}"
+    cat "${payload}"
+    if [[ -n "${knob_hash}" ]] && declare -F gate_cache_store >/dev/null 2>&1; then
+        gate_cache_store "${repo_root}" "zw_runtime_knobs" "${knob_hash}" "${payload}"
+    fi
+    return 0
+}
+
 ZW_RC=0
 ZW_OUT="${TMP_DIR}/zw.out"
-"${ES_GATE_SCAN}" zero-unwired "${REPO_ROOT}" "${ZW_SCAN_ARGS[@]}" > "${ZW_OUT}" || ZW_RC=$?
-cat "${ZW_OUT}"
-if [[ "${ZW_RC}" -eq 0 && -n "${ZW_CACHE_HASH}" && -z "${LIVE_COVERAGE_URL}" ]]; then
-    gate_cache_store "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}" "${ZW_OUT}"
+if [[ -n "${ZW_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}"; then
+    ZW_RC=0
+else
+    "${ES_GATE_SCAN}" zero-unwired "${REPO_ROOT}" "${ZW_SCAN_ARGS[@]}" > "${ZW_OUT}" || ZW_RC=$?
+    cat "${ZW_OUT}"
+    if [[ "${ZW_RC}" -eq 0 && -n "${ZW_CACHE_HASH}" && -z "${LIVE_COVERAGE_URL}" ]]; then
+        gate_cache_store "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}" "${ZW_OUT}"
+    fi
+fi
+
+if [[ "${ZW_RC}" -eq 0 && "${JSON_OUT}" -eq 0 ]]; then
+    if ! run_runtime_config_knob_verification "${REPO_ROOT}" "${TMP_DIR}"; then
+        if [[ "${REPORT_ONLY}" -eq 0 ]]; then ZW_RC=1; fi
+    fi
 fi
 
 # Optional live kernel-coverage watchdog (--live-coverage <BASE_URL>)

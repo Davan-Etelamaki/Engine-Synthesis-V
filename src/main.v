@@ -28,7 +28,10 @@ fn shutdown_requested() bool {
 }
 
 fn main() {
-	args := os.args[1..]
+	run_main_with_args(os.args[1..])
+}
+
+fn run_main_with_args(args []string) {
 	if server.maybe_run_cli_tool(args) { return }
 	if args.len > 0 {
 		match args[0] {
@@ -1135,7 +1138,7 @@ fn main() {
 			}
 			peer_payload = u64(payload)
 		}
-		validate_backend_cli(model.BackendStartupRequest{
+		validate_backend_cli(&model.BackendStartupRequest{
 			requested_backend:     backend_name
 			require_fp8:           backend_require_fp8
 			min_smem_bytes:        u32(backend_min_smem)
@@ -1176,13 +1179,15 @@ fn main() {
 		exit(2)
 	}
 	if opts.dry_run && mode == 'serve' {
-		print_dry_run(store.snapshot(), opts, mode)
+		dry_snap := store.snapshot()
+		print_dry_run(&dry_snap, &opts, mode)
 		return
 	}
 
 	match mode {
 		'plan' {
-			run_plan_mode(store.snapshot())
+			plan_snap := store.snapshot()
+			run_plan_mode(&plan_snap)
 		}
 		'bottlenecks' {
 			snap := store.snapshot()
@@ -1204,13 +1209,16 @@ fn main() {
 			}
 		}
 		'doctor' {
-			run_doctor_mode(store.snapshot())
+			doc_snap := store.snapshot()
+			run_doctor_mode(&doc_snap)
 		}
 		'calibrate' {
-			run_calibrate_mode(store.snapshot())
+			cal_snap := store.snapshot()
+			run_calibrate_mode(&cal_snap)
 		}
 		'tui' {
-			run_tui_mode(store.snapshot())
+			tui_snap := store.snapshot()
+			run_tui_mode(&tui_snap)
 		}
 		'trace_layers' {
 			if cfg.model_dir.len == 0 {
@@ -1229,32 +1237,35 @@ fn main() {
 			q.trace_layers()
 		}
 		'weight_keeper' {
-			run_weight_keeper_mode(cfg)
+			run_weight_keeper_mode(&cfg)
 		}
 		'inspect' {
-			run_inspect_mode(cfg) or {
+			run_inspect_mode(&cfg) or {
 				eprintln('[engine-synthesis] inspect error: ${err}')
 				exit(1)
 			}
 		}
 		'verify_mtp' {
-			run_verify_mtp_mode(store.snapshot())
+			mtp_snap := store.snapshot()
+			run_verify_mtp_mode(&mtp_snap)
 		}
 		'abliterate' {
-			run_abliterate_mode(store.snapshot(), abl_layer, abl_pos_file, abl_neg_file, abl_out, abl_tensor, f32(abl_strength), f32(abl_second_alpha), abl_max_samples) or {
+			abl_snap := store.snapshot()
+			run_abliterate_mode(&abl_snap, abl_layer, abl_pos_file, abl_neg_file, abl_out, abl_tensor, f32(abl_strength), f32(abl_second_alpha), abl_max_samples) or {
 				eprintln('[engine-synthesis] --abliterate-bake error: ${err}')
 				exit(1)
 			}
 		}
 		'conformance' {
-			run_conformance_mode(cfg)
+			run_conformance_mode(&cfg)
 		}
 		'kld' {
-			run_kld_mode(store.snapshot(), opts.dry_run, kld_corpus_path, kld_base_out,
+			kld_snap := store.snapshot()
+			run_kld_mode(&kld_snap, opts.dry_run, kld_corpus_path, kld_base_out,
 				kld_ref_path)
 		}
 		else {
-			run_serve_mode(mut store, mut opts, ServeBootstrapOptions{
+			run_serve_mode(mut store, mut opts, &ServeBootstrapOptions{
 				log_format:          log_format
 				log_level:           log_level
 				img_enabled:         img_enabled

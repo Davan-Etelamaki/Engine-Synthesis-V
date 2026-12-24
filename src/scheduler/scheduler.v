@@ -25,6 +25,7 @@ pub:
 	freq_penalty         f32
 	pres_penalty         f32
 	seed                 u64
+	decode_mode          string
 	stop_tokens          []u32
 	snapshot_id          int  = -1
 	enable_thinking      bool = true
@@ -224,6 +225,7 @@ pub mut:
 	freq_penalty         f32
 	pres_penalty         f32
 	seed                 u64
+	decode_mode          string
 	stop_tokens          []u32
 	snapshot_id          int  = -1
 	enable_thinking      bool = true
@@ -258,6 +260,17 @@ pub mut:
 }
 
 // Branchless SWAR parallel bit-counting (Graphics Gems II, Paeth & Schilling, bit32.c).
+pub fn (mut s Scheduler) set_job_decode_mode(job_id int, mode string) {
+	if mode.len == 0 || mode == 'default' {
+		return
+	}
+	for mut j in s.jobs {
+		if j.id == job_id {
+			j.decode_mode = mode
+			return
+		}
+	}
+}
 @[inline]
 fn popcount_u16(x u16) int {
 	mut v := x
@@ -543,8 +556,8 @@ pub fn (mut s Scheduler) configure_cognition_step(cfg cognition.CognitionStepCon
 	s.cognition_step_cfg = cfg
 }
 
-pub fn (mut s Scheduler) configure_cognition_guard(cfg cognition.CognitionPolicyGuardConfig) {
-	s.cognition_guard_cfg = cfg
+pub fn (mut s Scheduler) configure_cognition_guard(cfg &cognition.CognitionPolicyGuardConfig) {
+	s.cognition_guard_cfg = *cfg
 }
 
 pub fn (mut s Scheduler) set_digit_vocab_map(m draft.DigitVocabMap) {
@@ -658,14 +671,18 @@ pub fn (mut s Scheduler) persist_long_lived_on_shutdown(min_hits u32) int {
 	if s.pt.disk_tier == unsafe { nil } {
 		return 0
 	}
+	mut rev_pids := []int{}
+	mut rev_chashes := []u64{}
+	mut page_ids := []int{}
+	mut chashes := []u64{}
 	for nidx := 1; nidx < s.radix_tree.nodes.len; nidx++ {
 		node := s.radix_tree.nodes[nidx]
 		if !node.alive || node.reuse_hits < min_hits || node.gdn_checkpoint_id < 0
 			|| node.disk_persisted || node.page_id < 0 {
 			continue
 		}
-		mut rev_pids := []int{}
-		mut rev_chashes := []u64{}
+		rev_pids.clear()
+		rev_chashes.clear()
 		mut cur := nidx
 		mut chain_ok := true
 		for cur > 0 {
@@ -685,8 +702,8 @@ pub fn (mut s Scheduler) persist_long_lived_on_shutdown(min_hits u32) int {
 		if !chain_ok || cur != 0 || rev_pids.len == 0 {
 			continue
 		}
-		mut page_ids := []int{cap: rev_pids.len}
-		mut chashes := []u64{cap: rev_chashes.len}
+		page_ids.clear()
+		chashes.clear()
 		for i := rev_pids.len - 1; i >= 0; i-- {
 			page_ids << rev_pids[i]
 			chashes << rev_chashes[i]
@@ -788,7 +805,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 			per_kernel: map[string]substrate.KernelLaunchStat{}
 		}
 		ecu_sup:             new_ecu_supervisor(false)
-		placement_solver:    new_placement_solver(true, HardwarePhysics{}, ModelPhysics{})
+		placement_solver:    new_placement_solver(true, &HardwarePhysics{}, ModelPhysics{})
 		cluster_ctrl:        new_distributed_cluster_controller()
 		service_price:       cognition.new_service_price(1.0, 1.0, 10.0, 0.05, 50.0) or {
 			cognition.ServicePrice{
@@ -828,7 +845,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	})
 	// Guard defaults to disabled until configured explicitly by the caller
 	// (configure_cognition_guard); do not fabricate enabled audit policy here.
-	sched.configure_cognition_guard(cognition.CognitionPolicyGuardConfig{})
+	sched.configure_cognition_guard(&cognition.CognitionPolicyGuardConfig{})
 	// Verification acceptance cap bound by the configured speculative width.
 	sched.set_dry_run_accept_cap(spec_max_w)
 	// Cross-process GPU budget ledger keyed by physical PCI bus id discovered
@@ -891,7 +908,7 @@ fn (mut s Scheduler) check_runtime_subsystems(_ i64) ! {
 	}
 }
 
-fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervisionVerdict {
+fn (mut s Scheduler) apply_ecu_supervision(inp &EcuInputSnapshot) EcuSupervisionVerdict {
 	v := s.ecu_sup.evaluate(inp)
 	if s.ecu_sup.enabled {
 		s.ecu_chunk_scale = v.chunk_scale
@@ -972,7 +989,7 @@ pub fn (mut s Scheduler) set_kv_host_stage_hooks(prep KvHostStagePrepareFn, fin 
 // set_dflash_prime_consumer registers the real DFlash prime consumer on the
 // scheduler and on the speculation controller; host-parked priming only reports
 // success after this consumer primes the drafter state.
-pub fn (mut s Scheduler) set_dflash_prime_consumer(cb DFlashPrimeConsumerFn) {
+fn (mut s Scheduler) set_dflash_prime_consumer(cb DFlashPrimeConsumerFn) {
 	s.on_dflash_prime = cb
 	mut sc := &s.spec_ctrl
 	sc.set_dflash_prime_consumer(cb)
@@ -1174,7 +1191,7 @@ fn (mut s Scheduler) fault_job(idx int, stage string, err_msg string, bucket int
 	s.jobs[idx].faulted = true
 	s.jobs[idx].finished = true
 	s.jobs[idx].finish_reason = 'fault'
-	s.release_job_resources(s.jobs[idx])
+	s.release_job_resources(&s.jobs[idx])
 	return StepOutput{
 		job_id:        jid
 		finished:      true

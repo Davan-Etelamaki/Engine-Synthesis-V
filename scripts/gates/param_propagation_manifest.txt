@@ -1,0 +1,26 @@
+# Canonical runtime parameter-propagation behavioral proof manifest.
+# Every entry MUST emit a post-assertion `PASS|param_prop|<name>|<test>` receipt
+# during scripts/gates/runtime_behavioral_gate.sh execution (fail-closed).
+diffusion.plan_loras_merge_dedup
+diffusion.lora_runtime_support_fail_closed
+diffusion.embeddings_pos_neg_trigger
+diffusion.color_match_stats_and_fail_closed
+diffusion.sd35_controlnet_header_resolver
+diffusion.optional_adapters_qwen_multi_cn
+diffusion.nag_unity_cfg_activation
+diffusion.flux_dual_pass_cfg_triggers
+diffusion.controlnet_resize_mode
+diffusion.inpaint_soft_blend_parity
+diffusion.hires_fix_stage_dims
+diffusion.scheduler_beta_sgm_normal
+diffusion.unsupported_arch_features_fail_closed
+llm.decode_mode_nospec_scheduler
+llm.submit_req_top_k_1_greedy
+llm.explicit_seed_determinism
+llm.min_tokens_eos_mask_and_batch
+llm.guided_regex_gbnf
+llm.audio_input_fail_closed_400
+llm.video_fps_image_detail_text_logit_bias
+llm.completions_n_best_of_stream_logprobs
+llm.responses_n_logprobs_cache_key_metadata
+llm.embeddings_base64_rerank_docs

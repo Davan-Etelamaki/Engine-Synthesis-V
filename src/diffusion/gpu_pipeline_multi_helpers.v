@@ -506,8 +506,31 @@ fn build_full_ddpm_trailing_sigmas(steps int) ![]f64 {
 	return build_trailing_sigmas(steps, full)
 }
 
-fn multi_resolve_schedule_sigmas_ext(arch DiffusionArch, stage WorkflowStage, steps int, seq_len int, is_distilled bool) !([]f64, []f64) {
+fn multi_stage_needs_cfg(flux_has_guidance_emb bool, plan &WorkflowPlan, stage &WorkflowStage) bool {
+	g := if is_finite_f32(stage.cfg_scale) { stage.cfg_scale } else { f32(1.0) }
+	nag_active := plan.guidance_mode == .nag && is_finite_f32(plan.nag_scale)
+		&& plan.nag_scale > f32(1.0)
+	if nag_active {
+		return true
+	}
+	if !flux_has_guidance_emb {
+		return math.abs(f64(g) - 1.0) > 1e-6
+	}
+	want_dual_flux := plan.guidance_mode != .cfg || plan.negative_prompt.trim_space().len > 0
+		|| (is_finite_f32(plan.rescale_phi) && plan.rescale_phi > f32(0.0))
+		|| plan.guidance_clamp.enabled
+	if !want_dual_flux {
+		return false
+	}
+	return math.abs(f64(g) - 1.0) > 1e-6 || plan.negative_prompt.trim_space().len > 0
+}
+
+fn multi_resolve_schedule_sigmas_ext(arch DiffusionArch, stage &WorkflowStage, steps int, seq_len int, is_distilled bool) !([]f64, []f64) {
+	mut sched := stage.scheduler
 	if arch == .flux3_klein {
+		if sched in [.karras, .ddim, .beta, .sgm_uniform, .normal] {
+			return error('generate_gpu: scheduler=${sched.str()} is incompatible with flux3_klein')
+		}
 		pairs := flux3_klein_flow_map_sigmas(steps, 6.93)!
 		mut sigmas := []f64{len: steps + 1}
 		mut dts := []f64{len: steps}
@@ -518,13 +541,20 @@ fn multi_resolve_schedule_sigmas_ext(arch DiffusionArch, stage WorkflowStage, st
 		sigmas[steps] = 0.0
 		return sigmas, dts
 	}
-	mut sched := stage.scheduler
 	if arch == .sdxl || arch == .sd15 {
-		if sched != .karras && sched != .ddim {
+		if sched == .flow_map_klein {
+			return error('generate_gpu: scheduler=flow_map_klein is incompatible with ${arch.str()}')
+		}
+		if sched in [.flow_match, .flow_match_turbo] {
 			sched = if arch == .sdxl { SchedulerKind.karras } else { SchedulerKind.ddim }
 		}
-	} else if sched != .flow_match && sched != .flow_match_turbo {
-		sched = SchedulerKind.flow_match
+	} else {
+		if sched == .flow_map_klein {
+			return error('generate_gpu: scheduler=flow_map_klein is incompatible with ${arch.str()}')
+		}
+		if sched in [.karras, .ddim, .beta, .sgm_uniform, .normal] {
+			return error('generate_gpu: scheduler=${sched.str()} is incompatible with flow-matching arch ${arch.str()}')
+		}
 	}
 	sigmas := if is_distilled && (arch == .sdxl || arch == .sd15) {
 		build_full_ddpm_trailing_sigmas(steps)!
@@ -766,6 +796,56 @@ fn multi_nchw_f32_to_rgb_u8(nchw []f32, width int, height int) ![]u8 {
 	return rgb
 }
 
+// multi_normalize_control_maps_rgb normalizes decoded control maps (c=1..4) to
+// 3-channel RGB at exact (target_w, target_h) using default just_resize mode.
+fn multi_normalize_control_maps_rgb(maps []DecodedPixels, target_w int, target_h int) ![][]f32 {
+	if target_w <= 0 || target_h <= 0 {
+		return error('generate_gpu: invalid control map target dims ${target_w}x${target_h}')
+	}
+	if maps.len == 0 {
+		return error('generate_gpu: control maps must not be empty')
+	}
+	mut out := [][]f32{cap: maps.len}
+	for ci, px in maps {
+		norm := normalize_init_image_rgb(&px, target_w, target_h) or {
+			return error('generate_gpu: control_maps[${ci}] normalize failed: ${err}')
+		}
+		out << rgb_hwc_u8_to_nchw_f32(norm.pixels, target_w, target_h)!
+	}
+	return out
+}
+
+// multi_normalize_control_maps_rgb_ext normalizes decoded control maps (c=1..4) to
+// 3-channel RGB at exact (target_w, target_h), honoring each stage ControlNetUnit's
+// resize_mode (.crop / .fill / .just_resize), and converts each to [3, H, W] FP32.
+fn multi_normalize_control_maps_rgb_ext(maps []DecodedPixels, units []ControlNetUnit, target_w int, target_h int) ![][]f32 {
+	mut all_stretch := true
+	for ci in 0 .. maps.len {
+		if ci < units.len && units[ci].resize_mode != .just_resize {
+			all_stretch = false
+			break
+		}
+	}
+	if all_stretch {
+		return multi_normalize_control_maps_rgb(maps, target_w, target_h)
+	}
+	if target_w <= 0 || target_h <= 0 {
+		return error('generate_gpu: invalid control map target dims ${target_w}x${target_h}')
+	}
+	if maps.len == 0 {
+		return error('generate_gpu: control maps must not be empty')
+	}
+	mut out := [][]f32{cap: maps.len}
+	for ci, px in maps {
+		rmode := if ci < units.len { units[ci].resize_mode } else { ControlResizeMode.just_resize }
+		norm := qp_normalize_control_map_rgb(&px, target_w, target_h, rmode) or {
+			return error('generate_gpu: control_maps[${ci}] normalize failed: ${err}')
+		}
+		out << rgb_hwc_u8_to_nchw_f32(norm.pixels, target_w, target_h)!
+	}
+	return out
+}
+
 fn multi_blend_inpaint_mask(mut rgb []u8, width int, height int, init_img &DecodedPixels, mask_img &DecodedPixels) ! {
 	if init_img.pixels.len == 0 || mask_img.pixels.len == 0 {
 		return error('generate_gpu: empty init_image or mask buffer')
@@ -794,6 +874,97 @@ fn multi_blend_inpaint_mask(mut rgb []u8, width int, height int, init_img &Decod
 			}
 		}
 	}
+}
+
+fn multi_blend_inpaint_mask_ext(mut rgb []u8, width int, height int, init_img &DecodedPixels, mask_img &DecodedPixels, soft_blend SoftBlendConfig) ! {
+	if !soft_blend.enabled {
+		multi_blend_inpaint_mask(mut rgb, width, height, init_img, mask_img)!
+		return
+	}
+	if init_img.pixels.len == 0 || mask_img.pixels.len == 0 {
+		return error('generate_gpu: empty init_image or mask buffer')
+	}
+	n_px := width * height
+	mut raw_mask := []f32{len: n_px}
+	for y in 0 .. height {
+		my := (y * mask_img.height) / height
+		for x in 0 .. width {
+			mx := (x * mask_img.width) / width
+			mpix := (my * mask_img.width + mx) * mask_img.channels
+			raw_mask[y * width + x] = multi_mask_pixel_val(mask_img.pixels, mpix,
+				mask_img.channels)
+		}
+	}
+	eff_mask := compute_soft_blend_mask(raw_mask, f32(1.0), soft_blend)!
+	for y in 0 .. height {
+		iy := (y * init_img.height) / height
+		for x in 0 .. width {
+			ix := (x * init_img.width) / width
+			ipix := (iy * init_img.width + ix) * init_img.channels
+			m_val := eff_mask[y * width + x]
+			dst := (y * width + x) * 3
+			for ch in 0 .. 3 {
+				orig := f32(init_img.pixels[ipix + ch])
+				gen := f32(rgb[dst + ch])
+				blended := int(math.round(f64(m_val * gen + (1.0 - m_val) * orig)))
+				rgb[dst + ch] = if blended < 0 {
+					u8(0)
+				} else if blended > 255 {
+					u8(255)
+				} else {
+					u8(blended)
+				}
+			}
+		}
+	}
+}
+
+// multi_edm_precond_in_f32 optionally scales the latent by EDM c_in before backbone dispatch.
+fn multi_edm_precond_in_f32(enabled bool, sigma f32, d_in voidptr, d_scratch voidptr, lat_n64 u64, stream cuda.Stream, label string) !(voidptr, f32, f32) {
+	if !enabled || sigma <= f32(0.0) {
+		return d_in, f32(0.0), f32(1.0)
+	}
+	pc := compute_precond_coeffs(math.max(f64(sigma), 1e-6), 0.5)!
+	d2_check_rc(cuda.diff_edm_precond_f32(unsafe { &f32(d_in) }, unsafe { &f32(d_in) },
+		unsafe { &f32(d_scratch) }, i64(lat_n64), f32(pc.c_in), f32(0.0), stream), label)!
+	return d_scratch, f32(pc.c_skip), f32(pc.c_out)
+}
+
+// multi_edm_precond_out_f32 optionally applies EDM c_skip * x + c_out * F_theta after guidance.
+fn multi_edm_precond_out_f32(enabled bool, sigma f32, d_x voidptr, d_pred voidptr, d_scratch voidptr, lat_n64 u64, lat_bytes u64, c_skip f32, c_out f32, stream cuda.Stream, label string) ! {
+	if !enabled || sigma <= f32(0.0) {
+		return
+	}
+	d2_check_rc(cuda.diff_edm_precond_f32(unsafe { &f32(d_x) }, unsafe { &f32(d_pred) },
+		unsafe { &f32(d_scratch) }, i64(lat_n64), c_skip, c_out, stream), label)!
+	d2_check_rc(cuda.memcpy_async(d_pred, d_scratch, lat_bytes,
+		cuda.cuda_memcpy_device_to_device, stream), '${label}_copy')!
+}
+
+// multi_apply_guidance_gpu delegates to qp_apply_guidance_gpu and unpatchifies
+// FLUX.3 Klein 2x2 packed predictions before applying SAG (blur_contrast_guidance).
+fn multi_apply_guidance_gpu(plan &WorkflowPlan, d_cond voidptr, d_uncond voidptr, d_pert voidptr, d_out voidptr, lat_n int, lat_ch int, hw int, lat_h int, lat_w int, guidance f32, need_cfg bool, rel_step int, need_patchify bool, z_channels int, d_tmp_a_bf16 voidptr, d_tmp_b_bf16 voidptr, d_tmp_f32 voidptr, mut apg_state ProjectedGuidanceState, d_pair &f64, stream cuda.Stream) ! {
+	use_blur := plan.blur_contrast.scale > 0.0 && plan.blur_contrast.blur_radius > 0
+	if !need_patchify || !use_blur {
+		qp_apply_guidance_gpu(plan, d_cond, d_uncond, d_pert, d_out, lat_n, lat_ch, hw, lat_h,
+			lat_w, guidance, need_cfg, rel_step, mut apg_state, d_pair, stream)!
+		return
+	}
+	no_blur_plan := WorkflowPlan{
+		...(*plan)
+		blur_contrast: BlurContrastGuidanceConfig{}
+	}
+	qp_apply_guidance_gpu(&no_blur_plan, d_cond, d_uncond, d_pert, d_out, lat_n, lat_ch, hw, lat_h,
+		lat_w, guidance, need_cfg, rel_step, mut apg_state, d_pair, stream)!
+	enc_h := lat_h * 2
+	enc_w := lat_w * 2
+	multi_unpatchify_f32_via_bf16(d_out, d_tmp_f32, d_tmp_a_bf16, d_tmp_b_bf16, z_channels, enc_h,
+		enc_w, stream, 'multi.sag_unpatch')!
+	unp_h := qp_d2h_f32(d_tmp_f32, lat_n, stream, 'multi.sag_d2h')!
+	sag_h := apply_blur_contrast_guidance_f32(unp_h, z_channels, enc_h, enc_w, plan.blur_contrast)!
+	qp_h2d_f32(d_tmp_f32, sag_h, stream, 'multi.sag_h2d')!
+	multi_patchify_f32_via_bf16(d_tmp_f32, d_out, d_tmp_a_bf16, d_tmp_b_bf16, z_channels, enc_h,
+		enc_w, stream, 'multi.sag_repatch')!
 }
 
 fn multi_upload_control_hints(mut scope GpuBufScope, hints [][]f32, stream cuda.Stream) ![]voidptr {
@@ -998,7 +1169,7 @@ fn (mut tr MultiStepCacheTracker) free_gpu(stream cuda.Stream) {
 	}
 }
 
-fn new_multi_step_cache_tracker(plan WorkflowPlan, total_steps int, feature_dim int) !MultiStepCacheTracker {
+fn new_multi_step_cache_tracker(plan &WorkflowPlan, total_steps int, feature_dim int) !MultiStepCacheTracker {
 	ts := if total_steps > 0 { total_steps } else { 1 }
 	thresh := if plan.cache_thresh > 0.0 { f64(plan.cache_thresh) } else { 0.15 }
 	interval := if plan.cache_interval > 0 { plan.cache_interval } else { 2 }
@@ -1031,7 +1202,7 @@ fn new_multi_step_cache_tracker(plan WorkflowPlan, total_steps int, feature_dim 
 		tr.taylor_order = order
 		tr.taylor_elems = feature_dim
 	} else if plan.cache_mode == .deepcache {
-		tr.deep_state = new_skip_branch_cache_state(tr.deep_cfg)!
+		tr.deep_state = new_skip_branch_cache_state(&tr.deep_cfg)!
 	}
 	return tr
 }
@@ -1105,7 +1276,7 @@ fn (mut tr MultiStepCacheTracker) try_reuse_gpu(step_idx int, d_cur_lat voidptr,
 			}
 		}
 		.deepcache {
-			dec := tr.deep_state.begin_step(step_idx, tr.deep_cfg)!
+			dec := tr.deep_state.begin_step(step_idx, &tr.deep_cfg)!
 			if !dec.recompute {
 				d2_check_rc(cuda.memcpy_async(d_out, d_cache_buf, lat_bytes,
 					cuda.cuda_memcpy_device_to_device, stream), 'multi.deepcache.hit')!

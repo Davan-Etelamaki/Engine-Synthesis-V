@@ -321,6 +321,8 @@ fn (mut c ShortPretokenCache) insert_raw(key ShortPretokenKey, val u64, ext u64)
 pub fn (c &ShortPretokenCache) get(bytes []u8) ?[]u32 {
 	key := pack_short_pretoken_key(bytes) or { return none }
 	mut idx := (hash_short_key(key) & c.mask) & (~u64(1))
+	mut spill_off := -1
+	mut spill_n := 0
 	for step := 0; step < c.cap_slots; step++ {
 		cur := c.entries[int(idx)]
 		if short_key_is_empty(cur.key) {
@@ -335,9 +337,14 @@ pub fn (c &ShortPretokenCache) get(bytes []u8) ?[]u32 {
 			if off < 0 || n < 0 || off + n > c.token_arena.len {
 				return none
 			}
-			return c.token_arena[off..off + n].clone()
+			spill_off = off
+			spill_n = n
+			break
 		}
 		idx = (idx + 1) & c.mask
+	}
+	if spill_off >= 0 {
+		return c.token_arena[spill_off..spill_off + spill_n].clone()
 	}
 	return none
 }
@@ -351,6 +358,8 @@ pub fn (c &ShortPretokenCache) get_str(s string) ?[]u32 {
 	mask := c.mask
 	cap_slots := c.cap_slots
 	mut idx := (hash_short_key(key) & mask) & (~u64(1))
+	mut spill_off := -1
+	mut spill_n := 0
 	unsafe {
 		entries_ptr := &ShortPretokenEntry(c.entries.data)
 		for step := 0; step < cap_slots; step++ {
@@ -367,10 +376,15 @@ pub fn (c &ShortPretokenCache) get_str(s string) ?[]u32 {
 				if off < 0 || n < 0 || off + n > c.token_arena.len {
 					return none
 				}
-				return c.token_arena[off..off + n].clone()
+				spill_off = off
+				spill_n = n
+				break
 			}
 			idx = (idx + 1) & mask
 		}
+	}
+	if spill_off >= 0 {
+		return c.token_arena[spill_off..spill_off + spill_n].clone()
 	}
 	return none
 }

@@ -585,11 +585,9 @@ fn gc_run_grabcut(s &GcSmallGrid, init []u8, hard_fg []u8, hard_bg []u8, iters i
 			}
 		}
 		g.maxflow()
-		mut next := []u8{len: n}
 		for p := 0; p < n; p++ {
-			next[p] = if g.in_source(p) { u8(1) } else { u8(0) }
+			labels[p] = if g.in_source(p) { u8(1) } else { u8(0) }
 		}
-		labels = next.clone()
 	}
 	return labels
 }

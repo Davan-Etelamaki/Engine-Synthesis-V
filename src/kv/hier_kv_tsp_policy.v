@@ -345,12 +345,15 @@ pub fn photon_fps_kmeans_split_k2(keys [][]f32, vals [][]f32, query_probe []f32,
 	mut c0 := keys[seed0].clone()
 	mut c1 := keys[seed1].clone()
 	mut assign := []int{len: keys.len}
+	mut m0 := []int{cap: keys.len}
+	mut m1 := []int{cap: keys.len}
+	mut tmp_m := []int{cap: keys.len}
 	mut ran := 0
 
 	for iter := 0; iter < iters; iter++ {
 		ran = iter + 1
-		mut m0 := []int{}
-		mut m1 := []int{}
+		m0.clear()
+		m1.clear()
 		for i := 0; i < keys.len; i++ {
 			d0 := vec_l2_sq_f64(keys[i], c0)
 			d1 := vec_l2_sq_f64(keys[i], c1)
@@ -375,13 +378,14 @@ pub fn photon_fps_kmeans_split_k2(keys [][]f32, vals [][]f32, query_probe []f32,
 			}
 			assign[far_idx] = 0
 			m0 << far_idx
-			mut new_m1 := []int{cap: m1.len - 1}
+			tmp_m.clear()
 			for idx in m1 {
 				if idx != far_idx {
-					new_m1 << idx
+					tmp_m << idx
 				}
 			}
-			m1 = new_m1.clone()
+			m1.clear()
+			m1 << tmp_m
 		} else if m1.len == 0 {
 			mut far_idx := m0[0]
 			mut far_d := -1.0
@@ -394,13 +398,14 @@ pub fn photon_fps_kmeans_split_k2(keys [][]f32, vals [][]f32, query_probe []f32,
 			}
 			assign[far_idx] = 1
 			m1 << far_idx
-			mut new_m0 := []int{cap: m0.len - 1}
+			tmp_m.clear()
 			for idx in m0 {
 				if idx != far_idx {
-					new_m0 << idx
+					tmp_m << idx
 				}
 			}
-			m0 = new_m0.clone()
+			m0.clear()
+			m0 << tmp_m
 		}
 
 		// Update centroids to cluster means.
@@ -621,9 +626,10 @@ pub fn photon_split_pooling(children [][]f32, pool_queries [][]f32) ![]f32 {
 	slice_w := width / n_heads
 	inv_sqrt_w := 1.0 / math.sqrt(f64(width))
 	mut out := []f32{len: width}
+	mut logits := []f64{len: children.len}
+	mut probs := []f64{len: children.len}
 
 	for h := 0; h < n_heads; h++ {
-		mut logits := []f64{len: children.len}
 		mut max_l := -1e300
 		for c := 0; c < children.len; c++ {
 			l := vec_dot_f64(pool_queries[h], children[c]) * inv_sqrt_w
@@ -633,7 +639,6 @@ pub fn photon_split_pooling(children [][]f32, pool_queries [][]f32) ![]f32 {
 			}
 		}
 		mut sum_w := f64(0.0)
-		mut probs := []f64{len: children.len}
 		for c := 0; c < children.len; c++ {
 			ew := math.exp(logits[c] - max_l)
 			probs[c] = ew
@@ -827,10 +832,13 @@ pub fn gqa_pooled_importance_scores(attn_obs_weights [][][]f32, n_kv_heads int, 
 	group_size := attn_obs_weights.len / n_kv_heads
 	pad := kernel_size / 2
 	mut kv_scores := [][]f32{len: n_kv_heads, init: []f32{len: prefix_len}}
+	mut summed := []f64{len: prefix_len}
 
 	for qh := 0; qh < attn_obs_weights.len; qh++ {
 		kvh := qh / group_size
-		mut summed := []f64{len: prefix_len}
+		for t := 0; t < prefix_len; t++ {
+			summed[t] = 0.0
+		}
 		for w := 0; w < obs_window; w++ {
 			for t := 0; t < prefix_len; t++ {
 				summed[t] += f64(attn_obs_weights[qh][w][t])
@@ -880,11 +888,11 @@ pub fn select_gqa_topk_with_recent(kv_scores [][]f32, budget int, obs_window int
 	prefix_keep := eff_budget - obs_window
 
 	mut out := [][]int{len: kv_scores.len}
+	mut order := []int{len: prefix_len}
 	for kvh := 0; kvh < kv_scores.len; kvh++ {
 		if kv_scores[kvh].len != prefix_len {
 			return error('inconsistent kv_scores row length')
 		}
-		mut order := []int{len: prefix_len}
 		for i := 0; i < prefix_len; i++ {
 			order[i] = i
 		}

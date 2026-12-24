@@ -353,7 +353,10 @@ pub fn new_page_table(num_pages int, page_size int, sealkv_enabled bool, xpool_r
 		response_cache:    new_response_cache(256)
 		host_kv_owners:    map[u64]HostKvOwnerLoc{}
 	}
-	pt.apply_kv_policy_config(config.RuntimeConfig{})
+	pt.apply_kv_policy_config(config.RuntimeConfig{
+		sealkv_enabled: sealkv_enabled
+		xpool_reclaim:  xpool_reclaim
+	})
 	return pt
 }
 
@@ -383,6 +386,12 @@ pub fn (mut pt PageTable) configure_host_chats(sysmem_recurrent_mb int) {
 // apply_kv_policy_config copies the RuntimeConfig KV policy knobs onto the
 // live PageTable so server boot and hot knob updates share one mapping.
 pub fn (mut pt PageTable) apply_kv_policy_config(cfg config.RuntimeConfig) {
+	pt.sealkv_enabled = cfg.sealkv_enabled
+	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
+	pt.xpool_reclaim = cfg.xpool_reclaim
+	pt.set_cow_snapshots(cfg.cow_snapshots)
+	pt.dual_stream_dma = cfg.dual_stream_dma
+	pt.photon_hier.cfg.enabled = cfg.photon_enabled
 	pt.duo_attn = DuoAttnConfig{
 		enabled:              cfg.duo_attn_enabled
 		retrieval_head_ratio: cfg.duo_attn_retrieval_head_ratio
@@ -539,11 +548,12 @@ fn (mut pt PageTable) sync_vmm_tx_pools() ! {
 		}
 		// Reconcile only pages that PageTable actually returned to free_list.
 		// Reserved entries and quarantined pages are never cleared or reissued.
-		mut reserved_left := []int{cap: pool.reserved_page_ids.len}
+		mut kept_n := 0
 		for pid in pool.reserved_page_ids {
 			if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
 				if pool.is_page_quarantined(pid) {
-					reserved_left << pid
+					pool.reserved_page_ids[kept_n] = pid
+					kept_n++
 					continue
 				}
 				pool.reserved_set.delete(pid)
@@ -551,10 +561,11 @@ fn (mut pt PageTable) sync_vmm_tx_pools() ! {
 					eprintln('[pagetable] WARN vmm tx reconcile reserved free failed pid=${pid}: ${err}')
 				}
 			} else {
-				reserved_left << pid
+				pool.reserved_page_ids[kept_n] = pid
+				kept_n++
 			}
 		}
-		pool.reserved_page_ids = reserved_left
+		pool.reserved_page_ids.trim(kept_n)
 		mut live_pids := pool.live_page_handles.keys()
 		for pid in live_pids {
 			if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
@@ -566,13 +577,12 @@ fn (mut pt PageTable) sync_vmm_tx_pools() ! {
 				}
 			}
 		}
-		mut free_ids := []int{cap: pt.free_list.len}
+		pool.free_page_ids.clear()
 		for pid in pt.free_list {
 			if !pool.is_page_quarantined(pid) {
-				free_ids << pid
+				pool.free_page_ids << pid
 			}
 		}
-		pool.free_page_ids = free_ids
 	}
 }
 
@@ -1008,13 +1018,13 @@ fn (mut pt PageTable) ram_lru_pop_head() u64 {
 	return h
 }
 
-fn (mut pt PageTable) ram_insert_page(phash u64, ap ArchivedPage) {
+fn (mut pt PageTable) ram_insert_page(phash u64, ap &ArchivedPage) {
 	if old_rp := pt.ram_pages[phash] {
 		old_sz := u64(if old_rp.byte_len > 0 { old_rp.byte_len } else { old_rp.data.len })
 		pt.ram_bytes_used = if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
 	}
 	new_sz := u64(if ap.byte_len > 0 { ap.byte_len } else { ap.data.len })
-	pt.ram_pages[phash] = ap
+	pt.ram_pages[phash] = *ap
 	pt.ram_bytes_used += new_sz
 }
 
@@ -1107,7 +1117,7 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		}
 		stored_in_pool = put_ok
 	}
-	pt.ram_insert_page(phash, ArchivedPage{
+	pt.ram_insert_page(phash, &ArchivedPage{
 		phash:       phash
 		tier:        .ram
 		data:        if stored_in_pool { []u8{} } else { data.clone() }

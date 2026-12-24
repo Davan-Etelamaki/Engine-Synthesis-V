@@ -3812,9 +3812,6 @@ const d9State = {
         { id: 0, gpu: 0, cpus: [0, 1, 2, 3], healthy: true, warmPrefixes: {}, shmArenaVer: 1 },
         { id: 1, gpu: 1, cpus: [4, 5, 6, 7], healthy: true, warmPrefixes: {}, shmArenaVer: 1 },
     ],
-    activeModel: 'primary-qwen4',
-    swapCount: 0,
-    conductorRoles: { 'primary-qwen4': 'laya' },
 };
 function renderD9TpPlan() {
     const worldEl = document.getElementById('d9_tp_world');
@@ -3832,6 +3829,7 @@ function renderD9TpPlan() {
     const vocabShard = Math.ceil(248320 / world);
     outEl.textContent = JSON.stringify({
         item: 'D9-01',
+        mode: 'offline_estimate',
         world_size: world,
         collective_backend: backend,
         pairwise_min_bw_gbps: bwGbps,
@@ -3840,7 +3838,7 @@ function renderD9TpPlan() {
         ring_order: Array.from({ length: world }, (_v, i) => i),
     }, null, 2);
     if (stEl)
-        stEl.textContent = 'tp=' + world + ' (' + backend + ')';
+        stEl.textContent = 'offline-estimate (tp=' + world + ')';
 }
 function renderD9PpPlan() {
     const devEl = document.getElementById('d9_pp_devices');
@@ -3867,13 +3865,14 @@ function renderD9PpPlan() {
     });
     outEl.textContent = JSON.stringify({
         item: 'D9-02',
+        mode: 'offline_estimate',
         max_gpus_supported: 16,
         shards: shards,
         tcp_stage_range: stageEl.value.trim() || '0:32',
         dual_stage_cache_sync: 'hmac-sha256-monotonic-seq',
     }, null, 2);
     if (stEl)
-        stEl.textContent = 'pp=' + effDevs.length + ' stages';
+        stEl.textContent = 'offline-estimate (pp=' + effDevs.length + ')';
 }
 function renderD9EpPlan() {
     const gpusEl = document.getElementById('d9_ep_gpus');
@@ -3889,6 +3888,7 @@ function renderD9EpPlan() {
     const p2pPath = p2pEl.checked ? 'xolp2p_direct' : 'host_bounce_fallback';
     outEl.textContent = JSON.stringify({
         item: 'D9-03',
+        mode: 'offline_estimate',
         protocol: 'UniEP-Q8',
         gpus: gpus,
         experts_per_gpu: perGpu,
@@ -3897,7 +3897,7 @@ function renderD9EpPlan() {
         bar1_alignment_bytes: 4096,
     }, null, 2);
     if (stEl)
-        stEl.textContent = 'ep=' + gpus + ' (' + p2pPath + ')';
+        stEl.textContent = 'offline-estimate (ep=' + gpus + ')';
 }
 function renderD9DpRoute(triggerFailover) {
     const cntEl = document.getElementById('d9_dp_replicas');
@@ -3931,15 +3931,16 @@ function renderD9DpRoute(triggerFailover) {
     }
     outEl.textContent = JSON.stringify({
         item: 'D9-04',
+        mode: 'offline_estimate',
         prefix_hash: prefix,
-        routed_backend: picked ? 'replica-' + picked.id : 'standby-secondary (dual-backend failover)',
+        simulated_backend: picked ? 'replica-' + picked.id : 'standby-secondary (simulated failover)',
         prefix_affinity_hit: Boolean(warm),
-        failover_active: !picked,
+        simulated_failover: !picked,
         shm_expert_arena: '/dev/shm/esv_expert_arena',
         disjoint_cpu_masks: d9State.replicas.map((r) => ({ replica: r.id, cpus: r.cpus, healthy: r.healthy })),
     }, null, 2);
     if (stEl)
-        stEl.textContent = picked ? 'replica-' + picked.id : 'failover';
+        stEl.textContent = picked ? 'offline-estimate (replica-' + picked.id + ')' : 'offline-estimate (sim-failover)';
 }
 function renderD91p1d() {
     const trEl = document.getElementById('d9_1p1d_transport');
@@ -3958,6 +3959,7 @@ function renderD91p1d() {
     const shouldDisagg = saveMs > xferMs;
     outEl.textContent = JSON.stringify({
         item: 'D9-05',
+        mode: 'offline_estimate',
         transport: tr,
         prompt_tokens: toks,
         kv_transfer_ms: Number(xferMs.toFixed(2)),
@@ -3966,55 +3968,133 @@ function renderD91p1d() {
         cluster_control_auth: 'hmac-sha256-nonce-verified',
     }, null, 2);
     if (stEl)
-        stEl.textContent = shouldDisagg ? '1P1D active' : 'colocated';
+        stEl.textContent = shouldDisagg ? 'offline-estimate (disagg)' : 'offline-estimate (colocated)';
 }
-function renderD9Residency(action) {
+async function renderD9Residency(action) {
     const modelEl = document.getElementById('d9_res_model');
     const vramEl = document.getElementById('d9_res_vram_gib');
-    const roleEl = document.getElementById('d9_res_role');
     const outEl = document.getElementById('d9_res_out');
     const stEl = document.getElementById('d9_res_status');
-    if (!modelEl || !vramEl || !roleEl || !outEl)
+    if (!vramEl || !outEl)
         return;
-    const modelId = (modelEl.value || 'primary-qwen4').trim();
     const reserveGib = Math.max(0.5, parseFloat(vramEl.value || '1.5') || 1.5);
-    const role = roleEl.value || 'laya';
-    d9State.conductorRoles[modelId] = role;
-    if (action === 'swap') {
-        d9State.activeModel = modelId;
-        d9State.swapCount += 1;
-    }
-    const totalVramGib = 32.0;
-    const estWeightsGib = 21.5;
-    const estKvMinGib = 2.0;
-    const availGib = Math.max(0, totalVramGib - reserveGib);
-    const verdict = estWeightsGib + estKvMinGib <= availGib ? 'fits_full_vram' : 'fits_with_offload';
     if (action === 'vram') {
-        reqRaw('/v1/vram', 'POST', JSON.stringify({ vram_reserve_gib: reserveGib, non_draining: true })).then((r) => {
+        if (stEl)
+            stEl.textContent = 'updating /v1/vram...';
+        try {
+            const live = await reqJson('/v1/vram', 'POST', JSON.stringify({ vram_reserve_gib: reserveGib, non_draining: true }));
             if (stEl)
-                stEl.textContent = r.ok ? 'vram updated (live)' : 'vram local-sim (' + r.status + ')';
-        }).catch(() => {
+                stEl.textContent = 'live: vram updated';
+            outEl.textContent = JSON.stringify({
+                item: 'D9-06',
+                action: 'vram',
+                endpoint: 'POST /v1/vram',
+                live_response: live,
+            }, null, 2);
+        }
+        catch (err) {
+            const msg = err && err.message ? err.message : String(err);
             if (stEl)
-                stEl.textContent = 'vram local-sim';
-        });
+                stEl.textContent = 'error: /v1/vram failed';
+            outEl.textContent = JSON.stringify({
+                item: 'D9-06',
+                action: 'vram',
+                endpoint: 'POST /v1/vram',
+                ok: false,
+                error: msg,
+            }, null, 2);
+        }
+        return;
     }
-    else if (stEl) {
-        stEl.textContent = action === 'swap' ? 'active: ' + d9State.activeModel : verdict;
+    if (action === 'reallocate') {
+        if (stEl)
+            stEl.textContent = 'reallocating KV...';
+        try {
+            const live = await reqJson('/admin/reallocate', 'POST', JSON.stringify({ vram_reserve_gib: reserveGib }));
+            if (stEl)
+                stEl.textContent = 'live: reallocated';
+            outEl.textContent = JSON.stringify({
+                item: 'D9-06',
+                action: 'reallocate',
+                endpoint: 'POST /admin/reallocate',
+                live_response: live,
+            }, null, 2);
+        }
+        catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            if (stEl)
+                stEl.textContent = 'error: /admin/reallocate failed';
+            outEl.textContent = JSON.stringify({
+                item: 'D9-06',
+                action: 'reallocate',
+                endpoint: 'POST /admin/reallocate',
+                ok: false,
+                error: msg,
+            }, null, 2);
+        }
+        return;
     }
-    outEl.textContent = JSON.stringify({
-        item: 'D9-06',
-        action: action,
-        active_model: d9State.activeModel,
-        swap_count: d9State.swapCount,
-        model_assessor: {
+    if (stEl)
+        stEl.textContent = 'querying live /v1/vram + /v1/status...';
+    try {
+        const [vramRes, statusRes] = await Promise.all([
+            reqJson('/v1/vram', 'GET'),
+            reqJson('/v1/status', 'GET'),
+        ]);
+        const activeModel = (statusRes && (statusRes.served_name || statusRes.model)) || 'unknown';
+        if (modelEl)
+            modelEl.value = activeModel;
+        const totalMb = Number(vramRes && vramRes.vram_total_mb) || 0;
+        const usedMb = Number(vramRes && vramRes.vram_used_mb) || 0;
+        const freeMb = Number(vramRes && vramRes.vram_free_mb) || 0;
+        const freeGib = freeMb / 1024.0;
+        const headroomGib = Number((freeGib - reserveGib).toFixed(2));
+        const verdict = totalMb <= 0 ? 'vram_unmeasured' : headroomGib >= 0 ? 'within_live_vram' : 'exceeds_live_free_vram';
+        if (stEl)
+            stEl.textContent = 'live: ' + activeModel + ' (' + verdict + ')';
+        outEl.textContent = JSON.stringify({
+            item: 'D9-06',
+            action: 'assess',
+            source: 'live (/v1/vram + /v1/status)',
+            active_model: activeModel,
             verdict: verdict,
-            vram_total_gib: totalVramGib,
-            vram_reserve_gib: reserveGib,
-            headroom_gib: Number((availGib - estWeightsGib - estKvMinGib).toFixed(2)),
-        },
-        non_draining_vram_endpoint: '/v1/vram',
-        conductor_roles: d9State.conductorRoles,
-    }, null, 2);
+            requested_vram_reserve_gib: reserveGib,
+            live_headroom_after_reserve_gib: headroomGib,
+            vram: {
+                measured: Boolean(vramRes && vramRes.vram_measured),
+                residency: vramRes ? vramRes.residency : null,
+                vram_total_mb: totalMb,
+                vram_used_mb: usedMb,
+                vram_free_mb: freeMb,
+                effective_vram_reserve_gib: vramRes ? vramRes.effective_vram_reserve_gib : null,
+                expert_cache_mb: vramRes ? vramRes.expert_cache_mb : null,
+                vision_lent_vram_mb: vramRes ? vramRes.vision_lent_vram_mb : null,
+            },
+            kv_status: {
+                epoch: statusRes ? statusRes.epoch : null,
+                cache_mode: statusRes ? statusRes.cache_mode : null,
+                active_jobs: statusRes ? statusRes.active_jobs : null,
+                max_batch_size: statusRes ? statusRes.max_batch_size : null,
+                max_seq_len: statusRes ? statusRes.max_seq_len : null,
+                total_kv_tokens: statusRes ? statusRes.total_kv_tokens : null,
+                kv_pages_total: statusRes ? statusRes.kv_pages_total : null,
+                kv_pages_used: statusRes ? statusRes.kv_pages_used : null,
+                kv_pages_free: statusRes ? statusRes.kv_pages_free : null,
+            },
+        }, null, 2);
+    }
+    catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        if (stEl)
+            stEl.textContent = 'error: live status unavailable';
+        outEl.textContent = JSON.stringify({
+            item: 'D9-06',
+            action: 'assess',
+            source: 'live (/v1/vram + /v1/status)',
+            ok: false,
+            error: msg,
+        }, null, 2);
+    }
 }
 function wireClusterControlPlane() {
     const tpBtn = document.getElementById('d9_tp_probe_btn');
@@ -4037,19 +4117,19 @@ function wireClusterControlPlane() {
         disaggBtn.addEventListener('click', renderD91p1d);
     const resAssess = document.getElementById('d9_res_assess_btn');
     if (resAssess)
-        resAssess.addEventListener('click', () => renderD9Residency('assess'));
+        resAssess.addEventListener('click', () => { void renderD9Residency('assess'); });
     const resSwap = document.getElementById('d9_res_swap_btn');
     if (resSwap)
-        resSwap.addEventListener('click', () => renderD9Residency('swap'));
+        resSwap.addEventListener('click', () => { void renderD9Residency('reallocate'); });
     const resVram = document.getElementById('d9_res_vram_btn');
     if (resVram)
-        resVram.addEventListener('click', () => renderD9Residency('vram'));
+        resVram.addEventListener('click', () => { void renderD9Residency('vram'); });
     renderD9TpPlan();
     renderD9PpPlan();
     renderD9EpPlan();
     renderD9DpRoute(false);
     renderD91p1d();
-    renderD9Residency('assess');
+    void renderD9Residency('assess');
 }
 // ---------- stateless Image Studio ----------
 const IMG_STUDIO_MAX_UNDO = 25;
@@ -23216,9 +23296,425 @@ function wireImageStudio() {
     imgStudioLoadCatalogs();
     imgStudioCheckPromptAssistStatus();
 }
+// ---------- Code Coverage & Live Execution Treemap ----------
+const TRACE_TM_SVG_NS = 'http://www.w3.org/2000/svg';
+const traceTmState = {
+    inFlight: false,
+    pendingTrigger: false,
+    abortCtrl: null,
+    timerId: null,
+    baseIntervalMs: 3000,
+    currentIntervalMs: 3000,
+    maxIntervalMs: 30000,
+    lastTreemap: null,
+    lastActivity: null,
+    rects: [],
+};
+function traceTmCovFill(node) {
+    if (typeof node.line_cov_pct === 'number' && Number.isFinite(node.line_cov_pct)) {
+        if (node.line_cov_pct >= 80)
+            return '#15803d';
+        if (node.line_cov_pct >= 50)
+            return '#b45309';
+        return '#b91c1c';
+    }
+    return node.active_recent ? '#0f766e' : '#334155';
+}
+function traceTmLayoutStrips(items, x, y, w, h) {
+    const out = [];
+    if (items.length === 0 || w <= 0 || h <= 0)
+        return out;
+    const sorted = items.slice().sort((a, b) => b._weight - a._weight);
+    const totalW = sorted.reduce((acc, n) => acc + n._weight, 0);
+    if (totalW <= 0)
+        return out;
+    const areaScale = (w * h) / totalW;
+    let cx = x;
+    let cy = y;
+    let rw = w;
+    let rh = h;
+    let idx = 0;
+    while (idx < sorted.length && rw > 1 && rh > 1) {
+        const horiz = rw >= rh;
+        const side = horiz ? rh : rw;
+        let row = [];
+        let rowSum = 0;
+        let bestWorst = Infinity;
+        while (idx < sorted.length) {
+            const cand = sorted[idx];
+            const nextSum = rowSum + cand._weight;
+            const stripArea = nextSum * areaScale;
+            const stripThick = stripArea / side;
+            let worst = 0;
+            for (let j = 0; j < row.length; j++) {
+                const a = row[j]._weight * areaScale;
+                const len = a / stripThick;
+                const r = Math.max(stripThick / len, len / stripThick);
+                if (r > worst)
+                    worst = r;
+            }
+            const ca = cand._weight * areaScale;
+            const clen = ca / stripThick;
+            const cr = Math.max(stripThick / clen, clen / stripThick);
+            if (cr > worst)
+                worst = cr;
+            if (row.length > 0 && worst > bestWorst)
+                break;
+            row.push(cand);
+            rowSum = nextSum;
+            bestWorst = worst;
+            idx++;
+        }
+        const thick = Math.max(1, (rowSum * areaScale) / side);
+        let pos = horiz ? cy : cx;
+        for (let j = 0; j < row.length; j++) {
+            const item = row[j];
+            const frac = item._weight / rowSum;
+            const span = frac * side;
+            const rx = horiz ? cx : pos;
+            const ry = horiz ? pos : cy;
+            const rwidth = horiz ? Math.min(thick, rw) : span;
+            const rheight = horiz ? span : Math.min(thick, rh);
+            out.push({ node: item, x: rx, y: ry, w: Math.max(0, rwidth), h: Math.max(0, rheight) });
+            pos += span;
+        }
+        if (horiz) {
+            cx += thick;
+            rw = Math.max(0, rw - thick);
+        }
+        else {
+            cy += thick;
+            rh = Math.max(0, rh - thick);
+        }
+    }
+    return out;
+}
+function traceTmHideTooltip() {
+    const tip = document.getElementById('trace_tm_tooltip');
+    const svg = document.getElementById('trace_tm_svg');
+    if (tip)
+        tip.hidden = true;
+    if (svg) {
+        const hoverG = svg.querySelector('g.tm-hover');
+        if (hoverG)
+            hoverG.replaceChildren();
+    }
+}
+function traceTmShowHover(entry, ev) {
+    const svg = document.getElementById('trace_tm_svg');
+    const tip = document.getElementById('trace_tm_tooltip');
+    const wrap = document.getElementById('trace_tm_wrap');
+    if (svg) {
+        const hoverG = svg.querySelector('g.tm-hover');
+        if (hoverG) {
+            hoverG.replaceChildren();
+            const r = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+            r.setAttribute('x', String(entry.x + 1));
+            r.setAttribute('y', String(entry.y + 1));
+            r.setAttribute('width', String(Math.max(0, entry.w - 2)));
+            r.setAttribute('height', String(Math.max(0, entry.h - 2)));
+            r.setAttribute('class', 'tm-hover-ring');
+            hoverG.appendChild(r);
+        }
+    }
+    if (!tip || !wrap)
+        return;
+    const n = entry.node;
+    const covLine = typeof n.line_cov_pct === 'number' ? n.line_cov_pct.toFixed(1) + '%' : 'n/a';
+    const covBranch = typeof n.branch_cov_pct === 'number' ? n.branch_cov_pct.toFixed(1) + '%' : 'n/a';
+    const suites = Array.isArray(n.suites) && n.suites.length > 0 ? n.suites.join(', ') : 'none';
+    const lines = [
+        (n.name || '(unnamed)') + ' [' + (n.kind || 'node') + ']',
+        n.module ? 'module: ' + n.module : '',
+        'LOC: ' + String(n.loc ?? 0) + ' | CC: ' + String(n.cc ?? 0),
+        'line cov: ' + covLine + ' | branch cov: ' + covBranch,
+        'suites: ' + suites,
+        'live hits: ' + String(n.hits ?? 0) + (n.active_recent ? ' (active recent)' : ''),
+    ].filter(Boolean);
+    tip.textContent = lines.join('\n');
+    tip.hidden = false;
+    const rect = wrap.getBoundingClientRect();
+    const px = Math.max(8, Math.min(rect.width - 260, (ev.clientX - rect.left) + 12));
+    const py = Math.max(8, Math.min(rect.height - 120, (ev.clientY - rect.top) + 12));
+    tip.style.left = px + 'px';
+    tip.style.top = py + 'px';
+}
+function renderTraceTreemap() {
+    const t0 = performance.now();
+    const svg = document.getElementById('trace_tm_svg');
+    const emptyEl = document.getElementById('trace_tm_empty');
+    const metaEl = document.getElementById('trace_tm_meta');
+    const perfEl = document.getElementById('trace_tm_perf');
+    const filterEl = document.getElementById('trace_tm_filter');
+    const modeEl = document.getElementById('trace_tm_mode');
+    const actBody = document.getElementById('trace_tm_activity_body');
+    if (!svg)
+        return;
+    const baseG = svg.querySelector('g.tm-base');
+    const surfaceG = svg.querySelector('g.tm-surface');
+    const hoverG = svg.querySelector('g.tm-hover');
+    const pulseG = svg.querySelector('g.tm-pulse');
+    if (!baseG || !surfaceG || !hoverG || !pulseG)
+        return;
+    baseG.replaceChildren();
+    surfaceG.replaceChildren();
+    hoverG.replaceChildren();
+    pulseG.replaceChildren();
+    traceTmHideTooltip();
+    const filterTxt = (filterEl ? filterEl.value : '').trim().toLowerCase();
+    const mode = modeEl ? modeEl.value : 'all';
+    const tm = traceTmState.lastTreemap;
+    const act = traceTmState.lastActivity;
+    const rawNodes = (tm && tm.available && Array.isArray(tm.nodes) && tm.nodes.length > 0)
+        ? tm.nodes
+        : ((act && Array.isArray(act.entries))
+            ? act.entries.map((e) => ({
+                id: e.id,
+                name: e.name,
+                kind: e.kind,
+                module: e.kind,
+                loc: Math.max(1, e.hits || 1),
+                cc: 1,
+                is_surface: e.kind === 'route' || e.kind === 'agent_tool',
+                hits: e.hits || 0,
+                active_recent: Boolean(e.active_recent),
+                suites: [],
+            }))
+            : []);
+    const filtered = rawNodes.filter((n) => {
+        if (mode === 'recent' && !n.active_recent)
+            return false;
+        if (!filterTxt)
+            return true;
+        const hay = [n.name || '', n.module || '', n.kind || ''].join(' ').toLowerCase();
+        return hay.includes(filterTxt);
+    }).map((n) => Object.assign({}, n, {
+        _weight: Math.max(1, Number(n.loc) || Number(n.cc) || Number(n.hits) || 1),
+    }));
+    if (metaEl) {
+        const syms = act ? act.total_symbols : (tm ? tm.total_symbols : 0);
+        const hits = act ? act.total_hits : (tm ? tm.total_hits : 0);
+        const dropped = act ? act.dropped_events : (tm ? tm.dropped_events : 0);
+        const srcLabel = (tm && tm.available) ? 'solution_graph_treemap.json + live trace' : 'live execution trace (static treemap not yet generated)';
+        metaEl.textContent = 'source: ' + srcLabel + ' | symbols: ' + String(syms ?? 0)
+            + ' | hits: ' + String(hits ?? 0) + ' | dropped: ' + String(dropped ?? 0)
+            + ' | showing: ' + String(filtered.length) + ' nodes';
+    }
+    if (actBody) {
+        actBody.replaceChildren();
+        const rows = (act && Array.isArray(act.entries)) ? act.entries.slice().sort((a, b) => (b.hits || 0) - (a.hits || 0)).slice(0, 60) : [];
+        for (const row of rows) {
+            const tr = document.createElement('tr');
+            const tdKind = document.createElement('td');
+            tdKind.textContent = row.kind || '';
+            const tdName = document.createElement('td');
+            tdName.className = 'mono';
+            tdName.textContent = row.name || '';
+            const tdHits = document.createElement('td');
+            tdHits.className = 'mono';
+            tdHits.textContent = String(row.hits ?? 0);
+            const tdRec = document.createElement('td');
+            tdRec.textContent = row.active_recent ? 'active' : 'idle';
+            tr.append(tdKind, tdName, tdHits, tdRec);
+            actBody.appendChild(tr);
+        }
+    }
+    if (filtered.length === 0) {
+        if (emptyEl) {
+            emptyEl.textContent = (tm && !tm.available && (!act || !act.entries || act.entries.length === 0))
+                ? 'No treemap artifact (.v3cache/solution_graph_treemap.json) and no recorded live hits yet.'
+                : 'No nodes match the current filter / window.';
+            emptyEl.hidden = false;
+        }
+        traceTmState.rects = [];
+    }
+    else {
+        if (emptyEl)
+            emptyEl.hidden = true;
+        const rects = traceTmLayoutStrips(filtered, 2, 2, 956, 416);
+        traceTmState.rects = rects;
+        const baseFrag = document.createDocumentFragment();
+        const surfFrag = document.createDocumentFragment();
+        const pulseFrag = document.createDocumentFragment();
+        for (const entry of rects) {
+            const n = entry.node;
+            if (entry.w < 1.5 || entry.h < 1.5)
+                continue;
+            const r = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+            r.setAttribute('x', entry.x.toFixed(1));
+            r.setAttribute('y', entry.y.toFixed(1));
+            r.setAttribute('width', entry.w.toFixed(1));
+            r.setAttribute('height', entry.h.toFixed(1));
+            r.setAttribute('fill', traceTmCovFill(n));
+            r.setAttribute('class', 'tm-node-rect');
+            r.addEventListener('pointermove', (ev) => traceTmShowHover(entry, ev));
+            r.addEventListener('pointerleave', traceTmHideTooltip);
+            baseFrag.appendChild(r);
+            if (Array.isArray(n.suites) && n.suites.length >= 2 && entry.w >= 14 && entry.h >= 14) {
+                const dot = document.createElementNS(TRACE_TM_SVG_NS, 'circle');
+                dot.setAttribute('cx', (entry.x + entry.w - 6).toFixed(1));
+                dot.setAttribute('cy', (entry.y + 6).toFixed(1));
+                dot.setAttribute('r', '3');
+                dot.setAttribute('fill', '#e0f2fe');
+                dot.setAttribute('pointer-events', 'none');
+                baseFrag.appendChild(dot);
+            }
+            if (entry.w >= 54 && entry.h >= 18) {
+                const lbl = document.createElementNS(TRACE_TM_SVG_NS, 'text');
+                lbl.setAttribute('x', (entry.x + 5).toFixed(1));
+                lbl.setAttribute('y', (entry.y + 13).toFixed(1));
+                lbl.setAttribute('class', 'tm-node-label');
+                const maxChars = Math.max(4, Math.floor((entry.w - 10) / 6.6));
+                const rawName = String(n.name || '');
+                lbl.textContent = rawName.length > maxChars ? rawName.slice(0, maxChars - 1) + '…' : rawName;
+                baseFrag.appendChild(lbl);
+            }
+            if (n.is_surface) {
+                const sr = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                sr.setAttribute('x', (entry.x + 1.5).toFixed(1));
+                sr.setAttribute('y', (entry.y + 1.5).toFixed(1));
+                sr.setAttribute('width', Math.max(0, entry.w - 3).toFixed(1));
+                sr.setAttribute('height', Math.max(0, entry.h - 3).toFixed(1));
+                sr.setAttribute('class', 'tm-surface-ring');
+                surfFrag.appendChild(sr);
+                if (entry.w >= 46 && entry.h >= 28) {
+                    const bg = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                    bg.setAttribute('x', (entry.x + 4).toFixed(1));
+                    bg.setAttribute('y', (entry.y + entry.h - 15).toFixed(1));
+                    bg.setAttribute('width', '34');
+                    bg.setAttribute('height', '11');
+                    bg.setAttribute('rx', '2');
+                    bg.setAttribute('class', 'tm-surface-badge');
+                    surfFrag.appendChild(bg);
+                    const bt = document.createElementNS(TRACE_TM_SVG_NS, 'text');
+                    bt.setAttribute('x', (entry.x + 7).toFixed(1));
+                    bt.setAttribute('y', (entry.y + entry.h - 6.5).toFixed(1));
+                    bt.setAttribute('class', 'tm-surface-text');
+                    bt.textContent = 'SURF';
+                    surfFrag.appendChild(bt);
+                }
+            }
+            if (n.active_recent) {
+                const pr = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                pr.setAttribute('x', (entry.x + 1).toFixed(1));
+                pr.setAttribute('y', (entry.y + 1).toFixed(1));
+                pr.setAttribute('width', Math.max(0, entry.w - 2).toFixed(1));
+                pr.setAttribute('height', Math.max(0, entry.h - 2).toFixed(1));
+                pr.setAttribute('class', 'tm-pulse-ring');
+                pulseFrag.appendChild(pr);
+            }
+        }
+        baseG.appendChild(baseFrag);
+        surfaceG.appendChild(surfFrag);
+        pulseG.appendChild(pulseFrag);
+    }
+    const dt = performance.now() - t0;
+    let backedOff = false;
+    if (dt > 120) {
+        traceTmState.currentIntervalMs = Math.min(traceTmState.maxIntervalMs, traceTmState.currentIntervalMs * 2);
+        backedOff = true;
+        traceTmReschedulePoll();
+    }
+    else if (dt <= 60 && traceTmState.currentIntervalMs > traceTmState.baseIntervalMs) {
+        traceTmState.currentIntervalMs = Math.max(traceTmState.baseIntervalMs, Math.floor(traceTmState.currentIntervalMs * 0.75));
+        traceTmReschedulePoll();
+    }
+    if (perfEl) {
+        perfEl.textContent = 'render ' + dt.toFixed(1) + 'ms | poll '
+            + (traceTmState.currentIntervalMs / 1000).toFixed(1) + 's'
+            + (backedOff ? ' (slow-render backoff)' : '');
+    }
+}
+function traceTmReschedulePoll() {
+    if (traceTmState.timerId !== null) {
+        clearInterval(traceTmState.timerId);
+        traceTmState.timerId = null;
+    }
+    const cb = document.getElementById('trace_tm_autopoll');
+    if (cb && cb.checked) {
+        traceTmState.timerId = setInterval(() => {
+            requestTraceTmRefresh();
+        }, traceTmState.currentIntervalMs);
+    }
+}
+async function runTraceTmFetch() {
+    traceTmState.inFlight = true;
+    const ctrl = new AbortController();
+    traceTmState.abortCtrl = ctrl;
+    const modeEl = document.getElementById('trace_tm_mode');
+    const mode = modeEl ? modeEl.value : 'all';
+    const qs = '?mode=' + encodeURIComponent(mode) + '&window_ms=60000';
+    try {
+        const [tmRes, actRes] = await Promise.all([
+            reqJson('/v1/admin/trace/treemap' + qs, 'GET', undefined, ctrl.signal),
+            reqJson('/v1/admin/trace/activity' + qs, 'GET', undefined, ctrl.signal),
+        ]);
+        if (ctrl.signal.aborted)
+            return;
+        traceTmState.lastTreemap = tmRes;
+        traceTmState.lastActivity = actRes;
+        renderTraceTreemap();
+    }
+    catch (err) {
+        if (!ctrl.signal.aborted) {
+            const metaEl = document.getElementById('trace_tm_meta');
+            if (metaEl)
+                metaEl.textContent = 'Trace fetch failed: ' + String(err && err.message ? err.message : err);
+        }
+    }
+    finally {
+        const wasAborted = ctrl.signal.aborted;
+        if (traceTmState.abortCtrl === ctrl)
+            traceTmState.abortCtrl = null;
+        traceTmState.inFlight = false;
+        if (!wasAborted && traceTmState.pendingTrigger) {
+            traceTmState.pendingTrigger = false;
+            void runTraceTmFetch();
+        }
+    }
+}
+function requestTraceTmRefresh() {
+    if (traceTmState.inFlight) {
+        traceTmState.pendingTrigger = true;
+        return;
+    }
+    void runTraceTmFetch();
+}
+function wireTraceTreemap() {
+    const refBtn = document.getElementById('trace_tm_refresh');
+    const modeSel = document.getElementById('trace_tm_mode');
+    const filterInp = document.getElementById('trace_tm_filter');
+    const autoCb = document.getElementById('trace_tm_autopoll');
+    if (refBtn)
+        refBtn.addEventListener('click', () => requestTraceTmRefresh());
+    if (modeSel)
+        modeSel.addEventListener('change', () => requestTraceTmRefresh());
+    if (filterInp)
+        filterInp.addEventListener('input', () => renderTraceTreemap());
+    if (autoCb) {
+        autoCb.addEventListener('change', () => {
+            if (autoCb.checked) {
+                requestTraceTmRefresh();
+                traceTmReschedulePoll();
+            }
+            else {
+                if (traceTmState.timerId !== null) {
+                    clearInterval(traceTmState.timerId);
+                    traceTmState.timerId = null;
+                }
+                traceTmState.pendingTrigger = false;
+                if (traceTmState.abortCtrl) {
+                    traceTmState.abortCtrl.abort();
+                    traceTmState.abortCtrl = null;
+                }
+            }
+        });
+    }
+}
 document.addEventListener('DOMContentLoaded', () => {
     wire();
     wireImageStudio();
+    wireTraceTreemap();
     loadKnobs();
     pollAll();
     loadModels();

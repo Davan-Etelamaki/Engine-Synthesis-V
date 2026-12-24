@@ -1187,6 +1187,72 @@ EOF
     return 0
 }
 
+# Gate 25f: Real runtime diffusion parity & parameter-wiring execution (never lexical-only).
+run_gate_25f_runtime_diffusion_tests() {
+    local repo_root="$1"
+    local work_tmp="$2"
+    local -a suites=()
+    local cand
+    for cand in \
+        "src/diffusion/gpu_pipeline_multi_test.v" \
+        "src/diffusion/gpu_pipeline_qwen_test.v" \
+        "src/diffusion/diffusion_param_wiring_test.v" \
+        "src/diffusion/gpu_pipeline_param_wiring_test.v"; do
+        [[ -f "${repo_root}/${cand}" ]] && suites+=("${cand}")
+    done
+    if [[ "${#suites[@]}" -eq 0 ]]; then
+        echo "FAIL [gate_25f_runtime_diffusion] no runtime diffusion parity test suites found in ${repo_root}" >&2
+        return 1
+    fi
+    local v_bin=""
+    if [[ -n "${V:-}" && -x "${V}" ]]; then v_bin="${V}"
+    elif command -v v >/dev/null 2>&1; then v_bin="$(command -v v)"
+    elif [[ -x "${HOME}/.local/bin/v" ]]; then v_bin="${HOME}/.local/bin/v"
+    else echo "FAIL [gate_25f_runtime_diffusion] V compiler not found" >&2; return 1; fi
+
+    local cc_mode="gcc_o0" v_real="" v_dir=""
+    v_real="$(readlink -f "${v_bin}" 2>/dev/null || printf '%s' "${v_bin}")"
+    v_dir="$(dirname "${v_real}")"
+    [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]] && cc_mode="tcc"
+
+    local cache_base="/tmp"
+    if [[ -w /dev/shm ]]; then cache_base="/dev/shm"; elif [[ -n "${TMPDIR:-}" ]]; then cache_base="${TMPDIR}"; fi
+    local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
+    local run_out="${work_tmp}/g25f.out"
+    mkdir -p "${vcache}" "${work_tmp}/g25f_logs"
+
+    local list_file="${work_tmp}/g25f_suites.list"
+    printf '%s\n' "${suites[@]}" > "${list_file}"
+    local runner_bin="${repo_root}/build/bin/es_test_runner"
+    local rc=0
+    if [[ -x "${runner_bin}" ]]; then
+        set +e
+        "${runner_bin}" \
+            --repo "${repo_root}" --mode cpu --list "${list_file}" \
+            --v-bin "${v_bin}" --vcache "${vcache}" --cache-dir "${repo_root}/.v3cache/test_bins" \
+            --work-tmp "${work_tmp}/g25f_logs" --fail-fast "${work_tmp}/g25f_ff" \
+            --jobs 4 --run-jobs 4 --cc-mode "${cc_mode}" --timeout 30 --slow-ms 5000 > "${run_out}" 2>&1
+        rc=$?
+        set -e
+    else
+        local -a cc_flags=()
+        [[ "${cc_mode}" == "tcc" ]] && cc_flags=(-cc tcc)
+        mkdir -p "${work_tmp}/g25f_vtmp"
+        set +e
+        (cd "${repo_root}" && VTMP="${work_tmp}/g25f_vtmp" V3CACHE="${vcache}" VJOBS=4 \
+            "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${suites[@]}") > "${run_out}" 2>&1
+        rc=$?
+        set -e
+    fi
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "FAIL [gate_25f_runtime_diffusion] live diffusion parity suites failed (rc=${rc})" >&2
+        tail -n 30 "${run_out}" >&2
+        return 1
+    fi
+    echo "PASS [gate_25f_runtime_diffusion] executed ${#suites[@]} live diffusion parity suite(s)"
+    return 0
+}
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     set -euo pipefail
     trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -1233,20 +1299,26 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
                     [[ -d kernels/cuda ]] && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
                     [[ -d tests/cuda ]] && find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
                     [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
-                ) | gate_cache_hash_nul_stdin "${_g25_root_abs}" "diffusion_parity:${_g25_self_hash}"
+                ) | gate_cache_hash_nul_stdin "${_g25_root_abs}" "diffusion_parity_v2:${_g25_self_hash}"
             )" || _g25_cache_hash=""
             if [[ -n "${_g25_cache_hash}" ]] && gate_cache_try_hit "${_g25_root_abs}" "diffusion_parity_gate" "${_g25_cache_hash}"; then
                 exit 0
             fi
         fi
     fi
-    _g25_out="$(mktemp "${TMPDIR:-/tmp}/es_g25_out.XXXXXX")"
+    _g25_tmp="$(mktemp -d "${TMPDIR:-/tmp}/es_g25_run.XXXXXX")"
+    _g25_out="${_g25_tmp}/g25.out"
     _g25_rc=0
-    check_gate_25_diffusion_parity "${_g25_repo_root}" > "${_g25_out}" || _g25_rc=$?
+    {
+        check_gate_25_diffusion_parity "${_g25_repo_root}" || _g25_rc=$?
+        if [[ "${_g25_rc}" -eq 0 && -f "${_g25_repo_root}/src/diffusion/gpu_pipeline_multi_test.v" ]]; then
+            run_gate_25f_runtime_diffusion_tests "${_g25_repo_root}" "${_g25_tmp}" || _g25_rc=$?
+        fi
+    } > "${_g25_out}" 2>&1
     cat "${_g25_out}"
     if [[ "${_g25_rc}" -eq 0 && -n "${_g25_cache_hash}" ]]; then
         gate_cache_store "${_g25_root_abs}" "diffusion_parity_gate" "${_g25_cache_hash}" "${_g25_out}"
     fi
-    rm -f "${_g25_out}"
+    rm -rf "${_g25_tmp}"
     exit "${_g25_rc}"
 fi

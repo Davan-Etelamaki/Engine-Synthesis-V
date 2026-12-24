@@ -652,11 +652,11 @@ fn format_value_for_xml(raw_val string) string {
 	return raw_val
 }
 
-fn format_const_for_json(f TemplateField) string {
+fn format_const_for_json(f &TemplateField) string {
 	return format_value_for_json(f.const_value, f.field_type)
 }
 
-fn format_const_for_xml(f TemplateField) string {
+fn format_const_for_xml(f &TemplateField) string {
 	return format_value_for_xml(f.const_value)
 }
 
@@ -716,7 +716,7 @@ pub fn (mut c DynamicTemplateController) next_speculative_draft() string {
 	return chunk
 }
 
-fn (mut c DynamicTemplateController) enter_dynamic_field_json(mut out strings.Builder, f TemplateField) {
+fn (mut c DynamicTemplateController) enter_dynamic_field_json(mut out strings.Builder, f &TemplateField) {
 	c.awaiting_value = true
 	c.awaiting_optional_key = false
 	c.optional_key_buf = ''
@@ -763,7 +763,7 @@ fn (mut c DynamicTemplateController) next_fast_forward_json(use_factorspec bool)
 		key := escape_json_key(f.name)
 		out.write_string('"${key}":')
 		if f.is_const() {
-			cval := format_const_for_json(f)
+			cval := format_const_for_json(&f)
 			out.write_string(cval)
 			if c.factorspec.constraints.len > 0 {
 				c.factorspec.record_value(f.name, unquote_if_json_string(cval))
@@ -784,7 +784,7 @@ fn (mut c DynamicTemplateController) next_fast_forward_json(use_factorspec bool)
 				continue
 			}
 		}
-		c.enter_dynamic_field_json(mut out, f)
+		c.enter_dynamic_field_json(mut out, &f)
 		break
 	}
 
@@ -881,7 +881,7 @@ fn (mut c DynamicTemplateController) next_fast_forward_xml(use_factorspec bool) 
 		}
 		out.write_string('<parameter=${f.name}>\n')
 		if f.is_const() {
-			cval := format_const_for_xml(f)
+			cval := format_const_for_xml(&f)
 			out.write_string(cval)
 			out.write_string('\n</parameter>\n')
 			if c.factorspec.constraints.len > 0 {

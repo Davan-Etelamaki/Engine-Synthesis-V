@@ -9,7 +9,7 @@ import storage
 import substrate
 import tokenizer
 
-fn check_nemochonk_prefill_sync(mdl &model.Qwen4ExpModel, inp scheduler.ForwardVerifyInput) ! {
+fn check_nemochonk_prefill_sync(mdl &model.Qwen4ExpModel, inp &scheduler.ForwardVerifyInput) ! {
 	if mdl.active_arch.family == .nemochonk && (inp.gdn_slot < 0
 		|| inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
 		|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
@@ -19,13 +19,14 @@ fn check_nemochonk_prefill_sync(mdl &model.Qwen4ExpModel, inp scheduler.ForwardV
 
 fn batch_lane_eligible_for_multi(st &JobForwardState) bool {
 	return st.weight_edits.len == 0 && st.image_spans.len == 0 && !st.has_trigger_fsm
-		&& st.logit_bias.len == 0 && !st.has_loopcd_omega && !st.has_loopcd_ref
+		&& st.logit_bias.len == 0 && !(st.min_tokens > 0 && st.decoded_tokens < st.min_tokens)
+		&& !st.has_loopcd_omega && !st.has_loopcd_ref
 		&& (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
 		&& st.prompt_logprobs_n <= 0 && !st.has_gbnf && !st.has_tpl
 		&& st.tag_gbnf_grammars.len == 0
 }
 
-fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, expert_heat_map_in &substrate.ExpertHeatmap, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, expert_heat_map_in &substrate.ExpertHeatmap, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
 	mut fwd_state := unsafe { fwd_state_in }
@@ -35,7 +36,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 	mut metrics_ptr := unsafe { metrics_in }
 	mut tel_bus_ref := unsafe { tel_bus_in }
 	disk_ref := unsafe { disk_ref_in }
-	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+	tok_val := if tk := tok_opt { ?tokenizer.BpeTokenizer(*tk) } else { ?tokenizer.BpeTokenizer(none) }
+	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 		mut cancel_pipe := unsafe { cancel_in }
 		if inputs.len == 0 {
 			return []scheduler.ForwardVerifyOutput{}
@@ -104,7 +106,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				for i, inp in inputs {
 					st := input_states[i]
 					if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-						check_nemochonk_prefill_sync(mdl, inp)!
+						check_nemochonk_prefill_sync(mdl, &inp)!
 					}
 					mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 						inp.prefill_synced_len
@@ -146,7 +148,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 					inp := inputs[b]
 					kv_synced := pre_synced[b]
 					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-						check_nemochonk_prefill_sync(mdl, inp)!
+						check_nemochonk_prefill_sync(mdl, &inp)!
 					}
 					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 						if mdl.active_arch.family != .nemochonk {
@@ -200,7 +202,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			}
 			st := input_states[i]
 			if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-				check_nemochonk_prefill_sync(mdl, inp)!
+				check_nemochonk_prefill_sync(mdl, &inp)!
 			}
 			mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 				inp.prefill_synced_len
@@ -383,7 +385,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			inp := inputs[orig_i]
 			kv_synced := elig_synced[b]
 			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-				check_nemochonk_prefill_sync(mdl, inp)!
+				check_nemochonk_prefill_sync(mdl, &inp)!
 			}
 			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 				if mdl.active_arch.family != .nemochonk {
@@ -420,11 +422,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			fwd_state.batch_bt_prev_lens[b] = n_cur
 		}
 		batch_bt := unsafe { fwd_state.batch_bt_scratch[..need_bt] }
-		batch_seed := if ref_temp <= 0.0 {
-			u64(0)
-		} else {
-			u64(1) ^ (u64(inputs[elig_orig_idx[0]].job_id) * 0x9E3779B97F4A7C15) ^ elig_states[0].rng_step
-		}
+		batch_seed := compute_step_rng_seed(ref_temp, elig_states[0].params.seed,
+			inputs[elig_orig_idx[0]].job_id, elig_states[0].rng_step)
 		mut union_cands := []u32{}
 		mut cand_idx_map := map[u32]int{}
 		for b := 0; b < bsz; b++ {
@@ -440,12 +439,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			row_samplers = []model.RowSamplerSpec{cap: bsz * stride}
 			for b := 0; b < bsz; b++ {
 				st_b := elig_states[b]
-				s_base := if st_b.params.seed >= 0 { u64(st_b.params.seed) } else { u64(1) }
-				r_seed := if st_b.params.temperature <= 0.0 {
-					u64(0)
-				} else {
-					s_base ^ (u64(inputs[elig_orig_idx[b]].job_id) * 0x9E3779B97F4A7C15) ^ st_b.rng_step
-				}
+				r_seed := compute_step_rng_seed(st_b.params.temperature, st_b.params.seed,
+					inputs[elig_orig_idx[b]].job_id, st_b.rng_step)
 				eff_temp_b := if st_b.has_think_ctrl {
 					st_b.think_ctrl.effective_temperature(st_b.params.temperature)
 				} else {
@@ -600,7 +595,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				if st.has_trigger_fsm {
 					if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar,
 						mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks,
-						mut st.gbnf_utf8_buf, eff_drafts_b, accepted_b, next_tok, tok_opt) {
+						mut st.gbnf_utf8_buf, eff_drafts_b, accepted_b, next_tok, tok_val) {
 						stop_hit = true
 					}
 					if !stop_hit && st.trigger_fsm.is_engaged()
@@ -614,7 +609,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 					}
 					gbnf_toks << next_tok
 					if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-						mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, gbnf_toks, tok_opt) {
+						mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, gbnf_toks, tok_val) {
 						stop_hit = true
 					}
 					if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
@@ -624,7 +619,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			}
 			mut extra_emitted_b := []u32{}
 			if !stop_hit && observe_step_guards(mut st, eff_drafts_b, accepted_b, next_tok,
-				f32(0.0), false, tok_opt, mut extra_emitted_b) {
+				f32(0.0), false, tok_val, mut extra_emitted_b) {
 				stop_hit = true
 			}
 			st.decoded_tokens += accepted_b + 1

@@ -203,6 +203,7 @@ fn clamp_unit_f64(v f64, fallback f64) f64 {
 }
 
 fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, args_json string, entry_epoch i64, req_id string, mut tool_ctx &ServerToolContext) ImageAgentToolOutcome {
+	live_trace_record_hit('agent_tool', tool_name)
 	coerced_args := coerce_agent_tool_args_json(args_json)
 	args_map := if coerced_args.trim_space().len > 0 {
 		decode_json_object(coerced_args) or {
@@ -782,8 +783,8 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	}
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
-	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
-	pdiff_fields := format_agent_pixel_diff_json(pdiff)
+	diff_fields := format_staged_diff_fields_json(&staged, base_w, base_h)
+	pdiff_fields := format_agent_pixel_diff_json(&pdiff)
 	warn_kv := if retry_warn.len > 0 { ',"retry_warning":${jstr(retry_warn)}' } else { '' }
 	return ImageAgentToolOutcome{
 		ok:           true
@@ -1115,7 +1116,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
-	extra := parse_agent_diffusion_extra_opts(args_map, defs) or {
+	extra := parse_agent_diffusion_extra_opts(args_map, &defs) or {
 		detail := sanitize_agent_error_detail(err.msg(), 'invalid_diffusion_params')
 		st.mu.unlock()
 		return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_diffusion_params', result_json: '{"ok":false,"error_code":"invalid_diffusion_params","reason":${jstr(detail)}}', summary: 'Invalid diffusion params: ${detail}' }
@@ -1123,7 +1124,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	raw_w := if is_t2i && req_w <= 0 { defs.native_base_px } else { req_w }
 	raw_h := if is_t2i && req_h <= 0 { defs.native_base_px } else { req_h }
 	edit_w, edit_h := resolve_agent_edit_dims_capped(raw_w, raw_h, arch_hint, defs.max_recommended_px)
-	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
+	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, &defs)
 	if dim_clamped || extra.params_clamped {
 		params_clamped = true
 	}
@@ -1276,8 +1277,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	s.clear_stale_masks_on_dim_change(dec.width, dec.height, w, h)
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
-	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
-	pdiff_fields := format_agent_pixel_diff_json(pdiff)
+	diff_fields := format_staged_diff_fields_json(&staged, base_w, base_h)
+	pdiff_fields := format_agent_pixel_diff_json(&pdiff)
 	warn_kv := if retry_warn.len > 0 { ',"retry_warning":${jstr(retry_warn)}' } else { '' }
 	return ImageAgentToolOutcome{
 		ok:           true
@@ -1470,7 +1471,7 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()
-	pdiff_fields := format_agent_pixel_diff_json(pdiff)
+	pdiff_fields := format_agent_pixel_diff_json(&pdiff)
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged

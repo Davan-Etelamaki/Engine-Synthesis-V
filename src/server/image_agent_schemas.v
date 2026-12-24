@@ -295,7 +295,7 @@ fn resolve_agent_diffusion_model(requested string, session_active string, eng &d
 	return error('no diffusion model is currently loaded.')
 }
 
-fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetDefaults) (int, f32, bool) {
+fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs &ImagePresetDefaults) (int, f32, bool) {
 	mut was_clamped := false
 	mut steps := defs.steps
 	if v := args_map['steps'] {
@@ -472,7 +472,7 @@ fn resolve_agent_diffusion_controlnets(args_map map[string]json2.Any, studio_ov 
 	return []diffusion.ControlNetUnit{}
 }
 
-fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs ImagePresetDefaults) !AgentDiffusionExtraOpts {
+fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs &ImagePresetDefaults) !AgentDiffusionExtraOpts {
 	mut sampler := defs.sampler
 	mut scheduler := defs.scheduler
 	mut clamped := false

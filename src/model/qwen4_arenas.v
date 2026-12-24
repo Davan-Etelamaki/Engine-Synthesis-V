@@ -906,7 +906,7 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 			return error('vision spatial_merge mismatch: config=${vc.spatial_merge_size} registry=${m.vision_tower.spatial_merge}')
 		}
 		img_dim := if m.vision_tower.default_image_size > 0 { m.vision_tower.default_image_size } else { 448 }
-		_, vh, vw, vtotal := compute_vision_grid_tokens(m.vision_tower, img_dim, img_dim, 1) or {
+		_, vh, vw, vtotal := compute_vision_grid_tokens(&m.vision_tower, img_dim, img_dim, 1) or {
 			return error('vision tower grid validation failed: ${err}')
 		}
 		if vh <= 0 || vw <= 0 || vtotal <= 0 {

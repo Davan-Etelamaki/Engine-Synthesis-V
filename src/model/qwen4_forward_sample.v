@@ -31,7 +31,7 @@ fn can_use_raw_f16_sample_fastpath(is_prefill bool, rows int, bsz int, sample_ro
 		&& has_f16_bufs
 }
 
-fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, rows int, eff_rows int, sample_rows int, sample_start int, chunk_cap int, f16_chunk_cap int, hidden_dim int, vocab_size int, hc_mult int, hc_lowrank int, slot0 int, is_dense_arch bool, has_penalties bool, skip_lm_head bool, full_graph_executed bool, mut trace []string) !SampleStepOut {
+fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &ForwardBatch, bsz int, rows int, eff_rows int, sample_rows int, sample_start int, chunk_cap int, f16_chunk_cap int, hidden_dim int, vocab_size int, hc_mult int, hc_lowrank int, slot0 int, is_dense_arch bool, has_penalties bool, skip_lm_head bool, full_graph_executed bool, mut trace []string) !SampleStepOut {
 	mut out_toks := []i32{len: sample_rows, init: i32(0)}
 	mut out_lps := []f32{len: sample_rows, init: f32(0.0)}
 	mut out_cand_logits := []f32{}
@@ -127,7 +127,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 				used_fast_sample = true
 			} else if can_raw_f16_sample {
 				lm_lin := m.lm_head_linear()
-				rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, 1, hidden_dim, vocab_size)
+				rc_lm := m.run_linear(head_in, &lm_lin, m.act.logits_f16, 1, hidden_dim, vocab_size)
 				if rc_lm != 0 { return error('lm_head linear (raw_f16) failed: rc=${rc_lm}') }
 				rc_raw := cuda.sample_top_k_p_raw_f16(m.act.logits_f16, i32(vocab_size), batch.temperature, i32(batch.top_k), batch.top_p, batch.rng_seed, m.act.d_out_tokens, m.streams.compute)
 				if rc_raw != 0 { return error('sample_top_k_p_raw_f16 failed: rc=${rc_raw}') }
@@ -138,7 +138,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 					c_rows := contracts.lm_head_chunk_rows(sample_rows - off, f16_chunk_cap)
 					c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
 					c_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(off) * 4) }
-					rc_lm := m.run_linear(c_head_in, lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+					rc_lm := m.run_linear(c_head_in, &lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
 					if rc_lm != 0 {
 						return error('lm_head linear (f16_argmax) failed: rc=${rc_lm}')
 					}
@@ -253,7 +253,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						include_bonus := (off + c_dlen == total_draft) && (c_dlen + 1 <= chunk_cap)
 						c_rows := if include_bonus { c_dlen + 1 } else { c_dlen }
 						c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
-						rc_lm := m.run_linear(c_head_in, lm_lin_mc, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+						rc_lm := m.run_linear(c_head_in, &lm_lin_mc, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
 						if rc_lm != 0 {
 							return error('lm_head linear (chunked lev) failed: rc=${rc_lm}')
 						}
@@ -376,7 +376,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 							}
 						} else {
 							b_head_in := unsafe { voidptr(u64(head_in) + u64(total_draft) * u64(hidden_dim) * 2) }
-							rc_lm := m.run_linear(b_head_in, lm_lin_mc, m.act.logits_f16, 1, hidden_dim, vocab_size)
+							rc_lm := m.run_linear(b_head_in, &lm_lin_mc, m.act.logits_f16, 1, hidden_dim, vocab_size)
 							if rc_lm != 0 {
 								return error('lm_head linear (chunked lev bonus) failed: rc=${rc_lm}')
 							}
@@ -451,7 +451,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						}
 						c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
 						if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } {
-							rc_lm := m.run_linear(c_head_in, lm_lin_mc, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+							rc_lm := m.run_linear(c_head_in, &lm_lin_mc, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
 							if rc_lm != 0 {
 								return error('lm_head linear (chunked) failed: rc=${rc_lm}')
 							}
@@ -520,7 +520,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 				}
 				{
 					lm_lin := m.lm_head_linear()
-					rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, sample_rows, hidden_dim, vocab_size)
+					rc_lm := m.run_linear(head_in, &lm_lin, m.act.logits_f16, sample_rows, hidden_dim, vocab_size)
 					if rc_lm != 0 {
 						return error('lm_head linear failed: rc=${rc_lm}')
 					}
@@ -958,7 +958,7 @@ fn (mut m Qwen4ExpModel) ensure_penalty_bufs(need_hist_b u64, need_lens_b u64) !
 	}
 }
 
-fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch ForwardBatch, sample_rows int, row_start int, c_rows int, vocab_size int, has_penalties bool, eff_seed u64, out_tokens &i32, out_logprob &f32, tag string) ! {
+fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch &ForwardBatch, sample_rows int, row_start int, c_rows int, vocab_size int, has_penalties bool, eff_seed u64, out_tokens &i32, out_logprob &f32, tag string) ! {
 	if batch.row_samplers.len == sample_rows && sample_rows > 1 {
 		rs_slice := batch.row_samplers[row_start..row_start + c_rows]
 		if m.cfg.batch_homogeneous_sampler_enabled && can_use_batch_homog_sampler(rs_slice) {
@@ -1017,6 +1017,7 @@ fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch ForwardBatch, sample_
 				return error('sample_top_k_p(${tag},batch_homog) failed: rc=${rc_bs}')
 			}
 		} else {
+			empty_i32 := []i32{}
 			for sr := 0; sr < c_rows; sr++ {
 				rs := rs_slice[sr]
 				global_sr := row_start + sr
@@ -1063,7 +1064,7 @@ fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch ForwardBatch, sample_
 						return error('apply_penalties_f32(${tag},row=${global_sr},rep) failed: rc=${rc_pen1}')
 					}
 					if rs.gen_history_tokens.len > 0 {
-						m.stage_and_apply_penalties_offset(row_logits, rs.gen_history_tokens, []i32{}, false, 0, 1, vocab_size, f32(1.0), rs.freq_penalty, rs.pres_penalty)!
+						m.stage_and_apply_penalties_offset(row_logits, rs.gen_history_tokens, empty_i32, false, 0, 1, vocab_size, f32(1.0), rs.freq_penalty, rs.pres_penalty)!
 					}
 					r_pen_applied = true
 				} else if r_has_pen && rs.temperature > 0.0 && rs.min_p > 0.0 && r_hist_ptr != unsafe { nil } {

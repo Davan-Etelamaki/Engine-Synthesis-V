@@ -128,6 +128,62 @@ pub fn load_tekken_tokenizer(path string) !TekkenTokenizer {
 	return parse_tekken_json(txt)
 }
 
+fn tekken_err_sp_rank_oob(rank int, num_special int) IError {
+	return error('tekken.json special_token rank ${rank} out of bounds [0, ${num_special})')
+}
+
+fn tekken_err_dup_sp_rank(rank int, tstr string, prev string) IError {
+	return error('tekken.json duplicate special_token rank ${rank} for "${tstr}" (already used by "${prev}")')
+}
+
+fn tekken_err_vocab_rank_oob(rank int, idx int) IError {
+	return error('tekken.json invalid vocab rank ${rank} at index ${idx}')
+}
+
+fn tekken_err_vocab_id_oob(tok_id i64) IError {
+	return error('tekken.json vocab token id ${tok_id} exceeds max_tokenizer_id ${max_tokenizer_id}')
+}
+
+fn tekken_err_dup_vocab_rank(rank int, idx int) IError {
+	return error('tekken.json duplicate vocab rank ${rank} at index ${idx}')
+}
+
+fn tekken_err_b64_len(idx int) IError {
+	return error('tekken.json invalid token_bytes base64 length at index ${idx}')
+}
+
+fn tekken_err_b64_char(idx int) IError {
+	return error('tekken.json invalid token_bytes base64 char at index ${idx}')
+}
+
+fn tekken_warn_missing_byte(b u8) {
+	eprintln('[tekken] WARNING: byte 0x${b:02x} missing from vocab, emitting <unk> (0)')
+}
+
+struct TekkenChunkSpan {
+	start int
+	len   int
+}
+
+const mistral_control_tag_escapes = [
+	ControlTagEscapePair{'[INST]', '[\\INST]'},
+	ControlTagEscapePair{'[/INST]', '[\\/INST]'},
+	ControlTagEscapePair{'[THINK]', '[\\THINK]'},
+	ControlTagEscapePair{'[/THINK]', '[\\/THINK]'},
+	ControlTagEscapePair{'[SYSTEM_PROMPT]', '[\\SYSTEM_PROMPT]'},
+	ControlTagEscapePair{'[/SYSTEM_PROMPT]', '[\\/SYSTEM_PROMPT]'},
+	ControlTagEscapePair{'[AVAILABLE_TOOLS]', '[\\AVAILABLE_TOOLS]'},
+	ControlTagEscapePair{'[/AVAILABLE_TOOLS]', '[\\/AVAILABLE_TOOLS]'},
+	ControlTagEscapePair{'[TOOL_CALLS]', '[\\TOOL_CALLS]'},
+	ControlTagEscapePair{'[TOOL_RESULTS]', '[\\TOOL_RESULTS]'},
+	ControlTagEscapePair{'[/TOOL_RESULTS]', '[\\/TOOL_RESULTS]'},
+	ControlTagEscapePair{'[CALL_ID]', '[\\CALL_ID]'},
+	ControlTagEscapePair{'[ARGS]', '[\\ARGS]'},
+	ControlTagEscapePair{'[TOOL_CONTENT]', '[\\TOOL_CONTENT]'},
+	ControlTagEscapePair{'<s>', '<\\s>'},
+	ControlTagEscapePair{'</s>', '<\\/s>'},
+]
+
 fn parse_tekken_json(txt string) !TekkenTokenizer {
 	root := json2.decode[json2.Any](txt)!.as_map()
 	cfg_map := if 'config' in root {
@@ -166,14 +222,14 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 			rank := (sm['rank'] or { json2.Any(-1) }).int()
 			tstr := (sm['token_str'] or { json2.Any('') }).str()
 			if rank < 0 || rank >= num_special {
-				return error('tekken.json special_token rank ${rank} out of bounds [0, ${num_special})')
+				return tekken_err_sp_rank_oob(rank, num_special)
 			}
 			if tstr.len == 0 {
 				continue
 			}
 			if prev := seen_sp_ranks[rank] {
 				if prev != tstr {
-					return error('tekken.json duplicate special_token rank ${rank} for "${tstr}" (already used by "${prev}")')
+					return tekken_err_dup_sp_rank(rank, tstr, prev)
 				}
 			}
 			seen_sp_ranks[rank] = tstr
@@ -203,26 +259,26 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 			idx
 		}
 		if rank < 0 || rank > max_tokenizer_id {
-			return error('tekken.json invalid vocab rank ${rank} at index ${idx}')
+			return tekken_err_vocab_rank_oob(rank, idx)
 		}
 		if i64(num_special) + i64(rank) > i64(max_tokenizer_id) {
-			return error('tekken.json vocab token id ${i64(num_special) + i64(rank)} exceeds max_tokenizer_id ${max_tokenizer_id}')
+			return tekken_err_vocab_id_oob(i64(num_special) + i64(rank))
 		}
 		if rank in rank_to_bytes {
-			return error('tekken.json duplicate vocab rank ${rank} at index ${idx}')
+			return tekken_err_dup_vocab_rank(rank, idx)
 		}
 		b64 := (vm['token_bytes'] or { json2.Any('') }).str()
 		if b64.len == 0 || b64.len > 8192 || b64.len % 4 != 0 {
 			if b64.len == 0 {
 				continue
 			}
-			return error('tekken.json invalid token_bytes base64 length at index ${idx}')
+			return tekken_err_b64_len(idx)
 		}
 		for bi, ch in b64.bytes() {
 			ok := (ch >= `A` && ch <= `Z`) || (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`)
 				|| ch == `+` || ch == `/` || (ch == `=` && bi >= b64.len - 2)
 			if !ok {
-				return error('tekken.json invalid token_bytes base64 char at index ${idx}')
+				return tekken_err_b64_char(idx)
 			}
 		}
 		raw := base64.decode(b64)
@@ -314,7 +370,7 @@ fn (t &TekkenTokenizer) emit_piece_ids(s string, mut out []u32) {
 		if rank := t.bytes_to_rank[s[i..i + 1]] {
 			out << u32(t.num_special_tokens + rank)
 		} else {
-			eprintln('[tekken] WARNING: byte 0x${s[i]:02x} missing from vocab, emitting <unk> (0)')
+			tekken_warn_missing_byte(s[i])
 			out << u32(0) // <unk>
 		}
 	}
@@ -463,7 +519,7 @@ pub fn (t &TekkenTokenizer) encode_plain(text string) []u32 {
 	}
 	spans := pretokenize_tekken_spans(text, t.config.pattern)
 	mut out := []u32{cap: spans.len}
-	mut chunk_cache := map[string][]u32{}
+	mut chunk_cache := map[string]TekkenChunkSpan{}
 	for sp in spans {
 		chunk := text[sp.start..sp.end]
 		if rank := t.bytes_to_rank[chunk] {
@@ -471,13 +527,18 @@ pub fn (t &TekkenTokenizer) encode_plain(text string) []u32 {
 			continue
 		}
 		if cached := chunk_cache[chunk] {
-			out << cached
+			for ci := 0; ci < cached.len; ci++ {
+				out << out[cached.start + ci]
+			}
 			continue
 		}
 		before := out.len
 		t.encode_slice_bpe(chunk, mut out)
 		if chunk.len <= 64 && chunk_cache.len < 4096 {
-			chunk_cache[chunk] = out[before..].clone()
+			chunk_cache[chunk] = TekkenChunkSpan{
+				start: before
+				len:   out.len - before
+			}
 		}
 	}
 	return out
@@ -625,7 +686,7 @@ pub fn (t &TekkenTokenizer) to_bpe_tokenizer() BpeTokenizer {
 		if best_k > 0 {
 			l_str := tekken_bytes_to_gpt2_str(raw[..best_k])
 			r_str := tekken_bytes_to_gpt2_str(raw[best_k..])
-			merges << '${l_str} ${r_str}'
+			merges << l_str + ' ' + r_str
 		}
 	}
 	mut tok := new_bpe_tokenizer(vocab, merges, t.special_to_id)
@@ -678,7 +739,15 @@ fn format_mistral_available_tools_json(tools []ChatTool) string {
 		desc_esc := json2.encode(tool.function.description)
 		name_esc := json2.encode(tool.function.name)
 		ttype_esc := json2.encode(if tool.tool_type.len > 0 { tool.tool_type } else { 'function' })
-		sb.write_string('{"type":${ttype_esc},"function":{"name":${name_esc},"description":${desc_esc},"parameters":${params}}}')
+		sb.write_string('{"type":')
+		sb.write_string(ttype_esc)
+		sb.write_string(',"function":{"name":')
+		sb.write_string(name_esc)
+		sb.write_string(',"description":')
+		sb.write_string(desc_esc)
+		sb.write_string(',"parameters":')
+		sb.write_string(params)
+		sb.write_string('}}')
 	}
 	sb.write_u8(`]`)
 	return sb.str()
@@ -819,26 +888,9 @@ fn escape_mistral_control_tags(s string) string {
 		return s
 	}
 	mut out := s
-	for tag, esc in {
-		'[INST]':            '[\\INST]'
-		'[/INST]':           '[\\/INST]'
-		'[THINK]':           '[\\THINK]'
-		'[/THINK]':          '[\\/THINK]'
-		'[SYSTEM_PROMPT]':   '[\\SYSTEM_PROMPT]'
-		'[/SYSTEM_PROMPT]':  '[\\/SYSTEM_PROMPT]'
-		'[AVAILABLE_TOOLS]': '[\\AVAILABLE_TOOLS]'
-		'[/AVAILABLE_TOOLS]': '[\\/AVAILABLE_TOOLS]'
-		'[TOOL_CALLS]':      '[\\TOOL_CALLS]'
-		'[TOOL_RESULTS]':    '[\\TOOL_RESULTS]'
-		'[/TOOL_RESULTS]':   '[\\/TOOL_RESULTS]'
-		'[CALL_ID]':         '[\\CALL_ID]'
-		'[ARGS]':            '[\\ARGS]'
-		'[TOOL_CONTENT]':    '[\\TOOL_CONTENT]'
-		'<s>':               '<\\s>'
-		'</s>':              '<\\/s>'
-	} {
-		if out.contains(tag) {
-			out = out.replace(tag, esc)
+	for pair in mistral_control_tag_escapes {
+		if out.contains(pair.tag) {
+			out = out.replace(pair.tag, pair.esc)
 		}
 	}
 	return out

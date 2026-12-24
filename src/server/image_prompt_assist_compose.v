@@ -104,14 +104,14 @@ fn parse_bool_lenient(v json2.Any, default_val bool) (bool, bool) {
 	return default_val, true
 }
 
-fn prompt_assist_image_label_for_ref(idx int, rev PromptAssistReviewCtx) string {
+fn prompt_assist_image_label_for_ref(idx int, rev &PromptAssistReviewCtx) string {
 	if idx < rev.ref_labels.len && rev.ref_labels[idx].len > 0 {
 		return rev.ref_labels[idx]
 	}
 	return 'ref_${idx + 1}'
 }
 
-fn build_prompt_assist_image_manifest(action string, img_b64 string, orig_img_b64 string, rev PromptAssistReviewCtx) string {
+fn build_prompt_assist_image_manifest(action string, img_b64 string, orig_img_b64 string, rev &PromptAssistReviewCtx) string {
 	mut lines := []string{}
 	mut n := 0
 	if img_b64.len > 0 {
@@ -805,11 +805,11 @@ fn format_composite_ops_json(ops []PromptAssistCompositeOp) string {
 		if op.cutout_bg {
 			extra += ',"cutout_bg":true'
 		}
-		if has_non_default_transform(op.transform) {
-			extra += ',"transform":${format_layer_transform_json(op.transform)}'
+		if has_non_default_transform(&op.transform) {
+			extra += ',"transform":${format_layer_transform_json(&op.transform)}'
 		}
-		if has_non_default_adjust(op.adjust) {
-			extra += ',"adjust":${format_layer_adjust_json(op.adjust)}'
+		if has_non_default_adjust(&op.adjust) {
+			extra += ',"adjust":${format_layer_adjust_json(&op.adjust)}'
 		}
 		if op.shapes.len > 0 {
 			extra += ',"shapes":[${format_vector_shapes_json(op.shapes)}]'

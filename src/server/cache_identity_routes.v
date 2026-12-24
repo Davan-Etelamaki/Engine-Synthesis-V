@@ -85,26 +85,20 @@ pub:
 }
 
 pub fn parse_tenant_headers(req http.Request, body_cache_salt string) TenantRequestPolicy {
-	hdr_salt := (req.header.get_custom('x-es-cache-salt') or {
-		req.header.get_custom('X-Es-Cache-Salt') or { '' }
-	}).trim_space()
+	hdr_salt := header_get_custom_any(req.header, ['x-es-cache-salt', 'X-Es-Cache-Salt']).trim_space()
 	salt := if hdr_salt.len > 0 { hdr_salt } else { body_cache_salt.trim_space() }
 
-	raw_prio := (req.header.get_custom('x-es-priority') or {
-		req.header.get_custom('X-Es-Priority') or { 'normal' }
-	}).trim_space().to_lower()
+	raw_prio_hdr := header_get_custom_any(req.header, ['x-es-priority', 'X-Es-Priority']).trim_space().to_lower()
+	raw_prio := if raw_prio_hdr.len > 0 { raw_prio_hdr } else { 'normal' }
 	prio := match raw_prio {
 		'interactive', 'high' { 'interactive' }
 		'background', 'low' { 'background' }
 		else { 'normal' }
 	}
 
-	raw_priv := (req.header.get_custom('x-es-privacy') or {
-		req.header.get_custom('X-Es-Privacy') or { 'standard' }
-	}).trim_space().to_lower()
-	zdr_hdr := (req.header.get_custom('x-es-no-store') or {
-		req.header.get_custom('X-Es-No-Store') or { '' }
-	}).trim_space().to_lower()
+	raw_priv_hdr := header_get_custom_any(req.header, ['x-es-privacy', 'X-Es-Privacy']).trim_space().to_lower()
+	raw_priv := if raw_priv_hdr.len > 0 { raw_priv_hdr } else { 'standard' }
+	zdr_hdr := header_get_custom_any(req.header, ['x-es-no-store', 'X-Es-No-Store']).trim_space().to_lower()
 	zdr := raw_priv == 'zdr' || raw_priv == 'no_store' || raw_priv == 'no-store' || zdr_hdr == '1'
 		|| zdr_hdr == 'true'
 	priv := if zdr {
@@ -115,19 +109,11 @@ pub fn parse_tenant_headers(req http.Request, body_cache_salt string) TenantRequ
 		'standard'
 	}
 
-	run_id := (req.header.get_custom('x-es-run-id') or {
-		req.header.get_custom('X-Es-Run-Id') or { '' }
-	}).trim_space()
-	ttl_raw := (req.header.get_custom('x-es-ttl-sec') or {
-		req.header.get_custom('X-Es-Ttl-Sec') or { '0' }
-	}).trim_space()
+	run_id := header_get_custom_any(req.header, ['x-es-run-id', 'X-Es-Run-Id']).trim_space()
+	ttl_raw := header_get_custom_any(req.header, ['x-es-ttl-sec', 'X-Es-Ttl-Sec']).trim_space()
 	ttl_sec := if ttl_raw.len > 0 { ttl_raw.int() } else { 0 }
-	route_hint := (req.header.get_custom('x-es-route') or {
-		req.header.get_custom('X-Es-Route') or { '' }
-	}).trim_space()
-	guest_raw := (req.header.get_custom('x-es-guest') or {
-		req.header.get_custom('X-Es-Guest') or { '' }
-	}).trim_space().to_lower()
+	route_hint := header_get_custom_any(req.header, ['x-es-route', 'X-Es-Route']).trim_space()
+	guest_raw := header_get_custom_any(req.header, ['x-es-guest', 'X-Es-Guest']).trim_space().to_lower()
 	guest_mode := guest_raw == '1' || guest_raw == 'true' || guest_raw == 'yes'
 
 	return TenantRequestPolicy{

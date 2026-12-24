@@ -1026,7 +1026,7 @@ fn test_sd15_unet_h8_hd40_80_bsz1_bsz2_graph_vs_cpu_oracle() {
 
 	// bsz=1 eager vs CPU oracle
 	reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }
-	gpu_unet_sd_forward_with_scope(&cfg, mut g_w, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&cfg, mut g_w, mut scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lat
 		width:       w_sp
 		height:      h
@@ -1045,7 +1045,7 @@ fn test_sd15_unet_h8_hd40_80_bsz1_bsz2_graph_vs_cpu_oracle() {
 	// bsz=2 batched CFG vs CPU oracle & bsz=1
 	scope.reset()
 	reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }
-	gpu_unet_forward_cfg_batched(&cfg, mut g_w, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&cfg, mut g_w, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:     d_lat
 		width:        w_sp
 		height:       h
@@ -1081,10 +1081,10 @@ fn test_sd15_unet_h8_hd40_80_bsz1_bsz2_graph_vs_cpu_oracle() {
 		cross_kv:    &kv_p
 		d_nonfinite: unsafe { &int(d_nf) }
 	}
-	gpu_unet_graph_step(mut graph, &cfg, mut g_w, mut scope, params_g, stream) or { panic(err) }
+	gpu_unet_graph_step(mut graph, &cfg, mut g_w, mut scope, &params_g, stream) or { panic(err) }
 	got_g1 := s15_download_bf16_buf(d_out_g, lat.len, stream)
 	s15_assert_parity(got_g1, got_b1, 0.005, 0.01, 'unet_h8_graph_capture_vs_b1')
-	gpu_unet_graph_step(mut graph, &cfg, mut g_w, mut scope, params_g, stream) or { panic(err) }
+	gpu_unet_graph_step(mut graph, &cfg, mut g_w, mut scope, &params_g, stream) or { panic(err) }
 	got_g2 := s15_download_bf16_buf(d_out_g, lat.len, stream)
 	s15_assert_parity(got_g2, got_b1, 0.005, 0.01, 'unet_h8_graph_replay_vs_b1')
 }

@@ -253,7 +253,7 @@ fn test_inspect_result_region_diff_overlay_sweep_and_canvas_epoch() {
 	assert ir_zoom.extra_visuals.len == 1
 	assert ir_zoom.extra_visuals[0].label.contains('diff heatmap')
 	// build_inspect_visual_attachments attaches original ref + zoomed crop + diff heatmap.
-	z_imgs, _ := build_inspect_visual_attachments(&sess, ir_zoom)
+	z_imgs, _ := build_inspect_visual_attachments(&sess, &ir_zoom)
 	assert z_imgs.len == 3
 
 	// 4. inspect_result with layer_ids multi-layer sweep.
@@ -265,7 +265,7 @@ fn test_inspect_result_region_diff_overlay_sweep_and_canvas_epoch() {
 	sw_obj := vdiff_decode_obj(ir_sweep.result_json)
 	assert (sw_obj['mode'] or { json2.Any('') }).str() == 'layer_sweep'
 	assert (sw_obj['attached_count'] or { json2.Any(0) }).int() == 3
-	sw_imgs, sw_lead := build_inspect_visual_attachments(&sess, ir_sweep)
+	sw_imgs, sw_lead := build_inspect_visual_attachments(&sess, &ir_sweep)
 	assert sw_imgs.len == 3
 	assert sw_imgs[0].label.contains('[base]')
 	assert sw_imgs[1].label.contains('[S1]')

@@ -113,7 +113,7 @@ fn env_or_default(primary string, env_keys []string, fallback string) string {
 	return fallback
 }
 
-fn resolve_web_tools_config(cfg config.RuntimeConfig) WebToolsConfig {
+fn resolve_web_tools_config(cfg &config.RuntimeConfig) WebToolsConfig {
 	return WebToolsConfig{
 		searxng_url:  env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ES_SEARXNG_URL'], '')
 		allowed_nets: env_or_default(cfg.web_fetch_allowed_nets, [
@@ -124,7 +124,7 @@ fn resolve_web_tools_config(cfg config.RuntimeConfig) WebToolsConfig {
 	}
 }
 
-pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
+pub fn new_server_tool_context(cfg &config.RuntimeConfig) &ServerToolContext {
 	data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(),
 		'esv_memory'))
 	web_cfg := resolve_web_tools_config(cfg)
@@ -133,7 +133,9 @@ pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 		storage.new_native_memory_store(fallback_dir) or { &storage.NativeMemoryStore{} }
 	}
 	store.cleanup_expired(false)
-	store.compact() or {}
+	store.compact() or {
+		eprintln('[server_tools] native memory store compact failed: ${err}')
+	}
 	braid_mgr := if cfg.braid_kv_enabled {
 		kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
 			kv.braid_bw_from_probe(3500.0, 80.0, 131072.0))
@@ -167,13 +169,28 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 		h.tool_ctx_mu.unlock()
 	}
 	if h.tool_ctx == unsafe { nil } {
-		h.tool_ctx = new_server_tool_context(cfg)
+		h.tool_ctx = new_server_tool_context(&cfg)
 	} else {
+		prev_mem_dir := h.tool_ctx.cfg.memory_data_dir
 		h.tool_ctx.cfg = cfg
-		h.tool_ctx.web_cfg = resolve_web_tools_config(cfg)
+		h.tool_ctx.web_cfg = resolve_web_tools_config(&cfg)
 		h.tool_ctx.enabled = cfg.server_tools_enabled
 		h.tool_ctx.guard_mode = cfg.guard_score_mode
 		h.tool_ctx.image_mode = multimodal.parse_image_guard_mode(cfg.image_guard_mode)
+		if cfg.memory_data_dir != prev_mem_dir {
+			data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'],
+				os.join_path(os.temp_dir(), 'esv_memory'))
+			if mut ns := storage.new_native_memory_store(data_dir) {
+				ns.cleanup_expired(false)
+				ns.compact() or {
+					eprintln('[server_tools] native memory store compact failed: ${err}')
+				}
+				h.tool_ctx.memory_store = ns
+				if h.tool_ctx.sgf_ctrl != unsafe { nil } {
+					h.tool_ctx.sgf_ctrl = kv.new_sgf_orbital_controller(kv.SgfConfig{}, ns)
+				}
+			}
+		}
 		if cfg.braid_kv_enabled && h.tool_ctx.braid_mgr == unsafe { nil } {
 			h.tool_ctx.braid_mgr = kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
 				kv.braid_bw_from_probe(3500.0, 80.0, 131072.0))
@@ -366,7 +383,7 @@ fn append_memory_tools(mut tools []json2.Any, call_type string) {
 		p_store, [json2.Any('content')], call_type)
 }
 
-pub fn autoinject_server_tools(mut req_map map[string]json2.Any, call_type string, cfg config.RuntimeConfig) {
+pub fn autoinject_server_tools(mut req_map map[string]json2.Any, call_type string, cfg &config.RuntimeConfig) {
 	if !cfg.server_tools_enabled {
 		return
 	}
@@ -597,7 +614,7 @@ pub fn run_anthropic_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 	return out
 }
 
-pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp ServerGuardInput) ServerGuardResult {
+pub fn run_request_and_stream_guards(mut ctx ServerToolContext, inp &ServerGuardInput) ServerGuardResult {
 	mut res := ServerGuardResult{
 		audit_passed:       true
 		healed_shell_val:   inp.shell_arg_val
@@ -750,7 +767,7 @@ fn (mut h Handler) apply_output_security_guards(req_map map[string]json2.Any, pa
 	}
 	mut ctx := h.get_tool_ctx()
 	conv_id := resolve_guard_session_id(req_map)
-	guard_res := run_request_and_stream_guards(mut ctx, ServerGuardInput{
+	guard_res := run_request_and_stream_guards(mut ctx, &ServerGuardInput{
 		session_id:     conv_id
 		prompt_context: prompt_context
 		response_text:  response_text
@@ -766,5 +783,5 @@ fn (mut h Handler) apply_output_security_guards(req_map map[string]json2.Any, pa
 
 fn (mut h Handler) prepare_server_tools_and_guards(mut req_map map[string]json2.Any, call_type string, _ string) {
 	cfg := h.cfg_store.snapshot()
-	autoinject_server_tools(mut req_map, call_type, cfg)
+	autoinject_server_tools(mut req_map, call_type, &cfg)
 }

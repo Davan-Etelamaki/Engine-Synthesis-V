@@ -322,14 +322,13 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 		if loc.meta.length == 0 {
 			continue
 		}
-		mut raw := []u8{}
-		if exlr8_backed {
-			raw = dflash_drafter_exlr8_tensor_bytes(mut exlr8_session, name, loc) or {
+		raw := if exlr8_backed {
+			dflash_drafter_exlr8_tensor_bytes(mut exlr8_session, name, loc) or {
 				d.close()
 				return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
 			}
 		} else {
-			raw = dflash_drafter_tensor_bytes(&fitq_file, fitq_backed, name, loc) or {
+			dflash_drafter_tensor_bytes(&fitq_file, fitq_backed, name, loc) or {
 				d.close()
 				return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
 			}

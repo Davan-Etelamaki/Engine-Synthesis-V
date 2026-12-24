@@ -787,7 +787,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 	nc_check(cuda.memcpy_async(cat_h_dst, m.nc.mtp_h_buf, h_bytes, 3, stream),
 		'memcpy_async(mtp_cat_h)')!
 
-	nc_check(nc_mtp_linear_proj(mtp, m.nc.mtp_cat_buf, mtp.mtp_linear, m.nc.mtp_proj_buf, m.nc.exl3_work_x, 1,
+	nc_check(nc_mtp_linear_proj(&mtp, m.nc.mtp_cat_buf, &mtp.mtp_linear, m.nc.mtp_proj_buf, m.nc.exl3_work_x, 1,
 		h * 2, h, stream), 'nc_mtp_linear_proj(mtp_linear)')!
 
 	// MTP transformer block: DSA attention + residual (windowed sink=128+ring past slot cap)
@@ -820,11 +820,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				m.nc.norm_buf, 1, h, rms_eps, 0, 0, stream), 'rmsnorm_f16(mtp_attn_norm)')!
 			attn_in = m.nc.norm_buf
 		}
-		nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_wq, m.nc.q_buf, m.nc.exl3_work_x, 1, h, dsa_q_dim,
+		nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_wq, m.nc.q_buf, m.nc.exl3_work_x, 1, h, dsa_q_dim,
 			stream), 'nc_mtp_linear_proj(mtp_dsa_wq)')!
-		nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, 1, h, dsa_kv_dim,
+		nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, 1, h, dsa_kv_dim,
 			stream), 'nc_mtp_linear_proj(mtp_dsa_wk)')!
-		nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, 1, h, dsa_kv_dim,
+		nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, 1, h, dsa_kv_dim,
 			stream), 'nc_mtp_linear_proj(mtp_dsa_wv)')!
 
 		if !m.nc.dsa_use_fp8 {
@@ -851,16 +851,16 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				}
 				q_in_ptr = m.nc.ffn_h_buf
 			}
-			nc_check(nc_mtp_linear_proj(mtp, q_in_ptr, lw.dsa_idx_wq_b, m.nc.idx_q_buf, m.nc.exl3_work_x, 1,
+			nc_check(nc_mtp_linear_proj(&mtp, q_in_ptr, &lw.dsa_idx_wq_b, m.nc.idx_q_buf, m.nc.exl3_work_x, 1,
 				h, dsa_nh * dsa_hd, stream), 'nc_mtp_linear_proj(mtp_dsa_idx_wq_b)')!
-			nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x, 1, h,
+			nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x, 1, h,
 				dsa_hd, stream), 'nc_mtp_linear_proj(mtp_dsa_idx_wk)')!
 			if lw.dsa_idx_k_norm_w != unsafe { nil } {
 				nc_check(cuda.nc_layernorm_bias_f16(m.nc.idx_k_buf, lw.dsa_idx_k_norm_w,
 					lw.dsa_idx_k_norm_b, m.nc.idx_k_buf, 1, dsa_hd, dsa_eps, stream),
 					'nc_layernorm_bias_f16(mtp_dsa_idx_k_norm)')!
 			}
-			nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_idx_weights_proj, m.nc.idx_w_buf,
+			nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_idx_weights_proj, m.nc.idx_w_buf,
 				m.nc.exl3_work_x, 1, h, dsa_nh, stream), 'nc_mtp_linear_proj(mtp_dsa_idx_weights_proj)')!
 			if m.nc.dsa_use_fp8 {
 				nc_check(cuda.nc_dsa_kv_quant_append_fp8(m.nc.k_buf, m.nc.v_buf, m.nc.idx_k_buf,
@@ -904,7 +904,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				m.nc.mtp_dsa_v_cache[slot_id], m.nc.idx_topk_buf, m.nc.attn_out_buf, 1, kv_len, q_heads,
 				kv_heads, hd, dsa_topk, sm_scale, phys_pos, stream), 'nc_dsa_sparse_attn_f16(mtp)')!
 		}
-		nc_check(nc_mtp_linear_proj(mtp, m.nc.attn_out_buf, lw.dsa_wo, m.nc.sub_out_buf, m.nc.exl3_work_x, 1,
+		nc_check(nc_mtp_linear_proj(&mtp, m.nc.attn_out_buf, &lw.dsa_wo, m.nc.sub_out_buf, m.nc.exl3_work_x, 1,
 			dsa_q_dim, h, stream), 'nc_mtp_linear_proj(mtp_dsa_wo)')!
 		if lw.moe_gate != unsafe { nil } && lw.experts.len > 0
 			&& lw.shortcut_moe_pre_norm != unsafe { nil } {
@@ -953,7 +953,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 
 		mut latent_in := voidptr(routed_in)
 		if lw.routed_expert_down_proj.w != unsafe { nil } {
-			nc_check(nc_mtp_linear_proj(mtp, routed_in, lw.routed_expert_down_proj, m.nc.moe_latent_buf,
+			nc_check(nc_mtp_linear_proj(&mtp, routed_in, &lw.routed_expert_down_proj, m.nc.moe_latent_buf,
 				m.nc.exl3_work_x, 1, h, latent_dim, stream),
 				'nc_mtp_linear_proj(mtp_routed_expert_down_proj)')!
 			latent_in = m.nc.moe_latent_buf
@@ -998,11 +998,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 					continue
 				}
 				exp := lw.experts[eid]
-				nc_check(nc_linear_proj(latent_in, exp.w1, m.nc.moe_exp_h_buf, m.nc.exl3_work_x, 1,
+				nc_check(nc_linear_proj(latent_in, &exp.w1, m.nc.moe_exp_h_buf, m.nc.exl3_work_x, 1,
 					latent_dim, moe_inter, stream), 'nc_linear_proj(mtp_moe_expert_w1)')!
 				nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.moe_exp_h_buf, m.nc.moe_exp_act_buf,
 					i64(moe_inter), clamp_scale, stream), 'nc_clamped_squared_relu_f16(mtp_moe_expert)')!
-				nc_check(nc_linear_proj(m.nc.moe_exp_act_buf, exp.w2, m.nc.moe_exp_out_buf,
+				nc_check(nc_linear_proj(m.nc.moe_exp_act_buf, &exp.w2, m.nc.moe_exp_out_buf,
 					m.nc.exl3_work_x, 1, moe_inter, latent_dim, stream),
 					'nc_linear_proj(mtp_moe_expert_w2)')!
 				w_dev := unsafe { &f32(u64(m.nc.moe_weights_buf) + u64(k) * 4) }
@@ -1019,7 +1019,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 			up_in = m.nc.moe_norm_buf
 		}
 		if lw.routed_expert_up_proj.w != unsafe { nil } {
-			nc_check(nc_mtp_linear_proj(mtp, up_in, lw.routed_expert_up_proj, m.nc.sub_out_buf,
+			nc_check(nc_mtp_linear_proj(&mtp, up_in, &lw.routed_expert_up_proj, m.nc.sub_out_buf,
 				m.nc.exl3_work_x, 1, latent_dim, h, stream),
 				'nc_mtp_linear_proj(mtp_routed_expert_up_proj)')!
 		} else {
@@ -1027,11 +1027,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				'memcpy_async(mtp_moe_sub_out_buf)')!
 		}
 		if lw.shared_w1.w != unsafe { nil } && lw.shared_w2.w != unsafe { nil } {
-			nc_check(nc_mtp_linear_proj(mtp, ffn_in, lw.shared_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, 1, h,
+			nc_check(nc_mtp_linear_proj(&mtp, ffn_in, &lw.shared_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, 1, h,
 				shared_inter, stream), 'nc_mtp_linear_proj(mtp_shared_w1)')!
 			nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.ffn_h_buf, m.nc.ffn_act_buf,
 				i64(shared_inter), clamp_scale, stream), 'nc_clamped_squared_relu_f16(mtp_shared)')!
-			nc_check(nc_mtp_linear_proj(mtp, m.nc.ffn_act_buf, lw.shared_w2, m.nc.moe_exp_out_buf,
+			nc_check(nc_mtp_linear_proj(&mtp, m.nc.ffn_act_buf, &lw.shared_w2, m.nc.moe_exp_out_buf,
 				m.nc.exl3_work_x, 1, shared_inter, h, stream), 'nc_mtp_linear_proj(mtp_shared_w2)')!
 			nc_check(cuda.residual_add_f16(m.nc.sub_out_buf, m.nc.moe_exp_out_buf, h, stream),
 				'residual_add_f16(mtp_shared)')!
@@ -1046,11 +1046,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				m.nc.norm_buf, 1, h, rms_eps, 0, 0, stream), 'rmsnorm_f16(mtp_ffn_norm)')!
 			ffn_in = m.nc.norm_buf
 		}
-		nc_check(nc_mtp_linear_proj(mtp, ffn_in, lw.dense_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, 1, h,
+		nc_check(nc_mtp_linear_proj(&mtp, ffn_in, &lw.dense_w1, m.nc.ffn_h_buf, m.nc.exl3_work_x, 1, h,
 			inter, stream), 'nc_mtp_linear_proj(mtp_dense_w1)')!
 		nc_check(cuda.nc_clamped_squared_relu_f16(m.nc.ffn_h_buf, m.nc.ffn_act_buf, i64(inter),
 			clamp_scale, stream), 'nc_clamped_squared_relu_f16(mtp)')!
-		nc_check(nc_mtp_linear_proj(mtp, m.nc.ffn_act_buf, lw.dense_w2, m.nc.sub_out_buf,
+		nc_check(nc_mtp_linear_proj(&mtp, m.nc.ffn_act_buf, &lw.dense_w2, m.nc.sub_out_buf,
 			m.nc.exl3_work_x, 1, inter, h, stream), 'nc_mtp_linear_proj(mtp_dense_w2)')!
 		nc_check(cuda.residual_add_f16(m.nc.mtp_proj_buf, m.nc.sub_out_buf, h, stream),
 			'residual_add_f16(mtp)')!
@@ -1084,7 +1084,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_mtp_step(prev_hidden_f16 voidptr, draft_t
 				vocab, m.nc.d_token_ids, m.nc.d_mtp_sl_vals, m.nc.d_mtp_sl_ids, stream),
 				'nc_mtp_shortlist_argmax_6b_f16(mtp)')!
 		} else {
-			nc_check(nc_lmhead_proj(out_h, m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x, 1, h,
+			nc_check(nc_lmhead_proj(out_h, &m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x, 1, h,
 				vocab, stream), 'nc_lmhead_proj(mtp_output)')!
 			nc_check(cuda.argmax_f16_rows(m.nc.logits_f16_buf, m.nc.d_token_ids, 1, vocab, stream),
 				'argmax_f16_rows(mtp)')!
@@ -1177,7 +1177,7 @@ pub fn (mut m Qwen4ExpModel) seed_nemochonk_mtp_kv(h_f16 voidptr, next_toks []u3
 		cuda.cuda_memcpy_device_to_device, stream), 'memcpy_2d_async(mtp_seed_cat_h)')!
 
 	proj_buf := m.nc.sub_out_buf
-	nc_check(nc_mtp_linear_proj(mtp, cat_buf, mtp.mtp_linear, proj_buf, m.nc.exl3_work_x, i32(n_eff), h * 2,
+	nc_check(nc_mtp_linear_proj(&mtp, cat_buf, &mtp.mtp_linear, proj_buf, m.nc.exl3_work_x, i32(n_eff), h * 2,
 		h, stream), 'nc_mtp_linear_proj(mtp_seed_linear)')!
 
 	if !m.nc.mtp_subvocab.bank_ready && !m.nc.mtp_subvocab.disabled && m.nc.mtp_subvocab.shadow_ready
@@ -1204,15 +1204,15 @@ pub fn (mut m Qwen4ExpModel) seed_nemochonk_mtp_kv(h_f16 voidptr, next_toks []u3
 				i32(n_eff), h, rms_eps, 0, 0, stream), 'rmsnorm_f16(mtp_seed_attn_norm)')!
 			attn_in = h_buf
 		}
-		nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, i32(n_eff), h,
+		nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_wk, m.nc.k_buf, m.nc.exl3_work_x, i32(n_eff), h,
 			dsa_kv_dim, stream), 'nc_mtp_linear_proj(mtp_seed_dsa_wk)')!
-		nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, i32(n_eff), h,
+		nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_wv, m.nc.v_buf, m.nc.exl3_work_x, i32(n_eff), h,
 			dsa_kv_dim, stream), 'nc_mtp_linear_proj(mtp_seed_dsa_wv)')!
 
 		if m.nc.dsa_use_fp8 {
 			mut has_ik := lw.dsa_idx_wk.w != unsafe { nil }
 			if has_ik {
-				nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x,
+				nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x,
 					i32(n_eff), h, dsa_hd, stream), 'nc_mtp_linear_proj(mtp_seed_dsa_idx_wk)')!
 				if lw.dsa_idx_k_norm_w != unsafe { nil } {
 					nc_check(cuda.nc_layernorm_bias_f16(m.nc.idx_k_buf, lw.dsa_idx_k_norm_w,
@@ -1254,7 +1254,7 @@ pub fn (mut m Qwen4ExpModel) seed_nemochonk_mtp_kv(h_f16 voidptr, next_toks []u3
 			kv_row_bytes := u64(dsa_kv_dim) * 2
 			has_ik := lw.dsa_idx_wk.w != unsafe { nil }
 			if has_ik {
-				nc_check(nc_mtp_linear_proj(mtp, attn_in, lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x,
+				nc_check(nc_mtp_linear_proj(&mtp, attn_in, &lw.dsa_idx_wk, m.nc.idx_k_buf, m.nc.exl3_work_x,
 					i32(n_eff), h, dsa_hd, stream), 'nc_mtp_linear_proj(mtp_seed_dsa_idx_wk)')!
 				if lw.dsa_idx_k_norm_w != unsafe { nil } {
 					nc_check(cuda.nc_layernorm_bias_f16(m.nc.idx_k_buf, lw.dsa_idx_k_norm_w,

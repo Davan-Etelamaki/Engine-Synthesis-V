@@ -790,7 +790,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	m.ext_step_dispatch(1, 32, false, false)
 
 	// 3. ext_dispatch_moe_routing (mode 0 no-op + mode 1 singleton_share)
-	assert ext_dispatch_moe_routing(ExtMoeRoutingArgs{}, m.streams.compute) == 0
+	assert ext_dispatch_moe_routing(&ExtMoeRoutingArgs{}, m.streams.compute) == 0
 	d_eids := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_ew := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_rlog := cuda.malloc_device(256) or { assert false, '${err}'; return }
@@ -805,7 +805,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	cuda.memset_async(d_ew, 0, 64, m.streams.compute)
 	cuda.memset_async(d_rlog, 0, 256, m.streams.compute)
 	cuda.memset_async(d_swap, 0, 4, m.streams.compute)
-	rc_moe := ext_dispatch_moe_routing(ExtMoeRoutingArgs{
+	rc_moe := ext_dispatch_moe_routing(&ExtMoeRoutingArgs{
 		mode:              1
 		expert_ids:        unsafe { &i32(d_eids) }
 		expert_weights:    unsafe { &f32(d_ew) }
@@ -820,7 +820,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_moe == 0
 
 	// 4. ext_dispatch_moe_sm120_mma_pdl (mode 0 no-op + mode 3 PDL megakernel)
-	assert ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{}, m.streams.compute) == 0
+	assert ext_dispatch_moe_sm120_mma_pdl(&ExtMoeSm120Args{}, m.streams.compute) == 0
 	d_pdl_x := cuda.malloc_device(256) or { assert false, '${err}'; return }
 	d_pdl_nw := cuda.malloc_device(256) or { assert false, '${err}'; return }
 	d_pdl_gw := cuda.malloc_device(1024) or { assert false, '${err}'; return }
@@ -847,7 +847,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	cuda.memset_async(d_pdl_out, 0, 256, m.streams.compute)
 	cuda.memset_async(d_pdl_scr, 0, 512, m.streams.compute)
 	cuda.memset_async(d_pdl_ep, 0, 16, m.streams.compute)
-	rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
+	rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(&ExtMoeSm120Args{
 		mode:               3
 		sm_arch:            plan.sm_arch
 		x_f16:              d_pdl_x
@@ -867,8 +867,8 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_sm120 == 0
 
 	// 5. ext_dispatch_gemv_norm (mode 0 no-op + mode 4 cluster_rmsnorm_mix_f16)
-	assert ext_dispatch_gemv_norm(ExtGemvNormArgs{}, m.streams.compute) == 0
-	rc_norm := ext_dispatch_gemv_norm(ExtGemvNormArgs{
+	assert ext_dispatch_gemv_norm(&ExtGemvNormArgs{}, m.streams.compute) == 0
+	rc_norm := ext_dispatch_gemv_norm(&ExtGemvNormArgs{
 		mode:       4
 		x_f16:      d_pdl_x
 		weight_f16: d_pdl_nw
@@ -880,7 +880,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_norm == 0
 
 	// 6. ext_dispatch_lmhead_sampler (mode 0 no-op + mode 4 sparse_subvocab_residual_sample_f32)
-	assert ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{}, m.streams.compute) == 0
+	assert ext_dispatch_lmhead_sampler(&ExtLmHeadSamplerArgs{}, m.streams.compute) == 0
 	d_psub := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_qsub := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_map := cuda.malloc_device(64) or { assert false, '${err}'; return }
@@ -899,7 +899,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert cuda.memcpy_sync(d_psub, h_p.data, 16, cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(d_qsub, h_q.data, 16, cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(d_map, h_map.data, 16, cuda.cuda_memcpy_host_to_device) == 0
-	rc_samp := ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
+	rc_samp := ext_dispatch_lmhead_sampler(&ExtLmHeadSamplerArgs{
 		mode:              4
 		p_sub:             unsafe { &f32(d_psub) }
 		q_sub:             unsafe { &f32(d_qsub) }
@@ -913,7 +913,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_samp == 0
 
 	// 7. ext_dispatch_graph_dma (mode 0 no-op + mode 2 three_stream_overlap_step)
-	assert ext_dispatch_graph_dma(ExtGraphDmaArgs{}, m.streams.compute, m.streams.dma, m.streams.dma) == 0
+	assert ext_dispatch_graph_dma(&ExtGraphDmaArgs{}, m.streams.compute, m.streams.dma, m.streams.dma) == 0
 	d_m := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_a := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_b := cuda.malloc_device(64) or { assert false, '${err}'; return }
@@ -927,7 +927,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	cuda.memset_async(d_m, 0, 64, m.streams.compute)
 	cuda.memset_async(d_a, 0, 64, m.streams.compute)
 	cuda.memset_async(d_b, 0, 64, m.streams.compute)
-	rc_dma := ext_dispatch_graph_dma(ExtGraphDmaArgs{
+	rc_dma := ext_dispatch_graph_dma(&ExtGraphDmaArgs{
 		mode:   2
 		d_main: unsafe { &f32(d_m) }
 		d_aux:  unsafe { &f32(d_a) }
@@ -938,7 +938,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_dma == 0
 
 	// 8. ext_dispatch_qsa_kv (mode 0 no-op + mode 5 kv_swa_4warp_decode_f16)
-	assert ext_dispatch_qsa_kv(ExtQsaKvArgs{}, m.streams.compute) == 0
+	assert ext_dispatch_qsa_kv(&ExtQsaKvArgs{}, m.streams.compute) == 0
 	d_sq := cuda.malloc_device(256) or { assert false, '${err}'; return }
 	d_sk := cuda.malloc_device(2048) or { assert false, '${err}'; return }
 	d_sv := cuda.malloc_device(2048) or { assert false, '${err}'; return }
@@ -952,7 +952,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	cuda.memset_async(d_sq, 0, 256, m.streams.compute)
 	cuda.memset_async(d_sk, 0, 2048, m.streams.compute)
 	cuda.memset_async(d_sv, 0, 2048, m.streams.compute)
-	rc_qsa := ext_dispatch_qsa_kv(ExtQsaKvArgs{
+	rc_qsa := ext_dispatch_qsa_kv(&ExtQsaKvArgs{
 		mode:        5
 		q_in_f16:    d_sq
 		k_in_f16:    d_sk
@@ -970,7 +970,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_qsa == 0
 
 	// 9. ext_dispatch_gdn (mode 0 no-op + mode 4 gdn_per_key_channel_decay_pdl_f32)
-	assert ext_dispatch_gdn(ExtGdnArgs{}, m.streams.compute) == 0
+	assert ext_dispatch_gdn(&ExtGdnArgs{}, m.streams.compute) == 0
 	d_gs := cuda.malloc_device(1024) or { assert false, '${err}'; return }
 	d_gq := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_gk := cuda.malloc_device(64) or { assert false, '${err}'; return }
@@ -993,7 +993,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	cuda.memset_async(d_gv, 0, 64, m.streams.compute)
 	cuda.memset_async(d_gg, 0, 64, m.streams.compute)
 	cuda.memset_async(d_gb, 0, 64, m.streams.compute)
-	rc_gdn := ext_dispatch_gdn(ExtGdnArgs{
+	rc_gdn := ext_dispatch_gdn(&ExtGdnArgs{
 		mode:  4
 		s:     unsafe { &f32(d_gs) }
 		q_log: unsafe { &f32(d_gq) }
@@ -1009,7 +1009,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	assert rc_gdn == 0
 
 	// 10. ext_dispatch_ncm_vq (mode 0 no-op + mode 1 ncm_residual_vq_step_f16)
-	assert ext_dispatch_ncm_vq(ExtNcmVqArgs{}, m.streams.compute) == 0
+	assert ext_dispatch_ncm_vq(&ExtNcmVqArgs{}, m.streams.compute) == 0
 	d_res := cuda.malloc_device(64) or { assert false, '${err}'; return }
 	d_cb := cuda.malloc_device(256) or { assert false, '${err}'; return }
 	d_oc := cuda.malloc_device(16) or { assert false, '${err}'; return }
@@ -1022,7 +1022,7 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	}
 	cuda.memset_async(d_res, 0, 64, m.streams.compute)
 	cuda.memset_async(d_cb, 0, 256, m.streams.compute)
-	rc_vq := ext_dispatch_ncm_vq(ExtNcmVqArgs{
+	rc_vq := ext_dispatch_ncm_vq(&ExtNcmVqArgs{
 		mode:              1
 		residual_in_f16:   d_res
 		codebook_f16:      d_cb

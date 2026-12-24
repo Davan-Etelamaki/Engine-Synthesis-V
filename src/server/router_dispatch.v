@@ -327,6 +327,21 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 			h.lane_admission.release(mut lane_res)
 		}
 	}
+	if h.guest_guard != unsafe { nil }
+		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+			'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions'] {
+		mut is_sleeping := false
+		mut gg_ref := h.guest_guard
+		mut sl_ptr := &is_sleeping
+		h.run_serialized(fn [gg_ref, mut sl_ptr] () {
+			unsafe {
+				*sl_ptr = gg_ref.active
+			}
+		})
+		if is_sleeping {
+			return apply_cors_for_req(err_resp(.service_unavailable, 'Server is sleeping; call POST /wake to resume inference', 'server_sleeping'), req, path)
+		}
+	}
 	mut p3_st := p3_compat_state()
 	if sup_resp := p3_st.check_supervisor_inference_gate(path) {
 		p3_st.record_live_request(req.method.str(), path, sup_resp.status_code, 0.0)
@@ -335,10 +350,15 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 	t0 := time.sys_mono_now()
 	req_id := resolve_request_id(req)
 	mut routed_req := req
-	if (routed_req.header.get_custom('X-Request-Id') or { '' }).trim_space().len == 0 {
-		routed_req.header.add_custom('X-Request-Id', req_id) or {}
+	if header_get_custom_opt(routed_req.header, 'X-Request-Id').trim_space().len == 0 {
+		header_add_custom_logged(mut routed_req.header, 'X-Request-Id', req_id)
 	}
-	resp := apply_request_id_header(apply_cors_for_req(h.handle_route(routed_req, path, query), req, path), req_id)
+	span_tid := u64(C.pthread_self())
+	span_id, span_start_ns := live_trace_span_enter('route', '${req.method.str()} ${path}',
+		span_tid)
+	raw_route_resp := h.handle_route(routed_req, path, query)
+	live_trace_span_exit(span_id, span_tid, span_start_ns)
+	resp := apply_request_id_header(apply_cors_for_req(raw_route_resp, req, path), req_id)
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
 	h.api_monitor_mu.@lock()
@@ -446,6 +466,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 	if req.method == .trace || req.method == .connect {
 		return err_resp(.method_not_allowed, 'Method ${req.method.str()} is not allowed', 'method_not_allowed')
 	}
+	live_trace_record_hit('route', '${req.method.str()} ${path}')
 	match path {
 		'/ping' {
 			return h.handle_ping(req)
@@ -475,7 +496,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			h.metrics.mu.unlock()
 			h_tel := h.get_telemetry_snapshot()
 			h_sched_m := h_tel.sched_m
-			h_alarms := h.collect_wiring_alarms(cfg, h_sched_m, h_req_tot,
+			h_alarms := h.collect_wiring_alarms(&cfg, &h_sched_m, h_req_tot,
 				h_hook_acc + h_sched_m.acc_a, h_hook_prop + h_sched_m.acc_w, h_df_drafts,
 				h_df_ctx, h_tel.eager_fallback)
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
@@ -522,7 +543,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			cfg := h.cfg_store.snapshot()
 			created := time.now().unix()
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
-			s1_models := system_one_models_catalog_json_with_vision(cfg, has_vision)
+			s1_models := system_one_models_catalog_json_with_vision(&cfg, has_vision)
 			return json_resp(.ok, '{"object":"list","data":[{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}],"models":${s1_models}}')
 		}
 		'/v1/chat/completions' {
@@ -668,6 +689,21 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 		}
 		'/v1/admin/hibernate' {
 			return h.handle_admin_hibernate(req)
+		}
+		'/v1/admin/trace/activity' {
+			return h.handle_admin_trace_activity(req, query)
+		}
+		'/v1/admin/trace/treemap' {
+			return h.handle_admin_trace_treemap(req, query)
+		}
+		'/v1/admin/trace/account' {
+			return h.handle_admin_trace_account(req, query)
+		}
+		'/v1/admin/trace/export' {
+			return h.handle_admin_trace_export(req, query)
+		}
+		'/v1/admin/trace/toggle' {
+			return h.handle_admin_trace_toggle(req)
 		}
 		'/v1/cache/memory' {
 			return h.handle_cache_memory(req)
@@ -914,7 +950,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 				0.0
 			}
 			eff_kv := config.total_context_tokens(cfg)
-			b_alarms := h.collect_wiring_alarms(cfg, sched_m, req_tot,
+			b_alarms := h.collect_wiring_alarms(&cfg, &sched_m, req_tot,
 				b_hook_acc + sched_m.acc_a, b_hook_prop + sched_m.acc_w, b_df_drafts, b_df_ctx,
 				b_tel.eager_fallback)
 			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"dflash_drafts_total":${b_df_drafts},"dflash_ctx_kv_appends_total":${b_df_ctx},"wiring_alarms_total":${b_alarms.len},"wiring_alarms":${wiring_alarms_json(b_alarms)},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${stage_profiling_enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
@@ -1058,12 +1094,37 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 	}
 }
 
+pub fn (mut h Handler) live_cidr_rules() []substrate.CidrRule {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.cidr_rules.clone()
+}
+
 fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 	ep := h.cfg_store.update_knobs(updates)!
 	next_cfg := h.cfg_store.snapshot()
+	if 'metrics_token' in updates {
+		h.token_store.metrics_token_hash = if next_cfg.metrics_token.len > 0 {
+			substrate.sha256_hex_str(next_cfg.metrics_token)
+		} else {
+			''
+		}
+	}
+	if 'allowed_cidrs' in updates {
+		parsed_cidrs := substrate.parse_cidr_list(next_cfg.allowed_cidrs) or {
+			return error(config.tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
+				'parse', '{"type":"string"}'))
+		}
+		h.mu.@lock()
+		h.cidr_rules = parsed_cidrs
+		h.mu.unlock()
+	}
 	mut mdl_ref := h.opts.model
 	mut pt_ref := h.pt
-	h.run_serialized(fn [next_cfg, mut mdl_ref, mut pt_ref] () {
+	mut sched_ref := h.sched
+	h.run_serialized(fn [next_cfg, mut mdl_ref, mut pt_ref, mut sched_ref] () {
 		cuda.set_moe_ballot_verify_enabled(if next_cfg.moe_ballot_verify_enabled {
 			1
 		} else {
@@ -1079,11 +1140,15 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 		if pt_ref != unsafe { nil } {
 			pt_ref.apply_kv_policy_config(next_cfg)
 		}
+		if sched_ref != unsafe { nil } {
+			sched_ref.sync_runtime_knobs(next_cfg)
+		}
 		if mdl_ref != unsafe { nil } {
 			// Always synchronize compute stream BEFORE destroying ANY CUDA graph,
 			// and invalidate both graph_runner and mtp_head.step_graph on knob change.
 			cuda.stream_synchronize(mdl_ref.streams.compute)
 			mdl_ref.cfg = next_cfg
+			mdl_ref.photon_hier.cfg.enabled = next_cfg.photon_enabled
 			mdl_ref.graph_runner.invalidate_captured()
 			if mdl_ref.mtp_head.step_graph != unsafe { nil }
 				|| mdl_ref.mtp_head.step_exec != unsafe { nil } {

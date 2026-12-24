@@ -818,6 +818,7 @@ pub fn handle_image_ops(body string) (int, string) {
 		if parsed.op.to_lower() == 'sel.subject' {
 			needs_subject = true
 		}
+		live_trace_record_hit('image_op', parsed.op)
 		ops << parsed
 	}
 	if time.sys_mono_now() >= deadline_ns {

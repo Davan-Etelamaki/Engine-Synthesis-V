@@ -66,7 +66,7 @@ fn test_configure_cognition_guard_persists_fields() {
 		cert_enabled:        true
 		cert_top_k:          3
 	}
-	sched.configure_cognition_guard(gcfg)
+	sched.configure_cognition_guard(&gcfg)
 	assert sched.cognition_guard_cfg.margin_enabled
 	assert sched.cognition_guard_cfg.margin_score_a == 1.25
 	assert sched.cognition_guard_cfg.margin_score_b == 0.25

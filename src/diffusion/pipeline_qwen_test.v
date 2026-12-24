@@ -72,7 +72,7 @@ fn build_tiny_qwen_pipeline(arch DiffusionArch) !QwenImagePipeline {
 		weight_format:       .bf16
 	}
 	te_w := init_qwen_text_encoder_weights_deterministic(&te_cfg, u64(11))!
-	te_base := new_qwen_text_encoder(te_cfg, te_w)!
+	te_base := new_qwen_text_encoder(&te_cfg, te_w)!
 	te := QwenTextEncoder{
 		cfg:     te_base.cfg
 		weights: te_base.weights
@@ -98,7 +98,7 @@ fn build_tiny_qwen_pipeline(arch DiffusionArch) !QwenImagePipeline {
 		weight_format:       .bf16
 	}
 	dit_w := init_qwen21_dit_weights_deterministic(&dit_cfg, u64(22))!
-	dit := new_qwen21_dit(dit_cfg, dit_w)!
+	dit := new_qwen21_dit(&dit_cfg, &dit_w)!
 
 	vae_cfg := QwenVaeConfig{
 		preset:               if arch == .qwen_image_21 { .qwen_image_21 } else { .qwen_image_v1 }
@@ -118,10 +118,10 @@ fn build_tiny_qwen_pipeline(arch DiffusionArch) !QwenImagePipeline {
 		has_calibrated_stats: true
 	}
 	vae_w := init_qwen21_vae_weights_deterministic(&vae_cfg, u64(33), 1)!
-	vae := new_qwen21_vae(vae_cfg, vae_w, 0, 0, .cosine, false)!
+	vae := new_qwen21_vae(&vae_cfg, &vae_w, 0, 0, .cosine, false)!
 
 	res := media.new_residency_manager(u64(1024 * 1024 * 1024), u64(256 * 1024 * 1024), u64(256 * 1024 * 1024))
-	return new_qwen_image_pipeline(arch, te, dit, vae, res, false)
+	return new_qwen_image_pipeline(arch, te, dit, vae, &res, false)
 }
 
 fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
@@ -143,7 +143,7 @@ fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
 		output_format: .png
 		background:    .transparent
 	}
-	imgs_a := pipe.generate(req) or { panic(err) }
+	imgs_a := pipe.generate(&req) or { panic(err) }
 	assert imgs_a.len == 1
 	assert imgs_a[0].channels == 4
 	assert imgs_a[0].mime_type == 'image/png'
@@ -151,7 +151,7 @@ fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
 	assert pipe.last_stats.prefix_cache_misses == 1
 	assert pipe.last_stats.prefix_cache_hits == 7
 
-	imgs_b := pipe.generate(req) or { panic(err) }
+	imgs_b := pipe.generate(&req) or { panic(err) }
 	assert imgs_a[0].data == imgs_b[0].data
 
 	// Different seed yields distinct output.
@@ -169,7 +169,7 @@ fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
 		output_format: .png
 		background:    .transparent
 	}
-	imgs_c := pipe.generate(req_diff) or { panic(err) }
+	imgs_c := pipe.generate(&req_diff) or { panic(err) }
 	assert imgs_c[0].data != imgs_a[0].data
 
 	// Multi-stage hires_refine executes cleanly.
@@ -209,7 +209,7 @@ fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
 			},
 		]
 	}
-	hires := pipe.generate(req_hires) or { panic(err) }
+	hires := pipe.generate(&req_hires) or { panic(err) }
 	assert hires[0].width == 8 && hires[0].height == 8
 	assert pipe.last_stats.stages_executed == 2
 
@@ -221,7 +221,7 @@ fn test_qwen_pipeline_determinism_seed_delta_and_rgba() {
 	}
 	prev_cwd := os.getwd()
 	os.chdir(check_dir) or { panic(err) }
-	_ = pipe.generate(req) or { panic(err) }
+	_ = pipe.generate(&req) or { panic(err) }
 	files := os.ls(check_dir) or { panic(err) }
 	os.chdir(prev_cwd) or {}
 	assert files.len == 0
@@ -243,7 +243,7 @@ fn test_qwen_pipeline_lora_hotswap_and_controlnet_identity() {
 		output_format: .png
 		background:    .opaque
 	}
-	base_img := pipe.generate(base_req) or { panic(err) }
+	base_img := pipe.generate(&base_req) or { panic(err) }
 
 	// Register LoRA and verify A -> none restores bit-for-bit baseline.
 	pipe.register_lora('style_a', {
@@ -283,10 +283,10 @@ fn test_qwen_pipeline_lora_hotswap_and_controlnet_identity() {
 		background:    .opaque
 		loras:         [LoraUnit{ name: 'style_a', weight: 1.0 }]
 	}
-	lora_img := pipe.generate(lora_req) or { panic(err) }
+	lora_img := pipe.generate(&lora_req) or { panic(err) }
 	assert lora_img[0].data != base_img[0].data
 
-	after_img := pipe.generate(base_req) or { panic(err) }
+	after_img := pipe.generate(&base_req) or { panic(err) }
 	assert after_img[0].data == base_img[0].data
 
 	// ControlNet weight=0 exact identity and weight>0 measurable delta.
@@ -320,7 +320,7 @@ fn test_qwen_pipeline_lora_hotswap_and_controlnet_identity() {
 			},
 		]
 	}
-	cn0_img := pipe.generate(cn0_req) or { panic(err) }
+	cn0_img := pipe.generate(&cn0_req) or { panic(err) }
 	assert cn0_img[0].data == base_img[0].data
 	assert pipe.last_stats.controlnet_active_steps == 0
 
@@ -345,7 +345,7 @@ fn test_qwen_pipeline_lora_hotswap_and_controlnet_identity() {
 			},
 		]
 	}
-	cn1_img := pipe.generate(cn1_req) or { panic(err) }
+	cn1_img := pipe.generate(&cn1_req) or { panic(err) }
 	assert cn1_img[0].data != base_img[0].data
 	assert pipe.last_stats.controlnet_active_steps == 4
 }
@@ -379,7 +379,7 @@ fn test_qwen_pipeline_unregistered_controlnet_fails_closed() {
 	}
 	mut failed := false
 	mut err_msg := ''
-	_ = pipe.generate(unreg_req) or {
+	_ = pipe.generate(&unreg_req) or {
 		failed = true
 		err_msg = err.msg()
 		[]EncodedImage{}
@@ -430,7 +430,7 @@ fn test_qwen_pipeline_img2img_and_inpaint_mask_blend() {
 		strength:     0.75
 		mask_feather: 0
 	}
-	edited := pipe.edit(edit_req) or { panic(err) }
+	edited := pipe.edit(&edit_req) or { panic(err) }
 	assert edited.len == 1
 	decoded := decode_image(edited[0].data) or { panic(err) }
 	assert decoded.width == 4 && decoded.height == 4 && decoded.channels == 4
@@ -442,7 +442,7 @@ fn test_qwen_pipeline_img2img_and_inpaint_mask_blend() {
 
 	// Verify Qwen-Image v1 RGB pipeline also works end-to-end.
 	mut pipe_v1 := build_tiny_qwen_pipeline(.qwen_image_v1) or { panic(err) }
-	v1_imgs := pipe_v1.generate(ImageGenRequest{
+	v1_imgs := pipe_v1.generate(&ImageGenRequest{
 		model:         'qwen-image-v1'
 		prompt:        'mountain lake'
 		n:             1
@@ -632,7 +632,7 @@ fn test_qwen_edit_forwards_all_gen_request_fields_and_dims() {
 		panic(err)
 	})
 	// Explicit user dims (0 falls back to base_img dims; explicit non-zero dims honored).
-	zero_dim_imgs := pipe.edit(ImageEditRequest{
+	zero_dim_imgs := pipe.edit(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:           'qwen-image-2.1-turbo'
 			prompt:          'soft light'
@@ -663,7 +663,7 @@ fn test_qwen_edit_forwards_all_gen_request_fields_and_dims() {
 	}) or { panic(err) }
 	assert zero_dim_imgs.len == 1 && zero_dim_imgs[0].width == 4 && zero_dim_imgs[0].height == 4
 	// Masked edit with mismatched explicit output dims fails loudly instead of corrupting blend.
-	if _ := pipe.edit(ImageEditRequest{
+	if _ := pipe.edit(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'qwen-image-2.1-turbo'
 			prompt:    'mismatch'
@@ -700,7 +700,7 @@ fn test_qwen_heun_cfg_oracle_and_terminal_step() {
 		scheduler: .flow_match
 	}
 	seed := u64(777)
-	lat, stats := pipe.run_denoise_stage(stage, cond, cond_len, uncond, uncond_len, []f32{},
+	lat, stats := pipe.run_denoise_stage(&stage, cond, cond_len, uncond, uncond_len, []f32{},
 		seed, QwenPipelineStats{}) or { panic(err) }
 
 	// Independent analytical oracle:
@@ -780,7 +780,7 @@ fn test_qwen_ddim_rectified_flow_oracle() {
 		scheduler: .flow_match
 	}
 	seed := u64(909)
-	lat, stats := pipe.run_denoise_stage(stage, cond, cond_len, uncond, uncond_len, []f32{},
+	lat, stats := pipe.run_denoise_stage(&stage, cond, cond_len, uncond, uncond_len, []f32{},
 		seed, QwenPipelineStats{}) or { panic(err) }
 	assert stats.steps_executed == 3
 
@@ -866,11 +866,11 @@ fn test_cfg_scale_zero_returns_uncond() {
 		scheduler: .flow_match
 	}
 	seed := u64(314)
-	lat_zero, _ := pipe.run_denoise_stage(stage_zero, cond_t, cond_len, uncond_t, uncond_len,
+	lat_zero, _ := pipe.run_denoise_stage(&stage_zero, cond_t, cond_len, uncond_t, uncond_len,
 		[]f32{}, seed, QwenPipelineStats{}) or { panic(err) }
-	lat_unc, _ := pipe.run_denoise_stage(stage_uncond_only, uncond_t, uncond_len, cond_t,
+	lat_unc, _ := pipe.run_denoise_stage(&stage_uncond_only, uncond_t, uncond_len, cond_t,
 		cond_len, []f32{}, seed, QwenPipelineStats{}) or { panic(err) }
-	lat_cond, _ := pipe.run_denoise_stage(stage_uncond_only, cond_t, cond_len, uncond_t,
+	lat_cond, _ := pipe.run_denoise_stage(&stage_uncond_only, cond_t, cond_len, uncond_t,
 		uncond_len, []f32{}, seed, QwenPipelineStats{}) or { panic(err) }
 	mut max_diff_unc := 0.0
 	mut max_diff_cond := 0.0

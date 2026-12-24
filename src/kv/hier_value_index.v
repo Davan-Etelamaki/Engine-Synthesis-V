@@ -207,8 +207,11 @@ pub fn (idx &ValueBlockIndex) query_blocks(query_tokens [][][]f32, top_k int, ex
 	}
 
 	mut acc_score := []f64{len: num_blocks}
+	mut best_per_block := []f64{len: num_blocks}
 	for qt in query_tokens {
-		mut best_per_block := []f64{len: num_blocks, init: -1e30}
+		for b := 0; b < num_blocks; b++ {
+			best_per_block[b] = -1e30
+		}
 		for e in idx.entries {
 			mut sim := f64(0.0)
 			for l := 0; l < idx.cfg.num_layers; l++ {

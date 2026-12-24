@@ -25,7 +25,7 @@ fn test_gpu_qwen21_dit_vs_cpu_and_prefix_kv_parity() {
 
 	cfg := qpg_tiny_dit_cfg(.qwen_image_21)
 	w := qpg_init_dit_weights(&cfg, 42)
-	cpu_dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	cpu_dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	mut gpu_w := qpg_upload_dit_weights(&cfg, &w, stream)
 	defer { free_gpu_weights(mut gpu_w) }
 
@@ -101,7 +101,7 @@ fn test_gpu_qwen21_dit_vs_cpu_and_prefix_kv_parity() {
 	rel_cz, _ := qpg_rel_l2_and_max_abs(got_cz, got_nocache)
 	assert rel_cz < 1e-5, 'ControlNet w=0 must be exact identity, got rel_l2=${rel_cz}'
 
-	mut cpu_mut := new_qwen21_dit(cfg, w) or { panic(err) }
+	mut cpu_mut := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	cpu_cn, _ := cpu_mut.predict_with_prefix_cache(lat, f32(0.75), cond, 3, 2, 2, [res0],
 		[f32(0.5)]) or { panic(err) }
 	ctrl_half := GpuQwenDitControlInput{
@@ -130,7 +130,7 @@ fn test_gpu_qwen_v1_dit_vs_cpu_parity() {
 
 	cfg := qpg_tiny_dit_cfg(.qwen_image_v1)
 	w := qpg_init_dit_weights(&cfg, 142)
-	cpu_dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	cpu_dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	mut gpu_w := qpg_upload_dit_weights(&cfg, &w, stream)
 	defer { free_gpu_weights(mut gpu_w) }
 
@@ -173,7 +173,7 @@ fn test_gpu_qwen_dit_multi_lora_vs_cpu_parity() {
 
 	cfg := qpg_tiny_dit_cfg(.qwen_image_21)
 	w := qpg_init_dit_weights(&cfg, 77)
-	mut cpu_dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	mut cpu_dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	mut gpu_w := qpg_upload_dit_weights(&cfg, &w, stream)
 	defer { free_gpu_weights(mut gpu_w) }
 
@@ -277,7 +277,7 @@ fn test_gpu_text_encoder_qwen_and_ti_vs_cpu_parity() {
 
 	cfg := qpg_tiny_te_cfg()
 	w := qpg_init_te_weights(&cfg, 91)
-	cpu_te := new_qwen_text_encoder(cfg, w) or { panic(err) }
+	cpu_te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 	mut gpu_w := qpg_upload_te_weights(&cfg, &w, stream)
 	defer { free_gpu_weights(mut gpu_w) }
 
@@ -337,7 +337,7 @@ fn test_gpu_vae_qwen21_encode_decode_vs_cpu_parity() {
 
 	cfg := qpg_tiny_vae_cfg(1)
 	w := qpg_init_vae_weights(&cfg, 202)
-	cpu_vae := new_qwen21_vae(cfg, w, 0, 0, .cosine, true) or { panic(err) }
+	cpu_vae := new_qwen21_vae(&cfg, &w, 0, 0, .cosine, true) or { panic(err) }
 	mut gpu_w := qpg_upload_vae_weights(&w, stream)
 	defer { free_gpu_weights(mut gpu_w) }
 
@@ -403,15 +403,15 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	warm_init := DecodedPixels{ pixels: []u8{len: 2 * 2 * 3, init: u8(12)}, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	warm_mask := DecodedPixels{ pixels: []u8{len: 2 * 2 * 3, init: u8(255)}, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	mut warm := load_gpu_qwen_runtime(tmp, '', .qwen_image_21) or { panic(err) }
-	_ = warm.generate_gpu(make_plan(.opaque, 2.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	_ = warm.generate_gpu(&make_plan(.opaque, 2.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
-	_ = warm.generate_gpu(make_plan(.opaque, 1.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	_ = warm.generate_gpu(&make_plan(.opaque, 1.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
-	_ = warm.generate_gpu(make_plan(.opaque, 1.0, 0.5, 2), 1, warm_init, warm_mask, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	_ = warm.generate_gpu(&make_plan(.opaque, 1.0, 0.5, 2), 1, warm_init, warm_mask, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
@@ -445,7 +445,7 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	// Fail-fast: ControlNet maps without loaded ControlNet weights must error.
 	cn_px := []u8{len: 2 * 2 * 3, init: u8(255)}
 	cn_img := encode_image(cn_px, 2, 2, 3, .png, 90, 0) or { panic(err) }
-	if _ := rt.generate_gpu(make_plan(.opaque, 1.0, 1.0, 2), 42, none, none, [cn_img],
+	if _ := rt.generate_gpu(&make_plan(.opaque, 1.0, 1.0, 2), 42, none, none, [cn_img],
 		map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true)
 	{
 		rt.free()
@@ -454,12 +454,12 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 
 	// Deterministic RGB + CFG + RGBA + img2img/inpaint.
 	p_rgb := make_plan(.opaque, 2.0, 1.0, 2)
-	img1 := rt.generate_gpu(p_rgb, 42, none, none, []EncodedImage{},
+	img1 := rt.generate_gpu(&p_rgb, 42, none, none, []EncodedImage{},
 		map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
 	}
-	img2 := rt.generate_gpu(p_rgb, 42, none, none, []EncodedImage{},
+	img2 := rt.generate_gpu(&p_rgb, 42, none, none, []EncodedImage{},
 		map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
@@ -468,7 +468,7 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	dec1 := decode_image(img1.data) or { panic(err) }
 	assert dec1.width == 2 && dec1.height == 2 && dec1.channels == 3
 
-	img_rgba := rt.generate_gpu(make_plan(.transparent, 1.0, 1.0, 2), 42, none, none,
+	img_rgba := rt.generate_gpu(&make_plan(.transparent, 1.0, 1.0, 2), 42, none, none,
 		[]EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
@@ -480,7 +480,7 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	mask_px := [u8(0), 0, 0, u8(255), 255, 255, u8(0), 0, 0, u8(255), 255, 255]
 	init_dec := DecodedPixels{ pixels: init_px, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	mask_dec := DecodedPixels{ pixels: mask_px, width: 2, height: 2, channels: 3, mime: 'image/png' }
-	img_inp := rt.generate_gpu(make_plan(.opaque, 1.0, 0.5, 2), 42, init_dec, mask_dec,
+	img_inp := rt.generate_gpu(&make_plan(.opaque, 1.0, 0.5, 2), 42, init_dec, mask_dec,
 		[]EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
@@ -508,7 +508,7 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 		mut ds := []i64{cap: 2}
 		for _ in 0 .. 2 {
 			mut rtp := load_gpu_qwen_runtime(tmp, '', .qwen_image_21) or { panic(err) }
-			_ = rtp.generate_gpu(p_rgb, 42, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+			_ = rtp.generate_gpu(&p_rgb, 42, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 				rtp.free()
 				panic(err)
 			}
@@ -750,7 +750,7 @@ fn test_qwen21_ext_features_gpu_and_zero_leak() {
 	empty_patch := PromptEmbeddingPatch{}
 	stage := WorkflowStage{ kind: .txt2img, width: 2, height: 2, steps: 4, cfg_scale: 1.0, denoise: 1.0, sampler: .euler, scheduler: .flow_match, upscale_factor: 1.0 }
 	base_plan := WorkflowPlan{ model: 'qwen21-ext', arch: .qwen_image_21, prompt: 'red vase', output_format: .png, output_compression: 95, background: .opaque, response_format: 'b64_json', stages: [stage] }
-	base_img := rt.generate_gpu(base_plan, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
+	base_img := rt.generate_gpu(&base_plan, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
 	assert previews.items.len == 2
 	// prompt_schedule + ToMe + regional_zones + reference_guide + attribute_cutoff + Control-LoRA hint all execute cleanly and alter output.
 	init_px := DecodedPixels{ pixels: []u8{len: 12, init: u8(90)}, width: 2, height: 2, channels: 3, mime: 'image/png' }
@@ -765,14 +765,14 @@ fn test_qwen21_ext_features_gpu_and_zero_leak() {
 		regional_zones:    [PromptZone{ x1: 0.0, y1: 0.0, x2: 0.5, y2: 1.0, prompt: 'gold sky', weight: 1.0, feather: 0.0 }]
 		reference_guide:   ReferenceGuideConfig{ weight: 0.6, style_fidelity: 0.5 }
 	}
-	ext_img := rt.generate_gpu(ext_plan, 17, init_px, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
+	ext_img := rt.generate_gpu(&ext_plan, 17, init_px, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
 	assert ext_img.data != base_img.data
 	// Control-LoRA hint + unbound control_lora fail-fast guard.
-	if _ := rt.generate_gpu(WorkflowPlan{ ...base_plan, control_lora: [AdapterSpec{ name: 'c1', path: 'c1.safetensors', scale: 1.0 }] }, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) {
+	if _ := rt.generate_gpu(&WorkflowPlan{ ...base_plan, control_lora: [AdapterSpec{ name: 'c1', path: 'c1.safetensors', scale: 1.0 }] }, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) {
 		assert false, 'unbound control_lora must fail fast'
 	}
 	rt.set_control_lora(map[string][]GpuLoraAdapter{}, []f32{len: 4 * 2 * 2, init: f32(0.4)}, f32(0.75)) or { panic(err) }
-	ctrl_img := rt.generate_gpu(base_plan, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
+	ctrl_img := rt.generate_gpu(&base_plan, 17, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, &empty_patch, true) or { panic(err) }
 	assert ctrl_img.data != base_img.data
 	rt.clear_control_lora()
 	// Device ToMe helper shrinks cond_len directly.
@@ -800,7 +800,7 @@ fn test_gpu_qwen_dit_nan_input_fail_closed_and_poison_overwrite() {
 
 	cfg := qpg_tiny_dit_cfg(.qwen_image_21)
 	w := qpg_init_dit_weights(&cfg, 4242)
-	cpu_dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	cpu_dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	mut gpu_w := qpg_upload_dit_weights(&cfg, &w, stream)
 	defer {
 		free_gpu_weights(mut gpu_w)

@@ -369,10 +369,13 @@ check_over_budget_rows() {
 
 check_latency_regressions() {
     local log_path="$1" reg_out proc latest_ms med_ms ratio slowest_stage count=0
+    # Processes with >= 3 historical baseline samples (>= 4 GREEN/ok rows) are
+    # gated by _peg_stat_check_log (Tukey IQR + 95% Student's t CI). For exactly
+    # 2 historical baseline samples (3 total rows), apply the rolling median check.
     reg_out="$(jq -sr '
         def med: s'"ort"' as $s | ($s | length) as $n | if ($n % 2) == 1 then $s[($n - 1) / 2] else ($s[$n / 2 - 1] + $s[$n / 2]) / 2.0 end;
         group_by(.process)[]
-        | select(length >= 3)
+        | select(length == 3)
         | .[-1] as $last
         | select($last.verdict == "GREEN" or $last.verdict == "ok")
         | (.[:-1] | map(.total_ms) | med) as $medp
@@ -405,6 +408,7 @@ check_log_file() {
     if (( reg_mode == 1 )); then
         check_latency_regressions "${log_path}" || return 1
     fi
+    _peg_stat_check_log "${log_path}" "${reg_mode}" 25.0 || return 1
     if [[ -f "${lib_path}" ]]; then
         bash "${lib_path}" --summary "${log_path}" || return 1
     fi
@@ -863,7 +867,50 @@ EOF
     (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-7]: breach above explicit baseline_ms did not fail RED (rc=${bl_rc})" >&2; return 1; }
     echo "PASS [baseline-sab-7]: breach above explicit baseline_ms fails RED"
 
-    echo "[PASS] process_efficiency_gate.sh --self-test (7 GREEN + 18 RED sabotage arms)"
+    # Statistical IQR + 95% CI significance self-tests (>= 3 historical baseline samples)
+    BASELINE_OVERRIDE=""
+    BASELINE_OVERRIDE_SET=0
+    local st_clean="${tmp_dir}/stat_clean.jsonl" st_noisy="${tmp_dir}/stat_noisy.jsonl"
+    local st_outlier="${tmp_dir}/stat_outlier.jsonl" st_reg="${tmp_dir}/stat_reg.jsonl"
+    local st_out="" st_rc=0
+
+    : > "${st_clean}"
+    for v in 4000 4050 3950 4020 3980 4100; do _peg_selftest_row "${st_clean}" "GREEN" "${v}" "2000" "ok"; done
+    st_out="$(run_gate "${tmp_dir}" "${st_clean}" 0 1 "scripts/instrumented.sh" 2>&1)"
+    [[ "${st_out}" == *"IQR_STATS"* && "${st_out}" == *"outliers=0/5"* ]] \
+        || { echo "SELF-TEST FAIL [stat-pos-1]: missing clean IQR_STATS: ${st_out}" >&2; return 1; }
+    st_out="$(_peg_stat_check_log "${st_clean}" 1 25.0 awk 2>&1)"
+    [[ "${st_out}" == *"IQR_STATS"* && "${st_out}" == *"outliers=0/5"* ]] \
+        || { echo "SELF-TEST FAIL [stat-pos-1-awk]: awk fallback mismatch: ${st_out}" >&2; return 1; }
+    echo "PASS [stat-pos-1]: >=3 tight baseline + non-regressing candidate passes GREEN with IQR_STATS (binary + awk)"
+
+    : > "${st_noisy}"
+    for v in 2000 6000 2000 6000 5200; do _peg_selftest_row "${st_noisy}" "GREEN" "${v}" "2000" "ok"; done
+    if ! run_gate "${tmp_dir}" "${st_noisy}" 0 1 "scripts/instrumented.sh" >/dev/null; then
+        echo "SELF-TEST FAIL [stat-pos-2]: noisy CI-overlapping series falsely failed RED" >&2; return 1
+    fi
+    : > "${st_outlier}"
+    for v in 4000 4020 3980 4010 3990 9000 4000; do _peg_selftest_row "${st_outlier}" "GREEN" "${v}" "2000" "ok"; done
+    st_out="$(run_gate "${tmp_dir}" "${st_outlier}" 0 1 "scripts/instrumented.sh" 2>&1)"
+    [[ "${st_out}" == *"WARN [process-efficiency:iqr-outliers]"* ]] \
+        || { echo "SELF-TEST FAIL [stat-pos-2-iqr]: >=10% Tukey outlier warning not emitted: ${st_out}" >&2; return 1; }
+    echo "PASS [stat-pos-2]: noisy overlapping 95% CI passes GREEN and >=10% Tukey IQR outlier warning emitted"
+
+    : > "${st_reg}"
+    for v in 4000 4050 3950 4020 3980 5500; do _peg_selftest_row "${st_reg}" "GREEN" "${v}" "2000" "ok"; done
+    st_rc=0
+    if st_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${st_reg}" 0 1 "scripts/instrumented.sh" ) 2>&1 )"; then st_rc=0; else st_rc=$?; fi
+    (( st_rc == 1 )) || { echo "SELF-TEST FAIL [stat-sab-1]: significant 95% CI regression did not fail RED (rc=${st_rc})" >&2; return 1; }
+    [[ "${st_out}" == *"process-efficiency:stat-regression"* && "${st_out}" == *"ci95="* ]] \
+        || { echo "SELF-TEST FAIL [stat-sab-1]: missing stat-regression diagnostic: ${st_out}" >&2; return 1; }
+    st_rc=0
+    if st_out="$( ( trap - ERR; _peg_stat_check_log "${st_reg}" 1 25.0 awk ) 2>&1 )"; then st_rc=0; else st_rc=$?; fi
+    (( st_rc == 1 )) || { echo "SELF-TEST FAIL [stat-sab-1-awk]: awk fallback did not fail RED (rc=${st_rc})" >&2; return 1; }
+    [[ "${st_out}" == *"process-efficiency:stat-regression"* ]] \
+        || { echo "SELF-TEST FAIL [stat-sab-1-awk]: ${st_out}" >&2; return 1; }
+    echo "PASS [stat-sab-1]: significant 95% CI regression fails RED on both compiled binary and awk fallback"
+
+    echo "[PASS] process_efficiency_gate.sh --self-test (9 GREEN + 19 RED sabotage arms)"
 }
 
 parse_args "$@"

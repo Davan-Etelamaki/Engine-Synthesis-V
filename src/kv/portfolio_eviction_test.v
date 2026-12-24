@@ -91,7 +91,7 @@ fn test_quadratic_prefill_vs_h2d_cost_model_and_64_req_portfolio_evaluator() {
 	}
 	_ = eval.record_request_demand([3])
 
-	assert eval.entry_value_per_byte(eval.entries[1]) > eval.entry_value_per_byte(eval.entries[2])
+	assert eval.entry_value_per_byte(&eval.entries[1]) > eval.entry_value_per_byte(&eval.entries[2])
 
 	// Incoming short auxiliary request (shape=0, 48 tokens) must NOT evict primary entry 1;
 	// it must evict entry 3 (lower demand than entry 2).

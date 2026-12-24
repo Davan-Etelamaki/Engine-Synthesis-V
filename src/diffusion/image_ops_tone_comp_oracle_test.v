@@ -5,6 +5,28 @@
 module diffusion
 
 import math
+import os
+
+fn tco_finish_masked(orig []u8, out []u8, mask []u8, op_name string, test_name string) {
+	tco_assert_zero_outside_mask(orig, out, mask, '${op_name} masked')
+	tco_assert_alpha_preserved(orig, out, '${op_name} masked')
+	tco_emit_op_receipt(op_name, test_name)
+}
+
+fn tco_emit_op_receipt(op_name string, test_name string) {
+	dir := os.getenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+	if dir.len == 0 {
+		return
+	}
+	os.mkdir_all(dir) or { panic('failed to create receipt dir ${dir}: ${err}') }
+	path := os.join_path(dir, 'image_ops_tone_comp.receipt')
+	mut f := os.open_append(path) or { panic('failed to open receipt ${path}: ${err}') }
+	f.writeln('PASS|image_op|${op_name}|${test_name}') or {
+		f.close()
+		panic('failed to write receipt ${path}: ${err}')
+	}
+	f.close()
+}
 
 const tco_w = 60
 const tco_h = 40
@@ -29,13 +51,9 @@ fn tco_make_multicolor_fixture() []u8 {
 	for y := 0; y < tco_h; y++ {
 		row := y / 20
 		for x := 0; x < tco_w; x++ {
-			col := x / 12
-			c := colors[row * 5 + col]
+			c := colors[row * 5 + (x / 12)]
 			off := (y * tco_w + x) * 4
-			rgba[off] = c[0]
-			rgba[off + 1] = c[1]
-			rgba[off + 2] = c[2]
-			rgba[off + 3] = c[3]
+			rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3] = c[0], c[1], c[2], c[3]
 		}
 	}
 	return rgba
@@ -44,14 +62,9 @@ fn tco_make_multicolor_fixture() []u8 {
 fn tco_make_rect_mask(w int, h int, x0 int, y0 int, x1 int, y1 int) []u8 {
 	mut m := []u8{len: w * h}
 	for y := y0; y < y1; y++ {
-		if y < 0 || y >= h {
-			continue
-		}
+		if y < 0 || y >= h { continue }
 		for x := x0; x < x1; x++ {
-			if x < 0 || x >= w {
-				continue
-			}
-			m[y * w + x] = 255
+			if x >= 0 && x < w { m[y * w + x] = 255 }
 		}
 	}
 	return m
@@ -71,10 +84,7 @@ fn tco_block_avg(rgba []u8, col int, row int) (f64, f64, f64, f64) {
 	for y := y0; y < y1; y++ {
 		for x := x0; x < x1; x++ {
 			off := (y * tco_w + x) * 4
-			sr += f64(rgba[off])
-			sg += f64(rgba[off + 1])
-			sb += f64(rgba[off + 2])
-			sa += f64(rgba[off + 3])
+			sr, sg, sb, sa = sr + f64(rgba[off]), sg + f64(rgba[off + 1]), sb + f64(rgba[off + 2]), sa + f64(rgba[off + 3])
 			n += 1.0
 		}
 	}
@@ -179,15 +189,12 @@ fn tco_rect_variance(rgba []u8, w int, x0 int, y0 int, x1 int, y1 int) f64 {
 	return if v < 0.0 { 0.0 } else { v }
 }
 
-// ============================================================================
 // 0. Schema completeness check (every tone/clean/comp/style op accounted for)
-// ============================================================================
-
 fn test_tco_schema_completeness() {
 	covered := [
 		'tone.levels', 'tone.curves', 'tone.balance', 'tone.white_balance', 'tone.hsl',
 		'tone.shadow_highlight', 'tone.colorize', 'tone.gradient_map', 'tone.quantize',
-		'tone.desaturate', 'tone.auto_balance',
+		'tone.desaturate', 'tone.auto_balance', 'tone.scan_cleanup',
 		'clean.content_aware_fill', 'clean.spot_heal', 'clean.kuwahara', 'clean.median',
 		'clean.morph', 'clean.freq_heal', 'clean.preview_png',
 		'comp.clarity', 'comp.dehaze', 'comp.flatten_shadows', 'comp.adaptive_threshold',
@@ -196,16 +203,13 @@ fn test_tco_schema_completeness() {
 		'style.set', 'style.clear',
 	]
 	for spec in canonical_image_op_schemas() {
-		if spec.family in ['tone', 'clean', 'comp', 'style'] && spec.op != 'tone.scan_cleanup' {
+		if spec.family in ['tone', 'clean', 'comp', 'style'] {
 			assert spec.op in covered, 'uncovered canonical op in oracle suite: ${spec.op}'
 		}
 	}
 }
 
-// ============================================================================
-// 1. TONE.* ORACLE TESTS (11 ops, skipping tone.scan_cleanup)
-// ============================================================================
-
+// 1. TONE.* ORACLE TESTS (11 ops; tone.scan_cleanup in sel_xform_draw_oracle_test.v)
 fn test_tco_tone_levels() {
 	src := tco_make_multicolor_fixture()
 	mask := tco_std_mask()
@@ -244,8 +248,7 @@ fn test_tco_tone_levels() {
 	// Masked scoping
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.levels', params: { 'gamma': 2.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.levels masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.levels masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.levels', 'test_tco_tone_levels')
 }
 
 fn test_tco_tone_curves() {
@@ -291,8 +294,7 @@ fn test_tco_tone_curves() {
 		points: [f32(0.0), 0.0, 0.5, 0.8, 1.0, 1.0]
 	})
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.curves masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.curves masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.curves', 'test_tco_tone_curves')
 }
 
 fn test_tco_tone_balance() {
@@ -347,8 +349,7 @@ fn test_tco_tone_balance() {
 	// Masked + alpha
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.balance', params: { 'exposure': 1.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.balance masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.balance masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.balance', 'test_tco_tone_balance')
 }
 
 fn test_tco_tone_white_balance() {
@@ -384,8 +385,7 @@ fn test_tco_tone_white_balance() {
 
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.white_balance', params: { 'temp': 0.6 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.white_balance masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.white_balance masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.white_balance', 'test_tco_tone_white_balance')
 }
 
 fn test_tco_tone_hsl() {
@@ -440,8 +440,7 @@ fn test_tco_tone_hsl() {
 
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.hsl', params: { 'hue': 120.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.hsl masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.hsl masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.hsl', 'test_tco_tone_hsl')
 }
 
 fn test_tco_tone_shadow_highlight() {
@@ -468,8 +467,7 @@ fn test_tco_tone_shadow_highlight() {
 
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.shadow_highlight', params: { 'shadows': 0.8 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.shadow_highlight masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.shadow_highlight masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.shadow_highlight', 'test_tco_tone_shadow_highlight')
 }
 
 fn test_tco_tone_colorize() {
@@ -492,8 +490,7 @@ fn test_tco_tone_colorize() {
 
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.colorize', params: { 'hue': 240.0, 'saturation': 0.8 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.colorize masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.colorize masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.colorize', 'test_tco_tone_colorize')
 }
 
 fn test_tco_tone_gradient_map() {
@@ -527,8 +524,7 @@ fn test_tco_tone_gradient_map() {
 		color2: [f32(255), 255, 0, 255]!
 	})
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.gradient_map masked')
-	tco_assert_alpha_preserved(src, mres.rgba, 'tone.gradient_map masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.gradient_map', 'test_tco_tone_gradient_map')
 }
 
 fn test_tco_tone_quantize() {
@@ -555,8 +551,7 @@ fn test_tco_tone_quantize() {
 	mask := tco_std_mask()
 	mres := tco_run_one(grad, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.quantize', params: { 'levels': 3.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(grad, mres.rgba, mask, 'tone.quantize masked')
-	tco_assert_alpha_preserved(grad, mres.rgba, 'tone.quantize masked')
+	tco_finish_masked(grad, mres.rgba, mask, 'tone.quantize', 'test_tco_tone_quantize')
 }
 
 fn test_tco_tone_desaturate() {
@@ -591,7 +586,7 @@ fn test_tco_tone_desaturate() {
 
 	mres := tco_run_one(src, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.desaturate', mode: 'luma' })
 	assert mres.ok
-	tco_assert_zero_outside_mask(src, mres.rgba, mask, 'tone.desaturate masked')
+	tco_finish_masked(src, mres.rgba, mask, 'tone.desaturate', 'test_tco_tone_desaturate')
 }
 
 fn test_tco_tone_auto_balance() {
@@ -624,13 +619,10 @@ fn test_tco_tone_auto_balance() {
 	mask := tco_std_mask()
 	mres := tco_run_one(low, tco_w, tco_h, mask, ImageOpItem{ op: 'tone.auto_balance' })
 	assert mres.ok
-	tco_assert_zero_outside_mask(low, mres.rgba, mask, 'tone.auto_balance masked')
+	tco_finish_masked(low, mres.rgba, mask, 'tone.auto_balance', 'test_tco_tone_auto_balance')
 }
 
-// ============================================================================
 // 2. CLEAN.* ORACLE TESTS (7 ops)
-// ============================================================================
-
 fn test_tco_clean_content_aware_fill() {
 	// Uniform warm-tan background with a black hole in the center
 	w, h := 48, 48
@@ -675,6 +667,7 @@ fn test_tco_clean_content_aware_fill() {
 	}
 	mae := err_sum / cnt
 	assert mae < 25.0, 'clean.content_aware_fill failed to reconstruct hole: MAE=${mae}'
+	tco_emit_op_receipt('clean.content_aware_fill', 'test_tco_clean_content_aware_fill')
 }
 
 fn test_tco_clean_spot_heal() {
@@ -705,6 +698,7 @@ fn test_tco_clean_spot_heal() {
 	tco_assert_alpha_preserved(damaged, res.rgba, 'clean.spot_heal')
 	co := (24 * w + 24) * 4
 	assert math.abs(f64(res.rgba[co]) - 200.0) < 20.0 && math.abs(f64(res.rgba[co + 1]) - 150.0) < 20.0, 'clean.spot_heal did not heal center: rgb=(${res.rgba[co]},${res.rgba[co + 1]},${res.rgba[co + 2]})'
+	tco_emit_op_receipt('clean.spot_heal', 'test_tco_clean_spot_heal')
 }
 
 fn test_tco_clean_kuwahara() {
@@ -742,6 +736,7 @@ fn test_tco_clean_kuwahara() {
 	tco_assert_zero_outside_mask(noisy, mres.rgba, mask, 'clean.kuwahara masked')
 	// Alpha preservation across transparent/opaque boundary (row 35->36)
 	tco_assert_alpha_preserved(noisy, res.rgba, 'clean.kuwahara alpha')
+	tco_emit_op_receipt('clean.kuwahara', 'test_tco_clean_kuwahara')
 }
 
 fn test_tco_clean_median() {
@@ -768,6 +763,7 @@ fn test_tco_clean_median() {
 	tco_assert_zero_outside_mask(sp, mres.rgba, mask, 'clean.median masked')
 	// Alpha preservation across transparent block boundary
 	tco_assert_alpha_preserved(sp, res.rgba, 'clean.median alpha')
+	tco_emit_op_receipt('clean.median', 'test_tco_clean_median')
 }
 
 fn test_tco_clean_morph() {
@@ -844,6 +840,7 @@ fn test_tco_clean_morph() {
 	assert mres.ok
 	tco_assert_zero_outside_mask(img, mres.rgba, mask, 'clean.morph masked')
 	assert morph_alpha_bugs.len == 0, 'clean.morph alpha corrupted in modes: ${morph_alpha_bugs.join(", ")}'
+	tco_emit_op_receipt('clean.morph', 'test_tco_clean_morph')
 }
 
 fn test_tco_clean_freq_heal() {
@@ -893,7 +890,7 @@ fn test_tco_clean_freq_heal() {
 		params: { 'src_x': 0.25, 'src_y': 0.5, 'dst_x': 0.75, 'dst_y': 0.5, 'radius': 12.0, 'opacity': 1.0 }
 	})
 	assert mres.ok
-	tco_assert_zero_outside_mask(img, mres.rgba, mask, 'clean.freq_heal masked')
+	tco_finish_masked(img, mres.rgba, mask, 'clean.freq_heal', 'test_tco_clean_freq_heal')
 }
 
 fn test_tco_clean_preview_png() {
@@ -904,12 +901,10 @@ fn test_tco_clean_preview_png() {
 	})
 	assert res.ok, res.error_reason
 	assert res.rgba == src, 'clean.preview_png must preserve rgba buffer'
+	tco_emit_op_receipt('clean.preview_png', 'test_tco_clean_preview_png')
 }
 
-// ============================================================================
 // 3. COMP.* ORACLE TESTS (9 ops)
-// ============================================================================
-
 fn test_tco_comp_clarity() {
 	w, h := 48, 48
 	mut img := []u8{len: w * h * 4}
@@ -936,7 +931,7 @@ fn test_tco_comp_clarity() {
 	mask := tco_make_rect_mask(w, h, 16, 10, 32, 34)
 	mres := tco_run_one(img, w, h, mask, ImageOpItem{ op: 'comp.clarity', params: { 'amount': 0.9, 'radius': 4.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(img, mres.rgba, mask, 'comp.clarity masked')
+	tco_finish_masked(img, mres.rgba, mask, 'comp.clarity', 'test_tco_comp_clarity')
 }
 
 fn test_tco_comp_dehaze() {
@@ -969,7 +964,7 @@ fn test_tco_comp_dehaze() {
 	mask := tco_std_mask()
 	mres := tco_run_one(hazy, tco_w, tco_h, mask, ImageOpItem{ op: 'comp.dehaze', params: { 'strength': 0.85, 'patch_radius': 3.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(hazy, mres.rgba, mask, 'comp.dehaze masked')
+	tco_finish_masked(hazy, mres.rgba, mask, 'comp.dehaze', 'test_tco_comp_dehaze')
 }
 
 fn test_tco_comp_flatten_shadows() {
@@ -998,7 +993,7 @@ fn test_tco_comp_flatten_shadows() {
 	mask := tco_make_rect_mask(w, h, 8, 8, 40, 36)
 	mres := tco_run_one(img, w, h, mask, ImageOpItem{ op: 'comp.flatten_shadows', params: { 'win_size': 15.0 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(img, mres.rgba, mask, 'comp.flatten_shadows masked')
+	tco_finish_masked(img, mres.rgba, mask, 'comp.flatten_shadows', 'test_tco_comp_flatten_shadows')
 }
 
 fn test_tco_comp_adaptive_threshold() {
@@ -1042,7 +1037,7 @@ fn test_tco_comp_adaptive_threshold() {
 	mask := tco_make_rect_mask(w, h, 12, 8, 36, 38)
 	mres := tco_run_one(img, w, h, mask, ImageOpItem{ op: 'comp.adaptive_threshold', params: { 'win_size': 15.0, 'k': 0.15 } })
 	assert mres.ok
-	tco_assert_zero_outside_mask(img, mres.rgba, mask, 'comp.adaptive_threshold masked')
+	tco_finish_masked(img, mres.rgba, mask, 'comp.adaptive_threshold', 'test_tco_comp_adaptive_threshold')
 }
 
 fn test_tco_comp_freq_color_lock() {
@@ -1088,7 +1083,7 @@ fn test_tco_comp_freq_color_lock() {
 		params: { 'levels': 3.0, 'strength': 1.0 }
 	})
 	assert mres.ok
-	tco_assert_zero_outside_mask(detail, mres.rgba, mask, 'comp.freq_color_lock masked')
+	tco_finish_masked(detail, mres.rgba, mask, 'comp.freq_color_lock', 'test_tco_comp_freq_color_lock')
 }
 
 fn test_tco_comp_refine_mask() {
@@ -1118,6 +1113,7 @@ fn test_tco_comp_refine_mask() {
 		assert res.selection[24 * w + 24] > 180, 'comp.refine_mask ${mode} lost foreground center'
 		assert res.selection[2 * w + 2] < 60, 'comp.refine_mask ${mode} leaked into far background'
 	}
+	tco_emit_op_receipt('comp.refine_mask', 'test_tco_comp_refine_mask')
 }
 
 fn test_tco_comp_over_linear() {
@@ -1153,6 +1149,7 @@ fn test_tco_comp_over_linear() {
 	mres := tco_run_one(fg, w, h, mask, ImageOpItem{ op: 'comp.over_linear', color2: [f32(0), 0, 255, 255]! })
 	assert mres.ok
 	tco_assert_zero_outside_mask(fg, mres.rgba, mask, 'comp.over_linear masked')
+	tco_emit_op_receipt('comp.over_linear', 'test_tco_comp_over_linear')
 }
 
 fn test_tco_comp_pyramid_blend() {
@@ -1177,6 +1174,7 @@ fn test_tco_comp_pyramid_blend() {
 	assert res.rgba[ro + 2] > 190 && res.rgba[ro] < 70, 'comp.pyramid_blend right not blue'
 	assert res.rgba[mo] > 70 && res.rgba[mo + 2] > 70, 'comp.pyramid_blend seam not blended'
 	tco_assert_alpha_preserved(red, res.rgba, 'comp.pyramid_blend')
+	tco_emit_op_receipt('comp.pyramid_blend', 'test_tco_comp_pyramid_blend')
 }
 
 fn test_tco_comp_gradient_clone() {
@@ -1211,12 +1209,10 @@ fn test_tco_comp_gradient_clone() {
 	assert res.rgba[ring + 1] > res.rgba[ring] + 60, 'comp.gradient_clone did not adapt boundary to green dst'
 	assert res.rgba[ctr] > res.rgba[ring] + 60, 'comp.gradient_clone lost source center feature'
 	tco_assert_alpha_preserved(dst, res.rgba, 'comp.gradient_clone')
+	tco_emit_op_receipt('comp.gradient_clone', 'test_tco_comp_gradient_clone')
 }
 
-// ============================================================================
 // 4. STYLE.* ORACLE TESTS (style.set all 3 modes + style.clear schema/fail-closed)
-// ============================================================================
-
 fn test_tco_style_set_and_clear() {
 	w, h := 48, 48
 	// Opaque red square in [16..32, 16..32] on transparent canvas
@@ -1295,4 +1291,5 @@ fn test_tco_style_set_and_clear() {
 	assert !is_canonical_server_op('style.clear') && is_canonical_editor_op('style.clear')
 	clr := tco_run_one(img, w, h, []u8{}, ImageOpItem{ op: 'style.clear' })
 	assert !clr.ok, 'style.clear should fail closed in server batch executor'
+	tco_emit_op_receipt('style.set', 'test_tco_style_set_and_clear')
 }

@@ -550,12 +550,12 @@ pub fn (mut c HysteresisHttpCache) get(url string) ?HttpCacheEntry {
 	return e
 }
 
-pub fn (mut c HysteresisHttpCache) put(entry HttpCacheEntry) {
+pub fn (mut c HysteresisHttpCache) put(entry &HttpCacheEntry) {
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
 	}
-	mut e := entry
+	mut e := *entry
 	if e.byte_size <= 0 {
 		e.byte_size = e.body.len + e.url.len
 	}
@@ -661,7 +661,12 @@ fn init_nonce_seed(mut g Rfc9421NonceGen) {
 	mut filled := false
 	if mut f := os.open('/dev/urandom') {
 		mut buf := []u8{len: 32}
-		n := f.read(mut buf) or { 0 }
+		mut n := 0
+		if read_n := f.read(mut buf) {
+			n = read_n
+		} else {
+			eprintln('[web_fetch] warning: /dev/urandom read failed: ${err}')
+		}
 		f.close()
 		if n == 32 {
 			for i in 0 .. 32 {
@@ -823,7 +828,10 @@ fn resolve_redirect_url(base_url string, location string) string {
 fn check_robots_for_fetch(target_url string, cfg WebToolsConfig, parent_cancel &FetchCancelState) ! {
 	child_cancel := parent_cancel.child_for_subrequest()
 	tok := child_cancel.begin_attempt()
-	scheme_end := target_url.index('://') or { return }
+	scheme_end := target_url.index('://') or {
+		eprintln('[web_fetch] warning: check_robots_for_fetch missing URL scheme')
+		return
+	}
 	rest := target_url[scheme_end + 3..]
 	slash_idx := rest.index('/') or { rest.len }
 	origin := target_url[..scheme_end + 3 + slash_idx]

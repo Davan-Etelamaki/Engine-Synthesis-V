@@ -362,10 +362,10 @@ fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
 		use_micro_cond:     true
 	}
 	sdxl_w := gsd_build_unet_weights(sdxl_cfg, 3001)
-	cn1 := init_classic_controlnet_deterministic(sdxl_cfg, 'cn_canny', 4001, [2], 0.2) or {
+	cn1 := init_classic_controlnet_deterministic(&sdxl_cfg, 'cn_canny', 4001, [2], 0.2) or {
 		panic(err)
 	}
-	cn2 := init_classic_controlnet_deterministic(sdxl_cfg, 'cn_depth', 4501, [2], 0.15) or {
+	cn2 := init_classic_controlnet_deterministic(&sdxl_cfg, 'cn_depth', 4501, [2], 0.15) or {
 		panic(err)
 	}
 	lora_key := 'mid_block.attentions.0.transformer_blocks.0.attn2.to_q'
@@ -452,7 +452,7 @@ fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
 	defer { unet_scope.free_all() }
 	ref_sdxl := sd_unet_forward(&sdxl_pipe, lat, 4, 4, 0.7, ctx, 3, pooled, micro, [],
 		[], [][]f32{}, 8, 8, 0.5) or { panic(err) }
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut unet_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut unet_scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lat
 		width:       4
 		height:      4
@@ -474,7 +474,7 @@ fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
 			weight: 0.75
 		},
 	], [cn_u1, cn_u2], [hint1, hint2], 8, 8, 0.5) or { panic(err) }
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut unet_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut unet_scope, &GpuSdUnetForwardParams{
 		d_latent:      d_lat
 		width:         4
 		height:        4
@@ -538,7 +538,7 @@ fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
 	}
 	ref_sd15 := sd_unet_forward(&sd15_pipe, lat, 4, 4, 0.7, ctx, 3, []f32{}, SdxlMicroCond{},
 		[], [], [][]f32{}, 8, 8, 0.5) or { panic(err) }
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut unet_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut unet_scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lat
 		width:       4
 		height:      4
@@ -658,7 +658,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		if is_g {
 			gsd_upload_bf16_vec(mut gw, 'text_projection.weight', proj_w, [i64(h), i64(h)], stream)
 		}
-		enc := new_clip_encoder(cfg, ClipTextWeights{
+		enc := new_clip_encoder(&cfg, ClipTextWeights{
 			token_emb:   tok_emb
 			pos_emb:     pos_emb
 			layers:      layers
@@ -880,7 +880,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 	defer {
 		free_gpu_weights(mut tgw)
 	}
-	t_enc := new_t5_encoder(tcfg, T5TextWeights{
+	t_enc := new_t5_encoder(&tcfg, T5TextWeights{
 		token_emb:  t_emb
 		rel_bias:   t_rel
 		layers:     tlayers
@@ -1099,7 +1099,7 @@ fn test_oracle_parity_vae_kl_4ch_and_16ch() {
 		], stream)
 		gsd_upload_bf16_vec(mut gw, 'decoder.conv_out.bias', vw.dec_conv_out_b, [i64(3)], stream)
 
-		vae_cpu := new_autoencoder_kl(cfg, vw) or { panic(err) }
+		vae_cpu := new_autoencoder_kl(&cfg, &vw) or { panic(err) }
 		mut px := []u8{len: 8 * 8 * 3}
 		for i := 0; i < px.len; i++ {
 			px[i] = u8((i * 19 + 7) & 0xff)
@@ -1350,7 +1350,7 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 	}
 	t_fln := gsd_ones(th)
 	gsd_upload_bf16_vec(mut tgw, 'encoder.final_layer_norm.weight', t_fln, [i64(th)], stream)
-	t_enc := new_t5_encoder(tcfg, T5TextWeights{
+	t_enc := new_t5_encoder(&tcfg, T5TextWeights{
 		token_emb:  t_emb
 		rel_bias:   t_rel
 		layers:     tlayers

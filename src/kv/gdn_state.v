@@ -391,7 +391,7 @@ pub fn (mut m GdnStateManager) alloc_slot_bounded() !int {
 		m.slots[sid].staged_active = false
 		m.slots[sid].base_seq_pos = 0
 		m.slots[sid].stage_tok_count = 0
-		m.slots[sid].checkpoints = map[int]GdnCheckpoint{}
+		m.slots[sid].checkpoints.clear()
 		m.slots[sid].history.clear()
 		for i := 0; i < m.slots[sid].conv_state.len; i++ {
 			m.slots[sid].conv_state[i] = 0

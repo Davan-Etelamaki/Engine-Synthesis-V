@@ -106,11 +106,41 @@ fn test_router_admin_ops_cache_memory_slots_and_telemetry() {
 	assert r_tel.body.contains('"served_name":"router-admin-ops-test"')
 	assert r_tel.body.contains('"kv_tiers"')
 
-	// KV import validates non-empty page hash entries.
-	r_imp_empty := h.handle(rao_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_hashes":["   "]}'))
-	assert r_imp_empty.status_code == 400
-	assert r_imp_empty.body.contains('invalid_page_hash')
+	// Unwired KV import fails closed with 501 unsupported_operation.
+	r_imp := h.handle(rao_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_hashes":["0000000000000001"]}'))
+	assert r_imp.status_code == 501
+	assert r_imp.body.contains('unsupported_operation')
+}
 
-	r_imp_ok := h.handle(rao_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_hashes":["0000000000000001"]}'))
-	assert r_imp_ok.status_code == 200
+fn test_router_admin_ops_metrics_lockfree_snapshot_propagation() {
+	_, mut h := rao_new_handler()
+	h.metrics.mu.@lock()
+	h.metrics.requests_total = 7
+	h.metrics.prompt_tokens_total = 120
+	h.metrics.completion_tokens_total = 64
+	h.metrics.decode_ms_sum = 2000.0
+	h.metrics.ttft_ms_sum = 350.0
+	h.metrics.ttft_samples = 7
+	h.metrics.dflash_drafts_total = 19
+	h.metrics.publish_snapshot_locked()
+	h.metrics.mu.unlock()
+
+	snap := h.metrics.read_snapshot()
+	assert snap.requests_total == 7
+	assert snap.dflash_drafts_total == 19
+	assert snap.prompt_tokens_total == 120
+	assert snap.completion_tokens_total == 64
+
+	r_json := h.handle(rao_req(.get, '/metrics?format=json', ''))
+	assert r_json.status_code == 200
+	obj := decode_json_object(r_json.body) or { panic('metrics json decode failed: ${err}') }
+	assert (obj['requests_total'] or { json2.Any(0) }).int() == 7
+	assert (obj['dflash_drafts_total'] or { json2.Any(0) }).int() == 19
+	assert (obj['tok_per_sec'] or { json2.Any(0.0) }).f64() > 31.9
+	assert (obj['ttft_ms'] or { json2.Any(0.0) }).f64() > 49.9
+
+	r_prom := h.handle(rao_req(.get, '/metrics', ''))
+	assert r_prom.status_code == 200
+	assert r_prom.body.contains('es_dflash_drafts_total 19\n')
+	assert r_prom.body.contains('es_tok_per_sec 32.000\n')
 }

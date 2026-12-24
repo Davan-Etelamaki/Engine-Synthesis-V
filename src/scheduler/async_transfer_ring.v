@@ -106,8 +106,8 @@ fn (q &TransferTierRing) len() int {
 }
 
 @[inline]
-fn (mut q TransferTierRing) push(cmd TransferCommand) {
-	q.buf[int(q.tail & q.mask)] = cmd
+fn (mut q TransferTierRing) push(cmd &TransferCommand) {
+	q.buf[int(q.tail & q.mask)] = *cmd
 	q.tail++
 }
 
@@ -225,9 +225,9 @@ pub fn (mut r AsyncTransferRing) enqueue(priority TransferPriority, direction Tr
 		status:       .queued
 	}
 	match priority {
-		.urgent { r.urgent_ring.push(cmd) }
-		.normal { r.normal_ring.push(cmd) }
-		.background { r.background_ring.push(cmd) }
+		.urgent { r.urgent_ring.push(&cmd) }
+		.normal { r.normal_ring.push(&cmd) }
+		.background { r.background_ring.push(&cmd) }
 	}
 	return id
 }

@@ -277,8 +277,8 @@ fn test_live_request_forward_extras_answer_now_registration_and_signal() {
 	base_ex := RequestForwardExtras{
 		request_id: 'req-preserve-99'
 	}
-	assert with_grammar_src(base_ex, 'root ::= "ok"').request_id == 'req-preserve-99'
-	assert with_capture_and_media(base_ex, unsafe { nil }, []model.ImageEmbedSpan{}, []u32{}).request_id == 'req-preserve-99'
+	assert with_grammar_src(&base_ex, 'root ::= "ok"').request_id == 'req-preserve-99'
+	assert with_capture_and_media(&base_ex, unsafe { nil }, []model.ImageEmbedSpan{}, []u32{}).request_id == 'req-preserve-99'
 
 	mut h := tc_make_handler(substrate.new_scoped_api_key_store())
 	mut h_ptr := &h

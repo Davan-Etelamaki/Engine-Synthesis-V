@@ -164,7 +164,9 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 	}
 	r.job_faults++
 	if tx_id != 0 {
-		r.journal.commit_intent(tx_id) or {}
+		r.journal.commit_intent(tx_id) or {
+			eprintln('[recovery] WARN: record_fault commit_intent(${tx_id}) failed: ${err}')
+		}
 		if r.journal.durable_writes >= 64 && r.journal.durable_writes % 64 == 0 {
 			_ = r.journal.compact() or { CompactionStats{} }
 		}
@@ -207,7 +209,9 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 		r.watchdog.reset()
 	}
 	if tx_id != 0 {
-		r.journal.commit_intent(tx_id) or {}
+		r.journal.commit_intent(tx_id) or {
+			eprintln('[recovery] WARN: clear_job_fault commit_intent(${tx_id}) failed: ${err}')
+		}
 		should_compact = r.journal.durable_writes >= 64 && r.journal.durable_writes % 64 == 0
 	}
 	r.mu.unlock()
@@ -229,7 +233,9 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 			eprintln('[recovery] quarantine_corrupt_file failed for ${path} -> ${backup_dir}: ${err}')
 			if tx_id != 0 {
 				r.mu.@lock()
-				r.journal.abort_intent(tx_id, 'quarantine_mv_failed') or {}
+				r.journal.abort_intent(tx_id, 'quarantine_mv_failed') or {
+					eprintln('[recovery] WARN: abort_intent(${tx_id}, quarantine_mv_failed) failed: ${err}')
+				}
 				r.mu.unlock()
 			}
 			return err
@@ -239,7 +245,9 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 		eprintln('[recovery] open_mmap_file failed after quarantine for ${path} (quarantined=${quarantined}): ${err}')
 		r.mu.@lock()
 		if tx_id != 0 {
-			r.journal.abort_intent(tx_id, 'reopen_failed') or {}
+			r.journal.abort_intent(tx_id, 'reopen_failed') or {
+				eprintln('[recovery] WARN: abort_intent(${tx_id}, reopen_failed) failed: ${err}')
+			}
 		}
 		r.mmap_quarantines++
 		r.append_fault_locked(FaultRecord{
@@ -253,7 +261,9 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 	}
 	r.mu.@lock()
 	if tx_id != 0 {
-		r.journal.commit_intent(tx_id) or {}
+		r.journal.commit_intent(tx_id) or {
+			eprintln('[recovery] WARN: quarantine commit_intent(${tx_id}) failed: ${err}')
+		}
 	}
 	r.mmap_quarantines++
 	r.append_fault_locked(FaultRecord{

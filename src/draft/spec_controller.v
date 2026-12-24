@@ -1108,7 +1108,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.bidir_markov {
-			res := run_bidir_markov_draft_step(req.bidir_cfg)!
+			res := run_bidir_markov_draft_step(&req.bidir_cfg)!
 			return DraftPipelineOutcome{
 				mode:     .bidir_markov
 				executed: true
@@ -1116,7 +1116,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.gdn_shortlist {
-			res := run_gdn_shortlist_draft_step(mut sc.gdn_ring, req.gdn_cfg)
+			res := run_gdn_shortlist_draft_step(mut sc.gdn_ring, &req.gdn_cfg)
 			return DraftPipelineOutcome{
 				mode:     .gdn_shortlist
 				executed: true
@@ -1124,7 +1124,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.hybrid_mtp {
-			res := run_hybrid_mtp_draft_step(req.hybrid_mtp_cfg)!
+			res := run_hybrid_mtp_draft_step(&req.hybrid_mtp_cfg)!
 			return DraftPipelineOutcome{
 				mode:       .hybrid_mtp
 				executed:   true
@@ -1132,7 +1132,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.ncm {
-			res := run_ncm_draft_step(req.ncm_cfg)!
+			res := run_ncm_draft_step(&req.ncm_cfg)!
 			return DraftPipelineOutcome{
 				mode:     .ncm
 				executed: true
@@ -1140,7 +1140,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.recgen {
-			res := run_recgen_draft_step(req.recgen_cfg)!
+			res := run_recgen_draft_step(&req.recgen_cfg)!
 			return DraftPipelineOutcome{
 				mode:     .recgen
 				executed: true
@@ -1175,7 +1175,7 @@ pub fn (mut sc SpeculationController) execute_pipeline_mode(req DraftPipelineReq
 			}
 		}
 		.sparse_rejection {
-			res := run_sparse_rejection_step(req.logits_rows, req.temperature, req.sparse_inp)!
+			res := run_sparse_rejection_step(req.logits_rows, req.temperature, &req.sparse_inp)!
 			return DraftPipelineOutcome{
 				mode:             .sparse_rejection
 				executed:         true

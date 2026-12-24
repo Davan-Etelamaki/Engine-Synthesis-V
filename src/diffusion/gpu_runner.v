@@ -36,11 +36,11 @@ fn gpu_ptr_add(base voidptr, offset u64) voidptr {
 	return unsafe { voidptr(u64(base) + offset) }
 }
 
-fn validate_gpu_lora_adapter(ad GpuLoraAdapter, k_dim int, n_dim int) ! {
+fn validate_gpu_lora_adapter(ad &GpuLoraAdapter, k_dim int, n_dim int) ! {
 	validate_gpu_lora_adapter_rows(ad, 1, k_dim, n_dim)!
 }
 
-fn validate_gpu_lora_adapter_rows(ad GpuLoraAdapter, rows int, k_dim int, n_dim int) ! {
+fn validate_gpu_lora_adapter_rows(ad &GpuLoraAdapter, rows int, k_dim int, n_dim int) ! {
 	if ad.a_mat == unsafe { nil } || ad.b_mat == unsafe { nil } || ad.tmp_rank == unsafe { nil } {
 		return error('gpu_linear_bf16: lora adapter pointers must be non-nil')
 	}
@@ -332,10 +332,10 @@ fn gpu_pack_svdquant_w4_layer(mut ws GpuModelWeights, key string, w_bf16 voidptr
 	return layer
 }
 
-fn gpu_run_svdquant_w4a4_bf16(x_bf16 voidptr, layer GpuSvdQuantLayer, out_bf16 voidptr, rows int, fuse_bias bool, mut ws GpuModelWeights, stream cuda.Stream) ! {
+fn gpu_run_svdquant_w4a4_bf16(x_bf16 voidptr, layer &GpuSvdQuantLayer, out_bf16 voidptr, rows int, fuse_bias bool, mut ws GpuModelWeights, stream cuda.Stream) ! {
 	k_dim := layer.in_features
 	n_dim := layer.out_features
-	validate_svdquant_layer(&layer, k_dim, n_dim)!
+	validate_svdquant_layer(layer, k_dim, n_dim)!
 	num_groups := k_dim / layer.group_size
 	x_packed_bytes := checked_mul_u64(u64(rows), u64(k_dim / 2))!
 	x_scale_bytes := checked_mul_u64(checked_mul_u64(u64(rows), u64(num_groups))!,
@@ -421,7 +421,7 @@ fn svdquant_quant_shared_act_w4(x_bf16 voidptr, rows int, k_dim int, group_size 
 // the 4 GiB per-runtime EXL3 cache cap would be exceeded, or any CUDA
 // allocation/kernel call fails so the caller falls back cleanly to
 // exl3_linear_forward_f16_gpu.
-fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws GpuModelWeights, stream cuda.Stream) voidptr {
+fn exl3_get_or_cache_had_bf16(layer &GpuExl3Layer, k_dim int, n_dim int, mut ws GpuModelWeights, stream cuda.Stream) voidptr {
 	if !cuda.is_cuda_enabled() || layer.trellis == unsafe { nil }
 		|| layer.suh == unsafe { nil } || layer.svh == unsafe { nil } {
 		return unsafe { nil }
@@ -514,7 +514,7 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 		return error('gpu_linear_bf16: exactly one of exl3 or dense weight source must be provided')
 	}
 	for ad in loras {
-		validate_gpu_lora_adapter_rows(ad, rows, k_dim, n_dim)!
+		validate_gpu_lora_adapter_rows(&ad, rows, k_dim, n_dim)!
 	}
 
 	x_f16_bytes := checked_elem_bytes_2(rows, k_dim)!
@@ -529,7 +529,7 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 		if layer.in_features != k_dim || layer.out_features != n_dim {
 			return error('gpu_linear_bf16: exl3 layer ${layer.name} dims (${layer.in_features}x${layer.out_features}) != (${k_dim}x${n_dim})')
 		}
-		cached_w_bf16 := exl3_get_or_cache_had_bf16(layer, k_dim, n_dim, mut ws, stream)
+		cached_w_bf16 := exl3_get_or_cache_had_bf16(&layer, k_dim, n_dim, mut ws, stream)
 		if cached_w_bf16 != unsafe { nil } {
 			rc := cuda.diff_linear_bf16(x_bf16, cached_w_bf16, unsafe { nil }, out_bf16, rows,
 				k_dim, n_dim, stream)
@@ -614,7 +614,7 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 			|| dtype_up == 'SVDQUANT' || dtype_up == 'SVDQUANT_W4'
 		if is_svdquant {
 			layer := resolve_svdquant_layer(&ws, &d, k_dim, n_dim)!
-			gpu_run_svdquant_w4a4_bf16(x_bf16, layer, out_bf16, rows, false, mut ws, stream)!
+			gpu_run_svdquant_w4a4_bf16(x_bf16, &layer, out_bf16, rows, false, mut ws, stream)!
 		} else if is_fp8 {
 			w_fp8_bytes := checked_mul_u64(u64(k_dim), u64(n_dim))!
 			if d.bytes < w_fp8_bytes {
@@ -667,7 +667,7 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 						sq_layer = gpu_pack_svdquant_w4_layer(mut ws, d.name, d.dev_ptr,
 							n_dim, k_dim, ws.svdquant_group_size, true, stream)!
 					}
-					gpu_run_svdquant_w4a4_bf16(x_bf16, sq_layer, out_bf16, rows, false,
+					gpu_run_svdquant_w4a4_bf16(x_bf16, &sq_layer, out_bf16, rows, false,
 						mut ws, stream)!
 				} else {
 					// Native BF16 TensorCore cuBLAS GEMM (FP32 compute) with zero workspace
@@ -863,7 +863,7 @@ pub fn gpu_denoise_step_f32(x &f32, uncond &f32, cond &f32, cfg_out &f32, d_prev
 // CUDA is enabled and the kind has a GPU kernel, falling back cleanly to CPU
 // for .none, .invert, .threshold, .mlsd, .xdog, .normal, .depth, .openpose, .seg,
 // or CPU-only builds.
-pub fn gpu_preprocess_control(kind PreprocessorKind, rgb_in []u8, h int, w int, params PreprocParams, stream cuda.Stream) ![]u8 {
+pub fn gpu_preprocess_control(kind PreprocessorKind, rgb_in []u8, h int, w int, params &PreprocParams, stream cuda.Stream) ![]u8 {
 	if h <= 0 || w <= 0 {
 		return error('gpu_preprocess_control: invalid image dims ${w}x${h}')
 	}

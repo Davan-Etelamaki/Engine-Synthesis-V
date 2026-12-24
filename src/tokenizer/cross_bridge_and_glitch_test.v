@@ -47,7 +47,7 @@ fn test_compute_ngram_24head_row_ids_oracle_and_causal_dead_propagation() {
 	//   pos 8: 80 (all 3 orders valid again)
 	//   pos 9: 1500 (OOB >= vocab_size => dead)
 	toks := [u32(10), 20, 30, 40, 999, 50, 60, 70, 80, 1500]
-	rows := compute_ngram_24head_row_ids(toks, cfg) or { panic(err) }
+	rows := compute_ngram_24head_row_ids(toks, &cfg) or { panic(err) }
 	assert rows.len == toks.len * 24
 
 	// pos 0: all 24 heads must be pad_mapped
@@ -128,12 +128,13 @@ fn test_compute_ngram_24head_fail_closed_invalid_config() {
 		head_seeds:       bad_prime.head_seeds
 	}
 	mut failed := false
-	_ := compute_ngram_24head_row_ids([u32(1), 2], bad_cfg) or {
+	_ := compute_ngram_24head_row_ids([u32(1), 2], &bad_cfg) or {
 		failed = true
 		[]u32{}
 	}
 	assert failed
-	empty_rows := compute_ngram_24head_row_ids([]u32{}, default_ngram_24head_config(100)) or {
+	default_cfg := default_ngram_24head_config(100)
+	empty_rows := compute_ngram_24head_row_ids([]u32{}, &default_cfg) or {
 		panic(err)
 	}
 	assert empty_rows.len == 0

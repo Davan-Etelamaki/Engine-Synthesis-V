@@ -138,14 +138,19 @@ fn (mut j TokJsonScanner) read_int() !int {
 	}
 	mut v := i64(0)
 	mut digits := 0
+	mut overflow := false
 	for j.p < j.s.len && j.s[j.p] >= `0` && j.s[j.p] <= `9` {
 		d := i64(j.s[j.p] - `0`)
 		if v > (i64(2147483648) - d) / 10 {
-			return error('integer overflow at offset ${j.p}')
+			overflow = true
+			break
 		}
 		v = v * 10 + d
 		j.p++
 		digits++
+	}
+	if overflow {
+		return error('integer overflow at offset ${j.p}')
 	}
 	if digits == 0 {
 		return error('expected integer at offset ${j.p}')
@@ -215,6 +220,46 @@ fn (mut j TokJsonScanner) skip_val() ! {
 	}
 }
 
+fn bpe_err_expected_colon(key string) IError {
+	return error('expected : after key ${key}')
+}
+
+fn bpe_err_added_id_oob(tok_id int, tok_str string) IError {
+	return error('added_token id ${tok_id} out of bounds [0, ${max_tokenizer_id}] for token "${tok_str}"')
+}
+
+fn bpe_err_added_cap() IError {
+	return error('added_tokens entry count exceeds cap (${max_tokenizer_vocab_entries})')
+}
+
+fn bpe_err_dup_added_id(tok_id int, tok_str string, prev_tok string) IError {
+	return error('duplicate added_token id ${tok_id} for "${tok_str}" (already used by "${prev_tok}")')
+}
+
+fn bpe_err_conflict_added_id(tok_str string, prev_id u32, uid u32) IError {
+	return error('conflicting added_token ids for "${tok_str}": ${prev_id} vs ${uid}')
+}
+
+fn bpe_err_vocab_id_oob(vid int, vk string) IError {
+	return error('vocab token id ${vid} out of bounds [0, ${max_tokenizer_id}] for token "${vk}"')
+}
+
+fn bpe_err_vocab_cap() IError {
+	return error('vocab entry count exceeds cap (${max_tokenizer_vocab_entries})')
+}
+
+fn bpe_err_invalid_section_json(section string, err IError) IError {
+	return error('tokenizer.json invalid ${section} JSON: ${err}')
+}
+
+fn bpe_err_added_vocab_collision(atok string, aid u32, vtok string) IError {
+	return error('added_token "${atok}" id ${aid} collides with vocab token "${vtok}"')
+}
+
+fn bpe_err_added_vocab_conflict(atok string, aid u32, vid u32) IError {
+	return error('added_token "${atok}" id ${aid} conflicts with vocab id ${vid}')
+}
+
 pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	if os.is_dir(path) {
 		tok_json := os.join_path(path, 'tokenizer.json')
@@ -247,6 +292,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 
 	mut vocab := map[string]u32{}
 	mut merge_list := []string{}
+	mut merge_pair := []string{cap: 2}
 	mut added := map[string]u32{}
 	mut added_id_to_tok := map[u32]string{}
 	mut added_specs := []AddedTokenSpec{}
@@ -274,7 +320,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 		key := j.read_str()!
 		j.skip_ws()
 		if j.p >= j.s.len || j.s[j.p] != `:` {
-			return error('expected : after key ${key}')
+			return bpe_err_expected_colon(key)
 		}
 		j.p++
 		if key == 'added_tokens' {
@@ -344,20 +390,20 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						}
 						if tok_str.len > 0 && has_tok_id {
 							if tok_id < 0 || tok_id > max_tokenizer_id {
-								return error('added_token id ${tok_id} out of bounds [0, ${max_tokenizer_id}] for token "${tok_str}"')
+								return bpe_err_added_id_oob(tok_id, tok_str)
 							}
 							if tok_str !in added && added.len >= max_tokenizer_vocab_entries {
-								return error('added_tokens entry count exceeds cap (${max_tokenizer_vocab_entries})')
+								return bpe_err_added_cap()
 							}
 							uid := u32(tok_id)
 							if prev_tok := added_id_to_tok[uid] {
 								if prev_tok != tok_str {
-									return error('duplicate added_token id ${tok_id} for "${tok_str}" (already used by "${prev_tok}")')
+									return bpe_err_dup_added_id(tok_id, tok_str, prev_tok)
 								}
 							}
 							if prev_id := added[tok_str] {
 								if prev_id != uid {
-									return error('conflicting added_token ids for "${tok_str}": ${prev_id} vs ${uid}')
+									return bpe_err_conflict_added_id(tok_str, prev_id, uid)
 								}
 							}
 							added[tok_str] = uid
@@ -426,10 +472,10 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						if j.p < j.s.len && j.s[j.p] == `:` { j.p++ }
 						vid := j.read_int()!
 						if vid < 0 || vid > max_tokenizer_id {
-							return error('vocab token id ${vid} out of bounds [0, ${max_tokenizer_id}] for token "${vk}"')
+							return bpe_err_vocab_id_oob(vid, vk)
 						}
 						if vocab.len >= max_tokenizer_vocab_entries {
-							return error('vocab entry count exceeds cap (${max_tokenizer_vocab_entries})')
+							return bpe_err_vocab_cap()
 						}
 						vocab[vk] = u32(vid)
 					}
@@ -454,7 +500,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 								merge_list << j.read_str()!
 							} else if j.s[j.p] == `[` {
 								j.p++
-								mut pair := []string{cap: 2}
+								merge_pair.clear()
 								for {
 									j.skip_ws()
 									if j.p >= j.s.len {
@@ -468,10 +514,10 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 										j.p++
 										continue
 									}
-									pair << j.read_str()!
+									merge_pair << j.read_str()!
 								}
-								if pair.len >= 2 {
-									merge_list << '${pair[0]} ${pair[1]}'
+								if merge_pair.len >= 2 {
+									merge_list << merge_pair[0] + ' ' + merge_pair[1]
 								}
 							} else {
 								j.skip_val()!
@@ -506,7 +552,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 			slice := j.s[start..j.p]
 			if slice != 'null' {
 				raw := json2.decode[json2.Any](slice) or {
-					return error('tokenizer.json invalid normalizer JSON: ${err}')
+					return bpe_err_invalid_section_json('normalizer', err)
 				}
 				lowercase_normalizer, collapse_ws_normalizer = detect_clip_normalizer(raw)
 			}
@@ -517,7 +563,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 			slice := j.s[start..j.p]
 			if slice != 'null' {
 				raw := json2.decode[json2.Any](slice) or {
-					return error('tokenizer.json invalid pre_tokenizer JSON: ${err}')
+					return bpe_err_invalid_section_json('pre_tokenizer', err)
 				}
 				clip_pretokenizer = detect_clip_pretokenizer(raw)
 			}
@@ -535,12 +581,12 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	for atok, aid in added {
 		if vtok := vocab_id_to_tok[aid] {
 			if vtok != atok {
-				return error('added_token "${atok}" id ${aid} collides with vocab token "${vtok}"')
+				return bpe_err_added_vocab_collision(atok, aid, vtok)
 			}
 		}
 		if vid := vocab[atok] {
 			if vid != aid {
-				return error('added_token "${atok}" id ${aid} conflicts with vocab id ${vid}')
+				return bpe_err_added_vocab_conflict(atok, aid, vid)
 			}
 		}
 	}

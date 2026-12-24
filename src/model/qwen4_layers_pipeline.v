@@ -89,7 +89,7 @@ fn (mut m Qwen4ExpModel) check_inter_layer_prefetch(layer_pos int, next_qsa_kv_i
 	}
 }
 
-fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, inter_dim int, num_experts int, top_k int, ple_dim int, ple_emb []f32, deltalog_verify_active bool, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
+fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch &ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, inter_dim int, num_experts int, top_k int, ple_dim int, ple_emb []f32, deltalog_verify_active bool, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
 	mut gdn_n := 0
 	mut qsa_n := 0
 	mut moe_n := 0
@@ -227,7 +227,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				} else {
 					unsafe { &i32(nil) }
 				}
-				m.execute_ple_injection(lw, batch.slot_ids, cur_rows, hidden_dim, hc_mult, ple_dim, ple_emb, ple_staged_verify, ple_parent_ptr)!
+				m.execute_ple_injection(&lw, batch.slot_ids, cur_rows, hidden_dim, hc_mult, ple_dim, ple_emb, ple_staged_verify, ple_parent_ptr)!
 				if m.prof.active {
 					m.prof.ple_us += m.prof_mark() - t_ple0
 				}
@@ -350,12 +350,12 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 							return error('layer ${l.idx} gdn_qkv+z gemv_exl3_had_dual failed: rc=${rc_dual}')
 						}
 					} else {
-						rc_gdn_proj := m.run_linear(m.act.normed, lw.gdn_lin, m.act.q_buf, cur_rows, hidden_dim, qkv_dim)
+						rc_gdn_proj := m.run_linear(m.act.normed, &lw.gdn_lin, m.act.q_buf, cur_rows, hidden_dim, qkv_dim)
 						if rc_gdn_proj != 0 {
 							return error('layer ${l.idx} gdn_qkv_proj failed: rc=${rc_gdn_proj}')
 						}
 						if lw.gdn_z_lin.w != unsafe { nil } {
-							rc_z := m.run_linear(m.act.normed, lw.gdn_z_lin, m.act.gate_buf, cur_rows, hidden_dim, z_dim)
+							rc_z := m.run_linear(m.act.normed, &lw.gdn_z_lin, m.act.gate_buf, cur_rows, hidden_dim, z_dim)
 							if rc_z != 0 {
 								return error('layer ${l.idx} gdn_z_proj failed: rc=${rc_z}')
 							}
@@ -370,11 +370,11 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 							return error('layer ${l.idx} gdn_a+b gemv_dense_dual failed: rc=${rc_ab}')
 						}
 					} else {
-						rc_a := m.run_linear(m.act.normed, lw.gdn_a_lin, m.act.gdn_a_buf, cur_rows, hidden_dim, gdn_v_heads)
+						rc_a := m.run_linear(m.act.normed, &lw.gdn_a_lin, m.act.gdn_a_buf, cur_rows, hidden_dim, gdn_v_heads)
 						if rc_a != 0 {
 							return error('layer ${l.idx} gdn_a_proj failed: rc=${rc_a}')
 						}
-						rc_b := m.run_linear(m.act.normed, lw.gdn_b_lin, m.act.gdn_b_buf, cur_rows, hidden_dim, gdn_v_heads)
+						rc_b := m.run_linear(m.act.normed, &lw.gdn_b_lin, m.act.gdn_b_buf, cur_rows, hidden_dim, gdn_v_heads)
 						if rc_b != 0 {
 							return error('layer ${l.idx} gdn_b_proj failed: rc=${rc_b}')
 						}
@@ -612,7 +612,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					rc_go := if gdn_pre_rotated {
 						cuda.gemv_exl3_had(o_in, lw.gdn_out_lin.w, unsafe { nil }, lw.gdn_out_lin.svh, unsafe { nil }, m.act.normed, i32(cur_rows), i32(z_dim), i32(hidden_dim), i32(lw.gdn_out_lin.bpw), i32(lw.gdn_out_lin.cb), m.streams.compute)
 					} else {
-						m.run_linear(o_in, lw.gdn_out_lin, m.act.normed, cur_rows, z_dim, hidden_dim)
+						m.run_linear(o_in, &lw.gdn_out_lin, m.act.normed, cur_rows, z_dim, hidden_dim)
 					}
 					if rc_go != 0 {
 						return error('layer ${l.idx} gdn out_proj failed: rc=${rc_go}')
@@ -651,7 +651,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				} else {
 					unsafe { &u16(nil) }
 				}
-				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, qsa_n, slot0, bsz, cur_rows, cur_extra, kv_len, start_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, use_indexed_kv, uniprefill_probe, tree_mask_ptr, desc_ptr, m.act.normed, batch.slot_ids, batch.positions)!
+				m.run_qsa_attention_step(&lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, qsa_n, slot0, bsz, cur_rows, cur_extra, kv_len, start_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, use_indexed_kv, uniprefill_probe, tree_mask_ptr, desc_ptr, m.act.normed, batch.slot_ids, batch.positions)!
 			}
 			qsa_layer_idx++
 		}
@@ -821,7 +821,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					saved_moe_out := m.act.moe_out
 					m.act.normed = unsafe { voidptr(u64(saved_normed) + cold_bytes) }
 					m.act.moe_out = unsafe { voidptr(u64(saved_moe_out) + cold_bytes) }
-					m.run_moe_exl3_block(lw, 'layer ${l.idx}', 2048, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill) or {
+					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', 2048, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill) or {
 						m.act.normed = saved_normed
 						m.act.moe_out = saved_moe_out
 						return err
@@ -829,7 +829,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					m.act.normed = saved_normed
 					m.act.moe_out = saved_moe_out
 				} else {
-					m.run_moe_exl3_block(lw, 'layer ${l.idx}', cur_rows, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill)!
+					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', cur_rows, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill)!
 				}
 				if !batch.dry_run {
 					m.tap_stage('L${l.idx}:moe_out', m.act.moe_out, cur_rows, hidden_dim, false)!
@@ -894,7 +894,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 						return error('layer ${l.idx} post_norm failed: rc=${rc_pn}')
 					}
 				}
-				rc_sg := m.run_linear(m.act.normed, lw.sg_lin, m.act.gate_buf, cur_rows, hidden_dim, inter_dim)
+				rc_sg := m.run_linear(m.act.normed, &lw.sg_lin, m.act.gate_buf, cur_rows, hidden_dim, inter_dim)
 				if rc_sg != 0 {
 					return error('layer ${l.idx} gate_proj failed: rc=${rc_sg}')
 				}
@@ -904,7 +904,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 						return error('layer ${l.idx} lora mlp.gate_proj failed: rc=${rc_lg}')
 					}
 				}
-				rc_su := m.run_linear(m.act.normed, lw.su_lin, m.act.up_buf, cur_rows, hidden_dim, inter_dim)
+				rc_su := m.run_linear(m.act.normed, &lw.su_lin, m.act.up_buf, cur_rows, hidden_dim, inter_dim)
 				if rc_su != 0 {
 					return error('layer ${l.idx} up_proj failed: rc=${rc_su}')
 				}
@@ -924,7 +924,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 						return error('layer ${l.idx} ephemeral_weight_patch failed: rc=${rc_ep}')
 					}
 				}
-				rc_sd := m.run_linear(m.act.moe_out, lw.sd_lin, m.act.normed, cur_rows, inter_dim, hidden_dim)
+				rc_sd := m.run_linear(m.act.moe_out, &lw.sd_lin, m.act.normed, cur_rows, inter_dim, hidden_dim)
 				if rc_sd != 0 {
 					return error('layer ${l.idx} down_proj failed: rc=${rc_sd}')
 				}

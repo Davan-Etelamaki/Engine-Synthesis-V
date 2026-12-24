@@ -132,6 +132,15 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			tags:    ['removal', 'cleanup', 'mask', 'retouch']
 			source:  'base'
 		},
+		ImageAgentSkill{
+			id:      'sketch_to_photoreal'
+			title:   'Sketch to Photorealistic Render'
+			summary: 'Convert a scanned pencil/ink sketch into a photorealistic render while preserving complex anatomy and garment physics.'
+			body:    '1. Check for scan artifacts (spiral notebook edge, margins, smudges) and crop cleanly via run_deterministic_ops (xform.crop), then prepare a clean structure map (tone.scan_cleanup(mode="ink") on a preview or run_preprocessor_preview(preprocessor="lineart"|"scribble")).\n2. Call list_assets to pick the best installed photorealistic model, compatible sketch/anime-to-photo LoRAs, and a matching Lineart/Scribble ControlNet for the active architecture.\n3. Run run_diffusion_edit with the arch-matching Lineart/Scribble unit in controlnets (weight: 0.75..0.85, guidance_end: 0.65..0.75 so photorealistic skin, feathers, hair, and fabric replace pencil lines in the final steps) and faithfully preserve every anatomical and garment-physics detail from the user description.\n4. Visually inspect with inspect_result(grid=true) against the original sketch; fix any drifted anatomical or garment junctions (e.g. hands, wing/limb attachments, collar/strap physics, face/ears) via localized run_selection_mask (sel.shape + mask.geodesic_feather) + run_diffusion_edit(inpaint_full_res: true, strength: 0.45..0.55) rather than re-rolling the whole frame, then clear the mask via sel.modify(mode="clear") or control_studio(action="clear_mask").'
+			tags:    ['sketch', 'drawing', 'pencil', 'lineart', 'photoreal', 'photorealistic',
+				'scan', 'render', 'fantasy', 'creature']
+			source:  'base'
+		},
 	]
 }
 
@@ -333,9 +342,6 @@ fn parse_skills_json_array(raw string, forced_source string) []ImageAgentSkill {
 			}
 		}
 	}
-	if arr.len == 0 {
-		return []ImageAgentSkill{}
-	}
 	mut out := []ImageAgentSkill{}
 	mut seen := map[string]int{}
 	for item in arr {
@@ -368,8 +374,7 @@ fn load_server_agent_skills_unlocked() []ImageAgentSkill {
 	if !os.is_file(path) {
 		return []ImageAgentSkill{}
 	}
-	fsize := os.file_size(path)
-	if fsize <= 0 || fsize > image_agent_max_skills_file_bytes {
+	if os.file_size(path) > image_agent_max_skills_file_bytes {
 		return []ImageAgentSkill{}
 	}
 	raw := os.read_file(path) or { return []ImageAgentSkill{} }
@@ -388,7 +393,7 @@ fn load_server_agent_skills() []ImageAgentSkill {
 fn write_server_agent_skills_atomic_unlocked(skills []ImageAgentSkill) ! {
 	path := agent_skills_store_path()
 	dir := os.dir(path)
-	if dir.len > 0 && dir != '.' && !os.is_dir(dir) {
+	if !os.is_dir(dir) {
 		os.mkdir_all(dir) or { return error('failed to create skills store directory') }
 	}
 	payload := '{"version":1,"skills":${image_agent_skills_list_to_json(skills)}}'
@@ -477,9 +482,6 @@ fn merge_agent_skills(client_skills []ImageAgentSkill) []ImageAgentSkill {
 	}
 	mut idx_by_id := map[string]int{}
 	for sk in load_server_agent_skills() {
-		if sk.id in base_ids || sk.id in idx_by_id {
-			continue
-		}
 		idx_by_id[sk.id] = out.len
 		out << sk
 	}

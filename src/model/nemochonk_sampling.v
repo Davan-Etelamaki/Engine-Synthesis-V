@@ -3,7 +3,7 @@ module model
 
 import cuda
 
-fn nc_row_effective_sampler(batch ForwardBatch, global_row int) (f32, int, f32, f32, f32, f32, f32, []u32, []u32, u64) {
+fn nc_row_effective_sampler(batch &ForwardBatch, global_row int) (f32, int, f32, f32, f32, f32, f32, []u32, []u32, u64) {
 	if global_row >= 0 && global_row < batch.row_samplers.len {
 		rs := batch.row_samplers[global_row]
 		return rs.temperature, rs.top_k, rs.top_p, rs.min_p, rs.rep_penalty, rs.freq_penalty,
@@ -20,7 +20,7 @@ struct NcSampleMeta {
 	leviathan_bonus    i32
 }
 
-fn nc_row_draft_prefix_len(batch ForwardBatch, global_row int) int {
+fn nc_row_draft_prefix_len(batch &ForwardBatch, global_row int) int {
 	if batch.is_prefill || batch.row_samplers.len > 0 || global_row <= 0 {
 		return 0
 	}
@@ -39,7 +39,7 @@ fn nc_row_draft_prefix_len(batch ForwardBatch, global_row int) int {
 	return 0
 }
 
-fn nc_append_verify_draft_u32(base []u32, batch ForwardBatch, global_row int) []u32 {
+fn nc_append_verify_draft_u32(base []u32, batch &ForwardBatch, global_row int) []u32 {
 	n := nc_row_draft_prefix_len(batch, global_row)
 	if n == 0 {
 		return base
@@ -61,7 +61,7 @@ fn nc_append_verify_draft_u32(base []u32, batch ForwardBatch, global_row int) []
 	return out
 }
 
-fn nc_row_has_modifiers(batch ForwardBatch, vocab int, global_row int) bool {
+fn nc_row_has_modifiers(batch &ForwardBatch, vocab int, global_row int) bool {
 	bm_words := (vocab + 31) / 32
 	if bm_words > 0 {
 		bm_rows := batch.token_bitmask.len / bm_words
@@ -211,7 +211,7 @@ fn (mut m Qwen4ExpModel) apply_nc_penalty_slice(d_row_logits &f32, vocab int, hi
 		i32(hist.len), rep_pen, freq_pen, pres_pen, stream), 'apply_penalties_f32(nc)')!
 }
 
-fn (mut m Qwen4ExpModel) apply_nc_row_modifiers_f32(d_row_logits &f32, vocab int, batch ForwardBatch, global_row int, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) apply_nc_row_modifiers_f32(d_row_logits &f32, vocab int, batch &ForwardBatch, global_row int, stream cuda.Stream) ! {
 	bm_words := (vocab + 31) / 32
 	if bm_words > 0 && batch.token_bitmask.len >= bm_words {
 		bm_rows := batch.token_bitmask.len / bm_words
@@ -280,7 +280,7 @@ fn (mut m Qwen4ExpModel) apply_nc_row_modifiers_f32(d_row_logits &f32, vocab int
 	}
 }
 
-fn (mut m Qwen4ExpModel) sample_nemochonk_f16_row_with_full_logits(src_f16 voidptr, vocab int, batch ForwardBatch, global_row int, d_out &i32, d_lp &f32, mut out_logits []f32, out_offset int, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) sample_nemochonk_f16_row_with_full_logits(src_f16 voidptr, vocab int, batch &ForwardBatch, global_row int, d_out &i32, d_lp &f32, mut out_logits []f32, out_offset int, stream cuda.Stream) ! {
 	nc_check(cuda.cast_f16_to_f32(src_f16, m.nc.logits_f32_buf, i32(vocab), stream),
 		'cast_f16_to_f32(full_logits)')!
 	m.apply_nc_row_modifiers_f32(m.nc.logits_f32_buf, vocab, batch, global_row, stream)!
@@ -319,7 +319,7 @@ fn (mut m Qwen4ExpModel) ensure_nc_leviathan_bufs(stream cuda.Stream) ! {
 	}
 }
 
-fn (m &Qwen4ExpModel) can_nc_leviathan_verify(rows int, batch ForwardBatch, seed_offset int, d_lp &f32) bool {
+fn (m &Qwen4ExpModel) can_nc_leviathan_verify(rows int, batch &ForwardBatch, seed_offset int, d_lp &f32) bool {
 	return m.cfg.spec_leviathan_enabled && !batch.is_prefill && seed_offset == 0
 		&& batch.row_samplers.len == 0 && batch.verify_draft_tokens.len > 0
 		&& rows == batch.verify_draft_tokens.len + 1 && batch.temperature > 0.0
@@ -330,7 +330,7 @@ fn (m &Qwen4ExpModel) can_nc_leviathan_verify(rows int, batch ForwardBatch, seed
 // sample_nemochonk_leviathan_to performs exact row-by-row Leviathan speculative
 // acceptance for a Dirac drafter q(d_i)=1 using spec_leviathan_accept_f32 and
 // samples the exact residual/bonus token into d_out[accepted].
-fn (mut m Qwen4ExpModel) sample_nemochonk_leviathan_to(rows int, vocab int, batch ForwardBatch, d_out &i32, stream cuda.Stream) !NcSampleMeta {
+fn (mut m Qwen4ExpModel) sample_nemochonk_leviathan_to(rows int, vocab int, batch &ForwardBatch, d_out &i32, stream cuda.Stream) !NcSampleMeta {
 	m.ensure_nc_leviathan_bufs(stream)!
 	d_len := batch.verify_draft_tokens.len
 	mut accepted := 0
@@ -409,7 +409,7 @@ fn (mut m Qwen4ExpModel) sample_nemochonk_leviathan_to(rows int, vocab int, batc
 	}
 }
 
-fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, batch ForwardBatch, d_out &i32, d_lp &f32, seed_offset int, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, batch &ForwardBatch, d_out &i32, d_lp &f32, seed_offset int, stream cuda.Stream) ! {
 	if rows <= 0 {
 		return
 	}
@@ -486,6 +486,6 @@ fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, bat
 	}
 }
 
-fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu(rows int, vocab int, batch ForwardBatch, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu(rows int, vocab int, batch &ForwardBatch, stream cuda.Stream) ! {
 	m.sample_nemochonk_logits_gpu_to(rows, vocab, batch, m.nc.d_token_ids, unsafe { nil }, 0, stream)!
 }

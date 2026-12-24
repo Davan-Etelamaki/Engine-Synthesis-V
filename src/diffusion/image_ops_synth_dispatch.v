@@ -5,7 +5,7 @@ module diffusion
 
 import math
 
-fn exec_synth_comp_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel []u8, mask []u8, cur_w int, cur_h int) !([]u8, []u8) {
+fn exec_synth_comp_op(op_name string, item &ImageOpItem, cur_rgba []u8, cur_sel []u8, mask []u8, cur_w int, cur_h int) !([]u8, []u8) {
 	mode := item.mode.trim_space().to_lower()
 	if op_name == 'comp.refine_mask' && mode.len > 0 && mode !in ['guided', 'grabcut', 'geodesic'] {
 		return error('unsupported comp.refine_mask mode: ${item.mode}')
@@ -33,7 +33,7 @@ fn exec_synth_comp_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel [
 	return comp_out, cur_sel
 }
 
-fn exec_geodesic_mask_op(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_geodesic_mask_op(item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	n_px := w * h
 	if mask.len != n_px {
 		return error('mask.geodesic_feather requires active selection mask (${n_px} bytes)')
@@ -57,7 +57,7 @@ fn exec_geodesic_mask_op(item ImageOpItem, rgba []u8, mask []u8, w int, h int) !
 	return out
 }
 
-fn exec_clean_filter_or_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_clean_filter_or_synth_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	match op_name {
 		'clean.kuwahara', 'clean.median', 'clean.morph' {
 			kind := match op_name {
@@ -102,7 +102,7 @@ fn exec_clean_filter_or_synth_op(op_name string, item ImageOpItem, rgba []u8, ma
 	}
 }
 
-fn exec_synth_xform_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel []u8, cur_w int, cur_h int) !([]u8, []u8, int, int) {
+fn exec_synth_xform_op(op_name string, item &ImageOpItem, cur_rgba []u8, cur_sel []u8, cur_w int, cur_h int) !([]u8, []u8, int, int) {
 	match op_name {
 		'xform.mesh_warp' {
 			out_rgba, out_sel := exec_mesh_warp_op(item, cur_rgba, cur_sel, cur_w, cur_h)!

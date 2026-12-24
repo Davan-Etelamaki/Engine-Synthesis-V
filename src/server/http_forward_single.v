@@ -34,11 +34,12 @@ fn record_forward_hidden_taps(mut dw &DraftWindowRuntime, mdl &model.Qwen4ExpMod
 	}
 }
 
-fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &ServerMetrics, watchdog_in &substrate.KernelCoverageWatchdog, heat_in &substrate.ExpertHeatTracker, heatmap_in &substrate.ExpertHeatmap, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie cognition.TokenizerPrefixTree) scheduler.ForwardFn {
+fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, metrics_in &ServerMetrics, watchdog_in &substrate.KernelCoverageWatchdog, heat_in &substrate.ExpertHeatTracker, heatmap_in &substrate.ExpertHeatmap, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, vocab_strs []string, vocab_sig u64, vocab_trie cognition.TokenizerPrefixTree) scheduler.ForwardFn {
 	// Capture raw single pointers (T*) by value in the closure context instead of
 	// `mut &T` (which V lowers to T** pointing at the caller's stack frame, causing
 	// use-after-free once new_handler() returns and the owner loop thread runs).
-	return fn [mdl_in, mut pt_ref, sched_in, fwd_state_in, metrics_in, watchdog_in, heat_in, heatmap_in, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+	tok_val := if tk := tok_opt { ?tokenizer.BpeTokenizer(*tk) } else { ?tokenizer.BpeTokenizer(none) }
+	return fn [mdl_in, mut pt_ref, sched_in, fwd_state_in, metrics_in, watchdog_in, heat_in, heatmap_in, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, vocab_strs, vocab_sig, vocab_trie] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_fwd := unsafe { sched_in }
 	mut fwd_state := unsafe { fwd_state_in }
@@ -68,7 +69,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	mut seeded_prefix := false
 	if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-		check_nemochonk_prefill_sync(mdl, inp)!
+		check_nemochonk_prefill_sync(mdl, &inp)!
 		st.kv_synced_len = inp.prefill_synced_len
 		seeded_prefix = true
 		if !is_dry {
@@ -263,12 +264,8 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		for pid in page_ids {
 			block_table << i32(pid)
 		}
-		seed_base := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
-		step_seed := if st.params.temperature <= 0.0 {
-			u64(0)
-		} else {
-			seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
-		}
+		step_seed := compute_step_rng_seed(st.params.temperature, st.params.seed, inp.job_id,
+			st.rng_step)
 		st.rng_step++
 		prev_lcd_omega := mdl.cfg.loopcd_omega
 		prev_lcd_ref := mdl.cfg.loopcd_ref
@@ -512,13 +509,11 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		block_table << i32(pid)
 	}
 	sample_n := 1 + eff_draft_tokens.len
-	seed_base := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
-	step_seed := if st.params.temperature <= 0.0 {
-		u64(0)
-	} else {
-		seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
-	}
+	step_seed := compute_step_rng_seed(st.params.temperature, st.params.seed, inp.job_id,
+		st.rng_step)
 	st.rng_step++
+	eff_logit_bias := effective_logit_bias_with_min_tokens(st.logit_bias, st.min_tokens,
+		st.decoded_tokens, stop_ids)
 	if st.prompt_len == 0 && inp.prefix.len > 0 {
 		st.prompt_len = inp.prefix.len
 	}
@@ -531,17 +526,17 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	if model.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry,
 		is_first_prefill || inp.is_prefill, eff_draft_tokens.len, inp.draft_parents.len, inp.loop_passes,
-		st.want_logprobs, st.logit_bias.len, gbnf_engaged, st.params.temperature, eff_temp,
+		st.want_logprobs, eff_logit_bias.len, gbnf_engaged, st.params.temperature, eff_temp,
 		st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
 		st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, batch_toks.len) {
 		raw_acc, raw_bonus, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
 		acc_tree, bonus_tree, mut stop_tree := model.truncate_tree_accepted_on_stop(raw_acc, raw_bonus, stop_ids)
 		st.kv_synced_len = inp.prefix.len + acc_tree.len
 		mut extra_tree := []u32{}
-		if !stop_tree && observe_step_guards(mut st, acc_tree, acc_tree.len, bonus_tree, f32(0.0), false, tok_opt, mut extra_tree) { stop_tree = true }
-		if stop_tree { flush_step_guards(mut st, tok_opt) }
+		if !stop_tree && observe_step_guards(mut st, acc_tree, acc_tree.len, bonus_tree, f32(0.0), false, tok_val, mut extra_tree) { stop_tree = true }
+		if stop_tree { flush_step_guards(mut st, tok_val) }
 		if st.has_gbnf && !stop_tree && st.has_trigger_fsm {
-			if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar, mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, acc_tree, acc_tree.len, bonus_tree, tok_opt) { stop_tree = true }
+			if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar, mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, acc_tree, acc_tree.len, bonus_tree, tok_val) { stop_tree = true }
 			if !stop_tree && st.trigger_fsm.is_engaged() && st.gbnf_grammar.is_complete(st.gbnf_state) { stop_tree = true }
 		}
 		st.decoded_tokens += acc_tree.len + 1
@@ -607,7 +602,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		pres_penalty:   st.params.presence_penalty
 		history_tokens:     hist_toks
 		gen_history_tokens: gen_hist_toks
-		logit_bias:         st.logit_bias
+		logit_bias:         eff_logit_bias
 		want_logprobs:       st.want_logprobs
 		top_logprobs:        st.top_logprobs
 		candidate_token_ids: st.candidate_token_ids
@@ -729,12 +724,8 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			}
 			replay_toks := batch_toks[..keep_end].clone()
 			replay_pos := positions[..keep_end].clone()
-			replay_seed := if eff_temp <= 0.0 {
-				u64(0)
-			} else {
-				seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ (st.rng_step
-					+ 0xA5A5A5A5A5A5A5A5)
-			}
+			replay_seed := compute_step_rng_seed(eff_temp, st.params.seed, inp.job_id,
+				st.rng_step + 0xA5A5A5A5A5A5A5A5)
 			st.rng_step++
 			mut replay_rope_pos := []i32{}
 			if st.mrope_pos_delta != 0 {
@@ -775,7 +766,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 				pres_penalty:   st.params.presence_penalty
 				history_tokens:     hist_toks
 				gen_history_tokens: gen_hist_toks
-				logit_bias:         st.logit_bias
+				logit_bias:         eff_logit_bias
 				want_logprobs:  st.want_logprobs
 				top_logprobs:   st.top_logprobs
 				rng_seed:       replay_seed
@@ -843,7 +834,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		if st.has_trigger_fsm {
 			if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar,
 				mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks,
-				mut st.gbnf_utf8_buf, eff_draft_tokens, accepted, next_tok, tok_opt) {
+				mut st.gbnf_utf8_buf, eff_draft_tokens, accepted, next_tok, tok_val) {
 				stop_hit = true
 			}
 			if !stop_hit && st.trigger_fsm.is_engaged()
@@ -857,7 +848,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			}
 			gbnf_step_toks << next_tok
 			if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-				mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, gbnf_step_toks, tok_opt) {
+				mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, gbnf_step_toks, tok_val) {
 				stop_hit = true
 			}
 			if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
@@ -941,14 +932,14 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 			step_lp, has_step_lp = res.logprobs[accepted], true
 		}
 		if observe_step_guards(mut st, eff_draft_tokens, accepted, next_tok, step_lp,
-			has_step_lp, tok_opt, mut extra_emitted) {
+			has_step_lp, tok_val, mut extra_emitted) {
 			stop_hit = true
 		}
 	}
 	st.decoded_tokens += accepted + 1
 	st.kv_synced_len = inp.prefix.len + accepted
 	if stop_hit {
-		flush_step_guards(mut st, tok_opt)
+		flush_step_guards(mut st, tok_val)
 		if finalize_decoded_stream_kv_policy(mut st, 'stop') {
 			mut reply_full := []u32{cap: inp.prefix.len + accepted + 1}
 			reply_full << inp.prefix
@@ -1045,7 +1036,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		} else {
 			if ff_is_gbnf {
 				if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
-					mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, ff_toks, tok_opt) {
+					mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, ff_toks, tok_val) {
 					eprintln('[engine-synthesis] warn=gbnf_ff_advance_failed job_id=${inp.job_id} ff_len=${ff_toks.len}')
 				}
 				if st.gbnf_grammar.is_complete(st.gbnf_state) { st.gbnf_completed = true }

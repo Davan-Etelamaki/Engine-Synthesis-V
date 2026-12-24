@@ -492,6 +492,11 @@ fn gfl_flux3_finish_stream(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Fl
 }
 
 fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, t_val f32, target_t_val f32, loras map[string][]GpuLoraAdapter, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
+	return gpu_flux3_klein_forward_into_ex(mut w, cfg, mut scratch, d_latent_bf16, lat_h, lat_w,
+		d_txt_bf16, txt_len, t_val, target_t_val, loras, false, d_out_target, d_nonfinite, stream)
+}
+
+fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, t_val f32, target_t_val f32, loras map[string][]GpuLoraAdapter, pag_perturb_mid bool, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
 	if cfg == unsafe { nil } || d_latent_bf16 == unsafe { nil } || d_txt_bf16 == unsafe { nil }
 		|| d_nonfinite == unsafe { nil } {
 		return error('gpu_flux3_klein_forward: required pointers must be non-nil')
@@ -594,6 +599,8 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 	cond_bytes := checked_mul_u64(u64(cond_len), row_bytes)!
 	img_bytes := checked_mul_u64(u64(img_len), row_bytes)!
 	img_off_bytes := checked_add_u64(txt_bytes, cond_bytes)!
+	total_bytes := checked_mul_u64(u64(total_len), row_bytes)!
+	pag_mid_blk := (cfg.num_layers + cfg.num_single_layers) / 2
 
 	// Mode-specific 3-stream joint attention blocks.
 	for li := 0; li < cfg.num_layers; li++ {
@@ -608,16 +615,21 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 			gfl_ptr_off(d_jq, img_off_bytes), gfl_ptr_off(d_jk, img_off_bytes),
 			gfl_ptr_off(d_jv, img_off_bytes), loras, stream)!
 
-		mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
-			cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-			cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-		mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
-			cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-			cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-		rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len, nh,
-			nh, hd, 0, sm_scale, stream)
-		if rc_sdpa != 0 {
-			return error('gpu_flux3_klein_forward: mode block ${li} SDPA failed rc=${rc_sdpa}')
+		if pag_perturb_mid && li == pag_mid_blk {
+			d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
+				cuda.cuda_memcpy_device_to_device, stream), 'flux3.mode.${li}.pag_id')!
+		} else {
+			mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
+				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+			mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
+				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+			rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len, nh,
+				nh, hd, 0, sm_scale, stream)
+			if rc_sdpa != 0 {
+				return error('gpu_flux3_klein_forward: mode block ${li} SDPA failed rc=${rc_sdpa}')
+			}
 		}
 
 		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, 'txt_mode_blocks.${li}', d_txt,
@@ -694,16 +706,21 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 				cfg.eps, stream), '${s_pfx}.q_norm')!
 			d2_check_rc(cuda.diff_rmsnorm_per_head_bf16(d_jk, kn_ptr, total_len, nh, hd,
 				cfg.eps, stream), '${s_pfx}.k_norm')!
-			mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
-				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-			mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
-				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-			rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len,
-				nh, nh, hd, 0, sm_scale, stream)
-			if rc_sdpa != 0 {
-				return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
+			if pag_perturb_mid && (cfg.num_layers + si) == pag_mid_blk {
+				d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
+					cuda.cuda_memcpy_device_to_device, stream), 'flux3.single.${si}.pag_id')!
+			} else {
+				mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
+					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+					cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+				mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
+					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+					cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+				rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len,
+					nh, nh, hd, 0, sm_scale, stream)
+				if rc_sdpa != 0 {
+					return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
+				}
 			}
 			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx, d_joint, d_ja,
 				txt_len, d_tmod, st_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!
@@ -716,16 +733,21 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 		} else {
 			smod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, s_pfx, d_joint,
 				total_len, d_vec, d_tmod, d_norm, d_jq, d_jk, d_jv, loras, stream)!
-			mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
-				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-			mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
-				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
-				cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
-			rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len, nh,
-				nh, hd, 0, sm_scale, stream)
-			if rc_sdpa != 0 {
-				return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
+			if pag_perturb_mid && (cfg.num_layers + si) == pag_mid_blk {
+				d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
+					cuda.cuda_memcpy_device_to_device, stream), 'flux3.single.${si}.pag_id')!
+			} else {
+				mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
+					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+					cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+				mrope_4d_interleaved_bf16(d_jk, unsafe { &int(d_pos) }, total_len, nh, hd,
+					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
+					cfg.axes_dims_rope[3], cfg.rope_theta, stream)!
+				rc_sdpa := cuda.diff_gqa_sdpa_bf16(d_jq, d_jk, d_jv, d_ja, total_len, total_len, nh,
+					nh, hd, 0, sm_scale, stream)
+				if rc_sdpa != 0 {
+					return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
+				}
 			}
 			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx, d_joint, d_ja,
 				total_len, d_tmod, smod_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!

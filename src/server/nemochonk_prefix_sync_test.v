@@ -21,21 +21,21 @@ fn test_check_nemochonk_prefill_sync_bounds_and_match() {
 	mdl.nc.dsa_kv_lens = [67584, 40448]
 
 	// Matching initial restore passes.
-	check_nemochonk_prefill_sync(mdl, scheduler.ForwardVerifyInput{
+	check_nemochonk_prefill_sync(mdl, &scheduler.ForwardVerifyInput{
 		gdn_slot:           0
 		prefill_synced_len: 67584
 	}) or { panic('expected matching dsa_kv_lens to pass, got: ${err.msg()}') }
 
 	// Mismatched dsa_kv_lens fails closed.
 	mut mismatch_failed := false
-	check_nemochonk_prefill_sync(mdl, scheduler.ForwardVerifyInput{
+	check_nemochonk_prefill_sync(mdl, &scheduler.ForwardVerifyInput{
 		gdn_slot:           0
 		prefill_synced_len: 67584
 	}) or { mismatch_failed = true }
 	assert !mismatch_failed
 
 	mdl.nc.dsa_kv_lens[0] = 0
-	check_nemochonk_prefill_sync(mdl, scheduler.ForwardVerifyInput{
+	check_nemochonk_prefill_sync(mdl, &scheduler.ForwardVerifyInput{
 		gdn_slot:           0
 		prefill_synced_len: 67584
 	}) or { mismatch_failed = true }
@@ -43,14 +43,14 @@ fn test_check_nemochonk_prefill_sync_bounds_and_match() {
 
 	// Out-of-bounds slots fail closed.
 	mut neg_slot_failed := false
-	check_nemochonk_prefill_sync(mdl, scheduler.ForwardVerifyInput{
+	check_nemochonk_prefill_sync(mdl, &scheduler.ForwardVerifyInput{
 		gdn_slot:           -1
 		prefill_synced_len: 67584
 	}) or { neg_slot_failed = true }
 	assert neg_slot_failed, 'negative gdn_slot must fail closed'
 
 	mut oob_slot_failed := false
-	check_nemochonk_prefill_sync(mdl, scheduler.ForwardVerifyInput{
+	check_nemochonk_prefill_sync(mdl, &scheduler.ForwardVerifyInput{
 		gdn_slot:           2
 		prefill_synced_len: 67584
 	}) or { oob_slot_failed = true }
@@ -98,7 +98,7 @@ fn test_batch_forward_allows_advanced_kv_synced_len_and_catches_initial_mismatch
 		cancel_pipe.close()
 	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat, heat_map,
-		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?&tokenizer.BpeTokenizer(none),
 		stub_fwd)
 
 	// 1. Concurrent prefill pair after initial restore advanced dsa_kv_lens past prefill_synced_len.

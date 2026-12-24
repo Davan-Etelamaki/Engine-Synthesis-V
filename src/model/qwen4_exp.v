@@ -1000,7 +1000,7 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	moe_reorder_min_steps := model_env_int_range('ESV_MOE_REORDER_MIN_STEPS', 1, 1, 1000)!
 	aqua_kv_on := model_env_bool('ESV_AQUA_KV', false)!
 	aqua_sgf_on := model_env_bool('ESV_SGF_REROPE', false)!
-	aqua_predictor_path := os.getenv_opt('ESV_AQUA_PREDICTOR_PATH') or { '' }
+	aqua_predictor_path := os.getenv('ESV_AQUA_PREDICTOR_PATH')
 	if (mhc_sinkhorn_iters > 0 || depth_attn_enabled || expert_offload_on || moe_reorder_on || aqua_kv_on || aqua_sgf_on) && !cuda.is_cuda_enabled() {
 		return error('model feature config (mHC Sinkhorn / Block AttnRes / expert offload / expert reorder) requires CUDA runtime')
 	}

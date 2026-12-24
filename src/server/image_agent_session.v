@@ -487,7 +487,9 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	}
 	defer {
 		if use_ssl && ssl_conn != unsafe { nil } {
-			ssl_conn.shutdown() or {}
+			ssl_conn.shutdown() or {
+				eprintln('[image_agent] warning: upstream TLS shutdown failed: ${err}')
+			}
 		}
 	}
 
@@ -693,9 +695,11 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 }
 
 fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id string, mut conn net.TcpConn) {
-	write_sse_headers(mut conn) or { return }
+	if !write_sse_headers_logged(mut conn, 'image_agent') {
+		return
+	}
 	defer {
-		write_sse_end(mut conn) or {}
+		write_sse_end_logged(mut conn, 'image_agent')
 	}
 
 	url, model, api_key, allow_nets := read_prompt_assist_config()
@@ -1173,7 +1177,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				if exec_out.ok {
 					record_agent_mutating_call_fingerprint(mut sess, tc.name, coerced_args)
 				}
-				if should_count_diffusion_attempt(tc.name, exec_out) {
+				if should_count_diffusion_attempt(tc.name, &exec_out) {
 					turn_diffusion_calls++
 				}
 				exec_out
@@ -1292,7 +1296,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				}
 				if tc.name == 'inspect_result' && outcome.ok {
 					sess.mu.@lock()
-					insp_imgs, insp_lead := build_inspect_visual_attachments(sess, outcome)
+					insp_imgs, insp_lead := build_inspect_visual_attachments(sess, &outcome)
 					sess.mu.unlock()
 					for img in insp_imgs {
 						batch_visuals << img

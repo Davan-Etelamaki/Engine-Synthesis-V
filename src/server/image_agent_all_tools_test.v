@@ -233,7 +233,7 @@ fn all_tools_make_web_ctx(enabled bool, searxng_url string, allowed_nets string)
 	cfg.memory_data_dir = tmp_dir
 	cfg.guard_score_mode = 'shadow'
 	cfg.image_guard_mode = 'note'
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 	ctx.web_cfg = WebToolsConfig{
 		searxng_url:  searxng_url
 		allowed_nets: allowed_nets
@@ -869,7 +869,7 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	assert ir_s1.preview_ref_thumb_b64.len > 0
 	assert ir_s1.result_json.contains('"preview_is_downscaled_thumbnail":true')
 	assert ir_s1.result_json.contains('"preview_max_dim":1400')
-	insp_imgs, _ := build_inspect_visual_attachments(&sess, ir_s1)
+	insp_imgs, _ := build_inspect_visual_attachments(&sess, &ir_s1)
 	assert insp_imgs.len == 2
 	assert insp_imgs[0].label.contains('Downscaled preview thumbnail')
 	assert insp_imgs[0].label.contains('1400px')

@@ -259,7 +259,7 @@ fn load_qwen_bpe_tokenizer_required(te_dir string, model_dir string) !tokenizer.
 // load_gpu_qwen_runtime validates local Qwen-Image directories, loads text
 // encoder, DiT backbone, and VAE weights onto a dedicated non-blocking CUDA
 // stream, and strictly rolls back every device allocation on any failure.
-pub fn load_gpu_qwen_runtime(model_dir string, text_encoder_dir string, arch DiffusionArch) !GpuQwenImageRuntime {
+fn load_gpu_qwen_runtime(model_dir string, text_encoder_dir string, arch DiffusionArch) !GpuQwenImageRuntime {
 	if arch != .qwen_image_21 && arch != .qwen_image_v1 {
 		return error('load_gpu_qwen_runtime: unsupported arch ${arch.str()}')
 	}
@@ -332,7 +332,7 @@ pub fn load_gpu_qwen_runtime(model_dir string, text_encoder_dir string, arch Dif
 
 // load_controlnet_weights loads real ControlNet safetensors weights onto device
 // so control_maps can run through block-residual injection.
-pub fn (mut rt GpuQwenImageRuntime) load_controlnet_weights(path string) ! {
+fn (mut rt GpuQwenImageRuntime) load_controlnet_weights(path string) ! {
 	if !rt.has_stream || rt.stream == unsafe { nil } {
 		return error('load_controlnet_weights: runtime stream not initialized')
 	}
@@ -354,7 +354,7 @@ pub fn (mut rt GpuQwenImageRuntime) load_controlnet_weights(path string) ! {
 }
 
 // resident_bytes returns total device VRAM bytes held by rt's loaded components.
-pub fn (rt &GpuQwenImageRuntime) resident_bytes() u64 {
+fn (rt &GpuQwenImageRuntime) resident_bytes() u64 {
 	return rt.te_weights.total_vram_bytes + rt.dit_weights.total_vram_bytes +
 		rt.vae_weights.total_vram_bytes + rt.controlnet_weights.total_vram_bytes
 }
@@ -601,7 +601,7 @@ fn qp_round_up_stride(v int, stride int) int {
 	return v + (stride - rem)
 }
 
-fn qp_resolve_stage_dims(stage WorkflowStage, prev_w int, prev_h int, stride int) !(int, int) {
+fn qp_resolve_stage_dims(stage &WorkflowStage, prev_w int, prev_h int, stride int) !(int, int) {
 	mut w := stage.width
 	mut h := stage.height
 	if stage.upscale_factor > 1.0 && prev_w > 0 && prev_h > 0 && w == prev_w && h == prev_h
@@ -615,7 +615,7 @@ fn qp_resolve_stage_dims(stage WorkflowStage, prev_w int, prev_h int, stride int
 	return w, h
 }
 
-fn qp_control_weights_for_step(stage WorkflowStage, num_layers int, step_frac f32) ![]f32 {
+fn qp_control_weights_for_step(stage &WorkflowStage, num_layers int, step_frac f32) ![]f32 {
 	mut unit := ControlNetUnit{}
 	mut found := false
 	for u in stage.controlnets {
@@ -630,7 +630,7 @@ fn qp_control_weights_for_step(stage WorkflowStage, num_layers int, step_frac f3
 	}
 	mut weights := []f32{len: num_layers}
 	for l := 0; l < num_layers; l++ {
-		weights[l] = controlnet_effective_weight(unit, step_frac, l, num_layers)
+		weights[l] = controlnet_effective_weight(&unit, step_frac, l, num_layers)
 	}
 	return weights
 }
@@ -708,7 +708,7 @@ fn qp_effective_guidance_mode(mode GuidanceMode, pag_scale f32) GuidanceMode {
 	return mode
 }
 
-fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voidptr, d_pert_vel voidptr, d_cfg voidptr, n int, token_rows int, token_dim int, lat_h int, lat_w int, eff_guidance f32, use_cfg bool, step_idx int, mut apg_state ProjectedGuidanceState, d_tmp_pair &f64, stream cuda.Stream) ! {
+fn qp_apply_guidance_gpu(plan &WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voidptr, d_pert_vel voidptr, d_cfg voidptr, n int, token_rows int, token_dim int, lat_h int, lat_w int, eff_guidance f32, use_cfg bool, step_idx int, mut apg_state ProjectedGuidanceState, d_tmp_pair &f64, stream cuda.Stream) ! {
 	uncond_ptr := if use_cfg { d_uncond_vel } else { d_cond_vel }
 	eff_mode := qp_effective_guidance_mode(plan.guidance_mode, plan.pag_scale)
 	use_clamp := use_cfg && plan.guidance_clamp.enabled && plan.guidance_clamp.percentile < 1.0
@@ -842,12 +842,32 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 	qp_h2d_f32(d_cfg, out32, stream, 'guidance.out')!
 }
 
+fn qp_stage_needs_cfg(plan &WorkflowPlan, stage &WorkflowStage) bool {
+	nag_active := plan.guidance_mode == .nag && is_finite_f32(plan.nag_scale)
+		&& plan.nag_scale > f32(1.0)
+	return math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 || nag_active
+}
+
+fn qp_validate_plan_features(arch DiffusionArch, plan &WorkflowPlan, dit_weights &GpuModelWeights, has_init_image bool) ! {
+	if !spectral_balance_is_unity(plan.spectral_balance) {
+		return error('generate_gpu: spectral_balance (FreeU) is only supported on UNet arches (sd15/sdxl), not ${arch.str()}')
+	}
+	if plan.clip_skip >= 2 {
+		return error('generate_gpu: clip_skip=${plan.clip_skip} is not supported for non-CLIP arch ${arch.str()}')
+	}
+	if plan.reference_guide.weight > f32(0.0) && !has_init_image
+		&& plan.reference_images_b64.len == 0 {
+		return error('generate_gpu: reference_guide.weight=${plan.reference_guide.weight} requires a reference latent (init_image or reference_images_b64)')
+	}
+	validate_loaded_quant_mode(plan.quant_mode, dit_weights, arch)!
+}
+
 // generate_gpu runs full-graph end-to-end Qwen-Image generation with prompt
 // encoding, optional real VAE encode (img2img/inpaint), multi-stage latent
 // chaining across plan.stages (device-resident, zero stage->VAE host bounce),
 // real ControlNet block-residual injection, CFG variance rescaling
 // (plan.rescale_phi), keyed per-layer multi-LoRAs, and real VAE decode.
-pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !EncodedImage {
+pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !EncodedImage {
 	if !rt.has_stream || rt.stream == unsafe { nil } || rt.d_nonfinite == unsafe { nil } {
 		return error('generate_gpu: runtime not initialized')
 	}
@@ -868,6 +888,7 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 		|| plan.token_merge_ratio > f32(0.7) {
 		return error('generate_gpu: token_merge_ratio must be finite in [0.0, 0.7], got ${plan.token_merge_ratio}')
 	}
+	qp_validate_plan_features(rt.arch, plan, &rt.dit_weights, init_image != none)!
 	if rt.dit_cfg.out_channels != rt.dit_cfg.in_channels {
 		return error('generate_gpu: DiT in_channels (${rt.dit_cfg.in_channels}) != out_channels (${rt.dit_cfg.out_channels}) requires explicit latent channel adapter')
 	}
@@ -894,10 +915,10 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 	cond_bytes := checked_mul_u64(u64(cond_buf.shape[0]) * u64(rt.dit_cfg.context_in_dim), u64(2))!
 	cond_hash := qwen_dit_hash_bf16_device(cond_buf.dev_ptr, cond_bytes, rt.stream)!
 
-	// Contract: cfg_scale != 1.0 enables CFG so cfg_scale == 0.0 evaluates uncond + 0*(cond - uncond) = uncond.
+	// Contract: cfg_scale != 1.0 or NAG (nag_scale > 1.0) enables negative conditioning.
 	mut any_cfg := false
 	for st in plan.stages {
-		if math.abs(f64(st.cfg_scale) - 1.0) > 1e-6 {
+		if qp_stage_needs_cfg(plan, &st) {
 			any_cfg = true
 			break
 		}
@@ -934,12 +955,12 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 	mut out_h := 0
 	mut last_denoise := f32(1.0)
 	for stage_idx, stage in plan.stages {
-		stage_w, stage_h := qp_resolve_stage_dims(stage, out_w, out_h, stride)!
+		stage_w, stage_h := qp_resolve_stage_dims(&stage, out_w, out_h, stride)!
 		lat_w := stage_w / sf
 		lat_h := stage_h / sf
-		use_cfg := math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6
+		use_cfg := qp_stage_needs_cfg(plan, &stage)
 		stage_seed := seed + i64(stage_idx)
-		next_lat := rt.run_qwen_stage_gpu(plan, stage, stage_idx, stage_seed, stage_w, stage_h,
+		next_lat := rt.run_qwen_stage_gpu(plan, &stage, stage_idx, stage_seed, stage_w, stage_h,
 			lat_w, lat_h, cond_buf, cond_hash, uncond_buf, uncond_hash, use_cfg, prev_lat,
 			init_image, mask, control_maps, loras, lora_epoch, emb_patch, use_prefix_kv)!
 		if prev_lat.ptr != unsafe { nil } {

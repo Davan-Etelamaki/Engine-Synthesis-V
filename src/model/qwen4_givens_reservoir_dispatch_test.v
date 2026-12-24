@@ -8,11 +8,11 @@ import math
 
 fn test_givens_reservoir_dispatch_unarmed_noops() {
 	s := cuda.Stream(unsafe { nil })
-	assert dispatch_givens_reservoir(GivensReservoirArgs{}, s) == 0
+	assert dispatch_givens_reservoir(&GivensReservoirArgs{}, s) == 0
 
 	// Armed modes with null pointers safely fall through to 0 without launching.
 	for mode in 1 .. 7 {
-		assert dispatch_givens_reservoir(GivensReservoirArgs{ mode: mode }, s) == 0
+		assert dispatch_givens_reservoir(&GivensReservoirArgs{ mode: mode }, s) == 0
 	}
 
 	m := Qwen4ExpModel{}
@@ -127,7 +127,7 @@ fn test_givens_reservoir_dispatch_bounds_rollout_state() {
 	]
 	mut state := [f32(4.0), -3.0]
 	for _ in 0 .. 16 {
-		_ = dispatch_givens_reservoir(GivensReservoirArgs{
+		_ = dispatch_givens_reservoir(&GivensReservoirArgs{
 			mode:              0
 			reservoir_weights: w
 			reservoir_dim:     2

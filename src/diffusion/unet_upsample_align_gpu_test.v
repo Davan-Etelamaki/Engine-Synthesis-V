@@ -414,7 +414,7 @@ fn test_crop_nchw_bf16_gpu_and_odd_unet_gpu() {
 	defer {
 		scope.free_all()
 	}
-	gpu_unet_sd_forward_with_scope(&cfg, mut gw, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&cfg, mut gw, mut scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lat
 		width:       lat_w
 		height:      lat_h
@@ -426,7 +426,7 @@ fn test_crop_nchw_bf16_gpu_and_odd_unet_gpu() {
 		d_nonfinite: unsafe { &int(d_nf) }
 	}, stream)!
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&cfg, mut gw, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&cfg, mut gw, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:    d_lat
 		width:       lat_w
 		height:      lat_h

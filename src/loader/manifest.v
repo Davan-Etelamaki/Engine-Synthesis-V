@@ -931,7 +931,7 @@ fn fitq_validate_runtime_contract(f &FitqFile) ! {
 	ver_idx := doc.obj_get(root_idx, 'version') or {
 		return error('FITQ runtime validation: header missing version')
 	}
-	ver := fitq_json_u64(doc.node(ver_idx))!
+	ver := fitq_json_u64(&doc.nodes[ver_idx])!
 	if ver != u64(f.container_version) {
 		return error('FITQ runtime validation: JSON version ${ver} != container version ${f.container_version}')
 	}
@@ -956,7 +956,7 @@ fn fitq_validate_runtime_contract(f &FitqFile) ! {
 			return error('FITQ runtime validation: tensor ${name} shape arity mismatch')
 		}
 		for i, dim_idx in shape_node.arr {
-			dim := fitq_json_i64(doc.node(dim_idx))!
+			dim := fitq_json_i64(&doc.nodes[dim_idx])!
 			if dim != info.shape[i] {
 				return error('FITQ runtime validation: tensor ${name} shape[${i}] ${dim} != ${info.shape[i]}')
 			}

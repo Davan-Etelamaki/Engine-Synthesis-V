@@ -175,13 +175,16 @@ pub fn pose_associate_skeletons(all_peaks [][]PoseKeypoint, pafs []f32, paf_h in
 		}
 	}
 	mut conn_all := [][]PoseLimbMatch{len: 19}
+	mut cands := []PoseLimbMatch{}
+	mut used_a := map[int]bool{}
+	mut used_b := map[int]bool{}
 	for k in 0 .. 19 {
 		ca, cb := all_peaks[int(body18_limbs_flat[k * 2])], all_peaks[int(body18_limbs_flat[k * 2 + 1])]
 		if ca.len == 0 || cb.len == 0 {
 			continue
 		}
 		cx, cy := int(body18_paf_flat[k * 2]) * hw, int(body18_paf_flat[k * 2 + 1]) * hw
-		mut cands := []PoseLimbMatch{}
+		cands.clear()
 		for a in ca {
 			for b in cb {
 				dx, dy := f64(b.x - a.x), f64(b.y - a.y)
@@ -205,7 +208,8 @@ pub fn pose_associate_skeletons(all_peaks [][]PoseKeypoint, pafs []f32, paf_h in
 			}
 		}
 		cands.sort(a.score > b.score)
-		mut used_a, mut used_b := map[int]bool{}, map[int]bool{}
+		used_a.clear()
+		used_b.clear()
 		max_conn := if ca.len < cb.len { ca.len } else { cb.len }
 		for c in cands {
 			if !used_a[c.part_a] && !used_b[c.part_b] && conn_all[k].len < max_conn {

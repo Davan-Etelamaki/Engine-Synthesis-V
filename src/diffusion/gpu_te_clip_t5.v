@@ -527,7 +527,7 @@ pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig,
 	if cfg == unsafe { nil } || d_nonfinite == unsafe { nil } {
 		return error('gpu_clip_encode_prompt: cfg and d_nonfinite must be non-nil')
 	}
-	clip_validate_config(*cfg)!
+	clip_validate_config(cfg)!
 	gct_validate_token_ids(token_ids, cfg.vocab_size, 'gpu_clip_encode_prompt')!
 
 	h := cfg.hidden_size
@@ -1056,7 +1056,7 @@ pub fn gpu_t5_encode_prompt(mut w GpuModelWeights, cfg &T5EncoderConfig, token_i
 	if cfg == unsafe { nil } || d_nonfinite == unsafe { nil } {
 		return error('gpu_t5_encode_prompt: cfg and d_nonfinite must be non-nil')
 	}
-	t5_validate_config(*cfg)!
+	t5_validate_config(cfg)!
 	gct_validate_token_ids(token_ids, cfg.vocab_size, 'gpu_t5_encode_prompt')!
 
 	h := cfg.hidden_size

@@ -117,18 +117,18 @@ fn test_layout_stall_and_eviction_penalties() {
 		SuffixBucket{rep_tokens: 256, prob: 0.6},
 	]
 
-	layout := plan_braid_initial_layout(4096, 64, dist, 0.9, mc, ml)
+	layout := plan_braid_initial_layout(4096, 64, dist, 0.9, mc, &ml)
 	assert layout.hbm_blocks + layout.dram_blocks + layout.ssd_blocks == 64
 	assert layout.ssd_blocks > 0
 	assert layout.dram_blocks > 0
 	assert ml.layout_load_us(layout.hbm_blocks, layout.dram_blocks, layout.ssd_blocks) <= layout.budget_us
 
 	// Expected stall at planned layout should be small / non-negative
-	stall0 := braid_expected_stall_us(4096, layout, dist, mc, ml)
+	stall0 := braid_expected_stall_us(4096, layout, dist, mc, &ml)
 	assert stall0 >= 0.0
 
 	// Algorithm 2 penalties
-	penalties := compute_braid_eviction_penalties(4096, layout, dist, mc, ml)
+	penalties := compute_braid_eviction_penalties(4096, layout, dist, mc, &ml)
 	assert penalties.len == 64
 	// SSD blocks have 0 eviction penalty (already lowest tier)
 	for i := layout.hbm_blocks + layout.dram_blocks; i < 64; i++ {
@@ -200,7 +200,7 @@ fn test_closed_form_initial_layout_and_reserve() {
 
 	dist := [SuffixBucket{rep_tokens: 256, prob: 1.0}]
 	n := 128
-	layout := plan_braid_initial_layout(4096, n, dist, 0.9, mc, ml)
+	layout := plan_braid_initial_layout(4096, n, dist, 0.9, mc, &ml)
 	assert layout.hbm_blocks + layout.dram_blocks + layout.ssd_blocks == n
 	assert ml.layout_load_us(layout.hbm_blocks, layout.dram_blocks, layout.ssd_blocks) <= layout.budget_us
 	// Verify optimality: one more SSD block or one more DRAM block exceeds budget (if not already at n)
@@ -212,7 +212,7 @@ fn test_closed_form_initial_layout_and_reserve() {
 	}
 
 	// Reserve floor enforcement with exact tier conservation
-	res_layout := plan_braid_initial_layout_reserved(4096, 20, 16, dist, 0.9, mc, ml)
+	res_layout := plan_braid_initial_layout_reserved(4096, 20, 16, dist, 0.9, mc, &ml)
 	assert res_layout.hbm_blocks + res_layout.dram_blocks + res_layout.ssd_blocks == 20
 	assert res_layout.hbm_blocks >= 16
 }
@@ -320,7 +320,7 @@ fn test_braid_single_step_eviction_penalty_equivalence() {
 		SuffixBucket{rep_tokens: 192, prob: 0.50},
 		SuffixBucket{rep_tokens: 384, prob: 0.25},
 	]
-	layout := plan_braid_initial_layout_reserved(4096, 256, 16, dist, 0.9, mc, ml)
+	layout := plan_braid_initial_layout_reserved(4096, 256, 16, dist, 0.9, mc, &ml)
 	assert layout.hbm_blocks > 0 && layout.dram_blocks > 0
 
 	entry := BraidRequestEntry{
@@ -329,18 +329,18 @@ fn test_braid_single_step_eviction_penalty_equivalence() {
 		layout:      layout
 		dist:        dist
 	}
-	full_pen := compute_braid_eviction_penalties(4096, layout, dist, mc, ml)
+	full_pen := compute_braid_eviction_penalties(4096, layout, dist, mc, &ml)
 
 	// Next VRAM -> RAM eviction is tail HBM block at index h - 1
-	step_vram := braid_single_step_eviction_penalty(entry, .vram, mc, ml)
+	step_vram := braid_single_step_eviction_penalty(&entry, .vram, mc, &ml)
 	assert approx_eq(step_vram, full_pen[layout.hbm_blocks - 1], 1e-12)
 
 	// Next RAM -> DISK eviction is tail DRAM block at index h + d - 1
-	step_ram := braid_single_step_eviction_penalty(entry, .ram, mc, ml)
+	step_ram := braid_single_step_eviction_penalty(&entry, .ram, mc, &ml)
 	assert approx_eq(step_ram, full_pen[layout.hbm_blocks + layout.dram_blocks - 1], 1e-12)
 
 	// Disk eviction has 0 penalty
-	assert braid_single_step_eviction_penalty(entry, .disk, mc, ml) == 0.0
+	assert braid_single_step_eviction_penalty(&entry, .disk, mc, &ml) == 0.0
 
 	// Single HBM block case: index 0 matches compute_braid_eviction_penalties()[0]
 	one_hbm := BraidLayout{
@@ -356,8 +356,8 @@ fn test_braid_single_step_eviction_penalty_equivalence() {
 		layout:      one_hbm
 		dist:        dist
 	}
-	full_one := compute_braid_eviction_penalties(4096, one_hbm, dist, mc, ml)
-	assert approx_eq(braid_single_step_eviction_penalty(entry_one, .vram, mc, ml), full_one[0], 1e-12)
+	full_one := compute_braid_eviction_penalties(4096, one_hbm, dist, mc, &ml)
+	assert approx_eq(braid_single_step_eviction_penalty(&entry_one, .vram, mc, &ml), full_one[0], 1e-12)
 }
 
 fn test_pagetable_o1_ram_lru_and_zero_double_copy() {
@@ -424,8 +424,8 @@ fn test_cached_scalar_eviction_penalties_across_lifecycle() {
 
 	for rid in ['r1', 'r2'] {
 		e := mgr.requests[rid]
-		assert approx_eq(e.next_vram_pen, braid_single_step_eviction_penalty(e, .vram, mc, ml), 1e-12)
-		assert approx_eq(e.next_ram_pen, braid_single_step_eviction_penalty(e, .ram, mc, ml), 1e-12)
+		assert approx_eq(e.next_vram_pen, braid_single_step_eviction_penalty(&e, .vram, mc, &ml), 1e-12)
+		assert approx_eq(e.next_ram_pen, braid_single_step_eviction_penalty(&e, .ram, mc, &ml), 1e-12)
 	}
 
 	// 2. Consecutive evictions from VRAM and RAM return exact cached penalty and refresh cache
@@ -433,37 +433,37 @@ fn test_cached_scalar_eviction_penalties_across_lifecycle() {
 		mut exp_vram := map[string]f64{}
 		for rid in ['r1', 'r2'] {
 			e := mgr.requests[rid]
-			exp_vram[rid] = braid_single_step_eviction_penalty(e, .vram, mc, ml)
+			exp_vram[rid] = braid_single_step_eviction_penalty(&e, .vram, mc, &ml)
 		}
 		cand_v := mgr.select_eviction(.vram) or { panic('expected vram eviction') }
 		assert approx_eq(cand_v.penalty_us, exp_vram[cand_v.req_id], 1e-12)
 		ev_after := mgr.requests[cand_v.req_id]
-		assert approx_eq(ev_after.next_vram_pen, braid_single_step_eviction_penalty(ev_after, .vram, mc, ml), 1e-12)
-		assert approx_eq(ev_after.next_ram_pen, braid_single_step_eviction_penalty(ev_after, .ram, mc, ml), 1e-12)
+		assert approx_eq(ev_after.next_vram_pen, braid_single_step_eviction_penalty(&ev_after, .vram, mc, &ml), 1e-12)
+		assert approx_eq(ev_after.next_ram_pen, braid_single_step_eviction_penalty(&ev_after, .ram, mc, &ml), 1e-12)
 
 		mut exp_ram := map[string]f64{}
 		for rid in ['r1', 'r2'] {
 			e := mgr.requests[rid]
-			exp_ram[rid] = braid_single_step_eviction_penalty(e, .ram, mc, ml)
+			exp_ram[rid] = braid_single_step_eviction_penalty(&e, .ram, mc, &ml)
 		}
 		cand_r := mgr.select_eviction(.ram) or { panic('expected ram eviction') }
 		assert approx_eq(cand_r.penalty_us, exp_ram[cand_r.req_id], 1e-12)
 		er_after := mgr.requests[cand_r.req_id]
-		assert approx_eq(er_after.next_vram_pen, braid_single_step_eviction_penalty(er_after, .vram, mc, ml), 1e-12)
-		assert approx_eq(er_after.next_ram_pen, braid_single_step_eviction_penalty(er_after, .ram, mc, ml), 1e-12)
+		assert approx_eq(er_after.next_vram_pen, braid_single_step_eviction_penalty(&er_after, .vram, mc, &ml), 1e-12)
+		assert approx_eq(er_after.next_ram_pen, braid_single_step_eviction_penalty(&er_after, .ram, mc, &ml), 1e-12)
 	}
 
 	// 3. After promote_request, cached penalties refresh and select_eviction uses the updated value
 	promoted := mgr.promote_request('r1', 16)
 	assert promoted > 0
 	e1_prom := mgr.requests['r1']
-	assert approx_eq(e1_prom.next_vram_pen, braid_single_step_eviction_penalty(e1_prom, .vram, mc, ml), 1e-12)
-	assert approx_eq(e1_prom.next_ram_pen, braid_single_step_eviction_penalty(e1_prom, .ram, mc, ml), 1e-12)
+	assert approx_eq(e1_prom.next_vram_pen, braid_single_step_eviction_penalty(&e1_prom, .vram, mc, &ml), 1e-12)
+	assert approx_eq(e1_prom.next_ram_pen, braid_single_step_eviction_penalty(&e1_prom, .ram, mc, &ml), 1e-12)
 
 	mut exp_post := map[string]f64{}
 	for rid in ['r1', 'r2'] {
 		e := mgr.requests[rid]
-		exp_post[rid] = braid_single_step_eviction_penalty(e, .vram, mc, ml)
+		exp_post[rid] = braid_single_step_eviction_penalty(&e, .vram, mc, &ml)
 	}
 	cand_post := mgr.select_eviction(.vram) or { panic('expected post-promote vram eviction') }
 	assert approx_eq(cand_post.penalty_us, exp_post[cand_post.req_id], 1e-12)

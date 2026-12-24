@@ -849,7 +849,7 @@ fn spot_heal_feather_mask_u8(mask []u8, w int, h int, radius int) []u8 {
 }
 
 // Helper for image_ops_exec dispatch of clean.* and xform.mesh_warp / liquify field ops.
-fn exec_clean_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_clean_synth_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	match op_name {
 		'clean.content_aware_fill' {
 			if mask.len != w * h {
@@ -906,7 +906,7 @@ fn exec_clean_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w
 	}
 }
 
-fn exec_mesh_warp_op(item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
+fn exec_mesh_warp_op(item &ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
 	subdiv := param_int(item.params, 'subdiv', 16)
 	mut grid := []Vec2F{}
 	if item.points.len == 32 {
@@ -940,7 +940,7 @@ fn exec_mesh_warp_op(item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !(
 	return out_rgba, out_sel
 }
 
-fn exec_liquify_field_op(item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
+fn exec_liquify_field_op(item &ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
 	mut field := new_liquify_field(w, h)!
 	if item.strokes.len >= 7 && item.strokes.len % 7 == 0 {
 		n_s := item.strokes.len / 7

@@ -317,7 +317,7 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 		} else {
 			cuda.memcpy_async(m.act.normed, m.mtp_head.tok_emb_buf, u64(n) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 		}
-		rc_fe := m.run_linear(m.act.normed, m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, n, hidden_dim, hidden_dim)
+		rc_fe := m.run_linear(m.act.normed, &m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, n, hidden_dim, hidden_dim)
 		if rc_fe != 0 {
 			return error('mtp kv_populate fc_embedding failed: rc=${rc_fe}')
 		}
@@ -326,7 +326,7 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 			if rc_ng != 0 {
 				return error('mtp kv_populate grouped pre_fc_norm_hidden failed: rc=${rc_ng}')
 			}
-			rc_fh_g := m.run_linear(m.mtp_head.normed_streams_f16, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, n * hc_mult, hidden_dim, hidden_dim)
+			rc_fh_g := m.run_linear(m.mtp_head.normed_streams_f16, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, n * hc_mult, hidden_dim, hidden_dim)
 			if rc_fh_g != 0 {
 				return error('mtp kv_populate grouped fc_hidden failed: rc=${rc_fh_g}')
 			}
@@ -353,7 +353,7 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 			} else {
 				cuda.memcpy_async(m.act.normed, m.act.residual, u64(n) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 			}
-			rc_fh := m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, n, hidden_dim, hidden_dim)
+			rc_fh := m.run_linear(m.act.normed, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, n, hidden_dim, hidden_dim)
 			if rc_fh != 0 {
 				return error('mtp kv_populate fc_hidden failed: rc=${rc_fh}')
 			}
@@ -377,11 +377,11 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 				return error('mtp kv_populate attn gr_mix failed: rc=${rc_gm}')
 			}
 		}
-		rc_k := m.run_linear(m.act.normed, lw.k_lin, m.act.k_buf, n, hidden_dim, kv_dim)
+		rc_k := m.run_linear(m.act.normed, &lw.k_lin, m.act.k_buf, n, hidden_dim, kv_dim)
 		if rc_k != 0 {
 			return error('mtp kv_populate k_proj failed: rc=${rc_k}')
 		}
-		rc_v := m.run_linear(m.act.normed, lw.v_lin, m.act.v_buf, n, hidden_dim, kv_dim)
+		rc_v := m.run_linear(m.act.normed, &lw.v_lin, m.act.v_buf, n, hidden_dim, kv_dim)
 		if rc_v != 0 {
 			return error('mtp kv_populate v_proj failed: rc=${rc_v}')
 		}

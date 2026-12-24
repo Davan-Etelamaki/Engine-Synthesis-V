@@ -749,3 +749,184 @@ _peg_write_descriptor() {
     fi
     return 0
 }
+
+# --- Statistical IQR outlier + pooled-variance Student's t 95% CI engine ---
+# Uses compiled bin/es-proc-bench when available, or pure awk fallback with
+# identical math (linear-interpolation quartiles, Tukey 1.5*IQR fences,
+# Bessel sample std_dev, pooled-variance t_table95 + 1.96 fallback).
+declare -g _PEG_STAT_OUT=""
+
+_peg_stat_diff_awk() {
+    local thresh="$1" base_csv="$2" cand_csv="$3"
+    awk -v thresh="${thresh}" -v base_csv="${base_csv}" -v cand_csv="${cand_csv}" '
+    function sort_arr(a, n,    i, j, key) {
+        for (i = 2; i <= n; i++) {
+            key = a[i]
+            j = i - 1
+            while (j >= 1 && a[j] > key) {
+                a[j + 1] = a[j]
+                j--
+            }
+            a[j + 1] = key
+        }
+    }
+    function quantile(a, n, p,    pos, lo, hi, frac) {
+        if (n <= 0) return 0.0
+        if (n == 1) return a[1]
+        pos = p * (n - 1)
+        lo = int(pos)
+        hi = (pos == lo) ? lo : lo + 1
+        if (lo < 0) return a[1]
+        if (hi >= n) return a[n]
+        if (lo == hi) return a[lo + 1]
+        frac = pos - lo
+        return a[lo + 1] + frac * (a[hi + 1] - a[lo + 1])
+    }
+    function t_crit95(df,    t) {
+        if (df <= 1) return 12.7062
+        t[1]=12.7062; t[2]=4.3027; t[3]=3.1824; t[4]=2.7764; t[5]=2.5706
+        t[6]=2.4469; t[7]=2.3646; t[8]=2.3060; t[9]=2.2622; t[10]=2.2281
+        t[11]=2.2010; t[12]=2.1788; t[13]=2.1604; t[14]=2.1448; t[15]=2.1314
+        t[16]=2.1199; t[17]=2.1098; t[18]=2.1009; t[19]=2.0930; t[20]=2.0860
+        t[21]=2.0796; t[22]=2.0739; t[23]=2.0687; t[24]=2.0639; t[25]=2.0595
+        t[26]=2.0555; t[27]=2.0518; t[28]=2.0484; t[29]=2.0452; t[30]=2.0423
+        if (df <= 30) return t[df]
+        if (df <= 40) return 2.0423 + ((df - 30) / 10.0) * (2.0211 - 2.0423)
+        if (df <= 60) return 2.0211 + ((df - 40) / 20.0) * (2.0003 - 2.0211)
+        if (df <= 80) return 2.0003 + ((df - 60) / 20.0) * (1.9901 - 2.0003)
+        if (df <= 100) return 1.9901 + ((df - 80) / 20.0) * (1.9840 - 1.9901)
+        if (df <= 120) return 1.9840 + ((df - 100) / 20.0) * (1.9799 - 1.9840)
+        return 1.96
+    }
+    BEGIN {
+        n1 = split(base_csv, b, ",")
+        n2 = split(cand_csv, c, ",")
+        for (i = 1; i <= n1; i++) b[i] += 0.0
+        for (i = 1; i <= n2; i++) c[i] += 0.0
+        sort_arr(b, n1)
+        sort_arr(c, n2)
+
+        s1 = 0.0; for (i = 1; i <= n1; i++) s1 += b[i]
+        m1 = (n1 > 0) ? s1 / n1 : 0.0
+        v1 = 0.0; for (i = 1; i <= n1; i++) v1 += (b[i] - m1) * (b[i] - m1)
+        sd1 = (n1 >= 2) ? sqrt(v1 / (n1 - 1)) : 0.0
+
+        s2 = 0.0; for (i = 1; i <= n2; i++) s2 += c[i]
+        m2 = (n2 > 0) ? s2 / n2 : 0.0
+        v2 = 0.0; for (i = 1; i <= n2; i++) v2 += (c[i] - m2) * (c[i] - m2)
+        sd2 = (n2 >= 2) ? sqrt(v2 / (n2 - 1)) : 0.0
+
+        q1 = quantile(b, n1, 0.25)
+        med = quantile(b, n1, 0.50)
+        q3 = quantile(b, n1, 0.75)
+        iqr = q3 - q1
+        lf = q1 - 1.5 * iqr
+        uf = q3 + 1.5 * iqr
+        oc = 0
+        for (i = 1; i <= n1; i++) {
+            if (b[i] < lf || b[i] > uf) oc++
+        }
+        opct = (n1 > 0) ? (oc * 100.0 / n1) : 0.0
+        owarn = (opct >= 10.0) ? 1 : 0
+
+        diff_abs = m2 - m1
+        diff_pct = (m1 != 0.0) ? (diff_abs / m1) * 100.0 : 0.0
+        df = n1 + n2 - 2
+        if (n1 >= 1 && n2 >= 1 && df >= 1) {
+            sp2 = ((n1 - 1) * sd1 * sd1 + (n2 - 1) * sd2 * sd2) / df
+            pstd = (sp2 > 0.0) ? sqrt(sp2) : 0.0
+            se = pstd * sqrt((1.0 / n1) + (1.0 / n2))
+            tc = t_crit95(df)
+            margin = tc * se
+            ci_lo_pct = (m1 != 0.0) ? ((diff_abs - margin) / m1) * 100.0 : 0.0
+            ci_hi_pct = (m1 != 0.0) ? ((diff_abs + margin) / m1) * 100.0 : 0.0
+        } else {
+            tc = 0.0
+            ci_lo_pct = diff_pct
+            ci_hi_pct = diff_pct
+        }
+        ath = (thresh < 0) ? -thresh : thresh
+        is_reg = (m1 > 0.0 && diff_pct >= ath && ci_lo_pct >= ath && ci_hi_pct > 0.0) ? 1 : 0
+        is_imp = (m1 > 0.0 && diff_pct <= -ath && ci_hi_pct <= -ath && ci_lo_pct < 0.0) ? 1 : 0
+        printf "%d\t%.3f\t%.3f\t%.3f\t%d\t%.1f\t%d\t%.3f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%d\n", \
+            n1, m1, med, iqr, oc, opct, owarn, m2, diff_pct, ci_lo_pct, ci_hi_pct, df, is_reg, is_imp
+    }'
+}
+
+_peg_stat_diff_series() {
+    local thresh="$1" base_csv="$2" cand_csv="$3" engine="${4:-auto}"
+    local bench_bin="${DEFAULT_REPO_ROOT}/bin/es-proc-bench"
+    _PEG_STAT_OUT=""
+    if [[ "${engine}" != "awk" && -x "${bench_bin}" ]]; then
+        local btmp ctmp raw_json
+        btmp="$(mktemp "${TMPDIR:-/tmp}/es_peg_b.XXXXXX")"
+        ctmp="$(mktemp "${TMPDIR:-/tmp}/es_peg_c.XXXXXX")"
+        printf '{"samples":[%s]}\n' "${base_csv}" > "${btmp}"
+        printf '{"samples":[%s]}\n' "${cand_csv}" > "${ctmp}"
+        if raw_json="$("${bench_bin}" --stat-diff "${btmp}" "${ctmp}" --threshold-pct "${thresh}" --json 2>/dev/null)"; then
+            rm -f "${btmp}" "${ctmp}"
+            _PEG_STAT_OUT="$(jq -r '
+                [
+                    .baseline.count,
+                    (.baseline.mean * 1000 | round / 1000),
+                    (.baseline.median * 1000 | round / 1000),
+                    (.baseline.iqr * 1000 | round / 1000),
+                    .baseline.outlier_count,
+                    (.baseline.outlier_pct * 10 | round / 10),
+                    (if .baseline.outlier_warning then 1 else 0 end),
+                    (.candidate.mean * 1000 | round / 1000),
+                    (.diff.diff_pct * 100 | round / 100),
+                    (.diff.ci_low_pct * 100 | round / 100),
+                    (.diff.ci_high_pct * 100 | round / 100),
+                    .diff.df,
+                    (if .diff.is_regression then 1 else 0 end),
+                    (if .diff.is_improvement then 1 else 0 end)
+                ] | @tsv
+            ' <<< "${raw_json}")" || return 1
+            return 0
+        fi
+        rm -f "${btmp}" "${ctmp}"
+    fi
+    _PEG_STAT_OUT="$(_peg_stat_diff_awk "${thresh}" "${base_csv}" "${cand_csv}")" || return 1
+    return 0
+}
+
+_peg_stat_check_log() {
+    local log_path="$1" reg_mode="${2:-0}" thresh="${3:-25.0}" engine="${4:-auto}"
+    local series_tsv proc base_csv cand_val slowest_stage reg_count=0
+    series_tsv="$(jq -sr '
+        map(select(.verdict == "GREEN" or .verdict == "ok"))
+        | group_by(.process)[]
+        | select(length >= 4)
+        | [
+            .[0].process,
+            (.[:-1] | map(.total_ms | tostring) | join(",")),
+            (.[-1].total_ms | tostring),
+            (.[-1].slowest_stage // "none")
+        ] | @tsv
+    ' "${log_path}")" || return 1
+
+    if [[ -z "${series_tsv}" ]]; then
+        return 0
+    fi
+
+    local n1 m1 med iqr oc opct owarn m2 dp cl ch df is_reg is_imp
+    while IFS=$'\t' read -r proc base_csv cand_val slowest_stage; do
+        [[ -n "${proc}" ]] || continue
+        _peg_stat_diff_series "${thresh}" "${base_csv}" "${cand_val}" "${engine}" || return 1
+        IFS=$'\t' read -r n1 m1 med iqr oc opct owarn m2 dp cl ch df is_reg is_imp <<< "${_PEG_STAT_OUT}"
+        if (( owarn == 1 )); then
+            printf 'WARN [process-efficiency:iqr-outliers] process=%s n=%s median_ms=%s iqr_ms=%s outliers=%s/%s (%s%%)\n' \
+                "${proc}" "${n1}" "${med}" "${iqr}" "${oc}" "${n1}" "${opct}"
+        else
+            printf '[INFO] IQR_STATS process=%s n=%s median_ms=%s iqr_ms=%s outliers=%s/%s (%s%%)\n' \
+                "${proc}" "${n1}" "${med}" "${iqr}" "${oc}" "${n1}" "${opct}"
+        fi
+        if (( reg_mode == 1 && is_reg == 1 )); then
+            reg_count=$((reg_count + 1))
+            printf 'FAIL [process-efficiency:stat-regression] process=%s baseline_mean_ms=%s latest_ms=%s diff_pct=%s%% ci95=[%s%%,%s%%] df=%s slowest_stage=%s\n' \
+                "${proc}" "${m1}" "${m2}" "${dp}" "${cl}" "${ch}" "${df}" "${slowest_stage}" >&2
+        fi
+    done <<< "${series_tsv}"
+    (( reg_count == 0 ))
+}

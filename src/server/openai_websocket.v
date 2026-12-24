@@ -56,15 +56,15 @@ pub fn is_websocket_upgrade(req http.Request, path string) bool {
 	if !has_header_token(upgrade_val, 'websocket') {
 		return false
 	}
-	conn_hdr := req.header.get(.connection) or { '' }
+	conn_hdr := header_get_opt(req.header, .connection)
 	if !has_header_token(conn_hdr, 'upgrade') {
 		return false
 	}
-	ws_ver := req.header.get_custom('Sec-WebSocket-Version') or { '' }
+	ws_ver := header_get_custom_opt(req.header, 'Sec-WebSocket-Version')
 	if ws_ver.trim_space() != '13' {
 		return false
 	}
-	ws_key := req.header.get_custom('Sec-WebSocket-Key') or { '' }
+	ws_key := header_get_custom_opt(req.header, 'Sec-WebSocket-Key')
 	return ws_key.trim_space().len > 0
 }
 
@@ -244,7 +244,7 @@ fn (mut sess WsResponsesSession) send_error_checked(mut conn net.TcpConn, status
 	}
 }
 
-fn estimate_stored_response_bytes(rec StoredResponse) int {
+fn estimate_stored_response_bytes(rec &StoredResponse) int {
 	mut sz := rec.id.len + rec.model.len + rec.output_json.len + rec.output_text.len +
 		rec.usage_json.len + rec.instructions.len + rec.previous_response_id.len + 256
 	for m in rec.messages {
@@ -274,7 +274,7 @@ fn (mut sess WsResponsesSession) evict_lane_state(stream_id string) {
 		mut evicted := map[string]bool{}
 		for id in ids {
 			if old := sess.local_store[id] {
-				sess.local_bytes -= estimate_stored_response_bytes(old)
+				sess.local_bytes -= estimate_stored_response_bytes(&old)
 				if sess.local_bytes < 0 {
 					sess.local_bytes = 0
 				}
@@ -289,20 +289,20 @@ fn (mut sess WsResponsesSession) evict_lane_state(stream_id string) {
 	}
 }
 
-fn (mut sess WsResponsesSession) record_local(stream_id string, rec StoredResponse) {
+fn (mut sess WsResponsesSession) record_local(stream_id string, rec &StoredResponse) {
 	sess.state_mu.@lock()
 	defer {
 		sess.state_mu.unlock()
 	}
 	rec_sz := estimate_stored_response_bytes(rec)
 	if old := sess.local_store[rec.id] {
-		sess.local_bytes -= estimate_stored_response_bytes(old)
+		sess.local_bytes -= estimate_stored_response_bytes(&old)
 		if sess.local_bytes < 0 {
 			sess.local_bytes = 0
 		}
 		sess.local_order = sess.local_order.filter(it != rec.id)
 	}
-	sess.local_store[rec.id] = rec
+	sess.local_store[rec.id] = *rec
 	sess.local_order << rec.id
 	sess.local_bytes += rec_sz
 	for sess.local_order.len > ws_local_store_max_entries
@@ -310,7 +310,7 @@ fn (mut sess WsResponsesSession) record_local(stream_id string, rec StoredRespon
 		oldest := sess.local_order[0]
 		sess.local_order = sess.local_order[1..]
 		if old := sess.local_store[oldest] {
-			sess.local_bytes -= estimate_stored_response_bytes(old)
+			sess.local_bytes -= estimate_stored_response_bytes(&old)
 			if sess.local_bytes < 0 {
 				sess.local_bytes = 0
 			}
@@ -425,8 +425,8 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 				top_p:       1.0
 				max_tokens:  1
 			})
-			_, _, _, _, _, _, _ := h.run_scheduled_request_opts(prep.prompt, warm_params,
-				prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras)
+			_, _, _, _, _, _, _ := h.run_scheduled_request_opts(prep.prompt, &warm_params,
+				prep.loop_dec, false, prep.tools_json, prep.response_format_json, &prep.fwd_extras)
 		}
 		usage_json := resp_usage_json(prompt_toks, 0, 0, cached_prefix)
 		rec := StoredResponse{
@@ -446,9 +446,9 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 			owner_key_hash:       prep.owner_key_hash
 			stored:               prep.store_flag
 		}
-		sess.record_local(stream_id, rec)
+		sess.record_local(stream_id, &rec)
 		if prep.store_flag {
-			h.resp_store.put(rec)
+			h.resp_store.put(&rec)
 		}
 		in_prog := resp_object_json(resp_id, created, prep.model_name, 'in_progress', '', '', '', '', '', prep.previous_response_id, prep.store_flag)
 		done_obj := resp_object_json(resp_id, created, prep.model_name, 'completed', '', '', '', '', usage_json, prep.previous_response_id, prep.store_flag)
@@ -464,7 +464,7 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 		return sess_ptr.write_text_frame(mut conn_ptr, ws_inject_stream_id(payload, stream_id))
 	}
 
-	rec, finish_reason, _, _, _, ok := h.run_responses_stream(prep, resp_id, created, send_ev)
+	rec, finish_reason, _, _, _, ok := h.run_responses_stream(&prep, resp_id, created, send_ev)
 	if !ok {
 		if !prep.store_flag {
 			sess.evict_lane_state(stream_id)
@@ -480,14 +480,17 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 		}
 		return
 	}
-	sess.record_local(stream_id, rec)
+	sess.record_local(stream_id, &rec)
 }
 
 fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.BufferedReader, mut conn net.TcpConn) {
-	ws_key := req.header.get_custom('Sec-WebSocket-Key') or { '' }
+	ws_key := header_get_custom_opt(req.header, 'Sec-WebSocket-Key')
 	accept := ws_accept_key(ws_key)
 	handshake := 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n'
-	conn.write_string(handshake) or { return }
+	_ = conn.write_string(handshake) or {
+		eprintln('[server] warning: websocket handshake write failed: ${err}')
+		return
+	}
 	conn.set_write_timeout(ws_write_timeout)
 	conn.set_read_timeout(ws_idle_read_timeout)
 

@@ -769,6 +769,18 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 		st.cpu_aqua_calibrate(m, pos)
 	}
 
+	mut q := []f32{len: q_dim}
+	mut gate := []f32{len: q_dim}
+	mut layer_input := []f32{len: h}
+	mut lv := [][]f32{len: m.num_kv_heads}
+	mut conv_out := []f32{len: gdn_qkv_dim}
+	mut gdn_o := []f32{len: gdn_v_dim}
+	mut qh := []f32{len: m.gdn_k_head_dim}
+	mut kh := []f32{len: m.gdn_k_head_dim}
+	mut pred := []f32{len: m.gdn_v_head_dim}
+	mut delta := []f32{len: m.gdn_v_head_dim}
+	mut oh := []f32{len: m.gdn_v_head_dim}
+	mut act := []f32{len: m.inter_size}
 	for l in 0 .. m.num_layers {
 		lw := m.layers[l]
 		h_norm := cpu_rms_norm_1plus(x, lw.in_norm, m.eps)
@@ -778,8 +790,6 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 			mut k := cpu_bf16_matvec(lw.k_proj, h_norm, kv_dim, h)
 			v := cpu_bf16_matvec(lw.v_proj, h_norm, kv_dim, h)
 
-			mut q := []f32{len: q_dim}
-			mut gate := []f32{len: q_dim}
 			for hd in 0 .. m.num_q_heads {
 				src := hd * m.head_dim * 2
 				dst := hd * m.head_dim
@@ -819,12 +829,20 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 			}
 			fi := st.kv_rt.full_layer_kv_idx[l]
 			seq_len := pos + 1
-			layer_input := x.clone()
-			mut k_eff := st.k_cache[l]
-			mut v_eff := st.v_cache[l]
-			if st.kv_rt.opts.any_attention() {
-				k_eff = st.k_cache[l][0..seq_len * kv_dim].clone()
-				v_eff = st.v_cache[l][0..seq_len * kv_dim].clone()
+			if st.kv_rt.opts.photon {
+				for i in 0 .. h {
+					layer_input[i] = x[i]
+				}
+			}
+			mut k_eff := if st.kv_rt.opts.any_attention() {
+				st.k_cache[l][0..seq_len * kv_dim]
+			} else {
+				st.k_cache[l]
+			}
+			mut v_eff := if st.kv_rt.opts.any_attention() {
+				st.v_cache[l][0..seq_len * kv_dim]
+			} else {
+				st.v_cache[l]
 			}
 			if st.kv_rt.opts.k4v4 {
 				k_eff, v_eff = m.cpu_codec_k4v4(k_eff, v_eff, seq_len)
@@ -833,19 +851,18 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				k_eff, v_eff = m.cpu_aqua_apply(mut st, fi, seq_len, k_eff, v_eff)
 			}
 			if st.kv_rt.opts.loop_passes > 1 {
-				mut pools := st.kv_rt.loop_pools.clone()
 				for kvh in 0 .. m.num_kv_heads {
-					k_head := k[kvh * m.head_dim..kvh * m.head_dim + m.head_dim].clone()
-					v_head := v[kvh * m.head_dim..kvh * m.head_dim + m.head_dim].clone()
+					k_head := unsafe { k[kvh * m.head_dim..kvh * m.head_dim + m.head_dim] }
+					v_head := v[kvh * m.head_dim..kvh * m.head_dim + m.head_dim]
 					pool_idx := fi * m.num_kv_heads + kvh
 					ring_slots := st.kv_rt.opts.loop_passes - 1
 					for p in 0 .. st.kv_rt.opts.loop_passes {
 						if p == 0 || (pos % ring_slots) == (p - 1) {
-							pools[pool_idx].append_kv(p, pos, k_head, v_head) or {
+							st.kv_rt.loop_pools[pool_idx].append_kv(p, pos, k_head, v_head) or {
 								panic('cpu_backend: append_kv: ${err}')
 							}
 						}
-						cnt := pools[pool_idx].kv_entry_count(p) or {
+						cnt := st.kv_rt.loop_pools[pool_idx].kv_entry_count(p) or {
 							panic('cpu_backend: kv_entry_count: ${err}')
 						}
 						if p == 0 {
@@ -857,27 +874,19 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 						}
 					}
 				}
-				st.kv_rt.loop_pools = pools
 			}
 			if st.kv_rt.opts.value_index || st.kv_rt.opts.photon {
-				mut lv := [][]f32{len: m.num_kv_heads}
 				for kvh in 0 .. m.num_kv_heads {
-					lv[kvh] = v_eff[pos * kv_dim + kvh * m.head_dim..pos * kv_dim + kvh * m.head_dim + m.head_dim].clone()
+					lv[kvh] = v_eff[pos * kv_dim + kvh * m.head_dim..pos * kv_dim + kvh * m.head_dim + m.head_dim]
 				}
-				mut vix := st.kv_rt.value_idxs.clone()
-				vix[fi].add_token_values(pos, lv) or {
+				st.kv_rt.value_idxs[fi].add_token_values(pos, lv) or {
 					panic('cpu_backend: add_token_values: ${err}')
 				}
-				st.kv_rt.value_idxs = vix
 			}
 			if st.kv_rt.opts.photon {
 				if st.kv_rt.hs_wk[fi].len == 0 {
-					mut wk := st.kv_rt.hs_wk.clone()
-					mut wv := st.kv_rt.hs_wv.clone()
-					wk[fi] = cpu_proj_matrix_from_bf16(lw.k_proj, kv_dim, h)
-					wv[fi] = cpu_proj_matrix_from_bf16(lw.v_proj, kv_dim, h)
-					st.kv_rt.hs_wk = wk
-					st.kv_rt.hs_wv = wv
+					st.kv_rt.hs_wk[fi] = cpu_proj_matrix_from_bf16(lw.k_proj, kv_dim, h)
+					st.kv_rt.hs_wv[fi] = cpu_proj_matrix_from_bf16(lw.v_proj, kv_dim, h)
 				}
 				bid := pos / 16
 				if !st.kv_rt.hs_cache.has_block(fi, bid) {
@@ -911,34 +920,28 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 		} else {
 			gslot := st.kv_rt.gdn_layer_slot[l]
 			if st.kv_rt.opts.milestones && gslot >= 0 {
-				mut tbl := st.kv_rt.gdn_tables[gslot]
-				if pos > 0 && ((pos - 1) % tbl.milestone_stride) == 0 {
-					plan := cpu_plan_gdn_milestone_restore(pos, &tbl, st.kv_rt.gdn_branch_hashes) or {
+				if pos > 0 && ((pos - 1) % st.kv_rt.gdn_tables[gslot].milestone_stride) == 0 {
+					plan := cpu_plan_gdn_milestone_restore(pos, &st.kv_rt.gdn_tables[gslot], st.kv_rt.gdn_branch_hashes) or {
 						st.kv_rt.fatal_error = 'layer ${l}: ${err}'
 						return -1
 					}
 					st.conv_state[l] = plan.checkpoint.conv_state.clone()
 					st.ssm_state[l] = plan.checkpoint.recurrent_state.clone()
 				}
-				removed := tbl.prune_after(pos)
+				removed := st.kv_rt.gdn_tables[gslot].prune_after(pos)
 				if removed > 0 {
-					mut bh := map[int]u64{}
-					for cp in tbl.checkpoints {
+					st.kv_rt.gdn_branch_hashes.clear()
+					for cp in st.kv_rt.gdn_tables[gslot].checkpoints {
 						if cp.token_pos <= pos {
-							bh[cp.token_pos] = cp.prefix_hash
+							st.kv_rt.gdn_branch_hashes[cp.token_pos] = cp.prefix_hash
 						}
 					}
-					st.kv_rt.gdn_branch_hashes = bh
 				}
-				mut tbls := st.kv_rt.gdn_tables.clone()
-				tbls[gslot] = tbl
-				st.kv_rt.gdn_tables = tbls
 			}
 			qkv := cpu_bf16_matvec(lw.in_proj_qkv, h_norm, gdn_qkv_dim, h)
 			z := cpu_bf16_matvec(lw.in_proj_z, h_norm, gdn_v_dim, h)
 			a := cpu_bf16_matvec(lw.in_proj_a, h_norm, m.gdn_num_v_heads, h)
 			b := cpu_bf16_matvec(lw.in_proj_b, h_norm, m.gdn_num_v_heads, h)
-			mut conv_out := []f32{len: gdn_qkv_dim}
 			ck := m.gdn_conv_kernel
 			for c in 0 .. gdn_qkv_dim {
 				cs_off := c * ck
@@ -952,7 +955,6 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				}
 				conv_out[c] = cpu_silu(sum)
 			}
-			mut o := []f32{len: gdn_v_dim}
 			q_scale := f32(1.0 / math.sqrt(f64(m.gdn_k_head_dim)))
 			for hd in 0 .. m.gdn_num_v_heads {
 				q_off := hd * m.gdn_k_head_dim
@@ -968,8 +970,6 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				}
 				q_inv := cpu_fast_invsqrt(f32(q_ss + 1e-6)) * q_scale
 				k_inv := cpu_fast_invsqrt(f32(k_ss + 1e-6))
-				mut qh := []f32{len: m.gdn_k_head_dim}
-				mut kh := []f32{len: m.gdn_k_head_dim}
 				for d in 0 .. m.gdn_k_head_dim {
 					qh[d] = conv_out[q_off + d] * q_inv
 					kh[d] = conv_out[k_off + d] * k_inv
@@ -977,7 +977,9 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				g := f32(math.exp(-math.exp(f64(lw.a_log[hd])) * f64(cpu_softplus(a[hd] + lw.dt_bias[hd]))))
 				beta := cpu_sigmoid(b[hd])
 				s_off := hd * m.gdn_k_head_dim * m.gdn_v_head_dim
-				mut pred := []f32{len: m.gdn_v_head_dim}
+				for vi in 0 .. m.gdn_v_head_dim {
+					pred[vi] = 0.0
+				}
 				for ki in 0 .. m.gdn_k_head_dim {
 					row_off := s_off + ki * m.gdn_v_head_dim
 					kk := kh[ki]
@@ -987,11 +989,10 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 						pred[vi] += sv * kk
 					}
 				}
-				mut delta := []f32{len: m.gdn_v_head_dim}
 				for vi in 0 .. m.gdn_v_head_dim {
 					delta[vi] = beta * (conv_out[v_off + vi] - pred[vi])
+					oh[vi] = 0.0
 				}
-				mut oh := []f32{len: m.gdn_v_head_dim}
 				for ki in 0 .. m.gdn_k_head_dim {
 					row_off := s_off + ki * m.gdn_v_head_dim
 					kk := kh[ki]
@@ -1009,34 +1010,29 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				o_inv := cpu_fast_invsqrt(f32(o_ss / f64(m.gdn_v_head_dim) + f64(m.eps)))
 				z_off := hd * m.gdn_v_head_dim
 				for vi in 0 .. m.gdn_v_head_dim {
-					o[z_off + vi] = oh[vi] * o_inv * lw.gdn_norm[vi] * cpu_silu(z[z_off + vi])
+					gdn_o[z_off + vi] = oh[vi] * o_inv * lw.gdn_norm[vi] * cpu_silu(z[z_off + vi])
 				}
 			}
-			attn_out := cpu_bf16_matvec(lw.out_proj, o, h, gdn_v_dim)
+			attn_out := cpu_bf16_matvec(lw.out_proj, gdn_o, h, gdn_v_dim)
 			for i in 0 .. h {
 				x[i] += attn_out[i]
 			}
 			if st.kv_rt.opts.milestones && gslot >= 0 {
-				mut tbl := st.kv_rt.gdn_tables[gslot]
-				if (pos % tbl.milestone_stride) == 0 {
+				if (pos % st.kv_rt.gdn_tables[gslot].milestone_stride) == 0 {
 					ph := st.kv_rt.gdn_branch_hash
-					tbl.record_milestone(pos, ph, st.conv_state[l], st.ssm_state[l]) or {
+					st.kv_rt.gdn_tables[gslot].record_milestone(pos, ph, st.conv_state[l], st.ssm_state[l]) or {
 						st.kv_rt.fatal_error = 'layer ${l}: GDN milestone record failed: ${err}'
 						return -1
 					}
-					if tbl.checkpoints.len > st.kv_rt.gdn_milestone_cap {
-						keep_from := tbl.checkpoints.len - st.kv_rt.gdn_milestone_cap
-						tbl.checkpoints = tbl.checkpoints[keep_from..].clone()
+					if st.kv_rt.gdn_tables[gslot].checkpoints.len > st.kv_rt.gdn_milestone_cap {
+						keep_from := st.kv_rt.gdn_tables[gslot].checkpoints.len - st.kv_rt.gdn_milestone_cap
+						st.kv_rt.gdn_tables[gslot].checkpoints = st.kv_rt.gdn_tables[gslot].checkpoints[keep_from..].clone()
 					}
-					mut bh := map[int]u64{}
-					for cp in tbl.checkpoints {
-						bh[cp.token_pos] = cp.prefix_hash
+					st.kv_rt.gdn_branch_hashes.clear()
+					for cp in st.kv_rt.gdn_tables[gslot].checkpoints {
+						st.kv_rt.gdn_branch_hashes[cp.token_pos] = cp.prefix_hash
 					}
-					st.kv_rt.gdn_branch_hashes = bh
 				}
-				mut tbls := st.kv_rt.gdn_tables.clone()
-				tbls[gslot] = tbl
-				st.kv_rt.gdn_tables = tbls
 			}
 			checksum := kvmod.gdn_checkpoint_checksum(st.conv_state[l], st.ssm_state[l])
 			for p in 0 .. st.kv_rt.opts.loop_passes {
@@ -1061,7 +1057,6 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 		m_norm := cpu_rms_norm_1plus(x, lw.post_norm, m.eps)
 		g_vec := cpu_bf16_matvec(lw.gate_proj, m_norm, m.inter_size, h)
 		u_vec := cpu_bf16_matvec(lw.up_proj, m_norm, m.inter_size, h)
-		mut act := []f32{len: m.inter_size}
 		for j in 0 .. m.inter_size {
 			act[j] = cpu_silu(g_vec[j]) * u_vec[j]
 		}

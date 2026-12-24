@@ -35,7 +35,7 @@ pub mut:
 
 // new_qwen_image_pipeline validates cross-component dimension parity (default-DENY)
 // and constructs a stateless Qwen-Image pipeline instance.
-pub fn new_qwen_image_pipeline(arch DiffusionArch, text_encoder QwenTextEncoder, dit Qwen21Dit, vae Qwen21Vae, residency media.VramResidencyManager, enforce_prod_bounds bool) !QwenImagePipeline {
+pub fn new_qwen_image_pipeline(arch DiffusionArch, text_encoder QwenTextEncoder, dit Qwen21Dit, vae Qwen21Vae, residency &media.VramResidencyManager, enforce_prod_bounds bool) !QwenImagePipeline {
 	if arch != .qwen_image_21 && arch != .qwen_image_v1 {
 		return error('QwenImagePipeline only supports qwen_image_21 or qwen_image_v1, got ${arch.str()}')
 	}
@@ -54,7 +54,7 @@ pub fn new_qwen_image_pipeline(arch DiffusionArch, text_encoder QwenTextEncoder,
 		text_encoder:        text_encoder
 		dit:                 dit
 		vae:                 vae
-		residency:           residency
+		residency:           *residency
 		embeddings:          new_embedding_registry()
 		lora_library:        map[string]map[string][]RuntimeLoraLayer{}
 		control_adapters:    map[string]ControlAdapter{}
@@ -168,7 +168,7 @@ fn decode_controlnet_inputs(units []ControlNetUnit, arch DiffusionArch) !([][]u8
 			rgb[i * 3 + 1] = dec.pixels[i * dec.channels + 1]
 			rgb[i * 3 + 2] = dec.pixels[i * dec.channels + 2]
 		}
-		low_t, high_t := effective_canny_thresholds(u)
+		low_t, high_t := effective_canny_thresholds(&u)
 		params := PreprocParams{
 			invert:        u.invert
 			dilate_radius: u.dilate_radius
@@ -178,7 +178,7 @@ fn decode_controlnet_inputs(units []ControlNetUnit, arch DiffusionArch) !([][]u8
 			gain:          1.0
 			blur_radius:   u.blur_radius
 		}
-		proc := preprocess_rgb_cpu(u.preprocessor, rgb, dec.height, dec.width, params)!
+		proc := preprocess_rgb_cpu(u.preprocessor, rgb, dec.height, dec.width, &params)!
 		rgbs << proc
 		ws << dec.width
 		hs << dec.height
@@ -245,7 +245,7 @@ fn bilinear_resize_nchw(src []f32, c int, sh int, sw int, dh int, dw int) []f32 
 	return dst
 }
 
-fn (mut p QwenImagePipeline) run_denoise_stage(stage WorkflowStage, cond []f32, cond_len int, uncond []f32, uncond_len int, init_latent []f32, seed u64, stats_in QwenPipelineStats) !([]f32, QwenPipelineStats) {
+fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32, cond_len int, uncond []f32, uncond_len int, init_latent []f32, seed u64, stats_in QwenPipelineStats) !([]f32, QwenPipelineStats) {
 	sf := p.vae.spatial_factor()
 	lw := stage.width / sf
 	lh := stage.height / sf
@@ -313,7 +313,7 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage WorkflowStage, cond []f32, 
 			controls = [][]f32{len: p.dit.cfg.num_layers}
 			ctrl_weights = []f32{len: p.dit.cfg.num_layers}
 			for ci, u in stage.controlnets {
-				eff := controlnet_effective_weight(u, step_frac, 0, p.dit.cfg.num_layers)
+				eff := controlnet_effective_weight(&u, step_frac, 0, p.dit.cfg.num_layers)
 				if eff <= 0.0 || cn_rgbs[ci].len == 0 {
 					continue
 				}
@@ -492,7 +492,7 @@ fn (mut p QwenImagePipeline) resolve_effective_seed(seed i64, idx int) u64 {
 	return base + u64(idx)
 }
 
-fn (mut p QwenImagePipeline) normalize_stages(req ImageGenRequest, default_kind StageKind, default_denoise f32) !([]WorkflowStage, string, []LoraUnit) {
+fn (mut p QwenImagePipeline) normalize_stages(req &ImageGenRequest, default_kind StageKind, default_denoise f32) !([]WorkflowStage, string, []LoraUnit) {
 	cleaned_prompt, prompt_loras := extract_prompt_loras(req.prompt)
 	merged_loras := merge_lora_units(req.loras, prompt_loras)
 	mut stages := []WorkflowStage{}
@@ -544,12 +544,12 @@ fn (mut p QwenImagePipeline) normalize_stages(req ImageGenRequest, default_kind 
 
 // generate executes stateless txt2img (and optional multi-stage hires_refine)
 // and returns in-memory encoded images with zero disk writes.
-pub fn (mut p QwenImagePipeline) generate(req ImageGenRequest) ![]EncodedImage {
+pub fn (mut p QwenImagePipeline) generate(req &ImageGenRequest) ![]EncodedImage {
 	if req.n < 1 || req.n > 16 {
 		return error('request n=${req.n} out of bounds [1, 16]')
 	}
 	if p.enforce_prod_bounds {
-		_ = build_workflow_plan(req, p.arch)!
+		_ = build_workflow_plan(*req, p.arch)!
 	}
 	stages, cleaned_prompt, _ := p.normalize_stages(req, .txt2img, f32(1.0))!
 	cond, uncond, cond_len := if req.embeddings.len == 0
@@ -582,7 +582,7 @@ pub fn (mut p QwenImagePipeline) generate(req ImageGenRequest) ![]EncodedImage {
 			if s.kind == .hires_refine && lat.len > 0 {
 				lat = bilinear_resize_nchw(lat, p.vae.cfg.z_dim, prev_h / sf, prev_w / sf, s.height / sf, s.width / sf)
 			}
-			lat, stats = p.run_denoise_stage(s, cond, cond_len, uncond, uncond_len, lat, seed, stats)!
+			lat, stats = p.run_denoise_stage(&s, cond, cond_len, uncond, uncond_len, lat, seed, stats)!
 			prev_w = s.width
 			prev_h = s.height
 		}
@@ -630,7 +630,7 @@ fn feather_mask_gray(mask []f32, w int, h int, radius int) []f32 {
 }
 
 // edit executes stateless img2img or masked inpaint purely in-memory with zero disk I/O.
-pub fn (mut p QwenImagePipeline) edit(req ImageEditRequest) ![]EncodedImage {
+pub fn (mut p QwenImagePipeline) edit(req &ImageEditRequest) ![]EncodedImage {
 	if req.image_b64.trim_space().len == 0 {
 		return error('image edit request requires non-empty image_b64')
 	}
@@ -672,7 +672,7 @@ pub fn (mut p QwenImagePipeline) edit(req ImageEditRequest) ![]EncodedImage {
 		}
 	}
 	default_kind := if has_mask { StageKind.inpaint } else { StageKind.img2img }
-	stages, cleaned_prompt, _ := p.normalize_stages(edit_req, default_kind, req.strength)!
+	stages, cleaned_prompt, _ := p.normalize_stages(&edit_req, default_kind, req.strength)!
 	out_w := stages[0].width
 	out_h := stages[0].height
 	if has_mask && (out_w != base_img.width || out_h != base_img.height) {
@@ -701,7 +701,7 @@ pub fn (mut p QwenImagePipeline) edit(req ImageEditRequest) ![]EncodedImage {
 	for i := 0; i < edit_req.n; i++ {
 		seed := p.resolve_effective_seed(edit_req.seed, i)
 		p.dit.invalidate_prefix_cache()
-		lat, stats := p.run_denoise_stage(stages[0], cond, cond_len, uncond, uncond_len, init_lat, seed, QwenPipelineStats{ residency_mode: mode })!
+		lat, stats := p.run_denoise_stage(&stages[0], cond, cond_len, uncond, uncond_len, init_lat, seed, QwenPipelineStats{ residency_mode: mode })!
 		mut pixels := p.vae.decode(lat, out_w / p.vae.spatial_factor(), out_h / p.vae.spatial_factor(), out_channels)!
 		if has_mask {
 			for p_idx := 0; p_idx < out_w * out_h; p_idx++ {

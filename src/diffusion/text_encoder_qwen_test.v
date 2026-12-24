@@ -101,7 +101,7 @@ fn test_qwen_text_encoder_presets_and_config_parsing() {
 fn test_qwen_text_encoder_fp64_parity_and_vision_interleave() {
 	cfg := tiny_qwen_text_cfg(.qwen3_vl_8b)
 	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(42)) or { panic(err) }
-	te := new_qwen_text_encoder(cfg, w) or { panic(err) }
+	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 	assert te.hidden_size() == 16
 
 	tokens := [3, 7, 11, 15]
@@ -129,7 +129,7 @@ fn test_qwen_text_encoder_fp64_parity_and_vision_interleave() {
 	// Also verify Qwen2.5-VL contiguous mRoPE parity.
 	cfg25 := tiny_qwen_text_cfg(.qwen2_5_vl_7b)
 	w25 := init_qwen_text_encoder_weights_deterministic(&cfg25, u64(77)) or { panic(err) }
-	te25 := new_qwen_text_encoder(cfg25, w25) or { panic(err) }
+	te25 := new_qwen_text_encoder(&cfg25, w25) or { panic(err) }
 	o25_32, _ := te25.encode_tokens_f32(tokens, positions, none, []f32{}, 0) or { panic(err) }
 	o25_64, _ := te25.encode_tokens_fp64_ref(tokens, positions, none, []f32{}, 0) or { panic(err) }
 	for i := 0; i < o25_32.len; i++ {
@@ -141,7 +141,7 @@ fn test_qwen_text_encoder_ti_splice_zero_bleed_and_guards() {
 	cfg := tiny_qwen_text_cfg(.qwen3_vl_8b)
 	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(123)) or { panic(err) }
 	embed_snapshot := w.embed_tokens.clone()
-	te := new_qwen_text_encoder(cfg, w) or { panic(err) }
+	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 
 	tokens := [1, 2, 3]
 	base_out, base_len := te.encode_tokens_f32(tokens, []QwenPos3D{}, none, []f32{}, 0) or {
@@ -203,7 +203,7 @@ fn test_qwen_text_encoder_ti_splice_zero_bleed_and_guards() {
 		layers:       nan_w.layers
 	}
 	mut nan_err := false
-	new_qwen_text_encoder(cfg, nan_w2) or { nan_err = true }
+	new_qwen_text_encoder(&cfg, nan_w2) or { nan_err = true }
 	assert nan_err
 
 	// Fail-closed: nil tokenizer must be rejected on all string-prompt entrypoints.
@@ -566,7 +566,7 @@ fn test_qwen3_vl_4b_preset_and_8layer_tap_concat() {
 		final_norm:   []f32{len: cfg_tiny.hidden_size, init: f32(1.0)}
 		layers:       layers
 	}
-	te := new_qwen_text_encoder(cfg_tiny, w) or { panic(err) }
+	te := new_qwen_text_encoder(&cfg_tiny, w) or { panic(err) }
 	tapped, seq_len, concat_dim := te.encode_tokens_tapped_f32([2, 5, 9], []QwenPos3D{}, none,
 		[]f32{}, 0, [1, 2, 4])!
 	assert seq_len == 3
@@ -595,8 +595,8 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 		final_norm:   fn_scaled_21
 		layers:       w21_a.layers
 	}
-	te21_a := new_qwen_text_encoder(cfg21, w21_a) or { panic(err) }
-	te21_b := new_qwen_text_encoder(cfg21, w21_b) or { panic(err) }
+	te21_a := new_qwen_text_encoder(&cfg21, w21_a) or { panic(err) }
+	te21_b := new_qwen_text_encoder(&cfg21, w21_b) or { panic(err) }
 	out21_a, _ := te21_a.encode_tokens_f32(tokens, []QwenPos3D{}, none, []f32{}, 0) or {
 		panic(err)
 	}
@@ -616,8 +616,8 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 		final_norm:   fn_scaled_1
 		layers:       w1_a.layers
 	}
-	te1_a := new_qwen_text_encoder(cfg1, w1_a) or { panic(err) }
-	te1_b := new_qwen_text_encoder(cfg1, w1_b) or { panic(err) }
+	te1_a := new_qwen_text_encoder(&cfg1, w1_a) or { panic(err) }
+	te1_b := new_qwen_text_encoder(&cfg1, w1_b) or { panic(err) }
 	out1_a, _ := te1_a.encode_tokens_f32(tokens, []QwenPos3D{}, none, []f32{}, 0) or {
 		panic(err)
 	}
@@ -645,7 +645,7 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 fn test_qwen_encode_weighted_tokens_parity_and_scaling() {
 	cfg := tiny_qwen_text_cfg(.qwen2_5_vl_7b)
 	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(777)) or { panic(err) }
-	te := new_qwen_text_encoder(cfg, w) or { panic(err) }
+	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 	tokens := [1, 2, 3]
 	base, base_len := te.encode_tokens_f32(tokens, []QwenPos3D{}, none, []f32{}, 0) or { panic(err) }
 	unit, unit_len := te.encode_weighted_tokens_f32(tokens, [f32(1.0), 1.0, 1.0], false,

@@ -117,7 +117,7 @@ fn (mut m Qwen4ExpModel) build_dflash_lm_head_fn(slot_ids []i32) fn (voidptr, vo
 	}
 	m_ref := unsafe { &Qwen4ExpModel(m) }
 	return fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
-		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
+		rc := m_ref.run_linear(x_in, &lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
 		if rc != 0 {
 			return error('dflash lm_head run_linear failed: rc=${rc}')
 		}

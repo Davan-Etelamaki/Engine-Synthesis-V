@@ -597,15 +597,13 @@ fn pyramid_blend_plane(a []f32, b []f32, mask_pyr []PyrLevel, w int, h int, leve
 		lh := ga[lv].h
 		up_a := pyr_upsample(ga[lv + 1].data, ga[lv + 1].w, ga[lv + 1].h, lw, lh)
 		up_b := pyr_upsample(gb[lv + 1].data, gb[lv + 1].w, gb[lv + 1].h, lw, lh)
-		up_acc := pyr_upsample(acc, ga[lv + 1].w, ga[lv + 1].h, lw, lh)
-		mut next_acc := []f32{len: lw * lh}
-		for i := 0; i < next_acc.len; i++ {
+		acc = pyr_upsample(acc, ga[lv + 1].w, ga[lv + 1].h, lw, lh)
+		for i := 0; i < acc.len; i++ {
 			la := ga[lv].data[i] - up_a[i]
 			lb := gb[lv].data[i] - up_b[i]
 			m := clamp_f32_01(mask_pyr[lv].data[i])
-			next_acc[i] = up_acc[i] + m * la + (1.0 - m) * lb
+			acc[i] = acc[i] + m * la + (1.0 - m) * lb
 		}
-		acc = next_acc.clone()
 	}
 	return acc
 }
@@ -818,6 +816,8 @@ fn gradient_domain_clone(src &DecodedPixels, dst &DecodedPixels, mask_img &Decod
 			}
 		}
 	}
+	mut cu := if use_coarse { []f32{len: cw * ch} } else { []f32{} }
+	mut cdiv := if use_coarse { []f32{len: cw * ch} } else { []f32{} }
 	for c := 0; c < 3; c++ {
 		for ry := 0; ry < rh; ry++ {
 			gy := y0 + ry
@@ -854,8 +854,6 @@ fn gradient_domain_clone(src &DecodedPixels, dst &DecodedPixels, mask_img &Decod
 			}
 		}
 		if use_coarse {
-			mut cu := []f32{len: cw * ch}
-			mut cdiv := []f32{len: cw * ch}
 			for cy := 0; cy < ch; cy++ {
 				ry := if cy * 2 < rh { cy * 2 } else { rh - 1 }
 				for cx := 0; cx < cw; cx++ {

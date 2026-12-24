@@ -100,7 +100,10 @@ fn (mut m Qwen4ExpModel) ensure_verify_ring() {
 	ssm_ring_sz := u64(gdn_max_verify_steps) * n_gdn_v * ss_v
 	total_ring_sz := align_up_256(conv_ring_sz) + align_up_256(ssm_ring_sz)
 	if total_ring_sz > 0 {
-		free_b, _ := cuda.mem_info_bytes() or { return }
+		free_b, _ := cuda.mem_info_bytes() or {
+			eprintln('[gdn] WARN: ensure_verify_ring mem_info_bytes failed: ${err}')
+			return
+		}
 		if free_b <= total_ring_sz + u64(1024) * 1024 * 1024 {
 			return
 		}
@@ -157,7 +160,10 @@ fn (mut m Qwen4ExpModel) ensure_proj_keep_arena(req_rows int) {
 	if total_sz == 0 {
 		return
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[gdn] WARN: ensure_proj_keep_arena mem_info_bytes failed: ${err}')
+		return
+	}
 	if free_b <= total_sz + u64(256) * 1024 * 1024 {
 		return
 	}
@@ -252,7 +258,10 @@ fn (mut m Qwen4ExpModel) ensure_deltalog_buffers(window_w int) {
 	l_sz := align_up_256(u64(slots) * 4)
 	total_sz := k_sz + d_sz + g_sz + c_sz + l_sz
 	if total_sz > 0 {
-		free_b, _ := cuda.mem_info_bytes() or { return }
+		free_b, _ := cuda.mem_info_bytes() or {
+			eprintln('[gdn] WARN: ensure_deltalog_buffers mem_info_bytes failed: ${err}')
+			return
+		}
 		if free_b <= total_sz + m.optional_vram_floor_bytes() {
 			return
 		}

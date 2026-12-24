@@ -81,11 +81,26 @@ fn j_dict_empty() JVal {
 	}
 }
 
-fn (mut v JVal) dict_set(k string, val JVal) {
+fn (mut v JVal) dict_set(k string, val &JVal) {
 	if k !in v.dict {
 		v.dict_keys << k
 	}
-	v.dict[k] = val
+	v.dict[k] = *val
+}
+
+fn (mut v JVal) dict_set_str(k string, s string) {
+	jv := j_str(s)
+	v.dict_set(k, &jv)
+}
+
+fn (mut v JVal) dict_set_int(k string, i i64) {
+	jv := j_int(i)
+	v.dict_set(k, &jv)
+}
+
+fn (mut v JVal) dict_set_bool(k string, b bool) {
+	jv := j_bool(b)
+	v.dict_set(k, &jv)
 }
 
 fn (v &JVal) is_truthy() bool {
@@ -195,7 +210,8 @@ fn jval_from_json_any(a json2.Any) JVal {
 			mut ks := a.keys()
 			ks.sort()
 			for k in ks {
-				d.dict_set(k, jval_from_json_any(a[k] or { json2.null }))
+				jv := jval_from_json_any(a[k] or { json2.null })
+				d.dict_set(k, &jv)
 			}
 			return d
 		}
@@ -205,7 +221,7 @@ fn jval_from_json_any(a json2.Any) JVal {
 	}
 }
 
-fn jval_eq(a JVal, b JVal) bool {
+fn jval_eq(a &JVal, b &JVal) bool {
 	if a.kind == .j_int && b.kind == .j_float {
 		return f64(a.i) == b.f
 	}
@@ -226,7 +242,7 @@ fn jval_eq(a JVal, b JVal) bool {
 	}
 }
 
-fn jval_cmp(a JVal, b JVal) int {
+fn jval_cmp(a &JVal, b &JVal) int {
 	if a.kind == .j_int && b.kind == .j_int {
 		return if a.i < b.i { -1 } else if a.i > b.i { 1 } else { 0 }
 	}
@@ -581,11 +597,21 @@ fn (e &JinjaEnv) get(name string) JVal {
 	return j_undef()
 }
 
-fn (mut e JinjaEnv) set_local(name string, v JVal) {
-	e.scopes[e.scopes.len - 1][name] = v
+fn (mut e JinjaEnv) set_local(name string, v &JVal) {
+	e.scopes[e.scopes.len - 1][name] = *v
 }
 
-fn (mut e JinjaEnv) set_namespace_attr(ns_name string, attr string, v JVal) {
+fn (mut e JinjaEnv) set_local_str(name string, s string) {
+	jv := j_str(s)
+	e.set_local(name, &jv)
+}
+
+fn (mut e JinjaEnv) set_local_bool(name string, b bool) {
+	jv := j_bool(b)
+	e.set_local(name, &jv)
+}
+
+fn (mut e JinjaEnv) set_namespace_attr(ns_name string, attr string, v &JVal) {
 	for i := e.scopes.len - 1; i >= 0; i-- {
 		if mut cur := e.scopes[i][ns_name] {
 			if cur.kind == .j_dict {

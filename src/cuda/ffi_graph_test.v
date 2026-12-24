@@ -110,7 +110,7 @@ fn test_evict_lru_half_deletes_entries_and_reacquires_fresh() {
 		e.desc.active_rows = 1
 	}
 
-	evicted := r.evict_lru_half(k4)
+	evicted := r.evict_lru_half(&k4)
 	assert evicted == 1
 	assert k1.str_key() !in r.entries
 	assert k2.str_key() in r.entries

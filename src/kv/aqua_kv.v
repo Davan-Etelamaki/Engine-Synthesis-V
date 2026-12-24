@@ -459,6 +459,10 @@ pub fn aqua_calibrate_model(cfg AquaKvConfig, keys_by_layer [][][]f32, vals_by_l
 	mut preds := []AquaLayerPredictor{cap: n_layers}
 	mut k_prev_rec := [][]f32{}
 	mut v_prev_rec := [][]f32{}
+	mut k_cur_rec := [][]f32{}
+	mut v_cur_rec := [][]f32{}
+	mut res_k := []f32{len: cfg.d_k}
+	mut res_v := []f32{len: cfg.d_v}
 
 	for l in 0 .. n_layers {
 		k_cur := keys_by_layer[l]
@@ -480,17 +484,17 @@ pub fn aqua_calibrate_model(cfg AquaKvConfig, keys_by_layer [][][]f32, vals_by_l
 				d_in_v:           cfg.d_v
 				d_out_v:          cfg.d_v
 			}
-			k_prev_rec = [][]f32{len: seq_len}
-			v_prev_rec = [][]f32{len: seq_len}
+			k_prev_rec.clear()
+			v_prev_rec.clear()
 			for t in 0 .. seq_len {
 				if t < cfg.sink_tokens {
-					k_prev_rec[t] = k_cur[t].clone()
-					v_prev_rec[t] = v_cur[t].clone()
+					k_prev_rec << k_cur[t]
+					v_prev_rec << v_cur[t]
 				} else {
 					kc, ks := aqua_quantize_4bit_anchor(k_cur[t], cfg.group_size)
 					vc, vs := aqua_quantize_4bit_anchor(v_cur[t], cfg.group_size)
-					k_prev_rec[t] = aqua_dequantize_4bit_anchor(kc, ks, cfg.d_k, cfg.group_size)
-					v_prev_rec[t] = aqua_dequantize_4bit_anchor(vc, vs, cfg.d_v, cfg.group_size)
+					k_prev_rec << aqua_dequantize_4bit_anchor(kc, ks, cfg.d_k, cfg.group_size)
+					v_prev_rec << aqua_dequantize_4bit_anchor(vc, vs, cfg.d_v, cfg.group_size)
 				}
 			}
 			continue
@@ -504,24 +508,22 @@ pub fn aqua_calibrate_model(cfg AquaKvConfig, keys_by_layer [][][]f32, vals_by_l
 		w_k, b_k := acc_k.solve(cfg.ridge_lambda)!
 
 		// Reconstruct K_hat_l using the fitted predictor + 2-bit residual quantizer.
-		mut k_cur_rec := [][]f32{len: seq_len}
+		k_cur_rec.clear()
 		for t in 0 .. seq_len {
 			if t < cfg.sink_tokens {
-				k_cur_rec[t] = k_cur[t].clone()
+				k_cur_rec << k_cur[t]
 				continue
 			}
-			kp := aqua_linear_predict(k_prev_rec[t], w_k, b_k, cfg.d_k, cfg.d_k)
-			mut res := []f32{len: cfg.d_k}
+			mut kp := aqua_linear_predict(k_prev_rec[t], w_k, b_k, cfg.d_k, cfg.d_k)
 			for d in 0 .. cfg.d_k {
-				res[d] = k_cur[t][d] - kp[d]
+				res_k[d] = k_cur[t][d] - kp[d]
 			}
-			rc, rs := aqua_quantize_residual_2bit(res, cfg.group_size, cfg.use_rht, cfg.rht_seed)
+			rc, rs := aqua_quantize_residual_2bit(res_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			rq := aqua_dequantize_residual_2bit(rc, rs, cfg.d_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
-			mut rec := []f32{len: cfg.d_k}
 			for d in 0 .. cfg.d_k {
-				rec[d] = kp[d] + rq[d]
+				kp[d] += rq[d]
 			}
-			k_cur_rec[t] = rec
+			k_cur_rec << kp
 		}
 
 		// Value predictor: [V_hat_{l-1}; K_hat_l] -> V_l (skipping sink tokens).
@@ -534,25 +536,23 @@ pub fn aqua_calibrate_model(cfg AquaKvConfig, keys_by_layer [][][]f32, vals_by_l
 		w_v, b_v := acc_v.solve(cfg.ridge_lambda)!
 
 		// Reconstruct V_hat_l for next layer calibration.
-		mut v_cur_rec := [][]f32{len: seq_len}
+		v_cur_rec.clear()
 		for t in 0 .. seq_len {
 			if t < cfg.sink_tokens {
-				v_cur_rec[t] = v_cur[t].clone()
+				v_cur_rec << v_cur[t]
 				continue
 			}
 			xv := aqua_concat_vec(v_prev_rec[t], k_cur_rec[t])
-			vp := aqua_linear_predict(xv, w_v, b_v, d_in_v, cfg.d_v)
-			mut res := []f32{len: cfg.d_v}
+			mut vp := aqua_linear_predict(xv, w_v, b_v, d_in_v, cfg.d_v)
 			for d in 0 .. cfg.d_v {
-				res[d] = v_cur[t][d] - vp[d]
+				res_v[d] = v_cur[t][d] - vp[d]
 			}
-			rc, rs := aqua_quantize_residual_2bit(res, cfg.group_size, cfg.use_rht, cfg.rht_seed)
+			rc, rs := aqua_quantize_residual_2bit(res_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			rq := aqua_dequantize_residual_2bit(rc, rs, cfg.d_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
-			mut rec := []f32{len: cfg.d_v}
 			for d in 0 .. cfg.d_v {
-				rec[d] = vp[d] + rq[d]
+				vp[d] += rq[d]
 			}
-			v_cur_rec[t] = rec
+			v_cur_rec << vp
 		}
 
 		preds << AquaLayerPredictor{
@@ -570,8 +570,14 @@ pub fn aqua_calibrate_model(cfg AquaKvConfig, keys_by_layer [][][]f32, vals_by_l
 			w_v:              w_v
 			b_v:              b_v
 		}
-		k_prev_rec = k_cur_rec.clone()
-		v_prev_rec = v_cur_rec.clone()
+		unsafe {
+			tmp_k := k_prev_rec
+			k_prev_rec = k_cur_rec
+			k_cur_rec = tmp_k
+			tmp_v := v_prev_rec
+			v_prev_rec = v_cur_rec
+			v_cur_rec = tmp_v
+		}
 	}
 
 	return AquaKvPredictorSet{
@@ -591,6 +597,10 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 	mut preds := []AquaLayerPredictor{cap: n_kv}
 	mut k_prev_rec := [][]f32{}
 	mut v_prev_rec := [][]f32{}
+	mut k_cur_rec := [][]f32{}
+	mut v_cur_rec := [][]f32{}
+	mut res_k := []f32{len: cfg.d_k}
+	mut res_v := []f32{len: cfg.d_v}
 	mut last_anchor_idx := 0
 
 	for kv_idx in 0 .. n_kv {
@@ -616,17 +626,17 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 				d_in_v:           cfg.d_v
 				d_out_v:          cfg.d_v
 			}
-			k_prev_rec = [][]f32{len: seq_len}
-			v_prev_rec = [][]f32{len: seq_len}
+			k_prev_rec.clear()
+			v_prev_rec.clear()
 			for t in 0 .. seq_len {
 				if t < cfg.sink_tokens {
-					k_prev_rec[t] = k_cur[t].clone()
-					v_prev_rec[t] = v_cur[t].clone()
+					k_prev_rec << k_cur[t]
+					v_prev_rec << v_cur[t]
 				} else {
 					kc, ks := aqua_quantize_4bit_anchor(k_cur[t], cfg.group_size)
 					vc, vs := aqua_quantize_4bit_anchor(v_cur[t], cfg.group_size)
-					k_prev_rec[t] = aqua_dequantize_4bit_anchor(kc, ks, cfg.d_k, cfg.group_size)
-					v_prev_rec[t] = aqua_dequantize_4bit_anchor(vc, vs, cfg.d_v, cfg.group_size)
+					k_prev_rec << aqua_dequantize_4bit_anchor(kc, ks, cfg.d_k, cfg.group_size)
+					v_prev_rec << aqua_dequantize_4bit_anchor(vc, vs, cfg.d_v, cfg.group_size)
 				}
 			}
 			continue
@@ -643,24 +653,22 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 		}
 		w_k, b_k := acc_k.solve(cfg.ridge_lambda)!
 
-		mut k_cur_rec := [][]f32{len: seq_len}
+		k_cur_rec.clear()
 		for t in 0 .. seq_len {
 			if t < cfg.sink_tokens {
-				k_cur_rec[t] = k_cur[t].clone()
+				k_cur_rec << k_cur[t]
 				continue
 			}
-			kp := aqua_linear_predict(k_prev_rec[t], w_k, b_k, cfg.d_k, cfg.d_k)
-			mut res := []f32{len: cfg.d_k}
+			mut kp := aqua_linear_predict(k_prev_rec[t], w_k, b_k, cfg.d_k, cfg.d_k)
 			for d in 0 .. cfg.d_k {
-				res[d] = k_cur[t][d] - kp[d]
+				res_k[d] = k_cur[t][d] - kp[d]
 			}
-			rc, rs := aqua_quantize_residual_2bit(res, cfg.group_size, cfg.use_rht, cfg.rht_seed)
+			rc, rs := aqua_quantize_residual_2bit(res_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			rq := aqua_dequantize_residual_2bit(rc, rs, cfg.d_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
-			mut rec := []f32{len: cfg.d_k}
 			for d in 0 .. cfg.d_k {
-				rec[d] = kp[d] + rq[d]
+				kp[d] += rq[d]
 			}
-			k_cur_rec[t] = rec
+			k_cur_rec << kp
 		}
 
 		d_in_v := cfg.d_v + cfg.d_k
@@ -671,25 +679,23 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 		}
 		w_v, b_v := acc_v.solve(cfg.ridge_lambda)!
 
-		mut v_cur_rec := [][]f32{len: seq_len}
+		v_cur_rec.clear()
 		for t in 0 .. seq_len {
 			if t < cfg.sink_tokens {
-				v_cur_rec[t] = v_cur[t].clone()
+				v_cur_rec << v_cur[t]
 				continue
 			}
 			xv := aqua_concat_vec(v_prev_rec[t], k_cur_rec[t])
-			vp := aqua_linear_predict(xv, w_v, b_v, d_in_v, cfg.d_v)
-			mut res := []f32{len: cfg.d_v}
+			mut vp := aqua_linear_predict(xv, w_v, b_v, d_in_v, cfg.d_v)
 			for d in 0 .. cfg.d_v {
-				res[d] = v_cur[t][d] - vp[d]
+				res_v[d] = v_cur[t][d] - vp[d]
 			}
-			rc, rs := aqua_quantize_residual_2bit(res, cfg.group_size, cfg.use_rht, cfg.rht_seed)
+			rc, rs := aqua_quantize_residual_2bit(res_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			rq := aqua_dequantize_residual_2bit(rc, rs, cfg.d_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
-			mut rec := []f32{len: cfg.d_v}
 			for d in 0 .. cfg.d_v {
-				rec[d] = vp[d] + rq[d]
+				vp[d] += rq[d]
 			}
-			v_cur_rec[t] = rec
+			v_cur_rec << vp
 		}
 
 		preds << AquaLayerPredictor{
@@ -707,8 +713,14 @@ pub fn aqua_calibrate_hybrid_model(attn_layer_indices []int, anchor_stride int, 
 			w_v:              w_v
 			b_v:              b_v
 		}
-		k_prev_rec = k_cur_rec.clone()
-		v_prev_rec = v_cur_rec.clone()
+		unsafe {
+			tmp_k := k_prev_rec
+			k_prev_rec = k_cur_rec
+			k_cur_rec = tmp_k
+			tmp_v := v_prev_rec
+			v_prev_rec = v_cur_rec
+			v_cur_rec = tmp_v
+		}
 	}
 
 	return preds
@@ -734,8 +746,8 @@ pub fn aqua_encode_layer(pred AquaLayerPredictor, cfg AquaKvConfig, k_layer [][]
 	for t in 0 .. sink_n {
 		sink_k << k_layer[t]
 		sink_v << v_layer[t]
-		k_rec[t] = k_layer[t].clone()
-		v_rec[t] = v_layer[t].clone()
+		k_rec[t] = sink_k[t * cfg.d_k..(t + 1) * cfg.d_k]
+		v_rec[t] = sink_v[t * cfg.d_v..(t + 1) * cfg.d_v]
 	}
 
 	mut k_mid_flat := []f32{len: mid_n * cfg.d_k}
@@ -762,8 +774,8 @@ pub fn aqua_encode_layer(pred AquaLayerPredictor, cfg AquaKvConfig, k_layer [][]
 			v_dq := aqua_dequantize_4bit_anchor(v_codes, v_scales, mid_n * cfg.d_v, cfg.group_size)
 			for m in 0 .. mid_n {
 				t := mid_start + m
-				k_rec[t] = k_dq[m * cfg.d_k..(m + 1) * cfg.d_k].clone()
-				v_rec[t] = v_dq[m * cfg.d_v..(m + 1) * cfg.d_v].clone()
+				k_rec[t] = k_dq[m * cfg.d_k..(m + 1) * cfg.d_k]
+				v_rec[t] = v_dq[m * cfg.d_v..(m + 1) * cfg.d_v]
 			}
 		} else {
 			mut k_preds := [][]f32{len: mid_n}
@@ -779,11 +791,10 @@ pub fn aqua_encode_layer(pred AquaLayerPredictor, cfg AquaKvConfig, k_layer [][]
 			k_res_dq := aqua_dequantize_residual_2bit(k_codes, k_scales, mid_n * cfg.d_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			for m in 0 .. mid_n {
 				t := mid_start + m
-				mut rec := []f32{len: cfg.d_k}
 				for d in 0 .. cfg.d_k {
-					rec[d] = k_preds[m][d] + k_res_dq[m * cfg.d_k + d]
+					k_preds[m][d] += k_res_dq[m * cfg.d_k + d]
 				}
-				k_rec[t] = rec
+				k_rec[t] = k_preds[m]
 			}
 
 			mut v_preds := [][]f32{len: mid_n}
@@ -800,20 +811,20 @@ pub fn aqua_encode_layer(pred AquaLayerPredictor, cfg AquaKvConfig, k_layer [][]
 			v_res_dq := aqua_dequantize_residual_2bit(v_codes, v_scales, mid_n * cfg.d_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			for m in 0 .. mid_n {
 				t := mid_start + m
-				mut rec := []f32{len: cfg.d_v}
 				for d in 0 .. cfg.d_v {
-					rec[d] = v_preds[m][d] + v_res_dq[m * cfg.d_v + d]
+					v_preds[m][d] += v_res_dq[m * cfg.d_v + d]
 				}
-				v_rec[t] = rec
+				v_rec[t] = v_preds[m]
 			}
 		}
 	}
 
 	for t in mid_end .. seq_len {
+		r := t - mid_end
 		recent_k << k_layer[t]
 		recent_v << v_layer[t]
-		k_rec[t] = k_layer[t].clone()
-		v_rec[t] = v_layer[t].clone()
+		k_rec[t] = recent_k[r * cfg.d_k..(r + 1) * cfg.d_k]
+		v_rec[t] = recent_v[r * cfg.d_v..(r + 1) * cfg.d_v]
 	}
 
 	enc := AquaEncodedLayer{
@@ -842,9 +853,11 @@ pub fn aqua_decode_layer(enc AquaEncodedLayer, pred AquaLayerPredictor, cfg Aqua
 	mut k_out := [][]f32{len: enc.seq_len}
 	mut v_out := [][]f32{len: enc.seq_len}
 
+	sink_k_buf := enc.sink_k.clone()
+	sink_v_buf := enc.sink_v.clone()
 	for t in 0 .. enc.sink_tokens {
-		k_out[t] = enc.sink_k[t * enc.d_k..(t + 1) * enc.d_k].clone()
-		v_out[t] = enc.sink_v[t * enc.d_v..(t + 1) * enc.d_v].clone()
+		k_out[t] = sink_k_buf[t * enc.d_k..(t + 1) * enc.d_k]
+		v_out[t] = sink_v_buf[t * enc.d_v..(t + 1) * enc.d_v]
 	}
 
 	mid_start := enc.sink_tokens
@@ -855,38 +868,38 @@ pub fn aqua_decode_layer(enc AquaEncodedLayer, pred AquaLayerPredictor, cfg Aqua
 			v_dq := aqua_dequantize_4bit_anchor(enc.v_codes, enc.v_scales, enc.mid_tokens * enc.d_v, cfg.group_size)
 			for m in 0 .. enc.mid_tokens {
 				t := mid_start + m
-				k_out[t] = k_dq[m * enc.d_k..(m + 1) * enc.d_k].clone()
-				v_out[t] = v_dq[m * enc.d_v..(m + 1) * enc.d_v].clone()
+				k_out[t] = k_dq[m * enc.d_k..(m + 1) * enc.d_k]
+				v_out[t] = v_dq[m * enc.d_v..(m + 1) * enc.d_v]
 			}
 		} else {
 			k_res_dq := aqua_dequantize_residual_2bit(enc.k_codes, enc.k_scales, enc.mid_tokens * enc.d_k, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			for m in 0 .. enc.mid_tokens {
 				t := mid_start + m
-				kp := aqua_linear_predict(k_prev_rec[t], pred.w_k, pred.b_k, pred.d_in_k, pred.d_out_k)
-				mut rec := []f32{len: enc.d_k}
+				mut kp := aqua_linear_predict(k_prev_rec[t], pred.w_k, pred.b_k, pred.d_in_k, pred.d_out_k)
 				for d in 0 .. enc.d_k {
-					rec[d] = kp[d] + k_res_dq[m * enc.d_k + d]
+					kp[d] += k_res_dq[m * enc.d_k + d]
 				}
-				k_out[t] = rec
+				k_out[t] = kp
 			}
 			v_res_dq := aqua_dequantize_residual_2bit(enc.v_codes, enc.v_scales, enc.mid_tokens * enc.d_v, cfg.group_size, cfg.use_rht, cfg.rht_seed)
 			for m in 0 .. enc.mid_tokens {
 				t := mid_start + m
 				xv := aqua_concat_vec(v_prev_rec[t], k_out[t])
-				vp := aqua_linear_predict(xv, pred.w_v, pred.b_v, pred.d_in_v, pred.d_out_v)
-				mut rec := []f32{len: enc.d_v}
+				mut vp := aqua_linear_predict(xv, pred.w_v, pred.b_v, pred.d_in_v, pred.d_out_v)
 				for d in 0 .. enc.d_v {
-					rec[d] = vp[d] + v_res_dq[m * enc.d_v + d]
+					vp[d] += v_res_dq[m * enc.d_v + d]
 				}
-				v_out[t] = rec
+				v_out[t] = vp
 			}
 		}
 	}
 
+	recent_k_buf := enc.recent_k.clone()
+	recent_v_buf := enc.recent_v.clone()
 	for r in 0 .. enc.recent_window {
 		t := mid_end + r
-		k_out[t] = enc.recent_k[r * enc.d_k..(r + 1) * enc.d_k].clone()
-		v_out[t] = enc.recent_v[r * enc.d_v..(r + 1) * enc.d_v].clone()
+		k_out[t] = recent_k_buf[r * enc.d_k..(r + 1) * enc.d_k]
+		v_out[t] = recent_v_buf[r * enc.d_v..(r + 1) * enc.d_v]
 	}
 
 	return k_out, v_out

@@ -126,7 +126,7 @@ pub fn flux3_klein_flow_map_sigmas(steps int, shift f64) ![]Flux3FlowMapPair {
 
 // flux3_klein_expected_exl3_keys enumerates the exact EXL3 quantized linear layer keys
 // (258 layers for the default 5-mode + 28-single configuration).
-pub fn flux3_klein_expected_exl3_keys(cfg Flux3KleinConfig) []string {
+pub fn flux3_klein_expected_exl3_keys(cfg &Flux3KleinConfig) []string {
 	suffixes := ['attn.to_q', 'attn.to_k', 'attn.to_v', 'attn.to_out.0', 'ff.linear_in', 'ff.linear_out']
 	total := (cfg.num_layers * 3 + cfg.num_single_layers) * suffixes.len
 	mut keys := []string{cap: total}
@@ -146,7 +146,7 @@ pub fn flux3_klein_expected_exl3_keys(cfg Flux3KleinConfig) []string {
 }
 
 // flux3_klein_validate_exl3_manifest enforces exact key-set parity against the model spec.
-pub fn flux3_klein_validate_exl3_manifest(keys []string, cfg Flux3KleinConfig) ! {
+pub fn flux3_klein_validate_exl3_manifest(keys []string, cfg &Flux3KleinConfig) ! {
 	expected := flux3_klein_expected_exl3_keys(cfg)
 	mut exp_set := map[string]bool{}
 	for k in expected {
@@ -226,7 +226,7 @@ pub fn flux3_apply_rope_4d(mut qk []f32, pos_4d []int, seq_len int, num_heads in
 	flux_assert_finite(qk, 'flux3_apply_rope_4d.out')!
 }
 
-fn flux3_validate_block(b Flux3StreamBlockWeights, h int, hd int, inter int, label string) ! {
+fn flux3_validate_block(b &Flux3StreamBlockWeights, h int, hd int, inter int, label string) ! {
 	flux_check_vec(b.mod_w, 6 * h * h, '${label}.mod_w')!
 	flux_check_vec(b.mod_b, 6 * h, '${label}.mod_b')!
 	flux_check_vec(b.to_q_w, h * h, '${label}.to_q_w')!
@@ -242,7 +242,7 @@ fn flux3_validate_block(b Flux3StreamBlockWeights, h int, hd int, inter int, lab
 }
 
 // new_flux3_klein_model validates config and weights and returns a ready FLUX.3 Klein model.
-pub fn new_flux3_klein_model(cfg Flux3KleinConfig, weights Flux3KleinWeights) !Flux3KleinModel {
+pub fn new_flux3_klein_model(cfg &Flux3KleinConfig, weights &Flux3KleinWeights) !Flux3KleinModel {
 	if cfg.num_layers <= 0 || cfg.num_single_layers <= 0 || cfg.num_attention_heads <= 0
 		|| cfg.attention_head_dim <= 0 || cfg.hidden_size <= 0 {
 		return error('flux3_klein: structural dims must be positive')
@@ -289,19 +289,19 @@ pub fn new_flux3_klein_model(cfg Flux3KleinConfig, weights Flux3KleinWeights) !F
 		return error('flux3_klein: single_blocks count ${weights.single_blocks.len} != ${cfg.num_single_layers}')
 	}
 	for i := 0; i < cfg.num_layers; i++ {
-		flux3_validate_block(weights.img_blocks[i], h, hd, inter, 'mode_blocks.image.${i}')!
-		flux3_validate_block(weights.cond_blocks[i], h, hd, inter, 'mode_blocks.image_cond.${i}')!
-		flux3_validate_block(weights.txt_blocks[i], h, hd, inter, 'txt_mode_blocks.${i}')!
+		flux3_validate_block(&weights.img_blocks[i], h, hd, inter, 'mode_blocks.image.${i}')!
+		flux3_validate_block(&weights.cond_blocks[i], h, hd, inter, 'mode_blocks.image_cond.${i}')!
+		flux3_validate_block(&weights.txt_blocks[i], h, hd, inter, 'txt_mode_blocks.${i}')!
 	}
 	for i := 0; i < cfg.num_single_layers; i++ {
-		flux3_validate_block(weights.single_blocks[i], h, hd, inter, 'single_transformer_blocks.${i}')!
+		flux3_validate_block(&weights.single_blocks[i], h, hd, inter, 'single_transformer_blocks.${i}')!
 	}
 	flux_check_vec(weights.final_mod_w, 2 * h * h, 'flux3.final_mod_w')!
 	flux_check_vec(weights.final_mod_b, 2 * h, 'flux3.final_mod_b')!
 	flux_check_vec(weights.final_out_w, cfg.in_channels * h, 'flux3.final_out_w')!
 	return Flux3KleinModel{
-		cfg:     cfg
-		weights: weights
+		cfg:     *cfg
+		weights: *weights
 	}
 }
 
@@ -338,7 +338,7 @@ fn flux3_build_4d_pos(txt_len int, cond_h int, cond_w int, img_h int, img_w int)
 	return pos
 }
 
-fn flux3_proj_qkv(x []f32, seq_len int, vec_silu []f32, b Flux3StreamBlockWeights, cfg Flux3KleinConfig, prefix string, loras &FluxLoraBundle) !([]f32, []f32, []f32, []f32) {
+fn flux3_proj_qkv(x []f32, seq_len int, vec_silu []f32, b &Flux3StreamBlockWeights, cfg &Flux3KleinConfig, prefix string, loras &FluxLoraBundle) !([]f32, []f32, []f32, []f32) {
 	h := cfg.hidden_size
 	hd := cfg.attention_head_dim
 	nh := cfg.num_attention_heads
@@ -352,7 +352,7 @@ fn flux3_proj_qkv(x []f32, seq_len int, vec_silu []f32, b Flux3StreamBlockWeight
 	return q, k, v, mod_vec
 }
 
-fn flux3_finish_stream(x_in []f32, attn_out []f32, seq_len int, mod_vec []f32, b Flux3StreamBlockWeights, cfg Flux3KleinConfig, prefix string, loras &FluxLoraBundle) ![]f32 {
+fn flux3_finish_stream(x_in []f32, attn_out []f32, seq_len int, mod_vec []f32, b &Flux3StreamBlockWeights, cfg &Flux3KleinConfig, prefix string, loras &FluxLoraBundle) ![]f32 {
 	h := cfg.hidden_size
 	inter := int(math.round(f64(h) * f64(cfg.mlp_ratio)))
 	ao := flux_linear(attn_out, b.to_out_w, []f32{}, seq_len, h, h, flux_lora_for(loras, '${prefix}.attn.to_out.0'))!
@@ -446,9 +446,9 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 
 	// Mode-specific joint 3-stream blocks (txt, image_cond, image).
 	for li := 0; li < cfg.num_layers; li++ {
-		tq, tk, tv, tmod := flux3_proj_qkv(txt, txt_len, vec_silu, m.weights.txt_blocks[li], cfg, 'txt_mode_blocks.${li}', loras)!
-		cq, ck, cv, cmod := flux3_proj_qkv(cond, cond_len, vec_silu, m.weights.cond_blocks[li], cfg, 'mode_blocks.image_cond.${li}', loras)!
-		iq, ik, iv, imod := flux3_proj_qkv(img, img_len, vec_silu, m.weights.img_blocks[li], cfg, 'mode_blocks.image.${li}', loras)!
+		tq, tk, tv, tmod := flux3_proj_qkv(txt, txt_len, vec_silu, &m.weights.txt_blocks[li], &cfg, 'txt_mode_blocks.${li}', loras)!
+		cq, ck, cv, cmod := flux3_proj_qkv(cond, cond_len, vec_silu, &m.weights.cond_blocks[li], &cfg, 'mode_blocks.image_cond.${li}', loras)!
+		iq, ik, iv, imod := flux3_proj_qkv(img, img_len, vec_silu, &m.weights.img_blocks[li], &cfg, 'mode_blocks.image.${li}', loras)!
 
 		mut jq := []f32{len: total_len * h}
 		mut jk := []f32{len: total_len * h}
@@ -467,9 +467,9 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 		flux3_apply_rope_4d(mut jk, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		ja := flux_sdpa(jq, jk, jv, total_len, nh, hd)!
 
-		txt = flux3_finish_stream(txt, ja[..txt_len * h], txt_len, tmod, m.weights.txt_blocks[li], cfg, 'txt_mode_blocks.${li}', loras)!
-		cond = flux3_finish_stream(cond, ja[txt_len * h..img_off], cond_len, cmod, m.weights.cond_blocks[li], cfg, 'mode_blocks.image_cond.${li}', loras)!
-		img = flux3_finish_stream(img, ja[img_off..], img_len, imod, m.weights.img_blocks[li], cfg, 'mode_blocks.image.${li}', loras)!
+		txt = flux3_finish_stream(txt, ja[..txt_len * h], txt_len, tmod, &m.weights.txt_blocks[li], &cfg, 'txt_mode_blocks.${li}', loras)!
+		cond = flux3_finish_stream(cond, ja[txt_len * h..img_off], cond_len, cmod, &m.weights.cond_blocks[li], &cfg, 'mode_blocks.image_cond.${li}', loras)!
+		img = flux3_finish_stream(img, ja[img_off..], img_len, imod, &m.weights.img_blocks[li], &cfg, 'mode_blocks.image.${li}', loras)!
 	}
 
 	// Unified single-stream blocks with ControlNet residual injection (weight==0 skipped).
@@ -481,11 +481,11 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 
 	for si := 0; si < cfg.num_single_layers; si++ {
 		prefix := 'single_transformer_blocks.${si}'
-		mut q, mut k, v, mod_vec := flux3_proj_qkv(joint, total_len, vec_silu, m.weights.single_blocks[si], cfg, prefix, loras)!
+		mut q, mut k, v, mod_vec := flux3_proj_qkv(joint, total_len, vec_silu, &m.weights.single_blocks[si], &cfg, prefix, loras)!
 		flux3_apply_rope_4d(mut q, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		flux3_apply_rope_4d(mut k, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		sa := flux_sdpa(q, k, v, total_len, nh, hd)!
-		joint = flux3_finish_stream(joint, sa, total_len, mod_vec, m.weights.single_blocks[si], cfg, prefix, loras)!
+		joint = flux3_finish_stream(joint, sa, total_len, mod_vec, &m.weights.single_blocks[si], &cfg, prefix, loras)!
 
 		mut res_list := [][]f32{}
 		mut w_list := []f32{}
@@ -493,7 +493,7 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 			if ctrl.unit.weight == 0.0 || si >= ctrl.block_residuals_img.len {
 				continue
 			}
-			eff_w := controlnet_effective_weight(ctrl.unit, step_frac, cfg.num_layers + si, total_blocks)
+			eff_w := controlnet_effective_weight(&ctrl.unit, step_frac, cfg.num_layers + si, total_blocks)
 			if eff_w == 0.0 {
 				continue
 			}

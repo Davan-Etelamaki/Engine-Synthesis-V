@@ -345,7 +345,7 @@ fn ext_cpu_sample_logits(logits []f32, temperature f32, top_k int, top_p f32, mi
 	return out_id, out_prob
 }
 
-pub fn ext_dispatch_moe_routing(args ExtMoeRoutingArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_moe_routing(args &ExtMoeRoutingArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -405,7 +405,7 @@ pub fn ext_dispatch_moe_routing(args ExtMoeRoutingArgs, stream cuda.Stream) int 
 	return 0
 }
 
-pub fn ext_dispatch_moe_sm120_mma_pdl(args ExtMoeSm120Args, stream cuda.Stream) int {
+pub fn ext_dispatch_moe_sm120_mma_pdl(args &ExtMoeSm120Args, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -442,7 +442,7 @@ pub fn ext_dispatch_moe_sm120_mma_pdl(args ExtMoeSm120Args, stream cuda.Stream) 
 	return 0
 }
 
-pub fn ext_dispatch_gemv_norm(args ExtGemvNormArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_gemv_norm(args &ExtGemvNormArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -479,7 +479,7 @@ pub fn ext_dispatch_gemv_norm(args ExtGemvNormArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn ext_dispatch_lmhead_sampler(args ExtLmHeadSamplerArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_lmhead_sampler(args &ExtLmHeadSamplerArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -522,7 +522,7 @@ pub fn ext_dispatch_lmhead_sampler(args ExtLmHeadSamplerArgs, stream cuda.Stream
 	return 0
 }
 
-pub fn ext_dispatch_graph_dma(args ExtGraphDmaArgs, main_stream cuda.Stream, aux_stream cuda.Stream, bg_stream cuda.Stream) int {
+pub fn ext_dispatch_graph_dma(args &ExtGraphDmaArgs, main_stream cuda.Stream, aux_stream cuda.Stream, bg_stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -567,7 +567,7 @@ pub fn ext_dispatch_graph_dma(args ExtGraphDmaArgs, main_stream cuda.Stream, aux
 	return 0
 }
 
-pub fn ext_dispatch_qsa_kv(args ExtQsaKvArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_qsa_kv(args &ExtQsaKvArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -638,7 +638,7 @@ pub fn ext_dispatch_qsa_kv(args ExtQsaKvArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn ext_dispatch_gdn(args ExtGdnArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_gdn(args &ExtGdnArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -685,7 +685,7 @@ pub fn ext_dispatch_gdn(args ExtGdnArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn ext_dispatch_ncm_vq(args ExtNcmVqArgs, stream cuda.Stream) int {
+pub fn ext_dispatch_ncm_vq(args &ExtNcmVqArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -749,7 +749,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 	gdn_mode := if m.cfg.gdn_state_fp8s_mode > 0 && m.cfg.kv_codec == 'ext_gdn' { 1 } else { 0 }
 	ncm_mode := if m.cfg.kv_codec == 'ext_ncm_vq' { 1 } else { 0 }
 	if moe_mode > 0 {
-		rc_moe := ext_dispatch_moe_routing(ExtMoeRoutingArgs{
+		rc_moe := ext_dispatch_moe_routing(&ExtMoeRoutingArgs{
 			mode:           moe_mode
 			expert_ids:     m.act.d_expert_ids
 			expert_weights: m.act.d_expert_weights
@@ -760,7 +760,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if sm120_mode > 0 {
-		rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
+		rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(&ExtMoeSm120Args{
 			mode:       sm120_mode
 			sm_arch:    plan.sm_arch
 			expert_ids: m.act.d_expert_ids
@@ -771,7 +771,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if gemv_mode > 0 {
-		rc_gemv := ext_dispatch_gemv_norm(ExtGemvNormArgs{
+		rc_gemv := ext_dispatch_gemv_norm(&ExtGemvNormArgs{
 			mode:             gemv_mode
 			x_f16:            m.act.normed
 			residual_f16:     m.act.residual
@@ -783,7 +783,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if lm_mode > 0 {
-		rc_lm := ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
+		rc_lm := ext_dispatch_lmhead_sampler(&ExtLmHeadSamplerArgs{
 			mode:  lm_mode
 			x_f16: m.act.normed
 		}, m.streams.compute)
@@ -792,7 +792,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if dma_mode > 0 {
-		rc_dma := ext_dispatch_graph_dma(ExtGraphDmaArgs{
+		rc_dma := ext_dispatch_graph_dma(&ExtGraphDmaArgs{
 			mode: dma_mode
 			n:    rows
 		}, m.streams.compute, m.streams.dma, m.streams.dma)
@@ -801,7 +801,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if qsa_mode > 0 {
-		rc_qsa := ext_dispatch_qsa_kv(ExtQsaKvArgs{
+		rc_qsa := ext_dispatch_qsa_kv(&ExtQsaKvArgs{
 			mode:     qsa_mode
 			q_in_f16: m.act.q_buf
 			k_in_f16: m.act.k_buf
@@ -812,7 +812,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if gdn_mode > 0 {
-		rc_gdn := ext_dispatch_gdn(ExtGdnArgs{
+		rc_gdn := ext_dispatch_gdn(&ExtGdnArgs{
 			mode:   gdn_mode
 			q_bf16: m.act.q_buf
 			k_bf16: m.act.k_buf
@@ -822,7 +822,7 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		}
 	}
 	if ncm_mode > 0 {
-		rc_ncm := ext_dispatch_ncm_vq(ExtNcmVqArgs{
+		rc_ncm := ext_dispatch_ncm_vq(&ExtNcmVqArgs{
 			mode:            ncm_mode
 			residual_in_f16: m.act.residual
 			num_pos:         i32(rows)

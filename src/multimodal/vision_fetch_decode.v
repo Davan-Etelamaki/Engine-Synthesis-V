@@ -1229,7 +1229,9 @@ fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes 
 	if target.scheme == 'https' {
 		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
 		defer {
-			ssl_conn.shutdown() or {}
+			ssl_conn.shutdown() or {
+				eprintln('[vision_fetch] WARN: ssl_conn.shutdown failed: ${err}')
+			}
 		}
 		ssl_conn.connect(mut conn, target.host)!
 		ssl_conn.write(req_bytes)!

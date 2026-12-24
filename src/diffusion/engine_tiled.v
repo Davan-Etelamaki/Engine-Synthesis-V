@@ -363,7 +363,7 @@ fn bind_qwen_control_lora(mut eng DiffusionEngine, mut active_rt GpuQwenImageRun
 	cache_key := 'ctrl_lora:${path}'
 	mut pinned := map[string]bool{}
 	pinned[cache_key] = true
-	for lu in plan.loras {
+	for lu in collect_effective_plan_loras(plan) {
 		if lu.weight != 0.0 {
 			pinned[lu.name.trim_space()] = true
 		}
@@ -482,7 +482,7 @@ fn decode_control_maps_nchw(control_maps []EncodedImage, target_w int, target_h 
 	return out
 }
 
-fn apply_regional_and_ref_cond(base_cond_pred []f32, uncond_pred []f32, latent []f32, sigma f32, lat_ch int, lat_h int, lat_w int, stage WorkflowStage, plan WorkflowPlan, te DiffusionTextEncoder, backbone DiffusionBackbone, ref_lat []f32, pred_type PredictionType, zone_cond_cache map[string]([]f32), zone_len_cache map[string]int, ctrl_nchw [][]f32) !([]f32, []f32) {
+fn apply_regional_and_ref_cond(base_cond_pred []f32, uncond_pred []f32, latent []f32, sigma f32, lat_ch int, lat_h int, lat_w int, stage &WorkflowStage, plan &WorkflowPlan, te DiffusionTextEncoder, backbone DiffusionBackbone, ref_lat []f32, pred_type PredictionType, zone_cond_cache map[string]([]f32), zone_len_cache map[string]int, ctrl_nchw [][]f32) !([]f32, []f32) {
 	mut eff_cond := base_cond_pred.clone()
 	mut eff_uncond := uncond_pred.clone()
 	if plan.regional_zones.len > 0 && lat_ch * lat_h * lat_w == base_cond_pred.len {
@@ -614,12 +614,16 @@ fn resolve_live_optional_adapters(eng &DiffusionEngine, plan &WorkflowPlan, arch
 			return error('multiple simultaneous T2I adapters are not supported (${plan.t2i_adapters.len})')
 		}
 		spec := plan.t2i_adapters[0]
-		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, spec.path)!
+		if spec.image_b64.trim_space().len == 0 {
+			return error('T2I adapter "${spec.name}" requires non-empty image_b64 spatial hint')
+		}
+		rel := if spec.path.trim_space().len > 0 { spec.path } else { spec.name }
+		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, rel)!
 		if arch != .sd15 && arch != .sdxl {
 			return error('T2I adapter requires SD1.5 or SDXL UNet architecture, got ${arch.str()}')
 		}
 		hint_cfg := default_spatial_hint_config()
-		adapter := load_spatial_hint_adapter_safetensors(path, hint_cfg)!
+		adapter := load_spatial_hint_adapter_safetensors(path, &hint_cfg)!
 		hint_nchw, hint_h, hint_w := decode_adapter_hint_nchw(spec.image_b64, 't2i_adapter')!
 		out = ResolvedLiveAdapters{
 			...out
@@ -636,23 +640,20 @@ fn resolve_live_optional_adapters(eng &DiffusionEngine, plan &WorkflowPlan, arch
 			return error('multiple simultaneous IP-Adapters are not supported (${plan.ip_adapters.len})')
 		}
 		spec := plan.ip_adapters[0]
-		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, spec.path)!
+		if spec.image_b64.trim_space().len == 0 {
+			return error('IP-Adapter "${spec.name}" requires non-empty image_b64 reference image')
+		}
 		if arch != .sd15 && arch != .sdxl {
 			return error('IP-Adapter requires SD1.5 or SDXL UNet architecture, got ${arch.str()}')
 		}
+		rel := if spec.path.trim_space().len > 0 { spec.path } else { spec.name }
+		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, rel)!
 		cross_dim := if arch == .sdxl { 2048 } else { 768 }
 		kv_layers := if arch == .sdxl { 70 } else { 16 }
-		adapter := load_visual_condition_adapter_safetensors(path, VisualProjConfig{
+		adapter := load_visual_condition_adapter_safetensors(path, &VisualProjConfig{
 			cross_attn_dim: cross_dim
 		}, kv_layers)!
-		ip_img, _, _ := decode_adapter_hint_nchw(spec.image_b64, 'ip_adapter')!
-		out = ResolvedLiveAdapters{
-			...out
-			has_ip:     true
-			ip_adapter: adapter
-			ip_scale:   spec.scale
-			ip_image:   ip_img
-		}
+		return error('IP-Adapter "${spec.name}" (cross_attn_dim=${adapter.proj_config.cross_attn_dim}) requires CLIP visual encoder weights (ip_encoder) which are not loaded in the active runtime')
 	}
 	if plan.control_lora.len > 0 {
 		if plan.control_lora.len > 1 {
@@ -683,9 +684,9 @@ fn resolve_live_optional_adapters(eng &DiffusionEngine, plan &WorkflowPlan, arch
 	return out
 }
 
-fn (a &ResolvedLiveAdapters) apply_to_multi_cfg(base GpuMultiArchGenerateConfig) GpuMultiArchGenerateConfig {
+fn (a &ResolvedLiveAdapters) apply_to_multi_cfg(base &GpuMultiArchGenerateConfig) GpuMultiArchGenerateConfig {
 	return GpuMultiArchGenerateConfig{
-		...base
+		...(*base)
 		t2i_adapter:        if a.has_t2i { &a.t2i_adapter } else { base.t2i_adapter }
 		t2i_hint:           if a.has_t2i { a.t2i_hint } else { base.t2i_hint }
 		t2i_hint_h:         if a.has_t2i { a.t2i_hint_h } else { base.t2i_hint_h }
@@ -697,4 +698,145 @@ fn (a &ResolvedLiveAdapters) apply_to_multi_cfg(base GpuMultiArchGenerateConfig)
 		control_rank:       if a.has_cr { &a.control_rank } else { base.control_rank }
 		control_rank_scale: if a.has_cr { a.cr_scale } else { base.control_rank_scale }
 	}
+}
+
+fn lora_unit_signature(u LoraUnit) string {
+	return '${u.name.trim_space()}|${u.weight:.6f}|${u.text_weight:.6f}|${u.start_step:.6f}|${u.end_step:.6f}|${u.block_weights.len}'
+}
+
+// collect_effective_plan_loras merges top-level plan.loras with per-stage
+// stages[].loras, deduplicating identical entries while preserving order.
+fn collect_effective_plan_loras(plan &WorkflowPlan) []LoraUnit {
+	if plan == unsafe { nil } {
+		return []LoraUnit{}
+	}
+	mut out := []LoraUnit{cap: plan.loras.len}
+	mut seen := map[string]bool{}
+	for u in plan.loras {
+		sig := lora_unit_signature(u)
+		if sig !in seen {
+			seen[sig] = true
+			out << u
+		}
+	}
+	for st in plan.stages {
+		for u in st.loras {
+			sig := lora_unit_signature(u)
+			if sig !in seen {
+				seen[sig] = true
+				out << u
+			}
+		}
+	}
+	return out
+}
+
+fn is_te_lora_target_key(key string) bool {
+	lk := key.to_lower()
+	return lk.contains('lora_te_') || lk.contains('lora_te1_') || lk.contains('lora_te2_')
+		|| lk.contains('text_encoder') || lk.starts_with('clip_l.') || lk.starts_with('clip_g.')
+		|| lk.starts_with('t5.')
+}
+
+fn validate_lora_unit_runtime_support(entry ResolvedLoraPlanEntry) ! {
+	lu := entry.unit
+	if lu.start_step > 0.0 || lu.end_step < 1.0 {
+		return error('LoRA ${lu.name}: partial step window [${lu.start_step}, ${lu.end_step}] is unsupported without per-step GPU LoRA gating')
+	}
+	if math.abs(f64(lu.text_weight) - f64(lu.weight)) > 1e-6 {
+		for pair in entry.parsed.pairs {
+			if is_te_lora_target_key(pair.target_key) {
+				return error('LoRA ${lu.name}: distinct text_weight (${lu.text_weight}) != weight (${lu.weight}) with text-encoder LoRA pairs is unsupported without a GPU text-encoder LoRA hook')
+			}
+		}
+	}
+}
+
+fn resolve_arch_neg_embedding_patch(reg &EmbeddingRegistry, plan &WorkflowPlan, arch DiffusionArch) !PromptEmbeddingPatch {
+	if plan == unsafe { nil } || reg == unsafe { nil } {
+		return PromptEmbeddingPatch{}
+	}
+	if plan.negative_prompt.trim_space().len == 0 || reg.entries.len == 0 {
+		return PromptEmbeddingPatch{}
+	}
+	return resolve_arch_embedding_patch(reg, plan.negative_prompt, []EmbeddingUnit{}, arch)
+}
+
+fn resolve_gen_color_match_ref(plan &WorkflowPlan) !(bool, DecodedPixels) {
+	if plan == unsafe { nil } {
+		return false, DecodedPixels{}
+	}
+	cm := plan.color_match.trim_space().to_lower()
+	if cm.len == 0 || cm == 'none' {
+		return false, DecodedPixels{}
+	}
+	if cm !in ['histogram', 'stats', 'mkl'] {
+		return error('generate: unsupported color_match mode "${plan.color_match}" (expected histogram, stats, mkl, or none)')
+	}
+	if plan.reference_images_b64.len == 0 || plan.reference_images_b64[0].trim_space().len == 0 {
+		return error('generate: color_match="${cm}" requires at least one image in reference_images_b64')
+	}
+	_, raw := decode_base64_image(plan.reference_images_b64[0])!
+	ref_px := decode_image(raw)!
+	return true, ref_px
+}
+
+fn apply_color_match_encoded(img EncodedImage, ref_px &DecodedPixels, mode string, fmt OutputFormat, comp int, seed i64) !EncodedImage {
+	cm := mode.trim_space().to_lower()
+	mut work_px := decode_image(img.data)!
+	work_px = if cm == 'histogram' {
+		match_color_histogram(&work_px, ref_px, f32(1.0))!
+	} else if cm == 'mkl' {
+		apply_color_match_mkl(&work_px, ref_px, f32(1.0))!
+	} else {
+		match_color_stats(&work_px, ref_px, f32(1.0))!
+	}
+	return encode_image(work_px.pixels, work_px.width, work_px.height, work_px.channels, fmt, comp,
+		seed)
+}
+
+fn run_multi_arch_wired_generate(mut eng DiffusionEngine, model_name string, arch DiffusionArch, is_distilled bool, plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
+	eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
+	if eng.active_multi_rt == unsafe { nil } {
+		return error('${arch.str()} GPU runtime is not loaded for ${model_name}')
+	}
+	mut active_rt := eng.active_multi_rt
+	loras_by_key, loras_flat, overlays, _, emb_patch := resolve_live_lora_and_adapters(mut eng,
+		&eff_plan, arch, &active_rt.backbone_weights, active_rt.stream)!
+	defer {
+		restore_and_free_lycoris_overlays(mut active_rt.backbone_weights, overlays,
+			active_rt.stream)
+		free_live_gpu_lora_temps(loras_flat, active_rt.stream)
+	}
+	neg_emb_patch := resolve_arch_neg_embedding_patch(&eng.embeddings, &eff_plan, arch)!
+	if neg_emb_patch.slices.len > 0 {
+		return error('${arch.str()} GPU runtime: negative_prompt textual inversion triggers (${neg_emb_patch.embedding_names.join(', ')}) require neg_emb_patch support in GpuMultiArchRuntime')
+	}
+	unet_cns := if arch == .sd15 || arch == .sdxl {
+		resolve_live_unet_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan, arch,
+			active_rt.stream)!
+	} else {
+		[]GpuClassicControlNet{}
+	}
+	sd35_cns := if arch == .sd35 {
+		resolve_live_sd35_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan, active_rt.stream)!
+	} else {
+		[]GpuSd35ControlNet{}
+	}
+	qwen_taps := if arch == .flux3_klein {
+		flux3_klein_default_tap_layers.clone()
+	} else {
+		[]int{}
+	}
+	opt_adapters := resolve_live_optional_adapters(&eng, &eff_plan, arch)!
+	multi_cfg := opt_adapters.apply_to_multi_cfg(&GpuMultiArchGenerateConfig{
+			loras_flat:       loras_flat
+			loras_by_key:     loras_by_key
+			sd35_controlnets: sd35_cns
+			unet_controlnets: unet_cns
+			qwen_tap_layers:  qwen_taps
+			is_distilled:     is_distilled
+		})
+	return active_rt.generate_gpu_full(&eff_plan, seed, init_image, eff_mask, control_maps,
+		&emb_patch, &multi_cfg)
 }

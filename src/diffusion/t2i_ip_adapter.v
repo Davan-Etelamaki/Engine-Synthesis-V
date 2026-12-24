@@ -435,7 +435,7 @@ pub fn default_spatial_hint_config() SpatialHintConfig {
 	}
 }
 
-fn resolve_spatial_downsample_flags(cfg SpatialHintConfig) ![]bool {
+fn resolve_spatial_downsample_flags(cfg &SpatialHintConfig) ![]bool {
 	if cfg.channels.len == 0 {
 		return error('spatial hint config channels must not be empty')
 	}
@@ -452,7 +452,7 @@ fn resolve_spatial_downsample_flags(cfg SpatialHintConfig) ![]bool {
 	return cfg.downsample_stages.clone()
 }
 
-fn validate_spatial_hint_config(cfg SpatialHintConfig) ! {
+fn validate_spatial_hint_config(cfg &SpatialHintConfig) ! {
 	if cfg.in_channels <= 0 || cfg.downscale_factor <= 0 || cfg.nums_rb <= 0 || cfg.ksize <= 0
 		|| cfg.ksize % 2 == 0 || cfg.channels.len == 0 {
 		return error('invalid spatial hint config dims')
@@ -503,7 +503,7 @@ pub fn pixel_unshuffle_nchw_f32(x []f32, batch int, channels int, height int, wi
 // load_spatial_hint_adapter_safetensors loads and strictly validates a spatial hint adapter
 // checkpoint accepting both Diffusers (adapter.conv_in / adapter.body.{s}.resnets.{r}.*)
 // and native flat (conv_in / body.{idx}.*) layouts.
-pub fn load_spatial_hint_adapter_safetensors(path string, cfg SpatialHintConfig) !SpatialHintAdapter {
+pub fn load_spatial_hint_adapter_safetensors(path string, cfg &SpatialHintConfig) !SpatialHintAdapter {
 	validate_spatial_hint_config(cfg)!
 	hdr := read_safetensors_header(path)!
 	down_flags := resolve_spatial_downsample_flags(cfg)!
@@ -620,7 +620,7 @@ pub fn load_spatial_hint_adapter_safetensors(path string, cfg SpatialHintConfig)
 		prev_ch = out_ch
 	}
 	return SpatialHintAdapter{
-		config:    cfg
+		config:    *cfg
 		conv_in_w: conv_in_w
 		conv_in_b: conv_in_b
 		stages:    stages
@@ -631,7 +631,7 @@ pub fn load_spatial_hint_adapter_safetensors(path string, cfg SpatialHintConfig)
 // residual stages with FP64 accumulation.
 pub fn spatial_hint_forward_cpu_f32(adapter &SpatialHintAdapter, x []f32, batch int, height int, width int) ![]SpatialHintFeatureMap {
 	cfg := adapter.config
-	validate_spatial_hint_config(cfg)!
+	validate_spatial_hint_config(&cfg)!
 	mut h, mut c, mut hh, mut ww := pixel_unshuffle_nchw_f32(x, batch, cfg.in_channels,
 		height, width, cfg.downscale_factor)!
 	h, hh, ww = adapter_conv2d_f32(h, batch, c, hh, ww, adapter.conv_in_w, adapter.conv_in_b,
@@ -785,7 +785,7 @@ pub fn visual_encoder_forward_cpu_f32(enc &VisualEncoderWeights, image []f32) !(
 
 // load_visual_condition_adapter_safetensors loads either a linear or perceiver-resampler
 // visual condition adapter plus all decoupled K/V cross-attention projection layers.
-pub fn load_visual_condition_adapter_safetensors(path string, cfg VisualProjConfig, expected_kv_layers int) !VisualConditionAdapter {
+pub fn load_visual_condition_adapter_safetensors(path string, cfg &VisualProjConfig, expected_kv_layers int) !VisualConditionAdapter {
 	if cfg.clip_dim <= 0 || cfg.cross_attn_dim <= 0 || cfg.num_tokens <= 0
 		|| expected_kv_layers <= 0 || !is_finite_f32(cfg.eps) || cfg.eps <= 0.0 {
 		return error('invalid visual condition adapter config')
@@ -898,7 +898,7 @@ pub fn load_visual_condition_adapter_safetensors(path string, cfg VisualProjConf
 		kv_layers << VisualCrossAttnKvLayer{ layer_key: lkey, to_k_w: kw, to_v_w: vw }
 	}
 	return VisualConditionAdapter{
-		proj_config:      cfg
+		proj_config:      *cfg
 		proj_w:           proj_w
 		proj_b:           proj_b
 		proj_norm_w:      proj_norm_w
@@ -1106,7 +1106,7 @@ pub fn load_control_rank_adapter_safetensors_with_strides(path string, expected_
 		if pair.rank <= 0 || pair.in_dim <= 0 || pair.out_dim <= 0 {
 			return error('load_control_rank_adapter_safetensors: invalid dims for ${pair.target_key}')
 		}
-		a_vals, b_vals := load_lora_weights_f32_pair(path, pair)!
+		a_vals, b_vals := load_lora_weights_f32_pair(path, &pair)!
 		lora_layers[pair.target_key] = RuntimeLoraLayer{
 			a_weights: a_vals
 			b_weights: b_vals

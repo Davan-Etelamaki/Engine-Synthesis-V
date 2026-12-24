@@ -99,7 +99,9 @@ fn scan_nested_manifest_models(mut eng DiffusionEngine, mut live_names map[strin
 				supports_rgba:       arch.supports_rgba()
 				supports_edit:       true
 				supports_controlnet: true
-			}) or {}
+			}) or {
+				errs << 'pipeline registration failed for ${name}: ${err}'
+			}
 			discovered++
 		}
 	}
@@ -141,7 +143,7 @@ fn inspect_exl3_model_dir(model_dir string, arch DiffusionArch) !int {
 			for d in descs {
 				keys << d.name
 			}
-			flux3_klein_validate_exl3_manifest(keys, cfg)!
+			flux3_klein_validate_exl3_manifest(keys, &cfg)!
 			pairs := flux3_klein_flow_map_sigmas(cfg.default_steps, cfg.default_shift)!
 			if pairs.len == 0 { return error('flux3_klein flow-map schedule is empty') }
 		}
@@ -204,7 +206,7 @@ fn inspect_lora_safetensors_header(path string, name string, arch DiffusionArch,
 			return error('failed to remap lora key ${pair.target_key} for ${arch.str()}')
 		}
 		if verify_payloads {
-			_, _ := load_lora_weights_f32_pair(path, pair)!
+			_, _ := load_lora_weights_f32_pair(path, &pair)!
 		}
 		mapped++
 	}
@@ -574,11 +576,11 @@ fn build_clip_t5_preset_configs() (ClipEncoderConfig, ClipEncoderConfig, T5Encod
 
 // wire_qwen_runtime_pipeline constructs and registers a QwenImagePipeline with
 // optional LoRA stacks, ControlNet adapters, and shared embedding registry.
-fn wire_qwen_runtime_pipeline(mut eng DiffusionEngine, model_name string, arch DiffusionArch, te_cfg QwenTextEncoderConfig, te_w QwenTextEncoderWeights, dit_cfg QwenDitConfig, dit_w QwenDitWeights, vae_cfg QwenVaeConfig, vae_w QwenVaeWeights, loras map[string]map[string][]RuntimeLoraLayer, adapters []ControlAdapter, emb_reg EmbeddingRegistry) ! {
+fn wire_qwen_runtime_pipeline(mut eng DiffusionEngine, model_name string, arch DiffusionArch, te_cfg &QwenTextEncoderConfig, te_w QwenTextEncoderWeights, dit_cfg &QwenDitConfig, dit_w &QwenDitWeights, vae_cfg &QwenVaeConfig, vae_w &QwenVaeWeights, loras map[string]map[string][]RuntimeLoraLayer, adapters []ControlAdapter, emb_reg EmbeddingRegistry) ! {
 	te := new_qwen_text_encoder(te_cfg, te_w)!
 	dit := new_qwen21_dit(dit_cfg, dit_w)!
 	vae := new_qwen21_vae(vae_cfg, vae_w, 512, 64, .cosine, false)!
-	mut pipe := new_qwen_image_pipeline(arch, te, dit, vae, eng.residency, true)!
+	mut pipe := new_qwen_image_pipeline(arch, te, dit, vae, &eng.residency, true)!
 	pipe.set_embedding_registry(emb_reg)
 	for lname, lmap in loras {
 		pipe.register_lora(lname, lmap)!
@@ -591,19 +593,19 @@ fn wire_qwen_runtime_pipeline(mut eng DiffusionEngine, model_name string, arch D
 
 // wire_flux_runtime_backend constructs a FluxPipeline and registers a backend
 // handler dispatching txt2img, img2img, inpaint, and hires_refine stages.
-fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch DiffusionArch, distilled bool, flux_w FluxModelWeights, clip_w ClipTextWeights, t5_w T5TextWeights, vae_w VaeKlWeights, bpe_tok &tokenizer.BpeTokenizer, uni_tok &tokenizer.UnigramTokenizer) ! {
+fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch DiffusionArch, distilled bool, flux_w &FluxModelWeights, clip_w ClipTextWeights, t5_w T5TextWeights, vae_w &VaeKlWeights, bpe_tok &tokenizer.BpeTokenizer, uni_tok &tokenizer.UnigramTokenizer) ! {
 	f_cfg := build_arch_flux_config(arch, distilled)!
-	model_v := new_flux_model(f_cfg, flux_w)!
+	model_v := new_flux_model(&f_cfg, flux_w)!
 	model := &FluxModel{ ...model_v }
 	c_cfg, _, t_cfg := build_clip_t5_preset_configs()
-	mut clip_v := new_clip_encoder(c_cfg, clip_w)!
+	mut clip_v := new_clip_encoder(&c_cfg, clip_w)!
 	clip_v.set_bpe_tokenizer(bpe_tok)
 	clip_enc := &ClipTextEncoder{ ...clip_v }
-	mut t5_v := new_t5_encoder(t_cfg, t5_w)!
+	mut t5_v := new_t5_encoder(&t_cfg, t5_w)!
 	t5_v.set_unigram_tokenizer(uni_tok)
 	t5_enc := &T5TextEncoder{ ...t5_v }
 	v_cfg := build_arch_vae_kl_config(arch)!
-	vae_v := new_autoencoder_kl(v_cfg, vae_w)!
+	vae_v := new_autoencoder_kl(&v_cfg, vae_w)!
 	vae := &AutoencoderKL{ ...vae_v }
 	mut pipe := FluxPipeline{
 		model:    model
@@ -641,7 +643,7 @@ fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch Di
 			}
 			last_img = match st.kind {
 				.txt2img {
-					pipe.generate_txt2img(req, &empty_loras, []FluxControlInput{}, &clip_patch,
+					pipe.generate_txt2img(&req, &empty_loras, []FluxControlInput{}, &clip_patch,
 						&t5_patch)!
 				}
 				.img2img {
@@ -651,7 +653,7 @@ fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch Di
 						strength:     strength
 						mask_feather: mask_feather
 					}
-					pipe.generate_img2img(edit_req, &empty_loras, []FluxControlInput{},
+					pipe.generate_img2img(&edit_req, &empty_loras, []FluxControlInput{},
 						&clip_patch, &t5_patch)!
 				}
 				.inpaint {
@@ -661,11 +663,11 @@ fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch Di
 						strength:     strength
 						mask_feather: mask_feather
 					}
-					pipe.generate_inpaint(edit_req, &empty_loras, []FluxControlInput{},
+					pipe.generate_inpaint(&edit_req, &empty_loras, []FluxControlInput{},
 						&clip_patch, &t5_patch)!
 				}
 				.hires_refine, .upscale {
-					pipe.generate_hires_refine(req, st.width, st.height, st.steps, st.denoise,
+					pipe.generate_hires_refine(&req, st.width, st.height, st.steps, st.denoise,
 						&empty_loras, []FluxControlInput{}, &clip_patch, &t5_patch)!
 				}
 			}
@@ -682,7 +684,7 @@ fn wire_flux_runtime_backend(mut eng DiffusionEngine, model_name string, arch Di
 // validate_flux3_klein_cpu_contract enforces fail-fast weight and flow-map
 // schedule checks for FLUX.3 Klein on CPU-only builds without registering a
 // fake backend.
-fn validate_flux3_klein_cpu_contract(cfg Flux3KleinConfig, weights Flux3KleinWeights) ! {
+fn validate_flux3_klein_cpu_contract(cfg &Flux3KleinConfig, weights &Flux3KleinWeights) ! {
 	model := new_flux3_klein_model(cfg, weights)!
 	pairs := flux3_klein_flow_map_sigmas(cfg.default_steps, cfg.default_shift)!
 	if pairs.len == 0 {
@@ -854,7 +856,7 @@ fn find_lycoris_base_key(w &GpuModelWeights, mapped_key string, target_key strin
 	return ''
 }
 
-fn apply_lycoris_gpu_overlay(mut w GpuModelWeights, path string, pair LoraPair, mapped_key string, strength f32, stream cuda.Stream, mut overlays []LycorisGpuOverlay) ! {
+fn apply_lycoris_gpu_overlay(mut w GpuModelWeights, path string, pair &LoraPair, mapped_key string, strength f32, stream cuda.Stream, mut overlays []LycorisGpuOverlay) ! {
 	base_key := find_lycoris_base_key(&w, mapped_key, pair.target_key)
 	if base_key.len == 0 {
 		return error('LyCORIS ${pair.format.str()} target ${mapped_key} (${pair.target_key}) has no dense base weight in active backbone')
@@ -954,9 +956,10 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 			}
 		}
 	}
-	// Pin every active LoRA and Control-LoRA key in this request so LRU eviction cannot UAF.
+	// Pin every active LoRA (top-level + per-stage) and Control-LoRA key so LRU eviction cannot UAF.
+	eff_loras := collect_effective_plan_loras(plan)
 	mut pinned := map[string]bool{}
-	for lu in plan.loras {
+	for lu in eff_loras {
 		if lu.weight != 0.0 {
 			pinned[lu.name.trim_space()] = true
 		}
@@ -988,9 +991,15 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 		}
 	}
 	// Pre-compute max shared_tmp_bytes across ALL active LoRAs before allocating shared_tmp.
-	resolved_loras, max_shared_tmp_bytes := prepare_live_lora_entries(eng, plan.loras, max_rows) or {
+	resolved_loras, max_shared_tmp_bytes := prepare_live_lora_entries(eng, eff_loras, max_rows) or {
 		cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 		return err
+	}
+	for entry in resolved_loras {
+		validate_lora_unit_runtime_support(entry) or {
+			cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
+			return err
+		}
 	}
 	validate_resolved_lora_compat(resolved_loras, arch, bb_opt) or {
 		cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
@@ -1030,7 +1039,7 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 					free_live_gpu_lora_temps(acc.flat, stream)
 					return error('LoRA ${lora_key} uses ${pair.format.str()} format; active dense backbone weights required')
 				}
-				apply_lycoris_gpu_overlay(mut bb_mut, found_path, pair, mapped_key,
+				apply_lycoris_gpu_overlay(mut bb_mut, found_path, &pair, mapped_key,
 					resolve_lora_block_gain(&lu, mapped_key, total_blocks), stream, mut acc.overlays) or {
 					cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 					return err
@@ -1085,7 +1094,7 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 		cuda.free_device(shared_tmp)
 		shared_tmp = unsafe { nil }
 	}
-	emb_patch := if plan.embeddings.len > 0 {
+	emb_patch := if plan.embeddings.len > 0 || eng.embeddings.entries.len > 0 {
 		resolve_arch_embedding_patch(&eng.embeddings, plan.prompt, plan.embeddings, arch) or {
 			cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 			return err
@@ -1164,34 +1173,18 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 			target_arch := part.arch
 			is_distilled := (target_arch == .sdxl || target_arch == .sd15) && (is_distilled_diffusion_model(model_name) || is_distilled_diffusion_model(path))
 			gen_fn := fn [mut eng, model_name, target_arch, is_distilled] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
-				eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
-				if eng.active_multi_rt != unsafe { nil } {
-					mut active_rt := eng.active_multi_rt
-					loras_by_key, loras_flat, overlays, _, emb_patch := resolve_live_lora_and_adapters(mut eng,
-						&eff_plan, target_arch, &active_rt.backbone_weights, active_rt.stream)!
-					defer {
-						restore_and_free_lycoris_overlays(mut active_rt.backbone_weights,
-							overlays, active_rt.stream)
-						free_live_gpu_lora_temps(loras_flat, active_rt.stream)
-					}
-					unet_cns := if target_arch == .sd15 || target_arch == .sdxl {
-						resolve_live_unet_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan,
-							target_arch, active_rt.stream)!
-					} else {
-						[]GpuClassicControlNet{}
-					}
-					opt_adapters := resolve_live_optional_adapters(&eng, &eff_plan, target_arch)!
-					active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check, bridge_step_progress_cb(eng.progress_cb))
-					defer { active_rt.set_run_callbacks(unsafe { nil }, unsafe { nil }, unsafe { nil }) }
-					return active_rt.generate_gpu_full(eff_plan, seed, init_image, eff_mask, control_maps,
-						&emb_patch, opt_adapters.apply_to_multi_cfg(GpuMultiArchGenerateConfig{
-							loras_flat:       loras_flat
-							loras_by_key:     loras_by_key
-							unet_controlnets: unet_cns
-							is_distilled:     is_distilled
-						}))
+				if eng.active_multi_rt == unsafe { nil } {
+					return error('${target_arch.str()} GPU runtime is not loaded for ${model_name}')
 				}
-				return error('${target_arch.str()} GPU runtime is not loaded for ${model_name}')
+				mut active_rt := eng.active_multi_rt
+				active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check,
+					bridge_step_progress_cb(eng.progress_cb))
+				defer {
+					active_rt.set_run_callbacks(unsafe { nil }, unsafe { nil }, unsafe { nil })
+				}
+				return run_multi_arch_wired_generate(mut eng, model_name, target_arch,
+					is_distilled, &plan, seed, init_image, mask, control_maps, strength,
+					mask_feather)
 			}
 			eng.register_backend(model_name, RegisteredBackend{
 				arch:        part.arch
@@ -1246,7 +1239,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 				}
 				eng.active_gpu_backend_model = model_name
 				gen_fn := fn [mut eng, model_name, arch] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
-					eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
+					eff_plan, eff_mask := prepare_wired_edit_args(&plan, init_image, mask, strength, mask_feather)!
 					if eng.active_qwen_rt != unsafe { nil } {
 						mut active_rt := eng.active_qwen_rt
 						ctrl_flat := bind_qwen_control_lora(mut eng, mut active_rt, &eff_plan,
@@ -1268,7 +1261,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 							active_rt.progress_cb = unsafe { nil }
 						}
 						return run_qwen_wired_generate(mut eng, mut active_rt, model_name, arch,
-							eff_plan, seed, init_image, eff_mask, control_maps)
+							&eff_plan, seed, init_image, eff_mask, control_maps)
 					}
 					return error('qwen GPU runtime is not loaded for ${model_name}')
 				}
@@ -1308,40 +1301,17 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 				eng.active_gpu_backend_model = model_name
 				is_distilled := (arch == .sdxl || arch == .sd15) && (is_distilled_diffusion_model(model_name) || is_distilled_diffusion_model(path))
 				gen_fn := fn [mut eng, model_name, arch, is_distilled] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
-					eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
-					if eng.active_multi_rt != unsafe { nil } {
-						mut active_rt := eng.active_multi_rt
-						loras_by_key, loras_flat, overlays, _, emb_patch := resolve_live_lora_and_adapters(mut eng,
-							&eff_plan, arch, &active_rt.backbone_weights, active_rt.stream)!
-						defer {
-							restore_and_free_lycoris_overlays(mut active_rt.backbone_weights,
-								overlays, active_rt.stream)
-							free_live_gpu_lora_temps(loras_flat, active_rt.stream)
-						}
-						unet_cns := if arch == .sd15 || arch == .sdxl {
-							resolve_live_unet_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan,
-								arch, active_rt.stream)!
-						} else {
-							[]GpuClassicControlNet{}
-						}
-						qwen_taps := if arch == .flux3_klein {
-							flux3_klein_default_tap_layers.clone()
-						} else {
-							[]int{}
-						}
-						opt_adapters := resolve_live_optional_adapters(&eng, &eff_plan, arch)!
-						active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check, bridge_step_progress_cb(eng.progress_cb))
-						defer { active_rt.set_run_callbacks(unsafe { nil }, unsafe { nil }, unsafe { nil }) }
-						return active_rt.generate_gpu_full(eff_plan, seed, init_image, eff_mask, control_maps,
-							&emb_patch, opt_adapters.apply_to_multi_cfg(GpuMultiArchGenerateConfig{
-								loras_flat:       loras_flat
-								loras_by_key:     loras_by_key
-								unet_controlnets: unet_cns
-								qwen_tap_layers:  qwen_taps
-								is_distilled:     is_distilled
-							}))
+					if eng.active_multi_rt == unsafe { nil } {
+						return error('${arch.str()} GPU runtime is not loaded for ${model_name}')
 					}
-					return error('${arch.str()} GPU runtime is not loaded for ${model_name}')
+					mut active_rt := eng.active_multi_rt
+					active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check,
+						bridge_step_progress_cb(eng.progress_cb))
+					defer {
+						active_rt.set_run_callbacks(unsafe { nil }, unsafe { nil }, unsafe { nil })
+					}
+					return run_multi_arch_wired_generate(mut eng, model_name, arch, is_distilled,
+						&plan, seed, init_image, mask, control_maps, strength, mask_feather)
 				}
 				eng.register_backend(model_name, RegisteredBackend{
 					arch:        arch
@@ -1366,9 +1336,9 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 				te_cfg := load_qwen_text_encoder_config_local(te_dir, .exl3)!
 				dit_cfg := qwen_dit_preset(arch)!
 				vae_cfg := load_qwen21_vae_config_local(vae_dir)!
-				wire_qwen_runtime_pipeline(mut eng, model_name, arch, te_cfg,
-					QwenTextEncoderWeights{}, dit_cfg, QwenDitWeights{}, vae_cfg,
-					QwenVaeWeights{}, map[string]map[string][]RuntimeLoraLayer{},
+				wire_qwen_runtime_pipeline(mut eng, model_name, arch, &te_cfg,
+					QwenTextEncoderWeights{}, &dit_cfg, &QwenDitWeights{}, &vae_cfg,
+					&QwenVaeWeights{}, map[string]map[string][]RuntimeLoraLayer{},
 					[]ControlAdapter{}, eng.embeddings)!
 			}
 			.flux1, .flux2 {
@@ -1382,12 +1352,12 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 				bpe_tok := &tokenizer.BpeTokenizer{ ...bpe_v }
 				uni_tok := &tokenizer.UnigramTokenizer{ ...uni_v }
 				distilled := model_name.to_lower().contains('schnell')
-				wire_flux_runtime_backend(mut eng, model_name, arch, distilled, FluxModelWeights{},
-					ClipTextWeights{}, T5TextWeights{}, VaeKlWeights{}, bpe_tok, uni_tok)!
+				wire_flux_runtime_backend(mut eng, model_name, arch, distilled, &FluxModelWeights{},
+					ClipTextWeights{}, T5TextWeights{}, &VaeKlWeights{}, bpe_tok, uni_tok)!
 			}
 			.flux3_klein {
 				cfg := flux3_klein_default_config()
-				validate_flux3_klein_cpu_contract(cfg, Flux3KleinWeights{})!
+				validate_flux3_klein_cpu_contract(&cfg, &Flux3KleinWeights{})!
 			}
 			.sd35 {
 				cfg := build_arch_sd35_config('large')!
@@ -1406,7 +1376,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 						for st in plan.stages {
 							mut cns := []Sd35ControlNet{}
 							for cu in st.controlnets {
-								cns << init_sd35_controlnet_deterministic(cfg, cu.model, u64(seed),
+								cns << init_sd35_controlnet_deterministic(&cfg, cu.model, u64(seed),
 									1, 1.0)!
 							}
 							pipe := Sd35Pipeline{
@@ -1414,7 +1384,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								controlnets: cns
 								rescale_phi: plan.rescale_phi
 							}
-							res := run_sd35_denoising(&pipe, Sd35DenoiseParams{
+							res := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
 								width:     st.width
 								height:    st.height
 								steps:     st.steps
@@ -1448,7 +1418,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 						for st in plan.stages {
 							mut cns := []ClassicControlNet{}
 							for cu in st.controlnets {
-								cns << init_classic_controlnet_deterministic(cfg, cu.model,
+								cns << init_classic_controlnet_deterministic(&cfg, cu.model,
 									u64(seed), [1], 1.0)!
 							}
 							pipe := SdUnetPipeline{
@@ -1456,7 +1426,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								controlnets: cns
 								rescale_phi: plan.rescale_phi
 							}
-							res := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+							res := run_sd_unet_denoising(&pipe, &SdUnetDenoiseParams{
 								width:     st.width
 								height:    st.height
 								steps:     st.steps

@@ -195,7 +195,7 @@ fn adapter_gpu_conv2d_cached_bf16(mut scope GpuBufScope, d_x voidptr, pair Adapt
 // upload_spatial_hint_gpu_weights pre-uploads all SpatialHintAdapter weights and biases as
 // resident BF16 device buffers with a single batch stream synchronization.
 pub fn upload_spatial_hint_gpu_weights(adapter &SpatialHintAdapter, stream cuda.Stream) !SpatialHintGpuWeights {
-	validate_spatial_hint_config(adapter.config)!
+	validate_spatial_hint_config(&adapter.config)!
 	if adapter.conv_in_w.len == 0 || adapter.conv_in_b.len == 0 {
 		return error('upload_spatial_hint_gpu_weights: empty conv_in weights')
 	}
@@ -323,7 +323,7 @@ fn validate_spatial_hint_gpu_weights(adapter &SpatialHintAdapter, cached &Spatia
 // resident BF16 device weights with zero per-forward weight conversions or weight H2D syncs.
 pub fn spatial_hint_forward_cached_gpu_bf16(adapter &SpatialHintAdapter, cached &SpatialHintGpuWeights, x []f32, batch int, height int, width int, d_nonfinite &int, stream cuda.Stream) ![]SpatialHintFeatureMap {
 	cfg := adapter.config
-	validate_spatial_hint_config(cfg)!
+	validate_spatial_hint_config(&cfg)!
 	validate_spatial_hint_gpu_weights(adapter, cached)!
 	if d_nonfinite == unsafe { nil } {
 		return error('spatial_hint_forward_cached_gpu_bf16: d_nonfinite must be non-nil')

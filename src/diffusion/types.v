@@ -684,7 +684,7 @@ pub fn default_union_cn_preset(mode string) (f32, f32, f32) {
 	}
 }
 
-fn validate_controlnet(c ControlNetUnit) ! {
+fn validate_controlnet(c &ControlNetUnit) ! {
 	if !c.enabled {
 		return
 	}
@@ -892,7 +892,7 @@ pub fn (req &ImageGenRequest) validate(arch DiffusionArch) ! {
 		}
 	}
 	for c in req.controlnets {
-		validate_controlnet(c)!
+		validate_controlnet(&c)!
 	}
 	for a in req.t2i_adapters {
 		validate_adapter_spec(a, 't2i_adapter')!
@@ -923,7 +923,7 @@ pub fn (req &ImageGenRequest) validate(arch DiffusionArch) ! {
 			validate_lora(l)!
 		}
 		for c in st.controlnets {
-			validate_controlnet(c)!
+			validate_controlnet(&c)!
 		}
 	}
 }

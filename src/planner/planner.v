@@ -401,7 +401,10 @@ pub fn plan_host_memory_from_meminfo(meminfo_text string, vram_gib f64, ple_file
 
 // Rolemem PLE-aware MemAvailable accounting + GPU-parametric prefill row tiling.
 pub fn plan_host_memory(vram_gib f64, ple_file_bytes u64) HostMemoryPlan {
-	meminfo := os.read_file('/proc/meminfo') or { '' }
+	meminfo := os.read_file('/proc/meminfo') or {
+		eprintln('[planner] WARN: failed to read /proc/meminfo: ${err}')
+		''
+	}
 	return plan_host_memory_from_meminfo(meminfo, vram_gib, ple_file_bytes)
 }
 

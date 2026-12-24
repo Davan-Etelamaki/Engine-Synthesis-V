@@ -3,7 +3,7 @@ module model
 import cuda
 import kv as kvmod
 
-fn (m &Qwen4ExpModel) run_linear_on_stream(x voidptr, t LinearTensor, y voidptr, rows int, k_dim int, n_dim int, stream cuda.Stream) int {
+fn (m &Qwen4ExpModel) run_linear_on_stream(x voidptr, t &LinearTensor, y voidptr, rows int, k_dim int, n_dim int, stream cuda.Stream) int {
 	if t.w == unsafe { nil } {
 		return cuda.es_err_invalid_arg
 	}
@@ -29,7 +29,7 @@ fn (m &Qwen4ExpModel) run_linear_on_stream(x voidptr, t LinearTensor, y voidptr,
 	return cuda.gemv_nvfp4(x, t.w, t.sc, t.global_sc, y, i32(rows), i32(k_dim), i32(n_dim), stream)
 }
 
-fn (m &Qwen4ExpModel) has_trained_qsa_indexer(lw LayerRuntimeWeights) bool {
+fn (m &Qwen4ExpModel) has_trained_qsa_indexer(lw &LayerRuntimeWeights) bool {
 	return lw.idx_q_proj != unsafe { nil } && lw.idx_k_proj != unsafe { nil }
 }
 
@@ -37,7 +37,7 @@ fn (mut m Qwen4ExpModel) any_trained_qsa_indexer() bool {
 	if !m.qsa_indexer_checked {
 		mut found := false
 		for lw_chk in m.layer_weights {
-			if m.has_trained_qsa_indexer(lw_chk) {
+			if m.has_trained_qsa_indexer(&lw_chk) {
 				found = true
 				break
 			}
@@ -48,7 +48,7 @@ fn (mut m Qwen4ExpModel) any_trained_qsa_indexer() bool {
 	return m.qsa_indexer_present
 }
 
-fn (mut m Qwen4ExpModel) run_qsa_trained_indexer_step(lw LayerRuntimeWeights, q_idx voidptr, k_src voidptr, k_blocks voidptr, out_block_ids &i32, out_scores &f32, hot_page_recency &i32, num_tokens int, num_blocks int, top_k int, page_blocks int, token_pos int) ! {
+fn (mut m Qwen4ExpModel) run_qsa_trained_indexer_step(lw &LayerRuntimeWeights, q_idx voidptr, k_src voidptr, k_blocks voidptr, out_block_ids &i32, out_scores &f32, hot_page_recency &i32, num_tokens int, num_blocks int, top_k int, page_blocks int, token_pos int) ! {
 	idx_heads := if m.manifest.cfg.indexer_n_heads > 0 { m.manifest.cfg.indexer_n_heads } else { 4 }
 	idx_dim := if m.manifest.cfg.indexer_head_dim > 0 {
 		m.manifest.cfg.indexer_head_dim
@@ -86,7 +86,7 @@ pub fn (mut m Qwen4ExpModel) run_specache_proxy_score_step(q_buf voidptr, codes_
 	return true
 }
 
-fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, qsa_n int, slot0 int, bsz int, rows int, extra_tokens int, kv_len int, start_pos int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, use_indexed_kv bool, uniprefill_probe bool, d_tree_mask &u16, desc_ptr &C.EsGraphDesc, out_buf voidptr, slot_ids []i32, positions []i32) ! {
+fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw &LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, qsa_n int, slot0 int, bsz int, rows int, extra_tokens int, kv_len int, start_pos int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, use_indexed_kv bool, uniprefill_probe bool, d_tree_mask &u16, desc_ptr &C.EsGraphDesc, out_buf voidptr, slot_ids []i32, positions []i32) ! {
 	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
 		return
 	}
@@ -121,7 +121,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 			cuda.set_prefill_nvfp4_enabled(0)
 		}
 		if has_sigmoid_gate && lw.q_out_dim == 2 * q_dim {
-			rc_q := m.run_linear(m.act.normed, lw.q_lin, m.act.gate_buf, rows, hidden_dim, 2 * q_dim)
+			rc_q := m.run_linear(m.act.normed, &lw.q_lin, m.act.gate_buf, rows, hidden_dim, 2 * q_dim)
 			if rc_q != 0 {
 				if qkv_fp16_override {
 					cuda.set_prefill_nvfp4_enabled(1)
@@ -141,7 +141,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				gate_in_up_buf = true
 			}
 		} else {
-			rc_q := m.run_linear(m.act.normed, lw.q_lin, m.act.q_buf, rows, hidden_dim, q_dim)
+			rc_q := m.run_linear(m.act.normed, &lw.q_lin, m.act.q_buf, rows, hidden_dim, q_dim)
 			if rc_q != 0 {
 				if qkv_fp16_override {
 					cuda.set_prefill_nvfp4_enabled(1)
@@ -149,14 +149,14 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				return error('${layer_label} q_proj failed: rc=${rc_q}')
 			}
 		}
-		rc_k := m.run_linear(m.act.normed, lw.k_lin, m.act.k_buf, rows, hidden_dim, kv_dim)
+		rc_k := m.run_linear(m.act.normed, &lw.k_lin, m.act.k_buf, rows, hidden_dim, kv_dim)
 		if rc_k != 0 {
 			if qkv_fp16_override {
 				cuda.set_prefill_nvfp4_enabled(1)
 			}
 			return error('${layer_label} k_proj failed: rc=${rc_k}')
 		}
-		rc_v := m.run_linear(m.act.normed, lw.v_lin, m.act.v_buf, rows, hidden_dim, kv_dim)
+		rc_v := m.run_linear(m.act.normed, &lw.v_lin, m.act.v_buf, rows, hidden_dim, kv_dim)
 		if qkv_fp16_override {
 			cuda.set_prefill_nvfp4_enabled(1)
 		}
@@ -868,7 +868,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 		rc_o := if o_pre_rotated {
 			cuda.gemv_exl3_had(o_in, lw.o_lin.w, unsafe { nil }, lw.o_lin.svh, o_work_x, o_out_buf, i32(rows), i32(q_dim), i32(hidden_dim), i32(lw.o_lin.bpw), i32(lw.o_lin.cb), attn_stream)
 		} else {
-			m.run_linear_on_stream(o_in, lw.o_lin, o_out_buf, rows, q_dim, hidden_dim, attn_stream)
+			m.run_linear_on_stream(o_in, &lw.o_lin, o_out_buf, rows, q_dim, hidden_dim, attn_stream)
 		}
 		if rc_o != 0 {
 			return error('${layer_label} o_proj failed: rc=${rc_o}')
@@ -951,7 +951,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 	}
 }
 
-fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, shared_inter_dim int, num_experts int, top_k int, prune f32, is_prefill bool) ! {
+fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, shared_inter_dim int, num_experts int, top_k int, prune f32, is_prefill bool) ! {
 	if m.act.normed == unsafe { nil } || m.act.moe_out == unsafe { nil } {
 		return
 	}
@@ -1029,7 +1029,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 			rc_sg := if !is_prefill && rows == 1 && !lw.sg_lin.is_exl3 && lw.sg_lin.sc == unsafe { nil } && shared_inter_dim <= 2048 {
 				cuda.moe_expdec_smem_f16(m.act.gate_buf, m.act.normed, lw.sg_lin.w, rows, hidden_dim, shared_inter_dim, voidptr(sh_stream))
 			} else {
-				m.run_linear_on_stream(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, shared_inter_dim, sh_stream)
+				m.run_linear_on_stream(m.act.normed, &lw.sg_lin, m.act.gate_buf, rows, hidden_dim, shared_inter_dim, sh_stream)
 			}
 			if rc_sg != 0 {
 				return error('${layer_label} shared_expert.gate_proj failed: rc=${rc_sg}')
@@ -1040,7 +1040,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 					return error('${layer_label} lora shared_expert.gate_proj failed: rc=${rc_lsg}')
 				}
 			}
-			rc_su := m.run_linear_on_stream(m.act.normed, lw.su_lin, m.act.up_buf, rows, hidden_dim, shared_inter_dim, sh_stream)
+			rc_su := m.run_linear_on_stream(m.act.normed, &lw.su_lin, m.act.up_buf, rows, hidden_dim, shared_inter_dim, sh_stream)
 			if rc_su != 0 {
 				return error('${layer_label} shared_expert.up_proj failed: rc=${rc_su}')
 			}
@@ -1054,7 +1054,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 			if rc_sw != 0 {
 				return error('${layer_label} shared_expert swiglu_f16 failed: rc=${rc_sw}')
 			}
-			rc_sd := m.run_linear_on_stream(m.act.shared_inter_buf, lw.sd_lin, m.act.shared_out_buf, rows, shared_inter_dim, hidden_dim, sh_stream)
+			rc_sd := m.run_linear_on_stream(m.act.shared_inter_buf, &lw.sd_lin, m.act.shared_out_buf, rows, shared_inter_dim, hidden_dim, sh_stream)
 			if rc_sd != 0 {
 				return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}')
 			}

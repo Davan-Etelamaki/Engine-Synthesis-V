@@ -62,10 +62,10 @@ fn test_controlnet_guidance_window_and_mode_curves() {
 		guidance_end:   0.8
 		control_mode:   .balanced
 	}
-	assert controlnet_effective_weight(bal, 0.1, 0, 8) == 0.0
-	assert controlnet_effective_weight(bal, 0.9, 4, 8) == 0.0
-	assert math.abs(controlnet_effective_weight(bal, 0.5, 0, 8) - 1.0) < 1e-6
-	assert math.abs(controlnet_effective_weight(bal, 0.5, 7, 8) - 1.0) < 1e-6
+	assert controlnet_effective_weight(&bal, 0.1, 0, 8) == 0.0
+	assert controlnet_effective_weight(&bal, 0.9, 4, 8) == 0.0
+	assert math.abs(controlnet_effective_weight(&bal, 0.5, 0, 8) - 1.0) < 1e-6
+	assert math.abs(controlnet_effective_weight(&bal, 0.5, 7, 8) - 1.0) < 1e-6
 
 	cp := ControlNetUnit{
 		model:          'c2'
@@ -75,8 +75,8 @@ fn test_controlnet_guidance_window_and_mode_curves() {
 		guidance_end:   1.0
 		control_mode:   .control_priority
 	}
-	cp_early := controlnet_effective_weight(cp, 0.5, 0, 9)
-	cp_late := controlnet_effective_weight(cp, 0.5, 8, 9)
+	cp_early := controlnet_effective_weight(&cp, 0.5, 0, 9)
+	cp_late := controlnet_effective_weight(&cp, 0.5, 8, 9)
 	assert cp_late > cp_early
 	assert math.abs(cp_early - 1.0) < 1e-6
 	assert math.abs(cp_late - 1.35) < 1e-6
@@ -89,8 +89,8 @@ fn test_controlnet_guidance_window_and_mode_curves() {
 		guidance_end:   1.0
 		control_mode:   .prompt_priority
 	}
-	pp_early := controlnet_effective_weight(pp, 0.5, 0, 9)
-	pp_late := controlnet_effective_weight(pp, 0.5, 8, 9)
+	pp_early := controlnet_effective_weight(&pp, 0.5, 0, 9)
+	pp_late := controlnet_effective_weight(&pp, 0.5, 8, 9)
 	assert pp_early < pp_late
 	assert math.abs(pp_early - 0.25) < 1e-6
 	assert math.abs(pp_late - 1.0) < 1e-6
@@ -278,12 +278,12 @@ fn test_controlnet_timestep_curves_and_budget() {
 		guidance_end:   0.8
 		timestep_curve: .step
 	}
-	assert controlnet_timestep_envelope(u_step, 0.19) == 0.0
-	assert controlnet_timestep_envelope(u_step, 0.20) == 1.0
-	assert controlnet_timestep_envelope(u_step, 0.50) == 1.0
-	assert controlnet_timestep_envelope(u_step, 0.80) == 1.0
-	assert controlnet_timestep_envelope(u_step, 0.81) == 0.0
-	assert math.abs(controlnet_effective_weight(u_step, 0.5, 0, 8) - 0.8) < 1e-6
+	assert controlnet_timestep_envelope(&u_step, 0.19) == 0.0
+	assert controlnet_timestep_envelope(&u_step, 0.20) == 1.0
+	assert controlnet_timestep_envelope(&u_step, 0.50) == 1.0
+	assert controlnet_timestep_envelope(&u_step, 0.80) == 1.0
+	assert controlnet_timestep_envelope(&u_step, 0.81) == 0.0
+	assert math.abs(controlnet_effective_weight(&u_step, 0.5, 0, 8) - 0.8) < 1e-6
 
 	// Cosine taper without explicit ramps tapers smoothly from 1.0 to 0.0.
 	u_cos := ControlNetUnit{
@@ -294,10 +294,10 @@ fn test_controlnet_timestep_curves_and_budget() {
 		guidance_end:   1.0
 		timestep_curve: .cosine_taper
 	}
-	assert math.abs(controlnet_timestep_envelope(u_cos, 0.0) - 1.0) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_cos, 0.5) - 0.5) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_cos, 1.0) - 0.0) < 1e-6
-	assert controlnet_timestep_envelope(u_cos, 0.25) > controlnet_timestep_envelope(u_cos, 0.75)
+	assert math.abs(controlnet_timestep_envelope(&u_cos, 0.0) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_cos, 0.5) - 0.5) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_cos, 1.0) - 0.0) < 1e-6
+	assert controlnet_timestep_envelope(&u_cos, 0.25) > controlnet_timestep_envelope(&u_cos, 0.75)
 
 	// Cosine taper with ramp_in / ramp_out.
 	u_cos_r := ControlNetUnit{
@@ -310,9 +310,9 @@ fn test_controlnet_timestep_curves_and_budget() {
 		ramp_in:        0.2
 		ramp_out:       0.2
 	}
-	assert math.abs(controlnet_timestep_envelope(u_cos_r, 0.0)) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_cos_r, 0.5) - 1.0) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_cos_r, 1.0)) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_cos_r, 0.0)) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_cos_r, 0.5) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_cos_r, 1.0)) < 1e-6
 
 	// Piecewise linear with ramp_in / ramp_out.
 	u_lin := ControlNetUnit{
@@ -325,9 +325,9 @@ fn test_controlnet_timestep_curves_and_budget() {
 		ramp_in:        0.2
 		ramp_out:       0.2
 	}
-	assert math.abs(controlnet_timestep_envelope(u_lin, 0.1) - 0.5) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_lin, 0.5) - 1.0) < 1e-6
-	assert math.abs(controlnet_timestep_envelope(u_lin, 0.9) - 0.5) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_lin, 0.1) - 0.5) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_lin, 0.5) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(&u_lin, 0.9) - 0.5) < 1e-6
 
 	// Early structure: strong 0..0.45, decays monotonically to 0 by 0.75.
 	u_early := ControlNetUnit{
@@ -338,11 +338,11 @@ fn test_controlnet_timestep_curves_and_budget() {
 		guidance_end:   1.0
 		timestep_curve: .early_structure
 	}
-	assert controlnet_timestep_envelope(u_early, 0.0) == 1.0
-	assert controlnet_timestep_envelope(u_early, 0.45) == 1.0
-	assert math.abs(controlnet_timestep_envelope(u_early, 0.60) - 0.5) < 1e-5
-	assert controlnet_timestep_envelope(u_early, 0.75) == 0.0
-	assert controlnet_timestep_envelope(u_early, 0.95) == 0.0
+	assert controlnet_timestep_envelope(&u_early, 0.0) == 1.0
+	assert controlnet_timestep_envelope(&u_early, 0.45) == 1.0
+	assert math.abs(controlnet_timestep_envelope(&u_early, 0.60) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(&u_early, 0.75) == 0.0
+	assert controlnet_timestep_envelope(&u_early, 0.95) == 0.0
 
 	// Mid detail: ramps up to 0.25, peaks 0.25..0.65, fades by 0.90.
 	u_mid := ControlNetUnit{
@@ -353,12 +353,12 @@ fn test_controlnet_timestep_curves_and_budget() {
 		guidance_end:   1.0
 		timestep_curve: .mid_detail
 	}
-	assert controlnet_timestep_envelope(u_mid, 0.0) == 0.0
-	assert math.abs(controlnet_timestep_envelope(u_mid, 0.125) - 0.5) < 1e-5
-	assert controlnet_timestep_envelope(u_mid, 0.45) == 1.0
-	assert controlnet_timestep_envelope(u_mid, 0.65) == 1.0
-	assert math.abs(controlnet_timestep_envelope(u_mid, 0.775) - 0.5) < 1e-5
-	assert controlnet_timestep_envelope(u_mid, 0.90) == 0.0
+	assert controlnet_timestep_envelope(&u_mid, 0.0) == 0.0
+	assert math.abs(controlnet_timestep_envelope(&u_mid, 0.125) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(&u_mid, 0.45) == 1.0
+	assert controlnet_timestep_envelope(&u_mid, 0.65) == 1.0
+	assert math.abs(controlnet_timestep_envelope(&u_mid, 0.775) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(&u_mid, 0.90) == 0.0
 
 	// Multi-branch conflict budget normalization (default 1.25 when budget <= 0).
 	branches := [

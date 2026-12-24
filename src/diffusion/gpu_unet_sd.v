@@ -1168,12 +1168,12 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 // gpu_unet_sd_forward_with_scope executes full-graph BF16 SDXL / SD1.5 UNet2DConditionModel
 // using a caller-owned reusable GpuBufScope bump arena so denoising loops reuse VRAM with zero leaks
 // and zero cross-request retention of prompt-derived tensors.
-fn gpu_unet_sd_forward_with_scope(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params GpuSdUnetForwardParams, stream cuda.Stream) ! {
+fn gpu_unet_sd_forward_with_scope(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params &GpuSdUnetForwardParams, stream cuda.Stream) ! {
 	return unet_sd_forward_core(cfg, mut w, mut scope, params, unsafe { nil }, unsafe { nil },
 		false, false, stream)
 }
 
-fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params GpuSdUnetForwardParams, d_scaled_override voidptr, d_t_silu_override voidptr, skip_ctx_hash bool, defer_finite_check bool, stream cuda.Stream) ! {
+fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuBufScope, params &GpuSdUnetForwardParams, d_scaled_override voidptr, d_t_silu_override voidptr, skip_ctx_hash bool, defer_finite_check bool, stream cuda.Stream) ! {
 	cfg.validate()!
 	if params.d_latent == unsafe { nil } || params.d_context == unsafe { nil }
 		|| params.d_out_eps == unsafe { nil } {
@@ -1362,7 +1362,7 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 				if !cn_active[ui] || cn_results[ui].down_res.len <= k {
 					continue
 				}
-				eff := controlnet_effective_weight(unit, params.step_frac, k, total_res)
+				eff := controlnet_effective_weight(&unit, params.step_frac, k, total_res)
 				if eff == 0.0 {
 					continue
 				}
@@ -1375,7 +1375,7 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 			if !cn_active[ui] || cn_results[ui].mid_res == unsafe { nil } {
 				continue
 			}
-			eff := controlnet_effective_weight(unit, params.step_frac, total_res - 1, total_res)
+			eff := controlnet_effective_weight(&unit, params.step_frac, total_res - 1, total_res)
 			if eff == 0.0 {
 				continue
 			}

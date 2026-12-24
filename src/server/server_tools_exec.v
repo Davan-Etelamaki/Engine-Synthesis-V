@@ -197,7 +197,7 @@ pub mut:
 	client_tool_emitted bool
 }
 
-fn (mut h Handler) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, fwd_extras RequestForwardExtras, req_id string, content_str string, reasoning_str string, mut parsed_tcs []cognition.ParsedToolCall, mut tc_json_list []string, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
+fn (mut h Handler) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, fwd_extras &RequestForwardExtras, req_id string, content_str string, reasoning_str string, mut parsed_tcs []cognition.ParsedToolCall, mut tc_json_list []string, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
 	cfg := h.cfg_store.snapshot()
 	if !cfg.server_tools_enabled || finish_reason != 'tool_calls'
 		|| !all_parsed_are_server_tools(parsed_tcs) {
@@ -254,7 +254,7 @@ fn (mut h Handler) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, too
 	return content_str, reasoning_str, finish_reason, prompt_toks, comp_toks
 }
 
-fn (mut h Handler) maybe_run_responses_server_tools(prep PreparedResponsesRequest, resp_id string, text string, reasoning_txt string, mut parsed_tcs []cognition.ParsedToolCall, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
+fn (mut h Handler) maybe_run_responses_server_tools(prep &PreparedResponsesRequest, resp_id string, text string, reasoning_txt string, mut parsed_tcs []cognition.ParsedToolCall, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
 	cfg := h.cfg_store.snapshot()
 	if !cfg.server_tools_enabled || !all_parsed_are_server_tools(parsed_tcs) {
 		return text, reasoning_txt, finish_reason, prompt_toks, comp_toks
@@ -290,8 +290,8 @@ fn (mut h Handler) maybe_run_responses_server_tools(prep PreparedResponsesReques
 			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
 		}
 		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
-			round_extras)
+			&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
+			&round_extras)
 		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
 		st.last_reasoning = r_txt
 		st.last_tcs = r_tcs.clone()
@@ -310,7 +310,7 @@ fn (mut h Handler) maybe_run_responses_server_tools(prep PreparedResponsesReques
 	return text, reasoning_txt, finish_reason, prompt_toks, comp_toks
 }
 
-fn (mut h Handler) maybe_run_anthropic_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, out_rf_json string, fwd_extras RequestForwardExtras, msg_id string, anth_text string, anth_reason string, mut anth_parsed_tcs []cognition.ParsedToolCall, stop_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
+fn (mut h Handler) maybe_run_anthropic_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, out_rf_json string, fwd_extras &RequestForwardExtras, msg_id string, anth_text string, anth_reason string, mut anth_parsed_tcs []cognition.ParsedToolCall, stop_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
 	cfg := h.cfg_store.snapshot()
 	if !cfg.server_tools_enabled || stop_reason != 'tool_use'
 		|| !all_parsed_are_server_tools(anth_parsed_tcs) {
@@ -367,7 +367,7 @@ fn (mut h Handler) maybe_run_anthropic_server_tools(msgs []tokenizer.ChatMessage
 	return anth_text, anth_reason, stop_reason, prompt_toks, comp_toks
 }
 
-fn (mut h Handler) stream_chat_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, choice_pfx string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, c_params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, c_extras RequestForwardExtras, req_id string, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int, init_acc int, init_rej int) (string, int, int, int, int) {
+fn (mut h Handler) stream_chat_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, choice_pfx string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, c_params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, c_extras &RequestForwardExtras, req_id string, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int, init_acc int, init_rej int) (string, int, int, int, int) {
 	mut ctx := h.get_tool_ctx()
 	conv_id := derive_conversation_id_from_msgs(msgs)
 	mut cur_msgs := msgs.clone()
@@ -471,7 +471,7 @@ fn (mut h Handler) stream_chat_server_tool_followup(mut conn net.TcpConn, mut em
 	return final_fr, pt_sum, ct_sum, acc_sum, rej_sum
 }
 
-fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesRequest, resp_id string, send_ev fn (string, string) bool, mut st ResponsesStreamState, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int) (string, int, int) {
+fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponsesRequest, resp_id string, send_ev fn (string, string) bool, mut st ResponsesStreamState, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int) (string, int, int) {
 	mut ctx := h.get_tool_ctx()
 	mut h_ptr := &h
 	conv_id := derive_conversation_id_from_msgs(prep.msgs)
@@ -641,8 +641,8 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 			override_prompt_ids: []u32{}
 			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
 		}
-		pt, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, prep.params,
-			prep.loop_dec, false, prep.tools_json, prep.response_format_json, round_extras,
+		pt, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, &prep.params,
+			prep.loop_dec, false, prep.tools_json, prep.response_format_json, &round_extras,
 			on_start, on_delta)
 		pt_sum += pt
 		ct_sum += ct
@@ -655,7 +655,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 	return final_fr, pt_sum, ct_sum
 }
 
-fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, msg_id string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, response_format_json string, fwd_extras RequestForwardExtras, init_tcs []cognition.ParsedToolCall, init_ct int) (string, int) {
+fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, msg_id string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, response_format_json string, fwd_extras &RequestForwardExtras, init_tcs []cognition.ParsedToolCall, init_ct int) (string, int) {
 	mut ctx := h.get_tool_ctx()
 	conv_id := derive_conversation_id_from_msgs(msgs)
 	mut cur_msgs := msgs.clone()

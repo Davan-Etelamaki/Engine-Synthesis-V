@@ -47,7 +47,7 @@ pub fn compute_model_weight_fingerprint(manifest ModelManifest, skip_embed_token
 		return 0
 	})
 	mut h := sha256.new()
-	h.write('esv-wk-v2|layout_ver=2|skip_embed=${skip_embed_tokens}|'.bytes()) or {}
+	wk_sha256_write(mut h, 'esv-wk-v2|layout_ver=2|skip_embed=${skip_embed_tokens}|'.bytes())
 	for si in shard_idxs {
 		s := manifest.shards[si]
 		fsize := os.file_size(s.path)
@@ -71,51 +71,57 @@ pub fn compute_model_weight_fingerprint(manifest ModelManifest, skip_embed_token
 			tcount++
 		}
 		line := '${os.file_name(s.path)}:${fsize}:${s.data_offset}:${tcount}:${aligned_sum}\n'
-		h.write(line.bytes()) or {}
+		wk_sha256_write(mut h, line.bytes())
 	}
 	plan := plan_parallel_shard_preload(manifest, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes) or {
-		h.write('plan_err:${err.msg()}\n'.bytes()) or {}
+		wk_sha256_write(mut h, 'plan_err:${err.msg()}\n'.bytes())
 		return h.sum([]).hex()
 	}
 	mut u64_buf := []u8{len: 8}
 	binary.little_endian_put_u64(mut u64_buf, plan.total_bytes)
-	h.write(u64_buf) or {}
+	wk_sha256_write(mut h, u64_buf)
 	binary.little_endian_put_u64(mut u64_buf, plan.total_aligned)
-	h.write(u64_buf) or {}
+	wk_sha256_write(mut h, u64_buf)
 	binary.little_endian_put_u64(mut u64_buf, u64(plan.tensor_count))
-	h.write(u64_buf) or {}
+	wk_sha256_write(mut h, u64_buf)
 	binary.little_endian_put_u64(mut u64_buf, u64(plan.chunks.len))
-	h.write(u64_buf) or {}
+	wk_sha256_write(mut h, u64_buf)
 	for ch in plan.chunks {
 		fname := os.file_name(ch.shard_path).bytes()
 		binary.little_endian_put_u64(mut u64_buf, u64(fname.len))
-		h.write(u64_buf) or {}
-		h.write(fname) or {}
+		wk_sha256_write(mut h, u64_buf)
+		wk_sha256_write(mut h, fname)
 		binary.little_endian_put_u64(mut u64_buf, ch.file_start)
-		h.write(u64_buf) or {}
+		wk_sha256_write(mut h, u64_buf)
 		binary.little_endian_put_u64(mut u64_buf, ch.file_len)
-		h.write(u64_buf) or {}
+		wk_sha256_write(mut h, u64_buf)
 		binary.little_endian_put_u64(mut u64_buf, u64(ch.gpu_dst))
-		h.write(u64_buf) or {}
+		wk_sha256_write(mut h, u64_buf)
 		binary.little_endian_put_u64(mut u64_buf, ch.gpu_len)
-		h.write(u64_buf) or {}
+		wk_sha256_write(mut h, u64_buf)
 		binary.little_endian_put_u64(mut u64_buf, u64(ch.slices.len))
-		h.write(u64_buf) or {}
+		wk_sha256_write(mut h, u64_buf)
 		for sl in ch.slices {
 			sname := sl.name.bytes()
 			binary.little_endian_put_u64(mut u64_buf, u64(sname.len))
-			h.write(u64_buf) or {}
-			h.write(sname) or {}
+			wk_sha256_write(mut h, u64_buf)
+			wk_sha256_write(mut h, sname)
 			binary.little_endian_put_u64(mut u64_buf, sl.file_off)
-			h.write(u64_buf) or {}
+			wk_sha256_write(mut h, u64_buf)
 			binary.little_endian_put_u64(mut u64_buf, sl.length)
-			h.write(u64_buf) or {}
+			wk_sha256_write(mut h, u64_buf)
 			binary.little_endian_put_u64(mut u64_buf, sl.rel_dst_off)
-			h.write(u64_buf) or {}
-			h.write([if sl.is_bf16 { u8(1) } else { u8(0) }]) or {}
+			wk_sha256_write(mut h, u64_buf)
+			wk_sha256_write(mut h, [if sl.is_bf16 { u8(1) } else { u8(0) }])
 		}
 	}
 	return h.sum([]).hex()
+}
+
+fn wk_sha256_write(mut h sha256.Digest, data []u8) {
+	h.write(data) or {
+		eprintln('[weight_keeper] WARN: sha256.write failed: ${err}')
+	}
 }
 
 pub fn scm_send_fd(sock_fd int, payload []u8, pass_fd int) ! {
@@ -362,7 +368,11 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 			C.close(cfd)
 			continue
 		}
-		_ = C.es_set_recv_timeout_ms(cfd, 5000)
+		if C.es_set_recv_timeout_ms(cfd, 5000) != 0 {
+			eprintln('[weight-keeper] failed to set socket recv timeout on client fd=${cfd}')
+			C.close(cfd)
+			continue
+		}
 		req_fp_bytes := read_exact_fd(cfd, 64) or {
 			C.close(cfd)
 			continue

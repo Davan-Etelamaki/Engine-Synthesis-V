@@ -1,6 +1,7 @@
 module server
 
 import config
+import encoding.base64
 import json2
 import math
 import model
@@ -64,6 +65,19 @@ fn (mut h Handler) decode_token_id_array(arr []json2.Any) ?string {
 		}
 	}
 	return bytes.bytestr()
+}
+
+fn encode_embedding_f32_base64(vec []f32) string {
+	mut raw := []u8{len: vec.len * 4}
+	for i, f in vec {
+		bits := math.f32_bits(sanitize_f32(f))
+		off := i * 4
+		raw[off] = u8(bits & 0xff)
+		raw[off + 1] = u8((bits >> 8) & 0xff)
+		raw[off + 2] = u8((bits >> 16) & 0xff)
+		raw[off + 3] = u8((bits >> 24) & 0xff)
+	}
+	return base64.encode(raw)
 }
 
 fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
@@ -139,6 +153,15 @@ fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
 	if task_name !in ['query', 'document'] {
 		return err_resp(.bad_request, "Unsupported task '${task_name}'; expected 'query' or 'document'", 'invalid_task')
 	}
+	mut encoding_format := 'float'
+	if ef_any := req_map['encoding_format'] {
+		if !(ef_any is json2.Null) {
+			encoding_format = ef_any.str().trim_space().to_lower()
+		}
+	}
+	if encoding_format !in ['float', 'base64'] {
+		return err_resp(.bad_request, "Unsupported encoding_format '${encoding_format}'; expected 'float' or 'base64'", 'invalid_request_error')
+	}
 	cfg := h.cfg_store.snapshot()
 	eg2 := h.get_eg2_engine(cfg.model_dir) or {
 		return err_resp(.bad_request, 'EmbeddingGemma-2 model not available at ${cfg.model_dir}: ${err}', 'unsupported_model')
@@ -161,15 +184,19 @@ fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
 		if i > 0 {
 			sb.write_string(',')
 		}
-		sb.write_string('{"object":"embedding","index":${i},"embedding":[')
-		for j, f in v {
-			if j > 0 {
-				sb.write_string(',')
+		if encoding_format == 'base64' {
+			sb.write_string('{"object":"embedding","index":${i},"embedding":${jstr(encode_embedding_f32_base64(v))}}')
+		} else {
+			sb.write_string('{"object":"embedding","index":${i},"embedding":[')
+			for j, f in v {
+				if j > 0 {
+					sb.write_string(',')
+				}
+				cf := sanitize_f32(f)
+				sb.write_string('${cf:.6f}')
 			}
-			cf := sanitize_f32(f)
-			sb.write_string('${cf:.6f}')
+			sb.write_string(']}')
 		}
-		sb.write_string(']}')
 	}
 	sb.write_string('],"model":${jstr(cfg.served_name)},"usage":{"prompt_tokens":${prompt_toks},"total_tokens":${prompt_toks}}}')
 	return json_resp(.ok, sb.str())
@@ -202,6 +229,30 @@ fn cosine_similarity(a []f32, b []f32) f64 {
 		return 0.0
 	}
 	return sanitize_f64(dot / denom)
+}
+
+fn format_rerank_results_json(results []RerankResult, docs []string, doc_titles []string, limit int, return_documents bool) string {
+	mut sb := strings.new_builder(512)
+	sb.write_string('{"results":[')
+	for i := 0; i < limit; i++ {
+		if i > 0 {
+			sb.write_string(',')
+		}
+		r := results[i]
+		doc_part := if return_documents && r.index >= 0 && r.index < docs.len {
+			title_part := if r.index < doc_titles.len && doc_titles[r.index].len > 0 {
+				',"title":${jstr(doc_titles[r.index])}'
+			} else {
+				''
+			}
+			',"document":{"text":${jstr(docs[r.index])}${title_part}}'
+		} else {
+			''
+		}
+		sb.write_string('{"index":${r.index},"relevance_score":${sanitize_f64(r.relevance_score):.6f}${doc_part}}')
+	}
+	sb.write_string(']}')
+	return sb.str()
 }
 
 fn (mut h Handler) handle_rerank(req http.Request) http.Response {
@@ -244,6 +295,11 @@ fn (mut h Handler) handle_rerank(req http.Request) http.Response {
 		return err_resp(.bad_request, 'documents must be a non-empty array', 'invalid_request_error')
 	}
 	top_n := if tn := req_map['top_n'] { tn.int() } else { 0 }
+	return_documents := if rd := req_map['return_documents'] {
+		!(rd is json2.Null) && rd.bool()
+	} else {
+		false
+	}
 	dims := if d := req_map['dimensions'] { d.int() } else { 768 }
 	if dims <= 0 || dims !in model.eg2_mrl_dims {
 		return err_resp(.bad_request, 'Invalid dimensions ${dims}; supported dimensions are 128, 256, 512, 768', 'invalid_dimension')
@@ -271,17 +327,7 @@ fn (mut h Handler) handle_rerank(req http.Request) http.Response {
 	}
 	results.sort(a.relevance_score > b.relevance_score)
 	limit := if top_n > 0 && top_n < results.len { top_n } else { results.len }
-	mut sb := strings.new_builder(512)
-	sb.write_string('{"results":[')
-	for i := 0; i < limit; i++ {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		r := results[i]
-		sb.write_string('{"index":${r.index},"relevance_score":${sanitize_f64(r.relevance_score):.6f}}')
-	}
-	sb.write_string(']}')
-	return json_resp(.ok, sb.str())
+	return json_resp(.ok, format_rerank_results_json(results, docs, doc_titles, limit, return_documents))
 }
 
 // ===== Parity Endpoints: /tokenize, /detokenize, /apply-template, /props, /v1/status =====

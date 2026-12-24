@@ -86,19 +86,19 @@ fn test_trim_agent_messages_locked_non_user_tail_boundary() {
 
 fn test_should_count_diffusion_attempt_tool_and_errors() {
 	// Kills line 892 mutant (`tool_name != 'run_diffusion_edit'` -> `==`).
-	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{ ok: true }) == true
-	assert should_count_diffusion_attempt('list_assets', ImageAgentToolOutcome{ ok: true }) == false
-	assert should_count_diffusion_attempt('run_deterministic_ops', ImageAgentToolOutcome{
+	assert should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{ ok: true }) == true
+	assert should_count_diffusion_attempt('list_assets', &ImageAgentToolOutcome{ ok: true }) == false
+	assert should_count_diffusion_attempt('run_deterministic_ops', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'image_edit_failed'
 	}) == false
-	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'image_edit_failed'
 	}) == true
 	for skipped in ['grounding_required', 'missing_prompt', 'model_not_loaded',
 		'invalid_dimensions', 'invalid_loras', 'duplicate_tool_call', 'parallel_diffusion_rejected'] {
-		assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		assert should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 			ok:         false
 			error_code: skipped
 		}) == false
@@ -175,7 +175,7 @@ fn test_store_guards_history_layers_diffs_and_summaries() {
 	assert astatus == 'ok' && adiff > 24.9 && adiff < 25.1
 	_, mm_status := compute_rgba_diff_info(a, 1, 1, b, 2, 1)
 	assert mm_status == 'dimension_mismatch'
-	df_json := format_staged_diff_fields_json(ImageAgentStagedLayer{
+	df_json := format_staged_diff_fields_json(&ImageAgentStagedLayer{
 		width:            1
 		height:           1
 		diff_vs_base:     diff

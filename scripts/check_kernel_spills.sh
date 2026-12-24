@@ -57,6 +57,46 @@ find_cuobjdump() {
     return 1
 }
 
+CUDA_INSPECT_BIN="${REPO_ROOT}/bin/es-cuda-inspect"
+ensure_cuda_inspect_bin() {
+    local src_dir="${REPO_ROOT}/tools/cuda_inspect"
+    [[ -d "${src_dir}" ]] || return 1
+    local needs_build=0
+    if [[ ! -x "${CUDA_INSPECT_BIN}" ]]; then
+        needs_build=1
+    else
+        local f
+        shopt -s nullglob
+        for f in "${src_dir}"/*.v; do
+            if [[ "${f}" -nt "${CUDA_INSPECT_BIN}" ]]; then
+                needs_build=1
+                break
+            fi
+        done
+        shopt -u nullglob
+    fi
+    if [[ "${needs_build}" -eq 1 ]]; then
+        local v_bin=""
+        v_bin="$(command -v v 2>/dev/null || true)"
+        if [[ -z "${v_bin}" && -x "${HOME}/.local/bin/v" ]]; then
+            v_bin="${HOME}/.local/bin/v"
+        fi
+        if [[ -z "${v_bin}" ]]; then
+            echo "FAIL [es-cuda-inspect]: V compiler not found to build ${CUDA_INSPECT_BIN}" >&2
+            return 1
+        fi
+        mkdir -p "$(dirname "${CUDA_INSPECT_BIN}")"
+        local tmp_bin="${CUDA_INSPECT_BIN}.tmp.$$"
+        if ! "${v_bin}" -cc gcc -O2 -o "${tmp_bin}" "${src_dir}"; then
+            rm -f "${tmp_bin}"
+            echo "FAIL [es-cuda-inspect]: build failed" >&2
+            return 1
+        fi
+        mv -f "${tmp_bin}" "${CUDA_INSPECT_BIN}"
+    fi
+    return 0
+}
+
 HOT_KERNEL_REGEX='(exl3_|moe_|had128|gdn_|kv_|sealkv|hc_|dflash|decode|verify|prefill|lmhead_|rmsnorm|fa3_|sage_attn|svdquant_|quant_act_fp8|linear_fp8_|conv2d_|im2col_|groupnorm_|channel_norm_|upsample2d_|adaln_modulate|gated_residual|mrope_|gqa_mmdit|gqa_sdpa|lora_stage|layernorm_|swiglu_bf16|act_bf16|add_bias_|sinusoidal_embed|embed_lookup_|cast_bf16_|linear_bf16_fallback|check_finite_bf16|preproc_|cfg_combine_|flow_euler_|dpmpp_2m_|heun_step_|linear_philox_)'
 PROBE_EXCLUDE_REGEX='^(\(anonymous namespace\)::)?es_zero_stack_spill_probe_kernel(\(|$)'
 PROBE_MANGLED_REGEX='^(es_zero_stack_spill_probe_kernel|_Z32es_zero_stack_spill_probe_kernel([vP][A-Za-z0-9_]*))$'
@@ -679,7 +719,10 @@ MOCKEOF
         exit 1
     fi
     [[ "$(cat "${rc_tmp}/calls")" -eq 5 ]] || { echo "FAIL: self-test RED failing runs must not cache (expected 5 calls, got $(cat "${rc_tmp}/calls"))" >&2; exit 1; }
-    echo "[PASS] check_kernel_spills.sh --self-test (8 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + receipt cache + 16 RED sabotage arms)"
+    if ensure_cuda_inspect_bin; then
+        "${CUDA_INSPECT_BIN}" --self-test >/dev/null
+    fi
+    echo "[PASS] check_kernel_spills.sh --self-test (9 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + receipt cache + es-cuda-inspect + 16 RED sabotage arms)"
     exit 0
 fi
 
@@ -758,9 +801,12 @@ compute_spills_receipt() {
         done
         shopt -u nullglob
     fi
-    local jobs file_hashes="" mode_sig
+    local jobs file_hashes="" mode_sig inspect_meta=""
     jobs="$(nproc 2>/dev/null || echo 8)"
-    mode_sig="v2|self=${SPILLS_SELF_SHA}|diff=${DIFFUSION_ONLY}|arches=${ARCH_KEYS[*]}|targets=${norm_targets[*]}|cu=${SPILLS_CU_META}"
+    if [[ -x "${CUDA_INSPECT_BIN}" ]]; then
+        inspect_meta="$(stat -c '%Y:%s' "${CUDA_INSPECT_BIN}" 2>/dev/null || true)"
+    fi
+    mode_sig="v3|self=${SPILLS_SELF_SHA}|diff=${DIFFUSION_ONLY}|arches=${ARCH_KEYS[*]}|targets=${norm_targets[*]}|cu=${SPILLS_CU_META}|ci=${inspect_meta}"
     if [[ "${#hash_files[@]}" -gt 0 ]]; then
         file_hashes="$(printf '%s\0' "${hash_files[@]}" | xargs -0 -P "${jobs}" -n 4 sha256sum | LC_ALL=C sort)" || return 0
     fi
@@ -1117,6 +1163,32 @@ _check_one_target_uncached() {
         rc=1
     else
         printf '%s\n' "${res_out}"
+    fi
+    # Run native V CUDA SASS/ELF/Occupancy static inspector (bin/es-cuda-inspect) when available.
+    if [[ -d "${REPO_ROOT}/tools/cuda_inspect" ]]; then
+        if ! ensure_cuda_inspect_bin; then
+            rc=1
+        else
+            local ci_arch=""
+            if [[ "${abs_bin}" == "${REPO_ROOT}/build/lib/"*/libes_kernels.so ]]; then
+                local adir_name
+                adir_name="$(basename "$(dirname "${abs_bin}")")"
+                if [[ "${adir_name}" == "sm_120" || "${adir_name}" == "sm_89" || "${adir_name}" == "sm_87" ]]; then
+                    ci_arch="$(arch_dir_to_key "${adir_name}")"
+                fi
+            fi
+            if [[ -n "${ci_arch}" ]]; then
+                if ! "${CUDA_INSPECT_BIN}" --elf "${bin}" --arch "${ci_arch}" --summary; then
+                    echo "FAIL [es-cuda-inspect]: ${rel} [${ci_arch}] reported hard errors" >&2
+                    rc=1
+                fi
+            else
+                if ! "${CUDA_INSPECT_BIN}" --elf "${bin}" --summary; then
+                    echo "FAIL [es-cuda-inspect]: ${rel} reported hard errors" >&2
+                    rc=1
+                fi
+            fi
+        fi
     fi
     # Check pre-ACQBULK LDG > 0 on sm_120a PDL kernels if this binary contains sm_120a code.
     # Reuse the parsed resource-usage output instead of invoking a separate cuobjdump --list-elf pass.

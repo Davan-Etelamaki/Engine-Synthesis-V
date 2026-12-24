@@ -28,14 +28,14 @@ const s1_expose_headers = 'X-Request-Id, X-Upstream-Request-Id, X-TypeSafe-Reque
 fn s1_apply_common_headers(mut hdr http.Header, req_id string, replayed bool) {
 	reset_ts := time.now().unix() + 60
 	hdr.set(.cache_control, 'no-store')
-	hdr.set_custom('Access-Control-Expose-Headers', s1_expose_headers) or {}
-	hdr.set_custom('X-Request-Id', req_id) or {}
-	hdr.set_custom('X-System-One-Credits', '0') or {}
-	hdr.set_custom('X-RateLimit-Limit', '6000') or {}
-	hdr.set_custom('X-RateLimit-Remaining', '5999') or {}
-	hdr.set_custom('X-RateLimit-Reset', reset_ts.str()) or {}
+	header_set_custom_logged(mut hdr, 'Access-Control-Expose-Headers', s1_expose_headers)
+	header_set_custom_logged(mut hdr, 'X-Request-Id', req_id)
+	header_set_custom_logged(mut hdr, 'X-System-One-Credits', '0')
+	header_set_custom_logged(mut hdr, 'X-RateLimit-Limit', '6000')
+	header_set_custom_logged(mut hdr, 'X-RateLimit-Remaining', '5999')
+	header_set_custom_logged(mut hdr, 'X-RateLimit-Reset', reset_ts.str())
 	if replayed {
-		hdr.set_custom('X-Idempotency-Replayed', 'true') or {}
+		header_set_custom_logged(mut hdr, 'X-Idempotency-Replayed', 'true')
 	}
 }
 
@@ -52,8 +52,8 @@ fn s1_json_resp(status http.Status, body string, req_id string, replayed bool) h
 fn s1_err_resp(status http.Status, code string, msg string, req_id string) http.Response {
 	mut hdr := http.new_header(key: .content_type, value: 'application/json')
 	s1_apply_common_headers(mut hdr, req_id, false)
-	hdr.set_custom('X-System-One-Error-Code', code) or {}
-	hdr.set_custom('X-System-One-Error-Source', 'platform') or {}
+	header_set_custom_logged(mut hdr, 'X-System-One-Error-Code', code)
+	header_set_custom_logged(mut hdr, 'X-System-One-Error-Source', 'platform')
 	if code == 'request_in_progress' {
 		hdr.set(.retry_after, '2')
 	}
@@ -100,7 +100,7 @@ fn is_supported_s1_model(model_name string, served_name string) bool {
 
 // ===== System One Model Catalog & Public Config =====
 
-fn system_one_models_catalog_json_with_vision(cfg config.RuntimeConfig, has_vision bool) string {
+fn system_one_models_catalog_json_with_vision(cfg &config.RuntimeConfig, has_vision bool) string {
 	served := cfg.served_name
 	return '[{"name":${jstr(served)},"displayName":${jstr(served)},"description":"Engine Synthesis V native decision and chat model","pricing":{"inputPerMillion":0,"outputPerMillion":0,"creditsPerRequest":0},"capabilities":{"decisions":true,"extraction":true,"noul":true,"choice":true,"score":true,"vision":${has_vision}},"limits":{"bytes":${s1_max_body_bytes},"maxQuestions":${s1_max_questions},"maxChoiceOptions":${s1_max_choice_options},"minChoiceOptions":${s1_min_choice_options},"minScoreLevels":${s1_min_score_levels},"maxScoreLevels":${s1_max_score_levels},"maxContextTokens":${cfg.max_seq_len}}},{"name":"clairic","displayName":"Clairic","description":"Structured extraction and decision alias backed by Engine Synthesis V","pricing":{"inputPerMillion":0,"outputPerMillion":0,"creditsPerRequest":0},"capabilities":{"decisions":true,"extraction":true,"noul":true,"choice":true,"score":true,"vision":${has_vision}},"limits":{"bytes":${s1_max_body_bytes},"maxQuestions":${s1_max_questions},"maxChoiceOptions":${s1_max_choice_options},"minChoiceOptions":${s1_min_choice_options},"minScoreLevels":${s1_min_score_levels},"maxScoreLevels":${s1_max_score_levels},"maxFields":${s1_max_extraction_fields},"maxContextTokens":${cfg.max_seq_len}}}]'
 }
@@ -122,7 +122,7 @@ fn (mut h Handler) handle_system_one_config(req http.Request) http.Response {
 	h.metrics.mu.unlock()
 	eff_kv := config.total_context_tokens(cfg)
 	has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
-	models_json := system_one_models_catalog_json_with_vision(cfg, has_vision)
+	models_json := system_one_models_catalog_json_with_vision(&cfg, has_vision)
 	body := '{"name":"engine-synthesis","defaultModel":${jstr(cfg.served_name)},"contract":"typesafe-2026-09-18","ready":true,"models":${models_json},"limits":{"bytes":${s1_max_body_bytes},"maxQuestions":${s1_max_questions},"maxChoiceOptions":${s1_max_choice_options},"minChoiceOptions":${s1_min_choice_options},"minScoreLevels":${s1_min_score_levels},"maxScoreLevels":${s1_max_score_levels},"questionNameLength":${s1_max_question_name_len},"questionNamePattern":"^[A-Za-z0-9_.-]+$","requiresInstructions":true},"concurrency":{"max_slots":${cfg.max_batch_size},"active_jobs":${active_jobs},"total_kv_tokens":${eff_kv},"free_kv_pages":${free_pages}}}'
 	return json_resp(.ok, body)
 }
@@ -476,7 +476,7 @@ fn s1_log_sum_exp(vals []f64) f64 {
 	return res
 }
 
-fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1QuestionEvalResult {
+fn (mut h Handler) eval_s1_question(state string, q &S1ParsedQuestion) S1QuestionEvalResult {
 	// Shared state-first prompt layout so RadixTree prefix cache hits 100% of `state`
 	// across questions 2..Q in the same request and across repeated requests on `state`.
 	mut pb := strings.new_builder(state.len + 256)
@@ -985,7 +985,7 @@ fn coerce_s1_extracted_fields(raw_text string, fields []S1ParsedField) string {
 // ===== Main System One Endpoint: POST /v1/systemone and POST /evaluate =====
 
 fn (mut h Handler) handle_system_one(req http.Request) http.Response {
-	incoming_req_id := (req.header.get_custom('X-Request-Id') or { '' }).trim_space()
+	incoming_req_id := header_get_custom_opt(req.header, 'X-Request-Id').trim_space()
 	req_id := if incoming_req_id.len > 0 {
 		incoming_req_id
 	} else {
@@ -997,7 +997,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'POST required on System One endpoint',
 			req_id)
 	}
-	ct_raw := req.header.get(.content_type) or { '' }
+	ct_raw := header_get_opt(req.header, .content_type)
 	ct := ct_raw.to_lower().all_before(';').trim_space()
 	if ct != 'application/json' {
 		return s1_err_resp(.unsupported_media_type, 'unsupported_media_type', 'Content-Type must be application/json',
@@ -1179,7 +1179,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		questions := parsed_questions
 		mut results := []S1QuestionEvalResult{len: questions.len}
 		// Evaluate question 0 first so RadixTree caches the shared `state` prefix.
-		results[0] = h.eval_s1_question(state, questions[0])
+		results[0] = h.eval_s1_question(state, &questions[0])
 		// Bounded parallel fan-out matching openai_decisions.v: cap at min(max_batch_size, 32).
 		if questions.len > 1 {
 			mut batch_cap := cfg.max_batch_size
@@ -1197,7 +1197,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 					q_item := questions[i]
 					mut h_ptr := &h
 					threads << spawn fn [mut h_ptr, state, q_item] () S1QuestionEvalResult {
-						return h_ptr.eval_s1_question(state, q_item)
+						return h_ptr.eval_s1_question(state, &q_item)
 					}()
 				}
 				for offset, th in threads {
@@ -1234,8 +1234,8 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 			h.s1_idem.complete(idem_key, 200, body, req_id)
 			idem_finalized = true
 		}
-		budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },
-			false, RequestForwardExtras{
+		budget := h.compute_budget_for_request(total_in, &cognition.SamplerParams{ max_tokens: 1 },
+			false, &RequestForwardExtras{
 				is_decision_only: true
 				request_id:       req_id
 			})
@@ -1307,7 +1307,7 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 	loop_dec := router.resolve(false, 0, ?bool(none))
 
 	deltas, prompt_toks, comp_toks, _, _, finish_reason, _ := h.run_scheduled_request_opts(prompt,
-		params, loop_dec, false, '', rf_json, fwd_extras)
+		&params, loop_dec, false, '', rf_json, &fwd_extras)
 	if finish_reason == 'overloaded' {
 		if has_idem && h.s1_idem != unsafe { nil } {
 			h.s1_idem.release(idem_key)
@@ -1331,6 +1331,6 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		h.s1_idem.complete(idem_key, 200, body, req_id)
 		idem_finalized = true
 	}
-	budget := h.compute_budget_for_request(prompt_toks, params, false, fwd_extras)
+	budget := h.compute_budget_for_request(prompt_toks, &params, false, &fwd_extras)
 	return with_budget_headers(s1_json_resp(.ok, body, req_id, false), budget)
 }

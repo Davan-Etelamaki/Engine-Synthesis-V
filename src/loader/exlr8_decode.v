@@ -877,7 +877,7 @@ fn exlr8_dec_resolve_width(plan_token string, avail []string, unit int, units in
 
 // exlr8_dec_expert_tokens resolves the per-unit width/store token plan for one
 // routed/shared expert projection.
-fn exlr8_dec_expert_tokens(mut s Exlr8DecodeSession, name string, ref Exlr8ExpertRef, idx Exlr8ExpertIndex, pname string) ![]string {
+fn exlr8_dec_expert_tokens(mut s Exlr8DecodeSession, name string, ref Exlr8ExpertRef, idx &Exlr8ExpertIndex, pname string) ![]string {
 	plan := exlr8_manifest_layer(&s.manifest_json, idx.layer) or {
 		return error('EXLR8: manifest has no layer ${idx.layer}')
 	}
@@ -938,7 +938,7 @@ fn (mut s Exlr8DecodeSession) decode_expert_projection_opt(name string, stream c
 	ref := s.expert_map[name] or { return error('EXLR8: tensor ${name} is not an EXLR8 expert') }
 	idx := s.expert_idx[ref.idx_idx]
 	pname := exlr8_dec_proj_name(ref.proj)
-	tokens := exlr8_dec_expert_tokens(mut s, name, ref, idx, pname)!
+	tokens := exlr8_dec_expert_tokens(mut s, name, ref, &idx, pname)!
 	mut parts := [][]f32{}
 	layer_base := '${s.root}/experts/exlr8-layer-${idx.layer:03d}'
 	for u in 0 .. idx.units {
@@ -993,7 +993,7 @@ pub fn (mut s Exlr8DecodeSession) decode_native_expert_gpu_f16(name string, stre
 	ref := s.expert_map[name] or { return error('EXLR8: tensor ${name} is not an EXLR8 expert') }
 	idx := s.expert_idx[ref.idx_idx]
 	pname := exlr8_dec_proj_name(ref.proj)
-	tokens := exlr8_dec_expert_tokens(mut s, name, ref, idx, pname)!
+	tokens := exlr8_dec_expert_tokens(mut s, name, ref, &idx, pname)!
 	for tok in tokens {
 		if !exlr8_is_native_store(tok) {
 			return Exlr8NativeExpertDecode{}
@@ -1028,7 +1028,7 @@ pub fn (mut s Exlr8DecodeSession) decode_f16_bits(name string) ![]u16 {
 		idx := s.expert_idx[ref.idx_idx]
 		pname := exlr8_dec_proj_name(ref.proj)
 		if exlr8_gpu_available() {
-			tokens := exlr8_dec_expert_tokens(mut s, name, ref, idx, pname)!
+			tokens := exlr8_dec_expert_tokens(mut s, name, ref, &idx, pname)!
 			for tok in tokens {
 				if exlr8_is_native_store(tok) {
 					has_gpu_native = true
@@ -1050,9 +1050,9 @@ pub fn (mut s Exlr8DecodeSession) decode_f16_bits(name string) ![]u16 {
 				map[string][]u8{}
 			}
 			if ovmap.len == 0 {
-				vals = exlr8_dense_decode(&df, m)!
+				vals = exlr8_dense_decode(&df, &m)!
 			} else {
-				vals = exlr8_dense_decode_overlay(&df, m, ovmap)!
+				vals = exlr8_dense_decode_overlay(&df, &m, ovmap)!
 			}
 		}
 	} else {
@@ -1091,9 +1091,9 @@ pub fn (mut s Exlr8DecodeSession) decode_f32(name string) ![]f32 {
 				map[string][]u8{}
 			}
 			if ovmap.len == 0 {
-				vals = exlr8_dense_decode(&df, m)!
+				vals = exlr8_dense_decode(&df, &m)!
 			} else {
-				vals = exlr8_dense_decode_overlay(&df, m, ovmap)!
+				vals = exlr8_dense_decode_overlay(&df, &m, ovmap)!
 			}
 		}
 	} else {

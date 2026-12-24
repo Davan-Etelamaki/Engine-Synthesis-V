@@ -69,7 +69,7 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 	}
 	synth_gpu_h2d(d_k, h_k.data, u64(h_k.len) * 4, s)
 
-	rc_rope := dispatch_synth_kv(SynthKvDispatchArgs{
+	rc_rope := dispatch_synth_kv(&SynthKvDispatchArgs{
 		mode:       2
 		k_inout:    unsafe { &f32(d_k) }
 		num_heads:  i32(num_heads)
@@ -113,7 +113,7 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 	mut poison_dec := []f32{len: t_elems, init: f32(math.nan())}
 	synth_gpu_h2d(d_dec, poison_dec.data, u64(t_elems) * 4, s)
 
-	assert dispatch_synth_kv(SynthKvDispatchArgs{
+	assert dispatch_synth_kv(&SynthKvDispatchArgs{
 		mode:       3
 		k_in:       unsafe { &f32(d_in) }
 		codes_i8:   unsafe { &i8(d_codes) }
@@ -121,7 +121,7 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 		num_rows:   i32(t_rows)
 		dim:        i32(t_dim)
 	}, s) == 0
-	assert dispatch_synth_kv(SynthKvDispatchArgs{
+	assert dispatch_synth_kv(&SynthKvDispatchArgs{
 		mode:       4
 		codes_i8:   unsafe { &i8(d_codes) }
 		scales_f32: unsafe { &f32(d_scales) }
@@ -165,7 +165,7 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 		cuda.free_device(d_hscratch)
 	}
 	synth_gpu_h2d(d_pg, h_pg.data, u64(page_bytes), s)
-	assert dispatch_synth_kv(SynthKvDispatchArgs{
+	assert dispatch_synth_kv(&SynthKvDispatchArgs{
 		mode:          8
 		page_data:     unsafe { &u8(d_pg) }
 		out_hashes:    unsafe { &u64(d_hash) }
@@ -181,7 +181,7 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 
 	h_pg[17] ^= u8(0x01)
 	synth_gpu_h2d(d_pg, h_pg.data, u64(page_bytes), s)
-	assert dispatch_synth_kv(SynthKvDispatchArgs{
+	assert dispatch_synth_kv(&SynthKvDispatchArgs{
 		mode:          8
 		page_data:     unsafe { &u8(d_pg) }
 		out_hashes:    unsafe { &u64(d_hash) }
@@ -238,7 +238,7 @@ fn test_dispatch_synth_gdn_ops_live_gpu_parity() {
 	synth_gpu_h2d(d_gate, h_gate.data, u64(rows) * 4, s)
 	synth_gpu_h2d(d_out, h_poison.data, u64(total + 4) * 4, s)
 
-	assert dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+	assert dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 		mode:       6
 		residual:   unsafe { &f32(d_res) }
 		steer_vec:  unsafe { &f32(d_steer) }
@@ -267,7 +267,7 @@ fn test_dispatch_synth_gdn_ops_live_gpu_parity() {
 	}
 
 	// Out-of-band layer_idx=12 must copy residual untouched.
-	assert dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+	assert dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 		mode:       6
 		residual:   unsafe { &f32(d_res) }
 		steer_vec:  unsafe { &f32(d_steer) }
@@ -313,7 +313,7 @@ fn test_dispatch_synth_gdn_ops_live_gpu_parity() {
 		cuda.free_device(d_sc)
 	}
 	synth_gpu_h2d(d_scores, h_scores.data, u64(k_rows * n_scores) * 4, s)
-	assert dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+	assert dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 		mode:          7
 		scores:        unsafe { &f32(d_scores) }
 		out_f32:       unsafe { &f32(d_vals) }
@@ -367,7 +367,7 @@ fn test_dispatch_synth_gemv_moe_live_gpu_parity() {
 		cuda.free_device(d_wts)
 	}
 	synth_gpu_h2d(d_logits, h_logits.data, u64(h_logits.len) * 4, s)
-	assert dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+	assert dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 		mode:            14
 		logits_f32:      unsafe { &f32(d_logits) }
 		out_ids_i32:     unsafe { &i32(d_ids) }
@@ -405,7 +405,7 @@ fn test_dispatch_synth_gemv_moe_live_gpu_parity() {
 		cuda.free_device(d_pk)
 	}
 	synth_gpu_h2d(d_fp, h_fp.data, u64(h_fp.len) * 4, s)
-	assert dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+	assert dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 		mode:      15
 		in_f32:    unsafe { &f32(d_fp) }
 		out_u8:    unsafe { &u8(d_pk) }
@@ -438,7 +438,7 @@ fn test_dispatch_synth_gemv_moe_live_gpu_parity() {
 		cuda.free_device(d_nact)
 	}
 	synth_gpu_h2d(d_eids, h_eids.data, u64(h_eids.len) * 4, s)
-	assert dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+	assert dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 		mode:           5
 		expert_ids:     unsafe { &i32(d_eids) }
 		sorted_experts: unsafe { &i32(d_se) }

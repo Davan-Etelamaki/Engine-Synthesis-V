@@ -133,7 +133,7 @@ fn test_qwen_gpu_pipeline_pure_helpers() {
 	rt.load_controlnet_weights('') or { failed = true }
 	assert failed
 	failed = false
-	_ = rt.generate_gpu(WorkflowPlan{}, 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{},
+	_ = rt.generate_gpu(&WorkflowPlan{}, 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{},
 		0, &empty_patch, false) or {
 		failed = true
 		EncodedImage{}
@@ -223,14 +223,14 @@ fn test_qwen_fixes_cpu_invariants() {
 	}
 	mut scope := GpuBufScope{}
 	mut multi_rejected := false
-	_, _ = qp_prepare_controlnet_residuals(mut rt, WorkflowStage{}, [EncodedImage{}, EncodedImage{}],
+	_, _ = qp_prepare_controlnet_residuals(mut rt, &WorkflowStage{}, [EncodedImage{}, EncodedImage{}],
 		2, 2, mut scope) or {
 		multi_rejected = true
 		[]voidptr{}, false
 	}
 	assert multi_rejected
 	mut no_unit_rejected := false
-	_, _ = qp_prepare_controlnet_residuals(mut rt, WorkflowStage{}, [EncodedImage{}], 2, 2,
+	_, _ = qp_prepare_controlnet_residuals(mut rt, &WorkflowStage{}, [EncodedImage{}], 2, 2,
 		mut scope) or {
 		no_unit_rejected = true
 		[]voidptr{}, false
@@ -298,7 +298,7 @@ fn test_blend_multi_control_maps_f32_and_fun_weights() {
 	}
 
 	// Fun multi-unit layer weights sum enabled units safely capped at 4.0.
-	fw := qp_fun_control_weights_for_step(WorkflowStage{
+	fw := qp_fun_control_weights_for_step(&WorkflowStage{
 		controlnets: [u0, u1]
 	}, 4, f32(0.5))!
 	assert fw.len == 4

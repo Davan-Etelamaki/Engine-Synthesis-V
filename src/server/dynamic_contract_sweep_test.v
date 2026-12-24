@@ -48,7 +48,7 @@ fn sweep_make_tool_ctx() (&ServerToolContext, string) {
 	cfg.memory_data_dir = tmp_dir
 	cfg.guard_score_mode = 'shadow'
 	cfg.image_guard_mode = 'note'
-	return new_server_tool_context(cfg), tmp_dir
+	return new_server_tool_context(&cfg), tmp_dir
 }
 
 fn sweep_decode_any(raw string) json2.Any {
@@ -275,7 +275,17 @@ fn test_dynamic_sweep_all_client_only_image_ops() {
 			continue
 		}
 		client_count++
-		payload := '{"ops":[{"op":${jstr(spec.op)},"params":{"probe":7,"nested":{"k":1}},"top_flag":true}]}'
+		extra_req := match spec.op {
+			'draw.text' { ',"text":"Sweep"' }
+			'svg' { ',"svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\"><rect width=\\"4\\" height=\\"4\\"/></svg>"' }
+			else { '' }
+		}
+		payload := '{"ops":[{"op":${jstr(spec.op)},"params":{"probe":7,"nested":{"k":1}},"top_flag":true${extra_req}}]}'
+		if extra_req.len > 0 {
+			missing_req_out := execute_agent_tool_call_with_ctx(mut s, 'run_layer_ops',
+				'{"ops":[{"op":${jstr(spec.op)}}]}', 0, 'sweep_missing_${client_count}', mut ctx)
+			assert !missing_req_out.ok && missing_req_out.error_code == 'invalid_layer_op', 'client_only op ${spec.op} without required field must fail closed with invalid_layer_op'
+		}
 
 		det_out := execute_agent_tool_call_with_ctx(mut s, 'run_deterministic_ops', payload,
 			0, 'sweep_det_${client_count}', mut ctx)
@@ -479,7 +489,7 @@ fn test_dynamic_sweep_web_tools_enabled_ssrf_deny() {
 	cfg.memory_data_dir = tmp_dir
 	cfg.guard_score_mode = 'shadow'
 	cfg.image_guard_mode = 'note'
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 	ctx.web_cfg = WebToolsConfig{
 		searxng_url: ''
 	}

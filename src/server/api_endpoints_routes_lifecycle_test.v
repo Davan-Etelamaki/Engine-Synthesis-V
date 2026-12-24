@@ -673,23 +673,23 @@ fn test_d1_21_lifecycle_deep_sleep_vram_instances_hf() {
 	}
 	assert h.handle(cov_post('/wake/checkpoint', '{}')).status_code == 501
 
-	// Non-draining VRAM adjustment
-	r_vp := h.handle(cov_post('/v1/vram', '{"expert_cache_mb":2048}'))
-	assert r_vp.status_code == 200 && r_vp.body.contains('"non_draining":true') && r_vp.body.contains('"expert_cache_mb":2048')
+	// Unwired expert_cache_mb mutation fails closed with 501; vram_reserve_gib applies cleanly
+	r_vp_bad := h.handle(cov_post('/v1/vram', '{"expert_cache_mb":2048}'))
+	assert r_vp_bad.status_code == 501 && r_vp_bad.body.contains('unsupported_operation')
+	r_vp := h.handle(cov_post('/v1/vram', '{"vram_reserve_gib":2.5}'))
+	assert r_vp.status_code == 200 && r_vp.body.contains('"non_draining":true') && r_vp.body.contains('"vram_reserve_gib":2.50')
 
-	// 2. Instances CRUD
-	assert h.handle(cov_post('/api/v1/instances', '{"id":"inst-a","model":"test-model","vram_mb":4096}')).status_code == 200
+	// 2. Instances: read-only GET works; unwired POST/DELETE fail closed with 501
+	assert h.handle(cov_post('/api/v1/instances', '{"id":"inst-a","model":"test-model","vram_mb":4096}')).status_code == 501
 	r_il := h.handle(cov_get('/api/v1/instances'))
-	assert r_il.status_code == 200 && r_il.body.contains('"id":"inst-a"')
-	assert h.handle(cov_delete('/api/v1/instances/inst-a')).status_code == 200
-	assert h.handle(cov_delete('/api/v1/instances/inst-a')).status_code == 404
+	assert r_il.status_code == 200
+	assert h.handle(cov_delete('/api/v1/instances/inst-a')).status_code == 501
 
-	// 3. HF models + Download job CRUD + sabotage path-traversal rejection
+	// 3. HF models + Download: read-only GET works; unwired POST fails closed with 501
 	assert h.handle(cov_get('/api/hf/models')).status_code == 200
+	assert h.handle(cov_get('/api/download')).status_code == 200
 	r_dl := h.handle(cov_post('/api/download', '{"repo_id":"example-org/qwen-model","revision":"main"}'))
-	assert r_dl.status_code == 200 && r_dl.body.contains('"status":"queued"')
-	assert h.handle(cov_get('/api/download')).body.contains('example-org/qwen-model')
-	assert h.handle(cov_post('/api/download', '{"repo_id":"../../etc/passwd"}')).status_code == 400
+	assert r_dl.status_code == 501 && r_dl.body.contains('unsupported_operation')
 }
 
 fn test_d1_22_audio_asr_tts_diffusion_images_and_doc_extract() {
@@ -728,30 +728,15 @@ fn test_d1_23_outbound_mcp_hub_and_tool_media() {
 	cov_reset_p3_compat_state(mut st)
 	_, mut h := cov_new_handler(cov_p0_mock_infer)
 
-	// 1. Default-DENY arbitrary stdio MCP endpoint; allow explicitly allowlisted absolute executable
-	r_deny := h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"fs-tools","transport":"stdio","endpoint":"mcp-fs","max_restarts":2}'))
-	assert r_deny.status_code == 403 && r_deny.body.contains('stdio_forbidden')
-	os.setenv('ESV_MCP_STDIO_ALLOWLIST', '/bin/true', true)
-	defer {
-		os.unsetenv('ESV_MCP_STDIO_ALLOWLIST')
-	}
-	r1 := h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"fs-tools","transport":"stdio","endpoint":"/bin/true","max_restarts":2}'))
-	assert r1.status_code == 200 && r1.body.contains('"healthy":true')
-	r2 := h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"web-tools","transport":"streamable_http","endpoint":"https://93.184.216.34/sse"}'))
-	assert r2.status_code == 200
-	assert h.handle(cov_get('/v1/mcp/hub/servers')).body.contains('"count":2')
+	// 1. Outbound MCP hub mutators fail closed with 501; read-only GET remains 200
+	assert h.handle(cov_get('/v1/mcp/hub/servers')).status_code == 200
+	assert h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"fs-tools","transport":"stdio","endpoint":"/bin/true","max_restarts":2}')).status_code == 501
+	assert h.handle(cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}')).status_code == 501
 
-	// 2. Bounded auto-restart + circuit breaker sabotage proof
-	assert h.handle(cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}')).status_code == 200
-	assert h.handle(cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}')).status_code == 200
-	r_open := h.handle(cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}'))
-	assert r_open.status_code == 503 && r_open.body.contains('mcp_circuit_open')
-
-	// 3. /tool-media/* blob store + invalid transport sabotage proof
+	// 2. /tool-media/* blob store
 	assert h.handle(cov_post('/tool-media/chart_01.bin', 'BINARY_MEDIA_BLOB')).status_code == 200
 	r_m := h.handle(cov_get('/tool-media/chart_01.bin'))
 	assert r_m.status_code == 200 && r_m.body == 'BINARY_MEDIA_BLOB'
-	assert h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"bad","transport":"ftp","endpoint":"x"}')).status_code == 400
 }
 
 fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
@@ -765,10 +750,9 @@ fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 		}
 	})
 
-	// 1. engine-ext-v1 SP1..SP4 registration + sabotage invalid SP9
-	assert h.handle(cov_post('/v1/extensions', '{"id":"ext-audit","api_version":"engine-ext-v1","service_points":["SP1","SP3"]}')).status_code == 200
-	assert h.handle(cov_get('/v1/extensions')).body.contains('"id":"ext-audit"')
-	assert h.handle(cov_post('/v1/extensions', '{"id":"ext-bad","api_version":"engine-ext-v1","service_points":["SP9"]}')).status_code == 400
+	// 1. engine-ext-v1 read-only GET works; unwired POST fails closed with 501
+	assert h.handle(cov_get('/v1/extensions')).status_code == 200
+	assert h.handle(cov_post('/v1/extensions', '{"id":"ext-audit","api_version":"engine-ext-v1","service_points":["SP1","SP3"]}')).status_code == 501
 
 	// 2. Harness routing proxies (Claude Code / Codex / Hermes) + mode aliases + failover
 	r_cc := h.handle(cov_post('/v1/proxy/route', '{"model":"qwen4-consensus","harness":"claude-code","local_healthy":true}'))
@@ -776,9 +760,9 @@ fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 	r_fo := h.handle(cov_post('/v1/proxy/route', '{"model":"qwen4-auto","harness":"codex","local_healthy":false}'))
 	assert r_fo.status_code == 200 && r_fo.body.contains('"target_backend":"cloud_failover"') && r_fo.body.contains('"retry_hollow":true')
 
-	// 3. 400-enum auto-learning
+	// 3. Unwired 400-enum auto-learning mutator fails closed with 501
 	r_lr := h.handle(cov_post('/v1/proxy/learn-400', '{"param":"reasoning_effort","error_body":"Invalid reasoning_effort: must be one of: low, medium, high."}'))
-	assert r_lr.status_code == 200 && r_lr.body.contains('"low"') && r_lr.body.contains('"high"')
+	assert r_lr.status_code == 501 && r_lr.body.contains('unsupported_operation')
 
 	// 4. Live /v1/chat/completions wiring for D3-15 (DSML auto-translation) + D3-16 (-consensus Quorum-2 + audit header)
 	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model-consensus","enable_thinking":false,"messages":[{"role":"user","content":"weather"}]}'))
@@ -793,20 +777,21 @@ fn test_d1_25_observability_requests_settings_debug_openapi_vllm_histograms() {
 	cov_reset_p3_compat_state(mut st_rst)
 	_, mut h := cov_new_handler(cov_p0_mock_infer)
 
-	// 1. Settings persistence
-	assert h.handle(cov_post('/settings', '{"theme":"dark","default_temp":"0.6"}')).status_code == 200
+	// 1. Settings: read-only GET works; unwired POST fails closed with 501
+	assert h.handle(cov_post('/settings', '{"theme":"dark","default_temp":"0.6"}')).status_code == 501
 	r_set := h.handle(cov_get('/config'))
-	assert r_set.status_code == 200 && r_set.body.contains('"theme":"dark"')
+	assert r_set.status_code == 200 && r_set.body.contains('"settings"')
 
-	// 2. Debug routes + OpenAPI + Laya/Narrator/Shadow controls
+	// 2. Debug routes + OpenAPI + Laya/Narrator/Shadow controls (POST -> 501, GET -> 200)
 	assert h.handle(cov_get('/debug/profile?counters=1')).body.contains('"counters"')
 	assert h.handle(cov_get('/debug/ecu')).status_code == 200
 	r_rst := h.handle(cov_post('/debug/kernel-coverage/reset', '{}'))
 	assert r_rst.status_code == 200 && r_rst.body.contains('"reset_count":1')
 	assert h.handle(cov_get('/openapi.json')).body.contains('"openapi":"3.1.0"')
-	assert h.handle(cov_post('/v1/laya/control', '{"enabled":true,"profile":"turbo"}')).body.contains('"profile":"turbo"')
-	assert h.handle(cov_post('/v1/narrator/control', '{"enabled":true,"voice":"nova"}')).body.contains('"voice":"nova"')
-	assert h.handle(cov_post('/v1/shadow/control', '{"enabled":true,"sample_pct":12.5}')).body.contains('"sample_pct":12.50')
+	assert h.handle(cov_post('/v1/laya/control', '{"enabled":true,"profile":"turbo"}')).status_code == 501
+	assert h.handle(cov_post('/v1/narrator/control', '{"enabled":true,"voice":"nova"}')).status_code == 501
+	assert h.handle(cov_post('/v1/shadow/control', '{"enabled":true,"sample_pct":12.5}')).status_code == 501
+	assert h.handle(cov_get('/v1/shadow/control')).status_code == 200
 
 	// 3. Live request history & recent traces reflect real requests
 	assert h.handle(cov_get('/api/requests')).body.contains('/openapi.json')
@@ -936,7 +921,7 @@ fn test_all_subsystem_wiring_alarms_and_healthy_green() {
 		draft_tokens:     8
 		disk_cache_mb:    8192
 	}
-	healthy := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+	healthy := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                  ok_cfg
 		has_model:            true
 		dflash_ready:         true
@@ -962,7 +947,7 @@ fn test_all_subsystem_wiring_alarms_and_healthy_green() {
 		draft_tokens:     3
 		disk_cache_mb:    8192
 	}
-	bad_a := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+	bad_a := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                  bad_cfg
 		has_model:            true
 		dflash_ready:         true
@@ -994,7 +979,7 @@ fn test_all_subsystem_wiring_alarms_and_healthy_green() {
 	assert codes['mtp_desync_skips_nonzero']
 
 	// DFlash configured but not loaded + spec dead under load
-	not_loaded := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+	not_loaded := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                 ok_cfg
 		has_model:           true
 		dflash_ready:        false

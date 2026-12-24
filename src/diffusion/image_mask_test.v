@@ -188,7 +188,7 @@ fn test_inpaint_full_res_crop_and_paste_roundtrip() {
 	if _ := crop_pixels(&base, InpaintCropBox{ x: 50, y: 50, w: 32, h: 32 }) {
 		assert false, 'expected bounds error on OOB crop box'
 	}
-	eff_plan, eff_mask := prepare_wired_edit_args(WorkflowPlan{
+	eff_plan, eff_mask := prepare_wired_edit_args(&WorkflowPlan{
 		stages: [WorkflowStage{ width: 64, height: 64, steps: 4, denoise: 1.0 }]
 	}, base, mask, f32(0.55), 4) or { panic(err) }
 	assert eff_plan.stages[0].denoise > 0.54 && eff_plan.stages[0].denoise < 0.56

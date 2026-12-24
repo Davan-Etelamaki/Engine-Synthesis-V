@@ -531,7 +531,7 @@ fn parse_prompt_assist_layer_stack(raw json2.Any) string {
 				}
 				bb := if v := lm['bbox'] { format_bbox_short(v, cw, ch) } else { '' }
 				bb_s := if bb.len > 0 { ' bbox=${bb}' } else { '' }
-				role := infer_agent_layer_role(ImageAgentClientLayer{
+				role := infer_agent_layer_role(&ImageAgentClientLayer{
 					id:           id
 					name:         name
 					kind:         kind

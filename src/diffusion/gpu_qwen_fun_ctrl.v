@@ -155,7 +155,7 @@ pub fn qwen21_fun_inject_hints_at_layer_f32(mut joint_hidden []f32, hints [][]f3
 // load_gpu_qwen21_fun_controlnet_weights streams a single-file Qwen-Image 2.1
 // Fun-ControlNet-Union safetensors (dense BF16 and/or EXL3 5-bit .trellis/.suh/
 // .svh) onto device while preserving exact tensor names (including .to_out.0).
-pub fn load_gpu_qwen21_fun_controlnet_weights(path string, stream cuda.Stream) !GpuModelWeights {
+fn load_gpu_qwen21_fun_controlnet_weights(path string, stream cuda.Stream) !GpuModelWeights {
 	hdr := read_safetensors_header(path)!
 	validate_qwen21_fun_controlnet_header(&hdr)!
 	if bad_key := has_unsupported_exl3_qweight_suffix_opt(&hdr) {
@@ -331,10 +331,10 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt GpuQwenImage
 
 // run_qwen_wired_generate executes wired Qwen-Image generation after resolving
 // LoRAs/embeddings and any dynamically requested Qwen-Image 2.1 ControlNet.
-fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRuntime, model_name string, arch DiffusionArch, plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage) !EncodedImage {
+fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRuntime, model_name string, arch DiffusionArch, plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage) !EncodedImage {
 	_ = model_name
 	loras_by_key, loras_flat, overlays, lora_epoch, emb_patch := resolve_live_lora_and_adapters(mut eng,
-		&plan, arch, &active_rt.dit_weights, active_rt.stream)!
+		plan, arch, &active_rt.dit_weights, active_rt.stream)!
 	defer {
 		restore_and_free_lycoris_overlays(mut active_rt.dit_weights, overlays, active_rt.stream)
 		free_live_gpu_lora_temps(loras_flat, active_rt.stream)
@@ -342,7 +342,7 @@ fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRu
 	saved_has_cn := active_rt.has_controlnet
 	mut swapped_cn := false
 	if control_maps.len > 0 {
-		has_unit := resolve_live_qwen_controlnet(mut eng, mut active_rt, &plan)!
+		has_unit := resolve_live_qwen_controlnet(mut eng, mut active_rt, plan)!
 		if !has_unit {
 			return error('control_maps supplied without an enabled ControlNet unit')
 		}
@@ -373,7 +373,7 @@ fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRu
 // qwen21_fun_prepare_control_129_device encodes the control image through the
 // VAE directly to device BF16 [64, lat_h, lat_w] and packs [img_len, 129] BF16
 // conditioning on device via diff_pack_control_129_bf16 (zero full-latent D2H).
-fn qwen21_fun_prepare_control_129_device(mut rt GpuQwenImageRuntime, unit ControlNetUnit, ctrl_img &DecodedPixels, stage_w int, stage_h int, lat_h int, lat_w int, raw_mask []f32, init_lat []f32, mut scope GpuBufScope) !voidptr {
+fn qwen21_fun_prepare_control_129_device(mut rt GpuQwenImageRuntime, unit &ControlNetUnit, ctrl_img &DecodedPixels, stage_w int, stage_h int, lat_h int, lat_w int, raw_mask []f32, init_lat []f32, mut scope GpuBufScope) !voidptr {
 	z_dim := rt.vae_cfg.z_dim
 	if z_dim != qwen21_fun_latent_channels {
 		return error('qwen21_fun: expected VAE z_dim=${qwen21_fun_latent_channels}, got ${z_dim}')

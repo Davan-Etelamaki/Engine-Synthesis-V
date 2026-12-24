@@ -216,7 +216,7 @@ fn (mut rt GpuMultiArchRuntime) apply_optional_gpu_adapters(gen_cfg &GpuMultiArc
 
 // load_gpu_multi_runtime loads a multi-architecture diffusion runtime onto GPU
 // for flux3_klein, flux1, flux2, sd35, sdxl, or sd15. Any failure rolls back VRAM.
-pub fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch DiffusionArch) !GpuMultiArchRuntime {
+fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch DiffusionArch) !GpuMultiArchRuntime {
 	if !is_multi_arch_supported(arch) {
 		return error('load_gpu_multi_runtime: unsupported architecture ${arch.str()}')
 	}
@@ -390,39 +390,19 @@ fn resolve_clip_l_prefix(gen_cfg_prefix string, te_weights &GpuModelWeights, use
 	return ''
 }
 
-// multi_normalize_control_maps_rgb normalizes decoded control maps (c=1..4) to
-// 3-channel RGB at exact (target_w, target_h) and converts each to [3, H, W]
-// NCHW FP32 hints in [0, 1].
-fn multi_normalize_control_maps_rgb(maps []DecodedPixels, target_w int, target_h int) ![][]f32 {
-	if target_w <= 0 || target_h <= 0 {
-		return error('generate_gpu: invalid control map target dims ${target_w}x${target_h}')
-	}
-	if maps.len == 0 {
-		return error('generate_gpu: control maps must not be empty')
-	}
-	mut out := [][]f32{cap: maps.len}
-	for ci, px in maps {
-		norm := normalize_init_image_rgb(&px, target_w, target_h) or {
-			return error('generate_gpu: control_maps[${ci}] normalize failed: ${err}')
-		}
-		out << rgb_hwc_u8_to_nchw_f32(norm.pixels, target_w, target_h)!
-	}
-	return out
-}
-
 // generate_gpu runs a stateless full-graph end-to-end GPU generation pass for
 // the loaded architecture. Fails fast if required TE, VAE, or ControlNet weights
 // or tokenized prompt IDs are absent; zero synthetic weights or shortcuts.
-pub fn (mut rt GpuMultiArchRuntime) generate_gpu(plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras []GpuLoraAdapter, emb_patch &PromptEmbeddingPatch) !EncodedImage {
+fn (mut rt GpuMultiArchRuntime) generate_gpu(plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras []GpuLoraAdapter, emb_patch &PromptEmbeddingPatch) !EncodedImage {
 	return rt.generate_gpu_full(plan, seed, init_image, mask, control_maps, emb_patch,
-		GpuMultiArchGenerateConfig{
+		&GpuMultiArchGenerateConfig{
 			loras_flat: loras
 		})
 }
 
 // generate_gpu_full executes the 100% device-resident full-graph denoising loop
 // for flux3_klein, flux1, flux2, sd35, sdxl, or sd15 using Lane D1/D2 real kernels.
-pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, emb_patch &PromptEmbeddingPatch, gen_cfg GpuMultiArchGenerateConfig) !EncodedImage {
+pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, emb_patch &PromptEmbeddingPatch, gen_cfg &GpuMultiArchGenerateConfig) !EncodedImage {
 	if !is_multi_arch_supported(rt.arch) {
 		return error('generate_gpu: unsupported architecture ${rt.arch.str()}')
 	}
@@ -449,7 +429,8 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 			}
 		}
 	}
-	multi_validate_plan_features(rt.arch, &plan, plan.guidance_mode == .pag && plan.pag_scale != 0.0)!
+	multi_validate_plan_features(rt.arch, plan, plan.guidance_mode == .pag && plan.pag_scale != 0.0)!
+	validate_loaded_quant_mode(plan.quant_mode, &rt.backbone_weights, rt.arch)!
 	has_bundled_te := 'clip_l.text_model.embeddings.token_embedding.weight' in rt.backbone_weights.dense_tensors
 	has_bundled_vae := 'decoder.conv_in.weight' in rt.backbone_weights.dense_tensors
 	if !multi_has_weights(&rt.backbone_weights) {
@@ -505,12 +486,10 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 	}
 	flux_has_guidance_emb := (rt.arch == .flux1 || rt.arch == .flux2) && flux_cfg_opt.guidance_embeds
 	mut need_any_cfg := false
-	if !flux_has_guidance_emb {
-		for st in plan.stages {
-			g := if is_finite_f32(st.cfg_scale) { st.cfg_scale } else { f32(1.0) }
-			if g != 1.0 {
-				need_any_cfg = true
-			}
+	for st in plan.stages {
+		if multi_stage_needs_cfg(flux_has_guidance_emb, plan, &st) {
+			need_any_cfg = true
+			break
 		}
 	}
 	mut pos_clip_ids := gen_cfg.pos_clip_ids.clone()
@@ -794,7 +773,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 	} else {
 		prompt_cache.seed_borrowed(plan.prompt, pos_ctx_buf, pos_pool_buf, pos_ctx_len)
 	}
-	_ = rt.apply_optional_gpu_adapters(&gen_cfg, mut pos_ctx_buf, d_nf)!
+	_ = rt.apply_optional_gpu_adapters(gen_cfg, mut pos_ctx_buf, d_nf)!
 
 	// Execute all stages sequentially, carrying latents cleanly across stages.
 	mut prev_lat := []f32{}
@@ -834,18 +813,26 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 	}
 	use_bundled_vae := !multi_has_weights(&rt.vae_weights) && has_bundled_vae
 
-	for stage_idx, stage in plan.stages {
+	mut prev_stage_w := 0
+	mut prev_stage_h := 0
+	for stage_idx, raw_stage in plan.stages {
+		stage_w, stage_h := qp_resolve_stage_dims(&raw_stage, prev_stage_w, prev_stage_h, stride)!
+		stage := WorkflowStage{
+			...raw_stage
+			width:  stage_w
+			height: stage_h
+		}
 		if gen_cfg.control_hints.len == 0 && decoded_ctrl_maps.len > 0 {
-			if stage.width != ctrl_cached_w || stage.height != ctrl_cached_h {
+			if stage.width != ctrl_cached_w || stage.height != ctrl_cached_h || stage_idx > 0 {
 				if ctrl_ptrs.len > 0 {
 					sync_stream_log(rt.stream, 'generate_gpu_full.ctrl_resize')
 					ctrl_scope.free_all()
-					ctrl_ptrs = []voidptr{}
+					ctrl_ptrs.clear()
 					ctrl_cached_w = 0
 					ctrl_cached_h = 0
 				}
-				stage_hints := multi_normalize_control_maps_rgb(decoded_ctrl_maps, stage.width,
-					stage.height)!
+				stage_hints := multi_normalize_control_maps_rgb_ext(decoded_ctrl_maps,
+					stage.controlnets, stage.width, stage.height)!
 				ctrl_ptrs = multi_upload_control_hints(mut ctrl_scope, stage_hints, rt.stream)!
 				resolved_hint_h = stage.height
 				resolved_hint_w = stage.width
@@ -868,18 +855,16 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 				}
 			}
 		}
-		stage_lat, lw, lh, fl_bf16 := rt.run_multi_stage_gpu(plan, stage_idx, stage, seed,
-			stride, lat_ch, use_bundled_vae, use_bundled_te, &vae_cfg, &clip_cfg, clip_l_pfx,
-			&clip_tok, has_clip_tok, emb_patch, init_image, mask, prev_lat, prev_lat_w, prev_lat_h,
-			pos_ctx_buf.dev_ptr, pos_ctx_len, pos_pool_buf.dev_ptr, neg_ctx_buf.dev_ptr,
-			neg_ctx_len, neg_pool_buf.dev_ptr, ctrl_ptrs, &stage_gen_cfg, flux_has_guidance_emb,
-			mut prompt_cache, mut flux_scratch, &flux_kv_cond, &flux_kv_uncond, mut flux_graph,
-			&sd35_kv_cond, &sd35_kv_uncond, mut sd35_graph, &unet_kv_pos, &unet_kv_neg,
-			mut unet_graph, mut final_scope)!
-		prev_lat = stage_lat.clone()
-		prev_lat_w = lw
-		prev_lat_h = lh
-		final_lat_bf16 = fl_bf16
+		prev_lat, prev_lat_w, prev_lat_h, final_lat_bf16 = rt.run_multi_stage_gpu(plan, stage_idx,
+			&stage, seed, stride, lat_ch, use_bundled_vae, use_bundled_te, &vae_cfg, &clip_cfg,
+			clip_l_pfx, &clip_tok, has_clip_tok, emb_patch, init_image, mask, prev_lat,
+			prev_lat_w, prev_lat_h, pos_ctx_buf.dev_ptr, pos_ctx_len, pos_pool_buf.dev_ptr,
+			neg_ctx_buf.dev_ptr, neg_ctx_len, neg_pool_buf.dev_ptr, ctrl_ptrs, &stage_gen_cfg,
+			flux_has_guidance_emb, mut prompt_cache, mut flux_scratch, &flux_kv_cond,
+			&flux_kv_uncond, mut flux_graph, &sd35_kv_cond, &sd35_kv_uncond, mut sd35_graph,
+			&unet_kv_pos, &unet_kv_neg, mut unet_graph, mut final_scope)!
+		prev_stage_w = stage_w
+		prev_stage_h = stage_h
 	}
 
 	mut dec_lat_ptr := final_lat_bf16
@@ -909,14 +894,14 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 	if m_px := mask {
 		if init_px := init_image {
 			norm_init := normalize_init_image_rgb(&init_px, out_w, out_h)!
-			multi_blend_inpaint_mask(mut rgb, out_w, out_h, &norm_init, &m_px)!
+			multi_blend_inpaint_mask_ext(mut rgb, out_w, out_h, &norm_init, &m_px, plan.soft_blend)!
 		}
 	}
 	return encode_image(rgb, out_w, out_h, 3, plan.output_format, plan.output_compression,
 		seed)
 }
 
-fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx int, stage WorkflowStage, seed i64, stride int, lat_ch int, use_bundled_vae bool, use_bundled_te bool, vae_cfg &VaeKlConfig, clip_cfg &ClipEncoderConfig, clip_l_pfx string, clip_tok &tokenizer.BpeTokenizer, has_clip_tok bool, emb_patch &PromptEmbeddingPatch, init_image ?DecodedPixels, mask ?DecodedPixels, prev_lat []f32, prev_lat_w int, prev_lat_h int, d_pos_ctx voidptr, pos_ctx_len int, d_pos_pool voidptr, d_neg_ctx voidptr, neg_ctx_len int, d_neg_pool voidptr, ctrl_ptrs []voidptr, gen_cfg &GpuMultiArchGenerateConfig, flux_has_guidance_emb bool, mut prompt_cache MultiArchPromptCache, mut flux_scratch FluxScratch, flux_kv_cond &GpuFluxTextKvCache, flux_kv_uncond &GpuFluxTextKvCache, mut flux_graph GpuFluxStepGraph, sd35_kv_cond &GpuSd35TextKvCache, sd35_kv_uncond &GpuSd35TextKvCache, mut sd35_graph GpuSd35StepGraph, unet_kv_pos &GpuUnetCrossKvCache, unet_kv_neg &GpuUnetCrossKvCache, mut unet_graph GpuUnetStepGraph, mut final_scope GpuBufScope) !([]f32, int, int, voidptr) {
+fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan &WorkflowPlan, stage_idx int, stage &WorkflowStage, seed i64, stride int, lat_ch int, use_bundled_vae bool, use_bundled_te bool, vae_cfg &VaeKlConfig, clip_cfg &ClipEncoderConfig, clip_l_pfx string, clip_tok &tokenizer.BpeTokenizer, has_clip_tok bool, emb_patch &PromptEmbeddingPatch, init_image ?DecodedPixels, mask ?DecodedPixels, prev_lat []f32, prev_lat_w int, prev_lat_h int, d_pos_ctx voidptr, pos_ctx_len int, d_pos_pool voidptr, d_neg_ctx voidptr, neg_ctx_len int, d_neg_pool voidptr, ctrl_ptrs []voidptr, gen_cfg &GpuMultiArchGenerateConfig, flux_has_guidance_emb bool, mut prompt_cache MultiArchPromptCache, mut flux_scratch FluxScratch, flux_kv_cond &GpuFluxTextKvCache, flux_kv_uncond &GpuFluxTextKvCache, mut flux_graph GpuFluxStepGraph, sd35_kv_cond &GpuSd35TextKvCache, sd35_kv_uncond &GpuSd35TextKvCache, mut sd35_graph GpuSd35StepGraph, unet_kv_pos &GpuUnetCrossKvCache, unet_kv_neg &GpuUnetCrossKvCache, mut unet_graph GpuUnetStepGraph, mut final_scope GpuBufScope) !([]f32, int, int, voidptr) {
 	d_nf := unsafe { &int(rt.d_nonfinite) }
 	lat_w := if stage.width / stride > 0 { stage.width / stride } else { 1 }
 	lat_h := if stage.height / stride > 0 { stage.height / stride } else { 1 }
@@ -943,7 +928,7 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 		scope.free_all()
 	}
 	use_pag := plan.guidance_mode == .pag && plan.pag_scale != 0.0
-	multi_validate_plan_features(rt.arch, &plan, use_pag)!
+	multi_validate_plan_features(rt.arch, plan, use_pag)!
 	use_regional := plan.regional_zones.len > 0
 	mut d_lat_f32 := scope.alloc(lat_bytes)!
 	d_zone_bf16 := if use_regional { scope.alloc(lat_bf16_bytes)! } else { voidptr(unsafe { nil }) }
@@ -1088,7 +1073,7 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 	}
 
 	guidance := if is_finite_f32(stage.cfg_scale) { stage.cfg_scale } else { f32(1.0) }
-	need_cfg := guidance != 1.0 && !flux_has_guidance_emb
+	need_cfg := multi_stage_needs_cfg(flux_has_guidance_emb, plan, stage)
 	is_sd := rt.arch == .sd15 || rt.arch == .sdxl
 	pred_type := if is_sd && gen_cfg.pred_type == .flow {
 		PredictionType.eps
@@ -1096,7 +1081,7 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 		gen_cfg.pred_type
 	}
 	total_steps := stage.steps - start_idx
-	stage_prompt_sched := multi_compile_prompt_schedule(&plan, total_steps)!
+	stage_prompt_sched := multi_compile_prompt_schedule(plan, total_steps)!
 	has_prompt_switch := stage_prompt_sched.len > 1
 		|| (stage_prompt_sched.len == 1 && stage_prompt_sched[0].prompt != plan.prompt)
 	mut zone_entries := []MultiArchPromptCacheEntry{}
@@ -1199,15 +1184,17 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 		reused_cache := step_cache.try_reuse_gpu(rel_step, d_lat_f32, d_cache_prev_x,
 			d_cache_rel_l1, d_cache_pair, d_cache_buf, d_cfg_f32, lat_n, lat_bytes, rt.stream)!
 		if !reused_cache {
-			d2_check_rc(cuda.diff_cast_bf16_f32(d_lat_f32, d_lat_bf16, i64(lat_n64), 1, rt.stream),
+			d_model_in, edm_skip, edm_out := multi_edm_precond_in_f32(plan.edm_precond, sigma,
+				d_lat_f32, d_x0_f32, lat_n64, rt.stream, 'gen.edm.in')!
+			d2_check_rc(cuda.diff_cast_bf16_f32(d_model_in, d_lat_bf16, i64(lat_n64), 1, rt.stream),
 				'gen.step_lat.cast')!
 			rt.multi_dispatch_backbone_step(d_lat_bf16, lat_w, lat_h, sigma, sigma_next,
 				guidance, step_pos_ctx, step_pos_len, step_pos_pool, d_neg_ctx, neg_ctx_len,
 				d_neg_pool, d_cond_bf16, d_uncond_bf16, need_cfg, step_frac, stage.sampler,
-				stage.controlnets, ctrl_ptrs, gen_cfg, &plan, has_prompt_switch, use_regional,
-				use_ref_adain, use_pag, true, mut warmup, mut flux_scratch, flux_kv_cond,
-				flux_kv_uncond, mut flux_graph, sd35_kv_cond, sd35_kv_uncond, mut sd35_graph,
-				unet_kv_pos, unet_kv_neg, mut unet_graph)!
+				stage.controlnets, ctrl_ptrs, gen_cfg, plan, has_prompt_switch, use_regional,
+				use_ref_adain, use_pag, !plan.edm_precond, mut warmup, mut flux_scratch,
+				flux_kv_cond, flux_kv_uncond, mut flux_graph, sd35_kv_cond, sd35_kv_uncond,
+				mut sd35_graph, unet_kv_pos, unet_kv_neg, mut unet_graph)!
 			d2_check_rc(cuda.diff_cast_bf16_f32(d_cond_bf16, d_cond_f32, i64(lat_n64), 0,
 				rt.stream), 'gen.step_cond.cast')!
 			if need_cfg {
@@ -1240,9 +1227,12 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 				d2_check_rc(cuda.diff_cast_bf16_f32(d_uncond_bf16, d_pert_f32, i64(lat_n64), 0,
 					rt.stream), 'gen.step_pag.cast')!
 			}
-			qp_apply_guidance_gpu(plan, d_cond_f32, d_uncond_f32, d_pert_f32, d_cfg_f32, lat_n,
-				lat_ch, int(hw64), lat_h, lat_w, guidance, need_cfg, rel_step, mut apg_state,
+			multi_apply_guidance_gpu(plan, d_cond_f32, d_uncond_f32, d_pert_f32, d_cfg_f32, lat_n,
+				lat_ch, int(hw64), lat_h, lat_w, guidance, need_cfg, rel_step, need_patchify,
+				vae_cfg.z_channels, d_lat_bf16, d_cond_bf16, d_x0_f32, mut apg_state,
 				d_guidance_pair, rt.stream)!
+			multi_edm_precond_out_f32(plan.edm_precond, sigma, d_lat_f32, d_cfg_f32, d_x0_f32,
+				lat_n64, lat_bytes, edm_skip, edm_out, rt.stream, 'gen.edm.out')!
 			step_cache.store_gpu(rel_step, d_lat_f32, d_cfg_f32, d_cache_buf, lat_n, lat_bytes,
 				rt.stream)!
 		}
@@ -1303,13 +1293,15 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 				flow_euler_step_f32(unsafe { &f32(d_lat_f32) }, unsafe { &f32(d_cfg_f32) },
 					unsafe { &f32(d_next_f32) }, i64(lat_n64), dt, rt.stream)!
 				if sigma_next > 0.0 {
-					d2_check_rc(cuda.diff_cast_bf16_f32(d_next_f32, d_lat_bf16, i64(lat_n64), 1,
+					d_heun_in, edm2_skip, edm2_out := multi_edm_precond_in_f32(plan.edm_precond,
+						sigma_next, d_next_f32, d_x0_f32, lat_n64, rt.stream, 'gen.heun.edm_in')!
+					d2_check_rc(cuda.diff_cast_bf16_f32(d_heun_in, d_lat_bf16, i64(lat_n64), 1,
 						rt.stream), 'gen.heun_lat.cast')!
 					rt.multi_dispatch_backbone_step(d_lat_bf16, lat_w, lat_h, sigma_next,
 						f32(0.0), guidance, step_pos_ctx, step_pos_len, step_pos_pool, d_neg_ctx,
 						neg_ctx_len, d_neg_pool, d_cond_bf16, d_uncond_bf16, need_cfg,
 						step_frac_next, stage.sampler, stage.controlnets, ctrl_ptrs, gen_cfg,
-						&plan, has_prompt_switch, use_regional, use_ref_adain, use_pag, false,
+						plan, has_prompt_switch, use_regional, use_ref_adain, use_pag, false,
 						mut warmup, mut flux_scratch, flux_kv_cond, flux_kv_uncond,
 						mut flux_graph, sd35_kv_cond, sd35_kv_uncond, mut sd35_graph,
 						unet_kv_pos, unet_kv_neg, mut unet_graph)!
@@ -1348,10 +1340,14 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 							i64(lat_n64), 0, rt.stream), 'gen.heun_pag.cast')!
 					}
 					apg_saved := apg_state
-					qp_apply_guidance_gpu(plan, d_cond_f32, d_uncond_f32, d_pert_f32, d_x0_f32,
+					multi_apply_guidance_gpu(plan, d_cond_f32, d_uncond_f32, d_pert_f32, d_x0_f32,
 						lat_n, lat_ch, int(hw64), lat_h, lat_w, guidance, need_cfg, rel_step,
+						need_patchify, vae_cfg.z_channels, d_lat_bf16, d_cond_bf16, d_cond_f32,
 						mut apg_state, d_guidance_pair, rt.stream)!
 					apg_state = apg_saved
+					multi_edm_precond_out_f32(plan.edm_precond, sigma_next, d_next_f32, d_x0_f32,
+						d_cond_f32, lat_n64, lat_bytes, edm2_skip, edm2_out, rt.stream,
+						'gen.heun.edm_out')!
 					if pred_type == .v_prediction {
 						multi_convert_pred_to_eps_f32(pred_type, d_next_f32, d_x0_f32,
 							d_cond_f32, d_x0_f32, lat_n64, sn64, rt.stream)!

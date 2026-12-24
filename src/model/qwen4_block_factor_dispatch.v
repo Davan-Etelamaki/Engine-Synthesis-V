@@ -104,7 +104,7 @@ pub mut:
 	trigger_watchdog_test i32
 }
 
-pub fn dispatch_block_factor_gemv_moe(args BlockFactorGemvMoeArgs, stream cuda.Stream) int {
+pub fn dispatch_block_factor_gemv_moe(args &BlockFactorGemvMoeArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -129,7 +129,7 @@ pub fn dispatch_block_factor_gemv_moe(args BlockFactorGemvMoeArgs, stream cuda.S
 	return 0
 }
 
-pub fn dispatch_block_factor_state_qr(args BlockFactorStateQrArgs, stream cuda.Stream) int {
+pub fn dispatch_block_factor_state_qr(args &BlockFactorStateQrArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -169,7 +169,7 @@ pub fn dispatch_block_factor_state_qr(args BlockFactorStateQrArgs, stream cuda.S
 	return 0
 }
 
-pub fn dispatch_block_factor_dual_attn(args BlockFactorDualAttnArgs, stream cuda.Stream) int {
+pub fn dispatch_block_factor_dual_attn(args &BlockFactorDualAttnArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -214,7 +214,7 @@ pub fn (m &Qwen4ExpModel) block_factor_step_dispatch(rows int, seq_len int, is_p
 		0
 	}
 	dual_mode := if m.cfg.kv_codec == 'block_factor_dual' && seq_len > 0 { 1 } else { 0 }
-	_ = dispatch_block_factor_gemv_moe(BlockFactorGemvMoeArgs{
+	_ = dispatch_block_factor_gemv_moe(&BlockFactorGemvMoeArgs{
 		mode:          gemv_mode
 		x_f16:         m.act.normed
 		z_scratch_f16: m.act.work_x
@@ -225,7 +225,7 @@ pub fn (m &Qwen4ExpModel) block_factor_step_dispatch(rows int, seq_len int, is_p
 		k_dim:         i32(dims.hidden_dim)
 		n_dim:         i32(dims.inter_dim)
 	}, m.streams.compute)
-	_ = dispatch_block_factor_state_qr(BlockFactorStateQrArgs{
+	_ = dispatch_block_factor_state_qr(&BlockFactorStateQrArgs{
 		mode:    state_mode
 		bh:      i32(dims.gdn_v_heads)
 		t_len:   i32(rows)
@@ -234,7 +234,7 @@ pub fn (m &Qwen4ExpModel) block_factor_step_dispatch(rows int, seq_len int, is_p
 		kv_rows: i32(rows)
 		kv_dim:  i32(dims.head_dim)
 	}, m.streams.compute)
-	_ = dispatch_block_factor_dual_attn(BlockFactorDualAttnArgs{
+	_ = dispatch_block_factor_dual_attn(&BlockFactorDualAttnArgs{
 		mode:        dual_mode
 		q_f16:       m.act.q_buf
 		k_cache_f16: m.kv_bufs.flat_kv_k_buf

@@ -87,7 +87,7 @@ fn test_qwen21_dit_presets_exl3_keys_and_patchify() {
 fn test_qwen21_dit_fp64_parity_and_prefix_kv_cache_equiv() {
 	cfg := tiny_qwen21_dit_cfg(.qwen_image_21)
 	w := init_qwen21_dit_weights_deterministic(&cfg, u64(42)) or { panic(err) }
-	mut dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	mut dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	assert dit.arch() == .qwen_image_21
 
 	latent := philox_randn_f32(u64(7), cfg.in_channels * 2 * 2)
@@ -126,7 +126,7 @@ fn test_qwen21_dit_fp64_parity_and_prefix_kv_cache_equiv() {
 fn test_qwen21_dit_lora_hotswap_and_controlnet_identity() {
 	cfg := tiny_qwen21_dit_cfg(.qwen_image_21)
 	w := init_qwen21_dit_weights_deterministic(&cfg, u64(21)) or { panic(err) }
-	mut dit := new_qwen21_dit(cfg, w) or { panic(err) }
+	mut dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	latent := philox_randn_f32(u64(3), cfg.in_channels * 2 * 2)
 	cond := philox_randn_f32(u64(5), 2 * cfg.context_in_dim)
 
@@ -647,7 +647,7 @@ fn test_qwen21_norm_out_adaln_and_rope_coords() {
 		txt_norm:      w.txt_norm
 		blocks:        w.blocks
 	}
-	dit := new_qwen21_dit(cfg, zero_norm_out) or { panic(err) }
+	dit := new_qwen21_dit(&cfg, &zero_norm_out) or { panic(err) }
 	latent := philox_randn_f32(u64(11), cfg.in_channels * 2 * 2)
 	cond := philox_randn_f32(u64(17), 3 * cfg.context_in_dim)
 	out := dit.predict(latent, f32(0.6), cond, 3, 2, 2, [][]f32{}) or { panic(err) }

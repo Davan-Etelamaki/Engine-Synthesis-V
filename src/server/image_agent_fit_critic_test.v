@@ -78,12 +78,12 @@ fn test_visual_fit_critic_good_vs_bad_canvas_and_fixes() {
 }
 
 fn test_semantic_layer_roles_and_live_layer_stack_tagging() {
-	assert infer_agent_layer_role(ImageAgentClientLayer{ is_base: true }, 512, 512) == .background
-	assert infer_agent_layer_role(ImageAgentClientLayer{ kind: 'mask' }, 512, 512) == .mask
-	assert infer_agent_layer_role(ImageAgentClientLayer{ name: 'Hero Headline' }, 512, 512) == .text
-	assert infer_agent_layer_role(ImageAgentClientLayer{ name: 'Warm LUT Grade' }, 512, 512) == .adjustment
-	assert infer_agent_layer_role(ImageAgentClientLayer{ name: 'Brand Logo Badge' }, 512, 512) == .overlay
-	assert infer_agent_layer_role(ImageAgentClientLayer{ name: 'Portrait', width: 200, height: 200 },
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ is_base: true }, 512, 512) == .background
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ kind: 'mask' }, 512, 512) == .mask
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ name: 'Hero Headline' }, 512, 512) == .text
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ name: 'Warm LUT Grade' }, 512, 512) == .adjustment
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ name: 'Brand Logo Badge' }, 512, 512) == .overlay
+	assert infer_agent_layer_role(&ImageAgentClientLayer{ name: 'Portrait', width: 200, height: 200 },
 		512, 512) == .subject
 
 	// Verify LIVE LAYER STACK in prompt assist includes semantic role tags.

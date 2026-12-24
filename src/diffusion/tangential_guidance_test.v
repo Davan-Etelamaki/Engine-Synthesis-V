@@ -286,7 +286,7 @@ fn test_visual_edit_drift_guard_noop_drift_and_quantiles() {
 
 fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	// Verify workflow.v build_edit_workflow_plan populates empirical edit_quantiles.
-	plan := build_edit_workflow_plan(ImageEditRequest{
+	plan := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'test-sdxl'
 			prompt:    'refine lighting'
@@ -307,7 +307,7 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	assert math.abs(f64(plan.stages[0].cfg_scale) - 6.0) < 1e-6
 
 	// Advisory edit_quantiles are populated while distilled cfg_scale and subtle strength are preserved verbatim.
-	plan_lo := build_edit_workflow_plan(ImageEditRequest{
+	plan_lo := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'test-sdxl'
 			prompt:    'subtle touchup'
@@ -323,7 +323,7 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	assert math.abs(f64(plan_lo.stages[0].denoise) - 0.22) < 1e-6
 	assert math.abs(f64(plan_lo.stages[0].cfg_scale) - 2.0) < 1e-6
 
-	plan_hi := build_edit_workflow_plan(ImageEditRequest{
+	plan_hi := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'test-sdxl'
 			prompt:    'strong rework'
@@ -340,7 +340,7 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	assert math.abs(f64(plan_hi.stages[0].cfg_scale) - 18.0) < 1e-6
 
 	// Distilled/turbo cfg_scale == 1.0 (CFG disabled) is preserved.
-	plan_distilled := build_edit_workflow_plan(ImageEditRequest{
+	plan_distilled := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'test-qwen'
 			prompt:    'turbo edit'

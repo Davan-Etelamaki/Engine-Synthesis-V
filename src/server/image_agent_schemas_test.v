@@ -169,44 +169,44 @@ fn test_resolve_agent_edit_steps_cfg_boundaries() {
 	s_lo, c_lo, cl_lo := resolve_agent_edit_steps_cfg({
 		'steps':     json2.Any(1)
 		'cfg_scale': json2.Any(0.0)
-	}, base_defs)
+	}, &base_defs)
 	assert s_lo == 1 && c_lo == f32(0.0) && !cl_lo
 	s_hi, c_hi, cl_hi := resolve_agent_edit_steps_cfg({
 		'steps':     json2.Any(100)
 		'cfg_scale': json2.Any(30.0)
-	}, base_defs)
+	}, &base_defs)
 	assert s_hi == 100 && c_hi == f32(30.0) && !cl_hi
 
 	s_z, c_neg, cl_out1 := resolve_agent_edit_steps_cfg({
 		'steps':     json2.Any(0)
 		'cfg_scale': json2.Any(-0.1)
-	}, base_defs)
+	}, &base_defs)
 	assert s_z == 20 && c_neg == f32(7.0) && cl_out1
 	s_ov, c_ov, cl_out2 := resolve_agent_edit_steps_cfg({
 		'steps':     json2.Any(101)
 		'cfg_scale': json2.Any(30.1)
-	}, base_defs)
+	}, &base_defs)
 	assert s_ov == 20 && c_ov == f32(7.0) && cl_out2
-	_, c_nan, cl_nan := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(math.nan()) }, base_defs)
+	_, c_nan, cl_nan := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(math.nan()) }, &base_defs)
 	assert c_nan == f32(7.0) && cl_nan
-	_, c_inf, cl_inf := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(math.inf(1)) }, base_defs)
+	_, c_inf, cl_inf := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(math.inf(1)) }, &base_defs)
 	assert c_inf == f32(7.0) && cl_inf
 	s_null, c_null, cl_null := resolve_agent_edit_steps_cfg({
 		'steps':     json2.Any(json2.Null{})
 		'cfg_scale': json2.Any(json2.Null{})
-	}, base_defs)
+	}, &base_defs)
 	assert s_null == 20 && c_null == f32(7.0) && !cl_null
 
 	d1 := ImagePresetDefaults{ steps: 8, cfg_scale: 2.5, is_distilled: true }
-	ds1, dc1, dcl1 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(12), 'cfg_scale': json2.Any(3.5) }, d1)
+	ds1, dc1, dcl1 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(12), 'cfg_scale': json2.Any(3.5) }, &d1)
 	assert ds1 == 12 && dc1 == f32(3.5) && !dcl1
-	ds2, dc2, dcl2 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(13), 'cfg_scale': json2.Any(3.6) }, d1)
+	ds2, dc2, dcl2 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(13), 'cfg_scale': json2.Any(3.6) }, &d1)
 	assert ds2 == 12 && dc2 == f32(3.5) && dcl2
 
 	d2 := ImagePresetDefaults{ steps: 10, cfg_scale: 3.0, is_distilled: true }
-	ds3, dc3, dcl3 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(10), 'cfg_scale': json2.Any(4.5) }, d2)
+	ds3, dc3, dcl3 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(10), 'cfg_scale': json2.Any(4.5) }, &d2)
 	assert ds3 == 10 && dc3 == f32(4.5) && !dcl3
-	ds4, dc4, dcl4 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(11), 'cfg_scale': json2.Any(4.6) }, d2)
+	ds4, dc4, dcl4 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(11), 'cfg_scale': json2.Any(4.6) }, &d2)
 	assert ds4 == 10 && dc4 == f32(4.5) && dcl4
 }
 

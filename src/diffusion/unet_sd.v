@@ -979,7 +979,7 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 				if cn_downs[ui].len <= k {
 					continue
 				}
-				eff := controlnet_effective_weight(unit, step_frac, k, total_res)
+				eff := controlnet_effective_weight(&unit, step_frac, k, total_res)
 				res_slices << cn_downs[ui][k]
 				res_weights << eff
 			}
@@ -993,7 +993,7 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 			if cn_mids[ui].len == 0 {
 				continue
 			}
-			eff := controlnet_effective_weight(unit, step_frac, total_res - 1, total_res)
+			eff := controlnet_effective_weight(&unit, step_frac, total_res - 1, total_res)
 			mid_slices << cn_mids[ui]
 			mid_weights << eff
 		}
@@ -1109,7 +1109,7 @@ pub fn sd_unet_denoise_step_rescaled(pipe &SdUnetPipeline, latent []f32, width i
 
 // run_sd_unet_denoising runs a full deterministic Karras or DDIM UNet loop with optional
 // img2img denoise strength and inpaint mask blending.
-pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params SdUnetDenoiseParams) !SdUnetDenoiseResult {
+pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params &SdUnetDenoiseParams) !SdUnetDenoiseResult {
 	pipe.cfg.validate()!
 	if params.steps < 1 || params.steps > 1000 {
 		return error('run_sd_unet_denoising: steps=${params.steps} out of bounds [1, 1000]')
@@ -1445,7 +1445,7 @@ fn sd_unet_det_encoder(cfg &SdUnetConfig, seed u64) (SdUnetConv2d, []SdUnetDownB
 // init_classic_controlnet_deterministic builds a deterministic ClassicControlNet matching cfg.
 // hint_strides controls spatial downsampling of the [3, H_img, W_img] control hint map.
 // zero_conv_scale == 0.0 initializes all 1x1 output projections to exact zeros.
-pub fn init_classic_controlnet_deterministic(cfg SdUnetConfig, name string, seed u64, hint_strides []int, zero_conv_scale f32) !ClassicControlNet {
+pub fn init_classic_controlnet_deterministic(cfg &SdUnetConfig, name string, seed u64, hint_strides []int, zero_conv_scale f32) !ClassicControlNet {
 	cfg.validate()!
 	if name.trim_space().len == 0 {
 		return error('init_classic_controlnet_deterministic: name must not be empty')
@@ -1453,7 +1453,7 @@ pub fn init_classic_controlnet_deterministic(cfg SdUnetConfig, name string, seed
 	if hint_strides.len == 0 {
 		return error('init_classic_controlnet_deterministic: hint_strides must not be empty')
 	}
-	conv_in, down_blocks, mid_block, res_chs := sd_unet_det_encoder(&cfg, seed)
+	conv_in, down_blocks, mid_block, res_chs := sd_unet_det_encoder(cfg, seed)
 	mut hint_convs := []SdUnetConv2d{cap: hint_strides.len}
 	mut cur_in := 3
 	for idx, st in hint_strides {

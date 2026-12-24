@@ -84,7 +84,7 @@ fn f3_make_tiny_model() Flux3KleinModel {
 		final_mod_b:     f3_det_f32(502, 2 * h, 0.02)
 		final_out_w:     f3_det_f32(503, 8 * h, 0.15)
 	}
-	return new_flux3_klein_model(cfg, w) or { panic(err) }
+	return new_flux3_klein_model(&cfg, &w) or { panic(err) }
 }
 
 fn test_flux3_klein_config_exl3_258_manifest_and_flow_map_schedule() {
@@ -96,20 +96,20 @@ fn test_flux3_klein_config_exl3_258_manifest_and_flow_map_schedule() {
 	assert cfg.flow_map && cfg.default_steps == 16 && math.abs(cfg.default_shift - 6.93) < 1e-9
 	assert cfg.exl3_bits == 5 && !cfg.exl3_mcg && !cfg.exl3_mul1 && !cfg.exl3_bias
 
-	keys := flux3_klein_expected_exl3_keys(cfg)
+	keys := flux3_klein_expected_exl3_keys(&cfg)
 	assert keys.len == 258
-	flux3_klein_validate_exl3_manifest(keys, cfg) or { panic(err) }
+	flux3_klein_validate_exl3_manifest(keys, &cfg) or { panic(err) }
 
 	// Missing key fails default-DENY
 	mut miss_err := false
-	flux3_klein_validate_exl3_manifest(keys[1..], cfg) or { miss_err = true }
+	flux3_klein_validate_exl3_manifest(keys[1..], &cfg) or { miss_err = true }
 	assert miss_err
 
 	// Extra unexpected key fails default-DENY
 	mut extra := keys.clone()
 	extra << 'unexpected.layer.0'
 	mut extra_err := false
-	flux3_klein_validate_exl3_manifest(extra, cfg) or { extra_err = true }
+	flux3_klein_validate_exl3_manifest(extra, &cfg) or { extra_err = true }
 	assert extra_err
 
 	// Official 16-step shift=6.93 flow-map schedule

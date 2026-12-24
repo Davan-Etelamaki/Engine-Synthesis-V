@@ -56,10 +56,10 @@ pub fn new_telemetry_snapshot_bus() &TelemetrySnapshotBus {
 	return &TelemetrySnapshotBus{}
 }
 
-pub fn (mut b TelemetrySnapshotBus) publish(snap TelemetrySnapshot) {
+pub fn (mut b TelemetrySnapshotBus) publish(snap &TelemetrySnapshot) {
 	b.mu.@lock()
 	next_idx := int((stdatomic.load_u64(&b.active) + 1) & 1)
-	b.slots[next_idx] = snap
+	b.slots[next_idx] = *snap
 	stdatomic.store_u64(&b.active, u64(next_idx))
 	b.has_data = true
 	b.mu.unlock()
@@ -73,12 +73,12 @@ pub fn (b &TelemetrySnapshotBus) read() ?TelemetrySnapshot {
 	return b.slots[idx]
 }
 
-fn publish_telemetry_snapshot_from_state(mut bus TelemetrySnapshotBus, sched_m scheduler.SchedulerMetrics, used_pages int, total_pages int, ram_pages int, disk_pages int, disk_bytes u64, rider_prom string, eager_fb bool, mtp_desync u64, sb model.StageBreakdown, slots []ActiveSlotTelemetry) {
+fn publish_telemetry_snapshot_from_state(mut bus TelemetrySnapshotBus, sched_m &scheduler.SchedulerMetrics, used_pages int, total_pages int, ram_pages int, disk_pages int, disk_bytes u64, rider_prom string, eager_fb bool, mtp_desync u64, sb &model.StageBreakdown, slots []ActiveSlotTelemetry) {
 	if bus == unsafe { nil } {
 		return
 	}
-	bus.publish(TelemetrySnapshot{
-		sched_m:          sched_m
+	bus.publish(&TelemetrySnapshot{
+		sched_m:          *sched_m
 		rider_prom:       rider_prom
 		used_pages:       used_pages
 		total_pages:      total_pages
@@ -87,12 +87,12 @@ fn publish_telemetry_snapshot_from_state(mut bus TelemetrySnapshotBus, sched_m s
 		disk_bytes:       disk_bytes
 		eager_fallback:   eager_fb
 		mtp_desync_skips: mtp_desync
-		stage_breakdown:  sb
+		stage_breakdown:  *sb
 		active_slots:     slots
 	})
 }
 
-fn (mut h Handler) refresh_telemetry_snapshot_from_state(sched_m scheduler.SchedulerMetrics, used_pages int, total_pages int, ram_pages int, disk_pages int, disk_bytes u64, rider_prom string, eager_fb bool, mtp_desync u64, sb model.StageBreakdown, slots []ActiveSlotTelemetry) {
+fn (mut h Handler) refresh_telemetry_snapshot_from_state(sched_m &scheduler.SchedulerMetrics, used_pages int, total_pages int, ram_pages int, disk_pages int, disk_bytes u64, rider_prom string, eager_fb bool, mtp_desync u64, sb &model.StageBreakdown, slots []ActiveSlotTelemetry) {
 	publish_telemetry_snapshot_from_state(mut h.tel_bus, sched_m, used_pages, total_pages,
 		ram_pages, disk_pages, disk_bytes, rider_prom, eager_fb, mtp_desync, sb, slots)
 }
@@ -175,9 +175,9 @@ fn refresh_telemetry_bus_from_refs(mut bus TelemetrySnapshotBus, sched &schedule
 		return
 	}
 	snap := collect_telemetry_snapshot_from_refs(sched, pt, disk, mdl, cfg_store)
-	publish_telemetry_snapshot_from_state(mut bus, snap.sched_m, snap.used_pages, snap.total_pages,
+	publish_telemetry_snapshot_from_state(mut bus, &snap.sched_m, snap.used_pages, snap.total_pages,
 		snap.ram_pages, snap.disk_pages, snap.disk_bytes, snap.rider_prom, snap.eager_fallback,
-		snap.mtp_desync_skips, snap.stage_breakdown, snap.active_slots)
+		snap.mtp_desync_skips, &snap.stage_breakdown, snap.active_slots)
 }
 
 fn (mut h Handler) snapshot_telemetry_unlocked() TelemetrySnapshot {
@@ -191,9 +191,9 @@ pub fn (mut h Handler) refresh_telemetry_snapshot() {
 	h.mu.@lock()
 	snap := h.snapshot_telemetry_unlocked()
 	h.mu.unlock()
-	h.refresh_telemetry_snapshot_from_state(snap.sched_m, snap.used_pages, snap.total_pages,
+	h.refresh_telemetry_snapshot_from_state(&snap.sched_m, snap.used_pages, snap.total_pages,
 		snap.ram_pages, snap.disk_pages, snap.disk_bytes, snap.rider_prom, snap.eager_fallback,
-		snap.mtp_desync_skips, snap.stage_breakdown, snap.active_slots)
+		snap.mtp_desync_skips, &snap.stage_breakdown, snap.active_slots)
 }
 
 pub fn (mut h Handler) get_telemetry_snapshot() TelemetrySnapshot {
@@ -205,9 +205,9 @@ pub fn (mut h Handler) get_telemetry_snapshot() TelemetrySnapshot {
 	h.mu.@lock()
 	snap := h.snapshot_telemetry_unlocked()
 	h.mu.unlock()
-	h.refresh_telemetry_snapshot_from_state(snap.sched_m, snap.used_pages, snap.total_pages,
+	h.refresh_telemetry_snapshot_from_state(&snap.sched_m, snap.used_pages, snap.total_pages,
 		snap.ram_pages, snap.disk_pages, snap.disk_bytes, snap.rider_prom, snap.eager_fallback,
-		snap.mtp_desync_skips, snap.stage_breakdown, snap.active_slots)
+		snap.mtp_desync_skips, &snap.stage_breakdown, snap.active_slots)
 	return snap
 }
 
@@ -339,7 +339,10 @@ pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt kv.PageTa
 			}
 		}
 		if !queued {
-			conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{"error":"server connection limit reached"}') or {}
+			_ = conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{"error":"server connection limit reached"}') or {
+				eprintln('[server] warning: 503 connection-limit write failed: ${err}')
+				0
+			}
 			conn.close() or {}
 			continue
 		}
@@ -397,7 +400,7 @@ fn sched_owner_mode_from_env() scheduler.SchedMode {
 	}
 }
 
-fn resolve_stop_tokens_from_tok_and_eos(tok_opt ?tokenizer.BpeTokenizer, model_eos_id int) []u32 {
+fn resolve_stop_tokens_from_tok_and_eos(tok_opt ?&tokenizer.BpeTokenizer, model_eos_id int) []u32 {
 	mut stops := []u32{}
 	if tok := tok_opt {
 		for name in ['<|endoftext|>', '<|im_end|>', '</s>'] {
@@ -421,6 +424,6 @@ fn resolve_stop_tokens_from_tok_and_eos(tok_opt ?tokenizer.BpeTokenizer, model_e
 	return stops
 }
 
-fn resolve_stop_tokens_from_tok(tok_opt ?tokenizer.BpeTokenizer) []u32 {
+fn resolve_stop_tokens_from_tok(tok_opt ?&tokenizer.BpeTokenizer) []u32 {
 	return resolve_stop_tokens_from_tok_and_eos(tok_opt, -1)
 }

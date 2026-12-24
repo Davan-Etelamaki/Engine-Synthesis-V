@@ -278,7 +278,7 @@ pub fn detect_vision_tower_family(arch_or_model_type string, tensor_names []stri
 
 // compute_vision_grid_tokens returns (grid_t, merged_h, merged_w, total_tokens) enforcing
 // patch_size, spatial_merge, and spec.max_grid_tokens invariants.
-fn compute_vision_grid_tokens(spec VisionTowerSpec, width int, height int, frames int) !(int, int, int, int) {
+fn compute_vision_grid_tokens(spec &VisionTowerSpec, width int, height int, frames int) !(int, int, int, int) {
 	if width <= 0 || height <= 0 || frames <= 0 {
 		return error('invalid vision dimensions: w=${width} h=${height} frames=${frames}')
 	}

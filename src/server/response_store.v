@@ -42,7 +42,7 @@ mut:
 	order_pos  map[string]int
 }
 
-pub fn new_response_state_store() &ResponseStateStore {
+fn new_response_state_store() &ResponseStateStore {
 	return &ResponseStateStore{
 		entries:     map[string]StoredResponse{}
 		order:       []string{}
@@ -95,7 +95,7 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 			if rec.created_at > 0 && now_sec - rec.created_at >= ttl {
 				s.order_head++
 				s.order_pos.delete(oldest)
-				s.total_bytes -= estimate_stored_response_bytes(rec)
+				s.total_bytes -= estimate_stored_response_bytes(&rec)
 				if s.total_bytes < 0 {
 					s.total_bytes = 0
 				}
@@ -122,7 +122,7 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 		}
 		s.order_pos.delete(oldest)
 		if old := s.entries[oldest] {
-			s.total_bytes -= estimate_stored_response_bytes(old)
+			s.total_bytes -= estimate_stored_response_bytes(&old)
 			if s.total_bytes < 0 {
 				s.total_bytes = 0
 			}
@@ -132,7 +132,7 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 	s.compact_order_unlocked()
 }
 
-pub fn (mut s ResponseStateStore) put(rec StoredResponse) {
+pub fn (mut s ResponseStateStore) put(rec &StoredResponse) {
 	if rec.id.len == 0 {
 		return
 	}
@@ -142,13 +142,13 @@ pub fn (mut s ResponseStateStore) put(rec StoredResponse) {
 		s.mu.unlock()
 	}
 	if old := s.entries[rec.id] {
-		s.total_bytes -= estimate_stored_response_bytes(old)
+		s.total_bytes -= estimate_stored_response_bytes(&old)
 		if s.total_bytes < 0 {
 			s.total_bytes = 0
 		}
 		s.remove_order_unlocked(rec.id)
 	}
-	s.entries[rec.id] = rec
+	s.entries[rec.id] = *rec
 	s.order_pos[rec.id] = s.order.len
 	s.order << rec.id
 	s.total_bytes += estimate_stored_response_bytes(rec)
@@ -168,7 +168,7 @@ pub fn (mut s ResponseStateStore) get(id string) ?StoredResponse {
 	rec := s.entries[id] or { return none }
 	ttl := if s.ttl_sec > 0 { s.ttl_sec } else { resp_store_default_ttl_sec }
 	if rec.created_at > 0 && now_sec - rec.created_at >= ttl {
-		s.total_bytes -= estimate_stored_response_bytes(rec)
+		s.total_bytes -= estimate_stored_response_bytes(&rec)
 		if s.total_bytes < 0 {
 			s.total_bytes = 0
 		}
@@ -188,7 +188,7 @@ pub fn (mut s ResponseStateStore) delete(id string) bool {
 		s.mu.unlock()
 	}
 	old := s.entries[id] or { return false }
-	s.total_bytes -= estimate_stored_response_bytes(old)
+	s.total_bytes -= estimate_stored_response_bytes(&old)
 	if s.total_bytes < 0 {
 		s.total_bytes = 0
 	}

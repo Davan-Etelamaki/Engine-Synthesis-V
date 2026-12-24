@@ -217,6 +217,8 @@ run_scorecard() {
         "sib11:test_integrity_gate:scripts/gates/test_integrity_gate.sh"
         "sib12:anti_facade_gate:scripts/gates/anti_facade_gate.sh" "sib13:mutation_gate:scripts/gates/mutation_gate.sh"
         "sib14:fitq_exlr8_format_gate:scripts/gates/fitq_exlr8_format_gate.sh"
+        "sib15:runtime_behavioral_gate:scripts/gates/runtime_behavioral_gate.sh"
+        "sib16:solution_graph_gate:scripts/gates/solution_graph_gate.sh"
     )
     local sib_pids=() sib_keys=() sib_labels=() spec key label rel
     for spec in "${sib_specs[@]}"; do
@@ -792,6 +794,16 @@ EOF
         set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/fitq_exlr8_format_gate.sh" --self-test; set -e
         return 1
     fi
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --self-test >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: runtime_behavioral_gate.sh --self-test failed" >&2
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --self-test; set -e
+        return 1
+    fi
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/solution_graph_gate.sh" --self-test >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: solution_graph_gate.sh --self-test failed" >&2
+        set +e; bash "${DEFAULT_REPO_ROOT}/scripts/gates/solution_graph_gate.sh" --self-test; set -e
+        return 1
+    fi
     # C4 sabotage: comment-only 5-pillar markers must fail RED
     local sab_c4="${tmp_dir}/sab_c4"; cp -r "${clean}" "${sab_c4}"
     printf '// NaN poison + OOB canary + sabotage\n// bytes = 2 * n;\nint main(){return es_nc_clean_op_f16(1)+es_vision_clean_op_f16(1)+es_ops_clean_op_f16(1)==3?0:1;}\n' > "${sab_c4}/tests/cuda/ops/test_clean_ops.cu"
@@ -812,6 +824,7 @@ EOF
     echo "  [PASS] Sabotage 10a-10d (portable ISA: Makefile -march=native, src -mtune=native, mock objdump %zmm + rc=1, clean AVX2 pass): GREEN"
     echo "  [PASS] Rule 28/22 gates (verify_live_models_gate.sh, check_plateau_scorecard.sh, check_lifetime_and_handles.sh --self-test): GREEN"
     echo "  [PASS] FITQ/EXLR8 format gate (fitq_exlr8_format_gate.sh clean + 6 sabotage fixtures --self-test): GREEN"
+    echo "  [PASS] Runtime behavioral receipt gate (runtime_behavioral_gate.sh --self-test): GREEN"
     echo "  [PASS] Scope control (src/tokenizer/bpe.v at 1777 LOC): 0 in nemochonk_tekken_monoliths_gt_1500, 1 in monoliths_gt_1500_loc (default RED, --warn-only exit 0)"
     echo "VERDICT: SELF-TEST GREEN"
     return 0

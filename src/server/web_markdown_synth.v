@@ -39,12 +39,12 @@ mut:
 	nodes []HtmlNode
 }
 
-fn (mut a HtmlArena) add_node(node HtmlNode) int {
+fn (mut a HtmlArena) add_node(node &HtmlNode) int {
 	if a.nodes.len >= md_max_dom_nodes {
 		return -1
 	}
 	idx := a.nodes.len
-	a.nodes << node
+	a.nodes << *node
 	return idx
 }
 
@@ -167,7 +167,7 @@ fn parse_html_to_arena(raw string) HtmlArena {
 	mut arena := HtmlArena{
 		nodes: []HtmlNode{cap: 128}
 	}
-	root := arena.add_node(HtmlNode{
+	root := arena.add_node(&HtmlNode{
 		kind: .document
 		tag:  '#document'
 	})
@@ -179,7 +179,7 @@ fn parse_html_to_arena(raw string) HtmlArena {
 			if i < n {
 				txt := raw[i..]
 				if txt.len > 0 {
-					tid := arena.add_node(HtmlNode{
+					tid := arena.add_node(&HtmlNode{
 						kind: .text
 						text: txt
 					})
@@ -192,7 +192,7 @@ fn parse_html_to_arena(raw string) HtmlArena {
 		}
 		if lt > i {
 			txt := raw[i..lt]
-			tid := arena.add_node(HtmlNode{
+			tid := arena.add_node(&HtmlNode{
 				kind: .text
 				text: txt
 			})
@@ -239,7 +239,7 @@ fn parse_html_to_arena(raw string) HtmlArena {
 		mut t_pos := lt + 1
 		if t_pos >= n || !is_tag_name_char(raw[t_pos]) {
 			// Literal '<'
-			tid := arena.add_node(HtmlNode{
+			tid := arena.add_node(&HtmlNode{
 				kind: .text
 				text: '<'
 			})
@@ -259,7 +259,7 @@ fn parse_html_to_arena(raw string) HtmlArena {
 		}
 		attr_slice := if gt > t_pos { raw[t_pos..gt] } else { '' }
 		attrs, self_closing := parse_html_attrs(attr_slice)
-		elem_id := arena.add_node(HtmlNode{
+		elem_id := arena.add_node(&HtmlNode{
 			kind:  .element
 			tag:   tag_name
 			attrs: attrs

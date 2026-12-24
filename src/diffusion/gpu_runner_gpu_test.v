@@ -716,10 +716,10 @@ fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
 			blur_radius: 2
 		}
 		for kind in [PreprocessorKind.canny, .softedge, .tile] {
-			got := gpu_preprocess_control(kind, rgb, h, w, params, stream) or {
+			got := gpu_preprocess_control(kind, rgb, h, w, &params, stream) or {
 				panic('gpu_preprocess_control(${kind}) failed: ${err}')
 			}
-			ref := preprocess_rgb_cpu(kind, rgb, h, w, params) or { panic(err) }
+			ref := preprocess_rgb_cpu(kind, rgb, h, w, &params) or { panic(err) }
 			assert got.len == ref.len
 			mut max_diff := 0
 			mut got_nonzero := 0
@@ -751,7 +751,7 @@ fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
 		}
 
 		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, rgb, h, w, params] () {
-			_ = gpu_preprocess_control(.canny, rgb, h, w, params, stream) or { panic(err) }
+			_ = gpu_preprocess_control(.canny, rgb, h, w, &params, stream) or { panic(err) }
 		})
 		cuda.stream_destroy(stream)
 	}

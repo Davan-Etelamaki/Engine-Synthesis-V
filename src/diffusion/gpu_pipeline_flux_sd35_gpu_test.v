@@ -256,7 +256,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 		qk_norm_eps:           1e-6
 	}
 	weights := gop_build_sd35_weights(cfg, 1001)
-	cn_cpu := init_sd35_controlnet_deterministic(cfg, 'cn_edge', 5001, 2, 0.25) or { panic(err) }
+	cn_cpu := init_sd35_controlnet_deterministic(&cfg, 'cn_edge', 5001, 2, 0.25) or { panic(err) }
 	h := cfg.hidden_size
 	rank := 4
 	la_a := gop_rand(6101, rank * h, 0.2)
@@ -358,7 +358,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 		0.5) or { panic(err) }
 	mut sd35_scope := GpuBufScope{}
 	defer { sd35_scope.free_all() }
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, GpuSd35ForwardParams{
+	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
 		d_latent:    d_lat
 		width:       4
 		height:      4
@@ -376,7 +376,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 	// Multi-LoRA + ControlNet parity
 	ref_full := sd35_forward(&pipe, latent, 4, 4, 0.5, ctx, 3, pooled, lora_units, [cn_unit],
 		[ctrl_map], 0.5) or { panic(err) }
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, GpuSd35ForwardParams{
+	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
 		d_latent:      d_lat
 		width:         4
 		height:        4
@@ -405,7 +405,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 
 	// Fail-fast if ControlNet requested without loaded weights
 	mut failed_missing_cn := false
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, GpuSd35ForwardParams{
+	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
 		d_latent:      d_lat
 		width:         4
 		height:        4
@@ -558,7 +558,7 @@ fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
 	], stream)
 	gop_upload_bf16_vec(mut gf3, 'norm_out.linear.bias', f3_w.final_mod_b, [i64(2 * h3)], stream)
 	gop_upload_bf16_vec(mut gf3, 'proj_out.weight', f3_w.final_out_w, [i64(8), i64(h3)], stream)
-	f3_model := new_flux3_klein_model(f3_cfg, f3_w) or { panic(err) }
+	f3_model := new_flux3_klein_model(&f3_cfg, &f3_w) or { panic(err) }
 	f3_img := gop_rand(601, 4 * 8, 0.4)
 	f3_txt := gop_rand(602, 2 * 12, 0.4)
 	f3_ref := f3_model.forward_flow_map(f3_img, 2, 2, gop_zeros(4 * 8), 2, 2, f3_txt, 2, 0.8,
@@ -772,7 +772,7 @@ fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
 		], stream)
 		gop_upload_bf16_vec(mut gf, 'final_layer.linear.bias', fw.final_linear_b, [i64(16)], stream)
 
-		fm_model := new_flux_model(fc, fw) or { panic(err) }
+		fm_model := new_flux_model(&fc, &fw) or { panic(err) }
 		f_lat := gop_rand(701, 4 * 4 * 4, 0.4)
 		f_txt := gop_rand(702, 2 * 12, 0.4)
 		f_pool := gop_rand(703, 8, 0.4)
@@ -1151,8 +1151,8 @@ fn test_sd35_text_kv_cfg_graph_and_pag_gpu() {
 	}
 
 	// 1. Text KV cache parity across >= 2 steps + same-sigma latent reuse + hash invalidation.
-	mk_sp := fn [d_nf] (d_lat voidptr, sig f32, d_ctx voidptr, tl int, d_pool voidptr, d_out voidptr, sf f32, pag bool, kv &GpuSd35TextKvCache) GpuSd35ForwardParams {
-		return GpuSd35ForwardParams{
+	mk_sp := fn [d_nf] (d_lat voidptr, sig f32, d_ctx voidptr, tl int, d_pool voidptr, d_out voidptr, sf f32, pag bool, kv &GpuSd35TextKvCache) &GpuSd35ForwardParams {
+		return &GpuSd35ForwardParams{
 			d_latent: d_lat, width: 4, height: 4, sigma: sig, d_context: d_ctx, txt_len: tl,
 			d_pooled: d_pool, d_out_vel: d_out, step_frac: sf, pag_perturb_mid: pag,
 			text_kv: kv, d_nonfinite: unsafe { &int(d_nf) },
@@ -1226,7 +1226,7 @@ fn test_sd35_text_kv_cfg_graph_and_pag_gpu() {
 
 	// ControlNet rejected inside graph capture.
 	mut cn_rejected := false
-	gpu_sd35_graph_step(mut gr, &cfg, mut gw, mut scope, 1, GpuSd35ForwardParams{
+	gpu_sd35_graph_step(mut gr, &cfg, mut gw, mut scope, 1, &GpuSd35ForwardParams{
 		d_latent: d_lat1, width: 4, height: 4, sigma: 0.4, d_context: d_cc, txt_len: 3,
 		d_pooled: d_pc, d_out_vel: d_out_c, step_frac: 0.6, d_nonfinite: unsafe { &int(d_nf) },
 		control_units: [ControlNetUnit{ model: 'cn_edge', weight: 0.5, guidance_start: 0.0, guidance_end: 1.0 }],

@@ -7,7 +7,7 @@ struct StepMetaOut {
 	embed_deferred bool
 }
 
-fn (mut m Qwen4ExpModel) stage_step_metadata_and_embed(batch ForwardBatch, bsz int, rows int, hidden_dim int, vocab_size int, hc_mult int, num_kv_heads int, head_dim int, passes int, slot0 int, ps_key int, is_dense_arch bool, is_tree_verify bool, can_graph bool, use_rope_positions bool, photon_active bool, seq_host []i32, bt_host []i32, slot_host []i32, orig_d_tok &i32, orig_d_pos &i32, orig_d_seq &i32, orig_d_bt &i32, orig_d_slots &i32, mut entry &cuda.GraphBucketEntry, mut trace []string) !StepMetaOut {
+fn (mut m Qwen4ExpModel) stage_step_metadata_and_embed(batch &ForwardBatch, bsz int, rows int, hidden_dim int, vocab_size int, hc_mult int, num_kv_heads int, head_dim int, passes int, slot0 int, ps_key int, is_dense_arch bool, is_tree_verify bool, can_graph bool, use_rope_positions bool, photon_active bool, seq_host []i32, bt_host []i32, slot_host []i32, orig_d_tok &i32, orig_d_pos &i32, orig_d_seq &i32, orig_d_bt &i32, orig_d_slots &i32, mut entry &cuda.GraphBucketEntry, mut trace []string) !StepMetaOut {
 	mut meta_coalesced := false
 	mut embed_deferred := false
 	if !batch.dry_run && cuda.is_cuda_enabled() {
@@ -752,7 +752,7 @@ pub fn compute_mrope_3d_positions(rows int, positions []i32, image_spans []Image
 	return pos_t, pos_h, pos_w, total_delta
 }
 
-fn (mut m Qwen4ExpModel) prepare_mrope_3d_positions(batch ForwardBatch, rows int) ! {
+fn (mut m Qwen4ExpModel) prepare_mrope_3d_positions(batch &ForwardBatch, rows int) ! {
 	if batch.image_spans.len == 0 || rows <= 0 || batch.dry_run {
 		m.kv_bufs.mrope_active = false
 		return

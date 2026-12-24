@@ -10,7 +10,7 @@ import json2
 import os
 
 fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
-	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
 
@@ -365,18 +365,18 @@ fn test_wire_contract_layer_stack_normalizes_pixel_selection_bbox() {
 fn test_wire_contract_normalize_plan_edit_composite_with_editor_ops() {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	norm := normalize_plan_edit(PlanEditRawInput{
+	norm := normalize_plan_edit(&PlanEditRawInput{
 		raw_edit_mode:     'composite'
 		has_editor_ops:    true
 		has_composite_ops: false
-	}, ctx)
+	}, &ctx)
 	assert norm.edit_mode == 'composite', 'expected edit_mode=composite when has_editor_ops=true, got ${norm.edit_mode}'
 }
 
 fn test_wire_contract_normalize_plan_edit_sel_editor_ops_inpaint_and_invert() {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	norm := normalize_plan_edit(PlanEditRawInput{
+	norm := normalize_plan_edit(&PlanEditRawInput{
 		raw_edit_mode:      'img2img'
 		raw_mask_params:    PlanEditRawMaskParams{
 			invert_mask:     true
@@ -384,7 +384,7 @@ fn test_wire_contract_normalize_plan_edit_sel_editor_ops_inpaint_and_invert() {
 		}
 		has_editor_ops:     true
 		has_sel_editor_ops: true
-	}, ctx)
+	}, &ctx)
 	assert norm.edit_mode == 'inpaint', 'expected edit_mode=inpaint when has_sel_editor_ops=true, got ${norm.edit_mode}'
 	assert norm.mask_params.invert_mask == true, 'expected invert_mask=true preserved when has_sel_editor_ops=true'
 }
@@ -412,7 +412,7 @@ fn test_wire_contract_workflow_plan_blocks_early_satisfied() {
 fn test_wire_contract_edit_rules_multi_pass_sketch_and_sel_subject() {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	rules := prompt_assist_edit_rules(ctx, false, PromptAssistReviewCtx{})
+	rules := prompt_assist_edit_rules(&ctx, false, &PromptAssistReviewCtx{})
 	assert rules.contains('tone.desaturate'), 'edit rules must mention tone.desaturate sketch cleanup'
 	assert rules.contains('draw.heal'), 'edit rules must mention draw.heal for uneven/heavy lines'
 	assert rules.contains('draw.clone'), 'edit rules must mention draw.clone for symmetry'
@@ -484,14 +484,14 @@ fn test_wire_contract_admin_js_l0_flatten_and_quick_ops() {
 fn test_wire_contract_current_step_index_emitted() {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	body_with := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', ctx, 'edit',
-		'', 'refine', '', '', '', '', '', PromptAssistReviewCtx{
+	body_with := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', &ctx, 'edit',
+		'', 'refine', '', '', '', '', '', &PromptAssistReviewCtx{
 		workflow_plan_summary: '1. cleanup [active]'
 		current_step_index:    2
 	})
 	assert body_with.contains('Current step index: 2'), 'upstream body must emit Current step index when > 0'
-	body_zero := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', ctx, 'edit',
-		'', 'refine', '', '', '', '', '', PromptAssistReviewCtx{
+	body_zero := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', &ctx, 'edit',
+		'', 'refine', '', '', '', '', '', &PromptAssistReviewCtx{
 		workflow_plan_summary: '1. cleanup [active]'
 		current_step_index:    0
 	})

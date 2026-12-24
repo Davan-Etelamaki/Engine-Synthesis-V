@@ -303,7 +303,9 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 	if target.scheme == 'https' {
 		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
 		defer {
-			ssl_conn.shutdown() or {}
+			ssl_conn.shutdown() or {
+				eprintln('[web_tools_net] warning: TLS shutdown failed: ${err}')
+			}
 		}
 		ssl_conn.connect(mut conn, target.host)!
 		ssl_conn.write(req_bytes)!
@@ -338,7 +340,7 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 			resp.status_code = reval.status_code
 			resp.body = reval.body
 			for k, v in reval.headers {
-				resp.header.set_custom(k, v) or {}
+				header_set_custom_logged(mut resp.header, k, v)
 			}
 			return PinnedFetchResult{
 				resp:      resp
@@ -349,7 +351,7 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 		etag := resp_hdrs['etag'] or { '' }
 		last_mod := resp_hdrs['last-modified'] or { '' }
 		if etag.len > 0 || last_mod.len > 0 {
-			http_cache.put(HttpCacheEntry{
+			http_cache.put(&HttpCacheEntry{
 				url:           cache_key
 				status_code:   resp.status_code
 				headers:       resp_hdrs

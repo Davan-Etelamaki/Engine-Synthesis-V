@@ -86,7 +86,7 @@ pub fn default_ngram_24head_config(vocab_size u32) Ngram24HeadConfig {
 }
 
 @[inline]
-fn is_ngram_dead_token(tok u32, cfg Ngram24HeadConfig) bool {
+fn is_ngram_dead_token(tok u32, cfg &Ngram24HeadConfig) bool {
 	if cfg.vocab_size > 0 && tok >= cfg.vocab_size {
 		return true
 	}
@@ -109,14 +109,24 @@ fn is_ngram_dead_token(tok u32, cfg Ngram24HeadConfig) bool {
 // Enforces causal dead_token propagation: once any earlier token in the causal window
 // [pos, pos-1, pos-2, pos-3] is dead/OOB or before sequence start, that order and all
 // higher orders map deterministically to cfg.pad_mapped.
-pub fn compute_ngram_24head_row_ids(tokens []u32, cfg Ngram24HeadConfig) ![]u32 {
+pub fn compute_ngram_24head_row_ids(tokens []u32, cfg &Ngram24HeadConfig) ![]u32 {
+	mut bad_prime_h := -1
+	mut bad_mult_h := -1
 	for h := 0; h < 8; h++ {
 		if cfg.head_primes[h] == 0 {
-			return error('ngram_24head: head_primes[${h}] must be > 0')
+			bad_prime_h = h
+			break
 		}
 		if cfg.head_multipliers[h] == 0 {
-			return error('ngram_24head: head_multipliers[${h}] must be > 0')
+			bad_mult_h = h
+			break
 		}
+	}
+	if bad_prime_h >= 0 {
+		return error('ngram_24head: head_primes[${bad_prime_h}] must be > 0')
+	}
+	if bad_mult_h >= 0 {
+		return error('ngram_24head: head_multipliers[${bad_mult_h}] must be > 0')
 	}
 	if tokens.len == 0 {
 		return []u32{}

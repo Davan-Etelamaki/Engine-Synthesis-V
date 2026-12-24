@@ -11,7 +11,7 @@ import math
 import net.http
 
 fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
-	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
 
@@ -191,7 +191,7 @@ fn test_layers_svg_sanitizer_xss_ssrf_xxe_and_plan_roundtrip() {
 	// preserves top-level mask_shapes, forces edit_mode=inpaint, and updates prompt rules template.
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	rules := prompt_assist_plan_edit_rules(ctx)
+	rules := prompt_assist_plan_edit_rules(&ctx)
 	assert rules.contains('MINIFIED single-line JSON')
 	assert rules.contains('"mask_shapes"')
 	assert rules.contains('"layers"')
@@ -261,7 +261,7 @@ fn test_p0_truncated_json_repair_inference_pruning_and_skip_diffusion() {
 	// 3. Full-canvas [0,0,1,1] box is pruned when paired with a localized region.
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	pruned := normalize_plan_edit(PlanEditRawInput{
+	pruned := normalize_plan_edit(&PlanEditRawInput{
 		regions: [
 			PromptAssistRegion{
 				label: 'bg'
@@ -278,7 +278,7 @@ fn test_p0_truncated_json_repair_inference_pruning_and_skip_diffusion() {
 				y2:    0.8
 			},
 		]
-	}, ctx)
+	}, &ctx)
 	assert pruned.regions.len == 1 && pruned.regions[0].label == 'jacket'
 
 	// 4. skip_diffusion round-trips and art-director rules forbid meta-jargon & require minified JSON.
@@ -287,13 +287,13 @@ fn test_p0_truncated_json_repair_inference_pruning_and_skip_diffusion() {
 		'base', '', ctx, PromptAssistReviewCtx{})
 	msd := (json2.decode[json2.Any](r_sd) or { panic(err) }).as_map()
 	assert (msd['skip_diffusion'] or { panic('missing') }).bool() == true
-	rules := prompt_assist_plan_edit_rules(ctx)
+	rules := prompt_assist_plan_edit_rules(&ctx)
 	assert rules.contains('MINIFIED single-line JSON')
 	assert rules.contains('NEVER parrot')
 	assert rules.contains('url(#id) allowed')
 	assert !rules.contains('0.25,"y1":0.25,"x2":0.75,"y2":0.75')
-	body_retry := build_prompt_assist_upstream_body_ex('workstation', 'plan_edit', ctx, 'p', '',
-		'inst', '', '', '', '', '', PromptAssistReviewCtx{
+	body_retry := build_prompt_assist_upstream_body_ex('workstation', 'plan_edit', &ctx, 'p', '',
+		'inst', '', '', '', '', '', &PromptAssistReviewCtx{
 			strict_retry: true
 		})
 	assert body_retry.contains('MINIFIED single-line RFC 8259 JSON')
@@ -481,8 +481,8 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 		layer_stack_summary: ls_txt
 	}
 	for act in ['plan_edit', 'review_edit'] {
-		body := build_prompt_assist_upstream_body_ex('workstation', act, ctx, 'p', '', 'inst',
-			'', '', '', '', '', rev)
+		body := build_prompt_assist_upstream_body_ex('workstation', act, &ctx, 'p', '', 'inst',
+			'', '', '', '', '', &rev)
 		assert body.contains('LIVE LAYER STACK:')
 		assert body.contains('STATEFUL EDITOR OPS')
 		assert body.contains('Canvas: 1024x1024 turn=3')
@@ -507,7 +507,7 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 	assert rep.contains('tone.auto_balance')
 
 	// 5. Rules mandate deterministic editor_ops, layer targeting, concrete examples, and schema keys.
-	plan_rules := prompt_assist_plan_edit_rules(ctx)
+	plan_rules := prompt_assist_plan_edit_rules(&ctx)
 	assert plan_rules.contains('TOOL DECISION RULE (MANDATORY)')
 	assert plan_rules.contains('Always inspect "LIVE LAYER STACK:" above')
 	assert plan_rules.contains('"editor_ops":[]')
@@ -557,7 +557,7 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 	}
 
 	// 9. review_edit ALSO includes editor_ops rules, schema keys, and deterministic fix guidance.
-	rev_rules := prompt_assist_review_edit_rules(ctx, rev)
+	rev_rules := prompt_assist_review_edit_rules(&ctx, &rev)
 	assert rev_rules.contains('TOOL DECISION RULE (MANDATORY)')
 	assert rev_rules.contains('STATEFUL EDITOR OPS')
 	assert rev_rules.contains('"editor_ops":[]')
@@ -578,7 +578,7 @@ fn test_layers_full_canvas_ellipse_dropped_and_localized_kept() {
 
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	plan_rules := prompt_assist_plan_edit_rules(ctx)
+	plan_rules := prompt_assist_plan_edit_rules(&ctx)
 	assert plan_rules.contains('half-width/half-height radii <=0.5')
 	assert plan_rules.contains('"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.15,"ry":0.20')
 	ops_rules := prompt_assist_editor_ops_rules()
@@ -632,8 +632,8 @@ fn test_track_a_skip_diffusion_typed_ok_stack_repair_and_scan_rules() {
 		false, [], [])
 	// 1. skip_diffusion forced false when both editor_ops and composite_ops are empty.
 	ok_empty, out_empty := format_prompt_assist_response_typed('plan_edit',
-		'{"edit_mode":"composite","skip_diffusion":true,"prompt":"noop"}', 'base', '', ctx,
-		PromptAssistReviewCtx{})
+		'{"edit_mode":"composite","skip_diffusion":true,"prompt":"noop"}', 'base', '', &ctx,
+		&PromptAssistReviewCtx{})
 	assert ok_empty == true
 	assert ((json2.decode[json2.Any](out_empty) or { panic(err) }).as_map()['skip_diffusion'] or {
 		panic('missing')
@@ -641,8 +641,8 @@ fn test_track_a_skip_diffusion_typed_ok_stack_repair_and_scan_rules() {
 
 	// 2. Typed ok=true even when text contains literal '"ok":false'.
 	ok_lit, out_lit := format_prompt_assist_response_typed('plan_edit',
-		'{"prompt":"sign reading \\"ok\\":false","notes":"literal check"}', 'base', '', ctx,
-		PromptAssistReviewCtx{})
+		'{"prompt":"sign reading \\"ok\\":false","notes":"literal check"}', 'base', '', &ctx,
+		&PromptAssistReviewCtx{})
 	assert ok_lit == true
 	assert out_lit.contains('literal check')
 
@@ -651,7 +651,7 @@ fn test_track_a_skip_diffusion_typed_ok_stack_repair_and_scan_rules() {
 	assert repair_truncated_llm_json_object('{"prompt":"a","regions":[0.1}') == none
 
 	// 4. Scan-to-Art routing & CN defaults present in prompt rules.
-	rules := prompt_assist_plan_edit_rules(ctx)
+	rules := prompt_assist_plan_edit_rules(&ctx)
 	assert rules.contains('SCAN-TO-ART ROUTING:')
 	assert rules.contains('scribble')
 	assert rules.contains('lineart')
@@ -669,7 +669,7 @@ fn test_track_a_skip_diffusion_typed_ok_stack_repair_and_scan_rules() {
 	}
 	_, mp_out := format_prompt_assist_response_typed('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"hat","mask_params":{"invert_mask":true}}', 'base', '',
-		mask_ctx, PromptAssistReviewCtx{})
+		&mask_ctx, &PromptAssistReviewCtx{})
 	mp := ((json2.decode[json2.Any](mp_out) or { panic(err) }).as_map()['mask_params'] or {
 		panic('missing')
 	}).as_map()

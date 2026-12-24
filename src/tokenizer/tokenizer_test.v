@@ -800,7 +800,9 @@ fn test_fix_wave_d_mistral_v15_effort_segments_merge_images_and_preserve_thinkin
 
 	prompt_strip := render_chat_prompt_with_effort(msgs, tools, true, false, 'mistral_v15', 'xhigh')
 	assert prompt_strip.contains('[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]')
-	assert prompt_strip.contains('[SYSTEM_PROMPT]sys1 ${attack}\n\ndev_late[/SYSTEM_PROMPT]')
+	escaped_attack := escape_mistral_control_tags(attack)
+	assert prompt_strip.contains('[SYSTEM_PROMPT]sys1 ${escaped_attack}\n\ndev_late[/SYSTEM_PROMPT]')
+	assert !prompt_strip.contains(attack)
 	assert !prompt_strip.contains('old_think')
 	assert prompt_strip.contains('[THINK]curr_think[/THINK]')
 

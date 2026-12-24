@@ -105,7 +105,7 @@ fn (mut m Qwen4ExpModel) finish_pending_prefill_ple() ! {
 
 pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	if m.active_arch.family == .nemochonk {
-		return m.run_nemochonk_forward(batch)
+		return m.run_nemochonk_forward(&batch)
 	}
 	m.ensure_taps()
 	m.ensure_prof()
@@ -302,7 +302,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 
 	mut trace := []string{}
 	t_ple_host0 := m.prof_mark()
-	ple_out := m.stage_ple_for_step(batch, bsz, rows, hidden_dim, hc_mult, passes, slot0, skip_lm_head)!
+	ple_out := m.stage_ple_for_step(&batch, bsz, rows, hidden_dim, hc_mult, passes, slot0, skip_lm_head)!
 	ple_emb := ple_out.ple_emb
 	ple_dim_cur := ple_out.ple_dim_cur
 	mut ple_cast_deferred := ple_out.ple_cast_deferred
@@ -801,7 +801,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			m.kv_bufs.d_block_table, m.kv_bufs.d_slots, m.gdn_bufs.d_log_len = orig_d_bt, orig_d_slots, orig_d_loglen
 		}
 	}
-	meta_out := m.stage_step_metadata_and_embed(batch, bsz, rows, hidden_dim, vocab_size, hc_mult, num_kv_heads, head_dim, passes, slot0, ps_key, is_dense_arch, is_tree_verify, can_graph, use_rope_positions, photon_active, seq_host, bt_host, slot_host, orig_d_tok, orig_d_pos, orig_d_seq, orig_d_bt, orig_d_slots, mut entry, mut trace)!
+	meta_out := m.stage_step_metadata_and_embed(&batch, bsz, rows, hidden_dim, vocab_size, hc_mult, num_kv_heads, head_dim, passes, slot0, ps_key, is_dense_arch, is_tree_verify, can_graph, use_rope_positions, photon_active, seq_host, bt_host, slot_host, orig_d_tok, orig_d_pos, orig_d_seq, orig_d_bt, orig_d_slots, mut entry, mut trace)!
 	meta_coalesced = meta_out.meta_coalesced
 	mut embed_deferred := meta_out.embed_deferred
 	if meta_coalesced {
@@ -877,6 +877,8 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	} else {
 		cognition.LoopCDState{}
 	}
+	mut pass_slots := []i32{len: if passes > 1 { slot_host.len } else { 0 }}
+	mut steer_probe := []f32{len: if m.steering.is_active() { 4 } else { 0 }}
 	for pass_i := 0; pass_i < passes; pass_i++ {
 		m.loop_state.current_pass = pass_i
 		// Finding A fix: on the frontier-assignment step mirror the whole page from
@@ -947,7 +949,6 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 		}
 		if passes > 1 && !batch.dry_run && m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
-			mut pass_slots := []i32{len: slot_host.len}
 			for b := 0; b < slot_host.len; b++ {
 				pass_slots[b] = i32(m.loop_adapter.pass_kv_slot(int(slot_host[b]), pass_i))
 			}
@@ -957,7 +958,10 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			trace << 'pass=${pass_i}(lora=${has_lora})'
 			if batch.use_cuda_graph && !batch.is_prefill {
 				trace << 'graph_key=${gkey.shape_key()}/${gkey.moving_key()}'
-				_ = m.graph_runner.update_or_instantiate_cpu(gkey, true) or { false }
+				_ = m.graph_runner.update_or_instantiate_cpu(gkey, true) or {
+					eprintln('[qwen4] WARN: dry_run graph update_or_instantiate_cpu failed (${gkey.str_key()}): ${err}')
+					false
+				}
 			}
 		}
 		if can_graph {
@@ -1031,7 +1035,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 							}
 						}
 					}
-					g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
+					g, q, mo, gr := m.execute_layer_pipeline(&batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
 					if full_graph {
 						// Fold final collapse/norm + lm_head + direct FP16 multi-row greedy argmax
 						// into the same CUDA graph capture so the entire token/verify step executes in one launch.
@@ -1084,7 +1088,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 									c_rows := contracts.lm_head_chunk_rows(rows - off, f16_chunk_cap)
 									c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
 									c_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(off) * 4) }
-									rc_lm := m.run_linear(c_head_in, lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+									rc_lm := m.run_linear(c_head_in, &lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
 									if rc_lm != 0 {
 										return error('lm_head linear (full_graph) failed: rc=${rc_lm}')
 									}
@@ -1095,7 +1099,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 									off += c_rows
 								}
 							} else {
-								rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, rows, hidden_dim, vocab_size)
+								rc_lm := m.run_linear(head_in, &lm_lin, m.act.logits_f16, rows, hidden_dim, vocab_size)
 								if rc_lm != 0 {
 									return error('lm_head linear (full_graph) failed: rc=${rc_lm}')
 								}
@@ -1190,7 +1194,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					cuda.cuda_memcpy_device_to_device, m.streams.compute)
 			}
 		}
-		g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
+		g, q, mo, gr := m.execute_layer_pipeline(&batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
 		passes_executed++
 		total_gdn += g
 		total_qsa += q
@@ -1237,7 +1241,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			if !cd_state.should_continue(pass_i, est_delta, est_conf) {
 				if !batch.dry_run && m.layers.len >= 3 {
 					m.loop_state.force_coda_only = true
-					cg, cq, cmo, cgr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
+					cg, cq, cmo, cgr := m.execute_layer_pipeline(&batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
 					m.loop_state.force_coda_only = false
 					total_gdn += cg
 					total_qsa += cq
@@ -1248,8 +1252,13 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 		}
 		if m.steering.is_active() {
-			mut steer_probe := []f32{len: 4}
-			_ = m.steering.apply_layer(pass_i, mut steer_probe) or { 0 }
+			for si := 0; si < steer_probe.len; si++ {
+				steer_probe[si] = 0.0
+			}
+			_ = m.steering.apply_layer(pass_i, mut steer_probe) or {
+				eprintln('[qwen4] WARN: steering apply_layer(${pass_i}) probe failed: ${err}')
+				0
+			}
 		}
 		if !batch.dry_run && m.cfg.loopcd_omega > 0.0 && passes > 1 && lcd_has_buf {
 			if pass_i == m.cfg.loopcd_ref {
@@ -1392,7 +1401,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	sample_start := eff_rows - sample_rows
 	m.hc_slots.last_offset = eff_rows - bsz
 
-	samp_out := m.run_lm_head_and_sample(batch, bsz, rows, eff_rows, sample_rows, sample_start, chunk_cap, f16_chunk_cap, hidden_dim, vocab_size, hc_mult, hc_lowrank, slot0, is_dense_arch, has_penalties, skip_lm_head, full_graph_executed, mut trace)!
+	samp_out := m.run_lm_head_and_sample(&batch, bsz, rows, eff_rows, sample_rows, sample_start, chunk_cap, f16_chunk_cap, hidden_dim, vocab_size, hc_mult, hc_lowrank, slot0, is_dense_arch, has_penalties, skip_lm_head, full_graph_executed, mut trace)!
 	out_toks := samp_out.out_toks
 	out_lps := samp_out.out_lps
 	out_cand_logits := samp_out.out_cand_logits

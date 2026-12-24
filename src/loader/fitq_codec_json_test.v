@@ -23,13 +23,13 @@ fn fq_bytes(vals []int) []u8 {
 
 fn fq_u64_accepts(text string) bool {
 	d := fitq_json_parse(text) or { return false }
-	_ := fitq_json_u64(d.node(d.root)) or { return false }
+	_ := fitq_json_u64(&d.nodes[d.root]) or { return false }
 	return true
 }
 
 fn fq_i64_accepts(text string) bool {
 	d := fitq_json_parse(text) or { return false }
-	_ := fitq_json_i64(d.node(d.root)) or { return false }
+	_ := fitq_json_i64(&d.nodes[d.root]) or { return false }
 	return true
 }
 
@@ -257,9 +257,10 @@ fn test_fitq_json_u64_obj_get_edges() {
 	assert fq_u64_accepts('1')
 	assert fq_u64_accepts('42')
 	assert fq_u64_accepts('18446744073709551615')
-	assert fitq_json_u64(fitq_json_parse('18446744073709551615')!.node(
-		fitq_json_parse('18446744073709551615')!.root))! == u64(0xffffffffffffffff)
-	assert fitq_json_u64(fitq_json_parse('0')!.node(fitq_json_parse('0')!.root))! == u64(0)
+	dmax := fitq_json_parse('18446744073709551615')!
+	assert fitq_json_u64(&dmax.nodes[dmax.root])! == u64(0xffffffffffffffff)
+	dzero := fitq_json_parse('0')!
+	assert fitq_json_u64(&dzero.nodes[dzero.root])! == u64(0)
 	// Overflow and negative values reject.
 	for bad in ['-1', '-0', '18446744073709551616', '18446744073709551617',
 		'999999999999999999999999999999999999999999', '1.5', '1e3', 'true', 'false', 'null',
@@ -275,9 +276,9 @@ fn test_fitq_json_u64_obj_get_edges() {
 		assert fq_i64_accepts(good), 'i64 must accept "${good}"'
 	}
 	dneg := fitq_json_parse('-0')!
-	assert fitq_json_i64(dneg.node(dneg.root))! == i64(0)
+	assert fitq_json_i64(&dneg.nodes[dneg.root])! == i64(0)
 	dmin := fitq_json_parse('-9223372036854775808')!
-	assert fitq_json_i64(dmin.node(dmin.root))! == i64(-9223372036854775807 - 1)
+	assert fitq_json_i64(&dmin.nodes[dmin.root])! == i64(-9223372036854775807 - 1)
 
 	// obj_get: nested lookups, missing keys, wrong kinds, OOB indices.
 	doc := fitq_json_parse('{"a":1,"b":2,"c":{"d":3},"arr":[1,2]}')!
@@ -285,16 +286,16 @@ fn test_fitq_json_u64_obj_get_edges() {
 	ia := doc.obj_get(doc.root, 'a') or { panic('missing a') }
 	na := doc.node(ia)
 	assert na.kind == .intv
-	assert fitq_json_u64(na)! == 1
+	assert fitq_json_u64(&na)! == 1
 	ib := doc.obj_get(doc.root, 'b') or { panic('missing b') }
-	assert fitq_json_u64(doc.node(ib))! == 2
+	assert fitq_json_u64(&doc.nodes[ib])! == 2
 	assert fq_obj_absent(&doc, doc.root, 'missing')
 	assert fq_obj_absent(&doc, doc.root, 'A')
 	assert fq_obj_absent(&doc, doc.root, '')
 	ic := doc.obj_get(doc.root, 'c') or { panic('missing c') }
 	assert doc.node(ic).kind == .objv
 	id := doc.obj_get(ic, 'd') or { panic('missing d') }
-	assert fitq_json_u64(doc.node(id))! == 3
+	assert fitq_json_u64(&doc.nodes[id])! == 3
 	iarr := doc.obj_get(doc.root, 'arr') or { panic('missing arr') }
 	assert doc.node(iarr).kind == .arrv
 	// OOB object indices must return none, never panic.
@@ -382,8 +383,8 @@ fn test_fitq_json_fuzz_and_negative() {
 		assert doc.nodes.len > 0
 		assert doc.root >= 0 && doc.root < doc.nodes.len
 		root := doc.node(doc.root)
-		_ = fitq_json_u64(root) or { u64(0) }
-		_ = fitq_json_i64(root) or { i64(0) }
+		_ = fitq_json_u64(&root) or { u64(0) }
+		_ = fitq_json_i64(&root) or { i64(0) }
 		_ = doc.obj_get(-1, 'a')
 		_ = doc.obj_get(doc.nodes.len, 'a')
 	}

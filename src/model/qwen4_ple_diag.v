@@ -7,7 +7,7 @@ import math
 import os
 import time
 
-fn (m &Qwen4ExpModel) run_linear(x voidptr, t LinearTensor, y voidptr, rows int, k_dim int, n_dim int) int {
+fn (m &Qwen4ExpModel) run_linear(x voidptr, t &LinearTensor, y voidptr, rows int, k_dim int, n_dim int) int {
 	if t.w == unsafe { nil } {
 		return cuda.es_err_invalid_arg
 	}
@@ -91,7 +91,7 @@ fn ple_decode_range(ple &loader.PleTable, row_ids &i64, dst_f16 &u16, dst_f32 &f
 	}
 }
 
-fn (mut m Qwen4ExpModel) execute_ple_injection(lw LayerRuntimeWeights, slot_ids []i32, rows int, hidden_dim int, hc_mult int, ple_dim_arg int, ple_emb []f32, staged_verify bool, d_parent_idx &i32) ! {
+fn (mut m Qwen4ExpModel) execute_ple_injection(lw &LayerRuntimeWeights, slot_ids []i32, rows int, hidden_dim int, hc_mult int, ple_dim_arg int, ple_emb []f32, staged_verify bool, d_parent_idx &i32) ! {
 	if !m.ple_state.loaded || m.hc_slots.streams_f32 == unsafe { nil } {
 		return
 	}
@@ -196,6 +196,8 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(lw LayerRuntimeWeights, slot_ids 
 	mut val := []f32{len: hidden_dim}
 	mut q_normed := []f32{len: hidden_dim}
 	mut k_normed := []f32{len: hidden_dim}
+	mut row_gated := []f32{len: if multi_slot { hc_hidden } else { 0 }}
+	mut row_conv_st := []f32{}
 
 	for r := 0; r < rows; r++ {
 		emb_off := r * ple_dim
@@ -216,14 +218,14 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(lw LayerRuntimeWeights, slot_ids 
 			val[out_i] = acc
 		}
 		row_slot := if multi_slot { int(slot_ids[r]) } else { slot0 }
-		mut row_conv_st := []f32{}
-		mut row_gated := []f32{}
 		if multi_slot {
 			row_conv_st = m.ple_state.slot_conv_st[row_slot] or { []f32{len: win * hc_hidden} }
 			if row_conv_st.len < win * hc_hidden {
 				row_conv_st = []f32{len: win * hc_hidden}
 			}
-			row_gated = []f32{len: hc_hidden}
+			for gi := 0; gi < row_gated.len; gi++ {
+				row_gated[gi] = 0.0
+			}
 		}
 		for h := 0; h < hc_mult; h++ {
 			base := h * hidden_dim
@@ -408,12 +410,14 @@ fn (mut m Qwen4ExpModel) ensure_taps() {
 		return
 	}
 	m.tap_checked = true
-	dir := os.getenv_opt('ES_DEBUG_TAPS') or { '' }
+	dir := os.getenv('ES_DEBUG_TAPS')
 	if dir.len == 0 {
 		return
 	}
 	m.tap_dir = dir
-	os.mkdir_all(dir) or {}
+	os.mkdir_all(dir) or {
+		eprintln('[ple_diag] WARN: failed to create tap dir ${dir}: ${err}')
+	}
 	sel := os.getenv_opt('ES_DEBUG_TAP_STAGES') or { 'all' }
 	if sel == 'all' {
 		m.tap_all = true
@@ -425,8 +429,13 @@ fn (mut m Qwen4ExpModel) ensure_taps() {
 			}
 		}
 	}
-	mut fh := os.create('${dir}/taps.csv') or { return }
-	fh.writeln('stage,step,file,rows,dtype') or {}
+	mut fh := os.create('${dir}/taps.csv') or {
+		eprintln('[ple_diag] WARN: failed to create ${dir}/taps.csv: ${err}')
+		return
+	}
+	fh.writeln('stage,step,file,rows,dtype') or {
+		eprintln('[ple_diag] WARN: failed to write header to ${dir}/taps.csv: ${err}')
+	}
 	fh.close()
 }
 
@@ -474,10 +483,13 @@ fn (mut m Qwen4ExpModel) tap_stage(stage string, src voidptr, rows int, dim int,
 	fname := '${m.tap_dir}/${m.tap_step}_${slug}.bin'
 	os.write_bytes(fname, buf) or { return error('tap write ${fname} failed') }
 	mut cf := os.open_append('${m.tap_dir}/taps.csv') or {
-		return
+		return error('tap append ${m.tap_dir}/taps.csv failed: ${err}')
 	}
 	dt := if is_f32 { 'f32' } else { 'f16' }
-	cf.writeln('${stage},${m.tap_step},${m.tap_step}_${slug}.bin,${rows},${dt}') or {}
+	cf.writeln('${stage},${m.tap_step},${m.tap_step}_${slug}.bin,${rows},${dt}') or {
+		cf.close()
+		return error('tap write csv row for ${stage} failed: ${err}')
+	}
 	cf.close()
 }
 

@@ -1134,23 +1134,23 @@ fn format_vector_shapes_json(shapes []PromptAssistVectorShape) string {
 	return items.join(',')
 }
 
-fn has_non_default_transform(t PromptAssistLayerTransform) bool {
+fn has_non_default_transform(t &PromptAssistLayerTransform) bool {
 	return t.scale_x != 1.0 || t.scale_y != 1.0 || t.rotate_deg != 0.0 || t.skew_x_deg != 0.0
 		|| t.skew_y_deg != 0.0 || t.flip_h || t.flip_v || t.offset_x != 0.0 || t.offset_y != 0.0
 		|| t.anchor_x != 0.5 || t.anchor_y != 0.5
 }
 
-fn has_non_default_adjust(a PromptAssistLayerAdjust) bool {
+fn has_non_default_adjust(a &PromptAssistLayerAdjust) bool {
 	return a.brightness != 0.0 || a.contrast != 0.0 || a.saturation != 0.0 || a.hue_deg != 0.0
 		|| a.exposure != 0.0 || a.gamma != 1.0 || a.blur_px != 0.0 || a.grayscale != 0.0
 		|| a.invert_colors != 0.0
 }
 
-fn format_layer_transform_json(t PromptAssistLayerTransform) string {
+fn format_layer_transform_json(t &PromptAssistLayerTransform) string {
 	return '{"scale_x":${t.scale_x:.3f},"scale_y":${t.scale_y:.3f},"rotate_deg":${t.rotate_deg:.2f},"skew_x_deg":${t.skew_x_deg:.2f},"skew_y_deg":${t.skew_y_deg:.2f},"flip_h":${t.flip_h},"flip_v":${t.flip_v},"offset_x":${t.offset_x:.4f},"offset_y":${t.offset_y:.4f},"anchor_x":${t.anchor_x:.3f},"anchor_y":${t.anchor_y:.3f}}'
 }
 
-fn format_layer_adjust_json(a PromptAssistLayerAdjust) string {
+fn format_layer_adjust_json(a &PromptAssistLayerAdjust) string {
 	return '{"brightness":${a.brightness:.3f},"contrast":${a.contrast:.3f},"saturation":${a.saturation:.3f},"hue_deg":${a.hue_deg:.2f},"exposure":${a.exposure:.3f},"gamma":${a.gamma:.3f},"blur_px":${a.blur_px:.2f},"grayscale":${a.grayscale:.3f},"invert_colors":${a.invert_colors:.3f}}'
 }
 
@@ -1339,7 +1339,7 @@ fn utf8_truncate_bytes(s string, max_bytes int) string {
 	return s[..cut]
 }
 
-fn try_repair_prompt_assist_responses(action string, retry_raw string, first_raw string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, retry_rev PromptAssistReviewCtx, first_rev PromptAssistReviewCtx) ?string {
+fn try_repair_prompt_assist_responses(action string, retry_raw string, first_raw string, fallback_prompt string, fallback_neg string, ctx &PromptAssistModelContext, retry_rev &PromptAssistReviewCtx, first_rev &PromptAssistReviewCtx) ?string {
 	if retry_raw.len > 0 {
 		if rep := repair_truncated_llm_json_object(retry_raw) {
 			eprintln('[prompt-assist] repaired_truncated_json action=${action} orig_len=${retry_raw.len} source=retry')

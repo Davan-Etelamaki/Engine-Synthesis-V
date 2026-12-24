@@ -84,7 +84,7 @@ fn box_blur_plane_f64_ops(src []f64, w int, h int, radius int) []f64 {
 // high-chroma strokes/fills (e.g. yellow, pink) from clipping to white paper.
 // Explicit monochrome modes ('ink', 'bw', 'grayscale', 'gray', 'average', 'avg', 'lightness')
 // output grayscale line art.
-fn exec_scan_cleanup(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn exec_scan_cleanup(item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	mode := item.mode.trim_space().to_lower()
 	is_color_preserve := mode in ['', 'luma', 'luminance', 'color']
 	is_mono := mode in ['ink', 'bw', 'grayscale', 'gray', 'average', 'avg', 'lightness']
@@ -244,7 +244,7 @@ fn blend_comp_with_mask(src []u8, dst []u8, mask []u8, w int, h int, ch int) []u
 	return out
 }
 
-fn dispatch_compositing_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+fn dispatch_compositing_op(op_name string, item &ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	halo := param_int(item.params, 'radius', param_int(item.params, 'win_size', 8))
 	tile_plan := eval_dirty_tile_plan(w, h, op_name, item.params, halo)
 	if tile_plan.tile_keys.len == 0 {

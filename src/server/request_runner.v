@@ -8,13 +8,13 @@ import time
 // Calls on_start(prompt_tokens) once the request is admitted (before any token
 // is generated) and invokes on_delta(d) immediately as each step frame arrives
 // from the OwnerLoop out-channel (or step_batch in toggle-off mode).
-fn (mut h Handler) stream_scheduled_request_opts(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras, on_start fn (int) bool, on_delta fn (cognition.StreamDelta) bool) (int, int, int, int, string, int) {
+fn (mut h Handler) stream_scheduled_request_opts(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras, on_start fn (int) bool, on_delta fn (cognition.StreamDelta) bool) (int, int, int, int, string, int) {
 	p, c, a, r, f, s, _, _ := h.stream_scheduled_request_with_cache(prompt, params, loop_dec, ban_eos,
 		tools_json, response_format_json, extras, on_start, on_delta)
 	return p, c, a, r, f, s
 }
 
-fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras, on_start fn (int) bool, on_delta fn (cognition.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
+fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras, on_start fn (int) bool, on_delta fn (cognition.StreamDelta) bool) (int, int, int, int, string, int, string, int) {
 	t_start := time.sys_mono_now()
 	prompt_ids := if extras.override_prompt_ids.len > 0 {
 		extras.override_prompt_ids
@@ -43,6 +43,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	active_now := h.metrics.active_jobs
 	mut gh_ptr := h.metrics.gpu_health
 	h.metrics.prompt_tokens_total += u64(prompt_ids.len)
+	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
 	if gh_ptr != unsafe { nil } {
 		gh_ptr.set_active_requests(active_now)
@@ -55,6 +56,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		}
 		active_after := h.metrics.active_jobs
 		mut gh_after_ptr := h.metrics.gpu_health
+		h.metrics.publish_snapshot_locked()
 		h.metrics.mu.unlock()
 		if gh_after_ptr != unsafe { nil } {
 			gh_after_ptr.set_active_requests(active_after)
@@ -106,7 +108,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
 	budget := h.compute_http_budget(prompt_ids.len, cached_prefix, params.max_tokens,
-		loop_dec.enable_thinking, extras)
+		loop_dec.enable_thinking, *extras)
 	mut gbnf_grammar := cognition.GbnfGrammar{}
 	mut gbnf_state := cognition.GbnfState{}
 	mut has_gbnf := false
@@ -134,7 +136,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	mut cap := if extras.capture != unsafe { nil } { extras.capture } else { &JobCapture{} }
 	seed_state := JobForwardState{
 		kv_synced_len:          0
-		params:                 params
+		params:                 *params
 		rng_step:               1
 		has_tpl:                has_tpl && !has_gbnf
 		tpl_ctrl:               tpl_ctrl
@@ -171,13 +173,21 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		capture:                cap
 	}
 	mut fs_ref := h.fwd_state
+	mut sched_seed_ref := h.sched
+	dm_seed := extras.decode_mode
 	req := scheduler.SubmitReq{
 		prompt_tokens:        prompt_ids
 		radix_tokens:         radix_tokens
 		max_new_tokens:       budget.effective_max_output
 		temperature:          params.temperature
 		top_p:                params.top_p
+		top_k:                params.top_k
+		min_p:                params.min_p
 		rep_penalty:          params.repetition_penalty
+		freq_penalty:         params.frequency_penalty
+		pres_penalty:         params.presence_penalty
+		seed:                 if params.seed >= 0 { u64(params.seed) } else { u64(0) }
+		decode_mode:          extras.decode_mode
 		stop_tokens:          stop_ids
 		enable_thinking:      loop_dec.enable_thinking
 		loop_passes:          loop_dec.passes
@@ -186,7 +196,10 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		disable_prefix_cache: extras.weight_edits.len > 0 || bypass_mm_cache
 		checkpoint_positions: extras.checkpoint_positions.clone()
 		on_seed:              if via_owner {
-			fn [mut fs_ref, seed_state] (jid int) {
+			fn [mut fs_ref, mut sched_seed_ref, dm_seed, seed_state] (jid int) {
+				if sched_seed_ref != unsafe { nil } {
+					sched_seed_ref.set_job_decode_mode(jid, dm_seed)
+				}
 				fs_ref.mu.@lock()
 				fs_ref.jobs[jid] = seed_state
 				fs_ref.mu.unlock()
@@ -205,6 +218,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		h.mu.@lock()
 		job_id = h.sched.submit_request(req) or { -1 }
 		if job_id >= 0 {
+			h.sched.set_job_decode_mode(job_id, extras.decode_mode)
 			h.fwd_state.mu.@lock()
 			h.fwd_state.jobs[job_id] = seed_state
 			h.fwd_state.mu.unlock()
@@ -424,7 +438,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 
 	if hook := h.opts.infer_fn {
 		if write_ok {
-			res := hook(prompt_ids, params, loop_dec)
+			res := hook(prompt_ids, *params, loop_dec)
 			res_from_hook = true
 			emitted_cnt = res.completion_tokens
 			acc_sum = res.accepted_draft
@@ -625,6 +639,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 					0.0
 				}
 				h.metrics.last_ttft_ms = ttft_ms
+				h.metrics.publish_snapshot_locked()
 				h.metrics.mu.unlock()
 				if mm_req_id > 0 {
 					if !h.consume_multimodal_rows_progress(extras.image_spans, mm_req_id,
@@ -716,6 +731,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 					h.metrics.last_decode_tokens = emitted_cnt
 					h.metrics.last_decode_ms = live_dec_ms
 					h.metrics.last_decode_tps = win_tps
+					h.metrics.publish_snapshot_locked()
 					h.metrics.mu.unlock()
 					last_live_metric_ns = now_live_ns
 					last_live_emitted = emitted_cnt
@@ -1100,6 +1116,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		h.metrics.tpl_ff_chunks += u64(ff_chunks_cnt)
 		h.metrics.tpl_ff_tokens += u64(ff_tokens_cnt)
 	}
+	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
 	tpot_stream_s := if comp_toks > 1 && dec_ms > 0.0 {
 		(dec_ms / 1000.0) / f64(comp_toks - 1)

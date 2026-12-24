@@ -498,11 +498,11 @@ fn validate_qwen_encoder_weights(cfg &QwenTextEncoderConfig, w &QwenTextEncoderW
 
 // new_qwen_text_encoder validates config, tensor shapes, and finiteness before
 // constructing an immutable QwenTextEncoder instance.
-pub fn new_qwen_text_encoder(cfg QwenTextEncoderConfig, weights QwenTextEncoderWeights) !QwenTextEncoder {
+pub fn new_qwen_text_encoder(cfg &QwenTextEncoderConfig, weights QwenTextEncoderWeights) !QwenTextEncoder {
 	cfg.validate()!
-	validate_qwen_encoder_weights(&cfg, &weights)!
+	validate_qwen_encoder_weights(cfg, &weights)!
 	return QwenTextEncoder{
-		cfg:     cfg
+		cfg:     *cfg
 		weights: weights
 	}
 }

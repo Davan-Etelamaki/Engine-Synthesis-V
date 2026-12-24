@@ -91,7 +91,7 @@ pub mut:
 
 // seed_borrowed registers an externally owned prompt buffer in the cache without
 // transferring ownership to free().
-pub fn (mut c QwenPromptEmbCache) seed_borrowed(prompt string, buf GpuTensorBuf, hash u64, length int) {
+fn (mut c QwenPromptEmbCache) seed_borrowed(prompt string, buf GpuTensorBuf, hash u64, length int) {
 	key := qp_prompt_cache_key(prompt, unsafe { nil }, unsafe { nil }, f32(0.0))
 	c.entries[key] = QwenPromptEmbCacheEntry{
 		buf:    buf
@@ -168,7 +168,7 @@ pub mut:
 }
 
 // get_or_encode returns cached embeddings on hit or invokes encode_fn once on miss.
-pub fn (mut c QwenHostPromptCache) get_or_encode(prompt string, encode_fn fn (string) ![]f32) ![]f32 {
+fn (mut c QwenHostPromptCache) get_or_encode(prompt string, encode_fn fn (string) ![]f32) ![]f32 {
 	if existing := c.entries[prompt] {
 		c.hits++
 		return existing
@@ -181,14 +181,14 @@ pub fn (mut c QwenHostPromptCache) get_or_encode(prompt string, encode_fn fn (st
 
 // set_preview_callback configures live latent PNG preview emission every interval steps.
 // Passing interval <= 0 disables previews.
-pub fn (mut rt GpuQwenImageRuntime) set_preview_callback(preview_cb fn (string), interval int) {
+fn (mut rt GpuQwenImageRuntime) set_preview_callback(preview_cb fn (string), interval int) {
 	rt.preview_cb = preview_cb
 	rt.preview_interval = if interval > 0 { interval } else { 0 }
 }
 
 // set_control_lora binds caller-owned Control-LoRA adapters and an optional flat CHW
 // latent control hint residual to be merged into active LoRAs and DiT input latents.
-pub fn (mut rt GpuQwenImageRuntime) set_control_lora(adapters map[string][]GpuLoraAdapter, control_hint []f32, scale f32) ! {
+fn (mut rt GpuQwenImageRuntime) set_control_lora(adapters map[string][]GpuLoraAdapter, control_hint []f32, scale f32) ! {
 	if !is_finite_f32(scale) || scale < f32(-4.0) || scale > f32(4.0) {
 		return error('set_control_lora: scale must be finite in [-4.0, 4.0], got ${scale}')
 	}

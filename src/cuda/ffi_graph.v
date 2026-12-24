@@ -384,7 +384,7 @@ fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 
 // evict_shape_tier_if_full enforces a 2-tier (shape, moving) N-way LRU (default 4 ways
 // per shape_key) so moving variants cannot crowd out other shapes.
-fn (mut r GraphBucketRunner) evict_shape_tier_if_full(key GraphBucketKey) {
+fn (mut r GraphBucketRunner) evict_shape_tier_if_full(key &GraphBucketKey) {
 	ways := if r.tier_ways > 0 { r.tier_ways } else { 4 }
 	target_shape := key.shape_key()
 	exclude_key := key.str_key()
@@ -433,7 +433,7 @@ pub fn (r &GraphBucketRunner) select_bucket(active_rows int) int {
 }
 
 @[inline]
-fn fast_bsz_slot(key GraphBucketKey) int {
+fn fast_bsz_slot(key &GraphBucketKey) int {
 	if key.bsz >= 1 && key.bsz <= 8 {
 		return key.bsz
 	}
@@ -453,7 +453,7 @@ fn (mut r GraphBucketRunner) clear_fast_cache() {
 }
 
 pub fn (mut r GraphBucketRunner) get_or_alloc(key GraphBucketKey) !&GraphBucketEntry {
-	slot := fast_bsz_slot(key)
+	slot := fast_bsz_slot(&key)
 	if slot >= 1 && r.fast_bsz_valid[slot] && r.fast_bsz_key[slot] == key
 		&& r.fast_bsz_entry[slot] != unsafe { nil } {
 		return r.fast_bsz_entry[slot]
@@ -543,7 +543,7 @@ fn (mut r GraphBucketRunner) evict_lru_if_full(exclude_key string) {
 	}
 }
 
-fn (mut r GraphBucketRunner) evict_lru_half(keep_key GraphBucketKey) int {
+fn (mut r GraphBucketRunner) evict_lru_half(keep_key &GraphBucketKey) int {
 	keep := keep_key.str_key()
 	mut keys := []string{}
 	mut times := []u64{}
@@ -619,7 +619,7 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 		r.capture_mu.unlock()
 		return error('cudaStreamBeginCapture(${key.str_key()}) deferred during self-heal cooldown')
 	}
-	r.evict_shape_tier_if_full(key)
+	r.evict_shape_tier_if_full(&key)
 	r.evict_lru_if_full(key.str_key())
 	mut entry := r.get_or_alloc(key) or {
 		r.capture_mu.unlock()
@@ -640,7 +640,7 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 				eprintln('[cuda.graph] begin_capture(${key.str_key()}) cleared sticky error: rc=${last_err}')
 			}
 			if rc == cuda_err_memory_allocation || rc == cuda_err_not_permitted {
-				evicted := r.evict_lru_half(key)
+				evicted := r.evict_lru_half(&key)
 				eprintln('[cuda.graph] begin_capture(${key.str_key()}) OOM/not-permitted rc=${rc}; evicted=${evicted} graphs')
 				r.tighten_cap_and_cooldown()
 			}
@@ -695,7 +695,7 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 				eprintln('[cuda.graph] end_capture(${key.str_key()}) cleared sticky error: rc=${last_err}')
 			}
 			if rc_end == cuda_err_memory_allocation || rc_end == cuda_err_not_permitted {
-				evicted := r.evict_lru_half(key)
+				evicted := r.evict_lru_half(&key)
 				eprintln('[cuda.graph] end_capture(${key.str_key()}) OOM/not-permitted rc=${rc_end}; evicted=${evicted} graphs')
 				r.tighten_cap_and_cooldown()
 			}
@@ -729,7 +729,7 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 				if inst_last != 0 && inst_last != rc_inst {
 					eprintln('[cuda.graph] instantiate(${key.str_key()}) cleared sticky error: rc=${inst_last}')
 				}
-				evicted := r.evict_lru_half(key)
+				evicted := r.evict_lru_half(&key)
 				if r.max_cached_graphs > 4 {
 					next_cap := r.max_cached_graphs * 3 / 4
 					r.max_cached_graphs = if next_cap >= 4 { next_cap } else { 4 }
@@ -765,7 +765,7 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 // update_or_instantiate_cpu exercises the in-place exec update vs fallback
 // state machine on CPU builds for deterministic verification.
 pub fn (mut r GraphBucketRunner) update_or_instantiate_cpu(key GraphBucketKey, update_succeeds bool) !bool {
-	r.evict_shape_tier_if_full(key)
+	r.evict_shape_tier_if_full(&key)
 	r.evict_lru_if_full(key.str_key())
 	mut entry := r.get_or_alloc(key)!
 	mut updated := false

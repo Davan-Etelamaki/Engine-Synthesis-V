@@ -137,9 +137,9 @@ fn test_qwen21_vae_norm_roundtrip_and_tiled_parity() {
 	cfg := tiny_qwen21_vae_cfg(.qwen_image_21)
 	// kernel_size=1 + enable_mid_attn=false isolates per-location transforms so tiled == untiled bit-accurately.
 	w := init_qwen21_vae_weights_deterministic(&cfg, u64(17), 1) or { panic(err) }
-	untiled := new_qwen21_vae(cfg, w, 0, 0, .cosine, false) or { panic(err) }
-	tiled_cos := new_qwen21_vae(cfg, w, 4, 2, .cosine, false) or { panic(err) }
-	tiled_lin := new_qwen21_vae(cfg, w, 4, 2, .linear, false) or { panic(err) }
+	untiled := new_qwen21_vae(&cfg, &w, 0, 0, .cosine, false) or { panic(err) }
+	tiled_cos := new_qwen21_vae(&cfg, &w, 4, 2, .cosine, false) or { panic(err) }
+	tiled_lin := new_qwen21_vae(&cfg, &w, 4, 2, .linear, false) or { panic(err) }
 	assert untiled.spatial_factor() == 2
 
 	// Per-channel normalize / denormalize exact round-trip.
@@ -184,7 +184,7 @@ fn test_qwen21_vae_norm_roundtrip_and_tiled_parity() {
 fn test_qwen21_vae_rgba_alpha_preservation_mid_attn_and_nan_reject() {
 	cfg := tiny_qwen21_vae_cfg(.qwen_image_21)
 	w := init_qwen21_vae_weights_deterministic(&cfg, u64(55), 3) or { panic(err) }
-	vae := new_qwen21_vae(cfg, w, 0, 0, .cosine, true) or { panic(err) }
+	vae := new_qwen21_vae(&cfg, &w, 0, 0, .cosine, true) or { panic(err) }
 
 	// Two RGBA images identical in RGB but distinct in alpha must produce distinct latents and outputs.
 	mut img_opaque := []u8{len: 8 * 8 * 4}
@@ -402,8 +402,8 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 
 	w_with_tc := make_staged(&cfg, true)
 	w_no_tc := make_staged(&cfg, false)
-	v_with_tc := new_qwen21_vae(cfg, w_with_tc, 0, 0, .cosine, true) or { panic(err) }
-	v_no_tc := new_qwen21_vae(cfg, w_no_tc, 0, 0, .cosine, true) or { panic(err) }
+	v_with_tc := new_qwen21_vae(&cfg, &w_with_tc, 0, 0, .cosine, true) or { panic(err) }
+	v_no_tc := new_qwen21_vae(&cfg, &w_no_tc, 0, 0, .cosine, true) or { panic(err) }
 
 	mut img := []u8{len: 8 * 8 * 4}
 	for i := 0; i < img.len; i++ {
@@ -434,7 +434,7 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 		...cfg
 		scale_factor_spatial: 4
 	}
-	v_bad := new_qwen21_vae(bad_cfg, w_with_tc, 0, 0, .cosine, true) or { panic(err) }
+	v_bad := new_qwen21_vae(&bad_cfg, &w_with_tc, 0, 0, .cosine, true) or { panic(err) }
 	mut rejected_enc := false
 	_, _, _ = v_bad.encode(img, 8, 8, 4) or {
 		rejected_enc = true

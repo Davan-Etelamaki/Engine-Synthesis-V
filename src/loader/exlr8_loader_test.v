@@ -186,13 +186,13 @@ fn test_exlr8_loader_manifest_and_decode_session() {
 	neg := os.join_path(exlr8_t_root(), 'negative', 'bad_expert_checksum_index.safetensors')
 	bad_idx := exlr8_expert_index_load(neg)!
 	bad_b := bad_idx.blocks['k4p5'] or { panic('bad index missing k4p5') }
-	off, ulen := exlr8_expert_block_entry(bad_b, 0, 0, 0)!
+	off, ulen := exlr8_expert_block_entry(&bad_b, 0, 0, 0)!
 	wbytes := os.read_file(os.join_path(exlr8_t_root(), 'valid_release', 'experts',
 		'exlr8-layer-000.k4p5.safetensors'))!.bytes()
 	mut bad_ck := false
 	exlr8_expert_checksum_verify(wbytes[int(off)..int(off + ulen)],
 		bad_b.gate_svh[0..128], bad_b.gate_su_block[0..1], []u8{},
-		exlr8_expert_block_checksum(bad_b, 0, 0, 0)!) or { bad_ck = true }
+		exlr8_expert_block_checksum(&bad_b, 0, 0, 0)!) or { bad_ck = true }
 	assert bad_ck
 	// Unnamed open works now that the release has one manifest variant.
 	mut s2 := exlr8_decode_session_open(root, &lm)!

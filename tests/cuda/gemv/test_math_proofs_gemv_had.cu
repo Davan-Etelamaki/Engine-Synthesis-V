@@ -297,8 +297,8 @@ void proof_gemv_dense_laws(const TestArgs& args, int& fails) {
     CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(half)));
     CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(half), cudaMemcpyHostToDevice));
 
-    const int32_t row_cases[2] = {1, 16};
-    for (int ci = 0; ci < 2; ++ci) {
+    const int32_t row_cases[3] = {1, 12, 16};
+    for (int ci = 0; ci < 3; ++ci) {
         const int32_t rows = row_cases[ci];
         std::vector<half> h_zero((size_t)rows * k_dim, f32_to_f16(0.0f));
         std::vector<half> h_x((size_t)rows * k_dim), h_y((size_t)rows * k_dim), h_comb((size_t)rows * k_dim);
@@ -407,8 +407,8 @@ void proof_gemv_dense_laws(const TestArgs& args, int& fails) {
 
 void proof_gemv_dense_dual_laws(const TestArgs& args, int& fails) {
     const int32_t k_dim = 256;
-    const int32_t n_a = 64;
-    const int32_t n_b = 96;
+    const int32_t n_a = 128;
+    const int32_t n_b = 160;
     const float alpha = 1.5f;
     const float beta = -0.5f;
     Xorshift32 rng(0x2D002u);
@@ -426,8 +426,8 @@ void proof_gemv_dense_dual_laws(const TestArgs& args, int& fails) {
     float worst_abs = 0.0f, worst_rel = 0.0f, us_out = 0.0f;
     bool all_ok = true;
 
-    const int32_t row_cases[2] = {1, 16};
-    for (int ci = 0; ci < 2; ++ci) {
+    const int32_t row_cases[3] = {1, 12, 16};
+    for (int ci = 0; ci < 3; ++ci) {
         const int32_t rows = row_cases[ci];
         std::vector<half> h_zero((size_t)rows * k_dim, f32_to_f16(0.0f));
         std::vector<half> h_x((size_t)rows * k_dim), h_y((size_t)rows * k_dim), h_comb((size_t)rows * k_dim);
@@ -1042,8 +1042,8 @@ void proof_gemv_nvfp4_laws(const TestArgs& args, int& fails) {
     float worst_abs = 0.0f, worst_rel = 0.0f, us_out = 0.0f;
     bool all_ok = true;
 
-    const int32_t row_cases[2] = {1, 16};
-    for (int ci = 0; ci < 2; ++ci) {
+    const int32_t row_cases[3] = {1, 12, 16};
+    for (int ci = 0; ci < 3; ++ci) {
         const int32_t rows = row_cases[ci];
         std::vector<half> h_zero((size_t)rows * k_dim, f32_to_f16(0.0f));
         std::vector<half> h_x((size_t)rows * k_dim), h_y((size_t)rows * k_dim), h_comb((size_t)rows * k_dim);

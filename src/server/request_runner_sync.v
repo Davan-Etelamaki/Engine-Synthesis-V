@@ -61,7 +61,7 @@ pub fn (mut h Handler) run_decision_logits(prompt string, candidate_token_ids []
 		request_id:          h.next_req_id('dec')
 	}
 	deltas, prompt_tokens, _, _, _, finish_reason, _, cand_logits, max_ctx, res_pages := h.run_scheduled_request_full(prompt,
-		params, loop_dec, false, '', '', extras)
+		&params, loop_dec, false, '', '', &extras)
 	if finish_reason == 'overloaded' {
 		return error('overloaded')
 	}
@@ -106,7 +106,10 @@ fn (mut h Handler) cached_stop_ids(ban_eos bool) []u32 {
 	if h.stop_ids.len > 0 {
 		return h.stop_ids
 	}
-	return resolve_stop_tokens_from_tok(h.tok)
+	if tk := h.tok {
+		return resolve_stop_tokens_from_tok(&tk)
+	}
+	return resolve_stop_tokens_from_tok(none)
 }
 
 fn to_radix_image_spans(image_spans []model.ImageEmbedSpan) []kv.RadixImageSpan {
@@ -221,31 +224,31 @@ fn (mut h Handler) match_radix_prefix_tokens_multimodal(prompt_ids []u32, image_
 	return cached
 }
 
-fn (mut h Handler) run_scheduled_request_opts(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int) {
+fn (mut h Handler) run_scheduled_request_opts(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int) {
 	deltas, p_toks, c_toks, acc, rej, fin, step, _, _, _, _, _, _ := h.run_scheduled_request_full_meta(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, extras)
 	return deltas, p_toks, c_toks, acc, rej, fin, step
 }
 
-fn (mut h Handler) run_scheduled_request_with_meta(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []TokenLogprob, string) {
+fn (mut h Handler) run_scheduled_request_with_meta(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []TokenLogprob, string) {
 	deltas, p_toks, c_toks, acc, rej, fin, step, _, _, _, lps, matched_stop, _ := h.run_scheduled_request_full_meta(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, extras)
 	return deltas, p_toks, c_toks, acc, rej, fin, step, lps, matched_stop
 }
 
-fn (mut h Handler) run_scheduled_request_with_cache(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []TokenLogprob, string, int) {
+fn (mut h Handler) run_scheduled_request_with_cache(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []TokenLogprob, string, int) {
 	deltas, p_toks, c_toks, acc, rej, fin, step, _, _, _, lps, matched_stop, cached_prefix := h.run_scheduled_request_full_meta(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, extras)
 	return deltas, p_toks, c_toks, acc, rej, fin, step, lps, matched_stop, cached_prefix
 }
 
-fn (mut h Handler) run_scheduled_request_full(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []f32, int, int) {
+fn (mut h Handler) run_scheduled_request_full(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []f32, int, int) {
 	deltas, p_toks, c_toks, acc, rej, fin, step, cands, max_ctx, res_pages, _, _, _ := h.run_scheduled_request_full_meta(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, extras)
 	return deltas, p_toks, c_toks, acc, rej, fin, step, cands, max_ctx, res_pages
 }
 
-fn (mut h Handler) check_request_disconnected(extras RequestForwardExtras) bool {
+fn (mut h Handler) check_request_disconnected(extras &RequestForwardExtras) bool {
 	if disc_fn := extras.is_disconnected {
 		return disc_fn()
 	}
@@ -268,7 +271,7 @@ fn (mut h Handler) record_recent_request(prompt_toks int, comp_toks int, ttft_ms
 	h.metrics.mu.unlock()
 }
 
-fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []f32, int, int, []TokenLogprob, string, int) {
+fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, extras &RequestForwardExtras) ([]cognition.StreamDelta, int, int, int, int, string, int, []f32, int, int, []TokenLogprob, string, int) {
 	t_start := time.sys_mono_now()
 	prompt_ids := if extras.override_prompt_ids.len > 0 {
 		extras.override_prompt_ids
@@ -298,6 +301,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	active_now := h.metrics.active_jobs
 	mut gh_ptr := h.metrics.gpu_health
 	h.metrics.prompt_tokens_total += u64(prompt_ids.len)
+	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
 	if gh_ptr != unsafe { nil } {
 		gh_ptr.set_active_requests(active_now)
@@ -310,6 +314,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		}
 		active_after := h.metrics.active_jobs
 		mut gh_after_ptr := h.metrics.gpu_health
+		h.metrics.publish_snapshot_locked()
 		h.metrics.mu.unlock()
 		if gh_after_ptr != unsafe { nil } {
 			gh_after_ptr.set_active_requests(active_after)
@@ -361,7 +366,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
 	budget := h.compute_http_budget(prompt_ids.len, cached_prefix, params.max_tokens,
-		loop_dec.enable_thinking, extras)
+		loop_dec.enable_thinking, *extras)
 	mut gbnf_grammar := cognition.GbnfGrammar{}
 	mut gbnf_state := cognition.GbnfState{}
 	mut has_gbnf := false
@@ -389,7 +394,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	mut cap := if extras.capture != unsafe { nil } { extras.capture } else { &JobCapture{} }
 	seed_state := JobForwardState{
 		kv_synced_len:          0
-		params:                 params
+		params:                 *params
 		rng_step:               1
 		has_tpl:                has_tpl && !has_gbnf
 		tpl_ctrl:               tpl_ctrl
@@ -426,13 +431,21 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		capture:                cap
 	}
 	mut fs_ref := h.fwd_state
+	mut sched_seed_ref := h.sched
+	dm_seed := extras.decode_mode
 	mut req := scheduler.SubmitReq{
 		prompt_tokens:        prompt_ids
 		radix_tokens:         radix_tokens
 		max_new_tokens:       budget.effective_max_output
 		temperature:          params.temperature
 		top_p:                params.top_p
+		top_k:                params.top_k
+		min_p:                params.min_p
 		rep_penalty:          params.repetition_penalty
+		freq_penalty:         params.frequency_penalty
+		pres_penalty:         params.presence_penalty
+		seed:                 if params.seed >= 0 { u64(params.seed) } else { u64(0) }
+		decode_mode:          extras.decode_mode
 		stop_tokens:          stop_ids
 		enable_thinking:      loop_dec.enable_thinking
 		loop_passes:          loop_dec.passes
@@ -441,7 +454,10 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		disable_prefix_cache: extras.weight_edits.len > 0 || bypass_mm_cache
 		checkpoint_positions: extras.checkpoint_positions.clone()
 		on_seed:              if via_owner {
-			fn [mut fs_ref, seed_state] (jid int) {
+			fn [mut fs_ref, mut sched_seed_ref, dm_seed, seed_state] (jid int) {
+				if sched_seed_ref != unsafe { nil } {
+					sched_seed_ref.set_job_decode_mode(jid, dm_seed)
+				}
 				fs_ref.mu.@lock()
 				fs_ref.jobs[jid] = seed_state
 				fs_ref.mu.unlock()
@@ -462,6 +478,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		h.mu.@lock()
 		job_id = h.sched.submit_request(req) or { -1 }
 		if job_id >= 0 {
+			h.sched.set_job_decode_mode(job_id, extras.decode_mode)
 			h.fwd_state.mu.@lock()
 			h.fwd_state.jobs[job_id] = seed_state
 			h.fwd_state.mu.unlock()
@@ -597,7 +614,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		finish_reason:     'stop'
 	}
 	if hook := h.opts.infer_fn {
-		res = hook(prompt_ids, params, loop_dec)
+		res = hook(prompt_ids, *params, loop_dec)
 		res_from_hook = true
 	} else if via_owner && job_id >= 0 {
 		// R-3 §3/I6: truthful incremental consumption. The loop publishes one
@@ -689,6 +706,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 					0.0
 				}
 				h.metrics.last_ttft_ms = ttft_ms
+				h.metrics.publish_snapshot_locked()
 				h.metrics.mu.unlock()
 			}
 			fo := dec.on_step(frame, detok)
@@ -716,6 +734,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 					h.metrics.last_decode_tokens = emitted_cnt
 					h.metrics.last_decode_ms = live_dec_ms
 					h.metrics.last_decode_tps = win_tps
+					h.metrics.publish_snapshot_locked()
 					h.metrics.mu.unlock()
 					last_live_metric_ns = now_live_ns
 					last_live_emitted = emitted_cnt
@@ -1054,6 +1073,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		h.metrics.tpl_ff_chunks += u64(ff_chunks_cnt)
 		h.metrics.tpl_ff_tokens += u64(ff_tokens_cnt)
 	}
+	h.metrics.publish_snapshot_locked()
 	h.metrics.mu.unlock()
 	tpot_nonstream_s := if comp_toks > 1 && dec_ms > 0.0 {
 		(dec_ms / 1000.0) / f64(comp_toks - 1)

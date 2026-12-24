@@ -28,7 +28,7 @@ pub:
 
 // recommended_defaults_json formats ImagePresetDefaults as the shared JSON contract
 // emitted on GET /v1/image/models and GET /v1/image/assets.
-pub fn recommended_defaults_json(d ImagePresetDefaults) string {
+pub fn recommended_defaults_json(d &ImagePresetDefaults) string {
 	mut sch := []string{cap: d.valid_schedulers.len}
 	for s in d.valid_schedulers {
 		sch << jstr(s)
@@ -36,7 +36,7 @@ pub fn recommended_defaults_json(d ImagePresetDefaults) string {
 	return '{"width":${d.width},"height":${d.height},"steps":${d.steps},"cfg_scale":${d.cfg_scale:.2f},"sampler":${jstr(d.sampler.str())},"scheduler":${jstr(d.scheduler.str())},"is_distilled":${d.is_distilled},"native_base_px":${d.native_base_px},"max_recommended_px":${d.max_recommended_px},"stride_px":${d.stride_px},"valid_schedulers":[${sch.join(',')}],"supports_clip_skip":${d.supports_clip_skip}}'
 }
 
-fn couple_sampler_scheduler(sampler diffusion.SamplerKind, sched_omitted bool, current diffusion.SchedulerKind, defs ImagePresetDefaults) diffusion.SchedulerKind {
+fn couple_sampler_scheduler(sampler diffusion.SamplerKind, sched_omitted bool, current diffusion.SchedulerKind, defs &ImagePresetDefaults) diffusion.SchedulerKind {
 	if sched_omitted && sampler == .ddim && 'ddim' in defs.valid_schedulers {
 		return .ddim
 	}
@@ -765,7 +765,55 @@ fn parse_image_advanced_params(m map[string]json2.Any) !ImageAdvancedParams {
 	}
 }
 
-fn format_image_options_json(o ImageRuntimeOptions) string {
+fn apply_image_advanced_params(base &diffusion.ImageGenRequest, adv &ImageAdvancedParams) !diffusion.ImageGenRequest {
+	if math.is_nan(f64(adv.cache_thresh)) || math.is_inf(f64(adv.cache_thresh), 0)
+		|| adv.cache_thresh < 0.0 || adv.cache_thresh > 2.0 {
+		return error('cache_thresh must be finite in [0.0, 2.0], got ${adv.cache_thresh}')
+	}
+	if adv.cache_order < 0 || adv.cache_order > 4 {
+		return error('cache_order=${adv.cache_order} out of bounds [0, 4]')
+	}
+	if adv.cache_interval < 0 || adv.cache_interval > 50 {
+		return error('cache_interval=${adv.cache_interval} out of bounds [0, 50]')
+	}
+	if adv.t2i_adapters.len > 1 {
+		return error('multiple simultaneous T2I adapters are not supported (${adv.t2i_adapters.len})')
+	}
+	if adv.ip_adapters.len > 1 {
+		return error('multiple simultaneous IP-Adapters are not supported (${adv.ip_adapters.len})')
+	}
+	if adv.control_lora.len > 1 {
+		return error('multiple simultaneous Control-LoRA adapters are not supported (${adv.control_lora.len})')
+	}
+	return diffusion.ImageGenRequest{
+		...(*base)
+		t2i_adapters:        adv.t2i_adapters
+		ip_adapters:         adv.ip_adapters
+		control_lora:        adv.control_lora
+		guidance_mode:       adv.guidance_mode
+		rescale_phi:         adv.rescale_phi
+		zero_init_steps:     adv.zero_init_steps
+		apg_momentum:        adv.apg_momentum
+		apg_norm_threshold:  adv.apg_norm_threshold
+		apg_parallel_weight: adv.apg_parallel_weight
+		pag_scale:           adv.pag_scale
+		nag_scale:           adv.nag_scale
+		nag_tau:             adv.nag_tau
+		nag_alpha:           adv.nag_alpha
+		clip_skip:           adv.clip_skip
+		enforce_zero_snr:    adv.enforce_zero_snr
+		edm_precond:         adv.edm_precond
+		cache_mode:          adv.cache_mode
+		cache_thresh:        adv.cache_thresh
+		cache_order:         adv.cache_order
+		cache_interval:      adv.cache_interval
+		attn_backend:        adv.attn_backend
+		use_hadamard:        adv.use_hadamard
+		quant_mode:          adv.quant_mode
+	}
+}
+
+fn format_image_options_json(o &ImageRuntimeOptions) string {
 	return '{"clip_skip":${o.clip_skip},"sampler":${jstr(o.sampler.str())},"attn_backend":${jstr(o.attn_backend.str())},"guidance_mode":${jstr(o.guidance_mode.str())},"cache_mode":${jstr(o.cache_mode.str())},"rescale_phi":${o.rescale_phi:.4f},"enforce_zero_snr":${o.enforce_zero_snr},"edm_precond":${o.edm_precond},"use_hadamard":${o.use_hadamard},"quant_mode":${jstr(o.quant_mode)},"stateless":true}'
 }
 
@@ -832,11 +880,13 @@ fn read_image_health_snapshot() ImageHealthSnapshot {
 fn image_err_resp(status http.Status, msg string, code string) http.Response {
 	mut resp := err_resp(status, msg, code)
 	resp.header.set(.cache_control, 'no-store')
-	resp.header.set_custom('X-Image-Stateless', 'true') or {}
+	resp.header.set_custom('X-Image-Stateless', 'true') or {
+		eprintln('[engine-synthesis] image_err_resp header error: ${err}')
+	}
 	return resp
 }
 
-fn format_sdapi_sanitized_params_json(r diffusion.ImageGenRequest, is_img2img bool, strength f32, has_mask bool) string {
+fn format_sdapi_sanitized_params_json(r &diffusion.ImageGenRequest, is_img2img bool, strength f32, has_mask bool) string {
 	base := '"width":${r.width},"height":${r.height},"steps":${r.steps},"cfg_scale":${r.cfg_scale:.4f},"sampler":${jstr(r.sampler.str())},"scheduler":${jstr(r.scheduler.str())},"seed":${r.seed},"batch_size":${r.n},"stateless":true'
 	if is_img2img {
 		return '{${base},"denoising_strength":${strength:.4f},"has_mask":${has_mask}}'
@@ -846,7 +896,8 @@ fn format_sdapi_sanitized_params_json(r diffusion.ImageGenRequest, is_img2img bo
 
 fn (mut h Handler) handle_sdapi_options(req http.Request) http.Response {
 	if req.method == .get {
-		return image_json_resp(.ok, format_image_options_json(get_image_runtime_options()))
+		cur_opts := get_image_runtime_options()
+		return image_json_resp(.ok, format_image_options_json(&cur_opts))
 	}
 	if req.method != .post {
 		return image_err_resp(.method_not_allowed, 'GET or POST required on /sdapi/v1/options', 'method_not_allowed')
@@ -935,7 +986,7 @@ fn (mut h Handler) handle_sdapi_options(req http.Request) http.Response {
 	ex.mu.@lock()
 	ex.opts = next
 	ex.mu.unlock()
-	return image_json_resp(.ok, format_image_options_json(next))
+	return image_json_resp(.ok, format_image_options_json(&next))
 }
 
 fn (mut h Handler) handle_sdapi_progress(req http.Request) http.Response {
@@ -1149,6 +1200,7 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			|| pre_low > pre_high {
 			return error('controlnet preprocessor_low/preprocessor_high must be finite in [0.0, 255.0]')
 		}
+		cn_ramp_in, cn_ramp_out := parse_cn_ramp_pair(m)!
 		out << diffusion.ControlNetUnit{
 			model:             model
 			image_b64:         img_b64
@@ -1170,149 +1222,11 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			preprocessor_high: pre_high
 			pixel_perfect:     parse_opt_bool(m, 'pixel_perfect', false)!
 			timestep_curve:    tcurve
+			ramp_in:           cn_ramp_in
+			ramp_out:          cn_ramp_out
 		}
 	}
 	return out
-}
-
-struct ParsedEditOptions {
-	strength                 f32
-	mask_feather             int
-	mask_expand              int
-	invert_mask              bool
-	inpaint_fill             diffusion.InpaintFillMode
-	inpaint_full_res         bool
-	inpaint_full_res_padding int
-}
-
-fn parse_strict_inpaint_fill(raw string) !diffusion.InpaintFillMode {
-	s := raw.trim_space().to_lower()
-	if s !in ['', 'original', 'fill_blur', 'fill', 'blur', 'latent_noise', 'noise'] {
-		return error('invalid inpaint_fill: ${raw} (expected original, fill_blur, or latent_noise)')
-	}
-	return diffusion.parse_inpaint_fill_mode(raw)
-}
-
-fn validate_edit_option_bounds(opts ParsedEditOptions) !ParsedEditOptions {
-	if math.is_nan(f64(opts.strength)) || math.is_inf(f64(opts.strength), 0)
-		|| opts.strength <= 0.0 || opts.strength > 1.0 {
-		return error('strength must be finite in (0.0, 1.0], got ${opts.strength}')
-	}
-	if opts.mask_feather < 0 || opts.mask_feather > 64 {
-		return error('mask_feather=${opts.mask_feather} out of bounds [0, 64]')
-	}
-	if opts.mask_expand < -64 || opts.mask_expand > 64 {
-		return error('mask_expand=${opts.mask_expand} out of bounds [-64, 64]')
-	}
-	if opts.inpaint_full_res_padding < 0 || opts.inpaint_full_res_padding > 256 {
-		return error('inpaint_full_res_padding=${opts.inpaint_full_res_padding} out of bounds [0, 256]')
-	}
-	return opts
-}
-
-fn parse_json_edit_options(m map[string]json2.Any, has_mask bool, is_sdapi bool) !ParsedEditOptions {
-	preset_opt := if v := m['task_mode'] {
-		if v is json2.Null { ?diffusion.TaskModePreset(none) } else { diffusion.resolve_task_mode_preset(v.str()) }
-	} else { ?diffusion.TaskModePreset(none) }
-	default_strength := if p := preset_opt { p.strength } else if has_mask { f32(0.85) } else { f32(0.75) }
-	strength := if is_sdapi {
-		parse_opt_f32(m, 'denoising_strength', default_strength)!
-	} else {
-		parse_opt_f32(m, 'strength', default_strength)!
-	}
-	def_feather := if p := preset_opt { p.paste_feather_px } else { 4 }
-	feather := if is_sdapi {
-		if 'mask_blur' in m { parse_opt_int(m, 'mask_blur', def_feather)! } else { parse_opt_int(m, 'mask_feather', def_feather)! }
-	} else {
-		parse_opt_int(m, 'mask_feather', def_feather)!
-	}
-	expand := parse_opt_int(m, 'mask_expand', if p := preset_opt { p.dilation_px } else { 0 })!
-	invert := if is_sdapi {
-		if v := m['inpainting_mask_invert'] {
-			if v is bool { v.bool() } else { v.int() != 0 }
-		} else {
-			parse_opt_bool(m, 'invert_mask', false)!
-		}
-	} else {
-		parse_opt_bool(m, 'invert_mask', false)!
-	}
-	fill_raw := if is_sdapi {
-		if v := m['inpainting_fill'] {
-			if v is json2.Null {
-				'original'
-			} else if json_is_numeric(v) {
-				match v.int() {
-					0 { 'fill_blur' }
-					2 { 'latent_noise' }
-					else { 'original' }
-				}
-			} else {
-				v.str()
-			}
-		} else if v := m['inpaint_fill'] {
-			if v is json2.Null { 'original' } else { v.str() }
-		} else {
-			'original'
-		}
-	} else if v := m['inpaint_fill'] {
-		if v is json2.Null { 'original' } else { v.str() }
-	} else {
-		'original'
-	}
-	fill := if 'inpaint_fill' !in m && 'inpainting_fill' !in m {
-		if p := preset_opt { p.inpaint_fill } else { parse_strict_inpaint_fill(fill_raw)! }
-	} else {
-		parse_strict_inpaint_fill(fill_raw)!
-	}
-	full_res := parse_opt_bool(m, 'inpaint_full_res', if p := preset_opt { p.full_res } else { false })!
-	full_res_pad := parse_opt_int(m, 'inpaint_full_res_padding', if p := preset_opt { p.expand_px } else { 32 })!
-	return validate_edit_option_bounds(ParsedEditOptions{
-		strength:                 strength
-		mask_feather:             feather
-		mask_expand:              expand
-		invert_mask:              invert
-		inpaint_fill:             fill
-		inpaint_full_res:         full_res
-		inpaint_full_res_padding: full_res_pad
-	})
-}
-
-fn parse_multipart_edit_options(fields map[string]string, has_mask bool) !ParsedEditOptions {
-	default_strength := if has_mask { f32(0.85) } else { f32(0.75) }
-	strength := if s := fields['strength'] {
-		if s.len > 0 { f32(s.f64()) } else { default_strength }
-	} else {
-		default_strength
-	}
-	feather := if s := fields['mask_feather'] {
-		if s.len > 0 { s.int() } else { 4 }
-	} else {
-		4
-	}
-	expand := if s := fields['mask_expand'] {
-		if s.len > 0 { s.int() } else { 0 }
-	} else {
-		0
-	}
-	inv_s := (fields['invert_mask'] or { '' }).to_lower()
-	invert := inv_s == 'true' || inv_s == '1'
-	fill := parse_strict_inpaint_fill(fields['inpaint_fill'] or { 'original' })!
-	fr_s := (fields['inpaint_full_res'] or { '' }).to_lower()
-	full_res := fr_s == 'true' || fr_s == '1'
-	full_res_pad := if s := fields['inpaint_full_res_padding'] {
-		if s.len > 0 { s.int() } else { 32 }
-	} else {
-		32
-	}
-	return validate_edit_option_bounds(ParsedEditOptions{
-		strength:                 strength
-		mask_feather:             feather
-		mask_expand:              expand
-		invert_mask:              invert
-		inpaint_fill:             fill
-		inpaint_full_res:         full_res
-		inpaint_full_res_padding: full_res_pad
-	})
 }
 
 // parse_preprocess_threshold_u8 resolves optional threshold in [0,1] or [0,255]
@@ -1430,6 +1344,7 @@ fn parse_a1111_controlnets(m map[string]json2.Any) ![]diffusion.ControlNetUnit {
 		cn_gs := parse_opt_f32(am, 'guidance_start', def_gs)!
 		cn_ge := parse_opt_f32(am, 'guidance_end', def_ge)!
 		if cn_gs < 0.0 || cn_ge > 1.0 || cn_gs > cn_ge { return error('controlnet guidance range must satisfy 0.0 <= guidance_start <= guidance_end <= 1.0') }
+		cn_ramp_in, cn_ramp_out := parse_cn_ramp_pair(am)!
 		out << diffusion.ControlNetUnit{
 			model:          model_name
 			image_b64:      img_b64
@@ -1439,6 +1354,8 @@ fn parse_a1111_controlnets(m map[string]json2.Any) ![]diffusion.ControlNetUnit {
 			guidance_end:   cn_ge
 			control_mode:   cmode
 			union_mode:     union_mode
+			ramp_in:        cn_ramp_in
+			ramp_out:       cn_ramp_out
 			low_thresh:     if v := am['threshold_a'] {
 				t := f32(v.f64())
 				if t > 1.0 { t / 255.0 } else { t }

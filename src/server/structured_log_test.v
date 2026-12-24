@@ -42,7 +42,7 @@ fn sl_post(path string, body string, req_id string) http.Request {
 }
 
 fn test_structured_jsonl_logger_format_and_escaping() {
-	line := log_structured_event(StructuredLogEvent{
+	line := log_structured_event(&StructuredLogEvent{
 		level:      'info'
 		event:      'http_request'
 		request_id: 'req-abc-123'

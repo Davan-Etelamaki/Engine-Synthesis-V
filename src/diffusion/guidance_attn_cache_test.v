@@ -881,7 +881,7 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 		force_first_step: true
 		force_last_step:  true
 	}
-	uni_sched := build_skip_branch_schedule(cfg_uni) or { panic('unexpected err: ${err}') }
+	uni_sched := build_skip_branch_schedule(&cfg_uni) or { panic('unexpected err: ${err}') }
 	assert uni_sched == [0, 3, 6, 9]
 
 	// Non-uniform schedule clusters more tightly around center_ratio=0.5
@@ -896,7 +896,7 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 		force_first_step:  true
 		force_last_step:   true
 	}
-	nu_sched := build_skip_branch_schedule(cfg_nonuni) or { panic('unexpected err: ${err}') }
+	nu_sched := build_skip_branch_schedule(&cfg_nonuni) or { panic('unexpected err: ${err}') }
 	assert nu_sched.len >= 4
 	assert nu_sched[0] == 0
 	assert nu_sched[nu_sched.len - 1] == 20
@@ -910,12 +910,12 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 	assert edge_gap > center_gap
 
 	// Lifecycle with uniform schedule + explicit invalidate + branch depth change
-	mut st := new_skip_branch_cache_state(cfg_uni) or { panic('unexpected err: ${err}') }
-	d0 := st.begin_step(0, cfg_uni) or { panic('unexpected err: ${err}') }
+	mut st := new_skip_branch_cache_state(&cfg_uni) or { panic('unexpected err: ${err}') }
+	d0 := st.begin_step(0, &cfg_uni) or { panic('unexpected err: ${err}') }
 	assert d0.recompute && d0.reason == 'force_first_step'
 	st.store_features(0, 1, [1.0, 2.0, 3.0]) or { panic('unexpected err: ${err}') }
 
-	d1 := st.begin_step(1, cfg_uni) or { panic('unexpected err: ${err}') }
+	d1 := st.begin_step(1, &cfg_uni) or { panic('unexpected err: ${err}') }
 	assert !d1.recompute && d1.reason == 'cache_hit'
 	mut cf := helper_sb_cached_features_copy(&st, 1) or { panic('unexpected err: ${err}') }
 	assert_slice_close_f64(cf, [1.0, 2.0, 3.0], 0.0, 'sb_cached_features')
@@ -933,12 +933,12 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 	if _ := helper_sb_cached_features_copy(&st, 1) {
 		assert false
 	}
-	d2 := st.begin_step(2, cfg_uni) or { panic('unexpected err: ${err}') }
+	d2 := st.begin_step(2, &cfg_uni) or { panic('unexpected err: ${err}') }
 	assert d2.recompute && d2.reason == 'invalidated'
 	st.store_features(2, 1, [4.0, 5.0, 6.0]) or { panic('unexpected err: ${err}') }
 
 	// Step 3 scheduled keyframe
-	d3 := st.begin_step(3, cfg_uni) or { panic('unexpected err: ${err}') }
+	d3 := st.begin_step(3, &cfg_uni) or { panic('unexpected err: ${err}') }
 	assert d3.recompute && d3.reason == 'scheduled_keyframe'
 	st.store_features(3, 1, [7.0, 8.0, 9.0]) or { panic('unexpected err: ${err}') }
 
@@ -947,12 +947,12 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 		...cfg_uni
 		branch_depth: 2
 	}
-	d4 := st.begin_step(4, cfg_depth2) or { panic('unexpected err: ${err}') }
+	d4 := st.begin_step(4, &cfg_depth2) or { panic('unexpected err: ${err}') }
 	assert d4.recompute && d4.reason == 'branch_depth_changed'
 	st.store_features(4, 2, [10.0, 11.0]) or { panic('unexpected err: ${err}') }
 
 	// Step 9 force last step
-	d9 := st.begin_step(9, cfg_depth2) or { panic('unexpected err: ${err}') }
+	d9 := st.begin_step(9, &cfg_depth2) or { panic('unexpected err: ${err}') }
 	assert d9.recompute && d9.reason == 'force_last_step'
 	st.store_features(9, 2, [12.0, 13.0]) or { panic('unexpected err: ${err}') }
 	assert st.recompute_count == 5
@@ -965,7 +965,7 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 		branch_depth:          0
 		custom_keyframe_steps: [0, 2, 5, 7]
 	}
-	assert (build_skip_branch_schedule(cfg_custom) or { panic('unexpected err: ${err}') }) == [
+	assert (build_skip_branch_schedule(&cfg_custom) or { panic('unexpected err: ${err}') }) == [
 		0,
 		2,
 		5,
@@ -973,14 +973,14 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 	]
 
 	// Default-DENY checks
-	if _ := build_skip_branch_schedule(SkipBranchCacheConfig{
+	if _ := build_skip_branch_schedule(&SkipBranchCacheConfig{
 		total_steps:  8
 		num_branches: 2
 		branch_depth: 2
 	}) {
 		assert false
 	}
-	if _ := build_skip_branch_schedule(SkipBranchCacheConfig{
+	if _ := build_skip_branch_schedule(&SkipBranchCacheConfig{
 		total_steps:  8
 		num_branches: 2
 		branch_depth: 0
@@ -988,7 +988,7 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 	}) {
 		assert false
 	}
-	if _ := build_skip_branch_schedule(SkipBranchCacheConfig{
+	if _ := build_skip_branch_schedule(&SkipBranchCacheConfig{
 		total_steps:           8
 		num_branches:          2
 		branch_depth:          0
@@ -1001,10 +1001,10 @@ fn test_skip_branch_schedules_lifecycle_and_rejects() {
 		...cfg_uni
 		interval: 2
 	}
-	if _ := st.begin_step(9, cfg_bad_sched) {
+	if _ := st.begin_step(9, &cfg_bad_sched) {
 		assert false
 	}
-	if _ := st.begin_step(9, cfg_depth2) {
+	if _ := st.begin_step(9, &cfg_depth2) {
 		assert false
 	}
 	if _ := st.store_features(9, 2, [1.0]) {

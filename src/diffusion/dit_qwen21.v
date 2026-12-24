@@ -361,12 +361,12 @@ fn validate_dit_weights(cfg &QwenDitConfig, w &QwenDitWeights) ! {
 }
 
 // new_qwen21_dit validates configuration and weights and constructs a Qwen21Dit.
-pub fn new_qwen21_dit(cfg QwenDitConfig, weights QwenDitWeights) !Qwen21Dit {
+pub fn new_qwen21_dit(cfg &QwenDitConfig, weights &QwenDitWeights) !Qwen21Dit {
 	cfg.validate()!
-	validate_dit_weights(&cfg, &weights)!
+	validate_dit_weights(cfg, weights)!
 	return Qwen21Dit{
-		cfg:          cfg
-		weights:      weights
+		cfg:          *cfg
+		weights:      *weights
 		active_loras: map[string][]RuntimeLoraLayer{}
 	}
 }

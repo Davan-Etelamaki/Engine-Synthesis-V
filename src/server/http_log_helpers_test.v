@@ -44,7 +44,7 @@ fn test_configure_structured_log_modes_and_levels() {
 	box.st.mu.unlock()
 
 	// Emit with text format and verify formatted bracket tag.
-	txt_line := log_structured_event(StructuredLogEvent{
+	txt_line := log_structured_event(&StructuredLogEvent{
 		level:      'error'
 		event:      'unit_probe'
 		request_id: 'req-txt'
@@ -63,7 +63,7 @@ fn test_configure_structured_log_modes_and_levels() {
 	assert box.st.log_configured == true
 	box.st.mu.unlock()
 
-	json_line := log_structured_event(StructuredLogEvent{
+	json_line := log_structured_event(&StructuredLogEvent{
 		level:      'debug'
 		event:      'unit_probe'
 		request_id: 'req-json'
@@ -80,7 +80,7 @@ fn test_configure_structured_log_modes_and_levels() {
 fn test_telemetry_snapshot_bus_escape_csprng_and_close() {
 	mut bus := new_telemetry_snapshot_bus()
 	assert bus.read() == none
-	bus.publish(TelemetrySnapshot{
+	bus.publish(&TelemetrySnapshot{
 		used_pages:  3
 		total_pages: 16
 	})

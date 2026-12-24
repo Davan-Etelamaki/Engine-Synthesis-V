@@ -432,7 +432,7 @@ fn test_exl3_quantizable_layer_keys_all_8_arches() {
 
 	// FLUX.3 Klein exact parity with flux3_klein_expected_exl3_keys
 	f3_cfg := flux3_klein_default_config()
-	f3_expected := flux3_klein_expected_exl3_keys(f3_cfg)
+	f3_expected := flux3_klein_expected_exl3_keys(&f3_cfg)
 	mut f3_input := []string{cap: f3_expected.len + 2}
 	for k in f3_expected {
 		f3_input << '${k}.weight'

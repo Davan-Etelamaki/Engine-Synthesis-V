@@ -74,7 +74,7 @@ fn test_parse_kohya_peft_and_dora_safetensors() {
 	assert kp.pairs[0].out_dim == 3
 	assert math.abs(kp.pairs[0].alpha - 4.0) < 1e-6
 	assert math.abs(kp.pairs[0].scale - 2.0) < 1e-6
-	a_w, b_w := load_lora_weights_f32_pair(kohya_path, kp.pairs[0]) or { panic(err) }
+	a_w, b_w := load_lora_weights_f32_pair(kohya_path, &kp.pairs[0]) or { panic(err) }
 	assert a_w.len == 8
 	assert b_w.len == 6
 	assert math.abs(b_w[0] - 0.5) < 1e-6
@@ -94,7 +94,7 @@ fn test_parse_kohya_peft_and_dora_safetensors() {
 	assert pp.arch_hint == 'flux'
 	assert pp.pairs.len == 1
 	assert math.abs(pp.pairs[0].scale - 1.0) < 1e-6
-	pa, pb := load_lora_weights_f32_pair(peft_path, pp.pairs[0]) or { panic(err) }
+	pa, pb := load_lora_weights_f32_pair(peft_path, &pp.pairs[0]) or { panic(err) }
 	assert math.abs(pa[3] - 4.0) < 1e-2
 	assert math.abs(pb[1] - (-0.5)) < 1e-2
 
@@ -396,7 +396,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	cp := parse_lora_safetensors(cp_path, 'cp') or { panic(err) }
 	assert cp.format == .lycoris_locon
 	assert cp.pairs[0].mid_key == 'lora_unet_conv0.lora_mid.weight'
-	cp_delta := compute_lycoris_delta_f32(cp_path, cp.pairs[0], f32(0.5))!
+	cp_delta := compute_lycoris_delta_f32(cp_path, &cp.pairs[0], f32(0.5))!
 	assert cp_delta.len == 16 // [out_ch=2, in_ch=2, kh=2, kw=2]
 	// Independent direct contraction oracle (eff_scale = 2.0 * 0.5 = 1.0).
 	for oc in 0 .. 2 {
@@ -413,7 +413,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		}
 	}
 	cp_base := []f32{len: 16, init: f32(0.25)}
-	cp_bf16 := materialize_lycoris_overlay_bf16(cp_path, cp.pairs[0], cp_base, f32(0.5), f32(1e-8))!
+	cp_bf16 := materialize_lycoris_overlay_bf16(cp_path, &cp.pairs[0], cp_base, f32(0.5), f32(1e-8))!
 	assert cp_bf16.len == 16
 	assert math.abs(f64(bf16_bits_to_f32(cp_bf16[0])) - (0.25 + f64(cp_delta[0]))) < 2e-2
 
@@ -444,10 +444,10 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	}'
 	write_test_safetensors(loha_path, lh_hdr, lh_pay)
 	lhp := parse_lora_safetensors(loha_path, 'lh')!
-	lh_delta := compute_lycoris_delta_f32(loha_path, lhp.pairs[0], f32(0.5))!
+	lh_delta := compute_lycoris_delta_f32(loha_path, &lhp.pairs[0], f32(0.5))!
 	lh_ref := apply_loha_delta_f32(w1a, w1b, w2a, w2b, 2, 2, 2, 2, f32(0.5))!
 	assert lh_delta == lh_ref
-	lh_bf16 := materialize_lycoris_overlay_bf16(loha_path, lhp.pairs[0], [f32(1.0), 1.0, 1.0, 1.0],
+	lh_bf16 := materialize_lycoris_overlay_bf16(loha_path, &lhp.pairs[0], [f32(1.0), 1.0, 1.0, 1.0],
 		f32(0.5), f32(1e-8))!
 	for i in 0 .. 4 {
 		assert math.abs(f64(bf16_bits_to_f32(lh_bf16[i])) - (1.0 + f64(lh_ref[i]))) < 2e-2
@@ -466,10 +466,10 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	}'
 	write_test_safetensors(lokr_path, lk_hdr, lk_pay)
 	lkp := parse_lora_safetensors(lokr_path, 'lk')!
-	lk_delta := compute_lycoris_delta_f32(lokr_path, lkp.pairs[0], f32(0.25))!
+	lk_delta := compute_lycoris_delta_f32(lokr_path, &lkp.pairs[0], f32(0.25))!
 	lk_ref := apply_lokr_delta_f32(kw1, 2, 2, kw2, 2, 2, f32(0.25))!
 	assert lk_delta == lk_ref
-	lk_bf16 := materialize_lycoris_overlay_bf16(lokr_path, lkp.pairs[0], []f32{len: 16, init: 0.0},
+	lk_bf16 := materialize_lycoris_overlay_bf16(lokr_path, &lkp.pairs[0], []f32{len: 16, init: 0.0},
 		f32(0.25), f32(1e-8))!
 	for i in 0 .. 16 {
 		assert math.abs(f64(bf16_bits_to_f32(lk_bf16[i])) - f64(lk_ref[i])) < 2e-2
@@ -494,7 +494,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	}'
 	write_test_safetensors(lokrf_path, lkf_hdr, lkf_pay)
 	lkfp := parse_lora_safetensors(lokrf_path, 'lkf')!
-	lkf_delta := compute_lycoris_delta_f32(lokrf_path, lkfp.pairs[0], f32(0.5))!
+	lkf_delta := compute_lycoris_delta_f32(lokrf_path, &lkfp.pairs[0], f32(0.5))!
 	lkf_ref := apply_lokr_factorized_delta_f32(w1a_f, w1b_f, w2a_f, w2b_f, 2, 2, 1, 2, 2, 1,
 		f32(0.5))!
 	assert lkf_delta == lkf_ref
@@ -513,7 +513,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	write_test_safetensors(dora_path, dr_hdr, dr_pay)
 	drp := parse_lora_safetensors(dora_path, 'dr')!
 	dr_base := [f32(3.0), 0.0, 0.0, 2.0]
-	dr_bf16 := materialize_lycoris_overlay_bf16(dora_path, drp.pairs[0], dr_base, f32(1.0),
+	dr_bf16 := materialize_lycoris_overlay_bf16(dora_path, &drp.pairs[0], dr_base, f32(1.0),
 		f32(1e-8))!
 	assert math.abs(f64(bf16_bits_to_f32(dr_bf16[0])) - 6.0) < 1e-2
 	assert math.abs(f64(bf16_bits_to_f32(dr_bf16[1])) - 8.0) < 1e-2
@@ -521,11 +521,11 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 	assert math.abs(f64(bf16_bits_to_f32(dr_bf16[3])) - 6.0) < 1e-2
 
 	// 5. Default-DENY: mismatched base_w length & non-finite strength.
-	if _ := materialize_lycoris_overlay_bf16(dora_path, drp.pairs[0], [f32(1.0)], f32(1.0),
+	if _ := materialize_lycoris_overlay_bf16(dora_path, &drp.pairs[0], [f32(1.0)], f32(1.0),
 		f32(1e-8)) {
 		assert false, 'expected base_w length mismatch rejection'
 	}
-	if _ := compute_lycoris_delta_f32(dora_path, drp.pairs[0], f32(math.nan())) {
+	if _ := compute_lycoris_delta_f32(dora_path, &drp.pairs[0], f32(math.nan())) {
 		assert false, 'expected NaN strength rejection'
 	}
 }

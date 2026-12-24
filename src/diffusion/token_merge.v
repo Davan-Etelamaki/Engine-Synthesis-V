@@ -109,11 +109,16 @@ pub fn build_bipartite_merge_map(tokens []f32, seq_len int, dim int, ratio f32) 
 	}
 
 	mut cur_vecs := tokens.clone()
+	mut dst_set := []int{cap: (active.len + 1) / 2}
+	mut src_set := []int{cap: active.len / 2}
+	mut cands := []MergeCandidate{cap: active.len / 2}
+	mut is_removed := []bool{len: active.len}
+	mut next_active := []int{cap: active.len}
 	mut removed := 0
 	for removed < target_remove && active.len >= 2 {
 		n := active.len
-		mut dst_set := []int{cap: (n + 1) / 2}
-		mut src_set := []int{cap: n / 2}
+		dst_set.clear()
+		src_set.clear()
 		for pos := 0; pos < n; pos++ {
 			if pos % 2 == 0 {
 				dst_set << pos
@@ -121,7 +126,7 @@ pub fn build_bipartite_merge_map(tokens []f32, seq_len int, dim int, ratio f32) 
 				src_set << pos
 			}
 		}
-		mut cands := []MergeCandidate{cap: src_set.len}
+		cands.clear()
 		for s_pos in src_set {
 			mut best_d := dst_set[0]
 			mut best_sc := cosine_sim_rows_f64(cur_vecs, s_pos * dim, cur_vecs, best_d * dim, dim)
@@ -144,7 +149,9 @@ pub fn build_bipartite_merge_map(tokens []f32, seq_len int, dim int, ratio f32) 
 		if round_r > cands.len {
 			round_r = cands.len
 		}
-		mut is_removed := []bool{len: n}
+		for pos := 0; pos < n; pos++ {
+			is_removed[pos] = false
+		}
 		for k := 0; k < round_r; k++ {
 			c := cands[k]
 			src_orig := active[c.src_pos]
@@ -159,14 +166,16 @@ pub fn build_bipartite_merge_map(tokens []f32, seq_len int, dim int, ratio f32) 
 			}
 			removed++
 		}
-		mut next_active := []int{cap: n - round_r}
+		next_active.clear()
 		for pos := 0; pos < n; pos++ {
 			if !is_removed[pos] {
 				next_active << active[pos]
 			}
 		}
-		active = next_active.clone()
-		cur_vecs = []f32{len: active.len * dim}
+		active.clear()
+		for v in next_active {
+			active << v
+		}
 		for pos, orig_idx in active {
 			inv_cnt := 1.0 / f64(counts[orig_idx])
 			src_off := orig_idx * dim
@@ -176,6 +185,7 @@ pub fn build_bipartite_merge_map(tokens []f32, seq_len int, dim int, ratio f32) 
 			}
 		}
 	}
+	cur_vecs.trim(active.len * dim)
 
 	// Path-compress every non-kept index to its surviving root in active.
 	mut is_kept := []bool{len: seq_len}

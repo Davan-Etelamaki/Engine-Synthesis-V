@@ -249,8 +249,14 @@ fn read_cgroup_mem_stats() CgroupMemStats {
 		}
 	}
 	cur_raw := os.read_file('/sys/fs/cgroup/memory.current') or { return CgroupMemStats{} }
-	high_raw := os.read_file('/sys/fs/cgroup/memory.high') or { '' }
-	max_raw := os.read_file('/sys/fs/cgroup/memory.max') or { '' }
+	high_raw := os.read_file('/sys/fs/cgroup/memory.high') or {
+		eprintln('[ecu_governor] WARN: failed to read /sys/fs/cgroup/memory.high: ${err}')
+		''
+	}
+	max_raw := os.read_file('/sys/fs/cgroup/memory.max') or {
+		eprintln('[ecu_governor] WARN: failed to read /sys/fs/cgroup/memory.max: ${err}')
+		''
+	}
 	return CgroupMemStats{
 		current_bytes: parse_cgroup_mem_value(cur_raw)
 		high_bytes:    parse_cgroup_mem_value(high_raw)
@@ -293,7 +299,7 @@ pub:
 	reason           string
 }
 
-pub fn (mut p OomdPacer) evaluate(psi PsiMemoryStats, cg CgroupMemStats, swap_used_pct f32) OomdPacerVerdict {
+pub fn (mut p OomdPacer) evaluate(psi &PsiMemoryStats, cg CgroupMemStats, swap_used_pct f32) OomdPacerVerdict {
 	cg_ratio := cg.utilization_ratio()
 	if (psi.valid && psi.full_avg10 >= p.psi_full_pause_pct)
 		|| swap_used_pct >= p.swap_used_pause_pct
@@ -437,11 +443,11 @@ pub fn read_host_psi_memory() PsiMemoryStats {
 	return parse_psi_memory(raw)
 }
 
-pub fn (mut sup EcuSupervisor) evaluate(inp EcuInputSnapshot) EcuSupervisionVerdict {
+pub fn (mut sup EcuSupervisor) evaluate(inp &EcuInputSnapshot) EcuSupervisionVerdict {
 	sup.evaluations++
 	base_mb := if inp.base_max_batch > 0 { inp.base_max_batch } else { 1 }
 	clk := sup.clock_gov.evaluate(inp.gpu)
-	oomd := sup.oomd_pacer.evaluate(inp.psi, inp.cgroup, inp.swap_used_pct)
+	oomd := sup.oomd_pacer.evaluate(&inp.psi, inp.cgroup, inp.swap_used_pct)
 	com := sup.commit_guard.check(inp.commit_charge_bytes, inp.commit_limit_bytes, inp.requested_bytes)
 
 	mut scale := clk.chunk_scale

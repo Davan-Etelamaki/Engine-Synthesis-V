@@ -469,7 +469,7 @@ fn te_split_prompt_for_patch(prompt string, patch &PromptEmbeddingPatch, encode_
 	return ids, matched_slices, token_positions
 }
 
-fn clip_validate_config(cfg ClipEncoderConfig) ! {
+fn clip_validate_config(cfg &ClipEncoderConfig) ! {
 	if cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.head_dim <= 0 {
 		return error('clip config dims must be positive')
 	}
@@ -488,7 +488,7 @@ fn clip_validate_config(cfg ClipEncoderConfig) ! {
 }
 
 // new_clip_encoder validates config and weights and returns a ready CLIP encoder.
-pub fn new_clip_encoder(cfg ClipEncoderConfig, weights ClipTextWeights) !ClipTextEncoder {
+pub fn new_clip_encoder(cfg &ClipEncoderConfig, weights ClipTextWeights) !ClipTextEncoder {
 	clip_validate_config(cfg)!
 	h := cfg.hidden_size
 	inter := cfg.intermediate_size
@@ -522,7 +522,7 @@ pub fn new_clip_encoder(cfg ClipEncoderConfig, weights ClipTextWeights) !ClipTex
 		te_check_vec(weights.text_proj_w, cfg.projection_dim * h, 'clip.text_proj_w')!
 	}
 	return ClipTextEncoder{
-		cfg:     cfg
+		cfg:     *cfg
 		weights: weights
 	}
 }
@@ -810,7 +810,7 @@ pub fn (e &ClipTextEncoder) encode_prompt_chunked_break(prompt string, patch &Pr
 	return outputs
 }
 
-fn t5_validate_config(cfg T5EncoderConfig) ! {
+fn t5_validate_config(cfg &T5EncoderConfig) ! {
 	if cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.head_dim <= 0 {
 		return error('t5 config dims must be positive')
 	}
@@ -827,7 +827,7 @@ fn t5_validate_config(cfg T5EncoderConfig) ! {
 }
 
 // new_t5_encoder validates config and weights and returns a ready T5 encoder.
-pub fn new_t5_encoder(cfg T5EncoderConfig, weights T5TextWeights) !T5TextEncoder {
+pub fn new_t5_encoder(cfg &T5EncoderConfig, weights T5TextWeights) !T5TextEncoder {
 	t5_validate_config(cfg)!
 	h := cfg.hidden_size
 	inner := cfg.num_heads * cfg.head_dim
@@ -851,7 +851,7 @@ pub fn new_t5_encoder(cfg T5EncoderConfig, weights T5TextWeights) !T5TextEncoder
 	}
 	te_check_vec(weights.final_ln_w, h, 't5.final_ln_w')!
 	return T5TextEncoder{
-		cfg:     cfg
+		cfg:     *cfg
 		weights: weights
 	}
 }

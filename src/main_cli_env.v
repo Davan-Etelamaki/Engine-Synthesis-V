@@ -18,8 +18,9 @@ import tokenizer
 
 fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) ! {
 	config.validate_startup_kv_codec(raw_mode)!
-	_ = cfg
-	opts.cache_mode = raw_mode.trim_space().to_upper()
+	low := raw_mode.trim_space().to_lower()
+	cfg.kv_codec = low
+	opts.cache_mode = low.to_upper()
 }
 
 fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) {
@@ -29,7 +30,7 @@ fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, 
 	}
 }
 
-fn infer_gpu_bw_gbs(caps substrate.HostCapabilities) f64 {
+fn infer_gpu_bw_gbs(caps &substrate.HostCapabilities) f64 {
 	lower := caps.gpu_name.to_lower()
 	if lower.contains('b200') || lower.contains('b100') {
 		return 8000.0
@@ -162,7 +163,7 @@ fn serve_tcp_conn_bounded_wg(mut h server.Handler, mut conn net.TcpConn, sem cha
 	server.serve_tcp_conn(mut h, mut conn)
 }
 
-fn validate_and_build_security_opts(snap config.RuntimeConfig) (substrate.HotTokenStore, []substrate.CidrRule, []substrate.CidrRule) {
+fn validate_and_build_security_opts(snap &config.RuntimeConfig) (substrate.HotTokenStore, []substrate.CidrRule, []substrate.CidrRule) {
 	if snap.tls_cert_path.len > 0 || snap.tls_key_path.len > 0 {
 		eprintln('[engine-synthesis] TLS config error: --tls-cert/--tls-key are not supported on the plain TCP HTTP listener (terminate TLS at a reverse proxy)')
 		exit(2)
@@ -187,8 +188,8 @@ fn validate_and_build_security_opts(snap config.RuntimeConfig) (substrate.HotTok
 }
 
 fn env_first(keys []string) ?string {
-	for k in keys {
-		v := os.getenv_opt(k) or { continue }
+	for i := 0; i < keys.len; i++ {
+		v := os.getenv_opt(keys[i]) or { continue }
 		if v.len > 0 {
 			return v
 		}
@@ -284,6 +285,7 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	}
 	if v := env_first(['EXL3_NVFP4_ONLINE']) {
 		on := parse_env_bool(v)
+		cfg.kv_codec = if on { 'nvfp4' } else { 'fp16' }
 		opts.cache_mode = if on { 'NVFP4' } else { 'FP16' }
 	}
 	if v := env_first(['QWEN_EXL3_CACHE_MODE', 'CACHE_MODE']) {
@@ -690,7 +692,8 @@ fn plan_warmup_shapes(graph_buckets []int, draft_tokens int, max_batch int) []Wa
 			}
 		}
 	}
-	for b in graph_buckets {
+	for i := 0; i < graph_buckets.len; i++ {
+		b := graph_buckets[i]
 		if b >= 1 && b <= cap_rows && b !in seen {
 			seen[b] = true
 			shapes << WarmupShape{
@@ -739,13 +742,14 @@ fn run_warmup_bsz1_check(mut qm model.Qwen4ExpModel, stride int, is_prefill bool
 	return res
 }
 
-fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap config.RuntimeConfig) !int {
+fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap &config.RuntimeConfig) !int {
 	shapes := plan_warmup_shapes(snap.graph_buckets, snap.draft_tokens, snap.max_batch_size)
 	use_graphs := snap.graph_buckets.len > 0
 	mut pos := 0
 	mut warm_tok := u32(1)
 	mut executed := 0
-	for sh in shapes {
+	for si := 0; si < shapes.len; si++ {
+		sh := shapes[si]
 		mut tids := []u32{len: sh.rows, init: warm_tok}
 		mut poss := []i32{len: sh.rows}
 		mut slens := []i32{len: sh.rows}
@@ -842,7 +846,7 @@ fn probe_vram_gib(model_dir string, allow_cuda bool) f64 {
 	return 95.6
 }
 
-fn is_embedding_only_model(cfg loader.ModelConfig) bool {
+fn is_embedding_only_model(cfg &loader.ModelConfig) bool {
 	mt := cfg.model_type.to_lower()
 	if mt in ['embedding_gemma2', 'embedding_gemma2_text'] {
 		return true
@@ -853,7 +857,7 @@ fn is_embedding_only_model(cfg loader.ModelConfig) bool {
 	return false
 }
 
-fn print_dry_run(cfg config.RuntimeConfig, opts server.ServerOptions, mode string) {
+fn print_dry_run(cfg &config.RuntimeConfig, opts &server.ServerOptions, mode string) {
 	println('[dry-run] mode=${mode} host=${opts.host} port=${cfg.port} served=${cfg.served_name} cache_mode=${opts.cache_mode} auth=${opts.api_key.len > 0}')
 	println('[dry-run] model_dir=${cfg.model_dir} batch=${cfg.max_batch_size} seq=${cfg.max_seq_len} loop_passes=${cfg.loop_passes} buckets=${cfg.graph_buckets}')
 	println('[dry-run] sealkv=${cfg.sealkv_enabled} gdn_staged=${cfg.gdn_staged} xpool=${cfg.xpool_reclaim} cow=${cfg.cow_snapshots} ple_hot=${cfg.ple_hot_rows} ple_markov=${cfg.ple_markov_pref} moe_topk=${cfg.moe_conf_topk}')
@@ -862,9 +866,9 @@ fn print_dry_run(cfg config.RuntimeConfig, opts server.ServerOptions, mode strin
 	println('[dry-run] ui_locale=${cfg.ui_locale} tui_sixel=${cfg.tui_sixel} otlp=${cfg.otlp_endpoint.len > 0} tls=${cfg.tls_cert_path.len > 0 && cfg.tls_key_path.len > 0} cidrs=${cfg.allowed_cidrs} lifeline_ppid=${cfg.lifeline_ppid}')
 	host_caps := substrate.probe_host(cfg.model_dir)
 	vram_gib := probe_vram_gib(cfg.model_dir, false)
-	bw_gbs := infer_gpu_bw_gbs(host_caps)
-	rep := planner.compute_plan(cfg, vram_gib, bw_gbs)
-	planner.print_plan(rep, cfg)
+	bw_gbs := infer_gpu_bw_gbs(&host_caps)
+	rep := planner.compute_plan(*cfg, vram_gib, bw_gbs)
+	planner.print_plan(rep, *cfg)
 }
 
 fn require_flag_val(flag string, has_eq bool, eq_val string, args []string, i int) (string, int) {
@@ -918,18 +922,18 @@ fn parse_cli_bool(flag string, raw string) bool {
 	exit(2)
 }
 
-fn run_plan_mode(snap config.RuntimeConfig) {
+fn run_plan_mode(snap &config.RuntimeConfig) {
 	host_caps := substrate.probe_host(snap.model_dir)
 	vram_gib := if host_caps.vram_gib > 0.0 { host_caps.vram_gib } else { 95.6 }
-	bw_gbs := infer_gpu_bw_gbs(host_caps)
-	rep := planner.validate_plan(snap, vram_gib, bw_gbs) or {
+	bw_gbs := infer_gpu_bw_gbs(&host_caps)
+	rep := planner.validate_plan(*snap, vram_gib, bw_gbs) or {
 		eprintln('[engine-synthesis] --plan warning: ${err}')
-		planner.compute_plan(snap, vram_gib, bw_gbs)
+		planner.compute_plan(*snap, vram_gib, bw_gbs)
 	}
-	planner.print_plan(rep, snap)
+	planner.print_plan(rep, *snap)
 }
 
-fn run_doctor_mode(snap config.RuntimeConfig) {
+fn run_doctor_mode(snap &config.RuntimeConfig) {
 	host_caps := substrate.probe_host(snap.model_dir)
 	rep := substrate.run_operator_doctor(host_caps, snap.model_dir, snap.port)
 	print(substrate.format_doctor_report(rep))
@@ -938,9 +942,9 @@ fn run_doctor_mode(snap config.RuntimeConfig) {
 	}
 }
 
-fn run_calibrate_mode(snap config.RuntimeConfig) {
+fn run_calibrate_mode(snap &config.RuntimeConfig) {
 	host_caps := substrate.probe_host(snap.model_dir)
-	bw_gbs := infer_gpu_bw_gbs(host_caps)
+	bw_gbs := infer_gpu_bw_gbs(&host_caps)
 	rec := substrate.autotune_runtime_knobs(substrate.ModelFitSpec{
 		name:            snap.served_name
 		params_b:        35.0
@@ -951,7 +955,7 @@ fn run_calibrate_mode(snap config.RuntimeConfig) {
 	println('[calibrate] verdict=${rec.fit.verdict} kv_codec=${rec.kv_codec} chunk_size=${rec.chunk_size} max_batch=${rec.max_batch_size} max_seq=${rec.max_seq_len} draft=${rec.draft_tokens} profile=${rec.profile} est_tps=${rec.fit.est_decode_tps:.1f}')
 }
 
-fn run_tui_mode(snap config.RuntimeConfig) {
+fn run_tui_mode(snap &config.RuntimeConfig) {
 	host_caps := substrate.probe_host(snap.model_dir)
 	dash := substrate.render_tui_dashboard(substrate.TuiMetricsSnapshot{
 		model_name:     snap.served_name
@@ -1029,12 +1033,12 @@ fn verify_inspect_codec_sample(sample []u8) ! {
 	}
 }
 
-fn print_fitq_header_summary(f loader.FitqFile, label string) {
-	names_list := loader.fitq_enumerate(&f)
+fn print_fitq_header_summary(f &loader.FitqFile, label string) {
+	names_list := loader.fitq_enumerate(f)
 	println('[inspect] fitq=${label} container_version=${f.container_version} snapshot=${f.snapshot} header_bytes=${f.header_len} payload_bytes=${f.payload_len} tensors=${names_list.len} source_files=${f.source_files.len} partial=${f.has_partial} drafter=${f.has_drafter} weights_sha256=${f.weights_sha256}')
 	println('[inspect] fitq_names layers=${f.names.layers} experts=${f.names.experts} embedding=${f.names.embedding} head=${f.names.head}')
 	for name in names_list {
-		info := loader.fitq_tensor(&f, name) or { continue }
+		info := loader.fitq_tensor(f, name) or { continue }
 		code := if info.has_code { info.code_name } else { '-' }
 		dtype := if info.dtype.len > 0 { info.dtype } else { '-' }
 		println('[inspect] fitq_tensor name=${name} kind=${info.kind_name} code=${code} dtype=${dtype} shape=${info.shape} role=${info.role} rot_in=${info.rot_in} rot_out=${info.rot_out} layer=${info.layer}')
@@ -1047,7 +1051,7 @@ fn inspect_fitq_file(path string, label string) ! {
 	// on unknown versions before full header validation.
 	loader.fitq_parse_prefix(head)!
 	f := loader.fitq_open_file(path)!
-	print_fitq_header_summary(f, label)
+	print_fitq_header_summary(&f, label)
 }
 
 fn inspect_pack_file(path string) !bool {
@@ -1087,7 +1091,7 @@ fn inspect_pack_file(path string) !bool {
 	return false
 }
 
-fn run_inspect_mode(cfg config.RuntimeConfig) ! {
+fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 	if cfg.model_dir.len == 0 {
 		return error('--inspect requires --model-dir <path>')
 	}
@@ -1111,16 +1115,18 @@ fn run_inspect_mode(cfg config.RuntimeConfig) ! {
 		// required config/tokenizer/stats pairing, hashes) and print the
 		// header + tensor summary. Fail closed on any violation.
 		fitq_file := loader.fitq_validate_model_folder(cfg.model_dir)!
-		print_fitq_header_summary(fitq_file, os.file_name(fitq_file.path))
+		print_fitq_header_summary(&fitq_file, os.file_name(fitq_file.path))
 		stats_raw := loader.fitq_read_stats_sidecar(&fitq_file)!
 		println('[inspect] fitq_stats_sidecar_bytes=${stats_raw.len} ok=true')
-		for entry in entries {
+		for ei := 0; ei < entries.len; ei++ {
+			entry := entries[ei]
 			if entry.to_lower().ends_with('.fitq') && os.is_file(os.join_path(cfg.model_dir, entry)) {
 				fitq_count++
 			}
 		}
 	}
-	for name in entries {
+	for ni := 0; ni < entries.len; ni++ {
+		name := entries[ni]
 		full := os.join_path(cfg.model_dir, name)
 		if !os.is_file(full) {
 			continue
@@ -1235,7 +1241,7 @@ fn run_inspect_mode(cfg config.RuntimeConfig) ! {
 	println('[inspect] posix_mmap_roundtrip=${got == 4242}')
 }
 
-fn run_weight_keeper_mode(cfg config.RuntimeConfig) {
+fn run_weight_keeper_mode(cfg &config.RuntimeConfig) {
 	if cfg.model_dir.len == 0 {
 		eprintln('[engine-synthesis] --weight-keeper requires --model-dir <path>')
 		exit(2)
@@ -1279,7 +1285,8 @@ fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTok
 	qm.steering.reset_activation_capture()
 	qm.steering.begin_activation_capture(layer, class_id, max_samples)!
 	mut captured := 0
-	for pi, prompt in prompts {
+	for pi := 0; pi < prompts.len; pi++ {
+		prompt := prompts[pi]
 		ids := tok.encode(prompt)
 		if ids.len == 0 {
 			return error('tokenizer produced empty prompt at index ${pi}')
@@ -1323,7 +1330,7 @@ fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTok
 // run_abliterate_mode runs real forward passes over positive/negative prompt
 // files, captures live layer activations, computes a Fisher-LDA direction, and
 // writes an orthogonalized weight safetensors artifact.
-fn run_abliterate_mode(snap config.RuntimeConfig, layer int, pos_path string, neg_path string, out_path string, tensor_name string, strength f32, second_alpha f32, max_samples int) ! {
+fn run_abliterate_mode(snap &config.RuntimeConfig, layer int, pos_path string, neg_path string, out_path string, tensor_name string, strength f32, second_alpha f32, max_samples int) ! {
 	if snap.model_dir.len == 0 {
 		return error('--abliterate-bake requires --model-dir <path>')
 	}
@@ -1338,7 +1345,7 @@ fn run_abliterate_mode(snap config.RuntimeConfig, layer int, pos_path string, ne
 	}
 	manifest := loader.load_model_manifest(snap.model_dir)!
 	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := model.build_qwen4_exp(snap, manifest, vram_gib)!
+	mut qm := model.build_qwen4_exp(*snap, manifest, vram_gib)!
 	defer {
 		qm.close()
 	}
@@ -1383,8 +1390,8 @@ fn run_abliterate_mode(snap config.RuntimeConfig, layer int, pos_path string, ne
 	println('[abliterate] layer=${layer} pos=${pos_n} neg=${neg_n} dir_dim=${dir.primary_dir.len} dir_norm=${norm:.4f} strength=${strength} tensor=${rep.tensor_name} rows=${rep.rows} cols=${rep.cols} residual=${rep.max_direction_residual} out=${rep.out_path}')
 }
 
-fn validate_backend_cli(req model.BackendStartupRequest) {
-	dec := model.validate_backend_startup(req, substrate.probe_host_ram_gib()) or {
+fn validate_backend_cli(req &model.BackendStartupRequest) {
+	dec := model.validate_backend_startup(*req, substrate.probe_host_ram_gib()) or {
 		eprintln('[engine-synthesis] backend configuration error: ${err}')
 		exit(2)
 	}

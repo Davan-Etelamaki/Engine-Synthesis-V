@@ -52,7 +52,7 @@ fn fitq_checked_2d_dims(shape []i64, name string) !(int, int, int) {
 	return int(shape[0]), int(shape[1]), int(total)
 }
 
-fn fitq_matrix_q(f &FitqFile, info FitqTensorInfo) ![]u8 {
+fn fitq_matrix_q(f &FitqFile, info &FitqTensorInfo) ![]u8 {
 	match info.kind {
 		.packed {
 			n, k, total := fitq_checked_2d_dims(info.shape, info.name)!
@@ -144,7 +144,7 @@ fn fitq_matrix_q(f &FitqFile, info FitqTensorInfo) ![]u8 {
 // exact: raw little-endian data bytes; signs: one byte per sign (1 = -1, 0 = +1).
 pub fn fitq_decode_tensor_q(f &FitqFile, name string) ![]u8 {
 	info := fitq_tensor_or_err(f, name)!
-	return fitq_matrix_q(f, info)!
+	return fitq_matrix_q(f, &info)!
 }
 
 // Decode the rotated-basis (stored) fp32 values of a tensor.
@@ -155,7 +155,7 @@ pub fn fitq_decode_tensor_rotated_f32(f &FitqFile, name string) ![]f32 {
 	match info.kind {
 		.packed, .plain8 {
 			n, k, total := fitq_checked_2d_dims(info.shape, name)!
-			q := fitq_matrix_q(f, info)!
+			q := fitq_matrix_q(f, &info)!
 			raw_s := fitq_read_part(f, name, 's_row')!
 			srow := fitq_f16_part_to_f32(raw_s, '${name}.s_row')!
 			if srow.len != n {
@@ -181,7 +181,7 @@ pub fn fitq_decode_tensor_rotated_f32(f &FitqFile, name string) ![]f32 {
 		}
 		.int8row, .packedrow {
 			n, k, total := fitq_checked_2d_dims(info.shape, name)!
-			q := fitq_matrix_q(f, info)!
+			q := fitq_matrix_q(f, &info)!
 			raw_s := fitq_read_part(f, name, 'scale')!
 			scale := fitq_f16_part_to_f32(raw_s, '${name}.scale')!
 			if scale.len != n {
@@ -272,7 +272,7 @@ pub fn fitq_decode_tensor_int8(f &FitqFile, name string) ![]i8 {
 	if info.kind == .exact || info.kind == .signs {
 		return error('FITQ ${name}: kind ${info.kind_name} has no int8 q representation')
 	}
-	q := fitq_matrix_q(f, info)!
+	q := fitq_matrix_q(f, &info)!
 	mut out := []i8{len: q.len}
 	for i, b in q {
 		out[i] = i8(int(b) - 128)

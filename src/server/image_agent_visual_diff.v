@@ -220,7 +220,7 @@ fn compute_agent_pixel_diff(before_rgba []u8, after_rgba []u8, mask_rgba []u8, w
 	}
 }
 
-fn format_agent_pixel_diff_json(m AgentPixelDiffMetrics) string {
+fn format_agent_pixel_diff_json(m &AgentPixelDiffMetrics) string {
 	if !m.valid {
 		return '"changed_pct":null,"changed_bbox":null,"mae_luma":null,"is_noop":false,"changed_inside_mask_pct":null,"changed_outside_mask_pct":null'
 	}
@@ -404,7 +404,7 @@ fn parse_agent_region_array(args_map map[string]json2.Any) !(bool, [4]f64) {
 	return true, coords
 }
 
-fn decode_staged_layer_rgba(st ImageAgentStagedLayer) ([]u8, int, int) {
+fn decode_staged_layer_rgba(st &ImageAgentStagedLayer) ([]u8, int, int) {
 	if st.png_b64.len == 0 {
 		return []u8{}, 0, 0
 	}
@@ -485,7 +485,7 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 				thumb := if st.thumb_b64.len > 0 {
 					st.thumb_b64
 				} else {
-					rgba, rw, rh := decode_staged_layer_rgba(st)
+					rgba, rw, rh := decode_staged_layer_rgba(&st)
 					if st.kind == 'image' {
 						make_agent_preview_b64(rgba, rw, rh)
 					} else {
@@ -668,14 +668,14 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		out_layer_id = st.layer_id
 		out_preview_b64 = st.thumb_b64
 		out_dims = '${st.width}x${st.height}'
-		target_rgba, target_w, target_h = decode_staged_layer_rgba(st)
+		target_rgba, target_w, target_h = decode_staged_layer_rgba(&st)
 		out_ref_b64 = if orig_ref_thumb.len > 0 && st.thumb_b64.len > 0
 			&& orig_ref_thumb != st.thumb_b64 {
 			orig_ref_thumb
 		} else {
 			''
 		}
-		diff_fields := format_staged_diff_fields_json(st, base_w, base_h)
+		diff_fields := format_staged_diff_fields_json(&st, base_w, base_h)
 		fb_fields := if fallback_used {
 			',"requested_layer_id":${jstr(target_id)},"fallback_used":true'
 		} else {
@@ -804,7 +804,7 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 					b64:   overlay_b64
 					label: 'Visual diff heatmap (L_inf > ${image_agent_diff_linf_threshold} highlighted in red/magenta) for ${out_layer_id} vs reference:'
 				}
-				extra_json += ',"diff_overlay_attached":true,${format_agent_pixel_diff_json(pdiff)},"severity_slots":{"ok":${sev_counts[0]},"info":${sev_counts[1]},"bridge":${sev_counts[2]},"warning":${sev_counts[3]},"critical":${sev_counts[4]}}'
+				extra_json += ',"diff_overlay_attached":true,${format_agent_pixel_diff_json(&pdiff)},"severity_slots":{"ok":${sev_counts[0]},"info":${sev_counts[1]},"bridge":${sev_counts[2]},"warning":${sev_counts[3]},"critical":${sev_counts[4]}}'
 				if has_region && pdiff.has_changed_bbox {
 					met_rep := evaluate_feature_metrology_1to1([
 						AgentMetrologyRequirement{

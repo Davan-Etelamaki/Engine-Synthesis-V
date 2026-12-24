@@ -168,7 +168,9 @@ pub fn (mut e DiffusionEngine) refresh_assets() !AssetRefreshReport {
 					supports_rgba:       arch.supports_rgba()
 					supports_edit:       true
 					supports_controlnet: true
-				}) or {}
+				}) or {
+					errs << 'pipeline registration failed for ${a.name}: ${err}'
+				}
 			}
 		}
 	}
@@ -303,7 +305,7 @@ fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name strin
 		e.evict_cached_adapter_by_id(id, r)
 	}
 	lease := e.residency.acquire(spec, on_load, on_evict)!
-	e.residency.release(lease) or {}
+	e.residency.release(lease)!
 	if role == .lora {
 		e.lora_lru_seq++
 		e.lora_lru[name] = CachedAssetMeta{
@@ -556,11 +558,11 @@ pub fn resolve_edit_target_dims_for_arch(stages []WorkflowStage, raw_w int, raw_
 	return target_w, target_h, from_stage || target_w != raw_w || target_h != raw_h
 }
 
-fn resolve_edit_plan_and_dims(plan WorkflowPlan, raw_w int, raw_h int, tiled bool) (WorkflowPlan, int, int, bool) {
+fn resolve_edit_plan_and_dims(plan &WorkflowPlan, raw_w int, raw_h int, tiled bool) (WorkflowPlan, int, int, bool) {
 	target_w, target_h, use_stage_dims := resolve_edit_target_dims_for_arch(plan.stages,
 		raw_w, raw_h, tiled, plan.arch)
 	if tiled || plan.stages.len == 0 {
-		return plan, target_w, target_h, use_stage_dims
+		return *plan, target_w, target_h, use_stage_dims
 	}
 	stride := arch_pixel_stride(plan.arch)
 	mut changed := false
@@ -587,10 +589,10 @@ fn resolve_edit_plan_and_dims(plan WorkflowPlan, raw_w int, raw_h int, tiled boo
 		}
 	}
 	if !changed {
-		return plan, target_w, target_h, use_stage_dims
+		return *plan, target_w, target_h, use_stage_dims
 	}
 	return WorkflowPlan{
-		...plan
+		...(*plan)
 		stages: stages
 	}, target_w, target_h, use_stage_dims
 }

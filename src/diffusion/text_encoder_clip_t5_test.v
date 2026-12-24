@@ -338,7 +338,7 @@ fn test_clip_l_clip_g_t5_presets_and_fp64_parity() {
 		pad_token_id:            u32(0)
 	}
 	wl := te_make_tiny_clip_weights(cfg_l, 1001)
-	enc_l := new_clip_encoder(cfg_l, wl) or { panic(err) }
+	enc_l := new_clip_encoder(&cfg_l, wl) or { panic(err) }
 	ids_l := [u32(1), 5, 9, 2]
 	out_l := enc_l.forward_ids(ids_l, unsafe { nil }) or { panic(err) }
 	ref_lh, ref_lp := ref_clip_forward_f64(cfg_l, wl, ids_l)
@@ -368,7 +368,7 @@ fn test_clip_l_clip_g_t5_presets_and_fp64_parity() {
 		pad_token_id:            u32(0)
 	}
 	wg := te_make_tiny_clip_weights(cfg_g, 2002)
-	enc_g := new_clip_encoder(cfg_g, wg) or { panic(err) }
+	enc_g := new_clip_encoder(&cfg_g, wg) or { panic(err) }
 	out_g := enc_g.forward_ids(ids_l, unsafe { nil }) or { panic(err) }
 	ref_gh, ref_gp := ref_clip_forward_f64(cfg_g, wg, ids_l)
 	assert out_g.pooled_dim == 6
@@ -396,7 +396,7 @@ fn test_clip_l_clip_g_t5_presets_and_fp64_parity() {
 		pad_token_id:          u32(0)
 	}
 	wt5 := te_make_tiny_t5_weights(cfg_t5, 3003)
-	enc_t5 := new_t5_encoder(cfg_t5, wt5) or { panic(err) }
+	enc_t5 := new_t5_encoder(&cfg_t5, wt5) or { panic(err) }
 	ids_t5 := [u32(4), 7, 11, 13, 1]
 	out_t5 := enc_t5.forward_ids(ids_t5, unsafe { nil }) or { panic(err) }
 	ref_t5 := ref_t5_forward_f64(cfg_t5, wt5, ids_t5)
@@ -423,7 +423,7 @@ fn test_ti_splice_delta_zero_bleed_and_tokenizers() {
 		eos_token_id:            u32(2)
 		pad_token_id:            u32(0)
 	}
-	mut enc_l := new_clip_encoder(cfg_l, te_make_tiny_clip_weights(cfg_l, 4004)) or { panic(err) }
+	mut enc_l := new_clip_encoder(&cfg_l, te_make_tiny_clip_weights(cfg_l, 4004)) or { panic(err) }
 	mut bpe_vocab := map[string]u32{}
 	bpe_vocab['c'] = 5
 	bpe_vocab['a'] = 6
@@ -498,7 +498,7 @@ fn test_ti_splice_delta_zero_bleed_and_tokenizers() {
 		eos_token_id:          u32(1)
 		pad_token_id:          u32(0)
 	}
-	mut enc_t5 := new_t5_encoder(cfg_t5, te_make_tiny_t5_weights(cfg_t5, 5005)) or { panic(err) }
+	mut enc_t5 := new_t5_encoder(&cfg_t5, te_make_tiny_t5_weights(cfg_t5, 5005)) or { panic(err) }
 	uni := tokenizer.new_unigram_tokenizer_from_pieces([
 		tokenizer.UnigramPiece{ token: '<pad>', score: 0.0 },
 		tokenizer.UnigramPiece{ token: '</s>', score: 0.0 },

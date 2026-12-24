@@ -844,7 +844,7 @@ pub fn merge_lora_units(explicit_units []LoraUnit, prompt_units []LoraUnit) []Lo
 
 // load_lora_weights_f32_pair reads the down (A) and up (B) adapter tensors from
 // path, converting F32/F16/BF16 payloads to FP32 and asserting all values are finite.
-pub fn load_lora_weights_f32_pair(path string, pair LoraPair) !([]f32, []f32) {
+pub fn load_lora_weights_f32_pair(path string, pair &LoraPair) !([]f32, []f32) {
 	hdr := read_safetensors_header(path)!
 	a_vals, _ := read_safetensors_tensor_f32(&hdr, pair.down_key)!
 	b_vals, _ := read_safetensors_tensor_f32(&hdr, pair.up_key)!
@@ -1154,7 +1154,7 @@ fn lora_matmul_to_f32(a []f32, b []f32, m int, k_dim int, n int) []f32 {
 	return out
 }
 
-fn compute_cp_locon_delta_f32(hdr &SafetensorsHeader, pair LoraPair, eff_scale f32) ![]f32 {
+fn compute_cp_locon_delta_f32(hdr &SafetensorsHeader, pair &LoraPair, eff_scale f32) ![]f32 {
 	down_w, d_shape := read_safetensors_tensor_f32(hdr, pair.down_key)!
 	mid_w, m_shape := read_safetensors_tensor_f32(hdr, pair.mid_key)!
 	up_w, u_shape := read_safetensors_tensor_f32(hdr, pair.up_key)!
@@ -1211,7 +1211,7 @@ fn compute_cp_locon_delta_f32(hdr &SafetensorsHeader, pair LoraPair, eff_scale f
 // the exact additive FP32 weight delta (FP64 accumulation) scaled by pair.scale * strength.
 // Supports .kohya, .diffusers_peft, .lycoris_locon (direct & CP-LoCon), .lycoris_loha,
 // .lycoris_lokr (full & factorized), and the delta branch of .lycoris_dora.
-pub fn compute_lycoris_delta_f32(path string, pair LoraPair, strength f32) ![]f32 {
+pub fn compute_lycoris_delta_f32(path string, pair &LoraPair, strength f32) ![]f32 {
 	if !is_finite_f32(strength) || !is_finite_f32(pair.scale) {
 		return error('compute_lycoris_delta_f32: non-finite strength or scale for ${pair.target_key}')
 	}
@@ -1339,7 +1339,7 @@ pub fn compute_lycoris_delta_f32(path string, pair LoraPair, strength f32) ![]f3
 // and packs it into IEEE BF16 (round-to-nearest-even) for GPU overlay upload.
 // Supports .kohya, .diffusers_peft, .lycoris_locon, .lycoris_loha, .lycoris_lokr,
 // and applies DoRA magnitude-direction decomposition when pair uses .dora_scale.
-pub fn materialize_lycoris_overlay_bf16(path string, pair LoraPair, base_w []f32, strength f32, dora_eps f32) ![]u16 {
+pub fn materialize_lycoris_overlay_bf16(path string, pair &LoraPair, base_w []f32, strength f32, dora_eps f32) ![]u16 {
 	lora_assert_all_finite(base_w, 'overlay.base_w')!
 	delta := compute_lycoris_delta_f32(path, pair, strength)!
 	if delta.len != base_w.len {

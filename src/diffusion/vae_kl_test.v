@@ -107,7 +107,7 @@ fn vae_test_make_tiny(z_ch int, scale f32, shift f32, tile_sz int, overlap int) 
 		dec_conv_out_w: vae_test_det_f32(141, 3 * 4 * 9, 0.15)
 		dec_conv_out_b: []f32{len: 3, init: f32(0.0)}
 	}
-	return new_autoencoder_kl(cfg, w) or { panic(err) }
+	return new_autoencoder_kl(&cfg, &w) or { panic(err) }
 }
 
 fn test_vae_kl_presets_and_scaling_roundtrip() {
@@ -122,8 +122,8 @@ fn test_vae_kl_presets_and_scaling_roundtrip() {
 
 	raw := [f32(-2.5), -0.3, 0.0, 0.1159, 1.75, 3.2]
 	for cfg in [cf, cs, cx, c1] {
-		sc := vae_kl_scale_latents(raw, cfg) or { panic(err) }
-		rt := vae_kl_unscale_latents(sc, cfg) or { panic(err) }
+		sc := vae_kl_scale_latents(raw, &cfg) or { panic(err) }
+		rt := vae_kl_unscale_latents(sc, &cfg) or { panic(err) }
 		for i := 0; i < raw.len; i++ {
 			assert math.abs(f64(rt[i] - raw[i])) < 1e-5
 		}
@@ -204,11 +204,11 @@ fn test_vae_kl_nan_inf_rejection() {
 	assert dec_err
 
 	mut sc_err := false
-	vae_kl_scale_latents([f32(math.nan())], vae.cfg) or { sc_err = true }
+	vae_kl_scale_latents([f32(math.nan())], &vae.cfg) or { sc_err = true }
 	assert sc_err
 
 	mut un_err := false
-	vae_kl_unscale_latents([f32(math.inf(-1))], vae.cfg) or { un_err = true }
+	vae_kl_unscale_latents([f32(math.inf(-1))], &vae.cfg) or { un_err = true }
 	assert un_err
 
 	mut rgb_err := false

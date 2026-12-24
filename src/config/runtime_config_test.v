@@ -436,3 +436,41 @@ fn test_is_path_within_root_base_boundary() {
 	assert is_path_within('/run/user/sub', '/run/user') == true
 	assert is_path_within('/run/user2', '/run/user') == false
 }
+
+fn test_new_config_store_disk_cache_and_port_boundaries() {
+	// Both disk_tier_limit_gb > 0 and disk_cache_mb > 0: explicit disk_cache_mb must be preserved
+	// (kills `disk_cache_mb <= 0 && disk_tier_limit_gb > 0` -> `||`).
+	s_both := new_config_store(RuntimeConfig{
+		disk_tier_limit_gb: 4
+		disk_cache_mb:      2048
+	})
+	assert s_both.snapshot().disk_cache_mb == 2048
+	assert s_both.snapshot().disk_tier_limit_gb == 4
+
+	// Only disk_tier_limit_gb > 0 derives disk_cache_mb = gb * 1024.
+	s_gb_only := new_config_store(RuntimeConfig{
+		disk_tier_limit_gb: 4
+		disk_cache_mb:      0
+	})
+	assert s_gb_only.snapshot().disk_cache_mb == 4096
+
+	// Port upper boundary 65535 must be accepted and 65536 rejected (kills `port > 65535` -> `>=`).
+	validate_config(RuntimeConfig{
+		port: 65535
+	}) or { panic('port 65535 must be valid: ${err}') }
+	validate_config(RuntimeConfig{
+		port: 1
+	}) or { panic('port 1 must be valid: ${err}') }
+
+	mut rejected_hi := false
+	validate_config(RuntimeConfig{
+		port: 65536
+	}) or { rejected_hi = true }
+	assert rejected_hi
+
+	mut rejected_lo := false
+	validate_config(RuntimeConfig{
+		port: 0
+	}) or { rejected_lo = true }
+	assert rejected_lo
+}

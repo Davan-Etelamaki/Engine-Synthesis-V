@@ -94,7 +94,7 @@ fn test_autoinject_server_tools() {
 	cfg.server_tools_enabled = false
 	mut req_off := map[string]json2.Any{}
 	req_off['tools'] = json2.Any([]json2.Any{})
-	autoinject_server_tools(mut req_off, 'chat', cfg)
+	autoinject_server_tools(mut req_off, 'chat', &cfg)
 	assert (req_off['tools'] or { json2.Any([]json2.Any{}) }).as_array().len == 0
 
 	// Enabled config with chat shape and non-empty tools injects web+datetime+memory
@@ -107,28 +107,28 @@ fn test_autoinject_server_tools() {
 
 	mut req_chat := map[string]json2.Any{}
 	req_chat['tools'] = json2.Any([json2.Any(existing_tool)])
-	autoinject_server_tools(mut req_chat, 'chat', cfg)
+	autoinject_server_tools(mut req_chat, 'chat', &cfg)
 	chat_tools := (req_chat['tools'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert chat_tools.len > 4
 
 	// Responses shape
 	mut req_resp := map[string]json2.Any{}
 	req_resp['tools'] = json2.Any([json2.Any(existing_tool)])
-	autoinject_server_tools(mut req_resp, 'responses', cfg)
+	autoinject_server_tools(mut req_resp, 'responses', &cfg)
 	resp_tools := (req_resp['tools'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert resp_tools.len > 4
 
 	// Anthropic shape
 	mut req_anth := map[string]json2.Any{}
 	req_anth['tools'] = json2.Any([json2.Any(existing_tool)])
-	autoinject_server_tools(mut req_anth, 'anthropic', cfg)
+	autoinject_server_tools(mut req_anth, 'anthropic', &cfg)
 	anth_tools := (req_anth['tools'] or { json2.Any([]json2.Any{}) }).as_array()
 	assert anth_tools.len > 4
 }
 
 fn test_new_server_tool_context_and_execute() {
 	cfg := make_test_tool_cfg()
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 	assert ctx.enabled
 
 	dt := execute_server_tool(mut ctx, 'req-1', 'conv-1', 'get_current_datetime', '{}')
@@ -167,7 +167,7 @@ fn test_new_server_tool_context_and_execute() {
 
 fn test_run_chat_server_tool_loop() {
 	cfg := make_test_tool_cfg()
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 
 	out := run_chat_server_tool_loop(mut ctx, 'req-chat', 'conv-chat', true, fn (round int, appended []map[string]json2.Any) ServerToolRoundResult {
 		if round == 0 {
@@ -224,7 +224,7 @@ fn test_run_chat_server_tool_loop() {
 
 fn test_run_responses_server_tool_loop() {
 	cfg := make_test_tool_cfg()
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 
 	out := run_responses_server_tool_loop(mut ctx, 'req-resp', 'conv-resp', true, fn (round int, appended []map[string]json2.Any, seq int, out_idx int) ServerToolRoundResult {
 		if round == 0 {
@@ -257,7 +257,7 @@ fn test_run_responses_server_tool_loop() {
 
 fn test_run_anthropic_server_tool_loop() {
 	cfg := make_test_tool_cfg()
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 
 	out := run_anthropic_server_tool_loop(mut ctx, 'req-anth', 'conv-anth', true, fn (round int, appended []map[string]json2.Any) ServerToolRoundResult {
 		if round == 0 {
@@ -285,9 +285,9 @@ fn test_run_anthropic_server_tool_loop() {
 
 fn test_run_request_and_stream_guards() {
 	cfg := make_test_tool_cfg()
-	mut ctx := new_server_tool_context(cfg)
+	mut ctx := new_server_tool_context(&cfg)
 
-	res := run_request_and_stream_guards(mut ctx, ServerGuardInput{
+	res := run_request_and_stream_guards(mut ctx, &ServerGuardInput{
 		session_id:        'sess-guard-1'
 		prompt_tokens:     1000
 		response_text:     'Valid answer'

@@ -270,7 +270,7 @@ fn extract_upload_id(req http.Request, query map[string]string) !string {
 			return validate_upload_id(raw)
 		}
 	}
-	hdr := req.header.get_custom('X-Upload-Id') or { '' }
+	hdr := header_get_custom_opt(req.header, 'X-Upload-Id')
 	return validate_upload_id(hdr)
 }
 
@@ -611,7 +611,8 @@ fn format_assets_inventory_json(st &ImageServerState) string {
 	models := st.engine.list_models()
 	mut m_rows := []string{cap: models.len}
 	for m in models {
-		rec := recommended_defaults_json(recommended_image_defaults(m.name, m.arch))
+		defs := recommended_image_defaults(m.name, m.arch)
+		rec := recommended_defaults_json(&defs)
 		m_rows << '{"name":${jstr(m.name)},"arch":${jstr(m.arch)},"size_bytes":${m.size_bytes},"mtime_sec":${m.mtime_sec},"loaded":${m.loaded},"supports_rgba":${m.supports_rgba},"supports_edit":${m.supports_edit},"supports_controlnet":${m.supports_controlnet},"recommended":${rec}}'
 	}
 	loras := st.engine.list_loras()

@@ -169,7 +169,7 @@ fn test_record_draft_telemetry() {
 }
 
 fn test_run_bidir_markov_draft_step() {
-	res := run_bidir_markov_draft_step(BidirMarkovStepConfig{
+	res := run_bidir_markov_draft_step(&BidirMarkovStepConfig{
 		prefix_len:      4
 		max_draft_k:     4
 		mask_token_id:   99
@@ -197,7 +197,7 @@ fn test_run_bidir_markov_draft_step() {
 
 fn test_run_gdn_shortlist_draft_step() {
 	mut ring := new_gdn_replay_ring(8)
-	res := run_gdn_shortlist_draft_step(mut ring, GdnShortlistStepConfig{
+	res := run_gdn_shortlist_draft_step(mut ring, &GdnShortlistStepConfig{
 		ring_capacity:  8
 		seq_pos:        0
 		token_id:       u32(7)
@@ -228,7 +228,7 @@ fn test_run_gdn_shortlist_draft_step() {
 }
 
 fn test_run_hybrid_mtp_draft_step() {
-	res := run_hybrid_mtp_draft_step(HybridMtpStepConfig{
+	res := run_hybrid_mtp_draft_step(&HybridMtpStepConfig{
 		target_attn_layers: [0, 2]
 		target_kv_heads:    4
 		target_head_size:   64
@@ -256,7 +256,7 @@ fn test_run_hybrid_mtp_draft_step() {
 }
 
 fn test_run_ncm_draft_step() {
-	res := run_ncm_draft_step(NcmDraftStepConfig{
+	res := run_ncm_draft_step(&NcmDraftStepConfig{
 		levels:         [1, 2]
 		alpha:          1.0
 		dim:            2
@@ -284,7 +284,7 @@ fn test_run_ncm_draft_step() {
 }
 
 fn test_run_recgen_draft_step() {
-	res := run_recgen_draft_step(RecGenStepConfig{
+	res := run_recgen_draft_step(&RecGenStepConfig{
 		context_tokens:     [u32(1), 2, 1]
 		max_hot_types:      1
 		cold_types_per_cta: 2
@@ -389,7 +389,7 @@ fn test_run_lookup_session_splice() {
 }
 
 fn test_run_sparse_rejection_step() {
-	res := run_sparse_rejection_step([[f64(10.0), 0.0], [f64(0.0), 10.0]], 1.0, SparseRejectionBatchInput{
+	res := run_sparse_rejection_step([[f64(10.0), 0.0], [f64(0.0), 10.0]], 1.0, &SparseRejectionBatchInput{
 		batch_size:          1
 		draft_len:           1
 		vocab_size:          2

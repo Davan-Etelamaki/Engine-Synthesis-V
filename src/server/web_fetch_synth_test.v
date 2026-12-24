@@ -198,9 +198,9 @@ fn test_rfc9111_304_merge_and_hysteresis_http_cache() {
 		max_bytes:         100
 		trim_target_bytes: 60
 	}
-	hc.put(HttpCacheEntry{ url: 'u_prot', body: strings.repeat(`p`, 40), byte_size: 40, used_at_ms: 1, protected: true })
-	hc.put(HttpCacheEntry{ url: 'u_old', body: strings.repeat(`a`, 35), byte_size: 35, used_at_ms: 2, protected: false })
-	hc.put(HttpCacheEntry{ url: 'u_new', body: strings.repeat(`b`, 35), byte_size: 35, used_at_ms: 3, protected: false })
+	hc.put(&HttpCacheEntry{ url: 'u_prot', body: strings.repeat(`p`, 40), byte_size: 40, used_at_ms: 1, protected: true })
+	hc.put(&HttpCacheEntry{ url: 'u_old', body: strings.repeat(`a`, 35), byte_size: 35, used_at_ms: 2, protected: false })
+	hc.put(&HttpCacheEntry{ url: 'u_new', body: strings.repeat(`b`, 35), byte_size: 35, used_at_ms: 3, protected: false })
 	// Total was 110 > 100 -> must evict u_old (leaving 75 > 60) AND u_new (leaving 40 <= 60), keeping u_prot!
 	assert hc.get('u_prot') != none
 	assert hc.get('u_old') == none

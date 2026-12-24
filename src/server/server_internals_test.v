@@ -302,7 +302,7 @@ fn test_response_store_put_get_delete_and_eviction() {
 	now := time.now().unix()
 
 	// Empty ID ignored / missing returns none
-	st.put(StoredResponse{
+	st.put(&StoredResponse{
 		id:         ''
 		created_at: now
 	})
@@ -314,7 +314,7 @@ fn test_response_store_put_get_delete_and_eviction() {
 
 	// Put and get basic records
 	for i in 1 .. 4 {
-		st.put(StoredResponse{
+		st.put(&StoredResponse{
 			id:          'resp_${i}'
 			created_at:  now
 			model:       'test-model'
@@ -328,7 +328,7 @@ fn test_response_store_put_get_delete_and_eviction() {
 	assert r2.output_text == 'answer 2'
 
 	// Overwriting resp_1 updates payload and refreshes its order to newest
-	st.put(StoredResponse{
+	st.put(&StoredResponse{
 		id:          'resp_1'
 		created_at:  now
 		model:       'test-model'
@@ -341,7 +341,7 @@ fn test_response_store_put_get_delete_and_eviction() {
 	assert r1.output_text == 'answer 1 updated'
 
 	// Put 4th item at capacity=3 -> oldest (resp_2) evicted, resp_1 kept because it was refreshed
-	st.put(StoredResponse{
+	st.put(&StoredResponse{
 		id:          'resp_4'
 		created_at:  now
 		model:       'test-model'
@@ -362,7 +362,7 @@ fn test_response_store_put_get_delete_and_eviction() {
 
 	// TTL eviction on get
 	st.ttl_sec = 60
-	st.put(StoredResponse{
+	st.put(&StoredResponse{
 		id:          'resp_expired'
 		created_at:  now - 120
 		model:       'test-model'
@@ -376,12 +376,12 @@ fn test_response_store_put_get_delete_and_eviction() {
 	mut bst := new_response_state_store()
 	bst.max_entries = 10
 	bst.max_bytes = 600
-	bst.put(StoredResponse{
+	bst.put(&StoredResponse{
 		id:          'b1'
 		created_at:  now
 		output_text: 'x'.repeat(200)
 	})
-	bst.put(StoredResponse{
+	bst.put(&StoredResponse{
 		id:          'b2'
 		created_at:  now
 		output_text: 'y'.repeat(200)
@@ -395,7 +395,7 @@ fn test_response_store_previous_response_id_chain() {
 	now := time.now().unix()
 
 	// Seed turn 1 in store
-	h.resp_store.put(StoredResponse{
+	h.resp_store.put(&StoredResponse{
 		id:          'resp_turn_1'
 		created_at:  now
 		model:       'test-model'
@@ -431,7 +431,7 @@ fn test_response_store_previous_response_id_chain() {
 		role:    'assistant'
 		content: 'reply turn 2'
 	}
-	h.resp_store.put(StoredResponse{
+	h.resp_store.put(&StoredResponse{
 		id:                   'resp_turn_2'
 		created_at:           now
 		model:                'test-model'
@@ -1007,7 +1007,7 @@ fn test_build_image_tokens_and_spans_pixtral_breaks() {
 
 	// 1. Pixtral multi-row: no v_start (0), 3 row spans separated by 2x IMG_BREAK(12), ending with IMG_END(13).
 	base_pos := 7
-	ids, spans := build_image_tokens_and_spans(enc, 0, 13, 2, true, 12, base_pos)
+	ids, spans := build_image_tokens_and_spans(&enc, 0, 13, 2, true, 12, base_pos)
 	assert ids.len == 15 // 12 image tokens + 2 row breaks + 1 image end
 	assert ids[0] == all_syn[0]
 	assert ids[4] == 12
@@ -1034,7 +1034,7 @@ fn test_build_image_tokens_and_spans_pixtral_breaks() {
 		grid_w:      8
 		img_hash:    u64(0xCAFEBABE)
 	}
-	ids1, spans1 := build_image_tokens_and_spans(enc_1r, 0, 13, 2, true, 12, 3)
+	ids1, spans1 := build_image_tokens_and_spans(&enc_1r, 0, 13, 2, true, 12, 3)
 	assert ids1.len == 5 // 4 image tokens + 1 image end
 	assert ids1[4] == 13
 	assert !ids1.contains(u32(12))
@@ -1044,7 +1044,7 @@ fn test_build_image_tokens_and_spans_pixtral_breaks() {
 	assert spans1[0].grid_w == 4
 
 	// 3. Qwen3-VL (is_pixtral=false): leading v_start, single full-grid span, 0 breaks, trailing v_end.
-	qids, qspans := build_image_tokens_and_spans(enc, 248053, 248054, 2, false, 0, 5)
+	qids, qspans := build_image_tokens_and_spans(&enc, 248053, 248054, 2, false, 0, 5)
 	assert qids.len == 14 // v_start + 12 + v_end
 	assert qids[0] == 248053
 	assert qids[13] == 248054

@@ -253,8 +253,8 @@ fn allows_template_string_token_fast(in_str_init bool, esc_init bool, more_req b
 }
 
 @[inline]
-fn allows_template_number_token_fast(init_st JsonNumberState, allow_float bool, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
-	mut st := init_st
+fn allows_template_number_token_fast(init_st &JsonNumberState, allow_float bool, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
+	mut st := *init_st
 	for i := 0; i < tok.len; i++ {
 		ok, ended := st.step_byte(tok[i], allow_float)
 		if !ok {
@@ -328,8 +328,8 @@ fn allows_template_enum_token_fast(trimmed_buf string, enum_vals []string, more_
 }
 
 @[inline]
-fn allows_template_container_token_fast(init_fsm JsonGrammarFsm, open_ch u8, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
-	mut sub := init_fsm
+fn allows_template_container_token_fast(init_fsm &JsonGrammarFsm, open_ch u8, more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string) bool {
+	mut sub := *init_fsm
 	for i := 0; i < tok.len; i++ {
 		ch := tok[i]
 		if !sub.started {
@@ -470,10 +470,10 @@ fn compile_pending_json_mask(ctrl &DynamicTemplateController, vocab []string) Vo
 
 // compile_template_mask builds a VocabBitmask constrained by the active DynamicTemplateController
 // field type and closing boundaries, with all value_buf state hoisted outside the vocab loop.
-pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm, vocab []string) VocabBitmask {
+pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &JsonGrammarFsm, vocab []string) VocabBitmask {
 	if !ctrl.active {
 		if fsm.started {
-			return compile_json_mask(fsm, vocab)
+			return compile_json_mask(*fsm, vocab)
 		}
 		mut all := new_vocab_bitmask(vocab.len)
 		for id, tok in vocab {
@@ -496,9 +496,9 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm
 		if ctrl.awaiting_optional_key || !ctrl.complete {
 			return compile_pending_json_mask(ctrl, vocab)
 		}
-		return compile_json_mask(fsm, vocab)
+		return compile_json_mask(*fsm, vocab)
 	}
-	f := ctrl.current_field() or { return compile_json_mask(fsm, vocab) }
+	f := ctrl.current_field() or { return compile_json_mask(*fsm, vocab) }
 	mut mask := new_vocab_bitmask(vocab.len)
 
 	// Hoist all loop-invariant state outside the 248k-token vocabulary loop (zero inner allocs!).
@@ -545,11 +545,11 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm
 				}
 				'integer' {
 					num_ok
-						&& allows_template_number_token_fast(init_num, false, more_req, has_opt, active_suffix, suffix_consumed, tok)
+						&& allows_template_number_token_fast(&init_num, false, more_req, has_opt, active_suffix, suffix_consumed, tok)
 				}
 				'number' {
 					num_ok
-						&& allows_template_number_token_fast(init_num, true, more_req, has_opt, active_suffix, suffix_consumed, tok)
+						&& allows_template_number_token_fast(&init_num, true, more_req, has_opt, active_suffix, suffix_consumed, tok)
 				}
 				'boolean' {
 					allows_template_boolean_token_fast(trimmed_buf, more_req, has_opt,
@@ -560,11 +560,11 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm
 						suffix_consumed, tok)
 				}
 				'array' {
-					allows_template_container_token_fast(init_container_fsm, `[`, more_req,
+					allows_template_container_token_fast(&init_container_fsm, `[`, more_req,
 						has_opt, active_suffix, suffix_consumed, tok)
 				}
 				'object' {
-					allows_template_container_token_fast(init_container_fsm, `{`, more_req,
+					allows_template_container_token_fast(&init_container_fsm, `{`, more_req,
 						has_opt, active_suffix, suffix_consumed, tok)
 				}
 				else {
@@ -587,7 +587,7 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm JsonGrammarFsm
 }
 
 // compile_template_mask_words returns []u32 bitmask words ready for cuda.apply_token_bitmask_f32.
-pub fn compile_template_mask_words(ctrl &DynamicTemplateController, fsm JsonGrammarFsm, vocab []string) []u32 {
+pub fn compile_template_mask_words(ctrl &DynamicTemplateController, fsm &JsonGrammarFsm, vocab []string) []u32 {
 	mask := compile_template_mask(ctrl, fsm, vocab)
 	return mask.words
 }
@@ -599,7 +599,8 @@ pub fn compile_active_mask_words(ctrl &DynamicTemplateController, vocab []string
 	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
 		return []u32{}
 	}
-	return compile_template_mask_words(ctrl, new_json_grammar_fsm(), vocab)
+	empty_fsm := new_json_grammar_fsm()
+	return compile_template_mask_words(ctrl, &empty_fsm, vocab)
 }
 
 fn escape_json_key(k string) string {

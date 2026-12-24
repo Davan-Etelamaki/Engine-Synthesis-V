@@ -252,42 +252,42 @@ fn test_upstream_sse_error_payload_surfaced() {
 }
 
 fn test_failed_diffusion_does_not_block_second_attempt_same_turn() {
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'grounding_required'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'missing_prompt'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'model_not_loaded'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'invalid_dimensions'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'invalid_loras'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'duplicate_tool_call'
 	})
-	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'parallel_diffusion_rejected'
 	})
-	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok: true
 	})
-	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+	assert should_count_diffusion_attempt('run_diffusion_edit', &ImageAgentToolOutcome{
 		ok:         false
 		error_code: 'ops_exec_failed'
 	})
-	assert !should_count_diffusion_attempt('inspect_result', ImageAgentToolOutcome{
+	assert !should_count_diffusion_attempt('inspect_result', &ImageAgentToolOutcome{
 		ok: true
 	})
 }

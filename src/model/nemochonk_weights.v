@@ -365,12 +365,12 @@ fn (mut p NemoChonkStageProf) tick(stream cuda.Stream) !f64 {
 	return dt
 }
 
-fn nc_is_gemv_4b6b(lin LinearTensor, k_dim i32, n_dim i32) bool {
+fn nc_is_gemv_4b6b(lin &LinearTensor, k_dim i32, n_dim i32) bool {
 	return lin.w != unsafe { nil } && lin.is_exl3 && lin.cb == 5
 		&& (lin.bpw == 4 || lin.bpw == 6) && (k_dim & 127) == 0 && (n_dim & 127) == 0
 }
 
-fn nc_make_gemv_proj(lin LinearTensor, y voidptr, n_dim i32) cuda.NcGemvProj {
+fn nc_make_gemv_proj(lin &LinearTensor, y voidptr, n_dim i32) cuda.NcGemvProj {
 	return cuda.NcGemvProj{
 		trellis: lin.w
 		suh_f16: lin.suh
@@ -381,7 +381,7 @@ fn nc_make_gemv_proj(lin LinearTensor, y voidptr, n_dim i32) cuda.NcGemvProj {
 	}
 }
 
-fn nc_linear_proj(x voidptr, lin LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
+fn nc_linear_proj(x voidptr, lin &LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
 	if lin.w == unsafe { nil } {
 		return -1
 	}
@@ -476,7 +476,7 @@ fn (m &Qwen4ExpModel) run_nc_lmhead_pruned_topk(x_f16 voidptr, rows i32, k_dim i
 		m.nc.lmhead_pruned_num_planes, top_k, softcap, 0, stream)
 }
 
-fn nc_lmhead_proj(x voidptr, lin LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
+fn nc_lmhead_proj(x voidptr, lin &LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
 	if rows >= 1 && rows <= 8 && lin.bpw == 6 && nc_is_gemv_4b6b(lin, k_dim, n_dim) {
 		return cuda.nc_gemv_6b_lmhead_persistent_f16(x, lin.w, lin.suh, lin.svh, y, rows,
 			k_dim, n_dim, 0, stream)
@@ -484,7 +484,7 @@ fn nc_lmhead_proj(x voidptr, lin LinearTensor, y voidptr, work_x voidptr, rows i
 	return nc_linear_proj(x, lin, y, work_x, rows, k_dim, n_dim, stream)
 }
 
-fn nc_mtp_linear_proj(mtp NemoChonkMtpWeights, x voidptr, lin LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
+fn nc_mtp_linear_proj(mtp &NemoChonkMtpWeights, x voidptr, lin &LinearTensor, y voidptr, work_x voidptr, rows i32, k_dim i32, n_dim i32, stream cuda.Stream) int {
 	if mtp.fp8_active && lin.w != unsafe { nil } && rows >= 1 && rows <= 8 {
 		if sc := mtp.fp8_scales[u64(lin.w)] {
 			return cuda.nc_gemv_fp8_e4m3_rowwise_f16(x, lin.w, sc, y, rows, k_dim, n_dim,
@@ -501,7 +501,7 @@ fn (m &Qwen4ExpModel) nc_can_use_mtp_shortlist(h i32, vocab i32) (bool, i32) {
 	if m.nc.d_mtp_sl_vals == unsafe { nil } || m.nc.d_mtp_sl_ids == unsafe { nil } {
 		return false, 0
 	}
-	if m.nc.output_lin.bpw != 6 || !nc_is_gemv_4b6b(m.nc.output_lin, h, vocab) {
+	if m.nc.output_lin.bpw != 6 || !nc_is_gemv_4b6b(&m.nc.output_lin, h, vocab) {
 		return false, 0
 	}
 	n_blocks := vocab >> 7
@@ -522,10 +522,10 @@ fn (m &Qwen4ExpModel) nc_can_use_mtp_shortlist(h i32, vocab i32) (bool, i32) {
 	return sl_blocks > 0, sl_blocks
 }
 
-fn (mut m Qwen4ExpModel) quantize_nc_mtp_proj_fp8(lin LinearTensor, in_dim int, out_dim int, mut scales map[u64]&f32, stream cuda.Stream) !LinearTensor {
+fn (mut m Qwen4ExpModel) quantize_nc_mtp_proj_fp8(lin &LinearTensor, in_dim int, out_dim int, mut scales map[u64]&f32, stream cuda.Stream) !LinearTensor {
 	if lin.w == unsafe { nil } || lin.is_exl3 || lin.sc != unsafe { nil } || in_dim <= 0
 		|| out_dim <= 0 {
-		return lin
+		return *lin
 	}
 	w_bytes := u64(out_dim) * u64(in_dim)
 	sc_bytes := u64(out_dim) * 4
@@ -583,20 +583,20 @@ fn (mut m Qwen4ExpModel) quantize_nc_mtp_weights_fp8(mut mtp NemoChonkMtpWeights
 	dense_inter := cfg.intermediate_size
 	mut scales := map[u64]&f32{}
 	stream := m.streams.compute
-	mtp.mtp_linear = m.quantize_nc_mtp_proj_fp8(mtp.mtp_linear, h * 2, h, mut scales, stream)!
-	mtp.layer.dsa_wq = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_wq, h, q_heads * hd, mut scales, stream)!
-	mtp.layer.dsa_wk = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_wk, h, kv_heads * hd, mut scales, stream)!
-	mtp.layer.dsa_wv = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_wv, h, kv_heads * hd, mut scales, stream)!
-	mtp.layer.dsa_wo = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_wo, q_heads * hd, h, mut scales, stream)!
-	mtp.layer.dsa_idx_wq_b = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_idx_wq_b, h, dsa_nh * dsa_hd, mut scales, stream)!
-	mtp.layer.dsa_idx_wk = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_idx_wk, h, dsa_hd, mut scales, stream)!
-	mtp.layer.dsa_idx_weights_proj = m.quantize_nc_mtp_proj_fp8(mtp.layer.dsa_idx_weights_proj, h, dsa_nh, mut scales, stream)!
-	mtp.layer.routed_expert_down_proj = m.quantize_nc_mtp_proj_fp8(mtp.layer.routed_expert_down_proj, h, latent_dim, mut scales, stream)!
-	mtp.layer.routed_expert_up_proj = m.quantize_nc_mtp_proj_fp8(mtp.layer.routed_expert_up_proj, latent_dim, h, mut scales, stream)!
-	mtp.layer.shared_w1 = m.quantize_nc_mtp_proj_fp8(mtp.layer.shared_w1, h, shared_inter, mut scales, stream)!
-	mtp.layer.shared_w2 = m.quantize_nc_mtp_proj_fp8(mtp.layer.shared_w2, shared_inter, h, mut scales, stream)!
-	mtp.layer.dense_w1 = m.quantize_nc_mtp_proj_fp8(mtp.layer.dense_w1, h, dense_inter, mut scales, stream)!
-	mtp.layer.dense_w2 = m.quantize_nc_mtp_proj_fp8(mtp.layer.dense_w2, dense_inter, h, mut scales, stream)!
+	mtp.mtp_linear = m.quantize_nc_mtp_proj_fp8(&mtp.mtp_linear, h * 2, h, mut scales, stream)!
+	mtp.layer.dsa_wq = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_wq, h, q_heads * hd, mut scales, stream)!
+	mtp.layer.dsa_wk = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_wk, h, kv_heads * hd, mut scales, stream)!
+	mtp.layer.dsa_wv = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_wv, h, kv_heads * hd, mut scales, stream)!
+	mtp.layer.dsa_wo = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_wo, q_heads * hd, h, mut scales, stream)!
+	mtp.layer.dsa_idx_wq_b = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_idx_wq_b, h, dsa_nh * dsa_hd, mut scales, stream)!
+	mtp.layer.dsa_idx_wk = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_idx_wk, h, dsa_hd, mut scales, stream)!
+	mtp.layer.dsa_idx_weights_proj = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dsa_idx_weights_proj, h, dsa_nh, mut scales, stream)!
+	mtp.layer.routed_expert_down_proj = m.quantize_nc_mtp_proj_fp8(&mtp.layer.routed_expert_down_proj, h, latent_dim, mut scales, stream)!
+	mtp.layer.routed_expert_up_proj = m.quantize_nc_mtp_proj_fp8(&mtp.layer.routed_expert_up_proj, latent_dim, h, mut scales, stream)!
+	mtp.layer.shared_w1 = m.quantize_nc_mtp_proj_fp8(&mtp.layer.shared_w1, h, shared_inter, mut scales, stream)!
+	mtp.layer.shared_w2 = m.quantize_nc_mtp_proj_fp8(&mtp.layer.shared_w2, shared_inter, h, mut scales, stream)!
+	mtp.layer.dense_w1 = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dense_w1, h, dense_inter, mut scales, stream)!
+	mtp.layer.dense_w2 = m.quantize_nc_mtp_proj_fp8(&mtp.layer.dense_w2, dense_inter, h, mut scales, stream)!
 	if scales.len > 0 {
 		nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(mtp_fp8_quant)')!
 		mtp.fp8_scales = scales
@@ -604,7 +604,7 @@ fn (mut m Qwen4ExpModel) quantize_nc_mtp_weights_fp8(mut mtp NemoChonkMtpWeights
 	}
 }
 
-fn (m &Qwen4ExpModel) run_nc_moe_aux_branch(lw NemoChonkLayerWeights, rows i32, top_k i32, n_exp i32, latent_dim i32, moe_inter i32, h i32, clamp_scale f32, rms_eps f32, aux cuda.Stream) ! {
+fn (m &Qwen4ExpModel) run_nc_moe_aux_branch(lw &NemoChonkLayerWeights, rows i32, top_k i32, n_exp i32, latent_dim i32, moe_inter i32, h i32, clamp_scale f32, rms_eps f32, aux cuda.Stream) ! {
 	nc_check(cuda.nc_moe_mxfp4_w1_act_f16(m.nc.moe_latent_buf, m.nc.moe_ids_buf, lw.d_w1_trellis,
 		lw.d_w1_sc, m.nc.moe_batched_h_buf, rows, top_k, n_exp, latent_dim, moe_inter, clamp_scale, aux),
 		'nc_moe_mxfp4_w1_act_f16(aux)')!

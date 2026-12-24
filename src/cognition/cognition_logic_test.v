@@ -991,12 +991,12 @@ fn test_jval_cmp_int_float_ordering_and_equality() {
 		f:    2.0
 	}
 	// Equal numeric values must return 0 (kills < -> <= and > -> >=).
-	assert jval_cmp(i1, f1) == 0
-	assert jval_cmp(f1, i1) == 0
-	assert jval_cmp(f1, f1) == 0
+	assert jval_cmp(&i1, &f1) == 0
+	assert jval_cmp(&f1, &i1) == 0
+	assert jval_cmp(&f1, &f1) == 0
 	// Strict ordering across int/float and float/float pairs.
-	assert jval_cmp(i1, f2) == -1
-	assert jval_cmp(f2, i1) == 1
-	assert jval_cmp(f1_5, f2) == -1
-	assert jval_cmp(f2, f1_5) == 1
+	assert jval_cmp(&i1, &f2) == -1
+	assert jval_cmp(&f2, &i1) == 1
+	assert jval_cmp(&f1_5, &f2) == -1
+	assert jval_cmp(&f2, &f1_5) == 1
 }

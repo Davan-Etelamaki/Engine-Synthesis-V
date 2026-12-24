@@ -737,7 +737,7 @@ fn (mut e DiffusionEngine) load_gpu_controlnet_cached_pinned(name string, path s
 
 // free_live_unet_controlnets synchronizes stream and frees all device-resident
 // weights owned by cns, clearing the slice so callers cannot double-free.
-pub fn free_live_unet_controlnets(mut cns []GpuClassicControlNet, stream cuda.Stream) {
+fn free_live_unet_controlnets(mut cns []GpuClassicControlNet, stream cuda.Stream) {
 	if cns.len == 0 {
 		return
 	}
@@ -753,4 +753,313 @@ pub fn free_live_unet_controlnets(mut cns []GpuClassicControlNet, stream cuda.St
 		}
 	}
 	cns.clear()
+}
+
+// normalize_sd35_controlnet_key maps Diffusers or native SD3.5 ControlNet keys
+// to the canonical keys consumed by sd35_controlnet_residuals_gpu.
+fn normalize_sd35_controlnet_key(key string) string {
+	raw_base, sfx := split_controlnet_param_suffix(key)
+	base := if raw_base.starts_with('controlnet.') {
+		raw_base['controlnet.'.len..]
+	} else {
+		raw_base
+	}
+	if base == 'pos_embed.proj' || base == 'controlnet_cond_embedding' {
+		return 'control_proj${sfx}'
+	}
+	if base.starts_with('transformer_blocks.') {
+		return 'joint_blocks.' + base['transformer_blocks.'.len..] + sfx
+	}
+	if base.starts_with('controlnet_blocks.') {
+		return 'zero_out_projs.' + base['controlnet_blocks.'.len..] + sfx
+	}
+	return '${base}${sfx}'
+}
+
+// validate_sd35_controlnet_header verifies that hdr describes a valid SD3.5
+// MMDiT ControlNet checkpoint and returns its joint block count (>= 1).
+fn validate_sd35_controlnet_header(hdr &SafetensorsHeader) !int {
+	for meta_key in ['exl3_arch', 'modelspec.architecture', 'arch'] {
+		if raw := hdr.metadata[meta_key] {
+			parsed := parse_controlnet_arch_label(raw)
+			if parsed.len > 0 && parsed != 'sd35' {
+				return error('SD3.5 ControlNet arch mismatch: file declares ${parsed}, expected sd35')
+			}
+		}
+	}
+	mut has_control_proj := false
+	mut max_block_idx := -1
+	for k, _ in hdr.tensors {
+		norm := normalize_sd35_controlnet_key(k)
+		if norm.starts_with('control_proj.') {
+			has_control_proj = true
+		}
+		for pfx in ['joint_blocks.', 'zero_out_projs.'] {
+			if norm.starts_with(pfx) {
+				rest := norm[pfx.len..]
+				dot := rest.index_u8(`.`)
+				idx_str := if dot >= 0 { rest[..dot] } else { rest }
+				if is_ascii_digits(idx_str) {
+					bi := idx_str.int()
+					if bi > max_block_idx {
+						max_block_idx = bi
+					}
+				}
+			}
+		}
+	}
+	if !has_control_proj {
+		return error('SD3.5 ControlNet header missing control_proj (or pos_embed.proj) tensor')
+	}
+	if max_block_idx < 0 {
+		return error('SD3.5 ControlNet header contains zero joint_blocks / zero_out_projs layers')
+	}
+	return max_block_idx + 1
+}
+
+fn load_gpu_sd35_controlnet_weights(path string, stream cuda.Stream) !(GpuModelWeights, int) {
+	hdr := read_safetensors_header(path)!
+	num_blocks := validate_sd35_controlnet_header(&hdr)!
+	if bad_key := has_unsupported_exl3_qweight_suffix_opt(&hdr) {
+		return error('SD3.5 controlnet ${path} uses unsupported EXL3 tensor layout (${bad_key}); runtime requires .trellis/.suh/.svh triplets')
+	}
+	mut exl3_prefixes := []string{}
+	mut exl3_seen := map[string]bool{}
+	mut keys := hdr.tensors.keys()
+	keys.sort()
+	for k in keys {
+		for sfx in ['.trellis', '.suh', '.svh'] {
+			if k.ends_with(sfx) {
+				pfx := k[..k.len - sfx.len]
+				if pfx.len == 0 {
+					return error('SD3.5 controlnet ${path} has empty EXL3 layer prefix for ${k}')
+				}
+				if pfx !in exl3_seen {
+					exl3_seen[pfx] = true
+					exl3_prefixes << pfx
+				}
+				break
+			}
+		}
+	}
+	mut w := GpuModelWeights{
+		arch:                .sd35
+		fp8_stream:          stream
+		allow_unscaled_fp8:  detect_unscaled_fp8_policy(&hdr)
+		use_native_fp8_gemm: detect_native_fp8_gemm_policy(&hdr)
+		svdquant_group_size: detect_svdquant_group_size(&hdr)
+	}
+	mut extra_ptrs := []voidptr{}
+	mut stage := []u8{len: int(gpu_weights_chunk_bytes)}
+	mut max_bf16 := u64(0)
+	mut exl3_descs := []Exl3LinearDesc{cap: exl3_prefixes.len}
+	mut f := os.open(path)!
+	defer { f.close() }
+	for pfx in exl3_prefixes {
+		desc := build_single_file_exl3_desc(&hdr, pfx) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		norm_name := normalize_sd35_controlnet_key(desc.name)
+		t_buf := stream_tensor_to_gpu(mut f, &hdr, desc.trellis_key, mut stage, stream) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		extra_ptrs << t_buf.dev_ptr
+		suh_buf := stream_tensor_to_gpu(mut f, &hdr, desc.suh_key, mut stage, stream) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		extra_ptrs << suh_buf.dev_ptr
+		svh_buf := stream_tensor_to_gpu(mut f, &hdr, desc.svh_key, mut stage, stream) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		extra_ptrs << svh_buf.dev_ptr
+		layer_bytes := checked_add_u64(checked_add_u64(t_buf.bytes, suh_buf.bytes) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}, svh_buf.bytes) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		w.total_vram_bytes = checked_add_u64(w.total_vram_bytes, layer_bytes) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		w.exl3_layers[norm_name] = GpuExl3Layer{
+			name:         norm_name
+			trellis:      t_buf.dev_ptr
+			suh:          suh_buf.dev_ptr
+			svh:          svh_buf.dev_ptr
+			in_features:  desc.in_features
+			out_features: desc.out_features
+			bits:         desc.bits_per_weight
+			codebook_id:  desc.codebook_id
+			total_bytes:  layer_bytes
+		}
+		extra_ptrs.clear()
+		exl3_descs << desc
+	}
+	for k in keys {
+		if is_exl3_aux_suffix(k) {
+			continue
+		}
+		norm_k := normalize_sd35_controlnet_key(k)
+		buf := stream_tensor_to_gpu(mut f, &hdr, k, mut stage, stream) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		norm_buf := GpuTensorBuf{
+			name:    norm_k
+			dev_ptr: buf.dev_ptr
+			bytes:   buf.bytes
+			dtype:   buf.dtype
+			shape:   buf.shape
+		}
+		max_bf16 = track_max_bf16_tensor_bytes(max_bf16, norm_buf.dtype, norm_buf.bytes)
+		w.total_vram_bytes = checked_add_u64(w.total_vram_bytes, norm_buf.bytes) or {
+			cuda.free_device(norm_buf.dev_ptr)
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+		w.dense_tensors[norm_k] = norm_buf
+	}
+	ws_bytes := if exl3_descs.len > 0 {
+		compute_exl3_workspace_bytes(exl3_descs, max_bf16, gpu_weights_default_workspace_rows) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+	} else {
+		compute_bounded_cast_bytes(max_bf16)
+	}
+	if ws_bytes > 0 {
+		ensure_gpu_workspace(mut w, ws_bytes) or {
+			rollback_gpu_load(mut w, mut extra_ptrs)
+			return err
+		}
+	}
+	return w, num_blocks
+}
+
+fn (mut e DiffusionEngine) load_gpu_sd35_controlnet_cached_pinned(name string, path string, pinned map[string]bool, stream cuda.Stream) !int {
+	key := name.trim_space()
+	if key.len == 0 {
+		return error('load_gpu_sd35_controlnet_cached: controlnet name must not be empty')
+	}
+	if path.trim_space().len == 0 || !os.is_file(path) {
+		return error('load_gpu_sd35_controlnet_cached: file does not exist for ${key}: ${path}')
+	}
+	hdr := read_safetensors_header(path)!
+	num_blocks := validate_sd35_controlnet_header(&hdr)!
+	file_sz := os.file_size(path)
+	if e.cfg.controlnet_cache_bytes > 0 && file_sz > e.cfg.controlnet_cache_bytes {
+		return error('load_gpu_sd35_controlnet_cached: controlnet ${key} (${file_sz}B) exceeds controlnet_cache_bytes (${e.cfg.controlnet_cache_bytes}B)')
+	}
+	if key in e.gpu_controlnet_cache {
+		e.controlnet_seq++
+		mut meta := e.controlnet_lru[key] or { CachedAssetMeta{} }
+		if w := e.gpu_controlnet_cache[key] {
+			if w.total_vram_bytes > 0 {
+				meta.size_bytes = w.total_vram_bytes
+			}
+		}
+		meta.seq = e.controlnet_seq
+		e.controlnet_lru[key] = meta
+		return num_blocks
+	}
+	$if cuda ? {
+		w_val, nb := load_gpu_sd35_controlnet_weights(path, stream)!
+		e.controlnet_seq++
+		sz := if w_val.total_vram_bytes > 0 { w_val.total_vram_bytes } else { file_sz }
+		e.gpu_controlnet_cache[key] = w_val
+		e.controlnet_lru[key] = CachedAssetMeta{
+			size_bytes: sz
+			seq:        e.controlnet_seq
+		}
+		evict_gpu_cache_lru(mut e.gpu_controlnet_cache, mut e.controlnet_lru,
+			e.cfg.controlnet_cache_bytes, pinned, stream)
+		return nb
+	} $else {
+		return error('load_gpu_sd35_controlnet_cached: loading SD3.5 ControlNet weights onto GPU requires a CUDA build (${key})')
+	}
+}
+
+fn free_live_sd35_controlnets(mut cns []GpuSd35ControlNet, stream cuda.Stream) {
+	if cns.len == 0 {
+		return
+	}
+	$if cuda ? {
+		if stream != unsafe { nil } {
+			sync_stream_log(stream, 'free_live_sd35_controlnets')
+		}
+	}
+	for cn in cns {
+		if cn.weights != unsafe { nil } {
+			mut w := unsafe { cn.weights }
+			free_gpu_weights(mut w)
+		}
+	}
+	cns.clear()
+}
+
+// resolve_live_sd35_controlnets resolves, validates, and loads all active
+// (weight > 0) SD3.5 MMDiT ControlNet safetensors referenced by plan.
+fn resolve_live_sd35_controlnets(eng_opt &DiffusionEngine, controlnet_dir string, plan &WorkflowPlan, stream cuda.Stream) ![]GpuSd35ControlNet {
+	models := collect_active_unet_controlnet_models(plan)!
+	if models.len == 0 {
+		return []GpuSd35ControlNet{}
+	}
+	mut paths := []string{cap: models.len}
+	mut block_counts := []int{cap: models.len}
+	mut pinned := map[string]bool{}
+	for name in models {
+		path := resolve_controlnet_safetensors_path(controlnet_dir, name)!
+		hdr := read_safetensors_header(path)!
+		nb := validate_sd35_controlnet_header(&hdr)!
+		paths << path
+		block_counts << nb
+		pinned[name.trim_space()] = true
+	}
+	if eng_opt != unsafe { nil } {
+		mut eng := unsafe { eng_opt }
+		for i, name in models {
+			block_counts[i] = eng.load_gpu_sd35_controlnet_cached_pinned(name, paths[i], pinned,
+				stream)!
+		}
+		mut out := []GpuSd35ControlNet{cap: models.len}
+		for i, name in models {
+			key := name.trim_space()
+			if mut w := eng.gpu_controlnet_cache[key] {
+				out << GpuSd35ControlNet{
+					name:       name
+					num_blocks: block_counts[i]
+					weights:    unsafe { &w }
+				}
+			} else {
+				return error('resolve_live_sd35_controlnets: ${key} missing from gpu_controlnet_cache after load')
+			}
+		}
+		return out
+	}
+	$if cuda ? {
+		mut loaded := []GpuSd35ControlNet{cap: models.len}
+		for i, name in models {
+			w_val, nb := load_gpu_sd35_controlnet_weights(paths[i], stream) or {
+				free_live_sd35_controlnets(mut loaded, stream)
+				return err
+			}
+			w_ptr := &GpuModelWeights{
+				...w_val
+			}
+			loaded << GpuSd35ControlNet{
+				name:       name
+				num_blocks: nb
+				weights:    w_ptr
+			}
+		}
+		return loaded
+	} $else {
+		return error('resolve_live_sd35_controlnets: loading SD3.5 ControlNet weights onto GPU requires a CUDA build (${models.join(', ')})')
+	}
 }

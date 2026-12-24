@@ -88,7 +88,7 @@ fn test_workflow_guardrails_reject_invalid_inputs() {
 	assert failed_rgba
 
 	// 4. Edit workflow routes cleanly for img2img and inpaint
-	edit_plan := build_edit_workflow_plan(ImageEditRequest{
+	edit_plan := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{ model: 'm', prompt: 'add snow', width: 1024, height: 1024, steps: 8 }
 		image_b64: 'AAAA'
 		mask_b64:  'BBBB'
@@ -101,7 +101,7 @@ fn test_workflow_guardrails_reject_invalid_inputs() {
 
 	// 5. Missing edit image rejected
 	mut failed_edit := false
-	build_edit_workflow_plan(ImageEditRequest{
+	build_edit_workflow_plan(&ImageEditRequest{
 		base: ImageGenRequest{ model: 'm', prompt: 'edit', width: 1024, height: 1024, steps: 8 }
 	}, .qwen_image_21) or { failed_edit = true }
 	assert failed_edit
@@ -134,7 +134,7 @@ fn test_validate_rescale_phi_bounds() {
 
 fn test_edit_workflow_preserves_distilled_cfg_and_subtle_strength() {
 	// Distilled SD1.5/SDXL cfg_scale (1.8..2.5) and subtle strength (0.20..0.30) must NOT be clamped.
-	plan_distilled := build_edit_workflow_plan(ImageEditRequest{
+	plan_distilled := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'sdxl-lightning'
 			prompt:    'subtle lighting polish'
@@ -153,7 +153,7 @@ fn test_edit_workflow_preserves_distilled_cfg_and_subtle_strength() {
 	assert plan_distilled.edit_quantiles.cfg_min > 0.0
 
 	// High CFG (8.5) and full strength (1.0) must also be preserved verbatim.
-	plan_hi := build_edit_workflow_plan(ImageEditRequest{
+	plan_hi := build_edit_workflow_plan(&ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'sdxl-base'
 			prompt:    'strong recolor'

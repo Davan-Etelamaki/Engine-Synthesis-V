@@ -282,8 +282,8 @@ fn test_all_json_field_types_and_mask_compilation() {
 	// 1. integer field: `count`
 	out += try_fast_forward_template(mut ctrl, mut fsm)
 	assert out == '{"count":'
-	int_mask := compile_template_mask(&ctrl, fsm, vocab)
-	int_words := compile_template_mask_words(&ctrl, fsm, vocab)
+	int_mask := compile_template_mask(&ctrl, &fsm, vocab)
+	int_words := compile_template_mask_words(&ctrl, &fsm, vocab)
 	assert int_words.len == (vocab.len + 31) / 32
 	assert int_words == int_mask.as_u32_words()
 	assert int_mask.is_allowed(0) // '42'
@@ -304,7 +304,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	ff_ratio := try_fast_forward_template(mut ctrl, mut fsm)
 	assert ff_ratio == '"ratio":'
 	out += ff_ratio
-	num_mask := compile_template_mask(&ctrl, fsm, vocab)
+	num_mask := compile_template_mask(&ctrl, &fsm, vocab)
 	assert num_mask.is_allowed(0)
 	assert num_mask.is_allowed(1) // '3.14' allowed for number
 	assert !num_mask.is_allowed(14) // 'abc' rejected
@@ -317,7 +317,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	ff_en := try_fast_forward_template(mut ctrl, mut fsm)
 	assert ff_en == ',"enabled":'
 	out += ff_en
-	bool_mask := compile_template_mask(&ctrl, fsm, vocab)
+	bool_mask := compile_template_mask(&ctrl, &fsm, vocab)
 	assert bool_mask.is_allowed(2) // 'true'
 	assert bool_mask.is_allowed(3) // 'false'
 	assert !bool_mask.is_allowed(0) // '42' rejected
@@ -331,7 +331,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	ff_tags := try_fast_forward_template(mut ctrl, mut fsm)
 	assert ff_tags == ',"tags":'
 	out += ff_tags
-	arr_mask := compile_template_mask(&ctrl, fsm, vocab)
+	arr_mask := compile_template_mask(&ctrl, &fsm, vocab)
 	assert arr_mask.is_allowed(11) // '["a","b"]'
 	assert !arr_mask.is_allowed(12) // '{"k":1}' rejected for array
 
@@ -343,7 +343,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	ff_meta := try_fast_forward_template(mut ctrl, mut fsm)
 	assert ff_meta == ',"meta":'
 	out += ff_meta
-	obj_mask := compile_template_mask(&ctrl, fsm, vocab)
+	obj_mask := compile_template_mask(&ctrl, &fsm, vocab)
 	assert obj_mask.is_allowed(12) // '{"k":1}'
 	assert !obj_mask.is_allowed(11) // '["a","b"]' rejected for object
 
@@ -355,7 +355,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	ff_label := try_fast_forward_template(mut ctrl, mut fsm)
 	assert ff_label == ',"label":"'
 	out += ff_label
-	str_mask := compile_template_mask(&ctrl, fsm, vocab)
+	str_mask := compile_template_mask(&ctrl, &fsm, vocab)
 	assert str_mask.is_allowed(5) // 'hello' (fast-path context-independent string token)
 	assert str_mask.is_allowed(6) // '"'
 	assert !str_mask.is_allowed(7) // '",' rejected on final field
@@ -594,7 +594,7 @@ fn test_bpe_close_brace_and_multiword_bitmask_and_sequential_tools() {
 	mut fsm := new_json_grammar_fsm()
 	assert int_ctrl.activate('num')
 	assert try_fast_forward_template(mut int_ctrl, mut fsm) == '{"n":'
-	words := compile_template_mask_words(&int_ctrl, fsm, big_vocab)
+	words := compile_template_mask_words(&int_ctrl, &fsm, big_vocab)
 	assert words.len == 2
 	assert words[0] == u32(0)
 	assert ((words[1] >> u32(0)) & u32(1)) == u32(1) // id 32 ('123') allowed

@@ -174,8 +174,20 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['xgrammar_cache_enabled'] = desc_bool()
 	d['sparse_spec_enabled'] = desc_bool()
 	d['dual_stream_dma'] = desc_bool()
-	d['ple_markov_pref'] = desc_bool()
-	d['ple_gpu_resident'] = desc_bool()
+	d['ple_markov_pref'] = KnobDescriptor{
+		typ:         'bool'
+		unit:        ''
+		step:        0
+		hot:         false
+		enum_values: ['true', 'false']
+	}
+	d['ple_gpu_resident'] = KnobDescriptor{
+		typ:         'bool'
+		unit:        ''
+		step:        0
+		hot:         false
+		enum_values: ['true', 'false']
+	}
 	d['moe_conf_topk'] = desc_bool()
 	d['moe_conf_thresh'] = KnobDescriptor{ typ: 'float', unit: 'probability', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
 	d['loop_passes'] = desc_int_unit('loop_passes', 1, 4, 'passes', true)
@@ -349,12 +361,12 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 		typ:         'bool'
 		unit:        ''
 		step:        0
-		hot:         true
+		hot:         false
 		enum_values: ['true', 'false']
 	}
 	d['ui_locale'] = KnobDescriptor{
 		typ:         'enum'
-		hot:         true
+		hot:         false
 		enum_values: ['en', 'es', 'de', 'fr', 'ja']
 	}
 	d['lifeline_ppid'] = desc_hard_i('pid', 0, 4194304)

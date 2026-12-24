@@ -5,6 +5,7 @@ import crypto.sha256
 import crypto.subtle
 import json2
 import math
+import net
 import net.http
 import os
 import strings
@@ -269,7 +270,7 @@ fn resolve_cors_origin(req http.Request) string {
 	if allow.len == 0 || allow == '*' {
 		return ''
 	}
-	req_orig := (req.header.get(.origin) or { '' }).trim_space()
+	req_orig := header_get_opt(req.header, .origin).trim_space()
 	if req_orig.len == 0 {
 		return ''
 	}
@@ -331,7 +332,7 @@ fn cors_preflight_resp_for_req(req http.Request, path string) http.Response {
 		}
 	}
 	h.add(.access_control_allow_headers, allow_hdrs)
-	h.set_custom('Access-Control-Expose-Headers', s1_expose_headers) or {}
+	header_set_custom_logged(mut h, 'Access-Control-Expose-Headers', s1_expose_headers)
 	return http.new_response(
 		status: .no_content
 		header: h
@@ -968,4 +969,67 @@ fn (mut h Handler) check_auth(req http.Request, path string) bool {
 		return true
 	}
 	return h.has_valid_api_key(req)
+}
+
+fn header_get_opt(h http.Header, key http.CommonHeader) string {
+	if val := h.get(key) {
+		return val
+	}
+	return ''
+}
+
+fn header_get_custom_opt(h http.Header, name string) string {
+	if val := h.get_custom(name) {
+		return val
+	}
+	return ''
+}
+
+fn header_get_custom_any(h http.Header, names []string) string {
+	for name in names {
+		if val := h.get_custom(name) {
+			return val
+		}
+	}
+	return ''
+}
+
+fn header_set_custom_logged(mut h http.Header, name string, val string) {
+	h.set_custom(name, val) or {
+		eprintln('[server] warning: header set_custom(${name}) failed: ${err}')
+	}
+}
+
+fn header_add_custom_logged(mut h http.Header, name string, val string) {
+	h.add_custom(name, val) or {
+		eprintln('[server] warning: header add_custom(${name}) failed: ${err}')
+	}
+}
+
+fn write_http_response_logged(mut conn net.TcpConn, resp http.Response, keep_alive bool, ctx string) {
+	write_http_response(mut conn, resp, keep_alive) or {
+		eprintln('[server] warning: ${ctx} write_http_response failed: ${err}')
+	}
+}
+
+fn write_sse_headers_logged(mut conn net.TcpConn, ctx string) bool {
+	write_sse_headers(mut conn) or {
+		eprintln('[server] warning: ${ctx} write_sse_headers failed: ${err}')
+		return false
+	}
+	return true
+}
+
+fn write_sse_chunk_logged(mut conn net.TcpConn, chunk string, ctx string) bool {
+	write_sse_chunk(mut conn, chunk) or {
+		eprintln('[server] warning: ${ctx} write_sse_chunk failed: ${err}')
+		return false
+	}
+	return true
+}
+
+fn write_sse_end_logged(mut conn net.TcpConn, ctx string) {
+	write_sse_end(mut conn) or {
+		eprintln('[server] warning: ${ctx} write_sse_end failed: ${err}')
+	}
 }

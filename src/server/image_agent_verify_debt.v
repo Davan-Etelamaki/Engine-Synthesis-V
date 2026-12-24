@@ -762,7 +762,7 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 			if exec_out.ok {
 				record_agent_mutating_call_fingerprint(mut s, step.tool_name, step.args_json)
 			}
-			if should_count_diffusion_attempt(step.tool_name, exec_out) {
+			if should_count_diffusion_attempt(step.tool_name, &exec_out) {
 				batch_diffusion_calls++
 			}
 			exec_out
@@ -777,7 +777,7 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 		if !out.ok {
 			if rollback_on_error {
 				s.mu.@lock()
-				restore_agent_savepoint(mut s, sp)
+				restore_agent_savepoint(mut s, &sp)
 				s.batch_staged_layers = []ImageAgentStagedLayer{}
 				s.mu.unlock()
 				committed = 0

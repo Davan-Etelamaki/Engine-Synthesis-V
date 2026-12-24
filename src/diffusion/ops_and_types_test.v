@@ -593,12 +593,12 @@ fn test_types_parsers_and_workflow_arch_helpers() {
 	assert w_depth == f32(0.35) && gs_depth == f32(0.0) && ge_depth == f32(0.65)
 	w_flux, gs_flux, ge_flux := default_union_cn_preset('tile')
 	assert w_flux == f32(0.40) && gs_flux == f32(0.0) && ge_flux == f32(0.60)
-	validate_controlnet(ControlNetUnit{
+	validate_controlnet(&ControlNetUnit{
 		model:      'union_cn'
 		union_mode: 'canny'
 	}) or { panic(err) }
 	ok = true
-	validate_controlnet(ControlNetUnit{
+	validate_controlnet(&ControlNetUnit{
 		model:      'union_cn'
 		union_mode: 'bogus_union_mode'
 	}) or { ok = false }

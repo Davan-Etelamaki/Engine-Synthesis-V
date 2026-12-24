@@ -497,9 +497,9 @@ fn test_fitq_fail_closed_canonical_json() {
 	big_idx := root.obj['big']
 	assert doc.node(big_idx).int_raw == '123456789012345678901234567890'
 	mut big_refused := false
-	fitq_json_i64(doc.node(big_idx)) or { big_refused = true }
+	fitq_json_i64(&doc.nodes[big_idx]) or { big_refused = true }
 	assert big_refused
-	assert fitq_json_i64(doc.node(root.obj['small']))! == -7
+	assert fitq_json_i64(&doc.nodes[root.obj['small']])! == -7
 	assert doc.node(root.obj['real']).kind == .realv
 	assert doc.node(root.obj['int']).kind == .intv
 	assert doc.node(root.obj['int']).int_raw == '30'

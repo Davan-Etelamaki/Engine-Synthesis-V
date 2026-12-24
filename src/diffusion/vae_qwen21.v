@@ -397,7 +397,7 @@ fn validate_conv2d(c &QwenVaeConv2d, label string) ! {
 }
 
 // new_qwen21_vae validates config, weights, and tiling parameters before returning a VAE.
-pub fn new_qwen21_vae(cfg QwenVaeConfig, weights QwenVaeWeights, tile_size int, tile_overlap int, blend_mode TileBlendMode, enable_mid_attn bool) !Qwen21Vae {
+pub fn new_qwen21_vae(cfg &QwenVaeConfig, weights &QwenVaeWeights, tile_size int, tile_overlap int, blend_mode TileBlendMode, enable_mid_attn bool) !Qwen21Vae {
 	cfg.validate()!
 	if tile_size < 0 || tile_overlap < 0 || (tile_size > 0 && tile_overlap >= tile_size) {
 		return error('invalid vae tiling params: tile_size=${tile_size}, tile_overlap=${tile_overlap}')
@@ -435,8 +435,8 @@ pub fn new_qwen21_vae(cfg QwenVaeConfig, weights QwenVaeWeights, tile_size int, 
 		assert_all_finite_f32(b.norm2_gamma, 'dec_block.${i}.norm2_gamma')!
 	}
 	return Qwen21Vae{
-		cfg:             cfg
-		weights:         weights
+		cfg:             *cfg
+		weights:         *weights
 		tile_size:       tile_size
 		tile_overlap:    tile_overlap
 		blend_mode:      blend_mode

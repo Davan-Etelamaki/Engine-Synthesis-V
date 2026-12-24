@@ -150,7 +150,7 @@ fn test_compute_context_crop_box_dust_rejection() {
 		sizing_mode:         .native
 		stride:              64
 	}
-	rec := compute_context_crop_box(g, w, h, cfg)
+	rec := compute_context_crop_box(g, w, h, &cfg)
 	assert rec.crop_x >= 128
 	assert rec.crop_y >= 128
 	assert rec.crop_w % 64 == 0
@@ -179,7 +179,7 @@ fn test_compute_context_crop_box_edge_shift_recovery() {
 		sizing_mode:         .native
 		stride:              64
 	}
-	rec := compute_context_crop_box(g, w, h, cfg)
+	rec := compute_context_crop_box(g, w, h, &cfg)
 	// Raw width = 40, pad_x = ceil(40*0.5*0.5) + 32 = 42.
 	// Without shift recovery, x0 would clamp to 0 and x1 would be 82 (width 82).
 	// With edge-shift recovery, lost 42px shifts right -> x1=124 (aligned up to 128).
@@ -210,7 +210,7 @@ fn test_compute_context_crop_box_target_fit_aspect_and_stride() {
 		target_h:            512
 		stride:              64
 	}
-	rec := compute_context_crop_box(g, w, h, cfg)
+	rec := compute_context_crop_box(g, w, h, &cfg)
 	assert rec.crop_w % 64 == 0
 	assert rec.crop_h % 64 == 0
 	// Width should have expanded significantly to approach 1:1 target aspect ratio.
@@ -241,7 +241,7 @@ fn test_compute_context_crop_box_min_bound() {
 		target_h:            192
 		stride:              64
 	}
-	rec := compute_context_crop_box(g, w, h, cfg)
+	rec := compute_context_crop_box(g, w, h, &cfg)
 	assert rec.crop_w >= 256
 	assert rec.crop_h >= 192
 	assert rec.crop_w % 64 == 0
@@ -281,7 +281,7 @@ fn test_stitch_context_crop_bit_exact_outside_box() {
 		sizing_mode:         .native
 		stride:              64
 	}
-	rec := compute_context_crop_box(mask_g, w, h, cfg)
+	rec := compute_context_crop_box(mask_g, w, h, &cfg)
 	// Solid red patch at a different size to verify bilinear resize during stitch.
 	patch := cc_make_solid_rgb(64, 64, 255, 10, 20)
 	stitched := stitch_context_crop(&base, &patch, &rec)!

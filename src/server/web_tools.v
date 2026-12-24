@@ -992,7 +992,9 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 	}
 	tmp_home := os.join_path(os.temp_dir(), 'obscura-${os.getpid()}-${time.now().unix_nano()}')
 	os.mkdir_all(tmp_home) or { return none }
-	os.chmod(tmp_home, 0o700) or {}
+	os.chmod(tmp_home, 0o700) or {
+		eprintln('[web_tools] warning: chmod(0o700) failed on obscura tmp_home: ${err}')
+	}
 	defer {
 		os.rmdir_all(tmp_home) or {}
 	}
@@ -1103,7 +1105,7 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		resp = fetched.resp
 		fetch_truncated = fetched.truncated
 		if resp.status_code in [301, 302, 303, 307, 308] {
-			loc := resp.header.get(.location) or { '' }
+			loc := header_get_opt(resp.header, .location)
 			if loc.trim_space().len == 0 {
 				got_final = true
 				break
@@ -1144,7 +1146,7 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 			hdr_map[k.to_lower()] = v
 		}
 	}
-	ct := resp.header.get(.content_type) or { '' }
+	ct := header_get_opt(resp.header, .content_type)
 	truncated_bytes := fetch_truncated || resp.body.len > web_fetch_max_bytes
 	raw := if resp.body.len > web_fetch_max_bytes {
 		resp.body[..utf8_safe_floor_idx(resp.body, web_fetch_max_bytes)]

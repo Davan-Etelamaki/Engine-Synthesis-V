@@ -88,7 +88,8 @@ fn (mut e DiffusionEngine) ensure_depth_model_loaded(path string) !&DepthModelWe
 	}
 	if !e.neural_preproc.loaded || e.neural_preproc.path != path
 		|| e.neural_preproc.depth_model == unsafe { nil } {
-		model := load_depth_weights(path, depth_anything_v2_small_config())!
+		dcfg := depth_anything_v2_small_config()
+		model := load_depth_weights(path, &dcfg)!
 		e.neural_preproc.depth_model = &model
 		e.neural_preproc.path = path
 		e.neural_preproc.loaded = true
@@ -120,7 +121,7 @@ fn (mut e DiffusionEngine) ensure_seg_model_loaded(path string) !&SegFormerB0Wei
 	return e.neural_preproc.seg_model
 }
 
-fn (mut e DiffusionEngine) try_run_neural_preproc(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams) !(bool, []u8) {
+fn (mut e DiffusionEngine) try_run_neural_preproc(kind PreprocessorKind, rgb []u8, h int, w int, params &PreprocParams) !(bool, []u8) {
 	pn_check_cancelled(e.cancel_check, 'try_run_neural_preproc')!
 	cancel_opt := PreprocCancelOpt{
 		cancel_check: e.cancel_check
@@ -165,7 +166,7 @@ fn (mut e DiffusionEngine) try_run_neural_preproc(kind PreprocessorKind, rgb []u
 	}
 }
 
-fn (mut e DiffusionEngine) run_preproc_rgb(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams) ![]u8 {
+fn (mut e DiffusionEngine) run_preproc_rgb(kind PreprocessorKind, rgb []u8, h int, w int, params &PreprocParams) ![]u8 {
 	ran, neural_rgb := e.try_run_neural_preproc(kind, rgb, h, w, params)!
 	if ran {
 		return neural_rgb

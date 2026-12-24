@@ -43,9 +43,9 @@ pub:
 	model ModelPhysics
 }
 
-pub fn new_physics_cost_model(hw HardwarePhysics, model ModelPhysics) PhysicsCostModel {
+pub fn new_physics_cost_model(hw &HardwarePhysics, model ModelPhysics) PhysicsCostModel {
 	return PhysicsCostModel{
-		hw:    hw
+		hw:    *hw
 		model: model
 	}
 }
@@ -189,7 +189,7 @@ pub mut:
 	last_solution PlacementSolution
 }
 
-pub fn new_placement_solver(enabled bool, hw HardwarePhysics, model ModelPhysics) PlacementSolver {
+pub fn new_placement_solver(enabled bool, hw &HardwarePhysics, model ModelPhysics) PlacementSolver {
 	return PlacementSolver{
 		enabled:    enabled
 		cost_model: new_physics_cost_model(hw, model)
@@ -266,27 +266,32 @@ pub fn (mut s PlacementSolver) solve(c SolverConstraints) PlacementSolution {
 			tps := f64(b) * (1000.0 / if dec.total_ms > 0.1 { dec.total_ms } else { 0.1 })
 			score := dec.total_ms * 2.0 + pf.total_ms * 0.25 - tps * 0.05 + f64(cl) * 5.0
 			if !best.feasible || score < best.objective_score {
-				mut per_gpu := []int{len: gpus}
-				base_l := gl / gpus
-				rem_l := gl % gpus
-				for d := 0; d < gpus; d++ {
-					per_gpu[d] = base_l + if d < rem_l { 1 } else { 0 }
-				}
 				best = PlacementSolution{
-					feasible:         true
+					feasible:          true
 					infeasible_reason: ''
-					gpu_layers:       gl
-					cpu_layers:       cl
-					per_gpu_layers:   per_gpu
-					optimal_batch:    b
-					optimal_chunk:    cand_ck
-					est_decode_ms:    dec.total_ms
-					est_prefill_ms:   pf.total_ms
-					est_vram_used_mb: vram_used
-					objective_score:  score
-					explored_states:  explored
+					gpu_layers:        gl
+					cpu_layers:        cl
+					optimal_batch:     b
+					optimal_chunk:     cand_ck
+					est_decode_ms:     dec.total_ms
+					est_prefill_ms:    pf.total_ms
+					est_vram_used_mb:  vram_used
+					objective_score:   score
+					explored_states:   explored
 				}
 			}
+		}
+	}
+	if best.feasible {
+		mut per_gpu := []int{len: gpus}
+		base_l := best.gpu_layers / gpus
+		rem_l := best.gpu_layers % gpus
+		for d := 0; d < gpus; d++ {
+			per_gpu[d] = base_l + if d < rem_l { 1 } else { 0 }
+		}
+		best = PlacementSolution{
+			...best
+			per_gpu_layers: per_gpu
 		}
 	}
 

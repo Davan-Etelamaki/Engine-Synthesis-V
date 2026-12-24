@@ -326,6 +326,10 @@ pub fn solve_layout_lm(boxes []LayoutBox, constraints []LayoutConstraint, canvas
 	mut lambda := 1.0e-3
 	mut iters := 0
 	if n > 0 && m > 0 {
+		mut jtj := []f64{len: n * n}
+		mut rhs := []f64{len: n}
+		mut a := []f64{len: n * n}
+		mut trial_vars := []f64{len: n}
 		for iter in 0 .. max_iters {
 			if max_res < tol {
 				break
@@ -335,8 +339,6 @@ pub fn solve_layout_lm(boxes []LayoutBox, constraints []LayoutConstraint, canvas
 				canvas_h)
 
 			// Build J^T J and -J^T r
-			mut jtj := []f64{len: n * n}
-			mut rhs := []f64{len: n}
 			for j in 0 .. n {
 				mut g_j := 0.0
 				for i in 0 .. m {
@@ -356,7 +358,9 @@ pub fn solve_layout_lm(boxes []LayoutBox, constraints []LayoutConstraint, canvas
 			mut accepted := false
 			mut step_norm := 0.0
 			for _ in 0 .. 12 {
-				mut a := jtj.clone()
+				for idx := 0; idx < n * n; idx++ {
+					a[idx] = jtj[idx]
+				}
 				for j in 0 .. n {
 					diag := a[j * n + j]
 					a[j * n + j] = diag + lambda * (1.0 + diag)
@@ -365,14 +369,13 @@ pub fn solve_layout_lm(boxes []LayoutBox, constraints []LayoutConstraint, canvas
 					lambda = math.min(lambda * 10.0, 1.0e9)
 					continue
 				}
-				mut trial_vars := []f64{len: n}
 				step_norm = 0.0
 				for j in 0 .. n {
 					trial_vars[j] = vars[j] + dx[j]
 					step_norm += dx[j] * dx[j]
 				}
 				step_norm = math.sqrt(step_norm)
-				trial_r := eval_residuals_vec(boxes, trial_vars, var_map, constraints,
+				mut trial_r := eval_residuals_vec(boxes, trial_vars, var_map, constraints,
 					canvas_w, canvas_h)
 				mut trial_cost := 0.0
 				mut trial_max := 0.0
@@ -384,8 +387,12 @@ pub fn solve_layout_lm(boxes []LayoutBox, constraints []LayoutConstraint, canvas
 					}
 				}
 				if trial_cost < cost {
-					vars = trial_vars.clone()
-					r = trial_r.clone()
+					for j in 0 .. n {
+						vars[j] = trial_vars[j]
+					}
+					for i in 0 .. r.len {
+						r[i] = trial_r[i]
+					}
 					cost = trial_cost
 					max_res = trial_max
 					lambda = math.max(lambda * 0.3, 1.0e-9)

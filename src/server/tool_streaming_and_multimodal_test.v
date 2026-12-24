@@ -165,29 +165,29 @@ fn test_streamed_tool_args_raw_json_empty_and_backslash() {
 
 	// Odd trailing backslash appends one backslash; even does not double into \\".
 	odd_st := StreamedToolArgState{ cur_key: 'p', cur_val: '\x00STREAM', cur_args: 'C:\\' }
-	assert closing_tool_args_fragment(odd_st, '') == '\\"}'
+	assert closing_tool_args_fragment(&odd_st, '') == '\\"}'
 	even_st := StreamedToolArgState{ cur_key: 'p', cur_val: '\x00STREAM', cur_args: 'C:\\\\' }
-	assert closing_tool_args_fragment(even_st, '') == '"}'
+	assert closing_tool_args_fragment(&even_st, '') == '"}'
 
 	// Full streaming sequence: raw int, raw bool, raw array, raw null, empty string "".
 	mut st := StreamedToolArgState{}
 	mut out := '{'
-	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
 		arg_key: 'count', arg_delta: '42', is_raw_json: true
 	}, '')
-	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
 		arg_key: 'ok', arg_delta: 'true', is_raw_json: true
 	}, '')
-	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
 		arg_key: 'tags', arg_delta: '["a","b"]', is_raw_json: true
 	}, '')
-	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
 		arg_key: 'empty_val', arg_delta: 'null', is_raw_json: true
 	}, '')
-	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
 		arg_key: 'note', arg_delta: '', is_raw_json: false
 	}, '')
-	out += closing_tool_args_fragment(st, '')
+	out += closing_tool_args_fragment(&st, '')
 	assert out == '{"count":42,"ok":true,"tags":["a","b"],"empty_val":null,"note":""}'
 	_ := json2.decode[json2.Any](out) or { panic('invalid streamed json: ${out} (${err})') }
 }
@@ -282,7 +282,7 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 	mut st := ChatStreamToolState{}
 	mut tool_idx := 0
 	mut evts := []string{}
-	d_list, next0 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+	d_list, next0 := process_chat_stream_tool_call_delta(mut st, tool_idx, &cognition.ToolCallDelta{
 		index: 0, name: 'plan_trip', is_start: true
 	}, tools, 'req1', 0, choice_pfx, true, false)
 	evts << d_list
@@ -294,7 +294,7 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'tags', arg_delta: '["art","food"]', is_raw_json: true },
 		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_end: true },
 	] {
-		more, ni := process_chat_stream_tool_call_delta(mut st, tool_idx, td, tools, 'req1', 0, choice_pfx, true, false)
+		more, ni := process_chat_stream_tool_call_delta(mut st, tool_idx, &td, tools, 'req1', 0, choice_pfx, true, false)
 		evts << more
 		tool_idx = ni
 	}
@@ -350,7 +350,7 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'get_weather', args: { 'city': 'Rome' } } },
 	] {
 		if td := seq.tool_call_delta {
-			more, ni := process_chat_stream_tool_call_delta(mut pst, pidx, td, tools, 'req2', 0, choice_pfx, true, false)
+			more, ni := process_chat_stream_tool_call_delta(mut pst, pidx, &td, tools, 'req2', 0, choice_pfx, true, false)
 			pevts << more
 			pidx = ni
 		}
@@ -460,14 +460,14 @@ fn test_chat_stream_tool_call_delta_strips_bled_call_id_and_dedups_close() {
 	mut all_evts := []string{}
 
 	// 1. Bled Tekken v15 tool name in streaming delta repairs on is_start and deduplicates final ParsedToolCall.
-	e1, i1 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+	e1, i1 := process_chat_stream_tool_call_delta(mut st, tool_idx, &cognition.ToolCallDelta{
 		index:    0
 		name:     'inspect_resultorec00000019'
 		is_start: true
 	}, tools, 'req_bled', 0, choice_pfx, true, false)
 	all_evts << e1
 	tool_idx = i1
-	e2, i2 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+	e2, i2 := process_chat_stream_tool_call_delta(mut st, tool_idx, &cognition.ToolCallDelta{
 		index:  0
 		name:   'inspect_resultorec00000019'
 		is_end: true
@@ -486,7 +486,7 @@ fn test_chat_stream_tool_call_delta_strips_bled_call_id_and_dedups_close() {
 
 	// 2. Unknown tool with bled suffix MUST NOT be rewritten to a known tool.
 	mut st_unk := ChatStreamToolState{}
-	eu, _ := process_chat_stream_tool_call_delta(mut st_unk, 0, cognition.ToolCallDelta{
+	eu, _ := process_chat_stream_tool_call_delta(mut st_unk, 0, &cognition.ToolCallDelta{
 		index:    0
 		name:     'delete_databaseorec00000019'
 		is_start: true

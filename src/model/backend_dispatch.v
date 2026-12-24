@@ -251,7 +251,7 @@ fn vulkan_smem_preflight(kernel_smem_bytes u32, device_max_smem_bytes u32, workg
 	return true
 }
 
-fn validate_seismic_plan(plan SeismicKernelPlan, cap BackendCapability) ! {
+fn validate_seismic_plan(plan SeismicKernelPlan, cap &BackendCapability) ! {
 	if plan.tile_m == 0 || plan.tile_n == 0 || plan.tile_k == 0 {
 		return error('Seismic plan requires non-zero tile dimensions')
 	}
@@ -403,13 +403,13 @@ fn backend_runtime_present(b ComputeBackend) bool {
 			}
 		}
 		.vulkan_spirv {
-			if (os.getenv_opt('VK_ICD_FILENAMES') or { '' }).len > 0 {
+			if os.getenv('VK_ICD_FILENAMES').len > 0 {
 				return true
 			}
 			return os.exists('/usr/share/vulkan/icd.d') || os.exists('/etc/vulkan/icd.d')
 		}
 		.intel_sycl {
-			return os.exists('/opt/intel/oneapi') || (os.getenv_opt('SYCL_HOME') or { '' }).len > 0
+			return os.exists('/opt/intel/oneapi') || os.getenv('SYCL_HOME').len > 0
 		}
 		.amd_xdna {
 			return os.exists('/dev/accel') || os.exists('/dev/xdna')
@@ -556,7 +556,7 @@ pub fn validate_backend_startup(req BackendStartupRequest, host_ram_gib f64) !Ba
 		decision.vulkan_checked = true
 	}
 	if req.seismic_validate {
-		validate_seismic_plan(req.seismic_plan, selected)!
+		validate_seismic_plan(req.seismic_plan, &selected)!
 		decision.seismic_checked = true
 	}
 	if req.nvrtc_validate {

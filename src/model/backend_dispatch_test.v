@@ -321,14 +321,14 @@ fn test_vulkan_preflight_and_nvrtc_flags_and_seismic_helpers() {
 		tile_n:     2
 		tile_k:     2
 		smem_bytes: 16384
-	}, cap) or { panic(err) }
+	}, &cap) or { panic(err) }
 	mut seismic_failed := false
 	validate_seismic_plan(SeismicKernelPlan{
 		op:     .moe_route
 		tile_m: 0
 		tile_n: 2
 		tile_k: 2
-	}, cap) or { seismic_failed = true }
+	}, &cap) or { seismic_failed = true }
 	assert seismic_failed, 'zero tile_m must fail'
 }
 

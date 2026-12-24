@@ -381,7 +381,7 @@ fn prompt_assist_arch_guidance(arch string) string {
 	}
 }
 
-fn prompt_assist_system_prompt_ex(action string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn prompt_assist_system_prompt_ex(action string, ctx &PromptAssistModelContext, rev &PromptAssistReviewCtx) string {
 	style := prompt_assist_arch_guidance(ctx.arch)
 	return match action {
 		'enhance' {
@@ -511,7 +511,7 @@ fn extract_json_string_field(raw string, key string) ?string {
 	return none
 }
 
-fn format_prompt_assist_response_typed(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) (bool, string) {
+fn format_prompt_assist_response_typed(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx &PromptAssistModelContext, rev &PromptAssistReviewCtx) (bool, string) {
 	cleaned := strip_think_and_fences(raw_content)
 	mut out_prompt := fallback_prompt
 	mut got_prompt := false
@@ -794,7 +794,7 @@ fn format_prompt_assist_response_typed(action string, raw_content string, fallba
 		if raw_cns.len == 0 && has_single_cn {
 			raw_cns << raw_single_cn
 		}
-		norm := normalize_plan_edit(PlanEditRawInput{
+		norm := normalize_plan_edit(&PlanEditRawInput{
 			raw_steps:         raw_steps
 			has_steps:         has_steps
 			raw_cfg:           raw_cfg
@@ -1115,7 +1115,9 @@ fn call_prompt_assist_upstream_with_deadline(target PromptAssistUrl, api_key str
 			return error('TLS verification init failed: ${err}')
 		}
 		defer {
-			ssl_conn.shutdown() or {}
+			ssl_conn.shutdown() or {
+				eprintln('[prompt_assist] warning: upstream TLS shutdown failed: ${err}')
+			}
 		}
 		ssl_conn.connect(mut conn, target.host) or {
 			return error('TLS handshake/certificate verification failed: ${err}')
@@ -1415,8 +1417,8 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 	}
 	ctx := PromptAssistModelContext{...resolve_prompt_assist_model_context(req_model, arch, has_mask, client_cns, client_loras), auto_mask_active: auto_mask_active}
 	// Strictly ignore any URL/endpoint field present in request body (SSRF defense).
-	upstream_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
-		instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, rev)
+	upstream_body := build_prompt_assist_upstream_body_ex(model, action, &ctx, prompt, neg,
+		instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, &rev)
 	deadline_ns := time.sys_mono_now() + prompt_assist_timeout_ns
 	status, resp_body := call_prompt_assist_upstream_with_deadline(target, api_key, upstream_body,
 		deadline_ns) or {
@@ -1435,7 +1437,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 		return image_err_resp(.bad_gateway, err.msg(), 'prompt_assist_parse_error')
 	}
 	mut fmt_ok, mut formatted := format_prompt_assist_response_typed(action, content, prompt, neg,
-		ctx, rev)
+		&ctx, &rev)
 	if action in ['plan_edit', 'review_edit'] && !fmt_ok {
 		mut r_content := ''
 		retry_rev := PromptAssistReviewCtx{
@@ -1444,9 +1446,9 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 		}
 		if time.sys_mono_now() < deadline_ns {
 			eprintln('[prompt-assist] retrying once action=${action} finish_reason=${finish_reason}')
-			retry_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
+			retry_body := build_prompt_assist_upstream_body_ex(model, action, &ctx, prompt, neg,
 				instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64,
-				retry_rev)
+				&retry_rev)
 			if r_status, r_resp := call_prompt_assist_upstream_with_deadline(target, api_key,
 				retry_body, deadline_ns)
 			{
@@ -1454,7 +1456,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 					if rc, _ := extract_chat_completion_content_with_reason(r_resp) {
 						r_content = rc
 						fmt_ok, formatted = format_prompt_assist_response_typed(action, rc, prompt,
-							neg, ctx, retry_rev)
+							neg, &ctx, &retry_rev)
 					} else {
 						eprintln('[prompt-assist] retry_failed action=${action} code=parse_error')
 					}
@@ -1469,7 +1471,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 			eprintln('[prompt-assist] retry_skipped action=${action} code=deadline_exceeded')
 		}
 		if !fmt_ok {
-			if repaired := try_repair_prompt_assist_responses(action, r_content, content, prompt, neg, ctx, retry_rev, rev) {
+			if repaired := try_repair_prompt_assist_responses(action, r_content, content, prompt, neg, &ctx, &retry_rev, &rev) {
 				formatted = repaired
 			}
 		}

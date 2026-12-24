@@ -354,7 +354,7 @@ pub mut:
 	total_bytes int
 }
 
-pub fn new_system_one_idem_store() &SystemOneIdemStore {
+fn new_system_one_idem_store() &SystemOneIdemStore {
 	return &SystemOneIdemStore{
 		entries: map[string]SystemOneIdemEntry{}
 		order:   []string{}

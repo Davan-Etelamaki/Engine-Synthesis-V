@@ -541,8 +541,12 @@ pub fn vision_patch_f16_content_hash(grid_h int, grid_w int, patches_f16 []u16) 
 
 fn sha256_patch_bytes_digest(grid_h int, grid_w int, patch_bytes []u8, cfg_digest string, fnv u64) string {
 	mut h := sha256.new()
-	h.write('grid=${grid_h}x${grid_w}|cfg=${cfg_digest}|fnv=${fnv:x}|bytes='.bytes()) or {}
-	h.write(patch_bytes) or {}
+	h.write('grid=${grid_h}x${grid_w}|cfg=${cfg_digest}|fnv=${fnv:x}|bytes='.bytes()) or {
+		eprintln('[vision_cache] WARN: sha256.write header failed: ${err}')
+	}
+	h.write(patch_bytes) or {
+		eprintln('[vision_cache] WARN: sha256.write patch_bytes failed: ${err}')
+	}
 	return h.sum([]).hex()
 }
 

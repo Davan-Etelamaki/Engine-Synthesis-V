@@ -897,7 +897,7 @@ pub mut:
 	reuse_count         int
 }
 
-fn validate_skip_branch_cfg(cfg SkipBranchCacheConfig) ! {
+fn validate_skip_branch_cfg(cfg &SkipBranchCacheConfig) ! {
 	if cfg.total_steps < 1 {
 		return error('skip_branch_cache: total_steps must be >= 1')
 	}
@@ -948,7 +948,7 @@ fn insert_unique_sorted_step(mut steps []int, val int) {
 
 // build_skip_branch_schedule returns the sorted unique keyframe step indices
 // where the deep UNet skip branch must be recomputed.
-pub fn build_skip_branch_schedule(cfg SkipBranchCacheConfig) ![]int {
+pub fn build_skip_branch_schedule(cfg &SkipBranchCacheConfig) ![]int {
 	validate_skip_branch_cfg(cfg)!
 	last_step := cfg.total_steps - 1
 	mut steps := []int{}
@@ -1001,7 +1001,7 @@ pub fn build_skip_branch_schedule(cfg SkipBranchCacheConfig) ![]int {
 }
 
 // new_skip_branch_cache_state creates a validated skip-branch reuse controller.
-pub fn new_skip_branch_cache_state(cfg SkipBranchCacheConfig) !SkipBranchCacheState {
+pub fn new_skip_branch_cache_state(cfg &SkipBranchCacheConfig) !SkipBranchCacheState {
 	schedule := build_skip_branch_schedule(cfg)!
 	return SkipBranchCacheState{
 		keyframe_steps: schedule
@@ -1032,7 +1032,7 @@ fn contains_step(steps []int, target int) bool {
 
 // begin_step decides whether step_index recomputes the deep branch past cfg.branch_depth
 // or reuses the previously stored skip-branch features.
-pub fn (mut s SkipBranchCacheState) begin_step(step_index int, cfg SkipBranchCacheConfig) !SkipBranchDecision {
+pub fn (mut s SkipBranchCacheState) begin_step(step_index int, cfg &SkipBranchCacheConfig) !SkipBranchDecision {
 	validate_skip_branch_cfg(cfg)!
 	expected_sched := build_skip_branch_schedule(cfg)!
 	if expected_sched != s.keyframe_steps {

@@ -327,7 +327,7 @@ fn vae_kl_assert_finite(vals []f32, label string) ! {
 	}
 }
 
-fn vae_kl_validate_resnet(r VaeResnetWeights, groups int, label string) ! {
+fn vae_kl_validate_resnet(r &VaeResnetWeights, groups int, label string) ! {
 	if r.in_ch <= 0 || r.out_ch <= 0 {
 		return error('${label}: invalid channels ${r.in_ch} -> ${r.out_ch}')
 	}
@@ -348,7 +348,7 @@ fn vae_kl_validate_resnet(r VaeResnetWeights, groups int, label string) ! {
 	}
 }
 
-fn vae_kl_validate_attn(a VaeMidAttnWeights, groups int, label string) ! {
+fn vae_kl_validate_attn(a &VaeMidAttnWeights, groups int, label string) ! {
 	c := a.channels
 	if c <= 0 || c % groups != 0 {
 		return error('${label}: invalid channels ${c} for groups=${groups}')
@@ -366,7 +366,7 @@ fn vae_kl_validate_attn(a VaeMidAttnWeights, groups int, label string) ! {
 }
 
 // new_autoencoder_kl validates config and weights and returns a ready AutoencoderKL.
-pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL {
+pub fn new_autoencoder_kl(cfg &VaeKlConfig, weights &VaeKlWeights) !AutoencoderKL {
 	if cfg.in_channels <= 0 || cfg.out_channels <= 0 || cfg.z_channels <= 0 {
 		return error('vae_kl: channel counts must be positive')
 	}
@@ -403,7 +403,7 @@ pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL 
 			if rn.in_ch != cur_ch || rn.out_ch != out_ch {
 				return error('vae.down[${bi}].res[${ri}]: expected ${cur_ch}->${out_ch}, got ${rn.in_ch}->${rn.out_ch}')
 			}
-			vae_kl_validate_resnet(rn, g, 'vae.down[${bi}].res[${ri}]')!
+			vae_kl_validate_resnet(&rn, g, 'vae.down[${bi}].res[${ri}]')!
 			cur_ch = out_ch
 		}
 		if db.has_downsample {
@@ -415,9 +415,9 @@ pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL 
 	if expected_ds != cfg.spatial_downsample {
 		return error('vae_kl: downsample factor ${expected_ds} != spatial_downsample ${cfg.spatial_downsample}')
 	}
-	vae_kl_validate_resnet(weights.enc_mid_res1, g, 'vae.enc_mid_res1')!
-	vae_kl_validate_attn(weights.enc_mid_attn, g, 'vae.enc_mid_attn')!
-	vae_kl_validate_resnet(weights.enc_mid_res2, g, 'vae.enc_mid_res2')!
+	vae_kl_validate_resnet(&weights.enc_mid_res1, g, 'vae.enc_mid_res1')!
+	vae_kl_validate_attn(&weights.enc_mid_attn, g, 'vae.enc_mid_attn')!
+	vae_kl_validate_resnet(&weights.enc_mid_res2, g, 'vae.enc_mid_res2')!
 	vae_kl_check_vec(weights.enc_norm_out_w, mid_ch, 'vae.enc_norm_out_w')!
 	vae_kl_check_vec(weights.enc_norm_out_b, mid_ch, 'vae.enc_norm_out_b')!
 	vae_kl_check_vec(weights.enc_conv_out_w, 2 * cfg.z_channels * mid_ch * 9, 'vae.enc_conv_out_w')!
@@ -432,9 +432,9 @@ pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL 
 	}
 	vae_kl_check_vec(weights.dec_conv_in_w, mid_ch * cfg.z_channels * 9, 'vae.dec_conv_in_w')!
 	vae_kl_check_vec(weights.dec_conv_in_b, mid_ch, 'vae.dec_conv_in_b')!
-	vae_kl_validate_resnet(weights.dec_mid_res1, g, 'vae.dec_mid_res1')!
-	vae_kl_validate_attn(weights.dec_mid_attn, g, 'vae.dec_mid_attn')!
-	vae_kl_validate_resnet(weights.dec_mid_res2, g, 'vae.dec_mid_res2')!
+	vae_kl_validate_resnet(&weights.dec_mid_res1, g, 'vae.dec_mid_res1')!
+	vae_kl_validate_attn(&weights.dec_mid_attn, g, 'vae.dec_mid_attn')!
+	vae_kl_validate_resnet(&weights.dec_mid_res2, g, 'vae.dec_mid_res2')!
 	cur_ch = mid_ch
 	mut expected_us := 1
 	for bi, ub in weights.up_blocks {
@@ -446,7 +446,7 @@ pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL 
 			if rn.in_ch != cur_ch || rn.out_ch != target_ch {
 				return error('vae.up[${bi}].res[${ri}]: expected ${cur_ch}->${target_ch}, got ${rn.in_ch}->${rn.out_ch}')
 			}
-			vae_kl_validate_resnet(rn, g, 'vae.up[${bi}].res[${ri}]')!
+			vae_kl_validate_resnet(&rn, g, 'vae.up[${bi}].res[${ri}]')!
 			cur_ch = target_ch
 		}
 		if ub.has_upsample {
@@ -463,13 +463,13 @@ pub fn new_autoencoder_kl(cfg VaeKlConfig, weights VaeKlWeights) !AutoencoderKL 
 	vae_kl_check_vec(weights.dec_conv_out_w, cfg.out_channels * base_ch * 9, 'vae.dec_conv_out_w')!
 	vae_kl_check_vec(weights.dec_conv_out_b, cfg.out_channels, 'vae.dec_conv_out_b')!
 	return AutoencoderKL{
-		cfg:     cfg
-		weights: weights
+		cfg:     *cfg
+		weights: *weights
 	}
 }
 
 // vae_kl_scale_latents applies canonical affine latent scaling: (z - shift) * scale.
-pub fn vae_kl_scale_latents(raw_latents []f32, cfg VaeKlConfig) ![]f32 {
+pub fn vae_kl_scale_latents(raw_latents []f32, cfg &VaeKlConfig) ![]f32 {
 	if !is_finite_f32(cfg.scaling_factor) || cfg.scaling_factor <= 0.0
 		|| !is_finite_f32(cfg.shift_factor) {
 		return error('vae_kl_scale_latents: invalid scale/shift params')
@@ -491,7 +491,7 @@ pub fn vae_kl_scale_latents(raw_latents []f32, cfg VaeKlConfig) ![]f32 {
 }
 
 // vae_kl_unscale_latents reverses canonical affine latent scaling: z / scale + shift.
-pub fn vae_kl_unscale_latents(scaled_latents []f32, cfg VaeKlConfig) ![]f32 {
+pub fn vae_kl_unscale_latents(scaled_latents []f32, cfg &VaeKlConfig) ![]f32 {
 	if !is_finite_f32(cfg.scaling_factor) || cfg.scaling_factor <= 0.0
 		|| !is_finite_f32(cfg.shift_factor) {
 		return error('vae_kl_unscale_latents: invalid scale/shift params')
@@ -629,7 +629,7 @@ fn vae_kl_upsample_nearest_2x(x []f32, c int, h int, w int) []f32 {
 	return out
 }
 
-fn vae_kl_run_resnet(x []f32, h int, w int, r VaeResnetWeights, groups int, eps f32) ![]f32 {
+fn vae_kl_run_resnet(x []f32, h int, w int, r &VaeResnetWeights, groups int, eps f32) ![]f32 {
 	h1 := vae_kl_groupnorm(x, r.norm1_w, r.norm1_b, r.in_ch, h, w, groups, eps, true)!
 	c1, _, _ := vae_kl_conv2d(h1, r.conv1_w, r.conv1_b, r.in_ch, h, w, r.out_ch, 3, 3, 1, 1)!
 	h2 := vae_kl_groupnorm(c1, r.norm2_w, r.norm2_b, r.out_ch, h, w, groups, eps, true)!
@@ -647,7 +647,7 @@ fn vae_kl_run_resnet(x []f32, h int, w int, r VaeResnetWeights, groups int, eps 
 	return out
 }
 
-fn vae_kl_run_mid_attn(x []f32, h int, w int, a VaeMidAttnWeights, groups int, eps f32) ![]f32 {
+fn vae_kl_run_mid_attn(x []f32, h int, w int, a &VaeMidAttnWeights, groups int, eps f32) ![]f32 {
 	c := a.channels
 	hw := h * w
 	nx := vae_kl_groupnorm(x, a.norm_w, a.norm_b, c, h, w, groups, eps, false)!
@@ -714,16 +714,16 @@ pub fn (v &AutoencoderKL) encode_f32(pixels_chw []f32, width int, height int) !(
 	mut cur_c := v.cfg.block_out_channels[0]
 	for db in v.weights.down_blocks {
 		for rn in db.resnets {
-			cur = vae_kl_run_resnet(cur, ch_h, ch_w, rn, g, eps)!
+			cur = vae_kl_run_resnet(cur, ch_h, ch_w, &rn, g, eps)!
 			cur_c = rn.out_ch
 		}
 		if db.has_downsample {
 			cur, ch_h, ch_w = vae_kl_conv2d(cur, db.down_w, db.down_b, cur_c, ch_h, ch_w, cur_c, 3, 3, 2, 1)!
 		}
 	}
-	cur = vae_kl_run_resnet(cur, ch_h, ch_w, v.weights.enc_mid_res1, g, eps)!
-	cur = vae_kl_run_mid_attn(cur, ch_h, ch_w, v.weights.enc_mid_attn, g, eps)!
-	cur = vae_kl_run_resnet(cur, ch_h, ch_w, v.weights.enc_mid_res2, g, eps)!
+	cur = vae_kl_run_resnet(cur, ch_h, ch_w, &v.weights.enc_mid_res1, g, eps)!
+	cur = vae_kl_run_mid_attn(cur, ch_h, ch_w, &v.weights.enc_mid_attn, g, eps)!
+	cur = vae_kl_run_resnet(cur, ch_h, ch_w, &v.weights.enc_mid_res2, g, eps)!
 	cur = vae_kl_groupnorm(cur, v.weights.enc_norm_out_w, v.weights.enc_norm_out_b, cur_c, ch_h, ch_w, g, eps, true)!
 	mut moments, lat_h, lat_w := vae_kl_conv2d(cur, v.weights.enc_conv_out_w, v.weights.enc_conv_out_b, cur_c, ch_h, ch_w, 2 * v.cfg.z_channels, 3, 3, 1, 1)!
 	if v.weights.has_quant_conv {
@@ -732,7 +732,7 @@ pub fn (v &AutoencoderKL) encode_f32(pixels_chw []f32, width int, height int) !(
 	// Deterministic mean channel slice (first z_channels of moments).
 	mean_len := v.cfg.z_channels * lat_h * lat_w
 	raw_mean := moments[..mean_len].clone()
-	scaled := vae_kl_scale_latents(raw_mean, v.cfg)!
+	scaled := vae_kl_scale_latents(raw_mean, &v.cfg)!
 	return scaled, lat_w, lat_h
 }
 
@@ -745,7 +745,7 @@ pub fn (v &AutoencoderKL) decode_f32(latents []f32, lat_w int, lat_h int) ![]f32
 	if latents.len != expected {
 		return error('vae_kl decode_f32: latent len ${latents.len} != ${expected}')
 	}
-	mut z := vae_kl_unscale_latents(latents, v.cfg)!
+	mut z := vae_kl_unscale_latents(latents, &v.cfg)!
 	if v.weights.has_post_quant {
 		z, _, _ = vae_kl_conv2d(z, v.weights.post_quant_w, v.weights.post_quant_b, v.cfg.z_channels, lat_h, lat_w, v.cfg.z_channels, 1, 1, 1, 0)!
 	}
@@ -754,12 +754,12 @@ pub fn (v &AutoencoderKL) decode_f32(latents []f32, lat_w int, lat_h int) ![]f32
 	mid_ch := v.cfg.block_out_channels[v.cfg.block_out_channels.len - 1]
 	mut cur, mut ch_h, mut ch_w := vae_kl_conv2d(z, v.weights.dec_conv_in_w, v.weights.dec_conv_in_b, v.cfg.z_channels, lat_h, lat_w, mid_ch, 3, 3, 1, 1)!
 	mut cur_c := mid_ch
-	cur = vae_kl_run_resnet(cur, ch_h, ch_w, v.weights.dec_mid_res1, g, eps)!
-	cur = vae_kl_run_mid_attn(cur, ch_h, ch_w, v.weights.dec_mid_attn, g, eps)!
-	cur = vae_kl_run_resnet(cur, ch_h, ch_w, v.weights.dec_mid_res2, g, eps)!
+	cur = vae_kl_run_resnet(cur, ch_h, ch_w, &v.weights.dec_mid_res1, g, eps)!
+	cur = vae_kl_run_mid_attn(cur, ch_h, ch_w, &v.weights.dec_mid_attn, g, eps)!
+	cur = vae_kl_run_resnet(cur, ch_h, ch_w, &v.weights.dec_mid_res2, g, eps)!
 	for ub in v.weights.up_blocks {
 		for rn in ub.resnets {
-			cur = vae_kl_run_resnet(cur, ch_h, ch_w, rn, g, eps)!
+			cur = vae_kl_run_resnet(cur, ch_h, ch_w, &rn, g, eps)!
 			cur_c = rn.out_ch
 		}
 		if ub.has_upsample {

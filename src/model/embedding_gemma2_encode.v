@@ -125,6 +125,7 @@ pub fn eg2_attn_bidir_f32_host(q []f32, k []f32, v []f32, mask []u8, seq_len int
 	mut out := []f32{len: seq_len * n_heads * head_dim}
 	scale := f32(1.0) // Gemma 4 / EmbeddingGemma-2: q_norm/k_norm replace 1/sqrt(head_dim) scaling
 	kv_group := if n_kv_heads > 0 { n_heads / n_kv_heads } else { 1 }
+	mut scores := []f32{len: seq_len}
 
 	for qp := 0; qp < seq_len; qp++ {
 		if mask.len == seq_len && mask[qp] == 0 {
@@ -146,7 +147,10 @@ pub fn eg2_attn_bidir_f32_host(q []f32, k []f32, v []f32, mask []u8, seq_len int
 			o_base := q_base
 
 			mut max_sc := f32(-1e30)
-			mut scores := []f32{len: k_end - k_start, init: f32(-1e30)}
+			k_len := k_end - k_start
+			for si := 0; si < k_len; si++ {
+				scores[si] = f32(-1e30)
+			}
 			for kp := k_start; kp < k_end; kp++ {
 				if mask.len == seq_len && mask[kp] == 0 {
 					continue

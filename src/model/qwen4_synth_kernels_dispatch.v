@@ -189,7 +189,7 @@ pub mut:
 	k_target          f32 = f32(4.0)
 }
 
-pub fn dispatch_synth_kv(args SynthKvDispatchArgs, stream cuda.Stream) int {
+pub fn dispatch_synth_kv(args &SynthKvDispatchArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -278,7 +278,7 @@ pub fn dispatch_synth_kv(args SynthKvDispatchArgs, stream cuda.Stream) int {
 	return 0
 }
 
-pub fn dispatch_synth_gdn_ops(args SynthGdnOpsDispatchArgs, stream cuda.Stream) int {
+pub fn dispatch_synth_gdn_ops(args &SynthGdnOpsDispatchArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -387,7 +387,7 @@ pub fn dispatch_synth_gdn_ops(args SynthGdnOpsDispatchArgs, stream cuda.Stream) 
 	return 0
 }
 
-pub fn dispatch_synth_gemv_moe(args SynthGemvMoeDispatchArgs, stream cuda.Stream) int {
+pub fn dispatch_synth_gemv_moe(args &SynthGemvMoeDispatchArgs, stream cuda.Stream) int {
 	if args.mode <= 0 {
 		return 0
 	}
@@ -663,7 +663,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				if rem_ptr == unsafe { nil } || rem_bytes < need_sc {
 					return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for varbal quant (need=${need_sc} avail=${rem_bytes})')
 				}
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:          5
 					k_in:          k_f32
 					v_in:          v_f32
@@ -701,7 +701,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				if rc_zero != 0 {
 					return error('synth_kernels_step_dispatch(${codec}): memset_async(req_row_ptr) failed rc=${rc_zero}')
 				}
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:        6
 					q_in:        q_f32
 					k4_buf:      unsafe { &u8(m.kv_bufs.k_nvfp4) }
@@ -758,7 +758,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				if rem_ptr == unsafe { nil } || rem_bytes < need_sc {
 					return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for prerope compact (need=${need_sc} avail=${rem_bytes})')
 				}
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:          1
 					k_in:          k_f32
 					v_in:          v_f32
@@ -778,7 +778,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 					return error('synth_kernels_step_dispatch(${codec}): kv_compact_prerope_f32 failed rc=${rc}')
 				}
 			} else {
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:      2
 					k_inout:   k_f32
 					num_heads: i32(kv_heads)
@@ -807,7 +807,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 					'synth_kernels_step_dispatch(${codec}) k_buf')!
 				synth_cast_f16_to_f32_checked(m.act.k_buf, k_f32, t_elems, stream,
 					'synth_kernels_step_dispatch(${codec}) k_buf')!
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:       3
 					k_in:       k_f32
 					codes_i8:   unsafe { &i8(m.kv_bufs.k_nvfp4) }
@@ -819,7 +819,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 					return error('synth_kernels_step_dispatch(${codec}): kv_trellis_encode_i8 failed rc=${rc}')
 				}
 			} else {
-				rc := dispatch_synth_kv(SynthKvDispatchArgs{
+				rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 					mode:       4
 					codes_i8:   unsafe { &i8(m.kv_bufs.k_nvfp4) }
 					scales_f32: scales_f32
@@ -842,7 +842,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 			hash_bytes := u64(num_pgs) * 8
 			out_hashes := unsafe { &u64(moe_bump.alloc(hash_bytes)!) }
 			scratch_u64 := unsafe { &u64(moe_bump.alloc(hash_bytes)!) }
-			rc := dispatch_synth_kv(SynthKvDispatchArgs{
+			rc := dispatch_synth_kv(&SynthKvDispatchArgs{
 				mode:          8
 				page_data:     unsafe { &u8(m.kv_bufs.k_nvfp4) }
 				out_hashes:    out_hashes
@@ -889,7 +889,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
 				synth_cast_f16_to_f32_checked(m.act.gdn_a_buf, g_f32, gate_elems, stream,
 					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
-				rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+				rc := dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 					mode:       1
 					k:          k_f32
 					v:          v_f32
@@ -943,7 +943,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 					'synth_kernels_step_dispatch(${codec}) gdn_a_buf')!
 				synth_cast_f16_to_f32_checked(m.act.gdn_b_buf, beta_f32, gate_elems, stream,
 					'synth_kernels_step_dispatch(${codec}) gdn_b_buf')!
-				rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+				rc := dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 					mode:        2
 					q:           q_f32
 					k:           k_f32
@@ -976,7 +976,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 			out_f32 := unsafe { &f32(moe_bump.alloc(u64(mat_elems) * 4)!) }
 			synth_cast_f16_to_f32_checked(m.act.work_x, x_f32, mat_elems, stream,
 				'synth_kernels_step_dispatch(${codec}) work_x')!
-			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+			rc := dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 				mode:      8
 				x:         x_f32
 				out_f32:   out_f32
@@ -1005,7 +1005,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				'synth_kernels_step_dispatch(${codec}) residual')!
 			synth_cast_f16_to_f32_checked(m.act.normed, steer_f32, hidden_dim, stream,
 				'synth_kernels_step_dispatch(${codec}) normed')!
-			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+			rc := dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 				mode:       6
 				residual:   res_f32
 				steer_vec:  steer_f32
@@ -1032,7 +1032,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 			if layout.moe_scratch_len < need_sc {
 				return error('synth_kernels_step_dispatch(${codec}): insufficient moe_scratch for hist_topk (need=${need_sc} cap=${layout.moe_scratch_len})')
 			}
-			rc := dispatch_synth_gdn_ops(SynthGdnOpsDispatchArgs{
+			rc := dispatch_synth_gdn_ops(&SynthGdnOpsDispatchArgs{
 				mode:          7
 				scores:        unsafe { &f32(m.act.router_logits) }
 				out_f32:       m.act.d_expert_weights
@@ -1070,7 +1070,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				'synth_kernels_step_dispatch(${codec}) lm_head_w')!
 			synth_cast_f16_to_bf16_checked(m.act.normed, x_bf16, x_elems, stream,
 				'synth_kernels_step_dispatch(${codec}) normed')!
-			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+			rc := dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 				mode:    1
 				w_bf16:  w_bf16
 				x_bf16:  x_bf16
@@ -1089,7 +1089,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 				return error('synth_kernels_step_dispatch(${codec}): required MoE top8 buffers are nil')
 			}
 			n_exp := if dims.num_experts >= 8 { dims.num_experts } else { 8 }
-			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+			rc := dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 				mode:            14
 				logits_f32:      unsafe { &f32(m.act.router_logits) }
 				out_ids_i32:     m.act.d_expert_ids
@@ -1115,7 +1115,7 @@ pub fn (m &Qwen4ExpModel) synth_kernels_step_dispatch(rows int, seq_len int, is_
 			expert_offsets := unsafe { &i32(moe_bump.alloc(slot_bytes)!) }
 			bucket_max := unsafe { &i32(moe_bump.alloc(4)!) }
 			num_active := unsafe { &i32(moe_bump.alloc(4)!) }
-			rc := dispatch_synth_gemv_moe(SynthGemvMoeDispatchArgs{
+			rc := dispatch_synth_gemv_moe(&SynthGemvMoeDispatchArgs{
 				mode:           5
 				expert_ids:     m.act.d_expert_ids
 				sorted_experts: sorted_experts

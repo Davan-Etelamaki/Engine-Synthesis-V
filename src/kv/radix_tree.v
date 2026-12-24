@@ -588,7 +588,7 @@ pub fn (mut rt RadixTree) match_prefix_with_keys_u64(keys_u64 []u64, page_size i
 		photon_coarse_len:  best_photon_coarse
 	}
 	if rt.tier_pt != unsafe { nil } {
-		return rt.extend_match_with_tiers(base, radix_toks, page_size, rt.tier_pt)
+		return rt.extend_match_with_tiers(&base, radix_toks, page_size, rt.tier_pt)
 	}
 	return base
 }
@@ -704,17 +704,17 @@ pub fn (mut rt RadixTree) match_prefix_with_tiers(tokens []u32, page_size int, p
 		return rt.match_prefix_multimodal(tokens, []RadixImageSpan{}, page_size)
 	}
 	base := rt.match_prefix_vram_only(tokens, page_size)
-	return rt.extend_match_with_tiers(base, tokens, page_size, pt)
+	return rt.extend_match_with_tiers(&base, tokens, page_size, pt)
 }
 
-fn (rt &RadixTree) extend_match_with_tiers(base RadixPrefixMatch, tokens []u32, page_size int, pt &PageTable) RadixPrefixMatch {
+fn (rt &RadixTree) extend_match_with_tiers(base &RadixPrefixMatch, tokens []u32, page_size int, pt &PageTable) RadixPrefixMatch {
 	if pt == unsafe { nil } || page_size <= 0 || tokens.len < page_size {
-		return base
+		return *base
 	}
 	num_blocks := tokens.len / page_size
 	matched_blocks := base.page_ids.len
 	if matched_blocks >= num_blocks {
-		return base
+		return *base
 	}
 	salt := rt.salt_hash()
 	mut prev := salt
@@ -730,20 +730,17 @@ fn (rt &RadixTree) extend_match_with_tiers(base RadixPrefixMatch, tokens []u32, 
 			prev = chain_page_hash(prev, hash_token_block_salted(tokens[start..start + page_size], salt))
 		}
 	}
-	mut extra_hashes := []u64{}
+	mut extra_hashes := []u64{cap: num_blocks - matched_blocks}
 	for b := matched_blocks; b < num_blocks; b++ {
 		start := b * page_size
 		prev = chain_page_hash(prev, hash_token_block_salted(tokens[start..start + page_size], salt))
 		if !pt.has_offloaded_prefix_page(prev) {
 			break
 		}
-		if extra_hashes.cap == 0 {
-			extra_hashes = []u64{cap: num_blocks - matched_blocks}
-		}
 		extra_hashes << prev
 	}
 	if extra_hashes.len == 0 {
-		return base
+		return *base
 	}
 	total_blocks := matched_blocks + extra_hashes.len
 	mut page_ids := []int{cap: total_blocks}

@@ -15,13 +15,28 @@ pub fn (mut rt GpuMultiArchRuntime) set_preview_callback(preview_cb fn (string),
 	rt.preview_interval = if interval > 0 { interval } else { 0 }
 }
 
-// multi_validate_plan_features validates cross-pipeline feature knobs for arch.
-// PAG is supported for SD1.5, SDXL, SD3.5, FLUX.1, and FLUX.2; FLUX.3 Klein has no
-// attention-perturbation hook and fails closed.
+// multi_validate_plan_features validates cross-pipeline feature knobs for arch
+// and fails closed on genuinely unsupported arch/feature combinations.
 pub fn multi_validate_plan_features(arch DiffusionArch, plan &WorkflowPlan, use_pag bool) ! {
 	if !is_finite_f32(plan.token_merge_ratio) || plan.token_merge_ratio < f32(0.0)
 		|| plan.token_merge_ratio > f32(0.7) {
 		return error('generate_gpu: token_merge_ratio must be finite in [0.0, 0.7], got ${plan.token_merge_ratio}')
+	}
+	if plan.token_merge_ratio > f32(0.0) && arch in [.sd35, .flux1, .flux2, .flux3_klein] {
+		return error('generate_gpu: token_merge_ratio=${plan.token_merge_ratio} is not supported for ${arch.str()}')
+	}
+	if !spectral_balance_is_unity(plan.spectral_balance)
+		&& arch in [.sd35, .flux1, .flux2, .flux3_klein, .qwen_image_21, .qwen_image_v1] {
+		return error('generate_gpu: spectral_balance (FreeU) is only supported on UNet arches (sd15/sdxl), not ${arch.str()}')
+	}
+	if plan.clip_skip >= 2 && arch in [.flux3_klein, .qwen_image_21, .qwen_image_v1] {
+		return error('generate_gpu: clip_skip=${plan.clip_skip} is not supported for non-CLIP arch ${arch.str()}')
+	}
+	if plan.attn_backend != .fa3_bf16 && arch in [.sd15, .sdxl, .sd35, .flux1, .flux2, .flux3_klein] {
+		return error('generate_gpu: non-default attn_backend=${plan.attn_backend.str()} is not supported for ${arch.str()}')
+	}
+	if plan.use_hadamard && arch in [.sd15, .sdxl, .sd35, .flux1, .flux2, .flux3_klein] {
+		return error('generate_gpu: use_hadamard=true is not supported for ${arch.str()}')
 	}
 	if !is_finite_f32(plan.reference_guide.weight) || plan.reference_guide.weight < f32(0.0)
 		|| plan.reference_guide.weight > f32(1.0) {
@@ -31,6 +46,13 @@ pub fn multi_validate_plan_features(arch DiffusionArch, plan &WorkflowPlan, use_
 		|| plan.reference_guide.style_fidelity < f32(0.0)
 		|| plan.reference_guide.style_fidelity > f32(1.0) {
 		return error('generate_gpu: reference_guide.style_fidelity must be finite in [0.0, 1.0], got ${plan.reference_guide.style_fidelity}')
+	}
+	if arch in [.flux1, .flux2, .flux3_klein] {
+		for s_i, st in plan.stages {
+			if multi_has_active_controlnet(st.controlnets) {
+				return error('generate_gpu: ControlNet is not supported for ${arch.str()} (stage[${s_i}])')
+			}
+		}
 	}
 	if arch == .flux3_klein {
 		for s_i, st in plan.stages {
@@ -44,9 +66,50 @@ pub fn multi_validate_plan_features(arch DiffusionArch, plan &WorkflowPlan, use_
 	}
 }
 
+// validate_loaded_quant_mode fails closed when an explicit plan.quant_mode does not
+// match the precision actually resident in loaded backbone weights.
+fn validate_loaded_quant_mode(quant_mode string, w &GpuModelWeights, arch DiffusionArch) ! {
+	qm := quant_mode.trim_space().to_lower()
+	if qm.len == 0 || w == unsafe { nil } {
+		return
+	}
+	has_exl3 := w.exl3_layers.len > 0
+	has_svd := w.svdquant_layers.len > 0
+	mut has_fp8 := w.use_native_fp8_gemm
+	if !has_fp8 {
+		for _, tb in w.dense_tensors {
+			dt := tb.dtype.to_upper()
+			if dt.starts_with('F8_') || dt == 'FP8' {
+				has_fp8 = true
+				break
+			}
+		}
+	}
+	match qm {
+		'exl3' {
+			if !has_exl3 {
+				return error('generate_gpu: quant_mode=exl3 requested but loaded ${arch.str()} weights have no EXL3 layers')
+			}
+		}
+		'svdquant' {
+			if !has_svd {
+				return error('generate_gpu: quant_mode=svdquant requested but loaded ${arch.str()} weights have no SVDQuant layers')
+			}
+		}
+		'fp8' {
+			if !has_fp8 {
+				return error('generate_gpu: quant_mode=fp8 requested but loaded ${arch.str()} weights have no FP8 tensors')
+			}
+		}
+		else {
+			return error('generate_gpu: unsupported quant_mode=${quant_mode} for ${arch.str()}')
+		}
+	}
+}
+
 // multi_arch_supports_pag reports whether arch has a wired PAG attention perturbation hook.
 pub fn multi_arch_supports_pag(arch DiffusionArch) bool {
-	return arch in [.sdxl, .sd15, .sd35, .flux1, .flux2]
+	return arch in [.sdxl, .sd15, .sd35, .flux1, .flux2, .flux3_klein]
 }
 
 // multi_has_active_controlnet reports whether any enabled ControlNet unit has non-zero weight.
@@ -612,7 +675,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 			cfg := gen_cfg.sd35_cfg or { sd35_large_config() }
 			rt.fwd_arena.reset()
 			gpu_sd35_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-				GpuSd35ForwardParams{
+				&GpuSd35ForwardParams{
 					d_latent:        d_lat_bf16
 					width:           lat_w
 					height:          lat_h
@@ -635,7 +698,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 			cfg := gen_cfg.unet_cfg or { build_arch_unet_config(rt.arch)! }
 			rt.fwd_arena.reset()
 			gpu_unet_sd_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-				GpuSdUnetForwardParams{
+				&GpuSdUnetForwardParams{
 					d_latent:         d_lat_bf16
 					width:            lat_w
 					height:           lat_h
@@ -660,13 +723,10 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 				}, rt.stream)!
 		}
 		.flux3_klein {
-			if pag_perturb_mid {
-				return error('generate_gpu: guidance_mode=pag is not supported for flux3_klein')
-			}
 			cfg := gen_cfg.flux3_cfg or { flux3_klein_default_config() }
-			_ = gpu_flux3_klein_forward_into(mut rt.backbone_weights, &cfg, mut flux_scratch,
+			_ = gpu_flux3_klein_forward_into_ex(mut rt.backbone_weights, &cfg, mut flux_scratch,
 				d_lat_bf16, lat_h, lat_w, d_ctx, ctx_len, sigma, sigma_next, gen_cfg.loras_by_key,
-				d_out_bf16, d_nf, rt.stream)!
+				pag_perturb_mid, d_out_bf16, d_nf, rt.stream)!
 		}
 		.flux1, .flux2 {
 			cfg := gen_cfg.flux_cfg or { build_arch_flux_config(rt.arch, false)! }
@@ -772,13 +832,13 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 					use_ref_adain, control_units.len, pos_ctx_len, neg_ctx_len, use_pag, sampler,
 					plan.cache_mode, allow_graph, warm_bsz) {
 					gpu_sd35_graph_step(mut sd35_graph, &cfg, mut rt.backbone_weights,
-						mut rt.fwd_arena, 2, params_cond, d_neg_ctx, d_neg_pool, d_uncond_bf16,
+						mut rt.fwd_arena, 2, &params_cond, d_neg_ctx, d_neg_pool, d_uncond_bf16,
 						sd35_kv_uncond, rt.stream)!
 					return
 				}
 				rt.fwd_arena.reset()
 				gpu_sd35_forward_cfg_batched(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-					params_cond, d_neg_ctx, neg_ctx_len, d_neg_pool, d_uncond_bf16,
+					&params_cond, d_neg_ctx, neg_ctx_len, d_neg_pool, d_uncond_bf16,
 					sd35_kv_uncond, rt.stream)!
 				if pos_ctx_len == neg_ctx_len && !has_prompt_switch {
 					warmup.sd35_bsz2 = true
@@ -787,11 +847,11 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 			}
 			rt.fwd_arena.reset()
 			gpu_sd35_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-				params_cond, rt.stream)!
+				&params_cond, rt.stream)!
 			if need_cfg {
 				rt.fwd_arena.reset()
 				gpu_sd35_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-					GpuSd35ForwardParams{
+					&GpuSd35ForwardParams{
 						...params_cond
 						d_context: d_neg_ctx
 						txt_len:   neg_ctx_len
@@ -807,7 +867,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 				use_ref_adain) {
 				rt.fwd_arena.reset()
 				gpu_unet_forward_cfg_batched(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-					GpuSdUnetCfgBatchedParams{
+					&GpuSdUnetCfgBatchedParams{
 						d_latent:         d_lat_bf16
 						width:            lat_w
 						height:           lat_h
@@ -869,12 +929,12 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 				use_ref_adain, control_units.len, plan.token_merge_ratio, use_pag, sampler,
 				plan.cache_mode, allow_graph, warmup.unet_bsz1) {
 				gpu_unet_graph_step(mut unet_graph, &cfg, mut rt.backbone_weights,
-					mut rt.fwd_arena, params_pos, rt.stream)!
+					mut rt.fwd_arena, &params_pos, rt.stream)!
 				return
 			}
 			rt.fwd_arena.reset()
 			gpu_unet_sd_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-				params_pos, rt.stream)!
+				&params_pos, rt.stream)!
 			if !need_cfg && control_units.len == 0 && plan.token_merge_ratio == f32(0.0)
 				&& !has_prompt_switch && !use_regional {
 				warmup.unet_bsz1 = true
@@ -887,7 +947,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 				}
 				rt.fwd_arena.reset()
 				gpu_unet_sd_forward_with_scope(&cfg, mut rt.backbone_weights, mut rt.fwd_arena,
-					GpuSdUnetForwardParams{
+					&GpuSdUnetForwardParams{
 						...params_pos
 						d_context: d_neg_ctx
 						ctx_len:   neg_ctx_len

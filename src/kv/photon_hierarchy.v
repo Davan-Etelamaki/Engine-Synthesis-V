@@ -136,6 +136,6 @@ pub fn (h PhotonHierarchy) bandwidth_savings_ratio() f32 {
 	return f32(h.total_tokens) / f32(eff)
 }
 
-pub fn (h PhotonHierarchy) should_compress_prefill(seq_len int) bool {
+fn (h PhotonHierarchy) should_compress_prefill(seq_len int) bool {
 	return h.cfg.should_compress_at_layer(h.cfg.compress_after_layer, seq_len)
 }

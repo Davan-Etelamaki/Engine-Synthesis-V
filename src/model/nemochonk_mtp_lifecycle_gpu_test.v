@@ -249,7 +249,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 	}
 
 	// Case (a): prefill leaves pending_mtp_valid[0] == true at pos 3.
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -266,7 +266,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 	assert mdl.nc.pending_mtp_pos[0] == 3
 
 	// Decode step 1 with 0 drafts flushes pos 3 pre-decode and stashes pos 4 post-decode.
-	d1 := mdl.run_nemochonk_forward(ForwardBatch{
+	d1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(pf.next_tokens[0])]
 		positions:   [i32(4)]
 		slot_ids:    [i32(0)]
@@ -283,7 +283,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 	assert mdl.nc.pending_mtp_pos[0] == 4
 
 	// Case (b): consecutive 0-draft decode self-heals pos 4 -> invariant holds at len 6.
-	d2 := mdl.run_nemochonk_forward(ForwardBatch{
+	d2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(d1.next_tokens[0])]
 		positions:   [i32(5)]
 		slot_ids:    [i32(0)]
@@ -307,7 +307,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 
 	// After a stride=1 decode, the guarded draft call advances mtp_dsa_kv_lens to
 	// dsa_kv_lens and clears pending_mtp_valid.
-	d3 := mdl.run_nemochonk_forward(ForwardBatch{
+	d3 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(d2.next_tokens[0])]
 		positions:   [i32(6)]
 		slot_ids:    [i32(0)]
@@ -339,7 +339,7 @@ fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
 		}
 	}
 
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(5), 6, 7, 8]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -356,7 +356,7 @@ fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 4
 
 	// Case (c): <= 8-row verify partial accept (keep_n == 3) -> mtp_dsa_kv_lens == 6 == 7 - 1.
-	v1 := mdl.run_nemochonk_forward(ForwardBatch{
+	v1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [next0, drafts0[0], drafts0[1], u32(9)]
 		positions:     [i32(4), 5, 6, 7]
 		slot_ids:      [i32(0)]
@@ -379,7 +379,7 @@ fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
 	drafts1 := mdl.propose_nemochonk_mtp_draft(next1, 2, 0) or { panic(err) }
 	assert drafts1.len == 2
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 7
-	v2 := mdl.run_nemochonk_forward(ForwardBatch{
+	v2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [next1, drafts1[0], drafts1[1], u32(10)]
 		positions:     [i32(7), 8, 9, 10]
 		slot_ids:      [i32(0)]
@@ -399,7 +399,7 @@ fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
 
 	// Case (c) hole-jump guard: stale mtp_dsa_kv_lens (5 != base_pos 8) must NOT jump forward.
 	mdl.nc.mtp_dsa_kv_lens[0] = 5
-	v3 := mdl.run_nemochonk_forward(ForwardBatch{
+	v3 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(11), 12, 13, 14]
 		positions:     [i32(8), 9, 10, 11]
 		slot_ids:      [i32(0)]
@@ -428,7 +428,7 @@ fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
 		}
 	}
 
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 3, 5, 7]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -451,7 +451,7 @@ fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
 		big_toks[i] = u32((int(next0) + i) % 64)
 		big_pos[i] = i32(4 + i)
 	}
-	vbig := mdl.run_nemochonk_forward(ForwardBatch{
+	vbig := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     big_toks
 		positions:     big_pos
 		slot_ids:      [i32(0)]
@@ -470,7 +470,7 @@ fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
 	assert !mdl.nc.pending_mtp_valid[0]
 
 	// Subcase (e1): keep_end == 1 replay.
-	r1 := mdl.run_nemochonk_forward(ForwardBatch{
+	r1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     big_toks[..1].clone()
 		positions:     big_pos[..1].clone()
 		slot_ids:      [i32(0)]
@@ -493,7 +493,7 @@ fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
 	assert !mdl.nc.pending_mtp_valid[0]
 	assert mdl.nc.dsa_kv_lens[0] == 4
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 4
-	r3 := mdl.run_nemochonk_forward(ForwardBatch{
+	r3 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     big_toks[..3].clone()
 		positions:     big_pos[..3].clone()
 		slot_ids:      [i32(0)]
@@ -523,7 +523,7 @@ fn test_nemochonk_mtp_large_verify_full_accept_replay_gpu() {
 		}
 	}
 
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(2), 4, 6, 8]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -546,7 +546,7 @@ fn test_nemochonk_mtp_large_verify_full_accept_replay_gpu() {
 		big_toks[i] = u32((int(next0) + i) % 64)
 		big_pos[i] = i32(4 + i)
 	}
-	vbig := mdl.run_nemochonk_forward(ForwardBatch{
+	vbig := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     big_toks
 		positions:     big_pos
 		slot_ids:      [i32(0)]
@@ -582,7 +582,7 @@ fn test_nemochonk_mtp_large_verify_full_accept_replay_gpu() {
 		grow_pos[i] = i32(14 + i)
 	}
 	mdl.nc.mtp_dsa_kv_lens[0] = 11
-	vgrow := mdl.run_nemochonk_forward(ForwardBatch{
+	vgrow := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     grow_toks
 		positions:     grow_pos
 		slot_ids:      [i32(0)]
@@ -624,7 +624,7 @@ fn test_nemochonk_meta_cap_min_8_and_verify_buckets_gpu() {
 	mdl.resize_nemochonk_slots(4) or { panic(err) }
 	assert mdl.nc.max_slots == 4
 
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3]
 		positions:   [i32(0), 1, 2]
 		slot_ids:    [i32(0)]
@@ -647,7 +647,7 @@ fn test_nemochonk_meta_cap_min_8_and_verify_buckets_gpu() {
 			toks[t] = u32((base + t) % 64)
 			pos[t] = i32(base + t)
 		}
-		vr := mdl.run_nemochonk_forward(ForwardBatch{
+		vr := mdl.run_nemochonk_forward(&ForwardBatch{
 			token_ids:     toks
 			positions:     pos
 			slot_ids:      [i32(0)]
@@ -687,7 +687,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 	}
 
 	// Case (f1): prefill (pending_mtp_valid == true) -> stride>=2 verify (partial accept keep_n=2).
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(1), 2, 3, 4]
 		positions:     [i32(0), 1, 2, 3]
 		slot_ids:      [i32(0)]
@@ -710,7 +710,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 	assert mdl.nc.pending_mtp_pos[0] == 3
 
 	next0 := u32(pf.next_tokens[0])
-	v1 := mdl.run_nemochonk_forward(ForwardBatch{
+	v1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [next0, u32(10), u32(11), u32(12)]
 		positions:     [i32(4), 5, 6, 7]
 		slot_ids:      [i32(0)]
@@ -753,7 +753,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 	mut ssm_before := []u32{len: ssm_elems}
 	assert cuda.memcpy_sync(voidptr(ssm_before.data), voidptr(mdl.nc.gdp_ssm_state[0][0]),
 		u64(ssm_elems * 4), cuda.cuda_memcpy_device_to_host) == 0
-	v2 := mdl.run_nemochonk_forward(ForwardBatch{
+	v2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:           v2_toks
 		positions:           [i32(6), 7, 8]
 		slot_ids:            [i32(0)]
@@ -798,7 +798,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 	assert mdl.nc.mtp_desync_skips == 0
 
 	// Independent sequential stride=1 reference oracle on slot 1 for the exact same token sequence.
-	_ = mdl.run_nemochonk_forward(ForwardBatch{
+	_ = mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:      [u32(1), 2, 3, 4]
 		positions:      [i32(0), 1, 2, 3]
 		slot_ids:       [i32(1)]
@@ -810,7 +810,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 		rep_penalty:    1.0
 	}) or { panic(err) }
 	for step_t, tok in [next0, u32(10)] {
-		_ = mdl.run_nemochonk_forward(ForwardBatch{
+		_ = mdl.run_nemochonk_forward(&ForwardBatch{
 			token_ids:      [tok]
 			positions:      [i32(4 + step_t)]
 			slot_ids:       [i32(1)]
@@ -822,7 +822,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 		}) or { panic(err) }
 	}
 	for t, tok in v2_toks {
-		rr := mdl.run_nemochonk_forward(ForwardBatch{
+		rr := mdl.run_nemochonk_forward(&ForwardBatch{
 			token_ids:           [tok]
 			positions:           [i32(6 + t)]
 			slot_ids:            [i32(1)]
@@ -866,7 +866,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 	}
 
 	// Case (g): prefill two slots -> bsz=2 graphed decode -> bsz=1 MTP draft on both slots.
-	pf0 := mdl.run_nemochonk_forward(ForwardBatch{
+	pf0 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3]
 		positions:   [i32(0), 1, 2]
 		slot_ids:    [i32(0)]
@@ -876,7 +876,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 		top_p:       1.0
 		rep_penalty: 1.0
 	}) or { panic(err) }
-	pf1 := mdl.run_nemochonk_forward(ForwardBatch{
+	pf1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(4), 5, 6, 7]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(1)]
@@ -889,7 +889,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 	assert mdl.nc.dsa_kv_lens[0] == 3 && mdl.nc.mtp_dsa_kv_lens[0] == 2
 	assert mdl.nc.dsa_kv_lens[1] == 4 && mdl.nc.mtp_dsa_kv_lens[1] == 3
 
-	bd1 := mdl.run_nemochonk_forward(ForwardBatch{
+	bd1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(pf0.next_tokens[0]), u32(pf1.next_tokens[0])]
 		positions:   [i32(3), 4]
 		slot_ids:    [i32(0), 1]
@@ -906,7 +906,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 	assert mdl.nc.pending_mtp_valid[1] && mdl.nc.pending_mtp_pos[1] == 4
 
 	// Eager bsz=2 decode with logprobs + top_logprobs also preserves MTP invariant on both slots.
-	bd2 := mdl.run_nemochonk_forward(ForwardBatch{
+	bd2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(bd1.next_tokens[0]), u32(bd1.next_tokens[1])]
 		positions:     [i32(4), 5]
 		slot_ids:      [i32(0), 1]
@@ -936,7 +936,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 	for i := 0; i < img_emb.len; i++ {
 		img_emb[i] = nc_lc_f32_to_f16(0.02 * f32(i % 7))
 	}
-	vpf := mdl.run_nemochonk_forward(ForwardBatch{
+	vpf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), u32(999), u32(1000), u32(2)]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -954,7 +954,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 	assert vpf.next_tokens.len == 1
 	assert mdl.nc.dsa_kv_lens[0] == 4
 	assert mdl.nc.mtp_dsa_kv_lens[0] == 3
-	vv := mdl.run_nemochonk_forward(ForwardBatch{
+	vv := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(vpf.next_tokens[0]), u32(10)]
 		positions:     [i32(4), 5]
 		slot_ids:      [i32(0)]
@@ -990,7 +990,7 @@ fn test_nemochonk_max_slots_lt_stride_verify_graph_proj_keep_gpu() {
 	assert mdl.nc.max_slots == 6
 	assert nc_meta_cap(mdl.nc.max_slots) == nc_proj_keep_max_stride
 
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -1015,7 +1015,7 @@ fn test_nemochonk_max_slots_lt_stride_verify_graph_proj_keep_gpu() {
 		toks1[i] = u32((10 + i) % vocab)
 		pos1[i] = i32(4 + i)
 	}
-	vr1 := mdl.run_nemochonk_forward(ForwardBatch{
+	vr1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     toks1
 		positions:     pos1
 		slot_ids:      [i32(0)]
@@ -1059,7 +1059,7 @@ fn test_nemochonk_max_slots_lt_stride_verify_graph_proj_keep_gpu() {
 		toks2[i] = u32((20 + i) % vocab)
 		pos2[i] = i32(14 + i)
 	}
-	vr2 := mdl.run_nemochonk_forward(ForwardBatch{
+	vr2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     toks2
 		positions:     pos2
 		slot_ids:      [i32(0)]
@@ -1303,7 +1303,7 @@ fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
 			cuda.free_device(p)
 		}
 	}
-	pf := mdl.run_nemochonk_forward(ForwardBatch{
+	pf := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:   [u32(1), 2, 3, 4]
 		positions:   [i32(0), 1, 2, 3]
 		slot_ids:    [i32(0)]
@@ -1314,7 +1314,7 @@ fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
 		rep_penalty: 1.0
 	}) or { panic(err) }
 	// First verify: commit keep_n=2, then skip propose_nemochonk_mtp_draft (skip_mtp=true).
-	v1 := mdl.run_nemochonk_forward(ForwardBatch{
+	v1 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(pf.next_tokens[0]), 10, 11, 12]
 		positions:     [i32(4), 5, 6, 7]
 		slot_ids:      [i32(0)]
@@ -1329,7 +1329,7 @@ fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
 	assert mdl.nc.dsa_kv_lens[0] == 6 && mdl.nc.mtp_dsa_kv_lens[0] == 5
 	assert mdl.nc.pending_mtp_valid[0] && mdl.nc.pending_mtp_pos[0] == 5
 	// Next verify pass must flush pending_mtp_h before snapshot; commit keep_n=1 and skip again.
-	v2 := mdl.run_nemochonk_forward(ForwardBatch{
+	v2 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(v1.next_tokens[1]), 13, 14, 15]
 		positions:     [i32(6), 7, 8, 9]
 		slot_ids:      [i32(0)]
@@ -1346,7 +1346,7 @@ fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
 	assert mdl.nc.dsa_kv_lens[0] == 7 && mdl.nc.mtp_dsa_kv_lens[0] == 6
 	assert mdl.nc.pending_mtp_valid[0] && mdl.nc.pending_mtp_pos[0] == 6
 	// Third verify pass flushes pos 6; commit keep_n=3 then draft must stay fully synced.
-	v3 := mdl.run_nemochonk_forward(ForwardBatch{
+	v3 := mdl.run_nemochonk_forward(&ForwardBatch{
 		token_ids:     [u32(v2.next_tokens[0]), 16, 17, 18]
 		positions:     [i32(7), 8, 9, 10]
 		slot_ids:      [i32(0)]
@@ -1380,7 +1380,7 @@ fn test_nemochonk_verify_graph_16_grow_32_prefill_128_replay_16_gpu() {
 		}
 	}
 	vocab := mdl.manifest.cfg.vocab_size
-	make_batch := fn (tok0 u32, start int, n int, vocab_sz int, staged bool, prefill bool) ForwardBatch {
+	make_batch := fn (tok0 u32, start int, n int, vocab_sz int, staged bool, prefill bool) &ForwardBatch {
 		mut toks := []u32{len: n}
 		mut pos := []i32{len: n}
 		toks[0] = tok0
@@ -1389,7 +1389,7 @@ fn test_nemochonk_verify_graph_16_grow_32_prefill_128_replay_16_gpu() {
 			toks[i] = u32((start + i) % vocab_sz)
 			pos[i] = i32(start + i)
 		}
-		return ForwardBatch{
+		return &ForwardBatch{
 			token_ids:     toks
 			positions:     pos
 			slot_ids:      [i32(0)]

@@ -17,7 +17,7 @@ import substrate
 import sync
 import tokenizer
 
-fn apply_think_action(mut st JobForwardState, act cognition.ThinkingAction, tok_opt ?tokenizer.BpeTokenizer, mut extra []u32) bool {
+fn apply_think_action(mut st JobForwardState, act cognition.ThinkingAction, tok_opt ?&tokenizer.BpeTokenizer, mut extra []u32) bool {
 	match act {
 		.inject_soft_warn {
 			record_forced_intervention(mut st, st.decoded_tokens)
@@ -36,7 +36,7 @@ fn apply_think_action(mut st JobForwardState, act cognition.ThinkingAction, tok_
 	return false
 }
 
-fn resolve_guard_special_tokens(mut st JobForwardState, tok_opt ?tokenizer.BpeTokenizer) {
+fn resolve_guard_special_tokens(mut st JobForwardState, tok_opt ?&tokenizer.BpeTokenizer) {
 	if st.guard_toks_resolved {
 		return
 	}
@@ -152,7 +152,11 @@ pub fn flush_step_guards(mut st JobForwardState, tok_opt ?tokenizer.BpeTokenizer
 }
 
 pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted int, next_tok u32, step_lp f32, has_step_lp bool, tok_opt ?tokenizer.BpeTokenizer, mut extra []u32) bool {
-	resolve_guard_special_tokens(mut st, tok_opt)
+	if tk := tok_opt {
+		resolve_guard_special_tokens(mut st, &tk)
+	} else {
+		resolve_guard_special_tokens(mut st, none)
+	}
 	lim := if accepted > 0 && accepted <= draft_toks.len { accepted } else { 0 }
 	total := lim + 1
 	for idx := 0; idx < total; idx++ {
@@ -205,7 +209,8 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			}
 			think_act := st.think_ctrl.observe_token_with_signals(tok_s, !is_bonus || accepted > 0,
 				sig_conf, has_sig_conf, sig_nll, sig_nll_ok)
-			if apply_think_action(mut st, think_act, tok_opt, mut extra) { return true }
+			tok_ref := if tk := tok_opt { ?&tokenizer.BpeTokenizer(&tk) } else { ?&tokenizer.BpeTokenizer(none) }
+			if apply_think_action(mut st, think_act, tok_ref, mut extra) { return true }
 		} else {
 			if st.loop_pending_toks.cap < 32 {
 				mut buf := []u32{cap: 32}
@@ -297,7 +302,7 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 	return false
 }
 
-fn lookup_or_encode_ff_tokens(mut fs LiveForwardState, ff string, tok_opt ?tokenizer.BpeTokenizer) []u32 {
+fn lookup_or_encode_ff_tokens(mut fs LiveForwardState, ff string, tok_opt ?&tokenizer.BpeTokenizer) []u32 {
 	fs.mu.@lock()
 	cached := fs.ff_tok_cache[ff] or { []u32{} }
 	fs.mu.unlock()
@@ -548,7 +553,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	} else {
 		-1
 	}
-	mut stop_ids := resolve_stop_tokens_from_tok_and_eos(tok_opt, model_eos_id)
+	tok_ref := if tk := tok_opt {
+		?&tokenizer.BpeTokenizer(&tokenizer.BpeTokenizer{
+			...tk
+		})
+	} else {
+		?&tokenizer.BpeTokenizer(none)
+	}
+	mut stop_ids := resolve_stop_tokens_from_tok_and_eos(tok_ref, model_eos_id)
 	if cfg.model_dir.len > 0 {
 		gen_cfg := tokenizer.load_generation_config(cfg.model_dir)
 		for eid in gen_cfg.eos_token_ids {
@@ -777,7 +789,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	mut sched_ptr := &sched
 	mut draft_windows_val := &DraftWindowRuntime{ mu: sync.new_mutex() }
 	if opts.model != unsafe { nil } {
-		if dw := new_draft_window_runtime(opts.model, cfg, sched.gdn_mgr.max_slots) {
+		if dw := new_draft_window_runtime(opts.model, &cfg, sched.gdn_mgr.max_slots) {
 			draft_windows_val = dw
 			fwd_state.draft_windows = draft_windows_val
 		} else {
@@ -797,9 +809,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		// snapshot taken at its own top (I2: knobs never tear mid-step).
 		cs_ref := &cfg_store
 		mut sched_ref_fwd := sched_ptr
-		fwd := build_single_forward_fn(mdl, mut pt_ref, sched_ref_fwd, fwd_state, metrics_ptr, kernel_watchdog, expert_heat, expert_heat_map, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie)
+		fwd := build_single_forward_fn(mdl, mut pt_ref, sched_ref_fwd, fwd_state, metrics_ptr, kernel_watchdog, expert_heat, expert_heat_map, cancel_pipe, cs_ref, is_dry, stop_ids, tok_ref, vocab_strs, vocab_sig, vocab_trie)
 		sched.set_forward_fn(fwd)
-		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, expert_heat_map, metrics_ptr, tel_bus, disk_ptr, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, fwd)
+		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, expert_heat_map, metrics_ptr, tel_bus, disk_ptr, cancel_pipe, cs_ref, is_dry, stop_ids, tok_ref, fwd)
 		sched.set_forward_batch_fn(fwd_batch)
 	}
 	mut h_ret := Handler{

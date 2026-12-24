@@ -324,7 +324,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	// Warm CUDA / cuBLAS handles before strict 0-byte VRAM leak check.
 	mut ukv_scope := GpuBufScope{}
 	defer { ukv_scope.free_all() }
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lats[0]
 		width:       4
 		height:      4
@@ -344,7 +344,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	mut kv_cache := GpuUnetCrossKvCache{}
 	for si, sigma in sigmas {
 		sf := f32(si) / f32(sigmas.len - 1)
-		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, GpuSdUnetForwardParams{
+		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, &GpuSdUnetForwardParams{
 			d_latent:    d_lats[si]
 			width:       4
 			height:      4
@@ -359,7 +359,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 		}, stream) or { panic(err) }
 		got_unc := ukv_download_bf16_buf(d_out_uncached, lat_elems, stream)
 
-		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, GpuSdUnetForwardParams{
+		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, &GpuSdUnetForwardParams{
 			d_latent:    d_lats[si]
 			width:       4
 			height:      4
@@ -384,7 +384,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 
 	// Negative control: reusing a bound cache with a different d_context must fail fast.
 	mut mismatch_err := false
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lats[0]
 		width:       4
 		height:      4
@@ -412,7 +412,7 @@ fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
 	assert cuda.stream_synchronize(stream) == 0
 	ref_cpu := sd_unet_forward(&sdxl_pipe, host_lats[0], 4, 4, sigmas[0], ctx, ctx_len,
 		pooled, micro, [], [], [][]f32{}, 8, 8, 0.0) or { panic(err) }
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut ukv_scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lats[0]
 		width:       4
 		height:      4

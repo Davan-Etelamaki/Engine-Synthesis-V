@@ -795,7 +795,7 @@ fn add_start_value_bits(mut m [4]u64, can_push bool) {
 }
 
 @[inline]
-fn add_post_value_delim_bits(mut m [4]u64, fsm JsonGrammarFsm) {
+fn add_post_value_delim_bits(mut m [4]u64, fsm &JsonGrammarFsm) {
 	add_json_ws_bits(mut m)
 	if fsm.depth > 0 {
 		set_byte_bit(mut m, `,`)
@@ -867,7 +867,7 @@ pub fn json_fsm_allowed_bytes(fsm JsonGrammarFsm) [4]u64 {
 			set_byte_bit(mut m, `-`)
 		}
 		if fsm.num.can_end() {
-			add_post_value_delim_bits(mut m, fsm)
+			add_post_value_delim_bits(mut m, &fsm)
 		}
 		return m
 	}
@@ -878,7 +878,7 @@ pub fn json_fsm_allowed_bytes(fsm JsonGrammarFsm) [4]u64 {
 			set_byte_bit(mut m, target[fsm.lit_pos])
 			return m
 		}
-		add_post_value_delim_bits(mut m, fsm)
+		add_post_value_delim_bits(mut m, &fsm)
 		return m
 	}
 
@@ -935,13 +935,13 @@ mut:
 	count int
 }
 
-fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm JsonGrammarFsm, mut mask VocabBitmask, mut visited TrieVisitCounter) {
+fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm &JsonGrammarFsm, mut mask VocabBitmask, mut visited TrieVisitCounter) {
 	visited.count++
 	node := t.nodes[node_idx]
 	for ti := node.token_start; ti < node.token_end; ti++ {
 		mask.set_allowed(int(t.token_ids[ti]))
 	}
-	allowed := json_fsm_allowed_bytes(fsm)
+	allowed := json_fsm_allowed_bytes(*fsm)
 	inter := t.intersect_byte_mask(node_idx, allowed)
 	for w := 0; w < 4; w++ {
 		mut word := inter[w]
@@ -953,9 +953,9 @@ fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm JsonGrammarFsm, mut 
 			if child_idx < 0 {
 				continue
 			}
-			mut next_fsm := fsm
+			mut next_fsm := *fsm
 			if next_fsm.feed_byte(b) {
-				t.dfs_json_mask(child_idx, next_fsm, mut mask, mut visited)
+				t.dfs_json_mask(child_idx, &next_fsm, mut mask, mut visited)
 			}
 		}
 	}
@@ -969,7 +969,7 @@ pub fn (t &TokenizerPrefixTree) compile_json_mask_trie(fsm JsonGrammarFsm) (Voca
 		return mask, 0
 	}
 	mut visited := TrieVisitCounter{}
-	t.dfs_json_mask(0, fsm, mut mask, mut visited)
+	t.dfs_json_mask(0, &fsm, mut mask, mut visited)
 	return mask, visited.count
 }
 

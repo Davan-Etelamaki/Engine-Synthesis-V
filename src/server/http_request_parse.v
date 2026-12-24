@@ -41,19 +41,34 @@ fn parse_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
 	return out
 }
 
+const image_detail_low_max_pixels = 512 * 512
+
 pub struct MediaAttachment {
 pub:
 	kind       string // 'image' | 'video'
 	url        string
 	frame_urls []string
 	fps        f32 = 2.0
+	detail     string
+}
+
+fn parse_image_detail_opt(m map[string]json2.Any, fallback string) string {
+	if dv := m['detail'] {
+		d := dv.str().trim_space().to_lower()
+		if d in ['low', 'high', 'auto'] {
+			return d
+		}
+	}
+	return fallback
 }
 
 fn parse_video_fps_opt(m map[string]json2.Any, default_fps f32) f32 {
-	if fv := m['fps'] {
-		v := f32(fv.f64())
-		if v > 0.0 && v <= 60.0 {
-			return v
+	for k in ['fps', 'video_fps'] {
+		if fv := m[k] {
+			v := f32(fv.f64())
+			if v > 0.0 && v <= 60.0 {
+				return v
+			}
 		}
 	}
 	return default_fps
@@ -82,56 +97,31 @@ fn extract_frame_url_list(arr []json2.Any) []string {
 }
 
 fn extract_media_attachment(pm map[string]json2.Any) ?MediaAttachment {
+	return extract_media_attachment_with_fps(pm, f32(2.0))
+}
+
+fn extract_media_attachment_with_fps(pm map[string]json2.Any, default_fps f32) ?MediaAttachment {
 	ptype := (pm['type'] or { json2.Any('') }).str().trim_space().to_lower()
+	top_detail := parse_image_detail_opt(pm, '')
 	match ptype {
-		'image_url' {
+		'image_url', 'input_image' {
 			if iu := pm['image_url'] {
 				match iu {
 					string {
-						return MediaAttachment{
-							kind: 'image'
-							url:  iu.trim_space()
-						}
+						return MediaAttachment{ kind: 'image', url: iu.trim_space(), detail: top_detail }
 					}
 					map[string]json2.Any {
 						return MediaAttachment{
-							kind: 'image'
-							url:  (iu['url'] or { json2.Any('') }).str().trim_space()
+							kind:   'image'
+							url:    (iu['url'] or { json2.Any('') }).str().trim_space()
+							detail: parse_image_detail_opt(iu, top_detail)
 						}
 					}
 					else {}
 				}
 			}
 			if u := pm['url'] {
-				return MediaAttachment{
-					kind: 'image'
-					url:  u.str().trim_space()
-				}
-			}
-		}
-		'input_image' {
-			if iu := pm['image_url'] {
-				match iu {
-					string {
-						return MediaAttachment{
-							kind: 'image'
-							url:  iu.trim_space()
-						}
-					}
-					map[string]json2.Any {
-						return MediaAttachment{
-							kind: 'image'
-							url:  (iu['url'] or { json2.Any('') }).str().trim_space()
-						}
-					}
-					else {}
-				}
-			}
-			if u := pm['url'] {
-				return MediaAttachment{
-					kind: 'image'
-					url:  u.str().trim_space()
-				}
+				return MediaAttachment{ kind: 'image', url: u.str().trim_space(), detail: top_detail }
 			}
 		}
 		'image' {
@@ -142,47 +132,34 @@ fn extract_media_attachment(pm map[string]json2.Any) ?MediaAttachment {
 					mt := (sm['media_type'] or { json2.Any('image/png') }).str().trim_space()
 					data := (sm['data'] or { json2.Any('') }).str().trim_space()
 					return MediaAttachment{
-						kind: 'image'
-						url:  if data.len > 0 {
-							'data:${mt};base64,${data}'
-						} else {
-							'data:${mt};base64,'
-						}
+						kind:   'image'
+						url:    if data.len > 0 { 'data:${mt};base64,${data}' } else { 'data:${mt};base64,' }
+						detail: top_detail
 					}
 				}
 				if stype == 'url' {
-					return MediaAttachment{
-						kind: 'image'
-						url:  (sm['url'] or { json2.Any('') }).str().trim_space()
-					}
+					return MediaAttachment{ kind: 'image', url: (sm['url'] or { json2.Any('') }).str().trim_space(), detail: top_detail }
 				}
 			}
 			if iu := pm['image_url'] {
 				match iu {
-					string {
-						return MediaAttachment{
-							kind: 'image'
-							url:  iu.trim_space()
-						}
-					}
+					string { return MediaAttachment{ kind: 'image', url: iu.trim_space(), detail: top_detail } }
 					map[string]json2.Any {
 						return MediaAttachment{
-							kind: 'image'
-							url:  (iu['url'] or { json2.Any('') }).str().trim_space()
+							kind:   'image'
+							url:    (iu['url'] or { json2.Any('') }).str().trim_space()
+							detail: parse_image_detail_opt(iu, top_detail)
 						}
 					}
 					else {}
 				}
 			}
 			if u := pm['url'] {
-				return MediaAttachment{
-					kind: 'image'
-					url:  u.str().trim_space()
-				}
+				return MediaAttachment{ kind: 'image', url: u.str().trim_space(), detail: top_detail }
 			}
 		}
 		'video_url', 'input_video', 'video' {
-			top_fps := parse_video_fps_opt(pm, f32(2.0))
+			top_fps := parse_video_fps_opt(pm, default_fps)
 			if v_any := pm['video'] {
 				match v_any {
 					[]json2.Any {
@@ -279,6 +256,11 @@ fn extract_media_attachment(pm map[string]json2.Any) ?MediaAttachment {
 	return none
 }
 
+fn is_audio_content_part_type(ptype string) bool {
+	p := ptype.trim_space().to_lower()
+	return p == 'audio_url' || p == 'input_audio' || p == 'audio'
+}
+
 fn is_media_content_part_type(ptype string) bool {
 	p := ptype.trim_space().to_lower()
 	return p == 'image_url' || p == 'input_image' || p == 'image' || p == 'video_url'
@@ -295,6 +277,7 @@ pub fn json_any_non_null_str(val json2.Any) string {
 }
 
 fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment) {
+	req_video_fps := parse_video_fps_opt(req_map, f32(2.0))
 	msgs_any := (req_map['messages'] or { json2.Any([]json2.Any{}) }).as_array()
 	mut msgs := []tokenizer.ChatMessage{cap: msgs_any.len}
 	mut media := []MediaAttachment{}
@@ -340,7 +323,9 @@ fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tokeniz
 								ptype := (pm['type'] or { json2.Any('text') }).str()
 								if ptype == 'text' || ptype == 'input_text' {
 									csb.write_string(sanitize_utf8((pm['text'] or { json2.Any('') }).str()))
-								} else if att := extract_media_attachment(pm) {
+								} else if is_audio_content_part_type(ptype) {
+									return error('unsupported_feature: audio input (${ptype}) is not supported')
+								} else if att := extract_media_attachment_with_fps(pm, req_video_fps) {
 									multimodal.validate_media_role(role)!
 									midx := media.len
 									media << att
@@ -401,7 +386,7 @@ fn parse_messages(req_map map[string]json2.Any) []tokenizer.ChatMessage {
 	return msgs
 }
 
-pub fn build_image_tokens_and_spans(enc multimodal.EncodedImageTokens, v_start u32, v_end u32, merge int, is_pixtral bool, img_break u32, base_pos int) ([]u32, []model.ImageEmbedSpan) {
+pub fn build_image_tokens_and_spans(enc &multimodal.EncodedImageTokens, v_start u32, v_end u32, merge int, is_pixtral bool, img_break u32, base_pos int) ([]u32, []model.ImageEmbedSpan) {
 	mut out_ids := []u32{}
 	mut spans := []model.ImageEmbedSpan{}
 	if v_start != 0 {
@@ -492,7 +477,7 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 				if f_idx < venc.timestamp_tags.len && venc.timestamp_tags[f_idx].len > 0 {
 					out_ids << h.encode_prompt(venc.timestamp_tags[f_idx])
 				}
-				frame_ids, frame_spans := build_image_tokens_and_spans(frame, v_start, v_end, merge, is_pixtral, img_break, out_ids.len)
+				frame_ids, frame_spans := build_image_tokens_and_spans(&frame, v_start, v_end, merge, is_pixtral, img_break, out_ids.len)
 				out_ids << frame_ids
 				spans << frame_spans
 			}
@@ -501,11 +486,42 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 			// embedding + SHA-256 cache entry itself (insert_embeds_with_sha256). Raw-cache
 			// insertion is intentionally not required here: it duplicated the base64
 			// fetch/decode and made auxiliary cache capacity a fatal request error.
-			enc := h.opts.model.encode_image_url(att.url)!
+			mut prev_max_px := 0
+			mut adjusted_px := false
+			if att.detail == 'low' && h.opts.model.vision_enc != unsafe { nil } {
+				prev_max_px = h.opts.model.vision_enc.vcfg.max_pixels
+				low_cap := if h.opts.model.vision_enc.vcfg.min_pixels > image_detail_low_max_pixels {
+					h.opts.model.vision_enc.vcfg.min_pixels
+				} else {
+					image_detail_low_max_pixels
+				}
+				if prev_max_px == 0 || prev_max_px > low_cap {
+					unsafe {
+						mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
+						*px_ptr = low_cap
+					}
+					adjusted_px = true
+				}
+			}
+			enc := h.opts.model.encode_image_url(att.url) or {
+				if adjusted_px && h.opts.model.vision_enc != unsafe { nil } {
+					unsafe {
+						mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
+						*px_ptr = prev_max_px
+					}
+				}
+				return err
+			}
+			if adjusted_px && h.opts.model.vision_enc != unsafe { nil } {
+				unsafe {
+					mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
+					*px_ptr = prev_max_px
+				}
+			}
 			if h.kernel_watchdog != unsafe { nil } {
 				h.kernel_watchdog.record_vision_call()
 			}
-			img_ids, img_spans := build_image_tokens_and_spans(enc, v_start, v_end, merge, is_pixtral, img_break, out_ids.len)
+			img_ids, img_spans := build_image_tokens_and_spans(&enc, v_start, v_end, merge, is_pixtral, img_break, out_ids.len)
 			out_ids << img_ids
 			spans << img_spans
 		}
@@ -520,7 +536,7 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 	return out_ids, spans
 }
 
-fn extract_grammar_spec(req_map map[string]json2.Any) string {
+fn extract_grammar_spec(req_map map[string]json2.Any) !string {
 	if g := req_map['grammar'] {
 		s := g.str().trim_space()
 		if s.len > 0 {
@@ -546,7 +562,7 @@ fn extract_grammar_spec(req_map map[string]json2.Any) string {
 	if gr := req_map['guided_regex'] {
 		s := gr.str().trim_space()
 		if s.len > 0 {
-			return 'root ::= ${jstr(s)}'
+			return cognition.regex_to_gbnf(s)!
 		}
 	}
 	if so := req_map['structured_outputs'] {
@@ -570,7 +586,7 @@ fn extract_grammar_spec(req_map map[string]json2.Any) string {
 		if sr := sm['regex'] {
 			s := sr.str().trim_space()
 			if s.len > 0 {
-				return 'root ::= ${jstr(s)}'
+				return cognition.regex_to_gbnf(s)!
 			}
 		}
 	}
@@ -789,6 +805,38 @@ fn parse_logit_bias(req_map map[string]json2.Any) map[int]f32 {
 	return out
 }
 
+fn (h &Handler) parse_logit_bias_with_text(req_map map[string]json2.Any) map[int]f32 {
+	mut out := parse_logit_bias(req_map)
+	if h.vocab_strs.len == 0 {
+		return out
+	}
+	if lb := req_map['logit_bias'] {
+		mut text_bias := map[string]f32{}
+		for k, v in lb.as_map() {
+			ks := k.trim_space()
+			if ks.len == 0 {
+				continue
+			}
+			mut all_digits := true
+			for ch in ks.bytes() {
+				if ch < `0` || ch > `9` {
+					all_digits = false
+					break
+				}
+			}
+			if !all_digits {
+				text_bias[ks] = v.f32()
+			}
+		}
+		if text_bias.len > 0 {
+			for rb in cognition.resolve_text_logit_bias(text_bias, h.vocab_strs, f32(100.0)) {
+				out[rb.token_id] = rb.bias
+			}
+		}
+	}
+	return out
+}
+
 fn parse_logprobs_opts(req_map map[string]json2.Any) (bool, int) {
 	mut want := false
 	mut top_n := 0
@@ -900,7 +948,7 @@ fn parse_decode_mode_opt(req_map map[string]json2.Any) !string {
 }
 
 fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int) !RequestForwardExtras {
-	_ = parse_decode_mode_opt(req_map)!
+	decode_mode := parse_decode_mode_opt(req_map)!
 	mut min_toks := 0
 	if mv := req_map['min_tokens'] {
 		if !(mv is json2.Null) {
@@ -978,7 +1026,7 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 			}
 		}
 	}
-	grammar_src := extract_grammar_spec(req_map)
+	grammar_src := extract_grammar_spec(req_map)!
 	prompt_lp_n := parse_prompt_logprobs_opt(req_map)
 	ret_prog := parse_return_progress_opt(req_map, '')
 	ret_tim := parse_timings_opt(req_map)
@@ -991,6 +1039,7 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 		min_tokens:             min_toks
 		n_branches:             n_branches
 		best_of:                best_of
+		decode_mode:            decode_mode
 		thinking_budget_tokens: think_budget
 		reasoning_effort:       effort
 		grammar_src:            grammar_src
@@ -1004,7 +1053,7 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 	}
 }
 
-fn (mut h Handler) compute_budget_for_request(prompt_toks int, params cognition.SamplerParams, enable_thinking bool, extras RequestForwardExtras) scheduler.RequestContextBudget {
+fn (mut h Handler) compute_budget_for_request(prompt_toks int, params &cognition.SamplerParams, enable_thinking bool, extras &RequestForwardExtras) scheduler.RequestContextBudget {
 	cfg := h.cfg_store.snapshot()
 	return scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
 		prompt_tokens:          prompt_toks
@@ -1029,8 +1078,8 @@ fn with_budget_headers(resp http.Response, budget scheduler.RequestContextBudget
 		return resp
 	}
 	mut r := resp
-	r.header.set_custom('X-ESV-Max-Context-Tokens', budget.max_context_tokens.str()) or {}
-	r.header.set_custom('X-ESV-Reserved-Pages', budget.reserved_pages.str()) or {}
+	header_set_custom_logged(mut r.header, 'X-ESV-Max-Context-Tokens', budget.max_context_tokens.str())
+	header_set_custom_logged(mut r.header, 'X-ESV-Reserved-Pages', budget.reserved_pages.str())
 	return r
 }
 
@@ -1043,7 +1092,7 @@ fn with_step_header(resp http.Response, esv_step int) http.Response {
 		return resp
 	}
 	mut r := resp
-	r.header.set_custom('x-esv-step-index', esv_step.str()) or {}
+	header_set_custom_logged(mut r.header, 'x-esv-step-index', esv_step.str())
 	return r
 }
 
@@ -1054,9 +1103,7 @@ fn (mut h Handler) next_req_id(prefix string) string {
 
 // guest_header_requested reports an explicit x-es-guest client header on a live request.
 fn guest_header_requested(req http.Request) bool {
-	raw := (req.header.get_custom('x-es-guest') or {
-		req.header.get_custom('X-Es-Guest') or { '' }
-	}).trim_space().to_lower()
+	raw := header_get_custom_any(req.header, ['x-es-guest', 'X-Es-Guest']).trim_space().to_lower()
 	return raw == '1' || raw == 'true' || raw == 'yes'
 }
 
@@ -1232,7 +1279,7 @@ fn (mut h Handler) release_multimodal_request_rows(req_id u64) {
 
 // register_pinned_sys_pages stores the live prompt's leading system-prompt KV pages in
 // the PageTable sys stash keyed by the caller's session stash key.
-fn (mut h Handler) register_pinned_sys_pages(job_id int, prompt_ids []u32, extras RequestForwardExtras) {
+fn (mut h Handler) register_pinned_sys_pages(job_id int, prompt_ids []u32, extras &RequestForwardExtras) {
 	if job_id < 0 || extras.sys_stash_key.len == 0 || extras.sys_prompt_tokens <= 0
 		|| h.pt == unsafe { nil } {
 		return
@@ -1378,9 +1425,7 @@ pub fn validate_localhost_origin_csrf(req http.Request, bound_is_loopback bool) 
 	if !bound_is_loopback {
 		return
 	}
-	origin_raw := (req.header.get_custom('origin') or {
-		req.header.get_custom('Origin') or { '' }
-	}).trim_space()
+	origin_raw := header_get_custom_any(req.header, ['origin', 'Origin']).trim_space()
 	if origin_raw.len > 0 {
 		ol := origin_raw.to_lower()
 		if ol == 'null' {
@@ -1432,9 +1477,7 @@ pub fn validate_localhost_origin_csrf(req http.Request, bound_is_loopback bool) 
 			return error('csrf_origin_blocked: non-loopback Origin rejected on localhost endpoint')
 		}
 	}
-	sfs := (req.header.get_custom('sec-fetch-site') or {
-		req.header.get_custom('Sec-Fetch-Site') or { '' }
-	}).trim_space().to_lower()
+	sfs := header_get_custom_any(req.header, ['sec-fetch-site', 'Sec-Fetch-Site']).trim_space().to_lower()
 	if sfs == 'cross-site' && req.method in [.post, .put, .delete, .patch] {
 		return error('csrf_origin_blocked: cross-site Sec-Fetch-Site rejected on localhost mutating endpoint')
 	}

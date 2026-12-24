@@ -925,13 +925,15 @@ pub fn load_embedding_gemma2(model_dir string) !EmbeddingGemma2Engine {
 		loaded_tensor_count:  text_locs.len
 	}
 
+	empty_f32 := []f32{}
+	default_scalar := [f32(1.0)]
 	for l := 0; l < eg2_layers; l++ {
 		pfx := 'layers.' + l.str() + '.'
 		hdim := eg2_head_dim(l)
 		n_kv := eg2_num_kv_heads(l)
 		q_dim := 4 * hdim
 		kv_dim := n_kv * hdim
-		scalar_vec := eg2_load_tensor_f32(&manifest, pfx + 'layer_scalar') or { [f32(1.0)] }
+		scalar_vec := eg2_load_tensor_f32(&manifest, pfx + 'layer_scalar') or { default_scalar }
 
 		exl3_q := eg2_try_load_exl3_linear(&manifest, pfx + 'self_attn.q_proj', eg2_hidden_size, q_dim)
 		exl3_k := eg2_try_load_exl3_linear(&manifest, pfx + 'self_attn.k_proj', eg2_hidden_size, kv_dim)
@@ -944,16 +946,16 @@ pub fn load_embedding_gemma2(model_dir string) !EmbeddingGemma2Engine {
 		exl3_pp := eg2_try_load_exl3_linear(&manifest, pfx + 'ple_block.per_layer_projection', eg2_hidden_size, eg2_hidden_size)
 		exl3_pm := eg2_try_load_exl3_linear(&manifest, pfx + 'ple_block.model_projection', eg2_hidden_size, eg2_hidden_size)
 
-		q_dense := if exl3_q != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.q_proj.weight')! }
-		k_dense := if exl3_k != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.k_proj.weight')! }
-		v_dense := if exl3_v != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.v_proj.weight')! }
-		o_dense := if exl3_o != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.o_proj.weight')! }
-		gate_dense := if exl3_gate != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.gate_proj.weight')! }
-		up_dense := if exl3_up != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.up_proj.weight')! }
-		down_dense := if exl3_down != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.down_proj.weight')! }
-		ple_gate := if exl3_pg != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'ple_block.per_layer_input_gate.weight') or { []f32{} } }
-		ple_proj := if exl3_pp != none { []f32{} } else { eg2_load_tensor_f32(&manifest, pfx + 'ple_block.per_layer_projection.weight') or { []f32{} } }
-		ple_post := eg2_load_norm_f32(&manifest, pfx + 'ple_block.post_per_layer_input_norm.weight') or { []f32{} }
+		q_dense := if exl3_q != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.q_proj.weight')! }
+		k_dense := if exl3_k != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.k_proj.weight')! }
+		v_dense := if exl3_v != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.v_proj.weight')! }
+		o_dense := if exl3_o != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'self_attn.o_proj.weight')! }
+		gate_dense := if exl3_gate != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.gate_proj.weight')! }
+		up_dense := if exl3_up != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.up_proj.weight')! }
+		down_dense := if exl3_down != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'mlp.down_proj.weight')! }
+		ple_gate := if exl3_pg != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'ple_block.per_layer_input_gate.weight') or { empty_f32 } }
+		ple_proj := if exl3_pp != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'ple_block.per_layer_projection.weight') or { empty_f32 } }
+		ple_post := eg2_load_norm_f32(&manifest, pfx + 'ple_block.post_per_layer_input_norm.weight') or { empty_f32 }
 
 		eng.layers << Eg2LayerWeights{
 			input_layernorm:            eg2_load_norm_f32(&manifest, pfx + 'input_layernorm.weight')!

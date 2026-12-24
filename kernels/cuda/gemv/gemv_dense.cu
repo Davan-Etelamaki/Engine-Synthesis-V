@@ -369,25 +369,27 @@ void gemv_dense_f16_mr_kernel(
             const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
             const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
             const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+            const uint4* x_ptr = reinterpret_cast<const uint4*>(x) + kv;
             #pragma unroll
             for (int r = 0; r < MAX_ROWS; ++r) {
                 if (r < rows) {
-                    const uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)r * (size_t)k_dim)[kv];
-                    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
-                    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
-                    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
-                    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
+                    const uint4 xv = *x_ptr;
                     float a = acc[r];
+                    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
                     a = fmaf(x0.x, w0.x, a);
                     a = fmaf(x0.y, w0.y, a);
+                    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
                     a = fmaf(x1.x, w1.x, a);
                     a = fmaf(x1.y, w1.y, a);
+                    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
                     a = fmaf(x2.x, w2.x, a);
                     a = fmaf(x2.y, w2.y, a);
+                    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
                     a = fmaf(x3.x, w3.x, a);
                     a = fmaf(x3.y, w3.y, a);
                     acc[r] = a;
                 }
+                x_ptr += k_vec;
             }
         }
         #pragma unroll
@@ -440,25 +442,27 @@ void gemv_dense_f16_dual_w8_kernel(
             const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
             const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
             const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+            const uint4* x_ptr = reinterpret_cast<const uint4*>(x) + kv;
             #pragma unroll
             for (int r = 0; r < MAX_ROWS; ++r) {
                 if (r < rows) {
-                    const uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)r * (size_t)k_dim)[kv];
-                    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
-                    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
-                    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
-                    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
+                    const uint4 xv = *x_ptr;
                     float a = acc[r];
+                    const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
                     a = fmaf(x0.x, w0.x, a);
                     a = fmaf(x0.y, w0.y, a);
+                    const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
                     a = fmaf(x1.x, w1.x, a);
                     a = fmaf(x1.y, w1.y, a);
+                    const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
                     a = fmaf(x2.x, w2.x, a);
                     a = fmaf(x2.y, w2.y, a);
+                    const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
                     a = fmaf(x3.x, w3.x, a);
                     a = fmaf(x3.y, w3.y, a);
                     acc[r] = a;
                 }
+                x_ptr += k_vec;
             }
         }
         #pragma unroll

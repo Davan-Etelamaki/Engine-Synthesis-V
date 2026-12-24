@@ -404,7 +404,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		lora_key: [gl]
 	}
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		d_latent:         d_lat
 		width:            4
 		height:           4
@@ -421,7 +421,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		spectral_balance: sb
 	}, stream) or { panic(err) }
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		d_latent:         d_lat
 		width:            4
 		height:           4
@@ -439,7 +439,7 @@ fn test_unet_fast_batched_cfg_parity() {
 	}, stream) or { panic(err) }
 	hp0, hn0 := kv_p.hits, kv_n.hits
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:         d_lat
 		width:            4
 		height:           4
@@ -476,7 +476,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		free_gpu_weights(mut g_sd15)
 	}
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		d_latent:        d_lat
 		width:           4
 		height:          4
@@ -489,7 +489,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		pag_perturb_mid: true
 	}, stream) or { panic(err) }
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		d_latent:        d_lat
 		width:           4
 		height:          4
@@ -502,7 +502,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		pag_perturb_mid: true
 	}, stream) or { panic(err) }
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:        d_lat
 		width:           4
 		height:          4
@@ -522,7 +522,7 @@ fn test_unet_fast_batched_cfg_parity() {
 	gsdf_assert_parity(gsdf_download_bf16_buf(d_bat_n, lat.len, stream), gsdf_download_bf16_buf(d_seq_n,
 		lat.len, stream), 1e-3, 1e-2, 'unet_b2_sd15_pag_neg')
 	mut alias_err := false
-	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:    d_lat
 		width:       4
 		height:      4
@@ -545,7 +545,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		fresh_kv_n.free()
 	}
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:        d_lat
 		width:           4
 		height:          4
@@ -568,7 +568,7 @@ fn test_unet_fast_batched_cfg_parity() {
 		lat.len, stream), 1e-3, 1e-2, 'unet_b2_sd15_fresh_kv_neg')
 	mut kv_alias_err := ''
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:     d_lat
 		width:        4
 		height:       4
@@ -654,11 +654,11 @@ fn test_unet_fast_step_graph_parity_and_lifecycle() {
 			cross_kv:    &kv
 			d_nonfinite: unsafe { &int(d_nf) }
 		}
-		gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, p_g, stream) or { panic(err) }
+		gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &p_g, stream) or { panic(err) }
 		assert gr.captured && gr.replays == u64(si + 1)
 		got := gsdf_download_bf16_buf(d_graph, 64, stream)
 		scope.reset()
-		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+		gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 			...p_g
 			d_out_eps: d_eager
 		}, stream) or { panic(err) }
@@ -681,18 +681,18 @@ fn test_unet_fast_step_graph_parity_and_lifecycle() {
 		d_nonfinite:     unsafe { &int(d_nf) }
 		pag_perturb_mid: true
 	}
-	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, p_pag, stream) or { panic(err) }
+	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &p_pag, stream) or { panic(err) }
 	assert gr.captured && gr.replays == 1
 	got_pag := gsdf_download_bf16_buf(d_graph, 64, stream)
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		...p_pag
 		d_out_eps: d_eager
 	}, stream) or { panic(err) }
 	gsdf_assert_parity(got_pag, gsdf_download_bf16_buf(d_eager, 64, stream), 1e-3, 1e-2,
 		'unet_graph_sdxl_pag_recapture')
 	// Non-KV mode: updating d_context across replay stays exact without recapture.
-	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		d_latent:    d_lat1
 		width:       4
 		height:      4
@@ -719,20 +719,20 @@ fn test_unet_fast_step_graph_parity_and_lifecycle() {
 		step_frac:   0.5
 		d_nonfinite: unsafe { &int(d_nf) }
 	}
-	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, p_nokv, stream) or {
+	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &p_nokv, stream) or {
 		panic(err)
 	}
 	assert gr.replays == 2
 	got_nokv := gsdf_download_bf16_buf(d_graph, 64, stream)
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		...p_nokv
 		d_out_eps: d_eager
 	}, stream) or { panic(err) }
 	gsdf_assert_parity(got_nokv, gsdf_download_bf16_buf(d_eager, 64, stream), 1e-3, 1e-2,
 		'unet_graph_sdxl_nokv_replay')
 	mut tome_err := false
-	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		d_latent:   d_lat1
 		width:      4
 		height:     4
@@ -746,7 +746,7 @@ fn test_unet_fast_step_graph_parity_and_lifecycle() {
 	}, stream) or { tome_err = true }
 	assert tome_err, 'gpu_unet_graph_step must reject tome_ratio > 0'
 	mut cn_err := false
-	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_graph_step(mut gr, &sdxl_cfg, mut g_sdxl, mut scope, &GpuSdUnetForwardParams{
 		d_latent:      d_lat1
 		width:         4
 		height:        4
@@ -826,13 +826,13 @@ fn test_unet_fast_tome_identity_and_active_delta() {
 		d_nonfinite: unsafe { &int(d_nf) }
 	}
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		...base_p
 		tome_ratio: 0.0
 	}, stream) or { panic(err) }
 	out0 := gsdf_download_bf16_buf(d_out0, lat.len, stream)
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		...base_p
 		d_out_eps: d_out25
 	}, stream) or { panic(err) }
@@ -841,7 +841,7 @@ fn test_unet_fast_tome_identity_and_active_delta() {
 		assert math.f32_bits(out0[i]) == math.f32_bits(out_def[i]), 'tome_ratio=0.0 must be bit-exact identity at ${i}'
 	}
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		...base_p
 		d_out_eps:  d_out25
 		tome_ratio: 0.25
@@ -851,7 +851,7 @@ fn test_unet_fast_tome_identity_and_active_delta() {
 	eprintln('TOME_DELTA ratio=0.25: rel_l2=${rel_l2:.6f} max_abs=${max_abs:.6f} (n=${out0.len})')
 	assert max_abs > 1e-5 && rel_l2 < 1.0, 'ToMe 0.25 delta out of range: rel_l2=${rel_l2} max_abs=${max_abs}'
 	scope.reset()
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		...base_p
 		d_context:  d_nctx
 		d_out_eps:  d_out_n
@@ -859,7 +859,7 @@ fn test_unet_fast_tome_identity_and_active_delta() {
 	}, stream) or { panic(err) }
 	out_n25 := gsdf_download_bf16_buf(d_out_n, lat.len, stream)
 	scope.reset()
-	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetCfgBatchedParams{
+	gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetCfgBatchedParams{
 		d_latent:    d_lat
 		width:       8
 		height:      8
@@ -879,7 +879,7 @@ fn test_unet_fast_tome_identity_and_active_delta() {
 	gsdf_assert_parity(gsdf_download_bf16_buf(d_bat_n, lat.len, stream), out_n25, 1e-3, 1e-2,
 		'unet_b2_tome25_neg')
 	mut bad_err := false
-	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, GpuSdUnetForwardParams{
+	gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_sd15, mut scope, &GpuSdUnetForwardParams{
 		...base_p
 		tome_ratio: 0.9
 	}, stream) or { bad_err = true }
@@ -1021,7 +1021,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 	assert pre_swap_buf.dtype == 'F16'
 	for si, lat_ptr in [d_lat1, d_lat2] {
 		scope.reset()
-		gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_bat, mut scope, GpuSdUnetCfgBatchedParams{
+		gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_bat, mut scope, &GpuSdUnetCfgBatchedParams{
 			d_latent:     lat_ptr
 			width:        4
 			height:       4
@@ -1045,7 +1045,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 	}
 	assert kv_p.hits > 0 && kv_n.hits > 0, 'batched CFG step 1 must reuse promoted cross_kv'
 	gsdf_swap_weight_and_expect_reject(mut g_bat, swap_key, 'batched_cfg', stream, fn [sd15_cfg, mut g_bat, mut scope, d_lat2, d_pctx, d_nctx, d_out_p, d_out_n, mut kv_p, mut kv_n, stream] () ! {
-		gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_bat, mut scope, GpuSdUnetCfgBatchedParams{
+		gpu_unet_forward_cfg_batched(&sd15_cfg, mut g_bat, mut scope, &GpuSdUnetCfgBatchedParams{
 			d_latent:     d_lat2
 			width:        4
 			height:       4
@@ -1076,7 +1076,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 	pre_seq_ep := unet_weights_epoch(&g_seq)
 	for si, lat_ptr in [d_lat1, d_lat2] {
 		scope.reset()
-		gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_seq, mut scope, GpuSdUnetForwardParams{
+		gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_seq, mut scope, &GpuSdUnetForwardParams{
 			d_latent:    lat_ptr
 			width:       4
 			height:      4
@@ -1094,7 +1094,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 	}
 	assert kv_s.hits > 0
 	gsdf_swap_weight_and_expect_reject(mut g_seq, swap_key, 'seq_sd', stream, fn [sd15_cfg, mut g_seq, mut scope, d_lat2, d_pctx, d_out_p, mut kv_s, stream] () ! {
-		gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_seq, mut scope, GpuSdUnetForwardParams{
+		gpu_unet_sd_forward_with_scope(&sd15_cfg, mut g_seq, mut scope, &GpuSdUnetForwardParams{
 			d_latent:  d_lat2
 			width:     4
 			height:    4
@@ -1121,7 +1121,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 		free_gpu_weights(mut g_gr)
 	}
 	for si, lat_ptr in [d_lat1, d_lat2] {
-		gpu_unet_graph_step(mut gr, &sd15_cfg, mut g_gr, mut scope, GpuSdUnetForwardParams{
+		gpu_unet_graph_step(mut gr, &sd15_cfg, mut g_gr, mut scope, &GpuSdUnetForwardParams{
 			d_latent:    lat_ptr
 			width:       4
 			height:      4
@@ -1136,7 +1136,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 		assert gr.captured && gr.replays == u64(si + 1)
 	}
 	gsdf_swap_weight_and_expect_reject(mut g_gr, swap_key, 'graph_step', stream, fn [mut gr, sd15_cfg, mut g_gr, mut scope, d_lat2, d_pctx, d_out_p, mut kv_g, stream] () ! {
-		gpu_unet_graph_step(mut gr, &sd15_cfg, mut g_gr, mut scope, GpuSdUnetForwardParams{
+		gpu_unet_graph_step(mut gr, &sd15_cfg, mut g_gr, mut scope, &GpuSdUnetForwardParams{
 			d_latent:  d_lat2
 			width:     4
 			height:    4

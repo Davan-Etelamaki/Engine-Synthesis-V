@@ -1,6 +1,6 @@
 // Scope: Behavioral tests for the dual-store Image Agent Skills Library (base, server, session).
 // Targets: builtin_image_agent_skills, server CRUD/reload, fail-closed validation, HTTP routes, and 4 agent tools.
-// Invariants: 12 read-only base skills, atomic persistence via ES_AGENT_SKILLS_PATH, zero host path leaks,
+// Invariants: 13 read-only base skills, atomic persistence via ES_AGENT_SKILLS_PATH, zero host path leaks,
 // fail-closed invalid slug/size/base-overwrite/base-delete rejections, and session/server scope isolation.
 // Every test restores ES_AGENT_SKILLS_PATH and cleans up its isolated temp file on exit.
 module server
@@ -26,6 +26,7 @@ const skills_test_expected_base_ids = [
 	'seamless_compositing_and_blend',
 	'layer_stack_management',
 	'object_removal_and_cleanup',
+	'sketch_to_photoreal',
 ]
 
 fn skills_test_with_temp_store(tag string) (string, string) {
@@ -83,9 +84,9 @@ fn test_builtin_base_skills_and_server_crud_reload() {
 		skills_test_restore_store(old_env, tmp_path)
 	}
 
-	// Verify all 12 built-in base skills are present with source == 'base'.
+	// Verify all 13 built-in base skills are present with source == 'base'.
 	base := builtin_image_agent_skills()
-	assert base.len == 12
+	assert base.len == 13
 	mut base_seen := map[string]bool{}
 	mut base_by_id := map[string]ImageAgentSkill{}
 	for sk in base {
@@ -149,9 +150,27 @@ fn test_builtin_base_skills_and_server_crud_reload() {
 	assert base_by_id['localized_masked_inpaint'].body.contains('sel.modify(mode="clear")')
 	assert base_by_id['lora_controlnet_arch_match'].body.contains('does NOT attach a ControlNet')
 
+	sketch_sk := base_by_id['sketch_to_photoreal']
+	assert sketch_sk.body.contains('xform.crop')
+	assert sketch_sk.body.contains('tone.scan_cleanup(mode="ink")')
+	assert sketch_sk.body.contains('run_preprocessor_preview(preprocessor="lineart"|"scribble")')
+	assert sketch_sk.body.contains('list_assets')
+	assert sketch_sk.body.contains('guidance_end: 0.65..0.75')
+	assert sketch_sk.body.contains('inspect_result(grid=true)')
+	assert sketch_sk.body.contains('mask.geodesic_feather')
+	assert sketch_sk.body.contains('inpaint_full_res: true')
+	assert sketch_sk.tags.len == 10
+	for tag in ['sketch', 'drawing', 'pencil', 'lineart', 'photoreal', 'photorealistic', 'scan',
+		'render', 'fantasy', 'creature'] {
+		assert tag in sketch_sk.tags, 'sketch_to_photoreal missing tag ${tag}'
+	}
+	sketch_hint := suggest_agent_skills_hint('Convert this scanned pencil sketch of a fantasy creature into a photorealistic render',
+		base)
+	assert sketch_hint.contains('sketch_to_photoreal')
+
 	// Verify agent_skills_prompt_summary emits concise `id: <1-line trigger>` entries.
 	prompt_sum := agent_skills_prompt_summary('')
-	assert prompt_sum.contains('Skills (12)')
+	assert prompt_sum.contains('Skills (13)')
 	assert prompt_sum.contains('read_skill(id=')
 	for sk in base {
 		assert prompt_sum.contains('- ${sk.id}: '), 'prompt summary missing trigger line for ${sk.id}'
@@ -205,7 +224,15 @@ fn test_agent_skills_fail_closed_rejections() {
 		skills_test_restore_store(old_env, tmp_path)
 	}
 
-	// Invalid slugs rejected fail-closed.
+	// Exact upper-bound slug (64 chars) and boundary chars ('a','z','0','9') are accepted; 65 chars and invalid slugs rejected fail-closed.
+	assert validate_agent_skill_id('a'.repeat(64))
+	assert !validate_agent_skill_id('a'.repeat(65))
+	for edge_id in ['a', 'z', '0', '9', 'z9_a-0'] {
+		assert validate_agent_skill_id(edge_id), 'expected valid edge slug "${edge_id}"'
+	}
+	csv_sk := parse_agent_skill_map(skills_test_decode_obj('{"id":"csv_tags_edge","title":"CSV","summary":"CSV tags","body":"Valid.","tags":"t1, , t2, , t3, , t4, , t5, , t6"}'),
+		'server') or { panic('expected csv tags with empty gaps to succeed: ${err}') }
+	assert csv_sk.tags == ['t1', 't2', 't3', 't4', 't5', 't6']
 	for bad_id in ['Bad Slug!', '', 'has space', '-leading-dash', '_leading_under', 'a'.repeat(65)] {
 		mut failed := false
 		save_server_agent_skill(ImageAgentSkill{
@@ -275,7 +302,7 @@ fn test_agent_skills_http_routes() {
 	assert r_base_post.status_code == 400
 	assert r_base_post.body.contains('readonly_base_skill')
 
-	// GET /v1/image/agent/skills -> 200 with all 12 base skills + saved server skill.
+	// GET /v1/image/agent/skills -> 200 with all 13 base skills + saved server skill.
 	r_get := h.handle(skills_test_req(.get, '/v1/image/agent/skills', ''))
 	assert r_get.status_code == 200
 	get_obj := skills_test_decode_obj(r_get.body)
@@ -293,7 +320,7 @@ fn test_agent_skills_http_routes() {
 			found_server = true
 		}
 	}
-	assert base_count == 12, 'expected 12 base skills, got ${base_count}'
+	assert base_count == 13, 'expected 13 base skills, got ${base_count}'
 	assert found_server, 'expected saved server skill http_grade in GET response'
 
 	// DELETE base skill ID -> 400
@@ -332,12 +359,12 @@ fn test_agent_skills_tools_via_executor() {
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()
 
-	// 1. list_skills sees base (12) + server (1) + session (1) = 14.
+	// 1. list_skills sees base (13) + server (1) + session (1) = 15.
 	ls := execute_agent_tool_call_with_ctx(mut sess, 'list_skills', '{}', epoch, 'req-ls', mut
 		nil_ctx)
 	assert ls.ok
 	ls_obj := skills_test_decode_obj(ls.result_json)
-	assert (ls_obj['count'] or { json2.Any(0) }).int() == 14
+	assert (ls_obj['count'] or { json2.Any(0) }).int() == 15
 	assert ls.result_json.contains('localized_masked_inpaint')
 	assert ls.result_json.contains('srv_seed_skill')
 	assert ls.result_json.contains('sess_seed_skill')
@@ -436,11 +463,11 @@ fn test_setup_only_agent_tools_emit_next_step() {
 	mut rgba := []u8{len: 64 * 64 * 4, init: u8(255)}
 	enc_png := diffusion.encode_image(rgba, 64, 64, 4, .png, 90, 0) or { panic(err) }
 	mut sess := &ImageAgentSession{
-		session_id:  'setup-next-step'
+		session_id:     'setup-next-step'
 		base_image_b64: base64.encode(enc_png.data)
-		base_rgba:   rgba
-		base_width:  64
-		base_height: 64
+		base_rgba:      rgba
+		base_width:     64
+		base_height:    64
 	}
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()

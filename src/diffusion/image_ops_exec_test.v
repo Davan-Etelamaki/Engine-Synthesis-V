@@ -318,12 +318,12 @@ fn test_exec_sel_op_invert_all_ops_no_double_invert() {
 		return error('unused')
 	}
 	// sel.shape with invert: true inverts the rect mask once.
-	m_rect := exec_sel_op('sel.shape', ImageOpItem{
+	m_rect := exec_sel_op('sel.shape', &ImageOpItem{
 		op:     'sel.shape'
 		mode:   'rect'
 		params: { 'x': 0.0, 'y': 0.0, 'w': 0.5, 'h': 1.0 }
 	}, rgba, []u8{}, w, h, noop_subject)!
-	m_inv := exec_sel_op('sel.shape', ImageOpItem{
+	m_inv := exec_sel_op('sel.shape', &ImageOpItem{
 		op:     'sel.shape'
 		mode:   'rect'
 		params: { 'x': 0.0, 'y': 0.0, 'w': 0.5, 'h': 1.0 }
@@ -333,7 +333,7 @@ fn test_exec_sel_op_invert_all_ops_no_double_invert() {
 		assert int(m_rect[i]) + int(m_inv[i]) == 255
 	}
 	// sel.color_range with invert: true must NOT double-invert.
-	m_cr := exec_sel_op('sel.color_range', ImageOpItem{
+	m_cr := exec_sel_op('sel.color_range', &ImageOpItem{
 		op:     'sel.color_range'
 		color:  [f32(255), 0, 0, 255]!
 		params: { 'tolerance': 10.0, 'fuzziness': 0.0 }
@@ -425,7 +425,7 @@ fn test_sel_color_range_normalized_tolerance_matches_pixels() {
 	noop_subject := fn (_ []u8, _ int, _ int) ![]u8 {
 		return error('unused')
 	}
-	mask := exec_sel_op('sel.color_range', ImageOpItem{
+	mask := exec_sel_op('sel.color_range', &ImageOpItem{
 		op:     'sel.color_range'
 		color:  [f32(200), 50, 50, 255]!
 		params: { 'tolerance': 0.15, 'fuzziness': 0.0 }

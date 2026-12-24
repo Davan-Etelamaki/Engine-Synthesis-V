@@ -342,7 +342,9 @@ pub fn new_default_arch_registry() ArchRegistry {
 		},
 	]
 	for d in builtins {
-		reg.register(d) or {}
+		reg.register(d) or {
+			eprintln('[arch_registry] ERROR: failed to register builtin ${d.id}: ${err}')
+		}
 	}
 	return reg
 }
@@ -501,7 +503,7 @@ pub mut:
 }
 
 fn model_env_bool(name string, default_v bool) !bool {
-	raw := os.getenv_opt(name) or { '' }
+	raw := os.getenv(name)
 	s := raw.trim_space().to_lower()
 	if s.len == 0 {
 		return default_v
@@ -516,7 +518,7 @@ fn model_env_bool(name string, default_v bool) !bool {
 }
 
 fn model_env_int_range(name string, default_v int, min_v int, max_v int) !int {
-	raw := os.getenv_opt(name) or { '' }
+	raw := os.getenv(name)
 	s := raw.trim_space()
 	if s.len == 0 {
 		return default_v
@@ -531,7 +533,7 @@ fn model_env_int_range(name string, default_v int, min_v int, max_v int) !int {
 }
 
 fn model_env_f32_pos(name string, default_v f32) !f32 {
-	raw := os.getenv_opt(name) or { '' }
+	raw := os.getenv(name)
 	s := raw.trim_space()
 	if s.len == 0 {
 		return default_v

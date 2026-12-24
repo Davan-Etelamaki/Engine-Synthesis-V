@@ -692,7 +692,8 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					meta_i32[tok_off + b] = cur_toks[b]
 				}
 			}
-			for s := 0; s < num_drafts; s++ {
+			empty_i32 := []i32{}
+	for s := 0; s < num_drafts; s++ {
 				mut kv_pos := effective_kv_base + s
 				if slot_max_kv > 0 && kv_pos >= slot_max_kv {
 					kv_pos = slot_max_kv - 1
@@ -724,6 +725,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			m.graph_runner.capture_mu.unlock()
 		}
 	}
+	empty_i32 := []i32{}
 	for s := 0; s < num_drafts; s++ {
 		if dry_run {
 			trace << 'mtp_step=${s}:es_mtp_draft_step(bsz=${bsz},dim=${hidden_dim},vocab=${vocab_size})'
@@ -816,7 +818,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			} else {
 				cuda.memcpy_async(m.act.normed, m.mtp_head.tok_emb_buf, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 			}
-			rc_fe := m.run_linear(m.act.normed, m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, bsz, hidden_dim, hidden_dim)
+			rc_fe := m.run_linear(m.act.normed, &m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, bsz, hidden_dim, hidden_dim)
 			if rc_fe != 0 {
 				return error('mtp fc_embedding failed: rc=${rc_fe}')
 			}
@@ -827,7 +829,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				if rc_ng != 0 {
 					return error('mtp grouped pre_fc_norm_hidden failed: rc=${rc_ng}')
 				}
-				rc_fh_g := m.run_linear(m.mtp_head.normed_streams_f16, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz * hc_mult, hidden_dim, hidden_dim)
+				rc_fh_g := m.run_linear(m.mtp_head.normed_streams_f16, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz * hc_mult, hidden_dim, hidden_dim)
 				if rc_fh_g != 0 {
 					return error('mtp grouped fc_hidden failed: rc=${rc_fh_g}')
 				}
@@ -860,7 +862,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				} else if h_in != unsafe { nil } {
 					cuda.memcpy_async(m.act.normed, h_in, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 				}
-				rc_fh := m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz, hidden_dim, hidden_dim)
+				rc_fh := m.run_linear(m.act.normed, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz, hidden_dim, hidden_dim)
 				if rc_fh != 0 {
 					return error('mtp fc_hidden failed: rc=${rc_fh}')
 				}
@@ -886,7 +888,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					return error('mtp attn gr_mix_f32 failed: rc=${rc_gm}')
 				}
 			}
-			m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, slot, bsz, bsz, 1, cur_kv_len + s, base_pos + s, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, []i32{}, []i32{})!
+			m.run_qsa_attention_step(&lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, slot, bsz, bsz, 1, cur_kv_len + s, base_pos + s, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, empty_i32, empty_i32)!
 			mtp_fuse_mlp := use_mtp_int8 && bsz <= 15 && lw.mlp_hc_norm_w != unsafe { nil }
 				&& lw.mlp_hc_down_i8 != unsafe { nil } && lw.mlp_hc_up_i8 != unsafe { nil } && lw.mlp_hc_inject_i8 != unsafe { nil }
 			if lw.attn_hc_norm_w != unsafe { nil } {
@@ -913,7 +915,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					return error('mtp mlp gr_mix_f32 failed: rc=${rc_gm}')
 				}
 			}
-			m.run_moe_exl3_block(lw, 'mtp.layers.0', bsz, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, false)!
+			m.run_moe_exl3_block(&lw, 'mtp.layers.0', bsz, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, false)!
 			mtp_fuse_mix := use_mtp_int8 && bsz <= 15 && m.mtp_head.mixer_hc_norm_w != unsafe { nil }
 				&& m.mtp_head.mixer_hc_down_i8 != unsafe { nil } && m.mtp_head.mixer_hc_up_i8 != unsafe { nil }
 			if lw.mlp_hc_norm_w != unsafe { nil } {
@@ -1015,7 +1017,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				if !dry_run {
 					m.tap_stage('mtp${s}:hidden', m.mtp_head.next_hidden, bsz, hidden_dim, false)!
 				}
-				rc_lm := m.run_linear(m.mtp_head.next_hidden, lm_lin, m.act.logits_f16, bsz, hidden_dim, vocab_size)
+				rc_lm := m.run_linear(m.mtp_head.next_hidden, &lm_lin, m.act.logits_f16, bsz, hidden_dim, vocab_size)
 				if rc_lm != 0 {
 					return error('mtp lm_head failed: rc=${rc_lm}')
 				}

@@ -298,98 +298,118 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			panic('cpu_backend: select_gqa_topk_with_recent: ${err}')
 		}
 	}
+	mut sgf_keys := [][]f32{}
+	mut sgf_vals := [][]f32{}
+	mut sgf_biases := []f32{}
+	mut idxs := []int{cap: token_idxs.len}
+	mut keep_h := []bool{len: seq_len}
+	mut sel0 := []int{cap: token_idxs.len}
+	mut qt := [][][]f32{len: 1}
+	mut q_layers := [][]f32{len: m.num_kv_heads}
+	mut bkeep := []bool{len: seq_len}
+	mut sel := []int{cap: token_idxs.len}
+	mut keys := [][]f32{}
+	mut vals := [][]f32{}
+	mut biases := []f32{}
+	mut probe := []f32{len: head_dim}
+	mut ck := [][]f32{}
+	mut cv := [][]f32{}
+	mut pq := [][]f32{len: 1}
+	mut acc_out := []f32{}
 	for hd in 0 .. m.num_q_heads {
 		kvh := hd / st.kv_rt.head_group
 		q_off := hd * head_dim
 		if st.kv_rt.opts.sgf && kv_idx >= 0 && kv_idx < st.kv_rt.sgf_fields.len {
 			f := st.kv_rt.sgf_fields[kv_idx]
-			q_head := q[q_off..q_off + head_dim].clone()
+			q_head := q[q_off..q_off + head_dim]
 			delta := st.kv_rt.sgf_active_query_pos - f64(pos)
 			q_use := kvmod.rope_rotate_half(q_head, delta, m.rotary_dim, f64(m.rope_theta), false)
 			base := kvh * head_dim
-			mut keys := [][]f32{}
-			mut vals := [][]f32{}
-			mut biases := []f32{}
+			sgf_keys.clear()
+			sgf_vals.clear()
+			sgf_biases.clear()
 			for i in 0 .. f.anchor.len {
 				kk := f.anchor[i].key
 				vv := f.anchor[i].value
 				if kk.len >= base + head_dim && vv.len >= base + head_dim {
-					keys << kk[base..base + head_dim].clone()
-					vals << vv[base..base + head_dim].clone()
-					biases << f32(0.0)
+					sgf_keys << kk[base..base + head_dim]
+					sgf_vals << vv[base..base + head_dim]
+					sgf_biases << f32(0.0)
 				}
 			}
 			for i in 0 .. f.recalled.len {
 				kk := f.recalled[i].key
 				vv := f.recalled[i].value
 				if kk.len >= base + head_dim && vv.len >= base + head_dim {
-					keys << kk[base..base + head_dim].clone()
-					vals << vv[base..base + head_dim].clone()
-					biases << f32(0.0)
+					sgf_keys << kk[base..base + head_dim]
+					sgf_vals << vv[base..base + head_dim]
+					sgf_biases << f32(0.0)
 				}
 			}
 			for i in 0 .. f.bridge.len {
 				kk := f.bridge[i].key
 				vv := f.bridge[i].value
 				if kk.len >= base + head_dim && vv.len >= base + head_dim {
-					keys << kk[base..base + head_dim].clone()
-					vals << vv[base..base + head_dim].clone()
-					biases << f32(0.0)
+					sgf_keys << kk[base..base + head_dim]
+					sgf_vals << vv[base..base + head_dim]
+					sgf_biases << f32(0.0)
 				}
 			}
 			for i in 0 .. f.window.len {
 				kk := f.window[i].key
 				vv := f.window[i].value
 				if kk.len >= base + head_dim && vv.len >= base + head_dim {
-					keys << kk[base..base + head_dim].clone()
-					vals << vv[base..base + head_dim].clone()
-					biases << f32(0.0)
+					sgf_keys << kk[base..base + head_dim]
+					sgf_vals << vv[base..base + head_dim]
+					sgf_biases << f32(0.0)
 				}
 			}
 			for gi in 0 .. f.gist.len {
 				kk := f.gist[gi].key_centroid
 				vv := f.gist[gi].val_centroid
 				if kk.len >= base + head_dim && vv.len >= base + head_dim {
-					keys << kk[base..base + head_dim].clone()
-					vals << vv[base..base + head_dim].clone()
-					biases << f.logit_bias_for_well(gi)
+					sgf_keys << kk[base..base + head_dim]
+					sgf_vals << vv[base..base + head_dim]
+					sgf_biases << f.logit_bias_for_well(gi)
 				}
 			}
-			out_head, _ := cpu_manual_attention(q_use, keys, vals, biases, scale)
+			out_head, _ := cpu_manual_attention(q_use, sgf_keys, sgf_vals, sgf_biases, scale)
 			for d in 0 .. head_dim {
 				o[q_off + d] = out_head[d] * cpu_sigmoid(gate[q_off + d])
 			}
 			continue
 		}
-		mut idxs := token_idxs.clone()
+		idxs.clear()
+		idxs << token_idxs
 		if st.kv_rt.opts.tsp && kvh < head_kept.len {
-			mut keep_h := []bool{len: seq_len}
+			for t in 0 .. seq_len {
+				keep_h[t] = false
+			}
 			for t in head_kept[kvh] {
 				if t >= 0 && t < seq_len {
 					keep_h[t] = true
 				}
 			}
-			mut sel0 := []int{}
+			sel0.clear()
 			for idx in idxs {
 				if idx >= 0 && idx < seq_len && keep_h[idx] {
 					sel0 << idx
 				}
 			}
 			if sel0.len > 0 {
-				idxs = sel0.clone()
+				idxs.clear()
+				idxs << sel0
 			}
 		}
 		if st.kv_rt.opts.value_index || st.kv_rt.opts.photon {
-			mut qt := [][][]f32{}
-			mut q_layers := [][]f32{len: m.num_kv_heads}
 			for kvh2 in 0 .. m.num_kv_heads {
 				mut hd2 := kvh2 * st.kv_rt.head_group + (hd % st.kv_rt.head_group)
 				if hd2 >= m.num_q_heads {
 					hd2 = hd
 				}
-				q_layers[kvh2] = q[hd2 * head_dim..hd2 * head_dim + head_dim].clone()
+				q_layers[kvh2] = q[hd2 * head_dim..hd2 * head_dim + head_dim]
 			}
-			qt << q_layers
+			qt[0] = q_layers
 			mut tk := 4
 			if st.kv_rt.layer_profiles.len > kv_idx {
 				tk = st.kv_rt.layer_profiles[kv_idx].raw_block_budget
@@ -397,12 +417,12 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			if tk < 1 {
 				tk = 1
 			}
-			mut vix := st.kv_rt.value_idxs.clone()
-			b_scores := vix[kv_idx].query_blocks(qt, tk, true) or {
+			b_scores := st.kv_rt.value_idxs[kv_idx].query_blocks(qt, tk, true) or {
 				panic('cpu_backend: query_blocks: ${err}')
 			}
-			st.kv_rt.value_idxs = vix
-			mut bkeep := []bool{len: seq_len}
+			for t in 0 .. seq_len {
+				bkeep[t] = false
+			}
 			for bs in b_scores {
 				if bs.block_id >= 0 {
 					start_t := bs.block_id * 16
@@ -421,19 +441,20 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			for t in recent_start .. seq_len {
 				bkeep[t] = true
 			}
-			mut sel := []int{}
+			sel.clear()
 			for idx in idxs {
 				if idx >= 0 && idx < seq_len && bkeep[idx] {
 					sel << idx
 				}
 			}
 			if sel.len > 0 {
-				idxs = sel.clone()
+				idxs.clear()
+				idxs << sel
 			}
 		}
-		mut keys := [][]f32{}
-		mut vals := [][]f32{}
-		mut biases := []f32{}
+		keys.clear()
+		vals.clear()
+		biases.clear()
 		if st.kv_rt.opts.photon {
 			sched := kvmod.schedule_two_level_photon_kv(seq_len, 4, 2, head_dim, 1, f64(pos) / f64(if seq_len > 0 { seq_len } else { 1 })) or {
 				panic('cpu_backend: schedule_two_level_photon_kv: ${err}')
@@ -453,12 +474,9 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 				}
 				chunk_size = cs
 			}
-			mut vix2 := st.kv_rt.value_idxs.clone()
-			mu, isd := vix2[kv_idx].running_stats(kvh) or {
+			mu, isd := st.kv_rt.value_idxs[kv_idx].running_stats(kvh) or {
 				panic('cpu_backend: running_stats: ${err}')
 			}
-			st.kv_rt.value_idxs = vix2
-			mut probe := []f32{len: head_dim}
 			for d in 0 .. head_dim {
 				probe[d] = (q[q_off + d] - f32(mu[d])) * f32(isd[d])
 			}
@@ -468,30 +486,26 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 				if end > old_end {
 					end = old_end
 				}
-				mut ck := [][]f32{}
-				mut cv := [][]f32{}
+				ck.clear()
+				cv.clear()
 				for ci in start .. end {
 					t := idxs[ci]
-					ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
-					cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+					ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
+					cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
 				}
 				if ck.len >= 2 {
 					split := kvmod.photon_fps_kmeans_split_k2(ck, cv, probe, 2) or {
 						panic('cpu_backend: photon_fps_kmeans_split_k2: ${err}')
 					}
-					mut pq := [][]f32{}
-					pq << probe.clone()
+					pq[0] = probe
 					pooled := kvmod.photon_split_pooling(cv, pq) or {
 						panic('cpu_backend: photon_split_pooling: ${err}')
 					}
 					for ci in 0 .. 2 {
 						cl := split.clusters[ci]
 						if cl.key.len == head_dim {
-							mut kvv := cl.val.clone()
-							if ci == 0 && pooled.len == head_dim {
-								kvv = pooled.clone()
-							}
-							keys << cl.key.clone()
+							kvv := if ci == 0 && pooled.len == head_dim { pooled } else { cl.val }
+							keys << cl.key
 							vals << kvv
 							biases << f32(0.0)
 						}
@@ -505,8 +519,8 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 							}
 							if k_full.len >= kvh * head_dim + head_dim
 								&& v_full.len >= kvh * head_dim + head_dim {
-								keys << k_full[kvh * head_dim..kvh * head_dim + head_dim].clone()
-								vals << v_full[kvh * head_dim..kvh * head_dim + head_dim].clone()
+								keys << k_full[kvh * head_dim..kvh * head_dim + head_dim]
+								vals << v_full[kvh * head_dim..kvh * head_dim + head_dim]
 								biases << f32(0.0)
 							}
 						}
@@ -514,8 +528,8 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 				} else {
 					for ci in start .. end {
 						t := idxs[ci]
-						keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
-						vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+						keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
+						vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
 						biases << f32(0.0)
 					}
 				}
@@ -523,18 +537,18 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			}
 			for ci in old_end .. idxs.len {
 				t := idxs[ci]
-				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
-				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
+				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
 				biases << f32(0.0)
 			}
 		} else {
 			for t in idxs {
-				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
-				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				keys << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
+				vals << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
 			}
 		}
 		if st.kv_rt.opts.loop_passes > 1 {
-			q_head := q[q_off..q_off + head_dim].clone()
+			q_head := q[q_off..q_off + head_dim]
 			pool_idx := kv_idx * m.num_kv_heads + kvh
 			gpart := cpu_loop_pass_attention(q_head, &st.kv_rt.loop_pools[pool_idx],
 				st.kv_rt.opts.loop_passes, seq_len, 64, f64(scale)) or {
@@ -547,7 +561,7 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 		}
 		if st.kv_rt.opts.split_kv >= 2 {
 			n := keys.len
-			mut acc_out := []f32{}
+			acc_out.clear()
 			mut acc_lse := f32(-1e30)
 			if n > 0 {
 				mut nchunks := st.kv_rt.opts.split_kv
@@ -557,29 +571,25 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 				chunk_len := (n + nchunks - 1) / nchunks
 				mut first := true
 				mut cstart := 0
+				q_head := q[q_off..q_off + head_dim]
 				for cstart < n {
 					mut cend := cstart + chunk_len
 					if cend > n {
 						cend = n
 					}
-					q_head := q[q_off..q_off + head_dim].clone()
-					mut ckeys := [][]f32{cap: cend - cstart}
-					mut cvals := [][]f32{cap: cend - cstart}
-					for i in cstart .. cend {
-						ckeys << keys[i]
-						cvals << vals[i]
-					}
-					part := kvmod.compute_attention_partial_fp64(q_head, ckeys, cvals, f64(scale)) or {
+					part := kvmod.compute_attention_partial_fp64(q_head, keys[cstart..cend], vals[cstart..cend], f64(scale)) or {
 						panic('cpu_backend: compute_attention_partial_fp64 split: ${err}')
 					}
 					if first {
-						acc_out = part.out.clone()
+						acc_out.clear()
+						acc_out << part.out
 						acc_lse = f32(part.lse)
 						first = false
 					} else {
 						merged, mlse := kvmod.merge_split_kv_partials(acc_out, acc_lse, part.out,
 							f32(part.lse))
-						acc_out = merged.clone()
+						acc_out.clear()
+						acc_out << merged
 						acc_lse = mlse
 					}
 					cstart = cend
@@ -592,7 +602,7 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			}
 			continue
 		}
-		q_head2 := q[q_off..q_off + head_dim].clone()
+		q_head2 := q[q_off..q_off + head_dim]
 		out_head, _ := cpu_manual_attention(q_head2, keys, vals, biases, scale)
 		for d in 0 .. head_dim {
 			o[q_off + d] = out_head[d] * cpu_sigmoid(gate[q_off + d])
@@ -602,17 +612,19 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 		mut comp_o := []f32{len: q_dim}
 		win := if seq_len > 4 { 4 } else { seq_len }
 		start_t := seq_len - win
+		mut prof_ck := [][]f32{cap: win}
+		mut prof_cv := [][]f32{cap: win}
 		for hd in 0 .. m.num_q_heads {
 			kvh := hd / st.kv_rt.head_group
 			q_off := hd * head_dim
-			mut ck := [][]f32{cap: win}
-			mut cv := [][]f32{cap: win}
+			prof_ck.clear()
+			prof_cv.clear()
 			for t in start_t .. seq_len {
-				ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
-				cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim].clone()
+				prof_ck << k_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
+				prof_cv << v_eff[t * kv_dim + kvh * head_dim..t * kv_dim + kvh * head_dim + head_dim]
 			}
-			q_head := q[q_off..q_off + head_dim].clone()
-			part := kvmod.compute_attention_partial_fp64(q_head, ck, cv, f64(scale)) or {
+			q_head := q[q_off..q_off + head_dim]
+			part := kvmod.compute_attention_partial_fp64(q_head, prof_ck, prof_cv, f64(scale)) or {
 				panic('cpu_backend: compute_attention_partial_fp64 profile: ${err}')
 			}
 			for d in 0 .. head_dim {

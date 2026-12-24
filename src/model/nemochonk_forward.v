@@ -161,9 +161,9 @@ fn (mut m Qwen4ExpModel) run_nemochonk_decode_body(bucket_bsz i32, stream cuda.S
 		mut next_rl := &f32(unsafe { nil })
 		mut next_nw := voidptr(unsafe { nil })
 		if si + 1 < cfg.layer_specs.len {
-			next_rl, next_nw = m.nc_spec_read_params(cfg.layer_specs[si + 1])
+			next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
 		}
-		m.run_nemochonk_layer(sp, bucket_bsz, dummy_slots, 1, true, false, false, prev_fused,
+		m.run_nemochonk_layer(&sp, bucket_bsz, dummy_slots, 1, true, false, false, prev_fused,
 			next_rl, next_nw, stream)!
 		prev_fused = next_rl != unsafe { nil } && next_nw != unsafe { nil }
 	}
@@ -173,7 +173,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_decode_body(bucket_bsz i32, stream cuda.S
 	nc_check(cuda.memcpy_async(m.nc.last_hidden_f16, m.nc.norm_buf,
 		u64(bucket_bsz) * u64(h) * 2, cuda.cuda_memcpy_device_to_device, stream),
 		'memcpy_async(last_hidden_f16)')!
-	nc_check(nc_lmhead_proj(m.nc.norm_buf, m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x,
+	nc_check(nc_lmhead_proj(m.nc.norm_buf, &m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x,
 		bucket_bsz, h, vocab, stream), 'nc_lmhead_proj(output_lin)')!
 }
 
@@ -206,9 +206,9 @@ fn (mut m Qwen4ExpModel) run_nemochonk_verify_body(stride i32, stream cuda.Strea
 		mut next_rl := &f32(unsafe { nil })
 		mut next_nw := voidptr(unsafe { nil })
 		if si + 1 < cfg.layer_specs.len {
-			next_rl, next_nw = m.nc_spec_read_params(cfg.layer_specs[si + 1])
+			next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
 		}
-		m.run_nemochonk_layer(sp, stride, dummy_slots, stride, true, rec_verify, rec_proj_keep,
+		m.run_nemochonk_layer(&sp, stride, dummy_slots, stride, true, rec_verify, rec_proj_keep,
 			prev_fused, next_rl, next_nw, stream)!
 		prev_fused = next_rl != unsafe { nil } && next_nw != unsafe { nil }
 	}
@@ -221,11 +221,11 @@ fn (mut m Qwen4ExpModel) run_nemochonk_verify_body(stride i32, stream cuda.Strea
 	last_h := unsafe { voidptr(u64(m.nc.norm_buf) + u64(stride - 1) * u64(h) * 2) }
 	nc_check(cuda.memcpy_async(m.nc.last_hidden_f16, last_h, u64(h) * 2, 3, stream),
 		'memcpy_async(last_hidden_f16)')!
-	nc_check(nc_lmhead_proj(m.nc.norm_buf, m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x,
+	nc_check(nc_lmhead_proj(m.nc.norm_buf, &m.nc.output_lin, m.nc.logits_f16_buf, m.nc.exl3_work_x,
 		stride, h, vocab, stream), 'nc_lmhead_proj(output_lin)')!
 }
 
-fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResult {
+fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch &ForwardBatch) !ForwardResult {
 	if batch.token_ids.len == 0 {
 		return error('run_nemochonk_forward requires at least 1 token')
 	}
@@ -641,9 +641,9 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 			mut next_rl := &f32(unsafe { nil })
 			mut next_nw := voidptr(unsafe { nil })
 			if si + 1 < cfg.layer_specs.len {
-				next_rl, next_nw = m.nc_spec_read_params(cfg.layer_specs[si + 1])
+				next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
 			}
-			m.run_nemochonk_layer(sp, rows, slot_ids, i32(stride), false, record_verify,
+			m.run_nemochonk_layer(&sp, rows, slot_ids, i32(stride), false, record_verify,
 				record_proj_keep, prev_fused, next_rl, next_nw, stream)!
 			prev_fused = next_rl != unsafe { nil } && next_nw != unsafe { nil }
 		}
@@ -701,7 +701,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 					} else {
 						unsafe { &f32(nil) }
 					}
-					nc_check(nc_lmhead_proj(h_ptr, m.nc.output_lin, m.nc.logits_f16_buf,
+					nc_check(nc_lmhead_proj(h_ptr, &m.nc.output_lin, m.nc.logits_f16_buf,
 						m.nc.exl3_work_x, 1, h, vocab, stream), 'nc_lmhead_proj(output_lin_batch_last)')!
 					if need_full_logits {
 						m.sample_nemochonk_f16_row_with_full_logits(m.nc.logits_f16_buf,
@@ -743,7 +743,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 					} else {
 						unsafe { &f32(nil) }
 					}
-					nc_check(nc_lmhead_proj(h_ptr, m.nc.output_lin, m.nc.logits_f16_buf,
+					nc_check(nc_lmhead_proj(h_ptr, &m.nc.output_lin, m.nc.logits_f16_buf,
 						m.nc.exl3_work_x, i32(chunk), h, vocab, stream), 'nc_lmhead_proj(output_lin_batch)')!
 					if need_full_logits {
 						for r := 0; r < chunk; r++ {
@@ -813,7 +813,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 					} else {
 						unsafe { &f32(nil) }
 					}
-					nc_check(nc_lmhead_proj(h_ptr, m.nc.output_lin, m.nc.logits_f16_buf,
+					nc_check(nc_lmhead_proj(h_ptr, &m.nc.output_lin, m.nc.logits_f16_buf,
 						m.nc.exl3_work_x, i32(chunk), h, vocab, stream), 'nc_lmhead_proj(output_lin_verify)')!
 					if m.can_nc_leviathan_verify(chunk, batch, off, lp_ptr) {
 						lev_meta = m.sample_nemochonk_leviathan_to(chunk, int(vocab), batch, tok_ptr,
@@ -877,7 +877,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch ForwardBatch) !ForwardResul
 						'memcpy_sync(best_id_pruned)')!
 					out_tokens = [best_id]
 				} else {
-					nc_check(nc_lmhead_proj(last_h, m.nc.output_lin, m.nc.logits_f16_buf,
+					nc_check(nc_lmhead_proj(last_h, &m.nc.output_lin, m.nc.logits_f16_buf,
 						m.nc.exl3_work_x, 1, h, vocab, stream), 'nc_lmhead_proj(output_lin)')!
 					if need_full_logits {
 						logits = []f32{len: int(vocab)}

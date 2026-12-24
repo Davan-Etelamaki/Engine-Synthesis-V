@@ -681,7 +681,7 @@ pub fn (mut p JsonSchemaPda) build_allowed_bitmask(vocab_strs []string) []u32 {
 	return words
 }
 
-pub fn (p &JsonSchemaPda) forced_bytes(max_bytes int) []u8 {
+fn (p &JsonSchemaPda) forced_bytes(max_bytes int) []u8 {
 	if !p.grammar_active {
 		return []u8{}
 	}

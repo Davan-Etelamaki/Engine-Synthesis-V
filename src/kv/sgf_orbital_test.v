@@ -109,14 +109,14 @@ fn test_merge_cost_and_merge_wells_sharpness() {
 	mut w_young_active := w_young_same
 	w_young_active.read_ema = 0.8
 
-	c_same := sgf_merge_cost(w_old, w_young_same, cfg)
-	c_diff := sgf_merge_cost(w_old, w_young_diff, cfg)
-	c_act := sgf_merge_cost(w_old, w_young_active, cfg)
+	c_same := sgf_merge_cost(&w_old, &w_young_same, &cfg)
+	c_diff := sgf_merge_cost(&w_old, &w_young_diff, &cfg)
+	c_act := sgf_merge_cost(&w_old, &w_young_active, &cfg)
 	assert c_same > 0.0
 	assert approx_eq(c_diff, c_same * cfg.cross_topic_penalty, 1e-6)
 	assert c_act > c_same
 
-	merged := sgf_merge_wells(w_old, w_young_same, cfg)
+	merged := sgf_merge_wells(&w_old, &w_young_same, &cfg)
 	assert approx_eq(merged.mass, 11.0, 1e-6)
 	// Value & position remain exact mass-weighted
 	assert approx_eq(f64(merged.val_centroid[0]), 20.0 / 11.0, 1e-5)
@@ -344,7 +344,7 @@ fn test_rope_unrotate_merge_rerotate_phase_fidelity() {
 			value: [f32(1.0)]
 		},
 	]
-	field.absorb_bridge(cfg)
+	field.absorb_bridge(&cfg)
 	assert field.gist.len == 1
 	// Unrotating the absorbed centroid back from its true_pos must recover base_k without cancellation
 	rec := rope_rotate_half(field.gist[0].key_centroid, field.gist[0].true_pos, 4, 10000.0,
@@ -388,7 +388,7 @@ fn test_hybrid_gdn_layer_skip() {
 			value: [f32(1.0)]
 		},
 	]
-	field.absorb_bridge(cfg)
+	field.absorb_bridge(&cfg)
 	assert field.gist.len == 0
 	assert field.bridge.len == 2
 	assert field.apply_frame_rerotation() == 0
@@ -429,7 +429,7 @@ fn test_topic_codebook_online_clustering_and_penalty() {
 	}
 	mut w1_same := w1
 	w1_same.topic_id = t0
-	assert approx_eq(sgf_merge_cost(w0, w1, cfg), sgf_merge_cost(w0, w1_same, cfg) * 3.0,
+	assert approx_eq(sgf_merge_cost(&w0, &w1, &cfg), sgf_merge_cost(&w0, &w1_same, &cfg) * 3.0,
 		1e-6)
 }
 

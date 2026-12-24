@@ -8,6 +8,45 @@ import kv
 import sync.stdatomic
 import time
 
+pub fn (mut s Scheduler) sync_runtime_knobs(cfg config.RuntimeConfig) {
+	s.set_smart_tree_enabled(cfg.spec_tree_enabled)
+	s.prefix_wait_ms = effective_prefix_wait_ms(i64(cfg.prefix_wait_ms))
+	s.cognition_step_cfg = cognition.CognitionStepConfig{
+		...s.cognition_step_cfg
+		factorspec: cognition.CognitionFactorSpecConfig{
+			...s.cognition_step_cfg.factorspec
+			enabled: cfg.factorspec_fast_forward
+		}
+	}
+	s.ev_draft.enabled = cfg.ev_draft_enabled
+	if cfg.replay_max_tokens > s.ev_draft.depth_accepts.len {
+		for s.ev_draft.depth_accepts.len < cfg.replay_max_tokens {
+			s.ev_draft.depth_accepts << 0.5
+			s.ev_draft.depth_trials << 1.0
+		}
+	}
+	s.spec_pv.enabled = cfg.sparse_spec_enabled
+	s.adapt_k_enabled = cfg.spec_adapt_k
+	has_dflash_cfg := cfg.draft_mode == 'dflash' || cfg.draft_model_dir.len > 0
+	has_mtp_cfg := cfg.draft_mode != 'off'
+	mut spec_max_w := if cfg.mtp_draft_tokens > 0 { cfg.mtp_draft_tokens } else { 8 }
+	if cfg.draft_tokens > spec_max_w {
+		spec_max_w = cfg.draft_tokens
+	}
+	if has_dflash_cfg && spec_max_w < 15 {
+		spec_max_w = 15
+	}
+	if s.spec_ctrl.max_width != spec_max_w || s.spec_ctrl.has_dflash != has_dflash_cfg
+		|| s.spec_ctrl.has_mtp != has_mtp_cfg {
+		prev_consumer := s.spec_ctrl.dflash_prime_consumer
+		s.spec_ctrl = draft.new_spec_controller(spec_max_w, has_dflash_cfg, has_mtp_cfg)
+		s.spec_ctrl.dflash_prime_consumer = prev_consumer
+	} else {
+		s.spec_ctrl.spec_armed = has_dflash_cfg || has_mtp_cfg
+	}
+	s.set_dry_run_accept_cap(spec_max_w)
+}
+
 pub fn (mut s Scheduler) submit_request(req SubmitReq) !int {
 	// Legacy handler-driven entry (toggle-off path): auto id + soft batch cap.
 	return s.submit_request_at(req, -1, true)
@@ -760,6 +799,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		image_spans:          req.image_spans.clone()
 		parked_leader_job_id: parked_leader
 		parked_until_ms:      parked_until
+		decode_mode:          req.decode_mode
 	}
 	return job_id
 }
@@ -932,7 +972,7 @@ pub fn (mut s Scheduler) cancel_request(id int) bool {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == id {
 			if s.is_job_parked_on_prefix(id) { s.prefix_coalesce_fallbacks++ }
-			s.release_job_resources(s.jobs[i])
+			s.release_job_resources(&s.jobs[i])
 			s.jobs[i].cancelled = true
 			s.jobs[i].finished = true
 			s.jobs[i].finish_reason = 'cancelled'
@@ -1045,7 +1085,7 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 	return error('unknown job ${id}')
 }
 
-fn (mut s Scheduler) release_job_resources(j Job) {
+fn (mut s Scheduler) release_job_resources(j &Job) {
 	s.complete_in_flight_prefix(j.id, false)
 	mut rel_bmgr := s.active_braid_mgr()
 	if rel_bmgr != unsafe { nil } {
@@ -1333,6 +1373,7 @@ pub fn (mut s Scheduler) step(mtp_short []u32, simulated_accept int) StepSummary
 	if skip_mtp {
 		max_w = cfg.hybrid_tokens
 	}
+	mut staged_toks := []u32{}
 	for mut j in s.jobs {
 		if !j.is_generating {
 			continue
@@ -1352,7 +1393,7 @@ pub fn (mut s Scheduler) step(mtp_short []u32, simulated_accept int) StepSummary
 			j.bandit.observe(rcfg, w, acc)
 		}
 		if acc > 0 {
-			mut staged_toks := []u32{cap: acc}
+			staged_toks.clear()
 			for ti := 0; ti < acc; ti++ {
 				staged_toks << if ti < sm.draft.len {
 					sm.draft[ti]

@@ -335,9 +335,9 @@ fn test_image_agent_dst_simulation() {
 						error_code: err_code
 					}
 					if tname == 'run_diffusion_edit' {
-						assert !should_count_diffusion_attempt(tname, outcome), '${ctx} non-attempt ${err_code} must not count'
+						assert !should_count_diffusion_attempt(tname, &outcome), '${ctx} non-attempt ${err_code} must not count'
 					} else {
-						assert !should_count_diffusion_attempt(tname, outcome), '${ctx} non-diffusion tool must not count'
+						assert !should_count_diffusion_attempt(tname, &outcome), '${ctx} non-diffusion tool must not count'
 					}
 					fp := agent_tool_call_fingerprint(tname, args_a)
 					assert fp == agent_tool_call_fingerprint(tname, args_b), '${ctx} canonical fingerprint mismatch across key order'
@@ -355,10 +355,10 @@ fn test_image_agent_dst_simulation() {
 						ok: true
 					}
 					if tname == 'run_diffusion_edit' {
-						assert should_count_diffusion_attempt(tname, outcome), '${ctx} succeeded diffusion must count'
+						assert should_count_diffusion_attempt(tname, &outcome), '${ctx} succeeded diffusion must count'
 						turn_diffusion_calls++
 					} else {
-						assert !should_count_diffusion_attempt(tname, outcome), '${ctx} succeeded ${tname} must not count as diffusion'
+						assert !should_count_diffusion_attempt(tname, &outcome), '${ctx} succeeded ${tname} must not count as diffusion'
 					}
 					record_agent_mutating_call_fingerprint(mut s, tname, args_a)
 					fp := agent_tool_call_fingerprint(tname, args_b)
@@ -380,7 +380,7 @@ fn test_image_agent_dst_simulation() {
 						return
 					}
 					assert blocked.error_code == 'parallel_diffusion_rejected', '${ctx} expected parallel_diffusion_rejected, got ${blocked.error_code}'
-					assert !should_count_diffusion_attempt('run_diffusion_edit', blocked), '${ctx} parallel rejection must not count as diffusion attempt'
+					assert !should_count_diffusion_attempt('run_diffusion_edit', &blocked), '${ctx} parallel rejection must not count as diffusion attempt'
 				}
 				8 {
 					op = 'compact_layers_summary'

@@ -4,6 +4,22 @@
 module diffusion
 
 import math
+import os
+
+fn sxd_emit_op_receipt(op_name string, test_name string) {
+	dir := os.getenv('ESV_BEHAVIORAL_RECEIPT_DIR')
+	if dir.len == 0 {
+		return
+	}
+	os.mkdir_all(dir) or { panic('failed to create receipt dir ${dir}: ${err}') }
+	path := os.join_path(dir, 'image_ops_sel_xform_draw.receipt')
+	mut f := os.open_append(path) or { panic('failed to open receipt ${path}: ${err}') }
+	f.writeln('PASS|image_op|${op_name}|${test_name}') or {
+		f.close()
+		panic('failed to write receipt ${path}: ${err}')
+	}
+	f.close()
+}
 
 fn make_solid_rgba(w int, h int, r u8, g u8, b u8, a u8) []u8 {
 	mut out := []u8{len: w * h * 4}
@@ -203,6 +219,7 @@ fn test_sel_shape_rect_ellipse_lasso_and_feather() {
 	])
 	assert rl.ok && rl.selection[32 * w + 32] == 255 && rl.selection[16 * w + 16] == 0
 	assert math.abs(rl.selection_coverage - 0.125) < 0.015
+	sxd_emit_op_receipt('sel.shape', 'test_sel_shape_rect_ellipse_lasso_and_feather')
 }
 
 fn test_sel_wand_contiguous_vs_noncontiguous() {
@@ -245,6 +262,7 @@ fn test_sel_wand_contiguous_vs_noncontiguous() {
 	])
 	assert rn.ok && rn.selection[32 * w + 14] == 255 && rn.selection[32 * w + 50] == 255
 	assert rn.selection[5 * w + 5] == 0 && rn.selection_bbox == [8, 20, 48, 24]!
+	sxd_emit_op_receipt('sel.wand', 'test_sel_wand_contiguous_vs_noncontiguous')
 }
 
 fn test_sel_color_range_hue_isolation_and_fuzziness() {
@@ -285,6 +303,7 @@ fn test_sel_color_range_hue_isolation_and_fuzziness() {
 	assert rf.ok && rf.selection[32 * w + 32] == 255 && rf.selection[32 * w + 0] == 0
 	mid := rf.selection[32 * w + 39]
 	assert mid > 20 && mid < 235
+	sxd_emit_op_receipt('sel.color_range', 'test_sel_color_range_hue_isolation_and_fuzziness')
 }
 
 fn test_sel_subject_foreground_grabcut_and_sky() {
@@ -337,6 +356,7 @@ fn test_sel_subject_foreground_grabcut_and_sky() {
 	assert rs.ok
 	assert mask_count_ge(rs.selection, w, 0, 0, w, 24, 128) > (w * 24) * 6 / 10
 	assert mask_count_ge(rs.selection, w, 0, 34, w, h, 128) < (w * 30) * 2 / 10
+	sxd_emit_op_receipt('sel.subject', 'test_sel_subject_foreground_grabcut_and_sky')
 }
 
 fn test_sel_modify_all_clear_invert_grow_shrink_feather_border() {
@@ -411,6 +431,7 @@ fn test_sel_modify_all_clear_invert_grow_shrink_feather_border() {
 		assert rcl.ok && !rcl.selection_active && rcl.selection_coverage == 0.0
 		assert rcl.selection.len == 0
 	}
+	sxd_emit_op_receipt('sel.modify', 'test_sel_modify_all_clear_invert_grow_shrink_feather_border')
 }
 
 fn test_sel_bool_union_subtract_intersect() {
@@ -451,6 +472,7 @@ fn test_sel_bool_union_subtract_intersect() {
 	}])
 	assert ri.ok && ri.selection[10 * w + 10] == 0 && ri.selection[20 * w + 20] == 255
 	assert ri.selection[28 * w + 28] == 0 && ri.selection_bbox == [16, 16, 8, 8]!
+	sxd_emit_op_receipt('sel.bool', 'test_sel_bool_union_subtract_intersect')
 }
 
 // ============================================================================
@@ -507,6 +529,7 @@ fn test_mask_geodesic_feather_expand_px_edge_awareness() {
 	uniform_4px := r.selection[32 * w + 8]
 	across_4px := r.selection[32 * w + 35]
 	assert uniform_4px > 100 && across_4px < uniform_4px / 2, 'across=${across_4px} vs uniform=${uniform_4px}'
+	sxd_emit_op_receipt('mask.geodesic_feather', 'test_mask_geodesic_feather_expand_px_edge_awareness')
 }
 
 // ============================================================================
@@ -572,6 +595,7 @@ fn test_xform_crop_and_layout_crop_exact_pixels_and_sel() {
 		},
 	])
 	assert !roob.ok
+	sxd_emit_op_receipt('xform.crop', 'test_xform_crop_and_layout_crop_exact_pixels_and_sel')
 }
 
 fn test_xform_layout_crop_exact_margin_pixels() {
@@ -600,6 +624,7 @@ fn test_xform_layout_crop_exact_margin_pixels() {
 	ldr, ldg, ldb, _ := px_rgba(rl.rgba, rl.width, 0, 0)
 	assert lsr == ldr && lsg == ldg && lsb == ldb
 	assert rl.selection[0] == 0 && rl.selection[6 * rl.width + 10] == 200
+	sxd_emit_op_receipt('xform.layout_crop', 'test_xform_layout_crop_exact_margin_pixels')
 }
 
 fn test_xform_basic_flips_rotations_scale_translate_skew() {
@@ -676,6 +701,7 @@ fn test_xform_basic_flips_rotations_scale_translate_skew() {
 		},
 	])
 	assert !r0.ok
+	sxd_emit_op_receipt('xform.basic', 'test_xform_basic_flips_rotations_scale_translate_skew')
 }
 
 fn test_xform_perspective_identity_mirror_and_keystone() {
@@ -722,6 +748,7 @@ fn test_xform_perspective_identity_mirror_and_keystone() {
 		},
 	])
 	assert !rsing.ok
+	sxd_emit_op_receipt('xform.perspective', 'test_xform_perspective_identity_mirror_and_keystone')
 }
 
 fn test_xform_liquify_all_modes_and_sel_warp() {
@@ -847,6 +874,7 @@ fn test_xform_liquify_all_modes_and_sel_warp() {
 		},
 	])
 	assert rfield.ok && max_rgba_diff(img, rfield.rgba) > 30
+	sxd_emit_op_receipt('xform.liquify', 'test_xform_liquify_all_modes_and_sel_warp')
 }
 
 fn test_xform_liquify_twirl_ccw_parity_and_negative_strength() {
@@ -926,6 +954,7 @@ fn test_xform_mesh_warp_identity_and_presets() {
 		}
 		assert sel_diff > 10
 	}
+	sxd_emit_op_receipt('xform.mesh_warp', 'test_xform_mesh_warp_identity_and_presets')
 }
 
 // ============================================================================
@@ -996,6 +1025,7 @@ fn test_draw_fill_solid_opacity_mask_and_flood() {
 	tl_r, tl_g, tl_b, _ := px_rgba(rfl.rgba, w, 10, 10)
 	tr_r, tr_g, _, _ := px_rgba(rfl.rgba, w, 50, 10)
 	assert rfl.ok && tl_r == 10 && tl_g == 220 && tl_b == 230 && tr_r == 20 && tr_g == 230
+	sxd_emit_op_receipt('draw.fill', 'test_draw_fill_solid_opacity_mask_and_flood')
 }
 
 fn test_draw_gradient_linear_radial_conic_and_mask() {
@@ -1058,6 +1088,7 @@ fn test_draw_gradient_linear_radial_conic_and_mask() {
 	lr, _, lb, _ := px_rgba(rc.rgba, w, 14, 32)
 	assert rc.ok && ar >= 240 && ab <= 15 && abs_i(int(lr) - 128) <= 10
 	assert abs_i(int(lb) - 128) <= 10
+	sxd_emit_op_receipt('draw.gradient', 'test_draw_gradient_linear_radial_conic_and_mask')
 }
 
 fn test_draw_stroke_brush_eraser_opacity_and_mask() {
@@ -1103,6 +1134,7 @@ fn test_draw_stroke_brush_eraser_opacity_and_mask() {
 	_, _, _, ea_on := px_rgba(re.rgba, w, 32, 32)
 	_, _, _, ea_off := px_rgba(re.rgba, w, 32, 8)
 	assert re.ok && ea_on == 0 && ea_off == 255
+	sxd_emit_op_receipt('draw.stroke', 'test_draw_stroke_brush_eraser_opacity_and_mask')
 }
 
 fn test_draw_clone_copies_exact_pattern_patch() {
@@ -1141,6 +1173,7 @@ fn test_draw_clone_copies_exact_pattern_patch() {
 	}
 	fr, fg, fb, _ := px_rgba(rc.rgba, w, 48, 10)
 	assert fr == 40 && fg == 40 && fb == 40
+	sxd_emit_op_receipt('draw.clone', 'test_draw_clone_copies_exact_pattern_patch')
 }
 
 fn test_draw_heal_normal_and_freq_sep_preserve_dst_tone() {
@@ -1183,6 +1216,7 @@ fn test_draw_heal_normal_and_freq_sep_preserve_dst_tone() {
 		mean_hf := f64(sum_diff) / 49.0
 		assert mean_r > 175.0 && mean_r < 225.0 && mean_hf > 15.0
 	}
+	sxd_emit_op_receipt('draw.heal', 'test_draw_heal_normal_and_freq_sep_preserve_dst_tone')
 }
 
 fn test_draw_dodge_burn_directional_and_range() {
@@ -1246,6 +1280,7 @@ fn test_draw_dodge_burn_directional_and_range() {
 		},
 	])
 	assert rd_sh.ok && rd_hi.ok && px_luma(rd_sh.rgba, w, 32, 32) > px_luma(rd_hi.rgba, w, 32, 32) + 10.0
+	sxd_emit_op_receipt('draw.dodge_burn', 'test_draw_dodge_burn_directional_and_range')
 }
 
 fn test_draw_text_is_client_only_fail_closed() {
@@ -1262,4 +1297,145 @@ fn test_draw_text_is_client_only_fail_closed() {
 		},
 	])
 	assert !r.ok
+}
+
+// ============================================================================
+// 5. FX OPS (fx.sharpen, fx.blur, fx.vignette, fx.grain, fx.pixelate)
+// ============================================================================
+
+fn test_fx_sharpen_and_blur_directional_oracles() {
+	w, h := 48, 48
+	// High-contrast vertical step edge at x=24 for sharpen, checkerboard for blur.
+	mut step := make_solid_rgba(w, h, 80, 80, 80, 255)
+	for y := 0; y < h; y++ {
+		for x := 24; x < w; x++ {
+			off := (y * w + x) * 4
+			step[off], step[off + 1], step[off + 2] = 170, 170, 170
+		}
+	}
+	rs_id := run_ops(step, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.sharpen'
+		params: { 'radius': 2.0, 'amount': 0.0, 'threshold': 0.0 }
+	}])
+	assert rs_id.ok && rs_id.rgba == step
+	rs := run_ops(step, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.sharpen'
+		params: { 'radius': 2.0, 'amount': 1.5, 'threshold': 0.0 }
+	}])
+	assert rs.ok
+	orig_jump := int(step[(24 * w + 24) * 4]) - int(step[(24 * w + 23) * 4])
+	sharp_jump := int(rs.rgba[(24 * w + 24) * 4]) - int(rs.rgba[(24 * w + 23) * 4])
+	assert sharp_jump > orig_jump + 15, 'fx.sharpen did not boost edge contrast: ${sharp_jump} vs ${orig_jump}'
+	sxd_emit_op_receipt('fx.sharpen', 'test_fx_sharpen_and_blur_directional_oracles')
+
+	mut chk := make_solid_rgba(w, h, 0, 0, 0, 255)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			v := if ((x + y) & 1) == 0 { u8(220) } else { u8(40) }
+			chk[off], chk[off + 1], chk[off + 2] = v, v, v
+		}
+	}
+	for bmode in ['gaussian', 'motion', 'surface'] {
+		rb := run_ops(chk, w, h, []u8{}, [ImageOpItem{
+			op:     'fx.blur'
+			mode:   bmode
+			params: { 'radius': 2.5, 'threshold': 200.0, 'angle_deg': 0.0 }
+		}])
+		assert rb.ok, 'fx.blur mode=${bmode} failed: ${rb.error_reason}'
+		d_orig := abs_i(int(chk[(24 * w + 24) * 4]) - int(chk[(24 * w + 25) * 4]))
+		d_blur := abs_i(int(rb.rgba[(24 * w + 24) * 4]) - int(rb.rgba[(24 * w + 25) * 4]))
+		assert d_blur < d_orig / 2, 'fx.blur ${bmode} did not attenuate checkerboard: ${d_blur} vs ${d_orig}'
+	}
+	sxd_emit_op_receipt('fx.blur', 'test_fx_sharpen_and_blur_directional_oracles')
+}
+
+fn test_fx_vignette_grain_and_pixelate_oracles() {
+	w, h := 48, 48
+	mid := make_solid_rgba(w, h, 140, 140, 140, 255)
+
+	// fx.vignette: amount=0 identity; amount=0.9 darkens corners relative to center.
+	rv0 := run_ops(mid, w, h, []u8{}, [ImageOpItem{ op: 'fx.vignette', params: { 'amount': 0.0 } }])
+	assert rv0.ok && rv0.rgba == mid
+	rv := run_ops(mid, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.vignette'
+		params: { 'amount': 0.9, 'midpoint': 0.4, 'feather': 0.4 }
+	}])
+	assert rv.ok
+	assert px_luma(rv.rgba, w, 24, 24) > px_luma(rv.rgba, w, 1, 1) + 40.0
+	sxd_emit_op_receipt('fx.vignette', 'test_fx_vignette_grain_and_pixelate_oracles')
+
+	// fx.grain: deterministic per seed, different across seeds, adds non-zero variance.
+	rg0 := run_ops(mid, w, h, []u8{}, [ImageOpItem{ op: 'fx.grain', params: { 'amount': 0.0 } }])
+	assert rg0.ok && rg0.rgba == mid
+	rg1 := run_ops(mid, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.grain'
+		params: { 'amount': 0.35, 'monochrome': 1.0, 'seed': 7.0 }
+	}])
+	rg1_dup := run_ops(mid, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.grain'
+		params: { 'amount': 0.35, 'monochrome': 1.0, 'seed': 7.0 }
+	}])
+	rg2 := run_ops(mid, w, h, []u8{}, [ImageOpItem{
+		op:     'fx.grain'
+		params: { 'amount': 0.35, 'monochrome': 1.0, 'seed': 99.0 }
+	}])
+	assert rg1.ok && rg1_dup.ok && rg2.ok
+	assert rg1.rgba == rg1_dup.rgba && rg1.rgba != rg2.rgba
+	assert max_rgba_diff(mid, rg1.rgba) >= 15
+	sxd_emit_op_receipt('fx.grain', 'test_fx_vignette_grain_and_pixelate_oracles')
+
+	// fx.pixelate: 8x8 cells become uniform while preserving quadrant color separation.
+	q := make_four_quadrant_rgba(w, h)
+	rp := run_ops(q, w, h, []u8{}, [ImageOpItem{ op: 'fx.pixelate', params: { 'cell_size': 8.0 } }])
+	assert rp.ok
+	r0, g0, b0, _ := px_rgba(rp.rgba, w, 0, 0)
+	r7, g7, b7, _ := px_rgba(rp.rgba, w, 7, 7)
+	rt, gt, _, _ := px_rgba(rp.rgba, w, 40, 4)
+	assert r0 == r7 && g0 == g7 && b0 == b7 && r0 > 200 && gt > 200 && rt < 50
+	sxd_emit_op_receipt('fx.pixelate', 'test_fx_vignette_grain_and_pixelate_oracles')
+}
+
+fn test_tone_scan_cleanup_chroma_and_ink_oracle() {
+	w, h := 48, 48
+	mut scan := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			illum := 0.72 + 0.24 * (f64(x) / f64(w - 1))
+			scan[off] = u8(math.round(235.0 * illum))
+			scan[off + 1] = u8(math.round(228.0 * illum))
+			scan[off + 2] = u8(math.round(212.0 * illum))
+			scan[off + 3] = 255
+		}
+	}
+	for y := 16; y < 22; y++ {
+		for x := 10; x < 38; x++ {
+			off := (y * w + x) * 4
+			scan[off], scan[off + 1], scan[off + 2] = 225, 195, 30
+		}
+	}
+	for y := 26; y < 32; y++ {
+		for x := 10; x < 38; x++ {
+			off := (y * w + x) * 4
+			scan[off], scan[off + 1], scan[off + 2] = 25, 25, 25
+		}
+	}
+	luma_res := run_ops(scan, w, h, []u8{}, [ImageOpItem{
+		op: 'tone.scan_cleanup', mode: 'luma'
+		params: { 'blur_radius': 12.0, 'black_point': 0.15, 'white_point': 0.90 }
+	}])
+	assert luma_res.ok, luma_res.error_reason
+	pr, pg, _, _ := px_rgba(luma_res.rgba, w, 6, 6)
+	yr, yg, yb, _ := px_rgba(luma_res.rgba, w, 24, 19)
+	assert pr > 230 && pg > 230 && int(yr) - int(yb) > 90 && int(yg) - int(yb) > 80
+	ink_res := run_ops(scan, w, h, []u8{}, [ImageOpItem{
+		op: 'tone.scan_cleanup', mode: 'ink'
+		params: { 'blur_radius': 12.0, 'black_point': 0.15, 'white_point': 0.90 }
+	}])
+	assert ink_res.ok
+	ir, ig, ib, _ := px_rgba(ink_res.rgba, w, 24, 19)
+	kr, _, _, _ := px_rgba(ink_res.rgba, w, 24, 29)
+	assert ir == ig && ig == ib && kr < 40
+	sxd_emit_op_receipt('tone.scan_cleanup', 'test_tone_scan_cleanup_chroma_and_ink_oracle')
 }

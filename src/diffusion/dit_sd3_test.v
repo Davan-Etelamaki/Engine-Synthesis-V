@@ -372,7 +372,7 @@ fn test_sd35_joint_block_fp64_parity() {
 fn test_sd35_controlnet_zero_identity_and_delta() {
 	cfg := tiny_sd35_cfg()
 	weights := init_sd35_deterministic_weights(cfg, 3001) or { panic(err) }
-	cn := init_sd35_controlnet_deterministic(cfg, 'depth-ctrl', 4001, cfg.depth, 0.4) or {
+	cn := init_sd35_controlnet_deterministic(&cfg, 'depth-ctrl', 4001, cfg.depth, 0.4) or {
 		panic(err)
 	}
 	pipe := Sd35Pipeline{
@@ -534,14 +534,14 @@ fn test_sd35_denoising_and_nan_rejection() {
 		neg_txt_len: 2
 		neg_pooled:  neg_p
 	}
-	res1 := run_sd35_denoising(&pipe, params) or { panic(err) }
-	res2 := run_sd35_denoising(&pipe, params) or { panic(err) }
+	res1 := run_sd35_denoising(&pipe, &params) or { panic(err) }
+	res2 := run_sd35_denoising(&pipe, &params) or { panic(err) }
 	assert res1.steps_run == 4
 	assert res1.sigmas.len == 5
 	assert res1.latent == res2.latent
 
 	// Img2img partial denoise executes fewer steps.
-	img2img_res := run_sd35_denoising(&pipe, Sd35DenoiseParams{
+	img2img_res := run_sd35_denoising(&pipe, &Sd35DenoiseParams{
 		width:       4
 		height:      4
 		steps:       4

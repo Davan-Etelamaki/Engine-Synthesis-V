@@ -456,6 +456,8 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 		mut ref_lat := []f32{}
 		mut final_w := 0
 		mut final_h := 0
+		mut zone_cond_cache := map[string][]f32{}
+		mut zone_len_cache := map[string]int{}
 		for stage_idx, stage in plan.stages {
 			mut step_cond_cache, uncond, uncond_len := prepare_stage_prompt_cond(&plan,
 				stage.steps, te)!
@@ -502,8 +504,8 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 			ctrl_nchw := decode_control_maps_nchw(control_maps, stage.width, stage.height)!
 			mut prev_denoised := []f64{}
 			mut apg_state := ProjectedGuidanceState{}
-			mut zone_cond_cache := map[string][]f32{}
-			mut zone_len_cache := map[string]int{}
+			zone_cond_cache.clear()
+			zone_len_cache.clear()
 			for z in plan.regional_zones {
 				if z.prompt !in zone_cond_cache {
 					zc, _, zc_len := te.encode_prompt(z.prompt, plan.negative_prompt,
@@ -531,7 +533,7 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 					[]f32{}
 				}
 				pred_cond, pred_uncond := apply_regional_and_ref_cond(raw_pred_cond,
-					raw_pred_uncond, latent, f32(sigma), lat_ch, lat_h, lat_w, stage, plan, te,
+					raw_pred_uncond, latent, f32(sigma), lat_ch, lat_h, lat_w, &stage, &plan, te,
 					backbone, ref_lat, pred_type, zone_cond_cache, zone_len_cache, ctrl_nchw)!
 				mut pred_f64 := []f64{}
 				if math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && pred_uncond.len > 0 {
@@ -702,7 +704,7 @@ pub fn (mut e DiffusionEngine) load_model(model_name string) !ModelStatus {
 	}
 	if target !in e.model_paths && target !in e.backends_by_model {
 		if e.cfg.models_dir.len > 0 && os.is_dir(e.cfg.models_dir) {
-			e.refresh_assets() or {}
+			_ = e.refresh_assets()!
 		}
 	}
 	if target !in e.model_paths && target !in e.backends_by_model {
@@ -854,7 +856,7 @@ pub fn (mut e DiffusionEngine) preprocess_image(image_b64 string, kind Preproces
 		e.errors_total++
 		return err
 	}
-	out_rgb := e.run_preproc_rgb(kind, norm.pixels, decoded.height, decoded.width, params) or {
+	out_rgb := e.run_preproc_rgb(kind, norm.pixels, decoded.height, decoded.width, &params) or {
 		e.errors_total++
 		return err
 	}
@@ -920,7 +922,7 @@ fn (mut e DiffusionEngine) next_seed(req_seed i64) i64 {
 	return if s < 0 { -s } else { s }
 }
 
-fn (mut e DiffusionEngine) prepare_control_previews(plan WorkflowPlan) ![]EncodedImage {
+fn (mut e DiffusionEngine) prepare_control_previews(plan &WorkflowPlan) ![]EncodedImage {
 	mut previews := []EncodedImage{}
 	for st in plan.stages {
 		for cn in st.controlnets {
@@ -931,7 +933,7 @@ fn (mut e DiffusionEngine) prepare_control_previews(plan WorkflowPlan) ![]Encode
 				continue
 			}
 			e.touch_controlnet(cn.model)!
-			low_t, high_t := effective_canny_thresholds(cn)
+			low_t, high_t := effective_canny_thresholds(&cn)
 			params := PreprocParams{
 				invert:        cn.invert
 				dilate_radius: cn.dilate_radius
@@ -959,7 +961,7 @@ fn (mut e DiffusionEngine) prepare_control_previews(plan WorkflowPlan) ![]Encode
 	return previews
 }
 
-fn format_png_stage_kvs(st WorkflowStage, seed i64, model_name string, arch DiffusionArch, out_w int, out_h int) []string {
+fn format_png_stage_kvs(st &WorkflowStage, seed i64, model_name string, arch DiffusionArch, out_w int, out_h int) []string {
 	sz_w := if out_w > 0 { out_w } else { st.width }
 	sz_h := if out_h > 0 { out_h } else { st.height }
 	mut kvs := [
@@ -989,21 +991,21 @@ fn format_png_stage_kvs(st WorkflowStage, seed i64, model_name string, arch Diff
 	return kvs
 }
 
-fn format_png_parameters_text(plan WorkflowPlan, seed i64, model_name string, arch DiffusionArch, out_w int, out_h int) string {
+fn format_png_parameters_text(plan &WorkflowPlan, seed i64, model_name string, arch DiffusionArch, out_w int, out_h int) string {
 	mut lines := []string{}
 	lines << plan.prompt
 	if plan.negative_prompt.trim_space().len > 0 {
 		lines << 'Negative prompt: ${plan.negative_prompt}'
 	}
 	if plan.stages.len == 0 {
-		lines << format_png_stage_kvs(WorkflowStage{}, seed, model_name, arch, out_w, out_h).join(', ')
+		lines << format_png_stage_kvs(&WorkflowStage{}, seed, model_name, arch, out_w, out_h).join(', ')
 		return lines.join('\n')
 	}
 	last_idx := plan.stages.len - 1
 	for idx, st in plan.stages {
 		sw := if idx == last_idx && out_w > 0 { out_w } else { st.width }
 		sh := if idx == last_idx && out_h > 0 { out_h } else { st.height }
-		kvs := format_png_stage_kvs(st, seed, model_name, arch, sw, sh)
+		kvs := format_png_stage_kvs(&st, seed, model_name, arch, sw, sh)
 		if idx == 0 {
 			lines << kvs.join(', ')
 		} else {
@@ -1013,7 +1015,7 @@ fn format_png_parameters_text(plan WorkflowPlan, seed i64, model_name string, ar
 	return lines.join('\n')
 }
 
-fn attach_png_metadata(img EncodedImage, plan WorkflowPlan, seed i64, model_name string, arch DiffusionArch) EncodedImage {
+fn attach_png_metadata(img EncodedImage, plan &WorkflowPlan, seed i64, model_name string, arch DiffusionArch) EncodedImage {
 	if img.format != .png || img.data.len < 8 {
 		return img
 	}
@@ -1045,13 +1047,17 @@ pub fn (mut e DiffusionEngine) generate(req ImageGenRequest) !ImageGenResult {
 		e.errors_total++
 		return err
 	}
-	for lu in plan.loras {
+	need_cm, cm_ref_px := resolve_gen_color_match_ref(&plan) or {
+		e.errors_total++
+		return err
+	}
+	for lu in collect_effective_plan_loras(&plan) {
 		e.touch_lora(lu.name) or {
 			e.errors_total++
 			return err
 		}
 	}
-	ctrl_maps := e.prepare_control_previews(plan) or {
+	ctrl_maps := e.prepare_control_previews(&plan) or {
 		e.errors_total++
 		return err
 	}
@@ -1069,14 +1075,21 @@ pub fn (mut e DiffusionEngine) generate(req ImageGenRequest) !ImageGenResult {
 			e.progress_cb(true, i, req.n, 0.0)
 		}
 		img_seed := base_seed + i64(i)
-		img := backend.generate_fn(plan, img_seed, no_px, no_px, ctrl_maps, f32(1.0), 0) or {
+		mut img := backend.generate_fn(plan, img_seed, no_px, no_px, ctrl_maps, f32(1.0), 0) or {
 			if e.progress_cb != unsafe { nil } {
 				e.progress_cb(false, i, req.n, 0.0)
 			}
 			e.errors_total++
 			return err
 		}
-		images << attach_png_metadata(img, plan, img_seed, target, arch)
+		if need_cm {
+			img = apply_color_match_encoded(img, &cm_ref_px, plan.color_match,
+				plan.output_format, plan.output_compression, img_seed) or {
+				e.errors_total++
+				return err
+			}
+		}
+		images << attach_png_metadata(img, &plan, img_seed, target, arch)
 	}
 	if e.progress_cb != unsafe { nil } {
 		e.progress_cb(false, req.n, req.n, 0.0)
@@ -1112,7 +1125,7 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 		e.errors_total++
 		return err
 	}
-	raw_plan := build_edit_workflow_plan(req, target_arch) or {
+	raw_plan := build_edit_workflow_plan(&req, target_arch) or {
 		e.errors_total++
 		return err
 	}
@@ -1128,7 +1141,7 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 		e.errors_total++
 		return err
 	}
-	plan, target_w, target_h, use_stage_dims := resolve_edit_plan_and_dims(raw_plan,
+	plan, target_w, target_h, use_stage_dims := resolve_edit_plan_and_dims(&raw_plan,
 		raw_init_px.width, raw_init_px.height, req.tiled_upscale.enabled)
 	init_px := prepare_edit_init_px(&raw_init_px, &plan, target_w, target_h, req.resize_mode) or {
 		e.errors_total++
@@ -1146,13 +1159,13 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 		}
 		mask_opt = mask_px
 	}
-	for lu in plan.loras {
+	for lu in collect_effective_plan_loras(&plan) {
 		e.touch_lora(lu.name) or {
 			e.errors_total++
 			return err
 		}
 	}
-	ctrl_maps := e.prepare_control_previews(plan) or {
+	ctrl_maps := e.prepare_control_previews(&plan) or {
 		e.errors_total++
 		return err
 	}
@@ -1328,7 +1341,7 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				return err
 			}
 		}
-		images << attach_png_metadata(img, plan, img_seed, target, arch)
+		images << attach_png_metadata(img, &plan, img_seed, target, arch)
 	}
 	if e.progress_cb != unsafe { nil } {
 		e.progress_cb(false, req.base.n, req.base.n, 0.0)

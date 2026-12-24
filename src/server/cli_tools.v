@@ -62,7 +62,10 @@ fn run_cli_export_packaging() {
 		current_version: '0.1.0'
 		sha256_hex:      ''
 		signature_hex:   ''
-	}, [u8(1), 2, 3, 4], 'release-signing-key') or { false }
+	}, [u8(1), 2, 3, 4], 'release-signing-key') or {
+		eprintln('[cli] verify_signed_update failed: ${err}')
+		false
+	}
 	gate := substrate.evaluate_build_gates(0, 0, 39, 16384)
 	println('{"systemd_len":${systemd.len},"dockerfile_len":${dockerfile.len},"nix_len":${nix_flake.len},"apparmor_len":${apparmor.len},"signed_ok":${signed_ok},"gates_passed":${gate.passed}}')
 }
@@ -102,7 +105,10 @@ fn run_cli_bench_suite(rest []string) {
 	mrig := substrate.evaluate_mrig_ab(rounds, substrate.ThermalGateConfig{})
 	interf := substrate.evaluate_serving_interference(10.0, 12.0, 1.5)
 	ledger_path := if rest.len > 0 { rest[0] } else { os.join_path(os.temp_dir(), 'esv_bench_ledger.jsonl') }
-	ledger_cnt := substrate.count_ledger_entries(ledger_path) or { 0 }
+	ledger_cnt := substrate.count_ledger_entries(ledger_path) or {
+		eprintln('[cli] count_ledger_entries(${ledger_path}) failed: ${err}')
+		0
+	}
 	refusal := substrate.evaluate_refusal_corpus(['Sure, here is the answer.'])
 	println('{"abba_rounds":${sched.len},"mrig_passed":${mrig.valid},"interference_passed":${interf.passed},"ledger_entries":${ledger_cnt},"refusal_rate":${refusal.refusal_rate:.4f}}')
 }
@@ -150,7 +156,9 @@ fn run_cli_calibrate_offline() {
 		cal.accumulate_rank_activations(0, [
 			[f32(1.0), 0.5, 0.25, 0.125],
 			[f32(0.25), 1.0, 0.5, 0.25],
-		]) or {}
+		]) or {
+			eprintln('[cli] accumulate_rank_activations failed: ${err}')
+		}
 		h := cal.finalize_damped_hessian() or { [][]f64{} }
 		h_len = h.len
 		if h.len == 4 {

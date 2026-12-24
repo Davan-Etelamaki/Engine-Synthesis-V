@@ -108,12 +108,12 @@ fn (mut m Qwen4ExpModel) stat_dev_f16(ptr voidptr, n int) MtpTensorStat {
 	}
 }
 
-fn fmt_stat(label string, st MtpTensorStat) string {
+fn fmt_stat(label string, st &MtpTensorStat) string {
 	return '[verify-mtp] stage=${label:-22s} rms=${st.rms:8.4f} min=${st.min_v:9.4f} max=${st.max_v:9.4f} nan=${st.nans} v0..3=[${st.v0:.4f}, ${st.v1:.4f}, ${st.v2:.4f}, ${st.v3:.4f}]'
 }
 
 fn (mut m Qwen4ExpModel) mtp_eval_single_step(
-	hcfg MtpHypCfg,
+	hcfg &MtpHypCfg,
 	streams_host []f32,
 	tok_id u32,
 	kv_pos int,
@@ -168,7 +168,8 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 	// Upload streams_host -> m.mtp_head.streams_f32
 	m.streams.dma_h2d_sync(voidptr(m.mtp_head.streams_f32), streams_host.data, u64(streams_host.len) * 4)
 	if print_stages {
-		println(fmt_stat('0_trunk_streams_in', m.stat_dev_f32(voidptr(m.mtp_head.streams_f32), hc_mult * hidden_dim)))
+		st0 := m.stat_dev_f32(voidptr(m.mtp_head.streams_f32), hc_mult * hidden_dim)
+		println(fmt_stat('0_trunk_streams_in', &st0))
 	}
 
 	// Upload token, pos, seqlen, block_table
@@ -198,19 +199,22 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		return error('embed_lookup_f16 failed')
 	}
 	if print_stages {
-		println(fmt_stat('1_tok_emb', m.stat_dev_f16(m.mtp_head.tok_emb_buf, hidden_dim)))
+		st1 := m.stat_dev_f16(m.mtp_head.tok_emb_buf, hidden_dim)
+		println(fmt_stat('1_tok_emb', &st1))
 	}
 	if cuda.rmsnorm_f16(m.mtp_head.tok_emb_buf, m.mtp_head.pre_fc_norm_embed_w, unsafe { nil }, m.act.normed, 1, i32(hidden_dim), eps, 0, hcfg.embed_unit_offset, m.streams.compute) != 0 {
 		return error('pre_fc_norm_embedding failed')
 	}
 	if print_stages {
-		println(fmt_stat('2_pre_fc_norm_emb', m.stat_dev_f16(m.act.normed, hidden_dim)))
+		st2 := m.stat_dev_f16(m.act.normed, hidden_dim)
+		println(fmt_stat('2_pre_fc_norm_emb', &st2))
 	}
-	if m.run_linear(m.act.normed, m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, 1, hidden_dim, hidden_dim) != 0 {
+	if m.run_linear(m.act.normed, &m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, 1, hidden_dim, hidden_dim) != 0 {
 		return error('fc_embedding failed')
 	}
 	if print_stages {
-		println(fmt_stat('3_fc_embed_out', m.stat_dev_f16(m.mtp_head.tok_emb_buf, hidden_dim)))
+		st3 := m.stat_dev_f16(m.mtp_head.tok_emb_buf, hidden_dim)
+		println(fmt_stat('3_fc_embed_out', &st3))
 	}
 
 	// 2. Hidden combine
@@ -221,7 +225,7 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		if cuda.rmsnorm_f16(m.act.residual, m.mtp_head.pre_fc_norm_hidden_w, unsafe { nil }, m.act.normed, 1, i32(hidden_dim), eps, 0, hcfg.hidden_unit_offset, m.streams.compute) != 0 {
 			return error('collapsed rmsnorm failed')
 		}
-		if m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, 1, hidden_dim, hidden_dim) != 0 {
+		if m.run_linear(m.act.normed, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, 1, hidden_dim, hidden_dim) != 0 {
 			return error('collapsed fc_hidden failed')
 		}
 		if cuda.hc_expand_f32(m.mtp_head.next_hidden, m.mtp_head.streams_f32, 1, i32(hidden_dim), i32(hc_mult), m.streams.compute) != 0 {
@@ -237,13 +241,15 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 			return error('rmsnorm_grouped failed')
 		}
 		if print_stages {
-			println(fmt_stat('4_pre_fc_norm_hid', m.stat_dev_f16(m.mtp_head.normed_streams_f16, hc_mult * hidden_dim)))
+			st4 := m.stat_dev_f16(m.mtp_head.normed_streams_f16, hc_mult * hidden_dim)
+			println(fmt_stat('4_pre_fc_norm_hid', &st4))
 		}
-		if m.run_linear(m.mtp_head.normed_streams_f16, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, hc_mult, hidden_dim, hidden_dim) != 0 {
+		if m.run_linear(m.mtp_head.normed_streams_f16, &m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, hc_mult, hidden_dim, hidden_dim) != 0 {
 			return error('fc_hidden failed')
 		}
 		if print_stages {
-			println(fmt_stat('5_fc_hidden_out', m.stat_dev_f16(m.mtp_head.next_hidden, hc_mult * hidden_dim)))
+			st5 := m.stat_dev_f16(m.mtp_head.next_hidden, hc_mult * hidden_dim)
+			println(fmt_stat('5_fc_hidden_out', &st5))
 		}
 		if hcfg.stream_tap_false || hcfg.half_scale || hcfg.no_fc_hidden || hcfg.no_fc_embed {
 			mut fh_u16 := []u16{len: hc_mult * hidden_dim}
@@ -284,7 +290,8 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		}
 	}
 	if print_stages {
-		println(fmt_stat('6_combined_streams', m.stat_dev_f32(voidptr(m.mtp_head.streams_f32), hc_mult * hidden_dim)))
+		st6 := m.stat_dev_f32(voidptr(m.mtp_head.streams_f32), hc_mult * hidden_dim)
+		println(fmt_stat('6_combined_streams', &st6))
 	}
 
 	// 3. mtp.layers.0
@@ -299,11 +306,13 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		}
 	}
 	if print_stages {
-		println(fmt_stat('7_after_attn_grmix', m.stat_dev_f16(m.act.normed, hidden_dim)))
+		st7 := m.stat_dev_f16(m.act.normed, hidden_dim)
+		println(fmt_stat('7_after_attn_grmix', &st7))
 	}
-	m.run_qsa_attention_step(lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, 0, 1, 1, 1, eff_kv, rope_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, hcfg.qknorm_unit_offset, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, []i32{}, []i32{})!
+	m.run_qsa_attention_step(&lw, 'mtp.layers.0', false, m.mtp_head.kv_layer_idx, 0, 0, 1, 1, 1, eff_kv, rope_pos, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, hcfg.qknorm_unit_offset, false, false, false, unsafe { &u16(nil) }, &desc_val, m.act.normed, []i32{}, []i32{})!
 	if print_stages {
-		println(fmt_stat('8_after_qsa_attn', m.stat_dev_f16(m.act.normed, hidden_dim)))
+		st8 := m.stat_dev_f16(m.act.normed, hidden_dim)
+		println(fmt_stat('8_after_qsa_attn', &st8))
 	}
 	if cuda.gr_apply_f32(m.mtp_head.streams_f32, m.act.normed, m.hc_slots.post_a_f32, 1, i32(hidden_dim), i32(hc_mult), m.streams.compute) != 0 {
 		return error('mtp attn gr_apply failed')
@@ -317,9 +326,10 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 			return error('mtp mlp gr_mix_f32 failed')
 		}
 	}
-	m.run_moe_exl3_block(lw, 'mtp.layers.0', 1, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, f32(0.0), false)!
+	m.run_moe_exl3_block(&lw, 'mtp.layers.0', 1, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, f32(0.0), false)!
 	if print_stages {
-		println(fmt_stat('9_after_moe', m.stat_dev_f16(m.act.moe_out, hidden_dim)))
+		st9 := m.stat_dev_f16(m.act.moe_out, hidden_dim)
+		println(fmt_stat('9_after_moe', &st9))
 	}
 	if cuda.gr_apply_f32(m.mtp_head.streams_f32, m.act.moe_out, m.hc_slots.post_b_f32, 1, i32(hidden_dim), i32(hc_mult), m.streams.compute) != 0 {
 		return error('mtp mlp gr_apply failed')
@@ -334,7 +344,8 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		}
 	}
 	if print_stages {
-		println(fmt_stat('10_after_mixer', m.stat_dev_f16(m.mtp_head.next_hidden, hidden_dim)))
+		st10 := m.stat_dev_f16(m.mtp_head.next_hidden, hidden_dim)
+		println(fmt_stat('10_after_mixer', &st10))
 	}
 
 	// 4. Full lm_head logits -> host f32 -> top-5 + target rank
@@ -348,7 +359,7 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 		cb:        m.act.lm_head_cb
 		global_sc: m.act.lm_head_gsc
 	}
-	if m.run_linear(m.mtp_head.next_hidden, lm_lin, m.act.logits_f16, 1, hidden_dim, vocab_size) != 0 {
+	if m.run_linear(m.mtp_head.next_hidden, &lm_lin, m.act.logits_f16, 1, hidden_dim, vocab_size) != 0 {
 		return error('mtp verify lm_head failed')
 	}
 	if cuda.cast_f16_to_f32(m.act.logits_f16, m.mtp_head.logits_buf, i32(vocab_size), m.streams.compute) != 0 {
@@ -476,7 +487,7 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 
 	// 3. Stage-by-stage probe on t=0: (saved_streams[0], gt_out[0]) -> should predict gt_out[1]
 	println('=== STAGE PROBE (t=0: in_tok=${gt_out[0]} -> expected=${gt_out[1]}) ===')
-	top1_0, _, top1_v0, top5_0 := m.mtp_eval_single_step(MtpHypCfg{ name: 'H0_baseline' }, saved_streams[0], gt_out[0], gt_pos[0] + 1, gt_pos[0] + 1, block_table, true)!
+	top1_0, _, top1_v0, top5_0 := m.mtp_eval_single_step(&MtpHypCfg{ name: 'H0_baseline' }, saved_streams[0], gt_out[0], gt_pos[0] + 1, gt_pos[0] + 1, block_table, true)!
 	mut logits0 := []f32{len: vocab_size}
 	m.streams.dma_d2h_sync(logits0.data, voidptr(m.mtp_head.logits_buf), u64(vocab_size) * 4)
 	r0, lv0 := rank_in_logits(logits0, int(gt_out[1]))
@@ -509,7 +520,7 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 		n_eval := n_steps - 1
 		for t := 0; t < n_eval; t++ {
 			st_idx := if h.use_prev_stream && t > 0 { t - 1 } else { t }
-			p1, _, _, p5 := m.mtp_eval_single_step(h, saved_streams[st_idx], gt_out[t], gt_pos[t] + 1, gt_pos[t] + 1, block_table, false)!
+			p1, _, _, p5 := m.mtp_eval_single_step(&h, saved_streams[st_idx], gt_out[t], gt_pos[t] + 1, gt_pos[t] + 1, block_table, false)!
 			m.streams.dma_d2h_sync(logits_buf.data, voidptr(m.mtp_head.logits_buf), u64(vocab_size) * 4)
 			exp_tok := int(gt_out[t + 1])
 			rk, _ := rank_in_logits(logits_buf, exp_tok)

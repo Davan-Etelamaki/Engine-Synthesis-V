@@ -12,7 +12,7 @@ import net
 import net.http
 
 fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
-	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
 
@@ -256,8 +256,8 @@ fn test_compose_workflow_plan_validation_and_roundtrip() {
 	// Output parsing clamps current_step_index [0, 12] and normalizes edit_mode/status/save_as.
 	ctx := resolve_prompt_assist_model_context('RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors',
 		'sdxl', false, [], [])
-	plan_rules := prompt_assist_plan_edit_rules(ctx)
-	rev_rules := prompt_assist_review_edit_rules(ctx, PromptAssistReviewCtx{
+	plan_rules := prompt_assist_plan_edit_rules(&ctx)
+	rev_rules := prompt_assist_review_edit_rules(&ctx, &PromptAssistReviewCtx{
 		pass_index: 1
 		max_passes: 4
 	})
@@ -418,8 +418,8 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 
 	// 1. Final JSON template in both plan_edit and review_edit includes all 5 compositional keys.
 	for rules in [
-		prompt_assist_plan_edit_rules(ctx),
-		prompt_assist_review_edit_rules(ctx, PromptAssistReviewCtx{
+		prompt_assist_plan_edit_rules(&ctx),
+		prompt_assist_review_edit_rules(&ctx, &PromptAssistReviewCtx{
 			pass_index: 1
 			max_passes: 4
 		}),
@@ -470,8 +470,8 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 		ref_b64s:   nr_b
 		ref_labels: nr_l
 	}
-	plan_body := build_prompt_assist_upstream_body_ex('workstation', 'plan_edit', ctx, 'coat', '',
-		'put jacket', '', 'image/png', p1, '', '', rev)
+	plan_body := build_prompt_assist_upstream_body_ex('workstation', 'plan_edit', &ctx, 'coat', '',
+		'put jacket', '', 'image/png', p1, '', '', &rev)
 	assert plan_body.contains('Image 1 (source/original):')
 	assert plan_body.contains('Image 2 (active inpaint mask — white=edit, black=keep):')
 	assert plan_body.contains('Image 3 (ref_1, ref_2):')
@@ -480,8 +480,8 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 	assert plan_body.contains('- Image 1 (source/original)')
 	assert plan_body.contains('- Image 4 (ref_3, jacket_ref)')
 
-	rev_body := build_prompt_assist_upstream_body_ex('workstation', 'review_edit', ctx, 'coat',
-		'', 'fix', '', 'image/png', p1, 'image/png', p2, rev)
+	rev_body := build_prompt_assist_upstream_body_ex('workstation', 'review_edit', &ctx, 'coat',
+		'', 'fix', '', 'image/png', p1, 'image/png', p2, &rev)
 	assert rev_body.contains('Image 1 (latest edited / After):')
 	assert rev_body.contains('Image 2 (original source / Before):')
 	assert rev_body.contains('Image 3 (active inpaint mask — white=edit, black=keep):')
@@ -490,17 +490,17 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 	assert rev_body.count('"type":"image_url"') == 5
 
 	// 3. normalize_plan_edit preserves "composite" when comp_ops are present (and downgrades without them).
-	comp_norm := normalize_plan_edit(PlanEditRawInput{
+	comp_norm := normalize_plan_edit(&PlanEditRawInput{
 		raw_edit_mode:     'composite'
 		has_composite_ops: true
-	}, ctx)
+	}, &ctx)
 	assert comp_norm.edit_mode == 'composite'
-	downgrade_norm := normalize_plan_edit(PlanEditRawInput{
+	downgrade_norm := normalize_plan_edit(&PlanEditRawInput{
 		raw_edit_mode:     'composite'
 		has_composite_ops: false
-	}, ctx)
+	}, &ctx)
 	assert downgrade_norm.edit_mode == 'img2img'
-	inpaint_norm := normalize_plan_edit(PlanEditRawInput{
+	inpaint_norm := normalize_plan_edit(&PlanEditRawInput{
 		raw_edit_mode:     'composite'
 		has_composite_ops: true
 		regions:           [PromptAssistRegion{
@@ -510,7 +510,7 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 			x2:    0.5
 			y2:    0.5
 		}]
-	}, ctx)
+	}, &ctx)
 	assert inpaint_norm.edit_mode == 'inpaint'
 
 	// 4. parse_raw_composite_ops aliases, {x,y,w,h}, string bool "true", and pixel-coord (>1.0) rejection.
@@ -617,7 +617,7 @@ fn test_image_edit_reference_images_b64_parse_and_autoguide() {
 
 	// Auto-enables reference_guide (0.35 / 0.50) when weight == 0; preserves explicit weight > 0.
 	base0 := diffusion.ImageGenRequest{}
-	b_auto, r_auto := attach_edit_reference_images(base0, [png_b64])
+	b_auto, r_auto := attach_edit_reference_images(&base0, [png_b64])
 	assert r_auto.len == 1 && b_auto.reference_images_b64.len == 1
 	assert b_auto.reference_guide.weight == f32(0.35)
 	assert b_auto.reference_guide.style_fidelity == f32(0.50)
@@ -627,7 +627,7 @@ fn test_image_edit_reference_images_b64_parse_and_autoguide() {
 			style_fidelity: 0.80
 		}
 	}
-	b_cust, _ := attach_edit_reference_images(base_custom, [png_b64])
+	b_cust, _ := attach_edit_reference_images(&base_custom, [png_b64])
 	assert b_cust.reference_guide.weight == f32(0.72)
 	assert b_cust.reference_guide.style_fidelity == f32(0.80)
 

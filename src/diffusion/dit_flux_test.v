@@ -111,7 +111,7 @@ fn fx_make_tiny_model(arch DiffusionArch, guidance_embeds bool, shared_mod bool)
 		final_linear_w: fx_det_f32(403, cfg.out_channels * h, 0.15)
 		final_linear_b: fx_det_f32(404, cfg.out_channels, 0.02)
 	}
-	return new_flux_model(cfg, w) or { panic(err) }
+	return new_flux_model(&cfg, &w) or { panic(err) }
 }
 
 fn fx_ref_lin_f64(x []f64, w []f32, b []f32, rows int, in_d int, out_d int) []f64 {
@@ -290,7 +290,7 @@ fn test_flux_fp64_parity_controlnet_union_and_lora_isolation() {
 	pos := flux_build_pos_ids(2, 2, 2)
 	joint_in := fx_det_f32(404, 6 * 16, 0.4)
 	vec_silu := fx_det_f32(505, 16, 0.3)
-	sb_out, _ := flux_run_single_block(joint_in, 6, vec_silu, []f32{}, model.weights.single_blocks[0], model.cfg, pos, 'single_blocks.0', unsafe { nil }) or { panic(err) }
+	sb_out, _ := flux_run_single_block(joint_in, 6, vec_silu, []f32{}, &model.weights.single_blocks[0], &model.cfg, pos, 'single_blocks.0', unsafe { nil }) or { panic(err) }
 	sb_ref := fx_ref_single_block_f64(joint_in, 6, vec_silu, model.weights.single_blocks[0], model.cfg, pos)
 	for i := 0; i < sb_ref.len; i++ {
 		assert math.abs(f64(sb_out[i]) - sb_ref[i]) < 1e-5
@@ -299,8 +299,8 @@ fn test_flux_fp64_parity_controlnet_union_and_lora_isolation() {
 	// Double-block differential check: deterministic & finite
 	img_in := fx_det_f32(606, 4 * 16, 0.4)
 	txt_in := fx_det_f32(707, 2 * 16, 0.4)
-	di1, dt1 := flux_run_double_block(img_in, txt_in, 4, 2, vec_silu, model.weights.double_blocks[0], model.cfg, pos, 'double_blocks.0', unsafe { nil }) or { panic(err) }
-	di2, dt2 := flux_run_double_block(img_in, txt_in, 4, 2, vec_silu, model.weights.double_blocks[0], model.cfg, pos, 'double_blocks.0', unsafe { nil }) or { panic(err) }
+	di1, dt1 := flux_run_double_block(img_in, txt_in, 4, 2, vec_silu, &model.weights.double_blocks[0], &model.cfg, pos, 'double_blocks.0', unsafe { nil }) or { panic(err) }
+	di2, dt2 := flux_run_double_block(img_in, txt_in, 4, 2, vec_silu, &model.weights.double_blocks[0], &model.cfg, pos, 'double_blocks.0', unsafe { nil }) or { panic(err) }
 	assert di1 == di2 && dt1 == dt2
 
 	// Baseline forward
@@ -401,7 +401,7 @@ fn fx_make_tiny_clip(cfg ClipEncoderConfig, seed u64) ClipTextEncoder {
 		final_ln_w: []f32{len: h, init: f32(1.0)}
 		final_ln_b: fx_det_f32(seed + 17, h, 0.05)
 	}
-	return new_clip_encoder(cfg, w) or { panic(err) }
+	return new_clip_encoder(&cfg, w) or { panic(err) }
 }
 
 fn fx_make_tiny_t5(cfg T5EncoderConfig, seed u64) T5TextEncoder {
@@ -426,7 +426,7 @@ fn fx_make_tiny_t5(cfg T5EncoderConfig, seed u64) T5TextEncoder {
 		]
 		final_ln_w: []f32{len: h, init: f32(1.0)}
 	}
-	return new_t5_encoder(cfg, w) or { panic(err) }
+	return new_t5_encoder(&cfg, w) or { panic(err) }
 }
 
 fn fx_make_vae_res(c int, seed u64) VaeResnetWeights {
@@ -468,7 +468,7 @@ fn fx_make_tiny_vae(z_ch int) AutoencoderKL {
 		dec_norm_out_w: []f32{len: 4, init: f32(1.0)}, dec_norm_out_b: []f32{len: 4},
 		dec_conv_out_w: fx_det_f32(120, 3 * 4 * 9, 0.15), dec_conv_out_b: []f32{len: 3},
 	}
-	return new_autoencoder_kl(cfg, w) or { panic(err) }
+	return new_autoencoder_kl(&cfg, &w) or { panic(err) }
 }
 
 fn test_flux1_and_flux2_end_to_end_pipeline_determinism() {
@@ -494,8 +494,8 @@ fn test_flux1_and_flux2_end_to_end_pipeline_determinism() {
 		model: 'tiny_flux1', prompt: 'test', width: 8, height: 8, steps: 2, cfg_scale: f32(1.0),
 		scheduler: .flow_match, seed: 77, output_format: .png, output_compression: 90,
 	}
-	img1a := p1.generate_txt2img(req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
-	img1b := p1.generate_txt2img(req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	img1a := p1.generate_txt2img(&req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	img1b := p1.generate_txt2img(&req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert img1a.data == img1b.data && img1a.width == 8 && img1a.height == 8
 
 	// img2img + inpaint + hires_refine using generated in-memory PNG
@@ -505,11 +505,11 @@ fn test_flux1_and_flux2_end_to_end_pipeline_determinism() {
 	edit_req := ImageEditRequest{
 		base: req, image_b64: img_b64, mask_b64: base64.encode(mask_png), strength: f32(0.5),
 	}
-	i2i := p1.generate_img2img(edit_req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	i2i := p1.generate_img2img(&edit_req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert i2i.width == 8 && i2i.data.len > 0
-	inp := p1.generate_inpaint(edit_req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	inp := p1.generate_inpaint(&edit_req, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert inp.width == 8 && inp.data.len > 0
-	hr := p1.generate_hires_refine(req, 12, 12, 2, f32(0.5), unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	hr := p1.generate_hires_refine(&req, 12, 12, 2, f32(0.5), unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert hr.width == 12 && hr.height == 12 && hr.data.len > 0
 
 	// Flux.2 with CFG > 1.0 (guidance_embeds=false) & shared_modulation=true
@@ -518,8 +518,8 @@ fn test_flux1_and_flux2_end_to_end_pipeline_determinism() {
 		model: 'tiny_flux2', prompt: 'test', negative_prompt: 'neg', width: 8, height: 8, steps: 2,
 		cfg_scale: f32(2.0), scheduler: .flow_match, seed: 99, output_format: .jpeg, output_compression: 85,
 	}
-	img2a := p2.generate_txt2img(req2, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
-	img2b := p2.generate_txt2img(req2, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	img2a := p2.generate_txt2img(&req2, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
+	img2b := p2.generate_txt2img(&req2, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert img2a.data == img2b.data && img2a.format == .jpeg
 }
 

@@ -271,10 +271,10 @@ fn parse_wave_gen_params(m map[string]json2.Any) !WaveGenParams {
 	}
 }
 
-fn apply_wave_params_to_gen_req(base diffusion.ImageGenRequest, m map[string]json2.Any) !diffusion.ImageGenRequest {
+fn apply_wave_params_to_gen_req(base &diffusion.ImageGenRequest, m map[string]json2.Any) !diffusion.ImageGenRequest {
 	wp := parse_wave_gen_params(m)!
 	return diffusion.ImageGenRequest{
-		...base
+		...(*base)
 		variation_seed:     wp.variation_seed
 		variation_strength: wp.variation_strength
 		guidance_clamp:     wp.guidance_clamp
@@ -288,9 +288,9 @@ fn apply_wave_params_to_gen_req(base diffusion.ImageGenRequest, m map[string]jso
 	}
 }
 
-fn apply_wave_opts_to_edit_req(base diffusion.ImageEditRequest, m map[string]json2.Any) !diffusion.ImageEditRequest {
+fn apply_wave_opts_to_edit_req(base &diffusion.ImageEditRequest, m map[string]json2.Any) !diffusion.ImageEditRequest {
 	return diffusion.ImageEditRequest{
-		...base
+		...(*base)
 		soft_blend:    parse_soft_blend_cfg(m)!
 		tiled_upscale: parse_tiled_upscale_cfg(m)!
 	}

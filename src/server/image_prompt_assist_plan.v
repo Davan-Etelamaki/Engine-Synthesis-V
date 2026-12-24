@@ -255,7 +255,7 @@ fn parse_prompt_assist_regions(any json2.Any) []PromptAssistRegion {
 	return out
 }
 
-fn build_prompt_assist_vision_content(action string, text string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev PromptAssistReviewCtx) string {
+fn build_prompt_assist_vision_content(action string, text string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev &PromptAssistReviewCtx) string {
 	use_vision := action in ['describe', 'plan_edit', 'review_edit', 'detect_regions']
 		&& (img_b64.len > 0 || rev.mask_b64.len > 0 || rev.ref_b64s.len > 0)
 	if !use_vision {
@@ -488,7 +488,7 @@ fn controlnet_required_neural_preproc(name string) string {
 	return ''
 }
 
-fn usable_prompt_assist_controlnets(ctx PromptAssistModelContext) []string {
+fn usable_prompt_assist_controlnets(ctx &PromptAssistModelContext) []string {
 	mut out := []string{}
 	for cn in ctx.compatible_controlnets {
 		req := controlnet_required_neural_preproc(cn)
@@ -612,7 +612,7 @@ fn find_matching_controlnet(cns []string, preproc string) string {
 	return ''
 }
 
-fn prompt_assist_default_strength(ctx PromptAssistModelContext) f64 {
+fn prompt_assist_default_strength(ctx &PromptAssistModelContext) f64 {
 	return if ctx.has_mask {
 		0.85
 	} else if ctx.arch in ['sd15', 'sdxl'] {
@@ -804,7 +804,7 @@ fn format_mask_params_json(mp PromptAssistMaskParams) string {
 	return '{"feather":${mp.feather},"expand":${mp.expand},"invert_mask":${mp.invert_mask}${extra},"inpaint_fill":${jstr(mp.inpaint_fill)},"inpaint_full_res":${mp.inpaint_full_res},"inpaint_full_res_padding":${mp.inpaint_full_res_padding}}'
 }
 
-fn prompt_assist_example_cn_json(ctx PromptAssistModelContext, usable_cns []string) (string, string) {
+fn prompt_assist_example_cn_json(ctx &PromptAssistModelContext, usable_cns []string) (string, string) {
 	if ctx.has_mask || usable_cns.len == 0 {
 		return '{"preprocessor":"none","weight":0.55,"source":"original"}', '[]'
 	}
@@ -837,7 +837,7 @@ fn prompt_assist_example_cn_json(ctx PromptAssistModelContext, usable_cns []stri
 	return unit, '[${unit}]'
 }
 
-fn prompt_assist_edit_rules(ctx PromptAssistModelContext, is_review bool, rev PromptAssistReviewCtx) string {
+fn prompt_assist_edit_rules(ctx &PromptAssistModelContext, is_review bool, rev &PromptAssistReviewCtx) string {
 	usable_cns := usable_prompt_assist_controlnets(ctx)
 	cn_list := if usable_cns.len > 0 { usable_cns.join(', ') } else { 'none' }
 	ready_list := if ctx.ready_preprocessors.len > 0 {
@@ -924,15 +924,15 @@ fn prompt_assist_edit_rules(ctx PromptAssistModelContext, is_review bool, rev Pr
 	return sb.str()
 }
 
-fn prompt_assist_plan_edit_rules(ctx PromptAssistModelContext) string {
-	return prompt_assist_edit_rules(ctx, false, PromptAssistReviewCtx{})
+fn prompt_assist_plan_edit_rules(ctx &PromptAssistModelContext) string {
+	return prompt_assist_edit_rules(ctx, false, &PromptAssistReviewCtx{})
 }
 
-fn prompt_assist_review_edit_rules(ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn prompt_assist_review_edit_rules(ctx &PromptAssistModelContext, rev &PromptAssistReviewCtx) string {
 	return prompt_assist_edit_rules(ctx, true, rev)
 }
 
-fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) PlanEditNormalized {
+fn normalize_plan_edit(input &PlanEditRawInput, ctx &PromptAssistModelContext) PlanEditNormalized {
 	// Never overwrite a user's manual mask with LLM-predicted regions.
 	// When >1 regions are returned alongside localized boxes, drop full-canvas catch-all boxes.
 	mut regions := if ctx.has_mask && !input.has_sel_editor_ops {
@@ -1199,7 +1199,7 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 	}
 }
 
-fn build_prompt_assist_upstream_body_ex(model string, action string, ctx PromptAssistModelContext, prompt string, neg string, instruction string, target_label string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev PromptAssistReviewCtx) string {
+fn build_prompt_assist_upstream_body_ex(model string, action string, ctx &PromptAssistModelContext, prompt string, neg string, instruction string, target_label string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev &PromptAssistReviewCtx) string {
 	sys_prompt := prompt_assist_system_prompt_ex(action, ctx, rev)
 	mut user_text := strings.new_builder(256)
 	user_text.write_string('Action: ${action}\n')
