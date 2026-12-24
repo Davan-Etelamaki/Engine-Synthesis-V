@@ -14,6 +14,7 @@ fn test_immutable_system_prompt_and_dynamic_canvas_state_header() {
 
 	mut sess := ImageAgentSession{
 		session_id:         'ctx-hdr-1'
+		active_model:       'Mock-SDXL'
 		base_width:         512
 		base_height:        512
 		canvas_epoch:       2
@@ -25,6 +26,8 @@ fn test_immutable_system_prompt_and_dynamic_canvas_state_header() {
 	hdr := build_agent_canvas_state_header(&sess, 3, prev_layers)
 	assert hdr.contains('<canvas-state turn="3"')
 	assert hdr.contains('state_id="canvas_v2"')
+	assert hdr.contains('active_model="Mock-SDXL"')
+	assert hdr.contains('active_arch=')
 	assert hdr.contains('open_debt="1"')
 	assert hdr.contains('stale_render="true"')
 	assert hdr.contains('+ L1 Title')
@@ -137,4 +140,65 @@ fn test_four_stage_compaction_cooldown_and_overflow_recovery() {
 	_ = comp.recover_from_overflow(mut big_msgs, 200, 5, 0)
 	o3 := comp.recover_from_overflow(mut big_msgs, 200, 6, 0)
 	assert o3.should_stop
+}
+
+fn test_estimate_messages_tokens_includes_images_and_compaction_rescues_images() {
+	no_img := [ImageAgentMessage{ role: 'user', content: 'hi' }]
+	with_img := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'hi'
+			images:  [ImageAgentAttachment{ b64: 'PNG_DATA', label: 'Current canvas' }]
+		},
+	]
+	assert estimate_messages_tokens(with_img) > estimate_messages_tokens(no_img) + 85
+
+	// Stage 2 & Stage 3 compaction must rescue original anchor, latest working image, and pinned refs,
+	// and never leave adjacent role:"user" messages.
+	mut comp := AgentContextCompactor{
+		context_window:    4096
+		max_output_tokens: 512
+	}
+	comp.record_ledger_action(1, 'run_deterministic_ops', 'S1', true, 'tone pass')
+	mut msgs := []ImageAgentMessage{}
+	msgs << ImageAgentMessage{ role: 'user', content: 'Seeded history turn' }
+	msgs << ImageAgentMessage{
+		role:    'user'
+		content: 'Edit this photo'
+		images:  [
+			ImageAgentAttachment{ b64: 'ORIG_ANCHOR_IMG', label: 'ORIGINAL source image:' },
+			ImageAgentAttachment{ b64: 'PINNED_REF_IMG', label: 'User reference 1', pinned: true },
+		]
+	}
+	msgs << ImageAgentMessage{
+		role:    'user'
+		content: 'LATEST current image (S1)'
+		images:  [ImageAgentAttachment{ b64: 'LATEST_WORK_IMG', label: 'LATEST current image (S1)' }]
+	}
+	big_payload := 'z'.repeat(2400)
+	for i := 0; i < 12; i++ {
+		msgs << ImageAgentMessage{
+			role:       'assistant'
+			tool_calls: [ImageAgentToolCall{ id: 'c${i}', name: 'analyze_image_region', arguments: '{}' }]
+		}
+		msgs << ImageAgentMessage{
+			role:         'tool'
+			tool_call_id: 'c${i}'
+			content:      big_payload
+		}
+	}
+	res := comp.compact_messages(mut msgs, 200, 3)
+	assert res.stage_applied >= 2
+	mut all_b64 := map[string]bool{}
+	for i, m in msgs {
+		if i > 0 {
+			assert !(msgs[i - 1].role == 'user' && m.role == 'user'), 'adjacent user messages must be merged'
+		}
+		for img in m.images {
+			all_b64[img.b64] = true
+		}
+	}
+	assert all_b64['ORIG_ANCHOR_IMG'], 'original anchor image must be rescued'
+	assert all_b64['PINNED_REF_IMG'], 'pinned reference image must be rescued'
+	assert all_b64['LATEST_WORK_IMG'], 'latest working image must be rescued'
 }

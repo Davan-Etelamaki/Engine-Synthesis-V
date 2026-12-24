@@ -715,8 +715,10 @@ struct ChatStreamToolState {
 mut:
 	live            bool
 	name            string
+	raw_name        string
 	closed_by_delta bool
 	closed_name     string
+	closed_raw_name string
 	arg_st          StreamedToolArgState
 }
 
@@ -734,6 +736,7 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 			st.arg_st.reset()
 			st.live = false
 			st.name = ''
+			st.raw_name = ''
 			cur_idx++
 			if !parallel_tool_calls && cur_idx >= 1 {
 				return evts, cur_idx
@@ -744,12 +747,19 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 		} else {
 			'call_${req_id}_${ci}_${cur_idx}'
 		}
+		mut offered_names := []string{cap: tools.len}
+		for t in tools {
+			offered_names << t.function.name
+		}
+		emit_name := cognition.strip_bled_call_id_suffix(td.name, offered_names)
 		st.arg_st.reset()
 		st.live = true
-		st.name = td.name
+		st.name = emit_name
+		st.raw_name = td.name
 		st.closed_by_delta = false
 		st.closed_name = ''
-		evts << '${choice_pfx}{"tool_calls":[{"index":${cur_idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(td.name)},"arguments":"{"}}]},"finish_reason":null}]}\n\n'
+		st.closed_raw_name = ''
+		evts << '${choice_pfx}{"tool_calls":[{"index":${cur_idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(emit_name)},"arguments":"{"}}]},"finish_reason":null}]}\n\n'
 	}
 	if st.live && td.arg_key.len > 0 {
 		schema := find_tool_schema_json(tools, st.name)
@@ -761,12 +771,15 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 	if td.is_end && st.live {
 		schema := find_tool_schema_json(tools, st.name)
 		close_frag := closing_tool_args_fragment(st.arg_st, schema)
-		closed_name := if td.name.len > 0 { td.name } else { st.name }
+		closed_name := if st.name.len > 0 { st.name } else { td.name }
+		closed_raw := if st.raw_name.len > 0 { st.raw_name } else { td.name }
 		st.arg_st.reset()
 		st.live = false
 		st.name = ''
+		st.raw_name = ''
 		st.closed_by_delta = true
 		st.closed_name = closed_name
+		st.closed_raw_name = closed_raw
 		evts << '${choice_pfx}{"tool_calls":[{"index":${cur_idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
 		cur_idx++
 	}
@@ -780,8 +793,10 @@ fn process_chat_stream_tool_call(mut st ChatStreamToolState, tool_idx int, tc co
 		st.arg_st.reset()
 		st.live = false
 		st.name = ''
+		st.raw_name = ''
 		st.closed_by_delta = false
 		st.closed_name = ''
+		st.closed_raw_name = ''
 		return evts, cur_idx
 	}
 	if st.live {
@@ -790,17 +805,22 @@ fn process_chat_stream_tool_call(mut st ChatStreamToolState, tool_idx int, tc co
 		st.arg_st.reset()
 		st.live = false
 		st.name = ''
+		st.raw_name = ''
 		st.closed_by_delta = false
 		st.closed_name = ''
+		st.closed_raw_name = ''
 		evts << '${choice_pfx}{"tool_calls":[{"index":${cur_idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
 		cur_idx++
-	} else if st.closed_by_delta && (st.closed_name.len == 0 || st.closed_name == tc.name) {
+	} else if st.closed_by_delta
+		&& (st.closed_name.len == 0 || st.closed_name == tc.name || st.closed_raw_name == tc.name) {
 		st.closed_by_delta = false
 		st.closed_name = ''
+		st.closed_raw_name = ''
 		return evts, cur_idx
 	} else {
 		st.closed_by_delta = false
 		st.closed_name = ''
+		st.closed_raw_name = ''
 		rep := cognition.repair_tool_call(tc, tools, []string{})
 		rep_tc := cognition.ParsedToolCall{
 			name: rep.name

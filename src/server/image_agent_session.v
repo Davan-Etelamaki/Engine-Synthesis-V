@@ -3,6 +3,7 @@
 // Reuses operator prompt-assist SSRF/DNS-pinning config, never logs raw payloads.
 module server
 
+import cognition
 import io
 import json2
 import net
@@ -34,26 +35,7 @@ fn normalize_agent_tool_call_name(raw string) string {
 	if name.len == 0 || is_known_agent_tool_name(name) {
 		return name
 	}
-	marker_idx := name.index('call_chatcmpl-') or { return name }
-	prefix := name[..marker_idx]
-	mut best := ''
-	for known in image_agent_known_tool_names {
-		if !prefix.starts_with(known) || known.len <= best.len {
-			continue
-		}
-		glue := prefix[known.len..]
-		if glue.len == 0 {
-			best = known
-			continue
-		}
-		if glue.len <= 12 && glue[0] in [`_`, `-`, `.`, ` `] {
-			best = known
-		}
-	}
-	if best.len > 0 {
-		return best
-	}
-	return name
+	return cognition.strip_bled_call_id_suffix(name, image_agent_known_tool_names)
 }
 
 fn remap_agent_upstream_tool_call_id(raw_id string, mut id_map map[string]string) string {
@@ -76,6 +58,18 @@ fn remap_agent_upstream_tool_call_id(raw_id string, mut id_map map[string]string
 	return mapped
 }
 
+fn is_prefix_of_known_agent_tool_name(cand string) bool {
+	if cand.len == 0 {
+		return false
+	}
+	for name in image_agent_known_tool_names {
+		if name.starts_with(cand) {
+			return true
+		}
+	}
+	return false
+}
+
 fn merge_agent_tool_call_name(cur string, chunk string) string {
 	t := chunk.trim_space()
 	if t.len == 0 {
@@ -84,11 +78,16 @@ fn merge_agent_tool_call_name(cur string, chunk string) string {
 	if cur.len == 0 {
 		return normalize_agent_tool_call_name(t)
 	}
-	if t == cur {
-		return cur
-	}
 	// Never blindly append extra text or call-id boundaries onto an already-complete valid tool name.
 	if is_known_agent_tool_name(cur) {
+		return cur
+	}
+	// If concatenating forms a valid prefix of any known tool name (e.g. "save_" + "s" -> "save_s"
+	// for "save_skill"), always concatenate so repeated-prefix subword tokens are never dropped.
+	if is_prefix_of_known_agent_tool_name(cur + t) {
+		return normalize_agent_tool_call_name(cur + t)
+	}
+	if t == cur {
 		return cur
 	}
 	// Cumulative name streaming (e.g. "inspect_" then "inspect_result").
@@ -255,6 +254,7 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 		sb.write_string('"model":${jstr(model)},')
 	}
 	sb.write_string('"stream":true,')
+	sb.write_string('"stream_options":{"include_usage":true},')
 	sb.write_string('"reasoning_effort":${jstr(eff)},')
 	sb.write_string('"tool_choice":"auto",')
 	sb.write_string('"parallel_tool_calls":true,')
@@ -349,15 +349,23 @@ fn process_upstream_sse_event_data(data string, turn int, mut reasoning_sb strin
 		return true
 	}
 	delta := delta_any.as_map()
-	if rc := delta['reasoning_content'] {
-		if rc !is json2.Null {
-			ds := rc.str()
-			if ds.len > 0 {
-				reasoning_sb.write_string(ds)
-				if !write_agent_sse_event(mut client_conn, 'thinking', '{"turn":${turn},"delta":${jstr(ds)}}') {
-					return false
-				}
-			}
+	rc_str := if rc := delta['reasoning_content'] {
+		if rc !is json2.Null && rc.str().len > 0 {
+			rc.str()
+		} else if r2 := delta['reasoning'] {
+			if r2 !is json2.Null { r2.str() } else { '' }
+		} else {
+			''
+		}
+	} else if r2 := delta['reasoning'] {
+		if r2 !is json2.Null { r2.str() } else { '' }
+	} else {
+		''
+	}
+	if rc_str.len > 0 {
+		reasoning_sb.write_string(rc_str)
+		if !write_agent_sse_event(mut client_conn, 'thinking', '{"turn":${turn},"delta":${jstr(rc_str)}}') {
+			return false
 		}
 	}
 	if ct := delta['content'] {
@@ -812,6 +820,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	sess.client_layers_sum = client_layers_sum
 	sess.client_layers_json = client_layers_json
 	sess.client_snapshot_names = parse_agent_snapshot_names(m)
+	parse_agent_request_client_state(m, mut sess)
 	if cs_any := m['client_skills'] {
 		if cs_any is []json2.Any || cs_any is map[string]json2.Any {
 			sess.client_skills_json = cs_any.json_str()
@@ -972,7 +981,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		sess.token_ledger.account_turn(sess.frozen_system_prompt, sess.messages, sess.base_width,
 			sess.base_height)
 		sess.turns_used++
-		req_body := build_agent_upstream_request_json_ex(model, reasoning_effort, sess,
+		mut req_body := build_agent_upstream_request_json_ex(model, reasoning_effort, sess,
 			enable_web_search, enable_web_fetch)
 		sess.mu.unlock()
 		turn_deadline_ns := if time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000 < total_deadline_ns {
@@ -980,14 +989,37 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		} else {
 			total_deadline_ns
 		}
-		turn_res := stream_agent_turn_http(target, api_key, req_body, turn, turn_deadline_ns,
-			entry_epoch, mut conn) or {
-			raw_err := err.msg()
-			code, err_msg := if raw_err.starts_with('upstream_sse_error:') {
-				'upstream_sse_error', sanitize_agent_error_detail(raw_err['upstream_sse_error:'.len..],
+		mut turn_res := AgentTurnStreamResult{}
+		mut turn_err := ''
+		for attempt := 0; attempt < 2; attempt++ {
+			turn_res = stream_agent_turn_http(target, api_key, req_body, turn, turn_deadline_ns,
+				entry_epoch, mut conn) or {
+				raw_err := err.msg()
+				if attempt == 0 && (raw_err == 'upstream_http_400' || raw_err == 'upstream_http_413') {
+					sess.mu.@lock()
+					sys_toks_ov := estimate_agent_text_tokens(sess.frozen_system_prompt)
+					ov := sess.compactor.recover_from_overflow(mut sess.messages, sys_toks_ov,
+						turn, 0)
+					if !ov.should_stop {
+						req_body = build_agent_upstream_request_json_ex(model, reasoning_effort,
+							sess, enable_web_search, enable_web_fetch)
+						sess.mu.unlock()
+						continue
+					}
+					sess.mu.unlock()
+				}
+				turn_err = raw_err
+				break
+			}
+			turn_err = ''
+			break
+		}
+		if turn_err.len > 0 {
+			code, err_msg := if turn_err.starts_with('upstream_sse_error:') {
+				'upstream_sse_error', sanitize_agent_error_detail(turn_err['upstream_sse_error:'.len..],
 					'Upstream stream error')
 			} else {
-				raw_err, 'Agent turn failed'
+				turn_err, 'Agent turn failed'
 			}
 			sess.mu.@lock()
 			sess.status = if code == 'client_disconnected' { 'cancelled' } else { 'error' }
@@ -1002,7 +1034,16 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		sess.mu.@lock()
 		if sess.token_ledger.record_reported_usage(turn_res.prompt_tokens, sess.compactor.context_window) {
 			sys_toks_ov := estimate_agent_text_tokens(sess.frozen_system_prompt)
-			sess.compactor.recover_from_overflow(mut sess.messages, sys_toks_ov, turn, 0)
+			ov := sess.compactor.recover_from_overflow(mut sess.messages, sys_toks_ov, turn, 0)
+			if ov.should_stop {
+				sess.status = 'partial'
+				staged_cnt := sess.staged.len
+				done_tail := format_agent_done_telemetry_tail(session_id, &sess.token_ledger,
+					sess.verify_debt.unverified_lines())
+				sess.mu.unlock()
+				emit_agent_sse_checked(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"partial","reason":"context_overflow","turns_used":${turns_run},"staged_count":${staged_cnt}${done_tail}}')
+				return
+			}
 		}
 		sess.messages << ImageAgentMessage{
 			role:       'assistant'
@@ -1147,10 +1188,28 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.mu.@lock()
 			cur_rev := sess.canvas_epoch
 			target_id := if sl := outcome.staged_layer { sl.layer_id } else { outcome.preview_layer_id }
-			sess.verify_debt.record_tool_effect(tc.id, tc.name, target_id, outcome.ok, is_noop_res,
-				false, cur_rev)
-			guard_sig := sess.loop_guards.record_call(tc.name, coerced_args, target_id,
-				outcome.ok, outcome.error_code, is_noop_res)
+			if tc.name == 'inspect_result' && outcome.ok {
+				working_id, _, _ := agent_working_layer_meta_locked(sess)
+				clear_tid := if outcome.preview_layer_id.len == 0
+					|| outcome.preview_layer_id == 'sweep'
+					|| outcome.preview_layer_id == working_id {
+					'all'
+				} else {
+					outcome.preview_layer_id
+				}
+				sess.verify_debt.record_tool_effect(tc.id, tc.name, clear_tid, true, false, false,
+					cur_rev)
+			} else if is_visual_verify_debt_tool(tc.name) {
+				if sl := outcome.staged_layer {
+					if sl.kind == 'image' {
+						sess.verify_debt.record_tool_effect(tc.id, tc.name, sl.layer_id, outcome.ok,
+							is_noop_res, false, cur_rev)
+					}
+				}
+			}
+			guard_target := stable_agent_guard_target_key(tc.name, coerced_args)
+			guard_sig := sess.loop_guards.record_call(tc.name, coerced_args, guard_target,
+				outcome.ok, outcome.error_code, is_noop_res, cur_rev)
 			sess.compactor.record_ledger_action(turn, tc.name, target_id, outcome.ok, outcome.summary)
 			sess.mu.unlock()
 			if guard_sig.should_stop {
@@ -1194,7 +1253,21 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if tc.name == 'inspect_result' && outcome.ok {
 				turn_called_inspect = true
 			}
-			if sl := outcome.staged_layer {
+			mut staged_to_emit := []ImageAgentStagedLayer{}
+			if tc.name == 'batch' {
+				sess.mu.@lock()
+				if sess.batch_staged_layers.len > 0 {
+					staged_to_emit = sess.batch_staged_layers.clone()
+					sess.batch_staged_layers = []ImageAgentStagedLayer{}
+				}
+				sess.mu.unlock()
+			}
+			if staged_to_emit.len == 0 {
+				if sl := outcome.staged_layer {
+					staged_to_emit << sl
+				}
+			}
+			for sl in staged_to_emit {
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
 				emit_agent_sse_checked(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)},"png_b64":${jstr(sl.png_b64)}}')
@@ -1211,8 +1284,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				} else if sl.kind == 'image' {
 					eprintln('[image-agent] warn=empty_staged_image_thumb layer_id=${sl.layer_id} tool=${tc.name}')
 				}
-			} else if outcome.preview_thumb_b64.len > 0 || outcome.extra_visuals.len > 0 {
-				thumb_b64 = outcome.preview_thumb_b64
+			}
+			if outcome.preview_thumb_b64.len > 0 || outcome.preview_ref_thumb_b64.len > 0
+				|| outcome.extra_visuals.len > 0 {
+				if thumb_b64.len == 0 {
+					thumb_b64 = outcome.preview_thumb_b64
+				}
 				if tc.name == 'inspect_result' && outcome.ok {
 					sess.mu.@lock()
 					insp_imgs, insp_lead := build_inspect_visual_attachments(sess, outcome)
@@ -1221,18 +1298,36 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 						batch_visuals << img
 					}
 					batch_lead_override = insp_lead
-				} else if outcome.preview_thumb_b64.len > 0 {
-					batch_visuals << ImageAgentAttachment{
-						b64:   outcome.preview_thumb_b64
-						label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${outcome.preview_dims} tool output (${outcome.preview_layer_id}, ${tc.name}):'
+				} else {
+					if outcome.preview_ref_thumb_b64.len > 0 {
+						batch_visuals << ImageAgentAttachment{
+							b64:   outcome.preview_ref_thumb_b64
+							label: 'Downscaled preview thumbnail (<=${image_agent_max_preview_dim}px) of original reference:'
+						}
+					}
+					if outcome.preview_thumb_b64.len > 0 && outcome.preview_thumb_b64 != thumb_b64 {
+						batch_visuals << ImageAgentAttachment{
+							b64:   outcome.preview_thumb_b64
+							label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${outcome.preview_dims} tool output (${outcome.preview_layer_id}, ${tc.name}):'
+						}
+					} else if outcome.preview_thumb_b64.len > 0 && staged_to_emit.len == 0 {
+						batch_visuals << ImageAgentAttachment{
+							b64:   outcome.preview_thumb_b64
+							label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${outcome.preview_dims} tool output (${outcome.preview_layer_id}, ${tc.name}):'
+						}
+					}
+					for ev in outcome.extra_visuals {
+						if ev.b64.len > 0 {
+							batch_visuals << ev
+						}
 					}
 				}
 			}
-			if outcome.ui_action_json.len > 0 {
+			if outcome.ui_action_json.len > 0 && is_allowed_agent_ui_action_payload(outcome.ui_action_json) {
 				emit_agent_sse_checked(mut conn, 'ui_action', outcome.ui_action_json)
 			}
 			for extra_ua in outcome.extra_ui_actions {
-				if extra_ua.len > 0 {
+				if extra_ua.len > 0 && is_allowed_agent_ui_action_payload(extra_ua) {
 					emit_agent_sse_checked(mut conn, 'ui_action', extra_ua)
 				}
 			}
@@ -1317,11 +1412,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				'Visual previews of latest tool outputs:'
 			}
 			sess.mu.@lock()
-			sess.messages << ImageAgentMessage{
-				role:    'user'
-				content: lead_label
-				images:  kept_visuals
-			}
+			append_agent_user_message(mut sess.messages, lead_label, kept_visuals)
 			sess.mu.unlock()
 		}
 		if repeat_trip_warning.len > 0 {

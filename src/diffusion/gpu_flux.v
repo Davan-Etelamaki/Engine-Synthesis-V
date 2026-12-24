@@ -146,27 +146,48 @@ fn gfl_sync_h2d(dst voidptr, src voidptr, bytes u64, stream cuda.Stream, label s
 }
 
 // gfl_validate_loras validates every adapter up front (default-DENY on invalid state).
-fn gfl_validate_loras(loras []GpuLoraAdapter) ! {
-	for ad in loras {
-		if ad.a_mat == unsafe { nil } || ad.b_mat == unsafe { nil }
-			|| ad.tmp_rank == unsafe { nil } {
-			return error('gpu_flux: lora adapter pointers must be non-nil')
-		}
-		if ad.in_dim <= 0 || ad.out_dim <= 0 || ad.rank <= 0 {
-			return error('gpu_flux: lora adapter dims must be positive (${ad.in_dim}x${ad.out_dim}, r=${ad.rank})')
-		}
-		if !is_finite_f32(ad.scale) {
-			return error('gpu_flux: lora adapter scale must be finite, got ${ad.scale}')
+fn gfl_validate_loras(loras_by_key map[string][]GpuLoraAdapter) ! {
+	for _, ads in loras_by_key {
+		for ad in ads {
+			if ad.scale == 0.0 {
+				continue
+			}
+			if ad.a_mat == unsafe { nil } || ad.b_mat == unsafe { nil }
+				|| ad.tmp_rank == unsafe { nil } {
+				return error('gpu_flux: lora adapter pointers must be non-nil')
+			}
+			if ad.in_dim <= 0 || ad.out_dim <= 0 || ad.rank <= 0 {
+				return error('gpu_flux: lora adapter dims must be positive (${ad.in_dim}x${ad.out_dim}, r=${ad.rank})')
+			}
+			if !is_finite_f32(ad.scale) {
+				return error('gpu_flux: lora adapter scale must be finite, got ${ad.scale}')
+			}
 		}
 	}
 }
 
-// gfl_filter_loras returns LoRA adapters whose dimensions match (k_dim, n_dim).
-fn gfl_filter_loras(loras []GpuLoraAdapter, k_dim int, n_dim int) []GpuLoraAdapter {
+// gfl_lookup_loras resolves LoRA adapters matching canonical layer keys in layer_keys
+// and verifies their dimensions match (k_dim, n_dim). Never matches by shape alone.
+fn gfl_lookup_loras(loras_by_key map[string][]GpuLoraAdapter, layer_keys []string, k_dim int, n_dim int) []GpuLoraAdapter {
+	if loras_by_key.len == 0 {
+		return []GpuLoraAdapter{}
+	}
 	mut out := []GpuLoraAdapter{}
-	for ad in loras {
-		if ad.in_dim == k_dim && ad.out_dim == n_dim && ad.scale != 0.0 {
-			out << ad
+	mut seen_keys := map[string]bool{}
+	for raw_k in layer_keys {
+		base_k := if raw_k.ends_with('.weight') { raw_k.all_before_last('.weight') } else { raw_k }
+		for cand in [base_k, '${base_k}.weight'] {
+			if cand in seen_keys {
+				continue
+			}
+			seen_keys[cand] = true
+			if ads := loras_by_key[cand] {
+				for ad in ads {
+					if ad.in_dim == k_dim && ad.out_dim == n_dim && ad.scale != 0.0 {
+						out << ad
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -217,7 +238,7 @@ fn gfl_tensor_as_bf16_pol(mut w GpuModelWeights, buf &GpuTensorBuf, allow_unscal
 
 // gfl_run_linear runs an EXL3 or dense linear projection with optional bias and
 // matching non-destructive multi-LoRA adapters into BF16 out[rows, out_dim].
-fn gfl_run_linear(mut w GpuModelWeights, mut scope GpuBufScope, layer_keys []string, x_bf16 voidptr, out_bf16 voidptr, rows int, in_dim int, out_dim int, require_bias bool, loras []GpuLoraAdapter, label string, stream cuda.Stream) ! {
+fn gfl_run_linear(mut w GpuModelWeights, mut scope GpuBufScope, layer_keys []string, x_bf16 voidptr, out_bf16 voidptr, rows int, in_dim int, out_dim int, require_bias bool, loras map[string][]GpuLoraAdapter, label string, stream cuda.Stream) ! {
 	if rows <= 0 || in_dim <= 0 || out_dim <= 0 {
 		return error('gpu_flux: invalid linear dims (${rows}, ${in_dim}, ${out_dim}) for ${label}')
 	}
@@ -239,7 +260,7 @@ fn gfl_run_linear(mut w GpuModelWeights, mut scope GpuBufScope, layer_keys []str
 		return error('gpu_flux: missing required bias for ${label} (tried: ${bias_keys.join(', ')})')
 	}
 
-	matched_loras := gfl_filter_loras(loras, in_dim, out_dim)
+	matched_loras := gfl_lookup_loras(loras, layer_keys, in_dim, out_dim)
 
 	if exl := gfl_find_exl3(w, layer_keys) {
 		gpu_linear_bf16(x_bf16, exl, none, out_bf16, rows, in_dim, out_dim, mut w,
@@ -284,7 +305,7 @@ fn gfl_run_linear(mut w GpuModelWeights, mut scope GpuBufScope, layer_keys []str
 }
 
 // gfl_run_mlp2 runs a 2-layer SiLU conditioning MLP (w1/b1 -> SiLU -> w2/b2) in BF16.
-fn gfl_run_mlp2(mut w GpuModelWeights, mut scope GpuBufScope, prefixes []string, x_bf16 voidptr, out_bf16 voidptr, in_dim int, out_dim int, label string, stream cuda.Stream) ! {
+fn gfl_run_mlp2(mut w GpuModelWeights, mut scope GpuBufScope, prefixes []string, x_bf16 voidptr, out_bf16 voidptr, in_dim int, out_dim int, loras map[string][]GpuLoraAdapter, label string, stream cuda.Stream) ! {
 	mut l1_keys := []string{cap: prefixes.len * 2}
 	mut l2_keys := []string{cap: prefixes.len * 2}
 	for p in prefixes {
@@ -312,13 +333,13 @@ fn gfl_run_mlp2(mut w GpuModelWeights, mut scope GpuBufScope, prefixes []string,
 	}
 	d_h, _ := gfl_arena_bf16(mut scope, 1, hidden_dim)!
 	gfl_run_linear(mut w, mut scope, l1_keys, x_bf16, d_h, 1, in_dim, hidden_dim, false,
-		[]GpuLoraAdapter{}, '${label}.fc1', stream)!
+		loras, '${label}.fc1', stream)!
 	rc_act := cuda.diff_act_bf16(d_h, d_h, i64(hidden_dim), 0, stream)
 	if rc_act != 0 {
 		return error('gpu_flux: ${label} SiLU failed rc=${rc_act}')
 	}
 	gfl_run_linear(mut w, mut scope, l2_keys, d_h, out_bf16, 1, hidden_dim, out_dim, false,
-		[]GpuLoraAdapter{}, '${label}.fc2', stream)!
+		loras, '${label}.fc2', stream)!
 }
 
 // gfl_layer_out_features inspects an EXL3 or dense linear layer's output dimension.
@@ -362,7 +383,7 @@ fn gfl_flux3_mod_keys(w &GpuModelWeights, block_pfx string) []string {
 // gfl_flux3_proj_qkv computes AdaLN modulation, Q/K/V projections (EXL3 or dense + LoRA),
 // and per-head QK-RMSNorm for one FLUX.3 Klein stream block.
 // Returns the modulation vector output dimension (3*h or 6*h).
-fn gfl_flux3_proj_qkv(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3KleinConfig, block_pfx string, x_ptr voidptr, seq_len int, vec_silu_ptr voidptr, mod_ptr voidptr, norm_ptr voidptr, q_ptr voidptr, k_ptr voidptr, v_ptr voidptr, loras []GpuLoraAdapter, stream cuda.Stream) !int {
+fn gfl_flux3_proj_qkv(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3KleinConfig, block_pfx string, x_ptr voidptr, seq_len int, vec_silu_ptr voidptr, mod_ptr voidptr, norm_ptr voidptr, q_ptr voidptr, k_ptr voidptr, v_ptr voidptr, loras map[string][]GpuLoraAdapter, stream cuda.Stream) !int {
 	h := cfg.hidden_size
 	nh := cfg.num_attention_heads
 	hd := cfg.attention_head_dim
@@ -375,7 +396,7 @@ fn gfl_flux3_proj_qkv(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3Kl
 		return error('gpu_flux3_klein: ${block_pfx} unexpected modulation dim ${mod_dim} (expected ${3 * h} or ${6 * h})')
 	}
 	gfl_run_linear(mut w, mut scope, mod_keys, vec_silu_ptr, mod_ptr, 1, h, mod_dim, false,
-		[]GpuLoraAdapter{}, '${block_pfx}.mod', stream)!
+		loras, '${block_pfx}.mod', stream)!
 
 	shift1 := mod_ptr
 	scale1 := gfl_ptr_off(mod_ptr, row_bytes)
@@ -416,7 +437,7 @@ fn gfl_flux3_proj_qkv(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3Kl
 // gfl_flux3_finish_stream completes attention output projection, gated residual,
 // second AdaLN, FFN (SwiGLU when ff_in_dim == 2*inter, else GELU_tanh), and second
 // gated residual for one FLUX.3 Klein block, reusing caller-owned d_gate/d_up scratch.
-fn gfl_flux3_finish_stream(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3KleinConfig, block_pfx string, x_ptr voidptr, attn_ptr voidptr, seq_len int, mod_ptr voidptr, mod_dim int, norm_ptr voidptr, ff_ptr voidptr, d_gate voidptr, d_up voidptr, loras []GpuLoraAdapter, stream cuda.Stream) ! {
+fn gfl_flux3_finish_stream(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Flux3KleinConfig, block_pfx string, x_ptr voidptr, attn_ptr voidptr, seq_len int, mod_ptr voidptr, mod_dim int, norm_ptr voidptr, ff_ptr voidptr, d_gate voidptr, d_up voidptr, loras map[string][]GpuLoraAdapter, stream cuda.Stream) ! {
 	h := cfg.hidden_size
 	inter := int(math.round(f64(h) * f64(cfg.mlp_ratio)))
 	row_bytes := checked_mul_u64(u64(h), u64(2))!
@@ -470,7 +491,7 @@ fn gfl_flux3_finish_stream(mut w GpuModelWeights, mut scope GpuBufScope, cfg &Fl
 	gated_residual_bf16(x_ptr, norm_ptr, gate2, x_ptr, seq_len, h, stream)!
 }
 
-fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, t_val f32, target_t_val f32, loras []GpuLoraAdapter, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
+fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, t_val f32, target_t_val f32, loras map[string][]GpuLoraAdapter, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
 	if cfg == unsafe { nil } || d_latent_bf16 == unsafe { nil } || d_txt_bf16 == unsafe { nil }
 		|| d_nonfinite == unsafe { nil } {
 		return error('gpu_flux3_klein_forward: required pointers must be non-nil')
@@ -530,7 +551,7 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 		'time_text_embed.timestep_embedder',
 		'timestep_embedder',
 		'time_in',
-	], d_temb, d_vec, cfg.timestep_channels, h, 'flux3.time_mlp', stream)!
+	], d_temb, d_vec, cfg.timestep_channels, h, loras, 'flux3.time_mlp', stream)!
 	if cfg.flow_map {
 		rc_tts := cuda.diff_sinusoidal_embed_bf16(target_t_val, d_temb, cfg.timestep_channels,
 			f32(10000.0), f32(1000.0), 1, stream)
@@ -541,7 +562,7 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 			'time_text_embed.target_timestep_embedder',
 			'target_timestep_embedder',
 			'target_time_in',
-		], d_temb, d_vec_tmp, cfg.timestep_channels, h, 'flux3.target_time_mlp', stream)!
+		], d_temb, d_vec_tmp, cfg.timestep_channels, h, loras, 'flux3.target_time_mlp', stream)!
 		rc_va := cuda.diff_add_bias_bf16(d_vec, d_vec_tmp, d_vec, 1, h, 0, f32(1.0), stream)
 		if rc_va != 0 {
 			return error('gpu_flux3_klein_forward: flow-map time add failed rc=${rc_va}')
@@ -640,11 +661,11 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 				return error('gpu_flux3_klein_forward: invalid single_stream_modulations dims (${st_dim},${sc_dim},${si_dim}) expected 3*h=${3 * h} or 6*h=${6 * h}')
 			}
 			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.txt.linear'],
-				d_vec, d_tmod, 1, h, st_dim, false, []GpuLoraAdapter{}, '${s_pfx}.tmod', stream)!
+				d_vec, d_tmod, 1, h, st_dim, false, loras, '${s_pfx}.tmod', stream)!
 			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.image_cond.linear'],
-				d_vec, d_cmod, 1, h, sc_dim, false, []GpuLoraAdapter{}, '${s_pfx}.cmod', stream)!
+				d_vec, d_cmod, 1, h, sc_dim, false, loras, '${s_pfx}.cmod', stream)!
 			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.image.linear'],
-				d_vec, d_imod, 1, h, si_dim, false, []GpuLoraAdapter{}, '${s_pfx}.imod', stream)!
+				d_vec, d_imod, 1, h, si_dim, false, loras, '${s_pfx}.imod', stream)!
 			adaln_modulate_bf16(d_joint, d_tmod, gfl_ptr_off(d_tmod, row_bytes), d_norm,
 				txt_len, h, cfg.eps, stream)!
 			adaln_modulate_bf16(gfl_ptr_off(d_joint, txt_bytes), d_cmod,
@@ -716,7 +737,7 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 	gfl_run_linear(mut w, mut scratch.arena, [
 		'norm_out.linear',
 		'final_layer.adaLN_modulation.1',
-	], d_vec, d_fmod, 1, h, 2 * h, false, []GpuLoraAdapter{}, 'flux3.final_mod', stream)!
+	], d_vec, d_fmod, 1, h, 2 * h, false, loras, 'flux3.final_mod', stream)!
 	final_img_in := gfl_ptr_off(d_joint, img_off_bytes)
 	adaln_modulate_bf16(final_img_in, d_fmod, gfl_ptr_off(d_fmod, row_bytes), d_norm,
 		img_len, h, cfg.eps, stream)!
@@ -840,18 +861,27 @@ fn (mut c GpuFluxTextKvCache) free_gpu(stream cuda.Stream) {
 	c.kv0_misses = 0
 }
 
-fn gfl_flux_kv_lora_epoch(loras []GpuLoraAdapter) u64 {
+fn gfl_flux_kv_lora_epoch(loras_by_key map[string][]GpuLoraAdapter) u64 {
+	mut keys := loras_by_key.keys()
+	keys.sort()
 	mut h := u64(14695981039346656037)
-	for ad in loras {
-		if ad.scale == 0.0 {
-			continue
+	for k in keys {
+		ads := loras_by_key[k] or { continue }
+		for b in k.bytes() {
+			h = (h ^ u64(b)) * u64(1099511628211)
 		}
-		h = (h ^ u64(ad.a_mat)) * u64(1099511628211)
-		h = (h ^ u64(ad.b_mat)) * u64(1099511628211)
-		h = (h ^ u64(ad.in_dim)) * u64(1099511628211)
-		h = (h ^ u64(ad.out_dim)) * u64(1099511628211)
-		h = (h ^ u64(ad.rank)) * u64(1099511628211)
-		h = (h ^ u64(math.f32_bits(ad.scale))) * u64(1099511628211)
+		h = (h ^ u64(0xff)) * u64(1099511628211)
+		for ad in ads {
+			if ad.scale == 0.0 {
+				continue
+			}
+			h = (h ^ u64(ad.a_mat)) * u64(1099511628211)
+			h = (h ^ u64(ad.b_mat)) * u64(1099511628211)
+			h = (h ^ u64(ad.in_dim)) * u64(1099511628211)
+			h = (h ^ u64(ad.out_dim)) * u64(1099511628211)
+			h = (h ^ u64(ad.rank)) * u64(1099511628211)
+			h = (h ^ u64(math.f32_bits(ad.scale))) * u64(1099511628211)
+		}
 	}
 	return h
 }
@@ -865,7 +895,7 @@ fn gfl_flux_kv_proj_matches(c &GpuFluxTextKvCache, w_ptr voidptr, w_epoch u64, c
 		&& c.txt_hash == txt_hash
 }
 
-fn gfl_flux_kv_ensure_proj(mut c GpuFluxTextKvCache, mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, d_txt_bf16 voidptr, txt_len int, txt_hash u64, w_epoch u64, lora_epoch u64, loras []GpuLoraAdapter, stream cuda.Stream) !voidptr {
+fn gfl_flux_kv_ensure_proj(mut c GpuFluxTextKvCache, mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, d_txt_bf16 voidptr, txt_len int, txt_hash u64, w_epoch u64, lora_epoch u64, loras map[string][]GpuLoraAdapter, stream cuda.Stream) !voidptr {
 	w_ptr := voidptr(&w)
 	if gfl_flux_kv_proj_matches(&c, w_ptr, w_epoch, cfg, lora_epoch, d_txt_bf16, txt_len,
 		txt_hash) {
@@ -911,7 +941,7 @@ fn gfl_flux_kv_ensure_proj(mut c GpuFluxTextKvCache, mut w GpuModelWeights, mut 
 // for bsz in {1, 2}. When bsz==2, all projections and QK-norms execute in single batched
 // launches; AdaLN, gated residuals, and SDPA iterate over the batch axis using each item's
 // conditioning vector. When pag_perturb is true, joint SDPA is replaced by identity (attn_out = V).
-fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, bi int, bsz int, pag_perturb bool, d_img voidptr, d_txt voidptr, img_len int, txt_len int, d_vec_silu voidptr, d_pos voidptr, d_imod voidptr, d_tmod voidptr, d_norm voidptr, d_qkv_buf voidptr, d_jq voidptr, d_jk voidptr, d_jv voidptr, d_ja voidptr, d_mlp voidptr, loras []GpuLoraAdapter, kv0_b0 &GpuFluxTextKvCache, kv0_b1 &GpuFluxTextKvCache, kv0_hit_b0 bool, kv0_hit_b1 bool, kv0_update bool, t_bits u32, g_bits u32, pool_ptr_b0 voidptr, pool_hash_b0 u64, pool_ptr_b1 voidptr, pool_hash_b1 u64, stream cuda.Stream) ! {
+fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, bi int, bsz int, pag_perturb bool, d_img voidptr, d_txt voidptr, img_len int, txt_len int, d_vec_silu voidptr, d_pos voidptr, d_imod voidptr, d_tmod voidptr, d_norm voidptr, d_qkv_buf voidptr, d_jq voidptr, d_jk voidptr, d_jv voidptr, d_ja voidptr, d_mlp voidptr, loras map[string][]GpuLoraAdapter, kv0_b0 &GpuFluxTextKvCache, kv0_b1 &GpuFluxTextKvCache, kv0_hit_b0 bool, kv0_hit_b1 bool, kv0_update bool, t_bits u32, g_bits u32, pool_ptr_b0 voidptr, pool_hash_b0 u64, pool_ptr_b1 voidptr, pool_hash_b1 u64, stream cuda.Stream) ! {
 	if bsz == 2 && kv0_b0 != unsafe { nil } && voidptr(kv0_b0) == voidptr(kv0_b1)
 		&& (pool_ptr_b0 != pool_ptr_b1 || pool_hash_b0 != pool_hash_b1) {
 		return error('gfl_flux_run_double_block_b: bsz=2 cannot alias kv0_b0 and kv0_b1 when pooled inputs differ')
@@ -932,9 +962,9 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 
 	// Modulation vectors (batched [bsz, h] -> [bsz, 6*h]).
 	gfl_run_linear(mut w, mut scope, ['${pfx}.img_mod.lin', '${hf_pfx}.norm1.linear'],
-		d_vec_silu, d_imod, bsz, h, 6 * h, true, []GpuLoraAdapter{}, '${pfx}.img_mod', stream)!
+		d_vec_silu, d_imod, bsz, h, 6 * h, true, loras, '${pfx}.img_mod', stream)!
 	gfl_run_linear(mut w, mut scope, ['${pfx}.txt_mod.lin', '${hf_pfx}.norm1_context.linear'],
-		d_vec_silu, d_tmod, bsz, h, 6 * h, true, []GpuLoraAdapter{}, '${pfx}.txt_mod', stream)!
+		d_vec_silu, d_tmod, bsz, h, 6 * h, true, loras, '${pfx}.txt_mod', stream)!
 
 	// QK-RMSNorm scale tensors (loaded once for all batch items).
 	tqn_buf := gfl_require_dense(w, ['${pfx}.txt_attn.norm.query_norm.scale',
@@ -1157,7 +1187,7 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 
 // gfl_flux_run_single_block_b executes one parallel attention+MLP Flux.1/Flux.2 single block
 // for bsz in {1, 2}. When pag_perturb is true, SDPA is replaced by identity (attn_out = V).
-fn gfl_flux_run_single_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, si int, bsz int, pag_perturb bool, has_shared_mod bool, d_joint voidptr, total_len int, d_vec_silu voidptr, d_pos voidptr, d_smod voidptr, d_norm voidptr, d_lin1 voidptr, d_jq voidptr, d_jk voidptr, d_jv voidptr, d_ja voidptr, d_cat voidptr, loras []GpuLoraAdapter, stream cuda.Stream) !bool {
+fn gfl_flux_run_single_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg &FluxConfig, si int, bsz int, pag_perturb bool, has_shared_mod bool, d_joint voidptr, total_len int, d_vec_silu voidptr, d_pos voidptr, d_smod voidptr, d_norm voidptr, d_lin1 voidptr, d_jq voidptr, d_jk voidptr, d_jv voidptr, d_ja voidptr, d_cat voidptr, loras map[string][]GpuLoraAdapter, stream cuda.Stream) !bool {
 	h := cfg.hidden_size
 	nh := cfg.num_heads
 	hd := cfg.head_dim
@@ -1176,7 +1206,7 @@ fn gfl_flux_run_single_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 	mut mod_ready := has_shared_mod
 	if !cfg.shared_modulation || !mod_ready {
 		gfl_run_linear(mut w, mut scope, ['${pfx}.modulation.lin', '${hf_pfx}.norm.linear'],
-			d_vec_silu, d_smod, bsz, h, 3 * h, true, []GpuLoraAdapter{}, '${pfx}.modulation',
+			d_vec_silu, d_smod, bsz, h, 3 * h, true, loras, '${pfx}.modulation',
 			stream)!
 		mod_ready = true
 	}

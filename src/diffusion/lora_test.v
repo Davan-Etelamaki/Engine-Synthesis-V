@@ -746,3 +746,26 @@ fn test_lycoris_overlay_restore_and_lora_accum_cleanup() {
 	mut nil_bb := unsafe { &GpuModelWeights(nil) }
 	cleanup_live_lora_accum(mut nil_bb, mut pop_acc, stream)
 }
+
+fn test_remap_sd15_sdxl_unet_keys_and_sd35_block_gain() {
+	assert remap_lora_key('unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out.0',
+		.sdxl) == 'down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_out'
+	assert remap_lora_key('lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn2_to_out_0',
+		.sd15) == 'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out'
+	assert remap_lora_key('unet.up_blocks.2.attentions.0.transformer_blocks.0.ff.net.0.proj',
+		.sdxl) == 'up_blocks.2.attentions.0.transformer_blocks.0.ff.net.0'
+	assert remap_lora_key('lora_unet_mid_block_attentions_0_transformer_blocks_0_ff_net_0_proj',
+		.sd15) == 'mid_block.attentions.0.transformer_blocks.0.ff.net.0'
+	// Non-UNet architectures preserve .to_out.0 verbatim.
+	assert remap_lora_key('transformer.transformer_blocks.0.attn.to_out.0', .qwen_image_21) == 'transformer_blocks.0.attn.to_out.0'
+
+	// SD3.5 joint_blocks block-weight scaling with real total_blocks=38.
+	u := LoraUnit{
+		name:          'sd35_bw'
+		weight:        1.0
+		block_weights: [f32(0.25), 0.5, 1.5]
+	}
+	assert math.abs(f64(resolve_lora_block_gain(&u, 'joint_blocks.0.x_block.attn.qkv', 38)) - 0.25) < 1e-6
+	assert math.abs(f64(resolve_lora_block_gain(&u, 'joint_blocks.19.x_block.attn.qkv', 38)) - 0.5) < 1e-6
+	assert math.abs(f64(resolve_lora_block_gain(&u, 'joint_blocks.37.x_block.attn.qkv', 38)) - 1.5) < 1e-6
+}

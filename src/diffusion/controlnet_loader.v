@@ -472,6 +472,13 @@ fn has_unsupported_exl3_qweight_suffix(hdr &SafetensorsHeader) string {
 	return ''
 }
 
+fn track_max_bf16_tensor_bytes(cur_max u64, dtype string, bytes u64) u64 {
+	if is_bf16_dtype(dtype) && bytes > cur_max {
+		return bytes
+	}
+	return cur_max
+}
+
 fn load_gpu_classic_controlnet_weights(path string, arch DiffusionArch, stream cuda.Stream) !GpuModelWeights {
 	hdr := read_safetensors_header(path)!
 	validate_classic_controlnet_arch(&hdr, arch)!
@@ -585,9 +592,7 @@ fn load_gpu_classic_controlnet_weights(path string, arch DiffusionArch, stream c
 			dtype:   buf.dtype
 			shape:   buf.shape
 		}
-		if is_bf16_dtype(norm_buf.dtype) && norm_buf.bytes > max_bf16 {
-			max_bf16 = norm_buf.bytes
-		}
+		max_bf16 = track_max_bf16_tensor_bytes(max_bf16, norm_buf.dtype, norm_buf.bytes)
 		w.total_vram_bytes = checked_add_u64(w.total_vram_bytes, norm_buf.bytes) or {
 			cuda.free_device(norm_buf.dev_ptr)
 			rollback_gpu_load(mut w, mut extra_ptrs)
@@ -623,8 +628,10 @@ fn has_unsupported_exl3_qweight_suffix_opt(hdr &SafetensorsHeader) ?string {
 
 // resolve_live_unet_controlnets resolves, validates, and loads all active
 // (weight > 0) Classic ControlNet safetensors referenced by plan for SD1.5/SDXL.
-// Returns an empty slice with zero I/O or VRAM when no active units are present.
-pub fn resolve_live_unet_controlnets(controlnet_dir string, plan &WorkflowPlan, arch DiffusionArch, stream cuda.Stream) ![]GpuClassicControlNet {
+// When eng != nil, weights are cached in eng.gpu_controlnet_cache under LRU
+// control (caller must NOT free cached weights per request); when eng == nil,
+// weights are loaded uncached and owned by the caller.
+pub fn resolve_live_unet_controlnets(eng_opt &DiffusionEngine, controlnet_dir string, plan &WorkflowPlan, arch DiffusionArch, stream cuda.Stream) ![]GpuClassicControlNet {
 	models := collect_active_unet_controlnet_models(plan)!
 	if models.len == 0 {
 		return []GpuClassicControlNet{}
@@ -633,11 +640,33 @@ pub fn resolve_live_unet_controlnets(controlnet_dir string, plan &WorkflowPlan, 
 		return error('resolve_live_unet_controlnets: unsupported arch ${arch.str()}')
 	}
 	mut paths := []string{cap: models.len}
+	mut pinned := map[string]bool{}
 	for name in models {
 		path := resolve_controlnet_safetensors_path(controlnet_dir, name)!
 		hdr := read_safetensors_header(path)!
 		validate_classic_controlnet_arch(&hdr, arch)!
 		paths << path
+		pinned[name.trim_space()] = true
+	}
+	if eng_opt != unsafe { nil } {
+		mut eng := unsafe { eng_opt }
+		for i, name in models {
+			eng.load_gpu_controlnet_cached_pinned(name, paths[i], arch, pinned, stream)!
+		}
+		mut out := []GpuClassicControlNet{cap: models.len}
+		for name in models {
+			key := name.trim_space()
+			if mut w := eng.gpu_controlnet_cache[key] {
+				out << GpuClassicControlNet{
+					name:         name
+					hint_strides: classic_controlnet_hint_strides()
+					weights:      unsafe { &w }
+				}
+			} else {
+				return error('resolve_live_unet_controlnets: ${key} missing from gpu_controlnet_cache after load')
+			}
+		}
+		return out
 	}
 	$if cuda ? {
 		mut loaded := []GpuClassicControlNet{cap: models.len}
@@ -658,6 +687,51 @@ pub fn resolve_live_unet_controlnets(controlnet_dir string, plan &WorkflowPlan, 
 		return loaded
 	} $else {
 		return error('resolve_live_unet_controlnets: loading ControlNet weights onto GPU requires a CUDA build (${models.join(', ')})')
+	}
+}
+
+// load_gpu_controlnet_cached_pinned loads a validated classic ControlNet into
+// e.gpu_controlnet_cache (or updates its LRU position on hit) while keeping
+// pinned keys resident under e.cfg.controlnet_cache_bytes.
+fn (mut e DiffusionEngine) load_gpu_controlnet_cached_pinned(name string, path string, arch DiffusionArch, pinned map[string]bool, stream cuda.Stream) ! {
+	key := name.trim_space()
+	if key.len == 0 {
+		return error('load_gpu_controlnet_cached: controlnet name must not be empty')
+	}
+	if path.trim_space().len == 0 || !os.is_file(path) {
+		return error('load_gpu_controlnet_cached: file does not exist for ${key}: ${path}')
+	}
+	file_sz := os.file_size(path)
+	if e.cfg.controlnet_cache_bytes > 0 && file_sz > e.cfg.controlnet_cache_bytes {
+		return error('load_gpu_controlnet_cached: controlnet ${key} (${file_sz}B) exceeds controlnet_cache_bytes (${e.cfg.controlnet_cache_bytes}B)')
+	}
+	if key in e.gpu_controlnet_cache {
+		e.controlnet_seq++
+		mut meta := e.controlnet_lru[key] or { CachedAssetMeta{} }
+		if w := e.gpu_controlnet_cache[key] {
+			if w.total_vram_bytes > 0 {
+				meta.size_bytes = w.total_vram_bytes
+			}
+		}
+		meta.seq = e.controlnet_seq
+		e.controlnet_lru[key] = meta
+		return
+	}
+	hdr := read_safetensors_header(path)!
+	validate_classic_controlnet_arch(&hdr, arch)!
+	$if cuda ? {
+		w_val := load_gpu_classic_controlnet_weights(path, arch, stream)!
+		e.controlnet_seq++
+		sz := if w_val.total_vram_bytes > 0 { w_val.total_vram_bytes } else { file_sz }
+		e.gpu_controlnet_cache[key] = w_val
+		e.controlnet_lru[key] = CachedAssetMeta{
+			size_bytes: sz
+			seq:        e.controlnet_seq
+		}
+		evict_gpu_cache_lru(mut e.gpu_controlnet_cache, mut e.controlnet_lru,
+			e.cfg.controlnet_cache_bytes, pinned, stream)
+	} $else {
+		return error('load_gpu_controlnet_cached: loading ControlNet weights onto GPU requires a CUDA build (${key})')
 	}
 }
 

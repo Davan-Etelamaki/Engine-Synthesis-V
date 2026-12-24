@@ -455,24 +455,33 @@ fn test_reasoning_content_only_assistant_turn_emits_valid_json() {
 }
 
 fn test_agent_tool_call_name_normalization_and_upstream_id_remapping() {
-	// 1. Live-prod mangled tool names with `call_chatcmpl-*` suffixes recover cleanly.
+	// 1. Live-prod mangled tool names with `call_chatcmpl-*` and compact `c00000019` suffixes recover cleanly.
 	assert normalize_agent_tool_call_name('inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
 	assert normalize_agent_tool_call_name('run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
 	assert normalize_agent_tool_call_name('inspect_result_nocall_chatcmpl-25_0') == 'inspect_result'
 	assert normalize_agent_tool_call_name('inspect_resultcall_chatcmpl-25_0') == 'inspect_result'
+	assert normalize_agent_tool_call_name('inspect_resultorec00000019') == 'inspect_result'
+	assert normalize_agent_tool_call_name('analyze_image_regionorec00000020') == 'analyze_image_region'
+	assert normalize_agent_tool_call_name('run_diffusion_editorec00000023') == 'run_diffusion_edit'
+	assert normalize_agent_tool_call_name('inspect_resultc00000019') == 'inspect_result'
 
 	// 2. Cumulative / single-chunk SSE merge keeps known names intact and normalizes mangled chunks.
 	assert merge_agent_tool_call_name('', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
 	assert merge_agent_tool_call_name('', 'run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
+	assert merge_agent_tool_call_name('', 'inspect_resultorec00000019') == 'inspect_result'
 	assert merge_agent_tool_call_name('inspect_result', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
 	assert merge_agent_tool_call_name('inspect_', 'result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_', 'resultorec00000019') == 'inspect_result'
 	assert merge_agent_tool_call_name('run_diffusion_', 'edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
 
-	// 3. Negative controls: unknown tools or overlong/non-separator glue MUST remain rejected.
+	// 3. Negative controls: unknown tools, overlong glue, or non-call-ID suffixes MUST remain rejected.
 	assert normalize_agent_tool_call_name('shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
 	assert normalize_agent_tool_call_name('delete_everything_call_chatcmpl-1_0') == 'delete_everything_call_chatcmpl-1_0'
+	assert normalize_agent_tool_call_name('delete_database') == 'delete_database'
+	assert normalize_agent_tool_call_name('delete_databaseorec00000019') == 'delete_databaseorec00000019'
 	assert normalize_agent_tool_call_name('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0') == 'inspect_result_too_long_glue_suffix_call_chatcmpl-1_0'
-	assert normalize_agent_tool_call_name('inspect_resultnocall_chatcmpl-25_0') == 'inspect_resultnocall_chatcmpl-25_0'
+	assert normalize_agent_tool_call_name('inspect_resultlonggluec00000019') == 'inspect_resultlonggluec00000019'
+	assert normalize_agent_tool_call_name('inspect_resultore') == 'inspect_resultore'
 	assert merge_agent_tool_call_name('', 'shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
 
 	// Verify genuine unknown tool with `call_chatcmpl-*` suffix still fails closed in dispatcher.

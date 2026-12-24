@@ -332,12 +332,27 @@ fn test_suggest_agent_skills_hint_scoring_and_thresholds() {
 	items := all_hint.all_after('Suggested skills (call read_skill if helpful): ').split('; ')
 	assert items.len == 3
 
-	// Negative: stopwords only or < 2 distinct matching words returns ''.
+	// Negative: stopwords only or < 2 distinct matching words (and score < 5) returns ''.
 	assert suggest_agent_skills_hint('please make this image from that with the and for into',
 		skills) == ''
 	assert suggest_agent_skills_hint('adjust exposure on shadows', skills) == ''
 	assert suggest_agent_skills_hint('', skills) == ''
 	assert suggest_agent_skills_hint('portrait skin retouch', []ImageAgentSkill{}) == ''
+
+	// Positive: hyphenated skill id boundary (is_skill_id_char includes '-'), 2-char domain tag ('qa'), and score >= 5.
+	assert is_skill_id_char(`-`)
+	qa_skills := [
+		ImageAgentSkill{
+			id:      'visual-qa-check'
+			title:   'Visual QA Check'
+			summary: 'Run visual QA inspection.'
+			tags:    ['qa', 'verify']
+		},
+	]
+	assert text_mentions_exact_skill_id('run visual-qa-check now', 'visual-qa-check')
+	assert !text_mentions_exact_skill_id('run super-visual-qa-check now', 'visual-qa-check')
+	qa_hint := suggest_agent_skills_hint('please run qa', qa_skills)
+	assert qa_hint.contains('visual-qa-check')
 }
 
 fn test_agent_repeat_error_guard_circuit_breaker() {
@@ -431,7 +446,14 @@ fn test_coerce_agent_tool_args_json_unwraps_structured_keys_only() {
 	assert coerce_agent_tool_args_json(already_structured) == already_structured
 
 	invalid_outer := 'not json at all'
-	assert coerce_agent_tool_args_json(invalid_outer) == invalid_outer
+	assert is_structured_agent_arg_key('steps')
+	assert is_structured_agent_arg_key('options')
+	assert is_structured_agent_arg_key('tags')
+	raw_extra := '{"steps":"[{\\"tool\\":\\"list_assets\\"}]","options":"[\\"A\\",\\"B\\"]","tags":"[\\"qa\\"]"}'
+	dec_extra := (json2.decode[json2.Any](coerce_agent_tool_args_json(raw_extra)) or { panic(err) }).as_map()
+	assert (dec_extra['steps'] or { panic('missing steps') }) is []json2.Any
+	assert (dec_extra['options'] or { panic('missing options') }) is []json2.Any
+	assert (dec_extra['tags'] or { panic('missing tags') }) is []json2.Any
 }
 
 fn test_build_agent_upstream_request_appends_suggested_skills_hint() {

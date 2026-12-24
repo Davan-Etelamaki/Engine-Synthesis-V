@@ -13,7 +13,7 @@ fn gop_vram_free() u64 {
 }
 
 // gpu_flux_forward_into is a test-only single-batch eager wrapper delegating to gpu_flux_forward_core.
-fn gpu_flux_forward_into(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, d_pooled_bf16 voidptr, t_val f32, guidance_val f32, loras []GpuLoraAdapter, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
+fn gpu_flux_forward_into(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, d_pooled_bf16 voidptr, t_val f32, guidance_val f32, loras map[string][]GpuLoraAdapter, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
 	return gpu_flux_forward_core(mut w, cfg, mut scratch, 1, false, false, unsafe { nil },
 		unsafe { nil }, d_latent_bf16, lat_h, lat_w, d_txt_bf16, unsafe { nil }, txt_len,
 		d_pooled_bf16, unsafe { nil }, t_val, guidance_val, unsafe { nil }, unsafe { nil },
@@ -569,7 +569,7 @@ fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
 	defer { f3_scratch.free() }
 	reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }
 	f3_out := gpu_flux3_klein_forward_into(mut gf3, &f3_cfg, mut f3_scratch, d_f3i, 2, 2,
-		d_f3t, 2, 0.8, 0.4, []GpuLoraAdapter{}, unsafe { nil }, unsafe { &int(d_nf) }, stream) or {
+		d_f3t, 2, 0.8, 0.4, map[string][]GpuLoraAdapter{}, unsafe { nil }, unsafe { &int(d_nf) }, stream) or {
 		panic(err)
 	}
 	flush_nonfinite_count(unsafe { &int(d_nf) }, 'gpu_flux3_klein_forward_into', stream) or {
@@ -785,7 +785,7 @@ fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
 		defer { f_scratch.free() }
 		reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }
 		f_out := gpu_flux_forward_into(mut gf, &fc, mut f_scratch, d_fl, 4, 4, d_ft, 2, d_fp,
-			0.5, 3.5, []GpuLoraAdapter{}, unsafe { nil }, unsafe { &int(d_nf) }, stream) or {
+			0.5, 3.5, map[string][]GpuLoraAdapter{}, unsafe { nil }, unsafe { &int(d_nf) }, stream) or {
 			panic(err)
 		}
 		flush_nonfinite_count(unsafe { &int(d_nf) }, 'gpu_flux_forward_into', stream) or {
@@ -925,7 +925,7 @@ fn test_flux_text_kv_cfg_graph_and_pag_gpu() {
 		kv_c.free_gpu(stream)
 		kv_u.free_gpu(stream)
 	}
-	empty_l := []GpuLoraAdapter{}
+	empty_l := map[string][]GpuLoraAdapter{}
 
 	// 1. Text KV cache parity across >= 2 steps + same-t latent reuse + content-hash invalidation.
 	reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }

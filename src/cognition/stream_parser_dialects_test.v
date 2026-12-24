@@ -332,11 +332,22 @@ fn test_fix_wave_d_eof_balanced_end_parameters_fallback_and_surrogates() {
 	}
 	assert starts_t == 1 && ends_t == 1
 
-	// #23b: Closed <tool_call> with invalid JSON after is_start emits balanced is_end: true.
+	// #23b: Closed <tool_call> with invalid JSON after arguments `{` starts emits balanced is_end: true,
+	// whereas invalid JSON before arguments `{` starts emits zero deltas.
+	mut p_bad_pre := new_streaming_tool_parser()
+	mut s_bp := 0
+	mut e_bp := 0
+	for d in p_bad_pre.feed('<tool_call>{"name":"foo", bad}</tool_call>') {
+		if td := d.tool_call_delta {
+			if td.is_start { s_bp++ }
+			if td.is_end { e_bp++ }
+		}
+	}
+	assert s_bp == 0 && e_bp == 0
 	mut p_bad_close := new_streaming_tool_parser()
 	mut s_bc := 0
 	mut e_bc := 0
-	for d in p_bad_close.feed('<tool_call>{"name":"foo", bad}</tool_call>') {
+	for d in p_bad_close.feed('<tool_call>{"name":"foo","arguments":{"a": bad}</tool_call>') {
 		if td := d.tool_call_delta {
 			if td.is_start { s_bc++ }
 			if td.is_end { e_bc++ }
@@ -344,23 +355,26 @@ fn test_fix_wave_d_eof_balanced_end_parameters_fallback_and_surrogates() {
 	}
 	assert s_bc == 1 && e_bc == 1
 
-	// #23c: Truncated Mistral v15 [ARGS] JSON after is_start emits balanced is_end: true on flush().
+	// #23c: Truncated Mistral v15 [ARGS] unparseable JSON on EOF must NOT emit a fabricated closed is_end: true.
 	mut p_mtrunc := new_streaming_tool_parser()
 	mut s_mt := 0
 	mut e_mt := 0
+	mut tc_mt := 0
 	for d in p_mtrunc.feed('[TOOL_CALLS]foo[ARGS]{"a":') {
 		if td := d.tool_call_delta {
 			if td.is_start { s_mt++ }
 			if td.is_end { e_mt++ }
 		}
+		if _ := d.tool_call { tc_mt++ }
 	}
 	for d in p_mtrunc.flush() {
 		if td := d.tool_call_delta {
 			if td.is_start { s_mt++ }
 			if td.is_end { e_mt++ }
 		}
+		if _ := d.tool_call { tc_mt++ }
 	}
-	assert s_mt == 1 && e_mt == 1
+	assert s_mt == 1 && e_mt == 0 && tc_mt == 0
 
 	// #24: parse_json_tool_call falls back to `parameters` when `arguments` is absent.
 	tc_params := parse_json_tool_call('{"name":"lookup","parameters":{"id":7,"ok":true}}') or {
@@ -878,13 +892,93 @@ fn test_mistral_v15_run_layer_ops_and_no_raw_leak() {
 	deltas << p.flush()
 	assert deltas.filter(it.content.contains('[TOOL_CALLS]')).len == 0
 	assert deltas.filter((it.tool_call or { ParsedToolCall{} }).name == 'run_layer_ops').len == 1
-	for raw in ['[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[{"op":"stack.update","id":"L',
-		'[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[' + '{"op":"stack.update","id":"L1","visible":false},'.repeat(4)] {
-		mut pt := new_streaming_tool_parser()
-		mut td := pt.feed(raw)
-		td << pt.flush()
-		assert td.filter(it.content.contains('[TOOL_CALLS]')).len == 0
-		assert td.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 1
-		assert td.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 1
+	// EOF-truncated unparseable JSON must NOT emit a fabricated closed is_end: true or leak raw marker.
+	mut pt_eof := new_streaming_tool_parser()
+	mut td_eof := pt_eof.feed('[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[{"op":"stack.update","id":"L')
+	td_eof << pt_eof.flush()
+	assert td_eof.filter(it.content.contains('[TOOL_CALLS]')).len == 0
+	assert td_eof.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 1
+	assert td_eof.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 0
+	assert td_eof.filter(it.tool_call != none).len == 0
+	// Mid-stream repetition-loop cap (non-EOF) still closes cleanly without leaking raw marker.
+	mut pt_rep := new_streaming_tool_parser()
+	mut td_rep := pt_rep.feed('[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[' + '{"op":"stack.update","id":"L1","visible":false},'.repeat(4))
+	td_rep << pt_rep.flush()
+	assert td_rep.filter(it.content.contains('[TOOL_CALLS]')).len == 0
+	assert td_rep.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 1
+	assert td_rep.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 1
+}
+
+fn test_json_tool_call_deltas_args_before_name_and_stringified_args() {
+	// 1. "arguments" preceding "name" must NOT emit empty is_start/is_end before ParsedToolCall.
+	mut p1 := new_streaming_tool_parser()
+	mut d1 := p1.feed('<tool_call>{"arguments":{"city":"Paris","days":3},"name":"get_weather"}</tool_call>')
+	d1 << p1.flush()
+	assert d1.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 0
+	assert d1.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 0
+	tcs1 := d1.filter(it.tool_call != none).map(it.tool_call or { ParsedToolCall{} })
+	assert tcs1.len == 1
+	assert tcs1[0].name == 'get_weather'
+	assert tcs1[0].args['city'] == 'Paris' && tcs1[0].args['days'] == '3'
+
+	// 2. "arguments" as a JSON-encoded string must NOT emit empty is_start/is_end before ParsedToolCall.
+	mut p2 := new_streaming_tool_parser()
+	mut d2 := p2.feed('<tool_call>{"name":"get_weather","arguments":"{\\"city\\":\\"Tokyo\\",\\"unit\\":\\"c\\"}"}</tool_call>')
+	d2 << p2.flush()
+	assert d2.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 0
+	assert d2.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 0
+	tcs2 := d2.filter(it.tool_call != none).map(it.tool_call or { ParsedToolCall{} })
+	assert tcs2.len == 1
+	assert tcs2[0].name == 'get_weather'
+	assert tcs2[0].args['city'] == 'Tokyo' && tcs2[0].args['unit'] == 'c'
+
+	// 3. Second call after a non-streamed call gets monotonic tool_call_index == 1.
+	mut p3 := new_streaming_tool_parser()
+	mut d3 := p3.feed('<tool_call>{"arguments":{"a":"1"},"name":"first"}</tool_call><tool_call>{"name":"second","arguments":{"b":"2"}}</tool_call>')
+	d3 << p3.flush()
+	starts3 := d3.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start)
+	assert starts3.len == 1
+	assert (starts3[0].tool_call_delta or { ToolCallDelta{} }).index == 1
+	assert (starts3[0].tool_call_delta or { ToolCallDelta{} }).name == 'second'
+}
+
+fn test_mistral_v15_call_id_preservation_and_validation() {
+	// Valid 9-char alphanumeric [CALL_ID] preserved on ToolCallDelta (start/arg/end) and ParsedToolCall.
+	mut p := new_streaming_tool_parser()
+	mut ds := p.feed('[TOOL_CALLS]get_weather[CALL_ID]AbCd12345[ARGS]{"city":"Oslo"}')
+	ds << p.flush()
+	mut seen_start := false
+	mut seen_arg := false
+	mut seen_end := false
+	mut seen_tc := false
+	for d in ds {
+		if td := d.tool_call_delta {
+			assert td.id == 'AbCd12345', 'expected preserved call_id on delta, got "${td.id}"'
+			if td.is_start { seen_start = true }
+			if td.arg_key == 'city' { seen_arg = true }
+			if td.is_end { seen_end = true }
+		}
+		if tc := d.tool_call {
+			assert tc.id == 'AbCd12345'
+			assert tc.name == 'get_weather'
+			assert tc.args['city'] == 'Oslo'
+			seen_tc = true
+		}
+	}
+	assert seen_start && seen_arg && seen_end && seen_tc
+
+	// Invalid [CALL_ID] (wrong length or non-alnum) must not leak into id field.
+	for bad_id in ['short', '1234567890', 'AbCd_2345'] {
+		mut pb := new_streaming_tool_parser()
+		mut db := pb.feed('[TOOL_CALLS]ping[CALL_ID]${bad_id}[ARGS]{"x":1}')
+		db << pb.flush()
+		for d in db {
+			if td := d.tool_call_delta {
+				assert td.id == ''
+			}
+			if tc := d.tool_call {
+				assert tc.id == ''
+			}
+		}
 	}
 }

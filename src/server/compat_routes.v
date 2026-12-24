@@ -456,6 +456,27 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 		m := decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 		}
+		mut applied_reserve := false
+		mut cur_cfg := h.cfg_store.snapshot()
+		if v := m['vram_reserve_gib'] {
+			if !(v is json2.Null) {
+				req_res := match v {
+					f64 { v }
+					f32 { f64(v) }
+					int { f64(v) }
+					i64 { f64(v) }
+					u64 { f64(v) }
+					else { return err_resp(.bad_request, 'Invalid vram_reserve_gib: must be a number', 'invalid_vram_reserve_gib') }
+				}
+				next_cfg := h.cfg_store.set_vram_reserve_gib(req_res) or {
+					return err_resp(.bad_request, 'Invalid vram_reserve_gib: ${err.msg()}', 'invalid_vram_reserve_gib')
+				}
+				cur_cfg = next_cfg
+				applied_reserve = true
+			}
+		}
+		mut applied_total := false
+		mut applied_expert := false
 		st.mu.@lock()
 		if ok_vram {
 			st.vram_total_mb = live_total
@@ -464,11 +485,13 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 		if v := m['vram_total_mb'] {
 			if v.int() > 0 {
 				st.vram_total_mb = v.int()
+				applied_total = true
 			}
 		}
 		if v := m['expert_cache_mb'] {
 			if v.int() >= 0 {
 				st.elastic_vision_ctrl.expert_cache_mb = v.int()
+				applied_expert = true
 			}
 		}
 		free_mb := if st.vram_total_mb >= st.vram_used_mb {
@@ -481,7 +504,9 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 		tot := st.vram_total_mb
 		used := st.vram_used_mb
 		st.mu.unlock()
-		return json_resp(.ok, '{"ok":true,"non_draining":true,"vram_measured":${ok_vram},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"elastic_vision_state":${jstr(ev_state)}}')
+		eff_res_gib := config.effective_vram_reserve_gib(cur_cfg.vram_reserve_gib,
+			f64(tot) / 1024.0)
+		return json_resp(.ok, '{"ok":true,"non_draining":true,"vram_measured":${ok_vram},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"elastic_vision_state":${jstr(ev_state)},"vram_reserve_gib":${cur_cfg.vram_reserve_gib:.2f},"effective_vram_reserve_gib":${eff_res_gib:.2f},"epoch":${cur_cfg.epoch},"applied":{"vram_reserve_gib":${applied_reserve},"vram_total_mb":${applied_total},"expert_cache_mb":${applied_expert}}}')
 	}
 	if req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required on /v1/vram', 'method_not_allowed')

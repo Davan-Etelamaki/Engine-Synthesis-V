@@ -15,9 +15,10 @@ fn test_canonical_agent_op_and_tool_schemas() {
 	assert sel_ops.len > 0
 	assert client_ops.len > 0
 	for op in sel_ops {
-		assert op.starts_with('sel.')
+		assert op.starts_with('sel.') || op.starts_with('mask.')
 		assert op in all_ops
 	}
+	assert 'mask.geodesic_feather' in sel_ops
 	for op in client_ops {
 		assert op !in all_ops
 	}
@@ -25,7 +26,11 @@ fn test_canonical_agent_op_and_tool_schemas() {
 	assert (json2.decode[json2.Any](canonical_agent_op_enum_json(false)) or { panic(err) }).as_array().len == all_ops.len
 	assert (json2.decode[json2.Any](canonical_agent_op_enum_json(true)) or { panic(err) }).as_array().len == sel_ops.len
 	assert (json2.decode[json2.Any](canonical_agent_client_op_enum_json()) or { panic(err) }).as_array().len == client_ops.len
-	assert (json2.decode[json2.Any](canonical_agent_preprocessor_enum_json()) or { panic(err) }).as_array().len == diffusion.all_preprocessors().len
+	pre_arr := (json2.decode[json2.Any](canonical_agent_preprocessor_enum_json()) or { panic(err) }).as_array()
+	assert pre_arr.len == diffusion.all_preprocessors().filter(it.name != 'none').len
+	for item in pre_arr {
+		assert item.str() != 'none'
+	}
 
 	all_ref := canonical_agent_op_reference_text(false)
 	sel_ref := canonical_agent_op_reference_text(true)
@@ -48,6 +53,16 @@ fn test_canonical_agent_op_and_tool_schemas() {
 	assert s10.contains('"web_search"') && !s10.contains('"web_fetch"')
 	assert !s01.contains('"web_search"') && s01.contains('"web_fetch"')
 	assert s11.contains('"web_search"') && s11.contains('"web_fetch"')
+	// Verify schema parity additions: grain_seed minimum, color description, control_studio docs,
+	// run_layer_ops extra props, and run_diffusion_edit extended controls.
+	assert s00.contains('"grain_seed":{"type":"integer","minimum":0}')
+	assert image_agent_op_item_extra_props_json().contains('[r,g,b,a]')
+	assert !s00.contains('bg_mode') && !s00.contains('open_export={format,quality}')
+	for k in ['"on":', '"source":', '"feather":', '"invert":', '"with":', '"ref":',
+		'"controlnets":', '"sampler":', '"scheduler":', '"clip_skip":', '"inpaint_full_res":',
+		'"inpaint_fill":', '"mask_feather":', '"invert_mask":', '"nag_scale":'] {
+		assert s00.contains(k), 'tool schema missing ${k}'
+	}
 }
 
 fn test_resolve_agent_edit_dims_capped_boundaries() {

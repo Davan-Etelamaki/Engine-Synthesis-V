@@ -306,7 +306,7 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 	assert math.abs(f64(plan.stages[0].denoise) - 0.65) < 1e-6
 	assert math.abs(f64(plan.stages[0].cfg_scale) - 6.0) < 1e-6
 
-	// Out-of-range strength/cfg are clamped to empirical [2%..98%] quantiles.
+	// Advisory edit_quantiles are populated while distilled cfg_scale and subtle strength are preserved verbatim.
 	plan_lo := build_edit_workflow_plan(ImageEditRequest{
 		base:      ImageGenRequest{
 			model:     'test-sdxl'
@@ -314,13 +314,14 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 			width:     512
 			height:    512
 			steps:     20
-			cfg_scale: f32(0.0)
+			cfg_scale: f32(2.0)
 		}
 		image_b64: 'AAAA'
-		strength:  f32(0.05)
+		strength:  f32(0.22)
 	}, .sdxl) or { panic(err) }
-	assert math.abs(f64(plan_lo.stages[0].denoise - plan_lo.edit_quantiles.strength_min)) < 1e-6
-	assert math.abs(f64(plan_lo.stages[0].cfg_scale - plan_lo.edit_quantiles.cfg_min)) < 1e-6
+	assert plan_lo.edit_quantiles.strength_min > 0.0 && plan_lo.edit_quantiles.cfg_min >= 5.0
+	assert math.abs(f64(plan_lo.stages[0].denoise) - 0.22) < 1e-6
+	assert math.abs(f64(plan_lo.stages[0].cfg_scale) - 2.0) < 1e-6
 
 	plan_hi := build_edit_workflow_plan(ImageEditRequest{
 		base:      ImageGenRequest{
@@ -334,8 +335,9 @@ fn test_visual_edit_drift_wired_into_edit_graph_and_workflow() {
 		image_b64: 'AAAA'
 		strength:  f32(1.0)
 	}, .sdxl) or { panic(err) }
-	assert math.abs(f64(plan_hi.stages[0].denoise - plan_hi.edit_quantiles.strength_max)) < 1e-6
-	assert math.abs(f64(plan_hi.stages[0].cfg_scale - plan_hi.edit_quantiles.cfg_max)) < 1e-6
+	assert plan_hi.edit_quantiles.strength_max <= 1.0 && plan_hi.edit_quantiles.cfg_max <= 7.0
+	assert math.abs(f64(plan_hi.stages[0].denoise) - 1.0) < 1e-6
+	assert math.abs(f64(plan_hi.stages[0].cfg_scale) - 18.0) < 1e-6
 
 	// Distilled/turbo cfg_scale == 1.0 (CFG disabled) is preserved.
 	plan_distilled := build_edit_workflow_plan(ImageEditRequest{

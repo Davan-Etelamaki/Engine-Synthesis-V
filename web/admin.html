@@ -1751,7 +1751,6 @@ body.layout-edge .metrics-layout .stack-gap {
 	overflow: hidden;
 }
 body.layout-edge .metrics-layout .stack-gap > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-body.layout-edge .metrics-layout .stack-gap > .panel:last-child { grid-column: 1 / -1; }
 body.layout-edge .metrics-layout .json-box,
 body.layout-edge .metrics-layout #ring { flex: 1; max-height: none; min-height: 0; }
 
@@ -1899,7 +1898,6 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 		overflow: hidden;
 	}
 	body:not(.layout-standard) .metrics-layout .stack-gap > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-	body:not(.layout-standard) .metrics-layout .stack-gap > .panel:last-child { grid-column: 1 / -1; }
 	body:not(.layout-standard) .metrics-layout .json-box,
 	body:not(.layout-standard) .metrics-layout #ring { flex: 1; max-height: none; min-height: 0; }
 
@@ -4727,8 +4725,21 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 /* Wave C Pro Studio Controls */
 .img-studio-canvas-viewport {
 	position: relative;
-	overflow: hidden;
+	overflow: auto;
 	min-height: 220px;
+}
+.img-studio-layer-thumb {
+	width: 24px;
+	height: 24px;
+	border-radius: 3px;
+	border: 1px solid var(--border);
+	background: repeating-conic-gradient(#1f2937 0% 25%, #111827 0% 50%) 50% / 8px 8px;
+	flex-shrink: 0;
+	object-fit: contain;
+}
+.img-studio-layer-row.drag-over {
+	outline: 1px dashed var(--accent, #38bdf8);
+	background: rgba(56, 189, 248, 0.12);
 }
 .img-studio-canvas-viewport.pan-ready { cursor: grab; }
 .img-studio-canvas-viewport.panning { cursor: grabbing; }
@@ -5299,6 +5310,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					</div>
 					<div class="action-row">
 						<button id="realloc_btn" type="button" class="primary">Reallocate</button>
+						<button id="clear_cache_btn" type="button" class="sm danger" title="POST /v1/cache/clear">Clear Prefix/KV Cache</button>
 					</div>
 				</div>
 
@@ -5307,14 +5319,15 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<h2 class="panel-title">One-Click Coding Agent Connect</h2>
 						<div class="action-row">
 							<span class="meta mono" id="connect_target">–</span>
+							<button id="connect_reveal" type="button" class="sm">Reveal Key</button>
 							<button id="connect_copy" type="button" class="sm primary">Copy Snippet</button>
 						</div>
 					</div>
 					<div id="connect_tabs" class="connect-tabs" role="tablist" aria-label="Coding agent clients">
-						<button type="button" class="connect-tab active" data-agent="claude">Claude Code</button>
-						<button type="button" class="connect-tab" data-agent="codex">Codex</button>
-						<button type="button" class="connect-tab" data-agent="opencode">OpenCode</button>
-						<button type="button" class="connect-tab" data-agent="cline">Cline</button>
+						<button type="button" class="connect-tab active" role="tab" aria-selected="true" data-agent="claude">Claude Code</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="codex">Codex</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="opencode">OpenCode</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="cline">Cline</button>
 					</div>
 					<pre id="connect_snippet" class="connect-pre"></pre>
 				</div>
@@ -5382,10 +5395,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<label class="field-col">
 									<span>Reasoning Effort</span>
 									<select id="chat_reasoning_effort">
-										<option value="off">off</option>
+										<option value="none">none</option>
 										<option value="low" selected>low</option>
+										<option value="medium">medium</option>
 										<option value="high">high</option>
-										<option value="xhigh">xhigh</option>
+										<option value="max">max</option>
 									</select>
 								</label>
 							</div>
@@ -5538,10 +5552,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						</div>
 					</div>
 					<div id="debug_tabs" class="connect-tabs" role="tablist" aria-label="Debug endpoints">
-						<button type="button" class="connect-tab active" data-debug="/debug/traces/recent">Traces</button>
-						<button type="button" class="connect-tab" data-debug="/debug/kernel-coverage">Kernel Coverage</button>
-						<button type="button" class="connect-tab" data-debug="/debug/ecu">ECU</button>
-						<button type="button" class="connect-tab" data-debug="/debug/profile?counters=1">Profile Counters</button>
+						<button type="button" class="connect-tab active" role="tab" aria-selected="true" data-debug="/debug/traces/recent">Traces</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-debug="/debug/kernel-coverage">Kernel Coverage</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-debug="/debug/ecu">ECU</button>
+						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-debug="/debug/profile?counters=1">Profile Counters</button>
 					</div>
 					<pre id="debug_inspector_out" class="json-box">Select a debug endpoint or click Refresh…</pre>
 				</div>
@@ -5563,8 +5577,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-01: Tensor Parallelism -->
 			<div class="panel" id="d9_tp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Tensor Parallelism &amp; Link Probe (D9-01)</h2>
-					<span class="meta mono" id="d9_tp_status">ready</span>
+					<h2 class="panel-title">Tensor Parallelism &amp; Link Probe (D9-01 · Offline Planner)</h2>
+					<span class="meta mono" id="d9_tp_status">offline planner</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">World <input id="d9_tp_world" type="number" min="1" max="8" value="2" style="width:60px;"></label>
@@ -5584,8 +5598,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-02: Pipeline Parallelism -->
 			<div class="panel" id="d9_pp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Pipeline Parallelism &amp; TCP Stage (D9-02)</h2>
-					<span class="meta mono" id="d9_pp_status">ready</span>
+					<h2 class="panel-title">Pipeline Parallelism &amp; TCP Stage (D9-02 · Offline Planner)</h2>
+					<span class="meta mono" id="d9_pp_status">offline planner</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">--device <input id="d9_pp_devices" type="text" value="0,1" size="10"></label>
@@ -5599,8 +5613,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-03: Expert Parallelism & P2PDMA -->
 			<div class="panel" id="d9_ep_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Expert Parallelism &amp; xolp2p P2PDMA (D9-03)</h2>
-					<span class="meta mono" id="d9_ep_status">ready</span>
+					<h2 class="panel-title">Expert Parallelism &amp; xolp2p P2PDMA (D9-03 · Offline Planner)</h2>
+					<span class="meta mono" id="d9_ep_status">offline planner</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">GPUs <input id="d9_ep_gpus" type="number" min="1" max="8" value="2" style="width:56px;"></label>
@@ -5614,8 +5628,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-04: Data-Parallel Replicas & Failover -->
 			<div class="panel" id="d9_dp_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">Data-Parallel Replicas &amp; Failover (D9-04)</h2>
-					<span class="meta mono" id="d9_dp_status">ready</span>
+					<h2 class="panel-title">Data-Parallel Replicas &amp; Failover (D9-04 · Offline Planner)</h2>
+					<span class="meta mono" id="d9_dp_status">offline planner</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">Replicas <input id="d9_dp_replicas" type="number" min="1" max="8" value="2" style="width:56px;"></label>
@@ -5629,8 +5643,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<!-- D9-05: 1P1D Disaggregation & RDMA -->
 			<div class="panel" id="d9_1p1d_panel">
 				<div class="panel-head">
-					<h2 class="panel-title">1P1D Disaggregation &amp; qwen4-rdma (D9-05)</h2>
-					<span class="meta mono" id="d9_1p1d_status">ready</span>
+					<h2 class="panel-title">1P1D Disaggregation &amp; qwen4-rdma (D9-05 · Offline Planner)</h2>
+					<span class="meta mono" id="d9_1p1d_status">offline planner</span>
 				</div>
 				<div class="action-row" style="margin-bottom:8px; flex-wrap:wrap;">
 					<label class="ctrl-group">Transport
@@ -6477,10 +6491,17 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							</div>
 							<div class="img-studio-pc-opt-grp" data-pc-opts="magnetic">
 								<label>Snap R <input id="img_pc_mag_radius" type="number" min="2" max="24" step="1" value="8"></label>
-								<span id="img_pc_mag_hint" class="meta mono">Click edge anchors &middot; dbl-click to close</span>
+								<span id="img_pc_mag_hint" class="meta mono">Click edge anchors &middot; Enter/dbl-click close &middot; Backspace undo</span>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="content_aware">
+								<label>Patch R <input id="img_pc_caf_radius" type="number" min="1" max="16" step="1" value="4"></label>
+								<label>Iters <input id="img_pc_caf_iters" type="number" min="1" max="20" step="1" value="5"></label>
+								<button id="img_pc_caf_apply_btn" type="button" class="sm primary">Apply Content Fill</button>
 							</div>
 							<div class="img-studio-pc-opt-grp" data-pc-opts="history_brush">
 								<label>Source <select id="img_pc_hist_source" aria-label="History Restore Brush source state"></select></label>
+								<button id="img_pc_snap_save_btn" type="button" class="sm" title="Save current canvas state as a named snapshot">Save Snapshot</button>
+								<button id="img_pc_snap_restore_btn" type="button" class="sm" title="Restore selected snapshot or undo state">Restore</button>
 								<span id="img_pc_hist_info" class="meta mono">Select prior undo or snapshot</span>
 							</div>
 							<div class="img-studio-pc-opt-grp" data-pc-opts="mesh_warp">

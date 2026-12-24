@@ -432,3 +432,65 @@ fn test_stop_holdback_flush_feeds_marker_parser() {
 	assert !extra_tool
 	assert trailing == 'ST'
 }
+
+fn test_chat_stream_tool_call_delta_strips_bled_call_id_and_dedups_close() {
+	tools := [
+		tokenizer.ChatTool{
+			function: tokenizer.ChatToolFunction{
+				name:       'inspect_result'
+				parameters: '{"type":"object","properties":{}}'
+			}
+		},
+		tokenizer.ChatTool{
+			function: tokenizer.ChatToolFunction{
+				name:       'analyze_image_region'
+				parameters: '{"type":"object","properties":{"region":{"type":"array"}}}'
+			}
+		},
+		tokenizer.ChatTool{
+			function: tokenizer.ChatToolFunction{
+				name:       'run_diffusion_edit'
+				parameters: '{"type":"object","properties":{"prompt":{"type":"string"}}}'
+			}
+		},
+	]
+	choice_pfx := 'data: {"id":"req","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":'
+	mut st := ChatStreamToolState{}
+	mut tool_idx := 0
+	mut all_evts := []string{}
+
+	// 1. Bled Tekken v15 tool name in streaming delta repairs on is_start and deduplicates final ParsedToolCall.
+	e1, i1 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+		index:    0
+		name:     'inspect_resultorec00000019'
+		is_start: true
+	}, tools, 'req_bled', 0, choice_pfx, true, false)
+	all_evts << e1
+	tool_idx = i1
+	e2, i2 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+		index:  0
+		name:   'inspect_resultorec00000019'
+		is_end: true
+	}, tools, 'req_bled', 0, choice_pfx, true, false)
+	all_evts << e2
+	tool_idx = i2
+	// Final ParsedToolCall carrying raw name MUST be deduplicated (zero duplicate emission).
+	e3, i3 := process_chat_stream_tool_call(mut st, tool_idx, cognition.ParsedToolCall{
+		name: 'inspect_resultorec00000019'
+		args: map[string]string{}
+	}, tools, 'req_bled', 0, choice_pfx, true, false)
+	assert e3.len == 0
+	assert i3 == 1
+	assert all_evts[0].contains('"name":"inspect_result"')
+	assert !all_evts[0].contains('inspect_resultorec00000019')
+
+	// 2. Unknown tool with bled suffix MUST NOT be rewritten to a known tool.
+	mut st_unk := ChatStreamToolState{}
+	eu, _ := process_chat_stream_tool_call_delta(mut st_unk, 0, cognition.ToolCallDelta{
+		index:    0
+		name:     'delete_databaseorec00000019'
+		is_start: true
+	}, tools, 'req_unk', 0, choice_pfx, true, false)
+	assert eu.len == 1
+	assert eu[0].contains('"name":"delete_databaseorec00000019"')
+}

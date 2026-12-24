@@ -72,7 +72,7 @@ fn test_layers_all_blend_modes_transforms_adjust_and_mask_shapes() {
 	assert op.transform.anchor_x == 0.0 && op.transform.anchor_y == 1.0
 	assert op.adjust.brightness == -1.0 && op.adjust.contrast == 1.0
 	assert op.adjust.saturation == 1.0 && op.adjust.hue_deg == -180.0
-	assert op.adjust.exposure == 2.0 && op.adjust.gamma == 0.2
+	assert op.adjust.exposure == 3.0 && op.adjust.gamma == 0.2
 	assert op.adjust.blur_px == 32.0 && op.adjust.grayscale == 1.0
 	assert op.adjust.invert_colors == 0.0
 
@@ -774,4 +774,26 @@ fn test_sanitize_svg_rejects_style_backslash_css_escape() {
 		panic(err)
 	}
 	assert ok.contains('fill:#ff0000')
+}
+
+fn test_clamp_sanitize_and_layer_stack_fallback_regressions() {
+	// width/height in [0,1], r in [0,0.5], radii non-negative [0,256], exposure unified [-3,3].
+	assert clamp_editor_op_number('xform.crop', 'width', 1.8) == 1.0
+	assert clamp_editor_op_number('xform.crop', 'height', -0.5) == 0.0
+	assert clamp_editor_op_number('sel.shape', 'r', 0.9) == 0.5
+	assert clamp_editor_op_number('fx.blur', 'radius', -10.0) == 0.0
+	assert clamp_editor_op_number('sel.modify', 'feather', -4.0) == 0.0
+	assert clamp_editor_op_number('tone.balance', 'exposure', 5.0) == 3.0
+	assert clamp_editor_op_number('tone.balance', 'exposure', -5.0) == -3.0
+	// sanitize_editor_op_value sanitizes 'with' target layer ID.
+	assert (sanitize_editor_op_value('stack.merge', 'with', json2.Any('l2'), 1) or { '' }) == '"L2"'
+	assert sanitize_editor_op_value('stack.merge', 'with', json2.Any('bad;id'), 1) == none
+	// parse_prompt_assist_layer_stack falls back to L{i} when id is empty/null/invalid.
+	ls_raw := json2.decode[json2.Any]('{"canvas":{"w":256,"h":256,"turn":1},"layers":[{"id":"","kind":"image","name":"BG"},{"id":null,"kind":"text","name":"T"},{"id":"invalid!","kind":"image","name":"X"}]}') or {
+		panic(err)
+	}
+	ls_txt := parse_prompt_assist_layer_stack(ls_raw)
+	assert ls_txt.contains('- L0 [image]')
+	assert ls_txt.contains('- L1 [text]')
+	assert ls_txt.contains('- L2 [image]')
 }

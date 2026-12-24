@@ -106,7 +106,7 @@ fn decode_agent_mask_rgba(mask_b64 string, w int, h int) []u8 {
 }
 
 // Deterministic L-infinity channel-max pixel diff between before_rgba and after_rgba.
-// Flags pixels with max(|dR|, |dG|, |dB|) > 24, computes luma MAE (0..255),
+// Flags pixels with max(|dR|, |dG|, |dB|, |dA|) > 24, computes luma MAE (0..255),
 // normalized changed_bbox [x0, y0, x1, y1], is_noop (changed_pixels < 14),
 // and inside/outside mask change percentages when mask_rgba matches dimensions.
 fn compute_agent_pixel_diff(before_rgba []u8, after_rgba []u8, mask_rgba []u8, w int, h int) AgentPixelDiffMetrics {
@@ -136,16 +136,21 @@ fn compute_agent_pixel_diff(before_rgba []u8, after_rgba []u8, mask_rgba []u8, w
 			r0 := int(before_rgba[idx])
 			g0 := int(before_rgba[idx + 1])
 			b0 := int(before_rgba[idx + 2])
+			a0 := int(before_rgba[idx + 3])
 			r1 := int(after_rgba[idx])
 			g1 := int(after_rgba[idx + 1])
 			b1 := int(after_rgba[idx + 2])
+			a1 := int(after_rgba[idx + 3])
 			dr := if r1 >= r0 { r1 - r0 } else { r0 - r1 }
 			dg := if g1 >= g0 { g1 - g0 } else { g0 - g1 }
 			db := if b1 >= b0 { b1 - b0 } else { b0 - b1 }
-			linf := if dr >= dg {
-				if dr >= db { dr } else { db }
-			} else {
-				if dg >= db { dg } else { db }
+			da := if a1 >= a0 { a1 - a0 } else { a0 - a1 }
+			mut linf := if dr >= dg { dr } else { dg }
+			if db > linf {
+				linf = db
+			}
+			if da > linf {
+				linf = da
 			}
 			l0 := f64(r0 * 77 + g0 * 150 + b0 * 29) / 256.0
 			l1 := f64(r1 * 77 + g1 * 150 + b1 * 29) / 256.0
@@ -248,16 +253,21 @@ fn render_agent_diff_overlay_b64(before_rgba []u8, after_rgba []u8, w int, h int
 		r0 := int(before_rgba[idx])
 		g0 := int(before_rgba[idx + 1])
 		b0 := int(before_rgba[idx + 2])
+		a0 := int(before_rgba[idx + 3])
 		r1 := int(after_rgba[idx])
 		g1 := int(after_rgba[idx + 1])
 		b1 := int(after_rgba[idx + 2])
+		a1 := int(after_rgba[idx + 3])
 		dr := if r1 >= r0 { r1 - r0 } else { r0 - r1 }
 		dg := if g1 >= g0 { g1 - g0 } else { g0 - g1 }
 		db := if b1 >= b0 { b1 - b0 } else { b0 - b1 }
-		linf := if dr >= dg {
-			if dr >= db { dr } else { db }
-		} else {
-			if dg >= db { dg } else { db }
+		da := if a1 >= a0 { a1 - a0 } else { a0 - a1 }
+		mut linf := if dr >= dg { dr } else { dg }
+		if db > linf {
+			linf = db
+		}
+		if da > linf {
+			linf = da
 		}
 		r_dim := f64(r1) * 0.5
 		g_dim := f64(g1) * 0.5
@@ -414,6 +424,9 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 	}
 	mut req_ids := []string{cap: raw_ids.len}
 	for item in raw_ids {
+		if item is json2.Null {
+			continue
+		}
 		id := item.str().trim_space()
 		if id.len > 0 && id !in req_ids {
 			req_ids << id
@@ -435,6 +448,8 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 	mut first_dims := ''
 	s.mu.@lock()
 	state_id := s.canvas_state_id()
+	working_id, _, _ := agent_working_layer_meta_locked(s)
+	mut inspected_working := false
 	if s.base_thumb_b64.len == 0 && s.base_rgba.len >= s.base_width * s.base_height * 4
 		&& s.base_width > 0 && s.base_height > 0 {
 		s.base_thumb_b64 = make_agent_preview_b64(s.base_rgba, s.base_width, s.base_height)
@@ -442,6 +457,9 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 	for lid in req_ids {
 		if lid == 'base' {
 			if s.base_width > 0 && s.base_height > 0 && s.base_thumb_b64.len > 0 {
+				if lid == working_id {
+					inspected_working = true
+				}
 				if first_b64.len == 0 {
 					first_b64 = s.base_thumb_b64
 					first_id = 'base'
@@ -461,6 +479,9 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 		for st in s.staged {
 			if st.layer_id == lid {
 				matched = true
+				if st.layer_id == working_id {
+					inspected_working = true
+				}
 				thumb := if st.thumb_b64.len > 0 {
 					st.thumb_b64
 				} else {
@@ -490,16 +511,18 @@ fn exec_agent_inspect_layer_sweep(mut s ImageAgentSession, raw_ids []json2.Any) 
 			missing << lid
 		}
 	}
-	if rows.len > 0 {
+	if inspected_working {
 		s.edits_since_inspect = 0
 		s.turns_since_inspect = 0
+		s.stale_tracker.mark_rendered(s.canvas_epoch)
 	}
+	avail_ids_json := agent_valid_layer_ids_json_locked(s)
 	s.mu.unlock()
 	if rows.len == 0 {
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'layer_not_found'
-			result_json: '{"ok":false,"error_code":"layer_not_found","missing_layer_ids":[${missing.map(jstr(it)).join(',')}]}'
+			result_json: '{"ok":false,"error_code":"layer_not_found","missing_layer_ids":[${missing.map(jstr(it)).join(',')}],"available_layer_ids":${avail_ids_json}}'
 			summary:     'None of the requested layer_ids were found'
 		}
 	}
@@ -571,7 +594,7 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 			grid_step = v
 		}
 	}
-	target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
+	target_id := json_opt_str(args_map, 'layer_id', '').trim_space()
 	mut found := ?ImageAgentStagedLayer(none)
 	mut fallback_used := false
 	mut base_w := 0
@@ -582,8 +605,13 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 	mut orig_img_b64 := ''
 	mut mask_b64 := ''
 	mut state_id := ''
+	mut working_id := ''
+	mut avail_ids_json := '[]'
+	mut inspected_latest := false
 	s.mu.@lock()
 	state_id = s.canvas_state_id()
+	working_id, _, _ = agent_working_layer_meta_locked(s)
+	avail_ids_json = agent_valid_layer_ids_json_locked(s)
 	base_w = s.base_width
 	base_h = s.base_height
 	base_rgba = s.base_rgba.clone()
@@ -609,8 +637,16 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 	} else if s.staged.len > 0 {
 		found = latest_inspectable_staged_layer(s)
 	}
-	if found != none
-		|| ((target_id.len == 0 || target_id == 'base' || fallback_used) && base_w > 0 && base_h > 0) {
+	resolved_id := if st := found {
+		st.layer_id
+	} else if (target_id.len == 0 || target_id == 'base' || fallback_used) && base_w > 0
+		&& base_h > 0 {
+		'base'
+	} else {
+		''
+	}
+	inspected_latest = resolved_id.len > 0 && resolved_id == working_id
+	if inspected_latest {
 		s.edits_since_inspect = 0
 		s.turns_since_inspect = 0
 	}
@@ -632,9 +668,7 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		out_layer_id = st.layer_id
 		out_preview_b64 = st.thumb_b64
 		out_dims = '${st.width}x${st.height}'
-		if has_region || want_diff_overlay || want_grid {
-			target_rgba, target_w, target_h = decode_staged_layer_rgba(st)
-		}
+		target_rgba, target_w, target_h = decode_staged_layer_rgba(st)
 		out_ref_b64 = if orig_ref_thumb.len > 0 && st.thumb_b64.len > 0
 			&& orig_ref_thumb != st.thumb_b64 {
 			orig_ref_thumb
@@ -683,7 +717,7 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'layer_not_found'
-			result_json: '{"ok":false,"error_code":"layer_not_found"}'
+			result_json: '{"ok":false,"error_code":"layer_not_found","available_layer_ids":${avail_ids_json}}'
 			summary:     'Staged layer not found'
 		}
 	}
@@ -719,7 +753,15 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 			}
 		}
 		if grid_w > 0 && grid_h > 0 && grid_src_rgba.len >= grid_w * grid_h * 4 {
-			gridded := draw_agent_coord_grid_rgba(grid_src_rgba, grid_w, grid_h, grid_step)
+			gridded := if has_region {
+				draw_agent_coord_grid_rgba_bounds(grid_src_rgba, grid_w, grid_h, grid_step,
+					math.min(region_coords[0], region_coords[2]),
+					math.min(region_coords[1], region_coords[3]),
+					math.max(region_coords[0], region_coords[2]),
+					math.max(region_coords[1], region_coords[3]))
+			} else {
+				draw_agent_coord_grid_rgba(grid_src_rgba, grid_w, grid_h, grid_step)
+			}
 			grid_b64 := if has_region {
 				if gpng := diffusion.encode_png(gridded, grid_w, grid_h, 4) {
 					base64.encode(gpng)
@@ -793,7 +835,9 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	s.mu.@lock()
-	s.stale_tracker.mark_rendered(s.canvas_epoch)
+	if inspected_latest {
+		s.stale_tracker.mark_rendered(s.canvas_epoch)
+	}
 	insp_layers := parse_client_layers_structs(s.client_layers_json)
 	s.mu.unlock()
 	if target_w > 0 && target_h > 0 && target_rgba.len >= target_w * target_h * 4 {
@@ -910,6 +954,10 @@ fn agent_draw_bitmap_label(mut rgba []u8, w int, h int, bx int, by int, text str
 // with dark-backed 3x5 bitmap numeric labels along the top and left edges.
 // Returns a new RGBA buffer without mutating the input.
 fn draw_agent_coord_grid_rgba(rgba []u8, w int, h int, step f64) []u8 {
+	return draw_agent_coord_grid_rgba_bounds(rgba, w, h, step, 0.0, 0.0, 1.0, 1.0)
+}
+
+fn draw_agent_coord_grid_rgba_bounds(rgba []u8, w int, h int, step f64, x0 f64, y0 f64, x1 f64, y1 f64) []u8 {
 	if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
 		return rgba.clone()
 	}
@@ -959,8 +1007,11 @@ fn draw_agent_coord_grid_rgba(rgba []u8, w int, h int, step f64) []u8 {
 			agent_blend_pixel_rgba(mut out, w, h, x, gy, 0, 220, 255, 0.65)
 		}
 	}
+	dx := x1 - x0
+	dy := y1 - y0
 	for t in ticks {
-		label := agent_format_grid_tick(t)
+		x_label := agent_format_grid_tick(x0 + t * dx)
+		y_label := agent_format_grid_tick(y0 + t * dy)
 		mut gx := int(math.round(t * f64(w)))
 		if gx < 0 {
 			gx = 0
@@ -973,8 +1024,8 @@ fn draw_agent_coord_grid_rgba(rgba []u8, w int, h int, step f64) []u8 {
 		} else if gy >= h {
 			gy = h - 1
 		}
-		agent_draw_bitmap_label(mut out, w, h, gx + 2, 2, label, label_scale)
-		agent_draw_bitmap_label(mut out, w, h, 2, gy + 2, label, label_scale)
+		agent_draw_bitmap_label(mut out, w, h, gx + 2, 2, x_label, label_scale)
+		agent_draw_bitmap_label(mut out, w, h, 2, gy + 2, y_label, label_scale)
 	}
 	return out
 }
@@ -1000,7 +1051,7 @@ fn parse_agent_sample_point(args_map map[string]json2.Any) !(bool, f64, f64, int
 	mut radius := 1
 	if rv := args_map['sample_radius'] {
 		if rv !is json2.Null {
-			if !json_any_is_num(rv) {
+			if !json_any_is_num(rv) || rv.int() < 0 || rv.int() > 8 {
 				return error('sample_radius must be an integer in [0, 8]')
 			}
 			radius = rv.int()

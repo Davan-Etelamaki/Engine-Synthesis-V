@@ -838,3 +838,52 @@ fn test_fix_wave_d_translate_mistral_safety_and_json_args() {
 	assert trunc_tr.translated_calls == 0
 	assert trunc_tr.canonical_text == trunc
 }
+
+fn test_strip_bled_call_id_suffix_and_repair_tool_call() {
+	known := ['inspect_result', 'analyze_image_region', 'run_diffusion_edit']
+	// Live-prod Tekken v15 dropped-[CALL_ID] + 1-token glue + compact/chatcmpl IDs.
+	assert strip_bled_call_id_suffix('inspect_resultorec00000019', known) == 'inspect_result'
+	assert strip_bled_call_id_suffix('analyze_image_regionorec00000020', known) == 'analyze_image_region'
+	assert strip_bled_call_id_suffix('run_diffusion_editorec00000023', known) == 'run_diffusion_edit'
+	assert strip_bled_call_id_suffix('inspect_resultc00000019', known) == 'inspect_result'
+	assert strip_bled_call_id_suffix('inspect_result_edcall_chatcmpl-26_0', known) == 'inspect_result'
+	assert strip_bled_call_id_suffix('run_diffusion_edit-yetcall_chatcmpl-21_0', known) == 'run_diffusion_edit'
+	assert strip_bled_call_id_suffix('inspect_result_call_12345', known) == 'inspect_result'
+
+	// Negative controls MUST fail closed (unchanged).
+	assert strip_bled_call_id_suffix('delete_database', known) == 'delete_database'
+	assert strip_bled_call_id_suffix('delete_databaseorec00000019', known) == 'delete_databaseorec00000019'
+	assert strip_bled_call_id_suffix('shell_exec_call_chatcmpl-1_0', known) == 'shell_exec_call_chatcmpl-1_0'
+	assert strip_bled_call_id_suffix('inspect_resultore', known) == 'inspect_resultore'
+	assert strip_bled_call_id_suffix('inspect_result_c12', known) == 'inspect_result_c12'
+	assert strip_bled_call_id_suffix('inspect_resultlonggluec00000019', known) == 'inspect_resultlonggluec00000019'
+	assert strip_bled_call_id_suffix('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0',
+		known) == 'inspect_result_too_long_glue_suffix_call_chatcmpl-1_0'
+
+	// repair_tool_call recovers empty-arg bled calls without needing schema-key inference.
+	offered := [
+		tokenizer.ChatTool{
+			function: tokenizer.ChatToolFunction{
+				name:       'inspect_result'
+				parameters: '{"type":"object","properties":{}}'
+			}
+		},
+		tokenizer.ChatTool{
+			function: tokenizer.ChatToolFunction{
+				name:       'run_diffusion_edit'
+				parameters: '{"type":"object","properties":{"prompt":{"type":"string"}}}'
+			}
+		},
+	]
+	rep := repair_tool_call(ParsedToolCall{
+		name: 'inspect_resultorec00000019'
+		args: map[string]string{}
+	}, offered, []string{})
+	assert rep.repaired && rep.name == 'inspect_result' && rep.reason == 'bled_call_id_stripped'
+
+	rej := repair_tool_call(ParsedToolCall{
+		name: 'delete_databaseorec00000019'
+		args: map[string]string{}
+	}, offered, []string{})
+	assert !rej.repaired && rej.name == 'delete_databaseorec00000019'
+}

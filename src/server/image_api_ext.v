@@ -69,6 +69,9 @@ fn infer_image_arch_from_name(model_name string) string {
 	if image_name_has_any(n, ['flux3', 'klein']) {
 		return 'flux3_klein'
 	}
+	if image_name_has_any(n, ['flux2', 'flux.2', 'flux_2', 'flux-2']) {
+		return 'flux2'
+	}
 	if n.contains('flux') {
 		return 'flux1'
 	}
@@ -186,7 +189,7 @@ pub fn recommended_image_defaults(model_name string, arch string) ImagePresetDef
 				supports_clip_skip: true
 			}
 		}
-		'flux1' {
+		'flux1', 'flux2' {
 			if image_name_has_any(n, ['schnell', 'turbo']) {
 				return ImagePresetDefaults{
 					width:              1024
@@ -203,11 +206,12 @@ pub fn recommended_image_defaults(model_name string, arch string) ImagePresetDef
 					supports_clip_skip: false
 				}
 			}
+			is_f2 := a == 'flux2'
 			return ImagePresetDefaults{
 				width:              1024
 				height:             1024
-				steps:              20
-				cfg_scale:          3.5
+				steps:              if is_f2 { 28 } else { 20 }
+				cfg_scale:          if is_f2 { f32(4.0) } else { f32(3.5) }
 				sampler:            .euler
 				scheduler:          .flow_match
 				is_distilled:       false

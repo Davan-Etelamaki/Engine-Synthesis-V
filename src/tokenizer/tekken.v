@@ -733,7 +733,7 @@ pub fn render_mistral_v15_chat_segments(messages []ChatMessage, tools []ChatTool
 			}
 			'user' {
 				push_segment(mut segs, '[INST]', true)
-				push_segment(mut segs, escape_mistral_control_tags(msg.content), false)
+				push_segment(mut segs, msg.content, false)
 				push_segment(mut segs, '[/INST]', true)
 			}
 			'assistant' {
@@ -770,14 +770,14 @@ pub fn render_mistral_v15_chat_segments(messages []ChatMessage, tools []ChatTool
 			}
 			'tool' {
 				push_segment(mut segs, '[TOOL_RESULTS][CALL_ID]', true)
-				push_segment(mut segs, escape_mistral_control_tags(msg.tool_call_id), false)
+				push_segment(mut segs, msg.tool_call_id, false)
 				push_segment(mut segs, '[TOOL_CONTENT]', true)
-				push_segment(mut segs, escape_mistral_control_tags(msg.content), false)
+				push_segment(mut segs, msg.content, false)
 				push_segment(mut segs, '[/TOOL_RESULTS]', true)
 			}
 			else {
 				push_segment(mut segs, '[INST]', true)
-				push_segment(mut segs, escape_mistral_control_tags(msg.content), false)
+				push_segment(mut segs, msg.content, false)
 				push_segment(mut segs, '[/INST]', true)
 			}
 		}
@@ -820,19 +820,22 @@ fn escape_mistral_control_tags(s string) string {
 	}
 	mut out := s
 	for tag, esc in {
-		'[INST]':           '[\\INST]'
-		'[/INST]':          '[\\/INST]'
-		'[THINK]':          '[\\THINK]'
-		'[/THINK]':         '[\\/THINK]'
-		'[SYSTEM_PROMPT]':  '[\\SYSTEM_PROMPT]'
-		'[/SYSTEM_PROMPT]': '[\\/SYSTEM_PROMPT]'
-		'[TOOL_CALLS]':     '[\\TOOL_CALLS]'
-		'[TOOL_RESULTS]':   '[\\TOOL_RESULTS]'
-		'[/TOOL_RESULTS]':  '[\\/TOOL_RESULTS]'
-		'[CALL_ID]':        '[\\CALL_ID]'
-		'[ARGS]':           '[\\ARGS]'
-		'[TOOL_CONTENT]':   '[\\TOOL_CONTENT]'
-		'</s>':             '<\\/s>'
+		'[INST]':            '[\\INST]'
+		'[/INST]':           '[\\/INST]'
+		'[THINK]':           '[\\THINK]'
+		'[/THINK]':          '[\\/THINK]'
+		'[SYSTEM_PROMPT]':   '[\\SYSTEM_PROMPT]'
+		'[/SYSTEM_PROMPT]':  '[\\/SYSTEM_PROMPT]'
+		'[AVAILABLE_TOOLS]': '[\\AVAILABLE_TOOLS]'
+		'[/AVAILABLE_TOOLS]': '[\\/AVAILABLE_TOOLS]'
+		'[TOOL_CALLS]':      '[\\TOOL_CALLS]'
+		'[TOOL_RESULTS]':    '[\\TOOL_RESULTS]'
+		'[/TOOL_RESULTS]':   '[\\/TOOL_RESULTS]'
+		'[CALL_ID]':         '[\\CALL_ID]'
+		'[ARGS]':            '[\\ARGS]'
+		'[TOOL_CONTENT]':    '[\\TOOL_CONTENT]'
+		'<s>':               '<\\s>'
+		'</s>':              '<\\/s>'
 	} {
 		if out.contains(tag) {
 			out = out.replace(tag, esc)
@@ -850,7 +853,11 @@ fn render_mistral_v15_chat_prompt_full(messages []ChatMessage, tools []ChatTool,
 	}
 	mut sb := strings.new_builder(total)
 	for seg in segs {
-		sb.write_string(seg.text)
+		if seg.allow_special {
+			sb.write_string(seg.text)
+		} else {
+			sb.write_string(escape_mistral_control_tags(seg.text))
+		}
 	}
 	return sb.str()
 }

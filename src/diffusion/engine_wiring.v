@@ -428,6 +428,87 @@ pub fn (mut e DiffusionEngine) evict_idle_gpu_adapters() {
 		e.cfg.controlnet_cache_bytes, no_pins, s)
 }
 
+fn normalize_gpu_lora_weights_bf16(mut loaded GpuModelWeights, stream cuda.Stream) ! {
+	keys := loaded.dense_tensors.keys()
+	mut to_free := []voidptr{}
+	mut drop_keys := []string{}
+	mut sync_needed := false
+	defer {
+		if to_free.len > 0 {
+			if sync_needed {
+				sync_stream_log(stream, 'normalize_gpu_lora_weights_bf16.cleanup')
+			}
+			for ptr in to_free {
+				if ptr != unsafe { nil } {
+					cuda.free_device(ptr)
+				}
+			}
+		}
+	}
+	for k in keys {
+		buf := loaded.dense_tensors[k] or { continue }
+		if k.ends_with('.alpha') {
+			drop_keys << k
+			if buf.dev_ptr != unsafe { nil } {
+				to_free << buf.dev_ptr
+			}
+			if loaded.total_vram_bytes >= buf.bytes {
+				loaded.total_vram_bytes -= buf.bytes
+			}
+			continue
+		}
+		dt := validate_lora_tensor_dtype_supported(buf.dtype, k)!
+		if dt == 'BF16' {
+			if buf.dtype != 'BF16' {
+				loaded.dense_tensors[k] = GpuTensorBuf{
+					...buf
+					dtype: 'BF16'
+				}
+			}
+			continue
+		}
+		elem_bytes := if dt == 'F16' { u64(2) } else { u64(4) }
+		if buf.dev_ptr == unsafe { nil } || buf.bytes == 0 || buf.bytes % elem_bytes != 0 {
+			return error('load_gpu_lora_cached: invalid ${dt} LoRA buffer for ${k} (bytes=${buf.bytes})')
+		}
+		elems := buf.bytes / elem_bytes
+		out_bytes := checked_mul_u64(elems, u64(2))!
+		d_bf16 := cuda.malloc_device(out_bytes)!
+		rc := if dt == 'F16' {
+			cuda.diff_cast_bf16_f16(buf.dev_ptr, d_bf16, i64(elems), 1, stream)
+		} else {
+			cuda.diff_cast_bf16_f32(buf.dev_ptr, d_bf16, i64(elems), 1, stream)
+		}
+		if rc != 0 {
+			cuda.free_device(d_bf16)
+			return error('load_gpu_lora_cached: ${dt}->BF16 cast failed for ${k} rc=${rc}')
+		}
+		sync_needed = true
+		to_free << buf.dev_ptr
+		if loaded.total_vram_bytes >= buf.bytes {
+			loaded.total_vram_bytes -= buf.bytes
+		}
+		loaded.total_vram_bytes = checked_add_u64(loaded.total_vram_bytes, out_bytes)!
+		loaded.dense_tensors[k] = GpuTensorBuf{
+			name:    buf.name
+			dev_ptr: d_bf16
+			bytes:   out_bytes
+			dtype:   'BF16'
+			shape:   buf.shape.clone()
+		}
+	}
+	for k in drop_keys {
+		loaded.dense_tensors.delete(k)
+	}
+	if sync_needed {
+		rc_s := cuda.stream_synchronize(stream)
+		if rc_s != 0 {
+			return error('load_gpu_lora_cached: stream_synchronize after BF16 cast failed rc=${rc_s}')
+		}
+		sync_needed = false
+	}
+}
+
 fn (mut e DiffusionEngine) load_gpu_lora_cached_pinned(name string, path string, pinned map[string]bool, stream cuda.Stream) ! {
 	key := name.trim_space()
 	if key.len == 0 {
@@ -458,8 +539,19 @@ fn (mut e DiffusionEngine) load_gpu_lora_cached_pinned(name string, path string,
 	}
 	pair_cnt := inspect_lora_safetensors_header(path, key, e.active_arch, false)!
 	if pair_cnt <= 0 { return error('load_gpu_lora_cached: lora ${key} contains 0 tensor pairs') }
+	hdr := read_safetensors_header(path)!
+	for tk, ti in hdr.tensors {
+		if tk.ends_with('.alpha') {
+			continue
+		}
+		validate_lora_tensor_dtype_supported(ti.dtype, tk)!
+	}
 	$if cuda ? {
 		mut loaded := load_gpu_safetensors_subset(path, '', stream)!
+		normalize_gpu_lora_weights_bf16(mut loaded, stream) or {
+			free_gpu_weights(mut loaded)
+			return err
+		}
 		e.lora_lru_seq++
 		e.lora_epoch++
 		sz := if loaded.total_vram_bytes > 0 { loaded.total_vram_bytes } else { file_sz }
@@ -932,13 +1024,14 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 		}
 		for pair in parsed.pairs {
 			mapped_key := remap_lora_key(pair.target_key, arch)
+			total_blocks := arch_lora_total_blocks(arch, mapped_key)
 			if pair.format in [.lycoris_locon, .lycoris_loha, .lycoris_lokr, .lycoris_dora] {
 				if bb_mut == unsafe { nil } {
 					free_live_gpu_lora_temps(acc.flat, stream)
 					return error('LoRA ${lora_key} uses ${pair.format.str()} format; active dense backbone weights required')
 				}
 				apply_lycoris_gpu_overlay(mut bb_mut, found_path, pair, mapped_key,
-					resolve_lora_block_gain(&lu, mapped_key, 0), stream, mut acc.overlays) or {
+					resolve_lora_block_gain(&lu, mapped_key, total_blocks), stream, mut acc.overlays) or {
 					cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 					return err
 				}
@@ -946,6 +1039,10 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 			}
 			a_buf := gw.dense_tensors[pair.down_key] or { continue }
 			b_buf := gw.dense_tensors[pair.up_key] or { continue }
+			if !is_bf16_dtype(a_buf.dtype) || !is_bf16_dtype(b_buf.dtype) {
+				cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
+				return error('LoRA ${lora_key} tensor ${mapped_key} must be BF16 in gpu_lora_cache (got ${a_buf.dtype}/${b_buf.dtype})')
+			}
 			need_bytes := checked_mul_u64(checked_mul_u64(max_rows, u64(pair.rank)) or {
 				cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 				return err
@@ -972,7 +1069,7 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 				in_dim:         pair.in_dim
 				out_dim:        pair.out_dim
 				rank:           pair.rank
-				scale:          pair.alpha / f32(pair.rank) * resolve_lora_block_gain(&lu, mapped_key, 0)
+				scale:          pair.scale * resolve_lora_block_gain(&lu, mapped_key, total_blocks)
 				tmp_rank:       unsafe { &f32(shared_tmp) }
 				tmp_rank_bytes: shared_tmp_bytes
 			}
@@ -1077,14 +1174,11 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 							overlays, active_rt.stream)
 						free_live_gpu_lora_temps(loras_flat, active_rt.stream)
 					}
-					mut unet_cns := if target_arch == .sd15 || target_arch == .sdxl {
-						resolve_live_unet_controlnets(eng.cfg.controlnet_dir, &eff_plan, target_arch,
-							active_rt.stream)!
+					unet_cns := if target_arch == .sd15 || target_arch == .sdxl {
+						resolve_live_unet_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan,
+							target_arch, active_rt.stream)!
 					} else {
 						[]GpuClassicControlNet{}
-					}
-					defer {
-						free_live_unet_controlnets(mut unet_cns, active_rt.stream)
 					}
 					opt_adapters := resolve_live_optional_adapters(&eng, &eff_plan, target_arch)!
 					active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check, bridge_step_progress_cb(eng.progress_cb))
@@ -1224,14 +1318,11 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								overlays, active_rt.stream)
 							free_live_gpu_lora_temps(loras_flat, active_rt.stream)
 						}
-						mut unet_cns := if arch == .sd15 || arch == .sdxl {
-							resolve_live_unet_controlnets(eng.cfg.controlnet_dir, &eff_plan, arch,
-								active_rt.stream)!
+						unet_cns := if arch == .sd15 || arch == .sdxl {
+							resolve_live_unet_controlnets(&eng, eng.cfg.controlnet_dir, &eff_plan,
+								arch, active_rt.stream)!
 						} else {
 							[]GpuClassicControlNet{}
-						}
-						defer {
-							free_live_unet_controlnets(mut unet_cns, active_rt.stream)
 						}
 						qwen_taps := if arch == .flux3_klein {
 							flux3_klein_default_tap_layers.clone()

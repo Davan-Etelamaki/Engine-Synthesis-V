@@ -3,7 +3,10 @@
 // Invariants: Oversized header lines/blocks, invalid UTF-8, timeouts, and cross-origin localhost requests fail closed.
 module server
 
+import config
 import io
+import json2
+import kv
 import net.http
 import strings
 import time
@@ -165,4 +168,119 @@ fn test_validate_localhost_origin_csrf() {
 		method: .post
 		header: ext_hdr
 	}, false) or { panic(err) }
+}
+
+fn test_parse_decode_mode_opt_and_budget_extras() {
+	// Absent / null / empty / valid modes succeed.
+	for tc in [
+		['{}', 'default'],
+		['{"decode_mode":null}', 'default'],
+		['{"decode_mode":""}', 'default'],
+		['{"decode_mode":"default"}', 'default'],
+		['{"decode_mode":"spec"}', 'spec'],
+		['{"decode_mode":"nospec"}', 'nospec'],
+		['{"decode_mode":"  NoSpec  "}', 'nospec'],
+	] {
+		m := decode_json_object(tc[0]) or { panic(err) }
+		got := parse_decode_mode_opt(m) or { panic('unexpected err for ${tc[0]}: ${err}') }
+		assert got == tc[1], 'for ${tc[0]} expected ${tc[1]}, got ${got}'
+		_ = parse_request_budget_extras(m, map[int]f32{}, false, 0) or {
+			panic('parse_request_budget_extras failed for ${tc[0]}: ${err}')
+		}
+	}
+	// Invalid string or non-string modes fail closed.
+	for bad in ['{"decode_mode":"turbo"}', '{"decode_mode":123}', '{"decode_mode":true}'] {
+		m := decode_json_object(bad) or { panic(err) }
+		if _ := parse_decode_mode_opt(m) {
+			assert false, 'expected decode_mode rejection for ${bad}'
+		}
+		if _ := parse_request_budget_extras(m, map[int]f32{}, false, 0) {
+			assert false, 'expected budget extras rejection for ${bad}'
+		}
+	}
+}
+
+fn test_telemetry_latency_ms_status_lockfree_and_vram_reserve() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'test-model'
+		max_seq_len:       4096
+		chunk_size:        1024
+		shared_chunk_size: 512
+		page_size:         256
+	})
+	mut pt := kv.new_page_table(8, 256, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{})
+	defer {
+		h.close_resources()
+	}
+	// 1. /v1/telemetry emits latency_ms on recent_requests.
+	h.record_recent_request(128, 50, 25.0, 100.0, 'stop')
+	tel_resp := h.handle_telemetry(http.Request{ method: .get, url: '/v1/telemetry' })
+	assert tel_resp.status_code == 200
+	tel_m := decode_json_object(tel_resp.body) or { panic(err) }
+	recent_arr := (tel_m['recent_requests'] or { panic('missing recent_requests') }).as_array()
+	assert recent_arr.len == 1
+	rec0 := recent_arr[0].as_map()
+	lat_ms := (rec0['latency_ms'] or { panic('missing latency_ms') }).f64()
+	// 25.0ms ttft + 50 / 100.0 * 1000.0 = 525.0ms
+	assert lat_ms > 524.9 && lat_ms < 525.1, 'expected ~525.0ms latency_ms, got ${lat_ms}'
+
+	// 2. /v1/status reads lock-free TelemetrySnapshot directly.
+	h.tel_bus.publish(TelemetrySnapshot{
+		seq:         7
+		total_pages: 64
+		used_pages:  12
+		disk_bytes:  4096
+	})
+	st_resp := h.handle_props_status(http.Request{ method: .get, url: '/v1/status' })
+	assert st_resp.status_code == 200
+	st_m := decode_json_object(st_resp.body) or { panic(err) }
+	assert (st_m['kv_pages_total'] or { json2.Any(0) }).int() == 64
+	assert (st_m['kv_pages_used'] or { json2.Any(0) }).int() == 12
+	assert (st_m['kv_pages_free'] or { json2.Any(0) }).int() == 52
+	assert (st_m['disk_tier_bytes'] or { json2.Any(0) }).i64() == 4096
+
+	// 3. POST /v1/vram accepts and applies vram_reserve_gib with applied summary, rejects invalid.
+	epoch_before := h.cfg_store.snapshot().epoch
+	vram_ok := h.handle_p3_vram(http.Request{
+		method: .post
+		url:    '/v1/vram'
+		data:   '{"vram_reserve_gib":3.5,"non_draining":true}'
+	})
+	assert vram_ok.status_code == 200
+	vm := decode_json_object(vram_ok.body) or { panic(err) }
+	assert (vm['vram_reserve_gib'] or { json2.Any(0.0) }).f64() == 3.5
+	assert (vm['epoch'] or { json2.Any(0) }).int() == epoch_before + 1
+	applied := (vm['applied'] or { panic('missing applied') }).as_map()
+	assert (applied['vram_reserve_gib'] or { json2.Any(false) }).bool() == true
+	assert h.cfg_store.snapshot().vram_reserve_gib == 3.5
+
+	for bad_body in ['{"vram_reserve_gib":-1.0}', '{"vram_reserve_gib":"nope"}'] {
+		vram_bad := h.handle_p3_vram(http.Request{
+			method: .post
+			url:    '/v1/vram'
+			data:   bad_body
+		})
+		assert vram_bad.status_code == 400
+		assert h.cfg_store.snapshot().vram_reserve_gib == 3.5
+	}
+}
+
+fn test_parse_video_fps_opt_bounds() {
+	m_zero := decode_json_object('{"fps":0.0}') or { panic(err) }
+	assert parse_video_fps_opt(m_zero, f32(2.0)) == f32(2.0)
+	m_neg := decode_json_object('{"fps":-3.0}') or { panic(err) }
+	assert parse_video_fps_opt(m_neg, f32(2.0)) == f32(2.0)
+	m_hi := decode_json_object('{"fps":61.0}') or { panic(err) }
+	assert parse_video_fps_opt(m_hi, f32(2.0)) == f32(2.0)
+	m_ok := decode_json_object('{"fps":12.5}') or { panic(err) }
+	assert parse_video_fps_opt(m_ok, f32(2.0)) == f32(12.5)
+
+	// parse_tools skips tools with empty/whitespace-only names.
+	tm := decode_json_object('{"tools":[{"type":"function","function":{"name":"   ","description":"blank"}},{"type":"function","function":{"name":"get_weather","description":"ok"}}]}') or {
+		panic(err)
+	}
+	tools := parse_tools(tm)
+	assert tools.len == 1
+	assert tools[0].function.name == 'get_weather'
 }

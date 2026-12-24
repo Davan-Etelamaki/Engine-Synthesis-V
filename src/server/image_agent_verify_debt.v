@@ -102,18 +102,23 @@ fn classify_agent_tool_kind(tool_name string) AgentToolExecKind {
 	}
 }
 
+fn is_visual_verify_debt_tool(tool_name string) bool {
+	return tool_name in ['run_deterministic_ops', 'run_diffusion_edit', 'run_upscale_detail']
+}
+
 fn (mut d AgentVerifyDebtState) record_tool_effect(tool_call_id string, tool_name string, target_id string, ok bool, is_noop bool, delivered_unknown bool, rev int) {
 	kind := classify_agent_tool_kind(tool_name)
 	if kind == .read {
-		if ok && tool_name in ['inspect_result', 'analyze_image_region'] {
+		// Only inspect_result clears visual verification debt (never analyze_image_region).
+		if ok && tool_name == 'inspect_result' {
 			d.clear_for_target(target_id, rev)
 		}
 		return
 	}
-	if kind == .control {
+	if kind == .control || !is_visual_verify_debt_tool(tool_name) {
 		return
 	}
-	// Mutating tool: create debt on unverified mutation, no-op, or unknown delivery.
+	// Server-side image-mutating tool: create debt on unverified mutation, no-op, or unknown delivery.
 	if ok || delivered_unknown {
 		reason := if delivered_unknown {
 			'unknown_delivery'
@@ -136,11 +141,27 @@ fn (mut d AgentVerifyDebtState) record_tool_effect(tool_call_id string, tool_nam
 
 fn (mut d AgentVerifyDebtState) clear_for_target(target_id string, rev int) {
 	tid := target_id.trim_space()
+	mut max_open_rev := -1
+	for e in d.entries {
+		if e.state == 'open' && e.rev > max_open_rev {
+			max_open_rev = e.rev
+		}
+	}
+	mut matches_latest_open := false
+	if tid.len > 0 && max_open_rev >= 0 {
+		for e in d.entries {
+			if e.state == 'open' && e.target_id == tid && e.rev == max_open_rev {
+				matches_latest_open = true
+				break
+			}
+		}
+	}
+	clear_all_up_to_rev := tid.len == 0 || tid == 'all' || tid == 'sweep' || matches_latest_open
 	for i := 0; i < d.entries.len; i++ {
 		if d.entries[i].state != 'open' {
 			continue
 		}
-		matches := tid.len == 0 || tid == 'all' || tid == 'sweep' || d.entries[i].target_id == tid
+		matches := clear_all_up_to_rev || d.entries[i].target_id == tid
 			|| d.entries[i].target_id == 'canvas'
 		if matches && rev >= d.entries[i].rev {
 			d.entries[i].state = 'verified'
@@ -232,7 +253,43 @@ fn strip_intent_from_args_json(args_json string) string {
 	return canonical_json_any(json2.Any(filtered))
 }
 
-fn (mut g AgentLoopGuards) record_call(tool_name string, args_json string, target_key string, ok bool, error_code string, is_noop bool) AgentGuardSignal {
+fn stable_agent_guard_target_key(tool_name string, args_json string) string {
+	mut target := ''
+	if m := decode_json_object(args_json) {
+		for k in ['source_layer_id', 'layer_id', 'target'] {
+			if v := m[k] {
+				if v !is json2.Null {
+					sv := v.str().trim_space()
+					if sv.len > 0 {
+						target = sv
+						break
+					}
+				}
+			}
+		}
+		if target.len == 0 {
+			if ops_v := m['ops'] {
+				if ops_v is []json2.Any && ops_v.as_array().len > 0 {
+					first := ops_v.as_array()[0]
+					if first is map[string]json2.Any {
+						fm := first.as_map()
+						if ov := fm['op'] {
+							if ov !is json2.Null {
+								target = ov.str().trim_space()
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if target.len == 0 {
+		target = 'canvas'
+	}
+	return '${tool_name}:${target}'
+}
+
+fn (mut g AgentLoopGuards) record_call(tool_name string, args_json string, target_key string, ok bool, error_code string, is_noop bool, canvas_epoch int) AgentGuardSignal {
 	stripped := strip_intent_from_args_json(args_json)
 	outcome_tag := if !ok {
 		'err:${error_code}'
@@ -241,7 +298,7 @@ fn (mut g AgentLoopGuards) record_call(tool_name string, args_json string, targe
 	} else {
 		'ok'
 	}
-	sig := sha256.hexhash('${tool_name}|${stripped}|${outcome_tag}')[..24]
+	sig := sha256.hexhash('${tool_name}|ep:${canvas_epoch}|${stripped}|${outcome_tag}')[..24]
 	g.window << sig
 	if g.window.len > agent_guard_repeat_window {
 		g.window.delete(0)
@@ -437,10 +494,12 @@ fn snapshot_agent_session_for_read_worker(s &ImageAgentSession) ImageAgentSessio
 		client_layers_sum:      s.client_layers_sum
 		client_layers_json:     s.client_layers_json
 		client_skills_json:     s.client_skills_json
-		client_undo_depth:      s.client_undo_depth
-		client_redo_depth:      s.client_redo_depth
-		client_active_layer_id: s.client_active_layer_id
-		client_snapshot_names:  s.client_snapshot_names.clone()
+		client_undo_depth:       s.client_undo_depth
+		client_redo_depth:       s.client_redo_depth
+		client_active_layer_id:  s.client_active_layer_id
+		client_loras_json:       s.client_loras_json
+		client_controlnets_json: s.client_controlnets_json
+		client_snapshot_names:   s.client_snapshot_names.clone()
 		original_goal:          s.original_goal
 		staged:                 s.staged.clone()
 		staged_seq:             s.staged_seq
@@ -556,10 +615,16 @@ fn validate_agent_batch_steps(raw_steps []json2.Any) ![]AgentValidatedBatchStep 
 		} else if av := sm['args'] {
 			if av is map[string]json2.Any {
 				args_map = av.as_map()
+			} else if av is string {
+				args_map = decode_json_object(av.str()) or {
+					return error('step[${i}] args string is not valid JSON object')
+				}
 			} else if av !is json2.Null {
 				return error('step[${i}] args must be an object')
 			}
 		}
+		coerced_args_json := coerce_agent_tool_args_json(json2.Any(args_map).str())
+		args_map = decode_json_object(coerced_args_json) or { args_map }
 		// Validate required arguments per tool before executing any mutation.
 		match tname {
 			'run_deterministic_ops', 'run_selection_mask', 'run_layer_ops' {
@@ -591,15 +656,33 @@ fn validate_agent_batch_steps(raw_steps []json2.Any) ![]AgentValidatedBatchStep 
 					return error('step[${i}] (control_studio) missing required action')
 				}
 				act := av.str().trim_space().to_lower()
-				if act !in image_agent_allowed_ui_actions {
+				if act !in image_agent_control_studio_actions {
 					return error('step[${i}] (control_studio) invalid action: ${act}')
+				}
+			}
+			'read_skill', 'delete_skill' {
+				iv := args_map['id'] or {
+					return error('step[${i}] (${tname}) missing required id')
+				}
+				if iv is json2.Null || iv.str().trim_space().len == 0 {
+					return error('step[${i}] (${tname}) id must not be empty')
+				}
+			}
+			'save_skill' {
+				for req_k in ['id', 'title', 'body'] {
+					rv := args_map[req_k] or {
+						return error('step[${i}] (save_skill) missing required ${req_k}')
+					}
+					if rv is json2.Null || rv.str().trim_space().len == 0 {
+						return error('step[${i}] (save_skill) ${req_k} must not be empty')
+					}
 				}
 			}
 			else {}
 		}
 		validated << AgentValidatedBatchStep{
 			tool_name: tname
-			args_json: json2.Any(args_map).str()
+			args_json: coerced_args_json
 			args_map:  args_map
 		}
 	}
@@ -650,6 +733,7 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 	// Capture isolated savepoint before execution.
 	s.mu.@lock()
 	sp := capture_agent_savepoint(s)
+	s.batch_staged_layers = []ImageAgentStagedLayer{}
 	s.mu.unlock()
 	rollback_on_error := if rv := args_map['atomic'] {
 		if rv is bool { rv } else { false }
@@ -658,14 +742,31 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 	}
 	mut step_results := []string{cap: validated.len}
 	mut collected_ui_actions := []string{}
+	mut collected_staged := []ImageAgentStagedLayer{}
+	mut collected_extra_visuals := []ImageAgentAttachment{}
 	mut last_staged := ?ImageAgentStagedLayer(none)
 	mut last_preview := ''
+	mut last_preview_ref := ''
 	mut last_preview_id := ''
 	mut last_preview_dims := ''
+	mut batch_diffusion_calls := 0
 	mut committed := 0
 	for i, step in validated {
-		out := execute_agent_tool_call_with_ctx(mut s, step.tool_name, step.args_json, entry_epoch,
-			req_id, mut tool_ctx)
+		out := if blocked := check_agent_tool_guards(mut s, step.tool_name, step.args_json,
+			batch_diffusion_calls)
+		{
+			blocked
+		} else {
+			exec_out := execute_agent_tool_call_with_ctx(mut s, step.tool_name, step.args_json,
+				entry_epoch, req_id, mut tool_ctx)
+			if exec_out.ok {
+				record_agent_mutating_call_fingerprint(mut s, step.tool_name, step.args_json)
+			}
+			if should_count_diffusion_attempt(step.tool_name, exec_out) {
+				batch_diffusion_calls++
+			}
+			exec_out
+		}
 		is_last := i == validated.len - 1
 		step_res_str := if is_last {
 			out.result_json
@@ -677,17 +778,51 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 			if rollback_on_error {
 				s.mu.@lock()
 				restore_agent_savepoint(mut s, sp)
+				s.batch_staged_layers = []ImageAgentStagedLayer{}
 				s.mu.unlock()
 				committed = 0
+			} else if collected_staged.len > 0 {
+				s.mu.@lock()
+				s.batch_staged_layers = collected_staged.clone()
+				s.mu.unlock()
 			}
 			return ImageAgentToolOutcome{
-				ok:               false
-				error_code:       'batch_step_failed'
-				extra_ui_actions: if rollback_on_error { []string{} } else { collected_ui_actions }
-				result_json:      '{"ok":false,"error_code":"batch_step_failed","failed_index":${i},"failed_tool":${jstr(step.tool_name)},"committed_steps":${committed},"rolled_back":${rollback_on_error},"steps":[${step_results.join(',')}]}'
-				summary:          'Batch failed at step[${i}] (${step.tool_name}): ${out.error_code}'
+				ok:                    false
+				error_code:            'batch_step_failed'
+				staged_layer:          if rollback_on_error { ?ImageAgentStagedLayer(none) } else { last_staged }
+				preview_thumb_b64:     if rollback_on_error { '' } else { last_preview }
+				preview_ref_thumb_b64: if rollback_on_error { '' } else { last_preview_ref }
+				preview_layer_id:      if rollback_on_error { '' } else { last_preview_id }
+				preview_dims:          if rollback_on_error { '' } else { last_preview_dims }
+				extra_visuals:         if rollback_on_error { []ImageAgentAttachment{} } else { collected_extra_visuals }
+				extra_ui_actions:      if rollback_on_error { []string{} } else { collected_ui_actions }
+				result_json:           '{"ok":false,"error_code":"batch_step_failed","failed_index":${i},"failed_tool":${jstr(step.tool_name)},"committed_steps":${committed},"rolled_back":${rollback_on_error},"steps":[${step_results.join(',')}]}'
+				summary:               'Batch failed at step[${i}] (${step.tool_name}): ${out.error_code}'
 			}
 		}
+		// Per-step verification debt tracking.
+		s.mu.@lock()
+		cur_rev := s.canvas_epoch
+		if step.tool_name == 'inspect_result' {
+			working_id, _, _ := agent_working_layer_meta_locked(s)
+			clear_tid := if out.preview_layer_id.len == 0 || out.preview_layer_id == 'sweep'
+				|| out.preview_layer_id == working_id {
+				'all'
+			} else {
+				out.preview_layer_id
+			}
+			s.verify_debt.record_tool_effect('${req_id}_b${i}', step.tool_name, clear_tid, true,
+				false, false, cur_rev)
+		} else if is_visual_verify_debt_tool(step.tool_name) {
+			if sl := out.staged_layer {
+				if sl.kind == 'image' {
+					is_noop_step := out.result_json.contains('"is_noop":true')
+					s.verify_debt.record_tool_effect('${req_id}_b${i}', step.tool_name, sl.layer_id,
+						true, is_noop_step, false, cur_rev)
+				}
+			}
+		}
+		s.mu.unlock()
 		if out.ui_action_json.len > 0 {
 			collected_ui_actions << out.ui_action_json
 		}
@@ -698,23 +833,45 @@ fn exec_agent_batch_tool(mut s ImageAgentSession, args_map map[string]json2.Any,
 		}
 		committed++
 		if sl := out.staged_layer {
+			collected_staged << sl
 			last_staged = sl
 		}
+		if out.preview_ref_thumb_b64.len > 0 {
+			last_preview_ref = out.preview_ref_thumb_b64
+		}
 		if out.preview_thumb_b64.len > 0 {
+			if last_preview.len > 0 && last_preview != out.preview_thumb_b64 {
+				collected_extra_visuals << ImageAgentAttachment{
+					b64:   last_preview
+					label: 'Batch intermediate preview (${last_preview_id}, ${last_preview_dims}):'
+				}
+			}
 			last_preview = out.preview_thumb_b64
 			last_preview_id = out.preview_layer_id
 			last_preview_dims = out.preview_dims
 		}
+		for ev in out.extra_visuals {
+			if ev.b64.len > 0 {
+				collected_extra_visuals << ev
+			}
+		}
+	}
+	if collected_staged.len > 0 {
+		s.mu.@lock()
+		s.batch_staged_layers = collected_staged.clone()
+		s.mu.unlock()
 	}
 	return ImageAgentToolOutcome{
-		ok:                true
-		staged_layer:      last_staged
-		preview_thumb_b64: last_preview
-		preview_layer_id:  last_preview_id
-		preview_dims:      last_preview_dims
-		extra_ui_actions:  collected_ui_actions
-		result_json:       '{"ok":true,"committed_steps":${committed},"steps":[${step_results.join(',')}]}'
-		summary:           'Executed ${committed} batched step(s)'
+		ok:                    true
+		staged_layer:          last_staged
+		preview_thumb_b64:     last_preview
+		preview_ref_thumb_b64: last_preview_ref
+		preview_layer_id:      last_preview_id
+		preview_dims:          last_preview_dims
+		extra_visuals:         collected_extra_visuals
+		extra_ui_actions:      collected_ui_actions
+		result_json:           '{"ok":true,"committed_steps":${committed},"steps":[${step_results.join(',')}]}'
+		summary:               'Executed ${committed} batched step(s)'
 	}
 }
 
@@ -724,27 +881,42 @@ fn build_agent_salvage_done_request_json(model string, s &ImageAgentSession, rea
 	} else {
 		'You are an image editing assistant producing a concise final status report.'
 	}
+	mut user_msgs := []ImageAgentMessage{}
+	if s.original_goal.trim_space().len > 0 {
+		append_agent_user_message(mut user_msgs, 'Original goal: ' +
+			sanitize_agent_history_text(s.original_goal, 400), []ImageAgentAttachment{})
+	}
+	ledger_text := s.compactor.render_and_merge_action_ledger(4096)
+	if ledger_text.len > 0 {
+		append_agent_user_message(mut user_msgs, ledger_text, []ImageAgentAttachment{})
+	}
+	if s.staged.len > 0 {
+		mut staged_lines := []string{cap: s.staged.len}
+		for st in s.staged {
+			staged_lines << '- ${st.layer_id} (${st.kind}, ${st.width}x${st.height}, committed=${st.committed}): ${st.label}'
+		}
+		append_agent_user_message(mut user_msgs, 'Staged layers:\n${staged_lines.join('\n')}',
+			[]ImageAgentAttachment{})
+	}
 	unv_block := if unverified_lines.len > 0 {
 		'\nUnverified actions:\n${unverified_lines.join('\n')}'
 	} else {
 		''
 	}
 	salvage_note := 'Execution limit reached (${reason}). No more edit tools are available. Call the done tool now with an honest partial/failed summary of what succeeded and what remains unverified.${unv_block}'
+	append_agent_user_message(mut user_msgs, salvage_note, []ImageAgentAttachment{})
 	done_schema := '[{"type":"function","function":{"name":"done","description":"Finish the session and report the final status to the user.","parameters":{"type":"object","required":["outcome","summary"],"properties":{"outcome":{"type":"string","enum":["partial","failed"]},"summary":{"type":"string"}}}}}]'
-	mut msgs := []string{}
+	mut msgs := []string{cap: 1 + user_msgs.len}
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
-	if s.original_goal.trim_space().len > 0 {
-		msgs << '{"role":"user","content":${jstr('Original goal: ' + sanitize_agent_history_text(s.original_goal, 400))}}'
+	for um in user_msgs {
+		msgs << '{"role":"user","content":${jstr(um.content)}}'
 	}
-	msgs << '{"role":"user","content":${jstr(salvage_note)}}'
 	model_kv := if model.trim_space().len > 0 { '"model":${jstr(model)},' } else { '' }
 	return '{${model_kv}"stream":true,"reasoning_effort":"low","tool_choice":{"type":"function","function":{"name":"done"}},"tools":${done_schema},"messages":[${msgs.join(',')}]}'
 }
 
 fn extract_salvage_done_summary(res AgentTurnStreamResult) string {
-	if res.content.trim_space().len > 0 {
-		return ''
-	}
+	streamed := res.content.trim_space()
 	for tc in res.tool_calls {
 		if tc.name == 'done' {
 			if parsed := decode_json_object(tc.arguments) {
@@ -752,6 +924,9 @@ fn extract_salvage_done_summary(res AgentTurnStreamResult) string {
 					if sv !is json2.Null {
 						s := sv.str().trim_space()
 						if s.len > 0 {
+							if s == streamed {
+								return ''
+							}
 							return s
 						}
 					}

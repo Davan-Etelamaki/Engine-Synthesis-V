@@ -546,8 +546,128 @@ pub fn infer_tool_name_from_history(args map[string]string, offered_tools []toke
 	return ''
 }
 
+fn is_ascii_digit_cr(b u8) bool {
+	return b >= `0` && b <= `9`
+}
+
+fn is_ascii_lower_cr(b u8) bool {
+	return b >= `a` && b <= `z`
+}
+
+fn is_valid_call_id_tail(tail string, min_digits int) bool {
+	if tail.len == 0 {
+		return false
+	}
+	mut digits := 0
+	for i := 0; i < tail.len; i++ {
+		ch := tail[i]
+		if is_ascii_digit_cr(ch) {
+			digits++
+		} else if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_` || ch == `-`) {
+			return false
+		}
+	}
+	return digits >= min_digits
+}
+
+fn find_bled_call_id_marker(name string) int {
+	// 1. OpenAI/server-style `call_chatcmpl-<digits>...` suffix.
+	if idx := name.index('call_chatcmpl-') {
+		if is_valid_call_id_tail(name[idx + 14..], 1) {
+			return idx
+		}
+	}
+	// 2. Compact 9-char remapped ID `c<6+ digits>` (e.g. `c00000019`, optionally followed by `_<digits>`).
+	for i := 0; i + 7 <= name.len; i++ {
+		if name[i] != `c` {
+			continue
+		}
+		mut j := i + 1
+		for j < name.len && is_ascii_digit_cr(name[j]) {
+			j++
+		}
+		if j - (i + 1) >= 6 {
+			if j == name.len {
+				return i
+			}
+			if name[j] == `_` && j + 1 < name.len {
+				mut k := j + 1
+				for k < name.len && is_ascii_digit_cr(name[k]) {
+					k++
+				}
+				if k == name.len {
+					return i
+				}
+			}
+		}
+	}
+	// 3. Generic `call_<id>` suffix with >= 3 trailing chars and >= 1 digit.
+	if idx := name.index('call_') {
+		tail := name[idx + 5..]
+		if tail.len >= 3 && is_valid_call_id_tail(tail, 1) {
+			return idx
+		}
+	}
+	return -1
+}
+
+// Recover a canonical tool name when a Mistral/Tekken v15 model drops `[CALL_ID]`
+// and concatenates a short 1-token glue fragment + sequential call ID onto a known
+// tool name (e.g. `inspect_resultorec00000019` -> `inspect_result`,
+// `run_diffusion_edit-yetcall_chatcmpl-21_0` -> `run_diffusion_edit`).
+// Fails closed (returns `raw_name` trimmed) for unknown tool prefixes, overlong glue,
+// or names lacking a recognized call-ID suffix.
+pub fn strip_bled_call_id_suffix(raw_name string, known_names []string) string {
+	name := raw_name.trim_space()
+	if name.len == 0 || known_names.len == 0 {
+		return name
+	}
+	for known in known_names {
+		if known == name {
+			return name
+		}
+	}
+	marker_idx := find_bled_call_id_marker(name)
+	if marker_idx <= 0 {
+		return name
+	}
+	prefix := name[..marker_idx]
+	mut best := ''
+	for known in known_names {
+		if known.len == 0 || !prefix.starts_with(known) || known.len <= best.len {
+			continue
+		}
+		glue := prefix[known.len..]
+		if glue.len == 0 {
+			best = known
+			continue
+		}
+		if glue.len <= 12 && glue[0] in [`_`, `-`, `.`, ` `] {
+			best = known
+			continue
+		}
+		if glue.len <= 4 {
+			mut all_lower := true
+			for gi := 0; gi < glue.len; gi++ {
+				if !is_ascii_lower_cr(glue[gi]) {
+					all_lower = false
+					break
+				}
+			}
+			if all_lower {
+				best = known
+			}
+		}
+	}
+	if best.len > 0 {
+		return best
+	}
+	return name
+}
+
 // Repair an emitted tool call against `offered_tools` and `recent_history`:
 // 1. Exact match -> repair parameter keys only if needed
+// 1b. Bled call-ID suffix stripping against offered tool names
 // 2. Normalized case/separator match (e.g. `readFile` -> `read_file`)
 // 3. Built-in synonym group mapping (e.g. `bash` -> `run_command`)
 // 4. Edit-distance <= 2 misspelling recovery (e.g. `raed_file` -> `read_file`)
@@ -569,6 +689,25 @@ pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, r
 				args:     new_args
 				repaired: args_changed
 				reason:   if args_changed { 'param_key_repaired' } else { '' }
+			}
+		}
+	}
+	// 1b. Bled call-ID suffix recovery (e.g. `inspect_resultorec00000019` -> `inspect_result`)
+	mut offered_names := []string{cap: offered_tools.len}
+	for t in offered_tools {
+		offered_names << t.function.name
+	}
+	stripped := strip_bled_call_id_suffix(tc.name, offered_names)
+	if stripped != tc.name {
+		for t in offered_tools {
+			if t.function.name == stripped {
+				new_args, _ := repair_param_keys(tc.args, t.function.parameters)
+				return CallRepairResult{
+					name:     t.function.name
+					args:     new_args
+					repaired: true
+					reason:   'bled_call_id_stripped'
+				}
 			}
 		}
 	}

@@ -197,6 +197,22 @@ es_status_t es_diff_cast_bf16_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_diff_bf16_to_f16_row_prescale(
+    const void* src_bf16, void* dst_f16, int32_t* d_row_exp,
+    int32_t rows, int32_t cols, es_stream_t stream) {
+    (void)src_bf16; (void)dst_f16; (void)d_row_exp;
+    (void)rows; (void)cols; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_diff_f16_to_bf16_row_unscale(
+    const void* src_f16, void* dst_bf16, const int32_t* d_row_exp,
+    int32_t rows, int32_t cols, es_stream_t stream) {
+    (void)src_f16; (void)dst_bf16; (void)d_row_exp;
+    (void)rows; (void)cols; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_diff_preproc_canny_u8(
     const uint8_t* rgb_in, uint8_t* rgb_out, float* scratch_f32,
     int32_t h, int32_t w, float low_thresh, float high_thresh,

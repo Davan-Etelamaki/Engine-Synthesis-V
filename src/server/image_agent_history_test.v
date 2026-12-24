@@ -356,3 +356,71 @@ fn test_stack_align_and_snapshot_actions_and_studio_state() {
 	assert cap_out.ok
 	assert sess.client_snapshot_names.len == 32
 }
+
+fn test_audit_regressions_null_args_studio_state_layer_ops_and_cache() {
+	mut sess := make_history_test_session(32, 32, [u8(40), 40, 40]!, [u8(200), 200, 200]!)
+	mut ctx := unsafe { &ServerToolContext(nil) }
+
+	// 1. json_opt_str / json_opt_i64 treat json2.Null as absent across tools.
+	null_m := decode_json_object('{"model":null,"seed":null,"question":null,"layer_id":null}') or {
+		panic(err)
+	}
+	assert json_opt_str(null_m, 'model', 'fallback') == 'fallback'
+	assert json_opt_i64(null_m, 'seed', i64(-1)) == -1
+	ask_null := execute_agent_tool_call_with_ctx(mut sess, 'ask_user', '{"question":null}', 0,
+		'nu1', mut ctx)
+	assert !ask_null.ok && ask_null.error_code == 'missing_question'
+	an_null := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"layer_id":null}',
+		0, 'nu2', mut ctx)
+	assert an_null.ok
+	ir_null := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":null}',
+		0, 'nu3', mut ctx)
+	assert ir_null.ok && ir_null.preview_layer_id == 'base'
+
+	// 2. control_studio strict 13 actions, snapshot_restore.name non-empty, set_params.model & controlnets/loras.
+	for bad_act in ['run_layer_ops', 'save_skill', 'delete_skill'] {
+		r := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"${bad_act}"}',
+			0, 'cs_bad', mut ctx)
+		assert !r.ok && r.error_code == 'invalid_ui_action'
+	}
+	bad_rest := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"snapshot_restore","params":{"name":""}}',
+		0, 'cs_rest', mut ctx)
+	assert !bad_rest.ok && bad_rest.error_code == 'invalid_ui_params'
+	sp_m := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"set_params","params":{"model":"TestXL.safetensors","loras":[{"name":"style_a","weight":0.8}]}}',
+		0, 'cs_mod', mut ctx)
+	assert sp_m.ok && sess.active_model == 'TestXL.safetensors'
+	cn_m := execute_agent_tool_call_with_ctx(mut sess, 'control_studio', '{"action":"set_controlnet","params":{"enabled":true,"model":"cn_canny","preprocessor":"canny","weight":0.75}}',
+		0, 'cs_cn', mut ctx)
+	assert cn_m.ok
+	cn_ss := (decode_json_object(cn_m.result_json) or { panic(err) })['studio_state'] or {
+		panic('missing studio_state')
+	}
+	ss_map := cn_ss.as_map()
+	assert (ss_map['active_model'] or { json2.Any('') }).str() == 'TestXL.safetensors'
+	assert (ss_map['loras'] or { json2.Any([]json2.Any{}) }).as_array().len == 1
+	assert (ss_map['controlnets'] or { json2.Any([]json2.Any{}) }).as_array().len == 1
+
+	// 3. run_layer_ops validates draw.text & sanitizes svg.
+	bad_txt := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[{"op":"draw.text","text":"   "}]}',
+		0, 'lo1', mut ctx)
+	assert !bad_txt.ok && bad_txt.error_code == 'invalid_layer_op'
+	bad_svg := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[{"op":"svg","svg":"<svg><script>alert(1)</script></svg>"}]}',
+		0, 'lo2', mut ctx)
+	assert !bad_svg.ok && bad_svg.error_code == 'invalid_layer_op'
+	ok_svg := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[{"op":"svg","svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" viewBox=\\"0 0 10 10\\"><rect width=\\"10\\" height=\\"10\\" fill=\\"#fff\\"/></svg>"}]}',
+		0, 'lo3', mut ctx)
+	assert ok_svg.ok
+
+	// 4. list_skills validates source; upscale noop does not bump canvas_epoch; layer_not_found includes available_layer_ids.
+	bad_sk := execute_agent_tool_call_with_ctx(mut sess, 'list_skills', '{"source":"bogus"}', 0,
+		'sk1', mut ctx)
+	assert !bad_sk.ok && bad_sk.error_code == 'invalid_skill_source'
+	ep_before := sess.canvas_epoch
+	up_noop := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail', '{"scale":1.0}',
+		0, 'up_noop', mut ctx)
+	assert up_noop.ok && sess.canvas_epoch == ep_before
+	miss_an := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region', '{"layer_id":"S999"}',
+		0, 'miss1', mut ctx)
+	assert !miss_an.ok && miss_an.error_code == 'layer_not_found'
+	assert miss_an.result_json.contains('"available_layer_ids":["base"')
+}

@@ -531,6 +531,81 @@ fn validate_json_asset_file(path string, file_size u64) ! {
 	_ = json2.decode[json2.Any](txt) or { return error('invalid JSON asset: ${err}') }
 }
 
+fn extract_lora_trigger_words(path string) []string {
+	if path.len == 0 || !path.ends_with('.safetensors') || !os.is_file(path) {
+		return []string{}
+	}
+	file_size := os.file_size(path)
+	if file_size < 10 {
+		return []string{}
+	}
+	mut f := os.open(path) or { return []string{} }
+	defer { f.close() }
+	len_bytes := f.read_bytes_at(8, 0)
+	if len_bytes.len != 8 {
+		return []string{}
+	}
+	mut header_len := u64(0)
+	for i := 0; i < 8; i++ {
+		header_len |= u64(len_bytes[i]) << u64(i * 8)
+	}
+	if header_len == 0 || header_len > u64(1024 * 1024) || header_len + 8 > file_size {
+		return []string{}
+	}
+	hdr_bytes := f.read_bytes_at(int(header_len), 8)
+	if u64(hdr_bytes.len) != header_len {
+		return []string{}
+	}
+	decoded := json2.decode[json2.Any](hdr_bytes.bytestr()) or { return []string{} }
+	if decoded !is map[string]json2.Any {
+		return []string{}
+	}
+	meta_any := decoded.as_map()['__metadata__'] or { return []string{} }
+	if meta_any !is map[string]json2.Any {
+		return []string{}
+	}
+	meta := meta_any.as_map()
+	mut out := []string{}
+	mut seen := map[string]bool{}
+	for key in ['trigger_words', 'modelspec.trigger_words', 'ss_activation_text', 'activation_text'] {
+		if v := meta[key] {
+			if v is []json2.Any {
+				for elem in v.as_array() {
+					t := elem.str().trim_space()
+					if t.len > 0 && t !in seen {
+						seen[t] = true
+						out << t
+					}
+				}
+			} else if v !is json2.Null {
+				raw := v.str().trim_space()
+				if raw.starts_with('[') {
+					if arr_any := json2.decode[json2.Any](raw) {
+						if arr_any is []json2.Any {
+							for elem in arr_any.as_array() {
+								t := elem.str().trim_space()
+								if t.len > 0 && t !in seen {
+									seen[t] = true
+									out << t
+								}
+							}
+							continue
+						}
+					}
+				}
+				for part in raw.split(',') {
+					t := part.trim_space()
+					if t.len > 0 && t !in seen {
+						seen[t] = true
+						out << t
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 fn format_assets_inventory_json(st &ImageServerState) string {
 	sum := st.engine.health_summary()
 	models := st.engine.list_models()
@@ -542,7 +617,12 @@ fn format_assets_inventory_json(st &ImageServerState) string {
 	loras := st.engine.list_loras()
 	mut l_rows := []string{cap: loras.len}
 	for l in loras {
-		l_rows << '{"name":${jstr(l.name)},"size_bytes":${l.size_bytes},"mtime_sec":${l.mtime_sec},"cached":${l.cached}}'
+		tws := extract_lora_trigger_words(l.path)
+		mut tw_json := []string{cap: tws.len}
+		for tw in tws {
+			tw_json << jstr(tw)
+		}
+		l_rows << '{"name":${jstr(l.name)},"arch":${jstr(l.arch)},"trigger_words":[${tw_json.join(',')}],"size_bytes":${l.size_bytes},"mtime_sec":${l.mtime_sec},"cached":${l.cached}}'
 	}
 	embs := st.engine.list_embeddings()
 	mut e_rows := []string{cap: embs.len}

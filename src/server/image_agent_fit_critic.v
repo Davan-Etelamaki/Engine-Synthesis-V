@@ -275,7 +275,7 @@ fn evaluate_agent_visual_fit(rgba []u8, w int, h int, layers []ImageAgentClientL
 			check:      'contrast'
 			severity:   if std_l < 8.0 { 'critical' } else { 'warning' }
 			target_id:  'canvas'
-			suggestion: 'Increase tonal contrast (tone.adjust contrast +0.15..+0.30 or tone.levels) to avoid flat/muddy output.'
+			suggestion: 'Increase tonal contrast (tone.levels or tone.curves) to avoid flat/muddy output.'
 		}
 	}
 
@@ -301,7 +301,7 @@ fn evaluate_agent_visual_fit(rgba []u8, w int, h int, layers []ImageAgentClientL
 	if hi_pct > 3.0 {
 		fixes << AgentFitFix{
 			check:      'clipping'
-			severity:   if hi_pct > 12.0 { 'critical' } else { 'warning' }
+			severity:   'info'
 			target_id:  'canvas'
 			suggestion: 'Recover blown highlights (${hi_pct:.1f}% clipped) via negative exposure or levels white-point adjustment.'
 		}
@@ -309,7 +309,7 @@ fn evaluate_agent_visual_fit(rgba []u8, w int, h int, layers []ImageAgentClientL
 	if sh_pct > 8.0 {
 		fixes << AgentFitFix{
 			check:      'clipping'
-			severity:   if sh_pct > 25.0 { 'critical' } else { 'warning' }
+			severity:   'info'
 			target_id:  'canvas'
 			suggestion: 'Lift crushed shadows (${sh_pct:.1f}% clipped) via gamma > 1.0 or positive shadow lift.'
 		}
@@ -334,91 +334,100 @@ fn evaluate_agent_visual_fit(rgba []u8, w int, h int, layers []ImageAgentClientL
 	if !cast_ok {
 		fixes << AgentFitFix{
 			check:      'color_balance'
-			severity:   'warning'
+			severity:   'info'
 			target_id:  'canvas'
 			suggestion: 'Correct strong color cast (${max_cast:.2f}) using white-balance or color-channel adjustment.'
 		}
 	}
 
-	// 4. Bounds & margin safety (weight 20)
-	mut bounds_issues := 0
-	mut cramped_issues := 0
-	for reg in regions {
-		if reg.x1 < 0.0 || reg.y1 < 0.0 || reg.x2 > 1.0 || reg.y2 > 1.0 || reg.x2 <= reg.x1
-			|| reg.y2 <= reg.y1 {
-			bounds_issues++
-			fixes << AgentFitFix{
-				check:      'bounds'
-				severity:   'critical'
-				target_id:  reg.label
-				suggestion: 'Clamp region ${reg.label} inside normalized [0,1] bounds with positive area.'
-			}
-		} else {
-			area := (reg.x2 - reg.x1) * (reg.y2 - reg.y1)
-			if area < 0.80 && (reg.x1 < 0.02 || reg.y1 < 0.02 || reg.x2 > 0.98 || reg.y2 > 0.98) {
-				cramped_issues++
+	// 4 & 5. Bounds & Layout alignment (only evaluated when regions are provided;
+	// omit and rescale when regions.len == 0 instead of awarding 35 free points).
+	if regions.len > 0 {
+		mut bounds_issues := 0
+		mut cramped_issues := 0
+		for reg in regions {
+			if reg.x1 < 0.0 || reg.y1 < 0.0 || reg.x2 > 1.0 || reg.y2 > 1.0 || reg.x2 <= reg.x1
+				|| reg.y2 <= reg.y1 {
+				bounds_issues++
 				fixes << AgentFitFix{
 					check:      'bounds'
-					severity:   'info'
+					severity:   'critical'
 					target_id:  reg.label
-					suggestion: 'Add >=2% edge breathing margin around ${reg.label} to prevent visual edge-clipping.'
+					suggestion: 'Clamp region ${reg.label} inside normalized [0,1] bounds with positive area.'
+				}
+			} else {
+				area := (reg.x2 - reg.x1) * (reg.y2 - reg.y1)
+				if area < 0.80 && (reg.x1 < 0.02 || reg.y1 < 0.02 || reg.x2 > 0.98 || reg.y2 > 0.98) {
+					cramped_issues++
+					fixes << AgentFitFix{
+						check:      'bounds'
+						severity:   'info'
+						target_id:  reg.label
+						suggestion: 'Add >=2% edge breathing margin around ${reg.label} to prevent visual edge-clipping.'
+					}
 				}
 			}
 		}
-	}
-	bounds_ok := bounds_issues == 0 && cramped_issues == 0
-	mut bounds_score := 20 - bounds_issues * 10 - cramped_issues * 4
-	if bounds_score < 0 {
-		bounds_score = 0
-	}
-	checks << AgentFitCheck{
-		name:   'bounds'
-		passed: bounds_ok
-		score:  bounds_score
-		weight: 20
-		detail: 'oob=${bounds_issues},cramped=${cramped_issues}'
-	}
+		bounds_ok := bounds_issues == 0 && cramped_issues == 0
+		mut bounds_score := 20 - bounds_issues * 10 - cramped_issues * 4
+		if bounds_score < 0 {
+			bounds_score = 0
+		}
+		checks << AgentFitCheck{
+			name:   'bounds'
+			passed: bounds_ok
+			score:  bounds_score
+			weight: 20
+			detail: 'oob=${bounds_issues},cramped=${cramped_issues}'
+		}
 
-	// 5. Layout alignment & overlap (weight 15)
-	mut overlap_issues := 0
-	for i := 0; i < regions.len; i++ {
-		for j := i + 1; j < regions.len; j++ {
-			iou := agent_region_iou(regions[i].x1, regions[i].y1, regions[i].x2, regions[i].y2,
-				regions[j].x1, regions[j].y1, regions[j].x2, regions[j].y2)
-			if iou > 0.50 {
-				overlap_issues++
-				fixes << AgentFitFix{
-					check:      'alignment'
-					severity:   'warning'
-					target_id:  '${regions[i].label},${regions[j].label}'
-					suggestion: 'Resolve heavy overlap (IoU=${iou:.2f}) between ${regions[i].label} and ${regions[j].label}.'
+		mut overlap_issues := 0
+		for i := 0; i < regions.len; i++ {
+			for j := i + 1; j < regions.len; j++ {
+				iou := agent_region_iou(regions[i].x1, regions[i].y1, regions[i].x2,
+					regions[i].y2, regions[j].x1, regions[j].y1, regions[j].x2, regions[j].y2)
+				if iou > 0.50 {
+					overlap_issues++
+					fixes << AgentFitFix{
+						check:      'alignment'
+						severity:   'warning'
+						target_id:  '${regions[i].label},${regions[j].label}'
+						suggestion: 'Resolve heavy overlap (IoU=${iou:.2f}) between ${regions[i].label} and ${regions[j].label}.'
+					}
 				}
 			}
 		}
-	}
-	mut hidden_text_overlays := 0
-	for l in layers {
-		role := infer_agent_layer_role(l, w, h)
-		if !l.visible && (role == .text || role == .overlay) {
-			hidden_text_overlays++
+		mut hidden_text_overlays := 0
+		for l in layers {
+			role := infer_agent_layer_role(l, w, h)
+			if !l.visible && (role == .text || role == .overlay) {
+				hidden_text_overlays++
+			}
+		}
+		align_ok := overlap_issues == 0
+		mut align_score := 15 - overlap_issues * 6 - (if hidden_text_overlays > 0 { 2 } else { 0 })
+		if align_score < 0 {
+			align_score = 0
+		}
+		checks << AgentFitCheck{
+			name:   'alignment'
+			passed: align_ok
+			score:  align_score
+			weight: 15
+			detail: 'overlaps=${overlap_issues},hidden_overlays=${hidden_text_overlays}'
 		}
 	}
-	align_ok := overlap_issues == 0
-	mut align_score := 15 - overlap_issues * 6 - (if hidden_text_overlays > 0 { 2 } else { 0 })
-	if align_score < 0 {
-		align_score = 0
-	}
-	checks << AgentFitCheck{
-		name:   'alignment'
-		passed: align_ok
-		score:  align_score
-		weight: 15
-		detail: 'overlaps=${overlap_issues},hidden_overlays=${hidden_text_overlays}'
-	}
 
-	mut total_score := 0
+	mut raw_score := 0
+	mut total_weight := 0
 	for c in checks {
-		total_score += c.score
+		raw_score += c.score
+		total_weight += c.weight
+	}
+	mut total_score := if total_weight > 0 {
+		int(math.round(f64(raw_score) * 100.0 / f64(total_weight)))
+	} else {
+		0
 	}
 	if total_score < 0 {
 		total_score = 0
@@ -558,13 +567,17 @@ fn render_agent_severity_heatmap_rgba(before_rgba []u8, after_rgba []u8, mask_rg
 		dr := int(after_rgba[idx]) - int(before_rgba[idx])
 		dg := int(after_rgba[idx + 1]) - int(before_rgba[idx + 1])
 		db := int(after_rgba[idx + 2]) - int(before_rgba[idx + 2])
+		da := int(after_rgba[idx + 3]) - int(before_rgba[idx + 3])
 		adr := if dr < 0 { -dr } else { dr }
 		adg := if dg < 0 { -dg } else { dg }
 		adb := if db < 0 { -db } else { db }
-		linf := if adr >= adg {
-			if adr >= adb { adr } else { adb }
-		} else {
-			if adg >= adb { adg } else { adb }
+		ada := if da < 0 { -da } else { da }
+		mut linf := if adr >= adg { adr } else { adg }
+		if adb > linf {
+			linf = adb
+		}
+		if ada > linf {
+			linf = ada
 		}
 		outside_mask := has_mask && mask_rgba[idx] < 128
 		slot := classify_pixel_severity_slot(linf, outside_mask)

@@ -1174,7 +1174,9 @@ pub fn gpu_t5_encode_prompt(mut w GpuModelWeights, cfg &T5EncoderConfig, token_i
 
 	reset_nonfinite_count(d_nonfinite, stream)!
 	check_finite_bf16_accum(d_x, i64(seq_len) * i64(h), d_nonfinite, stream)!
-	flush_nonfinite_count(d_nonfinite, 'gpu_t5_encode_prompt', stream)!
+	flush_nonfinite_count(d_nonfinite, 'gpu_t5_encode_prompt', stream) or {
+		return error('${err.msg()} (seq_len=${seq_len} h=${h} num_layers=${cfg.num_layers} dense=${w.dense_tensors.len} exl3=${w.exl3_layers.len})')
+	}
 	out_buf := GpuTensorBuf{
 		name:    't5_hidden_states'
 		dev_ptr: d_x

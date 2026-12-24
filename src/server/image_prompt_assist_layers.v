@@ -950,7 +950,7 @@ fn parse_prompt_assist_layer_adjust(m map[string]json2.Any) PromptAssistLayerAdj
 		contrast:      pa_read_clamped(src, 'contrast', 0.0, -1.0, 1.0)
 		saturation:    pa_read_clamped(src, 'saturation', 0.0, -1.0, 1.0)
 		hue_deg:       pa_read_clamped(src, 'hue_deg', 0.0, -180.0, 180.0)
-		exposure:      pa_read_clamped(src, 'exposure', 0.0, -2.0, 2.0)
+		exposure:      pa_read_clamped(src, 'exposure', 0.0, -3.0, 3.0)
 		gamma:         pa_read_clamped(src, 'gamma', 1.0, 0.2, 5.0)
 		blur_px:       pa_read_clamped(src, 'blur_px', 0.0, 0.0, 32.0)
 		grayscale:     pa_read_clamped(src, 'grayscale', 0.0, 0.0, 1.0)

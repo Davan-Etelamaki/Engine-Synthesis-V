@@ -254,29 +254,36 @@ pub fn load_gpu_qwen21_fun_controlnet_weights(path string, stream cuda.Stream) !
 	return w
 }
 
-fn find_first_active_controlnet_unit(plan &WorkflowPlan) ?ControlNetUnit {
-	if plan == unsafe { nil } {
-		return none
-	}
-	for st in plan.stages {
-		for u in st.controlnets {
-			if u.enabled && u.weight > 0.0 {
-				return u
-			}
-		}
-	}
-	return none
-}
-
 // resolve_live_qwen_controlnet dynamically resolves and loads (or reuses via
 // complete cache key model|path|mtime_sec) the requested Qwen-Image 2.1
 // ControlNet (Fun-ControlNet-Union EXL3/BF16 or legacy dense ControlNet).
-// Fails closed if an SD1.5/SDXL/Flux/SD3.5 ControlNet is selected for Qwen 2.1.
+// Fails closed if enabled units reference distinct ControlNet models or if an
+// SD1.5/SDXL/Flux/SD3.5 ControlNet is selected for Qwen 2.1.
 pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt GpuQwenImageRuntime, plan &WorkflowPlan) !bool {
-	unit := find_first_active_controlnet_unit(plan) or { return false }
-	req_model := unit.model.trim_space()
-	if req_model.len == 0 {
-		return error('Qwen-Image 2.1 ControlNet unit missing model name')
+	if plan == unsafe { nil } {
+		return false
+	}
+	mut req_model := ''
+	mut found := false
+	for st in plan.stages {
+		for u in st.controlnets {
+			if !u.enabled || u.weight <= 0.0 {
+				continue
+			}
+			m := u.model.trim_space()
+			if m.len == 0 {
+				return error('Qwen-Image 2.1 ControlNet unit missing model name')
+			}
+			if !found {
+				req_model = m
+				found = true
+			} else if m != req_model {
+				return error('Qwen-Image 2.1 runtime supports one active ControlNet model per request, got distinct models "${req_model}" and "${m}"')
+			}
+		}
+	}
+	if !found {
+		return false
 	}
 	cn_dir := eng.cfg.controlnet_dir.trim_space()
 	if cn_dir.len == 0 {
@@ -327,9 +334,9 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt GpuQwenImage
 fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRuntime, model_name string, arch DiffusionArch, plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage) !EncodedImage {
 	_ = model_name
 	loras_by_key, loras_flat, overlays, lora_epoch, emb_patch := resolve_live_lora_and_adapters(mut eng,
-		&plan, arch, unsafe { nil }, active_rt.stream)!
+		&plan, arch, &active_rt.dit_weights, active_rt.stream)!
 	defer {
-		_ = overlays
+		restore_and_free_lycoris_overlays(mut active_rt.dit_weights, overlays, active_rt.stream)
 		free_live_gpu_lora_temps(loras_flat, active_rt.stream)
 	}
 	saved_has_cn := active_rt.has_controlnet

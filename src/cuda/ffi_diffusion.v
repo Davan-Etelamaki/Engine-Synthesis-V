@@ -25,6 +25,8 @@ fn C.es_diff_dpmpp_2m_step_f32(x &f32, d_cur &f32, d_prev &f32, out &f32, n i64,
 fn C.es_diff_check_finite_bf16(x voidptr, n i64, d_nonfinite_count &i32, stream voidptr) i32
 fn C.es_diff_check_finite_bf16_accum(x voidptr, n i64, d_nonfinite_count &i32, stream voidptr) i32
 fn C.es_diff_cast_bf16_f16(src voidptr, dst voidptr, n i64, dir i32, stream voidptr) i32
+fn C.es_diff_bf16_to_f16_row_prescale(src_bf16 voidptr, dst_f16 voidptr, d_row_exp &i32, rows i32, cols i32, stream voidptr) i32
+fn C.es_diff_f16_to_bf16_row_unscale(src_f16 voidptr, dst_bf16 voidptr, d_row_exp &i32, rows i32, cols i32, stream voidptr) i32
 fn C.es_diff_preproc_canny_u8(rgb_in &u8, rgb_out &u8, scratch_f32 &f32, h i32, w i32, low_thresh f32, high_thresh f32, stream voidptr) i32
 fn C.es_diff_preproc_scribble_u8(rgb_in &u8, rgb_out &u8, h i32, w i32, invert i32, dilate_radius i32, threshold u8, stream voidptr) i32
 fn C.es_diff_preproc_softedge_u8(rgb_in &u8, rgb_out &u8, h i32, w i32, gain f32, mode_lineart i32, stream voidptr) i32
@@ -187,6 +189,18 @@ pub fn diff_check_finite_bf16_accum(x voidptr, n i64, d_nonfinite_count &int, st
 // diff_cast_bf16_f16 casts elements between BF16 and FP16 (dir=0: BF16->FP16, dir=1: FP16->BF16).
 pub fn diff_cast_bf16_f16(src voidptr, dst voidptr, n i64, dir int, stream Stream) int {
 	return C.es_diff_cast_bf16_f16(src, dst, n, dir, stream)
+}
+
+// diff_bf16_to_f16_row_prescale converts BF16 [rows, cols] to FP16 [rows, cols] with per-row power-of-2 prescaling.
+pub fn diff_bf16_to_f16_row_prescale(src_bf16 voidptr, dst_f16 voidptr, d_row_exp &i32, rows i32, cols i32, stream Stream) int {
+	return C.es_diff_bf16_to_f16_row_prescale(src_bf16, dst_f16, d_row_exp, rows, cols,
+		stream)
+}
+
+// diff_f16_to_bf16_row_unscale converts FP16 [rows, cols] to BF16 [rows, cols] with per-row power-of-2 unscaling in FP32.
+pub fn diff_f16_to_bf16_row_unscale(src_f16 voidptr, dst_bf16 voidptr, d_row_exp &i32, rows i32, cols i32, stream Stream) int {
+	return C.es_diff_f16_to_bf16_row_unscale(src_f16, dst_bf16, d_row_exp, rows, cols,
+		stream)
 }
 
 // diff_preproc_canny_u8 runs GPU Canny edge detection on an RGB8 HxWx3 image.

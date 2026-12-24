@@ -786,12 +786,74 @@ pub fn mesh_warp_bezier_rgba(src []u8, w int, h int, grid []Vec2F, subdiv int) !
 	return out
 }
 
+fn sel_mask_to_opaque_rgba(sel []u8, w int, h int) []u8 {
+	n := w * h
+	mut out := []u8{len: n * 4}
+	for i := 0; i < n; i++ {
+		v := sel[i]
+		o := i * 4
+		out[o] = v
+		out[o + 1] = v
+		out[o + 2] = v
+		out[o + 3] = 255
+	}
+	return out
+}
+
+fn opaque_rgba_to_sel_mask(rgba []u8, w int, h int) []u8 {
+	n := w * h
+	mut out := []u8{len: n}
+	for i := 0; i < n; i++ {
+		out[i] = rgba[i * 4]
+	}
+	return out
+}
+
+fn spot_heal_feather_mask_u8(mask []u8, w int, h int, radius int) []u8 {
+	r := mask_clamp_int(radius, 1, 32)
+	n := w * h
+	mut a := []f32{len: n}
+	mut b := []f32{len: n}
+	for i := 0; i < n; i++ {
+		a[i] = f32(mask[i])
+	}
+	norm := f32(1.0) / f32(2 * r + 1)
+	for _ in 0 .. 2 {
+		for y := 0; y < h; y++ {
+			row := y * w
+			mut s := f32(0.0)
+			for k := -r; k <= r; k++ {
+				s += a[row + mask_clamp_int(k, 0, w - 1)]
+			}
+			for x := 0; x < w; x++ {
+				b[row + x] = s * norm
+				s += a[row + mask_clamp_int(x + r + 1, 0, w - 1)] - a[row + mask_clamp_int(x - r, 0, w - 1)]
+			}
+		}
+		for x := 0; x < w; x++ {
+			mut s := f32(0.0)
+			for k := -r; k <= r; k++ {
+				s += b[mask_clamp_int(k, 0, h - 1) * w + x]
+			}
+			for y := 0; y < h; y++ {
+				a[y * w + x] = s * norm
+				s += b[mask_clamp_int(y + r + 1, 0, h - 1) * w + x] - b[mask_clamp_int(y - r, 0, h - 1) * w + x]
+			}
+		}
+	}
+	mut out := []u8{len: n}
+	for i := 0; i < n; i++ {
+		out[i] = mask_clamp_u8_f32(a[i])
+	}
+	return out
+}
+
 // Helper for image_ops_exec dispatch of clean.* and xform.mesh_warp / liquify field ops.
 fn exec_clean_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	match op_name {
 		'clean.content_aware_fill' {
 			if mask.len != w * h {
-				return rgba.clone()
+				return error('clean.content_aware_fill requires active selection mask')
 			}
 			ps := param_int(item.params, 'patch_size', param_int(item.params, 'patch', 7))
 			color_adapt := param_f64(item.params, 'color_adapt', 1.0) != 0.0
@@ -799,9 +861,34 @@ fn exec_clean_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w
 		}
 		'clean.spot_heal' {
 			if mask.len != w * h {
-				return rgba.clone()
+				return error('clean.spot_heal requires active selection mask')
 			}
-			return spot_heal_push_pull_rgba(rgba, mask, w, h)
+			expand_r := if 'radius' in item.params {
+				mask_clamp_int(int(math.round(item.params['radius'])), 0, 64)
+			} else {
+				0
+			}
+			hardness := if 'hardness' in item.params {
+				clamp_f64(item.params['hardness'], 0.0, 1.0)
+			} else {
+				1.0
+			}
+			eff_mask := if expand_r > 0 {
+				morph_dilate_u8(mask, w, h, 1, expand_r)!
+			} else {
+				mask
+			}
+			healed := spot_heal_push_pull_rgba(rgba, eff_mask, w, h)!
+			if hardness >= 0.999 {
+				return healed
+			}
+			feather_r := mask_clamp_int(int(math.round((1.0 - hardness) * f64(if expand_r > 0 {
+				expand_r
+			} else {
+				4
+			}))), 1, 32)
+			soft_mask := spot_heal_feather_mask_u8(eff_mask, w, h, feather_r)
+			return blend_comp_with_mask(rgba, healed, soft_mask, w, h, 4)
 		}
 		'clean.freq_heal' {
 			sx := param_f64(item.params, 'src_x', 0.25) * f64(w)
@@ -819,7 +906,7 @@ fn exec_clean_synth_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w
 	}
 }
 
-fn exec_mesh_warp_op(item ImageOpItem, rgba []u8, w int, h int) ![]u8 {
+fn exec_mesh_warp_op(item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
 	subdiv := param_int(item.params, 'subdiv', 16)
 	mut grid := []Vec2F{}
 	if item.points.len == 32 {
@@ -844,10 +931,16 @@ fn exec_mesh_warp_op(item ImageOpItem, rgba []u8, w int, h int) ![]u8 {
 	} else {
 		grid = bezier_identity_grid(f64(w), f64(h))
 	}
-	return mesh_warp_bezier_rgba(rgba, w, h, grid, subdiv)
+	out_rgba := mesh_warp_bezier_rgba(rgba, w, h, grid, subdiv)!
+	mut out_sel := cur_sel.clone()
+	if cur_sel.len == w * h && has_nonzero_mask(cur_sel) {
+		warped_sel := mesh_warp_bezier_rgba(sel_mask_to_opaque_rgba(cur_sel, w, h), w, h, grid, subdiv)!
+		out_sel = opaque_rgba_to_sel_mask(warped_sel, w, h)
+	}
+	return out_rgba, out_sel
 }
 
-fn exec_liquify_field_op(item ImageOpItem, rgba []u8, w int, h int) ![]u8 {
+fn exec_liquify_field_op(item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int) !([]u8, []u8) {
 	mut field := new_liquify_field(w, h)!
 	if item.strokes.len >= 7 && item.strokes.len % 7 == 0 {
 		n_s := item.strokes.len / 7
@@ -880,5 +973,11 @@ fn exec_liquify_field_op(item ImageOpItem, rgba []u8, w int, h int) ![]u8 {
 			param_f64(item.params, 'dy', 0.0) * f64(h),
 			param_f64(item.params, 'strength', 0.5))
 	}
-	return field.render_rgba(rgba, w, h)
+	out_rgba := field.render_rgba(rgba, w, h)!
+	mut out_sel := cur_sel.clone()
+	if cur_sel.len == w * h && has_nonzero_mask(cur_sel) {
+		warped_sel := field.render_rgba(sel_mask_to_opaque_rgba(cur_sel, w, h), w, h)!
+		out_sel = opaque_rgba_to_sel_mask(warped_sel, w, h)
+	}
+	return out_rgba, out_sel
 }

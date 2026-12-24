@@ -22,6 +22,12 @@ const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_control
 	'run_layer_ops', 'save_skill', 'delete_skill', 'snapshot_save', 'snapshot_restore',
 	'snapshot_list']
 
+fn is_allowed_agent_ui_action_payload(payload_json string) bool {
+	m := decode_json_object(payload_json) or { return false }
+	act := (if v := m['action'] { v.str() } else { '' }).trim_space().to_lower()
+	return act.len > 0 && act in image_agent_allowed_ui_actions
+}
+
 struct ImageAgentStagedLayer {
 	layer_id         string
 	parent_id        string
@@ -102,10 +108,13 @@ mut:
 	client_layers_sum      string
 	client_layers_json     string
 	client_skills_json     string
-	client_undo_depth      int
-	client_redo_depth      int
-	client_active_layer_id string
-	client_snapshot_names  []string
+	client_undo_depth       int
+	client_redo_depth       int
+	client_active_layer_id  string
+	client_loras_json       string
+	client_controlnets_json string
+	client_snapshot_names   []string
+	batch_staged_layers     []ImageAgentStagedLayer
 	original_goal          string
 	messages               []ImageAgentMessage
 	staged                 []ImageAgentStagedLayer
@@ -203,6 +212,21 @@ fn agent_tool_call_fingerprint(tool_name string, args_json string) string {
 	return sha256.hexhash('${tool_name}:${canonical}')
 }
 
+fn agent_active_mask_hash_locked(s &ImageAgentSession) string {
+	if s.selection_b64.len > 0 {
+		return 'sel:' + sha256.hexhash(s.selection_b64)[..16]
+	}
+	if s.mask_b64.len > 0 {
+		return 'mask:' + sha256.hexhash(s.mask_b64)[..16]
+	}
+	return 'nomask'
+}
+
+fn agent_tool_call_fingerprint_with_state(tool_name string, args_json string, canvas_epoch int, mask_hash string) string {
+	base_fp := agent_tool_call_fingerprint(tool_name, args_json)
+	return sha256.hexhash('${base_fp}|ep:${canvas_epoch}|${mask_hash}')
+}
+
 fn check_agent_tool_guards(mut s ImageAgentSession, tool_name string, args_json string, turn_diffusion_calls int) ?ImageAgentToolOutcome {
 	if tool_name == 'run_diffusion_edit' && turn_diffusion_calls >= 1 {
 		msg := 'Only one run_diffusion_edit call is allowed per turn. Inspect the result of the first edit before deciding whether another pass is needed.'
@@ -214,8 +238,9 @@ fn check_agent_tool_guards(mut s ImageAgentSession, tool_name string, args_json 
 		}
 	}
 	if is_dedup_guarded_agent_tool(tool_name) {
-		fp := agent_tool_call_fingerprint(tool_name, args_json)
 		s.mu.@lock()
+		fp := agent_tool_call_fingerprint_with_state(tool_name, args_json, s.canvas_epoch,
+			agent_active_mask_hash_locked(s))
 		seen := s.seen_mutating_calls[fp]
 		s.mu.unlock()
 		if seen {
@@ -235,8 +260,9 @@ fn record_agent_mutating_call_fingerprint(mut s ImageAgentSession, tool_name str
 	if !is_dedup_guarded_agent_tool(tool_name) {
 		return
 	}
-	fp := agent_tool_call_fingerprint(tool_name, args_json)
 	s.mu.@lock()
+	fp := agent_tool_call_fingerprint_with_state(tool_name, args_json, s.canvas_epoch,
+		agent_active_mask_hash_locked(s))
 	s.seen_mutating_calls[fp] = true
 	s.mu.unlock()
 }
@@ -584,6 +610,47 @@ fn parse_agent_snapshot_names(req_map map[string]json2.Any) []string {
 	return out
 }
 
+fn parse_agent_request_client_state(req_map map[string]json2.Any, mut sess ImageAgentSession) {
+	if v := req_map['undo_depth'] {
+		if v !is json2.Null {
+			n := v.int()
+			if n >= 0 {
+				sess.client_undo_depth = n
+			}
+		}
+	}
+	if v := req_map['redo_depth'] {
+		if v !is json2.Null {
+			n := v.int()
+			if n >= 0 {
+				sess.client_redo_depth = n
+			}
+		}
+	}
+	if v := req_map['active_layer_id'] {
+		if v !is json2.Null {
+			lid := sanitize_agent_attachment_label(v.str())
+			if lid.len > 0 {
+				sess.client_active_layer_id = lid
+			}
+		}
+	}
+	if v := req_map['loras'] {
+		if v is []json2.Any || v is map[string]json2.Any {
+			sess.client_loras_json = v.json_str()
+		} else if v is string {
+			sess.client_loras_json = v.str().trim_space()
+		}
+	}
+	if v := req_map['controlnets'] {
+		if v is []json2.Any || v is map[string]json2.Any {
+			sess.client_controlnets_json = v.json_str()
+		} else if v is string {
+			sess.client_controlnets_json = v.str().trim_space()
+		}
+	}
+}
+
 fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, string) {
 	if b.len == 0 || bw <= 0 || bh <= 0 {
 		return -1.0, 'no_reference'
@@ -601,10 +668,11 @@ fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, 
 		dr := int(a[idx]) - int(b[idx])
 		dg := int(a[idx + 1]) - int(b[idx + 1])
 		db := int(a[idx + 2]) - int(b[idx + 2])
+		da := int(a[idx + 3]) - int(b[idx + 3])
 		sum += i64(if dr < 0 { -dr } else { dr }) + i64(if dg < 0 { -dg } else { dg }) +
-			i64(if db < 0 { -db } else { db })
+			i64(if db < 0 { -db } else { db }) + i64(if da < 0 { -da } else { da })
 	}
-	return f64(sum) / f64(i64(n_px) * 3), 'ok'
+	return f64(sum) / f64(i64(n_px) * 4), 'ok'
 }
 
 fn format_diff_value_and_status(diff f64, status string) (string, string) {
@@ -817,7 +885,7 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 			mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
 			trimmed << anchor
 			trimmed << s.messages[start..]
-			s.messages = trimmed
+			s.messages = merge_adjacent_agent_user_messages(trimmed)
 			return
 		}
 	}
@@ -863,7 +931,7 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 			}
 		}
 	}
-	s.messages = kept_slice
+	s.messages = merge_adjacent_agent_user_messages(kept_slice)
 }
 
 fn is_synthetic_vision_message(content string) bool {

@@ -1126,3 +1126,249 @@ fn test_oracle_parity_vae_kl_4ch_and_16ch() {
 		free_gpu_weights(mut gw)
 	}
 }
+
+fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
+	gsd_warmup_cuda()
+	stream := cuda.stream_create_non_blocking()
+	defer {
+		release_diffusion_stream(stream)
+	}
+	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	defer {
+		cuda.free_device(d_nf)
+	}
+
+	// 1. Direct prescale/unscale kernel parity across huge (>FP16 max 65504), small, and zero rows.
+	rows := 4
+	cols := 16
+	mut h_in := []f32{len: rows * cols}
+	for c in 0 .. cols {
+		h_in[0 * cols + c] = if (c & 1) == 0 { f32(120000.0 + f32(c) * 4096.0) } else { f32(-85000.0 - f32(c) * 2048.0) }
+		h_in[1 * cols + c] = f32(c - 8) * f32(0.5)
+		h_in[2 * cols + c] = f32(0.0)
+		h_in[3 * cols + c] = f32(-500000.0 + f32(c) * 10000.0)
+	}
+	d_in := gsd_upload_bf16_buf(h_in, stream)
+	defer {
+		cuda.free_device(d_in)
+	}
+	d_f16 := cuda.malloc_device(u64(rows * cols * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_f16)
+	}
+	d_out := cuda.malloc_device(u64(rows * cols * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_out)
+	}
+	d_exp := cuda.malloc_device(u64(rows * sizeof(i32))) or { panic(err) }
+	defer {
+		cuda.free_device(d_exp)
+	}
+	assert cuda.diff_bf16_to_f16_row_prescale(d_in, d_f16, unsafe { &i32(d_exp) }, i32(rows),
+		i32(cols), stream) == 0
+	assert cuda.diff_f16_to_bf16_row_unscale(d_f16, d_out, unsafe { &i32(d_exp) }, i32(rows),
+		i32(cols), stream) == 0
+	assert cuda.stream_synchronize(stream) == 0
+	mut h_exp := []i32{len: rows}
+	assert cuda.memcpy_sync(h_exp.data, d_exp, u64(rows * sizeof(i32)),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert h_exp[0] > 0
+	assert h_exp[1] == 0
+	assert h_exp[2] == 0
+	assert h_exp[3] > 0
+	got_rt := gsd_download_bf16_buf(d_out, rows * cols, stream)
+	for i, v in got_rt {
+		assert is_finite_f32(v), 'prescale/unscale round-trip non-finite at ${i}'
+	}
+	gsd_assert_parity(got_rt, h_in, 0.01, 2048.0, 'bf16_f16_row_prescale_unscale')
+
+	// 2. EXL3 mul24 (codebook_id=5 -> FP16 EXL3 path) linearity on >65504 activations.
+	// Before row prescaling, |x| = 131072 overflowed cast_bf16_f16 to +Inf -> NaN.
+	k_dim := 128
+	n_dim := 128
+	exl_rows := 16
+	bpw := 4
+	trellis_bytes := u64((k_dim / 16) * (n_dim / 16) * 256 * bpw / 8)
+	mut h_trellis := []u8{len: int(trellis_bytes)}
+	for i in 0 .. h_trellis.len {
+		h_trellis[i] = u8((i * 73 + 19) & 0xff)
+	}
+	d_trellis := cuda.malloc_device(trellis_bytes) or { panic(err) }
+	defer {
+		cuda.free_device(d_trellis)
+	}
+	assert cuda.memcpy_sync(d_trellis, h_trellis.data, trellis_bytes,
+		cuda.cuda_memcpy_host_to_device) == 0
+	mut h_suh := []u16{len: k_dim, init: u16(0x3c00)} // 1.0 in FP16
+	mut h_svh := []u16{len: n_dim, init: u16(0x3c00)} // 1.0 in FP16
+	d_suh := cuda.malloc_device(u64(k_dim * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_suh)
+	}
+	d_svh := cuda.malloc_device(u64(n_dim * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_svh)
+	}
+	assert cuda.memcpy_sync(d_suh, h_suh.data, u64(k_dim * 2),
+		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(d_svh, h_svh.data, u64(n_dim * 2),
+		cuda.cuda_memcpy_host_to_device) == 0
+
+	mut h_x_unit := []f32{len: exl_rows * k_dim}
+	mut h_x_huge := []f32{len: exl_rows * k_dim}
+	scale_huge := f32(65536.0)
+	for i in 0 .. h_x_unit.len {
+		u := f32(((i * 17) % 13) - 6) * f32(0.25)
+		h_x_unit[i] = u
+		h_x_huge[i] = u * scale_huge // absmax = 98,304 > FP16 max 65,504
+	}
+	d_x_unit := gsd_upload_bf16_buf(h_x_unit, stream)
+	defer {
+		cuda.free_device(d_x_unit)
+	}
+	d_x_huge := gsd_upload_bf16_buf(h_x_huge, stream)
+	defer {
+		cuda.free_device(d_x_huge)
+	}
+	d_y_unit := cuda.malloc_device(u64(exl_rows * n_dim * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_y_unit)
+	}
+	d_y_huge := cuda.malloc_device(u64(exl_rows * n_dim * 2)) or { panic(err) }
+	defer {
+		cuda.free_device(d_y_huge)
+	}
+	mut exl_ws := GpuModelWeights{
+		arch: .flux1
+	}
+	defer {
+		free_gpu_weights(mut exl_ws)
+	}
+	exl_layer := GpuExl3Layer{
+		name:         't5_mul24_wo'
+		trellis:      d_trellis
+		suh:          d_suh
+		svh:          d_svh
+		in_features:  k_dim
+		out_features: n_dim
+		bits:         bpw
+		codebook_id:  5
+	}
+	gpu_linear_bf16(d_x_unit, exl_layer, none, d_y_unit, exl_rows, k_dim, n_dim, mut exl_ws,
+		[]GpuLoraAdapter{}, stream) or { panic(err) }
+	gpu_linear_bf16(d_x_huge, exl_layer, none, d_y_huge, exl_rows, k_dim, n_dim, mut exl_ws,
+		[]GpuLoraAdapter{}, stream) or { panic(err) }
+	y_unit := gsd_download_bf16_buf(d_y_unit, exl_rows * n_dim, stream)
+	y_huge := gsd_download_bf16_buf(d_y_huge, exl_rows * n_dim, stream)
+	mut y_expected := []f32{len: y_unit.len}
+	for i, v in y_huge {
+		assert is_finite_f32(v), 'exl3 mul24 huge activation produced non-finite at ${i}'
+		y_expected[i] = y_unit[i] * scale_huge
+	}
+	gsd_assert_parity(y_huge, y_expected, 0.02, 512.0, 'exl3_mul24_huge_act_linearity')
+
+	// 3. Full gpu_t5_encode_prompt with large T5-XXL-magnitude FFN/residual activations (>65504)
+	// and padded tokens [3, 5, 7, 1, 0, 0, 0, 0] vs CPU T5TextEncoder oracle.
+	th := 16
+	tinter := 32
+	tcfg := T5EncoderConfig{
+		variant:               't5_xxl'
+		hidden_size:           th
+		num_layers:            2
+		num_heads:             2
+		head_dim:              8
+		intermediate_size:     tinter
+		max_length:            8
+		vocab_size:            32
+		rms_eps:               f32(1e-6)
+		rel_bias_num_buckets:  8
+		rel_bias_max_distance: 16
+		eos_token_id:          1
+		pad_token_id:          0
+		weight_format:         .exl3
+	}
+	mut tgw := GpuModelWeights{
+		arch: .flux1
+	}
+	defer {
+		free_gpu_weights(mut tgw)
+	}
+	t_emb := gsd_rand(1701, tcfg.vocab_size * th, 50.0)
+	t_rel := gsd_rand(1702, tcfg.rel_bias_num_buckets * tcfg.num_heads, 0.5)
+	gsd_upload_bf16_vec(mut tgw, 'shared.weight', t_emb, [i64(tcfg.vocab_size), i64(th)], stream)
+	gsd_upload_bf16_vec(mut tgw, 'encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight',
+		t_rel, [i64(tcfg.rel_bias_num_buckets), i64(tcfg.num_heads)], stream)
+	mut tlayers := []T5LayerWeights{cap: 2}
+	for li in 0 .. 2 {
+		sd := u64(1800 + li * 40)
+		// Large ln2_w=120.0 pushes wi_0/wi_1 -> GeGLU product > 65,504 (real T5-XXL regime).
+		mut ln2_big := []f32{len: th, init: f32(120.0)}
+		lw := T5LayerWeights{
+			ln1_w:  gsd_ones(th)
+			q_w:    gsd_rand(sd + 1, th * th, 0.4)
+			k_w:    gsd_rand(sd + 2, th * th, 0.4)
+			v_w:    gsd_rand(sd + 3, th * th, 0.4)
+			o_w:    gsd_rand(sd + 4, th * th, 0.4)
+			ln2_w:  ln2_big
+			wi_0_w: gsd_rand(sd + 5, tinter * th, 0.6)
+			wi_1_w: gsd_rand(sd + 6, tinter * th, 0.6)
+			wo_w:   gsd_rand(sd + 7, th * tinter, 0.4)
+		}
+		tlayers << lw
+		bp := 'encoder.block.${li}'
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.layer_norm.weight', lw.ln1_w, [i64(th)], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.q.weight', lw.q_w, [
+			i64(th),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.k.weight', lw.k_w, [
+			i64(th),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.v.weight', lw.v_w, [
+			i64(th),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.o.weight', lw.o_w, [
+			i64(th),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.layer_norm.weight', lw.ln2_w, [i64(th)], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_0.weight', lw.wi_0_w, [
+			i64(tinter),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_1.weight', lw.wi_1_w, [
+			i64(tinter),
+			i64(th),
+		], stream)
+		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wo.weight', lw.wo_w, [
+			i64(th),
+			i64(tinter),
+		], stream)
+	}
+	t_fln := gsd_ones(th)
+	gsd_upload_bf16_vec(mut tgw, 'encoder.final_layer_norm.weight', t_fln, [i64(th)], stream)
+	t_enc := new_t5_encoder(tcfg, T5TextWeights{
+		token_emb:  t_emb
+		rel_bias:   t_rel
+		layers:     tlayers
+		final_ln_w: t_fln
+	}) or { panic(err) }
+	tok_ids_u32 := [u32(3), 5, 7, 1, 0, 0, 0, 0]
+	tok_ids_int := [3, 5, 7, 1, 0, 0, 0, 0]
+	t_ref := t_enc.forward_ids(tok_ids_u32, unsafe { &PromptEmbeddingPatch(nil) }) or {
+		panic(err)
+	}
+	t_gpu := gpu_t5_encode_prompt(mut tgw, &tcfg, tok_ids_int, unsafe { &PromptEmbeddingPatch(nil) },
+		'', unsafe { &int(d_nf) }, stream) or { panic(err) }
+	defer {
+		cuda.free_device(t_gpu.dev_ptr)
+	}
+	t_got := gsd_download_bf16_buf(t_gpu.dev_ptr, t_ref.hidden_states.len, stream)
+	for i, v in t_got {
+		assert is_finite_f32(v), 'gpu_t5_encode_prompt large-act non-finite at ${i}'
+	}
+	gsd_assert_parity(t_got, t_ref.hidden_states, 0.03, 0.2, 't5_xxl_large_act_padded')
+}

@@ -414,11 +414,23 @@ fn test_image_ops_canonical_schema_totality_and_bijection() {
 			'draw.stroke', 'draw.clone', 'draw.heal', 'draw.dodge_burn' {
 				diffusion.ImageOpItem{ op: spec.op, points: [f32(0.25), 0.25, 0.5, 0.5] }
 			}
+			'clean.content_aware_fill' {
+				diffusion.ImageOpItem{ op: spec.op, params: { 'patch_size': 3.0 } }
+			}
 			else {
 				diffusion.ImageOpItem{ op: spec.op }
 			}
 		}
-		batch_mask := if spec.op in ['comp.refine_mask', 'comp.pyramid_blend', 'comp.gradient_clone'] {
+		batch_mask := if spec.op in ['clean.content_aware_fill', 'clean.spot_heal'] {
+			mut hole := []u8{len: w * h}
+			for hy := 7; hy < 9; hy++ {
+				for hx := 7; hx < 9; hx++ {
+					hole[hy * w + hx] = 255
+				}
+			}
+			hole
+		} else if spec.op in ['comp.refine_mask', 'comp.pyramid_blend', 'comp.gradient_clone',
+			'mask.geodesic_feather'] {
 			[]u8{len: w * h, init: 255}
 		} else {
 			[]u8{}

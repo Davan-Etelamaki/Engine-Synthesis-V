@@ -98,8 +98,8 @@ fn exec_clean_filter_or_synth_op(op_name string, item ImageOpItem, rgba []u8, ma
 fn exec_synth_xform_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel []u8, cur_w int, cur_h int) !([]u8, []u8, int, int) {
 	match op_name {
 		'xform.mesh_warp' {
-			out_rgba := exec_mesh_warp_op(item, cur_rgba, cur_w, cur_h)!
-			return out_rgba, cur_sel, cur_w, cur_h
+			out_rgba, out_sel := exec_mesh_warp_op(item, cur_rgba, cur_sel, cur_w, cur_h)!
+			return out_rgba, out_sel, cur_w, cur_h
 		}
 		'xform.layout_crop' {
 			bw := param_f64(item.params, 'w', f64(cur_w) * 0.5)
@@ -172,8 +172,8 @@ fn exec_synth_xform_op(op_name string, item ImageOpItem, cur_rgba []u8, cur_sel 
 				}
 			}
 			if use_field {
-				out_rgba := exec_liquify_field_op(item, cur_rgba, cur_w, cur_h)!
-				return out_rgba, cur_sel, cur_w, cur_h
+				out_rgba, out_sel := exec_liquify_field_op(item, cur_rgba, cur_sel, cur_w, cur_h)!
+				return out_rgba, out_sel, cur_w, cur_h
 			}
 			mut strokes := item.strokes.clone()
 			if strokes.len == 0 {

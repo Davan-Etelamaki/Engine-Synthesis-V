@@ -131,3 +131,40 @@ fn test_validate_rescale_phi_bounds() {
 		assert rejected, 'expected reject for invalid rescale_phi=${bad_phi}'
 	}
 }
+
+fn test_edit_workflow_preserves_distilled_cfg_and_subtle_strength() {
+	// Distilled SD1.5/SDXL cfg_scale (1.8..2.5) and subtle strength (0.20..0.30) must NOT be clamped.
+	plan_distilled := build_edit_workflow_plan(ImageEditRequest{
+		base:      ImageGenRequest{
+			model:     'sdxl-lightning'
+			prompt:    'subtle lighting polish'
+			width:     1024
+			height:    1024
+			steps:     6
+			cfg_scale: f32(2.0)
+		}
+		image_b64: 'AAAA'
+		strength:  f32(0.22)
+	}, .sdxl) or { panic(err) }
+	assert math.abs(f64(plan_distilled.stages[0].cfg_scale) - 2.0) < 1e-6
+	assert math.abs(f64(plan_distilled.stages[0].denoise) - 0.22) < 1e-6
+	// Advisory edit_quantiles are still populated.
+	assert plan_distilled.edit_quantiles.strength_min > 0.0
+	assert plan_distilled.edit_quantiles.cfg_min > 0.0
+
+	// High CFG (8.5) and full strength (1.0) must also be preserved verbatim.
+	plan_hi := build_edit_workflow_plan(ImageEditRequest{
+		base:      ImageGenRequest{
+			model:     'sdxl-base'
+			prompt:    'strong recolor'
+			width:     1024
+			height:    1024
+			steps:     25
+			cfg_scale: f32(8.5)
+		}
+		image_b64: 'AAAA'
+		strength:  f32(1.0)
+	}, .sdxl) or { panic(err) }
+	assert math.abs(f64(plan_hi.stages[0].cfg_scale) - 8.5) < 1e-6
+	assert math.abs(f64(plan_hi.stages[0].denoise) - 1.0) < 1e-6
+}

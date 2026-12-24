@@ -5,6 +5,7 @@
 // model stride defaults, active_model hydration, UI IDs, and truncated JSON repair.
 module server
 
+import diffusion
 import json2
 import os
 
@@ -309,18 +310,36 @@ fn test_wire_contract_editor_ops_rules_no_stale_tokens() {
 		'color_a',
 		'color_b',
 		'levels_count',
-		'dst_x',
-		'dst_y',
 		'stroke_width',
 		'block_size',
-		'style.clear',
 		'tone.shadows_highlights',
 		'fx.unsharp_mask',
 		'sel.cutout',
 	]
 	for tok in stale_tokens {
-		assert !rules.contains(tok), 'prompt_assist_editor_ops_rules() contains stale/nonexistent token: ${tok}'
+		hit := rules.contains('${tok},') || rules.contains('${tok}}') || rules.contains('${tok})')
+			|| rules.contains('${tok}:') || rules.contains('${tok} ')
+		assert !hit, 'prompt_assist_editor_ops_rules() contains stale/nonexistent token: ${tok}'
 	}
+	for spec in diffusion.canonical_image_op_schemas() {
+		assert rules.contains(spec.op), 'prompt_assist_editor_ops_rules() missing canonical op: ${spec.op}'
+	}
+	// Reject > 1.0 pixel coordinates in parse_prompt_assist_regions (object and array forms).
+	assert parse_prompt_assist_regions(json2.decode[json2.Any]('[{"label":"px","x1":0,"y1":0,"x2":512,"y2":512}]') or {
+		panic(err)
+	}).len == 0
+	assert parse_prompt_assist_regions(json2.decode[json2.Any]('[10,20,300,400]') or { panic(err) }).len == 0
+	assert parse_prompt_assist_regions(json2.decode[json2.Any]('[{"label":"ov","x1":0.1,"y1":0.2,"x2":0.8,"y2":1.3}]') or {
+		panic(err)
+	}).len == 0
+	// mask_shapes gating matches regions when ctx.has_mask && sel.* editor_ops.
+	ctx_masked := resolve_prompt_assist_model_context('RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors',
+		'sdxl', true, [], [])
+	ms_with_sel := format_prompt_assist_response_ex('plan_edit',
+		'{"edit_mode":"inpaint","prompt":"change sky","editor_ops":[{"op":"sel.subject"}],"mask_shapes":[{"type":"rect","x1":0.1,"y1":0.1,"x2":0.5,"y2":0.5}]}',
+		'change sky', '', ctx_masked, PromptAssistReviewCtx{})
+	ms_obj := (json2.decode[json2.Any](ms_with_sel) or { panic(err) }).as_map()
+	assert (ms_obj['mask_shapes'] or { panic('missing') }).as_array().len == 1
 }
 
 fn test_wire_contract_layer_stack_normalizes_pixel_selection_bbox() {

@@ -737,7 +737,13 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 		if i > 0 {
 			recent_sb.write_u8(`,`)
 		}
-		recent_sb.write_string('{"timestamp_ms":${r.timestamp_ms},"prompt_tokens":${r.prompt_tokens},"completion_tokens":${r.completion_tokens},"ttft_ms":${r.ttft_ms:.3f},"decode_tps":${r.decode_tps:.3f},"finish_reason":${jstr(r.finish_reason)}}')
+		dec_ms := if r.completion_tokens > 0 && r.decode_tps > 0.0 {
+			f64(r.completion_tokens) * 1000.0 / r.decode_tps
+		} else {
+			0.0
+		}
+		lat_ms := sanitize_log_f64(r.ttft_ms + dec_ms)
+		recent_sb.write_string('{"timestamp_ms":${r.timestamp_ms},"prompt_tokens":${r.prompt_tokens},"completion_tokens":${r.completion_tokens},"ttft_ms":${r.ttft_ms:.3f},"decode_tps":${r.decode_tps:.3f},"latency_ms":${lat_ms:.3f},"finish_reason":${jstr(r.finish_reason)}}')
 	}
 	recent_sb.write_u8(`]`)
 	mut gm_cache := unsafe { cognition.global_mask_cache() }

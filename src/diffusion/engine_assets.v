@@ -249,24 +249,43 @@ pub fn (mut e DiffusionEngine) refresh_assets() !AssetRefreshReport {
 }
 
 fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name string) ! {
-	assets := e.residency.list_assets(role)
+	clean := name.trim_space()
+	if clean.len == 0 {
+		return
+	}
 	mut found_sz := u64(0)
 	mut found_path := ''
 	mut found := false
-	for a in assets {
-		base := a.name.all_before_last('.safetensors')
-		if a.name == name || base == name {
-			found_sz = a.size_bytes
-			found_path = a.path
-			found = true
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 1 {
+			_ = e.refresh_assets() or { AssetRefreshReport{} }
+		}
+		for a in e.residency.list_assets(role) {
+			base := a.name.all_before_last('.safetensors')
+			if a.name == clean || base == clean {
+				found_sz = a.size_bytes
+				found_path = a.path
+				found = true
+				break
+			}
+		}
+		if found {
 			break
 		}
 	}
 	if !found {
+		dir_configured := match role {
+			.lora { e.cfg.lora_dir.trim_space().len > 0 }
+			.controlnet { e.cfg.controlnet_dir.trim_space().len > 0 }
+			else { false }
+		}
+		if dir_configured {
+			return error('${role.str()} asset "${clean}" not found in configured directory after refresh')
+		}
 		return
 	}
 	if role == .lora && found_path.len > 0 && os.is_file(found_path) {
-		_ = inspect_lora_safetensors_header(found_path, name, e.active_arch, false)!
+		_ = inspect_lora_safetensors_header(found_path, clean, e.active_arch, false)!
 	}
 	spec := media.ComponentSpec{
 		id:          name
@@ -373,13 +392,15 @@ pub fn (e &DiffusionEngine) list_loras() []LoraInfo {
 		base := a.name.all_before_last('.safetensors')
 		cached := base in e.lora_lru || a.name in e.lora_lru || base in e.gpu_lora_cache
 			|| a.name in e.gpu_lora_cache
+		arch, triggers := inspect_lora_arch_and_triggers(a.path)
 		out << LoraInfo{
-			name:       base
-			arch:       classify_lora_arch(a.path)
-			path:       a.path
-			size_bytes: a.size_bytes
-			mtime_sec:  a.mtime_sec
-			cached:     cached
+			name:          base
+			arch:          arch
+			path:          a.path
+			size_bytes:    a.size_bytes
+			mtime_sec:     a.mtime_sec
+			cached:        cached
+			trigger_words: triggers
 		}
 	}
 	return out

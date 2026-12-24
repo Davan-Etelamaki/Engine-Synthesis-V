@@ -227,9 +227,9 @@ fn test_inspect_result_region_diff_overlay_sweep_and_canvas_epoch() {
 	assert 'changed_inside_mask_pct' in det_obj
 	assert 'changed_outside_mask_pct' in det_obj
 
-	// 2. run_upscale_detail increments canvas_epoch to canvas_v2.
+	// 2. run_upscale_detail increments canvas_epoch to canvas_v2 when output changes.
 	up := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
-		'{"scale":1.0,"sharpen_amount":0.5,"label":"Sharpen"}', epoch, 'req-vdiff-up', mut nil_ctx)
+		'{"scale":1.5,"sharpen_amount":0.5,"label":"Upscale"}', epoch, 'req-vdiff-up', mut nil_ctx)
 	assert up.ok
 	assert sess.canvas_epoch == 2
 	up_obj := vdiff_decode_obj(up.result_json)
@@ -589,4 +589,41 @@ fn test_inspect_result_grid_and_analyze_image_region_live_wiring() {
 	assert schemas.contains('"grid_step"')
 	assert schemas.contains('"sample_point"')
 	assert schemas.contains('"sample_radius"')
+
+	// 4. Alpha-only cutout edit must NOT be flagged is_noop:true, and overlay must highlight it.
+	mut after_cutout := base_rgba.clone()
+	for y := 0; y < 20; y++ {
+		for x := 0; x < 20; x++ {
+			after_cutout[(y * w + x) * 4 + 3] = 0
+		}
+	}
+	adiff := compute_agent_pixel_diff(base_rgba, after_cutout, []u8{}, w, h)
+	assert adiff.valid && !adiff.is_noop && adiff.changed_pixels == 400
+	ov_b64 := render_agent_diff_overlay_b64(base_rgba, after_cutout, w, h)
+	assert ov_b64.len > 0
+
+	// 5. inspect_result decodes target_rgba on staged layers (emitting fit_critic),
+	// only resets edits_since_inspect when inspecting latest working layer, and
+	// uses canvas-space labels on crop-mode grids.
+	_ = sess.stage_layer('Cutout', 'image', after_cutout, w, h, 'base') or { panic(err) }
+	sess.edits_since_inspect = 2
+	sess.canvas_epoch = 1
+	sess.stale_tracker.mark_mutated(1)
+	ir_old := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"base"}',
+		epoch, 'req-ir-old', mut nil_ctx)
+	assert ir_old.ok && sess.edits_since_inspect == 2
+	ir_latest := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"S1"}',
+		epoch, 'req-ir-latest', mut nil_ctx)
+	assert ir_latest.ok && sess.edits_since_inspect == 0
+	assert ir_latest.result_json.contains('"fit_critic":')
+
+	// Crop-mode grid produces canvas-space labels different from [0..1] labels.
+	crop_grid := draw_agent_coord_grid_rgba_bounds(base_rgba, w, h, 0.5, 0.2, 0.4, 0.8, 0.9)
+	unit_grid := draw_agent_coord_grid_rgba(base_rgba, w, h, 0.5)
+	assert crop_grid != unit_grid
+
+	// Out-of-range sample_radius fails closed.
+	an_bad_rad := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"sample_point":[0.5,0.5],"sample_radius":9}', epoch, 'req-an-rad', mut nil_ctx)
+	assert !an_bad_rad.ok && an_bad_rad.error_code == 'invalid_sample_point'
 }

@@ -69,12 +69,13 @@ pub:
 
 pub struct LoraInfo {
 pub:
-	name       string
-	arch       string = 'unknown'
-	path       string
-	size_bytes u64
-	mtime_sec  i64
-	cached     bool
+	name          string
+	arch          string = 'unknown'
+	path          string
+	size_bytes    u64
+	mtime_sec     i64
+	cached        bool
+	trigger_words []string
 }
 
 pub struct EmbeddingInfo {

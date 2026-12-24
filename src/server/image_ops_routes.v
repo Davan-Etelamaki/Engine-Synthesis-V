@@ -232,8 +232,212 @@ fn find_canonical_server_op_numeric_params(op_name string) []string {
 	return []string{}
 }
 
+fn parse_liquify_stroke_kind(v json2.Any) !f32 {
+	if json_is_numeric(v) {
+		fv := v.f64()
+		if math.is_nan(fv) || math.is_inf(fv, 0) {
+			return error('stroke kind must be finite')
+		}
+		return f32(fv)
+	}
+	if v is string {
+		return match v.str().trim_space().to_lower() {
+			'', 'push', 'warp' { f32(0.0) }
+			'bloat' { f32(1.0) }
+			'pinch', 'pucker' { f32(2.0) }
+			'swirl', 'twirl', 'twirl_cw' { f32(3.0) }
+			'reconstruct' { f32(4.0) }
+			'twirl_ccw' { f32(5.0) }
+			else { return error('unsupported liquify stroke kind: ${v.str()}') }
+		}
+	}
+	return error('stroke kind must be a string or number')
+}
+
+fn parse_opt_finite_f64(m map[string]json2.Any, keys []string, fallback f64) !f64 {
+	for k in keys {
+		if v := m[k] {
+			if v is json2.Null {
+				continue
+			}
+			if !json_is_numeric(v) {
+				return error('field "${k}" must be numeric')
+			}
+			fv := v.f64()
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return error('field "${k}" must be finite')
+			}
+			return fv
+		}
+	}
+	return fallback
+}
+
+fn parse_liquify_strokes_any(any json2.Any, img_w int, img_h int) ![]f32 {
+	if any is json2.Null {
+		return []f32{}
+	}
+	if any !is []json2.Any {
+		return error('strokes must be an array')
+	}
+	arr := any.as_array()
+	if arr.len == 0 {
+		return []f32{}
+	}
+	if arr[0] !is map[string]json2.Any {
+		return parse_flat_f32_array(any)
+	}
+	min_dim := if img_w < img_h { img_w } else { img_h }
+	mut out := []f32{cap: arr.len * 7}
+	for elem in arr {
+		if elem !is map[string]json2.Any {
+			return error('strokes array cannot mix objects and non-objects')
+		}
+		sm := elem.as_map()
+		mut kind := f32(0.0)
+		for kk in ['kind', 'mode', 'type'] {
+			if kv := sm[kk] {
+				if kv !is json2.Null {
+					kind = parse_liquify_stroke_kind(kv)!
+					break
+				}
+			}
+		}
+		mut rad := parse_opt_finite_f64(sm, ['radius', 'r'], 0.15)!
+		if rad > 0.0 && rad <= 1.0 && min_dim > 1 {
+			rad *= f64(min_dim)
+		}
+		strength := parse_opt_finite_f64(sm, ['strength', 'rate', 'pressure'], 0.5)!
+		if pv := sm['points'] {
+			if pv !is json2.Null {
+				pts := parse_flat_f32_array(pv)!
+				if pts.len < 2 || pts.len % 2 != 0 {
+					return error('stroke "points" must have >= 2 numeric coordinates (even count)')
+				}
+				mut is_norm := img_w > 1 && img_h > 1
+				for coord in pts {
+					if coord < 0.0 || coord > 1.0 {
+						is_norm = false
+						break
+					}
+				}
+				sx := if is_norm { f32(img_w) } else { f32(1.0) }
+				sy := if is_norm { f32(img_h) } else { f32(1.0) }
+				if pts.len == 2 {
+					mut dx := parse_opt_finite_f64(sm, ['dx'], 0.0)!
+					mut dy := parse_opt_finite_f64(sm, ['dy'], 0.0)!
+					if is_norm && math.abs(dx) <= 1.0 && math.abs(dy) <= 1.0 {
+						dx *= f64(img_w)
+						dy *= f64(img_h)
+					}
+					out << [kind, pts[0] * sx, pts[1] * sy, f32(dx), f32(dy), f32(rad), f32(strength)]
+				} else {
+					n_pts := pts.len / 2
+					for i := 0; i < n_pts - 1; i++ {
+						cx := pts[i * 2] * sx
+						cy := pts[i * 2 + 1] * sy
+						nx := pts[(i + 1) * 2] * sx
+						ny := pts[(i + 1) * 2 + 1] * sy
+						out << [kind, cx, cy, nx - cx, ny - cy, f32(rad), f32(strength)]
+					}
+				}
+				continue
+			}
+		}
+		has_x := ('cx' in sm && sm['cx'] or { json2.Null{} } !is json2.Null)
+			|| ('x' in sm && sm['x'] or { json2.Null{} } !is json2.Null)
+		has_y := ('cy' in sm && sm['cy'] or { json2.Null{} } !is json2.Null)
+			|| ('y' in sm && sm['y'] or { json2.Null{} } !is json2.Null)
+		if !has_x || !has_y {
+			return error('stroke object requires "points" or "cx"/"cy" ("x"/"y")')
+		}
+		mut cx := parse_opt_finite_f64(sm, ['cx', 'x'], 0.0)!
+		mut cy := parse_opt_finite_f64(sm, ['cy', 'y'], 0.0)!
+		mut dx := parse_opt_finite_f64(sm, ['dx'], 0.0)!
+		mut dy := parse_opt_finite_f64(sm, ['dy'], 0.0)!
+		if ('x2' in sm || 'y2' in sm) && 'dx' !in sm && 'dy' !in sm {
+			x2 := parse_opt_finite_f64(sm, ['x2'], cx)!
+			y2 := parse_opt_finite_f64(sm, ['y2'], cy)!
+			dx = x2 - cx
+			dy = y2 - cy
+		}
+		if img_w > 1 && img_h > 1 && cx >= 0.0 && cx <= 1.0 && cy >= 0.0 && cy <= 1.0
+			&& math.abs(dx) <= 1.0 && math.abs(dy) <= 1.0 {
+			cx *= f64(img_w)
+			cy *= f64(img_h)
+			dx *= f64(img_w)
+			dy *= f64(img_h)
+		}
+		out << [kind, f32(cx), f32(cy), f32(dx), f32(dy), f32(rad), f32(strength)]
+	}
+	return out
+}
+
+fn parse_gradient_stops_any(any json2.Any) ![]f32 {
+	if any is json2.Null {
+		return []f32{}
+	}
+	if any !is []json2.Any {
+		return error('stops must be an array')
+	}
+	arr := any.as_array()
+	if arr.len == 0 {
+		return []f32{}
+	}
+	if arr[0] !is map[string]json2.Any {
+		return parse_flat_f32_array(any)
+	}
+	mut out := []f32{cap: arr.len * 5}
+	for elem in arr {
+		if elem !is map[string]json2.Any {
+			return error('stops array cannot mix objects and non-objects')
+		}
+		em := elem.as_map()
+		has_pos := ('pos' in em && em['pos'] or { json2.Null{} } !is json2.Null)
+			|| ('offset' in em && em['offset'] or { json2.Null{} } !is json2.Null)
+			|| ('t' in em && em['t'] or { json2.Null{} } !is json2.Null)
+			|| ('position' in em && em['position'] or { json2.Null{} } !is json2.Null)
+		if !has_pos {
+			return error('gradient stop object requires "pos" or "offset"')
+		}
+		pos := parse_opt_finite_f64(em, ['pos', 'offset', 't', 'position'], 0.0)!
+		mut c := [f32(0.0), 0.0, 0.0, 255.0]!
+		if cv := em['color'] {
+			if cv !is json2.Null {
+				c = parse_color4_any(cv, c)!
+			}
+		} else if ('r' in em) && ('g' in em) && ('b' in em) {
+			rv := parse_opt_finite_f64(em, ['r'], 0.0)!
+			gv := parse_opt_finite_f64(em, ['g'], 0.0)!
+			bv := parse_opt_finite_f64(em, ['b'], 0.0)!
+			av := parse_opt_finite_f64(em, ['a'], 255.0)!
+			if rv < 0.0 || rv > 255.0 || gv < 0.0 || gv > 255.0 || bv < 0.0 || bv > 255.0
+				|| av < 0.0 || av > 255.0 {
+				return error('gradient stop r/g/b/a must be in [0, 255]')
+			}
+			c = [f32(rv), f32(gv), f32(bv), f32(av)]!
+			max_c := math.max(rv, math.max(gv, bv))
+			has_frac := (rv > 0.0 && rv < 1.0) || (gv > 0.0 && gv < 1.0)
+				|| (bv > 0.0 && bv < 1.0) || ('a' in em && av > 0.0 && av < 1.0)
+			if max_c <= 1.0 && has_frac {
+				c[0] *= 255.0
+				c[1] *= 255.0
+				c[2] *= 255.0
+				if 'a' in em {
+					c[3] *= 255.0
+				}
+			}
+		} else {
+			return error('gradient stop object requires "color" or "r"/"g"/"b"')
+		}
+		out << [f32(pos), c[0], c[1], c[2], c[3]]
+	}
+	return out
+}
+
 fn is_op_bool_flag_param(key string) bool {
-	return key in ['monochrome', 'flip_h', 'flip_v', 'mixed_gradient', 'variance_mode']
+	return key in ['monochrome', 'flip_h', 'flip_v', 'mixed_gradient', 'variance_mode',
+		'color_adapt', 'field', 'freq_sep', 'normalized', 'pixel', 'pixels']
 }
 
 fn insert_op_numeric_param(mut params map[string]f64, k string, val json2.Any, numeric_params []string) ! {
@@ -363,12 +567,12 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 		[]f32{}
 	}
 	strokes := if sv := lookup_op_field(p_map, a_map, m, 'strokes') {
-		parse_flat_f32_array(sv)!
+		parse_liquify_strokes_any(sv, img_w, img_h)!
 	} else {
 		[]f32{}
 	}
 	stops := if stv := lookup_op_field(p_map, a_map, m, 'stops') {
-		parse_flat_f32_array(stv)!
+		parse_gradient_stops_any(stv)!
 	} else {
 		[]f32{}
 	}

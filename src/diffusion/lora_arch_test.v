@@ -22,7 +22,8 @@ fn make_lora_arch_tmp_dir(tag string) string {
 fn write_arch_test_safetensors(path string, metadata map[string]string, tensors []ArchTestTensorSpec) {
 	mut meta_parts := []string{}
 	for k, v in metadata {
-		meta_parts << '"${k}":"${v}"'
+		esc_v := v.replace('\\', '\\\\').replace('"', '\\"')
+		meta_parts << '"${k}":"${esc_v}"'
 	}
 	mut entries := []string{}
 	if meta_parts.len > 0 {
@@ -339,4 +340,150 @@ fn test_validate_lora_arch_and_dims_rejects_mismatches() {
 		assert err.msg().contains('(4096->4096)')
 	}
 	assert dim_rej
+
+	// Matching EXL3 backbone passes, mismatched EXL3 backbone fails closed.
+	mut bb_exl3_ok := GpuModelWeights{
+		exl3_layers: {
+			'single_blocks.0.attn.to_k': GpuExl3Layer{
+				name:         'single_blocks.0.attn.to_k'
+				in_features:  3072
+				out_features: 3072
+			}
+		}
+	}
+	validate_lora_arch_and_dims('nsfw_flux', flux_p, &parsed_flux, .flux1, &bb_exl3_ok) or {
+		panic('expected matching EXL3 backbone to pass: ${err}')
+	}
+	mut bb_exl3_bad := GpuModelWeights{
+		exl3_layers: {
+			'single_blocks.0.attn.to_k': GpuExl3Layer{
+				name:         'single_blocks.0.attn.to_k'
+				in_features:  4096
+				out_features: 4096
+			}
+		}
+	}
+	mut exl3_rej := false
+	validate_lora_arch_and_dims('nsfw_flux', flux_p, &parsed_flux, .flux1, &bb_exl3_bad) or {
+		exl3_rej = true
+		assert err.msg().contains('EXL3 backbone')
+	}
+	assert exl3_rej
+}
+
+fn test_classify_sd35_flux2_tightened_qwen_triggers_and_dtype_guard() {
+	dir := os.join_path(os.temp_dir(), 'esv_lora_arch_ext_${os.getpid()}')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// SD3.5 detection via joint_blocks / context_block / x_block / dim=1536 & 2432.
+	sd35_jb := os.join_path(dir, 'sd35_jb.safetensors')
+	write_arch_test_safetensors(sd35_jb, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'diffusion_model.joint_blocks.0.context_block.attn.qkv.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(16), i64(2432)]
+		},
+		ArchTestTensorSpec{
+			name:  'diffusion_model.joint_blocks.0.context_block.attn.qkv.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(2432), i64(16)]
+		},
+	])
+	assert classify_lora_arch(sd35_jb) == 'sd35'
+
+	sd35_med := os.join_path(dir, 'sd35_med.safetensors')
+	write_arch_test_safetensors(sd35_med, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.attn.to_q.lora_A.weight'
+			dtype: 'F16'
+			shape: [i64(8), i64(1536)]
+		},
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.attn.to_q.lora_B.weight'
+			dtype: 'F16'
+			shape: [i64(1536), i64(8)]
+		},
+	])
+	assert classify_lora_arch(sd35_med) == 'sd35'
+
+	// Tightened Qwen: transformer.* with dim=4096 but NO img_mlp/txt_mlp/img_mod/txt_mod
+	// must NOT misclassify as qwen_image_21.
+	non_qwen_4096 := os.join_path(dir, 'non_qwen_4096.safetensors')
+	write_arch_test_safetensors(non_qwen_4096, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.attn.to_q.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(4096)]
+		},
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.attn.to_q.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(4096), i64(8)]
+		},
+	])
+	assert classify_lora_arch(non_qwen_4096) != 'qwen_image_21'
+
+	// FLUX.2 detection & compatibility.
+	flux2_p := os.join_path(dir, 'flux2.safetensors')
+	write_arch_test_safetensors(flux2_p, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'double_blocks.0.img_attn.qkv.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(16), i64(6144)]
+		},
+		ArchTestTensorSpec{
+			name:  'double_blocks.0.img_attn.qkv.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(6144), i64(16)]
+		},
+	])
+	assert classify_lora_arch(flux2_p) == 'flux2'
+	assert is_lora_arch_compatible('flux2', .flux2)
+	assert !is_lora_arch_compatible('flux2', .flux1)
+	assert is_lora_arch_compatible('flux1', .flux2)
+	assert is_lora_arch_compatible('sd35', .sd35)
+
+	// Supported vs unsupported LoRA tensor dtype validation.
+	assert validate_lora_tensor_dtype_supported('BF16', 'k')! == 'BF16'
+	assert validate_lora_tensor_dtype_supported('F16', 'k')! == 'F16'
+	assert validate_lora_tensor_dtype_supported('F32', 'k')! == 'F32'
+	mut bad_dt_rej := false
+	_ = validate_lora_tensor_dtype_supported('F8_E4M3', 'k') or {
+		bad_dt_rej = true
+		''
+	}
+	assert bad_dt_rej
+
+	// Per-arch real total_blocks mapping.
+	assert arch_lora_total_blocks(.qwen_image_21, 'transformer_blocks.10.attn.to_q') == 60
+	assert arch_lora_total_blocks(.flux1, 'double_blocks.2.img_attn.qkv') == 19
+	assert arch_lora_total_blocks(.flux1, 'single_blocks.12.linear1') == 38
+	assert arch_lora_total_blocks(.sd35, 'joint_blocks.5.x_block.attn.qkv') == 38
+	assert arch_lora_total_blocks(.sdxl, 'down_blocks.1.attentions.0.to_q') == 3
+	assert arch_lora_total_blocks(.sd15, 'up_blocks.2.attentions.0.to_q') == 4
+
+	// Trigger words extraction from __metadata__ (modelspec.trigger_phrase, trigger_word, ss_tag_frequency).
+	trig_p := os.join_path(dir, 'trig_lora.safetensors')
+	write_arch_test_safetensors(trig_p, {
+		'modelspec.trigger_phrase': 'neon cyber, retro glow'
+		'trigger_word':             'Neon Cyber, chrome_visor'
+		'ss_tag_frequency':         '{"10_ds":{"chrome_visor":5,"cyber_city":42,"night_rain":18}}'
+	}, [
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.img_mlp.net.0.proj.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(4), i64(16)]
+		},
+		ArchTestTensorSpec{
+			name:  'transformer.transformer_blocks.0.img_mlp.net.0.proj.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(16), i64(4)]
+		},
+	])
+	arch_t, trigs := inspect_lora_arch_and_triggers(trig_p)
+	assert arch_t == 'qwen_image_21'
+	assert trigs == ['neon cyber', 'retro glow', 'chrome_visor', 'cyber_city', 'night_rain']
 }

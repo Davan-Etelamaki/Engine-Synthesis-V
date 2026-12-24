@@ -305,3 +305,107 @@ fn test_bezier_mesh_warp_identity_and_corner_accuracy() {
 	mir_r := int(flipped[(16 * w + 27) * 4])
 	assert math.abs(f64(mir_r) - 32.0) <= 8.0, 'expected mirrored R~32 at x=27, got ${mir_r}'
 }
+
+fn test_mesh_warp_and_liquify_field_warp_active_selection() {
+	w := 32
+	h := 32
+	mut src := []u8{len: w * h * 4, init: 200}
+	mut sel := []u8{len: w * h}
+	for y := 10; y < 22; y++ {
+		for x := 8; x < 16; x++ {
+			sel[y * w + x] = 255
+		}
+	}
+	// 1. xform.mesh_warp with +4px horizontal shift must shift selection right by ~4px.
+	id_grid := bezier_identity_grid(f64(w), f64(h))
+	mut pts := []f32{cap: 32}
+	for p in id_grid {
+		pts << f32(p.x + 4.0)
+		pts << f32(p.y)
+	}
+	res_m := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		width:     w
+		height:    h
+		selection: sel
+		ops:       [ImageOpItem{ op: 'xform.mesh_warp', points: pts, params: { 'subdiv': 8.0 } }]
+	})
+	assert res_m.ok, res_m.error_reason
+	assert res_m.selection.len == w * h
+	// Original x=9 was selected (255), shifted right by 4 -> x=13..19 selected, x=8 unselected.
+	assert res_m.selection[16 * w + 8] == 0
+	assert res_m.selection[16 * w + 17] >= 200
+
+	// 2. xform.liquify field path must warp active selection.
+	res_l := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		width:     w
+		height:    h
+		selection: sel
+		ops:       [
+			ImageOpItem{
+				op:      'xform.liquify'
+				mode:    'field'
+				strokes: [f32(0), 15, 16, 6, 0, 10, 0.8]
+			},
+		]
+	})
+	assert res_l.ok, res_l.error_reason
+	assert res_l.selection.len == w * h
+	assert res_l.selection != sel, 'expected liquify field to warp active selection'
+	assert res_l.selection[16 * w + 17] > 100
+}
+
+fn test_clean_fill_and_spot_heal_fail_closed_and_spot_heal_radius_hardness() {
+	w := 32
+	h := 32
+	mut img := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			o := (y * w + x) * 4
+			img[o], img[o + 1], img[o + 2], img[o + 3] = 180, 180, 180, 255
+		}
+	}
+	// Fail closed when no active selection mask.
+	res_caf := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba: img, width: w, height: h
+		ops: [ImageOpItem{ op: 'clean.content_aware_fill' }]
+	})
+	assert !res_caf.ok && res_caf.error_reason.contains('requires active selection mask')
+
+	res_sh := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba: img, width: w, height: h
+		ops: [ImageOpItem{ op: 'clean.spot_heal' }]
+	})
+	assert !res_sh.ok && res_sh.error_reason.contains('requires active selection mask')
+
+	// Paint a dark 6x6 blemish at [13..19, 13..19], select only inner 2x2 [15..17, 15..17].
+	for y := 13; y < 19; y++ {
+		for x := 13; x < 19; x++ {
+			o := (y * w + x) * 4
+			img[o], img[o + 1], img[o + 2] = 10, 10, 10
+		}
+	}
+	mut small_sel := []u8{len: w * h}
+	for y := 15; y < 17; y++ {
+		for x := 15; x < 17; x++ {
+			small_sel[y * w + x] = 255
+		}
+	}
+	// With radius=3, dilated hole covers the dark ring so pixel (14,14) is healed toward 180.
+	res_rad := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba: img, width: w, height: h, selection: small_sel
+		ops: [ImageOpItem{ op: 'clean.spot_heal', params: { 'radius': 3.0, 'hardness': 1.0 } }]
+	})
+	assert res_rad.ok, res_rad.error_reason
+	assert res_rad.rgba[(14 * w + 14) * 4] > 120, 'expected radius=3 to expand heal into (14,14)'
+
+	// With hardness=0.1, feathered blend at edge (13,13) is strictly softer than hardness=1.0.
+	res_soft := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba: img, width: w, height: h, selection: small_sel
+		ops: [ImageOpItem{ op: 'clean.spot_heal', params: { 'radius': 3.0, 'hardness': 0.1 } }]
+	})
+	assert res_soft.ok, res_soft.error_reason
+	assert res_soft.rgba != res_rad.rgba
+	assert res_soft.rgba[(13 * w + 13) * 4] < res_rad.rgba[(13 * w + 13) * 4]
+}

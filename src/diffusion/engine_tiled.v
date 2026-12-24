@@ -395,6 +395,9 @@ fn bind_qwen_control_lora(mut eng DiffusionEngine, mut active_rt GpuQwenImageRun
 			}
 			a_buf := gw.dense_tensors[pair.down_key] or { continue }
 			b_buf := gw.dense_tensors[pair.up_key] or { continue }
+			if !is_bf16_dtype(a_buf.dtype) || !is_bf16_dtype(b_buf.dtype) {
+				return error('Control-LoRA ${spec.name} tensor ${pair.target_key} must be BF16 in gpu_lora_cache (got ${a_buf.dtype}/${b_buf.dtype})')
+			}
 			mapped_key := remap_lora_key(pair.target_key, arch)
 			ad := GpuLoraAdapter{
 				a_mat:          a_buf.dev_ptr
@@ -402,7 +405,7 @@ fn bind_qwen_control_lora(mut eng DiffusionEngine, mut active_rt GpuQwenImageRun
 				in_dim:         pair.in_dim
 				out_dim:        pair.out_dim
 				rank:           pair.rank
-				scale:          pair.alpha / f32(pair.rank) * spec.scale
+				scale:          pair.scale * spec.scale
 				tmp_rank:       unsafe { &f32(shared_tmp) }
 				tmp_rank_bytes: max_tmp_bytes
 			}

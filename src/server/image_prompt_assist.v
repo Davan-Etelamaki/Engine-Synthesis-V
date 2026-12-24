@@ -831,7 +831,8 @@ fn format_prompt_assist_response_typed(action string, raw_content string, fallba
 				false
 			} else if has_satisfied {
 				raw_satisfied
-			} else if !got_prompt && regions.len == 0 && comp_ops.len == 0 && editor_ops.len == 0 {
+			} else if !got_prompt && regions.len == 0 && top_mask_shapes.len == 0
+				&& comp_ops.len == 0 && editor_ops.len == 0 {
 				true
 			} else {
 				false
@@ -865,7 +866,8 @@ fn format_prompt_assist_response_typed(action string, raw_content string, fallba
 		''
 	}
 	csi_out := if action in ['plan_edit', 'review_edit'] { cur_step_idx } else { 0 }
-	ms_json := if action in ['plan_edit', 'review_edit'] && !ctx.has_mask {
+	ms_json := if action in ['plan_edit', 'review_edit']
+		&& (!ctx.has_mask || editor_ops_has_sel(editor_ops)) {
 		format_mask_shapes_json(top_mask_shapes)
 	} else {
 		''

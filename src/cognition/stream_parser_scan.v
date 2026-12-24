@@ -622,6 +622,21 @@ fn extract_mistral_v15_name(header string) string {
 	return base.trim_space()
 }
 
+// Extract Mistral v15 `[CALL_ID]<id>` when present and a valid 9-char ASCII alphanumeric ID.
+fn extract_mistral_v15_call_id(header string) string {
+	cid := header.index('[CALL_ID]') or { return '' }
+	raw_id := header[cid + 9..].trim_space()
+	if raw_id.len != 9 {
+		return ''
+	}
+	for ch in raw_id {
+		if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)) {
+			return ''
+		}
+	}
+	return raw_id
+}
+
 // Mistral v15 tool names are single identifiers (e.g. `get_weather`, `functions.bash`).
 // Prose, whitespace, or punctuation in the header means the model emitted a malformed
 // `[TOOL_CALLS]` marker and must not be parsed as a real call or leaked as content.
@@ -938,12 +953,12 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 			chunk, next_i, closed := scan_json_str_chunk(s, p.json_tc_pos, limit)
 			if chunk.len > 0 {
 				p.json_tc_str_emitted = true
-				out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: p.json_tc_name, arg_key: p.json_tc_key, arg_delta: chunk } }
+				out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, id: p.tool_call_id, name: p.json_tc_name, arg_key: p.json_tc_key, arg_delta: chunk } }
 			}
 			p.json_tc_pos = next_i
 			if closed {
 				if !p.json_tc_str_emitted && chunk.len == 0 {
-					out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: p.json_tc_name, arg_key: p.json_tc_key, arg_delta: '""', is_raw_json: true } }
+					out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, id: p.tool_call_id, name: p.json_tc_name, arg_key: p.json_tc_key, arg_delta: '""', is_raw_json: true } }
 				}
 				p.json_tc_in_str, p.json_tc_str_emitted, p.json_tc_key = false, false, ''
 				continue
@@ -968,11 +983,11 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 			if !vok { p.json_tc_pos = pos; return }
 			p.json_tc_pos = ep
 			if !p.json_tc_started && fn_name.len > 0 {
-				p.json_tc_started, p.json_tc_name = true, fn_name
-				out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: fn_name, is_start: true } }
+				p.json_tc_name = fn_name
 			}
-		} else if !p.json_tc_in_args && (key == 'arguments' || key == 'parameters') && p.json_tc_started && s[vp] == `{` {
-			p.json_tc_in_args, p.json_tc_pos = true, vp + 1
+		} else if !p.json_tc_in_args && (key == 'arguments' || key == 'parameters') && p.json_tc_name.len > 0 && s[vp] == `{` {
+			p.json_tc_started, p.json_tc_in_args, p.json_tc_pos = true, true, vp + 1
+			out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, id: p.tool_call_id, name: p.json_tc_name, is_start: true } }
 		} else if p.json_tc_in_args && s[vp] == `"` {
 			p.json_tc_key, p.json_tc_in_str, p.json_tc_str_emitted, p.json_tc_pos = key, true, false, vp + 1
 		} else if p.json_tc_in_args {
@@ -983,6 +998,7 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
 						index:       p.tool_call_index
+						id:          p.tool_call_id
 						name:        p.json_tc_name
 						arg_key:     key
 						arg_delta:   raw_val

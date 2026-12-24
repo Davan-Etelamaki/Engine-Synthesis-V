@@ -11,7 +11,7 @@ import net
 import net.http
 import sync
 
-const agent_op_cache_default_budget_bytes = i64(16) * 1024 * 1024
+const agent_op_cache_default_budget_bytes = i64(32) * 1024 * 1024
 const agent_sse_ring_capacity = 300
 const agent_repair_max_verify_evals = 12
 const agent_repair_max_fixed_lines = 5
@@ -88,6 +88,14 @@ fn (mut c AgentOpCache) get(key [2]u64, current_ids []string) ?(AgentOpCacheEntr
 	kh := op_key_hex(key)
 	if ent := c.entries[kh] {
 		c.hits++
+		// Refresh LRU order so recently accessed entries are evicted last.
+		for i, k in c.order {
+			if k == kh {
+				c.order.delete(i)
+				c.order << kh
+				break
+			}
+		}
 		renamed_id := if ent.result_id_idx > 0 && int(ent.result_id_idx) <= current_ids.len {
 			current_ids[int(ent.result_id_idx) - 1]
 		} else {
@@ -176,37 +184,59 @@ fn build_alpha_equiv_ops_key(src_rgba []u8, w int, h int, mask_b64 string, paren
 // Isolated transaction savepoint decoupled from user-visible undo/redo stacks.
 struct AgentSavepoint {
 pub:
-	canvas_epoch       int
-	staged_len         int
-	staged_bytes       i64
-	staged_seq         int
-	selection_b64      string
-	selection_coverage f64
-	mask_b64           string
+	canvas_epoch        int
+	staged              []ImageAgentStagedLayer
+	staged_bytes        i64
+	staged_seq          int
+	selection_b64       string
+	selection_coverage  f64
+	mask_b64            string
+	edits_since_inspect int
+	turns_since_inspect int
+	diffusion_calls     int
+	verify_debt         AgentVerifyDebtState
+	stale_tracker       AgentStaleRenderTracker
+	seen_mutating_calls map[string]bool
 }
 
 fn capture_agent_savepoint(s &ImageAgentSession) AgentSavepoint {
 	return AgentSavepoint{
-		canvas_epoch:       s.canvas_epoch
-		staged_len:         s.staged.len
-		staged_bytes:       s.staged_bytes
-		staged_seq:         s.staged_seq
-		selection_b64:      s.selection_b64
-		selection_coverage: s.selection_coverage
-		mask_b64:           s.mask_b64
+		canvas_epoch:        s.canvas_epoch
+		staged:              s.staged.clone()
+		staged_bytes:        s.staged_bytes
+		staged_seq:          s.staged_seq
+		selection_b64:       s.selection_b64
+		selection_coverage:  s.selection_coverage
+		mask_b64:            s.mask_b64
+		edits_since_inspect: s.edits_since_inspect
+		turns_since_inspect: s.turns_since_inspect
+		diffusion_calls:     s.diffusion_calls
+		verify_debt:         AgentVerifyDebtState{
+			entries:       s.verify_debt.entries.clone()
+			refusal_count: s.verify_debt.refusal_count
+		}
+		stale_tracker:       s.stale_tracker
+		seen_mutating_calls: s.seen_mutating_calls.clone()
 	}
 }
 
 fn restore_agent_savepoint(mut s ImageAgentSession, sp AgentSavepoint) {
 	s.canvas_epoch = sp.canvas_epoch
-	if sp.staged_len >= 0 && sp.staged_len <= s.staged.len {
-		s.staged = s.staged[..sp.staged_len].clone()
-	}
+	s.staged = sp.staged.clone()
 	s.staged_bytes = sp.staged_bytes
 	s.staged_seq = sp.staged_seq
 	s.selection_b64 = sp.selection_b64
 	s.selection_coverage = sp.selection_coverage
 	s.mask_b64 = sp.mask_b64
+	s.edits_since_inspect = sp.edits_since_inspect
+	s.turns_since_inspect = sp.turns_since_inspect
+	s.diffusion_calls = sp.diffusion_calls
+	s.verify_debt = AgentVerifyDebtState{
+		entries:       sp.verify_debt.entries.clone()
+		refusal_count: sp.verify_debt.refusal_count
+	}
+	s.stale_tracker = sp.stale_tracker
+	s.seen_mutating_calls = sp.seen_mutating_calls.clone()
 }
 
 // Stale-render and stale-export revision tracker.
@@ -321,6 +351,28 @@ fn is_strict_json_number_str(raw string) bool {
 	return i == s.len
 }
 
+fn repaired_op_has_valid_target_params(cand map[string]json2.Any, rewritten string, num_params []string) bool {
+	if rewritten in ['tone.desaturate', 'sel.subject', 'sel.modify'] || num_params.len == 0 {
+		return true
+	}
+	for k, _ in cand {
+		if k in num_params || k in ['mode', 'color', 'color2', 'mask_b_b64', 'region', 'shape',
+			'points'] {
+			return true
+		}
+	}
+	if pv := cand['params'] {
+		if pv is map[string]json2.Any {
+			for pk, _ in pv.as_map() {
+				if pk in num_params {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 fn repair_agent_ops_on_scratch(raw_ops []json2.Any, w int, h int) AgentOpRepairResult {
 	if raw_ops.len == 0 || w <= 0 || h <= 0 {
 		return AgentOpRepairResult{}
@@ -365,6 +417,12 @@ fn repair_agent_ops_on_scratch(raw_ops []json2.Any, w int, h int) AgentOpRepairR
 			}
 		}
 		if !mutated {
+			out_items << item
+			continue
+		}
+		// Reject synonym rewrites whose parameters do not match any parameter of the target op
+		// (prevents no-op hints like brightness(amount=0.2) -> tone.levels).
+		if rewritten != orig_op && !repaired_op_has_valid_target_params(cand, rewritten, num_params) {
 			out_items << item
 			continue
 		}
@@ -670,21 +728,8 @@ fn next_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder) int {
 
 fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, has_index bool, raw_idx int, id_str string, fn_name string) int {
 	if has_index && raw_idx >= 0 {
-		if redirected := slot_redirects[raw_idx] {
-			if rb := tc_builders[redirected] {
-				if id_str.len == 0 && fn_name.len == 0 {
-					return redirected
-				}
-				if id_str.len > 0 && rb.id == id_str {
-					return redirected
-				}
-				if id_str.len == 0 && fn_name.len > 0
-					&& (rb.name.len == 0 || rb.name == fn_name || !is_known_agent_tool_name(rb.name)) {
-					return redirected
-				}
-			}
-		}
-		if b := tc_builders[raw_idx] {
+		active_slot := slot_redirects[raw_idx] or { raw_idx }
+		if b := tc_builders[active_slot] {
 			if id_str.len > 0 && b.id.len > 0 && id_str != b.id {
 				for k, eb in tc_builders {
 					if eb.id == id_str {
@@ -703,22 +748,7 @@ fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut sl
 				return new_slot
 			}
 		}
-		if redirected := slot_redirects[raw_idx] {
-			if rb := tc_builders[redirected] {
-				if id_str.len > 0 && rb.id.len > 0 && id_str != rb.id {
-					for k, eb in tc_builders {
-						if eb.id == id_str {
-							slot_redirects[raw_idx] = k
-							return k
-						}
-					}
-					new_slot := next_agent_tool_call_slot(tc_builders)
-					slot_redirects[raw_idx] = new_slot
-					return new_slot
-				}
-			}
-		}
-		return raw_idx
+		return active_slot
 	}
 	if id_str.len > 0 {
 		for k, eb in tc_builders {

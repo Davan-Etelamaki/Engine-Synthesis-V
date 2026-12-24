@@ -665,7 +665,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 			}
 			cfg := gen_cfg.flux3_cfg or { flux3_klein_default_config() }
 			_ = gpu_flux3_klein_forward_into(mut rt.backbone_weights, &cfg, mut flux_scratch,
-				d_lat_bf16, lat_h, lat_w, d_ctx, ctx_len, sigma, sigma_next, gen_cfg.loras_flat,
+				d_lat_bf16, lat_h, lat_w, d_ctx, ctx_len, sigma, sigma_next, gen_cfg.loras_by_key,
 				d_out_bf16, d_nf, rt.stream)!
 		}
 		.flux1, .flux2 {
@@ -673,7 +673,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 			_ = gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1,
 				pag_perturb_mid, false, flux_kv, unsafe { nil }, d_lat_bf16, lat_h, lat_w, d_ctx,
 				unsafe { nil }, ctx_len, d_pooled, unsafe { nil }, sigma, guidance,
-				unsafe { nil }, unsafe { nil }, gen_cfg.loras_flat, d_out_bf16, unsafe { nil },
+				unsafe { nil }, unsafe { nil }, gen_cfg.loras_by_key, d_out_bf16, unsafe { nil },
 				unsafe { nil }, unsafe { nil }, d_nf, rt.stream)!
 		}
 		else {
@@ -727,14 +727,14 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 					gpu_flux_graph_step(mut flux_graph, mut rt.backbone_weights, &cfg,
 						mut flux_scratch, 2, false, flux_kv_cond, flux_kv_uncond, d_lat_bf16,
 						lat_h, lat_w, d_pos_ctx, d_neg_ctx, pos_ctx_len, d_pos_pool, d_neg_pool,
-						sigma, guidance, gen_cfg.loras_flat, d_cond_bf16, d_uncond_bf16, d_nf,
+						sigma, guidance, gen_cfg.loras_by_key, d_cond_bf16, d_uncond_bf16, d_nf,
 						rt.stream)!
 					return
 				}
 				gpu_flux_forward_cfg_batched(mut rt.backbone_weights, &cfg, mut flux_scratch,
 					flux_kv_cond, flux_kv_uncond, d_lat_bf16, lat_h, lat_w, d_pos_ctx,
 					pos_ctx_len, d_pos_pool, d_neg_ctx, neg_ctx_len, d_neg_pool, sigma, guidance,
-					false, gen_cfg.loras_flat, d_cond_bf16, d_uncond_bf16, d_nf, rt.stream)!
+					false, gen_cfg.loras_by_key, d_cond_bf16, d_uncond_bf16, d_nf, rt.stream)!
 				if pos_ctx_len == neg_ctx_len && !has_prompt_switch {
 					warmup.flux_bsz2 = true
 				}
@@ -743,7 +743,7 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 			_ = gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1, false,
 				false, flux_kv_cond, unsafe { nil }, d_lat_bf16, lat_h, lat_w, d_pos_ctx,
 				unsafe { nil }, pos_ctx_len, d_pos_pool, unsafe { nil }, sigma, guidance,
-				unsafe { nil }, unsafe { nil }, gen_cfg.loras_flat, d_cond_bf16, unsafe { nil },
+				unsafe { nil }, unsafe { nil }, gen_cfg.loras_by_key, d_cond_bf16, unsafe { nil },
 				unsafe { nil }, unsafe { nil }, d_nf, rt.stream)!
 		}
 		.sd35 {
@@ -901,11 +901,11 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 			cfg := gen_cfg.flux3_cfg or { flux3_klein_default_config() }
 			_ = gpu_flux3_klein_forward_into(mut rt.backbone_weights, &cfg, mut flux_scratch,
 				d_lat_bf16, lat_h, lat_w, d_pos_ctx, pos_ctx_len, sigma, sigma_next,
-				gen_cfg.loras_flat, d_cond_bf16, d_nf, rt.stream)!
+				gen_cfg.loras_by_key, d_cond_bf16, d_nf, rt.stream)!
 			if need_cfg {
 				_ = gpu_flux3_klein_forward_into(mut rt.backbone_weights, &cfg, mut flux_scratch,
 					d_lat_bf16, lat_h, lat_w, d_neg_ctx, neg_ctx_len, sigma, sigma_next,
-					gen_cfg.loras_flat, d_uncond_bf16, d_nf, rt.stream)!
+					gen_cfg.loras_by_key, d_uncond_bf16, d_nf, rt.stream)!
 			}
 		}
 		else {

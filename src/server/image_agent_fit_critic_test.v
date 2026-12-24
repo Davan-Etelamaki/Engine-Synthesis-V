@@ -50,9 +50,31 @@ fn test_visual_fit_critic_good_vs_bad_canvas_and_fixes() {
 	assert bad_rep.fixes.len >= 3
 	js := bad_rep.to_json()
 	assert js.contains('"check":"contrast"')
+	assert !js.contains('tone.adjust')
+	assert js.contains('tone.levels or tone.curves')
 	assert js.contains('"check":"color_balance"')
 	assert js.contains('"check":"bounds"')
 	assert js.contains('"check":"alignment"')
+	// Stylistic exposure/cast advisories must be downgraded to info.
+	for f in bad_rep.fixes {
+		if f.check == 'color_balance' || f.check == 'clipping' {
+			assert f.severity == 'info', 'expected info severity for ${f.check}, got ${f.severity}'
+		}
+	}
+	// Empty regions omits bounds & alignment and rescales score (no 35 free points).
+	no_reg_bad := evaluate_agent_visual_fit(bad, w, h, []ImageAgentClientLayer{}, []PromptAssistRegion{})
+	assert no_reg_bad.checks.len == 3
+	assert no_reg_bad.score < 50
+	no_reg_good := evaluate_agent_visual_fit(good, w, h, []ImageAgentClientLayer{}, []PromptAssistRegion{})
+	assert no_reg_good.checks.len == 3
+	assert no_reg_good.score == 100
+	// Alpha-only diff must be detected by severity heatmap.
+	mut after_alpha := good.clone()
+	for i := 0; i < w * h; i++ {
+		after_alpha[i * 4 + 3] = 0
+	}
+	_, sev_counts := render_agent_severity_heatmap_rgba(good, after_alpha, []u8{}, w, h)
+	assert sev_counts[int(AgentSeveritySlot.critical)] == w * h
 }
 
 fn test_semantic_layer_roles_and_live_layer_stack_tagging() {

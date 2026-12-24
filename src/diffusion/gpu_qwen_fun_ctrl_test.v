@@ -500,3 +500,35 @@ fn qwen21_fun_pack_control_129_nchw(control_nchw []f32, mask_hw []f32, masked_nc
 	}
 	return qwen21_fun_pack_control_129(ctrl_tok, mask_hw, masked_tok, img_len)
 }
+
+fn test_resolve_live_qwen_controlnet_rejects_distinct_models() {
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{})
+	mut rt := GpuQwenImageRuntime{
+		arch: .qwen_image_21
+	}
+	multi_distinct := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				controlnets: [
+					ControlNetUnit{
+						model:   'qwen_canny'
+						enabled: true
+						weight:  0.8
+					},
+					ControlNetUnit{
+						model:   'qwen_depth'
+						enabled: true
+						weight:  0.6
+					},
+				]
+			},
+		]
+	}
+	mut rejected := false
+	_ = resolve_live_qwen_controlnet(mut eng, mut rt, &multi_distinct) or {
+		rejected = true
+		assert err.msg().contains('distinct models')
+		false
+	}
+	assert rejected, 'resolve_live_qwen_controlnet must fail closed on distinct ControlNet models'
+}

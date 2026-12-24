@@ -11,7 +11,7 @@ fn canonical_agent_op_names(sel_only bool) []string {
 		if !spec.server_exec {
 			continue
 		}
-		if sel_only && !spec.op.starts_with('sel.') {
+		if sel_only && !spec.op.starts_with('sel.') && !spec.op.starts_with('mask.') {
 			continue
 		}
 		out << spec.op
@@ -51,6 +51,9 @@ fn canonical_agent_preprocessor_enum_json() string {
 	infos := diffusion.all_preprocessors()
 	mut quoted := []string{cap: infos.len}
 	for info in infos {
+		if info.name.trim_space().to_lower() == 'none' {
+			continue
+		}
 		quoted << jstr(info.name)
 	}
 	return '[${quoted.join(',')}]'
@@ -62,7 +65,7 @@ fn canonical_agent_op_reference_text(sel_only bool) string {
 		if !spec.server_exec {
 			continue
 		}
-		if sel_only && !spec.op.starts_with('sel.') {
+		if sel_only && !spec.op.starts_with('sel.') && !spec.op.starts_with('mask.') {
 			continue
 		}
 		mut meta := []string{}
@@ -82,8 +85,8 @@ fn canonical_agent_op_reference_text(sel_only bool) string {
 }
 
 fn image_agent_op_item_extra_props_json() string {
-	return '"color":{"type":"string","description":"Hex or RGB color string (e.g. #ff0000)."},' +
-		'"color2":{"type":"string","description":"Secondary hex or RGB color string."},' +
+	return '"color":{"description":"Color as #RGB, #RRGGBB, #RRGGBBAA hex string or [r,g,b,a] 0..255 array."},' +
+		'"color2":{"description":"Secondary color as #RGB, #RRGGBB, #RRGGBBAA hex string or [r,g,b,a] 0..255 array."},' +
 		'"points":{"type":"array","description":"Normalized [x,y] point list.","items":{"type":"array","items":{"type":"number"}}},' +
 		'"strokes":{"type":"array","description":"Brush/liquify stroke list.","items":{"type":"object"}},' +
 		'"stops":{"type":"array","description":"Gradient color stops.","items":{"type":"object"}},' +
@@ -110,7 +113,7 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 	det_desc := 'Apply deterministic server pixel ops via the canonical op batch executor and stage a new layer. Valid ops: ' +
 		canonical_agent_op_reference_text(false) +
 		'. Units: normalized [0..1] coordinates/regions, signed [-1..1] tone/color adjustments (e.g. exposure, contrast, saturation, lightness). Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level (e.g. {"op":"tone.hsl","params":{"saturation":0.2}}).'
-	sel_desc := 'Build, refine, or clear (sel.modify mode="clear"|"none") a selection mask using canonical sel.* ops. Valid ops: ' +
+	sel_desc := 'Build, refine, or clear (sel.modify mode="clear"|"none") a selection mask using canonical sel.* and mask.* ops. Valid ops: ' +
 		canonical_agent_op_reference_text(true) +
 		'. Units: normalized [0..1] coordinates/regions/points, pixel radii for grow/shrink/feather. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level.'
 	layer_ops_desc := 'Apply live browser layer stack mutations (stack.create, stack.update, stack.delete, stack.reorder, stack.duplicate, stack.merge, stack.clip_mask, stack.mask_attach, stack.align, style.clear, draw.text, svg) on the active client layer stack. Client-only operations are queued to run after server pixel edits.'
@@ -120,9 +123,9 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height,clip_skip,batch_size}; ' +
 		'set_prompt={prompt,negative_prompt}; ' +
 		'set_controlnet={enabled,model,preprocessor,weight,guidance_start,guidance_end,invert,clear}; ' +
-		'apply_scan_to_art={threshold,denoise,bg_mode}; ' +
+		'apply_scan_to_art={threshold,denoise}; ' +
 		'toggle_compare={enabled,mode}; ' +
-		'undo={}, redo={}, flatten={}, clear_mask={}, open_export={format,quality}; ' +
+		'undo={}, redo={}, flatten={}, clear_mask={}, open_export={format}; ' +
 		'snapshot_save={name}, snapshot_restore={name}, snapshot_list={}.'
 	return '[' +
 		'{"type":"function","function":{"name":"list_assets","description":"List available diffusion models, ControlNets, LoRAs, and preprocessors with readiness flags.","parameters":{"type":"object","properties":{}}}},' +
@@ -130,10 +133,10 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [0..1] region (via region=[x0,y0,x1,y1] or x1,y1,x2,y2) on base or a staged layer_id, always returning a pre-flight quality_audit (clipped shadows/highlights, color cast, warnings) and optional sampled_color at sample_point [x,y].","parameters":{"type":"object","properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1},"description":"Normalized [x0,y0,x1,y1] region in [0..1] (alias for x1,y1,x2,y2)."},"x1":{"type":"number","minimum":0,"maximum":1},"y1":{"type":"number","minimum":0,"maximum":1},"x2":{"type":"number","minimum":0,"maximum":1},"y2":{"type":"number","minimum":0,"maximum":1},"sample_point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0,"maximum":1},"description":"Optional normalized [x,y] point in [0..1] to sample exact mean RGB/hex color."},"sample_radius":{"type":"integer","minimum":0,"maximum":8,"description":"Optional pixel radius (0..8, default 1) around sample_point for color averaging."},"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to current working image."}}}}},' +
 		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
-		'{"type":"function","function":{"name":"run_layer_ops","description":${jstr(layer_ops_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"ops":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${client_enum}},"target":{"type":"string"},"layer":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"vis":{"type":"boolean"},"visible":{"type":"boolean"},"opac":{"type":"number","minimum":0,"maximum":1},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"type":"string","enum":${blend_enum}},"clip":{"type":"boolean"},"to_index":{"type":"integer","minimum":0},"direction":{"type":"string","enum":["up","down"]},"index":{"type":"integer"},"mask_shapes":{"type":"array","items":{"type":"object"}},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}},"h":{"type":"string","enum":["left","center","right"]},"v":{"type":"string","enum":["top","middle","bottom"]},"margin":{"type":"number","minimum":0,"maximum":0.5},"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"font_size":{"type":"number","minimum":8,"maximum":256},"color":{"type":"string"},"fill":{"type":"string"},"text":{"type":"string"},"svg":{"type":"string"},"styles":{"type":"array","items":{"type":"object"}}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_layer_ops","description":${jstr(layer_ops_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"ops":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${client_enum}},"target":{"type":"string"},"layer":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"vis":{"type":"boolean"},"visible":{"type":"boolean"},"opac":{"type":"number","minimum":0,"maximum":1},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"type":"string","enum":${blend_enum}},"clip":{"type":"boolean"},"on":{"type":"boolean"},"source":{"type":"string"},"feather":{"type":"number","minimum":0,"maximum":256},"invert":{"type":"boolean"},"with":{"type":"string"},"ref":{"type":"string"},"to_index":{"type":"integer","minimum":0},"direction":{"type":"string","enum":["up","down"]},"index":{"type":"integer"},"mask_shapes":{"type":"array","items":{"type":"object"}},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}},"h":{"type":"string","enum":["left","center","right"]},"v":{"type":"string","enum":["top","middle","bottom"]},"margin":{"type":"number","minimum":0,"maximum":0.5},"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"font_size":{"type":"number","minimum":8,"maximum":256},"color":{"type":"string"},"fill":{"type":"string"},"text":{"type":"string"},"svg":{"type":"string"},"styles":{"type":"array","items":{"type":"object"}}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string","enum":${pre_enum}},"label":{"type":"string"},"invert":{"type":"boolean"},"dilate_radius":{"type":"integer","minimum":0},"threshold":{"type":"integer","minimum":0,"maximum":255},"low_thresh":{"type":"number","minimum":0,"maximum":1},"high_thresh":{"type":"number","minimum":0,"maximum":1},"gain":{"type":"number","exclusiveMinimum":0},"blur_radius":{"type":"integer","minimum":0}}}}},' +
-		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"source_layer_id":{"type":"string","description":"Optional source layer ID to branch from (e.g. base or S1). Defaults to current working image."},"ignore_selection":{"type":"boolean","description":"When true, ignore active selection and user mask for this diffusion pass (global edit)."},"strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Optional inference steps (omit to use the active model\u0027s recommended default; turbo/hyper/lightning distilled models expect ~4-8 steps and are clamped if over)."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Optional CFG scale (omit to use the active model\u0027s recommended default; distilled models use low CFG ~1.0-2.0 and are clamped if over)."},"width":{"type":"integer","minimum":64,"description":"Optional output width in pixels (defaults to current canvas width; snapped to model stride and capped at max_recommended_px)."},"height":{"type":"integer","minimum":64,"description":"Optional output height in pixels (defaults to current canvas height; snapped to model stride and capped at max_recommended_px)."},"seed":{"type":"integer"},"loras":{"type":"array","description":"Optional arch-matching LoRA adapters to apply (check arch via list_assets; skip unknown).","items":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"weight":{"type":"number","minimum":-2,"maximum":2},"text_weight":{"type":"number","minimum":-2,"maximum":2},"start_step":{"type":"number","minimum":0,"maximum":1},"end_step":{"type":"number","minimum":0,"maximum":1}}}}}}}},' +
-		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer. Bounds: scale in (0, 4].","parameters":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Resize scale factor in (0, 4]. Default 1.5."},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +
+		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"source_layer_id":{"type":"string","description":"Optional source layer ID to branch from (e.g. base or S1). Defaults to current working image."},"ignore_selection":{"type":"boolean","description":"When true, ignore active selection and user mask for this diffusion pass (global edit)."},"strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Optional inference steps (omit to use the active model\u0027s recommended default; turbo/hyper/lightning distilled models expect ~4-8 steps and are clamped if over)."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Optional CFG scale (omit to use the active model\u0027s recommended default; distilled models use low CFG ~1.0-2.0 and are clamped if over)."},"width":{"type":"integer","minimum":64,"description":"Optional output width in pixels (defaults to current canvas width; snapped to model stride and capped at max_recommended_px)."},"height":{"type":"integer","minimum":64,"description":"Optional output height in pixels (defaults to current canvas height; snapped to model stride and capped at max_recommended_px)."},"seed":{"type":"integer"},"sampler":{"type":"string","description":"Optional sampler override (e.g. euler, euler_a, dpmpp_2m, dpmpp_2m_sde, dpmpp_sde, ddim, heun, lcm)."},"scheduler":{"type":"string","description":"Optional scheduler override (e.g. normal, karras, exponential, sgm_uniform, simple, ddim_uniform, beta, flow_match_turbo)."},"clip_skip":{"type":"integer","minimum":0,"maximum":4,"description":"Optional CLIP skip layer count (0..4)."},"nag_scale":{"type":"number","minimum":0,"maximum":20,"description":"Optional Normalized Attention Guidance scale (0..20)."},"inpaint_full_res":{"type":"boolean","description":"When true, crop and inpaint around the masked region at full resolution."},"inpaint_fill":{"type":"string","enum":["original","fill","fill_blur","latent_noise","latent_nothing"],"description":"Inpaint masked region fill initialization mode."},"mask_feather":{"type":"integer","minimum":0,"maximum":128,"description":"Optional mask feather radius in pixels (0..128, default 4)."},"invert_mask":{"type":"boolean","description":"When true, invert the active inpaint mask polarity."},"loras":{"type":"array","description":"Optional arch-matching LoRA adapters to apply (defaults to active studio LoRAs if omitted).","items":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"weight":{"type":"number","minimum":-2,"maximum":2},"text_weight":{"type":"number","minimum":-2,"maximum":2},"start_step":{"type":"number","minimum":0,"maximum":1},"end_step":{"type":"number","minimum":0,"maximum":1}}}},"controlnets":{"type":"array","description":"Optional arch-matching ControlNet units to apply (defaults to active studio ControlNets if omitted).","items":{"type":"object","required":["model"],"properties":{"model":{"type":"string"},"preprocessor":{"type":"string"},"weight":{"type":"number","minimum":0,"maximum":4},"guidance_start":{"type":"number","minimum":0,"maximum":1},"guidance_end":{"type":"number","minimum":0,"maximum":1},"enabled":{"type":"boolean"}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer. Bounds: scale in (0, 4].","parameters":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Resize scale factor in (0, 4]. Default 1.5."},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer","minimum":0},"label":{"type":"string"}}}}},' +
 		'{"type":"function","function":{"name":"control_studio","description":${jstr(ctrl_desc)},"parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["set_params","set_prompt","set_controlnet","apply_scan_to_art","toggle_compare","undo","redo","flatten","clear_mask","open_export","snapshot_save","snapshot_restore","snapshot_list"]},"params":{"type":"object"}}}}},' +
 		'{"type":"function","function":{"name":"inspect_result","description":"Inspect visual previews, metadata, and pixel-diff metrics against base and previous layers. Supports optional region [x0,y0,x1,y1] for native-res cropped zoom with inverse coordinate_mapping, grid=true (with optional grid_step in [0.1,0.5]) for a normalized [0..1] coordinate grid overlay, diff_overlay=true for a visual change/mask-leakage heatmap, and layer_ids (e.g. base, S1, S2) for a rapid multi-layer sweep.","parameters":{"type":"object","properties":{"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to latest image layer."},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1},"description":"Optional normalized [x0,y0,x1,y1] region for native-res cropped zoom (<=2048px) with inverse coordinate_mapping."},"grid":{"type":"boolean","description":"Overlay a high-contrast normalized [0..1] coordinate grid with edge labels on the returned preview."},"grid_step":{"type":"number","minimum":0.1,"maximum":0.5,"description":"Optional normalized grid spacing in [0.1, 0.5] when grid=true (default 0.2)."},"diff_overlay":{"type":"boolean","description":"Attach a red/magenta visual diff heatmap highlighting changed pixels (L_inf > 24) vs the original/base image."},"layer_ids":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"string"},"description":"Optional list of layer IDs (e.g. base, S1, S2) for a rapid multi-layer visual sweep."}}}}},' +
 		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","maxItems":8,"description":"Up to 8 quick-reply choices.","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}},' +
@@ -310,4 +313,105 @@ fn parse_agent_diffusion_loras(args_map map[string]json2.Any) ![]diffusion.LoraU
 		}
 	}
 	return out
+}
+
+struct AgentDiffusionExtraOpts {
+	sampler          diffusion.SamplerKind
+	scheduler        diffusion.SchedulerKind
+	clip_skip        int
+	nag_scale        f32 = 1.0
+	inpaint_full_res bool
+	inpaint_fill     diffusion.InpaintFillMode = .original
+	mask_feather     int                       = 4
+	invert_mask      bool
+	controlnets      []diffusion.ControlNetUnit
+	has_controlnets  bool
+	params_clamped   bool
+}
+
+fn parse_agent_diffusion_extra_opts(args_map map[string]json2.Any, defs ImagePresetDefaults) !AgentDiffusionExtraOpts {
+	mut sampler := defs.sampler
+	mut scheduler := defs.scheduler
+	mut clamped := false
+	samp_str := json_opt_str(args_map, 'sampler', '').trim_space()
+	if samp_str.len > 0 {
+		sampler = diffusion.parse_sampler_kind(samp_str) or {
+			return error('invalid sampler: ${samp_str}')
+		}
+	}
+	sched_str := json_opt_str(args_map, 'scheduler', '').trim_space()
+	if sched_str.len > 0 {
+		scheduler = diffusion.parse_scheduler_kind(sched_str) or {
+			return error('invalid scheduler: ${sched_str}')
+		}
+	}
+	mut clip_skip := 0
+	if v := args_map['clip_skip'] {
+		if v !is json2.Null {
+			if json_any_is_num(v) && v.int() >= 0 && v.int() <= 4 {
+				clip_skip = v.int()
+			} else {
+				clamped = true
+			}
+		}
+	}
+	mut nag_scale := f32(1.0)
+	if v := args_map['nag_scale'] {
+		if v !is json2.Null {
+			nv := v.f64()
+			if json_any_is_num(v) && !math.is_nan(nv) && !math.is_inf(nv, 0) && nv >= 0.0
+				&& nv <= 20.0 {
+				nag_scale = f32(nv)
+			} else {
+				clamped = true
+			}
+		}
+	}
+	inpaint_full_res := if v := args_map['inpaint_full_res'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	fill_str := json_opt_str(args_map, 'inpaint_fill', '').trim_space()
+	inpaint_fill := if fill_str.len > 0 {
+		diffusion.parse_inpaint_fill_mode(fill_str)
+	} else {
+		diffusion.InpaintFillMode.original
+	}
+	mut mask_feather := 4
+	if v := args_map['mask_feather'] {
+		if v !is json2.Null {
+			if json_any_is_num(v) && v.int() >= 0 && v.int() <= 128 {
+				mask_feather = v.int()
+			} else {
+				clamped = true
+			}
+		}
+	}
+	invert_mask := if v := args_map['invert_mask'] {
+		if v is bool { v } else { false }
+	} else {
+		false
+	}
+	mut cns := []diffusion.ControlNetUnit{}
+	mut has_cns := false
+	if cv := args_map['controlnets'] {
+		if cv !is json2.Null {
+			has_cns = true
+			cns = parse_json_controlnet_units(cv)!
+		}
+	}
+	return AgentDiffusionExtraOpts{
+		sampler:          sampler
+		scheduler:        scheduler
+		clip_skip:        clip_skip
+		nag_scale:        nag_scale
+		inpaint_full_res: inpaint_full_res
+		inpaint_fill:     inpaint_fill
+		mask_feather:     mask_feather
+		invert_mask:      invert_mask
+		controlnets:      cns
+		has_controlnets:  has_cns
+		params_clamped:   clamped
+	}
 }

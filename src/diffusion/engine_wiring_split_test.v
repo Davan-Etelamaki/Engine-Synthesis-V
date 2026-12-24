@@ -7,6 +7,7 @@
 module diffusion
 
 import cuda
+import os
 
 fn make_split_test_buf(name string, bytes u64) GpuTensorBuf {
 	return GpuTensorBuf{
@@ -330,4 +331,46 @@ fn test_detach_runtime_stream_clears_matching_borrowed_streams() {
 	// Clean up test handles without invoking stream_synchronize on synthetic pointers.
 	detach_runtime_stream(mut eng, live_stream)
 	free_all_gpu_resources(mut eng)
+}
+
+fn test_touch_role_cache_fails_closed_when_missing_and_refreshes_new_file() {
+	tmp := os.join_path(os.temp_dir(), 'esv_touch_role_${os.getpid()}')
+	lora_dir := os.join_path(tmp, 'loras')
+	cn_dir := os.join_path(tmp, 'controlnets')
+	os.mkdir_all(lora_dir) or { panic(err) }
+	os.mkdir_all(cn_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		lora_dir:       lora_dir
+		controlnet_dir: cn_dir
+	})
+	mut lora_missing := false
+	eng.touch_lora('does_not_exist') or {
+		lora_missing = true
+		assert err.msg().contains('not found')
+	}
+	assert lora_missing, 'touch_lora must fail closed when asset is absent after refresh'
+	mut cn_missing := false
+	eng.touch_controlnet('missing_cn') or {
+		cn_missing = true
+		assert err.msg().contains('not found')
+	}
+	assert cn_missing, 'touch_controlnet must fail closed when asset is absent after refresh'
+
+	// Drop a valid LoRA on disk without calling refresh_assets manually; touch_lora refreshes and finds it.
+	hdr_json := '{"transformer.blocks.0.attn.to_q.lora_A.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"transformer.blocks.0.attn.to_q.lora_B.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}'
+	hdr_bytes := hdr_json.bytes()
+	mut raw := []u8{len: 8 + hdr_bytes.len + 16}
+	hlen := u64(hdr_bytes.len)
+	for i := 0; i < 8; i++ {
+		raw[i] = u8((hlen >> (u64(i) * 8)) & 0xff)
+	}
+	for i, b in hdr_bytes {
+		raw[8 + i] = b
+	}
+	os.write_file_array(os.join_path(lora_dir, 'fresh_lora.safetensors'), raw) or { panic(err) }
+	eng.touch_lora('fresh_lora') or { panic('expected touch_lora to refresh and find fresh_lora: ${err}') }
+	assert 'fresh_lora' in eng.lora_lru
 }

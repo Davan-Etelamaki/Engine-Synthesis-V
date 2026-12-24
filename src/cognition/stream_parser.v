@@ -4,6 +4,7 @@ import json2
 
 pub struct ParsedToolCall {
 pub:
+	id   string
 	name string
 	args map[string]string
 }
@@ -11,6 +12,7 @@ pub:
 pub struct ToolCallDelta {
 pub:
 	index       int
+	id          string
 	name        string
 	arg_key     string
 	arg_delta   string
@@ -39,6 +41,7 @@ pub mut:
 	has_tools           bool = true
 	stream_tool_deltas  bool
 	tool_call_index     int
+	tool_call_id        string
 	tool_name           string
 	cur_param           string
 	param_depth         int
@@ -567,7 +570,9 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.buf = p.buf[close_tc + close_tc_len..]
 					if tc := parse_json_tool_call(inner) {
 						if p.stream_tool_deltas {
-							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_start: !was_json_started, is_end: true } }
+							if was_json_started {
+								out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_end: true } }
+							}
 							p.tool_call_index++
 						}
 						out << StreamDelta{ tool_call: tc }
@@ -594,8 +599,10 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.close_scan_pos = 0
 					p.reset_json_tc_scan()
 					if tc := parse_json_tool_call(p.buf) {
-						if p.stream_tool_deltas && was_json_started {
-							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_end: true } }
+						if p.stream_tool_deltas {
+							if was_json_started {
+								out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_end: true } }
+							}
 							p.tool_call_index++
 						}
 						out << StreamDelta{ tool_call: tc }
@@ -997,10 +1004,13 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			}
 		}
 		if args_idx >= 0 {
-			name := extract_mistral_v15_name(trimmed[..args_idx])
+			header := trimmed[..args_idx]
+			name := extract_mistral_v15_name(header)
+			call_id := extract_mistral_v15_call_id(header)
 			if !is_valid_mistral_v15_tool_name(name) {
 				// Malformed tool header (prose/punctuation/empty): suppress and resync on next marker.
 				p.tool_name = ''
+				p.tool_call_id = ''
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
 				rest := trimmed[args_idx + 6..]
@@ -1012,6 +1022,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				return false
 			}
 			p.tool_name = name
+			p.tool_call_id = call_id
 			p.buf = trimmed[args_idx + 6..]
 			p.close_scan_pos = 0
 			p.reset_json_tc_scan()
@@ -1042,6 +1053,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				p.in_tool = false
 				p.mistral_v15_tool = false
 				p.tool_name = ''
+				p.tool_call_id = ''
 				p.buf = ''
 				p.close_scan_pos = 0
 				p.reset_json_tc_scan()
@@ -1056,6 +1068,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			p.in_tool = false
 			p.mistral_v15_tool = false
 			p.tool_name = ''
+			p.tool_call_id = ''
 			p.close_scan_pos = 0
 			p.reset_json_tc_scan()
 			if nb := p.buf.index('[TOOL_CALLS]') {
@@ -1077,6 +1090,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			out << StreamDelta{
 				tool_call_delta: ToolCallDelta{
 					index:    p.tool_call_index
+					id:       p.tool_call_id
 					name:     p.tool_name
 					is_start: true
 				}
@@ -1090,11 +1104,13 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 	}
 	if closed {
 		name := p.tool_name
+		call_id := p.tool_call_id
 		raw_args := p.buf[..json_end]
 		was_started := p.json_tc_started
 		p.in_tool = false
 		p.mistral_v15_tool = false
 		p.tool_name = ''
+		p.tool_call_id = ''
 		p.close_scan_pos = 0
 		p.reset_json_tc_scan()
 		p.buf = p.buf[json_end..]
@@ -1103,6 +1119,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
 						index:  p.tool_call_index
+						id:     call_id
 						name:   name
 						is_end: true
 					}
@@ -1111,6 +1128,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			}
 			out << StreamDelta{
 				tool_call: ParsedToolCall{
+					id:   call_id
 					name: name
 					args: args.clone()
 				}
@@ -1121,6 +1139,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
 						index:  p.tool_call_index
+						id:     call_id
 						name:   name
 						is_end: true
 					}
@@ -1132,11 +1151,13 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 	}
 	if is_eof || p.buf.len > 131072 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
 		name := p.tool_name
+		call_id := p.tool_call_id
 		raw_args := p.buf
 		was_started := p.json_tc_started
 		p.in_tool = false
 		p.mistral_v15_tool = false
 		p.tool_name = ''
+		p.tool_call_id = ''
 		p.close_scan_pos = 0
 		p.reset_json_tc_scan()
 		p.buf = ''
@@ -1145,6 +1166,7 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
 						index:  p.tool_call_index
+						id:     call_id
 						name:   name
 						is_end: true
 					}
@@ -1153,16 +1175,19 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 			}
 			out << StreamDelta{
 				tool_call: ParsedToolCall{
+					id:   call_id
 					name: name
 					args: args.clone()
 				}
 			}
 		} else {
-			// Malformed JSON args: close any already-started delta and suppress raw marker text.
-			if p.stream_tool_deltas && was_started {
+			// On EOF-truncated unparseable JSON args, do NOT emit a fabricated closed
+			// ToolCallDelta{ is_end: true }; only close on non-EOF runaway/repetition cap.
+			if p.stream_tool_deltas && was_started && !is_eof {
 				out << StreamDelta{
 					tool_call_delta: ToolCallDelta{
 						index:  p.tool_call_index
+						id:     call_id
 						name:   name
 						is_end: true
 					}

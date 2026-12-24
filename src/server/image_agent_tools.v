@@ -263,14 +263,15 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			}
 		}
 		'analyze_image_region' {
-			target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
+			target_id := json_opt_str(args_map, 'layer_id', '').trim_space()
 			s.mu.@lock()
 			_, rgba, w, h, lid := resolve_agent_source_layer_locked(mut s, target_id) or {
+				avail_ids := agent_valid_layer_ids_json_locked(s)
 				s.mu.unlock()
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'layer_not_found'
-					result_json: '{"ok":false,"error_code":"layer_not_found","layer_id":${jstr(target_id)}}'
+					result_json: '{"ok":false,"error_code":"layer_not_found","layer_id":${jstr(target_id)},"available_layer_ids":${avail_ids}}'
 					summary:     'Layer not found: ${target_id}'
 				}
 			}
@@ -392,16 +393,17 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			valid_enum := canonical_agent_client_op_enum_json()
 			mut out_ops := []string{cap: arr.len}
 			for i, item in arr {
-				if item !is map[string]json2.Any {
-					return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"reason":"op item must be an object","valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: expected object' }
+				enc_op := validate_and_encode_agent_layer_op(item, valid_ops) or {
+					raw_reason := err.msg()
+					if raw_reason.starts_with('unknown_op:') {
+						bad_op := raw_reason['unknown_op:'.len..]
+						safe_op := sanitize_agent_error_detail(bad_op, 'empty')
+						return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"op":${jstr(bad_op)},"valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: ${safe_op}' }
+					}
+					detail := sanitize_agent_error_detail(raw_reason, 'invalid_layer_op')
+					return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"reason":${jstr(detail)},"valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: ${detail}' }
 				}
-				om := item.as_map()
-				op_name := (if v := om['op'] { v.str() } else { '' }).trim_space()
-				if op_name !in valid_ops {
-					safe_op := sanitize_agent_error_detail(op_name, 'empty')
-					return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"op":${jstr(op_name)},"valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: ${safe_op}' }
-				}
-				out_ops << item.json_str()
+				out_ops << enc_op
 			}
 			ui_payload := '{"action":"run_layer_ops","params":{"ops":[${out_ops.join(',')}]}}'
 			s.mu.@lock()
@@ -425,7 +427,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			return exec_agent_inspect_result(mut s, args_map)
 		}
 		'ask_user' {
-			q := (if v := args_map['question'] { v.str().trim_space() } else { '' })
+			q := json_opt_str(args_map, 'question', '').trim_space()
 			if q.len == 0 {
 				return ImageAgentToolOutcome{
 					ok:          false
@@ -440,6 +442,9 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 					for item in ov.as_array() {
 						if opts.len >= 8 {
 							break
+						}
+						if item is json2.Null {
+							continue
 						}
 						txt := item.str().trim_space()
 						if txt.len > 0 {
@@ -599,19 +604,20 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 				summary:     'Invalid op[${i}]: ${reason}'
 			}
 		}
-		if parsed.op.to_lower().starts_with('sel.') {
+		op_low := parsed.op.to_lower()
+		if op_low.starts_with('sel.') || op_low.starts_with('mask.') || op_low == 'comp.refine_mask' {
 			has_sel_op = true
 		}
-		if sel_only && !parsed.op.to_lower().starts_with('sel.') {
+		if sel_only && !op_low.starts_with('sel.') && !op_low.starts_with('mask.') {
 			valid_enum := canonical_agent_op_enum_json(true)
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'non_selection_op'
 				result_json: '{"ok":false,"error_code":"non_selection_op","index":${i},"op":${jstr(parsed.op)},"valid_ops":${valid_enum}}'
-				summary:     'op[${i}] (${parsed.op}) is not a sel.* op'
+				summary:     'op[${i}] (${parsed.op}) is not a sel.*/mask.* op'
 			}
 		}
-		if parsed.op.to_lower() == 'sel.subject' {
+		if op_low == 'sel.subject' {
 			needs_subject = true
 		}
 		ops << parsed
@@ -629,7 +635,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		[]u8{}
 	}
 	cache_eligible := !sel_only && !has_sel_op
-	cache_key, cache_ids := build_alpha_equiv_ops_key(rgba, w, h, active_mask_b64, parent_id, args_map)
+	cache_key, cache_ids := build_alpha_equiv_ops_key(rgba, w, h, sel_b64, parent_id, args_map)
 	mut cache_hit := false
 	mut res := diffusion.ImageOpBatchResult{}
 	if cache_eligible {
@@ -682,11 +688,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 			summary:     'Op${idx_str} (${err_op}) failed: ${err_reason}'
 		}
 	}
-	label := if v := args_map['label'] {
-		v.str()
-	} else {
-		if sel_only { 'Selection Mask' } else { 'Ops Edit' }
-	}
+	label := json_opt_str(args_map, 'label', if sel_only { 'Selection Mask' } else { 'Ops Edit' })
 	if sel_only {
 		if is_sel_clear_op_sequence(ops) {
 			s.mu.@lock()
@@ -803,7 +805,7 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 			summary:     'No image available'
 		}
 	}
-	pre_str := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
+	pre_str := json_opt_str(args_map, 'preprocessor', '').trim_space().to_lower()
 	if pre_str.len == 0 || pre_str == 'none' {
 		return ImageAgentToolOutcome{
 			ok:          false
@@ -833,28 +835,32 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 	mut low_thresh := defaults_pp.low_thresh
 	mut high_thresh := defaults_pp.high_thresh
 	if v := args_map['low_thresh'] {
-		lt := v.f64()
-		if !json_any_is_num(v) || math.is_nan(lt) || math.is_inf(lt, 0) || lt < 0.0 || lt > 1.0 {
-			return ImageAgentToolOutcome{
-				ok:          false
-				error_code:  'invalid_threshold'
-				result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"low_thresh must be a finite number in [0, 1]","reason":"low_thresh must be a finite number in [0, 1]"}'
-				summary:     'Invalid low_thresh: must be a finite number in [0, 1]'
+		if v !is json2.Null {
+			lt := v.f64()
+			if !json_any_is_num(v) || math.is_nan(lt) || math.is_inf(lt, 0) || lt < 0.0 || lt > 1.0 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_threshold'
+					result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"low_thresh must be a finite number in [0, 1]","reason":"low_thresh must be a finite number in [0, 1]"}'
+					summary:     'Invalid low_thresh: must be a finite number in [0, 1]'
+				}
 			}
+			low_thresh = f32(lt)
 		}
-		low_thresh = f32(lt)
 	}
 	if v := args_map['high_thresh'] {
-		ht := v.f64()
-		if !json_any_is_num(v) || math.is_nan(ht) || math.is_inf(ht, 0) || ht < 0.0 || ht > 1.0 {
-			return ImageAgentToolOutcome{
-				ok:          false
-				error_code:  'invalid_threshold'
-				result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"high_thresh must be a finite number in [0, 1]","reason":"high_thresh must be a finite number in [0, 1]"}'
-				summary:     'Invalid high_thresh: must be a finite number in [0, 1]'
+		if v !is json2.Null {
+			ht := v.f64()
+			if !json_any_is_num(v) || math.is_nan(ht) || math.is_inf(ht, 0) || ht < 0.0 || ht > 1.0 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_threshold'
+					result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"high_thresh must be a finite number in [0, 1]","reason":"high_thresh must be a finite number in [0, 1]"}'
+					summary:     'Invalid high_thresh: must be a finite number in [0, 1]'
+				}
 			}
+			high_thresh = f32(ht)
 		}
-		high_thresh = f32(ht)
 	}
 	if low_thresh > high_thresh {
 		return ImageAgentToolOutcome{
@@ -948,7 +954,7 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 			summary:     'Convert preview RGBA failed: ${detail}'
 		}
 	}
-	label := if v := args_map['label'] { v.str() } else { 'Preview: ${pre_str}' }
+	label := json_opt_str(args_map, 'label', 'Preview: ${pre_str}')
 	s.mu.@lock()
 	staged := s.stage_layer(label, 'preview', rgba, dec.width, dec.height, parent_id) or {
 		s.mu.unlock()
@@ -994,11 +1000,7 @@ fn sanitize_agent_error_detail(raw string, fallback string) string {
 }
 
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
-	source_layer_id := if v := args_map['source_layer_id'] {
-		if v is json2.Null { '' } else { v.str().trim_space() }
-	} else {
-		''
-	}
+	source_layer_id := json_opt_str(args_map, 'source_layer_id', '').trim_space()
 	ignore_selection := if v := args_map['ignore_selection'] {
 		if v is bool { v } else { false }
 	} else {
@@ -1011,11 +1013,12 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		return blocked
 	}
 	img_b64, pre_rgba, w, h, parent_id := resolve_agent_source_layer_locked(mut s, source_layer_id) or {
+		avail_ids := agent_valid_layer_ids_json_locked(s)
 		s.mu.unlock()
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'layer_not_found'
-			result_json: '{"ok":false,"error_code":"layer_not_found","source_layer_id":${jstr(source_layer_id)}}'
+			result_json: '{"ok":false,"error_code":"layer_not_found","source_layer_id":${jstr(source_layer_id)},"available_layer_ids":${avail_ids}}'
 			summary:     'Source layer not found: ${source_layer_id}'
 		}
 	}
@@ -1039,7 +1042,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			}
 		}
 	}
-	prompt := (if v := args_map['prompt'] { v.str() } else { '' }).trim_space()
+	prompt := json_opt_str(args_map, 'prompt', '').trim_space()
 	if prompt.len == 0 {
 		return ImageAgentToolOutcome{
 			ok:          false
@@ -1048,21 +1051,19 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Diffusion edit missing prompt'
 		}
 	}
-	mut req_w := w
-	mut req_h := h
+	mut req_w, mut req_h, mut dim_clamped := w, h, false
 	if v := args_map['width'] {
 		if v !is json2.Null {
 			wv := v.f64()
 			if !json_any_is_num(v) || math.is_nan(wv) || math.is_inf(wv, 0) || wv <= 0.0
 				|| wv > f64(max_i32) || int(wv) <= 0 {
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'invalid_dimensions'
-					result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"width"}'
-					summary:     'Diffusion edit received invalid width'
-				}
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_dimensions', result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"width"}', summary: 'Diffusion edit received invalid width' }
 			}
 			req_w = int(wv)
+			if req_w < 64 {
+				req_w = 64
+				dim_clamped = true
+			}
 		}
 	}
 	if v := args_map['height'] {
@@ -1070,64 +1071,59 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			hv := v.f64()
 			if !json_any_is_num(v) || math.is_nan(hv) || math.is_inf(hv, 0) || hv <= 0.0
 				|| hv > f64(max_i32) || int(hv) <= 0 {
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'invalid_dimensions'
-					result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"height"}'
-					summary:     'Diffusion edit received invalid height'
-				}
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_dimensions', result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"height"}', summary: 'Diffusion edit received invalid height' }
 			}
 			req_h = int(hv)
+			if req_h < 64 {
+				req_h = 64
+				dim_clamped = true
+			}
 		}
 	}
-	req_loras := parse_agent_diffusion_loras(args_map) or {
-		detail := sanitize_agent_error_detail(err.msg(), 'invalid_loras')
-		return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_loras', result_json: '{"ok":false,"error_code":"invalid_loras","reason":${jstr(detail)}}', summary: 'Invalid loras argument' }
+	studio_ov := get_agent_studio_overrides(s.session_id)
+	has_req_loras := if lv := args_map['loras'] { lv !is json2.Null } else { false }
+	req_loras := if has_req_loras {
+		parse_agent_diffusion_loras(args_map) or {
+			detail := sanitize_agent_error_detail(err.msg(), 'invalid_loras')
+			return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_loras', result_json: '{"ok":false,"error_code":"invalid_loras","reason":${jstr(detail)}}', summary: 'Invalid loras argument' }
+		}
+	} else {
+		studio_ov.loras
 	}
-	requested_model := if v := args_map['model'] { v.str().trim_space() } else { '' }
+	requested_model := json_opt_str(args_map, 'model', '').trim_space()
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
 	if get_image_interrupt_epoch() != entry_epoch {
 		st.mu.unlock()
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'cancelled'
-			result_json: '{"ok":false,"error_code":"cancelled"}'
-			summary:     'Cancelled before diffusion edit'
-		}
+		return ImageAgentToolOutcome{ ok: false, error_code: 'cancelled', result_json: '{"ok":false,"error_code":"cancelled"}', summary: 'Cancelled before diffusion edit' }
 	}
 	if !st.enabled || st.engine == unsafe { nil } {
 		st.mu.unlock()
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'image_engine_unavailable'
-			result_json: '{"ok":false,"error_code":"image_engine_unavailable"}'
-			summary:     'Image engine unavailable'
-		}
+		return ImageAgentToolOutcome{ ok: false, error_code: 'image_engine_unavailable', result_json: '{"ok":false,"error_code":"image_engine_unavailable"}', summary: 'Image engine unavailable' }
 	}
+	prev_loaded_model := st.engine.health_summary().active_model.trim_space()
 	model_name, resolved_arch := resolve_agent_diffusion_model(requested_model, active_model, st.engine) or {
 		hs := st.engine.health_summary()
 		loaded_model := hs.active_model.trim_space()
 		bad_model := if requested_model.len > 0 { requested_model } else { active_model }
 		detail := sanitize_agent_error_detail(err.msg(), 'model_not_loaded')
 		st.mu.unlock()
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'model_not_loaded'
-			result_json: '{"ok":false,"error_code":"model_not_loaded","requested_model":${jstr(bad_model)},"loaded_model":${jstr(loaded_model)},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
-			summary:     'Diffusion edit failed (model_not_loaded): ${detail}'
-		}
+		return ImageAgentToolOutcome{ ok: false, error_code: 'model_not_loaded', result_json: '{"ok":false,"error_code":"model_not_loaded","requested_model":${jstr(bad_model)},"loaded_model":${jstr(loaded_model)},"detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'Diffusion edit failed (model_not_loaded): ${detail}' }
 	}
-	arch_hint := if resolved_arch.len > 0 {
-		resolved_arch
-	} else {
-		lookup_image_model_arch(model_name)
-	}
+	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
+	extra := parse_agent_diffusion_extra_opts(args_map, defs) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'invalid_diffusion_params')
+		st.mu.unlock()
+		return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_diffusion_params', result_json: '{"ok":false,"error_code":"invalid_diffusion_params","reason":${jstr(detail)}}', summary: 'Invalid diffusion params: ${detail}' }
+	}
 	raw_w := if is_t2i && req_w <= 0 { defs.native_base_px } else { req_w }
 	raw_h := if is_t2i && req_h <= 0 { defs.native_base_px } else { req_h }
 	edit_w, edit_h := resolve_agent_edit_dims_capped(raw_w, raw_h, arch_hint, defs.max_recommended_px)
 	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
+	if dim_clamped || extra.params_clamped {
+		params_clamped = true
+	}
 	mut strength := f32(0.70)
 	if v := args_map['strength'] {
 		if v !is json2.Null {
@@ -1139,8 +1135,9 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			}
 		}
 	}
-	seed := if v := args_map['seed'] { v.i64() } else { i64(-1) }
-	neg := if v := args_map['negative_prompt'] { v.str() } else { '' }
+	seed := json_opt_i64(args_map, 'seed', i64(-1))
+	neg := json_opt_str(args_map, 'negative_prompt', '')
+	req_cns := if extra.has_controlnets { extra.controlnets } else { studio_ov.controlnets }
 	base_req := diffusion.ImageGenRequest{
 		model:           model_name
 		prompt:          prompt
@@ -1150,11 +1147,14 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		height:          edit_h
 		steps:           steps
 		cfg_scale:       cfg_sc
-		sampler:         defs.sampler
-		scheduler:       defs.scheduler
+		sampler:         extra.sampler
+		scheduler:       extra.scheduler
+		clip_skip:       extra.clip_skip
+		nag_scale:       extra.nag_scale
 		seed:            seed
 		output_format:   .png
 		loras:           req_loras
+		controlnets:     req_cns
 	}
 	args_sig := build_agent_op_args_sig(args_map, chosen_mask)
 	timeout_ms := get_image_gen_timeout_ms()
@@ -1163,10 +1163,14 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		st.engine.generate(base_req)
 	} else {
 		st.engine.edit(diffusion.ImageEditRequest{
-			base:      base_req
-			image_b64: img_b64
-			mask_b64:  chosen_mask
-			strength:  strength
+			base:             base_req
+			image_b64:        img_b64
+			mask_b64:         chosen_mask
+			strength:         strength
+			mask_feather:     extra.mask_feather
+			invert_mask:      extra.invert_mask
+			inpaint_fill:     extra.inpaint_fill
+			inpaint_full_res: extra.inpaint_full_res
 		})
 	}) or {
 		raw_err := err.msg()
@@ -1185,15 +1189,15 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		rw := check_and_record_failed_op(mut s, 'run_diffusion_edit', args_sig, true)
 		s.mu.unlock()
 		warn_kv := if rw.len > 0 { ',"retry_warning":${jstr(rw)}' } else { '' }
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  code
-			result_json: '{"ok":false,"error_code":${jstr(code)},"detail":${jstr(detail)},"reason":${jstr(detail)}${warn_kv}}'
-			summary:     'Diffusion edit failed (${code}): ${detail}'
-		}
+		return ImageAgentToolOutcome{ ok: false, error_code: code, result_json: '{"ok":false,"error_code":${jstr(code)},"detail":${jstr(detail)},"reason":${jstr(detail)}${warn_kv}}', summary: 'Diffusion edit failed (${code}): ${detail}' }
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')
-	update_image_health_snapshot_locked(st)
+	if model_name != prev_loaded_model
+		|| st.engine.health_summary().active_model.trim_space() != prev_loaded_model {
+		update_image_catalog_snapshot_locked(st)
+	} else {
+		update_image_health_snapshot_locked(st)
+	}
 	st.mu.unlock()
 	if timed_out || res.images.len == 0 {
 		code := if timed_out { 'image_generation_timeout' } else { 'empty_image_result' }
@@ -1226,7 +1230,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Failed to convert diffusion output: ${detail}'
 		}
 	}
-	label := if v := args_map['label'] { v.str() } else { 'Diffusion Edit' }
+	label := json_opt_str(args_map, 'label', 'Diffusion Edit')
 	mask_rgba := decode_agent_mask_rgba(chosen_mask, w, h)
 	pdiff := if !is_t2i && dec.width == w && dec.height == h {
 		compute_agent_pixel_diff(pre_rgba, rgba, mask_rgba, w, h)
@@ -1234,6 +1238,9 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		AgentPixelDiffMetrics{}
 	}
 	s.mu.@lock()
+	if model_name.len > 0 && s.active_model != model_name {
+		s.active_model = model_name
+	}
 	base_w := s.base_width
 	base_h := s.base_height
 	staged := s.stage_layer(label, 'image', rgba, dec.width, dec.height, parent_id) or {
@@ -1312,11 +1319,7 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Upscale target dims out of bounds'
 		}
 	}
-	raw_resampler := if v := args_map['resampler'] {
-		if v is json2.Null { 'lanczos3' } else { v.str().trim_space().to_lower() }
-	} else {
-		'lanczos3'
-	}
+	raw_resampler := json_opt_str(args_map, 'resampler', 'lanczos3').trim_space().to_lower()
 	resampler := if raw_resampler.len == 0 { 'lanczos3' } else { raw_resampler }
 	if resampler != 'lanczos3' && resampler != 'bicubic' {
 		return ImageAgentToolOutcome{
@@ -1429,7 +1432,7 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			}
 		}
 	}
-	label := if v := args_map['label'] { v.str() } else { 'Upscale ${dst_w}x${dst_h}' }
+	label := json_opt_str(args_map, 'label', 'Upscale ${dst_w}x${dst_h}')
 	mask_rgba := decode_agent_mask_rgba(active_mask_b64, w, h)
 	pdiff := if cur.width == w && cur.height == h {
 		compute_agent_pixel_diff(rgba, cur.pixels, mask_rgba, w, h)
@@ -1447,8 +1450,10 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Failed to stage upscale: ${detail}'
 		}
 	}
-	s.canvas_epoch++
-	s.stale_tracker.mark_mutated(s.canvas_epoch)
+	if !pdiff.is_noop || cur.width != w || cur.height != h {
+		s.canvas_epoch++
+		s.stale_tracker.mark_mutated(s.canvas_epoch)
+	}
 	state_id := s.canvas_state_id()
 	s.edits_since_inspect++
 	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)

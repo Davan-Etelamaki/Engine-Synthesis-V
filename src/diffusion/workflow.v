@@ -680,28 +680,12 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 		0.5,
 		0.85,
 	])!
-	clamped_strength := clamp_f32_range(req.strength, edit_quantiles.strength_min,
-		edit_quantiles.strength_max)
+	// Keep edit_quantiles advisory/informational only; preserve user-supplied strength and cfg_scale
+	// verbatim (supports distilled SD1.5/SDXL CFG 1.8..2.5 and subtle strength 0.20..0.30).
 	has_mask := req.mask_b64.trim_space().len > 0
 	default_kind := if has_mask { StageKind.inpaint } else { StageKind.img2img }
 	plan := validate_and_finalize_workflow(req.base, arch, true, has_mask, default_kind,
-		clamped_strength)!
-	mut clamped_stages := []WorkflowStage{cap: plan.stages.len}
-	for s in plan.stages {
-		eff_denoise := clamp_f32_range(s.denoise, edit_quantiles.strength_min,
-			edit_quantiles.strength_max)
-		// Preserve cfg_scale == 1.0 (distilled / CFG-disabled mode); clamp active or zero CFG to empirical [2%..98%] quantiles.
-		eff_cfg := if s.cfg_scale != 1.0 {
-			clamp_f32_range(s.cfg_scale, edit_quantiles.cfg_min, edit_quantiles.cfg_max)
-		} else {
-			s.cfg_scale
-		}
-		clamped_stages << WorkflowStage{
-			...s
-			denoise:   eff_denoise
-			cfg_scale: eff_cfg
-		}
-	}
+		req.strength)!
 	eff_refs := if req.reference_images_b64.len > 0 {
 		req.reference_images_b64.clone()
 	} else {
@@ -710,7 +694,6 @@ pub fn build_edit_workflow_plan(req ImageEditRequest, arch DiffusionArch) !Workf
 	validate_reference_images_b64(eff_refs)!
 	return WorkflowPlan{
 		...plan
-		stages:               clamped_stages
 		reference_images_b64: eff_refs
 		soft_blend:           req.soft_blend
 		tiled_upscale:        req.tiled_upscale

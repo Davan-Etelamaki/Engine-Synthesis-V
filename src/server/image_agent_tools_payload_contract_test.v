@@ -284,7 +284,7 @@ fn test_catalog_region_ops_selection_layer_payload_contracts() {
 	for spec in diffusion.canonical_image_op_schemas() {
 		if spec.server_exec {
 			server_op_n++
-			if spec.op.starts_with('sel.') {
+			if spec.op.starts_with('sel.') || spec.op.starts_with('mask.') {
 				sel_op_n++
 			}
 		}
@@ -469,9 +469,9 @@ fn test_control_studio_inspect_ask_payload_contracts() {
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()
 
-	// control_studio: every allowed action echoes its result fields + nested params.
-	params_json := '{"steps":20,"nested":{"a":1},"arr":[1,2,3]}'
-	for action in image_agent_allowed_ui_actions {
+	// control_studio: every allowed control_studio action echoes its result fields + nested params.
+	params_json := '{"steps":20,"name":"snap_1","nested":{"a":1},"arr":[1,2,3]}'
+	for action in image_agent_control_studio_actions {
 		out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
 			'{"action":"${action}","params":${params_json}}', epoch, 'pl-cs-${action}', mut
 			nil_ctx)

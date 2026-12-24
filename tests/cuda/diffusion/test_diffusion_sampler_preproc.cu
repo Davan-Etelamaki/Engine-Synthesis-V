@@ -400,6 +400,52 @@ static void test_cast_bf16_f16(bool quick, int warmup, int iters, cudaStream_t s
     report_roofline("cast_f16_to_bf16_vec8",
                     e1.max_abs == 0.0 && d_f16.verify_canaries("cast1_src") && d_out.verify_canaries("cast1_dst"),
                     e1, 0.0, 0.0, rm1, "bw-bound", quick ? "64K+3" : "4M");
+
+    // Row prescale BF16 -> FP16 and unscale FP16 -> BF16 (T5-XXL >65504 dynamic range).
+    const int32_t pr_rows = 4;
+    const int32_t pr_cols = 32;
+    std::vector<uint16_t> h_pr_in(static_cast<size_t>(pr_rows) * pr_cols);
+    std::vector<float> h_pr_ref(static_cast<size_t>(pr_rows) * pr_cols);
+    for (int32_t c = 0; c < pr_cols; ++c) {
+        h_pr_ref[0 * pr_cols + c] = (c & 1) ? -120000.0f : 250000.0f;
+        h_pr_ref[1 * pr_cols + c] = static_cast<float>(c - 16) * 0.25f;
+        h_pr_ref[2 * pr_cols + c] = 0.0f;
+        h_pr_ref[3 * pr_cols + c] = -400000.0f + static_cast<float>(c) * 8192.0f;
+    }
+    for (size_t i = 0; i < h_pr_in.size(); ++i) {
+        const __nv_bfloat16 b = __float2bfloat16_rn(h_pr_ref[i]);
+        h_pr_in[i] = *reinterpret_cast<const uint16_t*>(&b);
+        h_pr_ref[i] = __bfloat162float(b);
+    }
+    GuardedBuf<uint16_t> d_pr_in(h_pr_in.size()), d_pr_f16(h_pr_in.size()), d_pr_out(h_pr_in.size());
+    GuardedBuf<int32_t> d_pr_exp(static_cast<size_t>(pr_rows));
+    d_pr_in.upload(h_pr_in);
+    d_pr_f16.poison_and_verify(0x63u);
+    d_pr_out.poison_and_verify(0x64u);
+    ES_CHECK(es_diff_bf16_to_f16_row_prescale(d_pr_in.cptr(), d_pr_f16.ptr(), d_pr_exp.ptr(), pr_rows, pr_cols, stream));
+    ES_CHECK(es_diff_f16_to_bf16_row_unscale(d_pr_f16.cptr(), d_pr_out.ptr(), d_pr_exp.cptr(), pr_rows, pr_cols, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto h_pr_exp = d_pr_exp.download();
+    const auto h_pr_out = d_pr_out.download();
+    Err e2;
+    bool pr_ok = (h_pr_exp[0] > 0 && h_pr_exp[1] == 0 && h_pr_exp[2] == 0 && h_pr_exp[3] > 0);
+    for (size_t i = 0; i < h_pr_out.size(); ++i) {
+        const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(&h_pr_out[i]);
+        const float got = __bfloat162float(b);
+        if (!std::isfinite(got)) {
+            pr_ok = false;
+            break;
+        }
+        const double diff = std::fabs(static_cast<double>(got) - static_cast<double>(h_pr_ref[i]));
+        if (diff > e2.max_abs) e2.max_abs = diff;
+        e2.rel_l2 += diff * diff;
+    }
+    e2.rel_l2 = std::sqrt(e2.rel_l2);
+    report_roofline("bf16_f16_row_prescale_unscale",
+                    pr_ok && e2.max_abs <= 1024.0 && d_pr_in.verify_canaries("pr_in") &&
+                        d_pr_f16.verify_canaries("pr_f16") && d_pr_out.verify_canaries("pr_out") &&
+                        d_pr_exp.verify_canaries("pr_exp"),
+                    e2, 1024.0, 1e6, rm1, "bw-bound", "4x32");
 }
 
 static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t stream) {

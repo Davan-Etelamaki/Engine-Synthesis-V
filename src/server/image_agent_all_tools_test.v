@@ -829,19 +829,26 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()
 
-	// 10. control_studio: ALL 13 allowed UI actions + reject exec_js
-	for action in image_agent_allowed_ui_actions {
+	// 10. control_studio: ALL 13 allowed UI actions + reject internal & exec_js actions
+	for action in image_agent_control_studio_actions {
+		params_str := if action == 'snapshot_restore' {
+			'{"steps":20,"name":"snap_1"}'
+		} else {
+			'{"steps":20}'
+		}
 		out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
-			'{"action":"${action}","params":{"steps":20}}', epoch, 'req-cs-${action}', mut
+			'{"action":"${action}","params":${params_str}}', epoch, 'req-cs-${action}', mut
 			nil_ctx)
 		assert out.ok, 'control_studio failed for allowed action ${action}: ${out.result_json}'
 		assert out.ui_action_json.contains('"action":"${action}"')
 		assert out.ui_action_json.contains('"steps":20')
 	}
-	cs_bad := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
-		'{"action":"exec_js","params":{"code":"alert(1)"}}', epoch, 'req-cs-bad', mut
-		nil_ctx)
-	assert !cs_bad.ok && cs_bad.error_code == 'invalid_ui_action'
+	for internal_act in ['run_layer_ops', 'save_skill', 'delete_skill', 'exec_js'] {
+		cs_bad := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+			'{"action":"${internal_act}","params":{"code":"alert(1)"}}', epoch, 'req-cs-bad-${internal_act}',
+			mut nil_ctx)
+		assert !cs_bad.ok && cs_bad.error_code == 'invalid_ui_action'
+	}
 	record_tool_cov(trace_path, 'control_studio')
 
 	// 11. inspect_result: base, staged S1, fallback on missing with base, and layer_not_found on empty session

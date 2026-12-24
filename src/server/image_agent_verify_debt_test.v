@@ -49,47 +49,75 @@ fn test_verify_debt_refuse_then_downgrade_and_clear() {
 	assert v3.status == 'completed'
 
 	// Destroyed target before verification flips to unverifiable.
-	d.record_tool_effect('tc3', 'run_layer_ops', 'L2', true, false, false, 2)
-	d.mark_target_destroyed('L2')
+	d.record_tool_effect('tc3', 'run_diffusion_edit', 'S2', true, false, false, 2)
+	d.mark_target_destroyed('S2')
 	assert d.open_count() == 0
 	lines := d.unverified_lines()
 	assert lines.len == 1
-	assert lines[0].contains('L2')
+	assert lines[0].contains('S2')
+
+	// Non-image / client-only / setup tools MUST NOT open visual verification debt.
+	mut d_non_img := AgentVerifyDebtState{}
+	for non_img_tool in ['run_layer_ops', 'control_studio', 'save_skill', 'delete_skill',
+		'run_selection_mask', 'run_preprocessor_preview', 'batch'] {
+		d_non_img.record_tool_effect('ni_${non_img_tool}', non_img_tool, 'S1', true, false, false, 1)
+	}
+	assert d_non_img.open_count() == 0
+
+	// analyze_image_region MUST NOT clear visual verify debt; inspect_result on latest S2 clears S1 + S2.
+	mut d_multi := AgentVerifyDebtState{}
+	d_multi.record_tool_effect('m1', 'run_deterministic_ops', 'S1', true, false, false, 1)
+	d_multi.record_tool_effect('m2', 'run_diffusion_edit', 'S2', true, false, false, 2)
+	assert d_multi.open_count() == 2
+	d_multi.record_tool_effect('r1', 'analyze_image_region', 'S2', true, false, false, 2)
+	assert d_multi.open_count() == 2, 'analyze_image_region must not clear verify debt'
+	d_multi.record_tool_effect('r2', 'inspect_result', 'S2', true, false, false, 2)
+	assert d_multi.open_count() == 0, 'inspect_result on latest layer S2 must clear S1 and S2'
 }
 
 fn test_loop_guards_intent_stripped_repeat_and_no_effect() {
 	mut g := AgentLoopGuards{}
-	// Different free-text intent strings must produce the same repeat signature.
+	// Different free-text intent strings at the same canvas_epoch must produce the same repeat signature.
 	s1 := g.record_call('run_deterministic_ops', '{"intent":"try 1","ops":[{"op":"tone.adjust"}]}',
-		'S1', true, '', false)
+		'run_deterministic_ops:tone.adjust', true, '', false, 1)
 	assert !s1.repeat_nudge
 	s2 := g.record_call('run_deterministic_ops', '{"intent":"try 2","ops":[{"op":"tone.adjust"}]}',
-		'S1', true, '', false)
+		'run_deterministic_ops:tone.adjust', true, '', false, 1)
 	assert !s2.repeat_nudge
 	s3 := g.record_call('run_deterministic_ops', '{"intent":"try 3","ops":[{"op":"tone.adjust"}]}',
-		'S1', true, '', false)
+		'run_deterministic_ops:tone.adjust', true, '', false, 1)
 	assert s3.repeat_nudge
 	assert s3.note.contains('repeated identical')
 
-	// Per-target noEffect: nudge at 2, stop at 3.
+	// inspect_result() across 3 different canvas epochs must NEVER false-positive repeat_nudge.
+	mut g_insp := AgentLoopGuards{}
+	assert !g_insp.record_call('inspect_result', '{}', 'inspect_result:canvas', true, '', false, 1).repeat_nudge
+	assert !g_insp.record_call('inspect_result', '{}', 'inspect_result:canvas', true, '', false, 2).repeat_nudge
+	assert !g_insp.record_call('inspect_result', '{}', 'inspect_result:canvas', true, '', false, 3).repeat_nudge
+
+	// Per-target noEffect using stable target key (NOT newly allocated S1/S2/S3): nudge at 2, stop at 3.
 	mut g2 := AgentLoopGuards{}
-	n1 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":1}]}', 'S2',
-		true, '', true)
+	tk := stable_agent_guard_target_key('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":1}]}')
+	assert tk == 'run_deterministic_ops:tone.adjust'
+	n1 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":1}]}', tk, true,
+		'', true, 1)
 	assert !n1.no_effect_nudge && !n1.should_stop
-	n2 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":2}]}', 'S2',
-		true, '', true)
+	n2 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":2}]}', tk, true,
+		'', true, 2)
 	assert n2.no_effect_nudge && !n2.should_stop
-	n3 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":3}]}', 'S2',
-		true, '', true)
+	n3 := g2.record_call('run_deterministic_ops', '{"ops":[{"op":"tone.adjust","v":3}]}', tk, true,
+		'', true, 3)
 	assert n3.should_stop && n3.stop_reason == 'no_effect_limit'
 
 	// Consecutive error stop at 5.
 	mut g3 := AgentLoopGuards{}
 	for i := 0; i < 4; i++ {
-		es := g3.record_call('run_diffusion_edit', '{"i":${i}}', 'canvas', false, 'err', false)
+		es := g3.record_call('run_diffusion_edit', '{"i":${i}}', 'run_diffusion_edit:canvas', false,
+			'err', false, 1)
 		assert !es.should_stop
 	}
-	e5 := g3.record_call('run_diffusion_edit', '{"i":4}', 'canvas', false, 'err', false)
+	e5 := g3.record_call('run_diffusion_edit', '{"i":4}', 'run_diffusion_edit:canvas', false, 'err',
+		false, 1)
 	assert e5.should_stop && e5.stop_reason == 'consecutive_error_limit'
 }
 
@@ -171,15 +199,42 @@ fn test_two_phase_batch_tool_and_salvage_request() {
 	assert compacted.contains('[image omitted]')
 	assert !compacted.contains('AAAA')
 
-	// Salvage DONE-only request constrains tools strictly to done.
+	// Salvage DONE-only request constrains tools strictly to done, merges user messages,
+	// and includes Action Ledger + staged layers.
+	sess.original_goal = 'Desaturate the image'
+	sess.compactor.record_ledger_action(1, 'run_deterministic_ops', 'S1', true, 'desaturated')
 	salvage := build_agent_salvage_done_request_json('test-model', &sess, 'max_turns', [
 		'- run_deterministic_ops(S1): not verified',
 	])
 	dec := (json2.decode[json2.Any](salvage) or { panic(err) }).as_map()
 	tools := (dec['tools'] or { panic('missing tools') }).as_array()
 	assert tools.len == 1
+	msgs := (dec['messages'] or { panic('missing messages') }).as_array()
+	// System + single merged user message (zero adjacent user messages).
+	assert msgs.len == 2
 	assert salvage.contains('"name":"done"')
+	assert salvage.contains('<action-ledger>')
+	assert salvage.contains('Staged layers:')
+	assert salvage.contains('S1')
 	assert salvage.contains('not verified')
+
+	// Batch validation coerces stringified step args and validates skill required keys & control_studio actions.
+	coerced_batch := '{"steps":[{"tool":"run_deterministic_ops","arguments":{"ops":"[{\\"op\\":\\"tone.desaturate\\"}]"}},{"tool":"inspect_result","arguments":{}}]}'
+	coerced_out := execute_agent_tool_call_with_ctx(mut sess, 'batch', coerced_batch, epoch,
+		'req-b3', mut nil_ctx)
+	assert coerced_out.ok
+	assert sess.verify_debt.open_count() == 0, 'inspect_result inside batch must clear debt opened by prior batch step'
+	assert coerced_out.preview_thumb_b64.len > 0
+
+	bad_skill_batch := '{"steps":[{"tool":"save_skill","arguments":{"id":"my_skill","title":"T"}}]}'
+	bad_skill_out := execute_agent_tool_call_with_ctx(mut sess, 'batch', bad_skill_batch, epoch,
+		'req-b4', mut nil_ctx)
+	assert !bad_skill_out.ok && bad_skill_out.error_code == 'batch_validation_failed'
+
+	bad_ctrl_batch := '{"steps":[{"tool":"control_studio","arguments":{"action":"save_skill"}}]}'
+	bad_ctrl_out := execute_agent_tool_call_with_ctx(mut sess, 'batch', bad_ctrl_batch, epoch,
+		'req-b5', mut nil_ctx)
+	assert !bad_ctrl_out.ok && bad_ctrl_out.error_code == 'batch_validation_failed'
 }
 
 fn test_stream_image_agent_edit_map_writes_cors_and_sse_outcome() {
@@ -289,7 +344,7 @@ fn test_r2_audit_regressions_pairing_batch_ui_actions_and_salvage_summary() {
 	assert ua_out.extra_ui_actions[0].contains('"action":"clear_mask"')
 	assert ua_out.extra_ui_actions[1].contains('"action":"run_layer_ops"')
 
-	// R2-6: extract_salvage_done_summary extracts summary from done tool call only when content is empty.
+	// R2-6: extract_salvage_done_summary extracts summary from done tool call, deduping only if identical to res.content.
 	res_tool_only := AgentTurnStreamResult{
 		content:    ''
 		tool_calls: [
@@ -301,9 +356,14 @@ fn test_r2_audit_regressions_pairing_batch_ui_actions_and_salvage_summary() {
 		]
 	}
 	assert extract_salvage_done_summary(res_tool_only) == 'Completed tone pass; sky unverified.'
-	res_with_content := AgentTurnStreamResult{
-		content:    'Already streamed summary'
+	res_diff_content := AgentTurnStreamResult{
+		content:    'Streamed preamble text'
 		tool_calls: res_tool_only.tool_calls
 	}
-	assert extract_salvage_done_summary(res_with_content) == ''
+	assert extract_salvage_done_summary(res_diff_content) == 'Completed tone pass; sky unverified.'
+	res_same_content := AgentTurnStreamResult{
+		content:    'Completed tone pass; sky unverified.'
+		tool_calls: res_tool_only.tool_calls
+	}
+	assert extract_salvage_done_summary(res_same_content) == ''
 }

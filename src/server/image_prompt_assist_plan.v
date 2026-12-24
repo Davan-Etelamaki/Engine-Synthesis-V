@@ -172,15 +172,21 @@ fn parse_prompt_assist_region_tuple(arr []json2.Any, label string) ?PromptAssist
 	if arr.len != 4 {
 		return none
 	}
-	for el in arr {
+	mut raw_vals := [4]f64{}
+	for i, el in arr {
 		if !json_is_numeric(el) {
 			return none
 		}
+		fv := el.f64()
+		if math.is_nan(fv) || math.is_inf(fv, 0) || fv > 1.0 {
+			return none
+		}
+		raw_vals[i] = fv
 	}
-	x1 := prompt_assist_clamp_unit(arr[0].f64())
-	y1 := prompt_assist_clamp_unit(arr[1].f64())
-	x2 := prompt_assist_clamp_unit(arr[2].f64())
-	y2 := prompt_assist_clamp_unit(arr[3].f64())
+	x1 := prompt_assist_clamp_unit(raw_vals[0])
+	y1 := prompt_assist_clamp_unit(raw_vals[1])
+	x2 := prompt_assist_clamp_unit(raw_vals[2])
+	y2 := prompt_assist_clamp_unit(raw_vals[3])
 	if x2 <= x1 || y2 <= y1 {
 		return none
 	}
@@ -212,11 +218,24 @@ fn parse_prompt_assist_regions(any json2.Any) []PromptAssistRegion {
 		}
 		if item is map[string]json2.Any {
 			rm := item.as_map()
-			lbl := if v := rm['label'] { v.str().trim_space() } else { 'object' }
-			x1 := prompt_assist_clamp_unit(if v := rm['x1'] { v.f64() } else { 0.0 })
-			y1 := prompt_assist_clamp_unit(if v := rm['y1'] { v.f64() } else { 0.0 })
-			x2 := prompt_assist_clamp_unit(if v := rm['x2'] { v.f64() } else { 0.0 })
-			y2 := prompt_assist_clamp_unit(if v := rm['y2'] { v.f64() } else { 0.0 })
+			lbl := if v := rm['label'] {
+				if v is json2.Null { 'object' } else { v.str().trim_space() }
+			} else {
+				'object'
+			}
+			rx1 := if v := rm['x1'] { v.f64() } else { 0.0 }
+			ry1 := if v := rm['y1'] { v.f64() } else { 0.0 }
+			rx2 := if v := rm['x2'] { v.f64() } else { 0.0 }
+			ry2 := if v := rm['y2'] { v.f64() } else { 0.0 }
+			if math.is_nan(rx1) || math.is_inf(rx1, 0) || rx1 > 1.0 || math.is_nan(ry1)
+				|| math.is_inf(ry1, 0) || ry1 > 1.0 || math.is_nan(rx2) || math.is_inf(rx2, 0)
+				|| rx2 > 1.0 || math.is_nan(ry2) || math.is_inf(ry2, 0) || ry2 > 1.0 {
+				continue
+			}
+			x1 := prompt_assist_clamp_unit(rx1)
+			y1 := prompt_assist_clamp_unit(ry1)
+			x2 := prompt_assist_clamp_unit(rx2)
+			y2 := prompt_assist_clamp_unit(ry2)
 			if x2 <= x1 || y2 <= y1 {
 				continue
 			}

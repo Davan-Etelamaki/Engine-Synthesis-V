@@ -5,6 +5,163 @@ module server
 import diffusion
 import json2
 import math
+import sync
+
+const image_agent_control_studio_actions = ['set_params', 'set_prompt', 'set_controlnet',
+	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask', 'open_export',
+	'snapshot_save', 'snapshot_restore', 'snapshot_list']
+
+struct AgentStudioSessionOverrides {
+	loras       []diffusion.LoraUnit
+	controlnets []diffusion.ControlNetUnit
+}
+
+@[heap]
+struct AgentStudioOverridesStore {
+mut:
+	mu   sync.Mutex
+	by_s map[string]AgentStudioSessionOverrides
+}
+
+const global_agent_studio_overrides = &AgentStudioOverridesStore{}
+
+fn json_opt_str(m map[string]json2.Any, key string, fallback string) string {
+	v := m[key] or { return fallback }
+	if v is json2.Null {
+		return fallback
+	}
+	return v.str()
+}
+
+fn json_opt_i64(m map[string]json2.Any, key string, fallback i64) i64 {
+	v := m[key] or { return fallback }
+	if v is json2.Null || !json_any_is_num(v) {
+		return fallback
+	}
+	return v.i64()
+}
+
+fn get_agent_studio_overrides(session_id string) AgentStudioSessionOverrides {
+	if session_id.len == 0 {
+		return AgentStudioSessionOverrides{}
+	}
+	mut store := unsafe { global_agent_studio_overrides }
+	store.mu.@lock()
+	defer {
+		store.mu.unlock()
+	}
+	if ov := store.by_s[session_id] {
+		return AgentStudioSessionOverrides{
+			loras:       ov.loras.clone()
+			controlnets: ov.controlnets.clone()
+		}
+	}
+	return AgentStudioSessionOverrides{}
+}
+
+fn set_agent_studio_loras(session_id string, loras []diffusion.LoraUnit) {
+	if session_id.len == 0 {
+		return
+	}
+	mut store := unsafe { global_agent_studio_overrides }
+	store.mu.@lock()
+	defer {
+		store.mu.unlock()
+	}
+	if store.by_s.len >= 256 && session_id !in store.by_s {
+		store.by_s.clear()
+	}
+	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
+	store.by_s[session_id] = AgentStudioSessionOverrides{
+		loras:       loras.clone()
+		controlnets: prev.controlnets.clone()
+	}
+}
+
+fn set_agent_studio_controlnets(session_id string, cns []diffusion.ControlNetUnit) {
+	if session_id.len == 0 {
+		return
+	}
+	mut store := unsafe { global_agent_studio_overrides }
+	store.mu.@lock()
+	defer {
+		store.mu.unlock()
+	}
+	if store.by_s.len >= 256 && session_id !in store.by_s {
+		store.by_s.clear()
+	}
+	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
+	store.by_s[session_id] = AgentStudioSessionOverrides{
+		loras:       prev.loras.clone()
+		controlnets: cns.clone()
+	}
+}
+
+fn agent_valid_layer_ids_locked(s &ImageAgentSession) []string {
+	mut ids := []string{cap: s.staged.len + 1}
+	if s.base_width > 0 && s.base_height > 0 {
+		ids << 'base'
+	}
+	for st in s.staged {
+		if st.layer_id.len > 0 {
+			ids << st.layer_id
+		}
+	}
+	return ids
+}
+
+fn agent_valid_layer_ids_json_locked(s &ImageAgentSession) string {
+	ids := agent_valid_layer_ids_locked(s)
+	return '[${ids.map(jstr(it)).join(',')}]'
+}
+
+fn validate_and_encode_agent_layer_op(item json2.Any, valid_ops []string) !string {
+	if item !is map[string]json2.Any {
+		return error('op item must be an object')
+	}
+	om := item.as_map()
+	op_name := json_opt_str(om, 'op', '').trim_space()
+	if op_name !in valid_ops {
+		return error('unknown_op:${op_name}')
+	}
+	if op_name == 'draw.text' {
+		txt := json_opt_str(om, 'text', '').trim_space()
+		if txt.len == 0 {
+			return error('draw.text requires non-empty text')
+		}
+		return item.json_str()
+	}
+	if op_name == 'svg' {
+		raw_svg := if 'svg' in om {
+			json_opt_str(om, 'svg', '')
+		} else {
+			json_opt_str(om, 'svg_markup', '')
+		}
+		if raw_svg.trim_space().len == 0 {
+			return error('svg op requires non-empty svg markup')
+		}
+		san_svg := sanitize_prompt_assist_svg(raw_svg) or {
+			return error('invalid svg markup: ${err.msg()}')
+		}
+		mut parts := []string{cap: om.len + 1}
+		mut wrote_svg := false
+		for k, v in om {
+			if k == 'svg' || k == 'svg_markup' {
+				if !wrote_svg {
+					parts << '"svg":${jstr(san_svg)}'
+					wrote_svg = true
+				}
+				continue
+			}
+			parts << '${jstr(k)}:${v.json_str()}'
+		}
+		if !wrote_svg {
+			parts << '"svg":${jstr(san_svg)}'
+		}
+		return '{${parts.join(',')}}'
+	}
+	return item.json_str()
+}
 
 fn agent_working_layer_meta_locked(s &ImageAgentSession) (string, int, int) {
 	for i := s.staged.len - 1; i >= 0; i-- {
@@ -63,7 +220,24 @@ fn build_agent_studio_state_json(s &ImageAgentSession) string {
 	for sn in s.client_snapshot_names {
 		snap_rows << jstr(sn)
 	}
-	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"stale_export":${s.stale_tracker.is_export_stale()},"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"snapshot_names":[${snap_rows.join(',')}],"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
+	snap := read_image_catalog_snapshot()
+	active_model := if s.active_model.len > 0 { s.active_model } else { snap.active_model }
+	active_arch := if active_model.len > 0 {
+		arch := lookup_image_model_arch(active_model)
+		if arch.len > 0 { arch } else { snap.active_arch }
+	} else {
+		snap.active_arch
+	}
+	ov := get_agent_studio_overrides(s.session_id)
+	mut lora_rows := []string{cap: ov.loras.len}
+	for l in ov.loras {
+		lora_rows << '{"name":${jstr(l.name)},"weight":${l.weight:.2f}}'
+	}
+	mut cn_rows := []string{cap: ov.controlnets.len}
+	for cn in ov.controlnets {
+		cn_rows << '{"model":${jstr(cn.model)},"preprocessor":${jstr(cn.preprocessor.str())},"weight":${cn.weight:.2f},"guidance_start":${cn.guidance_start:.2f},"guidance_end":${cn.guidance_end:.2f},"enabled":${cn.enabled}}'
+	}
+	return '{"state_id":${jstr(s.canvas_state_id())},"canvas_epoch":${s.canvas_epoch},"stale_export":${s.stale_tracker.is_export_stale()},"active_model":${jstr(active_model)},"active_arch":${jstr(active_arch)},"loras":[${lora_rows.join(',')}],"controlnets":[${cn_rows.join(',')}],"canvas_dims":{"width":${w},"height":${h}},"working_layer_id":${jstr(working_id)},"active_layer_id":${jstr(active_layer_id)},"active_mask":{"has_selection":${has_sel},"has_user_mask":${has_mask},"coverage_pct":${cov_pct:.2f}},"undo_depth":${s.client_undo_depth},"redo_depth":${s.client_redo_depth},"snapshot_names":[${snap_rows.join(',')}],"staged_stack":[${staged_rows.join(',')}],"layers":${layers_json}}'
 }
 
 fn is_sel_clear_op_sequence(ops []diffusion.ImageOpItem) bool {
@@ -128,8 +302,8 @@ fn parse_agent_analyze_region(args_map map[string]json2.Any) !(f64, f64, f64, f6
 }
 
 fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.Any) ImageAgentToolOutcome {
-	action := (if v := args_map['action'] { v.str() } else { '' }).trim_space().to_lower()
-	if action !in image_agent_allowed_ui_actions {
+	action := json_opt_str(args_map, 'action', '').trim_space().to_lower()
+	if action !in image_agent_control_studio_actions {
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'invalid_ui_action'
@@ -139,16 +313,21 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	mut params_json := '{}'
 	mut saved_snap_name := ''
+	mut restore_snap_name := ''
+	mut switched_model := ''
+	mut has_params_map := false
+	mut params_map := map[string]json2.Any{}
 	if pv := args_map['params'] {
 		if pv is map[string]json2.Any {
+			has_params_map = true
+			params_map = pv.as_map()
 			params_json = pv.json_str()
 			if action == 'snapshot_save' {
-				pm := pv.as_map()
-				if nv := pm['name'] {
-					if nv !is json2.Null {
-						saved_snap_name = sanitize_agent_snapshot_name(nv.str())
-					}
-				}
+				saved_snap_name = sanitize_agent_snapshot_name(json_opt_str(params_map, 'name', ''))
+			} else if action == 'snapshot_restore' {
+				restore_snap_name = sanitize_agent_snapshot_name(json_opt_str(params_map, 'name', ''))
+			} else if action == 'set_params' {
+				switched_model = json_opt_str(params_map, 'model', '').trim_space()
 			}
 		} else if pv !is json2.Null {
 			return ImageAgentToolOutcome{
@@ -157,6 +336,64 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 				result_json: '{"ok":false,"error_code":"invalid_ui_params"}'
 				summary:     'control_studio params must be an object'
 			}
+		}
+	}
+	if action == 'snapshot_restore' && restore_snap_name.len == 0 {
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'invalid_ui_params'
+			result_json: '{"ok":false,"error_code":"invalid_ui_params","reason":"snapshot_restore requires non-empty params.name"}'
+			summary:     'snapshot_restore requires non-empty params.name'
+		}
+	}
+	if has_params_map && action == 'set_params' && 'loras' in params_map {
+		if parsed_loras := parse_agent_diffusion_loras(params_map) {
+			set_agent_studio_loras(s.session_id, parsed_loras)
+		}
+	} else if has_params_map && action == 'set_controlnet' {
+		clear_cn := if cv := params_map['clear'] {
+			if cv is bool { cv } else { false }
+		} else {
+			false
+		}
+		enabled_cn := if ev := params_map['enabled'] {
+			if ev is bool { ev } else { true }
+		} else {
+			true
+		}
+		cn_model := json_opt_str(params_map, 'model', '').trim_space()
+		if clear_cn || !enabled_cn {
+			set_agent_studio_controlnets(s.session_id, []diffusion.ControlNetUnit{})
+		} else if cn_model.len > 0 {
+			pre_str := json_opt_str(params_map, 'preprocessor', 'none').trim_space()
+			pre_kind := diffusion.parse_preprocessor_kind(pre_str) or {
+				diffusion.PreprocessorKind.none
+			}
+			cn_w := if wv := params_map['weight'] {
+				if json_any_is_num(wv) { f32(wv.f64()) } else { f32(1.0) }
+			} else {
+				f32(1.0)
+			}
+			gs := if gsv := params_map['guidance_start'] {
+				if json_any_is_num(gsv) { f32(gsv.f64()) } else { f32(0.0) }
+			} else {
+				f32(0.0)
+			}
+			ge := if gev := params_map['guidance_end'] {
+				if json_any_is_num(gev) { f32(gev.f64()) } else { f32(1.0) }
+			} else {
+				f32(1.0)
+			}
+			set_agent_studio_controlnets(s.session_id, [
+				diffusion.ControlNetUnit{
+					enabled:        true
+					model:          cn_model
+					preprocessor:   pre_kind
+					weight:         cn_w
+					guidance_start: gs
+					guidance_end:   ge
+				},
+			])
 		}
 	}
 	s.mu.@lock()
@@ -170,6 +407,8 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 	} else if action == 'snapshot_save' && saved_snap_name.len > 0
 		&& saved_snap_name !in s.client_snapshot_names && s.client_snapshot_names.len < 32 {
 		s.client_snapshot_names << saved_snap_name
+	} else if action == 'set_params' && switched_model.len > 0 {
+		s.active_model = switched_model
 	}
 	studio_state := build_agent_studio_state_json(s)
 	s.mu.unlock()

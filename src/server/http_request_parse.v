@@ -884,7 +884,23 @@ fn (mut h Handler) advance_template_fast_forward(mut tpl_ctrl cognition.DynamicT
 	return '', []u32{}
 }
 
+fn parse_decode_mode_opt(req_map map[string]json2.Any) !string {
+	dm := req_map['decode_mode'] or { return 'default' }
+	if dm is json2.Null {
+		return 'default'
+	}
+	if dm !is string {
+		return error('decode_mode must be a string (default, spec, or nospec)')
+	}
+	mode := dm.str().trim_space().to_lower()
+	if mode.len == 0 || mode in ['default', 'spec', 'nospec'] {
+		return if mode.len == 0 { 'default' } else { mode }
+	}
+	return error('invalid decode_mode "${mode}": expected default, spec, or nospec')
+}
+
 fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int) !RequestForwardExtras {
+	_ = parse_decode_mode_opt(req_map)!
 	mut min_toks := 0
 	if mv := req_map['min_tokens'] {
 		if !(mv is json2.Null) {
@@ -1206,7 +1222,7 @@ fn (mut h Handler) consume_multimodal_rows_progress(image_spans []model.ImageEmb
 
 // release_multimodal_request_rows drops every remaining pin held by a finished request.
 fn (mut h Handler) release_multimodal_request_rows(req_id u64) {
-	if req_id == 0 || h.opts.model == unsafe { nil } || h.opts.model.vision_enc == unsafe { nil } {
+	if h.opts.model == unsafe { nil } || h.opts.model.vision_enc == unsafe { nil } {
 		return
 	}
 	mut venc := h.opts.model.vision_enc

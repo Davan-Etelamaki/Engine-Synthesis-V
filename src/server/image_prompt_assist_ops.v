@@ -64,12 +64,12 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 		return 0.0
 	}
 	k := key.to_lower()
-	if k in ['x', 'y', 'x0', 'y0', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'w', 'h',
+	if k in ['x', 'y', 'x0', 'y0', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'w', 'h', 'width', 'height',
 		'src_x', 'src_y', 'dst_x', 'dst_y', 'anchor_x', 'anchor_y', 'from_x', 'from_y', 'to_x',
 		'to_y', 'black', 'white', 'in_black', 'in_white', 'out_black', 'out_white'] {
 		return clamp_f64(val, 0.0, 1.0)
 	}
-	if k in ['rx', 'ry'] {
+	if k in ['rx', 'ry', 'r'] {
 		return clamp_f64(val, 0.0, 0.5)
 	}
 	if k in ['opacity', 'opac', 'hardness', 'grayscale', 'invert', 'pos', 't'] {
@@ -109,7 +109,7 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 		return clamp_f64(val, 0.05, 8.0)
 	}
 	if k in ['exposure'] {
-		return clamp_f64(val, -4.0, 4.0)
+		return clamp_f64(val, -3.0, 3.0)
 	}
 	if k in ['temperature', 'temp', 'tint', 'brightness', 'light', 'lightness', 'contrast', 'saturation',
 		'sat', 'shadows', 'highlights', 'midtones', 'vibrance', 'cyan_red', 'magenta_green',
@@ -125,7 +125,7 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 	}
 	if k in ['feather', 'radius', 'blur', 'blur_px', 'size', 'cell_size', 'stroke_width', 'expand',
 		'contract', 'grow', 'shrink', 'block_size'] {
-		return clamp_f64(val, -256.0, 256.0)
+		return clamp_f64(val, 0.0, 256.0)
 	}
 	if k in ['font_size'] {
 		return clamp_f64(val, 6.0, 256.0)
@@ -183,7 +183,7 @@ fn sanitize_editor_op_value(op_name string, key string, val json2.Any, depth int
 			ident := sanitize_editor_op_kind_ident(val)
 			return if ident.len > 0 { jstr(ident) } else { none }
 		}
-		if kl in ['target', 'layer', 'src_layer', 'mask_layer', 'other', 'id'] {
+		if kl in ['target', 'layer', 'src_layer', 'mask_layer', 'other', 'id', 'with'] {
 			tid := sanitize_editor_op_target(val)
 			return if tid.len > 0 { jstr(tid) } else { none }
 		}
@@ -479,7 +479,12 @@ fn parse_prompt_assist_layer_stack(raw json2.Any) string {
 					continue
 				}
 				lm := item.as_map()
-				id := if v := lm['id'] { sanitize_editor_op_target(v.str()) } else { 'L${i}' }
+				raw_id := if v := lm['id'] {
+					if v is json2.Null { '' } else { sanitize_editor_op_target(v.str()) }
+				} else {
+					''
+				}
+				id := if raw_id.len > 0 { raw_id } else { 'L${i}' }
 				kind := if v := lm['kind'] {
 					normalize_prompt_assist_layer_kind(v.str())
 				} else {
@@ -628,14 +633,23 @@ fn extract_upstream_error_code(body string) string {
 }
 
 fn prompt_assist_editor_ops_rules() string {
-	return 'TOOL DECISION RULE (MANDATORY): Even when the user does not mention editing tools, whenever the request involves color/tone/lighting grading (levels, curves, white_balance, balance, hsl, shadow_highlight, colorize, gradient_map, quantize, desaturate, auto_balance), filters/styles (sharpen, blur, vignette, grain, pixelate, drop_shadow, outer_glow, stroke), subject/background cutout (sel.subject, sel.wand, sel.color_range, sel.modify), geometry/warp (crop, basic, perspective, liquify), or paint/retouch/text (fill, gradient, stroke, clone, heal, dodge_burn, text): YOU MUST populate "editor_ops":[...] using exact op names from the catalog! If the entire request can be fulfilled deterministically with editor_ops (no new objects/faces/scenes need to be generated), SET "skip_diffusion":true and "edit_mode":"composite" so the GPU pixel engine executes it cleanly in milliseconds and you inspect the result on the next review pass. Only use diffusion ("skip_diffusion":false) when generating/redrawing visual content; on hybrid edits (partly generative + partly lighting/color/text/compositing), pair "editor_ops" with diffusion ("regions"/"mask_shapes" + "suggested_controlnet") in the same turn or as a follow-up step. Always inspect "LIVE LAYER STACK:" above and target existing layer IDs (L0, L1, ...) directly via stack.update/stack.delete/stack.reorder/tone.*/fx.*/style.set instead of recreating layers. ' +
-		'STATEFUL EDITOR OPS ("editor_ops", max 16/turn, target=L0..Ln or "\$last", all coords normalized [0..1]; top-level fields: op, target, mode/kind/action/type, color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection; numeric scalars go in "params" or top-level; colors are [r,g,b,a] 0..255 or "#RRGGBB"; set "skip_diffusion":true for deterministic editor turns reviewed on the next pass): ' +
-		'stack.create{kind,name,opac,blend,ref}, stack.update{opac,blend,vis,name}, stack.delete, stack.reorder{to_index}, stack.duplicate, stack.merge{with}, stack.clip_mask{on}, stack.mask_attach{invert,feather}; ' +
-		'sel.shape(mode=rect|ellipse|lasso,params:{x,y,w,h|cx,cy,rx,ry,feather},points:[x,y,...]) (for ellipse, rx/ry are half-width/half-height radii <=0.5, never diameters or x2/y2; use sel.shape mode="lasso" for stateful selection-driven inpaint or mask_shapes type="polygon" for direct mask polygons), sel.wand(params:{x,y,tolerance},contiguous), sel.color_range(color,invert,params:{tolerance,fuzziness}), sel.subject(params:{tolerance,feather}), sel.modify(mode=all|none|clear|invert|grow|shrink|feather|border,params:{radius}), sel.bool(mode=union|subtract|intersect,mask_b_b64); ' +
-		'tone.levels(params:{in_black,in_white,gamma,out_black,out_white}), tone.curves(points,curve_r,curve_g,curve_b), tone.balance(params:{exposure,brightness,contrast,shadows_r,shadows_g,shadows_b,midtones_r,midtones_g,midtones_b,highlights_r,highlights_g,highlights_b}), tone.white_balance(params:{temp,tint}), tone.hsl(params:{vibrance,saturation,hue,lightness}), tone.shadow_highlight(params:{shadows,highlights}), tone.colorize(params:{hue,saturation,lightness}), tone.gradient_map(color,color2,stops), tone.quantize(params:{levels}), tone.desaturate(mode=luma|average|lightness), tone.auto_balance(); ' +
-		'fx.sharpen(params:{radius,amount,threshold}), fx.blur(mode=gaussian|motion|surface,params:{radius,threshold,angle_deg}), fx.vignette(params:{amount,midpoint,feather},color2), fx.grain(params:{amount,monochrome,seed}), fx.pixelate(params:{cell_size}); ' +
-		'style.set(mode=drop_shadow|outer_glow|stroke,color,params:{offset_x,offset_y,radius,opacity}); ' +
-		'xform.crop(params:{x,y,w,h}), xform.basic(params:{scale_x,scale_y,rotate_deg,flip_h,flip_v,tx,ty,offset_x,offset_y,skew_x,skew_y}), xform.perspective(points:[x0,y0,x1,y1,x2,y2,x3,y3]), xform.liquify(mode=push|bloat|pinch|swirl,params:{cx,cy,dx,dy,radius:0.03..0.6 (fraction of min(w,h), not px),strength},strokes); ' +
-		'draw.fill(mode=solid|flood,color,contiguous,params:{opacity,x,y,tolerance}), draw.gradient(mode=linear|radial|conic,color,color2,params:{x0,y0,x1,y1,opacity}), draw.stroke(mode=brush|eraser,color,points,params:{opacity,radius,hardness}), draw.clone(points,params:{src_x,src_y,opacity,radius,hardness}), draw.heal(points,params:{src_x,src_y,opacity,radius,hardness}), draw.dodge_burn(mode=dodge|burn,points,params:{exposure,strength,radius,hardness,range}), draw.text(text,color,params:{x,y,font_size}). ' +
-		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"},{"op":"tone.levels","target":"L0","in_black":0.12,"in_white":0.82,"gamma":1.0},{"op":"fx.sharpen","target":"L0","amount":1.2,"radius":1.0}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"xform.liquify","target":"L0","mode":"pinch","cx":0.5,"cy":0.22,"radius":0.22,"strength":0.35},{"op":"xform.liquify","target":"L0","mode":"push","cx":0.5,"cy":0.34,"dx":0.0,"dy":-0.04,"radius":0.16,"strength":0.5}],"skip_diffusion":true}. '
+	mut catalog_parts := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		mut meta := []string{}
+		if spec.modes.len > 0 {
+			meta << 'mode=${spec.modes.join('|')}'
+		}
+		if spec.numeric_params.len > 0 {
+			meta << 'params:{${spec.numeric_params.join(',')}}'
+		}
+		if meta.len > 0 {
+			catalog_parts << '${spec.op}(${meta.join(',')})'
+		} else {
+			catalog_parts << spec.op
+		}
+	}
+	return 'TOOL DECISION RULE (MANDATORY): Even when the user does not mention editing tools, whenever the request involves color/tone/lighting grading, filters/styles, cleanup/healing, subject/background cutout, geometry/warp, compositing, or paint/retouch/text: YOU MUST populate "editor_ops":[...] using exact op names from the canonical catalog! If the entire request can be fulfilled deterministically with editor_ops (no new objects/faces/scenes need to be generated), SET "skip_diffusion":true and "edit_mode":"composite" so the GPU pixel engine executes it cleanly in milliseconds and you inspect the result on the next review pass. Only use diffusion ("skip_diffusion":false) when generating/redrawing visual content; on hybrid edits, pair "editor_ops" with diffusion ("regions"/"mask_shapes" + "suggested_controlnet"). Always inspect "LIVE LAYER STACK:" above and target existing layer IDs (L0, L1, ...) directly instead of recreating layers. ' +
+		'STATEFUL EDITOR OPS ("editor_ops", max 16/turn, target=L0..Ln or "\$last", all coords normalized [0..1]; for ellipse, rx/ry are half-width/half-height radii <=0.5, never diameters or x2/y2; top-level fields: op, target, mode/kind/action/type, color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection; numeric scalars go in "params" or top-level; colors are [r,g,b,a] 0..255 or "#RRGGBB"): ' +
+		catalog_parts.join(', ') + '. ' +
+		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true}. '
 }

@@ -126,6 +126,28 @@ fn test_store_guards_history_layers_diffs_and_summaries() {
 	} else {
 		assert false, 'expected duplicate_tool_call'
 	}
+	// Changing active mask or canvas_epoch allows retrying without duplicate_tool_call block.
+	sess.selection_b64 = 'REFINED_MASK_B64'
+	assert check_agent_tool_guards(mut sess, 'run_diffusion_edit', '{"b":2,"a":1}', 0) == none
+
+	// Control studio actions (13) vs full allowed UI actions (16).
+	assert image_agent_control_studio_actions.len == 13
+	assert image_agent_allowed_ui_actions.len == 16
+	assert 'save_skill' !in image_agent_control_studio_actions
+	assert 'save_skill' in image_agent_allowed_ui_actions
+	assert is_allowed_agent_ui_action_payload('{"action":"save_skill","params":{}}')
+	assert !is_allowed_agent_ui_action_payload('{"action":"evil_unlisted_action"}')
+
+	// parse_agent_request_client_state populates undo/redo/active_layer_id/loras/controlnets.
+	cs_map := decode_json_object('{"undo_depth":5,"redo_depth":2,"active_layer_id":"L3","loras":[{"name":"detail"}],"controlnets":[{"name":"canny"}]}') or {
+		panic(err)
+	}
+	parse_agent_request_client_state(cs_map, mut sess)
+	assert sess.client_undo_depth == 5
+	assert sess.client_redo_depth == 2
+	assert sess.client_active_layer_id == 'L3'
+	assert sess.client_loras_json.contains('detail')
+	assert sess.client_controlnets_json.contains('canny')
 
 	hist_map := decode_json_object('{"chat_history":[{"role":"user","content":"Hi"},{"role":"user","content":"Again"},{"role":"assistant","content":"Done"},{"role":"system","content":"Ignored"}]}') or {
 		panic(err)
@@ -146,7 +168,11 @@ fn test_store_guards_history_layers_diffs_and_summaries() {
 	a := [u8(10), 20, 30, 255]
 	b := [u8(40), 20, 30, 255]
 	diff, status := compute_rgba_diff_info(a, 1, 1, b, 1, 1)
-	assert status == 'ok' && diff > 9.9 && diff < 10.1
+	assert status == 'ok' && diff > 7.4 && diff < 7.6
+	// Alpha-only difference must be detected (non-zero).
+	c := [u8(10), 20, 30, 155]
+	adiff, astatus := compute_rgba_diff_info(a, 1, 1, c, 1, 1)
+	assert astatus == 'ok' && adiff > 24.9 && adiff < 25.1
 	_, mm_status := compute_rgba_diff_info(a, 1, 1, b, 2, 1)
 	assert mm_status == 'dimension_mismatch'
 	df_json := format_staged_diff_fields_json(ImageAgentStagedLayer{
@@ -157,7 +183,7 @@ fn test_store_guards_history_layers_diffs_and_summaries() {
 		diff_vs_prev:     -1.0
 		diff_prev_status: 'no_previous_layer'
 	}, 1, 1)
-	assert df_json.contains('"mean_abs_diff_vs_base":10.000')
+	assert df_json.contains('"mean_abs_diff_vs_base":7.500')
 	assert summarize_agent_tool_call('list_assets', '{}').contains('models')
 	assert summarize_agent_tool_call('control_studio', '{"action":"clear_mask"}') == 'control_studio: clear_mask'
 }

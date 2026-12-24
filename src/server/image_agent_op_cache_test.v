@@ -51,15 +51,27 @@ fn test_alpha_equivalent_op_key_renaming_and_budget_cap() {
 	assert ent.result_rgba.len == 40
 	assert cache.hits == 1
 
-	// Eviction when inserting 2 more 40-byte entries into 100-byte budget.
+	// Default budget is 32 MiB.
+	assert agent_op_cache_default_budget_bytes == i64(32) * 1024 * 1024
+
+	// Eviction respects LRU order refreshed by get(): k1 was accessed after kb3, so kb3 is evicted first.
 	mut kb3 := AgentOpKeyBuilder{}
 	kb3.field('op', 'b')
+	k3 := kb3.finish()
 	mut kb4 := AgentOpKeyBuilder{}
 	kb4.field('op', 'c')
-	assert cache.put(kb3.finish(), ok_buf, 2, 5, 1)
-	assert cache.put(kb4.finish(), ok_buf, 2, 5, 1)
+	k4 := kb4.finish()
+	assert cache.put(k3, ok_buf, 2, 5, 1)
+	// Access k1 again so k1 becomes MRU and k3 becomes LRU.
+	_, _ = cache.get(k1, ['S99']) or { panic('expected k1 hit before eviction') }
+	assert cache.put(k4, ok_buf, 2, 5, 1)
 	assert cache.used_bytes <= 100
 	assert cache.evictions >= 1
+	// k1 should still be resident (refreshed by get), while k3 was evicted.
+	_, _ = cache.get(k1, ['S99']) or { panic('k1 should survive LRU eviction after get() refresh') }
+	if _, _ := cache.get(k3, ['S99']) {
+		assert false, 'k3 should have been evicted as LRU'
+	}
 }
 
 fn test_isolated_savepoint_and_stale_render_tracker() {
@@ -105,6 +117,12 @@ fn test_scratch_verified_op_repair_synonyms() {
 	assert rep.diagnostic.contains('brightness->tone.levels')
 	assert rep.diagnostic.contains('blur->fx.blur')
 	assert !rep.diagnostic.contains('totally_nonexistent_op_xyz')
+
+	// No-op rewrite with unrecognized target param (brightness with amount=0.2) must NOT emit tone.levels hint.
+	noop_raw := (json2.decode[json2.Any]('[{"op":"brightness","amount":0.2}]') or { panic(err) }).as_array()
+	rep_noop := repair_agent_ops_on_scratch(noop_raw, 64, 64)
+	assert !rep_noop.repaired
+	assert !rep_noop.diagnostic.contains('brightness->tone.levels')
 }
 
 fn test_sse_event_ring_since_seq_and_steering_queue() {
@@ -214,4 +232,18 @@ fn test_r2_audit_regressions_op_key_dims_strict_num_and_sse_id_replay() {
 	wire := rbuf[..n].bytestr()
 	assert wire.contains('id: 1\nevent: session\n')
 	assert wire.contains('id: 2\nevent: tool_result\n')
+
+	// resolve_agent_tool_call_slot checks redirected slot (not raw_idx) on subsequent tool conflicts.
+	mut builders := {
+		0: AgentToolCallBuilder{ id: 'c0', name: 'inspect_result' }
+		1: AgentToolCallBuilder{ id: 'c1', name: 'run_deterministic_ops' }
+	}
+	mut redirects := {
+		0: 1
+	}
+	// raw_idx=0 is redirected to slot 1 (run_deterministic_ops); a new inspect_result with empty id
+	// must conflict with slot 1 and allocate slot 2 (NOT match slot 0!).
+	slot := resolve_agent_tool_call_slot(builders, mut redirects, true, 0, '', 'inspect_result')
+	assert slot == 2
+	assert redirects[0] == 2
 }

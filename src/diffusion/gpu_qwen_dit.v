@@ -410,8 +410,17 @@ fn qwen_dit_apply_lora_stack(x_bf16 voidptr, out_bf16 voidptr, rows int, k_dim i
 			continue
 		}
 		validate_gpu_lora_adapter(ad, k_dim, n_dim)!
-		lora_apply_bf16(x_bf16, out_bf16, ad.a_mat, ad.b_mat, ad.tmp_rank, rows, k_dim, n_dim,
-			ad.rank, ad.scale, stream)!
+		if ad.tmp_rank_bytes > 0 {
+			rc_l := cuda.diff_lora_apply_bf16_checked(x_bf16, out_bf16, ad.a_mat, ad.b_mat,
+				voidptr(ad.tmp_rank), ad.tmp_rank_bytes, i32(rows), i32(k_dim), i32(n_dim),
+				i32(ad.rank), ad.scale, stream)
+			if rc_l != 0 {
+				return error('gpu_qwen_dit: diff_lora_apply_bf16_checked failed rc=${rc_l} (rows=${rows} rank=${ad.rank} tmp_bytes=${ad.tmp_rank_bytes})')
+			}
+		} else {
+			lora_apply_bf16(x_bf16, out_bf16, ad.a_mat, ad.b_mat, ad.tmp_rank, rows, k_dim, n_dim,
+				ad.rank, ad.scale, stream)!
+		}
 	}
 }
 

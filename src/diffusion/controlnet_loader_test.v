@@ -172,7 +172,7 @@ fn test_controlnet_empty_and_zero_weight_plans() {
 			steps:  4
 		}]
 	}
-	res_empty := resolve_live_unet_controlnets('', &empty_plan, .sdxl, unsafe { nil })!
+	res_empty := resolve_live_unet_controlnets(unsafe { nil }, '', &empty_plan, .sdxl, unsafe { nil })!
 	assert res_empty.len == 0
 
 	zero_plan := WorkflowPlan{
@@ -190,7 +190,7 @@ fn test_controlnet_empty_and_zero_weight_plans() {
 			},
 		]
 	}
-	res_zero := resolve_live_unet_controlnets('', &zero_plan, .sd15, unsafe { nil })!
+	res_zero := resolve_live_unet_controlnets(unsafe { nil }, '', &zero_plan, .sd15, unsafe { nil })!
 	assert res_zero.len == 0
 
 	nan_plan := WorkflowPlan{
@@ -208,7 +208,7 @@ fn test_controlnet_empty_and_zero_weight_plans() {
 			},
 		]
 	}
-	if _ := resolve_live_unet_controlnets('', &nan_plan, .sdxl, unsafe { nil }) {
+	if _ := resolve_live_unet_controlnets(unsafe { nil }, '', &nan_plan, .sdxl, unsafe { nil }) {
 		assert false, 'expected NaN weight to fail closed'
 	}
 }
@@ -339,7 +339,7 @@ fn test_controlnet_arch_compatibility_fail_closed() {
 			},
 		]
 	}
-	if _ := resolve_live_unet_controlnets(tmp_dir, &bad_plan, .sdxl, unsafe { nil }) {
+	if _ := resolve_live_unet_controlnets(unsafe { nil }, tmp_dir, &bad_plan, .sdxl, unsafe { nil }) {
 		assert false, 'expected arch mismatch to fail closed'
 	}
 
@@ -359,7 +359,7 @@ fn test_controlnet_arch_compatibility_fail_closed() {
 			},
 		]
 	}
-	if _ := resolve_live_unet_controlnets(tmp_dir, &missing_plan, .sdxl, unsafe { nil }) {
+	if _ := resolve_live_unet_controlnets(unsafe { nil }, tmp_dir, &missing_plan, .sdxl, unsafe { nil }) {
 		assert false, 'expected missing CN file to fail closed'
 	}
 
@@ -380,7 +380,7 @@ fn test_controlnet_arch_compatibility_fail_closed() {
 				},
 			]
 		}
-		if _ := resolve_live_unet_controlnets(tmp_dir, &ok_plan, .sdxl, unsafe { nil }) {
+		if _ := resolve_live_unet_controlnets(unsafe { nil }, tmp_dir, &ok_plan, .sdxl, unsafe { nil }) {
 			assert false, 'expected non-CUDA GPU CN load to fail closed'
 		}
 	}
@@ -476,7 +476,7 @@ fn test_controlnet_arch_classifier_resize_modes_and_disabled_skip() {
 		controlnets: [disabled]
 	}, .qwen_image_21)!
 	assert plan.stages[0].controlnets.len == 0
-	assert (resolve_live_unet_controlnets('', &plan, .sdxl, unsafe { nil })!).len == 0
+	assert (resolve_live_unet_controlnets(unsafe { nil }, '', &plan, .sdxl, unsafe { nil })!).len == 0
 
 	// Canny threshold precedence + [0,255] normalization.
 	u_norm := ControlNetUnit{
@@ -485,4 +485,103 @@ fn test_controlnet_arch_classifier_resize_modes_and_disabled_skip() {
 	}
 	lo, hi := effective_canny_thresholds(u_norm)
 	assert math.abs(f64(lo) - 0.2) < 1e-3 && math.abs(f64(hi) - 0.6) < 1e-3
+}
+
+fn test_gfl_lookup_loras_keyed_not_shape_only_and_classic_cn_cache_hit() {
+	// Fix 2: FLUX LoRA lookup matches canonical layer keys only, never by shape alone.
+	ad_b0 := GpuLoraAdapter{
+		a_mat:   voidptr(u64(0x1001))
+		b_mat:   voidptr(u64(0x1002))
+		in_dim:  3072
+		out_dim: 9216
+		rank:    16
+		scale:   0.75
+	}
+	ad_b1 := GpuLoraAdapter{
+		a_mat:   voidptr(u64(0x2001))
+		b_mat:   voidptr(u64(0x2002))
+		in_dim:  3072
+		out_dim: 9216
+		rank:    16
+		scale:   0.5
+	}
+	by_key := {
+		'double_blocks.0.img_attn.qkv': [ad_b0]
+		'double_blocks.1.img_attn.qkv': [ad_b1]
+	}
+	hit0 := gfl_lookup_loras(by_key, ['double_blocks.0.img_attn.qkv'], 3072, 9216)
+	assert hit0.len == 1 && hit0[0].scale == f32(0.75)
+	hit2 := gfl_lookup_loras(by_key, ['double_blocks.2.img_attn.qkv'], 3072, 9216)
+	assert hit2.len == 0
+	// Epoch changes when key changes even for identical adapter pointers/shapes.
+	ep_a := gfl_flux_kv_lora_epoch({
+		'double_blocks.0.img_attn.qkv': [ad_b0]
+	})
+	ep_b := gfl_flux_kv_lora_epoch({
+		'double_blocks.1.img_attn.qkv': [ad_b0]
+	})
+	assert ep_a != ep_b
+
+	// Fix 7a: Classic ControlNet cached resolver reuses resident entry in eng.gpu_controlnet_cache.
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_cn_cache_hit_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	cn_file := os.join_path(tmp_dir, 'sdxl_canny.safetensors')
+	cnl_write_safetensors(cn_file, [
+		CnlTensorSpec{
+			name:  'controlnet_cond_embedding.conv_in.weight'
+			dtype: 'BF16'
+			shape: [i64(4), 3, 3, 3]
+			bytes: 4 * 3 * 3 * 3 * 2
+		},
+		CnlTensorSpec{
+			name:  'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight'
+			dtype: 'BF16'
+			shape: [i64(4), 2048]
+			bytes: 4 * 2048 * 2
+		},
+	], map[string]string{})
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		controlnet_dir:         tmp_dir
+		controlnet_cache_bytes: 1024 * 1024
+	})
+	eng.gpu_controlnet_cache['sdxl_canny'] = GpuModelWeights{
+		arch:             .sdxl
+		total_vram_bytes: 1024
+	}
+	plan := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				controlnets: [
+					ControlNetUnit{
+						model:   'sdxl_canny'
+						enabled: true
+						weight:  0.8
+					},
+				]
+			},
+		]
+	}
+	cns := resolve_live_unet_controlnets(&eng, tmp_dir, &plan, .sdxl, unsafe { nil }) or {
+		panic('expected cache hit to succeed without reload: ${err}')
+	}
+	assert cns.len == 1 && cns[0].name == 'sdxl_canny' && cns[0].weights != unsafe { nil }
+	assert eng.controlnet_seq == 1
+	assert 'sdxl_canny' in eng.controlnet_lru
+
+	// Boundary checks for is_ascii_digits ('0', '9', '/', ':', '') and track_max_bf16_tensor_bytes.
+	assert is_ascii_digits('0')
+	assert is_ascii_digits('9')
+	assert is_ascii_digits('019')
+	assert !is_ascii_digits('')
+	assert !is_ascii_digits('/')
+	assert !is_ascii_digits(':')
+	assert !is_ascii_digits('9a')
+	assert track_max_bf16_tensor_bytes(100, 'BF16', 200) == 200
+	assert track_max_bf16_tensor_bytes(200, 'BF16', 100) == 200
+	assert track_max_bf16_tensor_bytes(200, 'BF16', 200) == 200
+	assert track_max_bf16_tensor_bytes(100, 'F32', 500) == 100
+	assert track_max_bf16_tensor_bytes(100, 'F16', 500) == 100
 }

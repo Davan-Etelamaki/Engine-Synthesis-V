@@ -346,6 +346,162 @@ __global__ void cast_bf16_f16_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void bf16_to_f16_row_prescale_kernel(
+    const uint16_t* __restrict__ src_bf16,
+    uint16_t* __restrict__ dst_f16,
+    int32_t* __restrict__ d_row_exp,
+    int32_t rows,
+    int32_t cols)
+{
+    __shared__ float sh_max[8];
+    __shared__ int32_t sh_exp;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    for (int32_t r = static_cast<int32_t>(blockIdx.x); r < rows; r += static_cast<int32_t>(gridDim.x)) {
+        const uint16_t* srow = src_bf16 + static_cast<int64_t>(r) * cols;
+        uint16_t* drow = dst_f16 + static_cast<int64_t>(r) * cols;
+        const bool vec8 =
+            ((((reinterpret_cast<uintptr_t>(srow) | reinterpret_cast<uintptr_t>(drow)) & 15u) == 0u) &&
+             ((cols & 7) == 0));
+
+        float lmax = 0.0f;
+        int has_nf = 0;
+        if (vec8) {
+            const int n8 = cols >> 3;
+            const uint4* s8 = reinterpret_cast<const uint4*>(srow);
+            for (int i = tid; i < n8; i += 256) {
+                const uint4 u = s8[i];
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+                if (!isfinite(f0.x) || !isfinite(f0.y) || !isfinite(f1.x) || !isfinite(f1.y) ||
+                    !isfinite(f2.x) || !isfinite(f2.y) || !isfinite(f3.x) || !isfinite(f3.y)) {
+                    has_nf = 1;
+                } else {
+                    lmax = fmaxf(lmax, fmaxf(fabsf(f0.x), fabsf(f0.y)));
+                    lmax = fmaxf(lmax, fmaxf(fabsf(f1.x), fabsf(f1.y)));
+                    lmax = fmaxf(lmax, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                    lmax = fmaxf(lmax, fmaxf(fabsf(f3.x), fabsf(f3.y)));
+                }
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&srow[c]));
+                if (!isfinite(v)) {
+                    has_nf = 1;
+                } else {
+                    lmax = fmaxf(lmax, fabsf(v));
+                }
+            }
+        }
+
+        const int row_nf = __syncthreads_or(has_nf);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+        }
+        if (lane == 0) sh_max[warp] = lmax;
+        __syncthreads();
+        if (tid == 0) {
+            float m = sh_max[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) m = fmaxf(m, sh_max[w]);
+            int32_t exp_r = 0;
+            if (!row_nf && isfinite(m) && m > 8.0f) {
+                int e = 0;
+                frexpf(m, &e);
+                exp_r = e - 3;
+                if (exp_r < 0) exp_r = 0;
+                if (exp_r > 120) exp_r = 120;
+            }
+            sh_exp = exp_r;
+            d_row_exp[r] = exp_r;
+        }
+        __syncthreads();
+
+        const int32_t exp_r = sh_exp;
+        const float inv_sc = (exp_r > 0) ? ldexpf(1.0f, -exp_r) : 1.0f;
+        if (vec8) {
+            const int n8 = cols >> 3;
+            const uint4* s8 = reinterpret_cast<const uint4*>(srow);
+            uint4* d8 = reinterpret_cast<uint4*>(drow);
+            for (int i = tid; i < n8; i += 256) {
+                const uint4 u = s8[i];
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+                const __half2 h0 = __floats2half2_rn(f0.x * inv_sc, f0.y * inv_sc);
+                const __half2 h1 = __floats2half2_rn(f1.x * inv_sc, f1.y * inv_sc);
+                const __half2 h2 = __floats2half2_rn(f2.x * inv_sc, f2.y * inv_sc);
+                const __half2 h3 = __floats2half2_rn(f3.x * inv_sc, f3.y * inv_sc);
+                uint4 o;
+                o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                o.z = *reinterpret_cast<const uint32_t*>(&h2);
+                o.w = *reinterpret_cast<const uint32_t*>(&h3);
+                d8[i] = o;
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&srow[c]));
+                const __half h = __float2half_rn(v * inv_sc);
+                drow[c] = *reinterpret_cast<const uint16_t*>(&h);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void f16_to_bf16_row_unscale_kernel(
+    const uint16_t* __restrict__ src_f16,
+    uint16_t* __restrict__ dst_bf16,
+    const int32_t* __restrict__ d_row_exp,
+    int32_t rows,
+    int32_t cols)
+{
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int32_t r = static_cast<int32_t>(blockIdx.x); r < rows; r += static_cast<int32_t>(gridDim.x)) {
+        const uint16_t* srow = src_f16 + static_cast<int64_t>(r) * cols;
+        uint16_t* drow = dst_bf16 + static_cast<int64_t>(r) * cols;
+        const int32_t exp_r = d_row_exp[r];
+        const float sc = (exp_r > 0 && exp_r <= 120) ? ldexpf(1.0f, exp_r) : 1.0f;
+        const bool vec8 =
+            ((((reinterpret_cast<uintptr_t>(srow) | reinterpret_cast<uintptr_t>(drow)) & 15u) == 0u) &&
+             ((cols & 7) == 0));
+        if (vec8) {
+            const int n8 = cols >> 3;
+            const uint4* s8 = reinterpret_cast<const uint4*>(srow);
+            uint4* d8 = reinterpret_cast<uint4*>(drow);
+            for (int i = tid; i < n8; i += 256) {
+                const uint4 u = s8[i];
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+                const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+                const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+                const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+                const __nv_bfloat162 b3 = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+                uint4 o;
+                o.x = *reinterpret_cast<const uint32_t*>(&b0);
+                o.y = *reinterpret_cast<const uint32_t*>(&b1);
+                o.z = *reinterpret_cast<const uint32_t*>(&b2);
+                o.w = *reinterpret_cast<const uint32_t*>(&b3);
+                d8[i] = o;
+            }
+        } else {
+            for (int c = tid; c < cols; c += 256) {
+                const float v = __half2float(*reinterpret_cast<const __half*>(&srow[c]));
+                const __nv_bfloat16 b = __float2bfloat16_rn(v * sc);
+                drow[c] = *reinterpret_cast<const uint16_t*>(&b);
+            }
+        }
+    }
+}
+
 // Deterministic counter-based Philox4x32-10 PRNG + Box-Muller transform.
 // Matches Random123 standard constants; zero host RNG state or synchronization.
 constexpr uint32_t kPhiloxM0 = 0xD2511F53u;
@@ -581,6 +737,48 @@ extern "C" es_status_t es_diff_cast_bf16_f16(
         cast_bf16_f16_kernel<1><<<blocks, threads, 0, s>>>(
             static_cast<const uint16_t*>(src), static_cast<uint16_t*>(dst), n, vec8_ok);
     }
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+}
+
+extern "C" es_status_t es_diff_bf16_to_f16_row_prescale(
+    const void* src_bf16,
+    void* dst_f16,
+    int32_t* d_row_exp,
+    int32_t rows,
+    int32_t cols,
+    es_stream_t stream)
+{
+    if (!src_bf16 || !dst_f16 || !d_row_exp || rows <= 0 || cols <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const int blocks = (rows > 65535) ? 65535 : rows;
+    bf16_to_f16_row_prescale_kernel<<<blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src_bf16),
+        static_cast<uint16_t*>(dst_f16),
+        d_row_exp,
+        rows,
+        cols);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+}
+
+extern "C" es_status_t es_diff_f16_to_bf16_row_unscale(
+    const void* src_f16,
+    void* dst_bf16,
+    const int32_t* d_row_exp,
+    int32_t rows,
+    int32_t cols,
+    es_stream_t stream)
+{
+    if (!src_f16 || !dst_bf16 || !d_row_exp || rows <= 0 || cols <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const int blocks = (rows > 65535) ? 65535 : rows;
+    f16_to_bf16_row_unscale_kernel<<<blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(src_f16),
+        static_cast<uint16_t*>(dst_bf16),
+        d_row_exp,
+        rows,
+        cols);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

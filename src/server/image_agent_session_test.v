@@ -119,10 +119,21 @@ fn test_session_sse_tool_call_id_preservation_and_name_normalization() {
 	assert tc_builders[0].name == 'inspect_result'
 	assert tc_builders[0].args == '{"layer_id":"S1"}'
 
-	// Direct normalization + merge checks including negative controls.
+	// Direct normalization + merge checks including negative controls and repeated-prefix subwords.
 	assert normalize_agent_tool_call_name('run_diffusion_edit-yetcall_chatcmpl-21_0') == 'run_diffusion_edit'
 	assert normalize_agent_tool_call_name('shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
 	assert merge_agent_tool_call_name('inspect_result', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
+	assert merge_agent_tool_call_name(merge_agent_tool_call_name('save_', 's'), 'kill') == 'save_skill'
+
+	// delta['reasoning'] fallback alongside delta['reasoning_content'].
+	mut r_sb := strings.new_builder(16)
+	mut c_sb := strings.new_builder(16)
+	mut tcb := map[int]AgentToolCallBuilder{}
+	mut sr := map[int]int{}
+	mut fr2 := []string{}
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"reasoning":"plan step 1"},"finish_reason":null}]}',
+		1, mut r_sb, mut c_sb, mut tcb, mut sr, mut fr2, mut srv) or { false }
+	assert r_sb.str() == 'plan step 1'
 }
 
 fn test_session_upstream_id_remapping_and_grounding_thresholds() {
@@ -166,6 +177,7 @@ fn test_session_upstream_id_remapping_and_grounding_thresholds() {
 	assert agent_grounding_required(&sess_due)
 
 	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert body.contains('"stream_options":{"include_usage":true},')
 	assert !body.contains('call_chatcmpl-26_0')
 	dec := json2.decode[json2.Any](body) or { panic(err) }
 	msgs := (dec.as_map()['messages'] or { panic('missing messages') }).as_array()

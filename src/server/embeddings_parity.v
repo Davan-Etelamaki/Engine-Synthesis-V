@@ -371,26 +371,12 @@ fn (mut h Handler) handle_props_status(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'GET required', 'method_not_allowed')
 	}
 	cfg := h.cfg_store.snapshot()
-	mut total_pages := 0
-	mut free_pages := 0
-	mut disk_bytes := u64(0)
-	mut sched_m := h.sched.metrics()
-	mut pt_ref := h.pt
-	mut disk_ref := h.disk
-	mut sched_ref := h.sched
-	mut tp_ptr := &total_pages
-	mut fp_ptr := &free_pages
-	mut db_ptr := &disk_bytes
-	mut sm_ptr := &sched_m
-	h.run_serialized(fn [mut pt_ref, mut disk_ref, mut sched_ref, mut tp_ptr, mut fp_ptr, mut db_ptr, mut sm_ptr] () {
-		unsafe {
-			*tp_ptr = pt_ref.pages.len
-			*fp_ptr = pt_ref.free_list.len
-			*db_ptr = if disk_ref != unsafe { nil } { disk_ref.stats().used_bytes } else { u64(0) }
-			*sm_ptr = sched_ref.metrics()
-		}
-	})
-	used_pages := total_pages - free_pages
+	tel := h.get_telemetry_snapshot()
+	sched_m := tel.sched_m
+	total_pages := tel.total_pages
+	used_pages := tel.used_pages
+	free_pages := if total_pages >= used_pages { total_pages - used_pages } else { 0 }
+	disk_bytes := tel.disk_bytes
 	h.metrics.mu.@lock()
 	http_active := h.metrics.active_jobs
 	req_tot := h.metrics.requests_total

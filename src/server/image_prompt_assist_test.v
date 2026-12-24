@@ -240,9 +240,10 @@ fn test_prompt_assist_response_formatting_and_region_clamping() {
 	assert (pm['suggested_controlnet'] or { panic('missing') }).as_map()['preprocessor'] or { panic('missing') }.str() == 'canny'
 	assert (pm['suggested_controlnet'] or { panic('missing') }).as_map()['model'] or { panic('missing') }.str() == 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit'
 
-	// Clamp coordinates to [0,1], drop inverted boxes, cap at 16 regions.
+	// Clamp negative coords to 0, drop >1.0 pixel coords & inverted boxes, cap at 16 regions.
 	mut reg_items := []string{}
-	reg_items << '{"label":"clamped","x1":-0.5,"y1":0.1,"x2":1.8,"y2":0.9}'
+	reg_items << '{"label":"clamped","x1":-0.5,"y1":0.1,"x2":1.0,"y2":0.9}'
+	reg_items << '{"label":"bad_px","x1":0,"y1":0,"x2":512,"y2":512}'
 	reg_items << '{"label":"bad_inv","x1":0.8,"y1":0.2,"x2":0.3,"y2":0.7}'
 	for i := 0; i < 20; i++ {
 		reg_items << '{"label":"obj_${i}","x1":0.1,"y1":0.1,"x2":0.4,"y2":0.4}'
@@ -1362,7 +1363,7 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 
 fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	// 1. All 3 region formats parse cleanly: object, nested 4-number array, flat 4-number array.
-	obj_regs := parse_prompt_assist_regions(json2.decode[json2.Any]('[{"label":"jacket","x1":-0.1,"y1":0.2,"x2":0.8,"y2":1.3}]') or {
+	obj_regs := parse_prompt_assist_regions(json2.decode[json2.Any]('[{"label":"jacket","x1":-0.1,"y1":0.2,"x2":0.8,"y2":1.0}]') or {
 		panic(err)
 	})
 	assert obj_regs.len == 1 && obj_regs[0].label == 'jacket'

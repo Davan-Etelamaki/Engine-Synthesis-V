@@ -422,7 +422,8 @@ fn svdquant_quant_shared_act_w4(x_bf16 voidptr, rows int, k_dim int, group_size 
 // allocation/kernel call fails so the caller falls back cleanly to
 // exl3_linear_forward_f16_gpu.
 fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws GpuModelWeights, stream cuda.Stream) voidptr {
-	if !cuda.is_cuda_enabled() || layer.trellis == unsafe { nil } {
+	if !cuda.is_cuda_enabled() || layer.trellis == unsafe { nil }
+		|| layer.suh == unsafe { nil } || layer.svh == unsafe { nil } {
 		return unsafe { nil }
 	}
 	if !exl3_dequant_cache_supported(layer.bits, layer.codebook_id, k_dim, n_dim) {
@@ -520,8 +521,6 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 	y_f16_bytes := checked_elem_bytes_2(rows, n_dim)!
 	x_f16_aligned := gpu_align_up_u64(x_f16_bytes, 256)
 	y_f16_aligned := gpu_align_up_u64(y_f16_bytes, 256)
-	x_elems := i64(rows) * i64(k_dim)
-	y_elems := i64(rows) * i64(n_dim)
 
 	if layer := exl3 {
 		if layer.trellis == unsafe { nil } {
@@ -537,20 +536,54 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 			if rc != 0 {
 				return error('gpu_linear_bf16: cached EXL3 diff_linear_bf16(${layer.name}) failed rc=${rc}')
 			}
+		} else if layer.suh != unsafe { nil } && layer.svh != unsafe { nil }
+			&& exl3_dequant_cache_supported(layer.bits, layer.codebook_id, k_dim, n_dim) {
+			// Transient BF16 dequant in reusable workspace: zero persistent VRAM growth
+			// and full BF16 dynamic range (avoids FP16 overflow on T5-XXL activations).
+			w_elems := checked_mul_u64(u64(k_dim), u64(n_dim))!
+			w_f32_bytes := checked_mul_u64(w_elems, u64(4))!
+			w_bf16_bytes := checked_mul_u64(w_elems, u64(2))!
+			w_f32_al := gpu_align_up_u64(w_f32_bytes, 256)
+			w_bf16_al := gpu_align_up_u64(w_bf16_bytes, 256)
+			total_ws := checked_add_u64(w_f32_al, w_bf16_al)!
+			base_ptr := ensure_gpu_workspace_on_stream(mut ws, total_ws, stream)!
+			d_w_f32 := base_ptr
+			d_w_bf16 := gpu_ptr_add(d_w_f32, w_f32_al)
+			rc_dq := cuda.eg2_dequant_exl3_had_f32(layer.trellis, layer.suh, layer.svh,
+				d_w_f32, k_dim, n_dim, layer.bits, layer.codebook_id, stream)
+			if rc_dq != 0 {
+				return error('gpu_linear_bf16: transient eg2_dequant_exl3_had_f32(${layer.name}) failed rc=${rc_dq}')
+			}
+			rc_cast := cuda.diff_cast_bf16_f32(d_w_f32, d_w_bf16, i64(w_elems), 1, stream)
+			if rc_cast != 0 {
+				return error('gpu_linear_bf16: transient diff_cast_bf16_f32(${layer.name}) failed rc=${rc_cast}')
+			}
+			rc := cuda.diff_linear_bf16(x_bf16, d_w_bf16, unsafe { nil }, out_bf16, rows,
+				k_dim, n_dim, stream)
+			if rc != 0 {
+				return error('gpu_linear_bf16: transient EXL3 diff_linear_bf16(${layer.name}) failed rc=${rc}')
+			}
 		} else {
 			work_x_bytes := checked_elem_bytes_2(rows, k_dim)!
 			w_f16_bytes := checked_elem_bytes_2(k_dim, n_dim)!
+			row_exp_bytes := checked_mul_u64(u64(rows), u64(sizeof(i32)))!
 			work_x_aligned := gpu_align_up_u64(work_x_bytes, 256)
 			w_f16_aligned := gpu_align_up_u64(w_f16_bytes, 256)
-			total_ws := checked_add_u64(checked_add_u64(x_f16_aligned, y_f16_aligned)!, checked_add_u64(work_x_aligned,
-				w_f16_aligned)!)!
+			row_exp_aligned := gpu_align_up_u64(row_exp_bytes, 256)
+			total_ws := checked_add_u64(checked_add_u64(x_f16_aligned, y_f16_aligned)!,
+				checked_add_u64(checked_add_u64(work_x_aligned, w_f16_aligned)!, row_exp_aligned)!)!
 			base_ptr := ensure_gpu_workspace_on_stream(mut ws, total_ws, stream)!
 			x_f16 := base_ptr
 			y_f16 := gpu_ptr_add(x_f16, x_f16_aligned)
 			work_x := gpu_ptr_add(y_f16, y_f16_aligned)
 			w_f16_scratch := gpu_ptr_add(work_x, work_x_aligned)
+			d_row_exp := unsafe { &i32(gpu_ptr_add(w_f16_scratch, w_f16_aligned)) }
 
-			cast_bf16_f16(x_bf16, x_f16, x_elems, 0, stream)!
+			rc_pre := cuda.diff_bf16_to_f16_row_prescale(x_bf16, x_f16, d_row_exp, i32(rows),
+				i32(k_dim), stream)
+			if rc_pre != 0 {
+				return error('gpu_linear_bf16: diff_bf16_to_f16_row_prescale(${layer.name}) failed rc=${rc_pre}')
+			}
 			desc := Exl3LinearDesc{
 				name:            layer.name
 				bits_per_weight: layer.bits
@@ -565,7 +598,11 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 			if rc != 0 {
 				return error('gpu_linear_bf16: exl3_linear_forward_f16_gpu(${layer.name}) failed rc=${rc}')
 			}
-			cast_bf16_f16(y_f16, out_bf16, y_elems, 1, stream)!
+			rc_un := cuda.diff_f16_to_bf16_row_unscale(y_f16, out_bf16, d_row_exp, i32(rows),
+				i32(n_dim), stream)
+			if rc_un != 0 {
+				return error('gpu_linear_bf16: diff_f16_to_bf16_row_unscale(${layer.name}) failed rc=${rc_un}')
+			}
 		}
 	} else if d := dense {
 		if d.dev_ptr == unsafe { nil } {
@@ -642,18 +679,30 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 					}
 				}
 			} else if is_f16 {
-				total_ws := checked_add_u64(x_f16_aligned, y_f16_aligned)!
+				row_exp_bytes := checked_mul_u64(u64(rows), u64(sizeof(i32)))!
+				row_exp_aligned := gpu_align_up_u64(row_exp_bytes, 256)
+				total_ws := checked_add_u64(checked_add_u64(x_f16_aligned, y_f16_aligned)!,
+					row_exp_aligned)!
 				base_ptr := ensure_gpu_workspace_on_stream(mut ws, total_ws, stream)!
 				x_f16 := base_ptr
 				y_f16 := gpu_ptr_add(x_f16, x_f16_aligned)
+				d_row_exp := unsafe { &i32(gpu_ptr_add(y_f16, y_f16_aligned)) }
 
-				cast_bf16_f16(x_bf16, x_f16, x_elems, 0, stream)!
+				rc_pre := cuda.diff_bf16_to_f16_row_prescale(x_bf16, x_f16, d_row_exp,
+					i32(rows), i32(k_dim), stream)
+				if rc_pre != 0 {
+					return error('gpu_linear_bf16: diff_bf16_to_f16_row_prescale(${d.name}) failed rc=${rc_pre}')
+				}
 				rc := cuda.gemv_dense(x_f16, d.dev_ptr, y_f16, i32(rows), i32(k_dim),
 					i32(n_dim), 0, stream)
 				if rc != 0 {
 					return error('gpu_linear_bf16: cuda.gemv_dense(${d.name}) failed rc=${rc}')
 				}
-				cast_bf16_f16(y_f16, out_bf16, y_elems, 1, stream)!
+				rc_un := cuda.diff_f16_to_bf16_row_unscale(y_f16, out_bf16, d_row_exp,
+					i32(rows), i32(n_dim), stream)
+				if rc_un != 0 {
+					return error('gpu_linear_bf16: diff_f16_to_bf16_row_unscale(${d.name}) failed rc=${rc_un}')
+				}
 			} else {
 				return error('gpu_linear_bf16: unsupported dense dtype ${d.dtype} for ${d.name}')
 			}

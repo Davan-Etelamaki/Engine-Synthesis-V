@@ -324,6 +324,10 @@ fn is_agent_skill_stopword(w string) bool {
 	}
 }
 
+fn is_agent_skill_short_domain_tag(w string) bool {
+	return w in ['qa', 'ai', 'ui', 'bg', 'fg', 'fx', 'hd', '4k', '2d', '3d', 'uv', 'bw']
+}
+
 fn tokenize_agent_skill_words(text string) map[string]bool {
 	lower := text.to_lower()
 	mut words := map[string]bool{}
@@ -337,7 +341,7 @@ fn tokenize_agent_skill_words(text string) map[string]bool {
 			}
 		} else if start >= 0 {
 			w := lower[start..i]
-			if w.len >= 3 && !is_agent_skill_stopword(w) {
+			if (w.len >= 3 || is_agent_skill_short_domain_tag(w)) && !is_agent_skill_stopword(w) {
 				words[w] = true
 			}
 			start = -1
@@ -369,7 +373,7 @@ fn text_mentions_exact_skill_id(lower_msg string, skill_id string) bool {
 }
 
 fn is_skill_id_char(b u8) bool {
-	return (b >= `a` && b <= `z`) || (b >= `0` && b <= `9`) || b == `_`
+	return (b >= `a` && b <= `z`) || (b >= `0` && b <= `9`) || b == `_` || b == `-`
 }
 
 fn compact_skill_hint_summary(summary string, title string) string {
@@ -443,7 +447,7 @@ fn suggest_agent_skills_hint(user_msg string, skills []ImageAgentSkill) string {
 				distinct_hits++
 			}
 		}
-		if exact_id || distinct_hits >= 2 {
+		if exact_id || distinct_hits >= 2 || score >= 5 {
 			matches << AgentSkillHintMatch{
 				id:        sk.id.trim_space()
 				summary:   compact_skill_hint_summary(sk.summary, sk.title)
@@ -515,8 +519,13 @@ fn (mut g AgentRepeatErrorGuard) record_outcome(tool_name string, ok bool, error
 
 fn is_structured_agent_arg_key(key string) bool {
 	return match key {
-		'ops', 'params', 'region', 'layer_ids', 'loras', 'mask_shapes', 'sample_point' { true }
-		else { false }
+		'ops', 'params', 'region', 'layer_ids', 'loras', 'mask_shapes', 'sample_point', 'steps',
+		'options', 'tags' {
+			true
+		}
+		else {
+			false
+		}
 	}
 }
 

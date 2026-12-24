@@ -142,7 +142,8 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		ImageOpSchemaSpec{
 			op: 'sel.shape', family: 'sel'
 			modes: ['rect', 'rectangle', 'ellipse', 'circle', 'lasso', 'polygon']
-			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'cx', 'cy', 'rx', 'ry', 'r', 'feather']
+			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy',
+				'rx', 'ry', 'r', 'feather']
 			top_level_fields: ['points']
 			server_exec: true
 			summary: 'Create a rectangular, elliptical, or lasso selection mask.'
@@ -163,6 +164,7 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'sel.subject', family: 'sel'
+			modes: ['foreground', 'grabcut', 'sky']
 			numeric_params: ['tolerance', 'feather']
 			server_exec: true
 			summary: 'Segment foreground subject into a selection mask.'
@@ -184,9 +186,15 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		// Transform family (server GPU/SIMD executable)
 		ImageOpSchemaSpec{
 			op: 'xform.crop', family: 'xform'
-			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height']
+			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'normalized', 'pixel', 'pixels']
 			server_exec: true
 			summary: 'Crop canvas and selection to rectangle.'
+		},
+		ImageOpSchemaSpec{
+			op: 'xform.layout_crop', family: 'xform'
+			numeric_params: ['x', 'y', 'w', 'h', 'margin']
+			server_exec: true
+			summary: 'Resolve constrained zone layout and crop canvas and selection.'
 		},
 		ImageOpSchemaSpec{
 			op: 'xform.basic', family: 'xform'
@@ -232,6 +240,43 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 			server_exec: true
 			summary: 'Hierarchical push-pull spot healing with Jacobi smoothing and texture transfer.'
 		},
+		ImageOpSchemaSpec{
+			op: 'clean.kuwahara', family: 'clean'
+			numeric_params: ['radius']
+			server_exec: true
+			summary: 'Edge-preserving integral-image Kuwahara painterly smoothing filter.'
+		},
+		ImageOpSchemaSpec{
+			op: 'clean.median', family: 'clean'
+			numeric_params: ['radius']
+			server_exec: true
+			summary: 'Sliding-histogram median impulse-noise removal filter.'
+		},
+		ImageOpSchemaSpec{
+			op: 'clean.morph', family: 'clean'
+			modes: ['erode', 'dilate', 'open', 'close', 'gaussian', 'lindeberg', 'box']
+			numeric_params: ['radius', 'sigma']
+			server_exec: true
+			summary: 'Morphological erode/dilate/open/close or discrete Gaussian/box filter.'
+		},
+		ImageOpSchemaSpec{
+			op: 'clean.freq_heal', family: 'clean'
+			numeric_params: ['src_x', 'src_y', 'dst_x', 'dst_y', 'radius', 'blur_radius', 'opacity']
+			server_exec: true
+			summary: 'Frequency-separated texture transfer healing brush.'
+		},
+		ImageOpSchemaSpec{
+			op: 'clean.preview_png', family: 'clean'
+			numeric_params: ['max_side']
+			server_exec: true
+			summary: 'Generate a downscaled PNG preview via the streaming encoder.'
+		},
+		ImageOpSchemaSpec{
+			op: 'mask.geodesic_feather', family: 'mask'
+			numeric_params: ['expand_px', 'feather_px', 'radius', 'edge_weight']
+			server_exec: true
+			summary: 'Edge-aware geodesic distance mask expansion and feathering.'
+		},
 		// Draw / Retouch family
 		ImageOpSchemaSpec{
 			op: 'draw.fill', family: 'draw'
@@ -266,7 +311,9 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'draw.heal', family: 'draw'
-			numeric_params: ['src_x', 'src_y', 'opacity', 'radius', 'hardness']
+			modes: ['normal', 'freq_sep', 'frequency']
+			numeric_params: ['src_x', 'src_y', 'dst_x', 'dst_y', 'opacity', 'radius', 'hardness',
+				'freq_sep', 'blur_radius']
 			top_level_fields: ['points']
 			server_exec: true
 			summary: 'Healing brush blending source texture with destination.'
@@ -324,10 +371,11 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'comp.refine_mask', family: 'comp'
-			numeric_params: ['radius', 'eps', 'subsample', 'dirty_x', 'dirty_y', 'dirty_w',
-				'dirty_h']
+			modes: ['guided', 'grabcut', 'geodesic']
+			numeric_params: ['radius', 'eps', 'subsample', 'iters', 'expand_px', 'feather_px',
+				'edge_weight', 'dirty_x', 'dirty_y', 'dirty_w', 'dirty_h']
 			server_exec: true
-			summary: 'Edge-aware guided refinement of the active selection mask.'
+			summary: 'Edge-aware guided, GrabCut, or geodesic refinement of the active selection mask.'
 		},
 		ImageOpSchemaSpec{
 			op: 'comp.over_linear', family: 'comp'
@@ -380,10 +428,10 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'stack.reorder', family: 'stack'
-			numeric_params: ['to_index']
-			top_level_fields: ['target']
+			numeric_params: ['to_index', 'index']
+			top_level_fields: ['target', 'direction']
 			client_only: true
-			summary: 'Reorder a layer to a target stack index.'
+			summary: 'Reorder a layer to a target stack index or relative direction.'
 		},
 		ImageOpSchemaSpec{
 			op: 'stack.duplicate', family: 'stack'

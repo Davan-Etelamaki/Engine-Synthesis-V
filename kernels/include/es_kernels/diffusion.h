@@ -339,6 +339,31 @@ es_status_t es_diff_cast_bf16_f16(
     int32_t dir,
     es_stream_t stream);
 
+/* Per-row power-of-2 prescaling cast from BF16 [rows, cols] to FP16 [rows, cols].
+ * For each row with finite absmax > 8.0, computes exp_r = ceil(log2(absmax / 8.0))
+ * (clamped to [0, 120]) so max(|dst_f16[r]|) <= 8.0 (leaving >8000x FP16 headroom
+ * for downstream FP16 GEMM/Hadamard), stores exp_r in d_row_exp[r], and scales by
+ * 2^(-exp_r) before rounding to FP16. Rows with absmax <= 8.0 or non-finite values
+ * store exp_r = 0 and cast directly. */
+es_status_t es_diff_bf16_to_f16_row_prescale(
+    const void* src_bf16,
+    void* dst_f16,
+    int32_t* d_row_exp,
+    int32_t rows,
+    int32_t cols,
+    es_stream_t stream);
+
+/* Per-row power-of-2 unscaling cast from FP16 [rows, cols] to BF16 [rows, cols].
+ * Multiplies each row r in FP32 by 2^(d_row_exp[r]) before rounding to BF16,
+ * avoiding FP16 output overflow on large-activation encoders (e.g. T5-XXL). */
+es_status_t es_diff_f16_to_bf16_row_unscale(
+    const void* src_f16,
+    void* dst_bf16,
+    const int32_t* d_row_exp,
+    int32_t rows,
+    int32_t cols,
+    es_stream_t stream);
+
 /* Edge-detector conditioning preprocessor on interleaved RGB uint8 [h, w, 3].
  * Pipeline: BT.601 grayscale -> 5x5 Gaussian -> 3x3 Sobel mag/dir -> NMS + double
  * threshold -> 16-pass 8-neighbor hysteresis -> binary edge replicated to RGB.

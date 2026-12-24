@@ -608,6 +608,7 @@ pub fn remap_lora_key(raw_key string, arch DiffusionArch) string {
 		'base_model.model.',
 		'diffusion_model.',
 		'transformer.',
+		'unet.',
 		'lora_unet_',
 		'lora_model.',
 		'lora_te1_',
@@ -686,7 +687,11 @@ pub fn remap_lora_key(raw_key string, arch DiffusionArch) string {
 			k = k.replace('transformer_blocks.', 'joint_blocks.')
 		}
 		.sdxl, .sd15 {
-			// Preserve canonical transformer_blocks. without adding a bogus attn. prefix.
+			// Normalize Kohya/Diffusers SD1.5/SDXL UNet keys to canonical gpu_unet_sd paths.
+			k = k.replace('.to_out_0', '.to_out')
+			k = k.replace('.to_out.0', '.to_out')
+			k = k.replace('.ff.net.0.proj', '.ff.net.0')
+			k = k.replace('.ff_net_0_proj', '.ff.net.0')
 		}
 	}
 	return k
@@ -1406,7 +1411,7 @@ pub fn resolve_lora_block_gain(unit &LoraUnit, layer_key string, total_blocks in
 		} else {
 			markers := ['down_blocks.', 'up_blocks.', 'input_blocks.', 'output_blocks.',
 				'single_transformer_blocks.', 'transformer_blocks.', 'double_blocks.',
-				'single_blocks.', 'layers.', 'blocks.']
+				'single_blocks.', 'joint_blocks.', 'layers.', 'blocks.']
 			for mk in markers {
 				if idx := parse_lora_block_number(layer_key, mk) {
 					if idx < 0 {

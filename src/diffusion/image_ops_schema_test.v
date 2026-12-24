@@ -56,3 +56,47 @@ fn test_is_canonical_editor_op_lookup_and_rejection() {
 	assert is_canonical_editor_op('  STACK.ALIGN  ')
 	assert is_canonical_editor_op('stack.create')
 }
+
+fn test_new_and_updated_canonical_op_schemas() {
+	mut by_op := map[string]ImageOpSchemaSpec{}
+	for spec in canonical_image_op_schemas() {
+		by_op[spec.op] = spec
+	}
+	for req_op in ['clean.kuwahara', 'clean.median', 'clean.morph', 'clean.freq_heal',
+		'clean.preview_png', 'mask.geodesic_feather', 'xform.layout_crop'] {
+		assert req_op in by_op, 'missing canonical op: ${req_op}'
+		assert by_op[req_op].server_exec, '${req_op} must have server_exec=true'
+		assert is_canonical_server_op(req_op)
+	}
+	assert 'erode' in by_op['clean.morph'].modes
+	assert 'dilate' in by_op['clean.morph'].modes
+	assert 'sigma' in by_op['clean.morph'].numeric_params
+	assert 'blur_radius' in by_op['clean.freq_heal'].numeric_params
+	assert 'edge_weight' in by_op['mask.geodesic_feather'].numeric_params
+	assert 'margin' in by_op['xform.layout_crop'].numeric_params
+
+	// Updated modes and params on existing ops
+	for m in ['guided', 'grabcut', 'geodesic'] {
+		assert m in by_op['comp.refine_mask'].modes
+	}
+	for p in ['iters', 'expand_px', 'feather_px', 'edge_weight'] {
+		assert p in by_op['comp.refine_mask'].numeric_params
+	}
+	for m in ['foreground', 'grabcut', 'sky'] {
+		assert m in by_op['sel.subject'].modes
+	}
+	for p in ['x1', 'y1', 'x2', 'y2'] {
+		assert p in by_op['sel.shape'].numeric_params
+	}
+	for m in ['normal', 'freq_sep', 'frequency'] {
+		assert m in by_op['draw.heal'].modes
+	}
+	for p in ['freq_sep', 'dst_x', 'dst_y', 'blur_radius'] {
+		assert p in by_op['draw.heal'].numeric_params
+	}
+	for p in ['normalized', 'pixel', 'pixels'] {
+		assert p in by_op['xform.crop'].numeric_params
+	}
+	assert 'index' in by_op['stack.reorder'].numeric_params
+	assert 'direction' in by_op['stack.reorder'].top_level_fields
+}

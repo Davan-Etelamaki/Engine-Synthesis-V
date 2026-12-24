@@ -236,8 +236,9 @@ fn diff_layer_lists_semantic(prev_json string, cur_json string) string {
 
 fn build_agent_canvas_state_header(s &ImageAgentSession, turn int, prev_layers_json string) string {
 	working_id, w, h := agent_working_layer_meta_locked(s)
+	active_arch := lookup_image_model_arch(s.active_model)
 	mut sb := strings.new_builder(256)
-	sb.write_string('<canvas-state turn="${turn}" state_id="${s.canvas_state_id()}" dims="${w}x${h}" working="${working_id}" has_selection="${s.selection_b64.len > 0}" has_mask="${s.mask_b64.len > 0}" staged="${s.staged.len}" open_debt="${s.verify_debt.open_count()}" stale_render="${s.stale_tracker.is_render_stale()}">')
+	sb.write_string('<canvas-state turn="${turn}" state_id="${s.canvas_state_id()}" dims="${w}x${h}" working="${working_id}" active_model="${s.active_model}" active_arch="${active_arch}" has_selection="${s.selection_b64.len > 0}" has_mask="${s.mask_b64.len > 0}" staged="${s.staged.len}" open_debt="${s.verify_debt.open_count()}" stale_render="${s.stale_tracker.is_render_stale()}">')
 	if prev_layers_json.len > 0 && s.client_layers_json.len > 0 && prev_layers_json != s.client_layers_json {
 		ldiff := diff_layer_lists_semantic(prev_layers_json, s.client_layers_json)
 		if ldiff.len > 0 {
@@ -338,8 +339,112 @@ fn estimate_messages_tokens(msgs []ImageAgentMessage) int {
 		for tc in m.tool_calls {
 			total += estimate_agent_text_tokens(tc.name) + estimate_agent_text_tokens(tc.arguments)
 		}
+		for img in m.images {
+			if img.b64.len > 0 {
+				total += estimate_agent_image_tokens(image_agent_max_thumb_dim, image_agent_max_thumb_dim)
+			}
+			total += estimate_agent_text_tokens(img.label)
+		}
 	}
 	return total
+}
+
+fn merge_adjacent_agent_user_messages(msgs []ImageAgentMessage) []ImageAgentMessage {
+	mut out := []ImageAgentMessage{cap: msgs.len}
+	for m in msgs {
+		if m.role == 'user' {
+			append_agent_user_message(mut out, m.content, m.images)
+		} else {
+			out << m
+		}
+	}
+	return out
+}
+
+// Scans evicted messages [0..kept_start) to rescue (a) original anchor image,
+// (b) latest working image, and (c) all pinned:true reference images, attaching
+// any missing ones to the anchor/compacted user message.
+fn rescue_evicted_agent_images(orig_msgs []ImageAgentMessage, kept_start int, mut compacted []ImageAgentMessage) {
+	if orig_msgs.len == 0 || kept_start <= 0 || compacted.len == 0 {
+		return
+	}
+	mut orig_att := ImageAgentAttachment{}
+	mut orig_preferred := false
+	mut latest_att := ImageAgentAttachment{}
+	mut latest_preferred := false
+	for m in orig_msgs {
+		if m.role != 'user' {
+			continue
+		}
+		for img in m.images {
+			if img.b64.len == 0 || img.pinned {
+				continue
+			}
+			lbl := img.label.trim_space()
+			is_orig_lbl := lbl.starts_with('ORIGINAL') || lbl.starts_with('Current canvas')
+			if orig_att.b64.len == 0 || (is_orig_lbl && !orig_preferred) {
+				orig_att = img
+				orig_preferred = is_orig_lbl
+			}
+			is_latest_lbl := lbl.starts_with('LATEST current image')
+				|| lbl.starts_with('LATEST current canvas')
+			if is_latest_lbl || !latest_preferred {
+				latest_att = img
+				if is_latest_lbl {
+					latest_preferred = true
+				}
+			}
+		}
+	}
+	mut present := map[string]bool{}
+	for m in compacted {
+		for img in m.images {
+			if img.b64.len > 0 {
+				present[img.b64] = true
+			}
+		}
+	}
+	mut rescued := []ImageAgentAttachment{}
+	if orig_att.b64.len > 0 && !present[orig_att.b64] {
+		present[orig_att.b64] = true
+		rescued << orig_att
+	}
+	evict_end := if kept_start < orig_msgs.len { kept_start } else { orig_msgs.len }
+	for i := 0; i < evict_end; i++ {
+		if orig_msgs[i].role != 'user' {
+			continue
+		}
+		for img in orig_msgs[i].images {
+			if img.pinned && img.b64.len > 0 && !present[img.b64] {
+				present[img.b64] = true
+				rescued << img
+			}
+		}
+	}
+	if latest_att.b64.len > 0 && !present[latest_att.b64] {
+		present[latest_att.b64] = true
+		rescued << latest_att
+	}
+	if rescued.len == 0 {
+		return
+	}
+	for i := 0; i < compacted.len; i++ {
+		if compacted[i].role == 'user' {
+			mut imgs := compacted[i].images.clone()
+			imgs << rescued
+			compacted[i] = ImageAgentMessage{
+				role:    compacted[i].role
+				content: compacted[i].content
+				images:  imgs
+			}
+			return
+		}
+	}
+	compacted.prepend(ImageAgentMessage{
+		role:    'user'
+		content: 'Preserved reference and working images:'
+		images:  rescued
+	})
 }
 
 // 4-stage progressive context compaction:
@@ -434,7 +539,8 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 		if cut_idx < msgs.len {
 			compacted << msgs[cut_idx..]
 		}
-		msgs = compacted.clone()
+		rescue_evicted_agent_images(msgs, cut_idx, mut compacted)
+		msgs = merge_adjacent_agent_user_messages(compacted)
 		c.compactions_run++
 		c.cooldown_until_turn = current_turn + agent_compaction_cooldown_turns
 		stage_applied = 2
@@ -465,7 +571,8 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 		if tail_start < msgs.len {
 			shortened << msgs[tail_start..]
 		}
-		msgs = shortened.clone()
+		rescue_evicted_agent_images(msgs, tail_start, mut shortened)
+		msgs = merge_adjacent_agent_user_messages(shortened)
 	}
 	for i := 0; i < msgs.len; i++ {
 		if msgs[i].role == 'tool' && msgs[i].content.len > agent_shorten_tool_result_chars {

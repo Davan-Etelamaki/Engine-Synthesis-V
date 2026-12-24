@@ -7,7 +7,7 @@ import math
 // bsz in {1, 2}. Supports optional per-branch GpuFluxTextKvCache (step-invariant txt_in
 // projection + block-0 post-QK-norm text Q/K/V reuse), mid-depth identity-attention PAG
 // perturbation, and CUDA Graph capture (in_graph=true with pre-allocated d_t_val/d_g_val).
-fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, bsz int, pag_perturb_mid bool, in_graph bool, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_cond_bf16 voidptr, d_txt_uncond_bf16 voidptr, txt_len int, d_pooled_cond_bf16 voidptr, d_pooled_uncond_bf16 voidptr, t_val f32, guidance_val f32, d_t_val voidptr, d_g_val voidptr, loras []GpuLoraAdapter, d_cond_out_target voidptr, d_uncond_out_target voidptr, d_cond_txt_hash_in voidptr, d_uncond_txt_hash_in voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
+fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, bsz int, pag_perturb_mid bool, in_graph bool, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_cond_bf16 voidptr, d_txt_uncond_bf16 voidptr, txt_len int, d_pooled_cond_bf16 voidptr, d_pooled_uncond_bf16 voidptr, t_val f32, guidance_val f32, d_t_val voidptr, d_g_val voidptr, loras map[string][]GpuLoraAdapter, d_cond_out_target voidptr, d_uncond_out_target voidptr, d_cond_txt_hash_in voidptr, d_uncond_txt_hash_in voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
 	_ = d_cond_txt_hash_in
 	_ = d_uncond_txt_hash_in
 	if bsz != 1 && bsz != 2 {
@@ -176,7 +176,7 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 			f32(10000.0), f32(1000.0), 1, stream), 'flux.sinu_t')!
 	}
 	gfl_run_mlp2(mut w, mut scratch.arena, ['time_in', 'time_text_embed.timestep_embedder'],
-		d_temb, d_t_vec, cfg.time_embed_dim, h, 'flux.time_in', stream)!
+		d_temb, d_t_vec, cfg.time_embed_dim, h, loras, 'flux.time_in', stream)!
 	if cfg.guidance_embeds {
 		if in_graph {
 			d2_check_rc(cuda.diff_sinusoidal_embed_ex_bf16(unsafe { &f32(d_g_val) }, d_temb, 1,
@@ -188,7 +188,7 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 		gfl_run_mlp2(mut w, mut scratch.arena, [
 			'guidance_in',
 			'time_text_embed.guidance_embedder',
-		], d_temb, d_g_vec, cfg.time_embed_dim, h, 'flux.guidance_in', stream)!
+		], d_temb, d_g_vec, cfg.time_embed_dim, h, loras, 'flux.guidance_in', stream)!
 		d2_check_rc(cuda.diff_add_bias_bf16(d_t_vec, d_g_vec, d_t_vec, 1, h, 0, f32(1.0),
 			stream), 'flux.time_guid_add')!
 	}
@@ -196,7 +196,7 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 		d_pool_b := if b == 0 { d_pooled_cond_bf16 } else { d_pooled_uncond_bf16 }
 		d_vec_b := gfl_ptr_off(d_vec, u64(b) * row_bytes)
 		gfl_run_mlp2(mut w, mut scratch.arena, ['vector_in', 'time_text_embed.text_embedder'],
-			d_pool_b, d_vec_tmp, cfg.pooled_in_dim, h, 'flux.vector_in', stream)!
+			d_pool_b, d_vec_tmp, cfg.pooled_in_dim, h, loras, 'flux.vector_in', stream)!
 		d2_check_rc(cuda.diff_add_bias_bf16(d_t_vec, d_vec_tmp, d_vec_b, 1, h, 0, f32(1.0),
 			stream), 'flux.vector_in_add')!
 	}
@@ -261,7 +261,7 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 	gfl_run_linear(mut w, mut scratch.arena, [
 		'final_layer.adaLN_modulation.1',
 		'norm_out.linear',
-	], d_vec, d_fmod, bsz, h, 2 * h, true, []GpuLoraAdapter{}, 'flux.final_mod', stream)!
+	], d_vec, d_fmod, bsz, h, 2 * h, true, loras, 'flux.final_mod', stream)!
 	mod2_bytes := checked_mul_u64(row_bytes, u64(2))!
 	for b := 0; b < bsz; b++ {
 		fm_b := gfl_ptr_off(d_fmod, u64(b) * mod2_bytes)
@@ -307,7 +307,7 @@ fn gpu_flux_forward_core(mut w GpuModelWeights, cfg &FluxConfig, mut scratch Flu
 // When cond_txt_len == uncond_txt_len, both branches execute together in a single bsz=2
 // forward through the canonical gpu_flux_forward_core path; otherwise it falls back cleanly
 // to two bsz=1 calls through the same canonical helper.
-fn gpu_flux_forward_cfg_batched(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_cond_txt_bf16 voidptr, cond_txt_len int, d_cond_pooled_bf16 voidptr, d_uncond_txt_bf16 voidptr, uncond_txt_len int, d_uncond_pooled_bf16 voidptr, t_val f32, guidance_val f32, pag_perturb_mid bool, loras []GpuLoraAdapter, d_cond_out voidptr, d_uncond_out voidptr, d_nonfinite &int, stream cuda.Stream) ! {
+fn gpu_flux_forward_cfg_batched(mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_cond_txt_bf16 voidptr, cond_txt_len int, d_cond_pooled_bf16 voidptr, d_uncond_txt_bf16 voidptr, uncond_txt_len int, d_uncond_pooled_bf16 voidptr, t_val f32, guidance_val f32, pag_perturb_mid bool, loras map[string][]GpuLoraAdapter, d_cond_out voidptr, d_uncond_out voidptr, d_nonfinite &int, stream cuda.Stream) ! {
 	if cond_txt_len == uncond_txt_len {
 		out := gpu_flux_forward_core(mut w, cfg, mut scratch, 2, pag_perturb_mid, false, kv_cond,
 			kv_uncond, d_latent_bf16, lat_h, lat_w, d_cond_txt_bf16, d_uncond_txt_bf16,
@@ -706,7 +706,7 @@ fn (mut g GpuFluxStepGraph) free_gpu(stream cuda.Stream) {
 // gpu_flux_graph_step captures (on first call or cache-key mismatch) and replays a Flux
 // denoising step inside a request-local CUDA Graph. Requires pre-warmed scratch (and
 // kv_cond/kv_uncond + weight bf16_cache) via one eager call of the same shape/bsz.
-fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, bsz int, pag_perturb_mid bool, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_cond_bf16 voidptr, d_txt_uncond_bf16 voidptr, txt_len int, d_pooled_cond_bf16 voidptr, d_pooled_uncond_bf16 voidptr, t_val f32, guidance_val f32, loras []GpuLoraAdapter, d_cond_out voidptr, d_uncond_out voidptr, d_nonfinite &int, stream cuda.Stream) ! {
+fn gpu_flux_graph_step(mut g GpuFluxStepGraph, mut w GpuModelWeights, cfg &FluxConfig, mut scratch FluxScratch, bsz int, pag_perturb_mid bool, kv_cond &GpuFluxTextKvCache, kv_uncond &GpuFluxTextKvCache, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_cond_bf16 voidptr, d_txt_uncond_bf16 voidptr, txt_len int, d_pooled_cond_bf16 voidptr, d_pooled_uncond_bf16 voidptr, t_val f32, guidance_val f32, loras map[string][]GpuLoraAdapter, d_cond_out voidptr, d_uncond_out voidptr, d_nonfinite &int, stream cuda.Stream) ! {
 	if bsz != 1 && bsz != 2 {
 		return error('gpu_flux_graph_step: invalid bsz=${bsz} (expected 1 or 2)')
 	}

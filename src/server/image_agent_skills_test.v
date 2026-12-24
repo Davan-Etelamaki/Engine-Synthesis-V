@@ -121,14 +121,28 @@ fn test_builtin_base_skills_and_server_crud_reload() {
 	layer_sk := base_by_id['layer_stack_management']
 	assert layer_sk.body.contains('run_layer_ops') && layer_sk.body.contains('stack.create')
 	assert layer_sk.body.contains('stack.reorder') && layer_sk.body.contains('to_index')
+	assert layer_sk.body.contains('stack.align') && layer_sk.body.contains('soft-light')
+	assert layer_sk.body.contains('hard-light') && layer_sk.body.contains('luminosity')
+	assert !layer_sk.body.contains('soft_light') && !layer_sk.body.contains('hard_light')
 	assert layer_sk.body.contains('S1..Sn') && layer_sk.body.contains('L0..Ln')
-	assert layer_sk.body.contains('soft_light') && layer_sk.body.contains('luminosity')
 
 	rem_sk := base_by_id['object_removal_and_cleanup']
+	assert rem_sk.body.contains('clean.content_aware_fill') && rem_sk.body.contains('clean.spot_heal')
+	assert rem_sk.body.contains('clean.freq_heal') && rem_sk.body.contains('mask.geodesic_feather')
 	assert rem_sk.body.contains('sel.modify') && rem_sk.body.contains('clear_mask')
 	assert rem_sk.body.contains('control_studio(action="undo")')
 	assert rem_sk.body.contains('run_diffusion_edit(source_layer_id="base")')
-	assert rem_sk.body.contains('diff_overlay=true')
+	assert rem_sk.body.contains('diff_overlay=true') && rem_sk.body.contains('grid=true')
+
+	assert base_by_id['cleanup_and_tone_first'].body.contains('clean.kuwahara')
+	assert base_by_id['cleanup_and_tone_first'].body.contains('clean.median')
+	assert base_by_id['cleanup_and_tone_first'].body.contains('clean.morph')
+	assert base_by_id['geometry_and_alignment'].body.contains('xform.mesh_warp')
+	assert base_by_id['geometry_and_alignment'].body.contains('xform.layout_crop')
+	assert base_by_id['multi_pass_edit_decomp'].body.contains('batch(')
+	assert base_by_id['multi_pass_edit_decomp'].body.contains('snapshot_save')
+	assert base_by_id['visual_qa_and_rollback'].body.contains('snapshot_restore')
+	assert base_by_id['visual_qa_and_rollback'].body.contains('grid=true')
 
 	// Audited existing skills: no broken sel.modify expand mode; clarify set_controlnet UI-only scope.
 	assert !base_by_id['localized_masked_inpaint'].body.contains('expand/feather')
