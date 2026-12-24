@@ -60,11 +60,17 @@ fn test_robots_rfc9309_redos_free_and_specificity() {
 	assert robots_is_allowed(pol, '/private/public/index.html')
 	assert robots_is_allowed(pol, '/tie/page')
 
-	// Specific UA group overrides '*'
-	ua_body := 'User-agent: *\nDisallow: /\nUser-agent: esv-web-fetch\nAllow: /ok\nDisallow: /no\n'
+	// Specific UA group overrides '*' (case-insensitive product-token match per RFC 9309 §2.2.1)
+	ua_body := 'User-agent: *\nDisallow: /\nUser-agent: ESV-Web-Fetch\nAllow: /ok\nDisallow: /no\n'
 	ua_pol := parse_robots_txt(ua_body, 'esv-web-fetch/1.0', 200)
 	assert robots_is_allowed(ua_pol, '/ok/1')
 	assert !robots_is_allowed(ua_pol, '/no/1')
+
+	// Substring product token (e.g. Wikipedia's 'User-agent: Fetch') must NOT match 'esv-web-fetch/1.0'
+	wiki_like := 'User-agent: Fetch\nDisallow: /\nUser-agent: *\nDisallow: /wiki/Special:\n'
+	wiki_pol := parse_robots_txt(wiki_like, 'esv-web-fetch/1.0', 200)
+	assert robots_is_allowed(wiki_pol, '/wiki/V_(programming_language)')
+	assert !robots_is_allowed(wiki_pol, '/wiki/Special:Random')
 
 	// RFC 9309 §2.3.1.4: 5xx/0 fails closed, 4xx allows
 	assert !robots_is_allowed(parse_robots_txt('', 'esv-web-fetch/1.0', 503), '/anything')

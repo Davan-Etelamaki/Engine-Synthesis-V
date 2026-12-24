@@ -129,8 +129,17 @@ fn robots_ua_matches(group_ua string, req_ua string) int {
 	if g == '*' {
 		return 1
 	}
+	// RFC 9309 §2.2.1: compare case-insensitively against the product token
+	// (prefix before '/' or whitespace), never an arbitrary substring match.
 	r := req_ua.trim_space().to_lower()
-	if r.contains(g) {
+	mut prod_end := r.len
+	for i, ch in r.bytes() {
+		if ch == `/` || ch == ` ` || ch == `\t` {
+			prod_end = i
+			break
+		}
+	}
+	if r[..prod_end] == g {
 		return 100 + g.len
 	}
 	return 0

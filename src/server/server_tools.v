@@ -115,18 +115,23 @@ fn env_or_default(primary string, env_keys []string, fallback string) string {
 
 fn resolve_web_tools_config(cfg &config.RuntimeConfig) WebToolsConfig {
 	return WebToolsConfig{
-		searxng_url:  env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ES_SEARXNG_URL'], '')
+		searxng_url:  env_or_default(cfg.searxng_url, [
+			'SEARXNG_API_BASE',
+			'ESV_SEARXNG_URL',
+			'ES_SEARXNG_URL',
+		], '')
 		allowed_nets: env_or_default(cfg.web_fetch_allowed_nets, [
 			'WEB_FETCH_ALLOWED_NETS',
+			'ESV_WEB_FETCH_ALLOWED_NETS',
 			'ES_WEB_FETCH_ALLOWED_NETS',
 		], '')
-		obscura_bin:  env_or_default(cfg.obscura_bin, ['ES_OBSCURA_BIN'], '')
+		obscura_bin:  env_or_default(cfg.obscura_bin, ['ESV_OBSCURA_BIN', 'ES_OBSCURA_BIN'], '')
 	}
 }
 
 pub fn new_server_tool_context(cfg &config.RuntimeConfig) &ServerToolContext {
-	data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(),
-		'esv_memory'))
+	data_dir := env_or_default(cfg.memory_data_dir, ['ESV_MEMORY_DATA_DIR', 'ES_MEMORY_DATA_DIR'],
+		os.join_path(os.temp_dir(), 'esv_memory'))
 	web_cfg := resolve_web_tools_config(cfg)
 	mut store := storage.new_native_memory_store(data_dir) or {
 		fallback_dir := os.join_path(os.temp_dir(), 'esv_memory_fallback')
@@ -178,8 +183,8 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 		h.tool_ctx.guard_mode = cfg.guard_score_mode
 		h.tool_ctx.image_mode = multimodal.parse_image_guard_mode(cfg.image_guard_mode)
 		if cfg.memory_data_dir != prev_mem_dir {
-			data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'],
-				os.join_path(os.temp_dir(), 'esv_memory'))
+			data_dir := env_or_default(cfg.memory_data_dir, ['ESV_MEMORY_DATA_DIR',
+				'ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(), 'esv_memory'))
 			if mut ns := storage.new_native_memory_store(data_dir) {
 				ns.cleanup_expired(false)
 				ns.compact() or {
@@ -207,7 +212,8 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 }
 
 pub fn is_server_tool(name string) bool {
-	return match name {
+	clean_name := sanitize_control_text_boundary(name).sanitized.trim_space()
+	return match clean_name {
 		'web_search', 'web_fetch', 'get_current_datetime', 'retrieve_stored_message',
 		'search_stored_messages', 'store_memory', 'list_memories', 'delete_memory' {
 			true
@@ -381,6 +387,16 @@ fn append_memory_tools(mut tools []json2.Any, call_type string) {
 	p_store['title'] = make_str_prop('Optional short title for the memory.')
 	tools << make_memory_tool_schema('store_memory', 'Store a fact, note, or message in persistent server memory.',
 		p_store, [json2.Any('content')], call_type)
+
+	mut p_list := map[string]json2.Any{}
+	p_list['tag'] = make_str_prop('Optional tag filter for listing memories.')
+	tools << make_memory_tool_schema('list_memories', 'List stored memories for the current conversation.',
+		p_list, []json2.Any{}, call_type)
+
+	mut p_del := map[string]json2.Any{}
+	p_del['storage_key'] = make_str_prop('The storage key of the memory to delete.')
+	tools << make_memory_tool_schema('delete_memory', 'Delete a stored memory by storage_key.',
+		p_del, [json2.Any('storage_key')], call_type)
 }
 
 pub fn autoinject_server_tools(mut req_map map[string]json2.Any, call_type string, cfg &config.RuntimeConfig) {
@@ -403,6 +419,34 @@ pub fn autoinject_server_tools(mut req_map map[string]json2.Any, call_type strin
 	req_map['tools'] = json2.Any(tools)
 }
 
+fn tool_result_indicates_error(raw string) bool {
+	trimmed := raw.trim_space()
+	if !trimmed.starts_with('{') {
+		return false
+	}
+	parsed := json2.decode[json2.Any](trimmed) or { return false }
+	if parsed !is map[string]json2.Any {
+		return false
+	}
+	obj := parsed.as_map()
+	if sv := obj['success'] {
+		if sv is bool && !sv {
+			return true
+		}
+	}
+	if ev := obj['error'] {
+		if ev !is json2.Null && ev.str().trim_space().len > 0 {
+			return true
+		}
+	}
+	if ecv := obj['error_code'] {
+		if ecv !is json2.Null && ecv.str().trim_space().len > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id string, name string, args_json string) string {
 	t0 := time.now()
 	clean_name := sanitize_control_text_boundary(name).sanitized.trim_space()
@@ -410,17 +454,29 @@ pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id str
 	mut ok := true
 	match clean_name {
 		'web_search' {
+			if ctx.search_cache == unsafe { nil } {
+				ctx.search_cache = &WebSearchCache{}
+			}
 			raw = execute_web_search(args_json, ctx.web_cfg, mut ctx.search_cache)
+			ok = !tool_result_indicates_error(raw)
 		}
 		'web_fetch' {
 			raw = execute_web_fetch(args_json, ctx.web_cfg)
+			ok = !tool_result_indicates_error(raw)
 		}
 		'get_current_datetime' {
 			raw = execute_get_current_datetime()
+			ok = !tool_result_indicates_error(raw)
 		}
 		'retrieve_stored_message', 'search_stored_messages', 'store_memory', 'list_memories',
 		'delete_memory' {
-			raw = ctx.memory_store.execute_memory_tool(clean_name, args_json, conv_id)
+			if ctx.memory_store == unsafe { nil } {
+				ok = false
+				raw = '{"success":false,"error":"memory store unavailable"}'
+			} else {
+				raw = ctx.memory_store.execute_memory_tool(clean_name, args_json, conv_id)
+				ok = !tool_result_indicates_error(raw)
+			}
 		}
 		else {
 			ok = false

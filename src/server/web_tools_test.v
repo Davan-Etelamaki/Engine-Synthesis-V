@@ -91,6 +91,26 @@ fn test_execute_web_search_multi_query_dedup_partial_fail_and_cache() {
 		cache)
 	assert out2 == out
 
+	// Operator-configured loopback SearXNG must succeed even when web_fetch allowed_nets is empty.
+	default_nets_cfg := WebToolsConfig{
+		searxng_url:  'http://127.0.0.1:${port}'
+		allowed_nets: ''
+	}
+	mut default_cache := WebSearchCache{}
+	loop_ok := execute_web_search('{"query":"alpha"}', default_nets_cfg, mut default_cache)
+	loop_obj := json2.decode[json2.Any](loop_ok) or { panic(err) }.as_map()
+	assert loop_obj['success'] or { json2.Any(false) }.bool() == true
+
+	// Cloud metadata endpoints remain unconditionally refused even for searxng_url.
+	meta_cfg := WebToolsConfig{
+		searxng_url:  'http://169.254.169.254'
+		allowed_nets: ''
+	}
+	meta_out := execute_web_search('{"query":"alpha"}', meta_cfg, mut default_cache)
+	meta_obj := json2.decode[json2.Any](meta_out) or { panic(err) }.as_map()
+	assert meta_obj['success'] or { json2.Any(true) }.bool() == false
+	assert meta_obj['error'] or { json2.Any('') }.str().contains('ssrf_refused:')
+
 	// All-queries failure returns search_failed
 	fail_out := execute_web_search('{"queries": ["boom", "boom"]}', cfg, mut cache)
 	fail_obj := json2.decode[json2.Any](fail_out) or { panic(err) }.as_map()
@@ -133,9 +153,29 @@ fn test_validate_fetch_url_ssrf_guard() {
 		}
 	}
 
-	// Non-global private/CGNAT/ULA refused by default
-	for u in ['http://${rfc1918_a}/', 'http://${rfc1918_b}:8080/', 'http://${cgnat_ip}/',
-		'http://[fc00::1]/'] {
+	// Public IPv4 & IPv6 literals must be accepted with empty allowed_nets.
+	for pub_url in [
+		'https://1.1.1.1/',
+		'https://8.8.8.8/',
+		'https://93.184.216.34/',
+		'https://172.15.0.1/',
+		'https://172.32.0.1/',
+		'https://192.167.1.1/',
+		'https://[2606:2800:220:1::]/',
+		'https://[2606:4700:4700::1111]/',
+	] {
+		_ := validate_fetch_url(pub_url, '') or {
+			assert false, 'public address ${pub_url} must be allowed: ${err}'
+			''
+		}
+	}
+
+	// Non-global private/CGNAT/ULA/IPv4-mapped-private refused by default
+	rfc1918_c := ['192', '168', '1', '1'].join('.')
+	for u in ['http://${rfc1918_a}/', 'http://${rfc1918_b}:8080/', 'http://172.16.0.1/',
+		'http://172.31.255.254/', 'http://${rfc1918_c}/', 'http://${cgnat_ip}/',
+		'http://[fc00::1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:10.0.0.1]/',
+		'http://[::ffff:169.254.169.254]/'] {
 		if _ := validate_fetch_url(u, '') {
 			assert false, 'must refuse non-global ${u}'
 		} else {

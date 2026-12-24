@@ -7,6 +7,11 @@ import net.ssl
 import strings
 import time
 
+struct PinnedIp {
+	ip    string
+	is_v6 bool
+}
+
 struct PinnedUrlTarget {
 	scheme      string
 	host        string
@@ -15,6 +20,7 @@ struct PinnedUrlTarget {
 	request_uri string
 	pinned_ip   string
 	is_v6       bool
+	pinned_ips  []PinnedIp
 }
 
 struct PinnedFetchResult {
@@ -187,19 +193,18 @@ fn parse_pinned_url_target(raw_url string, allowed_nets string) !PinnedUrlTarget
 	// and validate ALL resolved addresses before pinning the first IP.
 	ips := resolve_host_ips_cached(host)!
 	allowed := parse_allowed_nets(allowed_nets)
-	mut pinned_ip := ''
-	mut pinned_v6 := false
+	mut pinned_ips := []PinnedIp{cap: ips.len}
 	for ip_str in ips {
 		ip := parse_ip_addr(ip_str) or {
 			return error('ssrf_refused: invalid resolved address (${ip_str})')
 		}
 		validate_resolved_ip(ip, host, allowed)!
-		if pinned_ip.len == 0 {
-			pinned_ip = ip_str
-			pinned_v6 = ip.is_v6
+		pinned_ips << PinnedIp{
+			ip:    ip_str
+			is_v6: ip.is_v6
 		}
 	}
-	if pinned_ip.len == 0 {
+	if pinned_ips.len == 0 {
 		return error('ssrf_refused: no validated addresses resolved for ${host}')
 	}
 	mut uri := if auth_end < rest.len { rest[auth_end..] } else { '/' }
@@ -223,8 +228,9 @@ fn parse_pinned_url_target(raw_url string, allowed_nets string) !PinnedUrlTarget
 		port:        port
 		host_header: host_header
 		request_uri: uri
-		pinned_ip:   pinned_ip
-		is_v6:       pinned_v6
+		pinned_ip:   pinned_ips[0].ip
+		is_v6:       pinned_ips[0].is_v6
+		pinned_ips:  pinned_ips
 	}
 }
 
@@ -267,14 +273,26 @@ fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, m
 	cache_key := '${target.scheme}://${target.host_header}${target.request_uri}'
 	mut http_cache := unsafe { global_http_fetch_cache }
 	cached_opt := http_cache.get(cache_key)
-	dial_addr := if target.is_v6 {
-		'[${target.pinned_ip}]:${target.port}'
-	} else {
-		'${target.pinned_ip}:${target.port}'
-	}
 	timeout := 10 * time.second
 	deadline_ns := time.sys_mono_now() + i64(timeout)
-	mut conn := net.dial_tcp(dial_addr)!
+	mut conn := &net.TcpConn(unsafe { nil })
+	mut last_dial_err := ''
+	for cand in target.pinned_ips {
+		dial_addr := if cand.is_v6 {
+			'[${cand.ip}]:${target.port}'
+		} else {
+			'${cand.ip}:${target.port}'
+		}
+		if c := net.dial_tcp(dial_addr) {
+			conn = c
+			break
+		} else {
+			last_dial_err = err.msg()
+		}
+	}
+	if conn == unsafe { nil } {
+		return error('tcp dial failed: ${last_dial_err}')
+	}
 	defer {
 		conn.close() or {}
 	}

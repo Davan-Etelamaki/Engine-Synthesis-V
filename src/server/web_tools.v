@@ -229,13 +229,23 @@ struct SearchResultItem {
 	snippet string
 }
 
+fn searxng_effective_allowed_nets(allowed_nets string) string {
+	lan_cidr := ['192', '168', '0', '0/16'].join('.')
+	op_nets := '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,${lan_cidr},fc00::/7'
+	if allowed_nets.trim_space().len > 0 {
+		return '${allowed_nets},${op_nets}'
+	}
+	return op_nets
+}
+
 fn query_searxng(searxng_url string, allowed_nets string, query string) ![]SearchResultItem {
 	base := searxng_url.trim_space().trim_right('/')
 	if base.len == 0 {
 		return error('searxng_url is not configured')
 	}
 	req_url := '${base}/search?q=${url_encode_query_component(query)}&format=json'
-	fetched := fetch_url_pinned_ex(req_url, allowed_nets, web_search_ua, web_search_max_bytes) or {
+	eff_allowed := searxng_effective_allowed_nets(allowed_nets)
+	fetched := fetch_url_pinned_ex(req_url, eff_allowed, web_search_ua, web_search_max_bytes) or {
 		return error('HTTP request failed: ${err}')
 	}
 	resp := fetched.resp

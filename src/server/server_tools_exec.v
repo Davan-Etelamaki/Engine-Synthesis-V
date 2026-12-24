@@ -6,6 +6,14 @@ import strings
 import tokenizer
 import x.json2
 
+fn followup_round_extras(base &RequestForwardExtras, fallback_req_id string) RequestForwardExtras {
+	return RequestForwardExtras{
+		...(*base)
+		override_prompt_ids: []u32{}
+		request_id:          if base.request_id.len > 0 { base.request_id } else { fallback_req_id }
+	}
+}
+
 fn all_parsed_are_server_tools(tcs []cognition.ParsedToolCall) bool {
 	if tcs.len == 0 {
 		return false
@@ -228,8 +236,9 @@ fn (mut h Handler) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, too
 		round_msgs := appended_json_to_chat_msgs(msgs, appended)
 		prompt := tokenizer.render_chat_prompt(round_msgs, tools, enable_think, preserve_think,
 			custom_tpl)
+		round_extras := followup_round_extras(fwd_extras, req_id)
 		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
+			params, loop_dec, ban_eos, tools_json, response_format_json, &round_extras)
 		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
 		st.last_reasoning = r_txt
 		st.last_tcs = r_tcs.clone()
@@ -284,11 +293,7 @@ fn (mut h Handler) maybe_run_responses_server_tools(prep &PreparedResponsesReque
 		round_msgs := appended_json_to_chat_msgs(prep.msgs, appended)
 		prompt := tokenizer.render_chat_prompt(round_msgs, prep.tools, prep.enable_think,
 			prep.preserve_think, prep.custom_tpl)
-		round_extras := RequestForwardExtras{
-			...prep.fwd_extras
-			override_prompt_ids: []u32{}
-			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
-		}
+		round_extras := followup_round_extras(&prep.fwd_extras, resp_id)
 		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
 			&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
 			&round_extras)
@@ -340,8 +345,9 @@ fn (mut h Handler) maybe_run_anthropic_server_tools(msgs []tokenizer.ChatMessage
 		}
 		round_msgs := appended_json_to_chat_msgs(msgs, appended)
 		prompt := tokenizer.render_chat_prompt(round_msgs, tools, enable_think, true, '')
+		round_extras := followup_round_extras(fwd_extras, msg_id)
 		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			params, loop_dec, false, tools_json, out_rf_json, fwd_extras)
+			params, loop_dec, false, tools_json, out_rf_json, &round_extras)
 		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
 		st.last_reasoning = r_txt
 		st.last_tcs = r_tcs.clone()
@@ -456,15 +462,16 @@ fn (mut h Handler) stream_chat_server_tool_followup(mut conn net.TcpConn, mut em
 			}
 			return true
 		}
+		round_extras := followup_round_extras(c_extras, req_id)
 		pt, ct, ap, rp, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, c_params,
-			loop_dec, ban_eos, tools_json, response_format_json, c_extras, on_start, on_delta)
+			loop_dec, ban_eos, tools_json, response_format_json, &round_extras, on_start, on_delta)
 		pt_sum += pt
 		ct_sum += ct
 		acc_sum += ap
 		rej_sum += rp
 		final_fr = if next_buf.client_tool_emitted { 'tool_calls' } else { fr }
 		cur_tcs = next_buf.tcs.clone()
-		if !emit.write_ok || cur_tcs.len == 0 {
+		if !emit.write_ok || next_buf.client_tool_emitted || cur_tcs.len == 0 {
 			break
 		}
 	}
@@ -486,6 +493,8 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 			break
 		}
 		items := parsed_tcs_to_server_items(cur_tcs, prep.tools, 'fc_${resp_id}_r${round}')
+		mut asst_calls := []tokenizer.ChatToolCall{}
+		mut tool_msgs := []tokenizer.ChatMessage{}
 		for tc in items {
 			preview := sanitize_tool_args_preview(tc.args_json)
 			notice := '\n> 🔧 ${tc.name}(${preview})\n'
@@ -514,23 +523,25 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 				return final_fr, pt_sum, ct_sum
 			}
 			res_str := execute_server_tool(mut ctx, resp_id, conv_id, tc.name, tc.args_json)
-			cur_msgs << tokenizer.ChatMessage{
-				role:       'assistant'
-				tool_calls: [
-					tokenizer.ChatToolCall{
-						id:        tc.id
-						call_type: 'function'
-						name:      tc.name
-						arguments: tc.args_json
-					},
-				]
+			asst_calls << tokenizer.ChatToolCall{
+				id:        tc.id
+				call_type: 'function'
+				name:      tc.name
+				arguments: tc.args_json
 			}
-			cur_msgs << tokenizer.ChatMessage{
+			tool_msgs << tokenizer.ChatMessage{
 				role:         'tool'
 				name:         tc.name
 				tool_call_id: tc.id
 				content:      res_str
 			}
+		}
+		cur_msgs << tokenizer.ChatMessage{
+			role:       'assistant'
+			tool_calls: asst_calls
+		}
+		for tm in tool_msgs {
+			cur_msgs << tm
 		}
 		prompt := tokenizer.render_chat_prompt(cur_msgs, prep.tools, prep.enable_think,
 			prep.preserve_think, prep.custom_tpl)
@@ -636,11 +647,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 			}
 			return true
 		}
-		round_extras := RequestForwardExtras{
-			...prep.fwd_extras
-			override_prompt_ids: []u32{}
-			request_id:          if prep.fwd_extras.request_id.len > 0 { prep.fwd_extras.request_id } else { resp_id }
-		}
+		round_extras := followup_round_extras(&prep.fwd_extras, resp_id)
 		pt, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, &prep.params,
 			prep.loop_dec, false, prep.tools_json, prep.response_format_json, &round_extras,
 			on_start, on_delta)
@@ -648,7 +655,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 		ct_sum += ct
 		final_fr = if next_buf.client_tool_emitted { 'tool_calls' } else { fr }
 		cur_tcs = next_buf.tcs.clone()
-		if cur_tcs.len == 0 {
+		if !st.write_ok || next_buf.client_tool_emitted || cur_tcs.len == 0 {
 			break
 		}
 	}
@@ -776,8 +783,9 @@ fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, m
 			}
 			return true
 		}
+		round_extras := followup_round_extras(fwd_extras, msg_id)
 		_, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, params, loop_dec,
-			false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
+			false, tools_json, response_format_json, &round_extras, on_start, on_delta)
 		ct_sum += ct
 		stop_reason = if next_buf.client_tool_emitted {
 			'tool_use'
@@ -787,7 +795,7 @@ fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, m
 			'end_turn'
 		}
 		cur_tcs = next_buf.tcs.clone()
-		if !emit.write_ok || cur_tcs.len == 0 {
+		if !emit.write_ok || next_buf.client_tool_emitted || cur_tcs.len == 0 {
 			break
 		}
 	}

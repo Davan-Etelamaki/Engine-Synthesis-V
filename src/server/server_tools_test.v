@@ -315,3 +315,80 @@ fn test_run_request_and_stream_guards() {
 	assert res.audit_passed
 	assert !res.spiral_suspect
 }
+
+fn test_server_tool_regressions_schema_errors_env_and_followup_extras() {
+	// 1. is_server_tool normalizes whitespace and homoglyph/bidi characters.
+	assert is_server_tool('  web_search  ')
+	assert is_server_tool('g\u0435t_curr\u0435nt_d\u0430t\u0435tim\u0435')
+
+	// 2. autoinject_server_tools injects all 5 memory tools including list_memories and delete_memory.
+	mut cfg := make_test_tool_cfg()
+	mut existing_fn := map[string]json2.Any{}
+	existing_fn['name'] = json2.Any('custom_tool')
+	mut existing_tool := map[string]json2.Any{}
+	existing_tool['type'] = json2.Any('function')
+	existing_tool['function'] = json2.Any(existing_fn)
+	for call_type in ['chat', 'responses', 'anthropic'] {
+		mut req := map[string]json2.Any{}
+		req['tools'] = json2.Any([json2.Any(existing_tool)])
+		autoinject_server_tools(mut req, call_type, &cfg)
+		names := extract_tool_names_from_any((req['tools'] or { json2.Any([]json2.Any{}) }).as_array())
+		for expected in ['web_search', 'web_fetch', 'get_current_datetime',
+			'retrieve_stored_message', 'search_stored_messages', 'store_memory', 'list_memories',
+			'delete_memory'] {
+			assert expected in names, 'missing ${expected} in ${call_type} autoinject: ${names}'
+		}
+	}
+
+	// 3. tool_result_indicates_error catches structured tool errors (incl. ssrf_refused).
+	assert tool_result_indicates_error('{"success":false,"error_code":"ssrf_refused","error":"fetch refused"}')
+	assert tool_result_indicates_error('{"error":"unknown server tool"}')
+	assert !tool_result_indicates_error('{"success":true,"results":[]}')
+	assert !tool_result_indicates_error('plain text ok')
+
+	// 4. execute_server_tool handles nil memory_store and nil search_cache without panicking.
+	mut nil_ctx := new_server_tool_context(&cfg)
+	nil_ctx.memory_store = unsafe { nil }
+	nil_ctx.search_cache = unsafe { nil }
+	mem_err := execute_server_tool(mut nil_ctx, 'req-nil', 'conv-nil', 'list_memories', '{}')
+	assert tool_result_indicates_error(mem_err)
+	assert mem_err.contains('memory store unavailable')
+	ws_err := execute_server_tool(mut nil_ctx, 'req-nil-ws', 'conv-nil', 'web_search', '{}')
+	assert tool_result_indicates_error(ws_err)
+	assert nil_ctx.search_cache != unsafe { nil }
+
+	// 5. resolve_web_tools_config honors ESV_* environment variables when config fields are empty.
+	mut env_cfg := config.RuntimeConfig{
+		searxng_url:            ''
+		web_fetch_allowed_nets: ''
+		obscura_bin:            ''
+	}
+	os.setenv('ESV_SEARXNG_URL', 'http://127.0.0.1:8899', true)
+	os.setenv('ESV_WEB_FETCH_ALLOWED_NETS', '127.0.0.0/8', true)
+	os.setenv('ESV_OBSCURA_BIN', '/usr/local/bin/obscura-test', true)
+	defer {
+		os.unsetenv('ESV_SEARXNG_URL')
+		os.unsetenv('ESV_WEB_FETCH_ALLOWED_NETS')
+		os.unsetenv('ESV_OBSCURA_BIN')
+	}
+	resolved := resolve_web_tools_config(&env_cfg)
+	assert resolved.searxng_url == 'http://127.0.0.1:8899'
+	assert resolved.allowed_nets == '127.0.0.0/8'
+	assert resolved.obscura_bin == '/usr/local/bin/obscura-test'
+
+	// 6. followup_round_extras clears override_prompt_ids and preserves/falls back request_id.
+	base_extras := RequestForwardExtras{
+		override_prompt_ids: [u32(1), 2, 3]
+		request_id:          'req-orig'
+	}
+	next_extras := followup_round_extras(&base_extras, 'req-fallback')
+	assert next_extras.override_prompt_ids.len == 0
+	assert next_extras.request_id == 'req-orig'
+
+	empty_id_extras := RequestForwardExtras{
+		override_prompt_ids: [u32(42)]
+	}
+	next_fb := followup_round_extras(&empty_id_extras, 'req-fallback')
+	assert next_fb.override_prompt_ids.len == 0
+	assert next_fb.request_id == 'req-fallback'
+}
