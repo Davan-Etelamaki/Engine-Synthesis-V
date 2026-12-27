@@ -99,18 +99,45 @@ fn (mut m Qwen4ExpModel) ensure_nc_logit_bias_buf(valid_n int, stream cuda.Strea
 	if m.logit_bias_cap < valid_n {
 		new_cap := if valid_n < 256 { 256 } else { valid_n }
 		new_ids_p := cuda.malloc_host_pinned(u64(new_cap) * 4)!
-		new_deltas_p := cuda.malloc_host_pinned(u64(new_cap) * 4)!
-		new_d_ids := cuda.malloc_device(u64(new_cap) * 4)!
-		new_d_deltas := cuda.malloc_device(u64(new_cap) * 4)!
+		new_deltas_p := cuda.malloc_host_pinned(u64(new_cap) * 4) or {
+			cuda.free_host_pinned(new_ids_p)
+			return err
+		}
+		new_d_ids := cuda.malloc_device(u64(new_cap) * 4) or {
+			cuda.free_host_pinned(new_deltas_p)
+			cuda.free_host_pinned(new_ids_p)
+			return err
+		}
+		new_d_deltas := cuda.malloc_device(u64(new_cap) * 4) or {
+			cuda.free_device(new_d_ids)
+			cuda.free_host_pinned(new_deltas_p)
+			cuda.free_host_pinned(new_ids_p)
+			return err
+		}
+		if m.logit_bias_ids_pinned != unsafe { nil } || m.logit_bias_deltas_pinned != unsafe { nil }
+			|| m.logit_bias_d_ids != unsafe { nil } || m.logit_bias_d_deltas != unsafe { nil } {
+			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(nc_logit_bias_grow)') or {
+				cuda.free_device(new_d_deltas)
+				cuda.free_device(new_d_ids)
+				cuda.free_host_pinned(new_deltas_p)
+				cuda.free_host_pinned(new_ids_p)
+				return err
+			}
+		}
+		if m.logit_bias_d_ids != unsafe { nil } || m.logit_bias_d_deltas != unsafe { nil } {
+			m.invalidate_nc_graphs_before_free('ensure_nc_logit_bias_buf') or {
+				cuda.free_device(new_d_deltas)
+				cuda.free_device(new_d_ids)
+				cuda.free_host_pinned(new_deltas_p)
+				cuda.free_host_pinned(new_ids_p)
+				return err
+			}
+		}
 		if m.logit_bias_ids_pinned != unsafe { nil } {
-			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(nc_logit_bias_grow)')!
 			cuda.free_host_pinned(m.logit_bias_ids_pinned)
 		}
 		if m.logit_bias_deltas_pinned != unsafe { nil } {
 			cuda.free_host_pinned(m.logit_bias_deltas_pinned)
-		}
-		if m.logit_bias_d_ids != unsafe { nil } || m.logit_bias_d_deltas != unsafe { nil } {
-			m.invalidate_nc_graphs_before_free('ensure_nc_logit_bias_buf')!
 		}
 		if m.logit_bias_d_ids != unsafe { nil } {
 			cuda.free_device(voidptr(m.logit_bias_d_ids))
@@ -177,7 +204,15 @@ fn (mut m Qwen4ExpModel) apply_nc_penalty_slice(d_row_logits &f32, vocab int, hi
 	need_hist_b := u64(hist.len) * 4
 	if m.d_history == unsafe { nil } || m.d_history_cap < need_hist_b {
 		cap_h := if need_hist_b < u64(16384) { u64(16384) } else { need_hist_b }
-		new_h := cuda.malloc_device(cap_h)!
+		mut new_h := cuda.malloc_device(cap_h)!
+		defer {
+			if new_h != unsafe { nil } {
+				m.invalidate_nc_graphs_before_free('apply_nc_penalty_slice_hist_rollback') or {
+					m.graph_runner.invalidate_captured()
+				}
+				cuda.free_device(new_h)
+			}
+		}
 		if m.d_history != unsafe { nil } {
 			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(nc_hist_grow)')!
 			m.invalidate_nc_graphs_before_free('apply_nc_penalty_slice_hist')!
@@ -185,9 +220,18 @@ fn (mut m Qwen4ExpModel) apply_nc_penalty_slice(d_row_logits &f32, vocab int, hi
 		}
 		m.d_history = unsafe { &i32(new_h) }
 		m.d_history_cap = cap_h
+		new_h = unsafe { nil }
 	}
 	if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < u64(4) {
-		new_l := cuda.malloc_device(u64(256))!
+		mut new_l := cuda.malloc_device(u64(256))!
+		defer {
+			if new_l != unsafe { nil } {
+				m.invalidate_nc_graphs_before_free('apply_nc_penalty_slice_hist_lens_rollback') or {
+					m.graph_runner.invalidate_captured()
+				}
+				cuda.free_device(new_l)
+			}
+		}
 		if m.d_hist_lens != unsafe { nil } {
 			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(nc_hist_lens_grow)')!
 			m.invalidate_nc_graphs_before_free('apply_nc_penalty_slice_hist_lens')!
@@ -195,6 +239,7 @@ fn (mut m Qwen4ExpModel) apply_nc_penalty_slice(d_row_logits &f32, vocab int, hi
 		}
 		m.d_hist_lens = unsafe { &i32(new_l) }
 		m.d_hist_lens_cap = u64(256)
+		new_l = unsafe { nil }
 	}
 	// Write token ids directly into the pinned staging slot to skip an extra copy.
 	hist_slot := m.nc_stage_h2d_slot(need_hist_b, stream)!
@@ -303,20 +348,44 @@ fn (mut m Qwen4ExpModel) sample_nemochonk_f16_row_with_full_logits(src_f16 voidp
 }
 
 fn (mut m Qwen4ExpModel) ensure_nc_leviathan_bufs(stream cuda.Stream) ! {
+	mut new_draft := unsafe { nil }
+	mut new_acc := unsafe { nil }
+	mut committed := false
+	defer {
+		if !committed {
+			m.invalidate_nc_graphs_before_free('ensure_nc_leviathan_bufs_rollback') or {
+				m.graph_runner.invalidate_captured()
+			}
+			if new_acc != unsafe { nil } {
+				cuda.free_device(new_acc)
+			}
+			if new_draft != unsafe { nil } {
+				cuda.free_device(new_draft)
+			}
+		}
+	}
+	cap_d := 32
 	if m.d_lev_draft == unsafe { nil } || m.lev_draft_cap < 1 {
 		if m.d_lev_draft != unsafe { nil } {
 			nc_check(cuda.stream_synchronize(stream), 'stream_synchronize(nc_lev_draft_grow)')!
 			m.invalidate_nc_graphs_before_free('ensure_nc_leviathan_bufs')!
 			cuda.free_device(voidptr(m.d_lev_draft))
 			m.d_lev_draft = unsafe { nil }
+			m.lev_draft_cap = 0
 		}
-		cap_d := 32
-		m.d_lev_draft = unsafe { &i32(cuda.malloc_device(u64(cap_d) * 4)!) }
-		m.lev_draft_cap = cap_d
+		new_draft = cuda.malloc_device(u64(cap_d) * 4)!
 	}
 	if m.d_lev_acc == unsafe { nil } {
-		m.d_lev_acc = unsafe { &i32(cuda.malloc_device(16)!) }
+		new_acc = cuda.malloc_device(16)!
 	}
+	if new_draft != unsafe { nil } {
+		m.d_lev_draft = unsafe { &i32(new_draft) }
+		m.lev_draft_cap = cap_d
+	}
+	if new_acc != unsafe { nil } {
+		m.d_lev_acc = unsafe { &i32(new_acc) }
+	}
+	committed = true
 }
 
 fn (m &Qwen4ExpModel) can_nc_leviathan_verify(rows int, batch &ForwardBatch, seed_offset int, d_lp &f32) bool {

@@ -62,8 +62,9 @@ mut:
 
 struct TraceInternShard {
 mut:
-	mu    sync.RwMutex
-	index map[string]int
+	mu      sync.RwMutex
+	by_hash map[u64]int
+	index   map[string]int
 }
 
 struct LiveTraceSymbolEntry {
@@ -150,9 +151,15 @@ fn new_live_trace_collector_with_caps(max_symbols int, num_chunks int, chunk_cap
 	}
 }
 
-fn live_trace_fnv1a(s string) u64 {
+fn live_trace_fnv1a_pair(k string, n string) u64 {
 	mut h := u64(14695981039346656037)
-	for b in s.bytes() {
+	for b in k.bytes() {
+		h ^= u64(b)
+		h *= u64(1099511628211)
+	}
+	h ^= u64(0x1f)
+	h *= u64(1099511628211)
+	for b in n.bytes() {
 		h ^= u64(b)
 		h *= u64(1099511628211)
 	}
@@ -161,14 +168,27 @@ fn live_trace_fnv1a(s string) u64 {
 
 // intern_symbol lazily maps each first-seen (kind, name) pair to a dense
 // integer ID in [0, max_symbols). Returns -1 if inputs are empty or full.
+// Fast-path hashes (k, n) directly without allocating a temporary '${k}\x1f${n}' string.
 fn (mut c LiveTraceCollector) intern_symbol(kind string, name string) int {
 	k := kind.trim_space()
 	n := name.trim_space()
 	if k.len == 0 || n.len == 0 {
 		return -1
 	}
+	pair_hash := live_trace_fnv1a_pair(k, n)
+	shard_idx := int(pair_hash & u64(live_trace_shard_count - 1))
+	c.shards[shard_idx].mu.rlock()
+	if fast_id := c.shards[shard_idx].by_hash[pair_hash] {
+		if fast_id >= 0 && fast_id < c.symbols.len
+			&& stdatomic.load_u64(&c.symbols[fast_id].ready) != 0
+			&& c.symbols[fast_id].kind == k && c.symbols[fast_id].name == n {
+			c.shards[shard_idx].mu.runlock()
+			return fast_id
+		}
+	}
+	c.shards[shard_idx].mu.runlock()
+
 	key := '${k}\x1f${n}'
-	shard_idx := int(live_trace_fnv1a(key) & u64(live_trace_shard_count - 1))
 	c.shards[shard_idx].mu.rlock()
 	if existing := c.shards[shard_idx].index[key] {
 		c.shards[shard_idx].mu.runlock()
@@ -200,17 +220,16 @@ fn (mut c LiveTraceCollector) intern_symbol(kind string, name string) int {
 	c.symbols[allocated].kind = k
 	c.symbols[allocated].name = n
 	stdatomic.store_u64(&c.symbols[allocated].ready, 1)
+	if pair_hash !in c.shards[shard_idx].by_hash {
+		c.shards[shard_idx].by_hash[pair_hash] = allocated
+	}
 	c.shards[shard_idx].index[key] = allocated
 	c.shards[shard_idx].mu.unlock()
 	return allocated
 }
 
-fn (mut c LiveTraceCollector) enqueue_encounter(sym_id int, ts_ms i64) bool {
+fn (mut c LiveTraceCollector) try_enqueue_once(sym_id int, ts_ms i64) bool {
 	num_chunks := c.chunks.len
-	if num_chunks <= 0 {
-		stdatomic.fetch_add_u64(&c.dropped_events, 1)
-		return false
-	}
 	base := int(stdatomic.load_u64(&c.active_chunk) % u64(num_chunks))
 	for step := 0; step < num_chunks; step++ {
 		idx := (base + step) % num_chunks
@@ -243,11 +262,34 @@ fn (mut c LiveTraceCollector) enqueue_encounter(sym_id int, ts_ms i64) bool {
 		}
 		stdatomic.compare_and_swap_u64(&c.active_chunk, u64(idx), u64((idx + 1) % num_chunks))
 	}
+	return false
+}
+
+fn (mut c LiveTraceCollector) enqueue_encounter(sym_id int, ts_ms i64) bool {
+	if c.chunks.len <= 0 {
+		stdatomic.fetch_add_u64(&c.dropped_events, 1)
+		return false
+	}
+	if c.try_enqueue_once(sym_id, ts_ms) {
+		return true
+	}
+	// Auto-drain full chunks non-blockingly on backpressure so chunks never stay
+	// permanently saturated when /v1/admin/trace/activity is not polled.
+	if c.drain_mu.try_lock() {
+		c.drain_chunks_locked()
+		c.drain_mu.unlock()
+		if c.try_enqueue_once(sym_id, ts_ms) {
+			return true
+		}
+	}
 	stdatomic.fetch_add_u64(&c.dropped_events, 1)
 	return false
 }
 
 fn (mut c LiveTraceCollector) record_hit_at(kind string, name string, ts_ms i64) bool {
+	if stdatomic.load_u64(&c.spans_enabled) == 0 {
+		return false
+	}
 	sym_id := c.intern_symbol(kind, name)
 	if sym_id < 0 {
 		stdatomic.fetch_add_u64(&c.dropped_events, 1)

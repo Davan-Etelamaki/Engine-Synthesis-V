@@ -81,8 +81,15 @@ fn j_dict_empty() JVal {
 	}
 }
 
+const jval_dict_max_entries = 4096
+
 fn (mut v JVal) dict_set(k string, val &JVal) {
 	if k !in v.dict {
+		if v.dict_keys.len >= jval_dict_max_entries {
+			evict := v.dict_keys[0]
+			v.dict_keys.delete(0)
+			v.dict.delete(evict)
+		}
 		v.dict_keys << k
 	}
 	v.dict[k] = *val

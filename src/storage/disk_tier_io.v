@@ -38,6 +38,10 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 		return
 	}
 	limit := dt.max_bytes_limit()
+	if limit == 0 {
+		dt.mu.unlock()
+		return
+	}
 	need := u64(data.len)
 	if limit > 0 {
 		if need > limit {

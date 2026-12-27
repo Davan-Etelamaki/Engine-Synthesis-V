@@ -320,6 +320,8 @@ pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunn
 	}
 }
 
+const graph_runner_max_sightings = 1024
+
 // should_capture gates graph capture behind a sighting threshold (default 2) so
 // one-shot transient shapes do not pollute the graph cache.
 pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
@@ -327,6 +329,20 @@ pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
 	if e := r.entries[sk] {
 		if e.captured {
 			return false
+		}
+	}
+	if sk !in r.sightings && r.sightings.len >= graph_runner_max_sightings {
+		mut kept := map[string]int{}
+		for k, v in r.sightings {
+			if e := r.entries[k] {
+				if e.captured {
+					kept[k] = v
+				}
+			}
+		}
+		r.sightings = kept.move()
+		if r.sightings.len >= graph_runner_max_sightings {
+			r.sightings.clear()
 		}
 	}
 	need := if (key.rows <= 16 && key.bsz <= 8) || (key.rows >= 16 && key.rows == key.bucket_rows) {
@@ -378,7 +394,9 @@ fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 		ev.desc.d_row_ids = unsafe { nil }
 	}
 	ev.captured = false
-	r.graph_guard_captured_keys.delete(ev.key.str_key())
+	ev_key := ev.key.str_key()
+	r.sightings.delete(ev_key)
+	r.graph_guard_captured_keys.delete(ev_key)
 	r.clear_fast_cache()
 }
 
@@ -626,13 +644,15 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 		return err
 	}
 	r.sync_aux_and_dma_streams()
-	$if cuda ? {
-		// Preserve entry.exec across recapture so end_capture_and_instantiate can
-		// attempt an in-place cudaGraphExecUpdate before falling back to destroy+instantiate.
-		if entry.graph != unsafe { nil } {
+	// Preserve entry.exec across recapture so end_capture_and_instantiate can
+	// attempt an in-place cudaGraphExecUpdate before falling back to destroy+instantiate.
+	if entry.graph != unsafe { nil } {
+		$if cuda ? {
 			C.cudaGraphDestroy(entry.graph)
-			entry.graph = unsafe { nil }
 		}
+		entry.graph = unsafe { nil }
+	}
+	$if cuda ? {
 		rc := C.cudaStreamBeginCapture(stream, cuda_stream_capture_mode_relaxed)
 		if rc != 0 {
 			last_err := C.cudaGetLastError()

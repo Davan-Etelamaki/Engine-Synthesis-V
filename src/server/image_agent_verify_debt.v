@@ -322,6 +322,9 @@ fn (mut g AgentLoopGuards) record_call(tool_name string, args_json string, targe
 	tk := if target_key.trim_space().len > 0 { target_key.trim_space() } else { tool_name }
 	if classify_agent_tool_kind(tool_name) == .mutate {
 		if ok && is_noop {
+			if tk !in g.no_effect && g.no_effect.len >= 256 {
+				g.no_effect.delete(g.no_effect.keys()[0])
+			}
 			cnt := (g.no_effect[tk] or { 0 }) + 1
 			g.no_effect[tk] = cnt
 			if cnt >= agent_guard_no_effect_stop {
@@ -330,7 +333,7 @@ fn (mut g AgentLoopGuards) record_call(tool_name string, args_json string, targe
 				no_effect_nudge = true
 			}
 		} else if ok && !is_noop {
-			g.no_effect[tk] = 0
+			g.no_effect.delete(tk)
 		}
 	}
 

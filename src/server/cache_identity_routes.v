@@ -40,14 +40,132 @@ const global_token_calibrator = init_token_calibration_global()
 
 const global_watermark_tracker = init_watermark_tracker_global()
 
+const ephemeral_owner_max_entries = 2048
+const ephemeral_owner_default_ttl_sec = i64(300)
+
+struct EphemeralRunOwnerEntry {
+	owner         string
+	expires_at_ns i64
+}
+
 struct EphemeralRunOwnerRegistry {
 mut:
 	mu     sync.Mutex
-	owners map[string]string
+	owners map[string]EphemeralRunOwnerEntry
+	order  []string
 }
 
 const global_ephemeral_run_owners = &EphemeralRunOwnerRegistry{
-	owners: map[string]string{}
+	owners: map[string]EphemeralRunOwnerEntry{}
+	order:  []string{}
+}
+
+fn (mut r EphemeralRunOwnerRegistry) prune_locked(now_ns i64) {
+	mut kept := []string{cap: r.order.len}
+	mut seen := map[string]bool{}
+	for rid in r.order {
+		if rid in seen {
+			continue
+		}
+		if entry := r.owners[rid] {
+			if entry.expires_at_ns > 0 && now_ns >= entry.expires_at_ns {
+				r.owners.delete(rid)
+				continue
+			}
+			seen[rid] = true
+			kept << rid
+		}
+	}
+	r.order = kept
+	for r.owners.len > ephemeral_owner_max_entries {
+		if r.order.len > 0 {
+			oldest := r.order[0]
+			r.order = r.order[1..].clone()
+			r.owners.delete(oldest)
+		} else {
+			mut ks := r.owners.keys()
+			if ks.len == 0 {
+				break
+			}
+			r.owners.delete(ks[0])
+		}
+	}
+}
+
+fn (mut r EphemeralRunOwnerRegistry) get_owner_at(rid string, now_ns i64) string {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	entry := r.owners[rid] or { return '' }
+	if entry.expires_at_ns > 0 && now_ns >= entry.expires_at_ns {
+		r.owners.delete(rid)
+		return ''
+	}
+	return entry.owner
+}
+
+fn (mut r EphemeralRunOwnerRegistry) claim_owner_at(rid string, caller_owner string, ttl_sec int, now_ns i64) (string, bool) {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	r.prune_locked(now_ns)
+	if entry := r.owners[rid] {
+		return entry.owner, false
+	}
+	if caller_owner.len == 0 {
+		return '', false
+	}
+	for r.owners.len >= ephemeral_owner_max_entries {
+		if r.order.len > 0 {
+			oldest := r.order[0]
+			r.order = r.order[1..].clone()
+			r.owners.delete(oldest)
+		} else {
+			mut ks := r.owners.keys()
+			if ks.len == 0 {
+				break
+			}
+			r.owners.delete(ks[0])
+		}
+	}
+	eff_ttl := if ttl_sec > 0 { i64(ttl_sec) } else { ephemeral_owner_default_ttl_sec }
+	r.owners[rid] = EphemeralRunOwnerEntry{
+		owner:         caller_owner
+		expires_at_ns: now_ns + eff_ttl * 1_000_000_000
+	}
+	r.order << rid
+	return caller_owner, true
+}
+
+fn (mut r EphemeralRunOwnerRegistry) delete_owner(rid string) {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	r.owners.delete(rid)
+	if r.order.len > 0 {
+		mut kept := []string{cap: r.order.len}
+		for existing in r.order {
+			if existing != rid {
+				kept << existing
+			}
+		}
+		r.order = kept
+	}
+}
+
+fn (mut r EphemeralRunOwnerRegistry) delete_if_owner(rid string, caller_owner string) {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	if entry := r.owners[rid] {
+		if entry.owner == caller_owner {
+			r.owners.delete(rid)
+		}
+	}
 }
 
 fn ephemeral_run_owner_registry() &EphemeralRunOwnerRegistry {
@@ -169,6 +287,8 @@ pub fn new_multi_key_quota_registry() MultiKeyQuotaRegistry {
 	}
 }
 
+const multi_key_quota_max_tenants = 4096
+
 pub fn (mut r MultiKeyQuotaRegistry) register_key(q TenantKeyQuota) {
 	if q.api_key.len == 0 {
 		return
@@ -183,6 +303,22 @@ pub fn (mut r MultiKeyQuotaRegistry) register_key(q TenantKeyQuota) {
 	}
 	burst := if q.rps_limit > 1.0 { q.rps_limit } else { 1.0 }
 	r.mu.@lock()
+	if key_hash !in r.tenants && r.tenants.len >= multi_key_quota_max_tenants {
+		mut evict_key := ''
+		mut oldest_refill := i64(0x7fffffffffffffff)
+		for k, st in r.tenants {
+			if st.in_flight == 0 && st.last_refill < oldest_refill {
+				oldest_refill = st.last_refill
+				evict_key = k
+			}
+		}
+		if evict_key.len == 0 && r.tenants.len > 0 {
+			evict_key = r.tenants.keys()[0]
+		}
+		if evict_key.len > 0 {
+			r.tenants.delete(evict_key)
+		}
+	}
 	r.tenants[key_hash] = TenantQuotaState{
 		quota:       sanitized
 		in_flight:   0
@@ -767,6 +903,7 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 			owner_reg.owners.delete(k)
 		}
 	}
+	owner_reg.prune_locked(time.now().unix_nano())
 	owner_reg.mu.unlock()
 	return json_resp(.ok, '{"ok":true,"cleared_ram_pages":${cleared_ram},"cleared_radix_pages":${cleared_radix},"cleared_ephemeral_runs":${cleared_ephemeral},"cleared_idle_summaries":${cleared_idle_summaries},"preserved_pinned_sys":${preserved_sys}}')
 }
@@ -778,15 +915,15 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 	}
 	mut eph := ephemeral_run_cache()
 	mut owner_reg := ephemeral_run_owner_registry()
-	owner_reg.mu.@lock()
-	existing_owner := owner_reg.owners[rid] or { '' }
-	owner_reg.mu.unlock()
+	now_ns := time.now().unix_nano()
+	existing_owner := owner_reg.get_owner_at(rid, now_ns)
 	match req.method {
 		.delete {
 			if existing_owner.len > 0 && !h.caller_can_access_response(req, existing_owner) {
 				return err_resp(.not_found, 'Run `${rid}` not found', 'run_not_found')
 			}
 			erased := eph.fence_delete_run(rid)
+			owner_reg.delete_owner(rid)
 			return json_resp(.ok, '{"ok":true,"run_id":${jstr(rid)},"fenced":true,"erased":${erased}}')
 		}
 		.get {
@@ -816,35 +953,20 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 			ttl_sec := (m['ttl_sec'] or { json2.Any(300) }).int()
 			zdr_no_store := (m['zdr_no_store'] or { json2.Any(false) }).bool()
 			caller_owner := request_owner_key_hash(req)
-			mut claimed_owner := false
-			owner_reg.mu.@lock()
-			cur_owner := owner_reg.owners[rid] or { '' }
-			if cur_owner.len > 0 && !h.caller_can_access_response(req, cur_owner) {
-				owner_reg.mu.unlock()
+			cur_owner, claimed_owner := owner_reg.claim_owner_at(rid, caller_owner, ttl_sec,
+				now_ns)
+			if cur_owner.len > 0 && !claimed_owner && !h.caller_can_access_response(req, cur_owner) {
 				return err_resp(.forbidden, 'Forbidden: run_id belongs to another tenant', 'forbidden')
 			}
-			if cur_owner.len == 0 && caller_owner.len > 0 {
-				owner_reg.owners[rid] = caller_owner
-				claimed_owner = true
-			}
-			owner_reg.mu.unlock()
 			stored := eph.put_at(rid, secret_str.bytes(), tenant_salt, payload_str.bytes(),
-				ttl_sec, zdr_no_store, time.now().unix_nano()) or {
+				ttl_sec, zdr_no_store, now_ns) or {
 				if claimed_owner {
-					owner_reg.mu.@lock()
-					if (owner_reg.owners[rid] or { '' }) == caller_owner {
-						owner_reg.owners.delete(rid)
-					}
-					owner_reg.mu.unlock()
+					owner_reg.delete_if_owner(rid, caller_owner)
 				}
 				return err_resp(.conflict, err.msg(), 'ephemeral_put_rejected')
 			}
 			if !stored && claimed_owner {
-				owner_reg.mu.@lock()
-				if (owner_reg.owners[rid] or { '' }) == caller_owner {
-					owner_reg.owners.delete(rid)
-				}
-				owner_reg.mu.unlock()
+				owner_reg.delete_if_owner(rid, caller_owner)
 			}
 			st := eph.stats()
 			return json_resp(.ok, '{"ok":true,"run_id":${jstr(rid)},"stored":${stored},"active_entries":${st.entries},"used_bytes":${st.used_bytes}}')

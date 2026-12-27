@@ -2,6 +2,7 @@ module server
 
 import cognition
 import config
+import cuda
 import crypto.sha256
 import draft
 import encoding.binary
@@ -426,8 +427,10 @@ pub mut:
 	guest_guard       &kv.GuestModeGuard                = unsafe { nil }
 	draft_windows     &DraftWindowRuntime               = unsafe { nil }
 	namespace_hash    u64
-	recent_reqs       []RecentRequestEntry
-	slot_saves        map[int]string
+	recent_reqs          []RecentRequestEntry
+	slot_saves           map[int]string
+	slot_saves_order     []int
+	last_rss_watchdog_ms u64
 	buf_pool          &ServerBufferPool          = new_server_buffer_pool()
 	cancel_pipe       &CancelPipe                = new_cancel_pipe()
 	tenant_quotas     MultiKeyQuotaRegistry      = new_multi_key_quota_registry()
@@ -848,6 +851,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		namespace_hash:    ns_hash
 		recent_reqs:       []RecentRequestEntry{}
 		slot_saves:        map[int]string{}
+		slot_saves_order:  []int{}
 		buf_pool:          buf_pool
 		cancel_pipe:       cancel_pipe
 		tenant_quotas:     tenant_quotas
@@ -857,6 +861,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	if opts.gpu_health != unsafe { nil } {
 		metrics_ptr.gpu_health = opts.gpu_health
 	}
+	// Configure Boehm GC heap hygiene (free_space_divisor=6) once at startup.
+	cuda.configure_host_gc_hygiene()
 	// Prime the telemetry snapshot bus immediately at handler init.
 	h_ret.refresh_telemetry_snapshot()
 	// R-3 §7.2 seam — the single scheduler-owner thread is constructed and

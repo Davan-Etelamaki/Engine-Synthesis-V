@@ -108,7 +108,10 @@ fn (mut c AgentOpCache) get(key [2]u64, current_ids []string) ?(AgentOpCacheEntr
 }
 
 fn (mut c AgentOpCache) put(key [2]u64, rgba []u8, w int, h int, result_id_idx u32) bool {
-	budget := if c.budget_bytes > 0 { c.budget_bytes } else { agent_op_cache_default_budget_bytes }
+	if c.budget_bytes <= 0 {
+		return false
+	}
+	budget := c.budget_bytes
 	sz := i64(rgba.len)
 	// Admission cap: reject any single entry exceeding budget / 2 so it cannot evict the working set.
 	if sz <= 0 || sz > budget / 2 {

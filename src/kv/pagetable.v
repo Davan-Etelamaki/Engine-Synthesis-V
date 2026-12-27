@@ -1,6 +1,7 @@
 module kv
 
 import config
+import cuda
 import math
 import storage
 
@@ -257,6 +258,7 @@ pub mut:
 	disk_pages            map[u64]ArchivedPage
 	disk_tier             &storage.DiskTier = unsafe { nil }
 	on_demote_ram_to_disk fn (phash u64)    = unsafe { nil }
+	on_evict_offloaded    fn (phash u64)    = unsafe { nil }
 	on_free_page          fn (pid int)      = unsafe { nil }
 	access_tick           u64
 	evictions_to_ram      u64
@@ -1045,6 +1047,44 @@ fn (pt &PageTable) ram_lru_contains(phash u64) bool {
 		|| phash in pt.ram_lru_next
 }
 
+fn (mut pt PageTable) notify_offloaded_evicted(phash u64) {
+	if phash != 0 && pt.on_evict_offloaded != unsafe { nil } {
+		pt.on_evict_offloaded(phash)
+	}
+}
+
+fn (mut pt PageTable) prune_stale_disk_pages() int {
+	if pt.disk_pages.len == 0 {
+		return 0
+	}
+	if pt.disk_tier == unsafe { nil } {
+		keys := pt.disk_pages.keys()
+		pt.disk_pages.clear()
+		for k in keys {
+			if k !in pt.ram_pages {
+				pt.notify_offloaded_evicted(k)
+			}
+		}
+		return keys.len
+	}
+	live_disk := pt.disk_tier.stats().total_pages
+	if pt.disk_pages.len <= live_disk && pt.disk_pages.len <= 4096 {
+		return 0
+	}
+	mut pruned := 0
+	keys := pt.disk_pages.keys()
+	for k in keys {
+		if !pt.disk_tier.has_page(k) {
+			pt.disk_pages.delete(k)
+			pruned++
+			if k !in pt.ram_pages {
+				pt.notify_offloaded_evicted(k)
+			}
+		}
+	}
+	return pruned
+}
+
 pub fn (mut pt PageTable) drain_pending_ram_demotions(max_items int) int {
 	if pt.pending_ram_demotions.len == 0 {
 		return 0
@@ -1063,13 +1103,16 @@ pub fn (mut pt PageTable) drain_pending_ram_demotions(max_items int) int {
 		}
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(old_h) or {
-				eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; retaining in RAM')
-				pt.ram_lru_touch(old_h)
+				eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; dropping from RAM')
+				pt.ram_delete_page(old_h)
+				pt.host_kv_pool.remove_page(old_h, 0)
+				pt.notify_offloaded_evicted(old_h)
 				u64(0)
 			}
 		} else {
 			pt.ram_delete_page(old_h)
 			pt.host_kv_pool.remove_page(old_h, 0)
+			pt.notify_offloaded_evicted(old_h)
 		}
 	}
 	if drained >= pt.pending_ram_demotions.len {
@@ -1093,48 +1136,50 @@ fn (pt &PageTable) pending_ram_demotion_bytes() u64 {
 	return total
 }
 
-fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, defer_disk_demote bool) ! {
-	if phash == 0 {
-		return error('store_offloaded_prefix_page requires non-zero phash')
+fn (mut pt PageTable) spill_offloaded_prefix_to_disk(phash u64, data []u8) ! {
+	if pt.disk_tier == unsafe { nil } {
+		return error('no DiskTier attached for direct spill of phash ${phash}')
 	}
-	pt.access_tick++
-	mut stored_in_pool := false
-	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0)
-		&& data.len > 0 {
-		mut put_ok := true
-		pt.host_kv_pool.put_page(phash, 0, data) or {
-			if ev_seq, ev_pi := pt.host_kv_pool.evict_lowest_gdsf() {
-				if ev_pi == 0 && ev_seq in pt.ram_pages {
-					pt.ram_delete_page(ev_seq)
-				}
-				pt.host_kv_pool.put_page(phash, 0, data) or { put_ok = false }
-			} else {
-				put_ok = false
-			}
-		}
-		if put_ok {
-			pt.host_kv_pool.set_page_phash(phash, 0, phash)
-		}
-		stored_in_pool = put_ok
+	if data.len == 0 {
+		return error('cannot spill empty prefix page ${phash} to disk')
 	}
-	pt.ram_insert_page(phash, &ArchivedPage{
-		phash:       phash
-		tier:        .ram
-		data:        if stored_in_pool { []u8{} } else { data.clone() }
-		byte_len:    data.len
-		tok_count:   pt.page_size
-		last_access: pt.access_tick
-	})
-	pt.ram_lru_touch(phash)
+	mut dt := unsafe { pt.disk_tier }
+	dt.put_page(phash, data)!
+	pt.ram_delete_page(phash)
+	pt.host_kv_pool.remove_page(phash, 0)
+	pt.disk_pages[phash] = ArchivedPage{
+		phash:     phash
+		tier:      .disk
+		tok_count: pt.page_size
+		byte_len:  data.len
+	}
+	pt.demotions_to_disk++
+	pt.prune_stale_disk_pages()
+}
+
+fn (mut pt PageTable) evict_ram_for_incoming_bytes(phash u64, incoming_bytes u64, defer_disk_demote bool) {
 	mut pending_bytes := if defer_disk_demote && pt.pending_ram_demotions.len > 0 {
 		pt.pending_ram_demotion_bytes()
 	} else {
 		u64(0)
 	}
-	for pt.max_ram_bytes > 0 && pt.ram_bytes_used > pending_bytes
-		&& (pt.ram_bytes_used - pending_bytes > pt.max_ram_bytes
-			|| (pt.disk_tier != unsafe { nil } && pt.host_kv_pool.should_spill_to_disk(0)))
-		&& pt.ram_lru_len > 1 {
+	for pt.ram_lru_len > 0 {
+		live_ram := if pt.ram_bytes_used > pending_bytes {
+			pt.ram_bytes_used - pending_bytes
+		} else {
+			u64(0)
+		}
+		over_bytes := pt.max_ram_bytes > 0 && live_ram + incoming_bytes > pt.max_ram_bytes
+		over_pages := pt.ram_tier_limit_pages > 0 && pt.ram_pages.len >= pt.ram_tier_limit_pages
+			&& phash !in pt.ram_pages
+		spill_hint := pt.max_ram_bytes > 0 && pt.disk_tier != unsafe { nil }
+			&& pt.host_kv_pool.should_spill_to_disk(incoming_bytes)
+		if !over_bytes && !over_pages && !spill_hint {
+			break
+		}
+		if pt.ram_lru_len == 1 && pt.ram_lru_head == phash {
+			break
+		}
 		old_h := pt.ram_lru_pop_head()
 		if old_h == 0 {
 			break
@@ -1150,16 +1195,89 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 				pt.pending_ram_demotions << old_h
 			} else {
 				pt.demote_ram_to_disk(old_h) or {
-					eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; retaining in RAM')
-					pt.ram_lru_touch(old_h)
-					break
+					eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; dropping from RAM')
+					pt.ram_delete_page(old_h)
+					pt.host_kv_pool.remove_page(old_h, 0)
+					pt.notify_offloaded_evicted(old_h)
+					u64(0)
 				}
 			}
 		} else {
 			pt.ram_delete_page(old_h)
 			pt.host_kv_pool.remove_page(old_h, 0)
+			pt.notify_offloaded_evicted(old_h)
 		}
 	}
+}
+
+fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, defer_disk_demote bool) ! {
+	if phash == 0 {
+		return error('store_offloaded_prefix_page requires non-zero phash')
+	}
+	pt.access_tick++
+	// Case A: RAM tier disabled (max_ram_bytes == 0) — never accumulate V-heap clones.
+	if pt.max_ram_bytes == 0 {
+		if pt.disk_tier != unsafe { nil } {
+			pt.spill_offloaded_prefix_to_disk(phash, data)!
+			return
+		}
+		return error('RAM tier disabled (max_ram_bytes == 0) and no DiskTier attached')
+	}
+	if u64(data.len) > pt.max_ram_bytes {
+		if pt.disk_tier != unsafe { nil } {
+			pt.spill_offloaded_prefix_to_disk(phash, data)!
+			return
+		}
+		return error('offloaded prefix page ${phash} (${data.len} B) exceeds max_ram_bytes (${pt.max_ram_bytes} B)')
+	}
+	mut stored_in_pool := false
+	pool_configured := pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0
+	if pool_configured && data.len > 0 {
+		mut put_ok := true
+		pt.host_kv_pool.put_page(phash, 0, data) or {
+			put_ok = false
+			// Evict lowest-GDSF pages until space is available or pool is empty.
+			for pt.host_kv_pool.pages.len > 0 {
+				if ev_seq, ev_pi := pt.host_kv_pool.evict_lowest_gdsf() {
+					if ev_pi == 0 && ev_seq in pt.ram_pages {
+						pt.ram_delete_page(ev_seq)
+						pt.notify_offloaded_evicted(ev_seq)
+					}
+					pt.host_kv_pool.put_page(phash, 0, data) or { continue }
+					put_ok = true
+					break
+				} else {
+					break
+				}
+			}
+		}
+		if put_ok {
+			pt.host_kv_pool.set_page_phash(phash, 0, phash)
+			stored_in_pool = true
+		} else {
+			// Case B: host_kv_pool put_page failed — never fall back to unbounded V-heap clone.
+			if pt.disk_tier != unsafe { nil } {
+				pt.spill_offloaded_prefix_to_disk(phash, data)!
+				return
+			}
+			return error('host_kv_pool put_page failed for phash ${phash}; refusing V-heap fallback')
+		}
+	}
+	if !stored_in_pool && data.len > 0 {
+		// Evict before cloning onto V heap and guard host RAM allocation.
+		pt.evict_ram_for_incoming_bytes(phash, u64(data.len), defer_disk_demote)
+		cuda.guard_host_ram_alloc(u64(data.len), 'kv.pagetable.ram_tier')!
+	}
+	pt.ram_insert_page(phash, &ArchivedPage{
+		phash:       phash
+		tier:        .ram
+		data:        if stored_in_pool { []u8{} } else { data.clone() }
+		byte_len:    data.len
+		tok_count:   pt.page_size
+		last_access: pt.access_tick
+	})
+	pt.ram_lru_touch(phash)
+	pt.evict_ram_for_incoming_bytes(phash, 0, defer_disk_demote)
 }
 
 pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {

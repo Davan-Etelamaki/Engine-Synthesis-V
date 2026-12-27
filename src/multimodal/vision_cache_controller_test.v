@@ -551,3 +551,23 @@ fn test_multimodal_cache_raw_registration_best_effort_preserves_embeds() {
 	assert c.get_image_ptr('raw:reuse') != none
 	assert c.get_embeds_by_sha256(sha) != none
 }
+
+fn test_multimodal_cache_zero_mb_uses_safe_default_lru_cap() {
+	mut c := new_multimodal_cache(ImagePatchConfig{ enabled: true, sysmem_cache_mb: 0 })
+	assert c.cache_limit_unlocked() == default_multimodal_cache_bytes
+	// Entries larger than the 512 MiB default cap must be rejected (never unbounded).
+	assert !c.insert_image('raw:huge', 4, unsafe { nil }, default_multimodal_cache_bytes + 1)
+	assert c.used_bytes == 0
+	// Inserting 600 x 1 MiB raw metadata entries must trigger LRU eviction and stay <= 512 MiB.
+	one_mb := u64(1024 * 1024)
+	for i in 0 .. 600 {
+		assert c.insert_image('raw:k_${i}', 4, unsafe { nil }, one_mb)
+		assert c.used_bytes <= default_multimodal_cache_bytes
+	}
+	assert c.used_bytes == default_multimodal_cache_bytes
+	assert c.get_image_tokens('raw:k_0') == none
+	assert (c.get_image_tokens('raw:k_599') or { -1 }) == 4
+
+	mut enc := new_vision_encoder_cache(64, 0)
+	assert enc.max_bytes == default_multimodal_cache_bytes
+}

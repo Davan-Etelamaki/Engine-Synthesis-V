@@ -67,7 +67,64 @@ fn (mut s Scheduler) capture_prefix_ring_record(ckpt_id int, slot int, prefix_pa
 		token_count: tokens.len
 		salt:        salt
 	}
+	s.prune_prefix_ring_records()
 	return true
+}
+
+// evict_gdn_milestone_and_ring evicts a GDN milestone slot and removes any
+// corresponding prefix_ring_records entry so the map can never leak.
+fn (mut s Scheduler) evict_gdn_milestone_and_ring(ckpt_id int) {
+	if ckpt_id < 0 {
+		return
+	}
+	s.gdn_milestones.evict_slot(ckpt_id)
+	s.prefix_ring_records.delete(ckpt_id)
+}
+
+// clear_gdn_checkpoint_and_ring clears a radix-tree GDN checkpoint and removes
+// any corresponding prefix_ring_records entry.
+fn (mut s Scheduler) clear_gdn_checkpoint_and_ring(ckpt_id int) {
+	if ckpt_id < 0 {
+		return
+	}
+	s.radix_tree.clear_gdn_checkpoint(ckpt_id)
+	s.prefix_ring_records.delete(ckpt_id)
+}
+
+// prune_prefix_ring_records enforces a hard cap matching gdn_milestones max
+// slots and removes entries whose checkpoint is no longer resident.
+fn (mut s Scheduler) prune_prefix_ring_records() {
+	max_cap := if s.gdn_milestones.slabs.len > 0 {
+		s.gdn_milestones.slabs.len
+	} else if s.gdn_milestones.capacity > 0 {
+		s.gdn_milestones.capacity
+	} else {
+		64
+	}
+	if s.prefix_ring_records.len <= max_cap {
+		return
+	}
+	mut stale := []int{}
+	for cid, _ in s.prefix_ring_records {
+		if !s.gdn_milestones.contains(cid) {
+			stale << cid
+		}
+	}
+	for cid in stale {
+		s.prefix_ring_records.delete(cid)
+	}
+	for s.prefix_ring_records.len > max_cap {
+		mut oldest := -1
+		for cid, _ in s.prefix_ring_records {
+			if oldest < 0 || cid < oldest {
+				oldest = cid
+			}
+		}
+		if oldest < 0 {
+			break
+		}
+		s.prefix_ring_records.delete(oldest)
+	}
 }
 
 // restore_prefix_ring_record unpacks a captured prefix ring slot and imports

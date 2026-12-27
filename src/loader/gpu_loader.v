@@ -25,8 +25,9 @@ const preload_chunk_bytes = u64(16 * 1024 * 1024)
 const preload_slab_pad = u64(64 * 1024)
 const preload_max_hole_bytes = u64(1024 * 1024)
 const preload_max_workers = 6
-const preload_fadv_sequential = 2
 const preload_fadv_dontneed = 4
+const preload_fadv_noreuse = 5
+const preload_page_size = u64(4096)
 
 fn C.mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr
 fn C.munmap(addr voidptr, length u64) int
@@ -766,6 +767,8 @@ pub fn (mut a DeviceArena) free() {
 	a.ext_weights_size = 0
 	a.ext_weights_handle = 0
 	a.weights_warm = false
+	a.region_ptrs.clear()
+	a.plan.regions.clear()
 }
 
 pub struct LoadedWeightTensor {
@@ -938,6 +941,7 @@ pub fn (mut l ShardLoader) cleanup() {
 		f.close()
 	}
 	l.open_files.clear()
+	l.device_ptrs.clear()
 }
 
 fn bf16_bits_to_f16_bits(b u16) u16 {
@@ -1075,24 +1079,34 @@ fn (mut l ShardLoader) alloc_staging_slice(bytes u64, sp &cuda.StreamPair) !void
 		}
 		l.staging_off = 0
 	}
+	mut new_ptr := voidptr(unsafe { nil })
+	mut committed := false
+	defer {
+		if !committed && new_ptr != unsafe { nil } {
+			cuda.free_host_pinned(new_ptr)
+		}
+	}
 	if l.staging_ptr == unsafe { nil } {
 		alloc_sz := if need > staging_ring_bytes {
 			align_up(need, 4096)
 		} else {
 			staging_ring_bytes
 		}
-		l.staging_ptr = cuda.malloc_host_pinned(alloc_sz)!
+		new_ptr = cuda.malloc_host_pinned(alloc_sz)!
+		l.staging_ptr = new_ptr
 		l.staging_cap = alloc_sz
 		l.staging_off = 0
+		committed = true
 	} else if need > l.staging_cap {
 		l.flush_staging(sp)!
-		cuda.free_host_pinned(l.staging_ptr)
-		l.staging_ptr = unsafe { nil }
-		l.staging_cap = 0
 		alloc_sz := align_up(need, 4096)
-		l.staging_ptr = cuda.malloc_host_pinned(alloc_sz)!
+		new_ptr = cuda.malloc_host_pinned(alloc_sz)!
+		old_ptr := l.staging_ptr
+		l.staging_ptr = new_ptr
 		l.staging_cap = alloc_sz
 		l.staging_off = 0
+		committed = true
+		cuda.free_host_pinned(old_ptr)
 	} else if l.staging_off + need > l.staging_cap {
 		l.flush_staging(sp)!
 	}

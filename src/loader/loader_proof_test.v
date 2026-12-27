@@ -1009,3 +1009,30 @@ fn test_ple_vram_hot_lru_cap_eviction_and_order_sync() {
 	assert pt.vram_hot_ptrs.len == 0
 	assert pt.vram_hot_order.len == 0
 }
+
+fn test_moe_prefetch_queue_drain_ready_fast_and_partial_paths() {
+	mut q := new_moe_prefetch_queue(16)
+	assert q.drain_ready() == 0
+
+	// All-ready fast path clears in-place without reallocating.
+	for i in 0 .. 12 {
+		q.enqueue(i, i % 4, u64(i * 4096), 4096)
+	}
+	assert q.entries.len == 12
+	assert q.drain_ready() == 12
+	assert q.entries.len == 0
+	assert q.drained_count == 12
+
+	// Partial-ready path compacts unready entries in-place and preserves order.
+	q.enqueue(1, 0, 0, 1024)
+	q.enqueue(2, 1, 1024, 1024)
+	q.enqueue(3, 2, 2048, 1024)
+	q.enqueue(4, 3, 3072, 1024)
+	q.entries[1].ready = false
+	q.entries[3].ready = false
+	assert q.drain_ready() == 2
+	assert q.entries.len == 2
+	assert q.entries[0].layer_idx == 2 && !q.entries[0].ready
+	assert q.entries[1].layer_idx == 4 && !q.entries[1].ready
+	assert q.drained_count == 14
+}

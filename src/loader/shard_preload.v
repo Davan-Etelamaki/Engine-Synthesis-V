@@ -45,16 +45,35 @@ pub fn (mut q MoePrefetchQueue) enqueue(layer_idx int, expert_id int, byte_offse
 }
 
 pub fn (mut q MoePrefetchQueue) drain_ready() int {
-	mut drained := 0
-	mut remaining := []MoePrefetchEntry{}
+	if q.entries.len == 0 {
+		return 0
+	}
+	mut all_ready := true
 	for e in q.entries {
-		if e.ready {
-			drained++
-		} else {
-			remaining << e
+		if !e.ready {
+			all_ready = false
+			break
 		}
 	}
-	q.entries = remaining
+	if all_ready {
+		drained := q.entries.len
+		q.entries.clear()
+		q.drained_count += u64(drained)
+		return drained
+	}
+	mut drained := 0
+	mut write_idx := 0
+	for i := 0; i < q.entries.len; i++ {
+		if q.entries[i].ready {
+			drained++
+		} else {
+			if write_idx != i {
+				q.entries[write_idx] = q.entries[i]
+			}
+			write_idx++
+		}
+	}
+	q.entries.trim(write_idx)
 	q.drained_count += u64(drained)
 	return drained
 }
@@ -422,6 +441,8 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 	}
 	for i := 0; i < num_slabs; i++ {
 		slabs[i] = cuda.malloc_host_pinned(slab_bytes)!
+		// Note: src/cuda/ffi.v currently exposes only cuda.event_create() (default flags);
+		// using cudaEventBlockingSync requires a dedicated helper in src/cuda/.
 		evs[i] = cuda.event_create()
 	}
 
@@ -446,6 +467,7 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 			defer {
 				for _, fd in fds {
 					if fd >= 0 {
+						C.posix_fadvise(fd, 0, 0, preload_fadv_dontneed)
 						C.close(fd)
 					}
 				}
@@ -461,7 +483,7 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 					if fd < 0 {
 						err_msg = 'open failed for ${ch.shard_path}'
 					} else {
-						C.posix_fadvise(fd, 0, 0, preload_fadv_sequential)
+						C.posix_fadvise(fd, 0, 0, preload_fadv_noreuse)
 						fds[ch.shard_path] = fd
 					}
 				}
@@ -484,7 +506,10 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 							pack_preload_chunk(raw_buf.data, ch, unsafe { &u8(slabs_ref[slab_idx]) })
 						}
 					}
-					C.posix_fadvise(fd, i64(ch.file_start), i64(ch.file_len), preload_fadv_dontneed)
+					fadv_start := ch.file_start & ~(preload_page_size - 1)
+					fadv_end := align_up(ch.file_start + ch.file_len, preload_page_size)
+					fadv_len := if fadv_end > fadv_start { fadv_end - fadv_start } else { u64(0) }
+					C.posix_fadvise(fd, i64(fadv_start), i64(fadv_len), preload_fadv_dontneed)
 				}
 				done_ch <- PreloadDoneMsg{
 					slab_idx:  slab_idx

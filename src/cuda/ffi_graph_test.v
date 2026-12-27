@@ -217,3 +217,61 @@ fn test_graph_key_str_and_launch_entry_boundaries() {
 	r.launch_entry(mut entry, k_default, 5, 1, &sp) or { over_err = true }
 	assert over_err
 }
+
+fn test_graph_bucket_runner_sightings_pruned_and_bounded() {
+	mut r := new_graph_bucket_runner([1, 2, 4, 8, 16, 32], 64)
+	r.max_cached_graphs = 4
+	defer {
+		r.destroy()
+	}
+	// Flood 2500 distinct transient keys through should_capture; sightings must stay <= 1024.
+	for i in 0 .. 2500 {
+		k := GraphBucketKey{
+			bucket_rows:   32
+			max_seq_pages: 64
+			rows:          17
+			bsz:           1
+			slot_id:       i + 1
+		}
+		_ = r.should_capture(k)
+		assert r.sightings.len <= graph_runner_max_sightings
+	}
+	// Evicting an individual graph must prune its sighting entry too.
+	for s in 1 .. 8 {
+		k := GraphBucketKey{
+			bucket_rows:   1
+			max_seq_pages: 64
+			rows:          1
+			bsz:           1
+			slot_id:       s
+		}
+		_ = r.should_capture(k)
+		_ = r.update_or_instantiate_cpu(k, true) or { panic(err) }
+	}
+	k_evicted := GraphBucketKey{
+		bucket_rows:   1
+		max_seq_pages: 64
+		rows:          1
+		bsz:           1
+		slot_id:       1
+	}
+	assert k_evicted.str_key() !in r.entries
+	assert k_evicted.str_key() !in r.sightings
+
+	// Recapture via begin_capture must clear a stale non-nil entry.graph handle.
+	k_recap := GraphBucketKey{
+		bucket_rows:   2
+		max_seq_pages: 64
+		rows:          2
+		bsz:           1
+		slot_id:       9
+	}
+	mut recap_entry := r.get_or_alloc(k_recap) or { panic(err) }
+	sentinel_tag := 42
+	recap_entry.graph = Graph(voidptr(&sentinel_tag))
+	r.begin_capture(k_recap, Stream(unsafe { nil })) or { panic(err) }
+	assert recap_entry.graph == unsafe { nil }
+	assert !recap_entry.captured
+	r.end_capture_and_instantiate(k_recap, Stream(unsafe { nil })) or { panic(err) }
+	assert recap_entry.captured
+}

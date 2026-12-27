@@ -41,9 +41,12 @@ pub:
 	ts_unix   i64
 }
 
+pub const telemetry_hub_default_max_alerts = 1024
+
 pub struct TelemetryHub {
 pub mut:
 	max_samples int = 1024
+	max_alerts  int = telemetry_hub_default_max_alerts
 	samples     []NodeTelemetrySample
 	rules       []AlertRule
 	last_fired  map[string]i64
@@ -54,6 +57,7 @@ pub fn new_telemetry_hub(max_samples int, rules []AlertRule) TelemetryHub {
 	cap := if max_samples > 0 { max_samples } else { 1024 }
 	return TelemetryHub{
 		max_samples: cap
+		max_alerts:  telemetry_hub_default_max_alerts
 		samples:     []NodeTelemetrySample{cap: cap}
 		rules:       rules
 		last_fired:  map[string]i64{}
@@ -78,6 +82,19 @@ pub fn (mut h TelemetryHub) ingest(s NodeTelemetrySample) []AlertEvent {
 				continue
 			}
 		}
+		if key !in h.last_fired && h.last_fired.len >= 4096 {
+			mut oldest_k := ''
+			mut oldest_ts := i64(0x7fffffffffffffff)
+			for lk, lts in h.last_fired {
+				if oldest_k.len == 0 || lts < oldest_ts {
+					oldest_k = lk
+					oldest_ts = lts
+				}
+			}
+			if oldest_k.len > 0 {
+				h.last_fired.delete(oldest_k)
+			}
+		}
 		h.last_fired[key] = s.ts_unix
 		ev := AlertEvent{
 			rule_name: rule.name
@@ -87,6 +104,11 @@ pub fn (mut h TelemetryHub) ingest(s NodeTelemetrySample) []AlertEvent {
 			threshold: rule.threshold
 			severity:  rule.severity
 			ts_unix:   s.ts_unix
+		}
+		max_a := if h.max_alerts > 0 { h.max_alerts } else { telemetry_hub_default_max_alerts }
+		if h.alerts.len >= max_a {
+			drop := h.alerts.len - max_a + 1
+			h.alerts = h.alerts[drop..].clone()
 		}
 		h.alerts << ev
 		fired_now << ev

@@ -45,6 +45,8 @@ pub:
 
 const bpe_cache_shards = 16
 const bpe_segment_cache_max = 4096
+const bpe_segment_cache_max_bytes = 32 * 1024 * 1024
+const bpe_segment_cache_max_item_bytes = 16384
 
 struct BpeWordCacheShard {
 mut:
@@ -53,9 +55,6 @@ mut:
 }
 
 pub struct BpeWordCache {
-pub mut:
-	mu    sync.RwMutex
-	items map[string][]u32
 mut:
 	shards [bpe_cache_shards]BpeWordCacheShard
 }
@@ -70,17 +69,10 @@ fn bpe_word_hash(w string) u64 {
 }
 
 fn new_bpe_word_cache() &BpeWordCache {
-	return &BpeWordCache{
-		items: map[string][]u32{}
-	}
+	return &BpeWordCache{}
 }
 
 fn (mut c BpeWordCache) put_word(w string, ids []u32) {
-	c.mu.@lock()
-	if c.items.len < 65536 {
-		c.items[w] = ids
-	}
-	c.mu.unlock()
 	sh_idx := int(bpe_word_hash(w) & u64(bpe_cache_shards - 1))
 	c.shards[sh_idx].mu.@lock()
 	if c.shards[sh_idx].items.len < 4096 {
@@ -168,9 +160,11 @@ pub mut:
 	byte_to_rune   map[u8]rune
 	rune_to_byte   map[rune]u8
 	word_cache     map[string][]u32
-	segment_cache  map[string][]u32
-	segment_order  []string
-	shared_cache   &BpeWordCache = unsafe { nil }
+	segment_cache       map[string][]u32
+	segment_order       []string
+	segment_order_head  int
+	segment_cache_bytes int
+	shared_cache        &BpeWordCache = unsafe { nil }
 	pair_table     PairRankTable
 	has_pair_table bool
 	short_cache    ShortPretokenCache
@@ -975,19 +969,69 @@ fn (t &BpeTokenizer) encode_plain_parallel_normalized(norm string) []u32 {
 }
 
 fn (mut t BpeTokenizer) put_segment_cache(text string, ids []u32) {
-	if text.len > 262144 {
+	if text.len > bpe_segment_cache_max_item_bytes {
 		return
 	}
-	if text in t.segment_cache {
+	entry_bytes := text.len + ids.len * 4
+	if entry_bytes > bpe_segment_cache_max_bytes {
+		return
+	}
+	if old_ids := t.segment_cache[text] {
+		old_bytes := text.len + old_ids.len * 4
+		if t.segment_cache_bytes >= old_bytes {
+			t.segment_cache_bytes -= old_bytes
+		} else {
+			t.segment_cache_bytes = 0
+		}
 		t.segment_cache[text] = ids
+		t.segment_cache_bytes += entry_bytes
+		for t.segment_cache_bytes > bpe_segment_cache_max_bytes && t.segment_cache.len > 1
+			&& t.segment_order_head < t.segment_order.len {
+			evict := t.segment_order[t.segment_order_head]
+			t.segment_order[t.segment_order_head] = ''
+			t.segment_order_head++
+			if evict == text {
+				t.segment_order << text
+				continue
+			}
+			if ev_ids := t.segment_cache[evict] {
+				ev_bytes := evict.len + ev_ids.len * 4
+				if t.segment_cache_bytes >= ev_bytes {
+					t.segment_cache_bytes -= ev_bytes
+				} else {
+					t.segment_cache_bytes = 0
+				}
+				t.segment_cache.delete(evict)
+			}
+		}
+		if t.segment_order_head >= 1024 && t.segment_order_head * 2 >= t.segment_order.len {
+			t.segment_order = t.segment_order[t.segment_order_head..].clone()
+			t.segment_order_head = 0
+		}
 		return
 	}
-	for t.segment_cache.len >= bpe_segment_cache_max && t.segment_order.len > 0 {
-		evict := t.segment_order[0]
-		t.segment_order.delete(0)
-		t.segment_cache.delete(evict)
+	for (t.segment_cache.len >= bpe_segment_cache_max
+		|| t.segment_cache_bytes + entry_bytes > bpe_segment_cache_max_bytes)
+		&& t.segment_order_head < t.segment_order.len {
+		evict := t.segment_order[t.segment_order_head]
+		t.segment_order[t.segment_order_head] = ''
+		t.segment_order_head++
+		if ev_ids := t.segment_cache[evict] {
+			ev_bytes := evict.len + ev_ids.len * 4
+			if t.segment_cache_bytes >= ev_bytes {
+				t.segment_cache_bytes -= ev_bytes
+			} else {
+				t.segment_cache_bytes = 0
+			}
+			t.segment_cache.delete(evict)
+		}
+	}
+	if t.segment_order_head >= 1024 && t.segment_order_head * 2 >= t.segment_order.len {
+		t.segment_order = t.segment_order[t.segment_order_head..].clone()
+		t.segment_order_head = 0
 	}
 	t.segment_cache[text] = ids
+	t.segment_cache_bytes += entry_bytes
 	t.segment_order << text
 }
 

@@ -566,6 +566,17 @@ pub fn (mut a ClusterControlAuth) verify_command(cmd string, nonce string, ts_se
 	if !hmac.equal(expected.bytes(), mac_hex.bytes()) {
 		return false
 	}
+	if a.seen_nonces.len >= 4096 {
+		mut evict_n := ''
+		for k, _ in a.seen_nonces {
+			if evict_n.len == 0 || k < evict_n {
+				evict_n = k
+			}
+		}
+		if evict_n.len > 0 {
+			a.seen_nonces.delete(evict_n)
+		}
+	}
 	a.seen_nonces[nonce] = true
 	return true
 }

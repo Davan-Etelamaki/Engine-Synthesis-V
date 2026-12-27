@@ -333,15 +333,24 @@ GrStaticBufs get_gr_static_bufs() {
 static std::mutex g_gr_ws_retired_mu;
 static es_internal::EsRetiredBuf* g_gr_ws_retired[es_internal::kEsMaxDevices] = {};
 
+struct GrWorkspacePool {
+    std::mutex mu;
+    GrWorkspace* pool = new GrWorkspace[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
+};
+
+static GrWorkspacePool& gr_workspace_pool() {
+    static GrWorkspacePool* p = new GrWorkspacePool();
+    return *p;
+}
+
 GrWorkspace* gr_workspace(cudaStream_t stream) {
-    static std::mutex pool_mu;
-    static GrWorkspace* pool = new GrWorkspace[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
+    auto& wp = gr_workspace_pool();
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
         dev = 0;
     }
-    GrWorkspace* dev_slots = pool + (size_t)dev * es_internal::kEsMaxStreams;
-    std::lock_guard<std::mutex> lock(pool_mu);
+    GrWorkspace* dev_slots = wp.pool + (size_t)dev * es_internal::kEsMaxStreams;
+    std::lock_guard<std::mutex> lock(wp.mu);
     int free_idx = -1;
     for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
         if (dev_slots[i].valid) {
@@ -543,3 +552,78 @@ es_status_t es_hc_collapse_f16(
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+bool gr_mix_has_active_streams(int dev) {
+    if (dev < 0 || dev >= kEsMaxDevices) return false;
+    auto& wp = gr_workspace_pool();
+    std::lock_guard<std::mutex> lock(wp.mu);
+    GrWorkspace* dev_slots = wp.pool + (size_t)dev * kEsMaxStreams;
+    for (int i = 0; i < kEsMaxStreams; ++i) {
+        if (dev_slots[i].valid) return true;
+    }
+    return false;
+}
+
+void release_gr_mix_runtime_stream(cudaStream_t s) {
+    if (!s) return;
+    (void)cudaStreamSynchronize(s);
+    struct PendingBuf { int dev; void* ptr; };
+    cublasHandle_t to_destroy[kEsMaxDevices * kEsMaxStreams];
+    PendingBuf to_free[kEsMaxDevices * kEsMaxStreams];
+    int n_destroy = 0;
+    int n_free = 0;
+    bool drain_dev[kEsMaxDevices] = {};
+    {
+        auto& wp = gr_workspace_pool();
+        std::lock_guard<std::mutex> lock(wp.mu);
+        for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+            GrWorkspace* dev_slots = wp.pool + (size_t)dev * kEsMaxStreams;
+            bool any_active = false;
+            bool touched = false;
+            for (int i = 0; i < kEsMaxStreams; ++i) {
+                if (!dev_slots[i].valid) continue;
+                if (dev_slots[i].stream == s) {
+                    touched = true;
+                    std::lock_guard<std::mutex> ws_lock(dev_slots[i].mu);
+                    if (dev_slots[i].cublas && n_destroy < kEsMaxDevices * kEsMaxStreams) {
+                        to_destroy[n_destroy++] = dev_slots[i].cublas;
+                    }
+                    dev_slots[i].cublas = nullptr;
+                    if (dev_slots[i].dev_buf) {
+                        if (dev_slots[i].pinned_by_graph) {
+                            std::lock_guard<std::mutex> rlock(g_gr_ws_retired_mu);
+                            g_gr_ws_retired[dev] = new EsRetiredBuf{dev_slots[i].dev_buf, g_gr_ws_retired[dev]};
+                        } else if (n_free < kEsMaxDevices * kEsMaxStreams) {
+                            to_free[n_free++] = {dev, dev_slots[i].dev_buf};
+                        }
+                    }
+                    dev_slots[i].dev_buf = nullptr;
+                    dev_slots[i].dev_cap = 0;
+                    dev_slots[i].pinned_by_graph = false;
+                    dev_slots[i].stream = nullptr;
+                    dev_slots[i].valid = false;
+                } else {
+                    any_active = true;
+                }
+            }
+            if (touched && !any_active) {
+                drain_dev[dev] = true;
+            }
+        }
+    }
+    for (int i = 0; i < n_destroy; ++i) {
+        cublasDestroy(to_destroy[i]);
+    }
+    for (int i = 0; i < n_free; ++i) {
+        es_free_buf_on_dev(to_free[i].dev, to_free[i].ptr);
+    }
+    for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+        if (drain_dev[dev]) {
+            (void)es_drain_retired_bufs_device_wide(g_gr_ws_retired, g_gr_ws_retired_mu, dev);
+        }
+    }
+}
+
+}  // namespace es_internal

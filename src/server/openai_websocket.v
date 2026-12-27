@@ -510,6 +510,9 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 		sess.write_mu.unlock()
 		conn.close() or {}
 		sess.wg.wait()
+		sess.state_mu.@lock()
+		sess.seen_streams.clear()
+		sess.state_mu.unlock()
 	}
 
 	mut frag_buf := []u8{}

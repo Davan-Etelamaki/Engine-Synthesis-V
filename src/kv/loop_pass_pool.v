@@ -224,6 +224,8 @@ pub fn new_loop_swa_pool(max_passes int, head_dim int, swa_window int) !LoopSwaP
 	}
 }
 
+const loop_swa_max_global_tokens = 131072
+
 // append_kv writes a (key, value) vector into Pass-1's global KV history (pass_idx == 0)
 // or into Pass-p's bounded sliding-window ring buffer (pass_idx >= 1).
 pub fn (mut p LoopSwaPool) append_kv(pass_idx int, token_pos int, key []f32, value []f32) ! {
@@ -234,6 +236,11 @@ pub fn (mut p LoopSwaPool) append_kv(pass_idx int, token_pos int, key []f32, val
 		return error('key/value dim mismatch: got (${key.len}, ${value.len}), expected ${p.head_dim}')
 	}
 	if pass_idx == 0 {
+		if p.pass1_global_keys.len >= loop_swa_max_global_tokens {
+			p.pass1_global_keys.delete(0)
+			p.pass1_global_values.delete(0)
+			p.pass1_global_positions.delete(0)
+		}
 		p.pass1_global_keys << key.clone()
 		p.pass1_global_values << value.clone()
 		p.pass1_global_positions << token_pos

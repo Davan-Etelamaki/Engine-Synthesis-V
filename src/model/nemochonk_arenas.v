@@ -63,6 +63,24 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 	if m.nc.mtp_dsa_kv_lens.len < max_slots {
 		m.nc.mtp_dsa_kv_lens = []int{len: max_slots, init: 0}
 	}
+	mut pending_slot_dev := []voidptr{}
+	mut scratch_alloc_started := false
+	mut scratch_committed := false
+	defer {
+		if pending_slot_dev.len > 0 {
+			m.invalidate_nc_graphs_before_free('ensure_nc_scratch_slot_rollback') or {
+				m.graph_runner.invalidate_captured()
+			}
+			for p in pending_slot_dev {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		if scratch_alloc_started && !scratch_committed {
+			m.free_nc_rows_scratch()
+		}
+	}
 	if m.nc.gdp_ssm_state.len < max_slots {
 		conv_q_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_k) * 2
 		conv_k_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dk) * u64(gdp_k) * 2
@@ -76,14 +94,17 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 			mut ssm_slab := unsafe { nil }
 			if n_gdp > 0 {
 				ssm_slab = cuda.malloc_device(u64(n_gdp) * ssm_bytes)!
+				pending_slot_dev << ssm_slab
 				nc_check(cuda.memset_async(ssm_slab, 0, u64(n_gdp) * ssm_bytes, m.streams.compute),
 					'memset_async(gdp_ssm_slab)')!
-				m.nc.owned_dev_ptrs << ssm_slab
 			}
 			for gidx := 0; gidx < n_gdp; gidx++ {
 				cq := cuda.malloc_device(conv_q_bytes)!
+				pending_slot_dev << cq
 				ck := cuda.malloc_device(conv_k_bytes)!
+				pending_slot_dev << ck
 				cv := cuda.malloc_device(conv_v_bytes)!
+				pending_slot_dev << cv
 				nc_check(cuda.memset_async(cq, 0, conv_q_bytes, m.streams.compute), 'memset_async(gdp_conv_q)')!
 				nc_check(cuda.memset_async(ck, 0, conv_k_bytes, m.streams.compute), 'memset_async(gdp_conv_k)')!
 				nc_check(cuda.memset_async(cv, 0, conv_v_bytes, m.streams.compute), 'memset_async(gdp_conv_v)')!
@@ -92,10 +113,14 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 				slot_cv << cv
 				slot_ss << unsafe { &f32(voidptr(u64(ssm_slab) + u64(gidx) * ssm_bytes)) }
 			}
+			if ssm_slab != unsafe { nil } {
+				m.nc.owned_dev_ptrs << ssm_slab
+			}
 			m.nc.gdp_conv_q << slot_cq
 			m.nc.gdp_conv_k << slot_ck
 			m.nc.gdp_conv_v << slot_cv
 			m.nc.gdp_ssm_state << slot_ss
+			pending_slot_dev.clear()
 		}
 		if n_gdp > 0 && !m.device_arena.dry_run && cuda.is_cuda_enabled()
 			&& m.nc.gdp_ssm_state.len > 0 && m.nc.gdp_ssm_state[0].len > 0 {
@@ -247,6 +272,47 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 		m.nc.verify_graph_captured.clear()
 	}
 	m.invalidate_nc_mtp_graph()
+	m.free_nc_rows_scratch()
+	scratch_alloc_started = true
+
+	cap_r := if rows > 16 { rows } else { 16 }
+	m.nc.wide_res_state = cuda.malloc_device(u64(cap_r) * u64(num_res) * u64(h) * 2)!
+	m.nc.norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.shortcut_norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.sub_out_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.q_buf = cuda.malloc_device(u64(cap_r) * u64(max_q_dim) * 2)!
+	m.nc.k_buf = cuda.malloc_device(u64(cap_r) * u64(max_k_dim) * 2)!
+	m.nc.v_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
+	m.nc.attn_out_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
+	nc_check(cuda.memset_async(m.nc.attn_out_buf, 0, u64(cap_r) * u64(max_v_dim) * 2, m.streams.compute),
+		'memset_async(attn_out_buf)')!
+	m.nc.gdp_gate_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * gdp_dv) * 2)!
+	m.nc.gdp_decay_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv) * 2)!
+	m.nc.gdp_beta_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * n_hh) * 2)!
+	m.nc.idx_q_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh * dsa_hd) * 2)!
+	m.nc.idx_k_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_hd) * 2)!
+	m.nc.idx_w_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh) * 2)!
+	m.nc.idx_topk_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(dsa_topk) * 4)!) }
+	m.nc.ffn_h_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
+	m.nc.ffn_act_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
+	m.nc.moe_ids_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
+	m.nc.moe_weights_buf = unsafe { &f32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
+	m.nc.moe_latent_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_sum_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_norm_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_exp_h_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
+	m.nc.moe_exp_act_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
+	m.nc.moe_exp_out_buf = cuda.malloc_device(u64(cap_r) * u64(math.max(latent_dim, h)) * 2)!
+	m.nc.moe_batched_h_buf = cuda.malloc_device(u64(cap_r) * u64(top_k) * u64(moe_inter) * 2)!
+	m.nc.exl3_work_x = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
+	m.nc.exl3_work_x_aux = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
+	m.nc.d_token_ids = unsafe { &i32(cuda.malloc_device(u64(cap_r) * 4)!) }
+	m.nc.d_logprobs = unsafe { &f32(cuda.malloc_device(u64(cap_r) * 4)!) }
+	m.nc.scratch_rows_cap = cap_r
+	scratch_committed = true
+}
+
+fn (mut m Qwen4ExpModel) free_nc_rows_scratch() {
 	nc_free_dev(&m.nc.wide_res_state)
 	nc_free_dev(&m.nc.norm_buf)
 	nc_free_dev(&m.nc.shortcut_norm_buf)
@@ -298,41 +364,6 @@ fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
 		m.nc.d_logprobs = unsafe { nil }
 	}
 	m.nc.scratch_rows_cap = 0
-
-	cap_r := if rows > 16 { rows } else { 16 }
-	m.nc.wide_res_state = cuda.malloc_device(u64(cap_r) * u64(num_res) * u64(h) * 2)!
-	m.nc.norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
-	m.nc.shortcut_norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
-	m.nc.sub_out_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
-	m.nc.q_buf = cuda.malloc_device(u64(cap_r) * u64(max_q_dim) * 2)!
-	m.nc.k_buf = cuda.malloc_device(u64(cap_r) * u64(max_k_dim) * 2)!
-	m.nc.v_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
-	m.nc.attn_out_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
-	nc_check(cuda.memset_async(m.nc.attn_out_buf, 0, u64(cap_r) * u64(max_v_dim) * 2, m.streams.compute),
-		'memset_async(attn_out_buf)')!
-	m.nc.gdp_gate_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * gdp_dv) * 2)!
-	m.nc.gdp_decay_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv) * 2)!
-	m.nc.gdp_beta_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * n_hh) * 2)!
-	m.nc.idx_q_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh * dsa_hd) * 2)!
-	m.nc.idx_k_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_hd) * 2)!
-	m.nc.idx_w_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh) * 2)!
-	m.nc.idx_topk_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(dsa_topk) * 4)!) }
-	m.nc.ffn_h_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
-	m.nc.ffn_act_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
-	m.nc.moe_ids_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
-	m.nc.moe_weights_buf = unsafe { &f32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
-	m.nc.moe_latent_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
-	m.nc.moe_sum_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
-	m.nc.moe_norm_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
-	m.nc.moe_exp_h_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
-	m.nc.moe_exp_act_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
-	m.nc.moe_exp_out_buf = cuda.malloc_device(u64(cap_r) * u64(math.max(latent_dim, h)) * 2)!
-	m.nc.moe_batched_h_buf = cuda.malloc_device(u64(cap_r) * u64(top_k) * u64(moe_inter) * 2)!
-	m.nc.exl3_work_x = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
-	m.nc.exl3_work_x_aux = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
-	m.nc.d_token_ids = unsafe { &i32(cuda.malloc_device(u64(cap_r) * 4)!) }
-	m.nc.d_logprobs = unsafe { &f32(cuda.malloc_device(u64(cap_r) * 4)!) }
-	m.nc.scratch_rows_cap = cap_r
 }
 
 fn nc_free_dev(p &voidptr) {
@@ -825,7 +856,11 @@ pub fn (mut m Qwen4ExpModel) resize_nemochonk_slots(new_max_batch int) ! {
 	if new_max_batch <= 0 {
 		return error('resize_nemochonk_slots: invalid new_max_batch=${new_max_batch}')
 	}
-	if new_max_batch <= m.nc.max_slots {
+	if new_max_batch == m.nc.max_slots {
+		return
+	}
+	if new_max_batch < m.nc.max_slots {
+		_ = m.shrink_nemochonk_slots(new_max_batch)!
 		return
 	}
 	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {

@@ -333,6 +333,7 @@ pub fn redact_url_for_log(raw_url string) string {
 
 const dns_cache_shards = 16
 const dns_cache_default_ttl_ms = i64(30_000)
+const dns_cache_max_entries_per_shard = 64
 
 struct DnsCacheEntry {
 	ips           []string
@@ -396,7 +397,67 @@ fn (mut s DnsCacheShard) evict_expired_unlocked(now_ms i64) int {
 	return evicted
 }
 
-fn (mut s DnsCacheShard) insert_unlocked(key string, ips []string, expires_at_ms i64) {
+fn (mut s DnsCacheShard) evict_oldest_unlocked() bool {
+	mut keep_from := 0
+	for keep_from < s.expiry_order.len {
+		sec := s.expiry_order[keep_from]
+		if mut keys := s.buckets[sec] {
+			mut ki := 0
+			for ki < keys.len {
+				k := keys[ki]
+				ki++
+				if entry := s.entries[k] {
+					if entry.expires_at_ms / 1000 == sec {
+						s.entries.delete(k)
+						if ki < keys.len {
+							s.buckets[sec] = keys[ki..].clone()
+							if keep_from > 0 {
+								s.expiry_order = s.expiry_order[keep_from..].clone()
+							}
+						} else {
+							s.buckets.delete(sec)
+							s.expiry_order = s.expiry_order[keep_from + 1..].clone()
+						}
+						return true
+					}
+				}
+			}
+			s.buckets.delete(sec)
+		}
+		keep_from++
+	}
+	if keep_from > 0 {
+		s.expiry_order = s.expiry_order[keep_from..].clone()
+	}
+	if s.entries.len == 0 {
+		return false
+	}
+	mut oldest_key := ''
+	mut oldest_exp := i64(0)
+	mut has_oldest := false
+	for k, e in s.entries {
+		if !has_oldest || e.expires_at_ms < oldest_exp {
+			oldest_key = k
+			oldest_exp = e.expires_at_ms
+			has_oldest = true
+		}
+	}
+	if has_oldest {
+		s.entries.delete(oldest_key)
+		return true
+	}
+	return false
+}
+
+fn (mut s DnsCacheShard) insert_unlocked(key string, ips []string, expires_at_ms i64, now_ms i64) {
+	_ = s.evict_expired_unlocked(now_ms)
+	if key !in s.entries {
+		for s.entries.len >= dns_cache_max_entries_per_shard {
+			if !s.evict_oldest_unlocked() {
+				break
+			}
+		}
+	}
 	s.entries[key] = DnsCacheEntry{
 		ips:           ips.clone()
 		expires_at_ms: expires_at_ms
@@ -410,7 +471,7 @@ fn (mut s DnsCacheShard) insert_unlocked(key string, ips []string, expires_at_ms
 			pos--
 		}
 		s.expiry_order.insert(pos, sec)
-	} else {
+	} else if key !in s.buckets[sec] {
 		s.buckets[sec] << key
 	}
 }
@@ -463,7 +524,7 @@ pub fn (mut c PartitionedDnsCache) resolve(hostname string, resolver fn (string)
 	done_now := time.sys_mono_now() / 1_000_000
 	ttl := if c.ttl_ms > 0 { c.ttl_ms } else { dns_cache_default_ttl_ms }
 	c.shards[shard_idx].mu.@lock()
-	c.shards[shard_idx].insert_unlocked(norm, res, done_now + ttl)
+	c.shards[shard_idx].insert_unlocked(norm, res, done_now + ttl, done_now)
 	c.shards[shard_idx].inflight.delete(norm)
 	c.shards[shard_idx].mu.unlock()
 	call.done.close()
@@ -639,6 +700,27 @@ fn (mut c HysteresisHttpCache) prune_hysteresis_unlocked() {
 			c.entries.delete(k)
 		}
 	}
+}
+
+fn (mut c HysteresisHttpCache) evict_for_pressure() int {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut evicted := 0
+	for k in c.entries.keys() {
+		if e := c.entries[k] {
+			if !e.protected {
+				c.used_bytes -= e.byte_size
+				if c.used_bytes < 0 {
+					c.used_bytes = 0
+				}
+				c.entries.delete(k)
+				evicted++
+			}
+		}
+	}
+	return evicted
 }
 
 const global_http_fetch_cache = &HysteresisHttpCache{}

@@ -502,6 +502,32 @@ pub fn (mut g SharedGraphPoolGuard) request_capture(token_count int, stream_id u
 			reason:              'replay_cached_graph'
 		}
 	}
+	if g.captured_shapes.len >= 256 && token_count !in g.captured_shapes {
+		mut oldest_shape := -1
+		mut oldest_gid := u64(0xffffffffffffffff)
+		for shape_k, shape_gid in g.captured_shapes {
+			if shape_gid < oldest_gid {
+				oldest_gid = shape_gid
+				oldest_shape = shape_k
+			}
+		}
+		if oldest_shape >= 0 {
+			g.captured_shapes.delete(oldest_shape)
+		}
+	}
+	if g.captured_graph_keys.len >= 256 && graph_key !in g.captured_graph_keys {
+		mut oldest_key := ''
+		mut oldest_gid := u64(0xffffffffffffffff)
+		for gk, ggid in g.captured_graph_keys {
+			if ggid < oldest_gid {
+				oldest_gid = ggid
+				oldest_key = gk
+			}
+		}
+		if oldest_key.len > 0 {
+			g.captured_graph_keys.delete(oldest_key)
+		}
+	}
 	gid := g.next_graph_id
 	g.next_graph_id++
 	g.captured_graph_keys[graph_key] = gid

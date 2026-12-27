@@ -443,22 +443,9 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 		k_pad := if q.weight.meta.shape.len >= 2 { int(q.weight.meta.shape[0]) * 16 } else { k_dim }
 		n_pad := if q.weight.meta.shape.len >= 2 { int(q.weight.meta.shape[1]) * 16 } else { n_dim }
 
-		mut use_pad_x := false
-		if k_pad > k_dim {
+		use_pad_x, use_pad_y := ws.ensure_exl3_scratch(rows, k_dim, k_pad, n_dim, n_pad, base_name, stream)!
+		if use_pad_x {
 			x_pad_bytes := u64(rows) * u64(k_pad) * 2
-			if ws.pad_x == unsafe { nil } || ws.pad_x_cap < x_pad_bytes {
-				if ws.pad_x != unsafe { nil } {
-					rc_sx := cuda.stream_synchronize(stream)
-					if rc_sx != 0 {
-						return error('stream_synchronize before free(pad_x) failed for ${base_name}: rc=${rc_sx}')
-					}
-					cuda.free_device(ws.pad_x)
-					ws.pad_x = unsafe { nil }
-					ws.pad_x_cap = 0
-				}
-				ws.pad_x = cuda.malloc_device(x_pad_bytes)!
-				ws.pad_x_cap = x_pad_bytes
-			}
 			rc_ms := cuda.memset_async(ws.pad_x, 0, x_pad_bytes, stream)
 			if rc_ms != 0 {
 				return error('memset_async(pad_x) failed for ${base_name}: rc=${rc_ms}')
@@ -467,44 +454,9 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			if rc_px != 0 {
 				return error('memcpy_2d_async(pad_x) failed for ${base_name}: rc=${rc_px}')
 			}
-			use_pad_x = true
 		}
 		x_in := if use_pad_x { ws.pad_x } else { x_dev }
-
-		mut use_pad_y := false
-		if n_pad > n_dim {
-			y_pad_bytes := u64(rows) * u64(n_pad) * 2
-			if ws.pad_y == unsafe { nil } || ws.pad_y_cap < y_pad_bytes {
-				if ws.pad_y != unsafe { nil } {
-					rc_sy := cuda.stream_synchronize(stream)
-					if rc_sy != 0 {
-						return error('stream_synchronize before free(pad_y) failed for ${base_name}: rc=${rc_sy}')
-					}
-					cuda.free_device(ws.pad_y)
-					ws.pad_y = unsafe { nil }
-					ws.pad_y_cap = 0
-				}
-				ws.pad_y = cuda.malloc_device(y_pad_bytes)!
-				ws.pad_y_cap = y_pad_bytes
-			}
-			use_pad_y = true
-		}
 		y_out := if use_pad_y { ws.pad_y } else { y_dev }
-
-		recon_bytes := u64(k_pad) * u64(n_pad) * 2
-		if ws.w_recon == unsafe { nil } || ws.w_recon_cap < recon_bytes {
-			if ws.w_recon != unsafe { nil } {
-				rc_sr := cuda.stream_synchronize(stream)
-				if rc_sr != 0 {
-					return error('stream_synchronize before free(w_recon) failed for ${base_name}: rc=${rc_sr}')
-				}
-				cuda.free_device(ws.w_recon)
-				ws.w_recon = unsafe { nil }
-				ws.w_recon_cap = 0
-			}
-			ws.w_recon = cuda.malloc_device(recon_bytes)!
-			ws.w_recon_cap = recon_bytes
-		}
 
 		desc := diffusion.Exl3LinearDesc{
 			name:            base_name

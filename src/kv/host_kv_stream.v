@@ -663,42 +663,50 @@ pub fn new_host_chats_pool_bytes(max_bytes u64) HostChatsPool {
 	}
 }
 
+pub const host_chats_default_max_bytes = u64(256 * 1024 * 1024)
+
+fn (p &HostChatsPool) effective_max_bytes() u64 {
+	return if p.max_bytes > 0 { p.max_bytes } else { host_chats_default_max_bytes }
+}
+
 pub fn (mut p HostChatsPool) put_chat(chat_id string, gdn_state_bytes []u8, indexer_bytes []u8) ! {
 	if chat_id.len == 0 {
 		return error('chat_id cannot be empty')
 	}
 	need := u64(gdn_state_bytes.len) + u64(indexer_bytes.len)
-	if p.max_bytes > 0 && need > p.max_bytes {
-		return error('chat snapshot size ${need} exceeds HostChatsPool budget ${p.max_bytes}')
+	eff_max_bytes := p.effective_max_bytes()
+	if eff_max_bytes == 0 {
+		return error('HostChatsPool budget must be positive')
+	}
+	if need > eff_max_bytes {
+		return error('chat snapshot size ${need} exceeds HostChatsPool budget ${eff_max_bytes}')
 	}
 	if chat_id in p.chats {
 		_ = p.remove_chat(chat_id)
 	}
-	if p.max_bytes > 0 {
-		for p.used_bytes + need > p.max_bytes && p.chats.len > 0 {
-			mut oldest_id := ''
-			mut oldest_tick := u64(0xffffffffffffffff)
-			mut oldest_bytes := u64(0)
-			mut found := false
-			for cid, snap in p.chats {
-				if snap.last_access < oldest_tick {
-					oldest_tick = snap.last_access
-					oldest_id = cid
-					oldest_bytes = snap.total_bytes
-					found = true
-				}
+	for p.used_bytes + need > eff_max_bytes && p.chats.len > 0 {
+		mut oldest_id := ''
+		mut oldest_tick := u64(0xffffffffffffffff)
+		mut oldest_bytes := u64(0)
+		mut found := false
+		for cid, snap in p.chats {
+			if snap.last_access < oldest_tick {
+				oldest_tick = snap.last_access
+				oldest_id = cid
+				oldest_bytes = snap.total_bytes
+				found = true
 			}
-			if !found {
-				break
-			}
-			p.chats.delete(oldest_id)
-			if p.used_bytes >= oldest_bytes {
-				p.used_bytes -= oldest_bytes
-			} else {
-				p.used_bytes = 0
-			}
-			p.evictions++
 		}
+		if !found {
+			break
+		}
+		p.chats.delete(oldest_id)
+		if p.used_bytes >= oldest_bytes {
+			p.used_bytes -= oldest_bytes
+		} else {
+			p.used_bytes = 0
+		}
+		p.evictions++
 	}
 	p.tick++
 	p.chats[chat_id] = ChatStateSnapshot{

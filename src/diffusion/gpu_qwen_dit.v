@@ -163,7 +163,7 @@ fn (mut s QwenDitScratch) ensure(bsz int, in_lat i64, out_lat i64, in_patch i64,
 	}
 	total_scratch := qwen_dit_scratch_total_bytes(bsz, in_lat, out_lat, in_patch, out_patch,
 		img_tok, mlp, hidden, sinu_dim, blk_mod_cap)!
-	s.arena.reserve(total_scratch)!
+	s.arena.reserve(total_scratch, stream)!
 	s.d_lat_bf16 = qwen_dit_arena_bf16(mut s.arena, in_lat)!
 	s.d_in_patches = qwen_dit_arena_bf16(mut s.arena, in_patch)!
 	s.d_out_patches = qwen_dit_arena_bf16(mut s.arena, out_patch)!
@@ -892,7 +892,7 @@ fn (mut c GpuQwenPrefixKvCache) ensure_kv_all(cfg &QwenDitConfig, lat_h int, lat
 			c.d_v_all = unsafe { nil }
 		}
 	}
-	c.kv_all_arena.reserve(total_bytes)!
+	c.kv_all_arena.reserve(total_bytes, stream)!
 	c.d_k_all = c.kv_all_arena.alloc(kv_bytes)!
 	c.d_v_all = c.kv_all_arena.alloc(kv_bytes)!
 	c.kv_lat_h = lat_h
@@ -946,7 +946,7 @@ fn (mut c GpuQwenPrefixKvCache) ensure_kv_all_b2(cfg &QwenDitConfig, kv_uncond &
 			c.d_v_b2_all = unsafe { nil }
 		}
 	}
-	c.kv_b2_arena.reserve(total_b2_bytes)!
+	c.kv_b2_arena.reserve(total_b2_bytes, stream)!
 	c.d_k_b2_all = c.kv_b2_arena.alloc(kv_b2_bytes)!
 	c.d_v_b2_all = c.kv_b2_arena.alloc(kv_b2_bytes)!
 	c.b2_uncond_gen = kv_uncond.gen_id

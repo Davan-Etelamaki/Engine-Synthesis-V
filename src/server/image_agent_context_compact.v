@@ -251,6 +251,8 @@ fn build_agent_canvas_state_header(s &ImageAgentSession, turn int, prev_layers_j
 	return sb.str()
 }
 
+const agent_context_ledger_max_entries = 256
+
 fn (mut c AgentContextCompactor) record_ledger_action(turn int, tool_name string, target string, ok bool, summary string) {
 	kind := match tool_name {
 		'run_diffusion_edit' {
@@ -266,6 +268,16 @@ fn (mut c AgentContextCompactor) record_ledger_action(turn int, tool_name string
 		else {
 			'mutate'
 		}
+	}
+	if c.ledger.len >= agent_context_ledger_max_entries {
+		mut evict_idx := 0
+		for i, ent in c.ledger {
+			if ent.kind == 'read' {
+				evict_idx = i
+				break
+			}
+		}
+		c.ledger.delete(evict_idx)
 	}
 	c.ledger << AgentActionLedgerEntry{
 		turn:    turn

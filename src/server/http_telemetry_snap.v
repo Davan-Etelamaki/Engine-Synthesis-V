@@ -1,6 +1,7 @@
 module server
 
 import config
+import cuda
 import kv
 import model
 import net
@@ -211,6 +212,64 @@ pub fn (mut h Handler) get_telemetry_snapshot() TelemetrySnapshot {
 	return snap
 }
 
+const host_rss_default_high_water_bytes = u64(8) * 1024 * 1024 * 1024
+const host_rss_watchdog_min_interval_ms = u64(15_000)
+
+fn host_rss_high_water_bytes(host_ram_limit_mb int) u64 {
+	if host_ram_limit_mb > 0 {
+		lim_bytes := u64(host_ram_limit_mb) * 1024 * 1024
+		return (lim_bytes * 3) / 4
+	}
+	return host_rss_default_high_water_bytes
+}
+
+// check_host_rss_watchdog_at checks process VmRSS when idle (never blocking an active decode
+// step), evicts server caches and runs Boehm GC unmap if RSS exceeds the high-water threshold.
+fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) bool {
+	if h.metrics != unsafe { nil } {
+		h.metrics.mu.@lock()
+		active := h.metrics.active_jobs
+		h.metrics.mu.unlock()
+		if active > 0 {
+			return false
+		}
+	}
+	prev_ms := stdatomic.load_u64(&h.last_rss_watchdog_ms)
+	if prev_ms > 0 && now_ms >= prev_ms && now_ms - prev_ms < host_rss_watchdog_min_interval_ms {
+		return false
+	}
+	if !stdatomic.compare_and_swap_u64(&h.last_rss_watchdog_ms, prev_ms, now_ms) {
+		return false
+	}
+	rss := if rss_override > 0 { rss_override } else { cuda.read_process_rss_bytes() }
+	if rss == 0 {
+		return false
+	}
+	cfg := h.cfg_store.snapshot()
+	threshold := host_rss_high_water_bytes(cfg.host_ram_limit_mb)
+	if rss <= threshold {
+		return false
+	}
+	mut http_cache := unsafe { global_http_fetch_cache }
+	http_evicted := http_cache.evict_for_pressure()
+	resp_evicted := if h.resp_store != unsafe { nil } { h.resp_store.evict_expired() } else { 0 }
+	mut search_evicted := 0
+	h.tool_ctx_mu.@lock()
+	if h.tool_ctx != unsafe { nil } && h.tool_ctx.search_cache != unsafe { nil } {
+		search_evicted = h.tool_ctx.search_cache.evict_for_pressure()
+	}
+	h.tool_ctx_mu.unlock()
+	mut p3_st := p3_compat_state()
+	p3_evicted := p3_st.evict_caches_for_pressure()
+	rss_after := cuda.trigger_host_gc_unmap()
+	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted}')
+	return true
+}
+
+fn (mut h Handler) check_host_rss_watchdog() bool {
+	return h.check_host_rss_watchdog_at(u64(time.sys_mono_now() / 1_000_000), 0)
+}
+
 fn (mut h Handler) notify_active_jobs_drained() {
 	select {
 		h.drain_ch <- true {
@@ -218,6 +277,7 @@ fn (mut h Handler) notify_active_jobs_drained() {
 		else {
 		}
 	}
+	_ = h.check_host_rss_watchdog()
 }
 
 // prometheus_escape_label escapes backslash, double-quote, and newline per Prometheus text format.
@@ -317,6 +377,7 @@ pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt kv.PageTa
 		mut conn := listener.accept() or {
 			if err.code() == net.err_timed_out_code {
 				accept_errs = 0
+				_ = handler_ptr.check_host_rss_watchdog()
 				continue
 			}
 			accept_errs++

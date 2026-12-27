@@ -434,6 +434,26 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_proj_keep_slot(sid int, stride int) ! 
 	mut pv := []voidptr{cap: n_gdp}
 	mut pb := []voidptr{cap: n_gdp}
 	mut pd := []voidptr{cap: n_gdp}
+	mut committed := false
+	defer {
+		if !committed {
+			for p in pd {
+				cuda.free_device(p)
+			}
+			for p in pb {
+				cuda.free_device(p)
+			}
+			for p in pv {
+				cuda.free_device(p)
+			}
+			for p in pk {
+				cuda.free_device(p)
+			}
+			for p in pq {
+				cuda.free_device(p)
+			}
+		}
+	}
 	for _ in 0 .. n_gdp {
 		pq << cuda.malloc_device(q_bytes)!
 		pk << cuda.malloc_device(k_bytes)!
@@ -447,6 +467,7 @@ fn (mut m Qwen4ExpModel) ensure_nemochonk_proj_keep_slot(sid int, stride int) ! 
 	m.nc.proj_keep_beta[sid] = pb
 	m.nc.proj_keep_decay[sid] = pd
 	m.nc.proj_keep_slot_cap[sid] = alloc_cap
+	committed = true
 }
 
 fn (mut m Qwen4ExpModel) save_nemochonk_proj_keep_gdp(sid int, gidx int, rows i32, gdp_hv i32, gdp_dk i32, gdp_dv i32, n_hh i32, stream cuda.Stream) ! {

@@ -1,6 +1,6 @@
 module main
 
-pub const graph_schema_version = 10
+pub const graph_schema_version = 11
 
 pub const conf_extracted = 'EXTRACTED'
 pub const conf_inferred = 'INFERRED'
@@ -73,19 +73,49 @@ pub mut:
 	line        int
 }
 
+pub struct CollectionMutation {
+pub mut:
+	struct_name string
+	field_name  string
+	op          string // 'append' | 'map_put' | 'reclaim'
+	fn_id       string
+	fn_name     string
+	is_method   bool
+	file        string
+	line        int
+}
+
+pub struct NativeAllocEvent {
+pub mut:
+	fn_id       string
+	fn_name     string
+	module_name string
+	receiver    string
+	kind        string // 'alloc' | 'free' | 'cleanup_call'
+	family      string // 'c_heap' | 'c_mmap' | 'cuda_device' | 'cuda_host_pinned' | 'any'
+	call_name   string
+	in_defer    bool
+	in_or_block bool
+	propagates  bool
+	file        string
+	line        int
+}
+
 pub struct FileGraph {
 pub mut:
-	path          string
-	sha256        string
-	module_name   string
-	imports       []string
-	is_test       bool
-	parse_ok      bool
-	nodes         []GraphNode
-	edges         []GraphEdge
-	diagnostics   []CheckDiagnostic
-	val_params    []ValueParamInfo
-	check_timings map[string]i64
+	path            string
+	sha256          string
+	module_name     string
+	imports         []string
+	is_test         bool
+	parse_ok        bool
+	nodes           []GraphNode
+	edges           []GraphEdge
+	diagnostics     []CheckDiagnostic
+	val_params      []ValueParamInfo
+	collection_muts []CollectionMutation
+	native_allocs   []NativeAllocEvent
+	check_timings   map[string]i64
 }
 
 pub struct ReceiptEntry {

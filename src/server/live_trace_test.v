@@ -69,26 +69,32 @@ fn test_live_trace_lazy_interning_idempotency_and_capacity_overflow() {
 }
 
 fn test_live_trace_chunk_pool_backpressure_and_drain_recovery() {
-	// 2 chunks x 3 slots = 6 total buffered encounters before backpressure kicks in.
+	// 2 chunks x 3 slots = 6 total buffered encounters before auto-drain kicks in.
 	mut c := new_live_trace_collector_with_caps(16, 2, 3)
 	for i in 0 .. 6 {
 		ok := c.record_hit_at('route', 'GET /v1/models', 500_000 + i64(i))
 		assert ok, 'hit ${i} should fit in bounded 2x3 chunk pool'
 	}
-	// 7th and 8th hits without drain must drop atomically without blocking or panicking.
+	// When drain_mu is held (concurrent drain in progress), hits drop atomically without blocking.
+	c.drain_mu.@lock()
 	assert !c.record_hit_at('route', 'GET /v1/models', 500_010)
 	assert !c.record_hit_at('route', 'GET /v1/models', 500_011)
+	c.drain_mu.unlock()
+
+	// When drain_mu is free, 7th+ hits auto-drain full chunks so chunks never stay saturated.
+	assert c.record_hit_at('route', 'GET /v1/models', 500_012)
+	assert c.record_hit_at('route', 'GET /v1/models', 500_013)
 
 	snap1 := c.snapshot_activity_at('all', 60_000, 500_100)
-	assert snap1.total_hits == 6
+	assert snap1.total_hits == 8
 	assert snap1.dropped_events == 2
 	assert snap1.entries.len == 1
-	assert snap1.entries[0].hits == 6
+	assert snap1.entries[0].hits == 8
 
 	// After drain, chunks reset to empty and new hits are accepted cleanly.
 	assert c.record_hit_at('route', 'GET /v1/models', 500_200)
 	snap2 := c.snapshot_activity_at('all', 60_000, 500_250)
-	assert snap2.total_hits == 7
+	assert snap2.total_hits == 9
 	assert snap2.dropped_events == 2
 }
 

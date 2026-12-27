@@ -102,6 +102,9 @@ pub mut:
 	via_hop        bool
 }
 
+const sgf_orbital_max_entity_entries = 4096
+const sgf_orbital_max_doc_freq_entries = 4096
+
 @[heap]
 pub struct SgfOrbitalController {
 pub mut:
@@ -109,6 +112,7 @@ pub mut:
 	store &storage.NativeMemoryStore
 mut:
 	entity_latest map[string]string
+	entity_order  []string
 	doc_freq      map[string]int
 	doc_count     int
 }
@@ -204,6 +208,9 @@ pub fn (mut h SgfHeadField) append_token(tok SgfExactToken, cfg SgfConfig) {
 		t.topic_id = assign_topic(h.codebook, t.key)
 	}
 	h.total_tokens += 1
+	if cfg.anchor_len > 0 && h.anchor.len > cfg.anchor_len {
+		h.anchor.trim(cfg.anchor_len)
+	}
 	if h.anchor.len < cfg.anchor_len {
 		h.anchor << t
 		return
@@ -649,8 +656,61 @@ pub fn new_sgf_orbital_controller(cfg SgfConfig, store &storage.NativeMemoryStor
 		cfg:           cfg
 		store:         store
 		entity_latest: map[string]string{}
+		entity_order:  []string{}
 		doc_freq:      map[string]int{}
 		doc_count:     0
+	}
+}
+
+fn (mut c SgfOrbitalController) prune_entity_latest_if_full(incoming_key string) {
+	if incoming_key in c.entity_latest || c.entity_latest.len < sgf_orbital_max_entity_entries {
+		return
+	}
+	target := sgf_orbital_max_entity_entries * 3 / 4
+	mut drop_n := 0
+	for c.entity_latest.len > target && drop_n < c.entity_order.len {
+		old_k := c.entity_order[drop_n]
+		drop_n++
+		c.entity_latest.delete(old_k)
+	}
+	if drop_n >= c.entity_order.len {
+		c.entity_order.clear()
+	} else if drop_n > 0 {
+		c.entity_order = c.entity_order[drop_n..].clone()
+	}
+	if c.entity_latest.len >= sgf_orbital_max_entity_entries {
+		keys := c.entity_latest.keys()
+		for k in keys {
+			if c.entity_latest.len <= target {
+				break
+			}
+			c.entity_latest.delete(k)
+		}
+	}
+}
+
+fn (mut c SgfOrbitalController) prune_doc_freq_if_full(incoming_tok string) {
+	if incoming_tok in c.doc_freq || c.doc_freq.len < sgf_orbital_max_doc_freq_entries {
+		return
+	}
+	target := sgf_orbital_max_doc_freq_entries * 3 / 4
+	keys := c.doc_freq.keys()
+	for k in keys {
+		if c.doc_freq.len <= target {
+			break
+		}
+		if (c.doc_freq[k] or { 0 }) <= 1 {
+			c.doc_freq.delete(k)
+		}
+	}
+	if c.doc_freq.len >= sgf_orbital_max_doc_freq_entries {
+		rem := c.doc_freq.keys()
+		for k in rem {
+			if c.doc_freq.len <= target {
+				break
+			}
+			c.doc_freq.delete(k)
+		}
 	}
 }
 
@@ -719,6 +779,10 @@ pub fn (mut c SgfOrbitalController) write_turn(conv_id string, turn_idx int, tur
 					}
 				}
 			}
+			c.prune_entity_latest_if_full(ent_map_key)
+			if ent_map_key !in c.entity_latest {
+				c.entity_order << ent_map_key
+			}
 			c.entity_latest[ent_map_key] = key
 		}
 		mut meta := map[string]string{}
@@ -751,6 +815,7 @@ pub fn (mut c SgfOrbitalController) write_turn(conv_id string, turn_idx int, tur
 			for tok in tokenize_simple(unit) {
 				if tok !in seen_tok {
 					seen_tok[tok] = true
+					c.prune_doc_freq_if_full(tok)
 					c.doc_freq[tok] = c.doc_freq[tok] + 1
 				}
 			}
@@ -914,7 +979,11 @@ pub fn (mut cb SgfTopicCodebook) update_or_assign(vec []f32, max_topics int, sim
 			best_id = i
 		}
 	}
-	if best_sim < sim_threshold && (max_topics <= 0 || cb.centroids.len < max_topics) {
+	eff_max := if max_topics > 0 { max_topics } else { 256 }
+	if cb.centroids.len > eff_max {
+		cb.centroids.trim(eff_max)
+	}
+	if best_sim < sim_threshold && cb.centroids.len < eff_max {
 		cb.centroids << vec.clone()
 		return cb.centroids.len - 1
 	}

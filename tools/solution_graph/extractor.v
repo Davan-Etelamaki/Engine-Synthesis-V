@@ -21,16 +21,20 @@ mut:
 	edges           []GraphEdge
 	seen_nodes      map[string]bool
 	edge_index      map[string]int
-	current_fn_id   string
-	current_fn_name string
-	current_cc      int
-	body_tokens     strings.Builder
-	local_types     map[string]string
-	local_vars      map[string]bool
-	fn_chk          FnCheckState
-	diagnostics     []CheckDiagnostic
-	val_params      []ValueParamInfo
-	check_timings   map[string]i64
+	current_fn_id     string
+	current_fn_name   string
+	current_is_method bool
+	current_receiver  string
+	current_cc        int
+	body_tokens       strings.Builder
+	local_types       map[string]string
+	local_vars        map[string]bool
+	fn_chk            FnCheckState
+	diagnostics       []CheckDiagnostic
+	val_params        []ValueParamInfo
+	collection_muts   []CollectionMutation
+	native_allocs     []NativeAllocEvent
+	check_timings     map[string]i64
 }
 
 fn new_parser_prefs(with_cuda bool) &pref.Preferences {
@@ -111,6 +115,28 @@ fn merge_comptime_branch_graph(mut primary FileGraph, alt FileGraph) {
 		filtered << d
 	}
 	primary.diagnostics = filtered
+	mut seen_cm := map[string]bool{}
+	for cm in primary.collection_muts {
+		seen_cm['${cm.struct_name}|${cm.field_name}|${cm.op}|${cm.line}'] = true
+	}
+	for cm in alt.collection_muts {
+		k := '${cm.struct_name}|${cm.field_name}|${cm.op}|${cm.line}'
+		if k !in seen_cm {
+			seen_cm[k] = true
+			primary.collection_muts << cm
+		}
+	}
+	mut seen_na := map[string]bool{}
+	for na in primary.native_allocs {
+		seen_na['${na.fn_id}|${na.kind}|${na.call_name}|${na.line}'] = true
+	}
+	for na in alt.native_allocs {
+		k := '${na.fn_id}|${na.kind}|${na.call_name}|${na.line}'
+		if k !in seen_na {
+			seen_na[k] = true
+			primary.native_allocs << na
+		}
+	}
 }
 
 fn extract_from_flat_ast(ast &flat.FlatAst, rel_path string, file_sha string) FileGraph {
@@ -143,17 +169,19 @@ fn extract_from_flat_ast(ast &flat.FlatAst, rel_path string, file_sha string) Fi
 		is_test:     is_test
 	})
 	return FileGraph{
-		path:          rel_path
-		sha256:        file_sha
-		module_name:   ctx.module_name
-		imports:       ctx.import_list
-		is_test:       is_test
-		parse_ok:      parsed_any
-		nodes:         ctx.nodes
-		edges:         ctx.edges
-		diagnostics:   ctx.diagnostics
-		val_params:    ctx.val_params
-		check_timings: ctx.check_timings
+		path:            rel_path
+		sha256:          file_sha
+		module_name:     ctx.module_name
+		imports:         ctx.import_list
+		is_test:         is_test
+		parse_ok:        parsed_any
+		nodes:           ctx.nodes
+		edges:           ctx.edges
+		diagnostics:     ctx.diagnostics
+		val_params:      ctx.val_params
+		collection_muts: ctx.collection_muts
+		native_allocs:   ctx.native_allocs
+		check_timings:   ctx.check_timings
 	}
 }
 
@@ -339,6 +367,8 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 
 	prev_fn_id := ctx.current_fn_id
 	prev_fn_name := ctx.current_fn_name
+	prev_is_method := ctx.current_is_method
+	prev_receiver := ctx.current_receiver
 	prev_cc := ctx.current_cc
 	prev_locals := ctx.local_types.clone()
 	prev_vars := ctx.local_vars.clone()
@@ -346,11 +376,14 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 
 	ctx.current_fn_id = fn_id
 	ctx.current_fn_name = fn_name
+	ctx.current_is_method = is_method
+	ctx.current_receiver = receiver
 	ctx.current_cc = 1
 	ctx.body_tokens = strings.new_builder(256)
 	ctx.local_types = map[string]string{}
 	ctx.local_vars = map[string]bool{}
 	ctx.fn_chk = FnCheckState{
+		in_cache_fn: is_cache_store_fn(fn_name)
 		params:      map[string]int{}
 		param_types: map[string]string{}
 		local_defs:  map[string]int{}
@@ -388,6 +421,7 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 		}
 	}
 	ctx.finalize_fn_def_use_checks()
+	ctx.finalize_fn_cache_zero_limit_check()
 
 	body_str := ctx.body_tokens.str()
 	body_hash := if body_str.len >= 32 { sha256.hexhash(body_str)[..16] } else { '' }
@@ -414,6 +448,8 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 
 	ctx.current_fn_id = prev_fn_id
 	ctx.current_fn_name = prev_fn_name
+	ctx.current_is_method = prev_is_method
+	ctx.current_receiver = prev_receiver
 	ctx.current_cc = prev_cc
 	ctx.local_types = prev_locals
 	ctx.local_vars = prev_vars
@@ -575,7 +611,69 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 			}
 			ctx.fn_chk.loop_depth--
 		}
+		.defer_stmt {
+			ctx.fn_chk.defer_depth++
+			for cid in ctx.ast.children_of(node) {
+				ctx.walk_body(ctx.ast.node(cid))
+			}
+			ctx.fn_chk.defer_depth--
+		}
+		.or_expr {
+			children := ctx.ast.children_of(node)
+			if node.value == '!' {
+				ctx.fn_chk.propagate_depth++
+				if children.len >= 1 {
+					ctx.walk_body(ctx.ast.node(children[0]))
+				}
+				ctx.fn_chk.propagate_depth--
+				for ci := 1; ci < children.len; ci++ {
+					ctx.walk_body(ctx.ast.node(children[ci]))
+				}
+			} else {
+				if children.len >= 1 {
+					ctx.walk_body(ctx.ast.node(children[0]))
+				}
+				if children.len >= 2 {
+					ctx.fn_chk.or_block_depth++
+					ctx.walk_body(ctx.ast.node(children[1]))
+					ctx.fn_chk.or_block_depth--
+				}
+			}
+		}
+		.if_expr {
+			children := ctx.ast.children_of(node)
+			if ctx.fn_chk.in_cache_fn && children.len >= 2 {
+				cond := ctx.ast.node(children[0])
+				kind, lname := inspect_limit_condition(ctx.ast, cond)
+				if kind == 'nonpos' && block_has_return(ctx.ast, ctx.ast.node(children[1])) {
+					ctx.fn_chk.has_zero_limit_early_return = true
+				} else if kind == 'pos' {
+					if ctx.fn_chk.pos_limit_guard_line == 0 {
+						ctx.fn_chk.pos_limit_guard_line = ctx.line_of(node.pos)
+						ctx.fn_chk.pos_limit_guard_name = lname
+					}
+					ctx.walk_body(cond)
+					ctx.fn_chk.pos_limit_depth++
+					ctx.walk_body(ctx.ast.node(children[1]))
+					ctx.fn_chk.pos_limit_depth--
+					for ci := 2; ci < children.len; ci++ {
+						ctx.walk_body(ctx.ast.node(children[ci]))
+					}
+					return
+				}
+			}
+			for cid in children {
+				ctx.walk_body(ctx.ast.node(cid))
+			}
+		}
+		.infix {
+			ctx.record_memory_infix_node(node)
+			for cid in ctx.ast.children_of(node) {
+				ctx.walk_body(ctx.ast.node(cid))
+			}
+		}
 		.index_assign {
+			ctx.record_memory_index_assign_node(node)
 			children := ctx.ast.children_of(node)
 			if ctx.current_fn_name == 'knob_descriptors' && children.len >= 2 {
 				lhs := ctx.ast.node(children[0])
@@ -610,6 +708,9 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 						ctx.emit_field_edge(base, fname, edge_kind_writes_field, line)
 						if node.op != .assign {
 							ctx.emit_field_edge(base, fname, edge_kind_reads_field, line)
+						} else if children.len >= 2 {
+							ctx.record_memory_selector_assign_node(lhs, ctx.ast.node(children[1]),
+								node.op, line)
 						}
 						if base.kind == .ident {
 							ctx.fn_chk.reads[base.value_text()] = true
@@ -638,6 +739,10 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 					if sel_children.len > 0 {
 						base := ctx.ast.node(sel_children[0])
 						ctx.emit_field_edge(base, fname, edge_kind_writes_field, line)
+						if node.op == .assign {
+							ctx.record_memory_selector_assign_node(lhs, ctx.ast.node(children[1]),
+								node.op, line)
+						}
 						if base.kind == .ident {
 							ctx.fn_chk.reads[base.value_text()] = true
 						} else {
@@ -689,6 +794,7 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 			}
 		}
 		.call {
+			ctx.record_memory_call_node(node)
 			ctx.extract_call(node)
 		}
 		.selector {

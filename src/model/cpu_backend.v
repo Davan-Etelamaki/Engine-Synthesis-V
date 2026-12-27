@@ -75,6 +75,17 @@ pub mut:
 }
 
 fn (mut r CpuModelRegistry) register(name string, m &CpuQwen35Model) {
+	if name !in r.models && r.models.len >= 64 {
+		mut evict_key := ''
+		for k, _ in r.models {
+			if evict_key.len == 0 || k < evict_key {
+				evict_key = k
+			}
+		}
+		if evict_key.len > 0 {
+			r.models.delete(evict_key)
+		}
+	}
 	r.models[name] = unsafe { m }
 }
 

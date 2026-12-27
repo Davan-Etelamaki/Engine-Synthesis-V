@@ -145,6 +145,8 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.tap_pos = []i64{}
 	d.tap_seq = []u64{}
 	d.tap_unresolved = []bool{}
+	d.windows.clear()
+	d.snapshots.clear()
 }
 
 pub fn new_draft_window_runtime(mdl &model.Qwen4ExpModel, cfg &config.RuntimeConfig, slot_cap int) !&DraftWindowRuntime {
@@ -533,6 +535,22 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 		d.capture_failures++
 		eprintln('[engine-synthesis] warning: draft window snapshot row length mismatch slot=${slot}')
 		return false
+	}
+	if slot !in d.windows && d.pool.slots.len > 0 && d.windows.len >= d.pool.slots.len {
+		mut evict_slot := -1
+		for k in d.windows.keys() {
+			if k < 0 || k >= d.pool.slots.len {
+				evict_slot = k
+				break
+			}
+		}
+		if evict_slot < 0 && d.windows.len > 0 {
+			evict_slot = d.windows.keys()[0]
+		}
+		if evict_slot >= 0 {
+			d.windows.delete(evict_slot)
+			d.snapshots.delete(evict_slot)
+		}
 	}
 	d.windows[slot] = rows
 	d.snapshots[slot] = DraftWindowSnapshot{

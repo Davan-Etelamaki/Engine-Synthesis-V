@@ -604,6 +604,8 @@ pub fn new_survival_curve_cache(max_draft_len int) !SurvivalCurveCache {
 	}
 }
 
+const survival_curve_max_slots = 4096
+
 pub fn (mut c SurvivalCurveCache) update_slot(slot_id int, survival_probs []f64) ! {
 	if slot_id < 0 {
 		return error('slot_id must be non-negative')
@@ -620,6 +622,17 @@ pub fn (mut c SurvivalCurveCache) update_slot(slot_id int, survival_probs []f64)
 			return error('survival curve must be non-increasing at index ${i}')
 		}
 		prev = sp
+	}
+	if slot_id !in c.curves && c.curves.len >= survival_curve_max_slots {
+		mut evict_id := -1
+		for sid, _ in c.curves {
+			if evict_id < 0 || sid < evict_id {
+				evict_id = sid
+			}
+		}
+		if evict_id >= 0 {
+			c.curves.delete(evict_id)
+		}
 	}
 	c.curves[slot_id] = survival_probs.clone()
 }

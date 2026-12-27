@@ -273,6 +273,9 @@ pub fn (s &DynamicDraftShortlist) to_full_id(short_id int) ?u32 {
 // ingest_context_tokens inserts unseen context tokens into the dynamic 16K region,
 // using ring eviction within the dynamic region while never evicting static base IDs.
 pub fn (mut s DynamicDraftShortlist) ingest_context_tokens(tokens []u32) int {
+	if s.dynamic_cap > 0 && s.dynamic_ids.len > s.dynamic_cap {
+		s.dynamic_ids.trim(s.dynamic_cap)
+	}
 	mut added := 0
 	for tok in tokens {
 		if tok in s.full_to_idx {

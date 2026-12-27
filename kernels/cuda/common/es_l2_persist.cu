@@ -175,3 +175,49 @@ es_status_t es_reset_l2_persist_window(es_stream_t stream)
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+void release_l2_persist_stream(cudaStream_t s)
+{
+    const es_stream_t es_s = reinterpret_cast<es_stream_t>(s);
+    int devs_to_reset[16];
+    int n_reset = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_l2_persist_mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            auto& active = g_l2_active_streams[dev];
+            const size_t before = active.size();
+            active.erase(std::remove(active.begin(), active.end(), es_s), active.end());
+            if (active.size() != before && active.empty() && g_l2_persist_hwm[dev] > 0) {
+                devs_to_reset[n_reset++] = dev;
+            }
+        }
+    }
+    int cur_dev = -1;
+    const bool have_cur = (cudaGetDevice(&cur_dev) == cudaSuccess);
+    for (int i = 0; i < n_reset; ++i) {
+        const int dev = devs_to_reset[i];
+        bool switched = false;
+        if (have_cur && cur_dev != dev) {
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            switched = true;
+        }
+        std::lock_guard<std::mutex> lock(g_l2_persist_mu);
+        if (g_l2_active_streams[dev].empty() && g_l2_persist_hwm[dev] > 0) {
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) == cudaSuccess) {
+                g_l2_persist_hwm[dev] = 0;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (switched) {
+            (void)cudaSetDevice(cur_dev);
+        }
+    }
+}
+
+}  // namespace es_internal

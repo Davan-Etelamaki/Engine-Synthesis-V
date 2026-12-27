@@ -35,14 +35,18 @@ pub mut:
 	accept_ema    f64  = 0.65
 }
 
+pub const drafter_registry_max_profiles = 64
+
 pub struct DrafterRegistry {
 pub mut:
-	profiles []DrafterProfile
+	max_profiles int = drafter_registry_max_profiles
+	profiles     []DrafterProfile
 }
 
 pub fn new_drafter_registry() DrafterRegistry {
 	return DrafterRegistry{
-		profiles: []DrafterProfile{cap: 8}
+		max_profiles: drafter_registry_max_profiles
+		profiles:     []DrafterProfile{cap: 8}
 	}
 }
 
@@ -52,6 +56,11 @@ pub fn (mut reg DrafterRegistry) register(p DrafterProfile) {
 			reg.profiles[i] = p
 			return
 		}
+	}
+	cap_p := if reg.max_profiles > 0 { reg.max_profiles } else { drafter_registry_max_profiles }
+	if reg.profiles.len >= cap_p {
+		drop := reg.profiles.len - cap_p + 1
+		reg.profiles = reg.profiles[drop..].clone()
 	}
 	reg.profiles << p
 }
@@ -146,29 +155,66 @@ pub:
 	prob       f32
 }
 
+pub const dspark_default_max_entries = 16384
+
 pub struct DsparkMarkovState {
 pub:
 	min_cum_conf f32 = 0.20
 	max_steps    int = 8
+	max_entries  int = dspark_default_max_entries
 pub mut:
 	transitions map[u32]DsparkTransition
 	hidden_norm f32 = 1.0
+mut:
+	transition_order      []u32
+	transition_order_head int
 }
 
 pub fn new_dspark_markov_state(max_steps int, min_cum_conf f32) DsparkMarkovState {
 	return DsparkMarkovState{
 		min_cum_conf: if min_cum_conf > 0.0 { min_cum_conf } else { f32(0.20) }
 		max_steps:    if max_steps > 0 { max_steps } else { 8 }
+		max_entries:  dspark_default_max_entries
 		transitions:  map[u32]DsparkTransition{}
 	}
 }
 
 pub fn (mut ds DsparkMarkovState) set_transition(from_tok u32, to_tok u32, prob f32) {
 	p := if prob < 0.0 { f32(0.0) } else if prob > 1.0 { f32(1.0) } else { prob }
+	if from_tok in ds.transitions {
+		ds.transitions[from_tok] = DsparkTransition{
+			next_token: to_tok
+			prob:       p
+		}
+		return
+	}
+	cap_e := if ds.max_entries > 0 { ds.max_entries } else { dspark_default_max_entries }
+	for ds.transitions.len >= cap_e && ds.transition_order_head < ds.transition_order.len {
+		oldest := ds.transition_order[ds.transition_order_head]
+		ds.transition_order_head++
+		ds.transitions.delete(oldest)
+	}
+	for ds.transitions.len >= cap_e {
+		mut evicted := false
+		for k, _ in ds.transitions {
+			ds.transitions.delete(k)
+			evicted = true
+			break
+		}
+		if !evicted {
+			break
+		}
+	}
+	if ds.transition_order_head >= 1024
+		&& ds.transition_order_head * 2 >= ds.transition_order.len {
+		ds.transition_order = ds.transition_order[ds.transition_order_head..].clone()
+		ds.transition_order_head = 0
+	}
 	ds.transitions[from_tok] = DsparkTransition{
 		next_token: to_tok
 		prob:       p
 	}
+	ds.transition_order << from_tok
 }
 
 // dspark_chain_step chains Markov transitions from `seed_tok`, decaying cumulative

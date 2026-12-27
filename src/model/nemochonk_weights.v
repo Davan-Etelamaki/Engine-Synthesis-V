@@ -447,26 +447,59 @@ fn (mut m Qwen4ExpModel) ensure_nc_lmhead_pruned_scratch(max_rows int, vocab int
 	if max_rows <= 0 || vocab <= 0 || top_k <= 0 {
 		return
 	}
+	mut new_logits := unsafe { nil }
+	mut new_ids := unsafe { nil }
+	mut new_vals := unsafe { nil }
+	mut new_surv := unsafe { nil }
+	mut committed := false
+	defer {
+		if !committed {
+			m.invalidate_nc_graphs_before_free('ensure_nc_lmhead_pruned_scratch_rollback') or {
+				m.graph_runner.invalidate_captured()
+			}
+			if new_surv != unsafe { nil } {
+				cuda.free_device(new_surv)
+			}
+			if new_vals != unsafe { nil } {
+				cuda.free_device(new_vals)
+			}
+			if new_ids != unsafe { nil } {
+				cuda.free_device(new_ids)
+			}
+			if new_logits != unsafe { nil } {
+				cuda.free_device(new_logits)
+			}
+		}
+	}
 	if m.nc.lmhead_pruned_logits_f32 == unsafe { nil } {
-		p := cuda.malloc_device(u64(max_rows) * u64(vocab) * 4)!
-		m.nc.lmhead_pruned_logits_f32 = unsafe { &f32(p) }
-		m.nc.owned_dev_ptrs << p
+		new_logits = cuda.malloc_device(u64(max_rows) * u64(vocab) * 4)!
 	}
 	if m.nc.lmhead_pruned_topk_ids == unsafe { nil } {
-		p := cuda.malloc_device(u64(max_rows) * u64(top_k) * 4)!
-		m.nc.lmhead_pruned_topk_ids = unsafe { &i32(p) }
-		m.nc.owned_dev_ptrs << p
+		new_ids = cuda.malloc_device(u64(max_rows) * u64(top_k) * 4)!
 	}
 	if m.nc.lmhead_pruned_topk_vals == unsafe { nil } {
-		p := cuda.malloc_device(u64(max_rows) * u64(top_k) * 4)!
-		m.nc.lmhead_pruned_topk_vals = unsafe { &f32(p) }
-		m.nc.owned_dev_ptrs << p
+		new_vals = cuda.malloc_device(u64(max_rows) * u64(top_k) * 4)!
 	}
 	if m.nc.lmhead_pruned_survivors == unsafe { nil } {
-		p := cuda.malloc_device(u64(max_rows) * 4)!
-		m.nc.lmhead_pruned_survivors = unsafe { &i32(p) }
-		m.nc.owned_dev_ptrs << p
+		new_surv = cuda.malloc_device(u64(max_rows) * 4)!
 	}
+	if new_logits != unsafe { nil } {
+		m.nc.lmhead_pruned_logits_f32 = unsafe { &f32(new_logits) }
+		m.nc.owned_dev_ptrs << new_logits
+	}
+	if new_ids != unsafe { nil } {
+		m.nc.lmhead_pruned_topk_ids = unsafe { &i32(new_ids) }
+		m.nc.owned_dev_ptrs << new_ids
+	}
+	if new_vals != unsafe { nil } {
+		m.nc.lmhead_pruned_topk_vals = unsafe { &f32(new_vals) }
+		m.nc.owned_dev_ptrs << new_vals
+	}
+	if new_surv != unsafe { nil } {
+		m.nc.lmhead_pruned_survivors = unsafe { &i32(new_surv) }
+		m.nc.owned_dev_ptrs << new_surv
+	}
+	committed = true
 }
 
 fn (m &Qwen4ExpModel) run_nc_lmhead_pruned_topk(x_f16 voidptr, rows i32, k_dim i32, vocab i32, top_k i32, softcap f32, stream cuda.Stream) int {

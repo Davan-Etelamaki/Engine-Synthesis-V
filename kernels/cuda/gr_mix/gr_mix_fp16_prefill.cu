@@ -171,9 +171,11 @@ struct GrFp8WeightEntry {
     uint8_t* w_fp8 = nullptr;
     float* d_scale_buf = nullptr;  // [0]=amax, [1]=scale
     size_t elems = 0;
+    uint64_t last_use = 0;
 };
 
 static constexpr size_t kGrLtWsBytes = 32ULL * 1024ULL * 1024ULL;
+static constexpr size_t kGrFp8WeightCacheMax = 256u;
 
 static uint8_t* gr_ensure_lt_ws_locked(cudaStream_t stream, size_t& out_bytes) {
     static std::mutex s_mu;
@@ -192,6 +194,7 @@ struct GrLtState {
     std::unordered_map<GrLtShapeKey, cublasLtMatmulAlgo_t, GrLtShapeHash> algos;
     std::unordered_map<GrLtPlanKey, GrLtPlan, GrLtPlanHash> plans;
     std::unordered_map<GrFp8WeightKey, GrFp8WeightEntry, GrFp8WeightHash> weight_cache;
+    uint64_t weight_cache_tick = 0;
 };
 
 static GrLtState& gr_lt_state() {
@@ -229,11 +232,14 @@ static bool gr_get_or_quant_fp8_weight(
 {
     if (!w_f16 || elems == 0 || (elems & 7) != 0) return false;
     GrLtState& lts = gr_lt_state();
+    uint32_t evicted_dev_mask = 0u;
+    {
     std::lock_guard<std::mutex> lt_lock(lts.mu);
     GrFp8WeightKey key{dev, w_f16};
     auto it = lts.weight_cache.find(key);
     if (it != lts.weight_cache.end() && it->second.elems == elems &&
         it->second.w_fp8 != nullptr && it->second.d_scale_buf != nullptr) {
+        it->second.last_use = ++lts.weight_cache_tick;
         out_w_fp8 = it->second.w_fp8;
         out_scale = it->second.d_scale_buf + 1;
         return true;
@@ -269,6 +275,7 @@ static bool gr_get_or_quant_fp8_weight(
         return false;
     }
 
+    const uint64_t now_tick = ++lts.weight_cache_tick;
     if (it != lts.weight_cache.end()) {
         // Retire replaced cached buffers for deferred reclaim on teardown.
         if (dev >= 0 && dev < es_internal::kEsMaxDevices) {
@@ -278,13 +285,43 @@ static bool gr_get_or_quant_fp8_weight(
             if (it->second.d_scale_buf) {
                 lts.retired_weights[dev] = new es_internal::EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights[dev]};
             }
+            evicted_dev_mask |= (1u << dev);
         }
-        it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems};
+        it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick};
     } else {
-        lts.weight_cache.emplace(key, GrFp8WeightEntry{w_fp8, sc_buf, elems});
+        while (lts.weight_cache.size() >= kGrFp8WeightCacheMax) {
+            auto lru_it = lts.weight_cache.begin();
+            for (auto cand = std::next(lru_it); cand != lts.weight_cache.end(); ++cand) {
+                if (cand->second.last_use < lru_it->second.last_use) {
+                    lru_it = cand;
+                }
+            }
+            const int evict_dev = lru_it->first.dev;
+            if (evict_dev >= 0 && evict_dev < es_internal::kEsMaxDevices) {
+                if (lru_it->second.w_fp8) {
+                    lts.retired_weights[evict_dev] = new es_internal::EsRetiredBuf{
+                        lru_it->second.w_fp8, lts.retired_weights[evict_dev]};
+                }
+                if (lru_it->second.d_scale_buf) {
+                    lts.retired_weights[evict_dev] = new es_internal::EsRetiredBuf{
+                        lru_it->second.d_scale_buf, lts.retired_weights[evict_dev]};
+                }
+                evicted_dev_mask |= (1u << evict_dev);
+            }
+            lts.weight_cache.erase(lru_it);
+        }
+        lts.weight_cache.emplace(key, GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick});
     }
     out_w_fp8 = w_fp8;
     out_scale = sc_buf + 1;
+    }
+    if (evicted_dev_mask != 0u) {
+        for (int d = 0; d < es_internal::kEsMaxDevices; ++d) {
+            if (evicted_dev_mask & (1u << d)) {
+                (void)es_internal::es_drain_retired_bufs_device_wide(lts.retired_weights, lts.mu, d);
+            }
+        }
+    }
     return true;
 }
 
@@ -1279,11 +1316,15 @@ es_status_t es_gr_mix_prenorm_f32(
 
 namespace es_internal {
 
+bool gr_mix_has_active_streams(int dev);
+
 void release_gr_mix_prefill_stream(cudaStream_t s) {
     // retired_weights is a DEVICE-GLOBAL cache shared by every stream and captured
     // graph. Releasing one stream (whose sync only ordered that stream) must never
     // free buffers another stream may still be reading: reclaim device-wide only
-    // after a full-device sync proves the device idle.
+    // after a full-device sync proves the device idle. When no active gr_mix streams
+    // remain on `dev`, retire all cached FP8 weight copies on `dev` so model reloads
+    // never leak FP8 weight copies.
     (void)s;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kEsMaxDevices) {
@@ -1291,6 +1332,22 @@ void release_gr_mix_prefill_stream(cudaStream_t s) {
         return;
     }
     GrLtState& lts = gr_lt_state();
+    if (!gr_mix_has_active_streams(dev)) {
+        std::lock_guard<std::mutex> lt_lock(lts.mu);
+        for (auto it = lts.weight_cache.begin(); it != lts.weight_cache.end(); ) {
+            if (it->first.dev == dev) {
+                if (it->second.w_fp8) {
+                    lts.retired_weights[dev] = new EsRetiredBuf{it->second.w_fp8, lts.retired_weights[dev]};
+                }
+                if (it->second.d_scale_buf) {
+                    lts.retired_weights[dev] = new EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights[dev]};
+                }
+                it = lts.weight_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     (void)es_drain_retired_bufs_device_wide(lts.retired_weights, lts.mu, dev);
 }
 

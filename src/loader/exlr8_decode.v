@@ -99,6 +99,9 @@ fn exlr8_dec_header(mut s Exlr8DecodeSession, path string) !SafetensorsFile {
 // exlr8_dec_ensure_dense_verified verifies every dense matrix checksum in a
 // dense file exactly once per decode session before any matrix data is used.
 fn (mut s Exlr8DecodeSession) exlr8_dec_ensure_dense_verified(ref Exlr8DenseRef) ! {
+	if s.dense_verified.len > s.dense_files.len {
+		s.dense_verified.clear()
+	}
 	if ref.file_idx in s.dense_verified {
 		return
 	}

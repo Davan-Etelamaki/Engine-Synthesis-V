@@ -1189,12 +1189,15 @@ pub:
 	kld_sym_mean f64
 }
 
+pub const kld_detailed_max_samples = 65536
+
 pub struct KldDetailedAccumulator {
 pub mut:
 	base         KldAccumulator
 	ref_nll_sum  f64
 	ref_nll_comp f64
 	ref_tokens   int
+	max_samples  int = kld_detailed_max_samples
 	kld_samples  []f64
 }
 
@@ -1206,6 +1209,11 @@ pub fn (mut acc KldDetailedAccumulator) observe_logits_f32(logits []f32, target_
 	acc.base.observe_logits_f32(logits, target_token, ref_logprobs)
 	if acc.base.kld_tokens > prev_kld_n {
 		// Record direct per-token KL sample (avoids sum subtraction cancellation).
+		cap_s := if acc.max_samples > 0 { acc.max_samples } else { kld_detailed_max_samples }
+		if acc.kld_samples.len >= cap_s {
+			drop := acc.kld_samples.len - cap_s + 1
+			acc.kld_samples = acc.kld_samples[drop..].clone()
+		}
 		acc.kld_samples << acc.base.last_kld_fwd
 	}
 	tid := int(target_token)

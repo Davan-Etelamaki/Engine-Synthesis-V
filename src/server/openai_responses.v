@@ -617,6 +617,7 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			st.close_active_item_checked(send_event, 'incomplete', resp_id)
 		}
 		fail_out_json := st.completed_items.join(',')
+		st.completed_items.clear()
 		fail_resp := resp_object_json(resp_id, created, prep.model_name, status, '', err_msg, fail_out_json, st.text_sb.str(), usage_json, prep.previous_response_id, prep.store_flag)
 		st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":${jstr(err_msg)},"code":${jstr(err_code)}},"response":${fail_resp}', resp_id)
 		return StoredResponse{
@@ -707,6 +708,7 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 	}
 
 	output_json := st.completed_items.join(',')
+	st.completed_items.clear()
 	raw_output_text := st.text_sb.str()
 	output_text, _ := h.apply_output_security_guards(map[string]json2.Any{}, '/v1/responses',
 		prep.prompt, raw_output_text, []cognition.ParsedToolCall{}, finish_reason)

@@ -30,6 +30,89 @@ inline bool es_is_stream_capturing(cudaStream_t s) {
     return (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone);
 }
 
+using EsStreamCleanupFn = void (*)(cudaStream_t s, void* ctx);
+
+struct EsStreamCleanupEntry {
+    EsStreamCleanupFn fn = nullptr;
+    void* ctx = nullptr;
+};
+
+struct EsStreamBufPoolRef {
+    EsStreamBufSlot (*slots)[kEsMaxStreams] = nullptr;
+    EsRetiredBuf** retired = nullptr;
+    std::mutex* mu = nullptr;
+};
+
+struct EsStreamCleanupRegistry {
+    static constexpr int kMaxCleanups = 256;
+    static constexpr int kMaxPools = 256;
+    std::mutex mu;
+    EsStreamCleanupEntry entries[kMaxCleanups];
+    int count = 0;
+    EsStreamBufPoolRef pools[kMaxPools];
+    int pool_count = 0;
+};
+
+inline EsStreamCleanupRegistry& es_stream_cleanup_registry() {
+    static EsStreamCleanupRegistry* reg = new EsStreamCleanupRegistry();
+    return *reg;
+}
+
+inline void es_register_stream_cleanup(EsStreamCleanupFn fn, void* ctx) {
+    if (!fn) return;
+    auto& reg = es_stream_cleanup_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (int i = 0; i < reg.count; ++i) {
+        if (reg.entries[i].fn == fn && reg.entries[i].ctx == ctx) {
+            return;
+        }
+    }
+    if (reg.count < EsStreamCleanupRegistry::kMaxCleanups) {
+        reg.entries[reg.count++] = {fn, ctx};
+    }
+}
+
+inline void es_register_stream_buf_pool(
+    EsStreamBufSlot slots[kEsMaxDevices][kEsMaxStreams],
+    EsRetiredBuf* retired[kEsMaxDevices],
+    std::mutex* mu)
+{
+    if (!slots || !retired || !mu) return;
+    auto& reg = es_stream_cleanup_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (int i = 0; i < reg.pool_count; ++i) {
+        if (reg.pools[i].slots == slots) {
+            return;
+        }
+    }
+    if (reg.pool_count < EsStreamCleanupRegistry::kMaxPools) {
+        reg.pools[reg.pool_count++] = {slots, retired, mu};
+    }
+}
+
+inline void es_free_buf_on_dev(int dev, void* ptr) {
+    if (!ptr || dev < 0 || dev >= kEsMaxDevices) return;
+    int cur_dev = -1;
+    bool switched = false;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != dev) {
+        if (cudaSetDevice(dev) == cudaSuccess) {
+            switched = true;
+        } else {
+            (void)cudaGetLastError();
+            return;
+        }
+    }
+    cudaError_t err = cudaFree(ptr);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "es_free_buf_on_dev: cudaFree failed on dev=%d: %s\n",
+                dev, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+    }
+    if (switched) {
+        (void)cudaSetDevice(cur_dev);
+    }
+}
+
 // Safely frees all retired buffers for `dev` once the caller guarantees `dev` is idle
 // (e.g., after graph teardown or explicit stream/device synchronization).
 inline size_t es_drain_retired_bufs(EsRetiredBuf** retired, std::mutex& mu, int dev) {
@@ -139,6 +222,73 @@ inline size_t es_drain_retired_bufs_device_wide(EsRetiredBuf** retired, std::mut
     return freed;
 }
 
+inline void es_release_stream_buf_pool(cudaStream_t s, const EsStreamBufPoolRef& pool) {
+    if (!pool.slots || !pool.retired || !pool.mu) return;
+    struct PendingFree {
+        int dev;
+        void* ptr;
+    };
+    PendingFree to_free[kEsMaxDevices * kEsMaxStreams];
+    int n_free = 0;
+    bool drain_dev[kEsMaxDevices] = {};
+    {
+        std::lock_guard<std::mutex> lock(*pool.mu);
+        for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+            bool any_active = false;
+            bool touched = false;
+            for (int i = 0; i < kEsMaxStreams; ++i) {
+                EsStreamBufSlot& sl = pool.slots[dev][i];
+                if (!sl.valid) continue;
+                if (sl.stream == s) {
+                    touched = true;
+                    if (!sl.is_symbol && sl.ptr != nullptr) {
+                        if (sl.pinned_by_graph) {
+                            pool.retired[dev] = new EsRetiredBuf{sl.ptr, pool.retired[dev]};
+                        } else if (n_free < kEsMaxDevices * kEsMaxStreams) {
+                            to_free[n_free++] = {dev, sl.ptr};
+                        }
+                    }
+                    sl = EsStreamBufSlot{};
+                } else {
+                    any_active = true;
+                }
+            }
+            if (touched && !any_active && pool.retired[dev] != nullptr) {
+                drain_dev[dev] = true;
+            }
+        }
+    }
+    for (int i = 0; i < n_free; ++i) {
+        es_free_buf_on_dev(to_free[i].dev, to_free[i].ptr);
+    }
+    for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+        if (drain_dev[dev]) {
+            (void)es_drain_retired_bufs_device_wide(pool.retired, *pool.mu, dev);
+        }
+    }
+}
+
+inline void es_run_stream_cleanups(cudaStream_t s) {
+    auto& reg = es_stream_cleanup_registry();
+    EsStreamCleanupEntry fn_snap[EsStreamCleanupRegistry::kMaxCleanups];
+    EsStreamBufPoolRef pool_snap[EsStreamCleanupRegistry::kMaxPools];
+    int n_fn = 0;
+    int n_pool = 0;
+    {
+        std::lock_guard<std::mutex> lock(reg.mu);
+        n_fn = reg.count;
+        for (int i = 0; i < n_fn; ++i) fn_snap[i] = reg.entries[i];
+        n_pool = reg.pool_count;
+        for (int i = 0; i < n_pool; ++i) pool_snap[i] = reg.pools[i];
+    }
+    for (int i = 0; i < n_fn; ++i) {
+        if (fn_snap[i].fn) fn_snap[i].fn(s, fn_snap[i].ctx);
+    }
+    for (int i = 0; i < n_pool; ++i) {
+        es_release_stream_buf_pool(s, pool_snap[i]);
+    }
+}
+
 template <typename T>
 inline T* es_get_stream_buf_slot(
     EsStreamBufSlot slots[kEsMaxDevices][kEsMaxStreams],
@@ -191,11 +341,14 @@ inline T* es_get_stream_buf_slot(
                 sl.stream = stream;
                 sl.ptr = sym_base;
                 sl.cap = sym_elems;
+                es_register_stream_buf_pool(slots, retired, &mu);
                 return static_cast<T*>(sl.ptr);
             }
             if (capturing) return nullptr;
         }
     }
+
+    es_register_stream_buf_pool(slots, retired, &mu);
 
     // Allocate and optionally zero outside the mutex so concurrent streams are not blocked.
     void* new_ptr = nullptr;

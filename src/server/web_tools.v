@@ -136,6 +136,17 @@ fn (mut c WebSearchCache) set(key string, val string) {
 	}
 }
 
+fn (mut c WebSearchCache) evict_for_pressure() int {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	before := c.entries.len
+	c.entries.clear()
+	c.order = []string{}
+	return before
+}
+
 // ============================================================================
 // Web Search (SearXNG)
 // ============================================================================

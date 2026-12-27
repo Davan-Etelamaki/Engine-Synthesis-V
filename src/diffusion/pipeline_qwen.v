@@ -61,6 +61,9 @@ pub fn new_qwen_image_pipeline(arch DiffusionArch, text_encoder QwenTextEncoder,
 	}
 }
 
+const qwen_pipeline_max_loras = 64
+const qwen_pipeline_max_control_adapters = 32
+
 // register_lora adds a named multi-layer runtime LoRA adapter to the pipeline library.
 pub fn (mut p QwenImagePipeline) register_lora(name string, layers map[string][]RuntimeLoraLayer) ! {
 	clean := name.trim_space()
@@ -70,6 +73,9 @@ pub fn (mut p QwenImagePipeline) register_lora(name string, layers map[string][]
 	if layers.len == 0 {
 		return error('lora ${clean} contains zero layer entries')
 	}
+	if clean !in p.lora_library && p.lora_library.len >= qwen_pipeline_max_loras {
+		p.lora_library.delete(p.lora_library.keys()[0])
+	}
 	p.lora_library[clean] = layers.clone()
 }
 
@@ -78,6 +84,9 @@ pub fn (mut p QwenImagePipeline) register_control_adapter(adapter ControlAdapter
 	n := adapter.name().trim_space()
 	if n.len == 0 {
 		return error('control adapter name must not be empty')
+	}
+	if n !in p.control_adapters && p.control_adapters.len >= qwen_pipeline_max_control_adapters {
+		p.control_adapters.delete(p.control_adapters.keys()[0])
 	}
 	p.control_adapters[n] = adapter
 }

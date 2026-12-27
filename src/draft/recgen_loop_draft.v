@@ -258,10 +258,13 @@ pub:
 	applied_delta_rms f64
 }
 
+pub const update_norm_max_history = 1024
+
 pub struct UpdateNormTracker {
 pub:
-	eps        f64 = 1e-6
-	target_rms f64 = 1.0
+	eps         f64 = 1e-6
+	target_rms  f64 = 1.0
+	max_history int = update_norm_max_history
 pub mut:
 	history []UpdateNormStep
 }
@@ -269,9 +272,10 @@ pub mut:
 pub fn new_update_norm_tracker(target_rms f64) UpdateNormTracker {
 	trms := if target_rms > 0.0 { target_rms } else { 1.0 }
 	return UpdateNormTracker{
-		eps:        1e-6
-		target_rms: trms
-		history:    []UpdateNormStep{}
+		eps:         1e-6
+		target_rms:  trms
+		max_history: update_norm_max_history
+		history:     []UpdateNormStep{}
 	}
 }
 
@@ -301,6 +305,11 @@ pub fn (mut t UpdateNormTracker) apply_interpass_update_norm(pass_idx int, recur
 		}
 	}
 	applied_rms := vec_rms_f64(applied_delta, 0.0)
+	cap_h := if t.max_history > 0 { t.max_history } else { update_norm_max_history }
+	if t.history.len >= cap_h {
+		drop := t.history.len - cap_h + 1
+		t.history = t.history[drop..].clone()
+	}
 	t.history << UpdateNormStep{
 		pass_idx:          pass_idx
 		raw_delta_rms:     raw_rms
@@ -499,7 +508,14 @@ pub fn (mut kv VerifiedRingPrefixKv) ingest_verified_tokens(tokens []u32, keys [
 			if kv.coarse_pending_k.len >= kv.coarse_stride {
 				ck := mean_pool_vecs(kv.coarse_pending_k)
 				cv := mean_pool_vecs(kv.coarse_pending_v)
-				if kv.prefix_count < kv.prefix_slots {
+				if kv.prefix_k.len > kv.prefix_slots {
+					kv.prefix_k.trim(kv.prefix_slots)
+				}
+				if kv.prefix_v.len > kv.prefix_slots {
+					kv.prefix_v.trim(kv.prefix_slots)
+				}
+				if kv.prefix_count < kv.prefix_slots && kv.prefix_k.len < kv.prefix_slots
+					&& kv.prefix_v.len < kv.prefix_slots {
 					kv.prefix_k << ck
 					kv.prefix_v << cv
 					kv.prefix_count++

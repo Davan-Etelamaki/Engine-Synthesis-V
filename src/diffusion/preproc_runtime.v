@@ -82,6 +82,20 @@ pub fn (e &DiffusionEngine) ready_neural_preprocessors() []string {
 	return ready
 }
 
+fn (mut e DiffusionEngine) clear_neural_preproc_cache() {
+	if e.neural_preproc == unsafe { nil } {
+		return
+	}
+	e.neural_preproc.loaded = false
+	e.neural_preproc.path = ''
+	e.neural_preproc.depth_model = unsafe { nil }
+	e.neural_preproc.openpose_path = ''
+	e.neural_preproc.openpose_model = unsafe { nil }
+	e.neural_preproc.seg_path = ''
+	e.neural_preproc.seg_model = unsafe { nil }
+	e.neural_preproc = unsafe { nil }
+}
+
 fn (mut e DiffusionEngine) ensure_depth_model_loaded(path string) !&DepthModelWeights {
 	if e.neural_preproc == unsafe { nil } {
 		e.neural_preproc = &NeuralPreprocCache{}

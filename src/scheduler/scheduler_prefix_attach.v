@@ -218,7 +218,7 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 					if !offloaded_ok {
 						s.radix_tree.drop_offloaded_node(v.node_idx)
 						if v.gdn_checkpoint_id >= 0 {
-							s.gdn_milestones.evict_slot(v.gdn_checkpoint_id)
+							s.evict_gdn_milestone_and_ring(v.gdn_checkpoint_id)
 						}
 					}
 				}
@@ -233,7 +233,7 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 			for v in gres.victims {
 				s.pt.unpin_pages([v.page_id])
 				if v.gdn_checkpoint_id >= 0 {
-					s.gdn_milestones.evict_slot(v.gdn_checkpoint_id)
+					s.evict_gdn_milestone_and_ring(v.gdn_checkpoint_id)
 				}
 			}
 			continue
@@ -244,7 +244,7 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 		}
 		s.pt.unpin_pages(ev_pages)
 		for cid in ev_ckpts {
-			s.gdn_milestones.evict_slot(cid)
+			s.evict_gdn_milestone_and_ring(cid)
 		}
 	}
 	if s.pt.free_list.len >= need {

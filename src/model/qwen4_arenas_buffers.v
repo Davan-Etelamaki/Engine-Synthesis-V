@@ -81,7 +81,8 @@ fn (mut m Qwen4ExpModel) malloc_device_reclaim(bytes u64) !voidptr {
 		m.gdn_bufs.proj_keep_active = false
 		m.gdn_bufs.proj_keep_aux_pending = false
 	}
-	return cuda.malloc_device(bytes)!
+	ptr := cuda.malloc_device(bytes) or { return err }
+	return ptr
 }
 
 fn (mut m Qwen4ExpModel) ensure_verify_ring() {

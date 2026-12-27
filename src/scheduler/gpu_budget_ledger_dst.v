@@ -848,6 +848,11 @@ pub fn (mut o BroadcastMessageOracle) record_publish(sequence u64, payload []u8,
 		payload_len:  payload.len
 		timestamp_ns: timestamp_ns
 	}
+	if o.expected_order.len >= 65536 {
+		oldest_seq := o.expected_order[0]
+		o.expected_order.delete(0)
+		o.expected_by_seq.delete(oldest_seq)
+	}
 	o.expected_by_seq[sequence] = msg
 	o.expected_order << sequence
 }
@@ -857,6 +862,9 @@ pub fn (mut o BroadcastMessageOracle) record_publish(sequence u64, payload []u8,
 pub fn (mut o BroadcastMessageOracle) record_observe(consumer_id int, channel_id u32, sequence u64, payload []u8) {
 	got_hash := dst_fnv1a_64(payload)
 	if consumer_id < 0 || consumer_id >= o.num_consumers || channel_id != o.channel_id {
+		if o.violations.len >= 4096 {
+			o.violations.delete(0)
+		}
 		o.violations << BroadcastViolation{
 			kind:        .isolation
 			consumer_id: consumer_id

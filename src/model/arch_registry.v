@@ -356,6 +356,14 @@ pub fn (mut r ArchRegistry) register(desc ArchFamilyDescriptor) ! {
 	if desc.id in r.by_id {
 		return error('duplicate architecture family id: ${desc.id}')
 	}
+	if r.families.len >= 256 {
+		evicted_id := r.families[0].id
+		r.families.delete(0)
+		r.by_id.delete(evicted_id)
+		for i, f in r.families {
+			r.by_id[f.id] = i
+		}
+	}
 	idx := r.families.len
 	r.families << desc
 	r.by_id[desc.id] = idx

@@ -242,6 +242,7 @@ pub fn (mut s UnlinkedKvSpillStore) close() {
 		s.fd = -1
 		s.closed = true
 	}
+	s.records.clear()
 }
 
 // Writes all layers of a prefix as a single 4 KiB-aligned coalesced run with whole-record
@@ -319,6 +320,24 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 		layers:         spans
 		coalesced_runs: runs.len
 		poisoned:       false
+	}
+	if prefix_id !in s.records && s.records.len >= 65536 {
+		mut evict_id := u64(0)
+		mut evict_off := u64(0xffffffffffffffff)
+		mut found := false
+		for pid, rec in s.records {
+			if rec.poisoned || !found || rec.file_offset < evict_off {
+				evict_id = pid
+				evict_off = rec.file_offset
+				found = true
+				if rec.poisoned {
+					break
+				}
+			}
+		}
+		if found {
+			s.records.delete(evict_id)
+		}
 	}
 	s.records[prefix_id] = handle
 	return handle

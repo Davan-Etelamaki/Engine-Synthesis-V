@@ -514,6 +514,7 @@ pub fn (mut p VmmAtomicTxPool) close() int {
 	p.live_page_handles.clear()
 	p.reserved_page_ids.clear()
 	p.reserved_set.clear()
+	p.quarantined_page_ids.clear()
 	if p.backing_pool != unsafe { nil } {
 		mut bp := unsafe { p.backing_pool }
 		for _, slab_ids in p.page_slab_ids {

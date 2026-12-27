@@ -1236,6 +1236,14 @@ fn test_engine_single_feather_contract_and_gen_fn_guards() {
 		models_dir:        '/tmp/nonexistent_comp_guard_models'
 		vram_budget_bytes: u64(512) * u64(1024) * u64(1024)
 	})
+	_, ch_nested, _ := extract_json_arch_signals('{"transformer_config":{"in_channels":16}}')
+	_, ch_top, _ := extract_json_arch_signals('{"in_channels":4,"transformer_config":{"in_channels":16}}')
+	assert ch_nested == 16 && ch_top == 4
+	if _ := eng2.register_pipeline_components('   ', .sd15, TinyTestTE{}, TinyTestBackbone{
+		kind: .sd15
+	}, TinyTestVae{}) {
+		assert false, 'empty model_name must fail loudly'
+	}
 	eng2.register_pipeline_components('comp_guard', .sd15, TinyTestTE{}, TinyTestBackbone{
 		kind: .sd15
 	}, TinyTestVae{})!

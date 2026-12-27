@@ -318,12 +318,33 @@ fn (mut m Qwen4ExpModel) stage_step_metadata_and_embed(batch &ForwardBatch, bsz 
 			m.release_step_meta_pinned(meta_half)
 		}
 		if is_tree_verify {
+			mut new_parent := unsafe { nil }
+			mut new_mask := unsafe { nil }
+			mut tree_committed := false
+			defer {
+				if !tree_committed {
+					m.graph_runner.invalidate_captured()
+					if new_mask != unsafe { nil } {
+						cuda.free_device(new_mask)
+					}
+					if new_parent != unsafe { nil } {
+						cuda.free_device(new_parent)
+					}
+				}
+			}
 			if m.gdn_bufs.d_parent_idx == unsafe { nil } {
-				m.gdn_bufs.d_parent_idx = unsafe { &i32(cuda.malloc_device(64)!) }
+				new_parent = cuda.malloc_device(64)!
 			}
 			if m.gdn_bufs.d_tree_mask == unsafe { nil } {
-				m.gdn_bufs.d_tree_mask = unsafe { &u16(cuda.malloc_device(64)!) }
+				new_mask = cuda.malloc_device(64)!
 			}
+			if new_parent != unsafe { nil } {
+				m.gdn_bufs.d_parent_idx = unsafe { &i32(new_parent) }
+			}
+			if new_mask != unsafe { nil } {
+				m.gdn_bufs.d_tree_mask = unsafe { &u16(new_mask) }
+			}
+			tree_committed = true
 			m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_parent_idx), batch.tree_parent_idx.data, u64(rows) * 4)!
 			if batch.tree_mask.len == rows {
 				m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_tree_mask), batch.tree_mask.data, u64(rows) * 2)!

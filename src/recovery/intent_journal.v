@@ -27,6 +27,7 @@ fn C.fsync(fd int) int
 //     rename + parent-dir fsync.
 
 pub const intent_wal_magic = 'ESWALJ01'
+pub const max_committed_history = 256
 const intent_wal_version = u32(1)
 const intent_wal_header_len = 12
 const intent_rec_hdr_len = 14 // kind(1) + op(1) + payload_len(4) + tx_id(8)
@@ -273,6 +274,7 @@ pub fn new_intent_journal(path string) !IntentJournal {
 			wal_fsync_dir(parent)!
 		}
 		j.committed_txs = rep.committed_txs.clone()
+		j.prune_committed_history()
 		j.aborted_count = u64(rep.aborted_tx_ids.len)
 		j.next_tx_id = rep.highest_tx_id + 1
 	} else {
@@ -339,6 +341,15 @@ pub fn (mut j IntentJournal) begin_intent(op_kind IntentOpKind, target_key strin
 	return tx_id
 }
 
+fn (mut j IntentJournal) prune_committed_history() int {
+	if j.committed_txs.len <= max_committed_history {
+		return 0
+	}
+	drop := j.committed_txs.len - max_committed_history
+	j.committed_txs = j.committed_txs[drop..].clone()
+	return drop
+}
+
 // Appends a durable intent_commit marker after all state mutation steps succeed.
 pub fn (mut j IntentJournal) commit_intent(tx_id u64) ! {
 	intent := j.active_intents[tx_id] or {
@@ -348,6 +359,7 @@ pub fn (mut j IntentJournal) commit_intent(tx_id u64) ! {
 	j.append_durable(rec)!
 	j.active_intents.delete(tx_id)
 	j.committed_txs << intent
+	j.prune_committed_history()
 }
 
 // Appends a durable intent_abort marker when a multi-step mutation fails.
@@ -481,10 +493,12 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 // Atomic .tmp + fsync + rename compaction preserving only committed intents
 // and any currently in-flight active intents, dropping aborted and torn noise.
 pub fn (mut j IntentJournal) compact() !CompactionStats {
+	pruned := j.prune_committed_history()
 	if j.path.len == 0 {
 		j.compaction_count++
 		return CompactionStats{
 			kept_committed:   j.committed_txs.len
+			dropped_records:  pruned
 			compaction_count: j.compaction_count
 		}
 	}
@@ -528,7 +542,7 @@ pub fn (mut j IntentJournal) compact() !CompactionStats {
 	os.mv(tmp_path, j.path)!
 	wal_fsync_dir(parent)!
 	j.compaction_count++
-	dropped := int(j.aborted_count)
+	dropped := int(j.aborted_count) + pruned
 	j.aborted_count = 0
 	return CompactionStats{
 		before_bytes:     before_bytes

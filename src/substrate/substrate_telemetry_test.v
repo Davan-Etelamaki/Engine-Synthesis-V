@@ -146,3 +146,28 @@ fn test_parse_ipv6_bytes_valid_and_invalid() {
 		}
 	}
 }
+
+fn test_telemetry_hub_alerts_bounded_across_1500_events() {
+	mut hub := new_telemetry_hub(64, [
+		AlertRule{
+			name:       'hot'
+			metric:     'gpu_temp_c'
+			threshold:  80.0
+			cooldown_s: 1
+		},
+	])
+	total := 1600
+	for i in 0 .. total {
+		fired := hub.ingest(NodeTelemetrySample{
+			node_id:    'n1'
+			ts_unix:    i64(i * 2 + 10)
+			gpu_temp_c: 90
+		})
+		assert fired.len == 1
+		assert hub.alerts.len <= telemetry_hub_default_max_alerts
+	}
+	assert hub.alerts.len == telemetry_hub_default_max_alerts
+	// Oldest trimmed; newest retained.
+	assert hub.alerts[0].ts_unix == i64((total - telemetry_hub_default_max_alerts) * 2 + 10)
+	assert hub.alerts[hub.alerts.len - 1].ts_unix == i64((total - 1) * 2 + 10)
+}

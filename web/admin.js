@@ -1944,6 +1944,9 @@ async function runQuickBench() {
     }
 }
 // ---------- Tab 2: Interactive Chat & Vision Playground (Level-2) ----------
+const CHAT_MAX_SESSIONS = 32;
+const CHAT_MAX_TURNS = 200;
+const CHAT_KEEP_INACTIVE_IMAGES_SESSIONS = 3;
 let chatSessions = [];
 let activeSessionId = '';
 let chatHistory = [];
@@ -1953,6 +1956,72 @@ let activeChatAbort = null;
 let activeChatStreamGen = 0;
 let currentArtifactCode = '';
 let currentArtifactLang = 'html';
+function trimChatTurnsInPlace(turns) {
+    if (!Array.isArray(turns) || turns.length <= CHAT_MAX_TURNS) {
+        return false;
+    }
+    const dropped = turns.splice(0, turns.length - CHAT_MAX_TURNS);
+    for (const t of dropped) {
+        if (t && Array.isArray(t.images)) {
+            t.images.length = 0;
+            t.images = undefined;
+        }
+    }
+    return true;
+}
+function enforceChatSessionLimits() {
+    for (const s of chatSessions) {
+        if (s && Array.isArray(s.turns)) {
+            trimChatTurnsInPlace(s.turns);
+        }
+    }
+    if (Array.isArray(chatHistory)) {
+        trimChatTurnsInPlace(chatHistory);
+    }
+    while (chatSessions.length > CHAT_MAX_SESSIONS) {
+        let victimIdx = -1;
+        let oldestTs = Infinity;
+        for (let i = 0; i < chatSessions.length; i++) {
+            const s = chatSessions[i];
+            if (!s || s.id === activeSessionId) {
+                continue;
+            }
+            const ts = typeof s.updatedAt === 'number' ? s.updatedAt : 0;
+            if (ts <= oldestTs) {
+                oldestTs = ts;
+                victimIdx = i;
+            }
+        }
+        if (victimIdx < 0) {
+            break;
+        }
+        const [evicted] = chatSessions.splice(victimIdx, 1);
+        if (evicted && Array.isArray(evicted.turns)) {
+            for (const t of evicted.turns) {
+                if (t && Array.isArray(t.images)) {
+                    t.images.length = 0;
+                    t.images = undefined;
+                }
+            }
+            evicted.turns.length = 0;
+        }
+    }
+    const inactive = chatSessions
+        .filter((s) => s && s.id !== activeSessionId)
+        .sort((a, b) => (typeof b.updatedAt === 'number' ? b.updatedAt : 0) - (typeof a.updatedAt === 'number' ? a.updatedAt : 0));
+    for (let i = CHAT_KEEP_INACTIVE_IMAGES_SESSIONS; i < inactive.length; i++) {
+        const s = inactive[i];
+        if (!s || !Array.isArray(s.turns)) {
+            continue;
+        }
+        for (const t of s.turns) {
+            if (t && Array.isArray(t.images) && t.images.length > 0) {
+                t.images.length = 0;
+                t.images = undefined;
+            }
+        }
+    }
+}
 function makeSessionId() {
     return 'chat_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
 }
@@ -1983,6 +2052,7 @@ function saveChatSessions() {
             cur.systemPrompt = sysEl.value;
         }
     }
+    enforceChatSessionLimits();
     try {
         localStorage.setItem(CHATS_STORAGE_KEY, JSON.stringify(chatSessions));
     }
@@ -2041,6 +2111,7 @@ function loadChatSessions() {
     }
     activeSessionId = chatSessions[0].id;
     chatHistory = chatSessions[0].turns;
+    enforceChatSessionLimits();
     const sysEl = document.getElementById('chat_system');
     if (sysEl !== null) {
         sysEl.value = chatSessions[0].systemPrompt;
@@ -3057,8 +3128,20 @@ async function runAssistantStream() {
     }
     const asstTurn = { role: 'assistant', text: '', reasoning: '', toolCalls: [] };
     chatHistory.push(asstTurn);
+    const trimmedOnAsst = trimChatTurnsInPlace(chatHistory);
     const asstIdx = chatHistory.length - 1;
-    const dom = appendChatDom(asstTurn, asstIdx);
+    let dom;
+    if (trimmedOnAsst) {
+        renderAllChatMessages();
+        const list = el('chat_messages');
+        if (list && list.lastElementChild) {
+            list.removeChild(list.lastElementChild);
+        }
+        dom = appendChatDom(asstTurn, asstIdx);
+    }
+    else {
+        dom = appendChatDom(asstTurn, asstIdx);
+    }
     dom.statsBar.textContent = 'streaming…';
     const sendBtn = el('chat_send');
     const stopBtn = el('chat_stop');
@@ -3391,7 +3474,12 @@ async function sendChat() {
     const fullText = parts.join('\n\n');
     const userTurn = { role: 'user', text: fullText, images: imgs };
     chatHistory.push(userTurn);
-    appendChatDom(userTurn, chatHistory.length - 1);
+    if (trimChatTurnsInPlace(chatHistory)) {
+        renderAllChatMessages();
+    }
+    else {
+        appendChatDom(userTurn, chatHistory.length - 1);
+    }
     const sess = getActiveSession();
     if (sess !== null) {
         if (sess.turns.length === 1 || sess.title === 'New Chat') {
@@ -3418,7 +3506,12 @@ async function interjectChat() {
     inp.value = '';
     const userTurn = { role: 'user', text: '[Interjection] ' + rawText };
     chatHistory.push(userTurn);
-    appendChatDom(userTurn, chatHistory.length - 1);
+    if (trimChatTurnsInPlace(chatHistory)) {
+        renderAllChatMessages();
+    }
+    else {
+        appendChatDom(userTurn, chatHistory.length - 1);
+    }
     saveChatSessions();
     renderSessionList();
     updateContextFillBar();
@@ -3438,7 +3531,12 @@ async function continueMidThink() {
         text: 'Continue directly from where you stopped without repeating prior text.',
     };
     chatHistory.push(userTurn);
-    appendChatDom(userTurn, chatHistory.length - 1);
+    if (trimChatTurnsInPlace(chatHistory)) {
+        renderAllChatMessages();
+    }
+    else {
+        appendChatDom(userTurn, chatHistory.length - 1);
+    }
     saveChatSessions();
     renderSessionList();
     updateContextFillBar();
@@ -4264,6 +4362,7 @@ let imgStudioMaskCtx = null;
 let imgStudioUndoStack = [];
 let imgStudioRedoStack = [];
 const IMG_STUDIO_MAX_SNAPSHOTS = 12;
+const IMG_STUDIO_MAX_SNAPSHOT_BYTES = 160 * 1024 * 1024;
 let imgStudioSnapshots = new Map();
 let imgStudioUserEditedSinceAgent = false;
 let imgStudioAgentApplyingAction = false;
@@ -7531,21 +7630,63 @@ function imgStudioSnapshotBytes(snap) {
         total += snap.base.data.byteLength;
     if (snap.mask && snap.mask.data)
         total += snap.mask.data.byteLength;
+    const addLayerBytes = (el) => {
+        if (!el)
+            return;
+        if (el.data && el.data.data)
+            total += el.data.data.byteLength;
+        if (el.maskData && el.maskData.data)
+            total += el.maskData.data.byteLength;
+        if (typeof el.maskB64 === 'string' && el.maskB64.length > 0)
+            total += el.maskB64.length * 2;
+    };
     if (Array.isArray(snap.extraLayers)) {
-        snap.extraLayers.forEach((el) => {
-            if (el && el.data && el.data.data)
-                total += el.data.data.byteLength;
-        });
+        snap.extraLayers.forEach(addLayerBytes);
+    }
+    if (Array.isArray(snap.baseMeta)) {
+        snap.baseMeta.forEach(addLayerBytes);
     }
     return total;
+}
+function imgStudioStoreSnapshot(name, snap) {
+    if (!name || !snap)
+        return;
+    if (imgStudioSnapshots.has(name))
+        imgStudioSnapshots.delete(name);
+    while (imgStudioSnapshots.size >= IMG_STUDIO_MAX_SNAPSHOTS) {
+        const oldestKey = imgStudioSnapshots.keys().next().value;
+        if (oldestKey === undefined)
+            break;
+        imgStudioSnapshots.delete(oldestKey);
+    }
+    imgStudioSnapshots.set(name, snap);
+    let totalBytes = 0;
+    imgStudioSnapshots.forEach((s) => {
+        totalBytes += imgStudioSnapshotBytes(s);
+    });
+    while (imgStudioSnapshots.size > 1 && totalBytes > IMG_STUDIO_MAX_SNAPSHOT_BYTES) {
+        const oldestKey = imgStudioSnapshots.keys().next().value;
+        if (oldestKey === undefined)
+            break;
+        const oldestSnap = imgStudioSnapshots.get(oldestKey);
+        imgStudioSnapshots.delete(oldestKey);
+        totalBytes -= imgStudioSnapshotBytes(oldestSnap);
+    }
 }
 function imgStudioTrimUndoStack(stack) {
     while (stack.length > IMG_STUDIO_MAX_UNDO)
         stack.shift();
-    let bytes = stack.reduce((sum, s) => sum + imgStudioSnapshotBytes(s), 0);
-    while (stack.length > 1 && bytes > IMG_STUDIO_MAX_UNDO_BYTES) {
+    const other = (stack === imgStudioUndoStack) ? imgStudioRedoStack : imgStudioUndoStack;
+    const sumBytes = (arr) => Array.isArray(arr) ? arr.reduce((sum, s) => sum + imgStudioSnapshotBytes(s), 0) : 0;
+    let stackBytes = sumBytes(stack);
+    let otherBytes = sumBytes(other);
+    while (Array.isArray(other) && other.length > 0 && (stackBytes + otherBytes) > IMG_STUDIO_MAX_UNDO_BYTES) {
+        const droppedOther = other.shift();
+        otherBytes -= imgStudioSnapshotBytes(droppedOther);
+    }
+    while (stack.length > 1 && (stackBytes + otherBytes) > IMG_STUDIO_MAX_UNDO_BYTES) {
         const dropped = stack.shift();
-        bytes -= imgStudioSnapshotBytes(dropped);
+        stackBytes -= imgStudioSnapshotBytes(dropped);
     }
 }
 function imgStudioCaptureCanvasSnapshot() {
@@ -7818,9 +7959,9 @@ function imgStudioPushUndo(opts) {
     const snap = imgStudioCaptureCanvasSnapshot();
     if (!snap)
         return;
+    imgStudioRedoStack = [];
     imgStudioUndoStack.push(snap);
     imgStudioTrimUndoStack(imgStudioUndoStack);
-    imgStudioRedoStack = [];
     const fromAgent = !!(imgStudioAgentApplyingAction || (opts && (opts.fromAgent || opts.fromAiEdit)));
     if (!fromAgent)
         imgStudioUserEditedSinceAgent = true;
@@ -9746,6 +9887,7 @@ let imgStudioExtraRefs = [];
 let imgStudioNextExtraRefId = 1;
 const IMG_STUDIO_MAX_EXTRA_REFS = 4;
 const IMG_STUDIO_MAX_NAMED_REFS = 12;
+const IMG_STUDIO_AI_EDIT_MAX_TURNS = 50;
 let imgStudioAiEditChat = {
     active: false,
     round: 0,
@@ -9763,6 +9905,14 @@ let imgStudioAiEditChat = {
     pendingPlan: null,
     turns: [],
 };
+function imgStudioPushAiEditTurn(turn) {
+    if (!Array.isArray(imgStudioAiEditChat.turns))
+        imgStudioAiEditChat.turns = [];
+    imgStudioAiEditChat.turns.push(turn);
+    if (imgStudioAiEditChat.turns.length > IMG_STUDIO_AI_EDIT_MAX_TURNS) {
+        imgStudioAiEditChat.turns.splice(0, imgStudioAiEditChat.turns.length - IMG_STUDIO_AI_EDIT_MAX_TURNS);
+    }
+}
 function imgStudioNormWorkflowPlan(raw) {
     if (!Array.isArray(raw))
         return [];
@@ -14706,15 +14856,7 @@ function imgStudioAgentHandleUiAction(ev) {
                 const snap = imgStudioCaptureCanvasSnapshot();
                 if (!snap)
                     return false;
-                if (imgStudioSnapshots.has(name))
-                    imgStudioSnapshots.delete(name);
-                while (imgStudioSnapshots.size >= IMG_STUDIO_MAX_SNAPSHOTS) {
-                    const oldestKey = imgStudioSnapshots.keys().next().value;
-                    if (oldestKey === undefined)
-                        break;
-                    imgStudioSnapshots.delete(oldestKey);
-                }
-                imgStudioSnapshots.set(name, snap);
+                imgStudioStoreSnapshot(name, snap);
                 if (typeof imgStudioRefreshHistoryBrushSources === 'function')
                     imgStudioRefreshHistoryBrushSources();
                 return true;
@@ -15524,7 +15666,7 @@ async function imgStudioPlanAiEditWorkflowOnly() {
             effectiveInstr = imgStudioAiEditChat.originalInstruction || inputText;
             userFeedback = inputText;
             imgStudioAiEditChat.pendingPlan = null;
-            imgStudioAiEditChat.turns.push({ role: 'user', text: inputText, meta: 'Plan revision' });
+            imgStudioPushAiEditTurn({ role: 'user', text: inputText, meta: 'Plan revision' });
         }
         imgStudioRenderAiEditRefs();
         imgStudioRenderAiEditChat();
@@ -15574,7 +15716,7 @@ async function imgStudioPlanAiEditWorkflowOnly() {
         if (!r || r.ok === false) {
             const errMsg = (r && r.notes) ? String(r.notes) : 'assistant returned no workflow plan';
             setInlineStatus(errMsg, true);
-            imgStudioAiEditChat.turns.push({ role: 'assistant', text: errMsg, meta: 'Plan error' });
+            imgStudioPushAiEditTurn({ role: 'assistant', text: errMsg, meta: 'Plan error' });
             imgStudioRenderAiEditChat();
             return;
         }
@@ -15602,7 +15744,7 @@ async function imgStudioPlanAiEditWorkflowOnly() {
             plannedCompDescs.length > 0 ? ('Composite ops: ' + plannedCompDescs.join('; ')) : '',
             !planLines && r.prompt ? ('Prompt: ' + String(r.prompt).trim()) : '',
         ].filter(Boolean).join('\n') || 'Workflow plan ready.';
-        imgStudioAiEditChat.turns.push({ role: 'assistant', text: summary, meta: 'Plan ready' });
+        imgStudioPushAiEditTurn({ role: 'assistant', text: summary, meta: 'Plan ready' });
         imgStudioRenderWorkflowPlan();
         imgStudioRenderAiEditChat();
         setInlineStatus('workflow plan ready — review or click Run Planned Workflow', false);
@@ -15721,7 +15863,7 @@ async function imgStudioRunAutoAiEdit() {
         return summary;
     };
     const appendAssistantTurn = (res, fallbackText, metaTag, composeMeta) => {
-        imgStudioAiEditChat.turns.push({
+        imgStudioPushAiEditTurn({
             role: 'assistant',
             text: imgStudioFormatAiEditTurnSummary(res, fallbackText, composeMeta),
             meta: metaTag || ('Round ' + imgStudioAiEditChat.round),
@@ -15807,7 +15949,7 @@ async function imgStudioRunAutoAiEdit() {
                 originalPrompt = imgStudioAiEditChat.originalPrompt;
                 effectiveInstr = imgStudioAiEditChat.originalInstruction || inputText;
                 userFeedback = inputText;
-                imgStudioAiEditChat.turns.push({ role: 'user', text: inputText, meta: 'Plan revision' });
+                imgStudioPushAiEditTurn({ role: 'user', text: inputText, meta: 'Plan revision' });
             }
             else {
                 roundNum = 1;
@@ -15858,7 +16000,7 @@ async function imgStudioRunAutoAiEdit() {
                 }
             }
             imgStudioAiEditChat.round = roundNum;
-            imgStudioAiEditChat.turns.push({
+            imgStudioPushAiEditTurn({
                 role: 'user',
                 text: inputText,
                 meta: 'Round ' + roundNum + (refinePrev ? ' · refine' : ' · retry'),
@@ -19484,13 +19626,7 @@ function wireImageStudio() {
         if (!snap)
             return;
         const name = 'snap_' + (imgStudioSnapshots.size + 1);
-        while (imgStudioSnapshots.size >= IMG_STUDIO_MAX_SNAPSHOTS) {
-            const oldestKey = imgStudioSnapshots.keys().next().value;
-            if (oldestKey === undefined)
-                break;
-            imgStudioSnapshots.delete(oldestKey);
-        }
-        imgStudioSnapshots.set(name, snap);
+        imgStudioStoreSnapshot(name, snap);
         imgStudioRefreshHistoryBrushSources();
         const sel = document.getElementById('img_pc_hist_source');
         if (sel)

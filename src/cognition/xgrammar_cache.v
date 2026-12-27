@@ -85,7 +85,7 @@ pub fn (mut c CrossGrammarMaskCache) get_verified(key string, source_eq string) 
 }
 
 pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, words []u32) {
-	if key.len == 0 {
+	if key.len == 0 || c.max_entries <= 0 {
 		return
 	}
 	c.mu.@lock()
@@ -105,8 +105,7 @@ pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, 
 		c.entry_sources[key] = source_eq
 	}
 	c.order << key
-	limit := if c.max_entries > 0 { c.max_entries } else { 512 }
-	for c.order.len > limit {
+	for c.order.len > c.max_entries {
 		evict := c.order[0]
 		c.order.delete(0)
 		c.entries.delete(evict)
@@ -433,7 +432,12 @@ pub fn new_default_tag_dispatcher() TagDispatcher {
 	}
 }
 
+const max_tag_dispatch_rules = 256
+
 pub fn (mut d TagDispatcher) add_rule(rule TagDispatchRule) {
+	if d.rules.len >= max_tag_dispatch_rules {
+		d.rules.delete(0)
+	}
 	d.rules << rule
 }
 

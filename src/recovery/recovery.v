@@ -34,19 +34,22 @@ pub struct RecoveryManager {
 pub:
 	backup_dir string = '/tmp/es_quarantine'
 pub mut:
-	faults             []FaultRecord
-	quarantined_jobs   map[int]FaultRecord
-	eager_fallback     bool
-	graph_resets       int
-	mmap_quarantines   int
-	job_faults         int
-	watchdog_rollbacks int
-	last_sealed_gen    u64
-	watchdog           CoherenceWatchdog = new_coherence_watchdog()
-	control_slot       SeqlockControlSlot
-	seal_slot          SealWindowSlot
-	journal            IntentJournal
-	mu                 &sync.Mutex = sync.new_mutex()
+	faults                 []FaultRecord
+	quarantined_jobs       map[int]FaultRecord
+	eager_fallback         bool
+	graph_resets           int
+	mmap_quarantines       int
+	job_faults             int
+	watchdog_rollbacks     int
+	last_sealed_gen        u64
+	watchdog               CoherenceWatchdog = new_coherence_watchdog()
+	control_slot           SeqlockControlSlot
+	seal_slot              SealWindowSlot
+	journal                IntentJournal
+	mu                     &sync.Mutex = sync.new_mutex()
+mut:
+	quarantined_order      []int
+	quarantined_order_head int
 }
 
 pub fn new_recovery_manager(backup_dir string) RecoveryManager {
@@ -109,6 +112,7 @@ pub fn decide_recovery(stage string) FaultAction {
 }
 
 pub const max_fault_records = 1024
+pub const max_quarantined_jobs = 1024
 
 fn (mut r RecoveryManager) append_fault_locked(rec FaultRecord) {
 	if r.faults.len >= max_fault_records {
@@ -116,6 +120,39 @@ fn (mut r RecoveryManager) append_fault_locked(rec FaultRecord) {
 		r.faults = r.faults[drop..].clone()
 	}
 	r.faults << rec
+}
+
+fn (mut r RecoveryManager) quarantine_job_locked(job_id int, rec FaultRecord) {
+	if job_id in r.quarantined_jobs {
+		r.quarantined_jobs[job_id] = rec
+		return
+	}
+	for r.quarantined_jobs.len >= max_quarantined_jobs
+		&& r.quarantined_order_head < r.quarantined_order.len {
+		oldest := r.quarantined_order[r.quarantined_order_head]
+		r.quarantined_order_head++
+		if oldest in r.quarantined_jobs {
+			r.quarantined_jobs.delete(oldest)
+		}
+	}
+	for r.quarantined_jobs.len >= max_quarantined_jobs {
+		mut evicted := false
+		for k, _ in r.quarantined_jobs {
+			r.quarantined_jobs.delete(k)
+			evicted = true
+			break
+		}
+		if !evicted {
+			break
+		}
+	}
+	if r.quarantined_order_head >= 512
+		&& r.quarantined_order_head * 2 >= r.quarantined_order.len {
+		r.quarantined_order = r.quarantined_order[r.quarantined_order_head..].clone()
+		r.quarantined_order_head = 0
+	}
+	r.quarantined_jobs[job_id] = rec
+	r.quarantined_order << job_id
 }
 
 pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, message string) FaultRecord {
@@ -158,7 +195,7 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 		.graceful_drain {}
 		.reap_job {
 			if job_id >= 0 {
-				r.quarantined_jobs[job_id] = rec
+				r.quarantine_job_locked(job_id, rec)
 			}
 		}
 	}
@@ -206,6 +243,8 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 		r.last_sealed_gen = r.seal_slot.generation()
 	}
 	if r.quarantined_jobs.len == 0 {
+		r.quarantined_order.clear()
+		r.quarantined_order_head = 0
 		r.watchdog.reset()
 	}
 	if tx_id != 0 {

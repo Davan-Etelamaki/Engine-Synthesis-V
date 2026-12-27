@@ -80,7 +80,7 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 								[]i64{}, 0) {
 								if s.gdn_milestones.last_evicted_ckpt >= 0
 									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-									s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+									s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
 								}
 								if hist, plen := snap_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr) {
 									prefix_pages := unsafe { j.page_ids[..aligned_pages] }
@@ -88,7 +88,7 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 									if cap_fn := s.on_capture_prefix_pages {
 										cap_fn(j.gdn_slot, prefix_pages, ps) or {
 											eprintln('[scheduler] WARN: prefix page capture failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
-											s.gdn_milestones.evict_slot(ckpt_id)
+											s.evict_gdn_milestone_and_ring(ckpt_id)
 											pages_ok = false
 										}
 									}
@@ -126,10 +126,10 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 											s.pt.pin_pages(newly_inserted)
 										}
 										if ins_node < 0 {
-											s.gdn_milestones.evict_slot(ckpt_id)
+											s.evict_gdn_milestone_and_ring(ckpt_id)
 										} else if s.radix_tree.last_replaced_ckpt >= 0
 											&& s.radix_tree.last_replaced_ckpt != ckpt_id {
-											s.gdn_milestones.evict_slot(s.radix_tree.last_replaced_ckpt)
+											s.evict_gdn_milestone_and_ring(s.radix_tree.last_replaced_ckpt)
 											s.radix_tree.last_replaced_ckpt = -1
 										}
 										mut need_phash := false
@@ -156,7 +156,7 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg &config.RuntimeConfig, ps
 									}
 								} else {
 									eprintln('[scheduler] WARN: milestone snapshot failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
-									s.gdn_milestones.evict_slot(ckpt_id)
+									s.evict_gdn_milestone_and_ring(ckpt_id)
 								}
 							}
 						}

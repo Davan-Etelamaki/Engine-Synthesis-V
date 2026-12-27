@@ -1,6 +1,7 @@
 module scheduler
 
 import config
+import cuda
 import substrate
 import sync
 import sync.stdatomic
@@ -203,12 +204,18 @@ mut:
 	// closed+deleted so ages never leak across job-id reuse). Admission-
 	// v types live in this same module (scheduler), so unqualified.
 	adm                   &AdmissionAccounting = unsafe { nil }
-	ecu                   substrate.AdaptiveEcu
-	nvml                  substrate.NvmlProbe
-	nvml_cache_mu         sync.Mutex
-	nvml_cached_sample    substrate.NvmlSample
-	nvml_refresh_inflight bool
-	ecu_last_action       substrate.EcuAction
+	ecu                      substrate.AdaptiveEcu
+	nvml                     substrate.NvmlProbe
+	nvml_cache_mu            sync.Mutex
+	nvml_cached_sample       substrate.NvmlSample
+	nvml_cached_ram_avail    u64
+	nvml_cached_ram_total    u64
+	nvml_refresh_inflight    bool
+	nvml_sampler_started     bool
+	nvml_sampler_stop        chan bool
+	nvml_sampler_done        chan bool
+	nvml_sampler_interval_ms i64 = 2000
+	ecu_last_action          substrate.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap             OverlapScheduler
 	last_host_launch_ns i64
@@ -266,6 +273,9 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	// bursts apply honest backpressure (sender waits), never drop.
 	o.inbox = chan OwnerCmd{cap: 1024}
 	o.stopped = chan bool{cap: 1}
+	o.nvml_sampler_stop = chan bool{cap: 1}
+	o.nvml_sampler_done = chan bool{cap: 1}
+	o.nvml_sampler_interval_ms = 2000
 	o.outs = map[int]chan StepOutput{}
 	o.waiting = []int{}
 	o.pending = map[int]SubmitReq{}
@@ -488,7 +498,30 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 	_ = <-done
 }
 
+fn (mut o OwnerLoop) stop_nvml_sampler(max_wait_ns i64) {
+	o.nvml_cache_mu.@lock()
+	was_started := o.nvml_sampler_started
+	o.nvml_cache_mu.unlock()
+	if !was_started {
+		return
+	}
+	select {
+		o.nvml_sampler_stop <- true {
+		}
+		else {
+		}
+	}
+	wait_ns := if max_wait_ns > 0 { max_wait_ns } else { 250 * i64(time.millisecond) }
+	select {
+		_ := <-o.nvml_sampler_done {
+		}
+		wait_ns {
+		}
+	}
+}
+
 fn (mut o OwnerLoop) close_nvml_bounded(max_wait_ns i64) bool {
+	o.stop_nvml_sampler(max_wait_ns)
 	deadline := time.sys_mono_now() + max_wait_ns
 	for {
 		o.nvml_cache_mu.@lock()
@@ -507,29 +540,76 @@ fn (mut o OwnerLoop) close_nvml_bounded(max_wait_ns i64) bool {
 	return false
 }
 
-fn (mut o OwnerLoop) refresh_nvml_sample_async() {
-	fresh := o.nvml.sample()
+// nvml_sampler_loop is the single persistent background telemetry sampler
+// started once by OwnerLoop.start() and stopped cleanly on shutdown. It samples
+// NVML + host RAM at >= 2000 ms intervals, eliminating per-step pthread churn.
+fn (mut o OwnerLoop) nvml_sampler_loop() {
+	defer {
+		o.nvml_cache_mu.@lock()
+		o.nvml_refresh_inflight = false
+		o.nvml_sampler_started = false
+		o.nvml_cache_mu.unlock()
+		o.nvml_sampler_done.close()
+	}
+	for !o.is_closed() && stdatomic.load_i64(&o.shutdown_requested) == 0 {
+		o.nvml_cache_mu.@lock()
+		o.nvml_refresh_inflight = true
+		o.nvml_cache_mu.unlock()
+
+		fresh := o.nvml.sample()
+		hw := cuda.probe_hardware_resources('/')
+
+		o.nvml_cache_mu.@lock()
+		o.nvml_cached_sample = fresh
+		if hw.meminfo_ok {
+			o.nvml_cached_ram_avail = hw.host_ram_available_bytes
+			o.nvml_cached_ram_total = hw.host_ram_total_bytes
+		}
+		o.nvml_refresh_inflight = false
+		interval_ms := if o.nvml_sampler_interval_ms >= 2000 {
+			o.nvml_sampler_interval_ms
+		} else {
+			2000
+		}
+		o.nvml_cache_mu.unlock()
+
+		wait_ns := interval_ms * i64(time.millisecond)
+		select {
+			_ := <-o.nvml_sampler_stop {
+				break
+			}
+			wait_ns {
+			}
+		}
+	}
+}
+
+fn (mut o OwnerLoop) start_nvml_sampler() {
 	o.nvml_cache_mu.@lock()
-	o.nvml_cached_sample = fresh
-	o.nvml_refresh_inflight = false
+	if o.nvml_sampler_started || o.is_closed() {
+		o.nvml_cache_mu.unlock()
+		return
+	}
+	o.nvml_sampler_started = true
 	o.nvml_cache_mu.unlock()
+	go o.nvml_sampler_loop()
 }
 
 // read_nvml_sample_cached returns the latest cached NVML sample without
-// blocking the owner loop, triggering at most one async refresh in flight.
+// blocking or spawning OS threads on the owner-loop hot path.
 pub fn (mut o OwnerLoop) read_nvml_sample_cached() substrate.NvmlSample {
 	o.nvml_cache_mu.@lock()
 	samp := o.nvml_cached_sample
-	mut should_spawn := false
-	if !o.nvml_refresh_inflight && !o.is_closed() {
-		o.nvml_refresh_inflight = true
-		should_spawn = true
-	}
 	o.nvml_cache_mu.unlock()
-	if should_spawn {
-		go o.refresh_nvml_sample_async()
-	}
 	return samp
+}
+
+fn (mut o OwnerLoop) read_host_ram_cached() (u64, u64) {
+	o.nvml_cache_mu.@lock()
+	avail := o.nvml_cached_ram_avail
+	total := o.nvml_cached_ram_total
+	o.nvml_cache_mu.unlock()
+	return avail, total
 }
 
 // start spawns the owner thread. Call exactly once, behind the
@@ -544,7 +624,7 @@ pub fn (mut o OwnerLoop) start() {
 	stdatomic.store_i64(&o.closed_flag, 0)
 	o.started = true
 	o.alive = true
-	_ = o.read_nvml_sample_cached()
+	o.start_nvml_sampler()
 	go o.run()
 }
 
@@ -1209,8 +1289,22 @@ fn (mut o OwnerLoop) build_step_ctx_with_cfg(cfg &config.RuntimeConfig, has_cfg 
 			o.running_buf << j.id
 		}
 	}
-	page_budget := if o.waiting.len > 0 { o.page_budget_snapshot() } else { 0 }
-	if has_cfg && cfg.swarm_dynamic_batch_enabled && o.waiting.len > 0 && page_budget > 0 {
+	page_budget := if o.waiting.len > 0 || unsafe { o.sched.dynamic_slots.cfg.enabled } {
+		o.page_budget_snapshot()
+	} else {
+		0
+	}
+	if has_cfg && cfg.swarm_dynamic_batch_enabled && unsafe { o.sched.dynamic_slots.cfg.enabled } {
+		nvml_samp := o.read_nvml_sample_cached()
+		ram_avail, ram_total := o.read_host_ram_cached()
+		dec := unsafe {
+			o.sched.evaluate_dynamic_slots(o.waiting.len, page_budget, nvml_samp, ram_avail,
+				ram_total)
+		}
+		if dec.new_capacity > 0 {
+			max_b = dec.new_capacity
+		}
+	} else if has_cfg && cfg.swarm_dynamic_batch_enabled && o.waiting.len > 0 && page_budget > 0 {
 		gdn_cap := unsafe { o.sched.gdn_mgr.max_slots }
 		phys_cap := if gdn_cap > max_b { gdn_cap } else { max_b }
 		ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }

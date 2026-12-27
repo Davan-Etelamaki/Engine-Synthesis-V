@@ -752,6 +752,7 @@ es_status_t es_gdn_cell_parallel_ranked_scan_f32(
     int32_t* d_r_grouped = nullptr;
 
     auto cleanup = [&]() {
+        (void)cudaStreamSynchronize(cu_stream);
         cudaFree(d_compact_pairs);
         cudaFree(d_write_pairs);
         cudaFree(d_flags);

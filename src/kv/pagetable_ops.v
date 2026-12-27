@@ -440,6 +440,9 @@ pub fn (mut pt PageTable) release_snapshot(snap_id int) {
 }
 
 pub fn (mut pt PageTable) free_sequence(seq_id int) {
+	if seq_id >= 0 {
+		_ = pt.typed_history.remove(u64(seq_id))
+	}
 	pids := pt.seq_pages[seq_id] or { return }
 	for pi, pid in pids {
 		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].owner_count > 0 {
@@ -708,7 +711,56 @@ pub fn (mut pt PageTable) finalize_host_h2d_restore(phash u64, pid int, is_sink 
 	}
 }
 
+pub const branch_wb_max_pending_entries = 64
+pub const branch_wb_max_pending_bytes = u64(64 * 1024 * 1024)
+pub const branch_wb_max_cancelled_fences = 1024
+
+fn (mut q BranchWriteBehindQueue) prune_cancelled_pending() {
+	if q.pending.len == 0 || q.cancelled_fence.len == 0 {
+		return
+	}
+	mut kept := []BranchWriteTask{cap: q.pending.len}
+	mut kept_bytes := u64(0)
+	for t in q.pending {
+		if q.cancelled_fence[t.fence_id] or { false } {
+			q.cancelled_count++
+			continue
+		}
+		kept_bytes += u64(t.payload.len)
+		kept << t
+	}
+	q.pending = kept
+	q.pending_bytes = kept_bytes
+}
+
 pub fn (mut q BranchWriteBehindQueue) enqueue(fence_id u64, branch_id u64, stamp PageStamp, payload []u8) u64 {
+	need := u64(payload.len)
+	if need > branch_wb_max_pending_bytes {
+		q.dropped_count++
+		return 0
+	}
+	if q.pending.len >= branch_wb_max_pending_entries
+		|| q.pending_bytes + need > branch_wb_max_pending_bytes {
+		q.prune_cancelled_pending()
+		mut drop_n := 0
+		mut cur_bytes := q.pending_bytes
+		for q.pending.len - drop_n >= branch_wb_max_pending_entries
+			|| (cur_bytes + need > branch_wb_max_pending_bytes && drop_n < q.pending.len) {
+			dlen := u64(q.pending[drop_n].payload.len)
+			cur_bytes = if cur_bytes >= dlen { cur_bytes - dlen } else { 0 }
+			drop_n++
+			q.dropped_count++
+		}
+		if drop_n > 0 {
+			if drop_n >= q.pending.len {
+				q.pending.clear()
+				q.pending_bytes = 0
+			} else {
+				q.pending = q.pending[drop_n..].clone()
+				q.pending_bytes = cur_bytes
+			}
+		}
+	}
 	tid := q.next_task_id
 	q.next_task_id++
 	q.pending << BranchWriteTask{
@@ -718,10 +770,23 @@ pub fn (mut q BranchWriteBehindQueue) enqueue(fence_id u64, branch_id u64, stamp
 		stamp:     stamp
 		payload:   payload.clone()
 	}
+	q.pending_bytes += need
 	return tid
 }
 
 pub fn (mut q BranchWriteBehindQueue) cancel_fence(fence_id u64) {
+	if fence_id !in q.cancelled_fence && q.cancelled_fence.len >= branch_wb_max_cancelled_fences {
+		mut active_fences := map[u64]bool{}
+		for t in q.pending {
+			if q.cancelled_fence[t.fence_id] or { false } {
+				active_fences[t.fence_id] = true
+			}
+		}
+		q.cancelled_fence = active_fences.move()
+		if q.cancelled_fence.len >= branch_wb_max_cancelled_fences {
+			q.cancelled_fence.clear()
+		}
+	}
 	q.cancelled_fence[fence_id] = true
 }
 
@@ -740,5 +805,62 @@ pub fn (mut q BranchWriteBehindQueue) drain_valid(prov &PageProvenanceTable) []B
 		q.committed_count++
 	}
 	q.pending.clear()
+	q.pending_bytes = 0
+	q.cancelled_fence.clear()
 	return ready
+}
+
+pub struct PageStamp {
+pub:
+	page    int
+	cookie  u64
+	version u64
+}
+
+pub struct PageProvenanceTable {
+pub mut:
+	next_cookie u64 = 1
+	stamps      map[int]PageStamp
+}
+
+pub fn new_page_provenance_table() PageProvenanceTable {
+	return PageProvenanceTable{
+		next_cookie: 1
+		stamps:      map[int]PageStamp{}
+	}
+}
+
+pub fn (mut t PageProvenanceTable) issue_stamp(page_id int) PageStamp {
+	if page_id !in t.stamps && t.stamps.len >= 131072 {
+		for pid, cur in t.stamps {
+			if cur.cookie == 0 || pid != page_id {
+				t.stamps.delete(pid)
+				break
+			}
+		}
+	}
+	prev := t.stamps[page_id] or { PageStamp{ page: page_id } }
+	t.next_cookie++
+	st := PageStamp{
+		page:    page_id
+		cookie:  t.next_cookie
+		version: prev.version + 1
+	}
+	t.stamps[page_id] = st
+	return st
+}
+
+pub fn (t &PageProvenanceTable) verify_stamp(st PageStamp) bool {
+	cur := t.stamps[st.page] or { return false }
+	return cur.cookie == st.cookie && cur.version == st.version && cur.cookie != 0
+}
+
+pub fn (mut t PageProvenanceTable) invalidate_page(page_id int) {
+	if prev := t.stamps[page_id] {
+		t.stamps[page_id] = PageStamp{
+			page:    page_id
+			cookie:  0
+			version: prev.version + 1
+		}
+	}
 }

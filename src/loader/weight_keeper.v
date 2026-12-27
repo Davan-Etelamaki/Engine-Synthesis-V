@@ -240,24 +240,20 @@ pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_e
 	}
 }
 
-pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_tokens bool) ! {
-	if sock_path.len == 0 {
-		return error('weight-keeper requires --weight-keeper-sock <path>')
-	}
-	if model_dir.len == 0 {
-		return error('weight-keeper requires --model-dir <dir>')
-	}
-	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
-		return error('weight-keeper requires CUDA VMM support')
-	}
-	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
-	free_b, total_b := cuda.mem_info_bytes() or {
-		return error('weight_keeper: mem_info_bytes failed: ${err}')
-	}
-	if total_b == 0 || free_b > total_b {
-		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
-	}
-	t0 := time.sys_mono_now()
+struct WeightKeeperPreloadResult {
+	fp          string
+	alloc_sz    u64
+	phys_handle u64
+	va          u64
+	n_tensors   int
+	vmm_fd      int
+}
+
+// preload_weight_keeper_vmm runs manifest load, preload planning, and parallel
+// DMA transfer in a dedicated frame so large host maps (manifest, dry_plan,
+// ShardLoader, StreamPair) are cleaned up and dropped before entering the
+// long-lived accept loop.
+fn preload_weight_keeper_vmm(model_dir string, skip_embed_tokens bool) !WeightKeeperPreloadResult {
 	manifest := load_model_manifest(model_dir)!
 	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
 
@@ -293,18 +289,21 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		}
 		return error('weight-keeper vmm_map_chunk failed: rc=${rc_map}')
 	}
+	mut ok := false
 	defer {
-		rc_unmap := cuda.vmm_unmap_chunk(va, alloc_sz)
-		if rc_unmap != 0 {
-			eprintln('[weight-keeper] vmm_unmap_chunk failed during cleanup: rc=${rc_unmap}')
-		}
-		rc_rel := cuda.vmm_release_physical(phys_handle)
-		if rc_rel != 0 {
-			eprintln('[weight-keeper] vmm_release_physical failed during cleanup: rc=${rc_rel}')
-		}
-		rc_free := cuda.vmm_free_va(va, alloc_sz)
-		if rc_free != 0 {
-			eprintln('[weight-keeper] vmm_free_va failed during cleanup: rc=${rc_free}')
+		if !ok {
+			rc_unmap := cuda.vmm_unmap_chunk(va, alloc_sz)
+			if rc_unmap != 0 {
+				eprintln('[weight-keeper] vmm_unmap_chunk failed during rollback: rc=${rc_unmap}')
+			}
+			rc_rel := cuda.vmm_release_physical(phys_handle)
+			if rc_rel != 0 {
+				eprintln('[weight-keeper] vmm_release_physical failed during rollback: rc=${rc_rel}')
+			}
+			rc_free := cuda.vmm_free_va(va, alloc_sz)
+			if rc_free != 0 {
+				eprintln('[weight-keeper] vmm_free_va failed during rollback: rc=${rc_free}')
+			}
 		}
 	}
 
@@ -319,17 +318,63 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		region_ptrs: reg_ptrs
 	}
 	mut sl := new_shard_loader(manifest, &dev_arena, false)
-	defer {
-		sl.cleanup()
-	}
 	mut streams := cuda.new_stream_pair()
 	defer {
 		streams.destroy()
+		sl.cleanup()
 	}
 	n_tensors := sl.preload_shards_parallel(&streams, skip_embed_tokens)!
 	vmm_fd := cuda.vmm_export_posix_fd(phys_handle)!
+	ok = true
+	return WeightKeeperPreloadResult{
+		fp:          fp
+		alloc_sz:    alloc_sz
+		phys_handle: phys_handle
+		va:          va
+		n_tensors:   n_tensors
+		vmm_fd:      vmm_fd
+	}
+}
+
+pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_tokens bool) ! {
+	if sock_path.len == 0 {
+		return error('weight-keeper requires --weight-keeper-sock <path>')
+	}
+	if model_dir.len == 0 {
+		return error('weight-keeper requires --model-dir <dir>')
+	}
+	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
+		return error('weight-keeper requires CUDA VMM support')
+	}
+	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
+	free_b, total_b := cuda.mem_info_bytes() or {
+		return error('weight_keeper: mem_info_bytes failed: ${err}')
+	}
+	if total_b == 0 || free_b > total_b {
+		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
+	}
+	t0 := time.sys_mono_now()
+	res := preload_weight_keeper_vmm(model_dir, skip_embed_tokens)!
+	fp := res.fp
+	alloc_sz := res.alloc_sz
+	phys_handle := res.phys_handle
+	va := res.va
+	n_tensors := res.n_tensors
+	vmm_fd := res.vmm_fd
 	defer {
 		C.close(vmm_fd)
+		rc_unmap := cuda.vmm_unmap_chunk(va, alloc_sz)
+		if rc_unmap != 0 {
+			eprintln('[weight-keeper] vmm_unmap_chunk failed during cleanup: rc=${rc_unmap}')
+		}
+		rc_rel := cuda.vmm_release_physical(phys_handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during cleanup: rc=${rc_rel}')
+		}
+		rc_free := cuda.vmm_free_va(va, alloc_sz)
+		if rc_free != 0 {
+			eprintln('[weight-keeper] vmm_free_va failed during cleanup: rc=${rc_free}')
+		}
 	}
 
 	lfd := C.es_unix_listen(sock_path.str)

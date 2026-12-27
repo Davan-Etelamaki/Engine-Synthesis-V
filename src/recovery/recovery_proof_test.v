@@ -127,3 +127,19 @@ fn test_quarantine_and_rebuild_mmap() {
 	assert st.mmap_quarantines == 1
 	assert st.total_faults == 1
 }
+
+fn test_quarantined_jobs_cap_across_1500_unique_faults() {
+	mut rm := new_recovery_manager('/tmp/es_test_q_cap')
+	total := 1600
+	for i in 0 .. total {
+		_ = rm.contain_job_fault(i, 'decode_step', 'err_${i}')
+		assert rm.quarantined_jobs.len <= max_quarantined_jobs
+	}
+	assert rm.quarantined_jobs.len == max_quarantined_jobs
+	assert rm.stats().quarantined_jobs == max_quarantined_jobs
+	// Oldest jobs evicted, newest retained.
+	assert !rm.is_job_quarantined(0)
+	assert !rm.is_job_quarantined(total - max_quarantined_jobs - 1)
+	assert rm.is_job_quarantined(total - max_quarantined_jobs)
+	assert rm.is_job_quarantined(total - 1)
+}

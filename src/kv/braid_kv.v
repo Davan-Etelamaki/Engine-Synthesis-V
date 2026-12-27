@@ -281,6 +281,8 @@ fn decay_and_record(mut hist map[int]f64, bidx int, decay f64) f64 {
 	return new_total
 }
 
+const tool_demand_max_keys = 1024
+
 pub fn (mut p ToolDemandPredictor) observe_turn(tool_key string, suffix_tokens int) {
 	toks := if suffix_tokens >= 0 { suffix_tokens } else { 0 }
 	bidx := toks / p.bucket_width
@@ -291,6 +293,21 @@ pub fn (mut p ToolDemandPredictor) observe_turn(tool_key string, suffix_tokens i
 		parts := tool_key.split('+')
 		ckey := canonical_combo_key(parts)
 		if ckey !in p.combo_hist {
+			if p.combo_hist.len >= tool_demand_max_keys {
+				mut evict_k := ''
+				mut min_tot := 1e308
+				for k, _ in p.combo_hist {
+					tot := p.combo_total[k] or { 0.0 }
+					if evict_k.len == 0 || tot < min_tot {
+						evict_k = k
+						min_tot = tot
+					}
+				}
+				if evict_k.len > 0 {
+					p.combo_hist.delete(evict_k)
+					p.combo_total.delete(evict_k)
+				}
+			}
 			p.combo_hist[ckey] = map[int]f64{}
 		}
 		mut ch := p.combo_hist[ckey].clone()
@@ -301,6 +318,24 @@ pub fn (mut p ToolDemandPredictor) observe_turn(tool_key string, suffix_tokens i
 
 	nkey := normalize_tool_key(tool_key)
 	if nkey !in p.per_tool {
+		if p.per_tool.len >= tool_demand_max_keys {
+			mut evict_k := ''
+			mut min_tot := 1e308
+			for k, _ in p.per_tool {
+				if k == 'shell' {
+					continue
+				}
+				tot := p.per_tool_total[k] or { 0.0 }
+				if evict_k.len == 0 || tot < min_tot {
+					evict_k = k
+					min_tot = tot
+				}
+			}
+			if evict_k.len > 0 {
+				p.per_tool.delete(evict_k)
+				p.per_tool_total.delete(evict_k)
+			}
+		}
 		p.per_tool[nkey] = map[int]f64{}
 	}
 	mut th := p.per_tool[nkey].clone()

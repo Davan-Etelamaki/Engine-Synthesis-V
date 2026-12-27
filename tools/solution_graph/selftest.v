@@ -397,7 +397,128 @@ fn clean_iter_and_cb(items []int, idx int, mut out []int, mut boxes []Box, cb fn
 			return 1
 		}
 	}
-	println('PASS [10/10] Positive GREEN def-use (for-in, fn-cb, if-guard, LHS index, \$if cuda ?/\$else): 0 false positives')
-	println('VERDICT: SELF-TEST GREEN (10/10)')
+	println('PASS [10/11] Positive GREEN def-use (for-in, fn-cb, if-guard, LHS index, \$if cuda ?/\$else): 0 false positives')
+
+	// 11. Memory Allocation & Leak Graph Checks: positive GREEN + sabotage RED for all 4 checks.
+	os.mkdir_all(os.join_path(tmp_dir, 'src/memleak')) or { return 1 }
+	os.mkdir_all(os.join_path(tmp_dir, 'src/memclean')) or { return 1 }
+	os.write_file(os.join_path(tmp_dir, 'src/memleak/bad_mem.v'), 'module memleak
+
+struct LeakTracker {
+mut:
+	events  []int
+	entries map[string]int
+	max_bytes int
+}
+
+pub fn (mut t LeakTracker) record_event(v int) {
+	t.events << v
+	go bg_emit(v)
+}
+
+pub fn (mut t LeakTracker) put_entry(k string, v int) {
+	if t.max_bytes > 0 {
+		if t.entries.len > t.max_bytes {
+			_ = k
+		}
+	}
+	t.entries[k] = v
+}
+
+fn bg_emit(v int) {
+	_ = v
+}
+
+pub fn loop_spawner(n int) {
+	for i := 0; i < n; i++ {
+		go bg_emit(i)
+	}
+}
+
+pub fn alloc_two(n usize) !voidptr {
+	a := cuda.malloc_device(n)!
+	b := cuda.malloc_device(n)!
+	_ = a
+	return b
+}
+
+pub fn raw_c_leak(n usize) voidptr {
+	return C.malloc(n)
+}
+') or { return 1 }
+	os.write_file(os.join_path(tmp_dir, 'src/memclean/good_mem.v'), 'module memclean
+
+struct CleanCache {
+mut:
+	items     map[string]int
+	ring      []int
+	weights   []f32
+	max_bytes int
+}
+
+pub fn (mut c CleanCache) put_safe(k string, v int) {
+	if c.max_bytes <= 0 {
+		return
+	}
+	if c.max_bytes > 0 {
+		for c.items.len >= c.max_bytes {
+			c.items.delete(k)
+			break
+		}
+	}
+	c.items[k] = v
+}
+
+pub fn (mut c CleanCache) push_ring(v int) {
+	c.ring << v
+	if c.ring.len > 8 {
+		c.ring = c.ring[1..]
+	}
+	c.weights[0] = f32(v)
+}
+
+pub fn start_daemon() {
+	go worker_fn()
+}
+
+fn worker_fn() {}
+
+pub fn alloc_safe(n usize) !voidptr {
+	a := cuda.malloc_device(n)!
+	defer {
+		cuda.free_device(a)
+	}
+	b := cuda.malloc_device(n)!
+	return b
+}
+
+pub fn raw_c_paired(n usize) {
+	p := C.malloc(n)
+	C.free(p)
+}
+') or { return 1 }
+	g11, _ := build_or_update_graph(tmp_dir, none, true, '')
+	idx11 := build_graph_index(g11)
+	mut reg_mem := new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
+	diags11 := collect_filtered_diagnostics(g11, &idx11, mut reg_mem, &all_lf)
+	mut bad_seen := map[string]bool{}
+	for d in diags11 {
+		if d.file.starts_with('src/memclean/') {
+			eprintln('FAIL [positive GREEN memory]: false positive on clean fixture: ${d.check_id} ${d.file}:${d.line} ${d.message}')
+			return 1
+		}
+		if d.file.starts_with('src/memleak/') {
+			bad_seen[d.check_id] = true
+		}
+	}
+	for req_id in [check_unbounded_struct_collection, check_goroutine_spawn_in_hot_path,
+		check_unpaired_native_alloc, check_unbounded_cache_zero_limit] {
+		if req_id !in bad_seen {
+			eprintln('FAIL [sabotage RED memory]: missing expected check ${req_id}; got ${bad_seen.keys()}')
+			return 1
+		}
+	}
+	println('PASS [11/11] Memory leak checks (positive GREEN + sabotage RED): ${bad_seen.keys()}')
+	println('VERDICT: SELF-TEST GREEN (11/11)')
 	return 0
 }

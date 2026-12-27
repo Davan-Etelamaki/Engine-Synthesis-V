@@ -182,3 +182,76 @@ fn validate_vision_geometry(vcfg VisionModelConfig, grid_t int, grid_h int, grid
 		return error('invalid vision seq_len=${seq_len} for spatial_merge_size=${merge} (must be >0 and divisible by ${merge_sq})')
 	}
 }
+
+fn (mut ws VisionWeightScratch) ensure_exl3_scratch(rows int, k_dim int, k_pad int, n_dim int, n_pad int, base_name string, stream cuda.Stream) !(bool, bool) {
+	mut new_pad_x := voidptr(unsafe { nil })
+	mut new_pad_y := voidptr(unsafe { nil })
+	mut new_w_recon := voidptr(unsafe { nil })
+	mut committed := false
+	defer {
+		if !committed {
+			if new_pad_x != unsafe { nil } {
+				cuda.free_device(new_pad_x)
+			}
+			if new_pad_y != unsafe { nil } {
+				cuda.free_device(new_pad_y)
+			}
+			if new_w_recon != unsafe { nil } {
+				cuda.free_device(new_w_recon)
+			}
+		}
+	}
+	mut use_pad_x := false
+	if k_pad > k_dim {
+		x_pad_bytes := u64(rows) * u64(k_pad) * 2
+		if ws.pad_x == unsafe { nil } || ws.pad_x_cap < x_pad_bytes {
+			new_pad_x = cuda.malloc_device(x_pad_bytes)!
+		}
+		use_pad_x = true
+	}
+	mut use_pad_y := false
+	if n_pad > n_dim {
+		y_pad_bytes := u64(rows) * u64(n_pad) * 2
+		if ws.pad_y == unsafe { nil } || ws.pad_y_cap < y_pad_bytes {
+			new_pad_y = cuda.malloc_device(y_pad_bytes)!
+		}
+		use_pad_y = true
+	}
+	recon_bytes := u64(k_pad) * u64(n_pad) * 2
+	if ws.w_recon == unsafe { nil } || ws.w_recon_cap < recon_bytes {
+		new_w_recon = cuda.malloc_device(recon_bytes)!
+	}
+	if new_pad_x != unsafe { nil } || new_pad_y != unsafe { nil } || new_w_recon != unsafe { nil } {
+		if (new_pad_x != unsafe { nil } && ws.pad_x != unsafe { nil })
+			|| (new_pad_y != unsafe { nil } && ws.pad_y != unsafe { nil })
+			|| (new_w_recon != unsafe { nil } && ws.w_recon != unsafe { nil }) {
+			rc_sy := cuda.stream_synchronize(stream)
+			if rc_sy != 0 {
+				return error('stream_synchronize before scratch swap failed for ${base_name}: rc=${rc_sy}')
+			}
+		}
+		if new_pad_x != unsafe { nil } {
+			if ws.pad_x != unsafe { nil } {
+				cuda.free_device(ws.pad_x)
+			}
+			ws.pad_x = new_pad_x
+			ws.pad_x_cap = u64(rows) * u64(k_pad) * 2
+		}
+		if new_pad_y != unsafe { nil } {
+			if ws.pad_y != unsafe { nil } {
+				cuda.free_device(ws.pad_y)
+			}
+			ws.pad_y = new_pad_y
+			ws.pad_y_cap = u64(rows) * u64(n_pad) * 2
+		}
+		if new_w_recon != unsafe { nil } {
+			if ws.w_recon != unsafe { nil } {
+				cuda.free_device(ws.w_recon)
+			}
+			ws.w_recon = new_w_recon
+			ws.w_recon_cap = recon_bytes
+		}
+	}
+	committed = true
+	return use_pad_x, use_pad_y
+}

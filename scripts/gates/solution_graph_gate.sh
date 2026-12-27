@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Fail-closed gate running bin/es-solution-graph --diff --git-diff (auto-rebuilds only when stale).
+# Enforces all error-severity AST/CFG/flow/memory checks on dirty diffs, including:
+#   unbounded-struct-collection, goroutine-spawn-in-hot-path,
+#   unpaired-native-alloc, unbounded-cache-zero-limit.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

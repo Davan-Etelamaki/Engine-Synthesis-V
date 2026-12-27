@@ -126,3 +126,46 @@ fn (p &PleTable) fp32_hot_cache_store(global_row i64, head_idx int, dst_f32 &f32
 	}
 	p.fp32_hot_cache_insert(global_row, head_idx, scratch)
 }
+
+fn (mut p PleTable) clear_host_row_caches() {
+	p.hot_cache.clear()
+	p.hot_tick.clear()
+	p.hot_freq.clear()
+	p.hot_ring.clear()
+	p.shard_hot_cache.clear()
+	p.shard_hot_tick.clear()
+	p.shard_hot_freq.clear()
+	p.shard_hot_ring.clear()
+}
+
+pub fn (mut p PleTable) close() {
+	p.fp32_hot_mu.lock()
+	if p.fp32_hot_cache != unsafe { nil } {
+		p.fp32_hot_cache.free()
+		p.fp32_hot_cache = unsafe { nil }
+	}
+	p.fp32_hot_mu.unlock()
+	p.vram_hot_mu.lock()
+	p.vram_hot_ptrs.clear()
+	p.vram_hot_order.clear()
+	p.vram_hot_mu.unlock()
+	p.clear_host_row_caches()
+	if p.fitq_backed {
+		p.fitq_rows = []u8{}
+		p.fitq_shard_offsets = []u64{}
+		return
+	}
+	if p.mmap_ptr != unsafe { nil } && p.mmap_len > 0 {
+		trimmed := p.trim_mmap_rss()
+		if trimmed <= 0 {
+			eprintln('[ple_table] WARNING: trim_mmap_rss on ${p.file_path} returned ${trimmed}')
+		}
+		C.munmap(p.mmap_ptr, p.mmap_len)
+		p.mmap_ptr = unsafe { nil }
+		p.mmap_len = 0
+	}
+	if p.file_open {
+		p.fd.close()
+		p.file_open = false
+	}
+}

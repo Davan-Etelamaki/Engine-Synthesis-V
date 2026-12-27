@@ -10,6 +10,7 @@ import media
 import model
 import net
 import os
+import scheduler
 import server
 import storage
 import substrate
@@ -21,6 +22,23 @@ import truth
 #include <signal.h>
 
 fn C.signal(int, voidptr) voidptr
+
+// resolve_lean_boot_slot_cap keeps initial boot slot allocation lean
+// (requested warm baseline <= 8 unless explicitly requested higher) instead of
+// pre-allocating dozens of idle slots upfront; slots scale UP/DOWN on the fly.
+fn resolve_lean_boot_slot_cap(requested_batch int, resolved_max int) int {
+	if resolved_max <= 0 {
+		return if requested_batch > 0 { requested_batch } else { 4 }
+	}
+	mut base := if requested_batch > 0 { requested_batch } else { 4 }
+	if base < 4 {
+		base = 4
+	}
+	if requested_batch <= 8 && base > 8 {
+		base = 8
+	}
+	return if base < resolved_max { base } else { resolved_max }
+}
 
 struct RequestAuditExtension {
 mut:
@@ -472,6 +490,20 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				eprintln('[engine-synthesis] arena init error: ${err}')
 				exit(1)
 			}
+			// Dynamic bidirectional auto-slots: keep initial boot slot allocation lean
+			// (requested warm baseline <= 8 instead of statically pre-allocating 98 idle
+			// slots upfront). Active slots scale UP on demand and DOWN on idle/pressure.
+			if !opts.dry_run && qm.active_arch.family == .nemochonk && qm.cfg.max_batch_size > 0 {
+				planned_ceil := qm.cfg.max_batch_size
+				lean_cap := resolve_lean_boot_slot_cap(snap.max_batch_size, planned_ceil)
+				if lean_cap < planned_ceil {
+					_ = qm.clamp_nemochonk_boot_slots(lean_cap) or {
+						eprintln('[engine-synthesis] dynamic auto-slots boot clamp error: ${err}')
+						exit(1)
+					}
+					println('[engine-synthesis] dynamic auto-slots (boot): lean initial pool ${lean_cap} slots (headroom ceiling ${planned_ceil}, scales up/down on the fly)')
+				}
+			}
 			n_loaded := qm.load_weights(opts.dry_run) or {
 				eprintln('[engine-synthesis] weight load error: ${err}')
 				exit(1)
@@ -683,6 +715,29 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	opts.gpu_health = gpu_health
 	opts.req_logger = req_logger
 	mut handler := server.new_handler(mut store, mut pt, opts)
+	if mut qref := qmodel_opt {
+		if qref.active_arch.family == .nemochonk {
+			mut qptr := &qref
+			warm_base := resolve_lean_boot_slot_cap(snap.max_batch_size, snap.max_batch_size)
+			vram_res := if snap.vram_reserve_gib > 0.0 {
+				u64(snap.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0)
+			} else {
+				u64(2) * 1024 * 1024 * 1024
+			}
+			handler.sched.configure_dynamic_slots(scheduler.DynamicSlotConfig{
+				enabled:             snap.swarm_dynamic_batch_enabled
+				min_slots:           1
+				warm_baseline_slots: warm_base
+				idle_cooldown_steps: 64
+				vram_reserve_bytes:  vram_res
+			})
+			handler.sched.set_slot_resize_hook(fn [mut qptr] (target_slots int) !int {
+				qptr.resize_nemochonk_slots(target_slots)!
+				qptr.cfg.max_batch_size = qptr.nc.max_slots
+				return qptr.nc.max_slots
+			}, true)
+		}
+	}
 	handler.refresh_telemetry_snapshot()
 	allowed_roots := if sopt.allowed_model_roots.len > 0 {
 		sopt.allowed_model_roots

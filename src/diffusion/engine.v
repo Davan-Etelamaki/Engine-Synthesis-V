@@ -384,6 +384,9 @@ pub fn (mut e DiffusionEngine) register_backend(model_or_arch string, backend Re
 		return error('backend registration key must not be empty')
 	}
 	if parsed_arch := parse_diffusion_arch(key) {
+		if e.backends_by_arch.len >= 32 && parsed_arch.str() !in e.backends_by_arch {
+			e.backends_by_arch.delete(e.backends_by_arch.keys()[0])
+		}
 		e.backends_by_arch[parsed_arch.str()] = backend
 		return
 	}
@@ -445,10 +448,9 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 				eff_mask = process_inpaint_mask(&m, 0, mask_feather, false)!
 			}
 		}
-		pred_type := if arch == .sd15 || arch == .sdxl {
-			PredictionType.eps
-		} else {
-			PredictionType.flow
+		pred_type := match arch {
+			.sd15, .sdxl { PredictionType.eps }
+			else { PredictionType.flow }
 		}
 		stride := arch.spatial_stride()
 		lat_ch := arch.latent_channels()
@@ -818,6 +820,7 @@ pub fn (mut e DiffusionEngine) load_model(model_name string) !ModelStatus {
 pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 	target := model_name.trim_space()
 	if !e.has_active_model {
+		e.clear_neural_preproc_cache()
 		free_all_gpu_resources(mut e)
 		return error('no model is currently loaded')
 	}
@@ -827,6 +830,7 @@ pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 	release_errs := e.release_residency_leases(e.active_leases, 'unload_model')
 	e.active_leases.clear()
 	e.evict_idle_gpu_adapters()
+	e.clear_neural_preproc_cache()
 	free_all_gpu_resources(mut e)
 	e.has_active_model = false
 	e.active_model = ''
@@ -871,11 +875,7 @@ pub fn (mut e DiffusionEngine) preprocess_image(image_b64 string, kind Preproces
 fn (mut e DiffusionEngine) resolve_target_name(requested string) !string {
 	mut target := requested.trim_space()
 	if target.len == 0 {
-		if e.has_active_model {
-			target = e.active_model
-		} else if e.cfg.default_model.trim_space().len > 0 {
-			target = e.cfg.default_model.trim_space()
-		}
+		target = if e.has_active_model { e.active_model } else { e.cfg.default_model.trim_space() }
 	}
 	if target.len == 0 {
 		return error('no model requested and no active model loaded')

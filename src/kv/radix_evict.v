@@ -230,6 +230,9 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 	if need_pages <= 0 || rt.total_pages <= 0 {
 		return []RadixEvictVictim{}
 	}
+	// Reclaim stale/orphaned offloaded nodes BEFORE marking new victims so the
+	// caller's subsequent store_offloaded_prefix_page(phash, data) sees intact phashes.
+	_ = rt.prune_orphaned_offloaded_nodes(radix_max_offloaded_nodes)
 	// Offload-aware GDSF eviction is the canonical leaf-victim selector; single-block
 	// victims are then marked RAM-offloaded with their caller-supplied content hash,
 	// while multi-block compacted nodes refuse single-hash offload so distinct pages
@@ -269,6 +272,88 @@ pub fn (mut rt RadixTree) promote_node_to_vram(node_idx int, pid int) {
 	rt.nodes[node_idx].last_access = rt.access_tick
 	rt.total_pages++
 	rt.on_node_vram_added(node_idx)
+}
+
+pub const radix_max_offloaded_nodes = 4096
+
+pub fn (mut rt RadixTree) drop_offloaded_by_phash(phash u64) int {
+	if phash == 0 {
+		return 0
+	}
+	mut dropped := 0
+	for i := 1; i < rt.nodes.len; i++ {
+		n := rt.nodes[i]
+		if !n.alive || n.page_id >= 0 || n.offloaded_phash != phash {
+			continue
+		}
+		rt.nodes[i].offloaded_to_ram = false
+		rt.nodes[i].offloaded_phash = 0
+		if rt.nodes[i].children.len == 0 && rt.nodes[i].compacted_page_ids.len == 0 {
+			rt.drop_offloaded_node(i)
+		}
+		dropped++
+	}
+	return dropped
+}
+
+pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int {
+	cap_n := if max_offloaded > 0 { max_offloaded } else { radix_max_offloaded_nodes }
+	mut pruned := 0
+	// Pass 1: reclaim nodes whose offloaded phash is no longer present in RAM/Disk tiers.
+	if rt.tier_pt != unsafe { nil } {
+		for i := 1; i < rt.nodes.len; i++ {
+			n := rt.nodes[i]
+			if !n.alive || n.page_id >= 0 || (!n.offloaded_to_ram && n.offloaded_phash == 0) {
+				continue
+			}
+			if n.offloaded_phash == 0 || !rt.tier_pt.has_offloaded_prefix_page(n.offloaded_phash) {
+				if n.offloaded_phash != 0 {
+					pruned += rt.drop_offloaded_by_phash(n.offloaded_phash)
+				} else {
+					rt.nodes[i].offloaded_to_ram = false
+					if rt.nodes[i].children.len == 0 && rt.nodes[i].compacted_page_ids.len == 0 {
+						rt.drop_offloaded_node(i)
+					}
+					pruned++
+				}
+			}
+		}
+	}
+	// Pass 2: enforce bounded cap on remaining offloaded leaf nodes by oldest last_access.
+	mut off_leaves := []EvictHeapEntry{}
+	for i := 1; i < rt.nodes.len; i++ {
+		n := rt.nodes[i]
+		if !n.alive || n.page_id >= 0 || (!n.offloaded_to_ram && n.offloaded_phash == 0) {
+			continue
+		}
+		if n.children.len == 0 && n.compacted_page_ids.len == 0 {
+			off_leaves << EvictHeapEntry{
+				node_idx: i
+				worth:    u64(0)
+				tick:     n.last_access
+			}
+		}
+	}
+	if off_leaves.len > cap_n {
+		off_leaves.sort_with_compare(fn (a &EvictHeapEntry, b &EvictHeapEntry) int {
+			if a.tick < b.tick {
+				return -1
+			}
+			if a.tick > b.tick {
+				return 1
+			}
+			return if a.node_idx < b.node_idx { -1 } else if a.node_idx > b.node_idx { 1 } else { 0 }
+		})
+		excess := off_leaves.len - cap_n
+		for k := 0; k < excess; k++ {
+			idx := off_leaves[k].node_idx
+			rt.nodes[idx].offloaded_to_ram = false
+			rt.nodes[idx].offloaded_phash = 0
+			rt.drop_offloaded_node(idx)
+			pruned++
+		}
+	}
+	return pruned
 }
 
 pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {

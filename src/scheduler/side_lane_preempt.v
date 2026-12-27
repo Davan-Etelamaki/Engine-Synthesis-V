@@ -163,16 +163,16 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 			}
 			if s.gdn_milestones.last_evicted_ckpt >= 0
 				&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-				s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+				s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
 			}
 			hist, plen := snap_fn(s.jobs[victim_idx].gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
-				s.gdn_milestones.evict_slot(ckpt_id)
+				s.evict_gdn_milestone_and_ring(ckpt_id)
 				return err
 			}
 			slab.slot_id_hist = hist
 			slab.photon_coarse_len = plen
 			if s.jobs[victim_idx].swap_ckpt_id >= 0 {
-				s.gdn_milestones.evict_slot(s.jobs[victim_idx].swap_ckpt_id)
+				s.evict_gdn_milestone_and_ring(s.jobs[victim_idx].swap_ckpt_id)
 			}
 			s.jobs[victim_idx].swap_ckpt_id = ckpt_id
 		} else if s.jobs[victim_idx].seq_len > 0 {
@@ -216,7 +216,7 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 			}
 			return error('ensure_resident_gdn_slot: cannot restore swap_ckpt_id=${ckpt_id} for job=${s.jobs[job_idx].id} without on_restore_milestone${free_err}')
 		}
-		s.gdn_milestones.evict_slot(ckpt_id)
+		s.evict_gdn_milestone_and_ring(ckpt_id)
 		s.jobs[job_idx].swap_ckpt_id = -1
 	}
 	s.jobs[job_idx].gdn_slot = sid
@@ -251,10 +251,10 @@ fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt i
 				}
 				if s.gdn_milestones.last_evicted_ckpt >= 0
 					&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-					s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+					s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
 				}
 				hist, plen := snap_fn(slot_id, slab.gdn_ptr, slab.ple_ptr) or {
-					s.gdn_milestones.evict_slot(ckpt_id)
+					s.evict_gdn_milestone_and_ring(ckpt_id)
 					s.side_lane.rejects_total++
 					return err
 				}
@@ -270,7 +270,7 @@ fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt i
 				utility_max_new) or {
 				if ckpt_id >= 0 {
 					s.gdn_milestones.unpin_slot(ckpt_id)
-					s.gdn_milestones.evict_slot(ckpt_id)
+					s.evict_gdn_milestone_and_ring(ckpt_id)
 				}
 				return err
 			}
@@ -298,7 +298,7 @@ fn (mut s Scheduler) release_exiting_owner_lease(owner_id int, ctx string) {
 	if released := s.side_lane.release_owner_exit(owner_id) {
 		if released.saved_gdn_ckpt_id >= 0 {
 			s.gdn_milestones.unpin_slot(released.saved_gdn_ckpt_id)
-			s.gdn_milestones.evict_slot(released.saved_gdn_ckpt_id)
+			s.evict_gdn_milestone_and_ring(released.saved_gdn_ckpt_id)
 		}
 		if released.saved_gdn_slot >= 0 {
 			if s.is_slot_held_by_live_job(released.borrower_job_id, released.saved_gdn_slot) {
@@ -330,7 +330,7 @@ fn (mut s Scheduler) abort_failed_side_lane_restore(owner_idx int, err_msg strin
 	s.side_lane.active_lease = BorrowedSlotLease{}
 	if lease.saved_gdn_ckpt_id >= 0 {
 		s.gdn_milestones.unpin_slot(lease.saved_gdn_ckpt_id)
-		s.gdn_milestones.evict_slot(lease.saved_gdn_ckpt_id)
+		s.evict_gdn_milestone_and_ring(lease.saved_gdn_ckpt_id)
 	}
 	if lease.saved_gdn_slot >= 0 {
 		if !s.is_slot_held_by_live_job(lease.borrower_job_id, lease.saved_gdn_slot) {
@@ -371,7 +371,7 @@ fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 					return error(msg)
 				}
 				s.gdn_milestones.unpin_slot(ckpt_id)
-				s.gdn_milestones.evict_slot(ckpt_id)
+				s.evict_gdn_milestone_and_ring(ckpt_id)
 			}
 			return s.side_lane.restore_slot(mut s.jobs[i])
 		}
@@ -379,7 +379,7 @@ fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 	if released := s.side_lane.release_owner_exit(owner_id) {
 		if released.saved_gdn_ckpt_id >= 0 {
 			s.gdn_milestones.unpin_slot(released.saved_gdn_ckpt_id)
-			s.gdn_milestones.evict_slot(released.saved_gdn_ckpt_id)
+			s.evict_gdn_milestone_and_ring(released.saved_gdn_ckpt_id)
 		}
 		if released.saved_gdn_slot >= 0 {
 			if s.is_slot_held_by_live_job(released.borrower_job_id, released.saved_gdn_slot) {

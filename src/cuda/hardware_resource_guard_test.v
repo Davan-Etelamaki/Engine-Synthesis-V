@@ -249,3 +249,18 @@ fn test_saturating_and_checked_unit_conversions() {
 	assert checked_mib_to_bytes(0) == 0
 	assert checked_mib_to_bytes(2) == u64(2) * 1024 * 1024
 }
+
+fn test_process_rss_and_host_gc_unmap() {
+	rss := read_process_rss_bytes()
+	assert rss > 0, 'read_process_rss_bytes() must return positive VmRSS on Linux'
+
+	hw := probe_hardware_resources('/')
+	assert hw.process_rss_bytes > 0, 'HardwareResourceSnapshot.process_rss_bytes must be populated'
+
+	configure_host_gc_hygiene()
+	// Idempotent second call must also succeed cleanly.
+	configure_host_gc_hygiene()
+
+	rss_after := trigger_host_gc_unmap()
+	assert rss_after > 0, 'trigger_host_gc_unmap() must execute cleanly and report live RSS'
+}

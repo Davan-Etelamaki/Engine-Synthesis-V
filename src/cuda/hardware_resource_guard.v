@@ -18,6 +18,9 @@ mut:
 
 fn C.statvfs(path &char, buf &C.statvfs) int
 
+@[c_extern]
+fn C.GC_gcollect_and_unmap()
+
 pub enum HardwareBottleneckKind {
 	none
 	host_ram
@@ -61,6 +64,7 @@ pub:
 	reserve_headroom_bytes    u64
 	inflight_reserved_bytes   u64
 	pinned_live_bytes         u64
+	process_rss_bytes         u64
 	allocatable_bytes         u64
 	// GPU VRAM
 	gpu_devices           []GpuDeviceMemInfo
@@ -113,6 +117,7 @@ mut:
 	pinned_live_bytes       u64
 	pinned_allocs           map[u64]u64
 	denials_total           u64
+	gc_hygiene_configured   bool
 }
 
 const g_host_ram_guard = &HostRamGuardState{
@@ -402,6 +407,31 @@ fn read_live_vm_rss_bytes() u64 {
 	return parse_vm_rss_bytes(raw)
 }
 
+pub fn read_process_rss_bytes() u64 {
+	return read_live_vm_rss_bytes()
+}
+
+pub fn configure_host_gc_hygiene() {
+	mut g := g_host_ram_guard
+	g.mu.lock()
+	already := g.gc_hygiene_configured
+	g.gc_hygiene_configured = true
+	g.mu.unlock()
+	if already {
+		return
+	}
+	$if gcboehm ? {
+		C.GC_set_free_space_divisor(u32(6))
+	}
+}
+
+pub fn trigger_host_gc_unmap() u64 {
+	$if gcboehm ? {
+		C.GC_gcollect_and_unmap()
+	}
+	return read_live_vm_rss_bytes()
+}
+
 fn probe_disk_space(path string) (string, u64, u64) {
 	mut target := path.trim_space()
 	if target.len == 0 {
@@ -613,6 +643,7 @@ pub fn probe_hardware_resources(disk_path string) HardwareResourceSnapshot {
 		reserve_headroom_bytes:    reserve_b
 		inflight_reserved_bytes:   inflight_b
 		pinned_live_bytes:         pinned_b
+		process_rss_bytes:         rss_b
 		allocatable_bytes:         allocatable
 		gpu_devices:               gpu_devs
 		gpu_vram_free_bytes:       gpu_free_b

@@ -196,3 +196,14 @@ pub fn (mut s ResponseStateStore) delete(id string) bool {
 	s.remove_order_unlocked(id)
 	return true
 }
+
+fn (mut s ResponseStateStore) evict_expired() int {
+	now_sec := time.now().unix()
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	before := s.entries.len
+	s.evict_unlocked(now_sec)
+	return if before > s.entries.len { before - s.entries.len } else { 0 }
+}

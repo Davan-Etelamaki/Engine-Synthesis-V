@@ -79,9 +79,23 @@ pub fn new_dynamic_template_controller(templates map[string]ResponseTemplate) Dy
 	}
 }
 
+const max_dynamic_templates = 1024
+
 pub fn (mut c DynamicTemplateController) register(tpl ResponseTemplate) {
 	if tpl.name.len == 0 {
 		return
+	}
+	if tpl.name !in c.templates && c.templates.len >= max_dynamic_templates {
+		mut evict_k := ''
+		for k, _ in c.templates {
+			if k != c.active_name {
+				evict_k = k
+				break
+			}
+		}
+		if evict_k.len > 0 {
+			c.templates.delete(evict_k)
+		}
 	}
 	c.templates[tpl.name] = tpl
 }
@@ -89,8 +103,8 @@ pub fn (mut c DynamicTemplateController) register(tpl ResponseTemplate) {
 pub fn (mut c DynamicTemplateController) register_from_json(tools_json string) int {
 	parsed := parse_tools_to_templates(tools_json)
 	mut added := 0
-	for k, v in parsed {
-		c.templates[k] = v
+	for _, v in parsed {
+		c.register(v)
 		added++
 	}
 	return added

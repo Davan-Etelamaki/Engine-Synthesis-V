@@ -420,36 +420,20 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 					&& ple.rows_per_shard > 0 && ple.shards.len > 0 && ple.head_dim > 0
 					&& ple.row_bytes >= ple.head_dim * 2
 				if can_async_ple {
-					// Overlap CPU mmap gather with embed + Layers 0..1 on sp.compute;
-					// execute_ple_injection joins and issues DMA+cast right before PLE injection
+					// Stage raw BF16 synchronously into pinned host buffer (zero per-step pthread churn);
+					// execute_ple_injection issues DMA+cast right before PLE injection
 					// (or right before CUDA graph capture/launch when can_graph is true).
 					total_ids := rows * ple.num_heads
 					copy_bytes := ple.head_dim * 2
-					n_workers := if rows >= 512 {
-						16
-					} else if rows >= 32 {
-						8
-					} else {
-						1
-					}
-					chunk := (total_ids + n_workers - 1) / n_workers
 					mmap_base := u64(ple.mmap_ptr)
 					shards_ptr := unsafe { &loader.PleShardLoc(ple.shards.data) }
 					m.ple_state.pending_prefill_rids = all_row_ids.clone()
 					rids_ptr := unsafe { &i64(m.ple_state.pending_prefill_rids.data) }
 					dst_bf16 := unsafe { &u16(ple_host_slot) }
 					m.ple_state.pending_prefill_threads.clear()
-					for w := 0; w < n_workers; w++ {
-						r0 := w * chunk
-						if r0 >= total_ids {
-							break
-						}
-						r1 := if r0 + chunk < total_ids { r0 + chunk } else { total_ids }
-						m.ple_state.pending_prefill_threads << spawn ple_stage_raw_bf16_fast_worker(mmap_base,
-							ple.mmap_len, ple.data_offset, ple.rows_per_shard, ple.total_rows,
-							u64(ple.row_bytes), shards_ptr, ple.shards.len, rids_ptr, dst_bf16,
-							r0, r1, copy_bytes)
-					}
+					ple_stage_raw_bf16_fast_worker(mmap_base, ple.mmap_len, ple.data_offset,
+						ple.rows_per_shard, ple.total_rows, u64(ple.row_bytes), shards_ptr,
+						ple.shards.len, rids_ptr, dst_bf16, 0, total_ids, copy_bytes)
 					m.ple_state.pending_prefill_host = ple_host_slot
 					m.ple_state.pending_prefill_dma_slot = ple_dma_slot
 					m.ple_state.pending_prefill_bytes = need_emb
@@ -463,25 +447,13 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 						&& ple.shards.len > 0 && ple.head_dim > 0 && ple.row_bytes >= ple.head_dim * 2 {
 						total_ids := rows * ple.num_heads
 						copy_bytes := ple.head_dim * 2
-						n_workers := 16
-						chunk := (total_ids + n_workers - 1) / n_workers
 						mmap_base := u64(ple.mmap_ptr)
 						shards_ptr := unsafe { &loader.PleShardLoc(ple.shards.data) }
 						rids_ptr := unsafe { &i64(all_row_ids.data) }
 						dst_bf16 := unsafe { &u16(ple_host_slot) }
-						mut threads := []thread{cap: n_workers}
-						for w := 0; w < n_workers; w++ {
-							r0 := w * chunk
-							if r0 >= total_ids {
-								break
-							}
-							r1 := if r0 + chunk < total_ids { r0 + chunk } else { total_ids }
-							threads << spawn ple_stage_raw_bf16_fast_worker(mmap_base, ple.mmap_len,
-								ple.data_offset, ple.rows_per_shard, ple.total_rows,
-								u64(ple.row_bytes), shards_ptr, ple.shards.len, rids_ptr, dst_bf16,
-								r0, r1, copy_bytes)
-						}
-						threads.wait()
+						ple_stage_raw_bf16_fast_worker(mmap_base, ple.mmap_len, ple.data_offset,
+							ple.rows_per_shard, ple.total_rows, u64(ple.row_bytes), shards_ptr,
+							ple.shards.len, rids_ptr, dst_bf16, 0, total_ids, copy_bytes)
 					} else {
 						ple.ple_stage_raw_bf16_range(all_row_ids, unsafe { &u16(ple_host_slot) })!
 					}
@@ -538,22 +510,7 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 				}
 				ple_ref := &ple
 				rids_ptr := unsafe { &i64(all_row_ids.data) }
-				if rows >= 32 {
-					n_workers := if rows >= 512 { 16 } else { 8 }
-					chunk := (rows + n_workers - 1) / n_workers
-					mut threads := []thread{cap: n_workers}
-					for w := 0; w < n_workers; w++ {
-						r0 := w * chunk
-						if r0 >= rows {
-							break
-						}
-						r1 := if r0 + chunk < rows { r0 + chunk } else { rows }
-						threads << spawn ple_decode_range(ple_ref, rids_ptr, dst_f16, dst_f32, r0, r1, ple_dim)
-					}
-					threads.wait()
-				} else {
-					ple_decode_range(ple_ref, rids_ptr, dst_f16, dst_f32, 0, rows, ple_dim)
-				}
+				ple_decode_range(ple_ref, rids_ptr, dst_f16, dst_f32, 0, rows, ple_dim)
 				ple.disk_reads += u64(rows) * u64(ple.num_heads)
 			} else if use_gpu_direct {
 				mut host_f16 := unsafe { &u16(ple_host_slot) }

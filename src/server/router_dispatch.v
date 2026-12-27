@@ -459,7 +459,7 @@ fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) boo
 fn health_hardware_json() string {
 	hw := cuda.probe_hardware_resources('/')
 	denials, _, _ := cuda.host_ram_guard_stats()
-	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
+	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
 }
 
 fn (mut h Handler) handle_route(req http.Request, path string, query map[string]string) http.Response {

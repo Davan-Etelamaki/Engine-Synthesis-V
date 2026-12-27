@@ -56,15 +56,20 @@ pub mut:
 	mlocked       bool
 }
 
+pub const run_deletion_fence_max_entries = 4096
+
 pub struct RunDeletionFence {
 pub mut:
 	fenced_runs map[string]i64
 	fence_count u64
+mut:
+	fence_order []string
 }
 
 pub fn new_run_deletion_fence() RunDeletionFence {
 	return RunDeletionFence{
 		fenced_runs: map[string]i64{}
+		fence_order: []string{}
 	}
 }
 
@@ -74,7 +79,35 @@ pub fn (mut f RunDeletionFence) fence_run(run_id string, now_ns i64) {
 	}
 	ts := if now_ns > 0 { now_ns } else { i64(time.sys_mono_now()) }
 	if run_id !in f.fenced_runs {
+		if f.fenced_runs.len >= run_deletion_fence_max_entries {
+			mut drop_n := 0
+			for f.fenced_runs.len >= run_deletion_fence_max_entries && drop_n < f.fence_order.len {
+				old_id := f.fence_order[drop_n]
+				drop_n++
+				f.fenced_runs.delete(old_id)
+			}
+			if drop_n >= f.fence_order.len {
+				f.fence_order.clear()
+			} else if drop_n > 0 {
+				f.fence_order = f.fence_order[drop_n..].clone()
+			}
+			for f.fenced_runs.len >= run_deletion_fence_max_entries {
+				mut oldest_id := ''
+				mut oldest_ts := i64(0x7fffffffffffffff)
+				for k, v in f.fenced_runs {
+					if oldest_id.len == 0 || v < oldest_ts {
+						oldest_ts = v
+						oldest_id = k
+					}
+				}
+				if oldest_id.len == 0 {
+					break
+				}
+				f.fenced_runs.delete(oldest_id)
+			}
+		}
 		f.fence_count++
+		f.fence_order << run_id
 	}
 	f.fenced_runs[run_id] = ts
 }
@@ -181,7 +214,7 @@ pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenan
 	defer {
 		c.mu.unlock()
 	}
-	if zdr_no_store {
+	if zdr_no_store || c.max_bytes == 0 {
 		c.zdr_skips++
 		return false
 	}

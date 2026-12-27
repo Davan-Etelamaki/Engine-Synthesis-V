@@ -703,7 +703,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			}
 			if tc := d.tool_call {
 				if srv_tools_on && is_server_tool(tc.name) {
-					srv_buf.tcs << tc
+					if srv_buf.tcs.len < 64 {
+						srv_buf.tcs << tc
+					}
 					return true
 				}
 				evts, next_idx := process_chat_stream_tool_call(mut tc_st, emit.tool_idx, tc, tools, req_id, ci, choice_pfx, parallel_tool_calls, tool_choice_none)
@@ -723,6 +725,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		if srv_buf.tcs.len > 0 && emit.tool_idx == 0 && emit.write_ok {
 			finish_reason, prompt_toks, comp_toks, acc_pred, rej_pred = h.stream_chat_server_tool_followup(mut conn, mut emit, choice_pfx, msgs, tools, enable_think, preserve_think, custom_tpl, &c_params, loop_dec, ban_eos, tools_json, response_format_json, &c_extras, req_id, srv_buf.tcs, prompt_toks, comp_toks, acc_pred, rej_pred)
 		}
+		srv_buf.tcs.clear()
 		if finish_reason == 'overloaded' {
 			if !emit.headers_sent {
 				write_http_response_logged(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false, '/v1/chat/completions')

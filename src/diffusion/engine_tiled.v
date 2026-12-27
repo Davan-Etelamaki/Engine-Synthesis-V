@@ -267,6 +267,8 @@ fn apply_cond_cutoff_and_tome(prompt string, cond []f32, cond_len int, cutoff &A
 	return merged, mp.merged_len
 }
 
+const stage_prompt_cond_cache_max_entries = 64
+
 struct StagePromptCondCache {
 	schedule []StepPromptEntry
 	fallback string
@@ -308,6 +310,22 @@ fn (mut c StagePromptCondCache) cond_for_step(step int, plan &WorkflowPlan, te D
 	raw, _, raw_len := te.encode_prompt(p, plan.negative_prompt, plan.embeddings)!
 	adj, adj_len := apply_cond_cutoff_and_tome(p, raw, raw_len, &plan.attribute_cutoff,
 		plan.token_merge_ratio)!
+	if c.cond_cache.len >= stage_prompt_cond_cache_max_entries {
+		mut evict_key := ''
+		for k in c.cond_cache.keys() {
+			if k != c.fallback {
+				evict_key = k
+				break
+			}
+		}
+		if evict_key.len == 0 && c.cond_cache.len > 0 {
+			evict_key = c.cond_cache.keys()[0]
+		}
+		if evict_key.len > 0 {
+			c.cond_cache.delete(evict_key)
+			c.len_cache.delete(evict_key)
+		}
+	}
 	c.cond_cache[p] = adj
 	c.len_cache[p] = adj_len
 	return adj, adj_len

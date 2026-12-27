@@ -79,37 +79,6 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 	return p
 }
 
-pub fn (mut p PleTable) close() {
-	p.fp32_hot_mu.lock()
-	if p.fp32_hot_cache != unsafe { nil } {
-		p.fp32_hot_cache.free()
-		p.fp32_hot_cache = unsafe { nil }
-	}
-	p.fp32_hot_mu.unlock()
-	p.vram_hot_mu.lock()
-	p.vram_hot_ptrs.clear()
-	p.vram_hot_order.clear()
-	p.vram_hot_mu.unlock()
-	if p.fitq_backed {
-		p.fitq_rows = []u8{}
-		p.fitq_shard_offsets = []u64{}
-		return
-	}
-	if p.mmap_ptr != unsafe { nil } && p.mmap_len > 0 {
-		trimmed := p.trim_mmap_rss()
-		if trimmed <= 0 {
-			eprintln('[ple_table] WARNING: trim_mmap_rss on ${p.file_path} returned ${trimmed}')
-		}
-		C.munmap(p.mmap_ptr, p.mmap_len)
-		p.mmap_ptr = unsafe { nil }
-		p.mmap_len = 0
-	}
-	if p.file_open {
-		p.fd.close()
-		p.file_open = false
-	}
-}
-
 pub fn (mut pt PleTable) preload_ram() int {
 	if pt.fitq_backed {
 		// FITQ rows are already decoded in memory; nothing to page in.
@@ -567,6 +536,7 @@ pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size in
 	p.vram_hot_ptrs.clear()
 	p.vram_hot_order.clear()
 	p.vram_hot_mu.unlock()
+	p.clear_host_row_caches()
 	if manifest.ple_path.len == 0 {
 		return error('no ngram_embedding.safetensors path in manifest')
 	}

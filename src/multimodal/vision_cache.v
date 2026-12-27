@@ -47,11 +47,13 @@ pub fn new_multimodal_cache(cfg ImagePatchConfig) MultimodalCache {
 	}
 }
 
+const default_multimodal_cache_bytes = u64(512 * 1024 * 1024)
+
 fn (c &MultimodalCache) cache_limit_unlocked() u64 {
 	if c.cfg.sysmem_cache_mb > 0 {
 		return u64(c.cfg.sysmem_cache_mb) * 1024 * 1024
 	}
-	return 0
+	return default_multimodal_cache_bytes
 }
 
 fn (mut c MultimodalCache) remove_raw_entry_unlocked(raw_key string) {
@@ -623,7 +625,7 @@ pub mut:
 pub fn new_vision_encoder_cache(max_entries int, max_bytes u64) VisionEncoderCache {
 	return VisionEncoderCache{
 		max_entries:      if max_entries > 0 { max_entries } else { 64 }
-		max_bytes:        max_bytes
+		max_bytes:        if max_bytes > 0 { max_bytes } else { default_multimodal_cache_bytes }
 		mu:               sync.new_mutex()
 		gate_mu:          sync.new_mutex()
 		entries:          map[string]VisionEncoderCacheEntry{}
@@ -762,7 +764,7 @@ pub fn (mut c VisionEncoderCache) put(content_key_in VisionCacheKey, tok Encoded
 	defer {
 		c.mu.unlock()
 	}
-	if c.max_bytes > 0 && entry_bytes > c.max_bytes {
+	if c.max_bytes == 0 || entry_bytes > c.max_bytes {
 		return false
 	}
 	new_img_hash := tok.img_hash
@@ -845,7 +847,7 @@ pub fn (mut c VisionEncoderCache) ensure_image_tokens_resident(tok EncodedImageT
 			}
 		}
 	}
-	if c.max_bytes > 0 && entry_bytes > c.max_bytes {
+	if c.max_bytes == 0 || entry_bytes > c.max_bytes {
 		return false
 	}
 	if key in c.entries {

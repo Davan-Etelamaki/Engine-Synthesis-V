@@ -113,19 +113,26 @@ pub mut:
 	vram_used_mb        int
 	elastic_vision_ctrl multimodal.ElasticVisionController = multimodal.new_elastic_vision_controller(1024, 4096, 512, 30000)
 	instances           map[string]ModelInstanceEntry
+	instances_order     []string
 	downloads           map[string]HfDownloadJob
+	downloads_order     []string
 	// D1-22: generated image store
-	image_files map[string][]u8
+	image_files       map[string][]u8
+	image_files_order []string
+	image_files_bytes int
 	// D1-23: outbound MCP client hub + tool-media store
 	mcp_servers map[string]McpUpstreamServer
 	tool_media  map[string][]u8
 	// D1-24: engine-ext-v1 host + 400-enum auto-learning
-	extensions      map[string]EngineExtensionEntry
-	learned_400_map map[string][]string
+	extensions        map[string]EngineExtensionEntry
+	learned_400_map   map[string][]string
+	learned_400_order []string
 	// D1-25: live request history + persistent settings + histograms + control planes
-	request_seq       u64
-	request_history   []LiveRequestRecord
-	settings          map[string]string
+	request_seq           u64
+	request_history       [256]LiveRequestRecord
+	request_history_head  int
+	request_history_count int
+	settings              map[string]string
 	ttft_hist_buckets [8]u64
 	ttft_hist_sum     f64
 	ttft_hist_count   u64
@@ -156,6 +163,188 @@ pub fn p3_compat_state() &P3CompatState {
 // ---- D1-25 Histogram & Request Recording ----
 
 const p3_max_tool_media = 128
+const p3_request_history_cap = 256
+const p3_max_image_files = 64
+const p3_max_image_files_bytes = 32 * 1024 * 1024
+const p3_max_instances = 64
+const p3_max_downloads = 128
+const p3_max_learned_400 = 512
+
+fn p3_lru_touch(mut order []string, key string) {
+	mut idx := -1
+	for i, k in order {
+		if k == key {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		order.delete(idx)
+	}
+	order << key
+}
+
+fn (mut s P3CompatState) enforce_caps_locked() {
+	// Reconcile any directly inserted keys into LRU order and enforce hard caps.
+	if s.image_files.len > 0 {
+		mut seen_img := map[string]bool{}
+		mut clean_img := []string{cap: s.image_files.len}
+		for k in s.image_files_order {
+			if k in s.image_files && k !in seen_img {
+				seen_img[k] = true
+				clean_img << k
+			}
+		}
+		if clean_img.len < s.image_files.len {
+			mut missing := []string{}
+			for k, _ in s.image_files {
+				if k !in seen_img {
+					missing << k
+				}
+			}
+			missing.sort()
+			for k in missing {
+				clean_img << k
+			}
+		}
+		s.image_files_order = clean_img
+		mut total_b := 0
+		for _, data in s.image_files {
+			total_b += data.len
+		}
+		s.image_files_bytes = total_b
+		for (s.image_files.len > p3_max_image_files || s.image_files_bytes > p3_max_image_files_bytes)
+			&& s.image_files_order.len > 0 {
+			oldest := s.image_files_order[0]
+			s.image_files_order.delete(0)
+			if old := s.image_files[oldest] {
+				s.image_files_bytes -= old.len
+				if s.image_files_bytes < 0 {
+					s.image_files_bytes = 0
+				}
+				s.image_files.delete(oldest)
+			}
+		}
+	} else {
+		s.image_files_order = []string{}
+		s.image_files_bytes = 0
+	}
+	if s.instances.len > p3_max_instances {
+		mut seen_i := map[string]bool{}
+		mut clean_i := []string{cap: s.instances.len}
+		for k in s.instances_order {
+			if k in s.instances && k !in seen_i {
+				seen_i[k] = true
+				clean_i << k
+			}
+		}
+		if clean_i.len < s.instances.len {
+			mut missing := []string{}
+			for k, _ in s.instances {
+				if k !in seen_i {
+					missing << k
+				}
+			}
+			missing.sort()
+			for k in missing {
+				clean_i << k
+			}
+		}
+		s.instances_order = clean_i
+		for s.instances.len > p3_max_instances && s.instances_order.len > 0 {
+			oldest := s.instances_order[0]
+			s.instances_order.delete(0)
+			s.instances.delete(oldest)
+		}
+	}
+	if s.downloads.len > p3_max_downloads {
+		mut seen_d := map[string]bool{}
+		mut clean_d := []string{cap: s.downloads.len}
+		for k in s.downloads_order {
+			if k in s.downloads && k !in seen_d {
+				seen_d[k] = true
+				clean_d << k
+			}
+		}
+		if clean_d.len < s.downloads.len {
+			mut missing := []string{}
+			for k, _ in s.downloads {
+				if k !in seen_d {
+					missing << k
+				}
+			}
+			missing.sort()
+			for k in missing {
+				clean_d << k
+			}
+		}
+		s.downloads_order = clean_d
+		for s.downloads.len > p3_max_downloads && s.downloads_order.len > 0 {
+			oldest := s.downloads_order[0]
+			s.downloads_order.delete(0)
+			s.downloads.delete(oldest)
+		}
+	}
+	if s.learned_400_map.len > p3_max_learned_400 {
+		mut seen_l := map[string]bool{}
+		mut clean_l := []string{cap: s.learned_400_map.len}
+		for k in s.learned_400_order {
+			if k in s.learned_400_map && k !in seen_l {
+				seen_l[k] = true
+				clean_l << k
+			}
+		}
+		if clean_l.len < s.learned_400_map.len {
+			mut missing := []string{}
+			for k, _ in s.learned_400_map {
+				if k !in seen_l {
+					missing << k
+				}
+			}
+			missing.sort()
+			for k in missing {
+				clean_l << k
+			}
+		}
+		s.learned_400_order = clean_l
+		for s.learned_400_map.len > p3_max_learned_400 && s.learned_400_order.len > 0 {
+			oldest := s.learned_400_order[0]
+			s.learned_400_order.delete(0)
+			s.learned_400_map.delete(oldest)
+		}
+	}
+}
+
+fn (mut s P3CompatState) evict_caches_for_pressure() int {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	evicted := s.image_files.len + s.tool_media.len + s.learned_400_map.len
+	s.image_files.clear()
+	s.image_files_order = []string{}
+	s.image_files_bytes = 0
+	s.tool_media.clear()
+	s.learned_400_map.clear()
+	s.learned_400_order = []string{}
+	return evicted
+}
+
+fn (s &P3CompatState) snapshot_request_history_locked() []LiveRequestRecord {
+	if s.request_history_count <= 0 {
+		return []LiveRequestRecord{}
+	}
+	mut out := []LiveRequestRecord{cap: s.request_history_count}
+	start := if s.request_history_count < p3_request_history_cap {
+		0
+	} else {
+		s.request_history_head
+	}
+	for i in 0 .. s.request_history_count {
+		out << s.request_history[(start + i) % p3_request_history_cap]
+	}
+	return out
+}
 
 const vllm_ttft_bounds = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0]!
 const vllm_tpot_bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]!
@@ -227,9 +416,10 @@ pub fn (mut s P3CompatState) record_live_request(method string, path string, sta
 		latency_ms:   latency_ms
 		timestamp_ms: now_ms
 	}
-	s.request_history << rec
-	if s.request_history.len > 256 {
-		s.request_history = s.request_history[s.request_history.len - 256..].clone()
+	s.request_history[s.request_history_head] = rec
+	s.request_history_head = (s.request_history_head + 1) % p3_request_history_cap
+	if s.request_history_count < p3_request_history_cap {
+		s.request_history_count++
 	}
 }
 
@@ -475,6 +665,7 @@ fn (mut h Handler) handle_p3_instances(req http.Request, instance_id string) htt
 	mut st := p3_compat_state()
 	if req.method == .get {
 		st.mu.@lock()
+		st.enforce_caps_locked()
 		mut items := []string{}
 		mut keys := st.instances.keys()
 		keys.sort()
@@ -523,6 +714,7 @@ fn (mut h Handler) handle_p3_hf_and_download(req http.Request, path string) http
 	if path == '/api/download' {
 		if req.method == .get {
 			st.mu.@lock()
+			st.enforce_caps_locked()
 			mut jobs := []string{}
 			mut keys := st.downloads.keys()
 			keys.sort()
@@ -650,7 +842,11 @@ fn (mut h Handler) handle_p3_images(req http.Request, path string) http.Response
 			return err_resp(.bad_request, 'Invalid image file id', 'invalid_image_id')
 		}
 		st.mu.@lock()
+		st.enforce_caps_locked()
 		data := st.image_files[img_id] or { []u8{} }
+		if data.len > 0 {
+			p3_lru_touch(mut st.image_files_order, img_id)
+		}
 		st.mu.unlock()
 		if data.len == 0 {
 			return err_resp(.not_found, 'Image not found', 'image_not_found')
@@ -848,7 +1044,7 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 				return err_resp(.method_not_allowed, 'GET required on /api/requests', 'method_not_allowed')
 			}
 			st.mu.@lock()
-			recs := st.request_history.clone()
+			recs := st.snapshot_request_history_locked()
 			st.mu.unlock()
 			mut arr := []string{cap: recs.len}
 			for r in recs {
@@ -930,7 +1126,7 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 				raw_limit
 			}
 			st.mu.@lock()
-			recs := st.request_history.clone()
+			recs := st.snapshot_request_history_locked()
 			st.mu.unlock()
 			mut filtered := []LiveRequestRecord{}
 			if since_seq > 0 {

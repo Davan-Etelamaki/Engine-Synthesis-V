@@ -19,6 +19,11 @@ pub const check_loop_heap_alloc = 'loop-heap-alloc'
 pub const check_large_value_param = 'large-value-param'
 pub const check_high_cc_untested = 'high-complexity-untested'
 
+pub const check_unbounded_struct_collection = 'unbounded-struct-collection'
+pub const check_goroutine_spawn_in_hot_path = 'goroutine-spawn-in-hot-path'
+pub const check_unpaired_native_alloc = 'unpaired-native-alloc'
+pub const check_unbounded_cache_zero_limit = 'unbounded-cache-zero-limit'
+
 pub struct CheckDiagnostic {
 pub mut:
 	check_id string
@@ -124,6 +129,10 @@ pub fn new_check_registry(checks_spec string, exclude_spec string) CheckRegistry
 			CheckMeta{ id: check_high_cc_untested, severity: 'advisory', category: 'perf' },
 			CheckMeta{ id: check_cuda_bank_conflict, severity: 'advisory', category: 'perf' },
 			CheckMeta{ id: check_cuda_sw_fp16_mask, severity: 'advisory', category: 'perf' },
+			CheckMeta{ id: check_unbounded_struct_collection, severity: 'error', category: 'memory' },
+			CheckMeta{ id: check_goroutine_spawn_in_hot_path, severity: 'error', category: 'memory' },
+			CheckMeta{ id: check_unpaired_native_alloc, severity: 'error', category: 'memory' },
+			CheckMeta{ id: check_unbounded_cache_zero_limit, severity: 'error', category: 'memory' },
 		]
 		timings_us: map[string]i64{}
 	}
@@ -297,6 +306,12 @@ pub fn collect_filtered_diagnostics(g SolutionGraph, idx &GraphIndex, mut reg Ch
 	}
 	// Cross-file perf checks + CUDA source advisory checks.
 	for d in run_perf_post_checks(g, idx, mut reg) {
+		if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
+			out << d
+		}
+	}
+	// Cross-function memory allocation & leak graph checks.
+	for d in run_memory_post_checks(g, idx, mut reg, lf) {
 		if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
 			out << d
 		}

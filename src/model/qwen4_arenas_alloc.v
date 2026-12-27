@@ -5,6 +5,11 @@ import loader
 
 pub fn (mut m Qwen4ExpModel) close() {
 	m.graph_runner.invalidate_captured()
+	m.tap_sel.clear()
+	m.reordered_experts.clear()
+	m.moe_reorder_counts.clear()
+	m.moe_reorder_steps.clear()
+	m.moe_reorder_applied.clear()
 	if m.kv_host_stage_dev != unsafe { nil } {
 		cuda.free_device(m.kv_host_stage_dev)
 		m.kv_host_stage_dev = unsafe { nil }

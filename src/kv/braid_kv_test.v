@@ -57,6 +57,34 @@ fn test_braid_tier_bandwidth_model() {
 	ml.update_observed(.vram, 4, 10.0)
 	assert ml.dram_bw_bytes_per_us == dram_snap
 	assert ml.ssd_bw_bytes_per_us == ssd_snap
+
+	// Out-of-range ewma_alpha (> 1.0 or <= 0.0) must fall back to 0.2 (kills && -> || mutation).
+	mut ml_hi := braid_bw_from_probe(7000.0, 60.0, 131072.0)
+	ml_hi.ewma_alpha = 2.0
+	mut ml_def := braid_bw_from_probe(7000.0, 60.0, 131072.0)
+	ml_def.ewma_alpha = 0.2
+	obs_elapsed := 15.0 + (4.0 * 131072.0) / 16000.0
+	ml_hi.update_observed(.ram, 4, obs_elapsed)
+	ml_def.update_observed(.ram, 4, obs_elapsed)
+	assert approx_eq(ml_hi.dram_bw_bytes_per_us, ml_def.dram_bw_bytes_per_us, 1e-9)
+
+	mut ml_lo := braid_bw_from_probe(7000.0, 60.0, 131072.0)
+	ml_lo.ewma_alpha = -0.5
+	ml_lo.update_observed(.ram, 4, obs_elapsed)
+	assert approx_eq(ml_lo.dram_bw_bytes_per_us, ml_def.dram_bw_bytes_per_us, 1e-9)
+
+	// Zero bytes_per_block must yield 0 offloaded blocks (kills > -> >= mutation on bytes_per_block).
+	ml_zero := BraidTierBandwidthModel{
+		bytes_per_block: 0.0
+		dram_bw_bytes_per_us: 32000.0
+		dram_alpha_us: 15.0
+		ssd_bw_bytes_per_us: 7000.0
+		ssd_alpha_us: 60.0
+	}
+	mc_z := default_braid_compute_model('ada_sm89')
+	dist_z := [SuffixBucket{ rep_tokens: 128, prob: 1.0 }]
+	lay_z := plan_braid_initial_layout(4096, 16, dist_z, 0.9, mc_z, &ml_zero)
+	assert lay_z.dram_blocks == 0 && lay_z.ssd_blocks == 0
 }
 
 fn test_tool_demand_predictor() {

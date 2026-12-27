@@ -63,7 +63,7 @@ mut:
 	grow_count   int
 }
 
-fn (mut s GpuBufScope) reserve(exact_bytes u64) ! {
+fn (mut s GpuBufScope) reserve(exact_bytes u64, stream cuda.Stream) ! {
 	if exact_bytes == 0 {
 		return
 	}
@@ -78,6 +78,9 @@ fn (mut s GpuBufScope) reserve(exact_bytes u64) ! {
 		if b.offset != 0 {
 			return error('GpuBufScope.reserve: active block is non-empty (offset=${b.offset})')
 		}
+	}
+	if (s.blocks.len > 0 || s.retired.len > 0) && stream != unsafe { nil } {
+		sync_stream_log(stream, 'GpuBufScope.reserve')
 	}
 	s.free_all()
 	new_block := cuda.malloc_device(aligned)!

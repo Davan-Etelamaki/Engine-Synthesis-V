@@ -920,6 +920,13 @@ fn restore_and_free_lycoris_overlays(mut w GpuModelWeights, overlays []LycorisGp
 		ov := overlays[i]
 		if ov.is_first_on_key {
 			w.dense_tensors[ov.key] = ov.orig_dense_buf
+			if cur := w.bf16_cache[ov.key] {
+				if cur.dev_ptr != unsafe { nil }
+					&& (!ov.has_orig_cache || cur.dev_ptr != ov.orig_cache_buf.dev_ptr)
+					&& cur.dev_ptr != ov.merged_dev_ptr {
+					cuda.free_device(cur.dev_ptr)
+				}
+			}
 			if ov.has_orig_cache {
 				w.bf16_cache[ov.key] = ov.orig_cache_buf
 			} else {

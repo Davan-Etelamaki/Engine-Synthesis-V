@@ -181,6 +181,8 @@ fn prefix_edge_key(parent_id int, token_id int) u64 {
 	return (u64(u32(parent_id)) << 32) | u64(u32(token_id))
 }
 
+const prefix_parser_arena_max_nodes = 65536
+
 // step advances from parent_id on token_id, returning a memoized child state_id
 // if already evaluated or invoking advance_fn once on miss.
 pub fn (mut a PrefixParserArena) step(parent_id int, token_id int, advance_fn fn (u64, int) (u64, [4]u64, string)) !int {
@@ -191,6 +193,16 @@ pub fn (mut a PrefixParserArena) step(parent_id int, token_id int, advance_fn fn
 	if ekey in a.edge_index {
 		a.cache_hits++
 		return a.edge_index[ekey]
+	}
+	if a.nodes.len >= prefix_parser_arena_max_nodes {
+		if parent_id == 0 {
+			root := a.nodes[0]
+			a.nodes.clear()
+			a.nodes << root
+			a.edge_index.clear()
+		} else {
+			return error('PrefixParserArena node cap reached (${prefix_parser_arena_max_nodes})')
+		}
 	}
 	parent := a.nodes[parent_id]
 	next_fsm, next_mask, next_key := advance_fn(parent.fsm_state, token_id)
@@ -495,6 +507,10 @@ pub fn new_generational_token_cache(budget GenerationalCacheBudget) Generational
 // seed registers a hot vocabulary entry to be restored after every generational
 // wipe, bounded by budget.max_seed_entries.
 pub fn (mut c GenerationalTokenCache) seed(key string, tokens []u32) bool {
+	if c.budget.max_seed_entries <= 0 {
+		c.seeds.clear()
+		return false
+	}
 	if key !in c.seeds && c.seeds.len >= c.budget.max_seed_entries {
 		return false
 	}
@@ -721,6 +737,9 @@ pub fn new_packed_f16_multivector_batch() PackedF16MultivectorBatch {
 	}
 }
 
+const packed_f16_mv_max_items = 65536
+const packed_f16_mv_max_bytes = 256 * 1024 * 1024
+
 // append_item_f32 converts values (shape [num_tokens, token_dims]) to little-
 // endian F16 and appends them into the shared buffer.
 pub fn (mut b PackedF16MultivectorBatch) append_item_f32(values []f32, num_tokens int, token_dims int) !MultivectorSliceDesc {
@@ -732,6 +751,15 @@ pub fn (mut b PackedF16MultivectorBatch) append_item_f32(values []f32, num_token
 	}
 	byte_offset := b.buffer.len
 	byte_len := values.len * 2
+	if b.descriptors.len >= packed_f16_mv_max_items || byte_offset + byte_len > packed_f16_mv_max_bytes {
+		if b.descriptors.len > packed_f16_mv_max_items {
+			b.descriptors.trim(packed_f16_mv_max_items)
+		}
+		if b.buffer.len > packed_f16_mv_max_bytes {
+			b.buffer.trim(packed_f16_mv_max_bytes)
+		}
+		return error('PackedF16MultivectorBatch capacity exceeded (items=${b.descriptors.len}, bytes=${byte_offset + byte_len})')
+	}
 	for v in values {
 		h := f32_to_f16_bits(v)
 		b.buffer << u8(h & 0xff)

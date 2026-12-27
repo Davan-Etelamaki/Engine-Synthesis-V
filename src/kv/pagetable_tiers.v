@@ -701,6 +701,7 @@ pub fn (mut pt PageTable) demote_to_disk_with_payload(pid int, payload_override 
 	pt.pages[pid].tier = .disk
 	pt.pages[pid].data = []u8{}
 	pt.demotions_to_disk++
+	pt.prune_stale_disk_pages()
 	if pt.xpool_reclaim && pt.pages[pid].ref_count == 0 {
 		pt.reset_page_to_free(pid)
 	}
@@ -731,6 +732,7 @@ pub fn (mut pt PageTable) demote_ram_to_disk(phash u64) !u64 {
 		tok_count: rp.tok_count
 	}
 	pt.demotions_to_disk++
+	pt.prune_stale_disk_pages()
 	return phash
 }
 
@@ -1274,53 +1276,6 @@ pub fn (mut rt RadixTree) evict_value_per_byte_with_checkpoints(need_pages int, 
 
 pub const prefix_ring_slot_bytes = u64(225 * 1024 * 1024 / 10) // 22.5 MiB per double-buffer slot
 
-pub struct PageStamp {
-pub:
-	page    int
-	cookie  u64
-	version u64
-}
-
-pub struct PageProvenanceTable {
-pub mut:
-	next_cookie u64 = 1
-	stamps      map[int]PageStamp
-}
-
-pub fn new_page_provenance_table() PageProvenanceTable {
-	return PageProvenanceTable{
-		next_cookie: 1
-		stamps:      map[int]PageStamp{}
-	}
-}
-
-pub fn (mut t PageProvenanceTable) issue_stamp(page_id int) PageStamp {
-	prev := t.stamps[page_id] or { PageStamp{ page: page_id } }
-	t.next_cookie++
-	st := PageStamp{
-		page:    page_id
-		cookie:  t.next_cookie
-		version: prev.version + 1
-	}
-	t.stamps[page_id] = st
-	return st
-}
-
-pub fn (t &PageProvenanceTable) verify_stamp(st PageStamp) bool {
-	cur := t.stamps[st.page] or { return false }
-	return cur.cookie == st.cookie && cur.version == st.version && cur.cookie != 0
-}
-
-pub fn (mut t PageProvenanceTable) invalidate_page(page_id int) {
-	if prev := t.stamps[page_id] {
-		t.stamps[page_id] = PageStamp{
-			page:    page_id
-			cookie:  0
-			version: prev.version + 1
-		}
-	}
-}
-
 // 128-bit domain-separated prefix digest (two independent 64-bit mixing lanes).
 pub fn prefix_ring_digest128(tokens []u32, salt u64) (u64, u64) {
 	mut h0 := u64(0x6a09e667f3bcc908) ^ salt
@@ -1478,9 +1433,11 @@ pub struct BranchWriteBehindQueue {
 pub mut:
 	next_task_id    u64 = 1
 	pending         []BranchWriteTask
+	pending_bytes   u64
 	cancelled_fence map[u64]bool
 	committed_count u64
 	cancelled_count u64
+	dropped_count   u64
 }
 
 pub fn new_branch_write_behind_queue() BranchWriteBehindQueue {

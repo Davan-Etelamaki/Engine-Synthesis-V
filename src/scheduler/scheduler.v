@@ -386,10 +386,13 @@ pub:
 	radix_cached_pages   int
 	prefix_ram_pages     int
 	prefix_disk_pages    int
-	prefix_ram_hits      u64
-	prefix_disk_hits     u64
-	eager_fallback       bool
-	config_epoch         u64
+	prefix_ram_hits          u64
+	prefix_disk_hits         u64
+	eager_fallback           bool
+	config_epoch             u64
+	active_slot_capacity     int
+	dynamic_slot_scale_ups   u64
+	dynamic_slot_scale_downs u64
 }
 
 pub struct PendingDiskPersist {
@@ -544,6 +547,9 @@ pub mut:
 	prefix_ring_records          map[int]PrefixRingRecord
 	prefix_ring_salt             u64
 	vmm_slabs_reclaimed          u64
+	dynamic_slots                DynamicSlotController
+	on_resize_slots              ?SlotResizeFn
+	sync_cfg_store_on_scale      bool
 }
 
 const counter_slot_steps = 0
@@ -831,6 +837,11 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 		prefix_ring_records: map[int]PrefixRingRecord{}
 		prefix_ring_salt:    u64(0x9e3779b97f4a7c15)
 		prefix_wait_ms:      effective_prefix_wait_ms(i64(cfg.prefix_wait_ms))
+		dynamic_slots:       new_dynamic_slot_controller(slot_cap, DynamicSlotConfig{
+			enabled:             false
+			min_slots:           1
+			warm_baseline_slots: if slot_cap > 0 { slot_cap } else { 4 }
+		})
 	}
 	sched.set_smart_tree_enabled(cfg.spec_tree_enabled)
 	// Cognition policy wiring from live runtime config: FactorSpec drafting is
@@ -1054,7 +1065,7 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 		s.pt.unpin_pages(ev_pages)
 	}
 	for cid in ckpts {
-		s.gdn_milestones.evict_slot(cid)
+		s.evict_gdn_milestone_and_ring(cid)
 	}
 	// Offloaded or still-fenced nodes skipped by evict_lru_with_checkpoints;
 	// unpin any remaining VRAM pages and evict retained GDN milestone slabs before discarding the tree.
@@ -1072,12 +1083,13 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 			}
 		}
 		if node.gdn_checkpoint_id >= 0 {
-			s.gdn_milestones.evict_slot(node.gdn_checkpoint_id)
+			s.evict_gdn_milestone_and_ring(node.gdn_checkpoint_id)
 		}
 	}
 	if remaining_pages.len > 0 {
 		s.pt.unpin_pages(remaining_pages)
 	}
+	s.prefix_ring_records.clear()
 	old_fp := s.radix_tree.model_fp
 	old_lora := s.radix_tree.lora_id
 	old_codec := s.radix_tree.kv_codec
@@ -1268,10 +1280,13 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 		radix_cached_pages:   s.radix_tree.cached_pages()
 		prefix_ram_pages:     s.pt.ram_prefix_pages_count()
 		prefix_disk_pages:    s.pt.disk_prefix_pages_count()
-		prefix_ram_hits:      s.pt.prefix_ram_hits
-		prefix_disk_hits:     s.pt.prefix_disk_hits
-		eager_fallback:       s.recovery.eager_fallback
-		config_epoch:         cfg.epoch
+		prefix_ram_hits:          s.pt.prefix_ram_hits
+		prefix_disk_hits:         s.pt.prefix_disk_hits
+		eager_fallback:           s.recovery.eager_fallback
+		config_epoch:             cfg.epoch
+		active_slot_capacity:     s.active_slot_capacity()
+		dynamic_slot_scale_ups:   s.dynamic_slots.scale_up_events
+		dynamic_slot_scale_downs: s.dynamic_slots.scale_down_events
 	}
 }
 
@@ -1361,5 +1376,8 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_gpu_budget_available_bytes ${if s.gpu_budget_ledger_ready { s.gpu_budget_ledger.available_bytes() } else { u64(0) }}\n')
 	sb.write_string('es_cluster_last_disagg_beneficial ${if s.cluster_ctrl.last_disagg.should_disaggregate { 1 } else { 0 }}\n')
 	sb.write_string('es_ecu_last_pressure_level ${int(s.ecu_sup.last_verdict.pressure)}\n')
+	sb.write_string('es_active_slot_capacity ${m.active_slot_capacity}\n')
+	sb.write_string('es_dynamic_slot_scale_ups_total ${m.dynamic_slot_scale_ups}\n')
+	sb.write_string('es_dynamic_slot_scale_downs_total ${m.dynamic_slot_scale_downs}\n')
 	return sb.str()
 }

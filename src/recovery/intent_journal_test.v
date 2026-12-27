@@ -187,3 +187,38 @@ fn test_intent_journal_reopen_repairs_torn_tail_before_subsequent_append() {
 	assert rep.committed_txs[0].target_key == 'k1'
 	assert rep.committed_txs[1].target_key == 'k2'
 }
+
+fn test_intent_journal_committed_history_cap_across_1500_commits() {
+	path := make_temp_wal_path('cap1500')
+	defer {
+		os.rmdir_all(os.dir(path)) or {}
+	}
+	// First verify in-memory journal cap across 1,600 commits without disk overhead.
+	mut mem_j := new_intent_journal('') or { panic(err) }
+	for i in 0 .. 1600 {
+		tx := mem_j.begin_intent(.state_mutation, 'k_${i}', 'b'.bytes(), 'a'.bytes()) or {
+			panic(err)
+		}
+		mem_j.commit_intent(tx) or { panic(err) }
+		assert mem_j.committed_txs.len <= max_committed_history
+	}
+	assert mem_j.committed_txs.len == max_committed_history
+	assert mem_j.committed_txs[0].target_key == 'k_${1600 - max_committed_history}'
+	assert mem_j.committed_txs[max_committed_history - 1].target_key == 'k_1599'
+
+	// Verify on-disk WAL + compact() keeps both RAM and compacted WAL strictly bounded.
+	mut disk_j := new_intent_journal(path) or { panic(err) }
+	for i in 0 .. max_committed_history + 40 {
+		tx := disk_j.begin_intent(.state_mutation, 'd_${i}', 'b'.bytes(), 'a'.bytes()) or {
+			panic(err)
+		}
+		disk_j.commit_intent(tx) or { panic(err) }
+	}
+	assert disk_j.committed_txs.len == max_committed_history
+	cstats := disk_j.compact() or { panic(err) }
+	assert cstats.kept_committed == max_committed_history
+	rep := recover_intent_journal(path) or { panic(err) }
+	assert rep.committed_txs.len == max_committed_history
+	assert rep.committed_txs[0].target_key == 'd_40'
+	assert rep.committed_txs[max_committed_history - 1].target_key == 'd_${max_committed_history + 39}'
+}

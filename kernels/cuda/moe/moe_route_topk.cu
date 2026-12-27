@@ -47,13 +47,22 @@ struct MoeCublasState {
     cublasHandle_t handle = nullptr;
 };
 
+struct MoeCublasTable {
+    std::mutex mu;
+    MoeCublasState* st = new MoeCublasState[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
+};
+
+static MoeCublasTable& moe_cublas_table() {
+    static MoeCublasTable* tbl = new MoeCublasTable();
+    return *tbl;
+}
+
 static MoeCublasState* moe_cublas_state_stream(cudaStream_t stream) {
-    static std::mutex s_table_mu;
-    static MoeCublasState* st = new MoeCublasState[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) return nullptr;
-    std::lock_guard<std::mutex> lock(s_table_mu);
-    MoeCublasState* base = st + dev * es_internal::kEsMaxStreams;
+    auto& tbl = moe_cublas_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    MoeCublasState* base = tbl.st + dev * es_internal::kEsMaxStreams;
     int free_idx = -1;
     for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
         if (base[i].valid && base[i].stream == stream) return &base[i];
@@ -898,3 +907,35 @@ es_status_t es_moe_topk_with_shared_f32(
 }
 
 }  // extern "C"
+
+namespace es_internal {
+
+void release_moe_route_topk_stream(cudaStream_t s) {
+    if (!s) return;
+    (void)cudaStreamSynchronize(s);
+    cublasHandle_t to_destroy[kEsMaxDevices * kEsMaxStreams];
+    int n_destroy = 0;
+    {
+        auto& tbl = moe_cublas_table();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < kEsMaxDevices; ++dev) {
+            MoeCublasState* base = tbl.st + dev * kEsMaxStreams;
+            for (int i = 0; i < kEsMaxStreams; ++i) {
+                if (base[i].valid && base[i].stream == s) {
+                    std::lock_guard<std::mutex> slock(base[i].mu);
+                    if (base[i].handle && n_destroy < kEsMaxDevices * kEsMaxStreams) {
+                        to_destroy[n_destroy++] = base[i].handle;
+                    }
+                    base[i].handle = nullptr;
+                    base[i].stream = nullptr;
+                    base[i].valid = false;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < n_destroy; ++i) {
+        cublasDestroy(to_destroy[i]);
+    }
+}
+
+}  // namespace es_internal

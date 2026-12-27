@@ -944,6 +944,66 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 	return json_resp(.ok, '{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"ram_budget_mb":${cfg.sysmem_kv_mb},"disk_pages":${disk_pages},"disk_used_bytes":${disk_bytes},"disk_cache_mb":${cfg.disk_cache_mb},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"namespace_hash":"${h.namespace_hash:016x}"}')
 }
 
+const max_slot_saves = 64
+
+fn (mut h Handler) record_slot_save_locked(sid int, encoded_meta string) []int {
+	if sid in h.slot_saves {
+		mut kept := []int{cap: h.slot_saves_order.len}
+		for existing_id in h.slot_saves_order {
+			if existing_id != sid {
+				kept << existing_id
+			}
+		}
+		h.slot_saves_order = kept
+	}
+	h.slot_saves[sid] = encoded_meta
+	h.slot_saves_order << sid
+	mut evicted_snaps := []int{}
+	for h.slot_saves.len > max_slot_saves && h.slot_saves_order.len > 0 {
+		evict_sid := h.slot_saves_order[0]
+		h.slot_saves_order.delete(0)
+		if old_meta := h.slot_saves[evict_sid] {
+			if decoded := decode_slot_save_meta(old_meta) {
+				if decoded.snapshot_id > 0 {
+					evicted_snaps << decoded.snapshot_id
+				}
+			}
+			h.slot_saves.delete(evict_sid)
+		}
+	}
+	for h.slot_saves.len > max_slot_saves {
+		mut keys := h.slot_saves.keys()
+		if keys.len == 0 {
+			break
+		}
+		keys.sort()
+		evict_sid := keys[0]
+		if old_meta := h.slot_saves[evict_sid] {
+			if decoded := decode_slot_save_meta(old_meta) {
+				if decoded.snapshot_id > 0 {
+					evicted_snaps << decoded.snapshot_id
+				}
+			}
+		}
+		h.slot_saves.delete(evict_sid)
+	}
+	return evicted_snaps
+}
+
+fn (mut h Handler) release_evicted_slot_snapshots(snaps []int) {
+	if snaps.len == 0 || h.pt == unsafe { nil } {
+		return
+	}
+	mut pt_ref := h.pt
+	h.run_serialized(fn [mut pt_ref, snaps] () {
+		for snap_id in snaps {
+			if snap_id in pt_ref.snapshots {
+				pt_ref.release_snapshot(snap_id)
+			}
+		}
+	})
+}
+
 fn (mut h Handler) handle_slots_list(req http.Request) http.Response {
 	if req.method != .get {
 		return err_resp(.method_not_allowed, 'GET required on /slots', 'method_not_allowed')
@@ -1164,8 +1224,9 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 				page_hashes: page_hashes
 			})
 			h.mu.@lock()
-			h.slot_saves[sid] = encoded_meta
+			evicted_snaps := h.record_slot_save_locked(sid, encoded_meta)
 			h.mu.unlock()
+			h.release_evicted_slot_snapshots(evicted_snaps)
 			return json_resp(.ok, '{"ok":true,"slot_id":${sid},"action":"save","snapshot_id":${snap_id},"filename":${jstr(safe_fname)},"num_toks":${num_toks},"gdn_slot":${gdn_slot},"gdn_milestone_id":${gdn_milestone_id},"page_count":${page_hashes.len},"disk_persisted":${disk_persisted},"page_hashes":[${hashes_json.join(',')}]}')
 		}
 		'restore' {
@@ -1206,8 +1267,9 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 							page_count:  page_count
 						})
 						h.mu.@lock()
-						h.slot_saves[sid] = encoded_meta
+						evicted_snaps := h.record_slot_save_locked(sid, encoded_meta)
 						h.mu.unlock()
+						h.release_evicted_slot_snapshots(evicted_snaps)
 					}
 				}
 			}
@@ -1241,6 +1303,15 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 			h.mu.@lock()
 			saved_meta := h.slot_saves[sid] or { '' }
 			h.slot_saves.delete(sid)
+			if h.slot_saves_order.len > 0 {
+				mut kept := []int{cap: h.slot_saves_order.len}
+				for existing_id in h.slot_saves_order {
+					if existing_id != sid {
+						kept << existing_id
+					}
+				}
+				h.slot_saves_order = kept
+			}
 			h.mu.unlock()
 			mut snap_id := 0
 			mut fname := ''

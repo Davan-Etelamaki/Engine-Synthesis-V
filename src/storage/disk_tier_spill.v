@@ -103,6 +103,10 @@ pub:
 	format            SpillFormat = .q4state
 }
 
+pub const spill_vault_default_max_sessions = 1024
+pub const spill_vault_default_max_blocks = 8192
+pub const spill_vault_default_max_block_bytes = u64(256 * 1024 * 1024)
+
 pub struct SessionSpillVault {
 pub:
 	dir            string
@@ -112,6 +116,12 @@ pub mut:
 	block_sha         map[u64][32]u8 // full SHA-256 digest to guard against 64-bit hash collisions
 	block_lens        map[u64]int
 	sessions          map[string]SessionSpillRecord
+	max_sessions      int = spill_vault_default_max_sessions
+	max_blocks        int = spill_vault_default_max_blocks
+	max_block_bytes   u64 = spill_vault_default_max_block_bytes
+	block_store_bytes u64
+	session_order     []string
+	block_order       []u64
 	ephemeral_spill   &UnlinkedKvSpillStore = unsafe { nil }
 	packed_index      PackedSortedIndex101
 	residency         ParkableResidencyMachine = new_parkable_residency_machine(ResidencyPolicy{
@@ -128,13 +138,109 @@ pub mut:
 
 pub fn new_session_spill_vault(dir string) SessionSpillVault {
 	return SessionSpillVault{
-		dir:            dir
-		default_format: .q4state
-		block_store:    map[u64][]u8{}
-		block_sha:      map[u64][32]u8{}
-		block_lens:     map[u64]int{}
-		sessions:       map[string]SessionSpillRecord{}
+		dir:             dir
+		default_format:  .q4state
+		block_store:     map[u64][]u8{}
+		block_sha:       map[u64][32]u8{}
+		block_lens:      map[u64]int{}
+		sessions:        map[string]SessionSpillRecord{}
+		max_sessions:    spill_vault_default_max_sessions
+		max_blocks:      spill_vault_default_max_blocks
+		max_block_bytes: spill_vault_default_max_block_bytes
+		session_order:   []string{}
+		block_order:     []u64{}
 	}
+}
+
+fn (mut v SessionSpillVault) evict_block_locked(h u64) {
+	if old_comp := v.block_store[h] {
+		if old_len := v.block_lens[h] {
+			pk := make_spill_packed_key(h, old_len)
+			if v.has_packed_block_key(pk) {
+				_ = v.packed_index.apply_symdiff_atomic([pk]) or { v.packed_index.len }
+			}
+		}
+		sz := u64(old_comp.len)
+		v.block_store_bytes = if v.block_store_bytes >= sz {
+			v.block_store_bytes - sz
+		} else {
+			0
+		}
+		v.block_store.delete(h)
+		v.block_sha.delete(h)
+		v.block_lens.delete(h)
+		_ = v.residency.unregister(h)
+	}
+}
+
+fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) {
+	eff_max_blocks := if v.max_blocks > 0 { v.max_blocks } else { spill_vault_default_max_blocks }
+	eff_max_bytes := if v.max_block_bytes > 0 {
+		v.max_block_bytes
+	} else {
+		spill_vault_default_max_block_bytes
+	}
+	mut drop_n := 0
+	for (v.block_store.len >= eff_max_blocks
+		|| (v.block_store_bytes + incoming_bytes > eff_max_bytes && v.block_store.len > 0))
+		&& drop_n < v.block_order.len {
+		old_h := v.block_order[drop_n]
+		drop_n++
+		v.evict_block_locked(old_h)
+	}
+	if drop_n >= v.block_order.len {
+		v.block_order.clear()
+	} else if drop_n > 0 {
+		v.block_order = v.block_order[drop_n..].clone()
+	}
+	for v.block_store.len >= eff_max_blocks
+		|| (v.block_store_bytes + incoming_bytes > eff_max_bytes && v.block_store.len > 0) {
+		mut victim := u64(0)
+		mut found := false
+		for k, _ in v.block_store {
+			victim = k
+			found = true
+			break
+		}
+		if !found {
+			break
+		}
+		v.evict_block_locked(victim)
+	}
+}
+
+fn (mut v SessionSpillVault) record_session_bounded(sid string, rec SessionSpillRecord) {
+	eff_max_sessions := if v.max_sessions > 0 {
+		v.max_sessions
+	} else {
+		spill_vault_default_max_sessions
+	}
+	if sid !in v.sessions {
+		mut drop_n := 0
+		for v.sessions.len >= eff_max_sessions && drop_n < v.session_order.len {
+			old_sid := v.session_order[drop_n]
+			drop_n++
+			v.sessions.delete(old_sid)
+		}
+		if drop_n >= v.session_order.len {
+			v.session_order.clear()
+		} else if drop_n > 0 {
+			v.session_order = v.session_order[drop_n..].clone()
+		}
+		for v.sessions.len >= eff_max_sessions {
+			mut victim := ''
+			for k, _ in v.sessions {
+				victim = k
+				break
+			}
+			if victim.len == 0 {
+				break
+			}
+			v.sessions.delete(victim)
+		}
+		v.session_order << sid
+	}
+	v.sessions[sid] = rec
 }
 
 @[inline]
@@ -211,9 +317,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 		if sweep.evicted > 0 {
 			for ev_id, _ in v.residency.evicted_ids.clone() {
 				if v.residency.unregister(ev_id) {
-					v.block_store.delete(ev_id)
-					v.block_sha.delete(ev_id)
-					v.block_lens.delete(ev_id)
+					v.evict_block_locked(ev_id)
 				}
 			}
 		}
@@ -242,9 +346,12 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 			}
 		} else {
 			comp := spill_compress_rle(blk)
+			v.enforce_block_caps(u64(comp.len))
 			v.block_store[h] = comp
 			v.block_sha[h] = full_sha
 			v.block_lens[h] = blk.len
+			v.block_store_bytes += u64(comp.len)
+			v.block_order << h
 			v.index_packed_block_key(pk)
 			if blk.len > 0 {
 				v.residency_tick++
@@ -277,7 +384,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 		dedup_hits:        dedup_hits
 		format:            fmt
 	}
-	v.sessions[inp.session_id] = rec
+	v.record_session_bounded(inp.session_id, rec)
 	v.spilled++
 	if v.dir.len > 0 && os.is_dir(v.dir) && is_safe_spill_id(inp.session_id)
 		&& inp.model_fingerprint.len > 0 && inp.blocks.len > 0 {

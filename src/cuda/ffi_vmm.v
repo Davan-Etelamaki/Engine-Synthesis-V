@@ -1,7 +1,11 @@
 module cuda
 
+import sync
+
 #flag linux -ldl
 #include <dlfcn.h>
+
+fn C.dlclose(handle voidptr) int
 
 // CUDA Driver Virtual Memory Management (VMM) FFI loaded dynamically via
 // dlopen("libcuda.so.1") / dlsym so non-driver hosts link and build cleanly.
@@ -52,12 +56,38 @@ struct VmmDriverApi {
 	import_handle voidptr
 }
 
+struct VmmDriverApiCache {
+mut:
+	mu        &sync.Mutex = sync.new_mutex()
+	loaded    bool
+	available bool
+	handle    voidptr
+	api       VmmDriverApi
+}
+
+const g_vmm_api_cache = &VmmDriverApiCache{
+	mu: sync.new_mutex()
+}
+
 fn vmm_load_api() ?VmmDriverApi {
+	mut cache := unsafe { g_vmm_api_cache }
+	cache.mu.lock()
+	defer {
+		cache.mu.unlock()
+	}
+	if cache.loaded {
+		if cache.available {
+			return cache.api
+		}
+		return none
+	}
 	mut h := C.dlopen(c'libcuda.so.1', vmm_rtld_lazy | vmm_rtld_local | vmm_rtld_noload)
 	if h == unsafe { nil } {
 		h = C.dlopen(c'libcuda.so.1', vmm_rtld_lazy | vmm_rtld_local)
 	}
 	if h == unsafe { nil } {
+		cache.loaded = true
+		cache.available = false
 		return none
 	}
 	api := VmmDriverApi{
@@ -76,8 +106,15 @@ fn vmm_load_api() ?VmmDriverApi {
 		|| api.granularity == unsafe { nil } || api.create_phys == unsafe { nil }
 		|| api.map_chunk == unsafe { nil } || api.set_access == unsafe { nil }
 		|| api.unmap_chunk == unsafe { nil } || api.release_phys == unsafe { nil } {
+		C.dlclose(h)
+		cache.loaded = true
+		cache.available = false
 		return none
 	}
+	cache.handle = h
+	cache.api = api
+	cache.loaded = true
+	cache.available = true
 	return api
 }
 
@@ -160,7 +197,16 @@ pub fn vmm_map_chunk(va u64, size u64, handle u64, device int) int {
 		flags:    cu_mem_access_flags_prot_readwrite
 	}
 	f_acc := unsafe { FnCuMemSetAccess(api.set_access) }
-	return f_acc(va, size, &desc, 1)
+	rc_acc := f_acc(va, size, &desc, 1)
+	if rc_acc != 0 {
+		f_unmap := unsafe { FnCuMemUnmap(api.unmap_chunk) }
+		rc_unmap := f_unmap(va, size)
+		if rc_unmap != 0 {
+			eprintln('[cuda.vmm] rollback cuMemUnmap failed rc=${rc_unmap}')
+		}
+		return rc_acc
+	}
+	return 0
 }
 
 pub fn vmm_unmap_chunk(va u64, size u64) int {

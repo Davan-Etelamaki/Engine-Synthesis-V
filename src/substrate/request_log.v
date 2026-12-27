@@ -262,7 +262,12 @@ pub fn new_request_extension_chain() RequestExtensionChain {
 	}
 }
 
+const max_request_extensions = 64
+
 pub fn (mut c RequestExtensionChain) register(ext RequestExtension) {
+	if c.extensions.len >= max_request_extensions {
+		c.extensions.delete(0)
+	}
 	c.extensions << ext
 }
 

@@ -76,3 +76,37 @@ fn test_ensure_nc_scratch_d_positions_nil_guard() {
 	m_nil.ensure_nc_scratch(1) or { failed = true }
 	assert failed, 'expected ensure_nc_scratch to attempt device allocation when d_positions is nil'
 }
+
+fn test_resize_nemochonk_slots_bidirectional_grow_and_shrink_respects_live_slots() {
+	mut m := make_prepopulated_nc_model()
+	m.resize_nemochonk_slots(12) or { panic('grow 2 -> 12 failed: ${err}') }
+	assert m.nc.max_slots == 12
+	assert m.nc.dsa_kv_lens.len == 12
+	assert m.nc.dsa_k_cache.len == 12
+
+	// Mark slot 5 as live (holding KV tokens); shrinking to 3 must stop at 6.
+	m.nc.dsa_kv_lens[5] = 42
+	m.resize_nemochonk_slots(3) or { panic('shrink 12 -> 3 with live slot 5 failed: ${err}') }
+	assert m.nc.max_slots == 6
+	assert m.nc.dsa_kv_lens.len == 6
+	assert m.nc.dsa_kv_lens[5] == 42
+
+	// Once slot 5 is cleared, shrinking to 4 succeeds cleanly via both resize_nemochonk_slots and shrink_nemochonk_slots.
+	m.nc.dsa_kv_lens[5] = 0
+	m.resize_nemochonk_slots(4) or { panic('shrink 6 -> 4 failed: ${err}') }
+	assert m.nc.max_slots == 4
+	assert m.nc.dsa_kv_lens.len == 4
+	assert m.nc.dsa_k_cache.len == 4
+	assert m.cfg.max_batch_size == 4
+
+	// Direct shrink_nemochonk_slots and clamp_nemochonk_boot_slots coverage.
+	shrunk := m.shrink_nemochonk_slots(2) or { panic('shrink_nemochonk_slots 4 -> 2 failed: ${err}') }
+	assert shrunk == 2
+	assert m.nc.max_slots == 2
+	m.resize_nemochonk_slots(10) or { panic('grow 2 -> 10 failed: ${err}') }
+	m.cfg.max_batch_size = 10
+	clamped := m.clamp_nemochonk_boot_slots(6) or { panic('clamp_nemochonk_boot_slots 10 -> 6 failed: ${err}') }
+	assert clamped == 6
+	assert m.nc.max_slots == 6
+	assert m.cfg.max_batch_size == 6
+}

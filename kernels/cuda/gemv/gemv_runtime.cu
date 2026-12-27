@@ -1,5 +1,6 @@
 #include "gemv/gemv_common.cuh"
 #include "gemv/gemv_wide_common.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <atomic>
 #include <cublasLt.h>
 #include <dlfcn.h>
@@ -1404,11 +1405,16 @@ cudaError_t es_exl3_launch_had128_absmax(
 
 void release_diff_graph_ops_stream(cudaStream_t s);
 void release_diff_conv_vae_stream(cudaStream_t s);
+void release_l2_persist_stream(cudaStream_t s);
+void release_gr_mix_runtime_stream(cudaStream_t s);
 void release_gr_mix_prefill_stream(cudaStream_t s);
 void release_moe_route_decode_stream(cudaStream_t s);
+void release_moe_route_topk_stream(cudaStream_t s);
+void release_nc_ops_stream(cudaStream_t s);
 void release_lm_head_screen_stream(cudaStream_t s);
 void release_gemv_exl3_dual_stream(cudaStream_t s);
 void release_gemv_exl3_qkv_stream(cudaStream_t s);
+void release_gemv_exl3_nvfp4_stream(cudaStream_t s);
 
 }  // namespace es_internal
 
@@ -1419,12 +1425,18 @@ extern "C" void es_cublas_release_stream(es_stream_t stream) {
     (void)cudaStreamSynchronize(s);
     es_internal::release_diff_graph_ops_stream(s);
     es_internal::release_diff_conv_vae_stream(s);
+    es_internal::release_l2_persist_stream(s);
+    es_internal::release_gr_mix_runtime_stream(s);
     es_internal::release_gr_mix_prefill_stream(s);
     es_internal::release_moe_route_decode_stream(s);
+    es_internal::release_moe_route_topk_stream(s);
+    es_internal::release_nc_ops_stream(s);
     es_internal::release_lm_head_screen_stream(s);
     es_internal::release_gemv_exl3_dual_stream(s);
     es_internal::release_gemv_exl3_qkv_stream(s);
+    es_internal::release_gemv_exl3_nvfp4_stream(s);
     es_internal::release_gemv_stream_slots(s);
+    es_internal::es_run_stream_cleanups(s);
     cublasHandle_t to_destroy[es_internal::ES_MAX_CUBLAS_STREAM_HANDLES];
     int n_destroy = 0;
     {

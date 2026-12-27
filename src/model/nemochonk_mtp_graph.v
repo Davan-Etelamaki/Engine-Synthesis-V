@@ -8,22 +8,66 @@ const nc_mtp_graph_max_depth = 8
 const nc_mtp_shortlist_max_blocks = 256
 
 fn (mut m Qwen4ExpModel) ensure_nc_mtp_graph_buffers() ! {
+	mut new_out := unsafe { nil }
+	mut new_meta := unsafe { nil }
+	mut new_pout := unsafe { nil }
+	mut new_sl_vals := unsafe { nil }
+	mut new_sl_ids := unsafe { nil }
+	mut committed := false
+	defer {
+		if !committed {
+			m.invalidate_nc_graphs_before_free('ensure_nc_mtp_graph_buffers_rollback') or {
+				m.graph_runner.invalidate_captured()
+			}
+			if new_sl_ids != unsafe { nil } {
+				cuda.free_device(new_sl_ids)
+			}
+			if new_sl_vals != unsafe { nil } {
+				cuda.free_device(new_sl_vals)
+			}
+			if new_pout != unsafe { nil } {
+				cuda.free_host_pinned(new_pout)
+			}
+			if new_meta != unsafe { nil } {
+				cuda.free_host_pinned(new_meta)
+			}
+			if new_out != unsafe { nil } {
+				cuda.free_device(new_out)
+			}
+		}
+	}
 	if m.nc.d_mtp_out_ids == unsafe { nil } {
-		m.nc.d_mtp_out_ids = unsafe { &i32(cuda.malloc_device(u64(nc_mtp_graph_max_depth) * 4)!) }
+		new_out = cuda.malloc_device(u64(nc_mtp_graph_max_depth) * 4)!
 	}
 	if m.nc.h_pinned_mtp_meta == unsafe { nil } {
 		// Layout: [tok0, sid, pos_0 .. pos_{max_depth-1}]
-		m.nc.h_pinned_mtp_meta = unsafe { &i32(cuda.malloc_host_pinned(u64(2 + nc_mtp_graph_max_depth) * 4)!) }
+		new_meta = cuda.malloc_host_pinned(u64(2 + nc_mtp_graph_max_depth) * 4)!
 	}
 	if m.nc.h_pinned_mtp_out == unsafe { nil } {
-		m.nc.h_pinned_mtp_out = unsafe { &i32(cuda.malloc_host_pinned(u64(nc_mtp_graph_max_depth) * 4)!) }
+		new_pout = cuda.malloc_host_pinned(u64(nc_mtp_graph_max_depth) * 4)!
 	}
 	if m.nc.d_mtp_sl_vals == unsafe { nil } {
-		m.nc.d_mtp_sl_vals = unsafe { &f32(cuda.malloc_device(u64(nc_mtp_shortlist_max_blocks) * 4)!) }
+		new_sl_vals = cuda.malloc_device(u64(nc_mtp_shortlist_max_blocks) * 4)!
 	}
 	if m.nc.d_mtp_sl_ids == unsafe { nil } {
-		m.nc.d_mtp_sl_ids = unsafe { &i32(cuda.malloc_device(u64(nc_mtp_shortlist_max_blocks) * 4)!) }
+		new_sl_ids = cuda.malloc_device(u64(nc_mtp_shortlist_max_blocks) * 4)!
 	}
+	if new_out != unsafe { nil } {
+		m.nc.d_mtp_out_ids = unsafe { &i32(new_out) }
+	}
+	if new_meta != unsafe { nil } {
+		m.nc.h_pinned_mtp_meta = unsafe { &i32(new_meta) }
+	}
+	if new_pout != unsafe { nil } {
+		m.nc.h_pinned_mtp_out = unsafe { &i32(new_pout) }
+	}
+	if new_sl_vals != unsafe { nil } {
+		m.nc.d_mtp_sl_vals = unsafe { &f32(new_sl_vals) }
+	}
+	if new_sl_ids != unsafe { nil } {
+		m.nc.d_mtp_sl_ids = unsafe { &i32(new_sl_ids) }
+	}
+	committed = true
 }
 
 fn (mut m Qwen4ExpModel) invalidate_nc_mtp_graph() {

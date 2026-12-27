@@ -959,6 +959,7 @@ struct MoeNvfp4PinnedHost {
 constexpr int MOE_NVFP4_AUX_STREAMS = 4;
 
 struct MoeNvfp4HostState {
+    std::mutex mu;
     MoeNvfp4PinnedHost* pinned = nullptr;
     cudaEvent_t counts_ev = nullptr;
     cudaEvent_t h2d_ev = nullptr;
@@ -969,29 +970,32 @@ struct MoeNvfp4HostState {
     bool aux_ready = false;
 
     bool ensure_init() {
-        if (!pinned) {
-            if (cudaHostAlloc((void**)&pinned, sizeof(MoeNvfp4PinnedHost), cudaHostAllocDefault) != cudaSuccess) {
-                pinned = nullptr;
-                return false;
-            }
+        std::lock_guard<std::mutex> lock(mu);
+        if (!pinned && cudaHostAlloc((void**)&pinned, sizeof(MoeNvfp4PinnedHost), cudaHostAllocDefault) != cudaSuccess) {
+            pinned = nullptr;
+            return false;
         }
-        if (!counts_ev) {
-            if (cudaEventCreateWithFlags(&counts_ev, cudaEventDisableTiming) != cudaSuccess) {
-                counts_ev = nullptr;
-                return false;
-            }
+        if (!counts_ev && cudaEventCreateWithFlags(&counts_ev, cudaEventDisableTiming) != cudaSuccess) {
+            counts_ev = nullptr;
+            return false;
         }
-        if (!h2d_ev) {
-            if (cudaEventCreateWithFlags(&h2d_ev, cudaEventDisableTiming) != cudaSuccess) {
-                h2d_ev = nullptr;
-                return false;
-            }
+        if (!h2d_ev && cudaEventCreateWithFlags(&h2d_ev, cudaEventDisableTiming) != cudaSuccess) {
+            h2d_ev = nullptr;
+            return false;
         }
         if (!aux_ready) {
             bool ok = (cudaEventCreateWithFlags(&fanout_start_ev, cudaEventDisableTiming) == cudaSuccess);
             for (int i = 0; i < MOE_NVFP4_AUX_STREAMS && ok; ++i) {
                 ok = (cudaStreamCreateWithFlags(&aux_streams[i], cudaStreamNonBlocking) == cudaSuccess) &&
                      (cudaEventCreateWithFlags(&fanout_done_ev[i], cudaEventDisableTiming) == cudaSuccess);
+            }
+            if (!ok) {
+                if (fanout_start_ev) { (void)cudaEventDestroy(fanout_start_ev); fanout_start_ev = nullptr; }
+                for (int i = 0; i < MOE_NVFP4_AUX_STREAMS; ++i) {
+                    if (fanout_done_ev[i]) { (void)cudaEventDestroy(fanout_done_ev[i]); fanout_done_ev[i] = nullptr; }
+                    if (aux_streams[i]) { (void)cudaStreamDestroy(aux_streams[i]); aux_streams[i] = nullptr; }
+                }
+                (void)cudaGetLastError();
             }
             aux_ready = ok;
         }

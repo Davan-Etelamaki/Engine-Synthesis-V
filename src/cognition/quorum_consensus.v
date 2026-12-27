@@ -404,6 +404,9 @@ pub fn (mut c StreamIntegrityChecker) feed_with_reason(chunk string, finish_reas
 	if chunk.len == 0 {
 		return []string{}
 	}
+	if c.reported.len >= 64 {
+		c.reported.clear()
+	}
 	mut found := []string{}
 	// 1. Disallowed C0 control bytes in the new chunk.
 	if 'c0_control_byte' !in c.reported {

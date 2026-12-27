@@ -151,6 +151,22 @@ pub fn (mut c ExpertCacheTracker) record_and_ensure_resident(layer int, expert i
 	e.vram_slot = slot
 	c.entries[key] = e
 	c.slot_to_key[slot] = key
+	max_tracked := if c.max_vram_slots * 8 > 4096 { c.max_vram_slots * 8 } else { 4096 }
+	if c.entries.len > max_tracked {
+		mut prune_key := u64(0)
+		mut prune_found := false
+		mut prune_step := u64(0xffffffffffffffff)
+		for k, ce in c.entries {
+			if !ce.resident && (!prune_found || ce.last_step < prune_step) {
+				prune_step = ce.last_step
+				prune_key = k
+				prune_found = true
+			}
+		}
+		if prune_found {
+			c.entries.delete(prune_key)
+		}
+	}
 	return slot, false, evicted
 }
 
@@ -508,6 +524,22 @@ pub fn (mut b MoeManagedExpertBank) access_expert(layer int, expert int) Managed
 		}
 	}
 	b.entries[key] = e
+	max_tracked := if b.cfg.hot_pin_budget * 8 > 4096 { b.cfg.hot_pin_budget * 8 } else { 4096 }
+	if b.entries.len > max_tracked {
+		mut prune_key := u64(0)
+		mut prune_found := false
+		mut prune_step := u64(0xffffffffffffffff)
+		for k, be in b.entries {
+			if be.location != .gpu_pinned && (!prune_found || be.last_step < prune_step) {
+				prune_step = be.last_step
+				prune_key = k
+				prune_found = true
+			}
+		}
+		if prune_found {
+			b.entries.delete(prune_key)
+		}
+	}
 	return e.location
 }
 

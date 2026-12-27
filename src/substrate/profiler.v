@@ -105,6 +105,7 @@ pub fn (mut t NvtxTracer) close() {
 	t.fn_push = unsafe { nil }
 	t.fn_pop = unsafe { nil }
 	t.lib_loaded = false
+	t.events.clear()
 }
 
 pub struct StageTimingStat {

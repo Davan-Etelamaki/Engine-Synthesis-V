@@ -422,9 +422,10 @@ fn (mut m Qwen4ExpModel) ensure_taps() {
 	if sel == 'all' {
 		m.tap_all = true
 	} else {
+		m.tap_sel.clear()
 		for pat in sel.split(',') {
 			p := pat.trim_space()
-			if p.len > 0 {
+			if p.len > 0 && m.tap_sel.len < 256 {
 				m.tap_sel << p
 			}
 		}

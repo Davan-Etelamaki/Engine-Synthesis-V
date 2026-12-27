@@ -595,6 +595,14 @@ pub fn free_gpu_weights(mut w GpuModelWeights) {
 			cuda.free_device(layer.svh)
 		}
 	}
+	mut dense_ptrs := map[u64]bool{}
+	if w.svdquant_layers.len > 0 {
+		for _, buf in w.dense_tensors {
+			if buf.dev_ptr != unsafe { nil } {
+				dense_ptrs[u64(buf.dev_ptr)] = true
+			}
+		}
+	}
 	for _, layer in w.svdquant_layers {
 		if layer.owns_buffers {
 			if layer.w_packed != unsafe { nil } {
@@ -605,6 +613,12 @@ pub fn free_gpu_weights(mut w GpuModelWeights) {
 			}
 			if layer.w_zero != unsafe { nil } {
 				cuda.free_device(voidptr(layer.w_zero))
+			}
+			for aux_ptr in [layer.l1_bf16, layer.l2_bf16, layer.bias_bf16] {
+				if aux_ptr != unsafe { nil } && !dense_ptrs[u64(aux_ptr)] {
+					dense_ptrs[u64(aux_ptr)] = true
+					cuda.free_device(aux_ptr)
+				}
 			}
 		}
 	}

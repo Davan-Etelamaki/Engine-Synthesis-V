@@ -416,6 +416,9 @@ pub fn (mut s SteeringRuntime) calibrate_direction(layer_idx int, reg_eps f32, a
 		}
 	}
 	if !replaced {
+		if s.abliteration.len >= 256 {
+			s.abliteration.delete(0)
+		}
 		s.abliteration << ab
 	}
 	s.enabled = true

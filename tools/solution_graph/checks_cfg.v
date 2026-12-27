@@ -6,11 +6,20 @@ import v.flat
 // Per-function intraprocedural CFG & def-use state tracked during the single AST walk.
 struct FnCheckState {
 mut:
-	loop_depth  int
-	params      map[string]int
-	param_types map[string]string
-	local_defs  map[string]int
-	reads       map[string]bool
+	loop_depth                  int
+	defer_depth                 int
+	or_block_depth              int
+	propagate_depth             int
+	in_cache_fn                 bool
+	pos_limit_depth             int
+	pos_limit_guard_line        int
+	pos_limit_guard_name        string
+	has_zero_limit_early_return bool
+	uncond_insert_line          int
+	params                      map[string]int
+	param_types                 map[string]string
+	local_defs                  map[string]int
+	reads                       map[string]bool
 }
 
 fn is_cleanup_call_name(name string) bool {
@@ -251,6 +260,9 @@ fn (mut ctx ExtractCtx) run_node_checks(node &flat.Node) {
 		}
 		.array_init, .map_init, .string_interp {
 			ctx.check_perf_loop_node(node)
+		}
+		.spawn_expr {
+			ctx.check_memory_spawn_node(node)
 		}
 		else {}
 	}

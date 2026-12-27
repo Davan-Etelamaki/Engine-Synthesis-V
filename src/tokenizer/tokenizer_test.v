@@ -35,7 +35,11 @@ fn test_bpe_id_pair_merges_and_readonly_cache_and_added_tokens() {
 	// encode_readonly populates shared_cache and matches encode.
 	ids_ro := tok.encode_readonly('abc')
 	assert ids_ro == ids_mut
-	assert 'abc' in tok.shared_cache.items
+	cached_abc := tok.shared_cache.get_word_sharded('abc') or {
+		assert false, 'expected abc in sharded shared_cache'
+		[]u32{}
+	}
+	assert cached_abc == ids_mut
 
 	// next_added_candidate does NOT slice normal `<` when no added token matches!
 	ids_lt := tok.encode_readonly('a<b<think>abc</think>')
@@ -842,4 +846,80 @@ fn test_bpe_incomplete_byte_vocab_and_hex_fallback() {
 	}
 	tok_full := new_bpe_tokenizer(full_vocab, []string{}, map[string]u32{})
 	assert tok_full.missing_byte_count == 0
+}
+
+fn test_bpe_segment_cache_32mib_byte_cap_and_o1_eviction() {
+	mut vocab := map[string]u32{}
+	for b_int := 0; b_int < 256; b_int++ {
+		vocab[gpt2_byte_to_rune[b_int].str()] = u32(b_int)
+	}
+	mut tok := new_bpe_tokenizer(vocab, []string{}, map[string]u32{})
+
+	// Oversized individual segment (> 16384 bytes) is rejected from segment_cache.
+	huge_seg := 'a'.repeat(bpe_segment_cache_max_item_bytes + 1)
+	tok.put_segment_cache(huge_seg, [u32(1), 2, 3])
+	assert huge_seg !in tok.segment_cache
+	assert tok.segment_cache_bytes == 0
+
+	// Insert 1,600 unique 16 KiB segments with 4,096 token IDs each (~32 KiB/entry -> ~50 MiB total).
+	// Total cached bytes must strictly stay <= 32 MiB (bpe_segment_cache_max_bytes).
+	pad := 'x'.repeat(16000)
+	ids_4k := []u32{len: 4096, init: u32(index)}
+	for i in 0 .. 1600 {
+		seg := 'seg_${i:05d}_${pad}'
+		tok.put_segment_cache(seg, ids_4k)
+		assert tok.segment_cache_bytes <= bpe_segment_cache_max_bytes
+		assert tok.segment_cache.len <= bpe_segment_cache_max
+	}
+	assert tok.segment_cache_bytes > 0
+	assert tok.segment_cache_bytes <= bpe_segment_cache_max_bytes
+	assert tok.segment_cache.len < 1600
+	// Oldest segment evicted; newest segment retained.
+	assert 'seg_00000_${pad}' !in tok.segment_cache
+	assert 'seg_01599_${pad}' in tok.segment_cache
+	// Re-inserting an existing key updates byte tracking cleanly without exceeding cap.
+	tok.put_segment_cache('seg_01599_${pad}', [u32(7)])
+	assert tok.segment_cache_bytes <= bpe_segment_cache_max_bytes
+	assert tok.segment_cache['seg_01599_${pad}'] == [u32(7)]
+}
+
+fn test_short_pretoken_cache_caps_and_spill_overwrite_reuse() {
+	mut c := new_short_pretoken_cache(8)
+	c.max_entries = 16
+	c.max_arena_len = 64
+
+	// Spill entry (6 tokens > 4 inline) overwrites in-place without growing token_arena.
+	spill_a := [u32(1), 2, 3, 4, 5, 6]
+	spill_b := [u32(10), 20, 30, 40, 50, 60]
+	assert c.put_str('spillkey', spill_a)
+	arena_after_first := c.token_arena.len
+	assert arena_after_first == 6
+	for _ in 0 .. 50 {
+		assert c.put_str('spillkey', spill_b)
+	}
+	assert c.token_arena.len == arena_after_first
+	got := c.get_str('spillkey') or {
+		assert false, 'expected spillkey hit'
+		[]u32{}
+	}
+	assert got == spill_b
+
+	// Arena cap prevents unbounded spill growth across distinct keys.
+	mut spill_inserted := 0
+	for i in 0 .. 30 {
+		k := 'sp_${i:02d}'
+		if c.put_str(k, spill_a) {
+			spill_inserted++
+		}
+	}
+	assert c.token_arena.len <= c.max_arena_len
+	assert spill_inserted <= 10
+
+	// max_entries cap prevents unbounded entry count across inline keys.
+	mut c2 := new_short_pretoken_cache(8)
+	c2.max_entries = 12
+	for i in 0 .. 40 {
+		_ = c2.put_str('k_${i:02d}', [u32(i + 1)])
+	}
+	assert c2.count == 12
 }

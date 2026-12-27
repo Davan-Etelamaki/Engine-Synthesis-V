@@ -122,6 +122,13 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 	} else {
 		[]string{}
 	}
+	mut alloc_ptr := voidptr(unsafe { nil })
+	mut committed := false
+	defer {
+		if !committed && alloc_ptr != unsafe { nil } {
+			cuda.free_device(alloc_ptr)
+		}
+	}
 	for key in cands {
 		if sc := ws.dense_tensors[key] {
 			dt := sc.dtype.trim_space().to_upper()
@@ -146,8 +153,8 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 				}
 				if cache_key.len > 0 {
 					s_ptr := cuda.malloc_device(scale_bytes)!
+					alloc_ptr = s_ptr
 					if cuda.diff_broadcast_f32(unsafe { &f32(s_ptr) }, s0, i64(n_dim), stream) != 0 {
-						cuda.free_device(s_ptr)
 						return error('gpu_linear_bf16: diff_broadcast_f32 failed for scalar scale ${key}')
 					}
 					if ws.fp8_stream == unsafe { nil } && stream != unsafe { nil } {
@@ -160,6 +167,7 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 						dtype:   'F32'
 						shape:   [i64(n_dim)]
 					}
+					committed = true
 					ws.total_vram_bytes = checked_add_u64(ws.total_vram_bytes, scale_bytes) or {
 						ws.total_vram_bytes
 					}
@@ -187,8 +195,8 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 		}
 	}
 	s_ptr := cuda.malloc_device(scale_bytes)!
+	alloc_ptr = s_ptr
 	if cuda.diff_broadcast_f32(unsafe { &f32(s_ptr) }, f32(1.0), i64(n_dim), stream) != 0 {
-		cuda.free_device(s_ptr)
 		return error('gpu_linear_bf16: diff_broadcast_f32 failed for unscaled FP8 policy buffer (${d.name})')
 	}
 	if ws.fp8_stream == unsafe { nil } && stream != unsafe { nil } {
@@ -201,6 +209,7 @@ fn fp8_resolve_row_scales(d &GpuTensorBuf, n_dim int, mut ws GpuModelWeights, st
 		dtype:   'F32'
 		shape:   [i64(n_dim)]
 	}
+	committed = true
 	ws.total_vram_bytes = checked_add_u64(ws.total_vram_bytes, scale_bytes) or {
 		ws.total_vram_bytes
 	}
@@ -257,29 +266,37 @@ fn gpu_pack_svdquant_w4_layer(mut ws GpuModelWeights, key string, w_bf16 voidptr
 	}
 
 	d_packed := cuda.malloc_device(w_packed_bytes)!
-	d_scale := cuda.malloc_device(w_scale_bytes) or {
-		cuda.free_device(d_packed)
-		return err
-	}
+	mut d_scale := voidptr(unsafe { nil })
 	mut d_zero := voidptr(unsafe { nil })
-	if !symmetric {
-		d_zero = cuda.malloc_device(w_scale_bytes) or {
-			cuda.free_device(d_scale)
-			cuda.free_device(d_packed)
-			return err
+	mut committed := false
+	mut pack_launched := false
+	defer {
+		if !committed {
+			if pack_launched && stream != unsafe { nil } {
+				sync_stream_log(stream, 'gpu_pack_svdquant_w4_layer.cleanup')
+			}
+			if d_zero != unsafe { nil } {
+				cuda.free_device(d_zero)
+			}
+			if d_scale != unsafe { nil } {
+				cuda.free_device(d_scale)
+			}
+			if d_packed != unsafe { nil } {
+				cuda.free_device(d_packed)
+			}
 		}
+	}
+	d_scale = cuda.malloc_device(w_scale_bytes)!
+	if !symmetric {
+		d_zero = cuda.malloc_device(w_scale_bytes)!
 	}
 	rc := cuda.diff_svdquant_pack_w4(w_bf16, unsafe { &u8(d_packed) },
 		unsafe { &f32(d_scale) }, unsafe { &f32(d_zero) }, i32(n_dim), i32(k_dim),
 		i32(group_size), stream)
 	if rc != 0 {
-		if d_zero != unsafe { nil } {
-			cuda.free_device(d_zero)
-		}
-		cuda.free_device(d_scale)
-		cuda.free_device(d_packed)
 		return error('gpu_pack_svdquant_w4_layer(${key}): cuda.diff_svdquant_pack_w4 failed rc=${rc}')
 	}
+	pack_launched = true
 	mut total := checked_add_u64(w_packed_bytes, w_scale_bytes)!
 	if !symmetric {
 		total = checked_add_u64(total, w_scale_bytes)!
@@ -328,6 +345,7 @@ fn gpu_pack_svdquant_w4_layer(mut ws GpuModelWeights, key string, w_bf16 voidptr
 		owns_buffers: true
 	}
 	ws.svdquant_layers[key] = layer
+	committed = true
 	ws.total_vram_bytes = checked_add_u64(ws.total_vram_bytes, total) or { ws.total_vram_bytes }
 	return layer
 }

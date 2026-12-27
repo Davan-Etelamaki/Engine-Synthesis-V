@@ -1132,6 +1132,18 @@ pub fn (mut h TypedKvHistory) put(entry KvDomainEntry) {
 	h.counts[k] = (h.counts[k] or { 0 }) + 1
 }
 
+pub fn (mut h TypedKvHistory) remove(key u64) bool {
+	prev := h.entries[key] or { return false }
+	pk := int(prev.domain)
+	if h.counts[pk] > 1 {
+		h.counts[pk] = h.counts[pk] - 1
+	} else {
+		h.counts.delete(pk)
+	}
+	h.entries.delete(key)
+	return true
+}
+
 pub enum RecurrentTapeKind {
 	conv_window
 	delta_tape

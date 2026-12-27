@@ -510,6 +510,8 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 								if old_pk != unsafe { nil } {
 									rc_ps := cuda.stream_synchronize(m.streams.compute)
 									if rc_ps != 0 {
+										cuda.free_device(pv)
+										cuda.free_device(pk)
 										return error('stream_synchronize before photon coarse free failed: rc=${rc_ps}')
 									}
 									cuda.free_device(old_pk)
@@ -633,7 +635,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				m.loopcd_ref_hidden = unsafe { nil }
 				m.loopcd_ref_cap = 0
 			}
-			m.loopcd_ref_hidden = cuda.malloc_device(need_lcd_pre)!
+			m.loopcd_ref_hidden = cuda.malloc_device(need_lcd_pre) or { return err }
 			m.loopcd_ref_cap = need_lcd_pre
 			m.graph_runner.invalidate_captured()
 		}

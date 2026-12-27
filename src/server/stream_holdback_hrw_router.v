@@ -1051,11 +1051,28 @@ pub fn new_lane_admission_controller() &LaneAdmissionController {
 	}
 }
 
+const lane_admission_max_lanes = 1024
+
 // configure_lane registers or updates a lane's item-depth ceiling and enforce/shadow mode.
 pub fn (mut c LaneAdmissionController) configure_lane(lane_key string, max_in_flight_items u64, enforce bool) {
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
+	}
+	if lane_key !in c.lanes && c.lanes.len >= lane_admission_max_lanes {
+		mut evict_key := ''
+		for k, st in c.lanes {
+			if st.in_flight_items == 0 {
+				evict_key = k
+				break
+			}
+		}
+		if evict_key.len == 0 && c.lanes.len > 0 {
+			evict_key = c.lanes.keys()[0]
+		}
+		if evict_key.len > 0 {
+			c.lanes.delete(evict_key)
+		}
 	}
 	prev := c.lanes[lane_key] or { LaneAdmissionState{} }
 	c.lanes[lane_key] = LaneAdmissionState{

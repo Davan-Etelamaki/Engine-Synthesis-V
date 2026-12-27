@@ -7,6 +7,8 @@ module tokenizer
 pub const short_pretoken_max_bytes = 15
 pub const short_cache_val_spill = u64(0x80)
 pub const short_cache_inline_tok0_limit = u32(1 << 24)
+pub const short_cache_default_max_entries = 65536
+pub const short_cache_default_max_arena_len = 262144
 
 // ShortPretokenKey packs a 1..15 byte pretoken into 128 bits (lo, hi) with
 // length in the top byte of hi. Empty sentinel is {0, 0}.
@@ -205,12 +207,14 @@ pub fn unpack_inline_tokens(val u64, ext u64) []u32 {
 
 pub struct ShortPretokenCache {
 pub mut:
-	entries     []ShortPretokenEntry
-	token_arena []u32
-	mask        u64
-	count       int
-	cap_slots   int
-	generations u64
+	entries       []ShortPretokenEntry
+	token_arena   []u32
+	mask          u64
+	count         int
+	cap_slots     int
+	max_entries   int = short_cache_default_max_entries
+	max_arena_len int = short_cache_default_max_arena_len
+	generations   u64
 }
 
 fn next_pow2_min4(n int) int {
@@ -230,12 +234,14 @@ fn next_pow2_min4(n int) int {
 pub fn new_short_pretoken_cache(initial_cap int) ShortPretokenCache {
 	cap_slots := next_pow2_min4(initial_cap)
 	return ShortPretokenCache{
-		entries:     []ShortPretokenEntry{len: cap_slots}
-		token_arena: []u32{}
-		mask:        u64(cap_slots - 1)
-		count:       0
-		cap_slots:   cap_slots
-		generations: 1
+		entries:       []ShortPretokenEntry{len: cap_slots}
+		token_arena:   []u32{}
+		mask:          u64(cap_slots - 1)
+		count:         0
+		cap_slots:     cap_slots
+		max_entries:   short_cache_default_max_entries
+		max_arena_len: short_cache_default_max_arena_len
+		generations:   1
 	}
 }
 
@@ -443,16 +449,92 @@ pub fn (c &ShortPretokenCache) append_str(s string, mut out []u32) bool {
 	return false
 }
 
+fn (c &ShortPretokenCache) find_slot(key ShortPretokenKey) int {
+	if c.cap_slots <= 0 {
+		return -1
+	}
+	mask := c.mask
+	cap_slots := c.cap_slots
+	mut idx := (hash_short_key(key) & mask) & (~u64(1))
+	unsafe {
+		entries_ptr := &ShortPretokenEntry(c.entries.data)
+		for step := 0; step < cap_slots; step++ {
+			cur := &entries_ptr[idx]
+			if (cur.key.lo | cur.key.hi) == 0 {
+				return -1
+			}
+			if cur.key.lo == key.lo && cur.key.hi == key.hi {
+				return int(idx)
+			}
+			idx = (idx + 1) & mask
+		}
+	}
+	return -1
+}
+
 // put_str inserts or updates a 1..15 byte string pretoken without allocating a []u8 copy.
 pub fn (mut c ShortPretokenCache) put_str(s string, ids []u32) bool {
 	if ids.len == 0 || c.cap_slots <= 0 {
 		return false
 	}
 	key := pack_short_pretoken_str(s) or { return false }
+	val_in, ext_in, is_inline := pack_inline_tokens(ids)
+	existing_idx := c.find_slot(key)
+	if existing_idx >= 0 {
+		if is_inline {
+			c.entries[existing_idx] = ShortPretokenEntry{
+				key: key
+				val: val_in
+				ext: ext_in
+			}
+			return true
+		}
+		cur := c.entries[existing_idx]
+		if (cur.val & short_cache_val_spill) != 0 {
+			old_off := int(cur.val >> 32)
+			old_n := int(cur.ext)
+			if old_off >= 0 && old_off + old_n <= c.token_arena.len && ids.len <= old_n {
+				for i := 0; i < ids.len; i++ {
+					c.token_arena[old_off + i] = ids[i]
+				}
+				val_sp := (u64(ids.len) & u64(0x7F)) | short_cache_val_spill | (u64(old_off) << 32)
+				c.entries[existing_idx] = ShortPretokenEntry{
+					key: key
+					val: val_sp
+					ext: u64(ids.len)
+				}
+				return true
+			}
+		}
+		max_a := if c.max_arena_len > 0 { c.max_arena_len } else { short_cache_default_max_arena_len }
+		if c.token_arena.len + ids.len > max_a {
+			return false
+		}
+		off := c.token_arena.len
+		for id in ids {
+			c.token_arena << id
+		}
+		val_sp := (u64(ids.len) & u64(0x7F)) | short_cache_val_spill | (u64(off) << 32)
+		c.entries[existing_idx] = ShortPretokenEntry{
+			key: key
+			val: val_sp
+			ext: u64(ids.len)
+		}
+		return true
+	}
+	max_e := if c.max_entries > 0 { c.max_entries } else { short_cache_default_max_entries }
+	if c.count >= max_e {
+		return false
+	}
+	if !is_inline {
+		max_a := if c.max_arena_len > 0 { c.max_arena_len } else { short_cache_default_max_arena_len }
+		if c.token_arena.len + ids.len > max_a {
+			return false
+		}
+	}
 	if c.load_factor() >= 0.75 || (c.count + 1) * 4 > c.cap_slots * 3 {
 		c.grow()
 	}
-	val_in, ext_in, is_inline := pack_inline_tokens(ids)
 	if is_inline {
 		c.insert_raw(key, val_in, ext_in)
 		return true
@@ -474,10 +556,63 @@ pub fn (mut c ShortPretokenCache) put_str_fixed(s string, ids [16]u32, n int) bo
 		return false
 	}
 	key := pack_short_str_fast(s)
+	val_in, ext_in, is_inline := pack_inline_tokens_fixed(ids, n)
+	existing_idx := c.find_slot(key)
+	if existing_idx >= 0 {
+		if is_inline {
+			c.entries[existing_idx] = ShortPretokenEntry{
+				key: key
+				val: val_in
+				ext: ext_in
+			}
+			return true
+		}
+		cur := c.entries[existing_idx]
+		if (cur.val & short_cache_val_spill) != 0 {
+			old_off := int(cur.val >> 32)
+			old_n := int(cur.ext)
+			if old_off >= 0 && old_off + old_n <= c.token_arena.len && n <= old_n {
+				for i := 0; i < n; i++ {
+					c.token_arena[old_off + i] = ids[i]
+				}
+				val_sp := (u64(n) & u64(0x7F)) | short_cache_val_spill | (u64(old_off) << 32)
+				c.entries[existing_idx] = ShortPretokenEntry{
+					key: key
+					val: val_sp
+					ext: u64(n)
+				}
+				return true
+			}
+		}
+		max_a := if c.max_arena_len > 0 { c.max_arena_len } else { short_cache_default_max_arena_len }
+		if c.token_arena.len + n > max_a {
+			return false
+		}
+		off := c.token_arena.len
+		for i := 0; i < n; i++ {
+			c.token_arena << ids[i]
+		}
+		val_sp := (u64(n) & u64(0x7F)) | short_cache_val_spill | (u64(off) << 32)
+		c.entries[existing_idx] = ShortPretokenEntry{
+			key: key
+			val: val_sp
+			ext: u64(n)
+		}
+		return true
+	}
+	max_e := if c.max_entries > 0 { c.max_entries } else { short_cache_default_max_entries }
+	if c.count >= max_e {
+		return false
+	}
+	if !is_inline {
+		max_a := if c.max_arena_len > 0 { c.max_arena_len } else { short_cache_default_max_arena_len }
+		if c.token_arena.len + n > max_a {
+			return false
+		}
+	}
 	if c.load_factor() >= 0.75 || (c.count + 1) * 4 > c.cap_slots * 3 {
 		c.grow()
 	}
-	val_in, ext_in, is_inline := pack_inline_tokens_fixed(ids, n)
 	if is_inline {
 		c.insert_raw(key, val_in, ext_in)
 		return true

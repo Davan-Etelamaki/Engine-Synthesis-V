@@ -230,17 +230,17 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 							if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, v.seq_len, []i64{}, 0) {
 								if s.gdn_milestones.last_evicted_ckpt >= 0
 									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-									s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+									s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
 								}
 								if hist, plen := snap_fn(ev_slot, slab.gdn_ptr, slab.ple_ptr) {
 									slab.slot_id_hist = hist
 									slab.photon_coarse_len = plen
 									if s.jobs[victim_idx].swap_ckpt_id >= 0 {
-										s.gdn_milestones.evict_slot(s.jobs[victim_idx].swap_ckpt_id)
+										s.evict_gdn_milestone_and_ring(s.jobs[victim_idx].swap_ckpt_id)
 									}
 									s.jobs[victim_idx].swap_ckpt_id = ckpt_id
 								} else {
-									s.gdn_milestones.evict_slot(ckpt_id)
+									s.evict_gdn_milestone_and_ring(ckpt_id)
 									can_free = false
 									eprintln('[scheduler] WARN: slot eviction snapshot failed job=${v.id} slot=${ev_slot}: ${err}')
 								}
@@ -395,10 +395,10 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 												s.pt.pin_pages(newly_inserted)
 											}
 											if ins_node < 0 {
-												s.gdn_milestones.evict_slot(ckpt_id)
+												s.evict_gdn_milestone_and_ring(ckpt_id)
 											} else if s.radix_tree.last_replaced_ckpt >= 0
 												&& s.radix_tree.last_replaced_ckpt != ckpt_id {
-												s.gdn_milestones.evict_slot(s.radix_tree.last_replaced_ckpt)
+												s.evict_gdn_milestone_and_ring(s.radix_tree.last_replaced_ckpt)
 												s.radix_tree.last_replaced_ckpt = -1
 											}
 											canonical := s.radix_tree.match_prefix_full(prefix_keys[..skip_toks], ps)
@@ -460,21 +460,21 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 													stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
 												} else {
 													s.pt.free_sequence(job_id)
-													s.radix_tree.clear_gdn_checkpoint(ckpt_id)
-													s.gdn_milestones.evict_slot(ckpt_id)
+													s.clear_gdn_checkpoint_and_ring(ckpt_id)
+													s.evict_gdn_milestone_and_ring(ckpt_id)
 												}
 											} else {
-												s.radix_tree.clear_gdn_checkpoint(ckpt_id)
-												s.gdn_milestones.evict_slot(ckpt_id)
+												s.clear_gdn_checkpoint_and_ring(ckpt_id)
+												s.evict_gdn_milestone_and_ring(ckpt_id)
 											}
 										} else {
 											for pid in new_pids {
 												s.pt.free_page(pid)
 											}
-											s.gdn_milestones.evict_slot(ckpt_id)
+											s.evict_gdn_milestone_and_ring(ckpt_id)
 										}
 									} else {
-										s.gdn_milestones.evict_slot(ckpt_id)
+										s.evict_gdn_milestone_and_ring(ckpt_id)
 									}
 								}
 							}
@@ -1001,23 +1001,23 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 					}
 					if s.gdn_milestones.last_evicted_ckpt >= 0
 						&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-						s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+						s.clear_gdn_checkpoint_and_ring(s.gdn_milestones.last_evicted_ckpt)
 					}
 					hist, plen := snap_fn(victim.gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
-						s.gdn_milestones.evict_slot(ckpt_id)
+						s.evict_gdn_milestone_and_ring(ckpt_id)
 						return err
 					}
 					slab.slot_id_hist = hist
 					slab.photon_coarse_len = plen
 					if victim.swap_ckpt_id >= 0 {
-						s.gdn_milestones.evict_slot(victim.swap_ckpt_id)
+						s.evict_gdn_milestone_and_ring(victim.swap_ckpt_id)
 					}
 					victim.swap_ckpt_id = ckpt_id
 				} else if victim.gdn_state.conv_state.len > 0 || victim.gdn_state.ssm_state.len > 0 {
 					s.gdn_milestones.save_with_id(id, victim.gdn_state.conv_state,
 						victim.gdn_state.ssm_state, victim.seq_len, unsafe { nil }, false)
 					if victim.swap_ckpt_id >= 0 && victim.swap_ckpt_id != id {
-						s.gdn_milestones.evict_slot(victim.swap_ckpt_id)
+						s.evict_gdn_milestone_and_ring(victim.swap_ckpt_id)
 					}
 					victim.swap_ckpt_id = id
 				} else if victim.seq_len > 0 {
@@ -1054,7 +1054,7 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			}
 			s.pt.free_sequence(victim.id)
 			if victim.swap_ckpt_id >= 0 {
-				s.gdn_milestones.evict_slot(victim.swap_ckpt_id)
+				s.evict_gdn_milestone_and_ring(victim.swap_ckpt_id)
 				victim.swap_ckpt_id = -1
 			}
 			if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == victim.id {
@@ -1074,8 +1074,21 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			}
 			victim.gdn_slot = -1
 			victim.page_ids = []int{}
+			// Strip large slices/state on archived preempted records so they never retain heap.
+			victim.tokens = []u32{}
+			victim.radix_tokens = []u32{}
+			victim.last_mtp_tokens = []u32{}
+			victim.last_mtp_parents = []i32{}
+			victim.forced_draft_tokens = []u32{}
+			victim.stop_tokens = []u32{}
+			victim.checkpoint_positions = []int{}
+			victim.image_spans = []multimodal.ImageSpanMeta{}
+			victim.gdn_state = kv.GdnSlotState{}
 			victim.finished = true
 			victim.finish_reason = 'preempted'
+			if s.preempted_jobs.len >= 32 {
+				s.preempted_jobs.delete(0)
+			}
 			s.preempted_jobs << victim
 			s.preemptions++
 			s.admission_hint = 2
@@ -1095,7 +1108,7 @@ fn (mut s Scheduler) release_job_resources(j &Job) {
 	}
 	s.pt.free_sequence(j.id)
 	if j.swap_ckpt_id >= 0 {
-		s.gdn_milestones.evict_slot(j.swap_ckpt_id)
+		s.evict_gdn_milestone_and_ring(j.swap_ckpt_id)
 	}
 	if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == j.id {
 		if restored := s.restore_side_lane_slot() {

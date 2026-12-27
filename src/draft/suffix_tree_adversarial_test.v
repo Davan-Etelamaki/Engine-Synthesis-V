@@ -643,3 +643,29 @@ fn test_replay_255_ladder_bucket_snap_and_dflash2_veto_invariants() {
 	assert bv.mtp_agrees(cfg, dflash8, replay8, 8)
 	assert !bv.mtp_agrees(cfg, [u32(1), 2, 99, 4, 5, 6, 7, 8], replay8, 8)
 }
+
+fn test_dspark_markov_transitions_bounded_cap() {
+	// 1. Custom cap across 1,600 inserts strictly bounded with FIFO eviction.
+	mut ds_small := DsparkMarkovState{
+		max_entries: 1024
+		transitions: map[u32]DsparkTransition{}
+	}
+	for i in 0 .. 1600 {
+		ds_small.set_transition(u32(i), u32(i + 1), 0.9)
+		assert ds_small.transitions.len <= 1024
+	}
+	assert ds_small.transitions.len == 1024
+	assert u32(0) !in ds_small.transitions
+	assert u32(575) !in ds_small.transitions
+	assert u32(576) in ds_small.transitions
+	assert u32(1599) in ds_small.transitions
+
+	// 2. Default 16,384 cap strictly enforced across 17,000 inserts.
+	mut ds_def := new_dspark_markov_state(8, 0.2)
+	for i in 0 .. 17000 {
+		ds_def.set_transition(u32(i), u32(i + 1), 0.85)
+	}
+	assert ds_def.transitions.len == dspark_default_max_entries
+	assert u32(0) !in ds_def.transitions
+	assert u32(16999) in ds_def.transitions
+}

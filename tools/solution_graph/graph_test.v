@@ -376,5 +376,132 @@ fn use_all(items []int, pos int, mut dst []int, mut cells []Cell, cb fn(int) int
 	}
 }
 
+fn test_memory_leak_checks_positive_green_and_sabotage_red() {
+	bad_src := 'module membad
+
+struct LeakyStore {
+mut:
+	log       []string
+	cache     map[string]int
+	max_bytes int
+}
+
+pub fn (mut s LeakyStore) record_line(line string) {
+	s.log << line
+	go async_flush(line)
+}
+
+pub fn (mut s LeakyStore) store_item(k string, v int) {
+	if s.max_bytes > 0 {
+		if s.cache.len > s.max_bytes {
+			_ = k
+		}
+	}
+	s.cache[k] = v
+}
+
+pub fn poll_loop(n int) {
+	for i := 0; i < n; i++ {
+		go async_flush("x")
+	}
+}
+
+fn async_flush(s string) {
+	_ = s
+}
+
+pub fn partial_fail_alloc(n usize) !voidptr {
+	p1 := cuda.malloc_device(n)!
+	p2 := cuda.malloc_device(n)!
+	_ = p1
+	return p2
+}
+
+pub fn unpaired_mmap(n usize) voidptr {
+	return C.mmap(unsafe { nil }, n, 0, 0, -1, 0)
+}
+'
+	good_src := 'module memgood
+
+struct BoundedStore {
+mut:
+	log       []string
+	cache     map[string]int
+	fixed_buf []f32
+	max_bytes int
+}
+
+pub fn (mut s BoundedStore) append_log(line string) {
+	s.log << line
+	if s.log.len > 64 {
+		s.log = s.log[1..]
+	}
+	s.fixed_buf[0] = 1.0
+}
+
+pub fn (mut s BoundedStore) store_item(k string, v int) {
+	if s.max_bytes <= 0 {
+		return
+	}
+	if s.max_bytes > 0 {
+		for s.cache.len >= s.max_bytes {
+			s.cache.delete(k)
+			break
+		}
+	}
+	s.cache[k] = v
+}
+
+pub fn run_serve() {
+	go accept_loop()
+}
+
+fn accept_loop() {}
+
+pub fn safe_multi_alloc(n usize) !voidptr {
+	p1 := cuda.malloc_device(n)!
+	defer {
+		cuda.free_device(p1)
+	}
+	p2 := cuda.malloc_device(n)!
+	return p2
+}
+
+pub fn paired_mmap(n usize) {
+	p := C.mmap(unsafe { nil }, n, 0, 0, -1, 0)
+	C.munmap(p, n)
+}
+'
+	fg_bad := extract_text_ast('src/membad/bad.v', bad_src, 'sha_membad')
+	fg_good := extract_text_ast('src/memgood/good.v', good_src, 'sha_memgood')
+	g := SolutionGraph{
+		files: {
+			'src/membad/bad.v':   fg_bad
+			'src/memgood/good.v': fg_good
+		}
+	}
+	idx := build_graph_index(g)
+	mut reg := new_check_registry('unbounded-*,goroutine-*,unpaired-*', '')
+	lf_all := LineFilter{ active: false }
+	diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf_all)
+
+	mut bad_counts := map[string]int{}
+	for d in diags {
+		assert d.file != 'src/memgood/good.v', 'unexpected false positive on clean fixture: ${d.check_id}: ${d.message}'
+		bad_counts[d.check_id] = (bad_counts[d.check_id] or { 0 }) + 1
+	}
+	assert (bad_counts[check_unbounded_struct_collection] or { 0 }) >= 2
+	assert (bad_counts[check_goroutine_spawn_in_hot_path] or { 0 }) >= 2
+	assert (bad_counts[check_unpaired_native_alloc] or { 0 }) >= 2
+	assert (bad_counts[check_unbounded_cache_zero_limit] or { 0 }) == 1
+
+	// LineFilter on dirty mutation line catches unbounded-struct-collection even when struct decl is untouched.
+	mut reg_diff := new_check_registry('unbounded-struct-collection', '')
+	lf_mut := parse_line_filter_spec('src/membad/bad.v:11-11')
+	scoped := collect_filtered_diagnostics(g, &idx, mut reg_diff, &lf_mut)
+	assert scoped.len == 1
+	assert scoped[0].check_id == check_unbounded_struct_collection
+}
+
 
 
