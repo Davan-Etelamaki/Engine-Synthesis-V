@@ -62,8 +62,8 @@ fn test_gpu_wave187_191_moe_fused_rot_group_and_ballot_det_reduce_proof() {
 
 	gu_tiles := (hidden_dim / 16) * (inter_dim / 16)
 	dn_tiles := (inter_dim / 16) * (hidden_dim / 16)
-	mut d_gu_b := []voidptr{len: 3}
-	mut d_dn_b := []voidptr{len: 3}
+	mut d_gu_b := []voidptr{len: 3, init: unsafe { nil }}
+	mut d_dn_b := []voidptr{len: 3, init: unsafe { nil }}
 	for bi, b in [2, 3, 4] {
 		mut h_gu := []u32{len: gu_tiles * 8 * b}
 		mut h_dn := []u32{len: dn_tiles * 8 * b}
@@ -94,8 +94,8 @@ fn test_gpu_wave187_191_moe_fused_rot_group_and_ballot_det_reduce_proof() {
 	assert memcpy_sync(d_suh_h, h_suh_h.data, u64(hidden_dim) * 2, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_svh_i, h_svh_i.data, u64(inter_dim) * 2, cuda_memcpy_host_to_device) == 0
 
-	mut ptrs_gu := []voidptr{len: num_experts}
-	mut ptrs_dn := []voidptr{len: num_experts}
+	mut ptrs_gu := []voidptr{len: num_experts, init: unsafe { nil }}
+	mut ptrs_dn := []voidptr{len: num_experts, init: unsafe { nil }}
 	mut ptrs_suh_h := []voidptr{len: num_experts, init: d_suh_h}
 	mut ptrs_svh_i := []voidptr{len: num_experts, init: d_svh_i}
 	mut h_bpw := []u8{len: num_experts}
@@ -172,8 +172,7 @@ fn test_gpu_wave187_191_moe_fused_rot_group_and_ballot_det_reduce_proof() {
 			for iter in 0 .. 5 {
 				assert memset_async(d_scratch, 0xFF, scratch_bytes, stream) == 0
 				assert memcpy_sync(d_out, h_init.data, u64(h_init.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc := moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				rc := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_suh_h),
@@ -212,8 +211,7 @@ fn test_gpu_wave187_191_moe_fused_rot_group_and_ballot_det_reduce_proof() {
 			mut g := Graph{}
 			mut ge := GraphExec{}
 			assert stream_begin_capture(stream) == 0
-			assert moe_experts_exl3_mixed(
-				d_x, &i32(d_ids), &f32(d_wts),
+			assert moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_suh_h),
@@ -378,11 +376,11 @@ fn w192b_run_uniform_case(bpw int, cb int, stream Stream) {
 	assert memcpy_sync(d_gu_all, h_gu.data, u64(h_gu.len) * 4, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_dn_all, h_dn.data, u64(h_dn.len) * 4, cuda_memcpy_host_to_device) == 0
 
-	mut h_ptrs_gu := []voidptr{len: num_exp}
-	mut h_ptrs_dn := []voidptr{len: num_exp}
-	mut h_ptrs_suh_h := []voidptr{len: num_exp}
-	mut h_ptrs_svh_i := []voidptr{len: num_exp}
-	mut h_ptrs_svh_h := []voidptr{len: num_exp}
+	mut h_ptrs_gu := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_dn := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_suh_h := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_i := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_h := []voidptr{len: num_exp, init: unsafe { nil }}
 	for e in 0 .. num_exp {
 		h_ptrs_gu[e] = unsafe { voidptr(&u8(d_gu_all) + u64(e) * u64(gu_u32) * 4) }
 		h_ptrs_dn[e] = unsafe { voidptr(&u8(d_dn_all) + u64(e) * u64(dn_u32) * 4) }
@@ -407,8 +405,7 @@ fn w192b_run_uniform_case(bpw int, cb int, stream Stream) {
 		assert memcpy_sync(d_scratch, h_nan_scratch.data, u64(h_nan_scratch.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_out, h_init.data, u64(h_init.len) * 2, cuda_memcpy_host_to_device) == 0
 
-		rc := moe_experts_exl3_mixed(
-			d_x, &i32(d_ids), &f32(d_wts),
+		rc := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -439,8 +436,7 @@ fn w192b_run_uniform_case(bpw int, cb int, stream Stream) {
 		// CUDA-graph capture + replay bit-exactness on 3-bit LDG.128 path (rows=4, bpw=3).
 		if bpw == 3 && rows == 4 {
 			assert stream_begin_capture(stream) == 0
-			rc_cap := moe_experts_exl3_mixed(
-				d_x, &i32(d_ids), &f32(d_wts),
+			rc_cap := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -597,11 +593,11 @@ fn test_gpu_wave192b_moe_ksplit_w4_b3_ldg128_and_mixed() {
 	assert memcpy_sync(d_dn_all, h_dn.data, total_dn_u32 * 4, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_bpw, h_bpw.data, u64(num_exp), cuda_memcpy_host_to_device) == 0
 
-	mut h_ptrs_gu := []voidptr{len: num_exp}
-	mut h_ptrs_dn := []voidptr{len: num_exp}
-	mut h_ptrs_suh_h := []voidptr{len: num_exp}
-	mut h_ptrs_svh_i := []voidptr{len: num_exp}
-	mut h_ptrs_svh_h := []voidptr{len: num_exp}
+	mut h_ptrs_gu := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_dn := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_suh_h := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_i := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_h := []voidptr{len: num_exp, init: unsafe { nil }}
 	for e in 0 .. num_exp {
 		h_ptrs_gu[e] = unsafe { voidptr(&u8(d_gu_all) + gu_off[e] * 4) }
 		h_ptrs_dn[e] = unsafe { voidptr(&u8(d_dn_all) + dn_off[e] * 4) }
@@ -627,8 +623,7 @@ fn test_gpu_wave192b_moe_ksplit_w4_b3_ldg128_and_mixed() {
 			assert memcpy_sync(d_scratch, h_nan_scratch.data, u64(h_nan_scratch.len) * 2, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_out, h_init.data, u64(h_init.len) * 2, cuda_memcpy_host_to_device) == 0
 
-			rc := moe_experts_exl3_mixed(
-				d_x, &i32(d_ids), &f32(d_wts),
+			rc := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -800,11 +795,11 @@ fn w195a_run_uniform_case(bpw int, cb int, stream Stream) {
 	assert memcpy_sync(d_gu_all, h_gu.data, u64(h_gu.len) * 4, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_dn_all, h_dn.data, u64(h_dn.len) * 4, cuda_memcpy_host_to_device) == 0
 
-	mut h_ptrs_gu := []voidptr{len: num_exp}
-	mut h_ptrs_dn := []voidptr{len: num_exp}
-	mut h_ptrs_suh_h := []voidptr{len: num_exp}
-	mut h_ptrs_svh_i := []voidptr{len: num_exp}
-	mut h_ptrs_svh_h := []voidptr{len: num_exp}
+	mut h_ptrs_gu := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_dn := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_suh_h := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_i := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_h := []voidptr{len: num_exp, init: unsafe { nil }}
 	for e in 0 .. num_exp {
 		h_ptrs_gu[e] = unsafe { voidptr(&u8(d_gu_all) + u64(e) * u64(gu_u32) * 4) }
 		h_ptrs_dn[e] = unsafe { voidptr(&u8(d_dn_all) + u64(e) * u64(dn_u32) * 4) }
@@ -829,8 +824,7 @@ fn w195a_run_uniform_case(bpw int, cb int, stream Stream) {
 		assert memcpy_sync(d_scratch, h_nan_scratch.data, u64(h_nan_scratch.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_out, h_init.data, u64(h_init.len) * 2, cuda_memcpy_host_to_device) == 0
 
-		rc := moe_experts_exl3_mixed(
-			d_x, &i32(d_ids), &f32(d_wts),
+		rc := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -868,8 +862,7 @@ fn w195a_run_uniform_case(bpw int, cb int, stream Stream) {
 		// CUDA-graph capture + replay bit-exactness on rows=1 (dn_split_k=1) and rows=4.
 		if rows == 1 || rows == 4 {
 			assert stream_begin_capture(stream) == 0
-			rc_cap := moe_experts_exl3_mixed(
-				d_x, &i32(d_ids), &f32(d_wts),
+			rc_cap := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -1015,11 +1008,11 @@ fn w195a_run_mixed_case(cb int, stream Stream) {
 	assert memcpy_sync(d_gu_all, h_gu.data, total_gu_u32 * 4, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_dn_all, h_dn.data, total_dn_u32 * 4, cuda_memcpy_host_to_device) == 0
 
-	mut h_ptrs_gu := []voidptr{len: num_exp}
-	mut h_ptrs_dn := []voidptr{len: num_exp}
-	mut h_ptrs_suh_h := []voidptr{len: num_exp}
-	mut h_ptrs_svh_i := []voidptr{len: num_exp}
-	mut h_ptrs_svh_h := []voidptr{len: num_exp}
+	mut h_ptrs_gu := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_dn := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_suh_h := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_i := []voidptr{len: num_exp, init: unsafe { nil }}
+	mut h_ptrs_svh_h := []voidptr{len: num_exp, init: unsafe { nil }}
 	for e in 0 .. num_exp {
 		h_ptrs_gu[e] = unsafe { voidptr(&u8(d_gu_all) + gu_offs[e] * 4) }
 		h_ptrs_dn[e] = unsafe { voidptr(&u8(d_dn_all) + dn_offs[e] * 4) }
@@ -1044,8 +1037,7 @@ fn w195a_run_mixed_case(cb int, stream Stream) {
 		assert memcpy_sync(d_scratch, h_nan_scratch.data, u64(h_nan_scratch.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_out, h_init.data, u64(h_init.len) * 2, cuda_memcpy_host_to_device) == 0
 
-		rc := moe_experts_exl3_mixed(
-			d_x, &i32(d_ids), &f32(d_wts),
+		rc := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 			&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -1082,8 +1074,7 @@ fn w195a_run_mixed_case(cb int, stream Stream) {
 
 		if rows == 1 {
 			assert stream_begin_capture(stream) == 0
-			rc_cap := moe_experts_exl3_mixed(
-				d_x, &i32(d_ids), &f32(d_wts),
+			rc_cap := moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 				&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),

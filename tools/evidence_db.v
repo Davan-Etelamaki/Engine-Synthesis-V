@@ -43,9 +43,85 @@ fn run_ddl(mut db sqlite.DB) {
 	}
 }
 
+const wal_valve_base_limit_bytes = u64(16 * 1024 * 1024)
+const wal_valve_pause_mult = u64(2)
+const wal_valve_truncate_mult = u64(4)
+const wal_valve_abort_tag = 'WAL_VALVE_ABORT'
+
+fn sat_mul_u64(a u64, b u64) u64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > ~u64(0) / b {
+		return ~u64(0)
+	}
+	return a * b
+}
+
+fn wal_file_size_checked(db_path string) !u64 {
+	wal_path := db_path + '-wal'
+	if !os.exists(wal_path) && !os.is_link(wal_path) {
+		return 0
+	}
+	if os.is_link(wal_path) {
+		return error('${wal_valve_abort_tag}: refusing symlink WAL file ${wal_path}')
+	}
+	if !os.is_file(wal_path) {
+		return error('${wal_valve_abort_tag}: WAL path is not a regular file ${wal_path}')
+	}
+	sz := os.file_size(wal_path)
+	if sz < 0 {
+		return error('${wal_valve_abort_tag}: invalid WAL size for ${wal_path}')
+	}
+	return u64(sz)
+}
+
+// enforce_wal_valve_guard mirrors WalCompactionValve: pauses writers at 2x
+// base_bytes for a PASSIVE checkpoint, escalates to PRAGMA wal_checkpoint(TRUNCATE)
+// at 4x base_bytes, and fails closed with WAL_VALVE_ABORT if WAL remains >= 4x
+// or checkpointing is blocked/disabled.
+fn enforce_wal_valve_guard(mut db sqlite.DB, db_path string, base_bytes u64, allow_checkpoint bool) !string {
+	eff_base := if base_bytes > 0 { base_bytes } else { wal_valve_base_limit_bytes }
+	pause_limit := sat_mul_u64(eff_base, wal_valve_pause_mult)
+	trunc_limit := sat_mul_u64(eff_base, wal_valve_truncate_mult)
+	mut wal_bytes := wal_file_size_checked(db_path)!
+	if wal_bytes < pause_limit {
+		return 'ok'
+	}
+	if wal_bytes < trunc_limit {
+		eprintln('evidence_db: WARN: WAL size ${wal_bytes} B >= 2x pause limit ${pause_limit} B; pausing writers for PASSIVE checkpoint')
+		if !allow_checkpoint {
+			return 'paused'
+		}
+		_ = db.exec_map('PRAGMA wal_checkpoint(PASSIVE)') or {
+			return error('${wal_valve_abort_tag}: PASSIVE checkpoint failed: ${err}')
+		}
+		wal_bytes = wal_file_size_checked(db_path)!
+		if wal_bytes < trunc_limit {
+			return 'paused_checkpointed'
+		}
+	}
+	eprintln('evidence_db: WARN: WAL size ${wal_bytes} B >= 4x truncate limit ${trunc_limit} B; escalating to TRUNCATE checkpoint')
+	if !allow_checkpoint {
+		return error('${wal_valve_abort_tag}: WAL size ${wal_bytes} B >= 4x truncate limit ${trunc_limit} B with checkpoint disabled')
+	}
+	rows := db.exec_map('PRAGMA wal_checkpoint(TRUNCATE)') or {
+		return error('${wal_valve_abort_tag}: TRUNCATE checkpoint failed: ${err}')
+	}
+	mut busy := '0'
+	if rows.len > 0 {
+		busy = rows[0]['busy'] or { '0' }
+	}
+	after_bytes := wal_file_size_checked(db_path)!
+	if busy != '0' || after_bytes >= trunc_limit {
+		return error('${wal_valve_abort_tag}: WAL remained >= ${trunc_limit} B or busy after TRUNCATE (after=${after_bytes} B, busy=${busy})')
+	}
+	return 'truncated'
+}
+
 fn connect_or_die(path string) sqlite.DB {
 	mut db := sqlite.connect(path) or {
-		eprintln("evidence_db: connect ${path}: ${err}")
+		eprintln('evidence_db: connect ${path}: ${err}')
 		exit(2)
 	}
 	return db
@@ -62,14 +138,7 @@ fn esc(s string) string {
 	return s.replace("'", "''")
 }
 
-fn qs(v string) string {
-	if v.len == 0 {
-		return 'NULL'
-	}
-	return "'${esc(v)}'"
-}
-
-const schema_ddl = "
+const schema_ddl = '
 CREATE TABLE IF NOT EXISTS runs(
 	run_key   TEXT PRIMARY KEY,
 	gate      TEXT,
@@ -112,7 +181,7 @@ CREATE TABLE IF NOT EXISTS config_audit(
 	who TEXT,
 	utc TEXT
 );
-"
+'
 
 fn sha256_file(path string) !string {
 	// Chunked hash: handles multi-MB artifacts without loading whole file.
@@ -121,7 +190,7 @@ fn sha256_file(path string) !string {
 		f.close()
 	}
 	mut h := sha256.new()
-	mut buf := []u8{ len: 262144 }
+	mut buf := []u8{len: 262144}
 	for {
 		n := f.read(mut buf) or { break }
 		if n <= 0 {
@@ -129,26 +198,26 @@ fn sha256_file(path string) !string {
 		}
 		h.write(buf[..n]) or { break }
 	}
-	mut out := []u8{ len: 32 }
+	mut out := []u8{len: 32}
 	h.checksum_into(mut out)
 	return to_hex(out)
 }
 
 fn kind_of(path string) string {
-	base := path.all_after_last("/")
-	mut ext := ""
-	parts := base.split(".")
+	base := path.all_after_last('/')
+	mut ext := ''
+	parts := base.split('.')
 	if parts.len > 1 {
-		ext = ("." + parts[parts.len - 1]).to_lower()
+		ext = ('.' + parts[parts.len - 1]).to_lower()
 	}
 	match ext {
-		".json" { return 'manifest' }
-		".jsonl" { return 'jsonl' }
-		".tsv" { return 'tsv' }
-		".csv" { return 'csv' }
-		".txt", ".log", ".md" { return 'text' }
-		".bin", ".f16", ".f32" { return 'binary' }
-		".rep", ".sqlite" { return 'trace' }
+		'.json' { return 'manifest' }
+		'.jsonl' { return 'jsonl' }
+		'.tsv' { return 'tsv' }
+		'.csv' { return 'csv' }
+		'.txt', '.log', '.md' { return 'text' }
+		'.bin', '.f16', '.f32' { return 'binary' }
+		'.rep', '.sqlite' { return 'trace' }
 		else { return 'other' }
 	}
 }
@@ -187,6 +256,9 @@ struct FileRec {
 fn cmd_ingest(db_path string, root string, host string) {
 	mut db := connect_or_die(db_path)
 	run_ddl(mut db)
+	_ = enforce_wal_valve_guard(mut db, db_path, wal_valve_base_limit_bytes, true) or {
+		die('${err}')
+	}
 	mut abs_root := abs_path(root)
 	if abs_root.ends_with('/') {
 		abs_root = abs_root.trim_right('/')
@@ -212,7 +284,7 @@ fn cmd_ingest(db_path string, root string, host string) {
 	for r in recs {
 		// rel_path stored WITH root prefix so pointers survive relocation: root itself names the tree
 		key := run_key_for(r.rel)
-		base := r.rel.all_after_last("/")
+		base := r.rel.all_after_last('/')
 		if base == 'manifest.json' || base == 'MANIFEST.json' {
 			if key !in run_meta {
 				txt := os.read_file(os.join_path(abs_root, r.rel)) or { '' }
@@ -244,6 +316,9 @@ fn cmd_ingest(db_path string, root string, host string) {
 		println('run ${key} files=${nf} bytes=${nb} digest=${digest[..16]}')
 	}
 	db.exec('COMMIT') or { die('commit: ${err}') }
+	_ = enforce_wal_valve_guard(mut db, db_path, wal_valve_base_limit_bytes, true) or {
+		die('${err}')
+	}
 	tf := db.q_int('SELECT count(*) FROM artifacts') or { -1 }
 	tb := db.q_int('SELECT COALESCE(sum(size),0) FROM artifacts') or { -1 }
 	println('INGEST_DONE artifacts=${tf} bytes=${tb}')
@@ -256,7 +331,7 @@ fn hash_pairs(db &sqlite.DB, key string) []u8 {
 	}
 	mut acc := []u8{}
 	for r in rows {
-		line := '${r["rel_path"]}\t${r["sha256"]}\n'
+		line := '${r['rel_path']}\t${r['sha256']}\n'
 		for b in line.bytes() {
 			acc << b
 		}
@@ -289,13 +364,17 @@ fn cmd_verify(db_path string, root string) {
 	for r in rows {
 		p := os.join_path(abs_root, r['rel_path'])
 		if !os.exists(p) {
-			eprintln('MISSING ${r["rel_path"]}')
+			eprintln('MISSING ${r['rel_path']}')
 			bad++
 			continue
 		}
-		cur := sha256_file(p) or { eprintln('READFAIL ${r["rel_path"]}'); bad++; continue }
+		cur := sha256_file(p) or {
+			eprintln('READFAIL ${r['rel_path']}')
+			bad++
+			continue
+		}
 		if cur != r['sha256'] {
-			eprintln('TAMPER  ${r["rel_path"]} db=${r["sha256"][..16]} now=${cur[..16]}')
+			eprintln('TAMPER  ${r['rel_path']} db=${r['sha256'][..16]} now=${cur[..16]}')
 			bad++
 		} else {
 			ok++
@@ -332,7 +411,7 @@ fn cmd_summary(db_path string, as_json bool) {
 			}
 			first = false
 			dg := dmap[r['run_key']] or { '' }
-			out += '{"run_key":"${esc(r["run_key"])}","files":${r["value"]},"corpus_digest":"${dg}"}'
+			out += '{"run_key":"${esc(r['run_key'])}","files":${r['value']},"corpus_digest":"${dg}"}'
 		}
 		out += ']}'
 		println(out)
@@ -340,7 +419,7 @@ fn cmd_summary(db_path string, as_json bool) {
 		println('runs=${nr} artifacts=${na} bytes=${nb}')
 		for r in runs {
 			dg := dmap[r['run_key']] or { '' }
-			println('${r["run_key"]} files=${r["value"]} digest=${dg}')
+			println('${r['run_key']} files=${r['value']} digest=${dg}')
 		}
 	}
 	db.close() or {}
@@ -352,7 +431,7 @@ fn cmd_runs(db_path string) {
 		die('query: ${err}')
 	}
 	for r in rows {
-		println('${r["run_key"]}\thost=${r["host"]}\tingested=${r["ingested_utc"]}')
+		println('${r['run_key']}\thost=${r['host']}\tingested=${r['ingested_utc']}')
 	}
 	db.close() or {}
 }
@@ -363,7 +442,7 @@ fn cmd_artifacts(db_path string, key string) {
 		die('query: ${err}')
 	}
 	for r in rows {
-		println('${r["sha256"]}  ${r["size"]}  ${r["kind"]}  ${r["rel_path"]}')
+		println('${r['sha256']}  ${r['size']}  ${r['kind']}  ${r['rel_path']}')
 	}
 	db.close() or {}
 }
@@ -380,7 +459,7 @@ fn selftest() {
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo/manifest.json'), '{"ok": true}\n') or {}
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo2.txt'), 'loose\n') or {}
 	mut ok := 0
-	let_checks := 12
+	let_checks := 15
 	cmd_init(db_path)
 	ok++ // init survivable = check 1 (file exists)
 	if !os.is_file(db_path) {
@@ -396,7 +475,7 @@ fn selftest() {
 	if nr_runs == 1 {
 		ok++
 	} // check 3: run grouping keyed by gate/slug
-	has_meta := db.q_int("SELECT count(*) FROM runs WHERE meta_json LIKE '%\"ok\": true%'") or { -1 }
+	has_meta := db.q_int('SELECT count(*) FROM runs WHERE meta_json LIKE \'%"ok": true%\'') or { -1 }
 	if has_meta == 1 {
 		ok++
 	} // check 4: manifest captured as run metadata
@@ -446,7 +525,57 @@ fn selftest() {
 	if infer_type('42') == 'int' && infer_type('-1.5') == 'float' && infer_type('true') == 'bool' && infer_type('nope') == 'string' {
 		ok++
 	} // check 12: value-type inference int/float/bool/string
-	println('SELFTEST_RESULT ok=${ok}/${let_checks} ' + (if ok == let_checks { 'PASS' } else { 'FAIL' }))
+	// checks 13-15: WAL valve guard (4x WAL_VALVE_ABORT, real WAL TRUNCATE, symlink rejection)
+	wal_db_path := os.join_path(root, 'wal_valve.sqlite')
+	mut wdb := connect_or_die(wal_db_path)
+	_ = wdb.exec_map('PRAGMA journal_mode=WAL') or { die('wal mode: ${err}') }
+	run_ddl(mut wdb)
+	os.write_file_array(wal_db_path + '-wal', []u8{len: 5000, init: u8(0x41)}) or {
+		die('write fake wal: ${err}')
+	}
+	mut abort_hit := false
+	_ = enforce_wal_valve_guard(mut wdb, wal_db_path, 1024, false) or {
+		abort_hit = err.msg().starts_with(wal_valve_abort_tag)
+		''
+	}
+	if abort_hit {
+		ok++
+	} // check 13: 4x WAL with checkpoint disabled fails closed with WAL_VALVE_ABORT
+	wdb.close() or {}
+	// Re-open clean WAL-mode DB and exercise real PRAGMA wal_checkpoint(TRUNCATE).
+	trunc_db_path := os.join_path(root, 'wal_trunc.sqlite')
+	mut tdb := connect_or_die(trunc_db_path)
+	_ = tdb.exec_map('PRAGMA journal_mode=WAL') or { die('wal mode2: ${err}') }
+	run_ddl(mut tdb)
+	tdb.exec("INSERT INTO runs(run_key,gate,slug) VALUES('wal_k','g','s')") or {
+		die('wal insert: ${err}')
+	}
+	pre_wal := wal_file_size_checked(trunc_db_path) or { 0 }
+	trunc_res := enforce_wal_valve_guard(mut tdb, trunc_db_path, 512, true) or { '' }
+	post_wal := wal_file_size_checked(trunc_db_path) or { ~u64(0) }
+	if pre_wal >= 2048 && trunc_res == 'truncated' && post_wal < 2048 {
+		ok++
+	} // check 14: real SQLite WAL >= 4x triggers TRUNCATE and drops below threshold
+	tdb.close() or {}
+	sym_db_path := os.join_path(root, 'wal_sym.sqlite')
+	mut sdb := connect_or_die(sym_db_path)
+	sym_target := os.join_path(root, 'sym_target.bin')
+	os.write_file(sym_target, 'x') or { die('sym target: ${err}') }
+	os.symlink(sym_target, sym_db_path + '-wal') or { die('symlink wal: ${err}') }
+	mut sym_abort := false
+	_ = enforce_wal_valve_guard(mut sdb, sym_db_path, 1024, true) or {
+		sym_abort = err.msg().starts_with(wal_valve_abort_tag)
+		''
+	}
+	if sym_abort {
+		ok++
+	} // check 15: symlinked -wal file rejected fail-closed with WAL_VALVE_ABORT
+	sdb.close() or {}
+	println('SELFTEST_RESULT ok=${ok}/${let_checks} ' + (if ok == let_checks {
+		'PASS'
+	} else {
+		'FAIL'
+	}))
 	if ok != let_checks {
 		exit(1)
 	}
@@ -460,7 +589,10 @@ fn spawn_verify(db_path string, root string) int {
 	mut bad := 0
 	for r in rows {
 		p := os.join_path(abs_root, r['rel_path'])
-		cur := sha256_file(p) or { bad++; continue }
+		cur := sha256_file(p) or {
+			bad++
+			continue
+		}
 		if cur != r['sha256'] {
 			bad++
 		}
@@ -509,9 +641,12 @@ fn json_val(v string) string {
 	return '"' + v.replace('\\', '\\\\').replace('"', '\\"') + '"'
 }
 
-fn cmd_config_set(db_path, ns, key, val, who string) {
+fn cmd_config_set(db_path string, ns string, key string, val string, who string) {
 	mut db := connect_or_die(db_path)
 	run_ddl(mut db)
+	_ = enforce_wal_valve_guard(mut db, db_path, wal_valve_base_limit_bytes, true) or {
+		die('${err}')
+	}
 	rows := db.exec_map("SELECT value FROM config_ns WHERE ns='${esc(ns)}' AND key='${esc(key)}'") or {
 		die('config-get: ${err}')
 	}
@@ -530,7 +665,7 @@ fn cmd_config_set(db_path, ns, key, val, who string) {
 	println('CONFIG_SET ns=${ns} ${key}=${val} type=${vt} who=${w}')
 }
 
-fn cmd_config_get(db_path, ns, key string) {
+fn cmd_config_get(db_path string, ns string, key string) {
 	mut db := connect_or_die(db_path)
 	run_ddl(mut db)
 	rows := db.exec_map("SELECT value FROM config_ns WHERE ns='${esc(ns)}' AND key='${esc(key)}'") or {
@@ -543,9 +678,12 @@ fn cmd_config_get(db_path, ns, key string) {
 	db.close() or {}
 }
 
-fn cmd_config_del(db_path, ns, key, who string) {
+fn cmd_config_del(db_path string, ns string, key string, who string) {
 	mut db := connect_or_die(db_path)
 	run_ddl(mut db)
+	_ = enforce_wal_valve_guard(mut db, db_path, wal_valve_base_limit_bytes, true) or {
+		die('${err}')
+	}
 	rows := db.exec_map("SELECT value FROM config_ns WHERE ns='${esc(ns)}' AND key='${esc(key)}'") or {
 		die('config-del: ${err}')
 	}
@@ -566,7 +704,7 @@ fn cmd_config_del(db_path, ns, key, who string) {
 	println('CONFIG_DEL ns=${ns} ${key} (audited)')
 }
 
-fn cmd_config_dump(db_path, ns string) {
+fn cmd_config_dump(db_path string, ns string) {
 	mut db := connect_or_die(db_path)
 	run_ddl(mut db)
 	rows := db.exec_map("SELECT key,value_type,value FROM config_ns WHERE ns='${esc(ns)}' ORDER BY key") or {
@@ -579,7 +717,7 @@ fn cmd_config_dump(db_path, ns string) {
 			out += ','
 		}
 		first = false
-		out += '"${r["key"]}":${json_val(r["value"])}'
+		out += '"${r['key']}":${json_val(r['value'])}'
 	}
 	out += '}'
 	println(out)
@@ -588,20 +726,23 @@ fn cmd_config_dump(db_path, ns string) {
 
 fn main() {
 	args := os.args[1..]
-	mut cmd := ""
-	mut db_p := ""
-	mut root := ""
-	mut host := ""
-	mut key := ""
+	mut cmd := ''
+	mut db_p := ''
+	mut root := ''
+	mut host := ''
+	mut key := ''
 	mut json := false
-	mut who := ""
+	mut who := ''
 	mut ns := 'knobs'
 	mut pos := []string{}
 	mut i := 0
 	for i < args.len {
 		a := args[i]
 		match a {
-			'--selftest' { selftest(); return }
+			'--selftest' {
+				selftest()
+				return
+			}
 			'--db' {
 				i++
 				if i >= args.len {
@@ -645,7 +786,8 @@ fn main() {
 				}
 				ns = args[i]
 			}
-			'init', 'ingest', 'verify', 'summary', 'runs', 'artifacts', 'config-set', 'config-get', 'config-del', 'config-dump' {
+			'init', 'ingest', 'verify', 'summary', 'runs', 'artifacts', 'config-set', 'config-get',
+			'config-del', 'config-dump' {
 				cmd = a
 			}
 			else {

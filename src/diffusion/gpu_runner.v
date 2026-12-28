@@ -398,6 +398,7 @@ fn gpu_run_svdquant_w4a4_bf16(x_bf16 voidptr, layer &GpuSvdQuantLayer, out_bf16 
 // bounded scratch buffer via cuda.diff_svdquant_quant_act_w4. Returns immediately
 // with nil pointers when ws.svdquant_layers is empty (zero overhead when unused
 // and zero double-quantization on the hot gpu_run_svdquant_w4a4_bf16 path).
+@[unsafe]
 fn svdquant_quant_shared_act_w4(x_bf16 voidptr, rows int, k_dim int, group_size int, symmetric bool, mut ws GpuModelWeights, stream cuda.Stream) !(&u8, &f32, &f32) {
 	if ws.svdquant_layers.len == 0 {
 		return unsafe { nil }, unsafe { nil }, unsafe { nil }

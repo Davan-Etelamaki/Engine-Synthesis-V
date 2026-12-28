@@ -1,5 +1,6 @@
 module model
 
+import crypto.sha256
 import cuda
 import encoding.binary
 import loader
@@ -60,6 +61,67 @@ pub fn (ls &LoraStack) validate_base_fingerprint(expected string) ! {
 			return error('lora base_fingerprint mismatch: adapter=${got} expected=${exp}')
 		}
 	}
+}
+
+fn canonical_f32_bits(v f32) u32 {
+	if v == 0.0 {
+		return u32(0)
+	}
+	return unsafe { *(&u32(&v)) }
+}
+
+fn write_len_prefixed_sha256(mut h sha256.Digest, s string) {
+	mut len_buf := []u8{len: 4}
+	binary.little_endian_put_u32(mut len_buf, u32(s.len))
+	h.write(len_buf) or { panic('lora graph_cache_key sha256 len write failed: ${err}') }
+	if s.len > 0 {
+		h.write(s.bytes()) or { panic('lora graph_cache_key sha256 data write failed: ${err}') }
+	}
+}
+
+// graph_cache_key returns a canonical collision-resistant identity string for
+// the active LoRA/ablation stack (order, target keys, shapes, scales, device pointers,
+// and base_fingerprint). Returns '' when no adapter or ablation sidecar is active.
+pub fn (ls &LoraStack) graph_cache_key() string {
+	if !ls.active || (ls.adapters.len == 0 && !ls.abl_proj.active) {
+		return ''
+	}
+	mut h := sha256.new()
+	h.write('esv-lora-graph-v1\x00'.bytes()) or {
+		panic('lora graph_cache_key sha256 domain write failed: ${err}')
+	}
+	write_len_prefixed_sha256(mut h, ls.base_fingerprint.trim_space())
+	mut hdr := []u8{len: 4}
+	binary.little_endian_put_u32(mut hdr, u32(ls.adapters.len))
+	h.write(hdr) or { panic('lora graph_cache_key sha256 count write failed: ${err}') }
+	mut rec := []u8{len: 32}
+	for ad in ls.adapters {
+		write_len_prefixed_sha256(mut h, ad.module_key)
+		binary.little_endian_put_u32(mut rec[0..4], u32(ad.rank))
+		binary.little_endian_put_u32(mut rec[4..8], u32(ad.in_dim))
+		binary.little_endian_put_u32(mut rec[8..12], u32(ad.out_dim))
+		binary.little_endian_put_u32(mut rec[12..16], canonical_f32_bits(ad.scale))
+		binary.little_endian_put_u64(mut rec[16..24], unsafe { u64(ad.a_dev) })
+		binary.little_endian_put_u64(mut rec[24..32], unsafe { u64(ad.b_dev) })
+		h.write(rec) or { panic('lora graph_cache_key sha256 adapter write failed: ${err}') }
+	}
+	mut side := []u8{len: 17}
+	side[0] = if ls.abl_proj.active { u8(1) } else { u8(0) }
+	binary.little_endian_put_u32(mut side[1..5], u32(ls.abl_proj.dim))
+	binary.little_endian_put_u32(mut side[5..9], canonical_f32_bits(ls.abl_proj.scale))
+	binary.little_endian_put_u64(mut side[9..17], unsafe { u64(ls.abl_proj.vec_dev) })
+	h.write(side) or { panic('lora graph_cache_key sha256 sidecar write failed: ${err}') }
+	digest := h.sum([]u8{})
+	hex_chars := '0123456789abcdef'
+	mut out := []u8{len: 3 + digest.len * 2}
+	out[0] = u8(`l`)
+	out[1] = u8(`s`)
+	out[2] = u8(`_`)
+	for i, b in digest {
+		out[3 + i * 2] = hex_chars[int(b >> 4)]
+		out[3 + i * 2 + 1] = hex_chars[int(b & 0x0f)]
+	}
+	return out.bytestr()
 }
 
 pub fn parse_lora_specs(raw string) ![]LoraSpec {

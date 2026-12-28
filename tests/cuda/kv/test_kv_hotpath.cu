@@ -351,7 +351,11 @@ void test_nvfp4_paged_attn_decode_mr(const TestArgs& args, int& fails) {
     fill_rand_f16(h_fp16, rng, -0.5f, 0.5f);
 
     std::vector<int32_t> h_seal_slots(num_pages), h_seal_ids(num_pages), h_live_slots(num_pages, -1), h_bt(num_pages);
-    for (int p = 0; p < num_pages; ++p) { h_seal_slots[p] = p; h_seal_ids[p] = p; h_bt[p] = p; }
+    for (int p = 0; p < num_pages; ++p) {
+        h_seal_slots[p] = p;
+        h_seal_ids[p] = p;
+        h_bt[p] = p;
+    }
     h_live_slots[num_pages - 1] = num_pages - 1;
     int32_t h_rid = 0;
 
@@ -1135,11 +1139,18 @@ void test_aqua_kv_all_6(int& fails) {
               (es_aqua_kv_anchor_4bit_dequant_f16(nullptr, d_s4, d_m4, d_rec1, num_tokens, d_out, group_size, nullptr) == ES_ERR_INVALID_ARG);
     report_case("es_aqua_kv_anchor_4bit_quant_dequant", a4_ok && g4, a4_err, a4_err, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_xa)); CUDA_CHECK(cudaFree(d_xb)); CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_b));
-    CUDA_CHECK(cudaFree(d_pred)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_rec1));
+    CUDA_CHECK(cudaFree(d_xa));
+    CUDA_CHECK(cudaFree(d_xb));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_pred));
+    CUDA_CHECK(cudaFree(d_y));
+    CUDA_CHECK(cudaFree(d_rec1));
     CUDA_CHECK(cudaFree(d_rec2)); CUDA_CHECK(cudaFree(d_fused));
     CUDA_CHECK(cudaFree(d_c2)); CUDA_CHECK(cudaFree(d_c4));
-    CUDA_CHECK(cudaFree(d_s2)); CUDA_CHECK(cudaFree(d_s4)); CUDA_CHECK(cudaFree(d_m4));
+    CUDA_CHECK(cudaFree(d_s2));
+    CUDA_CHECK(cudaFree(d_s4));
+    CUDA_CHECK(cudaFree(d_m4));
 }
 
 void test_sgf_rerope_qsa_repool_and_mr_gated(int& fails) {
@@ -1364,8 +1375,12 @@ void test_sgf_rerope_qsa_repool_and_mr_gated(int& fails) {
         report_case("es_sealkv_prewarm_scratch", prewarm_rc == ES_OK,
                     (float)prewarm_rc, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-        CUDA_CHECK(cudaFree(d_sealkv)); CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_gate));
-        CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_out_mr)); CUDA_CHECK(cudaFree(d_out_gated));
+        CUDA_CHECK(cudaFree(d_sealkv));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_gate));
+        CUDA_CHECK(cudaFree(d_suh));
+        CUDA_CHECK(cudaFree(d_out_mr));
+        CUDA_CHECK(cudaFree(d_out_gated));
         CUDA_CHECK(cudaFree(d_pool)); CUDA_CHECK(cudaFree(d_kmean));
         CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
         CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));

@@ -3,6 +3,7 @@
 module server
 
 import config
+import crypto.sha256
 import encoding.base64
 import kv
 import loader
@@ -41,8 +42,27 @@ fn vdurl_model_with_vision() &model.Qwen4ExpModel {
 	}
 }
 
-fn vdurl_tokens_for(raw []u8, n_embeds int) (multimodal.EncodedImageTokens, u64, string) {
-	img_hash := multimodal.fnv1a_hash_bytes(raw)
+fn vdurl_embed_cache_key(raw []u8, vcfg multimodal.VisionModelConfig) u64 {
+	cfg_hash := multimodal.vision_cache_config_hash(vcfg)
+	raw_sha := multimodal.compute_image_sha256_hex(raw)
+	digest := sha256.sum256('raw=${raw_sha}|cfg=${cfg_hash}'.bytes()).hex()
+	mut h := u64(0)
+	for i := 0; i < 16 && i < digest.len; i++ {
+		c := digest[i]
+		nib := if c >= `0` && c <= `9` {
+			u64(c - `0`)
+		} else if c >= `a` && c <= `f` {
+			u64(c - `a` + 10)
+		} else {
+			u64(0)
+		}
+		h = (h << 4) | nib
+	}
+	return if h == 0 { u64(1) } else { h }
+}
+
+fn vdurl_tokens_for(raw []u8, vcfg multimodal.VisionModelConfig, n_embeds int) (multimodal.EncodedImageTokens, u64, string) {
+	img_hash := vdurl_embed_cache_key(raw, vcfg)
 	sha := multimodal.compute_image_sha256_hex(raw)
 	tok := multimodal.EncodedImageTokens{
 		embeds_f16:  []u16{len: n_embeds, init: u16(0x3c00)}
@@ -61,8 +81,8 @@ fn test_multimodal_data_url_cache_full_is_nonfatal_and_reusable() {
 	// URL and made raw-cache insertion a fatal request error. Now the encoder's embed+sha
 	// cache serves the request, and the request is reused without capacity failures.
 	raw := []u8{len: 2 * 1024 * 1024, init: u8(7)}
-	tok, img_hash, sha := vdurl_tokens_for(raw, 16)
 	mut ve := vdurl_vision_model(1)
+	tok, img_hash, sha := vdurl_tokens_for(raw, ve.vcfg, 16)
 	assert ve.cache.insert_embeds_with_sha256(img_hash, sha, tok)
 	mut mdl := vdurl_model_with_vision()
 	mdl.vision_enc = &ve
@@ -73,10 +93,7 @@ fn test_multimodal_data_url_cache_full_is_nonfatal_and_reusable() {
 		dry_run: true
 	})
 	defer {
-		if h.owner != unsafe { nil } {
-			h.owner.stop()
-			h.owner = unsafe { nil }
-		}
+		h.close_resources()
 	}
 	url := 'data:image/png;base64,' + base64.encode(raw)
 	media := [MediaAttachment{
@@ -108,8 +125,8 @@ fn test_multimodal_data_url_raw_insert_does_not_evict_embeddings() {
 	// previously be inserted as an auxiliary raw entry and evict the embedding it was
 	// meant to accompany. With the unused insertion removed the embed survives reuse.
 	raw := []u8{len: 600 * 1024, init: u8(9)}
-	tok, img_hash, sha := vdurl_tokens_for(raw, 300000)
 	mut ve := vdurl_vision_model(1)
+	tok, img_hash, sha := vdurl_tokens_for(raw, ve.vcfg, 300000)
 	assert ve.cache.insert_embeds_with_sha256(img_hash, sha, tok)
 	// Pre-existing raw entry is also preserved/accounted independently.
 	mut mdl := vdurl_model_with_vision()
@@ -121,10 +138,7 @@ fn test_multimodal_data_url_raw_insert_does_not_evict_embeddings() {
 		dry_run: true
 	})
 	defer {
-		if h.owner != unsafe { nil } {
-			h.owner.stop()
-			h.owner = unsafe { nil }
-		}
+		h.close_resources()
 	}
 	url := 'data:image/png;base64,' + base64.encode(raw)
 	media := [MediaAttachment{

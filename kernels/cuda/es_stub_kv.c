@@ -844,6 +844,23 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_attn_hybrid_sink_fp16_tail_q_masked_f16(
+    const void* q, const void* k_early, const void* v_early,
+    const void* k_tail_q, const void* v_tail_q, const void* k_tail_scales,
+    const void* v_tail_scales, void* out, float* out_lse, int32_t bsz,
+    int32_t q_len, int32_t kv_len, int32_t n_early, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t head_dim, float sm_scale, int32_t causal,
+    int32_t q_offset, int32_t tail_mode, const uint8_t* is_streaming_head,
+    int32_t sink_len, int32_t window_len, es_stream_t stream) {
+    (void)q; (void)k_early; (void)v_early; (void)k_tail_q; (void)v_tail_q;
+    (void)k_tail_scales; (void)v_tail_scales; (void)out; (void)out_lse;
+    (void)bsz; (void)q_len; (void)kv_len; (void)n_early; (void)num_q_heads;
+    (void)num_kv_heads; (void)head_dim; (void)sm_scale; (void)causal;
+    (void)q_offset; (void)tail_mode; (void)is_streaming_head;
+    (void)sink_len; (void)window_len; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_kv_kdtree_dual_bound_prune_f32(
     const float* node_centroids, const double* node_radii,
     const float* node_aabb_min, const float* node_aabb_max,
@@ -1020,5 +1037,58 @@ es_status_t es_sgf_rerope_slots_f16(
     (void)k_f16; (void)d_delta_pos; (void)n_slots; (void)n_kv_heads;
     (void)head_dim; (void)rot_dim; (void)rope_theta; (void)yarn_factor;
     (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_hot_cache_step_u32(
+    uint32_t* hot_tags, uint32_t* dirty_bm, uint32_t* promote_bm,
+    int32_t* promote_count, int32_t* promote_slots, uint32_t* promote_blocks,
+    const uint32_t* src_rows_u4, uint32_t* dst_host_rows_u4,
+    int32_t* out_slots, int32_t* out_promoted, const uint32_t* req_blocks,
+    int32_t n_reqs, int32_t num_sets, int32_t pin_blocks,
+    int32_t dirty_bm_words, int32_t promote_bm_words, int32_t max_q,
+    uint32_t vec4_per_row, uint32_t admit_mode, es_stream_t stream) {
+    (void)hot_tags; (void)dirty_bm; (void)promote_bm; (void)promote_count;
+    (void)promote_slots; (void)promote_blocks; (void)src_rows_u4; (void)dst_host_rows_u4;
+    (void)out_slots; (void)out_promoted; (void)req_blocks; (void)n_reqs;
+    (void)num_sets; (void)pin_blocks; (void)dirty_bm_words; (void)promote_bm_words;
+    (void)max_q; (void)vec4_per_row; (void)admit_mode; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_nvfp4_pack_row128(
+    const float* src_f32, void* dst_packed, float* dst_decoded_f32,
+    int32_t n_rows, int32_t scaled_mode, es_stream_t stream) {
+    (void)src_f32; (void)dst_packed; (void)dst_decoded_f32;
+    (void)n_rows; (void)scaled_mode; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_spec_splitk_attn_128(
+    const float* q_f32, const float* k_f32, const float* v_f32,
+    float* out_f32, int32_t* out_v_skipped, int32_t n_blocks,
+    int32_t block_tokens, int32_t k_splits, float sm_scale,
+    int32_t enable_v_skip, es_stream_t stream) {
+    (void)q_f32; (void)k_f32; (void)v_f32; (void)out_f32; (void)out_v_skipped;
+    (void)n_blocks; (void)block_tokens; (void)k_splits; (void)sm_scale;
+    (void)enable_v_skip; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_flash_decode_6tier_f32(
+    const float* q_f32, const float* k_f32, const float* v_f32,
+    float* out_f32, int32_t seq_len, int32_t head_dim, int32_t num_tiers,
+    float sm_scale, es_stream_t stream) {
+    (void)q_f32; (void)k_f32; (void)v_f32; (void)out_f32;
+    (void)seq_len; (void)head_dim; (void)num_tiers; (void)sm_scale; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_wavefront_mask_f32(
+    const float* seed_key_f32, const float* block_keys_f32,
+    uint8_t* out_mask, int32_t num_blocks, int32_t key_dim,
+    float coh_tau, es_stream_t stream) {
+    (void)seed_key_f32; (void)block_keys_f32; (void)out_mask;
+    (void)num_blocks; (void)key_dim; (void)coh_tau; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }

@@ -773,6 +773,9 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 		d2_check_rc(cuda.diff_rmsnorm_per_head_bf16(d_tk, d_tk_nw, txt_rows, cfg.num_heads,
 			cfg.head_dim, cfg.qk_norm_eps, stream), '${prefix}.txt_k_norm')!
 		if bi == 0 && kv0_update {
+			kv0_save_q_lbl := '${prefix}.kv0_save_q'
+			kv0_save_k_lbl := '${prefix}.kv0_save_k'
+			kv0_save_v_lbl := '${prefix}.kv0_save_v'
 			for b := 0; b < bsz; b++ {
 				if b == 1 && kv0_b0 != unsafe { nil } && voidptr(kv0_b0) == voidptr(kv0_b1) {
 					continue
@@ -784,14 +787,11 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 				}
 				if c != unsafe { nil } && c.valid && c.d_tq0 != unsafe { nil } {
 					d2_check_rc(cuda.memcpy_async(c.d_tq0, d2_slice_bf16(d_tq, b * txt_len * h),
-						txt_bytes, cuda.cuda_memcpy_device_to_device, stream),
-						'${prefix}.kv0_save_q')!
+						txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_save_q_lbl)!
 					d2_check_rc(cuda.memcpy_async(c.d_tk0, d2_slice_bf16(d_tk, b * txt_len * h),
-						txt_bytes, cuda.cuda_memcpy_device_to_device, stream),
-						'${prefix}.kv0_save_k')!
+						txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_save_k_lbl)!
 					d2_check_rc(cuda.memcpy_async(c.d_tv0, d2_slice_bf16(d_tv, b * txt_len * h),
-						txt_bytes, cuda.cuda_memcpy_device_to_device, stream),
-						'${prefix}.kv0_save_v')!
+						txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_save_v_lbl)!
 					c.kv0_valid = true
 					c.kv0_sig_bits = sig_bits
 					c.kv0_pool_ptr = if b == 0 { pool_ptr_b0 } else { pool_ptr_b1 }
@@ -801,6 +801,9 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 			}
 		}
 	} else {
+		kv0_load_q_lbl := '${prefix}.kv0_load_q'
+		kv0_load_k_lbl := '${prefix}.kv0_load_k'
+		kv0_load_v_lbl := '${prefix}.kv0_load_v'
 		for b := 0; b < bsz; b++ {
 			mut c := if b == 0 {
 				unsafe { &GpuSd35TextKvCache(kv0_b0) }
@@ -808,11 +811,11 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 				unsafe { &GpuSd35TextKvCache(kv0_b1) }
 			}
 			d2_check_rc(cuda.memcpy_async(d2_slice_bf16(d_tq, b * txt_len * h), c.d_tq0,
-				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.kv0_load_q')!
+				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_load_q_lbl)!
 			d2_check_rc(cuda.memcpy_async(d2_slice_bf16(d_tk, b * txt_len * h), c.d_tk0,
-				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.kv0_load_k')!
+				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_load_k_lbl)!
 			d2_check_rc(cuda.memcpy_async(d2_slice_bf16(d_tv, b * txt_len * h), c.d_tv0,
-				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.kv0_load_v')!
+				txt_bytes, cuda.cuda_memcpy_device_to_device, stream), kv0_load_v_lbl)!
 			c.kv0_hits++
 		}
 	}
@@ -821,6 +824,8 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 	d_k_all := scope.alloc(u64(bsz * joint_len * h) * 2)!
 	d_v_all := scope.alloc(u64(bsz * joint_len * h) * 2)!
 	d_attn_all := scope.alloc(u64(bsz * joint_len * h) * 2)!
+	pag_id_lbl := '${prefix}.pag_id'
+	joint_sdpa_lbl := '${prefix}.joint_sdpa'
 	for b := 0; b < bsz; b++ {
 		d2_concat_rows_bf16(d2_slice_bf16(d_iq, b * img_len * h), img_len,
 			d2_slice_bf16(d_tq, b * txt_len * h), txt_len, h,
@@ -834,13 +839,13 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 		ab := d2_slice_bf16(d_attn_all, b * joint_len * h)
 		if pag_perturb {
 			d2_check_rc(cuda.memcpy_async(ab, d2_slice_bf16(d_v_all, b * joint_len * h),
-				joint_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.pag_id')!
+				joint_bytes, cuda.cuda_memcpy_device_to_device, stream), pag_id_lbl)!
 		} else {
 			d2_check_rc(cuda.diff_gqa_sdpa_bf16(d2_slice_bf16(d_q_all, b * joint_len * h),
 				d2_slice_bf16(d_k_all, b * joint_len * h),
 				d2_slice_bf16(d_v_all, b * joint_len * h), ab, joint_len, joint_len,
 				cfg.num_heads, cfg.num_heads, cfg.head_dim, 0, sm_scale, stream),
-				'${prefix}.joint_sdpa')!
+				joint_sdpa_lbl)!
 		}
 	}
 
@@ -855,13 +860,15 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 	} else {
 		d_img_cat := d_iq
 		d_txt_cat := d_tq
+		gather_img_lbl := '${prefix}.gather_img'
+		gather_txt_lbl := '${prefix}.gather_txt'
 		for b := 0; b < bsz; b++ {
 			d2_check_rc(cuda.memcpy_async(d2_slice_bf16(d_img_cat, b * img_len * h),
 				d2_slice_bf16(d_attn_all, b * joint_len * h), img_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${prefix}.gather_img')!
+				cuda.cuda_memcpy_device_to_device, stream), gather_img_lbl)!
 			d2_check_rc(cuda.memcpy_async(d2_slice_bf16(d_txt_cat, b * txt_len * h),
 				d2_slice_bf16(d_attn_all, b * joint_len * h + img_len * h), txt_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${prefix}.gather_txt')!
+				cuda.cuda_memcpy_device_to_device, stream), gather_txt_lbl)!
 		}
 		d2_linear_bf16(mut w, mut scope, '${prefix}.img_proj', d_img_cat, d_img_attn, img_rows,
 			h, h, sd35_loras_for(loras_by_key, '${prefix}.img_proj'), stream)!
@@ -906,11 +913,12 @@ fn sd35_joint_block_gpu_b(cfg &Sd35Config, mut w GpuModelWeights, mut scope GpuB
 		d2_check_rc(cuda.diff_rmsnorm_per_head_bf16(d_dk, d_dk_nw, img_rows, cfg.num_heads,
 			cfg.head_dim, cfg.qk_norm_eps, stream), '${prefix}.dual_k_norm')!
 		d_dual_raw := scope.alloc(u64(img_rows * h) * 2)!
+		dual_sdpa_lbl := '${prefix}.dual_sdpa'
 		for b := 0; b < bsz; b++ {
 			d2_check_rc(cuda.diff_gqa_sdpa_bf16(d2_slice_bf16(d_dq, b * img_len * h),
 				d2_slice_bf16(d_dk, b * img_len * h), d2_slice_bf16(d_dv, b * img_len * h),
 				d2_slice_bf16(d_dual_raw, b * img_len * h), img_len, img_len, cfg.num_heads,
-				cfg.num_heads, cfg.head_dim, 0, sm_scale, stream), '${prefix}.dual_sdpa')!
+				cfg.num_heads, cfg.head_dim, 0, sm_scale, stream), dual_sdpa_lbl)!
 		}
 		d_dual_out := scope.alloc(u64(img_rows * h) * 2)!
 		d2_linear_bf16(mut w, mut scope, '${prefix}.dual_proj', d_dual_raw, d_dual_out,
@@ -1005,11 +1013,48 @@ fn sd35_controlnet_residuals_gpu(cfg &Sd35Config, cn &GpuSd35ControlNet, mut sco
 		d_c_img, d_c_img_next = d_c_img_next, d_c_img
 		d_c_txt, d_c_txt_next = d_c_txt_next, d_c_txt
 		d_res := scope.alloc(u64(img_len * h) * 2)!
-		d2_linear_bf16(mut cw, mut scope, 'zero_out_projs.${bi}', d_c_img, d_res, img_len, h,
+		d2_linear_bf16(mut cw, mut scope, sd35_zero_out_proj_key(bi), d_c_img, d_res, img_len, h,
 			h, []GpuLoraAdapter{}, stream)!
 		residuals << d_res
 	}
 	return residuals
+}
+
+fn sd35_zero_out_proj_key(bi int) string {
+	return 'zero_out_projs.${bi}'
+}
+
+fn unet_tb_pfx(p string, bi int) string {
+	return '${p}.transformer_blocks.${bi}'
+}
+
+fn unet_blk_pfx(side string, li int, kind string, ji int) string {
+	return '${side}.${li}.${kind}.${ji}'
+}
+
+fn unet_sub_key(p string, s string) string {
+	return '${p}.${s}'
+}
+
+fn unet_stage_key(side string, li int, s string) string {
+	return '${side}.${li}.${s}'
+}
+
+fn unet_idx_key(p string, i int) string {
+	return '${p}.${i}'
+}
+
+fn unet_dense_out_dim(w &GpuModelWeights, key string, fallback int) int {
+	if l := w.exl3_layers[key] {
+		return l.out_features
+	}
+	if b := w.dense_tensors['${key}.weight'] {
+		return int(b.shape[0])
+	}
+	if b := w.dense_tensors[key] {
+		return int(b.shape[0])
+	}
+	return fallback
 }
 
 // gpu_sd35_forward_with_scope executes full-graph BF16 SD3.5 MMDiT velocity prediction
@@ -1160,7 +1205,7 @@ fn gpu_sd35_forward_with_scope(cfg &Sd35Config, mut w GpuModelWeights, mut scope
 				continue
 			}
 			d2_check_rc(cuda.diff_add_bias_bf16(d_img, cn_res_list[ui][bi], d_img, img_len, h,
-				0, eff_w, stream), 'sd35.cn.inject.${bi}')!
+				0, eff_w, stream), 'sd35.cn.inject')!
 		}
 	}
 

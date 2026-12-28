@@ -676,6 +676,7 @@ fn (m &Qwen4ExpModel) prewarm_nc_graph_scratch(max_rows i32, has_mxfp4_moe bool,
 	nc_check(cuda.nc_gemv_4b6b_prewarm_scratch(gemv_rows, 18432, 16, stream), 'nc_gemv_4b6b_prewarm_scratch')!
 }
 
+@[unsafe]
 fn (mut m Qwen4ExpModel) load_nc_f32_first(mut sl loader.ShardLoader, bases []string, dry_run bool) !&f32 {
 	for b in bases {
 		if _ := m.manifest.resolve_quant_tensor(b) {
@@ -718,21 +719,27 @@ fn (mut m Qwen4ExpModel) load_nc_f32_first(mut sl loader.ShardLoader, bases []st
 }
 
 fn (mut m Qwen4ExpModel) load_nc_conn(mut sl loader.ShardLoader, prefix string, dry_run bool) !NemoChonkConnectionWeights {
-	r_ptr := m.load_nc_f32_first(mut sl, [
-		'${prefix}.reader.read_logit',
-		'${prefix}.read_logit',
-		'${prefix}.read_logits',
-	], dry_run)!
-	w_ptr := m.load_nc_f32_first(mut sl, [
-		'${prefix}.writer.write_logit',
-		'${prefix}.write_logit',
-		'${prefix}.write_logits',
-	], dry_run)!
-	ret_ptr := m.load_nc_f32_first(mut sl, [
-		'${prefix}.writer.discount.retention_logit',
-		'${prefix}.retention_logit',
-		'${prefix}.retention_logits',
-	], dry_run)!
+	r_ptr := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'${prefix}.reader.read_logit',
+			'${prefix}.read_logit',
+			'${prefix}.read_logits',
+		], dry_run)!
+	}
+	w_ptr := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'${prefix}.writer.write_logit',
+			'${prefix}.write_logit',
+			'${prefix}.write_logits',
+		], dry_run)!
+	}
+	ret_ptr := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'${prefix}.writer.discount.retention_logit',
+			'${prefix}.retention_logit',
+			'${prefix}.retention_logits',
+		], dry_run)!
+	}
 	return NemoChonkConnectionWeights{
 		read_logit:      r_ptr
 		write_logit:     w_ptr
@@ -778,10 +785,14 @@ fn (mut m Qwen4ExpModel) load_nc_layer_container(mut sl loader.ShardLoader, pref
 		'${prefix}.gdp.v_conv1d',
 		'${prefix}.v_conv1d',
 	])
-	gdp_a_log := m.load_nc_f32_first(mut sl, ['${prefix}.attention.decay.A_log',
-		'${prefix}.gdp.decay.A_log', '${prefix}.decay.A_log'], dry_run)!
-	gdp_dt_bias := m.load_nc_f32_first(mut sl, ['${prefix}.attention.decay.dt_bias',
-		'${prefix}.gdp.decay.dt_bias', '${prefix}.decay.dt_bias'], dry_run)!
+	gdp_a_log := unsafe {
+		m.load_nc_f32_first(mut sl, ['${prefix}.attention.decay.A_log',
+			'${prefix}.gdp.decay.A_log', '${prefix}.decay.A_log'], dry_run)!
+	}
+	gdp_dt_bias := unsafe {
+		m.load_nc_f32_first(mut sl, ['${prefix}.attention.decay.dt_bias',
+			'${prefix}.gdp.decay.dt_bias', '${prefix}.decay.dt_bias'], dry_run)!
+	}
 	gdp_o_norm, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, [
 		'${prefix}.attention.o_norm',
 		'${prefix}.gdp.o_norm',
@@ -831,10 +842,12 @@ fn (mut m Qwen4ExpModel) load_nc_layer_container(mut sl loader.ShardLoader, pref
 		'${prefix}.ffn.w2'])
 
 	// Latent Shortcut MoE
-	sc_reader := m.load_nc_f32_first(mut sl, [
-		'${prefix}.shortcut_moe_reader.read_logit',
-		'${prefix}.ffn.shortcut_moe_reader.read_logit',
-	], dry_run)!
+	sc_reader := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'${prefix}.shortcut_moe_reader.read_logit',
+			'${prefix}.ffn.shortcut_moe_reader.read_logit',
+		], dry_run)!
+	}
 	sc_pre_norm, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, [
 		'${prefix}.shortcut_moe_pre_norm',
 		'${prefix}.ffn.shortcut_moe_pre_norm',
@@ -844,11 +857,13 @@ fn (mut m Qwen4ExpModel) load_nc_layer_container(mut sl loader.ShardLoader, pref
 		'${prefix}.feed_forward.gate',
 		'${prefix}.gate',
 	])
-	moe_rb := m.load_nc_f32_first(mut sl, [
-		'${prefix}.ffn.router_biases',
-		'${prefix}.feed_forward.router_biases',
-		'${prefix}.router_biases',
-	], dry_run)!
+	moe_rb := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'${prefix}.ffn.router_biases',
+			'${prefix}.feed_forward.router_biases',
+			'${prefix}.router_biases',
+		], dry_run)!
+	}
 	routed_down := m.load_linear_first(mut sl, [
 		'${prefix}.ffn.routed_expert_down_proj',
 		'${prefix}.feed_forward.routed_expert_down_proj',
@@ -1064,9 +1079,15 @@ fn (mut m Qwen4ExpModel) load_nemochonk_weights(dry_run bool) !int {
 			return error('load_nemochonk_weights: FITQ container ${m.fitq_weights.fitq_file.path} decoded no loadable tensors')
 		}
 	} else if m.device_arena.weights_warm {
-		_ = sl.populate_warm_device_ptrs(false)!
+		warm_n := sl.populate_warm_device_ptrs(false)!
+		if warm_n <= 0 {
+			return error('load_nemochonk_weights: weights_warm=true populated 0 warm device tensors')
+		}
 	} else if !dry_run && cuda.is_cuda_enabled() {
-		_ = sl.preload_shards_parallel(&m.streams, false)!
+		pre_n := sl.preload_shards_parallel(&m.streams, false)!
+		if pre_n <= 0 {
+			return error('load_nemochonk_weights: preload_shards_parallel loaded 0 tensors')
+		}
 	}
 
 	tok_embeddings_lin := m.load_linear_first(mut sl, [
@@ -1097,10 +1118,12 @@ fn (mut m Qwen4ExpModel) load_nemochonk_weights(dry_run bool) !int {
 	} else {
 		i32(0)
 	}
-	ro_logit := m.load_nc_f32_first(mut sl, [
-		'wide_residual_readout.read_logit',
-		'wide_residual_readout.read_logits',
-	], dry_run)!
+	ro_logit := unsafe {
+		m.load_nc_f32_first(mut sl, [
+			'wide_residual_readout.read_logit',
+			'wide_residual_readout.read_logits',
+		], dry_run)!
+	}
 
 	n_containers := if m.manifest.cfg.num_weight_layers > 0 {
 		m.manifest.cfg.num_weight_layers

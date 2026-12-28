@@ -52,7 +52,7 @@ fn wave220b_cpu_ref(
 	hidden_dim int,
 	num_experts int,
 	top_k int,
-	norm_topk_prob bool,
+	norm_topk_prob bool
 ) ([]i32, []f32, f32) {
 	mut logits := []f32{len: num_experts}
 	for e in 0 .. num_experts {
@@ -119,7 +119,7 @@ fn wave220b_poison_outputs(
 	canary_n int,
 	canary_i32 i32,
 	canary_f32_bits u32,
-	stream Stream,
+	stream Stream
 ) {
 	qnan_f32 := math.f32_from_bits(u32(0x7fc00000))
 	canary_f32 := math.f32_from_bits(canary_f32_bits)
@@ -146,7 +146,7 @@ fn wave220b_check_canaries(
 	canary_n int,
 	canary_i32 i32,
 	canary_f32_bits u32,
-	label string,
+	label string
 ) {
 	for i in 0 .. canary_n {
 		assert ids[out_stride + i] == canary_i32, 'wave220b ${label} ids trailing canary clobbered at +${i}'
@@ -695,8 +695,7 @@ fn test_wave223c_moe_dn_decode_c1_wnt8_parity_and_graph_replays() {
 				// Reference run: rows = 4.
 				assert memcpy_async(d_out, h_poison_ref.data, u64(h_poison_ref.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 				rc_ref := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -713,8 +712,7 @@ fn test_wave223c_moe_dn_decode_c1_wnt8_parity_and_graph_replays() {
 				// Eager c=1 run (single-barrier WNT=8, SPLIT_K=1 Down decode).
 				assert memcpy_async(d_out, h_poison_c1.data, u64(h_poison_c1.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 				rc_c1 := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -745,8 +743,7 @@ fn test_wave223c_moe_dn_decode_c1_wnt8_parity_and_graph_replays() {
 				// Capture CUDA graph at rows=1 and replay 10x with Law 33 NaN poisoning before each replay.
 				assert stream_begin_capture(stream) == 0
 				rc_cap := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -1072,8 +1069,7 @@ fn test_wave226a_moe_grouped_use_det_and_gu_sk1_parity_and_graph_replays() {
 				// Eager run with Law 33 NaN poisoning + trailing canaries.
 				assert memcpy_async(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 				rc_eager := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),
@@ -1093,8 +1089,7 @@ fn test_wave226a_moe_grouped_use_det_and_gu_sk1_parity_and_graph_replays() {
 				// Capture CUDA graph and replay 10x with Law 33 NaN poisoning before each replay.
 				assert stream_begin_capture(stream) == 0
 				rc_cap := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),

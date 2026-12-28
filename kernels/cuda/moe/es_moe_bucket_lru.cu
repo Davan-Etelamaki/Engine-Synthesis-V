@@ -4,6 +4,8 @@
 // Zero static per-device globals or thread_local scratch; STACK:0 LOCAL:0.
 
 #include "es_kernels/es_gemv_moe_synth.h"
+#include "es_kernels/moe.h"
+#include "ops/ops_lat8_codec_internal.cuh"
 
 #include <cuda_runtime.h>
 #include <math.h>
@@ -179,13 +181,15 @@ __global__ void __launch_bounds__(256) moe_lru_heat_step_kernel(
     int32_t local_max_cold_id = -1;
 
     for (int32_t e = tid; e < num_experts; e += nthreads) {
-        const float prev = d_heat_ema[e];
+        const float raw_prev = d_heat_ema[e];
+        const float prev = isfinite(raw_prev) ? raw_prev : 0.0f;
         const float cnt = static_cast<float>(d_expert_counts[e] > 0 ? d_expert_counts[e] : 0);
         const float h = fmaf(decay, prev, one_minus_decay * cnt);
         d_heat_ema[e] = h;
         local_total += h;
 
-        const bool eligible = (current_step - d_last_swap_step[e]) >= min_steps;
+        const bool eligible = (static_cast<int64_t>(current_step) -
+                               static_cast<int64_t>(d_last_swap_step[e])) >= static_cast<int64_t>(min_steps);
         if (eligible) {
             if (d_resident_mask[e] != 0u) {
                 if (local_min_res_id < 0 || h < local_min_res ||
@@ -270,6 +274,7 @@ __global__ void __launch_bounds__(256) moe_lru_heat_step_kernel(
                 prom_out = best_prom_id;
                 gain_out = gain;
                 if (apply_swap != 0) {
+                    __threadfence();
                     d_resident_mask[evict_out] = 0u;
                     d_resident_mask[prom_out] = 1u;
                     d_last_swap_step[evict_out] = current_step;
@@ -376,7 +381,8 @@ extern "C" es_status_t es_moe_lru_heat_step(
 {
     if (!d_expert_counts || !d_heat_ema || !d_resident_mask || !d_last_swap_step ||
         !d_out_evict_id || !d_out_promote_id || !d_out_swap_gain ||
-        num_experts <= 0 || decay < 0.0f || decay >= 1.0f || min_gain < 0.0f || min_steps < 0) {
+        num_experts <= 0 || !isfinite(decay) || decay < 0.0f || decay >= 1.0f ||
+        !isfinite(min_gain) || min_gain < 0.0f || min_steps < 0) {
         return ES_ERR_INVALID_ARG;
     }
     moe_lru_heat_step_kernel<<<1, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
@@ -417,5 +423,63 @@ extern "C" es_status_t es_mxfp4_e2m1_e8m0_decode_f32(
         scales_e8m0,
         out_f32,
         num_blocks);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+}
+
+namespace {
+
+__global__ __launch_bounds__(128) void moe_lat8_dot_225bpw_kernel(
+    const es_lat8::EsLat8Block64* __restrict__ blocks,
+    const uint32_t* __restrict__ lut32,
+    uint32_t lut_size,
+    const float* __restrict__ x_f32,
+    float* __restrict__ out_y_f32,
+    int32_t out_rows,
+    int32_t n_blocks)
+{
+    __shared__ uint32_t sh_lut[256];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    for (uint32_t i = tid; i < lut_size; i += static_cast<uint32_t>(blockDim.x)) {
+        sh_lut[i] = lut32[i];
+    }
+    __syncthreads();
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) +
+                        static_cast<int32_t>(threadIdx.x);
+    if (row >= out_rows) return;
+    float acc = 0.0f;
+    const es_lat8::EsLat8Block64* row_blks = blocks + static_cast<size_t>(row) * n_blocks;
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        acc += es_lat8::dot_block64_lut32(row_blks + b, sh_lut, lut_size, x_f32 + static_cast<size_t>(b) * 64u);
+    }
+    out_y_f32[row] = acc;
+}
+
+}  // namespace
+
+extern "C" es_status_t es_moe_lat8_dot_225bpw(
+    const void* blocks_ptr,
+    const uint32_t* lut32_ptr,
+    uint32_t lut_size,
+    const float* x_f32,
+    float* out_y_f32,
+    int32_t out_rows,
+    int32_t n_blocks,
+    es_stream_t stream)
+{
+    if (!blocks_ptr || !lut32_ptr || !x_f32 || !out_y_f32 ||
+        lut_size == 0u || lut_size > 256u || out_rows <= 0 || n_blocks <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const int32_t threads = 128;
+    const int32_t grid = (out_rows + threads - 1) / threads;
+    moe_lat8_dot_225bpw_kernel<<<grid, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const es_lat8::EsLat8Block64*>(blocks_ptr),
+        lut32_ptr,
+        lut_size,
+        x_f32,
+        out_y_f32,
+        out_rows,
+        n_blocks);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }

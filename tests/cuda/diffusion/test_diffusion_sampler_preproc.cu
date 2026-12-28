@@ -461,10 +461,14 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
             const size_t off = (static_cast<size_t>(y) * w + x) * 3;
             uint8_t r = 20u, g = 25u, b = 30u;
             if (y >= h / 4 && y < (3 * h) / 4 && x >= w / 4 && x < (3 * w) / 4) {
-                r = 220u; g = 200u; b = 180u;
+                r = 220u;
+                g = 200u;
+                b = 180u;
             }
             if (std::abs(x - y) <= 1) {
-                r = 250u; g = 50u; b = 200u;
+                r = 250u;
+                g = 50u;
+                b = 200u;
             }
             hin[off + 0] = r;
             hin[off + 1] = g;
@@ -496,7 +500,9 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
             for (int dy = -2; dy <= 2; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
                     const size_t s = (static_cast<size_t>(clamp_i(y + dy, 0, h - 1)) * w + clamp_i(x + dx, 0, w - 1)) * 3;
-                    rs += hin[s + 0]; gs += hin[s + 1]; bs += hin[s + 2];
+                    rs += hin[s + 0];
+                    gs += hin[s + 1];
+                    bs += hin[s + 2];
                 }
             }
             const size_t d = (static_cast<size_t>(y) * w + x) * 3;
@@ -552,7 +558,9 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
                 }
                 const uint8_t v = static_cast<uint8_t>(std::rint(clamp_d(resp, 0.0, 255.0)));
                 const size_t d = (static_cast<size_t>(y) * w + x) * 3;
-                ref_se[d + 0] = v; ref_se[d + 1] = v; ref_se[d + 2] = v;
+                ref_se[d + 0] = v;
+                ref_se[d + 1] = v;
+                ref_se[d + 2] = v;
             }
         }
         const Err e_se = compare_u8(hout, ref_se);
@@ -603,7 +611,9 @@ static void test_preprocessors(bool quick, int warmup, int iters, cudaStream_t s
                 }
                 if (invert) v = static_cast<uint8_t>(255u - v);
                 const size_t d = (static_cast<size_t>(y) * w + x) * 3;
-                ref_sc[d + 0] = v; ref_sc[d + 1] = v; ref_sc[d + 2] = v;
+                ref_sc[d + 0] = v;
+                ref_sc[d + 1] = v;
+                ref_sc[d + 2] = v;
             }
         }
         const Err e_sc = compare_u8(hout, ref_sc);
@@ -668,7 +678,10 @@ static void philox4x32_10_normal2_cpu(
         const uint32_t n1 = lo1;
         const uint32_t n2 = hi0 ^ c3 ^ k1;
         const uint32_t n3 = lo0;
-        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        c0 = n0;
+        c1 = n1;
+        c2 = n2;
+        c3 = n3;
         k0 += kW0; k1 += kW1;
     }
     const double u1 = (static_cast<double>(c0 >> 9) + 0.5) * (1.0 / 8388608.0);
@@ -804,7 +817,10 @@ static void test_sota_samplers(bool quick, int warmup, int iters, cudaStream_t s
         const float lam_s = 0.0f, lam_p = -0.35f, lam_t = static_cast<float>(h);
         std::vector<float> hzero(16, 0.0f), hcur(16, lam_s), hprev_m(16, lam_p), hnext_m(16, lam_t);
         GuardedBuf<float> gz(16), gc(16), gpm(16), gnm(16), gout(16);
-        gz.upload(hzero); gc.upload(hcur); gpm.upload(hprev_m); gnm.upload(hnext_m);
+        gz.upload(hzero);
+        gc.upload(hcur);
+        gpm.upload(hprev_m);
+        gnm.upload(hnext_m);
         ES_CHECK(es_diff_unipc_bh2_step_f32(gz.cptr(), gc.cptr(), gpm.cptr(), gout.ptr(), 16, ap, sp, ac, sc, 0.35f, 0, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         auto hex = gout.download();

@@ -283,6 +283,10 @@ fn test_dst_broadcast_oracle_clean_and_six_violation_classes() {
 	o_iso.record_observe(0, 99, 0, p0)
 	v_iso := o_iso.verify_complete()
 	assert v_iso.any(it.kind == .isolation)
+
+	// Real channel transport round-trip across 3 consumers -> 0 violations.
+	rt_violations := scheduler.verify_broadcast_roundtrip(3, 42, 64, 9001) or { panic(err) }
+	assert rt_violations.len == 0
 }
 
 fn mask_has_byte(m [4]u64, b u8) bool {
@@ -481,6 +485,36 @@ fn test_splade_monotone_pooling_f16_multivector_and_text_prep() {
 		assert math.f32_bits(fast[i].weight) == math.f32_bits(ref[i].weight)
 	}
 
+	// Production-scale parity check (64 * 512 = 32,768 elements) covering negatives,
+	// zeros, tiny subnormal-adjacent values, and larger positive activations.
+	prod_seq := 64
+	prod_vocab := 512
+	mut prod_logits := []f32{len: prod_seq * prod_vocab}
+	for t in 0 .. prod_seq {
+		for v in 0 .. prod_vocab {
+			bucket := (t * 31 + v * 17) % 23
+			prod_logits[t * prod_vocab + v] = match bucket {
+				0 { f32(0.0) }
+				1 { f32(1e-7) }
+				2 { f32(-2.5) }
+				3 { f32(42.25) }
+				else { f32(bucket - 11) * f32(0.3125) }
+			}
+		}
+	}
+	prod_fast := cognition.pool_splade_max_then_log1p(prod_logits, prod_seq, prod_vocab) or {
+		panic(err)
+	}
+	prod_ref := cognition.pool_splade_log1p_then_max_ref(prod_logits, prod_seq, prod_vocab) or {
+		panic(err)
+	}
+	assert prod_fast.len == prod_ref.len
+	assert prod_fast.len == prod_vocab
+	for i in 0 .. prod_fast.len {
+		assert prod_fast[i].token_id == prod_ref[i].token_id
+		assert math.f32_bits(prod_fast[i].weight) == math.f32_bits(prod_ref[i].weight)
+	}
+
 	// Shared-buffer F16 multivector packing + round-trip fidelity.
 	assert cognition.f16_bits_to_f32(cognition.f32_to_f16_bits(f32(0.0))) == f32(0.0)
 	assert cognition.f16_bits_to_f32(cognition.f32_to_f16_bits(f32(-1.5))) == f32(-1.5)
@@ -520,4 +554,38 @@ fn test_splade_monotone_pooling_f16_multivector_and_text_prep() {
 	if _ := cognition.format_text_prep_template('unclosed {text', 'x', 'y') {
 		assert false, 'expected unclosed brace rejection'
 	}
+}
+
+fn test_prefix_parser_arena_node_cap_fails_closed_preserving_ids() {
+	mut arena := cognition.new_prefix_parser_arena(0, [u64(0xffffffffffffffff), 0, 0, 0]!, 'root')
+	adv := fn (st u64, tok int) (u64, [4]u64, string) {
+		return st ^ u64(tok), [u64(0xffffffffffffffff), 0, 0, 0]!, 'n_${tok}'
+	}
+	mut first_id := 0
+	for i in 1 .. 65536 {
+		id := arena.step(0, i, adv) or { panic('unexpected cap before full at i=${i}: ${err}') }
+		if i == 1 {
+			first_id = id
+		}
+	}
+	assert arena.nodes.len == 65536
+	// Both parent_id == 0 and parent_id > 0 must fail closed without clearing existing IDs.
+	mut root_cap_err := false
+	_ := arena.step(0, 999999, adv) or {
+		root_cap_err = true
+		-1
+	}
+	assert root_cap_err, 'expected root step at arena cap to fail closed'
+	mut child_cap_err := false
+	_ := arena.step(first_id, 999999, adv) or {
+		child_cap_err = true
+		-1
+	}
+	assert child_cap_err, 'expected child step at arena cap to fail closed'
+	// Existing external state_id remains valid and intact.
+	assert arena.nodes.len == 65536
+	st := arena.state_at(first_id) or { panic(err) }
+	assert st.state_id == first_id
+	assert st.token_id == 1
+	assert (arena.rollback_to_depth(first_id, 0) or { panic(err) }) == 0
 }

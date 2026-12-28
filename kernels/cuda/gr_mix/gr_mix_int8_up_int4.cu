@@ -819,8 +819,16 @@ __global__ __launch_bounds__(320, 2) void gr_norm_down_cluster_int4_kernel(
         bufs.down_partials[j] = f_acc + sh_cta[0][warp] + sh_cta[1][warp] + sh_cta[2][warp];
     }
 #else
-    (void)streams_f32; (void)sublayer_out_f16; (void)prev_post_f32; (void)next_hc_norm_w;
-    (void)down_i4; (void)down_sc; (void)inject_f16; (void)rms_eps; (void)total_m; (void)bufs;
+    (void)streams_f32;
+    (void)sublayer_out_f16;
+    (void)prev_post_f32;
+    (void)next_hc_norm_w;
+    (void)down_i4;
+    (void)down_sc;
+    (void)inject_f16;
+    (void)rms_eps;
+    (void)total_m;
+    (void)bufs;
 #endif
     es_internal::es_pdl_trigger_block();
 }

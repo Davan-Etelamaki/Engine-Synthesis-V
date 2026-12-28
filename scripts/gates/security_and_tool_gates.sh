@@ -97,9 +97,9 @@ check_repo() {
     local root="$1"
     local errs=""
 
-    # 1. Compiled tool binary freshness (M6)
+    # 1. Compiled tool binary freshness (M6) — covers tools/*.v and split tools/*_src/*.v
     if [[ -d "${root}/tools" ]]; then
-        local src bin
+        local src bin src_dir
         while IFS= read -r src; do
             [[ -n "${src}" ]] || continue
             bin="${src%.v}"
@@ -107,6 +107,18 @@ check_repo() {
                 errs+="    stale tool binary: ${bin#"${root}/"} is older than ${src#"${root}/"}"$'\n'
             fi
         done < <(find "${root}/tools" -maxdepth 1 -type f -name '*.v' | sort)
+        while IFS= read -r src_dir; do
+            [[ -n "${src_dir}" ]] || continue
+            bin="${src_dir%_src}"
+            if [[ -f "${bin}" ]]; then
+                while IFS= read -r src; do
+                    [[ -n "${src}" ]] || continue
+                    if [[ "${src}" -nt "${bin}" ]]; then
+                        errs+="    stale split tool binary: ${bin#"${root}/"} is older than ${src#"${root}/"}"$'\n'
+                    fi
+                done < <(find "${src_dir}" -type f -name '*.v' | sort)
+            fi
+        done < <(find "${root}/tools" -maxdepth 1 -type d -name '*_src' | sort)
     fi
 
     # 2. Adapter path confinement in parse_one_adapter_spec (Rule 34a)
@@ -291,7 +303,22 @@ EOF
         echo "SELF-TEST FAIL: unguarded admin-ui/build.sh sabotage did not fire RED" >&2; return 1
     fi
 
-    echo "VERDICT: SELF-TEST GREEN (1 positive + 5 sabotages = RED)"
+    # Sabotage 1b: stale split tool binary (tools/*_src/*.v)
+    local s1b="${td}/s1b"; cp -r "${pos}" "${s1b}"
+    mkdir -p "${s1b}/tools/split_demo_src"
+    printf 'fn main() {}\n' > "${s1b}/tools/split_demo_src/main.v"
+    printf 'bin' > "${s1b}/tools/split_demo"
+    touch -d '-10 seconds' "${s1b}/tools/split_demo"
+    touch -d '+10 seconds' "${s1b}/tools/split_demo_src/main.v"
+    if check_repo "${s1b}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: stale split tool binary sabotage did not fire RED" >&2; return 1
+    fi
+    touch -d '+20 seconds' "${s1b}/tools/split_demo"
+    if ! check_repo "${s1b}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: fresh split tool binary positive control failed" >&2; return 1
+    fi
+
+    echo "VERDICT: SELF-TEST GREEN (2 positives + 6 sabotages = RED)"
     return 0
 }
 

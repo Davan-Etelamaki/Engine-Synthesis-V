@@ -104,14 +104,8 @@ fn arch_starts_with_kw(line []u8, kw string) bool {
 	return is_space(line[kw.len])
 }
 
-fn arch_scan_file(path string, src_prefix string, internal_pkgs map[string]bool) !ArchFileFacts {
-	mut mf := open_mapped_file(path)!
-	defer {
-		mf.close()
-	}
-	data := mf.bytes()
+fn arch_scan_bytes(data []u8, rel string, internal_pkgs map[string]bool) ArchFileFacts {
 	loc := count_newlines_fast(data)
-	rel := if path.starts_with(src_prefix) { path[src_prefix.len..] } else { path }
 	dir_mod := if slash := rel.index('/') { rel[..slash] } else { 'main' }
 
 	mut mod_name := dir_mod
@@ -207,74 +201,130 @@ fn arch_scan_file(path string, src_prefix string, internal_pkgs map[string]bool)
 	}
 }
 
-fn arch_tarjan_visit(v string, adj map[string][]string, mut st ArchTarjanState) {
-	st.index[v] = st.idx
-	st.lowlink[v] = st.idx
-	st.idx++
-	st.stack << v
-	st.on_stack[v] = true
-
-	for w in adj[v] {
-		if w !in st.index {
-			arch_tarjan_visit(w, adj, mut st)
-			if st.lowlink[w] < st.lowlink[v] {
-				st.lowlink[v] = st.lowlink[w]
-			}
-		} else if st.on_stack[w] {
-			if st.index[w] < st.lowlink[v] {
-				st.lowlink[v] = st.index[w]
-			}
-		}
+fn arch_scan_file(path string, src_prefix string, internal_pkgs map[string]bool) !ArchFileFacts {
+	mut mf := open_mapped_file(path)!
+	defer {
+		mf.close()
 	}
+	rel := if path.starts_with(src_prefix) { path[src_prefix.len..] } else { path }
+	return arch_scan_bytes(mf.bytes(), rel, internal_pkgs)
+}
 
-	if st.lowlink[v] == st.index[v] {
-		mut scc := []string{}
-		for {
-			w := st.stack.pop()
-			st.on_stack[w] = false
-			scc << w
-			if w == v {
-				break
-			}
-		}
-		if scc.len > 1 {
-			scc.sort()
-			st.cycles << scc
-		}
-	}
+struct ArchTarjanFrame {
+mut:
+	v     string
+	e_idx int
 }
 
 fn arch_detect_cycles(nodes []string, adj map[string][]string) [][]string {
 	mut st := ArchTarjanState{}
-	for v in nodes {
-		if v !in st.index {
-			arch_tarjan_visit(v, adj, mut st)
+	mut frames := []ArchTarjanFrame{}
+	for start in nodes {
+		if start in st.index {
+			continue
+		}
+		st.index[start] = st.idx
+		st.lowlink[start] = st.idx
+		st.idx++
+		st.stack << start
+		st.on_stack[start] = true
+		frames << ArchTarjanFrame{
+			v:     start
+			e_idx: 0
+		}
+		for frames.len > 0 {
+			top_i := frames.len - 1
+			v := frames[top_i].v
+			ei := frames[top_i].e_idx
+			nbrs := adj[v] or { []string{} }
+			if ei < nbrs.len {
+				frames[top_i].e_idx = ei + 1
+				w := nbrs[ei]
+				if w !in st.index {
+					st.index[w] = st.idx
+					st.lowlink[w] = st.idx
+					st.idx++
+					st.stack << w
+					st.on_stack[w] = true
+					frames << ArchTarjanFrame{
+						v:     w
+						e_idx: 0
+					}
+				} else if st.on_stack[w] {
+					if st.index[w] < st.lowlink[v] {
+						st.lowlink[v] = st.index[w]
+					}
+				}
+			} else {
+				frames.pop()
+				if frames.len > 0 {
+					parent := frames[frames.len - 1].v
+					if st.lowlink[v] < st.lowlink[parent] {
+						st.lowlink[parent] = st.lowlink[v]
+					}
+				}
+				if st.lowlink[v] == st.index[v] {
+					mut scc := []string{}
+					for {
+						w := st.stack.pop()
+						st.on_stack[w] = false
+						scc << w
+						if w == v {
+							break
+						}
+					}
+					if scc.len > 1 {
+						scc.sort()
+						st.cycles << scc
+					}
+				}
+			}
 		}
 	}
 	st.cycles.sort(a.join(',') < b.join(','))
 	return st.cycles
 }
 
-fn arch_depth_dfs(u string, adj map[string][]string, mut memo map[string]int, mut visiting map[string]bool) int {
-	if u in memo {
-		return memo[u]
+fn arch_depth_dfs(start string, adj map[string][]string, mut memo map[string]int, mut visiting map[string]bool) int {
+	if start in memo {
+		return memo[start]
 	}
-	if visiting[u] {
-		return 0
-	}
-	visiting[u] = true
-	mut best := 0
-	for v in adj[u] {
-		if !visiting[v] {
-			d := 1 + arch_depth_dfs(v, adj, mut memo, mut visiting)
-			if d > best {
-				best = d
+	mut frames := [ArchTarjanFrame{
+		v:     start
+		e_idx: 0
+	}]
+	visiting[start] = true
+	for frames.len > 0 {
+		top_i := frames.len - 1
+		v := frames[top_i].v
+		ei := frames[top_i].e_idx
+		nbrs := adj[v] or { []string{} }
+		if ei < nbrs.len {
+			frames[top_i].e_idx = ei + 1
+			w := nbrs[ei]
+			if w !in memo && !visiting[w] {
+				visiting[w] = true
+				frames << ArchTarjanFrame{
+					v:     w
+					e_idx: 0
+				}
 			}
+		} else {
+			frames.pop()
+			mut best := 0
+			for w in nbrs {
+				if w in memo {
+					d := 1 + memo[w]
+					if d > best {
+						best = d
+					}
+				}
+			}
+			visiting[v] = false
+			memo[v] = best
 		}
 	}
-	visiting[u] = false
-	memo[u] = best
-	return best
+	return memo[start]
 }
 
 fn arch_compute_gini(locs []int) f64 {

@@ -101,7 +101,7 @@ fn new_transfer_tier_ring(cap int) TransferTierRing {
 }
 
 @[inline]
-fn (q &TransferTierRing) len() int {
+pub fn (q &TransferTierRing) len() int {
 	return int(q.tail - q.head)
 }
 
@@ -450,16 +450,16 @@ pub fn new_shared_graph_pool_guard(device_id int, capture_stream_id u64, shared_
 	}
 	kv_cap := if seq_max < graph_max_tokens { seq_max } else { graph_max_tokens }
 	return SharedGraphPoolGuard{
-		device_id:          device_id
-		capture_stream_id:  capture_stream_id
-		shared_pool_handle: shared_pool_handle
-		max_tokens:         graph_max_tokens
-		num_model_layers:   num_model_layers
-		full_attn_layers:   full_attn_layers.clone()
-		static_kv_seq_cap:    kv_cap
-		captured_shapes:      map[int]u64{}
-		captured_graph_keys:  map[string]u64{}
-		next_graph_id:        1
+		device_id:           device_id
+		capture_stream_id:   capture_stream_id
+		shared_pool_handle:  shared_pool_handle
+		max_tokens:          graph_max_tokens
+		num_model_layers:    num_model_layers
+		full_attn_layers:    full_attn_layers.clone()
+		static_kv_seq_cap:   kv_cap
+		captured_shapes:     map[int]u64{}
+		captured_graph_keys: map[string]u64{}
+		next_graph_id:       1
 	}
 }
 

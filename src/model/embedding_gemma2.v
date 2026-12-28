@@ -858,7 +858,10 @@ fn eg2_load_embed_bf16(manifest &loader.ModelManifest) ![]u16 {
 
 fn eg2_try_load_exl3_linear(manifest &loader.ModelManifest, base_suffix string, k_dim int, n_dim int) ?Eg2Exl3Linear {
 	t_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.trellis') or { return none }
-	trellis := loader.read_tensor_loc_bytes(t_loc) or { return none }
+	trellis := loader.read_tensor_loc_bytes(t_loc) or {
+		eprintln('[embedding_gemma2] WARN: read EXL3 trellis failed for ${base_suffix}: ${err}')
+		return none
+	}
 	suh := if su_loc := manifest.find_tensor(eg2_text_namespace + base_suffix + '.suh') {
 		loader.read_tensor_loc_bytes(su_loc) or { []u8{} }
 	} else {
@@ -957,7 +960,9 @@ pub fn load_embedding_gemma2(model_dir string) !EmbeddingGemma2Engine {
 		ple_proj := if exl3_pp != none { empty_f32 } else { eg2_load_tensor_f32(&manifest, pfx + 'ple_block.per_layer_projection.weight') or { empty_f32 } }
 		ple_post := eg2_load_norm_f32(&manifest, pfx + 'ple_block.post_per_layer_input_norm.weight') or { empty_f32 }
 
-		eng.layers << Eg2LayerWeights{
+		max_layers := eg2_layers
+		if eng.layers.len < max_layers {
+			eng.layers << Eg2LayerWeights{
 			input_layernorm:            eg2_load_norm_f32(&manifest, pfx + 'input_layernorm.weight')!
 			post_attention_layernorm:   eg2_load_norm_f32(&manifest, pfx + 'post_attention_layernorm.weight')!
 			pre_feedforward_layernorm:  eg2_load_norm_f32(&manifest, pfx + 'pre_feedforward_layernorm.weight')!
@@ -985,6 +990,7 @@ pub fn load_embedding_gemma2(model_dir string) !EmbeddingGemma2Engine {
 			exl3_ple_input_gate:        exl3_pg or { Eg2Exl3Linear{} }
 			exl3_ple_projection:        exl3_pp or { Eg2Exl3Linear{} }
 			exl3_ple_model_proj:        exl3_pm or { Eg2Exl3Linear{} }
+			}
 		}
 	}
 	eg2_upload_weights_gpu(mut eng)

@@ -6,12 +6,93 @@ import crypto.sha256
 import sync
 import time
 
+#flag -I @VMODROOT/src/storage
+#include <stddef.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
+#insert "@VMODROOT/src/storage/volatile_zero.h"
+
+fn C.esv_volatile_zero(ptr voidptr, len u64)
 fn C.mlock(addr voidptr, len u64) int
 fn C.munlock(addr voidptr, len u64) int
+fn C.mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr
+fn C.munmap(addr voidptr, length u64) int
+fn C.sysconf(name int) i64
 
 const ephemeral_madv_dontdump = 16
+const ephemeral_max_i64 = i64(0x7fffffffffffffff)
+const ephemeral_ns_per_sec = i64(1_000_000_000)
+
+struct EphemeralMmapAlloc {
+	ptr        voidptr
+	aligned    u64
+	locked     bool
+	madvise_ok bool
+}
+
+// Allocate dedicated non-GC page-aligned anonymous mmap storage for secrets so
+// MADV_DONTDUMP and mlock never touch Boehm GC heap pages (which would set
+// VM_LOCKED and make GC_unmap's MADV_DONTNEED fail with EINVAL / SIGABRT).
+fn ephemeral_alloc_locked_mmap(src []u8) EphemeralMmapAlloc {
+	if src.len == 0 {
+		return EphemeralMmapAlloc{}
+	}
+	raw_page_sz := C.sysconf(C._SC_PAGESIZE)
+	page_sz := if raw_page_sz > 0 { u64(raw_page_sz) } else { u64(4096) }
+	src_len := u64(src.len)
+	if src_len > (~u64(0)) - (page_sz - 1) {
+		return EphemeralMmapAlloc{}
+	}
+	aligned := ((src_len + page_sz - 1) / page_sz) * page_sz
+	ptr := C.mmap(unsafe { nil }, aligned, C.PROT_READ | C.PROT_WRITE, C.MAP_PRIVATE | C.MAP_ANONYMOUS,
+		-1, 0)
+	if ptr == unsafe { nil } || ptr == unsafe { voidptr(i64(-1)) } {
+		return EphemeralMmapAlloc{}
+	}
+	unsafe {
+		mut dst := &u8(ptr)
+		for i := 0; i < src.len; i++ {
+			dst[i] = src[i]
+		}
+	}
+	madv_rc := C.madvise(ptr, aligned, ephemeral_madv_dontdump)
+	if madv_rc != 0 {
+		eprintln('[ephemeral_run_cache] ERROR: madvise(MADV_DONTDUMP) failed (rc=${madv_rc}, errno=${C.errno})')
+	}
+	mlock_rc := C.mlock(ptr, aligned)
+	if mlock_rc != 0 {
+		eprintln('[ephemeral_run_cache] ERROR: mlock failed (rc=${mlock_rc}, errno=${C.errno})')
+	}
+	return EphemeralMmapAlloc{
+		ptr:        ptr
+		aligned:    aligned
+		locked:     mlock_rc == 0
+		madvise_ok: madv_rc == 0
+	}
+}
+
+fn ephemeral_free_locked_mmap(ptr voidptr, aligned u64, locked bool) (bool, bool) {
+	if ptr == unsafe { nil } || aligned == 0 {
+		return true, true
+	}
+	C.esv_volatile_zero(ptr, aligned)
+	mut munlock_ok := true
+	if locked {
+		rc := C.munlock(ptr, aligned)
+		if rc != 0 {
+			munlock_ok = false
+			eprintln('[ephemeral_run_cache] ERROR: munlock failed (rc=${rc}, errno=${C.errno})')
+		}
+	}
+	mut munmap_ok := true
+	rc := C.munmap(ptr, aligned)
+	if rc != 0 {
+		munmap_ok = false
+		eprintln('[ephemeral_run_cache] ERROR: munmap failed (rc=${rc}, errno=${C.errno})')
+	}
+	return munlock_ok, munmap_ok
+}
 
 // ---- D1-13: Tenant Prefix Isolation (cache_salt) ----
 
@@ -38,9 +119,10 @@ pub fn compute_salted_namespace(base_ns u64, cache_salt string) u64 {
 // ---- D7-07: Two-Factor Blind Encrypted RAM Cache (AES-256-GCM + TTL/ZDR + RunDeletionFence) ----
 
 pub fn crypto_zeroize(mut buf []u8) {
-	for i := 0; i < buf.len; i++ {
-		buf[i] = 0
+	if buf.len == 0 {
+		return
 	}
+	C.esv_volatile_zero(buf.data, u64(buf.len))
 }
 
 pub struct EphemeralEntry {
@@ -50,6 +132,9 @@ pub mut:
 	nonce         []u8
 	ciphertext    []u8
 	aad           []u8
+	ct_mmap       voidptr
+	ct_mmap_len   u64
+	ct_len        int
 	created_at_ns i64
 	expires_at_ns i64 // 0 = no TTL
 	plaintext_len int
@@ -138,6 +223,10 @@ pub:
 pub mut:
 	mu              sync.Mutex
 	server_master   []u8
+	master_mmap     voidptr
+	master_mmap_len u64
+	master_len      int
+	master_mlocked  bool
 	entries         map[string]EphemeralEntry
 	fence           RunDeletionFence
 	used_bytes      u64
@@ -148,23 +237,71 @@ pub mut:
 	zdr_skips       u64
 	crypto_erasures u64
 	nonce_counter   u64
+	mmap_errors     u64
+	madvise_errors  u64
+	mlock_errors    u64
+	munlock_errors  u64
+	munmap_errors   u64
+	rng_errors      u64
 }
 
-pub fn new_ephemeral_run_cache(max_bytes u64, default_ttl_sec int) EphemeralRunCache {
-	master := rand.bytes(32) or {
+fn ephemeral_ttl_ns_from_sec(ttl_sec int) !i64 {
+	if ttl_sec <= 0 {
+		return i64(0)
+	}
+	max_sec := ephemeral_max_i64 / ephemeral_ns_per_sec
+	if i64(ttl_sec) > max_sec {
+		return error('ttl_sec ${ttl_sec} overflows i64 nanoseconds')
+	}
+	return i64(ttl_sec) * ephemeral_ns_per_sec
+}
+
+pub fn new_ephemeral_run_cache(max_bytes u64, default_ttl_sec int) &EphemeralRunCache {
+	ttl_ns := ephemeral_ttl_ns_from_sec(default_ttl_sec) or {
+		panic('fatal: invalid default_ttl_sec for EphemeralRunCache: ${err}')
+	}
+	// Skip master key mmap allocation when cache is disabled (max_bytes == 0).
+	if max_bytes == 0 {
+		return &EphemeralRunCache{
+			max_bytes:      0
+			default_ttl_ns: ttl_ns
+			entries:        map[string]EphemeralEntry{}
+			fence:          new_run_deletion_fence()
+		}
+	}
+	mut master := rand.bytes(32) or {
 		panic('fatal: CSPRNG key generation failed for ephemeral run cache: ${err}')
 	}
-	if master.len > 0 {
-		C.madvise(master.data, u64(master.len), ephemeral_madv_dontdump)
-		_ = C.mlock(master.data, u64(master.len))
+	alloc := ephemeral_alloc_locked_mmap(master)
+	master_len := master.len
+	crypto_zeroize(mut master)
+	mut mmap_errs := u64(0)
+	mut madv_errs := u64(0)
+	mut mlock_errs := u64(0)
+	if alloc.ptr == unsafe { nil } {
+		mmap_errs++
+		eprintln('[ephemeral_run_cache] ALARM: master key mmap allocation failed; refusing GC heap storage')
+	} else {
+		if !alloc.madvise_ok {
+			madv_errs++
+		}
+		if !alloc.locked {
+			mlock_errs++
+		}
 	}
-	ttl_ns := if default_ttl_sec > 0 { i64(default_ttl_sec) * 1_000_000_000 } else { i64(0) }
-	return EphemeralRunCache{
-		max_bytes:      max_bytes
-		default_ttl_ns: ttl_ns
-		server_master:  master
-		entries:        map[string]EphemeralEntry{}
-		fence:          new_run_deletion_fence()
+	return &EphemeralRunCache{
+		max_bytes:       max_bytes
+		default_ttl_ns:  ttl_ns
+		server_master:   []u8{}
+		master_mmap:     alloc.ptr
+		master_mmap_len: alloc.aligned
+		master_len:      if alloc.ptr != unsafe { nil } { master_len } else { 0 }
+		master_mlocked:  alloc.locked
+		entries:         map[string]EphemeralEntry{}
+		fence:           new_run_deletion_fence()
+		mmap_errors:     mmap_errs
+		madvise_errors:  madv_errs
+		mlock_errors:    mlock_errs
 	}
 }
 
@@ -174,9 +311,23 @@ fn ephemeral_frame_id_tenant(run_id string, tenant_salt string) []u8 {
 
 fn (c &EphemeralRunCache) derive_two_factor_key(run_id string, client_secret []u8, tenant_salt string) []u8 {
 	framed := ephemeral_frame_id_tenant(run_id, tenant_salt)
-	mut material := []u8{cap: c.server_master.len + client_secret.len + framed.len + 16}
+	has_mmap := c.master_mmap != unsafe { nil } && c.master_len > 0
+	m_len := if has_mmap { c.master_len } else { c.server_master.len }
+	mut material := []u8{cap: m_len + client_secret.len + framed.len + 16}
+	defer {
+		crypto_zeroize(mut material)
+	}
 	material << 'esv-2fa-v1|'.bytes()
-	material << c.server_master
+	if has_mmap {
+		unsafe {
+			p := &u8(c.master_mmap)
+			for i := 0; i < c.master_len; i++ {
+				material << p[i]
+			}
+		}
+	} else {
+		material << c.server_master
+	}
 	material << u8(`|`)
 	material << client_secret
 	material << u8(`|`)
@@ -186,10 +337,19 @@ fn (c &EphemeralRunCache) derive_two_factor_key(run_id string, client_secret []u
 
 fn (mut c EphemeralRunCache) erase_entry_locked(run_id string) bool {
 	mut entry := c.entries[run_id] or { return false }
-	ct_len := u64(entry.ciphertext.len)
-	if entry.mlocked && entry.ciphertext.len > 0 {
-		_ = C.munlock(entry.ciphertext.data, u64(entry.ciphertext.len))
+	ct_len := u64(if entry.ct_len > 0 { entry.ct_len } else { entry.ciphertext.len })
+	munlock_ok, munmap_ok := ephemeral_free_locked_mmap(entry.ct_mmap, entry.ct_mmap_len,
+		entry.mlocked)
+	if !munlock_ok {
+		c.munlock_errors++
 	}
+	if !munmap_ok {
+		c.munmap_errors++
+	}
+	entry.ct_mmap = unsafe { nil }
+	entry.ct_mmap_len = 0
+	entry.ct_len = 0
+	entry.mlocked = false
 	crypto_zeroize(mut entry.ciphertext)
 	crypto_zeroize(mut entry.nonce)
 	crypto_zeroize(mut entry.aad)
@@ -214,9 +374,15 @@ pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenan
 	defer {
 		c.mu.unlock()
 	}
-	if zdr_no_store || c.max_bytes == 0 {
+	if zdr_no_store {
 		c.zdr_skips++
 		return false
+	}
+	if c.max_bytes == 0 {
+		return error('EphemeralRunCache max_bytes must be > 0')
+	}
+	if c.master_mmap == unsafe { nil } && c.server_master.len == 0 {
+		return error('EphemeralRunCache is closed')
 	}
 	if c.fence.is_fenced(run_id) {
 		c.fenced_rejects++
@@ -232,83 +398,112 @@ pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenan
 	gcm := aes.new_aes_gcm(key)!
 	c.nonce_counter++
 	mut nonce := rand.bytes(aes.gcm_nonce_size) or {
-		mut fb := []u8{len: aes.gcm_nonce_size}
-		v := c.nonce_counter ^ u64(now_ns)
-		for i := 0; i < 8; i++ {
-			fb[i] = u8((v >> u64(i * 8)) & 0xff)
-		}
-		fb
+		c.rng_errors++
+		eprintln('[ephemeral_run_cache] ALARM: CSPRNG nonce generation failed for run ${run_id}: ${err}')
+		return error('CSPRNG nonce generation failed: ${err}')
 	}
-	// Mix monotonic counter into trailing bytes so nonces are strictly unique even under mock RNG.
+	// Mix monotonic counter into trailing bytes for defense-in-depth nonce uniqueness.
 	for i := 0; i < 4; i++ {
 		nonce[8 + i] ^= u8((c.nonce_counter >> u64(i * 8)) & 0xff)
 	}
 	aad := ephemeral_frame_id_tenant(run_id, tenant_salt)
-	ct := gcm.encrypt(plaintext, nonce, aad)!
+	mut ct := gcm.encrypt(plaintext, nonce, aad)!
 	ct_sz := u64(ct.len)
-	if c.max_bytes > 0 && ct_sz > c.max_bytes {
+	if ct_sz > c.max_bytes {
+		crypto_zeroize(mut ct)
 		return error('ephemeral payload ${ct_sz} exceeds max_bytes ${c.max_bytes}')
 	}
-
-	// Replace existing entry for same run_id cleanly.
-	if run_id in c.entries {
-		_ = c.erase_entry_locked(run_id)
-	}
-	// Evict expired first, then oldest if over budget.
-	c.sweep_expired_locked(now_ns)
-	if c.max_bytes > 0 {
-		for c.used_bytes + ct_sz > c.max_bytes && c.entries.len > 0 {
-			mut oldest_id := ''
-			mut oldest_ts := i64(0x7fffffffffffffff)
-			for rid, e in c.entries {
-				if e.created_at_ns < oldest_ts {
-					oldest_ts = e.created_at_ns
-					oldest_id = rid
-				}
-			}
-			if oldest_id.len == 0 {
-				break
-			}
-			_ = c.erase_entry_locked(oldest_id)
-		}
-	}
-
-	mut locked := false
-	if ct.len > 0 {
-		C.madvise(ct.data, u64(ct.len), ephemeral_madv_dontdump)
-		locked = C.mlock(ct.data, u64(ct.len)) == 0
-	}
 	eff_ttl_ns := if ttl_sec > 0 {
-		i64(ttl_sec) * 1_000_000_000
+		ephemeral_ttl_ns_from_sec(ttl_sec) or {
+			crypto_zeroize(mut ct)
+			return err
+		}
 	} else if ttl_sec == 0 {
 		c.default_ttl_ns
 	} else {
 		i64(0)
 	}
-	exp := if eff_ttl_ns > 0 { now_ns + eff_ttl_ns } else { i64(0) }
+	exp := if eff_ttl_ns > 0 {
+		if now_ns > 0 && eff_ttl_ns > ephemeral_max_i64 - now_ns {
+			ephemeral_max_i64
+		} else {
+			now_ns + eff_ttl_ns
+		}
+	} else {
+		i64(0)
+	}
+
+	// Transactional replacement: allocate & validate locked mmap BEFORE erasing
+	// any existing entry or evicting siblings so mmap failure leaves live entries intact.
+	alloc := ephemeral_alloc_locked_mmap(ct)
+	ct_len := ct.len
+	crypto_zeroize(mut ct)
+	if alloc.ptr == unsafe { nil } {
+		c.mmap_errors++
+		eprintln('[ephemeral_run_cache] ALARM: entry mmap allocation failed for run ${run_id}; refusing GC heap storage')
+		return error('ephemeral entry mmap allocation failed; refusing unlocked GC heap storage')
+	}
+	// Replace existing entry for same run_id cleanly.
+	if run_id in c.entries {
+		_ = c.erase_entry_locked(run_id)
+	}
+	// Evict expired first, then oldest if over budget (overflow-safe subtraction).
+	c.sweep_expired_locked(now_ns)
+	for ct_sz > c.max_bytes - c.used_bytes && c.entries.len > 0 {
+		mut oldest_id := ''
+		mut oldest_ts := ephemeral_max_i64
+		for rid, e in c.entries {
+			if e.created_at_ns < oldest_ts {
+				oldest_ts = e.created_at_ns
+				oldest_id = rid
+			}
+		}
+		if oldest_id.len == 0 {
+			break
+		}
+		_ = c.erase_entry_locked(oldest_id)
+	}
+	if ct_sz > c.max_bytes - c.used_bytes {
+		munlock_ok, munmap_ok := ephemeral_free_locked_mmap(alloc.ptr, alloc.aligned, alloc.locked)
+		if !munlock_ok {
+			c.munlock_errors++
+		}
+		if !munmap_ok {
+			c.munmap_errors++
+		}
+		return error('ephemeral payload ${ct_sz} exceeds remaining budget ${c.max_bytes - c.used_bytes}')
+	}
+	if !alloc.madvise_ok {
+		c.madvise_errors++
+	}
+	if !alloc.locked {
+		c.mlock_errors++
+	}
 	c.entries[run_id] = EphemeralEntry{
 		run_id:        run_id
 		tenant_salt:   tenant_salt
 		nonce:         nonce
-		ciphertext:    ct
+		ciphertext:    []u8{}
 		aad:           aad
+		ct_mmap:       alloc.ptr
+		ct_mmap_len:   alloc.aligned
+		ct_len:        ct_len
 		created_at_ns: now_ns
 		expires_at_ns: exp
 		plaintext_len: plaintext.len
-		mlocked:       locked
+		mlocked:       alloc.locked
 	}
 	c.used_bytes += ct_sz
 	return true
-}
-
-pub fn (mut c EphemeralRunCache) get(run_id string, client_secret []u8, tenant_salt string) ![]u8 {
-	return c.get_at(run_id, client_secret, tenant_salt, i64(time.sys_mono_now()))
 }
 
 pub fn (mut c EphemeralRunCache) get_at(run_id string, client_secret []u8, tenant_salt string, now_ns i64) ![]u8 {
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
+	}
+	if c.master_mmap == unsafe { nil } && c.server_master.len == 0 {
+		return error('EphemeralRunCache is closed')
 	}
 	if c.fence.is_fenced(run_id) {
 		c.fenced_rejects++
@@ -333,7 +528,23 @@ pub fn (mut c EphemeralRunCache) get_at(run_id string, client_secret []u8, tenan
 		crypto_zeroize(mut key)
 	}
 	gcm := aes.new_aes_gcm(key)!
-	pt := gcm.decrypt(entry.ciphertext, entry.nonce, entry.aad) or {
+	mut ct_tmp := []u8{}
+	defer {
+		crypto_zeroize(mut ct_tmp)
+	}
+	ct_view := if entry.ct_mmap != unsafe { nil } && entry.ct_len > 0 {
+		ct_tmp = []u8{len: entry.ct_len}
+		unsafe {
+			p := &u8(entry.ct_mmap)
+			for i := 0; i < entry.ct_len; i++ {
+				ct_tmp[i] = p[i]
+			}
+		}
+		ct_tmp
+	} else {
+		entry.ciphertext
+	}
+	pt := gcm.decrypt(ct_view, entry.nonce, entry.aad) or {
 		c.misses++
 		return error('AES-256-GCM authentication failed for run ${run_id}')
 	}
@@ -398,6 +609,31 @@ pub fn (mut c EphemeralRunCache) clear_all() int {
 		}
 	}
 	return erased
+}
+
+pub fn (mut c EphemeralRunCache) close() {
+	c.mu.@lock()
+	defer {
+		c.mu.unlock()
+	}
+	keys := c.entries.keys()
+	for k in keys {
+		_ = c.erase_entry_locked(k)
+	}
+	munlock_ok, munmap_ok := ephemeral_free_locked_mmap(c.master_mmap, c.master_mmap_len,
+		c.master_mlocked)
+	if !munlock_ok {
+		c.munlock_errors++
+	}
+	if !munmap_ok {
+		c.munmap_errors++
+	}
+	c.master_mmap = unsafe { nil }
+	c.master_mmap_len = 0
+	c.master_len = 0
+	c.master_mlocked = false
+	crypto_zeroize(mut c.server_master)
+	c.server_master = []u8{}
 }
 
 pub fn (mut c EphemeralRunCache) stats() EphemeralCacheStats {

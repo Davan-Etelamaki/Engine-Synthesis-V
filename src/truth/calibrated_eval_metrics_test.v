@@ -199,3 +199,61 @@ fn test_calibrate_scale_unit_and_conformance() {
 	assert conf.passed
 	assert conf.max_abs_err <= 1e-9
 }
+
+fn test_z_score_shapiro_wilk_repeat_diverges_and_ansi_smuggling() {
+	// 1. Fail-closed z-score calibration (analytical ground truth + sabotage).
+	assert approx_eq_truth(calibrated_z_score(13.0, 10.0, 2.0) or { panic(err) }, 1.5, 1e-12)
+	for bad_sd in [0.0, -1.0, math.nan(), math.inf(1)] {
+		if _ := calibrated_z_score(1.0, 0.0, bad_sd) {
+			assert false, 'expected z-score rejection for std_dev=${bad_sd}'
+		}
+	}
+	zs := calibrated_z_score_batch([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) or { panic(err) }
+	// mean = 5.0, sample var = 32/7, sd = sqrt(32/7).
+	sd_ref := math.sqrt(32.0 / 7.0)
+	assert approx_eq_truth(zs[0], -3.0 / sd_ref, 1e-12)
+	assert approx_eq_truth(zs[7], 4.0 / sd_ref, 1e-12)
+	if _ := calibrated_z_score_batch([5.0, 5.0, 5.0]) {
+		assert false, 'constant zero-variance batch must fail closed'
+	}
+
+	// 2. Shapiro-Wilk normality: near-normal sample passes, heavily skewed sample rejects.
+	sw_norm := shapiro_wilk_normality([-1.38, -0.78, -0.36, 0.0, 0.36, 0.78, 1.38]) or {
+		panic(err)
+	}
+	assert sw_norm.w_stat > 0.95 && sw_norm.p_value > 0.5 && sw_norm.is_normal
+
+	sw_skew := shapiro_wilk_normality([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0]) or {
+		panic(err)
+	}
+	assert sw_skew.w_stat < 0.5 && sw_skew.p_value < 0.01 && !sw_skew.is_normal
+
+	if _ := shapiro_wilk_normality([1.0, 2.0]) {
+		assert false, 'n < 3 must fail closed'
+	}
+	if _ := shapiro_wilk_normality([3.0, 3.0, 3.0, 3.0]) {
+		assert false, 'constant sample must fail closed'
+	}
+
+	// 3. RepeatDiverges post-repetition drift detector.
+	r_same := detect_repeat_diverges('Paged attention allocates blocks', 'Paged attention allocates blocks cleanly', 0.5)
+	assert !r_same.diverged && approx_eq_truth(r_same.jaccard_distance, 0.2, 1e-12)
+	r_drift := detect_repeat_diverges('Paged attention allocates blocks', 'Completely unrelated weather forecast tomorrow', 0.5)
+	assert r_drift.diverged && r_drift.reason == 'repeat_jaccard_drift'
+	r_len := detect_repeat_diverges('one two three four five six seven eight nine', 'one two', 0.8)
+	assert r_len.diverged && r_len.reason == 'repeat_length_collapse'
+	assert detect_repeat_diverges('a', 'b', 0.0).diverged
+
+	// 4. ANSI escape smuggling detector (CSI, OSC, C1, backspace, bare CR vs clean CRLF).
+	assert detect_ansi_escape_smuggling('clean line 1\r\nclean line 2\n').clean
+	csi := detect_ansi_escape_smuggling('ok \x1b[31mred\x1b[0m')
+	assert !csi.clean && csi.sequence_count == 2 && csi.first_offset == 3 && 'esc_csi' in csi.kinds
+	osc := detect_ansi_escape_smuggling('a\x1b]52;c;evil\x07')
+	assert !osc.clean && 'esc_osc' in osc.kinds
+	c1 := detect_ansi_escape_smuggling('x\x9b31my')
+	assert !c1.clean && 'c1_csi' in c1.kinds
+	bs := detect_ansi_escape_smuggling('abc\x08d')
+	assert !bs.clean && 'backspace' in bs.kinds
+	cr := detect_ansi_escape_smuggling('safe\rfake')
+	assert !cr.clean && 'bare_cr' in cr.kinds
+}

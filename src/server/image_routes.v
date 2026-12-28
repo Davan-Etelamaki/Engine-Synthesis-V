@@ -888,7 +888,7 @@ fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
 		|| gen_req.ip_adapters.len > 0 || gen_req.control_lora.len > 0
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
-	res := st.engine.generate(gen_req) or {
+	res := st.engine.generate(&gen_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
 		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
@@ -1026,7 +1026,7 @@ fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
 		|| gen_req.ip_adapters.len > 0 || gen_req.control_lora.len > 0
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
-	res := st.engine.generate(gen_req) or {
+	res := st.engine.generate(&gen_req) or {
 		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
 		sync_image_snapshots_after_run_locked(st, &prev_sum, used_adapters)
 		st.mu.unlock()
@@ -1355,7 +1355,13 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 			return h.handle_sdapi_img2img(req)
 		}
 		'/sdapi/v1/options' {
-			return h.handle_sdapi_options(req)
+			if req.method == .get {
+				return h.handle_sdapi_options_get(req)
+			}
+			if req.method == .post {
+				return h.handle_sdapi_options_post(req)
+			}
+			return image_err_resp(.method_not_allowed, 'GET or POST required on /sdapi/v1/options', 'method_not_allowed')
 		}
 		'/sdapi/v1/progress' {
 			return h.handle_sdapi_progress(req)

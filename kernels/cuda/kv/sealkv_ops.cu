@@ -290,10 +290,24 @@ __global__ __launch_bounds__(128) void nvfp4_dequant_kv_layer_f16_kernel(
             : (v_fp16_ring + (int64_t)fp16_slot * plane_stride + tok_off);
         for (int v = v_start; v < vecs_per_head; v += v_step) {
             int d_base = v << 3;
-            *reinterpret_cast<uint4*>(k_flat_f16 + flat_head_base + d_base) =
-                *reinterpret_cast<const uint4*>(ks_src + d_base);
-            *reinterpret_cast<uint4*>(v_flat_f16 + flat_head_base + d_base) =
-                *reinterpret_cast<const uint4*>(vs_src + d_base);
+            half* kd = k_flat_f16 + flat_head_base + d_base;
+            half* vd = v_flat_f16 + flat_head_base + d_base;
+            const half* ks = ks_src + d_base;
+            const half* vs = vs_src + d_base;
+            const uintptr_t align_mask = reinterpret_cast<uintptr_t>(kd) |
+                                         reinterpret_cast<uintptr_t>(vd) |
+                                         reinterpret_cast<uintptr_t>(ks) |
+                                         reinterpret_cast<uintptr_t>(vs);
+            if ((align_mask & 15u) == 0u) {
+                *reinterpret_cast<uint4*>(kd) = *reinterpret_cast<const uint4*>(ks);
+                *reinterpret_cast<uint4*>(vd) = *reinterpret_cast<const uint4*>(vs);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    kd[i] = ks[i];
+                    vd[i] = vs[i];
+                }
+            }
         }
         return;
     }

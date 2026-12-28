@@ -59,7 +59,7 @@ if [ "$PRE_CUTOVER" = "1" ]; then
     --pooling "$POOLING" \
     --host 127.0.0.1 --port "$TARGET_PORT" >"$LOG_FILE" 2>&1 &
   TMP_PID=$!
-  if ! timeout 60 bash -c "tail -n +1 -f '$LOG_FILE' | grep -m1 'HTTP server listening'" >/dev/null; then
+  if ! timeout 30 bash -c "tail -n +1 -f '$LOG_FILE' | grep -m1 'HTTP server listening'" >/dev/null; then
     echo "[orin-validate:FAIL] server failed to start on :${TARGET_PORT}"
     cat "$LOG_FILE"
     exit 1
@@ -70,11 +70,11 @@ BASE="http://127.0.0.1:${TARGET_PORT}"
 REF="http://127.0.0.1:${REF_PORT}"
 
 # 1. /health, /admin, /v1/models
-HEALTH="$(curl -sf --max-time 60 "${BASE}/health")"
+HEALTH="$(curl -sf --max-time 30 "${BASE}/health")"
 echo "$HEALTH" | jq -e '.status == "ok"' >/dev/null || { echo "[orin-validate:FAIL] /health: $HEALTH"; exit 1; }
-ADMIN_CODE="$(curl -s --max-time 60 -o /dev/null -w '%{http_code}' "${BASE}/admin")"
+ADMIN_CODE="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' "${BASE}/admin")"
 [ "$ADMIN_CODE" = "200" ] || { echo "[orin-validate:FAIL] /admin HTTP $ADMIN_CODE"; exit 1; }
-MODELS="$(curl -sf --max-time 60 "${BASE}/v1/models")"
+MODELS="$(curl -sf --max-time 30 "${BASE}/v1/models")"
 echo "$MODELS" | jq -e '.data[0].id == "embeddinggemma-2"' >/dev/null || { echo "[orin-validate:FAIL] /v1/models: $MODELS"; exit 1; }
 echo "[PASS] health_admin_models"
 

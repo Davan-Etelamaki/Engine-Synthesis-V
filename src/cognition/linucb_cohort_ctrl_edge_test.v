@@ -303,3 +303,61 @@ fn test_loop_riccati_gear_compensator_edge_cases() {
 		}
 	}
 }
+
+fn test_absorbed_readout_gate_and_counterfactual_boundaries() {
+	// num_layers < 2 must fail closed.
+	for bad_layers in [-1, 0, 1] {
+		bad_cfg := AbsorbedReadoutGateConfig{
+			num_layers:   bad_layers
+			gate_layer:   0
+			head_dim:     16
+			num_heads:    2
+			top_k_tokens: 4
+			rms_eps:      1e-6
+			is_full_attn: [true]
+			beta_init:    [0.1, 0.2]
+		}
+		if _ := validate_absorbed_readout_gate(bad_cfg) {
+			assert false, 'expected error for num_layers=${bad_layers}'
+		}
+	}
+	// Positive control: valid absorbed readout gate config passes.
+	ok_cfg := AbsorbedReadoutGateConfig{
+		num_layers:   2
+		gate_layer:   0
+		head_dim:     16
+		num_heads:    2
+		top_k_tokens: 4
+		rms_eps:      1e-6
+		is_full_attn: [true, true]
+		beta_init:    [0.1, 0.2]
+	}
+	validate_absorbed_readout_gate(ok_cfg) or {
+		assert false, 'unexpected error for valid AbsorbedReadoutGateConfig: ${err}'
+	}
+
+	// Counterfactual narrow-block boundary checks: proposed <= 0 or empty arms return 0.
+	x_ok := [f64(1.0), 0.5, 0.0, 0.0]!
+	mut b := new_linucb_bandit(3, 0.5, 1.0, 8) or {
+		assert false, 'unexpected error constructing bandit: ${err}'
+		return
+	}
+	assert counterfactual_narrow_accepted(0, 2) == 0
+	assert counterfactual_narrow_accepted(2, 0) == 0
+	assert counterfactual_narrow_accepted(5, 2) == 2
+	assert b.observe_counterfactual_narrow_blocks(x_ok, 0, 2, 10.0) == 0
+	assert b.observe_counterfactual_narrow_blocks(x_ok, -2, 2, 10.0) == 0
+	mut empty_b := LinUcbBandit{}
+	assert empty_b.observe_counterfactual_narrow_blocks(x_ok, 2, 1, 10.0) == 0
+	assert b.observe_counterfactual_narrow_blocks(x_ok, 2, 1, 10.0) == 2
+
+	// Shadow replay empty-events guard must fail closed.
+	replay_th := ReplayGateThresholds{
+		min_segment_events:        1
+		min_reward_delta:          0.0
+		max_latency_regression_ms: 1.0
+	}
+	if _ := evaluate_shadow_replay([]ReplayEvent{}, replay_th) {
+		assert false, 'expected error for empty events in evaluate_shadow_replay'
+	}
+}

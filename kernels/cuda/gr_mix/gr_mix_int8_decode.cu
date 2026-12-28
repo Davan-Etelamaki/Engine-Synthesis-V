@@ -120,8 +120,14 @@ __global__ __launch_bounds__(BLOCK_THREADS) void gr_apply_norm_quant_int8_decode
         } else {
             int d0 = d8_idx << 3;
             gr_load_apply8(s_ptr, sub_ptr, pw, d8_idx, false, false, sv0, sv1);
-            s_ptr[d0 + 0] = sv0.x; s_ptr[d0 + 1] = sv0.y; s_ptr[d0 + 2] = sv0.z; s_ptr[d0 + 3] = sv0.w;
-            s_ptr[d0 + 4] = sv1.x; s_ptr[d0 + 5] = sv1.y; s_ptr[d0 + 6] = sv1.z; s_ptr[d0 + 7] = sv1.w;
+            s_ptr[d0 + 0] = sv0.x;
+            s_ptr[d0 + 1] = sv0.y;
+            s_ptr[d0 + 2] = sv0.z;
+            s_ptr[d0 + 3] = sv0.w;
+            s_ptr[d0 + 4] = sv1.x;
+            s_ptr[d0 + 5] = sv1.y;
+            s_ptr[d0 + 6] = sv1.z;
+            s_ptr[d0 + 7] = sv1.w;
         }
         sq = fmaf(sv0.x, sv0.x, fmaf(sv0.y, sv0.y, fmaf(sv0.z, sv0.z, fmaf(sv0.w, sv0.w,
              fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
@@ -601,28 +607,45 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_s
 }
 
 
-// Static device buffers for rows == 16 fused decode/verify (GR_SMALL_MAX_ROWS == 15 in gr_mix_runtime.cu).
+// Stream-keyed device buffers for rows == 16 fused decode/verify (GR_SMALL_MAX_ROWS == 15 in gr_mix_runtime.cu).
 constexpr int GR_FUSED_VERIFY_MAX_ROWS = 16;
 constexpr int GR_FUSED_VERIFY_MAX_K = GR_INT8_SPLIT_K * 2560;
 constexpr int GR_FUSED_VERIFY_MAX_M = 512 + GR_INT8_SPLIT_K;
-__device__ alignas(16) half   g_gr_verify16_norm_s_f16[GR_FUSED_VERIFY_MAX_ROWS * GR_FUSED_VERIFY_MAX_K];
-__device__ alignas(16) float  g_gr_verify16_down_partials[GR_FUSED_VERIFY_MAX_ROWS * GR_INT8_SPLIT_K * GR_FUSED_VERIFY_MAX_M];
-__device__ alignas(16) float  g_gr_verify16_inject_f32[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_HC];
-__device__ alignas(16) int8_t g_gr_verify16_norm_s_i8[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_K];
-__device__ alignas(16) half   g_gr_verify16_norm_s_sc[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_GROUPS];
 
-static GrStaticBufs get_gr_verify16_bufs() {
-    static GrStaticBufs b = []() {
-        GrStaticBufs out = get_gr_static_bufs();
-        void *p_norm = nullptr, *p_part = nullptr, *p_inj = nullptr, *p_i8 = nullptr, *p_sc = nullptr;
-        if (cudaGetSymbolAddress(&p_norm, g_gr_verify16_norm_s_f16) == cudaSuccess) out.norm_s_f16 = reinterpret_cast<half*>(p_norm);
-        if (cudaGetSymbolAddress(&p_part, g_gr_verify16_down_partials) == cudaSuccess) out.down_partials = reinterpret_cast<float*>(p_part);
-        if (cudaGetSymbolAddress(&p_inj, g_gr_verify16_inject_f32) == cudaSuccess) out.inject_f32 = reinterpret_cast<float*>(p_inj);
-        if (cudaGetSymbolAddress(&p_i8, g_gr_verify16_norm_s_i8) == cudaSuccess) out.norm_s_i8 = reinterpret_cast<int8_t*>(p_i8);
-        if (cudaGetSymbolAddress(&p_sc, g_gr_verify16_norm_s_sc) == cudaSuccess) out.norm_s_sc = reinterpret_cast<half*>(p_sc);
-        return out;
-    }();
-    return b;
+struct GrVerify16Scratch {
+    alignas(16) half   norm_s_f16[GR_FUSED_VERIFY_MAX_ROWS * GR_FUSED_VERIFY_MAX_K];
+    alignas(16) float  down_partials[GR_FUSED_VERIFY_MAX_ROWS * GR_INT8_SPLIT_K * GR_FUSED_VERIFY_MAX_M];
+    alignas(16) float  inject_f32[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_HC];
+    alignas(16) int8_t norm_s_i8[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_K];
+    alignas(16) half   norm_s_sc[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_GROUPS];
+};
+
+static inline bool gr_static_bufs_valid(const GrStaticBufs& b) {
+    return b.norm_s_f16 != nullptr && b.down_partials != nullptr &&
+           b.t_f16 != nullptr && b.inject_f32 != nullptr &&
+           b.splitk_done != nullptr && b.norm_s_i8 != nullptr &&
+           b.norm_s_sc != nullptr;
+}
+
+static GrStaticBufs get_gr_verify16_bufs(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    GrStaticBufs out = get_gr_static_bufs(stream);
+    GrVerify16Scratch* v = es_internal::es_get_stream_buf_slot<GrVerify16Scratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+    if (v == nullptr) {
+        return GrStaticBufs{};
+    }
+    out.norm_s_f16 = v->norm_s_f16;
+    out.down_partials = v->down_partials;
+    out.inject_f32 = v->inject_f32;
+    out.norm_s_i8 = v->norm_s_i8;
+    out.norm_s_sc = v->norm_s_sc;
+    if (!gr_static_bufs_valid(out)) {
+        return GrStaticBufs{};
+    }
+    return out;
 }
 
 // Fallback exact FP16 inject_w kernel for general shapes when rows > 16 or non-fast-path dims.
@@ -734,7 +757,8 @@ static es_status_t es_gr_mix_int8_impl(
         total_m <= GR_DECODE_MAX_M &&
         hc_mult <= GR_DECODE_MAX_HC)
     {
-        GrStaticBufs bufs = get_gr_static_bufs();
+        GrStaticBufs bufs = get_gr_static_bufs(cu_stream);
+        if (!gr_static_bufs_valid(bufs)) return ES_ERR_CUDA;
         if (!skip_norm) {
             if ((hidden_dim & 127) == 0) {
                 dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);
@@ -822,7 +846,8 @@ static es_status_t gr_apply_down_up_fast_impl(
     int32_t rows, int32_t hidden_dim, int32_t hc_mult, int32_t lowrank,
     int32_t total_m, cudaStream_t cu_stream)
 {
-    GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs() : get_gr_verify16_bufs();
+    GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs(cu_stream) : get_gr_verify16_bufs(cu_stream);
+    if (!gr_static_bufs_valid(bufs)) return ES_ERR_CUDA;
     const int64_t k_hc = (int64_t)hc_mult * hidden_dim;
     if (gr_device_supports_pdl()) {
         auto launch_cluster = [&](auto rt_tag) -> cudaError_t {
@@ -906,6 +931,11 @@ static es_status_t gr_apply_down_up_fast_impl(
 
 }  // namespace
 
+bool gr_prewarm_verify16_scratch(cudaStream_t stream) {
+    GrStaticBufs b = get_gr_verify16_bufs(stream);
+    return gr_static_bufs_valid(b);
+}
+
 es_status_t gr_launch_int8_up_general(
     const int8_t* up_i8, const void* up_sc,
     const half* t_f16, const half* norm_s_f16,
@@ -937,7 +967,8 @@ es_status_t es_gr_apply_and_norm_quant_int8_f32(
     cudaStream_t cu_stream = (cudaStream_t)stream;
     int64_t k_hc = (int64_t)hc_mult * hidden_dim;
     if (rows <= GR_SMALL_MAX_ROWS && k_hc <= GR_DECODE_MAX_K && hc_mult <= GR_DECODE_MAX_HC && (hidden_dim & 127) == 0) {
-        GrStaticBufs bufs = get_gr_static_bufs();
+        GrStaticBufs bufs = get_gr_static_bufs(cu_stream);
+        if (!gr_static_bufs_valid(bufs)) return ES_ERR_CUDA;
         int32_t g_per_h = hidden_dim >> 7;
         if (g_per_h <= 32) {
             dim3 grid((unsigned)hc_mult, (unsigned)rows, 1);
@@ -964,7 +995,8 @@ es_status_t es_gr_apply_and_norm_quant_int8_f32(
     es_status_t st = es_gr_apply_f32(streams_f32, sublayer_out_f16, prev_post_f32, rows, hidden_dim, hc_mult, stream);
     if (st != ES_OK) return st;
     if (rows <= GR_SMALL_MAX_ROWS && k_hc <= GR_DECODE_MAX_K && hc_mult <= GR_DECODE_MAX_HC) {
-        GrStaticBufs bufs = get_gr_static_bufs();
+        GrStaticBufs bufs = get_gr_static_bufs(cu_stream);
+        if (!gr_static_bufs_valid(bufs)) return ES_ERR_CUDA;
         return gr_launch_int8_decode_norm_general(streams_f32, next_hc_norm_w, bufs.norm_s_f16, bufs.norm_s_i8, bufs.norm_s_sc,
             rows, hidden_dim, hc_mult, rms_eps, GR_DECODE_MAX_K, ((int32_t)k_hc + 127) / 128, true, cu_stream);
     }
@@ -1068,7 +1100,8 @@ es_status_t es_gr_apply_down_up_int4_fwht_f16inj_decode_f32(
         ((reinterpret_cast<uintptr_t>(up_i4) & 15) == 0))
     {
         cudaStream_t cu_stream = (cudaStream_t)stream;
-        GrStaticBufs bufs = get_gr_static_bufs();
+        GrStaticBufs bufs = get_gr_static_bufs(cu_stream);
+        if (!gr_static_bufs_valid(bufs)) return ES_ERR_CUDA;
         const bool do_post = (inject_f16 != nullptr && post_out != nullptr);
         const int32_t total_m = lowrank + (do_post ? hc_mult : 0);
         cudaError_t err = launch_int4_cluster_and_up(

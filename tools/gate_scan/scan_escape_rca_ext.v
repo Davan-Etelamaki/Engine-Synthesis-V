@@ -1,7 +1,6 @@
 module main
 
 import os
-import strings
 
 fn rca_add_ext_preload_entries(mut m map[string]u8) {
 	c_files := [
@@ -165,8 +164,10 @@ fn rca_ext_check_l(mut cache RcaRepoCache) bool {
 		}
 	}
 	eng_c := cache.get_c('src/diffusion/engine.v') or { '' }
-	if !rca_has_word(eng_c, 'resolve_edit_plan_and_dims') {
-		eprintln('FAIL [stride64_upsample_align] engine.v missing resolve_edit_plan_and_dims')
+	eng_edit_c := cache.get_c('src/diffusion/engine_edit_helpers.v') or { '' }
+	if !rca_has_word(eng_c, 'resolve_edit_plan_and_dims')
+		&& !rca_has_word(eng_edit_c, 'resolve_edit_plan_and_dims') {
+		eprintln('FAIL [stride64_upsample_align] engine.v / engine_edit_helpers.v missing resolve_edit_plan_and_dims')
 		failed = true
 	}
 	for f in ['gpu_unet_fast.v', 'gpu_unet_sd.v', 'unet_sd.v'] {

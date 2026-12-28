@@ -115,7 +115,10 @@ fn infer_gpu_specs(model_name string) (string, f64) {
 }
 
 fn probe_drm_vram_gib() f64 {
-	drm_entries := os.ls('/sys/class/drm') or { return 0.0 }
+	drm_entries := os.ls('/sys/class/drm') or {
+		eprintln('[substrate] warn=drm_ls_failed code=${err.code()}')
+		return 0.0
+	}
 	for entry in drm_entries {
 		if !entry.starts_with('card') || entry.contains('-') {
 			continue
@@ -133,12 +136,18 @@ fn probe_drm_vram_gib() f64 {
 
 pub fn probe_gpu_readonly() ?GpuProbeInfo {
 	gpus_dir := '/proc/driver/nvidia/gpus'
-	entries := os.ls(gpus_dir) or { return none }
+	entries := os.ls(gpus_dir) or {
+		eprintln('[substrate] warn=nvidia_gpus_ls_failed code=${err.code()}')
+		return none
+	}
 	mut count := 0
 	mut first_name := ''
 	for entry in entries {
 		info_path := os.join_path(gpus_dir, entry, 'information')
-		txt := os.read_file(info_path) or { continue }
+		txt := os.read_file(info_path) or {
+			eprintln('[substrate] warn=nvidia_gpu_info_read_failed code=${err.code()}')
+			continue
+		}
 		count++
 		if first_name.len == 0 {
 			for line in txt.split_into_lines() {

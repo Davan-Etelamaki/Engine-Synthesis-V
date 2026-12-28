@@ -1,8 +1,9 @@
 # Scope: Positive-control and sabotage negative-control proofs for GPU contract Gates 17-24.
-# Includes shrink-only legacy_gpu_debt.baseline and guarded-scope zero-debt sabotage checks.
+# Hard-zero compliance (zero legacy_gpu_debt.baseline grandfathering).
 # Pure bash/awk implementation (zero dynamic scripting interpreters).
 # Sourced by scripts/check_gpu_contracts.sh.
 
+set -o pipefail
 run_runtime_safety_self_tests() {
     local td
     td="$(mktemp -d)"
@@ -194,18 +195,16 @@ EOF
         echo "SELF-TEST FAIL: Sabotage 17c (direct access to allow-listed symbol) did not fire RED" >&2; return 1
     fi
 
-    # Baseline positive + stale + forbidden nemochonk debt
+    # Hard-zero compliance: even if legacy_gpu_debt.baseline exists, Gate 17 must FAIL RED on any violation.
     local s17base="${td}/s17base"; cp -r "${pos}" "${s17base}"
     printf '\n__device__ float g_legacy_ops[4];\n' >> "${s17base}/kernels/cuda/ops/legacy.cu"
     printf 'gate17:kernels/cuda/ops/legacy.cu:g_legacy_ops\n' > "${s17base}/scripts/legacy_gpu_debt.baseline"
-    check_gate_17_stream_isolated_device_globals "${s17base}" || { echo "SELF-TEST FAIL: Gate 17 baseline-allowed legacy entry failed" >&2; return 1; }
-    printf 'gate17:kernels/cuda/ops/fixed.cu:g_fixed\n' >> "${s17base}/scripts/legacy_gpu_debt.baseline"
     if check_gate_17_stream_isolated_device_globals "${s17base}" 2>/dev/null; then
-        echo "SELF-TEST FAIL: Sabotage 17d (stale baseline entry) did not fire RED" >&2; return 1
+        echo "SELF-TEST FAIL: Sabotage 17d (legacy_gpu_debt.baseline grandfathering) did not fire RED" >&2; return 1
     fi
-    printf 'gate17:kernels/cuda/nemochonk/bad.cu:g_nc_bad\n' > "${s17base}/scripts/legacy_gpu_debt.baseline"
+    rm -f "${s17base}/scripts/legacy_gpu_debt.baseline"
     if check_gate_17_stream_isolated_device_globals "${s17base}" 2>/dev/null; then
-        echo "SELF-TEST FAIL: Sabotage 17e (forbidden nemochonk baseline debt) did not fire RED" >&2; return 1
+        echo "SELF-TEST FAIL: Sabotage 17e (un-keyed __device__ global without baseline) did not fire RED" >&2; return 1
     fi
 
     # Gate 18 sabotages

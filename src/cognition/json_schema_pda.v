@@ -4,6 +4,9 @@ import json2
 import math
 import strings
 
+const json_schema_max_object_properties = 256
+const json_schema_max_min_items = 64
+
 // NumBounds encodes numeric JSON Schema constraints for PDA/runtime validation.
 pub struct NumBounds {
 pub:
@@ -40,9 +43,9 @@ pub fn validate_num_bounds(val f64, b NumBounds) bool {
 		return false
 	}
 	if b.has_mult && b.multiple_of > 0.0 {
-		rem := math.fmod(math.abs(val), b.multiple_of)
-		eps := 1e-9 * math.max(1.0, math.abs(val))
-		if rem > eps && math.abs(rem - b.multiple_of) > eps {
+		q := math.round(val / b.multiple_of)
+		eps := 1e-9 * math.min(1.0, math.abs(b.multiple_of))
+		if math.abs(val - q * b.multiple_of) > eps {
 			return false
 		}
 	}
@@ -51,11 +54,16 @@ pub fn validate_num_bounds(val f64, b NumBounds) bool {
 
 fn json_any_to_f64(a json2.Any) ?f64 {
 	return match a {
+		i8 { f64(a) }
+		i16 { f64(a) }
 		int { f64(a) }
 		i64 { f64(a) }
+		u8 { f64(a) }
+		u16 { f64(a) }
+		u32 { f64(a) }
+		u64 { f64(a) }
 		f32 { f64(a) }
 		f64 { a }
-		string { a.f64() }
 		else { none }
 	}
 }
@@ -69,48 +77,25 @@ fn json_any_to_int(a json2.Any) ?int {
 	}
 }
 
-fn extract_num_bounds(node map[string]json2.Any, is_int bool) NumBounds {
-	mut has_min := false
-	mut min_v := f64(0.0)
-	if v := node['minimum'] {
-		if f := json_any_to_f64(v) {
-			has_min = true
-			min_v = f
-		}
+fn parse_finite_schema_bound(node map[string]json2.Any, key string) !(bool, f64) {
+	v := node[key] or { return false, 0.0 }
+	f := json_any_exact_numeric_f64(v) or {
+		return error('json_schema_pda: numeric bound `${key}` must be a number')
 	}
-	mut has_max := false
-	mut max_v := f64(0.0)
-	if v := node['maximum'] {
-		if f := json_any_to_f64(v) {
-			has_max = true
-			max_v = f
-		}
+	if math.is_nan(f) || math.is_inf(f, 0) {
+		return error('json_schema_pda: numeric bound `${key}` must be finite')
 	}
-	mut has_emin := false
-	mut emin_v := f64(0.0)
-	if v := node['exclusiveMinimum'] {
-		if f := json_any_to_f64(v) {
-			has_emin = true
-			emin_v = f
-		}
-	}
-	mut has_emax := false
-	mut emax_v := f64(0.0)
-	if v := node['exclusiveMaximum'] {
-		if f := json_any_to_f64(v) {
-			has_emax = true
-			emax_v = f
-		}
-	}
-	mut has_mult := false
-	mut mult_v := f64(0.0)
-	if v := node['multipleOf'] {
-		if f := json_any_to_f64(v) {
-			if f > 0.0 {
-				has_mult = true
-				mult_v = f
-			}
-		}
+	return true, f
+}
+
+fn extract_num_bounds(node map[string]json2.Any, is_int bool) !NumBounds {
+	has_min, min_v := parse_finite_schema_bound(node, 'minimum')!
+	has_max, max_v := parse_finite_schema_bound(node, 'maximum')!
+	has_emin, emin_v := parse_finite_schema_bound(node, 'exclusiveMinimum')!
+	has_emax, emax_v := parse_finite_schema_bound(node, 'exclusiveMaximum')!
+	has_mult, mult_v := parse_finite_schema_bound(node, 'multipleOf')!
+	if has_mult && mult_v <= 0.0 {
+		return error('json_schema_pda: multipleOf must be > 0, got ${mult_v}')
 	}
 	return NumBounds{
 		has_min:      has_min
@@ -133,12 +118,28 @@ fn gbnf_escape_literal(s string) string {
 	for i := 0; i < s.len; i++ {
 		ch := s[i]
 		match ch {
-			`"` { sb.write_string('\\"') }
-			`\\` { sb.write_string('\\\\') }
-			`\n` { sb.write_string('\\n') }
-			`\r` { sb.write_string('\\r') }
-			`\t` { sb.write_string('\\t') }
-			else { sb.write_u8(ch) }
+			`"` {
+				sb.write_string('\\"')
+			}
+			`\\` {
+				sb.write_string('\\\\')
+			}
+			`\n` {
+				sb.write_string('\\n')
+			}
+			`\r` {
+				sb.write_string('\\r')
+			}
+			`\t` {
+				sb.write_string('\\t')
+			}
+			else {
+				if ch < 0x20 || ch == 0x7f {
+					sb.write_string('\\x${ch:02x}')
+				} else {
+					sb.write_u8(ch)
+				}
+			}
 		}
 	}
 	sb.write_u8(`"`)
@@ -148,10 +149,11 @@ fn gbnf_escape_literal(s string) string {
 struct JsonSchemaGbnfCompiler {
 	root map[string]json2.Any
 mut:
-	rules      []string
-	ref_names  map[string]string
-	bounds_map map[string]NumBounds
-	seq        int
+	rules       []string
+	ref_names   map[string]string
+	bounds_map  map[string]NumBounds
+	seq         int
+	union_depth int
 }
 
 fn (mut c JsonSchemaGbnfCompiler) next_rule_name(prefix string) string {
@@ -174,45 +176,79 @@ fn (mut c JsonSchemaGbnfCompiler) emit_base_rules() {
 	c.rules << 'json_arr ::= "[" ws (json_val (ws "," ws json_val)*)? ws "]"'
 }
 
-fn (mut c JsonSchemaGbnfCompiler) merge_all_of(branches []json2.Any) map[string]json2.Any {
+fn merge_schema_fields_into(mut merged map[string]json2.Any, mut merged_props map[string]json2.Any, mut merged_req []json2.Any, mut seen_req map[string]bool, node map[string]json2.Any) {
+	for k, v in node {
+		if k == r'$ref' || k == 'allOf' {
+			continue
+		}
+		if k == 'properties' && v is map[string]json2.Any {
+			for pk, pv in v as map[string]json2.Any {
+				merged_props[pk] = pv
+			}
+		} else if k == 'required' && v is []json2.Any {
+			for r in v as []json2.Any {
+				rs := r.str()
+				if !seen_req[rs] {
+					seen_req[rs] = true
+					merged_req << r
+				}
+			}
+		} else {
+			merged[k] = v
+		}
+	}
+}
+
+fn (mut c JsonSchemaGbnfCompiler) merge_all_of(branches []json2.Any, depth int, mut active_refs map[string]bool) !map[string]json2.Any {
+	if depth > 32 {
+		return error('json_schema_pda: allOf nesting depth exceeded (max 32)')
+	}
 	mut merged := map[string]json2.Any{}
 	mut merged_props := map[string]json2.Any{}
 	mut merged_req := []json2.Any{}
 	mut seen_req := map[string]bool{}
 	for br in branches {
 		if br !is map[string]json2.Any {
-			continue
+			return error('json_schema_pda: allOf branch must be a JSON object')
 		}
-		mut node := (br as map[string]json2.Any).clone()
-		if ref_any := node[r'$ref'] {
-			if resolved := resolve_schema_ref(c.root, ref_any.str().trim_space()) {
-				node = resolved.clone()
+		raw_branch := br as map[string]json2.Any
+		mut ref_key := ''
+		if ref_any := raw_branch[r'$ref'] {
+			if ref_any !is string {
+				return error('json_schema_pda: $$ref must be a string')
 			}
-		}
-		if 'allOf' in node {
-			if sub := node['allOf'] {
-				if sub is []json2.Any {
-					node = c.merge_all_of(sub as []json2.Any)
-				}
+			ref_key = ref_any.str().trim_space()
+			if active_refs[ref_key] {
+				return error('json_schema_pda: cyclic $$ref `${ref_key}` in allOf')
 			}
-		}
-		for k, v in node {
-			if k == 'properties' && v is map[string]json2.Any {
-				for pk, pv in v as map[string]json2.Any {
-					merged_props[pk] = pv
+			resolved := resolve_schema_ref_checked(c.root, ref_key)!
+			active_refs[ref_key] = true
+			if sub_all := resolved['allOf'] {
+				if sub_all !is []json2.Any {
+					active_refs.delete(ref_key)
+					return error('json_schema_pda: allOf must be an array')
 				}
-			} else if k == 'required' && v is []json2.Any {
-				for r in v as []json2.Any {
-					rs := r.str()
-					if !seen_req[rs] {
-						seen_req[rs] = true
-						merged_req << r
-					}
+				sub_merged := c.merge_all_of(sub_all as []json2.Any, depth + 1, mut active_refs) or {
+					active_refs.delete(ref_key)
+					return err
 				}
-			} else {
-				merged[k] = v
+				merge_schema_fields_into(mut merged, mut merged_props, mut merged_req, mut
+					seen_req, sub_merged)
 			}
+			merge_schema_fields_into(mut merged, mut merged_props, mut merged_req, mut seen_req,
+				resolved)
+			active_refs.delete(ref_key)
 		}
+		if sub_any := raw_branch['allOf'] {
+			if sub_any !is []json2.Any {
+				return error('json_schema_pda: allOf must be an array')
+			}
+			sub_merged := c.merge_all_of(sub_any as []json2.Any, depth + 1, mut active_refs)!
+			merge_schema_fields_into(mut merged, mut merged_props, mut merged_req, mut seen_req,
+				sub_merged)
+		}
+		merge_schema_fields_into(mut merged, mut merged_props, mut merged_req, mut seen_req,
+			raw_branch)
 	}
 	if merged_props.len > 0 {
 		merged['type'] = json2.Any('object')
@@ -226,43 +262,64 @@ fn (mut c JsonSchemaGbnfCompiler) merge_all_of(branches []json2.Any) map[string]
 
 fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path string, depth int) !string {
 	if depth > 32 {
-		return 'json_val'
+		return error('json_schema_pda: nesting depth exceeded (max 32)')
 	}
+	// Validate numeric bound keywords fail-closed once per node and reuse for integer/number.
+	node_nb := extract_num_bounds(node, false)!
 	// 1. $ref with cycle-safe named rule memoization
 	if ref_any := node[r'$ref'] {
+		if ref_any !is string {
+			return error('json_schema_pda: $$ref must be a string')
+		}
 		ref_s := ref_any.str().trim_space()
 		if existing := c.ref_names[ref_s] {
 			return existing
 		}
-		resolved := resolve_schema_ref(c.root, ref_s) or {
-			return error('json_schema_pda: unresolved $$ref `${ref_s}`')
-		}
+		resolved := resolve_schema_ref_checked(c.root, ref_s)!
 		rname := c.next_rule_name('ref')
 		c.ref_names[ref_s] = rname
 		target := c.compile_node(resolved, path, depth + 1)!
 		c.rules << '${rname} ::= ${target}'
 		return rname
 	}
-	// 2. allOf
+	// 2. allOf (preserving sibling properties/required on the outer node)
 	if all_any := node['allOf'] {
-		if all_any is []json2.Any {
-			merged := c.merge_all_of(all_any as []json2.Any)
-			return c.compile_node(merged, path, depth + 1)
+		if all_any !is []json2.Any {
+			return error('json_schema_pda: allOf must be an array')
 		}
+		mut branches := (all_any as []json2.Any).clone()
+		mut siblings := map[string]json2.Any{}
+		for k, v in node {
+			if k != 'allOf' {
+				siblings[k] = v
+			}
+		}
+		if siblings.len > 0 {
+			branches << json2.Any(siblings)
+		}
+		mut active_refs := map[string]bool{}
+		merged := c.merge_all_of(branches, depth + 1, mut active_refs)!
+		return c.compile_node(merged, path, depth + 1)
 	}
-	// 3. oneOf / anyOf
+	// 3. oneOf / anyOf (union branches never overwrite shared bounds_map[path])
 	for union_k in ['oneOf', 'anyOf'] {
 		if u_any := node[union_k] {
 			if u_any is []json2.Any {
 				branches := u_any as []json2.Any
 				if branches.len > 0 {
 					mut alts := []string{cap: branches.len}
+					c.union_depth++
 					for bi, br in branches {
 						if br is map[string]json2.Any {
-							alts << c.compile_node(br as map[string]json2.Any, '${path}[${bi}]',
-								depth + 1)!
+							alt_rule := c.compile_node(br as map[string]json2.Any, '${path}[${bi}]',
+								depth + 1) or {
+								c.union_depth--
+								return err
+							}
+							alts << alt_rule
 						}
 					}
+					c.union_depth--
 					if alts.len > 0 {
 						rname := c.next_rule_name('union')
 						c.rules << '${rname} ::= ' + alts.join(' | ')
@@ -311,11 +368,17 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 			[]json2.Any {
 				if t_any.len > 1 {
 					mut alts := []string{cap: t_any.len}
+					c.union_depth++
 					for item in t_any {
 						mut sub := node.clone()
 						sub['type'] = item
-						alts << c.compile_node(sub, path, depth + 1)!
+						alt_rule := c.compile_node(sub, path, depth + 1) or {
+							c.union_depth--
+							return err
+						}
+						alts << alt_rule
 					}
+					c.union_depth--
 					rname := c.next_rule_name('types')
 					c.rules << '${rname} ::= ' + alts.join(' | ')
 					return rname
@@ -345,8 +408,12 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 			return 'json_null'
 		}
 		'integer' {
-			nb := extract_num_bounds(node, true)
-			if nb.has_min || nb.has_max || nb.has_excl_min || nb.has_excl_max || nb.has_mult {
+			nb := NumBounds{
+				...node_nb
+				is_integer: true
+			}
+			if c.union_depth == 0
+				&& (nb.has_min || nb.has_max || nb.has_excl_min || nb.has_excl_max || nb.has_mult) {
 				c.bounds_map[path] = nb
 			}
 			if (nb.has_min && nb.minimum >= 0.0) || (nb.has_excl_min && nb.excl_minimum >= 0.0) {
@@ -355,8 +422,9 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 			return 'json_int'
 		}
 		'number' {
-			nb := extract_num_bounds(node, false)
-			if nb.has_min || nb.has_max || nb.has_excl_min || nb.has_excl_max || nb.has_mult {
+			nb := node_nb
+			if c.union_depth == 0
+				&& (nb.has_min || nb.has_max || nb.has_excl_min || nb.has_excl_max || nb.has_mult) {
 				c.bounds_map[path] = nb
 			}
 			if (nb.has_min && nb.minimum >= 0.0) || (nb.has_excl_min && nb.excl_minimum >= 0.0) {
@@ -374,19 +442,17 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 			}
 			mut min_items := 0
 			if mi := node['minItems'] {
-				if v := json_any_to_int(mi) {
-					if v > 0 {
-						min_items = v
-					}
+				min_items = json_any_exact_nonneg_int(mi)!
+				if min_items > json_schema_max_min_items {
+					return error('json_schema_pda: minItems ${min_items} exceeds max ${json_schema_max_min_items}')
 				}
 			}
 			mut max_items := -1
 			if ma := node['maxItems'] {
-				if v := json_any_to_int(ma) {
-					if v >= 0 {
-						max_items = v
-					}
-				}
+				max_items = json_any_exact_nonneg_int(ma)!
+			}
+			if max_items >= 0 && min_items > max_items {
+				return error('json_schema_pda: minItems ${min_items} exceeds maxItems ${max_items}')
 			}
 			rname := c.next_rule_name('arr')
 			if min_items == 0 && max_items < 0 {
@@ -409,23 +475,24 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 				}
 				c.rules << '${rname} ::= ' + alts.join(' | ')
 			} else {
-				// min_items > 0, unbounded max
-				mut req_seq := []string{cap: min_items}
-				for _ in 0 .. min_items {
-					req_seq << item_rule
+				// GBNF emits min_items prefix + unbounded tail; exact maxItems > 16 is
+				// enforced fail-closed inside validate_schema_node_recursive.
+				if min_items == 0 {
+					c.rules << '${rname} ::= "[" ws (${item_rule} (ws "," ws ${item_rule})*)? ws "]"'
+				} else {
+					mut req_seq := []string{cap: min_items}
+					for _ in 0 .. min_items {
+						req_seq << item_rule
+					}
+					c.rules << '${rname} ::= "[" ws ' + req_seq.join(' ws "," ws ') +
+						' (ws "," ws ${item_rule})* ws "]"'
 				}
-				c.rules << '${rname} ::= "[" ws ' + req_seq.join(' ws "," ws ') +
-					' (ws "," ws ${item_rule})* ws "]"'
 			}
 			return rname
 		}
 		'object' {
-			props_any := node['properties'] or { return 'json_obj' }
-			if props_any !is map[string]json2.Any {
-				return 'json_obj'
-			}
-			props := props_any as map[string]json2.Any
 			mut req_set := map[string]bool{}
+			mut req_extra := []string{}
 			if req_any := node['required'] {
 				if req_any is []json2.Any {
 					for r in req_any as []json2.Any {
@@ -433,7 +500,24 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 					}
 				}
 			}
+			mut props := map[string]json2.Any{}
+			if props_any := node['properties'] {
+				if props_any !is map[string]json2.Any {
+					return error('json_schema_pda: properties must be a JSON object')
+				}
+				props = props_any as map[string]json2.Any
+			} else if req_set.len == 0 {
+				return 'json_obj'
+			}
+			for rk, _ in req_set {
+				if rk !in props {
+					req_extra << rk
+				}
+			}
+			// Canonical key ordering: required keys sorted lexicographically, then
+			// optional keys sorted lexicographically, so compiled GBNF is deterministic.
 			mut keys := props.keys()
+			keys << req_extra
 			keys.sort()
 			mut req_keys := []string{}
 			mut opt_keys := []string{}
@@ -447,14 +531,18 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 			mut ordered := []string{cap: keys.len}
 			ordered << req_keys
 			ordered << opt_keys
+			if ordered.len > json_schema_max_object_properties {
+				return error('json_schema_pda: object has ${ordered.len} properties (max ${json_schema_max_object_properties})')
+			}
 
 			mut prop_rules := map[string]string{}
 			for k in ordered {
-				pv := props[k] or { continue }
-				p_path := if path.len > 0 { '${path}.${k}' } else { k }
 				mut v_rule := 'json_val'
-				if pv is map[string]json2.Any {
-					v_rule = c.compile_node(pv as map[string]json2.Any, p_path, depth + 1)!
+				if pv := props[k] {
+					if pv is map[string]json2.Any {
+						p_path := if path.len > 0 { '${path}.${k}' } else { k }
+						v_rule = c.compile_node(pv as map[string]json2.Any, p_path, depth + 1)!
+					}
 				}
 				kv_rname := c.next_rule_name('kv')
 				c.rules << '${kv_rname} ::= ${gbnf_escape_literal(json_quote_str(k))} ws ":" ws ${v_rule}'
@@ -476,11 +564,9 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 					else {}
 				}
 			}
+			// JSON Schema defaults additionalProperties to true when omitted.
 			mut addl_kv_rule := ''
-			if allow_addl && ordered.len == 0 {
-				addl_kv_rule = c.next_rule_name('addl_kv')
-				c.rules << '${addl_kv_rule} ::= json_str ws ":" ws ${addl_val_rule}'
-			} else if allow_addl && 'additionalProperties' in node {
+			if allow_addl {
 				addl_kv_rule = c.next_rule_name('addl_kv')
 				c.rules << '${addl_kv_rule} ::= json_str ws ":" ws ${addl_val_rule}'
 			}
@@ -511,20 +597,23 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 				}
 				c.rules << '${rname} ::= "{" ws ' + parts.join(' ') + ' ws "}"'
 			} else {
-				// All properties optional: allow empty object or any ordered subset.
-				mut chain := ''
+				// All properties optional: build O(N) right-recursive suffix rules so
+				// schemas with many optional properties never blow up exponentially.
+				mut tail_rule := ''
 				for i := opt_keys.len - 1; i >= 0; i-- {
 					kr := prop_rules[opt_keys[i]]
-					if chain.len == 0 {
-						chain = kr
+					tr := c.next_rule_name('opt')
+					if tail_rule.len == 0 {
+						c.rules << '${tr} ::= ${kr}'
 					} else {
-						chain = '(${kr} (ws "," ws ${chain})? | ${chain})'
+						c.rules << '${tr} ::= ${kr} (ws "," ws ${tail_rule})? | ${tail_rule}'
 					}
+					tail_rule = tr
 				}
 				if addl_kv_rule.len > 0 {
-					c.rules << '${rname} ::= "{" ws (${chain} (ws "," ws ${addl_kv_rule})* | ${addl_kv_rule} (ws "," ws ${addl_kv_rule})*)? ws "}"'
+					c.rules << '${rname} ::= "{" ws (${tail_rule} (ws "," ws ${addl_kv_rule})* | ${addl_kv_rule} (ws "," ws ${addl_kv_rule})*)? ws "}"'
 				} else {
-					c.rules << '${rname} ::= "{" ws (${chain})? ws "}"'
+					c.rules << '${rname} ::= "{" ws (${tail_rule})? ws "}"'
 				}
 			}
 			return rname
@@ -591,6 +680,7 @@ pub struct JsonSchemaPda {
 pub:
 	grammar     GbnfGrammar
 	bounds_map  map[string]NumBounds
+	schema_json string
 	after_think bool
 pub mut:
 	state            GbnfState
@@ -606,6 +696,7 @@ pub fn new_json_schema_pda(schema_json string, after_think bool) !JsonSchemaPda 
 	return JsonSchemaPda{
 		grammar:          g
 		bounds_map:       bounds
+		schema_json:      schema_json
 		after_think:      after_think
 		state:            g.new_state()
 		grammar_active:   !after_think
@@ -681,7 +772,7 @@ pub fn (mut p JsonSchemaPda) build_allowed_bitmask(vocab_strs []string) []u32 {
 	return words
 }
 
-fn (p &JsonSchemaPda) forced_bytes(max_bytes int) []u8 {
+pub fn (p &JsonSchemaPda) forced_bytes(max_bytes int) []u8 {
 	if !p.grammar_active {
 		return []u8{}
 	}
@@ -697,47 +788,6 @@ pub fn (p &JsonSchemaPda) forced_tokens(vocab_strs []string, max_tokens int) []i
 
 pub fn (p &JsonSchemaPda) is_complete() bool {
 	return p.grammar_active && p.grammar.is_complete(p.state)
-}
-
-fn validate_bounds_recursive(val json2.Any, path string, bounds_map map[string]NumBounds) bool {
-	if b := bounds_map[path] {
-		if f := json_any_to_f64(val) {
-			if !validate_num_bounds(f, b) {
-				return false
-			}
-		}
-	}
-	match val {
-		map[string]json2.Any {
-			for k, v in val {
-				next_p := if path.len > 0 { '${path}.${k}' } else { k }
-				if !validate_bounds_recursive(v, next_p, bounds_map) {
-					return false
-				}
-			}
-		}
-		[]json2.Any {
-			for el in val {
-				if !validate_bounds_recursive(el, '${path}[]', bounds_map) {
-					return false
-				}
-			}
-		}
-		else {}
-	}
-	return true
-}
-
-// Validate that the completed JSON satisfies both the GBNF PDA and all `NumBounds` constraints.
-pub fn (p &JsonSchemaPda) validate_complete_json() bool {
-	if !p.is_complete() {
-		return false
-	}
-	if p.bounds_map.len == 0 {
-		return true
-	}
-	decoded := json2.decode[json2.Any](p.accumulated_json.trim_space()) or { return false }
-	return validate_bounds_recursive(decoded, '', p.bounds_map)
 }
 
 // JsonSchemaLookahead (D3-09): combines deterministic `gr_forced` token lookahead with

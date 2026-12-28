@@ -255,11 +255,11 @@ fn test_proof_json_schema_pda_bounds_compile_and_lookahead() {
 	assert !cognition.validate_num_bounds(math.inf(-1), b)
 
 	b_int := cognition.NumBounds{
-		has_min:    true
-		minimum:    -4.0
-		has_mult:   true
+		has_min:     true
+		minimum:     -4.0
+		has_mult:    true
 		multiple_of: 2.0
-		is_integer: true
+		is_integer:  true
 	}
 	assert cognition.validate_num_bounds(-4.0, b_int)
 	assert !cognition.validate_num_bounds(-2.5, b_int)
@@ -683,34 +683,41 @@ fn test_proof_stream_parser_boundaries_and_param_close() {
 	assert !cognition.is_valid_tool_boundary(' some trailing prose')
 	assert !cognition.is_valid_tool_boundary('</other>')
 
-	// find_valid_param_close:
+	// find_valid_param_close_with_len:
 	// (a) normal close followed by </function>
 	s_norm := 'hello world</parameter>\n</function>'
-	assert cognition.find_valid_param_close(s_norm, false) == 11
+	idx_norm, _ := cognition.find_valid_param_close_with_len(s_norm, false, false)
+	assert idx_norm == 11
 
 	// (b) ignores </parameter> inside quoted string literal and finds the real close
 	s_quoted := 'x = "</parameter></function>"</parameter>\n</function>'
 	real_idx := s_quoted.last_index('</parameter>') or { -1 }
-	assert cognition.find_valid_param_close(s_quoted, false) == real_idx
+	idx_quoted, _ := cognition.find_valid_param_close_with_len(s_quoted, false, false)
+	assert idx_quoted == real_idx
 
 	// (c) ignores nested <parameter=...>...</parameter>
 	s_nested := 'outer <parameter=inner>val</parameter> still outer</parameter></function>'
-	assert cognition.find_valid_param_close(s_nested, false) == (s_nested.last_index('</parameter>') or {
-		-1
-	})
+	idx_nested, _ := cognition.find_valid_param_close_with_len(s_nested, false, false)
+	assert idx_nested == (s_nested.last_index('</parameter>') or { -1 })
 
 	// (d) unpaired quote recovery (e.g. `5"`) when followed by strong structural boundary
 	s_unpaired := 'board is 5" wide</parameter></function></tool_call>'
-	assert cognition.find_valid_param_close(s_unpaired, false) == 16
+	idx_unpaired, _ := cognition.find_valid_param_close_with_len(s_unpaired, false, false)
+	assert idx_unpaired == 16
 
 	// (e) holds back on partial closing tag prefix while streaming (`allow_unclosed_quote=false`)
-	assert cognition.find_valid_param_close('val</parameter></fun', false) == -1
-	assert cognition.find_valid_param_close('val</parameter>', false) == -1
+	idx_p1, _ := cognition.find_valid_param_close_with_len('val</parameter></fun', false, false)
+	assert idx_p1 == -1
+	idx_p2, _ := cognition.find_valid_param_close_with_len('val</parameter>', false, false)
+	assert idx_p2 == -1
 	// EOF flush (`allow_unclosed_quote=true`) accepts EOF boundary
-	assert cognition.find_valid_param_close('val</parameter>', true) == 3
+	idx_eof, _ := cognition.find_valid_param_close_with_len('val</parameter>', true, false)
+	assert idx_eof == 3
 
 	// Sabotage check: removing the strong boundary after an unpaired quote prevents premature close
-	assert cognition.find_valid_param_close('board is 5" wide</parameter> prose', false) == -1
+	idx_sab, _ := cognition.find_valid_param_close_with_len('board is 5" wide</parameter> prose',
+		false, false)
+	assert idx_sab == -1
 }
 
 // ============================================================================

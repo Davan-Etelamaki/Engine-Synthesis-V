@@ -696,7 +696,14 @@ pub fn (t &TekkenTokenizer) to_bpe_tokenizer() BpeTokenizer {
 	tok.tekken_native = &TekkenTokenizer{
 		config:             t.config
 		num_special_tokens: t.num_special_tokens
+		special_to_id:      t.special_to_id.clone()
+		id_to_special:      t.id_to_special.clone()
+		special_by_first:   t.special_by_first.clone()
 		bytes_to_rank:      t.bytes_to_rank.clone()
+		rank_to_bytes:      t.rank_to_bytes.clone()
+		decode_arena:       t.decode_arena.clone()
+		decode_off:         t.decode_off.clone()
+		decode_len:         t.decode_len.clone()
 	}
 	tok.has_tekken_native = true
 	return tok

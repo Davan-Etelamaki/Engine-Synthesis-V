@@ -185,8 +185,14 @@ pub fn verify_admin_surface_conformance() ConformanceResult {
 
 	ds_body := r_knobs_get.body
 	ds_region := if ds_body.contains('"descriptors":') { ds_body.all_after('"descriptors":') } else { '' }
+	json_schema := config.config_json_schema()
+	schema_ok := json_schema.contains('https://json-schema.org/draft/2020-12/schema')
+		&& json_schema.contains('"additionalProperties":false')
+		&& json_schema.contains('"api_key":{"type":"string","x-hot":true,"writeOnly":true}')
+		&& json_schema.contains('"served_name":{"type":"string"')
 
 	ok := r_page.status_code == 200 && r_page.body.contains('<title>ESV Console</title>')
+		&& schema_ok
 		&& r_page.body.contains('/admin/app.js')
 		&& r_js.status_code == 200 && r_js.body.contains('applyKnobs')
 		&& r_js.body.contains('descriptors') && r_js.body.contains('/admin/reallocate')

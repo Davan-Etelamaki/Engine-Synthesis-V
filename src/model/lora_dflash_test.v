@@ -1,8 +1,9 @@
-// Scope: LoRA spec parsing, causal confidence trimming, KLD accumulation, and DFlash tap bounds.
-// Targets: parse_lora_specs, causal trim logic, KLD identical/shifted scores, and block-2 chaining.
-// Invariants: zero divergence on identical distributions and valid tap/cap clamping across cache states.
+// Scope: LoRA spec parsing, collision-free graph keys, causal confidence trimming, KLD accumulation, and DFlash tap bounds.
+// Targets: parse_lora_specs, LoraStack.graph_cache_key, causal trim logic, KLD identical/shifted scores, and block-2 chaining.
+// Invariants: zero divergence on identical distributions; distinct LoRA stacks never collide on GraphBucketKey; valid tap/cap clamping.
 module model
 
+import cuda
 import math
 import os
 import truth
@@ -47,6 +48,119 @@ fn test_parse_lora_specs() {
 		[]LoraSpec{}
 	}
 	assert empty_path
+}
+
+fn test_lora_stack_graph_cache_key_collision_free() {
+	inactive := LoraStack{}
+	assert inactive.graph_cache_key() == ''
+
+	ad_a := LoraTargetTensor{
+		module_key: 'model.layers.0.self_attn.q_proj'
+		rank:       8
+		in_dim:     64
+		out_dim:    64
+		scale:      1.0
+		a_dev:      unsafe { voidptr(u64(0x1000)) }
+		b_dev:      unsafe { voidptr(u64(0x2000)) }
+	}
+	ad_b := LoraTargetTensor{
+		module_key: 'model.layers.0.self_attn.v_proj'
+		rank:       8
+		in_dim:     64
+		out_dim:    64
+		scale:      1.0
+		a_dev:      unsafe { voidptr(u64(0x3000)) }
+		b_dev:      unsafe { voidptr(u64(0x4000)) }
+	}
+	ad_a_scaled := LoraTargetTensor{
+		...ad_a
+		scale: 0.5
+	}
+	ad_a_diff_ptr := LoraTargetTensor{
+		...ad_a
+		a_dev: unsafe { voidptr(u64(0x5000)) }
+	}
+
+	// Active stack with empty base_fingerprint must NOT collide with no-LoRA ('').
+	no_fp := LoraStack{
+		active:           true
+		base_fingerprint: ''
+		adapters:         [ad_a]
+	}
+	k_no_fp := no_fp.graph_cache_key()
+	assert k_no_fp.len > 0
+
+	same_fp_a := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_a]
+	}
+	same_fp_b := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_b]
+	}
+	same_fp_scaled := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_a_scaled]
+	}
+	same_fp_diff_ptr := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_a_diff_ptr]
+	}
+	order_ab := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_a, ad_b]
+	}
+	order_ba := LoraStack{
+		active:           true
+		base_fingerprint: 'qwen4_exp'
+		adapters:         [ad_b, ad_a]
+	}
+	abl_only := LoraStack{
+		active:   true
+		abl_proj: AblProjSidecar{
+			active:  true
+			dim:     64
+			vec_dev: unsafe { voidptr(u64(0x6000)) }
+			scale:   1.0
+		}
+	}
+	abl_scaled := LoraStack{
+		active:   true
+		abl_proj: AblProjSidecar{
+			active:  true
+			dim:     64
+			vec_dev: unsafe { voidptr(u64(0x6000)) }
+			scale:   0.25
+		}
+	}
+	keys := [
+		inactive.graph_cache_key(),
+		k_no_fp,
+		same_fp_a.graph_cache_key(),
+		same_fp_b.graph_cache_key(),
+		same_fp_scaled.graph_cache_key(),
+		same_fp_diff_ptr.graph_cache_key(),
+		order_ab.graph_cache_key(),
+		order_ba.graph_cache_key(),
+		abl_only.graph_cache_key(),
+		abl_scaled.graph_cache_key(),
+	]
+	mut seen_gk := map[string]bool{}
+	for k in keys {
+		gk := cuda.GraphBucketKey{
+			bucket_rows:   1
+			max_seq_pages: 16
+			lora_id:       k
+		}
+		sk := gk.str_key()
+		assert sk !in seen_gk, 'GraphBucketKey collision for lora_id=${k}'
+		seen_gk[sk] = true
+	}
 }
 
 fn test_causal_confidence_trim() {
@@ -154,7 +268,33 @@ fn test_dflash_tap_cap_floor_and_block2_chaining_and_cjk_cache() {
 	assert masked
 	assert logits[0] == f32(1.0) && logits[1] == f32(2.0) && logits[4] == f32(5.0)
 	assert logits[2] < f32(-1e20) && logits[3] < f32(-1e20)
+
+	// Prompt containing CJK bypasses head block; ASCII prompt enforces masking again.
+	set_cjk_head_block_prompt('请解释一下')
+	mut logits_cjk_prompt := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
+	assert !apply_cached_cjk_head_block_candidates(mut logits_cjk_prompt, cand_ids)
+	assert logits_cjk_prompt[2] == f32(3.0) && logits_cjk_prompt[3] == f32(4.0)
+	set_cjk_head_block_prompt('Explain this in English')
+	mut logits_en_prompt := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
+	assert apply_cached_cjk_head_block_candidates(mut logits_en_prompt, cand_ids)
+	assert logits_en_prompt[2] < f32(-1e20) && logits_en_prompt[3] < f32(-1e20)
+	set_cjk_head_block_prompt('')
 	set_cjk_head_block_vocab([]string{})
+
+	// 3-tier EOS resolution via DFlashDrafter.resolve_eos_tokens
+	df := DFlashDrafter{
+		cfg: DFlashConfig{
+			vocab_size: 8
+		}
+	}
+	r1 := df.resolve_eos_tokens([2], [3], []string{})
+	assert r1.tier == 1 && r1.eos_ids == [2]
+	r2 := df.resolve_eos_tokens([]int{}, [3], []string{})
+	assert r2.tier == 2 && r2.eos_ids == [3]
+	r3 := df.resolve_eos_tokens([]int{}, []int{}, ['a', 'b', '<|im_end|>'])
+	assert r3.tier == 3 && r3.eos_ids == [2]
+	r0 := df.resolve_eos_tokens([]int{}, []int{}, ['a', 'b'])
+	assert r0.tier == 0 && r0.eos_ids.len == 0
 }
 
 fn test_dflash_config_validation_fail_closed() {
@@ -176,10 +316,14 @@ fn test_dflash_config_validation_fail_closed() {
 	}
 	// load_dflash_drafter must reject config missing required fields.
 	tmp := os.join_path(os.temp_dir(), 'es_dflash_req_${os.getpid()}')
-	os.rmdir_all(tmp) or {}
+	if os.exists(tmp) {
+		os.rmdir_all(tmp) or { panic('failed to remove stale ${tmp}: ${err}') }
+	}
 	os.mkdir_all(tmp) or { panic(err) }
 	defer {
-		os.rmdir_all(tmp) or {}
+		if os.exists(tmp) {
+			os.rmdir_all(tmp) or { eprintln('[test] WARN: failed to remove ${tmp}: ${err}') }
+		}
 	}
 	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","hidden_size":64}') or {
 		panic(err)

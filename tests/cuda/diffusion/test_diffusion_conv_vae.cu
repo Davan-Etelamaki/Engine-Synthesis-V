@@ -693,7 +693,9 @@ int main(int argc, char** argv) {
         fill_bf16(hw_v, rng, -0.25f, 0.25f);
         fill_bf16(hb, rng, -0.25f, 0.25f);
         GuardedBuf<__nv_bfloat16> dx(x_sz), dw(w_sz), db(c_out), dout(o_sz);
-        dx.upload(hx); dw.upload(hw_v); db.upload(hb);
+        dx.upload(hx);
+        dw.upload(hw_v);
+        db.upload(hb);
         ES_CHECK(es_diff_conv2d_bf16(dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(),
                                      n, c_in, h, w, c_out, 3, 3, 1, 1, 1, 1, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -730,9 +732,13 @@ int main(int argc, char** argv) {
         {
             const int bn = 2, bc = 32, bo_c = 48, bh_s = 16, bw_s = 16, bhw = bh_s * bw_s;
             std::vector<__nv_bfloat16> bx2(bn * bc * bhw), bw2(bo_c * bc), bb2(bo_c);
-            fill_bf16(bx2, rng, -0.5f, 0.5f); fill_bf16(bw2, rng, -0.25f, 0.25f); fill_bf16(bb2, rng, -0.25f, 0.25f);
+            fill_bf16(bx2, rng, -0.5f, 0.5f);
+            fill_bf16(bw2, rng, -0.25f, 0.25f);
+            fill_bf16(bb2, rng, -0.25f, 0.25f);
             GuardedBuf<__nv_bfloat16> dx2(bx2.size()), dw2(bw2.size()), db2(bo_c), do2(bn * bo_c * bhw);
-            dx2.upload(bx2); dw2.upload(bw2); db2.upload(bb2);
+            dx2.upload(bx2);
+            dw2.upload(bw2);
+            db2.upload(bb2);
             ES_CHECK(es_diff_conv2d_bf16(dx2.cptr(), dw2.cptr(), db2.cptr(), do2.ptr(),
                                          bn, bc, bh_s, bw_s, bo_c, 1, 1, 1, 1, 0, 0, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));

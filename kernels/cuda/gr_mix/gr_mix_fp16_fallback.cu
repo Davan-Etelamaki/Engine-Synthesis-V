@@ -38,8 +38,16 @@ __device__ __forceinline__ void gr_mma_m16n8k16_f16_f32(
           "r"(b0), "r"(b1),
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 #else
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+    d0 = c0;
+    d1 = c1;
+    d2 = c2;
+    d3 = c3;
 #endif
 }
 

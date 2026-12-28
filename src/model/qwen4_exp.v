@@ -4,7 +4,6 @@ import config
 import cuda
 import kv as kvmod
 import loader
-import math
 import multimodal
 import os
 
@@ -479,6 +478,9 @@ pub mut:
 	step_exec              cuda.GraphExec
 	step_graph_captured    bool
 	step_graph_draft32k    bool
+	step_graph_key         string
+	step_graph_pin_held    bool
+	step_graph_pin_stream  cuda.Stream
 	draft_lm32k_w_i8       &i8 = unsafe { nil }
 	draft_lm32k_sc_f16     voidptr
 	draft_lm32k_ids        &i32 = unsafe { nil }
@@ -695,27 +697,39 @@ pub:
 	vision_idx multimodal.VisionTensorIndex
 	yarn_fac   f32 = 1.5
 pub mut:
-	cfg            config.RuntimeConfig
-	device_arena   loader.DeviceArena
-	layer_weights  []LayerRuntimeWeights
-	loaded_tensors int
-	ple            ?loader.PleTable
-	ple_state      PleRuntimeState
-	ple_row_bytes  int = 256
-	hc_slots       HyperConnectionSlots
-	gdn_bufs       GdnRuntimeBuffers
-	kv_bufs        KvRuntimeBuffers
-	kv_host_stage_dev voidptr
-	kv_host_stage_cap u64
-	async_attn     AsyncAttnState
+	cfg                     config.RuntimeConfig
+	device_arena            loader.DeviceArena
+	layer_weights           []LayerRuntimeWeights
+	loaded_tensors          int
+	ple                     ?loader.PleTable
+	ple_state               PleRuntimeState
+	ple_row_bytes           int = 256
+	ple_clock_cache         &PleFourWayClockCache = unsafe { nil }
+	ple_clock_path          string
+	gdn_milestone_uva       &GdnMilestoneUvaCache = unsafe { nil }
+	gdn_milestone_slots     int
+	host_embed_uva                 &HostEmbedUvaBinding = unsafe { nil }
+	host_embed_uva_bytes           u64
+	tomography_rt                  kvmod.RadixTree
+	tomography_step                int
+	fused_lora_w_folded            voidptr
+	fused_lora_workspace           &f32 = unsafe { nil }
+	fused_lora_done_counter        &i32 = unsafe { nil }
+	fused_lora_epoch               i32
+	hc_slots                HyperConnectionSlots
+	gdn_bufs                GdnRuntimeBuffers
+	kv_bufs                 KvRuntimeBuffers
+	kv_host_stage_dev       voidptr
+	kv_host_stage_cap       u64
+	async_attn              AsyncAttnState
 	prefill_head_alias_plan PrefillHeadAliasPlan
-	photon_hier    kvmod.PhotonHierarchy
-	prefetch_ctrl  kvmod.InterLayerPrefetchController
-	prefetch_ready bool
-	act            ActivationScratch
-	loop_state     LoopPassState
-	mtp_head       MtpHeadDesc
-	graph_runner   cuda.GraphBucketRunner
+	photon_hier             kvmod.PhotonHierarchy
+	prefetch_ctrl           kvmod.InterLayerPrefetchController
+	prefetch_ready          bool
+	act                     ActivationScratch
+	loop_state              LoopPassState
+	mtp_head                MtpHeadDesc
+	graph_runner            cuda.GraphBucketRunner
 	// ES_DEBUG_TAPS dump seam (PB-2 per-layer receipts). Unset env => zero
 	// executable-line change: every tap site is behind `m.tap_dir.len > 0`.
 	tap_dir     string
@@ -803,33 +817,43 @@ pub mut:
 	steering                 SteeringRuntime
 	nc                       NemoChonkRuntimeState
 	// Config-gated mHC Sinkhorn stream projection (arch_registry.v). 0 = disabled.
-	mhc_sinkhorn_iters       int
-	mhc_sinkhorn_applied     u64
+	mhc_sinkhorn_iters   int
+	mhc_sinkhorn_applied u64
 	// Config-gated Block AttnRes depth attention state (arch_registry.v).
-	depth_attn_enabled       bool
-	depth_attn_temp          f32 = 1.0
-	depth_attn_streams       bool
-	depth_attn_rows          int
-	depth_attn_dim           int
-	depth_attn_blocks        []f32
-	depth_attn_block_count   int
-	depth_attn_step_key      u64
+	depth_attn_enabled     bool
+	depth_attn_temp        f32 = 1.0
+	depth_attn_streams     bool
+	depth_attn_rows        int
+	depth_attn_dim         int
+	depth_attn_blocks      []f32
+	depth_attn_block_count int
+	depth_attn_step_key    u64
 	// Config-gated CPU expert offload / NVFP4 expert reordering (expert_offload.v).
-	expert_offload_enabled   bool
-	host_expert_store        HostExpertStore
-	offload_pending_active   bool
-	offload_pending_out      [][]f32
-	moe_reorder_enabled      bool
-	moe_reorder_hot_prefix   int
-	moe_reorder_min_steps    int
-	moe_reorder_counts       map[int][]u64
-	moe_reorder_steps        map[int]u64
-	moe_reorder_applied      map[int]bool
-	aqua_state               AquaKvRuntimeState
+	expert_offload_enabled bool
+	host_expert_store      HostExpertStore
+	offload_pending_active bool
+	offload_pending_out    [][]f32
+	moe_reorder_enabled    bool
+	moe_reorder_hot_prefix int
+	moe_reorder_min_steps  int
+	moe_reorder_counts     map[int][]u64
+	moe_reorder_steps      map[int]u64
+	moe_reorder_applied    map[int]bool
+	aqua_state              AquaKvRuntimeState
+	main_sink_ring          MainSinkRingConfig
+	main_sink_ring_state    MainSinkRingState
+	sgf_ctrl                &kvmod.SgfOrbitalController = unsafe { nil }
+	sink_ring_rehydrate_cb  ?kvmod.RehydrateFn
+	sink_ring_conv_id       string
+	sink_ring_sys_prompt    string
+	sink_ring_prompt        string
+	sink_ring_is_followup   bool
+	sink_ring_sem_scores    map[string]f64
+	sink_ring_rehydrated    []kvmod.SgfExactToken
 	// FITQ container-decoded weight state (active only for .fitq model folders).
-	fitq_weights             FitqWeightsState
+	fitq_weights FitqWeightsState
 	// EXLR8 release-decoded weight state (active only for EXLR8 release folders).
-	exlr8_weights            Exlr8WeightsState
+	exlr8_weights Exlr8WeightsState
 }
 
 struct ModelDims {
@@ -1001,6 +1025,9 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	aqua_kv_on := model_env_bool('ESV_AQUA_KV', false)!
 	aqua_sgf_on := model_env_bool('ESV_SGF_REROPE', false)!
 	aqua_predictor_path := os.getenv('ESV_AQUA_PREDICTOR_PATH')
+	ple_clock_on := model_env_bool('ESV_PLE_CLOCK_CACHE', false)!
+	gdn_milestone_slots := model_env_int_range('ESV_GDN_MILESTONE_UVA_SLOTS', 0, 0, 4096)!
+	host_embed_uva_on := model_env_bool('ESV_HOST_EMBED_UVA', false)!
 	if (mhc_sinkhorn_iters > 0 || depth_attn_enabled || expert_offload_on || moe_reorder_on || aqua_kv_on || aqua_sgf_on) && !cuda.is_cuda_enabled() {
 		return error('model feature config (mHC Sinkhorn / Block AttnRes / expert offload / expert reorder) requires CUDA runtime')
 	}
@@ -1076,6 +1103,36 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		}
 	}
 
+	mut ple_clock_path := ''
+	if ple_clock_on {
+		if ple_tbl := ple_opt {
+			if !ple_tbl.raw_bf16 || ple_tbl.shards.len != 1 || manifest.ple_path.len == 0 {
+				return error('ESV_PLE_CLOCK_CACHE requires a single-shard raw_bf16 PLE table on disk')
+			}
+			ple_clock_path = manifest.ple_path
+		} else {
+			return error('ESV_PLE_CLOCK_CACHE enabled but model has no PLE table')
+		}
+	}
+	if gdn_milestone_slots > 0 {
+		if gdn_layers.len == 0 || cfg.gdn_state_f16 || cfg.kv_codec == 'gdn_bf16'
+			|| cfg.kv_codec == 'gdn_fold_bg' {
+			return error('ESV_GDN_MILESTONE_UVA_SLOTS requires GDN layers with FP32 SSM state')
+		}
+	}
+	mut host_embed_uva_bytes := u64(0)
+	if host_embed_uva_on {
+		if manifest.cfg.vocab_size <= 0 || manifest.cfg.hidden_size <= 0 {
+			return error('ESV_HOST_EMBED_UVA requires positive vocab_size and hidden_size')
+		}
+		vocab_u := u64(manifest.cfg.vocab_size)
+		hid_u := u64(manifest.cfg.hidden_size)
+		if vocab_u > gdn_max_u64 / hid_u || (vocab_u * hid_u) > gdn_max_u64 / u64(2) {
+			return error('ESV_HOST_EMBED_UVA byte size overflow')
+		}
+		host_embed_uva_bytes = vocab_u * hid_u * u64(2)
+	}
+
 	vision_tower := detect_vision_tower_family(manifest.cfg.model_type, []string{})
 	mut vision_manifest := manifest
 	mut vision_idx := multimodal.build_vision_tensor_index(vision_manifest)
@@ -1149,23 +1206,27 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	loop_passes_eff := if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }
 	hidden_eff := if manifest.cfg.hidden_size > 0 { manifest.cfg.hidden_size } else { 2048 }
 	return Qwen4ExpModel{
-		cfg:           eff_cfg
-		manifest:      manifest
-		arena:         arena
-		layers:        layers
-		gdn_layers:    gdn_layers
-		qsa_layers:    qsa_layers
-		streams:       cuda.new_stream_pair()
-		vision_idx:    vision_idx
-		yarn_fac:      yarn_fac
-		layer_weights: lw
-		ple:           ple_opt
-		ple_row_bytes: ple_row_bytes
-		loop_state:    LoopPassState{
+		cfg:                    eff_cfg
+		manifest:               manifest
+		arena:                  arena
+		layers:                 layers
+		gdn_layers:             gdn_layers
+		qsa_layers:             qsa_layers
+		streams:                cuda.new_stream_pair()
+		vision_idx:             vision_idx
+		yarn_fac:               yarn_fac
+		layer_weights:          lw
+		ple:                    ple_opt
+		ple_row_bytes:          ple_row_bytes
+		ple_clock_path:         ple_clock_path
+		gdn_milestone_slots:    gdn_milestone_slots
+		host_embed_uva_bytes:   host_embed_uva_bytes
+		tomography_rt:          kvmod.new_radix_tree()
+		loop_state:             LoopPassState{
 			configured_passes: loop_passes_eff
 			overlays:          overlays
 		}
-		mtp_head:      MtpHeadDesc{
+		mtp_head:               MtpHeadDesc{
 			active:       manifest.cfg.has_mtp || manifest.cfg.mtp_num_hidden_layers > 0
 			num_heads:    if manifest.cfg.mtp_num_hidden_layers > 0 {
 				manifest.cfg.mtp_num_hidden_layers
@@ -1174,30 +1235,30 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 			}
 			kv_layer_idx: qsa_layers.len
 		}
-		graph_runner:  cuda.new_graph_bucket_runner(eff_cfg.graph_buckets, max_pages)
-		photon_hier:   kvmod.new_photon_hierarchy(kvmod.PhotonConfig{ enabled: cfg.photon_enabled })
-		expert_cache:  new_expert_cache_tracker(if manifest.cfg.num_experts > 0 {
+		graph_runner:           cuda.new_graph_bucket_runner(eff_cfg.graph_buckets, max_pages)
+		photon_hier:            kvmod.new_photon_hierarchy(kvmod.PhotonConfig{ enabled: cfg.photon_enabled })
+		expert_cache:           new_expert_cache_tracker(if manifest.cfg.num_experts > 0 {
 			manifest.cfg.num_experts * manifest.cfg.num_hidden_layers
 		} else {
 			1024
 		})
-		moe_managed:   new_moe_managed_bank(MoeManagedConfig{ enabled: manifest.cfg.num_experts > 0 })
-		cpu_mailbox:   new_gpu_cpu_mailbox(32)
-		vram_arena:    new_two_pass_vram_arena()
-		weight_arena:  new_chunked_weight_arena(default_weight_arena_chunk_bytes, false)
-		vision_enc:    vision_enc
-		vision_tower:  vision_tower
-		arch_registry: arch_reg
-		active_arch:   active_arch
-		loop_adapter:  new_loop_adapter_runtime(if cfg.max_batch_size > 0 {
+		moe_managed:            new_moe_managed_bank(MoeManagedConfig{ enabled: manifest.cfg.num_experts > 0 })
+		cpu_mailbox:            new_gpu_cpu_mailbox(32)
+		vram_arena:             new_two_pass_vram_arena()
+		weight_arena:           new_chunked_weight_arena(default_weight_arena_chunk_bytes, false)
+		vision_enc:             vision_enc
+		vision_tower:           vision_tower
+		arch_registry:          arch_reg
+		active_arch:            active_arch
+		loop_adapter:           new_loop_adapter_runtime(if cfg.max_batch_size > 0 {
 			cfg.max_batch_size
 		} else {
 			1
 		}, loop_passes_eff, hidden_eff, cfg.loopcd_omega)
-		steering:              SteeringRuntime{}
-		mhc_sinkhorn_iters:    mhc_sinkhorn_iters
-		depth_attn_enabled:    depth_attn_enabled
-		depth_attn_temp:       depth_attn_temp
+		steering:               SteeringRuntime{}
+		mhc_sinkhorn_iters:     mhc_sinkhorn_iters
+		depth_attn_enabled:     depth_attn_enabled
+		depth_attn_temp:        depth_attn_temp
 		expert_offload_enabled: expert_offload_on
 		moe_reorder_enabled:    moe_reorder_on
 		moe_reorder_hot_prefix: moe_reorder_prefix
@@ -1213,287 +1274,104 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	}
 }
 
-pub fn (m &Qwen4ExpModel) has_vision_encoder() bool {
-	return m.vision_enc != unsafe { nil } && m.vision_idx.has_vision()
+pub struct MainSinkRingConfig {
+pub mut:
+	enabled           bool
+	sink_slots        int
+	window_slots      int
+	rollback_slack    int
+	recalled_cap      int // optional slice strictly inside window_slots (0 = off)
+	model_swa_window  int // 0 = no native SWA ceiling
+	max_verify_stride int // must be strictly < rollback_slack when enabled
 }
 
-pub fn (m &Qwen4ExpModel) gdn_fp8s_active() bool {
-	return m.cfg.gdn_state_fp8s_mode > 0
+pub struct MainSinkRingState {
+pub mut:
+	logical_cursor  int
+	allocated_bytes u64
+	active_cap      int
+	sink_slots      int
+	ring_slots      int
 }
 
-pub fn (m &Qwen4ExpModel) gdn_fp32_mask() u64 {
-	return m.cfg.gdn_state_fp32_mask
+// validate_main_sink_ring_config validates S + W + delta bounds, 4-token page alignment,
+// verify-stride slack (max_verify_stride < delta), and native SWA ceiling fail-closed.
+pub fn validate_main_sink_ring_config(cfg MainSinkRingConfig) !int {
+	if !cfg.enabled {
+		return 0
+	}
+	if cfg.model_swa_window < 0 || cfg.max_verify_stride < 0 {
+		return error('main_sink_ring: negative swa/verify_stride (${cfg.model_swa_window}, ${cfg.max_verify_stride})')
+	}
+	if cfg.recalled_cap < 0 || cfg.recalled_cap > cfg.window_slots {
+		return error('main_sink_ring: recalled_cap (${cfg.recalled_cap}) must be in [0, window_slots=${cfg.window_slots}]')
+	}
+	if cfg.max_verify_stride >= cfg.rollback_slack {
+		return error('main_sink_ring: max_verify_stride (${cfg.max_verify_stride}) must be < rollback_slack (${cfg.rollback_slack})')
+	}
+	slot0 := kvmod.kv_sink_ring_phys_slot(0, cfg.sink_slots, cfg.window_slots, cfg.rollback_slack)!
+	if slot0 != 0 {
+		return error('main_sink_ring: logical position 0 must map to physical slot 0, got ${slot0}')
+	}
+	ring_i64 := i64(cfg.window_slots) + i64(cfg.rollback_slack)
+	cap_i64 := i64(cfg.sink_slots) + ring_i64
+	if cap_i64 > i64(max_int) {
+		return error('main_sink_ring: capacity overflow')
+	}
+	if cfg.model_swa_window > 0 && cap_i64 > i64(cfg.model_swa_window) {
+		return error('main_sink_ring: S+W+delta (${cap_i64}) exceeds model_swa_window (${cfg.model_swa_window})')
+	}
+	return int(cap_i64)
 }
 
-pub fn (m &Qwen4ExpModel) dflash_ready() bool {
-	return m.dflash.active && m.dflash.gpu_ready
+// resolve_sink_ring_step maps logical positions to capped S + W + delta physical KV slots
+// while keeping RoPE positions strictly monotonic. Explicit no-op on GDN/SSM layers.
+pub fn (mut m Qwen4ExpModel) resolve_sink_ring_step(layer_kind LayerKind, logical_positions []int, kv_bytes_per_slot u64) !([]int, []int) {
+	if layer_kind == .gated_delta_net || !m.main_sink_ring.enabled {
+		return []int{}, logical_positions.clone()
+	}
+	cap := validate_main_sink_ring_config(m.main_sink_ring)!
+	if kv_bytes_per_slot == 0 || u64(cap) > u64(0xffffffffffffffff) / kv_bytes_per_slot {
+		return error('main_sink_ring: invalid kv_bytes_per_slot (${kv_bytes_per_slot}) for cap=${cap}')
+	}
+	if m.main_sink_ring_state.active_cap == 0 {
+		m.main_sink_ring_state.active_cap = cap
+		m.main_sink_ring_state.sink_slots = m.main_sink_ring.sink_slots
+		m.main_sink_ring_state.ring_slots = m.main_sink_ring.window_slots + m.main_sink_ring.rollback_slack
+		m.main_sink_ring_state.allocated_bytes = u64(cap) * kv_bytes_per_slot
+	} else if m.main_sink_ring_state.active_cap != cap {
+		return error('main_sink_ring: capacity changed after allocation (${m.main_sink_ring_state.active_cap} != ${cap})')
+	}
+	mut phys := []int{cap: logical_positions.len}
+	mut rope := []int{cap: logical_positions.len}
+	mut prev := -1
+	for pos in logical_positions {
+		if pos < 0 || (prev >= 0 && pos <= prev) {
+			return error('main_sink_ring: logical positions must be non-negative and strictly monotonic (got ${pos} after ${prev})')
+		}
+		phys << kvmod.kv_sink_ring_phys_slot(pos, m.main_sink_ring.sink_slots,
+			m.main_sink_ring.window_slots, m.main_sink_ring.rollback_slack)!
+		rope << pos
+		prev = pos
+	}
+	if logical_positions.len > 0 {
+		m.main_sink_ring_state.logical_cursor = logical_positions[logical_positions.len - 1] + 1
+	}
+	return phys, rope
 }
 
-pub fn (mut m Qwen4ExpModel) encode_image_url(url string) !multimodal.EncodedImageTokens {
-	if m.vision_enc == unsafe { nil } {
-		return error('vision encoder is not initialized for this model')
+// rollback_sink_ring rewinds the capped ring cursor by k <= rollback_slack - 1 tokens
+// without clobbering the oldest valid window entry.
+pub fn (mut m Qwen4ExpModel) rollback_sink_ring(k int) !int {
+	if !m.main_sink_ring.enabled {
+		return m.main_sink_ring_state.logical_cursor
 	}
-	imgs := m.encode_images_urls([url])!
-	if imgs.len == 0 {
-		return error('encode_image_url: vision encoder returned no result')
+	if k < 0 || k >= m.main_sink_ring.rollback_slack {
+		return error('main_sink_ring: rollback k=${k} must be in [0, ${m.main_sink_ring.rollback_slack - 1}]')
 	}
-	return imgs[0]
-}
-
-pub fn (mut m Qwen4ExpModel) encode_images_urls(urls []string) ![]multimodal.EncodedImageTokens {
-	if m.vision_enc == unsafe { nil } {
-		return error('vision encoder is not initialized for this model')
+	if k > m.main_sink_ring_state.logical_cursor {
+		return error('main_sink_ring: rollback k=${k} exceeds cursor=${m.main_sink_ring_state.logical_cursor}')
 	}
-	return m.vision_enc.encode_images_gpu(urls)
-}
-
-pub fn (mut m Qwen4ExpModel) encode_video_frames_gpu(frame_urls []string, fps f32) !multimodal.EncodedVideoTokens {
-	if m.vision_enc == unsafe { nil } {
-		return error('vision encoder is not initialized for this model')
-	}
-	return m.vision_enc.encode_video_frames_gpu(frame_urls, fps)
-}
-
-pub fn (mut m Qwen4ExpModel) screen_lm_head_topk_batch(x_f16 voidptr, rows int, top_k int, out_ids &i32, out_logits &f32) ! {
-	if rows <= 0 || top_k <= 0 || x_f16 == unsafe { nil } || out_ids == unsafe { nil }
-		|| out_logits == unsafe { nil } {
-		return error('screen_lm_head_topk_batch: invalid arguments')
-	}
-	if m.act.lm_head_w == unsafe { nil } {
-		return error('screen_lm_head_topk_batch: lm_head_w not initialized')
-	}
-	dims := m.model_dims()
-	rc := cuda.lm_head_screen_topk_batch_f16(out_ids, out_logits, x_f16, m.act.lm_head_w, rows,
-		dims.vocab_size, dims.hidden_dim, top_k, m.streams.compute)
-	if rc != 0 {
-		return error('lm_head_screen_topk_batch_f16 failed: rc=${rc}')
-	}
-}
-
-pub fn (m &Qwen4ExpModel) vision_token_ids() (u32, u32, u32) {
-	if m.vision_enc != unsafe { nil } {
-		vc := m.vision_enc.vcfg
-		return u32(vc.vision_start_token_id), u32(vc.image_token_id), u32(vc.vision_end_token_id)
-	}
-	return u32(248053), u32(248056), u32(248054)
-}
-
-pub fn (m &Qwen4ExpModel) vision_spatial_merge_size() int {
-	if m.vision_enc != unsafe { nil } && m.vision_enc.vcfg.spatial_merge_size > 0 {
-		return m.vision_enc.vcfg.spatial_merge_size
-	}
-	return 2
-}
-
-pub fn (m &Qwen4ExpModel) vision_pixtral_break_config() (bool, u32) {
-	if m.vision_enc != unsafe { nil } {
-		vc := m.vision_enc.vcfg
-		return vc.is_pixtral, u32(vc.image_break_token_id)
-	}
-	return false, u32(0)
-}
-
-pub fn (m &Qwen4ExpModel) kv_page_byte_layout() (int, u64, u64, u64, u64, u64, u64) {
-	n_kv_layers := m.kv_bufs.kv_num_layers
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
-	kv_h := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		1
-	}
-	hd := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
-	k_b := u64(ps) * u64(kv_h) * u64(hd / 2)
-	ks_b := u64(ps) * u64(kv_h) * u64(hd / 16)
-	km_b := u64(kv_h) * u64(hd) * 2
-	v_b := k_b
-	vs_b := ks_b
-	total_bytes := if n_kv_layers > 0 {
-		u64(n_kv_layers) * (k_b + ks_b + km_b + v_b + vs_b)
-	} else {
-		u64(0)
-	}
-	return n_kv_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes
-}
-
-pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
-	if m.active_arch.family == .nemochonk {
-		return m.export_nc_kv_page_bytes(pid)!
-	}
-	n_kv_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes := m.kv_page_byte_layout()
-	if pid < 0 {
-		return error('export_kv_page_bytes: invalid page id ${pid}')
-	}
-	if m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.k_scales_e4m3 == unsafe { nil }
-		|| m.kv_bufs.k_mean_fp16 == unsafe { nil } || m.kv_bufs.v_nvfp4 == unsafe { nil }
-		|| m.kv_bufs.v_scales_e4m3 == unsafe { nil } {
-		return error('export_kv_page_bytes: KV device buffers not initialized')
-	}
-	if n_kv_layers <= 0 || total_bytes == 0 {
-		return error('export_kv_page_bytes: invalid KV layout (layers=${n_kv_layers}, total_bytes=${total_bytes})')
-	}
-	next_p := u64(pid + 1)
-	if next_p * k_b > m.kv_bufs.layer_k_stride || next_p * ks_b > m.kv_bufs.layer_ks_stride
-		|| next_p * km_b > m.kv_bufs.layer_km_stride || next_p * v_b > m.kv_bufs.layer_v_stride
-		|| next_p * vs_b > m.kv_bufs.layer_vs_stride {
-		return error('export_kv_page_bytes: page ${pid} exceeds KV layer stride bounds')
-	}
-	rc_sync := cuda.stream_synchronize(m.streams.compute)
-	if rc_sync != 0 {
-		return error('export_kv_page_bytes: stream_synchronize failed: rc=${rc_sync}')
-	}
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
-	kv_h := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		1
-	}
-	hd := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
-	fp16_layer_bytes := u64(2) * u64(ps) * u64(kv_h) * u64(hd) * u64(2)
-	fp16_total_bytes := u64(n_kv_layers) * fp16_layer_bytes
-	mut fp16_slot := i32(-1)
-	if m.kv_bufs.page_fp16_slot != unsafe { nil } && m.kv_bufs.sealkv_fp16 != unsafe { nil }
-		&& m.kv_bufs.layer_sk_stride > 0 {
-		rc_sl := m.streams.dma_d2h_sync(voidptr(&fp16_slot), unsafe { voidptr(u64(m.kv_bufs.page_fp16_slot) + u64(pid) * 4) }, u64(4))
-		if rc_sl != 0 {
-			return error('export_kv_page_bytes: page_fp16_slot D2H failed for page ${pid}: rc=${rc_sl}')
-		}
-	}
-	include_fp16 := fp16_slot >= 0 && m.kv_bufs.sealkv_fp16 != unsafe { nil }
-		&& m.kv_bufs.layer_sk_stride > 0
-		&& u64(fp16_slot + 1) * fp16_layer_bytes <= m.kv_bufs.layer_sk_stride
-	alloc_bytes := if include_fp16 { total_bytes + fp16_total_bytes } else { total_bytes }
-	mut buf := []u8{len: int(alloc_bytes)}
-	mut off := u64(0)
-	up := u64(pid)
-	for li in 0 .. n_kv_layers {
-		uli := u64(li)
-		rc_k := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + uli * m.kv_bufs.layer_k_stride + up * k_b) }, k_b)
-		if rc_k != 0 {
-			return error('export_kv_page_bytes: k_nvfp4 D2H failed at layer ${li}: rc=${rc_k}')
-		}
-		off += k_b
-
-		rc_ks := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + uli * m.kv_bufs.layer_ks_stride + up * ks_b) }, ks_b)
-		if rc_ks != 0 {
-			return error('export_kv_page_bytes: k_scales_e4m3 D2H failed at layer ${li}: rc=${rc_ks}')
-		}
-		off += ks_b
-
-		rc_km := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + uli * m.kv_bufs.layer_km_stride + up * km_b) }, km_b)
-		if rc_km != 0 {
-			return error('export_kv_page_bytes: k_mean_fp16 D2H failed at layer ${li}: rc=${rc_km}')
-		}
-		off += km_b
-
-		rc_v := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + uli * m.kv_bufs.layer_v_stride + up * v_b) }, v_b)
-		if rc_v != 0 {
-			return error('export_kv_page_bytes: v_nvfp4 D2H failed at layer ${li}: rc=${rc_v}')
-		}
-		off += v_b
-
-		rc_vs := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + uli * m.kv_bufs.layer_vs_stride + up * vs_b) }, vs_b)
-		if rc_vs != 0 {
-			return error('export_kv_page_bytes: v_scales_e4m3 D2H failed at layer ${li}: rc=${rc_vs}')
-		}
-		off += vs_b
-	}
-	if include_fp16 {
-		uslot := u64(fp16_slot)
-		for li in 0 .. n_kv_layers {
-			uli := u64(li)
-			rc_fp16 := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + uli * m.kv_bufs.layer_sk_stride + uslot * fp16_layer_bytes) }, fp16_layer_bytes)
-			if rc_fp16 != 0 {
-				return error('export_kv_page_bytes: sealkv_fp16 D2H failed at layer ${li}: rc=${rc_fp16}')
-			}
-			off += fp16_layer_bytes
-		}
-	}
-	return buf
-}
-
-pub fn (mut m Qwen4ExpModel) import_kv_page_bytes(pid int, data []u8) ! {
-	if m.active_arch.family == .nemochonk {
-		m.import_nc_kv_page_bytes(pid, data)!
-		return
-	}
-	n_kv_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes := m.kv_page_byte_layout()
-	if pid < 0 {
-		return error('import_kv_page_bytes: invalid page id ${pid}')
-	}
-	if m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.k_scales_e4m3 == unsafe { nil }
-		|| m.kv_bufs.k_mean_fp16 == unsafe { nil } || m.kv_bufs.v_nvfp4 == unsafe { nil }
-		|| m.kv_bufs.v_scales_e4m3 == unsafe { nil } {
-		return error('import_kv_page_bytes: KV device buffers not initialized')
-	}
-	if n_kv_layers <= 0 || total_bytes == 0 {
-		return error('import_kv_page_bytes: invalid KV layout (layers=${n_kv_layers}, total_bytes=${total_bytes})')
-	}
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
-	kv_h := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		1
-	}
-	hd := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
-	fp16_total_bytes := u64(n_kv_layers) * u64(2) * u64(ps) * u64(kv_h) * u64(hd) * u64(2)
-	if u64(data.len) != total_bytes && u64(data.len) != total_bytes + fp16_total_bytes {
-		return error('import_kv_page_bytes: byte length mismatch (got ${data.len}, want ${total_bytes} or ${total_bytes + fp16_total_bytes})')
-	}
-	next_p := u64(pid + 1)
-	if next_p * k_b > m.kv_bufs.layer_k_stride || next_p * ks_b > m.kv_bufs.layer_ks_stride
-		|| next_p * km_b > m.kv_bufs.layer_km_stride || next_p * v_b > m.kv_bufs.layer_v_stride
-		|| next_p * vs_b > m.kv_bufs.layer_vs_stride {
-		return error('import_kv_page_bytes: page ${pid} exceeds KV layer stride bounds')
-	}
-	mut off := u64(0)
-	up := u64(pid)
-	for li in 0 .. n_kv_layers {
-		uli := u64(li)
-		rc_k := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + uli * m.kv_bufs.layer_k_stride + up * k_b) }, unsafe { voidptr(u64(data.data) + off) }, k_b)
-		if rc_k != 0 {
-			return error('import_kv_page_bytes: k_nvfp4 H2D failed at layer ${li}: rc=${rc_k}')
-		}
-		off += k_b
-
-		rc_ks := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + uli * m.kv_bufs.layer_ks_stride + up * ks_b) }, unsafe { voidptr(u64(data.data) + off) }, ks_b)
-		if rc_ks != 0 {
-			return error('import_kv_page_bytes: k_scales_e4m3 H2D failed at layer ${li}: rc=${rc_ks}')
-		}
-		off += ks_b
-
-		rc_km := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + uli * m.kv_bufs.layer_km_stride + up * km_b) }, unsafe { voidptr(u64(data.data) + off) }, km_b)
-		if rc_km != 0 {
-			return error('import_kv_page_bytes: k_mean_fp16 H2D failed at layer ${li}: rc=${rc_km}')
-		}
-		off += km_b
-
-		rc_v := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + uli * m.kv_bufs.layer_v_stride + up * v_b) }, unsafe { voidptr(u64(data.data) + off) }, v_b)
-		if rc_v != 0 {
-			return error('import_kv_page_bytes: v_nvfp4 H2D failed at layer ${li}: rc=${rc_v}')
-		}
-		off += v_b
-
-		rc_vs := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + uli * m.kv_bufs.layer_vs_stride + up * vs_b) }, unsafe { voidptr(u64(data.data) + off) }, vs_b)
-		if rc_vs != 0 {
-			return error('import_kv_page_bytes: v_scales_e4m3 H2D failed at layer ${li}: rc=${rc_vs}')
-		}
-		off += vs_b
-	}
-	if m.kv_bufs.page_fp16_slot != unsafe { nil } {
-		rc_ms := cuda.memset_async(unsafe { voidptr(u64(m.kv_bufs.page_fp16_slot) + up * 4) }, 0xff, 4, m.streams.compute)
-		if rc_ms != 0 {
-			return error('import_kv_page_bytes: page_fp16_slot memset failed: rc=${rc_ms}')
-		}
-		rc_sync := cuda.stream_synchronize(m.streams.compute)
-		if rc_sync != 0 {
-			return error('import_kv_page_bytes: stream_synchronize failed: rc=${rc_sync}')
-		}
-	}
-}
-
-fn (m &Qwen4ExpModel) yarn_attn_factor() f32 {
-	if m.yarn_fac > 1.0 {
-		return f32(0.1 * math.log(f64(m.yarn_fac)) + 1.0)
-	}
-	return f32(1.0)
+	m.main_sink_ring_state.logical_cursor -= k
+	return m.main_sink_ring_state.logical_cursor
 }

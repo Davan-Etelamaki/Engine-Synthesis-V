@@ -398,7 +398,9 @@ static void run_sealkv_decode_mr_shared_kv_r4(const TestArgs& args, int& fails) 
                         head_dim, bench_total_kv, case_abs, case_rel, us_shared, us_rows, ratio);
         }
 
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_fp16));
+        CUDA_CHECK(cudaFree(d_kmean));
         CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
         CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
         CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids));
@@ -675,7 +677,9 @@ static void run_sealkv_mr4_boundary_sweep_and_nan_poison(int& fails) {
     report_case("sealkv_mr4_boundary_sweep_and_nan_poison", sweep_ok && det_ok,
                 worst_abs, worst_rel, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_fp16));
+    CUDA_CHECK(cudaFree(d_kmean));
     CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
     CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
     CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids));
@@ -818,11 +822,15 @@ static void run_sealkv_bounded_splits_async_overlap(const TestArgs& args, int& f
     report_case("sealkv_bounded_splits_async_overlap", pass, err.max_abs, err.rel_l2, us, 0.0, 0.0, fails);
 
     CUDA_CHECK(cudaStreamDestroy(s_dec)); CUDA_CHECK(cudaStreamDestroy(s_ph));
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_fp16));
+    CUDA_CHECK(cudaFree(d_kmean));
     CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
     CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
     CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids));
-    CUDA_CHECK(cudaFree(d_seqlens)); CUDA_CHECK(cudaFree(d_bt)); CUDA_CHECK(cudaFree(d_rids));
+    CUDA_CHECK(cudaFree(d_seqlens));
+    CUDA_CHECK(cudaFree(d_bt));
+    CUDA_CHECK(cudaFree(d_rids));
     CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_ref));
     CUDA_CHECK(cudaFree(d_kf)); CUDA_CHECK(cudaFree(d_vf));
     CUDA_CHECK(cudaFree(d_kc)); CUDA_CHECK(cudaFree(d_vc));
@@ -986,8 +994,12 @@ void run_sealkv_decode_graph_cross_phase(const TestArgs& /*args*/, int& fails) {
         if (es_photon_chunk_compress_f16(
                 d_pk, d_pv, d_kc, d_vc, pre_kv / 16, 16, num_kv_heads, head_dim, (es_stream_t)stream) != ES_OK) ok = false;
         if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
-        CUDA_CHECK(cudaFree(d_pq)); CUDA_CHECK(cudaFree(d_pk)); CUDA_CHECK(cudaFree(d_pv));
-        CUDA_CHECK(cudaFree(d_po)); CUDA_CHECK(cudaFree(d_kc)); CUDA_CHECK(cudaFree(d_vc));
+        CUDA_CHECK(cudaFree(d_pq));
+        CUDA_CHECK(cudaFree(d_pk));
+        CUDA_CHECK(cudaFree(d_pv));
+        CUDA_CHECK(cudaFree(d_po));
+        CUDA_CHECK(cudaFree(d_kc));
+        CUDA_CHECK(cudaFree(d_vc));
     }
 
     // Replay decode graph & verify memcmp == 0
@@ -1003,10 +1015,19 @@ void run_sealkv_decode_graph_cross_phase(const TestArgs& /*args*/, int& fails) {
     if (exec) cudaGraphExecDestroy(exec);
     if (graph) cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
-    CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv)); CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
-    CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids)); CUDA_CHECK(cudaFree(d_seqlens));
-    CUDA_CHECK(cudaFree(d_bt)); CUDA_CHECK(cudaFree(d_rids)); CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_fp16));
+    CUDA_CHECK(cudaFree(d_kmean));
+    CUDA_CHECK(cudaFree(d_knv));
+    CUDA_CHECK(cudaFree(d_vnv));
+    CUDA_CHECK(cudaFree(d_ksc));
+    CUDA_CHECK(cudaFree(d_vsc));
+    CUDA_CHECK(cudaFree(d_pslot));
+    CUDA_CHECK(cudaFree(d_pids));
+    CUDA_CHECK(cudaFree(d_seqlens));
+    CUDA_CHECK(cudaFree(d_bt));
+    CUDA_CHECK(cudaFree(d_rids));
+    CUDA_CHECK(cudaFree(d_out));
 }
 
 void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
@@ -1058,8 +1079,12 @@ void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
                                      phys_pages, page_size, num_kv_heads, head_dim, d_pids, nullptr));
         CUDA_CHECK(cudaMemcpy(d_pslot, h_live_slots.data(), (size_t)phys_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
         EsGraphDesc desc = {};
-        desc.active_rows = 1; desc.bucket_rows = 1; desc.max_seq_pages = num_pages;
-        desc.d_cache_seqlens = d_seqlens; desc.d_block_table = d_bt; desc.d_row_ids = d_rids;
+        desc.active_rows = 1;
+        desc.bucket_rows = 1;
+        desc.max_seq_pages = num_pages;
+        desc.d_cache_seqlens = d_seqlens;
+        desc.d_block_table = d_bt;
+        desc.d_row_ids = d_rids;
 
         std::vector<half> ref(h_q.size()), cur(h_q.size());
         for (int run = 0; run < kRuns; ++run) {
@@ -1073,10 +1098,19 @@ void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
             else if (std::memcmp(ref.data(), cur.data(), out_bytes) != 0) ok = false;
         }
         report_case("sealkv_splitk_det10", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
-        CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv)); CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
-        CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids)); CUDA_CHECK(cudaFree(d_seqlens));
-        CUDA_CHECK(cudaFree(d_bt)); CUDA_CHECK(cudaFree(d_rids)); CUDA_CHECK(cudaFree(d_out));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_fp16));
+        CUDA_CHECK(cudaFree(d_kmean));
+        CUDA_CHECK(cudaFree(d_knv));
+        CUDA_CHECK(cudaFree(d_vnv));
+        CUDA_CHECK(cudaFree(d_ksc));
+        CUDA_CHECK(cudaFree(d_vsc));
+        CUDA_CHECK(cudaFree(d_pslot));
+        CUDA_CHECK(cudaFree(d_pids));
+        CUDA_CHECK(cudaFree(d_seqlens));
+        CUDA_CHECK(cudaFree(d_bt));
+        CUDA_CHECK(cudaFree(d_rids));
+        CUDA_CHECK(cudaFree(d_out));
     }
 
     // 2. FA2 prefill + UniPrefill scored block scores 10-run determinism
@@ -1121,7 +1155,9 @@ void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
                      std::memcmp(ref_s.data(), cur_s.data(), sc_bytes) != 0) ok = false;
         }
         report_case("fa2_prefill_scored_det10", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_v));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_k));
+        CUDA_CHECK(cudaFree(d_v));
         CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_scores));
     }
 
@@ -1160,8 +1196,12 @@ void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
             else if (std::memcmp(ref.data(), cur.data(), out_bytes) != 0) ok = false;
         }
         report_case("photon_hier_decode_det10", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_kf)); CUDA_CHECK(cudaFree(d_vf));
-        CUDA_CHECK(cudaFree(d_kc)); CUDA_CHECK(cudaFree(d_vc)); CUDA_CHECK(cudaFree(d_out));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_kf));
+        CUDA_CHECK(cudaFree(d_vf));
+        CUDA_CHECK(cudaFree(d_kc));
+        CUDA_CHECK(cudaFree(d_vc));
+        CUDA_CHECK(cudaFree(d_out));
     }
 
     // 4. QSA stage_and_pool_v2 + topk_v3 10-run determinism
@@ -1204,8 +1244,12 @@ void run_kv_fa2_photon_qsa_det10(const TestArgs& /*args*/, int& fails) {
             else if (std::memcmp(ref_tk.data(), cur_tk.data(), cur_tk.size() * sizeof(int32_t)) != 0) ok = false;
         }
         report_case("qsa_v2_v3_det10", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
-        CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_pool));
-        CUDA_CHECK(cudaFree(d_seqlens)); CUDA_CHECK(cudaFree(d_slots)); CUDA_CHECK(cudaFree(d_topk));
+        CUDA_CHECK(cudaFree(d_k));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_pool));
+        CUDA_CHECK(cudaFree(d_seqlens));
+        CUDA_CHECK(cudaFree(d_slots));
+        CUDA_CHECK(cudaFree(d_topk));
     }
 }
 
@@ -1223,7 +1267,9 @@ void run_kv_law33_poison_roofline_sabotage(int& fails) {
     fill_rand_f16(h_v, rng, -0.5f, 0.5f);
 
     law33::GuardedBuf<half> g_q(q_n), g_k(kv_n), g_v(kv_n), g_o(q_n);
-    g_q.upload(h_q); g_k.upload(h_k); g_v.upload(h_v);
+    g_q.upload(h_q);
+    g_k.upload(h_k);
+    g_v.upload(h_v);
     g_o.poison_and_verify(0x1);
 
     auto launch = [&]() {

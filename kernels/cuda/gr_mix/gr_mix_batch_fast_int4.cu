@@ -260,6 +260,16 @@ __global__ __launch_bounds__(256, 3) void gr_readout_batch_fast_int4_kernel(
         if (do_post != 0 && inject_f16 != nullptr && db < BF_HC * rows) {
             const int r_inj = db >> 2;
             const int h_inj = db & 3;
+            if (h_inj != h_dn) {
+                if (tid == 0) {
+                    const unsigned int target = (unsigned int)rows;
+                    while (bf_ld_acquire_u32(&g_bf_cnt[h_inj].v) < target) { bf_spin_backoff(); }
+                }
+                __syncthreads();
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+                __threadfence();
+#endif
+            }
             const half* src_f16 = g_bf_norm_s_f16 + ((int64_t)r_inj * BF_HC + h_inj) * BF_H_DIM;
             const int half_warp = tid >> 4;
             const int hlane = tid & 15;

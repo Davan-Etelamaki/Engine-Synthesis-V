@@ -19,7 +19,7 @@
 #                    Defaults to .scratch/qa/golden5/views relative to repo root.
 #                    Pins: expected/real_<es>_<g>.out|.err|.rc — byte reproduction of the
 #                    four pre-cert Mode T diagnostic verdicts on the saved pairs.
-set -u
+set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 BIN=${BIN:-/tmp/tap_trace}
 views=${BAT_VIEWS:-"$here/../../../.scratch/qa/golden5/views"}

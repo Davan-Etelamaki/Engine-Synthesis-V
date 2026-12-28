@@ -50,6 +50,7 @@ fn canonical_arch_name(raw string) string {
 		'sm_89', '89', 'compute_89' { return 'sm_89' }
 		'sm_120', '120', 'compute_120' { return 'sm_120' }
 		'sm_120a', '120a', 'compute_120a' { return 'sm_120a' }
+		'sm_120f', '120f', 'compute_120f' { return 'sm_120f' }
 		else { return s }
 	}
 }
@@ -62,6 +63,9 @@ fn arch_matches_target(found string, target string) bool {
 	t := canonical_arch_name(target)
 	if f == t {
 		return true
+	}
+	if f == 'sm_120f' || t == 'sm_120f' {
+		return false
 	}
 	if (f == 'sm_120' && t == 'sm_120a') || (f == 'sm_120a' && t == 'sm_120') {
 		return true
@@ -135,7 +139,7 @@ fn arch_profile(arch_name string) !ArchProfile {
 				allow_tcgen05:         false
 			}
 		}
-		'sm_120', 'sm_120a' {
+		'sm_120', 'sm_120a', 'sm_120f' {
 			return ArchProfile{
 				name:                  norm
 				cc_major:              12

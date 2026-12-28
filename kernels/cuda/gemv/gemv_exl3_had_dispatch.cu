@@ -317,7 +317,7 @@ void exl3_half_reconstruct_f16_kernel(
     const int ntiles = n_dim >> 4;
 
     alignas(16) __shared__ half sh_w[16][72];
-    __shared__ uint32_t sh_tile[NT_PER_BLK][32];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][33]; // +1 pad avoids 32-bank stride
 
     if (nt < ntiles) {
         const uint32_t* tp = B32 + ((size_t)kt * ntiles + nt) * TILE_U32;
@@ -519,7 +519,7 @@ void exl3_mul24_half_reconstruct_f16_kernel(
     const int ntiles = n_dim >> 4;
 
     alignas(16) __shared__ half sh_w[16][72];
-    __shared__ uint32_t sh_tile[NT_PER_BLK][32];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][33]; // +1 pad avoids 32-bank stride
 
     if (nt < ntiles) {
         const uint32_t* tp = B32 + ((size_t)kt * ntiles + nt) * TILE_U32;

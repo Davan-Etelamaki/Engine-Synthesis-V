@@ -844,8 +844,13 @@ static void proof6_sampler_boundaries_and_sabotage(int& fails) {
     ok_sr &= (got_fid == 70);
     report_proof("P6c_sparse_subvocab_residual_sab", ok_sr, "zero_res+sab_flip(40->70)+adv", fails);
 
-    cudaFree(d_p); cudaFree(d_q); cudaFree(d_s2f); cudaFree(d_fid);
-    cudaFree(d_rm); cudaFree(d_seq); cudaFree(d_pos);
+    cudaFree(d_p);
+    cudaFree(d_q);
+    cudaFree(d_s2f);
+    cudaFree(d_fid);
+    cudaFree(d_rm);
+    cudaFree(d_seq);
+    cudaFree(d_pos);
 
     // 6d. es_top_k_p_filter_f32 invalid-arg guards + V=64 small-vocab exact support
     bool ok_filt = (es_top_k_p_filter_f32(nullptr, 64, 1, 1.0f, 10, 0.8f, nullptr) != 0);
@@ -855,7 +860,10 @@ static void proof6_sampler_boundaries_and_sabotage(int& fails) {
     ok_filt &= (es_top_k_p_filter_f32(d_small, 64, 1, 0.0f, 10, 0.8f, nullptr) != 0);
     ok_filt &= (es_top_k_p_filter_f32(d_small, 64, 0, 1.0f, 10, 0.8f, nullptr) == 0);
     std::vector<float> h_small(64, -5.0f);
-    h_small[3] = 10.0f; h_small[17] = 9.0f; h_small[42] = 8.0f; h_small[5] = 7.0f;
+    h_small[3] = 10.0f;
+    h_small[17] = 9.0f;
+    h_small[42] = 8.0f;
+    h_small[5] = 7.0f;
     CUDA_CHECK(cudaMemcpy(d_small, h_small.data(), 64 * sizeof(float), cudaMemcpyHostToDevice));
     ok_filt &= (es_top_k_p_filter_f32(d_small, 64, 1, 1.0f, 2, 1.0f, nullptr) == 0);
     CUDA_CHECK(cudaDeviceSynchronize());

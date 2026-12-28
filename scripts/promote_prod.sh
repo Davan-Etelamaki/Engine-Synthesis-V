@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Receipt-verified atomic warm-swap promoter for Engine-Synthesis-V production.
-# Pure bash + curl + jq + awk + sha256sum (ZERO python, ZERO sleep).
+# Enforces flock serialization, mktemp + sync (fsync) + mv -Tf, content-hash
+# freshness, cold readback verification, and {boot_id, start_ticks} PID identity.
+# Pure bash + curl + jq + awk + sha256sum + flock + sync (ZERO python, ZERO sleep).
 set -euo pipefail
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
 
@@ -10,12 +12,15 @@ MODE=""
 MODEL_DIR=""
 LOG_FILE=""
 PID_FILE=""
+LOCK_FILE=""
 WK_SOCK=""
 URL="http://127.0.0.1:8888"
 EXTRA_ARGS=()
 READY_TIMEOUT_TICKS=90
 STOP_TIMEOUT_TICKS=40
+LOCK_WAIT_SEC=10
 WAIT_FD=""
+LOCK_FD=""
 
 usage() {
 	cat <<'EOF'
@@ -24,6 +29,7 @@ Usage: promote_prod.sh (--stamp-receipt|--swap|--self-test) [OPTIONS]
   --model-dir PATH     Optional --model-dir passed to engine-synthesis
   --log PATH           Log file path for detached server output
   --pid-file PATH      PID file path for engine-synthesis
+  --lock-file PATH     Lock file path for flock serialization
   --wk-sock PATH       Required weight-keeper UNIX socket path for --swap
   --url URL            Target server base URL (default: http://127.0.0.1:8888)
   --extra-args "ARGS"  Space-delimited extra flags (repeatable)
@@ -40,6 +46,7 @@ while [[ $# -gt 0 ]]; do
 		--model-dir) MODEL_DIR="$2"; shift 2 ;;
 		--log) LOG_FILE="$2"; shift 2 ;;
 		--pid-file) PID_FILE="$2"; shift 2 ;;
+		--lock-file) LOCK_FILE="$2"; shift 2 ;;
 		--wk-sock) WK_SOCK="$2"; shift 2 ;;
 		--url) URL="$2"; shift 2 ;;
 		--extra-args)
@@ -56,14 +63,24 @@ URL="${URL%/}"
 [[ -n "$MODE" ]] || { usage >&2; exit 2; }
 [[ -n "$LOG_FILE" ]] || LOG_FILE="${REPO_ROOT}/bin/engine-synthesis.log"
 [[ -n "$PID_FILE" ]] || PID_FILE="${REPO_ROOT}/bin/engine-synthesis.pid"
+[[ -n "$LOCK_FILE" ]] || LOCK_FILE="${REPO_ROOT}/bin/.promote_prod.lock"
+ID_FILE="${PID_FILE}.identity"
 
-cleanup_wait_fd() {
+cleanup_fds() {
+	local fd_rc=0
 	if [[ -n "${WAIT_FD:-}" ]]; then
-		eval "exec ${WAIT_FD}>&-" 2>/dev/null || true
+		eval "exec ${WAIT_FD}>&-" 2>/dev/null || fd_rc=$?
+		: "${fd_rc}"
 		WAIT_FD=""
 	fi
+	if [[ -n "${LOCK_FD:-}" ]]; then
+		fd_rc=0
+		eval "exec ${LOCK_FD}>&-" 2>/dev/null || fd_rc=$?
+		: "${fd_rc}"
+		LOCK_FD=""
+	fi
 }
-trap cleanup_wait_fd EXIT
+trap cleanup_fds EXIT
 
 wait_tick() {
 	if [[ -z "${WAIT_FD:-}" ]]; then
@@ -73,11 +90,158 @@ wait_tick() {
 		exec {WAIT_FD}<>"$fifo"
 		rm -f "$fifo"
 	fi
-	read -r -t "$1" -u "$WAIT_FD" _ >/dev/null 2>&1 || true
+	local r_rc=0
+	read -r -t "$1" -u "$WAIT_FD" _ >/dev/null 2>&1 || r_rc=$?
+	: "${r_rc}"
+}
+
+acquire_promote_lock() {
+	local lock_path="$1"
+	mkdir -p "$(dirname "$lock_path")"
+	exec {LOCK_FD}>"$lock_path"
+	if ! flock -x -w "$LOCK_WAIT_SEC" "$LOCK_FD"; then
+		echo "ERROR: failed to acquire flock on ${lock_path} within ${LOCK_WAIT_SEC}s" >&2
+		return 1
+	fi
+}
+
+release_promote_lock() {
+	local fd_rc=0
+	if [[ -n "${LOCK_FD:-}" ]]; then
+		eval "exec ${LOCK_FD}>&-" 2>/dev/null || fd_rc=$?
+		: "${fd_rc}"
+		LOCK_FD=""
+	fi
+}
+
+sha256_file() {
+	local path="$1" out=""
+	out="$(sha256sum "$path")" || return 1
+	printf '%s\n' "${out%% *}"
+}
+
+# Atomically install file from src -> dst using mktemp + sync (fsync) + mv -Tf + dir sync + cold readback.
+atomic_copy_verified() {
+	local src="$1" dst="$2" mode="${3:-}"
+	local dst_dir tmp_file src_sha dst_sha
+	dst_dir="$(dirname "$dst")"
+	mkdir -p "$dst_dir"
+	src_sha="$(sha256_file "$src")" || { echo "ERROR: failed to hash source ${src}" >&2; return 1; }
+	tmp_file="$(mktemp "${dst}.tmp.XXXXXX")"
+	if ! cp -f "$src" "$tmp_file"; then
+		rm -f "$tmp_file"
+		echo "ERROR: copy failed ${src} -> ${tmp_file}" >&2
+		return 1
+	fi
+	if [[ -n "$mode" ]]; then
+		chmod "$mode" "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+	fi
+	sync "$tmp_file" || { rm -f "$tmp_file"; echo "ERROR: fsync failed on ${tmp_file}" >&2; return 1; }
+	if ! mv -Tf "$tmp_file" "$dst"; then
+		rm -f "$tmp_file"
+		echo "ERROR: atomic mv -Tf failed ${tmp_file} -> ${dst}" >&2
+		return 1
+	fi
+	sync "$dst_dir" || { echo "ERROR: fsync failed on directory ${dst_dir}" >&2; return 1; }
+	dst_sha="$(sha256_file "$dst")" || { echo "ERROR: cold readback hash failed on ${dst}" >&2; return 1; }
+	if [[ "$dst_sha" != "$src_sha" ]]; then
+		echo "ERROR: cold readback sha256 mismatch on ${dst} (expected=${src_sha}, got=${dst_sha})" >&2
+		return 1
+	fi
+	printf '%s\n' "$dst_sha"
+}
+
+atomic_write_text_verified() {
+	local dst="$1" mode="$2" content="$3"
+	local dst_dir tmp_file exp_sha dst_sha
+	dst_dir="$(dirname "$dst")"
+	mkdir -p "$dst_dir"
+	tmp_file="$(mktemp "${dst}.tmp.XXXXXX")"
+	if ! printf '%s' "$content" > "$tmp_file"; then
+		rm -f "$tmp_file"
+		echo "ERROR: write failed on ${tmp_file}" >&2
+		return 1
+	fi
+	if [[ -n "$mode" ]]; then
+		chmod "$mode" "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+	fi
+	exp_sha="$(sha256_file "$tmp_file")" || { rm -f "$tmp_file"; return 1; }
+	sync "$tmp_file" || { rm -f "$tmp_file"; echo "ERROR: fsync failed on ${tmp_file}" >&2; return 1; }
+	if ! mv -Tf "$tmp_file" "$dst"; then
+		rm -f "$tmp_file"
+		echo "ERROR: atomic mv -Tf failed ${tmp_file} -> ${dst}" >&2
+		return 1
+	fi
+	sync "$dst_dir" || { echo "ERROR: fsync failed on directory ${dst_dir}" >&2; return 1; }
+	dst_sha="$(sha256_file "$dst")" || { echo "ERROR: cold readback hash failed on ${dst}" >&2; return 1; }
+	if [[ "$dst_sha" != "$exp_sha" ]]; then
+		echo "ERROR: cold readback sha256 mismatch on ${dst} (expected=${exp_sha}, got=${dst_sha})" >&2
+		return 1
+	fi
+}
+
+read_boot_id() {
+	local bid=""
+	[[ -r /proc/sys/kernel/random/boot_id ]] || return 1
+	read -r bid < /proc/sys/kernel/random/boot_id || return 1
+	[[ -n "$bid" ]] || return 1
+	printf '%s\n' "$bid"
+}
+
+read_proc_start_ticks() {
+	local pid="$1" stat_line="" rest="" ticks=""
+	[[ "$pid" =~ ^[0-9]+$ && -r "/proc/${pid}/stat" ]] || return 1
+	IFS= read -r stat_line < "/proc/${pid}/stat" || return 1
+	rest="${stat_line##*) }"
+	[[ "$rest" != "$stat_line" ]] || return 1
+	ticks="$(awk '{ print $20 }' <<< "$rest")" || return 1
+	[[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$ticks"
+}
+
+read_proc_sid_ppid() {
+	local pid="$1" stat_line="" rest=""
+	[[ "$pid" =~ ^[0-9]+$ && -r "/proc/${pid}/stat" ]] || return 1
+	IFS= read -r stat_line < "/proc/${pid}/stat" || return 1
+	rest="${stat_line##*) }"
+	[[ "$rest" != "$stat_line" ]] || return 1
+	awk '{ print $2 " " $3 }' <<< "$rest"
+}
+
+write_pid_identity() {
+	local pid="$1" bid="" ticks=""
+	bid="$(read_boot_id)" || { echo "ERROR: cannot read boot_id" >&2; return 1; }
+	ticks="$(read_proc_start_ticks "$pid")" || { echo "ERROR: cannot read start_ticks for PID ${pid}" >&2; return 1; }
+	atomic_write_text_verified "$ID_FILE" "0644" "$(printf 'pid=%s\nboot_id=%s\nstart_ticks=%s\n' "$pid" "$bid" "$ticks"; printf '\n')"
+}
+
+verify_pid_identity() {
+	local pid="$1" exp_boot="$2" exp_ticks="$3"
+	local cur_boot="" cur_ticks=""
+	[[ "$pid" =~ ^[0-9]+$ && -n "$exp_boot" && "$exp_ticks" =~ ^[0-9]+$ ]] || return 1
+	cur_boot="$(read_boot_id)" || return 1
+	cur_ticks="$(read_proc_start_ticks "$pid")" || return 1
+	[[ "$cur_boot" == "$exp_boot" && "$cur_ticks" == "$exp_ticks" ]]
+}
+
+read_identity_file() {
+	local id_path="$1" k="" v=""
+	_ID_PID=""
+	_ID_BOOT=""
+	_ID_TICKS=""
+	[[ -r "$id_path" ]] || return 1
+	while IFS='=' read -r k v || [[ -n "${k:-}" ]]; do
+		case "$k" in
+			pid) _ID_PID="$v" ;;
+			boot_id) _ID_BOOT="$v" ;;
+			start_ticks) _ID_TICKS="$v" ;;
+		esac
+	done < "$id_path"
+	[[ "${_ID_PID}" =~ ^[0-9]+$ && -n "${_ID_BOOT}" && "${_ID_TICKS}" =~ ^[0-9]+$ ]]
 }
 
 snapshot_dmesg_xids() {
-	local out
+	local out=""
 	if out="$(dmesg 2>/dev/null)"; then
 		printf '%s\n' "$out" | awk '/NVRM: Xid/ { c++ } END { print c + 0 }'
 	else
@@ -99,7 +263,7 @@ verify_artifacts_exist() {
 }
 
 verify_sources_not_newer() {
-	local repo="$1" newer
+	local repo="$1" newer=""
 	local eng="${repo}/bin/engine-synthesis" lib="${repo}/bin/libes_kernels.so"
 	if [[ -d "${repo}/src" ]]; then
 		newer="$(find "${repo}/src" -type f -newer "$eng" -print -quit)"
@@ -118,19 +282,21 @@ verify_sources_not_newer() {
 }
 
 stamp_receipt() {
-	local repo="$1" receipt="${1}/.build_gate.receipt" eng_sha lib_sha ts
+	local repo="$1" receipt="${1}/.build_gate.receipt" eng_sha="" lib_sha="" ts="" body=""
+	acquire_promote_lock "$LOCK_FILE"
+	trap 'release_promote_lock; trap - RETURN' RETURN
 	verify_artifacts_exist "$repo"
 	verify_sources_not_newer "$repo"
-	eng_sha="$(sha256sum "${repo}/bin/engine-synthesis" | awk '{print $1}')"
-	lib_sha="$(sha256sum "${repo}/bin/libes_kernels.so" | awk '{print $1}')"
+	eng_sha="$(sha256_file "${repo}/bin/engine-synthesis")"
+	lib_sha="$(sha256_file "${repo}/bin/libes_kernels.so")"
 	ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	printf 'engine_sha256=%s\nkernels_sha256=%s\nstamped_at_utc=%s\n' "$eng_sha" "$lib_sha" "$ts" > "${receipt}.tmp"
-	mv -f "${receipt}.tmp" "$receipt"
+	body="$(printf 'engine_sha256=%s\nkernels_sha256=%s\nstamped_at_utc=%s\n' "$eng_sha" "$lib_sha" "$ts")"
+	atomic_write_text_verified "$receipt" "0644" "${body}"$'\n'
 	printf '[OK] stamped %s (engine=%s kernels=%s at=%s)\n' "$receipt" "$eng_sha" "$lib_sha" "$ts"
 }
 
 verify_receipt_and_freshness() {
-	local repo="$1" receipt="${1}/.build_gate.receipt" rec_eng="" rec_lib="" k v cur_eng cur_lib
+	local repo="$1" receipt="${1}/.build_gate.receipt" rec_eng="" rec_lib="" k="" v="" cur_eng="" cur_lib=""
 	[[ -f "$receipt" ]] || { echo "ERROR: missing ${receipt}; run --stamp-receipt after full build gate" >&2; return 1; }
 	verify_artifacts_exist "$repo"
 	while IFS='=' read -r k v || [[ -n "${k:-}" ]]; do
@@ -143,26 +309,39 @@ verify_receipt_and_freshness() {
 		echo "ERROR: malformed ${receipt} (missing engine_sha256 or kernels_sha256)" >&2
 		return 1
 	fi
-	cur_eng="$(sha256sum "${repo}/bin/engine-synthesis" | awk '{print $1}')"
-	cur_lib="$(sha256sum "${repo}/bin/libes_kernels.so" | awk '{print $1}')"
+	cur_eng="$(sha256_file "${repo}/bin/engine-synthesis")"
+	cur_lib="$(sha256_file "${repo}/bin/libes_kernels.so")"
 	[[ "$cur_eng" == "$rec_eng" ]] || { echo "ERROR: engine-synthesis sha256 mismatch (receipt=${rec_eng}, current=${cur_eng})" >&2; return 1; }
 	[[ "$cur_lib" == "$rec_lib" ]] || { echo "ERROR: libes_kernels.so sha256 mismatch (receipt=${rec_lib}, current=${cur_lib})" >&2; return 1; }
 	verify_sources_not_newer "$repo"
 }
 
 find_live_engine_pid() {
-	local port="$1" p cmd dir
-	if [[ -f "$PID_FILE" ]]; then
-		p="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-		if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && [[ -r "/proc/${p}/cmdline" ]]; then
-			cmd="$(tr '\0' ' ' < "/proc/${p}/cmdline" 2>/dev/null || true)"
-			[[ "$cmd" == *"engine-synthesis"* && "$cmd" != *"weight-keeper"* ]] && { printf '%s\n' "$p"; return 0; }
+	local port="$1" p="" cmd="" dir="" tr_rc=0
+	if [[ -f "$PID_FILE" && -r "$PID_FILE" ]]; then
+		p="$(tr -d '[:space:]' < "$PID_FILE")" || tr_rc=$?
+		if (( tr_rc == 0 )) && [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && [[ -r "/proc/${p}/cmdline" ]]; then
+			if [[ -f "$ID_FILE" ]]; then
+				if ! read_identity_file "$ID_FILE" || [[ "$_ID_PID" != "$p" ]] || ! verify_pid_identity "$p" "$_ID_BOOT" "$_ID_TICKS"; then
+					echo "ERROR: PID identity mismatch for PID ${p} in ${ID_FILE}; refusing stale/reused PID" >&2
+					return 2
+				fi
+			fi
+			cmd=""
+			tr_rc=0
+			cmd="$(tr '\0' ' ' < "/proc/${p}/cmdline")" || tr_rc=$?
+			if (( tr_rc == 0 )) && [[ "$cmd" == *"engine-synthesis"* && "$cmd" != *"weight-keeper"* ]]; then
+				printf '%s\n' "$p"
+				return 0
+			fi
 		fi
 	fi
 	for dir in /proc/[0-9]*; do
 		p="${dir#/proc/}"
 		[[ -r "${dir}/cmdline" ]] || continue
-		cmd="$(tr '\0' ' ' < "${dir}/cmdline" 2>/dev/null || true)"
+		tr_rc=0
+		cmd="$(tr '\0' ' ' < "${dir}/cmdline" 2>/dev/null)" || tr_rc=$?
+		(( tr_rc == 0 )) || continue
 		[[ "$cmd" == *"engine-synthesis"* && "$cmd" != *"weight-keeper"* ]] || continue
 		if [[ "$cmd" == *"--port ${port}"* || "$cmd" == *"--port=${port}"* || "$cmd" == *":${port}"* ]]; then
 			printf '%s\n' "$p"
@@ -175,7 +354,8 @@ find_live_engine_pid() {
 snapshot_live_for_rollback() {
 	local repo="$1" live_pid="$2" rb_dir="${1}/bin/.rollback"
 	local src_eng="" src_lib=""
-	local map_info="" map_range="" map_deleted="0" mapped_lib="" map_file=""
+	local map_info="" map_range="" map_deleted="0" mapped_lib="" map_file="" awk_rc=0
+	local eng_sha="" lib_sha=""
 	if [[ -z "$live_pid" || ! "$live_pid" =~ ^[0-9]+$ ]]; then
 		echo "ERROR: live engine-synthesis PID not found; refusing unsafe rollback snapshot from mutable bin/" >&2
 		return 1
@@ -197,7 +377,11 @@ snapshot_live_for_rollback() {
 		sub(/ \(deleted\)$/, "", path)
 		print range "\t" deleted "\t" path
 		exit
-	}' "/proc/${live_pid}/maps" 2>/dev/null || true)"
+	}' "/proc/${live_pid}/maps")" || awk_rc=$?
+	if (( awk_rc != 0 )); then
+		echo "ERROR: awk failed (rc=${awk_rc}) reading /proc/${live_pid}/maps" >&2
+		return 1
+	fi
 	if [[ -z "$map_info" ]]; then
 		echo "ERROR: libes_kernels.so mapping not found in /proc/${live_pid}/maps; refusing unsafe rollback snapshot from mutable bin/" >&2
 		return 1
@@ -217,25 +401,42 @@ snapshot_live_for_rollback() {
 		echo "ERROR: mapped libes_kernels.so (${mapped_lib}) for PID ${live_pid} is not readable; refusing unsafe rollback snapshot" >&2
 		return 1
 	fi
-	mkdir -p "$rb_dir"
-	cp -f "$src_eng" "${rb_dir}/engine-synthesis.tmp"
-	chmod +x "${rb_dir}/engine-synthesis.tmp"
-	mv -f "${rb_dir}/engine-synthesis.tmp" "${rb_dir}/engine-synthesis"
-	cp -f "$src_lib" "${rb_dir}/libes_kernels.so.tmp"
-	mv -f "${rb_dir}/libes_kernels.so.tmp" "${rb_dir}/libes_kernels.so"
-	printf '[OK] snapshotted live artifacts to %s (eng=%s lib=%s)\n' "$rb_dir" "$src_eng" "$src_lib"
+	eng_sha="$(atomic_copy_verified "$src_eng" "${rb_dir}/engine-synthesis" "0755")"
+	lib_sha="$(atomic_copy_verified "$src_lib" "${rb_dir}/libes_kernels.so" "0644")"
+	printf '[OK] snapshotted live artifacts to %s (eng_sha=%s lib_sha=%s)\n' "$rb_dir" "$eng_sha" "$lib_sha"
 }
 
 stop_engine_pid() {
-	local pid="$1" i
+	local pid="$1" exp_boot="${2:-}" exp_ticks="${3:-}" i k_rc=0
 	[[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 0
-	kill -TERM "$pid" 2>/dev/null || true
+	if [[ -n "$exp_boot" && -n "$exp_ticks" ]]; then
+		if ! verify_pid_identity "$pid" "$exp_boot" "$exp_ticks"; then
+			echo "ERROR: refusing to signal PID ${pid}; {boot_id, start_ticks} identity changed" >&2
+			return 1
+		fi
+	fi
+	kill -TERM "$pid" 2>/dev/null || k_rc=$?
+	if (( k_rc != 0 )) && kill -0 "$pid" 2>/dev/null; then
+		echo "ERROR: failed to SIGTERM PID ${pid} (rc=${k_rc})" >&2
+		return 1
+	fi
 	for (( i = 0; i < STOP_TIMEOUT_TICKS; i++ )); do
 		kill -0 "$pid" 2>/dev/null || return 0
 		wait_tick 0.5
 	done
+	if [[ -n "$exp_boot" && -n "$exp_ticks" ]]; then
+		if ! verify_pid_identity "$pid" "$exp_boot" "$exp_ticks"; then
+			echo "ERROR: refusing to SIGKILL PID ${pid}; {boot_id, start_ticks} identity changed" >&2
+			return 1
+		fi
+	fi
 	echo "WARN: PID ${pid} did not exit after SIGTERM; sending SIGKILL" >&2
-	kill -KILL "$pid" 2>/dev/null || true
+	k_rc=0
+	kill -KILL "$pid" 2>/dev/null || k_rc=$?
+	if (( k_rc != 0 )) && kill -0 "$pid" 2>/dev/null; then
+		echo "ERROR: failed to SIGKILL PID ${pid} (rc=${k_rc})" >&2
+		return 1
+	fi
 	for (( i = 0; i < 10; i++ )); do
 		kill -0 "$pid" 2>/dev/null || return 0
 		wait_tick 0.5
@@ -245,29 +446,44 @@ stop_engine_pid() {
 }
 
 launch_engine() {
-	local repo="$1" args=(--weight-keeper-sock "$WK_SOCK")
+	local repo="$1" args=(--weight-keeper-sock "$WK_SOCK") child_pid="" sid_ppid="" ppid="" sid="" d_rc=0
 	[[ -n "$MODEL_DIR" ]] && args+=(--model-dir "$MODEL_DIR")
 	(( ${#EXTRA_ARGS[@]} > 0 )) && args+=("${EXTRA_ARGS[@]}")
 	mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PID_FILE")"
 	(
 		cd "$repo"
 		setsid nohup "${repo}/bin/engine-synthesis" "${args[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
-		local child_pid=$!
-		disown "$child_pid" 2>/dev/null || true
-		echo "$child_pid" > "${PID_FILE}.tmp"
-		mv -f "${PID_FILE}.tmp" "$PID_FILE"
+		child_pid=$!
+		disown "$child_pid" 2>/dev/null || d_rc=$?
+		: "${d_rc}"
+		atomic_write_text_verified "$PID_FILE" "0644" "${child_pid}"$'\n'
 	)
-	tr -d '[:space:]' < "$PID_FILE"
+	child_pid="$(tr -d '[:space:]' < "$PID_FILE")"
+	wait_tick 0.1
+	if kill -0 "$child_pid" 2>/dev/null; then
+		write_pid_identity "$child_pid"
+		if sid_ppid="$(read_proc_sid_ppid "$child_pid")"; then
+			read -r ppid sid <<< "$sid_ppid"
+			if [[ "$sid" != "$child_pid" && "$ppid" != "1" ]]; then
+				echo "WARN: launched PID ${child_pid} has ppid=${ppid} sid=${sid} (expected SID==PID or PPID==1)" >&2
+			fi
+		fi
+	fi
+	printf '%s\n' "$child_pid"
 }
 
 wait_for_health() {
-	local pid="$1" i code
+	local pid="$1" i code="" c_rc=0
 	for (( i = 0; i < READY_TIMEOUT_TICKS; i++ )); do
 		if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
 			echo "ERROR: engine-synthesis PID ${pid} exited before /health became ready" >&2
 			return 1
 		fi
-		code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "${URL}/health" 2>/dev/null || printf '000')"
+		c_rc=0
+		code="$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' "${URL}/health" 2>/dev/null)" || c_rc=$?
+		if (( c_rc != 0 )); then
+			code="000"
+		fi
 		[[ "$code" == "200" ]] && return 0
 		wait_tick 1
 	done
@@ -276,14 +492,13 @@ wait_for_health() {
 }
 
 rollback_and_restart() {
-	local repo="$1" new_pid="$2" rb_dir="${1}/bin/.rollback" rb_pid
+	local repo="$1" new_pid="$2" new_boot="${3:-}" new_ticks="${4:-}" rb_dir="${1}/bin/.rollback" rb_pid=""
 	echo "ERROR: promotion failed; rolling back from ${rb_dir}" >&2
-	stop_engine_pid "$new_pid" || true
-	cp -f "${rb_dir}/engine-synthesis" "${repo}/bin/engine-synthesis.tmp"
-	chmod +x "${rb_dir}/engine-synthesis.tmp"
-	mv -f "${rb_dir}/engine-synthesis.tmp" "${repo}/bin/engine-synthesis"
-	cp -f "${rb_dir}/libes_kernels.so" "${repo}/bin/libes_kernels.so.tmp"
-	mv -f "${rb_dir}/libes_kernels.so.tmp" "${repo}/bin/libes_kernels.so"
+	if ! stop_engine_pid "$new_pid" "$new_boot" "$new_ticks"; then
+		echo "ERROR: failed stopping promoted PID ${new_pid} during rollback" >&2
+	fi
+	atomic_copy_verified "${rb_dir}/engine-synthesis" "${repo}/bin/engine-synthesis" "0755" >/dev/null
+	atomic_copy_verified "${rb_dir}/libes_kernels.so" "${repo}/bin/libes_kernels.so" "0644" >/dev/null
 	rb_pid="$(launch_engine "$repo")"
 	if wait_for_health "$rb_pid"; then
 		echo "[ROLLBACK] previous binary restored and /health=200 (pid=${rb_pid})" >&2
@@ -294,7 +509,9 @@ rollback_and_restart() {
 }
 
 do_swap() {
-	local repo="$1" port live_pid="" xid_before xid_after new_pid verifier risk_gate new_xids
+	local repo="$1" port="" live_pid="" live_boot="" live_ticks="" xid_before="" xid_after="" new_pid="" new_boot="" new_ticks="" verifier="" risk_gate="" new_xids=0 find_rc=0
+	acquire_promote_lock "$LOCK_FILE"
+	trap 'release_promote_lock; trap - RETURN' RETURN
 	verify_receipt_and_freshness "$repo"
 	risk_gate="${repo}/scripts/gates/release_risk_gate.sh"
 	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_risk_gate.sh"
@@ -302,26 +519,32 @@ do_swap() {
 	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }
 	port="$(url_port "$URL")"
-	if ! live_pid="$(find_live_engine_pid "$port")"; then
-		echo "ERROR: live engine-synthesis PID not found for port ${port}; refusing unsafe swap/rollback snapshot" >&2
+	live_pid="$(find_live_engine_pid "$port")" || find_rc=$?
+	if (( find_rc != 0 )); then
+		echo "ERROR: live engine-synthesis PID not found or identity invalid for port ${port}; refusing unsafe swap/rollback snapshot" >&2
 		return 1
 	fi
+	live_boot="$(read_boot_id)"
+	live_ticks="$(read_proc_start_ticks "$live_pid")"
+	verify_pid_identity "$live_pid" "$live_boot" "$live_ticks" || { echo "ERROR: live PID ${live_pid} identity changed before snapshot" >&2; return 1; }
 	snapshot_live_for_rollback "$repo" "$live_pid"
 	xid_before="$(snapshot_dmesg_xids)"
 	printf '[SWAP] stopping old engine-synthesis pid=%s (weight-keeper untouched)\n' "$live_pid"
-	stop_engine_pid "$live_pid"
+	stop_engine_pid "$live_pid" "$live_boot" "$live_ticks"
 	new_pid="$(launch_engine "$repo")"
+	new_boot="$(read_boot_id)"
+	new_ticks="$(read_proc_start_ticks "$new_pid" 2>/dev/null)" || new_ticks=""
 	printf '[SWAP] launched new engine-synthesis pid=%s\n' "$new_pid"
-	wait_for_health "$new_pid" || { rollback_and_restart "$repo" "$new_pid"; return 1; }
+	wait_for_health "$new_pid" || { rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"; return 1; }
 	verifier="${repo}/scripts/e2e_verify.sh"
 	[[ -f "$verifier" ]] || verifier="${SCRIPT_DIR}/e2e_verify.sh"
-	bash "$verifier" --url "$URL" --prod-matrix || { rollback_and_restart "$repo" "$new_pid"; return 1; }
+	bash "$verifier" --url "$URL" --prod-matrix || { rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"; return 1; }
 	xid_after="$(snapshot_dmesg_xids)"
 	if [[ "$xid_before" != "unavailable" && "$xid_after" != "unavailable" ]]; then
 		new_xids=$((xid_after - xid_before))
 		if (( new_xids > 0 )); then
 			echo "ERROR: detected ${new_xids} new NVIDIA Xid events during promotion" >&2
-			rollback_and_restart "$repo" "$new_pid"
+			rollback_and_restart "$repo" "$new_pid" "$new_boot" "$new_ticks"
 			return 1
 		fi
 		printf '[OK] promotion succeeded (pid=%s, new_xids=0)\n' "$new_pid"
@@ -331,8 +554,7 @@ do_swap() {
 }
 
 assert_swap_refused() {
-	local repo="$1" expect_msg="$2" label="$3" err_f
-	err_f="${repo}/.selftest_err"
+	local repo="$1" expect_msg="$2" label="$3" err_f="${1}/.selftest_err"
 	if bash "${BASH_SOURCE[0]}" --repo "$repo" --swap --wk-sock "${repo}/nonexistent.sock" >/dev/null 2>"$err_f"; then
 		printf '[FAIL] self-test %s unexpectedly passed\n' "$label" >&2
 		return 1
@@ -345,9 +567,9 @@ assert_swap_refused() {
 }
 
 run_self_test() {
-	local tmp pass_cnt=0 fail_cnt=0
+	local tmp="" pass_cnt=0 fail_cnt=0 rb_err="" lock_err="" id_err=""
 	tmp="$(mktemp -d /tmp/esv_promote_selftest_XXXXXX)"
-	trap 'rm -rf "$tmp"; cleanup_wait_fd' RETURN
+	trap 'rm -rf "$tmp"; cleanup_fds' RETURN
 	mkdir -p "${tmp}/bin" "${tmp}/src" "${tmp}/kernels"
 	printf 'src_v1\n' > "${tmp}/src/main.v"
 	printf 'ker_v1\n' > "${tmp}/kernels/op.cu"
@@ -355,10 +577,13 @@ run_self_test() {
 	printf 'bin_v1\n' > "${tmp}/bin/engine-synthesis"
 	printf 'lib_v1\n' > "${tmp}/bin/libes_kernels.so"
 	chmod +x "${tmp}/bin/engine-synthesis"
+	LOCK_FILE="${tmp}/bin/.promote_prod.lock"
+	PID_FILE="${tmp}/bin/engine-synthesis.pid"
+	ID_FILE="${PID_FILE}.identity"
 
 	assert_swap_refused "$tmp" "missing ${tmp}/.build_gate.receipt" "--swap refused missing .build_gate.receipt" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	if stamp_receipt "$tmp" >/dev/null && verify_receipt_and_freshness "$tmp"; then
-		printf '[PASS] self-test --stamp-receipt + verification passed on fresh matching binaries\n'
+		printf '[PASS] self-test --stamp-receipt + atomic fsync/readback verification passed\n'
 		pass_cnt=$((pass_cnt + 1))
 	else
 		printf '[FAIL] self-test --stamp-receipt + verification failed\n' >&2
@@ -371,7 +596,7 @@ run_self_test() {
 	assert_swap_refused "$tmp" "release_risk_gate.sh blocked promotion" "--swap refused missing review/verify receipts via release_risk_gate.sh" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	touch -d '+5 seconds' "${tmp}/src/main.v"
 	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than src/main.v" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
-	local rb_err=""
+
 	rb_err="${tmp}/.rb_err"
 	if snapshot_live_for_rollback "$tmp" "" 2>"$rb_err"; then
 		printf '[FAIL] self-test snapshot_live_for_rollback unexpectedly succeeded with empty PID\n' >&2
@@ -393,6 +618,57 @@ run_self_test() {
 		printf '[FAIL] self-test snapshot_live_for_rollback missing /proc PID unexpected result: %s\n' "$(cat "$rb_err")" >&2
 		fail_cnt=$((fail_cnt + 1))
 	fi
+
+	# flock contention refusal (0s wait against active lock holder).
+	lock_err="${tmp}/.lock_err"
+	local hold_pid=""
+	flock -x "${LOCK_FILE}" -c 'read -r _' < <(wait_tick 2; printf 'done\n') &
+	hold_pid=$!
+	wait_tick 0.2
+	if bash -c 'LOCK_WAIT_SEC=1; exec 9>"$1"; flock -x -w 0 9' _ "$LOCK_FILE" 2>"$lock_err"; then
+		printf '[FAIL] self-test flock contention unexpectedly acquired lock\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	else
+		printf '[PASS] self-test flock contention refused concurrent access\n'
+		pass_cnt=$((pass_cnt + 1))
+	fi
+	wait "$hold_pid"
+
+	# Atomic copy + cold readback verification.
+	local dst_bin="${tmp}/bin/atomic_copy_check"
+	if atomic_copy_verified "${tmp}/bin/engine-synthesis" "$dst_bin" "0755" >/dev/null && [[ -x "$dst_bin" ]]; then
+		printf '[PASS] self-test atomic_copy_verified (mktemp + sync + mv -Tf + cold readback)\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test atomic_copy_verified failed\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+
+	# {boot_id, start_ticks} identity verification: self passes, mismatched boot_id/ticks refused.
+	id_err="${tmp}/.id_err"
+	local my_bid="" my_ticks=""
+	my_bid="$(read_boot_id)"
+	my_ticks="$(read_proc_start_ticks "$$")"
+	if verify_pid_identity "$$" "$my_bid" "$my_ticks" && ! verify_pid_identity "$$" "00000000-0000-0000-0000-000000000000" "$my_ticks" && ! verify_pid_identity "$$" "$my_bid" "$((my_ticks + 99999))"; then
+		printf '[PASS] self-test {boot_id, start_ticks} identity match + mismatch refusal\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test {boot_id, start_ticks} identity check failed\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	printf '%s\n' "$$" > "$PID_FILE"
+	printf 'pid=%s\nboot_id=00000000-0000-0000-0000-000000000000\nstart_ticks=%s\n' "$$" "$my_ticks" > "$ID_FILE"
+	if find_live_engine_pid 8888 >/dev/null 2>"$id_err"; then
+		printf '[FAIL] self-test find_live_engine_pid accepted mismatched boot_id\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	elif grep -qF "PID identity mismatch" "$id_err"; then
+		printf '[PASS] self-test find_live_engine_pid refused stale/reused PID identity\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test find_live_engine_pid unexpected error: %s\n' "$(cat "$id_err")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+
 	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
 	(( fail_cnt == 0 ))
 }

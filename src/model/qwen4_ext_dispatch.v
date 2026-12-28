@@ -87,6 +87,7 @@ pub mut:
 	global_scale        f32
 	eps                 f32
 	step_epoch          u32
+	stream_capturing    bool
 }
 
 pub struct ExtGemvNormArgs {
@@ -434,6 +435,9 @@ pub fn ext_dispatch_moe_sm120_mma_pdl(args &ExtMoeSm120Args, stream cuda.Stream)
 				&& args.down_w_f16 != unsafe { nil } && args.out_f16 != unsafe { nil }
 				&& args.scratch_inter_f32 != unsafe { nil } && args.sentinel_epoch_buf != unsafe { nil }
 				&& args.rows > 0 && args.hidden_dim > 0 && args.inter_dim > 0 && args.step_epoch > 0 {
+				if args.stream_capturing {
+					return cuda.es_err_unsupported
+				}
 				return cuda.moe_sublayer_pdl_megakernel_f16(args.x_f16, args.norm_w_f16, args.gate_w_f16, args.up_w_f16, args.down_w_f16, args.out_f16, args.scratch_inter_f32, args.sentinel_epoch_buf, args.rows, args.hidden_dim, args.inter_dim, args.eps, args.step_epoch, stream)
 			}
 		}
@@ -728,7 +732,7 @@ pub fn (m &Qwen4ExpModel) ext_init_warmup() ExtRuntimePlan {
 // ext_step_dispatch provides the live, runtime-gated extended kernel dispatch hook
 // invoked from forward_step. Default unarmed descriptors are zero-cost no-ops
 // so default decode/prefill/vision paths remain unchanged unless explicitly armed.
-pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bool, dry_run bool) {
+pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bool, dry_run bool) ! {
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
@@ -761,13 +765,14 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 	}
 	if sm120_mode > 0 {
 		rc_sm120 := ext_dispatch_moe_sm120_mma_pdl(&ExtMoeSm120Args{
-			mode:       sm120_mode
-			sm_arch:    plan.sm_arch
-			expert_ids: m.act.d_expert_ids
-			x_f16:      m.act.normed
+			mode:             sm120_mode
+			sm_arch:          plan.sm_arch
+			expert_ids:       m.act.d_expert_ids
+			x_f16:            m.act.normed
+			stream_capturing: m.graph_runner.capture_locked
 		}, m.streams.compute)
 		if rc_sm120 != 0 {
-			eprintln('qwen4_ext_dispatch.v: ext_dispatch_moe_sm120_mma_pdl failed: rc=${rc_sm120}')
+			return error('qwen4_ext_dispatch.v: ext_dispatch_moe_sm120_mma_pdl failed: rc=${rc_sm120}')
 		}
 	}
 	if gemv_mode > 0 {

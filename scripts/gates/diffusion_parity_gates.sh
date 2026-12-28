@@ -7,6 +7,7 @@
 # (by scripts/check_compliance.sh or CLI with --repo <path>).
 # Pure bash/awk/grep implementation (zero dynamic scripting interpreters).
 
+set -o pipefail
 _g25_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=diffusion_parity_gate25b.sh
 source "${_g25_dir}/diffusion_parity_gate25b.sh"

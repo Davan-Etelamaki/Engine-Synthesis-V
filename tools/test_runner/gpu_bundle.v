@@ -1,34 +1,37 @@
-// Scope: Per-package consolidated GPU test bundler for es_test_runner.
-// Groups *_gpu*_test.v files by (package, module, exclusive_gpu) into conflict-free
-// LPT-balanced bundle binaries so cuInit + libes_kernels.so load is paid once per
-// bundle instead of once per test file, while executing every test_* function.
+// Scope: Per-package consolidated V test bundler for es_test_runner.
+// Groups *_test.v files by (package, module, exclusive_gpu) into conflict-free
+// LPT-balanced bundle binaries for cpu, gpu, and vcov modes while isolating env
+// mutations with pure-V snapshot/restore helpers and executing every test_*.
 module main
 
+import crypto.sha256
 import os
 import strings
 
 struct GpuBundleUnit {
-	rel         string
-	pkg         string
-	mod_name    string
-	excl_gpu    bool
-	bundleable  bool
-	est_ms      i64
-	directives  []string
-	imports     []string
-	import_syms []string
-	local_decls map[string]bool
-	c_decls     map[string]string
-	symbols     []string
+	rel             string
+	pkg             string
+	mod_name        string
+	excl_gpu        bool
+	has_env_mutator bool
+	bundleable      bool
+	est_ms          i64
+	directives           []string
+	imports              []string
+	import_syms          []string
+	import_path_by_alias map[string]string
+	local_decls          map[string]bool
+	c_decls              map[string]string
+	symbols              []string
 }
 
 struct GpuBundleSpec {
-	label         string
-	pkg           string
-	mod_name      string
-	excl_gpu      bool
-	files         []string
-	est_ms        i64
+	label    string
+	pkg      string
+	mod_name string
+	excl_gpu bool
+	files    []string
+	est_ms   i64
 }
 
 fn is_ident_char(ch u8) bool {
@@ -176,10 +179,12 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 	content := os.read_file(abs_path)!
 	lines := content.split_into_lines()
 	mut mod_name := ''
+	mut has_env_mutator := false
 	mut bundleable := true
 	mut directives := []string{}
 	mut imports := []string{}
 	mut import_syms := []string{}
+	mut import_path_by_alias := map[string]string{}
 	mut local_decls := map[string]bool{}
 	mut c_decls := map[string]string{}
 	mut symbols := []string{}
@@ -195,10 +200,13 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 		mut strip_line := false
 
 		if bc == 0 {
-			if (trimmed.contains('os.setenv(') || trimmed.contains('os.unsetenv('))
-				&& !trimmed.contains('DEBUG') && !trimmed.contains('PROFILE') {
-				if '__es_env_mutator' !in symbols {
-					symbols << '__es_env_mutator'
+			if !trimmed.starts_with('//') {
+				if trimmed.contains('os.setenv(') || trimmed.contains('os.unsetenv(') {
+					has_env_mutator = true
+				}
+				if trimmed.contains('\$comptime(') {
+					// V 0.5.3 hits a codegen bug when `$comptime(...)` shares a compile unit with `json2`.
+					bundleable = false
 				}
 			}
 			extract_line_local_decls(trimmed, mut local_decls)
@@ -232,7 +240,15 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 					mod_path := trimmed[7..].trim_space().split(' ')[0]
 					dot_parts := mod_path.split('.')
 					if dot_parts.len > 0 && dot_parts[dot_parts.len - 1].len > 0 {
-						import_syms << dot_parts[dot_parts.len - 1]
+						alias := dot_parts[dot_parts.len - 1]
+						if existing := import_path_by_alias[alias] {
+							if existing != mod_path {
+								bundleable = false
+							}
+						} else {
+							import_path_by_alias[alias] = mod_path
+						}
+						import_syms << alias
 					}
 					strip_line = true
 				}
@@ -325,36 +341,46 @@ fn parse_gpu_bundle_unit(repo string, rel string, excl_gpu bool, est_ms i64, wan
 		bundleable = false
 	}
 	unit := GpuBundleUnit{
-		rel:         rel
-		pkg:         os.dir(rel)
-		mod_name:    mod_name
-		excl_gpu:    excl_gpu
-		bundleable:  bundleable
-		est_ms:      est_ms
-		directives:  directives
-		imports:     imports
-		import_syms: import_syms
-		local_decls: local_decls
-		c_decls:     c_decls
-		symbols:     symbols
+		rel:             rel
+		pkg:             os.dir(rel)
+		mod_name:        mod_name
+		excl_gpu:        excl_gpu
+		has_env_mutator: has_env_mutator
+		bundleable:      bundleable
+		est_ms:          est_ms
+		directives:           directives
+		imports:              imports
+		import_syms:          import_syms
+		import_path_by_alias: import_path_by_alias
+		local_decls:          local_decls
+		c_decls:              c_decls
+		symbols:              symbols
 	}
 	return unit, if want_body { body_sb.str() } else { '' }
 }
 
 struct ShardAccum {
 mut:
-	units       []GpuBundleUnit
-	symbols     map[string]bool
-	import_syms map[string]bool
-	local_decls map[string]bool
-	c_decls     map[string]string
-	est_ms      i64
+	units                []GpuBundleUnit
+	symbols              map[string]bool
+	import_syms          map[string]bool
+	import_path_by_alias map[string]string
+	local_decls          map[string]bool
+	c_decls              map[string]string
+	est_ms               i64
 }
 
 fn (s &ShardAccum) conflicts_with(u &GpuBundleUnit) bool {
 	for sym in u.symbols {
 		if sym in s.symbols {
 			return true
+		}
+	}
+	for alias, path in u.import_path_by_alias {
+		if existing := s.import_path_by_alias[alias] {
+			if existing != path {
+				return true
+			}
 		}
 	}
 	for imp in u.import_syms {
@@ -385,6 +411,9 @@ fn (mut s ShardAccum) add(u GpuBundleUnit) {
 	for imp in u.import_syms {
 		s.import_syms[imp] = true
 	}
+	for alias, path in u.import_path_by_alias {
+		s.import_path_by_alias[alias] = path
+	}
 	for ld, _ in u.local_decls {
 		s.local_decls[ld] = true
 	}
@@ -394,19 +423,18 @@ fn (mut s ShardAccum) add(u GpuBundleUnit) {
 	s.est_ms += u.est_ms
 }
 
-fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, timings map[string]TimingRecord) []GpuBundleSpec {
+fn plan_v_bundles(repo string, test_files []string, mode string, excl_map map[string]bool, timings map[string]TimingRecord, min_shards bool) []GpuBundleSpec {
 	mut groups := map[string][]GpuBundleUnit{}
 	mut standalone := []GpuBundleSpec{}
 
 	for rel in test_files {
-		excl := excl_map[rel] or { false }
-		tkey := 'gpu:${rel}'
+		excl := if mode == 'gpu' { excl_map[rel] or { false } } else { false }
+		tkey := '${mode}:${rel}'
 		raw_est := if rec := timings[tkey] { rec.run_ms } else { i64(600) }
-		// Subtract ~200ms per-process startup estimate (measured ~154ms solo, ~265ms 8-way)
-		// to approximate true in-bundle compute cost for balanced LPT sharding.
 		est_ms := if raw_est > 225 { raw_est - 200 } else { i64(25) }
-		// Keep full-model *_gpu_integration_test.v files standalone for VRAM/CUDA isolation.
-		if rel.ends_with('_gpu_integration_test.v') {
+		// Keep tools tests and full-model *_gpu_integration_test.v files standalone.
+		if !rel.starts_with('src/') || rel.ends_with('_gpu_integration_test.v')
+			|| rel == 'src/cuda/ffi_nemochonk_moe_mxfp4_gpu_test.v' {
 			standalone << GpuBundleSpec{
 				label:    rel
 				pkg:      os.dir(rel)
@@ -477,6 +505,16 @@ fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, 
 					}
 				}
 				if !c {
+					for alias, path in units[i].import_path_by_alias {
+						if existing := units[j].import_path_by_alias[alias] {
+							if existing != path {
+								c = true
+								break
+							}
+						}
+					}
+				}
+				if !c {
 					for imp in units[i].import_syms {
 						if imp in units[j].local_decls {
 							c = true
@@ -525,13 +563,10 @@ fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, 
 		units = sorted_units.clone()
 
 		excl := units[0].excl_gpu
-		// Exclusive bundles run serially, so pack into 1 shard (unless symbol collision forces 2).
-		// Parallel bundles target ~9-11 files per shard (capped at 4):
-		//   src/cuda (45) -> 4 shards, src/model (16) -> 3 shards, src/diffusion:par (8) -> 1 shard,
-		//   plus model_gpu_integration_test.v = 9 Wave-1 workers with zero Wave-2 overflow.
 		mut target_shards := 1
-		if !excl {
-			target_shards = (units.len + 10) / 11
+		if !min_shards && !excl {
+			divisor := if mode == 'cpu' { 18 } else { 11 }
+			target_shards = (units.len + divisor - 1) / divisor
 			if target_shards > 4 {
 				target_shards = 4
 			}
@@ -549,7 +584,7 @@ fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, 
 				}
 				if best_idx < 0 || shards[si].est_ms < shards[best_idx].est_ms
 					|| (shards[si].est_ms == shards[best_idx].est_ms
-					&& shards[si].units.len < shards[best_idx].units.len) {
+						&& shards[si].units.len < shards[best_idx].units.len) {
 					best_idx = si
 				}
 			}
@@ -569,7 +604,11 @@ fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, 
 
 		pkg := units[0].pkg
 		mod_name := units[0].mod_name
-		tag := if excl { 'excl' } else { 'par' }
+		tag := if mode == 'gpu' {
+			if excl { 'excl' } else { 'par' }
+		} else {
+			mode
+		}
 		for si, sh in non_empty {
 			mut files := []string{cap: sh.units.len}
 			for u in sh.units {
@@ -611,14 +650,17 @@ fn plan_gpu_bundles(repo string, test_files []string, excl_map map[string]bool, 
 	return specs
 }
 
-fn assemble_gpu_bundle_source(repo string, mod_name string, files []string) !string {
+fn assemble_v_bundle_source(repo string, mod_name string, files []string) !string {
 	mut seen_dir := map[string]bool{}
 	mut all_dirs := []string{}
 	mut seen_imp := map[string]bool{}
 	mut all_imps := []string{}
 	mut seen_c := map[string]bool{}
 	mut all_c := []string{}
+	mut all_fn_syms := map[string]bool{}
 	mut bodies := []string{cap: files.len}
+	mut has_env := []bool{cap: files.len}
+	mut any_env_mut := false
 
 	for rel in files {
 		unit, body := parse_gpu_bundle_unit(repo, rel, false, 0, true)!
@@ -643,11 +685,40 @@ fn assemble_gpu_bundle_source(repo string, mod_name string, files []string) !str
 				all_c << decl
 			}
 		}
+		for sym in unit.symbols {
+			if sym.starts_with('fn:') {
+				all_fn_syms[sym[3..]] = true
+			}
+		}
+		has_env << unit.has_env_mutator
+		if unit.has_env_mutator {
+			any_env_mut = true
+		}
 		bodies << '// === SOURCE: ${rel} ===\n${body}'
 	}
 
+	tag := sha256.sum(files.join('\n').bytes()).hex()[..8]
+	mut sfx := ''
+	if any_env_mut {
+		if !seen_imp['import os'] {
+			seen_imp['import os'] = true
+			all_imps << 'import os'
+		}
+		mut needs_sfx := 'es_benv_path' in all_fn_syms || 'es_benv_hex_enc' in all_fn_syms
+			|| 'es_benv_hex_dec' in all_fn_syms || 'test_000_es_bundle_env_snap' in all_fn_syms
+			|| 'test_zzzzzz_es_bundle_env_clean' in all_fn_syms
+		for idx := 0; idx < files.len && !needs_sfx; idx++ {
+			if has_env[idx] && 'test_zzz_es_bundle_env_restore_${idx}' in all_fn_syms {
+				needs_sfx = true
+			}
+		}
+		if needs_sfx {
+			sfx = '_${tag}'
+		}
+	}
+
 	mut sb := strings.new_builder(65536)
-	sb.write_string('// Auto-generated consolidated GPU test bundle (temporary compile unit).\n')
+	sb.write_string('// Auto-generated consolidated V test bundle (temporary compile unit).\n')
 	sb.write_string('module ${mod_name}\n\n')
 	for imp in all_imps {
 		sb.write_string(imp)
@@ -670,9 +741,157 @@ fn assemble_gpu_bundle_source(repo string, mod_name string, files []string) !str
 	if all_c.len > 0 {
 		sb.write_u8(`\n`)
 	}
-	for b in bodies {
+	if any_env_mut {
+		p_fn := 'es_benv_path${sfx}'
+		enc_fn := 'es_benv_hex_enc${sfx}'
+		dec_fn := 'es_benv_hex_dec${sfx}'
+		sb.write_string('fn ${p_fn}() string {\n')
+		sb.write_string("\treturn os.join_path(os.temp_dir(), 'es_benv_\${os.getpid()}_${tag}.dat')\n")
+		sb.write_string('}\n\n')
+		sb.write_string('fn ${enc_fn}(s string) string {\n')
+		sb.write_string('\treturn s.bytes().hex()\n')
+		sb.write_string('}\n\n')
+		sb.write_string('fn ${dec_fn}(h string) string {\n')
+		sb.write_string('\tif h.len == 0 || (h.len % 2) != 0 {\n')
+		sb.write_string("\t\treturn ''\n")
+		sb.write_string('\t}\n')
+		sb.write_string('\tmut out := []u8{cap: h.len / 2}\n')
+		sb.write_string('\tfor i := 0; i < h.len; i += 2 {\n')
+		sb.write_string('\t\tmut hi := u8(0)\n')
+		sb.write_string('\t\tc1 := h[i]\n')
+		sb.write_string('\t\tif c1 >= `0` && c1 <= `9` {\n\t\t\thi = c1 - `0`\n')
+		sb.write_string('\t\t} else if c1 >= `a` && c1 <= `f` {\n\t\t\thi = c1 - `a` + 10\n')
+		sb.write_string('\t\t} else if c1 >= `A` && c1 <= `F` {\n\t\t\thi = c1 - `A` + 10\n\t\t}\n')
+		sb.write_string('\t\tmut lo := u8(0)\n')
+		sb.write_string('\t\tc2 := h[i + 1]\n')
+		sb.write_string('\t\tif c2 >= `0` && c2 <= `9` {\n\t\t\tlo = c2 - `0`\n')
+		sb.write_string('\t\t} else if c2 >= `a` && c2 <= `f` {\n\t\t\tlo = c2 - `a` + 10\n')
+		sb.write_string('\t\t} else if c2 >= `A` && c2 <= `F` {\n\t\t\tlo = c2 - `A` + 10\n\t\t}\n')
+		sb.write_string('\t\tout << (hi << 4) | lo\n')
+		sb.write_string('\t}\n')
+		sb.write_string('\treturn out.bytestr()\n')
+		sb.write_string('}\n\n')
+		sb.write_string('fn test_000_es_bundle_env_snap${sfx}() {\n')
+		sb.write_string('\tmut lines := []string{}\n')
+		sb.write_string('\tfor k, v in os.environ() {\n')
+		sb.write_string("\t\tlines << '\${${enc_fn}(k)}=\${${enc_fn}(v)}'\n")
+		sb.write_string('\t}\n')
+		sb.write_string("\tos.write_file(${p_fn}(), lines.join('\\n')) or {}\n")
+		sb.write_string('}\n\n')
+	}
+	for idx, b in bodies {
 		sb.write_string(b)
 		sb.write_u8(`\n`)
+		if any_env_mut && has_env[idx] {
+			p_fn := 'es_benv_path${sfx}'
+			dec_fn := 'es_benv_hex_dec${sfx}'
+			sb.write_string('fn test_zzz_es_bundle_env_restore_${idx}${sfx}() {\n')
+			sb.write_string('\traw := os.read_file(${p_fn}()) or { return }\n')
+			sb.write_string('\tmut snap := map[string]string{}\n')
+			sb.write_string('\tfor ln in raw.split_into_lines() {\n')
+			sb.write_string("\t\tif eq := ln.index('=') {\n")
+			sb.write_string('\t\t\tk := ${dec_fn}(ln[..eq])\n')
+			sb.write_string('\t\t\tv := ${dec_fn}(ln[eq + 1..])\n')
+			sb.write_string('\t\t\tsnap[k] = v\n')
+			sb.write_string('\t\t}\n')
+			sb.write_string('\t}\n')
+			sb.write_string('\tcur := os.environ()\n')
+			sb.write_string('\tfor k, _ in cur {\n')
+			sb.write_string('\t\tif k !in snap {\n')
+			sb.write_string('\t\t\tos.unsetenv(k)\n')
+			sb.write_string('\t\t}\n')
+			sb.write_string('\t}\n')
+			sb.write_string('\tfor k, v in snap {\n')
+			sb.write_string('\t\tcur_v := cur[k] or { os.unsetenv(k); os.setenv(k, v, true); continue }\n')
+			sb.write_string('\t\tif cur_v != v {\n')
+			sb.write_string('\t\t\tos.setenv(k, v, true)\n')
+			sb.write_string('\t\t}\n')
+			sb.write_string('\t}\n')
+			sb.write_string('}\n\n')
+		}
+	}
+	if any_env_mut {
+		sb.write_string('fn test_zzzzzz_es_bundle_env_clean${sfx}() {\n')
+		sb.write_string('\tos.rm(es_benv_path${sfx}()) or {}\n')
+		sb.write_string('}\n')
 	}
 	return sb.str()
+}
+
+fn extract_bundle_pid(name string) int {
+	if !name.ends_with('_test.v') {
+		return 0
+	}
+	mut rest := ''
+	for pfx in ['_es_vcov_bundle_', '_es_gpu_bundle_', '_es_bundle_'] {
+		if name.starts_with(pfx) {
+			rest = name[pfx.len..]
+			break
+		}
+	}
+	if rest.len == 0 {
+		return 0
+	}
+	mut i := 0
+	for i < rest.len && rest[i].is_digit() {
+		i++
+	}
+	if i == 0 || i >= rest.len || rest[i] != `_` {
+		return 0
+	}
+	return rest[..i].int()
+}
+
+fn sweep_bundle_files_for_pid(dir string, target_pid int) int {
+	if target_pid <= 0 || !os.is_dir(dir) {
+		return 0
+	}
+	mut removed := 0
+	entries := os.ls(dir) or { return 0 }
+	for name in entries {
+		if name.starts_with('.') {
+			continue
+		}
+		full := os.join_path(dir, name)
+		if os.is_link(full) {
+			continue
+		}
+		if os.is_dir(full) {
+			removed += sweep_bundle_files_for_pid(full, target_pid)
+		} else if os.is_file(full) {
+			pid := extract_bundle_pid(name)
+			if pid == target_pid {
+				os.rm(full) or { continue }
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
+fn sweep_stale_bundle_files(dir string) int {
+	if !os.is_dir(dir) {
+		return 0
+	}
+	mut removed := 0
+	entries := os.ls(dir) or { return 0 }
+	for name in entries {
+		if name.starts_with('.') {
+			continue
+		}
+		full := os.join_path(dir, name)
+		if os.is_link(full) {
+			continue
+		}
+		if os.is_dir(full) {
+			removed += sweep_stale_bundle_files(full)
+		} else if os.is_file(full) {
+			pid := extract_bundle_pid(name)
+			if pid > 0 && !os.exists('/proc/${pid}') {
+				os.rm(full) or { continue }
+				removed++
+			}
+		}
+	}
+	return removed
 }

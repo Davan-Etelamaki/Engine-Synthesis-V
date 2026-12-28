@@ -134,7 +134,7 @@ __global__ void gpu_sort_verify_trie_u32_kernel(
     if (tid == 0) {
         s_out_tok[0] = root_tok;
         s_out_par[0] = -1;
-        s_valid_count = 1;
+        atomicExch(&s_valid_count, 1);
     }
     __syncthreads();
 

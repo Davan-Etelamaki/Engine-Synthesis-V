@@ -5,6 +5,7 @@ import json2
 import math
 import net.http
 import strings
+import sync
 import tokenizer
 
 const oai_dec_max_questions = 400
@@ -761,31 +762,34 @@ fn (mut h Handler) handle_openai_decisions(req http.Request) http.Response {
 	// Evaluate question 0 first to warm the shared `input` prefix in RadixTree.
 	results[0] = h.eval_oai_decision_question(shared_prefix, questions[0])
 
-	// Bounded parallel fan-out for questions[1..] in batches of up to min(max_batch_size, 32).
+	// Bounded worker pool for questions[1..]: spawn at most min(max_batch_size, 32) workers once.
 	if questions.len > 1 {
 		mut batch_cap := cfg.max_batch_size
 		if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
 			batch_cap = oai_dec_max_parallel
 		}
-		mut start_idx := 1
-		for start_idx < questions.len {
-			mut end_idx := start_idx + batch_cap
-			if end_idx > questions.len {
-				end_idx = questions.len
-			}
-			mut threads := []thread OaiDecisionEvalResult{cap: end_idx - start_idx}
-			for i := start_idx; i < end_idx; i++ {
-				q_item := questions[i]
-				mut h_ptr := &h
-				threads << spawn fn [mut h_ptr, shared_prefix, q_item] () OaiDecisionEvalResult {
-					return h_ptr.eval_oai_decision_question(shared_prefix, q_item)
-				}()
-			}
-			for offset, th in threads {
-				results[start_idx + offset] = th.wait()
-			}
-			start_idx = end_idx
+		rem := questions.len - 1
+		n_workers := if rem < batch_cap { rem } else { batch_cap }
+		jobs := chan int{cap: rem}
+		for i := 1; i < questions.len; i++ {
+			jobs <- i
 		}
+		jobs.close()
+		mut wg := sync.new_waitgroup()
+		wg.add(n_workers)
+		mut h_ptr := &h
+		for _ in 0 .. n_workers {
+			spawn fn [mut h_ptr, shared_prefix, questions] (job_ch chan int, mut out_arr []OaiDecisionEvalResult, mut w &sync.WaitGroup) {
+				defer {
+					w.done()
+				}
+				for {
+					idx := <-job_ch or { break }
+					out_arr[idx] = h_ptr.eval_oai_decision_question(shared_prefix, questions[idx])
+				}
+			}(jobs, mut results, mut wg)
+		}
+		wg.wait()
 	}
 
 	radix_after := if h.opts.infer_fn == none && h.sched != unsafe { nil } {

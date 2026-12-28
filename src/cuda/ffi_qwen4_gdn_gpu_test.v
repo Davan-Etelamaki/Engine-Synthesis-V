@@ -22,7 +22,6 @@ import math
 //   - Independent CPU FP32 reference and/or cross-path parity bounds.
 //   - CUDA Graph replay determinism and L1 coherency on mutated inputs.
 
-
 // --- Shared helpers (ffi_waves40_94_parity_gpu_test.v) ---
 
 fn q4gdn_w95_f32_to_f16(v f32) u16 {
@@ -130,20 +129,62 @@ fn test_gdn_v2_decode_vt128_fused_norm_had_parity() {
 	ssm_st_bytes := u64(slots * num_layers * v_heads * head_dim * head_dim) * 2
 	out_elems := bsz * v_dim
 
-	d_qkv := malloc_device(u64(h_qkv.len) * 2) or { assert false, '${err}'; return }
-	d_conv_w := malloc_device(u64(h_conv_w.len) * 2) or { assert false, '${err}'; return }
-	d_conv_st := malloc_device(conv_st_bytes) or { assert false, '${err}'; return }
-	d_ssm_st := malloc_device(ssm_st_bytes) or { assert false, '${err}'; return }
-	d_a := malloc_device(u64(h_a.len) * 2) or { assert false, '${err}'; return }
-	d_b := malloc_device(u64(h_b.len) * 2) or { assert false, '${err}'; return }
-	d_a_log := malloc_device(u64(h_a_log.len) * 4) or { assert false, '${err}'; return }
-	d_dt_bias := malloc_device(u64(h_dt_bias.len) * 4) or { assert false, '${err}'; return }
-	d_slots := malloc_device(u64(h_slots.len) * 4) or { assert false, '${err}'; return }
-	d_z := malloc_device(u64(h_z.len) * 2) or { assert false, '${err}'; return }
-	d_norm_w := malloc_device(u64(h_norm_w.len) * 2) or { assert false, '${err}'; return }
-	d_suh := malloc_device(u64(h_suh.len) * 2) or { assert false, '${err}'; return }
-	d_out_y := malloc_device(u64(out_elems) * 2) or { assert false, '${err}'; return }
-	d_out_had := malloc_device(u64(out_elems + canary_n) * 2) or { assert false, '${err}'; return }
+	d_qkv := malloc_device(u64(h_qkv.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_w := malloc_device(u64(h_conv_w.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_st := malloc_device(conv_st_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_ssm_st := malloc_device(ssm_st_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a := malloc_device(u64(h_a.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_b := malloc_device(u64(h_b.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_log := malloc_device(u64(h_a_log.len) * 4) or {
+		assert false, '${err}'
+		return
+	}
+	d_dt_bias := malloc_device(u64(h_dt_bias.len) * 4) or {
+		assert false, '${err}'
+		return
+	}
+	d_slots := malloc_device(u64(h_slots.len) * 4) or {
+		assert false, '${err}'
+		return
+	}
+	d_z := malloc_device(u64(h_z.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_norm_w := malloc_device(u64(h_norm_w.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(u64(h_suh.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_y := malloc_device(u64(out_elems) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had := malloc_device(u64(out_elems + canary_n) * 2) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_qkv)
 		free_device(d_conv_w)
@@ -303,7 +344,11 @@ fn test_gpu_gdn_v2_decode_v64_rows8_parity_and_determinism() {
 	}
 	mut h_suh := []u16{len: v_dim}
 	for i in 0 .. v_dim {
-		h_suh[i] = if (i & 1) == 0 { q4gdn_w95_f32_to_f16(f32(1.0)) } else { q4gdn_w95_f32_to_f16(f32(-1.0)) }
+		h_suh[i] = if (i & 1) == 0 {
+			q4gdn_w95_f32_to_f16(f32(1.0))
+		} else {
+			q4gdn_w95_f32_to_f16(f32(-1.0))
+		}
 	}
 	mut h_conv_init := []u16{len: slots * width * conv_k}
 	for i in 0 .. h_conv_init.len {
@@ -368,8 +413,7 @@ fn test_gpu_gdn_v2_decode_v64_rows8_parity_and_determinism() {
 	for iter in 0 .. 10 {
 		assert memcpy_sync(d_conv, h_conv_init.data, u64(h_conv_init.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_ssm, h_ssm_init.data, u64(h_ssm_init.len) * 2, cuda_memcpy_host_to_device) == 0
-		rc := gdn_step_v2_f16state_fused_norm_had(
-			d_qkv, d_cw, d_cb, d_conv, d_ssm, unsafe { nil }, unsafe { nil },
+		rc := gdn_step_v2_f16state_fused_norm_had(d_qkv, d_cw, d_cb, d_conv, d_ssm, unsafe { nil }, unsafe { nil },
 			d_a, d_b, d_alog, d_dt, &i32(d_slots), d_y_scr, d_z, d_nw, d_suh, d_out,
 			f32(1e-6), 0, i32(bsz), 1, i32(num_k_heads), i32(head_k_dim), i32(num_v_heads), i32(head_v_dim),
 			1, i32(slots), i32(group_factor), 0, 0, Stream{})
@@ -389,8 +433,7 @@ fn test_gpu_gdn_v2_decode_v64_rows8_parity_and_determinism() {
 	assert memcpy_sync(d_conv, h_conv_init.data, u64(h_conv_init.len) * 2, cuda_memcpy_host_to_device) == 0
 	assert memcpy_sync(d_ssm, h_ssm_init.data, u64(h_ssm_init.len) * 2, cuda_memcpy_host_to_device) == 0
 	for r in 0 .. bsz {
-		rc_r := gdn_step_v2_f16state_fused_norm_had(
-			unsafe { &u8(d_qkv) + uint(r * width * 2) }, d_cw, d_cb, d_conv, d_ssm, unsafe { nil }, unsafe { nil },
+		rc_r := gdn_step_v2_f16state_fused_norm_had(unsafe { &u8(d_qkv) + uint(r * width * 2) }, d_cw, d_cb, d_conv, d_ssm, unsafe { nil }, unsafe { nil },
 			unsafe { &u8(d_a) + uint(r * num_v_heads * 2) },
 			unsafe { &u8(d_b) + uint(r * num_v_heads * 2) },
 			d_alog, d_dt, unsafe { &i32(&u8(d_slots) + uint(r * 4)) },
@@ -700,7 +743,7 @@ fn test_gpu_wave191_gdn_pdl_pipeline_and_splitk_min8_proof() {
 	v_dim := 128
 	group_factor := 2
 	qkv_dim := 2 * k_heads * k_dim + v_heads * v_dim // 8192
-	z_dim := v_heads * v_dim                         // 4096
+	z_dim := v_heads * v_dim // 4096
 
 	// Weights for in_proj (qkv + z + a + b) and out_proj
 	qkv_tiles := (hidden / 16) * (qkv_dim / 16)
@@ -1045,7 +1088,8 @@ fn test_gpu_fc_gdn_all_13_kernels_and_cross_path_parity() {
 	seqlen := i32(3)
 	qkv_dim := int(2 * nk * dk + nv * dv) // 768
 	v_dim := int(nv * dv) // 256
-	conv_state_elems := int(slots) * int(nlayers) * 3 * qkv_dim
+	// GDN v2 conv_state stride is conv_per_ls = qkv_dim * GDN_K (GDN_K == 4).
+	conv_state_elems := int(slots) * int(nlayers) * 4 * qkv_dim
 	ssm_state_elems := int(slots) * int(nlayers) * int(nv) * int(dk) * int(dv)
 	ssm_scale_elems := int(slots) * int(nlayers) * int(nv) * int(dk) * (int(dv) / 16)
 

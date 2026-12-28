@@ -19,11 +19,13 @@ const image_agent_max_history_seed = 20
 const image_agent_max_history_item_chars = 2000
 const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_controlnet',
 	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask', 'open_export',
-	'run_layer_ops', 'save_skill', 'delete_skill', 'snapshot_save', 'snapshot_restore',
-	'snapshot_list']
+	'run_layer_ops', 'save_skill', 'delete_skill', 'snapshot_save', 'snapshot_restore', 'snapshot_list']
 
 fn is_allowed_agent_ui_action_payload(payload_json string) bool {
-	m := decode_json_object(payload_json) or { return false }
+	m := decode_json_object(payload_json) or {
+		eprintln('[image-agent] warn=ui_action_json_decode_failed len=${payload_json.len}')
+		return false
+	}
 	act := (if v := m['action'] { v.str() } else { '' }).trim_space().to_lower()
 	return act.len > 0 && act in image_agent_allowed_ui_actions
 }
@@ -87,27 +89,27 @@ struct ImageAgentClientLayer {
 
 struct ImageAgentSession {
 mut:
-	mu                     sync.Mutex
-	in_flight              int
-	edit_active            bool
-	session_id             string
-	status                 string // 'running' | 'waiting_user' | 'completed' | 'cancelled' | 'error'
-	created_ms             i64
-	last_access_ms         i64
-	active_model           string
-	original_image_b64     string
-	original_thumb_b64     string
-	base_image_b64         string
-	base_thumb_b64         string
-	base_width             int
-	base_height            int
-	base_rgba              []u8
-	mask_b64               string
-	selection_b64          string
-	selection_coverage     f64
-	client_layers_sum      string
-	client_layers_json     string
-	client_skills_json     string
+	mu                      sync.Mutex
+	in_flight               int
+	edit_active             bool
+	session_id              string
+	status                  string // 'running' | 'waiting_user' | 'completed' | 'cancelled' | 'error'
+	created_ms              i64
+	last_access_ms          i64
+	active_model            string
+	original_image_b64      string
+	original_thumb_b64      string
+	base_image_b64          string
+	base_thumb_b64          string
+	base_width              int
+	base_height             int
+	base_rgba               []u8
+	mask_b64                string
+	selection_b64           string
+	selection_coverage      f64
+	client_layers_sum       string
+	client_layers_json      string
+	client_skills_json      string
 	client_undo_depth       int
 	client_redo_depth       int
 	client_active_layer_id  string
@@ -115,31 +117,32 @@ mut:
 	client_controlnets_json string
 	client_snapshot_names   []string
 	batch_staged_layers     []ImageAgentStagedLayer
-	original_goal          string
-	messages               []ImageAgentMessage
-	staged                 []ImageAgentStagedLayer
-	staged_seq             int
-	staged_bytes           i64
-	turns_used             int
-	canvas_epoch           int
-	diffusion_calls        int
-	edits_since_inspect    int
-	turns_since_inspect    int
-	grounding_every_edits  int
-	grounding_every_turns  int
-	pending_question       string
-	pending_options        []string
-	seen_mutating_calls    map[string]bool
-	last_failed_op_sig     string
-	frozen_system_prompt   string
-	prev_layers_json       string
-	verify_debt            AgentVerifyDebtState
-	loop_guards            AgentLoopGuards
-	compactor              AgentContextCompactor
-	token_ledger           AgentTokenLedger
-	stale_tracker          AgentStaleRenderTracker
-	op_cache               AgentOpCache
-	sse_ring               &AgentSseEventRing = unsafe { nil }
+	original_goal           string
+	messages                []ImageAgentMessage
+	staged                  []ImageAgentStagedLayer
+	staged_seq              int
+	staged_bytes            i64
+	turns_used              int
+	canvas_epoch            int
+	diffusion_calls         int
+	edits_since_inspect     int
+	turns_since_inspect     int
+	grounding_every_edits   int
+	grounding_every_turns   int
+	pending_question        string
+	pending_options         []string
+	seen_mutating_calls     map[string]bool
+	last_failed_op_sig      string
+	frozen_system_prompt    string
+	prev_layers_json        string
+	verify_debt             AgentVerifyDebtState
+	loop_guards             AgentLoopGuards
+	compactor               AgentContextCompactor
+	token_ledger            AgentTokenLedger
+	stale_tracker           AgentStaleRenderTracker
+	op_cache                AgentOpCache
+	splice_gen              u64
+	sse_ring                &AgentSseEventRing = unsafe { nil }
 }
 
 fn (s &ImageAgentSession) canvas_state_id() string {
@@ -256,6 +259,8 @@ fn check_agent_tool_guards(mut s ImageAgentSession, tool_name string, args_json 
 	return none
 }
 
+const image_agent_max_seen_mutating_calls = 512
+
 fn record_agent_mutating_call_fingerprint(mut s ImageAgentSession, tool_name string, args_json string) {
 	if !is_dedup_guarded_agent_tool(tool_name) {
 		return
@@ -263,6 +268,9 @@ fn record_agent_mutating_call_fingerprint(mut s ImageAgentSession, tool_name str
 	s.mu.@lock()
 	fp := agent_tool_call_fingerprint_with_state(tool_name, args_json, s.canvas_epoch,
 		agent_active_mask_hash_locked(s))
+	if s.seen_mutating_calls.len >= image_agent_max_seen_mutating_calls && fp !in s.seen_mutating_calls {
+		s.seen_mutating_calls.clear()
+	}
 	s.seen_mutating_calls[fp] = true
 	s.mu.unlock()
 }
@@ -825,7 +833,9 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 			mut seen_pinned := map[string]bool{}
 			mut anchor_imgs := anchor.images.clone()
 			mut has_latest := latest_b64.len == 0 || latest_b64 == orig_b64
+			mut rescued_bytes := 0
 			for img in anchor_imgs {
+				rescued_bytes += img.b64.len
 				if img.pinned && img.b64.len > 0 {
 					seen_pinned[img.b64] = true
 				}
@@ -833,6 +843,7 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 					has_latest = true
 				}
 			}
+			const_max_rescue_bytes := 8 * 1024 * 1024
 			if !has_latest {
 				for i := start; i < s.messages.len; i++ {
 					for img in s.messages[i].images {
@@ -846,18 +857,8 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 					}
 				}
 			}
-			for i := 0; i < start; i++ {
-				if i == anchor_idx || s.messages[i].role != 'user' {
-					continue
-				}
-				for img in s.messages[i].images {
-					if img.pinned && img.b64.len > 0 && !seen_pinned[img.b64] {
-						seen_pinned[img.b64] = true
-						anchor_imgs << img
-					}
-				}
-			}
-			if !has_latest {
+			if !has_latest && latest_b64.len > 0
+				&& rescued_bytes + latest_b64.len <= const_max_rescue_bytes {
 				mut found_att := ImageAgentAttachment{
 					b64:   latest_b64
 					label: 'LATEST current image (preserved across history trim):'
@@ -876,6 +877,22 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 					}
 				}
 				anchor_imgs << found_att
+				rescued_bytes += found_att.b64.len
+			}
+			for i := 0; i < start; i++ {
+				if i == anchor_idx || s.messages[i].role != 'user' {
+					continue
+				}
+				for img in s.messages[i].images {
+					if img.pinned && img.b64.len > 0 && !seen_pinned[img.b64] {
+						if rescued_bytes + img.b64.len > const_max_rescue_bytes {
+							continue
+						}
+						seen_pinned[img.b64] = true
+						anchor_imgs << img
+						rescued_bytes += img.b64.len
+					}
+				}
 			}
 			anchor = ImageAgentMessage{
 				role:    anchor.role
@@ -885,6 +902,7 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 			mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
 			trimmed << anchor
 			trimmed << s.messages[start..]
+			s.messages.clear()
 			s.messages = merge_adjacent_agent_user_messages(trimmed)
 			return
 		}

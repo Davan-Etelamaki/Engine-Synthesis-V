@@ -5,6 +5,9 @@ import runtime
 import strconv
 
 #include <stdio.h>
+#include <stdlib.h>
+
+fn C.mkdtemp(template &char) &char
 
 fn C.popen(cmd &char, mode &char) voidptr
 fn C.pclose(stream voidptr) int
@@ -51,9 +54,16 @@ mut:
 	name                  string
 	arch                  string
 	regs                  int
+	max_reg_count         int
 	stack_bytes           int
+	stack_unknown         bool
+	stack_cycle           bool
+	stack_extern_warn     bool
+	stack_unknown_reason  string
 	raw_shared_bytes      int
 	local_bytes           int
+	stl_count             int
+	ldl_count             int
 	elf_barriers          int
 	sass_bar_max_id       int = -1
 	barriers_used         int
@@ -79,11 +89,12 @@ mut:
 	hint_el               int
 	hint_na               int
 	hint_cs               int
-	sync_count            int
-	has_fp16_exp_mask     bool
-	has_fp16_mant_mask    bool
-	native_fp16_cvt_count int
-	findings              []KernelFinding
+	sync_count              int
+	has_fp16_exp_mask       bool
+	has_fp16_mant_mask      bool
+	native_fp16_cvt_count   int
+	has_unguarded_smem_phase bool
+	findings                []KernelFinding
 }
 
 struct InspectReport {
@@ -96,14 +107,16 @@ mut:
 	error_count          int
 	warn_count           int
 	info_count           int
-	hidden_stack_count   int
-	illegal_isa_count    int
-	unguarded_smem_count int
-	narrow_load_count    int
-	sw_fp16_count        int
-	missing_ef_count     int
-	barrier_capped_count int
-	reg_cliff_count      int
+	hidden_stack_count     int
+	illegal_isa_count      int
+	unguarded_smem_count   int
+	narrow_load_count      int
+	sw_fp16_count          int
+	missing_ef_count       int
+	extern_warn_count      int
+	active_lmem_warn_count int
+	barrier_capped_count   int
+	reg_cliff_count        int
 }
 
 @[inline]
@@ -135,14 +148,14 @@ fn cstr_from_bytes(buf []u8, start int) string {
 fn count_fatbin_magic_in_slice(buf []u8, start int, end int) int {
 	mut count := 0
 	limit := if end < buf.len { end } else { buf.len }
-	if limit - start < 4 {
+	if limit - start < 8 {
 		return 0
 	}
 	mut i := start
-	for i + 4 <= limit {
-		if buf[i] == 0x50 && buf[i + 1] == 0xed && buf[i + 2] == 0x55 && buf[i + 3] == 0xba {
+	for i + 8 <= limit {
+		if is_fatbin_v1_sig8(buf, i, limit) {
 			count++
-			i += 4
+			i += 8
 			continue
 		}
 		i++
@@ -156,10 +169,26 @@ fn inspect_elf_bytes(buf []u8) ElfBinaryInfo {
 		info.error_msg = 'file smaller than 64-byte ELF64 header'
 		return info
 	}
-	// Check standalone fatbin magic (0xBA55ED50)
-	if buf[0] == 0x50 && buf[1] == 0xed && buf[2] == 0x55 && buf[3] == 0xba {
+	// Check standalone fatbin v1 8-byte signature (0xBA55ED50, ver=1, hdr=16)
+	if is_fatbin_v1_sig8(buf, 0, buf.len) {
 		info.has_fatbin_magic = true
 		info.fatbin_magic_count = count_fatbin_magic_in_slice(buf, 0, buf.len)
+		return info
+	}
+	if is_ar_archive(buf) {
+		info.valid_elf64 = true
+		members := extract_ar_members(buf) or {
+			info.error_msg = '${err}'
+			return info
+		}
+		for m in members {
+			cnt := count_fatbin_magic_in_slice(m.data, 0, m.data.len)
+			if cnt > 0 {
+				info.has_fatbin_section = true
+				info.has_fatbin_magic = true
+				info.fatbin_magic_count += cnt
+			}
+		}
 		return info
 	}
 	if buf[0] != 0x7f || buf[1] != `E` || buf[2] != `L` || buf[3] != `F` {
@@ -241,11 +270,14 @@ fn parse_int_auto(raw string) int {
 
 struct ResParseState {
 mut:
-	cur_arch string
-	cur_fn   string
-	arches   map[string]bool
-	kernels  map[string]KernelReport
-	order    []string
+	cur_arch             string
+	cur_fn               string
+	arches               map[string]bool
+	kernels              map[string]KernelReport
+	order                []string
+	stack_unknown        map[string]string
+	stack_cycle          map[string]string
+	stack_extern_warn    map[string]string
 }
 
 fn kernel_key(arch string, fn_name string) string {
@@ -384,18 +416,33 @@ mut:
 	hint_el               int
 	hint_na               int
 	hint_cs               int
-	sync_count            int
-	sass_bar_max_id       int = -1
-	has_fp16_exp_mask     bool
-	has_fp16_mant_mask    bool
-	native_fp16_cvt_count int
+	sync_count               int
+	sass_bar_max_id          int = -1
+	cur_phase_sts            int
+	cur_phase_lds            int
+	has_unguarded_smem_phase bool
+	has_fp16_exp_mask        bool
+	has_fp16_mant_mask       bool
+	native_fp16_cvt_count    int
+	stl_count                int
+	ldl_count                int
 }
 
 struct SassParseState {
 mut:
-	cur_arch string
-	cur_fn   string
-	stats    map[string]SassStats
+	cur_arch  string
+	cur_fn    string
+	cur_key   string
+	cur_stats SassStats
+	has_cur   bool
+	stats     map[string]SassStats
+}
+
+fn (mut st SassParseState) flush_current() {
+	if st.has_cur && st.cur_key.len > 0 {
+		st.stats[st.cur_key] = st.cur_stats
+		st.has_cur = false
+	}
 }
 
 fn record_mem_width(mut m MemWidthStats, op string) {
@@ -473,15 +520,21 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 		return
 	}
 	if trimmed.starts_with('arch = ') {
+		st.flush_current()
 		st.cur_arch = canonical_arch_name(trimmed[7..].trim_space())
 		st.cur_fn = ''
+		st.cur_key = ''
 		return
 	}
 	if trimmed.starts_with('Function :') {
+		st.flush_current()
 		st.cur_fn = trimmed[10..].trim_space()
 		if st.cur_arch == '' {
 			st.cur_arch = canonical_arch_name(default_arch)
 		}
+		st.cur_key = kernel_key(st.cur_arch, st.cur_fn)
+		st.cur_stats = st.stats[st.cur_key] or { SassStats{} }
+		st.has_cur = true
 		return
 	}
 	if st.cur_fn == '' {
@@ -491,8 +544,12 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 	if op.len == 0 {
 		return
 	}
-	key := kernel_key(st.cur_arch, st.cur_fn)
-	mut s := st.stats[key] or { SassStats{} }
+	if !st.has_cur {
+		st.cur_key = kernel_key(st.cur_arch, st.cur_fn)
+		st.cur_stats = st.stats[st.cur_key] or { SassStats{} }
+		st.has_cur = true
+	}
+	mut s := &st.cur_stats
 
 	// Memory ops & cache hints
 	if op.starts_with('LDGSTS') {
@@ -505,8 +562,17 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 		record_cache_hints(mut s, op)
 	} else if op == 'LDS' || op.starts_with('LDS.') {
 		record_mem_width(mut s.lds, op)
+		s.cur_phase_lds++
+		if s.cur_phase_sts > 0 {
+			s.has_unguarded_smem_phase = true
+		}
 	} else if op == 'STS' || op.starts_with('STS.') {
 		record_mem_width(mut s.sts, op)
+		s.cur_phase_sts++
+	} else if op == 'STL' || op.starts_with('STL.') {
+		s.stl_count++
+	} else if op == 'LDL' || op.starts_with('LDL.') {
+		s.ldl_count++
 	} else if op.starts_with('UTMA') {
 		s.utma_count++
 	}
@@ -536,6 +602,8 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 	// Sync & barrier tracking
 	if op.starts_with('BAR.SYNC') {
 		s.sync_count++
+		s.cur_phase_sts = 0
+		s.cur_phase_lds = 0
 		if operands.len > 0 {
 			first_tok := operands.split_any(' ,\t')[0]
 			if first_tok.len > 0 && (first_tok[0].is_digit() || first_tok.starts_with('0x') || first_tok.starts_with('0X')) {
@@ -553,6 +621,8 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 		|| op.starts_with('BAR.ARV') || op.starts_with('MBAR') || op.starts_with('ARRIVE')
 		|| op.starts_with('SYNCS') || op.starts_with('ELECT') {
 		s.sync_count++
+		s.cur_phase_sts = 0
+		s.cur_phase_lds = 0
 	}
 
 	// Native FP16/BF16 conversion vs software bitmask unpacking
@@ -569,8 +639,6 @@ fn (mut st SassParseState) feed_line(raw_line string, default_arch string) {
 			}
 		}
 	}
-
-	st.stats[key] = s
 }
 
 @[inline]
@@ -585,6 +653,12 @@ fn is_kv_or_cache_kernel(name string) bool {
 	return low.contains('kv') || low.contains('attn') || low.contains('attention')
 		|| low.contains('fa3') || low.contains('sage') || low.contains('cache')
 		|| low.contains('flash') || low.contains('paged')
+}
+
+fn is_zero_stack_probe_kernel(name string) bool {
+	return name.contains('es_zero_stack_spill_probe_kernel')
+		&& (name.ends_with('es_zero_stack_spill_probe_kernel')
+		|| name.contains('32es_zero_stack_spill_probe_kernelP'))
 }
 
 fn finalize_kernel_report(mut k KernelReport, prof ArchProfile) {
@@ -602,12 +676,50 @@ fn finalize_kernel_report(mut k KernelReport, prof ArchProfile) {
 	tpb := if k.max_threads > 0 { k.max_threads } else { 256 }
 	k.occ = compute_occupancy(prof, k.regs, k.raw_shared_bytes, k.barriers_used, tpb, 0)
 
-	// 1. Hidden Stack-Frame LMEM Risk
+	// 1. Hidden Stack-Frame LMEM Risk & Unknown/Cyclic Stack (hard ERROR for non-probe kernels)
+	if k.stack_cycle {
+		k.findings << KernelFinding{
+			code:     'CALLGRAPH_STACK_CYCLE'
+			severity: 'ERROR'
+			detail:   k.stack_unknown_reason
+		}
+	} else if k.stack_unknown {
+		k.findings << KernelFinding{
+			code:     'UNKNOWN_STACK_FRAME'
+			severity: 'ERROR'
+			detail:   k.stack_unknown_reason
+		}
+	} else if k.stack_extern_warn {
+		k.findings << KernelFinding{
+			code:     'UNRESOLVED_EXTERN_STACK'
+			severity: 'WARN'
+			detail:   k.stack_unknown_reason
+		}
+	}
 	if k.stack_bytes > 0 {
+		sev := if is_zero_stack_probe_kernel(k.name) { 'INFO' } else { 'ERROR' }
+		access_note := if k.stl_count > 0 || k.ldl_count > 0 {
+			'STL=${k.stl_count} LDL=${k.ldl_count} active'
+		} else {
+			'STL=0 LDL=0 unused/reserved'
+		}
 		k.findings << KernelFinding{
 			code:     'HIDDEN_STACK_FRAME_LMEM_RISK'
+			severity: sev
+			detail:   'STACK=${k.stack_bytes}B (LOCAL=${k.local_bytes}B, ${access_note}) allocates per-thread local-memory stack frame'
+		}
+	} else if k.stl_count > 0 || k.ldl_count > 0 {
+		k.findings << KernelFinding{
+			code:     'ACTIVE_LOCAL_MEM_SASS'
 			severity: 'WARN'
-			detail:   'STACK=${k.stack_bytes}B (LOCAL=${k.local_bytes}B) allocates per-thread local-memory stack frame'
+			detail:   'STACK=0B but SASS emits STL=${k.stl_count} LDL=${k.ldl_count}'
+		}
+	}
+	if k.local_bytes > 0 && !is_zero_stack_probe_kernel(k.name) {
+		k.findings << KernelFinding{
+			code:     'LOCAL_MEM_SPILL_RISK'
+			severity: 'ERROR'
+			detail:   'LOCAL=${k.local_bytes}B allocates per-thread local memory'
 		}
 	}
 
@@ -653,20 +765,20 @@ fn finalize_kernel_report(mut k KernelReport, prof ArchProfile) {
 		}
 	}
 
-	// 5. Unguarded SMEM Hazard
-	if k.sts.total() > 0 && k.lds.total() > 0 && k.sync_count == 0 {
+	// 5. Phase-Ordered Unguarded SMEM Hazard
+	if (k.sts.total() > 0 && k.lds.total() > 0 && k.sync_count == 0) || k.has_unguarded_smem_phase {
 		k.findings << KernelFinding{
 			code:     'UNGUARDED_SMEM_HAZARD'
 			severity: 'WARN'
-			detail:   'STS(${k.sts.total()}) and LDS(${k.lds.total()}) with 0 BAR.SYNC/WARPSYNC/DEPBAR/mbarrier'
+			detail:   'STS(${k.sts.total()}) followed by LDS(${k.lds.total()}) in same sync phase without BAR.SYNC/WARPSYNC/DEPBAR/mbarrier (total sync=${k.sync_count})'
 		}
 	}
 
-	// 6. Software FP16/BF16 bitmask unpacking loop
+	// 6. Software FP16/BF16 bitmask unpacking loop (hard ERROR)
 	if k.has_fp16_exp_mask && k.has_fp16_mant_mask && k.native_fp16_cvt_count == 0 {
 		k.findings << KernelFinding{
 			code:     'SW_FP16_BIT_LOOP'
-			severity: 'WARN'
+			severity: 'ERROR'
 			detail:   '0x7c00+0x03ff bitmask unpacking with 0 native H2F/F2FP/I2FP conversions'
 		}
 	}
@@ -694,6 +806,8 @@ fn summarize_report(mut rep InspectReport) {
 				'NARROW_VECTOR_LOAD_WARNING' { rep.narrow_load_count++ }
 				'SW_FP16_BIT_LOOP' { rep.sw_fp16_count++ }
 				'MISSING_L2_EVICT_FIRST' { rep.missing_ef_count++ }
+				'UNRESOLVED_EXTERN_STACK' { rep.extern_warn_count++ }
+				'ACTIVE_LOCAL_MEM_SASS' { rep.active_lmem_warn_count++ }
 				else {}
 			}
 		}
@@ -737,37 +851,72 @@ fn stream_cmd_lines(cmd string, on_line fn (string)) ! {
 	}
 }
 
-fn run_resource_stream(cuobjdump_bin string, path string, target_arch string) ResParseState {
+struct ResStreamOut {
+	state   ResParseState
+	err_msg string
+}
+
+struct MetaStreamOut {
+	state   ElfMetaState
+	err_msg string
+}
+
+struct SassStreamOut {
+	state   SassParseState
+	err_msg string
+}
+
+fn run_resource_stream(cuobjdump_bin string, path string, target_arch string) ResStreamOut {
 	mut st := ResParseState{}
 	arch_flag := if target_arch != '' { '-arch ${shell_quote(target_arch)} ' } else { '' }
 	cmd := '${shell_quote(cuobjdump_bin)} --dump-resource-usage ${arch_flag}${shell_quote(path)} 2>/dev/null'
 	mut st_ref := &st
 	stream_cmd_lines(cmd, fn [mut st_ref, target_arch] (line string) {
 		st_ref.feed_line(line, target_arch)
-	}) or {}
-	return st
+	}) or {
+		return ResStreamOut{
+			err_msg: 'cuobjdump --dump-resource-usage failed for ${path}: ${err}'
+		}
+	}
+	return ResStreamOut{
+		state: st
+	}
 }
 
-fn run_elf_meta_stream(cuobjdump_bin string, path string, target_arch string) ElfMetaState {
+fn run_elf_meta_stream(cuobjdump_bin string, path string, target_arch string) MetaStreamOut {
 	mut st := ElfMetaState{}
 	arch_flag := if target_arch != '' { '-arch ${shell_quote(target_arch)} ' } else { '' }
 	cmd := '${shell_quote(cuobjdump_bin)} --dump-elf ${arch_flag}${shell_quote(path)} 2>/dev/null'
 	mut st_ref := &st
 	stream_cmd_lines(cmd, fn [mut st_ref, target_arch] (line string) {
 		st_ref.feed_line(line, target_arch)
-	}) or {}
-	return st
+	}) or {
+		return MetaStreamOut{
+			err_msg: 'cuobjdump --dump-elf failed for ${path}: ${err}'
+		}
+	}
+	return MetaStreamOut{
+		state: st
+	}
 }
 
-fn run_sass_stream(cuobjdump_bin string, path string, target_arch string) SassParseState {
+fn run_sass_stream(cuobjdump_bin string, path string, target_arch string) SassStreamOut {
 	mut st := SassParseState{}
 	arch_flag := if target_arch != '' { '-arch ${shell_quote(target_arch)} ' } else { '' }
 	cmd := '${shell_quote(cuobjdump_bin)} --dump-sass ${arch_flag}${shell_quote(path)} 2>/dev/null'
 	mut st_ref := &st
 	stream_cmd_lines(cmd, fn [mut st_ref, target_arch] (line string) {
 		st_ref.feed_line(line, target_arch)
-	}) or {}
-	return st
+	}) or {
+		st.flush_current()
+		return SassStreamOut{
+			err_msg: 'cuobjdump --dump-sass failed for ${path}: ${err}'
+		}
+	}
+	st.flush_current()
+	return SassStreamOut{
+		state: st
+	}
 }
 
 fn analyze_streams(path string, target_arch string, elf_info ElfBinaryInfo, res ResParseState, meta ElfMetaState, sass SassParseState) !InspectReport {
@@ -805,6 +954,17 @@ fn analyze_streams(path string, target_arch string, elf_info ElfBinaryInfo, res 
 		if mt := meta.max_threads[key] {
 			kr.max_threads = mt
 		}
+		if reason := res.stack_cycle[key] {
+			kr.stack_cycle = true
+			kr.stack_unknown = true
+			kr.stack_unknown_reason = reason
+		} else if reason := res.stack_unknown[key] {
+			kr.stack_unknown = true
+			kr.stack_unknown_reason = reason
+		} else if reason := res.stack_extern_warn[key] {
+			kr.stack_extern_warn = true
+			kr.stack_unknown_reason = reason
+		}
 		if ss := sass.stats[key] {
 			kr.ldg = ss.ldg
 			kr.stg = ss.stg
@@ -812,6 +972,8 @@ fn analyze_streams(path string, target_arch string, elf_info ElfBinaryInfo, res 
 			kr.sts = ss.sts
 			kr.ldgsts_count = ss.ldgsts_count
 			kr.utma_count = ss.utma_count
+			kr.stl_count = ss.stl_count
+			kr.ldl_count = ss.ldl_count
 			kr.hmma_count = ss.hmma_count
 			kr.imma_count = ss.imma_count
 			kr.qmma_count = ss.qmma_count
@@ -827,6 +989,7 @@ fn analyze_streams(path string, target_arch string, elf_info ElfBinaryInfo, res 
 			kr.hint_cs = ss.hint_cs
 			kr.sync_count = ss.sync_count
 			kr.sass_bar_max_id = ss.sass_bar_max_id
+			kr.has_unguarded_smem_phase = ss.has_unguarded_smem_phase
 			kr.has_fp16_exp_mask = ss.has_fp16_exp_mask
 			kr.has_fp16_mant_mask = ss.has_fp16_mant_mask
 			kr.native_fp16_cvt_count = ss.native_fp16_cvt_count
@@ -841,8 +1004,9 @@ fn analyze_streams(path string, target_arch string, elf_info ElfBinaryInfo, res 
 
 struct CubinWorkerOut {
 mut:
-	meta ElfMetaState
-	sass SassParseState
+	meta    ElfMetaState
+	sass    SassParseState
+	err_msg string
 }
 
 fn arch_from_cubin_filename(path string, fallback string) string {
@@ -873,15 +1037,15 @@ fn cubin_worker(cuobjdump_bin string, files []string, fallback_arch string) Cubi
 		cmd_meta := '${shell_quote(cuobjdump_bin)} --dump-elf ${shell_quote(f)} 2>/dev/null'
 		stream_cmd_lines(cmd_meta, fn [mut meta_ref, arch] (line string) {
 			meta_ref.feed_line(line, arch)
-		}) or {}
+		}) or {
+			out.err_msg = 'cuobjdump --dump-elf failed for ${f}: ${err}'
+			return out
+		}
 
-		mut sass_ref := &out.sass
-		sass_ref.cur_arch = arch
-		sass_ref.cur_fn = ''
-		cmd_sass := '${shell_quote(cuobjdump_bin)} --dump-sass ${shell_quote(f)} 2>/dev/null'
-		stream_cmd_lines(cmd_sass, fn [mut sass_ref, arch] (line string) {
-			sass_ref.feed_line(line, arch)
-		}) or {}
+		stream_cubin_sass(cuobjdump_bin, f, arch, mut out.sass) or {
+			out.err_msg = '${err}'
+			return out
+		}
 	}
 	return out
 }
@@ -891,24 +1055,160 @@ struct CubinSized {
 	size u64
 }
 
-fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) !InspectReport {
-	elf_info := inspect_elf_binary(path)
-	if elf_info.error_msg != '' {
-		return error(elf_info.error_msg)
+struct NativeElfAttempt {
+mut:
+	handled          bool
+	res              ResParseState
+	meta             ElfMetaState
+	extracted_cubins []string
+	cleanup_dir      string
+	err_msg          string
+}
+
+fn unique_inspect_tmp_dir(prefix string) string {
+	tmpl := os.join_path(os.temp_dir(), '${prefix}_XXXXXX')
+	mut buf := tmpl.bytes()
+	buf << 0
+	res := C.mkdtemp(unsafe { &char(&buf[0]) })
+	if res == unsafe { nil } {
+		return os.join_path(os.temp_dir(), '${prefix}_${os.getpid()}')
 	}
-	abs_path := os.real_path(path)
-	t_res := spawn run_resource_stream(cuobjdump_bin, abs_path, target_arch)
+	return buf[..buf.len - 1].bytestr()
+}
 
-	// Extract cubins and inspect ELF metadata + SASS in parallel across CPU cores.
-	mut meta := ElfMetaState{}
-	mut sass := SassParseState{}
-	mut used_parallel_cubins := false
+fn append_parsed_cubin_to_states(parsed CudaElfParsed, fallback_arch string, target_arch string, mut res ResParseState, mut meta ElfMetaState) {
+	arch := if parsed.arch != '' {
+		canonical_arch_name(parsed.arch)
+	} else if fallback_arch != '' {
+		canonical_arch_name(fallback_arch)
+	} else {
+		canonical_arch_name(target_arch)
+	}
+	if arch != '' {
+		res.arches[arch] = true
+		meta.arches[arch] = true
+	}
+	for sym_idx in parsed.entry_indices {
+		pos := parsed.sym_by_idx[sym_idx] or { continue }
+		sym := parsed.symbols[pos]
+		key := kernel_key(arch, sym.name)
+		dag := parsed.dag_max_stack(sym_idx)
+		stack_val := if dag.total_bytes > u64(0x7fffffff) { 0x7fffffff } else { int(dag.total_bytes) }
+		loc_val := if sym.local_bytes > u64(0x7fffffff) { 0x7fffffff } else { int(sym.local_bytes) }
+		sh_val := if sym.shared_bytes > u64(0x7fffffff) { 0x7fffffff } else { int(sym.shared_bytes) }
+		if key !in res.kernels {
+			res.order << key
+		}
+		res.kernels[key] = KernelReport{
+			name:             sym.name
+			arch:             arch
+			regs:             int(sym.regs)
+			max_reg_count:    int(sym.max_reg_count)
+			stack_bytes:      stack_val
+			raw_shared_bytes: sh_val
+			local_bytes:      loc_val
+		}
+		if dag.has_cycle {
+			res.stack_cycle[key] = dag.reason
+		} else if dag.unknown && dag.externs_only_undef {
+			res.stack_extern_warn[key] = dag.reason
+		} else if dag.unknown {
+			res.stack_unknown[key] = dag.reason
+		}
+		if sym.num_barriers > 0 {
+			meta.barriers[key] = int(sym.num_barriers)
+		}
+		if sym.max_threads > 0 {
+			meta.max_threads[key] = int(sym.max_threads)
+		}
+	}
+}
 
-	if elf_info.has_fatbin_magic && !elf_info.is_standalone_cubin {
-		tmp_dir := os.join_path(os.temp_dir(), 'es_cuda_inspect_${os.getpid()}')
-		os.mkdir_all(tmp_dir) or {}
-		defer {
-			os.rmdir_all(tmp_dir) or {}
+fn try_native_elf64_populate_with_cuobjdump(abs_path string, target_arch string, cuobjdump_bin string) NativeElfAttempt {
+	data := os.read_bytes(abs_path) or {
+		return NativeElfAttempt{
+			err_msg: 'failed to read ${abs_path}: ${err}'
+		}
+	}
+	mut res := ResParseState{
+		arches:            map[string]bool{}
+		kernels:           map[string]KernelReport{}
+		stack_unknown:     map[string]string{}
+		stack_cycle:       map[string]string{}
+		stack_extern_warn: map[string]string{}
+	}
+	mut meta := ElfMetaState{
+		barriers:    map[string]int{}
+		max_threads: map[string]int{}
+		arches:      map[string]bool{}
+	}
+	if is_ar_archive(data) {
+		members := extract_ar_members(data) or {
+			return NativeElfAttempt{
+				err_msg: 'malformed ar archive ${abs_path}: ${err}'
+			}
+		}
+		mut saw_any := false
+		for m in members {
+			cubins := extract_fatbin_cubins_from_bytes(m.data) or { continue }
+			for c in cubins {
+				if c.compressed {
+					return NativeElfAttempt{
+						handled: false
+					}
+				}
+				if target_arch != '' && c.arch != '' && !arch_matches_target(c.arch, target_arch) {
+					continue
+				}
+				end := c.elf_offset + c.elf_len
+				if c.elf_offset < 0 || c.elf_len < 64 || end > m.data.len {
+					return NativeElfAttempt{
+						err_msg: 'ar member ${m.name} cubin out of bounds'
+					}
+				}
+				parsed := parse_cuda_elf64(m.data[c.elf_offset..end]) or {
+					return NativeElfAttempt{
+						err_msg: 'failed to parse CUDA ELF64 in ${abs_path}(${m.name}): ${err}'
+					}
+				}
+				append_parsed_cubin_to_states(parsed, c.arch, target_arch, mut res, mut meta)
+				saw_any = true
+			}
+		}
+		return NativeElfAttempt{
+			handled: saw_any
+			res:     res
+			meta:    meta
+		}
+	}
+	cubins := extract_fatbin_cubins_from_bytes(data) or {
+		return NativeElfAttempt{
+			err_msg: 'malformed ELF64/fatbin in ${abs_path}: ${err}'
+		}
+	}
+	if cubins.len == 0 {
+		return NativeElfAttempt{
+			handled: false
+		}
+	}
+	mut needs_extract := false
+	for c in cubins {
+		if c.compressed {
+			needs_extract = true
+			break
+		}
+	}
+	if needs_extract {
+		if cuobjdump_bin == '' {
+			return NativeElfAttempt{
+				handled: false
+			}
+		}
+		tmp_dir := unique_inspect_tmp_dir('es_ci_ext')
+		os.mkdir_all(tmp_dir) or {
+			return NativeElfAttempt{
+				handled: false
+			}
 		}
 		mut ext_args := ['--extract-elf', 'all']
 		if target_arch != '' {
@@ -924,6 +1224,164 @@ fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) 
 		proc.wait()
 		ext_code := proc.code
 		proc.close()
+		if ext_code != 0 {
+			os.rmdir_all(tmp_dir) or {
+				eprintln('[es-cuda-inspect] WARN: rmdir ${tmp_dir} failed: ${err}')
+			}
+			return NativeElfAttempt{
+				err_msg: 'cuobjdump --extract-elf failed (rc=${ext_code}) for ${abs_path}'
+			}
+		}
+		entries := os.ls(tmp_dir) or { []string{} }
+		mut extracted_paths := []string{}
+		for e in entries {
+			if !e.ends_with('.cubin') {
+				continue
+			}
+			full := os.join_path(tmp_dir, e)
+			cbytes := os.read_bytes(full) or {
+				os.rmdir_all(tmp_dir) or {
+					eprintln('[es-cuda-inspect] WARN: rmdir ${tmp_dir} failed: ${err}')
+				}
+				return NativeElfAttempt{
+					err_msg: 'failed to read extracted cubin ${e}: ${err}'
+				}
+			}
+			parsed := parse_cuda_elf64(cbytes) or {
+				os.rmdir_all(tmp_dir) or {
+					eprintln('[es-cuda-inspect] WARN: rmdir ${tmp_dir} failed: ${err}')
+				}
+				return NativeElfAttempt{
+					err_msg: 'failed to parse extracted cubin ${e}: ${err}'
+				}
+			}
+			fb_arch := arch_from_cubin_filename(e, target_arch)
+			append_parsed_cubin_to_states(parsed, fb_arch, target_arch, mut res, mut meta)
+			extracted_paths << full
+		}
+		if extracted_paths.len == 0 {
+			os.rmdir_all(tmp_dir) or {
+				eprintln('[es-cuda-inspect] WARN: rmdir ${tmp_dir} failed: ${err}')
+			}
+			return NativeElfAttempt{
+				handled: false
+			}
+		}
+		return NativeElfAttempt{
+			handled:          true
+			res:              res
+			meta:             meta
+			extracted_cubins: extracted_paths
+			cleanup_dir:      tmp_dir
+		}
+	}
+	mut matched_any := false
+	for c in cubins {
+		if target_arch != '' && c.arch != '' && !arch_matches_target(c.arch, target_arch) {
+			continue
+		}
+		end := c.elf_offset + c.elf_len
+		if c.elf_offset < 0 || c.elf_len < 64 || end > data.len {
+			return NativeElfAttempt{
+				err_msg: 'embedded cubin slice out of bounds in ${abs_path}'
+			}
+		}
+		parsed := parse_cuda_elf64(data[c.elf_offset..end]) or {
+			return NativeElfAttempt{
+				err_msg: 'failed to parse CUDA ELF64 metadata in ${abs_path}: ${err}'
+			}
+		}
+		append_parsed_cubin_to_states(parsed, c.arch, target_arch, mut res, mut meta)
+		matched_any = true
+	}
+	if !matched_any {
+		return NativeElfAttempt{
+			handled: false
+		}
+	}
+	return NativeElfAttempt{
+		handled: true
+		res:     res
+		meta:    meta
+	}
+}
+
+fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) !InspectReport {
+	elf_info := inspect_elf_binary(path)
+	if elf_info.error_msg != '' {
+		return error(elf_info.error_msg)
+	}
+	abs_path := os.real_path(path)
+	native := try_native_elf64_populate_with_cuobjdump(abs_path, target_arch, cuobjdump_bin)
+	if native.err_msg != '' {
+		return error(native.err_msg)
+	}
+	if native.handled {
+		mut res_state := native.res
+		mut sass := SassParseState{}
+		mut inspect_err := ''
+		if native.res.order.len > 0 && !abs_path.ends_with('.a') {
+			if native.extracted_cubins.len > 0 {
+				for cubin_p in native.extracted_cubins {
+					c_arch := arch_from_cubin_filename(cubin_p, target_arch)
+					inspect_extracted_cubin_sass(cuobjdump_bin, cubin_p, c_arch, mut res_state, mut sass) or {
+						inspect_err = '${err}'
+						break
+					}
+				}
+			} else {
+				run_combined_res_sass_stream(cuobjdump_bin, abs_path, target_arch, false, mut res_state, mut sass) or {
+					inspect_err = '${err}'
+				}
+			}
+		}
+		if native.cleanup_dir != '' {
+			os.rmdir_all(native.cleanup_dir) or {
+				eprintln('[es-cuda-inspect] WARN: rmdir ${native.cleanup_dir} failed: ${err}')
+			}
+		}
+		if inspect_err != '' {
+			return error(inspect_err)
+		}
+		sass.flush_current()
+		return analyze_streams(path, target_arch, elf_info, res_state, native.meta, sass)
+	}
+	t_res := spawn run_resource_stream(cuobjdump_bin, abs_path, target_arch)
+
+	// Extract cubins and inspect ELF metadata + SASS in parallel across CPU cores.
+	mut meta := ElfMetaState{}
+	mut sass := SassParseState{}
+	mut used_parallel_cubins := false
+
+	if elf_info.has_fatbin_magic && !elf_info.is_standalone_cubin {
+		tmp_dir := unique_inspect_tmp_dir('es_cuda_inspect')
+		os.mkdir_all(tmp_dir) or {
+			_ = t_res.wait()
+			return error('failed to create temp dir ${tmp_dir}: ${err}')
+		}
+		defer {
+			os.rmdir_all(tmp_dir) or {
+				eprintln('[es-cuda-inspect] WARN: rmdir ${tmp_dir} failed: ${err}')
+			}
+		}
+		mut ext_args := ['--extract-elf', 'all']
+		if target_arch != '' {
+			ext_args << '-arch'
+			ext_args << target_arch
+		}
+		ext_args << abs_path
+		mut proc := os.new_process(cuobjdump_bin)
+		proc.set_work_folder(tmp_dir)
+		proc.set_args(ext_args)
+		proc.set_redirect_stdio()
+		proc.run()
+		proc.wait()
+		ext_code := proc.code
+		proc.close()
+		if ext_code != 0 {
+			_ = t_res.wait()
+			return error('cuobjdump --extract-elf failed (rc=${ext_code}) for ${abs_path}')
+		}
 		if ext_code == 0 {
 			entries := os.ls(tmp_dir) or { []string{} }
 			mut sized := []CubinSized{cap: entries.len}
@@ -941,7 +1399,22 @@ fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) 
 				sized.sort(a.size > b.size)
 				used_parallel_cubins = true
 				n_cpus := runtime.nr_cpus()
-				n_workers := if sized.len < n_cpus { sized.len } else { n_cpus }
+				hard_cap := if n_cpus > 2 { (n_cpus - 1) / 2 } else { 1 }
+				mut max_w := 2
+				if max_w > hard_cap {
+					max_w = hard_cap
+				}
+				env_raw := os.getenv('ESV_CUDA_INSPECT_JOBS').trim_space()
+				if env_raw.len > 0 {
+					env_j := env_raw.int()
+					if env_j > 0 && env_j.str() == env_raw {
+						max_w = if env_j < hard_cap { env_j } else { hard_cap }
+					}
+				}
+				if max_w < 1 {
+					max_w = 1
+				}
+				n_workers := if sized.len < max_w { sized.len } else { max_w }
 				mut buckets := [][]string{len: n_workers}
 				mut loads := []u64{len: n_workers}
 				for item in sized {
@@ -960,6 +1433,10 @@ fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) 
 				}
 				for h in handles {
 					wout := h.wait()
+					if wout.err_msg != '' {
+						_ = t_res.wait()
+						return error(wout.err_msg)
+					}
 					for a, _ in wout.meta.arches {
 						meta.arches[a] = true
 					}
@@ -984,10 +1461,23 @@ fn run_cuobjdump_inspect(path string, target_arch string, cuobjdump_bin string) 
 	if !used_parallel_cubins {
 		t_meta := spawn run_elf_meta_stream(cuobjdump_bin, abs_path, target_arch)
 		t_sass := spawn run_sass_stream(cuobjdump_bin, abs_path, target_arch)
-		meta = t_meta.wait()
-		sass = t_sass.wait()
+		meta_out := t_meta.wait()
+		sass_out := t_sass.wait()
+		if meta_out.err_msg != '' {
+			_ = t_res.wait()
+			return error(meta_out.err_msg)
+		}
+		if sass_out.err_msg != '' {
+			_ = t_res.wait()
+			return error(sass_out.err_msg)
+		}
+		meta = meta_out.state
+		sass = sass_out.state
 	}
 
-	res := t_res.wait()
-	return analyze_streams(path, target_arch, elf_info, res, meta, sass)
+	res_out := t_res.wait()
+	if res_out.err_msg != '' {
+		return error(res_out.err_msg)
+	}
+	return analyze_streams(path, target_arch, elf_info, res_out.state, meta, sass)
 }

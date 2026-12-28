@@ -131,8 +131,10 @@ struct DeterministicRng {
 static double max_abs_diff_f16(const std::vector<half>& got, const std::vector<double>& ref) {
     double m = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        double d = std::fabs(static_cast<double>(__half2float(got[i])) - ref[i]);
-        if (d > m) m = d;
+        double g = static_cast<double>(__half2float(got[i]));
+        if (!std::isfinite(g) || !std::isfinite(ref[i])) return INFINITY;
+        double d = std::fabs(g - ref[i]);
+        if (!(d <= m)) m = d;
     }
     return m;
 }
@@ -206,7 +208,9 @@ static bool test_compensated_bf16_pair_dot() {
     double rel_comp = std::sqrt(err_sq / ref_sq);
     double rel_plain = std::sqrt(plain_sq / ref_sq);
 
-    CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_out));
 
     bool ok = (rel_comp < 1e-5) && (rel_plain > 1e-2);
     std::printf("[compensated_bf16_pair_dot] compensated_rel=%.3e plain_bf16_sab_rel=%.3e -> %s\n",
@@ -244,7 +248,10 @@ static bool test_gpu_sort_verify_trie() {
     for (int b = 0; b < bsz; ++b) {
         const uint32_t* cb = h_cands.data() + b * N * K;
         std::vector<int> first(N * K);
-        struct Entry { uint64_t key; int node; };
+        struct Entry {
+            uint64_t key;
+            int node;
+        };
         std::vector<Entry> entries(N * K);
 
         for (int c = 0; c < N; ++c) {
@@ -342,8 +349,12 @@ static bool test_gpu_sort_verify_trie() {
     sab_mask[2] ^= 1ULL;
     bool sab_caught = (sab_mask != ref_mask);
 
-    CUDA_CHECK(cudaFree(d_roots)); CUDA_CHECK(cudaFree(d_cands)); CUDA_CHECK(cudaFree(d_tok));
-    CUDA_CHECK(cudaFree(d_par)); CUDA_CHECK(cudaFree(d_mask)); CUDA_CHECK(cudaFree(d_vc));
+    CUDA_CHECK(cudaFree(d_roots));
+    CUDA_CHECK(cudaFree(d_cands));
+    CUDA_CHECK(cudaFree(d_tok));
+    CUDA_CHECK(cudaFree(d_par));
+    CUDA_CHECK(cudaFree(d_mask));
+    CUDA_CHECK(cudaFree(d_vc));
 
     bool ok = exact && sab_caught;
     std::printf("[gpu_sort_verify_trie] exact_match=%d valid_cnt[0]=%d sab_caught=%d -> %s\n",
@@ -449,8 +460,12 @@ static bool test_fa2_bias_ssmax() {
     CUDA_CHECK(cudaMemcpy(got_sab.data(), d_o, got_sab.size() * sizeof(half), cudaMemcpyDeviceToHost));
     double err_sab = max_abs_diff_f16(got_sab, ref);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_v));
-    CUDA_CHECK(cudaFree(d_o)); CUDA_CHECK(cudaFree(d_bias)); CUDA_CHECK(cudaFree(d_sigma));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_v));
+    CUDA_CHECK(cudaFree(d_o));
+    CUDA_CHECK(cudaFree(d_bias));
+    CUDA_CHECK(cudaFree(d_sigma));
     CUDA_CHECK(cudaFree(d_orig)); CUDA_CHECK(cudaFree(d_kept));
 
     bool ok = (err < 2e-3) && (err_sab > 0.05);
@@ -579,7 +594,10 @@ static bool test_cumulant_hull_attn() {
     for (int b = 0; b < bsz; ++b) {
         for (int h = 0; h < hq; ++h) {
             int kvh = h / (hq / hkv);
-            struct Slot { double logit; const half* v; };
+            struct Slot {
+                double logit;
+                const half* v;
+            };
             std::vector<Slot> slots;
             for (int t = 0; t < n_raw; ++t) {
                 size_t off = ((b * n_raw + t) * hkv + kvh) * hd;
@@ -674,9 +692,12 @@ static bool test_cumulant_hull_attn() {
     int breakers = 0;
     double max_margin = -1e9;
     for (size_t i = 0; i < got_ps.size(); ++i) {
-        double excess = static_cast<double>(got_ps[i]) - max_member_score[i];
-        if (excess > max_margin) max_margin = excess;
-        if (excess > 5e-3) ++breakers;  // fp16 quantization margin
+        double p = static_cast<double>(got_ps[i]);
+        double excess = (!std::isfinite(p) || !std::isfinite(max_member_score[i]))
+            ? INFINITY
+            : (p - max_member_score[i]);
+        if (!(excess <= max_margin)) max_margin = excess;
+        if (!(excess <= 5e-3)) ++breakers;  // fp16 quantization margin
     }
 
     // Negative control: omit exclusion mask -> double-counts excluded blocks
@@ -689,12 +710,24 @@ static bool test_cumulant_hull_attn() {
     CUDA_CHECK(cudaMemcpy(got_sab.data(), d_out, got_sab.size() * sizeof(half), cudaMemcpyDeviceToHost));
     double err_sab = max_abs_diff_f16(got_sab, ref_out);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_kr)); CUDA_CHECK(cudaFree(d_vr));
-    CUDA_CHECK(cudaFree(d_km)); CUDA_CHECK(cudaFree(d_vm)); CUDA_CHECK(cudaFree(d_kp));
-    CUDA_CHECK(cudaFree(d_vp)); CUDA_CHECK(cudaFree(d_krel)); CUDA_CHECK(cudaFree(d_kdc));
-    CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_kvar)); CUDA_CHECK(cudaFree(d_neff));
-    CUDA_CHECK(cudaFree(d_pcos)); CUDA_CHECK(cudaFree(d_psin)); CUDA_CHECK(cudaFree(d_ccos));
-    CUDA_CHECK(cudaFree(d_csin)); CUDA_CHECK(cudaFree(d_pscores)); CUDA_CHECK(cudaFree(d_excl));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_kr));
+    CUDA_CHECK(cudaFree(d_vr));
+    CUDA_CHECK(cudaFree(d_km));
+    CUDA_CHECK(cudaFree(d_vm));
+    CUDA_CHECK(cudaFree(d_kp));
+    CUDA_CHECK(cudaFree(d_vp));
+    CUDA_CHECK(cudaFree(d_krel));
+    CUDA_CHECK(cudaFree(d_kdc));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_kvar));
+    CUDA_CHECK(cudaFree(d_neff));
+    CUDA_CHECK(cudaFree(d_pcos));
+    CUDA_CHECK(cudaFree(d_psin));
+    CUDA_CHECK(cudaFree(d_ccos));
+    CUDA_CHECK(cudaFree(d_csin));
+    CUDA_CHECK(cudaFree(d_pscores));
+    CUDA_CHECK(cudaFree(d_excl));
 
     bool ok = (err_out < 2e-3) && (breakers == 0) && (err_sab > 0.01);
     std::printf("[cumulant_hull_attn] attn_err=%.6f hull_breakers=%d max_excess=%.5f sab_noexcl=%.4f -> %s\n",
@@ -795,8 +828,12 @@ static bool test_ple_ngram_gather_and_swiglu_patch() {
         ok_ple = (err < 2e-3) && hist_ok && bad_guard;
         std::printf("[ple_ngram_gather_f16] max_err=%.6f hist_ok=%d guard=%d -> %s\n",
                     err, hist_ok ? 1 : 0, bad_guard ? 1 : 0, ok_ple ? "PASS" : "FAIL");
-        CUDA_CHECK(cudaFree(d_toks)); CUDA_CHECK(cudaFree(d_slots)); CUDA_CHECK(cudaFree(d_hist));
-        CUDA_CHECK(cudaFree(d_tbl)); CUDA_CHECK(cudaFree(d_off)); CUDA_CHECK(cudaFree(d_vsz));
+        CUDA_CHECK(cudaFree(d_toks));
+        CUDA_CHECK(cudaFree(d_slots));
+        CUDA_CHECK(cudaFree(d_hist));
+        CUDA_CHECK(cudaFree(d_tbl));
+        CUDA_CHECK(cudaFree(d_off));
+        CUDA_CHECK(cudaFree(d_vsz));
         CUDA_CHECK(cudaFree(d_mult)); CUDA_CHECK(cudaFree(d_out));
     }
 
@@ -851,7 +888,9 @@ static bool test_ple_ngram_gather_and_swiglu_patch() {
                     double ge = h_sg[ei] * gv + h_mix[ei] * uv;
                     double exp_v = h_sd[ei] * (ge / (1.0 + std::exp(-ge))) * uv;
                     half gh = __ushort_as_half(got_bits[off]);
-                    max_err = std::max(max_err, std::fabs((double)__half2float(gh) - exp_v));
+                    double gv_out = (double)__half2float(gh);
+                    double d = (!std::isfinite(gv_out) || !std::isfinite(exp_v)) ? INFINITY : std::fabs(gv_out - exp_v);
+                    if (!(d <= max_err)) max_err = d;
                 }
             }
         }
@@ -860,8 +899,12 @@ static bool test_ple_ngram_gather_and_swiglu_patch() {
         ok_sw = (max_err < 3e-3) && (untouched_bad == 0) && bad_guard;
         std::printf("[swiglu_ephemeral_patch_f16] max_err=%.6f untouched_bad=%d guard=%d -> %s\n",
                     max_err, untouched_bad, bad_guard ? 1 : 0, ok_sw ? "PASS" : "FAIL");
-        CUDA_CHECK(cudaFree(d_g)); CUDA_CHECK(cudaFree(d_u)); CUDA_CHECK(cudaFree(d_o));
-        CUDA_CHECK(cudaFree(d_idx)); CUDA_CHECK(cudaFree(d_sg)); CUDA_CHECK(cudaFree(d_mix));
+        CUDA_CHECK(cudaFree(d_g));
+        CUDA_CHECK(cudaFree(d_u));
+        CUDA_CHECK(cudaFree(d_o));
+        CUDA_CHECK(cudaFree(d_idx));
+        CUDA_CHECK(cudaFree(d_sg));
+        CUDA_CHECK(cudaFree(d_mix));
         CUDA_CHECK(cudaFree(d_sd));
     }
     return ok_ple && ok_sw;

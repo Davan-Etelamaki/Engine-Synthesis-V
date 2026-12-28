@@ -60,6 +60,10 @@ fn (mut s ResponseStateStore) compact_order_unlocked() {
 	if s.order_head < 64 && s.order_head * 2 < s.order.len {
 		return
 	}
+	s.compact_order_force_unlocked()
+}
+
+fn (mut s ResponseStateStore) compact_order_force_unlocked() {
 	mut compacted := []string{cap: s.order.len - s.order_head}
 	mut new_pos := map[string]int{}
 	for i := s.order_head; i < s.order.len; i++ {
@@ -69,7 +73,11 @@ fn (mut s ResponseStateStore) compact_order_unlocked() {
 			compacted << k
 		}
 	}
-	s.order = compacted
+	if compacted.len == 0 {
+		s.order.clear()
+	} else {
+		s.order = compacted
+	}
 	s.order_pos = new_pos
 	s.order_head = 0
 }
@@ -109,7 +117,10 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 		}
 		break
 	}
-	limit := if s.max_entries > 0 { s.max_entries } else { 2048 }
+	if s.max_entries <= 0 {
+		s.max_entries = 2048
+	}
+	limit := s.max_entries
 	max_b := if s.max_bytes > 0 { s.max_bytes } else { resp_store_default_max_bytes }
 	for s.entries.len > limit || (s.total_bytes > max_b && s.entries.len > 1) {
 		if s.order_head >= s.order.len {
@@ -149,9 +160,17 @@ pub fn (mut s ResponseStateStore) put(rec &StoredResponse) {
 		s.remove_order_unlocked(rec.id)
 	}
 	s.entries[rec.id] = *rec
+	s.total_bytes += estimate_stored_response_bytes(rec)
+	s.evict_unlocked(now_sec)
+	if s.max_entries <= 0 {
+		s.max_entries = 2048
+	}
+	limit := s.max_entries
+	if s.order.len >= limit * 2 {
+		s.compact_order_force_unlocked()
+	}
 	s.order_pos[rec.id] = s.order.len
 	s.order << rec.id
-	s.total_bytes += estimate_stored_response_bytes(rec)
 	s.evict_unlocked(now_sec)
 }
 

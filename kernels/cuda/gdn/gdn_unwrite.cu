@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "gdn_pingpong_b2_internal.cuh"
 #include "../common/es_pdl.cuh"
 
 namespace {
@@ -218,4 +219,81 @@ extern "C" int es_gdn_unwrite_apply_f16(
         return (int)ES_ERR_CUDA;
     }
     return (int)ES_OK;
+}
+
+namespace {
+
+__global__ void gdn_pingpong_b2_kernel(
+    const float* src_m0,
+    float* dst_m1,
+    float* dst_m2,
+    const float* q0,
+    const float* k0,
+    const float* v0,
+    const float* q1,
+    const float* k1,
+    const float* v1,
+    const float* decay0,
+    const float* beta0,
+    const float* decay1,
+    const float* beta1,
+    float* out_y0,
+    float* out_y1,
+    int32_t* done_flags,
+    int32_t num_heads,
+    int32_t dim)
+{
+    es_gdn_pp::gdn_pp_b2_cta_body(
+        src_m0, dst_m1, dst_m2, q0, k0, v0, q1, k1, v1,
+        decay0, beta0, decay1, beta1, out_y0, out_y1, done_flags,
+        num_heads, dim,
+        static_cast<int32_t>(blockIdx.x),
+        static_cast<int32_t>(blockIdx.y),
+        static_cast<int32_t>(threadIdx.x));
+}
+
+}  // namespace
+
+extern "C" es_status_t es_gdn_pingpong_b2_f32(
+    const float* src_m0,
+    float* dst_m1,
+    float* dst_m2,
+    const float* q0,
+    const float* k0,
+    const float* v0,
+    const float* q1,
+    const float* k1,
+    const float* v1,
+    const float* decay0,
+    const float* beta0,
+    const float* decay1,
+    const float* beta1,
+    float* out_y0,
+    float* out_y1,
+    int32_t num_heads,
+    int32_t dim,
+    es_stream_t stream)
+{
+    if (!src_m0 || !dst_m1 || !dst_m2 || !q0 || !k0 || !v0 || !q1 || !k1 || !v1 ||
+        !decay0 || !beta0 || !decay1 || !beta1 || !out_y0 || !out_y1 ||
+        num_heads <= 0 || num_heads > 65535 || dim <= 0 || (dim & 1) != 0 || dim > 128) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const size_t smem_bytes = static_cast<size_t>(dim / 2) * static_cast<size_t>(dim) * sizeof(float);
+    if (smem_bytes > 48u * 1024u) {
+        return ES_ERR_INVALID_ARG;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    int32_t* done_flags = es_gdn_pp::acquire_pingpong_done_scratch(
+        static_cast<size_t>(num_heads), cu_stream);
+    if (!done_flags) {
+        return ES_ERR_CUDA;
+    }
+    if (cudaMemsetAsync(done_flags, 0, static_cast<size_t>(num_heads) * sizeof(int32_t), cu_stream) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+    gdn_pingpong_b2_kernel<<<dim3(static_cast<uint32_t>(num_heads), 2u), static_cast<uint32_t>(dim / 2), smem_bytes, cu_stream>>>(
+        src_m0, dst_m1, dst_m2, q0, k0, v0, q1, k1, v1,
+        decay0, beta0, decay1, beta1, out_y0, out_y1, done_flags, num_heads, dim);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }

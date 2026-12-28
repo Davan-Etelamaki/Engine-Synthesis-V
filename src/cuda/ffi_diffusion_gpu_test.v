@@ -86,7 +86,7 @@ fn test_diff_check_finite_bf16_gpu() {
 		// Clean buffer must report zero non-finite elements.
 		diff_h2d(d_x, h_vals.data, u64(n * 2), stream)
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
-		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		mut h_cnt := int(-1)
 		diff_device_to_host(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 0
@@ -96,7 +96,7 @@ fn test_diff_check_finite_bf16_gpu() {
 		h_vals[42] = u16(0x7f80)
 		diff_h2d(d_x, h_vals.data, u64(n * 2), stream)
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
-		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16(d_x, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		diff_device_to_host(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 2
 	}
@@ -143,28 +143,28 @@ fn test_diff_check_finite_bf16_accum_gpu() {
 		diff_h2d(d_infs, h_infs.data, u64(n * 2), stream)
 
 		// Invalid-arg guard must reject n <= 0.
-		assert diff_check_finite_bf16_accum(d_clean, 0, unsafe { &int(d_cnt) }, stream) != 0
+		assert diff_check_finite_bf16_accum(d_clean, 0, unsafe { &i32(d_cnt) }, stream) != 0
 
 		// Stepwise accumulation: clean -> 0, +3 NaNs -> 3, +2 Infs -> 5.
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
-		assert diff_check_finite_bf16_accum(d_clean, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_clean, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		mut h_cnt := int(-1)
 		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 0
 
-		assert diff_check_finite_bf16_accum(d_nans, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_nans, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 3
 
-		assert diff_check_finite_bf16_accum(d_infs, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_infs, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 5
 
 		// Single-sync deferred batch: zero once, launch clean + 3 NaNs + 2 Infs, read once -> 5.
 		assert memset_async(d_cnt, 0, u64(sizeof(int)), stream) == 0
-		assert diff_check_finite_bf16_accum(d_clean, i64(n), unsafe { &int(d_cnt) }, stream) == 0
-		assert diff_check_finite_bf16_accum(d_nans, i64(n), unsafe { &int(d_cnt) }, stream) == 0
-		assert diff_check_finite_bf16_accum(d_infs, i64(n), unsafe { &int(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_clean, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_nans, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
+		assert diff_check_finite_bf16_accum(d_infs, i64(n), unsafe { &i32(d_cnt) }, stream) == 0
 		h_cnt = -1
 		diff_d2h(&h_cnt, d_cnt, u64(sizeof(int)), stream)
 		assert h_cnt == 5
@@ -398,7 +398,7 @@ fn test_diff_dit_ops_gpu() {
 		diff_h2d(d_qk, h_qk.data, u64(qk_elems * 2), stream)
 		diff_h2d(d_pos, h_pos_zero.data, u64(seq_len * 3) * u64(sizeof(i32)), stream)
 		assert unsafe {
-			diff_mrope_3d_bf16(d_qk, &int(d_pos), seq_len, num_heads, head_dim, 4, 6, 6,
+			diff_mrope_3d_bf16(d_qk, &i32(d_pos), seq_len, num_heads, head_dim, 4, 6, 6,
 				10000.0, stream)
 		} == 0
 		mut h_qk_id := []u16{len: qk_elems}
@@ -410,7 +410,7 @@ fn test_diff_dit_ops_gpu() {
 		diff_h2d(d_qk, h_qk.data, u64(qk_elems * 2), stream)
 		diff_h2d(d_pos, h_pos_nz.data, u64(seq_len * 3) * u64(sizeof(i32)), stream)
 		assert unsafe {
-			diff_mrope_3d_bf16(d_qk, &int(d_pos), seq_len, num_heads, head_dim, 4, 6, 6,
+			diff_mrope_3d_bf16(d_qk, &i32(d_pos), seq_len, num_heads, head_dim, 4, 6, 6,
 				10000.0, stream)
 		} == 0
 		mut h_qk_rot := []u16{len: qk_elems}
@@ -803,11 +803,11 @@ fn test_diff_new_ops_gpu() {
 		diff_h2d(d_qk, h_qk.data, u64(qk_elems * 2), stream)
 		diff_h2d(d_pos, h_pos0.data, u64(seq_len * 4) * u64(sizeof(i32)), stream)
 		assert unsafe {
-			diff_mrope_4d_bf16(d_qk, &int(d_pos), seq_len, num_heads, head_dim, 3, 5, 4,
+			diff_mrope_4d_bf16(d_qk, &i32(d_pos), seq_len, num_heads, head_dim, 3, 5, 4,
 				4, 10000.0, stream)
 		} != 0
 		assert unsafe {
-			diff_mrope_4d_bf16(d_qk, &int(d_pos), seq_len, num_heads, head_dim, 4, 4, 4,
+			diff_mrope_4d_bf16(d_qk, &i32(d_pos), seq_len, num_heads, head_dim, 4, 4, 4,
 				4, 10000.0, stream)
 		} == 0
 		mut h_qk_id := []u16{len: qk_elems}
@@ -818,7 +818,7 @@ fn test_diff_new_ops_gpu() {
 		diff_h2d(d_qk, h_qk.data, u64(qk_elems * 2), stream)
 		diff_h2d(d_pos, h_pos_nz.data, u64(seq_len * 4) * u64(sizeof(i32)), stream)
 		assert unsafe {
-			diff_mrope_4d_bf16(d_qk, &int(d_pos), seq_len, num_heads, head_dim, 4, 4, 4,
+			diff_mrope_4d_bf16(d_qk, &i32(d_pos), seq_len, num_heads, head_dim, 4, 4, 4,
 				4, 10000.0, stream)
 		} == 0
 		mut h_qk_rot := []u16{len: qk_elems}
@@ -933,7 +933,7 @@ fn test_diff_extended_graph_and_interleaved_mrope_gpu() {
 		d_ids := diff_alloc_dev(u64(h_ids.len) * u64(sizeof(i32)))
 		defer { free_device(d_ids) }
 		diff_h2d(d_ids, h_ids.data, u64(h_ids.len) * u64(sizeof(i32)), stream)
-		assert unsafe { diff_embed_lookup_bf16(&int(d_ids), d_x, d_out, 2, dim, 2, stream) } == 0
+		assert unsafe { diff_embed_lookup_bf16(&i32(d_ids), d_x, d_out, 2, dim, 2, stream) } == 0
 		diff_d2h(h_out.data, d_out, u64(n * 2), stream)
 		assert h_out[0] == h_x[4] && h_out[4] == h_x[0]
 
@@ -986,7 +986,7 @@ fn test_diff_extended_graph_and_interleaved_mrope_gpu() {
 		diff_h2d(d_p4, hp4.data, u64(hp4.len) * u64(sizeof(i32)), stream)
 
 		diff_h2d(d_qr, h_qr.data, u64(rn * 2), stream)
-		assert unsafe { diff_mrope_3d_interleaved_bf16(d_qr, &int(d_p3), seq_r, 1, hd_r, 2, 2, 4, 10000.0, stream) } == 0
+		assert unsafe { diff_mrope_3d_interleaved_bf16(d_qr, &i32(d_p3), seq_r, 1, hd_r, 2, 2, 4, 10000.0, stream) } == 0
 		mut h_r3 := []u16{len: rn}
 		diff_d2h(h_r3.data, d_qr, u64(rn * 2), stream)
 		diff_assert_all_finite_u16_bf16(h_r3)
@@ -998,7 +998,7 @@ fn test_diff_extended_graph_and_interleaved_mrope_gpu() {
 		assert math.abs(f64(diff_bf16_bits_to_f32(h_r3[9])) - (x0 * math.sin(1.0) + x1 * math.cos(1.0))) < 0.03
 
 		diff_h2d(d_qr, h_qr.data, u64(rn * 2), stream)
-		assert unsafe { diff_mrope_4d_interleaved_bf16(d_qr, &int(d_p4), seq_r, 1, hd_r, 2, 2, 2, 2, 10000.0, stream) } == 0
+		assert unsafe { diff_mrope_4d_interleaved_bf16(d_qr, &i32(d_p4), seq_r, 1, hd_r, 2, 2, 2, 2, 10000.0, stream) } == 0
 		mut h_r4 := []u16{len: rn}
 		diff_d2h(h_r4.data, d_qr, u64(rn * 2), stream)
 		diff_assert_all_finite_u16_bf16(h_r4)

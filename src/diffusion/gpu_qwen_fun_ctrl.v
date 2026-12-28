@@ -79,6 +79,24 @@ pub fn validate_qwen21_fun_controlnet_header(hdr &SafetensorsHeader) ! {
 		&& 'control_blocks.0.after_proj.trellis' !in hdr.tensors {
 		return error('Qwen-Image 2.1 Fun-ControlNet missing control_blocks.0.after_proj')
 	}
+	req_block_subs := ['attn.to_q', 'attn.to_k', 'attn.to_v', 'attn.to_out.0', 'img_mlp.gate_layer',
+		'img_mlp.proj', 'img_mlp.out']
+	for sub in req_block_subs {
+		k_w := 'control_blocks.0.${sub}.weight'
+		k_t := 'control_blocks.0.${sub}.trellis'
+		if k_w !in hdr.tensors && k_t !in hdr.tensors {
+			return error('Qwen-Image 2.1 Fun-ControlNet missing required control_blocks.0.${sub}')
+		}
+	}
+}
+
+fn qwen21_fun_has_after_proj(w &GpuModelWeights, k int) bool {
+	return 'control_blocks.${k}.after_proj.weight' in w.dense_tensors
+		|| 'control_blocks.${k}.after_proj' in w.exl3_layers
+}
+
+fn qwen21_fun_after_proj_key(k int) string {
+	return 'control_blocks.${k}.after_proj'
 }
 
 // count_qwen21_fun_control_blocks counts contiguous control_blocks.{k} entries
@@ -89,9 +107,7 @@ pub fn count_qwen21_fun_control_blocks(w &GpuModelWeights) int {
 	}
 	mut k := 0
 	for k < 64 {
-		has_after := 'control_blocks.${k}.after_proj.weight' in w.dense_tensors
-			|| 'control_blocks.${k}.after_proj' in w.exl3_layers
-		if !has_after {
+		if !qwen21_fun_has_after_proj(w, k) {
 			break
 		}
 		k++
@@ -318,9 +334,13 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt GpuQwenImage
 				free_gpu_weights(mut loaded)
 				return error('resolve_live_qwen_controlnet: stream_synchronize before swap failed rc=${rc_sync}')
 			}
-			free_gpu_weights(mut rt.controlnet_weights)
+			if rt.controlnet_weights != unsafe { nil } {
+				mut old_cn := unsafe { rt.controlnet_weights }
+				free_gpu_weights(mut old_cn)
+				rt.controlnet_weights = unsafe { nil }
+			}
 		}
-		rt.controlnet_weights = loaded
+		rt.controlnet_weights = box_gpu_weights(mut loaded)
 		rt.has_controlnet = true
 		rt.controlnet_cache_key = cache_key
 		return true
@@ -334,7 +354,7 @@ pub fn resolve_live_qwen_controlnet(mut eng DiffusionEngine, mut rt GpuQwenImage
 fn run_qwen_wired_generate(mut eng DiffusionEngine, mut active_rt GpuQwenImageRuntime, model_name string, arch DiffusionArch, plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage) !EncodedImage {
 	_ = model_name
 	loras_by_key, loras_flat, overlays, lora_epoch, emb_patch := resolve_live_lora_and_adapters(mut eng,
-		plan, arch, &active_rt.dit_weights, active_rt.stream)!
+		plan, arch, active_rt.dit_weights, active_rt.stream)!
 	defer {
 		restore_and_free_lycoris_overlays(mut active_rt.dit_weights, overlays, active_rt.stream)
 		free_live_gpu_lora_temps(loras_flat, active_rt.stream)
@@ -560,6 +580,7 @@ fn qwen21_fun_forward_control(mut cn_w GpuModelWeights, mut tc QwenDitTensorCach
 
 	// 4. Run parallel control blocks 0..num_blocks-1 and emit after_proj image hints.
 	mut layer_hints := []voidptr{len: cfg.num_layers, init: unsafe { nil }}
+	mut after_keys := []string{len: 1}
 	for k := 0; k < num_blocks; k++ {
 		if k >= ctrl_layers.len {
 			break
@@ -570,7 +591,8 @@ fn qwen21_fun_forward_control(mut cn_w GpuModelWeights, mut tc QwenDitTensorCach
 			gate_mlp, d_joint_pos, cond_len, total_len, attn_backend, use_hadamard, loras, stream)!
 		// Run after_proj only on image tokens [cond_len..total_len) to save cond_len rows of VRAM & compute.
 		d_hint_img := qwen_dit_arena_bf16(mut scope, i64(img_len) * i64(h))!
-		qwen_dit_linear_bf16(mut cn_w, mut tc, ['control_blocks.${k}.after_proj'],
+		after_keys[0] = qwen21_fun_after_proj_key(k)
+		qwen_dit_linear_bf16(mut cn_w, mut tc, after_keys,
 			gpu_ptr_add(d_c_cur, pref_bytes), d_hint_img, img_len, h, h, loras, stream)!
 		layer_hints[target_l] = d_hint_img
 	}

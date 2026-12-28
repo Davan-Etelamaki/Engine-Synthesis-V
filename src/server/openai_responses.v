@@ -10,14 +10,31 @@ import sync
 import time
 import tokenizer
 
+const responses_meta_max_entries = 2048
+
 @[heap]
 struct ResponsesMetadataStore {
 mut:
-	mu   sync.Mutex
-	meta map[string]string
+	mu    sync.Mutex
+	meta  map[string]string
+	order []string
 }
 
 const g_responses_meta_store = &ResponsesMetadataStore{}
+
+fn responses_meta_touch_locked(mut st ResponsesMetadataStore, id string) {
+	mut idx := -1
+	for i, k in st.order {
+		if k == id {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		st.order.delete(idx)
+	}
+	st.order << id
+}
 
 fn responses_meta_put(id string, meta_json string) {
 	if id.len == 0 {
@@ -25,17 +42,26 @@ fn responses_meta_put(id string, meta_json string) {
 	}
 	mut st := unsafe { g_responses_meta_store }
 	st.mu.@lock()
-	if st.meta.len >= 2048 {
-		st.meta.clear()
+	if id !in st.meta {
+		for st.meta.len >= responses_meta_max_entries && st.order.len > 0 {
+			oldest := st.order[0]
+			st.order.delete(0)
+			st.meta.delete(oldest)
+		}
 	}
 	st.meta[id] = if meta_json.len > 0 { meta_json } else { '{}' }
+	responses_meta_touch_locked(mut st, id)
 	st.mu.unlock()
 }
 
 fn responses_meta_get(id string) string {
 	mut st := unsafe { g_responses_meta_store }
 	st.mu.@lock()
-	v := st.meta[id] or { '{}' }
+	v := st.meta[id] or {
+		st.mu.unlock()
+		return '{}'
+	}
+	responses_meta_touch_locked(mut st, id)
 	st.mu.unlock()
 	return v
 }
@@ -44,6 +70,12 @@ fn responses_meta_delete(id string) {
 	mut st := unsafe { g_responses_meta_store }
 	st.mu.@lock()
 	st.meta.delete(id)
+	for i := 0; i < st.order.len; i++ {
+		if st.order[i] == id {
+			st.order.delete(i)
+			break
+		}
+	}
 	st.mu.unlock()
 }
 
@@ -72,9 +104,14 @@ struct PreparedResponsesRequest {
 	response_format_json        string
 	prompt                      string
 	loop_dec                    cognition.LoopDecision
-	metadata_json               string = '{}'
+	metadata_json                string = '{}'
+	truncation                   string = 'disabled'
+	service_tier                 string = 'default'
+	stream_options_include_usage bool
+	safety_identifier            string
+	prompt_cache_retention       string
 mut:
-	fwd_extras                  RequestForwardExtras
+	fwd_extras RequestForwardExtras
 }
 
 fn responses_err(status http.Status, msg string, etype string, param string, code string) http.Response {
@@ -82,7 +119,13 @@ fn responses_err(status http.Status, msg string, etype string, param string, cod
 	if param.len > 0 {
 		pb = jstr(param)
 	}
-	return json_resp(status, '{"error":{"message":${jstr(msg)},"type":${jstr(etype)},"param":${pb},"code":${jstr(code)}}}')
+	mut resp := json_resp(status, '{"error":{"message":${jstr(msg)},"type":${jstr(etype)},"param":${pb},"code":${jstr(code)}}}')
+	if status == .too_many_requests {
+		resp.header.set(.retry_after, '2')
+	} else if status == .service_unavailable {
+		resp.header.set(.retry_after, '1')
+	}
+	return resp
 }
 
 fn responses_err_from(err_str string, fallback_param string) http.Response {
@@ -99,7 +142,38 @@ fn responses_err_from(err_str string, fallback_param string) http.Response {
 }
 
 fn resp_usage_json(prompt_toks int, comp_toks int, reasoning_toks int, cached_toks int) string {
-	return '{"input_tokens":${prompt_toks},"input_tokens_details":{"cached_tokens":${cached_toks}},"prompt_tokens_details":{"cached_tokens":${cached_toks}},"output_tokens":${comp_toks},"output_tokens_details":{"reasoning_tokens":${reasoning_toks}},"total_tokens":${prompt_toks + comp_toks}}'
+	return resp_usage_json_with_cache_write(prompt_toks, comp_toks, reasoning_toks, cached_toks, 0)
+}
+
+fn resp_usage_json_with_cache_write(prompt_toks int, comp_toks int, reasoning_toks int, cached_toks int, cache_write_toks int) string {
+	cw := if cache_write_toks > 0 { cache_write_toks } else { 0 }
+	return '{"input_tokens":${prompt_toks},"input_tokens_details":{"cached_tokens":${cached_toks},"cache_write_tokens":${cw}},"prompt_tokens_details":{"cached_tokens":${cached_toks}},"output_tokens":${comp_toks},"output_tokens_details":{"reasoning_tokens":${reasoning_toks}},"total_tokens":${prompt_toks + comp_toks}}'
+}
+
+fn responses_turn_state_token(resp_id string) string {
+	return 'ts_' + sha256.sum256('turn_state:${resp_id}'.bytes()).hex()[..16]
+}
+
+fn (mut h Handler) apply_responses_parity_headers(mut resp http.Response, resp_id string, reasoning_included bool) {
+	header_add_custom_logged(mut resp.header, 'x-esv-turn-state', responses_turn_state_token(resp_id))
+	header_add_custom_logged(mut resp.header, 'x-reasoning-included', if reasoning_included {
+		'true'
+	} else {
+		'false'
+	})
+	h.metrics.mu.@lock()
+	active := h.metrics.active_jobs
+	h.metrics.mu.unlock()
+	cfg := h.cfg_store.snapshot()
+	max_b := if cfg.max_batch_size > 0 { cfg.max_batch_size } else { 1 }
+	mut pct := active * 100 / max_b
+	if pct > 100 {
+		pct = 100
+	}
+	header_add_custom_logged(mut resp.header, 'x-esv-primary-used-percent', '${pct}')
+	header_add_custom_logged(mut resp.header, 'x-esv-primary-window-minutes', '1')
+	header_add_custom_logged(mut resp.header, 'x-esv-secondary-used-percent', '${pct}')
+	header_add_custom_logged(mut resp.header, 'x-esv-secondary-window-minutes', '60')
 }
 
 fn resp_reasoning_item_json_enc(rs_id string, status string, text string, enc_content string) string {
@@ -110,6 +184,114 @@ fn resp_reasoning_item_json_enc(rs_id string, status string, text string, enc_co
 
 fn resp_item_json(msg_id string, status string, text string) string {
 	return resp_item_json_with_logprobs(msg_id, status, text, '')
+}
+
+fn response_format_requires_json_schema(rf_json string) (bool, bool) {
+	trimmed := rf_json.trim_space()
+	if trimmed.len == 0 {
+		return false, false
+	}
+	rf_map := decode_json_object(trimmed) or {
+		eprintln('[engine-synthesis] warn=response_format_decode_failed err=${err}')
+		return true, true
+	}
+	rf_type := (rf_map['type'] or { json2.Any('') }).str().to_lower()
+	if rf_type == 'json_schema' || 'json_schema' in rf_map || 'properties' in rf_map {
+		return true, false
+	}
+	return false, false
+}
+
+fn validate_structured_json_schema_response(rf_json string, output_text string, vocab_strs []string) bool {
+	rf_map := decode_json_object(rf_json) or {
+		eprintln('[engine-synthesis] warn=json_schema_rf_decode_failed err=${err}')
+		return false
+	}
+	mut schema_json := ''
+	if js_any := rf_map['json_schema'] {
+		if js_any !is map[string]json2.Any {
+			return false
+		}
+		js_map := js_any.as_map()
+		s_any := js_map['schema'] or { return false }
+		schema_json = s_any.json_str()
+	} else if s_any := rf_map['schema'] {
+		if s_any !is map[string]json2.Any {
+			return false
+		}
+		schema_json = s_any.json_str()
+	} else if 'properties' in rf_map {
+		schema_json = rf_json
+	}
+	if schema_json.trim_space().len == 0 {
+		return false
+	}
+	if g := cognition.compile_json_schema_to_gbnf(schema_json) {
+		if g.rules.len == 0 {
+			return false
+		}
+	} else {
+		return false
+	}
+	mut la := cognition.new_json_schema_lookahead(schema_json, false) or {
+		eprintln('[engine-synthesis] warn=json_schema_lookahead_init_failed err=${err}')
+		return false
+	}
+	if vocab_strs.len > 0 {
+		forced := la.next_forced_tokens(vocab_strs, 4)
+		if forced.len > 0 {
+			if la.preview_draft(forced, vocab_strs) < 0 {
+				return false
+			}
+		}
+		mask := la.pda.build_allowed_bitmask(vocab_strs)
+		if mask.len == 0 {
+			return false
+		}
+	}
+	trimmed := output_text.trim_space()
+	fb := la.pda.forced_bytes(16)
+	if fb.len > 0 && !trimmed.starts_with(fb.bytestr()) {
+		return false
+	}
+	if !la.pda.feed_text(trimmed) {
+		return false
+	}
+	if !la.pda.validate_complete_json() {
+		return false
+	}
+	// Enforce JSON Schema string "pattern" constraints via cognition.regex_matches_pattern.
+	if schema_map := decode_json_object(schema_json) {
+		if props_any := schema_map['properties'] {
+			if props_any is map[string]json2.Any {
+				if out_map := decode_json_object(trimmed) {
+					for pname, pspec_any in props_any.as_map() {
+						if pspec_any !is map[string]json2.Any {
+							continue
+						}
+						pmap := pspec_any.as_map()
+						pat_any := pmap['pattern'] or { continue }
+						pat_str := pat_any.str()
+						if pat_str.len == 0 {
+							continue
+						}
+						val_any := out_map[pname] or { continue }
+						if val_any !is string {
+							return false
+						}
+						matched := cognition.regex_matches_pattern(pat_str, val_any.str()) or {
+							eprintln('[engine-synthesis] warn=json_schema_pattern_compile_failed field=${pname} err=${err}')
+							return false
+						}
+						if !matched {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 fn resp_item_json_with_logprobs(msg_id string, status string, text string, logprobs_json string) string {
@@ -142,6 +324,34 @@ fn resp_object_json(id string, created i64, srv_model string, status string, inc
 }
 
 fn resp_object_json_with_meta(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, output_json string, output_text string, usage_json string, prev_id string, store_flag bool, metadata_json string) string {
+	return resp_object_json_with_meta_code(id, created, srv_model, status, inc_reason, err_msg,
+		if err_msg.len > 0 { 'internal_error' } else { '' }, output_json, output_text, usage_json,
+		prev_id, store_flag, metadata_json)
+}
+
+fn resp_object_json_with_opts(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, err_code string, output_json string, output_text string, usage_json string, prev_id string, store_flag bool, metadata_json string, truncation string, service_tier string, safety_identifier string, prompt_cache_retention string) string {
+	base := resp_object_json_with_meta_code(id, created, srv_model, status, inc_reason, err_msg,
+		err_code, output_json, output_text, usage_json, prev_id, store_flag, metadata_json)
+	if !base.ends_with('}') {
+		return base
+	}
+	mut extra := strings.new_builder(128)
+	if truncation.len > 0 {
+		extra.write_string(',"truncation":${jstr(truncation)}')
+	}
+	if service_tier.len > 0 {
+		extra.write_string(',"service_tier":${jstr(service_tier)}')
+	}
+	if safety_identifier.len > 0 {
+		extra.write_string(',"safety_identifier":${jstr(safety_identifier)}')
+	}
+	if prompt_cache_retention.len > 0 {
+		extra.write_string(',"prompt_cache_retention":${jstr(prompt_cache_retention)}')
+	}
+	return '${base[..base.len - 1]}${extra.str()}}'
+}
+
+fn resp_object_json_with_meta_code(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, err_code string, output_json string, output_text string, usage_json string, prev_id string, store_flag bool, metadata_json string) string {
 	mut sb := strings.new_builder(512)
 	prev_val := if prev_id.len > 0 { jstr(prev_id) } else { 'null' }
 	meta_val := if metadata_json.len > 0 { metadata_json } else { '{}' }
@@ -150,7 +360,8 @@ fn resp_object_json_with_meta(id string, created i64, srv_model string, status s
 		sb.write_string(',"incomplete_details":{"reason":${jstr(inc_reason)}}')
 	}
 	if err_msg.len > 0 {
-		sb.write_string(',"error":{"type":"error","message":${jstr(err_msg)}}')
+		code_val := if err_code.len > 0 { err_code } else { 'internal_error' }
+		sb.write_string(',"error":{"type":"error","code":${jstr(code_val)},"message":${jstr(err_msg)}}')
 	}
 	sb.write_string(',"output":[${output_json}],"output_text":${jstr(output_text)}')
 	if usage_json.len > 0 {
@@ -164,18 +375,20 @@ fn sse_named_event(mut sb strings.Builder, event string, data string) {
 	sb.write_string('event: ${event}\ndata: ${data}\n\n')
 }
 
+const responses_max_tool_calls = 256
+
 @[heap]
 struct ResponsesStreamState {
 mut:
-	seq_num             int
-	output_index        int
-	active_type         string
-	active_id           string
-	active_sb           strings.Builder = strings.new_builder(128)
-	reasoning_sb        strings.Builder = strings.new_builder(128)
-	text_sb             strings.Builder = strings.new_builder(256)
-	tool_calls          []tokenizer.ChatToolCall
-	completed_items     []string
+	seq_num                     int
+	output_index                int
+	active_type                 string
+	active_id                   string
+	active_sb                   strings.Builder = strings.new_builder(128)
+	reasoning_sb                strings.Builder = strings.new_builder(128)
+	text_sb                     strings.Builder = strings.new_builder(256)
+	tool_calls                  []tokenizer.ChatToolCall
+	completed_items             []string
 	has_message_or_tool         bool
 	started                     bool
 	write_ok                    bool = true
@@ -274,6 +487,15 @@ fn (mut st ResponsesStreamState) emit_delta_now(send_event fn (string, string) b
 		st.write_ok = false
 		return false
 	}
+	if kind == 'reasoning' {
+		rt_sn := st.seq_num
+		st.seq_num++
+		rt_payload := '{"type":"response.reasoning_text.delta","sequence_number":${rt_sn},"item_id":${jstr(id)},"output_index":${idx},"content_index":0,"delta":${jstr(chunk)}}'
+		if !send_event('response.reasoning_text.delta', rt_payload) {
+			st.write_ok = false
+			return false
+		}
+	}
 	return true
 }
 
@@ -303,21 +525,37 @@ fn (mut st ResponsesStreamState) emit_delta(send_event fn (string, string) bool,
 fn (mut st ResponsesStreamState) close_active_item(send_event fn (string, string) bool, item_status string) bool {
 	if st.active_type == 'reasoning' {
 		txt, idx, aid := st.active_sb.str(), st.output_index, st.active_id
-		if !st.emit(send_event, 'response.reasoning_summary_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"text":${jstr(txt)}') { return false }
-		if !st.emit(send_event, 'response.reasoning_summary_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":${jstr(txt)}}') { return false }
-		enc_c := if st.include_encrypted_reasoning && txt.len > 0 { sign_compaction_summary(st.compaction_secret, txt) } else { '' }
+		if !st.emit(send_event, 'response.reasoning_summary_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"text":${jstr(txt)}') {
+			return false
+		}
+		if !st.emit(send_event, 'response.reasoning_summary_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":${jstr(txt)}}') {
+			return false
+		}
+		enc_c := if st.include_encrypted_reasoning && txt.len > 0 {
+			sign_compaction_summary(st.compaction_secret, txt)
+		} else {
+			''
+		}
 		item_json := resp_reasoning_item_json_enc(aid, item_status, txt, enc_c)
-		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') { return false }
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') {
+			return false
+		}
 		st.completed_items << item_json
 		st.output_index++
 		st.active_type, st.active_id, st.active_sb = '', '', strings.new_builder(128)
 	}
 	if st.active_type == 'message' {
 		txt, idx, aid := st.active_sb.str(), st.output_index, st.active_id
-		if !st.emit(send_event, 'response.output_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') { return false }
-		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":${jstr(txt)},"annotations":[]}') { return false }
+		if !st.emit(send_event, 'response.output_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') {
+			return false
+		}
+		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":${jstr(txt)},"annotations":[]}') {
+			return false
+		}
 		item_json := resp_item_json(aid, item_status, txt)
-		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') { return false }
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') {
+			return false
+		}
 		st.completed_items << item_json
 		st.output_index++
 		st.active_type, st.active_id, st.active_sb = '', '', strings.new_builder(128)
@@ -345,7 +583,7 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 
 	on_start := fn [mut st, send_event, resp_id, created, prep] (_prompt_toks int) bool {
 		st.started = true
-		in_prog := resp_object_json(resp_id, created, prep.model_name, 'in_progress', '', '', '', '', '', prep.previous_response_id, prep.store_flag)
+		in_prog := resp_object_json_with_meta(resp_id, created, prep.model_name, 'in_progress', '', '', '', '', '', prep.previous_response_id, prep.store_flag, prep.metadata_json)
 		if !st.emit(send_event, 'response.created', '"response":${in_prog}') { return false }
 		return st.emit(send_event, 'response.in_progress', '"response":${in_prog}')
 	}
@@ -359,7 +597,10 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 						return false
 					}
 				}
-				rs_id := h_ptr.next_hex_id('rs') or { return false }
+				rs_id := h_ptr.next_hex_id('rs') or {
+					eprintln('[server] err=next_hex_id_failed prefix=rs')
+					return false
+				}
 				idx := st.output_index
 				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"reasoning","id":${jstr(rs_id)},"status":"in_progress","summary":[],"content":[]}') {
 					return false
@@ -373,7 +614,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			}
 			st.active_sb.write_string(d.reasoning)
 			st.reasoning_sb.write_string(d.reasoning)
-			if !st.emit_delta(send_event, 'reasoning', st.active_id, st.output_index, d.reasoning) { return false }
+			if !st.emit_delta(send_event, 'reasoning', st.active_id, st.output_index, d.reasoning) {
+				return false
+			}
 		}
 		if d.content.len > 0 && !(st.active_type != 'message' && d.content.trim_space().len == 0) {
 			if st.active_type != 'message' {
@@ -382,7 +625,10 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 						return false
 					}
 				}
-				msg_id := h_ptr.next_hex_id('msg') or { return false }
+				msg_id := h_ptr.next_hex_id('msg') or {
+					eprintln('[server] err=next_hex_id_failed prefix=msg')
+					return false
+				}
 				idx := st.output_index
 				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
 					return false
@@ -397,10 +643,14 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			}
 			st.active_sb.write_string(d.content)
 			st.text_sb.write_string(d.content)
-			if !st.emit_delta(send_event, 'content', st.active_id, st.output_index, d.content) { return false }
+			if !st.emit_delta(send_event, 'content', st.active_id, st.output_index, d.content) {
+				return false
+			}
 		}
 		if td := d.tool_call_delta {
-			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(td.name) { return true }
+			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(td.name) {
+				return true
+			}
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				return true
 			}
@@ -410,12 +660,21 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 						return false
 					}
 				}
-				call_id := h_ptr.next_hex_id('call') or { return false }
+				call_id := h_ptr.next_hex_id('call') or {
+					eprintln('[server] err=next_hex_id_failed prefix=call')
+					return false
+				}
 				is_cust := custom_names[td.name]
 				item_id := if is_cust {
-					h_ptr.next_hex_id('ctc') or { return false }
+					h_ptr.next_hex_id('ctc') or {
+						eprintln('[server] err=next_hex_id_failed prefix=ctc')
+						return false
+					}
 				} else {
-					h_ptr.next_hex_id('fc') or { return false }
+					h_ptr.next_hex_id('fc') or {
+						eprintln('[server] err=next_hex_id_failed prefix=fc')
+						return false
+					}
 				}
 				idx := st.output_index
 				st.has_message_or_tool = true
@@ -439,7 +698,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 					}
 				} else {
 					st.tc_args_sb.write_u8(`{`)
-					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') { return false }
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') {
+						return false
+					}
 					if !st.emit_delta(send_event, 'fc_args', item_id, idx, '{') { return false }
 				}
 			}
@@ -448,7 +709,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 				if st.tc_is_custom {
 					if td.arg_delta.len > 0 {
 						st.tc_args_sb.write_string(td.arg_delta)
-						if !st.emit_delta(send_event, 'ctc_input', st.tc_id, idx, td.arg_delta) { return false }
+						if !st.emit_delta(send_event, 'ctc_input', st.tc_id, idx, td.arg_delta) {
+							return false
+						}
 					}
 				} else {
 					mut arg_st := StreamedToolArgState{
@@ -466,7 +729,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 					st.tc_param_idx = arg_st.emitted_keys
 					if frag.len > 0 {
 						st.tc_args_sb.write_string(frag)
-						if !st.emit_delta(send_event, 'fc_args', st.tc_id, idx, frag) { return false }
+						if !st.emit_delta(send_event, 'fc_args', st.tc_id, idx, frag) {
+							return false
+						}
 					}
 				}
 			}
@@ -480,7 +745,10 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			}
 		}
 		if tc := d.tool_call {
-			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(tc.name) { srv_buf.tcs << tc; return true }
+			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(tc.name) {
+				srv_buf.tcs << tc
+				return true
+			}
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				st.tc_streaming = false
 				st.tc_closed_by_delta = false
@@ -507,18 +775,34 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			schema := find_tool_schema_json(prep.tools, rep.name)
 			args_json := cognition.normalize_tool_args_json(rep.args, schema)
 			was_streaming := st.tc_streaming
-			call_id := if was_streaming { st.tc_call_id } else { h_ptr.next_hex_id('call') or { return false } }
+			call_id := if was_streaming {
+				st.tc_call_id
+			} else {
+				h_ptr.next_hex_id('call') or {
+					eprintln('[server] err=next_hex_id_failed prefix=call')
+					return false
+				}
+			}
 			idx := st.output_index
 			st.has_message_or_tool = true
-			st.tool_calls << tokenizer.ChatToolCall{
-				id:        call_id
-				call_type: 'function'
-				name:      rep.name
-				arguments: args_json
+			if st.tool_calls.len < responses_max_tool_calls {
+				st.tool_calls << tokenizer.ChatToolCall{
+					id:        call_id
+					call_type: 'function'
+					name:      rep.name
+					arguments: args_json
+				}
 			}
 			is_cust := if was_streaming { st.tc_is_custom } else { custom_names[rep.name] }
 			if is_cust {
-				ctc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('ctc') or { return false } }
+				ctc_id := if was_streaming {
+					st.tc_id
+				} else {
+					h_ptr.next_hex_id('ctc') or {
+						eprintln('[server] err=next_hex_id_failed prefix=ctc')
+						return false
+					}
+				}
 				raw_inp := extract_custom_tool_input(rep_tc, args_json)
 				if !was_streaming {
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"input":"","status":"in_progress"}') {
@@ -538,7 +822,14 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 				st.completed_items << ctc_item
 				st.output_index++
 			} else {
-				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') or { return false } }
+				fc_id := if was_streaming {
+					st.tc_id
+				} else {
+					h_ptr.next_hex_id('fc') or {
+						eprintln('[server] err=next_hex_id_failed prefix=fc')
+						return false
+					}
+				}
 				if was_streaming {
 					cur_args := st.tc_args_sb.str()
 					close_frag := closing_tool_args_fragment(&StreamedToolArgState{
@@ -548,7 +839,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 						cur_is_raw:   st.tc_cur_is_raw
 						emitted_keys: st.tc_param_idx
 					}, st.tc_cur_schema)
-					if !st.emit_delta(send_event, 'fc_args', fc_id, idx, close_frag) { return false }
+					if !st.emit_delta(send_event, 'fc_args', fc_id, idx, close_frag) {
+						return false
+					}
 				} else {
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"arguments":"","status":"in_progress"}') {
 						return false
@@ -567,8 +860,17 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 				st.completed_items << fc_item
 				st.output_index++
 			}
-			st.tc_streaming = false; st.tc_id = ''; st.tc_call_id = ''; st.tc_name = ''
-			st.tc_is_custom = false; st.tc_param_idx = 0; st.tc_cur_key = ''; st.tc_cur_val = ''; st.tc_cur_args = ''; st.tc_cur_is_raw = false; st.tc_cur_schema = ''
+			st.tc_streaming = false
+			st.tc_id = ''
+			st.tc_call_id = ''
+			st.tc_name = ''
+			st.tc_is_custom = false
+			st.tc_param_idx = 0
+			st.tc_cur_key = ''
+			st.tc_cur_val = ''
+			st.tc_cur_args = ''
+			st.tc_cur_is_raw = false
+			st.tc_cur_schema = ''
 		}
 		return true
 	}
@@ -576,7 +878,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 	mut prompt_toks, mut comp_toks, _, _, mut finish_reason, esv_step, _, cached_prefix := h.stream_scheduled_request_with_cache(prep.prompt,
 		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
 		&run_extras, on_start, on_delta)
-	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok { finish_reason, prompt_toks, comp_toks = h.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks) }
+	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok {
+		finish_reason, prompt_toks, comp_toks = h.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks)
+	}
 
 	if finish_reason == 'overloaded' && !st.started {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
@@ -610,7 +914,22 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 
 	reasoning_txt := st.reasoning_sb.str()
 	reasoning_toks := if reasoning_txt.len > 0 { h.encode_prompt(reasoning_txt).len } else { 0 }
-	usage_json := resp_usage_json(prompt_toks, comp_toks, reasoning_toks, cached_prefix)
+	cache_write_toks := if prep.prompt_cache_retention.len > 0 && prompt_toks > cached_prefix {
+		prompt_toks - cached_prefix
+	} else {
+		0
+	}
+	usage_json := resp_usage_json_with_cache_write(prompt_toks, comp_toks, reasoning_toks, cached_prefix, cache_write_toks)
+
+	if status == 'completed' && prep.response_format_json.trim_space().len > 0 {
+		req_schema, bad_rf := response_format_requires_json_schema(prep.response_format_json)
+		if bad_rf || (req_schema
+			&& !validate_structured_json_schema_response(prep.response_format_json, st.text_sb.str(), h.vocab_strs)) {
+			status = 'failed'
+			err_code = 'schema_validation_failed'
+			err_msg = 'Structured output failed json_schema validation'
+		}
+	}
 
 	if status == 'failed' {
 		if st.active_type.len > 0 || st.tc_streaming {
@@ -618,7 +937,9 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 		}
 		fail_out_json := st.completed_items.join(',')
 		st.completed_items.clear()
-		fail_resp := resp_object_json(resp_id, created, prep.model_name, status, '', err_msg, fail_out_json, st.text_sb.str(), usage_json, prep.previous_response_id, prep.store_flag)
+		fail_resp := resp_object_json_with_meta_code(resp_id, created, prep.model_name, status, '',
+			err_msg, err_code, fail_out_json, st.text_sb.str(), usage_json,
+			prep.previous_response_id, prep.store_flag, prep.metadata_json)
 		st.emit_checked(send_event, 'response.failed', '"error":{"type":"error","message":${jstr(err_msg)},"code":${jstr(err_code)}},"response":${fail_resp}', resp_id)
 		return StoredResponse{
 			id:                   resp_id
@@ -663,11 +984,13 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 			}
 			idx := st.output_index
 			st.has_message_or_tool = true
-			st.tool_calls << tokenizer.ChatToolCall{
-				id:        call_id
-				call_type: 'function'
-				name:      tc.name
-				arguments: args_json
+			if st.tool_calls.len < responses_max_tool_calls {
+				st.tool_calls << tokenizer.ChatToolCall{
+					id:        call_id
+					call_type: 'function'
+					name:      tc.name
+					arguments: args_json
+				}
 			}
 			if custom_names[tc.name] {
 				ctc_id := h.next_hex_id('ctc') or {
@@ -744,7 +1067,15 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 		responses_meta_put(resp_id, prep.metadata_json)
 	}
 
-	final_resp := resp_object_json_with_meta(resp_id, created, prep.model_name, status, inc_reason, '', output_json, output_text, usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json)
+	stream_usage_json := if prep.stream_options_include_usage || usage_json.len > 0 {
+		usage_json
+	} else {
+		''
+	}
+	final_resp := resp_object_json_with_opts(resp_id, created, prep.model_name, status, inc_reason,
+		'', '', output_json, output_text, stream_usage_json, prep.previous_response_id,
+		prep.store_flag, prep.metadata_json, prep.truncation, prep.service_tier,
+		prep.safety_identifier, prep.prompt_cache_retention)
 	if status == 'incomplete' {
 		st.emit_checked(send_event, 'response.incomplete', '"response":${final_resp}', resp_id)
 	} else {
@@ -753,31 +1084,40 @@ fn (mut h Handler) run_responses_stream(prep &PreparedResponsesRequest, resp_id 
 	return rec, finish_reason, prompt_toks, comp_toks, esv_step, true
 }
 
-fn request_owner_key_hash(req http.Request) string {
+fn (mut h Handler) request_owner_principal_hash(req http.Request) string {
 	k := extract_presented_api_key(req)
-	if k.len == 0 {
-		return ''
+	if k.len > 0 {
+		return sha256.sum256(k.bytes()).hex()
 	}
-	return sha256.sum256(k.bytes()).hex()
+	cookie := extract_session_cookie(req)
+	if cookie.len > 0 && h.cookie_signer.verify_session(cookie, time.now().unix()) {
+		return sha256.sum256('session:${cookie}'.bytes()).hex()
+	}
+	return ''
 }
 
 fn (mut h Handler) caller_can_access_response(req http.Request, owner_hash string) bool {
 	if owner_hash.len == 0 {
-		return true
-	}
-	presented := extract_presented_api_key(req)
-	if presented.len == 0 {
 		return false
 	}
-	caller_hash := sha256.sum256(presented.bytes()).hex()
-	if constant_time_eq(caller_hash, owner_hash) {
-		return true
+	presented := extract_presented_api_key(req)
+	if presented.len > 0 {
+		caller_hash := sha256.sum256(presented.bytes()).hex()
+		if constant_time_eq(caller_hash, owner_hash) {
+			return true
+		}
+		master_key := h.active_api_key()
+		if master_key.len > 0 && constant_time_eq(presented, master_key) {
+			return true
+		}
+		return h.scoped_auth.is_configured() && h.scoped_auth.authorize(presented, .admin)
 	}
-	master_key := h.active_api_key()
-	if master_key.len > 0 && constant_time_eq(presented, master_key) {
-		return true
+	cookie := extract_session_cookie(req)
+	if cookie.len > 0 && h.cookie_signer.verify_session(cookie, time.now().unix()) {
+		sess_hash := sha256.sum256('session:${cookie}'.bytes()).hex()
+		return constant_time_eq(sess_hash, owner_hash)
 	}
-	return h.scoped_auth.is_configured() && h.scoped_auth.authorize(presented, .admin)
+	return false
 }
 
 fn (mut h Handler) handle_get_response(req http.Request, id string) http.Response {
@@ -788,7 +1128,28 @@ fn (mut h Handler) handle_get_response(req http.Request, id string) http.Respons
 		return responses_err(.not_found, 'Response `${id}` not found.', 'invalid_request_error', '', 'resource_not_found')
 	}
 	body := resp_object_json_with_meta(rec.id, rec.created_at, rec.model, rec.status, rec.incomplete_reason, '', rec.output_json, rec.output_text, rec.usage_json, rec.previous_response_id, rec.stored, responses_meta_get(rec.id))
-	return json_resp(.ok, body)
+	etag := '"${sha256.sum256(body.bytes()).hex()[..16]}"'
+	req_id := resolve_request_id(req)
+	inm := header_get_custom_opt(req.header, 'If-None-Match').trim_space()
+	if inm.len > 0 && constant_time_eq(inm, etag) {
+		mut hdr := http.new_header()
+		hdr.add_custom('ETag', etag) or {
+			eprintln('[server] warn=set_etag_failed err=${err}')
+		}
+		hdr.add_custom('X-Request-Id', req_id) or {
+			eprintln('[server] warn=set_req_id_failed err=${err}')
+		}
+		return http.new_response(
+			status: .not_modified
+			header: hdr
+			body:   ''
+		)
+	}
+	mut resp := json_resp(.ok, body)
+	header_add_custom_logged(mut resp.header, 'ETag', etag)
+	header_add_custom_logged(mut resp.header, 'X-Request-Id', req_id)
+	h.apply_responses_parity_headers(mut resp, rec.id, rec.output_json.contains('"type":"reasoning"'))
+	return resp
 }
 
 fn (mut h Handler) handle_delete_response(req http.Request, id string) http.Response {
@@ -834,17 +1195,19 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		}
 		_, finish_reason, prompt_toks, _, esv_step, ok := h.run_responses_stream(&prep, resp_id, created, send_ev)
 		if !ok && finish_reason == 'overloaded' {
-			return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
+			return responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
 		}
 		budget := h.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
-		return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget), active_req_id)
+		mut sresp := apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget), active_req_id)
+		h.apply_responses_parity_headers(mut sresp, resp_id, emit.text_sb.str().contains('response.reasoning_text.delta'))
+		return sresp
 	}
 
 	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, mut finish_reason, esv_step, resp_lps, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
 		&prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, &prep.fwd_extras)
 	if finish_reason == 'overloaded' {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
-		return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
+		return responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
 	}
 
 	mut reason_sb := strings.new_builder(128)
@@ -876,7 +1239,8 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	}
 	wd_t, wd_r, resp_wd_tcs := apply_nonstream_wire_dialect(m, text, reasoning_txt,
 		parsed_tcs.len == 0, prep.tool_choice_none, prep.parallel_tool_calls)
-	text = wd_t; reasoning_txt = wd_r
+	text = wd_t
+	reasoning_txt = wd_r
 	if resp_wd_tcs.len > 0 {
 		parsed_tcs << resp_wd_tcs
 	}
@@ -918,7 +1282,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		}
 	}
 	reasoning_toks := if reasoning_txt.len > 0 { h.encode_prompt(reasoning_txt).len } else { 0 }
-	usage_json := resp_usage_json(prompt_toks, comp_toks, reasoning_toks, cached_prefix)
+	cache_write_toks := if prep.prompt_cache_retention.len > 0 && prompt_toks > cached_prefix {
+		prompt_toks - cached_prefix
+	} else {
+		0
+	}
+	usage_json := resp_usage_json_with_cache_write(prompt_toks, comp_toks, reasoning_toks, cached_prefix, cache_write_toks)
 
 	mut status := 'completed'
 	mut inc_reason := ''
@@ -937,7 +1306,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 
 	budget := h.compute_budget_for_request(prompt_toks, &prep.params, prep.enable_think, &prep.fwd_extras)
 	if status == 'failed' {
-		body := resp_object_json(resp_id, created, prep.model_name, status, '', err_msg, '', '', usage_json, prep.previous_response_id, prep.store_flag)
+		body := resp_object_json_with_meta(resp_id, created, prep.model_name, status, '', err_msg, '', '', usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json)
 		return with_budget_headers(with_step_header(json_resp(.internal_server_error, body), esv_step), budget)
 	}
 
@@ -955,6 +1324,9 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		out_items << resp_reasoning_item_json_enc(rs_id, item_status, reasoning_txt, enc_c)
 	}
 	if text.trim_space().len > 0 || fc_items.len == 0 {
+		if prep.response_format_json.len > 0 && text.trim_space().starts_with('{') {
+			text = cognition.repair_latex_json_escapes(text)
+		}
 		msg_id := h.next_hex_id('msg') or {
 			return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
 		}
@@ -971,6 +1343,13 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			}
 		} else {
 			''
+		}
+		req_schema, bad_rf := response_format_requires_json_schema(prep.response_format_json)
+		if bad_rf || (req_schema
+			&& !validate_structured_json_schema_response(prep.response_format_json, text, h.vocab_strs)) {
+			eprintln('[engine-synthesis] warn=json_schema_pda_validation_failed resp_id=${resp_id}')
+			return responses_err(.unprocessable_entity, 'Structured output failed json_schema validation',
+				'invalid_response_error', '', 'schema_validation_failed')
 		}
 		out_items << resp_item_json_with_logprobs(msg_id, item_status, text, lp_json)
 	}
@@ -1002,15 +1381,29 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			output_tokens:        comp_toks
 			instructions:         prep.sys_instructions
 			previous_response_id: prep.previous_response_id
-			owner_key_hash:       request_owner_key_hash(req)
+			owner_key_hash:       h.request_owner_principal_hash(req)
 			stored:               true
 		})
 		responses_meta_put(resp_id, prep.metadata_json)
 	}
 
-	body := resp_object_json_with_meta(resp_id, created, prep.model_name, status, inc_reason, '', output_json, text, usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json)
+	mut body := resp_object_json_with_opts(resp_id, created, prep.model_name, status, inc_reason, '', '',
+		output_json, text, usage_json, prep.previous_response_id, prep.store_flag, prep.metadata_json,
+		prep.truncation, prep.service_tier, prep.safety_identifier, prep.prompt_cache_retention)
+	if prep.response_format_json.trim_space().len > 0 && text.trim_space().starts_with('{')
+		&& body.ends_with('}') {
+		spans := cognition.extract_structured_logprob_spans(text)
+		if spans.len > 0 {
+			body = '${body[..body.len - 1]},"structured_field_spans":${spans.len}}'
+		}
+	}
 	mut resp_out := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	header_add_custom_logged(mut resp_out.header, 'X-ESV-Audit-Passed', if resp_guard.audit_passed && resp_reason_guard.audit_passed { 'true' } else { 'false' })
+	header_add_custom_logged(mut resp_out.header, 'X-ESV-Audit-Passed', if resp_guard.audit_passed && resp_reason_guard.audit_passed {
+		'true'
+	} else {
+		'false'
+	})
+	h.apply_responses_parity_headers(mut resp_out, resp_id, reasoning_txt.len > 0)
 	return apply_request_id_header(resp_out, active_req_id)
 }
 
@@ -1036,27 +1429,40 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool { return is_tcp_peer_closed(conn_ptr) }
 	prep.fwd_extras.on_keepalive = fn [mut emit, mut conn_ptr] () bool {
 		if !emit.headers_sent {
-			write_sse_headers(mut conn_ptr) or { emit.write_ok = false; return false }
+			write_sse_headers(mut conn_ptr) or {
+				emit.write_ok = false
+				return false
+			}
 			emit.headers_sent = true
 		}
-		write_sse_chunk(mut conn_ptr, ': keep-alive\n\n') or { emit.write_ok = false; return false }
+		write_sse_chunk(mut conn_ptr, ': keep-alive\n\n') or {
+			emit.write_ok = false
+			return false
+		}
 		return true
 	}
 
 	send_ev := fn [mut emit, mut conn_ptr] (ev_type string, payload string) bool {
 		if !emit.headers_sent {
-			write_sse_headers(mut conn_ptr) or { emit.write_ok = false; return false }
+			write_sse_headers(mut conn_ptr) or {
+				emit.write_ok = false
+				return false
+			}
 			emit.headers_sent = true
 		}
 		evt := 'event: ${ev_type}\ndata: ${payload}\n\n'
-		write_sse_chunk(mut conn_ptr, evt) or { emit.write_ok = false; return false }
+		write_sse_chunk(mut conn_ptr, evt) or {
+			emit.write_ok = false
+			return false
+		}
 		return true
 	}
 
 	_, finish_reason, prompt_toks, comp_toks, _, ok := h.run_responses_stream(&prep, resp_id, created, send_ev)
 	if !ok && finish_reason == 'overloaded' {
 		if !emit.headers_sent {
-			write_http_response_logged(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false, '/v1/responses')
+			mut ov := responses_err(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded_error', '', 'overloaded')
+			write_http_response_logged(mut conn, ov, false, '/v1/responses')
 		} else {
 			if !write_sse_chunk_logged(mut conn, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Scheduler queue/batch capacity exceeded","code":"overloaded"}}\n\n', '/v1/responses') {
 				emit.write_ok = false

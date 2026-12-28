@@ -207,6 +207,10 @@ pub fn (mut h SgfHeadField) append_token(tok SgfExactToken, cfg SgfConfig) {
 	if t.topic_id < 0 && h.codebook.centroids.len > 0 {
 		t.topic_id = assign_topic(h.codebook, t.key)
 	}
+	if t.topic_id >= h.codebook.centroids.len {
+		_ = h.remap_out_of_range_topics()
+		t.topic_id = if h.codebook.centroids.len > 0 { assign_topic(h.codebook, t.key) } else { -1 }
+	}
 	h.total_tokens += 1
 	if cfg.anchor_len > 0 && h.anchor.len > cfg.anchor_len {
 		h.anchor.trim(cfg.anchor_len)
@@ -408,7 +412,7 @@ pub fn (h &SgfHeadField) logit_bias_for_well(idx int) f32 {
 	return if b > 0.0 { f32(b) } else { f32(0.0) }
 }
 
-pub fn (mut h SgfHeadField) record_attention_feedback(well_weights []f32, cfg SgfConfig) []SgfOrbitalRecord {
+pub fn (mut h SgfHeadField) record_attention_feedback(well_weights []f32, cfg &SgfConfig) []SgfOrbitalRecord {
 	mut offloaded := []SgfOrbitalRecord{}
 	if h.gist.len == 0 || well_weights.len == 0 {
 		return offloaded
@@ -440,8 +444,8 @@ pub fn (mut h SgfHeadField) record_attention_feedback(well_weights []f32, cfg Sg
 		w := h.gist[idx]
 		offloaded << SgfOrbitalRecord{
 			mass:         w.mass
-			key_centroid: w.key_centroid.clone()
-			val_centroid: w.val_centroid.clone()
+			key_centroid: w.key_centroid
+			val_centroid: w.val_centroid
 			true_pos:     w.true_pos
 			birth_pos:    w.birth_pos
 			last_pos:     w.last_pos
@@ -689,6 +693,20 @@ fn (mut c SgfOrbitalController) prune_entity_latest_if_full(incoming_key string)
 	}
 }
 
+fn sgf_is_stopword(tok string) bool {
+	return match tok {
+		'a', 'an', 'the', 'and', 'or', 'but', 'if', 'then', 'else', 'of', 'to', 'in', 'on', 'at',
+		'by', 'for', 'with', 'as', 'is', 'am', 'are', 'was', 'were', 'be', 'been', 'being', 'it',
+		'its', 'this', 'that', 'these', 'those', 'do', 'does', 'did', 'has', 'have', 'had', 'not',
+		'no', 'so', 'up', 'out' {
+			true
+		}
+		else {
+			false
+		}
+	}
+}
+
 fn (mut c SgfOrbitalController) prune_doc_freq_if_full(incoming_tok string) {
 	if incoming_tok in c.doc_freq || c.doc_freq.len < sgf_orbital_max_doc_freq_entries {
 		return
@@ -813,6 +831,9 @@ pub fn (mut c SgfOrbitalController) write_turn(conv_id string, turn_idx int, tur
 			c.doc_count += 1
 			mut seen_tok := map[string]bool{}
 			for tok in tokenize_simple(unit) {
+				if sgf_is_stopword(tok) {
+					continue
+				}
 				if tok !in seen_tok {
 					seen_tok[tok] = true
 					c.prune_doc_freq_if_full(tok)
@@ -962,10 +983,59 @@ pub fn (mut c SgfOrbitalController) run_turn_lifecycle(mut field SgfHeadField, c
 	return rehydrated_count
 }
 
+// validate_recalled_admission fails closed if recalled_count is negative or exceeds recalled_cap.
+pub fn validate_recalled_admission(recalled_count int, recalled_cap int) ! {
+	if recalled_cap < 0 || recalled_count < 0 {
+		return error('sgf_orbital: invalid recalled bounds (count=${recalled_count}, cap=${recalled_cap})')
+	}
+	if recalled_count > recalled_cap {
+		return error('sgf_orbital: recalled token count ${recalled_count} exceeds recalled_cap ${recalled_cap}')
+	}
+}
+
+// run_bounded_rehydrate combines recall_for_prompt (lexical + entity + 1-hop + semantic attn_scores)
+// with RehydrateFn strictly inside recalled_cap so GPU bounded-ring KV bytes remain O(1).
+pub fn (mut c SgfOrbitalController) run_bounded_rehydrate(conv_id string, prompt string, system_prompt string, window_start_pos i64, is_followup bool, attn_scores map[string]f64, recalled_cap int, rehydrate RehydrateFn) ![]SgfExactToken {
+	validate_recalled_admission(0, recalled_cap)!
+	if recalled_cap == 0 {
+		return []SgfExactToken{}
+	}
+	prev_cap := c.cfg.recalled_cap
+	c.cfg.recalled_cap = recalled_cap
+	defer {
+		c.cfg.recalled_cap = prev_cap
+	}
+	cands := c.recall_for_prompt(conv_id, prompt, window_start_pos, is_followup, attn_scores)
+	mut out := []SgfExactToken{cap: recalled_cap}
+	for cand in cands {
+		if out.len >= recalled_cap {
+			break
+		}
+		toks := rehydrate(cand, system_prompt)
+		for tok in toks {
+			if out.len >= recalled_cap {
+				break
+			}
+			out << tok
+		}
+	}
+	validate_recalled_admission(out.len, recalled_cap)!
+	return out
+}
+
+pub fn (mut cb SgfTopicCodebook) clamp_max_topics(max_topics int) int {
+	eff_max := if max_topics > 0 { max_topics } else { 256 }
+	if cb.centroids.len > eff_max {
+		cb.centroids.trim(eff_max)
+	}
+	return eff_max
+}
+
 pub fn (mut cb SgfTopicCodebook) update_or_assign(vec []f32, max_topics int, sim_threshold f64) int {
 	if vec.len == 0 {
 		return -1
 	}
+	eff_max := cb.clamp_max_topics(max_topics)
 	if cb.centroids.len == 0 {
 		cb.centroids << vec.clone()
 		return 0
@@ -979,13 +1049,12 @@ pub fn (mut cb SgfTopicCodebook) update_or_assign(vec []f32, max_topics int, sim
 			best_id = i
 		}
 	}
-	eff_max := if max_topics > 0 { max_topics } else { 256 }
-	if cb.centroids.len > eff_max {
-		cb.centroids.trim(eff_max)
-	}
 	if best_sim < sim_threshold && cb.centroids.len < eff_max {
 		cb.centroids << vec.clone()
 		return cb.centroids.len - 1
+	}
+	if best_id < 0 || best_id >= cb.centroids.len {
+		return -1
 	}
 	// Online centroid EMA update
 	n := if vec.len < cb.centroids[best_id].len { vec.len } else { cb.centroids[best_id].len }
@@ -993,6 +1062,42 @@ pub fn (mut cb SgfTopicCodebook) update_or_assign(vec []f32, max_topics int, sim
 		cb.centroids[best_id][i] = f32(0.8 * f64(cb.centroids[best_id][i]) + 0.2 * f64(vec[i]))
 	}
 	return best_id
+}
+
+// update_or_assign_topic updates or assigns a topic centroid on h.codebook and
+// immediately remaps any dangling window, recalled, or gist topic_ids when shrinking
+// max_topics trims centroids.
+pub fn (mut h SgfHeadField) update_or_assign_topic(vec []f32, max_topics int, sim_threshold f64) int {
+	prev_len := h.codebook.centroids.len
+	topic := h.codebook.update_or_assign(vec, max_topics, sim_threshold)
+	if h.codebook.centroids.len < prev_len {
+		_ = h.remap_out_of_range_topics()
+	}
+	return topic
+}
+
+pub fn (mut h SgfHeadField) remap_out_of_range_topics() int {
+	limit := h.codebook.centroids.len
+	mut remapped := 0
+	for i := 0; i < h.window.len; i++ {
+		if h.window[i].topic_id >= limit {
+			h.window[i].topic_id = if limit > 0 { assign_topic(h.codebook, h.window[i].key) } else { -1 }
+			remapped++
+		}
+	}
+	for i := 0; i < h.recalled.len; i++ {
+		if h.recalled[i].topic_id >= limit {
+			h.recalled[i].topic_id = if limit > 0 { assign_topic(h.codebook, h.recalled[i].key) } else { -1 }
+			remapped++
+		}
+	}
+	for i := 0; i < h.gist.len; i++ {
+		if h.gist[i].topic_id >= limit {
+			h.gist[i].topic_id = if limit > 0 { assign_topic(h.codebook, h.gist[i].key_centroid) } else { -1 }
+			remapped++
+		}
+	}
+	return remapped
 }
 
 fn cosine_similarity(a []f32, b []f32) f64 {
@@ -1130,7 +1235,7 @@ pub fn idf_lexical_score(q_tokens []string, doc string, doc_freq map[string]int,
 	mut total_w := 0.0
 	mut seen_q := map[string]bool{}
 	for qt in q_tokens {
-		if qt in seen_q {
+		if qt in seen_q || sgf_is_stopword(qt) {
 			continue
 		}
 		seen_q[qt] = true

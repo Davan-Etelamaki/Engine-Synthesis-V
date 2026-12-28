@@ -86,7 +86,7 @@ fn test_qwen21_dit_presets_exl3_keys_and_patchify() {
 
 fn test_qwen21_dit_fp64_parity_and_prefix_kv_cache_equiv() {
 	cfg := tiny_qwen21_dit_cfg(.qwen_image_21)
-	w := init_qwen21_dit_weights_deterministic(&cfg, u64(42)) or { panic(err) }
+	w := dq_init_qwen21_dit_weights_deterministic(&cfg, u64(42)) or { panic(err) }
 	mut dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	assert dit.arch() == .qwen_image_21
 
@@ -125,7 +125,7 @@ fn test_qwen21_dit_fp64_parity_and_prefix_kv_cache_equiv() {
 
 fn test_qwen21_dit_lora_hotswap_and_controlnet_identity() {
 	cfg := tiny_qwen21_dit_cfg(.qwen_image_21)
-	w := init_qwen21_dit_weights_deterministic(&cfg, u64(21)) or { panic(err) }
+	w := dq_init_qwen21_dit_weights_deterministic(&cfg, u64(21)) or { panic(err) }
 	mut dit := new_qwen21_dit(&cfg, &w) or { panic(err) }
 	latent := philox_randn_f32(u64(3), cfg.in_channels * 2 * 2)
 	cond := philox_randn_f32(u64(5), 2 * cfg.context_in_dim)
@@ -195,9 +195,9 @@ fn test_qwen21_dit_lora_hotswap_and_controlnet_identity() {
 	assert delta > 1e-4
 }
 
-// init_qwen21_dit_weights_deterministic creates deterministic, finite, properly
+// dq_init_qwen21_dit_weights_deterministic creates deterministic, finite, properly
 // scaled FP32 weights matching cfg for tiny-scale CPU proofs and pipeline tests.
-fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
+fn dq_scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	mut v := philox_randn_f32(seed, count)
 	for i := 0; i < v.len; i++ {
 		v[i] *= scale
@@ -205,7 +205,7 @@ fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	return v
 }
 
-fn init_qwen21_dit_weights_deterministic(cfg &QwenDitConfig, seed u64) !QwenDitWeights {
+fn dq_init_qwen21_dit_weights_deterministic(cfg &QwenDitConfig, seed u64) !QwenDitWeights {
 	cfg.validate()!
 	h := cfg.hidden_size
 	inter := cfg.intermediate_size
@@ -222,25 +222,25 @@ fn init_qwen21_dit_weights_deterministic(cfg &QwenDitConfig, seed u64) !QwenDitW
 		blocks << QwenDitBlockWeights{
 			norm_q:       []f32{len: cfg.attention_head_dim, init: f32(1.0)}
 			norm_k:       []f32{len: cfg.attention_head_dim, init: f32(1.0)}
-			to_q:         scaled_philox_vec(b ^ u64(11), h * h, inv_h)
-			to_k:         scaled_philox_vec(b ^ u64(13), h * h, inv_h)
-			to_v:         scaled_philox_vec(b ^ u64(17), h * h, inv_h)
-			to_out:       scaled_philox_vec(b ^ u64(19), h * h, inv_h)
-			mlp_gate:     scaled_philox_vec(b ^ u64(23), inter * h, inv_h)
-			mlp_proj:     scaled_philox_vec(b ^ u64(29), inter * h, inv_h)
-			mlp_out:      scaled_philox_vec(b ^ u64(31), h * inter, inv_i)
+			to_q:         dq_scaled_philox_vec(b ^ u64(11), h * h, inv_h)
+			to_k:         dq_scaled_philox_vec(b ^ u64(13), h * h, inv_h)
+			to_v:         dq_scaled_philox_vec(b ^ u64(17), h * h, inv_h)
+			to_out:       dq_scaled_philox_vec(b ^ u64(19), h * h, inv_h)
+			mlp_gate:     dq_scaled_philox_vec(b ^ u64(23), inter * h, inv_h)
+			mlp_proj:     dq_scaled_philox_vec(b ^ u64(29), inter * h, inv_h)
+			mlp_out:      dq_scaled_philox_vec(b ^ u64(31), h * inter, inv_i)
 			pre_norm_eps: cfg.eps
 		}
 	}
 	return QwenDitWeights{
-		img_in:        scaled_philox_vec(seed ^ u64(101), h * in_p, inv_in)
-		modulation_w:  scaled_philox_vec(seed ^ u64(103), 4 * h * h, inv_h)
-		norm_out_w:    scaled_philox_vec(seed ^ u64(107), h * h, inv_h)
-		proj_out_w:    scaled_philox_vec(seed ^ u64(109), out_p * h, inv_h)
-		time_lin1:     scaled_philox_vec(seed ^ u64(113), h * h, inv_h)
-		time_lin2:     scaled_philox_vec(seed ^ u64(127), h * h, inv_h)
-		txt_in_layer:  scaled_philox_vec(seed ^ u64(131), h * cfg.context_in_dim, inv_ctx)
-		txt_out_layer: scaled_philox_vec(seed ^ u64(137), h * h, inv_h)
+		img_in:        dq_scaled_philox_vec(seed ^ u64(101), h * in_p, inv_in)
+		modulation_w:  dq_scaled_philox_vec(seed ^ u64(103), 4 * h * h, inv_h)
+		norm_out_w:    dq_scaled_philox_vec(seed ^ u64(107), h * h, inv_h)
+		proj_out_w:    dq_scaled_philox_vec(seed ^ u64(109), out_p * h, inv_h)
+		time_lin1:     dq_scaled_philox_vec(seed ^ u64(113), h * h, inv_h)
+		time_lin2:     dq_scaled_philox_vec(seed ^ u64(127), h * h, inv_h)
+		txt_in_layer:  dq_scaled_philox_vec(seed ^ u64(131), h * cfg.context_in_dim, inv_ctx)
+		txt_out_layer: dq_scaled_philox_vec(seed ^ u64(137), h * h, inv_h)
 		txt_norm:      []f32{len: cfg.context_in_dim, init: f32(1.0)}
 		blocks:        blocks
 	}
@@ -632,7 +632,7 @@ fn dit_fp64_rope_interleaved(mut x []f64, pos []QwenPos3D, n_h int, hd int, axes
 
 fn test_qwen21_norm_out_adaln_and_rope_coords() {
 	cfg := tiny_qwen21_dit_cfg(.qwen_image_21)
-	w := init_qwen21_dit_weights_deterministic(&cfg, u64(77)) or { panic(err) }
+	w := dq_init_qwen21_dit_weights_deterministic(&cfg, u64(77)) or { panic(err) }
 	// If norm_out_w == 0, AdaLayerNormContinuous gives scale=0 => identity (1+0)*LN(x),
 	// whereas the old broken linear(norm(x)) path would output ALL ZEROS.
 	mut zero_norm_out := QwenDitWeights{

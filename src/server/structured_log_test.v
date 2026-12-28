@@ -81,6 +81,7 @@ fn test_x_request_id_resolution_sanitization_and_echo() {
 
 	// Echoes X-Request-Id across all 4 OpenAI/Anthropic JSON endpoints.
 	_, mut h := sl_new_handler()
+	defer { h.close_resources() }
 	endpoints := [
 		['/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'],
 		['/v1/completions', '{"model":"test-model","prompt":"hi"}'],
@@ -105,6 +106,7 @@ fn test_x_request_id_resolution_sanitization_and_echo() {
 
 fn test_systemone_jev_schema_ergonomics_and_diagnostics() {
 	_, mut h := sl_new_handler()
+	defer { h.close_resources() }
 
 	// 1. bool/boolean (case/whitespace-insensitive) -> noul, dict + list criteria,
 	//    numeric score levels [1..5], and JSON object state.

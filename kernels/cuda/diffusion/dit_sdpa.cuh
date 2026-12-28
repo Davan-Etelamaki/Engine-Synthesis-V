@@ -239,7 +239,9 @@ __device__ __forceinline__ int32_t dit_k_lim(int32_t qi, int32_t q_offset, int32
     return (lim < 0) ? 0 : ((lim > kv_len) ? kv_len : lim);
 }
 __device__ __forceinline__ float dit_ex2_approx(float x) {
-    float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y;
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
 }
 __device__ __forceinline__ uint32_t dit_pack_bf162(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<const uint32_t*>(&v);
@@ -364,7 +366,10 @@ void gqa_sdpa_mma_bf16_kernel(
     float o_acc[D_TILES8][4];
     #pragma unroll
     for (int d = 0; d < D_TILES8; ++d) {
-        o_acc[d][0] = 0.0f; o_acc[d][1] = 0.0f; o_acc[d][2] = 0.0f; o_acc[d][3] = 0.0f;
+        o_acc[d][0] = 0.0f;
+        o_acc[d][1] = 0.0f;
+        o_acc[d][2] = 0.0f;
+        o_acc[d][3] = 0.0f;
     }
     float m_lo = -INFINITY, m_hi = -INFINITY, l_lo = 0.0f, l_hi = 0.0f;
     const int k_lim_lo = act_lo ? dit_k_lim(qi_lo_init, q_offset, kv_len, causal_prefix_len) : 0;
@@ -388,7 +393,10 @@ void gqa_sdpa_mma_bf16_kernel(
         float s_acc[N_TILES8][4];
         #pragma unroll
         for (int n = 0; n < N_TILES8; ++n) {
-            s_acc[n][0] = 0.0f; s_acc[n][1] = 0.0f; s_acc[n][2] = 0.0f; s_acc[n][3] = 0.0f;
+            s_acc[n][0] = 0.0f;
+            s_acc[n][1] = 0.0f;
+            s_acc[n][2] = 0.0f;
+            s_acc[n][3] = 0.0f;
         }
         #pragma unroll
         for (int ks = 0; ks < K_STEPS; ++ks) {
@@ -537,9 +545,18 @@ void gqa_sdpa_mma_bf16_kernel(
         }
     }
 #else
-    (void)q; (void)k; (void)v; (void)out;
-    (void)q_len; (void)kv_len; (void)num_q_heads; (void)num_kv_heads;
-    (void)causal_prefix_len; (void)sm_scale_log2; (void)vec8_ok; (void)out_aligned16;
+    (void)q;
+    (void)k;
+    (void)v;
+    (void)out;
+    (void)q_len;
+    (void)kv_len;
+    (void)num_q_heads;
+    (void)num_kv_heads;
+    (void)causal_prefix_len;
+    (void)sm_scale_log2;
+    (void)vec8_ok;
+    (void)out_aligned16;
     __trap();
 #endif
 }

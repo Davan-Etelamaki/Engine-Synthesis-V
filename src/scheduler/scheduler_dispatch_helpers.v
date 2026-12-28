@@ -13,9 +13,13 @@ fn (mut j Job) ingest_sam_delta(target_len int) {
 	if j.sam.max_window > 0 && n - start > j.sam.max_window {
 		j.sam.reset()
 		start = n - j.sam.max_window
-	}
-	for i := start; i < n; i++ {
-		j.sam.extend(j.tokens[i])
+		j.sam.ingest(j.tokens[start..n])
+	} else if start == j.sam.ingested {
+		j.sam.ingest(j.tokens[..n])
+	} else {
+		for i := start; i < n; i++ {
+			j.sam.extend(j.tokens[i])
+		}
 	}
 	j.sam_ingested = n
 }

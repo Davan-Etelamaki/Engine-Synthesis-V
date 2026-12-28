@@ -44,7 +44,8 @@ pub fn read_safetensors_header(path string) !SafeTensorsHeader {
 		return error('safetensors: short header length read')
 	}
 	hdr_len := binary.little_endian_u64(len_buf)
-	if hdr_len == 0 || hdr_len > 64 * 1024 * 1024 {
+	file_sz := os.file_size(path)
+	if hdr_len == 0 || hdr_len > 64 * 1024 * 1024 || 8 + hdr_len > file_sz {
 		return error('safetensors: invalid header length ${hdr_len}')
 	}
 	mut hdr_buf := []u8{len: int(hdr_len)}
@@ -64,17 +65,26 @@ pub fn read_safetensors_header(path string) !SafeTensorsHeader {
 		shape_arr := obj['shape'] or { return error('safetensors: missing shape for ${name}') }.as_array()
 		mut shape := []int{cap: shape_arr.len}
 		for s in shape_arr {
-			shape << s.int()
+			d := s.int()
+			if d < 0 {
+				return error('safetensors: negative dim ${d} for ${name}')
+			}
+			shape << d
 		}
 		offs := obj['data_offsets'] or { return error('safetensors: missing data_offsets for ${name}') }.as_array()
 		if offs.len != 2 {
 			return error('safetensors: invalid data_offsets for ${name}')
 		}
+		start_off := offs[0].u64()
+		end_off := offs[1].u64()
+		if end_off < start_off || 8 + hdr_len + end_off > file_sz {
+			return error('safetensors: out-of-bounds data_offsets [${start_off}, ${end_off}] for ${name}')
+		}
 		tensors[name] = TensorMeta{
 			dtype: dtype
 			shape: shape
-			start: offs[0].u64()
-			end: offs[1].u64()
+			start: start_off
+			end:   end_off
 		}
 	}
 	return SafeTensorsHeader{

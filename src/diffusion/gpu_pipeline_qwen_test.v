@@ -106,9 +106,10 @@ fn test_gpu_qwen_runtime_free_idempotent() {
 	rt.free()
 	assert !rt.has_stream
 	assert rt.d_nonfinite == unsafe { nil }
-	assert rt.te_weights.total_vram_bytes == 0
-	assert rt.dit_weights.total_vram_bytes == 0
-	assert rt.vae_weights.total_vram_bytes == 0
+	assert rt.te_weights == unsafe { nil }
+	assert rt.dit_weights == unsafe { nil }
+	assert rt.vae_weights == unsafe { nil }
+	assert rt.controlnet_weights == unsafe { nil }
 }
 
 fn test_qwen_gpu_pipeline_pure_helpers() {

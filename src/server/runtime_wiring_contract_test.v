@@ -582,6 +582,7 @@ fn test_draft_window_close_and_handler_close_resources() {
 	}
 	h.draft_windows = &rt
 	h.close_resources()
+	assert h.owner == unsafe { nil }
 	assert h.draft_windows == unsafe { nil }
 	assert !rt.enabled
 	assert rt.tap_depth == 0
@@ -709,4 +710,34 @@ fn test_pin_multimodal_failure_cancels_job_and_cleans_fwd_state() {
 	}
 	assert stream_jobs_len == 0
 	assert h.fwd_state.jobs.len == 0
+}
+
+fn test_draft_window_runtime_ensure_slot_capacity_grows_and_preserves() {
+	mut d := new_test_draft_runtime(GdnDraftWindowPool{
+		ring_rows:    4
+		hidden_dim:   8
+		draft_window: 2
+		slots:        [
+			DraftWindowRingSlot{
+				ring_rows:    4
+				hidden_dim:   8
+				draft_window: 2
+				max_pos:      7
+			},
+		]
+		last_used:    [u64(42)]
+	})
+	if _ := d.ensure_slot_capacity(0) {
+		assert false, 'slot_cap <= 0 must fail closed'
+	}
+	d.ensure_slot_capacity(4) or { panic(err) }
+	assert d.pool.slots.len == 4
+	assert d.pool.last_used.len == 4
+	assert d.pool.slots[0].max_pos == 7
+	assert d.pool.last_used[0] == 42
+	assert d.pool.slots[3].max_pos == -1
+	assert d.pool.last_used[3] == 0
+	// Calling with smaller cap is a no-op that preserves existing slots.
+	d.ensure_slot_capacity(2) or { panic(err) }
+	assert d.pool.slots.len == 4
 }

@@ -323,6 +323,7 @@ verify_cuda_elf_exports_and_proofs() {
 
 if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
     SC_RC=0
+    SC_TOP_HASH=""
     if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
         # shellcheck source=lib/gate_cache.sh
         source "${REPO_ROOT}/scripts/lib/gate_cache.sh"
@@ -330,47 +331,91 @@ if [[ "${CUSTOM_PATHS}" -eq 0 ]]; then
             "scripts/check_symbol_coverage.sh" \
             "scripts/lib/ensure_gate_scan.sh" \
             "scripts/lib/gate_cache.sh" \
+            "scripts/gates/runtime_behavioral_gate.sh" \
+            "scripts/gates/param_propagation_manifest.txt" \
+            "scripts/gates/knob_runtime_manifest.txt" \
             "${ES_GATE_SCAN}")" || SC_SELF_HASH=""
         if [[ -n "${SC_SELF_HASH}" ]]; then
-            SC_CACHE_HASH="$(
+            SC_ELF_META="$(
+                cd "${REPO_ROOT}"
+                shopt -s nullglob
+                for _p in build/lib/*/libes_kernels.so build/tests/*/* .v3cache/behavioral_receipts/*; do
+                    if [[ -f "${_p}" ]]; then
+                        sha256sum "${_p}"
+                    fi
+                done
+                shopt -u nullglob
+            )"
+            SC_ELF_DIG="$(printf '%s\n' "${SC_ELF_META}" | LC_ALL=C sort | sha256sum)" || SC_ELF_DIG=""
+            SC_ELF_DIG="${SC_ELF_DIG%% *}"
+            SC_TOP_HASH="$(
                 (
                     cd "${REPO_ROOT}"
                     find src -type f -name '*.v' -print0
                     find kernels/include -type f -name '*.h' -print0
                     find tests/cuda -type f \( -name '*.cu' -o -name '*.cuh' \) -print0
-                ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "symbol_coverage:${SC_SELF_HASH}:ro=${REPORT_ONLY}"
-            )" || SC_CACHE_HASH=""
-            if [[ -n "${SC_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "symbol_coverage_gate" "${SC_CACHE_HASH}"; then
-                SC_RC=0
-            else
-                SC_OUT="$(mktemp "${TMPDIR:-/tmp}/es_sc_out.XXXXXX")"
-                "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}" > "${SC_OUT}" || SC_RC=$?
-                cat "${SC_OUT}"
-                if [[ "${SC_RC}" -eq 0 && -n "${SC_CACHE_HASH:-}" ]]; then
-                    gate_cache_store "${REPO_ROOT}" "symbol_coverage_gate" "${SC_CACHE_HASH}" "${SC_OUT}"
-                fi
-                rm -f "${SC_OUT}"
+                ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "symcov_top_v1:${SC_SELF_HASH}:elf=${SC_ELF_DIG}:ro=${REPORT_ONLY}"
+            )" || SC_TOP_HASH=""
+            if [[ -n "${SC_TOP_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "symbol_coverage_top" "${SC_TOP_HASH}"; then
+                exit 0
             fi
-        else
-            "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}" || SC_RC=$?
         fi
-    else
-        "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}" || SC_RC=$?
     fi
+    SC_TOP_OUT=""
+    if [[ -n "${SC_TOP_HASH}" ]]; then
+        SC_TOP_OUT="$(mktemp "${TMPDIR:-/tmp}/es_sc_top.XXXXXX")"
+        exec 3>&1
+        exec > "${SC_TOP_OUT}"
+    fi
+    "${ES_GATE_SCAN}" symbol-coverage "${REPO_ROOT}" "${SCAN_ARGS[@]}" || SC_RC=$?
     if [[ "${SC_RC}" -ne 0 && "${REPORT_ONLY}" -eq 0 ]]; then
+        if [[ -n "${SC_TOP_OUT}" ]]; then
+            exec 1>&3 3>&-
+            cat "${SC_TOP_OUT}"
+            rm -f "${SC_TOP_OUT}"
+        fi
         exit "${SC_RC}"
     fi
     if ! verify_cuda_elf_exports_and_proofs "${REPO_ROOT}"; then
-        if [[ "${REPORT_ONLY}" -eq 0 ]]; then exit 1; fi
+        if [[ "${REPORT_ONLY}" -eq 0 ]]; then
+            if [[ -n "${SC_TOP_OUT}" ]]; then
+                exec 1>&3 3>&-
+                cat "${SC_TOP_OUT}"
+                rm -f "${SC_TOP_OUT}"
+            fi
+            exit 1
+        fi
     fi
     if [[ -f "${REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" ]]; then
         if ! bash "${REPO_ROOT}/scripts/gates/runtime_behavioral_gate.sh" --repo "${REPO_ROOT}"; then
             echo "FAIL [symbol_coverage] runtime_behavioral_gate.sh failed; refusing lexical-only PASS" >&2
-            if [[ "${REPORT_ONLY}" -eq 0 ]]; then exit 1; fi
+            if [[ "${REPORT_ONLY}" -eq 0 ]]; then
+                if [[ -n "${SC_TOP_OUT}" ]]; then
+                    exec 1>&3 3>&-
+                    cat "${SC_TOP_OUT}"
+                    rm -f "${SC_TOP_OUT}"
+                fi
+                exit 1
+            fi
         fi
     else
         echo "FAIL [symbol_coverage] missing scripts/gates/runtime_behavioral_gate.sh; refusing lexical-only PASS" >&2
-        if [[ "${REPORT_ONLY}" -eq 0 ]]; then exit 1; fi
+        if [[ "${REPORT_ONLY}" -eq 0 ]]; then
+            if [[ -n "${SC_TOP_OUT}" ]]; then
+                exec 1>&3 3>&-
+                cat "${SC_TOP_OUT}"
+                rm -f "${SC_TOP_OUT}"
+            fi
+            exit 1
+        fi
+    fi
+    if [[ -n "${SC_TOP_OUT}" ]]; then
+        exec 1>&3 3>&-
+        cat "${SC_TOP_OUT}"
+        if [[ "${SC_RC}" -eq 0 ]]; then
+            gate_cache_store "${REPO_ROOT}" "symbol_coverage_top" "${SC_TOP_HASH}" "${SC_TOP_OUT}"
+        fi
+        rm -f "${SC_TOP_OUT}"
     fi
     exit "${SC_RC}"
 fi

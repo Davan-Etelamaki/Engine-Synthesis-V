@@ -455,12 +455,6 @@ fn advance_quote_state(s string, start int, limit int, in_d bool, in_s bool, in_
 // quoted strings, nested `<parameter=...>...</parameter>` blocks, or non-boundary prose,
 // while recovering cleanly from unpaired quotes (e.g. `5"`, `'em`) when followed by a
 // confirmed structural XML tag boundary.
-pub fn find_valid_param_close(s string, allow_unclosed_quote bool) int {
-	idx, _ := find_valid_param_close_incremental(s, 0, false, false, false, false, 1,
-		allow_unclosed_quote, false)
-	return idx
-}
-
 pub fn find_valid_param_close_with_len(s string, allow_unclosed_quote bool, allow_eof bool) (int, int) {
 	return find_valid_param_close_incremental(s, 0, false, false, false, false, 1,
 		allow_unclosed_quote, allow_eof)
@@ -849,22 +843,41 @@ fn decode_json_escape(s string, i int, limit int, mut sb strings.Builder) int {
 	esc := s[i + 1]
 	if esc == `u` {
 		if i + 5 >= limit { return 0 }
-		cp := strconv.parse_uint(s[i + 2..i + 6], 16, 32) or { sb.write_u8(`u`); return 2 }
+		cp := strconv.parse_uint(s[i + 2..i + 6], 16, 32) or {
+			sb.write_u8(`u`)
+			return 2
+		}
 		if cp >= 0xd800 && cp <= 0xdbff {
 			if i + 6 >= limit { return 0 }
 			if s[i + 6] == `\\` && (i + 11 >= limit) { return 0 }
 			if s[i + 6] == `\\` && s[i + 7] == `u` {
 				lo := strconv.parse_uint(s[i + 8..i + 12], 16, 32) or { u64(0) }
-				if lo >= 0xdc00 && lo <= 0xdfff { sb.write_string(rune(0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)).str()); return 12 }
+				if lo >= 0xdc00 && lo <= 0xdfff {
+					sb.write_string(rune(0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)).str())
+					return 12
+				}
 			}
-			sb.write_string(rune(0xfffd).str()); return 6
+			sb.write_string(rune(0xfffd).str())
+			return 6
 		}
 		if cp >= 0xdc00 && cp <= 0xdfff {
-			sb.write_string(rune(0xfffd).str()); return 6
+			sb.write_string(rune(0xfffd).str())
+			return 6
 		}
-		sb.write_string(rune(cp).str()); return 6
+		sb.write_string(rune(cp).str())
+		return 6
 	}
-	sb.write_u8(match esc { `"` { `"` } `\\` { `\\` } `/` { `/` } `n` { `\n` } `r` { `\r` } `t` { `\t` } `b` { u8(0x08) } `f` { u8(0x0c) } else { esc } })
+	sb.write_u8(match esc {
+		`"` { `"` }
+		`\\` { `\\` }
+		`/` { `/` }
+		`n` { `\n` }
+		`r` { `\r` }
+		`t` { `\t` }
+		`b` { u8(0x08) }
+		`f` { u8(0x0c) }
+		else { esc }
+	})
 	return 2
 }
 
@@ -927,14 +940,27 @@ fn skip_json_value_end(s string, start int, limit int) (int, bool) {
 		for i := start; i < limit; i++ {
 			ch := s[i]
 			if in_s {
-				if esc { esc = false } else if ch == `\\` { esc = true } else if ch == `"` { in_s = false }
-			} else if ch == `"` { in_s = true } else if ch == `{` || ch == `[` { depth++ } else if ch == `}` || ch == `]` {
-				depth--; if depth == 0 { return i + 1, true }
+				if esc {
+					esc = false
+				} else if ch == `\\` {
+					esc = true
+				} else if ch == `"` {
+					in_s = false
+				}
+			} else if ch == `"` {
+				in_s = true
+			} else if ch == `{` || ch == `[` {
+				depth++
+			} else if ch == `}` || ch == `]` {
+				depth--
+				if depth == 0 { return i + 1, true }
 			}
 		}
 		return 0, false
 	}
-	for i := start; i < limit; i++ { if s[i] in [`,`, `}`, `]`, ` `, `\t`, `\r`, `\n`] { return i, true } }
+	for i := start; i < limit; i++ {
+		if s[i] in [`,`, `}`, `]`, ` `, `\t`, `\r`, `\n`] { return i, true }
+	}
 	return 0, false
 }
 
@@ -945,7 +971,10 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 		mut i := 0
 		for i < limit && s[i] in [` `, `\t`, `\r`, `\n`] { i++ }
 		if i >= limit { return }
-		if s[i] != `{` { p.json_tc_done = true; return }
+		if s[i] != `{` {
+			p.json_tc_done = true
+			return
+		}
 		p.json_tc_pos = i + 1
 	}
 	for p.json_tc_pos < limit && !p.json_tc_done {
@@ -967,20 +996,44 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 		}
 		mut pos := p.json_tc_pos
 		for pos < limit && s[pos] in [` `, `\t`, `\r`, `\n`, `,`] { pos++ }
-		if pos >= limit { p.json_tc_pos = pos; return }
-		if s[pos] == `}` { p.json_tc_pos, p.json_tc_in_args, p.json_tc_done = pos + 1, false, true; return }
-		if s[pos] != `"` { p.json_tc_done = true; return }
+		if pos >= limit {
+			p.json_tc_pos = pos
+			return
+		}
+		if s[pos] == `}` {
+			p.json_tc_pos, p.json_tc_in_args, p.json_tc_done = pos + 1, false, true
+			return
+		}
+		if s[pos] != `"` {
+			p.json_tc_done = true
+			return
+		}
 		key, mut np, kok := scan_json_str_chunk(s, pos + 1, limit)
-		if !kok { p.json_tc_pos = pos; return }
+		if !kok {
+			p.json_tc_pos = pos
+			return
+		}
 		for np < limit && s[np] in [` `, `\t`, `\r`, `\n`] { np++ }
-		if np >= limit { p.json_tc_pos = pos; return }
-		if s[np] != `:` { p.json_tc_done = true; return }
+		if np >= limit {
+			p.json_tc_pos = pos
+			return
+		}
+		if s[np] != `:` {
+			p.json_tc_done = true
+			return
+		}
 		mut vp := np + 1
 		for vp < limit && s[vp] in [` `, `\t`, `\r`, `\n`] { vp++ }
-		if vp >= limit { p.json_tc_pos = pos; return }
+		if vp >= limit {
+			p.json_tc_pos = pos
+			return
+		}
 		if !p.json_tc_in_args && key == 'name' && s[vp] == `"` {
 			fn_name, ep, vok := scan_json_str_chunk(s, vp + 1, limit)
-			if !vok { p.json_tc_pos = pos; return }
+			if !vok {
+				p.json_tc_pos = pos
+				return
+			}
 			p.json_tc_pos = ep
 			if !p.json_tc_started && fn_name.len > 0 {
 				p.json_tc_name = fn_name
@@ -992,7 +1045,10 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 			p.json_tc_key, p.json_tc_in_str, p.json_tc_str_emitted, p.json_tc_pos = key, true, false, vp + 1
 		} else if p.json_tc_in_args {
 			ep, vok := skip_json_value_end(s, vp, limit)
-			if !vok { p.json_tc_pos = pos; return }
+			if !vok {
+				p.json_tc_pos = pos
+				return
+			}
 			raw_val := s[vp..ep].trim_space()
 			if raw_val.len > 0 {
 				out << StreamDelta{
@@ -1009,7 +1065,10 @@ fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDe
 			p.json_tc_pos = ep
 		} else {
 			ep, vok := skip_json_value_end(s, vp, limit)
-			if !vok { p.json_tc_pos = pos; return }
+			if !vok {
+				p.json_tc_pos = pos
+				return
+			}
 			p.json_tc_pos = ep
 		}
 	}

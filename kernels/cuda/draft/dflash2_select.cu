@@ -3,8 +3,8 @@
 
 #include "dflash2_common.cuh"
 #include "common/es_pdl.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <limits.h>
-#include <mutex>
 
 namespace {
 
@@ -31,95 +31,16 @@ __device__ __forceinline__ float load_logit_f32<half>(const half* ptr, int idx) 
     return __half2float(ptr[idx]);
 }
 
-struct DFlash2RetiredNode {
-    void* ptr = nullptr;
-    DFlash2RetiredNode* next = nullptr;
-};
-
-struct DFlash2SelectSlot {
-    bool valid = false;
-    bool pinned_by_graph = false;
-    cudaStream_t stream = nullptr;
-    void* ptr = nullptr;
-    size_t cap = 0;
-};
-
 static DFlash2ChunkTopK* get_dflash2_select_scratch(size_t need_bytes, cudaStream_t stream) {
-    constexpr int kMaxDevs = 16;
-    constexpr int kMaxStreams = 32;
     if (need_bytes == 0) return nullptr;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    static std::mutex s_mu;
-    static DFlash2SelectSlot s_slots[kMaxDevs][kMaxStreams];
-    static DFlash2RetiredNode* s_retired[kMaxDevs] = {};
-    std::lock_guard<std::mutex> lk(s_mu);
-
-    int match = -1;
-    int free_idx = -1;
-    for (int i = 0; i < kMaxStreams; ++i) {
-        if (s_slots[dev][i].valid) {
-            if (s_slots[dev][i].stream == stream) {
-                match = i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-
     const size_t min_bytes = 8u * 7u * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK);
     const size_t alloc_bytes = need_bytes < min_bytes ? min_bytes : need_bytes;
-
-    if (match >= 0) {
-        DFlash2SelectSlot& sl = s_slots[dev][match];
-        if (sl.ptr != nullptr && sl.cap >= need_bytes) {
-            if (capturing) sl.pinned_by_graph = true;
-            return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
-        }
-        if (capturing) return nullptr;
-        void* p = nullptr;
-        if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        if (sl.ptr != nullptr) {
-            if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(p);
-                return nullptr;
-            }
-            if (sl.pinned_by_graph) {
-                s_retired[dev] = new DFlash2RetiredNode{sl.ptr, s_retired[dev]};
-            } else {
-                (void)cudaFree(sl.ptr);
-            }
-        }
-        sl.ptr = p;
-        sl.cap = alloc_bytes;
-        sl.pinned_by_graph = false;
-        return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
-    }
-
-    if (free_idx < 0 || capturing) return nullptr;
-    void* p = nullptr;
-    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    DFlash2SelectSlot& sl = s_slots[dev][free_idx];
-    sl.valid = true;
-    sl.pinned_by_graph = false;
-    sl.stream = stream;
-    sl.ptr = p;
-    sl.cap = alloc_bytes;
-    return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    uint8_t* ptr = es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_retired, s_mu, nullptr, 0, alloc_bytes, false, stream);
+    return reinterpret_cast<DFlash2ChunkTopK*>(ptr);
 }
 
 constexpr float DF2_LOG2E = 1.4426950408889634f;
@@ -435,7 +356,10 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                             const uint2 raw = reinterpret_cast<const uint2*>(slice_ptr)[tid];
                             const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
                             const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
-                            fv[0] = f0.x; fv[1] = f0.y; fv[2] = f1.x; fv[3] = f1.y;
+                            fv[0] = f0.x;
+                            fv[1] = f0.y;
+                            fv[2] = f1.x;
+                            fv[3] = f1.y;
                         }
                         const int v0 = v_start + (tid << 2);
                         #pragma unroll
@@ -489,8 +413,14 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                                 const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
                                 const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
                                 const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
-                                fv[0] = f0.x; fv[1] = f0.y; fv[2] = f1.x; fv[3] = f1.y;
-                                fv[4] = f2.x; fv[5] = f2.y; fv[6] = f3.x; fv[7] = f3.y;
+                                fv[0] = f0.x;
+                                fv[1] = f0.y;
+                                fv[2] = f1.x;
+                                fv[3] = f1.y;
+                                fv[4] = f2.x;
+                                fv[5] = f2.y;
+                                fv[6] = f3.x;
+                                fv[7] = f3.y;
                             }
                             const int v0 = v_start + (vi << 3);
                             #pragma unroll
@@ -667,8 +597,8 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
     const int warp    = tid >> 5;
     const int n_draft = block_size - 1;
 
-    __shared__ float   s_wval[kNumWarps][32];
-    __shared__ int32_t s_widx[kNumWarps][32];
+    __shared__ float   s_wval[kNumWarps][33]; // +1 pad avoids 32-bank stride
+    __shared__ int32_t s_widx[kNumWarps][33]; // +1 pad avoids 32-bank stride
     __shared__ float   s_topk_val[kDFlash2MaxTopK];
     __shared__ int32_t s_topk_idx[kDFlash2MaxTopK];
     __shared__ float   s_reduce[kNumWarps];

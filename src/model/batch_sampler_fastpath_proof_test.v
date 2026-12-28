@@ -3,6 +3,9 @@
 // Invariants: row_samplers bypass fast paths, chunked history matches unchunked per-row draft prefixes, tree GDN never silently no-ops.
 module model
 
+import draft
+import math
+
 fn test_row_samplers_are_homogeneous_invariants() {
 	assert !row_samplers_are_homogeneous([]RowSamplerSpec{})
 	base := RowSamplerSpec{
@@ -134,21 +137,21 @@ fn test_fastpath_guards_reject_row_samplers() {
 
 fn test_pack_history_chunked_vs_unchunked_parity() {
 	hist := [u32(10), 20, 30]
-	draft := [i32(100), 101, 102, 103]
-	sample_rows := draft.len + 1
+	draft_ids := [i32(100), 101, 102, 103]
+	sample_rows := draft_ids.len + 1
 	mut h_full := []i32{}
 	mut l_full := []i32{}
-	s_full := pack_history_with_draft_prefix(hist, draft, true, 0, sample_rows, mut h_full, mut l_full)
+	s_full := pack_history_with_draft_prefix(hist, draft_ids, true, 0, sample_rows, mut h_full, mut l_full)
 	assert s_full == 7
 
 	mut h_c0 := []i32{}
 	mut l_c0 := []i32{}
-	s_c0 := pack_history_with_draft_prefix(hist, draft, true, 0, 2, mut h_c0, mut l_c0)
+	s_c0 := pack_history_with_draft_prefix(hist, draft_ids, true, 0, 2, mut h_c0, mut l_c0)
 	assert s_c0 == 4
 
 	mut h_c1 := []i32{}
 	mut l_c1 := []i32{}
-	s_c1 := pack_history_with_draft_prefix(hist, draft, true, 2, 3, mut h_c1, mut l_c1)
+	s_c1 := pack_history_with_draft_prefix(hist, draft_ids, true, 2, 3, mut h_c1, mut l_c1)
 	assert s_c1 == 7
 
 	for r := 0; r < 2; r++ {
@@ -193,4 +196,192 @@ fn test_tree_gdn_commit_mode_fail_closed() {
 		15,
 		16,
 	]) == .unsupported_fail
+}
+
+struct TieSeqSpy {
+mut:
+	calls     int
+	seen_step int = -1
+	seen_row  int = -1
+}
+
+fn test_logit_tie_margin_guard_positive_and_nonfinite() {
+	eps := draft.default_low_prec_tie_eps
+	near_tie := draft.compute_logit_tie_margin([f32(10.00), 9.92, 1.0], true, eps)
+	assert near_tie.top1_idx == 0 && near_tie.top2_idx == 1
+	assert !near_tie.is_nonfinite
+	assert near_tie.delta > 0.07 && near_tie.delta < 0.09
+	assert near_tie.needs_fallback
+
+	clear := draft.compute_logit_tie_margin([f32(10.00), 8.00, 1.0], true, eps)
+	assert clear.top1_idx == 0 && clear.top2_idx == 1
+	assert !clear.is_nonfinite
+	assert math.abs(f64(clear.delta) - 2.0) < 1e-6
+	assert !clear.needs_fallback
+
+	exact_tie := draft.compute_logit_tie_margin([f32(5.0), 5.0, 1.0], true, eps)
+	assert exact_tie.delta == 0.0 && !exact_tie.is_nonfinite && exact_tie.needs_fallback
+
+	// Non-finite logits (NaN, +Inf, -Inf) and invalid tie_eps must fail closed.
+	nan_chk := draft.compute_logit_tie_margin([f32(10.0), f32(math.nan()), 1.0], true, eps)
+	assert nan_chk.is_nonfinite && nan_chk.needs_fallback
+	pinf_chk := draft.compute_logit_tie_margin([f32(math.inf(1)), 1.0, 0.0], true, eps)
+	assert pinf_chk.is_nonfinite && pinf_chk.needs_fallback
+	ninf_chk := draft.compute_logit_tie_margin([f32(10.0), f32(math.inf(-1)), 1.0], true, eps)
+	assert ninf_chk.is_nonfinite && ninf_chk.needs_fallback
+	bad_eps := draft.compute_logit_tie_margin([f32(10.0), 8.0, 1.0], true, f32(math.nan()))
+	assert bad_eps.is_nonfinite && bad_eps.needs_fallback
+
+	// Huge finite spread must not overflow delta into a false non-finite fallback.
+	huge := draft.compute_logit_tie_margin([f32(3.0e38), f32(-3.0e38)], true, eps)
+	assert !huge.is_nonfinite && !huge.needs_fallback
+
+	// Multi-row parallel greedy verify vs sequential rows=1 oracle.
+	mut sc := draft.new_spec_controller(4, true, false)
+	sc.tie_guard_enabled = true
+	sc.tie_eps = eps
+	oracle_seq := [i32(11), 99, 77]
+	mut spy := &TieSeqSpy{}
+
+	// Case A: all rows clear (delta=2.0 >= 0.15) -> no fallback.
+	clear_logits := [
+		f32(10.0), 8.0, 1.0,
+		f32(9.0), 7.0, 0.5,
+		f32(8.0), 6.0, 0.2,
+	]
+	ra := sc.verify_greedy_tie_chain(clear_logits, 3, [i32(0), 1, 2], [u32(11), 22], u32(33),
+		fn [mut spy, oracle_seq] (step int, row int) !i32 {
+		spy.calls++
+		spy.seen_step = step
+		spy.seen_row = row
+		return oracle_seq[row]
+	}) or {
+		assert false, 'unexpected clear error: ${err}'
+		return
+	}
+	assert !ra.fell_back && spy.calls == 0 && sc.tie_fallbacks == 0 && sc.tie_nonfinite_fallbacks == 0
+	assert ra.path == [i32(0), 1, 2] && ra.accepted == [u32(11), 22] && ra.bonus == u32(33)
+
+	// Case B: row 1 near-tie (delta=0.08 < 0.15) -> stop at step 1, emit sequential oracle token.
+	near_logits := [
+		f32(10.0), 8.0, 1.0,
+		f32(10.00), 9.92, 1.0,
+		f32(8.0), 6.0, 0.2,
+	]
+	rb := sc.verify_greedy_tie_chain(near_logits, 3, [i32(0), 1, 2], [u32(11), 22], u32(33),
+		fn [mut spy, oracle_seq] (step int, row int) !i32 {
+		spy.calls++
+		spy.seen_step = step
+		spy.seen_row = row
+		return oracle_seq[row]
+	}) or {
+		assert false, 'unexpected near-tie error: ${err}'
+		return
+	}
+	assert rb.fell_back && rb.stopped_step == 1 && rb.stopped_row == 1
+	assert spy.calls == 1 && spy.seen_step == 1 && spy.seen_row == 1
+	assert sc.tie_fallbacks == 1 && sc.tie_nonfinite_fallbacks == 0
+	assert rb.path == [i32(0), 1] && rb.accepted == [u32(11)] && rb.bonus == u32(oracle_seq[1])
+
+	// Case C: row 2 NaN -> stop at step 2, increment both tie_fallbacks and tie_nonfinite_fallbacks.
+	nan_logits := [
+		f32(10.0), 8.0, 1.0,
+		f32(9.0), 7.0, 0.5,
+		f32(8.0), f32(math.nan()), 0.2,
+	]
+	rc := sc.verify_greedy_tie_chain(nan_logits, 3, [i32(0), 1, 2], [u32(11), 22], u32(33),
+		fn [mut spy, oracle_seq] (step int, row int) !i32 {
+		spy.calls++
+		spy.seen_step = step
+		spy.seen_row = row
+		return oracle_seq[row]
+	}) or {
+		assert false, 'unexpected nan error: ${err}'
+		return
+	}
+	assert rc.fell_back && rc.stopped_step == 2 && rc.stopped_row == 2 && rc.check.is_nonfinite
+	assert spy.calls == 2 && sc.tie_fallbacks == 2 && sc.tie_nonfinite_fallbacks == 1
+	assert rc.path == [i32(0), 1, 2] && rc.accepted == [u32(11), 22]
+	assert rc.bonus == u32(oracle_seq[2])
+
+	// Case D: missing candidate_logits while tie_guard armed -> fail closed at step 0.
+	rd := sc.verify_greedy_tie_chain([]f32{}, 3, [i32(0), 1, 2], [u32(11), 22], u32(33),
+		fn [mut spy, oracle_seq] (step int, row int) !i32 {
+		spy.calls++
+		spy.seen_step = step
+		spy.seen_row = row
+		return oracle_seq[row]
+	}) or {
+		assert false, 'unexpected empty-logits error: ${err}'
+		return
+	}
+	assert rd.fell_back && rd.stopped_step == 0 && rd.check.is_nonfinite
+	assert spy.calls == 3 && sc.tie_fallbacks == 3 && sc.tie_nonfinite_fallbacks == 2
+	assert rd.path == [i32(0)] && rd.accepted.len == 0 && rd.bonus == u32(oracle_seq[0])
+}
+
+fn test_logit_tie_margin_guard_sabotage_and_negative_control() {
+	// Negative control 1: tie_eps = 0.0 skips near-tie trigger.
+	mut sc_zero := draft.new_spec_controller(4, true, false)
+	sc_zero.tie_guard_enabled = true
+	sc_zero.tie_eps = 0.0
+	near_row := [f32(10.00), 9.92, 1.0]
+	chk_zero := draft.compute_logit_tie_margin(near_row, true, 0.0)
+	assert !chk_zero.needs_fallback && !chk_zero.is_nonfinite
+	mut spy := &TieSeqSpy{}
+	rz := sc_zero.verify_greedy_tie_chain(near_row, 3, [i32(0)], []u32{}, u32(5),
+		fn [mut spy] (step int, row int) !i32 {
+		spy.calls++
+		return i32(42)
+	}) or {
+		assert false, 'unexpected zero-eps error: ${err}'
+		return
+	}
+	assert !rz.fell_back && spy.calls == 0 && sc_zero.tie_fallbacks == 0 && rz.bonus == u32(5)
+
+	// Negative control 2: tie_guard_enabled = false leaves finite FP32 greedy untouched.
+	chk_off := draft.compute_logit_tie_margin(near_row, false, draft.default_low_prec_tie_eps)
+	assert !chk_off.needs_fallback && !chk_off.is_nonfinite
+	// Non-finite still fails closed even when guard disabled and tie_eps = 0.0.
+	chk_off_nan := draft.compute_logit_tie_margin([f32(1.0), f32(math.nan())], false, 0.0)
+	assert chk_off_nan.is_nonfinite && chk_off_nan.needs_fallback
+
+	// Exact binary boundary proves strict `<` comparator (delta == tie_eps does not trigger).
+	chk_eq := draft.compute_logit_tie_margin([f32(10.25), 10.0], true, f32(0.25))
+	assert !chk_eq.needs_fallback
+
+	// Inverted comparator sabotage check: flipping `<` to `>` contradicts real guard verdict.
+	eps := draft.default_low_prec_tie_eps
+	chk_near := draft.compute_logit_tie_margin(near_row, true, eps)
+	chk_clear := draft.compute_logit_tie_margin([f32(10.0), 8.0, 1.0], true, eps)
+	inverted_near := chk_near.delta > eps
+	inverted_clear := chk_clear.delta < eps
+	assert inverted_near != chk_near.needs_fallback
+	assert !inverted_clear && chk_clear.delta >= eps && !chk_clear.needs_fallback
+}
+
+fn test_verify_dflash_tree_step_with_tie_guard_rejects_disabled_or_short_draft() {
+	mut sc := draft.new_spec_controller(4, true, false)
+	sc.tie_guard_enabled = true
+	sc.tie_eps = draft.default_low_prec_tie_eps
+
+	mut m_off := Qwen4ExpModel{}
+	m_off.cfg.spec_tree_enabled = false
+	acc_off, bonus_off, path_off := m_off.verify_dflash_tree_step_with_tie_guard(0, u32(1),
+		[u32(2), 3], [i32(0), 1], 0, [i32(0)], true, mut sc) or {
+		assert false, 'disabled spec_tree must return empty slices, not error: ${err}'
+		return
+	}
+	assert acc_off.len == 0 && bonus_off == 0 && path_off.len == 0
+	assert sc.tie_fallbacks == 0 && sc.tie_nonfinite_fallbacks == 0
+
+	mut m_on := Qwen4ExpModel{}
+	m_on.cfg.spec_tree_enabled = true
+	acc_short, bonus_short, path_short := m_on.verify_dflash_tree_step_with_tie_guard(0, u32(1),
+		[u32(2)], [i32(0)], 0, [i32(0)], true, mut sc) or {
+		assert false, 'short draft (< 2) must return empty slices, not error: ${err}'
+		return
+	}
+	assert acc_short.len == 0 && bonus_short == 0 && path_short.len == 0
+	assert sc.tie_fallbacks == 0 && sc.tie_nonfinite_fallbacks == 0
 }

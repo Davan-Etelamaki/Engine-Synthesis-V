@@ -183,8 +183,7 @@ fn test_wave206a_gr_mix_int4_r1_dp4a_up_and_inj_offload() {
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		rc_ref := unsafe {
-			gr_apply_down_up_int8_f16inj_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int8_f16inj_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&i8(d_down_i8), d_down_sc, &i8(d_up_i8), d_up_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)
@@ -205,8 +204,7 @@ fn test_wave206a_gr_mix_int4_r1_dp4a_up_and_inj_offload() {
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		rc_fast := unsafe {
-			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)
@@ -318,8 +316,7 @@ fn test_wave206a_gr_mix_int4_r1_dp4a_up_and_inj_offload() {
 		// 3x bit-exact CUDA graph replays.
 		assert stream_begin_capture(stream) == 0
 		rc_cap := unsafe {
-			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)
@@ -855,8 +852,7 @@ fn test_wave209b_gr_mix_int4_fused_p25_zero_barrier3() {
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		rc_ref := unsafe {
-			gr_apply_down_up_int8_f16inj_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int8_f16inj_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&i8(d_down_i8), d_down_sc, &i8(d_up_i8), d_up_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)
@@ -877,8 +873,7 @@ fn test_wave209b_gr_mix_int4_fused_p25_zero_barrier3() {
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		rc_fast := unsafe {
-			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)
@@ -944,8 +939,7 @@ fn test_wave209b_gr_mix_int4_fused_p25_zero_barrier3() {
 		// 3 consecutive CUDA-graph replays asserting bit-exactness with eager output.
 		assert stream_begin_capture(stream) == 0
 		rc_cap := unsafe {
-			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream)

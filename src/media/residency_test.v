@@ -723,3 +723,80 @@ fn test_default_role_cache_budgets_accept_large_controlnet_and_fail_closed() {
 	}
 	assert unknown_rel_failed, 'unknown component lease release must fail closed'
 }
+
+fn test_open_confined_safetensors_dirfd_rejects_escapes_and_non_regular() {
+	base := os.join_path(os.temp_dir(), 'esv_l12_confined_${os.getpid()}')
+	os.rmdir_all(base) or {}
+	root := os.join_path(base, 'root')
+	outside := os.join_path(base, 'outside')
+	nested := os.join_path(root, 'sub')
+	os.mkdir_all(nested) or { panic(err) }
+	os.mkdir_all(outside) or { panic(err) }
+	defer {
+		os.rmdir_all(base) or {}
+	}
+
+	ok_file := os.join_path(nested, 'ok.safetensors')
+	os.write_file(ok_file, 'safetensors-data') or { panic(err) }
+	out_file := os.join_path(outside, 'secret.safetensors')
+	os.write_file(out_file, 'outside-secret') or { panic(err) }
+	sym_leaf := os.join_path(root, 'escape_leaf.safetensors')
+	os.symlink(out_file, sym_leaf) or { panic(err) }
+	sym_dir := os.join_path(root, 'escape_dir')
+	os.symlink(outside, sym_dir) or { panic(err) }
+
+	// Valid nested regular file succeeds.
+	fd, resolved := open_confined_safetensors(root, 'sub/ok.safetensors') or { panic(err) }
+	assert fd >= 0
+	assert resolved.ends_with('/sub/ok.safetensors')
+	assert C.close(fd) == 0
+
+	// Reject .., leading /, backslash, wrong extension, symlink leaf, and symlink dir.
+	bad_inputs := [
+		'../outside/secret.safetensors',
+		'/etc/passwd.safetensors',
+		'sub\\ok.safetensors',
+		'sub/ok.bin',
+		'escape_leaf.safetensors',
+		'escape_dir/secret.safetensors',
+		'sub/./ok.safetensors',
+		'sub//ok.safetensors',
+	]
+	for bad in bad_inputs {
+		mut failed := false
+		if bad_fd, _ := open_confined_safetensors(root, bad) {
+			_ = C.close(bad_fd)
+		} else {
+			failed = true
+		}
+		assert failed, 'expected open_confined_safetensors to reject "${bad}"'
+	}
+
+	// Symlinked base_dir must remain accepted via resolve_confined_safetensors_path
+	// while still rejecting symlinked rel_name entries.
+	sym_base := os.join_path(base, 'sym_root')
+	os.symlink(root, sym_base) or { panic(err) }
+	resolved_sym_base := resolve_confined_safetensors_path(sym_base, 'sub/ok.safetensors') or {
+		panic('expected symlinked base_dir to resolve cleanly: ${err}')
+	}
+	assert resolved_sym_base.ends_with('/sub/ok.safetensors')
+
+	// fd-pinned handle remains bound to the original inode even after path replacement.
+	mut handle := resolve_confined_safetensors_pinned(sym_base, 'sub/ok.safetensors') or {
+		panic('expected resolve_confined_safetensors_pinned to succeed: ${err}')
+	}
+	assert handle.fd >= 0
+	assert handle.path.ends_with('/sub/ok.safetensors')
+	handle.verify_identity() or { panic('verify_identity failed on live handle: ${err}') }
+	repl_file := os.join_path(nested, 'ok_new.safetensors')
+	os.write_file(repl_file, 'replaced-bytes') or { panic(err) }
+	os.mv(repl_file, ok_file) or { panic(err) }
+	// Pinned fd still matches its original (dev, ino) despite path replacement.
+	handle.verify_identity() or { panic('verify_identity must hold on unlinked pinned inode: ${err}') }
+	handle.close() or { panic('handle close failed: ${err}') }
+	// Second close is idempotent; verify_identity fails closed once closed.
+	handle.close() or { panic('second handle close must be idempotent: ${err}') }
+	mut closed_err := false
+	handle.verify_identity() or { closed_err = true }
+	assert closed_err
+}

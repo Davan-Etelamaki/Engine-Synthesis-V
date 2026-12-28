@@ -3,10 +3,11 @@ module cognition
 import crypto.sha256
 import json2
 import strings
+import sync
 
 // ============================================================================
 // D3-16: Opt-in Multi-Sample Quorum-2 Semantic Consensus, Bash Canonicalization,
-//        Anti-Loop Stuck Escape, Pre-Submit Audit Gate & Sandboxed run_python
+//        Anti-Loop Stuck Escape & Pre-Submit Audit Gate
 // ============================================================================
 
 pub struct QuorumSample {
@@ -39,74 +40,66 @@ pub fn canonicalize_bash_command(cmd string) string {
 	for s.starts_with('cd . &&') {
 		s = s[7..].trim_space()
 	}
-	// Collapse whitespace outside quotes
-	mut tokens := []string{}
-	mut cur := strings.new_builder(32)
-	mut in_sq := false
-	mut in_dq := false
-	for ch in s {
-		if ch == `'` && !in_dq {
-			in_sq = !in_sq
-			cur.write_u8(ch)
-			continue
-		}
-		if ch == `"` && !in_sq {
-			in_dq = !in_dq
-			cur.write_u8(ch)
-			continue
-		}
-		if !in_sq && !in_dq && (ch == ` ` || ch == `\t` || ch == `\n` || ch == `\r`) {
-			if cur.len > 0 {
-				tokens << cur.str()
-				cur = strings.new_builder(32)
-			}
-			continue
-		}
-		cur.write_u8(ch)
-	}
-	if cur.len > 0 {
-		tokens << cur.str()
-	}
-	if tokens.len == 0 {
+	// Quote-aware shell tokenization via lex_shell_command.
+	segs := lex_shell_command(s)
+	if segs.len == 0 {
 		return ''
 	}
-	// Merge adjacent single-letter short flags (e.g. `-l -a` -> `-al`)
-	mut out := []string{cap: tokens.len}
-	mut i := 0
-	for i < tokens.len {
-		tok := tokens[i]
-		if tok.len >= 2 && tok[0] == `-` && tok[1] != `-` && i > 0 {
-			mut flags := []u8{}
-			mut j := i
-			for j < tokens.len && tokens[j].len >= 2 && tokens[j][0] == `-` && tokens[j][1] != `-` {
-				mut all_alpha := true
-				for b in tokens[j][1..] {
-					if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`)) {
-						all_alpha = false
-						break
-					}
-				}
-				if !all_alpha {
-					break
-				}
-				for b in tokens[j][1..] {
-					if b !in flags {
-						flags << b
-					}
-				}
-				j++
-			}
-			if flags.len > 0 && j > i {
-				flags.sort()
-				out << '-' + flags.bytestr()
-				i = j
-				continue
+	mut parts := []string{cap: segs.len * 2}
+	for si, seg in segs {
+		mut tokens := []string{cap: seg.argv.len}
+		for a in seg.argv {
+			if a.contains_any(" \t\r\n;|&") {
+				tokens << "'" + a.replace("'", "'\\''") + "'"
+			} else {
+				tokens << a
 			}
 		}
-		out << tok
-		i++
+		// Merge adjacent single-letter short flags (e.g. `-l -a` -> `-al`)
+		mut out := []string{cap: tokens.len}
+		mut i := 0
+		for i < tokens.len {
+			tok := tokens[i]
+			if tok.len >= 2 && tok[0] == `-` && tok[1] != `-` && i > 0 {
+				mut flags := []u8{}
+				mut j := i
+				for j < tokens.len && tokens[j].len >= 2 && tokens[j][0] == `-`
+					&& tokens[j][1] != `-` {
+					mut all_alpha := true
+					for b in tokens[j][1..] {
+						if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`)) {
+							all_alpha = false
+							break
+						}
+					}
+					if !all_alpha {
+						break
+					}
+					for b in tokens[j][1..] {
+						if b !in flags {
+							flags << b
+						}
+					}
+					j++
+				}
+				if flags.len > 0 && j > i {
+					flags.sort()
+					out << '-' + flags.bytestr()
+					i = j
+					continue
+				}
+			}
+			out << tok
+			i++
+		}
+		if out.len > 0 {
+			parts << out.join(' ')
+		}
+		if seg.op.len > 0 && si + 1 < segs.len {
+			parts << seg.op
+		}
 	}
-	return out.join(' ')
+	return parts.join(' ')
 }
 
 pub fn canonicalize_semantic_answer(text string, tools []ParsedToolCall) string {
@@ -218,11 +211,11 @@ pub enum StuckEscapeAction {
 
 pub struct StuckEscapeState {
 pub mut:
-	recent_sigs      []string
-	max_window       int = 12
-	nudge_threshold  int = 3
-	abort_threshold  int = 5
-	escape_count     int
+	recent_sigs     []string
+	max_window      int = 12
+	nudge_threshold int = 3
+	abort_threshold int = 5
+	escape_count    int
 }
 
 pub struct StuckEscapeVerdict {
@@ -240,8 +233,9 @@ pub fn check_stuck_escape(mut st StuckEscapeState, action_sig string) StuckEscap
 		}
 	}
 	st.recent_sigs << sig
-	if st.max_window > 0 && st.recent_sigs.len > st.max_window {
-		st.recent_sigs = st.recent_sigs[st.recent_sigs.len - st.max_window..].clone()
+	win_cap := if st.max_window > 0 { st.max_window } else { 12 }
+	for st.recent_sigs.len > win_cap {
+		st.recent_sigs.delete(0)
 	}
 	mut reps := 0
 	for s in st.recent_sigs {
@@ -330,7 +324,12 @@ pub fn audit_before_submit_with_reason(response_text string, tools []ParsedToolC
 		}
 	}
 	mut ic := new_stream_integrity_checker()
-	for f in ic.feed_with_reason(response_text, finish_reason) {
+	integrity_findings := if finish_reason.len == 0 {
+		ic.feed(response_text)
+	} else {
+		ic.feed_with_reason(response_text, finish_reason)
+	}
+	for f in integrity_findings {
 		fails << f
 	}
 	deg := score_degradation_axes(response_text)
@@ -578,90 +577,6 @@ pub fn score_degradation_axes(text string) DegradationAxesScore {
 	}
 }
 
-// ---- Sandboxed run_python Verification Policy (Pure V, zero .py files) ----
-
-pub struct PythonSandboxVerdict {
-pub:
-	allowed         bool
-	blocked_reasons []string
-	sandbox_flags   []string
-	max_timeout_ms  int = 5000
-	max_mem_mb      int = 256
-}
-
-pub fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
-	mut reasons := []string{}
-	if code.trim_space().len == 0 {
-		reasons << 'empty_code'
-	}
-	if code.len > 65536 {
-		reasons << 'code_exceeds_64kb_limit'
-	}
-	low := code.to_lower()
-	forbidden := [
-		'import os',
-		'from os ',
-		'import subprocess',
-		'from subprocess ',
-		'import socket',
-		'from socket ',
-		'import ctypes',
-		'from ctypes ',
-		'import pty',
-		'import shutil',
-		'import urllib',
-		'import requests',
-		'import http.client',
-		'__import__(',
-		'eval(',
-		'exec(',
-		'open(',
-		'os.system(',
-		'os.popen(',
-		'__subclasses__',
-	]
-	for pat in forbidden {
-		if low.contains(pat) {
-			reasons << 'forbidden_symbol:${pat}'
-		}
-	}
-	// Check balanced parentheses / brackets / braces outside string literals.
-	mut paren := 0
-	mut brack := 0
-	mut brace := 0
-	mut in_sq := false
-	mut in_dq := false
-	mut prev := u8(0)
-	for ch in code {
-		if ch == `'` && !in_dq && prev != `\\` {
-			in_sq = !in_sq
-		} else if ch == `"` && !in_sq && prev != `\\` {
-			in_dq = !in_dq
-		} else if !in_sq && !in_dq {
-			match ch {
-				`(` { paren++ }
-				`)` { paren-- }
-				`[` { brack++ }
-				`]` { brack-- }
-				`{` { brace++ }
-				`}` { brace-- }
-				else {}
-			}
-		}
-		prev = ch
-	}
-	if paren != 0 || brack != 0 || brace != 0 {
-		reasons << 'unbalanced_delimiters'
-	}
-	return PythonSandboxVerdict{
-		allowed:         reasons.len == 0
-		blocked_reasons: reasons
-		sandbox_flags:   ['-I', '-S', '-B']
-		max_timeout_ms:  5000
-		max_mem_mb:      256
-	}
-}
-
 // ---- Session Prompt-Growth Spiral Tracker (512-session LRU) ----
 
 struct SessionGrowthEntry {
@@ -680,6 +595,7 @@ pub mut:
 	growth_ratio f64 = 3.0
 	min_turns    int = 4
 mut:
+	mu       &sync.Mutex
 	seq      u64
 	sessions map[string]SessionGrowthEntry
 }
@@ -690,6 +606,7 @@ pub fn new_session_growth_tracker() &SessionGrowthTracker {
 		budget_gate:  8000
 		growth_ratio: 3.0
 		min_turns:    4
+		mu:           sync.new_mutex()
 		sessions:     map[string]SessionGrowthEntry{}
 	}
 }
@@ -697,6 +614,13 @@ pub fn new_session_growth_tracker() &SessionGrowthTracker {
 pub fn (mut t SessionGrowthTracker) record_turn(session_id string, prompt_tokens int) bool {
 	if session_id.len == 0 || prompt_tokens < 0 {
 		return false
+	}
+	if t.mu == unsafe { nil } {
+		t.mu = sync.new_mutex()
+	}
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
 	}
 	t.seq++
 	if session_id !in t.sessions && t.sessions.len >= t.max_sessions {

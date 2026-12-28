@@ -418,23 +418,38 @@ fn pm_vote_gpu(mut l PmLevel, f &PmField, r int, uniform bool, s2 f64) bool {
 		nnf_bytes := u64(n) * 2 * 4
 		dist_bytes := u64(n) * 4
 		mask_bytes := u64(n)
-		d_src := cuda_upload_opt(src_rgb.data, rgb_bytes) or { return false }
+		d_src := cuda_upload_opt(src_rgb.data, rgb_bytes) or {
+			eprintln('[diffusion] patchmatch upload d_src (${rgb_bytes}) failed: ${err}')
+			return false
+		}
 		defer {
 			cuda.free_device(d_src)
 		}
-		d_nnf := cuda_upload_opt(nnf_xy.data, nnf_bytes) or { return false }
+		d_nnf := cuda_upload_opt(nnf_xy.data, nnf_bytes) or {
+			eprintln('[diffusion] patchmatch upload d_nnf (${nnf_bytes}) failed: ${err}')
+			return false
+		}
 		defer {
 			cuda.free_device(d_nnf)
 		}
-		d_dist := cuda_upload_opt(nnf_dist.data, dist_bytes) or { return false }
+		d_dist := cuda_upload_opt(nnf_dist.data, dist_bytes) or {
+			eprintln('[diffusion] patchmatch upload d_dist (${dist_bytes}) failed: ${err}')
+			return false
+		}
 		defer {
 			cuda.free_device(d_dist)
 		}
-		d_mask := cuda_upload_opt(l.hole.data, mask_bytes) or { return false }
+		d_mask := cuda_upload_opt(l.hole.data, mask_bytes) or {
+			eprintln('[diffusion] patchmatch upload d_mask (${mask_bytes}) failed: ${err}')
+			return false
+		}
 		defer {
 			cuda.free_device(d_mask)
 		}
-		d_dst := cuda.malloc_device(rgb_bytes) or { return false }
+		d_dst := cuda.malloc_device(rgb_bytes) or {
+			eprintln('[diffusion] patchmatch malloc d_dst (${rgb_bytes}) failed: ${err}')
+			return false
+		}
 		defer {
 			cuda.free_device(d_dst)
 		}

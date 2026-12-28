@@ -465,7 +465,10 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
                     uint2 gv = *reinterpret_cast<const uint2*>(gate_buf + g_off);
                     float2 gp0 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
                     float2 gp1 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
-                    g0 = gp0.x; g1 = gp0.y; g2 = gp1.x; g3 = gp1.y;
+                    g0 = gp0.x;
+                    g1 = gp0.y;
+                    g2 = gp1.x;
+                    g3 = gp1.y;
                 } else {
                     g0 = __half2float(gate_buf[g_off + 0]); g1 = __half2float(gate_buf[g_off + 1]);
                     g2 = __half2float(gate_buf[g_off + 2]); g3 = __half2float(gate_buf[g_off + 3]);
@@ -476,7 +479,10 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
                         uint2 sv = *reinterpret_cast<const uint2*>(o_suh + col_base);
                         float2 sp0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
                         float2 sp1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
-                        s0 = sp0.x; s1 = sp0.y; s2 = sp1.x; s3 = sp1.y;
+                        s0 = sp0.x;
+                        s1 = sp0.y;
+                        s2 = sp1.x;
+                        s3 = sp1.y;
                     } else {
                         s0 = __half2float(o_suh[col_base + 0]); s1 = __half2float(o_suh[col_base + 1]);
                         s2 = __half2float(o_suh[col_base + 2]); s3 = __half2float(o_suh[col_base + 3]);
@@ -533,7 +539,10 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
                             uint2 gv = *reinterpret_cast<const uint2*>(gate_buf + g_off);
                             float2 gp0 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
                             float2 gp1 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
-                            g0 = gp0.x; g1 = gp0.y; g2 = gp1.x; g3 = gp1.y;
+                            g0 = gp0.x;
+                            g1 = gp0.y;
+                            g2 = gp1.x;
+                            g3 = gp1.y;
                         } else {
                             g0 = __half2float(gate_buf[g_off + 0]); g1 = __half2float(gate_buf[g_off + 1]);
                             g2 = __half2float(gate_buf[g_off + 2]); g3 = __half2float(gate_buf[g_off + 3]);
@@ -544,7 +553,10 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
                                 uint2 sv = *reinterpret_cast<const uint2*>(o_suh + col_base);
                                 float2 sp0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
                                 float2 sp1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
-                                s0 = sp0.x; s1 = sp0.y; s2 = sp1.x; s3 = sp1.y;
+                                s0 = sp0.x;
+                                s1 = sp0.y;
+                                s2 = sp1.x;
+                                s3 = sp1.y;
                             } else {
                                 s0 = __half2float(o_suh[col_base + 0]); s1 = __half2float(o_suh[col_base + 1]);
                                 s2 = __half2float(o_suh[col_base + 2]); s3 = __half2float(o_suh[col_base + 3]);
@@ -751,7 +763,10 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
                     uint2 gv = *reinterpret_cast<const uint2*>(gate_buf + g_off);
                     float2 gp0 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
                     float2 gp1 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
-                    g0 = gp0.x; g1 = gp0.y; g2 = gp1.x; g3 = gp1.y;
+                    g0 = gp0.x;
+                    g1 = gp0.y;
+                    g2 = gp1.x;
+                    g3 = gp1.y;
                 } else {
                     g0 = __half2float(gate_buf[g_off + 0]); g1 = __half2float(gate_buf[g_off + 1]);
                     g2 = __half2float(gate_buf[g_off + 2]); g3 = __half2float(gate_buf[g_off + 3]);
@@ -762,7 +777,10 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
                         uint2 sv = *reinterpret_cast<const uint2*>(o_suh + col_base);
                         float2 sp0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
                         float2 sp1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
-                        s0 = sp0.x; s1 = sp0.y; s2 = sp1.x; s3 = sp1.y;
+                        s0 = sp0.x;
+                        s1 = sp0.y;
+                        s2 = sp1.x;
+                        s3 = sp1.y;
                     } else {
                         s0 = __half2float(o_suh[col_base + 0]); s1 = __half2float(o_suh[col_base + 1]);
                         s2 = __half2float(o_suh[col_base + 2]); s3 = __half2float(o_suh[col_base + 3]);

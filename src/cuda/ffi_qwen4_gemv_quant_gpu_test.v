@@ -20,7 +20,6 @@ import math
 //   - Parity vs CPU FP32 reference, cuBLAS reference, or bit-exact paths.
 //   - CUDA Graph replay determinism and zero stale L1/__ldg on mutations.
 
-
 // --- Shared helpers (ffi_wave206b_gpu_test.v) ---
 
 fn q4gemv_w206b_f32_to_f16(v f32) u16 {
@@ -459,8 +458,7 @@ fn test_wave263a_gemv_exl3_had_banded_bf16_bit_exact() {
 		// Reference: standalone dflash2_cast_bf16_to_f16 + FP16 banded LM head
 		assert memcpy_sync(d_y_ref, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert dflash2_cast_bf16_to_f16(d_x_bf16, d_x_f16, i32(rows * k_dim), stream) == 0
-		gemv_exl3_had_banded(
-			d_x_f16, d_trellis, d_suh, d_svh, d_work_x, d_y_ref,
+		gemv_exl3_had_banded(d_x_f16, d_trellis, d_suh, d_svh, d_work_x, d_y_ref,
 			i32(rows), i32(k_dim), i32(full_n_dim),
 			i32(band0_end), i32(band1_start), i32(band1_end),
 			i32(bpw), i32(cb), i32(0), stream) or {
@@ -472,8 +470,7 @@ fn test_wave263a_gemv_exl3_had_banded_bf16_bit_exact() {
 
 		// Fused BF16-in banded LM head (no standalone cast)
 		assert memcpy_sync(d_y_bf16, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
-		gemv_exl3_had_banded(
-			d_x_bf16, d_trellis, d_suh, d_svh, d_work_x, d_y_bf16,
+		gemv_exl3_had_banded(d_x_bf16, d_trellis, d_suh, d_svh, d_work_x, d_y_bf16,
 			i32(rows), i32(k_dim), i32(full_n_dim),
 			i32(band0_end), i32(band1_start), i32(band1_end),
 			i32(bpw), i32(cb), i32(1), stream) or {
@@ -492,8 +489,7 @@ fn test_wave263a_gemv_exl3_had_banded_bf16_bit_exact() {
 
 		// 3x bit-exact CUDA graph replays with Law 33 NaN poisoning
 		assert stream_begin_capture(stream) == 0
-		gemv_exl3_had_banded(
-			d_x_bf16, d_trellis, d_suh, d_svh, d_work_x, d_y_bf16,
+		gemv_exl3_had_banded(d_x_bf16, d_trellis, d_suh, d_svh, d_work_x, d_y_bf16,
 			i32(rows), i32(k_dim), i32(full_n_dim),
 			i32(band0_end), i32(band1_start), i32(band1_end),
 			i32(bpw), i32(cb), i32(1), stream) or {
@@ -599,11 +595,26 @@ fn test_gpu_gemv_dense_dual_coherency_parity() {
 		h_wb_f[i] = q4gemv_w95_f16_to_f32(h_wb[i])
 	}
 
-	d_x := malloc_device(u64(max_rows * k_dim) * 2) or { assert false, '${err}'; return }
-	d_wa := malloc_device(u64(h_wa.len) * 2) or { assert false, '${err}'; return }
-	d_wb := malloc_device(u64(h_wb.len) * 2) or { assert false, '${err}'; return }
-	d_ya := malloc_device(u64(max_rows * n_a) * 2) or { assert false, '${err}'; return }
-	d_yb := malloc_device(u64(max_rows * n_b) * 2) or { assert false, '${err}'; return }
+	d_x := malloc_device(u64(max_rows * k_dim) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_wa := malloc_device(u64(h_wa.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_wb := malloc_device(u64(h_wb.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_ya := malloc_device(u64(max_rows * n_a) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_yb := malloc_device(u64(max_rows * n_b) * 2) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_x)
 		free_device(d_wa)
@@ -701,16 +712,46 @@ fn test_gpu_exl3_qkv_and_dual_row1_parity_and_determinism() {
 			rng = rng * u32(1664525) + u32(1013904223)
 			h_tb[i] = rng
 		}
-		d_x := malloc_device(u64(2 * k_dim) * 2) or { assert false, '${err}'; return }
-		d_suh := malloc_device(u64(k_dim) * 2) or { assert false, '${err}'; return }
-		d_svh_a := malloc_device(u64(n_a) * 2) or { assert false, '${err}'; return }
-		d_svh_b := malloc_device(u64(n_b) * 2) or { assert false, '${err}'; return }
-		d_ta := malloc_device(u64(ta_u32) * 4) or { assert false, '${err}'; return }
-		d_tb := malloc_device(u64(tb_u32) * 4) or { assert false, '${err}'; return }
-		d_ya1 := malloc_device(u64(n_a + canary_n) * 2) or { assert false, '${err}'; return }
-		d_yb1 := malloc_device(u64(n_b + canary_n) * 2) or { assert false, '${err}'; return }
-		d_ya2 := malloc_device(u64(2 * n_a + canary_n) * 2) or { assert false, '${err}'; return }
-		d_yb2 := malloc_device(u64(2 * n_b + canary_n) * 2) or { assert false, '${err}'; return }
+		d_x := malloc_device(u64(2 * k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_suh := malloc_device(u64(k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_svh_a := malloc_device(u64(n_a) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_svh_b := malloc_device(u64(n_b) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_ta := malloc_device(u64(ta_u32) * 4) or {
+			assert false, '${err}'
+			return
+		}
+		d_tb := malloc_device(u64(tb_u32) * 4) or {
+			assert false, '${err}'
+			return
+		}
+		d_ya1 := malloc_device(u64(n_a + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_yb1 := malloc_device(u64(n_b + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_ya2 := malloc_device(u64(2 * n_a + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_yb2 := malloc_device(u64(2 * n_b + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
 		defer {
 			free_device(d_x)
 			free_device(d_suh)
@@ -809,21 +850,63 @@ fn test_gpu_exl3_qkv_and_dual_row1_parity_and_determinism() {
 			rng = rng * u32(1664525) + u32(1013904223)
 			h_tk[i] = rng
 		}
-		d_x := malloc_device(u64(2 * k_dim) * 2) or { assert false, '${err}'; return }
-		d_suh := malloc_device(u64(k_dim) * 2) or { assert false, '${err}'; return }
-		d_svh_q := malloc_device(u64(q_n) * 2) or { assert false, '${err}'; return }
-		d_svh_k := malloc_device(u64(k_n) * 2) or { assert false, '${err}'; return }
-		d_tq := malloc_device(u64(tq_u32) * 4) or { assert false, '${err}'; return }
-		d_tk := malloc_device(u64(tk_u32) * 4) or { assert false, '${err}'; return }
+		d_x := malloc_device(u64(2 * k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_suh := malloc_device(u64(k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_svh_q := malloc_device(u64(q_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_svh_k := malloc_device(u64(k_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_tq := malloc_device(u64(tq_u32) * 4) or {
+			assert false, '${err}'
+			return
+		}
+		d_tk := malloc_device(u64(tk_u32) * 4) or {
+			assert false, '${err}'
+			return
+		}
 		q_half := q_n / 2
-		d_q1 := malloc_device(u64(q_half + canary_n) * 2) or { assert false, '${err}'; return }
-		d_g1 := malloc_device(u64(q_half + canary_n) * 2) or { assert false, '${err}'; return }
-		d_k1 := malloc_device(u64(k_n + canary_n) * 2) or { assert false, '${err}'; return }
-		d_v1 := malloc_device(u64(v_n + canary_n) * 2) or { assert false, '${err}'; return }
-		d_q2 := malloc_device(u64(2 * q_half + canary_n) * 2) or { assert false, '${err}'; return }
-		d_g2 := malloc_device(u64(2 * q_half + canary_n) * 2) or { assert false, '${err}'; return }
-		d_k2 := malloc_device(u64(2 * k_n + canary_n) * 2) or { assert false, '${err}'; return }
-		d_v2 := malloc_device(u64(2 * v_n + canary_n) * 2) or { assert false, '${err}'; return }
+		d_q1 := malloc_device(u64(q_half + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_g1 := malloc_device(u64(q_half + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_k1 := malloc_device(u64(k_n + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_v1 := malloc_device(u64(v_n + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_q2 := malloc_device(u64(2 * q_half + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_g2 := malloc_device(u64(2 * q_half + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_k2 := malloc_device(u64(2 * k_n + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_v2 := malloc_device(u64(2 * v_n + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
 		defer {
 			free_device(d_x)
 			free_device(d_suh)
@@ -944,13 +1027,34 @@ fn test_gpu_exl3_had_row1_mma_z_parity_and_determinism() {
 			h_trellis[i] = rng
 		}
 
-		d_x := malloc_device(u64(2 * k_dim) * 2) or { assert false, '${err}'; return }
-		d_suh := malloc_device(u64(k_dim) * 2) or { assert false, '${err}'; return }
-		d_svh := malloc_device(u64(n_dim) * 2) or { assert false, '${err}'; return }
-		d_trellis := malloc_device(u64(trellis_u32) * 4) or { assert false, '${err}'; return }
-		d_work := malloc_device(u64(2 * k_dim) * 2) or { assert false, '${err}'; return }
-		d_y1 := malloc_device(u64(n_dim + canary_n) * 2) or { assert false, '${err}'; return }
-		d_y2 := malloc_device(u64(2 * n_dim + canary_n) * 2) or { assert false, '${err}'; return }
+		d_x := malloc_device(u64(2 * k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_suh := malloc_device(u64(k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_svh := malloc_device(u64(n_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_trellis := malloc_device(u64(trellis_u32) * 4) or {
+			assert false, '${err}'
+			return
+		}
+		d_work := malloc_device(u64(2 * k_dim) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_y1 := malloc_device(u64(n_dim + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
+		d_y2 := malloc_device(u64(2 * n_dim + canary_n) * 2) or {
+			assert false, '${err}'
+			return
+		}
 		defer {
 			free_device(d_x)
 			free_device(d_suh)

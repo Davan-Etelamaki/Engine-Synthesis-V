@@ -281,3 +281,97 @@ fn test_stage2_exact_threshold_boundary_skips_stage3() {
 	assert res.stage_applied == 2
 	assert msgs.len == measure_msgs.len
 }
+
+fn test_stage1_preserves_unmaskable_tools_above_1500_chars() {
+	mut comp := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	payload_commit := 'c'.repeat(2000)
+	payload_save := 's'.repeat(2000)
+	payload_inspect := 'i'.repeat(2000)
+	payload_stack := 'l'.repeat(2000)
+	payload_verify := 'v'.repeat(2000)
+	payload_fetch := 'f'.repeat(2000)
+	payload_recent1 := 'r'.repeat(2000)
+	payload_recent2 := 'q'.repeat(2000)
+
+	// Total tool payload is 16,000 bytes (< 50k batched elision trigger) and
+	// ~4,000 tokens (between threshold/2=2662 and threshold=5324), forcing Stage 1.
+	mut msgs := [
+		ImageAgentMessage{ role: 'user', content: 'Anchor request' },
+		ImageAgentMessage{
+			role:       'assistant'
+			tool_calls: [
+				ImageAgentToolCall{ id: 't1', name: 'commit_layers', arguments: '{}' },
+				ImageAgentToolCall{ id: 't2', name: 'save_image', arguments: '{}' },
+				ImageAgentToolCall{ id: 't3', name: 'inspect_canvas', arguments: '{}' },
+				ImageAgentToolCall{ id: 't4', name: 'get_layer_stack', arguments: '{}' },
+				ImageAgentToolCall{ id: 't5', name: 'verify_edit', arguments: '{}' },
+				ImageAgentToolCall{ id: 't6', name: 'web_fetch', arguments: '{}' },
+				ImageAgentToolCall{ id: 't7', name: 'run_deterministic_ops', arguments: '{}' },
+				ImageAgentToolCall{ id: 't8', name: 'analyze_image_region', arguments: '{}' },
+			]
+		},
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't1', content: payload_commit },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't2', content: payload_save },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't3', content: payload_inspect },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't4', content: payload_stack },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't5', content: payload_verify },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't6', content: payload_fetch },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't7', content: payload_recent1 },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 't8', content: payload_recent2 },
+	]
+	res := comp.compact_messages(mut msgs, 100, 1)
+	assert res.stage_applied == 1
+	assert comp.elisions_run == 1
+	// Every unmaskable tool (>1500 chars) stays verbatim.
+	assert msgs[2].content == payload_commit
+	assert msgs[3].content == payload_save
+	assert msgs[4].content == payload_inspect
+	assert msgs[5].content == payload_stack
+	assert msgs[6].content == payload_verify
+	// Maskable older tool is elided; newest 2 tools stay intact.
+	assert msgs[7].content.contains('[elided older tool payload]')
+	assert msgs[7].content.len < 600
+	assert msgs[8].content == payload_recent1
+	assert msgs[9].content == payload_recent2
+
+	// When every older >1500-char tool is unmaskable, Stage 1 elides nothing.
+	mut comp_only_unmaskable := AgentContextCompactor{
+		context_window:    8192
+		max_output_tokens: 512
+	}
+	mut unmask_msgs := [
+		ImageAgentMessage{ role: 'user', content: 'Anchor request' },
+		ImageAgentMessage{
+			role:       'assistant'
+			tool_calls: [
+				ImageAgentToolCall{ id: 'u1', name: 'commit_layers', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u2', name: 'save_image', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u3', name: 'inspect_canvas', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u4', name: 'get_layer_stack', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u5', name: 'verify_edit', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u6', name: 'run_deterministic_ops', arguments: '{}' },
+				ImageAgentToolCall{ id: 'u7', name: 'analyze_image_region', arguments: '{}' },
+			]
+		},
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u1', content: payload_commit },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u2', content: payload_save },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u3', content: payload_inspect },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u4', content: payload_stack },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u5', content: payload_verify },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u6', content: payload_recent1 },
+		ImageAgentMessage{ role: 'tool', tool_call_id: 'u7', content: payload_recent2 },
+	]
+	res_u := comp_only_unmaskable.compact_messages(mut unmask_msgs, 100, 1)
+	assert res_u.stage_applied == 0
+	assert comp_only_unmaskable.elisions_run == 0
+	assert unmask_msgs[2].content == payload_commit
+	assert unmask_msgs[3].content == payload_save
+	assert unmask_msgs[4].content == payload_inspect
+	assert unmask_msgs[5].content == payload_stack
+	assert unmask_msgs[6].content == payload_verify
+	assert unmask_msgs[7].content == payload_recent1
+	assert unmask_msgs[8].content == payload_recent2
+}

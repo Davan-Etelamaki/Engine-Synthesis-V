@@ -1033,6 +1033,9 @@ fn eval_jinja_tokens(toks []JTplTok, start int, end int, mut env JinjaEnv, mut o
 					}
 				}
 			}
+			if mname !in env.macros && env.macros.len >= max_jinja_macros {
+				return error('jinja macro table limit exceeded (${max_jinja_macros})')
+			}
 			env.macros[mname] = JMacro{
 				name:      mname
 				params:    params

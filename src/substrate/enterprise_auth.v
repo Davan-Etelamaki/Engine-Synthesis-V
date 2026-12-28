@@ -29,36 +29,151 @@ pub fn sha256_hex_str(s string) string {
 	return sha256.hexhash(s)
 }
 
+pub const min_named_admin_key_len = 32
+pub const max_named_admin_keys = 64
+
 pub struct HotTokenStore {
 pub mut:
-	http_token_hash    string
-	metrics_token_hash string
-	reload_count       u64
+	http_token_hash      string
+	http_token_hashes    []string
+	metrics_token_hash   string
+	metrics_token_hashes []string
+	admin_write_keys     map[string]string
+	admin_read_keys      map[string]string
+	reload_count         u64
 }
 
 pub fn new_hot_token_store(http_token string, metrics_token string) HotTokenStore {
+	http_h := if http_token.len > 0 { sha256_hex_str(http_token) } else { '' }
+	metrics_h := if metrics_token.len > 0 { sha256_hex_str(metrics_token) } else { '' }
 	return HotTokenStore{
-		http_token_hash:    if http_token.len > 0 { sha256_hex_str(http_token) } else { '' }
-		metrics_token_hash: if metrics_token.len > 0 { sha256_hex_str(metrics_token) } else { '' }
-		reload_count:       0
+		http_token_hash:      http_h
+		http_token_hashes:    if http_h.len > 0 { [http_h] } else { []string{} }
+		metrics_token_hash:   metrics_h
+		metrics_token_hashes: if metrics_h.len > 0 { [metrics_h] } else { []string{} }
+		admin_write_keys:     map[string]string{}
+		admin_read_keys:      map[string]string{}
+		reload_count:         0
 	}
+}
+
+fn match_token_hashes_ct(cand_hash string, primary string, extras []string) bool {
+	mut matched := false
+	if primary.len > 0 && constant_time_eq(cand_hash, primary) {
+		matched = true
+	}
+	for h in extras {
+		if h.len > 0 && constant_time_eq(cand_hash, h) {
+			matched = true
+		}
+	}
+	return matched
+}
+
+pub fn (mut s HotTokenStore) rotate_http_tokens(tokens []string) ! {
+	if tokens.len == 0 {
+		return error('rotate_http_tokens requires at least one token')
+	}
+	mut hashes := []string{cap: tokens.len}
+	for tok in tokens {
+		t := tok.trim_space()
+		if t.len == 0 {
+			return error('rotate_http_tokens rejects empty token entry')
+		}
+		hashes << sha256_hex_str(t)
+	}
+	s.http_token_hash = hashes[0]
+	s.http_token_hashes = hashes
+	s.reload_count++
+}
+
+pub fn (mut s HotTokenStore) rotate_metrics_tokens(tokens []string) ! {
+	if tokens.len == 0 {
+		return error('rotate_metrics_tokens requires at least one token')
+	}
+	mut hashes := []string{cap: tokens.len}
+	for tok in tokens {
+		t := tok.trim_space()
+		if t.len == 0 {
+			return error('rotate_metrics_tokens rejects empty token entry')
+		}
+		hashes << sha256_hex_str(t)
+	}
+	s.metrics_token_hash = hashes[0]
+	s.metrics_token_hashes = hashes
+	s.reload_count++
+}
+
+pub fn (mut s HotTokenStore) register_named_admin_key(name string, raw_key string, writable bool) ! {
+	n := name.trim_space()
+	k := raw_key.trim_space()
+	if n.len == 0 {
+		return error('named admin key requires non-empty name')
+	}
+	if k.len < min_named_admin_key_len {
+		return error('named admin key must be at least ${min_named_admin_key_len} characters')
+	}
+	digest := sha256_hex_str(k)
+	if writable {
+		if n !in s.admin_write_keys && s.admin_write_keys.len >= max_named_admin_keys {
+			return error('named admin write key count exceeds limit ${max_named_admin_keys}')
+		}
+		s.admin_read_keys.delete(n)
+		s.admin_write_keys[n] = digest
+	} else {
+		if n !in s.admin_read_keys && s.admin_read_keys.len >= max_named_admin_keys {
+			return error('named admin read key count exceeds limit ${max_named_admin_keys}')
+		}
+		s.admin_write_keys.delete(n)
+		s.admin_read_keys[n] = digest
+	}
+}
+
+pub fn (s &HotTokenStore) has_named_admin_keys() bool {
+	return s.admin_write_keys.len > 0 || s.admin_read_keys.len > 0
+}
+
+// verify_named_admin_key checks candidate against named 32-char admin.{write,read}_keys.
+// Write keys satisfy both read and write checks; read keys satisfy read-only checks.
+pub fn (s &HotTokenStore) verify_named_admin_key(candidate string, require_write bool) (bool, string) {
+	if candidate.len == 0 || (s.admin_write_keys.len == 0 && s.admin_read_keys.len == 0) {
+		return false, ''
+	}
+	cand_hash := sha256_hex_str(candidate)
+	mut matched := false
+	mut matched_name := ''
+	for name, digest in s.admin_write_keys {
+		if constant_time_eq(cand_hash, digest) {
+			matched = true
+			matched_name = name
+		}
+	}
+	if !require_write {
+		for name, digest in s.admin_read_keys {
+			if constant_time_eq(cand_hash, digest) && !matched {
+				matched = true
+				matched_name = name
+			}
+		}
+	}
+	return matched, matched_name
 }
 
 pub fn (s &HotTokenStore) verify_http_token(candidate string) bool {
-	if s.http_token_hash.len == 0 || candidate.len == 0 {
+	if (s.http_token_hash.len == 0 && s.http_token_hashes.len == 0) || candidate.len == 0 {
 		return false
 	}
-	return constant_time_eq(sha256_hex_str(candidate), s.http_token_hash)
+	return match_token_hashes_ct(sha256_hex_str(candidate), s.http_token_hash, s.http_token_hashes)
 }
 
 pub fn (s &HotTokenStore) verify_metrics_token(candidate string) bool {
-	if s.metrics_token_hash.len == 0 {
+	if s.metrics_token_hash.len == 0 && s.metrics_token_hashes.len == 0 {
 		return s.verify_http_token(candidate)
 	}
 	if candidate.len == 0 {
 		return false
 	}
-	return constant_time_eq(sha256_hex_str(candidate), s.metrics_token_hash)
+	return match_token_hashes_ct(sha256_hex_str(candidate), s.metrics_token_hash, s.metrics_token_hashes)
 }
 
 pub fn (mut s HotTokenStore) reload_http_token_from_file(path string) ! {
@@ -67,7 +182,9 @@ pub fn (mut s HotTokenStore) reload_http_token_from_file(path string) ! {
 	if tok.len == 0 {
 		return error('empty token file: ${path}')
 	}
-	s.http_token_hash = sha256_hex_str(tok)
+	h := sha256_hex_str(tok)
+	s.http_token_hash = h
+	s.http_token_hashes = [h]
 	s.reload_count++
 }
 
@@ -319,7 +436,10 @@ pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 		clean = clean[1..clean.len - 1]
 	}
 	if clean.contains(':') {
-		v6 := parse_ipv6_bytes(clean) or { return false }
+		v6 := parse_ipv6_bytes(clean) or {
+			eprintln('[auth] err=invalid_ipv6_cidr_probe')
+			return false
+		}
 		mapped_v4 := is_ipv4_mapped_v6(v6)
 		v4_addr := if mapped_v4 { ipv4_mapped_u32(v6) } else { u32(0) }
 		for r in rules {
@@ -333,7 +453,10 @@ pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 		}
 		return false
 	}
-	addr := parse_ipv4_u32(clean) or { return false }
+	addr := parse_ipv4_u32(clean) or {
+		eprintln('[auth] err=invalid_ipv4_cidr_probe')
+		return false
+	}
 	mapped := ipv4_to_mapped_v6(addr)
 	for r in rules {
 		if r.is_v6 {
@@ -349,7 +472,8 @@ pub fn cidr_allows_ip(rules []CidrRule, ip string) bool {
 
 pub struct HmacCookieSigner {
 pub:
-	secret string
+	secret       string
+	prev_secrets []string
 }
 
 pub fn (s &HmacCookieSigner) sign_session(user string, expires_unix i64) !string {
@@ -370,8 +494,20 @@ pub fn (s &HmacCookieSigner) verify_session(cookie string, now_unix i64) bool {
 	if payload.len == 0 || sig.len != 64 {
 		return false
 	}
+	mut matched := false
 	expected := hmac.new(s.secret.bytes(), payload.bytes(), sha256.sum, sha256.block_size).hex()
-	if !constant_time_eq(sig, expected) {
+	if constant_time_eq(sig, expected) {
+		matched = true
+	}
+	for prev in s.prev_secrets {
+		if prev.len >= 16 {
+			prev_exp := hmac.new(prev.bytes(), payload.bytes(), sha256.sum, sha256.block_size).hex()
+			if constant_time_eq(sig, prev_exp) {
+				matched = true
+			}
+		}
+	}
+	if !matched {
 		return false
 	}
 	if !payload.contains(':') {
@@ -499,7 +635,10 @@ pub fn (p &Spake2PairingSession) transcript_commitment() !string {
 }
 
 pub fn (p &Spake2PairingSession) verify_peer_commitment(peer_hex string) bool {
-	mine := p.transcript_commitment() or { return false }
+	mine := p.transcript_commitment() or {
+		eprintln('[auth] err=spake2_commitment_failed')
+		return false
+	}
 	return constant_time_eq(mine, peer_hex)
 }
 
@@ -571,6 +710,8 @@ pub:
 	label    string
 }
 
+pub const max_scoped_api_keys = 1024
+
 pub struct ScopedApiKeyStore {
 pub mut:
 	keys []ScopedApiKey
@@ -586,6 +727,9 @@ pub fn (mut s ScopedApiKeyStore) register_key(raw_key string, scopes []ApiKeySco
 	trimmed := raw_key.trim_space()
 	if trimmed.len == 0 || scopes.len == 0 {
 		return
+	}
+	if s.keys.len >= max_scoped_api_keys {
+		s.keys.delete(0)
 	}
 	s.keys << ScopedApiKey{
 		key_hash: sha256_hex_str(trimmed)
@@ -701,4 +845,263 @@ pub fn required_scope_for_route(method string, raw_path string) ApiKeyScope {
 		return .admin
 	}
 	return .read
+}
+
+// ============================================================================
+// Security Subset (A1-#111): Policy Dir SHA-256 Integrity, AF_VSOCK Deny,
+// Dual-Cuckoo AntiReplayWindow, and NO_PROXY Loopback Bypass
+// ============================================================================
+
+fn collect_policy_dir_files(base string, rel string, mut out []string) ! {
+	cur := if rel.len == 0 { base } else { os.join_path(base, rel) }
+	entries := os.ls(cur)!
+	for name in entries {
+		child_rel := if rel.len == 0 { name } else { '${rel}/${name}' }
+		full := os.join_path(base, child_rel)
+		if os.is_link(full) {
+			return error('policy directory rejects symlink: ${child_rel}')
+		}
+		if os.is_dir(full) {
+			collect_policy_dir_files(base, child_rel, mut out)!
+		} else if os.is_file(full) {
+			out << child_rel
+		}
+	}
+}
+
+// compute_dir_sha256_manifest hashes every regular file under dir_path in sorted
+// relative path order, rejecting symlinks fail-closed.
+pub fn compute_dir_sha256_manifest(dir_path string) !string {
+	if dir_path.trim_space().len == 0 || !os.is_dir(dir_path) {
+		return error('policy directory does not exist: ${dir_path}')
+	}
+	if os.is_link(dir_path) {
+		return error('policy directory root must not be a symlink: ${dir_path}')
+	}
+	mut files := []string{}
+	collect_policy_dir_files(dir_path, '', mut files)!
+	files.sort()
+	mut agg := sha256.new()
+	for rel in files {
+		full := os.join_path(dir_path, rel)
+		data := os.read_bytes(full)!
+		fh := sha256.sum256(data).hex()
+		rec := '${rel}\x00${data.len}\x00${fh}\n'
+		agg.write(rec.bytes())!
+	}
+	return agg.sum([]).hex()
+}
+
+pub fn verify_dir_sha256_manifest(dir_path string, expected_hex string) ! {
+	exp := expected_hex.trim_space().to_lower()
+	if exp.len != 64 {
+		return error('expected policy manifest SHA-256 must be 64 hex chars')
+	}
+	actual := compute_dir_sha256_manifest(dir_path)!
+	if !constant_time_eq(actual, exp) {
+		return error('policy directory integrity check failed')
+	}
+}
+
+pub const af_vsock_family = 40
+
+pub fn validate_socket_family_allowed(family int) ! {
+	if family == af_vsock_family {
+		return error('seccomp_denied: AF_VSOCK sockets are forbidden')
+	}
+}
+
+pub fn seccomp_af_vsock_deny_rule_json() string {
+	return '{"names":["socket"],"action":"SCMP_ACT_ERRNO","errnoRet":1,"args":[{"index":0,"value":${af_vsock_family},"op":"SCMP_CMP_EQ"}]}'
+}
+
+fn cuckoo_alt_index_hash(fp u64) u64 {
+	mut z := fp + u64(0x9e3779b97f4a7c15)
+	z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+	z = z ^ (z >> 31)
+	return if z == 0 { u64(1) } else { z }
+}
+
+fn cuckoo_fingerprint(nonce string, tag u8) u64 {
+	mut pre := []u8{cap: nonce.len + 2}
+	pre << tag
+	pre << u8(0)
+	pre << nonce.bytes()
+	d := sha256.sum256(pre)
+	mut h0 := u64(0)
+	for i in 0 .. 8 {
+		h0 = (h0 << 8) | u64(d[i])
+	}
+	return if h0 == 0 { u64(1) } else { h0 }
+}
+
+// AntiReplayWindow implements a bounded dual-table cuckoo nonce filter with
+// generation rotation (prevents unbounded map growth while blocking active replays).
+pub struct AntiReplayWindow {
+mut:
+	mu   sync.Mutex
+	mask u64
+	t0   []u64
+	t1   []u64
+	p0   []u64
+	p1   []u64
+	used int
+	cap  int
+}
+
+pub fn new_anti_replay_window(capacity int) AntiReplayWindow {
+	mut sz := 16
+	target := if capacity > 16 { capacity } else { 16 }
+	for sz < target {
+		sz <<= 1
+	}
+	return AntiReplayWindow{
+		mask: u64(sz - 1)
+		t0:   []u64{len: sz}
+		t1:   []u64{len: sz}
+		p0:   []u64{len: sz}
+		p1:   []u64{len: sz}
+		cap:  sz
+	}
+}
+
+fn cuckoo_contains(t0 []u64, t1 []u64, mask u64, fp u64) bool {
+	i0 := int(fp & mask)
+	i1 := int(cuckoo_alt_index_hash(fp) & mask)
+	return t0[i0] == fp || t1[i1] == fp
+}
+
+// check_and_insert returns false if nonce was seen in the current or previous window.
+pub fn (mut w AntiReplayWindow) check_and_insert(nonce string) bool {
+	if nonce.len == 0 {
+		return false
+	}
+	fp := cuckoo_fingerprint(nonce, 1)
+	w.mu.@lock()
+	defer {
+		w.mu.unlock()
+	}
+	if cuckoo_contains(w.t0, w.t1, w.mask, fp)
+		|| cuckoo_contains(w.p0, w.p1, w.mask, fp) {
+		return false
+	}
+	if w.used >= w.cap / 2 {
+		w.p0 = w.t0.clone()
+		w.p1 = w.t1.clone()
+		w.t0 = []u64{len: w.cap}
+		w.t1 = []u64{len: w.cap}
+		w.t0[int(fp & w.mask)] = fp
+		w.used = 1
+		return true
+	}
+	i0_fast := int(fp & w.mask)
+	if w.t0[i0_fast] == 0 {
+		w.t0[i0_fast] = fp
+		w.used++
+		return true
+	}
+	i1_fast := int(cuckoo_alt_index_hash(fp) & w.mask)
+	if w.t1[i1_fast] == 0 {
+		w.t1[i1_fast] = fp
+		w.used++
+		return true
+	}
+	// Snapshot before kicking so failed cuckoo placement rotates with zero dropped nonces.
+	orig_t0 := w.t0.clone()
+	orig_t1 := w.t1.clone()
+	mut cur_fp := fp
+	mut placed := false
+	for kick := 0; kick < 8; kick++ {
+		i0 := int(cur_fp & w.mask)
+		if w.t0[i0] == 0 {
+			w.t0[i0] = cur_fp
+			placed = true
+			break
+		}
+		i1 := int(cuckoo_alt_index_hash(cur_fp) & w.mask)
+		if w.t1[i1] == 0 {
+			w.t1[i1] = cur_fp
+			placed = true
+			break
+		}
+		ev := w.t0[i0]
+		w.t0[i0] = cur_fp
+		cur_fp = ev
+	}
+	if !placed {
+		w.p0 = orig_t0
+		w.p1 = orig_t1
+		w.t0 = []u64{len: w.cap}
+		w.t1 = []u64{len: w.cap}
+		w.t0[int(fp & w.mask)] = fp
+		w.used = 1
+		return true
+	}
+	w.used++
+	return true
+}
+
+fn strip_host_port_for_noproxy(raw string) string {
+	mut h := raw.trim_space().to_lower()
+	if h.starts_with('[') {
+		if close := h.index(']') {
+			return h[1..close]
+		}
+		return h
+	}
+	if colon := h.last_index(':') {
+		if first_colon := h.index(':') {
+			if first_colon == colon {
+				return h[..colon]
+			}
+		}
+	}
+	return h
+}
+
+// should_bypass_proxy_for_host always bypasses literal loopback hosts and matches
+// NO_PROXY wildcard, exact, leading-dot domain suffix, and CIDR rules.
+pub fn should_bypass_proxy_for_host(raw_host string, no_proxy_env string) bool {
+	h := strip_host_port_for_noproxy(raw_host).trim_right('.')
+	if h.len == 0 {
+		return false
+	}
+	if h == 'localhost' || h == '::1' || h == '127.0.0.1' {
+		return true
+	}
+	if v4 := parse_ipv4_u32(h) {
+		if (v4 >> 24) == 127 {
+			return true
+		}
+	}
+	for raw_item in no_proxy_env.split(',') {
+		item := raw_item.trim_space().to_lower()
+		if item.len == 0 {
+			continue
+		}
+		if item == '*' {
+			return true
+		}
+		if item.contains('/') {
+			if rule := parse_cidr(item) {
+				if cidr_allows_ip([rule], h) {
+					return true
+				}
+			}
+			continue
+		}
+		pat := strip_host_port_for_noproxy(item).trim_right('.')
+		if h == pat {
+			return true
+		}
+		if pat.starts_with('.') {
+			if h.ends_with(pat) || h == pat[1..] {
+				return true
+			}
+		} else if h.ends_with('.${pat}') {
+			return true
+		}
+	}
+	return false
 }

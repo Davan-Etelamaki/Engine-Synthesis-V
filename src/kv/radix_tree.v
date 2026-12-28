@@ -1,5 +1,7 @@
 module kv
 
+import crypto.sha256
+import encoding.binary
 import recovery
 
 pub struct RadixNode {
@@ -29,6 +31,7 @@ pub mut:
 	vram_child_count            int
 	shape_hash                  u64
 	turn_count                  int
+	key_sha256                  [32]u8
 }
 
 pub struct RadixEvictVictim {
@@ -52,9 +55,12 @@ pub:
 	photon_coarse_len  int
 }
 
+pub const radix_tree_default_max_nodes = 1 << 20
+
 pub struct RadixTree {
 pub mut:
 	nodes                    []RadixNode
+	max_nodes                int = radix_tree_default_max_nodes
 	free_nodes               []int
 	access_tick              u64
 	total_pages              int
@@ -78,7 +84,59 @@ pub mut:
 	active_shape_hash        u64
 	active_prompt_tokens     int
 	planned_taps             []int
+	page_tokens              int
+	tomography_slots         []KvGroupSlotAllocation
+	refresh_interval         int = 16
 	seal_slot                &recovery.SealWindowSlot = unsafe { nil }
+}
+
+fn (rt &RadixTree) current_root_page_tokens() int {
+	if rt.page_tokens > 0 {
+		return rt.page_tokens
+	}
+	if rt.tier_pt != unsafe { nil } && rt.tier_pt.page_size > 0 {
+		return rt.tier_pt.page_size
+	}
+	return 0
+}
+
+fn (rt &RadixTree) compute_current_root_key_sha256(page_tokens int) [32]u8 {
+	mut root_fp := [32]u8{}
+	mut root_schema := [32]u8{}
+	for i := 0; i < 8; i++ {
+		root_fp[i] = u8((rt.model_fp >> u64(i * 8)) & u64(0xff))
+	}
+	return compute_radix_root_key_sha256(radix_frame_fmt_ver, u32(page_tokens), root_fp,
+		root_schema, rt.kv_codec, rt.lora_id)
+}
+
+fn (mut rt RadixTree) bind_root_page_tokens(page_size int) {
+	if page_size <= 0 || rt.page_tokens == page_size {
+		return
+	}
+	if rt.total_pages == 0 && rt.nodes.len == 1 {
+		rt.page_tokens = page_size
+		rt.nodes[0].key_sha256 = rt.compute_current_root_key_sha256(page_size)
+	}
+}
+
+pub fn (mut rt RadixTree) configure_tomography_budget(samples []KvGroupTomographySample, total_slots int) ![]KvGroupSlotAllocation {
+	allocs := compile_tomography_slot_budget(samples, total_slots)!
+	rt.tomography_slots = allocs
+	return allocs
+}
+
+pub fn (rt &RadixTree) lookup_tomography_slots(layer_idx int, kv_group int) int {
+	for alloc in rt.tomography_slots {
+		if alloc.layer_idx == layer_idx && alloc.kv_group == kv_group {
+			return alloc.slots
+		}
+	}
+	return 0
+}
+
+pub fn (rt &RadixTree) should_refresh_layer(layer_idx int, num_layers int, step int) bool {
+	return should_refresh_layer_at_step(layer_idx, num_layers, step, rt.refresh_interval)
 }
 
 pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec string) {
@@ -119,11 +177,15 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.model_fp = model_fp
 	rt.lora_id = lora_id
 	rt.kv_codec = kv_codec
+	page_tokens := rt.current_root_page_tokens()
+	rt.page_tokens = page_tokens
+	root_key_sha := rt.compute_current_root_key_sha256(page_tokens)
 	root := RadixNode{
-		page_id:  -1
-		parent:   -1
-		children: map[u64]int{}
-		alive:    true
+		page_id:    -1
+		parent:     -1
+		children:   map[u64]int{}
+		alive:      true
+		key_sha256: root_key_sha
 	}
 	rt.nodes = [root]
 	rt.free_nodes = []int{}
@@ -139,6 +201,7 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.img_span_hash_cache = map[u64]u64{}
 	rt.portfolio = new_kv_portfolio_evaluator(PrefillCostModel{})
 	rt.planned_taps = []int{}
+	rt.tomography_slots = []KvGroupSlotAllocation{}
 }
 
 pub fn (rt &RadixTree) salt_hash() u64 {
@@ -163,11 +226,14 @@ pub fn (rt &RadixTree) salt_hash() u64 {
 }
 
 pub fn new_radix_tree() RadixTree {
+	root_key_sha := compute_radix_root_key_sha256(radix_frame_fmt_ver, 0, [32]u8{}, [32]u8{},
+		'', '')
 	root := RadixNode{
-		page_id:  -1
-		parent:   -1
-		children: map[u64]int{}
-		alive:    true
+		page_id:    -1
+		parent:     -1
+		children:   map[u64]int{}
+		alive:      true
+		key_sha256: root_key_sha
 	}
 	return RadixTree{
 		nodes:                   [root]
@@ -388,13 +454,21 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 	if page_size <= 0 || keys_u64.len < page_size || tokens.len != keys_u64.len || page_ids.len == 0 {
 		return -1, []int{}
 	}
-	if rt.nodes.len == 0 {
+	if rt.max_nodes <= 0 {
+		rt.max_nodes = radix_tree_default_max_nodes
+	}
+	cap_nodes := rt.max_nodes
+	if rt.nodes.len == 0 && rt.nodes.len < cap_nodes {
+		rt.page_tokens = page_size
 		rt.nodes << RadixNode{
-			page_id:  -1
-			parent:   -1
-			children: map[u64]int{}
-			alive:    true
+			page_id:    -1
+			parent:     -1
+			children:   map[u64]int{}
+			alive:      true
+			key_sha256: rt.compute_current_root_key_sha256(page_size)
 		}
+	} else {
+		rt.bind_root_page_tokens(page_size)
 	}
 	mut num_blocks := keys_u64.len / page_size
 	if page_ids.len < num_blocks {
@@ -418,6 +492,8 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 		parent_ch := if cur == 0 { salt } else { rt.nodes[cur].chained_hash }
 		ch := chain_page_hash(parent_ch, h)
 		pid := page_ids[b]
+		node_key_sha := compute_radix_block_key_sha256(rt.nodes[cur].key_sha256,
+			u32(block_toks.len), block_toks, 0, u64(b))
 		if child_idx := rt.nodes[cur].children[h] {
 			if rt.nodes[child_idx].alive {
 				keys_match := if rt.nodes[child_idx].keys_u64.len == page_size {
@@ -428,6 +504,14 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 				if !keys_match {
 					completed = false
 					break
+				}
+				if rt.nodes[child_idx].key_sha256 != zero_radix_key_sha256 {
+					if rt.nodes[child_idx].key_sha256 != node_key_sha {
+						completed = false
+						break
+					}
+				} else {
+					rt.nodes[child_idx].key_sha256 = node_key_sha
 				}
 				if rt.nodes[child_idx].keys_u64.len == 0 {
 					rt.nodes[child_idx].keys_u64 = block_keys.clone()
@@ -465,14 +549,18 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 			alive:        true
 			gdsf_base_l:  rt.gdsf_clock
 			size_pages:   1
+			key_sha256:   node_key_sha
 		}
 		mut new_idx := -1
 		if rt.free_nodes.len > 0 {
 			new_idx = rt.free_nodes.pop()
 			rt.nodes[new_idx] = node
-		} else {
+		} else if rt.nodes.len < cap_nodes {
 			new_idx = rt.nodes.len
 			rt.nodes << node
+		} else {
+			completed = false
+			break
 		}
 		rt.nodes[cur].children[h] = new_idx
 		rt.total_pages++
@@ -522,6 +610,13 @@ pub fn (mut rt RadixTree) match_prefix_with_keys_u64(keys_u64 []u64, page_size i
 			if node.keys_u64 != block_keys {
 				break
 			}
+			if node.key_sha256 != zero_radix_key_sha256 {
+				expected_sha := compute_radix_block_key_sha256(rt.nodes[cur].key_sha256,
+					u32(block_toks.len), block_toks, 0, u64(b))
+				if node.key_sha256 != expected_sha {
+					break
+				}
+			}
 		} else if node.keys_u64.len > page_size && node.keys_u64.len % page_size == 0
 			&& start + node.keys_u64.len <= keys_u64.len {
 			if keys_u64[start..start + node.keys_u64.len] != node.keys_u64 {
@@ -530,6 +625,13 @@ pub fn (mut rt RadixTree) match_prefix_with_keys_u64(keys_u64 []u64, page_size i
 		} else if node.keys_u64.len == 0 && node.tokens.len == page_size {
 			if node.tokens != block_toks {
 				break
+			}
+			if node.key_sha256 != zero_radix_key_sha256 {
+				expected_sha := compute_radix_block_key_sha256(rt.nodes[cur].key_sha256,
+					u32(block_toks.len), block_toks, 0, u64(b))
+				if node.key_sha256 != expected_sha {
+					break
+				}
 			}
 		} else if node.keys_u64.len == 0 && node.tokens.len > page_size
 			&& node.tokens.len % page_size == 0 && start + node.tokens.len <= radix_toks.len {
@@ -688,7 +790,20 @@ pub fn (mut rt RadixTree) match_prefix_full(tokens []u32, page_size int) RadixPr
 		first_nidx := res.node_indices[0]
 		if rt.portfolio_evict_enabled && first_nidx > 0 && first_nidx < rt.nodes.len
 			&& rt.nodes[first_nidx].shape_hash == 0 {
-			_ = rt.tag_node_request_shape(first_nidx, tokens, []u32{}, 1, [res.matched_tokens])
+			shape_h := rt.tag_node_request_shape(first_nidx, tokens, []u32{}, 1, [res.matched_tokens])
+			if shape_h == 0 {
+				eprintln('[radix] WARN: tag_node_request_shape returned 0 for node=${first_nidx}')
+			}
+		}
+	}
+	if res.gdn_checkpoint_id < 0 && res.last_node_idx > 0 {
+		if anc := rt.find_nearest_recurrent_ancestor(res.last_node_idx) {
+			anc_toks := res.matched_tokens - anc.gap_tokens
+			return RadixPrefixMatch{
+				...res
+				gdn_checkpoint_id:  anc.gdn_checkpoint_id
+				gdn_matched_tokens: if anc_toks > 0 { anc_toks } else { 0 }
+			}
 		}
 	}
 	return res
@@ -796,6 +911,13 @@ fn (mut rt RadixTree) match_prefix_vram_only(tokens []u32, page_size int) RadixP
 			if node_toks != block {
 				break
 			}
+			if node.key_sha256 != zero_radix_key_sha256 {
+				expected_sha := compute_radix_block_key_sha256(rt.nodes[cur].key_sha256,
+					u32(block.len), block, 0, u64(b))
+				if node.key_sha256 != expected_sha {
+					break
+				}
+			}
 			node.last_access = rt.access_tick
 			node.access_count++
 			node.gdsf_base_l = rt.gdsf_clock
@@ -866,4 +988,295 @@ fn (mut rt RadixTree) match_prefix_vram_only(tokens []u32, page_size int) RadixP
 		gdn_matched_tokens: best_gdn_tokens
 		photon_coarse_len:  best_photon_coarse
 	}
+}
+
+// ---- 256-bit domain-separated chained SHA-256 radix keys & 160-byte framing ----
+
+pub const radix_frame_header_bytes = 160
+pub const radix_frame_magic = 'ESRN'
+pub const radix_frame_fmt_ver = u32(1)
+pub const radix_flag_has_index = u32(1 << 0)
+pub const radix_flag_has_recurrent = u32(1 << 1)
+pub const radix_flag_encrypted = u32(1 << 2)
+const zero_radix_key_sha256 = [32]u8{}
+
+pub struct RadixFrameHeader {
+pub:
+	fmt_ver         u32 = radix_frame_fmt_ver
+	page_tokens     u32
+	n_tokens        u32
+	flags           u32
+	depth_pages     u32
+	prefix_tokens   u32
+	kv_bytes        u64
+	index_bytes     u64
+	recurrent_bytes u64
+	reserved        u64
+	node_key        [32]u8
+	parent_key      [32]u8
+	payload_sha256  [32]u8
+}
+
+// compute_radix_root_key_sha256 returns the collision-resistant 256-bit domain-separated
+// root key binding format version, page size, model fingerprint, schema hash, KV codec, and LoRA ID.
+pub fn compute_radix_root_key_sha256(fmt_ver u32, page_tokens u32, model_fp [32]u8, schema_hash [32]u8, kv_codec string, lora_id string) [32]u8 {
+	mut h := sha256.new()
+	mut hdr := []u8{len: 16}
+	h.write('esv-radix-v1\x00'.bytes()) or { panic('sha256 write failed: ${err}') }
+	binary.little_endian_put_u32(mut hdr[0..4], fmt_ver)
+	binary.little_endian_put_u32(mut hdr[4..8], page_tokens)
+	binary.little_endian_put_u32(mut hdr[8..12], u32(kv_codec.len))
+	binary.little_endian_put_u32(mut hdr[12..16], u32(lora_id.len))
+	h.write(hdr) or { panic('sha256 write failed: ${err}') }
+	h.write(model_fp[..]) or { panic('sha256 write failed: ${err}') }
+	h.write(schema_hash[..]) or { panic('sha256 write failed: ${err}') }
+	h.write(kv_codec.bytes()) or { panic('sha256 write failed: ${err}') }
+	h.write(lora_id.bytes()) or { panic('sha256 write failed: ${err}') }
+	digest := h.sum([]u8{})
+	mut out := [32]u8{}
+	for i := 0; i < 32 && i < digest.len; i++ {
+		out[i] = digest[i]
+	}
+	return out
+}
+
+// compute_radix_block_key_sha256 chains parent_key, token payload, flags, and layer/position
+// domain tag into a full 256-bit SHA-256 block key (never truncated).
+pub fn compute_radix_block_key_sha256(parent_key [32]u8, n_tokens u32, tokens []u32, flags u32, layer_pos u64) [32]u8 {
+	mut h := sha256.new()
+	h.write('esv-radix-node-v1\x00'.bytes()) or { panic('sha256 write failed: ${err}') }
+	h.write(parent_key[..]) or { panic('sha256 write failed: ${err}') }
+	mut meta := []u8{len: 16}
+	binary.little_endian_put_u32(mut meta[0..4], n_tokens)
+	binary.little_endian_put_u32(mut meta[4..8], flags)
+	binary.little_endian_put_u64(mut meta[8..16], layer_pos)
+	h.write(meta) or { panic('sha256 write failed: ${err}') }
+	mut tok_buf := []u8{len: tokens.len * 4}
+	for i, t in tokens {
+		binary.little_endian_put_u32(mut tok_buf[i * 4..i * 4 + 4], t)
+	}
+	if tok_buf.len > 0 {
+		h.write(tok_buf) or { panic('sha256 write failed: ${err}') }
+	}
+	digest := h.sum([]u8{})
+	mut out := [32]u8{}
+	for i := 0; i < 32 && i < digest.len; i++ {
+		out[i] = digest[i]
+	}
+	return out
+}
+
+// encode_radix_frame_header serializes a 160-byte immutable radix cold-node header.
+pub fn encode_radix_frame_header(hdr RadixFrameHeader) ![radix_frame_header_bytes]u8 {
+	if hdr.fmt_ver != radix_frame_fmt_ver {
+		return error('encode_radix_frame_header: unsupported fmt_ver ${hdr.fmt_ver}')
+	}
+	if hdr.page_tokens == 0 || hdr.n_tokens > hdr.page_tokens {
+		return error('encode_radix_frame_header: invalid token counts n=${hdr.n_tokens} page=${hdr.page_tokens}')
+	}
+	if hdr.reserved != 0 {
+		return error('encode_radix_frame_header: reserved must be 0, got ${hdr.reserved}')
+	}
+	if hdr.kv_bytes > max_u64 - hdr.index_bytes || hdr.kv_bytes + hdr.index_bytes > max_u64 - hdr.recurrent_bytes {
+		return error('encode_radix_frame_header: payload byte sum overflow')
+	}
+	mut out := [radix_frame_header_bytes]u8{}
+	out[0] = radix_frame_magic[0]
+	out[1] = radix_frame_magic[1]
+	out[2] = radix_frame_magic[2]
+	out[3] = radix_frame_magic[3]
+	binary.little_endian_put_u32(mut out[4..8], hdr.fmt_ver)
+	binary.little_endian_put_u32(mut out[8..12], hdr.page_tokens)
+	binary.little_endian_put_u32(mut out[12..16], hdr.n_tokens)
+	binary.little_endian_put_u32(mut out[16..20], hdr.flags)
+	binary.little_endian_put_u32(mut out[20..24], hdr.depth_pages)
+	binary.little_endian_put_u32(mut out[24..28], hdr.prefix_tokens)
+	// bytes 28..32 reserved padding = 0
+	binary.little_endian_put_u64(mut out[32..40], hdr.kv_bytes)
+	binary.little_endian_put_u64(mut out[40..48], hdr.index_bytes)
+	binary.little_endian_put_u64(mut out[48..56], hdr.recurrent_bytes)
+	binary.little_endian_put_u64(mut out[56..64], hdr.reserved)
+	for i := 0; i < 32; i++ {
+		out[64 + i] = hdr.node_key[i]
+		out[96 + i] = hdr.parent_key[i]
+		out[128 + i] = hdr.payload_sha256[i]
+	}
+	return out
+}
+
+// decode_radix_frame_header validates and decodes a 160-byte radix cold-node header.
+pub fn decode_radix_frame_header(raw []u8) !RadixFrameHeader {
+	if raw.len != radix_frame_header_bytes {
+		return error('decode_radix_frame_header: expected ${radix_frame_header_bytes} bytes, got ${raw.len}')
+	}
+	if raw[0] != radix_frame_magic[0] || raw[1] != radix_frame_magic[1]
+		|| raw[2] != radix_frame_magic[2] || raw[3] != radix_frame_magic[3] {
+		return error('decode_radix_frame_header: invalid magic')
+	}
+	fmt_ver := binary.little_endian_u32(raw[4..8])
+	if fmt_ver != radix_frame_fmt_ver {
+		return error('decode_radix_frame_header: unsupported fmt_ver ${fmt_ver}')
+	}
+	page_tokens := binary.little_endian_u32(raw[8..12])
+	n_tokens := binary.little_endian_u32(raw[12..16])
+	if page_tokens == 0 || n_tokens > page_tokens {
+		return error('decode_radix_frame_header: invalid token counts n=${n_tokens} page=${page_tokens}')
+	}
+	if (raw[28] | raw[29] | raw[30] | raw[31]) != 0 {
+		return error('decode_radix_frame_header: non-zero padding bytes at offset 28..32')
+	}
+	kv_b := binary.little_endian_u64(raw[32..40])
+	idx_b := binary.little_endian_u64(raw[40..48])
+	rec_b := binary.little_endian_u64(raw[48..56])
+	reserved := binary.little_endian_u64(raw[56..64])
+	if reserved != 0 {
+		return error('decode_radix_frame_header: non-zero reserved field ${reserved}')
+	}
+	if kv_b > max_u64 - idx_b || kv_b + idx_b > max_u64 - rec_b {
+		return error('decode_radix_frame_header: payload byte sum overflow')
+	}
+	mut node_k := [32]u8{}
+	mut parent_k := [32]u8{}
+	mut pay_k := [32]u8{}
+	for i := 0; i < 32; i++ {
+		node_k[i] = raw[64 + i]
+		parent_k[i] = raw[96 + i]
+		pay_k[i] = raw[128 + i]
+	}
+	return RadixFrameHeader{
+		fmt_ver:         fmt_ver
+		page_tokens:     page_tokens
+		n_tokens:        n_tokens
+		flags:           binary.little_endian_u32(raw[16..20])
+		depth_pages:     binary.little_endian_u32(raw[20..24])
+		prefix_tokens:   binary.little_endian_u32(raw[24..28])
+		kv_bytes:        kv_b
+		index_bytes:     idx_b
+		recurrent_bytes: rec_b
+		reserved:        reserved
+		node_key:        node_k
+		parent_key:      parent_k
+		payload_sha256:  pay_k
+	}
+}
+
+// export_node_frame_header builds and encodes the immutable 160-byte cold-node header
+// bound to node_idx's chained SHA-256 identity and parent key.
+pub fn (rt &RadixTree) export_node_frame_header(node_idx int, page_tokens u32, kv_bytes u64, index_bytes u64, recurrent_bytes u64, payload_sha256 [32]u8) ![radix_frame_header_bytes]u8 {
+	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
+		return error('export_node_frame_header: invalid or dead node_idx ${node_idx}')
+	}
+	node := &rt.nodes[node_idx]
+	if node.parent < 0 || node.parent >= rt.nodes.len || !rt.nodes[node.parent].alive {
+		return error('export_node_frame_header: invalid parent ${node.parent} for node ${node_idx}')
+	}
+	eff_page_tokens := if page_tokens > 0 { page_tokens } else { u32(rt.page_tokens) }
+	mut depth_pages := u32(0)
+	mut prefix_tokens := u32(0)
+	mut visited := map[int]bool{}
+	mut cur := node_idx
+	for steps := 0; steps < rt.nodes.len && cur > 0; steps++ {
+		if cur in visited || cur < 0 || cur >= rt.nodes.len || !rt.nodes[cur].alive {
+			return error('export_node_frame_header: cycle or dead ancestor at node ${cur}')
+		}
+		visited[cur] = true
+		depth_pages++
+		prefix_tokens += u32(rt.nodes[cur].tokens.len)
+		cur = rt.nodes[cur].parent
+	}
+	mut flags := u32(0)
+	if index_bytes > 0 {
+		flags |= radix_flag_has_index
+	}
+	if node.gdn_checkpoint_id >= 0 || recurrent_bytes > 0 {
+		flags |= radix_flag_has_recurrent
+	}
+	hdr := RadixFrameHeader{
+		fmt_ver:         radix_frame_fmt_ver
+		page_tokens:     eff_page_tokens
+		n_tokens:        u32(node.tokens.len)
+		flags:           flags
+		depth_pages:     depth_pages
+		prefix_tokens:   prefix_tokens
+		kv_bytes:        kv_bytes
+		index_bytes:     index_bytes
+		recurrent_bytes: recurrent_bytes
+		reserved:        0
+		node_key:        node.key_sha256
+		parent_key:      rt.nodes[node.parent].key_sha256
+		payload_sha256:  payload_sha256
+	}
+	return encode_radix_frame_header(hdr)
+}
+
+// validate_node_frame_header decodes a 160-byte cold-node header and verifies that
+// node_key and parent_key match the live RadixTree node chain.
+pub fn (rt &RadixTree) validate_node_frame_header(node_idx int, raw []u8) !RadixFrameHeader {
+	if node_idx <= 0 || node_idx >= rt.nodes.len || !rt.nodes[node_idx].alive {
+		return error('validate_node_frame_header: invalid or dead node_idx ${node_idx}')
+	}
+	node := &rt.nodes[node_idx]
+	if node.parent < 0 || node.parent >= rt.nodes.len || !rt.nodes[node.parent].alive {
+		return error('validate_node_frame_header: invalid parent ${node.parent} for node ${node_idx}')
+	}
+	hdr := decode_radix_frame_header(raw)!
+	if hdr.node_key != node.key_sha256 {
+		return error('validate_node_frame_header: node_key mismatch for node ${node_idx}')
+	}
+	if hdr.parent_key != rt.nodes[node.parent].key_sha256 {
+		return error('validate_node_frame_header: parent_key mismatch for node ${node_idx}')
+	}
+	if hdr.n_tokens != u32(node.tokens.len) {
+		return error('validate_node_frame_header: n_tokens mismatch (${hdr.n_tokens} != ${node.tokens.len})')
+	}
+	return hdr
+}
+
+pub struct RadixRecurrentAncestor {
+pub:
+	ancestor_idx      int
+	gdn_checkpoint_id int
+	gap_node_indices  []int
+	gap_tokens        int
+}
+
+// find_nearest_recurrent_ancestor walks parent links from node_idx with cycle protection
+// to find the nearest alive ancestor holding a valid GDN recurrent checkpoint.
+pub fn (rt &RadixTree) find_nearest_recurrent_ancestor(node_idx int) ?RadixRecurrentAncestor {
+	if node_idx < 0 || node_idx >= rt.nodes.len {
+		return none
+	}
+	mut visited := map[int]bool{}
+	mut gap_rev := []int{}
+	mut gap_toks := 0
+	mut cur := node_idx
+	for steps := 0; steps < rt.nodes.len; steps++ {
+		if cur < 0 || cur >= rt.nodes.len || cur in visited {
+			return none
+		}
+		visited[cur] = true
+		node := &rt.nodes[cur]
+		if !node.alive {
+			return none
+		}
+		if node.gdn_checkpoint_id >= 0 {
+			mut gap := []int{len: gap_rev.len}
+			for i := 0; i < gap_rev.len; i++ {
+				gap[i] = gap_rev[gap_rev.len - 1 - i]
+			}
+			return RadixRecurrentAncestor{
+				ancestor_idx:      cur
+				gdn_checkpoint_id: node.gdn_checkpoint_id
+				gap_node_indices:  gap
+				gap_tokens:        gap_toks
+			}
+		}
+		gap_rev << cur
+		gap_toks += node.tokens.len
+		if node.parent < 0 {
+			break
+		}
+		cur = node.parent
+	}
+	return none
 }

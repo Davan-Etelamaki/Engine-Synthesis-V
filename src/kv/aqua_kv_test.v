@@ -184,7 +184,7 @@ fn test_aqua_calibrate_encode_decode_correlated_multilayer() {
 
 	for l in 0 .. num_layers {
 		enc, k_rec, v_rec := aqua_encode_layer(pset.layers[l], cfg, keys[l], vals[l], k_prev_enc, v_prev_enc)
-		k_dec, v_dec := aqua_decode_layer(enc, pset.layers[l], cfg, k_prev_dec, v_prev_dec)
+		k_dec, v_dec := aqua_decode_layer(&enc, &pset.layers[l], &cfg, k_prev_dec, v_prev_dec)
 
 		// Exact sink and recent-window preservation.
 		for t in 0 .. cfg.sink_tokens {
@@ -309,7 +309,7 @@ fn test_aqua_calibrate_hybrid_model_periodic_anchors() {
 	mut v_prev := [][]f32{}
 	for i in 0 .. n_kv {
 		enc, k_rec, v_rec := aqua_encode_layer(preds[i], cfg, keys[i], vals[i], k_prev, v_prev)
-		k_dec, v_dec := aqua_decode_layer(enc, preds[i], cfg, k_prev, v_prev)
+		k_dec, v_dec := aqua_decode_layer(&enc, &preds[i], &cfg, k_prev, v_prev)
 		for t in 0 .. seq_len {
 			for d in 0 .. dim {
 				assert math.abs(f64(k_rec[t][d] - k_dec[t][d])) < 1e-6
@@ -318,5 +318,30 @@ fn test_aqua_calibrate_hybrid_model_periodic_anchors() {
 		}
 		k_prev = k_rec.clone()
 		v_prev = v_rec.clone()
+	}
+}
+
+fn test_aqua_dequantize_residual_2bit_rtn_short_scales_boundary() {
+	// Even short scales: group 0 uses scales[0..1]; group 1 hits exact boundary
+	// g * 2 == scales.len (2 == 2), so vmin/step fall back to 0.0 without OOB.
+	codes := [u8(0b11_10_01_00), u8(0b11_10_01_00)]
+	scales_even := [f32(1.0), f32(0.5)]
+	out_even := aqua_dequantize_residual_2bit(codes, scales_even, 8, 4, false, 0)
+	assert out_even.len == 8
+	assert out_even[0] == f32(1.0)
+	assert out_even[1] == f32(1.5)
+	assert out_even[2] == f32(2.0)
+	assert out_even[3] == f32(2.5)
+	for i in 4 .. 8 {
+		assert out_even[i] == f32(0.0), 'expected fallback 0.0 at index ${i}, got ${out_even[i]}'
+	}
+
+	// Odd-length scales: group 0 hits exact boundary g * 2 + 1 == scales.len (1 == 1),
+	// so `g * 2 + 1 < scales.len` must fall back to step=0.0 without OOB panic.
+	scales_odd := [f32(1.25)]
+	out_odd := aqua_dequantize_residual_2bit(codes, scales_odd, 4, 4, false, 0)
+	assert out_odd.len == 4
+	for i in 0 .. 4 {
+		assert out_odd[i] == f32(1.25), 'expected vmin=1.25, step=0.0 at index ${i}, got ${out_odd[i]}'
 	}
 }

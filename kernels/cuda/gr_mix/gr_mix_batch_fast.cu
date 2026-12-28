@@ -210,7 +210,10 @@ __global__ __launch_bounds__(256, (UP_CTAS == 160) ? 3 : 2) void gr_readout_batc
                     acc1 = fmaf((float)d1, wsc0 * ssc1, acc1);
                     acc2 = fmaf((float)d2, wsc1 * ssc0, acc2);
                     acc3 = fmaf((float)d3, wsc1 * ssc1, acc3);
-                    d0 = 0; d1 = 0; d2 = 0; d3 = 0;
+                    d0 = 0;
+                    d1 = 0;
+                    d2 = 0;
+                    d3 = 0;
                 };
                 #pragma unroll
                 for (int step = 0; step < 5; ++step) {

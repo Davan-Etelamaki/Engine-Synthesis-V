@@ -56,6 +56,14 @@ pub:
 // +/- edit_window of expected_pos), it re-anchors on the trailing anchor of `verified_prefix`
 // and splices the surviving continuation without discarding the lookup hit.
 pub fn splice_edit_lookup(corpus []u32, verified_prefix []u32, expected_pos int, anchor_len int, edit_window int, max_draft int, bypass_threshold int, eos_tokens []u32) SpecLookupSplice {
+	return splice_edit_lookup_with_boundary_heal(corpus, verified_prefix, expected_pos, anchor_len,
+		edit_window, max_draft, bypass_threshold, eos_tokens, BoundaryTokenizer{})
+}
+
+// splice_edit_lookup_with_boundary_heal matches splice_edit_lookup and invokes
+// bounded trailing-whitespace/punctuation boundary healing when the primary
+// exact anchor misses and a tokenizer hook is provided.
+pub fn splice_edit_lookup_with_boundary_heal(corpus []u32, verified_prefix []u32, expected_pos int, anchor_len int, edit_window int, max_draft int, bypass_threshold int, eos_tokens []u32, tok BoundaryTokenizer) SpecLookupSplice {
 	if corpus.len == 0 || verified_prefix.len == 0 || max_draft <= 0 {
 		return SpecLookupSplice{}
 	}
@@ -90,8 +98,23 @@ pub fn splice_edit_lookup(corpus []u32, verified_prefix []u32, expected_pos int,
 			}
 		}
 	}
+	thresh := if bypass_threshold > 0 { bypass_threshold } else { 4 }
 	if best_pos < 0 {
-		return SpecLookupSplice{}
+		healed := heal_trailing_boundary_match(corpus, verified_prefix, 0, alen, max_draft, tok)
+		if !healed.matched {
+			return SpecLookupSplice{}
+		}
+		trimmed_h := trim_at_eos(healed.continuation, eos_tokens, true)
+		if trimmed_h.len == 0 {
+			return SpecLookupSplice{}
+		}
+		return SpecLookupSplice{
+			tokens:             trimmed_h
+			spliced:            true
+			spliced_from_pos:   healed.match_pos
+			edit_delta:         healed.match_pos - expected_pos
+			bypass_gpu_drafter: trimmed_h.len >= thresh
+		}
 	}
 	avail := corpus.len - best_pos
 	take := if max_draft < avail { max_draft } else { avail }
@@ -100,7 +123,6 @@ pub fn splice_edit_lookup(corpus []u32, verified_prefix []u32, expected_pos int,
 	if trimmed.len == 0 {
 		return SpecLookupSplice{}
 	}
-	thresh := if bypass_threshold > 0 { bypass_threshold } else { 4 }
 	return SpecLookupSplice{
 		tokens:             trimmed
 		spliced:            best_delta != 0

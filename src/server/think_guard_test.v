@@ -10,7 +10,7 @@ import kv
 import storage
 import tokenizer
 
-fn make_bracket_think_test_tokenizer(single_bracket bool) tokenizer.BpeTokenizer {
+fn tg_make_bracket_think_test_tokenizer(single_bracket bool) tokenizer.BpeTokenizer {
 	mut id2t := map[u32]string{}
 	mut t2id := map[string]u32{}
 	mut added := map[string]u32{}
@@ -105,7 +105,7 @@ fn make_mixed_prompt_isolation_tokenizer() tokenizer.BpeTokenizer {
 }
 
 fn test_resolve_guard_special_tokens_bracket_think() {
-	tok := make_bracket_think_test_tokenizer(true)
+	tok := tg_make_bracket_think_test_tokenizer(true)
 	mut st := JobForwardState{}
 	resolve_guard_special_tokens(mut st, &tok)
 	assert st.guard_toks_resolved
@@ -133,8 +133,8 @@ fn test_update_guard_tags_from_text_bracket_and_xml() {
 }
 
 fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
-	tok := make_bracket_think_test_tokenizer(true)
-	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	tok := tg_make_bracket_think_test_tokenizer(true)
+	tok_ptr := &tok
 	open_br := tok.added_tokens['[THINK]']
 	close_br := tok.added_tokens['[/THINK]']
 	tok_a := tok.vocab['a']
@@ -146,12 +146,12 @@ fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
 		capture: cap
 	}
 	mut extra := []u32{}
-	assert !observe_step_guards(mut st, []u32{}, 0, open_br, f32(0.0), false, tok_opt, mut extra)
+	assert !observe_step_guards(mut st, []u32{}, 0, open_br, f32(0.0), false, tok_ptr, mut extra)
 	assert st.in_think
 	mut aborted := false
 	for _ in 0 .. 25 {
 		if observe_step_guards(mut st, [tok_a, tok_b, tok_a, tok_b], 4, tok_a, f32(0.0), false,
-			tok_opt, mut extra) {
+			tok_ptr, mut extra) {
 			aborted = true
 			break
 		}
@@ -165,16 +165,16 @@ fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
 	// 2. [THINK] closed by [/THINK] does NOT emit [/THINK] on abort.
 	mut st_closed := JobForwardState{}
 	mut extra_closed := []u32{}
-	assert !observe_step_guards(mut st_closed, []u32{}, 0, open_br, f32(0.0), false, tok_opt,
+	assert !observe_step_guards(mut st_closed, []u32{}, 0, open_br, f32(0.0), false, tok_ptr,
 		mut extra_closed)
 	assert st_closed.in_think
-	assert !observe_step_guards(mut st_closed, []u32{}, 0, close_br, f32(0.0), false, tok_opt,
+	assert !observe_step_guards(mut st_closed, []u32{}, 0, close_br, f32(0.0), false, tok_ptr,
 		mut extra_closed)
 	assert !st_closed.in_think
 	mut aborted_closed := false
 	for _ in 0 .. 25 {
 		if observe_step_guards(mut st_closed, [tok_a, tok_b, tok_a, tok_b], 4, tok_a, f32(0.0),
-			false, tok_opt, mut extra_closed) {
+			false, tok_ptr, mut extra_closed) {
 			aborted_closed = true
 			break
 		}
@@ -192,12 +192,12 @@ fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
 		capture: &JobCapture{}
 	}
 	mut extra_txt := []u32{}
-	assert !observe_step_guards(mut st_txt, []u32{}, 0, open_br, f32(0.0), false, tok_opt,
+	assert !observe_step_guards(mut st_txt, []u32{}, 0, open_br, f32(0.0), false, tok_ptr,
 		mut extra_txt)
 	mut txt_aborted := false
 	for _ in 0 .. 4 {
 		for t in rep_toks {
-			if observe_step_guards(mut st_txt, []u32{}, 0, t, f32(0.0), false, tok_opt,
+			if observe_step_guards(mut st_txt, []u32{}, 0, t, f32(0.0), false, tok_ptr,
 				mut extra_txt) {
 				txt_aborted = true
 				break
@@ -219,12 +219,12 @@ fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
 		think_ctrl:     cognition.new_thinking_budget_controller(10000, 'high', f32(0.0), true)
 	}
 	mut extra_tc := []u32{}
-	assert !observe_step_guards(mut st_tc, []u32{}, 0, open_br, f32(0.0), false, tok_opt,
+	assert !observe_step_guards(mut st_tc, []u32{}, 0, open_br, f32(0.0), false, tok_ptr,
 		mut extra_tc)
 	mut tc_aborted := false
 	for _ in 0 .. 4 {
 		for t in rep_toks {
-			if observe_step_guards(mut st_tc, []u32{}, 0, t, f32(0.0), false, tok_opt,
+			if observe_step_guards(mut st_tc, []u32{}, 0, t, f32(0.0), false, tok_ptr,
 				mut extra_tc) {
 				tc_aborted = true
 				break
@@ -238,8 +238,8 @@ fn test_observe_step_guards_bracket_think_abort_and_text_loop_hit() {
 }
 
 fn test_flush_step_guards_records_text_loop_hit_and_multitoken_bracket_close() {
-	tok := make_bracket_think_test_tokenizer(false)
-	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	tok := tg_make_bracket_think_test_tokenizer(false)
+	tok_ptr := &tok
 
 	// flush_step_guards must handle push_text_and_check return value cleanly.
 	mut cap := &JobCapture{}
@@ -252,7 +252,7 @@ fn test_flush_step_guards_records_text_loop_hit_and_multitoken_bracket_close() {
 			st.loop_pending_toks << tok.vocab[ch.ascii_str()]
 		}
 	}
-	flush_step_guards(mut st, tok_opt)
+	flush_step_guards(mut st, tok_ptr)
 	assert st.loop_detected && cap.loop_detected
 	assert cap.loop_cause == 'window_64_repeat' || cap.loop_cause == 'low_compression_ratio'
 
@@ -264,13 +264,13 @@ fn test_flush_step_guards_records_text_loop_hit_and_multitoken_bracket_close() {
 	mut extra_mt := []u32{}
 	for ch in '[THINK] '.bytes() {
 		assert !observe_step_guards(mut st_mt, []u32{}, 0, tok.vocab[ch.ascii_str()], f32(0.0),
-			false, tok_opt, mut extra_mt)
+			false, tok_ptr, mut extra_mt)
 	}
 	assert st_mt.in_think
 	tok_x := tok.vocab['x']
 	mut aborted_mt := false
 	for _ in 0 .. 70 {
-		if observe_step_guards(mut st_mt, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+		if observe_step_guards(mut st_mt, []u32{}, 0, tok_x, f32(0.0), false, tok_ptr,
 			mut extra_mt) {
 			aborted_mt = true
 			break
@@ -281,8 +281,8 @@ fn test_flush_step_guards_records_text_loop_hit_and_multitoken_bracket_close() {
 }
 
 fn test_loop_guard_buffers_bounded_during_tool_call() {
-	tok := make_bracket_think_test_tokenizer(true)
-	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	tok := tg_make_bracket_think_test_tokenizer(true)
+	tok_ptr := &tok
 	tok_x := tok.vocab['x']
 
 	// has_think_ctrl: loop_hit while in_tool_call suppresses abort, but the
@@ -294,7 +294,7 @@ fn test_loop_guard_buffers_bounded_during_tool_call() {
 	}
 	mut extra_ctrl := []u32{}
 	for _ in 0 .. 100 {
-		assert !observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+		assert !observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_ptr,
 			mut extra_ctrl)
 	}
 	assert st_ctrl.loop_text_sb.len <= 32
@@ -306,7 +306,7 @@ fn test_loop_guard_buffers_bounded_during_tool_call() {
 	st_ctrl.in_tool_call = false
 	mut aborted_after_tool := false
 	for _ in 0 .. 10 {
-		if observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+		if observe_step_guards(mut st_ctrl, []u32{}, 0, tok_x, f32(0.0), false, tok_ptr,
 			mut extra_ctrl) {
 			aborted_after_tool = true
 			break
@@ -321,7 +321,7 @@ fn test_loop_guard_buffers_bounded_during_tool_call() {
 	}
 	mut extra_pending := []u32{}
 	for _ in 0 .. 100 {
-		assert !observe_step_guards(mut st_pending, []u32{}, 0, tok_x, f32(0.0), false, tok_opt,
+		assert !observe_step_guards(mut st_pending, []u32{}, 0, tok_x, f32(0.0), false, tok_ptr,
 			mut extra_pending)
 	}
 	assert st_pending.loop_pending_toks.len <= 32

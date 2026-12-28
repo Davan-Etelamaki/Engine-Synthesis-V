@@ -3,6 +3,7 @@
 # Pure bash + POSIX tools (zero dynamic scripting interpreters).
 # Sourced by scripts/check_gpu_contracts.sh.
 
+set -o pipefail
 _HL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _HL_GATE_CACHE_LIB="${_HL_SCRIPT_DIR}/../lib/gate_cache.sh"
 if [[ -f "${_HL_GATE_CACHE_LIB}" ]]; then

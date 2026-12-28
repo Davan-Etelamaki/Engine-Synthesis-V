@@ -15,6 +15,8 @@ typedef struct es_gpu_snapshot_t {
 
 int es_gpu_telemetry_init(int device_index);
 int es_gpu_telemetry_sample(es_gpu_snapshot_t *out);
+int es_gpu_telemetry_ticker_start(int interval_ms);
+int es_gpu_telemetry_ticker_stop(es_gpu_snapshot_t *out);
 void es_gpu_telemetry_shutdown(void);
 
 #endif

@@ -74,6 +74,22 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 	if mp_matched < skip_toks || mp_pids.len < num_pages {
 		return false
 	}
+	last_nidx := if num_pages - 1 < m.node_indices.len { m.node_indices[num_pages - 1] } else { -1 }
+	if last_nidx > 0 && s.host_chats.len() > 0 {
+		chat_key := 'job_${j.id}'
+		if frame := s.host_chats.get_radix_cold_frame(chat_key, &s.radix_tree, last_nidx) {
+			if frame.kv_bytes.len == 0 && frame.index_bytes.len == 0
+				&& frame.recurrent_bytes.len == 0 {
+				eprintln('[scheduler_prefix_attach] WARN: cold prefix frame empty job=${j.id} node=${last_nidx}')
+			}
+		} else {
+			err_msg := err.msg()
+			if !err_msg.contains('missing chat_id') {
+				eprintln('[scheduler_prefix_attach] WARN: cold prefix frame verification failed job=${j.id} node=${last_nidx}: ${err_msg}')
+				return false
+			}
+		}
+	}
 	for i in 0 .. num_pages {
 		if mp_pids[i] >= 0 && mp_pids[i] < s.pt.pages.len
 			&& s.pt.pages[mp_pids[i]].state != .free_page {
@@ -186,8 +202,12 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 		return true
 	}
 	s.maybe_reclaim_vmm_slabs(need)
-	_ = s.cluster_ctrl.on_vram_pressure(s.cluster_ctrl.residency.vram_reserve_mb, '',
-		time.now().unix())
+	pressure_target := s.cluster_ctrl.residency.active_model_id
+	vram_adjusted := s.cluster_ctrl.on_vram_pressure(s.cluster_ctrl.residency.vram_reserve_mb,
+		pressure_target, time.now().unix())
+	if vram_adjusted {
+		eprintln('[scheduler] INFO: vram pressure handler adjusted residency reserve_mb=${s.cluster_ctrl.residency.vram_reserve_mb} need_pages=${need}')
+	}
 	for s.pt.free_list.len < need && s.radix_tree.cached_pages() > 0 {
 		deficit := need - s.pt.free_list.len
 		if exp_fn := s.on_export_kv_page {
@@ -284,34 +304,38 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 	if s.pt.free_list.len >= need {
 		return true
 	}
-	mut bmgr := s.active_braid_mgr()
-	if bmgr != unsafe { nil } && s.jobs.len > 1 {
-		used_blocks := s.pt.pages.len - s.pt.free_list.len
-		valve_rids := bmgr.check_lru_safety_valve(used_blocks, s.pt.pages.len)
-		for rid in valve_rids {
-			if s.pt.free_list.len >= need || s.jobs.len <= 1 {
-				break
+	if mut bmgr := s.active_braid_mgr() {
+		if s.jobs.len > 1 {
+			used_blocks := s.pt.pages.len - s.pt.free_list.len
+			valve_rids := bmgr.check_lru_safety_valve(used_blocks, s.pt.pages.len)
+			for rid in valve_rids {
+				if s.pt.free_list.len >= need || s.jobs.len <= 1 {
+					break
+				}
+				if jid := parse_braid_job_id(rid) {
+					if jid in protect_jids {
+						continue
+					}
+					if _ := s.preempt_job(jid) {
+						s.braid_evictions++
+					}
+				}
 			}
-			if jid := parse_braid_job_id(rid) {
+			for s.pt.free_list.len < need && s.jobs.len > 1 {
+				cand := bmgr.select_eviction(.vram) or { break }
+				jid := parse_braid_job_id(cand.req_id) or { break }
 				if jid in protect_jids {
-					continue
+					break
 				}
-				if _ := s.preempt_job(jid) {
-					s.braid_evictions++
+				t0 := time.now().unix_micro()
+				s.preempt_job(jid) or {
+					eprintln('[scheduler_prefix_attach] WARN: preempt_job(${jid}) failed: ${err}')
+					break
 				}
+				elapsed_us := f64(time.now().unix_micro() - t0)
+				bmgr.ml.update_observed(cand.to_tier, 1, elapsed_us)
+				s.braid_evictions++
 			}
-		}
-		for s.pt.free_list.len < need && s.jobs.len > 1 {
-			cand := bmgr.select_eviction(.vram) or { break }
-			jid := parse_braid_job_id(cand.req_id) or { break }
-			if jid in protect_jids {
-				break
-			}
-			t0 := time.now().unix_micro()
-			s.preempt_job(jid) or { break }
-			elapsed_us := f64(time.now().unix_micro() - t0)
-			bmgr.ml.update_observed(cand.to_tier, 1, elapsed_us)
-			s.braid_evictions++
 		}
 	}
 	if s.pt.free_list.len >= need {

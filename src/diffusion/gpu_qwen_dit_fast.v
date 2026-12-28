@@ -7,38 +7,42 @@ import cuda
 // Strictly per-request: always release via free() (defer) before request exit.
 pub struct GpuQwenStepGraph {
 pub mut:
-	graph            cuda.Graph
-	exec             cuda.GraphExec
-	captured         bool
-	stream           cuda.Stream
-	kv_cond_ptr      voidptr
-	kv_uncond_ptr    voidptr
-	kv_cond_gen      u64
-	kv_uncond_gen    u64
-	dit_weights_ptr  voidptr
-	d_nonfinite_ptr  voidptr
-	has_ctrl         bool
-	lat_h            int
-	lat_w            int
-	cond_len         int
-	bsz              int
-	lora_epoch       u64
-	lat_bytes        u64
-	scratch_in_lat   i64
-	scratch_out_lat  i64
-	scratch_in_p     i64
-	scratch_out_p    i64
-	scratch_img_tok  i64
-	scratch_mlp      i64
-	scratch_hidden   int
-	scratch_sinu_dim int
-	attn_backend     AttentionBackend = .fa3_bf16
-	use_hadamard     bool
-	pag_perturb_blk  int = -1
-	d_lat_in         voidptr
-	d_cond_out       voidptr
-	d_uncond_out     voidptr
-	replays          u64
+	graph                cuda.Graph
+	exec                 cuda.GraphExec
+	captured             bool
+	stream               cuda.Stream
+	kv_cond_ptr          voidptr
+	kv_uncond_ptr        voidptr
+	kv_cond_gen          u64
+	kv_uncond_gen        u64
+	dit_weights_ptr      voidptr
+	d_nonfinite_ptr      voidptr
+	has_ctrl             bool
+	lat_h                int
+	lat_w                int
+	cond_len             int
+	bsz                  int
+	lora_epoch           u64
+	lat_bytes            u64
+	scratch_in_lat       i64
+	scratch_out_lat      i64
+	scratch_in_p         i64
+	scratch_out_p        i64
+	scratch_img_tok      i64
+	scratch_mlp          i64
+	scratch_hidden       int
+	scratch_sinu_dim     int
+	attn_backend         AttentionBackend = .fa3_bf16
+	use_hadamard         bool
+	pag_perturb_blk      int = -1
+	scratch_x_ptr        voidptr
+	scratch_proj_ptr     voidptr
+	scratch_lat_bf16_ptr voidptr
+	scratch_out_lat_ptr  voidptr
+	d_lat_in             voidptr
+	d_cond_out           voidptr
+	d_uncond_out         voidptr
+	replays              u64
 }
 
 // free syncs the capture stream (when set), destroys the captured CUDA Graph/GraphExec
@@ -238,6 +242,10 @@ pub fn gpu_qwen_dit_graph_step(mut g GpuQwenStepGraph, mut dit_weights GpuModelW
 		&& g.scratch_hidden == cfg.hidden_size && g.scratch_sinu_dim == sinu_dim
 		&& g.attn_backend == kv_cond.attn_backend && g.use_hadamard == kv_cond.use_hadamard
 		&& g.pag_perturb_blk == kv_cond.pag_perturb_blk
+		&& g.scratch_x_ptr == kv_cond.scratch.d_x
+		&& g.scratch_proj_ptr == kv_cond.scratch.d_proj
+		&& g.scratch_lat_bf16_ptr == kv_cond.scratch.d_lat_bf16
+		&& g.scratch_out_lat_ptr == kv_cond.scratch.d_out_lat
 		&& g.lat_h == lat_h && g.lat_w == lat_w && g.cond_len == cond_len && g.bsz == bsz
 		&& g.lora_epoch == lora_epoch && g.lat_bytes == lat_bytes
 	if !shape_match {
@@ -272,6 +280,10 @@ pub fn gpu_qwen_dit_graph_step(mut g GpuQwenStepGraph, mut dit_weights GpuModelW
 		g.attn_backend = kv_cond.attn_backend
 		g.use_hadamard = kv_cond.use_hadamard
 		g.pag_perturb_blk = kv_cond.pag_perturb_blk
+		g.scratch_x_ptr = kv_cond.scratch.d_x
+		g.scratch_proj_ptr = kv_cond.scratch.d_proj
+		g.scratch_lat_bf16_ptr = kv_cond.scratch.d_lat_bf16
+		g.scratch_out_lat_ptr = kv_cond.scratch.d_out_lat
 		g.lat_h = lat_h
 		g.lat_w = lat_w
 		g.cond_len = cond_len

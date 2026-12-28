@@ -400,6 +400,8 @@ fn test_behavioral_preprocessor_diffusion_and_upscale() {
 		s_restore.mu.@lock()
 		s_restore.engine = old_eng
 		s_restore.enabled = old_enabled
+		update_image_health_snapshot_locked(s_restore)
+		update_image_catalog_snapshot_locked(s_restore)
 		s_restore.mu.unlock()
 	}
 
@@ -569,6 +571,25 @@ fn test_behavioral_layer_ops_all_12_and_svg_sanitization() {
 
 fn test_behavioral_control_studio_all_13_and_reject_internal() {
 	assert image_agent_control_studio_actions.len == 13
+	old_snap := read_image_catalog_snapshot()
+	defer {
+		mut gst := unsafe { global_image_state }
+		gst.catalog_mu.@lock()
+		gst.catalog_snap = old_snap
+		gst.catalog_mu.unlock()
+	}
+	mut gst := unsafe { global_image_state }
+	gst.catalog_mu.@lock()
+	gst.catalog_snap = ImageCatalogSnapshot{
+		enabled:      true
+		active_model: 'Studio-Model-A.safetensors'
+		active_arch:  'sdxl'
+		model_arches: {
+			'Studio-Model-A.safetensors': 'sdxl'
+			'Dirty-Model.safetensors':    'sdxl'
+		}
+	}
+	gst.catalog_mu.unlock()
 	rgba := beh_make_rich_quadrant_rgba(64, 64)
 	mut sess := beh_make_session('beh-ctrl-studio', rgba, 64, 64)
 	sess.selection_b64 = 'dummy_sel'
@@ -624,6 +645,19 @@ fn test_behavioral_control_studio_all_13_and_reject_internal() {
 			'{"action":"${forbidden}","params":{}}', epoch, 'beh-cs-rej-${forbidden}', mut nil_ctx)
 		assert !rej.ok && rej.error_code == 'invalid_ui_action', 'control_studio must reject internal action ${forbidden}'
 	}
+	// H2: unknown model, invalid loras, and invalid controlnet weight/range/preprocessor must fail closed.
+	bad_m := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"set_params","params":{"model":"NoSuchModel.safetensors"}}', epoch,
+		'beh-cs-badm', mut nil_ctx)
+	assert !bad_m.ok && bad_m.error_code == 'invalid_ui_params'
+	bad_l := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"set_params","params":{"loras":"not-an-array"}}', epoch, 'beh-cs-badl', mut
+		nil_ctx)
+	assert !bad_l.ok && bad_l.error_code == 'invalid_ui_params'
+	bad_cn := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"set_controlnet","params":{"enabled":true,"model":"cn-canny.safetensors","weight":9.9}}',
+		epoch, 'beh-cs-badcn', mut nil_ctx)
+	assert !bad_cn.ok && bad_cn.error_code == 'invalid_ui_params'
 	beh_emit_tool_receipt('control_studio', 'test_behavioral_control_studio_all_13_and_reject_internal')
 }
 
@@ -654,6 +688,25 @@ fn test_behavioral_batch_atomic_rollback_extra_layers_and_ui_actions() {
 
 	// 2. Atomic rollback on runtime step failure (steps 0..4 mutate staged, snapshots, active_model,
 	//    controlnet overrides, and session skills before step 5 fails).
+	old_snap := read_image_catalog_snapshot()
+	defer {
+		mut gst := unsafe { global_image_state }
+		gst.catalog_mu.@lock()
+		gst.catalog_snap = old_snap
+		gst.catalog_mu.unlock()
+	}
+	mut gst := unsafe { global_image_state }
+	gst.catalog_mu.@lock()
+	gst.catalog_snap = ImageCatalogSnapshot{
+		enabled:      true
+		active_model: 'PreBatch-Model.safetensors'
+		active_arch:  'sdxl'
+		model_arches: {
+			'PreBatch-Model.safetensors': 'sdxl'
+			'Dirty-Model.safetensors':    'sdxl'
+		}
+	}
+	gst.catalog_mu.unlock()
 	sess.active_model = 'PreBatch-Model.safetensors'
 	pre_staged_len := sess.staged.len
 	pre_epoch := sess.canvas_epoch

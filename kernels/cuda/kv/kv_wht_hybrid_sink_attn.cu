@@ -203,7 +203,10 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
     float sm_scale,
     int causal,
     int q_offset,
-    int tail_mode)
+    int tail_mode,
+    const uint8_t* __restrict__ is_streaming_head,
+    int sink_len,
+    int window_len)
 {
     constexpr int kVec = kHeadDim / 32;
     const int warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -223,6 +226,11 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
     const int attend_len = (causal != 0)
         ? ((q_offset + qi + 1 < kv_len) ? (q_offset + qi + 1) : kv_len)
         : kv_len;
+    const bool is_streaming =
+        (is_streaming_head != nullptr && kvh >= 0 && kvh < num_kv_heads) &&
+        (is_streaming_head[kvh] != 0u);
+    const int sink_end = (sink_len < attend_len) ? sink_len : attend_len;
+    const int win_start = (window_len >= attend_len) ? 0 : (attend_len - window_len);
 
     const size_t q_base = ((static_cast<size_t>(b) * q_len + qi) * num_q_heads + qh) * kHeadDim;
     float q_reg[kVec];
@@ -248,6 +256,11 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
         }
         const size_t b_early_base = static_cast<size_t>(b) * n_early * num_kv_heads * kHeadDim;
         for (int t = 0; t < early_end; ++t) {
+            if (is_streaming && t >= sink_end && t < win_start) {
+                if (win_start >= early_end) break;
+                t = win_start - 1;
+                continue;
+            }
             const size_t kv_off = b_early_base +
                 (static_cast<size_t>(t) * num_kv_heads + kvh) * kHeadDim;
             float dot = 0.0f;
@@ -288,6 +301,13 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
             const float* k_sc = reinterpret_cast<const float*>(k_tail_scales);
             const float* v_sc = reinterpret_cast<const float*>(v_tail_scales);
             for (int t = 0; t < tail_attend; ++t) {
+                const int kv_idx = n_early + t;
+                if (is_streaming && kv_idx >= sink_end && kv_idx < win_start) {
+                    const int jump = win_start - n_early;
+                    if (jump >= tail_attend) break;
+                    t = jump - 1;
+                    continue;
+                }
                 const size_t head_idx = (static_cast<size_t>(b) * tail_len_total + t) * num_kv_heads + kvh;
                 const size_t kv_off = head_idx * kHeadDim;
                 const float ks = k_sc[head_idx];
@@ -316,6 +336,13 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
             const uint8_t* v_sc = reinterpret_cast<const uint8_t*>(v_tail_scales);
             const int num_sblocks = kHeadDim >> 4;
             for (int t = 0; t < tail_attend; ++t) {
+                const int kv_idx = n_early + t;
+                if (is_streaming && kv_idx >= sink_end && kv_idx < win_start) {
+                    const int jump = win_start - n_early;
+                    if (jump >= tail_attend) break;
+                    t = jump - 1;
+                    continue;
+                }
                 const size_t head_idx = (static_cast<size_t>(b) * tail_len_total + t) * num_kv_heads + kvh;
                 const uint8_t* kp = k_tail_q + head_idx * (kHeadDim >> 1);
                 const uint8_t* vp = v_tail_q + head_idx * (kHeadDim >> 1);
@@ -411,7 +438,7 @@ es_status_t es_wht_reg_shuffle_pow2_f16(
     return ES_OK;
 }
 
-es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
+es_status_t es_attn_hybrid_sink_fp16_tail_q_masked_f16(
     const void* q,
     const void* k_early,
     const void* v_early,
@@ -432,10 +459,16 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
     int32_t causal,
     int32_t q_offset,
     int32_t tail_mode,
+    const uint8_t* is_streaming_head,
+    int32_t sink_len,
+    int32_t window_len,
     es_stream_t stream)
 {
     if (!q || !out) return ES_ERR_INVALID_ARG;
     if (bsz <= 0 || q_len <= 0 || kv_len <= 0 || n_early < 0 || n_early > kv_len) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (sink_len < 0 || window_len < 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (num_q_heads <= 0 || num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0) {
@@ -464,7 +497,8 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
                 k_tail_scales, v_tail_scales,
                 reinterpret_cast<half*>(out), out_lse,
                 bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads,
-                sm_scale, causal, q_offset, tail_mode);
+                sm_scale, causal, q_offset, tail_mode,
+                is_streaming_head, sink_len, window_len);
             break;
         case 128:
             attn_hybrid_sink_fp16_tail_q_kernel<128><<<grid, threads, 0, cu_stream>>>(
@@ -476,7 +510,8 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
                 k_tail_scales, v_tail_scales,
                 reinterpret_cast<half*>(out), out_lse,
                 bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads,
-                sm_scale, causal, q_offset, tail_mode);
+                sm_scale, causal, q_offset, tail_mode,
+                is_streaming_head, sink_len, window_len);
             break;
         case 256:
             attn_hybrid_sink_fp16_tail_q_kernel<256><<<grid, threads, 0, cu_stream>>>(
@@ -488,12 +523,43 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
                 k_tail_scales, v_tail_scales,
                 reinterpret_cast<half*>(out), out_lse,
                 bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads,
-                sm_scale, causal, q_offset, tail_mode);
+                sm_scale, causal, q_offset, tail_mode,
+                is_streaming_head, sink_len, window_len);
             break;
         default:
             return ES_ERR_UNSUPPORTED;
     }
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
+    const void* q,
+    const void* k_early,
+    const void* v_early,
+    const void* k_tail_q,
+    const void* v_tail_q,
+    const void* k_tail_scales,
+    const void* v_tail_scales,
+    void* out,
+    float* out_lse,
+    int32_t bsz,
+    int32_t q_len,
+    int32_t kv_len,
+    int32_t n_early,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    float sm_scale,
+    int32_t causal,
+    int32_t q_offset,
+    int32_t tail_mode,
+    es_stream_t stream)
+{
+    return es_attn_hybrid_sink_fp16_tail_q_masked_f16(
+        q, k_early, v_early, k_tail_q, v_tail_q, k_tail_scales, v_tail_scales,
+        out, out_lse, bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads,
+        head_dim, sm_scale, causal, q_offset, tail_mode,
+        nullptr, n_early, kv_len, stream);
 }
 
 } // extern "C"

@@ -684,8 +684,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		}
 	}
 
-	mut submit_bmgr := s.active_braid_mgr()
-	if submit_bmgr != unsafe { nil } {
+	if mut submit_bmgr := s.active_braid_mgr() {
 		req_key := 'job_${job_id}'
 		num_blocks := if page_ids.len > 0 {
 			page_ids.len
@@ -796,6 +795,8 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		prefix_synced_len:    initial_seq
 		priority:             req.priority
 		prefix_hash:          req.prefix_hash
+		grammar_hash:         req.grammar_hash
+		model_fp_hash:        req.model_fp_hash
 		image_spans:          req.image_spans.clone()
 		parked_leader_job_id: parked_leader
 		parked_until_ms:      parked_until
@@ -972,6 +973,10 @@ pub fn (mut s Scheduler) cancel_request(id int) bool {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == id {
 			if s.is_job_parked_on_prefix(id) { s.prefix_coalesce_fallbacks++ }
+			flushed := s.flush_before_cancel(id)
+			if flushed > 0 {
+				eprintln('[scheduler] cancel job=${id}: flushed ${flushed} pending disk persist item(s)')
+			}
 			s.release_job_resources(&s.jobs[i])
 			s.jobs[i].cancelled = true
 			s.jobs[i].finished = true
@@ -1046,8 +1051,7 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			// so preempted victims never leak milestone slabs indefinitely.
 			s.jobs.delete(i)
 			s.complete_in_flight_prefix(victim.id, false)
-			mut rel_bmgr := s.active_braid_mgr()
-			if rel_bmgr != unsafe { nil } {
+			if mut rel_bmgr := s.active_braid_mgr() {
 				if !rel_bmgr.unregister_request('job_${victim.id}') {
 					eprintln('[scheduler] WARN: braid unregister failed job=${victim.id}')
 				}
@@ -1068,9 +1072,7 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 			} else if s.side_lane.is_owner_borrowed(victim.id) {
 				s.release_exiting_owner_lease(victim.id, 'preempt_side_lane')
 			} else if victim.gdn_slot >= 0 {
-				s.gdn_mgr.free_slot(victim.gdn_slot) or {
-					eprintln('[scheduler] WARN: free_slot failed job=${victim.id} slot=${victim.gdn_slot} ctx=preempt: ${err.msg()}')
-				}
+				s.release_backend_gdn_slot(victim.gdn_slot, victim.id, 'preempt')
 			}
 			victim.gdn_slot = -1
 			victim.page_ids = []int{}
@@ -1100,8 +1102,8 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 
 fn (mut s Scheduler) release_job_resources(j &Job) {
 	s.complete_in_flight_prefix(j.id, false)
-	mut rel_bmgr := s.active_braid_mgr()
-	if rel_bmgr != unsafe { nil } {
+	s.recovery.clear_job_watchdog(j.id)
+	if mut rel_bmgr := s.active_braid_mgr() {
 		if !rel_bmgr.unregister_request('job_${j.id}') {
 			eprintln('[scheduler] WARN: braid unregister failed job=${j.id}')
 		}
@@ -1109,6 +1111,8 @@ fn (mut s Scheduler) release_job_resources(j &Job) {
 	s.pt.free_sequence(j.id)
 	if j.swap_ckpt_id >= 0 {
 		s.evict_gdn_milestone_and_ring(j.swap_ckpt_id)
+		mut jm_sw := unsafe { &Job(j) }
+		jm_sw.swap_ckpt_id = -1
 	}
 	if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == j.id {
 		if restored := s.restore_side_lane_slot() {
@@ -1121,18 +1125,19 @@ fn (mut s Scheduler) release_job_resources(j &Job) {
 	} else if s.side_lane.is_owner_borrowed(j.id) {
 		s.release_exiting_owner_lease(j.id, 'release_side_lane')
 	} else if j.gdn_slot >= 0 {
-		s.gdn_mgr.free_slot(j.gdn_slot) or {
-			eprintln('[scheduler] WARN: free_slot failed job=${j.id} slot=${j.gdn_slot} ctx=release: ${err.msg()}')
-		}
+		slot_to_free := j.gdn_slot
+		mut jm_sl := unsafe { &Job(j) }
+		jm_sl.gdn_slot = -1
+		s.release_backend_gdn_slot(slot_to_free, j.id, 'release')
 	}
 }
 
 pub fn (mut s Scheduler) next_prefill_batch() ([]int, int) {
 	cfg := s.cfg_store.snapshot()
-	return s.next_prefill_batch_with_cfg(cfg)
+	return s.next_prefill_batch_with_cfg(&cfg)
 }
 
-pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg config.RuntimeConfig) ([]int, int) {
+pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg &config.RuntimeConfig) ([]int, int) {
 	mut chunk := cfg.chunk_size
 	if s.admission_hint > 0 {
 		s.admission_hint--

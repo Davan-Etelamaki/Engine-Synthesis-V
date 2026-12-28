@@ -506,7 +506,7 @@ fn test_engine_single_file_discovery_and_hotswap_reuse() {
 	assert st3.loaded_components == 3 && st3.reused_components == 0
 
 	// Unmaterialized single-file weights must fail explicitly on generate.
-	if _ := eng.generate(ImageGenRequest{
+	if _ := eng.generate(&ImageGenRequest{
 		model:  'sdxl_a.safetensors'
 		prompt: 'test'
 	}) {

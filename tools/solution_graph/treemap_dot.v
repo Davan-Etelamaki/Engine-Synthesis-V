@@ -237,6 +237,223 @@ pub fn export_weighted_dot(out_path string, g SolutionGraph, idx &GraphIndex, mo
 	os.mv(tmp, out_path)!
 }
 
+fn shared_elem_size_bytes(code string) int {
+	// Parse element type immediately after `__shared__` (skipping optional `volatile`/`const`).
+	after := code.all_after('__shared__').trim_space()
+	for tok in after.split_any(' \t') {
+		t := tok.trim_space()
+		if t.len == 0 || t in ['volatile', 'const', '__restrict__', 'alignas'] {
+			continue
+		}
+		match t {
+			'double', 'int64_t', 'uint64_t', 'size_t', 'long' { return 8 }
+			'float', 'int', 'unsigned', 'int32_t', 'uint32_t', '__half2', 'half2', '__nv_bfloat162' { return 4 }
+			'__half', 'half', '__nv_bfloat16', 'bfloat16', 'int16_t', 'uint16_t', 'short' { return 2 }
+			'char', 'int8_t', 'uint8_t', 'bool', '__nv_fp8_e4m3', '__nv_fp8_e5m2' { return 1 }
+			else {
+				if t.starts_with('__nv_fp8') {
+					return 1
+				}
+				return 0
+			}
+		}
+	}
+	return 0
+}
+
+fn shared_array_name(code string) string {
+	before := code.all_before('[').trim_space()
+	parts := before.split_any(' \t')
+	for i := parts.len - 1; i >= 0; i-- {
+		t := parts[i].trim_space()
+		if t.len > 0 {
+			return t
+		}
+	}
+	return ''
+}
+
+fn enclosing_block_range(lines []string, decl_idx int) (int, int) {
+	mut depth := 0
+	mut start := decl_idx
+	for i := decl_idx; i >= 0; i-- {
+		l := lines[i].all_before('//')
+		if i < decl_idx {
+			for ch in l {
+				if ch == `}` {
+					depth++
+				} else if ch == `{` {
+					if depth == 0 {
+						start = i
+						break
+					}
+					depth--
+				}
+			}
+			if start != decl_idx {
+				break
+			}
+		}
+	}
+	depth = 0
+	mut end := lines.len - 1
+	for i := decl_idx; i < lines.len; i++ {
+		l := lines[i].all_before('//')
+		for ch in l {
+			if ch == `{` {
+				depth++
+			} else if ch == `}` {
+				if depth == 0 {
+					end = i
+					break
+				}
+				depth--
+			}
+		}
+		if end != lines.len - 1 {
+			break
+		}
+	}
+	return start, end
+}
+
+fn has_xor_swizzle_in_enclosing_kernel(lines []string, decl_idx int, arr_name string) bool {
+	if arr_name.len == 0 {
+		return false
+	}
+	start, end := enclosing_block_range(lines, decl_idx)
+	needle := '${arr_name}['
+	for i := start; i <= end && i < lines.len; i++ {
+		if i == decl_idx {
+			continue
+		}
+		c := lines[i].all_before('//')
+		if !c.contains(needle) || !c.contains('^') {
+			continue
+		}
+		mut pos := 0
+		for {
+			hit := c.index_after(needle, pos) or { break }
+			mut bdepth := 0
+			mut has_xor := false
+			for j := hit + arr_name.len; j < c.len; j++ {
+				ch := c[j]
+				if ch == `[` {
+					bdepth++
+				} else if ch == `]` {
+					bdepth--
+					if bdepth == 0 {
+						if j + 1 < c.len && c[j + 1] == `[` {
+							continue
+						}
+						break
+					}
+				} else if ch == `^` && bdepth > 0 {
+					has_xor = true
+					break
+				}
+			}
+			if has_xor {
+				return true
+			}
+			pos = hit + needle.len
+		}
+	}
+	return false
+}
+
+fn is_lane_index_expr(raw string) bool {
+	mut s := raw.trim_space()
+	for s.starts_with('(') && s.ends_with(')') && s.len >= 2 {
+		s = s[1..s.len - 1].trim_space()
+	}
+	if s.starts_with('int(') && s.ends_with(')') {
+		s = s[4..s.len - 1].trim_space()
+		for s.starts_with('(') && s.ends_with(')') && s.len >= 2 {
+			s = s[1..s.len - 1].trim_space()
+		}
+	}
+	if s == 'lane' {
+		return true
+	}
+	norm := s.replace(' ', '').replace('\t', '')
+	return norm == 'threadIdx.x&31' || norm == 'tid&31'
+}
+
+fn is_warp_lane_scratch_access_only(lines []string, decl_idx int, arr_name string) bool {
+	if arr_name.len == 0 {
+		return false
+	}
+	start, end := enclosing_block_range(lines, decl_idx)
+	needle := '${arr_name}['
+	mut saw_access := false
+	for i := start; i <= end && i < lines.len; i++ {
+		if i == decl_idx {
+			continue
+		}
+		c := lines[i].all_before('//')
+		if !c.contains(needle) {
+			continue
+		}
+		mut pos := 0
+		for {
+			hit := c.index_after(needle, pos) or { break }
+			if hit > 0 {
+				prev := c[hit - 1]
+				if prev.is_letter() || prev.is_digit() || prev == `_` {
+					pos = hit + needle.len
+					continue
+				}
+			}
+			mut bdepth := 0
+			mut first_end := -1
+			for j := hit + arr_name.len; j < c.len; j++ {
+				if c[j] == `[` {
+					bdepth++
+				} else if c[j] == `]` {
+					bdepth--
+					if bdepth == 0 {
+						first_end = j
+						break
+					}
+				}
+			}
+			if first_end < 0 || first_end + 1 >= c.len || c[first_end + 1] != `[` {
+				pos = hit + needle.len
+				continue
+			}
+			mut s2 := first_end + 2
+			mut d2 := 1
+			mut second_end := -1
+			for j := s2; j < c.len; j++ {
+				if c[j] == `[` {
+					d2++
+				} else if c[j] == `]` {
+					d2--
+					if d2 == 0 {
+						second_end = j
+						break
+					}
+				}
+			}
+			if second_end < 0 {
+				return false
+			}
+			saw_access = true
+			if !is_lane_index_expr(c[s2..second_end]) {
+				return false
+			}
+			pos = second_end + 1
+		}
+	}
+	return saw_access
+}
+
+fn has_explicit_smem_padding(inner string) bool {
+	return inner.contains('+1') || inner.contains('+ 1') || inner.contains('+4')
+		|| inner.contains('+ 4') || inner.contains('+8') || inner.contains('+ 8')
+}
+
 // scan_cuda_advisory_checks scans kernels/cuda/**/*.{cu,cuh} for pow2 shared-memory bank
 // conflicts and software FP16 bitmask emulation.
 pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []CheckDiagnostic {
@@ -260,17 +477,30 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 			continue
 		}
 		raw := os.read_file(abs) or { continue }
-		for idx, raw_line in raw.split_into_lines() {
+		lines := raw.split_into_lines()
+		for idx, raw_line in lines {
 			line_no := idx + 1
 			line := raw_line.trim_space()
-			if line.starts_with('//') {
+			if line.starts_with('//') || line.starts_with('*') || line.starts_with('/*') {
 				continue
 			}
-			if check_bank && line.contains('__shared__') && line.contains('][') {
+			code := line.all_before('//').trim_space()
+			if code.len == 0 {
+				continue
+			}
+			if check_bank && code.contains('__shared__') && code.contains('][')
+				&& !code.starts_with('extern ') && !code.starts_with('constexpr ') {
 				t0 := time.sys_mono_now()
-				inner := line.all_after('][').all_before(']').trim_space()
-				if inner in ['32', '64', '128', '256'] && !line.contains('swizzle')
-					&& !line.contains('pad') {
+				elem_bytes := shared_elem_size_bytes(code)
+				inner := code.all_after('][').all_before(']').trim_space()
+				cols := inner.int()
+				arr_name := shared_array_name(code)
+				if elem_bytes > 0 && cols > 0 && (cols * elem_bytes) % 128 == 0
+					&& inner == cols.str() && !has_explicit_smem_padding(inner)
+					&& !line.to_lower().contains('swizzle') && !line.to_lower().contains('pad')
+					&& !has_xor_swizzle_in_enclosing_kernel(lines, idx, arr_name)
+					&& !(cols == 32 && elem_bytes in [4, 8]
+					&& is_warp_lane_scratch_access_only(lines, idx, arr_name)) {
 					out << CheckDiagnostic{
 						check_id: check_cuda_bank_conflict
 						severity: 'advisory'
@@ -278,15 +508,19 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 						file:     rel
 						line:     line_no
 						fn_id:    'file:${rel}'
-						message:  '2D __shared__ array with pow2 inner dim [${inner}] without +1 padding/swizzle'
+						message:  '2D __shared__ array with stride ${cols * elem_bytes}B (${cols} * ${elem_bytes}B % 128 == 0) without +1 padding/swizzle'
 					}
 				}
 				reg.add_timing(check_cuda_bank_conflict, (time.sys_mono_now() - t0) / 1000)
 			}
 			if check_fp16 {
 				t0 := time.sys_mono_now()
-				low := line.to_lower()
-				if low.contains('0x7c00') || (low.contains('0x03ff') && low.contains('fp16')) {
+				low := code.to_lower()
+				is_fp16_emul := (low.contains('0x7c00')
+					&& (low.contains('0x03ff') || low.contains('>> 10') || low.contains('<< 13')
+					|| !low.contains('== 0x7c00')))
+					|| (low.contains('0x03ff') && low.contains('fp16'))
+				if is_fp16_emul {
 					out << CheckDiagnostic{
 						check_id: check_cuda_sw_fp16_mask
 						severity: 'advisory'
@@ -294,7 +528,7 @@ pub fn scan_cuda_advisory_checks(repo_root string, mut reg CheckRegistry) []Chec
 						file:     rel
 						line:     line_no
 						fn_id:    'file:${rel}'
-						message:  'software FP16 bitmask (${line.trim_space()}) instead of hardware __half/PTX'
+						message:  'software FP16 bitmask (${code}) instead of hardware __half/PTX'
 					}
 				}
 				reg.add_timing(check_cuda_sw_fp16_mask, (time.sys_mono_now() - t0) / 1000)

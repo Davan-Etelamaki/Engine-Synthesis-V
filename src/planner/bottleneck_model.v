@@ -120,7 +120,7 @@ mut:
 	gdp_wy_c         int
 }
 
-fn resolve_prefill_arch_dims(wp ModelWeightProfile) PrefillArchDims {
+fn resolve_prefill_arch_dims(wp &ModelWeightProfile) PrefillArchDims {
 	mut d := PrefillArchDims{
 		wide_res_streams: if wp.n_gdp_layers > 0 { 3 } else { 1 }
 		q_heads:          16
@@ -161,7 +161,7 @@ fn causal_topk_pairs(seq_len int, topk int) f64 {
 	return f64(topk) * f64(topk + 1) * 0.5 + f64(seq_len - topk) * f64(topk)
 }
 
-fn prefill_extra_bytes_and_flops(b int, s int, ctx int, wp ModelWeightProfile, d PrefillArchDims) (f64, f64) {
+fn prefill_extra_bytes_and_flops(b int, s int, ctx int, wp &ModelWeightProfile, d &PrefillArchDims) (f64, f64) {
 	rows := f64(b * s)
 	h := f64(wp.hidden_size)
 	mut extra_b := 0.0
@@ -239,7 +239,7 @@ pub fn build_op_dag(wp ModelWeightProfile) []OpDagNode {
 	routed_b := f64(wp.active_mxfp4_routed_b)
 	bf16_b := f64(wp.active_bf16_bytes)
 	mtp_b := if wp.mtp_active_bytes > 0 { f64(wp.mtp_active_bytes) } else { f64(wp.mtp_bytes) }
-	ad := resolve_prefill_arch_dims(wp)
+	ad := resolve_prefill_arch_dims(&wp)
 	wr_b, wr_f := if ad.wide_res_streams > 1 && wp.hidden_size > 0 {
 		f64(wp.n_layers * 2) * (2.0 * f64(ad.wide_res_streams) + 2.0) * f64(wp.hidden_size) * 2.0,
 		f64(wp.n_layers * 2) * f64(wp.hidden_size) * (4.0 * f64(ad.wide_res_streams) + 3.0)
@@ -281,8 +281,8 @@ fn eval_regime(name string, b int, s int, d int, ctx int, cf string, hw Hardware
 	lm_b := f64(wp.lmhead_bytes)
 	non_lm_exl3 := if exl3_b > lm_b { exl3_b - lm_b } else { exl3_b }
 	bf16_b := f64(wp.active_bf16_bytes)
-	ad := resolve_prefill_arch_dims(wp)
-	prefill_extra_b, prefill_extra_f := prefill_extra_bytes_and_flops(b, s, ctx, wp, ad)
+	ad := resolve_prefill_arch_dims(&wp)
+	prefill_extra_b, prefill_extra_f := prefill_extra_bytes_and_flops(b, s, ctx, &wp, &ad)
 	// Counterfactual switches (moe_native_mxfp4_tc gated strictly on hw.tc_fp4_flops_per_sm_cycle > 0).
 	cf_all := cf == 'all_ideal'
 	has_fp4 := hw.tc_fp4_flops_per_sm_cycle > 0.0

@@ -3,6 +3,7 @@
 # Sourced by scripts/check_gpu_contracts.sh.
 
 # Gate 5: Static PDL Wait Completeness
+set -o pipefail
 check_gate_5_pdl_wait_completeness() {
     local kernels_dir="$1"
     if [[ ! -d "${kernels_dir}" ]]; then

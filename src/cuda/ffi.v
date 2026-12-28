@@ -16,7 +16,7 @@ $if cuda ? {
 	#flag -L /usr/local/cuda-13.5/lib64
 	#flag -Wl,-rpath,/usr/local/cuda-13.5/lib64
 	#flag -L @VMODROOT/bin
-	#flag -Wl,-rpath,@VMODROOT/bin
+	#flag -Wl,-rpath,$ORIGIN
 	#flag -les_kernels
 	#flag -lcudart
 	#include <es_cudart_compat.h>
@@ -30,7 +30,7 @@ $if cuda ? {
 	fn C.cudaMemcpyAsync(dst voidptr, src voidptr, count u64, kind int, stream voidptr) int
 	fn C.cudaMemcpy2DAsync(dst voidptr, dpitch u64, src voidptr, spitch u64, width u64, height u64, kind int, stream voidptr) int
 	fn C.cudaMemsetAsync(devPtr voidptr, value int, count u64, stream voidptr) int
-	fn C.cudaStreamCreateWithPriority(pStream &voidptr, flags u32, priority int) int
+	fn C.cudaStreamCreateWithPriority(pStream voidptr, flags u32, priority int) int
 	fn C.cudaStreamDestroy(stream voidptr) int
 	fn C.es_cublas_release_stream(stream voidptr)
 	fn C.es_diff_live_workspace_bytes(stream voidptr) u64
@@ -134,6 +134,10 @@ fn C.es_min_p_filter_f32(logits &f32, vocab_size i32, rows i32, min_p f32, inv_t
 fn C.es_top_k_p_filter_f32(logits &f32, vocab_size i32, rows i32, temperature f32, top_k i32, top_p f32, stream voidptr) int
 fn C.es_host_alloc_mapped(host_ptr &voidptr, dev_ptr &voidptr, bytes u64) int
 fn C.es_host_free_mapped(host_ptr voidptr) int
+fn C.es_host_query_mem_available(out_bytes &u64) int
+fn C.es_host_register_chunked(host_ptr voidptr, bytes u64, flags u32, out_registered_chunks &u64) int
+fn C.es_host_unregister_chunked(host_ptr voidptr) int
+fn C.es_host_register_embed_uva(host_ptr voidptr, bytes u64, out_dev_ptr &voidptr) int
 fn C.es_mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream voidptr) int
 fn C.es_embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32, hidden_dim i32, vocab_size i32, stream voidptr) int
 fn C.es_residual_add_f16(dst voidptr, addend voidptr, elems i32, stream voidptr) int
@@ -200,6 +204,7 @@ fn C.es_flash_attn_prefill_flat_f16(q_f16 voidptr, k_flat_f16 voidptr, v_flat_f1
 fn C.es_nvfp4_paged_attn_decode_gated_suh_had(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, gate_buf voidptr, o_suh voidptr, out_had voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, stream voidptr) int
 fn C.es_gdn_v2_prewarm_scratch(stream voidptr) int
 fn C.es_sealkv_prewarm_scratch(stream voidptr) int
+fn C.es_gr_mix_prewarm_scratch(stream voidptr) int
 fn C.es_gdn_step_v2_f16state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream voidptr) int
 fn C.es_gdn_step_v2_f16state_ckpt_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, stream voidptr) int
 fn C.es_gdn_step_v2_int8state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_i8 voidptr, base_ssm_scales voidptr, base_ssm_err_i4 voidptr, stage_conv_state voidptr, stage_ssm_i8 voidptr, stage_ssm_scales voidptr, stage_ssm_err_i4 voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream voidptr) int
@@ -433,8 +438,6 @@ pub fn free_device(ptr voidptr) {
 	}
 }
 
-
-
 pub fn malloc_host_pinned(bytes u64) !voidptr {
 	if bytes == 0 {
 		return unsafe { nil }
@@ -518,10 +521,10 @@ pub fn new_stream_pair() StreamPair {
 		mut a_st := voidptr(unsafe { nil })
 		mut af_ev := voidptr(unsafe { nil })
 		mut aj_ev := voidptr(unsafe { nil })
-		C.cudaStreamCreateWithPriority(&c_st, 0, 0)
-		C.cudaStreamCreateWithPriority(&d_st, 0, -1)
+		C.cudaStreamCreateWithPriority(unsafe { voidptr(&c_st) }, 0, 0)
+		C.cudaStreamCreateWithPriority(unsafe { voidptr(&d_st) }, 0, -1)
 		C.cudaEventCreateWithFlags(&ev, 2)
-		C.cudaStreamCreateWithPriority(&a_st, 1, 0)
+		C.cudaStreamCreateWithPriority(unsafe { voidptr(&a_st) }, 1, 0)
 		C.cudaEventCreateWithFlags(&af_ev, 2)
 		C.cudaEventCreateWithFlags(&aj_ev, 2)
 		return StreamPair{
@@ -590,7 +593,7 @@ pub fn (sp &StreamPair) join_aux() {
 pub fn stream_create_non_blocking() Stream {
 	$if cuda ? {
 		mut s := voidptr(unsafe { nil })
-		C.cudaStreamCreateWithPriority(&s, 1, 0)
+		C.cudaStreamCreateWithPriority(unsafe { voidptr(&s) }, 1, 0)
 		return s
 	}
 	return unsafe { nil }

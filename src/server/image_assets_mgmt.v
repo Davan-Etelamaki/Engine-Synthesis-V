@@ -40,7 +40,10 @@ fn reap_stale_upload_tmps_in_dir(dir string, active map[string]bool) int {
 	if real_root.len == 0 {
 		return 0
 	}
-	entries := os.ls(clean_dir) or { return 0 }
+	entries := os.ls(clean_dir) or {
+		eprintln('[image_assets] warn=upload_dir_ls_failed code=${err.code()}')
+		return 0
+	}
 	mut reaped := 0
 	for name in entries {
 		if !name.starts_with('.upload_') || !name.ends_with('.tmp') {

@@ -142,12 +142,27 @@ __global__ void folded_rmsnorm_splitk_stage1_kernel(
     }
 
     // PDL dependency sync + epoch-counter acquire spin.
+    // d_done_counter contract:
+    //   - split_k == 1: stage1 increments once per (n_tile, row) CTA (total: gridDim.x * rows).
+    //   - split_k > 1:  finalize increments once per row (total: rows) after all stage1 CTAs
+    //                   and workspace self-zeroing complete.
     es_internal::es_pdl_wait();
-    if (d_dep_counter != nullptr && dep_target > 0) {
-        const int32_t needed = dep_target * epoch;
+    if (d_dep_counter != nullptr && dep_target > 0 && epoch > 0) {
+        const int64_t needed64 = static_cast<int64_t>(dep_target) * static_cast<int64_t>(epoch);
+        const int32_t needed = (needed64 > static_cast<int64_t>(INT32_MAX))
+            ? INT32_MAX
+            : static_cast<int32_t>(needed64);
         if (threadIdx.x == 0) {
-            while (atomic_load_acquire_gpu_s32(d_dep_counter) < needed) {
+            uint32_t spins = 0;
+            int32_t dep_obs = atomic_load_acquire_gpu_s32(d_dep_counter);
+            while (dep_obs < needed && spins < 1000000u) {
                 ptx_nanosleep_256();
+                dep_obs = atomic_load_acquire_gpu_s32(d_dep_counter);
+                ++spins;
+            }
+            if (dep_obs < needed) {
+                // Fail closed: never consume unready inputs or signal done after timeout.
+                __trap();
             }
             fence_proxy_async_global();
         }
@@ -200,12 +215,13 @@ __global__ void folded_rmsnorm_splitk_stage1_kernel(
         }
     }
 
-    if (d_done_counter != nullptr) {
+    if (d_done_counter != nullptr && split_k == 1) {
         __syncthreads();
         if (threadIdx.x == 0) {
             atomic_add_release_gpu_s32(d_done_counter, 1);
         }
     }
+    __syncthreads();
     es_internal::es_pdl_trigger_block();
 }
 
@@ -216,6 +232,7 @@ __global__ void folded_rmsnorm_splitk_finalize_kernel(
     const half* __restrict__ x,
     const half* __restrict__ residual,
     float* __restrict__ d_workspace,
+    int32_t* __restrict__ d_done_counter,
     half* __restrict__ y,
     int32_t rows,
     int32_t k_dim,
@@ -265,6 +282,10 @@ __global__ void folded_rmsnorm_splitk_finalize_kernel(
             out_val += __half2float(residual[row_off + col]);
         }
         y[row_off + col] = __float2half(out_val);
+    }
+    __syncthreads();
+    if (d_done_counter != nullptr && tid == 0) {
+        atomic_add_release_gpu_s32(d_done_counter, 1);
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -875,6 +896,9 @@ es_status_t es_folded_rmsnorm_splitk_add_f16(
     if (split_k > 1 && !d_workspace) {
         return ES_ERR_INVALID_ARG;
     }
+    if (d_dep_counter != nullptr && dep_target > 0 && epoch <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
 
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     dim3 grid1(static_cast<unsigned int>((n_dim + kFoldedNormWarps - 1) / kFoldedNormWarps),
@@ -916,6 +940,7 @@ es_status_t es_folded_rmsnorm_splitk_add_f16(
             reinterpret_cast<const half*>(x),
             reinterpret_cast<const half*>(residual),
             d_workspace,
+            d_done_counter,
             reinterpret_cast<half*>(y),
             rows,
             k_dim,

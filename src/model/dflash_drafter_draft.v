@@ -329,25 +329,23 @@ fn (mut d DFlashDrafter) run_single_draft_block_gpu(root_tokens []i32, slot_ids 
 		return error('forward_draft_block stream_synchronize failed: rc=${rc_sync}')
 	}
 
-	mut out_toks := [][]u32{cap: bsz}
-	mut out_probs := [][]f32{cap: bsz}
-	mut out_sq := [][]f32{cap: bsz}
+	mut out_toks := [][]u32{len: bsz, init: []u32{len: n_draft}}
+	mut out_probs := [][]f32{len: bsz, init: []f32{len: n_draft}}
+	mut out_sq := [][]f32{len: bsz, init: []f32{len: n_draft}}
 	for b in 0 .. bsz {
-		mut bt := []u32{cap: n_draft}
-		mut bp := []f32{cap: n_draft}
-		mut bq := []f32{cap: n_draft}
 		for i in 0 .. n_draft {
 			idx := b * n_draft + i
 			unsafe {
 				raw_tok := u32(d.h_out_tokens[idx])
-				bt << if d.banded_lm_active { dflash_remap_banded_token(raw_tok) } else { raw_tok }
-				bp << d.h_out_probs[idx]
-				bq << d.h_out_sum_sq[idx]
+				out_toks[b][i] = if d.banded_lm_active {
+					dflash_remap_banded_token(raw_tok)
+				} else {
+					raw_tok
+				}
+				out_probs[b][i] = d.h_out_probs[idx]
+				out_sq[b][i] = d.h_out_sum_sq[idx]
 			}
 		}
-		out_toks << bt
-		out_probs << bp
-		out_sq << bq
 	}
 	return out_toks, out_probs, out_sq
 }
@@ -687,12 +685,12 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 }
 
 pub fn dflash_tree_bucket(n int) int {
-	for b in dflash_tree_buckets {
-		if n <= b {
-			return b
-		}
+	if n <= 0 {
+		return dflash_tree_buckets[0]
 	}
-	return 15
+	return select_dflash_decode_query_bucket(dflash_tree_buckets[0], n, dflash_tree_buckets) or {
+		dflash_tree_buckets[dflash_tree_buckets.len - 1]
+	}
 }
 
 pub fn choose_tree_count(joint_probs []f32, row_cost f32) int {
@@ -780,8 +778,10 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		d.graph_tree[bi], d.graph_exec_tree[bi], d.graph_tree_ready[bi], d.graph_tree_warmed[bi] = unsafe { nil }, unsafe { nil }, false, false
 	}
 	if cuda.is_cuda_enabled() && !d.graph_tree_failed[bi] && use_f16 {
+		// Capture only the backbone + presence penalty (no by-value root_token);
+		// launch tree selection outside the graph so root_token is always live.
 		mut d_ref := unsafe { &DFlashDrafter(d) }
-		d.run_or_capture_graph(true, 1, stream, fn [mut d_ref, embed_w, lm_head_fn, skip_root, root_token, vmap, eff_vocab, short_v, eff_max, eff_bf, has_root_row, stream] () ! {
+		d.run_or_capture_graph(true, 1, stream, fn [mut d_ref, embed_w, lm_head_fn, skip_root, eff_vocab, short_v, stream] () ! {
 			d_ref.run_backbone_gpu(1, embed_w, lm_head_fn, skip_root, false, stream)!
 			has_pres_bufs := d_ref.d_pres_ids != unsafe { nil } && d_ref.d_pres_count != unsafe { nil } && d_ref.d_pres_penalty != unsafe { nil }
 			if dflash_should_apply_presence_penalty(!d_ref.pres_penalty_cleared, has_pres_bufs) {
@@ -791,20 +791,20 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 					return error('dflash2_apply_presence_penalty_f16 failed: rc=${rc_pp}')
 				}
 			}
-			rc_tree := cuda.dflash2_select_tree_f16_mapped(d_ref.logits_f16_buf, d_ref.sel_hidden_buf,
-				d_ref.sel_pred_cb, d_ref.sel_succ_cb, root_token, vmap, d_ref.d_tree_tokens,
-				d_ref.d_tree_parents, d_ref.d_tree_scores, d_ref.d_tree_count, d_ref.cfg.block_size,
-				eff_vocab, d_ref.cfg.vocab_size, d_ref.cfg.selector_rank, d_ref.cfg.selector_top_k,
-				eff_max, eff_bf, has_root_row, d_ref.d_sel_scratch, stream)
-			if rc_tree != 0 {
-				return error('dflash2_select_tree failed: rc=${rc_tree}')
-			}
-			rc_d2h := cuda.memcpy_async(d_ref.h_tree_pack, d_ref.d_tree_pack, 49 * 4,
-				cuda.cuda_memcpy_device_to_host, stream)
-			if rc_d2h != 0 {
-				return error('dflash_drafter: forward_draft_tree h_tree_pack D2H memcpy_async failed: rc=${rc_d2h}')
-			}
 		})!
+		rc_tree := cuda.dflash2_select_tree_f16_mapped(d.logits_f16_buf, d.sel_hidden_buf,
+			d.sel_pred_cb, d.sel_succ_cb, root_token, vmap, d.d_tree_tokens,
+			d.d_tree_parents, d.d_tree_scores, d.d_tree_count, d.cfg.block_size,
+			eff_vocab, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
+			eff_max, eff_bf, has_root_row, d.d_sel_scratch, stream)
+		if rc_tree != 0 {
+			return error('dflash2_select_tree failed: rc=${rc_tree}')
+		}
+		rc_d2h := cuda.memcpy_async(d.h_tree_pack, d.d_tree_pack, 49 * 4,
+			cuda.cuda_memcpy_device_to_host, stream)
+		if rc_d2h != 0 {
+			return error('dflash_drafter: forward_draft_tree h_tree_pack D2H memcpy_async failed: rc=${rc_d2h}')
+		}
 		d.graph_tree_max_nodes[bi] = eff_max
 		d.graph_tree_bf[bi] = eff_bf
 	} else {
@@ -881,7 +881,6 @@ pub fn should_dispatch_dflash_tree_verify(spec_tree_enabled bool, kv_codec strin
 	if loop_passes != 1 || want_logprobs || logit_bias_len > 0 || has_grammar { return false }
 	if rep_pen != 1.0 || pres_pen != 0.0 || freq_pen != 0.0 || !draft.supports_coupled_tree_verify(temp, eff_temp) { return false }
 	if temp > 0.0 || eff_temp > 0.0 {
-		_ = draft.verify_tree_coupled_non_greedy([]u32{}, []i32{}, [][]f64{}, [][]f64{}, if eff_temp > temp { eff_temp } else { temp }, 0, 0)
 		return false
 	}
 	if has_think_ctrl && in_thinking && think_budget > 0 && (think_budget - think_used) <= 16 { return false }
@@ -1027,4 +1026,26 @@ pub fn (mut d DFlashDrafter) trim_draft(draft_tokens []u32, draft_probs []f32, s
 		d.trimmed_tokens += u64(draft_tokens.len - kept_toks.len)
 	}
 	return kept_toks, kept_probs
+}
+
+// select_dflash_decode_query_bucket selects the smallest graph bucket in decode_query_lens
+// covering max(active_len, conv_block_size) for dynamic DFlash2 draft trimming (A1-#52).
+pub fn select_dflash_decode_query_bucket(conv_block_size int, active_len int, decode_query_lens []int) !int {
+	if conv_block_size <= 0 || active_len <= 0 || decode_query_lens.len == 0 {
+		return error('select_dflash_decode_query_bucket: invalid args (conv=${conv_block_size}, active=${active_len}, buckets=${decode_query_lens.len})')
+	}
+	need := if active_len > conv_block_size { active_len } else { conv_block_size }
+	mut prev := 0
+	for b in decode_query_lens {
+		if b <= prev {
+			return error('select_dflash_decode_query_bucket: buckets must be strictly positive and ascending')
+		}
+		prev = b
+	}
+	for b in decode_query_lens {
+		if b >= need {
+			return b
+		}
+	}
+	return decode_query_lens[decode_query_lens.len - 1]
 }

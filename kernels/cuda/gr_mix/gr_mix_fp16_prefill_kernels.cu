@@ -304,8 +304,16 @@ __device__ __forceinline__ void gr_mma_m16n8k16_f16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void)d0; (void)d1; (void)d2; (void)d3;
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    (void)d0;
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
 #endif
 }
 
@@ -321,8 +329,16 @@ __device__ __forceinline__ void gr_mma_m16n8k16_bf16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void)d0; (void)d1; (void)d2; (void)d3;
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    (void)d0;
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
 #endif
 }
 
@@ -618,8 +634,14 @@ __global__ __launch_bounds__(256, 2) void gr_apply_and_norm_inject_prefill_mma_k
                     const float4* s4 = reinterpret_cast<const float4*>(s_ptr + d0 + d_off);
                     float4 sv0 = s4[0];
                     float4 sv1 = s4[1];
-                    vals[0] = sv0.x; vals[1] = sv0.y; vals[2] = sv0.z; vals[3] = sv0.w;
-                    vals[4] = sv1.x; vals[5] = sv1.y; vals[6] = sv1.z; vals[7] = sv1.w;
+                    vals[0] = sv0.x;
+                    vals[1] = sv0.y;
+                    vals[2] = sv0.z;
+                    vals[3] = sv0.w;
+                    vals[4] = sv1.x;
+                    vals[5] = sv1.y;
+                    vals[6] = sv1.z;
+                    vals[7] = sv1.w;
                 } else {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) vals[i] = s_ptr[d0 + d_off + i];

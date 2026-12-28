@@ -485,17 +485,17 @@ fn test_proof_json_fsm_number_step_bitmask_and_allows_token_bytes() {
 	_, _ = n1.step_byte(`1`, true)
 	assert n1.bitmask() != bm_zero
 
-	// JsonGrammarFsm.allows_token_bytes: probe-only invariant + valid/invalid byte tokens
+	// JsonGrammarFsm.allows_token_str: probe-only invariant + valid/invalid byte tokens
 	mut fsm := cognition.new_json_grammar_fsm()
-	assert fsm.allows_token_bytes('{"a":1}'.bytes())
-	assert !fsm.started // allows_token_bytes must not mutate FSM
-	assert !fsm.allows_token_bytes('}'.bytes())
+	assert fsm.allows_token_str('{"a":1}')
+	assert !fsm.started // allows_token_str must not mutate FSM
+	assert !fsm.allows_token_str('}')
 
 	assert fsm.feed_str('{"a":')
-	assert fsm.allows_token_bytes('42}'.bytes())
-	assert fsm.allows_token_bytes('"hi"}'.bytes())
-	assert !fsm.allows_token_bytes('01}'.bytes()) // leading zero rejected
-	assert !fsm.allows_token_bytes([u8(`"`), 0x01, `"`]) // unescaped control char rejected
+	assert fsm.allows_token_str('42}')
+	assert fsm.allows_token_str('"hi"}')
+	assert !fsm.allows_token_str('01}') // leading zero rejected
+	assert !fsm.allows_token_str([u8(`"`), 0x01, `"`].bytestr()) // unescaped control char rejected
 }
 
 // ============================================================================
@@ -735,11 +735,11 @@ fn test_proof_draft_replay_sam_and_controllers() {
 	// ReplayBandit.mtp_agrees & record_veto
 	mut bandit := draft.new_replay_bandit(8)
 	strict_cfg := draft.ReplayConfig{
-		relax_veto: false
+		relax_veto:  false
 		gate_rounds: 1
 	}
 	relax_cfg := draft.ReplayConfig{
-		relax_veto: true
+		relax_veto:  true
 		gate_rounds: 1
 	}
 	assert bandit.mtp_agrees(strict_cfg, []u32{}, [u32(1)], 8)

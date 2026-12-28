@@ -265,7 +265,10 @@ __global__ void gated_res_adaln_vec8_bf16_kernel(
     for (int i = tid; i < dim8; i += blockDim.x) {
         float2 f0, f1, f2, f3;
         if (single_u4) {
-            f0 = c0; f1 = c1; f2 = c2; f3 = c3;
+            f0 = c0;
+            f1 = c1;
+            f2 = c2;
+            f3 = c3;
         } else {
             compute_res_u4(i, f0, f1, f2, f3);
         }

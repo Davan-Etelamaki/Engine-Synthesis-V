@@ -2,6 +2,7 @@
 // region alias parsing, selection-clear detection, and control_studio execution).
 module server
 
+import cognition
 import diffusion
 import json2
 import math
@@ -71,7 +72,10 @@ fn set_agent_studio_loras(session_id string, loras []diffusion.LoraUnit) {
 		store.mu.unlock()
 	}
 	if store.by_s.len >= 256 && session_id !in store.by_s {
-		store.by_s.clear()
+		for k, _ in store.by_s {
+			store.by_s.delete(k)
+			break
+		}
 	}
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
 	store.by_s[session_id] = AgentStudioSessionOverrides{
@@ -91,7 +95,10 @@ fn set_agent_studio_controlnets(session_id string, cns []diffusion.ControlNetUni
 		store.mu.unlock()
 	}
 	if store.by_s.len >= 256 && session_id !in store.by_s {
-		store.by_s.clear()
+		for k, _ in store.by_s {
+			store.by_s.delete(k)
+			break
+		}
 	}
 	prev := store.by_s[session_id] or { AgentStudioSessionOverrides{} }
 	store.by_s[session_id] = AgentStudioSessionOverrides{
@@ -350,10 +357,55 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'snapshot_restore requires non-empty params.name'
 		}
 	}
-	if has_params_map && action == 'set_params' && 'loras' in params_map {
-		if parsed_loras := parse_agent_diffusion_loras(params_map) {
-			set_agent_studio_loras(s.session_id, parsed_loras)
+	if has_params_map && action == 'set_params' && switched_model.len > 0 {
+		snap := read_image_catalog_snapshot()
+		if snap.model_arches.len > 0 {
+			mut cat_models := []diffusion.ModelInfo{cap: snap.model_arches.len}
+			mut avail := map[string]string{}
+			mut full_norm := map[string]int{}
+			mut base_norm := map[string]int{}
+			mut ci := 0
+			for m_name, m_arch in snap.model_arches {
+				cat_models << diffusion.ModelInfo{
+					name: m_name
+					arch: m_arch
+				}
+				avail[m_name] = m_arch
+				fk := normalize_diffusion_model_full_key(m_name)
+				if fk.len > 0 && fk !in full_norm {
+					full_norm[fk] = ci
+				}
+				bk := normalize_diffusion_model_key(m_name)
+				if bk.len > 0 && bk !in base_norm {
+					base_norm[bk] = ci
+				}
+				ci++
+			}
+			if matched_name, _ := match_agent_diffusion_model(switched_model, cat_models,
+				avail, full_norm, base_norm)
+			{
+				switched_model = matched_name
+			} else {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_ui_params'
+					result_json: '{"ok":false,"error_code":"invalid_ui_params","reason":${jstr('unknown model: ' + switched_model)}}'
+					summary:     'Unknown model in set_params: ${switched_model}'
+				}
+			}
 		}
+	}
+	if has_params_map && action == 'set_params' && 'loras' in params_map {
+		parsed_loras := parse_agent_diffusion_loras(params_map) or {
+			detail := sanitize_agent_error_detail(err.msg(), 'invalid loras')
+			return ImageAgentToolOutcome{
+				ok:          false
+				error_code:  'invalid_ui_params'
+				result_json: '{"ok":false,"error_code":"invalid_ui_params","reason":${jstr(detail)}}'
+				summary:     'Invalid loras in set_params: ${detail}'
+			}
+		}
+		set_agent_studio_loras(s.session_id, parsed_loras)
 	} else if has_params_map && action == 'set_controlnet' {
 		clear_cn := if cv := params_map['clear'] {
 			if cv is bool { cv } else { false }
@@ -369,35 +421,26 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 		if clear_cn || !enabled_cn {
 			set_agent_studio_controlnets(s.session_id, []diffusion.ControlNetUnit{})
 		} else if cn_model.len > 0 {
-			pre_str := json_opt_str(params_map, 'preprocessor', 'none').trim_space()
-			pre_kind := diffusion.parse_preprocessor_kind(pre_str) or {
-				diffusion.PreprocessorKind.none
+			parsed_cns := parse_and_resolve_agent_controlnets_json(json2.Any([
+				json2.Any(params_map),
+			]), '', '') or {
+				detail := sanitize_agent_error_detail(err.msg(), 'invalid controlnet params')
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_ui_params'
+					result_json: '{"ok":false,"error_code":"invalid_ui_params","reason":${jstr(detail)}}'
+					summary:     'Invalid controlnet params: ${detail}'
+				}
 			}
-			cn_w := if wv := params_map['weight'] {
-				if json_any_is_num(wv) { f32(wv.f64()) } else { f32(1.0) }
-			} else {
-				f32(1.0)
+			if parsed_cns.len == 0 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_ui_params'
+					result_json: '{"ok":false,"error_code":"invalid_ui_params","reason":"controlnet weight must be in (0, 4.0]"}'
+					summary:     'Invalid controlnet params: weight must be in (0, 4.0]'
+				}
 			}
-			gs := if gsv := params_map['guidance_start'] {
-				if json_any_is_num(gsv) { f32(gsv.f64()) } else { f32(0.0) }
-			} else {
-				f32(0.0)
-			}
-			ge := if gev := params_map['guidance_end'] {
-				if json_any_is_num(gev) { f32(gev.f64()) } else { f32(1.0) }
-			} else {
-				f32(1.0)
-			}
-			set_agent_studio_controlnets(s.session_id, [
-				diffusion.ControlNetUnit{
-					enabled:        true
-					model:          cn_model
-					preprocessor:   pre_kind
-					weight:         cn_w
-					guidance_start: gs
-					guidance_end:   ge
-				},
-			])
+			set_agent_studio_controlnets(s.session_id, parsed_cns)
 		}
 	}
 	s.mu.@lock()
@@ -409,7 +452,10 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 	} else if action == 'open_export' {
 		s.stale_tracker.mark_exported(s.canvas_epoch)
 	} else if action == 'snapshot_save' && saved_snap_name.len > 0
-		&& saved_snap_name !in s.client_snapshot_names && s.client_snapshot_names.len < 32 {
+		&& saved_snap_name !in s.client_snapshot_names {
+		if s.client_snapshot_names.len >= 32 {
+			s.client_snapshot_names.delete(0)
+		}
 		s.client_snapshot_names << saved_snap_name
 	} else if action == 'set_params' && switched_model.len > 0 {
 		s.active_model = switched_model
@@ -428,4 +474,80 @@ fn exec_agent_control_studio(mut s ImageAgentSession, args_map map[string]json2.
 		result_json:    '{"ok":true,"action":${jstr(action)},"emitted":true${next_kv},"studio_state":${studio_state}}'
 		summary:        'Emitted studio UI action ${action}'
 	}
+}
+
+fn normalize_agent_tool_call_name_and_id(raw string) (string, string) {
+	name := raw.trim_space()
+	if name.len == 0 || is_known_agent_tool_name(name) {
+		return name, ''
+	}
+	return cognition.split_bled_call_id_suffix(name, image_agent_known_tool_names)
+}
+
+fn normalize_agent_tool_call_name(raw string) string {
+	clean, _ := normalize_agent_tool_call_name_and_id(raw)
+	return clean
+}
+
+fn remap_agent_upstream_tool_call_id(raw_id string, mut id_map map[string]string) string {
+	trimmed := raw_id.trim_space()
+	if trimmed.len == 0 {
+		return trimmed
+	}
+	if mapped := id_map[trimmed] {
+		return mapped
+	}
+	if !trimmed.contains('call_chatcmpl-') {
+		return trimmed
+	}
+	// Mistral-style `[TOOL_CALLS]<name>[CALL_ID]<id>` templates can bleed long hyphenated
+	// `call_chatcmpl-<N>_<idx>` IDs into `function.name` on subsequent turns. Remap them
+	// deterministically to compact 9-char alphanumeric IDs (`c00000001`) across paired calls.
+	next_num := id_map.len + 1
+	mapped := 'c${next_num:08d}'
+	id_map[trimmed] = mapped
+	return mapped
+}
+
+fn is_prefix_of_known_agent_tool_name(cand string) bool {
+	if cand.len == 0 {
+		return false
+	}
+	for name in image_agent_known_tool_names {
+		if name.starts_with(cand) {
+			return true
+		}
+	}
+	return false
+}
+
+fn merge_agent_tool_call_name(cur string, chunk string) string {
+	t := chunk.trim_space()
+	if t.len == 0 {
+		return cur
+	}
+	if cur.len == 0 {
+		return normalize_agent_tool_call_name(t)
+	}
+	// Never blindly append extra text or call-id boundaries onto an already-complete valid tool name.
+	if is_known_agent_tool_name(cur) {
+		return cur
+	}
+	// If concatenating forms a valid prefix of any known tool name (e.g. "save_" + "s" -> "save_s"
+	// for "save_skill"), always concatenate so repeated-prefix subword tokens are never dropped.
+	if is_prefix_of_known_agent_tool_name(cur + t) {
+		return normalize_agent_tool_call_name(cur + t)
+	}
+	if t == cur {
+		return cur
+	}
+	// Cumulative name streaming (e.g. "inspect_" then "inspect_result").
+	if t.starts_with(cur) {
+		return normalize_agent_tool_call_name(t)
+	}
+	// Ignore shorter prefix repeats.
+	if cur.starts_with(t) {
+		return cur
+	}
+	return normalize_agent_tool_call_name(cur + t)
 }

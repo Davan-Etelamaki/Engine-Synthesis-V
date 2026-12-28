@@ -168,10 +168,18 @@ fn test_run_abliterate_mode_fail_closed_validation() {
 }
 
 fn test_run_kld_mode_dry_run_paths() {
+	tmp_dir := config.create_private_temp_dir('es_kld_dry_run_test') or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
 	// Empty model_dir takes deterministic CPU/dry-run KLD path.
 	run_kld_mode(&config.RuntimeConfig{ deterministic: true }, false, '', '', '')
-	// Explicit dry_run=true with non-empty model_dir never opens disk or GPU.
-	run_kld_mode(&config.RuntimeConfig{ model_dir: '/nonexistent/model' }, true, '', '', '')
+	// Explicit dry_run=true with non-empty model_dir never opens disk or creates outputs.
+	missing_model := os.join_path(tmp_dir, 'nonexistent_model')
+	run_kld_mode(&config.RuntimeConfig{ model_dir: missing_model }, true, '', '', '')
+	assert !os.exists(missing_model)
+	entries := os.ls(tmp_dir) or { panic(err) }
+	assert entries.len == 0, 'dry-run KLD must not write files, found: ${entries}'
 }
 
 fn test_run_boot_warmup_shapes_and_execution() {
@@ -288,15 +296,15 @@ fn test_run_main_with_args_cli_dispatch() {
 	run_main_with_args([
 		'--dry-run',
 		'--host', '127.0.0.1',
-		'--port', '0',
+		'--port', '18888',
 		'--served-name', 'cli-dry-run-test',
-		'--max-batch', '2',
-		'--max-seq', '512',
+		'--max-batch-size', '2',
+		'--max-seq-len', '16384',
 	])
 
 	// Plan, calibrate, tui, and kld dry-run modes dispatch cleanly.
-	run_main_with_args(['--plan', '--max-batch', '1', '--max-seq', '512'])
-	run_main_with_args(['--calibrate', '--max-batch', '1', '--max-seq', '512'])
+	run_main_with_args(['--plan', '--max-batch-size', '1', '--max-seq-len', '16384'])
+	run_main_with_args(['--calibrate', '--max-batch-size', '1', '--max-seq-len', '16384'])
 	run_main_with_args(['--tui', '--served-name', 'cli-tui-test'])
 	run_main_with_args(['--kld', '--dry-run'])
 

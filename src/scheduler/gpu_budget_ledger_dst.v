@@ -294,11 +294,17 @@ pub fn (l &GpuBudgetLedger) is_pool_lease_alive(pool_id int) bool {
 	if pool_id < 0 || pool_id >= l.pools.len {
 		return false
 	}
-	probe_fd := open_lock_fd(l.lock_path) or { return false }
+	probe_fd := open_lock_fd(l.lock_path) or {
+		eprintln('[gpu_budget_ledger] WARN: is_pool_lease_alive(${pool_id}) open_lock_fd failed: ${err}')
+		return false
+	}
 	defer {
 		C.close(probe_fd)
 	}
-	acquired := ofd_try_lock_byte(probe_fd, i64(1 + pool_id)) or { return false }
+	acquired := ofd_try_lock_byte(probe_fd, i64(1 + pool_id)) or {
+		eprintln('[gpu_budget_ledger] WARN: is_pool_lease_alive(${pool_id}) ofd_try_lock_byte failed: ${err}')
+		return false
+	}
 	if acquired {
 		ofd_unlock_byte(probe_fd, i64(1 + pool_id)) or {
 			eprintln('[gpu_budget_ledger] WARN: is_pool_lease_alive(${pool_id}) ofd_unlock_byte failed: ${err}')
@@ -998,7 +1004,8 @@ pub fn (mut l GpuBudgetLedger) execute_grant_lifecycle(pool_id int, grant_key Gr
 }
 
 // verify_broadcast_roundtrip synthesizes a deterministic payload, verifies
-// zero-copy typed reads, and checks multi-consumer delivery against the oracle.
+// zero-copy typed reads, transports the payload across real per-consumer
+// V channels, and checks multi-consumer delivery against the oracle.
 pub fn verify_broadcast_roundtrip(num_consumers int, channel_id u32, payload_size int, seed u64) ![]BroadcastViolation {
 	payload := dst_generate_payload(1, payload_size, seed)
 	if payload.len >= 8 {
@@ -1011,9 +1018,17 @@ pub fn verify_broadcast_roundtrip(num_consumers int, channel_id u32, payload_siz
 		}
 	}
 	mut oracle := new_broadcast_message_oracle(num_consumers, channel_id)!
+	mut chans := []chan []u8{cap: num_consumers}
+	for _ in 0 .. num_consumers {
+		chans << chan []u8{cap: 1}
+	}
 	oracle.record_publish(1, payload, seed)
 	for c in 0 .. num_consumers {
-		oracle.record_observe(c, channel_id, 1, payload)
+		chans[c] <- payload.clone()
+	}
+	for c in 0 .. num_consumers {
+		recv := <-chans[c]
+		oracle.record_observe(c, channel_id, 1, recv)
 	}
 	return oracle.verify_complete()
 }

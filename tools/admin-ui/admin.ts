@@ -1,6 +1,6 @@
 // ESV admin console client logic (TypeScript source).
 // Compiled artifact is checked in at web/admin.js:
-//   cd tools/admin-ui && ./build.sh
+//   ./tools/admin-ui/gen_assets.sh (after editing web/admin.html + web/admin.js; admin.ts is legacy)
 // Served by the engine itself at GET /admin + GET /admin/app.js (src/server/router_transport.v).
 // Talks only to same-origin engine endpoints: /admin/knobs, /admin/loop_count,
 // /admin/reallocate, /admin/benchmark, /v1/status, /v1/models, /v1/chat/completions, /metrics.

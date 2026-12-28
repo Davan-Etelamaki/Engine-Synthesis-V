@@ -40,9 +40,13 @@ pub mut:
 
 pub struct SuffixMatch {
 pub:
-	matched   int
-	draft     []u32
-	match_pos int = -1
+	matched      int
+	draft        []u32
+	match_pos    int = -1
+	n_tot        u32
+	u_mode       f32
+	u_latest     f32
+	exact_counts bool = true
 }
 
 pub struct SuffixRingBucket {
@@ -170,11 +174,17 @@ pub fn (mut sp SuffixPolicy) observe(match_len int, proposed int, accepted int) 
 
 pub struct SamState {
 pub mut:
-	len      int
-	link     int = -1
-	last_pos int = -1
-	prev_pos int = -1
-	next     map[u32]int
+	len          int
+	link         int = -1
+	last_pos     int = -1
+	prev_pos     int = -1
+	raw_pos      int = -1
+	p1           int = -1
+	n_tot        u32
+	u_mode       f32
+	u_latest     f32
+	exact_counts bool = true
+	next         map[u32]int
 }
 
 pub struct ReplaySAM {
@@ -188,6 +198,9 @@ pub mut:
 	follow_pos      int = -1
 	follow_base_pos int = -1
 	follow_streak   int
+	stats_dirty     bool
+	anchor_idx      map[u64][]int
+	warm_sam        &ReplaySAM = unsafe { nil }
 }
 
 pub enum DraftSource {
@@ -349,28 +362,34 @@ pub fn new_replay_sam(max_window int) ReplaySAM {
 	win := if max_window > 0 { max_window } else { default_sam_window }
 	mut states := []SamState{cap: 1024}
 	states << SamState{
-		len: 0
-		link: -1
+		len:      0
+		link:     -1
 		last_pos: -1
 		prev_pos: -1
-		next: map[u32]int{}
+		raw_pos:  -1
+		p1:       -1
+		next:     map[u32]int{}
 	}
 	return ReplaySAM{
 		max_window: win
-		states: states
-		last: 0
-		tokens: []u32{cap: 1024}
+		states:     states
+		last:       0
+		tokens:     []u32{cap: 1024}
+		anchor_idx: map[u64][]int{}
+		warm_sam:   unsafe { nil }
 	}
 }
 
 pub fn (mut sam ReplaySAM) reset() {
 	sam.states.clear()
 	sam.states << SamState{
-		len: 0
-		link: -1
+		len:      0
+		link:     -1
 		last_pos: -1
 		prev_pos: -1
-		next: map[u32]int{}
+		raw_pos:  -1
+		p1:       -1
+		next:     map[u32]int{}
 	}
 	sam.last = 0
 	sam.tokens.clear()
@@ -378,6 +397,9 @@ pub fn (mut sam ReplaySAM) reset() {
 	sam.follow_pos = -1
 	sam.follow_base_pos = -1
 	sam.follow_streak = 0
+	sam.stats_dirty = false
+	sam.anchor_idx = map[u64][]int{}
+	sam.warm_sam = unsafe { nil }
 }
 
 fn (mut sam ReplaySAM) link_with_pos(child int, target int, pos int) {
@@ -392,27 +414,41 @@ fn (mut sam ReplaySAM) link_with_pos(child int, target int, pos int) {
 
 pub fn (mut sam ReplaySAM) extend(tok u32) {
 	if sam.tokens.len >= sam.max_window * 2 {
-		keep := sam.tokens[sam.tokens.len - sam.max_window..].clone()
-		sam.reset()
-		for t in keep {
-			sam.extend_raw(t)
+		if sam.warm_sam != unsafe { nil } && sam.warm_sam.tokens.len >= sam.max_window {
+			sam.swap_in_warm_sam()
+		} else {
+			keep := sam.tokens[sam.tokens.len - sam.max_window..].clone()
+			sam.reset()
+			for t in keep {
+				sam.extend_raw(t)
+			}
 		}
 	}
 	sam.extend_raw(tok)
+	if sam.tokens.len > sam.max_window {
+		if sam.warm_sam == unsafe { nil } {
+			sam.alloc_warm_sam()
+		}
+		sam.warm_sam.extend_raw(tok)
+	}
 }
 
 fn (mut sam ReplaySAM) extend_raw(tok u32) {
 	pos := sam.tokens.len
 	sam.tokens << tok
 	sam.ingested = sam.tokens.len
+	sam.stats_dirty = true
+	sam.record_anchor_positions(pos)
 
 	cur := sam.states.len
 	sam.states << SamState{
-		len: sam.states[sam.last].len + 1
-		link: 0
+		len:      sam.states[sam.last].len + 1
+		link:     0
 		last_pos: pos
 		prev_pos: -1
-		next: map[u32]int{}
+		raw_pos:  pos
+		p1:       -1
+		next:     map[u32]int{}
 	}
 
 	mut p := sam.last
@@ -434,11 +470,13 @@ fn (mut sam ReplaySAM) extend_raw(tok u32) {
 		} else {
 			clone := sam.states.len
 			sam.states << SamState{
-				len: sam.states[p].len + 1
-				link: sam.states[q].link
+				len:      sam.states[p].len + 1
+				link:     sam.states[q].link
 				last_pos: sam.states[q].last_pos
 				prev_pos: sam.states[q].prev_pos
-				next: sam.states[q].next.clone()
+				raw_pos:  -1
+				p1:       -1
+				next:     sam.states[q].next.clone()
 			}
 			for p != -1 && (sam.states[p].next[tok] or { -1 }) == q {
 				sam.states[p].next[tok] = clone
@@ -458,6 +496,9 @@ pub fn (mut sam ReplaySAM) ingest(tokens []u32) {
 	for i := sam.ingested; i < tokens.len; i++ {
 		sam.extend(tokens[i])
 	}
+	if sam.stats_dirty {
+		sam.propagate_endpos_and_counts()
+	}
 }
 
 pub fn (mut sam ReplaySAM) rewind_to(tokens []u32) {
@@ -466,6 +507,7 @@ pub fn (mut sam ReplaySAM) rewind_to(tokens []u32) {
 	for i := start; i < tokens.len; i++ {
 		sam.extend_raw(tokens[i])
 	}
+	sam.propagate_endpos_and_counts()
 }
 
 pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_periodic bool) (SuffixMatch, int) {
@@ -478,7 +520,9 @@ pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_
 		if sam.states[s].len < min_match {
 			return SuffixMatch{}, -1
 		}
-		prev_end := if sam.states[s].last_pos < n - 1 && sam.states[s].last_pos >= 0 {
+		prev_end := if !sam.stats_dirty {
+			sam.states[s].p1
+		} else if sam.states[s].last_pos < n - 1 && sam.states[s].last_pos >= 0 {
 			sam.states[s].last_pos
 		} else {
 			sam.states[s].prev_pos
@@ -487,14 +531,19 @@ pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_
 			best_start := prev_end + 1
 			avail := n - best_start
 			if avail > 0 {
-				if tile_periodic && avail < want && sam.states[s].len >= avail {
+				st_s := sam.states[s]
+				if tile_periodic && avail < want && st_s.len >= avail {
 					mut out := []u32{cap: want}
 					for i := 0; i < want; i++ {
 						out << sam.tokens[best_start + (i % avail)]
 					}
 					return SuffixMatch{
-						matched: sam.states[s].len
-						draft: out
+						matched:      st_s.len
+						draft:        out
+						n_tot:        st_s.n_tot
+						u_mode:       st_s.u_mode
+						u_latest:     st_s.u_latest
+						exact_counts: st_s.exact_counts
 					}, best_start
 				}
 				take := if want < avail { want } else { avail }
@@ -503,8 +552,12 @@ pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_
 					out << sam.tokens[best_start + i]
 				}
 				return SuffixMatch{
-					matched: sam.states[s].len
-					draft: out
+					matched:      st_s.len
+					draft:        out
+					n_tot:        st_s.n_tot
+					u_mode:       st_s.u_mode
+					u_latest:     st_s.u_latest
+					exact_counts: st_s.exact_counts
 				}, best_start
 			}
 		}
@@ -666,24 +719,24 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 		}
 	}
 
-	// 3. Fallback scan when `recent` was not appended to `s.tokens` (corpus-only SAM).
-	for cand := s.tokens.len - 1; cand >= anchor_len; cand-- {
-		if matches_recent_tail(s.tokens, recent, cand, anchor_len) {
-			avail := s.tokens.len - cand
-			take := if init_want < avail { init_want } else { avail }
-			mut out := []u32{cap: take}
-			for i := 0; i < take; i++ {
-				out << s.tokens[cand + i]
-			}
-			matched := matched_backward_count(s.tokens, recent, cand)
-			s.follow_base_pos = cand
-			s.follow_pos = cand + take
-			s.follow_streak = 1
-			return SuffixMatch{
-				matched: matched
-				draft:   out
-				match_pos: cand
-			}
+	// 3. Indexed anchor-bucket fallback when `recent` was not appended to `s.tokens` (corpus-only SAM).
+	fb_hits := s.lookup_anchor_candidates(recent, anchor_len, anchor_len, 1)
+	if fb_hits.len > 0 {
+		cand := fb_hits[0]
+		avail := s.tokens.len - cand
+		take := if init_want < avail { init_want } else { avail }
+		mut out := []u32{cap: take}
+		for i := 0; i < take; i++ {
+			out << s.tokens[cand + i]
+		}
+		matched := matched_backward_count(s.tokens, recent, cand)
+		s.follow_base_pos = cand
+		s.follow_pos = cand + take
+		s.follow_streak = 1
+		return SuffixMatch{
+			matched:   matched
+			draft:     out
+			match_pos: cand
 		}
 	}
 
@@ -1230,15 +1283,7 @@ pub fn (s &ReplaySAM) match_consensus(tokens []u32, max_draft int) []u32 {
 	win_lo_base := if s.tokens.len > 2048 { s.tokens.len - 2048 } else { 0 }
 	for alen := max_anchor; alen >= 2; alen-- {
 		win_lo := if win_lo_base > alen { win_lo_base } else { alen }
-		mut hits := []int{cap: 6}
-		for cand := s.tokens.len - 1; cand >= win_lo; cand-- {
-			if matches_recent_tail(s.tokens, tokens, cand, alen) {
-				hits << cand
-				if hits.len >= 6 {
-					break
-				}
-			}
-		}
+		hits := s.lookup_anchor_candidates(tokens, alen, win_lo, 6)
 		if hits.len < 2 {
 			continue
 		}

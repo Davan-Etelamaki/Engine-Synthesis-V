@@ -293,8 +293,7 @@ fn test_wave233b_moe_grouped_b4_u32x4_parity_and_graph_replays() {
 			// Eager run with Law 33 NaN poisoning + trailing canaries.
 			assert memcpy_async(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 			rc_eager := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),
@@ -314,8 +313,7 @@ fn test_wave233b_moe_grouped_b4_u32x4_parity_and_graph_replays() {
 			// Capture CUDA graph and replay 10x with Law 33 NaN poisoning before each replay.
 			assert stream_begin_capture(stream) == 0
 			rc_cap := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),
@@ -629,8 +627,7 @@ fn test_wave235b_moe_next_expert_l2_prefetch_parity_and_graph_replays() {
 
 			assert memcpy_async(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 			rc_eager := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),
@@ -649,8 +646,7 @@ fn test_wave235b_moe_next_expert_l2_prefetch_parity_and_graph_replays() {
 
 			assert stream_begin_capture(stream) == 0
 			rc_cap := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_suh_i), &voidptr(d_ptrs_svh_h),

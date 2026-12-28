@@ -18,7 +18,7 @@ import tokenizer
 // Shared helpers for api_endpoints_conformance_test.v
 // =========================================================================
 
-fn cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
+fn mws_cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'
 	})
@@ -29,7 +29,7 @@ fn cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
 	return cs, h
 }
 
-fn cov_new_handler_with_key(api_key string, infer ?InferenceHook) (&config.ConfigStore, Handler) {
+fn mws_cov_new_handler_with_key(api_key string, infer ?InferenceHook) (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'
 		api_key:     api_key
@@ -42,7 +42,7 @@ fn cov_new_handler_with_key(api_key string, infer ?InferenceHook) (&config.Confi
 	return cs, h
 }
 
-fn cov_post(url string, body string) http.Request {
+fn mws_cov_post(url string, body string) http.Request {
 	mut hdr := http.new_header(key: .content_type, value: 'application/json')
 	return http.Request{
 		method: .post
@@ -52,7 +52,7 @@ fn cov_post(url string, body string) http.Request {
 	}
 }
 
-fn cov_get(url string) http.Request {
+fn mws_cov_get(url string) http.Request {
 	return http.Request{
 		method: .get
 		url:    url
@@ -97,7 +97,7 @@ fn test_http_core_setup_and_bounded_conn() {
 	assert sched_owner_mode_from_env() == .continuous
 
 	// new_handler invariants
-	_, mut h := cov_new_handler(none)
+	_, mut h := mws_cov_new_handler(none)
 	assert h.compaction_secret.len == 32
 	assert h.stop_ids.len >= 2
 	assert h.s1_idem != unsafe { nil }
@@ -299,10 +299,10 @@ fn test_endpoints_auth_multimodal_and_grammar() {
 }
 
 fn test_responses_api_null_fields_developer_role_and_reasoning_none() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 	req_body := '{"model":"test-model","instructions":"Be concise.","input":[{"role":"developer","content":"Use English."},{"role":"user","content":"Hi"}],"tools":null,"temperature":null,"top_p":null,"max_output_tokens":null,"text":null,"stop":null,"store":null,"stream":null,"background":null,"reasoning":{"effort":"none"},"stream_options":{"include_obfuscation":false}}'
 	m := decode_json_object(req_body) or { panic('${err}') }
-	prep := h.prepare_responses_prompt(m, none, false) or {
+	prep := h.prepare_responses_prompt_for_req(http.Request{}, m, none, false) or {
 		assert false, 'prepare_responses_prompt rejected valid null fields: ${err}'
 		return
 	}
@@ -352,7 +352,7 @@ fn test_multimodal_image_and_video_parsing_across_all_apis() {
 	assert anth_media[1].kind == 'video' && anth_media[1].url.starts_with('data:video/mp4')
 
 	// 4. Token estimation handles both images and multi-frame videos
-	_, h := cov_new_handler(none)
+	_, h := mws_cov_new_handler(none)
 	est := h.estimate_media_tokens(chat_media)
 	assert est > 0
 }
@@ -373,7 +373,7 @@ fn test_completions_null_sampler_fields_preserve_defaults_and_http_200() {
 	sp2 := parse_sampler_params(mct_map)
 	assert sp2.max_tokens == 256
 
-	_, mut h := cov_new_handler(none)
+	_, mut h := mws_cov_new_handler(none)
 	r := h.handle(http.Request{
 		method: .post
 		url:    '/v1/chat/completions'
@@ -394,9 +394,9 @@ fn test_completions_null_sampler_fields_preserve_defaults_and_http_200() {
 	assert allow_h.contains('x-stainless-os') && allow_h.contains('openai-beta')
 
 	// GET /v1/models/{id} returns 200 for served_name and 404 for unknown
-	r_m_ok := h.handle(cov_get('/v1/models/test-model'))
+	r_m_ok := h.handle(mws_cov_get('/v1/models/test-model'))
 	assert r_m_ok.status_code == 200 && r_m_ok.body.contains('"id":"test-model"')
-	r_m_404 := h.handle(cov_get('/v1/models/does-not-exist'))
+	r_m_404 := h.handle(mws_cov_get('/v1/models/does-not-exist'))
 	assert r_m_404.status_code == 404 && r_m_404.body.contains('model_not_found')
 }
 
@@ -438,18 +438,23 @@ fn test_symlink_model_dir_retarget_changes_namespace_hash() {
 }
 
 fn test_responses_previous_response_id_multimodal_media_preservation_and_no_bleed() {
-	_, mut h := cov_new_handler(none)
+	_, mut h := mws_cov_new_handler_with_key('test-media-owner-key', none)
+	req_owner := http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: http.new_header(key: .authorization, value: 'Bearer test-media-owner-key')
+	}
 	att_a := MediaAttachment{
 		kind: 'image'
 		url:  'data:image/png;base64,IMAGE_A_BASE64_PAYLOAD'
 	}
 	att_b_url := 'data:image/png;base64,IMAGE_B_BASE64_PAYLOAD'
 	h.resp_store.put(&StoredResponse{
-		id:          'resp_turn1_img_a'
-		created_at:  time.now().unix()
-		model:       'test-model'
-		status:      'completed'
-		messages:    [
+		id:             'resp_turn1_img_a'
+		created_at:     time.now().unix()
+		model:          'test-model'
+		status:         'completed'
+		messages:       [
 			tokenizer.ChatMessage{
 				role:    'user'
 				content: 'Describe image A: <|esv_media_0|>'
@@ -459,15 +464,16 @@ fn test_responses_previous_response_id_multimodal_media_preservation_and_no_blee
 				content: 'Image A shows a red square.'
 			},
 		]
-		media:       [att_a]
-		output_text: 'Image A shows a red square.'
-		stored:      true
+		media:          [att_a]
+		output_text:    'Image A shows a red square.'
+		owner_key_hash: h.request_owner_principal_hash(req_owner)
+		stored:         true
 	})
 
 	// Turn 2 with Image B: must preserve Turn 1 media[0]=A and assign Turn 2 media[1]=B with <|esv_media_1|>
 	turn2_img_body := '{"model":"test-model","previous_response_id":"resp_turn1_img_a","input":[{"role":"user","content":[{"type":"input_text","text":"Now describe image B: "},{"type":"input_image","image_url":${jstr(att_b_url)}}]}]}'
 	turn2_img_map := decode_json_object(turn2_img_body) or { panic('${err}') }
-	prep_img := h.prepare_responses_prompt(turn2_img_map, none, true) or {
+	prep_img := h.prepare_responses_prompt_for_req(req_owner, turn2_img_map, none, true) or {
 		assert false, 'prepare_responses_prompt (turn 2 image B) failed: ${err}'
 		return
 	}
@@ -485,7 +491,7 @@ fn test_responses_previous_response_id_multimodal_media_preservation_and_no_blee
 	// Turn 2 text-only: must preserve Turn 1 Image A in prep.media
 	turn2_txt_body := '{"model":"test-model","previous_response_id":"resp_turn1_img_a","input":"What color was the first image?"}'
 	turn2_txt_map := decode_json_object(turn2_txt_body) or { panic('${err}') }
-	prep_txt := h.prepare_responses_prompt(turn2_txt_map, none, true) or {
+	prep_txt := h.prepare_responses_prompt_for_req(req_owner, turn2_txt_map, none, true) or {
 		assert false, 'prepare_responses_prompt (turn 2 text-only) failed: ${err}'
 		return
 	}
@@ -614,15 +620,15 @@ fn test_sse_headers_and_trailing_slash_detection() {
 	assert !hdr.contains('Access-Control-Allow-Origin:')
 
 	stream_body := '{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
-	ok_chat, _ := detect_streaming_sse_request(cov_post('/v1/chat/completions/', stream_body),
+	ok_chat, _ := detect_streaming_sse_request(mws_cov_post('/v1/chat/completions/', stream_body),
 		'/v1/chat/completions/')
 	assert ok_chat
 
-	ok_resp, _ := detect_streaming_sse_request(cov_post('/v1/responses/', '{"model":"test-model","stream":true,"input":"hi"}'),
+	ok_resp, _ := detect_streaming_sse_request(mws_cov_post('/v1/responses/', '{"model":"test-model","stream":true,"input":"hi"}'),
 		'/v1/responses/')
 	assert ok_resp
 
-	not_stream, _ := detect_streaming_sse_request(cov_post('/v1/chat/completions/', '{"model":"test-model","stream":false,"messages":[]}'),
+	not_stream, _ := detect_streaming_sse_request(mws_cov_post('/v1/chat/completions/', '{"model":"test-model","stream":false,"messages":[]}'),
 		'/v1/chat/completions/')
 	assert !not_stream
 }
@@ -681,7 +687,7 @@ fn cov_ws_read_server_frame(mut cli net.TcpConn) !(u8, string) {
 	return opcode, body.bytestr()
 }
 
-fn cov_p0_mock_infer(_p []u32, _params cognition.SamplerParams, _ld cognition.LoopDecision) InferenceResult {
+fn mws_cov_p0_mock_infer(_p []u32, _params cognition.SamplerParams, _ld cognition.LoopDecision) InferenceResult {
 	return InferenceResult{
 		chunks:            ['hello ', 'world']
 		completion_tokens: 2
@@ -703,15 +709,15 @@ fn test_ws_prefill_rfc6455_upgrade_prefill_commit_and_waking() {
 	assert is_websocket_upgrade(ws_req, '/v1/ws/prefill')
 
 	// HTTP POST fallback still works and reports session_state
-	_, mut h_post := cov_new_handler(cov_p0_mock_infer)
-	r_post := h_post.handle(cov_post('/v1/ws/prefill', '{"prompt":"Hello world "}'))
+	_, mut h_post := mws_cov_new_handler(mws_cov_p0_mock_infer)
+	r_post := h_post.handle(mws_cov_post('/v1/ws/prefill', '{"prompt":"Hello world "}'))
 	assert r_post.status_code == 200
 	assert r_post.body.contains('"session_state":"ready"')
 	assert r_post.body.contains('"stable_len":12')
 
 	// Waking state when guest_guard is active
 	h_post.guest_guard.active = true
-	r_wake_post := h_post.handle(cov_post('/v1/ws/prefill', '{"prompt":"Hello "}'))
+	r_wake_post := h_post.handle(mws_cov_post('/v1/ws/prefill', '{"prompt":"Hello "}'))
 	assert r_wake_post.status_code == 200 && r_wake_post.body.contains('"session_state":"waking"')
 	h_post.guest_guard.active = false
 
@@ -799,7 +805,7 @@ fn test_ws_prefill_rfc6455_upgrade_prefill_commit_and_waking() {
 }
 
 fn test_slots_list_save_restore_erase_and_sleep_wake() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 	// Seed a page in PageTable for slot 2 with real non-zero payload
 	h.pt.pages[0].state = .fp16_tail
 	h.pt.pages[0].seq_id = 2
@@ -810,71 +816,71 @@ fn test_slots_list_save_restore_erase_and_sleep_wake() {
 	h.pt.seq_lens[2] = 16
 
 	// GET /slots
-	r_list := h.handle(cov_get('/slots'))
+	r_list := h.handle(mws_cov_get('/slots'))
 	assert r_list.status_code == 200
 	assert r_list.body.contains('"slots":[') && r_list.body.contains('"saved_slots":[')
 
 	// POST /slots/2?action=save -> creates real snapshot + page hashes
-	r_save := h.handle(cov_post('/slots/2?action=save', '{"filename":"slot2_test.json"}'))
+	r_save := h.handle(mws_cov_post('/slots/2?action=save', '{"filename":"slot2_test.json"}'))
 	assert r_save.status_code == 200, 'save failed: ${r_save.body}'
 	assert r_save.body.contains('"snapshot_id":')
 	assert r_save.body.contains('deadbeefcafebabe')
 	assert h.pt.snapshots.len == 1
 
 	// Path traversal filename rejected
-	r_bad := h.handle(cov_post('/slots/2?action=save', '{"filename":"../escape.json"}'))
+	r_bad := h.handle(mws_cov_post('/slots/2?action=save', '{"filename":"../escape.json"}'))
 	assert r_bad.status_code == 400 && r_bad.body.contains('invalid_filename')
 
 	// POST /slots/2?action=restore
-	r_rest := h.handle(cov_post('/slots/2?action=restore', '{}'))
+	r_rest := h.handle(mws_cov_post('/slots/2?action=restore', '{}'))
 	assert r_rest.status_code == 200 && r_rest.body.contains('"attached_pages":1')
 
 	// POST /slots/2?action=erase -> releases snapshot
-	r_erase := h.handle(cov_post('/slots/2?action=erase', '{}'))
+	r_erase := h.handle(mws_cov_post('/slots/2?action=erase', '{}'))
 	assert r_erase.status_code == 200 && h.pt.snapshots.len == 0
 
 	// POST /sleep & /wake spills real page data (8 bytes, not dummy 64-byte zeros)
-	r_sleep := h.handle(cov_post('/sleep', '{}'))
+	r_sleep := h.handle(mws_cov_post('/sleep', '{}'))
 	assert r_sleep.status_code == 200
 	assert r_sleep.body.contains('"sleeping":true')
 	assert r_sleep.body.contains('"spilled_pages":1')
 	assert r_sleep.body.contains('"spilled_bytes":8')
 
-	r_wake := h.handle(cov_post('/wake', '{}'))
+	r_wake := h.handle(mws_cov_post('/wake', '{}'))
 	assert r_wake.status_code == 200
 	assert r_wake.body.contains('"sleeping":false')
 	assert r_wake.body.contains('"restored_pages":1')
 }
 
 fn test_logprobs_bytes_top_logprobs_echo_and_cache_accounting() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 
 	// 1. /v1/chat/completions non-streaming with logprobs + top_logprobs
-	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
+	r_chat := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
 	assert r_chat.status_code == 200
 	assert r_chat.body.contains('"prompt_tokens_details":{"cached_tokens":')
 	assert r_chat.body.contains('"bytes":[') && !r_chat.body.contains('"bytes":null')
 	assert r_chat.body.contains('"top_logprobs":[{')
 
 	// 2. /v1/chat/completions streaming with logprobs + top_logprobs
-	r_chat_s := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"stream":true,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
+	r_chat_s := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"stream":true,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
 	assert r_chat_s.status_code == 200
 	assert r_chat_s.body.contains('"logprobs":{"content":[')
 	assert r_chat_s.body.contains('"prompt_tokens_details":{"cached_tokens":')
 
 	// 3. /v1/completions echo: true + logprobs (non-stream & stream)
-	r_cmpl := h.handle(cov_post('/v1/completions', '{"model":"test-model","prompt":"PREFIX:","echo":true,"logprobs":2}'))
+	r_cmpl := h.handle(mws_cov_post('/v1/completions', '{"model":"test-model","prompt":"PREFIX:","echo":true,"logprobs":2}'))
 	assert r_cmpl.status_code == 200
 	assert r_cmpl.body.contains('PREFIX:')
 	assert r_cmpl.body.contains('"top_logprobs":[{')
 
-	r_cmpl_s := h.handle(cov_post('/v1/completions', '{"model":"test-model","stream":true,"prompt":"PREFIX:","echo":true,"logprobs":2}'))
+	r_cmpl_s := h.handle(mws_cov_post('/v1/completions', '{"model":"test-model","stream":true,"prompt":"PREFIX:","echo":true,"logprobs":2}'))
 	assert r_cmpl_s.status_code == 200
 	assert r_cmpl_s.body.contains('"text":"PREFIX:"')
 	assert r_cmpl_s.body.contains('"logprobs":{"tokens":[')
 
 	// 4. /v1/responses emits prompt_tokens_details & input_tokens_details
-	r_resp := h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hello"}'))
+	r_resp := h.handle(mws_cov_post('/v1/responses', '{"model":"test-model","input":"hello"}'))
 	assert r_resp.status_code == 200
 	assert r_resp.body.contains('"prompt_tokens_details":{"cached_tokens":')
 	assert r_resp.body.contains('"input_tokens_details":{"cached_tokens":')
@@ -888,7 +894,7 @@ fn test_anthropic_fidelity_tool_choice_parallel_and_banned_strings() {
 			finish_reason:     'stop'
 		}
 	}
-	_, mut h := cov_new_handler(multi_tool_infer)
+	_, mut h := mws_cov_new_handler(multi_tool_infer)
 
 	// 1. Anthropic input thinking block + tool_result.is_error parsing
 	anth_in := decode_json_object('{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"prior thought","signature":"sig1"},{"type":"text","text":"calling"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"boom"}]}]}') or {
@@ -900,7 +906,7 @@ fn test_anthropic_fidelity_tool_choice_parallel_and_banned_strings() {
 	assert parsed_msgs[1].role == 'tool' && parsed_msgs[1].content.contains('[tool_error] boom')
 
 	// 2. Anthropic non-stream: signature on thinking + disable_parallel_tool_use caps to 1 tool_use + cache token fields
-	r_anth := h.handle(cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"tools":[{"name":"fn_a","input_schema":{}},{"name":"fn_b","input_schema":{}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"go"}]}'))
+	r_anth := h.handle(mws_cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"tools":[{"name":"fn_a","input_schema":{}},{"name":"fn_b","input_schema":{}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"go"}]}'))
 	assert r_anth.status_code == 200, 'anth failed: ${r_anth.body}'
 	assert r_anth.body.contains('"signature":"')
 	assert r_anth.body.contains('"cache_read_input_tokens":')
@@ -908,17 +914,17 @@ fn test_anthropic_fidelity_tool_choice_parallel_and_banned_strings() {
 	assert r_anth.body.contains('"name":"fn_a"') && !r_anth.body.contains('"name":"fn_b"')
 
 	// 3. Anthropic streaming: signature_delta emitted before content_block_stop
-	r_anth_s := h.handle(cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"stream":true,"tools":[{"name":"fn_a","input_schema":{}},{"name":"fn_b","input_schema":{}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"go"}]}'))
+	r_anth_s := h.handle(mws_cov_post('/v1/messages', '{"model":"test-model","max_tokens":64,"stream":true,"tools":[{"name":"fn_a","input_schema":{}},{"name":"fn_b","input_schema":{}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"go"}]}'))
 	assert r_anth_s.status_code == 200
 	assert r_anth_s.body.contains('"type":"signature_delta"')
 	assert r_anth_s.body.contains('"name":"fn_a"') && !r_anth_s.body.contains('"name":"fn_b"')
 
 	// 4. OpenAI parallel_tool_calls: false caps to 1 tool_call; tool_choice required without tools -> 400
-	r_oai := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"fn_a"}},{"type":"function","function":{"name":"fn_b"}}],"tool_choice":"required","messages":[{"role":"user","content":"go"}]}'))
+	r_oai := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"fn_a"}},{"type":"function","function":{"name":"fn_b"}}],"tool_choice":"required","messages":[{"role":"user","content":"go"}]}'))
 	assert r_oai.status_code == 200
 	assert r_oai.body.contains('"name":"fn_a"') && !r_oai.body.contains('"name":"fn_b"')
 
-	r_bad_tc := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","tool_choice":"required","messages":[{"role":"user","content":"go"}]}'))
+	r_bad_tc := h.handle(mws_cov_post('/v1/chat/completions', '{"model":"test-model","tool_choice":"required","messages":[{"role":"user","content":"go"}]}'))
 	assert r_bad_tc.status_code == 400 && r_bad_tc.body.contains('invalid_tool_choice')
 
 	// 5. banned_strings folded into params.stop & banned_tokens folded into logit_bias
@@ -932,13 +938,13 @@ fn test_anthropic_fidelity_tool_choice_parallel_and_banned_strings() {
 }
 
 fn test_telemetry_active_slots_array_and_mcp_prewarm() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
-	r_tel := h.handle(cov_get('/v1/telemetry'))
+	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
+	r_tel := h.handle(mws_cov_get('/v1/telemetry'))
 	assert r_tel.status_code == 200
 	assert r_tel.body.contains('"active_slots":[')
 	assert r_tel.body.contains('"active_slot_count":0')
 
-	r_mcp := h.handle(cov_post('/mcp', '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"esv_prewarm","arguments":{"prompt":"warm this prefix"}}}'))
+	r_mcp := h.handle(mws_cov_post('/mcp', '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"esv_prewarm","arguments":{"prompt":"warm this prefix"}}}'))
 	assert r_mcp.status_code == 200
 	assert r_mcp.body.contains('\\"prefilled\\":true')
 }
@@ -959,7 +965,7 @@ fn test_security_p0_dns_rebinding_cors_health_ratelimit_and_nan() {
 	assert ok_str['msg']!.str().contains('NaN')
 
 	// 2. Loopback DNS-rebinding applies across ALL routes (e.g. /v1/models), not just /admin
-	_, mut h := cov_new_handler_with_key('sec-key', cov_p0_mock_infer)
+	_, mut h := mws_cov_new_handler_with_key('sec-key', mws_cov_p0_mock_infer)
 	h.opts.host = '127.0.0.1'
 	mut evil_hdr := http.new_header(key: .host, value: 'evil.attacker.com:8888')
 	evil_hdr.set(.authorization, 'Bearer sec-key')

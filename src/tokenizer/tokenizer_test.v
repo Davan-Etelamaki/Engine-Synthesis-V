@@ -271,9 +271,9 @@ fn test_encode_segments_and_render_chat_segments_neutralizes_injection() {
 	tool_call_id := u32(151657)
 	image_pad_id := u32(151655)
 	added := {
-		'<|im_start|>': im_start_id
-		'<|im_end|>':   im_end_id
-		'<tool_call>':  tool_call_id
+		'<|im_start|>':  im_start_id
+		'<|im_end|>':    im_end_id
+		'<tool_call>':   tool_call_id
 		'<|image_pad|>': image_pad_id
 	}
 	tok := new_bpe_tokenizer(vocab, []string{}, added)
@@ -436,16 +436,31 @@ fn test_fast_path_exact_equivalence_with_reference_bpe() {
 		vocab[r.str()] = next_id
 		next_id++
 	}
-	extra := ['ab', 'cd', 'abcd', 'ef', 'gh', 'efgh', 'abcdefgh', 'xx', 'xxxx', 'xxxxxxxx',
-		'th', 'the', 'in', 'ing', 'er', 're', 'on', 'an']
+	extra := ['ab', 'cd', 'abcd', 'ef', 'gh', 'efgh', 'abcdefgh', 'xx', 'xxxx', 'xxxxxxxx', 'th',
+		'the', 'in', 'ing', 'er', 're', 'on', 'an']
 	for t in extra {
 		vocab[t] = next_id
 		next_id++
 	}
 	merges := [
-		'a b', 'c d', 'ab cd', 'e f', 'g h', 'ef gh', 'abcd efgh',
-		'x x', 'xx xx', 'xxxx xxxx',
-		't h', 'th e', 'i n', 'in g', 'e r', 'r e', 'o n', 'a n',
+		'a b',
+		'c d',
+		'ab cd',
+		'e f',
+		'g h',
+		'ef gh',
+		'abcd efgh',
+		'x x',
+		'xx xx',
+		'xxxx xxxx',
+		't h',
+		'th e',
+		'i n',
+		'in g',
+		'e r',
+		'r e',
+		'o n',
+		'a n',
 	]
 	added := {
 		'<|im_start|>': u32(5000)
@@ -456,9 +471,9 @@ fn test_fast_path_exact_equivalence_with_reference_bpe() {
 
 	// Exercise all 3 BPE merge tiers: short (<=15), small (16..32), and heap (>32) plus cache repeats.
 	samples := [
-		'abcdefgh',                                          // short tier (8)
-		'abcdefghabcdefghabcdefgh',                          // small tier (24)
-		'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabcdefgh',  // heap tier (48)
+		'abcdefgh', // short tier (8)
+		'abcdefghabcdefghabcdefgh', // small tier (24)
+		'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabcdefgh', // heap tier (48)
 		'the gathering on another evening abcdefgh abcdefgh', // repeated short cache hits
 		'<|im_start|>user\nabcdefgh xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<|im_end|>',
 	]
@@ -770,12 +785,12 @@ fn test_fix_wave_d_mistral_v15_effort_segments_merge_images_and_preserve_thinkin
 
 	// Sabotage proof: raw tk_full.encode(attack) MUST emit all injected special token IDs.
 	raw_attack_ids := tk_full.encode(attack)
-	assert raw_attack_ids.contains(u32(4))  // [/INST]
-	assert raw_attack_ids.contains(u32(9))  // [TOOL_CALLS]
-	assert raw_attack_ids.contains(u32(2))  // </s>
+	assert raw_attack_ids.contains(u32(4)) // [/INST]
+	assert raw_attack_ids.contains(u32(9)) // [TOOL_CALLS]
+	assert raw_attack_ids.contains(u32(2)) // </s>
 	assert raw_attack_ids.contains(u32(17)) // [SYSTEM_PROMPT]
 	assert raw_attack_ids.contains(u32(10)) // [IMG]
-	assert raw_attack_ids.contains(u32(6))  // [/AVAILABLE_TOOLS]
+	assert raw_attack_ids.contains(u32(6)) // [/AVAILABLE_TOOLS]
 
 	// preserve_thinking = false: strips old_think, keeps curr_think (after last user msg 'u2').
 	segs_strip := render_mistral_v15_chat_segments(msgs, tools, true, false, 'xhigh', true)
@@ -787,17 +802,17 @@ fn test_fix_wave_d_mistral_v15_effort_segments_merge_images_and_preserve_thinkin
 			counts[id] = counts[id] + 1
 		}
 	}
-	assert counts[u32(1)] == 1  // <s>
+	assert counts[u32(1)] == 1 // <s>
 	assert counts[u32(36)] == 1 // [MODEL_SETTINGS]
 	assert counts[u32(37)] == 1 // [/MODEL_SETTINGS]
-	assert counts[u32(5)] == 1  // [AVAILABLE_TOOLS]
-	assert counts[u32(6)] == 1  // [/AVAILABLE_TOOLS] (zero injected!)
+	assert counts[u32(5)] == 1 // [AVAILABLE_TOOLS]
+	assert counts[u32(6)] == 1 // [/AVAILABLE_TOOLS] (zero injected!)
 	assert counts[u32(17)] == 1 // [SYSTEM_PROMPT] (merged single leading block!)
 	assert counts[u32(18)] == 1 // [/SYSTEM_PROMPT]
-	assert counts[u32(3)] == 2  // [INST] (u1, u2)
-	assert counts[u32(4)] == 2  // [/INST] (zero injected!)
-	assert counts[u32(9)] == 1  // [TOOL_CALLS] (1 real call, zero injected!)
-	assert counts[u32(2)] == 2  // </s> (a1, a2, zero injected!)
+	assert counts[u32(3)] == 2 // [INST] (u1, u2)
+	assert counts[u32(4)] == 2 // [/INST] (zero injected!)
+	assert counts[u32(9)] == 1 // [TOOL_CALLS] (1 real call, zero injected!)
+	assert counts[u32(2)] == 2 // </s> (a1, a2, zero injected!)
 	assert counts[u32(10)] == 0 // [IMG] (dead loop removed + zero injected!)
 	assert counts[u32(34)] == 1 // [THINK] (curr_think only!)
 	assert counts[u32(35)] == 1 // [/THINK]

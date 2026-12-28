@@ -368,9 +368,18 @@ static void test_ranked_gdn_scan() {
         d_states, d_out, d_stats, T, M, D, num_cells_cap, 0.15f, 1, nullptr);
     REQUIRE(sab_st != ES_OK, "Sabotage arm 1 failed: rounds > T was not rejected");
 
-    cudaFree(d_wk); cudaFree(d_rk); cudaFree(d_k); cudaFree(d_v); cudaFree(d_q);
-    cudaFree(d_alpha); cudaFree(d_beta); cudaFree(d_pw); cudaFree(d_pr);
-    cudaFree(d_states); cudaFree(d_out); cudaFree(d_stats);
+    cudaFree(d_wk);
+    cudaFree(d_rk);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_q);
+    cudaFree(d_alpha);
+    cudaFree(d_beta);
+    cudaFree(d_pw);
+    cudaFree(d_pr);
+    cudaFree(d_states);
+    cudaFree(d_out);
+    cudaFree(d_stats);
 
     std::printf("PASS [1] ranked_gdn_scan: disp_err=%.2e (rounds<0.15T bit-exact), col_err=%.2e (mode=0), sabotage_guard=CAUGHT\n",
                 max_err_disp, max_err_col);
@@ -519,8 +528,14 @@ static void test_moe_reap_corouting_audit() {
         d_mask, d_guard, N, E, E + 1, 1, 0.5f, nullptr);
     REQUIRE(bad_st == ES_ERR_INVALID_ARG, "Sabotage arm 2: top_k > E was not rejected");
 
-    cudaFree(d_ids); cudaFree(d_w); cudaFree(d_nrm); cudaFree(d_probs);
-    cudaFree(d_reap); cudaFree(d_cnt); cudaFree(d_lift); cudaFree(d_metrics);
+    cudaFree(d_ids);
+    cudaFree(d_w);
+    cudaFree(d_nrm);
+    cudaFree(d_probs);
+    cudaFree(d_reap);
+    cudaFree(d_cnt);
+    cudaFree(d_lift);
+    cudaFree(d_metrics);
     cudaFree(d_mask); cudaFree(d_guard);
 
     std::printf("PASS [2] moe_reap_corouting: reap_err=%.2e, lift(0,1)=%.2f, all_pruned=%d, rescued=%d, sabotage=CAUGHT\n",
@@ -647,7 +662,11 @@ static void test_quant_fragility_qdq_audit() {
             "Sabotage arm 3 failed: expected underflow zero_frac>0.95 & alarm=1, got zf=%.3f alarm=%.0f",
             m_sab[6], m_sab[7]);
 
-    cudaFree(d_base); cudaFree(d_quant); cudaFree(d_act); cudaFree(d_act_q); cudaFree(d_out);
+    cudaFree(d_base);
+    cudaFree(d_quant);
+    cudaFree(d_act);
+    cudaFree(d_act_q);
+    cudaFree(d_out);
 
     std::printf("PASS [3] quant_fragility_qdq: kl_err=%.2e, sqnr_err=%.2e, n_out=%.0f, underflow_zf=%.3f (alarm=%.0f)\n",
                 std::fabs((double)m_pert[0] - ref_kl), std::fabs((double)m_pert[1] - ref_sqnr),
@@ -682,10 +701,20 @@ static void test_mtp_chain_graph_staging() {
     // Packed inputs: [rows (8), entry_pos (8), mrope_delta (8)].
     // Deliberately put real request row IDs (e.g. 5, 6, 7) in padded slots 3..7 to prove they are overridden by dummy_row!
     std::vector<int64_t> h_packed(3 * padded_bs, 0);
-    h_packed[0] = 2; h_packed[1] = 4; h_packed[2] = 7;
-    h_packed[3] = 5; h_packed[4] = 6; h_packed[5] = 8; h_packed[6] = 9; h_packed[7] = 10;
-    h_packed[padded_bs + 0] = 10; h_packed[padded_bs + 1] = 20; h_packed[padded_bs + 2] = 5;
-    h_packed[2 * padded_bs + 0] = 3; h_packed[2 * padded_bs + 1] = -2; h_packed[2 * padded_bs + 2] = 7;
+    h_packed[0] = 2;
+    h_packed[1] = 4;
+    h_packed[2] = 7;
+    h_packed[3] = 5;
+    h_packed[4] = 6;
+    h_packed[5] = 8;
+    h_packed[6] = 9;
+    h_packed[7] = 10;
+    h_packed[padded_bs + 0] = 10;
+    h_packed[padded_bs + 1] = 20;
+    h_packed[padded_bs + 2] = 5;
+    h_packed[2 * padded_bs + 0] = 3;
+    h_packed[2 * padded_bs + 1] = -2;
+    h_packed[2 * padded_bs + 2] = 7;
 
     int64_t* d_packed = nullptr;
     int32_t *d_pt = nullptr, *d_swa = nullptr;
@@ -797,9 +826,15 @@ static void test_mtp_chain_graph_staging() {
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
     cudaStreamDestroy(cap_stream);
-    cudaFree(d_packed); cudaFree(d_pt); cudaFree(d_swa);
-    cudaFree(d_pos); cudaFree(d_mrope); cudaFree(d_out_loc);
-    cudaFree(d_kv_lens); cudaFree(d_indptr); cudaFree(d_gather);
+    cudaFree(d_packed);
+    cudaFree(d_pt);
+    cudaFree(d_swa);
+    cudaFree(d_pos);
+    cudaFree(d_mrope);
+    cudaFree(d_out_loc);
+    cudaFree(d_kv_lens);
+    cudaFree(d_indptr);
+    cudaFree(d_gather);
 
     std::printf("PASS [4] mtp_chain_graph_stage: cudaGraph capture+replay=EXACT, dummy_row_guard=OK, swa_shared_kv=OK, sabotage=CAUGHT\n");
 }
@@ -1024,9 +1059,19 @@ static void test_kv_kdtree_dual_bound_prune() {
     }
     REQUIRE(sab_mismatches > 0, "Sabotage arm 5 failed: zeroed radii did not cause detectable top-K errors");
 
-    cudaFree(d_cent); cudaFree(d_rad); cudaFree(d_bmin); cudaFree(d_bmax);
-    cudaFree(d_l); cudaFree(d_r); cudaFree(d_loff); cudaFree(d_lcnt); cudaFree(d_lids);
-    cudaFree(d_keys); cudaFree(d_q); cudaFree(d_out_id); cudaFree(d_out_sc);
+    cudaFree(d_cent);
+    cudaFree(d_rad);
+    cudaFree(d_bmin);
+    cudaFree(d_bmax);
+    cudaFree(d_l);
+    cudaFree(d_r);
+    cudaFree(d_loff);
+    cudaFree(d_lcnt);
+    cudaFree(d_lids);
+    cudaFree(d_keys);
+    cudaFree(d_q);
+    cudaFree(d_out_id);
+    cudaFree(d_out_sc);
     cudaFree(d_dec); cudaFree(d_pruned);
 
     std::printf("PASS [5] kv_kdtree_dual_bound: 100%% exact top-%d (%d/%d queries), mean_decoded=%.1f/%d (%.1f%%), sabotage_misses=%d\n",
@@ -1151,7 +1196,11 @@ static void test_kv_affine8_lut32_score() {
     });
     REQUIRE(rm.ms > 0.0 && rm.gbs > 0.0, "Affine8 LUT32 roofline timing failed");
 
-    cudaFree(d_codes); cudaFree(d_scales); cudaFree(d_pre_m); cudaFree(d_q); cudaFree(d_out);
+    cudaFree(d_codes);
+    cudaFree(d_scales);
+    cudaFree(d_pre_m);
+    cudaFree(d_q);
+    cudaFree(d_out);
 
     std::printf("PASS [6] kv_affine8_lut32: max_err=%.2e (precomp=%.2e), scale=1e25f finite=OK, naive_overflow=CAUGHT, roofline=%.4f ms (%.1f GB/s, %.1f%% HBM roof)\n",
                 max_err_a, max_err_b, rm.ms, rm.gbs, rm.pct_roof);

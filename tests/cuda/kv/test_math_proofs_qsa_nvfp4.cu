@@ -844,10 +844,18 @@ static void prove_qsa_ring_bm32_splitk_sabotage(int& fails) {
     ok_ring &= (ring_err < 3e-3);
     report_case("thm7a_qsa_ring_wrap_pos17_slot1", ok_ring, (float)ring_err, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_w));
-    CUDA_CHECK(cudaFree(d_cos)); CUDA_CHECK(cudaFree(d_sin)); CUDA_CHECK(cudaFree(d_qo));
-    CUDA_CHECK(cudaFree(d_kfp8)); CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_ring));
-    CUDA_CHECK(cudaFree(d_bfp8)); CUDA_CHECK(cudaFree(d_bsc)); CUDA_CHECK(cudaFree(d_rb));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_cos));
+    CUDA_CHECK(cudaFree(d_sin));
+    CUDA_CHECK(cudaFree(d_qo));
+    CUDA_CHECK(cudaFree(d_kfp8));
+    CUDA_CHECK(cudaFree(d_ksc));
+    CUDA_CHECK(cudaFree(d_ring));
+    CUDA_CHECK(cudaFree(d_bfp8));
+    CUDA_CHECK(cudaFree(d_bsc));
+    CUDA_CHECK(cudaFree(d_rb));
 
     // 7b. es_qsa_indexer_bm32_fp8_topk: small num_blocks=4 + sabotage eviction
     const int nb = 4, ih = 2, idim = 16, tk = 2;
@@ -856,7 +864,11 @@ static void prove_qsa_ring_bm32_splitk_sabotage(int& fails) {
     std::vector<float> h_kbs(nb * ih, 0.5f);
     h_kbs[2 * ih + 0] = 10.0f; h_kbs[2 * ih + 1] = 10.0f;
     h_kbs[1 * ih + 0] = 5.0f;  h_kbs[1 * ih + 1] = 5.0f;
-    half* d_qi; uint8_t* d_kbf; float *d_kbs, *d_isc, *d_osc; int32_t* d_obid; void* d_meta;
+    half* d_qi;
+    uint8_t* d_kbf;
+    float *d_kbs, *d_isc, *d_osc;
+    int32_t* d_obid;
+    void* d_meta;
     CUDA_CHECK(cudaMalloc(&d_qi, h_qi.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_kbf, h_kbf.size()));
     CUDA_CHECK(cudaMalloc(&d_kbs, h_kbs.size() * sizeof(float)));
@@ -882,8 +894,12 @@ static void prove_qsa_ring_bm32_splitk_sabotage(int& fails) {
     CUDA_CHECK(cudaMemcpy(got_b, d_obid, sizeof(got_b), cudaMemcpyDeviceToHost));
     ok_bm &= (got_b[0] == 1);
     report_case("thm7b_qsa_indexer_bm32_small_sab_evict", ok_bm, ok_bm ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
-    CUDA_CHECK(cudaFree(d_qi)); CUDA_CHECK(cudaFree(d_kbf)); CUDA_CHECK(cudaFree(d_kbs));
-    CUDA_CHECK(cudaFree(d_isc)); CUDA_CHECK(cudaFree(d_osc)); CUDA_CHECK(cudaFree(d_obid));
+    CUDA_CHECK(cudaFree(d_qi));
+    CUDA_CHECK(cudaFree(d_kbf));
+    CUDA_CHECK(cudaFree(d_kbs));
+    CUDA_CHECK(cudaFree(d_isc));
+    CUDA_CHECK(cudaFree(d_osc));
+    CUDA_CHECK(cudaFree(d_obid));
     CUDA_CHECK(cudaFree(d_meta));
 
     // 7c. es_qsa_sparse_verify_splitk_f16: unselected-block 0-ULP poison + selected-block control
@@ -893,7 +909,9 @@ static void prove_qsa_ring_bm32_splitk_sabotage(int& fails) {
     fill_rand_f16(h_kc, rng, -0.5f, 0.5f);
     fill_rand_f16(h_vc, rng, -0.5f, 0.5f);
     int32_t h_sel[2] = {0, 2};
-    half *d_qv, *d_kc, *d_vc, *d_ov; int32_t* d_sel; float *d_po, *d_pl;
+    half *d_qv, *d_kc, *d_vc, *d_ov;
+    int32_t* d_sel;
+    float *d_po, *d_pl;
     CUDA_CHECK(cudaMalloc(&d_qv, h_qv.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_kc, h_kc.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_vc, h_vc.size() * sizeof(half)));
@@ -930,8 +948,12 @@ static void prove_qsa_ring_bm32_splitk_sabotage(int& fails) {
     ok_sv &= unsel_zero_leak && (diff_sel > 1.0f);
     report_case("thm7c_qsa_sparse_verify_splitk_poison", ok_sv, unsel_zero_leak ? 0.0f : 1.0f, diff_sel, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qv)); CUDA_CHECK(cudaFree(d_kc)); CUDA_CHECK(cudaFree(d_vc));
-    CUDA_CHECK(cudaFree(d_ov)); CUDA_CHECK(cudaFree(d_sel)); CUDA_CHECK(cudaFree(d_po));
+    CUDA_CHECK(cudaFree(d_qv));
+    CUDA_CHECK(cudaFree(d_kc));
+    CUDA_CHECK(cudaFree(d_vc));
+    CUDA_CHECK(cudaFree(d_ov));
+    CUDA_CHECK(cudaFree(d_sel));
+    CUDA_CHECK(cudaFree(d_po));
     CUDA_CHECK(cudaFree(d_pl));
 }
 
@@ -950,7 +972,9 @@ static void prove_kv_law33_and_roofline(int& fails) {
         fill_rand_f16(h_k, rng, -0.5f, 0.5f);
         fill_rand_f16(h_v, rng, -0.5f, 0.5f);
         law33::GuardedBuf<half> g_q(h_q.size()), g_k(h_k.size()), g_v(h_v.size()), g_o(h_q.size());
-        g_q.upload(h_q); g_k.upload(h_k); g_v.upload(h_v);
+        g_q.upload(h_q);
+        g_k.upload(h_k);
+        g_v.upload(h_v);
         g_o.poison_and_verify(1);
         ES_CHECK(es_flash_attn_prefill_flat_f16(g_q.cptr(), g_k.cptr(), g_v.cptr(), g_o.ptr(),
                                                 q_len, kv_len, hq, hkv, hd, sm_scale, 0, nullptr));

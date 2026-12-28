@@ -189,29 +189,29 @@ fn test_observe_step_guards_special_tokens_and_loop_guard() {
 	mut extra := []u32{}
 
 	// Enter <think> via O(1) special token ID 302.
-	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(302), f32(0.0), false, tk, mut extra)
+	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(302), f32(0.0), false, &tk, mut extra)
 	assert st.guard_toks_resolved
 	assert st.guard_toks_single
 	assert st.in_think
 	assert !st.in_tool_call
 
 	// Enter <tool_call> via O(1) special token ID 300: loop inside tool_call must NOT abort.
-	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(300), f32(0.0), false, tk, mut extra)
+	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(300), f32(0.0), false, &tk, mut extra)
 	assert st.in_tool_call
 	for _ in 0 .. 40 {
-		assert !server.observe_step_guards(mut st, []u32{}, 0, u32(`a`), f32(0.0), false, tk, mut extra)
+		assert !server.observe_step_guards(mut st, []u32{}, 0, u32(`a`), f32(0.0), false, &tk, mut extra)
 	}
 	assert !st.loop_detected
 
 	// Exit </tool_call> via O(1) special token ID 301.
-	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(301), f32(0.0), false, tk, mut extra)
+	assert !server.observe_step_guards(mut st, []u32{}, 0, u32(301), f32(0.0), false, &tk, mut extra)
 	assert !st.in_tool_call
 	assert st.in_think
 
 	// Repeating token outside tool_call while in_think must trigger loop_detected and emit </think> (303).
 	mut triggered := false
 	for _ in 0 .. 200 {
-		if server.observe_step_guards(mut st, []u32{}, 0, u32(`b`), f32(0.0), false, tk, mut extra) {
+		if server.observe_step_guards(mut st, []u32{}, 0, u32(`b`), f32(0.0), false, &tk, mut extra) {
 			triggered = true
 			break
 		}
@@ -233,12 +233,12 @@ fn test_observe_step_guards_multitoken_fallback_and_flush() {
 	tc_toks := tk.encode_readonly('<tool_call>')
 	assert tc_toks.len > 1
 	for tok in tc_toks {
-		assert !server.observe_step_guards(mut st, []u32{}, 0, tok, f32(0.0), false, tk, mut extra)
+		assert !server.observe_step_guards(mut st, []u32{}, 0, tok, f32(0.0), false, &tk, mut extra)
 	}
 	assert !st.guard_toks_single
 	// Repeating token while inside multi-token <tool_call> must still be suppressed after fallback flush.
 	for _ in 0 .. 40 {
-		assert !server.observe_step_guards(mut st, []u32{}, 0, u32(`x`), f32(0.0), false, tk, mut extra)
+		assert !server.observe_step_guards(mut st, []u32{}, 0, u32(`x`), f32(0.0), false, &tk, mut extra)
 	}
 	assert st.in_tool_call
 	assert !st.loop_detected
@@ -246,9 +246,9 @@ fn test_observe_step_guards_multitoken_fallback_and_flush() {
 	// Close '</tool_call>' and flush pending buffer.
 	close_toks := tk.encode_readonly('</tool_call>')
 	for tok in close_toks {
-		assert !server.observe_step_guards(mut st, []u32{}, 0, tok, f32(0.0), false, tk, mut extra)
+		assert !server.observe_step_guards(mut st, []u32{}, 0, tok, f32(0.0), false, &tk, mut extra)
 	}
-	server.flush_step_guards(mut st, tk)
+	server.flush_step_guards(mut st, &tk)
 	assert !st.in_tool_call
 	assert st.loop_pending_toks.len == 0
 }

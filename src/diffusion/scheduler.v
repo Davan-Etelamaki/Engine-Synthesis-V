@@ -348,6 +348,55 @@ fn slice_std_f64(x []f64) f64 {
 	return math.sqrt(var / f64(x.len))
 }
 
+// apply_cfg_norm_f64 clamps combined CFG velocity L2 norm to the conditional
+// velocity L2 norm when norm_g > norm_c > 0 (canonical Qwen-Image cfg_norm):
+//   if ||v_comb||_2 > ||v_cond||_2 > 0: v_comb *= ||v_cond||_2 / ||v_comb||_2.
+pub fn apply_cfg_norm_f64(mut comb []f64, cond []f64) {
+	if comb.len == 0 || comb.len != cond.len {
+		return
+	}
+	mut sum_c := 0.0
+	mut sum_g := 0.0
+	for i := 0; i < comb.len; i++ {
+		cv := cond[i]
+		gv := comb[i]
+		sum_c += cv * cv
+		sum_g += gv * gv
+	}
+	if sum_c <= 0.0 || sum_g <= sum_c {
+		return
+	}
+	scale := math.sqrt(sum_c / sum_g)
+	for i := 0; i < comb.len; i++ {
+		comb[i] *= scale
+	}
+}
+
+// apply_cfg_norm_f32 clamps combined CFG velocity L2 norm to the conditional
+// velocity L2 norm when norm_g > norm_c > 0 (canonical Qwen-Image cfg_norm,
+// accumulated in FP64):
+//   if ||v_comb||_2 > ||v_cond||_2 > 0: v_comb *= ||v_cond||_2 / ||v_comb||_2.
+pub fn apply_cfg_norm_f32(mut comb []f32, cond []f32) {
+	if comb.len == 0 || comb.len != cond.len {
+		return
+	}
+	mut sum_c := 0.0
+	mut sum_g := 0.0
+	for i := 0; i < comb.len; i++ {
+		cv := f64(cond[i])
+		gv := f64(comb[i])
+		sum_c += cv * cv
+		sum_g += gv * gv
+	}
+	if sum_c <= 0.0 || sum_g <= sum_c {
+		return
+	}
+	scale := math.sqrt(sum_c / sum_g)
+	for i := 0; i < comb.len; i++ {
+		comb[i] = f32(f64(comb[i]) * scale)
+	}
+}
+
 // apply_cfg_rescale_f64 applies canonical zero-origin Lin et al. CFG rescaling in-place:
 //   rescaled = out * (std(cond) / std(out))
 //   out      = phi * rescaled + (1 - phi) * out

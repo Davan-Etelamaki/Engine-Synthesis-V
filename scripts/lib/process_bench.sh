@@ -4,6 +4,7 @@
 # pb_mark_blocked, pb_set_defect_origin, pb_inc_retry, pb_finish; run directly for
 # --summary [log_path], --retro [log_path], --run ..., or --self-test. Never alters caller opts/traps.
 
+set -o pipefail
 _PB_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _PB_REPO_ROOT="$(cd "${_PB_LIB_DIR}/../.." && pwd)"
 declare -g _PB_PROCESS="" _PB_BUDGET_MS=0 _PB_LOG_PATH="" _PB_START_MS=0 _PB_SELF_TEST_TMP=""
@@ -52,9 +53,13 @@ _pb_json_str_array() {
 }
 
 _pb_git_sha() {
-    local sha
-    sha="$(git -C "${_PB_REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null || true)"
-    printf '%s\n' "${sha:-unknown}"
+    local sha="" rc=0
+    sha="$(git -C "${_PB_REPO_ROOT}" rev-parse --short=12 HEAD 2>/dev/null)" || rc=$?
+    if [[ "${rc}" -ne 0 || -z "${sha}" ]]; then
+        printf 'unknown\n'
+        return 0
+    fi
+    printf '%s\n' "${sha}"
 }
 
 pb_init() {
@@ -256,8 +261,8 @@ _pb_summary() {
 
 _pb_hint_for_stage() {
     case "$1" in
-        *gpu_contracts*|*compliance*|*static*) printf '%s\n' "parallelize independent checks with xargs -P \$(nproc) or single-pass awk" ;;
-        *build*|*compile*|*cuda*|*link*|*nvcc*) printf '%s\n' "verify ccache hit rate, -j\$(nproc), ld.lld, and nvcc --threads" ;;
+        *gpu_contracts*|*compliance*|*static*) printf '%s\n' "parallelize independent checks via esv_max_cpu_jobs (< 50% host CPU) or single-pass awk" ;;
+        *build*|*compile*|*cuda*|*link*|*nvcc*) printf '%s\n' "verify ccache hit rate, esv_make_jobs (< 50% host CPU), ld.lld, and nvcc --threads" ;;
         *test*|*verify*|*e2e*) printf '%s\n' "shard independent tests in parallel and reuse cached fixtures" ;;
         *scorecard*|*scan*|*lint*) printf '%s\n' "merge multi-pass scans into single-pass awk" ;;
         *) printf 'profile sub-steps in %s and parallelize or cache the hot path\n' "$1" ;;
@@ -381,7 +386,7 @@ _pb_self_test() {
     jq -e '.process == "alpha" and .verdict == "RED" and .budget_ms == 1000 and .over_budget == true and .slowest_stage == "compile" and .slowest_ms == 1200 and .stages.compile.ms == 1200 and .stages.link.ms == 250 and (.stages.prep.ms | type == "number") and .skipped_stages == ["plateau"] and .blocked_stages == ["deploy:gpu_busy"] and .defect_origin == "compliance_gate" and .retry_count == 2' "${log_path}" >/dev/null
     printf 'PASS [pos-1]: extended jsonl emit, dedup skipped, blocked, defect_origin, retry_count\n'
 
-    pb_init "alpha" 60 "${log_path}"
+    pb_init "alpha" 30 "${log_path}"
     pb_record_stage_ms "compile" 800 "ok"
     pb_mark_skipped "build"
     pb_inc_retry
@@ -432,15 +437,89 @@ EOF
     _pb_expect_fail "pb_mark_skipped invalid name" pb_mark_skipped "bad stage!"
     _pb_expect_fail "pb_mark_blocked invalid name" pb_mark_blocked "bad stage!" "why"
     _pb_expect_fail "pb_set_defect_origin empty" pb_set_defect_origin ""
+
+    local cw_dir="${_PB_SELF_TEST_TMP}/cw_objs"
+    local cw_json="${_PB_SELF_TEST_TMP}/compile_weights.json"
+    mkdir -p "${cw_dir}/gemv" "${cw_dir}/kv"
+    printf 'kernels/cuda/gemv/a.cu\t1200\n' > "${cw_dir}/gemv/a.compile_ms"
+    printf 'kernels/cuda/kv/b.cu\t450\n' > "${cw_dir}/kv/b.compile_ms"
+    _pb_merge_compile_weights "${cw_json}" "${cw_dir}"
+    printf 'kernels/cuda/gemv/a.cu\t1800\n' > "${cw_dir}/gemv/a.compile_ms"
+    _pb_merge_compile_weights "${cw_json}" "${cw_dir}"
+    local cw_sum=""
+    cw_sum="$(_pb_compile_weights_summary "${cw_json}")"
+    [[ "${cw_sum}" == *"count=2"* && "${cw_sum}" == *"total_ms=2250"* && "${cw_sum}" == *"kernels/cuda/gemv/a.cu: 1800ms"* ]] || { _pb_die "compile_weights merge/summary mismatch: ${cw_sum}"; return 1; }
+    printf 'PASS [pos-6]: --merge-compile-weights merges sidecars atomically and summarizes LPT order\n'
     printf 'SELF-TEST GREEN\n'
+}
+
+_pb_merge_compile_weights() {
+    local out_json="${1:-}"
+    local obj_dir="${2:-}"
+    [[ -n "${out_json}" && -n "${obj_dir}" ]] || { _pb_die "usage: --merge-compile-weights <out_json> <obj_dir>"; return 2; }
+    command -v jq >/dev/null 2>&1 || { _pb_die "jq required for --merge-compile-weights"; return 1; }
+    mkdir -p "$(dirname "${out_json}")"
+    local tmp_tsv="" tmp_json=""
+    tmp_tsv="$(mktemp "${out_json}.tsv.XXXXXX")"
+    tmp_json="$(mktemp "${out_json}.tmp.XXXXXX")"
+    if [[ -s "${out_json}" ]]; then
+        jq -r '.weights // {} | to_entries[] | "\(.key)\t\(.value)"' "${out_json}" > "${tmp_tsv}"
+    fi
+    if [[ -d "${obj_dir}" ]]; then
+        local -a sidecars=()
+        mapfile -d '' -t sidecars < <(find "${obj_dir}" -type f -name '*.compile_ms' -print0 | LC_ALL=C sort -z)
+        local sc=""
+        for sc in "${sidecars[@]}"; do
+            cat "${sc}" >> "${tmp_tsv}"
+        done
+    fi
+    if [[ ! -s "${tmp_tsv}" ]]; then
+        printf '{"schema":"esv-compile-weights","version":1,"weights":{}}\n' > "${tmp_json}"
+    else
+        awk -F'\t' '
+            NF >= 2 && $1 != "" && $2 ~ /^[0-9]+$/ {
+                w[$1] = $2 + 0
+            }
+            END {
+                for (k in w) printf "%s\t%d\n", k, w[k]
+            }
+        ' "${tmp_tsv}" | LC_ALL=C sort -k2,2nr -k1,1 | jq -R -s '
+            {
+                schema: "esv-compile-weights",
+                version: 1,
+                weights: (
+                    split("\n")
+                    | map(select(length > 0) | split("\t"))
+                    | map({key: .[0], value: (.[1] | tonumber)})
+                    | from_entries
+                )
+            }
+        ' > "${tmp_json}"
+    fi
+    rm -f "${tmp_tsv}"
+    mv -Tf "${tmp_json}" "${out_json}"
+}
+
+_pb_compile_weights_summary() {
+    local json_path="${1:-build/compile_weights.json}"
+    [[ -f "${json_path}" ]] || { _pb_die "missing compile weights file: ${json_path}"; return 1; }
+    command -v jq >/dev/null 2>&1 || { _pb_die "jq required for --compile-weights-summary"; return 1; }
+    jq -r '
+        (.weights // {}) as $w
+        | ($w | to_entries | sort_by(-.value, .key)) as $e
+        | "COMPILE_WEIGHTS count=\($e | length) total_ms=\($e | map(.value) | add // 0)\n"
+          + ($e[:10] | map("  \(.key): \(.value)ms") | join("\n"))
+    ' "${json_path}"
 }
 
 _pb_cli() {
     case "${1:-}" in
         --summary) _pb_summary "${2:-}" ;;
         --retro) _pb_retro "${2:-}" ;;
+        --merge-compile-weights) _pb_merge_compile_weights "${2:-}" "${3:-}" ;;
+        --compile-weights-summary) _pb_compile_weights_summary "${2:-}" ;;
         --self-test) _pb_self_test ;;
-        -h|--help) printf 'Usage: %s [--summary [log_path] | --retro [log_path] | --run <name> <budget_sec> [--origin-on-fail <name>] -- <cmd...> | --self-test]\n' "${0}" ;;
+        -h|--help) printf 'Usage: %s [--summary [log_path] | --retro [log_path] | --merge-compile-weights <out_json> <obj_dir> | --compile-weights-summary [json_path] | --run <name> <budget_sec> [--origin-on-fail <name>] -- <cmd...> | --self-test]\n' "${0}" ;;
         *) _pb_die "unknown argument: ${1:-}" || return 2 ;;
     esac
 }

@@ -563,7 +563,7 @@ fn (mut rt GpuMultiArchRuntime) multi_encode_prompt_for_arch(prompt string, emb_
 		} else {
 			flux3_klein_default_tap_layers.clone()
 		}
-		if !multi_has_weights(&rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok {
+		if !multi_has_weights(rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok {
 			if gen_cfg.qwen3_te != unsafe { nil } {
 				return error('generate_gpu: prompt_schedule/regional_zones with qwen3_te require loaded rt.te_weights, qwen_te_cfg, and qwen_tok')
 			}
@@ -624,7 +624,7 @@ fn (mut rt GpuMultiArchRuntime) multi_encode_prompt_for_arch(prompt string, emb_
 		if (rt.arch == .flux1 || rt.arch == .sd35) && rt.has_t5_tok {
 			t5_cfg := gen_cfg.t5_cfg or { t5_xxl_config() }
 			t5_ids := multi_tokenize_t5_ids(&rt.t5_tok, prompt, &t5_cfg, emb_patch)!
-			mut t5_buf := if multi_has_weights(&rt.te2_weights) {
+			mut t5_buf := if multi_has_weights(rt.te2_weights) {
 				gpu_t5_encode_prompt(mut rt.te2_weights, &t5_cfg, t5_ids, emb_patch,
 					gen_cfg.t5_prefix, d_nf, rt.stream)!
 			} else {
@@ -649,7 +649,7 @@ fn (mut c MultiArchPromptCache) get_or_encode(mut rt GpuMultiArchRuntime, prompt
 		return existing
 	}
 	if rt.arch == .flux3_klein && gen_cfg.qwen3_te != unsafe { nil }
-		&& (!multi_has_weights(&rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok) {
+		&& (!multi_has_weights(rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok) {
 		return error('generate_gpu: prompt_schedule/regional_zones with qwen3_te require loaded rt.te_weights, qwen_te_cfg, and qwen_tok')
 	}
 	c.misses++
@@ -724,17 +724,23 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_single(d_lat_bf16 voidpt
 		}
 		.flux3_klein {
 			cfg := gen_cfg.flux3_cfg or { flux3_klein_default_config() }
-			_ = gpu_flux3_klein_forward_into_ex(mut rt.backbone_weights, &cfg, mut flux_scratch,
+			out_buf := gpu_flux3_klein_forward_into_ex(mut rt.backbone_weights, &cfg, mut flux_scratch,
 				d_lat_bf16, lat_h, lat_w, d_ctx, ctx_len, sigma, sigma_next, gen_cfg.loras_by_key,
 				pag_perturb_mid, d_out_bf16, d_nf, rt.stream)!
+			if out_buf.dev_ptr == unsafe { nil } {
+				return error('gpu_flux3_klein_forward_into_ex returned nil output buffer')
+			}
 		}
 		.flux1, .flux2 {
 			cfg := gen_cfg.flux_cfg or { build_arch_flux_config(rt.arch, false)! }
-			_ = gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1,
+			out_buf := gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1,
 				pag_perturb_mid, false, flux_kv, unsafe { nil }, d_lat_bf16, lat_h, lat_w, d_ctx,
 				unsafe { nil }, ctx_len, d_pooled, unsafe { nil }, sigma, guidance,
 				unsafe { nil }, unsafe { nil }, gen_cfg.loras_by_key, d_out_bf16, unsafe { nil },
 				unsafe { nil }, unsafe { nil }, d_nf, rt.stream)!
+			if out_buf.dev_ptr == unsafe { nil } {
+				return error('gpu_flux_forward_core returned nil output buffer')
+			}
 		}
 		else {
 			return error('generate_gpu: unsupported architecture ${rt.arch.str()}')
@@ -800,11 +806,14 @@ fn (mut rt GpuMultiArchRuntime) multi_dispatch_backbone_step(d_lat_bf16 voidptr,
 				}
 				return
 			}
-			_ = gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1, false,
+			out_buf := gpu_flux_forward_core(mut rt.backbone_weights, &cfg, mut flux_scratch, 1, false,
 				false, flux_kv_cond, unsafe { nil }, d_lat_bf16, lat_h, lat_w, d_pos_ctx,
 				unsafe { nil }, pos_ctx_len, d_pos_pool, unsafe { nil }, sigma, guidance,
 				unsafe { nil }, unsafe { nil }, gen_cfg.loras_by_key, d_cond_bf16, unsafe { nil },
 				unsafe { nil }, unsafe { nil }, d_nf, rt.stream)!
+			if out_buf.dev_ptr == unsafe { nil } {
+				return error('gpu_flux_forward_core returned nil output buffer')
+			}
 		}
 		.sd35 {
 			cfg := gen_cfg.sd35_cfg or { sd35_large_config() }

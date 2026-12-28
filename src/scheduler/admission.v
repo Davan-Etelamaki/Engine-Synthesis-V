@@ -304,8 +304,11 @@ pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
 			continue
 		}
 		if need > budget {
-			// fail-open: stays in waiting; only the I5 bound can override
-			if age >= w {
+			// fail-open: stays in waiting; only the I5 bound can override.
+			// Interactive jobs age out twice as fast via effective_priority_cost
+			// without reducing actual KV page reservations.
+			eff_w := int(effective_priority_cost(i64(w), wj.priority == .interactive))
+			if age >= eff_w {
 				res.admitted << wj.job_id
 				res.forced << wj.job_id
 				if wj.uncached_prefix_hash != 0 {

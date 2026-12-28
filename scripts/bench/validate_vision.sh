@@ -445,10 +445,16 @@ if true; then
 				tbt2="$(extract_responses_text "${TMP_DIR}/res_resp_bleed_t2.json")"
 				grc=0
 				first_line="$(printf '%s\n' "$tbt2" | grep -i -m1 'first')" || grc=$?
-				if [[ "${grc}" -ge 2 ]]; then echo "ERROR: grep failed rc=${grc} extracting first line" >&2; exit 1; fi
+				if [[ "${grc}" -ge 2 ]]; then
+					echo "ERROR: grep failed rc=${grc} extracting first line" >&2
+					exit 1
+				fi
 				grc=0
 				second_line="$(printf '%s\n' "$tbt2" | grep -i -m1 'second')" || grc=$?
-				if [[ "${grc}" -ge 2 ]]; then echo "ERROR: grep failed rc=${grc} extracting second line" >&2; exit 1; fi
+				if [[ "${grc}" -ge 2 ]]; then
+					echo "ERROR: grep failed rc=${grc} extracting second line" >&2
+					exit 1
+				fi
 				if [[ -z "$first_line" || -z "$second_line" ]]; then
 					first_line="$(printf '%s\n' "$tbt2" | sed '/^[[:space:]]*$/d' | sed -n '1p')"
 					second_line="$(printf '%s\n' "$tbt2" | sed '/^[[:space:]]*$/d' | sed -n '2p')"

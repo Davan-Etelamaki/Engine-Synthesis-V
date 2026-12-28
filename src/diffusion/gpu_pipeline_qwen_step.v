@@ -53,6 +53,14 @@ fn resolve_denoise_sigmas_tail(sigmas []f64, denoise f32, steps int) []f64 {
 	return sigmas[start_idx..].clone()
 }
 
+// qwen_step_frac maps step_idx in [0, total_steps - 1] onto [0.0, 1.0].
+pub fn qwen_step_frac(step_idx int, total_steps int) f32 {
+	if total_steps <= 1 {
+		return f32(0.0)
+	}
+	return f32(step_idx) / f32(total_steps - 1)
+}
+
 fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {
 	ps := rt.dit_cfg.patch_size
 	z_dim := rt.vae_cfg.z_dim
@@ -135,7 +143,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 	mut d_known := voidptr(unsafe { nil })
 	mut have_z_init := false
 	use_fun_ctrl := control_maps.len > 0 && rt.has_controlnet
-		&& is_qwen21_fun_controlnet_weights(&rt.controlnet_weights)
+		&& is_qwen21_fun_controlnet_weights(rt.controlnet_weights)
 	mut host_init_lat := []f32{}
 	mut host_raw_mask := []f32{}
 	use_ref_req := plan.reference_guide.weight > f32(0.0)
@@ -172,7 +180,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 		if stage_idx == 0 || mask != none {
 			if init_img := init_image {
 				if stage.denoise < 1.0 || mask != none {
-					resized := normalize_init_image_rgb(&init_img, stage_w, stage_h)!
+					keep_rgba := rt.vae_cfg.in_channels == 4 && plan.background == .transparent
+					resized := normalize_init_image_for_vae(&init_img, stage_w, stage_h, keep_rgba)!
 					init_lat, enc_h, enc_w := gpu_qwen_vae_encode(mut rt.vae_weights, &rt.vae_cfg,
 						&resized, d_nf, rt.stream)!
 					if enc_w != lat_w || enc_h != lat_h || init_lat.len != lat_elems {
@@ -325,6 +334,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 	defer { step_graph.free() }
 
 	mut apg_state := ProjectedGuidanceState{}
+	defer {
+		apg_state.reset()
+	}
 	total_steps := sigmas.len - 1 - start_idx
 	eff_loras := if rt.has_control_lora && rt.control_loras.len > 0 {
 		qp_merge_lora_maps(loras, rt.control_loras)
@@ -428,6 +440,10 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 	}
 	mut tea_state := ResidualCacheState{}
 	mut fb_state := FirstBlockCacheState{}
+	defer {
+		tea_state.reset()
+		fb_state.reset()
+	}
 	mut d_taylor_ring := voidptr(unsafe { nil })
 	mut taylor_valid_ord := -1
 	mut taylor_last_kf := -1
@@ -452,6 +468,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 		new_skip_branch_cache_state(&deep_cfg)!
 	} else {
 		SkipBranchCacheState{}
+	}
+	defer {
+		deep_cache.reset()
 	}
 
 	can_batch_cfg := use_cfg && cond_len == uncond_len
@@ -482,11 +501,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 		sigma_next := sigmas[si + 1]
 		dt := f32(sigma_next - sigma)
 		sigma_prev := if si > start_idx { sigmas[si - 1] } else { 0.0 }
-		step_frac := if total_steps > 1 {
-			f32(step_idx) / f32(total_steps - 1)
-		} else {
-			f32(0.0)
-		}
+		step_frac := qwen_step_frac(step_idx, total_steps)
 		if use_fun_multi && fun_multi_has_window {
 			mut sig := ''
 			for u in fun_multi_units {
@@ -519,7 +534,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 			}
 			GpuQwenDitControlInput{
 				block_weights:    bw
-				fun_ctrl_weights: &rt.controlnet_weights
+				fun_ctrl_weights: rt.controlnet_weights
 				fun_control_129:  d_fun_ctrl_129
 			}
 		} else if has_ctrl {
@@ -976,9 +991,14 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &WorkflowPlan, stage &Wo
 				unsafe { &f32(d_eps_init) }, unsafe { &f32(d_known) }, n64, one_m, sn,
 				rt.stream), 'inpaint.known')!
 			soft_en := if plan.soft_blend.enabled { i32(1) } else { i32(0) }
+			step_frac_next := if total_steps > 0 {
+				f32(math.min(1.0, f64(step_idx + 1) / f64(total_steps)))
+			} else {
+				f32(1.0)
+			}
 			qwen_dit_checked_ok(cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(nxt_lat) },
 				unsafe { &f32(d_known) }, unsafe { &f32(d_lat_mask) }, unsafe { &f32(d_aux) },
-				i32(z_dim), i32(lat_h * lat_w), soft_en, step_frac,
+				i32(z_dim), i32(lat_h * lat_w), soft_en, step_frac_next,
 				plan.soft_blend.schedule_bias, plan.soft_blend.transition_contrast,
 				plan.soft_blend.preservation_strength, rt.stream), 'inpaint.blend_spatial')!
 			nxt_lat, d_aux = d_aux, nxt_lat

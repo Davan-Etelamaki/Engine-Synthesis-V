@@ -176,26 +176,11 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 	if h.tool_ctx == unsafe { nil } {
 		h.tool_ctx = new_server_tool_context(&cfg)
 	} else {
-		prev_mem_dir := h.tool_ctx.cfg.memory_data_dir
 		h.tool_ctx.cfg = cfg
 		h.tool_ctx.web_cfg = resolve_web_tools_config(&cfg)
 		h.tool_ctx.enabled = cfg.server_tools_enabled
 		h.tool_ctx.guard_mode = cfg.guard_score_mode
 		h.tool_ctx.image_mode = multimodal.parse_image_guard_mode(cfg.image_guard_mode)
-		if cfg.memory_data_dir != prev_mem_dir {
-			data_dir := env_or_default(cfg.memory_data_dir, ['ESV_MEMORY_DATA_DIR',
-				'ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(), 'esv_memory'))
-			if mut ns := storage.new_native_memory_store(data_dir) {
-				ns.cleanup_expired(false)
-				ns.compact() or {
-					eprintln('[server_tools] native memory store compact failed: ${err}')
-				}
-				h.tool_ctx.memory_store = ns
-				if h.tool_ctx.sgf_ctrl != unsafe { nil } {
-					h.tool_ctx.sgf_ctrl = kv.new_sgf_orbital_controller(kv.SgfConfig{}, ns)
-				}
-			}
-		}
 		if cfg.braid_kv_enabled && h.tool_ctx.braid_mgr == unsafe { nil } {
 			h.tool_ctx.braid_mgr = kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
 				kv.braid_bw_from_probe(3500.0, 80.0, 131072.0))
@@ -452,36 +437,45 @@ pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id str
 	clean_name := sanitize_control_text_boundary(name).sanitized.trim_space()
 	mut raw := ''
 	mut ok := true
-	match clean_name {
-		'web_search' {
-			if ctx.search_cache == unsafe { nil } {
-				ctx.search_cache = &WebSearchCache{}
-			}
-			raw = execute_web_search(args_json, ctx.web_cfg, mut ctx.search_cache)
-			ok = !tool_result_indicates_error(raw)
-		}
-		'web_fetch' {
-			raw = execute_web_fetch(args_json, ctx.web_cfg)
-			ok = !tool_result_indicates_error(raw)
-		}
-		'get_current_datetime' {
-			raw = execute_get_current_datetime()
-			ok = !tool_result_indicates_error(raw)
-		}
-		'retrieve_stored_message', 'search_stored_messages', 'store_memory', 'list_memories',
-		'delete_memory' {
-			if ctx.memory_store == unsafe { nil } {
-				ok = false
-				raw = '{"success":false,"error":"memory store unavailable"}'
-			} else {
-				raw = ctx.memory_store.execute_memory_tool(clean_name, args_json, conv_id)
+	exposure_err := validate_exposure_or_err(clean_name)
+	if exposure_err.len > 0 {
+		ok = false
+		raw = '{"success":false,"error":${jstr(exposure_err)}}'
+	} else {
+		match clean_name {
+			'web_search' {
+				if ctx.search_cache == unsafe { nil } {
+					ctx.search_cache = &WebSearchCache{}
+				}
+				raw = execute_web_search(args_json, ctx.web_cfg, mut ctx.search_cache)
 				ok = !tool_result_indicates_error(raw)
 			}
+			'web_fetch' {
+				raw = execute_web_fetch(args_json, ctx.web_cfg)
+				ok = !tool_result_indicates_error(raw)
+			}
+			'get_current_datetime' {
+				raw = execute_get_current_datetime()
+				ok = !tool_result_indicates_error(raw)
+			}
+			'retrieve_stored_message', 'search_stored_messages', 'store_memory', 'list_memories',
+			'delete_memory' {
+				if ctx.memory_store == unsafe { nil } {
+					ok = false
+					raw = '{"success":false,"error":"memory store unavailable"}'
+				} else {
+					raw = ctx.memory_store.execute_memory_tool(clean_name, args_json, conv_id)
+					ok = !tool_result_indicates_error(raw)
+				}
+			}
+			else {
+				ok = false
+				raw = '{"error":${jstr('unknown server tool: ${clean_name}')}}'
+			}
 		}
-		else {
-			ok = false
-			raw = '{"error":${jstr('unknown server tool: ${clean_name}')}}'
-		}
+	}
+	if !ok {
+		raw = sanitize_failed_server_tool_result(raw, !ok)
 	}
 	buffered := buffer_tool_result(raw)
 	if ctx.braid_mgr != unsafe { nil } {
@@ -491,6 +485,45 @@ pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id str
 	elapsed_ms := (time.now() - t0).milliseconds()
 	log_tool_execution(req_id, conv_id, clean_name, ok, elapsed_ms)
 	return buffered
+}
+
+fn validate_exposure_or_err(clean_name string) string {
+	cognition.validate_tool_exposure_name(clean_name, .workspace) or { return err.msg() }
+	return ''
+}
+
+fn sanitize_failed_server_tool_result(raw string, original_is_error bool) string {
+	trimmed := raw.trim_space()
+	if trimmed.starts_with('{') {
+		if parsed := json2.decode[json2.Any](trimmed) {
+			if parsed is map[string]json2.Any {
+				mut obj := parsed.as_map().clone()
+				has_err_field := if ev0 := obj['error'] {
+					ev0 !is json2.Null && ev0.str().trim_space().len > 0
+				} else {
+					false
+				}
+				has_err_code := if ecv := obj['error_code'] {
+					ecv !is json2.Null && ecv.str().trim_space().len > 0
+				} else {
+					false
+				}
+				hook_is_error := !(obj['success'] or { json2.Any(true) }).bool() || has_err_field
+					|| has_err_code
+				if ev := obj['error'] {
+					if ev !is json2.Null {
+						norm := cognition.normalize_post_tool_use_result(original_is_error,
+							hook_is_error, ev.str())
+						obj['error'] = json2.Any(norm.payload)
+						obj['success'] = json2.Any(!norm.is_error)
+						return json2.Any(obj).json_str()
+					}
+				}
+			}
+		}
+	}
+	norm := cognition.normalize_post_tool_use_result(original_is_error, true, raw)
+	return '{"success":${!norm.is_error},"error":${jstr(norm.payload)}}'
 }
 
 fn all_calls_are_server_tools(calls []ServerToolCallItem) bool {
@@ -516,6 +549,10 @@ fn sanitize_tool_args_preview(args_json string) string {
 pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_id string, streaming bool, run_round fn (int, []map[string]json2.Any) ServerToolRoundResult) ServerToolLoopOutput {
 	mut out := ServerToolLoopOutput{}
 	mut appended_msgs := []map[string]json2.Any{}
+	mut loop_guard := cognition.new_loop_guard()
+	loop_guard.tools.reset()
+	mut stuck_st := cognition.StuckEscapeState{}
+	mut tool_loop := cognition.ToolLoopDetector{}
 	for round in 0 .. max_server_tool_depth {
 		res := run_round(round, appended_msgs)
 		out.rounds = round + 1
@@ -525,6 +562,10 @@ pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_
 		out.prompt_tokens += res.prompt_tokens
 		out.completion_tokens += res.completion_tokens
 
+		if loop_guard.check_token(u32(round), res.text) {
+			out.finish_reason = 'stop'
+			break
+		}
 		if res.finish_reason != 'tool_calls' || !all_calls_are_server_tools(res.tool_calls) {
 			break
 		}
@@ -533,7 +574,44 @@ pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_
 		}
 		mut asst_calls := []json2.Any{}
 		mut tool_msgs := []map[string]json2.Any{}
+		mut abort_loop := false
 		for tc in res.tool_calls {
+			mut parsed_args := map[string]string{}
+			if arg_obj := decode_json_object(tc.args_json) {
+				for k, v in arg_obj {
+					parsed_args[k] = if v is string { v } else { v.json_str() }
+				}
+			} else if tc.args_json.trim_space().len > 0 {
+				parsed_args['_raw'] = tc.args_json
+			}
+			if loop_guard.check_tool_call(cognition.ParsedToolCall{
+				id:   tc.id
+				name: tc.name
+				args: parsed_args
+			}) {
+				abort_loop = true
+				out.finish_reason = 'stop'
+				break
+			}
+			stuck := cognition.check_stuck_escape(mut stuck_st, '${tc.name}:${tc.args_json}')
+			if stuck.action == .force_abort_loop {
+				out.notices << stuck.nudge_prompt
+				abort_loop = true
+				out.finish_reason = 'stop'
+				break
+			}
+			match tool_loop.observe(tc.name, tc.args_json) {
+				.loop_soft {
+					out.notices << '[tool-loop] repeated ${tc.name} call (soft limit)'
+				}
+				.loop_hard {
+					out.notices << '[tool-loop] repeated ${tc.name} call (hard stop)'
+					abort_loop = true
+					out.finish_reason = 'stop'
+					break
+				}
+				else {}
+			}
 			if streaming {
 				out.notices << '\n> 🔧 ${tc.name} …\n'
 			}
@@ -556,6 +634,9 @@ pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_
 			tmsg['content'] = json2.Any(result_str)
 			tool_msgs << tmsg
 		}
+		if abort_loop {
+			break
+		}
 		mut asst_msg := map[string]json2.Any{}
 		asst_msg['role'] = json2.Any('assistant')
 		asst_msg['content'] = json2.Any(res.text)
@@ -571,6 +652,7 @@ pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_
 pub fn run_responses_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_id string, streaming bool, run_round fn (int, []map[string]json2.Any, int, int) ServerToolRoundResult) ServerToolLoopOutput {
 	mut out := ServerToolLoopOutput{}
 	mut appended_items := []map[string]json2.Any{}
+	mut tool_loop := cognition.ToolLoopDetector{}
 	mut seq_num := 0
 	mut output_idx := 0
 	for round in 0 .. max_server_tool_depth {
@@ -590,7 +672,20 @@ pub fn run_responses_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 		if round + 1 >= max_server_tool_depth {
 			break
 		}
+		mut abort_loop := false
 		for tc in res.tool_calls {
+			match tool_loop.observe(tc.name, tc.args_json) {
+				.loop_soft {
+					out.notices << '[tool-loop] repeated ${tc.name} call (soft limit)'
+				}
+				.loop_hard {
+					out.notices << '[tool-loop] repeated ${tc.name} call (hard stop)'
+					abort_loop = true
+					out.finish_reason = 'stop'
+					break
+				}
+				else {}
+			}
 			if streaming {
 				preview := sanitize_tool_args_preview(tc.args_json)
 				out.notices << '\n> 🔧 ${tc.name}(${preview})'
@@ -613,6 +708,9 @@ pub fn run_responses_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 			seq_num += 2
 			output_idx += 2
 		}
+		if abort_loop {
+			break
+		}
 	}
 	return out
 }
@@ -620,6 +718,7 @@ pub fn run_responses_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 pub fn run_anthropic_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_id string, streaming bool, run_round fn (int, []map[string]json2.Any) ServerToolRoundResult) ServerToolLoopOutput {
 	mut out := ServerToolLoopOutput{}
 	mut appended_msgs := []map[string]json2.Any{}
+	mut tool_loop := cognition.ToolLoopDetector{}
 	for round in 0 .. max_server_tool_depth {
 		res := run_round(round, appended_msgs)
 		out.rounds = round + 1
@@ -637,7 +736,20 @@ pub fn run_anthropic_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 		}
 		mut asst_blocks := []json2.Any{}
 		mut user_blocks := []json2.Any{}
+		mut abort_loop := false
 		for tc in res.tool_calls {
+			match tool_loop.observe(tc.name, tc.args_json) {
+				.loop_soft {
+					out.notices << '[tool-loop] repeated ${tc.name} call (soft limit)'
+				}
+				.loop_hard {
+					out.notices << '[tool-loop] repeated ${tc.name} call (hard stop)'
+					abort_loop = true
+					out.finish_reason = 'stop'
+					break
+				}
+				else {}
+			}
 			if streaming {
 				out.notices << '\n> 🔧 ${tc.name} …\n'
 			}
@@ -656,6 +768,9 @@ pub fn run_anthropic_server_tool_loop(mut ctx ServerToolContext, req_id string, 
 			tr['tool_use_id'] = json2.Any(tc.id)
 			tr['content'] = json2.Any(result_str)
 			user_blocks << json2.Any(tr)
+		}
+		if abort_loop {
+			break
 		}
 		mut asst_msg := map[string]json2.Any{}
 		asst_msg['role'] = json2.Any('assistant')

@@ -746,7 +746,26 @@ fn test_responses_streaming_and_state() {
 	assert chain_obj['usage']!.as_map()['input_tokens']!.int() > got_obj['usage']!.as_map()['input_tokens']!.int()
 
 	// 4. store: false does not persist to global store (also exercises text.format json_schema)
-	r_nostore := h.handle(http.Request{
+	r_nostore_bad := h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: auth
+		data:   '{"store":false,"input":"ephemeral","text":{"format":{"type":"json_schema","name":"out","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}'
+	})
+	assert r_nostore_bad.status_code == 422
+	mut cs_js := config.new_config_store(config.RuntimeConfig{})
+	mut pt_js := kv.new_page_table(16, 256, true, true)
+	mut h_js := server.new_handler(mut cs_js, mut pt_js, server.ServerOptions{
+		api_key:  'api-secret'
+		infer_fn: fn (_prompt_tokens []u32, _params cognition.SamplerParams, _loop_dec cognition.LoopDecision) server.InferenceResult {
+			return server.InferenceResult{
+				chunks:            ['<think>plan</think>{"ok":true}']
+				completion_tokens: 4
+				finish_reason:     'stop'
+			}
+		}
+	})
+	r_nostore := h_js.handle(http.Request{
 		method: .post
 		url:    '/v1/responses'
 		header: auth
@@ -754,7 +773,7 @@ fn test_responses_streaming_and_state() {
 	})
 	assert r_nostore.status_code == 200
 	ns_id := (json2.decode[json2.Any](r_nostore.body) or { panic('bad nostore JSON') }).as_map()['id']!.str()
-	r_get_ns := h.handle(http.Request{
+	r_get_ns := h_js.handle(http.Request{
 		method: .get
 		url:    '/v1/responses/${ns_id}'
 		header: auth

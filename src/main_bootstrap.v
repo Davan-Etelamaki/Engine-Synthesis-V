@@ -1,8 +1,10 @@
 module main
 
 import config
+import contracts
 import cuda
 import diffusion
+import draft
 import json2
 import kv
 import loader
@@ -19,7 +21,10 @@ import time
 import tokenizer
 import truth
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <unistd.h>
 
 fn C.signal(int, voidptr) voidptr
 
@@ -106,6 +111,43 @@ fn bootstrap_flag_or_env(flag string, env_key string) string {
 	return os.getenv(env_key).trim_space()
 }
 
+fn finalize_stage_profile(tag string, mut prof substrate.StageProfiler) {
+	summary := prof.summary_json()
+	println('[${tag}] profile=${summary}')
+	out_path := os.getenv('ESV_PROFILE_OUT').trim_space()
+	if out_path.len > 0 {
+		line := '{"mode":"${tag}","profile":${summary}}\n'
+		flags := C.O_WRONLY | C.O_APPEND | C.O_CREAT | C.O_NOFOLLOW | C.O_CLOEXEC
+		fd := unsafe { C.open(&char(out_path.str), flags, 0o600) }
+		if fd < 0 {
+			eprintln('[${tag}] warn=profile_open_failed errno=${C.errno}')
+			prof.reset()
+			return
+		}
+		raw := line.bytes()
+		mut written := 0
+		for written < raw.len {
+			n := unsafe { C.write(fd, voidptr(&raw[written]), u64(raw.len - written)) }
+			if n < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				eprintln('[${tag}] warn=profile_write_failed errno=${C.errno}')
+				break
+			}
+			if n == 0 {
+				eprintln('[${tag}] warn=profile_write_failed errno=0')
+				break
+			}
+			written += int(n)
+		}
+		if unsafe { C.close(fd) } != 0 {
+			eprintln('[${tag}] warn=profile_close_failed errno=${C.errno}')
+		}
+	}
+	prof.reset()
+}
+
 fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 	if snap.model_dir.len == 0 {
 		eprintln('[engine-synthesis] --verify-mtp requires --model-dir')
@@ -132,7 +174,7 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 		exit(1)
 	}
 	println('[engine-synthesis] verify-mtp loaded ${loaded_mtp_tensors} tensor(s)')
-	mut prof := substrate.new_stage_profiler(false)
+	mut prof := substrate.new_stage_profiler(snap.profile_stages)
 	defer {
 		prof.nvtx.close()
 	}
@@ -160,8 +202,7 @@ fn run_verify_mtp_mode(snap &config.RuntimeConfig) {
 		exit(1)
 	}
 	prof.nvtx.pop_range()
-	println('[engine-synthesis] verify-mtp profile=${prof.summary_json()}')
-	prof.reset()
+	finalize_stage_profile('verify-mtp', mut prof)
 }
 
 fn run_conformance_mode(cfg &config.RuntimeConfig) {
@@ -279,7 +320,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 		exit(1)
 	}
 	println('[kld] loaded ${loaded_kld_tensors} tensor(s)')
-	mut kld_prof := substrate.new_stage_profiler(false)
+	mut kld_prof := substrate.new_stage_profiler(snap.profile_stages)
 	defer {
 		kld_prof.nvtx.close()
 	}
@@ -343,7 +384,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	kld_prof.nvtx.push_range('kld_eval')
 	for pos := 0; pos + 1 < eval_ids.len; pos++ {
 		target := eval_ids[pos + 1]
-		res := qm.forward_step(model.ForwardBatch{
+		res := qm.forward_step(&model.ForwardBatch{
 			token_ids:           [eval_ids[pos]]
 			positions:           [i32(pos)]
 			seq_lens:            [i32(pos)]
@@ -381,8 +422,7 @@ fn run_kld_mode(snap &config.RuntimeConfig, dry_run bool, kld_corpus_path string
 	}
 	rep := acc.finalize()
 	println('[kld] tokens=${rep.tokens} nll=${rep.nll:.4f} ppl=${rep.ppl:.4f} ref_ppl=${rep.ref_ppl:.4f} delta_ppl=${rep.delta_ppl:.6f} top1=${rep.top1_match:.4f} top5=${rep.top5_match:.4f} kld_mean=${rep.kld_mean:.6f} kld_median=${rep.kld_median:.6f} kld_p95=${rep.kld_p95:.6f} kld_max=${rep.kld_max:.6f} kld_sym=${rep.kld_sym_mean:.6f}')
-	println('[kld] profile=${kld_prof.summary_json()}')
-	kld_prof.reset()
+	finalize_stage_profile('kld', mut kld_prof)
 }
 
 fn bootstrap_bind_host_is_loopback(host string) bool {
@@ -423,6 +463,16 @@ fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_by
 }
 
 fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, sopt &ServeBootstrapOptions) {
+	assert_res_env := os.getenv('ESV_ASSERT_RESOURCE_INVARIANCE').trim_space().to_lower()
+	assert_res_on_shutdown := assert_res_env in ['1', 'true', 'yes', 'on']
+	mut boot_res_snap := contracts.ResourceSnapshot{}
+	mut have_boot_res_snap := false
+	if s := contracts.capture_resource_snapshot(false) {
+		boot_res_snap = s
+		have_boot_res_snap = true
+	} else {
+		eprintln('[engine-synthesis] warning: boot resource snapshot unavailable: ${err}')
+	}
 	mut snap := store.snapshot()
 	if snap.deterministic {
 		cuda.set_deterministic_mode(true)
@@ -736,6 +786,22 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 				qptr.cfg.max_batch_size = qptr.nc.max_slots
 				return qptr.nc.max_slots
 			}, true)
+			handler.sched.set_slot_release_hook(fn [mut qptr] (sid int) {
+				qptr.release_nemochonk_slot(sid)
+			})
+			if handler.draft_windows != unsafe { nil } {
+				mut draft_win := handler.draft_windows
+				handler.sched.set_aux_slot_resize_hook(fn [mut draft_win] (target_slots int) !int {
+					draft_win.ensure_slot_capacity(target_slots)!
+					return draft_win.pool.slots.len
+				})
+			}
+		}
+		if qref.dflash_ready() || snap.draft_mode == 'dflash' || snap.dflash_model_dir.len > 0 {
+			mut qdf := &qref
+			handler.sched.set_dflash_prime_consumer(fn [mut qdf] (entry draft.DFlashPrimeEntry) ! {
+				qdf.prime_dflash_slot_from_prefix(entry)!
+			})
 		}
 	}
 	handler.refresh_telemetry_snapshot()
@@ -934,11 +1000,11 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 			gh_interval = loop_cfg.gpu_health_interval_s
 			gh_stall = loop_cfg.stall_sentinel_s
 			gh_exit = loop_cfg.exit_if_gpu_dead
-			gpu_health = substrate.new_gpu_health_probe(gh_interval, gh_stall, gh_exit,
-				loop_cfg.fault_log_path)
-			handler.metrics.mu.@lock()
-			handler.metrics.gpu_health = gpu_health
-			handler.metrics.mu.unlock()
+			// Preserve the live gpu_health pointer shared with HTTP workers and
+			// handler.metrics so active_requests / last_activity_ns are never
+			// reset or orphaned mid-flight.
+			gpu_health.update_config(gh_interval, gh_stall, gh_exit)
+			eprintln('[engine-synthesis] info: gpu_health config updated (interval_s=${gh_interval}, stall_s=${gh_stall}, exit_dead=${gh_exit}); live probe pointer preserved')
 		}
 		if !check_serve_watchdogs(mut gpu_health, mut lifeline, snap.lifeline_ppid) {
 			break
@@ -1166,6 +1232,28 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	if shutdown_cfg.drop_cache_on_exit && shutdown_cfg.model_dir.len > 0 {
 		drop_rep := substrate.drop_model_dir_page_cache(shutdown_cfg.model_dir)
 		println('[engine-synthesis] dropped OS page cache on exit: files=${drop_rep.files_dropped} bytes=${drop_rep.bytes_dropped} errors=${drop_rep.errors}')
+	}
+	if have_boot_res_snap {
+		if shut_snap := contracts.capture_resource_snapshot(false) {
+			res_limits := contracts.ResourceLimits{
+				max_rss_growth_kb: 256 * 1024
+				max_thread_growth: 16
+				max_fd_growth:     64
+			}
+			if assert_res_on_shutdown {
+				contracts.assert_resource_invariance(boot_res_snap, shut_snap, res_limits,
+					'serve_shutdown')
+			} else {
+				res_delta := contracts.check_resource_invariance(boot_res_snap, shut_snap,
+					res_limits, 'serve_shutdown') or {
+					eprintln('[engine-synthesis] warning: ${err}')
+					contracts.compute_resource_delta(boot_res_snap, shut_snap)
+				}
+				println('[engine-synthesis] shutdown: resource_delta rss_kb=${res_delta.rss_growth_kb} threads=${res_delta.thread_growth} fds=${res_delta.fd_growth}')
+			}
+		} else {
+			eprintln('[engine-synthesis] warning: shutdown resource snapshot unavailable: ${err}')
+		}
 	}
 	println('[engine-synthesis] shutdown: done')
 }

@@ -626,6 +626,37 @@ fn sd_unet_resnet_forward(x []f32, h_in int, w_in int, t_emb []f32, rn &SdUnetRe
 	return out
 }
 
+fn sd_unet_attn_key(prefix string, li int, ji int) string {
+	return '${prefix}.${li}.attentions.${ji}'
+}
+
+fn sd_unet_push_copy(mut dst [][]f32, src []f32) {
+	mut c := []f32{len: src.len}
+	copy(mut c, src)
+	dst << c
+}
+
+fn sd_unet_tr_block_keys(pfx string, n int) ([]string, []string, []string, []string, []string, []string, []string) {
+	mut q := []string{len: n}
+	mut k := []string{len: n}
+	mut v := []string{len: n}
+	mut o := []string{len: n}
+	mut f0 := []string{len: n}
+	mut f2 := []string{len: n}
+	mut bps := []string{len: n}
+	for i := 0; i < n; i++ {
+		bp := '${pfx}.transformer_blocks.${i}'
+		bps[i] = bp
+		q[i] = '${bp}.attn2.to_q'
+		k[i] = '${bp}.attn2.to_k'
+		v[i] = '${bp}.attn2.to_v'
+		o[i] = '${bp}.attn2.to_out'
+		f0[i] = '${bp}.ff.net.0'
+		f2[i] = '${bp}.ff.net.2'
+	}
+	return q, k, v, o, f0, f2, bps
+}
+
 fn sd_unet_spatial_transformer_forward(x []f32, ch int, h_in int, w_in int, context []f32, ctx_len int, tr &SdUnetSpatialTransformerWeights, cfg &SdUnetConfig, key_prefix string, adapters []SdUnetLoraAdapter, active_loras []LoraUnit) ![]f32 {
 	hw := h_in * w_in
 	normed := sd_unet_groupnorm_silu(x, ch, hw, &tr.norm, cfg.num_groups, cfg.norm_eps, false)!
@@ -639,37 +670,32 @@ fn sd_unet_spatial_transformer_forward(x []f32, ch int, h_in int, w_in int, cont
 		}
 	}
 	num_heads, head_dim := cfg.resolve_attn_heads_and_dim(ch)!
+	mut max_ff := 0
+	for blk in tr.blocks {
+		d := blk.ff_proj1.out_dim / 2
+		if d > max_ff { max_ff = d }
+	}
+	mut act := []f32{len: hw * max_ff}
+	bp_q, bp_k, bp_v, bp_o, bp_f0, bp_f2, bp_list := sd_unet_tr_block_keys(key_prefix, tr.blocks.len)
 	for bi, blk in tr.blocks {
-		bp := '${key_prefix}.transformer_blocks.${bi}'
 		// Self-attention
 		n1 := sd_unet_layernorm(seq, hw, ch, &blk.norm1, cfg.norm_eps)!
-		o1 := sd_unet_self_attn_with_tome(n1, hw, ch, &blk, num_heads, head_dim, bp, adapters,
-			active_loras, cfg.token_merge_ratio)!
-		for i := 0; i < seq.len; i++ {
-			seq[i] += o1[i]
-		}
+		o1 := sd_unet_self_attn_with_tome(n1, hw, ch, &blk, num_heads, head_dim, bp_list[bi], adapters, active_loras, cfg.token_merge_ratio)!
+		for i := 0; i < seq.len; i++ { seq[i] += o1[i] }
 
 		// Cross-attention
 		n2 := sd_unet_layernorm(seq, hw, ch, &blk.norm2, cfg.norm_eps)!
-		q2 := sd_unet_linear_forward(n2, &blk.attn2_q, hw, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.attn2.to_q'))!
-		k2 := sd_unet_linear_forward(context, &blk.attn2_k, ctx_len, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.attn2.to_k'))!
-		v2 := sd_unet_linear_forward(context, &blk.attn2_v, ctx_len, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.attn2.to_v'))!
+		q2 := sd_unet_linear_forward(n2, &blk.attn2_q, hw, sd_unet_collect_loras(adapters, active_loras, bp_q[bi]))!
+		k2 := sd_unet_linear_forward(context, &blk.attn2_k, ctx_len, sd_unet_collect_loras(adapters, active_loras, bp_k[bi]))!
+		v2 := sd_unet_linear_forward(context, &blk.attn2_v, ctx_len, sd_unet_collect_loras(adapters, active_loras, bp_v[bi]))!
 		a2 := sd_unet_mha(q2, k2, v2, hw, ctx_len, num_heads, head_dim)!
-		o2 := sd_unet_linear_forward(a2, &blk.attn2_o, hw, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.attn2.to_out'))!
-		for i := 0; i < seq.len; i++ {
-			seq[i] += o2[i]
-		}
+		o2 := sd_unet_linear_forward(a2, &blk.attn2_o, hw, sd_unet_collect_loras(adapters, active_loras, bp_o[bi]))!
+		for i := 0; i < seq.len; i++ { seq[i] += o2[i] }
 
 		// GEGLU feed-forward
 		n3 := sd_unet_layernorm(seq, hw, ch, &blk.norm3, cfg.norm_eps)!
-		vg := sd_unet_linear_forward(n3, &blk.ff_proj1, hw, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.ff.net.0'))!
+		vg := sd_unet_linear_forward(n3, &blk.ff_proj1, hw, sd_unet_collect_loras(adapters, active_loras, bp_f0[bi]))!
 		ff_dim := blk.ff_proj1.out_dim / 2
-		mut act := []f32{len: hw * ff_dim}
 		for r := 0; r < hw; r++ {
 			src := r * (2 * ff_dim)
 			dst := r * ff_dim
@@ -677,11 +703,8 @@ fn sd_unet_spatial_transformer_forward(x []f32, ch int, h_in int, w_in int, cont
 				act[dst + j] = vg[src + j] * sd_unet_gelu_f32(vg[src + ff_dim + j])
 			}
 		}
-		fo := sd_unet_linear_forward(act, &blk.ff_proj2, hw, sd_unet_collect_loras(adapters,
-			active_loras, '${bp}.ff.net.2'))!
-		for i := 0; i < seq.len; i++ {
-			seq[i] += fo[i]
-		}
+		fo := sd_unet_linear_forward(act[..hw * ff_dim], &blk.ff_proj2, hw, sd_unet_collect_loras(adapters, active_loras, bp_f2[bi]))!
+		for i := 0; i < seq.len; i++ { seq[i] += fo[i] }
 	}
 
 	// [hw, ch] -> NCHW [ch, hw]
@@ -793,15 +816,15 @@ pub fn classic_controlnet_forward(cfg &SdUnetConfig, cn &ClassicControlNet, late
 			h = sd_unet_resnet_forward(h, cur_h, cur_w, t_emb, &rn, cfg)!
 			if ji < blk.attentions.len {
 				h = sd_unet_spatial_transformer_forward(h, ch, cur_h, cur_w, context, ctx_len,
-					&blk.attentions[ji], cfg, 'ctrl.down_blocks.${li}.attentions.${ji}',
+					&blk.attentions[ji], cfg, sd_unet_attn_key('ctrl.down_blocks', li, ji),
 					[], [])!
 			}
-			raw_down << h.clone()
+			sd_unet_push_copy(mut raw_down, h)
 			raw_dims << [cur_h, cur_w]!
 		}
 		if blk.has_downsample {
 			h, cur_h, cur_w = sd_unet_conv2d_forward(h, cur_h, cur_w, &blk.downsample)!
-			raw_down << h.clone()
+			sd_unet_push_copy(mut raw_down, h)
 			raw_dims << [cur_h, cur_w]!
 		}
 	}
@@ -946,15 +969,15 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 			h = sd_unet_resnet_forward(h, cur_h, cur_w, t_emb, &rn, &pipe.cfg)!
 			if ji < blk.attentions.len {
 				h = sd_unet_spatial_transformer_forward(h, ch, cur_h, cur_w, context, ctx_len,
-					&blk.attentions[ji], &pipe.cfg, 'down_blocks.${li}.attentions.${ji}',
+					&blk.attentions[ji], &pipe.cfg, sd_unet_attn_key('down_blocks', li, ji),
 					pipe.lora_adapters, active_loras)!
 			}
-			down_res << h.clone()
+			sd_unet_push_copy(mut down_res, h)
 			down_dims << [cur_h, cur_w]!
 		}
 		if blk.has_downsample {
 			h, cur_h, cur_w = sd_unet_conv2d_forward(h, cur_h, cur_w, &blk.downsample)!
-			down_res << h.clone()
+			sd_unet_push_copy(mut down_res, h)
 			down_dims << [cur_h, cur_w]!
 		}
 	}
@@ -972,34 +995,28 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 	// Inject Classic Multi-ControlNet residuals onto down_res and mid output.
 	if control_units.len > 0 {
 		total_res := down_res.len + 1
+		mut res_slices := [][]f32{cap: control_units.len}
+		mut res_weights := []f32{cap: control_units.len}
 		for k := 0; k < down_res.len; k++ {
-			mut res_slices := [][]f32{}
-			mut res_weights := []f32{}
+			res_slices.clear()
+			res_weights.clear()
 			for ui, unit in control_units {
-				if cn_downs[ui].len <= k {
-					continue
-				}
-				eff := controlnet_effective_weight(&unit, step_frac, k, total_res)
+				if cn_downs[ui].len <= k { continue }
 				res_slices << cn_downs[ui][k]
-				res_weights << eff
+				res_weights << controlnet_effective_weight(&unit, step_frac, k, total_res)
 			}
 			if res_slices.len > 0 {
 				accumulate_control_residuals_f32(mut down_res[k], res_slices, res_weights)!
 			}
 		}
-		mut mid_slices := [][]f32{}
-		mut mid_weights := []f32{}
+		res_slices.clear()
+		res_weights.clear()
 		for ui, unit in control_units {
-			if cn_mids[ui].len == 0 {
-				continue
-			}
-			eff := controlnet_effective_weight(&unit, step_frac, total_res - 1, total_res)
-			mid_slices << cn_mids[ui]
-			mid_weights << eff
+			if cn_mids[ui].len == 0 { continue }
+			res_slices << cn_mids[ui]
+			res_weights << controlnet_effective_weight(&unit, step_frac, total_res - 1, total_res)
 		}
-		if mid_slices.len > 0 {
-			accumulate_control_residuals_f32(mut h, mid_slices, mid_weights)!
-		}
+		if res_slices.len > 0 { accumulate_control_residuals_f32(mut h, res_slices, res_weights)! }
 	}
 
 	// Up blocks with skip connections popped in reverse order.
@@ -1028,7 +1045,7 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 			cur_ch = out_ch
 			if ji < blk.attentions.len {
 				h = sd_unet_spatial_transformer_forward(h, cur_ch, cur_h, cur_w, context, ctx_len,
-					&blk.attentions[ji], &pipe.cfg, 'up_blocks.${ui}.attentions.${ji}',
+					&blk.attentions[ji], &pipe.cfg, sd_unet_attn_key('up_blocks', ui, ji),
 					pipe.lora_adapters, active_loras)!
 			}
 		}
@@ -1039,7 +1056,7 @@ pub fn sd_unet_forward(pipe &SdUnetPipeline, latent []f32, width int, height int
 			sd_next := down_dims.last()
 			up_raw := sd_unet_upsample_nearest_2x(h, cur_ch, cur_h, cur_w)
 			up, al_h, al_w := maybe_crop_upsample_f32_cpu(up_raw, 1, cur_ch, cur_h * 2,
-				cur_w * 2, sd_next[0], sd_next[1], 'sd_unet_forward.up.${ui}')!
+				cur_w * 2, sd_next[0], sd_next[1], 'sd_unet_forward.up')!
 			h, cur_h, cur_w = sd_unet_conv2d_forward(up, al_h, al_w, &blk.upsample)!
 		}
 	}
@@ -1171,81 +1188,75 @@ pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params &SdUnetDenoiseParams) 
 
 	mut steps_run := 0
 	mut ms_state := MultistepSolverState{}
-	mut prev_d := []f64{}
+	defer {
+		ms_state.reset()
+	}
+	empty_f64 := []f64{}
+	mut prev_d := []f64{len: latent.len}
+	mut has_prev_d := false
 	mut prev_sigma := 0.0
+	mut s64 := []f64{len: latent.len}
+	mut v1 := []f64{len: latent.len}
+	mut next64 := []f64{len: latent.len}
+	mut v2 := []f64{len: latent.len}
+	mut p64 := []f64{len: latent.len}
+	mut dn := []f64{len: latent.len}
 	for i := start_idx; i < params.steps; i++ {
 		step_frac := f32(i) / f32(params.steps)
 		sigma := sigmas[i]
 		sigma_next := sigmas[i + 1]
 		if params.sampler in [.heun, .dpmpp_2m, .unipc] {
-			mut s64 := []f64{len: latent.len}
-			for j, v in latent {
-				s64[j] = f64(v)
-			}
+			for j, v in latent { s64[j] = f64(v) }
 			pred_next32 := sd_unet_denoise_step_rescaled(pipe, latent, params.width, params.height,
 				f32(sigma), f32(sigma_next), params.cfg_scale, params.rescale_phi,
 				params.pos_context, params.pos_ctx_len, params.pos_pooled, params.neg_context,
 				params.neg_ctx_len, params.neg_pooled, params.micro_cond, params.lora_units,
-				params.control_units, params.control_hints, params.hint_h, params.hint_w,
-				step_frac)!
-			mut v1 := []f64{len: latent.len}
+				params.control_units, params.control_hints, params.hint_h, params.hint_w, step_frac)!
 			if sigma != sigma_next {
 				inv_dt := 1.0 / (sigma_next - sigma)
-				for j := 0; j < latent.len; j++ {
-					v1[j] = (f64(pred_next32[j]) - s64[j]) * inv_dt
-				}
+				for j := 0; j < latent.len; j++ { v1[j] = (f64(pred_next32[j]) - s64[j]) * inv_dt }
+			} else {
+				for j := 0; j < v1.len; j++ { v1[j] = 0.0 }
 			}
-			mut next64 := s64.clone()
+			copy(mut next64, s64)
 			match params.sampler {
 				.heun {
-					mut v2 := v1.clone()
+					copy(mut v2, v1)
 					if sigma_next > 0.0 {
 						c2 := sd_unet_forward(pipe, pred_next32, params.width, params.height,
 							f32(sigma_next), params.pos_context, params.pos_ctx_len,
 							params.pos_pooled, params.micro_cond, params.lora_units,
-							params.control_units, params.control_hints, params.hint_h,
-							params.hint_w, step_frac)!
-						for j, vv in c2 {
-							v2[j] = f64(vv)
-						}
+							params.control_units, params.control_hints, params.hint_h, params.hint_w, step_frac)!
+						for j, vv in c2 { v2[j] = f64(vv) }
 					}
 					next64 = heun_predictor_corrector_step_f64(s64, v1, v2, sigma, sigma_next)!
 				}
 				.dpmpp_2m {
 					x0 := convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
 					_ = ms_state.current_order()
-					next64 = ms_state.step_f64(s64, x0, 1.0, math.max(1e-6, sigma), 1.0,
-						sigma_next)!
+					next64 = ms_state.step_f64(s64, x0, 1.0, math.max(1e-6, sigma), 1.0, sigma_next)!
 				}
 				.unipc {
 					d0 := convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
-					mut dn := d0.clone()
+					copy(mut dn, d0)
 					if sigma_next > 0.0 {
 						c2 := sd_unet_forward(pipe, pred_next32, params.width, params.height,
 							f32(sigma_next), params.pos_context, params.pos_ctx_len,
 							params.pos_pooled, params.micro_cond, params.lora_units,
-							params.control_units, params.control_hints, params.hint_h,
-							params.hint_w, step_frac)!
-						mut v2 := []f64{len: c2.len}
-						for j, vv in c2 {
-							v2[j] = f64(vv)
-						}
-						mut p64 := []f64{len: pred_next32.len}
-						for j, pv in pred_next32 {
-							p64[j] = f64(pv)
-						}
+							params.control_units, params.control_hints, params.hint_h, params.hint_w, step_frac)!
+						for j, vv in c2 { v2[j] = f64(vv) }
+						for j, pv in pred_next32 { p64[j] = f64(pv) }
 						dn = convert_pred_to_x0_f64(p64, v2, sigma_next, .eps)!
 					}
-					next64 = unipc_corrector_step_f64(s64, d0, prev_d, dn, sigma, sigma_next,
-						prev_sigma)!
-					prev_d = d0.clone()
+					prev_arg := if has_prev_d { prev_d } else { empty_f64 }
+					next64 = unipc_corrector_step_f64(s64, d0, prev_arg, dn, sigma, sigma_next, prev_sigma)!
+					copy(mut prev_d, d0)
+					has_prev_d = true
 					prev_sigma = sigma
 				}
 				else {}
 			}
-			for j, nv in next64 {
-				latent[j] = f32(nv)
-			}
+			for j, nv in next64 { latent[j] = f32(nv) }
 		} else {
 			latent = sd_unet_denoise_step_rescaled(pipe, latent, params.width, params.height,
 				f32(sigma), f32(sigma_next), params.cfg_scale, params.rescale_phi,
@@ -1272,216 +1283,5 @@ pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params &SdUnetDenoiseParams) 
 		height:    params.height
 		sigmas:    sigmas
 		steps_run: steps_run
-	}
-}
-
-fn sd_unet_det_linear(seed u64, in_dim int, out_dim int, scale f32) SdUnetLinear {
-	raw := philox_randn_f32(seed, out_dim * in_dim)
-	mut w := []f32{len: raw.len}
-	std := scale / f32(math.sqrt(f64(in_dim)))
-	for i, v in raw {
-		w[i] = v * std
-	}
-	raw_b := philox_randn_f32(seed ^ u64(0x9e3779b97f4a7c15), out_dim)
-	mut b := []f32{len: out_dim}
-	for i, v in raw_b {
-		b[i] = v * scale * f32(0.05)
-	}
-	return SdUnetLinear{
-		weight:  w
-		bias:    b
-		in_dim:  in_dim
-		out_dim: out_dim
-	}
-}
-
-fn sd_unet_det_conv(seed u64, in_ch int, out_ch int, k int, stride int, pad int, scale f32) SdUnetConv2d {
-	fan_in := in_ch * k * k
-	raw := philox_randn_f32(seed, out_ch * fan_in)
-	mut w := []f32{len: raw.len}
-	if scale > 0.0 {
-		std := scale / f32(math.sqrt(f64(fan_in)))
-		for i, v in raw {
-			w[i] = v * std
-		}
-	}
-	mut b := []f32{len: out_ch}
-	if scale > 0.0 {
-		raw_b := philox_randn_f32(seed ^ u64(0x243f6a8885a308d3), out_ch)
-		for i, v in raw_b {
-			b[i] = v * scale * f32(0.05)
-		}
-	}
-	return SdUnetConv2d{
-		weight:   w
-		bias:     b
-		in_ch:    in_ch
-		out_ch:   out_ch
-		kh:       k
-		kw:       k
-		stride_h: stride
-		stride_w: stride
-		pad_h:    pad
-		pad_w:    pad
-	}
-}
-
-fn sd_unet_det_gn(ch int) SdUnetGroupNorm {
-	mut g := []f32{len: ch}
-	for i := 0; i < ch; i++ {
-		g[i] = 1.0
-	}
-	return SdUnetGroupNorm{
-		gamma: g
-		beta:  []f32{len: ch}
-	}
-}
-
-fn sd_unet_det_ln(dim int) SdUnetLayerNorm {
-	mut g := []f32{len: dim}
-	for i := 0; i < dim; i++ {
-		g[i] = 1.0
-	}
-	return SdUnetLayerNorm{
-		gamma: g
-		beta:  []f32{len: dim}
-	}
-}
-
-fn sd_unet_det_resnet(seed u64, in_ch int, out_ch int, time_dim int) SdUnetResnetWeights {
-	has_sc := in_ch != out_ch
-	return SdUnetResnetWeights{
-		in_ch:         in_ch
-		out_ch:        out_ch
-		norm1:         sd_unet_det_gn(in_ch)
-		conv1:         sd_unet_det_conv(seed + 1, in_ch, out_ch, 3, 1, 1, 0.5)
-		time_proj:     sd_unet_det_linear(seed + 2, time_dim, out_ch, 0.4)
-		norm2:         sd_unet_det_gn(out_ch)
-		conv2:         sd_unet_det_conv(seed + 3, out_ch, out_ch, 3, 1, 1, 0.5)
-		has_shortcut:  has_sc
-		conv_shortcut: if has_sc {
-			sd_unet_det_conv(seed + 4, in_ch, out_ch, 1, 1, 0, 0.5)
-		} else {
-			SdUnetConv2d{}
-		}
-	}
-}
-
-fn sd_unet_det_transformer(seed u64, ch int, ctx_dim int, depth int) SdUnetSpatialTransformerWeights {
-	mut blocks := []SdUnetTransformerBlockWeights{cap: depth}
-	for d := 0; d < depth; d++ {
-		bs := seed + u64((d + 1) * 31)
-		blocks << SdUnetTransformerBlockWeights{
-			norm1:    sd_unet_det_ln(ch)
-			attn1_q:  sd_unet_det_linear(bs + 1, ch, ch, 0.4)
-			attn1_k:  sd_unet_det_linear(bs + 2, ch, ch, 0.4)
-			attn1_v:  sd_unet_det_linear(bs + 3, ch, ch, 0.4)
-			attn1_o:  sd_unet_det_linear(bs + 4, ch, ch, 0.4)
-			norm2:    sd_unet_det_ln(ch)
-			attn2_q:  sd_unet_det_linear(bs + 5, ch, ch, 0.4)
-			attn2_k:  sd_unet_det_linear(bs + 6, ctx_dim, ch, 0.4)
-			attn2_v:  sd_unet_det_linear(bs + 7, ctx_dim, ch, 0.4)
-			attn2_o:  sd_unet_det_linear(bs + 8, ch, ch, 0.4)
-			norm3:    sd_unet_det_ln(ch)
-			ff_proj1: sd_unet_det_linear(bs + 9, ch, ch * 4, 0.4)
-			ff_proj2: sd_unet_det_linear(bs + 10, ch * 2, ch, 0.4)
-		}
-	}
-	return SdUnetSpatialTransformerWeights{
-		norm:     sd_unet_det_gn(ch)
-		proj_in:  sd_unet_det_conv(seed + 100, ch, ch, 1, 1, 0, 0.5)
-		blocks:   blocks
-		proj_out: sd_unet_det_conv(seed + 101, ch, ch, 1, 1, 0, 0.5)
-	}
-}
-
-fn sd_unet_det_encoder(cfg &SdUnetConfig, seed u64) (SdUnetConv2d, []SdUnetDownBlockWeights, SdUnetMidBlockWeights, []int) {
-	conv_in := sd_unet_det_conv(seed + 1, cfg.in_channels, cfg.block_channels[0], 3, 1, 1, 0.5)
-	mut cur_ch := cfg.block_channels[0]
-	mut down_blocks := []SdUnetDownBlockWeights{cap: cfg.block_channels.len}
-	mut res_chs := [cur_ch]
-	for li, out_ch in cfg.block_channels {
-		depth := cfg.transformer_depths[li]
-		mut resnets := []SdUnetResnetWeights{cap: cfg.layers_per_block}
-		mut attns := []SdUnetSpatialTransformerWeights{}
-		for ji := 0; ji < cfg.layers_per_block; ji++ {
-			bs := seed + u64((li + 1) * 1000 + ji * 200)
-			resnets << sd_unet_det_resnet(bs, cur_ch, out_ch, cfg.time_embed_dim)
-			cur_ch = out_ch
-			if depth > 0 {
-				attns << sd_unet_det_transformer(bs + 50, out_ch, cfg.context_dim, depth)
-			}
-			res_chs << cur_ch
-		}
-		has_ds := li < cfg.block_channels.len - 1
-		mut ds := SdUnetConv2d{}
-		if has_ds {
-			ds = sd_unet_det_conv(seed + u64((li + 1) * 1000 + 900), cur_ch, cur_ch, 3, 2, 1, 0.5)
-			res_chs << cur_ch
-		}
-		down_blocks << SdUnetDownBlockWeights{
-			resnets:        resnets
-			attentions:     attns
-			has_downsample: has_ds
-			downsample:     ds
-		}
-	}
-	mid_ch := cfg.block_channels[cfg.block_channels.len - 1]
-	mid_depth := cfg.resolved_mid_depth()
-	mid_has_attn := mid_depth > 0
-	mid_block := SdUnetMidBlockWeights{
-		resnet1:       sd_unet_det_resnet(seed + 50000, mid_ch, mid_ch, cfg.time_embed_dim)
-		has_attention: mid_has_attn
-		attention:     if mid_has_attn {
-			sd_unet_det_transformer(seed + 50500, mid_ch, cfg.context_dim, mid_depth)
-		} else {
-			SdUnetSpatialTransformerWeights{}
-		}
-		resnet2:       sd_unet_det_resnet(seed + 51000, mid_ch, mid_ch, cfg.time_embed_dim)
-	}
-	return conv_in, down_blocks, mid_block, res_chs
-}
-
-// init_classic_controlnet_deterministic builds a deterministic ClassicControlNet matching cfg.
-// hint_strides controls spatial downsampling of the [3, H_img, W_img] control hint map.
-// zero_conv_scale == 0.0 initializes all 1x1 output projections to exact zeros.
-pub fn init_classic_controlnet_deterministic(cfg &SdUnetConfig, name string, seed u64, hint_strides []int, zero_conv_scale f32) !ClassicControlNet {
-	cfg.validate()!
-	if name.trim_space().len == 0 {
-		return error('init_classic_controlnet_deterministic: name must not be empty')
-	}
-	if hint_strides.len == 0 {
-		return error('init_classic_controlnet_deterministic: hint_strides must not be empty')
-	}
-	conv_in, down_blocks, mid_block, res_chs := sd_unet_det_encoder(cfg, seed)
-	mut hint_convs := []SdUnetConv2d{cap: hint_strides.len}
-	mut cur_in := 3
-	for idx, st in hint_strides {
-		if st != 1 && st != 2 {
-			return error('init_classic_controlnet_deterministic: invalid stride ${st}')
-		}
-		out_c := if idx == hint_strides.len - 1 {
-			cfg.block_channels[0]
-		} else {
-			if cfg.block_channels[0] < 8 { cfg.block_channels[0] } else { 8 }
-		}
-		hint_convs << sd_unet_det_conv(seed + u64(90000 + idx * 13), cur_in, out_c, 3, st, 1, 0.5)
-		cur_in = out_c
-	}
-	mut down_zeros := []SdUnetConv2d{cap: res_chs.len}
-	for idx, ch in res_chs {
-		down_zeros << sd_unet_det_conv(seed + u64(95000 + idx * 7), ch, ch, 1, 1, 0,
-			zero_conv_scale)
-	}
-	mid_ch := cfg.block_channels[cfg.block_channels.len - 1]
-	mid_zero := sd_unet_det_conv(seed + 98000, mid_ch, mid_ch, 1, 1, 0, zero_conv_scale)
-	return ClassicControlNet{
-		name:             name
-		cond_embed_convs: hint_convs
-		conv_in:          conv_in
-		down_blocks:      down_blocks
-		mid_block:        mid_block
-		down_zero_convs:  down_zeros
-		mid_zero_conv:    mid_zero
 	}
 }

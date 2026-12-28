@@ -69,402 +69,7 @@ namespace {
 
 using namespace nc_proof;
 
-static std::vector<double> ref_dsa_sparse_attn(
-    const std::vector<half>& hq,
-    const std::vector<half>& hk,
-    const std::vector<half>& hv,
-    const std::vector<int32_t>& hidx,
-    int32_t rows,
-    int32_t kv_len,
-    int32_t q_heads,
-    int32_t kv_heads,
-    int32_t head_dim,
-    int32_t topk,
-    float sm_scale,
-    int32_t q_pos_offset) {
-    std::vector<double> ref(static_cast<size_t>(rows) * q_heads * head_dim, 0.0);
-    const int32_t group = q_heads / kv_heads;
-    std::vector<double> sc(topk);
-    for (int32_t r = 0; r < rows; ++r) {
-        const int32_t climit = q_pos_offset + r;
-        for (int32_t qh = 0; qh < q_heads; ++qh) {
-            const int32_t kvh = qh / group;
-            double mx = -1e300;
-            for (int32_t k = 0; k < topk; ++k) {
-                const int32_t pos = hidx[static_cast<size_t>(r) * topk + k];
-                if (pos < 0 || pos >= kv_len || pos > climit) {
-                    sc[k] = -1e300;
-                    continue;
-                }
-                double dot = 0.0;
-                const half* qp = hq.data() + (static_cast<size_t>(r) * q_heads + qh) * head_dim;
-                const half* kp = hk.data() + (static_cast<size_t>(pos) * kv_heads + kvh) * head_dim;
-                for (int32_t d = 0; d < head_dim; ++d) {
-                    dot += h_to_d(qp[d]) * h_to_d(kp[d]);
-                }
-                sc[k] = dot * static_cast<double>(sm_scale);
-                if (sc[k] > mx) mx = sc[k];
-            }
-            double sum = 0.0;
-            for (int32_t k = 0; k < topk; ++k) {
-                if (sc[k] > -1e200) {
-                    sc[k] = std::exp(sc[k] - mx);
-                    sum += sc[k];
-                } else {
-                    sc[k] = 0.0;
-                }
-            }
-            const double inv_sum = (sum > 0.0) ? (1.0 / sum) : 0.0;
-            for (int32_t d = 0; d < head_dim; ++d) {
-                double acc = 0.0;
-                for (int32_t k = 0; k < topk; ++k) {
-                    if (sc[k] > 0.0) {
-                        const int32_t pos = hidx[static_cast<size_t>(r) * topk + k];
-                        acc += sc[k] * h_to_d(hv[(static_cast<size_t>(pos) * kv_heads + kvh) * head_dim + d]);
-                    }
-                }
-                ref[(static_cast<size_t>(r) * q_heads + qh) * head_dim + d] = acc * inv_sum;
-            }
-        }
-    }
-    return ref;
-}
-
-static void test_dsa_sparse_attn_guards_and_misaligned() {
-    Rng rng(6006);
-    const int32_t rows = 2;
-    const int32_t kv_len = 64;
-    const int32_t topk = 16;
-    const int32_t q_heads = 8;
-    const int32_t kv_heads = 2;
-    const int32_t head_dim = 128;
-    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-
-    std::vector<half> hq(rows * q_heads * head_dim);
-    std::vector<half> hk(kv_len * kv_heads * head_dim);
-    std::vector<half> hv(kv_len * kv_heads * head_dim);
-    for (auto& v : hq) v = f32_to_h(rng.uniform(-0.8f, 0.8f));
-    for (auto& v : hk) v = f32_to_h(rng.uniform(-0.8f, 0.8f));
-    for (auto& v : hv) v = f32_to_h(rng.uniform(-0.8f, 0.8f));
-    std::vector<int32_t> hidx(rows * topk);
-    for (int32_t r = 0; r < rows; ++r) {
-        for (int32_t k = 0; k < topk; ++k) hidx[r * topk + k] = (r * 7 + k * 3) % kv_len;
-    }
-
-    // (a) Host API guard: kv_len > topk && idx_topk == nullptr
-    {
-        GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), gout(hq.size());
-        gq.upload(hq); gk.upload(hk); gv.upload(hv);
-        gout.poison_and_verify();
-        es_status_t st = es_nc_dsa_sparse_attn_f16(
-            gq.cptr(), gk.cptr(), gv.cptr(), nullptr, gout.ptr(),
-            rows, kv_len, q_heads, kv_heads, head_dim, topk, sm_scale, kv_len - rows, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        bool ok = (st == ES_ERR_INVALID_ARG) && gout.verify_poison_intact() &&
-                  gout.verify_canaries("dsa_null_host");
-        Err e;
-        e.max_abs = ok ? 0.0 : 1.0;
-        report("bug9_dsa_sparse_attn_null_topk_host", ok, e, 0.0, 0.0,
-               "[ES_ERR_INVALID_ARG, poison intact]");
-    }
-
-    // (b) Device-side guard in nc_dsa_sparse_attn_f16_impl via batched_dpos
-    {
-        GuardedBuf<half> gq(q_heads * head_dim), gk(hk.size()), gv(hv.size()), gout(q_heads * head_dim);
-        gq.upload(std::vector<half>(hq.begin(), hq.begin() + q_heads * head_dim));
-        gk.upload(hk); gv.upload(hv);
-        gout.poison_and_verify();
-        void* pk = gk.ptr();
-        void* pv = gv.ptr();
-        void** dpk = nullptr; void** dpv = nullptr;
-        CUDA_CHECK(cudaMalloc(&dpk, sizeof(void*)));
-        CUDA_CHECK(cudaMalloc(&dpv, sizeof(void*)));
-        CUDA_CHECK(cudaMemcpy(dpk, &pk, sizeof(void*), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(dpv, &pv, sizeof(void*), cudaMemcpyHostToDevice));
-        GuardedBuf<int32_t> gslot(1), gpos(1);
-        gslot.upload(std::vector<int32_t>{0});
-        gpos.upload(std::vector<int32_t>{kv_len - 1});
-
-        ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_f16(
-            gq.cptr(), dpk, dpv, nullptr, gout.ptr(),
-            gslot.cptr(), gpos.cptr(), 1, q_heads, kv_heads, head_dim, topk, sm_scale, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto got = gout.download();
-        std::vector<double> zref(q_heads * head_dim, 0.0);
-        Err e = compare_f16_vs_f64(got, zref);
-        bool cok = gout.verify_canaries("dsa_null_dev");
-        report("bug9_dsa_sparse_attn_null_topk_device", cok && !e.has_nan_inf && e.max_abs == 0.0,
-               e, 0.0, 0.0, "[zeroed cleanly, canary intact]");
-        CUDA_CHECK(cudaFree(dpk));
-        CUDA_CHECK(cudaFree(dpv));
-    }
-
-    // (c) 2-byte-shifted misaligned pointers vs aligned baseline & FP64 ref
-    {
-        GuardedBuf<half> gq_a(hq.size(), 0), gk_a(hk.size(), 0), gv_a(hv.size(), 0), go_a(hq.size(), 0);
-        GuardedBuf<half> gq_m(hq.size(), 2), gk_m(hk.size(), 2), gv_m(hv.size(), 2), go_m(hq.size(), 2);
-        GuardedBuf<int32_t> gidx(hidx.size());
-        gq_a.upload(hq); gk_a.upload(hk); gv_a.upload(hv); go_a.poison_and_verify();
-        gq_m.upload(hq); gk_m.upload(hk); gv_m.upload(hv); go_m.poison_and_verify();
-        gidx.upload(hidx);
-
-        ES_CHECK(es_nc_dsa_sparse_attn_f16(
-            gq_a.cptr(), gk_a.cptr(), gv_a.cptr(), gidx.cptr(), go_a.ptr(),
-            rows, kv_len, q_heads, kv_heads, head_dim, topk, sm_scale, kv_len - rows, nullptr));
-        ES_CHECK(es_nc_dsa_sparse_attn_f16(
-            gq_m.cptr(), gk_m.cptr(), gv_m.cptr(), gidx.cptr(), go_m.ptr(),
-            rows, kv_len, q_heads, kv_heads, head_dim, topk, sm_scale, kv_len - rows, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        auto oa = go_a.download();
-        auto om = go_m.download();
-        std::vector<double> oa_d(oa.size());
-        for (size_t i = 0; i < oa.size(); ++i) oa_d[i] = h_to_d(oa[i]);
-        Err e_par = compare_f16_vs_f64(om, oa_d);
-        auto ref = ref_dsa_sparse_attn(hq, hk, hv, hidx, rows, kv_len, q_heads, kv_heads,
-                                       head_dim, topk, sm_scale, kv_len - rows);
-        Err e_ref = compare_f16_vs_f64(om, ref);
-        bool cok = go_m.verify_canaries("dsa_misalign_out") && gq_m.verify_canaries("dsa_misalign_q");
-        char extra[96];
-        std::snprintf(extra, sizeof(extra), "[vs_aligned max_abs=%.4g]", e_par.max_abs);
-        report("bug16_dsa_sparse_attn_2B_misaligned",
-               cok && !e_ref.has_nan_inf && e_ref.max_abs <= 3e-3 && e_ref.rel_l2 <= 2e-3 &&
-                   e_par.max_abs <= 3e-3,
-               e_ref, 3e-3, 2e-3, extra);
-    }
-}
-
-static void test_dsa_sparse_attn_32h_topk2048(int32_t head_dim) {
-    Rng rng(6100u + static_cast<uint32_t>(head_dim));
-    const int32_t rows = 1;
-    const int32_t kv_len = 4096;  // > topk=2048 to exercise sparse gather path
-    const int32_t topk = 2048;
-    const int32_t q_heads = 32;
-    const int32_t kv_heads = 2;
-    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-
-    std::vector<half> hq(static_cast<size_t>(q_heads) * head_dim);
-    std::vector<half> hk(static_cast<size_t>(kv_len) * kv_heads * head_dim);
-    std::vector<half> hv(static_cast<size_t>(kv_len) * kv_heads * head_dim);
-    for (auto& v : hq) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-    for (auto& v : hk) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-    for (auto& v : hv) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-    std::vector<int32_t> hidx(topk);
-    for (int32_t k = 0; k < topk; ++k) {
-        hidx[k] = (k * 2) % kv_len;  // strided gather across full 4096 cache
-    }
-
-    auto ref = ref_dsa_sparse_attn(hq, hk, hv, hidx, rows, kv_len, q_heads, kv_heads,
-                                   head_dim, topk, sm_scale, kv_len - 1);
-
-    GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), gout(hq.size());
-    GuardedBuf<int32_t> gidx(hidx.size());
-    gq.upload(hq); gk.upload(hk); gv.upload(hv); gidx.upload(hidx);
-    gout.poison_and_verify();
-
-    ES_CHECK(es_nc_dsa_sparse_attn_f16(
-        gq.cptr(), gk.cptr(), gv.cptr(), gidx.cptr(), gout.ptr(),
-        rows, kv_len, q_heads, kv_heads, head_dim, topk, sm_scale, kv_len - 1, nullptr));
-    CUDA_CHECK(cudaDeviceSynchronize());
-    auto got = gout.download();
-    bool cok = gout.verify_canaries("dsa_32h_out");
-    Err e = compare_f16_vs_f64(got, ref);
-
-    // Minimum unique bytes moved (K + V fetched for topk indices across kv_heads + q + idx + out).
-    const double kv_unique_bytes = static_cast<double>(topk) * kv_heads * head_dim * 2.0 * 2.0;
-    const double io_bytes = static_cast<double>(q_heads * head_dim * 2) * 2.0 +
-                            static_cast<double>(topk) * 4.0;
-    const double min_bytes = kv_unique_bytes + io_bytes;
-    RooflineMetrics rm = measure_roofline(5, 50, min_bytes, [&]() {
-        ES_CHECK(es_nc_dsa_sparse_attn_f16(
-            gq.cptr(), gk.cptr(), gv.cptr(), gidx.cptr(), gout.ptr(),
-            rows, kv_len, q_heads, kv_heads, head_dim, topk, sm_scale, kv_len - 1, nullptr));
-    });
-
-    char name[64];
-    std::snprintf(name, sizeof(name), "dsa_sparse_attn_32h_topk2048_hd%d_roofline", head_dim);
-    char note[96];
-    std::snprintf(note, sizeof(note), "q=32,kv=2,kv_len=%d,topk=%d,hd=%d", kv_len, topk, head_dim);
-    report_roofline(name,
-                    cok && !e.has_nan_inf && e.max_abs <= 5e-3 && e.rel_l2 <= 3e-3,
-                    e, 5e-3, 3e-3, rm,
-                    "32-CTA sparse strided KV gather (2-8MB L2-hot)", note);
-    if (head_dim == 256) std::printf("BENCH nc_dsa_attn_32h_hd256_us %.4f\n", rm.ms * 1000.0);
-}
-
-static void test_dsa_indexer_topk_nan_ties_and_393k() {
-    Rng rng(9009);
-
-    // (a) Adversarial NaN rejection at N=4096, topk=64
-    {
-        const int32_t kv_len = 4096, topk = 64, h_idx = 4, d_idx = 128;
-        std::vector<half> hq(h_idx * d_idx), hk(static_cast<size_t>(kv_len) * d_idx), hw(h_idx);
-        for (auto& v : hq) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-        for (auto& v : hk) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-        for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
-        const int32_t nan_rows[4] = {0, 17, 255, 2048};
-        for (int32_t nr : nan_rows) hk[static_cast<size_t>(nr) * d_idx] = nan_h();
-
-        GuardedBuf<half> gq(hq.size()), gk(hk.size()), gw(hw.size());
-        GuardedBuf<int32_t> gout(topk);
-        gq.upload(hq); gk.upload(hk); gw.upload(hw);
-        gout.poison_and_verify();
-
-        ES_CHECK(es_nc_dsa_indexer_topk_f16(
-            gq.cptr(), gk.cptr(), gw.cptr(), gout.ptr(),
-            1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto got = gout.download();
-        int nan_hits = 0;
-        for (int32_t idx : got) {
-            for (int32_t nr : nan_rows) {
-                if (idx == nr) ++nan_hits;
-            }
-        }
-        Err e;
-        e.max_abs = static_cast<double>(nan_hits);
-        bool cok = gout.verify_canaries("dsa_topk_nan");
-        report("bug19_dsa_indexer_topk_rejects_nan", cok && nan_hits == 0, e, 0.0, 0.0,
-               "[N=4096, topk=64, NaN rows {0,17,255,2048}]");
-    }
-
-    // (b) Exact lowest-index tie-breaking across multi-CTA radix gather (all-zero & all-NaN)
-    {
-        const int32_t kv_len = 8192, topk = 2048, h_idx = 4, d_idx = 128;
-        std::vector<half> hq(h_idx * d_idx, f32_to_h(0.0f));
-        std::vector<half> hw(h_idx, f32_to_h(1.0f));
-        std::vector<half> hk_zero(static_cast<size_t>(kv_len) * d_idx, f32_to_h(0.0f));
-        std::vector<half> hk_nan(static_cast<size_t>(kv_len) * d_idx, nan_h());
-
-        GuardedBuf<half> gq(hq.size()), gk(hk_zero.size()), gw(hw.size());
-        GuardedBuf<int32_t> gout(topk);
-        gq.upload(hq); gw.upload(hw);
-
-        int32_t bad_zero = 0, bad_nan = 0;
-        gk.upload(hk_zero);
-        gout.poison_and_verify();
-        ES_CHECK(es_nc_dsa_indexer_topk_f16(
-            gq.cptr(), gk.cptr(), gw.cptr(), gout.ptr(),
-            1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto gz = gout.download();
-        for (int32_t i = 0; i < topk; ++i) {
-            if (gz[i] != i) ++bad_zero;
-        }
-        bool cok = gout.verify_canaries("dsa_topk_ties_zero");
-
-        gk.upload(hk_nan);
-        gout.poison_and_verify();
-        ES_CHECK(es_nc_dsa_indexer_topk_f16(
-            gq.cptr(), gk.cptr(), gw.cptr(), gout.ptr(),
-            1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto gn = gout.download();
-        for (int32_t i = 0; i < topk; ++i) {
-            if (gn[i] != i) ++bad_nan;
-        }
-        cok = cok && gout.verify_canaries("dsa_topk_ties_nan");
-
-        Err e;
-        e.max_abs = static_cast<double>(bad_zero + bad_nan);
-        char extra[96];
-        std::snprintf(extra, sizeof(extra), "[N=8192,topk=2048,bad_zero=%d,bad_nan=%d]", bad_zero, bad_nan);
-        report("bug19_dsa_indexer_topk_all_ties_and_all_nan",
-               cok && bad_zero == 0 && bad_nan == 0, e, 0.0, 0.0, extra);
-    }
-
-    // (c) FULL-SCALE dsa_indexer_topk at N=393,216, topk=2048, h_idx=4, d_idx=128
-    {
-        const int32_t kv_len = 393216;
-        const int32_t topk = 2048;
-        const int32_t h_idx = 4;
-        const int32_t d_idx = 128;
-
-        std::vector<half> hq(h_idx * d_idx), hw(h_idx);
-        for (auto& v : hq) v = f32_to_h(rng.uniform(-0.5f, 0.5f));
-        for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
-
-        std::vector<half> hk(static_cast<size_t>(kv_len) * d_idx);
-        const float w_scale = 1.0f / std::sqrt(static_cast<float>(h_idx * d_idx));
-        std::vector<std::pair<float, int32_t>> ref_scores(kv_len);
-        auto score_j = [&](int32_t j) {
-            float sc = 0.0f;
-            const half* kv = hk.data() + static_cast<size_t>(j) * d_idx;
-            for (int32_t h = 0; h < h_idx; ++h) {
-                float dot = 0.0f; const half* qv = hq.data() + h * d_idx;
-                for (int32_t d = 0; d < d_idx; ++d) dot += __half2float(kv[d]) * __half2float(qv[d]);
-                sc += (__half2float(hw[h]) * w_scale) * (dot > 0.0f ? dot : 0.0f);
-            }
-            ref_scores[j] = {sc, j};
-        };
-        if (g_quick_mode) {
-            parallel_for(kv_len, [&](int32_t j) {
-                Rng lrng(9009u ^ (static_cast<uint32_t>(j + 1) * 0x9E3779B9u));
-                half* kv = hk.data() + static_cast<size_t>(j) * d_idx;
-                for (int32_t d = 0; d < d_idx; ++d) kv[d] = f32_to_h(lrng.uniform(-0.25f, 0.25f));
-                score_j(j);
-            }, 8);
-        } else {
-            for (size_t i = 0; i < hk.size(); ++i) hk[i] = f32_to_h(rng.uniform(-0.25f, 0.25f));
-            for (int32_t j = 0; j < kv_len; ++j) score_j(j);
-        }
-        std::partial_sort(
-            ref_scores.begin(), ref_scores.begin() + topk, ref_scores.end(),
-            [](const auto& a, const auto& b) {
-                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-            });
-        std::vector<int32_t> ref_set(topk);
-        for (int32_t i = 0; i < topk; ++i) ref_set[i] = ref_scores[i].second;
-        std::sort(ref_set.begin(), ref_set.end());
-        const float thresh_score = ref_scores[topk - 1].first;
-
-        GuardedBuf<half> gq(hq.size()), gk(hk.size()), gw(hw.size());
-        GuardedBuf<int32_t> gout(topk);
-        gq.upload(hq); gk.upload(hk); gw.upload(hw);
-        gout.poison_and_verify();
-
-        ES_CHECK(es_nc_dsa_indexer_topk_f16(
-            gq.cptr(), gk.cptr(), gw.cptr(), gout.ptr(),
-            1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        auto got = gout.download();
-        bool cok = gout.verify_canaries("dsa_topk_393k");
-
-        int32_t exact_matches = 0;
-        std::vector<float> score_by_idx(kv_len);
-        for (const auto& p : ref_scores) score_by_idx[p.second] = p.first;
-        int32_t bad_non_tie = 0;
-        for (int32_t idx : got) {
-            if (idx < 0 || idx >= kv_len) {
-                ++bad_non_tie;
-                continue;
-            }
-            if (std::binary_search(ref_set.begin(), ref_set.end(), idx)) {
-                ++exact_matches;
-            } else if (std::fabs(score_by_idx[idx] - thresh_score) > 1e-3f) {
-                ++bad_non_tie;
-            }
-        }
-
-        const double min_bytes = static_cast<double>(kv_len) * d_idx * 2.0 +
-                                 static_cast<double>(kv_len) * 4.0 +
-                                 static_cast<double>(topk) * 4.0;
-        RooflineMetrics rm = measure_roofline(3, 20, min_bytes, [&]() {
-            ES_CHECK(es_nc_dsa_indexer_topk_f16(
-                gq.cptr(), gk.cptr(), gw.cptr(), gout.ptr(),
-                1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        });
-
-        Err e;
-        e.max_abs = static_cast<double>(bad_non_tie);
-        e.rel_l2 = 1.0 - static_cast<double>(exact_matches) / static_cast<double>(topk);
-        char note[64];
-        std::snprintf(note, sizeof(note), "match=%d/%d bad=%d", exact_matches, topk, bad_non_tie);
-        report_roofline("nc_dsa_indexer_topk_393216_parity_roofline",
-                        cok && bad_non_tie == 0, e, 0.0, 0.05, rm,
-                        "multi-CTA 11/11/10-bit radix select + 1-CTA bitonic sort", note);
-    }
-}
+#include "test_nc_proofs_dsa_helpers.cuh"
 
 static void test_dsa_sparse_attn_tc_prefill_1024(int32_t head_dim) {
     Rng rng(6500u + static_cast<uint32_t>(head_dim));
@@ -481,7 +86,9 @@ static void test_dsa_sparse_attn_tc_prefill_1024(int32_t head_dim) {
     for (auto& v : hv) v = f32_to_h(rng.uniform(-0.4f, 0.4f));
 
     GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), gout(hq.size());
-    gq.upload(hq); gk.upload(hk); gv.upload(hv);
+    gq.upload(hq);
+    gk.upload(hk);
+    gv.upload(hv);
     gout.poison_and_verify();
 
     ES_CHECK(es_nc_dsa_sparse_attn_f16(
@@ -565,9 +172,13 @@ static void test_dsa_kv_append_batched_dpos() {
         gkc[s]->poison_and_verify();
         gvc[s]->poison_and_verify();
         gic[s]->poison_and_verify();
-        pk[s] = gkc[s]->ptr(); pv[s] = gvc[s]->ptr(); pi[s] = gic[s]->ptr();
+        pk[s] = gkc[s]->ptr();
+        pv[s] = gvc[s]->ptr();
+        pi[s] = gic[s]->ptr();
     }
-    void** dpk = nullptr; void** dpv = nullptr; void** dpi = nullptr;
+    void** dpk = nullptr;
+    void** dpv = nullptr;
+    void** dpi = nullptr;
     CUDA_CHECK(cudaMalloc(&dpk, num_slots * sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dpv, num_slots * sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dpi, num_slots * sizeof(void*)));
@@ -582,7 +193,9 @@ static void test_dsa_kv_append_batched_dpos() {
 
     GuardedBuf<half> gki(hki.size()), gvi(hvi.size()), gii(hii.size());
     GuardedBuf<int32_t> gsl(batch), gpo(batch);
-    gki.upload(hki); gvi.upload(hvi); gii.upload(hii);
+    gki.upload(hki);
+    gvi.upload(hvi);
+    gii.upload(hii);
     gsl.upload(slot_ids); gpo.upload(positions);
 
     ES_CHECK(es_nc_dsa_kv_append_batched_dpos_f16(
@@ -640,7 +253,9 @@ static void test_dsa_kv_append_batched_dpos() {
                     "9.2KB scatter-append launch-bound",
                     "pos={0,127,OOB=128},sid=-1,null_idx_ok");
 
-    CUDA_CHECK(cudaFree(dpk)); CUDA_CHECK(cudaFree(dpv)); CUDA_CHECK(cudaFree(dpi));
+    CUDA_CHECK(cudaFree(dpk));
+    CUDA_CHECK(cudaFree(dpv));
+    CUDA_CHECK(cudaFree(dpi));
 }
 
 static void test_dsa_indexer_topk_batched_dpos() {
@@ -674,7 +289,10 @@ static void test_dsa_indexer_topk_batched_dpos() {
         for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
         GuardedBuf<half> gq(hq.size()), gw(hw.size());
         GuardedBuf<int32_t> gout(batch * topk), gsl(batch), gpo(batch);
-        gq.upload(hq); gw.upload(hw); gsl.upload(slot_ids); gpo.upload(positions);
+        gq.upload(hq);
+        gw.upload(hw);
+        gsl.upload(slot_ids);
+        gpo.upload(positions);
         gout.poison_and_verify();
 
         ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_f16(
@@ -786,7 +404,9 @@ static void test_dsa_indexer_topk_batched_dpos() {
         for (size_t i = 0; i < hw_f.size(); ++i) hw_f[i] = f32_to_h(rng.uniform(0.3f, 1.0f));
         GuardedBuf<half> gqf(hq_f.size()), gkf(hk_f.size()), gwf(hw_f.size());
         GuardedBuf<int32_t> goutf(fq * fk);
-        gqf.upload(hq_f); gkf.upload(hk_f); gwf.upload(hw_f);
+        gqf.upload(hq_f);
+        gkf.upload(hk_f);
+        gwf.upload(hw_f);
         goutf.poison_and_verify();
         ES_CHECK(es_nc_dsa_indexer_topk_f16(
             gqf.cptr(), gkf.cptr(), gwf.cptr(), goutf.ptr(),
@@ -811,7 +431,9 @@ static void test_dsa_indexer_topk_batched_dpos() {
         for (size_t i = 0; i < hw_s.size(); ++i) hw_s[i] = f32_to_h(0.35f + static_cast<float>(i % sh) * 0.17f);
         GuardedBuf<half> gqs(hq_s.size()), gks(hk_s.size()), gws(hw_s.size());
         GuardedBuf<int32_t> gouts_std(sq * sk), gouts_dpos(sq * sk), gsls(sq), gpos(sq);
-        gqs.upload(hq_s); gks.upload(hk_s); gws.upload(hw_s);
+        gqs.upload(hq_s);
+        gks.upload(hk_s);
+        gws.upload(hw_s);
         gsls.upload(std::vector<int32_t>{0, 0});
         gpos.upload(std::vector<int32_t>{sqoff, sqoff + 1});
         gouts_std.poison_and_verify();
@@ -883,7 +505,10 @@ static void test_dsa_indexer_topk_batched_dpos() {
         }
         GuardedBuf<half> gqp(hqp.size()), gwp(hwp.size());
         GuardedBuf<int32_t> gslp(pb), gpop(pb), got_bat(pb * pk), got_ref(pb * pk);
-        gqp.upload(hqp); gwp.upload(hwp); gslp.upload(psids); gpop.upload(ppos);
+        gqp.upload(hqp);
+        gwp.upload(hwp);
+        gslp.upload(psids);
+        gpop.upload(ppos);
         const int32_t kPoisonBf00 = static_cast<int32_t>(0xbf000000u);
         got_bat.upload(std::vector<int32_t>(pb * pk, kPoisonBf00));
         got_ref.upload(std::vector<int32_t>(pb * pk, kPoisonBf00));
@@ -1200,7 +825,9 @@ static void test_dsa_4k_prefill_preserves_decode_graph() {
     for (size_t i = 0; i < hq_pre.size(); ++i) hq_pre[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i % 13) - 6) * 0.05f);
     for (size_t i = 0; i < hw_pre.size(); ++i) hw_pre[i] = f32_to_h(0.25f + static_cast<float>(i % kHIdx) * 0.1f);
     GuardedBuf<half> gq_pre(hq_pre.size()), gw_pre(hw_pre.size()); GuardedBuf<int32_t> gout_pre(static_cast<size_t>(kPrefillSeq) * kTopk);
-    gq_pre.upload(hq_pre); gw_pre.upload(hw_pre); gout_pre.poison_and_verify();
+    gq_pre.upload(hq_pre);
+    gw_pre.upload(hw_pre);
+    gout_pre.poison_and_verify();
     if (es_nc_dsa_indexer_topk_f16(gq_pre.cptr(), gk_slots[0]->cptr(), gw_pre.cptr(), gout_pre.ptr(), kPrefillSeq, kPrefillSeq, 0, kHIdx, kDIdx, kTopk, nullptr) != ES_OK) ++bad_rc;
     CUDA_CHECK(cudaDeviceSynchronize()); ok = ok && gout_pre.verify_canaries("dsa_4k_prefill_out");
     GuardedBuf<int32_t> gout_grow(static_cast<size_t>(kGrowBsz) * kTopk); gout_grow.poison_and_verify();
@@ -1245,14 +872,27 @@ static void test_dsa_fp8_poison_and_kv_append() {
     for (auto& v : hk) v = f32_to_h(rng.uniform(-2.0f, 2.0f));
     for (auto& v : hv) v = f32_to_h(rng.uniform(-2.0f, 2.0f));
     for (auto& v : hi) v = f32_to_h(rng.uniform(-1.0f, 1.0f));
-    hk[0] = f32_to_h(0.0f); hk[1] = f32_to_h(1e-4f); hk[2] = f32_to_h(500.0f); hk[3] = nan_h();
+    hk[0] = f32_to_h(0.0f);
+    hk[1] = f32_to_h(1e-4f);
+    hk[2] = f32_to_h(500.0f);
+    hk[3] = nan_h();
     for (int32_t d = 0; d < hd; ++d) hv[hd + d] = f32_to_h(0.0f);
     std::vector<uint8_t> rk, rv, ri; std::vector<float> rks, rvs, ris;
-    quant_host_fp8(hk, batch * kv_h, hd, rk, rks); quant_host_fp8(hv, batch * kv_h, hd, rv, rvs); quant_host_fp8(hi, batch, idx_d, ri, ris);
-    GuardedBuf<half> gki(hk.size()), gvi(hv.size()), gii(hi.size()); gki.upload(hk); gvi.upload(hv); gii.upload(hi);
+    quant_host_fp8(hk, batch * kv_h, hd, rk, rks);
+    quant_host_fp8(hv, batch * kv_h, hd, rv, rvs);
+    quant_host_fp8(hi, batch, idx_d, ri, ris);
+    GuardedBuf<half> gki(hk.size()), gvi(hv.size()), gii(hi.size());
+    gki.upload(hk);
+    gvi.upload(hv);
+    gii.upload(hi);
     GuardedBuf<uint8_t> gk8(cap * kv_h * hd), gv8(cap * kv_h * hd), gi8(cap * idx_d);
     GuardedBuf<float> gks(cap * kv_h), gvs(cap * kv_h), gis(cap);
-    gk8.poison_and_verify(); gv8.poison_and_verify(); gi8.poison_and_verify(); gks.poison_and_verify(); gvs.poison_and_verify(); gis.poison_and_verify();
+    gk8.poison_and_verify();
+    gv8.poison_and_verify();
+    gi8.poison_and_verify();
+    gks.poison_and_verify();
+    gvs.poison_and_verify();
+    gis.poison_and_verify();
     es_status_t st_oob = es_nc_dsa_kv_quant_append_fp8(gki.cptr(), gvi.cptr(), gii.cptr(), gk8.ptr(), gks.ptr(), gv8.ptr(), gvs.ptr(), gi8.ptr(), gis.ptr(), batch, cap - 1, kv_h, hd, idx_d, cap, nullptr);
     ES_CHECK(es_nc_dsa_kv_quant_append_fp8(gki.cptr(), gvi.cptr(), gii.cptr(), gk8.ptr(), gks.ptr(), gv8.ptr(), gvs.ptr(), gi8.ptr(), gis.ptr(), batch, 4, kv_h, hd, idx_d, cap, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1270,28 +910,55 @@ static void test_dsa_fp8_poison_and_kv_append() {
     std::vector<std::unique_ptr<GuardedBuf<uint8_t>>> sk8, sv8, si8; std::vector<std::unique_ptr<GuardedBuf<float>>> sks, svs, sis;
     std::vector<void*> pk8(nslots), pv8(nslots), pi8(nslots); std::vector<float*> pks(nslots), pvs(nslots), pis(nslots);
     for (int32_t s = 0; s < nslots; ++s) {
-        sk8.emplace_back(new GuardedBuf<uint8_t>(cap * kv_h * hd)); sk8[s]->poison_and_verify(1); pk8[s] = sk8[s]->ptr();
-        sv8.emplace_back(new GuardedBuf<uint8_t>(cap * kv_h * hd)); sv8[s]->poison_and_verify(2); pv8[s] = sv8[s]->ptr();
-        si8.emplace_back(new GuardedBuf<uint8_t>(cap * idx_d));     si8[s]->poison_and_verify(3); pi8[s] = si8[s]->ptr();
-        sks.emplace_back(new GuardedBuf<float>(cap * kv_h));        sks[s]->poison_and_verify(1); pks[s] = sks[s]->ptr();
-        svs.emplace_back(new GuardedBuf<float>(cap * kv_h));        svs[s]->poison_and_verify(2); pvs[s] = svs[s]->ptr();
-        sis.emplace_back(new GuardedBuf<float>(cap));               sis[s]->poison_and_verify(3); pis[s] = sis[s]->ptr();
+        sk8.emplace_back(new GuardedBuf<uint8_t>(cap * kv_h * hd));
+        sk8[s]->poison_and_verify(1);
+        pk8[s] = sk8[s]->ptr();
+        sv8.emplace_back(new GuardedBuf<uint8_t>(cap * kv_h * hd));
+        sv8[s]->poison_and_verify(2);
+        pv8[s] = sv8[s]->ptr();
+        si8.emplace_back(new GuardedBuf<uint8_t>(cap * idx_d));
+        si8[s]->poison_and_verify(3);
+        pi8[s] = si8[s]->ptr();
+        sks.emplace_back(new GuardedBuf<float>(cap * kv_h));
+        sks[s]->poison_and_verify(1);
+        pks[s] = sks[s]->ptr();
+        svs.emplace_back(new GuardedBuf<float>(cap * kv_h));
+        svs[s]->poison_and_verify(2);
+        pvs[s] = svs[s]->ptr();
+        sis.emplace_back(new GuardedBuf<float>(cap));
+        sis[s]->poison_and_verify(3);
+        pis[s] = sis[s]->ptr();
     }
-    auto upload_ptrs = [](auto& v) { using P = typename std::decay_t<decltype(v)>::value_type; P* dp = nullptr; CUDA_CHECK(cudaMalloc(&dp, v.size() * sizeof(P))); CUDA_CHECK(cudaMemcpy(dp, v.data(), v.size() * sizeof(P), cudaMemcpyHostToDevice)); return dp; };
+    auto upload_ptrs = [](auto& v) {
+        using P = typename std::decay_t<decltype(v)>::value_type;
+        P* dp = nullptr;
+        CUDA_CHECK(cudaMalloc(&dp, v.size() * sizeof(P)));
+        CUDA_CHECK(cudaMemcpy(dp, v.data(), v.size() * sizeof(P), cudaMemcpyHostToDevice));
+        return dp;
+    };
     auto dpk8 = upload_ptrs(pk8), dpv8 = upload_ptrs(pv8), dpi8 = upload_ptrs(pi8); auto dpks = upload_ptrs(pks), dpvs = upload_ptrs(pvs), dpis = upload_ptrs(pis);
-    GuardedBuf<int32_t> gsl(batch), gpo(batch); gsl.upload(std::vector<int32_t>{2, 0, -1, 1}); gpo.upload(std::vector<int32_t>{0, cap - 1, 5, cap});
+    GuardedBuf<int32_t> gsl(batch), gpo(batch);
+    gsl.upload(std::vector<int32_t>{2, 0, -1, 1});
+    gpo.upload(std::vector<int32_t>{0, cap - 1, 5, cap});
     ES_CHECK(es_nc_dsa_kv_append_batched_dpos_fp8(gki.cptr(), gvi.cptr(), gii.cptr(), dpk8, dpks, dpv8, dpvs, dpi8, dpis, gsl.cptr(), gpo.cptr(), batch, kv_h, hd, idx_d, cap, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     bool dpos_ok = sk8[1]->verify_poison_intact(1) && sv8[1]->verify_poison_intact(2) && si8[1]->verify_poison_intact(3) && sks[1]->verify_poison_intact(1) && svs[1]->verify_poison_intact(2) && sis[1]->verify_poison_intact(3);
     auto s2k = sk8[2]->download(), s0v = sv8[0]->download();
     dpos_ok = dpos_ok && (std::memcmp(&s2k[0], &rk[0], kv_h * hd) == 0) && (std::memcmp(&s0v[(cap - 1) * kv_h * hd], &rv[kv_h * hd], kv_h * hd) == 0);
     for (int32_t s = 0; s < nslots; ++s) cok = cok && sk8[s]->verify_canaries("bdpos_k8") && sv8[s]->verify_canaries("bdpos_v8") && si8[s]->verify_canaries("bdpos_i8");
-    CUDA_CHECK(cudaFree(dpk8)); CUDA_CHECK(cudaFree(dpv8)); CUDA_CHECK(cudaFree(dpi8)); CUDA_CHECK(cudaFree(dpks)); CUDA_CHECK(cudaFree(dpvs)); CUDA_CHECK(cudaFree(dpis));
+    CUDA_CHECK(cudaFree(dpk8));
+    CUDA_CHECK(cudaFree(dpv8));
+    CUDA_CHECK(cudaFree(dpi8));
+    CUDA_CHECK(cudaFree(dpks));
+    CUDA_CHECK(cudaFree(dpvs));
+    CUDA_CHECK(cudaFree(dpis));
     Err e; e.max_abs = static_cast<double>(bad_q + (u_ok ? 0 : 1) + (dpos_ok ? 0 : 1) + (st_oob == ES_ERR_INVALID_ARG ? 0 : 1));
     report("w7a_fp8_poison_and_kv_append_dpos", cok && u_ok && dpos_ok && bad_q == 0 && st_oob == ES_ERR_INVALID_ARG, e, 0.0, 0.0, "[u8_poison+sab, bit-exact quant, NaN->0, OOB/sid=-1 intact]");
 }
 static void test_dsa_mqa_and_fp8_attn_proofs() {
-    Rng rng(7201); const int32_t q_h = 16, kv_h = 1, hd = 256, topk = 2048; const float sm_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    Rng rng(7201);
+    const int32_t q_h = 16, kv_h = 1, hd = 256, topk = 2048;
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(hd));
     {
         const int32_t rows = 4096, kv_len = 4096;
         std::vector<half> hq(static_cast<size_t>(rows) * q_h * hd), hk(static_cast<size_t>(kv_len) * hd), hv(static_cast<size_t>(kv_len) * hd);
@@ -1300,14 +967,30 @@ static void test_dsa_mqa_and_fp8_attn_proofs() {
         for (auto& v : hv) v = f32_to_h(rng.uniform(-0.3f, 0.3f));
         std::vector<int32_t> hidx(static_cast<size_t>(rows) * topk, -1);
         for (int32_t r = 0; r < rows; ++r) for (int32_t j = 0, n = std::min(r + 1, topk); j < n; ++j) hidx[static_cast<size_t>(r) * topk + j] = (r < topk) ? j : ((r - topk + j) % (r + 1));
-        std::vector<uint8_t> hk8, hv8; std::vector<float> hks, hvs; quant_host_fp8(hk, kv_len, hd, hk8, hks); quant_host_fp8(hv, kv_len, hd, hv8, hvs);
+        std::vector<uint8_t> hk8, hv8;
+        std::vector<float> hks, hvs;
+        quant_host_fp8(hk, kv_len, hd, hk8, hks);
+        quant_host_fp8(hv, kv_len, hd, hv8, hvs);
         GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), go16(hq.size()), go8(hq.size());
-        GuardedBuf<uint8_t> gk8(hk8.size()), gv8(hv8.size()); GuardedBuf<float> gks(hks.size()), gvs(hvs.size()); GuardedBuf<int32_t> gidx(hidx.size());
-        gq.upload(hq); gk.upload(hk); gv.upload(hv); gk8.upload(hk8); gv8.upload(hv8); gks.upload(hks); gvs.upload(hvs); gidx.upload(hidx); go16.poison_and_verify(); go8.poison_and_verify();
+        GuardedBuf<uint8_t> gk8(hk8.size()), gv8(hv8.size());
+        GuardedBuf<float> gks(hks.size()), gvs(hvs.size());
+        GuardedBuf<int32_t> gidx(hidx.size());
+        gq.upload(hq);
+        gk.upload(hk);
+        gv.upload(hv);
+        gk8.upload(hk8);
+        gv8.upload(hv8);
+        gks.upload(hks);
+        gvs.upload(hvs);
+        gidx.upload(hidx);
+        go16.poison_and_verify();
+        go8.poison_and_verify();
         ES_CHECK(es_nc_dsa_sparse_attn_f16(gq.cptr(), gk.cptr(), gv.cptr(), gidx.cptr(), go16.ptr(), rows, kv_len, q_h, kv_h, hd, topk, sm_scale, 0, nullptr));
         ES_CHECK(es_nc_dsa_sparse_attn_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gv8.cptr(), gvs.cptr(), gidx.cptr(), go8.ptr(), rows, kv_len, q_h, kv_h, hd, topk, sm_scale, 0, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
-        auto o16 = go16.download(), o8 = go8.download(); std::vector<half> s16, s8; std::vector<double> ref;
+        auto o16 = go16.download(), o8 = go8.download();
+        std::vector<half> s16, s8;
+        std::vector<double> ref;
         for (int32_t r : {0, 15, 2047, 2048, 4095}) {
             std::vector<half> qr(hq.begin() + static_cast<size_t>(r) * q_h * hd, hq.begin() + static_cast<size_t>(r + 1) * q_h * hd);
             std::vector<int32_t> ir(hidx.begin() + static_cast<size_t>(r) * topk, hidx.begin() + static_cast<size_t>(r + 1) * topk);
@@ -1326,14 +1009,33 @@ static void test_dsa_mqa_and_fp8_attn_proofs() {
     for (int32_t kv_len : {24576, 393216}) {
         std::vector<half> hq(q_h * hd), hk(static_cast<size_t>(kv_len) * hd), hv(static_cast<size_t>(kv_len) * hd);
         for (auto& v : hq) v = f32_to_h(rng.uniform(-0.35f, 0.35f));
-        auto fill_kv = [&](int32_t r) { const size_t base = static_cast<size_t>(r) * hd; for (int32_t d = 0; d < hd; ++d) { const size_t i = base + d; hk[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 7 % 29) - 14) * 0.02f); hv[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 11 % 31) - 15) * 0.02f); } };
+        auto fill_kv = [&](int32_t r) {
+            const size_t base = static_cast<size_t>(r) * hd;
+            for (int32_t d = 0; d < hd; ++d) {
+                const size_t i = base + d;
+                hk[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 7 % 29) - 14) * 0.02f);
+                hv[i] = f32_to_h(static_cast<float>(static_cast<int32_t>(i * 11 % 31) - 15) * 0.02f);
+            }
+        };
         if (g_quick_mode) parallel_for(kv_len, fill_kv, 8);
         else for (int32_t r = 0; r < kv_len; ++r) fill_kv(r);
         std::vector<int32_t> hidx(topk); for (int32_t j = 0; j < topk; ++j) hidx[j] = (j * (kv_len / topk)) % kv_len;
-        std::vector<uint8_t> hk8, hv8; std::vector<float> hks, hvs; quant_host_fp8(hk, kv_len, hd, hk8, hks); quant_host_fp8(hv, kv_len, hd, hv8, hvs);
+        std::vector<uint8_t> hk8, hv8;
+        std::vector<float> hks, hvs;
+        quant_host_fp8(hk, kv_len, hd, hk8, hks);
+        quant_host_fp8(hv, kv_len, hd, hv8, hvs);
         GuardedBuf<half> gq(hq.size()), gk(hk.size()), gv(hv.size()), go16(hq.size()), go8(hq.size());
-        GuardedBuf<uint8_t> gk8(hk8.size()), gv8(hv8.size()); GuardedBuf<float> gks(hks.size()), gvs(hvs.size()); GuardedBuf<int32_t> gidx(hidx.size());
-        gq.upload(hq); gk.upload(hk); gv.upload(hv); gk8.upload(hk8); gv8.upload(hv8); gks.upload(hks); gvs.upload(hvs); gidx.upload(hidx);
+        GuardedBuf<uint8_t> gk8(hk8.size()), gv8(hv8.size());
+        GuardedBuf<float> gks(hks.size()), gvs(hvs.size());
+        GuardedBuf<int32_t> gidx(hidx.size());
+        gq.upload(hq);
+        gk.upload(hk);
+        gv.upload(hv);
+        gk8.upload(hk8);
+        gv8.upload(hv8);
+        gks.upload(hks);
+        gvs.upload(hvs);
+        gidx.upload(hidx);
         ES_CHECK(es_nc_dsa_sparse_attn_f16(gq.cptr(), gk.cptr(), gv.cptr(), gidx.cptr(), go16.ptr(), 1, kv_len, q_h, kv_h, hd, topk, sm_scale, kv_len - 1, nullptr));
         ES_CHECK(es_nc_dsa_sparse_attn_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gv8.cptr(), gvs.cptr(), gidx.cptr(), go8.ptr(), 1, kv_len, q_h, kv_h, hd, topk, sm_scale, kv_len - 1, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -1341,21 +1043,34 @@ static void test_dsa_mqa_and_fp8_attn_proofs() {
         Err e16 = compare_f16_vs_f64(go16.download(), ref), e8 = compare_f16_vs_f64(go8.download(), ref);
         RooflineMetrics rm16 = measure_roofline(5, 30, static_cast<double>(topk) * hd * 4.0, [&]() { ES_CHECK(es_nc_dsa_sparse_attn_f16(gq.cptr(), gk.cptr(), gv.cptr(), gidx.cptr(), go16.ptr(), 1, kv_len, q_h, kv_h, hd, topk, sm_scale, kv_len - 1, nullptr)); });
         RooflineMetrics rm8 = measure_roofline(5, 30, static_cast<double>(topk) * (hd * 2.0 + 8.0), [&]() { ES_CHECK(es_nc_dsa_sparse_attn_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gv8.cptr(), gvs.cptr(), gidx.cptr(), go8.ptr(), 1, kv_len, q_h, kv_h, hd, topk, sm_scale, kv_len - 1, nullptr)); });
-        char n16[64], n8[64]; std::snprintf(n16, sizeof(n16), "w7a_mqa_tc_dec_%dk_f16_hd256", kv_len / 1024); std::snprintf(n8, sizeof(n8), "w7a_mqa_tc_dec_%dk_fp8_hd256", kv_len / 1024);
+        char n16[64], n8[64];
+        std::snprintf(n16, sizeof(n16), "w7a_mqa_tc_dec_%dk_f16_hd256", kv_len / 1024);
+        std::snprintf(n8, sizeof(n8), "w7a_mqa_tc_dec_%dk_fp8_hd256", kv_len / 1024);
         report_roofline(n16, !e16.has_nan_inf && e16.max_abs <= 5e-3 && e16.rel_l2 <= 3e-3, e16, 5e-3, 3e-3, rm16, "MQA16 Split-KV FP16 decode", "q=16,kv=1,topk=2048");
         report_roofline(n8, !e8.has_nan_inf && e8.max_abs <= 5e-2 && e8.rel_l2 <= 4e-2, e8, 5e-2, 4e-2, rm8, "MQA16 Split-KV FP8 decode", "q=16,kv=1,topk=2048");
     }
     {
         const int32_t kv_len = 64, tk = 64;
-        std::vector<float> hks(kv_len, 1.0f), hvs(kv_len, 1e-20f); hvs[5] = 1000.0f; hks[7] = hvs[7] = std::numeric_limits<float>::quiet_NaN();
-        GuardedBuf<half> gq(q_h * hd), go(q_h * hd); GuardedBuf<uint8_t> gk8(kv_len * hd), gv8(kv_len * hd); GuardedBuf<float> gks(kv_len), gvs(kv_len);
+        std::vector<float> hks(kv_len, 1.0f), hvs(kv_len, 1e-20f);
+        hvs[5] = 1000.0f;
+        hks[7] = hvs[7] = std::numeric_limits<float>::quiet_NaN();
+        GuardedBuf<half> gq(q_h * hd), go(q_h * hd);
+        GuardedBuf<uint8_t> gk8(kv_len * hd), gv8(kv_len * hd);
+        GuardedBuf<float> gks(kv_len), gvs(kv_len);
         gq.upload(std::vector<half>(q_h * hd, f32_to_h(0.1f))); gk8.upload(std::vector<uint8_t>(kv_len * hd, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(1.0f)));
-        gv8.upload(std::vector<uint8_t>(kv_len * hd, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(1.0f))); gks.upload(hks); gvs.upload(hvs); go.poison_and_verify();
+        gv8.upload(std::vector<uint8_t>(kv_len * hd, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(1.0f)));
+        gks.upload(hks);
+        gvs.upload(hvs);
+        go.poison_and_verify();
         bool ok_null = (es_nc_dsa_sparse_attn_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gv8.cptr(), gvs.cptr(), nullptr, go.ptr(), 1, kv_len, q_h, kv_h, hd, 16, sm_scale, kv_len - 1, nullptr) == ES_ERR_INVALID_ARG) && go.verify_poison_intact();
         ES_CHECK(es_nc_dsa_sparse_attn_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gv8.cptr(), gvs.cptr(), nullptr, go.ptr(), 1, kv_len, q_h, kv_h, hd, tk, sm_scale, kv_len - 1, nullptr));
-        GuardedBuf<half> gqs(8 * 96, 2), gos(8 * 96, 2); GuardedBuf<uint8_t> gks8(16 * 2 * 96, 1), gvs8(16 * 2 * 96, 1); GuardedBuf<float> gkss(32), gvss(32);
+        GuardedBuf<half> gqs(8 * 96, 2), gos(8 * 96, 2);
+        GuardedBuf<uint8_t> gks8(16 * 2 * 96, 1), gvs8(16 * 2 * 96, 1);
+        GuardedBuf<float> gkss(32), gvss(32);
         gqs.upload(std::vector<half>(8 * 96, f32_to_h(0.1f))); gks8.upload(std::vector<uint8_t>(16 * 2 * 96, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(1.0f)));
-        gvs8.upload(std::vector<uint8_t>(16 * 2 * 96, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(0.5f))); gkss.upload(std::vector<float>(32, 1.0f)); gvss.upload(std::vector<float>(32, 1.0f));
+        gvs8.upload(std::vector<uint8_t>(16 * 2 * 96, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(0.5f)));
+        gkss.upload(std::vector<float>(32, 1.0f));
+        gvss.upload(std::vector<float>(32, 1.0f));
         ES_CHECK(es_nc_dsa_sparse_attn_fp8(gqs.cptr(), gks8.cptr(), gkss.cptr(), gvs8.cptr(), gvss.cptr(), nullptr, gos.ptr(), 1, 16, 8, 2, 96, 16, 1.0f / std::sqrt(96.0f), 15, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
         bool finite_sc = true, finite_out = true;
@@ -1373,11 +1088,22 @@ static void test_dsa_fp8_indexer_4k_h16_and_393k() {
         for (auto& v : hq) v = f32_to_h(rng.uniform(-0.35f, 0.35f));
         for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
         for (auto& v : hk) v = f32_to_h(rng.uniform(-0.35f, 0.35f));
-        std::vector<uint8_t> hk8; std::vector<float> hks; quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
-        GuardedBuf<half> gq(hq.size()), gw(hw.size()); GuardedBuf<uint8_t> gk8(hk8.size()); GuardedBuf<float> gks(hks.size()); GuardedBuf<int32_t> gout(static_cast<size_t>(rows) * topk);
-        gq.upload(hq); gw.upload(hw); gk8.upload(hk8); gks.upload(hks); gout.poison_and_verify();
+        std::vector<uint8_t> hk8;
+        std::vector<float> hks;
+        quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
+        GuardedBuf<half> gq(hq.size()), gw(hw.size());
+        GuardedBuf<uint8_t> gk8(hk8.size());
+        GuardedBuf<float> gks(hks.size());
+        GuardedBuf<int32_t> gout(static_cast<size_t>(rows) * topk);
+        gq.upload(hq);
+        gw.upload(hw);
+        gk8.upload(hk8);
+        gks.upload(hks);
+        gout.poison_and_verify();
         ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), gout.ptr(), rows, kv_len, 0, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize()); auto got = gout.download(); int32_t bad_pfx = 0, bad_hi = 0;
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto got = gout.download();
+        int32_t bad_pfx = 0, bad_hi = 0;
         for (int32_t r : {0, 17, 2047}) for (int32_t i = 0; i < topk; ++i) if (got[static_cast<size_t>(r) * topk + i] != (i <= r ? i : -1)) ++bad_pfx;
         const float ws = 1.0f / std::sqrt(static_cast<float>(h_idx * d_idx));
         for (int32_t r : {2048, 3072, 4095}) {
@@ -1388,10 +1114,14 @@ static void test_dsa_fp8_indexer_4k_h16_and_393k() {
                     float dot = 0.0f; for (int32_t d = 0; d < d_idx; ++d) dot += __half2float(hq[(static_cast<size_t>(r) * h_idx + h) * d_idx + d]) * es_nc_dsa_fp8::nc_e4m3fn_to_f32_sw(hk8[static_cast<size_t>(j) * d_idx + d]);
                     sc += (__half2float(hw[static_cast<size_t>(r) * h_idx + h]) * ws) * std::max(0.0f, dot);
                 }
-                sc *= hks[j]; sby[j] = sc; ref[j] = {sc, j};
+                sc *= hks[j];
+                sby[j] = sc;
+                ref[j] = {sc, j};
             }
             std::partial_sort(ref.begin(), ref.begin() + topk, ref.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-            std::vector<int32_t> rset(topk); for (int32_t i = 0; i < topk; ++i) rset[i] = ref[i].second; std::sort(rset.begin(), rset.end());
+            std::vector<int32_t> rset(topk);
+            for (int32_t i = 0; i < topk; ++i) rset[i] = ref[i].second;
+            std::sort(rset.begin(), rset.end());
             for (int32_t i = 0; i < topk; ++i) { const int32_t id = got[static_cast<size_t>(r) * topk + i]; if (id < 0 || id > r || (!std::binary_search(rset.begin(), rset.end(), id) && std::fabs(sby[id] - ref[topk - 1].first) > 1e-3f)) ++bad_hi; }
         }
         RooflineMetrics rm = measure_roofline(2, 5, static_cast<double>(2048) * kv_len * 4.0, [&]() { ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), gout.ptr(), rows, kv_len, 0, h_idx, d_idx, topk, nullptr)); });
@@ -1401,10 +1131,20 @@ static void test_dsa_fp8_indexer_4k_h16_and_393k() {
     {
         const int32_t h16 = 16, kv_len = 4096;
         std::vector<half> hq(32 * h16 * d_idx), hw(32 * h16), hk(kv_len * d_idx);
-        for (auto& v : hq) v = f32_to_h(rng.uniform(-0.3f, 0.3f)); for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f)); for (auto& v : hk) v = f32_to_h(rng.uniform(-0.3f, 0.3f));
-        std::vector<uint8_t> hk8; std::vector<float> hks; quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
-        GuardedBuf<half> gq(hq.size()), gw(hw.size()); GuardedBuf<uint8_t> gk8(hk8.size()); GuardedBuf<float> gks(hks.size()); GuardedBuf<int32_t> gout(32 * topk);
-        gq.upload(hq); gw.upload(hw); gk8.upload(hk8); gks.upload(hks);
+        for (auto& v : hq) v = f32_to_h(rng.uniform(-0.3f, 0.3f));
+        for (auto& v : hw) v = f32_to_h(rng.uniform(0.2f, 1.0f));
+        for (auto& v : hk) v = f32_to_h(rng.uniform(-0.3f, 0.3f));
+        std::vector<uint8_t> hk8;
+        std::vector<float> hks;
+        quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
+        GuardedBuf<half> gq(hq.size()), gw(hw.size());
+        GuardedBuf<uint8_t> gk8(hk8.size());
+        GuardedBuf<float> gks(hks.size());
+        GuardedBuf<int32_t> gout(32 * topk);
+        gq.upload(hq);
+        gw.upload(hw);
+        gk8.upload(hk8);
+        gks.upload(hks);
         es_status_t st_bad = es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), gout.ptr(), 1, kv_len, kv_len - 1, 17, d_idx, topk, nullptr);
         ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), gout.ptr(), 32, kv_len, kv_len - 32, h16, d_idx, topk, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize()); auto gtc = gout.download();
@@ -1417,18 +1157,39 @@ static void test_dsa_fp8_indexer_4k_h16_and_393k() {
     for (int32_t kv_len : {24576, 393216}) {
         const int32_t h_idx = 4; std::vector<half> hq(h_idx * d_idx), hw(h_idx), hk(static_cast<size_t>(kv_len) * d_idx);
         for (auto& v : hq) v = f32_to_h(rng.uniform(-0.5f, 0.5f)); for (auto& v : hw) v = f32_to_h(rng.uniform(0.3f, 1.0f));
-        if (g_quick_mode) { parallel_for(kv_len, [&](int32_t j) { Rng lrng(7301u ^ (static_cast<uint32_t>(j + 1) * 0x9E3779B9u)); const float amp = ((j % 64) == 0) ? 1.5f : 0.25f; for (int32_t d = 0; d < d_idx; ++d) hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(lrng.uniform(-amp, amp)); }, 8); }
+        if (g_quick_mode) {
+            parallel_for(kv_len, [&](int32_t j) {
+                Rng lrng(7301u ^ (static_cast<uint32_t>(j + 1) * 0x9E3779B9u));
+                const float amp = ((j % 64) == 0) ? 1.5f : 0.25f;
+                for (int32_t d = 0; d < d_idx; ++d) {
+                    hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(lrng.uniform(-amp, amp));
+                }
+            }, 8);
+        }
         else { for (int32_t j = 0; j < kv_len; ++j) { const float amp = ((j % 64) == 0) ? 1.5f : 0.25f; for (int32_t d = 0; d < d_idx; ++d) hk[static_cast<size_t>(j) * d_idx + d] = f32_to_h(rng.uniform(-amp, amp)); } }
-        std::vector<uint8_t> hk8; std::vector<float> hks; quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
-        GuardedBuf<half> gq(hq.size()), gw(hw.size()), gk16(hk.size()); GuardedBuf<uint8_t> gk8(hk8.size()); GuardedBuf<float> gks(hks.size()); GuardedBuf<int32_t> go16(topk), go8(topk);
-        gq.upload(hq); gw.upload(hw); gk16.upload(hk); gk8.upload(hk8); gks.upload(hks);
+        std::vector<uint8_t> hk8;
+        std::vector<float> hks;
+        quant_host_fp8(hk, kv_len, d_idx, hk8, hks);
+        GuardedBuf<half> gq(hq.size()), gw(hw.size()), gk16(hk.size());
+        GuardedBuf<uint8_t> gk8(hk8.size());
+        GuardedBuf<float> gks(hks.size());
+        GuardedBuf<int32_t> go16(topk), go8(topk);
+        gq.upload(hq);
+        gw.upload(hw);
+        gk16.upload(hk);
+        gk8.upload(hk8);
+        gks.upload(hks);
         ES_CHECK(es_nc_dsa_indexer_topk_f16(gq.cptr(), gk16.cptr(), gw.cptr(), go16.ptr(), 1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
         ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), go8.ptr(), 1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr));
-        CUDA_CHECK(cudaDeviceSynchronize()); auto r16 = go16.download(), r8 = go8.download(); std::sort(r16.begin(), r16.end());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto r16 = go16.download(), r8 = go8.download();
+        std::sort(r16.begin(), r16.end());
         int32_t hit = 0; for (int32_t id : r8) if (std::binary_search(r16.begin(), r16.end(), id)) ++hit;
         const double recall = static_cast<double>(hit) / static_cast<double>(topk);
         RooflineMetrics rm = measure_roofline(3, 20, static_cast<double>(kv_len) * (d_idx + 8.0) + topk * 4.0, [&]() { ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8.cptr(), gks.cptr(), gw.cptr(), go8.ptr(), 1, kv_len, kv_len - 1, h_idx, d_idx, topk, nullptr)); });
-        Err e; e.rel_l2 = 1.0 - recall; char name[64], note[64];
+        Err e;
+        e.rel_l2 = 1.0 - recall;
+        char name[64], note[64];
         std::snprintf(name, sizeof(name), "w7a_idx_fp8_%dk_recall_roofline", kv_len / 1024); std::snprintf(note, sizeof(note), "recall@2048=%.4f (%d/%d)", recall, hit, topk);
         report_roofline(name, recall >= 0.90, e, 0.0, 0.10, rm, "uint2 FP8 16-thr/tok + 11/11/10 radix", note);
         if (kv_len == 393216) std::printf("BENCH nc_dsa_idx_fp8_384k_us %.4f\n", rm.ms * 1000.0);
@@ -1443,19 +1204,39 @@ static void test_dsa_fp8_graph_capture_24k_and_4k_pf() {
     std::vector<void*> pk8(kSlots), pv8(kSlots), pi8(kSlots); std::vector<float*> pks(kSlots), pvs(kSlots), pis(kSlots);
     for (int32_t s = 0; s < kSlots; ++s) {
         std::vector<uint8_t> z(static_cast<size_t>(kKv) * kHD, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(0.25f));
-        sk8.emplace_back(new GuardedBuf<uint8_t>(z.size())); sk8[s]->upload(z); pk8[s] = sk8[s]->ptr();
-        sv8.emplace_back(new GuardedBuf<uint8_t>(z.size())); sv8[s]->upload(z); pv8[s] = sv8[s]->ptr();
-        si8.emplace_back(new GuardedBuf<uint8_t>(static_cast<size_t>(kKv) * kD)); si8[s]->upload(std::vector<uint8_t>(static_cast<size_t>(kKv) * kD, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(0.2f))); pi8[s] = si8[s]->ptr();
-        sks.emplace_back(new GuardedBuf<float>(kKv)); sks[s]->upload(std::vector<float>(kKv, 1.0f)); pks[s] = sks[s]->ptr();
-        svs.emplace_back(new GuardedBuf<float>(kKv)); svs[s]->upload(std::vector<float>(kKv, 1.0f)); pvs[s] = svs[s]->ptr();
-        sis.emplace_back(new GuardedBuf<float>(kKv)); sis[s]->upload(std::vector<float>(kKv, 1.0f)); pis[s] = sis[s]->ptr();
+        sk8.emplace_back(new GuardedBuf<uint8_t>(z.size()));
+        sk8[s]->upload(z);
+        pk8[s] = sk8[s]->ptr();
+        sv8.emplace_back(new GuardedBuf<uint8_t>(z.size()));
+        sv8[s]->upload(z);
+        pv8[s] = sv8[s]->ptr();
+        si8.emplace_back(new GuardedBuf<uint8_t>(static_cast<size_t>(kKv) * kD));
+        si8[s]->upload(std::vector<uint8_t>(static_cast<size_t>(kKv) * kD, es_nc_dsa_fp8::nc_f32_to_e4m3fn_sw(0.2f)));
+        pi8[s] = si8[s]->ptr();
+        sks.emplace_back(new GuardedBuf<float>(kKv));
+        sks[s]->upload(std::vector<float>(kKv, 1.0f));
+        pks[s] = sks[s]->ptr();
+        svs.emplace_back(new GuardedBuf<float>(kKv));
+        svs[s]->upload(std::vector<float>(kKv, 1.0f));
+        pvs[s] = svs[s]->ptr();
+        sis.emplace_back(new GuardedBuf<float>(kKv));
+        sis[s]->upload(std::vector<float>(kKv, 1.0f));
+        pis[s] = sis[s]->ptr();
     }
-    auto upload_ptrs = [](auto& v) { using P = typename std::decay_t<decltype(v)>::value_type; P* dp = nullptr; CUDA_CHECK(cudaMalloc(&dp, v.size() * sizeof(P))); CUDA_CHECK(cudaMemcpy(dp, v.data(), v.size() * sizeof(P), cudaMemcpyHostToDevice)); return dp; };
+    auto upload_ptrs = [](auto& v) {
+        using P = typename std::decay_t<decltype(v)>::value_type;
+        P* dp = nullptr;
+        CUDA_CHECK(cudaMalloc(&dp, v.size() * sizeof(P)));
+        CUDA_CHECK(cudaMemcpy(dp, v.data(), v.size() * sizeof(P), cudaMemcpyHostToDevice));
+        return dp;
+    };
     auto dpk8 = upload_ptrs(pk8), dpv8 = upload_ptrs(pv8), dpi8 = upload_ptrs(pi8); auto dpks = upload_ptrs(pks), dpvs = upload_ptrs(pvs), dpis = upload_ptrs(pis);
     GuardedBuf<half> gqi(kBsz * kH * kD), gwi(kBsz * kH), gqa(kBsz * kQH * kHD), go_c(kBsz * kQH * kHD), go_r(kBsz * kQH * kHD);
     GuardedBuf<int32_t> gsl(kBsz), gpo(kBsz), gid_c(kBsz * kTopk), gid_r(kBsz * kTopk);
     gqi.upload(std::vector<half>(kBsz * kH * kD, f32_to_h(0.25f))); gwi.upload(std::vector<half>(kBsz * kH, f32_to_h(0.5f)));
-    gqa.upload(std::vector<half>(kBsz * kQH * kHD, f32_to_h(0.2f))); gsl.upload(std::vector<int32_t>{0, 1, 0, 1}); gpo.upload(std::vector<int32_t>{kKv - 1, kKv - 1, 20000, kKv - 8});
+    gqa.upload(std::vector<half>(kBsz * kQH * kHD, f32_to_h(0.2f)));
+    gsl.upload(std::vector<int32_t>{0, 1, 0, 1});
+    gpo.upload(std::vector<int32_t>{kKv - 1, kKv - 1, 20000, kKv - 8});
     cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal));
     ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_c.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, cs));
@@ -1463,12 +1244,23 @@ static void test_dsa_fp8_graph_capture_24k_and_4k_pf() {
     CUDA_CHECK(cudaStreamEndCapture(cs, &gr)); CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
     ES_CHECK(es_nc_dsa_indexer_topk_batched_dpos_fp8(gqi.cptr(), dpi8, dpis, gwi.cptr(), gid_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kH, kD, kTopk, cs));
     ES_CHECK(es_nc_dsa_sparse_attn_batched_dpos_fp8(gqa.cptr(), dpk8, dpks, dpv8, dpvs, gid_r.cptr(), go_r.ptr(), gsl.cptr(), gpo.cptr(), kBsz, kQH, kKVH, kHD, kTopk, sm, cs));
-    CUDA_CHECK(cudaStreamSynchronize(cs)); gid_c.poison_and_verify(); go_c.poison_and_verify();
+    CUDA_CHECK(cudaStreamSynchronize(cs));
+    gid_c.poison_and_verify();
+    go_c.poison_and_verify();
     CUDA_CHECK(cudaGraphLaunch(ex, cs)); CUDA_CHECK(cudaStreamSynchronize(cs));
     Err eb = compare_f16_bits(go_c.download(), go_r.download());
-    int32_t bad_id = 0; auto hc = gid_c.download(), hr = gid_r.download(); for (size_t i = 0; i < hc.size(); ++i) if (hc[i] != hr[i]) ++bad_id;
-    CUDA_CHECK(cudaGraphExecDestroy(ex)); CUDA_CHECK(cudaGraphDestroy(gr)); CUDA_CHECK(cudaStreamDestroy(cs));
-    CUDA_CHECK(cudaFree(dpk8)); CUDA_CHECK(cudaFree(dpv8)); CUDA_CHECK(cudaFree(dpi8)); CUDA_CHECK(cudaFree(dpks)); CUDA_CHECK(cudaFree(dpvs)); CUDA_CHECK(cudaFree(dpis));
+    int32_t bad_id = 0;
+    auto hc = gid_c.download(), hr = gid_r.download();
+    for (size_t i = 0; i < hc.size(); ++i) if (hc[i] != hr[i]) ++bad_id;
+    CUDA_CHECK(cudaGraphExecDestroy(ex));
+    CUDA_CHECK(cudaGraphDestroy(gr));
+    CUDA_CHECK(cudaStreamDestroy(cs));
+    CUDA_CHECK(cudaFree(dpk8));
+    CUDA_CHECK(cudaFree(dpv8));
+    CUDA_CHECK(cudaFree(dpi8));
+    CUDA_CHECK(cudaFree(dpks));
+    CUDA_CHECK(cudaFree(dpvs));
+    CUDA_CHECK(cudaFree(dpis));
     report("w7a_fp8_graph_capture_24k_b4", pw && bad_id == 0 && !eb.has_nan_inf && eb.max_abs == 0.0 && go_c.verify_canaries("fp8_g_out"), eb, 0.0, 0.0, "[cold prewarm, FP8 idx+MQA dpos graph bit-exact]");
 }
 

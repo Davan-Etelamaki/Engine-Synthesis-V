@@ -3,6 +3,8 @@ module scheduler
 import crypto.hmac
 import crypto.sha256
 import math
+import multimodal
+import os
 import time
 
 // ---------------------------------------------------------------------------
@@ -159,13 +161,17 @@ pub:
 
 pub struct TcpStageLink {
 pub mut:
-	lo_layer      int
-	hi_layer      int
-	stage_epoch   u64
-	cache_seq_ver u64
-	peer_seq_ver  u64
-	hmac_secret   string
-	authenticated bool
+	lo_layer         int
+	hi_layer         int
+	stage_epoch      u64
+	cache_seq_ver    u64
+	peer_seq_ver     u64
+	hmac_secret      string
+	prev_hmac_secret string
+	key_id           string = 'primary'
+	prev_key_id      string = 'previous'
+	public_url       string
+	authenticated    bool
 }
 
 pub fn plan_pp_shards(devices []int, split_weights []f64, total_layers int) PpPlan {
@@ -223,17 +229,41 @@ pub fn plan_pp_shards(devices []int, split_weights []f64, total_layers int) PpPl
 }
 
 pub fn (link &TcpStageLink) sign_stage_frame(seq_ver u64, payload_hash string) string {
+	if link.hmac_secret.len == 0 {
+		return ''
+	}
 	msg := '${link.lo_layer}:${link.hi_layer}:${link.stage_epoch}:${seq_ver}:${payload_hash}'
 	mac := hmac.new(link.hmac_secret.bytes(), msg.bytes(), sha256.sum, sha256.block_size)
 	return mac.hex()
 }
 
+pub fn (link &TcpStageLink) validate_public_url() ! {
+	if link.public_url.trim_space().len == 0 {
+		return
+	}
+	multimodal.validate_outbound_url(link.public_url)!
+}
+
 fn (mut link TcpStageLink) verify_and_sync_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
-	if link.hmac_secret.len == 0 {
+	if (link.hmac_secret.len == 0 && link.prev_hmac_secret.len == 0) || mac_hex.len == 0 {
 		return false
 	}
-	expected := link.sign_stage_frame(seq_ver, payload_hash)
-	if !hmac.equal(expected.bytes(), mac_hex.bytes()) {
+	mut matched := false
+	if link.hmac_secret.len > 0 {
+		cur_mac := link.sign_stage_frame(seq_ver, payload_hash)
+		if hmac.equal(cur_mac.bytes(), mac_hex.bytes()) {
+			matched = true
+		}
+	}
+	if !matched && link.prev_hmac_secret.len > 0 {
+		msg := '${link.lo_layer}:${link.hi_layer}:${link.stage_epoch}:${seq_ver}:${payload_hash}'
+		old_mac := hmac.new(link.prev_hmac_secret.bytes(), msg.bytes(), sha256.sum, sha256.block_size).hex()
+		if hmac.equal(old_mac.bytes(), mac_hex.bytes()) {
+			matched = true
+			eprintln('[distributed_topology] info: verified stage frame via rotated prev_key_id=${link.prev_key_id}')
+		}
+	}
+	if !matched {
 		return false
 	}
 	// Dual-stage cache synchronization: reject regressive sequence versions.
@@ -542,17 +572,38 @@ fn evaluate_1p1d_break_even(prompt_tokens int, kv_bytes_per_token u64, transport
 pub struct ClusterControlAuth {
 pub mut:
 	secret       string
-	max_skew_sec i64 = 30
+	prev_secret  string
+	key_id       string = 'primary'
+	prev_key_id  string = 'previous'
+	max_skew_sec i64    = 30
 	seen_nonces  map[string]bool
 }
 
+pub fn (mut a ClusterControlAuth) rotate_secret(new_secret string, new_key_id string) ! {
+	ns := new_secret.trim_space()
+	if ns.len == 0 {
+		return error('cluster HMAC secret must not be empty')
+	}
+	nk := new_key_id.trim_space()
+	if nk.len == 0 {
+		return error('cluster HMAC key_id must not be empty')
+	}
+	a.prev_secret = a.secret
+	a.prev_key_id = a.key_id
+	a.secret = ns
+	a.key_id = nk
+}
+
 pub fn (a &ClusterControlAuth) sign_command(cmd string, nonce string, ts_sec i64) string {
+	if a.secret.len == 0 {
+		return ''
+	}
 	msg := '${cmd}|${nonce}|${ts_sec}'
 	return hmac.new(a.secret.bytes(), msg.bytes(), sha256.sum, sha256.block_size).hex()
 }
 
 pub fn (mut a ClusterControlAuth) verify_command(cmd string, nonce string, ts_sec i64, now_sec i64, mac_hex string) bool {
-	if a.secret.len == 0 || nonce.len == 0 {
+	if (a.secret.len == 0 && a.prev_secret.len == 0) || nonce.len == 0 || mac_hex.len == 0 {
 		return false
 	}
 	skew := if now_sec >= ts_sec { now_sec - ts_sec } else { ts_sec - now_sec }
@@ -562,8 +613,22 @@ pub fn (mut a ClusterControlAuth) verify_command(cmd string, nonce string, ts_se
 	if a.seen_nonces[nonce] {
 		return false // replay rejected
 	}
-	expected := a.sign_command(cmd, nonce, ts_sec)
-	if !hmac.equal(expected.bytes(), mac_hex.bytes()) {
+	mut matched := false
+	if a.secret.len > 0 {
+		cur_mac := a.sign_command(cmd, nonce, ts_sec)
+		if hmac.equal(cur_mac.bytes(), mac_hex.bytes()) {
+			matched = true
+		}
+	}
+	if !matched && a.prev_secret.len > 0 {
+		msg := '${cmd}|${nonce}|${ts_sec}'
+		old_mac := hmac.new(a.prev_secret.bytes(), msg.bytes(), sha256.sum, sha256.block_size).hex()
+		if hmac.equal(old_mac.bytes(), mac_hex.bytes()) {
+			matched = true
+			eprintln('[distributed_topology] info: verified command via rotated prev_key_id=${a.prev_key_id}')
+		}
+	}
+	if !matched {
 		return false
 	}
 	if a.seen_nonces.len >= 4096 {
@@ -670,12 +735,24 @@ pub fn new_residency_controller(vram_total_mb u64, vram_reserve_mb u64) Residenc
 	}
 }
 
+pub const residency_max_slots = 64
+
 fn (mut rc ResidencyController) register_model(slot ResidentModelSlot) {
 	for i := 0; i < rc.slots.len; i++ {
 		if rc.slots[i].model_id == slot.model_id {
 			rc.slots[i] = slot
 			return
 		}
+	}
+	if rc.slots.len >= residency_max_slots {
+		mut evict_idx := 0
+		for i := 0; i < rc.slots.len; i++ {
+			if !rc.slots[i].loaded {
+				evict_idx = i
+				break
+			}
+		}
+		rc.slots.delete(evict_idx)
 	}
 	rc.slots << slot
 	if rc.active_model_id.len == 0 && slot.loaded {
@@ -766,14 +843,39 @@ pub fn new_distributed_cluster_controller() DistributedClusterController {
 		role:     .laya
 		loaded:   true
 	})
+	cur_cluster_sec := os.getenv('ESV_CLUSTER_HMAC_SECRET').trim_space()
+	prev_cluster_sec := os.getenv('ESV_CLUSTER_HMAC_PREV_SECRET').trim_space()
+	cur_cluster_kid := if k := os.getenv_opt('ESV_CLUSTER_HMAC_KEY_ID') {
+		if k.trim_space().len > 0 { k.trim_space() } else { 'primary' }
+	} else {
+		'primary'
+	}
+	mut cluster_auth := ClusterControlAuth{
+		secret:      ''
+		prev_secret: prev_cluster_sec
+		key_id:      'previous'
+	}
+	if cur_cluster_sec.len > 0 {
+		cluster_auth.rotate_secret(cur_cluster_sec, cur_cluster_kid) or {
+			eprintln('[scheduler] warn=cluster_hmac_rotate_failed err=${err}')
+		}
+	}
 	return DistributedClusterController{
 		tp_plan:    plan_tp_topology([0], []LinkProbe{}, 248320, 16384, true)
 		pp_plan:    plan_pp_shards([0], [1.0], 64)
 		ep_plan:    plan_uniep_q8_dispatch(1, 64, []int{}, 4096)
 		replicas:   new_replica_engine([0], 4)
-		auth:       ClusterControlAuth{ secret: 'esv-local-cluster-hmac' }
+		auth:       cluster_auth
 		residency:  residency
-		stage_link: TcpStageLink{ hmac_secret: 'esv-local-stage-hmac' }
+		stage_link: TcpStageLink{
+			hmac_secret:      os.getenv('ESV_STAGE_HMAC_SECRET').trim_space()
+			prev_hmac_secret: os.getenv('ESV_STAGE_HMAC_PREV_SECRET').trim_space()
+			key_id:           if k := os.getenv_opt('ESV_STAGE_HMAC_KEY_ID') {
+				if k.trim_space().len > 0 { k.trim_space() } else { 'primary' }
+			} else {
+				'primary'
+			}
+		}
 		nvme_p2p:   NvmeP2pDmaConfig{}
 		last_fit:   fit
 	}
@@ -808,6 +910,10 @@ fn (mut c DistributedClusterController) check_kv_p2p_offload(vram_offset u64, si
 }
 
 fn (mut c DistributedClusterController) sync_stage_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
+	c.stage_link.validate_public_url() or {
+		eprintln('[distributed_topology] warn=stage_public_url_invalid err=${err}')
+		return false
+	}
 	if c.auth.secret.len > 0 && payload_hash.len > 0 && mac_hex.len > 0 {
 		seq_ts := i64(seq_ver)
 		now_sec := time.now().unix()

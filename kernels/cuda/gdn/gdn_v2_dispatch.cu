@@ -1,5 +1,6 @@
 #include "gdn_common.cuh"
 #include "../common/es_pdl.cuh"
+#include "../common/es_stream_scratch.cuh"
 #include <atomic>
 
 extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
@@ -43,108 +44,17 @@ GdnWyScratch& gdn_wy_scratch() {
 
 namespace {
 
-constexpr int kWyMaxDevices = 16;
-constexpr int kWyMaxStreams = 32;
-
-struct WyRetiredNode {
-    void* ptr = nullptr;
-    WyRetiredNode* next = nullptr;
-};
-
-struct WyStreamSlot {
-    bool valid = false;
-    bool pinned_by_graph = false;
-    cudaStream_t stream = nullptr;
-    void* ptr = nullptr;
-    size_t cap_bytes = 0;
-};
-
-struct WyScratchTable {
-    std::mutex mu;
-    WyStreamSlot slots[kWyMaxDevices][kWyMaxStreams];
-    WyRetiredNode* retired[kWyMaxDevices] = {};
-};
-
-static WyScratchTable& gdn_wy_table() {
-    static WyScratchTable tbl;
-    return tbl;
-}
-
 static void* gdn_ensure_wy_scratch(size_t need_bytes, cudaStream_t cu_stream, const char* tag) {
     if (need_bytes == 0) return nullptr;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kWyMaxDevices) {
-        (void)cudaGetLastError();
-        return nullptr;
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    void* ptr = es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_retired, s_mu, nullptr, 0, need_bytes, false, cu_stream);
+    if (!ptr) {
+        fprintf(stderr, "[%s:wy_scratch] es_get_stream_buf_slot(%zu) failed\n", tag, need_bytes);
     }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-                               cap_status != cudaStreamCaptureStatusNone);
-    WyScratchTable& tbl = gdn_wy_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
-
-    int match = -1;
-    int free_idx = -1;
-    for (int i = 0; i < kWyMaxStreams; ++i) {
-        if (tbl.slots[dev][i].valid) {
-            if (tbl.slots[dev][i].stream == cu_stream) {
-                match = i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-
-    if (match >= 0) {
-        WyStreamSlot& sl = tbl.slots[dev][match];
-        if (sl.cap_bytes >= need_bytes && sl.ptr != nullptr) {
-            if (is_capturing) sl.pinned_by_graph = true;
-            return sl.ptr;
-        }
-        if (is_capturing) return nullptr;
-        void* new_ptr = nullptr;
-        cudaError_t err_m = cudaMalloc(&new_ptr, need_bytes);
-        if (err_m != cudaSuccess) {
-            fprintf(stderr, "[%s:wy_scratch] cudaMalloc(%zu) failed: %s\n",
-                    tag, need_bytes, cudaGetErrorString(err_m));
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        if (sl.ptr != nullptr) {
-            if (cudaStreamSynchronize(cu_stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(new_ptr);
-                return nullptr;
-            }
-            if (sl.pinned_by_graph) {
-                tbl.retired[dev] = new WyRetiredNode{sl.ptr, tbl.retired[dev]};
-            } else {
-                (void)cudaFree(sl.ptr);
-            }
-        }
-        sl.ptr = new_ptr;
-        sl.cap_bytes = need_bytes;
-        sl.pinned_by_graph = false;
-        return sl.ptr;
-    }
-
-    if (free_idx < 0 || is_capturing) return nullptr;
-    void* new_ptr = nullptr;
-    cudaError_t err_m = cudaMalloc(&new_ptr, need_bytes);
-    if (err_m != cudaSuccess) {
-        fprintf(stderr, "[%s:wy_scratch] cudaMalloc(%zu) failed: %s\n",
-                tag, need_bytes, cudaGetErrorString(err_m));
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    WyStreamSlot& sl = tbl.slots[dev][free_idx];
-    sl.valid = true;
-    sl.pinned_by_graph = false;
-    sl.stream = cu_stream;
-    sl.ptr = new_ptr;
-    sl.cap_bytes = need_bytes;
-    return sl.ptr;
+    return ptr;
 }
 
 static es_status_t es_gdn_step_v2_impl(
@@ -572,7 +482,10 @@ __device__ __forceinline__ void pk_load_ssm4(const SsmT* ptr, float out[4]);
 template <>
 __device__ __forceinline__ void pk_load_ssm4<float>(const float* ptr, float out[4]) {
     float4 v = __ldcs(reinterpret_cast<const float4*>(ptr));
-    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
 }
 
 template <>
@@ -580,7 +493,10 @@ __device__ __forceinline__ void pk_load_ssm4<half>(const half* ptr, float out[4]
     uint2 pkt = __ldcs(reinterpret_cast<const uint2*>(ptr));
     float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
     float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
-    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f1.x;
+    out[3] = f1.y;
 }
 
 template <typename SsmT>

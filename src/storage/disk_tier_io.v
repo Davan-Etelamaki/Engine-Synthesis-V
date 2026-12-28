@@ -115,13 +115,16 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 				fell_back_direct = true
 			}
 			if fell_back_direct {
-				bfd := C.open(&char(seg_path.str), C.O_RDWR | C.O_CREAT, u32(0o644))
+				bfd := C.open(&char(seg_path.str), C.O_RDWR | C.O_CREAT | disk_open_safe_flags,
+					u32(0o600))
 				if bfd >= 0 {
 					written = pwrite_all(bfd, data.data, data.len, off)
 					if written == data.len {
-						C.posix_fadvise(bfd, i64(off), i64(data.len), disk_fadv_dontneed)
+						advise_dontneed(bfd, i64(off), i64(data.len), 'disk_tier_seg_fallback')
 					}
-					C.close(bfd)
+					if C.close(bfd) != 0 {
+						eprintln('[disk_tier] WARN: close failed on buffered segment fallback ${seg_path} (errno=${C.errno})')
+					}
 				}
 			}
 		} else {
@@ -179,6 +182,11 @@ fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
 	}
 	dt.inc_live_page_locked(seg_id)
 	dt.lru_touch_locked(phash)
+	if dt.range_cache_active && need > 0 {
+		dt.range_cache_invalidations += u64(dt.range_cache.invalidate_overlapping(seg_path, off,
+			off + need))
+		dt.range_cache_displacements += u64(dt.range_cache.record_displacement(seg_path, 1))
+	}
 	dt.flushed_pages++
 	dt.writes++
 	mut index_snapshot := []u8{}
@@ -247,6 +255,10 @@ fn (mut dt DiskTier) purge_corrupt_segment_locked(bad_seg_id int) {
 		}
 	}
 	dt.corrupt_purges++
+	if dt.range_cache_active {
+		dt.range_cache_invalidations += u64(dt.range_cache.invalidate_overlapping(dt.segment_path(bad_seg_id),
+			0, ~u64(0)))
+	}
 	dt.cleanup_dead_segments_locked()
 	dt.persist_index_locked() or {
 		eprintln('[disk_tier] purge_corrupt_segment persist_index failed: ${err}')
@@ -341,66 +353,127 @@ pub fn (dt &DiskTier) read_page(phash u64) ![]u8 {
 	return buf
 }
 
+fn (mut dt DiskTier) invalidate_range_cache_unlocked(seg_path string, start u64, end u64) {
+	affected := dt.range_cache.invalidate_overlapping(seg_path, start, end)
+	if affected > 0 {
+		dt.mu.@lock()
+		dt.range_cache_invalidations += u64(affected)
+		dt.mu.unlock()
+	}
+}
+
 fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string, loc PageLoc, use_o_direct bool, verify_sha256 bool) ![]u8 {
 	if loc.length <= 0 {
 		return []u8{}
 	}
-	mut fd := existing_fd
-	mut opened_tmp := false
-	if fd < 0 {
-		flags := if use_o_direct { C.O_RDONLY | disk_o_direct } else { C.O_RDONLY }
-		fd = C.open(&char(seg_path.str), flags, u32(0))
-		if fd < 0 && use_o_direct {
-			fd = C.open(&char(seg_path.str), C.O_RDONLY, u32(0))
+	r_len_u64 := u64(loc.length)
+	use_rc := !use_o_direct && dt.range_cache_active && r_len_u64 <= u64(64 * 1024)
+		&& r_len_u64 <= dt.range_cache.max_total_bytes
+		&& loc.offset <= ~u64(0) - r_len_u64
+	r_end := if use_rc { loc.offset + r_len_u64 } else { u64(0) }
+	mut buf := []u8{}
+	mut from_cache := false
+	if use_rc {
+		missing := dt.range_cache.missing_spans(seg_path, loc.offset, r_end) or {
+			[ByteSpan{start: loc.offset, end: r_end}]
 		}
+		if missing.len == 0 {
+			cached, rem := dt.range_cache.read_range(seg_path, loc.offset, r_end) or {
+				[]u8{}, [ByteSpan{start: loc.offset, end: r_end}]
+			}
+			if rem.len == 0 && cached.len == loc.length {
+				buf = cached.clone()
+				from_cache = true
+			}
+		}
+	}
+	if !from_cache {
+		mut fd := existing_fd
+		mut opened_tmp := false
 		if fd < 0 {
-			return error('failed to open segment ${seg_path} for page ${phash}')
-		}
-		opened_tmp = true
-	}
-	defer {
-		if opened_tmp {
-			C.close(fd)
-		}
-	}
-	mut buf := []u8{len: loc.length}
-	mut total := 0
-	if use_o_direct {
-		aligned_len := int(align4k(u64(loc.length)))
-		abuf, acap := dt.acquire_aligned_buf(aligned_len)
-		if abuf != unsafe { nil } {
-			total = pread_all(fd, abuf, aligned_len, loc.offset)
-			if total >= loc.length {
-				unsafe { C.memcpy(buf.data, abuf, u64(loc.length)) }
+			flags := if use_o_direct {
+				C.O_RDONLY | disk_open_safe_flags | disk_o_direct
+			} else {
+				C.O_RDONLY | disk_open_safe_flags
 			}
-			dt.release_aligned_buf(abuf, acap)
+			fd = C.open(&char(seg_path.str), flags, u32(0))
+			if fd < 0 && use_o_direct {
+				fd = C.open(&char(seg_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+			}
+			if fd < 0 {
+				return error('failed to open segment ${seg_path} for page ${phash}')
+			}
+			opened_tmp = true
 		}
-		if total < loc.length {
-			// Fallback to buffered read if O_DIRECT read failed on alignment/FS.
-			bfd := C.open(&char(seg_path.str), C.O_RDONLY, u32(0))
-			if bfd >= 0 {
-				total = pread_all(bfd, buf.data, loc.length, loc.offset)
-				C.close(bfd)
+		defer {
+			if opened_tmp {
+				C.close(fd)
 			}
 		}
-	} else {
-		total = pread_all(fd, buf.data, loc.length, loc.offset)
-	}
-	if total < loc.length {
-		return error('short disk page read for ${phash}: ${total}/${loc.length}')
+		if use_rc {
+			buf = dt.range_cache.read_through(seg_path, loc.offset, r_end, fn [fd] (ms u64, me u64) ![]u8 {
+				want := int(me - ms)
+				mut part := []u8{len: want}
+				got := pread_all(fd, part.data, want, ms)
+				if got != want {
+					return error('short disk range read: ${got}/${want}')
+				}
+				return part
+			}) or {
+				return error('short disk page read for ${phash}: ${err}')
+			}
+		} else {
+			buf = []u8{len: loc.length}
+			mut total := 0
+			if use_o_direct {
+				aligned_len := int(align4k(u64(loc.length)))
+				abuf, acap := dt.acquire_aligned_buf(aligned_len)
+				if abuf != unsafe { nil } {
+					total = pread_all(fd, abuf, aligned_len, loc.offset)
+					if total >= loc.length {
+						unsafe { C.memcpy(buf.data, abuf, u64(loc.length)) }
+					}
+					dt.release_aligned_buf(abuf, acap)
+				}
+				if total < loc.length {
+					// Fallback to buffered read if O_DIRECT read failed on alignment/FS.
+					bfd := C.open(&char(seg_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
+					if bfd >= 0 {
+						total = pread_all(bfd, buf.data, loc.length, loc.offset)
+						if C.close(bfd) != 0 {
+							eprintln('[disk_tier] WARN: close failed on buffered read fallback ${seg_path} (errno=${C.errno})')
+						}
+					}
+				}
+			} else {
+				total = pread_all(fd, buf.data, loc.length, loc.offset)
+			}
+			if total < loc.length {
+				return error('short disk page read for ${phash}: ${total}/${loc.length}')
+			}
+		}
 	}
 	if loc.has_crc || loc.crc32 != 0 {
 		got_crc := crc32c(buf)
 		if got_crc != loc.crc32 {
+			if use_rc {
+				dt.invalidate_range_cache_unlocked(seg_path, loc.offset, r_end)
+			}
 			return error('CRC32C mismatch for page ${phash}: expected ${loc.crc32:08x}, got ${got_crc:08x}')
 		}
 	}
 	if verify_sha256 && loc.length > 0 {
 		if !sha256_is_nonzero(loc.sha256_sum) {
+			if use_rc {
+				dt.invalidate_range_cache_unlocked(seg_path, loc.offset, r_end)
+			}
 			return error('missing SHA-256 digest for page ${phash} while verify_sha256 is enabled')
 		}
 		got_sha := sha256_bytes32(buf)
 		if !sha256_equal(got_sha, loc.sha256_sum) {
+			if use_rc {
+				dt.invalidate_range_cache_unlocked(seg_path, loc.offset, r_end)
+			}
 			return error('SHA-256 mismatch for page ${phash}: segment ${loc.seg_id} corrupted')
 		}
 	}
@@ -428,6 +501,10 @@ pub fn (mut dt DiskTier) delete_page(phash u64) bool {
 		dt.used_bytes -= u64(loc.length)
 	} else {
 		dt.used_bytes = 0
+	}
+	if dt.range_cache_active && loc.length > 0 {
+		dt.range_cache_invalidations += u64(dt.range_cache.invalidate_overlapping(dt.segment_path(loc.seg_id),
+			loc.offset, loc.offset + u64(loc.length)))
 	}
 	dt.cleanup_dead_segments_locked()
 	return true
@@ -490,7 +567,11 @@ fn (mut dt DiskTier) cleanup_dead_segments_locked() {
 			if in_flight > 0 {
 				dt.deferred_unlink_paths[s.seg_id] = s.path
 			} else if os.is_file(s.path) {
-				os.rm(s.path) or {}
+				remove_tmp_checked(s.path, 'disk_tier_dead_segment')
+			}
+			if dt.range_cache_active {
+				dt.range_cache_invalidations += u64(dt.range_cache.invalidate_overlapping(s.path,
+					0, ~u64(0)))
 			}
 			if s.seg_id == dt.cur_seg_id {
 				dt.cur_seg_id++
@@ -535,7 +616,7 @@ pub fn (mut dt DiskTier) flush_all() !int {
 				break
 			}
 		} else if os.is_file(ds.path) {
-			fd := C.open(&char(ds.path.str), C.O_RDWR, u32(0))
+			fd := C.open(&char(ds.path.str), C.O_RDWR | disk_open_safe_flags, u32(0))
 			if fd < 0 {
 				fsync_err = 'failed to open DiskTier segment for fsync ${ds.path} (errno=${C.errno})'
 				break
@@ -629,8 +710,17 @@ pub fn (mut dt DiskTier) flush_on_unload() int {
 				}
 			}
 			if inputs.len > 0 {
-				vault.drain_on_sigterm(inputs) or {
+				drained := vault.drain_on_sigterm(inputs) or {
 					eprintln('[disk_tier] flush_on_unload anchor drain failed (${spill_dir}): ${err}')
+					0
+				}
+				if drained > 0 {
+					dt.mu.@lock()
+					dt.anchor_spills_drained += u64(drained)
+					dt.mu.unlock()
+				}
+				if drained < inputs.len {
+					eprintln('[disk_tier] flush_on_unload anchor drain incomplete (${drained}/${inputs.len}) in ${spill_dir}')
 				}
 			}
 		}
@@ -643,6 +733,7 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 	defer {
 		dt.mu.runlock()
 	}
+	rc_stats := if dt.range_cache_active { dt.range_cache.stats() } else { RangeCacheStats{} }
 	return DiskTierStats{
 		total_pages:          dt.page_index.len
 		used_bytes:           dt.used_bytes
@@ -659,6 +750,11 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 		branch_anchor_admits: dt.branch_anchor_admits
 		io_uring_reads:       dt.io_uring_reads
 		io_uring_fallbacks:   dt.io_uring_fallbacks
+		range_cache_hits:          rc_stats.hits
+		range_cache_bytes:         rc_stats.used_bytes
+		range_cache_invalidations: dt.range_cache_invalidations
+		range_cache_displacements: dt.range_cache_displacements
+		anchor_spills_drained:     dt.anchor_spills_drained
 	}
 }
 

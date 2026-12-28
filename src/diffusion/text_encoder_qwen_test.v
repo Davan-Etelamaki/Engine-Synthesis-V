@@ -100,7 +100,7 @@ fn test_qwen_text_encoder_presets_and_config_parsing() {
 
 fn test_qwen_text_encoder_fp64_parity_and_vision_interleave() {
 	cfg := tiny_qwen_text_cfg(.qwen3_vl_8b)
-	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(42)) or { panic(err) }
+	w := teq_init_qwen_text_encoder_weights_deterministic(&cfg, u64(42)) or { panic(err) }
 	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 	assert te.hidden_size() == 16
 
@@ -128,7 +128,7 @@ fn test_qwen_text_encoder_fp64_parity_and_vision_interleave() {
 
 	// Also verify Qwen2.5-VL contiguous mRoPE parity.
 	cfg25 := tiny_qwen_text_cfg(.qwen2_5_vl_7b)
-	w25 := init_qwen_text_encoder_weights_deterministic(&cfg25, u64(77)) or { panic(err) }
+	w25 := teq_init_qwen_text_encoder_weights_deterministic(&cfg25, u64(77)) or { panic(err) }
 	te25 := new_qwen_text_encoder(&cfg25, w25) or { panic(err) }
 	o25_32, _ := te25.encode_tokens_f32(tokens, positions, none, []f32{}, 0) or { panic(err) }
 	o25_64, _ := te25.encode_tokens_fp64_ref(tokens, positions, none, []f32{}, 0) or { panic(err) }
@@ -139,7 +139,7 @@ fn test_qwen_text_encoder_fp64_parity_and_vision_interleave() {
 
 fn test_qwen_text_encoder_ti_splice_zero_bleed_and_guards() {
 	cfg := tiny_qwen_text_cfg(.qwen3_vl_8b)
-	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(123)) or { panic(err) }
+	w := teq_init_qwen_text_encoder_weights_deterministic(&cfg, u64(123)) or { panic(err) }
 	embed_snapshot := w.embed_tokens.clone()
 	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 
@@ -194,7 +194,7 @@ fn test_qwen_text_encoder_ti_splice_zero_bleed_and_guards() {
 	assert dim_err
 
 	// NaN rejection at constructor boundary.
-	mut nan_w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(5)) or { panic(err) }
+	mut nan_w := teq_init_qwen_text_encoder_weights_deterministic(&cfg, u64(5)) or { panic(err) }
 	mut bad_embed := nan_w.embed_tokens.clone()
 	bad_embed[0] = f32(math.nan())
 	nan_w2 := QwenTextEncoderWeights{
@@ -294,9 +294,9 @@ fn test_qwen_text_encoder_ti_splice_zero_bleed_and_guards() {
 	}
 }
 
-// init_qwen_text_encoder_weights_deterministic creates deterministic, finite,
+// teq_init_qwen_text_encoder_weights_deterministic creates deterministic, finite,
 // properly scaled FP32 weights for tiny-scale CPU parity and integration testing.
-fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
+fn teq_scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	mut v := philox_randn_f32(seed, count)
 	for i := 0; i < v.len; i++ {
 		v[i] *= scale
@@ -304,14 +304,14 @@ fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	return v
 }
 
-fn init_qwen_text_encoder_weights_deterministic(cfg &QwenTextEncoderConfig, seed u64) !QwenTextEncoderWeights {
+fn teq_init_qwen_text_encoder_weights_deterministic(cfg &QwenTextEncoderConfig, seed u64) !QwenTextEncoderWeights {
 	cfg.validate()!
 	h := cfg.hidden_size
 	inter := cfg.intermediate_size
 	kv_dim := cfg.num_key_value_heads * cfg.head_dim
 	inv_h := f32(1.0 / math.sqrt(f64(h)))
 	inv_i := f32(1.0 / math.sqrt(f64(inter)))
-	embed := scaled_philox_vec(seed ^ u64(0x1001), cfg.vocab_size * h, f32(0.5))
+	embed := teq_scaled_philox_vec(seed ^ u64(0x1001), cfg.vocab_size * h, f32(0.5))
 	mut final_norm := []f32{len: h, init: f32(1.0)}
 	mut layers := []QwenEncoderLayerWeights{cap: cfg.num_hidden_layers}
 	for l := 0; l < cfg.num_hidden_layers; l++ {
@@ -319,13 +319,13 @@ fn init_qwen_text_encoder_weights_deterministic(cfg &QwenTextEncoderConfig, seed
 		layers << QwenEncoderLayerWeights{
 			input_norm: []f32{len: h, init: f32(1.0)}
 			post_norm:  []f32{len: h, init: f32(1.0)}
-			wq:         scaled_philox_vec(base ^ u64(11), h * h, inv_h)
-			wk:         scaled_philox_vec(base ^ u64(17), kv_dim * h, inv_h)
-			wv:         scaled_philox_vec(base ^ u64(23), kv_dim * h, inv_h)
-			wo:         scaled_philox_vec(base ^ u64(29), h * h, inv_h)
-			w_gate:     scaled_philox_vec(base ^ u64(31), inter * h, inv_h)
-			w_up:       scaled_philox_vec(base ^ u64(37), inter * h, inv_h)
-			w_down:     scaled_philox_vec(base ^ u64(41), h * inter, inv_i)
+			wq:         teq_scaled_philox_vec(base ^ u64(11), h * h, inv_h)
+			wk:         teq_scaled_philox_vec(base ^ u64(17), kv_dim * h, inv_h)
+			wv:         teq_scaled_philox_vec(base ^ u64(23), kv_dim * h, inv_h)
+			wo:         teq_scaled_philox_vec(base ^ u64(29), h * h, inv_h)
+			w_gate:     teq_scaled_philox_vec(base ^ u64(31), inter * h, inv_h)
+			w_up:       teq_scaled_philox_vec(base ^ u64(37), inter * h, inv_h)
+			w_down:     teq_scaled_philox_vec(base ^ u64(41), h * inter, inv_i)
 		}
 	}
 	return QwenTextEncoderWeights{
@@ -585,7 +585,7 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 	tokens := [2, 5, 9]
 
 	cfg21 := tiny_qwen_text_cfg(.qwen3_vl_8b)
-	w21_a := init_qwen_text_encoder_weights_deterministic(&cfg21, u64(401)) or { panic(err) }
+	w21_a := teq_init_qwen_text_encoder_weights_deterministic(&cfg21, u64(401)) or { panic(err) }
 	mut fn_scaled_21 := w21_a.final_norm.clone()
 	for i := 0; i < fn_scaled_21.len; i++ {
 		fn_scaled_21[i] *= f32(3.0)
@@ -606,7 +606,7 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 	assert out21_a == out21_b, 'qwen_image_21 must skip final RMSNorm'
 
 	cfg1 := tiny_qwen_text_cfg(.qwen2_5_vl_7b)
-	w1_a := init_qwen_text_encoder_weights_deterministic(&cfg1, u64(401)) or { panic(err) }
+	w1_a := teq_init_qwen_text_encoder_weights_deterministic(&cfg1, u64(401)) or { panic(err) }
 	mut fn_scaled_1 := w1_a.final_norm.clone()
 	for i := 0; i < fn_scaled_1.len; i++ {
 		fn_scaled_1[i] *= f32(3.0)
@@ -644,7 +644,7 @@ fn test_qwen21_te_skips_final_norm_and_template() {
 
 fn test_qwen_encode_weighted_tokens_parity_and_scaling() {
 	cfg := tiny_qwen_text_cfg(.qwen2_5_vl_7b)
-	w := init_qwen_text_encoder_weights_deterministic(&cfg, u64(777)) or { panic(err) }
+	w := teq_init_qwen_text_encoder_weights_deterministic(&cfg, u64(777)) or { panic(err) }
 	te := new_qwen_text_encoder(&cfg, w) or { panic(err) }
 	tokens := [1, 2, 3]
 	base, base_len := te.encode_tokens_f32(tokens, []QwenPos3D{}, none, []f32{}, 0) or { panic(err) }

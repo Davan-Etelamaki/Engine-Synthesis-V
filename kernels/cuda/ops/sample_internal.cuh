@@ -76,7 +76,11 @@ __device__ __forceinline__ void sample_block_max_idx(
             else { *out_val = wv; *out_idx = wi; }
         }
     }
-    if constexpr (BROADCAST) { __syncthreads(); *out_val = sh_val[0]; *out_idx = sh_idx[0]; }
+    if constexpr (BROADCAST) {
+        __syncthreads();
+        *out_val = sh_val[0];
+        *out_idx = sh_idx[0];
+    }
 }
 
 __device__ __forceinline__ void argmax_accum_elem(
@@ -136,7 +140,11 @@ __device__ __forceinline__ void sample_block_max_idx_lse(
         combine_max_idx_lse(val, idx, sum, __shfl_xor_sync(0xFFFFFFFFu, val, m),
             __shfl_xor_sync(0xFFFFFFFFu, idx, m), __shfl_xor_sync(0xFFFFFFFFu, sum, m), inv_temp);
     }
-    if (lane == 0) { sh_val[warp_id] = val; sh_idx[warp_id] = idx; sh_sum[warp_id] = sum; }
+    if (lane == 0) {
+        sh_val[warp_id] = val;
+        sh_idx[warp_id] = idx;
+        sh_sum[warp_id] = sum;
+    }
     __syncthreads();
     if (warp_id == 0) {
         float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
@@ -147,11 +155,24 @@ __device__ __forceinline__ void sample_block_max_idx_lse(
                 __shfl_xor_sync(0xFFFFFFFFu, wi, m), __shfl_xor_sync(0xFFFFFFFFu, ws, m), inv_temp);
         }
         if (lane == 0) {
-            if constexpr (BROADCAST) { sh_val[0] = wv; sh_idx[0] = wi; sh_sum[0] = ws; }
-            else { *out_val = wv; *out_idx = wi; *out_sum = ws; }
+            if constexpr (BROADCAST) {
+                sh_val[0] = wv;
+                sh_idx[0] = wi;
+                sh_sum[0] = ws;
+            }
+            else {
+                *out_val = wv;
+                *out_idx = wi;
+                *out_sum = ws;
+            }
         }
     }
-    if constexpr (BROADCAST) { __syncthreads(); *out_val = sh_val[0]; *out_idx = sh_idx[0]; *out_sum = sh_sum[0]; }
+    if constexpr (BROADCAST) {
+        __syncthreads();
+        *out_val = sh_val[0];
+        *out_idx = sh_idx[0];
+        *out_sum = sh_sum[0];
+    }
 }
 
 __device__ __forceinline__ void sample_block_max_idx_lse_min_tid0(
@@ -166,7 +187,12 @@ __device__ __forceinline__ void sample_block_max_idx_lse_min_tid0(
         combine_max_idx_lse(val, idx, sum, __shfl_xor_sync(0xFFFFFFFFu, val, m),
             __shfl_xor_sync(0xFFFFFFFFu, idx, m), __shfl_xor_sync(0xFFFFFFFFu, sum, m), inv_temp);
     }
-    if (lane == 0) { sh_val[warp_id] = val; sh_idx[warp_id] = idx; sh_sum[warp_id] = sum; sh_min[warp_id] = mn; }
+    if (lane == 0) {
+        sh_val[warp_id] = val;
+        sh_idx[warp_id] = idx;
+        sh_sum[warp_id] = sum;
+        sh_min[warp_id] = mn;
+    }
     __syncthreads();
     if (warp_id == 0) {
         float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
@@ -178,7 +204,12 @@ __device__ __forceinline__ void sample_block_max_idx_lse_min_tid0(
             combine_max_idx_lse(wv, wi, ws, __shfl_xor_sync(0xFFFFFFFFu, wv, m),
                 __shfl_xor_sync(0xFFFFFFFFu, wi, m), __shfl_xor_sync(0xFFFFFFFFu, ws, m), inv_temp);
         }
-        if (lane == 0) { *out_val = wv; *out_idx = wi; *out_sum = ws; *out_min = wm; }
+        if (lane == 0) {
+            *out_val = wv;
+            *out_idx = wi;
+            *out_sum = ws;
+            *out_min = wm;
+        }
     }
 }
 

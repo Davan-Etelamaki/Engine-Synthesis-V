@@ -226,7 +226,9 @@ static void run_shape_suite(const ShapeCfg& c, cudaStream_t stream, Rng& rng) {
     cpu_sdpa_f64(hq, hk, hv, ref, rows, c.batch, c.q_len, c.kv_len, c.n_qh, c.n_kvh, c.hd, scale, c.is_causal);
 
     GuardedBuf<__nv_bfloat16> dq(q_n), dk(kv_n), dv(kv_n), dout(q_n);
-    dq.upload(hq); dk.upload(hk); dv.upload(hv);
+    dq.upload(hq);
+    dk.upload(hk);
+    dv.upload(hv);
 
     auto check_one = [&](const char* kname, double rel_bound, auto&& launch_fn) {
         dout.poison_and_verify(0xA5u);
@@ -236,7 +238,7 @@ static void run_shape_suite(const ShapeCfg& c, cudaStream_t stream, Rng& rng) {
         const Err e = cmp_bf16_f64(got, ref, rows, c.batch, c.q_len, c.n_qh, c.hd);
         const bool can = dq.verify_canaries("q") && dk.verify_canaries("k") &&
                          dv.verify_canaries("v") && dout.verify_canaries("out");
-        const bool ok = !e.has_nan_inf && (e.rel_l2 < rel_bound) && can;
+        const bool ok = !e.has_nan_inf && (e.max_abs <= 1.0) && (e.rel_l2 < rel_bound) && can;
         char label[96];
         std::snprintf(label, sizeof(label), "%s_%s", kname, c.tag);
         report(label, ok, e, 1.0, rel_bound);
@@ -278,7 +280,9 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     fill_bf16(hk, rng, -1.5f, 1.5f);
     fill_bf16(hv, rng, -1.5f, 1.5f);
     GuardedBuf<__nv_bfloat16> dq(qn), dk(kvn), dv(kvn), o_bi(qn), o_ca(qn), o_ws(qn);
-    dq.upload(hq); dk.upload(hk); dv.upload(hv);
+    dq.upload(hq);
+    dk.upload(hk);
+    dv.upload(hv);
     ES_CHECK(es_diff_fa3_bf16(o_bi.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream));
     ES_CHECK(es_diff_fa3_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, stream));
     ES_CHECK(es_diff_fa3_bf16(o_ws.ptr(), dq.cptr(), dk.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc * 4.0f, 0, 0, stream));
@@ -303,7 +307,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     ES_CHECK(es_diff_sage_attn2_bf16(o_ca.ptr(), dq.cptr(), dk.cptr(), dvb.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 1, 0, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const Err e_vb = cmp_bf16_f64(o_ca.download(), ref_bias, rows, b, s, n_qh, hd);
-    report("sage2_v_mean_bias_restoration_causal", !e_vb.has_nan_inf && e_vb.rel_l2 < 0.03, e_vb, 2.0, 0.03);
+    report("sage2_v_mean_bias_restoration_causal", !e_vb.has_nan_inf && e_vb.max_abs <= 2.0 && e_vb.rel_l2 < 0.03, e_vb, 2.0, 0.03);
 
     // 3. FA3-FP8 Hadamard outlier resilience (single spiky channel in Q and K).
     std::vector<__nv_bfloat16> hq_out(hq), hk_out(hk);
@@ -318,7 +322,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     ES_CHECK(es_diff_fa3_fp8(o_bi.ptr(), dqo.cptr(), dko.cptr(), dv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 1, 0, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const Err e_fw = cmp_bf16_f64(o_bi.download(), ref_out, rows, b, s, n_qh, hd);
-    report("fa3_fp8_hadamard_outlier_resilience", !e_fw.has_nan_inf && e_fw.rel_l2 < 0.05, e_fw, 1.0, 0.05);
+    report("fa3_fp8_hadamard_outlier_resilience", !e_fw.has_nan_inf && e_fw.max_abs <= 1.0 && e_fw.rel_l2 < 0.05, e_fw, 1.0, 0.05);
 
     // 4. Unaligned pointer fallback (+1 bf16 offset) across all 3 APIs.
     GuardedBuf<__nv_bfloat16> dq_u(qn + 1), dk_u(kvn + 1), dv_u(kvn + 1), do_u(qn + 1);
@@ -326,7 +330,9 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     std::copy(hq.begin(), hq.end(), tq.begin() + 1);
     std::copy(hk.begin(), hk.end(), tk.begin() + 1);
     std::copy(hv.begin(), hv.end(), tv.begin() + 1);
-    dq_u.upload(tq); dk_u.upload(tk); dv_u.upload(tv);
+    dq_u.upload(tq);
+    dk_u.upload(tk);
+    dv_u.upload(tv);
     std::vector<double> ref_u;
     cpu_sdpa_f64(hq, hk, hv, ref_u, rows, b, s, s, n_qh, n_kvh, hd, sc, 0);
     ES_CHECK(es_diff_fa3_bf16(do_u.ptr() + 1, dq_u.cptr() + 1, dk_u.cptr() + 1, dv_u.cptr() + 1, b, s, s, n_qh, n_kvh, hd, sc, 0, 0, stream));
@@ -334,7 +340,7 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
     const auto g_raw = do_u.download();
     std::vector<__nv_bfloat16> g_u(g_raw.begin() + 1, g_raw.end());
     const Err e_ua = cmp_bf16_f64(g_u, ref_u, rows, b, s, n_qh, hd);
-    report("unaligned_ptr_fallback_fa3_bf16", !e_ua.has_nan_inf && e_ua.rel_l2 < 0.01, e_ua, 1.0, 0.01);
+    report("unaligned_ptr_fallback_fa3_bf16", !e_ua.has_nan_inf && e_ua.max_abs <= 1.0 && e_ua.rel_l2 < 0.01, e_ua, 1.0, 0.01);
 
     // 5. Strict causal-isolation test: perturb future tokens j > i_cut by +1e4, assert rows [0..i_cut] change by EXACT 0.0!
     {
@@ -357,7 +363,11 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
                 }
             }
             GuardedBuf<__nv_bfloat16> dcq(cqn), dck1(ckvn), dcv1(ckvn), dck2(ckvn), dcv2(ckvn), do1(cqn), do2(cqn);
-            dcq.upload(cq); dck1.upload(ck); dcv1.upload(cv); dck2.upload(ck2); dcv2.upload(cv2);
+            dcq.upload(cq);
+            dck1.upload(ck);
+            dcv1.upload(cv);
+            dck2.upload(ck2);
+            dcv2.upload(cv2);
             auto check_iso = [&](const char* nm, auto&& fn) {
                 ES_CHECK(fn(do1.ptr(), dck1.cptr(), dcv1.cptr()));
                 ES_CHECK(fn(do2.ptr(), dck2.cptr(), dcv2.cptr()));
@@ -392,7 +402,9 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
         nk[3] = *reinterpret_cast<const __nv_bfloat16*>(&inf_b);
         nv[7] = *reinterpret_cast<const __nv_bfloat16*>(&ninf_b);
         GuardedBuf<__nv_bfloat16> dnq(qn), dnk(kvn), dnv(kvn), dno(qn);
-        dnq.upload(nq); dnk.upload(nk); dnv.upload(nv);
+        dnq.upload(nq);
+        dnk.upload(nk);
+        dnv.upload(nv);
         auto check_prop = [&](const char* lbl, auto&& fn) {
             dno.poison_and_verify(0x55u);
             ES_CHECK(fn(dno.ptr(), dnq.cptr(), dnk.cptr(), dnv.cptr()));
@@ -430,13 +442,17 @@ static void test_semantic_sabotage_and_specials(cudaStream_t stream, Rng& rng) {
             ES_CHECK(fn(dno.ptr()));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const bool fin = all_finite_bf16(dno.download());
-            Err ef; ef.has_nan_inf = !fin; ef.max_abs = fin ? 0.0 : 1.0;
+            Err ef;
+            ef.has_nan_inf = !fin;
+            ef.max_abs = fin ? 0.0 : 1.0;
             report(lbl, fin && dno.verify_canaries(lbl), ef, 0.0, 0.0);
         };
 
         // Subnormal amax (~1e-38f) must flush cleanly with zero NaN.
         std::vector<__nv_bfloat16> sq(qn, f32_bf16(1e-38f)), sk(kvn, f32_bf16(1e-38f)), sv(kvn, f32_bf16(1e-38f));
-        dnq.upload(sq); dnk.upload(sk); dnv.upload(sv);
+        dnq.upload(sq);
+        dnk.upload(sk);
+        dnv.upload(sv);
         check_fin("subnormal_amax_fa3_fp8", [&](void* o) {
             return es_diff_fa3_fp8(o, dnq.cptr(), dnk.cptr(), dnv.cptr(), b, s, s, n_qh, n_kvh, hd, sc, 0, 0, 0, stream);
         });
@@ -456,7 +472,9 @@ static void run_bench(cudaStream_t stream, Rng& rng) {
         fill_bf16(hk, rng, -1.0f, 1.0f);
         fill_bf16(hv, rng, -1.0f, 1.0f);
         GuardedBuf<__nv_bfloat16> dq(qn), dk(kvn), dv(kvn), dout(qn);
-        dq.upload(hq); dk.upload(hk); dv.upload(hv);
+        dq.upload(hq);
+        dk.upload(hk);
+        dv.upload(hv);
         for (int is_causal : {0, 1}) {
             const double flops_full = 4.0 * double(b) * double(n_qh) * double(s) * double(s) * double(hd);
             const double flops = is_causal ? (0.5 * flops_full) : flops_full;

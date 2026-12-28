@@ -223,7 +223,7 @@ pub:
 }
 
 @[heap]
-struct JobCapture {
+pub struct JobCapture {
 pub mut:
 	candidate_logits    []f32
 	logprobs            []TokenLogprob
@@ -268,13 +268,13 @@ pub:
 	cancel_epoch           i64
 	capture                &JobCapture = unsafe { nil }
 pub mut:
-	request_id          string
-	is_disconnected     ?fn () bool
-	on_keepalive        ?fn () bool
-	on_progress         ?fn (int, int, int) bool
-	guest_request       bool
-	sys_stash_key       string
-	sys_prompt_tokens   int
+	request_id        string
+	is_disconnected   ?fn () bool
+	on_keepalive      ?fn () bool
+	on_progress       ?fn (int, int, int) bool
+	guest_request     bool
+	sys_stash_key     string
+	sys_prompt_tokens int
 }
 
 // compute_step_rng_seed derives the per-step RNG seed. When an explicit seed >= 0
@@ -344,7 +344,7 @@ fn compute_mrope_pos_delta(spans []model.ImageEmbedSpan) int {
 	return mdelta
 }
 
-struct JobForwardState {
+pub struct JobForwardState {
 pub mut:
 	kv_synced_len           int
 	params                  cognition.SamplerParams
@@ -413,7 +413,7 @@ pub mut:
 	cancel_epoch            i64
 	request_id              string
 	answer_now              &AnswerNowRegistry = unsafe { nil }
-	first_forced_at         int = -1
+	first_forced_at         int                = -1
 	prompt_len              int
 	decoded_tokens          int
 	keep_decoded_kv         bool        = true
@@ -692,7 +692,14 @@ pub fn finalize_tool_calls_with_repair(parsed []cognition.ParsedToolCall, raw_co
 		if rep.repaired {
 			any_repaired = true
 		}
+		raw_id := tc.id.trim_space()
+		out_id := if rep.call_id.len > 0 && (raw_id.len == 0 || raw_id.starts_with('call_chatcmpl-')) {
+			rep.call_id
+		} else {
+			tc.id
+		}
 		out << cognition.ParsedToolCall{
+			id:   out_id
 			name: rep.name
 			args: rep.args
 		}
@@ -730,7 +737,10 @@ pub fn offer_reply_prefix_to_radix_multimodal(mut sched scheduler.Scheduler, mut
 		if gdn_slot < 0 {
 			return 0
 		}
-		cap_fn(gdn_slot, page_ids[..n_pages], ps) or { return 0 }
+		cap_fn(gdn_slot, page_ids[..n_pages], ps) or {
+			eprintln('[server] warn=radix_prefix_capture_failed slot=${gdn_slot} pages=${n_pages}')
+			return 0
+		}
 	}
 	_, newly_inserted := sched.radix_tree.insert_prefix_with_state_tracked(radix_tokens[..n_pages * ps],
 		page_ids[..n_pages], ps, -1, 0)

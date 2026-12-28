@@ -27,7 +27,7 @@ void exl3_trellis_matmul_kernel(
     int ntiles = n_dim >> 4;
     bool nt_valid = (nt < ntiles);
 
-    __shared__ uint32_t sh_tile[NT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][68]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ uint32_t sh_a[16][12];
 
     float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
@@ -120,7 +120,10 @@ void exl3_trellis_matmul_kernel(
                 const int32_t e0 = d_row_exp[r0];
                 if (e0 > 0) {
                     const float s0 = ldexpf(1.0f, e0);
-                    c00 *= s0; c01 *= s0; c10 *= s0; c11 *= s0;
+                    c00 *= s0;
+                    c01 *= s0;
+                    c10 *= s0;
+                    c11 *= s0;
                 }
             }
             half2* y_r0 = Y2 + (size_t)r0 * n_half2 + n_off;
@@ -132,7 +135,10 @@ void exl3_trellis_matmul_kernel(
                 const int32_t e1 = d_row_exp[r1];
                 if (e1 > 0) {
                     const float s1 = ldexpf(1.0f, e1);
-                    c02 *= s1; c03 *= s1; c12 *= s1; c13 *= s1;
+                    c02 *= s1;
+                    c03 *= s1;
+                    c12 *= s1;
+                    c13 *= s1;
                 }
             }
             half2* y_r1 = Y2 + (size_t)r1 * n_half2 + n_off;
@@ -368,7 +374,7 @@ void exl3_reconstruct_f16_batch_mixed_kernel(
     half* W_f16 = W_f16_base + (size_t)b * (size_t)k_dim * (size_t)n_dim;
 
     alignas(16) __shared__ half sh_w[16][72];
-    __shared__ uint32_t sh_tile[NT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     if (nt < ntiles) {
         const int tile_u32 = 8 * ebits;

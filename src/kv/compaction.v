@@ -1091,3 +1091,59 @@ pub fn count_unclosed_tool_calls_outside_code(text string) (int, int) {
 	}
 	return depth, total_open
 }
+
+pub struct ThinkTombstoneSummary {
+pub:
+	live_erased_tokens    i64
+	spilled_erased_tokens i64
+	spilled_spans_moved   int
+	closed_spans          int
+	unclosed_depth        int
+	surviving_tokens      int
+}
+
+// compact_think_spans_with_tombstones applies </think> erasure tombstones across
+// live and spilled spans when enabled and returns hole-free Survival-Time RoPE
+// positions for every surviving token (identity map when disabled).
+pub fn compact_think_spans_with_tombstones(token_ids []u32, think_start_id u32, think_end_id u32, spill_cutoff_pos int, enabled bool) !(ThinkTombstoneSummary, []int) {
+	if !enabled {
+		mut id_pos := []int{len: token_ids.len}
+		for i := 0; i < token_ids.len; i++ {
+			id_pos[i] = i
+		}
+		return ThinkTombstoneSummary{
+			surviving_tokens: token_ids.len
+		}, id_pos
+	}
+	if think_start_id == think_end_id {
+		return error('compact_think_spans_with_tombstones: think_start_id and think_end_id must differ')
+	}
+	mut ledger := new_think_tombstone_ledger()
+	mut closed_spans := 0
+	for i, tok in token_ids {
+		if tok == think_start_id {
+			ledger.mark_think_open(i)!
+		} else if tok == think_end_id {
+			closed := ledger.mark_think_close(i + 1, .live)!
+			if closed {
+				closed_spans++
+			}
+		}
+	}
+	moved := if spill_cutoff_pos > 0 { ledger.spill_live_tombstones(spill_cutoff_pos) } else { 0 }
+	mut rope_pos := []int{cap: token_ids.len}
+	for i := 0; i < token_ids.len; i++ {
+		if ledger.is_tombstoned(i) {
+			continue
+		}
+		rope_pos << ledger.survival_rope_position(i)!
+	}
+	return ThinkTombstoneSummary{
+		live_erased_tokens:    ledger.live_erased_tokens
+		spilled_erased_tokens: ledger.spilled_erased_tokens
+		spilled_spans_moved:   moved
+		closed_spans:          closed_spans
+		unclosed_depth:        ledger.open_depth
+		surviving_tokens:      rope_pos.len
+	}, rope_pos
+}

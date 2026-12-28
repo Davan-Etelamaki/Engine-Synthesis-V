@@ -411,8 +411,13 @@ static void test_compress_score_sabotage_flip(int& fail_count) {
     report_case("qsa_indexer_compress+score_sab_flip", ok_qsa, (b0 == 2 && b1 == 0) ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fail_count);
     std::printf("  top1_flip=%d->%d\n", b0, b1);
 
-    cudaFree(d_sk); cudaFree(d_bk); cudaFree(d_qi); cudaFree(d_hw);
-    cudaFree(d_bid); cudaFree(d_sc); cudaFree(d_rec);
+    cudaFree(d_sk);
+    cudaFree(d_bk);
+    cudaFree(d_qi);
+    cudaFree(d_hw);
+    cudaFree(d_bid);
+    cudaFree(d_sc);
+    cudaFree(d_rec);
 }
 
 static void test_compress_poison_and_roofline(int& fail_count) {
@@ -449,6 +454,119 @@ static void test_compress_poison_and_roofline(int& fail_count) {
     law33::run_canary_self_test(fail_count);
 }
 
+static void test_cert_screen_exact_1024(int& fail_count) {
+    const int num_blocks = 1024;
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int top_k = 64;
+
+    Xorshift32 rng(0xCE471024u);
+    std::vector<half> h_q((size_t)n_heads * head_dim, f32_to_f16(1.0f));
+    std::vector<half> h_k((size_t)num_blocks * n_heads * head_dim);
+    std::vector<half> h_w = {f32_to_f16(1.0f), f32_to_f16(0.5f), f32_to_f16(1.5f), f32_to_f16(0.75f)};
+    // First 512 blocks strictly negative (prunable by cert screen),
+    // next 256 mixed-sign, last 256 positive.
+    for (int b = 0; b < num_blocks; ++b) {
+        for (int h = 0; h < n_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                float r = (float)(rng.next_u32() & 0xFFFFu) / 65535.0f;
+                float v = (b < 512) ? -(0.1f + 0.9f * r)
+                        : (b < 768) ? (-1.0f + 2.0f * r)
+                                    : (0.05f + 0.95f * r);
+                h_k[((size_t)b * n_heads + h) * head_dim + d] = f32_to_f16(v);
+            }
+        }
+    }
+    auto ref_fp64 = cpu_ref_scores_fp64(h_q, h_k, &h_w, num_blocks, n_heads, head_dim);
+    std::vector<int> order(num_blocks);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (ref_fp64[a] != ref_fp64[b]) return ref_fp64[a] > ref_fp64[b];
+        return a < b;
+    });
+
+    half *d_q = nullptr, *d_k = nullptr, *d_w = nullptr;
+    int* d_ids = nullptr;
+    float* d_scores = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ids, top_k * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_scores, top_k * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    int rc = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, nullptr, d_q, d_k, d_w,
+        num_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int> h_ids(top_k);
+    std::vector<float> h_scores(top_k);
+    CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, top_k * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    int mismatches = (rc != 0) ? 1 : 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < top_k; ++i) {
+        if (h_ids[i] != order[i]) ++mismatches;
+        float d = std::fabs(h_scores[i] - (float)ref_fp64[order[i]]);
+        if (d > max_err) max_err = d;
+    }
+    report_case("qsa_cert_screen_exact_1024", mismatches == 0 && max_err < 1e-3f,
+                max_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    std::printf("  mismatches=%d\n", mismatches);
+
+    // Non-finite query guard: +Inf q_idx must NOT be pruned (must propagate +Inf score).
+    std::vector<half> h_q_inf = h_q;
+    h_q_inf[0] = __ushort_as_half(0x7C00u);  // +Inf in FP16
+    CUDA_CHECK(cudaMemcpy(d_q, h_q_inf.data(), h_q_inf.size() * sizeof(half), cudaMemcpyHostToDevice));
+    int rc_inf = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, nullptr, d_q, d_k, d_w,
+        num_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    const float inf_top0 = h_scores[0];
+    bool inf_ok = (rc_inf == 0) && std::isinf(inf_top0) && (inf_top0 > 0.0f);
+
+    // NaN query guard: verify NaN in head 0 matches exact CPU FP32 oracle (fmaxf(0, NaN)==0,
+    // heads 1..3 remain active so positive blocks 768..1023 are NOT pruned to 0.0).
+    std::vector<half> h_q_nan = h_q;
+    h_q_nan[0] = __ushort_as_half(0x7E00u);
+    auto nan_ref_scores = cpu_ref_scores_fp32(h_q_nan, h_k, &h_w, num_blocks, n_heads, head_dim);
+    std::vector<int> nan_order(num_blocks);
+    std::iota(nan_order.begin(), nan_order.end(), 0);
+    std::sort(nan_order.begin(), nan_order.end(), [&](int a, int b) {
+        if (nan_ref_scores[a] != nan_ref_scores[b]) return nan_ref_scores[a] > nan_ref_scores[b];
+        return a < b;
+    });
+    CUDA_CHECK(cudaMemcpy(d_q, h_q_nan.data(), h_q_nan.size() * sizeof(half), cudaMemcpyHostToDevice));
+    int rc_nan = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, nullptr, d_q, d_k, d_w,
+        num_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, top_k * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    float nan_max_err = 0.0f;
+    int nan_id_mismatches = 0;
+    for (int i = 0; i < top_k; ++i) {
+        if (h_ids[i] != nan_order[i]) ++nan_id_mismatches;
+        float d = std::fabs(h_scores[i] - nan_ref_scores[nan_order[i]]);
+        if (d > nan_max_err) nan_max_err = d;
+    }
+    bool nan_ok = (rc_nan == 0) && inf_ok && (nan_id_mismatches == 0) &&
+                  (nan_max_err < 1e-3f) && (h_scores[0] > 100.0f);
+    report_case("qsa_cert_screen_nan_q_guard", nan_ok, nan_ok ? nan_max_err : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    std::printf("  inf_top0=%s nan_top0=%.4f nan_ref0=%.4f id_mismatches=%d\n",
+                std::isinf(inf_top0) ? "+Inf" : "FINITE", h_scores[0],
+                nan_ref_scores[nan_order[0]], nan_id_mismatches);
+
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_scores));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -459,6 +577,7 @@ int main(int argc, char** argv) {
     test_tie_breaking_and_hot_page_recency(fail_count);
     test_compress_score_sabotage_flip(fail_count);
     test_compress_poison_and_roofline(fail_count);
+    test_cert_screen_exact_1024(fail_count);
     std::printf("SUMMARY: %s (failures=%d)\n", fail_count == 0 ? "ALL PASS" : "FAILED", fail_count);
     return fail_count == 0 ? 0 : 1;
 }

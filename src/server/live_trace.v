@@ -331,8 +331,12 @@ fn (mut c LiveTraceCollector) drain_chunks_locked() {
 			spins++
 		}
 		avail := int(stdatomic.load_u64(&ch.committed))
-		limit := if reserved < avail { reserved } else { avail }
-		for i := 0; i < limit; i++ {
+		if avail < reserved {
+			// Leave the chunk in full state so writers skip it and the next drain
+			// completes once all in-flight writers commit (prevents chunk reset race).
+			continue
+		}
+		for i := 0; i < reserved; i++ {
 			ev := ch.events[i]
 			if ev.sym_id >= 0 && ev.sym_id < c.symbols.len {
 				mut sym := &c.symbols[ev.sym_id]

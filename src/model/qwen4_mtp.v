@@ -111,6 +111,7 @@ fn mtp_parse_hot_blocks_env() int {
 // because Qwen4's 248k vocab spreads common English/code tokens across the full
 // range (including >32k and >151k). Set EXL3_MTP_HOT_BLOCKS=<N> to opt into a
 // prefix shortlist plus special-token blocks.
+@[unsafe]
 fn (mut m Qwen4ExpModel) ensure_mtp_hot_blocks(vocab_size int) (&u16, int) {
 	if !cuda.is_cuda_enabled() || vocab_size <= 0 || (vocab_size & 127) != 0 {
 		return unsafe { &u16(nil) }, 0
@@ -191,6 +192,7 @@ fn (mut m Qwen4ExpModel) ensure_mtp_hot_blocks(vocab_size int) (&u16, int) {
 	return cache.d_hot_blocks, cache.num_hot
 }
 
+@[unsafe]
 fn (mut m Qwen4ExpModel) ensure_mtp_dynamic_shortlist(hidden_dim int, vocab_size int) (&u16, int, bool) {
 	if !cuda.is_cuda_enabled() || vocab_size <= 0 || (vocab_size & 127) != 0 || hidden_dim <= 0
 		|| !m.act.lm_head_exl3 || m.act.lm_head_w == unsafe { nil } {
@@ -200,12 +202,10 @@ fn (mut m Qwen4ExpModel) ensure_mtp_dynamic_shortlist(hidden_dim int, vocab_size
 	req_blocks := m.cfg.mtp_shortlist_blocks
 	mut cache := &m.mtp_hot_cache
 	if req_blocks != cache.cached_shortlist_blocks {
-		if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil } {
+		if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil }
+			|| m.mtp_head.step_graph_pin_held {
 			cuda.stream_synchronize(m.streams.compute)
-			cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
-			m.mtp_head.step_graph = unsafe { nil }
-			m.mtp_head.step_exec = unsafe { nil }
-			m.mtp_head.step_graph_captured = false
+			destroy_mtp_step_graph(mut m.mtp_head)
 			cache.step_graph_warmed = false
 		}
 		cache.cached_shortlist_blocks = req_blocks
@@ -353,6 +353,7 @@ pub fn (mut m Qwen4ExpModel) record_slot_supp_tokens(slot int, toks []u32) {
 // sync_slot_supp_blocks_dev keeps two fixed device addresses (d_supp_blocks_active
 // and d_num_supp_blocks) updated via async H2D copy so the captured MTP CUDA graph
 // never invalidates or re-captures when supplement blocks grow or slots switch.
+@[unsafe]
 fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) !(&i32, &i32) {
 	if slot < 0 || !cuda.is_cuda_enabled() || m.device_arena.dry_run {
 		return unsafe { &i32(nil) }, unsafe { &i32(nil) }
@@ -520,6 +521,26 @@ fn (mut m Qwen4ExpModel) set_mtp_last_draft_steps(slot int, val int) {
 	m.mtp_head.last_draft_steps[slot] = val
 }
 
+// destroy_mtp_step_graph destroys step_graph/step_exec and releases any held
+// stream graph-pin refcount exactly once (zero double-unpin, zero leaked pin).
+pub fn destroy_mtp_step_graph(mut head MtpHeadDesc) {
+	if head.step_graph != unsafe { nil } || head.step_exec != unsafe { nil } {
+		cuda.graph_destroy_pair(head.step_graph, head.step_exec)
+		head.step_graph = unsafe { nil }
+		head.step_exec = unsafe { nil }
+		head.step_graph_captured = false
+	}
+	if head.step_graph_pin_held {
+		s := head.step_graph_pin_stream
+		head.step_graph_pin_held = false
+		head.step_graph_pin_stream = unsafe { nil }
+		rc := cuda.stream_graph_pin_end(s)
+		if rc != 0 {
+			eprintln('[mtp] stream_graph_pin_end failed: rc=${rc}')
+		}
+	}
+}
+
 fn abort_mtp_capture(stream cuda.Stream) {
 	mut gr := cuda.Graph(unsafe { nil })
 	mut ex := cuda.GraphExec(unsafe { nil })
@@ -592,8 +613,15 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	}
 
 	gkey := cuda.GraphBucketKey{
-		bucket_rows:   m.graph_runner.select_bucket(bsz)
-		max_seq_pages: m.graph_runner.max_seq_pages
+		bucket_rows:       m.graph_runner.select_bucket(bsz)
+		max_seq_pages:     m.graph_runner.max_seq_pages
+		lm_head_screen:    m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4 && m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
+		moe_conf_topk:     m.cfg.moe_conf_topk
+		moe_conf_thresh:   if m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
+		moe_budget_tokens: if m.cfg.moe_spec_budget > 0 { m.cfg.moe_spec_budget } else { 0 }
+		aqua_active:       m.aqua_state.enabled
+		sgf_active:        m.aqua_state.sgf_enabled
+		lora_id:           m.lora_stack.graph_cache_key()
 	}
 	mut desc_val := C.EsGraphDesc{
 		active_rows:     i32(bsz)
@@ -626,30 +654,36 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 		if bsz == 1 && m.cfg.draft_lm_32k_enabled {
 			use_draft_32k = m.ensure_draft_lm32k(hidden_dim, vocab_size)
 			if use_draft_32k {
-				d_supp_ptr, d_num_supp_ptr = m.sync_slot_supp_blocks_dev(slot)!
+				d_supp_ptr, d_num_supp_ptr = unsafe { m.sync_slot_supp_blocks_dev(slot)! }
 			}
 		}
 		if m.mtp_head.step_graph_captured && m.mtp_head.step_graph_draft32k != use_draft_32k {
 			cuda.stream_synchronize(m.streams.compute)
-			cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
-			m.mtp_head.step_graph = unsafe { nil }
-			m.mtp_head.step_exec = unsafe { nil }
-			m.mtp_head.step_graph_captured = false
+			destroy_mtp_step_graph(mut m.mtp_head)
 			m.mtp_hot_cache.step_graph_warmed = false
 		}
 		if !use_draft_32k {
-			dyn_hot, dyn_n, dyn_ok := m.ensure_mtp_dynamic_shortlist(hidden_dim, vocab_size)
+			dyn_hot, dyn_n, dyn_ok := unsafe { m.ensure_mtp_dynamic_shortlist(hidden_dim, vocab_size) }
 			if dyn_ok {
 				d_hot_blocks = dyn_hot
 				num_hot_blocks = dyn_n
 				use_dyn_shortlist = true
 			} else {
-				d_hot_blocks, num_hot_blocks = m.ensure_mtp_hot_blocks(vocab_size)
+				d_hot_blocks, num_hot_blocks = unsafe { m.ensure_mtp_hot_blocks(vocab_size) }
 			}
 		}
 	}
 
 	grouped_pfh := m.mtp_head.pre_fc_norm_hidden_len > 0 && m.mtp_head.pre_fc_norm_hidden_len == hc_mult * hidden_dim && m.mtp_head.streams_f32 != unsafe { nil } && m.mtp_head.normed_streams_f16 != unsafe { nil } && m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil }
+	step_graph_key := 's=${slot}:b=${bsz}:d32=${use_draft_32k}:ds=${use_dyn_shortlist}:gp=${grouped_pfh}:nd=${num_drafts}:i8=${m.cfg.hc_int8}:nb=${num_hot_blocks}'
+	if is_full_mtp && m.mtp_head.step_graph_captured
+		&& (m.mtp_head.step_graph_draft32k != use_draft_32k
+		|| m.mtp_head.step_graph_key != step_graph_key) {
+		cuda.stream_synchronize(m.streams.compute)
+		destroy_mtp_step_graph(mut m.mtp_head)
+		m.mtp_head.step_graph_key = ''
+		m.mtp_hot_cache.step_graph_warmed = false
+	}
 	if is_full_mtp && m.hc_slots.streams_f32 != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
 		src_streams := unsafe { voidptr(u64(m.hc_slots.streams_f32) + u64(m.hc_slots.last_offset) * u64(hc_mult) * u64(hidden_dim) * 4) }
 		cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_streams, u64(bsz) * u64(hc_mult) * u64(hidden_dim) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
@@ -715,10 +749,21 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	mut wrote_drafts := false
 	mut mtp_capture_active := false
 	mut mtp_capture_locked := false
+	mut mtp_capture_pin_held := false
+	mut mtp_capture_pin_stream := cuda.Stream(unsafe { nil })
 	mut mtp_graph_disabled := false
 	defer {
 		if mtp_capture_active {
 			abort_mtp_capture(m.streams.compute)
+		}
+		if mtp_capture_pin_held {
+			ps := mtp_capture_pin_stream
+			mtp_capture_pin_held = false
+			mtp_capture_pin_stream = unsafe { nil }
+			rc_pe := cuda.stream_graph_pin_end(ps)
+			if rc_pe != 0 {
+				eprintln('[mtp] defer stream_graph_pin_end failed: rc=${rc_pe}')
+			}
 		}
 		if mtp_capture_locked && m.graph_runner.capture_mu != unsafe { nil } {
 			mtp_capture_locked = false
@@ -728,14 +773,14 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	empty_i32 := []i32{}
 	for s := 0; s < num_drafts; s++ {
 		if dry_run {
-			trace << 'mtp_step=${s}:es_mtp_draft_step(bsz=${bsz},dim=${hidden_dim},vocab=${vocab_size})'
+			trace << 'mtp_step=' + s.str() + ':es_mtp_draft_step(bsz=' + bsz.str() + ',dim=' + hidden_dim.str() + ',vocab=' + vocab_size.str() + ')'
 			continue
 		}
 		if !m.mtp_head.active {
 			return error('MTP draft head not active')
 		}
 		if is_full_mtp {
-			m.tap_stage('mtp${s}:in', cur_hidden, bsz, hidden_dim, false)!
+			m.tap_stage('mtp' + s.str() + ':in', cur_hidden, bsz, hidden_dim, false)!
 			mut pos_src := voidptr(0)
 			mut len_src := voidptr(0)
 			if use_pinned_meta {
@@ -795,7 +840,23 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					if m.graph_runner.dma_stream != unsafe { nil } {
 						cuda.stream_synchronize(m.graph_runner.dma_stream)
 					}
+					rc_pin := cuda.stream_graph_pin_begin(m.streams.compute)
+					if rc_pin == 0 {
+						mtp_capture_pin_held = true
+						mtp_capture_pin_stream = m.streams.compute
+					} else {
+						eprintln('[mtp] stream_graph_pin_begin failed: rc=${rc_pin}')
+					}
 					if cuda.stream_begin_capture(m.streams.compute) != 0 {
+						if mtp_capture_pin_held {
+							ps := mtp_capture_pin_stream
+							mtp_capture_pin_held = false
+							mtp_capture_pin_stream = unsafe { nil }
+							rc_pe := cuda.stream_graph_pin_end(ps)
+							if rc_pe != 0 {
+								eprintln('[mtp] begin_capture fail stream_graph_pin_end failed: rc=${rc_pe}')
+							}
+						}
 						capturing_mtp = false
 						mtp_graph_disabled = true
 						mtp_capture_locked = false
@@ -975,10 +1036,34 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					mut ex := cuda.GraphExec(unsafe { nil })
 					rc_ec := cuda.stream_end_capture_and_instantiate(m.streams.compute, &gr, &ex)
 					if rc_ec == 0 {
+						if m.mtp_head.step_graph_pin_held {
+							old_ps := m.mtp_head.step_graph_pin_stream
+							m.mtp_head.step_graph_pin_held = false
+							m.mtp_head.step_graph_pin_stream = unsafe { nil }
+							rc_old := cuda.stream_graph_pin_end(old_ps)
+							if rc_old != 0 {
+								eprintln('[mtp] replace stream_graph_pin_end failed: rc=${rc_old}')
+							}
+						}
+						if mtp_capture_pin_held {
+							m.mtp_head.step_graph_pin_held = true
+							m.mtp_head.step_graph_pin_stream = mtp_capture_pin_stream
+							mtp_capture_pin_held = false
+							mtp_capture_pin_stream = unsafe { nil }
+						}
 						m.mtp_head.step_graph = gr
 						m.mtp_head.step_exec = ex
 						m.mtp_head.step_graph_captured = true
 						m.mtp_head.step_graph_draft32k = use_draft_32k
+						m.mtp_head.step_graph_key = step_graph_key
+					} else if mtp_capture_pin_held {
+						ps := mtp_capture_pin_stream
+						mtp_capture_pin_held = false
+						mtp_capture_pin_stream = unsafe { nil }
+						rc_pe := cuda.stream_graph_pin_end(ps)
+						if rc_pe != 0 {
+							eprintln('[mtp] end_capture fail stream_graph_pin_end failed: rc=${rc_pe}')
+						}
 					}
 					if mtp_capture_locked && m.graph_runner.capture_mu != unsafe { nil } {
 						mtp_capture_locked = false
@@ -1015,7 +1100,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					global_sc: m.act.lm_head_gsc
 				}
 				if !dry_run {
-					m.tap_stage('mtp${s}:hidden', m.mtp_head.next_hidden, bsz, hidden_dim, false)!
+					m.tap_stage('mtp' + s.str() + ':hidden', m.mtp_head.next_hidden, bsz, hidden_dim, false)!
 				}
 				rc_lm := m.run_linear(m.mtp_head.next_hidden, &lm_lin, m.act.logits_f16, bsz, hidden_dim, vocab_size)
 				if rc_lm != 0 {
@@ -1026,7 +1111,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					return error('mtp cast_f16_to_f32 failed: rc=${rc_cast}')
 				}
 				if !dry_run {
-					m.tap_stage('mtp${s}:logits', m.mtp_head.logits_buf, bsz, vocab_size, true)!
+					m.tap_stage('mtp' + s.str() + ':logits', m.mtp_head.logits_buf, bsz, vocab_size, true)!
 				}
 				rc_samp := cuda.sample_top_k_p(m.mtp_head.logits_buf, unsafe { nil }, unsafe { nil }, step_dst, unsafe { nil }, i32(bsz), i32(vocab_size), 0, f32(0.0), i32(1), f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(s + 1), m.streams.compute)
 				if rc_samp != 0 {

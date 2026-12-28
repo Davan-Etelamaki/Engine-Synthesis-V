@@ -326,7 +326,7 @@ fn gct_embed_and_patch(embed_bf16 voidptr, vocab_size int, hidden_dim int, token
 			cuda.free_device(d_base)
 		}
 	}
-	rc_lu := cuda.diff_embed_lookup_bf16(unsafe { &int(d_ids) }, embed_bf16, d_base, base_len,
+	rc_lu := cuda.diff_embed_lookup_bf16(unsafe { &i32(d_ids) }, embed_bf16, d_base, base_len,
 		hidden_dim, vocab_size, stream)
 	if rc_lu != 0 {
 		return error('${label}: diff_embed_lookup_bf16 failed rc=${rc_lu}')
@@ -897,20 +897,25 @@ fn gct_t5_attention_with_rel_bias(q_ptr voidptr, k_ptr voidptr, v_ptr voidptr, a
 
 const t5_max_rel_bias_cache_entries = 16
 
+fn gct_t5_rel_bias_sync_streams(stream cuda.Stream, owning_stream cuda.Stream, label string) {
+	if stream != unsafe { nil } {
+		sync_stream_log(stream, label)
+	}
+	if owning_stream != unsafe { nil } && owning_stream != stream {
+		sync_stream_log(owning_stream, label)
+	}
+}
+
 fn gct_t5_rel_bias_cache_put(mut w GpuModelWeights, cache_key string, dev_ptr voidptr, pb_bytes u64, nh int, seq_len int, stream cuda.Stream) {
 	if existing := w.t5_rel_bias_cache[cache_key] {
 		if existing.dev_ptr != unsafe { nil } && existing.dev_ptr != dev_ptr {
-			if stream != unsafe { nil } {
-				sync_stream_log(stream, 't5.rel_bias_cache.replace')
-			} else if w.fp8_stream != unsafe { nil } {
-				sync_stream_log(w.fp8_stream, 't5.rel_bias_cache.replace')
-			}
+			gct_t5_rel_bias_sync_streams(stream, w.fp8_stream, 't5.rel_bias_cache.replace')
 			cuda.free_device(existing.dev_ptr)
-			if w.total_vram_bytes >= existing.bytes {
-				w.total_vram_bytes -= existing.bytes
-			} else {
-				w.total_vram_bytes = 0
-			}
+		}
+		if w.total_vram_bytes >= existing.bytes {
+			w.total_vram_bytes -= existing.bytes
+		} else {
+			w.total_vram_bytes = 0
 		}
 	} else if w.t5_rel_bias_cache.len >= t5_max_rel_bias_cache_entries {
 		mut evict_key := ''
@@ -921,17 +926,13 @@ fn gct_t5_rel_bias_cache_put(mut w GpuModelWeights, cache_key string, dev_ptr vo
 		if evict_key.len > 0 {
 			if ev := w.t5_rel_bias_cache[evict_key] {
 				if ev.dev_ptr != unsafe { nil } {
-					if stream != unsafe { nil } {
-						sync_stream_log(stream, 't5.rel_bias_cache.evict')
-					} else if w.fp8_stream != unsafe { nil } {
-						sync_stream_log(w.fp8_stream, 't5.rel_bias_cache.evict')
-					}
+					gct_t5_rel_bias_sync_streams(stream, w.fp8_stream, 't5.rel_bias_cache.evict')
 					cuda.free_device(ev.dev_ptr)
-					if w.total_vram_bytes >= ev.bytes {
-						w.total_vram_bytes -= ev.bytes
-					} else {
-						w.total_vram_bytes = 0
-					}
+				}
+				if w.total_vram_bytes >= ev.bytes {
+					w.total_vram_bytes -= ev.bytes
+				} else {
+					w.total_vram_bytes = 0
 				}
 			}
 			w.t5_rel_bias_cache.delete(evict_key)

@@ -7,8 +7,51 @@ import strings
 
 struct FileCache {
 mut:
+	root      string
+	has_git   bool
+	tracked   map[string]bool
 	data      map[string]string
 	dir_files map[string][]string
+}
+
+fn (mut c FileCache) init_tracked(root string) {
+	c.root = root
+	c.has_git = os.exists(os.join_path(root, '.git'))
+	c.tracked = map[string]bool{}
+	if !c.has_git {
+		return
+	}
+	res := os.exec(['git', '-C', root, 'ls-files'])
+	if res.exit_code != 0 {
+		// Fail closed: if git listing fails, do not exclude any bundle test name.
+		c.has_git = false
+		return
+	}
+	for line in split_lines(res.output) {
+		if line.len > 0 {
+			c.tracked[line] = true
+		}
+	}
+}
+
+fn (c &FileCache) rel_path(full_path string) string {
+	prefix := c.root + '/'
+	if starts_with_str(full_path, prefix) {
+		return full_path[prefix.len..full_path.len]
+	}
+	return full_path
+}
+
+fn (c &FileCache) should_skip_bundle(full_path string, name string) bool {
+	if !is_transient_bundle_test_name(name) {
+		return false
+	}
+	// Never hide checked-in files or non-git fixture files; exclude only untracked scratch bundles.
+	if !c.has_git {
+		return false
+	}
+	rel := c.rel_path(full_path)
+	return !(rel in c.tracked)
 }
 
 fn (mut c FileCache) read(path string) string {
@@ -27,14 +70,21 @@ fn (mut c FileCache) all_sorted(dir string) []string {
 	if dir in c.dir_files {
 		return c.dir_files[dir]
 	}
-	files := collect_all_sorted(dir)
+	mut files := []string{}
+	if os.is_dir(dir) {
+		walk_all_filtered(dir, c, mut files)
+		files.sort()
+	}
 	c.dir_files[dir] = files
 	return files
 }
 
 struct LexState {
 mut:
-	in_block bool
+	in_block  bool
+	in_str    bool
+	str_quote u8
+	str_raw   bool
 }
 
 fn is_space(c u8) bool {
@@ -210,32 +260,33 @@ fn split_lines(content string) []string {
 	return lines
 }
 
-fn walk_all(dir string, mut out []string) {
+fn is_transient_bundle_test_name(name string) bool {
+	if !ends_with_str(name, '_test.v') {
+		return false
+	}
+	return starts_with_str(name, '_es_bundle_') || starts_with_str(name, '_es_vcov_bundle_')
+		|| starts_with_str(name, '_es_gpu_bundle_')
+}
+
+fn walk_all_filtered(dir string, c &FileCache, mut out []string) {
 	entries := os.ls(dir) or { return }
 	for name in entries {
 		if name == '.' || name == '..' {
 			continue
 		}
 		p := os.join_path(dir, name)
+		if c.should_skip_bundle(p, name) {
+			continue
+		}
 		if os.is_dir(p) {
-			walk_all(p, mut out)
+			walk_all_filtered(p, c, mut out)
 		} else if os.is_file(p) {
 			out << p
 		}
 	}
 }
 
-fn collect_all_sorted(dir string) []string {
-	mut files := []string{}
-	if !os.is_dir(dir) {
-		return files
-	}
-	walk_all(dir, mut files)
-	files.sort()
-	return files
-}
-
-fn collect_direct_sorted(dir string) []string {
+fn collect_direct_filtered(dir string, c &FileCache) []string {
 	mut files := []string{}
 	if !os.is_dir(dir) {
 		return files
@@ -246,6 +297,9 @@ fn collect_direct_sorted(dir string) []string {
 			continue
 		}
 		p := os.join_path(dir, name)
+		if c.should_skip_bundle(p, name) {
+			continue
+		}
 		if os.is_file(p) {
 			files << p
 		}
@@ -302,135 +356,71 @@ fn strip_comments_raw(line string, mut st LexState) string {
 	return out.str()
 }
 
-fn strip_comments_v(line string, mut st LexState) string {
-	mut out := strings.new_builder(line.len)
+fn lex_v_line(line string, mut st LexState) (string, string) {
+	mut stripped := strings.new_builder(line.len)
+	mut masked := strings.new_builder(line.len)
 	mut i := 0
 	n := line.len
 	for i < n {
 		if st.in_block {
 			p := index_from(line, i, '*/')
 			if p < 0 {
-				i = n
 				break
 			}
 			i = p + 2
 			st.in_block = false
 			continue
 		}
-		mut p := -1
-		mut kind := u8(0)
-		mut j := i
-		for j < n {
-			ch := line[j]
-			if is_quote_v(ch) || ch == 47 {
-				p = j
-				kind = ch
-				break
-			}
-			j++
-		}
-		if p < 0 {
-			out.write_string(line[i..n])
-			break
-		}
-		if p > i {
-			out.write_string(line[i..p])
-		}
-		if kind == 47 {
-			if p + 1 < n && line[p + 1] == 47 {
-				break
-			}
-			if p + 1 < n && line[p + 1] == 42 {
-				st.in_block = true
-				i = p + 2
-				continue
-			}
-			out.write_u8(47)
-			i = p + 1
-			continue
-		}
-		out.write_u8(kind)
-		i = p + 1
-		mut closed := false
-		for i < n {
-			c := line[i]
-			if c == 92 {
+		if st.in_str {
+			ch := line[i]
+			if !st.str_raw && ch == 92 {
+				stripped.write_u8(ch)
+				masked.write_u8(32)
 				if i + 1 < n {
-					out.write_u8(line[i])
-					out.write_u8(line[i + 1])
+					stripped.write_u8(line[i + 1])
+					masked.write_u8(32)
 					i += 2
 				} else {
-					out.write_u8(line[i])
 					i++
 				}
 				continue
 			}
-			if c == kind {
-				out.write_u8(c)
-				i++
-				closed = true
-				break
-			}
-			out.write_u8(c)
+			stripped.write_u8(ch)
+			masked.write_u8(32)
 			i++
+			if ch == st.str_quote {
+				st.in_str = false
+				st.str_quote = 0
+				st.str_raw = false
+			}
+			continue
 		}
-		if !closed {
-			break
-		}
-	}
-	return out.str()
-}
-
-fn mask_strings_v(s string) string {
-	mut out := strings.new_builder(s.len)
-	mut i := 0
-	n := s.len
-	for i < n {
-		mut p := -1
-		mut kind := u8(0)
-		mut j := i
-		for j < n {
-			ch := s[j]
-			if is_quote_v(ch) {
-				p = j
-				kind = ch
+		ch := line[i]
+		if ch == 47 && i + 1 < n {
+			if line[i + 1] == 47 {
 				break
 			}
-			j++
-		}
-		if p < 0 {
-			out.write_string(s[i..n])
-			break
-		}
-		if p > i {
-			out.write_string(s[i..p])
-		}
-		mut k := p + 1
-		mut end := n
-		for k < n {
-			c := s[k]
-			if c == 92 {
-				if k + 1 < n {
-					k += 2
-				} else {
-					k++
-				}
+			if line[i + 1] == 42 {
+				st.in_block = true
+				i += 2
 				continue
 			}
-			if c == kind {
-				end = k + 1
-				break
-			}
-			k++
 		}
-		mut remaining := end - p
-		for remaining > 0 {
-			out.write_u8(32)
-			remaining--
+		if is_quote_v(ch) {
+			is_raw := i > 0 && line[i - 1] == 114 && (i == 1 || !is_ident_char(line[i - 2]))
+			st.in_str = true
+			st.str_quote = ch
+			st.str_raw = is_raw
+			stripped.write_u8(ch)
+			masked.write_u8(32)
+			i++
+			continue
 		}
-		i = end
+		stripped.write_u8(ch)
+		masked.write_u8(ch)
+		i++
 	}
-	return out.str()
+	return stripped.str(), masked.str()
 }
 
 // ---------- Check 1: silent GPU skips ----------
@@ -855,27 +845,27 @@ fn check_compile_guards(file string, lines []string, mut hits []string) {
 	mut lex := LexState{}
 	for idx, raw in lines {
 		line_no := idx + 1
-		line := strip_comments_raw(raw, mut lex)
+		line, ms := lex_v_line(raw, mut lex)
 		if !st.in_fn {
-			if !starts_fn_line(line) {
+			if !starts_fn_line(ms) {
 				continue
 			}
 			st.in_fn = true
 			st.fn_file = file
 			st.fn_line = line_no
-			st.fn_name = trim_left(line)
+			st.fn_name = trim_left(ms)
 			st.saw_cuda_guard = false
 			st.fn_fail_closed = false
 			st.depth = 0
 			st.in_neg_guard = false
 			st.neg_depth = 0
 		}
-		opens := count_byte(line, 123)
-		closes := count_byte(line, 125)
-		if is_compile_if_cuda(line, false) {
+		opens := count_byte(ms, 123)
+		closes := count_byte(ms, 125)
+		if is_compile_if_cuda(ms, false) {
 			st.saw_cuda_guard = true
 		}
-		if is_compile_if_cuda(line, true) {
+		if is_compile_if_cuda(ms, true) {
 			st.in_neg_guard = true
 			st.neg_depth = 0
 		}
@@ -884,7 +874,7 @@ fn check_compile_guards(file string, lines []string, mut hits []string) {
 				st.fn_fail_closed = true
 			}
 			st.neg_depth += opens - closes
-			if st.neg_depth <= 0 && (opens > 0 || closes > 0 || has_substr(line, '}')) {
+			if st.neg_depth <= 0 && (opens > 0 || closes > 0 || has_substr(ms, '}')) {
 				st.in_neg_guard = false
 			}
 		}

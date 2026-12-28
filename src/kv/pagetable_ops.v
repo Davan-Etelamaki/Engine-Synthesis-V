@@ -817,29 +817,128 @@ pub:
 	version u64
 }
 
+struct ProvenanceOrderEntry {
+	page_id int
+	cookie  u64
+}
+
 pub struct PageProvenanceTable {
 pub mut:
 	next_cookie u64 = 1
 	stamps      map[int]PageStamp
+mut:
+	order       []ProvenanceOrderEntry
+	order_head  int
+	stale_count int
 }
 
 pub fn new_page_provenance_table() PageProvenanceTable {
 	return PageProvenanceTable{
 		next_cookie: 1
 		stamps:      map[int]PageStamp{}
+		order:       []ProvenanceOrderEntry{}
 	}
 }
 
-pub fn (mut t PageProvenanceTable) issue_stamp(page_id int) PageStamp {
-	if page_id !in t.stamps && t.stamps.len >= 131072 {
-		for pid, cur in t.stamps {
-			if cur.cookie == 0 || pid != page_id {
-				t.stamps.delete(pid)
+fn (mut t PageProvenanceTable) compact_order() {
+	mut write_idx := 0
+	for i := t.order_head; i < t.order.len; i++ {
+		e := t.order[i]
+		if cur := t.stamps[e.page_id] {
+			if (e.cookie == 0 && cur.cookie == 0) || (e.cookie != 0 && cur.cookie == e.cookie) {
+				t.order[write_idx] = e
+				write_idx++
+			}
+		}
+	}
+	t.order.trim(write_idx)
+	t.order_head = 0
+}
+
+fn (mut t PageProvenanceTable) maybe_compact_order() {
+	if (t.order_head >= 1024 && t.order_head * 2 >= t.order.len)
+		|| (t.order.len >= 1024 && t.order.len > (t.stamps.len + t.stale_count) * 2) {
+		t.compact_order()
+	}
+}
+
+pub fn (mut t PageProvenanceTable) evict_one_for_cap() {
+	// Pass 1: prefer evicting stale/invalidated entries (cookie == 0) in FIFO order
+	// so live write-behind stamps are preserved whenever stale entries exist.
+	if t.stale_count > 0 {
+		for i := t.order_head; i < t.order.len; i++ {
+			e := t.order[i]
+			if e.cookie != 0 {
+				continue
+			}
+			if cur := t.stamps[e.page_id] {
+				if cur.cookie == 0 {
+					t.stamps.delete(e.page_id)
+					if t.stale_count > 0 {
+						t.stale_count--
+					}
+					t.maybe_compact_order()
+					return
+				}
+			}
+		}
+	}
+	// Pass 2: no stale entry in queue; evict oldest live entry matching its exact cookie.
+	for t.order_head < t.order.len {
+		e := t.order[t.order_head]
+		t.order_head++
+		if e.cookie == 0 {
+			continue
+		}
+		if cur := t.stamps[e.page_id] {
+			if cur.cookie == e.cookie {
+				t.stamps.delete(e.page_id)
 				break
 			}
 		}
 	}
+	t.maybe_compact_order()
+	// Fallback if stamps was populated directly without issue_stamp.
+	if t.stamps.len >= 131072 {
+		mut stale_pid := -1
+		mut has_stale := false
+		for pid, cur in t.stamps {
+			if cur.cookie == 0 {
+				stale_pid = pid
+				has_stale = true
+				break
+			}
+		}
+		if has_stale {
+			t.stamps.delete(stale_pid)
+			if t.stale_count > 0 {
+				t.stale_count--
+			}
+		} else {
+			mut victim := -1
+			mut oldest_cookie := u64(0xffffffffffffffff)
+			for pid, cur in t.stamps {
+				if cur.cookie < oldest_cookie {
+					oldest_cookie = cur.cookie
+					victim = pid
+				}
+			}
+			if victim != -1 {
+				t.stamps.delete(victim)
+			}
+		}
+	}
+}
+
+pub fn (mut t PageProvenanceTable) issue_stamp(page_id int) PageStamp {
+	is_new := page_id !in t.stamps
+	if is_new && t.stamps.len >= 131072 {
+		t.evict_one_for_cap()
+	}
 	prev := t.stamps[page_id] or { PageStamp{ page: page_id } }
+	if !is_new && prev.cookie == 0 && t.stale_count > 0 {
+		t.stale_count--
+	}
 	t.next_cookie++
 	st := PageStamp{
 		page:    page_id
@@ -847,6 +946,11 @@ pub fn (mut t PageProvenanceTable) issue_stamp(page_id int) PageStamp {
 		version: prev.version + 1
 	}
 	t.stamps[page_id] = st
+	t.order << ProvenanceOrderEntry{
+		page_id: page_id
+		cookie:  st.cookie
+	}
+	t.maybe_compact_order()
 	return st
 }
 
@@ -857,10 +961,18 @@ pub fn (t &PageProvenanceTable) verify_stamp(st PageStamp) bool {
 
 pub fn (mut t PageProvenanceTable) invalidate_page(page_id int) {
 	if prev := t.stamps[page_id] {
+		if prev.cookie != 0 {
+			t.stale_count++
+			t.order << ProvenanceOrderEntry{
+				page_id: page_id
+				cookie:  0
+			}
+		}
 		t.stamps[page_id] = PageStamp{
 			page:    page_id
 			cookie:  0
 			version: prev.version + 1
 		}
+		t.maybe_compact_order()
 	}
 }

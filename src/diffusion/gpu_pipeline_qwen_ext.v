@@ -89,17 +89,6 @@ pub mut:
 	misses     int
 }
 
-// seed_borrowed registers an externally owned prompt buffer in the cache without
-// transferring ownership to free().
-fn (mut c QwenPromptEmbCache) seed_borrowed(prompt string, buf GpuTensorBuf, hash u64, length int) {
-	key := qp_prompt_cache_key(prompt, unsafe { nil }, unsafe { nil }, f32(0.0))
-	c.entries[key] = QwenPromptEmbCacheEntry{
-		buf:    buf
-		hash:   hash
-		length: length
-	}
-}
-
 // seed_borrowed_keyed registers an externally owned prompt buffer under the full
 // composite conditioning key without transferring ownership to free().
 pub fn (mut c QwenPromptEmbCache) seed_borrowed_keyed(prompt string, emb_patch &PromptEmbeddingPatch, cutoff &AttributeCutoff, tome_ratio f32, buf GpuTensorBuf, hash u64, length int) {
@@ -156,27 +145,6 @@ pub fn (mut c QwenPromptEmbCache) get_or_encode(mut rt GpuQwenImageRuntime, prom
 	c.entries[key] = entry
 	transferred = true
 	return entry
-}
-
-// QwenHostPromptCache is a CPU-safe embedding cache used to validate prompt_schedule
-// switching and hit/miss reuse without requiring CUDA device allocations.
-pub struct QwenHostPromptCache {
-pub mut:
-	entries map[string][]f32
-	hits    int
-	misses  int
-}
-
-// get_or_encode returns cached embeddings on hit or invokes encode_fn once on miss.
-fn (mut c QwenHostPromptCache) get_or_encode(prompt string, encode_fn fn (string) ![]f32) ![]f32 {
-	if existing := c.entries[prompt] {
-		c.hits++
-		return existing
-	}
-	c.misses++
-	val := encode_fn(prompt)!
-	c.entries[prompt] = val
-	return val
 }
 
 // set_preview_callback configures live latent PNG preview emission every interval steps.

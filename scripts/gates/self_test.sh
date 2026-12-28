@@ -189,7 +189,10 @@ EOF
     SAB2="${TMP_DIR}/sab2_dflash_drafter.v"
     src_grep_rc=0
     grep -v 'validate_manifest_bindings' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB2}" || src_grep_rc=$?
-    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB2" >&2; exit 1; fi
+    if [[ "${src_grep_rc}" -ge 2 ]]; then
+        echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB2" >&2
+        exit 1
+    fi
     if check_gate_2_weight_binding "${SAB2}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 2 (strip validate_manifest_bindings) did not trip Gate 2 RED" >&2
         exit 1
@@ -199,7 +202,10 @@ EOF
     SAB3="${TMP_DIR}/sab3_dflash_drafter.v"
     src_grep_rc=0
     grep -v 'tap_cap_rows' "${TMP_DIR}/repo_dflash_drafter.v" > "${SAB3}" || src_grep_rc=$?
-    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB3" >&2; exit 1; fi
+    if [[ "${src_grep_rc}" -ge 2 ]]; then
+        echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB3" >&2
+        exit 1
+    fi
     if check_gate_3_buffer_invariants "${SAB3}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 3 (strip tap_cap_rows) did not trip Gate 3 RED" >&2
         exit 1
@@ -337,7 +343,10 @@ EOF
     SAB12B="${TMP_DIR}/sab12b_nemochonk.v"
     src_grep_rc=0
     grep -v 'm\.validate_nemochonk_weights' "${GREEN_ROOT}/src/model/nemochonk.v" > "${SAB12B}" || src_grep_rc=$?
-    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB12B" >&2; exit 1; fi
+    if [[ "${src_grep_rc}" -ge 2 ]]; then
+        echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB12B" >&2
+        exit 1
+    fi
     if check_gate_12_no_silent_nil_noop_and_weight_validation "${SAB12B}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 12b (missing validate_nemochonk_weights call) did not trip Gate 12 RED" >&2
         exit 1
@@ -355,7 +364,10 @@ EOF
     SAB13B="${TMP_DIR}/sab13b_config_test.v"
     src_grep_rc=0
     grep -vE 'mistral5_params|int8_w32' "${GREEN_ROOT}/src/nemochonk_config_tokenizer_test.v" > "${SAB13B}" || src_grep_rc=$?
-    if [[ "${src_grep_rc}" -ge 2 ]]; then echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB13B" >&2; exit 1; fi
+    if [[ "${src_grep_rc}" -ge 2 ]]; then
+        echo "SELF-TEST FAIL: grep error rc=${src_grep_rc} building SAB13B" >&2
+        exit 1
+    fi
     if check_gate_13_real_config_and_output_consumption "${GREEN_ROOT}/src/model/nemochonk.v" "${SAB13B}" >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: Sabotage 13b (missing mistral5_params/int8_w32 assertions) did not trip Gate 13 RED" >&2
         exit 1

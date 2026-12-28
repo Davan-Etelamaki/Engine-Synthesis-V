@@ -3,6 +3,18 @@ module media
 import os
 import sync
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+fn C.openat(dirfd int, pathname &char, flags int, mode u32) int
+fn C.fstat(fd int, buf &C.stat) int
+
+const media_dir_safe_flags = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC
+const media_file_safe_flags = C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC
+const media_s_ifmt = u32(0o170000)
+const media_s_ifreg = u32(0o100000)
+
 @[heap]
 struct AllowedModelRootsState {
 mut:
@@ -83,10 +95,50 @@ pub fn path_is_inside_allowed_roots(root_dir string, candidate string) bool {
 	return false
 }
 
-// resolve_confined_safetensors_path validates a caller-supplied relative `.safetensors`
-// adapter/model filename against `base_dir` (and optional `--allowed-model-roots` for
-// operator-managed symlinks), rejecting absolute paths, `..`, NUL, and backslashes.
-pub fn resolve_confined_safetensors_path(base_dir string, rel_name string) !string {
+// PinnedSafetensorsHandle owns a dirfd-verified regular-file descriptor bound
+// to its (st_dev, st_ino) identity to eliminate open-after-verify TOCTOU windows.
+@[heap]
+pub struct PinnedSafetensorsHandle {
+pub:
+	fd   int = -1
+	path string
+	dev  u64
+	ino  u64
+mut:
+	closed bool
+}
+
+pub fn (h &PinnedSafetensorsHandle) verify_identity() ! {
+	if h.closed || h.fd < 0 {
+		return error('PinnedSafetensorsHandle: handle is closed')
+	}
+	mut st := C.stat{}
+	if C.fstat(h.fd, &st) != 0 {
+		return error('PinnedSafetensorsHandle: fstat failed on ${h.path} (errno=${C.errno})')
+	}
+	if (u32(st.st_mode) & media_s_ifmt) != media_s_ifreg {
+		return error('PinnedSafetensorsHandle: pinned fd is not a regular file: ${h.path}')
+	}
+	if u64(st.st_dev) != h.dev || u64(st.st_ino) != h.ino {
+		return error('PinnedSafetensorsHandle: identity mismatch on ${h.path}')
+	}
+}
+
+pub fn (mut h PinnedSafetensorsHandle) close() ! {
+	if h.closed || h.fd < 0 {
+		h.closed = true
+		return
+	}
+	h.closed = true
+	if C.close(h.fd) != 0 {
+		return error('PinnedSafetensorsHandle: close failed on ${h.path} (errno=${C.errno})')
+	}
+}
+
+// resolve_confined_safetensors_pinned validates `rel_name` against `base_dir`
+// (and optional `--allowed-model-roots`) and returns a caller-owned fd-pinned
+// handle whose descriptor remains open until `close()` is called.
+pub fn resolve_confined_safetensors_pinned(base_dir string, rel_name string) !&PinnedSafetensorsHandle {
 	dir := base_dir.trim_space()
 	if dir.len == 0 {
 		return error('adapter directory is not configured')
@@ -116,11 +168,127 @@ pub fn resolve_confined_safetensors_path(base_dir string, rel_name string) !stri
 	if !path_is_inside_allowed_roots(dir, candidate) {
 		return error('adapter path escapes configured root directory')
 	}
-	canon := os.real_path(candidate)
+	canon := os.real_path(candidate).trim_space().trim_right('/')
 	if !os.is_file(canon) {
 		return error('adapter target is not a regular file')
 	}
-	return canon
+	// Pin via dirfd-relative walk under the canonicalized owning root (base_dir
+	// or the matching explicitly configured allowed root) with zero TOCTOU gap.
+	dir_canon := os.real_path(dir).trim_space().trim_right('/')
+	mut pin_root := ''
+	mut pin_rel := ''
+	if canonical_path_within(dir_canon, canon) {
+		pin_root = dir_canon
+		pin_rel = name
+	} else {
+		for allowed_root in allowed_model_roots() {
+			if canonical_path_within(allowed_root, canon) && canon.len > allowed_root.len + 1 {
+				pin_root = allowed_root
+				pin_rel = canon[allowed_root.len + 1..]
+				break
+			}
+		}
+	}
+	if pin_root.len == 0 || pin_rel.len == 0 {
+		return error('adapter path escapes configured root directory')
+	}
+	vfd, pinned_path := open_confined_safetensors(pin_root, pin_rel)!
+	mut st := C.stat{}
+	if C.fstat(vfd, &st) != 0 {
+		err_no := C.errno
+		if C.close(vfd) != 0 {
+			eprintln('[media] WARN: close failed after fstat error on pinned adapter fd (errno=${C.errno})')
+		}
+		return error('resolve_confined_safetensors_pinned: fstat failed (errno=${err_no})')
+	}
+	if (u32(st.st_mode) & media_s_ifmt) != media_s_ifreg {
+		if C.close(vfd) != 0 {
+			eprintln('[media] WARN: close failed on non-regular pinned adapter fd (errno=${C.errno})')
+		}
+		return error('adapter target is not a regular file')
+	}
+	return &PinnedSafetensorsHandle{
+		fd:     vfd
+		path:   pinned_path
+		dev:    u64(st.st_dev)
+		ino:    u64(st.st_ino)
+		closed: false
+	}
+}
+
+// resolve_confined_safetensors_path validates a caller-supplied relative `.safetensors`
+// adapter/model filename against `base_dir` (and optional `--allowed-model-roots` for
+// operator-managed symlinks), rejecting absolute paths, `..`, NUL, and backslashes.
+pub fn resolve_confined_safetensors_path(base_dir string, rel_name string) !string {
+	mut handle := resolve_confined_safetensors_pinned(base_dir, rel_name)!
+	defer {
+		handle.close() or {
+			eprintln('[media] WARN: ${err}')
+		}
+	}
+	handle.verify_identity()!
+	return handle.path
+}
+
+// open_confined_safetensors walks `rel_name` step-by-step under `base_dir` using
+// dirfd-relative O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC opens, opens the leaf with
+// O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, and verifies S_ISREG via fstat.
+// Caller owns the returned fd and must close it.
+pub fn open_confined_safetensors(base_dir string, rel_name string) !(int, string) {
+	dir := base_dir.trim_space()
+	if dir.len == 0 {
+		return error('open_confined_safetensors: base_dir is empty')
+	}
+	name := rel_name.trim_space()
+	if name.len == 0 || name.contains('\x00') || name.contains('\\') || name.starts_with('/') {
+		return error('open_confined_safetensors: must be a clean relative .safetensors path')
+	}
+	if !name.to_lower().ends_with('.safetensors') {
+		return error('open_confined_safetensors: path must end with .safetensors')
+	}
+	segs := name.split('/')
+	for seg in segs {
+		if seg.len == 0 || seg == '.' || seg == '..' {
+			return error('open_confined_safetensors: invalid traversal segment in path')
+		}
+	}
+	mut cur_dfd := C.open(&char(dir.str), media_dir_safe_flags, u32(0))
+	if cur_dfd < 0 {
+		return error('open_confined_safetensors: open base_dir failed (errno=${C.errno})')
+	}
+	for i := 0; i < segs.len - 1; i++ {
+		next_dfd := C.openat(cur_dfd, &char(segs[i].str), media_dir_safe_flags, u32(0))
+		if C.close(cur_dfd) != 0 {
+			eprintln('[media] WARN: close failed during dirfd walk (errno=${C.errno})')
+		}
+		if next_dfd < 0 {
+			return error('open_confined_safetensors: rejected directory segment "${segs[i]}" (errno=${C.errno})')
+		}
+		cur_dfd = next_dfd
+	}
+	leaf := segs[segs.len - 1]
+	fd := C.openat(cur_dfd, &char(leaf.str), media_file_safe_flags, u32(0))
+	if C.close(cur_dfd) != 0 {
+		eprintln('[media] WARN: close failed on leaf parent dirfd (errno=${C.errno})')
+	}
+	if fd < 0 {
+		return error('open_confined_safetensors: openat rejected "${leaf}" (errno=${C.errno})')
+	}
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		err_no := C.errno
+		if C.close(fd) != 0 {
+			eprintln('[media] WARN: close failed after fstat error (errno=${C.errno})')
+		}
+		return error('open_confined_safetensors: fstat failed (errno=${err_no})')
+	}
+	if (u32(st.st_mode) & media_s_ifmt) != media_s_ifreg {
+		if C.close(fd) != 0 {
+			eprintln('[media] WARN: close failed on non-regular target (errno=${C.errno})')
+		}
+		return error('open_confined_safetensors: target is not a regular file')
+	}
+	return fd, os.join_path(os.real_path(dir), name)
 }
 
 pub const default_lora_cache_mb = 4096

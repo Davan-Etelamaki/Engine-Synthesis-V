@@ -314,7 +314,11 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 	assert df.layers[0].mlp_conv_base_w != unsafe { nil }
 
 	// trim_draft: threshold 0.35 -> keeps first 2 tokens, trims 3rd
-	kept_t, kept_p := df.trim_draft([u32(10), 20, 30], [f32(0.9), 0.5, 0.2], [f32(0.8), 0.5, 0.1])
+	kept_t, kept_p := df.trim_draft([u32(10), 20, 30], [f32(0.9), 0.5, 0.2], [
+		f32(0.8),
+		0.5,
+		0.1,
+	])
 	assert kept_t == [u32(10), 20]
 	assert kept_p.len == 2
 	assert df.total_drafts == 1
@@ -415,10 +419,22 @@ fn test_qwen4_arenas_exp_and_specache_gpu() {
 		h_w[7 * hidden + c] = f32_to_f16_bits(f32(2.0))
 		h_w[13 * hidden + c] = f32_to_f16_bits(f32(1.0))
 	}
-	d_x := cuda.malloc_device(u64(hidden * 2)) or { assert false, '${err}'; return }
-	d_w := cuda.malloc_device(u64(vocab * hidden * 2)) or { assert false, '${err}'; return }
-	d_ids := cuda.malloc_device(u64(4 * 4)) or { assert false, '${err}'; return }
-	d_logits := cuda.malloc_device(u64(4 * 4)) or { assert false, '${err}'; return }
+	d_x := cuda.malloc_device(u64(hidden * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_w := cuda.malloc_device(u64(vocab * hidden * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_ids := cuda.malloc_device(u64(4 * 4)) or {
+		assert false, '${err}'
+		return
+	}
+	d_logits := cuda.malloc_device(u64(4 * 4)) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_x)
 		cuda.free_device(d_w)
@@ -452,10 +468,22 @@ fn test_qwen4_arenas_exp_and_specache_gpu() {
 	n_qh := 2
 	n_kvh := 1
 	hd := 64
-	d_q := cuda.malloc_device(u64(n_qh * hd * 2)) or { assert false, '${err}'; return }
-	d_codes := cuda.malloc_device(u64(num_pages * n_kvh * (hd / 4))) or { assert false, '${err}'; return }
-	d_sz := cuda.malloc_device(u64(num_pages * n_kvh * 4)) or { assert false, '${err}'; return }
-	d_psc := cuda.malloc_device(u64(num_pages * 4)) or { assert false, '${err}'; return }
+	d_q := cuda.malloc_device(u64(n_qh * hd * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_codes := cuda.malloc_device(u64(num_pages * n_kvh * (hd / 4))) or {
+		assert false, '${err}'
+		return
+	}
+	d_sz := cuda.malloc_device(u64(num_pages * n_kvh * 4)) or {
+		assert false, '${err}'
+		return
+	}
+	d_psc := cuda.malloc_device(u64(num_pages * 4)) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_q)
 		cuda.free_device(d_codes)
@@ -526,14 +554,38 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	// Real GPU non-full MTP draft step (hidden=64, vocab=64, bsz=1, num_drafts=2, ~17 KiB VRAM)
 	mtp_h := 64
 	mtp_v := 64
-	d_mh_in := cuda.malloc_device(u64(mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_normed := cuda.malloc_device(u64(mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_proj := cuda.malloc_device(u64(mtp_h * mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_nw := cuda.malloc_device(u64(mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_lm := cuda.malloc_device(u64(mtp_v * mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_next := cuda.malloc_device(u64(mtp_h * 2)) or { assert false, '${err}'; return }
-	d_mh_logits := cuda.malloc_device(u64(mtp_v * 4)) or { assert false, '${err}'; return }
-	d_mh_toks := cuda.malloc_device(u64(2 * 4)) or { assert false, '${err}'; return }
+	d_mh_in := cuda.malloc_device(u64(mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_normed := cuda.malloc_device(u64(mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_proj := cuda.malloc_device(u64(mtp_h * 2 * mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_nw := cuda.malloc_device(u64(mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_lm := cuda.malloc_device(u64(mtp_v * mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_next := cuda.malloc_device(u64(mtp_h * 2)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_logits := cuda.malloc_device(u64(mtp_v * 4)) or {
+		assert false, '${err}'
+		return
+	}
+	d_mh_toks := cuda.malloc_device(u64(2 * 4)) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_mh_in)
 		cuda.free_device(d_mh_normed)
@@ -545,18 +597,20 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 		cuda.free_device(d_mh_toks)
 	}
 	h_mh_in := []u16{len: mtp_h, init: f32_to_f16_bits(f32(1.0))}
+	h_mh_normed := []u16{len: mtp_h, init: u16(0)}
 	h_mh_nw := []u16{len: mtp_h, init: f32_to_f16_bits(f32(1.0))}
-	mut h_mh_proj := []u16{len: mtp_h * mtp_h, init: u16(0)}
+	mut h_mh_proj := []u16{len: mtp_h * 2 * mtp_h, init: u16(0)}
 	for i := 0; i < mtp_h; i++ {
-		h_mh_proj[i * mtp_h + i] = f32_to_f16_bits(f32(1.0))
+		h_mh_proj[i * (2 * mtp_h) + i] = f32_to_f16_bits(f32(1.0))
 	}
 	mut h_mh_lm := []u16{len: mtp_v * mtp_h, init: u16(0)}
 	for c := 0; c < mtp_h; c++ {
 		h_mh_lm[7 * mtp_h + c] = f32_to_f16_bits(f32(2.0))
 	}
 	assert cuda.memcpy_sync(d_mh_in, h_mh_in.data, u64(mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(d_mh_normed, h_mh_normed.data, u64(mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(d_mh_nw, h_mh_nw.data, u64(mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
-	assert cuda.memcpy_sync(d_mh_proj, h_mh_proj.data, u64(mtp_h * mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(d_mh_proj, h_mh_proj.data, u64(mtp_h * 2 * mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(d_mh_lm, h_mh_lm.data, u64(mtp_v * mtp_h * 2), cuda.cuda_memcpy_host_to_device) == 0
 	m.mtp_head.active = true
 	m.act.normed = d_mh_normed
@@ -613,7 +667,10 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 		return
 	}
 	assert dry_sc == [f32(0.0), 0.0]
-	d_logits := cuda.malloc_device(u64(64 * 4)) or { assert false, '${err}'; return }
+	d_logits := cuda.malloc_device(u64(64 * 4)) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_logits)
 	}
@@ -634,7 +691,10 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	// 3-6. snapshot_ple_slot, snapshot_ple_slot0, restore_ple_slot, restore_ple_slot0
 	ple_bytes := m.ple_slot_conv_bytes()
 	assert ple_bytes > 0
-	d_ple_conv := cuda.malloc_device(ple_bytes) or { assert false, '${err}'; return }
+	d_ple_conv := cuda.malloc_device(ple_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_ple_conv)
 	}
@@ -688,7 +748,10 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	assert max_err < 0.05, 'GDN i8 quant/dequant max_err=${max_err}'
 
 	// 10. commit_gdn_stage (real GPU stage->base copy!)
-	d_slots := cuda.malloc_device(4) or { assert false, '${err}'; return }
+	d_slots := cuda.malloc_device(4) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_slots)
 	}
@@ -709,7 +772,10 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	}
 
 	// 12. commit_tree_verify_state_slot (with tiny aux staging + block table)
-	d_bt := cuda.malloc_device(16) or { assert false, '${err}'; return }
+	d_bt := cuda.malloc_device(16) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_bt)
 	}
@@ -723,7 +789,10 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	}
 	assert tree_fail_closed, 'commit_tree_verify_state_slot must fail closed when no GDN commit path is active'
 	// 12b. Real GPU verify_ckpt_linear fallback: commit step 1 from verify_ssm_ring -> base_ssm_state
-	d_vconv_ring := cuda.malloc_device(2 * cs) or { assert false, '${err}'; return }
+	d_vconv_ring := cuda.malloc_device(2 * cs) or {
+		assert false, '${err}'
+		return
+	}
 	d_vssm_ring := cuda.malloc_device(2 * ss) or {
 		cuda.free_device(d_vconv_ring)
 		assert false, '${err}'
@@ -787,14 +856,29 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 	// 1 & 2. ext_init_warmup + ext_step_dispatch
 	plan := m.ext_init_warmup()
 	assert plan.sm_arch > 0
-	m.ext_step_dispatch(1, 32, false, false)
+	m.ext_step_dispatch(1, 32, false, false) or {
+		assert false, '${err}'
+		return
+	}
 
 	// 3. ext_dispatch_moe_routing (mode 0 no-op + mode 1 singleton_share)
 	assert ext_dispatch_moe_routing(&ExtMoeRoutingArgs{}, m.streams.compute) == 0
-	d_eids := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_ew := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_rlog := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_swap := cuda.malloc_device(4) or { assert false, '${err}'; return }
+	d_eids := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_ew := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_rlog := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_swap := cuda.malloc_device(4) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_eids)
 		cuda.free_device(d_ew)
@@ -821,14 +905,38 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 4. ext_dispatch_moe_sm120_mma_pdl (mode 0 no-op + mode 3 PDL megakernel)
 	assert ext_dispatch_moe_sm120_mma_pdl(&ExtMoeSm120Args{}, m.streams.compute) == 0
-	d_pdl_x := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_pdl_nw := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_pdl_gw := cuda.malloc_device(1024) or { assert false, '${err}'; return }
-	d_pdl_uw := cuda.malloc_device(1024) or { assert false, '${err}'; return }
-	d_pdl_dw := cuda.malloc_device(1024) or { assert false, '${err}'; return }
-	d_pdl_out := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_pdl_scr := cuda.malloc_device(512) or { assert false, '${err}'; return }
-	d_pdl_ep := cuda.malloc_device(16) or { assert false, '${err}'; return }
+	d_pdl_x := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_nw := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_gw := cuda.malloc_device(1024) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_uw := cuda.malloc_device(1024) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_dw := cuda.malloc_device(1024) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_out := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_scr := cuda.malloc_device(512) or {
+		assert false, '${err}'
+		return
+	}
+	d_pdl_ep := cuda.malloc_device(16) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_pdl_x)
 		cuda.free_device(d_pdl_nw)
@@ -881,11 +989,26 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 6. ext_dispatch_lmhead_sampler (mode 0 no-op + mode 4 sparse_subvocab_residual_sample_f32)
 	assert ext_dispatch_lmhead_sampler(&ExtLmHeadSamplerArgs{}, m.streams.compute) == 0
-	d_psub := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_qsub := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_map := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_oid := cuda.malloc_device(16) or { assert false, '${err}'; return }
-	d_rmass := cuda.malloc_device(16) or { assert false, '${err}'; return }
+	d_psub := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_qsub := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_map := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_oid := cuda.malloc_device(16) or {
+		assert false, '${err}'
+		return
+	}
+	d_rmass := cuda.malloc_device(16) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_psub)
 		cuda.free_device(d_qsub)
@@ -914,10 +1037,22 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 7. ext_dispatch_graph_dma (mode 0 no-op + mode 2 three_stream_overlap_step)
 	assert ext_dispatch_graph_dma(&ExtGraphDmaArgs{}, m.streams.compute, m.streams.dma, m.streams.dma) == 0
-	d_m := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_a := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_b := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_o := cuda.malloc_device(64) or { assert false, '${err}'; return }
+	d_m := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_a := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_b := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_o := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_m)
 		cuda.free_device(d_a)
@@ -939,10 +1074,22 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 8. ext_dispatch_qsa_kv (mode 0 no-op + mode 5 kv_swa_4warp_decode_f16)
 	assert ext_dispatch_qsa_kv(&ExtQsaKvArgs{}, m.streams.compute) == 0
-	d_sq := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_sk := cuda.malloc_device(2048) or { assert false, '${err}'; return }
-	d_sv := cuda.malloc_device(2048) or { assert false, '${err}'; return }
-	d_so := cuda.malloc_device(256) or { assert false, '${err}'; return }
+	d_sq := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_sk := cuda.malloc_device(2048) or {
+		assert false, '${err}'
+		return
+	}
+	d_sv := cuda.malloc_device(2048) or {
+		assert false, '${err}'
+		return
+	}
+	d_so := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_sq)
 		cuda.free_device(d_sk)
@@ -971,13 +1118,34 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 9. ext_dispatch_gdn (mode 0 no-op + mode 4 gdn_per_key_channel_decay_pdl_f32)
 	assert ext_dispatch_gdn(&ExtGdnArgs{}, m.streams.compute) == 0
-	d_gs := cuda.malloc_device(1024) or { assert false, '${err}'; return }
-	d_gq := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_gk := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_gv := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_gg := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_gb := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_gy := cuda.malloc_device(64) or { assert false, '${err}'; return }
+	d_gs := cuda.malloc_device(1024) or {
+		assert false, '${err}'
+		return
+	}
+	d_gq := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_gk := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_gv := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_gg := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_gb := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_gy := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_gs)
 		cuda.free_device(d_gq)
@@ -1010,10 +1178,22 @@ fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
 
 	// 10. ext_dispatch_ncm_vq (mode 0 no-op + mode 1 ncm_residual_vq_step_f16)
 	assert ext_dispatch_ncm_vq(&ExtNcmVqArgs{}, m.streams.compute) == 0
-	d_res := cuda.malloc_device(64) or { assert false, '${err}'; return }
-	d_cb := cuda.malloc_device(256) or { assert false, '${err}'; return }
-	d_oc := cuda.malloc_device(16) or { assert false, '${err}'; return }
-	d_oq := cuda.malloc_device(64) or { assert false, '${err}'; return }
+	d_res := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
+	d_cb := cuda.malloc_device(256) or {
+		assert false, '${err}'
+		return
+	}
+	d_oc := cuda.malloc_device(16) or {
+		assert false, '${err}'
+		return
+	}
+	d_oq := cuda.malloc_device(64) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		cuda.free_device(d_res)
 		cuda.free_device(d_cb)

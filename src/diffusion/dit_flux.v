@@ -879,6 +879,13 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	mut ctrl_double_w := [][]f32{len: cfg.num_double_blocks}
 	mut ctrl_single_res := [][][]f32{len: cfg.num_single_blocks}
 	mut ctrl_single_w := [][]f32{len: cfg.num_single_blocks}
+	ctrl_dbl_keys := flux_indexed_keys('control_double', cfg.num_double_blocks)
+	ctrl_dproj_keys := flux_indexed_keys('double_proj', cfg.num_double_blocks)
+	ctrl_sproj_keys := flux_indexed_keys('single_proj', cfg.num_single_blocks)
+	dbl_keys := flux_indexed_keys('double_blocks', cfg.num_double_blocks)
+	sgl_keys := flux_indexed_keys('single_blocks', cfg.num_single_blocks)
+	mut c_txt := []f32{len: txt.len}
+	empty_loras := []RuntimeLoraLayer{}
 	for ci, ctrl in controls {
 		if !is_finite_f32(ctrl.unit.weight) || ctrl.unit.weight < 0.0 || ctrl.unit.weight > 4.0 {
 			return error('controlnet ${ctrl.unit.model}: invalid weight ${ctrl.unit.weight}')
@@ -892,15 +899,15 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 		}
 		ctrl_active[ci] = true
 		mut c_img := flux_prepare_control_hint(ctrl, img, img_len, lat_h, lat_w, &cfg)!
-		mut c_txt := txt.clone()
+		copy(mut c_txt, txt)
 		cw := ctrl.control_weights
 		for bi := 0; bi < cfg.num_double_blocks; bi++ {
 			if bi < cw.double_blocks.len {
-				c_img, c_txt = flux_run_double_block(c_img, c_txt, img_len, txt_len, vec_silu, &cw.double_blocks[bi], &cfg, pos_3d, 'control_double.${bi}', loras)!
+				c_img, c_txt = flux_run_double_block(c_img, c_txt, img_len, txt_len, vec_silu, &cw.double_blocks[bi], &cfg, pos_3d, ctrl_dbl_keys[bi], loras)!
 			}
 			eff_w := controlnet_effective_weight(&ctrl.unit, step_frac, bi, total_blocks)
 			if eff_w > 0.0 && bi < cw.double_proj_w.len {
-				res := flux_linear(c_img, cw.double_proj_w[bi], cw.double_proj_b[bi], img_len, h, h, ctrl.control_lora['double_proj.${bi}'] or { []RuntimeLoraLayer{} })!
+				res := flux_linear(c_img, cw.double_proj_w[bi], cw.double_proj_b[bi], img_len, h, h, ctrl.control_lora[ctrl_dproj_keys[bi]] or { empty_loras })!
 				ctrl_double_res[bi] << res
 				ctrl_double_w[bi] << eff_w
 			}
@@ -908,7 +915,7 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 		for si := 0; si < cfg.num_single_blocks; si++ {
 			eff_w := controlnet_effective_weight(&ctrl.unit, step_frac, cfg.num_double_blocks + si, total_blocks)
 			if eff_w > 0.0 && si < cw.single_proj_w.len {
-				res := flux_linear(c_img, cw.single_proj_w[si], cw.single_proj_b[si], img_len, h, h, ctrl.control_lora['single_proj.${si}'] or { []RuntimeLoraLayer{} })!
+				res := flux_linear(c_img, cw.single_proj_w[si], cw.single_proj_b[si], img_len, h, h, ctrl.control_lora[ctrl_sproj_keys[si]] or { empty_loras })!
 				ctrl_single_res[si] << res
 				ctrl_single_w[si] << eff_w
 			}
@@ -916,7 +923,7 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	}
 
 	for bi, db in m.weights.double_blocks {
-		img, txt = flux_run_double_block(img, txt, img_len, txt_len, vec_silu, &db, &cfg, pos_3d, 'double_blocks.${bi}', loras)!
+		img, txt = flux_run_double_block(img, txt, img_len, txt_len, vec_silu, &db, &cfg, pos_3d, dbl_keys[bi], loras)!
 		if ctrl_double_res[bi].len > 0 {
 			accumulate_control_residuals_f32(mut img, ctrl_double_res[bi], ctrl_double_w[bi])!
 		}
@@ -927,10 +934,11 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	copy(mut joint[..txt_len * h], txt)
 	copy(mut joint[txt_len * h..], img)
 	mut shared_mod := []f32{}
+	mut img_slice := []f32{len: img_len * h}
 	for si, sb in m.weights.single_blocks {
-		joint, shared_mod = flux_run_single_block(joint, total_len, vec_silu, shared_mod, &sb, &cfg, pos_3d, 'single_blocks.${si}', loras)!
+		joint, shared_mod = flux_run_single_block(joint, total_len, vec_silu, shared_mod, &sb, &cfg, pos_3d, sgl_keys[si], loras)!
 		if ctrl_single_res[si].len > 0 {
-			mut img_slice := joint[txt_len * h..].clone()
+			copy(mut img_slice, joint[txt_len * h..])
 			accumulate_control_residuals_f32(mut img_slice, ctrl_single_res[si], ctrl_single_w[si])!
 			copy(mut joint[txt_len * h..], img_slice)
 		}
@@ -941,6 +949,14 @@ pub fn (m &FluxModel) forward_step(latent []f32, lat_w int, lat_h int, timestep 
 	pred_packed := flux_linear(final_img, m.weights.final_linear_w, m.weights.final_linear_b, img_len, h, cfg.out_channels, flux_lora_for(loras, 'final_layer'))!
 	out_c := cfg.out_channels / 4
 	return flux_unpatchify_2x2(pred_packed, out_c, lat_h, lat_w)
+}
+
+fn flux_indexed_keys(prefix string, count int) []string {
+	mut out := []string{len: count}
+	for i := 0; i < count; i++ {
+		out[i] = '${prefix}.${i}'
+	}
+	return out
 }
 
 fn (p &FluxPipeline) require_components() ! {
@@ -1005,20 +1021,20 @@ fn (p &FluxPipeline) denoise_latents(init_latent []f32, lat_w int, lat_h int, st
 	for i, v in init_latent {
 		sample[i] = f64(v)
 	}
+	mut lat_f32 := []f32{len: sample.len}
+	mut vel := []f64{len: sample.len}
+	mut u64_p := []f64{len: sample.len}
+	mut c64_p := []f64{len: sample.len}
 	for si := start_idx; si < steps; si++ {
 		sigma := sigmas[si]
 		sigma_next := sigmas[si + 1]
 		step_frac := f32(si) / f32(steps)
-		mut lat_f32 := []f32{len: sample.len}
 		for i, v in sample {
 			lat_f32[i] = f32(v)
 		}
 		cond_pred := p.model.forward_step(lat_f32, lat_w, lat_h, f32(sigma), cfg_scale, step_frac, cond_txt, cond_len, cond_pool, loras, controls)!
-		mut vel := []f64{len: cond_pred.len}
 		if use_cfg {
 			uncond_pred := p.model.forward_step(lat_f32, lat_w, lat_h, f32(sigma), cfg_scale, step_frac, uncond_txt, uncond_len, uncond_pool, loras, controls)!
-			mut u64_p := []f64{len: uncond_pred.len}
-			mut c64_p := []f64{len: cond_pred.len}
 			for i := 0; i < cond_pred.len; i++ {
 				u64_p[i] = f64(uncond_pred[i])
 				c64_p[i] = f64(cond_pred[i])

@@ -1,6 +1,7 @@
 # HTTP helpers and live verification gates (Gates 1-15 + --expect-dflash) for e2e_verify.sh.
 # Sourced by scripts/e2e_verify.sh (do not execute directly).
 
+set -o pipefail
 post_json() {
 	local path="$1"
 	local body_file="$2"
@@ -84,6 +85,18 @@ gate_1_health() {
 				fail "Gate 1: /admin missing required Image Studio / tab-image / img_canvas markers"
 				return
 			fi
+		fi
+		# Capability-routed /ready and /v1/vram checks (accepts LLM, diffusion, and embedding hosts).
+		local crdy cvram
+		crdy="$(get_json "/ready" "${TMP_DIR}/ready.json")"
+		if [[ "$crdy" != "200" ]]; then
+			fail "Gate 1: /ready returned HTTP ${crdy} (expected 200 for active runtime)"
+			return
+		fi
+		cvram="$(get_json "/v1/vram" "${TMP_DIR}/vram.json")"
+		if [[ "$cvram" == "500" || "$cvram" == "503" ]]; then
+			fail "Gate 1: /v1/vram returned HTTP ${cvram} (NVML probe uninitialized or faulted)"
+			return
 		fi
 		local n_models
 		n_models="$(jq -r '(.data // []) | length' "${TMP_DIR}/models.json" 2>/dev/null || echo 0)"

@@ -615,7 +615,7 @@ pub fn (mut m Qwen4ExpModel) verify_mtp_tree_step(slot int, root_tok u32, draft_
 	}
 	toks, pos, parents, masks := build_compact_verify_tree(root_tok, draft_toks, alt_depth1_tok, base_pos)
 	m.snapshot_ple_slot(slot)
-	res := m.forward_step(ForwardBatch{
+	res := m.forward_step(&ForwardBatch{
 		token_ids:       toks
 		positions:       pos
 		seq_lens:        [i32(base_pos)]

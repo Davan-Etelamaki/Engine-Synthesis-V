@@ -4,8 +4,7 @@
 # - Check A (byval_handle_option_fields): forbids by-value Option/Result/container/direct
 #   struct fields holding GPU/runtime handle structs (?Gpu*, !Gpu*, ?[]Gpu*, map[...]Gpu*,
 #   or direct Gpu*(Context|State|Pool|Session|Engine|Handle|Runtime|Weights)) in non-test
-#   src/**/*.v; owning fields must be pointer/reference-backed (&Gpu...).
-#   Legacy entries are ratcheted shrink-only in scripts/lifetime_handle_ratchet.baseline.
+#   src/**/*.v; owning fields must be pointer/reference-backed (&Gpu...). Hard 0 (no baseline).
 # - Check B (thread_local_gpu_handles): forbids thread_local/__thread/_Thread_local/
 #   pthread_key_t (including multiline declarations) referencing CUDA/cuBLAS/cuDNN/
 #   cuSPARSE/cuSOLVER/cuRAND/cuFFT/NCCL handles in non-test kernels/ and src/.
@@ -63,7 +62,6 @@ scan_repo() {
     local fail=0
     local hits_a=""
     local count_a=0
-    local bl_file="${repo_root}/scripts/lifetime_handle_ratchet.baseline"
     if [[ -d "${src_dir}" ]]; then
         # Anchor to struct field declarations, skip comments and fn/return/pub/mut/const lines.
         local raw_a=""
@@ -79,35 +77,7 @@ scan_repo() {
             echo "ERROR: grep failed rc=${raw_rc} scanning lifetime/handle globals" >&2
             return 1
         fi
-        local filtered_a=""
-        local seen_bl=""
-        if [[ -n "${raw_a}" ]]; then
-            local line rel field key
-            while IFS= read -r line; do
-                [[ -n "${line}" ]] || continue
-                rel="${line#"${repo_root}/"}"
-                rel="${rel%%:*}"
-                field="$(printf '%s' "${line}" | sed -E 's/^[^:]+:[0-9]+:[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*)[[:space:]].*$/\1/')"
-                key="${rel}:${field}"
-                if [[ -f "${bl_file}" ]] && grep -qxF "${key}" "${bl_file}"; then
-                    seen_bl+="${key}"$'\n'
-                    continue
-                fi
-                filtered_a+="${line}"$'\n'
-            done <<< "${raw_a}"
-        fi
-        # Flag stale baseline entries (shrink-only ratchet).
-        if [[ -f "${bl_file}" ]]; then
-            local bl_entry
-            while IFS= read -r bl_entry; do
-                [[ -z "${bl_entry}" || "${bl_entry}" == \#* ]] && continue
-                if ! grep -qxF "${bl_entry}" <<< "${seen_bl}"; then
-                    echo "byval_handle_option_fields: STALE baseline entry ${bl_entry}" >&2
-                    fail=1
-                fi
-            done < "${bl_file}"
-        fi
-        hits_a="${filtered_a%$'\n'}"
+        hits_a="${raw_a%$'\n'}"
         if [[ -n "${hits_a}" ]]; then
             count_a="$(printf '%s\n' "${hits_a}" | wc -l | tr -d ' ')"
             echo "byval_handle_option_fields: FAIL count=${count_a}" >&2
@@ -395,7 +365,6 @@ if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]
         clh_cache_hash="$(
             (
                 cd "${clh_root_abs}"
-                [[ -f scripts/lifetime_handle_ratchet.baseline ]] && printf 'scripts/lifetime_handle_ratchet.baseline\0'
                 [[ -d src ]] && find src -type f \( -name '*.v' -o -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) ! -name '*_test.*' ! -name 'test_*' -print0
                 [[ -d kernels ]] && find kernels -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) ! -name '*_test.*' ! -name 'test_*' -print0
             ) | gate_cache_hash_nul_stdin "${clh_root_abs}" "lifetime_handles:${clh_self_hash}"

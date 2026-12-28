@@ -194,7 +194,9 @@ __device__ __forceinline__ void value_pair_rt(int cb, uint32_t w, float& v0, flo
         case CB_PMUL1X: value_pair<CB_PMUL1X>(w, v0, v1); break;
         case CB_PMCGX_F16: value_pair<CB_PMCGX_F16>(w, v0, v1); break;
         case CB_PMUL1X_F16: value_pair<CB_PMUL1X_F16>(w, v0, v1); break;
-        default: v0 = 0.0f; v1 = 0.0f; break;
+        default: v0 = 0.0f;
+        v1 = 0.0f;
+        break;
     }
 }
 

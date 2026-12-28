@@ -136,7 +136,7 @@ fn test_qwen21_vae_presets_config_and_2d_key_guard() {
 fn test_qwen21_vae_norm_roundtrip_and_tiled_parity() {
 	cfg := tiny_qwen21_vae_cfg(.qwen_image_21)
 	// kernel_size=1 + enable_mid_attn=false isolates per-location transforms so tiled == untiled bit-accurately.
-	w := init_qwen21_vae_weights_deterministic(&cfg, u64(17), 1) or { panic(err) }
+	w := vq_init_qwen21_vae_weights_deterministic(&cfg, u64(17), 1) or { panic(err) }
 	untiled := new_qwen21_vae(&cfg, &w, 0, 0, .cosine, false) or { panic(err) }
 	tiled_cos := new_qwen21_vae(&cfg, &w, 4, 2, .cosine, false) or { panic(err) }
 	tiled_lin := new_qwen21_vae(&cfg, &w, 4, 2, .linear, false) or { panic(err) }
@@ -183,7 +183,7 @@ fn test_qwen21_vae_norm_roundtrip_and_tiled_parity() {
 
 fn test_qwen21_vae_rgba_alpha_preservation_mid_attn_and_nan_reject() {
 	cfg := tiny_qwen21_vae_cfg(.qwen_image_21)
-	w := init_qwen21_vae_weights_deterministic(&cfg, u64(55), 3) or { panic(err) }
+	w := vq_init_qwen21_vae_weights_deterministic(&cfg, u64(55), 3) or { panic(err) }
 	vae := new_qwen21_vae(&cfg, &w, 0, 0, .cosine, true) or { panic(err) }
 
 	// Two RGBA images identical in RGB but distinct in alpha must produce distinct latents and outputs.
@@ -231,7 +231,7 @@ fn test_qwen21_vae_rgba_alpha_preservation_mid_attn_and_nan_reject() {
 	assert inf_rejected
 }
 
-fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
+fn vq_scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	mut v := philox_randn_f32(seed, count)
 	for i := 0; i < v.len; i++ {
 		v[i] *= scale
@@ -239,10 +239,10 @@ fn scaled_philox_vec(seed u64, count int, scale f32) []f32 {
 	return v
 }
 
-fn init_conv2d_det(seed u64, c_out int, c_in int, kh int, kw int) QwenVaeConv2d {
+fn vq_init_conv2d_det(seed u64, c_out int, c_in int, kh int, kw int) QwenVaeConv2d {
 	scale := f32(0.5 / math.sqrt(f64(c_in * kh * kw)))
 	return QwenVaeConv2d{
-		weight: scaled_philox_vec(seed, c_out * c_in * kh * kw, scale)
+		weight: vq_scaled_philox_vec(seed, c_out * c_in * kh * kw, scale)
 		bias:   []f32{len: c_out, init: f32(0.0)}
 		c_out:  c_out
 		c_in:   c_in
@@ -251,23 +251,23 @@ fn init_conv2d_det(seed u64, c_out int, c_in int, kh int, kw int) QwenVaeConv2d 
 	}
 }
 
-fn init_res_block_det(seed u64, c_in int, c_out int, kh int, kw int, with_time bool) QwenVaeResBlock {
+fn vq_init_res_block_det(seed u64, c_in int, c_out int, kh int, kw int, with_time bool) QwenVaeResBlock {
 	has_short := c_in != c_out
 	short := if has_short {
-		init_conv2d_det(seed ^ u64(51), c_out, c_in, 1, 1)
+		vq_init_conv2d_det(seed ^ u64(51), c_out, c_in, 1, 1)
 	} else {
 		QwenVaeConv2d{}
 	}
 	tconv := if with_time {
-		init_conv2d_det(seed ^ u64(73), c_out, c_out, 1, 1)
+		vq_init_conv2d_det(seed ^ u64(73), c_out, c_out, 1, 1)
 	} else {
 		QwenVaeConv2d{}
 	}
 	return QwenVaeResBlock{
 		norm1_gamma: []f32{len: c_in, init: f32(1.0)}
-		conv1:       init_conv2d_det(seed ^ u64(11), c_out, c_in, kh, kw)
+		conv1:       vq_init_conv2d_det(seed ^ u64(11), c_out, c_in, kh, kw)
 		norm2_gamma: []f32{len: c_out, init: f32(1.0)}
-		conv2:       init_conv2d_det(seed ^ u64(23), c_out, c_out, kh, kw)
+		conv2:       vq_init_conv2d_det(seed ^ u64(23), c_out, c_out, kh, kw)
 		shortcut:    short
 		has_short:   has_short
 		time_conv:   tconv
@@ -275,19 +275,19 @@ fn init_res_block_det(seed u64, c_in int, c_out int, kh int, kw int, with_time b
 	}
 }
 
-fn init_mid_attn_det(seed u64, c int) QwenVaeMidAttn {
+fn vq_init_mid_attn_det(seed u64, c int) QwenVaeMidAttn {
 	return QwenVaeMidAttn{
 		norm_gamma: []f32{len: c, init: f32(1.0)}
-		to_q:       init_conv2d_det(seed ^ u64(101), c, c, 1, 1)
-		to_k:       init_conv2d_det(seed ^ u64(103), c, c, 1, 1)
-		to_v:       init_conv2d_det(seed ^ u64(107), c, c, 1, 1)
-		to_out:     init_conv2d_det(seed ^ u64(109), c, c, 1, 1)
+		to_q:       vq_init_conv2d_det(seed ^ u64(101), c, c, 1, 1)
+		to_k:       vq_init_conv2d_det(seed ^ u64(103), c, c, 1, 1)
+		to_v:       vq_init_conv2d_det(seed ^ u64(107), c, c, 1, 1)
+		to_out:     vq_init_conv2d_det(seed ^ u64(109), c, c, 1, 1)
 	}
 }
 
-// init_qwen21_vae_weights_deterministic constructs compact 2D-only FP32 weights
+// vq_init_qwen21_vae_weights_deterministic constructs compact 2D-only FP32 weights
 // matching cfg for CPU reference, RGBA preservation, and tiling proofs.
-fn init_qwen21_vae_weights_deterministic(cfg &QwenVaeConfig, seed u64, kernel_size int) !QwenVaeWeights {
+fn vq_init_qwen21_vae_weights_deterministic(cfg &QwenVaeConfig, seed u64, kernel_size int) !QwenVaeWeights {
 	cfg.validate()!
 	if kernel_size != 1 && kernel_size != 3 {
 		return error('vae kernel_size must be 1 or 3, got ${kernel_size}')
@@ -297,25 +297,25 @@ fn init_qwen21_vae_weights_deterministic(cfg &QwenVaeConfig, seed u64, kernel_si
 	z := cfg.z_dim
 	mut enc_blocks := []QwenVaeResBlock{cap: cfg.num_res_blocks}
 	for i := 0; i < cfg.num_res_blocks; i++ {
-		enc_blocks << init_res_block_det(seed ^ u64(200 + i * 31), eb, eb, kernel_size, kernel_size, cfg.time_conv_2d)
+		enc_blocks << vq_init_res_block_det(seed ^ u64(200 + i * 31), eb, eb, kernel_size, kernel_size, cfg.time_conv_2d)
 	}
 	mut dec_blocks := []QwenVaeResBlock{cap: cfg.num_res_blocks}
 	for i := 0; i < cfg.num_res_blocks; i++ {
-		dec_blocks << init_res_block_det(seed ^ u64(600 + i * 31), db, db, kernel_size, kernel_size, cfg.time_conv_2d)
+		dec_blocks << vq_init_res_block_det(seed ^ u64(600 + i * 31), db, db, kernel_size, kernel_size, cfg.time_conv_2d)
 	}
 	return QwenVaeWeights{
-		enc_conv_in:     init_conv2d_det(seed ^ u64(1), eb, cfg.in_channels, kernel_size, kernel_size)
+		enc_conv_in:     vq_init_conv2d_det(seed ^ u64(1), eb, cfg.in_channels, kernel_size, kernel_size)
 		enc_blocks:      enc_blocks
-		enc_mid_attn:    init_mid_attn_det(seed ^ u64(400), eb)
+		enc_mid_attn:    vq_init_mid_attn_det(seed ^ u64(400), eb)
 		enc_norm_out:    []f32{len: eb, init: f32(1.0)}
-		enc_conv_out:    init_conv2d_det(seed ^ u64(2), 2 * z, eb, kernel_size, kernel_size)
-		quant_conv:      init_conv2d_det(seed ^ u64(3), 2 * z, 2 * z, 1, 1)
-		post_quant_conv: init_conv2d_det(seed ^ u64(4), z, z, 1, 1)
-		dec_conv_in:     init_conv2d_det(seed ^ u64(5), db, z, kernel_size, kernel_size)
-		dec_mid_attn:    init_mid_attn_det(seed ^ u64(800), db)
+		enc_conv_out:    vq_init_conv2d_det(seed ^ u64(2), 2 * z, eb, kernel_size, kernel_size)
+		quant_conv:      vq_init_conv2d_det(seed ^ u64(3), 2 * z, 2 * z, 1, 1)
+		post_quant_conv: vq_init_conv2d_det(seed ^ u64(4), z, z, 1, 1)
+		dec_conv_in:     vq_init_conv2d_det(seed ^ u64(5), db, z, kernel_size, kernel_size)
+		dec_mid_attn:    vq_init_mid_attn_det(seed ^ u64(800), db)
 		dec_blocks:      dec_blocks
 		dec_norm_out:    []f32{len: db, init: f32(1.0)}
-		dec_conv_out:    init_conv2d_det(seed ^ u64(6), cfg.out_channels, db, kernel_size, kernel_size)
+		dec_conv_out:    vq_init_conv2d_det(seed ^ u64(6), cfg.out_channels, db, kernel_size, kernel_size)
 	}
 }
 
@@ -344,13 +344,13 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 		for si, ch in enc_chs {
 			mut resnets := []QwenVaeResBlock{cap: cfg.num_res_blocks}
 			for ri := 0; ri < cfg.num_res_blocks; ri++ {
-				resnets << init_res_block_det(u64(1000 + si * 100 + ri * 17), cur_c, ch,
+				resnets << vq_init_res_block_det(u64(1000 + si * 100 + ri * 17), cur_c, ch,
 					3, 3, with_time)
 				cur_c = ch
 			}
 			has_ds := si + 1 < enc_chs.len
 			ds_conv := if has_ds {
-				init_conv2d_det(u64(1500 + si), ch, ch, 3, 3)
+				vq_init_conv2d_det(u64(1500 + si), ch, ch, 3, 3)
 			} else {
 				QwenVaeConv2d{}
 			}
@@ -367,13 +367,13 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 		for si, ch in dec_chs {
 			mut resnets := []QwenVaeResBlock{cap: cfg.num_res_blocks}
 			for ri := 0; ri < cfg.num_res_blocks; ri++ {
-				resnets << init_res_block_det(u64(2000 + si * 100 + ri * 17), dcur_c,
+				resnets << vq_init_res_block_det(u64(2000 + si * 100 + ri * 17), dcur_c,
 					ch, 3, 3, with_time)
 				dcur_c = ch
 			}
 			has_us := si + 1 < dec_chs.len
 			us_conv := if has_us {
-				init_conv2d_det(u64(2500 + si), ch, ch, 3, 3)
+				vq_init_conv2d_det(u64(2500 + si), ch, ch, 3, 3)
 			} else {
 				QwenVaeConv2d{}
 			}
@@ -385,18 +385,18 @@ fn test_qwen21_vae_staged_layout_and_time_conv_residual() {
 		}
 		dec_last_c := dec_chs[dec_chs.len - 1]
 		return QwenVaeWeights{
-			enc_conv_in:     init_conv2d_det(u64(11), enc_chs[0], cfg.in_channels, 3, 3)
+			enc_conv_in:     vq_init_conv2d_det(u64(11), enc_chs[0], cfg.in_channels, 3, 3)
 			enc_down_stages: enc_stages
-			enc_mid_attn:    init_mid_attn_det(u64(400), enc_last_c)
+			enc_mid_attn:    vq_init_mid_attn_det(u64(400), enc_last_c)
 			enc_norm_out:    []f32{len: enc_last_c, init: f32(1.0)}
-			enc_conv_out:    init_conv2d_det(u64(12), 2 * cfg.z_dim, enc_last_c, 3, 3)
-			quant_conv:      init_conv2d_det(u64(13), 2 * cfg.z_dim, 2 * cfg.z_dim, 1, 1)
-			post_quant_conv: init_conv2d_det(u64(14), cfg.z_dim, cfg.z_dim, 1, 1)
-			dec_conv_in:     init_conv2d_det(u64(15), dec_first_c, cfg.z_dim, 3, 3)
-			dec_mid_attn:    init_mid_attn_det(u64(800), dec_first_c)
+			enc_conv_out:    vq_init_conv2d_det(u64(12), 2 * cfg.z_dim, enc_last_c, 3, 3)
+			quant_conv:      vq_init_conv2d_det(u64(13), 2 * cfg.z_dim, 2 * cfg.z_dim, 1, 1)
+			post_quant_conv: vq_init_conv2d_det(u64(14), cfg.z_dim, cfg.z_dim, 1, 1)
+			dec_conv_in:     vq_init_conv2d_det(u64(15), dec_first_c, cfg.z_dim, 3, 3)
+			dec_mid_attn:    vq_init_mid_attn_det(u64(800), dec_first_c)
 			dec_up_stages:   dec_stages
 			dec_norm_out:    []f32{len: dec_last_c, init: f32(1.0)}
-			dec_conv_out:    init_conv2d_det(u64(16), cfg.out_channels, dec_last_c, 3, 3)
+			dec_conv_out:    vq_init_conv2d_det(u64(16), cfg.out_channels, dec_last_c, 3, 3)
 		}
 	}
 

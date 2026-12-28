@@ -5,6 +5,7 @@
 #   file \t covered_ranges_csv \t uncovered_ranges_csv \t covered_branches \t total_branches
 # Accurately maps `#line <N> "<path>"`, `#line <N>`, and `# <N> "<path>"` directives from
 # generated C back to `.v` (or other repo-relative) source paths and line numbers.
+set -o pipefail
 extract_gcov_encounters_tsv() {
     local gcov_file="$1"
     local default_rel="$2"
@@ -330,7 +331,8 @@ extract_v_encounters_tsv() {
 }
 
 # Incrementally merge one or more encounter TSVs with any existing encounters JSON file
-# and atomically write the updated JSON via `.tmp` + `mv -f`.
+# and atomically write the updated JSON via `.tmp` + `mv -f`, guarded by `flock`.
+# Invalidates stale per-file encounters when the file's SHA256 differs from stored metadata.
 # Fails closed if an existing encounters JSON is corrupt or has an incompatible schema.
 merge_and_emit_coverage_encounters() {
     local out_json="$1"
@@ -343,20 +345,42 @@ merge_and_emit_coverage_encounters() {
     [[ -n "${suite_name}" ]] || { echo "FATAL: --suite name is empty" >&2; return 1; }
     [[ "${now_ms}" =~ ^[0-9]+$ ]] || { echo "FATAL: invalid epoch ms timestamp: ${now_ms}" >&2; return 1; }
     command -v jq >/dev/null 2>&1 || { echo "FATAL: jq is required to emit coverage encounters JSON" >&2; return 1; }
+    command -v flock >/dev/null 2>&1 || { echo "FATAL: flock is required for safe concurrent encounters merge" >&2; return 1; }
 
-    local out_dir
+    local out_dir repo_root="${REPO_ROOT:-}"
     out_dir="$(dirname "${out_json}")"
     mkdir -p "${out_dir}"
 
-    local work_dir="${TMP_DIR:-/tmp}/enc_merge_$$"
+    local lock_file="${out_json}.lock"
+    local lock_fd=""
+    exec {lock_fd}>"${lock_file}" || { echo "FATAL: cannot open lock file: ${lock_file}" >&2; return 1; }
+    if ! flock -w 60 "${lock_fd}"; then
+        exec {lock_fd}>&-
+        echo "FATAL: timed out acquiring flock on ${lock_file}" >&2
+        return 1
+    fi
+
+    local work_dir="${TMP_DIR:-/tmp}/enc_merge_$$_${RANDOM}"
     mkdir -p "${work_dir}"
     local prev_tsv="${work_dir}/prev.tsv"
     local combined_new="${work_dir}/new.tsv"
+    local sha_tsv="${work_dir}/sha.tsv"
     : > "${prev_tsv}"
     : > "${combined_new}"
+    : > "${sha_tsv}"
+
+    _ce_cleanup() {
+        rm -rf "${work_dir}"
+        if [[ -n "${lock_fd}" ]]; then
+            flock -u "${lock_fd}" || true
+            exec {lock_fd}>&-
+            lock_fd=""
+        fi
+    }
 
     if [[ -f "${out_json}" ]]; then
         if ! jq -e '.schema_version == 1 and (.files | type) == "array"' "${out_json}" >/dev/null 2>&1; then
+            _ce_cleanup
             echo "FATAL: invalid or incompatible existing coverage encounters JSON: ${out_json}" >&2
             return 1
         fi
@@ -369,9 +393,11 @@ merge_and_emit_coverage_encounters() {
                 ((.covered_branches // 0) | tostring),
                 ((.total_branches // 0) | tostring),
                 ((.suites // []) | join(",")),
-                ((.last_hit_ms // 0) | tostring)
+                ((.last_hit_ms // 0) | tostring),
+                (.file_sha256 // "")
             ] | @tsv
         ' "${out_json}" > "${prev_tsv}"; then
+            _ce_cleanup
             echo "FATAL: failed to parse existing coverage encounters JSON: ${out_json}" >&2
             return 1
         fi
@@ -384,8 +410,49 @@ merge_and_emit_coverage_encounters() {
         fi
     done
 
+    # Compute current SHA256 for every referenced file so stale encounters are invalidated.
+    local -A _ce_sha_cache=()
+    local _ce_f _ce_s
+    if [[ -n "${repo_root}" && -d "${repo_root}" ]]; then
+        while IFS=$'\t' read -r _ce_f _; do
+            [[ -n "${_ce_f}" ]] || continue
+            [[ -n "${_ce_sha_cache[${_ce_f}]+x}" ]] && continue
+            if [[ -f "${repo_root}/${_ce_f}" ]]; then
+                _ce_s="$(sha256sum "${repo_root}/${_ce_f}" 2>/dev/null | awk '{print $1}')"
+            else
+                _ce_s=""
+            fi
+            _ce_sha_cache["${_ce_f}"]="${_ce_s}"
+            printf '%s\t%s\n' "${_ce_f}" "${_ce_s}" >> "${sha_tsv}"
+        done < <(cat "${prev_tsv}" "${combined_new}")
+    fi
+
+    # Drop any prev entries whose stored file_sha256 does not match the current file SHA256
+    # (or is missing when the file exists on disk).
+    local prev_valid_tsv="${work_dir}/prev_valid.tsv"
+    awk -F'\t' -v sha_file="${sha_tsv}" '
+        BEGIN {
+            while ((getline sline < sha_file) > 0) {
+                sp = split(sline, sf, "\t")
+                if (sf[1] != "") cur_sha[sf[1]] = (sp >= 2 ? sf[2] : "")
+            }
+            close(sha_file)
+        }
+        {
+            f = $1
+            if (f == "") next
+            old_sha = (NF >= 8 ? $8 : "")
+            if (f in cur_sha && cur_sha[f] != "") {
+                if (old_sha == "" || old_sha != cur_sha[f]) {
+                    next
+                }
+            }
+            print $0
+        }
+    ' "${prev_tsv}" > "${prev_valid_tsv}"
+
     local tmp_json="${out_json}.tmp.$$"
-    if ! awk -F'\t' -v suite="${suite_name}" -v now_ms="${now_ms}" -v prev_file="${prev_tsv}" '
+    if ! awk -F'\t' -v suite="${suite_name}" -v now_ms="${now_ms}" -v prev_file="${prev_valid_tsv}" -v sha_file="${sha_tsv}" '
         function sort_nums(arr, n,    gap, i, j, tmp) {
             gap = int(n / 2)
             while (gap > 0) {
@@ -496,6 +563,11 @@ merge_and_emit_coverage_encounters() {
         }
         BEGIN {
             nf = 0
+            while ((getline sline < sha_file) > 0) {
+                sp = split(sline, sf, "\t")
+                if (sf[1] != "") file_sha[sf[1]] = (sp >= 2 ? sf[2] : "")
+            }
+            close(sha_file)
             while ((getline pline < prev_file) > 0) {
                 if (pline == "") continue
                 np = split(pline, pf, "\t")
@@ -592,7 +664,8 @@ merge_and_emit_coverage_encounters() {
                     printf "%s\"%s\"", (si > 1 ? ", " : ""), json_esc(sarr[si])
                 }
                 printf "],\n"
-                printf "      \"last_hit_ms\": %s\n", last_hit[f]
+                printf "      \"last_hit_ms\": %s,\n", last_hit[f]
+                printf "      \"file_sha256\": \"%s\"\n", json_esc((f in file_sha) ? file_sha[f] : "")
                 printf "    }%s\n", (fi < nf ? "," : "")
             }
             printf "  ]\n"
@@ -600,17 +673,19 @@ merge_and_emit_coverage_encounters() {
         }
     ' "${combined_new}" > "${tmp_json}"; then
         rm -f "${tmp_json}"
+        _ce_cleanup
         echo "FATAL: failed to generate coverage encounters JSON: ${out_json}" >&2
         return 1
     fi
 
     if ! jq -e '.schema_version == 1 and (.files | type) == "array"' "${tmp_json}" >/dev/null 2>&1; then
         rm -f "${tmp_json}"
+        _ce_cleanup
         echo "FATAL: generated invalid coverage encounters JSON: ${out_json}" >&2
         return 1
     fi
 
     mv -f "${tmp_json}" "${out_json}"
-    rm -rf "${work_dir}"
+    _ce_cleanup
     return 0
 }

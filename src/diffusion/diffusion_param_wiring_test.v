@@ -254,7 +254,7 @@ fn test_generate_color_match_reference_and_fail_closed() {
 
 	// 1. color_match requested with NO reference image must fail closed!
 	mut fail_no_ref := false
-	eng.generate(ImageGenRequest{
+	eng.generate(&ImageGenRequest{
 		model:       'cm_test_model'
 		prompt:      'test'
 		width:       32
@@ -268,7 +268,7 @@ fn test_generate_color_match_reference_and_fail_closed() {
 
 	// 2. color_match='stats' WITH warm-red reference shifts output R > B!
 	ref_b64 := make_solid_png_b64_for_wiring_test(32, 32, 220, 60, 30)
-	res_base := eng.generate(ImageGenRequest{
+	res_base := eng.generate(&ImageGenRequest{
 		model:     'cm_test_model'
 		prompt:    'test'
 		width:     32
@@ -280,7 +280,7 @@ fn test_generate_color_match_reference_and_fail_closed() {
 		assert false, 'baseline generate failed: ${err}'
 		return
 	}
-	res_cm := eng.generate(ImageGenRequest{
+	res_cm := eng.generate(&ImageGenRequest{
 		model:                'cm_test_model'
 		prompt:               'test'
 		width:                32
@@ -424,8 +424,9 @@ fn test_optional_adapters_and_qwen_multi_cn_guards_fail_closed() {
 	// Qwen qp_prepare_controlnet_residuals accepts 2 control_maps paired with 2 enabled units
 	// (advancing past count validation to weight validation instead of rejecting len > 1).
 	mut rt := GpuQwenImageRuntime{
-		arch:           .qwen_image_21
-		has_controlnet: true
+		arch:               .qwen_image_21
+		has_controlnet:     true
+		controlnet_weights: &GpuModelWeights{}
 	}
 	mut scope := GpuBufScope{}
 	two_stage := WorkflowStage{

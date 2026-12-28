@@ -516,3 +516,41 @@ fn test_d7_13_deterministic_greedy_response_cache() {
 	assert rc.entries.len == 2
 	assert rc.get(p1, &greedy) == none
 }
+
+fn (mut m GdnStateManager) stage_begin(slot_id int) ! {
+	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
+		return error('GDN slot ${slot_id} not allocated')
+	}
+	m.slots[slot_id].stage_begin()
+}
+
+fn (mut m GdnStateManager) rewind(slot_id int, num_tokens int) !int {
+	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
+		return error('GDN slot ${slot_id} not allocated')
+	}
+	prev_pass := if m.loop_pass_pool.max_slots > slot_id {
+		m.loop_pass_pool.get_pass(slot_id, 0)!
+	} else {
+		LoopPassStateSlot{}
+	}
+	kept := m.slots[slot_id].rewind(num_tokens)!
+	if m.loop_pass_pool.max_slots > slot_id {
+		checksum := gdn_slot_state_checksum(m.slots[slot_id])
+		removed := if prev_pass.qsa_tokens > kept { prev_pass.qsa_tokens - kept } else { 0 }
+		pass := m.loop_pass_pool.touch_pass(slot_id, 0, -removed, checksum)!
+		if pass.checksum != checksum {
+			return error('GDN rewind loop pass checksum mismatch for slot ${slot_id}')
+		}
+		if num_tokens > 0 && kept == 0 && m.loop_pass_pool.pass_qsa_page_base(slot_id, 0) < 0 {
+			return error('GDN rewind invalid loop pass QSA page base for slot ${slot_id}')
+		}
+	}
+	return kept
+}
+
+fn (mut m GdnStateManager) stash_checkpoint(slot_id int, ckpt_id int) ! {
+	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
+		return error('GDN slot ${slot_id} not allocated')
+	}
+	m.slots[slot_id].stash_checkpoint(ckpt_id)
+}

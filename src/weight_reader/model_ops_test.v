@@ -74,12 +74,12 @@ fn test_demand_signed_write_and_coupling_sig_invariants() {
 	}
 
 	// compute_read_demand maps (D_out, D_model) -> (D_model, 1) and is scale-invariant via RMSNorm
-	dem := compute_read_demand(m, w_rect)
-	dem_scaled := compute_read_demand(m, w_scaled)
+	dem := compute_read_demand(&m, w_rect)
+	dem_scaled := compute_read_demand(&m, w_scaled)
 	assert dem.rows == 8 && dem.cols == 1
 	assert l2_diff_rms(dem, dem_scaled) < f32(1e-5)
 
-	dem_zero := compute_read_demand(m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}})
+	dem_zero := compute_read_demand(&m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}})
 	assert dem_zero.rows == 8 && dem_zero.cols == 1
 	for v in dem_zero.data {
 		assert v == f32(0.0)
@@ -87,7 +87,7 @@ fn test_demand_signed_write_and_coupling_sig_invariants() {
 
 	// propagate_demand matches authored backward recurrence: 0.75 * next + 0.25 * here
 	here := Tensor2D{rows: 8, cols: 1, data: [f32(0.1), 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}
-	prop := propagate_demand(m, dem, here)
+	prop := propagate_demand(&m, dem, here)
 	expected_prop := linear(concat_cols(dem, here), m.path_demand_prop_w, m.path_demand_prop_b)
 	assert prop.rows == 8 && prop.cols == 1
 	assert l2_diff_rms(prop, expected_prop) == f32(0.0)
@@ -99,9 +99,9 @@ fn test_demand_signed_write_and_coupling_sig_invariants() {
 	w_pos := Tensor2D{rows: 6, cols: 4, data: []f32{len: 24, init: f32(0.2)}}
 	w_neg := make_negated_matrix(w_pos)
 	w_zero := Tensor2D{rows: 6, cols: 4, data: []f32{len: 24}}
-	sw_pos := compute_signed_write(m, w_pos)
-	sw_neg := compute_signed_write(m, w_neg)
-	sw_zero := compute_signed_write(m, w_zero)
+	sw_pos := compute_signed_write(&m, w_pos)
+	sw_neg := compute_signed_write(&m, w_neg)
+	sw_zero := compute_signed_write(&m, w_zero)
 	assert sw_pos.rows == 6 && sw_pos.cols == 1
 	for i in 0 .. 6 {
 		assert sw_zero.data[i] == f32(0.0)
@@ -113,18 +113,18 @@ fn test_demand_signed_write_and_coupling_sig_invariants() {
 	w_g := make_balanced_matrix(12, 8, 2)
 	w_u := make_balanced_matrix(12, 8, 2)
 	w_d := make_balanced_matrix(8, 12, 3)
-	cpl_live := extract_trio_coupling_sig(m, w_g, w_u, w_d) or { panic(err) }
+	cpl_live := extract_trio_coupling_sig(&m, w_g, w_u, w_d) or { panic(err) }
 	assert cpl_live.rows == 12 && cpl_live.cols == 2
 	for v in cpl_live.data {
 		assert !math.is_nan(v) && !math.is_inf(v, 0)
 	}
 
 	w_dead := Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}}
-	cpl_dead := extract_trio_coupling_sig(m, w_dead, w_dead, w_d) or { panic(err) }
+	cpl_dead := extract_trio_coupling_sig(&m, w_dead, w_dead, w_d) or { panic(err) }
 	assert cpl_dead.rows == 12 && cpl_dead.cols == 2
 	assert cpl_dead.data[1] > cpl_live.data[1]
 
-	cpl_opp := extract_trio_coupling_sig(m, w_g, make_negated_matrix(w_g), w_d) or { panic(err) }
+	cpl_opp := extract_trio_coupling_sig(&m, w_g, make_negated_matrix(w_g), w_d) or { panic(err) }
 	assert cpl_opp.rows == 12 && cpl_opp.cols == 2
 	assert cpl_opp.data[0] >= cpl_live.data[0]
 }
@@ -225,7 +225,7 @@ fn test_forward_attn_rejects_zero_rows_without_div_zero() {
 	w_k_empty := Tensor2D{rows: 0, cols: 8, data: []f32{}}
 	w_v_empty := Tensor2D{rows: 0, cols: 8, data: []f32{}}
 	mut err_k := ''
-	_ = forward_attn(m, w_q, w_k_empty, w_v_empty, w_o, 4) or {
+	_ = forward_attn(&m, w_q, w_k_empty, w_v_empty, w_o, 4) or {
 		err_k = err.msg()
 		AttnReadResult{}
 	}
@@ -235,7 +235,7 @@ fn test_forward_attn_rejects_zero_rows_without_div_zero() {
 	w_o_empty := Tensor2D{rows: 8, cols: 0, data: []f32{}}
 	w_k := make_balanced_matrix(8, 8, 3)
 	mut err_q := ''
-	_ = forward_attn(m, w_q_empty, w_k, w_k, w_o_empty, 4) or {
+	_ = forward_attn(&m, w_q_empty, w_k, w_k, w_o_empty, 4) or {
 		err_q = err.msg()
 		AttnReadResult{}
 	}

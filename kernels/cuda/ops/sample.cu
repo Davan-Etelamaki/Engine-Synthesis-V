@@ -328,9 +328,9 @@ __global__ void sample_hist_pass_kernel(
     const float gmax = st.global_max;
 
     if constexpr (IS_TOPP) {
-        sh_mass[tid] = 0.0f;
+        atomicExch(&sh_mass[tid], 0.0f);
     } else {
-        sh_cnt[tid] = 0u;
+        atomicExch(&sh_cnt[tid], 0u);
     }
     __syncthreads();
 
@@ -933,7 +933,7 @@ __global__ void sample_topk_finalize_kernel(
             sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
             sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
-        sh_cnt[tid] = 0u;
+        atomicExch(&sh_cnt[tid], 0u);
         __syncthreads();
 
         const uint32_t u_lo = st.u_lo;
@@ -979,7 +979,7 @@ __global__ void sample_topk_finalize_kernel(
                 if (u > u_ex && u <= u_hi) flag = 2;
                 else if (u == u_ex) flag = 1;
             }
-            sh_cnt[tid] = (uint32_t)flag;
+            atomicExch(&sh_cnt[tid], (uint32_t)flag);
             __syncthreads();
             if (tid == 0) {
                 for (int j = 0; j < blockDim.x && (pos + j) < vocab_size; ++j) {
@@ -1123,7 +1123,7 @@ __global__ void sample_topk_filter_resolve_kernel(
             sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
             sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
-        sh_cnt[tid] = 0u;
+        atomicExch(&sh_cnt[tid], 0u);
         __syncthreads();
 
         const uint32_t u_lo = st.u_lo;
@@ -1169,7 +1169,7 @@ __global__ void sample_topk_filter_resolve_kernel(
                 if (u > u_ex && u <= u_hi) flag = 2;
                 else if (u == u_ex) flag = 1;
             }
-            sh_cnt[tid] = (uint32_t)flag;
+            atomicExch(&sh_cnt[tid], (uint32_t)flag);
             __syncthreads();
             if (tid == 0) {
                 for (int j = 0; j < blockDim.x && (pos + j) < vocab_size; ++j) {

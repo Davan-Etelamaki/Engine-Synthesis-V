@@ -324,6 +324,10 @@ pub fn read_csprng_bytes(n int) []u8 {
 }
 
 pub fn (mut h Handler) close_resources() {
+	if h.owner != unsafe { nil } {
+		h.owner.stop()
+		h.owner = unsafe { nil }
+	}
 	if h.cancel_pipe != unsafe { nil } {
 		h.cancel_pipe.close()
 	}

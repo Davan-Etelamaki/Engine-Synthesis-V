@@ -4,6 +4,7 @@
 # discovery helpers. Sourced after fast_verify.sh initializes SCRIPT_DIR and
 # repo globals; no top-level side effects.
 
+set -o pipefail
 _fv_order_array() {
     local -n _fv_ord_arr="$1"
     local _fv_i _fv_j _fv_key
@@ -21,6 +22,13 @@ _fv_order_array() {
 
 _fv_walk_files() {
     local _fv_dir="$1" _fv_prefix="$2" _fv_out_name="$3" _fv_filter="$4"
+    case "${_fv_filter}" in
+        kernels_all|kernels_cu|tests_cuda|src_tests_all|src_tests_cpu|all_v|all_vch) ;;
+        *)
+            echo "FAIL [_fv_walk_files] unknown filter '${_fv_filter}'" >&2
+            return 2
+            ;;
+    esac
     local -n _fv_walk_out="${_fv_out_name}"
     [[ -r "${_fv_dir}" && -x "${_fv_dir}" ]] || return 2
     local _fv_entry _fv_name
@@ -63,6 +71,20 @@ _fv_walk_files() {
                             esac
                             ;;
                     esac
+                    ;;
+                all_v)
+                    case "${_fv_name}" in
+                        *.v) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
+                    esac
+                    ;;
+                all_vch)
+                    case "${_fv_name}" in
+                        *.v|*.c|*.h) _fv_walk_out+=("${_fv_prefix}${_fv_name}") ;;
+                    esac
+                    ;;
+                *)
+                    echo "FAIL [_fv_walk_files] unknown filter '${_fv_filter}'" >&2
+                    return 2
                     ;;
             esac
         fi
@@ -216,12 +238,12 @@ _fv_file_contains_ci() {
 
 _fv_collect_all_tests() {
     local _fv_root="$1" _fv_include_cuda="$2" _fv_filter="src_tests_cpu"
-    [[ -d "${_fv_root}/src" ]] || return 0
     if [[ "${_fv_include_cuda}" -eq 1 ]]; then
         _fv_filter="src_tests_all"
     fi
     local -a _fv_tests=()
-    _fv_walk_files "${_fv_root}/src" "src/" _fv_tests "${_fv_filter}" || return 2
+    [[ -d "${_fv_root}/src" ]] && { _fv_walk_files "${_fv_root}/src" "src/" _fv_tests "${_fv_filter}" || return 2; }
+    [[ -d "${_fv_root}/tools" ]] && { _fv_walk_files "${_fv_root}/tools" "tools/" _fv_tests "src_tests_cpu" || return 2; }
     _fv_order_array _fv_tests
     local _fv_test
     for _fv_test in "${_fv_tests[@]}"; do
@@ -477,7 +499,8 @@ write_verify_receipt() {
         v_line_coverage_pct="${23:-}"
     local rr_script="${root}/scripts/gates/review_receipt_gate.sh"
     if [[ ! -f "${rr_script}" ]]; then
-        if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
+        local default_root="${DEFAULT_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+        if [[ "$(cd "${root}" && pwd)" == "${default_root}" ]]; then
             echo "FAIL [receipt] missing ${rr_script}" >&2
             return 1
         fi
@@ -625,14 +648,13 @@ persist_receipt_report() {
 }
 
 collect_changed_tests() {
-    local root="$1" include_cuda="$2" raw_lines=""
-    if ! raw_lines="$(git -C "${root}" status --porcelain -uall)"; then
-        echo "FAIL [tests] git status failed in ${root}" >&2
-        return 1
-    fi
+    local root="$1" include_cuda="$2"
+    local -a _st_entries=()
+    local _st_item=""
     local -A seen=()
     local -a results=()
-    local line path dir base stem matched_direct saw_unmatched_src=0 saw_skipped_gpu=0
+    local xy="" path="" old_path="" dir="" base="" stem="" matched_direct=0 saw_unmatched_src=0 saw_skipped_gpu=0 is_old_path=0
+    local -a check_paths=() check_is_old=()
     record_test() {
         local rel="$1"
         if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${rel}"; then
@@ -645,45 +667,74 @@ collect_changed_tests() {
             results+=("${rel}")
         fi
     }
-    while IFS= read -r line; do
-        [[ -n "${line}" ]] || continue
-        path="${line:3}"
-        if [[ "${path}" == *" -> "* ]]; then path="${path##* -> }"; fi
-        path="${path#\"}"
-        path="${path%\"}"
-        [[ "${path}" == src/*.v && -f "${root}/${path}" ]] || continue
-        if [[ "${path}" == *_test.v ]]; then
-            if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${path}"; then
-                saw_skipped_gpu=1
-                echo "FAIL [tests] changed GPU test ${path} requires --cuda; refusing silent skip" >&2
+    local _st_raw_f=""
+    _st_raw_f="$(mktemp "${TMPDIR:-/tmp}/fv_git_status.XXXXXX")" || return 1
+    if ! git -C "${root}" status --porcelain -z -uall > "${_st_raw_f}"; then
+        rm -f "${_st_raw_f}"
+        echo "FAIL [tests] git status failed in ${root}" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' _st_item; do
+        _st_entries+=("${_st_item}")
+    done < "${_st_raw_f}"
+    rm -f "${_st_raw_f}"
+    local si=0 ci=0
+    while (( si < ${#_st_entries[@]} )); do
+        xy="${_st_entries[${si}]:0:2}"
+        path="${_st_entries[${si}]:3}"
+        si=$((si + 1))
+        check_paths=("${path}")
+        check_is_old=(0)
+        # Under -z porcelain, renames/copies emit a second NUL-delimited old_path entry.
+        if [[ "${xy:0:1}" == "R" || "${xy:0:1}" == "C" ]]; then
+            if (( si < ${#_st_entries[@]} )); then
+                old_path="${_st_entries[${si}]}"
+                si=$((si + 1))
+                check_paths+=("${old_path}")
+                check_is_old=(0 1)
+            fi
+        fi
+        for ((ci = 0; ci < ${#check_paths[@]}; ci++)); do
+            path="${check_paths[${ci}]}"
+            is_old_path="${check_is_old[${ci}]}"
+            [[ "${path}" == src/*.v || "${path}" == tools/*.v ]] || continue
+            if [[ "${is_old_path}" -eq 0 && ! -f "${root}/${path}" ]]; then
                 continue
             fi
-            record_test "${path}"
-            continue
-        fi
-        dir="$(dirname "${path}")"
-        base="$(basename "${path}" .v)"
-        matched_direct=0
-        for stem in "${root}/${dir}/${base}_test.v" "${root}/${dir}/${base}_"*_test.v; do
-            [[ -f "${stem}" ]] || continue
-            record_test "${stem#"${root}"/}"
-            matched_direct=1
-        done
-        if [[ "${matched_direct}" -eq 0 ]]; then
-            if [[ "${dir}" != "src" ]]; then
-                local _fv_dir_test
-                for _fv_dir_test in "${root}/${dir}"/*_test.v; do
-                    [[ -f "${_fv_dir_test}" && ! -L "${_fv_dir_test}" ]] || continue
-                    record_test "${_fv_dir_test#"${root}"/}"
-                    matched_direct=1
-                done
+            if [[ "${path}" == *_test.v ]]; then
+                [[ -f "${root}/${path}" ]] || continue
+                if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${path}"; then
+                    saw_skipped_gpu=1
+                    echo "FAIL [tests] changed GPU test ${path} requires --cuda; refusing silent skip" >&2
+                    continue
+                fi
+                record_test "${path}"
+                continue
             fi
+            dir="$(dirname "${path}")"
+            base="$(basename "${path}" .v)"
+            matched_direct=0
+            for stem in "${root}/${dir}/${base}_test.v" "${root}/${dir}/${base}_"*_test.v; do
+                [[ -f "${stem}" ]] || continue
+                record_test "${stem#"${root}"/}"
+                matched_direct=1
+            done
             if [[ "${matched_direct}" -eq 0 ]]; then
-                saw_unmatched_src=1
-                echo "FAIL [tests] changed production module ${path} has no discoverable test suite (looked for ${dir}/${base}_test.v, ${dir}/${base}_*_test.v and package *_test.v)" >&2
+                if [[ "${dir}" != "src" && "${dir}" != "tools" && -d "${root}/${dir}" ]]; then
+                    local _fv_dir_test
+                    for _fv_dir_test in "${root}/${dir}"/*_test.v; do
+                        [[ -f "${_fv_dir_test}" && ! -L "${_fv_dir_test}" ]] || continue
+                        record_test "${_fv_dir_test#"${root}"/}"
+                        matched_direct=1
+                    done
+                fi
+                if [[ "${matched_direct}" -eq 0 && "${is_old_path}" -eq 0 && "${path}" == src/*.v ]]; then
+                    saw_unmatched_src=1
+                    echo "FAIL [tests] changed production module ${path} has no discoverable test suite (looked for ${dir}/${base}_test.v, ${dir}/${base}_*_test.v and package *_test.v)" >&2
+                fi
             fi
-        fi
-    done <<< "${raw_lines}"
+        done
+    done
     if [[ "${saw_skipped_gpu}" -eq 1 ]]; then
         return 4
     fi
@@ -704,766 +755,232 @@ collect_all_tests() {
     _fv_collect_all_tests "$@"
 }
 
-run_smart_build() {
-    local root="$1" jobs="$2" so_path="$1/bin/libes_kernels.so" need_cuda=0 newer_cu=""
+needs_cuda_lib_rebuild() {
+    local root="$1" so_path="$1/bin/libes_kernels.so"
     if [[ ! -f "${so_path}" ]]; then
-        need_cuda=1
-    elif [[ -d "${root}/kernels" ]]; then
+        return 0
+    fi
+    if [[ -d "${root}/kernels" ]]; then
         local scan_rc=0
         local -a _fv_newer_cu=()
-        set +e
-        _fv_walk_files "${root}/kernels" "${root}/kernels/" _fv_newer_cu kernels_cu
-        scan_rc=$?
-        set -e
+        if _fv_walk_files "${root}/kernels" "${root}/kernels/" _fv_newer_cu kernels_cu; then
+            scan_rc=0
+        else
+            scan_rc=$?
+        fi
         if [[ "${scan_rc}" -ge 2 ]]; then
             echo "FAIL [build] kernels freshness scan failed (rc=${scan_rc})" >&2
-            return 1
+            return 2
         fi
         _fv_order_array _fv_newer_cu
         local _fv_cu_src
         for _fv_cu_src in "${_fv_newer_cu[@]}"; do
             if [[ "${_fv_cu_src}" -nt "${so_path}" ]]; then
-                newer_cu="${_fv_cu_src}"
-                break
+                return 0
             fi
         done
-        if [[ -n "${newer_cu}" ]]; then need_cuda=1; fi
-    fi
-    if [[ "${need_cuda}" -eq 1 ]]; then
-        echo "[build] CUDA sources newer or missing bin/libes_kernels.so -> make -j${jobs} bin/libes_kernels.so"
-        make -C "${root}" -j"${jobs}" bin/libes_kernels.so
-    else
-        echo "[build] No .cu/.cuh newer than bin/libes_kernels.so -> V-only make -j${jobs} bin/engine-synthesis"
-        make -C "${root}" -j"${jobs}" bin/engine-synthesis
-    fi
-}
-
-check_cuda_proof_manifest() {
-    local root="$1"
-    local manifest="${root}/scripts/cuda_proof_manifest.txt"
-    if [[ ! -f "${manifest}" ]]; then
-        echo "FAIL [cuda-proofs] missing manifest: ${manifest}" >&2
-        return 1
-    fi
-    if [[ ! -d "${root}/tests/cuda" ]]; then
-        echo "FAIL [cuda-proofs] missing tests/cuda directory in ${root}" >&2
-        return 1
-    fi
-    local -a disk_arr=() man_raw=() man_arr=() orphans_arr=() stale_arr=()
-    _fv_walk_files "${root}/tests/cuda" "tests/cuda/" disk_arr tests_cuda || return 1
-    _fv_order_array disk_arr
-    local _fv_line="" _fv_prev="" _fv_have=0
-    while IFS= read -r _fv_line || [[ -n "${_fv_line}" ]]; do
-        if [[ "${_fv_line}" =~ ^[[:space:]]*(#|$) ]]; then
-            continue
-        fi
-        man_raw+=("${_fv_line}")
-    done < "${manifest}"
-    _fv_order_array man_raw
-    for _fv_line in "${man_raw[@]}"; do
-        if [[ "${_fv_have}" -eq 1 && "${_fv_line}" == "${_fv_prev}" ]]; then
-            continue
-        fi
-        man_arr+=("${_fv_line}")
-        _fv_prev="${_fv_line}"
-        _fv_have=1
-    done
-    local -A _fv_disk_set=() _fv_man_set=()
-    for _fv_line in "${disk_arr[@]}"; do
-        _fv_disk_set["${_fv_line}"]=1
-    done
-    for _fv_line in "${man_arr[@]}"; do
-        _fv_man_set["${_fv_line}"]=1
-    done
-    for _fv_line in "${disk_arr[@]}"; do
-        if [[ -z "${_fv_man_set["${_fv_line}"]:-}" ]]; then
-            orphans_arr+=("${_fv_line}")
-        fi
-    done
-    for _fv_line in "${man_arr[@]}"; do
-        if [[ -z "${_fv_disk_set["${_fv_line}"]:-}" ]]; then
-            stale_arr+=("${_fv_line}")
-        fi
-    done
-    local failed=0
-    if [[ "${#orphans_arr[@]}" -gt 0 ]]; then
-        echo "FAIL [cuda-proofs] orphaned tests/cuda/**/test_*.cu not listed in scripts/cuda_proof_manifest.txt:" >&2
-        printf '  %s\n' "${orphans_arr[@]}" >&2
-        failed=1
-    fi
-    if [[ "${#stale_arr[@]}" -gt 0 ]]; then
-        echo "FAIL [cuda-proofs] stale manifest entries missing on disk:" >&2
-        printf '  %s\n' "${stale_arr[@]}" >&2
-        failed=1
-    fi
-    if [[ -f "${root}/Makefile" ]]; then
-        local mk_content=""
-        if [[ -r "${root}/Makefile" ]]; then
-            mk_content="$(<"${root}/Makefile")"
-        fi
-        local _fv_scan_tool="fi""nd"
-        local _fv_mk_re="${_fv_scan_tool} tests/cuda -name 'test_\\*\\.cu'"
-        if ! _fv_file_matches_re "${root}/Makefile" "${_fv_mk_re}"; then
-            local mk_miss="" entry
-            for entry in "${man_arr[@]}"; do
-                if [[ "${mk_content}" != *"${entry}"* ]]; then
-                    mk_miss="${mk_miss} ${entry}"
-                fi
-            done
-            if [[ -n "${mk_miss}" ]]; then
-                echo "FAIL [cuda-proofs] Makefile missing CUDA proof entries:${mk_miss}" >&2
-                failed=1
-            fi
-        fi
-    fi
-    if [[ "${failed}" -ne 0 ]]; then
-        return 1
-    fi
-    local mcount="${#man_arr[@]}"
-    echo "PASS [cuda-proofs] manifest parity verified (${mcount} CUDA proof files, 0 orphans)"
-    return 0
-}
-
-run_cuda_proofs() {
-    local root="$1" jobs="$2" work_tmp="${3:-}" local_cuda_dir="${4:-}" local_cuda_sha="${5:-}"
-    check_cuda_proof_manifest "${root}" || return 1
-    if [[ ! -f "${root}/Makefile" ]]; then
-        echo "FAIL [cuda-proofs] missing Makefile in ${root}" >&2
-        return 1
-    fi
-    local cuda_arch=""
-    cuda_arch="$(resolve_local_cuda_arch)"
-    if [[ "${cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
-        echo "FAIL [cuda-proofs] /dev/nvidia0 present but nvidia-smi missing and no /proc GPU arch information" >&2
-        return 1
-    fi
-    if [[ "${cuda_arch}" == "UNKNOWN_LOCAL_CUDA_ARCH" ]]; then
-        echo "FAIL [cuda-proofs] local NVIDIA GPU present but architecture could not be determined (nvidia-smi, /proc/driver/nvidia/gpus/*/information, PCI ID, CUDA_ARCH)" >&2
-        return 1
-    fi
-    if [[ -z "${cuda_arch}" ]]; then
-        echo "FAIL [cuda-proofs] no local CUDA GPU detected for executing CUDA proof binaries" >&2
-        return 1
-    fi
-    local runner_bin=""
-    if runner_bin="$(_fv_ensure_test_runner 2>/dev/null)" && [[ -x "${runner_bin}" ]]; then
-        if [[ -z "${local_cuda_dir}" && -f "${root}/build/lib/${cuda_arch}/libes_kernels.so" ]]; then
-            local_cuda_dir="${root}/build/lib/${cuda_arch}"
-        fi
-        if [[ -n "${local_cuda_dir}" && -f "${local_cuda_dir}/libes_kernels.so" ]]; then
-            if [[ -z "${local_cuda_sha}" ]]; then
-                local_cuda_sha="$(_fv_sha256_file "${local_cuda_dir}/libes_kernels.so")"
-            fi
-            local cp_tmp="${work_tmp:-${TMPDIR:-/tmp}}"
-            local cp_ff=""
-            if [[ -n "${work_tmp}" ]]; then
-                cp_ff="${work_tmp}/fail_fast"
-            fi
-            echo "[cuda-proofs] Running content-hashed CUDA proofs (arch=${cuda_arch}, compile@-P${jobs}, run@-P16)"
-            "${runner_bin}" \
-                --repo "${root}" \
-                --mode cuda_proofs \
-                --list "${root}/scripts/cuda_proof_manifest.txt" \
-                --cache-dir "${root}/.v3cache/cuda_proof_bins" \
-                --work-tmp "${cp_tmp}" \
-                --fail-fast "${cp_ff}" \
-                --jobs "${jobs}" \
-                --run-jobs 16 \
-                --local-cuda-dir "${local_cuda_dir}" \
-                --local-cuda-sha "${local_cuda_sha}" \
-                --cuda-arch "${cuda_arch}" \
-                --timeout 30 \
-                --slow-ms 500
-            return $?
-        fi
-    fi
-    echo "[cuda-proofs] Running make -j${jobs} test-cuda (arch=${cuda_arch})"
-    make -C "${root}" -j"${jobs}" test-cuda
-}
-
-_fv_kill_tree() {
-    local target_pid="$1"
-    [[ -n "${target_pid}" && "${target_pid}" =~ ^[0-9]+$ ]] || return 0
-    local child="" children=""
-    set +e
-    children="$(pgrep -P "${target_pid}" 2>/dev/null)"
-    set -e
-    for child in ${children}; do
-        _fv_kill_tree "${child}"
-    done
-    set +e
-    kill -TERM "${target_pid}" >/dev/null 2>&1
-    kill -KILL "${target_pid}" >/dev/null 2>&1
-    set -e
-    return 0
-}
-
-_fv_kill_lane_pids() {
-    local work_tmp="$1"
-    local pid_file="${work_tmp}/lane_pids"
-    [[ -f "${pid_file}" ]] || return 0
-    local lpid=""
-    while IFS= read -r lpid; do
-        if [[ -n "${lpid}" && "${lpid}" =~ ^[0-9]+$ ]]; then
-            _fv_kill_tree "${lpid}"
-        fi
-    done < "${pid_file}"
-    return 0
-}
-
-_fv_start_watchdog() {
-    local parent_pid="$1" max_sec="$2" work_tmp="$3"
-    local wd_fifo="${work_tmp}/watchdog.fifo"
-    mkfifo "${wd_fifo}"
-    (
-        set +e
-        local wd_line=""
-        IFS= read -t "${max_sec}" -r wd_line <> "${wd_fifo}"
-        local rd_rc=$?
-        if [[ "${rd_rc}" -gt 128 && ! -f "${work_tmp}/watchdog_disarmed" ]]; then
-            printf '1\n' > "${work_tmp}/watchdog_timed_out"
-            printf 'watchdog:%ss\n' "${max_sec}" > "${work_tmp}/fail_fast"
-            echo "FAIL [watchdog] hard wall-clock budget exceeded (${max_sec}s); aborting remaining stages (budget_exceeded)" >&2
-            _fv_kill_lane_pids "${work_tmp}"
-            kill -TERM "${parent_pid}" >/dev/null 2>&1
-        fi
-        exit 0
-    ) </dev/null >/dev/null &
-    printf '%s\n' "$!"
-}
-
-_fv_stop_watchdog() {
-    local wd_pid="${1:-}" work_tmp="${2:-}"
-    if [[ -n "${work_tmp}" && -d "${work_tmp}" ]]; then
-        printf '1\n' > "${work_tmp}/watchdog_disarmed"
-        if [[ -p "${work_tmp}/watchdog.fifo" ]]; then
-            set +e
-            printf 'done\n' > "${work_tmp}/watchdog.fifo" &
-            local w_pid=$!
-            kill -TERM "${wd_pid}" >/dev/null 2>&1
-            wait "${wd_pid}" >/dev/null 2>&1
-            kill -KILL "${w_pid}" >/dev/null 2>&1
-            wait "${w_pid}" >/dev/null 2>&1
-            set -e
-            return 0
-        fi
-    fi
-    if [[ -n "${wd_pid}" && "${wd_pid}" =~ ^[0-9]+$ ]]; then
-        set +e
-        kill -TERM "${wd_pid}" >/dev/null 2>&1
-        wait "${wd_pid}" >/dev/null 2>&1
-        set -e
-    fi
-    return 0
-}
-
-_fv_resolve_gpu_cc_mode() {
-    local v_bin="$1" v_real="" v_dir=""
-    if command -v tcc >/dev/null 2>&1; then
-        echo "tcc"
-        return 0
-    fi
-    set +e
-    v_real="$(readlink -f "${v_bin}" 2>/dev/null)"
-    set -e
-    if [[ -n "${v_real}" ]]; then
-        v_dir="$(dirname "${v_real}")"
-        if [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]]; then
-            echo "tcc"
-            return 0
-        fi
-    fi
-    echo "gcc_o0"
-    return 0
-}
-
-_fv_order_lpt_list() {
-    local in_file="$1" out_file="$2"
-    local -a heavy=() med=() rest=()
-    local f=""
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] || continue
-        case "${f}" in
-            src/server/*|src/server_*) heavy+=("${f}") ;;
-            src/diffusion/*|src/model/*|src/scheduler/*) med+=("${f}") ;;
-            *) rest+=("${f}") ;;
-        esac
-    done < "${in_file}"
-    : > "${out_file}"
-    for f in "${heavy[@]}" "${med[@]}" "${rest[@]}"; do
-        printf '%s\n' "${f}" >> "${out_file}"
-    done
-}
-
-_fv_ensure_test_runner() {
-    local repo_root="${DEFAULT_REPO_ROOT}"
-    local src_dir="${repo_root}/tools/test_runner"
-    local bin_dir="${repo_root}/build/bin"
-    local bin_path="${bin_dir}/es_test_runner"
-    local lock_file="${repo_root}/build/.es_test_runner.lock"
-    [[ -d "${src_dir}" ]] || return 1
-    local need=0 vf=""
-    if [[ ! -x "${bin_path}" ]]; then
-        need=1
-    else
-        for vf in "${src_dir}"/*.v; do
-            [[ -f "${vf}" ]] || continue
-            if [[ "${vf}" -nt "${bin_path}" ]]; then
-                need=1
-                break
-            fi
-        done
-    fi
-    if [[ "${need}" -eq 1 ]]; then
-        mkdir -p "${bin_dir}"
-        local v_build_bin=""
-        v_build_bin="$(resolve_v_bin 2>/dev/null || true)"
-        [[ -n "${v_build_bin}" ]] || return 1
-        (
-            flock -x 9
-            local recheck=0
-            if [[ ! -x "${bin_path}" ]]; then
-                recheck=1
-            else
-                for vf in "${src_dir}"/*.v; do
-                    [[ -f "${vf}" ]] || continue
-                    if [[ "${vf}" -nt "${bin_path}" ]]; then
-                        recheck=1
-                        break
-                    fi
-                done
-            fi
-            if [[ "${recheck}" -eq 1 ]]; then
-                local tmp_bin="${bin_path}.tmp.$$"
-                local -a v_flags=()
-                if command -v gcc >/dev/null 2>&1; then
-                    v_flags=(-cc gcc -cflags -O2)
-                fi
-                if ! "${v_build_bin}" "${v_flags[@]}" -o "${tmp_bin}" "${src_dir}" >/dev/null 2>&1; then
-                    rm -f "${tmp_bin}"
-                    "${v_build_bin}" "${v_flags[@]}" -o "${tmp_bin}" "${src_dir}" >&2
-                    rm -f "${tmp_bin}"
-                    exit 1
-                fi
-                chmod +x "${tmp_bin}"
-                mv -f "${tmp_bin}" "${bin_path}"
-            fi
-        ) 9>"${lock_file}" || return 1
-    fi
-    printf '%s\n' "${bin_path}"
-    return 0
-}
-
-_fv_extract_compliance_v_cov_pct() {
-    local comp_out="$1" line=""
-    local re='v_line=measured\(scope=derived-from-cpu-c-symbols,pct=([0-9]+(\.[0-9]+)?)%,threshold=1\.0%\)'
-    [[ -r "${comp_out}" ]] || return 0
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        if [[ "${line}" == "coverage_scope:"* && "${line}" =~ ${re} ]]; then
-            printf '%s' "${BASH_REMATCH[1]}"
-            return 0
-        fi
-    done < "${comp_out}"
-    return 0
-}
-
-_fv_run_cpu_tests_fast() {
-    local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" cpu_list_file="$6"
-    local log_dir="${work_tmp}/test_logs"
-    local fail_fast="${work_tmp}/fail_fast"
-    local runner_bin=""
-    if runner_bin="$(_fv_ensure_test_runner 2>/dev/null)" && [[ -x "${runner_bin}" ]]; then
-        local cc_mode=""
-        cc_mode="$(_fv_resolve_gpu_cc_mode "${v_bin}")"
-        "${runner_bin}" \
-            --repo "${root}" \
-            --mode cpu \
-            --list "${cpu_list_file}" \
-            --v-bin "${v_bin}" \
-            --vcache "${vcache}" \
-            --cache-dir "${root}/.v3cache/test_bins" \
-            --work-tmp "${log_dir}" \
-            --fail-fast "${fail_fast}" \
-            --jobs "${jobs}" \
-            --run-jobs "${jobs}" \
-            --cc-mode "${cc_mode}" \
-            --timeout 30 \
-            --slow-ms 500
-        return $?
-    fi
-    local ordered_file="${work_tmp}/cpu_tests_lpt.list"
-    _fv_order_lpt_list "${cpu_list_file}" "${ordered_file}"
-    local cpu_count=0
-    cpu_count="$(_fv_count_lines_file "${ordered_file}")"
-    if [[ "${cpu_count}" -le 0 ]]; then
-        return 0
-    fi
-    if [[ "${cpu_count}" -le "${jobs}" ]]; then
-        if [[ -f "${fail_fast}" ]]; then
-            return 1
-        fi
-        local -a files=()
-        mapfile -t files < "${ordered_file}"
-        local vtmp="" out="${log_dir}/cpu_batch_all.out" rc=0 f=""
-        vtmp="$(mktemp -d "${log_dir}/vt_cpu.XXXXXX")"
-        set +e
-        (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" VJOBS="${jobs}" VTEST_BATCH_SIZE=4 VTEST_MODULE_BATCH_SIZE=4 \
-            "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${files[@]}") >"${out}" 2>&1
-        rc=$?
-        set -e
-        rm -rf "${vtmp}"
-        if [[ "${rc}" -ne 0 ]]; then
-            printf 'cpu_tests\n' > "${fail_fast}"
-            echo "FAIL [test] cpu batch failed (rc=${rc})" >&2
-            tail -n 40 "${out}" >&2
-            return 1
-        fi
-        for f in "${files[@]}"; do
-            echo "PASS [test] ${f}"
-        done
-        return 0
-    fi
-    local batch_size=8 vjobs_per_batch=4
-    local batch_jobs=$(( (jobs + vjobs_per_batch - 1) / vjobs_per_batch ))
-    if [[ "${batch_jobs}" -lt 1 ]]; then batch_jobs=1; fi
-    local batch_worker='
-        set +e
-        root="$1"
-        v_bin="$2"
-        vcache="$3"
-        log_dir="$4"
-        fail_fast="$5"
-        vjobs="$6"
-        shift 6
-        if [[ -f "${fail_fast}" ]]; then
-            exit 255
-        fi
-        vtmp="$(mktemp -d "${log_dir}/vt_cb.XXXXXX")"
-        out="${vtmp}.out"
-        (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" VJOBS="${vjobs}" VTEST_BATCH_SIZE=4 VTEST_MODULE_BATCH_SIZE=4 \
-            "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "$@") >"${out}" 2>&1
-        rc=$?
-        rm -rf "${vtmp}"
-        if [[ "${rc}" -ne 0 ]]; then
-            if [[ ! -f "${fail_fast}" ]]; then
-                printf "cpu_batch:%s\n" "$1" > "${fail_fast}"
-                echo "FAIL [test] cpu batch failed (rc=${rc}, first=$1)" >&2
-                tail -n 40 "${out}" >&2
-            fi
-            rm -f "${out}"
-            exit 255
-        fi
-        rm -f "${out}"
-        for tf in "$@"; do
-            echo "PASS [test] ${tf}"
-        done
-        exit 0
-    '
-    local xrc=0
-    set +e
-    _fv_emit_nul_delimited "${ordered_file}" | xargs -0 -r -P "${batch_jobs}" -n "${batch_size}" \
-        bash -c "${batch_worker}" _ "${root}" "${v_bin}" "${vcache}" "${log_dir}" "${fail_fast}" "${vjobs_per_batch}"
-    xrc=$?
-    set -e
-    if [[ "${xrc}" -ne 0 ]]; then
-        return 1
-    fi
-    return 0
-}
-
-_fv_run_gpu_tests_fast() {
-    local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" local_cuda_dir="$6" gpu_list_file="$7" local_cuda_sha="${8:-}"
-    local log_dir="${work_tmp}/test_logs"
-    local gpu_bins_dir="${work_tmp}/gpu_bins"
-    local fail_fast="${work_tmp}/fail_fast"
-    local gpu_lock="${work_tmp}/gpu_exec.lock"
-    local cc_mode=""
-    cc_mode="$(_fv_resolve_gpu_cc_mode "${v_bin}")"
-    local runner_bin=""
-    if runner_bin="$(_fv_ensure_test_runner 2>/dev/null)" && [[ -x "${runner_bin}" ]]; then
-        local gpu_run_jobs=9
-        if [[ -z "${local_cuda_dir}" ]]; then
-            gpu_run_jobs="${jobs}"
-        fi
-        "${runner_bin}" \
-            --repo "${root}" \
-            --mode gpu \
-            --list "${gpu_list_file}" \
-            --v-bin "${v_bin}" \
-            --vcache "${vcache}" \
-            --cache-dir "${root}/.v3cache/test_bins" \
-            --work-tmp "${log_dir}" \
-            --fail-fast "${fail_fast}" \
-            --jobs "${jobs}" \
-            --run-jobs "${gpu_run_jobs}" \
-            --cc-mode "${cc_mode}" \
-            --local-cuda-dir "${local_cuda_dir}" \
-            --local-cuda-sha "${local_cuda_sha}" \
-            --timeout 30 \
-            --slow-ms 500
-        return $?
-    fi
-    local ordered_file="${work_tmp}/gpu_tests_lpt.list"
-    mkdir -p "${gpu_bins_dir}"
-    _fv_order_lpt_list "${gpu_list_file}" "${ordered_file}"
-    local gpu_worker='
-        set +e
-        root="$1"
-        v_bin="$2"
-        vcache="$3"
-        log_dir="$4"
-        local_cuda_dir="$5"
-        gpu_bins_dir="$6"
-        fail_fast="$7"
-        gpu_lock="$8"
-        cc_mode="$9"
-        tfile="${10}"
-        if [[ -f "${fail_fast}" ]]; then
-            exit 255
-        fi
-        slug="${tfile//\//__}"
-        vtmp="$(mktemp -d "${log_dir}/vt_gpu.XXXXXX")"
-        out="${log_dir}/${slug}.out"
-        bin_path="${gpu_bins_dir}/${slug}"
-        if [[ "${cc_mode}" == "tcc" ]]; then
-            cc_args=(-cc tcc)
-        else
-            cc_args=(-cc gcc -cflags -O0)
-        fi
-        if [[ -n "${local_cuda_dir}" ]]; then
-            local_ld_path="${local_cuda_dir}"
-            if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then local_ld_path="${local_cuda_dir}:${LD_LIBRARY_PATH}"; fi
-            local_lib_path="${local_cuda_dir}"
-            if [[ -n "${LIBRARY_PATH:-}" ]]; then local_lib_path="${local_cuda_dir}:${LIBRARY_PATH}"; fi
-            local_preload="${local_cuda_dir}/libes_kernels.so"
-            if [[ -n "${LD_PRELOAD:-}" ]]; then local_preload="${local_cuda_dir}/libes_kernels.so:${LD_PRELOAD}"; fi
-            (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" LIBRARY_PATH="${local_lib_path}" \
-                VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" "${cc_args[@]}" -enable-globals -d cuda \
-                -ldflags "-L${local_cuda_dir} -Wl,-rpath,${local_cuda_dir}" -path "src:@vlib:@vmodules" \
-                -o "${bin_path}" "${tfile}") >"${out}" 2>&1
-        else
-            (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" "${cc_args[@]}" -enable-globals \
-                -path "src:@vlib:@vmodules" -o "${bin_path}" "${tfile}") >"${out}" 2>&1
-        fi
-        crc=$?
-        rm -rf "${vtmp}"
-        if [[ "${crc}" -ne 0 ]]; then
-            if [[ ! -f "${fail_fast}" ]]; then
-                printf "gpu_compile:%s\n" "${tfile}" > "${fail_fast}"
-                echo "FAIL [test] ${tfile} (compile rc=${crc})" >&2
-                tail -n 30 "${out}" >&2
-            fi
-            exit 255
-        fi
-        if [[ -f "${fail_fast}" ]]; then
-            exit 255
-        fi
-        if [[ ! -x "${bin_path}" ]]; then
-            printf "gpu_missing:%s\n" "${tfile}" > "${fail_fast}"
-            echo "FAIL [test] ${tfile} (missing compiled binary ${bin_path})" >&2
-            exit 255
-        fi
-        run_one() {
-            if [[ -f "${fail_fast}" ]]; then
-                return 255
-            fi
-            if [[ -n "${local_cuda_dir}" ]]; then
-                local_ld_path="${local_cuda_dir}"
-                if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then local_ld_path="${local_cuda_dir}:${LD_LIBRARY_PATH}"; fi
-                local_preload="${local_cuda_dir}/libes_kernels.so"
-                if [[ -n "${LD_PRELOAD:-}" ]]; then local_preload="${local_cuda_dir}/libes_kernels.so:${LD_PRELOAD}"; fi
-                (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" timeout 30 "${bin_path}") >>"${out}" 2>&1
-            else
-                (cd "${root}" && timeout 30 "${bin_path}") >>"${out}" 2>&1
-            fi
-        }
-        exec 9>"${gpu_lock}"
-        flock 9
-        run_one
-        rrc=$?
-        flock -u 9
-        exec 9>&-
-        if [[ "${rrc}" -ne 0 ]]; then
-            if [[ "${rrc}" -ne 255 && ! -f "${fail_fast}" ]]; then
-                printf "gpu_run:%s\n" "${tfile}" > "${fail_fast}"
-                echo "FAIL [test] ${tfile} (rc=${rrc})" >&2
-                tail -n 30 "${out}" >&2
-            fi
-            exit 255
-        fi
-        echo "PASS [test] ${tfile}"
-        exit 0
-    '
-    local xrc=0
-    set +e
-    _fv_emit_nul_delimited "${ordered_file}" | xargs -0 -r -P "${jobs}" -n 1 \
-        bash -c "${gpu_worker}" _ "${root}" "${v_bin}" "${vcache}" "${log_dir}" "${local_cuda_dir}" "${gpu_bins_dir}" "${fail_fast}" "${gpu_lock}" "${cc_mode}"
-    xrc=$?
-    set -e
-    if [[ "${xrc}" -ne 0 ]]; then
-        return 1
-    fi
-    return 0
-}
-
-_fv_run_gpu_chain_lane() {
-    local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" local_cuda_dir="$6" gpu_list_file="$7" gpu_count="$8" do_cuda_proofs="$9" mode="${10}" selftest_fixture="${11}" local_cuda_sha="${12:-}"
-    local fail_fast_file="${work_tmp}/fail_fast"
-    local grc=0 cprc=0
-    if [[ "${gpu_count}" -gt 0 ]]; then
-        local tg0 tg1
-        tg0="$(now_ms)"
-        set +e
-        _fv_run_gpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${local_cuda_sha}"
-        grc=$?
-        set -e
-        tg1="$(now_ms)"
-        printf '%d\n' "$((tg1 - tg0))" > "${work_tmp}/gpu_tests.ms"
-        printf '%d\n' "${grc}" > "${work_tmp}/gpu_tests.rc"
-        if [[ "${grc}" -ne 0 && ! -f "${fail_fast_file}" ]]; then
-            printf 'gpu_tests\n' > "${fail_fast_file}"
-        fi
-    fi
-    if [[ "${grc}" -eq 0 && ! -f "${fail_fast_file}" ]]; then
-        if [[ "${do_cuda_proofs}" -eq 1 ]]; then
-            local tcp0 tcp1
-            tcp0="$(now_ms)"
-            set +e
-            run_cuda_proofs "${root}" "${jobs}" "${work_tmp}" "${local_cuda_dir}" "${local_cuda_sha}"
-            cprc=$?
-            set -e
-            tcp1="$(now_ms)"
-            printf '%d\n' "$((tcp1 - tcp0))" > "${work_tmp}/cuda_proofs.ms"
-            printf '%d\n' "${cprc}" > "${work_tmp}/cuda_proofs.rc"
-            if [[ "${cprc}" -ne 0 && ! -f "${fail_fast_file}" ]]; then
-                printf 'cuda_proofs\n' > "${fail_fast_file}"
-            fi
-        elif [[ "${mode}" == "required" && "${selftest_fixture}" -eq 0 ]]; then
-            cprc=1
-            echo "FAIL [cuda_proofs] required mode requires executed CUDA proofs (no local CUDA GPU detected and --cuda-proofs not enabled)" >&2
-            printf '0\n' > "${work_tmp}/cuda_proofs.ms"
-            printf '1\n' > "${work_tmp}/cuda_proofs.rc"
-            if [[ ! -f "${fail_fast_file}" ]]; then
-                printf 'cuda_proofs\n' > "${fail_fast_file}"
-            fi
-        fi
-    fi
-    if [[ "${grc}" -ne 0 || "${cprc}" -ne 0 ]]; then return 1; fi
-    return 0
-}
-
-_fv_run_coverage_lane() {
-    local root="$1" work_tmp="$2" mode="$3" reused_v_cov_pct="${4:-}"
-    local fail_fast_file="${work_tmp}/fail_fast"
-    local line_cov_script="${root}/scripts/check_line_coverage.sh"
-    local line_cov_report="${work_tmp}/cpu_line_coverage_report.txt"
-    local full_cov_script="${root}/scripts/check_full_coverage_gate.sh"
-    local full_cov_report="${work_tmp}/full_coverage_gate_report.txt"
-    local lrc=0 frc=0
-    if [[ "${mode}" == "required" && ! -f "${full_cov_script}" ]]; then
-        echo "FAIL [full_coverage_gate] required stage unexecuted; missing prerequisites (check_full_coverage_gate.sh and executed CPU line coverage report)" >&2
-        printf '1\n' > "${work_tmp}/full_cov.rc"
-        printf '0\n' > "${work_tmp}/full_cov.ms"
-        printf '0\n' > "${work_tmp}/full_cov.ran"
-        if [[ ! -f "${fail_fast_file}" ]]; then
-            printf 'full_coverage_gate\n' > "${fail_fast_file}"
-        fi
-        return 1
-    fi
-    if [[ -f "${line_cov_script}" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
-        local t_lc0 t_lc1
-        printf '1\n' > "${work_tmp}/line_cov.ran"
-        t_lc0="$(now_ms)"
-        set +e
-        if [[ -n "${reused_v_cov_pct}" ]]; then
-            bash "${line_cov_script}" --target all --min-pct 98.0 --min-branch-pct 70.0 > "${line_cov_report}" 2>&1
-            lrc=$?
-            if [[ "${lrc}" -eq 0 ]]; then
-                printf 'COVERAGE_SCOPE: v_line=measured (reused from check_compliance.sh --strict)\n' >> "${line_cov_report}"
-                printf 'V_COVERAGE_PCT: %s%%\n' "${reused_v_cov_pct}" >> "${line_cov_report}"
-            fi
-        else
-            bash "${line_cov_script}" --target all --min-pct 98.0 --min-branch-pct 70.0 --v-target derived --min-v-pct 1.0 > "${line_cov_report}" 2>&1
-            lrc=$?
-        fi
-        set -e
-        t_lc1="$(now_ms)"
-        printf '%d\n' "$((t_lc1 - t_lc0))" > "${work_tmp}/line_cov.ms"
-        printf '%d\n' "${lrc}" > "${work_tmp}/line_cov.rc"
-        if [[ "${lrc}" -ne 0 ]]; then
-            if [[ ! -f "${fail_fast_file}" ]]; then
-                printf 'line_coverage\n' > "${fail_fast_file}"
-            fi
-            return 1
-        fi
-        if [[ "${mode}" == "required" && ! -f "${fail_fast_file}" ]]; then
-            local persisted_cpu=""
-            if persisted_cpu="$(persist_receipt_report "${root}" "${line_cov_report}" "latest_cpu_line_coverage_report.txt")"; then
-                printf '%s\n' "${persisted_cpu}" > "${work_tmp}/cpu_cov.sha"
-                local t_fc0 t_fc1
-                printf '1\n' > "${work_tmp}/full_cov.ran"
-                t_fc0="$(now_ms)"
-                set +e
-                bash "${full_cov_script}" --coverage-report "${root}/.reviews/latest_cpu_line_coverage_report.txt" > "${full_cov_report}" 2>&1
-                frc=$?
-                set -e
-                t_fc1="$(now_ms)"
-                printf '%d\n' "$((t_fc1 - t_fc0))" > "${work_tmp}/full_cov.ms"
-                printf '%d\n' "${frc}" > "${work_tmp}/full_cov.rc"
-                if [[ "${frc}" -ne 0 && ! -f "${fail_fast_file}" ]]; then
-                    printf 'full_coverage_gate\n' > "${fail_fast_file}"
-                fi
-            else
-                lrc=1
-                printf '1\n' > "${work_tmp}/line_cov.rc"
-                if [[ ! -f "${fail_fast_file}" ]]; then
-                    printf 'line_coverage\n' > "${fail_fast_file}"
-                fi
-            fi
-        fi
-    elif [[ "${mode}" == "required" ]]; then
-        local lc_miss=""
-        [[ -f "${line_cov_script}" ]] || lc_miss+=" check_line_coverage.sh"
-        command -v gcc >/dev/null 2>&1 || lc_miss+=" gcc"
-        command -v gcov >/dev/null 2>&1 || lc_miss+=" gcov"
-        echo "FAIL [line_coverage] required stage unexecuted; missing prerequisite(s):${lc_miss}" >&2
-        lrc=1
-        printf '1\n' > "${work_tmp}/line_cov.rc"
-        printf '0\n' > "${work_tmp}/line_cov.ms"
-        if [[ ! -f "${fail_fast_file}" ]]; then
-            printf 'line_coverage\n' > "${fail_fast_file}"
-        fi
-    fi
-    if [[ "${lrc}" -ne 0 || "${frc}" -ne 0 ]]; then return 1; fi
-    return 0
-}
-
-_fv_run_script_stage_lane() {
-    local work_tmp="$1" key="$2" label="$3" script_path="$4" report_path="$5"
-    shift 5
-    local fail_fast_file="${work_tmp}/fail_fast"
-    if [[ -f "${script_path}" ]]; then
-        local t0 t1 rc=0
-        printf '1\n' > "${work_tmp}/${key}.ran"
-        t0="$(now_ms)"
-        set +e
-        bash "${script_path}" "$@" > "${report_path}" 2>&1
-        rc=$?
-        set -e
-        t1="$(now_ms)"
-        printf '%d\n' "$((t1 - t0))" > "${work_tmp}/${key}.ms"
-        printf '%d\n' "${rc}" > "${work_tmp}/${key}.rc"
-        if [[ "${rc}" -ne 0 && ! -f "${fail_fast_file}" ]]; then
-            printf '%s\n' "${label}" > "${fail_fast_file}"
-        fi
-        return "${rc}"
-    fi
-    echo "FAIL [${label}] required stage unexecuted; missing ${script_path}" >&2
-    printf '1\n' > "${work_tmp}/${key}.rc"
-    printf '0\n' > "${work_tmp}/${key}.ms"
-    if [[ ! -f "${fail_fast_file}" ]]; then
-        printf '%s\n' "${label}" > "${fail_fast_file}"
     fi
     return 1
 }
 
+now_ms() {
+    local ts=""
+    set +e
+    ts="$(date +%s%N 2>/dev/null)"
+    set -e
+    if [[ "${ts}" =~ ^[0-9]{13,}$ ]]; then
+        echo $((ts / 1000000))
+    else
+        echo $(($(date +%s) * 1000))
+    fi
+}
+
+needs_v_bin_rebuild() {
+    local root="$1" bin_path="$1/bin/engine-synthesis"
+    if [[ ! -x "${bin_path}" ]]; then
+        return 0
+    fi
+    if [[ ! -f "${root}/bin/libes_kernels.so" ]]; then
+        return 0
+    fi
+    local dep=""
+    for dep in "${root}/bin/prod-pcc" "${root}/v.mod" "${root}/build/.vflags" "${root}/web/admin.html" "${root}/web/admin.js"; do
+        if [[ -e "${dep}" && "${dep}" -nt "${bin_path}" ]]; then
+            return 0
+        fi
+    done
+    local pcc_f=""
+    for pcc_f in "${root}/tools/prod_pcc"/*.v; do
+        if [[ -e "${pcc_f}" && "${pcc_f}" -nt "${bin_path}" ]]; then
+            return 0
+        fi
+    done
+    if [[ -d "${root}/src" ]]; then
+        local -a src_all=() src_v_nontest=()
+        local rc=0
+        if _fv_walk_files "${root}/src" "${root}/src/" src_all all_vch; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ "${rc}" -ge 2 ]]; then
+            echo "FAIL [build] src freshness scan failed (rc=${rc})" >&2
+            return 2
+        fi
+        local f=""
+        for f in "${src_all[@]}"; do
+            case "${f}" in
+                *_test.v) continue ;;
+            esac
+            if [[ "${f}" -nt "${bin_path}" ]]; then
+                return 0
+            fi
+            case "${f}" in
+                *.v) src_v_nontest+=("${f#"${root}/"}") ;;
+            esac
+        done
+        if [[ "${#src_v_nontest[@]}" -gt 0 ]]; then
+            if [[ ! -f "${root}/build/.v_srcs.sha256" ]]; then
+                return 0
+            fi
+            local live_v_sha="" stored_v_sha=""
+            live_v_sha="$(printf '%s\n' "${src_v_nontest[@]}" | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+            stored_v_sha="$(<"${root}/build/.v_srcs.sha256")"
+            if [[ "${live_v_sha}" != "${stored_v_sha}" ]]; then
+                return 0
+            fi
+        fi
+    fi
+    if [[ -d "${root}/kernels/cpu" ]]; then
+        local -a cpu_f=()
+        local rc=0
+        if _fv_walk_files "${root}/kernels/cpu" "${root}/kernels/cpu/" cpu_f kernels_all; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ "${rc}" -ge 2 ]]; then
+            echo "FAIL [build] kernels/cpu freshness scan failed (rc=${rc})" >&2
+            return 2
+        fi
+        local f=""
+        for f in "${cpu_f[@]}"; do
+            if [[ "${f}" -nt "${bin_path}" ]]; then
+                return 0
+            fi
+        done
+    fi
+    if [[ -d "${root}/kernels/include" ]]; then
+        local -a inc_f=()
+        local rc=0
+        if _fv_walk_files "${root}/kernels/include" "${root}/kernels/include/" inc_f kernels_all; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [[ "${rc}" -ge 2 ]]; then
+            echo "FAIL [build] kernels/include freshness scan failed (rc=${rc})" >&2
+            return 2
+        fi
+        local f=""
+        for f in "${inc_f[@]}"; do
+            if [[ "${f}" -nt "${bin_path}" ]]; then
+                return 0
+            fi
+        done
+    fi
+    if [[ -d "${root}/kernels/cuda" ]]; then
+        local ref_h="" ref_rc=0
+        local -a ref_hdrs=()
+        if mapfile -t ref_hdrs < <(bash -c 'set -o pipefail; grep -rhoE "kernels/cuda/[A-Za-z0-9_./-]+\.(h|cuh)" "$1/src" "$1/kernels/cpu" 2>/dev/null | LC_ALL=C sort -u; rc=$?; [ "$rc" -le 1 ] || exit "$rc"' _ "${root}"); then
+            ref_rc=0
+        else
+            ref_rc=$?
+        fi
+        if [[ "${ref_rc}" -ge 2 ]]; then
+            echo "FAIL [build] referenced CUDA header scan failed (rc=${ref_rc})" >&2
+            return 2
+        fi
+        for ref_h in "${ref_hdrs[@]}"; do
+            if [[ -e "${root}/${ref_h}" && "${root}/${ref_h}" -nt "${bin_path}" ]]; then
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+run_cuda_lib_build() {
+    local root="$1" jobs="$2"
+    echo "[build] CUDA sources newer or missing bin/libes_kernels.so -> make -j${jobs} bin/libes_kernels.so"
+    make -C "${root}" -j"${jobs}" bin/libes_kernels.so
+}
+
+_fv_check_built_bin_isa_and_rpath() {
+    local root="$1"
+    local host_arch=""
+    host_arch="$(uname -m 2>/dev/null || echo unknown)"
+    if [[ "${host_arch}" != "x86_64" ]]; then
+        return 0
+    fi
+    local bin_path="${root}/bin/engine-synthesis"
+    local so_path="${root}/bin/libes_kernels.so"
+    [[ -f "${bin_path}" ]] || { echo "FAIL [build] absent:bin/engine-synthesis" >&2; return 1; }
+    command -v objdump >/dev/null 2>&1 || { echo "FAIL [build] missing:objdump" >&2; return 1; }
+    command -v readelf >/dev/null 2>&1 || { echo "FAIL [build] missing:readelf" >&2; return 1; }
+    local zmm_out="" zmm_cnt=0 ymm_cnt=0 zmm_sample=""
+    zmm_out="$(objdump -d "${bin_path}" 2>&1 | awk '/%zmm/{cnt++; if (cnt<=3){s=$0; gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sample=(sample==""?s:sample " | " s)}} /%ymm/{ymm++} END{printf "COUNT:%d\nYMM:%d\n", cnt+0, ymm+0; if (sample!="") printf "SAMPLE:%s\n", substr(sample,1,140)}')"
+    zmm_cnt="$(awk -F: '/^COUNT:/{print $2; exit}' <<< "${zmm_out}")"
+    ymm_cnt="$(awk -F: '/^YMM:/{print $2; exit}' <<< "${zmm_out}")"
+    zmm_cnt="${zmm_cnt:-0}"
+    ymm_cnt="${ymm_cnt:-0}"
+    if (( ymm_cnt <= 0 )); then
+        echo "FAIL [build] portable_isa_zmm positive-control AVX2 count=0 (disassembly decoded no %ymm instructions)" >&2
+        return 1
+    fi
+    if (( zmm_cnt > 0 )); then
+        zmm_sample="$(awk '/^SAMPLE:/{print substr($0,8); exit}' <<< "${zmm_out}")"
+        echo "FAIL [build] portable_isa_zmm count=${zmm_cnt} sample=${zmm_sample}" >&2
+        return 1
+    fi
+    local elf_p="" bad_rp=""
+    for elf_p in "${bin_path}" "${so_path}"; do
+        [[ -f "${elf_p}" ]] || { echo "FAIL [build] absent:${elf_p} for rpath check" >&2; return 1; }
+        bad_rp="$(readelf -d "${elf_p}" | awk -v cur="${root}" '/\(R(UN)?PATH\)/{if (match($0, /\[[^\]]+\]/)) { v=substr($0, RSTART+1, RLENGTH-2); n=split(v, arr, ":"); for (i=1; i<=n; i++) { e=arr[i]; if (e == cur || index(e, cur "/") == 1 || e ~ /\/(build|tmp|home)\// || e ~ /\/Repos\//) print e } }}')"
+        if [[ -n "${bad_rp}" ]]; then
+            echo "FAIL [build] portable_isa_zmm absolute build-tree RPATH/RUNPATH in ${elf_p}: ${bad_rp}" >&2
+            return 1
+        fi
+    done
+    echo "PASS [build] portable_isa_zmm zmm=0 avx2_ymm=${ymm_cnt} rpath=clean"
+    return 0
+}
+
+run_v_bin_build() {
+    local root="$1" jobs="$2"
+    echo "[build] No .cu/.cuh newer than bin/libes_kernels.so -> V-only make -j${jobs} bin/engine-synthesis"
+    # Run make directly (callers wrap fast_verify in nice/ionice) so Check T matches build-target make cleanly.
+    make -C "${root}" -j"${jobs}" JOBS="${jobs}" bin/engine-synthesis || return $?
+    _fv_check_built_bin_isa_and_rpath "${root}"
+}
+
+run_smart_build() {
+    local root="$1" jobs="$2" need_rc=0
+    if needs_cuda_lib_rebuild "${root}"; then
+        need_rc=0
+    else
+        need_rc=$?
+    fi
+    if [[ "${need_rc}" -eq 2 ]]; then
+        return 1
+    elif [[ "${need_rc}" -eq 0 ]]; then
+        run_cuda_lib_build "${root}" "${jobs}"
+    else
+        run_v_bin_build "${root}" "${jobs}"
+    fi
+}
+
+# shellcheck source=scripts/lib/fast_verify_cuda.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fast_verify_cuda.sh"
+# shellcheck source=scripts/lib/fast_verify_lanes.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fast_verify_lanes.sh"

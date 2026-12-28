@@ -101,7 +101,10 @@ fn decode_slot_save_meta(raw string) ?SlotSaveMeta {
 	if raw.len == 0 {
 		return none
 	}
-	m := decode_json_object(raw) or { return none }
+	m := decode_json_object(raw) or {
+		eprintln('[server] warn=slot_meta_json_decode_failed len=${raw.len}')
+		return none
+	}
 	mut hashes := []string{}
 	if hv := m['page_hashes'] {
 		if hv is []json2.Any {

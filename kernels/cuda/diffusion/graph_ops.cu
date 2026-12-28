@@ -151,7 +151,10 @@ __global__ void rmsnorm_vec8_bf16_kernel(
         for (int i = threadIdx.x; i < dim8; i += blockDim.x) {
             float2 f0, f1, f2, f3;
             if (single_u4) {
-                f0 = c0; f1 = c1; f2 = c2; f3 = c3;
+                f0 = c0;
+                f1 = c1;
+                f2 = c2;
+                f3 = c3;
             } else {
                 const uint4 xu = xv8[i];
                 f0 = gops_bf162_to_f2(xu.x);
@@ -271,8 +274,14 @@ __device__ __forceinline__ void rmsnorm_head_u4_lane(
                                     : make_uint4(0x3F803F80u, 0x3F803F80u, 0x3F803F80u, 0x3F803F80u);
             const float2 w0 = gops_bf162_to_f2(wu.x), w1 = gops_bf162_to_f2(wu.y);
             const float2 w2 = gops_bf162_to_f2(wu.z), w3 = gops_bf162_to_f2(wu.w);
-            f0.x *= rstd * w0.x; f0.y *= rstd * w0.y; f1.x *= rstd * w1.x; f1.y *= rstd * w1.y;
-            f2.x *= rstd * w2.x; f2.y *= rstd * w2.y; f3.x *= rstd * w3.x; f3.y *= rstd * w3.y;
+            f0.x *= rstd * w0.x;
+            f0.y *= rstd * w0.y;
+            f1.x *= rstd * w1.x;
+            f1.y *= rstd * w1.y;
+            f2.x *= rstd * w2.x;
+            f2.y *= rstd * w2.y;
+            f3.x *= rstd * w3.x;
+            f3.y *= rstd * w3.y;
         } else {
             const int d0 = lane_idx << 3;
             f0.x *= rstd * __bfloat162float(weight[d0 + 0]); f0.y *= rstd * __bfloat162float(weight[d0 + 1]);
@@ -439,7 +448,10 @@ __global__ void layernorm_vec8_bf16_kernel(
         for (int i = threadIdx.x; i < dim8; i += blockDim.x) {
             float2 f0, f1, f2, f3;
             if (single_u4) {
-                f0 = c0; f1 = c1; f2 = c2; f3 = c3;
+                f0 = c0;
+                f1 = c1;
+                f2 = c2;
+                f3 = c3;
             } else {
                 const uint4 u = xv8[i];
                 f0 = gops_bf162_to_f2(u.x);
@@ -681,8 +693,14 @@ __global__ void tanh_bf16_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, int
         for (int64_t i = tid; i < n8; i += stride) {
             const uint4 u = xv8[i];
             float2 f0 = gops_bf162_to_f2(u.x), f1 = gops_bf162_to_f2(u.y), f2 = gops_bf162_to_f2(u.z), f3 = gops_bf162_to_f2(u.w);
-            f0.x = tanhf(f0.x); f0.y = tanhf(f0.y); f1.x = tanhf(f1.x); f1.y = tanhf(f1.y);
-            f2.x = tanhf(f2.x); f2.y = tanhf(f2.y); f3.x = tanhf(f3.x); f3.y = tanhf(f3.y);
+            f0.x = tanhf(f0.x);
+            f0.y = tanhf(f0.y);
+            f1.x = tanhf(f1.x);
+            f1.y = tanhf(f1.y);
+            f2.x = tanhf(f2.x);
+            f2.y = tanhf(f2.y);
+            f3.x = tanhf(f3.x);
+            f3.y = tanhf(f3.y);
             ov8[i] = make_uint4(gops_f2_to_bf162(f0), gops_f2_to_bf162(f1), gops_f2_to_bf162(f2), gops_f2_to_bf162(f3));
         }
         for (int64_t i = (n8 << 3) + tid; i < n; i += stride) out[i] = __float2bfloat16_rn(tanhf(__bfloat162float(x[i])));

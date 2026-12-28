@@ -132,15 +132,15 @@ fn test_apply_inpaint_fill_modes() {
 	assert blurred.pixels[0] == 20
 	assert blurred.pixels[(16 * w + 16) * 3] < 220
 
-	// .latent_noise uses a deterministic smooth fill before VAE.encode (no pixel-space Gaussian noise).
+	// .latent_noise leaves init_img untouched in pixel space so latent noise is
+	// injected inside the denoising stage without corrupting VAE boundary fields.
 	noisy1 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
 	noisy2 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
 	noisy3 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 99) or { panic(err) }
 	assert noisy1.pixels == noisy2.pixels
 	assert noisy1.pixels == noisy3.pixels
-	assert noisy1.pixels == blurred.pixels
+	assert noisy1.pixels == init_img.pixels
 	assert noisy1.pixels[0] == 20
-	assert noisy1.pixels[(16 * w + 16) * 3] < 220
 	// Dim mismatch rejected cleanly by apply_inpaint_fill.
 	small_mask := make_rect_mask(16, 16, 4, 4, 8, 8)
 	if _ := apply_inpaint_fill(&init_img, &small_mask, .fill_blur, 7) {
@@ -272,7 +272,7 @@ fn test_inpaint_crop_align_and_291_mask_regression() {
 	assert DiffusionArch.flux3_klein.inpaint_crop_align() == 16
 	assert DiffusionArch.sd35.inpaint_crop_align() == 16
 
-	// Regression for DOT26 BUG #3: 291x291 mask inside 512x512 with 32px padding.
+	// Regression for secondary GPU mask padding bug #3: 291x291 mask inside 512x512 with 32px padding.
 	// With stride=8, 291 + 64 = 355 -> 360px -> latent 45x45 (UNet skip mismatch 23 vs 24).
 	// With inpaint_crop_align()=64, crop dims are multiples of 64 -> latent dims multiples of 8.
 	align := DiffusionArch.sd15.inpaint_crop_align()
@@ -344,12 +344,30 @@ fn test_mask_extract_gray_matches_luma_no_alpha_cliff() {
 	// Canonical RGBA mask parity between mask_extract_gray and mask_pixel_luma_f32:
 	// no cliff between (0,0,0,255) and (0,0,0,254), and opaque white brush is 255.
 	px := [
-		u8(0), 0, 0, 255, // unmasked opaque black
-		0, 0, 0, 254, // must match (0,0,0,255) with zero cliff
-		255, 255, 255, 255, // masked opaque white
-		255, 255, 255, 128, // half-alpha white -> ~128
-		128, 128, 128, 255, // half-gray opaque -> 128
-		0, 0, 0, 0, // transparent black -> 0
+		u8(0),
+		0,
+		0,
+		255, // unmasked opaque black
+		0,
+		0,
+		0,
+		254, // must match (0,0,0,255) with zero cliff
+		255,
+		255,
+		255,
+		255, // masked opaque white
+		255,
+		255,
+		255,
+		128, // half-alpha white -> ~128
+		128,
+		128,
+		128,
+		255, // half-gray opaque -> 128
+		0,
+		0,
+		0,
+		0, // transparent black -> 0
 	]
 	mask := DecodedPixels{
 		pixels:   px

@@ -119,7 +119,10 @@ static void test_mul24_syncwarp_and_moe_nan() {
 
     GuardedBuf<half> gx(k_dim), gsuh(k_dim), gsvh(n_dim), gy(n_dim);
     GuardedBuf<uint32_t> gt(t_words);
-    gx.upload(hx); gsuh.upload(hsuh); gsvh.upload(hsvh); gt.upload(ht);
+    gx.upload(hx);
+    gsuh.upload(hsuh);
+    gsvh.upload(hsvh);
+    gt.upload(ht);
 
     std::vector<half> baseline;
     Err race_err;
@@ -176,7 +179,9 @@ static void test_mul24_syncwarp_and_moe_nan() {
     void* hp_t = gmt.ptr();
     void* hp_suh = gsuh.ptr();
     void* hp_svh = gmsvh.ptr();
-    void** dp_t = nullptr; void** dp_suh = nullptr; void** dp_svh = nullptr;
+    void** dp_t = nullptr;
+    void** dp_suh = nullptr;
+    void** dp_svh = nullptr;
     CUDA_CHECK(cudaMalloc(&dp_t, sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dp_suh, sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dp_svh, sizeof(void*)));
@@ -412,7 +417,9 @@ static void test_moe_mul24_w2_accum() {
         hp_suh[e] = gsuh[e]->ptr();
         hp_svh[e] = gsvh[e]->ptr();
     }
-    void** dp_t = nullptr; void** dp_suh = nullptr; void** dp_svh = nullptr;
+    void** dp_t = nullptr;
+    void** dp_suh = nullptr;
+    void** dp_svh = nullptr;
     CUDA_CHECK(cudaMalloc(&dp_t, num_experts * sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dp_suh, num_experts * sizeof(void*)));
     CUDA_CHECK(cudaMalloc(&dp_svh, num_experts * sizeof(void*)));
@@ -439,7 +446,9 @@ static void test_moe_mul24_w2_accum() {
         GuardedBuf<half> gact(hact.size()), gout(latent_dim);
         GuardedBuf<int32_t> gids(top_k);
         GuardedBuf<float> gwt(top_k);
-        gact.upload(hact); gids.upload(hids); gwt.upload(hwt);
+        gact.upload(hact);
+        gids.upload(hids);
+        gwt.upload(hwt);
         gout.poison_and_verify();
 
         ES_CHECK(es_nc_moe_mul24_w2_accum_f16(
@@ -477,7 +486,9 @@ static void test_moe_mul24_w2_accum() {
         GuardedBuf<half> gact(hact.size()), gout(static_cast<size_t>(rows) * latent_dim);
         GuardedBuf<int32_t> gids(hids.size());
         GuardedBuf<float> gwt(hwt.size());
-        gact.upload(hact); gids.upload(hids); gwt.upload(hwt);
+        gact.upload(hact);
+        gids.upload(hids);
+        gwt.upload(hwt);
         gout.poison_and_verify();
 
         ES_CHECK(es_nc_moe_mul24_w2_accum_f16(

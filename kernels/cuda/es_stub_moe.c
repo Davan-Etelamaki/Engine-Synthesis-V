@@ -247,3 +247,12 @@ es_status_t es_moe_nvfp4_dynamic_quant_f16(
     (void)rows; (void)K; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_moe_lat8_dot_225bpw(
+    const void* blocks_ptr, const uint32_t* lut32_ptr, uint32_t lut_size,
+    const float* x_f32, float* out_y_f32, int32_t out_rows, int32_t n_blocks,
+    es_stream_t stream) {
+    (void)blocks_ptr; (void)lut32_ptr; (void)lut_size; (void)x_f32;
+    (void)out_y_f32; (void)out_rows; (void)n_blocks; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

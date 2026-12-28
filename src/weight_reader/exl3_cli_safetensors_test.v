@@ -835,7 +835,7 @@ fn test_dequant_exlr8_matrix_and_layout() {
 		RawTensorEntry{ name: 'm_item.trellis', dtype: 'U8', shape: [item_trellis.len], bytes: item_trellis },
 		RawTensorEntry{ name: 'bad.suh', dtype: 'F32', shape: [k_dim], bytes: encode_f32_le(suh) },
 		RawTensorEntry{ name: 'bad.svh', dtype: 'F32', shape: [n_dim], bytes: encode_f32_le(svh) },
-		RawTensorEntry{ name: 'bad.trellis', dtype: 'U8', shape: [trellis.len - 1], bytes: trellis[..trellis.len - 1] },
+		RawTensorEntry{ name: 'bad.trellis', dtype: 'U8', shape: [trellis.len - 1], bytes: trellis[..trellis.len - 1].clone() },
 	])
 	store := open_safetensors_store(st_path) or { panic(err) }
 	m0 := dequant_exlr8_matrix(store, 'm', bits_code, 6, 0) or { panic(err) }

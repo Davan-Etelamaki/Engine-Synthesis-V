@@ -1,0 +1,401 @@
+// Scope: L1.3b AES-256-GCM AEAD, RFC 5869 HKDF-SHA256, 16 KiB idx_page framing,
+// monotonic write_epoch rollback rejection, and volatile-wipe shred_bytes proofs.
+module storage
+
+import crypto.aes
+import encoding.hex
+import os
+
+fn aes_encrypt_v1_helper(key []u8, nonce []u8, aad []u8, pt []u8) []u8 {
+	gcm := aes.new_aes_gcm(key) or { panic(err) }
+	return gcm.encrypt(pt, nonce, aad) or { panic(err) }
+}
+
+fn test_hkdf_sha256_rfc5869_vector_1() {
+	// RFC 5869 Appendix A.1 Test Case 1 (SHA-256).
+	ikm := []u8{len: 22, init: 0x0b}
+	salt := hex.decode('000102030405060708090a0b0c') or { panic(err) }
+	info := hex.decode('f0f1f2f3f4f5f6f7f8f9') or { panic(err) }
+	okm := hkdf_sha256(ikm, salt, info, 42) or { panic(err) }
+	want := '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865'
+	assert okm.hex() == want
+}
+
+fn test_shred_bytes_zeroizes_buffer() {
+	mut buf := [u8(0xde), 0xad, 0xbe, 0xef, 0x42, 0x99]
+	orig := buf.clone()
+	assert buf.len == 6 && buf[0] == u8(0xde) && buf[5] == u8(0x99)
+	shred_bytes(mut buf)
+	assert buf != orig
+	assert buf == [u8(0), 0, 0, 0, 0, 0]
+}
+
+fn test_cold_tier_aead_round_trip_context_separation_and_tamper_reject() {
+	key1 := []u8{len: 32, init: 0x11}
+	key2 := []u8{len: 32, init: 0x22}
+
+	// Wrong key length must fail closed.
+	mut short_err := false
+	_ := new_cold_tier_aead_context([u8(1), 2, 3], 1, 1) or {
+		short_err = true
+		ColdTierAeadContext{}
+	}
+	assert short_err
+
+	mut ctx1 := new_cold_tier_aead_context(key1, 0xabc, 1) or { panic(err) }
+	defer {
+		ctx1.close()
+	}
+	ctx2 := new_cold_tier_aead_context(key2, 0xabc, 1) or { panic(err) }
+
+	// HKDF subkeys separate tenant, page_id, and namespace/gen.
+	sk_a := ctx1.derive_subkey('tenant_a', 1) or { panic(err) }
+	sk_b := ctx1.derive_subkey('tenant_b', 1) or { panic(err) }
+	sk_p := ctx1.derive_subkey('tenant_a', 2) or { panic(err) }
+	assert sk_a != sk_b
+	assert sk_a != sk_p
+
+	// AES-256-GCM round-trip + tamper + wrong-key rejection.
+	pt := 'secret-kv-page-payload-data'.bytes()
+	aad := 'aad-ctx'.bytes()
+	ep1, n1, ct1 := ctx1.seal_buffer('tenant_a', 7, aad, pt) or { panic(err) }
+	ep2, n2, _ := ctx1.seal_buffer('tenant_a', 7, aad, pt) or { panic(err) }
+	assert ep2 > ep1
+	assert n1 != n2
+
+	got := ctx1.open_buffer('tenant_a', 7, aad, n1, ct1) or { panic(err) }
+	assert got == pt
+
+	// Wrong key rejected.
+	mut wk_err := false
+	_ := ctx2.open_buffer('tenant_a', 7, aad, n1, ct1) or {
+		wk_err = true
+		[]u8{}
+	}
+	assert wk_err
+
+	// Tampered ciphertext/tag rejected.
+	mut bad_ct := ct1.clone()
+	bad_ct[bad_ct.len - 1] ^= 0xff
+	mut tamper_err := false
+	_ := ctx1.open_buffer('tenant_a', 7, aad, n1, bad_ct) or {
+		tamper_err = true
+		[]u8{}
+	}
+	assert tamper_err
+}
+
+fn test_idx_page_16k_framing_and_epoch_rollback_reject() {
+	key := []u8{len: 32, init: 0x5a}
+	mut ctx := new_cold_tier_aead_context(key, 0x777, 2) or { panic(err) }
+	defer {
+		ctx.close()
+	}
+	payload := 'disk-tier-index-snapshot-bytes'.bytes()
+	page1 := encode_idx_page(mut ctx, 'disk_tier', 0, payload) or { panic(err) }
+	assert page1.len == idx_page_bytes
+
+	ep1, dec1 := decode_idx_page(&ctx, 'disk_tier', 0, page1) or { panic(err) }
+	assert ep1 == 1
+	assert dec1 == payload
+
+	page2 := encode_idx_page(mut ctx, 'disk_tier', 0, payload) or { panic(err) }
+	ep2, dec2 := decode_idx_page(&ctx, 'disk_tier', 0, page2) or { panic(err) }
+	assert ep2 == 2
+	assert dec2 == payload
+
+	// Advancing min_valid_epoch rejects rollback/replay of page1.
+	ctx.min_valid_epoch = ep2
+	mut rb_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, page1) or {
+		rb_err = true
+		u64(0), []u8{}
+	}
+	assert rb_err, 'expected write_epoch rollback to fail closed'
+
+	// Corrupted body byte fails CRC32C check.
+	mut corrupt := page2.clone()
+	corrupt[idx_page_header_bytes] ^= 0x01
+	mut crc_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, corrupt) or {
+		crc_err = true
+		u64(0), []u8{}
+	}
+	assert crc_err, 'expected corrupted idx_page CRC32C to fail closed'
+}
+
+fn test_l13b_aead_downgrade_oversized_and_cross_restart_rollback_rejected() {
+	// (a) decode_idx_page rejects unencrypted idx_page (flags==0) when ctx.enabled==true.
+	key := []u8{len: 32, init: 0x3c}
+	mut plain_ctx := ColdTierAeadContext{
+		enabled: false
+	}
+	plain_page := encode_idx_page(mut plain_ctx, 'disk_tier', 0, 'plain-index'.bytes()) or {
+		panic(err)
+	}
+	enc_ctx := new_cold_tier_aead_context(key, 0, 1) or { panic(err) }
+	mut downgrade_err := false
+	_, _ = decode_idx_page(&enc_ctx, 'disk_tier', 0, plain_page) or {
+		downgrade_err = true
+		u64(0), []u8{}
+	}
+	assert downgrade_err, 'expected unencrypted idx_page downgrade to fail closed'
+
+	// (b) DiskTier with AEAD enabled refuses oversized plaintext fallback and plaintext index on load.
+	dir := os.join_path(os.temp_dir(), 'es_l13b_failclosed_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	mut dt := new_disk_tier(dir, 16)
+	dt.aead = new_cold_tier_aead_context(key, 0, 1) or { panic(err) }
+	// Inject enough page_index entries to exceed single 16 KiB idx_page payload limit.
+	for i in 0 .. 260 {
+		dt.page_index[u64(i + 1)] = PageLoc{
+			seg_id: 0
+			offset: u64(i * 4096)
+			length: 4096
+		}
+	}
+	mut oversize_err := false
+	dt.persist_index_locked() or { oversize_err = true }
+	assert oversize_err, 'expected AEAD persist_index_locked to refuse plaintext fallback'
+	assert !os.exists(os.join_path(dir, disk_tier_index_file)), 'plaintext index.bin must not be written'
+
+	// Plaintext index.bin on disk must be refused when AEAD is enabled.
+	dt.page_index = map[u64]PageLoc{}
+	os.write_file(os.join_path(dir, disk_tier_index_file), 'ESDTIDX6plaintext-stub') or {
+		panic(err)
+	}
+	dt.load_index_locked()
+	assert dt.page_index.len == 0
+
+	// (c) Cross-restart rollback of encrypted index.bin to older epoch fails closed via index.epoch.
+	os.rm(os.join_path(dir, disk_tier_index_file)) or {}
+	dt.page_index[u64(99)] = PageLoc{
+		seg_id: 0
+		offset: 0
+		length: 64
+	}
+	dt.persist_index_locked() or { panic(err) }
+	ep1_bytes := os.read_bytes(os.join_path(dir, disk_tier_index_file)) or { panic(err) }
+	dt.page_index[u64(100)] = PageLoc{
+		seg_id: 0
+		offset: 4096
+		length: 64
+	}
+	dt.persist_index_locked() or { panic(err) }
+	assert (read_index_epoch_sidecar(dir) or { panic(err) }) == 2
+
+	// Replay older epoch-1 index.bin while index.epoch records epoch 2.
+	os.write_file_array(os.join_path(dir, disk_tier_index_file), ep1_bytes) or { panic(err) }
+	mut dt_restart := new_disk_tier(dir, 16)
+	dt_restart.aead = new_cold_tier_aead_context(key, 0, 1) or { panic(err) }
+	persisted_ep := read_index_epoch_sidecar(dir) or { panic(err) }
+	dt_restart.aead.min_valid_epoch = persisted_ep
+	dt_restart.load_index_locked()
+	assert dt_restart.page_index.len == 0, 'replayed epoch-1 index.bin must be rejected'
+
+	// Corrupted index.epoch sidecar must block AEAD index load (fail-closed, never default to 0).
+	os.write_file(os.join_path(dir, disk_tier_epoch_file), 'corrupt!') or { panic(err) }
+	key_hex := key.hex()
+	os.setenv('ES_COLD_TIER_KEY_HEX', key_hex, true)
+	defer {
+		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+	}
+	dt_bad_ep := new_disk_tier(dir, 16)
+	assert dt_bad_ep.aead_load_blocked, 'corrupted index.epoch must set aead_load_blocked'
+	assert dt_bad_ep.aead.aead_load_blocked, 'corrupted index.epoch must propagate aead_load_blocked into ctx'
+	assert dt_bad_ep.page_index.len == 0, 'corrupted index.epoch must refuse index load'
+	mut dt_bad_mut := dt_bad_ep
+	mut blocked_seal_err := false
+	_, _, _ = dt_bad_mut.aead.seal_buffer('disk_tier', 0, 'aad'.bytes(), 'pt'.bytes()) or {
+		blocked_seal_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert blocked_seal_err, 'seal_buffer must fail closed when aead_load_blocked is true'
+	mut blocked_persist_err := false
+	dt_bad_mut.persist_index_locked() or { blocked_persist_err = true }
+	assert blocked_persist_err, 'persist_index_locked must fail closed when aead_load_blocked is true'
+	dt.aead.close()
+	dt_restart.aead.close()
+	dt_bad_mut.aead.close()
+}
+
+fn test_disk_tier_restart_advances_generation_and_prevents_nonce_reuse() {
+	dir := os.join_path(os.temp_dir(), 'es_l13b_gen_restart_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	key := []u8{len: 32, init: 0x71}
+	os.setenv('ES_COLD_TIER_KEY_HEX', key.hex(), true)
+	defer {
+		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+	}
+
+	mut dt1 := new_disk_tier(dir, 16)
+	assert dt1.aead.generation == 1
+	assert !dt1.aead_load_blocked
+	os.write_file_array(dt1.segment_path(0), []u8{len: 8192}) or { panic(err) }
+	dt1.segments << DiskSegment{
+		seg_id:     0
+		path:       dt1.segment_path(0)
+		size_bytes: 8192
+	}
+	dt1.page_index[u64(1)] = PageLoc{
+		seg_id: 0
+		offset: 0
+		length: 64
+	}
+	dt1.persist_index_locked() or { panic(err) }
+	sk1 := dt1.aead.derive_subkey('disk_tier', 0) or { panic(err) }
+	gs1 := read_index_gen_sidecar(dir) or { panic(err) }
+	assert gs1.boot_gen == 1 && gs1.committed_gen == 1
+	dt1.aead.close()
+
+	// Restart 2: generation advances to 2 before first write; still loads committed gen 1 index.
+	mut dt2 := new_disk_tier(dir, 16)
+	assert dt2.aead.generation == 2
+	assert dt2.aead.read_generation == 1
+	assert u64(1) in dt2.page_index, 'restart must decrypt index committed under previous generation'
+	sk2 := dt2.aead.derive_subkey('disk_tier', 0) or { panic(err) }
+	assert sk2 != sk1, 'restart must derive a strictly new subkey generation'
+	// Even with a fresh ctx starting at nonce_seq=0, subkey separation guarantees distinct ciphertexts.
+	_, _, ct2 := dt2.aead.seal_buffer('disk_tier', 0, 'aad'.bytes(), 'same-pt'.bytes()) or { panic(err) }
+	mut fresh_g1 := new_cold_tier_aead_context(key, 0, 1) or { panic(err) }
+	_, _, ct1 := fresh_g1.seal_buffer('disk_tier', 0, 'aad'.bytes(), 'same-pt'.bytes()) or { panic(err) }
+	assert ct2 != ct1
+	fresh_g1.close()
+	dt2.page_index[u64(2)] = PageLoc{
+		seg_id: 0
+		offset: 4096
+		length: 64
+	}
+	dt2.persist_index_locked() or { panic(err) }
+	gs2 := read_index_gen_sidecar(dir) or { panic(err) }
+	assert gs2.boot_gen == 2 && gs2.committed_gen == 2
+	dt2.aead.close()
+
+	// Corrupt index.gen sidecar must fail closed on both load and seal_buffer.
+	os.write_file(os.join_path(dir, disk_tier_gen_file), 'bad-gen-sidecar!') or { panic(err) }
+	mut dt_bad := new_disk_tier(dir, 16)
+	assert dt_bad.aead_load_blocked && dt_bad.aead.aead_load_blocked
+	mut seal_err := false
+	_, _, _ = dt_bad.aead.seal_buffer('disk_tier', 0, 'aad'.bytes(), 'pt'.bytes()) or {
+		seal_err = true
+		u64(0), []u8{}, []u8{}
+	}
+	assert seal_err
+	dt_bad.aead.close()
+}
+
+fn test_b2_cross_gen_seal_open_crash_consistency_and_v1_compat() {
+	dir := os.join_path(os.temp_dir(), 'es_b2_gen_crash_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	key := []u8{len: 32, init: 0x91}
+	os.setenv('ES_COLD_TIER_KEY_HEX', key.hex(), true)
+	defer {
+		os.unsetenv('ES_COLD_TIER_KEY_HEX')
+	}
+
+	// 1. Cross-generation seal/open while generation=2 and read_generation=1.
+	mut ctx := new_cold_tier_aead_context(key, 0x555, 2) or { panic(err) }
+	ctx.read_generation = 1
+	aad := 'obj-aad'.bytes()
+	pt := 'cross-gen-payload-bytes'.bytes()
+	_, n2, env2 := ctx.seal_buffer('tenant_x', 9, aad, pt) or { panic(err) }
+	got := ctx.open_buffer('tenant_x', 9, aad, n2, env2) or { panic(err) }
+	assert got == pt
+
+	// Tampering with embedded obj_gen header in envelope must fail GCM auth.
+	mut bad_env := env2.clone()
+	bad_env[8] ^= u8(0x01)
+	mut gen_tamper_err := false
+	_ := ctx.open_buffer('tenant_x', 9, aad, n2, bad_env) or {
+		gen_tamper_err = true
+		[]u8{}
+	}
+	assert gen_tamper_err, 'tampered envelope obj_gen must fail authentication'
+
+	// Backwards-compat v1 idx_page decode path (44-byte header, unframed GCM ct).
+	mut v1_ctx := new_cold_tier_aead_context(key, 0x555, 1) or { panic(err) }
+	v1_aad := idx_page_aad_v1(1, idx_page_flag_encrypted, 'disk_tier', 0)
+	v1_subkey := v1_ctx.derive_subkey_for_gen('disk_tier', 0, 1) or { panic(err) }
+	v1_epoch, v1_nonce := v1_ctx.next_nonce_and_epoch() or { panic(err) }
+	import_gcm := aes_encrypt_v1_helper(v1_subkey, v1_nonce, v1_aad, 'legacy-v1-index'.bytes())
+	mut v1_page := []u8{len: idx_page_bytes}
+	for i := 0; i < 8; i++ {
+		v1_page[i] = idx_page_magic[i]
+	}
+	mut v1_tail := []u8{cap: idx_page_header_bytes_v1 - 8}
+	append_u32_le(mut v1_tail, idx_page_version_v1)
+	append_u32_le(mut v1_tail, idx_page_flag_encrypted)
+	append_u64_le(mut v1_tail, v1_epoch)
+	v1_tail << v1_nonce
+	append_u32_le(mut v1_tail, u32(import_gcm.len))
+	append_u32_le(mut v1_tail, crc32c(import_gcm))
+	for i := 0; i < v1_tail.len; i++ {
+		v1_page[8 + i] = v1_tail[i]
+	}
+	for i := 0; i < import_gcm.len; i++ {
+		v1_page[idx_page_header_bytes_v1 + i] = import_gcm[i]
+	}
+	dec_v1_ep, dec_v1 := decode_idx_page(&ctx, 'disk_tier', 0, v1_page) or { panic(err) }
+	assert dec_v1_ep == 1 && dec_v1 == 'legacy-v1-index'.bytes()
+	v1_ctx.close()
+
+	// v2 header/envelope obj_gen mismatch (even with valid CRC32C) must fail closed.
+	mut v2_page := encode_idx_page(mut ctx, 'disk_tier', 0, 'v2-index'.bytes()) or { panic(err) }
+	mut bad_v2 := v2_page.clone()
+	bad_v2[44] ^= u8(0x01)
+	mut hdr_mismatch_err := false
+	_, _ = decode_idx_page(&ctx, 'disk_tier', 0, bad_v2) or {
+		hdr_mismatch_err = true
+		u64(0), []u8{}
+	}
+	assert hdr_mismatch_err, 'v2 header/envelope generation mismatch must fail closed'
+	ctx.close()
+
+	// 2. Crash consistency: index.bin sealed under gen=2 while index.gen still shows committed_gen=1.
+	mut dt1 := new_disk_tier(dir, 16)
+	os.write_file_array(dt1.segment_path(0), []u8{len: 8192}) or { panic(err) }
+	dt1.segments << DiskSegment{
+		seg_id:     0
+		path:       dt1.segment_path(0)
+		size_bytes: 8192
+	}
+	dt1.page_index[u64(77)] = PageLoc{
+		seg_id: 0
+		offset: 0
+		length: 64
+	}
+	dt1.persist_index_locked() or { panic(err) }
+	dt1.aead.close()
+
+	mut dt2 := new_disk_tier(dir, 16)
+	assert dt2.aead.generation == 2 && dt2.aead.read_generation == 1
+	// Simulate crash AFTER write_index_bytes_unlocked(gen=2) and BEFORE write_index_gen_sidecar(2,2).
+	dt2.page_index[u64(88)] = PageLoc{
+		seg_id: 0
+		offset: 4096
+		length: 64
+	}
+	buf2 := dt2.snapshot_index_bytes_locked()
+	page2 := encode_idx_page(mut dt2.aead, 'disk_tier', 0, buf2) or { panic(err) }
+	write_index_bytes_unlocked(dir, page2) or { panic(err) }
+	write_index_epoch_sidecar(dir, dt2.aead.write_epoch) or { panic(err) }
+	// Leave index.gen stale at (boot=2, committed=1)!
+	dt2.aead.close()
+
+	mut dt3 := new_disk_tier(dir, 16)
+	assert dt3.aead.generation == 3 && dt3.aead.read_generation == 1
+	assert u64(77) in dt3.page_index && u64(88) in dt3.page_index, 'crash between index.bin and index.gen must recover cleanly via embedded obj_gen'
+	dt3.aead.close()
+}

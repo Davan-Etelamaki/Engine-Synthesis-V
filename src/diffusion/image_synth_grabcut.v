@@ -765,15 +765,24 @@ fn jbu_upsample_gpu(guide_rgba []u8, hi_w int, hi_h int, lo_mask []u8, lo_w int,
 		lo_bytes := u64(lo_n) * 4
 		guide_bytes := u64(hi_n) * 3 * 4
 		out_bytes := u64(hi_n) * 4
-		d_lo := cuda_upload_opt(lo_f.data, lo_bytes) or { return none }
+		d_lo := cuda_upload_opt(lo_f.data, lo_bytes) or {
+			eprintln('[diffusion] jbu_upsample upload d_lo (${lo_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_lo)
 		}
-		d_guide := cuda_upload_opt(guide_rgb.data, guide_bytes) or { return none }
+		d_guide := cuda_upload_opt(guide_rgb.data, guide_bytes) or {
+			eprintln('[diffusion] jbu_upsample upload d_guide (${guide_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_guide)
 		}
-		d_out := cuda.malloc_device(out_bytes) or { return none }
+		d_out := cuda.malloc_device(out_bytes) or {
+			eprintln('[diffusion] jbu_upsample malloc d_out (${out_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_out)
 		}

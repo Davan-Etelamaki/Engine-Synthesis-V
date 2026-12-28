@@ -872,6 +872,23 @@ pub fn (mut mgr BraidKvManager) check_lru_safety_valve(used_blocks int, capacity
 	mut evicted := []string{cap: evict_n}
 	for i := 0; i < evict_n; i++ {
 		rid := entries[i].req_id
+		mut e := mgr.requests[rid] or { continue }
+		if e.layout.hbm_blocks > 0 {
+			// Demote tail HBM blocks to DRAM instead of preempting/unregistering the entire job.
+			demote_n := if e.layout.hbm_blocks > 1 { (e.layout.hbm_blocks + 1) / 2 } else { 1 }
+			e.layout.hbm_blocks -= demote_n
+			e.layout.dram_blocks += demote_n
+			mgr.total_hbm_blocks = if mgr.total_hbm_blocks >= demote_n {
+				mgr.total_hbm_blocks - demote_n
+			} else {
+				0
+			}
+			mgr.total_dram_blocks += demote_n
+			refresh_entry_penalties(mut e, mgr.mc, &mgr.ml)
+			mgr.requests[rid] = e
+			evicted << rid
+			continue
+		}
 		evicted << rid
 		_ = mgr.unregister_request(rid)
 	}

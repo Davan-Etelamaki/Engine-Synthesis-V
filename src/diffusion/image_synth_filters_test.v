@@ -178,8 +178,22 @@ fn test_premul_integer_area_downscale_zero_dark_halo_and_zero_drift() {
 	// 2x2 RGBA: left column opaque pure red (255,0,0,255), right column transparent black (0,0,0,0)
 	// Downscaling to 1x1 must preserve pure red RGB=(255,0,0) with alpha=128 (zero dark halo!).
 	src := [
-		u8(255), 0, 0, 255, 0, 0, 0, 0,
-		255, 0, 0, 255, 0, 0, 0, 0,
+		u8(255),
+		0,
+		0,
+		255,
+		0,
+		0,
+		0,
+		0,
+		255,
+		0,
+		0,
+		255,
+		0,
+		0,
+		0,
+		0,
 	]
 	dst := downscale_area_premul_rgba(src, 2, 2, 1, 1) or { panic(err) }
 	assert dst.len == 4
@@ -254,11 +268,75 @@ fn test_large_64x64_gpu_dispatch_paths_numerical_parity() {
 	n := w * h
 
 	// 1. Lindeberg Gaussian blur on 64x64 (w*h == 4096 -> exercises GPU path under -d cuda)
-	const_f32 := []f32{len: n * 3, init: f32(0.35)}
-	blurred := lindeberg_gaussian_blur_f32(const_f32, w, h, 3, 1.5) or { panic(err) }
-	assert blurred.len == const_f32.len
-	assert math.abs(blurred[0] - 0.35) < 1.0e-4
-	assert math.abs(blurred[(32 * w + 32) * 3] - 0.35) < 1.0e-4
+	// Use a non-constant centered impulse + smooth wave input so kernel math is verified.
+	sigma := 1.5
+	mut src_f32 := []f32{len: n * 3}
+	mut sum_in := 0.0
+	mut max_in := 0.0
+	for y in 0 .. h {
+		for x in 0 .. w {
+			base := (y * w + x) * 3
+			wave := 0.25 + 0.1 * math.sin(f64(x) * 0.3) * math.cos(f64(y) * 0.25)
+			imp := if x == 32 && y == 32 { 4.0 } else { 0.0 }
+			for c in 0 .. 3 {
+				v := f32(wave + imp * f64(c + 1) * 0.25)
+				src_f32[base + c] = v
+				sum_in += f64(v)
+				if f64(v) > max_in {
+					max_in = f64(v)
+				}
+			}
+		}
+	}
+	blurred := lindeberg_gaussian_blur_f32(src_f32, w, h, 3, sigma) or { panic(err) }
+	assert blurred.len == src_f32.len
+	mut sum_out := 0.0
+	mut max_out := 0.0
+	for v in blurred {
+		sum_out += f64(v)
+		if f64(v) > max_out {
+			max_out = f64(v)
+		}
+	}
+	assert math.abs(sum_out - sum_in) / sum_in < 1.0e-4, 'Gaussian blur energy drift: in=${sum_in} out=${sum_out}'
+	assert max_out < max_in * 0.5, 'Gaussian blur did not attenuate impulse peak: max_in=${max_in} max_out=${max_out}'
+	// Independent CPU separable oracle using lindeberg_discrete_gaussian_kernel.
+	max_r := int(math.ceil(4.0 * sigma + 2.0))
+	kern := lindeberg_discrete_gaussian_kernel(sigma, max_r) or { panic(err) }
+	kr := kern.len / 2
+	mut tmp_cpu := []f32{len: n * 3}
+	mut ref_cpu := []f32{len: n * 3}
+	for y in 0 .. h {
+		for x in 0 .. w {
+			for c in 0 .. 3 {
+				mut acc := 0.0
+				for k in -kr .. kr + 1 {
+					sx := clamp_i(x + k, 0, w - 1)
+					acc += kern[k + kr] * f64(src_f32[(y * w + sx) * 3 + c])
+				}
+				tmp_cpu[(y * w + x) * 3 + c] = f32(acc)
+			}
+		}
+	}
+	mut blur_max_abs := 0.0
+	for y in 0 .. h {
+		for x in 0 .. w {
+			for c in 0 .. 3 {
+				mut acc := 0.0
+				for k in -kr .. kr + 1 {
+					sy := clamp_i(y + k, 0, h - 1)
+					acc += kern[k + kr] * f64(tmp_cpu[(sy * w + x) * 3 + c])
+				}
+				idx := (y * w + x) * 3 + c
+				ref_cpu[idx] = f32(acc)
+				d := math.abs(f64(blurred[idx] - ref_cpu[idx]))
+				if d > blur_max_abs {
+					blur_max_abs = d
+				}
+			}
+		}
+	}
+	assert blur_max_abs < 1.0e-4, 'Gaussian blur GPU vs CPU parity mismatch: max_abs=${blur_max_abs}'
 
 	// 2. Premultiplied area downscale 64x64 -> 32x32 (exercises GPU path under -d cuda)
 	mut rgba := []u8{len: n * 4}

@@ -8,6 +8,88 @@ import net.http
 import strings
 import tokenizer
 
+fn validate_anthropic_structured_output(rf_json string, output_text string, vocab_strs []string) bool {
+	req_schema, bad_rf := response_format_requires_json_schema(rf_json)
+	if bad_rf {
+		return false
+	}
+	if !req_schema {
+		return true
+	}
+	mut cand := output_text
+	if cand.trim_space().starts_with('{') {
+		cand = cognition.repair_latex_json_escapes(cand)
+	}
+	return validate_structured_json_schema_response(rf_json, cand, vocab_strs)
+}
+
+const anthropic_supported_effort_levels = ['low', 'medium', 'high', 'xhigh', 'max']
+
+fn anthropic_capabilities_fields_json() string {
+	mut levels := []string{cap: anthropic_supported_effort_levels.len}
+	for lv in anthropic_supported_effort_levels {
+		levels << jstr(lv)
+	}
+	return '"supports_effort":true,"supported_effort_levels":[${levels.join(',')}],"supports_adaptive_thinking":true'
+}
+
+fn anthropic_thinking_signature_for_model(msg_id string, model_name string, thinking_text string) string {
+	if model_name.trim_space().len == 0 {
+		eprintln('[anthropic] WARN: thinking signature skipped due to empty model_name')
+		return ''
+	}
+	secret := anthropic_sig_secret() or {
+		eprintln('[anthropic] WARN: thinking signature secret unavailable: ${err}')
+		return ''
+	}
+	return anthropic_thinking_signature_model(msg_id, model_name, thinking_text, secret) or {
+		eprintln('[anthropic] WARN: thinking signature generation failed: ${err}')
+		''
+	}
+}
+
+fn merge_cache_control_ttl(prev string, next string) string {
+	if prev == '1h' || next == '1h' {
+		return '1h'
+	}
+	if prev == '5m' || next == '5m' {
+		return '5m'
+	}
+	return ''
+}
+
+fn heal_orphan_tool_use_ids(mut msgs []tokenizer.ChatMessage, mut pending_tool_use_ids []string) {
+	if pending_tool_use_ids.len == 0 {
+		return
+	}
+	for uid in pending_tool_use_ids {
+		msgs << tokenizer.ChatMessage{
+			role:         'tool'
+			content:      '[tool_error] missing tool_result for tool_use_id'
+			tool_call_id: uid
+		}
+	}
+	pending_tool_use_ids.clear()
+}
+
+fn anthropic_effective_cache_ttl(ckpt_ttls []string) string {
+	mut eff := ''
+	for ttl in ckpt_ttls {
+		eff = merge_cache_control_ttl(eff, ttl)
+	}
+	return eff
+}
+
+fn anthropic_cache_creation_json(cache_create_toks int, ckpt_ttls []string) string {
+	if cache_create_toks <= 0 {
+		return ''
+	}
+	eff := anthropic_effective_cache_ttl(ckpt_ttls)
+	t5m := if eff == '1h' { 0 } else { cache_create_toks }
+	t1h := if eff == '1h' { cache_create_toks } else { 0 }
+	return ',"cache_creation":{"ephemeral_5m_input_tokens":${t5m},"ephemeral_1h_input_tokens":${t1h}}'
+}
+
 fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	if req.method != .post {
 		return anthropic_err_resp(.method_not_allowed, 'invalid_request_error', 'POST required on /v1/messages')
@@ -22,7 +104,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	if !has_non_empty_anthropic_messages(req_map) {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array')
 	}
-	mut msgs, media, ckpt_idxs := parse_anthropic_messages_full_validated(req_map) or {
+	mut msgs, media, ckpt_idxs, ckpt_ttls := parse_anthropic_messages_full_with_ttls(req_map) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg())
 	}
 	mut tools := cognition.canonicalize_tools(parse_anthropic_tools(req_map))
@@ -77,6 +159,11 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		h.default_chat_template(''), tpl_effort)
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }
+	_, early_bad_rf := response_format_requires_json_schema(response_format_json)
+	if early_bad_rf {
+		return anthropic_err_resp(.unprocessable_entity, 'invalid_request_error',
+			'Invalid response_format json_schema')
+	}
 	tools_json := anthropic_tools_to_template_json(tools)
 	lb := eval_request_loop_breaker(mut h, msgs)
 	if lb.action == 'hardstop' {
@@ -87,6 +174,15 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 
 	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
 		fwd_extras = with_grammar_src(&fwd_extras, out_gbnf_src)
+	}
+	if regex_any := req_map['regex'] {
+		rx_str := regex_any.str()
+		if rx_str.len > 0 {
+			rx_res := cognition.validate_regex_grammar(rx_str, cognition.GrammarLimits{})
+			if !rx_res.ok {
+				return text_resp(.bad_request, 'application/json', rx_res.err.format_error_envelope())
+			}
+		}
 	}
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
@@ -166,13 +262,16 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	}
 	stop_seq_json := if matched_stop.len > 0 { jstr(matched_stop) } else { 'null' }
 
+	cache_create_ext := anthropic_cache_creation_json(cache_create_toks, ckpt_ttls)
+	cache_ttl_hdr := anthropic_effective_cache_ttl(ckpt_ttls)
 	if stream {
 		mut sb := strings.new_builder(2048)
-		sse_named_event(mut sb, 'message_start', '{"type":"message_start","message":{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks},"output_tokens":0}}}')
+		sse_named_event(mut sb, 'message_start', '{"type":"message_start","message":{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks}${cache_create_ext},"output_tokens":0}}}')
 		mut blk_idx := 0
 		mut blk_type := ''
 		mut tool_idx := 0
 		mut think_acc := strings.new_builder(128)
+		mut stream_text_acc := strings.new_builder(256)
 		for d in deltas {
 			if d.reasoning.len > 0 {
 				if blk_type != 'thinking' {
@@ -190,7 +289,14 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 				if blk_type != 'text' {
 					if blk_type.len > 0 {
 						if blk_type == 'thinking' {
-							sig := anthropic_thinking_signature(msg_id, think_acc.str())
+							sig_sec := anthropic_sig_secret() or {
+								eprintln('[anthropic] WARN: thinking signature secret unavailable: ${err}')
+								[]u8{}
+							}
+							sig := anthropic_thinking_signature_model(msg_id, model_name, think_acc.str(), sig_sec) or {
+								eprintln('[anthropic] WARN: thinking signature generation failed: ${err}')
+								''
+							}
 							think_acc.go_back_to(0)
 							sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 						}
@@ -200,6 +306,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 					sse_named_event(mut sb, 'content_block_start', '{"type":"content_block_start","index":${blk_idx},"content_block":{"type":"text","text":""}}')
 					blk_type = 'text'
 				}
+				stream_text_acc.write_string(d.content)
 				sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${blk_idx},"delta":{"type":"text_delta","text":${jstr(d.content)}}}')
 			}
 			if tc := d.tool_call {
@@ -211,7 +318,14 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 				}
 				if blk_type.len > 0 {
 					if blk_type == 'thinking' {
-						sig := anthropic_thinking_signature(msg_id, think_acc.str())
+						sig_sec := anthropic_sig_secret() or {
+							eprintln('[anthropic] WARN: thinking signature secret unavailable: ${err}')
+							[]u8{}
+						}
+						sig := anthropic_thinking_signature_model(msg_id, model_name, think_acc.str(), sig_sec) or {
+							eprintln('[anthropic] WARN: thinking signature generation failed: ${err}')
+							''
+						}
 						think_acc.go_back_to(0)
 						sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 					}
@@ -230,11 +344,25 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		}
 		if blk_type.len > 0 {
 			if blk_type == 'thinking' {
-				sig := anthropic_thinking_signature(msg_id, think_acc.str())
+				sig_sec := anthropic_sig_secret() or {
+					eprintln('[anthropic] WARN: thinking signature secret unavailable: ${err}')
+					[]u8{}
+				}
+				sig := anthropic_thinking_signature_model(msg_id, model_name, think_acc.str(), sig_sec) or {
+					eprintln('[anthropic] WARN: thinking signature generation failed: ${err}')
+					''
+				}
 				think_acc.go_back_to(0)
 				sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 			}
 			sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${blk_idx}}')
+		}
+		if response_format_json.trim_space().len > 0
+			&& !validate_anthropic_structured_output(response_format_json, stream_text_acc.str(), h.vocab_strs) {
+			eprintln('[anthropic] warn=json_schema_validation_failed msg_id=${msg_id}')
+			sse_named_event(mut sb, 'error', '{"type":"error","error":{"type":"invalid_request_error","message":"Structured output failed json_schema validation"}}')
+			budget := h.compute_budget_for_request(prompt_toks, &params, enable_think, &fwd_extras)
+			return apply_request_id_header(with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step), budget), active_req_id)
 		}
 		stop_reason = finalize_anthropic_stop_reason(stop_reason, tool_idx)
 		sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
@@ -288,8 +416,24 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		prompt, anth_reason, []cognition.ParsedToolCall{}, stop_reason)
 	anth_reason = guarded_anth_reason
 	if anth_reason.len > 0 {
-		sig := anthropic_thinking_signature(msg_id, anth_reason)
+		sig_sec := anthropic_sig_secret() or {
+			eprintln('[anthropic] WARN: thinking signature secret unavailable: ${err}')
+			[]u8{}
+		}
+		sig := anthropic_thinking_signature_model(msg_id, model_name, anth_reason, sig_sec) or {
+			eprintln('[anthropic] WARN: thinking signature generation failed: ${err}')
+			''
+		}
 		content_blocks << '{"type":"thinking","thinking":${jstr(anth_reason)},"signature":${jstr(sig)}}'
+	}
+	if response_format_json.len > 0 && anth_text.trim_space().starts_with('{') {
+		anth_text = cognition.repair_latex_json_escapes(anth_text)
+	}
+	if response_format_json.trim_space().len > 0
+		&& !validate_anthropic_structured_output(response_format_json, anth_text, h.vocab_strs) {
+		eprintln('[anthropic] warn=json_schema_validation_failed msg_id=${msg_id}')
+		return anthropic_err_resp(.unprocessable_entity, 'invalid_request_error',
+			'Structured output failed json_schema validation')
 	}
 	if anth_text.len > 0 || content_blocks.len == 0 {
 		content_blocks << '{"type":"text","text":${jstr(anth_text)}}'
@@ -310,10 +454,17 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	stop_reason = finalize_anthropic_stop_reason(stop_reason, tool_idx)
 	anth_audit := cognition.audit_before_submit(anth_text, anth_parsed_tcs, false)
 	anth_audit_ok := anth_audit.passed && anth_guard.audit_passed && anth_reason_guard.audit_passed
-	body := '{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[${content_blocks.join(',')}],"model":${jstr(model_name)},"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json},"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks},"output_tokens":${comp_toks}}}'
+	body := '{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[${content_blocks.join(',')}],"model":${jstr(model_name)},"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json},"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${cache_read_toks},"cache_creation_input_tokens":${cache_create_toks}${cache_create_ext},"output_tokens":${comp_toks}}}'
 	budget := h.compute_budget_for_request(prompt_toks, &params, enable_think, &fwd_extras)
 	mut anth_resp := with_budget_headers(with_step_header(json_resp(.ok, body), esv_step), budget)
-	header_add_custom_logged(mut anth_resp.header, 'X-ESV-Audit-Passed', if anth_audit_ok { 'true' } else { 'false' })
+	if cache_ttl_hdr.len > 0 {
+		header_add_custom_logged(mut anth_resp.header, 'X-ESV-Cache-TTL', cache_ttl_hdr)
+	}
+	header_add_custom_logged(mut anth_resp.header, 'X-ESV-Audit-Passed', if anth_audit_ok {
+		'true'
+	} else {
+		'false'
+	})
 	return apply_request_id_header(anth_resp, active_req_id)
 }
 
@@ -326,7 +477,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array'), false, '/v1/messages')
 		return
 	}
-	mut msgs, media, ckpt_idxs := parse_anthropic_messages_full_validated(req_map) or {
+	mut msgs, media, ckpt_idxs, ckpt_ttls := parse_anthropic_messages_full_with_ttls(req_map) or {
 		write_http_response_logged(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false, '/v1/messages')
 		return
 	}
@@ -381,6 +532,12 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		h.default_chat_template(''), tpl_effort)
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }
+	req_schema, early_bad_rf := response_format_requires_json_schema(response_format_json)
+	if early_bad_rf {
+		write_http_response_logged(mut conn, anthropic_err_resp(.unprocessable_entity, 'invalid_request_error',
+			'Invalid response_format json_schema'), false, '/v1/messages')
+		return
+	}
 	tools_json := anthropic_tools_to_template_json(tools)
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
@@ -457,7 +614,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	est_cached_prefix := h.match_radix_prefix_tokens_multimodal(pre_ids, mm_spans)
 	has_ckpts := ckpt_positions.len > 0
 
-	on_start := fn [mut emit, mut conn_ptr, msg_id, model_name, est_cached_prefix, has_ckpts] (prompt_toks int) bool {
+	on_start := fn [mut emit, mut conn_ptr, msg_id, model_name, est_cached_prefix, has_ckpts, ckpt_ttls] (prompt_toks int) bool {
 		if !emit.headers_sent {
 			write_sse_headers(mut conn_ptr) or {
 				emit.write_ok = false
@@ -470,8 +627,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		} else {
 			0
 		}
+		cache_create_ext := anthropic_cache_creation_json(cache_create, ckpt_ttls)
 		mut sb := strings.new_builder(512)
-		sse_named_event(mut sb, 'message_start', '{"type":"message_start","message":{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${est_cached_prefix},"cache_creation_input_tokens":${cache_create},"output_tokens":0}}}')
+		sse_named_event(mut sb, 'message_start', '{"type":"message_start","message":{"id":${jstr(msg_id)},"type":"message","role":"assistant","content":[],"model":${jstr(model_name)},"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":${prompt_toks},"cache_read_input_tokens":${est_cached_prefix},"cache_creation_input_tokens":${cache_create}${cache_create_ext},"output_tokens":0}}}')
 		write_sse_chunk(mut conn_ptr, sb.str()) or {
 			emit.write_ok = false
 			return false
@@ -485,10 +643,14 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	srv_tools_on := cfg.server_tools_enabled
 	mut tc_st := &AnthropicToolStreamState{}
 	mut stream_content := &StreamFallbackCapture{}
-	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_st, mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools, capture_fallback_content] (d cognition.StreamDelta) bool {
+	mut schema_capture := &StreamFallbackCapture{}
+	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, mut tc_st, mut stream_content, mut schema_capture, req_schema, srv_tools_on, msg_id, model_name, allow_parallel_tools, anth_tc_none, tools, capture_fallback_content] (d cognition.StreamDelta) bool {
+		if req_schema && d.content.len > 0 {
+			schema_capture.append(d.content)
+		}
 		return emit_anthropic_stream_delta(d, mut emit, mut conn_ptr, mut srv_buf, mut tc_st,
-			mut stream_content, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none, tools,
-			capture_fallback_content)
+			mut stream_content, srv_tools_on, msg_id, model_name, allow_parallel_tools,
+			anth_tc_none, tools, capture_fallback_content)
 	}
 
 	fwd_extras.is_disconnected = fn [conn_ptr] () bool {
@@ -575,7 +737,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			}
 			if emit.blk_type.len > 0 {
 				if emit.blk_type == 'thinking' {
-					sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+					sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 					emit.text_sb.go_back_to(0)
 					sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 				}
@@ -595,11 +757,21 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	stop_reason = finalize_anthropic_stop_reason(stop_reason, emit.tool_idx)
 	if emit.blk_type.len > 0 {
 		if emit.blk_type == 'thinking' {
-			sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+			sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 			emit.text_sb.go_back_to(0)
 			sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 		}
 		sse_named_event(mut sb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
+	}
+	if req_schema
+		&& !validate_anthropic_structured_output(response_format_json, schema_capture.take(), h.vocab_strs) {
+		eprintln('[anthropic] warn=json_schema_validation_failed msg_id=${msg_id}')
+		sse_named_event(mut sb, 'error', '{"type":"error","error":{"type":"invalid_request_error","message":"Structured output failed json_schema validation"}}')
+		if !write_sse_chunk_logged(mut conn, sb.str(), '/v1/messages') {
+			return
+		}
+		finalize_sse_stream(mut conn, mut emit)
+		return
 	}
 	sse_named_event(mut sb, 'message_delta', '{"type":"message_delta","delta":{"stop_reason":${jstr(stop_reason)},"stop_sequence":${stop_seq_json}},"usage":{"output_tokens":${comp_toks}}}')
 	sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
@@ -619,7 +791,7 @@ mut:
 	tc_arg_st          StreamedToolArgState
 }
 
-fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, mut conn net.TcpConn, mut srv_buf StreamServerToolBuf, mut st AnthropicToolStreamState, mut stream_content StreamFallbackCapture, srv_tools_on bool, msg_id string, allow_parallel_tools bool, anth_tc_none bool, tools []tokenizer.ChatTool, capture_fallback_content bool) bool {
+fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, mut conn net.TcpConn, mut srv_buf StreamServerToolBuf, mut st AnthropicToolStreamState, mut stream_content StreamFallbackCapture, srv_tools_on bool, msg_id string, model_name string, allow_parallel_tools bool, anth_tc_none bool, tools []tokenizer.ChatTool, capture_fallback_content bool) bool {
 	emit.out_sb.go_back_to(0)
 	if d.reasoning.len > 0 {
 		if emit.blk_type != 'thinking' {
@@ -644,7 +816,7 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 		if emit.blk_type != 'text' {
 			if emit.blk_type.len > 0 {
 				if emit.blk_type == 'thinking' {
-					sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+					sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 					emit.text_sb.go_back_to(0)
 					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 				}
@@ -680,7 +852,7 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 				if allow_parallel_tools || emit.tool_idx < 1 {
 					if emit.blk_type.len > 0 {
 						if emit.blk_type == 'thinking' {
-							sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+							sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 							emit.text_sb.go_back_to(0)
 							sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 						}
@@ -768,7 +940,7 @@ fn emit_anthropic_stream_delta(d cognition.StreamDelta, mut emit SseEmitState, m
 			st.tc_closed_name = ''
 			if emit.blk_type.len > 0 {
 				if emit.blk_type == 'thinking' {
-					sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+					sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 					emit.text_sb.go_back_to(0)
 					sse_named_event(mut emit.out_sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 				}

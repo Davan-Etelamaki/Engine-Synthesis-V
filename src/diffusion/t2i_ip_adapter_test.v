@@ -158,7 +158,7 @@ fn to_f64(xs []f32) []f64 {
 	return out
 }
 
-fn max_abs_diff(got []f32, want []f64) f64 {
+fn t2i_max_abs_diff(got []f32, want []f64) f64 {
 	assert got.len == want.len
 	mut mx := 0.0
 	for i := 0; i < got.len; i++ {
@@ -386,7 +386,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	for i := 0; i < h0.len; i++ {
 		want0[i] = h0[i] + r0[i]
 	}
-	assert max_abs_diff(fmaps[0].data, want0) < 1e-5
+	assert t2i_max_abs_diff(fmaps[0].data, want0) < 1e-5
 
 	// AvgPool 2x2: [2, 4, 4] -> [2, 2, 2]
 	mut pool := []f64{len: 2 * 2 * 2}
@@ -417,7 +417,7 @@ fn test_spatial_hint_load_forward_and_inject_oracles() {
 	for i := 0; i < h1.len; i++ {
 		want1[i] = h1[i] + r1[i]
 	}
-	assert max_abs_diff(fmaps[1].data, want1) < 1e-5
+	assert t2i_max_abs_diff(fmaps[1].data, want1) < 1e-5
 
 	// Residual injection: exact identity at scale=0, exact add at scale=0.5
 	base0 := ref_fill(fmaps[0].data.len, 21.0, 0.4)
@@ -688,7 +688,7 @@ fn test_decoupled_cross_attention_fp64_oracle_and_identity() {
 	// scale == 0.0 must match text-only SDPA exactly
 	out0 := decoupled_cross_attention_cpu_f32(q, kt, vt, ki, vi, q_len, txt_len, ip_len,
 		num_heads, head_dim, 0.0) or { panic(err) }
-	assert max_abs_diff(out0, want_txt) < 1e-6
+	assert t2i_max_abs_diff(out0, want_txt) < 1e-6
 
 	// scale == 0.75 matches independent FP64 sum
 	scale := f32(0.75)
@@ -698,7 +698,7 @@ fn test_decoupled_cross_attention_fp64_oracle_and_identity() {
 	for i := 0; i < want_txt.len; i++ {
 		want_sum[i] = want_txt[i] + f64(scale) * want_ip[i]
 	}
-	assert max_abs_diff(out_s, want_sum) < 1e-6
+	assert t2i_max_abs_diff(out_s, want_sum) < 1e-6
 
 	// Reject non-finite scale
 	mut bad := false
@@ -762,7 +762,7 @@ fn test_control_rank_adapter_load_hint_and_lora_delta() {
 	}
 	want_h, _, _ := ref_conv2d_f64(mid, 2, 4, 4, to_f64(h1_w), to_f64(h1_b), 4, 3, 3, 2,
 		1)
-	assert max_abs_diff(hout, want_h) < 1e-6
+	assert t2i_max_abs_diff(hout, want_h) < 1e-6
 
 	// LoRA delta: out += scale_mult * (alpha/rank) * ((x @ A^T) @ B^T)
 	x := [f32(1.0), 2.0, -1.0, 0.5, -0.5, 1.5, 0.25, -0.75] // [2, 4]
@@ -813,7 +813,7 @@ fn test_control_rank_adapter_load_hint_and_lora_delta() {
 	hd, hcd, hhd, hwd := apply_control_rank_cpu_f32(&ad, hint, 1, 4, 4, target, x, mut out_disp,
 		2, 4, 3, 0.5) or { panic(err) }
 	assert hcd == hc && hhd == hh && hwd == hw && hd == hout
-	assert max_abs_diff(out_disp, to_f64(out_s)) == 0.0
+	assert t2i_max_abs_diff(out_disp, to_f64(out_s)) == 0.0
 }
 
 fn test_apply_t2i_and_ip_adapter_cpu_dispatch() {
@@ -864,8 +864,8 @@ fn test_apply_t2i_and_ip_adapter_cpu_dispatch() {
 	inject_spatial_hint_residuals_f32(mut u_ref, fref, 0.5) or { panic(err) }
 	fdisp := apply_t2i_adapter_cpu_f32(&tad, hint, 1, 4, 4, mut u_disp, 0.5) or { panic(err) }
 	assert fdisp.len == fref.len
-	assert max_abs_diff(u_disp[0], to_f64(u_ref[0])) == 0.0
-	assert max_abs_diff(u_disp[1], to_f64(u_ref[1])) == 0.0
+	assert t2i_max_abs_diff(u_disp[0], to_f64(u_ref[0])) == 0.0
+	assert t2i_max_abs_diff(u_disp[1], to_f64(u_ref[1])) == 0.0
 
 	// 2. IP-Adapter dispatch (ip_scale == 0.0 exact text-only identity, ip_scale > 0.0 full path).
 	enc := VisualEncoderWeights{
@@ -930,7 +930,7 @@ fn test_apply_t2i_and_ip_adapter_cpu_dispatch() {
 		panic(err)
 	}
 	txt_only := sd35_sdpa(q, kt, vt, 2, 2, 2, 2) or { panic(err) }
-	assert max_abs_diff(out_zero, to_f64(txt_only)) == 0.0
+	assert t2i_max_abs_diff(out_zero, to_f64(txt_only)) == 0.0
 	out_ip := apply_ip_adapter_cpu_f32(&enc, &vad, img, 0, q, kt, vt, 2, 2, 2, 2, 0.5) or {
 		panic(err)
 	}
@@ -940,5 +940,5 @@ fn test_apply_t2i_and_ip_adapter_cpu_dispatch() {
 	want_ip := decoupled_cross_attention_cpu_f32(q, kt, vt, ki, vi, 2, 2, nt, 2, 2, 0.5) or {
 		panic(err)
 	}
-	assert max_abs_diff(out_ip, to_f64(want_ip)) == 0.0
+	assert t2i_max_abs_diff(out_ip, to_f64(want_ip)) == 0.0
 }

@@ -57,7 +57,8 @@ struct GrWorkspace {
     GrPrefillPrenormState prenorm;
 };
 
-GrStaticBufs get_gr_static_bufs();
+GrStaticBufs get_gr_static_bufs(cudaStream_t stream);
+bool gr_prewarm_verify16_scratch(cudaStream_t stream);
 GrWorkspace* gr_workspace(cudaStream_t stream);
 inline bool gr_device_supports_pdl() { return es_internal::device_supports_pdl(); }
 bool gr_stream_is_capturing(cudaStream_t stream);

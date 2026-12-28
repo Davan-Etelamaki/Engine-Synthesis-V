@@ -288,19 +288,19 @@ fn test_detach_runtime_stream_clears_matching_borrowed_streams() {
 		arch:       .sdxl
 		fp8_stream: dead_stream
 	}
-	eng.gpu_lora_cache['l_dead'] = GpuModelWeights{
+	eng.gpu_lora_cache['l_dead'] = &GpuModelWeights{
 		arch:       .sdxl
 		fp8_stream: dead_stream
 	}
-	eng.gpu_lora_cache['l_other'] = GpuModelWeights{
+	eng.gpu_lora_cache['l_other'] = &GpuModelWeights{
 		arch:       .sdxl
 		fp8_stream: live_stream
 	}
-	eng.gpu_controlnet_cache['c_dead'] = GpuModelWeights{
+	eng.gpu_controlnet_cache['c_dead'] = &GpuModelWeights{
 		arch:       .sdxl
 		fp8_stream: dead_stream
 	}
-	eng.gpu_controlnet_cache['c_other'] = GpuModelWeights{
+	eng.gpu_controlnet_cache['c_other'] = &GpuModelWeights{
 		arch:       .sdxl
 		fp8_stream: live_stream
 	}

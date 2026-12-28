@@ -408,15 +408,24 @@ __host__ __device__ __forceinline__ void nc_prefix_lse_weights_unnorm_log2(
     const bool va = (l_a > 0.0f && isfinite(m_a));
     const bool vb = (l_b > 0.0f && isfinite(m_b));
     if (!va && !vb) {
-        m_out = -INFINITY; l_out = 0.0f; sc_a = 0.0f; sc_b = 0.0f;
+        m_out = -INFINITY;
+        l_out = 0.0f;
+        sc_a = 0.0f;
+        sc_b = 0.0f;
         return;
     }
     if (!va) {
-        m_out = m_b; l_out = l_b; sc_a = 0.0f; sc_b = 1.0f;
+        m_out = m_b;
+        l_out = l_b;
+        sc_a = 0.0f;
+        sc_b = 1.0f;
         return;
     }
     if (!vb) {
-        m_out = m_a; l_out = l_a; sc_a = 1.0f; sc_b = 0.0f;
+        m_out = m_a;
+        l_out = l_a;
+        sc_a = 1.0f;
+        sc_b = 0.0f;
         return;
     }
     m_out = fmaxf(m_a, m_b);
@@ -430,15 +439,21 @@ __host__ __device__ __forceinline__ void nc_prefix_lse_weights_norm_log2(
     const bool vp = isfinite(lse_p);
     const bool vs = isfinite(lse_s);
     if (!vp && !vs) {
-        lse_out = -INFINITY; wp = 0.0f; ws = 0.0f;
+        lse_out = -INFINITY;
+        wp = 0.0f;
+        ws = 0.0f;
         return;
     }
     if (!vp) {
-        lse_out = lse_s; wp = 0.0f; ws = 1.0f;
+        lse_out = lse_s;
+        wp = 0.0f;
+        ws = 1.0f;
         return;
     }
     if (!vs) {
-        lse_out = lse_p; wp = 1.0f; ws = 0.0f;
+        lse_out = lse_p;
+        wp = 1.0f;
+        ws = 0.0f;
         return;
     }
     const float m = fmaxf(lse_p, lse_s);

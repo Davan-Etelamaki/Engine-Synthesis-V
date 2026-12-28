@@ -193,7 +193,9 @@ static void test_adaln_and_gated_residual(bool quick, int warmup, int iters, cud
         fill_bf16(sx, rng, -1.0f, 1.0f);
         fill_bf16(sgate, rng, -1.0f, 1.0f);
         GuardedBuf<__nv_bfloat16> dsr(st), dsx(st), dsg(sd), dso(st);
-        dsr.upload(sres); dsx.upload(sx); dsg.upload(sgate);
+        dsr.upload(sres);
+        dsx.upload(sx);
+        dsg.upload(sgate);
         dso.poison_and_verify(0x33u);
         ES_CHECK(es_diff_gated_residual_bf16(dsr.cptr(), dsx.cptr(), dsg.cptr(), dso.ptr(), sr, sd, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -580,7 +582,9 @@ static void run_gqa_sdpa_case(const char* name, int q_len, int kv_len, int q_hea
 
     GuardedBuf<__nv_bfloat16> dq(q_sz), dk(kv_sz), dv(kv_sz), dout(q_sz);
     GuardedBuf<uint32_t> dsink(1);
-    dq.upload(hq); dk.upload(hk); dv.upload(hv);
+    dq.upload(hq);
+    dk.upload(hk);
+    dv.upload(hv);
     dout.poison_and_verify(0x99u);
 
     if (poison_smem) launch_poison_smem(stream, dsink.ptr());
@@ -840,7 +844,9 @@ int main(int argc, char** argv) {
         fill_bf16(hq, brng, -0.8f, 0.8f);
         fill_bf16(hk, brng, -0.8f, 0.8f);
         fill_bf16(hv, brng, -0.8f, 0.8f);
-        dq.upload(hq); dk.upload(hk); dv.upload(hv);
+        dq.upload(hq);
+        dk.upload(hk);
+        dv.upload(hv);
         const RooflineMetrics rm_r = measure_roofline_stream(stream, 2, 5, bytes, [&]() {
             ES_CHECK(es_diff_gqa_sdpa_bf16(dq.cptr(), dk.cptr(), dv.cptr(), dout.ptr(),
                                            bq, bkv, bqh, bkvh, bhd, 0, sm, stream));

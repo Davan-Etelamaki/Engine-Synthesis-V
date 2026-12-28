@@ -477,8 +477,12 @@ void run_uniprefill_compact_and_indexed_kv_test(const TestArgs& args, int& fails
                 std::max(scored_max_err, std::max(stream_max_err, pruned_max_nz)),
                 std::max(err_k.rel_l2, err_v.rel_l2), us_compact, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_v));
-    CUDA_CHECK(cudaFree(d_out_dense)); CUDA_CHECK(cudaFree(d_out_scored)); CUDA_CHECK(cudaFree(d_scores));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_v));
+    CUDA_CHECK(cudaFree(d_out_dense));
+    CUDA_CHECK(cudaFree(d_out_scored));
+    CUDA_CHECK(cudaFree(d_scores));
     CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_pos));
     CUDA_CHECK(cudaFree(d_kc)); CUDA_CHECK(cudaFree(d_vc));
     CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
@@ -1058,12 +1062,16 @@ void run_hydragen_shared_prefix_case(int32_t B, const TestArgs& args, int& fails
     double bytes = (double)(shared_len + B * suffix_len) * num_kv_heads * head_dim * (2.0 * (0.5 + 1.0 / 16.0));
     report_case(label, pass, err.max_abs, err.rel_l2, us_hydra, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_fp16)); CUDA_CHECK(cudaFree(d_kmean));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_fp16));
+    CUDA_CHECK(cudaFree(d_kmean));
     CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
     CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
     CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids));
     CUDA_CHECK(cudaFree(d_shared_ids)); CUDA_CHECK(cudaFree(d_suffix_ids));
-    CUDA_CHECK(cudaFree(d_bt_all)); CUDA_CHECK(cudaFree(d_seqlen)); CUDA_CHECK(cudaFree(d_r0));
+    CUDA_CHECK(cudaFree(d_bt_all));
+    CUDA_CHECK(cudaFree(d_seqlen));
+    CUDA_CHECK(cudaFree(d_r0));
     CUDA_CHECK(cudaFree(d_o_pfx)); CUDA_CHECK(cudaFree(d_o_sfx));
     CUDA_CHECK(cudaFree(d_o_hydra)); CUDA_CHECK(cudaFree(d_o_indep));
     CUDA_CHECK(cudaFree(d_lse_pfx)); CUDA_CHECK(cudaFree(d_lse_sfx));
@@ -1081,7 +1089,9 @@ void run_kv_law33_poison_roofline_sabotage(int& fails) {
     fill_rand_f16(h_v, rng, -0.5f, 0.5f);
 
     law33::GuardedBuf<half> g_q(q_n), g_k(kv_n), g_v(kv_n), g_o(q_n);
-    g_q.upload(h_q); g_k.upload(h_k); g_v.upload(h_v);
+    g_q.upload(h_q);
+    g_k.upload(h_k);
+    g_v.upload(h_v);
     g_o.poison_and_verify(0x1);
 
     auto launch = [&]() {
@@ -1213,7 +1223,9 @@ int main(int argc, char** argv) {
         ErrStats e = compute_err_f16(h_out.data(), ref_o.data(), h_out.size());
         report_case("hydragen_sealkv_fp16_hot_tail", e.max_abs < 2e-3f, e.max_abs, e.rel_l2, 0.0f, 0.0, 0.0, fails);
 
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_sk)); CUDA_CHECK(cudaFree(d_kmean));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_sk));
+        CUDA_CHECK(cudaFree(d_kmean));
         CUDA_CHECK(cudaFree(d_knv)); CUDA_CHECK(cudaFree(d_vnv));
         CUDA_CHECK(cudaFree(d_ksc)); CUDA_CHECK(cudaFree(d_vsc));
         CUDA_CHECK(cudaFree(d_pslot)); CUDA_CHECK(cudaFree(d_pids));

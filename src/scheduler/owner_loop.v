@@ -157,7 +157,8 @@ pub:
 	done        chan bool            // .barrier completion signal
 	ctrl_job    ControlJob           // .control_job inline non-draining job
 	ctrl_result chan ControlJobResult
-	deadline_ms i64 // Message Expiration (Vernon 2015, Ch. 6, p. 219): unix ms deadline; 0 = no deadline
+	deadline_ms i64 // legacy unix ms deadline; anchored to monotonic clock; 0 = no deadline
+	deadline_ns i64 // monotonic deadline (time.sys_mono_now() domain); 0 = unset
 }
 
 @[heap]
@@ -203,7 +204,7 @@ mut:
 	// per loop (C's seam: retire() is called wherever an out-channel is
 	// closed+deleted so ages never leak across job-id reuse). Admission-
 	// v types live in this same module (scheduler), so unqualified.
-	adm                   &AdmissionAccounting = unsafe { nil }
+	adm                      &AdmissionAccounting = unsafe { nil }
 	ecu                      substrate.AdaptiveEcu
 	nvml                     substrate.NvmlProbe
 	nvml_cache_mu            sync.Mutex
@@ -230,9 +231,21 @@ mut:
 	dropped_full_total i64 // atomic counter
 	ctrl_jobs_total    i64 // atomic counter
 	// Reusable per-tick scratch buffers to avoid heap allocations on the hot path.
-	running_buf   []int
-	stage_pre_buf []int
-	stage_dec_buf []int
+	running_buf        []int
+	stage_pre_buf      []int
+	stage_dec_buf      []int
+	expired_buf        []int
+	clock_anchor       MonotonicClockAnchor
+	timeout_tree       OwnerTimeoutTree
+	budget             OwnerBudgetState
+	turn_ctrl          TurnSuspensionState
+	active_jobs_gauge  GaugeGuard
+	admitted_total     LockFreeCounter
+	kv_hwm             HighWaterMarkTracker
+	step_rtt           Rfc6298RttEstimator
+	stats_ch           CowStatsChannel
+	proc_id            ProcIdentity
+	expired_jobs_total i64 // atomic counter
 	// unsafe: `sched` points at the Scheduler owned by the server thread
 	// (http.v keeps it alive for the loop's whole lifetime — the loop is
 	// stopped before teardown). V 0.5.3's stack-escape guard rejects storing
@@ -283,6 +296,12 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.cancelled_wait = map[int]bool{}
 	o.retired_jobs = map[int]bool{}
 	o.retired_order = []int{}
+	o.expired_buf = []int{}
+	o.clock_anchor = new_monotonic_clock_anchor_at(time.now().unix_milli(), time.sys_mono_now())
+	o.timeout_tree = new_owner_timeout_tree(64)
+	o.budget = new_owner_budget_state(OwnerBudgetConfig{})
+	o.turn_ctrl = new_turn_suspension_state()
+	o.init_resilience()
 	o.overlap = new_overlap_scheduler()
 	o.mode = mode
 	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
@@ -624,6 +643,8 @@ pub fn (mut o OwnerLoop) start() {
 	stdatomic.store_i64(&o.closed_flag, 0)
 	o.started = true
 	o.alive = true
+	o.verify_resilience_identity()
+	o.register_nvml_sampler_spawn()
 	o.start_nvml_sampler()
 	go o.run()
 }
@@ -678,55 +699,30 @@ pub fn (mut o OwnerLoop) stop() {
 	}
 }
 
-// submit posts a request and returns the created per-job out-channel.
-// Handler-side half of the §7.2 split: no scheduler mutation happens here.
-// Since the deferred-admit queue landed, an armed loop always accepts (the
-// request waits in the loop's FIFO until its admission boundary); an error
-// only means the loop itself is down (closed inbox/slot) or request exceeds
-// total KV pool capacity.
-pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
-	if o.is_closed() {
-		return error('owner loop is closed')
-	}
-	ack := chan int{}
-	slot := chan chan StepOutput{}
-	if !o.send_cmd_if_open(&OwnerCmd{
-		kind:     .submit
-		req:      req
-		ack:      ack
-		out_slot: slot
-	}) {
-		return error('owner loop is closed')
-	}
-	ch := <-slot or {
-		_ = <-ack
-		return error('scheduler rejected submit (unknown/cap/fault)')
-	}
-	_ = <-ack
-	return ch
-}
-
-// OwnerSubmitAck — submit()'s out-channel plus the loop-assigned job id.
+// OwnerSubmitAck — submit_ack()'s out-channel plus the loop-assigned job id.
 pub struct OwnerSubmitAck {
 pub:
 	ch     chan StepOutput
 	job_id int
 }
 
-// submit_ack — identical handshake to submit() (slot-first receive order,
-// reject path drains the ack) but surfaces the job id from the ack instead
-// of discarding it. Additive: submit()'s ABI is unchanged.
-pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
+// submit_ack posts a request and returns both the created per-job out-channel
+// and the loop-assigned job id (slot-first receive order; reject path drains the ack).
+// Handler-side half of the §7.2 split: no scheduler mutation happens here.
+// submit_ack_with_deadline posts a request carrying a monotonic deadline_ns
+// (0 = no deadline) so OwnerTimeoutTree schedules and enforces expiry live.
+pub fn (mut o OwnerLoop) submit_ack_with_deadline(req SubmitReq, deadline_ns i64) !OwnerSubmitAck {
 	if o.is_closed() {
 		return error('owner loop is closed')
 	}
 	ack := chan int{}
 	slot := chan chan StepOutput{}
 	if !o.send_cmd_if_open(&OwnerCmd{
-		kind:     .submit
-		req:      req
-		ack:      ack
-		out_slot: slot
+		kind:        .submit
+		req:         req
+		ack:         ack
+		out_slot:    slot
+		deadline_ns: deadline_ns
 	}) {
 		return error('owner loop is closed')
 	}
@@ -738,6 +734,14 @@ pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
 		return error('owner loop closed before acking submit')
 	}
 	return OwnerSubmitAck{ ch: ch, job_id: jid }
+}
+
+pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
+	return o.submit_ack_with_deadline(req, 0)
+}
+
+pub fn (o &OwnerLoop) active_timeouts() int {
+	return o.timeout_tree.active
 }
 
 pub fn (mut o OwnerLoop) cancel(job_id int) {
@@ -752,11 +756,49 @@ pub fn (mut o OwnerLoop) preempt(job_id int) {
 	}
 }
 
-// is_cmd_expired implements Message Expiration (Vernon, Reactive Messaging
-// Patterns, 2015, Ch. 6, p. 219): a command with a positive unix-ms deadline
-// is expired once wall-clock time exceeds deadline_ms.
-fn is_cmd_expired(cmd &OwnerCmd) bool {
-	return cmd.deadline_ms > 0 && time.now().unix_milli() > cmd.deadline_ms
+// is_cmd_expired_at compares a command deadline against now_mono_ns in the
+// monotonic domain using the provided clock anchor for legacy deadline_ms.
+fn is_cmd_expired_at(cmd &OwnerCmd, mut anchor MonotonicClockAnchor, now_mono_ns i64) bool {
+	dl_ns := anchor.resolve_deadline_ns(cmd.deadline_ns, cmd.deadline_ms, now_mono_ns)
+	return dl_ns > 0 && now_mono_ns > dl_ns
+}
+
+fn (mut o OwnerLoop) is_cmd_expired_mono(cmd &OwnerCmd, now_mono_ns i64) bool {
+	return is_cmd_expired_at(cmd, mut o.clock_anchor, now_mono_ns)
+}
+
+fn (mut o OwnerLoop) expire_due_jobs(now_mono_ns i64) {
+	if o.timeout_tree.active == 0 {
+		return
+	}
+	n := o.timeout_tree.pop_expired(now_mono_ns, mut o.expired_buf)
+	for i := 0; i < n; i++ {
+		jid := o.expired_buf[i]
+		if jid in o.retired_jobs {
+			continue
+		}
+		stdatomic.add_i64(&o.expired_jobs_total, 1)
+		if jid in o.pending {
+			o.cancelled_wait[jid] = true
+			o.pending.delete(jid)
+			o.waiting = prune_cancelled_waiting(o.waiting, o.cancelled_wait)
+			o.cancelled_wait.delete(jid)
+		} else if !unsafe { o.sched.cancel_request(jid) } {
+			eprintln('[scheduler] cancel_request missed jid=${jid}')
+		}
+		if ch := o.outs[jid] {
+			fr := StepOutput{
+				job_id:        jid
+				finished:      true
+				finish_reason: 'expired'
+				error_msg:     'monotonic deadline expired'
+			}
+			if !o.send_frame_nonblocking(ch, &fr) {
+				eprintln('[scheduler] send_frame_nonblocking dropped jid=${jid}')
+			}
+		}
+		o.retire_job_channel(jid)
+	}
 }
 
 // retire_job_channel is strictly idempotent (Idempotent Receiver, Vernon 2015,
@@ -773,14 +815,27 @@ fn (mut o OwnerLoop) retire_job_channel(jid int) {
 		oldest := o.retired_order[0]
 		o.retired_order.delete(0)
 		o.retired_jobs.delete(oldest)
+		o.turn_ctrl.job_turns.delete(oldest)
+		o.turn_ctrl.suspended_jobs.delete(oldest)
 	}
 	o.retired_jobs[jid] = true
 	o.retired_order << jid
+	tc := o.timeout_tree.cancel(jid)
+	cs := o.turn_ctrl.cleanup_pending_spawns(jid)
+	if cs > 0 {
+		eprintln('[scheduler] retire jid=${jid} timer=${tc} spawns=${cs}')
+	}
+	was_pending := jid in o.pending
 	mut had_state := false
+	mut had_outs := false
 	if ch := o.outs[jid] {
 		ch.close()
 		o.outs.delete(jid)
 		had_state = true
+		had_outs = true
+	}
+	if had_outs && !was_pending {
+		o.record_resilience_retire()
 	}
 	if jid in o.pending {
 		o.pending.delete(jid)
@@ -838,6 +893,12 @@ fn (mut o OwnerLoop) run() {
 			o.alive = false
 			break
 		}
+		iter_start_ns := time.sys_mono_now()
+		o.budget.begin_iteration()
+		o.expire_due_jobs(iter_start_ns)
+		if o.turn_ctrl.drain_due_retries(iter_start_ns) < 0 {
+			eprintln('[scheduler] drain_due_retries fault')
+		}
 		// 1. Drain inbox: apply every pending handler command before the
 		//    next step boundary.
 		drained := o.drain_inbox()
@@ -854,11 +915,34 @@ fn (mut o OwnerLoop) run() {
 				o.alive = false
 				break
 			}
-			// Idle: block on inbox receive instead of busy-polling.
-			cmd := <-o.inbox or {
-				o.alive = false
-				break
+			// Idle: block on inbox receive, waking early for the nearest timeout_tree deadline.
+			wait_start_ns := time.sys_mono_now()
+			next_dl := o.timeout_tree.next_deadline_ns()
+			mut cmd := OwnerCmd{}
+			mut got_cmd := false
+			if next_dl > 0 {
+				wait_ns := if next_dl > wait_start_ns { next_dl - wait_start_ns } else { i64(1) }
+				select {
+					c := <-o.inbox {
+						cmd = c
+						got_cmd = true
+					}
+					wait_ns {
+						o.expire_due_jobs(time.sys_mono_now())
+						continue
+					}
+				}
+			} else {
+				cmd = <-o.inbox or {
+					o.alive = false
+					break
+				}
+				got_cmd = true
 			}
+			if !got_cmd {
+				continue
+			}
+			o.budget.record_blocked((time.sys_mono_now() - wait_start_ns) / 1_000)
 			if cmd.kind == .shutdown {
 				o.alive = false
 				break
@@ -873,12 +957,12 @@ fn (mut o OwnerLoop) run() {
 			}
 			continue
 		}
-		// 2. Snapshot knobs ONCE per step boundary (I2) + periodic AdaptiveEcu thermal/power evaluation (every 16 steps).
+		// 2. Snapshot knobs ONCE per step boundary (I2, TTL-cached) + periodic AdaptiveEcu thermal/power evaluation (every 16 steps).
 		mut snap_cfg := config.RuntimeConfig{}
 		mut has_snap_cfg := false
-		cs := unsafe { o.sched.cfg_store }
+		mut cs := unsafe { o.sched.cfg_store }
 		if cs != unsafe { nil } {
-			snap_cfg = unsafe { cs.snapshot() }
+			snap_cfg = o.budget.snapshot_cfg_cached(mut cs, iter_start_ns, false)
 			has_snap_cfg = true
 		}
 		cur_step_pre := stdatomic.load_i64(&o.step_no)
@@ -910,7 +994,9 @@ fn (mut o OwnerLoop) run() {
 		if o.last_step_dur_ns > 0 && o.waiting.len == 0 && unsafe { o.sched.jobs.len > 0 } {
 			rem_ns := o.last_step_dur_ns - o.last_lead_ns
 			if o.overlap.can_late_commit_prompt(rem_ns, o.last_host_launch_ns, o.last_step_dur_ns) {
-				_ = o.drain_inbox()
+				if o.drain_inbox() && !o.alive {
+					break
+				}
 				if !o.alive {
 					break
 				}
@@ -962,6 +1048,7 @@ fn (mut o OwnerLoop) run() {
 					adm_ptr.last_eligible_step.delete(pid)
 				}
 				o.pending.delete(pid)
+				o.record_resilience_admit()
 				actually_admitted << pid
 			}
 			if actually_admitted.len > 0 {
@@ -987,11 +1074,13 @@ fn (mut o OwnerLoop) run() {
 		} else {
 			0.5
 		}
-		_ = o.overlap.prepare_next(ctx.step_index, o.stage_pre_buf, o.stage_dec_buf,
-			draft_width_ceiling(&ctx, unsafe { o.sched }), ctx.cfg.mtp_draft_tokens > 0, acc_rate)
+		if o.overlap.prepare_next(ctx.step_index, o.stage_pre_buf, o.stage_dec_buf,
+			draft_width_ceiling(&ctx, unsafe { o.sched }), ctx.cfg.mtp_draft_tokens > 0, acc_rate).step_index < 0 {
+			eprintln('[scheduler] overlap prepare_next invalid step=${ctx.step_index}')
+		}
 		t_step_start := time.sys_mono_now()
 		// 4. Drive exactly one step using the boundary's single config snapshot.
-		outs := unsafe { o.sched.step_batch_with_cfg(ctx.cfg) } or {
+		outs := unsafe { o.sched.step_batch_with_cfg(&ctx.cfg) } or {
 			step_err := err.msg()
 			eprintln('[owner_loop] FATAL: step_batch_with_cfg failed at step=${o.step_index()}: ${step_err}')
 			mut fault_outs := []StepOutput{}
@@ -1016,7 +1105,9 @@ fn (mut o OwnerLoop) run() {
 		o.last_host_launch_ns = host_launch_ns
 		o.last_step_dur_ns = step_dur_ns
 		o.last_lead_ns = o.overlap.observe_step_timing(host_launch_ns, step_dur_ns, overrun)
-		_ = o.overlap.commit_and_swap()
+		if o.overlap.commit_and_swap().step_index < 0 {
+			eprintln('[scheduler] overlap commit_and_swap invalid')
+		}
 		unsafe {
 			o.sched.overlap = o.overlap
 		}
@@ -1033,6 +1124,25 @@ fn (mut o OwnerLoop) run() {
 			}
 		}
 		stdatomic.add_i64(&o.step_no, 1)
+		o.budget.consume_us((t_step_end - iter_start_ns) / 1_000)
+		pt_res := unsafe { o.sched.pt }
+		free_n := o.page_budget_snapshot()
+		used_pages := if pt_res != unsafe { nil } && pt_res.pages.len > free_n {
+			u64(pt_res.pages.len - free_n)
+		} else {
+			u64(0)
+		}
+		o.publish_resilience_stats(step_dur_ns, used_pages)
+		// Tail-step fairness: run bounded maintenance work only while spare_us
+		// stays above tail_reserve_us.
+		mut tail_done := 0
+		for unsafe { o.sched.pending_disk_persists.len > 0 } && o.budget.can_run_tail_step(tail_done) {
+			t_tail := time.sys_mono_now()
+			unsafe { o.sched.flush_pending_disk_persistence(1) }
+			tail_done++
+			o.budget.tail_steps_run++
+			o.budget.consume_us((time.sys_mono_now() - t_tail) / 1_000)
+		}
 	}
 	// Shutdown sequence: mark closed atomically under inbox_mu so no new
 	// senders can enqueue while draining remaining buffered inbox commands.
@@ -1087,11 +1197,15 @@ fn (mut o OwnerLoop) run() {
 	o.checkpointed.clear()
 	o.retired_jobs.clear()
 	o.retired_order.clear()
+	o.timeout_tree.clear()
+	o.turn_ctrl.clear_all()
 	o.inbox_mu.@lock()
 	stdatomic.store_i64(&o.closed_flag, 1)
 	o.inbox.close()
 	o.inbox_mu.unlock()
-	_ = o.close_nvml_bounded(250 * i64(time.millisecond))
+	if !o.close_nvml_bounded(250 * i64(time.millisecond)) {
+		eprintln('[scheduler] close_nvml_bounded timed out')
+	}
 }
 
 // drain_inbox consumes inbox until empty (non-blocking select), handling
@@ -1154,7 +1268,8 @@ fn (mut o OwnerLoop) drain_inbox() bool {
 fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 	// Message Expiration (Vernon 2015, Ch. 6, p. 219): discard/fail expired
 	// commands immediately before KV page reservation or admission.
-	if cmd.kind != .shutdown && is_cmd_expired(cmd) {
+	now_mono := time.sys_mono_now()
+	if cmd.kind != .shutdown && o.is_cmd_expired_mono(cmd, now_mono) {
 		match cmd.kind {
 			.submit {
 				cmd.out_slot.close()
@@ -1215,6 +1330,9 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 			}
 			job_id := unsafe { o.sched.reserve_job_id() }
 			o.retired_jobs.delete(job_id)
+			if o.turn_ctrl.advance_turn(job_id) == 0 {
+				eprintln('[scheduler] advance_turn=0 job=${job_id}')
+			}
 			if seed_cb := req_eff.on_seed {
 				seed_cb(job_id)
 			}
@@ -1223,27 +1341,35 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 			o.outs[job_id] = ch
 			o.pending[job_id] = req_eff
 			o.waiting << job_id
+			dl_ns := o.clock_anchor.resolve_deadline_ns(cmd.deadline_ns, cmd.deadline_ms, now_mono)
+			if dl_ns > 0 {
+				o.timeout_tree.insert(job_id, dl_ns)
+			}
 			cmd.ack <- job_id
 		}
 		.cancel {
 			// Idempotent Receiver (Vernon 2015, Ch. 9, p. 383): ignore duplicate
-			// cancel for an already-retired job so sched.jobs is never touched twice.
+			// cancel for an already-retired job or unknown job_id so sched.jobs,
+			// turn maps, and disk flushes are never touched spuriously.
 			if cmd.job_id in o.retired_jobs {
 				return
 			}
-			if cmd.job_id in o.pending {
-				o.cancelled_wait[cmd.job_id] = true
-				o.pending.delete(cmd.job_id)
-				o.waiting = prune_cancelled_waiting(o.waiting, o.cancelled_wait)
-				o.cancelled_wait.delete(cmd.job_id)
-				o.retire_job_channel(cmd.job_id)
-			} else if unsafe { o.sched.cancel_request(cmd.job_id) } {
-				o.retire_job_channel(cmd.job_id)
-				if cmd.job_id in o.waiting {
-					o.cancelled_wait[cmd.job_id] = true
-					o.waiting = prune_cancelled_waiting(o.waiting, o.cancelled_wait)
-					o.cancelled_wait.delete(cmd.job_id)
+			mut known := cmd.job_id in o.pending || cmd.job_id in o.outs
+				|| o.turn_ctrl.current_turn(cmd.job_id) > 0
+			if !known && unsafe { o.sched != nil } {
+				for j in unsafe { o.sched.jobs } {
+					if j.id == cmd.job_id {
+						known = true
+						break
+					}
 				}
+			}
+			if !known {
+				return
+			}
+			had_out := cmd.job_id in o.outs
+			if !o.suspend_turn(cmd.job_id, none) && had_out {
+				eprintln('[scheduler] cancel cmd retired dangling out-channel job=${cmd.job_id}')
 			}
 		}
 		.preempt {
@@ -1267,12 +1393,14 @@ fn (mut o OwnerLoop) handle_cmd(cmd &OwnerCmd) {
 			}
 		}
 		.barrier {
+			o.budget.invalidate_cfg_cache()
 			if w := cmd.work {
 				w()
 			}
 			cmd.done <- true
 		}
 		.control_job {
+			o.budget.invalidate_cfg_cache()
 			cmd.ctrl_result <- o.exec_control_job_inline(cmd.ctrl_job)
 		}
 		.shutdown {

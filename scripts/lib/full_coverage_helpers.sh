@@ -1,59 +1,27 @@
 # full_coverage_helpers.sh — Pure-Bash collection, scanning, matching, and route-extraction helpers.
 # Sourced by scripts/check_full_coverage_gate.sh (do not execute directly).
 
-WALK_OUT=()
-_walk_entries() {
-    local dir="$1"
-    local mode="$2"
-    local entry
-    for entry in "$dir"/*; do
-        [[ -e "${entry}" || -L "${entry}" ]] || continue
-        if [[ "${mode}" == "f" ]]; then
-            if [[ -f "${entry}" && ! -L "${entry}" ]]; then
-                WALK_OUT+=("${entry}")
-            elif [[ -d "${entry}" && ! -L "${entry}" ]]; then
-                _walk_entries "${entry}" "${mode}"
-            fi
-        else
-            WALK_OUT+=("${entry}")
-            if [[ -d "${entry}" && ! -L "${entry}" ]]; then
-                _walk_entries "${entry}" "${mode}"
-            fi
-        fi
-    done
-}
+set -o pipefail
 order_strings() {
     local arr_name="$1"
     local -n arr="$arr_name"
-    local n="${#arr[@]}"
-    local i j key
-    for ((i = 1; i < n; i++)); do
-        key="${arr[i]}"
-        j=$((i - 1))
-        while ((j >= 0)) && [[ "${arr[j]}" > "${key}" ]]; do
-            arr[j + 1]="${arr[j]}"
-            j=$((j - 1))
-        done
-        arr[j + 1]="${key}"
-    done
+    (( ${#arr[@]} > 1 )) || return 0
+    local -a _sorted=()
+    mapfile -t _sorted < <(printf '%s\n' "${arr[@]}" | LC_ALL=C sort)
+    arr=("${_sorted[@]}")
 }
 list_entries_ordered() {
     local dir="$1"
     local out_name="$2"
     local mode="${3:-f}"
     local -n out_arr="$out_name"
-    local old_dot=0 old_null=0
-    shopt -q dotglob && old_dot=1
-    shopt -q nullglob && old_null=1
-    shopt -s dotglob nullglob
-    WALK_OUT=()
-    if [[ -d "${dir}" ]]; then
-        _walk_entries "${dir}" "${mode}"
+    out_arr=()
+    [[ -d "${dir}" ]] || return 0
+    if [[ "${mode}" == "f" ]]; then
+        mapfile -t out_arr < <(find -P "${dir}" -mindepth 1 -type f -print | LC_ALL=C sort)
+    else
+        mapfile -t out_arr < <(find -P "${dir}" -mindepth 1 -print | LC_ALL=C sort)
     fi
-    ((old_dot)) || shopt -u dotglob
-    ((old_null)) || shopt -u nullglob
-    order_strings WALK_OUT
-    out_arr=("${WALK_OUT[@]}")
 }
 output_has_line_regex() {
     local text="$1"
@@ -139,57 +107,50 @@ decimal_lt() {
 }
 MATCH_LINES=()
 SEARCH_RC=1
-_scan_file_lines() {
-    local file="$1"
-    local pattern="$2"
-    local line lineno=0
-    if [[ ! -r "${file}" || -d "${file}" ]]; then
-        SEARCH_RC=2
-        return
-    fi
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        lineno=$((lineno + 1))
-        if [[ "${line}" =~ ${pattern} ]]; then
-            MATCH_LINES+=("${file}:${lineno}:${line}")
-            if (( SEARCH_RC != 2 )); then
-                SEARCH_RC=0
-            fi
-        fi
-    done < "${file}"
-}
-_scan_path_rec() {
-    local path="$1"
-    local pattern="$2"
-    local entry
-    if [[ -d "${path}" && ! -L "${path}" ]]; then
-        for entry in "${path}"/*; do
-            [[ -e "${entry}" || -L "${entry}" ]] || continue
-            _scan_path_rec "${entry}" "${pattern}"
-        done
-    elif [[ -f "${path}" && ! -L "${path}" ]]; then
-        _scan_file_lines "${path}" "${pattern}"
-    elif [[ -e "${path}" || -L "${path}" ]]; then
-        :
-    else
-        SEARCH_RC=2
-    fi
-}
 scan_paths_regex() {
     local arr_name="$1"
     local pattern="$2"
     local -n paths="$arr_name"
     MATCH_LINES=()
     SEARCH_RC=1
-    local old_dot=0 old_null=0
-    shopt -q dotglob && old_dot=1
-    shopt -q nullglob && old_null=1
-    shopt -s dotglob nullglob
+    local -a grep_targets=()
     local p
     for p in "${paths[@]}"; do
-        _scan_path_rec "${p}" "${pattern}"
+        if [[ -L "${p}" ]]; then
+            continue
+        elif [[ -d "${p}" ]]; then
+            if [[ ! -r "${p}" ]]; then
+                SEARCH_RC=2
+                continue
+            fi
+            grep_targets+=("${p}")
+        elif [[ -f "${p}" ]]; then
+            if [[ ! -r "${p}" ]]; then
+                SEARCH_RC=2
+                continue
+            fi
+            grep_targets+=("${p}")
+        elif [[ -e "${p}" ]]; then
+            continue
+        else
+            SEARCH_RC=2
+        fi
     done
-    ((old_dot)) || shopt -u dotglob
-    ((old_null)) || shopt -u nullglob
+    if (( ${#grep_targets[@]} == 0 )); then
+        return "${SEARCH_RC}"
+    fi
+    local grc=0 gout=""
+    gout="$(LC_ALL=C grep -rnEH -I -- "${pattern}" "${grep_targets[@]}" 2>/dev/null)" || grc=$?
+    if (( grc >= 2 )); then
+        SEARCH_RC=2
+        return 2
+    fi
+    if (( grc == 0 )) && [[ -n "${gout}" ]]; then
+        mapfile -t MATCH_LINES <<< "${gout}"
+        if (( SEARCH_RC != 2 )); then
+            SEARCH_RC=0
+        fi
+    fi
     return "${SEARCH_RC}"
 }
 remove_word_token() {
@@ -213,14 +174,15 @@ remove_word_token() {
 file_has_exact_line() {
     local file="$1"
     local needle="$2"
-    local line
     [[ -f "${file}" && -r "${file}" ]] || return 1
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        if [[ "${line}" == "${needle}" ]]; then
-            return 0
-        fi
-    done < "${file}"
-    return 1
+    local grc=0
+    LC_ALL=C grep -Fxq -- "${needle}" "${file}" 2>/dev/null || grc=$?
+    if (( grc == 0 )); then
+        return 0
+    elif (( grc == 1 )); then
+        return 1
+    fi
+    return "${grc}"
 }
 REQUIRED_TESTS_BLOCK=""
 extract_required_tests_block() {
@@ -335,6 +297,7 @@ fast_verify_collect_all_ok() {
 declare -A ROUTE_SEEN=()
 emit_route_line() {
     local raw="$1"
+    local is_prefix="${2:-0}"
     local t="${raw}"
     while [[ "${t}" == [[:space:]]* ]]; do t="${t#?}"; done
     while [[ "${t}" == *[[:space:]] ]]; do t="${t%?}"; done
@@ -342,7 +305,7 @@ emit_route_line() {
         return 0
     fi
     local norm="${t}"
-    if (( ${#t} > 1 )) && [[ "${t: -1}" == "/" ]]; then
+    if (( is_prefix == 1 && ${#t} > 1 )) && [[ "${t: -1}" == "/" ]]; then
         norm="${t}sweep-test-id"
     fi
     if [[ -z "${ROUTE_SEEN["${norm}"]+x}" ]]; then
@@ -368,7 +331,7 @@ extract_sq_paths_line() {
             if (( j < len )); then
                 lit="${s:start:j-start}"
                 if [[ "${lit:0:1}" == "/" ]]; then
-                    emit_route_line "${lit}"
+                    emit_route_line "${lit}" 0
                 fi
                 i=$((j + 1))
                 continue
@@ -391,7 +354,7 @@ extract_starts_with_line() {
             break
         fi
         lit="${after%%"${sq}"*}"
-        emit_route_line "${lit}"
+        emit_route_line "${lit}" 1
         rem="${after#*"${sq}"}"
     done
 }
@@ -538,5 +501,90 @@ extract_routes_from_file() {
         echo "ERROR: match path block not found for: ${fn_sig}" >&2
         return 2
     fi
+    return 0
+}
+
+_fc_split_trace_prefix() {
+    local src="$1" dst="$2" pat="$3"
+    : > "${dst}"
+    [[ -f "${src}" ]] || return 0
+    local grc=0
+    LC_ALL=C grep -E -- "${pat}" "${src}" > "${dst}" 2>/dev/null || grc=$?
+    if (( grc >= 2 )); then
+        return "${grc}"
+    fi
+    return 0
+}
+
+_fc_load_provided_trace() {
+    local provided="$1" ops_dst="$2" tools_dst="$3" routes_dst="$4"
+    if [[ ! -f "${provided}" || ! -s "${provided}" ]]; then
+        echo "FAIL [trace-file] missing or empty --trace-file: ${provided}" >&2
+        return 1
+    fi
+    _fc_split_trace_prefix "${provided}" "${ops_dst}" '^OP_COV ' || return $?
+    _fc_split_trace_prefix "${provided}" "${tools_dst}" '^TOOL_COV ' || return $?
+    _fc_split_trace_prefix "${provided}" "${routes_dst}" '^ROUTE_COV ' || return $?
+    return 0
+}
+
+_fc_run_trace_file_selftest() {
+    local self_bin="$1" pos_dir="$2" tmp_dir="$3" test_path="$4" fake_v="$5"
+    local full_tr="${tmp_dir}/provided_full.trace"
+    local empty_tr="${tmp_dir}/provided_empty.trace"
+    local inc_tr="${tmp_dir}/provided_incomplete.trace"
+    local missing_tr="${tmp_dir}/provided_missing.trace"
+    cat > "${full_tr}" <<'EOF'
+OP_COV tone.levels ok
+OP_COV fx.blur ok
+TOOL_COV list_assets ok
+TOOL_COV inspect_result ok
+ROUTE_COV /health ok
+ROUTE_COV /ping ok
+ROUTE_COV /v1/models/sweep-test-id ok
+ROUTE_COV /v1/images/generations ok
+ROUTE_COV /v1/images/sweep-test-id ok
+ROUTE_COV /v1/completions ok
+ROUTE_COV /v1/runtime/status ok
+EOF
+    : > "${empty_tr}"
+    grep -v '^OP_COV fx\.blur ' "${full_tr}" > "${inc_tr}"
+    rm -f "${missing_tr}"
+
+    local tr_rc=0 tr_out=""
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --trace-file "${full_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 0 ]] || ! output_has_line_exact "${tr_out}" "VERDICT: GREEN"; then
+        echo "SELF-TEST FAIL [positive:trace-file]: complete --trace-file failed (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [positive:trace-file]: complete --trace-file exited 0 (VERDICT: GREEN)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --trace-file "${missing_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 1 ]] || ! output_contains_fixed "${tr_out}" "FAIL [trace-file]"; then
+        echo "SELF-TEST FAIL [sabotage:trace-file-missing]: expected exit 1 FAIL [trace-file] (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage:trace-file-missing]: missing --trace-file failed closed (exited 1)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --trace-file "${empty_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 1 ]] || ! output_contains_fixed "${tr_out}" "FAIL [trace-file]"; then
+        echo "SELF-TEST FAIL [sabotage:trace-file-empty]: expected exit 1 FAIL [trace-file] (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage:trace-file-empty]: empty --trace-file failed closed (exited 1)"
+
+    tr_rc=0
+    tr_out="$(PATH="${test_path}" V="${fake_v}" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" --trace-file "${inc_tr}" 2>&1)" || tr_rc=$?
+    if [[ "${tr_rc}" -ne 1 ]] || ! output_contains_fixed "${tr_out}" "FAIL [check3:all-canonical-ops]"; then
+        echo "SELF-TEST FAIL [sabotage:trace-file-incomplete]: expected exit 1 check3 failure (rc=${tr_rc})" >&2
+        printf '%s\n' "${tr_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage:trace-file-incomplete]: incomplete --trace-file failed closed on missing op (exited 1)"
     return 0
 }

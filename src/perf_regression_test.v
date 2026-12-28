@@ -600,10 +600,11 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 	})
 	assert stdatomic.load_i64(&barrier_hits) == 2
 
-	probe_ch := lp.submit(scheduler.SubmitReq{
+	probe_ack := lp.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3]
 		max_new_tokens: 3
 	}) or { panic('probe submit failed: ${err}') }
+	probe_ch := probe_ack.ch
 	mut probe_toks := 0
 	mut probe_closed := false
 	for _ in 0 .. 200 {
@@ -619,11 +620,11 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 	//    channels close cleanly, post-stop submit fails, and stop() is idempotent.
 	mut live_chs := []chan scheduler.StepOutput{cap: 4}
 	for i in 0 .. 4 {
-		ch := lp.submit(scheduler.SubmitReq{
+		ack_live := lp.submit_ack(scheduler.SubmitReq{
 			prompt_tokens:  [u32(100 + i), u32(200 + i), u32(300 + i)]
 			max_new_tokens: 128
 		}) or { panic('live submit ${i} failed: ${err}') }
-		live_chs << ch
+		live_chs << ack_live.ch
 	}
 	lp.stop()
 	for i, ch in live_chs {
@@ -640,12 +641,12 @@ fn test_owner_loop_barrier_nonblocking_cancel_and_clean_shutdown() {
 	// Idempotent stop + post-shutdown submit rejection + post-shutdown run_barrier inline fallback.
 	lp.stop()
 	mut post_rejected := false
-	_ = lp.submit(scheduler.SubmitReq{
+	_ = lp.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  [u32(7), 8]
 		max_new_tokens: 2
 	}) or {
 		post_rejected = true
-		chan scheduler.StepOutput{}
+		scheduler.OwnerSubmitAck{}
 	}
 	assert post_rejected, 'submit after stop() should be rejected'
 

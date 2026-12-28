@@ -146,6 +146,9 @@ pub mut:
 	dflash_model_dir                 string
 	gdn_state_fp32_mask              u64
 	gdn_state_fp8s_mode              int
+	radix_tomography_refresh_interval int
+	kv_wavefront_budget_enabled       bool
+	think_tombstone_rope_enabled      bool
 	prefix_wait_ms                   int
 	cjk_head_block                   bool
 	kv_resident_tokens               int
@@ -204,6 +207,7 @@ pub mut:
 	web_fetch_allowed_nets           string
 	obscura_bin                      string
 	memory_data_dir                  string
+	image_agent_blob_offload_dir     string
 	guard_score_mode                 string = 'receipt'
 	image_guard_mode                 string = 'replace'
 	braid_kv_enabled                 bool   = true
@@ -222,8 +226,7 @@ mut:
 }
 
 fn env_prefill_fp4_disabled() bool {
-	v := os.getenv_opt('EXL3_PREFILL_FP4') or { return false }
-	s := v.trim_space().to_lower()
+	s := os.getenv('EXL3_PREFILL_FP4').trim_space().to_lower()
 	return s in ['0', 'false', 'no', 'off']
 }
 
@@ -381,6 +384,9 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'dflash_model_dir' { jstr(c.dflash_model_dir) }
 		'gdn_state_fp32_mask' { '${c.gdn_state_fp32_mask}' }
 		'gdn_state_fp8s_mode' { '${c.gdn_state_fp8s_mode}' }
+		'radix_tomography_refresh_interval' { '${c.radix_tomography_refresh_interval}' }
+		'kv_wavefront_budget_enabled' { '${c.kv_wavefront_budget_enabled}' }
+		'think_tombstone_rope_enabled' { '${c.think_tombstone_rope_enabled}' }
 		'prefix_wait_ms' { '${c.prefix_wait_ms}' }
 		'cjk_head_block' { '${c.cjk_head_block}' }
 		'kv_resident_tokens' { '${c.kv_resident_tokens}' }
@@ -429,6 +435,7 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'web_fetch_allowed_nets' { jstr(c.web_fetch_allowed_nets) }
 		'obscura_bin' { jstr(c.obscura_bin) }
 		'memory_data_dir' { jstr(c.memory_data_dir) }
+		'image_agent_blob_offload_dir' { jstr(c.image_agent_blob_offload_dir) }
 		'guard_score_mode' { jstr(c.guard_score_mode) }
 		'image_guard_mode' { jstr(c.image_guard_mode) }
 		'braid_kv_enabled' { '${c.braid_kv_enabled}' }
@@ -690,6 +697,9 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	}
 	if cfg.gdn_state_fp8s_mode < 0 || cfg.gdn_state_fp8s_mode > 2 {
 		return error('gdn_state_fp8s_mode must be in 0..2, got ${cfg.gdn_state_fp8s_mode}')
+	}
+	if cfg.radix_tomography_refresh_interval < 0 || cfg.radix_tomography_refresh_interval > 4096 {
+		return error('radix_tomography_refresh_interval must be in 0..4096, got ${cfg.radix_tomography_refresh_interval}')
 	}
 	if cfg.prefix_wait_ms < 0 || cfg.prefix_wait_ms > 5000 {
 		return error('prefix_wait_ms must be in 0..5000, got ${cfg.prefix_wait_ms}')
@@ -1323,6 +1333,15 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'gdn_state_fp8s_mode' {
 			cfg.gdn_state_fp8s_mode = parse_desc_int(val, key)!
 		}
+		'radix_tomography_refresh_interval' {
+			cfg.radix_tomography_refresh_interval = parse_desc_int(val, key)!
+		}
+		'kv_wavefront_budget_enabled' {
+			cfg.kv_wavefront_budget_enabled = parse_bool(val, key)!
+		}
+		'think_tombstone_rope_enabled' {
+			cfg.think_tombstone_rope_enabled = parse_bool(val, key)!
+		}
 		'prefix_wait_ms' {
 			cfg.prefix_wait_ms = parse_desc_int(val, key)!
 		}
@@ -1334,15 +1353,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'searxng_url' {
 			cfg.searxng_url = val.trim_space()
-		}
-		'web_fetch_allowed_nets' {
-			cfg.web_fetch_allowed_nets = val.trim_space()
-		}
-		'obscura_bin' {
-			cfg.obscura_bin = val.trim_space()
-		}
-		'memory_data_dir' {
-			cfg.memory_data_dir = val.trim_space()
 		}
 		'guard_score_mode' {
 			v := val.trim_space().to_lower()
@@ -1432,7 +1442,9 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'dflash_model_dir', 'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec',
 		'pooling_mode', 'fault_log_path', 'request_log_path', 'request_log_max_mb', 'demo_tiny',
 		'tls_cert_path', 'tls_key_path', 'usage_json_path', 'tui_sixel', 'ui_locale',
-		'lifeline_ppid', 'ledger_path' {
+		'lifeline_ppid', 'ledger_path', 'obscura_bin', 'memory_data_dir',
+		'image_agent_blob_offload_dir',
+		'web_fetch_allowed_nets' {
 			return error(tag_violation('boot-hard knob requires restart: ${key}', key,
 				'boot_hard', '{}'))
 		}

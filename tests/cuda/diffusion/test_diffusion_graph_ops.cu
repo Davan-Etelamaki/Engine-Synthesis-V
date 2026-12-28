@@ -172,7 +172,9 @@ static void test_rmsnorm_and_residual(bool quick, int warmup, int iters, cudaStr
     fill_bf16(hr, rng, -1.5f, 1.5f);
 
     GuardedBuf<__nv_bfloat16> dx(total), dw(dim), dr(total), drout(total), dout(total);
-    dx.upload(hx); dw.upload(hw); dr.upload(hr);
+    dx.upload(hx);
+    dw.upload(hw);
+    dr.upload(hr);
     dout.poison_and_verify(0x12u);
     drout.poison_and_verify(0x13u);
 
@@ -303,7 +305,9 @@ static void test_layernorm(bool quick, cudaStream_t stream) {
     fill_bf16(hg, rng, 0.5f, 1.5f);
     fill_bf16(hb, rng, -0.5f, 0.5f);
     GuardedBuf<__nv_bfloat16> dx(total), dg(dim), db(dim), dout(total);
-    dx.upload(hx); dg.upload(hg); db.upload(hb);
+    dx.upload(hx);
+    dg.upload(hg);
+    db.upload(hb);
     ES_CHECK(es_diff_layernorm_bf16(dx.cptr(), dg.cptr(), db.cptr(), dout.ptr(), rows, dim, eps, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto hout = dout.download();
@@ -311,7 +315,11 @@ static void test_layernorm(bool quick, cudaStream_t stream) {
     for (int r = 0; r < rows; ++r) {
         const size_t off = static_cast<size_t>(r) * dim;
         double s = 0.0, s2 = 0.0;
-        for (int d = 0; d < dim; ++d) { const double v = bf16_to_d(hx[off + d]); s += v; s2 += v * v; }
+        for (int d = 0; d < dim; ++d) {
+            const double v = bf16_to_d(hx[off + d]);
+            s += v;
+            s2 += v * v;
+        }
         const double mean = s / dim;
         const double var = std::max(s2 / dim - mean * mean, 0.0);
         const double rstd = 1.0 / std::sqrt(var + eps);
@@ -337,7 +345,11 @@ static void test_layernorm(bool quick, cudaStream_t stream) {
     for (int r = 0; r < odd_r; ++r) {
         const size_t off = static_cast<size_t>(r) * odd_d;
         double s = 0.0, s2 = 0.0;
-        for (int d = 0; d < odd_d; ++d) { const double v = bf16_to_d(hox[off + d]); s += v; s2 += v * v; }
+        for (int d = 0; d < odd_d; ++d) {
+            const double v = bf16_to_d(hox[off + d]);
+            s += v;
+            s2 += v * v;
+        }
         const double mean = s / odd_d;
         const double rstd = 1.0 / std::sqrt(std::max(s2 / odd_d - mean * mean, 0.0) + eps);
         for (int d = 0; d < odd_d; ++d) ho_ref[off + d] = (bf16_to_d(hox[off + d]) - mean) * rstd;
@@ -455,7 +467,9 @@ static void test_add_bias(cudaStream_t stream) {
     fill_bf16(hb_full, rng, -2.0f, 2.0f);
     fill_bf16(hb_bcast, rng, -2.0f, 2.0f);
     GuardedBuf<__nv_bfloat16> da(total), dbf(total), dbb(dim), dout(total);
-    da.upload(ha); dbf.upload(hb_full); dbb.upload(hb_bcast);
+    da.upload(ha);
+    dbf.upload(hb_full);
+    dbb.upload(hb_bcast);
 
     const float sb = 0.75f;
     ES_CHECK(es_diff_add_bias_bf16(da.cptr(), dbb.cptr(), dout.ptr(), rows, dim, 1, sb, stream));
@@ -659,7 +673,9 @@ static void test_linear_bf16(bool quick, int warmup, int iters, cudaStream_t str
     fill_bf16(hw, rng, -0.25f, 0.25f);
     fill_bf16(hb, rng, -0.25f, 0.25f);
     GuardedBuf<__nv_bfloat16> dx(rows * k_dim), dw(n_dim * k_dim), db(n_dim), dout(rows * n_dim);
-    dx.upload(hx); dw.upload(hw); db.upload(hb);
+    dx.upload(hx);
+    dw.upload(hw);
+    db.upload(hb);
     ES_CHECK(es_diff_linear_bf16(dx.cptr(), dw.cptr(), db.cptr(), dout.ptr(), rows, k_dim, n_dim, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto hout = dout.download();
@@ -684,7 +700,9 @@ static void test_linear_bf16(bool quick, int warmup, int iters, cudaStream_t str
         fill_bf16(pw, rng, -0.25f, 0.25f);
         fill_bf16(pb, rng, -0.25f, 0.25f);
         GuardedBuf<__nv_bfloat16> dpx(pm * pk), dpw(pn * pk), dpb(pn), dpo(pm * pn);
-        dpx.upload(px); dpw.upload(pw); dpb.upload(pb);
+        dpx.upload(px);
+        dpw.upload(pw);
+        dpb.upload(pb);
         ES_CHECK(es_diff_linear_bf16(dpx.cptr(), dpw.cptr(), dpb.cptr(), dpo.ptr(), pm, pk, pn, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const auto hpo = dpo.download();
@@ -741,7 +759,9 @@ static void test_check_finite_accum(bool quick, int warmup, int iters, cudaStrea
 
     GuardedBuf<uint16_t> d_clean(n), d_d1(n), d_d2(n);
     GuardedBuf<int32_t> d_cnt(1);
-    d_clean.upload(clean); d_d1.upload(dirty1); d_d2.upload(dirty2);
+    d_clean.upload(clean);
+    d_d1.upload(dirty1);
+    d_d2.upload(dirty2);
     CUDA_CHECK(cudaMemsetAsync(d_cnt.ptr(), 0, sizeof(int32_t), stream));
     ES_CHECK(es_diff_check_finite_bf16_accum(d_clean.cptr(), n, d_cnt.ptr(), stream));
     ES_CHECK(es_diff_check_finite_bf16_accum(d_d1.cptr(), n, d_cnt.ptr(), stream));

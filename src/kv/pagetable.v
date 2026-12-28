@@ -445,7 +445,6 @@ pub fn (mut pt PageTable) close_pools() {
 	pt.vmm_pool.close()
 }
 
-
 // vmm_tx_layer_page_bytes computes the physical byte footprint of one model
 // KV layer for one logical PageTable page from the live codec/head geometry.
 pub fn (pt &PageTable) vmm_tx_layer_page_bytes() u64 {
@@ -461,8 +460,8 @@ pub fn (pt &PageTable) vmm_tx_layer_page_bytes() u64 {
 }
 
 fn (pt &PageTable) vmm_tx_geometry_key(layers int, page_bytes u64) u64 {
-	return (u64(layers) * 0x9e3779b97f4a7c15) ^ (page_bytes * 0xbf58476d1ce4e5b9)
-		^ u64(pt.pages.len)
+	return (u64(layers) * 0x9e3779b97f4a7c15) ^ (page_bytes * 0xbf58476d1ce4e5b9) ^
+		u64(pt.pages.len)
 }
 
 fn (pt &PageTable) vmm_tx_layer_budget(page_bytes u64) u64 {
@@ -831,7 +830,6 @@ pub fn (pt &PageTable) retrieval_head_count(layer_idx int, num_heads int) int {
 	}
 	return count
 }
-
 
 // clear_ram_and_host_kv clears all RAM-archived prefix pages, LRU links,
 // pending demotions, owner mappings, and HostKvStreamPool entries/trackers.
@@ -1236,14 +1234,13 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 		mut put_ok := true
 		pt.host_kv_pool.put_page(phash, 0, data) or {
 			put_ok = false
-			// Evict lowest-GDSF pages until space is available or pool is empty.
+			// Evict lowest-GDSF pages (spilling to DiskTier when attached) until space is available or pool is empty.
 			for pt.host_kv_pool.pages.len > 0 {
-				if ev_seq, ev_pi := pt.host_kv_pool.evict_lowest_gdsf() {
-					if ev_pi == 0 && ev_seq in pt.ram_pages {
-						pt.ram_delete_page(ev_seq)
-						pt.notify_offloaded_evicted(ev_seq)
+				if pt.evict_one_host_kv_page(defer_disk_demote) {
+					pt.host_kv_pool.put_page(phash, 0, data) or {
+						eprintln('[pagetable] WARN: host_kv_pool retry put_page failed phash=${phash}: ${err}')
+						continue
 					}
-					pt.host_kv_pool.put_page(phash, 0, data) or { continue }
 					put_ok = true
 					break
 				} else {
@@ -1428,7 +1425,12 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 				results[orig_idx] = data
 			}
 		}
-		_ = pt.drain_pending_ram_demotions(0)
+		if pt.pending_ram_demotions.len > 0 {
+			drained := pt.drain_pending_ram_demotions(0)
+			if pt.pending_ram_demotions.len > 0 {
+				eprintln('[pagetable] WARN: pending_ram_demotions still non-empty after draining ${drained} items: rem=${pt.pending_ram_demotions.len}')
+			}
+		}
 	}
 	return results, ram_hits, disk_hits
 }
@@ -1452,13 +1454,19 @@ pub fn (mut pt PageTable) flush_ram_to_disk() int {
 	mut dt := unsafe { pt.disk_tier }
 	for phash, rp in pt.ram_pages {
 		payload := if rp.data.len == 0 && rp.byte_len > 0 {
-			pt.host_kv_pool.get_page(phash, 0) or { continue }
+			pt.host_kv_pool.get_page(phash, 0) or {
+				eprintln('[pagetable] WARN: flush host_kv_pool get_page failed phash=${phash}: ${err}')
+				continue
+			}
 		} else {
 			rp.data
 		}
 		dt.put_page(phash, payload) or {
 			_ = dt.evict_lru(u64(payload.len))
-			dt.put_page(phash, payload) or { continue }
+			dt.put_page(phash, payload) or {
+				eprintln('[pagetable] WARN: flush disk_tier retry put_page failed phash=${phash}: ${err}')
+				continue
+			}
 		}
 		flushed++
 	}
@@ -1475,4 +1483,16 @@ pub fn (pt &PageTable) disk_prefix_pages_count() int {
 	} else {
 		pt.disk_pages.len
 	}
+}
+
+// Page-aligned S + W + delta sink+ring KV map (matches nemochonk_mtp.v:30-40; phys_slot % 4 == logical_pos % 4).
+pub fn kv_sink_ring_phys_slot(logical_pos int, sink_slots int, window_slots int, rollback_slack int) !int {
+	if logical_pos < 0 || sink_slots < 0 || window_slots <= 0 || rollback_slack <= 0 || (sink_slots & 3) != 0 || (window_slots & 3) != 0 || (rollback_slack & 3) != 0 {
+		return error('kv_sink_ring_phys_slot: invalid/unaligned args (pos=${logical_pos}, S=${sink_slots}, W=${window_slots}, delta=${rollback_slack})')
+	}
+	ring_i64 := i64(window_slots) + i64(rollback_slack)
+	cap_i64 := i64(sink_slots) + ring_i64
+	if cap_i64 > i64(max_int) { return error('kv_sink_ring_phys_slot: capacity overflow') }
+	if logical_pos < int(cap_i64) { return logical_pos }
+	return sink_slots + ((logical_pos - sink_slots) % int(ring_i64))
 }

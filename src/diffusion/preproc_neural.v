@@ -29,44 +29,148 @@ fn pn_check_cancelled(cancel_check fn () bool, stage string) ! {
 	}
 }
 
-fn pn_gpu_sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_dim int, mut out []f32) bool {
+struct PnGpuScratch {
+mut:
+	stream cuda.Stream
+	d_x    voidptr
+	x_cap  u64
+	d_w    voidptr
+	w_cap  u64
+	d_y    voidptr
+	y_cap  u64
+}
+
+fn pn_gpu_scratch_init() PnGpuScratch {
 	$if cuda ? {
-		if rows <= 0 || in_dim <= 0 || out_dim <= 0
+		if cuda.device_count() > 0 {
+			s := cuda.stream_create_non_blocking()
+			if s != unsafe { nil } {
+				return PnGpuScratch{
+					stream: s
+				}
+			}
+		}
+	}
+	return PnGpuScratch{}
+}
+
+fn (mut sc PnGpuScratch) free() {
+	$if cuda ? {
+		if sc.stream != unsafe { nil } {
+			rc := cuda.stream_synchronize(sc.stream)
+			if rc != 0 {
+				eprintln('[preproc_neural] WARN: cuda.stream_synchronize during free failed: rc=${rc}')
+			}
+		}
+		if sc.d_x != unsafe { nil } {
+			cuda.free_device(sc.d_x)
+			sc.d_x = unsafe { nil }
+			sc.x_cap = 0
+		}
+		if sc.d_w != unsafe { nil } {
+			cuda.free_device(sc.d_w)
+			sc.d_w = unsafe { nil }
+			sc.w_cap = 0
+		}
+		if sc.d_y != unsafe { nil } {
+			cuda.free_device(sc.d_y)
+			sc.d_y = unsafe { nil }
+			sc.y_cap = 0
+		}
+		if sc.stream != unsafe { nil } {
+			cuda.stream_destroy(sc.stream)
+			sc.stream = unsafe { nil }
+		}
+	}
+}
+
+fn (mut sc PnGpuScratch) ensure_buf(mut ptr &voidptr, mut cap &u64, need u64) bool {
+	$if cuda ? {
+		if need <= *cap && *ptr != unsafe { nil } {
+			return true
+		}
+		new_ptr := cuda.malloc_device(need) or {
+			eprintln('[preproc_neural] WARN: cuda.malloc_device(${need}) failed: ${err}')
+			return false
+		}
+		if *ptr != unsafe { nil } {
+			if sc.stream != unsafe { nil } {
+				rc := cuda.stream_synchronize(sc.stream)
+				if rc != 0 {
+					eprintln('[preproc_neural] WARN: cuda.stream_synchronize before realloc free failed: rc=${rc}')
+				}
+			}
+			cuda.free_device(*ptr)
+		}
+		unsafe {
+			*ptr = new_ptr
+			*cap = need
+		}
+		return true
+	}
+	_ = need
+	return false
+}
+
+fn (mut sc PnGpuScratch) sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_dim int, upload_w bool, mut out []f32) bool {
+	$if cuda ? {
+		if sc.stream == unsafe { nil } || rows <= 0 || in_dim <= 0 || out_dim <= 0
 			|| i64(rows) * i64(in_dim) * i64(out_dim) < 65536 || cuda.device_count() <= 0 {
 			return false
 		}
 		x_bytes := u64(rows) * u64(in_dim) * 4
 		w_bytes := u64(out_dim) * u64(in_dim) * 4
 		y_bytes := u64(rows) * u64(out_dim) * 4
-		d_x := cuda.malloc_device(x_bytes) or { return false }
-		defer {
-			cuda.free_device(d_x)
-		}
-		d_w := cuda.malloc_device(w_bytes) or { return false }
-		defer {
-			cuda.free_device(d_w)
-		}
-		d_y := cuda.malloc_device(y_bytes) or { return false }
-		defer {
-			cuda.free_device(d_y)
-		}
-		if cuda.memcpy_sync(d_x, x.data, x_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
+		if !sc.ensure_buf(mut &sc.d_x, mut &sc.x_cap, x_bytes) {
 			return false
 		}
-		if cuda.memcpy_sync(d_w, w.data, w_bytes, cuda.cuda_memcpy_host_to_device) != 0 {
+		if !sc.ensure_buf(mut &sc.d_w, mut &sc.w_cap, w_bytes) {
 			return false
 		}
-		stream := cuda.Stream(unsafe { nil })
-		if cuda.eg2_gemm_f32(d_x, d_w, d_y, rows, in_dim, out_dim, stream) != 0 {
+		if !sc.ensure_buf(mut &sc.d_y, mut &sc.y_cap, y_bytes) {
 			return false
 		}
-		if cuda.stream_synchronize(stream) != 0 {
+		if cuda.memcpy_async(sc.d_x, x.data, x_bytes, cuda.cuda_memcpy_host_to_device, sc.stream) != 0 {
 			return false
 		}
-		if cuda.memcpy_sync(out.data, d_y, y_bytes, cuda.cuda_memcpy_device_to_host) != 0 {
+		if upload_w {
+			if cuda.memcpy_async(sc.d_w, w.data, w_bytes, cuda.cuda_memcpy_host_to_device,
+				sc.stream) != 0 {
+				return false
+			}
+		}
+		if cuda.eg2_gemm_f32(sc.d_x, sc.d_w, sc.d_y, rows, in_dim, out_dim, sc.stream) != 0 {
+			return false
+		}
+		if cuda.memcpy_async(out.data, sc.d_y, y_bytes, cuda.cuda_memcpy_device_to_host, sc.stream) != 0 {
+			return false
+		}
+		if cuda.stream_synchronize(sc.stream) != 0 {
 			return false
 		}
 		return true
+	}
+	_ = x
+	_ = rows
+	_ = in_dim
+	_ = w
+	_ = out_dim
+	_ = upload_w
+	_ = out
+	return false
+}
+
+fn pn_gpu_sgemm_nt(x []f32, rows int, in_dim int, w []f32, out_dim int, mut out []f32) bool {
+	$if cuda ? {
+		if rows <= 0 || in_dim <= 0 || out_dim <= 0
+			|| i64(rows) * i64(in_dim) * i64(out_dim) < 65536 || cuda.device_count() <= 0 {
+			return false
+		}
+		mut sc := pn_gpu_scratch_init()
+		defer {
+			sc.free()
+		}
+		return sc.sgemm_nt(x, rows, in_dim, w, out_dim, true, mut out)
 	}
 	_ = x
 	_ = rows
@@ -115,9 +219,16 @@ fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_o
 			}
 			mut col_t := []f32{len: n_chunk * k_dim}
 			mut y_t := []f32{len: n_chunk * out_g}
-			mut gpu_ok := true
+			mut sc := pn_gpu_scratch_init()
+			defer {
+				sc.free()
+			}
+			mut gpu_ok := sc.stream != unsafe { nil }
 			in_hw := h * w
 			for g in 0 .. groups {
+				if !gpu_ok {
+					break
+				}
 				w_off := g * out_g * k_dim
 				w_g := w_buf[w_off..w_off + out_g * k_dim]
 				x_g_ptr := unsafe { &f32(x.data) + g * in_g * in_hw }
@@ -127,6 +238,7 @@ fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_o
 				} else {
 					unsafe { &f32(nil) }
 				}
+				mut w_uploaded := false
 				for col0 := 0; col0 < out_hw; col0 += n_chunk {
 					nc := if col0 + n_chunk <= out_hw { n_chunk } else { out_hw - col0 }
 					if C.es_preproc_im2col_nhwc_f32(x_g_ptr, i32(in_g), i32(h), i32(w), i32(oh),
@@ -135,10 +247,11 @@ fn pn_conv2d_nchw(x []f32, c_in int, h int, w int, w_buf []f32, b_buf []f32, c_o
 						gpu_ok = false
 						break
 					}
-					if !pn_gpu_sgemm_nt(col_t, nc, k_dim, w_g, out_g, mut y_t) {
+					if !sc.sgemm_nt(col_t, nc, k_dim, w_g, out_g, !w_uploaded, mut y_t) {
 						gpu_ok = false
 						break
 					}
+					w_uploaded = true
 					if C.es_preproc_transpose_add_bias_f32(&f32(y_t.data), i32(nc), i32(out_g),
 						b_g_ptr, i32(col0), i32(out_hw), o_g_ptr) != 0 {
 						gpu_ok = false
@@ -831,26 +944,28 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 	for idx in 0 .. np * d {
 		tokens[d + idx] = patches[(idx % d) * np + idx / d] + pos[(idx % d) * np + idx / d]
 	}
-	mut hooked := [][]f32{len: 4}
+	mut hooked := [][]f32{len: 4, init: []f32{len: tokens.len}}
 	for li in 0 .. cfg.num_layers {
-		pn_check_cancelled(cancel_check, 'depth_forward_nchw:vit_block_${li}')!
+		pn_check_cancelled(cancel_check, 'depth_forward_nchw:vit_block')!
 		tokens = depth_vit_block_forward(tokens, 1 + np, d, cfg.num_heads, &model.blocks[li], cfg.eps)!
 		for hi in 0 .. 4 {
-			hooked[hi] = if cfg.hook_layers[hi] == li { tokens.clone() } else { hooked[hi] }
+			if cfg.hook_layers[hi] == li {
+				copy(mut hooked[hi], tokens)
+			}
 		}
 	}
 	mut rn_f, mut rn_h, mut rn_w := [][]f32{len: 4}, [4]int{}, [4]int{}
 	has_bln := model.backbone_ln.w.len == d && model.backbone_ln.b.len == d
+	mut grid := []f32{len: d * np}
+	mut cat := []f32{len: np * 2 * d}
 	for i in 0 .. 4 {
-		pn_check_cancelled(cancel_check, 'depth_forward_nchw:reassemble_${i}')!
+		pn_check_cancelled(cancel_check, 'depth_forward_nchw:reassemble')!
 		tk := if has_bln {
 			pn_layernorm_rows(hooked[i], 1 + np, d, model.backbone_ln.w, model.backbone_ln.b, cfg.eps)!
 		} else {
 			hooked[i]
 		}
-		mut grid := []f32{len: d * np}
 		if cfg.readout_mode == 'project' {
-			mut cat := []f32{len: np * 2 * d}
 			for idx in 0 .. np * d {
 				p, k := idx / d, idx % d
 				cat[p * 2 * d + k], cat[p * 2 * d + d + k] = tk[d + idx], tk[k]
@@ -873,7 +988,7 @@ pub fn depth_forward_nchw(model &DepthModelWeights, nchw []f32, h int, w int, op
 	pn_check_cancelled(cancel_check, 'depth_forward_nchw:fusion_3')!
 	mut cur, mut ch, mut cw := depth_fusion_forward(&model.fusions[3], rn_f[3], []f32{}, cfg.fusion_dim, rn_h[3], rn_w[3], rn_h[2], rn_w[2])!
 	for i in [2, 1, 0] {
-		pn_check_cancelled(cancel_check, 'depth_forward_nchw:fusion_${i}')!
+		pn_check_cancelled(cancel_check, 'depth_forward_nchw:fusion')!
 		th, tw := if i > 0 { rn_h[i - 1] } else { ch * 2 }, if i > 0 { rn_w[i - 1] } else { cw * 2 }
 		cur, ch, cw = depth_fusion_forward(&model.fusions[i], cur, rn_f[i], cfg.fusion_dim, ch, cw, th, tw)!
 	}

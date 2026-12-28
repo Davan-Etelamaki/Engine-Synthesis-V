@@ -307,7 +307,7 @@ fn allows_template_boolean_token_fast(trimmed_buf string, more_req bool, has_opt
 	return matches_literal_with_tail('true', trimmed_buf, tok, more_req, has_opt, active_suffix,
 		suffix_consumed)
 		|| matches_literal_with_tail('false', trimmed_buf, tok, more_req, has_opt, active_suffix,
-		suffix_consumed)
+			suffix_consumed)
 }
 
 @[inline]
@@ -589,7 +589,7 @@ pub fn compile_template_mask(ctrl &DynamicTemplateController, fsm &JsonGrammarFs
 // compile_template_mask_words returns []u32 bitmask words ready for cuda.apply_token_bitmask_f32.
 pub fn compile_template_mask_words(ctrl &DynamicTemplateController, fsm &JsonGrammarFsm, vocab []string) []u32 {
 	mask := compile_template_mask(ctrl, fsm, vocab)
-	return mask.words
+	return mask.as_u32_words()
 }
 
 // compile_active_mask_words returns packed []u32 bitmask words whenever the controller

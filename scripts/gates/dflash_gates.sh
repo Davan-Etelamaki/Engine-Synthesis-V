@@ -3,6 +3,7 @@
 # Sourced by scripts/check_gpu_contracts.sh; uses extract_v_fn_body from common.sh.
 
 # Gate 1: BF16/FP16 FFI Dtype Isolation
+set -o pipefail
 check_gate_1_dtype_isolation() {
     local drafter_file="$1"
     if [[ ! -f "${drafter_file}" ]]; then

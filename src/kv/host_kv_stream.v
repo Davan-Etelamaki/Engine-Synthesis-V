@@ -1,6 +1,8 @@
 module kv
 
+import crypto.sha256
 import cuda
+import encoding.binary
 import math
 
 #include <stdlib.h>
@@ -19,11 +21,11 @@ const elastic_vmm_synthetic_zero_handle = u64(0x7a65726f50616765)
 
 @[inline]
 pub fn host_kv_page_key(seq_id u64, page_idx int) u64 {
-	if page_idx == 0 {
-		return seq_id
-	}
+	// Full-avalanche mix of (seq_id, page_idx) so (seq_id, 0) never returns
+	// raw seq_id or collides with (seq_id', page_idx > 0) (e.g. (1, 0) vs 1).
 	p := u64(u32(page_idx))
-	return seq_id ^ ((p * u64(0x9e3779b97f4a7c15)) ^ (p << 32))
+	h := splitmix64(seq_id ^ u64(0x243f6a8885a308d3))
+	return splitmix64(h ^ ((p + 1) * u64(0x9e3779b97f4a7c15)) ^ (p << 32))
 }
 
 struct HotSlotLruNode {
@@ -472,9 +474,10 @@ pub fn (mut p HostKvStreamPool) promote_page_gdsf(seq_id u64, page_idx int) f64 
 	return compute_gdsf_priority(entry.gdsf_base_l, entry.access_count, 1.0, size_p)
 }
 
-// evict_lowest_gdsf evicts the host-resident page with the lowest GDSF priority
-// (tie-breaking on oldest last_access), advances gdsf_clock, and returns its key tuple.
-pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
+// peek_lowest_gdsf returns the (seq_id, page_idx) of the host-resident page
+// with the lowest GDSF priority without removing it so callers can spill it to
+// DiskTier before eviction.
+pub fn (p &HostKvStreamPool) peek_lowest_gdsf() ?(u64, int) {
 	if p.pages.len == 0 {
 		return none
 	}
@@ -496,12 +499,22 @@ pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
 	if !found {
 		return none
 	}
-	if best_h > p.gdsf_clock {
-		p.gdsf_clock = best_h
-	}
-	if p.remove_page(best_seq, best_pi) {
-		p.gdsf_evictions++
-		return best_seq, best_pi
+	return best_seq, best_pi
+}
+
+// evict_lowest_gdsf evicts the host-resident page with the lowest GDSF priority
+// (tie-breaking on oldest last_access), advances gdsf_clock, and returns its key tuple.
+pub fn (mut p HostKvStreamPool) evict_lowest_gdsf() ?(u64, int) {
+	if best_seq, best_pi := p.peek_lowest_gdsf() {
+		if h_p := p.gdsf_priority(best_seq, best_pi) {
+			if h_p > p.gdsf_clock {
+				p.gdsf_clock = h_p
+			}
+		}
+		if p.remove_page(best_seq, best_pi) {
+			p.gdsf_evictions++
+			return best_seq, best_pi
+		}
 	}
 	return none
 }
@@ -732,6 +745,105 @@ pub fn (mut p HostChatsPool) remove_chat(chat_id string) bool {
 
 pub fn (p &HostChatsPool) len() int {
 	return p.chats.len
+}
+
+pub struct ColdPrefixFramePayload {
+pub:
+	header          RadixFrameHeader
+	kv_bytes        []u8
+	index_bytes     []u8
+	recurrent_bytes []u8
+}
+
+fn compute_cold_frame_payload_sha256(kv_bytes []u8, index_bytes []u8, recurrent_bytes []u8) [32]u8 {
+	mut h := sha256.new()
+	h.write('esv-cold-frame-v1\x00'.bytes()) or { panic('cold frame sha256 domain failed: ${err}') }
+	mut lens := []u8{len: 24}
+	binary.little_endian_put_u64(mut lens[0..8], u64(kv_bytes.len))
+	binary.little_endian_put_u64(mut lens[8..16], u64(index_bytes.len))
+	binary.little_endian_put_u64(mut lens[16..24], u64(recurrent_bytes.len))
+	h.write(lens) or { panic('cold frame sha256 len write failed: ${err}') }
+	if kv_bytes.len > 0 {
+		h.write(kv_bytes) or { panic('cold frame sha256 kv write failed: ${err}') }
+	}
+	if index_bytes.len > 0 {
+		h.write(index_bytes) or { panic('cold frame sha256 idx write failed: ${err}') }
+	}
+	if recurrent_bytes.len > 0 {
+		h.write(recurrent_bytes) or { panic('cold frame sha256 rec write failed: ${err}') }
+	}
+	digest := h.sum([]u8{})
+	mut out := [32]u8{}
+	for i := 0; i < 32 && i < digest.len; i++ {
+		out[i] = digest[i]
+	}
+	return out
+}
+
+// put_radix_cold_frame serializes a 160-byte SHA-256-bound cold-node frame header
+// together with its KV, index, and recurrent payloads into HostChatsPool.
+pub fn (mut p HostChatsPool) put_radix_cold_frame(chat_id string, rt &RadixTree, node_idx int, page_tokens u32, kv_bytes []u8, index_bytes []u8, recurrent_bytes []u8) ! {
+	payload_sha := compute_cold_frame_payload_sha256(kv_bytes, index_bytes, recurrent_bytes)
+	hdr := rt.export_node_frame_header(node_idx, page_tokens, u64(kv_bytes.len),
+		u64(index_bytes.len), u64(recurrent_bytes.len), payload_sha)!
+	mut packed_state := []u8{len: radix_frame_header_bytes + kv_bytes.len + recurrent_bytes.len}
+	for i := 0; i < radix_frame_header_bytes; i++ {
+		packed_state[i] = hdr[i]
+	}
+	if kv_bytes.len > 0 {
+		unsafe {
+			C.memcpy(voidptr(u64(packed_state.data) + u64(radix_frame_header_bytes)),
+				kv_bytes.data, kv_bytes.len)
+		}
+	}
+	if recurrent_bytes.len > 0 {
+		rec_off := u64(radix_frame_header_bytes + kv_bytes.len)
+		unsafe {
+			C.memcpy(voidptr(u64(packed_state.data) + rec_off), recurrent_bytes.data,
+				recurrent_bytes.len)
+		}
+	}
+	p.put_chat(chat_id, packed_state, index_bytes)!
+}
+
+// get_radix_cold_frame restores and verifies a 160-byte cold-node frame against
+// rt's live node key chain and payload SHA-256 digest (fail-closed on any tampering).
+pub fn (mut p HostChatsPool) get_radix_cold_frame(chat_id string, rt &RadixTree, node_idx int) !ColdPrefixFramePayload {
+	snap := p.chats[chat_id] or {
+		p.misses++
+		return error('get_radix_cold_frame: missing chat_id ${chat_id}')
+	}
+	if snap.gdn_state_bytes.len < radix_frame_header_bytes {
+		return error('get_radix_cold_frame: short cold frame (${snap.gdn_state_bytes.len} < ${radix_frame_header_bytes})')
+	}
+	hdr := rt.validate_node_frame_header(node_idx, snap.gdn_state_bytes[..radix_frame_header_bytes])!
+	state_body := snap.gdn_state_bytes.len - radix_frame_header_bytes
+	if hdr.kv_bytes > u64(state_body) || hdr.recurrent_bytes != u64(state_body) - hdr.kv_bytes {
+		return error('get_radix_cold_frame: state payload length mismatch for chat_id ${chat_id}')
+	}
+	if hdr.index_bytes != u64(snap.indexer_bytes.len) {
+		return error('get_radix_cold_frame: index payload length mismatch for chat_id ${chat_id}')
+	}
+	kv_end := radix_frame_header_bytes + int(hdr.kv_bytes)
+	kv_out := snap.gdn_state_bytes[radix_frame_header_bytes..kv_end].clone()
+	rec_out := snap.gdn_state_bytes[kv_end..].clone()
+	idx_out := snap.indexer_bytes.clone()
+	got_sha := compute_cold_frame_payload_sha256(kv_out, idx_out, rec_out)
+	if got_sha != hdr.payload_sha256 {
+		return error('get_radix_cold_frame: payload SHA-256 mismatch for chat_id ${chat_id}')
+	}
+	p.tick++
+	p.hits++
+	p.chats[chat_id] = ChatStateSnapshot{
+		...snap
+		last_access: p.tick
+	}
+	return ColdPrefixFramePayload{
+		header:          hdr
+		kv_bytes:        kv_out
+		index_bytes:     idx_out
+		recurrent_bytes: rec_out
+	}
 }
 
 // merge_split_kv_partials combines two (output, logsumexp) attention partials

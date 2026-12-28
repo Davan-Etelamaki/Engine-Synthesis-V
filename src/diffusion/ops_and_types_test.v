@@ -27,8 +27,9 @@ fn ops_append_f32_le(mut dst []u8, vals []f32) {
 	}
 }
 
-fn expect_err(res_ok bool, label string) {
+fn expect_err(res_ok bool, label string) bool {
 	assert !res_ok, 'expected error for ${label}'
+	return !res_ok
 }
 
 fn test_dit_ops_validation() {
@@ -47,165 +48,215 @@ fn test_dit_ops_validation() {
 	inf_f32 := f32(math.inf(1))
 
 	// adaln_modulate_bf16
+	mut rejected_cases := 0
 	mut ok := true
 	adaln_modulate_bf16(nil_ptr, p, p, p, 4, 8, 1e-5, stream) or { ok = false }
-	expect_err(ok, 'adaln nil x')
+	assert expect_err(ok, 'adaln nil x')
+	rejected_cases++
 	ok = true
 	adaln_modulate_bf16(p, p, p, p, 0, 8, 1e-5, stream) or { ok = false }
-	expect_err(ok, 'adaln rows=0')
+	assert expect_err(ok, 'adaln rows=0')
+	rejected_cases++
 	ok = true
 	adaln_modulate_bf16(p, p, p, p, 4, -1, 1e-5, stream) or { ok = false }
-	expect_err(ok, 'adaln dim<0')
+	assert expect_err(ok, 'adaln dim<0')
+	rejected_cases++
 	ok = true
 	adaln_modulate_bf16(p, p, p, p, 4, 8, 0.0, stream) or { ok = false }
-	expect_err(ok, 'adaln eps=0')
+	assert expect_err(ok, 'adaln eps=0')
+	rejected_cases++
 	ok = true
 	adaln_modulate_bf16(p, p, p, p, 4, 8, nan_f32, stream) or { ok = false }
-	expect_err(ok, 'adaln eps=NaN')
+	assert expect_err(ok, 'adaln eps=NaN')
+	rejected_cases++
 
 	// gated_residual_bf16
 	ok = true
 	gated_residual_bf16(nil_ptr, p, p, p, 4, 8, stream) or { ok = false }
-	expect_err(ok, 'gated_residual nil residual')
+	assert expect_err(ok, 'gated_residual nil residual')
+	rejected_cases++
 	ok = true
 	gated_residual_bf16(p, p, p, p, 0, 8, stream) or { ok = false }
-	expect_err(ok, 'gated_residual rows=0')
+	assert expect_err(ok, 'gated_residual rows=0')
+	rejected_cases++
 	ok = true
 	gated_residual_bf16(p, p, p, p, 4, 0, stream) or { ok = false }
-	expect_err(ok, 'gated_residual dim=0')
+	assert expect_err(ok, 'gated_residual dim=0')
+	rejected_cases++
 
 	// mrope_3d_bf16
 	ok = true
 	mrope_3d_bf16(nil_ptr, pi, 4, 2, 16, 4, 6, 6, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope nil qk')
+	assert expect_err(ok, 'mrope nil qk')
+	rejected_cases++
 	ok = true
 	mrope_3d_bf16(p, nil_int, 4, 2, 16, 4, 6, 6, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope nil pos')
+	assert expect_err(ok, 'mrope nil pos')
+	rejected_cases++
 	ok = true
 	mrope_3d_bf16(p, pi, 4, 2, 15, 4, 6, 5, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope odd head_dim')
+	assert expect_err(ok, 'mrope odd head_dim')
+	rejected_cases++
 	ok = true
 	mrope_3d_bf16(p, pi, 4, 2, 16, 3, 7, 6, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope odd axis dim')
+	assert expect_err(ok, 'mrope odd axis dim')
+	rejected_cases++
 	ok = true
 	mrope_3d_bf16(p, pi, 4, 2, 16, 4, 4, 4, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope axis sum mismatch')
+	assert expect_err(ok, 'mrope axis sum mismatch')
+	rejected_cases++
 	ok = true
 	mrope_3d_bf16(p, pi, 4, 2, 16, 4, 6, 6, inf_f32, stream) or { ok = false }
-	expect_err(ok, 'mrope inf theta')
+	assert expect_err(ok, 'mrope inf theta')
+	rejected_cases++
 
 	// mrope_4d_bf16
 	ok = true
 	mrope_4d_bf16(nil_ptr, pi, 4, 2, 16, 4, 4, 4, 4, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d nil qk')
+	assert expect_err(ok, 'mrope_4d nil qk')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, nil_int, 4, 2, 16, 4, 4, 4, 4, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d nil pos')
+	assert expect_err(ok, 'mrope_4d nil pos')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, pi, 4, 2, 15, 4, 4, 4, 3, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d odd head_dim')
+	assert expect_err(ok, 'mrope_4d odd head_dim')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, pi, 4, 2, 16, 3, 5, 4, 4, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d odd axis dim')
+	assert expect_err(ok, 'mrope_4d odd axis dim')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, pi, 4, 2, 16, 4, 4, 4, 2, 10000.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d axis sum mismatch')
+	assert expect_err(ok, 'mrope_4d axis sum mismatch')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, pi, 4, 2, 16, 4, 4, 4, 4, -1.0, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d negative theta')
+	assert expect_err(ok, 'mrope_4d negative theta')
+	rejected_cases++
 	ok = true
 	mrope_4d_bf16(p, pi, 4, 2, 16, 4, 4, 4, 4, inf_f32, stream) or { ok = false }
-	expect_err(ok, 'mrope_4d inf theta')
+	assert expect_err(ok, 'mrope_4d inf theta')
+	rejected_cases++
 
 	// cast_bf16_f16
 	ok = true
 	cast_bf16_f16(nil_ptr, p, 8, 0, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 nil src')
+	assert expect_err(ok, 'cast_bf16_f16 nil src')
+	rejected_cases++
 	ok = true
 	cast_bf16_f16(p, nil_ptr, 8, 1, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 nil dst')
+	assert expect_err(ok, 'cast_bf16_f16 nil dst')
+	rejected_cases++
 	ok = true
 	cast_bf16_f16(p, p, 0, 0, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 n=0')
+	assert expect_err(ok, 'cast_bf16_f16 n=0')
+	rejected_cases++
 	ok = true
 	cast_bf16_f16(p, p, -4, 1, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 n<0')
+	assert expect_err(ok, 'cast_bf16_f16 n<0')
+	rejected_cases++
 	ok = true
 	cast_bf16_f16(p, p, 8, 2, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 invalid dir=2')
+	assert expect_err(ok, 'cast_bf16_f16 invalid dir=2')
+	rejected_cases++
 	ok = true
 	cast_bf16_f16(p, p, 8, -1, stream) or { ok = false }
-	expect_err(ok, 'cast_bf16_f16 invalid dir=-1')
+	assert expect_err(ok, 'cast_bf16_f16 invalid dir=-1')
+	rejected_cases++
 
 	// causal_mmdit_sdpa_bf16
 	ok = true
 	causal_mmdit_sdpa_bf16(nil_ptr, p, p, p, 4, 4, 2, 16, 0, 0.25, stream) or { ok = false }
-	expect_err(ok, 'sdpa nil q')
+	assert expect_err(ok, 'sdpa nil q')
+	rejected_cases++
 	ok = true
 	causal_mmdit_sdpa_bf16(p, p, p, p, 8, 4, 2, 16, 0, 0.25, stream) or { ok = false }
-	expect_err(ok, 'sdpa kv_len<q_len')
+	assert expect_err(ok, 'sdpa kv_len<q_len')
+	rejected_cases++
 	ok = true
 	causal_mmdit_sdpa_bf16(p, p, p, p, 4, 4, 2, 300, 0, 0.25, stream) or { ok = false }
-	expect_err(ok, 'sdpa head_dim>256')
+	assert expect_err(ok, 'sdpa head_dim>256')
+	rejected_cases++
 	ok = true
 	causal_mmdit_sdpa_bf16(p, p, p, p, 4, 4, 2, 16, 5, 0.25, stream) or { ok = false }
-	expect_err(ok, 'sdpa causal_prefix>kv_len')
+	assert expect_err(ok, 'sdpa causal_prefix>kv_len')
+	rejected_cases++
 	ok = true
 	causal_mmdit_sdpa_bf16(p, p, p, p, 4, 4, 2, 16, 0, 0.0, stream) or { ok = false }
-	expect_err(ok, 'sdpa sm_scale=0')
+	assert expect_err(ok, 'sdpa sm_scale=0')
+	rejected_cases++
 
 	// lora_apply_bf16
 	ok = true
 	lora_apply_bf16(nil_ptr, p, p, p, pf, 4, 8, 8, 4, 1.0, stream) or { ok = false }
-	expect_err(ok, 'lora_apply nil x')
+	assert expect_err(ok, 'lora_apply nil x')
+	rejected_cases++
 	ok = true
 	lora_apply_bf16(p, p, p, p, nil_f32, 4, 8, 8, 4, 1.0, stream) or { ok = false }
-	expect_err(ok, 'lora_apply nil tmp_rank')
+	assert expect_err(ok, 'lora_apply nil tmp_rank')
+	rejected_cases++
 	ok = true
 	lora_apply_bf16(p, p, p, p, pf, 4, 8, 8, 0, 1.0, stream) or { ok = false }
-	expect_err(ok, 'lora_apply rank=0')
+	assert expect_err(ok, 'lora_apply rank=0')
+	rejected_cases++
 	ok = true
 	lora_apply_bf16(p, p, p, p, pf, 4, 8, 8, 4, nan_f32, stream) or { ok = false }
-	expect_err(ok, 'lora_apply scale=NaN')
+	assert expect_err(ok, 'lora_apply scale=NaN')
+	rejected_cases++
 
 	// cfg_combine_f32
 	ok = true
 	cfg_combine_f32(nil_f32, pf, pf, 16, 3.5, 0.0, stream) or { ok = false }
-	expect_err(ok, 'cfg_combine nil uncond')
+	assert expect_err(ok, 'cfg_combine nil uncond')
+	rejected_cases++
 	ok = true
 	cfg_combine_f32(pf, pf, pf, 0, 3.5, 0.0, stream) or { ok = false }
-	expect_err(ok, 'cfg_combine n=0')
+	assert expect_err(ok, 'cfg_combine n=0')
+	rejected_cases++
 	ok = true
 	cfg_combine_f32(pf, pf, pf, 16, inf_f32, 0.0, stream) or { ok = false }
-	expect_err(ok, 'cfg_combine inf guidance')
+	assert expect_err(ok, 'cfg_combine inf guidance')
+	rejected_cases++
 	ok = true
 	cfg_combine_f32(pf, pf, pf, 16, 3.5, 1.5, stream) or { ok = false }
-	expect_err(ok, 'cfg_combine rescale_phi>1')
+	assert expect_err(ok, 'cfg_combine rescale_phi>1')
+	rejected_cases++
 
 	// flow_euler_step_f32
 	ok = true
 	flow_euler_step_f32(nil_f32, pf, pf, 16, -0.1, stream) or { ok = false }
-	expect_err(ok, 'flow_euler nil x')
+	assert expect_err(ok, 'flow_euler nil x')
+	rejected_cases++
 	ok = true
 	flow_euler_step_f32(pf, pf, pf, 0, -0.1, stream) or { ok = false }
-	expect_err(ok, 'flow_euler n=0')
+	assert expect_err(ok, 'flow_euler n=0')
+	rejected_cases++
 	ok = true
 	flow_euler_step_f32(pf, pf, pf, 16, nan_f32, stream) or { ok = false }
-	expect_err(ok, 'flow_euler dt=NaN')
+	assert expect_err(ok, 'flow_euler dt=NaN')
+	rejected_cases++
 
 	// dpmpp_2m_step_f32
 	ok = true
 	dpmpp_2m_step_f32(nil_f32, pf, pf, pf, 16, 0.9, -0.1, 0.0, stream) or { ok = false }
-	expect_err(ok, 'dpmpp_2m nil x')
+	assert expect_err(ok, 'dpmpp_2m nil x')
+	rejected_cases++
 	ok = true
 	dpmpp_2m_step_f32(pf, pf, nil_f32, pf, 16, 0.9, -0.1, 0.05, stream) or { ok = false }
-	expect_err(ok, 'dpmpp_2m nil d_prev with nonzero c_prev')
+	assert expect_err(ok, 'dpmpp_2m nil d_prev with nonzero c_prev')
+	rejected_cases++
 	ok = true
 	dpmpp_2m_step_f32(pf, pf, pf, pf, 0, 0.9, -0.1, 0.0, stream) or { ok = false }
-	expect_err(ok, 'dpmpp_2m n=0')
+	assert expect_err(ok, 'dpmpp_2m n=0')
+	rejected_cases++
 	ok = true
 	dpmpp_2m_step_f32(pf, pf, pf, pf, 16, inf_f32, -0.1, 0.0, stream) or { ok = false }
-	expect_err(ok, 'dpmpp_2m inf coeff')
+	assert expect_err(ok, 'dpmpp_2m inf coeff')
+	rejected_cases++
+
+	assert rejected_cases == 47
 }
 
 fn test_vae_ops_validation() {

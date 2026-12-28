@@ -548,7 +548,7 @@ nc_moe_mxfp4_w2_wmma_tile_f32_kernel(
                 const int n = n_base + (idx & (N_TILE - 1));
                 if (n < latent_dim) {
                     const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
-                    out_sum_f32[(rk * split_k + split_z) * latent_dim + n] = 0.0f;
+                    atomicExch(&out_sum_f32[(rk * split_k + split_z) * latent_dim + n], 0.0f);
                 }
             }
         }

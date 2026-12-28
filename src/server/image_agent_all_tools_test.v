@@ -536,6 +536,8 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		s_restore.mu.@lock()
 		s_restore.engine = old_eng
 		s_restore.enabled = old_enabled
+		update_image_health_snapshot_locked(s_restore)
+		update_image_catalog_snapshot_locked(s_restore)
 		s_restore.mu.unlock()
 	}
 
@@ -1034,18 +1036,20 @@ fn test_agent_skills_tools_coverage() {
 	ss_srv := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
 		'{"id":"cov_srv_sk","title":"Cov Server","summary":"Test","body":"Body.","scope":"server"}',
 		epoch, 'req-sk-ss-srv', mut nil_ctx)
-	assert ss_srv.ok && load_server_agent_skills().len == 1
+	assert !ss_srv.ok && ss_srv.error_code == 'forbidden_skill_scope'
+	assert load_server_agent_skills().len == 0
 	record_tool_cov(trace_path, 'save_skill')
 
-	// 18. delete_skill (session + server + readonly base deny)
+	// 18. delete_skill (session + server deny + readonly base deny)
 	ds_sess := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
 		'{"id":"cov_sess_sk","scope":"session"}', epoch, 'req-sk-ds-sess', mut nil_ctx)
 	assert ds_sess.ok && ds_sess.ui_action_json.contains('"action":"delete_skill"')
 	ds_srv := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
 		'{"id":"cov_srv_sk","scope":"server"}', epoch, 'req-sk-ds-srv', mut nil_ctx)
-	assert ds_srv.ok && load_server_agent_skills().len == 0
+	assert !ds_srv.ok && ds_srv.error_code == 'forbidden_skill_scope'
+	assert load_server_agent_skills().len == 0
 	ds_base := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
-		'{"id":"localized_masked_inpaint","scope":"server"}', epoch, 'req-sk-ds-base', mut
+		'{"id":"localized_masked_inpaint","scope":"session"}', epoch, 'req-sk-ds-base', mut
 		nil_ctx)
 	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
 	record_tool_cov(trace_path, 'delete_skill')
@@ -1185,6 +1189,7 @@ fn test_followup_turn_attaches_both_original_and_latest_canvas() {
 	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-model' })
 	mut pt := kv.new_page_table(32, 256, true, true)
 	mut h := new_handler(mut cs, mut pt, ServerOptions{})
+	defer { h.close_resources() }
 	req_json := '{"session_id":"ctx_followup_1","user_reply":"Adjust contrast vs original","original_image_b64":"${orig_b64}","image_b64":"${edit_b64}","max_turns":1}'
 	req_map := decode_json_object(req_json) or { panic(err) }
 

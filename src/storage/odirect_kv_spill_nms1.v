@@ -197,23 +197,29 @@ pub fn open_unlinked_kv_spill_store(cfg UnlinkedKvSpillConfig) !&UnlinkedKvSpill
 	mut using_direct := false
 	pid := os.getpid()
 	for attempt := 0; attempt < 32; attempt++ {
-		path := os.join_path(cfg.dir, '.es_kv_spill_unlinked_${pid}_${attempt}.bin')
-		fd = C.open(&char(path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_o_direct, u32(0o600))
+		path := os.join_path(cfg.dir, '.es_kv_spill_unlinked_${pid}_${random_hex_12()}_${attempt}.bin')
+		fd = C.open(&char(path.str),
+			C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
 		if fd >= 0 {
 			using_direct = true
 			if C.unlink(&char(path.str)) != 0 {
-				_ = C.close(fd)
+				if C.close(fd) != 0 {
+					eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${C.errno})')
+				}
 				return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${C.errno})')
 			}
 			break
 		}
 		// Retry without O_DIRECT if filesystem does not support direct I/O (e.g. tmpfs).
 		if C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP {
-			fd = C.open(&char(path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL, u32(0o600))
+			fd = C.open(&char(path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+				u32(0o600))
 			if fd >= 0 {
 				using_direct = false
 				if C.unlink(&char(path.str)) != 0 {
-					_ = C.close(fd)
+					if C.close(fd) != 0 {
+						eprintln('[odirect_kv_spill] WARN: close failed after unlink error for ${path} (errno=${C.errno})')
+					}
 					return error('open_unlinked_kv_spill_store: unlink failed for ${path} (errno=${C.errno})')
 				}
 				break
@@ -309,6 +315,9 @@ pub fn (mut s UnlinkedKvSpillStore) spill_prefix_layers(prefix_id u64, layers []
 			return error('spill_prefix_layers: short pwrite at offset ${file_off + written} (${nw}/${chunk})')
 		}
 		written += u64(nw)
+	}
+	if !s.using_o_direct {
+		advise_dontneed(s.fd, i64(file_off), i64(aligned_total), 'unlinked_kv_spill')
 	}
 	s.next_offset = file_off + aligned_total
 	handle := KvSpillPrefixHandle{
@@ -568,33 +577,39 @@ pub fn write_cold_session_ckpt_atomic(path string, spec ColdSessionCkptSpec, tok
 	if parent.len > 0 && !os.is_dir(parent) {
 		os.mkdir_all(parent)!
 	}
-	tmp_path := '${path}.tmp.${os.getpid()}'
-	os.rm(tmp_path) or {}
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
+	tmp_path := unique_temp_path(path)
+	fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		u32(0o600))
 	if fd < 0 {
 		return error('write_cold_session_ckpt_atomic: open failed for ${tmp_path} (errno=${C.errno})')
 	}
 	wn := pwrite_all(fd, full.data, full.len, 0)
 	if wn != full.len {
-		_ = C.close(fd)
-		os.rm(tmp_path) or {}
+		if C.close(fd) != 0 {
+			eprintln('[odirect_kv_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
 		return error('write_cold_session_ckpt_atomic: short write ${wn}/${full.len} on ${tmp_path}')
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
-	if fs_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('write_cold_session_ckpt_atomic: fsync failed on ${tmp_path} (errno=${C.errno})')
+	full_sha := sha256_bytes32(full)
+	verify_cold_readback_sha256(fd, u64(full.len), full_sha, false, 'cold_session_ckpt_tmp') or {
+		if C.close(fd) != 0 {
+			eprintln('[odirect_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
+		return error('write_cold_session_ckpt_atomic: ${err}')
 	}
+	cl_rc := C.close(fd)
 	if cl_rc != 0 {
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
 		return error('write_cold_session_ckpt_atomic: close failed on ${tmp_path} (errno=${C.errno})')
 	}
-	if C.rename(&char(tmp_path.str), &char(path.str)) != 0 {
-		os.rm(tmp_path) or {}
-		return error('write_cold_session_ckpt_atomic: atomic rename failed ${tmp_path} -> ${path} (errno=${C.errno})')
+	atomic_install_or_exchange_file(tmp_path, path, 'cold_session_ckpt_tmp') or {
+		if os.exists(tmp_path) {
+			remove_tmp_checked(tmp_path, 'cold_session_ckpt_tmp')
+		}
+		return error('write_cold_session_ckpt_atomic: ${err}')
 	}
-	fsync_parent_dir(parent)!
 	return ColdSessionCkptMeta{
 		spec:          spec
 		elem_count:    elem_count
@@ -607,7 +622,7 @@ pub fn write_cold_session_ckpt_atomic(path string, spec ColdSessionCkptSpec, tok
 // Reads and validates the fixed 36-byte checkpoint header dimensions and RoPE
 // layout so boot restore does not hardcode head_dim or tensor shape.
 fn read_cold_session_ckpt_header_spec(path string) !ColdSessionCkptSpec {
-	mut fd := C.open(&char(path.str), C.O_RDONLY, u32(0))
+	mut fd := C.open(&char(path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
 	if fd < 0 {
 		return error('read_cold_session_ckpt_header_spec: open failed for ${path}')
 	}
@@ -652,7 +667,7 @@ pub fn read_cold_session_ckpt_verified(path string, expected ColdSessionCkptSpec
 	if expected.max_decode_count == 0 {
 		return error('read_cold_session_ckpt_verified: expected.max_decode_count must be positive')
 	}
-	raw := os.read_bytes(path)!
+	raw := read_bytes_safe_nofollow(path)!
 	raw_len := u64(raw.len)
 	if raw_len < u64(cold_ckpt_min_header_bytes) {
 		return error('read_cold_session_ckpt_verified: file truncated (${raw.len} B)')

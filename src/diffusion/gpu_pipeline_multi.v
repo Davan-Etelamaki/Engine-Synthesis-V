@@ -12,10 +12,10 @@ pub mut:
 	arch               DiffusionArch
 	model_path         string
 	te_dir             string
-	backbone_weights   GpuModelWeights
-	te_weights         GpuModelWeights
-	te2_weights        GpuModelWeights
-	vae_weights        GpuModelWeights
+	backbone_weights   &GpuModelWeights = unsafe { nil }
+	te_weights         &GpuModelWeights = unsafe { nil }
+	te2_weights        &GpuModelWeights = unsafe { nil }
+	vae_weights        &GpuModelWeights = unsafe { nil }
 	controlnet_weights &GpuModelWeights = unsafe { nil }
 	stream             cuda.Stream
 	has_stream         bool
@@ -247,7 +247,8 @@ fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch Diffu
 		}
 	}
 	if os.is_file(resolved) {
-		rt.backbone_weights = load_gpu_singlefile_weights(resolved, rt.stream)!
+		mut bb_w := load_gpu_singlefile_weights(resolved, rt.stream)!
+		rt.backbone_weights = box_gpu_weights(mut bb_w)
 		if rt.backbone_weights.arch != arch {
 			return error('load_gpu_multi_runtime: checkpoint arch ${rt.backbone_weights.arch.str()} != ${arch.str()}')
 		}
@@ -259,7 +260,8 @@ fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch Diffu
 			_ = strip_diffusion_model_prefix(mut rt.backbone_weights)!
 		}
 	} else {
-		rt.backbone_weights = load_gpu_component_weights(resolved, arch, rt.stream, true)!
+		mut bb_w := load_gpu_component_weights(resolved, arch, rt.stream, true)!
+		rt.backbone_weights = box_gpu_weights(mut bb_w)
 		if arch == .flux1 || arch == .flux2 {
 			_ = strip_diffusion_model_prefix(mut rt.backbone_weights)!
 		}
@@ -275,7 +277,8 @@ fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch Diffu
 		rt.has_clip_bpe = true
 	}
 	if rt.te_dir.len > 0 {
-		rt.te_weights = load_gpu_component_weights(rt.te_dir, arch, rt.stream, true)!
+		mut te_w := load_gpu_component_weights(rt.te_dir, arch, rt.stream, true)!
+		rt.te_weights = box_gpu_weights(mut te_w)
 	}
 	root_dir := model_path.trim_space()
 	if os.is_dir(root_dir) {
@@ -284,7 +287,8 @@ fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch Diffu
 			if !dir_has_te_component_files(te2_dir) {
 				return error('load_gpu_multi_runtime: flux1 requires text_encoder_2 weights in ${te2_dir}')
 			}
-			rt.te2_weights = load_gpu_component_weights(te2_dir, arch, rt.stream, true)!
+			mut te2_w := load_gpu_component_weights(te2_dir, arch, rt.stream, true)!
+			rt.te2_weights = box_gpu_weights(mut te2_w)
 			t5_tok, has_t5 := try_load_multi_t5_unigram(root_dir)
 			if has_t5 {
 				rt.t5_tok = t5_tok
@@ -309,14 +313,13 @@ fn load_gpu_multi_runtime(model_path string, text_encoder_dir string, arch Diffu
 		}
 		vae_dir := find_optional_subdir(root_dir, resolved, 'vae')
 		if vae_dir.len > 0 {
-			rt.vae_weights = load_gpu_component_weights(vae_dir, arch, rt.stream, true)!
+			mut vae_w := load_gpu_component_weights(vae_dir, arch, rt.stream, true)!
+			rt.vae_weights = box_gpu_weights(mut vae_w)
 		}
 		cn_dir := find_optional_subdir(root_dir, resolved, 'controlnet')
 		if cn_dir.len > 0 {
-			cn_w := load_gpu_component_weights(cn_dir, arch, rt.stream, true)!
-			rt.controlnet_weights = &GpuModelWeights{
-				...cn_w
-			}
+			mut cn_w := load_gpu_component_weights(cn_dir, arch, rt.stream, true)!
+			rt.controlnet_weights = box_gpu_weights(mut cn_w)
 		}
 	}
 	committed = true
@@ -330,15 +333,11 @@ pub fn (mut rt GpuMultiArchRuntime) free() {
 		sync_stream_log(rt.stream, 'GpuMultiArchRuntime.free')
 	}
 	rt.fwd_arena.free_all()
-	free_gpu_weights(mut rt.backbone_weights)
-	free_gpu_weights(mut rt.te_weights)
-	free_gpu_weights(mut rt.te2_weights)
-	free_gpu_weights(mut rt.vae_weights)
-	if rt.controlnet_weights != unsafe { nil } {
-		mut cn := unsafe { rt.controlnet_weights }
-		free_gpu_weights(mut cn)
-		rt.controlnet_weights = unsafe { nil }
-	}
+	rt.backbone_weights = unsafe { free_gpu_weights_slot(rt.backbone_weights) }
+	rt.te_weights = unsafe { free_gpu_weights_slot(rt.te_weights) }
+	rt.te2_weights = unsafe { free_gpu_weights_slot(rt.te2_weights) }
+	rt.vae_weights = unsafe { free_gpu_weights_slot(rt.vae_weights) }
+	rt.controlnet_weights = unsafe { free_gpu_weights_slot(rt.controlnet_weights) }
 	if rt.d_nonfinite != unsafe { nil } {
 		cuda.free_device(rt.d_nonfinite)
 		rt.d_nonfinite = unsafe { nil }
@@ -390,16 +389,6 @@ fn resolve_clip_l_prefix(gen_cfg_prefix string, te_weights &GpuModelWeights, use
 	return ''
 }
 
-// generate_gpu runs a stateless full-graph end-to-end GPU generation pass for
-// the loaded architecture. Fails fast if required TE, VAE, or ControlNet weights
-// or tokenized prompt IDs are absent; zero synthetic weights or shortcuts.
-fn (mut rt GpuMultiArchRuntime) generate_gpu(plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras []GpuLoraAdapter, emb_patch &PromptEmbeddingPatch) !EncodedImage {
-	return rt.generate_gpu_full(plan, seed, init_image, mask, control_maps, emb_patch,
-		&GpuMultiArchGenerateConfig{
-			loras_flat: loras
-		})
-}
-
 // generate_gpu_full executes the 100% device-resident full-graph denoising loop
 // for flux3_klein, flux1, flux2, sd35, sdxl, or sd15 using Lane D1/D2 real kernels.
 pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, emb_patch &PromptEmbeddingPatch, gen_cfg &GpuMultiArchGenerateConfig) !EncodedImage {
@@ -430,16 +419,18 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 		}
 	}
 	multi_validate_plan_features(rt.arch, plan, plan.guidance_mode == .pag && plan.pag_scale != 0.0)!
-	validate_loaded_quant_mode(plan.quant_mode, &rt.backbone_weights, rt.arch)!
-	has_bundled_te := 'clip_l.text_model.embeddings.token_embedding.weight' in rt.backbone_weights.dense_tensors
-	has_bundled_vae := 'decoder.conv_in.weight' in rt.backbone_weights.dense_tensors
-	if !multi_has_weights(&rt.backbone_weights) {
+	validate_loaded_quant_mode(plan.quant_mode, rt.backbone_weights, rt.arch)!
+	has_bundled_te := rt.backbone_weights != unsafe { nil }
+		&& 'clip_l.text_model.embeddings.token_embedding.weight' in rt.backbone_weights.dense_tensors
+	has_bundled_vae := rt.backbone_weights != unsafe { nil }
+		&& 'decoder.conv_in.weight' in rt.backbone_weights.dense_tensors
+	if !multi_has_weights(rt.backbone_weights) {
 		return error('generate_gpu: backbone weights are required for ${rt.arch.str()}')
 	}
-	if !multi_has_weights(&rt.te_weights) && !has_bundled_te {
+	if !multi_has_weights(rt.te_weights) && !has_bundled_te {
 		return error('generate_gpu: text-encoder weights are required for ${rt.arch.str()}')
 	}
-	if !multi_has_weights(&rt.vae_weights) && !has_bundled_vae {
+	if !multi_has_weights(rt.vae_weights) && !has_bundled_vae {
 		return error('generate_gpu: VAE weights are required for ${rt.arch.str()}')
 	}
 
@@ -544,8 +535,8 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 	}
 	mut pos_ctx_len := 0
 	mut neg_ctx_len := 0
-	mut use_bundled_te := !multi_has_weights(&rt.te_weights) && has_bundled_te
-	clip_l_pfx := resolve_clip_l_prefix(gen_cfg.clip_prefix, &rt.te_weights, use_bundled_te)
+	mut use_bundled_te := !multi_has_weights(rt.te_weights) && has_bundled_te
+	clip_l_pfx := resolve_clip_l_prefix(gen_cfg.clip_prefix, rt.te_weights, use_bundled_te)
 
 	if pos_clip_ids.len > 0 {
 		use_penult := rt.arch == .sdxl || rt.arch == .sd35
@@ -641,7 +632,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 	}
 	if pos_t5_ids.len > 0 {
 		t5_cfg := gen_cfg.t5_cfg or { t5_xxl_config() }
-		mut t5_pos_buf := if multi_has_weights(&rt.te2_weights) {
+		mut t5_pos_buf := if multi_has_weights(rt.te2_weights) {
 			gpu_t5_encode_prompt(mut rt.te2_weights, &t5_cfg, pos_t5_ids, emb_patch,
 				gen_cfg.t5_prefix, d_nf, rt.stream)!
 		} else {
@@ -654,7 +645,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 			if neg_t5_ids.len == 0 {
 				return error('generate_gpu: cfg_scale!=1.0 requires neg_t5_ids')
 			}
-			mut t5_neg_buf := if multi_has_weights(&rt.te2_weights) {
+			mut t5_neg_buf := if multi_has_weights(rt.te2_weights) {
 				gpu_t5_encode_prompt(mut rt.te2_weights, &t5_cfg, neg_t5_ids,
 					&PromptEmbeddingPatch{}, gen_cfg.t5_prefix, d_nf, rt.stream)!
 			} else {
@@ -710,7 +701,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 				neg_ctx_buf = nt_buf
 				neg_ctx_len = nt_seq
 			}
-		} else if multi_has_weights(&rt.te_weights) && rt.has_qwen_te_cfg {
+		} else if multi_has_weights(rt.te_weights) && rt.has_qwen_te_cfg {
 			mut q_pos_ids := gen_cfg.pos_qwen_ids.clone()
 			mut q_pos_drop := 0
 			mut q_pos_res := []int{}
@@ -760,7 +751,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 	needs_prompt_cache := plan.regional_zones.len > 0 || plan.prompt_schedule.len > 0
 		|| (plan.prompt.contains('[') && plan.prompt.contains(']'))
 	if needs_prompt_cache && rt.arch == .flux3_klein && gen_cfg.qwen3_te != unsafe { nil }
-		&& (!multi_has_weights(&rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok) {
+		&& (!multi_has_weights(rt.te_weights) || !rt.has_qwen_te_cfg || !rt.has_qwen_tok) {
 		return error('generate_gpu: prompt_schedule/regional_zones with qwen3_te require loaded rt.te_weights, qwen_te_cfg, and qwen_tok')
 	}
 	mut prompt_cache := MultiArchPromptCache{}
@@ -811,7 +802,7 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan &WorkflowPlan, seed i
 	defer {
 		rt.fwd_arena.reset_and_trim(rt.stream)
 	}
-	use_bundled_vae := !multi_has_weights(&rt.vae_weights) && has_bundled_vae
+	use_bundled_vae := !multi_has_weights(rt.vae_weights) && has_bundled_vae
 
 	mut prev_stage_w := 0
 	mut prev_stage_h := 0

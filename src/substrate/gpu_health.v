@@ -189,6 +189,20 @@ pub fn new_gpu_health_probe(interval_s int, stall_timeout_s int, exit_on_dead bo
 	}
 }
 
+// update_config atomically updates hot-reloadable probe settings on the live
+// GpuHealthProbe without replacing the pointer or resetting health state.
+pub fn (mut p GpuHealthProbe) update_config(interval_s int, stall_timeout_s int, exit_on_dead bool) {
+	eff_interval := if interval_s > 0 { interval_s } else { 5 }
+	eff_stall := if stall_timeout_s >= 0 { stall_timeout_s } else { 0 }
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	p.interval_s = eff_interval
+	p.stall_timeout_s = eff_stall
+	p.exit_on_dead = exit_on_dead
+}
+
 pub fn (mut p GpuHealthProbe) record_activity() {
 	p.set_activity_ns(time.now().unix_nano())
 	p.mu.@lock()
@@ -213,7 +227,11 @@ pub fn (mut p GpuHealthProbe) set_active_requests(n int) {
 	defer {
 		p.mu.unlock()
 	}
-	p.active_requests = if n < 0 { 0 } else { n }
+	next := if n < 0 { 0 } else { n }
+	if p.active_requests == 0 && next > 0 {
+		p.last_activity_ns = time.now().unix_nano()
+	}
+	p.active_requests = next
 }
 
 fn (mut p GpuHealthProbe) log_fault_locked(kind string, rc int, detail string, action string) {

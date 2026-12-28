@@ -9,7 +9,7 @@ import diffusion
 import json2
 import os
 
-fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn wire_format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
 	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
@@ -77,7 +77,7 @@ fn wc_build_rich_plan_raw() string {
 fn wc_emit_rich_server_plan() map[string]json2.Any {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
-	out := format_prompt_assist_response_ex('plan_edit', wc_build_rich_plan_raw(), 'portrait', '',
+	out := wire_format_prompt_assist_response_ex('plan_edit', wc_build_rich_plan_raw(), 'portrait', '',
 		ctx, PromptAssistReviewCtx{})
 	m := (json2.decode[json2.Any](out) or { panic('server output invalid JSON: ${err}') }).as_map()
 	assert (m['ok'] or { panic('missing ok') }).bool() == true
@@ -335,7 +335,7 @@ fn test_wire_contract_editor_ops_rules_no_stale_tokens() {
 	// mask_shapes gating matches regions when ctx.has_mask && sel.* editor_ops.
 	ctx_masked := resolve_prompt_assist_model_context('RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors',
 		'sdxl', true, [], [])
-	ms_with_sel := format_prompt_assist_response_ex('plan_edit',
+	ms_with_sel := wire_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"change sky","editor_ops":[{"op":"sel.subject"}],"mask_shapes":[{"type":"rect","x1":0.1,"y1":0.1,"x2":0.5,"y2":0.5}]}',
 		'change sky', '', ctx_masked, PromptAssistReviewCtx{})
 	ms_obj := (json2.decode[json2.Any](ms_with_sel) or { panic(err) }).as_map()
@@ -393,14 +393,14 @@ fn test_wire_contract_workflow_plan_blocks_early_satisfied() {
 	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
 		false, [], [])
 	raw := '{"satisfied":true,"edit_mode":"composite","skip_diffusion":true,"prompt":"clean sketch","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"}],"workflow_plan":[{"step":1,"title":"cleanup","status":"done"},{"step":2,"title":"wings","status":"pending"}]}'
-	out := format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
+	out := wire_format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
 		PromptAssistReviewCtx{
 		pass_index: 1
 		max_passes: 5
 	})
 	m := (json2.decode[json2.Any](out) or { panic('invalid JSON: ${err}') }).as_map()
 	assert (m['satisfied'] or { panic('missing satisfied') }).bool() == false, 'expected satisfied forced false while workflow step pending'
-	out_final := format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
+	out_final := wire_format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
 		PromptAssistReviewCtx{
 		pass_index: 5
 		max_passes: 5

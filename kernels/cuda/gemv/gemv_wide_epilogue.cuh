@@ -330,7 +330,10 @@ __device__ __forceinline__ void exl3_mma_z_nt8_compute_r8(
                     float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
                     float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
                     es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                    h0 *= r_scale; h1 *= r_scale; h2 *= r_scale; h3 *= r_scale;
+                    h0 *= r_scale;
+                    h1 *= r_scale;
+                    h2 *= r_scale;
+                    h3 *= r_scale;
                     float amax = fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fmaxf(fabsf(h2), fabsf(h3)));
                     #pragma unroll
                     for (int mask = 16; mask > 0; mask >>= 1) {
@@ -536,14 +539,20 @@ __device__ __forceinline__ void exl3_mma_nt8_epilogue(
             #pragma unroll
             for (int w = 1; w < WK; ++w) {
                 const float4 q = *reinterpret_cast<const float4*>(red_ptr(w, r, lane * 4));
-                s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
+                s.x += q.x;
+                s.y += q.y;
+                s.z += q.z;
+                s.w += q.w;
             }
             if (splitk_partials == nullptr) {
                 if (row_exp != nullptr) {
                     const int32_t e = row_exp[m0 + rlo + r];
                     if (e > 0) {
                         const float rs = ldexpf(1.0f, e);
-                        s.x *= rs; s.y *= rs; s.z *= rs; s.w *= rs;
+                        s.x *= rs;
+                        s.y *= rs;
+                        s.z *= rs;
+                        s.w *= rs;
                     }
                 }
                 es_half4 outv = exl3_wide_svh_f4_warp0(
@@ -584,13 +593,19 @@ __device__ __forceinline__ void exl3_mma_nt8_epilogue(
                     const float4 u = __ldcg(
                         reinterpret_cast<const float4*>(
                             splitk_partials + ((size_t)q * (size_t)total_rows + (size_t)(m0 + r)) * total_n + col_base) + lane);
-                    s.x += u.x; s.y += u.y; s.z += u.z; s.w += u.w;
+                    s.x += u.x;
+                    s.y += u.y;
+                    s.z += u.z;
+                    s.w += u.w;
                 }
                 if (row_exp != nullptr) {
                     const int32_t e = row_exp[m0 + r];
                     if (e > 0) {
                         const float rs = ldexpf(1.0f, e);
-                        s.x *= rs; s.y *= rs; s.z *= rs; s.w *= rs;
+                        s.x *= rs;
+                        s.y *= rs;
+                        s.z *= rs;
+                        s.w *= rs;
                     }
                 }
                 es_half4 outv = exl3_wide_svh_f4_warp0(
@@ -660,14 +675,20 @@ __device__ __forceinline__ void exl3_mma_nt8_epilogue_r8(
         #pragma unroll
         for (int w = 1; w < WK; ++w) {
             const float4 q = *reinterpret_cast<const float4*>(red_ptr(w, r, lane * 4));
-            s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
+            s.x += q.x;
+            s.y += q.y;
+            s.z += q.z;
+            s.w += q.w;
         }
         if (splitk_partials == nullptr) {
             if (row_exp != nullptr) {
                 const int32_t e = row_exp[m0 + r];
                 if (e > 0) {
                     const float rs = ldexpf(1.0f, e);
-                    s.x *= rs; s.y *= rs; s.z *= rs; s.w *= rs;
+                    s.x *= rs;
+                    s.y *= rs;
+                    s.z *= rs;
+                    s.w *= rs;
                 }
             }
             es_half4 outv = exl3_wide_svh_f4_warp0(
@@ -706,13 +727,19 @@ __device__ __forceinline__ void exl3_mma_nt8_epilogue_r8(
                     const float4 u = __ldcg(
                         reinterpret_cast<const float4*>(
                             splitk_partials + ((size_t)q * (size_t)total_rows + (size_t)(m0 + r)) * total_n + col_base) + lane);
-                    s.x += u.x; s.y += u.y; s.z += u.z; s.w += u.w;
+                    s.x += u.x;
+                    s.y += u.y;
+                    s.z += u.z;
+                    s.w += u.w;
                 }
                 if (row_exp != nullptr) {
                     const int32_t e = row_exp[m0 + r];
                     if (e > 0) {
                         const float rs = ldexpf(1.0f, e);
-                        s.x *= rs; s.y *= rs; s.z *= rs; s.w *= rs;
+                        s.x *= rs;
+                        s.y *= rs;
+                        s.z *= rs;
+                        s.w *= rs;
                     }
                 }
                 es_half4 outv = exl3_wide_svh_f4_warp0(

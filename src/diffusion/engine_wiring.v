@@ -57,7 +57,10 @@ fn scan_nested_manifest_models(mut eng DiffusionEngine, mut live_names map[strin
 	if models_dir.len == 0 || !os.is_dir(models_dir) {
 		return 0
 	}
-	entries := os.ls(models_dir) or { return 0 }
+	entries := os.ls(models_dir) or {
+		errs << 'os.ls failed for ${models_dir}: ${err}'
+		return 0
+	}
 	mut discovered := 0
 	for name in entries {
 		if name.len == 0 || name.starts_with('.') || name in live_names {
@@ -365,7 +368,7 @@ fn free_all_gpu_resources(mut eng DiffusionEngine) {
 	free_gpu_adapter_caches(mut eng)
 }
 
-fn evict_gpu_cache_lru(mut cache map[string]GpuModelWeights, mut lru map[string]CachedAssetMeta, budget u64, pinned map[string]bool, act_stream cuda.Stream) {
+fn evict_gpu_cache_lru(mut cache map[string]&GpuModelWeights, mut lru map[string]CachedAssetMeta, budget u64, pinned map[string]bool, act_stream cuda.Stream) {
 	if budget == 0 {
 		return
 	}
@@ -557,7 +560,9 @@ fn (mut e DiffusionEngine) load_gpu_lora_cached_pinned(name string, path string,
 		e.lora_lru_seq++
 		e.lora_epoch++
 		sz := if loaded.total_vram_bytes > 0 { loaded.total_vram_bytes } else { file_sz }
-		e.gpu_lora_cache[key] = loaded
+		e.gpu_lora_cache[key] = &GpuModelWeights{
+			...loaded
+		}
 		e.lora_lru[key] = CachedAssetMeta{
 			size_bytes: sz
 			seq:        e.lora_lru_seq
@@ -572,23 +577,6 @@ fn (mut e DiffusionEngine) load_gpu_lora_cached_pinned(name string, path string,
 // build_clip_t5_preset_configs returns the canonical EXL3-default CLIP-L, CLIP-G, and T5-XXL configs.
 fn build_clip_t5_preset_configs() (ClipEncoderConfig, ClipEncoderConfig, T5EncoderConfig) {
 	return clip_l_config(), clip_g_config(), t5_xxl_config()
-}
-
-// wire_qwen_runtime_pipeline constructs and registers a QwenImagePipeline with
-// optional LoRA stacks, ControlNet adapters, and shared embedding registry.
-fn wire_qwen_runtime_pipeline(mut eng DiffusionEngine, model_name string, arch DiffusionArch, te_cfg &QwenTextEncoderConfig, te_w QwenTextEncoderWeights, dit_cfg &QwenDitConfig, dit_w &QwenDitWeights, vae_cfg &QwenVaeConfig, vae_w &QwenVaeWeights, loras map[string]map[string][]RuntimeLoraLayer, adapters []ControlAdapter, emb_reg EmbeddingRegistry) ! {
-	te := new_qwen_text_encoder(te_cfg, te_w)!
-	dit := new_qwen21_dit(dit_cfg, dit_w)!
-	vae := new_qwen21_vae(vae_cfg, vae_w, 512, 64, .cosine, false)!
-	mut pipe := new_qwen_image_pipeline(arch, te, dit, vae, &eng.residency, true)!
-	pipe.set_embedding_registry(emb_reg)
-	for lname, lmap in loras {
-		pipe.register_lora(lname, lmap)!
-	}
-	for ad in adapters {
-		pipe.register_control_adapter(ad)!
-	}
-	eng.register_pipeline_components(model_name, arch, pipe.text_encoder, pipe.dit, pipe.vae)!
 }
 
 // wire_flux_runtime_backend constructs a FluxPipeline and registers a backend
@@ -944,6 +932,9 @@ fn cleanup_live_lora_accum(mut bb_mut GpuModelWeights, mut acc LiveLoraAccum, st
 		restore_and_free_lycoris_overlays(mut bb_mut, acc.overlays, stream)
 	}
 	free_live_gpu_lora_temps(acc.flat, stream)
+	acc.by_key.clear()
+	acc.flat.clear()
+	acc.overlays.clear()
 }
 
 fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, arch DiffusionArch, bb_opt &GpuModelWeights, stream cuda.Stream) !(map[string][]GpuLoraAdapter, []GpuLoraAdapter, []LycorisGpuOverlay, u64, PromptEmbeddingPatch) {
@@ -1036,7 +1027,7 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 				return error('LoRA ${lora_key} missing from GPU cache after load')
 			}
 		} else {
-			GpuModelWeights{}
+			&GpuModelWeights{}
 		}
 		for pair in parsed.pairs {
 			mapped_key := remap_lora_key(pair.target_key, arch)
@@ -1158,18 +1149,19 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 				return error('single-file ${part.arch.str()} (${part.precision}) is not supported by GpuMultiArchRuntime for ${model_name}')
 			}
 			free_active_gpu_runtimes(mut eng)
+			free_gpu_adapter_caches(mut eng)
 			// Never substitute an unrelated external text_encoder_dir (e.g. Qwen3-VL-8B)
 			// for a self-contained single-file checkpoint whose TE/VAE are bundled.
 			mut rt := load_gpu_multi_runtime(path, '', part.arch)!
-			bb_w, te_w, vae_w := split_single_file_gpu_weights(mut rt.backbone_weights)
-			rt.backbone_weights = bb_w
-			rt.te_weights = te_w
-			rt.vae_weights = vae_w
-			if !multi_has_weights(&rt.backbone_weights) || !multi_has_weights(&rt.te_weights)
-				|| !multi_has_weights(&rt.vae_weights) {
-				has_bb := multi_has_weights(&rt.backbone_weights)
-				has_te := multi_has_weights(&rt.te_weights)
-				has_vae := multi_has_weights(&rt.vae_weights)
+			mut bb_w, mut te_w, mut vae_w := split_single_file_gpu_weights(mut rt.backbone_weights)
+			rt.backbone_weights = box_gpu_weights(mut bb_w)
+			rt.te_weights = box_gpu_weights(mut te_w)
+			rt.vae_weights = box_gpu_weights(mut vae_w)
+			if !multi_has_weights(rt.backbone_weights) || !multi_has_weights(rt.te_weights)
+				|| !multi_has_weights(rt.vae_weights) {
+				has_bb := multi_has_weights(rt.backbone_weights)
+				has_te := multi_has_weights(rt.te_weights)
+				has_vae := multi_has_weights(rt.vae_weights)
 				rt.free()
 				return error('single-file ${part.arch.str()} (${part.precision}) runtime components incomplete for ${model_name}: backbone=${has_bb} te=${has_te} vae=${has_vae} (backbone_exl3=${part.backbone_exl3.len}, backbone_dense=${part.backbone_dense.len}, te_exl3=${part.text_encoder_exl3.len}, te_dense=${part.text_encoder_dense.len}, vae_keys=${part.vae_keys.len})')
 			}
@@ -1220,6 +1212,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 					return error('qwen GPU runtime components incomplete for ${model_name} in ${path} (dit=${dit_dir}, te=${te_dir}, vae=${vae_dir})')
 				}
 				free_active_gpu_runtimes(mut eng)
+				free_gpu_adapter_caches(mut eng)
 				mut rt := load_gpu_qwen_runtime(path, te_dir, arch)!
 				cn_dir := find_optional_subdir(path, dit_dir, 'controlnet')
 				if cn_dir.len > 0 {
@@ -1301,6 +1294,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 					return error('flux3_klein GPU runtime missing text_encoder/config.json for ${model_name} in ${te_dir}')
 				}
 				free_active_gpu_runtimes(mut eng)
+				free_gpu_adapter_caches(mut eng)
 				mut rt := load_gpu_multi_runtime(path, te_dir, arch)!
 				eng.active_multi_rt = &GpuMultiArchRuntime{
 					...rt

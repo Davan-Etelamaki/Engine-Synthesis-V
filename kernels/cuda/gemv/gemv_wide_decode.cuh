@@ -43,7 +43,7 @@ __device__ __forceinline__ void exl3_wide_nt8_compute(
     int32_t n_dim,
     int32_t nt_base,
     half2 sh_x[1024],
-    float sh_red[8][128],
+    float sh_red[8][132],
     uint32_t* sh_tile_flat,
     float sh_out[128],
     int32_t k_start = 0,
@@ -382,7 +382,7 @@ __device__ __forceinline__ void exl3_wide_nt8_compute(
                 int tk = warp + i * WK;
                 half2 a0 = load_x2(tk * 8 + kl);
                 half2 a1 = load_x2(tk * 8 + kl + 4);
-                uint32_t* sh_tw = sh_tile_flat + warp * 64;
+                uint32_t* sh_tw = sh_tile_flat + warp * 68;
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const uint32_t* tp = tp_base + (size_t)t * TILE_U32;
@@ -475,7 +475,7 @@ __device__ __forceinline__ es_half4 exl3_wide_nt8_svh_warp0(
 __device__ __forceinline__ void exl3_wide_nt8_reduce_row(
     const float acc0_r[8],
     const float acc1_r[8],
-    float sh_red[8][128],
+    float sh_red[8][132],
     float sh_out[128])
 {
     constexpr int WK = 8;
@@ -518,7 +518,7 @@ __device__ __forceinline__ void exl3_wide_nt8_compute_mr(
     int32_t k_dim,
     int32_t n_dim,
     int32_t nt_base,
-    half2 sh_x[MAX_ROWS][256],
+    half2 sh_x[MAX_ROWS][260],
     uint32_t* sh_tile_flat,
     float acc0[MAX_ROWS][8],
     float acc1[MAX_ROWS][8],
@@ -687,7 +687,7 @@ __device__ __forceinline__ void exl3_wide_nt8_compute_mr(
                 }
             }
         } else {
-            uint32_t* sh_tw = sh_tile_flat + warp * 64;
+            uint32_t* sh_tw = sh_tile_flat + warp * 68;
             for (int i = 0; i < my_kt; ++i) {
                 const uint32_t* tp_base = bp + (size_t)i * WK * slice_stride;
                 const int tk = warp + i * WK;

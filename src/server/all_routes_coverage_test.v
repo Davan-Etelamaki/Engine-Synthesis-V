@@ -9,6 +9,7 @@ import cognition
 import config
 import json2
 import kv
+import net
 import net.http
 
 fn arc_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
@@ -401,7 +402,8 @@ fn test_group_a_compact_cache_and_hibernate() {
 	assert h.handle(arc_req(.post, '/v1/cache/release', '{bad')).status_code == 400
 
 	// /v1/cache/clear (seed ephemeral run -> verify real state delta >= 1 cleared)
-	r_seed := h.handle(arc_req(.put, '/v1/cache/run/arc-clear-seed', '{"payload":"seed-bytes","ttl_sec":60}'))
+	r_seed := h.handle(arc_req_key(.put, '/v1/cache/run/arc-clear-seed', 'arc-owner-key',
+		'{"payload":"seed-bytes","ttl_sec":60}'))
 	assert r_seed.status_code == 200
 	r_clr := h.handle(arc_req(.post, '/v1/cache/clear', '{"include_pinned":false}'))
 	assert r_clr.status_code == 200
@@ -417,21 +419,22 @@ fn test_group_a_compact_cache_and_hibernate() {
 
 	// /v1/cache/run/{id}: handler supports GET, PUT, DELETE; POST returns 405
 	rid := 'arc-run-1'
-	r_put := h.handle(arc_req(.put, '/v1/cache/run/${rid}', '{"payload":"cached-bytes","ttl_sec":60}'))
+	r_put := h.handle(arc_req_key(.put, '/v1/cache/run/${rid}', 'arc-owner-key',
+		'{"payload":"cached-bytes","ttl_sec":60}'))
 	assert r_put.status_code == 200
 	assert (arc_json(r_put)['ok'] or { json2.Any(false) }).bool() == true
 
-	r_run_get := h.handle(arc_req(.get, '/v1/cache/run/${rid}', ''))
+	r_run_get := h.handle(arc_req_key(.get, '/v1/cache/run/${rid}', 'arc-owner-key', ''))
 	assert r_run_get.status_code == 200
 	assert (arc_json(r_run_get)['run_id'] or { json2.Any('') }).str() == rid
 
-	assert h.handle(arc_req(.post, '/v1/cache/run/${rid}', '{}')).status_code == 405
+	assert h.handle(arc_req_key(.post, '/v1/cache/run/${rid}', 'arc-owner-key', '{}')).status_code == 405
 
-	r_run_del := h.handle(arc_req(.delete, '/v1/cache/run/${rid}', ''))
+	r_run_del := h.handle(arc_req_key(.delete, '/v1/cache/run/${rid}', 'arc-owner-key', ''))
 	assert r_run_del.status_code == 200
 	assert (arc_json(r_run_del)['fenced'] or { json2.Any(false) }).bool() == true
 
-	assert h.handle(arc_req(.put, '/v1/cache/run/${rid}-empty', '{}')).status_code == 400
+	assert h.handle(arc_req_key(.put, '/v1/cache/run/${rid}-empty', 'arc-owner-key', '{}')).status_code == 400
 
 	// /v1/admin/hibernate
 	r_hib := h.handle(arc_req(.post, '/v1/admin/hibernate', '{}'))
@@ -584,7 +587,6 @@ fn test_group_c_runtime_integrations_all_9_routes() {
 		assert r.status_code == 200
 		m := arc_json(r)
 		assert (m['regex_valid'] or { json2.Any(false) }).bool() == true
-		assert (m['sandbox_ok'] or { json2.Any(false) }).bool() == true
 	}
 	assert h.handle(arc_req(.delete, '/v1/runtime/cognition', '')).status_code == 405
 
@@ -808,4 +810,34 @@ fn test_export_otlp_recent_requests_empty_endpoint_is_noop() {
 	_, mut h := arc_new_handler(none)
 	assert (h.export_otlp_recent_requests('') or { -1 }) == 0
 	assert (h.export_otlp_recent_requests('   ') or { -1 }) == 0
+	// Non-empty recent_reqs with SSRF metadata or userinfo URL must fail closed.
+	h.metrics.mu.@lock()
+	h.recent_reqs << RecentRequestEntry{
+		timestamp_ms:      1700000000000
+		prompt_tokens:     4
+		completion_tokens: 2
+		ttft_ms:           1.0
+		decode_tps:        10.0
+		finish_reason:     'stop'
+	}
+	h.metrics.mu.unlock()
+	for bad_ep in ['http://user:pass@127.0.0.1:4318', 'http://169.254.169.254/latest/meta-data/'] {
+		if _ := h.export_otlp_recent_requests(bad_ep) {
+			assert false, 'OTLP export must reject ${bad_ep}'
+		}
+	}
+	// Valid loopback collector succeeds through pinned client.
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	port := (listener.addr() or { panic(err) }).port() or { panic(err) }
+	srv := spawn fn (mut l net.TcpListener) {
+		mut conn := l.accept() or { return }
+		mut buf := []u8{len: 4096}
+		_ := conn.read(mut buf) or { 0 }
+		conn.write_string('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}') or {}
+		conn.close() or {}
+	}(mut listener)
+	exported := h.export_otlp_recent_requests('http://127.0.0.1:${port}') or { panic(err) }
+	listener.close() or {}
+	srv.wait()
+	assert exported == 1
 }

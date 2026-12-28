@@ -800,12 +800,18 @@ fn vae_encode_nchw_single(v &Qwen21Vae, nchw []f32, h int, w int) !([]f32, int, 
 	mut lh := h
 	mut lw := w
 	if v.weights.enc_down_stages.len > 0 {
+		mut x_copy := []f32{}
 		for si, st in v.weights.enc_down_stages {
 			use_res := v.cfg.is_residual && st.has_resample
 			stage_in_c := cur_c
 			stage_in_h := lh
 			stage_in_w := lw
-			x_copy := if use_res { cur.clone() } else { []f32{} }
+			if use_res {
+				if x_copy.len < cur.len {
+					x_copy = []f32{len: cur.len}
+				}
+				copy(mut x_copy[..cur.len], cur)
+			}
 			for blk in st.resnets {
 				cur = vae_run_resblock(cur, &blk, lh, lw, v.cfg.eps)
 				cur_c = blk.conv2.c_out
@@ -816,7 +822,7 @@ fn vae_encode_nchw_single(v &Qwen21Vae, nchw []f32, h int, w int) !([]f32, int, 
 			}
 			if use_res {
 				ft := qwen_vae_stage_factor_t(&v.cfg, si, false)!
-				vae_qwen21_avg_down_3d_add(mut cur, x_copy, stage_in_c, cur_c, stage_in_h,
+				vae_qwen21_avg_down_3d_add(mut cur, x_copy[..stage_in_c * stage_in_h * stage_in_w], stage_in_c, cur_c, stage_in_h,
 					stage_in_w, ft, 2)!
 			}
 		}
@@ -864,12 +870,32 @@ fn vae_decode_nchw_single(v &Qwen21Vae, latent []f32, lw int, lh int) !([]f32, i
 		cur = vae_run_mid_attn(cur, &v.weights.dec_mid_attn, h, w, v.cfg.eps)
 	}
 	if v.weights.dec_up_stages.len > 0 {
+		mut max_x_len := cur.len
+		mut sim_c := cur_c
+		mut sim_h := h
+		mut sim_w := w
+		for st in v.weights.dec_up_stages {
+			if sim_c * sim_h * sim_w > max_x_len {
+				max_x_len = sim_c * sim_h * sim_w
+			}
+			for blk in st.resnets {
+				sim_c = blk.conv2.c_out
+			}
+			if st.has_resample {
+				sim_h *= 2
+				sim_w *= 2
+				sim_c = st.resample_conv.c_out
+			}
+		}
+		mut x_copy := []f32{len: max_x_len}
 		for si, st in v.weights.dec_up_stages {
 			use_res := v.cfg.is_residual && st.has_resample
 			stage_in_c := cur_c
 			stage_in_h := h
 			stage_in_w := w
-			x_copy := if use_res { cur.clone() } else { []f32{} }
+			if use_res {
+				copy(mut x_copy[..cur.len], cur)
+			}
 			for blk in st.resnets {
 				cur = vae_run_resblock(cur, &blk, h, w, v.cfg.eps)
 				cur_c = blk.conv2.c_out
@@ -883,7 +909,7 @@ fn vae_decode_nchw_single(v &Qwen21Vae, latent []f32, lw int, lh int) !([]f32, i
 			}
 			if use_res {
 				ft := qwen_vae_stage_factor_t(&v.cfg, si, true)!
-				vae_qwen21_dup_up_3d_add(mut cur, x_copy, stage_in_c, cur_c, stage_in_h,
+				vae_qwen21_dup_up_3d_add(mut cur, x_copy[..stage_in_c * stage_in_h * stage_in_w], stage_in_c, cur_c, stage_in_h,
 					stage_in_w, ft, 2)!
 			}
 		}

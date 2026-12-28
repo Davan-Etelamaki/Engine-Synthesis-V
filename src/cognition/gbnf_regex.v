@@ -308,16 +308,8 @@ fn (mut p RegexGbnfParser) parse_alternation(in_group bool) !string {
 	return alts.join(' | ')
 }
 
-// regex_to_gbnf compiles a regular expression into a GBNF grammar string
-// accepted by `parse_gbnf`. Supports literals, escapes (\d/\D/\w/\W/\s/\S/\n/\t/\r/\xHH
-// and escaped metacharacters), dot (.), character classes ([a-z0-9], [^...]),
-// capturing and non-capturing groups ((...), (?:...)), alternations (|),
-// and quantifiers (*, +, ?, {m}, {m,}, {m,n}).
-pub fn regex_to_gbnf(pattern string) !string {
+fn strip_regex_outer_anchors(pattern string) string {
 	mut src := pattern
-	if src.len == 0 {
-		return error('regex: pattern must not be empty')
-	}
 	// Strip outer full-match anchors (^ and unescaped $) since GBNF always matches the full output.
 	if src.starts_with('^') {
 		src = src[1..]
@@ -331,8 +323,361 @@ pub fn regex_to_gbnf(pattern string) !string {
 			src = src[..src.len - 1]
 		}
 	}
+	return src
+}
+
+fn byte_class_to_gbnf_atom(cls &ByteClassAtom) string {
+	mut count := 0
+	mut single := u8(0)
+	for b in 0 .. dfa_byte_alpha {
+		if cls.allowed[b] {
+			count++
+			single = u8(b)
+		}
+	}
+	if count == 0 {
+		return '""'
+	}
+	if count == dfa_byte_alpha {
+		return '[\\x00-\\xff]'
+	}
+	if count == dfa_byte_alpha - 1 && !cls.allowed[int(`\n`)] {
+		return '[^\\n]'
+	}
+	if count == 1 {
+		return gbnf_quote_byte(single)
+	}
+	mut ranges := []string{}
+	mut b := 0
+	for b < dfa_byte_alpha {
+		if !cls.allowed[b] {
+			b++
+			continue
+		}
+		start := b
+		for b + 1 < dfa_byte_alpha && cls.allowed[b + 1] {
+			b++
+		}
+		if start == b {
+			ranges << gbnf_escape_class_char(u8(start))
+		} else {
+			ranges << '${gbnf_escape_class_char(u8(start))}-${gbnf_escape_class_char(u8(b))}'
+		}
+		b++
+	}
+	return '[${ranges.join('')}]'
+}
+
+fn linear_dfa_to_gbnf(dfa &LinearByteDfa) string {
+	if dfa.is_one {
+		mut parts := []string{cap: dfa.literal.len}
+		for ch in dfa.literal.bytes() {
+			parts << gbnf_quote_byte(ch)
+		}
+		return 'root ::= ${parts.join(' ')}'
+	}
+	mut parts := []string{cap: dfa.atoms.len}
+	for atom in dfa.atoms {
+		base := byte_class_to_gbnf_atom(&atom.cls)
+		match atom.quant {
+			.one { parts << base }
+			.opt { parts << '${base}?' }
+			.star { parts << '${base}*' }
+			.plus { parts << '${base}+' }
+		}
+	}
+	return 'root ::= ${parts.join(' ')}'
+}
+
+fn pattern_has_unescaped_trailing_dollar(s string) bool {
+	if s.len == 0 || s[s.len - 1] != `$` {
+		return false
+	}
+	mut escaped := false
+	mut in_class := false
+	for i := 0; i < s.len; i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == `\\` {
+			escaped = true
+			continue
+		}
+		if in_class {
+			if c == `]` {
+				in_class = false
+			}
+			continue
+		}
+		if c == `[` {
+			in_class = true
+			continue
+		}
+		if i == s.len - 1 && c == `$` {
+			return true
+		}
+	}
+	return false
+}
+
+fn split_outer_regex_anchors(pattern string) (bool, bool, string) {
+	mut src := pattern
+	start_anchored := src.starts_with('^')
+	if start_anchored {
+		src = src[1..]
+	}
+	end_anchored := pattern_has_unescaped_trailing_dollar(src)
+	if end_anchored {
+		src = src[..src.len - 1]
+	}
+	return start_anchored, end_anchored, src
+}
+
+fn split_top_level_regex_alts(pattern string) []string {
+	mut alts := []string{}
+	mut start := 0
+	mut escaped := false
+	mut in_class := false
+	mut depth := 0
+	for i := 0; i < pattern.len; i++ {
+		c := pattern[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == `\\` {
+			escaped = true
+			continue
+		}
+		if in_class {
+			if c == `]` {
+				in_class = false
+			}
+			continue
+		}
+		if c == `[` {
+			in_class = true
+		} else if c == `(` {
+			depth++
+		} else if c == `)` && depth > 0 {
+			depth--
+		} else if c == `|` && depth == 0 {
+			alts << pattern[start..i]
+			start = i + 1
+		}
+	}
+	alts << pattern[start..]
+	return alts
+}
+
+fn dfa_matches_prefix(dfa &LinearByteDfa, input string) bool {
+	if dfa.can_reach.len > 0 && !dfa.can_reach[0] {
+		return false
+	}
+	n := dfa.atoms.len
+	if n == 0 {
+		return true
+	}
+	mut cur := []bool{len: n + 1}
+	mut nxt := []bool{len: n + 1}
+	cur[0] = true
+	dfa_epsilon_close(dfa.atoms, mut cur)
+	if cur[n] {
+		return true
+	}
+	for pos := 0; pos < input.len; pos++ {
+		b := input[pos]
+		for k in 0 .. n + 1 {
+			nxt[k] = false
+		}
+		mut any_live := false
+		for i := 0; i < n; i++ {
+			if !cur[i] || !dfa.atoms[i].cls.matches(b) {
+				continue
+			}
+			match dfa.atoms[i].quant {
+				.one, .opt {
+					nxt[i + 1] = true
+					any_live = true
+				}
+				.star, .plus {
+					nxt[i] = true
+					nxt[i + 1] = true
+					any_live = true
+				}
+			}
+		}
+		if !any_live {
+			return false
+		}
+		dfa_epsilon_close(dfa.atoms, mut nxt)
+		if nxt[n] {
+			return true
+		}
+		for k in 0 .. n + 1 {
+			cur[k] = nxt[k]
+		}
+	}
+	return false
+}
+
+fn gbnf_compile_body(body string) !GbnfGrammar {
+	gbnf_src := regex_to_gbnf('^${body}$')!
+	return parse_gbnf(gbnf_src)!
+}
+
+fn gbnf_matches_prefix(body string, input string) !bool {
+	g := gbnf_compile_body(body)!
+	mut st := g.new_state()
+	if g.is_complete(st) {
+		return true
+	}
+	for b in input.bytes() {
+		st = g.advance_byte(st, b) or { return false }
+		if g.is_complete(st) {
+			return true
+		}
+	}
+	return false
+}
+
+fn gbnf_matches_suffix(body string, input string) !bool {
+	g := gbnf_compile_body(body)!
+	for start := 0; start <= input.len; start++ {
+		mut st := g.new_state()
+		mut ok := true
+		for i := start; i < input.len; i++ {
+			st = g.advance_byte(st, input[i]) or {
+				ok = false
+				break
+			}
+		}
+		if ok && g.is_complete(st) {
+			return true
+		}
+	}
+	return false
+}
+
+fn gbnf_matches_substring(body string, input string) !bool {
+	g := gbnf_compile_body(body)!
+	for start := 0; start <= input.len; start++ {
+		mut st := g.new_state()
+		if g.is_complete(st) {
+			return true
+		}
+		for i := start; i < input.len; i++ {
+			st = g.advance_byte(st, input[i]) or { break }
+			if g.is_complete(st) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// regex_matches_pattern implements JSON Schema "pattern" matching semantics:
+// full-anchored (^...$), start-anchored (^pat), end-anchored (pat$), and
+// unanchored substring matching, with top-level alternation splitting.
+pub fn regex_matches_pattern(pattern string, input string) !bool {
+	if pattern.len == 0 {
+		return error('regex: pattern must not be empty')
+	}
+	alts := split_top_level_regex_alts(pattern)
+	if alts.len > 1 {
+		for alt in alts {
+			if alt.len == 0 {
+				return true
+			}
+			if regex_matches_pattern(alt, input)! {
+				return true
+			}
+		}
+		return false
+	}
+	start_anc, end_anc, body := split_outer_regex_anchors(pattern)
+	if body.len == 0 {
+		return if start_anc && end_anc { input.len == 0 } else { true }
+	}
+	if start_anc && end_anc {
+		return regex_matches_full_fast(pattern, input)
+	}
+	if dfa := compile_simple_byte_dfa(body) {
+		if !start_anc && !end_anc {
+			mut memo := LinearDfaMemo{}
+			if _, _ := dfa.find_match_span(input, 0, mut memo) {
+				return true
+			}
+			return false
+		}
+		if start_anc {
+			return dfa_matches_prefix(&dfa, input)
+		}
+		rev := dfa.reverse()
+		mut rev_bytes := []u8{len: input.len}
+		for i in 0 .. input.len {
+			rev_bytes[i] = input[input.len - 1 - i]
+		}
+		return dfa_matches_prefix(&rev, rev_bytes.bytestr())
+	}
+	if !start_anc && !end_anc {
+		return gbnf_matches_substring(body, input)
+	}
+	if start_anc {
+		return gbnf_matches_prefix(body, input)
+	}
+	return gbnf_matches_suffix(body, input)
+}
+
+// regex_matches_full_fast evaluates full-string regex membership using the
+// O(n * atoms) LinearByteDfa fast path for linear grammars (with reverse-DFA
+// trailing-literal fast-reject), falling back to GBNF parsing for groups,
+// alternations, or braced quantifiers.
+pub fn regex_matches_full_fast(pattern string, input string) !bool {
+	if pattern.len == 0 {
+		return error('regex: pattern must not be empty')
+	}
+	src := strip_regex_outer_anchors(pattern)
+	if src.len == 0 {
+		return input.len == 0
+	}
+	if dfa := compile_simple_byte_dfa(src) {
+		if dfa.atoms.len >= 2 && (dfa.atoms[0].quant == .star || dfa.atoms[0].quant == .plus)
+			&& dfa.atoms[dfa.atoms.len - 1].quant == .one {
+			return dfa.matches_reverse(input)
+		}
+		return dfa.matches_full(input)
+	}
+	if op := compile_onepass_dfa(src) {
+		return op.matches_full(input)
+	}
+	gbnf_src := regex_to_gbnf(pattern)!
+	g := parse_gbnf(gbnf_src)!
+	mut st := g.new_state()
+	for b in input.bytes() {
+		nxt := g.advance_byte(st, b) or { return false }
+		st = nxt
+	}
+	return g.is_complete(st)
+}
+
+// regex_to_gbnf compiles a regular expression into a GBNF grammar string
+// accepted by `parse_gbnf`. Supports literals, escapes (\d/\D/\w/\W/\s/\S/\n/\t/\r/\xHH
+// and escaped metacharacters), dot (.), character classes ([a-z0-9], [^...]),
+// capturing and non-capturing groups ((...), (?:...)), alternations (|),
+// and quantifiers (*, +, ?, {m}, {m,}, {m,n}).
+pub fn regex_to_gbnf(pattern string) !string {
+	if pattern.len == 0 {
+		return error('regex: pattern must not be empty')
+	}
+	src := strip_regex_outer_anchors(pattern)
 	if src.len == 0 {
 		return 'root ::= ""'
+	}
+	if dfa := compile_simple_byte_dfa(src) {
+		return linear_dfa_to_gbnf(&dfa)
 	}
 	mut p := RegexGbnfParser{
 		src: src

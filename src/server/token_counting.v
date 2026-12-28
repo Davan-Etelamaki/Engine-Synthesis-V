@@ -48,7 +48,7 @@ fn (mut h Handler) handle_responses_input_tokens(req http.Request) http.Response
 		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
 	}
 
-	prep := h.prepare_responses_prompt(m, none, true) or {
+	prep := h.prepare_responses_prompt_for_req(req, m, none, true) or {
 		return responses_err_from('${err}', 'input')
 	}
 	toks := h.encode_prompt_tokens(prep.prompt)
@@ -117,7 +117,7 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
 	}
 
-	prep := h.prepare_responses_prompt(m, none, true) or {
+	prep := h.prepare_responses_prompt_for_req(req, m, none, true) or {
 		return responses_err_from('${err}', 'input')
 	}
 	transcript := format_messages_for_compaction(prep.msgs)

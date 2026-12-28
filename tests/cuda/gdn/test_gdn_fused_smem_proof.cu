@@ -385,8 +385,18 @@ static bool test_two_stream_isolation(int& fails) {
 
     law33::GuardedBuf<float> dk1(k1.size()), dv1(v1.size()), db1(n), dg1(n), dw1(k1.size()), du1(v1.size());
     law33::GuardedBuf<float> dk2(k2.size()), dv2(v2.size()), db2(n), dg2(n), dw2(k2.size()), du2(v2.size());
-    dk1.upload(k1); dv1.upload(v1); db1.upload(b1); dg1.upload(g1); dw1.poison_and_verify(); du1.poison_and_verify();
-    dk2.upload(k2); dv2.upload(v2); db2.upload(b2); dg2.upload(g2); dw2.poison_and_verify(); du2.poison_and_verify();
+    dk1.upload(k1);
+    dv1.upload(v1);
+    db1.upload(b1);
+    dg1.upload(g1);
+    dw1.poison_and_verify();
+    du1.poison_and_verify();
+    dk2.upload(k2);
+    dv2.upload(v2);
+    db2.upload(b2);
+    dg2.upload(g2);
+    dw2.poison_and_verify();
+    du2.poison_and_verify();
 
     ES_CHECK(es_gdn_prepare_wy_wu_smem_f32(dk1.ptr(), dv1.ptr(), db1.ptr(), dg1.ptr(), dw1.ptr(), du1.ptr(),
                                            bsz, heads, seqlen, d, d, bt, s1));

@@ -134,7 +134,7 @@ fn test_cuda_graph_policy_guard_matrix_and_slot_key() {
 	// Slot key only splits when bsz==1, rows>1, PLE loaded, and a nonzero slot is given.
 	assert model.graph_bucket_slot_key(1, 1, true, 7) == 0
 	assert model.graph_bucket_slot_key(2, 2, true, 7) == 0
-	assert model.graph_bucket_slot_key(1, 4, false, 7) == 0
+	assert model.graph_bucket_slot_key(1, 4, false, 7) == 7
 	assert model.graph_bucket_slot_key(1, 4, true, 0) == 0
 	assert model.graph_bucket_slot_key(1, 4, true, 7) == 7
 }

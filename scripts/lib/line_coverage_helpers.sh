@@ -1,6 +1,7 @@
 # line_coverage_helpers.sh — Pure-Bash collection, ordering, matching, and C gcov report helpers.
 # Sourced by scripts/check_line_coverage.sh (do not execute directly).
 
+set -o pipefail
 WALK_OUT=()
 _walk_entries() {
     local dir="$1"
@@ -546,3 +547,99 @@ COV_REPORT=""
 COV_PCT_VALUE=""
 BRANCH_PCT_VALUE=""
 BRANCH_TOTAL_VALUE=""
+
+resolve_tests_for_target() {
+    local target_base="$1"
+    local -n out_arr="$2"
+    local -n out_explicit="$3"
+    out_arr=()
+    out_explicit=0
+    local target_file="${REPO_ROOT}/kernels/cpu/${target_base}.c"
+    [[ -f "${target_file}" ]] || return 0
+
+    # Derive exported C entry points from the production target source itself.
+    local -a syms=()
+    collect_es_symbols "${target_file}" syms
+    if [[ "${#syms[@]}" -eq 0 ]]; then
+        return 0
+    fi
+    local sym_re
+    sym_re="$(IFS='|'; echo "${syms[*]}")"
+
+    # Locate V production modules that bind/call these C symbols, then collect the
+    # identifiers those modules define so wrapper-level tests are also mapped.
+    local pattern="(^|[^A-Za-z0-9])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)"
+    local search_rc=0
+    search_files_for_regex "${REPO_ROOT}/src" '*.v' "${pattern}" || search_rc=$?
+    if [[ "${search_rc}" -ge 2 ]]; then
+        echo "FATAL: dynamic symbol search failed for ${target_base} (rc=${search_rc})" >&2
+        return 1
+    fi
+
+    local -a prod_refs=()
+    local f rel
+    for f in "${SEARCH_MATCHES[@]}"; do
+        rel="${f#"${REPO_ROOT}/"}"
+        [[ "${rel}" == *_test.v ]] && continue
+        prod_refs+=("${f}")
+    done
+
+    local -a fn_names=()
+    local -A seen_fn=()
+    local line s
+    if [[ "${#prod_refs[@]}" -gt 0 ]]; then
+        for f in "${prod_refs[@]}"; do
+            [[ -r "${f}" ]] || continue
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+                if [[ "${line}" == "pub fn "* || "${line}" == "fn "* ]]; then
+                    if [[ "${line}" == "pub fn "* ]]; then
+                        s="${line#pub fn }"
+                    else
+                        s="${line#fn }"
+                    fi
+                    if [[ "${s}" =~ ^[[:space:]]*(.*)$ ]]; then
+                        s="${BASH_REMATCH[1]}"
+                    fi
+                    s="${s%%(*}"
+                    s="${s%%[[:space:]]*}"
+                    if [[ "${s}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "${s}" != "main" && "${s}" != C.* ]]; then
+                        if [[ -z "${seen_fn["${s}"]+x}" ]]; then
+                            seen_fn["${s}"]=1
+                            fn_names+=("${s}")
+                        fi
+                    fi
+                fi
+            done < "${f}"
+        done
+    fi
+    order_strings fn_names
+
+    local test_pattern
+    if [[ "${#fn_names[@]}" -gt 0 ]]; then
+        local fn_re
+        fn_re="$(IFS='|'; echo "${fn_names[*]}")"
+        test_pattern="(^|[^A-Za-z0-9_])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(${fn_re})([^A-Za-z0-9_]|$)"
+    else
+        test_pattern="(^|[^A-Za-z0-9_])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)"
+    fi
+    search_rc=0
+    search_files_for_regex "${REPO_ROOT}/src" '*_test.v' "${test_pattern}" || search_rc=$?
+    if [[ "${search_rc}" -ge 2 ]]; then
+        echo "FATAL: dynamic test discovery failed for ${target_base} (rc=${search_rc})" >&2
+        return 1
+    fi
+    local -a rels=()
+    local base_name=""
+    for f in "${SEARCH_MATCHES[@]}"; do
+        base_name="${f##*/}"
+        case "${base_name}" in
+            _es_bundle_*_test.v|_es_vcov_bundle_*_test.v|_es_gpu_bundle_*_test.v)
+                continue
+                ;;
+        esac
+        rel="${f#"${REPO_ROOT}/"}"
+        rels+=("${rel}")
+    done
+    order_unique_strings rels
+    out_arr=("${rels[@]}")
+}

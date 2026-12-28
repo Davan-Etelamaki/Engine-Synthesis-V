@@ -189,7 +189,7 @@ void raw_f16_topk_hist_kernel(
 
     const int cta = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;
-    sh_hist[tid] = 0u;
+    atomicExch(&sh_hist[tid], 0u);
     __syncthreads();
     es_internal::es_pdl_wait();
 
@@ -240,9 +240,8 @@ void raw_f16_topk_hist_kernel(
     __syncthreads();
 
     if (sh_is_last) {
-        const uint32_t h0 = __ldcg(&ws->hist[tid]);
-        ws->hist[tid] = 0u;
-        sh_hist[tid] = h0;
+        const uint32_t h0 = atomicExch(&ws->hist[tid], 0u);
+        atomicExch(&sh_hist[tid], h0);
         __syncthreads();
 
         // 8 lanes sum 32-bin chunks descending; find exact cutoff bin in O(32).
@@ -280,7 +279,7 @@ void raw_f16_topk_hist_kernel(
                     }
                 }
                 ws->cut_ord1 = ((uint32_t)b_cut << 8) + 1u;
-                ws->topk_done = 0;
+                atomicExch(&ws->topk_done, 0);
             }
         }
         __threadfence();
@@ -301,7 +300,7 @@ void raw_f16_topk_collect_sample_kernel(
     RawTopkScratch* __restrict__ ws)
 {
     constexpr int NUM_WARPS = 8;
-    __shared__ uint64_t sh_keys[NUM_WARPS][32];
+    __shared__ uint64_t sh_keys[NUM_WARPS][33]; // +1 pad avoids 32-bank stride
     __shared__ int sh_is_last;
 
     const int cta = (int)blockIdx.x;
@@ -427,9 +426,9 @@ void raw_f16_topk_collect_sample_kernel(
     __syncthreads();
 
     if (tid == 0) {
-        ws->cand_cnt = 0;
+        atomicExch(&ws->cand_cnt, 0);
         ws->cand_overflow = 0;
-        ws->topk_done = 0;
+        atomicExch(&ws->topk_done, 0);
     }
 
     if (warp == 0) {

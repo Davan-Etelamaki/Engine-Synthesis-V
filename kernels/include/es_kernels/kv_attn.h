@@ -528,6 +528,35 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
     int32_t tail_mode,
     es_stream_t stream);
 
+/* Optional per-KV-head ring mask extension (0=full/quantized tail retained,
+ * 1=strictly sink [0, sink_len) U recent ring [attend_len - window_len, attend_len)).
+ * Passing is_streaming_head == NULL preserves es_attn_hybrid_sink_fp16_tail_q_f16 bit-identically. */
+es_status_t es_attn_hybrid_sink_fp16_tail_q_masked_f16(
+    const void* q,
+    const void* k_early,
+    const void* v_early,
+    const void* k_tail_q,
+    const void* v_tail_q,
+    const void* k_tail_scales,
+    const void* v_tail_scales,
+    void* out,
+    float* out_lse,
+    int32_t bsz,
+    int32_t q_len,
+    int32_t kv_len,
+    int32_t n_early,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    float sm_scale,
+    int32_t causal,
+    int32_t q_offset,
+    int32_t tail_mode,
+    const uint8_t* is_streaming_head,
+    int32_t sink_len,
+    int32_t window_len,
+    es_stream_t stream);
+
 /* Tensor-core NVFP4 paged prefill GQA attention. */
 int es_nvfp4_paged_prefill_gqa_tc(
     const void* q,

@@ -4,11 +4,13 @@ module server
 
 import cognition
 import config
+import crypto.rand
 import io
 import json2
 import kv
 import math
 import net.http
+import os
 import strings
 import time
 import tokenizer
@@ -572,7 +574,7 @@ fn test_responses_compaction_hmac_and_parsers() {
 }
 
 fn test_responses_chaining_integer_sampling_params_and_sse_lifecycle() {
-	_, mut h := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h := cov_new_handler_with_key('test-chain-key', fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['<think>step1</think>', 'Hello ', 'chained!',
 				'<tool_call><function=add><parameter=x>3</parameter></function></tool_call>']
@@ -580,9 +582,17 @@ fn test_responses_chaining_integer_sampling_params_and_sse_lifecycle() {
 			finish_reason:     'stop'
 		}
 	})
+	mut post_hdr := http.new_header(key: .content_type, value: 'application/json')
+	post_hdr.set(.authorization, 'Bearer test-chain-key')
+	get_hdr := http.new_header(key: .authorization, value: 'Bearer test-chain-key')
 
 	// Integer temperature: 1 and top_p: 1 MUST be accepted as valid numbers (regression for i64 in json2)
-	r1 := h.handle(cov_post('/v1/responses', '{"model":"test-model","instructions":"System 1","input":"Turn 1","temperature":1,"top_p":1,"max_output_tokens":32,"store":true}'))
+	r1 := h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","instructions":"System 1","input":"Turn 1","temperature":1,"top_p":1,"max_output_tokens":32,"store":true}'
+	})
 	assert r1.status_code == 200, 'expected 200 with integer temperature/top_p, got ${r1.status_code}: ${r1.body}'
 	m1 := decode_json_object(r1.body) or { panic('bad json: ${err}') }
 	resp_id := (m1['id'] or { json2.Any('') }).str()
@@ -591,12 +601,21 @@ fn test_responses_chaining_integer_sampling_params_and_sse_lifecycle() {
 	assert (m1['output_text'] or { json2.Any('') }).str() == 'Hello chained!'
 
 	// GET /v1/responses/{id}
-	rg := h.handle(cov_get('/v1/responses/${resp_id}'))
+	rg := h.handle(http.Request{
+		method: .get
+		url:    '/v1/responses/${resp_id}'
+		header: get_hdr
+	})
 	assert rg.status_code == 200
 	assert rg.body.contains(resp_id)
 
 	// Chain with previous_response_id + stream: true
-	r2 := h.handle(cov_post('/v1/responses', '{"model":"test-model","previous_response_id":${jstr(resp_id)},"input":"Turn 2","stream":true}'))
+	r2 := h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","previous_response_id":${jstr(resp_id)},"input":"Turn 2","stream":true}'
+	})
 	assert r2.status_code == 200, 'expected 200 for chained stream, got ${r2.status_code}: ${r2.body}'
 	assert (r2.header.get(.content_type) or { '' }).contains('text/event-stream')
 	i_created := r2.body.index('event: response.created\n') or { -1 }
@@ -616,21 +635,50 @@ fn test_responses_chaining_integer_sampling_params_and_sse_lifecycle() {
 	rd := h.handle(http.Request{
 		method: .delete
 		url:    '/v1/responses/${resp_id}'
-		header: http.new_header()
+		header: get_hdr
 	})
 	assert rd.status_code == 200
 	assert rd.body.contains('"deleted":true')
-	assert h.handle(cov_get('/v1/responses/${resp_id}')).status_code == 404
+	assert h.handle(http.Request{
+		method: .get
+		url:    '/v1/responses/${resp_id}'
+		header: get_hdr
+	}).status_code == 404
 	// Unknown previous_response_id -> 400 previous_response_not_found
-	r_miss := h.handle(cov_post('/v1/responses', '{"model":"test-model","previous_response_id":"resp_does_not_exist","input":"hi"}'))
+	r_miss := h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","previous_response_id":"resp_does_not_exist","input":"hi"}'
+	})
 	assert r_miss.status_code == 400
 	assert r_miss.body.contains('previous_response_not_found')
 
 	// Validation errors: background:true, temperature out of range, float max_output_tokens
-	assert h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hi","background":true}')).status_code == 400
-	assert h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hi","temperature":2.5}')).status_code == 400
-	assert h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hi","max_output_tokens":3.5}')).status_code == 400
-	assert h.handle(cov_post('/v1/responses', '{"model":"wrong-model","input":"hi"}')).status_code == 404
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","input":"hi","background":true}'
+	}).status_code == 400
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","input":"hi","temperature":2.5}'
+	}).status_code == 400
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"test-model","input":"hi","max_output_tokens":3.5}'
+	}).status_code == 400
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: post_hdr
+		data:   '{"model":"wrong-model","input":"hi"}'
+	}).status_code == 404
 }
 
 // =========================================================================
@@ -1090,4 +1138,38 @@ fn test_http_helpers_complete_surface() {
 	id_a := h.next_req_id('req')
 	id_b := h.next_req_id('req')
 	assert id_a != id_b && id_a.starts_with('req-')
+}
+
+fn test_effective_compaction_secret_honors_ephemeral_env_after_load() {
+	prev_env := os.getenv('ESV_EPHEMERAL_COMPACTION_SECRET')
+	prev_home := os.getenv('HOME')
+	tmp_home := os.join_path(os.temp_dir(), 'esv_compaction_test_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir_all(tmp_home) or { panic('mkdir tmp_home failed: ${err}') }
+	os.setenv('HOME', tmp_home, true)
+	defer {
+		if prev_home.len > 0 {
+			os.setenv('HOME', prev_home, true)
+		} else {
+			os.unsetenv('HOME')
+		}
+		if prev_env.len > 0 {
+			os.setenv('ESV_EPHEMERAL_COMPACTION_SECRET', prev_env, true)
+		} else {
+			os.unsetenv('ESV_EPHEMERAL_COMPACTION_SECRET')
+		}
+		os.rmdir_all(tmp_home) or {}
+	}
+	os.unsetenv('ESV_EPHEMERAL_COMPACTION_SECRET')
+	ephem_a := rand.bytes(32) or { panic('rand.bytes failed: ${err}') }
+	persisted := effective_compaction_secret(ephem_a)
+	assert persisted.len == 32
+
+	os.setenv('ESV_EPHEMERAL_COMPACTION_SECRET', '1', true)
+	ephem_b := rand.bytes(32) or { panic('rand.bytes failed: ${err}') }
+	got_ephem := effective_compaction_secret(ephem_b)
+	assert got_ephem == ephem_b
+	assert got_ephem != persisted
+
+	os.unsetenv('ESV_EPHEMERAL_COMPACTION_SECRET')
+	assert effective_compaction_secret(ephem_b) == persisted
 }

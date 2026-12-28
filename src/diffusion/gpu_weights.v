@@ -581,6 +581,9 @@ fn sync_stream_log(stream cuda.Stream, label string) {
 // scale buffers, and the workspace allocation owned by w, synchronizing the
 // associated stream first when present. Safe to call multiple times (idempotent).
 pub fn free_gpu_weights(mut w GpuModelWeights) {
+	if voidptr(w) == unsafe { nil } {
+		return
+	}
 	if w.fp8_stream != unsafe { nil } {
 		sync_stream_log(w.fp8_stream, 'free_gpu_weights')
 	}

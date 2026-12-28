@@ -431,4 +431,14 @@ fn test_stream_anthropic_server_tool_followup_thinking_blocks() {
 	assert sse_out.contains('step 1 ')
 	assert sse_out.contains('step 2')
 	assert sse_out.contains('Anthropic final answer')
+	sec := anthropic_sig_secret() or { panic(err) }
+	served := h.cfg_store.snapshot().served_name
+	expected_sig := anthropic_thinking_signature_model('msg_test_1', served, 'step 1 step 2', sec) or {
+		panic(err)
+	}
+	default_sig := anthropic_thinking_signature_model('msg_test_1', 'default', 'step 1 step 2', sec) or {
+		panic(err)
+	}
+	assert sse_out.contains('"signature":"${expected_sig}"'), 'followup signature must bind served model_name'
+	assert !sse_out.contains('"signature":"${default_sig}"'), 'followup signature must not use default model'
 }

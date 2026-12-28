@@ -31,6 +31,26 @@ es_status_t es_host_alloc_mapped(
 es_status_t es_host_free_mapped(
     void* host_ptr);
 
+/* Fail-closed Linux /proc/meminfo MemAvailable query (bytes). */
+es_status_t es_host_query_mem_available(
+    uint64_t* out_bytes);
+
+/* 2 MiB-aligned, read-only pre-touched, 2 GiB chunked cudaHostRegister with rollback. */
+es_status_t es_host_register_chunked(
+    void* host_ptr,
+    uint64_t bytes,
+    uint32_t flags,
+    uint64_t* out_registered_chunks);
+
+es_status_t es_host_unregister_chunked(
+    void* host_ptr);
+
+/* UVA mapped registration helper for host-resident embedding tables with rollback. */
+es_status_t es_host_register_embed_uva(
+    void* host_ptr,
+    uint64_t bytes,
+    void** out_dev_ptr);
+
 /* Bulk GPU BF16 -> FP16 cast for raw BF16 PLE staging. */
 es_status_t es_cast_bf16_to_f16(
     const void* src_bf16,
@@ -214,6 +234,11 @@ es_status_t es_graph_add_deps_flushed(
 /* Destroy any cached cuBLAS handle bound to stream before cudaStreamDestroy(stream). */
 void es_cublas_release_stream(es_stream_t stream);
 
+/* Refcounted per-(device, stream) CUDA Graph pin brackets.
+ * Buffer pinned_by_graph flags clear only when active_captured_graphs hits 0. */
+int es_stream_graph_pin_begin(void* stream);
+int es_stream_graph_pin_end(void* stream);
+
 /* Process-local device allocation accounting (deterministic leak oracle):
  * es_cuda_malloc_tracked/es_cuda_free_tracked wrap cudaMalloc/cudaFree and maintain
  * the live byte/count totals exposed by es_cuda_live_device_bytes/count. */
@@ -221,6 +246,14 @@ int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes);
 int es_cuda_free_tracked(void* dev_ptr);
 uint64_t cuda_host_live_device_bytes(void);
 uint64_t cuda_host_live_device_count(void);
+
+/* 1-sync dual-token argmax producing 8 B (idx0, idx1) output with NaN/tie guards. */
+es_status_t es_common_dual_argmax_f32(
+    const float* logits0_f32,
+    const float* logits1_f32,
+    int32_t vocab_size,
+    int32_t* out_pair_i32,
+    es_stream_t stream);
 
 #ifdef __cplusplus
 }

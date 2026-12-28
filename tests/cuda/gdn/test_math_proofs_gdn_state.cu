@@ -1155,11 +1155,19 @@ void test_gdn_ext_boundaries_and_sabotage(int& fails) {
     ok_wy &= (wy_diff > 0.05f);
     report_case("gdn_chunk32_bf16_wy_exact_T32_sab", ok_wy, wy_diff, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_S)); CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k));
-    CUDA_CHECK(cudaFree(d_v)); CUDA_CHECK(cudaFree(d_g)); CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_S));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_v));
+    CUDA_CHECK(cudaFree(d_g));
+    CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_gkc));
-    CUDA_CHECK(cudaFree(d_qbf)); CUDA_CHECK(cudaFree(d_kbf)); CUDA_CHECK(cudaFree(d_vbf));
-    CUDA_CHECK(cudaFree(d_gt)); CUDA_CHECK(cudaFree(d_bt)); CUDA_CHECK(cudaFree(d_yt));
+    CUDA_CHECK(cudaFree(d_qbf));
+    CUDA_CHECK(cudaFree(d_kbf));
+    CUDA_CHECK(cudaFree(d_vbf));
+    CUDA_CHECK(cudaFree(d_gt));
+    CUDA_CHECK(cudaFree(d_bt));
+    CUDA_CHECK(cudaFree(d_yt));
 }
 
 void test_gdn_law33_and_roofline(int& fails) {
@@ -1191,8 +1199,13 @@ void test_gdn_law33_and_roofline(int& fails) {
     law33::GuardedBuf<float> g_A(h_A.size()), g_dt(h_dt.size()), g_ssm(ssm_n);
     law33::GuardedBuf<half> g_out((size_t)seq_prefill * vh * d);
     law33::GuardedBuf<int32_t> g_slots(1);
-    g_qkv.upload(h_qkv); g_cw.upload(h_cw); g_cb.upload(h_cb);
-    g_a.upload(h_a); g_b.upload(h_b); g_A.upload(h_A); g_dt.upload(h_dt);
+    g_qkv.upload(h_qkv);
+    g_cw.upload(h_cw);
+    g_cb.upload(h_cb);
+    g_a.upload(h_a);
+    g_b.upload(h_b);
+    g_A.upload(h_A);
+    g_dt.upload(h_dt);
     g_slots.upload(std::vector<int32_t>{0});
 
     // 1. Real-dim GDN decode (kh=16, vh=48, d=128, seq=1)

@@ -128,6 +128,9 @@ fn (mut d AgentVerifyDebtState) record_tool_effect(tool_call_id string, tool_nam
 			'unverified_mutation'
 		}
 		tid := if target_id.trim_space().len > 0 { target_id.trim_space() } else { 'canvas' }
+		if d.entries.len >= 128 {
+			d.entries.delete(0)
+		}
 		d.entries << AgentVerifyDebtEntry{
 			tool_call_id: tool_call_id
 			target_id:    tid
@@ -451,7 +454,10 @@ fn tool_targets_removed_ref(args_json string, removed map[string]bool) bool {
 	if removed.len == 0 {
 		return false
 	}
-	m := decode_json_object(args_json) or { return false }
+	m := decode_json_object(args_json) or {
+		eprintln('[image-agent] warn=removed_ref_json_decode_failed len=${args_json.len}')
+		return false
+	}
 	for key in ['layer_id', 'source_layer_id', 'target', 'layer'] {
 		if v := m[key] {
 			if v !is json2.Null {
@@ -533,8 +539,8 @@ fn execute_agent_read_wave_parallel(mut s ImageAgentSession, calls []ImageAgentT
 		worker_sessions[i] = snapshot_agent_session_for_read_worker(&base_snap)
 	}
 	max_workers := agent_read_wave_max_workers
-	sem := chan int{cap: max_workers}
-	mut wg := sync.new_waitgroup()
+	mut async_indices := []int{cap: calls.len}
+	mut async_args := []string{len: calls.len}
 	for i := 0; i < calls.len; i++ {
 		tc := calls[i]
 		coerced := coerce_agent_tool_args_json(tc.arguments)
@@ -544,25 +550,37 @@ fn execute_agent_read_wave_parallel(mut s ImageAgentSession, calls []ImageAgentT
 				entry_epoch, req_id, mut tool_ctx)
 			continue
 		}
-		sem <- 1
-		wg.add(1)
-		ws_ptr := unsafe { &worker_sessions[i] }
-		spawn fn (idx int, ws_p &ImageAgentSession, tname string, targs string, ep i64, rid string, sem_ch chan int, mut out_arr []ImageAgentToolOutcome, mut thumb_arr []string, mut w &sync.WaitGroup) {
-			defer {
-				_ = <-sem_ch
-				w.done()
-			}
-			mut ws := unsafe { ws_p }
-			mut nil_ctx := &ServerToolContext(unsafe { nil })
-			out_arr[idx] = execute_agent_tool_call_with_ctx(mut ws, tname, targs, ep, rid, mut
-				nil_ctx)
-			if ws.base_thumb_b64.len > 0 {
-				thumb_arr[idx] = ws.base_thumb_b64
-			}
-		}(i, ws_ptr, tc.name, coerced, entry_epoch, req_id, sem, mut results, mut worker_thumbs, mut
-			wg)
+		async_args[i] = coerced
+		async_indices << i
 	}
-	wg.wait()
+	if async_indices.len > 0 {
+		n_workers := if async_indices.len < max_workers { async_indices.len } else { max_workers }
+		jobs := chan int{cap: async_indices.len}
+		for idx in async_indices {
+			jobs <- idx
+		}
+		jobs.close()
+		mut wg := sync.new_waitgroup()
+		wg.add(n_workers)
+		for _ in 0 .. n_workers {
+			spawn fn (job_ch chan int, call_list []ImageAgentToolCall, args_list []string, ep i64, rid string, mut sessions []ImageAgentSession, mut out_arr []ImageAgentToolOutcome, mut thumb_arr []string, mut w &sync.WaitGroup) {
+				defer {
+					w.done()
+				}
+				for {
+					idx := <-job_ch or { break }
+					mut nil_ctx := &ServerToolContext(unsafe { nil })
+					out_arr[idx] = execute_agent_tool_call_with_ctx(mut sessions[idx], call_list[idx].name, args_list[idx], ep, rid, mut
+						nil_ctx)
+					if sessions[idx].base_thumb_b64.len > 0 {
+						thumb_arr[idx] = sessions[idx].base_thumb_b64
+					}
+				}
+			}(jobs, calls, async_args, entry_epoch, req_id, mut worker_sessions, mut results, mut worker_thumbs, mut
+				wg)
+		}
+		wg.wait()
+	}
 	// Merge read-side metadata deterministically back onto `s` on the main thread.
 	s.mu.@lock()
 	for i, tc in calls {

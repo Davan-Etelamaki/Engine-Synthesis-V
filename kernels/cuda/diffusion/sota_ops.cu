@@ -121,7 +121,9 @@ __global__ __launch_bounds__(256) void svdquant_pack_i4_kernel(
             bad = 1;
         } else {
             if (j == lane) {
-                vmin = v; vmax = v; amax = fabsf(v);
+                vmin = v;
+                vmax = v;
+                amax = fabsf(v);
             } else {
                 vmin = (v < vmin) ? v : vmin;
                 vmax = (v > vmax) ? v : vmax;
@@ -191,7 +193,9 @@ __global__ __launch_bounds__(256) void svdquant_pack_i4_kernel(
                 const float fscale = abs_c / denom;
                 const float f_inv = 1.0f / fscale;
                 if (isfinite(fscale) && isfinite(f_inv)) {
-                    scale = fscale; inv_s = f_inv; zp = 0.0f;
+                    scale = fscale;
+                    inv_s = f_inv;
+                    zp = 0.0f;
                 }
             }
         }

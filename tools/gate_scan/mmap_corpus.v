@@ -48,9 +48,9 @@ pub mut:
 }
 
 fn open_mapped_file(path string) !MappedFile {
-	fd := C.open(&char(path.str), C.O_RDONLY)
+	fd := C.open(&char(path.str), C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC)
 	if fd < 0 {
-		return error('open failed: ${path}')
+		return error('open failed (missing, unreadable, or symlink rejected): ${path}')
 	}
 	mut st := C.stat{}
 	if C.fstat(fd, &st) != 0 {
@@ -59,7 +59,7 @@ fn open_mapped_file(path string) !MappedFile {
 	}
 	if (st.st_mode & s_ifmt) != s_ifreg {
 		C.close(fd)
-		return MappedFile{}
+		return error('non-regular file rejected: ${path}')
 	}
 	if st.st_size <= 0 {
 		C.close(fd)
@@ -105,22 +105,39 @@ fn is_binary_buffer(data []u8) bool {
 }
 
 fn count_newlines_fast(data []u8) int {
-	if data.len == 0 {
+	n := data.len
+	if n == 0 {
 		return 0
 	}
 	mut count := 0
-	mut pos := u64(0)
-	total := u64(data.len)
-	base := u64(data.data)
-	for pos < total {
-		p := C.memchr(unsafe { voidptr(base + pos) }, int(`\n`), total - pos)
-		if p == unsafe { nil } {
-			break
+	mut i := 0
+	ones := u64(0x0101010101010101)
+	highs := u64(0x8080808080808080)
+	nl_mask := u64(0x0a0a0a0a0a0a0a0a)
+	// Batched SWAR newline count: accumulate up to 255 8-byte words per lane
+	// before horizontal sum to prevent per-byte overflow.
+	for i + 8 <= n {
+		mut acc := u64(0)
+		mut rounds := 0
+		for i + 8 <= n && rounds < 255 {
+			w := unsafe { *(&u64(&data[i])) }
+			x := w ^ nl_mask
+			eq := ((x - ones) & (~x)) & highs
+			acc += eq >> 7
+			i += 8
+			rounds++
 		}
-		count++
-		pos = (u64(p) - base) + 1
+		count += int(acc & 0xff) + int((acc >> 8) & 0xff) + int((acc >> 16) & 0xff)
+			+ int((acc >> 24) & 0xff) + int((acc >> 32) & 0xff) + int((acc >> 40) & 0xff)
+			+ int((acc >> 48) & 0xff) + int((acc >> 56) & 0xff)
 	}
-	if data[data.len - 1] != `\n` {
+	for i < n {
+		if data[i] == `\n` {
+			count++
+		}
+		i++
+	}
+	if data[n - 1] != `\n` {
 		count++
 	}
 	return count
@@ -195,12 +212,24 @@ fn worker_count(n_items int) int {
 	if n_items <= 1 {
 		return 1
 	}
-	mut cpus := runtime.nr_cpus()
+	mut nr := runtime.nr_cpus()
+	if nr < 1 {
+		nr = 1
+	}
+	hard_cap := if nr > 2 { (nr - 1) / 2 } else { 1 }
+	mut cpus := 4
+	if cpus > hard_cap {
+		cpus = hard_cap
+	}
+	env_raw := os.getenv('ESV_MAX_TOTAL_JOBS').trim_space()
+	if env_raw.len > 0 {
+		env_j := env_raw.int()
+		if env_j > 0 && env_j.str() == env_raw {
+			cpus = if env_j < hard_cap { env_j } else { hard_cap }
+		}
+	}
 	if cpus < 1 {
 		cpus = 1
-	}
-	if cpus > 16 {
-		cpus = 16
 	}
 	if cpus > n_items {
 		return n_items

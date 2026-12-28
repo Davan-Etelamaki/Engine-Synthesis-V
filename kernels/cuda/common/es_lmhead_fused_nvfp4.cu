@@ -6,6 +6,7 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <mutex>
 #include <stdint.h>
 
 namespace {
@@ -101,16 +102,9 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
     }
     __syncthreads();
 
-    // Per-thread local top-4 buffer to keep register pressure low while capturing
-    // multiple high-scoring vocab rows per thread before CTA merge.
-    constexpr int LOCAL_K = 4;
-    float loc_v[LOCAL_K];
-    int32_t loc_id[LOCAL_K];
-    #pragma unroll
-    for (int j = 0; j < LOCAL_K; ++j) {
-        loc_v[j] = -FLT_MAX;
-        loc_id[j] = INT_MAX;
-    }
+    // Warp-distributed exact sorted Top-32 (1 candidate per lane = 2 regs/thread, zero spills).
+    float my_v = -FLT_MAX;
+    int32_t my_id = INT_MAX;
 
     const int rows_per_chunk = (V + num_chunks - 1) / num_chunks;
     const int v_start = chunk * rows_per_chunk;
@@ -173,65 +167,95 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
         }
-        if (lane == 0) {
-            const float logit = acc * row_gs;
-            // Insert into lane-0's local sorted top-LOCAL_K (skip non-finite logits).
-            if (isfinite(logit) && lmh_better(logit, v, loc_v[LOCAL_K - 1], loc_id[LOCAL_K - 1])) {
-                loc_v[LOCAL_K - 1] = logit;
-                loc_id[LOCAL_K - 1] = v;
-                #pragma unroll
-                for (int j = LOCAL_K - 1; j > 0; --j) {
-                    if (lmh_better(loc_v[j], loc_id[j], loc_v[j - 1], loc_id[j - 1])) {
-                        float tv = loc_v[j - 1];
-                        int32_t ti = loc_id[j - 1];
-                        loc_v[j - 1] = loc_v[j];
-                        loc_id[j - 1] = loc_id[j];
-                        loc_v[j] = tv;
-                        loc_id[j] = ti;
-                    }
-                }
+        const float logit = acc * row_gs;
+        const bool cand_ok = isfinite(logit);
+        const bool beats = cand_ok && lmh_better(logit, v, my_v, my_id);
+        const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, beats);
+        if (bmask != 0u) {
+            const int ins = __ffs(bmask) - 1;
+            const float prev_v = __shfl_up_sync(0xFFFFFFFFu, my_v, 1);
+            const int32_t prev_id = __shfl_up_sync(0xFFFFFFFFu, my_id, 1);
+            if (lane > ins) {
+                my_v = prev_v;
+                my_id = prev_id;
+            } else if (lane == ins) {
+                my_v = logit;
+                my_id = v;
             }
         }
     }
 
-    // Gather warp-level candidates (LMH_WARPS * LOCAL_K = 32 candidates) into shared memory
-    // and select exact Top-32 for this CTA.
-    __shared__ float sh_cand_v[LMH_WARPS * LOCAL_K];
-    __shared__ int32_t sh_cand_id[LMH_WARPS * LOCAL_K];
-    if (lane == 0) {
-        #pragma unroll
-        for (int j = 0; j < LOCAL_K; ++j) {
-            sh_cand_v[warp * LOCAL_K + j] = loc_v[j];
-            sh_cand_id[warp * LOCAL_K + j] = loc_id[j];
-        }
-    }
+    // Gather all warp-level Top-32 candidates (LMH_WARPS * LMH_TOP_K = 256) into shared memory
+    // and select exact Top-32 for this CTA without cross-warp truncation.
+    __shared__ float sh_cand_v[LMH_WARPS * LMH_TOP_K];
+    __shared__ int32_t sh_cand_id[LMH_WARPS * LMH_TOP_K];
+    __shared__ float sh_blk_max_v[LMH_WARPS];
+    __shared__ int32_t sh_blk_max_id[LMH_WARPS];
+    sh_cand_v[warp * LMH_TOP_K + lane] = my_v;
+    sh_cand_id[warp * LMH_TOP_K + lane] = my_id;
     __syncthreads();
 
-    // Parallel odd-even / selection sort of 32 elements by warp 0.
-    if (tid < LMH_TOP_K) {
-        float my_v = sh_cand_v[tid];
-        int32_t my_id = sh_cand_id[tid];
-        const bool my_ok = isfinite(my_v) && my_id != INT_MAX;
-        if (!my_ok) {
-            my_v = -FLT_MAX;
-            my_id = INT_MAX;
+    constexpr int kTotalCands = LMH_WARPS * LMH_TOP_K;
+    float sel_prev_v = FLT_MAX;
+    int32_t sel_prev_id = -1;
+    for (int k = 0; k < LMH_TOP_K; ++k) {
+        float best_v = -FLT_MAX;
+        int32_t best_id = INT_MAX;
+        float cv = sh_cand_v[tid];
+        int32_t cid = sh_cand_id[tid];
+        if (tid < kTotalCands && isfinite(cv) && cid != INT_MAX &&
+            (k == 0 || lmh_better(sel_prev_v, sel_prev_id, cv, cid))) {
+            best_v = cv;
+            best_id = cid;
         }
-        int rank = 0;
-        for (int j = 0; j < LMH_TOP_K; ++j) {
-            float ov = sh_cand_v[j];
-            int32_t oid = sh_cand_id[j];
-            if (!isfinite(ov) || oid == INT_MAX) {
-                ov = -FLT_MAX;
-                oid = INT_MAX;
-            }
-            if (lmh_better(ov, oid, my_v, my_id) ||
-                (ov == my_v && oid == my_id && j < tid)) {
-                rank++;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+            if (lmh_better(ov, oid, best_v, best_id)) {
+                best_v = ov;
+                best_id = oid;
             }
         }
-        const int64_t out_off = ((int64_t)b * num_chunks + chunk) * LMH_TOP_K + rank;
-        scratch_vals[out_off] = my_v;
-        scratch_ids[out_off] = my_id;
+        if (lane == 0) {
+            sh_blk_max_v[warp] = best_v;
+            sh_blk_max_id[warp] = best_id;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float wv = (lane < LMH_WARPS) ? sh_blk_max_v[lane] : -FLT_MAX;
+            int32_t wid = (lane < LMH_WARPS) ? sh_blk_max_id[lane] : INT_MAX;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+                const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
+                if (lmh_better(ov, oid, wv, wid)) {
+                    wv = ov;
+                    wid = oid;
+                }
+            }
+            if (lane == 0) {
+                sh_blk_max_v[0] = wv;
+                sh_blk_max_id[0] = wid;
+                const int64_t out_off = ((int64_t)b * num_chunks + chunk) * LMH_TOP_K + k;
+                scratch_vals[out_off] = wv;
+                scratch_ids[out_off] = wid;
+            }
+        }
+        __syncthreads();
+        sel_prev_v = sh_blk_max_v[0];
+        sel_prev_id = sh_blk_max_id[0];
+        // Barrier after reading sh_blk_max_*[0] so fast warps cannot overwrite it
+        // on iteration k+1 while slower warps are still reading sel_prev_*.
+        __syncthreads();
+        if (sel_prev_id == INT_MAX) {
+            for (int r = k + 1 + tid; r < LMH_TOP_K; r += LMH_THREADS) {
+                const int64_t out_off = ((int64_t)b * num_chunks + chunk) * LMH_TOP_K + r;
+                scratch_vals[out_off] = -FLT_MAX;
+                scratch_ids[out_off] = INT_MAX;
+            }
+            break;
+        }
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -505,9 +529,16 @@ es_status_t es_lmhead_nvfp4_fused_mask_top32(
     if (smem_bytes + 320u > 49152u) {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return ES_ERR_CUDA;
+        static std::mutex s_pass1_attr_mu;
         static size_t s_pass1_smem_cap[16] = {};
         if (dev < 0 || dev >= 16) return ES_ERR_CUDA;
+        std::lock_guard<std::mutex> lock(s_pass1_attr_mu);
         if (smem_bytes > s_pass1_smem_cap[dev]) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+                cap_st != cudaStreamCaptureStatusNone) {
+                return ES_ERR_UNSUPPORTED;
+            }
             cudaError_t aerr = cudaFuncSetAttribute(
                 lmhead_nvfp4_fused_pass1_kernel,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -562,9 +593,16 @@ es_status_t es_lmhead_cluster_major_readout_f16(
     if (smem_bytes + 320u > 49152u) {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return ES_ERR_CUDA;
+        static std::mutex s_cm_attr_mu;
         static size_t s_cm_smem_cap[16] = {};
         if (dev < 0 || dev >= 16) return ES_ERR_CUDA;
+        std::lock_guard<std::mutex> lock(s_cm_attr_mu);
         if (smem_bytes > s_cm_smem_cap[dev]) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing((cudaStream_t)stream, &cap_st) == cudaSuccess &&
+                cap_st != cudaStreamCaptureStatusNone) {
+                return ES_ERR_UNSUPPORTED;
+            }
             cudaError_t aerr = cudaFuncSetAttribute(
                 lmhead_cluster_major_readout_f16_kernel,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -583,6 +621,105 @@ es_status_t es_lmhead_cluster_major_readout_f16(
         out_vals,
         out_ids,
         V, K, num_clusters, top_clusters, top_k);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+}
+
+// 1-sync dual-token argmax producing 8 B (idx0, idx1) output with NaN/lowest-index tie guards.
+__global__ __launch_bounds__(256) void common_dual_argmax_f32_kernel(
+    const float* __restrict__ logits0,
+    const float* __restrict__ logits1,
+    int32_t vocab_size,
+    int32_t* __restrict__ out_pair)
+{
+    __shared__ float sh_v0[8];
+    __shared__ int32_t sh_i0[8];
+    __shared__ float sh_v1[8];
+    __shared__ int32_t sh_i1[8];
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+
+    float best_v0 = -INFINITY;
+    int32_t best_i0 = INT32_MAX;
+    float best_v1 = -INFINITY;
+    int32_t best_i1 = INT32_MAX;
+
+    for (int32_t i = tid; i < vocab_size; i += 256) {
+        const float v0 = logits0[i];
+        if (!isnan(v0) && (best_i0 == INT32_MAX || v0 > best_v0 || (v0 == best_v0 && i < best_i0))) {
+            best_v0 = v0;
+            best_i0 = i;
+        }
+        const float v1 = logits1[i];
+        if (!isnan(v1) && (best_i1 == INT32_MAX || v1 > best_v1 || (v1 == best_v1 && i < best_i1))) {
+            best_v1 = v1;
+            best_i1 = i;
+        }
+    }
+
+    #pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        const float pv0 = __shfl_xor_sync(0xFFFFFFFFu, best_v0, off);
+        const int32_t pi0 = __shfl_xor_sync(0xFFFFFFFFu, best_i0, off);
+        if (pi0 != INT32_MAX && (best_i0 == INT32_MAX || pv0 > best_v0 || (pv0 == best_v0 && pi0 < best_i0))) {
+            best_v0 = pv0;
+            best_i0 = pi0;
+        }
+        const float pv1 = __shfl_xor_sync(0xFFFFFFFFu, best_v1, off);
+        const int32_t pi1 = __shfl_xor_sync(0xFFFFFFFFu, best_i1, off);
+        if (pi1 != INT32_MAX && (best_i1 == INT32_MAX || pv1 > best_v1 || (pv1 == best_v1 && pi1 < best_i1))) {
+            best_v1 = pv1;
+            best_i1 = pi1;
+        }
+    }
+    if (lane == 0) {
+        sh_v0[warp] = best_v0;
+        sh_i0[warp] = best_i0;
+        sh_v1[warp] = best_v1;
+        sh_i1[warp] = best_i1;
+    }
+    __syncthreads();  // Exactly 1 CTA barrier.
+
+    if (warp == 0) {
+        float bv0 = (lane < 8) ? sh_v0[lane] : -INFINITY;
+        int32_t bi0 = (lane < 8) ? sh_i0[lane] : INT32_MAX;
+        float bv1 = (lane < 8) ? sh_v1[lane] : -INFINITY;
+        int32_t bi1 = (lane < 8) ? sh_i1[lane] : INT32_MAX;
+        #pragma unroll
+        for (int32_t off = 4; off > 0; off >>= 1) {
+            const float pv0 = __shfl_xor_sync(0xFFFFFFFFu, bv0, off);
+            const int32_t pi0 = __shfl_xor_sync(0xFFFFFFFFu, bi0, off);
+            if (pi0 != INT32_MAX && (bi0 == INT32_MAX || pv0 > bv0 || (pv0 == bv0 && pi0 < bi0))) {
+                bv0 = pv0;
+                bi0 = pi0;
+            }
+            const float pv1 = __shfl_xor_sync(0xFFFFFFFFu, bv1, off);
+            const int32_t pi1 = __shfl_xor_sync(0xFFFFFFFFu, bi1, off);
+            if (pi1 != INT32_MAX && (bi1 == INT32_MAX || pv1 > bv1 || (pv1 == bv1 && pi1 < bi1))) {
+                bv1 = pv1;
+                bi1 = pi1;
+            }
+        }
+        if (lane == 0) {
+            out_pair[0] = (bi0 == INT32_MAX) ? 0 : bi0;
+            out_pair[1] = (bi1 == INT32_MAX) ? 0 : bi1;
+        }
+    }
+}
+
+es_status_t es_common_dual_argmax_f32(
+    const float* logits0_f32,
+    const float* logits1_f32,
+    int32_t vocab_size,
+    int32_t* out_pair_i32,
+    es_stream_t stream)
+{
+    if (!logits0_f32 || !logits1_f32 || !out_pair_i32 || vocab_size <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    common_dual_argmax_f32_kernel<<<1, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        logits0_f32, logits1_f32, vocab_size, out_pair_i32);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

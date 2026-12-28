@@ -2,6 +2,7 @@ module server
 
 import cognition
 import kv
+import math
 import net.http
 import storage
 import tokenizer
@@ -67,8 +68,8 @@ fn (mut h Handler) handle_runtime_multimodal(req http.Request) http.Response {
 	mm_enabled := ve.cache.cfg.enabled
 	ve.cache.mu.unlock()
 
+	ve_entries := ve.encoder_cache.len()
 	ve.encoder_cache.mu.@lock()
-	ve_entries := ve.encoder_cache.entries.len
 	ve_max_entries := ve.encoder_cache.max_entries
 	ve_used_bytes := ve.encoder_cache.used_bytes
 	ve_max_bytes := ve.encoder_cache.max_bytes
@@ -159,18 +160,21 @@ fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
 	regex_res := cognition.validate_regex_grammar(regex_pat, cognition.GrammarLimits{})
 
 	mut fsm := cognition.new_json_grammar_fsm()
-	fsm_allows_brace := fsm.allows_token_bytes('{'.bytes())
 	mask_bm, mask_hits := h.vocab_trie.compile_json_mask_trie(fsm)
 	mask_allowed := mask_bm.allowed_count()
 
-	gbnf := cognition.compile_json_schema_to_gbnf(schema_json) or { cognition.GbnfGrammar{} }
+	gbnf := cognition.compile_json_schema_to_gbnf(schema_json) or {
+		return err_resp(.bad_request, 'Invalid JSON schema: ${err.msg()}', 'invalid_schema')
+	}
 	gbnf_st := gbnf.new_state()
 	branch_acc := gbnf.preview_draft_branches(gbnf_st, [[0]], vocab)
 	narrow_gbnf := gbnf.narrow_allowed_ids(gbnf_st, vocab, -1)
 	narrow_bm := cognition.extract_narrow_allowed_ids(mask_bm.as_u32_words(), vocab.len)
 	narrow_tok, _ := cognition.narrow_sample_softmax(raw_logits, narrow_bm, f32(0.7),
 		f32(0.95), 0, f32(0.0), 0.5)
-	mut pda := cognition.new_json_schema_pda(schema_json, false) or { cognition.JsonSchemaPda{} }
+	mut pda := cognition.new_json_schema_pda(schema_json, false) or {
+		return err_resp(.bad_request, 'Invalid JSON schema: ${err.msg()}', 'invalid_schema')
+	}
 	pda_fed := pda.feed_text('{}')
 	pda_complete := pda.validate_complete_json()
 	mut forced_count := 0
@@ -194,7 +198,7 @@ fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
 	})
 	tb_cfg := cognition.parse_thinking_budget_request(req.data, 128, 4096)
 	mut tb_ctrl := cognition.new_thinking_budget_controller_from_config(tb_cfg, true)
-	tb_act := tb_ctrl.observe_token_with_id(u32(0), '{', true)
+	tb_act := tb_ctrl.observe_token_with_signals('{', true, f32(0.0), false, f32(0.0), false)
 	ans_limit := cognition.effective_answer_token_limit(4096, tb_ctrl.think_tokens)
 	loop_cfg := cognition.LoopLatentConfig{}
 	reuse_kv := loop_cfg.should_reuse_base_kv(1)
@@ -214,7 +218,6 @@ fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
 
 	mut stuck_st := cognition.StuckEscapeState{}
 	stuck_verdict := cognition.check_stuck_escape(mut stuck_st, 'inspect:status')
-	sandbox_verdict := cognition.verify_python_sandbox_policy('x = 1 + 2')
 	eagle_mix := cognition.new_eagle3_feature_mix(2, 12, 24)
 	eagle_fused := eagle_mix.fuse_hidden_f32([f32(1.0)], [f32(2.0)], [f32(3.0)])
 	canon_msgs, _ := cognition.canonicalize_chat_history([
@@ -232,27 +235,14 @@ fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
 		trig_len = tfsm.current_match_len()
 	}
 
-	mut dispatcher := cognition.new_default_tag_dispatcher()
-	dispatcher.add_rule(cognition.TagDispatchRule{
-		open_tag:  '<tool_call>'
-		close_tag: '</tool_call>'
-	})
-	close_think_tag := if prompt_text.contains('[THINK]') || prompt_text.contains('[/THINK]') {
-		'[/THINK]'
-	} else {
-		'</think>'
-	}
-	dispatcher.set_suppressed(false, close_think_tag)
-	dispatcher.reset_buffer()
-
-	param_close_idx := cognition.find_valid_param_close('value</parameter>', false)
+	param_close_idx, _ := cognition.find_valid_param_close_with_len('value</parameter>', false, false)
 	mut tmpl_ctrl := cognition.new_dynamic_template_controller(map[string]cognition.ResponseTemplate{})
 	fs_rules := cognition.compile_factorspec_from_schema(schema_json)
 	tmpl_ctrl.attach_relational_constraints(fs_rules)
 	ff_chunk := cognition.try_fast_forward_template(mut tmpl_ctrl, mut fsm)
 	closed_param := tmpl_ctrl.close_current_xml_parameter()
 
-	return json_resp(.ok, '{"cjk_env":${cjk_env},"has_cjk":${has_cjk},"cjk_applied":${cjk_applied},"mbr_idx":${mbr.selected_index},"regex_valid":${regex_res.ok},"fsm_allows_brace":${fsm_allows_brace},"mask_allowed":${mask_allowed},"mask_hits":${mask_hits},"gbnf_rules":${gbnf.rules.len},"branch_acc":${branch_acc.len},"narrow_gbnf":${narrow_gbnf.allowed_ids.len},"narrow_tok":${narrow_tok},"pda_fed":${pda_fed},"pda_complete":${pda_complete},"forced_count":${forced_count},"draft_acc":${draft_acc},"lp_spans":${lp_spans.len},"loop_tok":${loop_tok},"loop_tc":${loop_tc},"tb_act":${int(tb_act)},"ans_limit":${ans_limit},"reuse_kv":${reuse_kv},"dry_hits":${dry_hits},"win_hits":${win_hits},"eff_max_tokens":${eff_samp.max_tokens},"eos_tier":${eos_res.tier},"rejected_off":${rej_off},"stuck_reps":${stuck_verdict.repeat_count},"sandbox_ok":${sandbox_verdict.allowed},"eagle_len":${eagle_fused.len},"canon_msgs":${canon_msgs.len},"rendered_len":${rendered_chat.text.len},"trig_len":${trig_len},"param_close_idx":${param_close_idx},"ff_len":${ff_chunk.len},"closed_param":${jstr(closed_param)}}')
+	return json_resp(.ok, '{"cjk_env":${cjk_env},"has_cjk":${has_cjk},"cjk_applied":${cjk_applied},"mbr_idx":${mbr.selected_index},"regex_valid":${regex_res.ok},"mask_allowed":${mask_allowed},"mask_hits":${mask_hits},"gbnf_rules":${gbnf.rules.len},"branch_acc":${branch_acc.len},"narrow_gbnf":${narrow_gbnf.allowed_ids.len},"narrow_tok":${narrow_tok},"pda_fed":${pda_fed},"pda_complete":${pda_complete},"forced_count":${forced_count},"draft_acc":${draft_acc},"lp_spans":${lp_spans.len},"loop_tok":${loop_tok},"loop_tc":${loop_tc},"tb_act":${int(tb_act)},"ans_limit":${ans_limit},"reuse_kv":${reuse_kv},"dry_hits":${dry_hits},"win_hits":${win_hits},"eff_max_tokens":${eff_samp.max_tokens},"eos_tier":${eos_res.tier},"rejected_off":${rej_off},"stuck_reps":${stuck_verdict.repeat_count},"eagle_len":${eagle_fused.len},"canon_msgs":${canon_msgs.len},"rendered_len":${rendered_chat.text.len},"trig_len":${trig_len},"param_close_idx":${param_close_idx},"ff_len":${ff_chunk.len},"closed_param":${jstr(closed_param)}}')
 }
 
 fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response {
@@ -270,6 +260,9 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 	}
 
 	mut dg := cognition.new_json_degeneration_guard(cognition.JsonDegenerationGuardConfig{})
+	for b in sample_text.bytes() {
+		dg.advance_byte(b)
+	}
 	filtered := dg.filter_allowed_bytes([u64(0xffffffffffffffff), 0xffffffffffffffff, 0, 0]!)
 	dg.enter_array(8, 0)
 	dg.record_array_item() or {
@@ -279,8 +272,17 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 		eprintln('[runtime_integrations] exit_array failed: ${err}')
 	}
 
-	arena := cognition.new_prefix_parser_arena(0, filtered, 'root')
-	rb_id := arena.rollback_to_depth(0, 0) or {
+	mut arena := cognition.new_prefix_parser_arena(0, filtered, 'root')
+	mut tip_id := 0
+	if sample_text.len > 0 {
+		tip_id = arena.step(0, int(sample_text[0]), fn (st u64, tok int) (u64, [4]u64, string) {
+			return st ^ u64(tok), [u64(0xffffffffffffffff), 0xffffffffffffffff, 0, 0]!, 'b_${tok}'
+		}) or {
+			eprintln('[runtime_integrations] arena.step failed: ${err}')
+			0
+		}
+	}
+	rb_id := arena.rollback_to_depth(tip_id, 0) or {
 		eprintln('[runtime_integrations] rollback_to_depth failed: ${err}')
 		0
 	}
@@ -304,6 +306,8 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 	}
 	mut gcache := cognition.new_generational_token_cache(budget)
 	seeded := gcache.seed(seq_key, [u32(1), u32(2)])
+	put_wiped := gcache.put(union_key, [u32(3), u32(4)])
+	cached_len := (gcache.get(union_key) or { []u32{} }).len
 
 	logits := [f32(0.5), 1.2, 0.0, 2.0]
 	splade_fast := cognition.pool_splade_max_then_log1p(logits, 2, 2) or {
@@ -312,12 +316,30 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 	splade_ref := cognition.pool_splade_log1p_then_max_ref(logits, 2, 2) or {
 		[]cognition.SparseTermWeight{}
 	}
+	mut splade_parity := splade_fast.len == splade_ref.len
+	if splade_parity {
+		for i in 0 .. splade_fast.len {
+			if splade_fast[i].token_id != splade_ref[i].token_id
+				|| math.f32_bits(splade_fast[i].weight) != math.f32_bits(splade_ref[i].weight) {
+				splade_parity = false
+				break
+			}
+		}
+	}
 
 	mut mv_batch := cognition.new_packed_f16_multivector_batch()
-	_ = mv_batch.append_item_f32([f32(1.0), 0.5, 0.25, 0.125], 2, 2) or {
+	mv_desc := mv_batch.append_item_f32([f32(1.0), 0.5, 0.25, 0.125], 2, 2) or {
+		eprintln('[server] WARN: runtime_integrations multivector append failed: ${err}')
 		cognition.MultivectorSliceDesc{}
 	}
-	unpacked := mv_batch.unpack_item_f32(0) or { []f32{} }
+	unpacked := if mv_desc.num_tokens > 0 {
+		mv_batch.unpack_item_f32(0) or {
+			eprintln('[server] WARN: runtime_integrations multivector unpack failed: ${err}')
+			[]f32{}
+		}
+	} else {
+		[]f32{}
+	}
 	prepped := cognition.apply_text_prep(cognition.TextPrepConfig{
 		query_template:      '{text}'
 		doc_template:        '{text}'
@@ -325,7 +347,7 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 		collapse_whitespace: true
 	}, true, sample_text, '') or { sample_text }
 
-	return json_resp(.ok, '{"state_depth":${st_at.depth},"union_key":${jstr(union_key)},"seq_key":${jstr(seq_key)},"ac_matches":${ac_matches},"seeded":${seeded},"splade_fast":${splade_fast.len},"splade_ref":${splade_ref.len},"unpacked_len":${unpacked.len},"prepped":${jstr(prepped)}}')
+	return json_resp(.ok, '{"state_depth":${st_at.depth},"union_key":${jstr(union_key)},"seq_key":${jstr(seq_key)},"ac_matches":${ac_matches},"seeded":${seeded},"put_wiped":${put_wiped},"cached_len":${cached_len},"splade_fast":${splade_fast.len},"splade_ref":${splade_ref.len},"splade_parity":${splade_parity},"unpacked_len":${unpacked.len},"prepped":${jstr(prepped)}}')
 }
 
 fn (mut h Handler) handle_runtime_kv(req http.Request) http.Response {

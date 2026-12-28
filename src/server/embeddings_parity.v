@@ -1,5 +1,6 @@
 module server
 
+import cognition
 import config
 import encoding.base64
 import json2
@@ -57,6 +58,12 @@ fn (mut h Handler) decode_token_id_array(arr []json2.Any) ?string {
 	}
 	if tk := h.tok {
 		return tk.decode(ids)
+	}
+	h.eg2_mu.@lock()
+	eg2 := h.eg2_engine
+	h.eg2_mu.unlock()
+	if eg2 != unsafe { nil } {
+		return eg2.tok.decode(ids)
 	}
 	mut bytes := []u8{cap: ids.len}
 	for id in ids {
@@ -159,14 +166,94 @@ fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
 			encoding_format = ef_any.str().trim_space().to_lower()
 		}
 	}
-	if encoding_format !in ['float', 'base64'] {
-		return err_resp(.bad_request, "Unsupported encoding_format '${encoding_format}'; expected 'float' or 'base64'", 'invalid_request_error')
+	if encoding_format !in ['float', 'base64', 'multivector_f16'] {
+		return err_resp(.bad_request, "Unsupported encoding_format '${encoding_format}'; expected 'float', 'base64', or 'multivector_f16'", 'invalid_request_error')
+	}
+	pooling_mode := if p_any := req_map['pooling'] {
+		p_any.str().trim_space().to_lower()
+	} else {
+		''
+	}
+	if pooling_mode == 'splade' {
+		sl_any := req_map['splade_logits'] or {
+			return err_resp(.bad_request, 'splade_logits required when pooling=splade', 'invalid_request_error')
+		}
+		seq_len_s := (req_map['seq_len'] or { json2.Any(0) }).int()
+		vocab_size_s := (req_map['vocab_size'] or { json2.Any(0) }).int()
+		sl_arr := sl_any.as_array()
+		mut sl_f32 := []f32{cap: sl_arr.len}
+		for item in sl_arr {
+			sl_f32 << f32(item.f64())
+		}
+		sparse := cognition.pool_splade_max_then_log1p(sl_f32, seq_len_s, vocab_size_s) or {
+			return err_resp(.bad_request, 'Invalid SPLADE input: ${err}', 'invalid_request_error')
+		}
+		verify_ref := (req_map['verify_ref'] or { json2.Any(false) }).bool()
+		if verify_ref {
+			ref_sparse := cognition.pool_splade_log1p_then_max_ref(sl_f32, seq_len_s, vocab_size_s) or {
+				return err_resp(.internal_server_error, 'SPLADE reference check failed: ${err}', 'server_error')
+			}
+			if ref_sparse.len != sparse.len {
+				return err_resp(.internal_server_error, 'SPLADE ref parity len mismatch: fast=${sparse.len} ref=${ref_sparse.len}', 'server_error')
+			}
+			for i, sw in sparse {
+				rw := ref_sparse[i]
+				if sw.token_id != rw.token_id || math.f32_bits(sw.weight) != math.f32_bits(rw.weight) {
+					return err_resp(.internal_server_error, 'SPLADE ref parity mismatch at index ${i}', 'server_error')
+				}
+			}
+		}
+		mut sb_s := strings.new_builder(256)
+		sb_s.write_string('{"object":"list","pooling":"splade"')
+		if verify_ref {
+			sb_s.write_string(',"ref_parity":true')
+		}
+		sb_s.write_string(',"data":[{"object":"sparse_embedding","index":0,"indices":[')
+		for i, sw in sparse {
+			if i > 0 {
+				sb_s.write_u8(`,`)
+			}
+			sb_s.write_string('${sw.token_id}')
+		}
+		sb_s.write_string('],"values":[')
+		for i, sw in sparse {
+			if i > 0 {
+				sb_s.write_u8(`,`)
+			}
+			sb_s.write_string('${sanitize_f32(sw.weight):.6f}')
+		}
+		sb_s.write_string(']}]}')
+		return json_resp(.ok, sb_s.str())
+	}
+	query_tmpl := (req_map['query_template'] or { json2.Any('') }).str()
+	doc_tmpl := (req_map['doc_template'] or { json2.Any('') }).str()
+	instruction := (req_map['instruction'] or { json2.Any('') }).str()
+	collapse_ws := (req_map['collapse_whitespace'] or { json2.Any(false) }).bool()
+	if query_tmpl.len > 0 || doc_tmpl.len > 0 || collapse_ws {
+		prep_cfg := cognition.TextPrepConfig{
+			query_template:      query_tmpl
+			doc_template:        doc_tmpl
+			trim_whitespace:     true
+			collapse_whitespace: collapse_ws
+		}
+		mut prepped := []string{cap: inputs.len}
+		for inp in inputs {
+			p := cognition.apply_text_prep(prep_cfg, task_name == 'query', inp, instruction) or {
+				return err_resp(.bad_request, 'Invalid text prep template: ${err}', 'invalid_request_error')
+			}
+			prepped << p
+		}
+		inputs = prepped.clone()
 	}
 	cfg := h.cfg_store.snapshot()
 	eg2 := h.get_eg2_engine(cfg.model_dir) or {
 		return err_resp(.bad_request, 'EmbeddingGemma-2 model not available at ${cfg.model_dir}: ${err}', 'unsupported_model')
 	}
-	task := if task_name == 'query' { model.Eg2EncodeTask.query } else { model.Eg2EncodeTask.document }
+	task := if task_name == 'query' {
+		model.Eg2EncodeTask.query
+	} else {
+		model.Eg2EncodeTask.document
+	}
 	vecs := eg2.encode_embeddings_task(inputs, dims, task) or {
 		err_msg := '${err}'
 		if err_msg.contains('dimension') {
@@ -180,22 +267,39 @@ fn (mut h Handler) handle_embeddings(req http.Request) http.Response {
 	}
 	mut sb := strings.new_builder(4096)
 	sb.write_string('{"object":"list","data":[')
-	for i, v in vecs {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		if encoding_format == 'base64' {
-			sb.write_string('{"object":"embedding","index":${i},"embedding":${jstr(encode_embedding_f32_base64(v))}}')
-		} else {
-			sb.write_string('{"object":"embedding","index":${i},"embedding":[')
-			for j, f in v {
-				if j > 0 {
-					sb.write_string(',')
-				}
-				cf := sanitize_f32(f)
-				sb.write_string('${cf:.6f}')
+	if encoding_format == 'multivector_f16' {
+		mut mv_batch := cognition.new_packed_f16_multivector_batch()
+		for i, v in vecs {
+			desc := mv_batch.append_item_f32(v, 1, v.len) or {
+				return err_resp(.internal_server_error, 'multivector_f16 pack failed: ${err}', 'embedding_failed')
 			}
-			sb.write_string(']}')
+			unpacked := mv_batch.unpack_item_f32(i) or {
+				return err_resp(.internal_server_error, 'multivector_f16 unpack failed: ${err}', 'embedding_failed')
+			}
+			if i > 0 {
+				sb.write_string(',')
+			}
+			slice_b64 := base64.encode(mv_batch.buffer[desc.byte_offset..desc.byte_offset + desc.byte_len])
+			sb.write_string('{"object":"embedding","index":${i},"encoding_format":"multivector_f16","num_tokens":${desc.num_tokens},"token_dims":${unpacked.len},"embedding":${jstr(slice_b64)}}')
+		}
+	} else {
+		for i, v in vecs {
+			if i > 0 {
+				sb.write_string(',')
+			}
+			if encoding_format == 'base64' {
+				sb.write_string('{"object":"embedding","index":${i},"embedding":${jstr(encode_embedding_f32_base64(v))}}')
+			} else {
+				sb.write_string('{"object":"embedding","index":${i},"embedding":[')
+				for j, f in v {
+					if j > 0 {
+						sb.write_string(',')
+					}
+					cf := sanitize_f32(f)
+					sb.write_string('${cf:.6f}')
+				}
+				sb.write_string(']}')
+			}
 		}
 	}
 	sb.write_string('],"model":${jstr(cfg.served_name)},"usage":{"prompt_tokens":${prompt_toks},"total_tokens":${prompt_toks}}}')
@@ -408,6 +512,31 @@ fn (mut h Handler) handle_apply_template(req http.Request) http.Response {
 	}
 	preserve_think := (req_map['preserve_thinking'] or { json2.Any(true) }).bool()
 	custom_tpl := (req_map['chat_template'] or { json2.Any('') }).str()
+	want_spans := (req_map['return_generation_spans'] or { json2.Any(false) }).bool()
+	if want_spans && custom_tpl.len > 0 {
+		jres := cognition.render_chat_template_with_spans(custom_tpl, msgs, cognition.JinjaChatRenderOptions{
+			add_generation_prompt: true
+			enable_thinking:       enable_think
+			pure_content:          !enable_think
+			tools:                 tools
+		}) or {
+			return err_resp(.bad_request, 'Invalid chat_template: ${err}', 'invalid_request_error')
+		}
+		mut sp_sb := strings.new_builder(64)
+		sp_sb.write_u8(`[`)
+		for si, sp in jres.generation_spans {
+			if si > 0 {
+				sp_sb.write_u8(`,`)
+			}
+			if sp.len >= 2 {
+				sp_sb.write_string('[${sp[0]},${sp[1]}]')
+			} else {
+				sp_sb.write_string('[]')
+			}
+		}
+		sp_sb.write_u8(`]`)
+		return json_resp(.ok, '{"prompt":${jstr(jres.text)},"generation_spans":${sp_sb.str()}}')
+	}
 	rendered := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
 	return json_resp(.ok, '{"prompt":${jstr(rendered)}}')
 }

@@ -3,6 +3,7 @@
 # Sourced by scripts/check_gpu_contracts.sh; uses extract_v_fn_body from common.sh.
 
 # Gate 11: No Silent CUDA / Linear Projection Error Swallowing in NemoChonk model files
+set -o pipefail
 check_gate_11_no_silent_cuda_swallow() {
     local nc_file="$1"
     if [[ ! -f "${nc_file}" ]]; then

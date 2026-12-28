@@ -480,15 +480,31 @@ fn exl3_dequant_cache_can_fit(free_vram_bytes u64, current_cached_bytes u64, k_d
 	if k_dim <= 0 || n_dim <= 0 {
 		return false
 	}
-	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or { return false }
-	bf16_bytes := checked_mul_u64(elems, u64(2)) or { return false }
-	f32_bytes := checked_mul_u64(elems, u64(4)) or { return false }
-	projected_cached := checked_add_u64(current_cached_bytes, bf16_bytes) or { return false }
+	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit elem overflow (${k_dim}x${n_dim}): ${err}')
+		return false
+	}
+	bf16_bytes := checked_mul_u64(elems, u64(2)) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit bf16 overflow (${elems}): ${err}')
+		return false
+	}
+	f32_bytes := checked_mul_u64(elems, u64(4)) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit f32 overflow (${elems}): ${err}')
+		return false
+	}
+	projected_cached := checked_add_u64(current_cached_bytes, bf16_bytes) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit cache sum overflow (${current_cached_bytes}+${bf16_bytes}): ${err}')
+		return false
+	}
 	if projected_cached > exl3_dequant_cache_max_bytes {
 		return false
 	}
-	transient_need := checked_add_u64(bf16_bytes, f32_bytes) or { return false }
+	transient_need := checked_add_u64(bf16_bytes, f32_bytes) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit transient overflow (${bf16_bytes}+${f32_bytes}): ${err}')
+		return false
+	}
 	required := checked_add_u64(transient_need, exl3_dequant_cache_min_free_vram_bytes) or {
+		eprintln('[diffusion] exl3_dequant_cache_can_fit required overflow (${transient_need}): ${err}')
 		return false
 	}
 	return free_vram_bytes >= required

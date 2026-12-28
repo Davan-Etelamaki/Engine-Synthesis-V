@@ -793,6 +793,89 @@ fn test_rans256_decode_rejects_trailing_garbage_and_bad_state() {
 	}
 }
 
+fn test_espack_codec_roundtrips_rans_nvfp4_hadamard_and_mxfp8() {
+	// 1. .espack rANS-256 archive pack -> parse -> decode exact round-trip.
+	syms := [u8(0), 1, 2, 1, 0, 3, 2, 1, 0, 0, 42, 42, 255, 7, 7, 7]
+	arch := encode_espack_rans256_archive('qwen3', syms) or {
+		assert false, 'encode_espack_rans256_archive failed: ${err}'
+		return
+	}
+	hdr, dec := decode_espack_rans256_archive(arch) or {
+		assert false, 'decode_espack_rans256_archive failed: ${err}'
+		return
+	}
+	assert hdr.arch == 'qwen3'
+	assert hdr.quant == .rans_256
+	assert hdr.tensor_count == 1
+	assert dec == syms
+	// Tampering payload byte must fail rANS state or CRC check.
+	mut bad_arch := arch.clone()
+	bad_arch[bad_arch.len - 1] ^= u8(0xff)
+	if _, _ := decode_espack_rans256_archive(bad_arch) {
+		assert false, 'decode_espack_rans256_archive must reject corrupted bitstream'
+	}
+	// Truncated archive must fail closed.
+	if _, _ := decode_espack_rans256_archive(arch[..arch.len - 1]) {
+		assert false, 'decode_espack_rans256_archive must reject truncated payload'
+	}
+	// 2. Hadamard + BF16 + NVFP4 pack -> dequant round-trip (non-degenerate 16-elem power-of-2 vector).
+	mut weights := []f32{len: 16}
+	for i := 0; i < 16; i++ {
+		weights[i] = f32(i - 8) * 0.25
+	}
+	nv_plain := encode_espack_f32_to_nvfp4(weights, 16, false) or {
+		assert false, 'encode_espack_f32_to_nvfp4 (plain) failed: ${err}'
+		return
+	}
+	deq_plain := decode_espack_nvfp4_to_f32(nv_plain, false) or {
+		assert false, 'decode_espack_nvfp4_to_f32 (plain) failed: ${err}'
+		return
+	}
+	assert deq_plain.len == weights.len
+	mut max_err_plain := f32(0.0)
+	for i := 0; i < weights.len; i++ {
+		d := if weights[i] >= deq_plain[i] { weights[i] - deq_plain[i] } else { deq_plain[i] - weights[i] }
+		if d > max_err_plain {
+			max_err_plain = d
+		}
+	}
+	assert max_err_plain < f32(0.35), 'plain NVFP4 max_err too large: ${max_err_plain}'
+	nv_had := encode_espack_f32_to_nvfp4(weights, 16, true) or {
+		assert false, 'encode_espack_f32_to_nvfp4 (hadamard) failed: ${err}'
+		return
+	}
+	deq_had := decode_espack_nvfp4_to_f32(nv_had, true) or {
+		assert false, 'decode_espack_nvfp4_to_f32 (hadamard) failed: ${err}'
+		return
+	}
+	assert deq_had.len == weights.len
+	mut max_err_had := f32(0.0)
+	for i := 0; i < weights.len; i++ {
+		d := if weights[i] >= deq_had[i] { weights[i] - deq_had[i] } else { deq_had[i] - weights[i] }
+		if d > max_err_had {
+			max_err_had = d
+		}
+	}
+	assert max_err_had < f32(0.5), 'Hadamard NVFP4 max_err too large: ${max_err_had}'
+	// Wrong format passed to decode_espack_nvfp4_to_f32 must fail closed.
+	mxfp_vals := []u8{len: 32, init: u8(0x38)}
+	mxfp_blk := convert_espack_mxfp8_block(mxfp_vals, [u8(129)], 32) or {
+		assert false, 'convert_espack_mxfp8_block failed: ${err}'
+		return
+	}
+	assert mxfp_blk.target_format == .fp8_e4m3
+	assert mxfp_blk.scales.len == 1
+	assert mxfp_blk.scales[0] == f32(4.0) // 2^(129-127)
+	assert mxfp_blk.packed_bytes == mxfp_vals
+	if _ := decode_espack_nvfp4_to_f32(mxfp_blk, false) {
+		assert false, 'decode_espack_nvfp4_to_f32 must reject non-nvfp4 block'
+	}
+	// Non-matching UE8M0 exponent count must fail closed.
+	if _ := convert_espack_mxfp8_block(mxfp_vals, [u8(127), 128], 32) {
+		assert false, 'convert_espack_mxfp8_block must reject mismatched ue8m0_exps len'
+	}
+}
+
 fn test_load_model_config_rope_scaling_and_head_geometry_validation() {
 	tmp_dir := os.join_path(os.temp_dir(), 'es_cfg_val_${os.getpid()}')
 	os.rmdir_all(tmp_dir) or {}
@@ -1035,4 +1118,77 @@ fn test_moe_prefetch_queue_drain_ready_fast_and_partial_paths() {
 	assert q.entries[0].layer_idx == 2 && !q.entries[0].ready
 	assert q.entries[1].layer_idx == 4 && !q.entries[1].ready
 	assert q.drained_count == 14
+}
+
+fn test_compute_model_weight_fingerprint_v2_detects_content_change() {
+	tmp := os.join_path(os.temp_dir(), 'esv_wk_fp_v2_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		if os.exists(tmp) {
+			os.rmdir_all(tmp) or { panic(err) }
+		}
+	}
+	shard := os.join_path(tmp, 'model-00001-of-00001.safetensors')
+	os.write_file_array(shard, []u8{len: 128, init: u8(0x11)}) or { panic(err) }
+	manifest := ModelManifest{
+		dir:    tmp
+		shards: [
+			SafetensorsFile{
+				path:        shard
+				data_offset: 8
+			},
+		]
+	}
+	fp1 := compute_model_weight_fingerprint_v2(manifest, false)
+	fp1_skip := compute_model_weight_fingerprint_v2(manifest, true)
+	assert fp1.len == 64
+	assert fp1 == compute_model_weight_fingerprint_v2(manifest, false)
+	assert fp1 != fp1_skip
+	// Mutating bytes inside the 64 KiB sample window must change v2 fingerprint.
+	os.write_file_array(shard, []u8{len: 128, init: u8(0x22)}) or { panic(err) }
+	fp2 := compute_model_weight_fingerprint_v2(manifest, false)
+	assert fp2 != fp1
+}
+
+fn test_weight_keeper_stat_sig_validation() {
+	// L1.2/A-16: verify stat_sig checks regular files and rejects missing paths cleanly.
+	mut missing_err := false
+	_ := pread_shard_bounded_parallel('/nonexistent_esv_wk_shard.safetensors', 0, 16, 1) or {
+		missing_err = true
+		[]u8{}
+	}
+	assert missing_err
+}
+
+fn test_pread_shard_bounded_parallel_round_trip_and_bounds() {
+	tmp := os.join_path(os.temp_dir(), 'esv_l12_pread_${os.getpid()}')
+	if os.exists(tmp) {
+		os.rmdir_all(tmp) or { panic(err) }
+	}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		if os.exists(tmp) {
+			os.rmdir_all(tmp) or { panic(err) }
+		}
+	}
+	shard := os.join_path(tmp, 'model.safetensors')
+	// 2.5 MiB payload spans 3 x 1 MiB chunks.
+	total := 2 * 1024 * 1024 + 512 * 1024
+	mut src := []u8{len: total}
+	for i := 0; i < total; i++ {
+		src[i] = u8((i * 29 + 7) & 0xff)
+	}
+	os.write_file_array(shard, src) or { panic(err) }
+	got := pread_shard_bounded_parallel(shard, 0, u64(total), 3) or { panic(err) }
+	assert got.len == total
+	assert got == src
+
+	// Out-of-bounds read must fail closed.
+	mut oob_err := false
+	_ := pread_shard_bounded_parallel(shard, u64(total - 8), u64(16), 2) or {
+		oob_err = true
+		[]u8{}
+	}
+	assert oob_err, 'expected out-of-bounds pread_shard_bounded_parallel to fail closed'
+	assert (pread_shard_bounded_parallel(shard, 0, 0, 2) or { panic(err) }).len == 0
 }

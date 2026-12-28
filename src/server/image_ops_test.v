@@ -4,21 +4,13 @@
 // Roofline: host-side RGBA u8 batch ops + PNG base64 HTTP route round-trip validation.
 module server
 
-import config
 import diffusion
 import encoding.base64
 import json2
-import kv
 import math
 import net.http
 import os
 import time
-
-fn ops_test_handler() (&config.ConfigStore, Handler) {
-	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-model' })
-	mut pt := kv.new_page_table(32, 256, true, true)
-	return cs, new_handler(mut cs, mut pt, ServerOptions{})
-}
 
 fn ops_make_test_rgba(w int, h int) []u8 {
 	mut px := []u8{len: w * h * 4}
@@ -161,13 +153,12 @@ fn test_image_ops_draw_family() {
 }
 
 fn test_image_ops_http_route_and_transactional_rollback() {
-	_, mut h := ops_test_handler()
 	png_b64 := ops_make_test_png_b64(24, 24)
 
-	assert h.handle(http.Request{ method: .get, url: '/v1/image/ops' }).status_code == 405
+	assert dispatch_image_ops_http_request(http.Request{ method: .get, url: '/v1/image/ops' }).status_code == 405
 
 	body_ok := '{"image_b64":"${png_b64}","ops":[{"op":"sel.shape","mode":"rect","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}},{"op":"tone.levels","params":{"gamma":1.3}},{"op":"fx.vignette","params":{"amount":0.4}}]}'
-	r_ok := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body_ok })
+	r_ok := dispatch_image_ops_http_request(http.Request{ method: .post, url: '/v1/image/ops', data: body_ok })
 	assert r_ok.status_code == 200, 'expected 200, got ${r_ok.status_code}: ${r_ok.body}'
 	m_ok := (json2.decode[json2.Any](r_ok.body) or { panic(err) }).as_map()
 	assert (m_ok['ok'] or { panic('missing ok') }).bool() == true
@@ -185,7 +176,7 @@ fn test_image_ops_http_route_and_transactional_rollback() {
 
 	// Fail-closed unknown op at index 1 returns HTTP 400 with exact error_op_index.
 	body_bad := '{"image_b64":"${png_b64}","ops":[{"op":"tone.levels","params":{"gamma":1.2}},{"op":"bogus.unknown_op"}]}'
-	r_bad := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body_bad })
+	r_bad := dispatch_image_ops_http_request(http.Request{ method: .post, url: '/v1/image/ops', data: body_bad })
 	assert r_bad.status_code == 400, 'expected 400, got ${r_bad.status_code}: ${r_bad.body}'
 	m_bad := (json2.decode[json2.Any](r_bad.body) or { panic(err) }).as_map()
 	assert (m_bad['ok'] or { panic('missing ok') }).bool() == false
@@ -194,8 +185,8 @@ fn test_image_ops_http_route_and_transactional_rollback() {
 	assert (m_bad['reason'] or { panic('missing reason') }).str().contains('unknown')
 }
 
-fn ops_http_post_ok(mut h Handler, body string, label string) map[string]json2.Any {
-	r := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body })
+fn ops_http_post_ok(body string, label string) map[string]json2.Any {
+	r := dispatch_image_ops_http_request(http.Request{ method: .post, url: '/v1/image/ops', data: body })
 	assert r.status_code == 200, '${label}: expected 200, got ${r.status_code}: ${r.body}'
 	m := (json2.decode[json2.Any](r.body) or { panic('${label}: invalid JSON: ${err}') }).as_map()
 	assert (m['ok'] or { panic('${label}: missing ok') }).bool() == true
@@ -204,7 +195,6 @@ fn ops_http_post_ok(mut h Handler, body string, label string) map[string]json2.A
 }
 
 fn test_image_ops_http_all_dock_tools_and_quick_ops() {
-	_, mut h := ops_test_handler()
 	png_b64 := ops_make_test_png_b64(24, 24)
 
 	// 1. All sel.shape modes (rect, ellipse, lasso), sel.wand, sel.color_range, sel.subject.
@@ -218,7 +208,7 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 	]
 	for op_json in sel_cases {
 		body := '{"image_b64":"${png_b64}","ops":[${op_json}]}'
-		m := ops_http_post_ok(mut h, body, op_json)
+		m := ops_http_post_ok(body, op_json)
 		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 1
 		assert (m['selection_active'] or { panic('missing selection_active') }).bool() == true, '${op_json}: expected selection_active=true'
 		assert (m['selection_b64'] or { panic('missing selection_b64') }).str().len > 0
@@ -234,7 +224,7 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 		'{"op":"sel.modify","mode":"clear"}',
 	] {
 		body := '{"image_b64":"${png_b64}","ops":[${rect_op},${mod_op}]}'
-		m := ops_http_post_ok(mut h, body, mod_op)
+		m := ops_http_post_ok(body, mod_op)
 		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 2
 		if mod_op.contains('"clear"') {
 			assert (m['selection_active'] or { panic('missing selection_active') }).bool() == false
@@ -259,12 +249,12 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 	]
 	for op_json in draw_ops {
 		body := '{"image_b64":"${png_b64}","ops":[${op_json}]}'
-		m := ops_http_post_ok(mut h, body, op_json)
+		m := ops_http_post_ok(body, op_json)
 		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 1
 	}
 
 	// 4. xform.crop verifies reduced output dimensions.
-	m_crop := ops_http_post_ok(mut h, '{"image_b64":"${png_b64}","ops":[{"op":"xform.crop","params":{"x":0.0,"y":0.0,"w":0.5,"h":0.5}}]}',
+	m_crop := ops_http_post_ok('{"image_b64":"${png_b64}","ops":[{"op":"xform.crop","params":{"x":0.0,"y":0.0,"w":0.5,"h":0.5}}]}',
 		'xform.crop')
 	assert (m_crop['width'] or { panic('missing width') }).int() == 12
 	assert (m_crop['height'] or { panic('missing height') }).int() == 12
@@ -282,21 +272,21 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 	]
 	for op_json in xform_sel_cases {
 		body := '{"image_b64":"${png_b64}","ops":[${rect_op},${op_json}]}'
-		m := ops_http_post_ok(mut h, body, op_json)
+		m := ops_http_post_ok(body, op_json)
 		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 2
 		assert (m['selection_active'] or { panic('missing selection_active') }).bool() == true, '${op_json}: must preserve selection_active=true'
 	}
 
 	// 6. Fixed quick-op names succeed end-to-end.
 	quick_ok := '{"image_b64":"${png_b64}","ops":[{"op":"tone.shadow_highlight","params":{"shadows":0.25,"highlights":-0.2}},{"op":"fx.sharpen","params":{"radius":1.5,"amount":1.2}},{"op":"sel.subject"}]}'
-	m_quick := ops_http_post_ok(mut h, quick_ok, 'fixed quick ops')
+	m_quick := ops_http_post_ok(quick_ok, 'fixed quick ops')
 	assert (m_quick['applied_count'] or { panic('missing applied_count') }).int() == 3
 	assert (m_quick['selection_active'] or { panic('missing selection_active') }).bool() == true
 
 	// 7. Negative test: bogus legacy quick-op names must fail closed with HTTP 400.
 	for bad_op in ['tone.shadows_highlights', 'fx.unsharp_mask', 'sel.cutout'] {
 		body_bad := '{"image_b64":"${png_b64}","ops":[{"op":"${bad_op}"}]}'
-		r_bad := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body_bad })
+		r_bad := dispatch_image_ops_http_request(http.Request{ method: .post, url: '/v1/image/ops', data: body_bad })
 		assert r_bad.status_code == 400, '${bad_op}: expected 400, got ${r_bad.status_code}: ${r_bad.body}'
 		m_bad := (json2.decode[json2.Any](r_bad.body) or { panic(err) }).as_map()
 		assert (m_bad['ok'] or { panic('missing ok') }).bool() == false

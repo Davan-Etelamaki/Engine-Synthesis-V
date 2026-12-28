@@ -140,6 +140,30 @@ pub fn host_free_mapped(host_ptr voidptr) int {
 	return C.es_host_free_mapped(host_ptr)
 }
 
+// host_query_mem_available reads Linux /proc/meminfo MemAvailable in bytes.
+pub fn host_query_mem_available(out_bytes &u64) int {
+	return C.es_host_query_mem_available(out_bytes)
+}
+
+// host_register_chunked pins a 2 MiB-aligned host buffer in 2 GiB chunks with transactional rollback.
+pub fn host_register_chunked(host_ptr voidptr, bytes u64, flags u32, out_registered_chunks &u64) int {
+	return C.es_host_register_chunked(host_ptr, bytes, flags, out_registered_chunks)
+}
+
+// host_unregister_chunked unregisters a region pinned by host_register_chunked.
+pub fn host_unregister_chunked(host_ptr voidptr) int {
+	return C.es_host_unregister_chunked(host_ptr)
+}
+
+// host_register_embed_uva maps a 2 MiB-aligned host embedding table for UVA access with rollback.
+pub fn host_register_embed_uva(host_ptr voidptr, bytes u64, out_dev_ptr &voidptr) int {
+	mut avail := u64(0)
+	if C.es_host_query_mem_available(&avail) == 0 && avail > 0 && bytes > avail {
+		return cuda_err_memory_allocation
+	}
+	return C.es_host_register_embed_uva(host_ptr, bytes, out_dev_ptr)
+}
+
 pub fn mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream Stream) int {
 	return C.es_mtp_draft_step(hidden, tok_emb, proj_w, norm_w, lm_head_w, next_hidden_out, logits_out, draft_tok_out, bsz, hidden_dim, vocab_size, rms_eps, stream)
 }
@@ -251,9 +275,11 @@ pub fn ple_prealloc_verify(max_rows i32, hc_hidden i32, stream Stream) int {
 pub fn ple_inject_verify_batch_f32(streams_f32 &f32, key_f16 voidptr, val_f16 voidptr, norm_key_w voidptr, norm_query_w voidptr, norm_conv_w voidptr, conv1d_w voidptr, conv_state &f32, d_slots &i32, bsz i32, rows_per_seq i32, hidden_dim i32, hc_mult i32, conv_k i32, dilation i32, max_slots i32, eps f32, stream Stream) int {
 	return C.es_ple_inject_verify_batch_f32(streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w, conv1d_w, conv_state, d_slots, bsz, rows_per_seq, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, stream)
 }
+
 pub fn ple_commit_verify_offset_f32(conv_state_dev voidptr, stage_conv_state_dev voidptr, keep_n i32, conv_win i32, hc_hidden i32, row_offset i32, stream Stream) int {
 	return C.es_ple_commit_verify_offset_f32(conv_state_dev, stage_conv_state_dev, keep_n, conv_win, hc_hidden, row_offset, stream)
 }
+
 pub fn ple_inject_verify_f32(streams_f32 &f32, key_f16 voidptr, val_f16 voidptr, norm_key_w voidptr, norm_query_w voidptr, norm_conv_w voidptr, conv1d_w voidptr, conv_state &f32, d_slots &i32, rows i32, hidden_dim i32, hc_mult i32, conv_k i32, dilation i32, max_slots i32, eps f32, stream Stream) int {
 	return C.es_ple_inject_verify_f32(streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w, conv1d_w, conv_state, d_slots, rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, stream)
 }
@@ -265,6 +291,7 @@ pub fn ple_commit_verify_f32(conv_state_dev voidptr, stage_conv_state_dev voidpt
 pub fn cast_bf16_to_f16(src_bf16 voidptr, dst_f16 voidptr, n i64, stream Stream) int {
 	return C.es_cast_bf16_to_f16(src_bf16, dst_f16, n, stream)
 }
+
 pub fn ple_ngram_gather_f16(d_token_ids &i32, d_slots &i32, d_slot_tok_hist &i32, table_bf16_dev voidptr, d_head_offsets &i64, d_head_vocab_sizes &i64, d_layer_multipliers &i64, out_f16 voidptr, rows i32, ngram_size i32, heads_per_ngram i32, num_heads i32, head_dim i32, total_rows i64, eos_token_id i64, update_hist i32, stream Stream) int {
 	return C.es_ple_ngram_gather_f16(d_token_ids, d_slots, d_slot_tok_hist, table_bf16_dev, d_head_offsets,
 		d_head_vocab_sizes, d_layer_multipliers, out_f16, rows, ngram_size, heads_per_ngram, num_heads,
@@ -403,6 +430,10 @@ pub fn sealkv_prewarm_scratch(stream Stream) int {
 	return C.es_sealkv_prewarm_scratch(stream)
 }
 
+pub fn gr_mix_prewarm_scratch(stream Stream) int {
+	return C.es_gr_mix_prewarm_scratch(stream)
+}
+
 pub fn gdn_step_v2_f16state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream Stream) int {
 	return C.es_gdn_step_v2_f16state_fused_norm_had(qkv, conv_w, conv_b, base_conv_state, base_ssm_state, stage_conv_state, stage_ssm_state, a_proj, b_proj, a_log, dt_bias, d_slots, out_y_scratch, z_f16, norm_w_f16, suh_f16, out_had, norm_eps, is_sigmoid, bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, stream)
 }
@@ -514,27 +545,35 @@ pub fn build_draft_lm_head_32k_exl3(trellis voidptr, suh voidptr, svh voidptr, o
 pub fn draft_lm_head_32k_argmax_v2(x_f16 voidptr, draft_w_i8 &i8, draft_scales_f16 voidptr, draft_token_ids &i32, draft_vocab_n i32, full_trellis voidptr, full_suh voidptr, full_svh voidptr, d_supp_blocks &i32, d_num_supp_blocks &i32, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream Stream) int {
 	return C.es_draft_lm_head_32k_argmax_v2(x_f16, draft_w_i8, draft_scales_f16, draft_token_ids, draft_vocab_n, full_trellis, full_suh, full_svh, d_supp_blocks, d_num_supp_blocks, k, n, bpw, cb, d_out_token, stream)
 }
+
 pub fn build_lm_head_screen_4bit_exl3(trellis voidptr, suh voidptr, svh voidptr, out_hi_nibbles &u8, out_scales_f16 voidptr, k i32, n i32, bpw i32, cb i32, stream Stream) int {
 	return C.es_build_lm_head_screen_4bit_exl3(trellis, suh, svh, out_hi_nibbles, out_scales_f16, k, n, bpw, cb, stream)
 }
+
 pub fn lm_head_screen_argmax_f16(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream Stream) int {
 	return C.es_lm_head_screen_argmax_f16(x_f16, hi_nibbles, scales_f16, full_trellis, full_suh, full_svh, k, n, bpw, cb, d_out_token, stream)
 }
+
 pub fn lm_head_screen_argmax_f16_rows(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, rows i32, k i32, n i32, bpw i32, cb i32, d_out_tokens &i32, stream Stream) int {
 	return C.es_lm_head_screen_argmax_f16_rows(x_f16, hi_nibbles, scales_f16, full_trellis, full_suh, full_svh, rows, k, n, bpw, cb, d_out_tokens, stream)
 }
+
 pub fn set_moe_ballot_verify_enabled(enabled int) {
 	C.es_set_moe_ballot_verify_enabled(i32(enabled))
 }
+
 pub fn get_moe_ballot_verify_enabled() int {
 	return int(C.es_get_moe_ballot_verify_enabled())
 }
+
 pub fn sample_top_k_p_raw_f16(logits_f16 voidptr, vocab_size i32, temperature f32, top_k i32, top_p f32, rng_seed u64, d_out_token &i32, stream Stream) int {
 	return C.es_sample_top_k_p_raw_f16(logits_f16, vocab_size, temperature, top_k, top_p, rng_seed, d_out_token, stream)
 }
+
 pub fn argmax_f16_rows(logits_f16 voidptr, d_out_tokens &i32, rows i32, vocab_size i32, stream Stream) int {
 	return C.es_argmax_f16_rows(logits_f16, d_out_tokens, rows, vocab_size, stream)
 }
+
 pub fn qsa_stage_and_pool_v2(k_new voidptr, k_pooled_minmax voidptr, d_seqlens &i32, d_slots &i32, bsz i32, new_tokens i32, max_blocks i32, num_kv_heads i32, head_dim i32, page_size i32, stream Stream) int {
 	return C.es_qsa_stage_and_pool_v2(k_new, k_pooled_minmax, d_seqlens, d_slots, bsz, new_tokens, max_blocks, num_kv_heads, head_dim, page_size, stream)
 }
@@ -793,30 +832,39 @@ pub fn dflash2_prealloc_splitk_scratch(max_bsz int, block_size int, num_q_heads 
 pub fn dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream Stream) int {
 	return C.es_dflash2_select_chain_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_tokens, out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, stream)
 }
+
 pub fn dflash2_apply_presence_penalty_f16(logits_f16 voidptr, d_unique_ids &i32, d_count &i32, d_penalty &f32, rows i32, eff_vocab i32, short_vocab i32, stream Stream) int {
 	return C.es_dflash2_apply_presence_penalty_f16(logits_f16, d_unique_ids, d_count, d_penalty, rows, eff_vocab, short_vocab, stream)
 }
+
 pub fn dflash2_select_chain_f16(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, has_root_row int, scratch_buf voidptr, stream Stream) int {
 	return C.es_dflash2_select_chain_f16(logits_f16, proj_hidden, pred_cb, succ_cb, root_tokens, out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, has_root_row, scratch_buf, stream)
 }
+
 pub fn dflash2_select_chain_f16_mapped(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, vocab_map &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, short_vocab_size int, full_vocab_size int, selector_rank int, top_k int, has_root_row int, scratch_buf voidptr, stream Stream) int {
 	return C.es_dflash2_select_chain_f16_mapped(logits_f16, proj_hidden, pred_cb, succ_cb, root_tokens, vocab_map, out_tokens, out_probs, out_sum_sq, bsz, block_size, short_vocab_size, full_vocab_size, selector_rank, top_k, has_root_row, scratch_buf, stream)
 }
+
 pub fn dflash2_draft_lm_head_32k_f16(x_f16 voidptr, draft_w_i8 &i8, draft_scales_f16 voidptr, out_logits_f16 voidptr, rows i32, k_dim i32, draft_vocab_n i32, stream Stream) int {
 	return C.es_dflash2_draft_lm_head_32k_f16(x_f16, draft_w_i8, draft_scales_f16, out_logits_f16, rows, k_dim, draft_vocab_n, stream)
 }
+
 pub fn dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream Stream) int {
 	return C.es_dflash2_select_tree_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_token, out_tokens, out_parents, out_scores, out_count, block_size, vocab_size, selector_rank, top_k, max_nodes, branch_factor, stream)
 }
+
 pub fn dflash2_select_tree_f16_mapped(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, vocab_map &i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, short_vocab_size int, full_vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, has_root_row int, scratch_buf voidptr, stream Stream) int {
 	return C.es_dflash2_select_tree_f16_mapped(logits_f16, proj_hidden, pred_cb, succ_cb, root_token, vocab_map, out_tokens, out_parents, out_scores, out_count, block_size, short_vocab_size, full_vocab_size, selector_rank, top_k, max_nodes, branch_factor, has_root_row, scratch_buf, stream)
 }
+
 pub fn dflash2_embed_block_bf16(d_root_tokens &i32, mask_token_id i32, target_embed_f16 voidptr, x_out_bf16 voidptr, bsz i32, block_size i32, hidden_dim i32, vocab_size i32, stream Stream) int {
 	return C.es_dflash2_embed_block_bf16(d_root_tokens, mask_token_id, target_embed_f16, x_out_bf16, bsz, block_size, hidden_dim, vocab_size, stream)
 }
+
 pub fn dflash2_swiglu_bf16(gate_bf16 voidptr, up_bf16 voidptr, out_bf16 voidptr, rows i32, inter_dim i32, stream Stream) int {
 	return C.es_dflash2_swiglu_bf16(gate_bf16, up_bf16, out_bf16, rows, inter_dim, stream)
 }
+
 pub fn dflash2_residual_add_bf16(dst_bf16 voidptr, addend_bf16 voidptr, elems i32, stream Stream) int {
 	return C.es_dflash2_residual_add_bf16(dst_bf16, addend_bf16, elems, stream)
 }
@@ -877,33 +925,40 @@ pub fn gdn_step_v2_fp8s_state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b
 		head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, mode, fp32_mask,
 		stream)
 }
+
 pub fn gr_apply_and_norm_inject_prefill_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, inject_w voidptr, inject_is_bf16 i32, rms_eps f32, post_out &f32, rows i32, hidden_dim i32, hc_mult i32, stream Stream) int {
 	return C.es_gr_apply_and_norm_inject_prefill_f32(streams_f32, sublayer_out_f16, prev_post_f32,
 		next_hc_norm_w, inject_w, inject_is_bf16, rms_eps, post_out, rows, hidden_dim, hc_mult,
 		stream)
 }
+
 pub fn gr_apply_down_up_int8_f16inj_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i8 &i8, down_sc voidptr, up_i8 &i8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
 	return C.es_gr_apply_down_up_int8_f16inj_f32(streams_f32, sublayer_out_f16, prev_post_f32,
 		next_hc_norm_w, down_i8, down_sc, up_i8, up_sc, inject_f16, rms_eps, post_out, mixed_f16,
 		dots_f32, rows, hidden_dim, hc_mult, lowrank, stream)
 }
+
 pub fn gr_apply_down_up_int8_f16inj_batch_fast_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i8 &i8, down_sc voidptr, up_i8 &i8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
 	return C.es_gr_apply_down_up_int8_f16inj_batch_fast_f32(streams_f32, sublayer_out_f16, prev_post_f32,
 		next_hc_norm_w, down_i8, down_sc, up_i8, up_sc, inject_f16, rms_eps, post_out, mixed_f16,
 		dots_f32, rows, hidden_dim, hc_mult, lowrank, stream)
 }
+
 pub fn quant_hc_int4_fwht128_down(w_f16 voidptr, w_i4 &u8, scales_f16 voidptr, rows i32, cols i32, stream Stream) int {
 	return C.es_quant_hc_int4_fwht128_down(w_f16, w_i4, scales_f16, rows, cols, stream)
 }
+
 pub fn quantize_gr_up_fwht64_repack_i4(src_f16 voidptr, dst_i4 voidptr, dst_scales_f16 voidptr, hc_mult i32, hidden_dim i32, lowrank i32, stream Stream) int {
 	return C.es_quantize_gr_up_fwht64_repack_i4(src_f16, dst_i4, dst_scales_f16, hc_mult, hidden_dim,
 		lowrank, stream)
 }
+
 pub fn gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i4 &u8, down_sc voidptr, up_i4 &u8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
 	return C.es_gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(streams_f32, sublayer_out_f16,
 		prev_post_f32, next_hc_norm_w, down_i4, down_sc, up_i4, up_sc, inject_f16, rms_eps,
 		post_out, mixed_f16, dots_f32, rows, hidden_dim, hc_mult, lowrank, stream)
 }
+
 pub fn gr_apply_down_up_int4_fwht_f16inj_decode_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i4 &u8, down_sc voidptr, up_i4 &u8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
 	return C.es_gr_apply_down_up_int4_fwht_f16inj_decode_f32(streams_f32, sublayer_out_f16,
 		prev_post_f32, next_hc_norm_w, down_i4, down_sc, up_i4, up_sc, inject_f16, rms_eps,

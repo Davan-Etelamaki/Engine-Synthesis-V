@@ -6,11 +6,6 @@ namespace {
 constexpr int kGroupedDnMaxDevs = 16;
 constexpr int kGroupedDnMaxStreams = 32;
 
-struct GroupedDnRetiredNode {
-    void* ptr = nullptr;
-    GroupedDnRetiredNode* next = nullptr;
-};
-
 struct GroupedDetScratch {
     bool valid = false;
     cudaStream_t stream = nullptr;
@@ -39,12 +34,81 @@ struct GroupedDetScratch {
 struct GroupedDnScratchTable {
     std::mutex mu;
     GroupedDetScratch slots[kGroupedDnMaxDevs][kGroupedDnMaxStreams];
-    GroupedDnRetiredNode* retired[kGroupedDnMaxDevs] = {};
+    es_internal::EsRetiredBuf* retired[kGroupedDnMaxDevs] = {};
 };
 
 static GroupedDnScratchTable& grouped_dn_table() {
     static GroupedDnScratchTable tbl;
     return tbl;
+}
+
+static void grouped_dn_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kGroupedDnMaxDevs) return;
+    auto& t = grouped_dn_table();
+    bool drain = false;
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int i = 0; i < kGroupedDnMaxStreams; ++i) {
+            auto& sl = t.slots[dev][i];
+            if (sl.valid && sl.stream == s) {
+                sl.det_f32_pinned = sl.pair_written_pinned = sl.max_row_pinned = false;
+                sl.dec_sk_pinned = sl.dec_sk_done_pinned = sl.sk_pinned = sl.sk_done_pinned = false;
+            }
+        }
+        drain = (t.retired[dev] != nullptr);
+    }
+    if (drain && es_internal::es_dev_active_captured_graphs(dev) == 0)
+        (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, dev);
+}
+
+static void grouped_dn_on_release(int cur_dev, cudaStream_t s) {
+    auto& t = grouped_dn_table();
+    int32_t act[kGroupedDnMaxDevs] = {};
+    for (int d = 0; d < kGroupedDnMaxDevs; ++d)
+        if (s == nullptr || cur_dev < 0 || d == cur_dev) act[d] = es_internal::es_dev_active_captured_graphs(d);
+    bool drain[kGroupedDnMaxDevs] = {};
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int d = 0; d < kGroupedDnMaxDevs; ++d) {
+            if (s != nullptr && cur_dev >= 0 && d != cur_dev) continue;
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            for (int i = 0; i < kGroupedDnMaxStreams; ++i) {
+                auto& sl = t.slots[d][i];
+                if (!sl.valid) continue;
+                const bool sl_pinned = sl.det_f32_pinned || sl.pair_written_pinned ||
+                                       sl.max_row_pinned || sl.dec_sk_pinned ||
+                                       sl.dec_sk_done_pinned || sl.sk_pinned ||
+                                       sl.sk_done_pinned;
+                if (sl.stream != s) {
+                    if (sl_pinned) any_pinned_left = true;
+                    continue;
+                }
+                touched = true;
+                if (sl_pinned) released_pinned = true;
+                auto rf = [&](auto*& p, bool pin) {
+                    if (p) {
+                        es_internal::moe_retire_or_free_ptr(p, d, &t.retired[d], pin || act[d] > 0);
+                        p = nullptr;
+                    }
+                };
+                rf(sl.det_f32, sl.det_f32_pinned);
+                rf(sl.pair_written, sl.pair_written_pinned);
+                rf(sl.d_max_row, sl.max_row_pinned);
+                rf(sl.dec_sk_partials, sl.dec_sk_pinned);
+                rf(sl.dec_sk_done, sl.dec_sk_done_pinned);
+                rf(sl.sk_partials, sl.sk_pinned);
+                rf(sl.sk_done, sl.sk_done_pinned);
+                sl = GroupedDetScratch{};
+            }
+            if (touched && !released_pinned && !any_pinned_left && act[d] == 0 && t.retired[d]) {
+                drain[d] = true;
+            }
+        }
+    }
+    for (int d = 0; d < kGroupedDnMaxDevs; ++d)
+        if (drain[d]) (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, d);
 }
 
 static GroupedDetScratch* find_grouped_dn_slot(
@@ -70,7 +134,7 @@ static GroupedDetScratch* find_grouped_dn_slot(
 static bool grouped_dn_ensure_buf(
     void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
     size_t need_bytes, size_t alloc_bytes, bool zero_init,
-    cudaStream_t stream, bool capturing, GroupedDnRetiredNode** retired)
+    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired)
 {
     if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
         if (capturing) *slot_pinned = true;
@@ -88,20 +152,12 @@ static bool grouped_dn_ensure_buf(
         return false;
     }
     if (*slot_ptr != nullptr) {
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(new_ptr);
-            return false;
-        }
-        if (*slot_pinned) {
-            *retired = new GroupedDnRetiredNode{*slot_ptr, *retired};
-        } else {
-            (void)cudaFree(*slot_ptr);
-        }
+        // Always retire replaced non-null buffers under the table mutex so a concurrent
+        // host thread holding the previous pointer on the same stream cannot UAF.
+        es_internal::moe_retire_or_free_ptr(*slot_ptr, dev, retired, true);
     }
     *slot_ptr = new_ptr;
     *slot_cap = alloc_bytes;
-    *slot_pinned = false;
     return true;
 }
 
@@ -110,24 +166,26 @@ static bool get_grouped_det_scratch(
     float** out_f32, uint8_t** out_written, int32_t** out_max_row)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGroupedDnMaxDevs) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
+    if (!es_internal::es_pin_cur_device(dev) || dev >= kGroupedDnMaxDevs) return false;
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    es_internal::es_register_stream_graph_unpin_cb(&grouped_dn_on_unpin);
+    es_internal::es_register_stream_release_cb(&grouped_dn_on_release);
     GroupedDnScratchTable& tbl = grouped_dn_table();
     std::lock_guard<std::mutex> lock(tbl.mu);
     GroupedDetScratch* bp = find_grouped_dn_slot(tbl, dev, stream, !capturing);
     if (!bp) return false;
     GroupedDetScratch& b = *bp;
 
+    size_t need_f32_bytes = 0;
+    if (!es_internal::moe_checked_mul_sz(need_f32, sizeof(float), &need_f32_bytes)) {
+        return false;
+    }
     size_t cap_f32_bytes = b.cap_f32 * sizeof(float);
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.det_f32), &cap_f32_bytes, &b.det_f32_pinned,
-            need_f32 * sizeof(float), need_f32 * sizeof(float), false,
-            stream, capturing, &tbl.retired[dev])) {
+            need_f32_bytes, need_f32_bytes, false,
+            stream, capturing, dev, &tbl.retired[dev])) {
         return false;
     }
     b.cap_f32 = cap_f32_bytes / sizeof(float);
@@ -135,7 +193,7 @@ static bool get_grouped_det_scratch(
     const size_t alloc_p = need_pairs < 1024u ? 1024u : need_pairs;
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.pair_written), &b.cap_pairs, &b.pair_written_pinned,
-            need_pairs, alloc_p, false, stream, capturing, &tbl.retired[dev])) {
+            need_pairs, alloc_p, false, stream, capturing, dev, &tbl.retired[dev])) {
         return false;
     }
 
@@ -143,7 +201,7 @@ static bool get_grouped_det_scratch(
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.d_max_row), &max_row_bytes, &b.max_row_pinned,
             sizeof(int32_t), sizeof(int32_t), false,
-            stream, capturing, &tbl.retired[dev])) {
+            stream, capturing, dev, &tbl.retired[dev])) {
         return false;
     }
     *out_f32 = b.det_f32;
@@ -157,39 +215,47 @@ static bool get_dn_splitk_scratch(
     float** out_partials, int32_t** out_done)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGroupedDnMaxDevs) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
+    if (!es_internal::es_pin_cur_device(dev) || dev >= kGroupedDnMaxDevs) return false;
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    es_internal::es_register_stream_graph_unpin_cb(&grouped_dn_on_unpin);
+    es_internal::es_register_stream_release_cb(&grouped_dn_on_release);
     GroupedDnScratchTable& tbl = grouped_dn_table();
     std::lock_guard<std::mutex> lock(tbl.mu);
     GroupedDetScratch* bp = find_grouped_dn_slot(tbl, dev, stream, !capturing);
     if (!bp) return false;
     GroupedDetScratch& b = *bp;
 
+    size_t need_floats_bytes = 0;
+    size_t need_done_bytes = 0;
+    const size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+    const size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
+    size_t alloc_floats_bytes = 0;
+    size_t alloc_done_bytes = 0;
+    if (!es_internal::moe_checked_mul_sz(need_floats, sizeof(float), &need_floats_bytes) ||
+        !es_internal::moe_checked_mul_sz(need_done, sizeof(int32_t), &need_done_bytes) ||
+        !es_internal::moe_checked_mul_sz(alloc_floats, sizeof(float), &alloc_floats_bytes) ||
+        !es_internal::moe_checked_mul_sz(alloc_done, sizeof(int32_t), &alloc_done_bytes)) {
+        return false;
+    }
     if (!b.dec_sk_partials || !b.dec_sk_done) {
         if (capturing) return false;
-        size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
         size_t dec_sk_bytes = b.dec_cap_sk * sizeof(float);
         if (!b.dec_sk_partials) {
             if (!grouped_dn_ensure_buf(
                     reinterpret_cast<void**>(&b.dec_sk_partials), &dec_sk_bytes, &b.dec_sk_pinned,
-                    alloc_floats * sizeof(float), alloc_floats * sizeof(float), false,
-                    stream, capturing, &tbl.retired[dev])) {
+                    alloc_floats_bytes, alloc_floats_bytes, false,
+                    stream, capturing, dev, &tbl.retired[dev])) {
                 return false;
             }
             b.dec_cap_sk = dec_sk_bytes / sizeof(float);
         }
-        size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
         size_t dec_done_bytes = b.dec_cap_sk_done * sizeof(int32_t);
         if (!b.dec_sk_done) {
             if (!grouped_dn_ensure_buf(
                     reinterpret_cast<void**>(&b.dec_sk_done), &dec_done_bytes, &b.dec_sk_done_pinned,
-                    alloc_done * sizeof(int32_t), alloc_done * sizeof(int32_t), true,
-                    stream, capturing, &tbl.retired[dev])) {
+                    alloc_done_bytes, alloc_done_bytes, true,
+                    stream, capturing, dev, &tbl.retired[dev])) {
                 return false;
             }
             b.dec_cap_sk_done = dec_done_bytes / sizeof(int32_t);
@@ -204,22 +270,20 @@ static bool get_dn_splitk_scratch(
         *out_done = b.dec_sk_done;
         return true;
     }
-    const size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
     size_t sk_bytes = b.cap_sk * sizeof(float);
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.sk_partials), &sk_bytes, &b.sk_pinned,
-            need_floats * sizeof(float), alloc_floats * sizeof(float), false,
-            stream, capturing, &tbl.retired[dev])) {
+            need_floats_bytes, alloc_floats_bytes, false,
+            stream, capturing, dev, &tbl.retired[dev])) {
         return false;
     }
     b.cap_sk = sk_bytes / sizeof(float);
 
-    const size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
     size_t sk_done_bytes = b.cap_sk_done * sizeof(int32_t);
     if (!grouped_dn_ensure_buf(
             reinterpret_cast<void**>(&b.sk_done), &sk_done_bytes, &b.sk_done_pinned,
-            need_done * sizeof(int32_t), alloc_done * sizeof(int32_t), true,
-            stream, capturing, &tbl.retired[dev])) {
+            need_done_bytes, alloc_done_bytes, true,
+            stream, capturing, dev, &tbl.retired[dev])) {
         return false;
     }
     b.cap_sk_done = sk_done_bytes / sizeof(int32_t);
@@ -815,12 +879,18 @@ void moe_exl3_down_accum_grouped_kernel(
                             for (int s = 0; s < split_k; ++s) {
                                 float4 vd = (s == sk) ? my_v : __ldcg(
                                     reinterpret_cast<const float4*>(dn_sk_partials + base_off + (int64_t)s * hidden_dim + col));
-                                v0 += vd.x; v1 += vd.y; v2 += vd.z; v3 += vd.w;
+                                v0 += vd.x;
+                                v1 += vd.y;
+                                v2 += vd.z;
+                                v3 += vd.w;
                             }
                         } else {
                             for (int s = 0; s < split_k; ++s) {
                                 if (s == sk) {
-                                    v0 += my_v.x; v1 += my_v.y; v2 += my_v.z; v3 += my_v.w;
+                                    v0 += my_v.x;
+                                    v1 += my_v.y;
+                                    v2 += my_v.z;
+                                    v3 += my_v.w;
                                 } else {
                                     const float* pd = dn_sk_partials + base_off + (int64_t)s * hidden_dim + col;
                                     if (col + 0 < hidden_dim) v0 += __ldcg(pd + 0);
@@ -958,13 +1028,24 @@ static cudaError_t launch_moe_dn_grouped_dispatch_tm(
 namespace es_internal {
 
 cudaError_t prealloc_moe_dn_splitk(int32_t max_rows, int32_t top_k, int32_t hidden_dim, cudaStream_t stream) {
+    if (max_rows <= 0 || top_k <= 0 || hidden_dim <= 0) return cudaErrorInvalidValue;
     const int32_t sk_rows = max_rows < 64 ? max_rows : 64;
-    size_t need = (size_t)sk_rows * (size_t)top_k * 4u * (size_t)hidden_dim;
-    if (need * sizeof(float) > (64ULL << 20)) {
-        need = (size_t)sk_rows * (size_t)top_k * 2u * (size_t)hidden_dim;
+    size_t base = 0, need = 0, need_bytes = 0, need_done = 0;
+    if (!moe_checked_mul_sz((size_t)sk_rows, (size_t)top_k, &base) ||
+        !moe_checked_mul_sz(base, 4u, &need) ||
+        !moe_checked_mul_sz(need, (size_t)hidden_dim, &need) ||
+        !moe_checked_mul_sz(need, sizeof(float), &need_bytes) ||
+        !moe_checked_mul_sz(base, (size_t)((hidden_dim + 127) / 128), &need_done)) {
+        return cudaErrorMemoryAllocation;
     }
-    const size_t need_done = (size_t)sk_rows * (size_t)top_k * (size_t)((hidden_dim + 127) / 128);
-    if (need == 0 || need * sizeof(float) > (64ULL << 20)) return cudaSuccess;
+    if (need_bytes > (64ULL << 20)) {
+        if (!moe_checked_mul_sz(base, 2u, &need) ||
+            !moe_checked_mul_sz(need, (size_t)hidden_dim, &need) ||
+            !moe_checked_mul_sz(need, sizeof(float), &need_bytes)) {
+            return cudaErrorMemoryAllocation;
+        }
+    }
+    if (need == 0 || need_bytes > (64ULL << 20)) return cudaSuccess;
     float* partials = nullptr;
     int32_t* done = nullptr;
     return get_dn_splitk_scratch(need, need_done, stream, &partials, &done) ? cudaSuccess : cudaErrorMemoryAllocation;

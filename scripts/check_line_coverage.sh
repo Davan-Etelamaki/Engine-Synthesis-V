@@ -22,9 +22,31 @@ trap cleanup EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/cpu_budget.sh
+    source "${SCRIPT_DIR}/lib/cpu_budget.sh"
+fi
+esv_cov_jobs() {
+    local j="${ESV_COV_JOBS:-6}"
+    if [[ ! "${j}" =~ ^[0-9]+$ || "${j}" -lt 1 ]]; then j=3; fi
+    local cap=6
+    if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+        cap="$(esv_max_cpu_jobs)"
+    fi
+    if (( j > cap )); then j="${cap}"; fi
+    if (( j < 1 )); then j=1; fi
+    printf '%d\n' "${j}"
+}
+_clc_run_lowprio() {
+    if declare -F esv_run_lowprio >/dev/null 2>&1; then
+        esv_run_lowprio "$@"
+    else
+        nice -n 15 "$@"
+    fi
+}
 
-# Default targets es_image_ops_cpu.c to stay inside fast_verify.sh's 120s budget;
-# check_full_coverage_gate.sh invokes --target all to enforce all kernels/cpu/*.c files.
+# Default targets all kernels/cpu/*.c files inside fast_verify.sh's 30s budget;
+# check_full_coverage_gate.sh enforces complete line/branch coverage across all targets.
 TARGET_ARG="all"
 TOP_RANGES=15
 MIN_PCT=""
@@ -98,6 +120,8 @@ done
 # Pure-Bash helpers for collection, ordering, matching, and report construction.
 # shellcheck source=lib/line_coverage_helpers.sh
 source "${SCRIPT_DIR}/lib/line_coverage_helpers.sh"
+# shellcheck source=lib/line_coverage_v_helpers.sh
+source "${SCRIPT_DIR}/lib/line_coverage_v_helpers.sh"
 # shellcheck source=lib/coverage_encounters.sh
 source "${SCRIPT_DIR}/lib/coverage_encounters.sh"
 if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
@@ -106,310 +130,13 @@ if [[ -f "${SCRIPT_DIR}/lib/gate_cache.sh" ]]; then
 fi
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
-    self_bin="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
-    pos_rc=0
-    sab_rc=0
-    pos_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-pct 0.1 --top 5 --emit-encounters none 2>&1)" || pos_rc=$?
-    sab_rc_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-pct 99.9 --top 5 --emit-encounters none 2>&1)" || sab_rc=$?
-    if [[ "${pos_rc}" -ne 0 ]] || ! output_has_line_regex "${pos_out}" '^\[PASS\] line coverage '; then
-        echo "SELF-TEST FAIL: positive control (--min-pct 0.1) failed (rc=${pos_rc})" >&2
-        printf '%s\n' "${pos_out}" >&2
-        exit 1
-    fi
-    if ! output_has_line_regex "${pos_out}" '^BRANCH_COVERAGE: ' || ! output_has_line_regex "${pos_out}" '^BRANCH_PCT: '; then
-        echo "SELF-TEST FAIL: positive control missing BRANCH_COVERAGE:/BRANCH_PCT: output" >&2
-        printf '%s\n' "${pos_out}" >&2
-        exit 1
-    fi
-    if ! output_has_line_regex "${pos_out}" '^\[PASS\] branch coverage '; then
-        echo "SELF-TEST FAIL: positive control missing [PASS] branch coverage (fail-closed branch threshold not enforced)" >&2
-        printf '%s\n' "${pos_out}" >&2
-        exit 1
-    fi
-    if [[ "${sab_rc}" -ne 1 ]] || ! output_has_line_regex "${sab_rc_out}" '^\[FAIL\] line coverage '; then
-        echo "SELF-TEST FAIL: sabotage control (--min-pct 99.9) did not exit 1 with [FAIL] (rc=${sab_rc})" >&2
-        printf '%s\n' "${sab_rc_out}" >&2
-        exit 1
-    fi
-    sab_br_rc=0
-    sab_br_out="$(bash "${self_bin}" --target "${TARGET_ARG}" --min-branch-pct 99.9 --top 5 --emit-encounters none 2>&1)" || sab_br_rc=$?
-    if [[ "${sab_br_rc}" -ne 1 ]] || ! output_has_line_regex "${sab_br_out}" '^\[FAIL\] branch coverage '; then
-        echo "SELF-TEST FAIL: sabotage control (--min-branch-pct 99.9) did not exit 1 with [FAIL] branch coverage (rc=${sab_br_rc})" >&2
-        printf '%s\n' "${sab_br_out}" >&2
-        exit 1
-    fi
-    if ! output_has_line_regex "${pos_out}" '^COVERAGE_SCOPE: cuda_device_line=UNMEASURED '; then
-        echo "SELF-TEST FAIL: positive control missing explicit CUDA execution-gap report" >&2
-        printf '%s\n' "${pos_out}" >&2
-        exit 1
-    fi
-
-    # Isolated sabotage repo for unlinked / missing-.gcda / failing-V-test proofs.
-    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_line_cov_selftest.XXXXXX")"
-    st_repo="${TMP_DIR}/repo"
-    st_bin="${TMP_DIR}/fake_bin"
-    mkdir -p "${st_repo}/scripts/lib" "${st_repo}/kernels/cpu" "${st_repo}/src/diffusion" "${st_repo}/src/server" "${st_bin}"
-    cp -f "${self_bin}" "${st_repo}/scripts/check_line_coverage.sh"
-    cp -f "${SCRIPT_DIR}/lib/line_coverage_helpers.sh" "${st_repo}/scripts/lib/line_coverage_helpers.sh"
-    cp -f "${SCRIPT_DIR}/lib/coverage_encounters.sh" "${st_repo}/scripts/lib/coverage_encounters.sh"
-    chmod +x "${st_repo}/scripts/check_line_coverage.sh"
-    cat > "${st_repo}/kernels/cpu/es_image_ops_cpu.c" <<'EOF'
-int es_cov_st_fn(int x) {
-    if (x > 0) {
-        return x + 1;
-    }
-    return 0;
-}
-EOF
-    for st_test in \
-        "src/diffusion/image_ops_exec_test.v" \
-        "src/diffusion/image_ops_edge_test.v" \
-        "src/server/image_ops_test.v" \
-        "src/diffusion/image_compositing_test.v" \
-        "src/diffusion/image_mask_test.v" \
-        "src/diffusion/image_context_crop_test.v"; do
-        mkdir -p "$(dirname "${st_repo}/${st_test}")"
-        : > "${st_repo}/${st_test}"
-    done
-    # Dynamic mapping derives test files from production C symbols (never a
-    # hardcoded op/test list), so the fixture test must reference the symbol.
-    printf 'module diffusion\n\nfn C.es_cov_st_fn(x int) int\n\nfn test_uses_cov() {\n\tassert C.es_cov_st_fn(1) == 2\n}\n' \
-        > "${st_repo}/src/diffusion/image_ops_exec_test.v"
-    cat > "${st_bin}/v" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-case "${ES_ST_FAKE_V_MODE:-}" in
-    unlinked)
-        exit 0
-        ;;
-    no_gcda)
-        if [[ -n "${ES_COV_LINK_FLAG:-}" ]]; then
-            : > "${ES_COV_LINK_FLAG}"
-        fi
-        exit 0
-        ;;
-    fail)
-        echo "simulated v test failure" >&2
-        exit 1
-        ;;
-    *)
-        echo "invalid fake v mode: ${ES_ST_FAKE_V_MODE:-}" >&2
-        exit 2
-        ;;
-esac
-EOF
-    chmod +x "${st_bin}/v"
-
-    st_unlinked_rc=0
-    st_unlinked_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=unlinked bash "${st_repo}/scripts/check_line_coverage.sh" --target es_image_ops_cpu.c 2>&1)" || st_unlinked_rc=$?
-    if [[ "${st_unlinked_rc}" -ne 1 ]] || ! output_has_line_regex "${st_unlinked_out}" '^FATAL: missing .*gcda artifacts'; then
-        echo "SELF-TEST FAIL: sabotage control (unlinked test) did not exit 1 with FATAL missing-gcda error (rc=${st_unlinked_rc})" >&2
-        printf '%s\n' "${st_unlinked_out}" >&2
-        exit 1
-    fi
-
-    st_nogcda_rc=0
-    st_nogcda_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=no_gcda bash "${st_repo}/scripts/check_line_coverage.sh" --target es_image_ops_cpu.c 2>&1)" || st_nogcda_rc=$?
-    if [[ "${st_nogcda_rc}" -ne 1 ]] || ! output_has_line_regex "${st_nogcda_out}" '^FATAL: missing .*gcda artifacts'; then
-        echo "SELF-TEST FAIL: sabotage control (missing .gcda) did not exit 1 with FATAL missing-.gcda error (rc=${st_nogcda_rc})" >&2
-        printf '%s\n' "${st_nogcda_out}" >&2
-        exit 1
-    fi
-
-    st_vfail_rc=0
-    st_vfail_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=fail bash "${st_repo}/scripts/check_line_coverage.sh" --target es_image_ops_cpu.c 2>&1)" || st_vfail_rc=$?
-    if [[ "${st_vfail_rc}" -ne 1 ]] || ! output_has_line_regex "${st_vfail_out}" '^FATAL: coverage test run failed:'; then
-        echo "SELF-TEST FAIL: sabotage control (failing V test) did not exit 1 with FATAL test failure (rc=${st_vfail_rc})" >&2
-        printf '%s\n' "${st_vfail_out}" >&2
-        exit 1
-    fi
-
-    # Real V line coverage measurement (`v -coverage <dir>`) positive + sabotage proof.
-    mkdir -p "${st_repo}/src/vtiny"
-    cat > "${st_repo}/v.mod" <<'EOF'
-Module {
-    name: 'vtiny'
-    version: '0.1.0'
-}
-EOF
-    cat > "${st_repo}/src/vtiny/add.v" <<'EOF'
-module vtiny
-
-pub fn add(a int, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-EOF
-    cat > "${st_repo}/src/vtiny/add_test.v" <<'EOF'
-module vtiny
-
-fn test_add() {
-	assert add(1, 2) == 2
-}
-EOF
-    st_vcov_rc=0
-    st_vcov_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --min-v-pct 1.0 2>&1)" || st_vcov_rc=$?
-    if [[ "${st_vcov_rc}" -ne 0 ]] || ! output_has_line_regex "${st_vcov_out}" '^V_COVERAGE_PCT: ' || ! output_has_line_regex "${st_vcov_out}" '^\[PASS\] v line coverage '; then
-        echo "SELF-TEST FAIL: V line coverage positive control failed (rc=${st_vcov_rc})" >&2
-        printf '%s\n' "${st_vcov_out}" >&2
-        exit 1
-    fi
-    cat > "${st_repo}/src/vtiny/bad_test.v" <<'EOF'
-module vtiny
-
-fn test_bad() {
-	assert add(1, 2) == 999
-}
-EOF
-    st_vfail2_rc=0
-    st_vfail2_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/bad_test.v 2>&1)" || st_vfail2_rc=$?
-    if [[ "${st_vfail2_rc}" -ne 1 ]] || ! output_has_line_regex "${st_vfail2_out}" '^FATAL: V coverage test failed'; then
-        echo "SELF-TEST FAIL: V coverage failing-test sabotage did not exit 1 with FATAL V coverage test failed (rc=${st_vfail2_rc})" >&2
-        printf '%s\n' "${st_vfail2_out}" >&2
-        exit 1
-    fi
-    st_vthresh_rc=0
-    st_vthresh_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --min-v-pct 99.9 2>&1)" || st_vthresh_rc=$?
-    if [[ "${st_vthresh_rc}" -ne 1 ]] || ! output_has_line_regex "${st_vthresh_out}" '^\[FAIL\] v line coverage '; then
-        echo "SELF-TEST FAIL: V coverage threshold sabotage did not exit 1 with [FAIL] v line coverage (rc=${st_vthresh_rc})" >&2
-        printf '%s\n' "${st_vthresh_out}" >&2
-        exit 1
-    fi
-    st_vmissing_rc=0
-    st_vmissing_out="$(PATH="${st_bin}:${PATH}" ES_ST_FAKE_V_MODE=unlinked bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters none 2>&1)" || st_vmissing_rc=$?
-    if [[ "${st_vmissing_rc}" -ne 1 ]] || ! output_has_line_regex "${st_vmissing_out}" '^FATAL: V coverage instrumentation produced no counters/meta'; then
-        echo "SELF-TEST FAIL: V coverage missing-counters sabotage did not exit 1 (rc=${st_vmissing_rc})" >&2
-        printf '%s\n' "${st_vmissing_out}" >&2
-        exit 1
-    fi
-
-    # Positive + incremental merge + #line mapping + sabotage proof for --emit-encounters.
-    st_enc_json="${TMP_DIR}/encounters_merge.json"
-    st_enc1_rc=0
-    st_enc1_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters "${st_enc_json}" --suite suite_alpha 2>&1)" || st_enc1_rc=$?
-    if [[ "${st_enc1_rc}" -ne 0 ]] || [[ ! -f "${st_enc_json}" ]]; then
-        echo "SELF-TEST FAIL: --emit-encounters run 1 failed (rc=${st_enc1_rc})" >&2
-        printf '%s\n' "${st_enc1_out}" >&2
-        exit 1
-    fi
-    if ! jq -e '
-        .schema_version == 1 and
-        .suite == "suite_alpha" and
-        (.generated_at_ms | type == "number" and . > 0) and
-        ([.files[] | select(.file == "src/vtiny/add.v")] | length == 1) and
-        ([.files[] | select(.file == "src/vtiny/add.v")][0] |
-            .covered_lines > 0 and
-            .executable_lines >= .covered_lines and
-            (.covered_line_ranges | length > 0) and
-            (.uncovered_ranges | length > 0) and
-            .suites == ["suite_alpha"] and
-            .last_hit_ms > 0
-        )
-    ' "${st_enc_json}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: --emit-encounters run 1 JSON schema/content invalid" >&2
-        cat "${st_enc_json}" >&2
-        exit 1
-    fi
-    st_cov1="$(jq -r '[.files[] | select(.file == "src/vtiny/add.v")][0].covered_lines' "${st_enc_json}")"
-    st_hit1="$(jq -r '[.files[] | select(.file == "src/vtiny/add.v")][0].last_hit_ms' "${st_enc_json}")"
-
-    cat > "${st_repo}/src/vtiny/add_hi_test.v" <<'EOF'
-module vtiny
-
-fn test_add_hi() {
-	assert add(5, 2) == 5
-}
-EOF
-    st_enc2_rc=0
-    st_enc2_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_hi_test.v --emit-encounters "${st_enc_json}" --suite suite_beta 2>&1)" || st_enc2_rc=$?
-    if [[ "${st_enc2_rc}" -ne 0 ]]; then
-        echo "SELF-TEST FAIL: --emit-encounters incremental merge run 2 failed (rc=${st_enc2_rc})" >&2
-        printf '%s\n' "${st_enc2_out}" >&2
-        exit 1
-    fi
-    if ! jq -e --argjson prev_cov "${st_cov1}" --argjson prev_hit "${st_hit1}" '
-        .schema_version == 1 and
-        .suite == "suite_beta" and
-        ([.files[] | select(.file == "src/vtiny/add.v")][0] |
-            .covered_lines > $prev_cov and
-            .suites == ["suite_alpha", "suite_beta"] and
-            .last_hit_ms >= $prev_hit
-        )
-    ' "${st_enc_json}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: --emit-encounters incremental merge did not union covered lines/suites" >&2
-        cat "${st_enc_json}" >&2
-        exit 1
-    fi
-
-    # Verify #line directive mapping from generated C .gcov back to .v source paths and line numbers.
-    st_gcov_fixture="${TMP_DIR}/v_gen.c.gcov"
-    st_gcov_tsv="${TMP_DIR}/v_gen.tsv"
-    st_gcov_json="${TMP_DIR}/v_gen_encounters.json"
-    cat > "${st_gcov_fixture}" <<EOF
-        -:    0:Source:${st_repo}/build/v_gen.c
-        -:    1:#include <stdio.h>
-        -:    2:#line 10 "${st_repo}/src/vtiny/add.v"
-        3:    3:int vtiny__add(int a, int b) {
-        3:    4:    if (a > b) {
-branch  0 taken 0 (fallthrough)
-branch  1 taken 3
-    #####:    5:        return a;
-        -:    6:    }
-        3:    7:    return b;
-        -:    8:}
-        -:    9:#line 50 "/usr/include/stdio.h"
-        1:   10:int ext_hdr_fn(void) { return 0; }
-EOF
-    extract_gcov_encounters_tsv "${st_gcov_fixture}" "build/v_gen.c" "${st_repo}" "${st_gcov_tsv}"
-    merge_and_emit_coverage_encounters "${st_gcov_json}" "gcov_line_map" "$(date +%s%3N)" "${st_gcov_tsv}"
-    if ! jq -e '
-        .schema_version == 1 and
-        (.files | length == 1) and
-        .files[0].file == "src/vtiny/add.v" and
-        .files[0].covered_lines == 3 and
-        .files[0].executable_lines == 4 and
-        .files[0].covered_line_ranges == ["10-11", "14"] and
-        .files[0].uncovered_ranges == ["12"] and
-        .files[0].covered_branches == 1 and
-        .files[0].total_branches == 2 and
-        .files[0].branch_pct == 50
-    ' "${st_gcov_json}" >/dev/null 2>&1; then
-        echo "SELF-TEST FAIL: #line directive mapping from generated C .gcov to .v failed" >&2
-        cat "${st_gcov_json}" >&2
-        exit 1
-    fi
-
-    # Sabotage RED proof: corrupt existing encounters JSON must fail closed.
-    st_bad_json="${TMP_DIR}/corrupt_encounters.json"
-    printf '{not valid json\n' > "${st_bad_json}"
-    st_bad_rc=0
-    st_bad_out="$(bash "${st_repo}/scripts/check_line_coverage.sh" --target none --v-target src/vtiny/add_test.v --emit-encounters "${st_bad_json}" --suite suite_bad 2>&1)" || st_bad_rc=$?
-    if [[ "${st_bad_rc}" -eq 0 ]] || ! output_has_line_regex "${st_bad_out}" '^FATAL: invalid or incompatible existing coverage encounters JSON:'; then
-        echo "SELF-TEST FAIL: sabotage control (corrupt encounters JSON) did not fail closed (rc=${st_bad_rc})" >&2
-        printf '%s\n' "${st_bad_out}" >&2
-        exit 1
-    fi
-
-    echo "SELF-TEST PASS [positive]: --min-pct 0.1 exited 0 (LINE_COVERAGE + BRANCH_COVERAGE + BRANCH_PCT + [PASS] branch coverage + explicit CUDA gap report)"
-    echo "SELF-TEST PASS [sabotage]: --min-pct 99.9 exited 1"
-    echo "SELF-TEST PASS [sabotage]: --min-branch-pct 99.9 exited 1 ([FAIL] branch coverage)"
-    echo "SELF-TEST PASS [positive]: real V -coverage line measurement exited 0 (V_COVERAGE_PCT)"
-    echo "SELF-TEST PASS [positive]: --emit-encounters emitted valid JSON and incrementally merged suites/covered lines"
-    echo "SELF-TEST PASS [positive]: #line directive mapping attributed generated C gcov lines/branches to .v paths"
-    echo "SELF-TEST PASS [sabotage]: corrupt existing encounters JSON failed closed (exit != 0)"
-    echo "SELF-TEST PASS [sabotage]: failing V coverage test exited 1"
-    echo "SELF-TEST PASS [sabotage]: V coverage threshold 99.9% exited 1"
-    echo "SELF-TEST PASS [sabotage]: unlinked test exited 1"
-    echo "SELF-TEST PASS [sabotage]: missing .gcda exited 1"
-    echo "SELF-TEST PASS [sabotage]: V coverage run without counters/meta exited 1"
-    echo "SELF-TEST PASS [sabotage]: failing V test exited 1"
-    echo "SELF-TEST VERDICT: GREEN"
+    # shellcheck source=lib/line_coverage_selftest.sh
+    source "${SCRIPT_DIR}/lib/line_coverage_selftest.sh"
+    run_line_coverage_selftest "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
     exit 0
 fi
 
-for cmd in gcc gcov gcov-tool v; do
+for cmd in gcc gcov v; do
     command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
 done
 
@@ -420,94 +147,7 @@ is_gpu_test_path() {
     esac
 }
 
-resolve_tests_for_target() {
-    local target_base="$1"
-    local -n out_arr="$2"
-    local -n out_explicit="$3"
-    out_arr=()
-    out_explicit=0
-    local target_file="${REPO_ROOT}/kernels/cpu/${target_base}.c"
-    [[ -f "${target_file}" ]] || return 0
-
-    # Derive exported C entry points from the production target source itself.
-    local -a syms=()
-    collect_es_symbols "${target_file}" syms
-    if [[ "${#syms[@]}" -eq 0 ]]; then
-        return 0
-    fi
-    local sym_re
-    sym_re="$(IFS='|'; echo "${syms[*]}")"
-
-    # Locate V production modules that bind/call these C symbols, then collect the
-    # identifiers those modules define so wrapper-level tests are also mapped.
-    local pattern="(^|[^A-Za-z0-9])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)"
-    local search_rc=0
-    search_files_for_regex "${REPO_ROOT}/src" '*.v' "${pattern}" || search_rc=$?
-    if [[ "${search_rc}" -ge 2 ]]; then
-        echo "FATAL: dynamic symbol search failed for ${target_base} (rc=${search_rc})" >&2
-        return 1
-    fi
-
-    local -a prod_refs=()
-    local f rel
-    for f in "${SEARCH_MATCHES[@]}"; do
-        rel="${f#"${REPO_ROOT}/"}"
-        [[ "${rel}" == *_test.v ]] && continue
-        prod_refs+=("${f}")
-    done
-
-    local -a fn_names=()
-    local -A seen_fn=()
-    local line s
-    if [[ "${#prod_refs[@]}" -gt 0 ]]; then
-        for f in "${prod_refs[@]}"; do
-            [[ -r "${f}" ]] || continue
-            while IFS= read -r line || [[ -n "${line}" ]]; do
-                if [[ "${line}" == "pub fn "* || "${line}" == "fn "* ]]; then
-                    if [[ "${line}" == "pub fn "* ]]; then
-                        s="${line#pub fn }"
-                    else
-                        s="${line#fn }"
-                    fi
-                    if [[ "${s}" =~ ^[[:space:]]*(.*)$ ]]; then
-                        s="${BASH_REMATCH[1]}"
-                    fi
-                    s="${s%%(*}"
-                    s="${s%%[[:space:]]*}"
-                    if [[ "${s}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "${s}" != "main" && "${s}" != C.* ]]; then
-                        if [[ -z "${seen_fn["${s}"]+x}" ]]; then
-                            seen_fn["${s}"]=1
-                            fn_names+=("${s}")
-                        fi
-                    fi
-                fi
-            done < "${f}"
-        done
-    fi
-    order_strings fn_names
-
-    local test_pattern
-    if [[ "${#fn_names[@]}" -gt 0 ]]; then
-        local fn_re
-        fn_re="$(IFS='|'; echo "${fn_names[*]}")"
-        test_pattern="(^|[^A-Za-z0-9_])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(${fn_re})([^A-Za-z0-9_]|$)"
-    else
-        test_pattern="(^|[^A-Za-z0-9_])(C\.)?(${sym_re})([^A-Za-z0-9_]|$)"
-    fi
-    search_rc=0
-    search_files_for_regex "${REPO_ROOT}/src" '*_test.v' "${test_pattern}" || search_rc=$?
-    if [[ "${search_rc}" -ge 2 ]]; then
-        echo "FATAL: dynamic test discovery failed for ${target_base} (rc=${search_rc})" >&2
-        return 1
-    fi
-    local -a rels=()
-    for f in "${SEARCH_MATCHES[@]}"; do
-        rel="${f#"${REPO_ROOT}/"}"
-        rels+=("${rel}")
-    done
-    order_unique_strings rels
-    out_arr=("${rels[@]}")
-}
+# resolve_tests_for_target lives in scripts/lib/line_coverage_helpers.sh.
 
 TARGET_RELS=()
 if [[ "${TARGET_ARG}" == "none" ]]; then
@@ -547,198 +187,35 @@ V_COVERAGE_MEASURED=0
 V_COVERAGE_PCT=""
 V_GPU_MAPPED=()
 
-resolve_direct_v_tests() {
-    local target_base="$1"
-    local -n out_arr="$2"
-    out_arr=()
-    local target_file="${REPO_ROOT}/kernels/cpu/${target_base}.c"
-    [[ -f "${target_file}" ]] || return 0
-    local -a syms=()
-    collect_es_symbols "${target_file}" syms
-    [[ "${#syms[@]}" -gt 0 ]] || return 0
-    local sym_re
-    sym_re="$(IFS='|'; echo "${syms[*]}")"
-    local pattern='C\.('"${sym_re}"')([^A-Za-z0-9_]|$)'
-    local search_rc=0
-    search_files_for_regex "${REPO_ROOT}/src" '*_test.v' "${pattern}" || search_rc=$?
-    if [[ "${search_rc}" -ge 2 ]]; then
-        echo "FATAL: direct C symbol test search failed for ${target_base} (rc=${search_rc})" >&2
-        return 1
+# resolve_direct_v_tests and resolve_v_targets live in scripts/lib/line_coverage_v_helpers.sh.
+
+# Shared helpers for coverage toolchain, persistent V3CACHE, wrapper generation, and reporting.
+COV_LLD_FLAG=""
+COV_CCACHE_BIN=""
+COV_LINK_CC="gcc"
+COV_GCOV_LINK_ARG="-lgcov"
+
+resolve_c_vcache() {
+    if [[ -n "${V3CACHE:-}" ]]; then
+        printf '%s\n' "${V3CACHE}"
+    elif [[ -w /dev/shm ]]; then
+        printf '/dev/shm/es_vcache_%s\n' "$(id -u)"
+    else
+        printf '%s/.v3cache/v3_ccov_modcache\n' "${REPO_ROOT}"
     fi
-    local f rel
-    local -a rels=()
-    for f in "${SEARCH_MATCHES[@]}"; do
-        rel="${f#"${REPO_ROOT}/"}"
-        rels+=("${rel}")
-    done
-    order_unique_strings rels
-    out_arr=("${rels[@]}")
 }
 
-resolve_v_targets() {
-    V_TARGETS=()
-    V_SCOPE_LABEL=""
-    local -a mapping_targets=()
-    local rel req
-    if [[ "${#TARGET_RELS[@]}" -gt 0 ]]; then
-        mapping_targets=("${TARGET_RELS[@]}")
-    fi
-    for req in "${V_TARGET_REQS[@]}"; do
-        case "${req}" in
-            derived)
-                if [[ "${#mapping_targets[@]}" -eq 0 ]]; then
-                    _derived_cpu_abs=()
-                    list_direct_entries_ordered "${REPO_ROOT}/kernels/cpu" _derived_cpu_abs
-                    for _entry in "${_derived_cpu_abs[@]}"; do
-                        _base="${_entry##*/}"
-                        if [[ "${_base}" == *.c ]]; then
-                            mapping_targets+=("${_entry#"${REPO_ROOT}/"}")
-                        fi
-                    done
-                    [[ "${#mapping_targets[@]}" -gt 0 ]] || { echo "FATAL: --v-target derived found no kernels/cpu/*.c targets" >&2; return 1; }
-                fi
-                local base
-                for base in "${mapping_targets[@]}"; do
-                    base="$(basename "${base}" .c)"
-                    local -a mapped=()
-                    resolve_direct_v_tests "${base}" mapped || return 1
-                    local m
-                    for m in "${mapped[@]}"; do
-                        if is_gpu_test_path "${m}"; then
-                            V_GPU_MAPPED+=("${m}")
-                        else
-                            V_TARGETS+=("${m}")
-                        fi
-                    done
-                done
-                V_SCOPE_LABEL="${V_SCOPE_LABEL:+${V_SCOPE_LABEL},}derived-direct-cpu-c-symbol-tests"
-                ;;
-            all)
-                _all_src_abs=()
-                list_entries_ordered "${REPO_ROOT}/src" _all_src_abs f
-                for _entry in "${_all_src_abs[@]}"; do
-                    _base="${_entry##*/}"
-                    if [[ "${_base}" == *_test.v && "${_base}" != *_gpu_test.v && "${_base}" != *_gpu_integration_test.v ]]; then
-                        V_TARGETS+=("${_entry#"${REPO_ROOT}/"}")
-                    fi
-                done
-                V_SCOPE_LABEL="${V_SCOPE_LABEL:+${V_SCOPE_LABEL},}all-host-tests"
-                ;;
-            *)
-                if [[ "${req}" != *_test.v || ! -f "${REPO_ROOT}/${req}" ]]; then
-                    echo "FATAL: --v-target must be an existing *_test.v path, 'derived', or 'all': ${req}" >&2
-                    return 1
-                fi
-                V_TARGETS+=("${req}")
-                V_SCOPE_LABEL="${V_SCOPE_LABEL:+${V_SCOPE_LABEL},}explicit"
-                ;;
-        esac
-    done
-    if [[ "${#V_TARGETS[@]}" -gt 0 ]]; then
-        order_unique_strings V_TARGETS
-    fi
-    return 0
-}
-
-measure_target() {
-    local target_rel="$1"
-    local target_base
-    target_base="$(basename "${target_rel}" .c)"
-    local target_file="${REPO_ROOT}/${target_rel}"
-    [[ -f "${target_file}" ]] || { echo "FATAL: target source not found: ${target_file}" >&2; return 1; }
-
-    local -a test_rels=()
-    local mapped_explicit=0
-    resolve_tests_for_target "${target_base}" test_rels mapped_explicit
-    if [[ "${#test_rels[@]}" -eq 0 ]]; then
-        echo "FATAL: no V test files mapped or discovered for ${target_rel}" >&2
-        return 1
-    fi
-
-    local -a host_test_rels=()
-    local -a gpu_test_rels=()
-    local rel
-    for rel in "${test_rels[@]}"; do
-        if is_gpu_test_path "${rel}"; then
-            gpu_test_rels+=("${rel}")
-        else
-            host_test_rels+=("${rel}")
-        fi
-    done
-    if [[ "${#host_test_rels[@]}" -eq 0 ]]; then
-        echo "FATAL: no host V tests mapped for ${target_rel} (only GPU-gated tests: $(IFS=,; echo "${gpu_test_rels[*]}"))" >&2
-        return 1
-    fi
-    if [[ "${#gpu_test_rels[@]}" -gt 0 ]]; then
-        echo "COVERAGE_SCOPE: c_gpu_tests target=${target_base} mapped=$(IFS=,; echo "${gpu_test_rels[*]}") v_line_c=UNMEASURED(execution_gap=GPU-gated V tests require -d cuda + LD_PRELOAD and are not executed in host C-coverage runs)"
-    fi
-    test_rels=("${host_test_rels[@]}")
-    local -a test_files=()
-    local tf
-    for rel in "${test_rels[@]}"; do
-        tf="${REPO_ROOT}/${rel}"
-        [[ -f "${tf}" ]] || { echo "FATAL: test file not found: ${tf}" >&2; return 1; }
-        test_files+=("${tf}")
-    done
-
-    local target_tmp="${TMP_DIR}/${target_base}"
-    mkdir -p "${target_tmp}"
-    local c_cache_hash=""
-    local c_cache_hit=0
-    local cov_report=""
-    if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-        local c_script_hash=""
-        c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || c_script_hash=""
-        if [[ -n "${c_script_hash}" ]]; then
-            local tests_key
-            tests_key="$(IFS=,; echo "${test_rels[*]}")"
-            c_cache_hash="$(
-                {
-                    printf '%s\0' "${target_rel}"
-                    gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${test_rels[@]}"
-                    if [[ -d "${REPO_ROOT}/kernels/include" || -d "${REPO_ROOT}/kernels/cpu" ]]; then
-                        (
-                            cd "${REPO_ROOT}"
-                            local -a kdirs=()
-                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
-                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
-                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
-                        )
-                    fi
-                } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "ccov:${c_script_hash}:${target_rel}:top=${TOP_RANGES}:tests=${tests_key}"
-            )" || c_cache_hash=""
-            if [[ -n "${c_cache_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cached_report.txt"; then
-                awk -v rf="${target_tmp}/cached_rep_only.txt" -v ef="${TMP_DIR}/encounters_tsv/c_${target_base}.tsv" '
-                    $0 == "---COV_ENCOUNTERS---" { mode = 1; next }
-                    mode == 0 { print > rf }
-                    mode == 1 { print > ef }
-                ' "${target_tmp}/cached_report.txt"
-                cov_report="$(<"${target_tmp}/cached_rep_only.txt")"
-                c_cache_hit=1
-            fi
-        fi
-    fi
-
-    if [[ "${c_cache_hit}" -eq 0 ]]; then
-    local cov_wrap="${target_tmp}/gcc_cov_wrap.sh"
-    local obj_file="${target_tmp}/${target_base}.o"
-    local gcno_file="${target_tmp}/${target_base}.gcno"
-    local gcda_file="${target_tmp}/${target_base}.gcda"
-    local gcov_out="${target_tmp}/gcov_stdout.txt"
-
-    # Pre-compile the instrumented object once so parallel test builds never race on obj_file/gcno_file.
-    # Omit -fprofile-dir so the default .gcda path is obj_file's directory, redirected cleanly via GCOV_PREFIX.
-    timeout --foreground -k 5 75 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
-        "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
-        -c "${target_file}" -o "${obj_file}"
-    [[ -f "${gcno_file}" ]] || { echo "FATAL: missing .gcno artifact: ${gcno_file}" >&2; return 1; }
-
-    local lld_flag=""
+resolve_cov_toolchain() {
+    COV_LLD_FLAG=""
     if command -v ld.lld >/dev/null 2>&1; then
-        lld_flag="-fuse-ld=lld"
+        COV_LLD_FLAG="-fuse-ld=lld"
     fi
-    local link_cc="gcc"
-    local gcov_link_arg="-lgcov"
+    COV_CCACHE_BIN=""
+    if command -v ccache >/dev/null 2>&1; then
+        COV_CCACHE_BIN="$(command -v ccache)"
+    fi
+    COV_LINK_CC="gcc"
+    COV_GCOV_LINK_ARG="-lgcov"
     local libgcov_a=""
     if libgcov_a="$(gcc -print-file-name=libgcov.a 2>/dev/null)"; then
         :
@@ -747,199 +224,213 @@ measure_target() {
     fi
     if [[ -n "${libgcov_a}" && -f "${libgcov_a}" ]]; then
         if command -v clang-23 >/dev/null 2>&1; then
-            link_cc="clang-23"
-            gcov_link_arg="${libgcov_a}"
+            COV_LINK_CC="clang-23"
+            COV_GCOV_LINK_ARG="${libgcov_a}"
         elif command -v clang >/dev/null 2>&1; then
-            link_cc="clang"
-            gcov_link_arg="${libgcov_a}"
+            COV_LINK_CC="clang"
+            COV_GCOV_LINK_ARG="${libgcov_a}"
         fi
     fi
-    cat > "${cov_wrap}" <<EOF
+}
+
+# Keep cov_wrap.sh at a stable path so V3CACHE reuses compiled vlib/libgc/mbedtls objects
+# across targets and runs; per-target mappings arrive via ES_COV_TARGET_MAP or ES_COV_TARGET_FILE.
+ensure_cov_wrap() {
+    local wrap_dir="${1:-${REPO_ROOT}/.v3cache/cov_wrap}"
+    local wrap_path="${wrap_dir}/cov_wrap.sh"
+    mkdir -p "${wrap_dir}"
+    local cand=""
+    cand="$(mktemp "${wrap_dir}/cov_wrap.cand.XXXXXX")"
+    cat > "${cand}" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-target_file="${target_file}"
-obj_file="${obj_file}"
-link_cc="${link_cc}"
-gcov_link_arg="${gcov_link_arg}"
-lld_flag="${lld_flag}"
+link_cc="${ES_COV_LINK_CC:-gcc}"
+gcov_link_arg="${ES_COV_GCOV_LINK_ARG:--lgcov}"
+lld_flag="${ES_COV_LLD_FLAG:-}"
+ccache_bin="${ES_COV_CCACHE_BIN:-}"
+linked_dir="${ES_COV_LINKED_DIR:-}"
+declare -a map_bases=() map_files=() map_objs=() matched_bases=()
+if [[ -n "${ES_COV_TARGET_MAP:-}" && -f "${ES_COV_TARGET_MAP}" ]]; then
+    while IFS='|' read -r mb mf mo || [[ -n "${mb}" ]]; do
+        [[ -n "${mb}" && -n "${mf}" && -n "${mo}" ]] || continue
+        map_bases+=("${mb}")
+        map_files+=("${mf}")
+        map_objs+=("${mo}")
+    done < "${ES_COV_TARGET_MAP}"
+elif [[ -n "${ES_COV_TARGET_FILE:-}" && -n "${ES_COV_TARGET_BASE:-}" && -n "${ES_COV_OBJ_FILE:-}" ]]; then
+    map_bases+=("${ES_COV_TARGET_BASE}")
+    map_files+=("${ES_COV_TARGET_FILE}")
+    map_objs+=("${ES_COV_OBJ_FILE}")
+fi
 has_target=0
 is_compile_only=0
-args=()
-for a in "\$@"; do
-    case "\${a}" in
+is_version_or_dep=0
+declare -a args=()
+for a in "$@"; do
+    case "${a}" in
         -O|-O1|-O2|-O3|-Os|-Ofast|-Og|-g|-g1|-g2|-g3|-ggdb|-ggdb1|-ggdb2|-ggdb3)
             continue
             ;;
         -c)
             is_compile_only=1
             ;;
+        --version|-M|-MM|-E)
+            is_version_or_dep=1
+            ;;
     esac
-    if [[ "\${a}" == "\${target_file}" || "\${a}" == *"/${target_base}.c" ]]; then
+    matched_idx=-1
+    for ((mi = 0; mi < ${#map_bases[@]}; mi++)); do
+        if [[ "${a}" == "${map_files[${mi}]}" || "${a}" == *"/${map_bases[${mi}]}.c" ]]; then
+            matched_idx="${mi}"
+            break
+        fi
+    done
+    if (( matched_idx >= 0 )); then
         has_target=1
-        args+=("-x" "none" "\${obj_file}")
+        n_args="${#args[@]}"
+        if (( n_args >= 2 )) && [[ "${args[$((n_args - 2))]}" == "-x" && "${args[$((n_args - 1))]}" == "c" ]]; then
+            args=("${args[@]:0:$((n_args - 2))}")
+        elif (( n_args >= 1 )) && [[ "${args[$((n_args - 1))]}" == "-xc" ]]; then
+            args=("${args[@]:0:$((n_args - 1))}")
+        fi
+        args+=("-x" "none" "${map_objs[${matched_idx}]}")
+        mb_hit="${map_bases[${matched_idx}]}"
+        already=0
+        for eb in "${matched_bases[@]:-}"; do
+            if [[ "${eb}" == "${mb_hit}" ]]; then
+                already=1
+                break
+            fi
+        done
+        if (( already == 0 )); then
+            matched_bases+=("${mb_hit}")
+        fi
     else
-        args+=("\${a}")
+        args+=("${a}")
     fi
 done
 extra_flags=(-O0 -g0 -pipe)
-if [[ "\${link_cc}" == clang* ]]; then
+if [[ "${link_cc}" == clang* ]]; then
     extra_flags+=(-Wno-unknown-warning-option -Wno-unused-command-line-argument -Wno-incompatible-pointer-types)
 fi
-if [[ "\${is_compile_only}" -eq 0 && -n "\${lld_flag}" ]]; then
-    extra_flags+=("\${lld_flag}")
+if [[ "${is_compile_only}" -eq 0 && "${is_version_or_dep}" -eq 0 && -n "${lld_flag}" ]]; then
+    extra_flags+=("${lld_flag}")
 fi
-if [[ "\${has_target}" -eq 1 ]]; then
-    if [[ -n "\${ES_COV_LINK_FLAG:-}" ]]; then
-        : > "\${ES_COV_LINK_FLAG}"
-    fi
-    exec "\${link_cc}" "\${args[@]}" "\${extra_flags[@]}" "\${gcov_link_arg}"
-fi
-exec "\${link_cc}" "\${args[@]}" "\${extra_flags[@]}"
-EOF
-    chmod +x "${cov_wrap}"
-
-    # Run all matching tests in parallel, each writing its .gcda into an isolated GCOV_PREFIX dir.
-    local -a pids=()
-    local -a run_dirs=()
-    local i run_dir
-    for i in "${!test_files[@]}"; do
-        run_dir="${target_tmp}/run_${i}"
-        mkdir -p "${run_dir}" "${run_dir}/vtmp" "${run_dir}/vcache"
-        run_dirs+=("${run_dir}")
-        (
-            (
-                cd "${REPO_ROOT}"
-                ES_COV_LINK_FLAG="${run_dir}/.linked" \
-                GCOV_PREFIX="${run_dir}" \
-                GCOV_PREFIX_STRIP=0 \
-                VTMP="${run_dir}/vtmp" \
-                V3CACHE="${run_dir}/vcache" \
-                timeout --foreground -k 5 120 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 115 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
-            )
-        ) &
-        pids+=("$!")
-    done
-
-    local fail_count=0
-    local -a linked_rels=()
-    local -a gcda_list=()
-    local found
-    for i in "${!pids[@]}"; do
-        if ! wait "${pids[${i}]}"; then
-            echo "FATAL: coverage test run failed: ${test_rels[${i}]}" >&2
-            cat "${run_dirs[${i}]}/vtest.log" >&2
-            fail_count=$((fail_count + 1))
-            continue
-        fi
-        if [[ -f "${run_dirs[${i}]}/.linked" ]]; then
-            linked_rels+=("${test_rels[${i}]}")
-        elif [[ "${mapped_explicit}" -eq 1 ]]; then
-            echo "FATAL: explicitly mapped test did not link ${target_rel}: ${test_rels[${i}]}" >&2
-            fail_count=$((fail_count + 1))
-            continue
-        fi
-        found="$(first_entry_named "${run_dirs[${i}]}" "${target_base}.gcda")"
-        if [[ -n "${found}" && -f "${found}" ]]; then
-            gcda_list+=("${found}")
-        elif [[ "${mapped_explicit}" -eq 1 ]]; then
-            echo "FATAL: explicitly mapped test did not produce ${target_base}.gcda: ${test_rels[${i}]}" >&2
-            fail_count=$((fail_count + 1))
-        fi
-    done
-    if [[ "${fail_count}" -ne 0 ]]; then
-        return 1
-    fi
-    if [[ "${#gcda_list[@]}" -eq 0 ]]; then
-        echo "FATAL: missing .gcda artifacts across all test runs for ${target_rel} under ${target_tmp}" >&2
-        return 1
-    fi
-
-    # Merge per-test .gcda profiles into a single gcda_file via gcov-tool.
-    if [[ "${#gcda_list[@]}" -eq 1 ]]; then
-        mv -f "${gcda_list[0]}" "${gcda_file}"
-    else
-        local acc_dir="${target_tmp}/merge_0"
-        mkdir -p "${acc_dir}"
-        cp -f "${gcda_list[0]}" "${acc_dir}/${target_base}.gcda"
-        for ((i = 1; i < ${#gcda_list[@]}; i++)); do
-            local next_in="${target_tmp}/merge_in_${i}"
-            local next_out="${target_tmp}/merge_${i}"
-            mkdir -p "${next_in}" "${next_out}"
-            cp -f "${gcda_list[${i}]}" "${next_in}/${target_base}.gcda"
-            gcov-tool merge "${acc_dir}" "${next_in}" -o "${next_out}" > "${target_tmp}/merge_${i}.log" 2>&1 || {
-                cat "${target_tmp}/merge_${i}.log" >&2
-                echo "FATAL: gcov-tool merge failed on ${gcda_list[${i}]}" >&2
-                return 1
-            }
-            acc_dir="${next_out}"
+if [[ "${has_target}" -eq 1 ]]; then
+    if [[ -n "${linked_dir}" ]]; then
+        mkdir -p "${linked_dir}"
+        for mb_hit in "${matched_bases[@]}"; do
+            : > "${linked_dir}/${mb_hit}.linked"
         done
-        mv -f "${acc_dir}/${target_base}.gcda" "${gcda_file}"
     fi
+    if [[ -n "${ES_COV_LINK_FLAG:-}" ]]; then
+        : > "${ES_COV_LINK_FLAG}"
+    fi
+    exec "${link_cc}" "${args[@]}" "${extra_flags[@]}" "${gcov_link_arg}"
+fi
+if [[ "${is_compile_only}" -eq 1 && -n "${ccache_bin}" ]]; then
+    exec "${ccache_bin}" "${link_cc}" "${args[@]}" "${extra_flags[@]}"
+fi
+exec "${link_cc}" "${args[@]}" "${extra_flags[@]}"
+EOF
+    chmod +x "${cand}"
+    if [[ ! -f "${wrap_path}" ]] || ! cmp -s "${cand}" "${wrap_path}"; then
+        local wrap_tmp=""
+        wrap_tmp="$(mktemp "${wrap_path}.tmp.XXXXXX")"
+        cp -f "${cand}" "${wrap_tmp}"
+        chmod +x "${wrap_tmp}"
+        mv -Tf "${wrap_tmp}" "${wrap_path}"
+    fi
+    rm -f "${cand}"
+}
 
-    (
-        cd "${target_tmp}"
-        gcov -b -o "${target_tmp}" "${target_file}" > "${gcov_out}" 2>&1
-    )
+compute_c_target_cache_hash() {
+    local target_rel="$1"
+    shift
+    local -a test_rels=("$@")
+    if [[ "${SELF_TEST}" -ne 0 || ! -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] || ! declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        return 0
+    fi
+    local c_script_hash="" c_runner_sha="ABSENT"
+    c_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || return 0
+    [[ -n "${c_script_hash}" ]] || return 0
+    if [[ -f "${REPO_ROOT}/build/bin/es_test_runner" ]]; then
+        c_runner_sha="$(sha256sum "${REPO_ROOT}/build/bin/es_test_runner")" || c_runner_sha=""
+        c_runner_sha="${c_runner_sha%% *}"
+    fi
+    local tests_key=""
+    tests_key="$(IFS=,; echo "${test_rels[*]}")"
+    {
+        if declare -F gate_cache_emit_c_include_closure_nul >/dev/null 2>&1; then
+            gate_cache_emit_c_include_closure_nul "${REPO_ROOT}" "${target_rel}"
+        else
+            printf '%s\0' "${target_rel}"
+        fi
+        gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${test_rels[@]}"
+    } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "ccov:${c_script_hash}:runner=${c_runner_sha}:${target_rel}:top=${TOP_RANGES}:tests=${tests_key}"
+}
 
+try_load_c_target_cache() {
+    local target_base="$1" target_tmp="$2" c_cache_hash="$3"
+    local -n out_report_ref="$4"
+    out_report_ref=""
+    [[ -n "${c_cache_hash}" ]] || return 1
+    gate_cache_try_copy "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cached_report.txt" || return 1
+    awk -v rf="${target_tmp}/cached_rep_only.txt" -v ef="${TMP_DIR}/encounters_tsv/c_${target_base}.tsv" '
+        $0 == "---COV_ENCOUNTERS---" { mode = 1; next }
+        mode == 0 { print > rf }
+        mode == 1 { print > ef }
+    ' "${target_tmp}/cached_report.txt"
+    out_report_ref="$(<"${target_tmp}/cached_rep_only.txt")"
+    return 0
+}
+
+finalize_c_target_report() {
+    local target_rel="$1" target_base="$2" target_file="$3" target_tmp="$4" gcda_file="$5" tests_summary="$6" linked_summary="$7" c_cache_hash="$8"
+    local -n out_report_ref="$9"
+    local gcov_out="${target_tmp}/gcov_stdout.txt"
+    ( cd "${target_tmp}" && gcov -b -o "${target_tmp}" "${target_file}" > "${gcov_out}" 2>&1 )
     local gcov_file="${target_tmp}/${target_base}.c.gcov"
     [[ -f "${gcov_file}" ]] || {
         cat "${gcov_out}" >&2
         echo "FATAL: gcov did not produce ${gcov_file}" >&2
         return 1
     }
-
-    local tests_summary linked_summary
-    tests_summary="$(IFS=,; echo "${test_rels[*]}")"
-    linked_summary="$(IFS=,; echo "${linked_rels[*]}")"
-
-    # Build a line -> enclosing C function name table from target_file, then compute exact coverage.
     build_func_map "${target_file}"
-
-    # Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
     build_c_coverage_report "${gcov_file}" "${target_rel}" "${tests_summary}" "${linked_summary}" "${TOP_RANGES}"
-    cov_report="${COV_REPORT}"
+    out_report_ref="${COV_REPORT}"
     extract_gcov_encounters_tsv "${gcov_file}" "${target_rel}" "${REPO_ROOT}" "${target_tmp}/encounters.tsv"
     cp -f "${target_tmp}/encounters.tsv" "${TMP_DIR}/encounters_tsv/c_${target_base}.tsv"
     if [[ -n "${c_cache_hash}" ]]; then
         {
-            printf '%s\n' "${cov_report}"
+            printf '%s\n' "${out_report_ref}"
             printf '%s\n' "---COV_ENCOUNTERS---"
             cat "${target_tmp}/encounters.tsv"
         } > "${target_tmp}/cov_report.txt"
         gate_cache_store "${REPO_ROOT}" "ccov_${target_base}" "${c_cache_hash}" "${target_tmp}/cov_report.txt"
     fi
-    fi
-    printf '%s\n' "${cov_report}"
+    return 0
+}
 
-    local rc=0
-    local cov_pct=""
-    local branch_pct=""
-    local branch_total=""
-    local cov_checked=0
-    local brpct_checked=0
-    local brtot_checked=0
-    local rep_line
+check_c_target_thresholds() {
+    local target_rel="$1" cov_report="$2"
+    printf '%s\n' "${cov_report}"
+    local rc=0 cov_pct="" branch_pct="" branch_total=""
+    local cov_checked=0 brpct_checked=0 brtot_checked=0 rep_line=""
     while IFS= read -r rep_line || [[ -n "${rep_line}" ]]; do
         if (( ! cov_checked )) && [[ "${rep_line}" == "COVERAGE_PCT:"* ]]; then
             cov_checked=1
-            if [[ "${rep_line}" =~ ^COVERAGE_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
-                cov_pct="${BASH_REMATCH[1]}"
-            fi
+            [[ "${rep_line}" =~ ^COVERAGE_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]] && cov_pct="${BASH_REMATCH[1]}"
         fi
         if (( ! brpct_checked )) && [[ "${rep_line}" == "BRANCH_PCT:"* ]]; then
             brpct_checked=1
-            if [[ "${rep_line}" =~ ^BRANCH_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
-                branch_pct="${BASH_REMATCH[1]}"
-            fi
+            [[ "${rep_line}" =~ ^BRANCH_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]] && branch_pct="${BASH_REMATCH[1]}"
         fi
         if (( ! brtot_checked )) && [[ "${rep_line}" == "BRANCH_COVERAGE:"* ]]; then
             brtot_checked=1
-            if [[ "${rep_line}" =~ ([0-9]+)/([0-9]+) ]]; then
-                branch_total="${BASH_REMATCH[2]}"
-            fi
+            [[ "${rep_line}" =~ ([0-9]+)/([0-9]+) ]] && branch_total="${BASH_REMATCH[2]}"
         fi
     done <<< "${cov_report}"
-
     if [[ -n "${MIN_PCT}" ]]; then
         if [[ -z "${cov_pct}" ]]; then
             echo "[FAIL] line coverage missing COVERAGE_PCT line for ${target_rel}" >&2
@@ -951,8 +442,7 @@ EOF
             echo "[PASS] line coverage ${cov_pct}% >= min ${MIN_PCT}% (${target_rel})"
         fi
     fi
-    # Fail-closed branch coverage threshold (always enforced; configurable but
-    # never silently disabled). Missing/zero branch data is a gate failure.
+    # Fail-closed branch coverage threshold (always enforced; missing/zero branch data fails).
     if [[ -z "${branch_pct}" || -z "${branch_total}" || "${branch_total}" -le 0 ]]; then
         echo "[FAIL] branch coverage missing or zero instrumented branches for ${target_rel}" >&2
         rc=1
@@ -965,321 +455,370 @@ EOF
     return "${rc}"
 }
 
-measure_v_targets() {
-    local -a vtargets=("$@")
-    local count="${#vtargets[@]}"
-    [[ "${count}" -gt 0 ]] || { echo "FATAL: no V coverage tests resolved" >&2; return 1; }
-    local v_bin=""
-    v_bin="$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")"
-    [[ -x "${v_bin}" ]] || { echo "FATAL: V compiler not found for --v-target" >&2; return 1; }
-    command -v jq >/dev/null 2>&1 || { echo "FATAL: jq is required for --v-target" >&2; return 1; }
-    local vtmp_root="${TMP_DIR}/vcov_all_$$"
-    mkdir -p "${vtmp_root}"
-    local v_script_hash=""
-    if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-        v_script_hash="$(gate_cache_hash_files "${REPO_ROOT}" "scripts/check_line_coverage.sh" "scripts/lib/line_coverage_helpers.sh" "scripts/lib/coverage_encounters.sh" "scripts/lib/gate_cache.sh")" || v_script_hash=""
-    fi
+measure_target() {
+    local target_rel="$1"
+    local target_base target_file
+    target_base="$(basename "${target_rel}" .c)"
+    target_file="${REPO_ROOT}/${target_rel}"
+    [[ -f "${target_file}" ]] || { echo "FATAL: target source not found: ${target_file}" >&2; return 1; }
 
-    local -a vt_hashes=()
-    local -a vt_slugs=()
-    local -a vt_cached=()
-    local i rel run_dir
-    for i in "${!vtargets[@]}"; do
-        rel="${vtargets[$i]}"
-        if [[ ! -f "${REPO_ROOT}/${rel}" ]]; then
-            echo "FATAL: V coverage test not found: ${REPO_ROOT}/${rel}" >&2
-            return 1
-        fi
-        local vslug="${rel//\//_}"
-        vt_slugs+=("${vslug}")
-        local vh=""
-        if [[ -n "${v_script_hash}" ]]; then
-            vh="$(
-                {
-                    gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${rel}"
-                    if [[ -d "${REPO_ROOT}/kernels/include" || -d "${REPO_ROOT}/kernels/cpu" ]]; then
-                        (
-                            cd "${REPO_ROOT}"
-                            local -a kdirs=()
-                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
-                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
-                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
-                        )
-                    fi
-                } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "vcov_t:${v_script_hash}:${rel}"
-            )" || vh=""
-        fi
-        vt_hashes+=("${vh}")
-        vt_cached+=(0)
+    local -a test_rels=() host_test_rels=() gpu_test_rels=() test_files=()
+    local mapped_explicit=0 rel tf
+    resolve_tests_for_target "${target_base}" test_rels mapped_explicit
+    [[ "${#test_rels[@]}" -gt 0 ]] || { echo "FATAL: no V test files mapped or discovered for ${target_rel}" >&2; return 1; }
+    for rel in "${test_rels[@]}"; do
+        if is_gpu_test_path "${rel}"; then gpu_test_rels+=("${rel}"); else host_test_rels+=("${rel}"); fi
+    done
+    if [[ "${#host_test_rels[@]}" -eq 0 ]]; then
+        echo "FATAL: no host V tests mapped for ${target_rel} (only GPU-gated tests: $(IFS=,; echo "${gpu_test_rels[*]}"))" >&2
+        return 1
+    fi
+    if [[ "${#gpu_test_rels[@]}" -gt 0 ]]; then
+        echo "COVERAGE_SCOPE: c_gpu_tests target=${target_base} mapped=$(IFS=,; echo "${gpu_test_rels[*]}") v_line_c=UNMEASURED(execution_gap=GPU-gated V tests require -d cuda + LD_PRELOAD and are not executed in host C-coverage runs)"
+    fi
+    test_rels=("${host_test_rels[@]}")
+    for rel in "${test_rels[@]}"; do
+        tf="${REPO_ROOT}/${rel}"
+        [[ -f "${tf}" ]] || { echo "FATAL: test file not found: ${tf}" >&2; return 1; }
+        test_files+=("${tf}")
     done
 
-    local v_merged_hash=""
-    local report=""
-    if [[ -n "${v_script_hash}" ]]; then
-        local _vh_joined
-        _vh_joined="$(printf '%s\n' "${vt_hashes[@]}")"
-        v_merged_hash="$(printf 'vcov_m:%s:%s:%s:%s\n%s\n' "${v_script_hash}" "${V_SCOPE_LABEL}" "${TOP_RANGES}" "${count}" "${_vh_joined}" | sha256sum)" || v_merged_hash=""
-        v_merged_hash="${v_merged_hash%% *}"
-        if [[ -n "${v_merged_hash}" ]] && gate_cache_try_copy "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/cached_report.txt"; then
-            awk -v rf="${vtmp_root}/cached_rep_only.txt" -v ef="${TMP_DIR}/encounters_tsv/v_targets.tsv" '
-                $0 == "---COV_ENCOUNTERS---" { mode = 1; next }
-                mode == 0 { print > rf }
-                mode == 1 { print > ef }
-            ' "${vtmp_root}/cached_report.txt"
-            report="$(<"${vtmp_root}/cached_rep_only.txt")"
-            printf '%s\n' "${report}"
-            V_COVERAGE_MEASURED=1
-            local _vrep_line _vchecked=0
-            V_COVERAGE_PCT=""
-            while IFS= read -r _vrep_line || [[ -n "${_vrep_line}" ]]; do
-                if (( ! _vchecked )) && [[ "${_vrep_line}" == "V_COVERAGE_PCT:"* ]]; then
-                    _vchecked=1
-                    if [[ "${_vrep_line}" =~ ^V_COVERAGE_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
-                        V_COVERAGE_PCT="${BASH_REMATCH[1]}"
-                    fi
+    local target_tmp="${TMP_DIR}/${target_base}"
+    mkdir -p "${target_tmp}"
+    local c_cache_hash="" cov_report="" c_cache_hit=0
+    c_cache_hash="$(compute_c_target_cache_hash "${target_rel}" "${test_rels[@]}")" || c_cache_hash=""
+    if try_load_c_target_cache "${target_base}" "${target_tmp}" "${c_cache_hash}" cov_report; then
+        c_cache_hit=1
+    fi
+
+    if [[ "${c_cache_hit}" -eq 0 ]]; then
+        local obj_file="${target_tmp}/${target_base}.o"
+        local gcno_file="${target_tmp}/${target_base}.gcno"
+        local gcda_file="${target_tmp}/${target_base}.gcda"
+        timeout --foreground -k 5 30 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
+            "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
+            -c "${target_file}" -o "${obj_file}"
+        [[ -f "${gcno_file}" ]] || { echo "FATAL: missing .gcno artifact: ${gcno_file}" >&2; return 1; }
+
+        resolve_cov_toolchain
+        local cov_wrap="${REPO_ROOT}/.v3cache/cov_wrap/cov_wrap.sh"
+        ensure_cov_wrap
+        local cov_jobs c_vcache active_c=0
+        c_vcache="$(resolve_c_vcache)"
+        local shared_gcda_prefix="${target_tmp}/merged_gcda"
+        cov_jobs="$(esv_cov_jobs)"
+        mkdir -p "${c_vcache}" "${shared_gcda_prefix}"
+        local -a pids=() run_dirs=()
+        local i run_dir ff_aborted=0
+        for i in "${!test_files[@]}"; do
+            if [[ -n "${FAST_VERIFY_FAIL_FAST:-}" && -f "${FAST_VERIFY_FAIL_FAST}" ]]; then
+                ff_aborted=1
+                break
+            fi
+            run_dir="${target_tmp}/run_${i}"
+            mkdir -p "${run_dir}" "${run_dir}/vtmp"
+            run_dirs+=("${run_dir}")
+            while (( active_c >= cov_jobs )); do
+                wait -n 2>/dev/null || :
+                active_c=$((active_c - 1))
+            done
+            (
+                cd "${REPO_ROOT}"
+                ES_COV_TARGET_FILE="${target_file}" \
+                ES_COV_TARGET_BASE="${target_base}" \
+                ES_COV_OBJ_FILE="${obj_file}" \
+                ES_COV_LINK_CC="${COV_LINK_CC}" \
+                ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
+                ES_COV_LLD_FLAG="${COV_LLD_FLAG}" \
+                ES_COV_CCACHE_BIN="${COV_CCACHE_BIN}" \
+                ES_COV_LINK_FLAG="${run_dir}/.linked" \
+                GCOV_PREFIX="${shared_gcda_prefix}" \
+                GCOV_PREFIX_STRIP=0 \
+                VTMP="${run_dir}/vtmp" \
+                V3CACHE="${c_vcache}" \
+                _clc_run_lowprio timeout --foreground -k 5 30 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
+            ) &
+            pids+=("$!")
+            active_c=$((active_c + 1))
+        done
+        if [[ "${ff_aborted}" -eq 1 ]]; then
+            for i in "${!pids[@]}"; do wait "${pids[${i}]}" 2>/dev/null || :; done
+            return 1
+        fi
+        local fail_count=0 found=""
+        local -a linked_rels=()
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[${i}]}"; then
+                echo "FATAL: coverage test run failed: ${test_rels[${i}]}" >&2
+                cat "${run_dirs[${i}]}/vtest.log" >&2
+                fail_count=$((fail_count + 1))
+                continue
+            fi
+            if [[ -f "${run_dirs[${i}]}/.linked" ]]; then
+                linked_rels+=("${test_rels[${i}]}")
+            elif [[ "${mapped_explicit}" -eq 1 ]]; then
+                echo "FATAL: explicitly mapped test did not link ${target_rel}: ${test_rels[${i}]}" >&2
+                fail_count=$((fail_count + 1))
+                continue
+            fi
+        done
+        [[ "${fail_count}" -eq 0 ]] || return 1
+        found="$(first_entry_named "${shared_gcda_prefix}" "${target_base}.gcda")"
+        if [[ -z "${found}" || ! -f "${found}" ]]; then
+            echo "FATAL: missing .gcda artifacts across all test runs for ${target_rel} under ${shared_gcda_prefix}" >&2
+            return 1
+        fi
+        mv -f "${found}" "${gcda_file}"
+        local tests_summary linked_summary
+        tests_summary="$(IFS=,; echo "${test_rels[*]}")"
+        linked_summary="$(IFS=,; echo "${linked_rels[*]}")"
+        finalize_c_target_report "${target_rel}" "${target_base}" "${target_file}" "${target_tmp}" "${gcda_file}" "${tests_summary}" "${linked_summary}" "${c_cache_hash}" cov_report || return 1
+    fi
+    check_c_target_thresholds "${target_rel}" "${cov_report}"
+}
+
+# Single-pass multi-target bundled C coverage via es_test_runner --mode ccov (or bounded fallback).
+measure_targets_bundled() {
+    local -a targets=("$@")
+    local n="${#targets[@]}"
+    local -a t_bases=() t_files=() t_tmps=() t_hashes=() t_reports=() t_hit=() t_tests_sum=() t_gpu_notes=()
+    local -a miss_idxs=() all_miss_tests=()
+    local i trel tbase tfile ttmp thash trep mapped_ex rel gpu_note
+    for ((i = 0; i < n; i++)); do
+        trel="${targets[${i}]}"
+        tbase="$(basename "${trel}" .c)"
+        tfile="${REPO_ROOT}/${trel}"
+        [[ -f "${tfile}" ]] || { echo "FATAL: target source not found: ${tfile}" >&2; return 1; }
+        local -a raw_rels=() host_rels=() gpu_rels=()
+        mapped_ex=0
+        resolve_tests_for_target "${tbase}" raw_rels mapped_ex
+        [[ "${#raw_rels[@]}" -gt 0 ]] || { echo "FATAL: no V test files mapped or discovered for ${trel}" >&2; return 1; }
+        for rel in "${raw_rels[@]}"; do
+            if is_gpu_test_path "${rel}"; then gpu_rels+=("${rel}"); else host_rels+=("${rel}"); fi
+        done
+        if [[ "${#host_rels[@]}" -eq 0 ]]; then
+            echo "FATAL: no host V tests mapped for ${trel} (only GPU-gated tests: $(IFS=,; echo "${gpu_rels[*]}"))" >&2
+            return 1
+        fi
+        gpu_note=""
+        if [[ "${#gpu_rels[@]}" -gt 0 ]]; then
+            gpu_note="COVERAGE_SCOPE: c_gpu_tests target=${tbase} mapped=$(IFS=,; echo "${gpu_rels[*]}") v_line_c=UNMEASURED(execution_gap=GPU-gated V tests require -d cuda + LD_PRELOAD and are not executed in host C-coverage runs)"
+        fi
+        for rel in "${host_rels[@]}"; do
+            [[ -f "${REPO_ROOT}/${rel}" ]] || { echo "FATAL: test file not found: ${REPO_ROOT}/${rel}" >&2; return 1; }
+        done
+        ttmp="${TMP_DIR}/${tbase}"
+        mkdir -p "${ttmp}"
+        thash="$(compute_c_target_cache_hash "${trel}" "${host_rels[@]}")" || thash=""
+        trep=""
+        t_bases+=("${tbase}"); t_files+=("${tfile}"); t_tmps+=("${ttmp}"); t_hashes+=("${thash}")
+        t_tests_sum+=("$(IFS=,; echo "${host_rels[*]}")"); t_gpu_notes+=("${gpu_note}")
+        if try_load_c_target_cache "${tbase}" "${ttmp}" "${thash}" trep; then
+            t_hit+=(1); t_reports+=("${trep}")
+        else
+            t_hit+=(0); t_reports+=(""); miss_idxs+=("${i}")
+            all_miss_tests+=("${host_rels[@]}")
+        fi
+    done
+
+    if [[ "${#miss_idxs[@]}" -gt 0 ]]; then
+        local c_budget cc_jobs active_g=0 mi idx obj_f gcno_f obj_hash obj_dir obj_stage gcc_ver
+        local obj_cache_root="${REPO_ROOT}/.v3cache/ccov_objs"
+        mkdir -p "${obj_cache_root}"
+        gcc_ver="$(gcc --version | head -n 1)"
+        local -a t_objs=() t_gcnos=()
+        for ((i = 0; i < n; i++)); do t_objs+=(""); t_gcnos+=(""); done
+        c_budget="$(esv_cov_jobs)"
+        cc_jobs=2
+        if (( c_budget < 2 )); then cc_jobs=1; fi
+        local -a g_pids=()
+        for idx in "${miss_idxs[@]}"; do
+            obj_hash=""
+            if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+                local oh_rc=0
+                obj_hash="$(
+                    if declare -F gate_cache_emit_c_include_closure_nul >/dev/null 2>&1; then
+                        gate_cache_emit_c_include_closure_nul "${REPO_ROOT}" "${targets[${idx}]}"
+                    else
+                        printf '%s\0' "${targets[${idx}]}"
+                    fi | gate_cache_hash_nul_stdin "${REPO_ROOT}" "ccov_obj_v1:${targets[${idx}]}:${gcc_ver}"
+                )" || oh_rc=$?
+                if [[ "${oh_rc}" -ne 0 || -z "${obj_hash}" ]]; then
+                    echo "WARN [ccov_objs]: gate_cache_hash_nul_stdin failed for ${targets[${idx}]} (rc=${oh_rc}); compiling uncached" >&2
+                    obj_hash=""
                 fi
-            done <<< "${report}"
-            if [[ -z "${V_COVERAGE_PCT}" ]]; then
-                echo "FATAL: V coverage report missing V_COVERAGE_PCT for scope=${V_SCOPE_LABEL},tests=${count}" >&2
+            fi
+            if [[ -n "${obj_hash}" ]]; then
+                obj_dir="${obj_cache_root}/${t_bases[${idx}]}_${obj_hash:0:16}"
+                obj_f="${obj_dir}/${t_bases[${idx}]}.o"
+                gcno_f="${obj_dir}/${t_bases[${idx}]}.gcno"
+            else
+                obj_dir="${t_tmps[${idx}]}"
+                obj_f="${obj_dir}/${t_bases[${idx}]}.o"
+                gcno_f="${obj_dir}/${t_bases[${idx}]}.gcno"
+            fi
+            t_objs[${idx}]="${obj_f}"
+            t_gcnos[${idx}]="${gcno_f}"
+            # Reuse immutable (obj, gcno) pair keyed on source closure so gcc's
+            # non-deterministic coverage stamp never busts ccov_bins across runs.
+            if [[ -n "${obj_hash}" && -f "${obj_f}" && -f "${gcno_f}" ]]; then
+                continue
+            fi
+            while (( active_g >= c_budget )); do
+                wait -n 2>/dev/null || :
+                active_g=$((active_g - 1))
+            done
+            (
+                if [[ -n "${obj_hash}" ]]; then
+                    obj_stage="$(mktemp -d "${obj_cache_root}/.${t_bases[${idx}]}.tmp.XXXXXX")"
+                    timeout --foreground -k 5 30 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
+                        "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
+                        -c "${t_files[${idx}]}" -o "${obj_stage}/${t_bases[${idx}]}.o"
+                    if [[ ! -f "${obj_stage}/${t_bases[${idx}]}.o" || ! -f "${obj_stage}/${t_bases[${idx}]}.gcno" ]]; then
+                        rm -rf "${obj_stage}"
+                        exit 1
+                    fi
+                    if [[ -f "${obj_f}" && -f "${gcno_f}" ]]; then
+                        rm -rf "${obj_stage}"
+                    elif ! mv -T "${obj_stage}" "${obj_dir}" 2>/dev/null; then
+                        rm -rf "${obj_stage}"
+                        if [[ ! -f "${obj_f}" || ! -f "${gcno_f}" ]]; then
+                            echo "FATAL: failed to publish cached .o/.gcno pair to ${obj_dir}" >&2
+                            exit 1
+                        fi
+                    fi
+                else
+                    timeout --foreground -k 5 30 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
+                        "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
+                        -c "${t_files[${idx}]}" -o "${obj_f}"
+                fi
+            ) &
+            g_pids+=("$!")
+            active_g=$((active_g + 1))
+        done
+        local g_rc=0
+        for mi in "${!g_pids[@]}"; do
+            if ! wait "${g_pids[${mi}]}"; then g_rc=1; fi
+        done
+        [[ "${g_rc}" -eq 0 ]] || { echo "FATAL: instrumented target compilation failed" >&2; return 1; }
+        local b_dir="${TMP_DIR}/bundled_ccov"
+        local tmap="${b_dir}/targets.map"
+        local ccov_list="${b_dir}/ccov_tests.list"
+        local linked_dir="${b_dir}/linked"
+        local shared_gcda_prefix="${b_dir}/merged_gcda"
+        local c_vcache
+        c_vcache="$(resolve_c_vcache)"
+        mkdir -p "${b_dir}" "${linked_dir}" "${shared_gcda_prefix}" "${c_vcache}"
+        : > "${tmap}"
+        for idx in "${miss_idxs[@]}"; do
+            obj_f="${t_objs[${idx}]}"
+            gcno_f="${t_gcnos[${idx}]}"
+            [[ -f "${obj_f}" && -f "${gcno_f}" ]] || { echo "FATAL: missing .o/.gcno artifact: ${obj_f}" >&2; return 1; }
+            if [[ "${gcno_f}" != "${t_tmps[${idx}]}/${t_bases[${idx}]}.gcno" ]]; then
+                cp -f "${gcno_f}" "${t_tmps[${idx}]}/${t_bases[${idx}]}.gcno"
+            fi
+            printf '%s|%s|%s\n' "${t_bases[${idx}]}" "${t_files[${idx}]}" "${obj_f}" >> "${tmap}"
+        done
+        order_unique_strings all_miss_tests
+        printf '%s\n' "${all_miss_tests[@]}" > "${ccov_list}"
+
+        resolve_cov_toolchain
+        local cov_wrap="${REPO_ROOT}/.v3cache/cov_wrap/cov_wrap.sh"
+        ensure_cov_wrap
+        local v_bin=""
+        v_bin="$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")"
+        [[ -x "${v_bin}" ]] || { echo "FATAL: V compiler not found" >&2; return 1; }
+        local runner_bin="${REPO_ROOT}/build/bin/es_test_runner"
+        if [[ -x "${runner_bin}" ]]; then
+            local r_out="${b_dir}/runner.out" r_rc=0
+            set +e
+            ES_COV_LINK_CC="${COV_LINK_CC}" \
+            ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
+            _clc_run_lowprio timeout --foreground -k 5 30 "${runner_bin}" \
+                --repo "${REPO_ROOT}" --mode ccov --list "${ccov_list}" \
+                --v-bin "${v_bin}" --vcache "${c_vcache}" --cc-wrap "${cov_wrap}" \
+                --cov-target-map "${tmap}" --cov-linked-dir "${linked_dir}" \
+                --cov-gcda-dir "${shared_gcda_prefix}" \
+                --jobs "${cc_jobs}" --run-jobs "${cc_jobs}" --timeout 30 > "${r_out}" 2>&1
+            r_rc=$?
+            set -e
+            if [[ "${r_rc}" -ne 0 ]]; then
+                cat "${r_out}" >&2
+                echo "FATAL: es_test_runner --mode ccov failed (rc=${r_rc})" >&2
                 return 1
             fi
-            if [[ -n "${MIN_V_PCT}" ]]; then
-                if decimal_lt "${V_COVERAGE_PCT}" "${MIN_V_PCT}"; then
-                    echo "[FAIL] v line coverage ${V_COVERAGE_PCT}% < min ${MIN_V_PCT}% (scope=${V_SCOPE_LABEL},tests=${count})" >&2
+        else
+            local -a fb_pids=() fb_dirs=()
+            local active_f=0 ti=0 fb_d="" fb_rc=0
+            for ti in "${!all_miss_tests[@]}"; do
+                if [[ -n "${FAST_VERIFY_FAIL_FAST:-}" && -f "${FAST_VERIFY_FAIL_FAST}" ]]; then
+                    for mi in "${!fb_pids[@]}"; do wait "${fb_pids[${mi}]}" 2>/dev/null || :; done
                     return 1
                 fi
-                echo "[PASS] v line coverage ${V_COVERAGE_PCT}% >= min ${MIN_V_PCT}% (scope=${V_SCOPE_LABEL},tests=${count})"
-            fi
-            return 0
+                fb_d="${b_dir}/fb_${ti}"
+                mkdir -p "${fb_d}/vtmp"
+                fb_dirs+=("${fb_d}")
+                while (( active_f >= c_budget )); do
+                    wait -n 2>/dev/null || :
+                    active_f=$((active_f - 1))
+                done
+                (
+                    cd "${REPO_ROOT}"
+                    ES_COV_TARGET_MAP="${tmap}" \
+                    ES_COV_LINKED_DIR="${linked_dir}" \
+                    ES_COV_LINK_CC="${COV_LINK_CC}" \
+                    ES_COV_GCOV_LINK_ARG="${COV_GCOV_LINK_ARG}" \
+                    ES_COV_LLD_FLAG="${COV_LLD_FLAG}" \
+                    ES_COV_CCACHE_BIN="${COV_CCACHE_BIN}" \
+                    GCOV_PREFIX="${shared_gcda_prefix}" \
+                    GCOV_PREFIX_STRIP=0 \
+                    VTMP="${fb_d}/vtmp" \
+                    V3CACHE="${c_vcache}" \
+                    _clc_run_lowprio timeout --foreground -k 5 30 "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 28 "${all_miss_tests[${ti}]}" > "${fb_d}/vtest.log" 2>&1
+                ) &
+                fb_pids+=("$!")
+                active_f=$((active_f + 1))
+            done
+            for ti in "${!fb_pids[@]}"; do
+                if ! wait "${fb_pids[${ti}]}"; then
+                    echo "FATAL: coverage test run failed: ${all_miss_tests[${ti}]}" >&2
+                    cat "${fb_dirs[${ti}]}/vtest.log" >&2
+                    fb_rc=1
+                fi
+            done
+            [[ "${fb_rc}" -eq 0 ]] || return 1
         fi
+
+        local found="" gcda_f="" trep_out=""
+        for idx in "${miss_idxs[@]}"; do
+            if [[ ! -f "${linked_dir}/${t_bases[${idx}]}.linked" ]]; then
+                echo "FATAL: bundled ccov did not link target ${targets[${idx}]} (missing ${linked_dir}/${t_bases[${idx}]}.linked)" >&2
+                return 1
+            fi
+            found="$(first_entry_named "${shared_gcda_prefix}" "${t_bases[${idx}]}.gcda")"
+            if [[ -z "${found}" || ! -f "${found}" ]]; then
+                echo "FATAL: missing .gcda artifact for ${targets[${idx}]} under ${shared_gcda_prefix}" >&2
+                return 1
+            fi
+            gcda_f="${t_tmps[${idx}]}/${t_bases[${idx}]}.gcda"
+            mv -f "${found}" "${gcda_f}"
+            finalize_c_target_report "${targets[${idx}]}" "${t_bases[${idx}]}" "${t_files[${idx}]}" "${t_tmps[${idx}]}" "${gcda_f}" "${t_tests_sum[${idx}]}" "${t_bases[${idx}]}.linked" "${t_hashes[${idx}]}" trep_out || return 1
+            t_reports[${idx}]="${trep_out}"
+        done
     fi
 
-    local -a pids=() pid_idxs=() run_dirs=()
-    for i in "${!vtargets[@]}"; do
-        rel="${vtargets[$i]}"
-        run_dir="${vtmp_root}/run_${i}"
-        mkdir -p "${run_dir}/cov" "${run_dir}/vtmp" "${run_dir}/vcache"
-        run_dirs+=("${run_dir}")
-        if [[ -n "${vt_hashes[${i}]}" ]] && gate_cache_try_copy "${REPO_ROOT}" "vcov_t_${vt_slugs[${i}]}" "${vt_hashes[${i}]}" "${run_dir}/cached_bundle.tsv"; then
-            vt_cached[${i}]=1
-            continue
-        fi
-        (
-            cd "${REPO_ROOT}"
-            VTMP="${run_dir}/vtmp" V3CACHE="${run_dir}/vcache" timeout --foreground -k 5 75 "${v_bin}" -coverage "${run_dir}/cov" \
-                -enable-globals -path "src:@vlib:@vmodules" -o "${run_dir}/test_bin" "${rel}" || exit $?
-            if [[ -x "${run_dir}/test_bin" ]]; then
-                timeout --foreground -k 5 75 "${run_dir}/test_bin" || exit $?
-            fi
-        ) > "${run_dir}/vtest.log" 2>&1 &
-        pids+=("$!")
-        pid_idxs+=("${i}")
-    done
-    local fail=0 csv_n meta_n p_idx
-    for p_idx in "${!pids[@]}"; do
-        i="${pid_idxs[${p_idx}]}"
-        if ! wait "${pids[${p_idx}]}"; then
-            echo "FATAL: V coverage test failed: ${vtargets[${i}]}" >&2
-            tail -n 30 "${run_dirs[${i}]}/vtest.log" >&2
-            fail=1
-            continue
-        fi
-        csv_n="$(count_files_maxdepth1 "${run_dirs[${i}]}/cov" 'vcounters_*.csv')"
-        meta_n="$(count_files_maxdepth1 "${run_dirs[${i}]}/cov/meta" '*.json')"
-        if [[ "${csv_n}" -eq 0 || "${meta_n}" -eq 0 ]]; then
-            echo "FATAL: V coverage instrumentation produced no counters/meta for ${vtargets[${i}]}" >&2
-            tail -n 20 "${run_dirs[${i}]}/vtest.log" >&2
-            fail=1
+    local overall_t=0
+    for ((i = 0; i < n; i++)); do
+        if (( i > 0 )); then echo ""; fi
+        if [[ -n "${t_gpu_notes[${i}]}" ]]; then echo "${t_gpu_notes[${i}]}"; fi
+        if ! check_c_target_thresholds "${targets[${i}]}" "${t_reports[${i}]}"; then
+            overall_t=1
         fi
     done
-    if [[ "${fail}" -ne 0 ]]; then
-        return 1
-    fi
-
-    local hits_file="${vtmp_root}/hits.txt" points_file="${vtmp_root}/points.tsv"
-    local unc_raw="${vtmp_root}/uncovered_raw.tsv"
-    local all_hits_raw="${vtmp_root}/hits_raw.txt" all_points_raw="${vtmp_root}/points_raw.tsv"
-    : > "${all_hits_raw}"
-    : > "${all_points_raw}"
-    local root_arg="${REPO_ROOT}"
-    for i in "${!vtargets[@]}"; do
-        run_dir="${run_dirs[${i}]}"
-        if [[ "${vt_cached[${i}]}" -eq 1 ]]; then
-            awk -v hf="${all_hits_raw}" -v pf="${all_points_raw}" '
-                $0 == "---VCOV_POINTS---" { mode = 1; next }
-                mode == 0 { print >> hf }
-                mode == 1 { print >> pf }
-            ' "${run_dir}/cached_bundle.tsv"
-        else
-            local -a t_csvs=() t_metas=()
-            local _tf
-            for _tf in "${run_dir}/cov"/vcounters_*.csv; do
-                [[ -r "${_tf}" ]] && t_csvs+=("${_tf}")
-            done
-            for _tf in "${run_dir}/cov/meta"/*.json; do
-                [[ -r "${_tf}" ]] && t_metas+=("${_tf}")
-            done
-            : > "${run_dir}/t_hits.txt"
-            if [[ "${#t_csvs[@]}" -gt 0 ]]; then
-                awk -F',' '
-                    FNR <= 1 { next }
-                    $1 ~ /^#/ { next }
-                    $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && ($3 + 0) > 0 {
-                        k = $1 ":" $2
-                        if (!(k in seen)) { seen[k] = 1; print k }
-                    }
-                ' "${t_csvs[@]}" > "${run_dir}/t_hits.txt"
-            fi
-            : > "${run_dir}/t_points.tsv"
-            if [[ "${#t_metas[@]}" -gt 0 ]]; then
-                jq -r --arg root "${root_arg}" '
-                    select(.file != null and (.file | startswith($root + "/src/"))) |
-                    .fhash as $h | .file as $f | .points | to_entries[] |
-                    "\($h)\t\(.key)\t\(.value)\t\($f)"
-                ' "${t_metas[@]}" > "${run_dir}/t_points.tsv"
-            fi
-            cat "${run_dir}/t_hits.txt" >> "${all_hits_raw}"
-            cat "${run_dir}/t_points.tsv" >> "${all_points_raw}"
-            if [[ -n "${vt_hashes[${i}]}" ]]; then
-                {
-                    cat "${run_dir}/t_hits.txt"
-                    printf '%s\n' "---VCOV_POINTS---"
-                    cat "${run_dir}/t_points.tsv"
-                } > "${run_dir}/bundle.tsv"
-                gate_cache_store "${REPO_ROOT}" "vcov_t_${vt_slugs[${i}]}" "${vt_hashes[${i}]}" "${run_dir}/bundle.tsv"
-            fi
-        fi
-    done
-    LC_ALL=C sort -u "${all_hits_raw}" > "${hits_file}"
-    awk -F'\t' '{ k = $1 "\t" $2; if (!(k in seen)) { seen[k] = 1; print } }' "${all_points_raw}" > "${points_file}"
-    local total_points
-    total_points="$(count_records_file "${points_file}")"
-    if [[ "${total_points}" -le 0 ]]; then
-        echo "FATAL: V coverage found zero repo src points for scope ${V_SCOPE_LABEL}" >&2
-        return 1
-    fi
-    local scope_label="scope=${V_SCOPE_LABEL},tests=${count}"
-    : > "${unc_raw}"
-    local stats_line=""
-    stats_line="$(awk -F'\t' -v root="${REPO_ROOT}/" -v ufile="${unc_raw}" '
-        NR == FNR {
-            hit[$0] = 1
-            next
-        }
-        {
-            f = $4
-            if (!(f in sf)) {
-                sf[f] = 1
-                nf++
-            }
-            tot++
-            k = $1 ":" $2
-            if (k in hit) {
-                ex++
-            } else {
-                lno = ($3 ~ /^-?[0-9]+$/) ? ($3 + 0) : 0
-                if (index(f, root) == 1) {
-                    f = substr(f, length(root) + 1)
-                }
-                print f "\t" lno > ufile
-                nunc++
-            }
-        }
-        END {
-            printf "%d\t%d\t%d\t%d\n", nf + 0, tot + 0, ex + 0, nunc + 0
-        }
-    ' "${hits_file}" "${points_file}")"
-    local _nfiles=0 _total=0 _exec=0 _nunc=0
-    IFS=$'\t' read -r _nfiles _total _exec _nunc <<< "${stats_line}"
-    local _pct
-    _pct="$(format_pct2_ratio "${_exec}" "${_total}")"
-    local _top_n=$((10#${TOP_RANGES}))
-    local _limit="${_top_n}"
-    if (( _limit > _nunc )); then
-        _limit="${_nunc}"
-    fi
-    local -a _vlines=()
-    _vlines+=("V_LINE_COVERAGE target=${scope_label} files=${_nfiles} tests=${count}")
-    _vlines+=("V_EXECUTED_LINES: ${_exec}")
-    _vlines+=("V_TOTAL_EXECUTABLE_LINES: ${_total}")
-    _vlines+=("V_UNCOVERED_LINES: $((_total - _exec))")
-    _vlines+=("V_COVERAGE_PCT: ${_pct}%")
-    _vlines+=("V_TOP_UNCOVERED_RANGES (top ${_limit} of ${_nunc} lines):")
-    if (( _nunc == 0 )); then
-        _vlines+=("  none")
-    elif (( _top_n > 0 )); then
-        local _ranges_out=""
-        _ranges_out="$(LC_ALL=C sort -t $'\t' -k1,1 -k2,2n "${unc_raw}" | awk -F'\t' -v top_n="${_top_n}" '
-            BEGIN { printed = 0; has = 0 }
-            function emit_range() {
-                if (!has || printed >= top_n) return
-                if (e != s) {
-                    printf "  %s: L%d-L%d (%d lines)\n", cur_f, s, e, (e - s + 1)
-                } else {
-                    printf "  %s: L%d\n", cur_f, s
-                }
-                printed++
-            }
-            {
-                if (printed >= top_n) next
-                f = $1
-                lno = $2 + 0
-                if (!has) {
-                    cur_f = f; s = lno; e = lno; has = 1
-                } else if (f == cur_f && lno <= e + 1) {
-                    if (lno > e) e = lno
-                } else {
-                    emit_range()
-                    if (printed >= top_n) { has = 0; next }
-                    cur_f = f; s = lno; e = lno; has = 1
-                }
-            }
-            END { emit_range() }
-        ')"
-        if [[ -n "${_ranges_out}" ]]; then
-            local _rl
-            while IFS= read -r _rl; do
-                _vlines+=("${_rl}")
-            done <<< "${_ranges_out}"
-        fi
-    fi
-    report="$(printf '%s\n' "${_vlines[@]}")"
-    extract_v_encounters_tsv "${hits_file}" "${points_file}" "${REPO_ROOT}" "${vtmp_root}/encounters.tsv"
-    cp -f "${vtmp_root}/encounters.tsv" "${TMP_DIR}/encounters_tsv/v_targets.tsv"
-    if [[ -n "${v_merged_hash}" ]]; then
-        {
-            printf '%s\n' "${report}"
-            printf '%s\n' "---COV_ENCOUNTERS---"
-            cat "${vtmp_root}/encounters.tsv"
-        } > "${vtmp_root}/merged_report.txt"
-        gate_cache_store "${REPO_ROOT}" "vcov_merged" "${v_merged_hash}" "${vtmp_root}/merged_report.txt"
-    fi
-    printf '%s\n' "${report}"
-    V_COVERAGE_MEASURED=1
-    local _vrep_line _vchecked=0
-    V_COVERAGE_PCT=""
-    while IFS= read -r _vrep_line || [[ -n "${_vrep_line}" ]]; do
-        if (( ! _vchecked )) && [[ "${_vrep_line}" == "V_COVERAGE_PCT:"* ]]; then
-            _vchecked=1
-            if [[ "${_vrep_line}" =~ ^V_COVERAGE_PCT:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
-                V_COVERAGE_PCT="${BASH_REMATCH[1]}"
-            fi
-        fi
-    done <<< "${report}"
-    if [[ -z "${V_COVERAGE_PCT}" ]]; then
-        echo "FATAL: V coverage report missing V_COVERAGE_PCT for ${scope_label}" >&2
-        return 1
-    fi
-    if [[ -n "${MIN_V_PCT}" ]]; then
-        local vpct="${V_COVERAGE_PCT}"
-        if decimal_lt "${vpct}" "${MIN_V_PCT}"; then
-            echo "[FAIL] v line coverage ${vpct}% < min ${MIN_V_PCT}% (${scope_label})" >&2
-            return 1
-        fi
-        echo "[PASS] v line coverage ${vpct}% >= min ${MIN_V_PCT}% (${scope_label})"
-    fi
-    return 0
+    return "${overall_t}"
 }
+
+# measure_v_targets lives in scripts/lib/line_coverage_v_helpers.sh.
 
 print_coverage_scope_gaps() {
     echo "COVERAGE_SCOPE: cpu_c=measured(gcov line+branch)"
@@ -1301,62 +840,120 @@ print_coverage_scope_gaps() {
     echo "COVERAGE_SCOPE: cuda_device_line=UNMEASURED execution_gap=nvcc has no device line/branch coverage instrumentation and no usable local GPU/driver profiler run; only lexical es_* symbol coverage (check_symbol_coverage.sh) and proof-execution manifest evidence are claimed"
 }
 
-OVERALL_RC=0
-TARGET_COUNT="${#TARGET_RELS[@]}"
-if [[ "${TARGET_COUNT}" -gt 1 ]]; then
-    # Independent C targets each own their own TMP_DIR subdirectory/gcda prefix;
-    # run them concurrently and replay their captured output in original order.
-    target_out_dir="${TMP_DIR}/target_outputs"
-    mkdir -p "${target_out_dir}"
-    target_pids=()
-    target_idxs=()
-    for idx in "${!TARGET_RELS[@]}"; do
-        (
-            target_rc=0
-            if ! measure_target "${TARGET_RELS[${idx}]}"; then
-                target_rc=1
+CLC_TOP_HASH=""
+CLC_TOP_OUT=""
+if [[ "${SELF_TEST}" -eq 0 && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+    _clc_self_hash="$(gate_cache_hash_files "${REPO_ROOT}" \
+        "scripts/check_line_coverage.sh" \
+        "scripts/lib/line_coverage_helpers.sh" \
+        "scripts/lib/line_coverage_v_helpers.sh" \
+        "scripts/lib/coverage_encounters.sh" \
+        "scripts/lib/gate_cache.sh")" || _clc_self_hash=""
+    if [[ -n "${_clc_self_hash}" ]]; then
+        _clc_runner_sha="ABSENT"
+        if [[ -f "${REPO_ROOT}/build/bin/es_test_runner" ]]; then
+            _clc_runner_sha="$(sha256sum "${REPO_ROOT}/build/bin/es_test_runner")" || _clc_runner_sha=""
+            _clc_runner_sha="${_clc_runner_sha%% *}"
+        fi
+        _clc_vreq_key="$(IFS=,; echo "${V_TARGET_REQS[*]}")"
+        _clc_key="clc_top_v2:${_clc_self_hash}:runner=${_clc_runner_sha}:t=${TARGET_ARG}:top=${TOP_RANGES}:mp=${MIN_PCT}:mbp=${MIN_BRANCH_PCT}:vr=${_clc_vreq_key}:mvp=${MIN_V_PCT}:ee=${EMIT_ENCOUNTERS_ARG}:su=${SUITE_NAME_ARG}"
+        _clc_cache_ok=1
+        _clc_closure_file="${TMP_DIR}/clc_top_closure.nul"
+        : > "${_clc_closure_file}"
+        for _trel in "${TARGET_RELS[@]}"; do
+            _tbase="$(basename "${_trel}" .c)"
+            if declare -F gate_cache_emit_c_include_closure_nul >/dev/null 2>&1; then
+                gate_cache_emit_c_include_closure_nul "${REPO_ROOT}" "${_trel}" >> "${_clc_closure_file}" || _clc_cache_ok=0
+            else
+                printf '%s\0' "${_trel}" >> "${_clc_closure_file}"
             fi
-            printf '%d\n' "${target_rc}" > "${target_out_dir}/${idx}.rc"
-        ) > "${target_out_dir}/${idx}.out" 2> "${target_out_dir}/${idx}.err" &
-        target_pids+=($!)
-        target_idxs+=("${idx}")
-    done
-    for pid in "${target_pids[@]}"; do
-        wait "${pid}"
-    done
-    for idx in "${target_idxs[@]}"; do
-        if [[ "${idx}" -gt 0 ]]; then
-            echo ""
+            _clc_trels=()
+            _clc_tmap=0
+            resolve_tests_for_target "${_tbase}" _clc_trels _clc_tmap || _clc_cache_ok=0
+            _clc_host_trels=()
+            for _tr in "${_clc_trels[@]}"; do
+                if ! is_gpu_test_path "${_tr}"; then
+                    _clc_host_trels+=("${_tr}")
+                fi
+            done
+            if [[ "${#_clc_host_trels[@]}" -gt 0 ]]; then
+                gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${_clc_host_trels[@]}" >> "${_clc_closure_file}" || _clc_cache_ok=0
+            fi
+        done
+        if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
+            if resolve_v_targets >/dev/null 2>&1 && [[ "${#V_TARGETS[@]}" -gt 0 ]]; then
+                gate_cache_emit_v_pkg_closure_nul "${REPO_ROOT}" "${V_TARGETS[@]}" >> "${_clc_closure_file}" || _clc_cache_ok=0
+                # Reset globals populated by resolve_v_targets so normal execution runs identically.
+                V_TARGETS=()
+                V_SCOPE_LABEL=""
+                V_GPU_MAPPED=()
+            else
+                _clc_cache_ok=0
+            fi
         fi
-        if [[ -s "${target_out_dir}/${idx}.err" ]]; then
-            cat "${target_out_dir}/${idx}.err" >&2
+        if [[ "${_clc_cache_ok}" -eq 1 && -s "${_clc_closure_file}" ]]; then
+            CLC_TOP_HASH="$(gate_cache_hash_nul_stdin "${REPO_ROOT}" "${_clc_key}" < "${_clc_closure_file}")" || CLC_TOP_HASH=""
         fi
-        cat "${target_out_dir}/${idx}.out"
-        if [[ "$(<"${target_out_dir}/${idx}.rc")" -ne 0 ]]; then
-            OVERALL_RC=1
+        if [[ -n "${CLC_TOP_HASH}" ]]; then
+            if [[ "${EMIT_ENCOUNTERS_ARG}" == "none" || -s "${EMIT_ENCOUNTERS_PATH}" ]]; then
+                if gate_cache_try_hit "${REPO_ROOT}" "line_cov_top" "${CLC_TOP_HASH}"; then
+                    exit 0
+                fi
+            fi
         fi
-    done
-else
-    for idx in "${!TARGET_RELS[@]}"; do
-        if [[ "${idx}" -gt 0 ]]; then
-            echo ""
-        fi
-        if ! measure_target "${TARGET_RELS[${idx}]}"; then
-            OVERALL_RC=1
-        fi
-    done
+    fi
 fi
+
+if [[ -n "${CLC_TOP_HASH}" ]]; then
+    CLC_TOP_OUT="${TMP_DIR}/line_cov_top.out"
+    exec 3>&1
+    exec > "${CLC_TOP_OUT}"
+fi
+
+OVERALL_RC=0
+_clc_vcov_started=0
+_clc_cov_budget="$(esv_cov_jobs)"
+_clc_tjobs="${_clc_cov_budget}"
+if (( _clc_tjobs > 3 )); then _clc_tjobs=3; fi
+if (( _clc_tjobs < 1 )); then _clc_tjobs=1; fi
+_clc_per_target_jobs=$(( _clc_cov_budget / _clc_tjobs ))
+if (( _clc_per_target_jobs < 1 )); then _clc_per_target_jobs=1; fi
+_clc_v_budget="${_clc_cov_budget}"
+if (( _clc_v_budget < 1 )); then _clc_v_budget=1; fi
+
+if [[ "${#TARGET_RELS[@]}" -eq 1 ]]; then
+    if ! ESV_COV_JOBS="${_clc_per_target_jobs}" measure_target "${TARGET_RELS[0]}"; then
+        OVERALL_RC=1
+    fi
+elif [[ "${#TARGET_RELS[@]}" -gt 1 ]]; then
+    if ! measure_targets_bundled "${TARGET_RELS[@]}"; then
+        OVERALL_RC=1
+    fi
+fi
+
 if [[ "${#V_TARGET_REQS[@]}" -gt 0 ]]; then
     if ! resolve_v_targets; then
         OVERALL_RC=1
     elif [[ "${#V_TARGETS[@]}" -eq 0 ]]; then
         echo "FATAL: --v-target resolved to zero V tests (scope=${V_SCOPE_LABEL})" >&2
         OVERALL_RC=1
-    elif ! measure_v_targets "${V_TARGETS[@]}"; then
+    else
+        _clc_vcov_started=1
+    fi
+fi
+
+if [[ "${_clc_vcov_started}" -eq 1 ]]; then
+    if ! ESV_COV_JOBS="${_clc_v_budget}" measure_v_targets "${V_TARGETS[@]}"; then
+        OVERALL_RC=1
+    elif [[ "${V_COVERAGE_MEASURED:-0}" -ne 1 || -z "${V_COVERAGE_PCT:-}" ]]; then
         OVERALL_RC=1
     fi
 fi
 if [[ "${#TARGET_RELS[@]}" -eq 0 && "${#V_TARGET_REQS[@]}" -eq 0 ]]; then
+    if [[ -n "${CLC_TOP_OUT}" ]]; then
+        exec 1>&3 3>&-
+        cat "${CLC_TOP_OUT}"
+    fi
     echo "FATAL: --target none requires --v-target" >&2
     exit 2
 fi
@@ -1409,4 +1006,11 @@ if [[ -n "${EMIT_ENCOUNTERS_PATH}" ]]; then
     fi
 fi
 print_coverage_scope_gaps
+if [[ -n "${CLC_TOP_OUT}" ]]; then
+    exec 1>&3 3>&-
+    cat "${CLC_TOP_OUT}"
+    if [[ "${OVERALL_RC}" -eq 0 ]]; then
+        gate_cache_store "${REPO_ROOT}" "line_cov_top" "${CLC_TOP_HASH}" "${CLC_TOP_OUT}"
+    fi
+fi
 exit "${OVERALL_RC}"

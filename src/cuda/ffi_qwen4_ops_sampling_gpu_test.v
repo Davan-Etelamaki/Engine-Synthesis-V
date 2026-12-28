@@ -22,7 +22,6 @@ import math
 //   - State-reset repeatability, bit-exact DP4A r1 proof, and CPU parity.
 //   - CUDA Graph capture/replay consistency across rows={1,2,4,8,16}.
 
-
 // --- Shared RNG helper (ffi_waves40_94_parity_gpu_test.v) ---
 
 struct Q4opsW95Rng {
@@ -135,20 +134,62 @@ fn test_gpu_gr_mix_batch_fast_parity_and_reset() {
 		h_inj[i] = q4ops_w95_f32_to_f16(rng.next_f32() * 0.05)
 	}
 
-	d_streams_ref := &f32(malloc_device(u64(h_streams_init.len) * 4) or { assert false, '${err}'; return })
-	d_streams_fast := &f32(malloc_device(u64(h_streams_init.len) * 4) or { assert false, '${err}'; return })
-	d_sub := malloc_device(u64(h_sub.len) * 2) or { assert false, '${err}'; return }
-	d_prev_post := &f32(malloc_device(u64(h_prev_post.len) * 4) or { assert false, '${err}'; return })
-	d_nw := malloc_device(u64(h_nw.len) * 2) or { assert false, '${err}'; return }
-	d_down_i8 := &i8(malloc_device(u64(h_down_i8.len)) or { assert false, '${err}'; return })
-	d_down_sc := malloc_device(u64(h_down_sc.len) * 2) or { assert false, '${err}'; return }
-	d_up_i8 := &i8(malloc_device(u64(h_up_i8.len)) or { assert false, '${err}'; return })
-	d_up_sc := malloc_device(u64(h_up_sc.len) * 2) or { assert false, '${err}'; return }
-	d_inj := malloc_device(u64(h_inj.len) * 2) or { assert false, '${err}'; return }
-	d_post_ref := &f32(malloc_device(u64(max_rows * hc_mult) * 4) or { assert false, '${err}'; return })
-	d_post_fast := &f32(malloc_device(u64(max_rows * hc_mult) * 4) or { assert false, '${err}'; return })
-	d_mix_ref := malloc_device(u64(max_rows * hidden_dim + canary_elems) * 2) or { assert false, '${err}'; return }
-	d_mix_fast := malloc_device(u64(max_rows * hidden_dim + canary_elems) * 2) or { assert false, '${err}'; return }
+	d_streams_ref := &f32(malloc_device(u64(h_streams_init.len) * 4) or {
+		assert false, '${err}'
+		return
+	})
+	d_streams_fast := &f32(malloc_device(u64(h_streams_init.len) * 4) or {
+		assert false, '${err}'
+		return
+	})
+	d_sub := malloc_device(u64(h_sub.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_prev_post := &f32(malloc_device(u64(h_prev_post.len) * 4) or {
+		assert false, '${err}'
+		return
+	})
+	d_nw := malloc_device(u64(h_nw.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_down_i8 := &i8(malloc_device(u64(h_down_i8.len)) or {
+		assert false, '${err}'
+		return
+	})
+	d_down_sc := malloc_device(u64(h_down_sc.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_up_i8 := &i8(malloc_device(u64(h_up_i8.len)) or {
+		assert false, '${err}'
+		return
+	})
+	d_up_sc := malloc_device(u64(h_up_sc.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_inj := malloc_device(u64(h_inj.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_post_ref := &f32(malloc_device(u64(max_rows * hc_mult) * 4) or {
+		assert false, '${err}'
+		return
+	})
+	d_post_fast := &f32(malloc_device(u64(max_rows * hc_mult) * 4) or {
+		assert false, '${err}'
+		return
+	})
+	d_mix_ref := malloc_device(u64(max_rows * hidden_dim + canary_elems) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_mix_fast := malloc_device(u64(max_rows * hidden_dim + canary_elems) * 2) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(voidptr(d_streams_ref))
 		free_device(voidptr(d_streams_fast))
@@ -346,8 +387,7 @@ fn test_gpu_gr_mix_batch_fast_rows4_8_16_determinism_and_parity() {
 			assert memcpy_sync(d_sub, h_sub_cur.data, u64(h_sub_cur.len) * 2, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 
-			rc := gr_apply_down_up_int8_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			rc := gr_apply_down_up_int8_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&i8(d_down_i8), d_down_sc, &i8(d_up_i8), d_up_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -382,8 +422,7 @@ fn test_gpu_gr_mix_batch_fast_rows4_8_16_determinism_and_parity() {
 		assert memcpy_sync(d_streams, h_streams_init.data, u64(rows * k_dim) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_sub, h_sub_init.data, u64(mix_elems + canary_n) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
-		rc_ref := gr_apply_down_up_int8_f16inj_f32(
-			&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+		rc_ref := gr_apply_down_up_int8_f16inj_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 			&i8(d_down_i8), d_down_sc, &i8(d_up_i8), d_up_sc, d_inj_f16,
 			f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 			i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -516,8 +555,7 @@ fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
 			assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 
-			rc := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			rc := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 				f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -563,8 +601,7 @@ fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
 		assert memcpy_sync(d_sub, h_sub_cur.data, u64(h_sub_cur.len) * 2, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_post_out, h_post_poison.data, u64(h_post_poison.len) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_dots, h_dots_poison.data, u64(h_dots_poison.len) * 4, cuda_memcpy_host_to_device) == 0
-		rc_ref := gr_apply_down_up_int8_f16inj_f32(
-			&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+		rc_ref := gr_apply_down_up_int8_f16inj_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 			&i8(d_down_i8), d_down_sc, &i8(d_up_i8), d_up_sc, d_inj_f16,
 			f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 			i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -622,8 +659,7 @@ fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
 		stream_elems := srows * k_dim
 		assert memcpy_sync(d_streams, h_streams_init.data, u64(stream_elems) * 4, cuda_memcpy_host_to_device) == 0
 		assert memcpy_sync(d_sub, h_sub_init.data, u64(mix_elems) * 2, cuda_memcpy_host_to_device) == 0
-		rc_s := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-			&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+		rc_s := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 			&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 			f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 			i32(srows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -652,8 +688,7 @@ fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
 	pipe_row_seq := [1, 8, 16, 4]
 	for p_idx in 0 .. 16 {
 		prows := pipe_row_seq[p_idx & 3]
-		rc_p := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-			&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+		rc_p := gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 			&u8(d_down_i4), d_down_i4_sc, &u8(d_up_i4), d_up_i4_sc, d_inj_f16,
 			f32(1e-6), &f32(d_post_out), d_sub, d_dots,
 			i32(prows), i32(hidden_dim), i32(hc_mult), i32(lowrank), Stream{})
@@ -763,8 +798,7 @@ fn test_gpu_wave188_gr_mix_int4_r1_dp4a_bit_exact_proof() {
 	assert memset_async(d_post_out, 0xFF, post_bytes, stream) == 0
 	assert memset_async(d_mixed, 0xFF, mixed_bytes, stream) == 0
 	assert memset_async(d_dots, 0xFF, dots_bytes, stream) == 0
-	assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-		&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+	assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 		&u8(d_down_i4), d_down_sc, &u8(d_up_i4), d_up_sc, d_inj,
 		f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 		2, i32(hidden_dim), i32(hc_mult), i32(lowrank), stream) == 0
@@ -786,8 +820,7 @@ fn test_gpu_wave188_gr_mix_int4_r1_dp4a_bit_exact_proof() {
 			assert memset_async(d_post_out, 0xFF, post_bytes, stream) == 0
 			assert memset_async(d_mixed, 0xFF, mixed_bytes, stream) == 0
 			assert memset_async(d_dots, 0xFF, dots_bytes, stream) == 0
-			assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-				&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+			assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 				&u8(d_down_i4), d_down_sc, &u8(d_up_i4), d_up_sc, d_inj,
 				f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 				i32(rows), i32(hidden_dim), i32(hc_mult), i32(lowrank), stream) == 0
@@ -831,8 +864,7 @@ fn test_gpu_wave188_gr_mix_int4_r1_dp4a_bit_exact_proof() {
 	mut g := Graph{}
 	mut ge := GraphExec{}
 	assert stream_begin_capture(stream) == 0
-	assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
-		&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
+	assert gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(&f32(d_streams), d_sub, &f32(d_prev_post), d_norm_w,
 		&u8(d_down_i4), d_down_sc, &u8(d_up_i4), d_up_sc, d_inj,
 		f32(1e-6), &f32(d_post_out), d_mixed, d_dots,
 		1, i32(hidden_dim), i32(hc_mult), i32(lowrank), stream) == 0
@@ -1048,7 +1080,11 @@ fn test_gpu_fc_loopcd_spec_penalties_and_ephemeral_patch() {
 	mut h_tlog := []u16{len: (sv_dlen + 1) * sv_vocab}
 	for p in 0 .. sv_dlen + 1 {
 		for v in 0 .. sv_vocab {
-			h_tlog[p * sv_vocab + v] = q4ops_fc_f32_to_f16(if v == p + 2 { f32(8.0) } else { f32(-2.0) })
+			h_tlog[p * sv_vocab + v] = q4ops_fc_f32_to_f16(if v == p + 2 {
+				f32(8.0)
+			} else {
+				f32(-2.0)
+			})
 		}
 	}
 	// First 2 draft tokens match target argmax (2, 3), 3rd mismatches (9 instead of 4)

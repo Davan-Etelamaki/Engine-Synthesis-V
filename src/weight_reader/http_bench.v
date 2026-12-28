@@ -1,6 +1,6 @@
 module weight_reader
 
-import net.http
+import multimodal
 import os
 import time
 import x.json2
@@ -158,12 +158,13 @@ fn call_chat_completion(url string, model_name string, prompt string, max_tokens
 	sw := time.new_stopwatch()
 	edits_str := encode_edits_json(edits)
 	body := '{"model":${json_escape_str(model_name)},"messages":[{"role":"user","content":${json_escape_str(prompt)}}],"temperature":0.0,"max_tokens":${max_tokens},"enable_thinking":false${edits_str}}'
-	mut req := http.new_request(.post, url, body)
-	req.add_header(.content_type, 'application/json')
-	req.read_timeout = 120 * time.second
-	resp := req.do()!
+	resp := multimodal.http_post_json_pinned_capped(url, body, multimodal.OutboundPinnedPostOptions{
+		timeout:        120 * time.second
+		max_resp_bytes: 4 * 1024 * 1024
+		allow_loopback: true
+	})!
 	if resp.status_code != 200 {
-		return error('HTTP ${resp.status_code}: ${resp.body}')
+		return error('HTTP ${resp.status_code}')
 	}
 	parsed := json2.decode[json2.Any](resp.body)!
 	rm := parsed.as_map()

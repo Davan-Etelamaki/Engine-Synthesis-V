@@ -14,6 +14,23 @@ import sync
 import time
 import tokenizer
 
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+const responses_known_fields = [
+	'model', 'input', 'instructions', 'stream', 'stream_options', 'temperature', 'top_p',
+	'max_output_tokens', 'max_tokens', 'min_tokens', 'n', 'best_of', 'reasoning_effort',
+	'reasoning', 'thinking', 'stop', 'store', 'previous_response_id', 'tools', 'background',
+	'text', 'enable_thinking', 'preserve_thinking', 'chat_template', 'chat_template_kwargs',
+	'seed', 'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty',
+	'response_format', 'response_templates', 'generate', 'stream_id', 'type', 'tool_choice',
+	'metadata', 'truncation', 'parallel_tool_calls', 'include', 'user', 'prompt_cache_key',
+	'prompt_cache_options', 'service_tier', 'max_tool_calls', 'safety_identifier', 'logprobs',
+	'top_logprobs', 'logit_bias', 'decode_mode', 'context_management', 'loopcd_omega',
+	'loopcd_ref', 'return_progress', 'timings_per_token',
+]
+
 @[heap]
 struct PersistentCompactionKey {
 mut:
@@ -25,13 +42,13 @@ mut:
 const g_persistent_compaction_key = &PersistentCompactionKey{}
 
 fn effective_compaction_secret(ephemeral []u8) []u8 {
-	if os.getenv('ESV_EPHEMERAL_COMPACTION_SECRET') == '1' {
-		return ephemeral
-	}
 	mut st := unsafe { g_persistent_compaction_key }
 	st.mu.@lock()
 	defer {
 		st.mu.unlock()
+	}
+	if os.getenv('ESV_EPHEMERAL_COMPACTION_SECRET') == '1' {
+		return ephemeral
 	}
 	if st.loaded && st.key.len == 32 {
 		return st.key.clone()
@@ -40,12 +57,43 @@ fn effective_compaction_secret(ephemeral []u8) []u8 {
 	if home.len > 0 {
 		dir := os.join_path(home, '.cache', 'engine-synthesis')
 		key_path := os.join_path(dir, 'compaction_secret.key')
-		if existing := os.read_bytes(key_path) {
-			if existing.len == 32 {
-				st.key = existing.clone()
+		rfd := unsafe { C.open(&char(key_path.str), C.O_RDONLY | C.O_NOFOLLOW | C.O_CLOEXEC, 0) }
+		if rfd >= 0 {
+			mut key_buf := []u8{len: 33}
+			mut total := 0
+			mut read_ok := true
+			mut read_errno := 0
+			for total < key_buf.len {
+				n := unsafe { C.read(rfd, voidptr(&key_buf[total]), u64(key_buf.len - total)) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					read_errno = C.errno
+					read_ok = false
+					break
+				}
+				if n == 0 {
+					break
+				}
+				total += int(n)
+			}
+			close_ok := unsafe { C.close(rfd) } == 0
+			if !close_ok {
+				eprintln('[engine-synthesis] warning: failed to close compaction secret file errno=${C.errno}')
+			}
+			if !read_ok {
+				eprintln('[engine-synthesis] warning: failed to read compaction secret file errno=${read_errno}')
+			} else if close_ok && total != 32 {
+				eprintln('[engine-synthesis] warning: unexpected compaction secret file length ${total} (expected 32)')
+			}
+			if read_ok && close_ok && total == 32 {
+				st.key = key_buf[..32].clone()
 				st.loaded = true
 				return st.key.clone()
 			}
+		} else if C.errno != C.ENOENT {
+			eprintln('[engine-synthesis] warning: safe open failed for compaction secret file errno=${C.errno}')
 		}
 		if ephemeral.len == 32 {
 			os.mkdir_all(dir) or {
@@ -55,35 +103,67 @@ fn effective_compaction_secret(ephemeral []u8) []u8 {
 				return st.key.clone()
 			}
 			tmp_path := '${key_path}.tmp.${os.getpid()}.${time.now().unix_nano()}'
-			mut f := os.open_file(tmp_path, 'wb', 0o600) or {
-				eprintln('[engine-synthesis] warning: failed to create temp secret file: ${err}')
+			flags := C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW | C.O_CLOEXEC
+			fd := unsafe { C.open(&char(tmp_path.str), flags, 0o600) }
+			if fd < 0 {
+				eprintln('[engine-synthesis] warning: failed to create temp secret file errno=${C.errno}')
 				st.key = ephemeral.clone()
 				st.loaded = true
 				return st.key.clone()
 			}
-			os.chmod(tmp_path, 0o600) or {
-				f.close()
-				os.rm(tmp_path) or {}
-				eprintln('[engine-synthesis] warning: failed to chmod temp secret file 0600: ${err}')
-				st.key = ephemeral.clone()
-				st.loaded = true
-				return st.key.clone()
+			mut written := 0
+			mut write_ok := true
+			for written < ephemeral.len {
+				n := unsafe { C.write(fd, voidptr(&ephemeral[written]), u64(ephemeral.len - written)) }
+				if n < 0 {
+					if C.errno == C.EINTR {
+						continue
+					}
+					write_ok = false
+					break
+				}
+				if n == 0 {
+					write_ok = false
+					break
+				}
+				written += int(n)
 			}
-			written := unsafe { f.write_ptr(ephemeral.data, ephemeral.len) }
-			f.close()
-			if written != ephemeral.len {
-				os.rm(tmp_path) or {}
-				eprintln('[engine-synthesis] warning: short write persisting compaction secret')
+			if write_ok && unsafe { C.fsync(fd) } != 0 {
+				eprintln('[engine-synthesis] warning: failed to fsync temp secret file errno=${C.errno}')
+				write_ok = false
+			}
+			if unsafe { C.close(fd) } != 0 {
+				eprintln('[engine-synthesis] warning: failed to close temp secret file errno=${C.errno}')
+				write_ok = false
+			}
+			if !write_ok || written != ephemeral.len {
+				os.rm(tmp_path) or {
+					eprintln('[engine-synthesis] warning: failed to remove failed temp secret file: ${err}')
+				}
+				eprintln('[engine-synthesis] warning: failed to persist compaction secret cleanly')
 				st.key = ephemeral.clone()
 				st.loaded = true
 				return st.key.clone()
 			}
 			os.mv(tmp_path, key_path) or {
-				os.rm(tmp_path) or {}
+				os.rm(tmp_path) or {
+					eprintln('[engine-synthesis] warning: failed to remove temp secret file after mv failure: ${err}')
+				}
 				eprintln('[engine-synthesis] warning: failed to atomically install compaction secret: ${err}')
 				st.key = ephemeral.clone()
 				st.loaded = true
 				return st.key.clone()
+			}
+			dir_fd := unsafe { C.open(&char(dir.str), C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC, 0) }
+			if dir_fd >= 0 {
+				if unsafe { C.fsync(dir_fd) } != 0 {
+					eprintln('[engine-synthesis] warning: failed to fsync secret dir errno=${C.errno}')
+				}
+				if unsafe { C.close(dir_fd) } != 0 {
+					eprintln('[engine-synthesis] warning: failed to close secret dir errno=${C.errno}')
+				}
+			} else {
+				eprintln('[engine-synthesis] warning: failed to open secret dir for fsync errno=${C.errno}')
 			}
 			st.key = ephemeral.clone()
 			st.loaded = true
@@ -314,7 +394,10 @@ fn parse_responses_text_format(m map[string]json2.Any) !(string, string, string)
 	match ftype {
 		'auto', 'text' { return '', '', '' }
 		'json_object' {
-			gsrc, _ := validate_and_compile_response_format_grammar('json_object', fm)
+			gsrc, verr_opt := validate_and_compile_response_format_grammar('json_object', fm)
+			if verr := verr_opt {
+				return error('text.format|invalid_input|${verr.body}')
+			}
 			return 'Respond with a valid JSON object only.', fv.json_str(), gsrc
 		}
 		'json_schema' {
@@ -681,32 +764,9 @@ fn parse_responses_input_items_with_media(m map[string]json2.Any, allow_empty bo
 	return msgs, media
 }
 
-fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_store ?map[string]StoredResponse, allow_empty_input bool) !PreparedResponsesRequest {
-	return h.prepare_responses_prompt_for_req(http.Request{}, m_in, local_store, allow_empty_input)
-}
-
 fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[string]json2.Any, local_store ?map[string]StoredResponse, allow_empty_input bool) !PreparedResponsesRequest {
 	cfg := h.cfg_store.snapshot()
 	mut m := m_in.clone()
-
-	known_fields := ['model', 'input', 'instructions', 'stream', 'stream_options', 'temperature',
-		'top_p', 'max_output_tokens', 'min_tokens', 'n', 'best_of', 'reasoning_effort', 'reasoning',
-		'thinking', 'stop', 'store', 'previous_response_id', 'tools', 'background', 'text',
-		'enable_thinking', 'preserve_thinking', 'chat_template', 'chat_template_kwargs', 'seed',
-		'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty',
-		'response_format', 'response_templates', 'generate', 'stream_id', 'type', 'tool_choice',
-		'metadata', 'truncation', 'parallel_tool_calls', 'include', 'user', 'prompt_cache_key',
-		'service_tier', 'max_tool_calls', 'safety_identifier', 'logprobs', 'top_logprobs', 'logit_bias',
-		'decode_mode', 'context_management', 'loopcd_omega', 'loopcd_ref', 'return_progress', 'timings_per_token']
-	mut unk := []string{}
-	for k, _ in m {
-		if !known_fields.contains(k) {
-			unk << k
-		}
-	}
-	if unk.len > 0 {
-		eprintln('[responses] ignoring unknown field(s): ${unk.join(',')}')
-	}
 	m = unpack_extra_body(m)
 	h.prepare_server_tools_and_guards(mut m, 'responses', '/v1/responses')
 	m.delete('max_tokens')
@@ -936,10 +996,19 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		return error('n|invalid_input|/v1/responses does not support n > 1.')
 	}
 	if pck_any := m['prompt_cache_key'] {
-		if !(pck_any is json2.Null) {
-			pck := pck_any.str().trim_space()
-			if pck.len > 0 {
-				fwd_extras.sys_stash_key = 'pck:${pck}'
+		match pck_any {
+			string {
+				pck := pck_any.trim_space()
+				if pck.len > 0 {
+					owner_hash := h.request_owner_principal_hash(req)
+					if owner_hash.len > 0 {
+						fwd_extras.sys_stash_key = 'pck:${owner_hash}:${pck}'
+					}
+				}
+			}
+			json2.Null {}
+			else {
+				return error('prompt_cache_key|invalid_input|`prompt_cache_key` must be a string.')
 			}
 		}
 	}
@@ -1002,30 +1071,136 @@ fn (mut h Handler) prepare_responses_prompt_for_req(req http.Request, m_in map[s
 		}
 	}
 
+	truncation, service_tier, stream_opt_usage, safety_id, cache_retention := parse_responses_request_options(m)!
 	return PreparedResponsesRequest{
-		model_name:                  model_name
-		sys_instructions:            sys_instructions
-		previous_response_id:        prev_id
-		owner_key_hash:              request_owner_key_hash(req)
-		store_flag:                  store_flag
-		stream:                      stream
-		msgs:                        msgs
-		media:                       all_media
-		tools:                       canon_tools
-		custom_tool_names:           custom_tool_names
-		tool_choice_none:            tool_choice_none
-		parallel_tool_calls:         parallel_tool_calls
-		include_encrypted_reasoning: include_encrypted_reasoning
-		return_progress:             return_progress
-		params:                      params
-		enable_think:                enable_think
-		preserve_think:              preserve_think
-		custom_tpl:                  custom_tpl
-		tools_json:                  tools_json
-		response_format_json:        response_format_json
-		prompt:                      prompt
-		loop_dec:                    loop_dec
-		metadata_json:               metadata_json
-		fwd_extras:                  fwd_extras
+		model_name:                   model_name
+		sys_instructions:             sys_instructions
+		previous_response_id:         prev_id
+		owner_key_hash:               h.request_owner_principal_hash(req)
+		store_flag:                   store_flag
+		stream:                       stream
+		msgs:                         msgs
+		media:                        all_media
+		tools:                        canon_tools
+		custom_tool_names:            custom_tool_names
+		tool_choice_none:             tool_choice_none
+		parallel_tool_calls:          parallel_tool_calls
+		include_encrypted_reasoning:  include_encrypted_reasoning
+		return_progress:              return_progress
+		params:                       params
+		enable_think:                 enable_think
+		preserve_think:               preserve_think
+		custom_tpl:                   custom_tpl
+		tools_json:                   tools_json
+		response_format_json:         response_format_json
+		prompt:                       prompt
+		loop_dec:                     loop_dec
+		metadata_json:                metadata_json
+		truncation:                   truncation
+		service_tier:                 service_tier
+		stream_options_include_usage: stream_opt_usage
+		safety_identifier:            safety_id
+		prompt_cache_retention:       cache_retention
+		fwd_extras:                   fwd_extras
 	}
+}
+
+fn is_safe_response_key_name(k string) bool {
+	if k.len == 0 || k.len > 64 {
+		return false
+	}
+	for b in k.bytes() {
+		if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`) || b == `_`
+			|| b == `-`) {
+			return false
+		}
+	}
+	return true
+}
+
+fn sanitize_unknown_response_keys(m map[string]json2.Any) []string {
+	mut unknown := []string{}
+	for k, _ in m {
+		if k !in responses_known_fields {
+			unknown << if is_safe_response_key_name(k) { k } else { '<redacted>' }
+		}
+	}
+	unknown.sort()
+	return unknown
+}
+
+fn parse_responses_request_options(m map[string]json2.Any) !(string, string, bool, string, string) {
+	mut truncation := 'disabled'
+	if tv := m['truncation'] {
+		if !(tv is json2.Null) {
+			s := tv.str().trim_space().to_lower()
+			if s !in ['auto', 'disabled'] {
+				return error('truncation|invalid_value|Invalid `truncation`: expected auto or disabled.')
+			}
+			truncation = s
+		}
+	}
+	mut service_tier := 'default'
+	if sv := m['service_tier'] {
+		if !(sv is json2.Null) {
+			s := sv.str().trim_space().to_lower()
+			if s !in ['auto', 'default', 'flex', 'priority'] {
+				return error('service_tier|invalid_value|Invalid `service_tier`: expected auto, default, flex, or priority.')
+			}
+			service_tier = s
+		}
+	}
+	mut include_usage := false
+	if sov := m['stream_options'] {
+		if !(sov is json2.Null) {
+			if sov is map[string]json2.Any {
+				sm := sov.as_map()
+				if iu := sm['include_usage'] {
+					if !(iu is json2.Null) {
+						if iu is bool {
+							include_usage = iu
+						} else {
+							return error('stream_options.include_usage|invalid_value|`stream_options.include_usage` must be a boolean.')
+						}
+					}
+				}
+			} else {
+				return error('stream_options|invalid_value|`stream_options` must be a JSON object.')
+			}
+		}
+	}
+	mut safety_id := ''
+	if siv := m['safety_identifier'] {
+		if !(siv is json2.Null) {
+			s := siv.str().trim_space()
+			if s.len > 256 {
+				return error('safety_identifier|invalid_value|`safety_identifier` exceeds 256 character limit.')
+			}
+			safety_id = s
+		}
+	}
+	mut cache_retention := ''
+	if pcv := m['prompt_cache_options'] {
+		if !(pcv is json2.Null) {
+			if pcv is map[string]json2.Any {
+				pm := pcv.as_map()
+				if rv := pm['retention'] {
+					if !(rv is json2.Null) {
+						r := rv.str().trim_space().to_lower()
+						if r !in ['', 'in_memory', '24h'] {
+							return error('prompt_cache_options.retention|invalid_value|Invalid prompt cache retention: expected in_memory or 24h.')
+						}
+						cache_retention = r
+					}
+				}
+			} else {
+				return error('prompt_cache_options|invalid_value|`prompt_cache_options` must be a JSON object.')
+			}
+		}
+	}
+	unknown_keys := sanitize_unknown_response_keys(m)
+	if unknown_keys.len > 0 {
+		eprintln('[engine-synthesis] /v1/responses unknown_keys_count=${unknown_keys.len} keys=${unknown_keys.join(',')}')
+	}
+	return truncation, service_tier, include_usage, safety_id, cache_retention
 }

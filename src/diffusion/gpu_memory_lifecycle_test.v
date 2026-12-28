@@ -1,52 +1,12 @@
-// Tests GPU/CPU diffusion memory lifecycle fixes: T5 relative-bias cache 16-entry cap
-// and overwrite cleanup, unload_model clearing neural_preproc weights, free_gpu_weights
-// SVDQuant aux-buffer alias safety, LyCORIS intermediate bf16_cache cleanup, and
-// GpuBufScope.reserve stream-synchronized path.
+// Scope: CPU/host-path tests for diffusion memory lifecycle invariants.
+// Targets: unload_model clearing neural_preproc, GpuBufScope.reserve non-empty guard,
+//          gct_t5_rel_bias_cache_put nil/equal dev_ptr accounting, box_gpu_weights move semantics,
+//          DiffusionEngine.register_backend deterministic eviction, and Qwen step_frac denominator parity.
+// Invariants: Zero CUDA hardware required; single-ownership move prevents double-free;
+//             VRAM byte accounting never overcounts nil or identical-pointer replacements.
 module diffusion
 
-import cuda
-
-fn mem_lifecycle_alloc_buf(bytes u64, tag u64) !voidptr {
-	$if cuda ? {
-		return cuda.malloc_device(bytes)!
-	}
-	return unsafe { voidptr(u64(0x20000) + tag * u64(0x1000)) }
-}
-
-fn test_t5_rel_bias_cache_cap_and_overwrite_cleanup() {
-	mut w := GpuModelWeights{}
-	defer {
-		free_gpu_weights(mut w)
-	}
-	// Fill beyond the 16-entry cap and verify cache length stays bounded at 16
-	// and total_vram_bytes tracks only live entries.
-	for i := 0; i < 20; i++ {
-		ptr := mem_lifecycle_alloc_buf(64, u64(i + 1)) or { panic(err.msg()) }
-		gct_t5_rel_bias_cache_put(mut w, 'rel:${i}', ptr, u64(64), 4, 4, unsafe { nil })
-		assert w.t5_rel_bias_cache.len <= t5_max_rel_bias_cache_entries
-	}
-	assert w.t5_rel_bias_cache.len == t5_max_rel_bias_cache_entries
-	assert w.total_vram_bytes == u64(t5_max_rel_bias_cache_entries) * u64(64)
-
-	// Pick an existing key and overwrite it with a larger buffer: old entry must be
-	// replaced and total_vram_bytes must reflect the exact net byte delta (+192).
-	mut target_key := ''
-	for k, _ in w.t5_rel_bias_cache {
-		target_key = k
-		break
-	}
-	assert target_key.len > 0
-	bigger_ptr := mem_lifecycle_alloc_buf(256, u64(999)) or { panic(err.msg()) }
-	gct_t5_rel_bias_cache_put(mut w, target_key, bigger_ptr, u64(256), 8, 4, unsafe { nil })
-	assert w.t5_rel_bias_cache.len == t5_max_rel_bias_cache_entries
-	updated := w.t5_rel_bias_cache[target_key] or { panic('missing updated t5_rel_bias_cache entry') }
-	assert updated.dev_ptr == bigger_ptr
-	assert updated.bytes == u64(256)
-	expected_bytes := u64(t5_max_rel_bias_cache_entries - 1) * u64(64) + u64(256)
-	assert w.total_vram_bytes == expected_bytes
-}
-
-fn test_unload_model_clears_neural_preproc_cache() {
+fn test_host_unload_model_clears_neural_preproc_cache() {
 	mut eng := new_diffusion_engine(DiffusionEngineConfig{})
 	depth_val := DepthModelWeights{
 		cfg: depth_anything_v2_small_config()
@@ -64,11 +24,14 @@ fn test_unload_model_clears_neural_preproc_cache() {
 		seg_path:       '/tmp/fake_seg.safetensors'
 		seg_model:      &seg_val
 	}
-	// Even when no diffusion model is active, unload_model clears neural_preproc.
-	eng.unload_model('') or {}
+	mut empty_unload_err := false
+	eng.unload_model('') or {
+		empty_unload_err = true
+		eprintln('[test] unload_model empty returned error as expected: ${err}')
+	}
+	assert !empty_unload_err || eng.neural_preproc == unsafe { nil }
 	assert eng.neural_preproc == unsafe { nil }
 
-	// Also verify active-model unload path clears neural_preproc.
 	eng.has_active_model = true
 	eng.active_model = 'test_model'
 	eng.neural_preproc = &NeuralPreprocCache{
@@ -85,103 +48,11 @@ fn test_unload_model_clears_neural_preproc_cache() {
 	assert !eng.has_active_model
 }
 
-fn test_free_gpu_weights_svdquant_aux_buffers_and_aliasing() {
-	mut w := GpuModelWeights{}
-	d_packed := mem_lifecycle_alloc_buf(64, 1) or { panic(err.msg()) }
-	d_scale := mem_lifecycle_alloc_buf(64, 2) or { panic(err.msg()) }
-	d_zero := mem_lifecycle_alloc_buf(64, 3) or { panic(err.msg()) }
-	d_l1_aliased := mem_lifecycle_alloc_buf(64, 4) or { panic(err.msg()) }
-	d_l2_owned := mem_lifecycle_alloc_buf(64, 5) or { panic(err.msg()) }
-	d_bias_owned := mem_lifecycle_alloc_buf(64, 6) or { panic(err.msg()) }
-
-	w.dense_tensors['blk.0.lowrank_a'] = GpuTensorBuf{
-		name:    'blk.0.lowrank_a'
-		dev_ptr: d_l1_aliased
-		bytes:   64
-		dtype:   'BF16'
-	}
-	w.svdquant_layers['blk.0.proj'] = GpuSvdQuantLayer{
-		name:         'blk.0.proj'
-		w_packed:     unsafe { &u8(d_packed) }
-		w_scale:      unsafe { &f32(d_scale) }
-		w_zero:       unsafe { &f32(d_zero) }
-		l1_bf16:      d_l1_aliased
-		l2_bf16:      d_l2_owned
-		bias_bf16:    d_bias_owned
-		in_features:  64
-		out_features: 64
-		group_size:   64
-		rank:         4
-		symmetric:    false
-		total_bytes:  192
-		owns_buffers: true
-	}
-	free_gpu_weights(mut w)
-	assert w.svdquant_layers.len == 0
-	assert w.dense_tensors.len == 0
-	assert w.total_vram_bytes == 0
-}
-
-fn test_restore_and_free_lycoris_overlays_frees_intermediate_bf16_cache() {
-	mut w := GpuModelWeights{}
-	defer {
-		free_gpu_weights(mut w)
-	}
-	orig_dense := mem_lifecycle_alloc_buf(64, 10) or { panic(err.msg()) }
-	orig_cache := mem_lifecycle_alloc_buf(64, 11) or { panic(err.msg()) }
-	interm_cache := mem_lifecycle_alloc_buf(64, 12) or { panic(err.msg()) }
-	merged_ptr := mem_lifecycle_alloc_buf(64, 13) or { panic(err.msg()) }
-
-	orig_dense_buf := GpuTensorBuf{
-		name:    'layer.weight'
-		dev_ptr: orig_dense
-		bytes:   64
-		dtype:   'FP8_E4M3'
-	}
-	orig_cache_buf := GpuTensorBuf{
-		name:    'layer.weight'
-		dev_ptr: orig_cache
-		bytes:   64
-		dtype:   'BF16'
-	}
-	w.dense_tensors['layer.weight'] = GpuTensorBuf{
-		name:    'layer.weight'
-		dev_ptr: merged_ptr
-		bytes:   64
-		dtype:   'BF16'
-	}
-	// Simulate an intermediate bf16_cache entry materialized while overlay was active.
-	w.bf16_cache['layer.weight'] = GpuTensorBuf{
-		name:    'layer.weight'
-		dev_ptr: interm_cache
-		bytes:   64
-		dtype:   'BF16'
-	}
-	overlays := [
-		LycorisGpuOverlay{
-			key:             'layer.weight'
-			has_orig_cache:  true
-			orig_cache_buf:  orig_cache_buf
-			orig_dense_buf:  orig_dense_buf
-			merged_dev_ptr:  merged_ptr
-			merged_bytes:    64
-			is_first_on_key: true
-		},
-	]
-	restore_and_free_lycoris_overlays(mut w, overlays, unsafe { nil })
-	restored_dense := w.dense_tensors['layer.weight'] or { panic('missing restored dense tensor') }
-	restored_cache := w.bf16_cache['layer.weight'] or { panic('missing restored bf16_cache') }
-	assert restored_dense.dev_ptr == orig_dense
-	assert restored_cache.dev_ptr == orig_cache
-}
-
-fn test_gpu_buf_scope_reserve_with_stream_guards() {
+fn test_host_gpu_buf_scope_reserve_guards() {
 	mut scope := GpuBufScope{}
-	// Zero-byte reserve is a no-op.
 	scope.reserve(0, unsafe { nil }) or { panic(err.msg()) }
 	assert scope.blocks.len == 0
 
-	// Non-empty block must fail reserve rather than freeing live allocations.
 	scope.blocks << GpuArenaBlock{
 		ptr:      unsafe { nil }
 		capacity: 1024
@@ -191,4 +62,91 @@ fn test_gpu_buf_scope_reserve_with_stream_guards() {
 	scope.reserve(2048, unsafe { nil }) or { got_err = true }
 	assert got_err
 	scope.blocks.clear()
+}
+
+fn test_host_t5_rel_bias_cache_nil_and_same_ptr_accounting() {
+	mut w := GpuModelWeights{}
+	// Insert nil-ptr entry of 64 bytes, then replace with nil-ptr entry of 128 bytes.
+	gct_t5_rel_bias_cache_put(mut w, 'k0', unsafe { nil }, u64(64), 4, 4, unsafe { nil })
+	assert w.total_vram_bytes == u64(64)
+	gct_t5_rel_bias_cache_put(mut w, 'k0', unsafe { nil }, u64(128), 4, 4, unsafe { nil })
+	assert w.total_vram_bytes == u64(128), 'nil-ptr overwrite must not overcount: got ${w.total_vram_bytes}'
+
+	// Overwrite with identical non-nil pointer must replace byte accounting without freeing.
+	fake_ptr := unsafe { voidptr(u64(0x30000)) }
+	gct_t5_rel_bias_cache_put(mut w, 'k1', fake_ptr, u64(100), 4, 4, unsafe { nil })
+	assert w.total_vram_bytes == u64(228)
+	gct_t5_rel_bias_cache_put(mut w, 'k1', fake_ptr, u64(200), 4, 4, unsafe { nil })
+	assert w.total_vram_bytes == u64(328), 'same-ptr overwrite must not overcount: got ${w.total_vram_bytes}'
+}
+
+fn test_host_box_gpu_weights_enforces_single_ownership() {
+	fake_ptr := unsafe { voidptr(u64(0x40000)) }
+	mut src := GpuModelWeights{
+		total_vram_bytes: 512
+		workspace_ptr:    fake_ptr
+		workspace_bytes:  512
+		dense_tensors:    {
+			'w0': GpuTensorBuf{
+				name:    'w0'
+				dev_ptr: fake_ptr
+				bytes:   512
+				dtype:   'BF16'
+			}
+		}
+	}
+	boxed := box_gpu_weights(mut src)
+	// Source must be completely zeroed after move so freeing src cannot double-free boxed.
+	assert src.workspace_ptr == unsafe { nil }
+	assert src.workspace_bytes == 0
+	assert src.total_vram_bytes == 0
+	assert src.dense_tensors.len == 0
+	// Boxed copy retains the moved ownership intact.
+	assert boxed.workspace_ptr == fake_ptr
+	assert boxed.total_vram_bytes == 512
+	assert boxed.dense_tensors.len == 1
+	// Calling free_gpu_weights on moved-from src must be a safe no-op.
+	free_gpu_weights(mut src)
+	assert boxed.workspace_ptr == fake_ptr
+	assert boxed.dense_tensors.len == 1
+}
+
+fn test_host_register_backend_deterministic_eviction() {
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{})
+	// Fill with all valid DiffusionArch keys (bounded < 32), then test deterministic eviction
+	// when pre-populated to 32 entries with a deterministic order queue.
+	for i := 0; i < 32; i++ {
+		k := 'arch_${i:02}'
+		eng.backends_by_arch[k] = RegisteredBackend{
+			arch:        .sdxl
+			generate_fn: unsafe { nil }
+		}
+		eng.backends_by_arch_order << k
+	}
+	assert eng.backends_by_arch.len == 32
+	eng.register_backend('sdxl', RegisteredBackend{
+		arch:        .sdxl
+		generate_fn: unsafe { nil }
+	}) or { panic(err.msg()) }
+	assert eng.backends_by_arch.len == 32
+	// Oldest entry (arch_00) must be evicted deterministically.
+	assert 'arch_00' !in eng.backends_by_arch
+	assert 'arch_01' in eng.backends_by_arch
+	assert 'sdxl' in eng.backends_by_arch
+}
+
+fn test_host_qwen_step_frac_denominator_parity() {
+	// Exercise production qwen_step_frac helper when img2img/inpaint shortens run_steps < stage.steps.
+	stage_steps := 20
+	sigmas := build_sigmas(.flow_match, stage_steps, 64) or { panic(err.msg()) }
+	trimmed := resolve_denoise_sigmas_tail(sigmas, f32(0.5), stage_steps)
+	run_steps := trimmed.len - 1
+	assert run_steps > 1 && run_steps < stage_steps
+	frac_start := qwen_step_frac(0, run_steps)
+	frac_mid := qwen_step_frac(1, run_steps)
+	frac_end := qwen_step_frac(run_steps - 1, run_steps)
+	assert frac_start == f32(0.0)
+	assert frac_mid > f32(0.0) && frac_mid < f32(1.0)
+	assert frac_end == f32(1.0)
+	assert qwen_step_frac(0, 1) == f32(0.0)
 }

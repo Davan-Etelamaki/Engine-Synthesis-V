@@ -49,6 +49,10 @@ fn gr_vram_free() u64 {
 // cudaMemGetInfo() dips (e.g. shared-GPU desktop compositor jitter), confirm a
 // real persistent leak by running `probe` twice and failing if both deltas < 0.
 fn gr_assert_no_vram_leak(label string, free_before u64, probe fn ()) {
+	// Capture live diffusion workspace/handle counters after callers' per-test
+	// allocations settle; both counters must stay bounded (no monotonic growth).
+	ws_before := cuda.es_diff_live_workspace_bytes(unsafe { nil })
+	handles_before := cuda.es_diff_live_lt_handle_count(unsafe { nil })
 	free_after := gr_vram_free()
 	if free_after >= free_before {
 		return
@@ -61,6 +65,10 @@ fn gr_assert_no_vram_leak(label string, free_before u64, probe fn ()) {
 		ds << i64(cur) - i64(prev)
 		prev = cur
 	}
+	ws_after := cuda.es_diff_live_workspace_bytes(unsafe { nil })
+	handles_after := cuda.es_diff_live_lt_handle_count(unsafe { nil })
+	assert ws_after <= ws_before, '${label}: workspace grew ${ws_before} -> ${ws_after}'
+	assert handles_after <= handles_before, '${label}: cuBLASLt handles grew ${handles_before} -> ${handles_after}'
 	assert !(ds[0] < 0 && ds[1] < 0), '${label}: before=${free_before} after=${free_after} confirm_deltas=${ds}'
 }
 

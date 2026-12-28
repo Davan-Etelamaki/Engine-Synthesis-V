@@ -10,6 +10,12 @@ struct PleStageOut {
 	ple_gpu_gather_deferred bool
 }
 
+fn (mut m Qwen4ExpModel) ensure_ple_slot_hist(sid int, ctx int, eos_id i64) {
+	if sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx {
+		m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: eos_id}
+	}
+}
+
 fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows int, hidden_dim int, hc_mult int, passes int, slot0 int, skip_lm_head bool) !PleStageOut {
 	mut ple_emb := []f32{}
 	mut ple_dim_cur := 0
@@ -21,6 +27,7 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 			mm_tok := i64(m.manifest.cfg.image_token_id)
 			ple_dim := ple.num_heads * ple.head_dim
 			ple_dim_cur = ple_dim
+			m.ensure_optional_host_uva_caches()!
 			use_gpu_direct := !batch.dry_run && m.ple_state.gpu_ready && ple_dim > 0
 			min_ple_rows := if m.cfg.max_batch_size > 256 { m.cfg.max_batch_size } else { 256 }
 			min_ple_bytes := u64(min_ple_rows) * u64(ple_dim) * 2
@@ -147,9 +154,7 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 							i64(tok)
 						}
 						if ctx > 0 {
-							if sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx {
-								m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: ple.eos_token_id}
-							}
+							m.ensure_ple_slot_hist(sid, ctx, ple.eos_token_id)
 							m.ple_state.scratch_hist.clear()
 							for c := 0; c < ctx; c++ {
 								m.ple_state.scratch_hist << m.ple_state.slot_id_hist[sid][c]
@@ -231,8 +236,8 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 					}
 					for t := 0; t < rows; t++ {
 						sid := int(batch.slot_ids[t])
-						if ctx > 0 && (sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx) {
-							m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: ple.eos_token_id}
+						if ctx > 0 {
+							m.ensure_ple_slot_hist(sid, ctx, ple.eos_token_id)
 						}
 						m.ple_state.scratch_hist.clear()
 						for c := 0; c < ctx; c++ {
@@ -264,8 +269,8 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 					}
 					for b := 0; b < bsz; b++ {
 						sid := int(batch.slot_ids[b])
-						if ctx > 0 && (sid !in m.ple_state.slot_id_hist || m.ple_state.slot_id_hist[sid].len != ctx) {
-							m.ple_state.slot_id_hist[sid] = []i64{len: ctx, init: ple.eos_token_id}
+						if ctx > 0 {
+							m.ensure_ple_slot_hist(sid, ctx, ple.eos_token_id)
 						}
 						m.ple_state.scratch_hist.clear()
 						for c := 0; c < ctx; c++ {
@@ -454,6 +459,9 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 						ple_stage_raw_bf16_fast_worker(mmap_base, ple.mmap_len, ple.data_offset,
 							ple.rows_per_shard, ple.total_rows, u64(ple.row_bytes), shards_ptr,
 							ple.shards.len, rids_ptr, dst_bf16, 0, total_ids, copy_bytes)
+					} else if m.ple_clock_cache != unsafe { nil } && ple.raw_bf16 && ple.shards.len == 1 {
+						m.stage_ple_rows_via_clock_cache(all_row_ids, ple.total_rows,
+							ple.head_dim * 2, unsafe { &u16(ple_host_slot) })!
 					} else {
 						ple.ple_stage_raw_bf16_range(all_row_ids, unsafe { &u16(ple_host_slot) })!
 					}
@@ -550,5 +558,121 @@ fn (mut m Qwen4ExpModel) stage_ple_for_step(batch &ForwardBatch, bsz int, rows i
 		ple_dim_cur:             ple_dim_cur
 		ple_cast_deferred:       ple_cast_deferred
 		ple_gpu_gather_deferred: ple_gpu_gather_deferred
+	}
+}
+
+fn (mut m Qwen4ExpModel) stage_ple_rows_via_clock_cache(all_row_ids []i64, total_rows i64, copy_bytes int, dst_bf16 &u16) ! {
+	if m.ple_clock_cache == unsafe { nil } {
+		return error('stage_ple_rows_via_clock_cache: ple_clock_cache is nil')
+	}
+	if dst_bf16 == unsafe { nil } || copy_bytes <= 0 || m.ple_clock_cache.row_bytes < copy_bytes {
+		return error('stage_ple_rows_via_clock_cache: invalid dst or copy_bytes=${copy_bytes}')
+	}
+	mut row_buf := []u8{len: m.ple_clock_cache.row_bytes}
+	copy_u64 := u64(copy_bytes)
+	for idx, gid in all_row_ids {
+		dst_ptr := unsafe { voidptr(u64(dst_bf16) + u64(idx) * copy_u64) }
+		if gid >= 0 && gid < total_rows {
+			_ = m.ple_clock_cache.get_or_load_row(u64(gid), mut row_buf)!
+			unsafe {
+				C.memcpy(dst_ptr, row_buf.data, copy_bytes)
+			}
+		} else {
+			unsafe {
+				C.memset(dst_ptr, 0, copy_bytes)
+			}
+		}
+	}
+}
+
+fn ple_stage_raw_bf16_fast_worker(mmap_base u64, mmap_len u64, data_offset u64, rows_per_shard i64, total_rows i64, row_bytes u64, shards_ptr &loader.PleShardLoc, num_shards int, row_ids &i64, dst_bf16 &u16, start_idx int, end_idx int, copy_bytes int) {
+	copy_u64 := u64(copy_bytes)
+	for idx := start_idx; idx < end_idx; idx++ {
+		gid := unsafe { row_ids[idx] }
+		dst_ptr := unsafe { voidptr(u64(dst_bf16) + u64(idx) * copy_u64) }
+		if gid >= 0 && gid < total_rows && rows_per_shard > 0 {
+			s_idx := int(gid / rows_per_shard)
+			local := gid % rows_per_shard
+			if s_idx >= 0 && s_idx < num_shards {
+				sh := unsafe { shards_ptr[s_idx] }
+				if local < sh.num_rows {
+					abs_off := data_offset + sh.offset + u64(local) * row_bytes
+					if abs_off + row_bytes <= mmap_len {
+						unsafe {
+							C.memcpy(dst_ptr, voidptr(mmap_base + abs_off), copy_bytes)
+						}
+						continue
+					}
+				}
+			}
+		}
+		unsafe {
+			C.memset(dst_ptr, 0, copy_bytes)
+		}
+	}
+}
+
+fn (mut m Qwen4ExpModel) drain_pending_prefill_ple() {
+	if !m.ple_state.pending_prefill_active {
+		return
+	}
+	if m.ple_state.pending_prefill_threads.len > 0 {
+		m.ple_state.pending_prefill_threads.wait()
+		m.ple_state.pending_prefill_threads.clear()
+	}
+	m.ple_state.pending_prefill_rids = []i64{}
+	m.ple_state.pending_prefill_active = false
+}
+
+fn (mut m Qwen4ExpModel) finish_pending_prefill_ple() ! {
+	if !m.ple_state.pending_prefill_active {
+		return
+	}
+	if m.ple_state.pending_prefill_threads.len > 0 {
+		m.ple_state.pending_prefill_threads.wait()
+		m.ple_state.pending_prefill_threads.clear()
+	}
+	m.ple_state.pending_prefill_rids = []i64{}
+	host_slot := m.ple_state.pending_prefill_host
+	dma_slot := m.ple_state.pending_prefill_dma_slot & 1
+	need_emb := m.ple_state.pending_prefill_bytes
+	n_elems := m.ple_state.pending_prefill_elems
+	is_raw_bf16 := m.ple_state.pending_prefill_raw_bf16
+	m.ple_state.pending_prefill_active = false
+	if is_raw_bf16 {
+		if m.ple_state.cast_done_armed && m.ple_state.cast_done_ev != unsafe { nil } {
+			rc_we := cuda.stream_wait_event(m.streams.dma, m.ple_state.cast_done_ev)
+			m.ple_state.cast_done_armed = false
+			if rc_we != 0 {
+				return error('qwen4_forward.v: stream_wait_event(ple cast_done_ev) failed: rc=${rc_we}')
+			}
+		}
+		rc_dma := cuda.memcpy_async(m.ple_state.emb_bf16_dev, host_slot, need_emb, cuda.cuda_memcpy_host_to_device, m.streams.dma)
+		if rc_dma != 0 {
+			return error('qwen4_forward.v: ple memcpy_async failed: rc=${rc_dma}')
+		}
+		if m.ple_state.ple_dma_slot_ev[dma_slot] != unsafe { nil } {
+			rc_dev := cuda.event_record(m.ple_state.ple_dma_slot_ev[dma_slot], m.streams.dma)
+			if rc_dev != 0 {
+				return error('qwen4_forward.v: event_record(ple_dma_slot_ev[${dma_slot}]) failed: rc=${rc_dev}')
+			}
+		}
+		m.ple_state.ple_dma_slot_in_flight[dma_slot] = true
+		m.ple_state.ple_dma_in_flight = true
+		m.ple_state.ple_dma_next_slot = (dma_slot + 1) & 1
+		m.streams.record_dma_wait_compute()
+		rc_cast_ple := cuda.cast_bf16_to_f16(m.ple_state.emb_bf16_dev, m.ple_state.emb_f16_dev, n_elems, m.streams.compute)
+		if rc_cast_ple != 0 {
+			return error('ple cast_bf16_to_f16 failed: rc=${rc_cast_ple}')
+		}
+		if m.ple_state.cast_done_ev != unsafe { nil } {
+			rc_er := cuda.event_record(m.ple_state.cast_done_ev, m.streams.compute)
+			if rc_er != 0 {
+				return error('qwen4_forward.v: event_record(ple cast_done_ev) failed: rc=${rc_er}')
+			}
+			m.ple_state.cast_done_armed = true
+		}
+	} else {
+		cuda.memcpy_async(m.ple_state.emb_f16_dev, host_slot, need_emb, cuda.cuda_memcpy_host_to_device, m.streams.compute)
 	}
 }

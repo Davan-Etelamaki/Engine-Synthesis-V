@@ -230,13 +230,6 @@ fn gop_upload_sd35_model(mut gw GpuModelWeights, w &Sd35ModelWeights, hd int, st
 fn test_oracle_parity_sd35_lora_and_controlnet() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
-	free_before := gop_vram_free()
-	stream := cuda.stream_create_non_blocking()
-	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
-	defer {
-		cuda.free_device(d_nf)
-		cuda.stream_destroy(stream)
-	}
 	cfg := Sd35Config{
 		variant:               'tiny'
 		depth:                 2
@@ -321,105 +314,115 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 		},
 	]
 
-	mut gw := GpuModelWeights{
-		arch: .sd35
-	}
-	mut cn_gw := GpuModelWeights{
-		arch: .sd35
-	}
-	gop_upload_sd35_model(mut gw, &weights, cfg.head_dim, stream)
-	gop_upload_sd35_linear(mut cn_gw, 'control_proj', &cn_cpu.control_proj, stream)
-	for bi, blk in cn_cpu.blocks {
-		gop_upload_sd35_block(mut cn_gw, 'joint_blocks.${bi}', &blk, cfg.head_dim, stream)
-		gop_upload_sd35_linear(mut cn_gw, 'zero_out_projs.${bi}', &cn_cpu.zero_out_projs[bi],
-			stream)
-	}
-	defer {
-		free_gpu_weights(mut gw)
-		free_gpu_weights(mut cn_gw)
-	}
+	mut free_steady := u64(0)
+	for iter in 0 .. 3 {
+		stream := cuda.stream_create_non_blocking()
+		d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+		mut gw := GpuModelWeights{
+			arch: .sd35
+		}
+		mut cn_gw := GpuModelWeights{
+			arch: .sd35
+		}
+		gop_upload_sd35_model(mut gw, &weights, cfg.head_dim, stream)
+		gop_upload_sd35_linear(mut cn_gw, 'control_proj', &cn_cpu.control_proj, stream)
+		for bi, blk in cn_cpu.blocks {
+			gop_upload_sd35_block(mut cn_gw, 'joint_blocks.${bi}', &blk, cfg.head_dim, stream)
+			gop_upload_sd35_linear(mut cn_gw, 'zero_out_projs.${bi}', &cn_cpu.zero_out_projs[bi],
+				stream)
+		}
 
-	d_lat := gop_upload_bf16_buf(latent, stream)
-	d_ctx := gop_upload_bf16_buf(ctx, stream)
-	d_pool := gop_upload_bf16_buf(pooled, stream)
-	d_ctrl := gop_upload_bf16_buf(ctrl_map, stream)
-	d_out := cuda.malloc_device(u64(latent.len) * 2) or { panic(err) }
-	la_gpu, la_ptrs := gop_make_gpu_lora(la_a, la_b, h, 3 * h, rank, 0.6, stream)
-	lb_gpu, lb_ptrs := gop_make_gpu_lora(lb_a, lb_b, h, 3 * h, rank, 0.4, stream)
-	defer {
+		d_lat := gop_upload_bf16_buf(latent, stream)
+		d_ctx := gop_upload_bf16_buf(ctx, stream)
+		d_pool := gop_upload_bf16_buf(pooled, stream)
+		d_ctrl := gop_upload_bf16_buf(ctrl_map, stream)
+		d_out := cuda.malloc_device(u64(latent.len) * 2) or { panic(err) }
+		la_gpu, la_ptrs := gop_make_gpu_lora(la_a, la_b, h, 3 * h, rank, 0.6, stream)
+		lb_gpu, lb_ptrs := gop_make_gpu_lora(lb_a, lb_b, h, 3 * h, rank, 0.4, stream)
+		mut sd35_scope := GpuBufScope{}
+
+		// Base SD3.5 parity
+		assert cuda.memset_async(d_nf, 0, u64(sizeof(int)), stream) == 0, 'pre-sd35 memset failed'
+		gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
+			d_latent:    d_lat
+			width:       4
+			height:      4
+			sigma:       0.5
+			d_context:   d_ctx
+			txt_len:     3
+			d_pooled:    d_pool
+			d_out_vel:   d_out
+			step_frac:   0.5
+			d_nonfinite: unsafe { &int(d_nf) }
+		}, stream) or { panic(err) }
+		if iter == 0 {
+			ref_base := sd35_forward(&pipe, latent, 4, 4, 0.5, ctx, 3, pooled, [], [], [][]f32{},
+				0.5) or { panic(err) }
+			got_base := gop_download_bf16_buf(d_out, latent.len, stream)
+			gop_assert_parity(got_base, ref_base, 0.02, 0.05, 'sd35_base')
+		}
+
+		// Multi-LoRA + ControlNet parity
+		gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
+			d_latent:      d_lat
+			width:         4
+			height:        4
+			sigma:         0.5
+			d_context:     d_ctx
+			txt_len:       3
+			d_pooled:      d_pool
+			d_out_vel:     d_out
+			step_frac:     0.5
+			loras_by_key:  {
+				lora_key: [la_gpu, lb_gpu]
+			}
+			control_units: [cn_unit]
+			control_maps:  [d_ctrl]
+			controlnets:   [
+				GpuSd35ControlNet{
+					name:       'cn_edge'
+					num_blocks: 2
+					weights:    &cn_gw
+				},
+			]
+			d_nonfinite:   unsafe { &int(d_nf) }
+		}, stream) or { panic(err) }
+		if iter == 0 {
+			ref_full := sd35_forward(&pipe, latent, 4, 4, 0.5, ctx, 3, pooled, lora_units,
+				[cn_unit], [ctrl_map], 0.5) or { panic(err) }
+			got_full := gop_download_bf16_buf(d_out, latent.len, stream)
+			gop_assert_parity(got_full, ref_full, 0.02, 0.05, 'sd35_lora_controlnet')
+
+			// Fail-fast if ControlNet requested without loaded weights
+			mut failed_missing_cn := false
+			gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
+				d_latent:      d_lat
+				width:         4
+				height:        4
+				sigma:         0.5
+				d_context:     d_ctx
+				txt_len:       3
+				d_pooled:      d_pool
+				d_out_vel:     d_out
+				step_frac:     0.5
+				control_units: [cn_unit]
+				control_maps:  [d_ctrl]
+			}, stream) or { failed_missing_cn = true }
+			assert failed_missing_cn, 'sd35 must fail-fast when ControlNet requested without weights'
+		}
+		sd35_scope.free_all()
 		gop_free_ptrs([d_lat, d_ctx, d_pool, d_ctrl, d_out])
 		gop_free_ptrs(la_ptrs)
 		gop_free_ptrs(lb_ptrs)
-	}
-
-	// Base SD3.5 parity
-	assert cuda.memset_async(d_nf, 0, u64(sizeof(int)), stream) == 0, 'pre-sd35 memset failed'
-	ref_base := sd35_forward(&pipe, latent, 4, 4, 0.5, ctx, 3, pooled, [], [], [][]f32{},
-		0.5) or { panic(err) }
-	mut sd35_scope := GpuBufScope{}
-	defer { sd35_scope.free_all() }
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
-		d_latent:    d_lat
-		width:       4
-		height:      4
-		sigma:       0.5
-		d_context:   d_ctx
-		txt_len:     3
-		d_pooled:    d_pool
-		d_out_vel:   d_out
-		step_frac:   0.5
-		d_nonfinite: unsafe { &int(d_nf) }
-	}, stream) or { panic(err) }
-	got_base := gop_download_bf16_buf(d_out, latent.len, stream)
-	gop_assert_parity(got_base, ref_base, 0.02, 0.05, 'sd35_base')
-
-	// Multi-LoRA + ControlNet parity
-	ref_full := sd35_forward(&pipe, latent, 4, 4, 0.5, ctx, 3, pooled, lora_units, [cn_unit],
-		[ctrl_map], 0.5) or { panic(err) }
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
-		d_latent:      d_lat
-		width:         4
-		height:        4
-		sigma:         0.5
-		d_context:     d_ctx
-		txt_len:       3
-		d_pooled:      d_pool
-		d_out_vel:     d_out
-		step_frac:     0.5
-		loras_by_key:  {
-			lora_key: [la_gpu, lb_gpu]
+		free_gpu_weights(mut gw)
+		free_gpu_weights(mut cn_gw)
+		cuda.free_device(d_nf)
+		release_diffusion_stream(stream)
+		if iter == 0 {
+			free_steady = gop_vram_free()
 		}
-		control_units: [cn_unit]
-		control_maps:  [d_ctrl]
-		controlnets:   [
-			GpuSd35ControlNet{
-				name:       'cn_edge'
-				num_blocks: 2
-				weights:    &cn_gw
-			},
-		]
-		d_nonfinite:   unsafe { &int(d_nf) }
-	}, stream) or { panic(err) }
-	got_full := gop_download_bf16_buf(d_out, latent.len, stream)
-	gop_assert_parity(got_full, ref_full, 0.02, 0.05, 'sd35_lora_controlnet')
-
-	// Fail-fast if ControlNet requested without loaded weights
-	mut failed_missing_cn := false
-	gpu_sd35_forward_with_scope(&cfg, mut gw, mut sd35_scope, &GpuSd35ForwardParams{
-		d_latent:      d_lat
-		width:         4
-		height:        4
-		sigma:         0.5
-		d_context:     d_ctx
-		txt_len:       3
-		d_pooled:      d_pool
-		d_out_vel:     d_out
-		step_frac:     0.5
-		control_units: [cn_unit]
-		control_maps:  [d_ctrl]
-	}, stream) or { failed_missing_cn = true }
-	assert failed_missing_cn, 'sd35 must fail-fast when ControlNet requested without weights'
-	assert gop_vram_free() <= free_before + 1024 * 1024
+	}
+	assert gop_vram_free() + 1024 * 1024 >= free_steady, 'sd35 steady-state VRAM leak across 2 cycles: free_after=${gop_vram_free()} < free_steady=${free_steady} - 1MiB'
 }
 
 // Scope: Oracle parity for FLUX.3 Klein, Flux.1, and Flux.2 full multi-block DiTs on GPU.
@@ -429,10 +432,16 @@ fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
+	mut stream_open := true
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	mut nf_open := true
 	defer {
-		cuda.free_device(d_nf)
-		cuda.stream_destroy(stream)
+		if nf_open {
+			cuda.free_device(d_nf)
+		}
+		if stream_open {
+			release_diffusion_stream(stream)
+		}
 	}
 
 	// --- FLUX.3 Klein (1 mode layer + 1 single layer) ---
@@ -857,10 +866,16 @@ fn test_flux_text_kv_cfg_graph_and_pag_gpu() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
+	mut stream_open := true
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	mut nf_open := true
 	defer {
-		cuda.free_device(d_nf)
-		cuda.stream_destroy(stream)
+		if nf_open {
+			cuda.free_device(d_nf)
+		}
+		if stream_open {
+			release_diffusion_stream(stream)
+		}
 	}
 	fc := FluxConfig{
 		variant:           'tiny_f1_sota'
@@ -1083,10 +1098,16 @@ fn test_sd35_text_kv_cfg_graph_and_pag_gpu() {
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
+	mut stream_open := true
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	mut nf_open := true
 	defer {
-		cuda.free_device(d_nf)
-		cuda.stream_destroy(stream)
+		if nf_open {
+			cuda.free_device(d_nf)
+		}
+		if stream_open {
+			release_diffusion_stream(stream)
+		}
 	}
 	cfg := Sd35Config{
 		variant:               'tiny_sota'

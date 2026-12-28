@@ -472,3 +472,56 @@ fn test_spec_controller_nan_inf_guards_and_anchor_round() {
 	sc.observe(.plain, 0, 0, 0.0)
 	assert sc.base_decode_ms == prev_base
 }
+
+fn test_spec_controller_observe_at_pos_and_draft_cost_ema() {
+	mut sc := new_spec_controller(8, true, true)
+	sc.observe_at_pos(.mtp, 4, 3, 12.0, 128)
+	assert sc.observations == 1
+	assert sc.last_seq_pos == 128
+	sc.observe_at_pos(.mtp, 4, 2, 10.0, -1)
+	assert sc.observations == 2
+	assert sc.last_seq_pos == 128
+
+	// Invalid draft cost inputs are ignored.
+	sc.observe_draft_cost(.mtp, 0.0, 4)
+	sc.observe_draft_cost(.mtp, 4.0, 0)
+	sc.observe_draft_cost(.mtp, math.nan(), 4)
+	assert !sc.mtp_cost_measured
+
+	// First valid sample seeds EMA directly; second blends with alpha=0.20.
+	sc.observe_draft_cost(.mtp, 4.0, 2)
+	assert sc.mtp_cost_measured
+	assert math.abs(sc.mtp_draft_cost_ms - 2.0) < 1e-9
+	sc.observe_draft_cost(.mtp, 14.0, 2)
+	assert math.abs(sc.mtp_draft_cost_ms - 3.0) < 1e-9
+
+	sc.observe_draft_cost(.dflash, 6.0, 3)
+	assert sc.dflash_cost_measured && math.abs(sc.dflash_draft_cost_ms - 2.0) < 1e-9
+	sc.observe_draft_cost(.lookup, 2.0, 4)
+	assert sc.lookup_cost_measured && math.abs(sc.lookup_draft_cost_ms - 0.5) < 1e-9
+}
+
+fn test_spec_controller_record_tie_fallback_counters() {
+	mut sc := new_spec_controller(4, true, false)
+	// needs_fallback == false is a strict no-op.
+	sc.record_tie_fallback(LogitTieCheck{
+		needs_fallback: false
+		is_nonfinite:   true
+	})
+	assert sc.tie_fallbacks == 0 && sc.tie_nonfinite_fallbacks == 0
+
+	// Near-tie increments tie_fallbacks only.
+	sc.record_tie_fallback(LogitTieCheck{
+		needs_fallback: true
+		is_nonfinite:   false
+		delta:          0.05
+	})
+	assert sc.tie_fallbacks == 1 && sc.tie_nonfinite_fallbacks == 0
+
+	// Non-finite increments both tie_fallbacks and tie_nonfinite_fallbacks.
+	sc.record_tie_fallback(LogitTieCheck{
+		needs_fallback: true
+		is_nonfinite:   true
+	})
+	assert sc.tie_fallbacks == 2 && sc.tie_nonfinite_fallbacks == 1
+}

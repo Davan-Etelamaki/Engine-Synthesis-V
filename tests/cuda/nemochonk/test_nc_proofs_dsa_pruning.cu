@@ -78,7 +78,9 @@ static NcDsaBlockDigest build_host_digest(
             const float sc = nc_load_scale_safe(ksc.data(), tok0 + j);
             const float kv = sc * nc_e4m3fn_to_f32_sw(k8[static_cast<size_t>(tok0 + j) * d_idx + d]);
             if (!std::isfinite(kv) || std::fabs(kv) > 65504.0f) { bad = true; break; }
-            sum += kv; mn = std::min(mn, kv); mx = std::max(mx, kv);
+            sum += kv;
+            mn = std::min(mn, kv);
+            mx = std::max(mx, kv);
         }
         if (bad) break;
         const half h_mu = __float2half_rn(sum / static_cast<float>(kDsaBlkSize));
@@ -254,7 +256,10 @@ static void test_dsa_block_ub_sabotage_red() {
         for (int32_t d = 0; d < kD; ++d) {
             const float qv = __half2float(q[h * kD + d]);
             const float kmn = __half2float(dig.k_min[d]), kmx = __half2float(dig.k_max[d]), kmu = __half2float(dig.k_mean[d]);
-            box_ub += qv * kmx; box_lb += qv * kmn; abs_b += std::fabs(qv) * std::max(std::fabs(kmn), std::fabs(kmx)); cs_m = std::fmaf(qv, kmu, cs_m);
+            box_ub += qv * kmx;
+            box_lb += qv * kmn;
+            abs_b += std::fabs(qv) * std::max(std::fabs(kmn), std::fabs(kmx));
+            cs_m = std::fmaf(qv, kmu, cs_m);
         }
         const NcDsaHeadDotBound hb = nc_dsa_finalize_head_bound(box_lb, box_ub, abs_b, cs_m, qn[h] * dig.r_block);
         bad_sign_ub += wt[h] * std::max(0.0f, hb.ub_dot);
@@ -293,7 +298,9 @@ static void test_dsa_pruned_exact_recall_scales() {
         GuardedBuf<half> gdummy_kv(static_cast<size_t>(kv_len) * 8);
         GuardedBuf<uint8_t> gdummy_kv8(static_cast<size_t>(kv_len) * 8), gk8_pruned(static_cast<size_t>(kv_len) * kD);
         GuardedBuf<float> gdummy_sc(kv_len), gks_pruned(kv_len);
-        gq.upload(hq); gw.upload(hw); gk_src.upload(hk_src);
+        gq.upload(hq);
+        gw.upload(hw);
+        gk_src.upload(hk_src);
         gdummy_kv.upload(std::vector<half>(static_cast<size_t>(kv_len) * 8, f32_to_h(0.0f)));
         ES_CHECK(es_nc_dsa_kv_quant_append_fp8(
             gdummy_kv.cptr(), gdummy_kv.cptr(), gk_src.cptr(),
@@ -322,7 +329,9 @@ static void test_dsa_pruned_exact_recall_scales() {
         RooflineMetrics rm = measure_roofline(3, 15, static_cast<double>(kv_len) * (kD + 4.0) + kTopk * 4.0, [&]() {
             ES_CHECK(es_nc_dsa_indexer_topk_fp8(gq.cptr(), gk8_pruned.cptr(), gks_pruned.cptr(), gw.cptr(), go_p.ptr(), 1, kv_len, kv_len - 1, kH, kD, kTopk, nullptr));
         });
-        Err e; e.max_abs = static_cast<double>(mismatch); e.rel_l2 = 1.0 - recall;
+        Err e;
+        e.max_abs = static_cast<double>(mismatch);
+        e.rel_l2 = 1.0 - recall;
         char name[64], note[64];
         std::snprintf(name, sizeof(name), "p10b_idx_pruned_%dk_recall_exact", kv_len / 1024);
         std::snprintf(note, sizeof(note), "recall@2048=%.4f mismatch=%d", recall, mismatch);
@@ -364,7 +373,9 @@ static void test_prefix_lse_combine_exact() {
     }
     const double sm_log2 = (1.0 / std::sqrt(static_cast<double>(kDim))) * 1.4426950408889634074;
     auto run_range = [&](int32_t lo, int32_t hi, std::vector<double>& out_acc, double& m_out, double& l_out) {
-        out_acc.assign(kDim, 0.0); m_out = -1e300; l_out = 0.0;
+        out_acc.assign(kDim, 0.0);
+        m_out = -1e300;
+        l_out = 0.0;
         std::vector<double> sc(hi - lo);
         for (int32_t t = lo; t < hi; ++t) {
             double dot = 0.0; for (int32_t d = 0; d < kDim; ++d) dot += q[d] * k[t * kDim + d];
@@ -393,7 +404,12 @@ static void test_prefix_lse_combine_exact() {
     }
     GuardedBuf<float> gop(hop.size()), gos(hos.size()), gmp(kCases), glp(kCases), gms(kCases), gls(kCases);
     GuardedBuf<float> gono(hop.size()), gonu(hop.size()), glsen(kCases), gmout(kCases), glout(kCases);
-    gop.upload(hop); gos.upload(hos); gmp.upload(hmp); glp.upload(hlp); gms.upload(hms); gls.upload(hls);
+    gop.upload(hop);
+    gos.upload(hos);
+    gmp.upload(hmp);
+    glp.upload(hlp);
+    gms.upload(hms);
+    gls.upload(hls);
     test_prefix_lse_k<<<kCases, 32>>>(
         gop.cptr(), gmp.cptr(), glp.cptr(), gos.cptr(), gms.cptr(), gls.cptr(),
         gono.ptr(), glsen.ptr(), gonu.ptr(), gmout.ptr(), glout.ptr(), kCases, kDim);
@@ -412,7 +428,9 @@ static void test_prefix_lse_combine_exact() {
         max_abs = std::max(max_abs, static_cast<double>(std::fabs(honu[3 * kDim + d] - hop[3 * kDim + d])));
     }
     const bool shift_ok = std::isfinite(hm[1]) && std::fabs(hm[1] - 40.0f) == 0.0f && std::fabs(hl[1] - 3.0f) < 1e-5f;
-    Err e; e.max_abs = max_abs; e.rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+    Err e;
+    e.max_abs = max_abs;
+    e.rel_l2 = std::sqrt(num / std::max(den, 1e-30));
     report("p10b_prefix_lse_combine_exact",
            shift_ok && e.max_abs <= 1e-5 && e.rel_l2 <= 1e-5 && gono.verify_canaries("lse_n") && gonu.verify_canaries("lse_u"),
            e, 1e-5, 1e-5, "[prefix+suffix+shift+empty exact]");

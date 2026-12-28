@@ -199,15 +199,51 @@ fn lb_new_handler() (&config.ConfigStore, Handler) {
 	return cs, h
 }
 
+fn lb_http_get_auth(addr string, path string, key string) (int, string, string) {
+	raw := lb_raw_request(addr, 'GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${key}\r\nConnection: close\r\n\r\n')
+	return lb_split_http_response(raw)
+}
+
+fn lb_http_delete_auth(addr string, path string, key string) (int, string, string) {
+	raw := lb_raw_request(addr, 'DELETE ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${key}\r\nConnection: close\r\n\r\n')
+	return lb_split_http_response(raw)
+}
+
+fn lb_http_post_auth(addr string, path string, body string, key string) (int, string, string) {
+	req := 'POST ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${key}\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+	raw := lb_raw_request(addr, req)
+	return lb_split_http_response(raw)
+}
+
+fn lb_new_handler_with_key(api_key string) (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'loopback-model'
+		api_key:     api_key
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{
+		api_key:  api_key
+		infer_fn: fn (_prompt_tokens []u32, _params cognition.SamplerParams, _loop_dec cognition.LoopDecision) InferenceResult {
+			return InferenceResult{
+				chunks:            ['Yes', ' indeed']
+				completion_tokens: 2
+				finish_reason:     'stop'
+			}
+		}
+	})
+	return cs, h
+}
+
 fn test_live_tcp_loopback_http_and_sse_endpoints() {
-	_, mut h := lb_new_handler()
+	api_key := 'lb-test-key'
+	_, mut h := lb_new_handler_with_key(api_key)
 	mut srv := start_loopback_server(mut h)
 	defer {
 		srv.close()
 	}
 
 	// 1. GET /health
-	st_h, hdr_h, body_h := lb_http_get(srv.addr, '/health')
+	st_h, hdr_h, body_h := lb_http_get_auth(srv.addr, '/health', api_key)
 	assert st_h == 200, 'GET /health failed: ${st_h} ${body_h}'
 	assert hdr_h.to_lower().contains('content-type: application/json')
 	mh := decode_json_object(body_h) or { panic('bad /health json: ${err}') }
@@ -215,14 +251,14 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert (mh['served_name'] or { json2.Any('') }).str() == 'loopback-model'
 
 	// 2. GET /v1/models
-	st_m, _, body_m := lb_http_get(srv.addr, '/v1/models')
+	st_m, _, body_m := lb_http_get_auth(srv.addr, '/v1/models', api_key)
 	assert st_m == 200
 	mm := decode_json_object(body_m) or { panic('bad /v1/models json: ${err}') }
 	assert (mm['object'] or { json2.Any('') }).str() == 'list'
 	assert body_m.contains('"loopback-model"')
 
 	// 3. POST /v1/tokenize
-	st_t, _, body_t := lb_http_post(srv.addr, '/v1/tokenize', '{"content":"hello world"}')
+	st_t, _, body_t := lb_http_post_auth(srv.addr, '/v1/tokenize', '{"content":"hello world"}', api_key)
 	assert st_t == 200, 'POST /v1/tokenize failed: ${st_t} ${body_t}'
 	mt := decode_json_object(body_t) or { panic('bad /v1/tokenize json: ${err}') }
 	toks := (mt['tokens'] or { json2.Any([]json2.Any{}) }).as_array()
@@ -233,13 +269,13 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert toks[toks.len - 1].int() == int(`d`) + 1
 
 	// 4. POST /v1/messages (non-stream + stream SSE)
-	st_a, _, body_a := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Hi"}]}')
+	st_a, _, body_a := lb_http_post_auth(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Hi"}]}', api_key)
 	assert st_a == 200, 'POST /v1/messages failed: ${st_a} ${body_a}'
 	ma := decode_json_object(body_a) or { panic('bad /v1/messages json: ${err}') }
 	assert (ma['type'] or { json2.Any('') }).str() == 'message'
 	assert body_a.contains('Yes indeed')
 
-	st_as, hdr_as, body_as := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"stream":true,"messages":[{"role":"user","content":"Hi"}]}')
+	st_as, hdr_as, body_as := lb_http_post_auth(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"stream":true,"messages":[{"role":"user","content":"Hi"}]}', api_key)
 	assert st_as == 200
 	assert hdr_as.to_lower().contains('text/event-stream')
 	assert hdr_as.to_lower().contains('transfer-encoding: chunked')
@@ -250,17 +286,17 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert sse_a.contains('event: message_stop\n')
 
 	// 5. POST /v1/responses (non-stream + GET + stream SSE + DELETE)
-	st_r, _, body_r := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"input":"Hello","store":true}')
+	st_r, _, body_r := lb_http_post_auth(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"input":"Hello","store":true}', api_key)
 	assert st_r == 200, 'POST /v1/responses failed: ${st_r} ${body_r}'
 	mr := decode_json_object(body_r) or { panic('bad /v1/responses json: ${err}') }
 	resp_id := (mr['id'] or { json2.Any('') }).str()
 	assert resp_id.starts_with('resp_')
 	assert (mr['output_text'] or { json2.Any('') }).str() == 'Yes indeed'
 
-	st_rg, _, body_rg := lb_http_get(srv.addr, '/v1/responses/${resp_id}')
+	st_rg, _, body_rg := lb_http_get_auth(srv.addr, '/v1/responses/${resp_id}', api_key)
 	assert st_rg == 200 && body_rg.contains(resp_id)
 
-	st_rs, hdr_rs, body_rs := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"previous_response_id":${jstr(resp_id)},"input":"Follow-up","stream":true}')
+	st_rs, hdr_rs, body_rs := lb_http_post_auth(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"previous_response_id":${jstr(resp_id)},"input":"Follow-up","stream":true}', api_key)
 	assert st_rs == 200
 	assert hdr_rs.to_lower().contains('text/event-stream')
 	sse_r := lb_decode_chunked_body(body_rs)
@@ -268,24 +304,24 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert sse_r.contains('event: response.output_text.delta\n')
 	assert sse_r.contains('event: response.completed\n')
 
-	st_rd, _, body_rd := lb_http_delete(srv.addr, '/v1/responses/${resp_id}')
+	st_rd, _, body_rd := lb_http_delete_auth(srv.addr, '/v1/responses/${resp_id}', api_key)
 	assert st_rd == 200 && body_rd.contains('"deleted":true')
 
 	// 6. POST /v1/decisions
-	st_d, _, body_d := lb_http_post(srv.addr, '/v1/decisions', '{"model":"loopback-model","input":"CPU at 100%","questions":[{"type":"predicate","name":"hot","instructions":"Is CPU saturated?"},{"type":"choice","name":"act","instructions":"Pick action","choices":["scale","ignore"]}]}')
+	st_d, _, body_d := lb_http_post_auth(srv.addr, '/v1/decisions', '{"model":"loopback-model","input":"CPU at 100%","questions":[{"type":"predicate","name":"hot","instructions":"Is CPU saturated?"},{"type":"choice","name":"act","instructions":"Pick action","choices":["scale","ignore"]}]}', api_key)
 	assert st_d == 200, 'POST /v1/decisions failed: ${st_d} ${body_d}'
 	md := decode_json_object(body_d) or { panic('bad /v1/decisions json: ${err}') }
 	assert (md['object'] or { json2.Any('') }).str() == 'decision'
 	assert (md['answers'] or { json2.Any([]json2.Any{}) }).as_array().len == 2
 
 	// 7. POST /v1/chat/completions (non-stream + stream SSE)
-	st_c, _, body_c := lb_http_post(srv.addr, '/v1/chat/completions', '{"model":"loopback-model","messages":[{"role":"user","content":"Ping"}]}')
+	st_c, _, body_c := lb_http_post_auth(srv.addr, '/v1/chat/completions', '{"model":"loopback-model","messages":[{"role":"user","content":"Ping"}]}', api_key)
 	assert st_c == 200, 'POST /v1/chat/completions failed: ${st_c} ${body_c}'
 	mc := decode_json_object(body_c) or { panic('bad chat json: ${err}') }
 	assert (mc['object'] or { json2.Any('') }).str() == 'chat.completion'
 	assert body_c.contains('Yes indeed')
 
-	st_cs, hdr_cs, body_cs := lb_http_post(srv.addr, '/v1/chat/completions', '{"model":"loopback-model","stream":true,"messages":[{"role":"user","content":"Ping"}]}')
+	st_cs, hdr_cs, body_cs := lb_http_post_auth(srv.addr, '/v1/chat/completions', '{"model":"loopback-model","stream":true,"messages":[{"role":"user","content":"Ping"}]}', api_key)
 	assert st_cs == 200
 	assert hdr_cs.to_lower().contains('text/event-stream')
 	sse_c := lb_decode_chunked_body(body_cs)
@@ -302,7 +338,7 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert st_trav == 400 && body_trav.contains('invalid_request_path')
 
 	// 8c. Invalid JSON body -> 400
-	st_badj, _, body_badj := lb_http_post(srv.addr, '/v1/messages', '{not valid json')
+	st_badj, _, body_badj := lb_http_post_auth(srv.addr, '/v1/messages', '{not valid json', api_key)
 	assert st_badj == 400 && body_badj.contains('invalid_request_error')
 
 	// 8d. Malformed HTTP request line -> 400

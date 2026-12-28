@@ -1,6 +1,6 @@
 module main
 
-pub const graph_schema_version = 11
+pub const graph_schema_version = 19
 
 pub const conf_extracted = 'EXTRACTED'
 pub const conf_inferred = 'INFERRED'
@@ -39,8 +39,11 @@ pub mut:
 	type_name        string
 	file             string
 	line             int
+	end_line         int
 	is_pub           bool
 	is_test          bool
+	returns_result   bool
+	returns_option   bool
 	cc               int
 	body_hash        string
 	elf_verified     bool
@@ -75,12 +78,45 @@ pub mut:
 
 pub struct CollectionMutation {
 pub mut:
-	struct_name string
-	field_name  string
-	op          string // 'append' | 'map_put' | 'reclaim'
+	struct_name   string
+	field_name    string
+	op            string // 'append' | 'map_put' | 'reclaim'
+	bounded       bool
+	local_cleared bool
+	local_init    bool
+	fn_id         string
+	fn_name       string
+	is_method     bool
+	file          string
+	line          int
+}
+
+pub struct InterfaceDecl {
+pub mut:
+	name        string
+	module_name string
+	methods     []string
+	file        string
+	line        int
+}
+
+pub struct SpawnSite {
+pub mut:
 	fn_id       string
 	fn_name     string
-	is_method   bool
+	loop_depth  int
+	has_sem_acq bool
+	file        string
+	line        int
+}
+
+pub struct SwallowedOrSite {
+pub mut:
+	fn_id       string
+	callee_raw  string
+	callee_key  string
+	callee_name string
+	reason      string
 	file        string
 	line        int
 }
@@ -103,19 +139,26 @@ pub mut:
 
 pub struct FileGraph {
 pub mut:
-	path            string
-	sha256          string
-	module_name     string
-	imports         []string
-	is_test         bool
-	parse_ok        bool
-	nodes           []GraphNode
-	edges           []GraphEdge
-	diagnostics     []CheckDiagnostic
-	val_params      []ValueParamInfo
-	collection_muts []CollectionMutation
-	native_allocs   []NativeAllocEvent
-	check_timings   map[string]i64
+	path                 string
+	sha256               string
+	api_sig_sha256       string
+	module_name          string
+	imports              []string
+	is_test              bool
+	parse_ok             bool
+	nodes                []GraphNode
+	edges                []GraphEdge
+	diagnostics          []CheckDiagnostic
+	val_params           []ValueParamInfo
+	collection_muts      []CollectionMutation
+	native_allocs        []NativeAllocEvent
+	swallowed_ors        []SwallowedOrSite
+	interfaces           []InterfaceDecl
+	spawn_sites          []SpawnSite
+	embedded_field_types []string
+	global_types         []string
+	const_types          map[string]string
+	check_timings        map[string]i64
 }
 
 pub struct ReceiptEntry {
@@ -273,50 +316,219 @@ pub mut:
 	node_ids  []string
 }
 
+pub struct CpuCSymbolInfo {
+pub:
+	name      string
+	is_static bool
+	is_inline bool
+	is_extern bool
+	is_proto  bool
+	file      string
+	line      int
+}
+
+pub struct AffectedReport {
+pub mut:
+	affected       []string
+	unmapped_files []string
+}
+
+pub const exit_seed_not_found = 3
+pub const exit_seed_ambiguous = 4
+
+pub enum CacheValidationKind {
+	clean
+	stale_name
+	stale_structure
+	missing
+}
+
+pub struct CacheLoadResult {
+pub:
+	kind          CacheValidationKind
+	graph         ?SolutionGraph
+	stale_entries []string
+	detail        string
+}
+
+pub struct SeedMatch {
+pub:
+	node_id   string
+	via_file  string
+	via_lines string
+	reason    string
+}
+
+pub struct SeedResolution {
+pub:
+	query   string
+	matches []SeedMatch
+	exit_rc int
+	detail  string
+}
+
+pub struct SuppressionSite {
+pub:
+	file    string
+	line    int
+	kind    string // 'seen_guard' | 'inline_ignore' | 'silent_or'
+	snippet string
+}
+
+pub struct BranchGuard {
+pub:
+	file       string
+	line       int
+	fn_name    string
+	condition  string
+	is_negated bool
+}
+
+pub struct HeaderIncludeReport {
+pub:
+	file             string
+	included_headers []string
+	missing_headers  []string
+	unused_headers   []string
+}
+
+pub struct FixitRecord {
+pub:
+	file        string
+	line        int
+	end_line    int
+	rule        string
+	expect      string
+	replacement string
+	applies     bool
+	reason      string
+}
+
+pub struct RefGraphEdge {
+pub:
+	from_file string
+	to_file   string
+	token     string
+	hits      int
+}
+
+pub struct ImpactRankEntry {
+pub:
+	node_id   string
+	score     f64
+	file      string
+	line      int
+	via_file  string
+	via_lines string
+}
+
+pub enum GitRepoState {
+	fresh
+	dirty
+	stale
+	unknown
+}
+
+pub enum GitStaleKind {
+	none
+	behind
+	ahead
+	diverged
+}
+
+pub struct GitStatusProbe {
+pub:
+	state       GitRepoState
+	stale_kind  GitStaleKind
+	dirty_files []string
+	ahead       int
+	behind      int
+	detail      string
+}
+
+pub struct AffectedTestsReport {
+pub mut:
+	tests          []string
+	unmapped_files []string
+}
+
+pub struct ModuleMainSeqMetric {
+pub mut:
+	module_name     string
+	ca              int
+	ce              int
+	instability     f64
+	abstractness    f64
+	distance        f64
+	excluded_stable bool
+}
+
+pub struct DsmReport {
+pub mut:
+	modules          []string
+	matrix           [][]int
+	graph_edge_count int
+	matrix_edge_sum  int
+	conserved        bool
+}
+
 pub struct CycleReport {
 pub mut:
-	module_sccs     [][]string
-	symbol_sccs     [][]string
-	max_lakos_level int
-	lakos_levels    map[string]int
-	upward_deps     int
-	ccd             int
+	module_sccs                [][]string
+	symbol_sccs                [][]string
+	max_lakos_level            int
+	lakos_levels               map[string]int
+	upward_deps                int
+	ccd                        int
+	directed_modularity        f64
+	avg_main_seq_distance      f64
+	main_seq_evaluated_modules int
+	main_seq_excluded_modules  int
+	module_main_seq            []ModuleMainSeqMetric
+	dsm_edge_count             int
+	dsm_matrix_sum             int
+	dsm_conserved              bool
 }
 
 pub struct HealthReport {
 pub mut:
-	stats             GraphStats
-	module_cycles     int
-	symbol_cycles     int
-	max_lakos_level   int
-	upward_deps       int
-	ccd               int
-	avg_cc            f64
-	max_cc            int
-	max_cc_node       string
-	duplicate_groups  int
-	top_duplicates    []DuplicateGroup
-	top_risk_gaps     []RiskEntry
-	dead_end_count    int
-	orphan_pub_count  int
-	health_score      int
+	stats                 GraphStats
+	module_cycles         int
+	symbol_cycles         int
+	max_lakos_level       int
+	upward_deps           int
+	ccd                   int
+	directed_modularity   f64
+	avg_main_seq_distance f64
+	dsm_edge_count        int
+	dsm_matrix_sum        int
+	dsm_conserved         bool
+	avg_cc                f64
+	max_cc                int
+	max_cc_node           string
+	duplicate_groups      int
+	top_duplicates        []DuplicateGroup
+	top_risk_gaps         []RiskEntry
+	dead_end_count        int
+	orphan_pub_count      int
+	health_score          int
 }
 
 pub struct ExplainReport {
 pub mut:
-	query            string
-	found            bool
-	node             GraphNode
-	callers          []string
-	callees          []string
-	reads_fields     []string
-	writes_fields    []string
-	cuda_bindings    []string
-	routes_handled   []string
-	covering_tests   []string
-	fan_in           int
-	fan_out          int
-	risk_score       int
+	query          string
+	found          bool
+	node           GraphNode
+	callers        []string
+	callees        []string
+	reads_fields   []string
+	writes_fields  []string
+	cuda_bindings  []string
+	routes_handled []string
+	covering_tests []string
+	fan_in         int
+	fan_out        int
+	risk_score     int
 }
 
 pub fn edge_key(e GraphEdge) string {

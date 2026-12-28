@@ -53,6 +53,7 @@ pub:
 	tokens_before   int
 	tokens_after    int
 	ledger_rendered string
+	prefix_hash     string
 	cooldown_active bool
 	should_stop     bool
 }
@@ -461,6 +462,80 @@ fn rescue_evicted_agent_images(orig_msgs []ImageAgentMessage, kept_start int, mu
 // Stage 2: Atomic-unit compaction with deterministic Action Ledger + 2-turn cooldown (> threshold).
 // Stage 3: Shorten recent window to <= 6 messages & truncate tool results to 2000 chars.
 fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int) AgentCompactionOutcome {
+	return c.compact_messages_with_offload(mut msgs, sys_prompt_tokens, current_turn, '', '')
+}
+
+fn (mut c AgentContextCompactor) compact_messages_with_offload(mut msgs []ImageAgentMessage, sys_prompt_tokens int, current_turn int, offload_dir string, sys_prompt string) AgentCompactionOutcome {
+	// Normalize role:"tool" embedded images into atomic label+media pairs,
+	// and offload oversized tool payloads when offload_dir is configured.
+	mut has_tool_media := false
+	mut has_huge_tool := false
+	for m in msgs {
+		if m.role == 'tool' {
+			if m.images.len > 0 {
+				has_tool_media = true
+			}
+			if offload_dir.len > 0 && m.content.len > agent_blob_offload_threshold_bytes {
+				has_huge_tool = true
+			}
+		}
+	}
+	if has_tool_media || has_huge_tool {
+		mut normalized := []ImageAgentMessage{cap: msgs.len}
+		for m in msgs {
+			if m.role == 'tool' {
+				mut eff := m
+				if offload_dir.len > 0 && eff.content.len > agent_blob_offload_threshold_bytes {
+					stub := offload_oversized_tool_blob(offload_dir, eff.tool_call_id,
+						eff.content) or {
+						eprintln('[image-agent] warn=blob_offload_failed tool_call_id=${sanitize_agent_error_detail(eff.tool_call_id, 'tool')} err=${err}')
+						eff.content
+					}
+					eff = ImageAgentMessage{
+						role:         eff.role
+						tool_call_id: eff.tool_call_id
+						content:      stub
+						images:       eff.images
+					}
+				}
+				if eff.images.len > 0 {
+					text_only, media_msgs := split_tool_images_atomic(eff)
+					normalized << text_only
+					for mm in media_msgs {
+						normalized << mm
+					}
+				} else {
+					normalized << eff
+				}
+			} else {
+				normalized << m
+			}
+		}
+		msgs = normalized.clone()
+	}
+	superseded := supersede_stale_canvas_snapshots(mut msgs)
+	if superseded > 0 {
+		c.elisions_run += superseded
+	}
+	mut tool_names := map[string]string{}
+	for m in msgs {
+		if m.role == 'assistant' {
+			for tc in m.tool_calls {
+				if tc.id.len > 0 && tc.name.len > 0 {
+					tool_names[tc.id] = tc.name
+				}
+			}
+		}
+	}
+	batched_elided := elide_tool_results_batched(mut msgs, tool_names)
+	if batched_elided > 0 {
+		c.elisions_run += batched_elided
+	}
+	capped := cap_transcript_anti_bloat(mut msgs, agent_max_transcript_messages)
+	if capped > 0 {
+		c.elisions_run += capped
+	}
+	prefix_hash := compute_volatile_free_prefix_hash(sys_prompt, msgs)
 	threshold := c.effective_threshold_tokens()
 	tokens_before := sys_prompt_tokens + estimate_messages_tokens(msgs)
 	if tokens_before <= threshold / 2 {
@@ -468,6 +543,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 			stage_applied: 0
 			tokens_before: tokens_before
 			tokens_after:  tokens_before
+			prefix_hash:   prefix_hash
 		}
 	}
 	// Stage 1: Elision of older large tool results (> 1500 chars), keeping the newest 2 tool results intact.
@@ -480,17 +556,25 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 	mut stage_applied := 0
 	if tool_indices.len > 2 {
 		elide_end := tool_indices.len - 2
+		mut elided_stage1 := 0
 		for idx_pos := 0; idx_pos < elide_end; idx_pos++ {
 			mi := tool_indices[idx_pos]
+			tname := tool_names[msgs[mi].tool_call_id] or { '' }
+			if is_unmaskable_agent_tool(tname) {
+				continue
+			}
 			msgs[mi] = ImageAgentMessage{
 				role:         msgs[mi].role
 				tool_call_id: msgs[mi].tool_call_id
 				content:      cut_agent_text_preserving_boundary(msgs[mi].content, 512,
 					'[elided older tool payload]')
 			}
+			elided_stage1++
 		}
-		c.elisions_run++
-		stage_applied = 1
+		if elided_stage1 > 0 {
+			c.elisions_run++
+			stage_applied = 1
+		}
 	}
 	mut tokens_now := sys_prompt_tokens + estimate_messages_tokens(msgs)
 	if tokens_now <= threshold {
@@ -498,6 +582,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 			stage_applied: stage_applied
 			tokens_before: tokens_before
 			tokens_after:  tokens_now
+			prefix_hash:   prefix_hash
 		}
 	}
 	// Stage 2: Compaction with deterministic Action Ledger, respecting 2-turn cooldown.
@@ -506,6 +591,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 			stage_applied:   stage_applied
 			tokens_before:   tokens_before
 			tokens_after:    tokens_now
+			prefix_hash:     prefix_hash
 			cooldown_active: true
 		}
 	}
@@ -559,6 +645,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 			tokens_before:   tokens_before
 			tokens_after:    tokens_now
 			ledger_rendered: ledger_text
+			prefix_hash:     prefix_hash
 		}
 	}
 	// Stage 3: Shorten recent window to <= 6 messages & truncate remaining tool results to 2000 chars.
@@ -598,6 +685,7 @@ fn (mut c AgentContextCompactor) compact_messages(mut msgs []ImageAgentMessage, 
 		tokens_before:   tokens_before
 		tokens_after:    tokens_now
 		ledger_rendered: ledger_text
+		prefix_hash:     prefix_hash
 	}
 }
 

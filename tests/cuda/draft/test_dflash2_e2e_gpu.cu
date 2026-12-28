@@ -349,7 +349,12 @@ static void cpu_select_tree(
     const int target_nodes = std::min(max_nodes, 15);
     const int spine_nodes = std::min(block_size, target_nodes);
 
-    struct FrNode { int32_t tok; int32_t par; int32_t dep; float scr; };
+    struct FrNode {
+        int32_t tok;
+        int32_t par;
+        int32_t dep;
+        float scr;
+    };
     std::vector<FrNode> tree;
     std::vector<FrNode> frontier;
     tree.push_back({root_token, -1, 0, 1.0f});

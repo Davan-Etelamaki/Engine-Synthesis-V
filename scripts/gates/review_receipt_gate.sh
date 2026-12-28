@@ -683,6 +683,33 @@ cmd_verify() {
     live_e2e_sha="$(verify_bound_e2e_receipt "${repo}" "${max_age_sec}" "${live_hash}")"
     [[ "${stamped_e2e_sha}" == "${live_e2e_sha}" ]] \
         || { echo "FAIL [review_receipt] e2e_receipt_sha256 mismatch (receipt=${stamped_e2e_sha:0:12}, live=${live_e2e_sha:0:12})" >&2; return 1; }
+    local rv_bin=""
+    if [[ -x "${repo}/bin/es-receipt-verify" ]]; then
+        rv_bin="${repo}/bin/es-receipt-verify"
+    elif [[ -x "${SCRIPT_DIR}/../../bin/es-receipt-verify" ]]; then
+        rv_bin="${SCRIPT_DIR}/../../bin/es-receipt-verify"
+    elif [[ -f "${repo}/tools/receipt_verify/main.v" ]]; then
+        echo "FAIL [review_receipt] missing required executable bin/es-receipt-verify (tools/receipt_verify/main.v exists)" >&2
+        return 1
+    fi
+    if [[ -n "${rv_bin}" ]]; then
+        local rv_out="" rv_rc=0 rv_norm=""
+        rv_norm="$(mktemp "${TMPDIR:-/tmp}/es_rv_verify.XXXXXX")"
+        RR_TMP_FILES+=("${rv_norm}")
+        # Bridge legacy latest_verify_receipt.json "verdict" field to es-receipt-verify "status"
+        # while enforcing all strict UTF-8, depth, size, bidi, and tree-digest checks fail-closed.
+        jq '. + (if has("status") then {} else {status: (.verdict // "")} end)' \
+            "${repo}/.reviews/latest_verify_receipt.json" > "${rv_norm}"
+        set +e
+        rv_out="$("${rv_bin}" --review "${receipt_path}" --verify "${rv_norm}" --expected-tree-sha "${live_hash}" 2>&1)"
+        rv_rc=$?
+        set -e
+        rm -f "${rv_norm}"
+        if [[ "${rv_rc}" -ne 0 ]]; then
+            echo "FAIL [review_receipt] es-receipt-verify rejected receipt pair (rc=${rv_rc}): ${rv_out}" >&2
+            return 1
+        fi
+    fi
     echo "PASS [review_receipt] verified (sha256=${live_hash:0:12}, verify=${live_verify_sha:0:12}, e2e=${live_e2e_sha:0:12}, checklist=${live_checklist_hash:0:12}, domains=${domain_count}, reviewer=${reviewer}, age=${age_sec}s)"
 }
 

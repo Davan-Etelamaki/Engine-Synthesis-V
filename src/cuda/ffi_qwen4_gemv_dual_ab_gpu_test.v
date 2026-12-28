@@ -138,8 +138,7 @@ fn test_gpu_exl3_dual_ab_rows1_4_8_16_parity() {
 			assert memcpy_sync(d_yb, h_pb.data, u64(h_pb.len) * 2, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_yda, h_pda.data, u64(h_pda.len) * 2, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_ydb, h_pdb.data, u64(h_pdb.len) * 2, cuda_memcpy_host_to_device) == 0
-			rc := gemv_exl3_had_dual_ab(
-				d_x,
+			rc := gemv_exl3_had_dual_ab(d_x,
 				d_ta, d_suh, d_svh_a, d_ya, i32(n_a), i32(bpw),
 				d_tb, d_suh, d_svh_b, d_yb, i32(n_b), i32(bpw),
 				d_wda, d_yda, i32(n_da),
@@ -168,8 +167,7 @@ fn test_gpu_exl3_dual_ab_rows1_4_8_16_parity() {
 		}
 
 		// Reference parity vs separate gemv_exl3_had_dual + gemv_dense_dual.
-		assert gemv_exl3_had_dual(
-			d_x, d_ta, d_suh, d_svh_a, d_ya, i32(n_a), i32(bpw),
+		assert gemv_exl3_had_dual(d_x, d_ta, d_suh, d_svh_a, d_ya, i32(n_a), i32(bpw),
 			d_tb, d_suh, d_svh_b, d_yb, i32(n_b), i32(bpw),
 			i32(rows), i32(k), i32(cb), Stream{}) == 0
 		assert gemv_dense_dual(d_x, d_wda, d_yda, i32(n_da), d_wdb, d_ydb, i32(n_db), i32(rows), i32(k), Stream{}) == 0
@@ -319,8 +317,16 @@ fn test_gpu_gemv_exl3_had_dual_l1_x_prod_shape_parity() {
 	mut h_suh_a := []u16{len: k}
 	mut h_suh_b := []u16{len: k}
 	for i in 0 .. k {
-		h_suh_a[i] = if (i & 1) == 0 { q4gemv_w95_f32_to_f16(1.0) } else { q4gemv_w95_f32_to_f16(-1.0) }
-		h_suh_b[i] = if (i & 2) == 0 { q4gemv_w95_f32_to_f16(1.0) } else { q4gemv_w95_f32_to_f16(-1.0) }
+		h_suh_a[i] = if (i & 1) == 0 {
+			q4gemv_w95_f32_to_f16(1.0)
+		} else {
+			q4gemv_w95_f32_to_f16(-1.0)
+		}
+		h_suh_b[i] = if (i & 2) == 0 {
+			q4gemv_w95_f32_to_f16(1.0)
+		} else {
+			q4gemv_w95_f32_to_f16(-1.0)
+		}
 	}
 	mut h_svh_a := []u16{len: n_a}
 	mut h_svh_b := []u16{len: n_b}
@@ -583,16 +589,32 @@ fn test_gpu_gemv_exl3_had_dual_ab_gdn_prod_shape_parity() {
 	mut h_suh_a := []u16{len: k}
 	mut h_suh_b := []u16{len: k}
 	for i in 0 .. k {
-		h_suh_a[i] = if (i & 1) == 0 { q4gemv_w95_f32_to_f16(1.0) } else { q4gemv_w95_f32_to_f16(-1.0) }
-		h_suh_b[i] = if (i & 2) == 0 { q4gemv_w95_f32_to_f16(1.0) } else { q4gemv_w95_f32_to_f16(-1.0) }
+		h_suh_a[i] = if (i & 1) == 0 {
+			q4gemv_w95_f32_to_f16(1.0)
+		} else {
+			q4gemv_w95_f32_to_f16(-1.0)
+		}
+		h_suh_b[i] = if (i & 2) == 0 {
+			q4gemv_w95_f32_to_f16(1.0)
+		} else {
+			q4gemv_w95_f32_to_f16(-1.0)
+		}
 	}
 	mut h_svh_a := []u16{len: n_a}
 	for i in 0 .. n_a {
-		h_svh_a[i] = if (i & 1) == 0 { q4gemv_w95_f32_to_f16(0.5) } else { q4gemv_w95_f32_to_f16(-0.5) }
+		h_svh_a[i] = if (i & 1) == 0 {
+			q4gemv_w95_f32_to_f16(0.5)
+		} else {
+			q4gemv_w95_f32_to_f16(-0.5)
+		}
 	}
 	mut h_svh_b := []u16{len: n_b}
 	for i in 0 .. n_b {
-		h_svh_b[i] = if (i & 2) == 0 { q4gemv_w95_f32_to_f16(0.5) } else { q4gemv_w95_f32_to_f16(-0.5) }
+		h_svh_b[i] = if (i & 2) == 0 {
+			q4gemv_w95_f32_to_f16(0.5)
+		} else {
+			q4gemv_w95_f32_to_f16(-0.5)
+		}
 	}
 	mut h_wda := []u16{len: n_da * k}
 	mut h_wdb := []u16{len: n_db * k}
@@ -684,8 +706,7 @@ fn test_gpu_gemv_exl3_had_dual_ab_gdn_prod_shape_parity() {
 			assert memcpy_sync(d_yda, pda.data, u64(pda.len) * 2, cuda_memcpy_host_to_device) == 0
 			assert memcpy_sync(d_ydb, pdb.data, u64(pdb.len) * 2, cuda_memcpy_host_to_device) == 0
 
-			rc := gemv_exl3_had_dual_ab(
-				d_x,
+			rc := gemv_exl3_had_dual_ab(d_x,
 				d_ta, d_suh_a, d_svh_a, d_ya, i32(n_a), i32(bpw),
 				d_tb, d_suh_b, d_svh_b, d_yb, i32(n_b), i32(bpw),
 				d_wda, d_yda, i32(n_da),
@@ -776,7 +797,11 @@ fn test_gpu_gemv_exl3_had_outproj_prod_shape_parity() {
 	}
 	mut h_svh := []u16{len: n}
 	for i in 0 .. n {
-		h_svh[i] = if (i & 1) == 0 { q4gemv_w95_f32_to_f16(0.5) } else { q4gemv_w95_f32_to_f16(-0.5) }
+		h_svh[i] = if (i & 1) == 0 {
+			q4gemv_w95_f32_to_f16(0.5)
+		} else {
+			q4gemv_w95_f32_to_f16(-0.5)
+		}
 	}
 
 	d_x := malloc_device(u64(h_x.len) * 2) or { panic(err) }
@@ -1147,7 +1172,10 @@ fn test_gpu_fc_bf16_fp8_quant_gemv_and_exl3_banded() {
 		free_device(d_y_band)
 	}
 	assert gemv_exl3_had(d_ex, d_tr, d_suh, d_svh, d_wx, d_y_full, 1, i32(ek), i32(en), bpw, cb, stream) == 0
-	gemv_exl3_had_banded(d_ex, d_tr, d_suh, d_svh, d_wx, d_y_band, 1, i32(ek), i32(en), band0_end, band1_start, band1_end, bpw, cb, 0, stream) or { assert false, '${err}'; return }
+	gemv_exl3_had_banded(d_ex, d_tr, d_suh, d_svh, d_wx, d_y_band, 1, i32(ek), i32(en), band0_end, band1_start, band1_end, bpw, cb, 0, stream) or {
+		assert false, '${err}'
+		return
+	}
 	assert stream_synchronize(stream) == 0
 	mut h_y_full := []u16{len: en}
 	mut h_y_band := []u16{len: 256}

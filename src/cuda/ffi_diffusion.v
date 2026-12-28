@@ -125,25 +125,25 @@ pub fn diff_gated_residual_bf16(residual voidptr, x voidptr, gate voidptr, out v
 }
 
 // diff_mrope_3d_bf16 applies 3D multi-axis rotary positional embeddings in-place on BF16 Q/K vectors.
-pub fn diff_mrope_3d_bf16(qk voidptr, pos_3d &int, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, theta f32, stream Stream) int {
+pub fn diff_mrope_3d_bf16(qk voidptr, pos_3d &i32, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, theta f32, stream Stream) int {
 	return C.es_diff_mrope_3d_bf16(qk, pos_3d, seq_len, num_heads, head_dim, dim0, dim1,
 		dim2, theta, stream)
 }
 
 // diff_mrope_4d_bf16 applies 4D multi-axis rotary positional embeddings in-place on BF16 Q/K vectors.
-pub fn diff_mrope_4d_bf16(qk voidptr, pos_4d &int, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, dim3 int, theta f32, stream Stream) int {
+pub fn diff_mrope_4d_bf16(qk voidptr, pos_4d &i32, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, dim3 int, theta f32, stream Stream) int {
 	return C.es_diff_mrope_4d_bf16(qk, pos_4d, seq_len, num_heads, head_dim, dim0, dim1,
 		dim2, dim3, theta, stream)
 }
 
 // diff_mrope_3d_interleaved_bf16 applies 3D interleaved-pair rotary positional embeddings (Flux convention).
-pub fn diff_mrope_3d_interleaved_bf16(qk voidptr, pos_3d &int, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, theta f32, stream Stream) int {
+pub fn diff_mrope_3d_interleaved_bf16(qk voidptr, pos_3d &i32, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, theta f32, stream Stream) int {
 	return C.es_diff_mrope_3d_interleaved_bf16(qk, pos_3d, seq_len, num_heads, head_dim,
 		dim0, dim1, dim2, theta, stream)
 }
 
 // diff_mrope_4d_interleaved_bf16 applies 4D interleaved-pair rotary positional embeddings (Flux.3 convention).
-pub fn diff_mrope_4d_interleaved_bf16(qk voidptr, pos_4d &int, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, dim3 int, theta f32, stream Stream) int {
+pub fn diff_mrope_4d_interleaved_bf16(qk voidptr, pos_4d &i32, seq_len int, num_heads int, head_dim int, dim0 int, dim1 int, dim2 int, dim3 int, theta f32, stream Stream) int {
 	return C.es_diff_mrope_4d_interleaved_bf16(qk, pos_4d, seq_len, num_heads, head_dim,
 		dim0, dim1, dim2, dim3, theta, stream)
 }
@@ -177,12 +177,12 @@ pub fn diff_dpmpp_2m_step_f32(x &f32, d_cur &f32, d_prev &f32, out &f32, n i64, 
 }
 
 // diff_check_finite_bf16 counts NaN/Inf elements in a BF16 device buffer and writes the count to d_nonfinite_count.
-pub fn diff_check_finite_bf16(x voidptr, n i64, d_nonfinite_count &int, stream Stream) int {
+pub fn diff_check_finite_bf16(x voidptr, n i64, d_nonfinite_count &i32, stream Stream) int {
 	return C.es_diff_check_finite_bf16(x, n, d_nonfinite_count, stream)
 }
 
 // diff_check_finite_bf16_accum atomically adds the NaN/Inf count of x[0..n) to d_nonfinite_count without clearing it.
-pub fn diff_check_finite_bf16_accum(x voidptr, n i64, d_nonfinite_count &int, stream Stream) int {
+pub fn diff_check_finite_bf16_accum(x voidptr, n i64, d_nonfinite_count &i32, stream Stream) int {
 	return C.es_diff_check_finite_bf16_accum(x, n, d_nonfinite_count, stream)
 }
 
@@ -264,7 +264,7 @@ pub fn diff_sinusoidal_embed_bf16(t_val f32, out voidptr, dim int, max_period f3
 }
 
 // diff_embed_lookup_bf16 gathers BF16 token embeddings with zero-emission bounds checking.
-pub fn diff_embed_lookup_bf16(d_token_ids &int, embed_w voidptr, out voidptr, seq_len int, hidden_dim int, vocab_size int, stream Stream) int {
+pub fn diff_embed_lookup_bf16(d_token_ids &i32, embed_w voidptr, out voidptr, seq_len int, hidden_dim int, vocab_size int, stream Stream) int {
 	return C.es_diff_embed_lookup_bf16(d_token_ids, embed_w, out, seq_len, hidden_dim,
 		vocab_size, stream)
 }

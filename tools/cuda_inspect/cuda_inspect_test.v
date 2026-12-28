@@ -76,3 +76,39 @@ fn test_barrier_fallback_from_sass_and_eiattr() {
 fn test_sass_detectors_and_selftest() {
 	assert run_self_test() == 0
 }
+
+fn test_stack_and_sw_fp16_are_errors_and_phase_smem_hazard() {
+	res_stack := 'arch = sm_120a\nFunction k_hot_spill:\n  REG:64 STACK:16 SHARED:0 LOCAL:0\n'
+	rep_stack := analyze_streams('test', 'sm_120a', ElfBinaryInfo{ valid_elf64: true },
+		feed_all_res(res_stack, 'sm_120a'), ElfMetaState{}, SassParseState{}) or {
+		panic(err.msg())
+	}
+	assert rep_stack.error_count == 1
+	assert rep_stack.kernels[0].findings[0].severity == 'ERROR'
+
+	res_probe := 'arch = sm_120a\nFunction _Z32es_zero_stack_spill_probe_kernelPii:\n  REG:64 STACK:8 SHARED:0 LOCAL:0\n'
+	rep_probe := analyze_streams('test', 'sm_120a', ElfBinaryInfo{ valid_elf64: true },
+		feed_all_res(res_probe, 'sm_120a'), ElfMetaState{}, SassParseState{}) or {
+		panic(err.msg())
+	}
+	assert rep_probe.error_count == 0
+
+	res_fp16 := 'arch = sm_120a\nFunction k_sw_fp16:\n  REG:32 STACK:0 SHARED:0 LOCAL:0\n'
+	sass_fp16 := 'arch = sm_120a\nFunction : k_sw_fp16\n/*0010*/ LOP3.LUT R2, R1, 0x7c00, RZ, 0xc0 ;\n/*0020*/ LOP3.LUT R3, R1, 0x03ff, RZ, 0xc0 ;\n'
+	rep_fp16 := analyze_streams('test', 'sm_120a', ElfBinaryInfo{ valid_elf64: true },
+		feed_all_res(res_fp16, 'sm_120a'), ElfMetaState{}, feed_all_sass(sass_fp16, 'sm_120a')) or {
+		panic(err.msg())
+	}
+	assert rep_fp16.error_count == 1
+	assert rep_fp16.kernels[0].findings[0].code == 'SW_FP16_BIT_LOOP'
+	assert rep_fp16.kernels[0].findings[0].severity == 'ERROR'
+
+	// Phase-ordered SMEM hazard: barrier in phase 1 must NOT hide unguarded STS->LDS in phase 2.
+	res_ph := 'arch = sm_120a\nFunction k_phase:\n  REG:32 STACK:0 SHARED:1024 LOCAL:0\n'
+	sass_ph := 'arch = sm_120a\nFunction : k_phase\n/*0010*/ STS.128 [R0], R4 ;\n/*0020*/ BAR.SYNC 0x0 ;\n/*0030*/ LDS.128 R8, [R0] ;\n/*0040*/ STS.128 [R0], R8 ;\n/*0050*/ LDS.128 R12, [R0] ;\n'
+	rep_ph := analyze_streams('test', 'sm_120a', ElfBinaryInfo{ valid_elf64: true },
+		feed_all_res(res_ph, 'sm_120a'), ElfMetaState{}, feed_all_sass(sass_ph, 'sm_120a')) or {
+		panic(err.msg())
+	}
+	assert has_finding(rep_ph.kernels[0], 'UNGUARDED_SMEM_HAZARD')
+}

@@ -37,7 +37,12 @@ void pack_q3_group(const int8_t* w32, uint32_t* out3) {
 }
 
 void test_shortk_subwarp(const TestArgs& args, int& fails) {
-    struct Case { const char* name; int32_t bsz; int32_t n_out; int32_t n_in; };
+    struct Case {
+        const char* name;
+        int32_t bsz;
+        int32_t n_out;
+        int32_t n_in;
+    };
     const Case cases[] = {
         {"shortk_subwarp_b1_4096x128", 1, 4096, 128},
         {"shortk_subwarp_b4_4096x256", 4, 4096, 256},
@@ -92,7 +97,12 @@ void test_shortk_subwarp(const TestArgs& args, int& fails) {
 }
 
 void test_q4_soa_dp4a(const TestArgs& args, int& fails) {
-    struct Case { const char* name; int32_t bsz; int32_t n_out; int32_t n_in; };
+    struct Case {
+        const char* name;
+        int32_t bsz;
+        int32_t n_out;
+        int32_t n_in;
+    };
     const Case cases[] = {
         {"q4_soa_dp4a_b1_4096x4096", 1, 4096, 4096},
         {"q4_soa_dp4a_b4_1024x2048", 4, 1024, 2048},

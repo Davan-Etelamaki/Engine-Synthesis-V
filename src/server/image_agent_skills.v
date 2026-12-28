@@ -6,6 +6,7 @@ module server
 import json2
 import net.http
 import os
+import substrate
 import sync
 import time
 
@@ -80,7 +81,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'lora_controlnet_arch_match'
 			title:   'LoRA and ControlNet Arch Match'
 			summary: 'Verify active_arch from list_assets before selecting LoRAs, ControlNets, or model parameters.'
-			body:    '1. Call list_assets before recommending or applying models, LoRAs, or ControlNets.\n2. Only pair LoRAs and ControlNets whose architecture matches active_arch.\n3. Omit steps/cfg_scale in run_diffusion_edit to use calibrated model defaults, especially for distilled/turbo models; pass arch-matching loras directly in run_diffusion_edit.\n4. Use run_preprocessor_preview to inspect edge/depth/pose maps. Note that control_studio(action="set_controlnet", ...) only updates the browser Studio UI controls for interactive generation and does NOT attach a ControlNet to server-side run_diffusion_edit passes.'
+			body:    '1. Call list_assets before recommending or applying models, LoRAs, or ControlNets.\n2. Only pair LoRAs and ControlNets whose architecture matches active_arch.\n3. Omit steps/cfg_scale in run_diffusion_edit to use calibrated model defaults, especially for distilled/turbo models; pass arch-matching loras directly in run_diffusion_edit.\n4. Use run_preprocessor_preview to inspect edge/depth/pose maps. Note that control_studio(action="set_controlnet", ...) updates both browser Studio UI controls and session overrides consumed by subsequent run_diffusion_edit calls unless overridden by explicit controlnets.'
 			tags:    ['lora', 'controlnet', 'arch', 'assets']
 			source:  'base'
 		},
@@ -348,7 +349,10 @@ fn parse_skills_json_array(raw string, forced_source string) []ImageAgentSkill {
 		if item !is map[string]json2.Any {
 			continue
 		}
-		sk := parse_agent_skill_map(item.as_map(), forced_source) or { continue }
+		sk := parse_agent_skill_map(item.as_map(), forced_source) or {
+			eprintln('[image-agent-skills] warn=invalid_skill_entry err=${err.msg()}')
+			continue
+		}
 		if is_base_agent_skill_id(sk.id) {
 			continue
 		}
@@ -373,6 +377,13 @@ fn load_server_agent_skills_unlocked() []ImageAgentSkill {
 	path := agent_skills_store_path()
 	if !os.is_file(path) {
 		return []ImageAgentSkill{}
+	}
+	expected_dir_sha := os.getenv('ES_AGENT_SKILLS_DIR_SHA256').trim_space()
+	if expected_dir_sha.len > 0 {
+		substrate.verify_dir_sha256_manifest(os.dir(path), expected_dir_sha) or {
+			eprintln('[image-agent-skills] err=dir_integrity_failed')
+			return []ImageAgentSkill{}
+		}
 	}
 	if os.file_size(path) > image_agent_max_skills_file_bytes {
 		return []ImageAgentSkill{}
@@ -690,19 +701,11 @@ fn exec_agent_skill_tool(mut s ImageAgentSession, tool_name string, args_map map
 				}
 			}
 			if scope == 'server' {
-				save_server_agent_skill(sk) or {
-					detail := sanitize_agent_error_detail(err.msg(), 'skill save failed')
-					return ImageAgentToolOutcome{
-						ok:          false
-						error_code:  'skill_save_failed'
-						result_json: '{"ok":false,"error_code":"skill_save_failed","reason":${jstr(detail)}}'
-						summary:     'Failed to save server skill ${sk.id}: ${detail}'
-					}
-				}
 				return ImageAgentToolOutcome{
-					ok:          true
-					result_json: '{"ok":true,"scope":"server","skill":${image_agent_skill_to_json(sk)}}'
-					summary:     'Saved server skill ${sk.id}'
+					ok:          false
+					error_code:  'forbidden_skill_scope'
+					result_json: '{"ok":false,"error_code":"forbidden_skill_scope","scope":"server","reason":"server-scoped skill writes require the admin HTTP API"}'
+					summary:     'Server skill writes require admin HTTP API; use scope="session"'
 				}
 			}
 			s.mu.@lock()
@@ -775,25 +778,11 @@ fn exec_agent_skill_tool(mut s ImageAgentSession, tool_name string, args_map map
 				}
 			}
 			if scope == 'server' {
-				delete_server_agent_skill(id) or {
-					msg := err.msg()
-					code := if msg.contains('not found') {
-						'skill_not_found'
-					} else {
-						'skill_delete_failed'
-					}
-					detail := sanitize_agent_error_detail(msg, code)
-					return ImageAgentToolOutcome{
-						ok:          false
-						error_code:  code
-						result_json: '{"ok":false,"error_code":${jstr(code)},"id":${jstr(id)},"reason":${jstr(detail)}}'
-						summary:     'Failed to delete server skill ${id}: ${detail}'
-					}
-				}
 				return ImageAgentToolOutcome{
-					ok:          true
-					result_json: '{"ok":true,"scope":"server","deleted":true,"id":${jstr(id)}}'
-					summary:     'Deleted server skill ${id}'
+					ok:          false
+					error_code:  'forbidden_skill_scope'
+					result_json: '{"ok":false,"error_code":"forbidden_skill_scope","scope":"server","reason":"server-scoped skill deletes require the admin HTTP API"}'
+					summary:     'Server skill deletes require admin HTTP API; use scope="session"'
 				}
 			}
 			s.mu.@lock()

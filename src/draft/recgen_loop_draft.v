@@ -308,7 +308,7 @@ pub fn (mut t UpdateNormTracker) apply_interpass_update_norm(pass_idx int, recur
 	cap_h := if t.max_history > 0 { t.max_history } else { update_norm_max_history }
 	if t.history.len >= cap_h {
 		drop := t.history.len - cap_h + 1
-		t.history = t.history[drop..].clone()
+		t.history.delete_many(0, drop)
 	}
 	t.history << UpdateNormStep{
 		pass_idx:          pass_idx

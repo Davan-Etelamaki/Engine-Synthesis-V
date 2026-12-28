@@ -67,4 +67,19 @@ fn test_read_q4bin_tensor_o_direct_round_trip() {
 	manifest := open_q4bin_image(p_rt) or { panic(err) }
 	got := read_q4bin_tensor_o_direct(manifest, 'layer.0.weight') or { panic(err) }
 	assert got == payload
+
+	// Mode must be 0600 with zero leftover .tmp files, and symlink must be rejected.
+	st := os.stat(p_rt) or { panic(err) }
+	assert (st.mode & 0o777) == 0o600, 'expected mode 0600, got 0o${st.mode & 0o777:o}'
+	p_sym := os.join_path(os.temp_dir(), 'es_q4bin_sym_${pid}.q4bin')
+	defer {
+		os.rm(p_sym) or {}
+	}
+	os.symlink(p_rt, p_sym) or { panic(err) }
+	mut sym_err := false
+	_ = open_q4bin_image(p_sym) or {
+		sym_err = true
+		Q4BinManifest{}
+	}
+	assert sym_err, 'expected O_NOFOLLOW to reject symlink in open_q4bin_image'
 }

@@ -13,6 +13,25 @@ $if cuda ? {
 	fn C.cudaDeviceSynchronize() int
 }
 
+fn C.es_stream_graph_pin_begin(stream voidptr) int
+fn C.es_stream_graph_pin_end(stream voidptr) int
+
+pub fn stream_graph_pin_begin(stream Stream) int {
+	$if cuda ? {
+		return C.es_stream_graph_pin_begin(stream)
+	}
+	_ = stream
+	return 0
+}
+
+pub fn stream_graph_pin_end(stream Stream) int {
+	$if cuda ? {
+		return C.es_stream_graph_pin_end(stream)
+	}
+	_ = stream
+	return 0
+}
+
 pub fn device_synchronize() int {
 	$if cuda ? {
 		return C.cudaDeviceSynchronize()
@@ -133,6 +152,13 @@ pub:
 	loopcd_ref             int    // loop-CD reference pass index
 	loop_recur_gate        f32    // loop-CD recurrence gate (exact float bits in key)
 	loop_cd_enabled        bool   // true = loop-CD active inside graph
+	lm_head_screen         bool   // true = LM head screening active inside graph
+	moe_conf_topk          bool   // true = MoE confidence top-k pruning active
+	moe_conf_thresh        f32    // MoE confidence threshold (exact float bits in key)
+	moe_budget_tokens      int    // >0 when MoE token budget cap active
+	aqua_active            bool   // true = Aqua attention/path active inside graph
+	sgf_active             bool   // true = SGF gating/path active inside graph
+	lora_id                string // active LoRA adapter identity (collision-free key)
 }
 
 pub fn (k GraphBucketKey) str_key() string {
@@ -188,6 +214,13 @@ pub fn (k GraphBucketKey) str_key() string {
 	if math.f32_bits(k.loopcd_omega) != 0 { base += ':lo${math.f32_bits(k.loopcd_omega):x}' }
 	if k.loopcd_ref != 0 { base += ':lr${k.loopcd_ref}' }
 	if math.f32_bits(k.loop_recur_gate) != 0 { base += ':lrg${math.f32_bits(k.loop_recur_gate):x}' }
+	if k.lm_head_screen { base += ':lhs' }
+	if k.moe_conf_topk { base += ':mct' }
+	if math.f32_bits(k.moe_conf_thresh) != 0 { base += ':mth${math.f32_bits(k.moe_conf_thresh):x}' }
+	if k.moe_budget_tokens > 0 { base += ':mbt${k.moe_budget_tokens}' }
+	if k.aqua_active { base += ':aq' }
+	if k.sgf_active { base += ':sgf' }
+	if k.lora_id.len > 0 { base += ':lid_${k.lora_id}' }
 	return base
 }
 
@@ -241,6 +274,13 @@ pub fn (k GraphBucketKey) shape_key() string {
 	if math.f32_bits(k.loopcd_omega) != 0 { base += ':lo${math.f32_bits(k.loopcd_omega):x}' }
 	if k.loopcd_ref != 0 { base += ':lr${k.loopcd_ref}' }
 	if math.f32_bits(k.loop_recur_gate) != 0 { base += ':lrg${math.f32_bits(k.loop_recur_gate):x}' }
+	if k.lm_head_screen { base += ':lhs' }
+	if k.moe_conf_topk { base += ':mct' }
+	if math.f32_bits(k.moe_conf_thresh) != 0 { base += ':mth${math.f32_bits(k.moe_conf_thresh):x}' }
+	if k.moe_budget_tokens > 0 { base += ':mbt${k.moe_budget_tokens}' }
+	if k.aqua_active { base += ':aq' }
+	if k.sgf_active { base += ':sgf' }
+	if k.lora_id.len > 0 { base += ':lid_${k.lora_id}' }
 	return base
 }
 
@@ -265,6 +305,8 @@ pub mut:
 	last_slot_hash  u64
 	last_md_bsz     int
 	last_bt_dst_ptr u64
+	pin_held        bool
+	pin_stream      Stream
 }
 
 pub struct GraphBucketRunner {
@@ -280,6 +322,8 @@ pub mut:
 	sightings             map[string]int
 	capture_mu            &sync.Mutex = sync.new_mutex()
 	capture_locked        bool
+	active_capture_pin_held   bool
+	active_capture_pin_stream Stream
 	cooldown_until_ms     i64
 	capture_fail_count    int
 	graph_pool                  MemPool
@@ -363,6 +407,29 @@ fn log_cuda_rc(op string, rc int) {
 	}
 }
 
+fn graph_entry_pin_end(mut entry GraphBucketEntry) {
+	$if cuda ? {
+		if entry.pin_held {
+			s := entry.pin_stream
+			entry.pin_held = false
+			entry.pin_stream = unsafe { nil }
+			log_cuda_rc('stream_graph_pin_end(entry)', stream_graph_pin_end(s))
+		}
+	}
+	_ = entry
+}
+
+fn (mut r GraphBucketRunner) release_active_capture_pin() {
+	$if cuda ? {
+		if r.active_capture_pin_held {
+			s := r.active_capture_pin_stream
+			r.active_capture_pin_held = false
+			r.active_capture_pin_stream = unsafe { nil }
+			log_cuda_rc('stream_graph_pin_end(capture)', stream_graph_pin_end(s))
+		}
+	}
+}
+
 fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 	$if cuda ? {
 		r.sync_aux_and_dma_streams()
@@ -380,6 +447,7 @@ fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
 			C.cudaGraphDestroy(ev.graph)
 			ev.graph = unsafe { nil }
 		}
+		graph_entry_pin_end(mut ev)
 	}
 	if ev.desc.d_cache_seqlens != unsafe { nil } {
 		free_device(ev.desc.d_cache_seqlens)
@@ -651,10 +719,21 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 			C.cudaGraphDestroy(entry.graph)
 		}
 		entry.graph = unsafe { nil }
+		if entry.exec == unsafe { nil } {
+			graph_entry_pin_end(mut entry)
+		}
 	}
 	$if cuda ? {
+		rc_pin := stream_graph_pin_begin(stream)
+		if rc_pin == 0 {
+			r.active_capture_pin_held = true
+			r.active_capture_pin_stream = stream
+		} else {
+			log_cuda_rc('begin_capture(${key.str_key()}) pin_begin', rc_pin)
+		}
 		rc := C.cudaStreamBeginCapture(stream, cuda_stream_capture_mode_relaxed)
 		if rc != 0 {
+			r.release_active_capture_pin()
 			last_err := C.cudaGetLastError()
 			if last_err != 0 && last_err != rc {
 				eprintln('[cuda.graph] begin_capture(${key.str_key()}) cleared sticky error: rc=${last_err}')
@@ -697,6 +776,7 @@ pub fn (mut r GraphBucketRunner) evict_other_graphs(keep_key GraphBucketKey) int
 
 pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey, stream Stream) ! {
 	defer {
+		r.release_active_capture_pin()
 		if r.capture_locked && r.capture_mu != unsafe { nil } {
 			r.capture_locked = false
 			r.capture_mu.unlock()
@@ -767,11 +847,22 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 				}
 				C.cudaGraphDestroy(gr)
 				entry.captured = false
+				if entry.exec == unsafe { nil } {
+					graph_entry_pin_end(mut entry)
+				}
 				return error('cudaGraphInstantiate(${key.str_key()}) failed: rc=${rc_inst}')
 			}
 			entry.graph = gr
 			entry.exec = ex
 			log_cuda_rc('graph_upload(${key.str_key()}.instantiate)', graph_upload(ex, stream))
+		}
+		// Transfer the in-flight capture pin onto entry, releasing any prior pin.
+		graph_entry_pin_end(mut entry)
+		if r.active_capture_pin_held {
+			entry.pin_held = true
+			entry.pin_stream = r.active_capture_pin_stream
+			r.active_capture_pin_held = false
+			r.active_capture_pin_stream = unsafe { nil }
 		}
 	}
 	_ = stream
@@ -806,6 +897,7 @@ pub fn (mut r GraphBucketRunner) update_or_instantiate_cpu(key GraphBucketKey, u
 
 pub fn (mut r GraphBucketRunner) abort_capture(stream Stream) {
 	defer {
+		r.release_active_capture_pin()
 		if r.capture_locked && r.capture_mu != unsafe { nil } {
 			r.capture_locked = false
 			r.capture_mu.unlock()
@@ -881,6 +973,7 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 				C.cudaGraphDestroy(entry.graph)
 				entry.graph = unsafe { nil }
 			}
+			graph_entry_pin_end(mut entry)
 		}
 		entry.captured = false
 	}
@@ -919,6 +1012,7 @@ pub fn (mut r GraphBucketRunner) destroy() {
 				C.cudaGraphDestroy(entry.graph)
 				entry.graph = unsafe { nil }
 			}
+			graph_entry_pin_end(mut entry)
 		}
 		if entry.desc.d_cache_seqlens != unsafe { nil } {
 			free_device(entry.desc.d_cache_seqlens)
@@ -934,6 +1028,7 @@ pub fn (mut r GraphBucketRunner) destroy() {
 		}
 		entry.captured = false
 	}
+	r.release_active_capture_pin()
 	r.entries.clear()
 	r.sightings.clear()
 	r.graph_guard_captured_keys.clear()

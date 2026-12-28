@@ -11,9 +11,10 @@ import sync
 @[heap]
 struct CjkHeadBlockCache {
 pub mut:
-	mu    sync.Mutex
-	ready bool
-	blk   cognition.CjkHeadBlock
+	mu          sync.Mutex
+	ready       bool
+	prompt_text string
+	blk         cognition.CjkHeadBlock
 }
 
 const model_cjk_head_block_cache = &CjkHeadBlockCache{}
@@ -24,13 +25,23 @@ pub fn set_cjk_head_block_vocab(vocab_strs []string) {
 	defer { c.mu.unlock() }
 	if vocab_strs.len == 0 {
 		c.ready = false
+		c.prompt_text = ''
 		c.blk = cognition.CjkHeadBlock{}
 		return
 	}
+	env_raw := os.getenv('HQ_HEAD_BLOCK').trim_space()
+	enabled := if env_raw.len > 0 { cognition.cjk_head_block_enabled_from_env() } else { true }
 	c.blk = cognition.build_cjk_head_block(vocab_strs, cognition.CjkHeadBlockConfig{
-		enabled: true
+		enabled: enabled
 	})
-	c.ready = true
+	c.ready = enabled
+}
+
+pub fn set_cjk_head_block_prompt(prompt_text string) {
+	mut c := unsafe { model_cjk_head_block_cache }
+	c.mu.@lock()
+	defer { c.mu.unlock() }
+	c.prompt_text = prompt_text
 }
 
 fn apply_cached_cjk_head_block_candidates(mut row []f32, cand_ids []u32) bool {
@@ -44,9 +55,25 @@ fn apply_cached_cjk_head_block_candidates(mut row []f32, cand_ids []u32) bool {
 		return false
 	}
 	blk := c.blk
+	prompt_text := c.prompt_text
 	c.mu.unlock()
-	if !blk.should_apply('') {
+	if prompt_text.len > 0 && cognition.text_contains_cjk(prompt_text) {
 		return false
+	}
+	if !blk.should_apply(prompt_text) {
+		return false
+	}
+	mut is_identity := row.len == blk.vocab_size
+	if is_identity {
+		for ci, tid in cand_ids {
+			if int(tid) != ci {
+				is_identity = false
+				break
+			}
+		}
+	}
+	if is_identity {
+		return blk.apply_cjk_mask_raw(row.data, row.len, prompt_text)
 	}
 	mut masked := false
 	for ci, tid in cand_ids {
@@ -57,6 +84,11 @@ fn apply_cached_cjk_head_block_candidates(mut row []f32, cand_ids []u32) bool {
 		}
 	}
 	return masked
+}
+
+pub fn (d &DFlashDrafter) resolve_eos_tokens(gen_config_eos []int, config_eos []int, vocab_strs []string) cognition.EosResolutionResult {
+	return cognition.resolve_eos_tokens_3tier(gen_config_eos, config_eos, vocab_strs,
+		d.cfg.vocab_size)
 }
 
 pub const dflash_max_batch = 8
@@ -386,6 +418,12 @@ pub fn (d &DFlashDrafter) validate_manifest_bindings() ! {
 	mut matched := map[string]bool{}
 	mut missing := []string{}
 	idx := d.manifest.tensor_index
+	if d.manifest.cfg.eos_token_id >= 0 {
+		eos_res := d.resolve_eos_tokens([d.manifest.cfg.eos_token_id], []int{}, []string{})
+		if eos_res.tier == 0 || eos_res.eos_ids.len == 0 {
+			missing << 'eos_token_id'
+		}
+	}
 	check_manifest_req(idx, 'fc', ['fc.weight', 'model.fc.weight'], mut matched, mut missing)
 	check_manifest_req(idx, 'hidden_norm', ['hidden_norm.weight', 'model.hidden_norm.weight'], mut matched, mut missing)
 	check_manifest_req(idx, 'norm', ['norm.weight', 'model.norm.weight'], mut matched, mut missing)
@@ -836,11 +874,16 @@ fn (mut d DFlashDrafter) reset_dflash2_slot_meta(slot int) {
 }
 
 pub fn (mut d DFlashDrafter) note_mid_vocab(slot int, tok u32) {
-	if slot < 0 {
+	max_slots := if d.ring_slots > 0 { d.ring_slots } else { 1024 }
+	if slot < 0 || slot >= max_slots {
 		return
 	}
 	for d.slot_mid_vocab_hits.len <= slot {
-		d.slot_mid_vocab_hits << 0
+		if d.slot_mid_vocab_hits.len < max_slots {
+			d.slot_mid_vocab_hits << 0
+		} else {
+			break
+		}
 	}
 	mut h := d.slot_mid_vocab_hits[slot]
 	if tok >= u32(dflash_banded_band0_end) && tok < u32(dflash_banded_band1_start) {
@@ -862,12 +905,19 @@ pub fn (d &DFlashDrafter) is_banded_lm_active(slot_ids []i32) bool {
 }
 
 fn (mut d DFlashDrafter) note_ring_append(slot int, start_pos int, n_new int) {
-	if slot < 0 || n_new <= 0 {
+	max_slots := if d.ring_slots > 0 { d.ring_slots } else { 1024 }
+	if slot < 0 || slot >= max_slots || n_new <= 0 {
 		return
 	}
 	for d.slot_valid_len.len <= slot {
-		d.slot_valid_len << 0
-		d.slot_ring_end << 0
+		if d.slot_valid_len.len < max_slots {
+			d.slot_valid_len << 0
+		} else {
+			break
+		}
+		if d.slot_ring_end.len < max_slots {
+			d.slot_ring_end << 0
+		}
 	}
 	cap := if d.ring_cap > 0 {
 		d.ring_cap

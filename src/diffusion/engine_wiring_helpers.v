@@ -121,3 +121,85 @@ pub fn (mut e DiffusionEngine) run_gpu_linear_and_denoise(layer_name string, x_b
 	}
 	return error('run_gpu_linear_and_denoise: no active GPU weights loaded')
 }
+
+// wire_qwen_runtime_pipeline constructs and registers a QwenImagePipeline with
+// optional LoRA stacks, ControlNet adapters, and shared embedding registry.
+fn wire_qwen_runtime_pipeline(mut eng DiffusionEngine, model_name string, arch DiffusionArch, te_cfg &QwenTextEncoderConfig, te_w QwenTextEncoderWeights, dit_cfg &QwenDitConfig, dit_w &QwenDitWeights, vae_cfg &QwenVaeConfig, vae_w &QwenVaeWeights, loras map[string]map[string][]RuntimeLoraLayer, adapters []ControlAdapter, emb_reg EmbeddingRegistry) ! {
+	te := new_qwen_text_encoder(te_cfg, te_w)!
+	dit := new_qwen21_dit(dit_cfg, dit_w)!
+	vae := new_qwen21_vae(vae_cfg, vae_w, 512, 64, .cosine, false)!
+	mut pipe := new_qwen_image_pipeline(arch, te, dit, vae, &eng.residency, true)!
+	pipe.set_embedding_registry(emb_reg)
+	for lname, lmap in loras {
+		pipe.register_lora(lname, lmap)!
+	}
+	for ad in adapters {
+		pipe.register_control_adapter(ad)!
+	}
+	if loras.len == 0 && adapters.len == 0 {
+		eng.register_pipeline_components(model_name, arch, pipe.text_encoder, pipe.dit, pipe.vae)!
+		return
+	}
+	gen_fn := fn [mut pipe] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
+		_ = control_maps
+		if plan.stages.len == 0 {
+			return error('qwen workflow plan has no stages')
+		}
+		target_st := plan.stages[plan.stages.len - 1]
+		base_req := ImageGenRequest{
+			model:              plan.model
+			prompt:             plan.prompt
+			negative_prompt:    plan.negative_prompt
+			width:              target_st.width
+			height:             target_st.height
+			steps:              target_st.steps
+			cfg_scale:          target_st.cfg_scale
+			sampler:            target_st.sampler
+			scheduler:          target_st.scheduler
+			seed:               seed
+			output_format:      plan.output_format
+			output_compression: plan.output_compression
+			background:         plan.background
+			loras:              plan.loras.clone()
+			embeddings:         plan.embeddings.clone()
+			stages:             plan.stages.clone()
+			guidance_mode:      plan.guidance_mode
+			rescale_phi:        plan.rescale_phi
+			clip_skip:          plan.clip_skip
+			cache_mode:         plan.cache_mode
+			attn_backend:       plan.attn_backend
+		}
+		imgs := if src := init_image {
+			if plan.stages.len > 1 {
+				return error('qwen pipeline edit does not support multi-stage workflow (${plan.stages.len} stages)')
+			}
+			src_enc := encode_image(src.pixels, src.width, src.height, src.channels, .png,
+				90, seed)!
+			mask_b64 := if m := mask {
+				encode_data_uri(encode_image(m.pixels, m.width, m.height, m.channels, .png,
+					90, seed)!.data, 'image/png')
+			} else {
+				''
+			}
+			edit_req := ImageEditRequest{
+				base:         base_req
+				image_b64:    encode_data_uri(src_enc.data, 'image/png')
+				mask_b64:     mask_b64
+				strength:     strength
+				mask_feather: mask_feather
+			}
+			pipe.edit(&edit_req)!
+		} else {
+			pipe.generate(&base_req)!
+		}
+		if imgs.len == 0 {
+			return error('qwen pipeline returned no images')
+		}
+		return imgs[0]
+	}
+	eng.register_backend(model_name, RegisteredBackend{
+		arch:        arch
+		name:        model_name
+		generate_fn: gen_fn
+	})!
+}

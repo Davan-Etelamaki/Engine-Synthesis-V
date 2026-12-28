@@ -850,24 +850,25 @@ fn test_agent_sse_tool_call_assembly_guards_concat_and_collisions() {
 	mut tc_builders := map[int]AgentToolCallBuilder{}
 	mut slot_redirects := map[int]int{}
 	mut fr := []string{}
+	mut em := [false]
 
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 	// Missing index + distinct id must start a new slot instead of overwriting slot 0.
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 	// Colliding index:0 + distinct id must also allocate a fresh slot.
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 	// Repeated full name on an existing slot must not double the name, while args still append.
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 
 	assert tc_builders.len == 4
 	assert tc_builders[0].id == 'c_old'
@@ -1133,12 +1134,13 @@ fn test_agent_audit_ab_regressions() {
 	mut tcb := map[int]AgentToolCallBuilder{}
 	mut redir := map[int]int{}
 	mut fr := []string{}
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_assets","arguments":"{}"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"S1\\"}"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
+	mut em := [false]
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_assets","arguments":"{}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"S1\\"}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut em, mut srv) or { false }
 	assert tcb.len == 2
 	assert tcb[0].args == '{}'
 	assert tcb[1].id == 'c2'

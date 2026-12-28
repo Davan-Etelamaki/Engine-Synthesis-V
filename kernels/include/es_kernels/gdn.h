@@ -911,6 +911,27 @@ es_status_t es_gdn_step_v2_fp8s_state_fused_norm_had(
     uint64_t fp32_mask,
     es_stream_t stream);
 
+/* 2x-SM split ping-pong GDN B=2 recurrent decode launcher (stream-keyed done flags). */
+es_status_t es_gdn_pingpong_b2_f32(
+    const float* src_m0,
+    float* dst_m1,
+    float* dst_m2,
+    const float* q0,
+    const float* k0,
+    const float* v0,
+    const float* q1,
+    const float* k1,
+    const float* v1,
+    const float* decay0,
+    const float* beta0,
+    const float* decay1,
+    const float* beta1,
+    float* out_y0,
+    float* out_y1,
+    int32_t num_heads,
+    int32_t dim,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -329,11 +329,15 @@ static bool test_photon_lse_hier_attn() {
 
     double max_out_err = 0.0;
     for (size_t i = 0; i < h_out.size(); ++i) {
-        max_out_err = std::max(max_out_err, std::fabs((double)__half2float(h_out[i]) - out_ref[i]));
+        double g = (double)__half2float(h_out[i]);
+        double d = (!std::isfinite(g) || !std::isfinite(out_ref[i])) ? INFINITY : std::fabs(g - out_ref[i]);
+        if (!(d <= max_out_err)) max_out_err = d;
     }
     double max_lse_err = 0.0;
     for (int32_t qh = 0; qh < num_q_heads; ++qh) {
-        max_lse_err = std::max(max_lse_err, std::fabs((double)h_lse[qh] - lse_ref[qh]));
+        double g = (double)h_lse[qh];
+        double d = (!std::isfinite(g) || !std::isfinite(lse_ref[qh])) ? INFINITY : std::fabs(g - lse_ref[qh]);
+        if (!(d <= max_lse_err)) max_lse_err = d;
     }
 
     // Sabotage check on uniform-only chunk (chunk 1) to isolate partition-function error
@@ -363,9 +367,19 @@ static bool test_photon_lse_hier_attn() {
                 max_out_err, max_lse_err, c1_lse_err, sab_lse_err);
     ok = ok && (max_out_err < 2e-3) && (max_lse_err < 5e-3) && (c1_lse_err < 5e-3) && (sab_lse_err > 2.0);
 
-    cudaFree(d_q_probe); cudaFree(d_q); cudaFree(d_k_pre); cudaFree(d_v_pre);
-    cudaFree(d_k_tail); cudaFree(d_v_tail); cudaFree(d_k_c); cudaFree(d_v_c);
-    cudaFree(d_log_meff); cudaFree(d_out); cudaFree(d_out_sab); cudaFree(d_lse); cudaFree(d_lse_sab);
+    cudaFree(d_q_probe);
+    cudaFree(d_q);
+    cudaFree(d_k_pre);
+    cudaFree(d_v_pre);
+    cudaFree(d_k_tail);
+    cudaFree(d_v_tail);
+    cudaFree(d_k_c);
+    cudaFree(d_v_c);
+    cudaFree(d_log_meff);
+    cudaFree(d_out);
+    cudaFree(d_out_sab);
+    cudaFree(d_lse);
+    cudaFree(d_lse_sab);
     std::printf("[photon_lse_hier] %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -454,18 +468,32 @@ static bool test_photon_inclusion_exclusion() {
 
     double max_err = 0.0, max_lse_err = 0.0, sab_lse_err = 0.0;
     for (size_t i = 0; i < h_o_tot.size(); ++i) {
-        max_err = std::max(max_err, std::fabs((double)__half2float(h_o_tot[i]) - out_ref[i]));
+        double g = (double)__half2float(h_o_tot[i]);
+        double d = (!std::isfinite(g) || !std::isfinite(out_ref[i])) ? INFINITY : std::fabs(g - out_ref[i]);
+        if (!(d <= max_err)) max_err = d;
     }
     for (int32_t qh = 0; qh < num_q_heads; ++qh) {
-        max_lse_err = std::max(max_lse_err, std::fabs((double)h_lse_tot[qh] - lse_ref[qh]));
-        sab_lse_err = std::max(sab_lse_err, std::fabs((double)h_lse_sab[qh] - lse_ref[qh]));
+        double gl = (double)h_lse_tot[qh];
+        double dl = (!std::isfinite(gl) || !std::isfinite(lse_ref[qh])) ? INFINITY : std::fabs(gl - lse_ref[qh]);
+        if (!(dl <= max_lse_err)) max_lse_err = dl;
+        double gs = (double)h_lse_sab[qh];
+        double ds = (!std::isfinite(gs) || !std::isfinite(lse_ref[qh])) ? INFINITY : std::fabs(gs - lse_ref[qh]);
+        if (!(ds <= sab_lse_err)) sab_lse_err = ds;
     }
     std::printf("  full-promotion max_out_err = %.6e (< 2e-3), max_lse_err = %.6e, sabotage_doublecount_lse_err = %.6e\n",
                 max_err, max_lse_err, sab_lse_err);
     bool ok = (max_err < 2e-3) && (max_lse_err < 5e-3) && (sab_lse_err > 0.5);
 
-    cudaFree(d_q); cudaFree(d_k_fine); cudaFree(d_v_fine); cudaFree(d_k_c); cudaFree(d_v_c);
-    cudaFree(d_log_meff); cudaFree(d_o_tot); cudaFree(d_o_sab); cudaFree(d_lse_tot); cudaFree(d_lse_sab);
+    cudaFree(d_q);
+    cudaFree(d_k_fine);
+    cudaFree(d_v_fine);
+    cudaFree(d_k_c);
+    cudaFree(d_v_c);
+    cudaFree(d_log_meff);
+    cudaFree(d_o_tot);
+    cudaFree(d_o_sab);
+    cudaFree(d_lse_tot);
+    cudaFree(d_lse_sab);
     std::printf("[photon_incl_excl] %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -645,9 +673,18 @@ static bool test_qsa_subblock8() {
     // Exact match to FP16-rounded FP64 (< 1e-4, in fact 0.0!) and raw FP16 quant bound (< 5e-4)
     ok = ok && (max_cw_vs_fp16ref < 1e-4) && (max_cw_fp16_err < 5e-4) && (max_naive_fp32_err > 1e-3);
 
-    cudaFree(d_q); cudaFree(d_k); cudaFree(d_k_sub_f16); cudaFree(d_k_sub_fp8);
-    cudaFree(d_page_scores); cudaFree(d_num_pages); cudaFree(d_topk); cudaFree(d_sel_k);
-    cudaFree(d_k_rin); cudaFree(d_k_rout); cudaFree(d_k_rsub); cudaFree(d_pos);
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_k_sub_f16);
+    cudaFree(d_k_sub_fp8);
+    cudaFree(d_page_scores);
+    cudaFree(d_num_pages);
+    cudaFree(d_topk);
+    cudaFree(d_sel_k);
+    cudaFree(d_k_rin);
+    cudaFree(d_k_rout);
+    cudaFree(d_k_rsub);
+    cudaFree(d_pos);
     std::printf("[qsa_subblock8] %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -760,7 +797,11 @@ static bool test_loopcd_guarded() {
     ok = (max_normal_err < 2e-3) && (max_outlier_drift == 0.0) &&
          (max_masked_drift == 0.0) && (std::fabs(sab_outlier - 60.0f) > 50.0f);
 
-    cudaFree(d_cur); cudaFree(d_ref); cudaFree(d_dst_guard); cudaFree(d_dst_sab); cudaFree(d_mask);
+    cudaFree(d_cur);
+    cudaFree(d_ref);
+    cudaFree(d_dst_guard);
+    cudaFree(d_dst_sab);
+    cudaFree(d_mask);
     std::printf("[loopcd_guarded] %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -910,8 +951,13 @@ static bool test_loopcd_f32_and_delta_norms() {
     const double ms = (double)ms_total / (double)kIters;
     const double gbps = (ms > 0.0) ? ((bytes_moved / 1e9) / (ms / 1e3)) : 0.0;
 
-    cudaFree(d_cur); cudaFree(d_ref); cudaFree(d_dst); cudaFree(d_delta);
-    cudaFree(d_cur_h); cudaFree(d_ref_h); cudaFree(d_clamped);
+    cudaFree(d_cur);
+    cudaFree(d_ref);
+    cudaFree(d_dst);
+    cudaFree(d_delta);
+    cudaFree(d_cur_h);
+    cudaFree(d_ref_h);
+    cudaFree(d_clamped);
     std::printf("  f32_err=%.3e out_drift=%.1f mask_drift=%.1f copy=%d dn32_err=%.3e dn16_err=%.3e zero=%.1f\n",
                 max_norm_err, max_out_drift, max_mask_drift, copy_ok ? 1 : 0, err_dn32, err_dn16, got_zero);
     std::printf("[ROOFLINE] loopcd_delta_norm_f32 %.4f ms, %.1f GB/s (bytes=%.0f)\n", ms, gbps, bytes_moved);

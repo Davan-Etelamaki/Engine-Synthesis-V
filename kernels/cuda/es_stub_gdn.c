@@ -834,3 +834,18 @@ es_status_t es_gdn_step_v2_int8state_fused_norm_had(
     (void)staged_mode; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_gdn_pingpong_b2_f32(
+    const float* src_m0, float* dst_m1, float* dst_m2,
+    const float* q0, const float* k0, const float* v0,
+    const float* q1, const float* k1, const float* v1,
+    const float* decay0, const float* beta0,
+    const float* decay1, const float* beta1,
+    float* out_y0, float* out_y1, int32_t num_heads, int32_t dim,
+    es_stream_t stream) {
+    (void)src_m0; (void)dst_m1; (void)dst_m2;
+    (void)q0; (void)k0; (void)v0; (void)q1; (void)k1; (void)v1;
+    (void)decay0; (void)beta0; (void)decay1; (void)beta1;
+    (void)out_y0; (void)out_y1; (void)num_heads; (void)dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

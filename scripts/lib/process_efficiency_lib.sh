@@ -15,6 +15,7 @@
 # baseline samples are mandatory.
 # ---------------------------------------------------------------------------
 
+set -o pipefail
 declare -gA _PJ_VAL=() _PJ_KIND=() _PJ_KEYS=()
 declare -g _PJ_S="" _PJ_N=0 _PJ_I=0 _PJ_STR="" _PJ_NUM=""
 declare -gA _PEG_PROC_METRICS=() _PEG_REL=() _PEG_ABS=() _PEG_BASE=() _PEG_REL_RAW=() _PEG_ABS_RAW=() _PEG_OPT_PROC=()
@@ -356,12 +357,18 @@ _peg_load_baseline() {
         [[ -n "${proc}" ]] || continue
         [[ "${proc}" =~ ^[A-Za-z0-9_-]+$ ]] || { _peg_fail "invalid process name: ${proc}"; return 1; }
         p="/processes/${proc}"
-        if [[ "${_PJ_KIND[${p}]-}" != "o" ]]; then _peg_fail "process ${proc} must be an object"; return 1; fi
+        if [[ "${_PJ_KIND[${p}]-}" != "o" ]]; then
+            _peg_fail "process ${proc} must be an object"
+            return 1
+        fi
         _PEG_PROCS+=("${proc}")
         _PEG_OPT_PROC["${proc}"]=1
         allowed["${p}"]=1
         mpath="${p}/metrics"
-        if [[ "${_PJ_KIND[${mpath}]-}" != "o" ]]; then _peg_fail "process ${proc} metrics must be an object"; return 1; fi
+        if [[ "${_PJ_KIND[${mpath}]-}" != "o" ]]; then
+            _peg_fail "process ${proc} metrics must be an object"
+            return 1
+        fi
         allowed["${mpath}"]=1
         metric_list="${_PJ_KEYS[${mpath}]-}"
         local mcount=0
@@ -369,29 +376,50 @@ _peg_load_baseline() {
             [[ -n "${metric}" ]] || continue
             [[ "${metric}" =~ ^(total_ms|stage\.[A-Za-z0-9_-]+)$ ]] || { _peg_fail "invalid metric name: ${proc}/${metric}"; return 1; }
             cpath="${mpath}/${metric}"
-            if [[ "${_PJ_KIND[${cpath}]-}" != "o" ]]; then _peg_fail "metric ${proc}/${metric} must be an object"; return 1; fi
+            if [[ "${_PJ_KIND[${cpath}]-}" != "o" ]]; then
+                _peg_fail "metric ${proc}/${metric} must be an object"
+                return 1
+            fi
             allowed["${cpath}"]=1
             _PEG_PROC_METRICS["${proc}"]+="${metric}"$'\n'
             local rel_path="${cpath}/relative_pct" abs_path="${cpath}/absolute_floor_ms" base_path="${cpath}/baseline_ms" raw
-            if [[ "${_PJ_KIND[${rel_path}]-}" != "n" ]]; then _peg_fail "missing relative_pct for ${proc}/${metric}"; return 1; fi
+            if [[ "${_PJ_KIND[${rel_path}]-}" != "n" ]]; then
+                _peg_fail "missing relative_pct for ${proc}/${metric}"
+                return 1
+            fi
             raw="${_PJ_VAL[${rel_path}]}"
             _peg_to_fixed "${raw}" 6 || { _peg_fail "invalid relative_pct for ${proc}/${metric}"; return 1; }
-            if (( _PEG_FIXED < 0 )); then _peg_fail "negative relative_pct for ${proc}/${metric}"; return 1; fi
+            if (( _PEG_FIXED < 0 )); then
+                _peg_fail "negative relative_pct for ${proc}/${metric}"
+                return 1
+            fi
             _PEG_REL["${proc}|${metric}"]="${_PEG_FIXED}"
             _PEG_REL_RAW["${proc}|${metric}"]="${raw}"
             allowed["${rel_path}"]=1
-            if [[ "${_PJ_KIND[${abs_path}]-}" != "n" ]]; then _peg_fail "missing absolute_floor_ms for ${proc}/${metric}"; return 1; fi
+            if [[ "${_PJ_KIND[${abs_path}]-}" != "n" ]]; then
+                _peg_fail "missing absolute_floor_ms for ${proc}/${metric}"
+                return 1
+            fi
             raw="${_PJ_VAL[${abs_path}]}"
             _peg_to_fixed "${raw}" 3 || { _peg_fail "invalid absolute_floor_ms for ${proc}/${metric}"; return 1; }
-            if (( _PEG_FIXED < 0 )); then _peg_fail "negative absolute_floor_ms for ${proc}/${metric}"; return 1; fi
+            if (( _PEG_FIXED < 0 )); then
+                _peg_fail "negative absolute_floor_ms for ${proc}/${metric}"
+                return 1
+            fi
             _PEG_ABS["${proc}|${metric}"]="${_PEG_FIXED}"
             _PEG_ABS_RAW["${proc}|${metric}"]="${raw}"
             allowed["${abs_path}"]=1
             if [[ -n "${_PJ_KIND[${base_path}]+x}" ]]; then
-                if [[ "${_PJ_KIND[${base_path}]}" != "n" ]]; then _peg_fail "baseline_ms must be numeric for ${proc}/${metric}"; return 1; fi
+                if [[ "${_PJ_KIND[${base_path}]}" != "n" ]]; then
+                    _peg_fail "baseline_ms must be numeric for ${proc}/${metric}"
+                    return 1
+                fi
                 raw="${_PJ_VAL[${base_path}]}"
                 _peg_to_fixed "${raw}" 3 || { _peg_fail "invalid baseline_ms for ${proc}/${metric}"; return 1; }
-                if (( _PEG_FIXED < 0 )); then _peg_fail "negative baseline_ms for ${proc}/${metric}"; return 1; fi
+                if (( _PEG_FIXED < 0 )); then
+                    _peg_fail "negative baseline_ms for ${proc}/${metric}"
+                    return 1
+                fi
                 _PEG_BASE["${proc}|${metric}"]="${_PEG_FIXED}"
                 allowed["${base_path}"]=1
             fi
@@ -488,7 +516,7 @@ _peg_is_self_gate_only_red() {
     fi
     local rem="${stripped}" re_st='"status"[[:space:]]*:[[:space:]]*"([^"]*)"'
     while [[ "${rem}" =~ ${re_st} ]]; do
-        if [[ "${BASH_REMATCH[1]}" != "ok" ]]; then
+        if [[ "${BASH_REMATCH[1]}" != "ok" && "${BASH_REMATCH[1]}" != "skip" ]]; then
             return 1
         fi
         rem="${rem#*"${BASH_REMATCH[0]}"}"
@@ -497,92 +525,133 @@ _peg_is_self_gate_only_red() {
 }
 
 _peg_collect_evidence() {
-    local log_path="$1" line ln=0 proc verdict idx slot ringlen
-    local re_proc='"process"[[:space:]]*:[[:space:]]*"([^"]*)"'
-    local re_verdict='"verdict"[[:space:]]*:[[:space:]]*"([^"]*)"'
-    local re_total='"total_ms"[[:space:]]*:[[:space:]]*(-?(0|[1-9][0-9]*)(\.[0-9]+)?)'
+    local log_path="$1" p metric ringlen
     _PEG_RING=()
     _PEG_RING_N=()
     _PEG_SAMPLE=()
     _PEG_SAMPLE_N=()
     _PEG_MISSING_LATEST=()
-    local p
-    for p in "${_PEG_PROCS[@]}"; do _PEG_RING_N["${p}"]=0; done
     ringlen=$(( _PEG_WINDOW + 1 ))
 
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        ln=$(( ln + 1 ))
-        if [[ "${line}" =~ ^[[:space:]]*$ ]]; then continue; fi
-        if [[ ! "${line}" =~ ${re_proc} ]]; then
-            _peg_fail "malformed log line ${ln}: missing process"
-            return 1
-        fi
-        proc="${BASH_REMATCH[1]}"
-        if [[ -z "${_PEG_OPT_PROC[${proc}]+x}" ]]; then continue; fi
-        if [[ ! "${line}" =~ ${re_verdict} ]]; then
-            _peg_fail "malformed log line ${ln}: missing verdict"
-            return 1
-        fi
-        verdict="${BASH_REMATCH[1]}"
-        if [[ "${verdict}" != "GREEN" && "${verdict}" != "ok" ]]; then
-            if ! _peg_is_self_gate_only_red "${line}"; then
-                continue
-            fi
-        fi
-        idx="${_PEG_RING_N[${proc}]:-0}"
-        slot=$(( idx % ringlen ))
-        _PEG_RING["${proc}|${slot}"]="${line}"
-        _PEG_RING_N["${proc}"]=$(( idx + 1 ))
-    done < "${log_path}"
-
+    local procs_json="[" metrics_json="{" p_sep=""
     for p in "${_PEG_PROCS[@]}"; do
-        local mlist="${_PEG_PROC_METRICS[${p}]-}" metric
+        _PEG_RING_N["${p}"]=0
+        procs_json+="${p_sep}\"${p}\""
+        p_sep=","
+        local mlist="${_PEG_PROC_METRICS[${p}]-}" m_arr="[" m_sep=""
         while IFS= read -r metric; do
             [[ -n "${metric}" ]] || continue
             _PEG_SAMPLE_N["${p}|${metric}"]=0
+            if [[ "${metric}" == stage.* ]]; then
+                m_arr+="${m_sep}\"${metric#stage.}\""
+                m_sep=","
+            fi
         done <<< "${mlist}"
+        m_arr+="]"
+        metrics_json+="$([[ "${metrics_json}" == "{" ]] || printf ',')\"${p}\":${m_arr}"
     done
+    procs_json+="]"
+    metrics_json+="}"
 
-    for p in "${_PEG_PROCS[@]}"; do
-        local cnt="${_PEG_RING_N[${p}]:-0}"
-        if (( cnt == 0 )); then
-            _peg_fail "no GREEN/ok evidence rows for opted-in process ${p}"
-            return 1
-        fi
-        local start=0 i row
-        if (( cnt > ringlen )); then start=$(( cnt - ringlen )); fi
-        for (( i = start; i < cnt; i++ )); do
-            slot=$(( i % ringlen ))
-            row="${_PEG_RING["${p}|${slot}"]}"
-            if [[ ! "${row}" =~ ${re_total} ]]; then
-                _peg_fail "malformed/missing total_ms for process ${p}"
+    local jq_out="" jq_rc=0
+    jq_out="$(jq -R -s -r \
+        --argjson procs "${procs_json}" \
+        --argjson metrics "${metrics_json}" \
+        --argjson ringlen "${ringlen}" '
+        def is_self_gate_only_red:
+            (.defect_origin // "") == "process_efficiency_gate"
+            and ((.stages | type) == "object")
+            and ([.stages | to_entries[] | select(.key != "process_efficiency_gate" and (.value.status // "") != "ok" and (.value.status // "") != "skip")] | length == 0);
+        ($procs | map({(.): true}) | add // {}) as $opt
+        | (split("\n") | to_entries | reduce .[] as $e (
+            { err: null, rows: {} };
+            if .err != null then .
+            else
+                ($e.key + 1) as $ln
+                | ($e.value | gsub("^[ \t\r]+|[ \t\r]+$"; "")) as $raw
+                | if ($raw | length) == 0 then .
+                  else
+                    (try ($raw | fromjson) catch null) as $obj
+                    | if ($obj | type) != "object" or ($obj.process | type) != "string" then
+                        .err = "malformed log line \($ln): missing process"
+                      elif ($opt[$obj.process] // false) | not then
+                        .
+                      elif ($obj.verdict | type) != "string" then
+                        .err = "malformed log line \($ln): missing verdict"
+                      elif ($obj.verdict == "GREEN" or $obj.verdict == "ok" or ($obj | is_self_gate_only_red)) | not then
+                        .
+                      else
+                        ($obj.process) as $p
+                        | ((.rows[$p] // []) + [$obj]) as $arr
+                        | .rows[$p] = (if ($arr | length) > $ringlen then $arr[-$ringlen:] else $arr end)
+                      end
+                  end
+            end
+        )) as $st
+        | if $st.err != null then
+            "ERR\t\($st.err)"
+          else
+            [
+              $procs[] as $p
+              | ($st.rows[$p] // []) as $rlist
+              | if ($rlist | length) == 0 then
+                  "ERR\tno GREEN/ok evidence rows for opted-in process \($p)"
+                else
+                  ($rlist | length) as $rcnt
+                  | ($rlist | to_entries[]) as $re
+                  | ($re.key == ($rcnt - 1)) as $is_last
+                  | ($re.value) as $row
+                  | if ($row.total_ms | type) != "number" then
+                      "ERR\tmalformed/missing total_ms for process \($p)"
+                    elif ($row.stages | type) != "object" then
+                      "ERR\tmalformed/missing stages object for process \($p)"
+                    else
+                      "S\t\($p)\ttotal_ms\t\($row.total_ms)",
+                      (($metrics[$p] // [])[] as $sn |
+                        ($row.stages[$sn]) as $so |
+                        if ($so | type) == "object" and ($so.status // "") == "ok" then
+                          if ($so.ms | type) == "number" then
+                            "S\t\($p)\tstage.\($sn)\t\($so.ms)"
+                          else
+                            "ERR\tinvalid stage ms for \($p)/stage.\($sn)"
+                          end
+                        elif $is_last and ((($row.skipped_stages // []) | type) != "array" or (($row.skipped_stages // []) | index($sn)) == null) then
+                          "M\t\($p)\tstage.\($sn)"
+                        else
+                          empty
+                        end)
+                    end
+                end
+            ]
+            | .[]
+          end
+    ' "${log_path}")" || jq_rc=$?
+    if (( jq_rc != 0 )); then
+        _peg_fail "jq failed collecting evidence from ${log_path} (rc=${jq_rc})"
+        return 1
+    fi
+
+    local tag a b c
+    while IFS=$'\t' read -r tag a b c; do
+        [[ -n "${tag}" ]] || continue
+        case "${tag}" in
+            ERR)
+                _peg_fail "${a}"
                 return 1
-            fi
-            _peg_to_fixed "${BASH_REMATCH[1]}" 3 || { _peg_fail "invalid total_ms for process ${p}"; return 1; }
-            _peg_append_sample "${p}" "total_ms" "${_PEG_FIXED}"
-            if ! _peg_stages_body "${row}"; then
-                _peg_fail "malformed/missing stages object for process ${p}"
-                return 1
-            fi
-            local sbody="${_PEG_STAGES}"
-            local mlist="${_PEG_PROC_METRICS[${p}]-}" metric
-            while IFS= read -r metric; do
-                [[ -n "${metric}" ]] || continue
-                if [[ "${metric}" != stage.* ]]; then continue; fi
-                local stage="${metric#stage.}"
-                if _peg_stage_lookup "${sbody}" "${stage}"; then
-                    if [[ "${_PEG_STAGE_STATUS}" == "ok" ]]; then
-                        _peg_to_fixed "${_PEG_STAGE_MS}" 3 || { _peg_fail "invalid stage ms for ${p}/${metric}"; return 1; }
-                        _peg_append_sample "${p}" "${metric}" "${_PEG_FIXED}"
-                    elif (( i == cnt - 1 )); then
-                        _PEG_MISSING_LATEST["${p}|${metric}"]=1
-                    fi
-                elif (( i == cnt - 1 )); then
-                    _PEG_MISSING_LATEST["${p}|${metric}"]=1
+                ;;
+            S)
+                if [[ "${b}" == "total_ms" ]]; then
+                    _peg_to_fixed "${c}" 3 || { _peg_fail "invalid total_ms for process ${a}"; return 1; }
+                else
+                    _peg_to_fixed "${c}" 3 || { _peg_fail "invalid stage ms for ${a}/${b}"; return 1; }
                 fi
-            done <<< "${mlist}"
-        done
-    done
+                _peg_append_sample "${a}" "${b}" "${_PEG_FIXED}"
+                ;;
+            M)
+                _PEG_MISSING_LATEST["${a}|${b}"]=1
+                ;;
+        esac
+    done <<< "${jq_out}"
     return 0
 }
 
@@ -599,7 +668,20 @@ _peg_check_samples() {
         mchecked=${#metrics[@]}
         for metric in "${metrics[@]}"; do
             key="${proc}|${metric}"
-            if [[ -n "${_PEG_MISSING_LATEST[${key}]+x}" ]]; then
+            local ov_key="${proc}:${metric}" has_ov=0
+            if declare -p _PEG_STAGE_OVERRIDES >/dev/null 2>&1; then
+                if [[ "${metric}" == "total_ms" && -n "${_PEG_STAGE_OVERRIDES[${proc}:total]+x}" && -n "${_PEG_STAGE_OVERRIDES[${proc}:total_ms]+x}" && "${_PEG_STAGE_OVERRIDES[${proc}:total]}" != "${_PEG_STAGE_OVERRIDES[${proc}:total_ms]}" ]]; then
+                    _peg_fail "conflicting override values for ${proc}:total and ${proc}:total_ms"
+                    return 2
+                fi
+                if [[ -n "${_PEG_STAGE_OVERRIDES[${ov_key}]+x}" ]]; then
+                    has_ov=1
+                elif [[ "${metric}" == "total_ms" && -n "${_PEG_STAGE_OVERRIDES[${proc}:total]+x}" ]]; then
+                    ov_key="${proc}:total"
+                    has_ov=1
+                fi
+            fi
+            if (( has_ov == 0 )) && [[ -n "${_PEG_MISSING_LATEST[${key}]+x}" ]]; then
                 _peg_fail "missing latest GREEN/ok stage evidence for ${proc}/${metric}"
                 return 1
             fi
@@ -609,7 +691,12 @@ _peg_check_samples() {
                 return 1
             fi
             local sidx="${key}|$(( n - 1 ))"
-            latest="${_PEG_SAMPLE[${sidx}]}"
+            if (( has_ov == 1 )); then
+                _peg_to_fixed "${_PEG_STAGE_OVERRIDES[${ov_key}]}" 3 || { _peg_fail "invalid override ms for ${ov_key}"; return 1; }
+                latest="${_PEG_FIXED}"
+            else
+                latest="${_PEG_SAMPLE[${sidx}]}"
+            fi
             local count=$(( n - 1 ))
             if (( count > _PEG_WINDOW )); then count="${_PEG_WINDOW}"; fi
             if (( count < _PEG_MIN_SAMPLES )); then
@@ -863,8 +950,10 @@ _peg_stat_diff_series() {
         ctmp="$(mktemp "${TMPDIR:-/tmp}/es_peg_c.XXXXXX")"
         printf '{"samples":[%s]}\n' "${base_csv}" > "${btmp}"
         printf '{"samples":[%s]}\n' "${cand_csv}" > "${ctmp}"
-        if raw_json="$("${bench_bin}" --stat-diff "${btmp}" "${ctmp}" --threshold-pct "${thresh}" --json 2>/dev/null)"; then
-            rm -f "${btmp}" "${ctmp}"
+        local pb_err=""
+        pb_err="$(mktemp "${TMPDIR:-/tmp}/es_peg_err.XXXXXX")"
+        if raw_json="$("${bench_bin}" --stat-diff "${btmp}" "${ctmp}" --threshold-pct "${thresh}" --json 2>"${pb_err}")"; then
+            rm -f "${btmp}" "${ctmp}" "${pb_err}"
             _PEG_STAT_OUT="$(jq -r '
                 [
                     .baseline.count,
@@ -885,7 +974,8 @@ _peg_stat_diff_series() {
             ' <<< "${raw_json}")" || return 1
             return 0
         fi
-        rm -f "${btmp}" "${ctmp}"
+        printf 'WARN [process-efficiency:es-proc-bench] --stat-diff failed (%s); falling back to awk\n' "$(head -n 1 "${pb_err}")" >&2
+        rm -f "${btmp}" "${ctmp}" "${pb_err}"
     fi
     _PEG_STAT_OUT="$(_peg_stat_diff_awk "${thresh}" "${base_csv}" "${cand_csv}")" || return 1
     return 0

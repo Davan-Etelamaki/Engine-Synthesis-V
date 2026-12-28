@@ -418,8 +418,8 @@ __global__ void kv_affine8_lut32_score_f32_kernel(
 
     const int tid = static_cast<int>(threadIdx.x);
 
-    // 32 * 256 * 4 = 32768 B + 256 * 4 = 1024 B => 33792 B (< 48 KiB on sm_87/sm_89/sm_120a).
-    __shared__ float s_lut[kLutBlockCols][256];
+    // 32 * 257 * 4 = 32896 B + 256 * 4 = 1024 B => 33920 B (< 48 KiB on sm_87/sm_89/sm_120a).
+    __shared__ float s_lut[kLutBlockCols][257]; // +1 pad avoids 32-bank stride
     __shared__ float s_level[256];
 
     // Precompute affine8 quantization levels in shared memory once.

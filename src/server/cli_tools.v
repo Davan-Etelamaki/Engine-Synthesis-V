@@ -2,7 +2,9 @@ module server
 
 import config
 import draft
+import json2
 import kv
+import math
 import os
 import substrate
 
@@ -16,7 +18,7 @@ pub fn maybe_run_cli_tool(args []string) bool {
 			return true
 		}
 		'--export-packaging' {
-			run_cli_export_packaging()
+			run_cli_export_packaging(args[1..])
 			return true
 		}
 		'--bench-suite' {
@@ -24,11 +26,19 @@ pub fn maybe_run_cli_tool(args []string) bool {
 			return true
 		}
 		'--oracle-check' {
-			run_cli_oracle_check()
+			rep_json, ok := run_cli_oracle_check(args[1..])
+			println(rep_json)
+			if !ok {
+				exit(1)
+			}
 			return true
 		}
 		'--calibrate-offline' {
-			run_cli_calibrate_offline()
+			rep_json, ok := run_cli_calibrate_offline(args[1..])
+			println(rep_json)
+			if !ok {
+				exit(1)
+			}
 			return true
 		}
 		'--serve-defaults' {
@@ -43,7 +53,6 @@ pub fn maybe_run_cli_tool(args []string) bool {
 
 fn run_cli_diagnostics() {
 	regions := substrate.compute_memory_map_layout(24576.0, 14000.0, 6144.0, 2048.0, 512.0)
-	_ = substrate.new_api_monitor_ring(128)
 	tauri_cfg := substrate.render_tauri_desktop_config(substrate.UiBundleConfig{})
 	agent_env := substrate.build_agent_launch_env('claude', 'http://127.0.0.1:8888/v1',
 		'default', 'sk-local') or { map[string]string{} }
@@ -51,23 +60,50 @@ fn run_cli_diagnostics() {
 	println('{"regions":${regions.len},"tauri_cfg_len":${tauri_cfg.len},"agent_env_keys":${agent_env.len},"tui_key":"${key_act}"}')
 }
 
-fn run_cli_export_packaging() {
+fn run_cli_export_packaging(rest []string) {
 	systemd := substrate.render_systemd_unit(substrate.SystemdUnitConfig{})
 	dockerfile := substrate.render_dockerfile('nvidia/cuda:13.4.0-runtime-ubuntu24.04', 'sm_89')
 	nix_flake := substrate.render_nix_flake('0.1.0')
 	apparmor := substrate.render_apparmor_profile('/usr/local/bin/engine-synthesis',
 		'/var/lib/engine-synthesis/models')
-	signed_ok := substrate.verify_signed_update(substrate.UpdateManifest{
-		version:         '0.1.1'
-		current_version: '0.1.0'
-		sha256_hex:      ''
-		signature_hex:   ''
-	}, [u8(1), 2, 3, 4], 'release-signing-key') or {
-		eprintln('[cli] verify_signed_update failed: ${err}')
-		false
+	mut signed_ok := false
+	mut sign_status := 'no_manifest_supplied'
+	if rest.len >= 4 {
+		payload := os.read_bytes(rest[0]) or {
+			eprintln('[cli] verify_signed_update payload read failed: ${err}')
+			[]u8{}
+		}
+		key := (os.read_file(rest[1]) or {
+			eprintln('[cli] verify_signed_update key read failed: ${err}')
+			''
+		}).trim_space()
+		sig_hex := (os.read_file(rest[2]) or {
+			eprintln('[cli] verify_signed_update signature read failed: ${err}')
+			''
+		}).trim_space()
+		sha_hex := (os.read_file(rest[3]) or {
+			eprintln('[cli] verify_signed_update sha256 read failed: ${err}')
+			''
+		}).trim_space()
+		if payload.len > 0 && key.len > 0 && sig_hex.len > 0 && sha_hex.len > 0 {
+			ver := if rest.len >= 5 { rest[4] } else { '0.1.1' }
+			cur_ver := if rest.len >= 6 { rest[5] } else { '0.1.0' }
+			signed_ok = substrate.verify_signed_update(substrate.UpdateManifest{
+				version:         ver
+				current_version: cur_ver
+				sha256_hex:      sha_hex
+				signature_hex:   sig_hex
+			}, payload, key) or {
+				eprintln('[cli] verify_signed_update failed: ${err}')
+				false
+			}
+			sign_status = if signed_ok { 'verified' } else { 'rejected' }
+		} else {
+			sign_status = 'missing_input_file'
+		}
 	}
 	gate := substrate.evaluate_build_gates(0, 0, 39, 16384)
-	println('{"systemd_len":${systemd.len},"dockerfile_len":${dockerfile.len},"nix_len":${nix_flake.len},"apparmor_len":${apparmor.len},"signed_ok":${signed_ok},"gates_passed":${gate.passed}}')
+	println('{"systemd_len":${systemd.len},"dockerfile_len":${dockerfile.len},"nix_len":${nix_flake.len},"apparmor_len":${apparmor.len},"signed_ok":${signed_ok},"sign_status":"${sign_status}","gates_passed":${gate.passed}}')
 }
 
 fn run_cli_bench_suite(rest []string) {
@@ -113,9 +149,71 @@ fn run_cli_bench_suite(rest []string) {
 	println('{"abba_rounds":${sched.len},"mrig_passed":${mrig.valid},"interference_passed":${interf.passed},"ledger_entries":${ledger_cnt},"refusal_rate":${refusal.refusal_rate:.4f}}')
 }
 
-fn run_cli_oracle_check() {
-	logit_rep := substrate.compare_cross_engine_logits([1.0, 2.0, 0.5], [1.0, 2.0, 0.5],
-		1e-3, 1e-3)
+fn cli_decode_f64_vec(raw string, fallback []f64) ![]f64 {
+	if raw.trim_space().len == 0 {
+		return fallback.clone()
+	}
+	arr := json2.decode[[]json2.Any](raw)!
+	if arr.len == 0 {
+		return error('empty float vector')
+	}
+	mut out := []f64{cap: arr.len}
+	for v in arr {
+		out << v.f64()
+	}
+	return out
+}
+
+fn cli_decode_f32_vec(raw string, fallback []f32) ![]f32 {
+	if raw.trim_space().len == 0 {
+		return fallback.clone()
+	}
+	arr := json2.decode[[]json2.Any](raw)!
+	if arr.len == 0 {
+		return error('empty float32 vector')
+	}
+	mut out := []f32{cap: arr.len}
+	for v in arr {
+		out << f32(v.f64())
+	}
+	return out
+}
+
+fn cli_decode_u64_vec(raw string, fallback []u64) ![]u64 {
+	if raw.trim_space().len == 0 {
+		return fallback.clone()
+	}
+	arr := json2.decode[[]json2.Any](raw)!
+	if arr.len == 0 {
+		return error('empty uint64 vector')
+	}
+	mut out := []u64{cap: arr.len}
+	for v in arr {
+		n := v.i64()
+		if n < 0 {
+			return error('negative frequency entry')
+		}
+		out << u64(n)
+	}
+	return out
+}
+
+fn run_cli_oracle_check(rest []string) (string, bool) {
+	mut lhs := [1.0, 2.0, 0.5]
+	mut rhs := [1.0, 2.0, 0.5]
+	if rest.len >= 2 {
+		lhs = cli_decode_f64_vec(os.read_file(rest[0]) or {
+			return '{"ok":false,"error":"read_lhs_failed"}', false
+		}, lhs) or {
+			return '{"ok":false,"error":"invalid_lhs_json"}', false
+		}
+		rhs = cli_decode_f64_vec(os.read_file(rest[1]) or {
+			return '{"ok":false,"error":"read_rhs_failed"}', false
+		}, rhs) or {
+			return '{"ok":false,"error":"invalid_rhs_json"}', false
+		}
+	}
+	logit_rep := substrate.compare_cross_engine_logits(lhs, rhs, 1e-3, 1e-3)
 	tmpl_rep := substrate.check_chat_template_parity('<|im_start|>user\nhi<|im_end|>',
 		'<|im_start|>user\nhi<|im_end|>')
 	contract := substrate.verify_api_contract(substrate.ContractSchemaSpec{
@@ -145,11 +243,37 @@ fn run_cli_oracle_check() {
 			allow_external_net: false
 		},
 	])
-	println('{"logit_ok":${logit_rep.passed},"tmpl_ok":${tmpl_rep.exact_match},"contract_ok":${contract.passed},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_verdict.passed},"regrade_ok":${regrade_rep.gate_passed},"ui_manifest_ok":${ui_verdict.valid}}')
+	all_ok := logit_rep.passed && tmpl_rep.exact_match && contract.passed && quant_ok
+		&& lora_ok && spec_verdict.passed && regrade_rep.gate_passed && ui_verdict.valid
+	return '{"ok":${all_ok},"logit_ok":${logit_rep.passed},"tmpl_ok":${tmpl_rep.exact_match},"contract_ok":${contract.passed},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_verdict.passed},"regrade_ok":${regrade_rep.gate_passed},"ui_manifest_ok":${ui_verdict.valid}}', all_ok
 }
 
-fn run_cli_calibrate_offline() {
-	kl := draft.compute_kl_divergence([f32(0.5), 0.3, 0.2], [f32(0.49), 0.31, 0.2]) or { f64(0.0) }
+fn run_cli_calibrate_offline(rest []string) (string, bool) {
+	mut p_vec := [f32(0.5), 0.3, 0.2]
+	mut q_vec := [f32(0.49), 0.31, 0.2]
+	mut freqs := [u64(100), 50, 10, 5]
+	if rest.len >= 2 {
+		p_vec = cli_decode_f32_vec(os.read_file(rest[0]) or {
+			return '{"ok":false,"error":"read_p_failed"}', false
+		}, p_vec) or {
+			return '{"ok":false,"error":"invalid_p_json"}', false
+		}
+		q_vec = cli_decode_f32_vec(os.read_file(rest[1]) or {
+			return '{"ok":false,"error":"read_q_failed"}', false
+		}, q_vec) or {
+			return '{"ok":false,"error":"invalid_q_json"}', false
+		}
+	}
+	if rest.len >= 3 {
+		freqs = cli_decode_u64_vec(os.read_file(rest[2]) or {
+			return '{"ok":false,"error":"read_freqs_failed"}', false
+		}, freqs) or {
+			return '{"ok":false,"error":"invalid_freqs_json"}', false
+		}
+	}
+	kl := draft.compute_kl_divergence(p_vec, q_vec) or {
+		return '{"ok":false,"error":"kl_divergence_failed"}', false
+	}
 	mut h_len := 0
 	mut q_len := 0
 	if mut cal := draft.new_tp_hessian_calibrator(4, 1, 0.01) {
@@ -169,12 +293,16 @@ fn run_cli_calibrate_offline() {
 			q_len = qres.q_weights.len
 		}
 	}
-	pmap := draft.build_mtp_vocab_prune_map([u64(100), 50, 10, 5], draft.MtpVocabPruneConfig{
-		full_vocab_size:    4
-		target_vocab_size:  2
+	target_v := if freqs.len > 2 { freqs.len / 2 } else { 1 }
+	pmap := draft.build_mtp_vocab_prune_map(freqs, draft.MtpVocabPruneConfig{
+		full_vocab_size:    freqs.len
+		target_vocab_size:  target_v
 		pinned_special_ids: [0]
-	}) or { draft.MtpVocabPruneMap{} }
-	println('{"kl":${kl:.6f},"hessian_dim":${h_len},"gptq_qweights":${q_len},"pruned_vocab":${pmap.target_vocab_size}}')
+	}) or {
+		return '{"ok":false,"error":"prune_map_failed"}', false
+	}
+	ok := !math.is_nan(kl) && !math.is_inf(kl, 0) && pmap.target_vocab_size > 0
+	return '{"ok":${ok},"kl":${kl:.6f},"hessian_dim":${h_len},"gptq_qweights":${q_len},"pruned_vocab":${pmap.target_vocab_size}}', ok
 }
 
 fn run_cli_serve_defaults() {

@@ -298,11 +298,17 @@ fn (mut m Qwen4ExpModel) ensure_lm_head_screen(hidden_dim int, vocab_size int) b
 	hi_bytes := u64(vocab_size) * u64(hidden_dim / 2)
 	sc_bytes := u64(vocab_size) * u64(hidden_dim / 128) * 2
 	need := hi_bytes + sc_bytes
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: lm_head_screen mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
-	hi_ptr := cuda.malloc_device(hi_bytes) or { return false }
+	hi_ptr := cuda.malloc_device(hi_bytes) or {
+		eprintln('[qwen4_arenas] WARN: lm_head_screen malloc_device(${hi_bytes}) failed: ${err}')
+		return false
+	}
 	sc_ptr := cuda.malloc_device(sc_bytes) or {
 		cuda.free_device(hi_ptr)
 		return false
@@ -373,11 +379,17 @@ fn (mut m Qwen4ExpModel) ensure_gdn_i8_buffers() bool {
 		m.gdn_bufs.stage_ssm_scales = unsafe { nil }
 		m.gdn_bufs.stage_ssm_err_i4 = unsafe { nil }
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: gdn_i8 mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= total_sz + m.optional_vram_floor_bytes() {
 		return false
 	}
-	dbase := cuda.malloc_device(total_sz) or { return false }
+	dbase := cuda.malloc_device(total_sz) or {
+		eprintln('[qwen4_arenas] WARN: gdn_i8 malloc_device(${total_sz}) failed: ${err}')
+		return false
+	}
 	b := u64(dbase)
 	m.gdn_bufs.ssm_i8_base = dbase
 	m.gdn_bufs.ssm_i8_bytes = total_sz
@@ -437,11 +449,17 @@ pub fn (mut m Qwen4ExpModel) ensure_gdn_fp8s_buffers() bool {
 		m.gdn_bufs.stage_ssm_fp8s = unsafe { nil }
 		m.gdn_bufs.stage_ssm_fp8s_scales = unsafe { nil }
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: gdn_fp8s mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= total_sz + m.optional_vram_floor_bytes() {
 		return false
 	}
-	dbase := cuda.malloc_device(total_sz) or { return false }
+	dbase := cuda.malloc_device(total_sz) or {
+		eprintln('[qwen4_arenas] WARN: gdn_fp8s malloc_device(${total_sz}) failed: ${err}')
+		return false
+	}
 	m.graph_runner.invalidate_captured()
 	b := u64(dbase)
 	m.gdn_bufs.ssm_fp8s_base = dbase
@@ -485,11 +503,17 @@ fn (mut m Qwen4ExpModel) ensure_hydragen_scratch(bsz int, num_q_heads int, head_
 		m.kv_bufs.hydragen_scratch = unsafe { nil }
 		m.kv_bufs.hydragen_scratch_cap = 0
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: hydragen_scratch mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + u64(512) * 1024 * 1024 {
 		return false
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: hydragen_scratch malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.kv_bufs.hydragen_scratch = ptr
 	m.kv_bufs.hydragen_scratch_cap = need
 	return true
@@ -511,11 +535,17 @@ fn (mut m Qwen4ExpModel) ensure_async_attn_state(hidden_dim int) bool {
 	if total_bytes == 0 {
 		return false
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: async_attn mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= total_bytes + u64(512) * 1024 * 1024 {
 		return false
 	}
-	ptr := cuda.malloc_device(total_bytes) or { return false }
+	ptr := cuda.malloc_device(total_bytes) or {
+		eprintln('[qwen4_arenas] WARN: async_attn malloc_device(${total_bytes}) failed: ${err}')
+		return false
+	}
 	cuda.memset_async(ptr, 0, total_bytes, m.streams.compute)
 	m.async_attn.buf_base = ptr
 	m.async_attn.buf_bytes = total_bytes
@@ -706,7 +736,10 @@ fn (mut m Qwen4ExpModel) ensure_qsa_indexer_buffers(num_blocks int, idx_heads in
 	sc_bytes := align_up_256(u64(num_blocks) * 4)
 	rec_bytes := align_up_256(u64(num_blocks) * 4)
 	need := blk_bytes + sc_bytes + rec_bytes
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: qsa_idx mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -720,7 +753,10 @@ fn (mut m Qwen4ExpModel) ensure_qsa_indexer_buffers(num_blocks int, idx_heads in
 		m.kv_bufs.qsa_idx_cap = 0
 		m.kv_bufs.qsa_idx_max_blocks = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: qsa_idx malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	base := u64(ptr)
@@ -746,7 +782,10 @@ fn (mut m Qwen4ExpModel) ensure_specache_buffers(num_pages int, num_kv_heads int
 	sz_bytes := align_up_256(u64(alloc_pages) * u64(num_kv_heads) * 4)
 	sc_bytes := align_up_256(u64(alloc_pages) * 4)
 	need := codes_bytes + sz_bytes + sc_bytes
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: specache mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -759,7 +798,10 @@ fn (mut m Qwen4ExpModel) ensure_specache_buffers(num_pages int, num_kv_heads int
 		m.kv_bufs.specache_scores = unsafe { nil }
 		m.kv_bufs.specache_cap_pages = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: specache malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	base := u64(ptr)
@@ -779,7 +821,10 @@ fn (mut m Qwen4ExpModel) ensure_photon_fine_ring(tail_cap int, num_kv_heads int,
 	if m.kv_bufs.photon_fine_k_ring != unsafe { nil } && m.kv_bufs.photon_fine_cap >= need {
 		return true
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: photon_fine mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -792,7 +837,10 @@ fn (mut m Qwen4ExpModel) ensure_photon_fine_ring(tail_cap int, num_kv_heads int,
 		m.kv_bufs.photon_fine_cap = 0
 		m.kv_bufs.photon_tail_cap = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: photon_fine malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.kv_bufs.photon_fine_k_ring = ptr
@@ -815,7 +863,10 @@ fn (mut m Qwen4ExpModel) ensure_pillar_buffers(num_pages int) bool {
 	sc_bytes := align_up_256(u64(alloc_pages) * 4)
 	idx_bytes := align_up_256(u64(alloc_pages) * 4)
 	need := sc_bytes + idx_bytes
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: pillar mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -827,7 +878,10 @@ fn (mut m Qwen4ExpModel) ensure_pillar_buffers(num_pages int) bool {
 		m.kv_bufs.pillar_topk_pages = unsafe { nil }
 		m.kv_bufs.pillar_cap_pages = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: pillar malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.kv_bufs.pillar_ema_scores = unsafe { &f32(ptr) }
@@ -864,7 +918,10 @@ fn (mut m Qwen4ExpModel) ensure_srh_scores_buffer(num_q_heads int) bool {
 		return true
 	}
 	need := align_up_256(u64(num_q_heads) * 4)
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: srh_scores malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	if m.kv_bufs.srh_head_scores != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
@@ -885,7 +942,10 @@ fn (mut m Qwen4ExpModel) ensure_spec_bucket_buffers() bool {
 		return true
 	}
 	need := u64(512)
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: spec_bucket malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.d_spec_bucket = unsafe { &i32(ptr) }
 	m.d_spec_conf = unsafe { &f32(u64(ptr) + 256) }
@@ -902,7 +962,10 @@ fn (mut m Qwen4ExpModel) ensure_screen_batch_buffers(rows int, top_k int) bool {
 	ids_b := align_up_256(u64(rows) * u64(top_k) * 4)
 	log_b := align_up_256(u64(rows) * u64(top_k) * 4)
 	need := ids_b + log_b
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: screen_batch mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -914,7 +977,10 @@ fn (mut m Qwen4ExpModel) ensure_screen_batch_buffers(rows int, top_k int) bool {
 		m.d_screen_logits = unsafe { nil }
 		m.screen_cap_rows = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: screen_batch malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	m.d_screen_ids = unsafe { &i32(ptr) }
 	m.d_screen_logits = unsafe { &f32(u64(ptr) + ids_b) }
 	m.screen_cap_rows = rows
@@ -931,7 +997,10 @@ fn (mut m Qwen4ExpModel) ensure_gdn_unwrite_buffers(nh_v int, dk int, dv int, ra
 	if m.d_gdn_unwrite_u != unsafe { nil } && m.gdn_unwrite_cap >= need {
 		return true
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: gdn_unwrite mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= need + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -943,7 +1012,10 @@ fn (mut m Qwen4ExpModel) ensure_gdn_unwrite_buffers(nh_v int, dk int, dv int, ra
 		m.d_gdn_unwrite_v = unsafe { nil }
 		m.gdn_unwrite_cap = 0
 	}
-	ptr := cuda.malloc_device(need) or { return false }
+	ptr := cuda.malloc_device(need) or {
+		eprintln('[qwen4_arenas] WARN: gdn_unwrite malloc_device(${need}) failed: ${err}')
+		return false
+	}
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.d_gdn_unwrite_u = ptr
 	m.d_gdn_unwrite_v = unsafe { voidptr(u64(ptr) + u_b) }
@@ -958,7 +1030,10 @@ fn (mut m Qwen4ExpModel) ensure_gdn_bf16_buffer(bytes u64) bool {
 	if m.d_gdn_bf16_state != unsafe { nil } && m.gdn_bf16_cap >= bytes {
 		return true
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[qwen4_arenas] WARN: gdn_bf16 mem_info_bytes failed: ${err}')
+		return false
+	}
 	if free_b <= bytes + m.optional_vram_floor_bytes() {
 		return false
 	}
@@ -969,7 +1044,10 @@ fn (mut m Qwen4ExpModel) ensure_gdn_bf16_buffer(bytes u64) bool {
 		m.d_gdn_bf16_state = unsafe { nil }
 		m.gdn_bf16_cap = 0
 	}
-	ptr := cuda.malloc_device(bytes) or { return false }
+	ptr := cuda.malloc_device(bytes) or {
+		eprintln('[qwen4_arenas] WARN: gdn_bf16 malloc_device(${bytes}) failed: ${err}')
+		return false
+	}
 	m.d_gdn_bf16_state = ptr
 	m.gdn_bf16_cap = bytes
 	return true

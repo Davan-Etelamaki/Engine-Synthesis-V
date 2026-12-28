@@ -2,6 +2,7 @@
 # Scope: Shared rg pre-filter + awk scanning helpers and Checks 1..4 for
 # scripts/gates/agentic_safety_gates.sh (sourced library).
 
+set -o pipefail
 _ASG_WS=$' \t'
 
 _asg_rg_filter_files() {
@@ -201,7 +202,7 @@ _asg_check1_scan() {
             lf = id
             sub(/^.*\./, "", lf)
             if (lf !~ /^(cross_kv|text_kv|kv|cache|scope|weights|rt|buf)[A-Za-z0-9_]*$/) return 0
-            if (lf ~ /_(ptr|gen|id|len|cap|capacity|active|key|hash|epoch|valid|count|size|bytes|mode|kind|idx|bits|pos_idx|dim|dims|flag|ok|err|stride|offset|scale|eps|dtype|layout|shape|name|path|tag|type|num|min|max|val|sum|norm|std|mean|codec)$/) return 0
+            if (lf ~ /_(ptr|gen|id|len|cap|capacity|active|key|hash|epoch|valid|count|size|bytes|mode|kind|idx|bits|pos_idx|dim|dims|flag|ok|err|stride|offset|scale|eps|dtype|layout|shape|name|path|tag|type|num|min|max|val|sum|norm|std|mean|codec|group)$/) return 0
             return 1
         }
         function parse_fn_ptrs(sig_in,    s, tok, nparts, parts, a1, a2, fty) {

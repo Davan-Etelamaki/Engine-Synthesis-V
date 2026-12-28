@@ -18,7 +18,6 @@ import math
 //   - Numerical parity against CPU reference and deterministic replay.
 //   - CUDA Graph capture/replay consistency across batch rows.
 
-
 // --- Shared helpers (ffi_waves40_94_parity_gpu_test.v) ---
 
 fn q4kv_w95_f32_to_f16(v f32) u16 {
@@ -139,7 +138,13 @@ fn test_ple_inject_small_conv4_determinism_and_parity() {
 		}
 		g := dot * inv_q * inv_k * gate_scale
 		ag := math.max(math.abs(g), 1e-6)
-		ss := if g > 0.0 { math.sqrt(ag) } else if g < 0.0 { -math.sqrt(ag) } else { 0.0 }
+		ss := if g > 0.0 {
+			math.sqrt(ag)
+		} else if g < 0.0 {
+			-math.sqrt(ag)
+		} else {
+			0.0
+		}
 		sig := 1.0 / (1.0 + math.exp(-ss))
 		mut sq_v := f64(0.0)
 		for d in 0 .. hidden_dim {
@@ -158,12 +163,27 @@ fn test_ple_inject_small_conv4_determinism_and_parity() {
 		}
 	}
 
-	d_streams := malloc_device(u64(h_streams_init.len) * 4) or { assert false, '${err}'; return }
-	d_key := malloc_device(u64(h_key_h.len) * 2) or { assert false, '${err}'; return }
-	d_val := malloc_device(u64(h_val_h.len) * 2) or { assert false, '${err}'; return }
-	d_conv := malloc_device(u64(h_conv_h.len) * 2) or { assert false, '${err}'; return }
+	d_streams := malloc_device(u64(h_streams_init.len) * 4) or {
+		assert false, '${err}'
+		return
+	}
+	d_key := malloc_device(u64(h_key_h.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_val := malloc_device(u64(h_val_h.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv := malloc_device(u64(h_conv_h.len) * 2) or {
+		assert false, '${err}'
+		return
+	}
 	conv_st_bytes := u64(max_slots) * u64(win) * u64(hc_hidden) * 4
-	d_conv_st := malloc_device(conv_st_bytes) or { assert false, '${err}'; return }
+	d_conv_st := malloc_device(conv_st_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_streams)
 		free_device(d_key)
@@ -468,13 +488,13 @@ fn test_gpu_fc_attn_qsa_ple_and_grmix_prefill() {
 	d_wsuh := q4kv_fc_alloc_copy_u16([]u16{len: wv_nqh * wv_hd, init: q4kv_fc_f32_to_f16(1.0)})
 	d_whad := q4kv_fc_alloc_copy_u16(q4kv_fc_poison_u16(wv_rows * wv_nqh * wv_hd))
 	h_desc := C.EsGraphDesc{
-		active_rows: i32(1)
-		bucket_rows: i32(1)
-		max_seq_pages: i32(max_blocks)
-		extra_tokens: i32(0)
+		active_rows:     i32(1)
+		bucket_rows:     i32(1)
+		max_seq_pages:   i32(max_blocks)
+		extra_tokens:    i32(0)
 		d_cache_seqlens: d_seq_lens
-		d_block_table: d_bt
-		d_row_ids: unsafe { nil }
+		d_block_table:   d_bt
+		d_row_ids:       unsafe { nil }
 	}
 	defer {
 		free_device(voidptr(d_seq_lens))

@@ -440,7 +440,9 @@ static void test_moe_mxfp4_wmma_prefill_512_and_prewarm() {
     GuardedBuf<half> gout(static_cast<size_t>(rows) * latent_dim);
     GuardedBuf<int32_t> gids(h_ids.size());
     GuardedBuf<float> gwt(h_wt.size());
-    gx.upload(hx); gids.upload(h_ids); gwt.upload(h_wt);
+    gx.upload(hx);
+    gids.upload(h_ids);
+    gwt.upload(h_wt);
     gact.poison_and_verify();
     gout.poison_and_verify();
 
@@ -794,7 +796,9 @@ static void test_moe_mxfp4_m64_m128_and_partial_tiles() {
         GuardedBuf<half> gx(hx.size()), gact(total_rk * moe_inter), gout(static_cast<size_t>(rows) * latent_dim);
         GuardedBuf<int32_t> gids(total_rk);
         GuardedBuf<float> gwt(total_rk);
-        gx.upload(hx); gids.upload(h_ids); gwt.upload(h_wt);
+        gx.upload(hx);
+        gids.upload(h_ids);
+        gwt.upload(h_wt);
         gact.poison_and_verify();
         gout.poison_and_verify();
 
@@ -891,7 +895,11 @@ static void test_moe_mxfp4_deterministic_w2_bitwise() {
     w1.alloc_and_upload();
     w2.alloc_and_upload();
 
-    struct DetCfg { const char* name; int32_t rows; int32_t top_k; };
+    struct DetCfg {
+        const char* name;
+        int32_t rows;
+        int32_t top_k;
+    };
     const DetCfg cfgs[] = {
         {"moe_mxfp4_det_w2_grouped_dec", 4, 8},
         {"moe_mxfp4_det_w2_m32", 32, 4},
@@ -919,7 +927,9 @@ static void test_moe_mxfp4_deterministic_w2_bitwise() {
         GuardedBuf<half> gout2(static_cast<size_t>(cfg.rows) * kLatent);
         GuardedBuf<int32_t> gids(total_rk);
         GuardedBuf<float> gwt(total_rk);
-        gx.upload(hx); gids.upload(h_ids); gwt.upload(h_wt);
+        gx.upload(hx);
+        gids.upload(h_ids);
+        gwt.upload(h_wt);
 
         gact.poison_and_verify();
         gout1.poison_and_verify();
@@ -1068,7 +1078,9 @@ static void test_moe_mxfp4_live_dim_prefill_roofline() {
         GuardedBuf<half> gx(hx.size()), gact(total_rk * kInter), gout(static_cast<size_t>(rows) * kLatent);
         GuardedBuf<int32_t> gids(total_rk);
         GuardedBuf<float> gwt(total_rk);
-        gx.upload(hx); gids.upload(h_ids); gwt.upload(h_wt);
+        gx.upload(hx);
+        gids.upload(h_ids);
+        gwt.upload(h_wt);
         gact.poison_and_verify(); gout.poison_and_verify();
 
         ES_CHECK(es_nc_moe_mxfp4_prewarm_scratch(rows, kLatent, nullptr));

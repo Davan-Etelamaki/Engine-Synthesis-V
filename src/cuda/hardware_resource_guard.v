@@ -21,6 +21,9 @@ fn C.statvfs(path &char, buf &C.statvfs) int
 @[c_extern]
 fn C.GC_gcollect_and_unmap()
 
+@[c_extern]
+fn C.GC_set_free_space_divisor(u32)
+
 pub enum HardwareBottleneckKind {
 	none
 	host_ram
@@ -182,7 +185,10 @@ fn parse_proc_meminfo(raw string) ProcMemInfo {
 			continue
 		}
 		key := fields[0]
-		val := strconv.parse_uint(fields[1], 10, 64) or { continue }
+		val := strconv.parse_uint(fields[1], 10, 64) or {
+			eprintln('[hardware_resource_guard] WARN: parse_proc_meminfo invalid value for ${key}: ${err}')
+			continue
+		}
 		bytes := checked_kib_to_bytes(val)
 		match key {
 			'MemTotal:' {
@@ -275,8 +281,46 @@ fn parse_cgroup_u64_file(path string) (u64, bool) {
 	return v, true
 }
 
+// parse_cgroup_stat_u64 extracts an exact decimal u64 value for key from a
+// cgroup memory.stat payload. Fails closed to (0, false) on missing or malformed entries.
+fn parse_cgroup_stat_u64(raw string, key string) (u64, bool) {
+	for line in raw.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed.len == 0 {
+			continue
+		}
+		parts := trimmed.fields()
+		if parts.len != 2 || parts[0] != key {
+			continue
+		}
+		v := strconv.parse_uint(parts[1], 10, 64) or { return 0, false }
+		return v, true
+	}
+	return 0, false
+}
+
+fn read_cgroup_inactive_file_bytes(dir string, v1 bool) u64 {
+	stat_path := os.join_path(dir, 'memory.stat')
+	if !os.exists(stat_path) {
+		return 0
+	}
+	raw := os.read_file(stat_path) or {
+		eprintln('[cuda] WARN: failed to read cgroup memory.stat path=${stat_path}: ${err}')
+		return 0
+	}
+	if v1 {
+		v1_val, v1_ok := parse_cgroup_stat_u64(raw, 'total_inactive_file')
+		if v1_ok {
+			return v1_val
+		}
+	}
+	v, ok := parse_cgroup_stat_u64(raw, 'inactive_file')
+	return if ok { v } else { u64(0) }
+}
+
 // read_cgroup_mem_for_root resolves cgroup v2 (walking nested parent slices to find the
-// tightest finite memory.max) and falls back to cgroup v1 memory controller limits.
+// tightest finite memory.max, crediting reclaimable inactive_file) and falls back to
+// cgroup v1 memory controller limits (crediting total_inactive_file / inactive_file).
 fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) CgroupMemReading {
 	v2_rel := parse_cgroup_v2_path(proc_self_cgroup)
 	v2_leaf := if v2_rel.len > 0 { os.join_path(cgroup_root, v2_rel) } else { cgroup_root }
@@ -292,7 +336,9 @@ fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) CgroupM
 			if lim_ok && lim > 0 {
 				cur, cur_ok := parse_cgroup_u64_file(os.join_path(dir, 'memory.current'))
 				eff_cur := if cur_ok { cur } else { u64(0) }
-				avail := saturating_sub_u64(lim, eff_cur)
+				reclaimable := read_cgroup_inactive_file_bytes(dir, false)
+				eff_used := saturating_sub_u64(eff_cur, reclaimable)
+				avail := saturating_sub_u64(lim, eff_used)
 				if !found_limit || avail < tightest_avail {
 					tightest_avail = avail
 					tightest_limit = lim
@@ -326,10 +372,12 @@ fn read_cgroup_mem_for_root(proc_self_cgroup string, cgroup_root string) CgroupM
 		if lim_ok && lim > 0 && lim < cgroup_v1_unlimited_threshold {
 			cur, cur_ok := parse_cgroup_u64_file(os.join_path(v1_leaf, 'memory.usage_in_bytes'))
 			eff_cur := if cur_ok { cur } else { u64(0) }
+			reclaimable := read_cgroup_inactive_file_bytes(v1_leaf, true)
+			eff_used := saturating_sub_u64(eff_cur, reclaimable)
 			return CgroupMemReading{
 				limit_bytes:     lim
 				current_bytes:   eff_cur
-				available_bytes: saturating_sub_u64(lim, eff_cur)
+				available_bytes: saturating_sub_u64(lim, eff_used)
 				active:          true
 			}
 		}
@@ -358,7 +406,10 @@ fn parse_psi_line(raw string) PsiPressure {
 		}
 		for tok in trimmed.fields() {
 			if tok.starts_with('avg10=') {
-				val := strconv.atof64(tok.all_after('avg10=')) or { continue }
+				val := strconv.atof64(tok.all_after('avg10=')) or {
+					eprintln('[hardware_resource_guard] WARN: parse_psi_line invalid avg10 token: ${err}')
+					continue
+				}
 				if is_some {
 					some10 = val
 				} else {
@@ -394,7 +445,10 @@ fn parse_vm_rss_bytes(proc_self_status string) u64 {
 		if trimmed.starts_with('VmRSS:') {
 			fields := trimmed.fields()
 			if fields.len >= 2 {
-				kib := strconv.parse_uint(fields[1], 10, 64) or { return 0 }
+				kib := strconv.parse_uint(fields[1], 10, 64) or {
+					eprintln('[hardware_resource_guard] WARN: parse_vm_rss_bytes invalid VmRSS: ${err}')
+					return 0
+				}
 				return checked_kib_to_bytes(kib)
 			}
 		}
@@ -403,7 +457,10 @@ fn parse_vm_rss_bytes(proc_self_status string) u64 {
 }
 
 fn read_live_vm_rss_bytes() u64 {
-	raw := os.read_file('/proc/self/status') or { return 0 }
+	raw := os.read_file('/proc/self/status') or {
+		eprintln('[hardware_resource_guard] WARN: read /proc/self/status failed: ${err}')
+		return 0
+	}
 	return parse_vm_rss_bytes(raw)
 }
 
@@ -421,7 +478,7 @@ pub fn configure_host_gc_hygiene() {
 		return
 	}
 	$if gcboehm ? {
-		C.GC_set_free_space_divisor(u32(6))
+		C.GC_set_free_space_divisor(u32(3))
 	}
 }
 

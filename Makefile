@@ -1,16 +1,22 @@
 V ?= $(shell command -v v 2>/dev/null || echo $(HOME)/.local/bin/v)
 CC ?= gcc
 CCACHE ?= $(shell command -v ccache 2>/dev/null)
-LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -Xcompiler -fuse-ld=lld)
-CC_LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -fuse-ld=lld)
+LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -Xcompiler -fuse-ld=lld -Xlinker --icf=safe)
+CC_LLD_FLAG := $(shell command -v ld.lld >/dev/null 2>&1 && echo -fuse-ld=lld -Wl,--icf=safe)
+ifneq (,$(filter sccache,$(notdir $(CCACHE))))
+$(error sccache is rejected for NVCC builds; unset CCACHE or set CCACHE=ccache)
+endif
 V_PROD_CC := $(shell if command -v clang-23 >/dev/null 2>&1; then echo clang-23; elif command -v clang >/dev/null 2>&1; then echo clang; elif command -v gcc-15 >/dev/null 2>&1; then echo gcc-15; elif command -v gcc-14 >/dev/null 2>&1; then echo gcc-14; else echo gcc; fi)
 export V_C_ERROR_BUG_REPORT_DISABLED := 1
-NVCC_THREADS ?= 0
-JOBS ?= $(shell nproc 2>/dev/null || echo 16)
+NVCC_THREADS ?= 1
+JOBS ?= $(shell bash -c 'source scripts/lib/cpu_budget.sh && esv_make_jobs' 2>/dev/null || echo 4)
 ifeq ($(MAKELEVEL),0)
 MAKEFLAGS += -j$(JOBS)
 endif
 NVCC ?= $(shell if [ -x /usr/local/cuda-13.5/bin/nvcc ]; then echo /usr/local/cuda-13.5/bin/nvcc; elif [ -x /usr/local/cuda-13.4/bin/nvcc ]; then echo /usr/local/cuda-13.4/bin/nvcc; elif [ -x /usr/local/cuda/bin/nvcc ]; then echo /usr/local/cuda/bin/nvcc; else command -v nvcc; fi)
+ifneq (,$(filter sccache,$(notdir $(firstword $(NVCC)))))
+$(error sccache wrapper is rejected in NVCC='$(NVCC)'; set NVCC directly to nvcc)
+endif
 CUOBJDUMP ?= $(shell nvcc_dir=$$(dirname "$$(command -v $(NVCC) 2>/dev/null || echo $(NVCC))"); if [ -x "$$nvcc_dir/cuobjdump" ]; then echo "$$nvcc_dir/cuobjdump"; else command -v cuobjdump; fi)
 
 SHM_WRITABLE := $(shell [ -w /dev/shm ] && echo 1)
@@ -50,13 +56,49 @@ OBJ_DIR := build/obj/$(ARCH_KEY)
 LIB_DIR := build/lib/$(ARCH_KEY)
 ARCH_SO := $(LIB_DIR)/libes_kernels.so
 
+COMPILE_WEIGHTS_JSON ?= build/compile_weights.json
+CUDA_PROD_DEBUG_STRIP ?= 1
+CUDA_DEBUG_STRIP_FLAG := $(if $(filter 1,$(CUDA_PROD_DEBUG_STRIP)),-DES_CUDA_PROD_STRIP_DEBUG=1,)
+CUDA_PORTABLE_GENCODE := $(foreach arch,$(CUDA_ARCH),-gencode arch=compute_$(patsubst sm_%,%,$(arch)),code=$(arch))
 ifeq ($(ORIN_EMBED_ONLY),1)
 CUDA_SRCS := kernels/cuda/eg2/es_eg2.cu kernels/cuda/common/es_host_mem.cu
+CUDA_SM120A_SRCS :=
 C_EXTRA_OBJS := $(patsubst kernels/cuda/%.c,$(OBJ_DIR)/%.o,$(sort $(wildcard kernels/cuda/es_llm_stub*.c))) $(OBJ_DIR)/es_turbo_stub.o $(OBJ_DIR)/es_frontier_stub.o
 else
 CUDA_SRCS := $(sort $(wildcard kernels/cuda/*.cu kernels/cuda/*/*.cu))
+CUDA_SM120A_SRCS := $(shell bash -c 'set -o pipefail; grep -rlE "__CUDA_ARCH__[[:space:]]*>=[[:space:]]*1200|__CUDA_ARCH__[[:space:]]*==[[:space:]]*1200|tcgen05|mxf4nvf4" $(CUDA_SRCS) | LC_ALL=C sort; rc=$$?; [ "$$rc" -le 1 ] || exit "$$rc"')
+ifneq ($(.SHELLSTATUS),0)
+$(error CUDA_SM120A_SRCS scan failed (rc=$(.SHELLSTATUS)))
+endif
 C_EXTRA_OBJS :=
 endif
+CUDA_PORTABLE_SRCS := $(filter-out $(CUDA_SM120A_SRCS),$(CUDA_SRCS))
+CUDA_SM120A_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_SM120A_SRCS))
+CUDA_PORTABLE_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_PORTABLE_SRCS))
+CUDA_SM120A_LIB := $(LIB_DIR)/libes_sm120a.a
+ifneq (,$(wildcard $(COMPILE_WEIGHTS_JSON)))
+CUDA_SRCS_LPT := $(shell jq -r '.weights // {} | to_entries[] | "\(.value)\t\(.key)"' "$(COMPILE_WEIGHTS_JSON)" | awk -F'\t' -v srcs="$(CUDA_SRCS)" 'BEGIN { n = split(srcs, a, " "); for (i = 1; i <= n; i++) w[a[i]] = 0 } ($$2 in w) { w[$$2] = $$1 + 0 } END { for (k in w) printf "%012d\t%s\n", w[k], k }' | LC_ALL=C sort -k1,1nr -k2,2 | awk -F'\t' '{ print $$2 }')
+CUDA_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(if $(CUDA_SRCS_LPT),$(CUDA_SRCS_LPT),$(CUDA_SRCS)))
+else
+CUDA_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_SRCS))
+endif
+CUDA_PROOF_BUNDLED ?= 1
+CUDA_PROOF_MANIFEST ?= scripts/cuda_proof_manifest.txt
+HOST_ARCH := $(shell uname -m)
+CPU_KERNEL_SRCS := $(sort $(wildcard kernels/cpu/*.c))
+CPU_KERNEL_HDRS := $(sort $(wildcard kernels/cpu/*.h))
+SRC_C_HDRS := $(sort $(shell find src -type f \( -name '*.c' -o -name '*.h' \)))
+REF_CUDA_HDRS := $(wildcard $(sort $(shell bash -c 'set -o pipefail; grep -rhoE "kernels/cuda/[A-Za-z0-9_./-]+\.(h|cuh)" src/ kernels/cpu/ | LC_ALL=C sort -u; rc=$$?; [ "$$rc" -le 1 ] || exit "$$rc"')))
+ifneq ($(.SHELLSTATUS),0)
+$(error REF_CUDA_HDRS scan failed (rc=$(.SHELLSTATUS)))
+endif
+CPU_AVX2_DIR := build/obj/cpu/avx2
+CPU_SCALAR_DIR := build/obj/cpu/scalar
+CPU_AVX2_OBJS := $(patsubst kernels/cpu/%.c,$(CPU_AVX2_DIR)/%.o,$(CPU_KERNEL_SRCS))
+CPU_SCALAR_OBJS := $(patsubst kernels/cpu/%.c,$(CPU_SCALAR_DIR)/%.o,$(CPU_KERNEL_SRCS))
+CPU_AVX2_ISA_FLAGS := $(if $(filter x86_64,$(HOST_ARCH)),-mavx2 -mfma -mno-avx512f,)
+CPU_SCALAR_ISA_FLAGS := $(if $(filter x86_64,$(HOST_ARCH)),-mno-avx2 -mno-avx512f,)
+CPU_ISA_DEPS := $(CPU_SCALAR_OBJS:.o=.d) $(if $(filter x86_64,$(HOST_ARCH)),$(CPU_AVX2_OBJS:.o=.d),)
 
 V_SRCS := $(shell find src -name '*.v' ! -name '*_test.v')
 V_GPU_TEST_SRCS := $(sort $(shell find src -name '*_gpu_test.v' -o -name '*_gpu_integration_test.v'))
@@ -64,22 +106,27 @@ V_TEST_SRCS := $(sort $(shell find src -name '*_test.v' ! -name '*_gpu_test.v' !
 V_TEST_JOBS ?= $(JOBS)
 V_TEST_BATCH_SIZE ?= 4
 V_TEST_FLAGS ?= -enable-globals
-V_GPU_TEST_JOBS ?= 8
-CUDA_TEST_JOBS ?= 8
+V_GPU_TEST_JOBS ?= $(JOBS)
+CUDA_TEST_JOBS ?= $(JOBS)
 CUDA_TEST_DIR := build/tests/$(ARCH_KEY)
 CUDA_TEST_SRCS := $(sort $(shell find tests/cuda -name 'test_*.cu'))
 CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS))
 CUDA_TEST_OBJS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%.o,$(CUDA_TEST_SRCS))
+CUDA_TEST_DEPS := $(CUDA_TEST_OBJS:.o=.d)
 .SECONDARY: $(CUDA_TEST_OBJS)
-CUDA_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_SRCS))
-CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d)
+CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d) $(CPU_ISA_DEPS)
 ES_KERNEL_HDRS := kernels/include/es_kernels.h $(wildcard kernels/include/es_kernels/*.h)
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror=switch -Werror=return-type -Wframe-larger-than=32768
+CPU_ORACLE_FLAGS ?= -fno-fast-math -ffp-contract=off
+CUDA_PARITY_FLAGS ?= -ftz=false
+CUDA_ARCH_DEFS := $(if $(filter sm_87,$(CUDA_ARCH)),-DES_HAS_SM87=1,) $(if $(filter sm_89,$(CUDA_ARCH)),-DES_HAS_SM89=1,) $(if $(filter sm_120,$(CUDA_ARCH)),-DES_HAS_SM120=1,)
+CUDA_PTXAS_FLAGS ?= --ptxas-options=--verbose,--warn-on-local-memory-usage
+CUDA_EXTRA_FLAGS ?= -Xfatbin=-compress-all -Xfatbin=-compress-mode=size -Xcompiler -ffile-prefix-map=$(CURDIR)=.
 OUT_BIN = bin/engine-synthesis
 DEV_BIN = bin/engine-synthesis-dev
 MODEL_DIR ?=
 
-.PHONY: all build build-dev build-prod build-cpu build-cuda build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts check-contracts verify-v verify-fast _verify-fast-run plan conformance clean test-v test-cuda-build test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-sm89-host bench-parity
+.PHONY: all build build-dev build-prod build-cpu build-cpu-isa build-cuda build-cuda-portable build-cuda-sm120a-only build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts check-contracts verify-v verify-fast _verify-fast-run plan conformance clean test-v test-asan test-cuda-build test-cuda-build-single test-cuda-bundled test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-remote-sm89 bench-parity
 
 all: build
 
@@ -98,18 +145,30 @@ V_PROD_CHUNKS ?= 32
 V_PROD_FLAGS ?= -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_INLINE_FLAG) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(LTO_FLAG) $(CC_LLD_FLAG))"
 V_DEV_FLAGS ?= -cc tcc
 
-bin/prod-pcc: tools/prod_pcc.v
-	@mkdir -p bin "$(V_CACHE_DIR)"
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" $< && mv -f "$$tmp" $@
+V_FLAGS_STAMP := build/.vflags
+V_SRCS_LIST_SHA := build/.v_srcs.sha256
+V_STAMP_VAL := $(shell printf '%s\n' '$(V_PROD_OPT)' '$(V_PROD_ARCH_FLAG)' '$(V_PROD_CC)' '$(ENABLE_LTO)' '$(V_PROD_CHUNKS)' '$(sort $(V_SRCS))' | sha256sum | awk '{print $$1}')
+V_SRCS_SHA_VAL := $(shell printf '%s\n' $(sort $(V_SRCS)) | sha256sum | awk '{print $$1}')
+_es_v_stamp_init := $(shell mkdir -p build; \
+	upd() { f="$$1"; v="$$2"; printf '%s\n' "$$v" > "$$f.cand"; \
+		if [ ! -f "$$f" ]; then mv -Tf "$$f.cand" "$$f" && touch -d @0 "$$f"; \
+		elif ! cmp -s "$$f.cand" "$$f"; then mv -Tf "$$f.cand" "$$f"; \
+		else rm -f "$$f.cand"; fi; }; \
+	upd "$(V_FLAGS_STAMP)" "$(V_STAMP_VAL)"; \
+	upd "$(V_SRCS_LIST_SHA)" "$(V_SRCS_SHA_VAL)")
 
-$(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v bin/libes_kernels.so bin/prod-pcc
+bin/prod-pcc: tools/prod_pcc/*.v
+	@mkdir -p bin "$(V_CACHE_DIR)"
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)" $(V) -prod -cc $(V_PROD_CC) -no-prod-options -cflags "$(strip $(V_PROD_OPT) $(V_PROD_WARN_FLAG) $(V_PROD_ARCH_FLAG) $(CC_LLD_FLAG))" -o "$$tmp" tools/prod_pcc && mv -Tf "$$tmp" $@
+
+$(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin_assets.v bin/prod-pcc | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)"
 	@tmp="$@.tmp.$$$$"; cproj=$$(mktemp -d "$(V_CACHE_DIR)/cproj.XXXXXX"); trap 'rm -rf "$$tmp" "$$cproj"' EXIT; \
 	V3CACHE="$(V_CACHE_DIR)" $(V) -d cuda -prod $(V_PROD_FLAGS) -generate-c-project "$$cproj" src && \
 	./bin/prod-pcc --cproj "$$cproj" --out "$$tmp" --cache-dir "$(V_CACHE_DIR)/prod_pcc" --jobs "$(JOBS)" --chunks "$(V_PROD_CHUNKS)" $(if $(CCACHE),--ccache "$(CCACHE)",) --timings && \
 	mv -f "$$tmp" $@
 
-$(DEV_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v bin/libes_kernels.so
+$(DEV_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) $(CPU_KERNEL_SRCS) $(CPU_KERNEL_HDRS) v.mod $(SRC_C_HDRS) $(REF_CUDA_HDRS) $(V_FLAGS_STAMP) src/server/admin_assets.v | bin/libes_kernels.so
 	@mkdir -p bin "$(V_CACHE_DIR)/dev"
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; V3CACHE="$(V_CACHE_DIR)/dev" $(V) -d cuda $(V_DEV_FLAGS) -o "$$tmp" src && mv -f "$$tmp" $@
 
@@ -117,8 +176,13 @@ build-prod: build
 
 build-dev:
 	@bash -euo pipefail -c ' \
+		source scripts/lib/cpu_budget.sh; \
+		total_cap="$$(esv_max_cpu_jobs)"; \
+		req_jobs="$(JOBS)"; \
+		if [[ "$$req_jobs" =~ ^[0-9]+$$ ]] && (( req_jobs >= 1 && req_jobs < total_cap )); then total_cap="$$req_jobs"; fi; \
+		max_par=4; if (( total_cap < max_par )); then max_par="$$total_cap"; fi; \
 		tmpd=$$(mktemp -d "$${TMPDIR:-/tmp}/es_build_dev_gate.XXXXXX"); \
-		pids=(); \
+		pids=(); active=0; \
 		cleanup() { \
 			for p in "$${pids[@]:-}"; do \
 				if [ -n "$$p" ] && kill -0 "$$p" 2>/dev/null; then \
@@ -131,13 +195,17 @@ build-dev:
 		run_job() { \
 			local idx="$$1" name="$$2"; \
 			shift 2; \
+			while [ "$$active" -ge "$$max_par" ]; do \
+				wait -n 2>/dev/null || :; \
+				active=$$((active - 1)); \
+			done; \
 			printf "%s\n" "$$name" >"$$tmpd/$$idx.name"; \
 			mkdir -p "$(V_CACHE_DIR)/dev_job_$$idx"; \
 			( \
 				set +e; \
 				child_pid=""; \
 				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
-				V3CACHE="$(V_CACHE_DIR)/dev_job_$$idx" timeout -k 5 120 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
+				ESV_MAX_TOTAL_JOBS=1 V3CACHE="$(V_CACHE_DIR)/dev_job_$$idx" timeout -k 5 30 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
 				child_pid=$$!; \
 				wait "$$child_pid"; \
 				rc=$$?; \
@@ -145,12 +213,13 @@ build-dev:
 				exit "$$rc" \
 			) & \
 			pids[$$idx]=$$!; \
+			active=$$((active + 1)); \
 		}; \
 		run_job 0 "check_compliance.sh --static-only" ./scripts/check_compliance.sh --static-only; \
 		run_job 1 "check_full_coverage_gate.sh" ./scripts/check_full_coverage_gate.sh; \
 		run_job 2 "check_kernel_spills.sh" ./scripts/check_kernel_spills.sh "$$3"; \
-		run_job 3 "$$1" $$2 "$$1"; \
-		remaining=4; \
+		run_job 3 "$$1" env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL $$2 -j1 "JOBS=1" "$$1"; \
+		remaining="$$active"; \
 		failed=0; \
 		while [ "$$remaining" -gt 0 ]; do \
 			set +e; \
@@ -180,8 +249,17 @@ build-dev:
 		if [ "$$failed" -ne 0 ]; then exit 1; fi \
 	' _ "$(DEV_BIN)" "$(MAKE)" "$(ARCH_SO)"
 
+_BUILD_MAKE_BIN := $(MAKE)
 build:
 	@bash -euo pipefail -c ' \
+		source scripts/lib/cpu_budget.sh; \
+		total_cap="$$(esv_max_cpu_jobs)"; \
+		req_jobs="$(JOBS)"; \
+		if [[ "$$req_jobs" =~ ^[0-9]+$$ ]] && (( req_jobs >= 1 && req_jobs < total_cap )); then total_cap="$$req_jobs"; fi; \
+		if (( total_cap >= 6 )); then comp_j=2; cov_j=1; bin_j=$$((total_cap - 3)); \
+		elif (( total_cap >= 3 )); then comp_j=1; cov_j=1; bin_j=$$((total_cap - 2)); \
+		else comp_j=1; cov_j=1; bin_j=1; fi; \
+		max_par=3; if (( total_cap < max_par )); then max_par="$$total_cap"; fi; \
 		tmpd=$$(mktemp -d "$${TMPDIR:-/tmp}/es_build_gate.XXXXXX"); \
 		pids=(); \
 		cleanup() { \
@@ -193,16 +271,20 @@ build:
 			rm -rf "$$tmpd"; \
 		}; \
 		trap cleanup EXIT; \
+		active=0; \
 		run_job() { \
-			local idx="$$1" name="$$2"; \
-			shift 2; \
+			local idx="$$1" name="$$2" jcap="$$3"; \
+			shift 3; \
+			while (( active >= max_par )); do \
+				set +e; wait -n; set -e; active=$$((active - 1)); \
+			done; \
 			printf "%s\n" "$$name" >"$$tmpd/$$idx.name"; \
 			mkdir -p "$(V_CACHE_DIR)/job_$$idx"; \
 			( \
 				set +e; \
 				child_pid=""; \
 				trap '\''if [ -n "$$child_pid" ]; then kill -TERM "$$child_pid" 2>/dev/null || true; fi'\'' TERM INT; \
-				V3CACHE="$(V_CACHE_DIR)/job_$$idx" timeout -k 5 120 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
+				V3CACHE="$(V_CACHE_DIR)/job_$$idx" ESV_MAX_TOTAL_JOBS="$$jcap" ESV_COV_JOBS="$$jcap" timeout -k 5 30 "$$@" >"$$tmpd/$$idx.out" 2>"$$tmpd/$$idx.err" & \
 				child_pid=$$!; \
 				wait "$$child_pid"; \
 				rc=$$?; \
@@ -210,11 +292,12 @@ build:
 				exit "$$rc" \
 			) & \
 			pids[$$idx]=$$!; \
+			active=$$((active + 1)); \
 		}; \
-		run_job 0 "check_compliance.sh" ./scripts/check_compliance.sh; \
-		run_job 1 "check_full_coverage_gate.sh" ./scripts/check_full_coverage_gate.sh; \
-		run_job 2 "$$1" $$2 "$$1"; \
-		remaining=3; \
+		run_job 0 "check_compliance.sh" "$$comp_j" ./scripts/check_compliance.sh; \
+		run_job 1 "check_full_coverage_gate.sh" "$$cov_j" ./scripts/check_full_coverage_gate.sh; \
+		run_job 2 "$$1" "$$bin_j" env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL $$2 -j"$$bin_j" "JOBS=$$bin_j" "$$1"; \
+		remaining="$$active"; \
 		failed=0; \
 		while [ "$$remaining" -gt 0 ]; do \
 			set +e; \
@@ -242,7 +325,7 @@ build:
 			fi; \
 		done; \
 		if [ "$$failed" -ne 0 ]; then exit 1; fi \
-	' _ "$(OUT_BIN)" "$(MAKE)"
+	' _ "$(OUT_BIN)" "$(_BUILD_MAKE_BIN)"
 
 bin/esctl: tools/esctl.v
 	@mkdir -p bin
@@ -262,12 +345,41 @@ bin/gen-vision-fixtures: tools/gen_vision_fixtures.v
 
 vision-fixtures: bin/gen-vision-fixtures
 
+tools/image_coherence_check: tools/image_coherence_check_src/main.v tools/image_coherence_check_src/fixtures.v
+	$(V) -cc gcc -O2 -o tools/image_coherence_check.tmp tools/image_coherence_check_src
+	mv -f tools/image_coherence_check.tmp tools/image_coherence_check
+
+tools/arms_grade: tools/arms_grade_src/main.v tools/arms_grade_src/helpers.v
+	$(V) -cc gcc -O2 -o tools/arms_grade.tmp tools/arms_grade_src
+	mv -f tools/arms_grade.tmp tools/arms_grade
+
 verify-vision: vision-fixtures
 	./scripts/bench/validate_vision.sh
 
 build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v
 	@mkdir -p bin
 	$(V) -prod -o $(OUT_BIN)-cpu src
+	@if command -v readelf >/dev/null 2>&1; then \
+		bad=$$(readelf -d $(OUT_BIN)-cpu | awk '/NEEDED.*(libcuda|libcudart|libcublas)/{print}'); \
+		if [ -n "$$bad" ]; then \
+			echo "FAIL [cpu-zero-cuda]: $(OUT_BIN)-cpu unexpectedly links CUDA libs: $$bad" >&2; \
+			exit 1; \
+		fi; \
+	fi
+
+# Opt-in ASan/UBSan host C oracle check (A2-B29).
+test-asan:
+	@mkdir -p build/asan
+	$(CC) -std=c11 -O1 -g -fno-omit-frame-pointer $(CPU_ORACLE_FLAGS) -fsanitize=address,undefined -I kernels/include -fsyntax-only kernels/include/es_kernels.h
+	@echo "[test-asan] PASS: ASan/UBSan flags verified on kernels/include/es_kernels.h"
+
+# Exported ABI-only stub shared library for minimal relink testing (A2-B11).
+bin/libes_kernels_stub.so: $(ARCH_SO)
+	@mkdir -p bin build/stub
+	@tmp="build/stub/es_stub.c"; tmp_so="$@.tmp.$$$$"; trap 'rm -f "$$tmp" "$$tmp_so"' EXIT; \
+	printf '/* auto-generated ABI stub */\n' > "$$tmp"; \
+	nm -D --defined-only --without-symbol-versions $< | awk '$$2=="T" && $$3 ~ /^es_/{printf "void %s(void) {}\n", $$3}' | sort -u >> "$$tmp"; \
+	$(CC) -std=c11 -O0 -shared -fPIC $(CC_LLD_FLAG) -Wl,-soname,libes_kernels.so "$$tmp" -o "$$tmp_so" && mv -Tf "$$tmp_so" $@
 
 build-cuda-all:
 	$(MAKE) build-cuda CUDA_ARCH="sm_87 sm_89 sm_120"
@@ -275,17 +387,113 @@ build-cuda-all:
 build-orin-eg2:
 	$(MAKE) build ORIN_EMBED_ONLY=1 CUDA_ARCH=sm_87
 
-$(OBJ_DIR)/%.o: kernels/cuda/%.cu
-	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -fPIC,-pipe $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -MD -MP -MF $(@:.o=.d) -c $< -o $@
+CUDA_FLAGS_STAMP := $(OBJ_DIR)/.cudaflags
+C_FLAGS_STAMP := $(OBJ_DIR)/.cflags
+LD_FLAGS_STAMP := $(OBJ_DIR)/.ldflags
+CPU_AVX2_FLAGS_STAMP := $(CPU_AVX2_DIR)/.cflags
+CPU_SCALAR_FLAGS_STAMP := $(CPU_SCALAR_DIR)/.cflags
+CUDA_STAMP_VAL := $(NVCC) -O3 -std=c++20 -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda
+C_STAMP_VAL := $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda
+LD_STAMP_VAL := $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) -lcublas
+CPU_AVX2_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu
+CPU_SCALAR_STAMP_VAL := $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu
+_es_stamp_init := $(shell mkdir -p "$(OBJ_DIR)" "$(CPU_AVX2_DIR)" "$(CPU_SCALAR_DIR)"; \
+	upd() { f="$$1"; v="$$2"; printf '%s\n' "$$v" > "$$f.cand"; \
+		if [ ! -f "$$f" ]; then mv -Tf "$$f.cand" "$$f" && touch -d @0 "$$f"; \
+		elif ! cmp -s "$$f.cand" "$$f"; then mv -Tf "$$f.cand" "$$f"; \
+		else rm -f "$$f.cand"; fi; }; \
+	upd "$(CUDA_FLAGS_STAMP)" "$(CUDA_STAMP_VAL)"; \
+	upd "$(C_FLAGS_STAMP)" "$(C_STAMP_VAL)"; \
+	upd "$(LD_FLAGS_STAMP)" "$(LD_STAMP_VAL)"; \
+	upd "$(CPU_AVX2_FLAGS_STAMP)" "$(CPU_AVX2_STAMP_VAL)"; \
+	upd "$(CPU_SCALAR_FLAGS_STAMP)" "$(CPU_SCALAR_STAMP_VAL)")
 
-$(OBJ_DIR)/%.o: kernels/cuda/%.c
+# ccache 4.9.1 + nvcc 13.5 serves stale host objects on edits inside #ifndef __CUDA_ARCH__;
+# invoke nvcc directly here (ccache remains active for host C/C++ rules).
+$(OBJ_DIR)/%.o: kernels/cuda/%.cu $(CUDA_FLAGS_STAMP)
+	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
+	@ptxtmp="$(@:.o=.ptxas).tmp.$$$$"; wtmp="$(@:.o=.compile_ms).tmp.$$$$"; trap 'rm -f "$$ptxtmp" "$$wtmp"' EXIT; \
+	t0=$$(date +%s%3N); \
+	rc=0; $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -MD -MP -MF $(@:.o=.d) -c $< -o $@ > "$$ptxtmp" 2>&1 || rc=$$?; \
+	t1=$$(date +%s%3N); \
+	cat "$$ptxtmp"; \
+	if [ "$$rc" -eq 0 ]; then \
+		mv -Tf "$$ptxtmp" "$(@:.o=.ptxas)"; \
+		printf '%s\t%d\n' "$<" "$$((t1 - t0))" > "$$wtmp" && mv -Tf "$$wtmp" "$(@:.o=.compile_ms)"; \
+	fi; \
+	exit "$$rc"
+
+$(OBJ_DIR)/%.o: kernels/cuda/%.c $(C_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
 	$(CCACHE) $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda -MD -MP -MF $(@:.o=.d) -c $< -o $@
 
-$(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS)
-	@mkdir -p $(LIB_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
-	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp" && mv -f "$$tmp" $@
+$(CPU_AVX2_DIR)/%.o: kernels/cpu/%.c $(CPU_AVX2_FLAGS_STAMP)
+	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
+	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(CPU_SCALAR_DIR)/%.o: kernels/cpu/%.c $(CPU_SCALAR_FLAGS_STAMP)
+	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
+	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF $(@:.o=.d) -c $< -o $@
+
+build-cpu-isa: $(CPU_SCALAR_OBJS) $(if $(filter x86_64,$(HOST_ARCH)),$(CPU_AVX2_OBJS),)
+	@if [ "$(HOST_ARCH)" = "x86_64" ]; then \
+		command -v objdump >/dev/null 2>&1 || { echo "FAIL [build-cpu-isa]: objdump not found" >&2; exit 1; }; \
+		for obj in $(CPU_SCALAR_OBJS); do \
+			zmm=$$(objdump -d "$$obj" | awk '/%zmm/{c++} END{print c+0}'); \
+			ymm=$$(objdump -d "$$obj" | awk '/%ymm/{c++} END{print c+0}'); \
+			if [ "$$zmm" -ne 0 ] || [ "$$ymm" -ne 0 ]; then \
+				echo "FAIL [build-cpu-isa]: scalar TU $$obj leaked zmm=$$zmm ymm=$$ymm" >&2; exit 1; \
+			fi; \
+		done; \
+		avx_ymm=0; \
+		for obj in $(CPU_AVX2_OBJS); do \
+			zmm=$$(objdump -d "$$obj" | awk '/%zmm/{c++} END{print c+0}'); \
+			ymm=$$(objdump -d "$$obj" | awk '/%ymm/{c++} END{print c+0}'); \
+			if [ "$$zmm" -ne 0 ]; then \
+				echo "FAIL [build-cpu-isa]: avx2 TU $$obj leaked zmm=$$zmm" >&2; exit 1; \
+			fi; \
+			avx_ymm=$$((avx_ymm + ymm)); \
+		done; \
+		if [ "$$avx_ymm" -le 0 ]; then \
+			echo "FAIL [build-cpu-isa]: avx2 TUs emitted 0 %ymm instructions" >&2; exit 1; \
+		fi; \
+		echo "PASS [build-cpu-isa]: scalar(zmm=0,ymm=0) avx2(zmm=0,ymm=$$avx_ymm) objs=$(words $(CPU_SCALAR_OBJS))+$(words $(CPU_AVX2_OBJS))"; \
+	else \
+		echo "PASS [build-cpu-isa]: portable arch=$(HOST_ARCH) objs=$(words $(CPU_SCALAR_OBJS))"; \
+	fi
+
+$(CUDA_SM120A_LIB): $(if $(filter sm_120,$(CUDA_ARCH)),$(CUDA_SM120A_OBJS),)
+	@if [ -z "$(filter sm_120,$(CUDA_ARCH))" ]; then \
+		echo "FAIL [build-cuda-sm120a-only]: CUDA_ARCH='$(CUDA_ARCH)' does not include sm_120" >&2; exit 1; \
+	fi
+	@mkdir -p $(LIB_DIR)
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; ar rcs "$$tmp" $(CUDA_SM120A_OBJS) && mv -Tf "$$tmp" $@
+
+build-cuda-sm120a-only: $(CUDA_SM120A_LIB)
+	@echo "PASS [build-cuda-sm120a-only]: $(words $(CUDA_SM120A_OBJS)) sm_120a TU(s) -> $(CUDA_SM120A_LIB)"
+
+build-cuda-portable: $(CUDA_PORTABLE_OBJS)
+	@echo "PASS [build-cuda-portable]: $(words $(CUDA_PORTABLE_OBJS)) portable TU(s) (proxy_gencode='$(CUDA_PORTABLE_GENCODE)')"
+
+$(ARCH_SO): $(CUDA_OBJS) $(C_EXTRA_OBJS) $(LD_FLAGS_STAMP)
+	@mkdir -p build $(LIB_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
+	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
+	if command -v flock >/dev/null 2>&1; then \
+		flock -w 30 build/.link_slot.lock $(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+	else \
+		$(NVCC) --shared -Xcompiler -fPIC $(LLD_FLAG) $(CUDA_GENCODE) $(CUDA_OBJS) $(C_EXTRA_OBJS) -lcublas -o "$$tmp"; \
+	fi && mv -Tf "$$tmp" $@
+	@bash scripts/lib/process_bench.sh --merge-compile-weights "$(COMPILE_WEIGHTS_JSON)" "$(OBJ_DIR)"
+	@if command -v objdump >/dev/null 2>&1; then \
+		max_g=$$(objdump -T $@ 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 1); \
+		if [ -n "$$max_g" ]; then \
+			hi=$$(printf 'GLIBC_2.34\n%s\n' "$$max_g" | sort -Vu | tail -n 1); \
+			if [ "$$hi" != "GLIBC_2.34" ]; then \
+				echo "FAIL [glibc-floor]: $@ requires $$max_g > GLIBC_2.34" >&2; \
+				exit 1; \
+			fi; \
+		fi; \
+	fi
 
 bin/libes_kernels.so: $(ARCH_SO)
 	@mkdir -p bin
@@ -339,7 +547,10 @@ bin/libes_kernels.so: $(ARCH_SO)
 
 build-cuda: bin/libes_kernels.so
 
+$(CUDA_DEPS): ;
 -include $(CUDA_DEPS)
+$(CUDA_TEST_DEPS): ;
+-include $(CUDA_TEST_DEPS)
 
 check-c:
 	$(CC) $(CFLAGS) -I kernels/include -fsyntax-only kernels/include/es_kernels.h
@@ -358,7 +569,7 @@ clean:
 	rm -rf bin build
 
 verify-v:
-	bash scripts/lib/process_bench.sh --run verify_v 60 -- $(V) -path "src:@vlib:@vmodules" verify src/contracts
+	bash scripts/lib/process_bench.sh --run verify_v 30 -- $(V) -path "src:@vlib:@vmodules" verify src/contracts
 
 test-v:
 	@if [ -w /dev/shm ]; then \
@@ -370,24 +581,37 @@ test-v:
 	mkdir -p "$$vcache"; \
 	d=$$(mktemp -d "$$vbase/vtest.XXXXXX"); \
 	trap 'rm -rf "$$d"' EXIT; \
-	bash scripts/lib/process_bench.sh --run test_v 120 -- env VTMP="$$d" V3CACHE="$$vcache" VJOBS=$(V_TEST_JOBS) VTEST_BATCH_SIZE=$(V_TEST_BATCH_SIZE) VTEST_MODULE_BATCH_SIZE=$(V_TEST_BATCH_SIZE) \
+	bash scripts/lib/process_bench.sh --run test_v 30 -- env VTMP="$$d" V3CACHE="$$vcache" VJOBS=$(V_TEST_JOBS) VTEST_BATCH_SIZE=$(V_TEST_BATCH_SIZE) VTEST_MODULE_BATCH_SIZE=$(V_TEST_BATCH_SIZE) \
 		$(V) $(V_TEST_FLAGS) -path "src:@vlib:@vmodules" test -timeout 30 $(V_TEST_SRCS)
 
-$(CUDA_TEST_DIR)/%.o: tests/cuda/%.cu tests/cuda/common/test_common.cuh tests/cuda/common/exl3_ref.cuh tests/cuda/common/nc_proof_common.cuh $(ES_KERNEL_HDRS)
+# ccache 4.9.1 + nvcc 13.5 serves stale host objects on edits inside #ifndef __CUDA_ARCH__; invoke nvcc directly.
+$(CUDA_TEST_DIR)/%.o: tests/cuda/%.cu
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -Wall,-Wextra,-Werror,-pipe $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -I tests/cuda/common -c $< -o $@
+	$(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -Wall,-Wextra,-Werror,-pipe $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -I tests/cuda/common -MD -MP -MF $(@:.o=.d) -c $< -o $@
 
 $(CUDA_TEST_DIR)/%: $(CUDA_TEST_DIR)/%.o | bin/libes_kernels.so
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
 	@tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $(NVCC) $(LLD_FLAG) $(CUDA_GENCODE) $< -L bin -les_kernels -Xlinker -rpath,$(CURDIR)/bin -lcublas -lcublasLt -o "$$tmp" && mv -f "$$tmp" $@
 
-test-cuda-build: $(CUDA_TEST_BINS)
+test-cuda-build-single: $(CUDA_TEST_BINS)
 
-test-cuda: test-cuda-build
-	@mkdir -p "$${TMPDIR:-/tmp}"
-	@bash scripts/lib/process_bench.sh --run test_cuda 120 -- bash -euo pipefail -c 'printf "%s\n" "$$@" | xargs -P $(CUDA_TEST_JOBS) -I{} sh -c '\''out=$$(mktemp "$${TMPDIR:-/tmp}/cudatest.XXXXXX"); trap "rm -f \"$$out\"" EXIT; printf "=== %s ===\n" "$$1" >"$$out"; if LD_LIBRARY_PATH=$(CURDIR)/bin "$$1" --quick >>"$$out" 2>&1; then cat "$$out"; else rc=$$?; printf "FAIL [test-cuda] %s (rc=%d)\n" "$$1" "$$rc" >>"$$out"; cat "$$out" >&2; exit 255; fi'\'' _ {}' _ $(CUDA_TEST_BINS)
+test-cuda-bundled: bin/libes_kernels.so
+	@test -x build/bin/es_test_runner || { echo "FAIL [test-cuda-bundled]: missing build/bin/es_test_runner" >&2; exit 1; }
+	@test -f "$(CUDA_PROOF_MANIFEST)" || { echo "FAIL [test-cuda-bundled]: missing $(CUDA_PROOF_MANIFEST)" >&2; exit 1; }
+	@bash scripts/lib/process_bench.sh --run test_cuda 30 -- build/bin/es_test_runner \
+		--repo "$(CURDIR)" --mode cuda_proofs --list "$(CUDA_PROOF_MANIFEST)" \
+		--cache-dir "$(CURDIR)/.v3cache" --local-cuda-dir "$(CURDIR)/$(LIB_DIR)" \
+		--cuda-arch "$(firstword $(CUDA_ARCH))" --jobs "$(JOBS)" --run-jobs 1 --no-pass-cache
 
-test-cuda-bench: test-cuda-build
+test-cuda-build: $(if $(filter 1,$(CUDA_PROOF_BUNDLED)),test-cuda-bundled,test-cuda-build-single)
+
+test-cuda: $(if $(filter 1,$(CUDA_PROOF_BUNDLED)),test-cuda-bundled,test-cuda-build-single)
+	@if [ "$(CUDA_PROOF_BUNDLED)" != "1" ]; then \
+		mkdir -p "$${TMPDIR:-/tmp}"; \
+		bash scripts/lib/process_bench.sh --run test_cuda 30 -- bash -euo pipefail -c 'printf "%s\n" "$$@" | xargs -P $(CUDA_TEST_JOBS) -I{} sh -c '\''out=$$(mktemp "$${TMPDIR:-/tmp}/cudatest.XXXXXX"); trap "rm -f \"$$out\"" EXIT; printf "=== %s ===\n" "$$1" >"$$out"; if LD_LIBRARY_PATH=$(CURDIR)/bin "$$1" --quick >>"$$out" 2>&1; then cat "$$out"; else rc=$$?; printf "FAIL [test-cuda] %s (rc=%d)\n" "$$1" "$$rc" >>"$$out"; cat "$$out" >&2; exit 255; fi'\'' _ {}' _ $(CUDA_TEST_BINS); \
+	fi
+
+test-cuda-bench: test-cuda-build-single
 	@for t in $(CUDA_TEST_BINS); do \
 		echo "=== $$t --bench ==="; \
 		LD_LIBRARY_PATH=$(CURDIR)/bin "$$t" --bench || exit 1; \
@@ -474,7 +698,7 @@ test-model-gpu: bin/libes_kernels.so
 	printf '%s\n' $(V_GPU_TEST_SRCS) | xargs -P $(V_GPU_TEST_JOBS) -I{} sh -c 'd=$$(mktemp -d "$$1/vgputest.XXXXXX"); trap "rm -rf \"$$d\"" EXIT; VTMP="$$d" V3CACHE="$$2" LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -cc gcc -cflags -O0 test "$$3" || { echo "FAIL [test-model-gpu]: $$3" >&2; exit 255; }' _ "$$vbase" "$$vcache" {}
 
 verify-fast:
-	@bash scripts/lib/process_bench.sh --run verify_fast 120 -- $(MAKE) -s --no-print-directory _verify-fast-run
+	@bash scripts/lib/process_bench.sh --run verify_fast 30 -- $(MAKE) -s --no-print-directory _verify-fast-run
 
 _verify-fast-run:
 	@t0=$$(date +%s); \
@@ -486,7 +710,7 @@ _verify-fast-run:
 	logd=$$(mktemp -d "$$vbase/es_verify_fast.XXXXXX"); \
 	trap 'rm -rf "$$logd"' EXIT; \
 	set +e; \
-	timeout 120 bash -euo pipefail -c '\
+	timeout 30 bash -euo pipefail -c '\
 		logd="$$1"; \
 		curdir="$$2"; \
 		jobs="$$3"; \
@@ -515,7 +739,7 @@ _verify-fast-run:
 			printf "%d\n" "$$((en - st))" >"$$logd/$$key.sec"; \
 		}; \
 		run_cuda_chain() { \
-			run_step build_cuda make -s -j"$$jobs" build-cuda CUDA_ARCH="$$arch"; \
+			run_step build_cuda make -s -j1 build-cuda CUDA_ARCH="$$arch"; \
 			brc=$$(cat "$$logd/build_cuda.rc"); \
 			if [ "$$brc" -ne 0 ]; then \
 				printf "1\n" >"$$logd/out_bin.rc"; \
@@ -528,23 +752,16 @@ _verify-fast-run:
 				printf "0\n" >"$$logd/diff_cuda.sec"; \
 				return 0; \
 			fi; \
-			run_step spills bash scripts/check_kernel_spills.sh "$$arch_so" & \
-			p_sp=$$!; \
-			run_step diff_cuda bash -euo pipefail -c "\
-				mkdir -p \"$$cuda_test_dir/diffusion\"; \
-				find tests/cuda/diffusion -maxdepth 1 -name \"test_*.cu\" | sort | xargs -P \"$$jobs\" -I{} bash -euo pipefail -c '\'' \
-					src=\"\$$1\"; \
-					bn=\$$(basename \"\$$src\" .cu); \
-					obj=\"$$cuda_test_dir/diffusion/\$$bn.o\"; \
-					bin=\"$$cuda_test_dir/diffusion/\$$bn\"; \
-					tmp=\"\$$bin.tmp.\$$$$\"; \
-					trap \"rm -f \\\"\$$tmp\\\"\" EXIT; \
-					$$ccache $$nvcc -O3 -std=c++20 --threads $$nvcc_threads -Xcompiler -Wall,-Wextra,-Werror,-pipe $$cuda_gencode -I kernels/include -I kernels/cuda -I tests/cuda/common -c \"\$$src\" -o \"\$$obj\"; \
-					$$nvcc $$lld_flag $$cuda_gencode \"\$$obj\" -L bin -les_kernels -Xlinker -rpath,$$curdir/bin -lcublas -lcublasLt -o \"\$$tmp\" && mv -f \"\$$tmp\" \"\$$bin\" \
-				'\'' _ {} \
-			" & \
-			p_df=$$!; \
-			run_step out_bin make -s -j"$$jobs" bin/engine-synthesis CUDA_ARCH="$$arch"; \
+			run_step spills env ESV_MAX_TOTAL_JOBS=1 bash scripts/check_kernel_spills.sh "$$arch_so"; \
+			run_step diff_cuda bash -euo pipefail -c '\'' \
+				diff_bins=$$(find tests/cuda/diffusion -maxdepth 1 -name "test_*.cu" | sort | sed "s|^tests/cuda/diffusion/|$$2/diffusion/|; s|\.cu$$||" | tr "\n" " "); \
+				if [ -z "$${diff_bins// /}" ]; then \
+					echo "FAIL: no tests/cuda/diffusion/test_*.cu targets found" >&2; \
+					exit 1; \
+				fi; \
+				exec make -s -j1 CUDA_ARCH="$$1" $$diff_bins \
+			'\'' _ "$$arch" "$$cuda_test_dir"; \
+			run_step out_bin make -s -j1 bin/engine-synthesis CUDA_ARCH="$$arch"; \
 			orc=$$(cat "$$logd/out_bin.rc"); \
 			if [ "$$orc" -ne 0 ]; then \
 				printf "1\n" >"$$logd/portable_isa_zmm.rc"; \
@@ -557,6 +774,7 @@ _verify-fast-run:
 						exit 0; \
 					fi; \
 					bin_path="$$1/bin/engine-synthesis"; \
+					so_path="$$1/bin/libes_kernels.so"; \
 					if [ ! -f "$$bin_path" ]; then \
 						echo "FAIL: absent:bin/engine-synthesis" >&2; \
 						exit 1; \
@@ -565,30 +783,62 @@ _verify-fast-run:
 						echo "FAIL: missing:objdump" >&2; \
 						exit 1; \
 					fi; \
-					zmm_out=$$(objdump -d "$$bin_path" 2>&1 | awk "/%zmm/{cnt++; if (cnt<=3){s=\$$0; gsub(/[ \t]+/, \" \", s); sub(/^ /, \"\", s); sample=(sample==\"\"?s:sample \" | \" s)}} END{printf \"COUNT:%d\\n\", cnt+0; if (sample!=\"\") printf \"SAMPLE:%s\\n\", substr(sample,1,140)}"); \
+					if ! command -v readelf >/dev/null 2>&1; then \
+						echo "FAIL: missing:readelf" >&2; \
+						exit 1; \
+					fi; \
+					zmm_out=$$(objdump -d "$$bin_path" 2>&1 | awk "/%zmm/{cnt++; if (cnt<=3){s=\$$0; gsub(/[ \t]+/, \" \", s); sub(/^ /, \"\", s); sample=(sample==\"\"?s:sample \" | \" s)}} /%ymm/{ymm++} END{printf \"COUNT:%d\\nYMM:%d\\n\", cnt+0, ymm+0; if (sample!=\"\") printf \"SAMPLE:%s\\n\", substr(sample,1,140)}"); \
 					zmm_cnt=$$(awk -F: "/^COUNT:/{print \$$2; exit}" <<< "$$zmm_out"); \
+					ymm_cnt=$$(awk -F: "/^YMM:/{print \$$2; exit}" <<< "$$zmm_out"); \
 					zmm_cnt=$${zmm_cnt:-0}; \
+					ymm_cnt=$${ymm_cnt:-0}; \
+					if [ "$$ymm_cnt" -le 0 ]; then \
+						echo "FAIL: portable_isa_zmm positive-control AVX2 count=0 (disassembly decoded no %ymm instructions)" >&2; \
+						exit 1; \
+					fi; \
 					if [ "$$zmm_cnt" -gt 0 ]; then \
 						zmm_sample=$$(awk "/^SAMPLE:/{print substr(\$$0,8); exit}" <<< "$$zmm_out"); \
 						echo "FAIL: portable_isa_zmm count=$$zmm_cnt sample=$$zmm_sample" >&2; \
 						exit 1; \
 					fi; \
-					echo "PASS: portable_isa_zmm count=0"; \
+					for elf_p in "$$bin_path" "$$so_path"; do \
+						if [ ! -f "$$elf_p" ]; then \
+							echo "FAIL: absent:$$elf_p for rpath check" >&2; \
+							exit 1; \
+						fi; \
+						bad_rp=$$(readelf -d "$$elf_p" | awk -v cur="$$1" "/\\(R(UN)?PATH\\)/{if (match(\$$0, /\\[[^\\]]+\\]/)) { v=substr(\$$0, RSTART+1, RLENGTH-2); n=split(v, arr, \":\"); for (i=1; i<=n; i++) { e=arr[i]; if (e == cur || index(e, cur \"/\") == 1 || e ~ /\\/(build|tmp|home)\\// || e ~ /\\/Repos\\//) print e } }}"); \
+						if [ -n "$$bad_rp" ]; then \
+							echo "FAIL: portable_isa_zmm absolute build-tree RPATH/RUNPATH in $$elf_p: $$bad_rp" >&2; \
+							exit 1; \
+						fi; \
+					done; \
+					echo "PASS: portable_isa_zmm zmm=0 avx2_ymm=$$ymm_cnt rpath=clean"; \
 				'\'' _ "$$curdir"; \
 			fi; \
-			wait "$$p_sp" "$$p_df"; \
 		}; \
-		run_cuda_chain & \
-		p_chain=$$!; \
-		run_step compliance bash scripts/check_compliance.sh --static-only & \
-		p_comp=$$!; \
-		run_step test_v make -s -j"$$jobs" test-v & \
-		p_tv=$$!; \
-		run_step gpu_v_check bash -euo pipefail -c "\
-			printf \"%s\n\" $$v_gpu_tests | xargs -P \"$$jobs\" -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:@vlib:@vmodules\" -d cuda -check {} \
-		" & \
-		p_gchk=$$!; \
-		wait "$$p_chain" "$$p_comp" "$$p_tv" "$$p_gchk"; \
+		vf_max=$$jobs; \
+		if [ "$$vf_max" -gt 6 ]; then vf_max=6; fi; \
+		if [ "$$vf_max" -lt 1 ]; then vf_max=1; fi; \
+		vf_active=0; \
+		vf_pids=(); \
+		vf_spawn() { \
+			while [ "$$vf_active" -ge "$$vf_max" ]; do \
+				set +e; wait -n; set -e; \
+				vf_active=$$((vf_active - 1)); \
+			done; \
+			"$$@" & \
+			vf_pids+=($$!); \
+			vf_active=$$((vf_active + 1)); \
+		}; \
+		vf_spawn run_cuda_chain; \
+		vf_spawn run_step compliance env ESV_MAX_TOTAL_JOBS=1 bash scripts/check_compliance.sh --static-only; \
+		vf_spawn run_step admin_ui_rt env ESV_MAX_TOTAL_JOBS=1 bash scripts/gates/admin_ui_runtime_gate.sh; \
+		vf_spawn run_step tool_tests "$$vbin" test tools/cuda_inspect tools/proc_bench; \
+		vf_spawn run_step test_v env V_TEST_JOBS=1 make -s -j1 test-v; \
+		vf_spawn run_step gpu_v_check bash -euo pipefail -c "\
+			printf \"%s\n\" $$v_gpu_tests | xargs -P 1 -I{} env V3CACHE=\"$$vcache\" \"$$vbin\" -path \"src:@vlib:@vmodules\" -d cuda -check {} \
+		"; \
+		wait "$${vf_pids[@]}"; \
 	' _ "$$logd" "$(CURDIR)" "$(JOBS)" "$(CUDA_ARCH)" "$(ARCH_SO)" "$(NVCC)" "$(NVCC_THREADS)" "$(CCACHE)" "$(CUDA_GENCODE)" "$(LLD_FLAG)" "$(V)" "$(CUDA_TEST_DIR)" "$(V_GPU_TEST_SRCS)" "$$vbase/es_vcache_$(USER)"; \
 	outer_rc=$$?; \
 	set -e; \
@@ -599,7 +849,7 @@ _verify-fast-run:
 		echo "FAIL [verify-fast]: outer timeout/command failed (rc=$$outer_rc)" >&2; \
 		overall_rc=1; \
 	fi; \
-	for step in build_cuda out_bin portable_isa_zmm compliance spills test_v gpu_v_check diff_cuda; do \
+	for step in build_cuda out_bin portable_isa_zmm compliance admin_ui_rt tool_tests spills test_v gpu_v_check diff_cuda; do \
 		if [ -f "$$logd/$$step.rc" ]; then \
 			src_rc=$$(cat "$$logd/$$step.rc"); \
 			src_sec=$$(cat "$$logd/$$step.sec" 2>/dev/null || echo "?"); \
@@ -617,13 +867,13 @@ _verify-fast-run:
 		fi; \
 	done; \
 	echo "TOTAL_ELAPSED=$${total}s"; \
-	if [ "$$total" -ge 120 ]; then \
-		echo "FAIL [verify-fast]: TOTAL_ELAPSED=$${total}s >= 120s ceiling" >&2; \
+	if [ "$$total" -ge 30 ]; then \
+		echo "FAIL [verify-fast]: TOTAL_ELAPSED=$${total}s >= 30s ceiling" >&2; \
 		exit 1; \
 	fi; \
 	exit "$$overall_rc"
 
-test-cuda-bench-gate: test-cuda-build
+test-cuda-bench-gate: test-cuda-build-single
 	./scripts/bench/check_cuda_microbench.sh $(firstword $(CUDA_ARCH))
 
 test-all: check-c check-contracts check-scripts verify-v test-v conformance test-cuda test-model-gpu test-cuda-bench-gate

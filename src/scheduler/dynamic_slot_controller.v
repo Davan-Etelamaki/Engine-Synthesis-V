@@ -58,6 +58,10 @@ pub mut:
 
 pub type SlotResizeFn = fn (target_slots int) !int
 
+pub type SlotReleaseFn = fn (slot_id int)
+
+pub type AuxSlotResizeFn = fn (target_slots int) !int
+
 fn new_dynamic_slot_controller(initial_slots int, cfg DynamicSlotConfig) DynamicSlotController {
 	min_s := if cfg.min_slots > 0 { cfg.min_slots } else { 1 }
 	init_s := if initial_slots >= min_s { initial_slots } else { min_s }
@@ -290,6 +294,77 @@ fn resize_gdn_mgr_slots_dynamic(mut gm kv.GdnStateManager, target_slots int) int
 	return gm.max_slots
 }
 
+// gdn_mgr_slot_conservation_ok verifies the slot conservation invariant:
+// free_ids.len + active == max_slots and slots.len == max_slots.
+fn gdn_mgr_slot_conservation_ok(gm &kv.GdnStateManager) bool {
+	if gm.max_slots != gm.slots.len {
+		return false
+	}
+	mut active := 0
+	for sl in gm.slots {
+		if sl.allocated {
+			active++
+		}
+	}
+	return gm.free_ids.len + active == gm.max_slots
+}
+
+// release_backend_gdn_slot invokes the backend release hook (clearing device
+// KV/verify/stage/unwrite state so dynamic shrink can reclaim the slot) and
+// then returns slot_id to gdn_mgr.
+fn (mut s Scheduler) release_backend_gdn_slot(slot_id int, job_id int, ctx string) {
+	if slot_id < 0 {
+		return
+	}
+	if rel_fn := s.on_release_slot {
+		rel_fn(slot_id)
+	}
+	s.gdn_mgr.free_slot(slot_id) or {
+		eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${slot_id} ctx=${ctx}: ${err.msg()}')
+	}
+}
+
+fn (mut s Scheduler) rollback_dynamic_slot_state(prev_cap int, prev_ups u64, prev_downs u64, rollback_backend bool, rollback_lp bool, prev_lp_cap int, rollback_aux bool, prev_aux_cap int) bool {
+	mut ok := true
+	if rollback_aux {
+		if aux_hook := s.on_resize_aux_slots {
+			_ = aux_hook(prev_aux_cap) or {
+				eprintln('[scheduler] ERROR: dynamic auto-slots aux rollback failed (${prev_aux_cap}): ${err}')
+				ok = false
+				prev_aux_cap
+			}
+		}
+	}
+	if rollback_lp && prev_lp_cap > 0 {
+		s.gdn_mgr.resize_loop_pass_pool(prev_lp_cap) or {
+			eprintln('[scheduler] ERROR: dynamic auto-slots loop_pass_pool rollback failed (${prev_lp_cap}): ${err}')
+			ok = false
+		}
+	}
+	if rollback_backend {
+		if hook := s.on_resize_slots {
+			rb_cap := hook(prev_cap) or {
+				eprintln('[scheduler] ERROR: dynamic auto-slots backend rollback failed (${prev_cap}): ${err}')
+				ok = false
+				prev_cap
+			}
+			if rb_cap > 0 && rb_cap != prev_cap {
+				eprintln('[scheduler] ERROR: dynamic auto-slots backend rollback returned ${rb_cap}, expected ${prev_cap}')
+				ok = false
+			}
+		}
+	}
+	actual_rb := resize_gdn_mgr_slots_dynamic(mut s.gdn_mgr, prev_cap)
+	if actual_rb != prev_cap || !gdn_mgr_slot_conservation_ok(&s.gdn_mgr) {
+		eprintln('[scheduler] ERROR: dynamic auto-slots gdn_mgr rollback failed (got=${actual_rb}, expected=${prev_cap}, free=${s.gdn_mgr.free_ids.len}, slots=${s.gdn_mgr.slots.len})')
+		ok = false
+	}
+	s.dynamic_slots.active_slot_capacity = if actual_rb > 0 { actual_rb } else { prev_cap }
+	s.dynamic_slots.scale_up_events = prev_ups
+	s.dynamic_slots.scale_down_events = prev_downs
+	return ok
+}
+
 // configure_dynamic_slots enables or tunes the bidirectional dynamic slot
 // controller on the scheduler.
 pub fn (mut s Scheduler) configure_dynamic_slots(cfg DynamicSlotConfig) {
@@ -309,6 +384,19 @@ pub fn (mut s Scheduler) set_slot_resize_hook(hook SlotResizeFn, sync_cfg_store 
 	s.on_resize_slots = hook
 	s.sync_cfg_store_on_scale = sync_cfg_store
 	s.dynamic_slots.cfg.enabled = true
+}
+
+// set_slot_release_hook registers a backend callback invoked when a slot is
+// released (e.g. resetting device KV lengths on job finish so dynamic shrink
+// is never blocked by stale finished slots).
+pub fn (mut s Scheduler) set_slot_release_hook(hook SlotReleaseFn) {
+	s.on_release_slot = hook
+}
+
+// set_aux_slot_resize_hook registers a backend callback to resize auxiliary
+// per-slot pools (e.g. DraftWindowRuntime snapshots) alongside dynamic slots.
+pub fn (mut s Scheduler) set_aux_slot_resize_hook(hook AuxSlotResizeFn) {
+	s.on_resize_aux_slots = hook
 }
 
 // active_slot_capacity returns the live dynamic slot capacity currently active.
@@ -355,50 +443,224 @@ pub fn (mut s Scheduler) evaluate_dynamic_slots(waiting_jobs int, free_kv_pages 
 // apply_dynamic_slot_snapshot runs DynamicSlotController.evaluate on an
 // explicit snapshot and reconciles backend GPU slots + gdn_mgr + ConfigStore.
 pub fn (mut s Scheduler) apply_dynamic_slot_snapshot(snap DynamicSlotSnapshot) DynamicSlotDecision {
+	// Ensure bounded_resident never drops below 2 slots (slot 0 is reserved for side-lane).
+	if s.gdn_mgr.bounded_resident && s.dynamic_slots.cfg.min_slots < 2 {
+		s.dynamic_slots.cfg.min_slots = 2
+	}
+	prev_ups := s.dynamic_slots.scale_up_events
+	prev_downs := s.dynamic_slots.scale_down_events
 	dec := s.dynamic_slots.evaluate(snap)
 	if dec.action == .hold || dec.new_capacity == dec.prev_capacity {
 		return dec
 	}
+	prev_cap := dec.prev_capacity
+	is_shrink := dec.new_capacity < prev_cap
+	is_grow := dec.new_capacity > prev_cap
 	mut applied_cap := dec.new_capacity
-	if hook := s.on_resize_slots {
-		backend_cap := hook(dec.new_capacity) or {
-			eprintln('[scheduler] WARN: dynamic auto-slots resize ${dec.prev_capacity} -> ${dec.new_capacity} failed (${dec.reason}): ${err}')
-			s.dynamic_slots.active_slot_capacity = dec.prev_capacity
+	mut backend_changed := false
+	// Shrink gdn_mgr BEFORE backend GPU shrink so newly allocated trailing slots
+	// are never torn down before their first prefill; grow backend FIRST.
+	if is_shrink {
+		actual_gdn := resize_gdn_mgr_slots_dynamic(mut s.gdn_mgr, applied_cap)
+		if !gdn_mgr_slot_conservation_ok(&s.gdn_mgr) {
+			s.dynamic_slots.active_slot_capacity = s.gdn_mgr.max_slots
+			s.dynamic_slots.scale_up_events = prev_ups
+			s.dynamic_slots.scale_down_events = prev_downs
 			return DynamicSlotDecision{
 				action:        .hold
-				prev_capacity: dec.prev_capacity
-				new_capacity:  dec.prev_capacity
-				reason:        'backend_resize_failed'
+				prev_capacity: prev_cap
+				new_capacity:  s.gdn_mgr.max_slots
+				reason:        'gdn_conservation_failed'
+			}
+		}
+		if actual_gdn > 0 {
+			applied_cap = actual_gdn
+		}
+		if applied_cap >= prev_cap {
+			s.dynamic_slots.active_slot_capacity = applied_cap
+			s.dynamic_slots.scale_up_events = prev_ups
+			s.dynamic_slots.scale_down_events = prev_downs
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  applied_cap
+				reason:        'live_gdn_slot_floor'
+			}
+		}
+	}
+	if hook := s.on_resize_slots {
+		backend_cap := hook(applied_cap) or {
+			eprintln('[scheduler] WARN: dynamic auto-slots resize ${prev_cap} -> ${applied_cap} failed (${dec.reason}): ${err}')
+			mut fail_reason := 'backend_resize_failed'
+			if is_shrink {
+				if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, false, false,
+					0, false, 0) {
+					eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after backend_resize_failed (${prev_cap} -> ${applied_cap})')
+					fail_reason = 'rollback_failed'
+				}
+			} else {
+				s.dynamic_slots.active_slot_capacity = prev_cap
+				s.dynamic_slots.scale_up_events = prev_ups
+				s.dynamic_slots.scale_down_events = prev_downs
+			}
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  s.dynamic_slots.active_slot_capacity
+				reason:        fail_reason
 			}
 		}
 		if backend_cap > 0 {
 			applied_cap = backend_cap
 		}
+		backend_changed = applied_cap != prev_cap
+		// Reconcile gdn_mgr to backend's actual returned capacity on EVERY branch
+		// (shrink clamp, partial grow, full grow, or full shrink).
+		if s.gdn_mgr.max_slots != applied_cap {
+			reconciled := resize_gdn_mgr_slots_dynamic(mut s.gdn_mgr, applied_cap)
+			if reconciled != applied_cap || !gdn_mgr_slot_conservation_ok(&s.gdn_mgr) {
+				eprintln('[scheduler] ERROR: dynamic auto-slots gdn_mgr reconcile failed (backend=${applied_cap}, gdn=${reconciled})')
+				mut fail_reason := 'gdn_reconcile_failed'
+				if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+					false, 0, false, 0) {
+					eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after gdn_reconcile_failed (${prev_cap} -> ${applied_cap})')
+					fail_reason = 'rollback_failed'
+				}
+				return DynamicSlotDecision{
+					action:        .hold
+					prev_capacity: prev_cap
+					new_capacity:  s.dynamic_slots.active_slot_capacity
+					reason:        fail_reason
+				}
+			}
+		}
+	} else if is_grow {
+		actual_gdn := resize_gdn_mgr_slots_dynamic(mut s.gdn_mgr, applied_cap)
+		if actual_gdn != applied_cap || !gdn_mgr_slot_conservation_ok(&s.gdn_mgr) {
+			s.dynamic_slots.active_slot_capacity = s.gdn_mgr.max_slots
+			s.dynamic_slots.scale_up_events = prev_ups
+			s.dynamic_slots.scale_down_events = prev_downs
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  s.gdn_mgr.max_slots
+				reason:        'gdn_grow_failed'
+			}
+		}
 	}
-	actual_gdn := resize_gdn_mgr_slots_dynamic(mut s.gdn_mgr, applied_cap)
-	if actual_gdn > 0 {
-		applied_cap = actual_gdn
+	if !gdn_mgr_slot_conservation_ok(&s.gdn_mgr) {
+		mut fail_reason := 'gdn_conservation_failed'
+		if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+			false, 0, false, 0) {
+			eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after gdn_conservation_failed (${prev_cap} -> ${applied_cap})')
+			fail_reason = 'rollback_failed'
+		}
+		return DynamicSlotDecision{
+			action:        .hold
+			prev_capacity: prev_cap
+			new_capacity:  s.dynamic_slots.active_slot_capacity
+			reason:        fail_reason
+		}
 	}
-	s.dynamic_slots.active_slot_capacity = applied_cap
-	if s.sync_cfg_store_on_scale && s.cfg_store != unsafe { nil } && applied_cap != dec.prev_capacity {
+	// Never report .scale_down_* or .scale_up (or increment counters) when the
+	// actual reconciled capacity did not move in the requested direction.
+	if (is_shrink && applied_cap >= prev_cap) || (is_grow && applied_cap <= prev_cap) {
+		s.dynamic_slots.active_slot_capacity = applied_cap
+		s.dynamic_slots.scale_up_events = prev_ups
+		s.dynamic_slots.scale_down_events = prev_downs
+		hold_reason := if is_shrink { 'backend_clamped_floor' } else { 'backend_clamped_ceiling' }
+		return DynamicSlotDecision{
+			action:        .hold
+			prev_capacity: prev_cap
+			new_capacity:  applied_cap
+			reason:        hold_reason
+		}
+	}
+	mut lp_changed := false
+	prev_lp_cap := s.gdn_mgr.loop_pass_pool.max_passes
+	if prev_lp_cap > 0 && applied_cap > 0 {
+		s.gdn_mgr.resize_loop_pass_pool(applied_cap) or {
+			eprintln('[scheduler] WARN: dynamic auto-slots loop_pass_pool resize failed (${applied_cap}): ${err}')
+			mut fail_reason := 'loop_pass_pool_resize_failed'
+			if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+				false, 0, false, 0) {
+				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after loop_pass_pool_resize_failed (${prev_cap} -> ${applied_cap})')
+				fail_reason = 'rollback_failed'
+			}
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  s.dynamic_slots.active_slot_capacity
+				reason:        fail_reason
+			}
+		}
+		lp_changed = true
+	}
+	mut aux_changed := false
+	if aux_hook := s.on_resize_aux_slots {
+		aux_cap := aux_hook(applied_cap) or {
+			eprintln('[scheduler] WARN: dynamic auto-slots aux resize failed (${applied_cap}): ${err}')
+			mut fail_reason := 'aux_resize_failed'
+			if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+				lp_changed, prev_lp_cap, false, 0) {
+				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after aux_resize_failed (${prev_cap} -> ${applied_cap})')
+				fail_reason = 'rollback_failed'
+			}
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  s.dynamic_slots.active_slot_capacity
+				reason:        fail_reason
+			}
+		}
+		if aux_cap > 0 && aux_cap != applied_cap {
+			eprintln('[scheduler] WARN: dynamic auto-slots aux resize returned ${aux_cap}, expected ${applied_cap}')
+			mut fail_reason := 'aux_resize_mismatch'
+			if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+				lp_changed, prev_lp_cap, true, prev_cap) {
+				eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after aux_resize_mismatch (${prev_cap} -> ${applied_cap})')
+				fail_reason = 'rollback_failed'
+			}
+			return DynamicSlotDecision{
+				action:        .hold
+				prev_capacity: prev_cap
+				new_capacity:  s.dynamic_slots.active_slot_capacity
+				reason:        fail_reason
+			}
+		}
+		aux_changed = true
+	}
+	if s.sync_cfg_store_on_scale && s.cfg_store != unsafe { nil } && applied_cap != prev_cap {
 		cur_cfg := unsafe { s.cfg_store.snapshot() }
 		if cur_cfg.max_batch_size != applied_cap {
 			unsafe {
 				_ = s.cfg_store.reallocate_capacity(applied_cap, cur_cfg.max_seq_len,
 					cur_cfg.total_kv_tokens) or {
 					eprintln('[scheduler] WARN: dynamic auto-slots cfg_store sync failed: ${err}')
-					cur_cfg
+					mut fail_reason := 'cfg_store_resize_failed'
+					if !s.rollback_dynamic_slot_state(prev_cap, prev_ups, prev_downs, backend_changed,
+						lp_changed, prev_lp_cap, aux_changed, prev_cap) {
+						eprintln('[scheduler] ERROR: dynamic auto-slots rollback failed after cfg_store_resize_failed (${prev_cap} -> ${applied_cap})')
+						fail_reason = 'rollback_failed'
+					}
+					return DynamicSlotDecision{
+						action:        .hold
+						prev_capacity: prev_cap
+						new_capacity:  s.dynamic_slots.active_slot_capacity
+						reason:        fail_reason
+					}
 				}
 			}
 		}
 	}
-	if applied_cap != dec.prev_capacity {
-		dir := if applied_cap > dec.prev_capacity { 'UP' } else { 'DOWN' }
-		println('[scheduler] dynamic auto-slots: scaled ${dir} active_slot_capacity ${dec.prev_capacity} -> ${applied_cap} (active=${snap.active_jobs}, waiting=${snap.waiting_jobs}, reason=${dec.reason})')
+	s.dynamic_slots.active_slot_capacity = applied_cap
+	if applied_cap != prev_cap {
+		dir := if applied_cap > prev_cap { 'UP' } else { 'DOWN' }
+		println('[scheduler] dynamic auto-slots: scaled ${dir} active_slot_capacity ${prev_cap} -> ${applied_cap} (active=${snap.active_jobs}, waiting=${snap.waiting_jobs}, reason=${dec.reason})')
 	}
 	return DynamicSlotDecision{
 		action:        dec.action
-		prev_capacity: dec.prev_capacity
+		prev_capacity: prev_cap
 		new_capacity:  applied_cap
 		reason:        dec.reason
 	}

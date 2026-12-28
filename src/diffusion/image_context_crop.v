@@ -658,7 +658,19 @@ fn engine_apply_context_inpaint_setup(init_px &DecodedPixels, raw_mask &DecodedP
 		dual.paste_mask
 	}
 	noise_gray := mask_extract_gray(&noise_mask)
-	filled_init := apply_multiscale_hole_fill(init_px, noise_gray)!
+	// Keep init_px untouched for .original and .latent_noise so unmasked border
+	// pixels inside the VAE receptive field are never corrupted by hole-fill.
+	filled_init := if req.inpaint_fill == .fill_blur {
+		apply_multiscale_hole_fill(init_px, noise_gray)!
+	} else {
+		DecodedPixels{
+			pixels:   init_px.pixels.clone()
+			width:    init_px.width
+			height:   init_px.height
+			channels: init_px.channels
+			mime:     init_px.mime
+		}
+	}
 	if !req.inpaint_full_res {
 		return filled_init, noise_mask, ContextStitchRecord{}, InpaintCropBox{}, false
 	}

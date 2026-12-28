@@ -484,11 +484,13 @@ fn test_exlr8_dense_formats_all() {
 	mut no_pick := map[string]string{}
 	mut failed := false
 	exlr8_dense_select(f, no_pick) or { failed = true }
+	assert failed, 'dense multi-width with no manifest pick must fail closed'
 	exlr8_test_expect_error(!failed, 'dense multi-width with no manifest pick')
 	mut bad_pick := map[string]string{}
 	bad_pick['q_proj'] = 'k4'
 	mut failed2 := false
 	exlr8_dense_select(f, bad_pick) or { failed2 = true }
+	assert failed2, 'dense multi-width with unknown pick must fail closed'
 	exlr8_test_expect_error(!failed2, 'dense multi-width with unknown pick')
 }
 

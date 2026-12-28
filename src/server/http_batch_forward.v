@@ -26,6 +26,41 @@ fn batch_lane_eligible_for_multi(st &JobForwardState) bool {
 		&& st.tag_gbnf_grammars.len == 0
 }
 
+fn apply_host_candidate_logit_guards(mut job_cands []f32, prefix []u32, st &JobForwardState, dry_multiplier f32) {
+	if job_cands.len == 0 || prefix.len < 2 {
+		return
+	}
+	mut hist := []int{cap: prefix.len}
+	for t in prefix {
+		hist << int(t)
+	}
+	if dry_multiplier > 0.0 {
+		dry_n := cognition.apply_dry_penalty(mut job_cands, hist, cognition.DrySamplerConfig{
+			multiplier: dry_multiplier
+		})
+		if dry_n < 0 {
+			eprintln('[server] WARN: apply_dry_penalty returned negative count=${dry_n}')
+		}
+	}
+	if st.params.repetition_penalty != 1.0 && st.params.repetition_penalty > 0.0 && !st.want_logprobs {
+		penalized_n := cognition.apply_windowed_penalties(mut job_cands, hist, 64,
+			st.params.repetition_penalty, st.params.frequency_penalty, st.params.presence_penalty)
+		if penalized_n < 0 {
+			eprintln('[server] WARN: apply_windowed_penalties returned negative count=${penalized_n}')
+		}
+	}
+	if st.logit_bias.len > 0 {
+		mut biases := []cognition.ResolvedLogitBias{cap: st.logit_bias.len}
+		for tid, bias in st.logit_bias {
+			biases << cognition.ResolvedLogitBias{
+				token_id: tid
+				bias:     bias
+			}
+		}
+		cognition.apply_resolved_logit_bias(mut job_cands, biases)
+	}
+}
+
 fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, expert_heat_map_in &substrate.ExpertHeatmap, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?&tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
@@ -36,8 +71,13 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 	mut metrics_ptr := unsafe { metrics_in }
 	mut tel_bus_ref := unsafe { tel_bus_in }
 	disk_ref := unsafe { disk_ref_in }
-	tok_val := if tk := tok_opt { ?tokenizer.BpeTokenizer(*tk) } else { ?tokenizer.BpeTokenizer(none) }
-	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+	tok_val := if tk := tok_opt {
+		?tokenizer.BpeTokenizer(*tk)
+	} else {
+		?tokenizer.BpeTokenizer(none)
+	}
+	tok_ptr := if tk := tok_opt { tk } else { unsafe { &tokenizer.BpeTokenizer(nil) } }
+	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut expert_heat_map, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, tok_val, tok_ptr, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 		mut cancel_pipe := unsafe { cancel_in }
 		if inputs.len == 0 {
 			return []scheduler.ForwardVerifyOutput{}
@@ -169,7 +209,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 						}
 					}
 				}
-				_ = mdl.forward_step(model.ForwardBatch{
+				_ = mdl.forward_step(&model.ForwardBatch{
 					token_ids:      p_toks
 					positions:      p_pos
 					seq_lens:       p_seq_lens
@@ -219,8 +259,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				0
 			}
 			page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
-			ok := !inp.is_prefill && !is_first_prefill && inp.loop_passes == 1 && !inp.use_partial_kv
-				&& unsynced_len == 1 && !mdl.cfg.async_attn_enabled
+			latent_cfg := cognition.LoopLatentConfig{}
+			reuse_base_kv := latent_cfg.should_reuse_base_kv(inp.loop_passes - 1)
+			ok := !inp.is_prefill && !is_first_prefill && (inp.loop_passes == 1 || !reuse_base_kv)
+				&& !inp.use_partial_kv && unsynced_len == 1 && !mdl.cfg.async_attn_enabled
 				&& batch_lane_eligible_for_multi(&st) && inp.gdn_slot >= 0
 				&& (mdl.cfg.max_batch_size <= 0 || inp.gdn_slot < mdl.cfg.max_batch_size)
 				&& inp.gdn_slot !in used_slots
@@ -472,7 +514,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				mdl.snapshot_ple_slot(int(fwd_state.batch_slot_ids_scratch[b]))
 			}
 		}
-		res := mdl.forward_step(model.ForwardBatch{
+		res := mdl.forward_step(&model.ForwardBatch{
 			token_ids:           fwd_state.batch_toks_scratch
 			positions:           fwd_state.batch_pos_scratch
 			rope_positions:      fwd_state.batch_rope_pos_scratch
@@ -586,6 +628,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 						}
 					}
 				}
+				apply_host_candidate_logit_guards(mut job_cands, inp.prefix, &st, f32(0.0))
 				st.candidate_logits = job_cands
 			}
 			next_tok := fwd_state.batch_next_tok_scratch[b]
@@ -619,7 +662,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			}
 			mut extra_emitted_b := []u32{}
 			if !stop_hit && observe_step_guards(mut st, eff_drafts_b, accepted_b, next_tok,
-				f32(0.0), false, tok_val, mut extra_emitted_b) {
+				f32(0.0), false, tok_ptr, mut extra_emitted_b) {
 				stop_hit = true
 			}
 			st.decoded_tokens += accepted_b + 1
@@ -719,7 +762,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 								} else {
 									s_base_ff ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
 								}
-								_ = mdl.forward_step(model.ForwardBatch{
+								_ = mdl.forward_step(&model.ForwardBatch{
 									token_ids:      ingest_toks_b
 									positions:      ff_positions_b
 									rope_positions: ff_rope_positions_b
@@ -853,7 +896,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			} else {
 				ds_base ^ (u64(dinp.job_id) * 0x9E3779B97F4A7C15) ^ dst.rng_step
 			}
-			_ = mdl.forward_step(model.ForwardBatch{
+			_ = mdl.forward_step(&model.ForwardBatch{
 				token_ids:      d_ingest
 				positions:      dpos
 				rope_positions: drope

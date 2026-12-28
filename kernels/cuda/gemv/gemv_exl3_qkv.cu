@@ -1,4 +1,5 @@
 #include "gemv/gemv_common.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <atomic>
 #include "gemv/gemv_wide_common.cuh"
 #include "common/es_l2_hint.cuh"
@@ -9,10 +10,51 @@ namespace {
 
 constexpr int kQkvMaxStreams = 16;
 
-struct QkvHadXSlot { cudaStream_t stream = nullptr; half* ptr = nullptr; bool assigned = false; };
-struct QkvHadXDevPool { bool ready = false; QkvHadXSlot slots[kQkvMaxStreams] = {}; };
+struct QkvHadXSlot {
+    cudaStream_t stream = nullptr;
+    half* ptr = nullptr;
+    bool assigned = false;
+    bool pinned_by_graph = false;
+};
+struct QkvHadXDevPool {
+    bool ready = false;
+    QkvHadXSlot slots[kQkvMaxStreams] = {};
+};
 static std::mutex s_qkv_had_x_mu;
 static QkvHadXDevPool s_qkv_had_x_pool[16];
+
+static void qkv_had_x_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 16) return;
+    std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
+    QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
+    if (!pool.ready) return;
+    for (int i = 0; i < kQkvMaxStreams; ++i) {
+        if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+            pool.slots[i].pinned_by_graph = false;
+        }
+    }
+}
+
+static void qkv_had_x_on_release(int cur_dev, cudaStream_t s) {
+    int32_t act[16] = {};
+    for (int dev = 0; dev < 16; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        act[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
+    for (int dev = 0; dev < 16; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
+        if (!pool.ready) continue;
+        for (int i = 0; i < kQkvMaxStreams; ++i) {
+            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+                if (pool.slots[i].pinned_by_graph || act[dev] > 0) continue;
+                pool.slots[i].assigned = false;
+                pool.slots[i].stream = nullptr;
+            }
+        }
+    }
+}
 
 static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_ptr) {
     *out_ptr = nullptr;
@@ -22,6 +64,12 @@ static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_p
         fprintf(stderr, "[gemv_exl3_qkv] cudaGetDevice failed (dev=%d): %s\n", dev, cudaGetErrorString(err));
         return (err != cudaSuccess) ? err : cudaErrorInvalidDevice;
     }
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) {
+        return cudaErrorStreamCaptureUnsupported;
+    }
+    es_internal::es_register_stream_graph_unpin_cb(&qkv_had_x_on_unpin);
+    es_internal::es_register_stream_release_cb(&qkv_had_x_on_release);
     // Capture-safe per-stream slots: the whole slot pool is allocated outside
     // capture (prewarmed on first eager use). A captured stream takes an unassigned
     // prewarmed slot, so no cudaMalloc happens during capture and concurrent
@@ -29,12 +77,9 @@ static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_p
     std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
     QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
     if (!pool.ready) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        err = cudaStreamIsCapturing(stream, &cap);
-        if (err != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-            if (err != cudaSuccess) (void)cudaGetLastError();
+        if (capturing) {
             fprintf(stderr, "[gemv_exl3_qkv] refusing had_x_group pool allocation during capture (dev=%d)\n", dev);
-            return (err != cudaSuccess) ? err : cudaErrorStreamCaptureUnsupported;
+            return cudaErrorStreamCaptureUnsupported;
         }
         const size_t bytes = es_internal::HAD_X_GROUP_SCRATCH_CAP * sizeof(half);
         for (int i = 0; i < kQkvMaxStreams; ++i) {
@@ -55,6 +100,7 @@ static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_p
     int free_idx = -1;
     for (int i = 0; i < kQkvMaxStreams; ++i) {
         if (pool.slots[i].assigned && pool.slots[i].stream == stream) {
+            if (capturing) pool.slots[i].pinned_by_graph = true;
             *out_ptr = pool.slots[i].ptr;
             return cudaSuccess;
         }
@@ -65,6 +111,7 @@ static cudaError_t get_qkv_had_x_group_scratch(cudaStream_t stream, half** out_p
         return cudaErrorInvalidResourceHandle;
     }
     pool.slots[free_idx].assigned = true;
+    pool.slots[free_idx].pinned_by_graph = capturing;
     pool.slots[free_idx].stream = stream;
     *out_ptr = pool.slots[free_idx].ptr;
     return cudaSuccess;
@@ -139,9 +186,9 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
     int32_t* __restrict__ splitk_done = nullptr)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     const int blocks_q = q_n >> 7;
     const int blocks_k = k_n >> 7;
@@ -195,10 +242,14 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
         int32_t n_dim = q_n;
         if (bx >= blocks_q + blocks_k) {
             blk = bx - (blocks_q + blocks_k);
-            B32 = v_trellis; suh = v_suh; n_dim = v_n;
+            B32 = v_trellis;
+            suh = v_suh;
+            n_dim = v_n;
         } else if (bx >= blocks_q) {
             blk = bx - blocks_q;
-            B32 = k_trellis; suh = k_suh; n_dim = k_n;
+            B32 = k_trellis;
+            suh = k_suh;
+            n_dim = k_n;
         }
         exl3_wide_nt8_compute<bits, cb, (bits == 3 || bits == 4)>(
             X_row, B32, suh, k_dim, n_dim, blk * 8,
@@ -246,7 +297,10 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
                 if (is_last) {
                     const int num_sk = (int)gridDim.y;
                     const float4 my_v = make_float4(v0, v1, v2, v3);
-                    v0 = 0.0f; v1 = 0.0f; v2 = 0.0f; v3 = 0.0f;
+                    v0 = 0.0f;
+                    v1 = 0.0f;
+                    v2 = 0.0f;
+                    v3 = 0.0f;
                     for (int s = 0; s < num_sk; ++s) {
                         float4 part = (s == sk) ? my_v : __ldcg(
                             reinterpret_cast<const float4*>(
@@ -336,9 +390,9 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
     int32_t* __restrict__ splitk_done = nullptr)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    __shared__ uint32_t sh_tile[8][64];
+    __shared__ uint32_t sh_tile[8][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     const int blocks_q = q_n >> 7;
     const int blocks_k = k_n >> 7;
@@ -369,11 +423,19 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
     if (bx >= blocks_q + blocks_k) {
         mode = 2;
         blk = bx - (blocks_q + blocks_k);
-        B32 = v_trellis; suh = v_suh; svh = v_svh; n_dim = v_n; bpw = v_bpw;
+        B32 = v_trellis;
+        suh = v_suh;
+        svh = v_svh;
+        n_dim = v_n;
+        bpw = v_bpw;
     } else if (bx >= blocks_q) {
         mode = 1;
         blk = bx - blocks_q;
-        B32 = k_trellis; suh = k_suh; svh = k_svh; n_dim = k_n; bpw = k_bpw;
+        B32 = k_trellis;
+        suh = k_suh;
+        svh = k_svh;
+        n_dim = k_n;
+        bpw = k_bpw;
     }
 
     const int nt_base = blk * 8;
@@ -432,7 +494,10 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
                 if (is_last) {
                     const int num_sk = (int)gridDim.y;
                     const float4 my_v = make_float4(v0, v1, v2, v3);
-                    v0 = 0.0f; v1 = 0.0f; v2 = 0.0f; v3 = 0.0f;
+                    v0 = 0.0f;
+                    v1 = 0.0f;
+                    v2 = 0.0f;
+                    v3 = 0.0f;
                     for (int s = 0; s < num_sk; ++s) {
                         float4 part = (s == sk) ? my_v : __ldcg(
                             reinterpret_cast<const float4*>(
@@ -550,10 +615,14 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     int32_t n_dim = q_n;
     if (bx >= blocks_q + blocks_k) {
         blk = bx - (blocks_q + blocks_k);
-        B32 = v_trellis; suh = HAS_SUH ? v_suh : nullptr; n_dim = v_n;
+        B32 = v_trellis;
+        suh = HAS_SUH ? v_suh : nullptr;
+        n_dim = v_n;
     } else if (bx >= blocks_q) {
         blk = bx - blocks_q;
-        B32 = k_trellis; suh = HAS_SUH ? k_suh : nullptr; n_dim = k_n;
+        B32 = k_trellis;
+        suh = HAS_SUH ? k_suh : nullptr;
+        n_dim = k_n;
     }
 
     int32_t k_start = 0, k_end = k_dim;
@@ -687,10 +756,16 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     int32_t bpw = q_bpw;
     if (bx >= blocks_q + blocks_k) {
         blk = bx - (blocks_q + blocks_k);
-        B32 = v_trellis; suh = HAS_SUH ? v_suh : nullptr; n_dim = v_n; bpw = v_bpw;
+        B32 = v_trellis;
+        suh = HAS_SUH ? v_suh : nullptr;
+        n_dim = v_n;
+        bpw = v_bpw;
     } else if (bx >= blocks_q) {
         blk = bx - blocks_q;
-        B32 = k_trellis; suh = HAS_SUH ? k_suh : nullptr; n_dim = k_n; bpw = k_bpw;
+        B32 = k_trellis;
+        suh = HAS_SUH ? k_suh : nullptr;
+        n_dim = k_n;
+        bpw = k_bpw;
     }
 
     int32_t k_start = 0, k_end = k_dim;
@@ -1154,17 +1229,9 @@ namespace es_internal {
 
 void release_gemv_exl3_qkv_stream(cudaStream_t s) {
     if (!s) return;
-    std::lock_guard<std::mutex> lock(s_qkv_had_x_mu);
-    for (int dev = 0; dev < 16; ++dev) {
-        QkvHadXDevPool& pool = s_qkv_had_x_pool[dev];
-        if (!pool.ready) continue;
-        for (int i = 0; i < kQkvMaxStreams; ++i) {
-            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
-                pool.slots[i].assigned = false;
-                pool.slots[i].stream = nullptr;
-            }
-        }
-    }
+    int cur_dev = -1;
+    const bool have_dev = es_internal::es_pin_cur_device(cur_dev);
+    qkv_had_x_on_release(have_dev ? cur_dev : -1, s);
 }
 
 }  // namespace es_internal

@@ -371,8 +371,14 @@ static int test_epilogue_nextlayer_nvfp4() {
     }
     printf("  sabotage_arm (missing smooth_next): caught %d mismatches -> RED as expected\n", sabotage_diffs);
 
-    cudaFree(d_acc); cudaFree(d_wc); cudaFree(d_bias); cudaFree(d_smooth);
-    cudaFree(d_out_f16); cudaFree(d_q); cudaFree(d_sc); cudaFree(d_ctr);
+    cudaFree(d_acc);
+    cudaFree(d_wc);
+    cudaFree(d_bias);
+    cudaFree(d_smooth);
+    cudaFree(d_out_f16);
+    cudaFree(d_q);
+    cudaFree(d_sc);
+    cudaFree(d_ctr);
     return 0;
 }
 
@@ -578,8 +584,15 @@ static int test_givens_lop3_dequant() {
     }
     printf("  sabotage_arm (forward+forward): max_err=%.4f -> RED as expected\n", sab_err);
 
-    cudaFree(d_packed); cudaFree(d_out_dq); cudaFree(d_in); cudaFree(d_mid);
-    cudaFree(d_rt); cudaFree(d_pairs); cudaFree(d_angles); cudaFree(d_dxxt); cudaFree(d_mask);
+    cudaFree(d_packed);
+    cudaFree(d_out_dq);
+    cudaFree(d_in);
+    cudaFree(d_mid);
+    cudaFree(d_rt);
+    cudaFree(d_pairs);
+    cudaFree(d_angles);
+    cudaFree(d_dxxt);
+    cudaFree(d_mask);
     return 0;
 }
 
@@ -737,7 +750,10 @@ static int test_swizzle_atom_nhd() {
         printf("  D=%3d (W_B=%3d): atom=SW%d bijection=OK 32-banks=0-conflicts strided-NHD->BHND=bit-exact\n",
                D, D * 2, got_atom);
 
-        cudaFree(d_src); cudaFree(d_dst); cudaFree(d_qkv); cudaFree(d_bhnd);
+        cudaFree(d_src);
+        cudaFree(d_dst);
+        cudaFree(d_qkv);
+        cudaFree(d_bhnd);
     }
 
     /* Negative-control sabotage arm: apply naive hardcoded (col8 ^ (row & 7)) on D=32 (W_B=64) */
@@ -960,9 +976,17 @@ static int test_raised_cosine_2d_bump_bridge() {
     printf("  sabotage_arm (dropped K soft tokens): caught %d/%d cache_pos desyncs -> RED as expected\n",
            pos_mismatches, num_tokens);
 
-    cudaFree(d_wc); cudaFree(d_rc); cudaFree(d_bb); cudaFree(d_ro);
-    cudaFree(d_wcells); cudaFree(d_rcells); cudaFree(d_wphi); cudaFree(d_rphi);
-    cudaFree(d_alpha); cudaFree(d_out_h); cudaFree(d_cpos);
+    cudaFree(d_wc);
+    cudaFree(d_rc);
+    cudaFree(d_bb);
+    cudaFree(d_ro);
+    cudaFree(d_wcells);
+    cudaFree(d_rcells);
+    cudaFree(d_wphi);
+    cudaFree(d_rphi);
+    cudaFree(d_alpha);
+    cudaFree(d_out_h);
+    cudaFree(d_cpos);
     return 0;
 }
 
@@ -1111,7 +1135,10 @@ static int test_gpu_algo_r_reservoir() {
     }
     printf("  sabotage_arm (stale m_seen=0): caught %d reservoir corruptions -> RED as expected\n", sab_diffs);
 
-    cudaFree(d_abs_sum); cudaFree(d_fire); cudaFree(d_sketch); cudaFree(d_acts);
+    cudaFree(d_abs_sum);
+    cudaFree(d_fire);
+    cudaFree(d_sketch);
+    cudaFree(d_acts);
     return 0;
 }
 
@@ -1173,7 +1200,9 @@ static int test_swizzle_atom_nhd_poison_and_roofline() {
     printf("[roofline] swizzle_atom_nhd_f16: bytes_moved=%.0f  %.4f ms  %.1f GB/s  %.1f%% HBM roof\n",
            bytes_moved, ms_avg, gbps, 100.0 * gbps / 1800.0);
 
-    cudaFree(d_src); cudaFree(d_dst); cudaFree(d_atom);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    cudaFree(d_atom);
     return 0;
 }
 

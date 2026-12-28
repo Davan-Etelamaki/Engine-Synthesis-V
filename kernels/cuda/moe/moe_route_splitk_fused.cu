@@ -281,7 +281,10 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                     #pragma unroll 1
                     for (int sk = 1; sk < split_k; ++sk) {
                         float4 b = p4[sk * stride4 + v_idx];
-                        v4.x += b.x; v4.y += b.y; v4.z += b.z; v4.w += b.w;
+                        v4.x += b.x;
+                        v4.y += b.y;
+                        v4.z += b.z;
+                        v4.w += b.w;
                     }
                     float vv[4] = { isnan(v4.x) ? -FLT_MAX : v4.x, isnan(v4.y) ? -FLT_MAX : v4.y,
                                     isnan(v4.z) ? -FLT_MAX : v4.z, isnan(v4.w) ? -FLT_MAX : v4.w };
@@ -291,7 +294,9 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                         int slot = j * 4 + s, e = base_e + s;
                         vals[slot] = vv[s];
                         if (lane_best_slot < 0 || vv[s] > lane_best_v || (vv[s] == lane_best_v && e < lane_best_e)) {
-                            lane_best_v = vv[s]; lane_best_slot = slot; lane_best_e = e;
+                            lane_best_v = vv[s];
+                            lane_best_slot = slot;
+                            lane_best_e = e;
                         }
                     }
                 }
@@ -308,7 +313,9 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                     vals[i] = v;
                     alive_mask |= (1u << i);
                     if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && e < lane_best_e)) {
-                        lane_best_v = v; lane_best_slot = i; lane_best_e = e;
+                        lane_best_v = v;
+                        lane_best_slot = i;
+                        lane_best_e = e;
                     }
                 }
             }
@@ -330,14 +337,18 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
             if (lane_best_key == best && lane_best_slot >= 0) {
                 alive_mask &= ~(1u << lane_best_slot);
                 if (k + 1 < top_k) {
-                    lane_best_v = -FLT_MAX; lane_best_slot = -1; lane_best_e = -1;
+                    lane_best_v = -FLT_MAX;
+                    lane_best_slot = -1;
+                    lane_best_e = -1;
                     #pragma unroll
                     for (int i = 0; i < 16; ++i) {
                         if ((alive_mask >> i) & 1u) {
                             int e = use_vec4 ? (((i >> 2) * 32 + lane) * 4 + (i & 3)) : (lane + i * 32);
                             float v = vals[i];
                             if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && e < lane_best_e)) {
-                                lane_best_v = v; lane_best_slot = i; lane_best_e = e;
+                                lane_best_v = v;
+                                lane_best_slot = i;
+                                lane_best_e = e;
                             }
                         }
                     }
@@ -720,7 +731,9 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
                             int slot = j * 4 + s, ex = base_e + s;
                             vals[slot] = vv[s];
                             if (lane_best_slot < 0 || vv[s] > lane_best_v || (vv[s] == lane_best_v && ex < lane_best_e)) {
-                                lane_best_v = vv[s]; lane_best_slot = slot; lane_best_e = ex;
+                                lane_best_v = vv[s];
+                                lane_best_slot = slot;
+                                lane_best_e = ex;
                             }
                         }
                     }
@@ -735,7 +748,9 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
                         vals[i] = v;
                         alive_mask |= (1u << i);
                         if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && ex < lane_best_e)) {
-                            lane_best_v = v; lane_best_slot = i; lane_best_e = ex;
+                            lane_best_v = v;
+                            lane_best_slot = i;
+                            lane_best_e = ex;
                         }
                     }
                 }
@@ -757,14 +772,18 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
                 if (lane_best_key == best && lane_best_slot >= 0) {
                     alive_mask &= ~(1u << lane_best_slot);
                     if (k + 1 < top_k) {
-                        lane_best_v = -FLT_MAX; lane_best_slot = -1; lane_best_e = -1;
+                        lane_best_v = -FLT_MAX;
+                        lane_best_slot = -1;
+                        lane_best_e = -1;
                         #pragma unroll
                         for (int i = 0; i < 16; ++i) {
                             if ((alive_mask >> i) & 1u) {
                                 int ex = use_vec4 ? (((i >> 2) * 32 + lane) * 4 + (i & 3)) : (lane + i * 32);
                                 float v = vals[i];
                                 if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && ex < lane_best_e)) {
-                                    lane_best_v = v; lane_best_slot = i; lane_best_e = ex;
+                                    lane_best_v = v;
+                                    lane_best_slot = i;
+                                    lane_best_e = ex;
                                 }
                             }
                         }

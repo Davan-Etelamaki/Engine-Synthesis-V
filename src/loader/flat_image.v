@@ -1,7 +1,9 @@
 module loader
 
+import crypto.rand
 import crypto.sha256
 import encoding.binary
+import encoding.hex
 import os
 
 #include <errno.h>
@@ -9,6 +11,7 @@ import os
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -16,6 +19,7 @@ fn C.close(fd int) int
 fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
 fn C.pwrite(fd int, buf voidptr, count u64, offset i64) i64
 fn C.fsync(fd int) int
+fn C.fstat(fd int, buf &C.stat) int
 fn C.posix_memalign(memptr &voidptr, alignment u64, size u64) int
 fn C.free(ptr voidptr)
 fn C.memcpy(dst voidptr, src voidptr, n u64) voidptr
@@ -28,6 +32,60 @@ pub const q4bin_version = u32(1)
 pub const q4bin_align = u64(4096)
 const q4bin_o_direct = 0x4000
 const q4bin_o_rdonly = 0
+const q4bin_safe_flags = C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC
+const q4bin_dir_safe_flags = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC
+const q4bin_s_ifmt = u32(0o170000)
+const q4bin_s_ifreg = u32(0o100000)
+
+fn q4bin_unique_temp_path(target_path string) !string {
+	nonce := rand.bytes(6)!
+	return '${target_path}.${os.getpid()}.${hex.encode(nonce)}.tmp'
+}
+
+fn q4bin_remove_tmp_checked(path string, label string) {
+	os.rm(path) or {
+		eprintln('[flat_image] WARN: cleanup remove failed for ${label} (${path}): ${err}')
+	}
+}
+
+fn q4bin_read_all_safe(path string) ![]u8 {
+	fd := C.open(&char(path.str), q4bin_o_rdonly | q4bin_safe_flags, u32(0))
+	if fd < 0 {
+		return error('flat_image: safe open failed for ${path} (errno=${C.errno})')
+	}
+	defer {
+		if C.close(fd) != 0 {
+			eprintln('[flat_image] WARN: close failed on ${path} (errno=${C.errno})')
+		}
+	}
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		return error('flat_image: fstat failed for ${path} (errno=${C.errno})')
+	}
+	if (u32(st.st_mode) & q4bin_s_ifmt) != q4bin_s_ifreg || st.st_size < 0 {
+		return error('flat_image: target is not a valid regular file: ${path}')
+	}
+	if u64(st.st_size) > u64(0x7fffffff) {
+		return error('flat_image: file exceeds 2 GiB - 1 limit: ${st.st_size}')
+	}
+	fsize := u64(st.st_size)
+	mut out := []u8{len: int(fsize)}
+	mut done := u64(0)
+	for done < fsize {
+		n := C.pread(fd, unsafe { voidptr(u64(out.data) + done) }, fsize - done, i64(done))
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('flat_image: pread failed for ${path} at off=${done} (errno=${C.errno})')
+		}
+		if n == 0 {
+			return error('flat_image: short pread EOF for ${path} (${done}/${fsize})')
+		}
+		done += u64(n)
+	}
+	return out
+}
 
 pub const weight_keeper_magic = 'Q4WK0001'
 
@@ -207,17 +265,32 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 			file_buf[off + i] = inp.data[i]
 		}
 	}
-	tmp_path := '${path}.tmp'
-	mut fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_TRUNC, u32(0o644))
+	tmp_path := q4bin_unique_temp_path(path)!
+	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | q4bin_safe_flags,
+		u32(0o600))
 	if fd < 0 {
-		return error('failed to open q4bin tmp file for write: ${tmp_path}')
+		return error('failed to open q4bin tmp file for exclusive write: ${tmp_path} (errno=${C.errno})')
 	}
 	mut written := 0
 	for written < file_buf.len {
-		nw := C.pwrite(fd, unsafe { voidptr(u64(file_buf.data) + u64(written)) }, u64(file_buf.len - written), i64(written))
-		if nw <= 0 {
-			_ = C.close(fd)
-			os.rm(tmp_path) or {}
+		nw := C.pwrite(fd, unsafe { voidptr(u64(file_buf.data) + u64(written)) },
+			u64(file_buf.len - written), i64(written))
+		if nw < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			err_no := C.errno
+			if C.close(fd) != 0 {
+				eprintln('[flat_image] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+			}
+			q4bin_remove_tmp_checked(tmp_path, 'q4bin_tmp')
+			return error('pwrite failed on q4bin tmp file ${tmp_path} (errno=${err_no})')
+		}
+		if nw == 0 {
+			if C.close(fd) != 0 {
+				eprintln('[flat_image] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+			}
+			q4bin_remove_tmp_checked(tmp_path, 'q4bin_tmp')
 			return error('short write on q4bin tmp file ${tmp_path}: ${written}/${file_buf.len}')
 		}
 		written += int(nw)
@@ -225,20 +298,30 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 	fs_rc := C.fsync(fd)
 	cl_rc := C.close(fd)
 	if fs_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('fsync failed on q4bin tmp file ${tmp_path}')
+		q4bin_remove_tmp_checked(tmp_path, 'q4bin_tmp')
+		return error('fsync failed on q4bin tmp file ${tmp_path} (errno=${C.errno})')
 	}
 	if cl_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('close failed on q4bin tmp file ${tmp_path}')
+		q4bin_remove_tmp_checked(tmp_path, 'q4bin_tmp')
+		return error('close failed on q4bin tmp file ${tmp_path} (errno=${C.errno})')
 	}
-	os.mv(tmp_path, path)!
+	os.mv(tmp_path, path) or {
+		q4bin_remove_tmp_checked(tmp_path, 'q4bin_tmp')
+		return error('rename failed on q4bin ${tmp_path} -> ${path}: ${err}')
+	}
 	dir := os.dir(path)
 	target_dir := if dir.len > 0 { dir } else { '.' }
-	dfd := C.open(&char(target_dir.str), C.O_RDONLY | C.O_DIRECTORY, u32(0))
-	if dfd >= 0 {
-		_ = C.fsync(dfd)
-		_ = C.close(dfd)
+	dfd := C.open(&char(target_dir.str), q4bin_dir_safe_flags, u32(0))
+	if dfd < 0 {
+		return error('open parent dir failed for q4bin fsync: ${target_dir} (errno=${C.errno})')
+	}
+	dir_fs_rc := C.fsync(dfd)
+	dir_cl_rc := C.close(dfd)
+	if dir_fs_rc != 0 {
+		return error('fsync parent dir failed for q4bin: ${target_dir} (errno=${C.errno})')
+	}
+	if dir_cl_rc != 0 {
+		return error('close parent dir failed for q4bin: ${target_dir} (errno=${C.errno})')
 	}
 
 	return Q4BinManifest{
@@ -254,7 +337,7 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 }
 
 pub fn open_q4bin_image(path string) !Q4BinManifest {
-	raw := os.read_bytes(path)!
+	raw := q4bin_read_all_safe(path)!
 	if raw.len < 64 {
 		return error('q4bin image too small (${raw.len} B): ${path}')
 	}
@@ -376,15 +459,17 @@ pub fn read_q4bin_tensor_o_direct(manifest Q4BinManifest, name string) ![]u8 {
 	defer {
 		C.free(raw_buf)
 	}
-	mut fd := C.open(manifest.path.str, q4bin_o_rdonly | q4bin_o_direct, u32(0))
-	if fd < 0 {
-		fd = C.open(manifest.path.str, q4bin_o_rdonly, u32(0))
+	mut fd := C.open(manifest.path.str, q4bin_o_rdonly | q4bin_safe_flags | q4bin_o_direct, u32(0))
+	if fd < 0 && (C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP) {
+		fd = C.open(manifest.path.str, q4bin_o_rdonly | q4bin_safe_flags, u32(0))
 	}
 	if fd < 0 {
-		return error('failed to open q4bin image ${manifest.path}')
+		return error('failed to open q4bin image ${manifest.path} (errno=${C.errno})')
 	}
 	defer {
-		C.close(fd)
+		if C.close(fd) != 0 {
+			eprintln('[flat_image] WARN: close failed on ${manifest.path} (errno=${C.errno})')
+		}
 	}
 	max_chunk := u64(0x7ffff000)
 	mut total_read := u64(0)

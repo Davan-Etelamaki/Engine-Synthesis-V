@@ -51,7 +51,7 @@ fn aqua_device_to_host(dst voidptr, src voidptr, bytes u64, s Stream) {
 }
 
 fn test_aqua_kv_predict_quant_dequant_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	num_tokens := i32(4)
@@ -146,7 +146,7 @@ fn test_aqua_kv_predict_quant_dequant_gpu() {
 }
 
 fn test_aqua_kv_anchor_4bit_and_fused_predict_dequant_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	num_tokens := i32(4)
@@ -258,7 +258,7 @@ fn test_aqua_kv_anchor_4bit_and_fused_predict_dequant_gpu() {
 }
 
 fn test_sgf_rerope_slots_f16_gpu() {
-	assert is_cuda_enabled()
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := Stream(unsafe { nil })
 
 	n_slots := i32(3)

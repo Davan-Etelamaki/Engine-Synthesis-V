@@ -149,6 +149,31 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.snapshots.clear()
 }
 
+// ensure_slot_capacity grows the lazy slot metadata arrays so dynamic slot expansion
+// never drops taps or prefix restores for slots >= boot lean_cap. Existing resident
+// rings and prefix snapshots are preserved intact.
+pub fn (mut d DraftWindowRuntime) ensure_slot_capacity(slot_cap int) ! {
+	if slot_cap <= 0 {
+		return error('draft window slot_cap must be > 0')
+	}
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	if slot_cap <= d.pool.slots.len {
+		return
+	}
+	for _ in d.pool.slots.len .. slot_cap {
+		d.pool.slots << DraftWindowRingSlot{
+			ring_rows:    d.pool.ring_rows
+			hidden_dim:   d.pool.hidden_dim
+			draft_window: d.pool.draft_window
+			max_pos:      -1
+		}
+		d.pool.last_used << u64(0)
+	}
+}
+
 pub fn new_draft_window_runtime(mdl &model.Qwen4ExpModel, cfg &config.RuntimeConfig, slot_cap int) !&DraftWindowRuntime {
 	mcfg := mdl.manifest.cfg
 	hidden_dim := mcfg.hidden_size

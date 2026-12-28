@@ -7,6 +7,7 @@
 #include "es_kernels/nemochonk.h"
 #include "common/es_l2_hint.cuh"
 #include "common/es_pdl.cuh"
+#include "common/es_stream_scratch.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,7 +28,6 @@ constexpr int32_t kPruneMaxTopK       = 64;
 constexpr int32_t kPruneMaxKDim       = 16384;
 constexpr int32_t kQkvgMaxRows        = 8;
 
-constexpr int32_t kPruneMaxStreams    = 16;
 constexpr int32_t kPruneRowBlkStride  = kPruneMaxCtas * kPruneMaxTopK;
 
 struct NcLmPruneScratch {
@@ -40,37 +40,6 @@ struct NcLmPruneScratch {
 
 static bool get_nc_lm_prune_scratch(cudaStream_t stream, NcLmPruneScratch* out) {
     *out = {};
-    int dev = 0;
-    cudaError_t err = cudaGetDevice(&dev);
-    if (err != cudaSuccess || dev < 0 || dev >= 16) {
-        fprintf(stderr, "[nc_gemv_4b6b_ext] cudaGetDevice failed (dev=%d): %s\n",
-                dev, cudaGetErrorString(err));
-        return false;
-    }
-    struct Slot { cudaStream_t stream = nullptr; NcLmPruneScratch sc{}; bool valid = false; };
-    static std::mutex s_mu;
-    static Slot s_slots[16][kPruneMaxStreams];
-    std::lock_guard<std::mutex> lock(s_mu);
-    int free_idx = -1;
-    for (int i = 0; i < kPruneMaxStreams; ++i) {
-        if (s_slots[dev][i].valid && s_slots[dev][i].stream == stream) {
-            *out = s_slots[dev][i].sc;
-            return true;
-        }
-        if (!s_slots[dev][i].valid && free_idx < 0) free_idx = i;
-    }
-    if (free_idx < 0) {
-        fprintf(stderr, "[nc_gemv_4b6b_ext] lm prune stream slot table full (max=%d, dev=%d)\n",
-                kPruneMaxStreams, dev);
-        return false;
-    }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    err = cudaStreamIsCapturing(stream, &cap);
-    if (err != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        if (err != cudaSuccess) (void)cudaGetLastError();
-        fprintf(stderr, "[nc_gemv_4b6b_ext] refusing lm prune scratch cudaMalloc during capture (dev=%d)\n", dev);
-        return false;
-    }
     constexpr size_t kArrBytes = (size_t)kPruneMaxRows * (size_t)kPruneRowBlkStride * sizeof(float);
     constexpr size_t kOffLb = 0;
     constexpr size_t kOffVals = kOffLb + kArrBytes;
@@ -78,20 +47,13 @@ static bool get_nc_lm_prune_scratch(cudaStream_t stream, NcLmPruneScratch* out) 
     constexpr size_t kOffTau = kOffIds + kArrBytes;
     constexpr size_t kOffSurv = kOffTau + (size_t)kPruneMaxRows * sizeof(float);
     constexpr size_t kTotalBytes = kOffSurv + (size_t)kPruneMaxRows * sizeof(int32_t);
-    uint8_t* base = nullptr;
-    err = cudaMalloc(&base, kTotalBytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        fprintf(stderr, "[nc_gemv_4b6b_ext] cudaMalloc(lm_prune, %zu) failed: %s\n",
-                kTotalBytes, cudaGetErrorString(err));
-        return false;
-    }
-    err = cudaMemsetAsync(base, 0, kTotalBytes, stream);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        cudaFree(base);
-        fprintf(stderr, "[nc_gemv_4b6b_ext] cudaMemsetAsync(lm_prune) failed: %s\n",
-                cudaGetErrorString(err));
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    uint8_t* base = es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_retired, s_mu, nullptr, 0, kTotalBytes, true, stream);
+    if (!base) {
+        fprintf(stderr, "[nc_gemv_4b6b_ext] lm prune stream scratch unavailable\n");
         return false;
     }
     NcLmPruneScratch sc{};
@@ -100,7 +62,6 @@ static bool get_nc_lm_prune_scratch(cudaStream_t stream, NcLmPruneScratch* out) 
     sc.blk_ids  = reinterpret_cast<int32_t*>(base + kOffIds);
     sc.tau      = reinterpret_cast<float*>(base + kOffTau);
     sc.surv     = reinterpret_cast<int32_t*>(base + kOffSurv);
-    s_slots[dev][free_idx] = {stream, sc, true};
     *out = sc;
     return true;
 }
@@ -299,34 +260,56 @@ void nc_lm_reduce_tau_kernel(
     int32_t top_k,
     float softcap)
 {
-    if (threadIdx.x != 0) return;
+    const int lane = (int)threadIdx.x;
     const int row_m = (int)blockIdx.x;
-    __shared__ float best[kPruneMaxTopK];
-    for (int i = 0; i < top_k; ++i) best[i] = -1e30f;
-
     const float* row_lb = blk_lb + (size_t)row_m * (size_t)kPruneRowBlkStride;
-    for (int b = 0; b < num_ctas; ++b) {
-        const float* src = row_lb + b * kPruneMaxTopK;
-        for (int i = 0; i < top_k; ++i) {
-            const float v = src[i];
-            if (v > best[top_k - 1]) {
-                int pos = top_k - 1;
-                while (pos > 0 && v > best[pos - 1]) {
-                    best[pos] = best[pos - 1];
-                    --pos;
-                }
-                best[pos] = v;
+    const int total = num_ctas * top_k;
+
+    __shared__ uint8_t sh_used[kPruneMaxCtas * kPruneMaxTopK];
+    for (int idx = lane; idx < num_ctas * kPruneMaxTopK; idx += 32) {
+        sh_used[idx] = 0u;
+    }
+    __syncwarp();
+
+    float tau = -1e30f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1e30f;
+        int best_flat = -1;
+        for (int idx = lane; idx < total; idx += 32) {
+            const int b = idx / top_k;
+            const int i = idx - b * top_k;
+            const int flat = b * kPruneMaxTopK + i;
+            if (sh_used[flat]) continue;
+            const float v = row_lb[flat];
+            if (v > best_v || (v == best_v && (best_flat < 0 || flat < best_flat))) {
+                best_v = v;
+                best_flat = flat;
             }
         }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int of = __shfl_xor_sync(0xFFFFFFFFu, best_flat, off);
+            if (ov > best_v || (ov == best_v && of >= 0 && (best_flat < 0 || of < best_flat))) {
+                best_v = ov;
+                best_flat = of;
+            }
+        }
+        if (lane == 0 && best_flat >= 0) {
+            sh_used[best_flat] = 1u;
+            tau = best_v;
+        }
+        __syncwarp();
     }
 
-    float tau = best[top_k - 1];
-    if (softcap > 0.0f) {
-        const float safe_cap = kSoftcapSafeRatio * softcap;
-        if (tau > safe_cap) tau = safe_cap;
+    if (lane == 0) {
+        if (softcap > 0.0f) {
+            const float safe_cap = kSoftcapSafeRatio * softcap;
+            if (tau > safe_cap) tau = safe_cap;
+        }
+        tau_buf[row_m] = tau;
+        surv_buf[row_m] = 0;
     }
-    tau_buf[row_m] = tau;
-    surv_buf[row_m] = 0;
 }
 
 template <int PLANES, bool FALLBACK_FULL>
@@ -366,7 +349,7 @@ void nc_lm_eval_survivors_kernel(
 
     if constexpr (FALLBACK_FULL) {
         if (blockIdx.x == 0 && tid == 0) {
-            surv_buf[row_m] = vocab_size;
+            atomicExch(&surv_buf[row_m], vocab_size);
         }
     }
 
@@ -456,44 +439,57 @@ void nc_lm_finalize_topk_kernel(
     float* __restrict__ out_topk_vals,
     int32_t* __restrict__ out_survivor_counts)
 {
-    if (threadIdx.x != 0) return;
+    const int lane = (int)threadIdx.x;
     const int row_m = (int)blockIdx.x;
-    __shared__ float   best_v[kPruneMaxTopK];
-    __shared__ int32_t best_id[kPruneMaxTopK];
-    for (int i = 0; i < top_k; ++i) {
-        best_v[i] = -1e30f;
-        best_id[i] = -1;
-    }
-
     const float* row_vals = blk_vals + (size_t)row_m * (size_t)kPruneRowBlkStride;
     const int32_t* row_ids = blk_ids + (size_t)row_m * (size_t)kPruneRowBlkStride;
-    for (int b = 0; b < num_ctas; ++b) {
-        const float* sv = row_vals + b * kPruneMaxTopK;
-        const int32_t* si = row_ids + b * kPruneMaxTopK;
-        for (int i = 0; i < top_k; ++i) {
-            const int32_t cid = si[i];
-            if (cid < 0) continue;
-            const float cv = sv[i];
-            if (cv > best_v[top_k - 1] || (cv == best_v[top_k - 1] && cid < best_id[top_k - 1])) {
-                int pos = top_k - 1;
-                while (pos > 0 && (cv > best_v[pos - 1] || (cv == best_v[pos - 1] && cid < best_id[pos - 1]))) {
-                    best_v[pos] = best_v[pos - 1];
-                    best_id[pos] = best_id[pos - 1];
-                    --pos;
-                }
-                best_v[pos] = cv;
-                best_id[pos] = cid;
-            }
-        }
-    }
-
     int32_t* dst_id = out_topk_ids + (size_t)row_m * (size_t)top_k;
     float* dst_v = out_topk_vals + (size_t)row_m * (size_t)top_k;
-    for (int i = 0; i < top_k; ++i) {
-        dst_v[i] = best_v[i];
-        dst_id[i] = best_id[i];
+    const int total = num_ctas * top_k;
+
+    __shared__ uint8_t sh_used[kPruneMaxCtas * kPruneMaxTopK];
+    for (int idx = lane; idx < num_ctas * kPruneMaxTopK; idx += 32) {
+        sh_used[idx] = 0u;
     }
-    if (out_survivor_counts != nullptr) {
+    __syncwarp();
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1e30f;
+        int32_t best_id = -1;
+        int best_flat = -1;
+        for (int idx = lane; idx < total; idx += 32) {
+            const int b = idx / top_k;
+            const int i = idx - b * top_k;
+            const int flat = b * kPruneMaxTopK + i;
+            if (sh_used[flat]) continue;
+            const int32_t cid = row_ids[flat];
+            if (cid < 0) continue;
+            const float cv = row_vals[flat];
+            if (cv > best_v || (cv == best_v && (best_id < 0 || cid < best_id))) {
+                best_v = cv;
+                best_id = cid;
+                best_flat = flat;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            const int32_t oid = __shfl_xor_sync(0xFFFFFFFFu, best_id, off);
+            const int of = __shfl_xor_sync(0xFFFFFFFFu, best_flat, off);
+            if (ov > best_v || (ov == best_v && oid >= 0 && (best_id < 0 || oid < best_id))) {
+                best_v = ov;
+                best_id = oid;
+                best_flat = of;
+            }
+        }
+        if (lane == 0) {
+            if (best_flat >= 0) sh_used[best_flat] = 1u;
+            dst_v[k] = best_v;
+            dst_id[k] = best_id;
+        }
+        __syncwarp();
+    }
+    if (lane == 0 && out_survivor_counts != nullptr) {
         out_survivor_counts[row_m] = surv_buf[row_m];
     }
 }
@@ -602,7 +598,10 @@ __device__ __forceinline__ void ext_extract_bpw4_words(uint32_t b, uint32_t a, u
 
 __device__ __forceinline__ void ext_fwht128_inreg(float& v0, float& v1, float& v2, float& v3, int lane) {
     const float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
-    v0 = a0 + a2; v2 = a0 - a2; v1 = a1 + a3; v3 = a1 - a3;
+    v0 = a0 + a2;
+    v2 = a0 - a2;
+    v1 = a1 + a3;
+    v3 = a1 - a3;
     #pragma unroll
     for (int s = 1; s <= 16; s <<= 1) {
         const bool hi = (lane & s) != 0;
@@ -615,7 +614,10 @@ __device__ __forceinline__ void ext_fwht128_inreg(float& v0, float& v1, float& v
         v2 = hi ? (o2 - v2) : (v2 + o2);
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
-    v0 *= kExtInvSqrt128; v1 *= kExtInvSqrt128; v2 *= kExtInvSqrt128; v3 *= kExtInvSqrt128;
+    v0 *= kExtInvSqrt128;
+    v1 *= kExtInvSqrt128;
+    v2 *= kExtInvSqrt128;
+    v3 *= kExtInvSqrt128;
 }
 
 __global__ __launch_bounds__(128)
@@ -639,7 +641,10 @@ void nc_qkvg_had128_once_kernel(
         const uint2 sq = *reinterpret_cast<const uint2*>(suh_f16 + k_off);
         const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
         const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-        s0 = sf0.x; s1 = sf0.y; s2 = sf1.x; s3 = sf1.y;
+        s0 = sf0.x;
+        s1 = sf0.y;
+        s2 = sf1.x;
+        s3 = sf1.y;
     } else {
         s0 = __half2float(suh_f16[k_off + 0]); s1 = __half2float(suh_f16[k_off + 1]);
         s2 = __half2float(suh_f16[k_off + 2]); s3 = __half2float(suh_f16[k_off + 3]);
@@ -652,7 +657,10 @@ void nc_qkvg_had128_once_kernel(
             const uint2 xq = *reinterpret_cast<const uint2*>(x_f16 + base);
             const float2 xf0 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
             const float2 xf1 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-            v0 = xf0.x * s0; v1 = xf0.y * s1; v2 = xf1.x * s2; v3 = xf1.y * s3;
+            v0 = xf0.x * s0;
+            v1 = xf0.y * s1;
+            v2 = xf1.x * s2;
+            v3 = xf1.y * s3;
         } else {
             v0 = __half2float(x_f16[base + 0]) * s0; v1 = __half2float(x_f16[base + 1]) * s1;
             v2 = __half2float(x_f16[base + 2]) * s2; v3 = __half2float(x_f16[base + 3]) * s3;
@@ -771,7 +779,10 @@ __device__ __forceinline__ void ext_qkvg_compute(
                     const uint2 xq = *reinterpret_cast<const uint2*>(xr);
                     const float2 xf0 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
                     const float2 xf1 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-                    v0 = xf0.x; v1 = xf0.y; v2 = xf1.x; v3 = xf1.y;
+                    v0 = xf0.x;
+                    v1 = xf0.y;
+                    v2 = xf1.x;
+                    v3 = xf1.y;
                 } else {
                     v0 = __half2float(xr[0]); v1 = __half2float(xr[1]);
                     v2 = __half2float(xr[2]); v3 = __half2float(xr[3]);
@@ -782,7 +793,10 @@ __device__ __forceinline__ void ext_qkvg_compute(
                             const uint2 sq = *reinterpret_cast<const uint2*>(suh_f16 + k_off);
                             const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
                             const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-                            v0 *= sf0.x; v1 *= sf0.y; v2 *= sf1.x; v3 *= sf1.y;
+                            v0 *= sf0.x;
+                            v1 *= sf0.y;
+                            v2 *= sf1.x;
+                            v3 *= sf1.y;
                         } else {
                             v0 *= __half2float(suh_f16[k_off + 0]); v1 *= __half2float(suh_f16[k_off + 1]);
                             v2 *= __half2float(suh_f16[k_off + 2]); v3 *= __half2float(suh_f16[k_off + 3]);
@@ -910,7 +924,10 @@ void nc_qkvg_gemv_kernel(
                     const uint2 sq = *reinterpret_cast<const uint2*>(proj.svh_f16 + col);
                     const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
                     const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-                    v0 *= sf0.x; v1 *= sf0.y; v2 *= sf1.x; v3 *= sf1.y;
+                    v0 *= sf0.x;
+                    v1 *= sf0.y;
+                    v2 *= sf1.x;
+                    v3 *= sf1.y;
                 } else {
                     v0 *= __half2float(proj.svh_f16[col + 0]); v1 *= __half2float(proj.svh_f16[col + 1]);
                     v2 *= __half2float(proj.svh_f16[col + 2]); v3 *= __half2float(proj.svh_f16[col + 3]);

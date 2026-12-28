@@ -64,7 +64,7 @@ __global__ void apply_penalties_smem_kernel(
 
     for (int s = tid; s < PENALTY_SMEM_SLOTS; s += blockDim.x) {
         sh_key[s] = -1;
-        sh_cnt[s] = 0;
+        atomicExch(&sh_cnt[s], 0);
     }
     __syncthreads();
 
@@ -117,7 +117,7 @@ __global__ void apply_penalties_gmem_kernel(
     int32_t* cnts = g_cnts + (int64_t)b * table_cap;
     for (int s = tid; s < table_cap; s += blockDim.x) {
         keys[s] = -1;
-        cnts[s] = 0;
+        atomicExch(&cnts[s], 0);
     }
     __syncthreads();
 
@@ -812,7 +812,7 @@ __global__ void sample_topk32_stage1_kernel(
     SampleWorkScratch* __restrict__ ws)
 {
     constexpr int NUM_WARPS = 8;
-    __shared__ uint64_t sh_keys[NUM_WARPS][32];
+    __shared__ uint64_t sh_keys[NUM_WARPS][33]; // +1 pad avoids 32-bank stride
     __shared__ float sh_val[NUM_WARPS];
     __shared__ int32_t sh_idx[NUM_WARPS];
     __shared__ float sh_sum[NUM_WARPS];
@@ -939,7 +939,7 @@ __global__ void sample_topk32_stage2_kernel(
 {
     constexpr int NUM_WARPS = 8;
     constexpr int CTAS_PER_WARP = ARGMAX_GRID_X / NUM_WARPS;
-    __shared__ uint64_t sh_keys[NUM_WARPS][32];
+    __shared__ uint64_t sh_keys[NUM_WARPS][33]; // +1 pad avoids 32-bank stride
     __shared__ float sh_sel_val[32];
     __shared__ float sh_sel_prob[32];
     __shared__ int32_t sh_sel_id[32];

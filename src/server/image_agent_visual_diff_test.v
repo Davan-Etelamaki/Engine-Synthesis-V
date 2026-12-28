@@ -21,21 +21,37 @@ fn vdiff_make_solid_rgba(w int, h int, r u8, g u8, b u8) []u8 {
 	return out
 }
 
+fn vdiff_make_varied_rgba(w int, h int, seed u32) []u8 {
+	mut out := []u8{len: w * h * 4}
+	mut s := seed * u32(0x9e3779b1) + u32(0x85ebca6b)
+	for i := 0; i < w * h; i++ {
+		s ^= s << 13
+		s ^= s >> 17
+		s ^= s << 5
+		idx := i * 4
+		out[idx] = u8(s & 0xff)
+		out[idx + 1] = u8((s >> 8) & 0xff)
+		out[idx + 2] = u8((s >> 16) & 0xff)
+		out[idx + 3] = 255
+	}
+	return out
+}
+
 fn vdiff_decode_obj(raw string) map[string]json2.Any {
 	dec := decode_json_object(raw) or { panic('expected valid JSON object: ${err} raw=${raw}') }
 	return dec
 }
 
 fn test_make_agent_preview_b64_dual_constraint_scaling() {
-	// 1. Small image stays native 64x48.
-	small := vdiff_make_solid_rgba(64, 48, 80, 120, 160)
+	// 1. Small image stays native 64x48 (varied pixels avoid degenerate >100x zlib ratio).
+	small := vdiff_make_varied_rgba(64, 48, 1)
 	small_b64 := make_agent_preview_b64(small, 64, 48)
 	assert small_b64.len > 0
 	small_px := decode_bounded_image_b64(small_b64, 'test_small') or { panic(err) }
 	assert small_px.width == 64 && small_px.height == 48
 
 	// 2. Edge-constrained wide image: 2800x400 -> 1400x200 (<= 1400px, <= 1.3MP).
-	wide := vdiff_make_solid_rgba(2800, 400, 30, 60, 90)
+	wide := vdiff_make_varied_rgba(2800, 400, 2)
 	wide_b64 := make_agent_preview_b64(wide, 2800, 400)
 	assert wide_b64.len > 0
 	wide_px := decode_bounded_image_b64(wide_b64, 'test_wide') or { panic(err) }
@@ -43,7 +59,7 @@ fn test_make_agent_preview_b64_dual_constraint_scaling() {
 	assert i64(wide_px.width) * i64(wide_px.height) <= 1_300_000
 
 	// 3. Area-constrained large square: 2000x2000 -> ~1140x1140 (<= 1.3MP and <= 1400px).
-	sq := vdiff_make_solid_rgba(2000, 2000, 40, 80, 120)
+	sq := vdiff_make_varied_rgba(2000, 2000, 3)
 	sq_b64 := make_agent_preview_b64(sq, 2000, 2000)
 	assert sq_b64.len > 0
 	sq_px := decode_bounded_image_b64(sq_b64, 'test_sq') or { panic(err) }

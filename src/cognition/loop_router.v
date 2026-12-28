@@ -208,9 +208,17 @@ pub fn new_adaptive_think_state(cfg AdaptiveThinkConfig, max_budget_cap int) Ada
 		cfg:            AdaptiveThinkConfig{
 			tiers:      eff_cfg.tiers
 			tier_count: tc
-			warn1_pct:  if eff_cfg.warn1_pct > 0 && eff_cfg.warn1_pct < 100 { eff_cfg.warn1_pct } else { 60 }
+			warn1_pct:  if eff_cfg.warn1_pct > 0 && eff_cfg.warn1_pct < 100 {
+				eff_cfg.warn1_pct
+			} else {
+				60
+			}
 			warn1_max:  if eff_cfg.warn1_max > 0 { eff_cfg.warn1_max } else { 32768 }
-			warn2_pct:  if eff_cfg.warn2_pct > 0 && eff_cfg.warn2_pct < 100 { eff_cfg.warn2_pct } else { 85 }
+			warn2_pct:  if eff_cfg.warn2_pct > 0 && eff_cfg.warn2_pct < 100 {
+				eff_cfg.warn2_pct
+			} else {
+				85
+			}
 			conf_thr:   eff_cfg.conf_thr
 			nll_thr:    eff_cfg.nll_thr
 			cue_thr:    if eff_cfg.cue_thr > 0 { eff_cfg.cue_thr } else { 2 }
@@ -733,6 +741,9 @@ fn last_think_close_index(tok_text string) int {
 // (token confidence and chosen-token NLL). Promotes adaptive tiers strictly
 // before warn1 without resetting the KV prefix cache.
 pub fn (mut c ThinkingBudgetController) observe_token_with_signals(tok_text string, draft_accepted bool, conf f32, has_conf bool, chosen_nll f32, nll_valid bool) ThinkingAction {
+	if !has_conf && !nll_valid {
+		return c.observe_token(tok_text, draft_accepted)
+	}
 	open_idx := last_think_open_index(tok_text)
 	close_idx := last_think_close_index(tok_text)
 	if close_idx >= 0 && close_idx >= open_idx {
@@ -753,15 +764,8 @@ pub fn (mut c ThinkingBudgetController) observe_token_with_signals(tok_text stri
 	c.accept_ema = c.accept_ema * f32(0.9) + sample * f32(0.1)
 
 	if c.adaptive_enabled {
-		mut promoted := c.adaptive.observe_signals(c.think_tokens, c.warned_1, tok_text, conf,
+		promoted := c.adaptive.observe_signals(c.think_tokens, c.warned_1, tok_text, conf,
 			has_conf, chosen_nll, nll_valid)
-		if !promoted && !has_conf && !nll_valid && c.accept_ema < f32(0.35)
-			&& c.adaptive.can_promote(c.think_tokens, c.warned_1) {
-			c.adaptive.tier_idx++
-			c.adaptive.promotions++
-			c.accept_ema = f32(0.6)
-			promoted = true
-		}
 		if promoted {
 			c.auto_tier = c.adaptive.tier_idx
 			tier_budget := c.adaptive.current_budget()
@@ -817,17 +821,6 @@ pub fn (mut c ThinkingBudgetController) observe_token(tok_text string, draft_acc
 	}
 
 	return c.evaluate_budget_action(tok_text)
-}
-
-pub fn (mut c ThinkingBudgetController) observe_token_with_id(tok_id u32, tok_text string, draft_accepted bool) ThinkingAction {
-	if c.loop_guard.push_and_check(tok_id) {
-		c.loop_aborted = true
-		c.in_thinking = false
-		c.closed = true
-		c.mark_forced_if_unset()
-		return .loop_abort
-	}
-	return c.observe_token(tok_text, draft_accepted)
 }
 
 pub fn (c &ThinkingBudgetController) soft_warn_text() string {

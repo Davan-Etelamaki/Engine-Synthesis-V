@@ -383,6 +383,11 @@ fn test_vision_image_content_digest_and_key_are_config_bound() {
 		patch_size:          16
 		temporal_patch_size: 2
 		spatial_merge_size:  2
+		head_dim:            64
+		num_heads:           4
+		min_pixels:          256
+		max_pixels:          4096
+		rope_theta:          10000.0
 		is_pixtral:          false
 		image_mean:          [f32(0.5), f32(0.5), f32(0.5)]!
 		image_std:           [f32(0.5), f32(0.5), f32(0.5)]!
@@ -394,12 +399,83 @@ fn test_vision_image_content_digest_and_key_are_config_bound() {
 	assert digest_a != vision_image_content_digest('model-a', 'fp16', raw_b, base)
 	assert digest_a != vision_image_content_digest('model-b', 'fp16', raw_a, base)
 
-	f16_a := [u16(0x3c00), u16(0x4000)]
-	f16_b := [u16(0x3c00), u16(0x4001)]
-	key_a := vision_image_content_key(digest_a, 2, 2, f16_a, base)
-	assert key_a == vision_image_content_key(digest_a, 2, 2, f16_a, base)
-	assert key_a != vision_image_content_key(digest_a, 2, 2, f16_b, base)
-	assert key_a.len == 64
+	// Non-circular check: run BOTH independent preprocessing pipelines (single-image
+	// preprocess_qwen3_vl_image vs packed build_vit_packed_layout) on real RGB pixels.
+	mut rgb := []u8{len: 32 * 32 * 3}
+	for i := 0; i < rgb.len; i++ {
+		rgb[i] = u8((i * 19 + 7) & 0xff)
+	}
+	img := DecodedImage{
+		width:  32
+		height: 32
+		rgb:    rgb
+	}
+	single_patches, _, s_gh, s_gw := preprocess_qwen3_vl_image(img, base) or { panic(err.msg()) }
+	packed := build_vit_packed_layout([img], base, .fp16) or { panic(err.msg()) }
+	assert packed.slices.len == 1
+	sl := packed.slices[0]
+	assert s_gh == sl.grid_h && s_gw == sl.grid_w
+	p_start := sl.patch_offset * packed.patch_dim
+	p_end := (sl.patch_offset + sl.patch_len) * packed.patch_dim
+	packed_slice := packed.packed_patches_f16[p_start..p_end]
+	assert single_patches == packed_slice
+
+	single_id := vision_cache_identity_digest('model-a', 'fp16', base)
+	packed_id := vision_cache_identity_digest('model-a', 'fp16', base)
+	single_key := vision_image_content_key(single_id, s_gh, s_gw, single_patches, base)
+	packed_key := vision_image_content_key(packed_id, sl.grid_h, sl.grid_w, packed_slice, base)
+	assert single_key == packed_key
+	assert single_key.len == 64
+
+	mut ec := new_vision_encoder_cache(8, 1024 * 1024)
+	tok := EncodedImageTokens{
+		embeds_f16:  [u16(0x3c00), u16(0x4000)]
+		num_tokens:  1
+		hidden_size: 2
+		grid_t:      1
+		grid_h:      s_gh
+		grid_w:      s_gw
+		img_hash:    42
+	}
+	assert ec.put(packed_key, tok)
+	hit := ec.get(single_key) or { panic('expected single-image lookup to hit packed entry') }
+	assert hit.img_hash == 42
+
+	// Distinct configs must produce distinct keys.
+	mut ov_cfg := base
+	ov_cfg.max_pixels = base.max_pixels + 4096
+	ov_id := vision_cache_identity_digest('model-a', 'fp16', ov_cfg)
+	assert vision_image_content_key(ov_id, s_gh, s_gw, single_patches, ov_cfg) != single_key
+
+	// Primary default AND override embed keys must derive from SHA-256 (never 64-bit FNV-1a).
+	k_def_a, reg_def_a := vision_embed_cache_key_for_vcfg(raw_a, base, base.max_pixels)
+	k_raw_a, reg_a := vision_embed_cache_key_for_vcfg(raw_a, ov_cfg, base.max_pixels)
+	k_raw_b, reg_b := vision_embed_cache_key_for_vcfg(raw_b, ov_cfg, base.max_pixels)
+	assert reg_def_a && !reg_a && !reg_b
+	assert k_def_a != fnv1a_hash_bytes(raw_a)
+	assert k_def_a != k_raw_a
+	assert k_raw_a != 0 && k_raw_b != 0
+	assert k_raw_a != k_raw_b
+
+	// Per-call max_pixels override must cache raw bytes under ov_cfg, never ve.vcfg.
+	mut ve := VisionEncoder{
+		model_dir: 'model-a'
+		vcfg:      base
+		cache:     new_multimodal_cache(ImagePatchConfig{})
+	}
+	tok_ov := EncodedImageTokens{
+		num_tokens: 64
+	}
+	tok_def := EncodedImageTokens{
+		num_tokens: 16
+	}
+	ve.cache_raw_image(raw_a, tok_ov, ov_cfg) or { panic(err.msg()) }
+	ve.cache_raw_image(raw_a, tok_def, base) or { panic(err.msg()) }
+	ov_raw_key := vision_image_content_digest('model-a', 'fp16', raw_a, ov_cfg)
+	def_raw_key := vision_image_content_digest('model-a', 'fp16', raw_a, base)
+	assert ov_raw_key != def_raw_key
+	assert (ve.cache.get_image_tokens(ov_raw_key) or { -1 }) == 64
+	assert (ve.cache.get_image_tokens(def_raw_key) or { -1 }) == 16
 }
 
 fn test_vision_encoder_cache_pin_for_image_atomic_with_alias_registration() {

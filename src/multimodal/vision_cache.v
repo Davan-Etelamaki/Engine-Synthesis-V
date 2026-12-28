@@ -119,7 +119,10 @@ fn (mut c MultimodalCache) remove_video_entry_unlocked(video_hash u64) {
 fn (mut c MultimodalCache) evict_any_until_fit_unlocked(bytes u64) bool {
 	limit := c.cache_limit_unlocked()
 	if limit == 0 {
-		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or { return false }
+		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or {
+			eprintln('[multimodal] vision_cache guard_host_ram_alloc(${bytes}) rejected: ${err}')
+			return false
+		}
 		return true
 	}
 	for c.used_bytes + bytes > limit {
@@ -158,7 +161,10 @@ fn (mut c MultimodalCache) evict_raw_to_fit_unlocked(raw_key string, bytes u64) 
 		c.remove_raw_entry_unlocked(raw_key)
 	}
 	if limit == 0 {
-		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or { return false }
+		cuda.guard_host_ram_alloc(bytes, 'multimodal.vision_cache') or {
+			eprintln('[multimodal] vision_cache guard_host_ram_alloc(${bytes}) rejected: ${err}')
+			return false
+		}
 		return true
 	}
 	if bytes > limit {
@@ -280,7 +286,10 @@ pub fn (mut c MultimodalCache) insert_owned_image(key_in VisionCacheKey, num_tok
 		return false
 	}
 	if c.cfg.sysmem_cache_mb <= 0 {
-		cuda.guard_host_ram_alloc(u64(raw.len), 'multimodal.vision_cache') or { return false }
+		cuda.guard_host_ram_alloc(u64(raw.len), 'multimodal.vision_cache') or {
+			eprintln('[multimodal] vision_cache guard_host_ram_alloc(${raw.len}) rejected: ${err}')
+			return false
+		}
 	}
 	owned := raw.clone()
 	mut ptr := voidptr(unsafe { nil })
@@ -964,9 +973,14 @@ pub fn (mut c VisionEncoderCache) release_request(req_id u64) {
 	for k in keys {
 		entry := c.entries[k] or { continue }
 		if req_id in entry.remaining_rows {
-			// consume_rows_locked clamps to the currently pinned row count for this request, so a
-			// large bound clears all rows held by req_id through the canonical transition.
-			_ = c.consume_rows_locked(k, req_id, 1_000_000_000)
+			rem := entry.remaining_rows[req_id] or { continue }
+			if rem <= 0 {
+				continue
+			}
+			cleared := c.consume_rows_locked(k, req_id, rem)
+			if cleared <= 0 {
+				eprintln('[vision_cache] warn=consume_rows_cleared_zero key=${k} req_id=${req_id} expected=${rem}')
+			}
 		}
 	}
 }

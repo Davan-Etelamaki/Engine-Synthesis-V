@@ -129,7 +129,7 @@ fn test_quadratic_prefill_vs_h2d_cost_model_and_64_req_portfolio_evaluator() {
 	assert rt_lru.portfolio_evict_enabled
 	rt_lru.insert_prefix(toks_a, [10], 16)
 	rt_lru.insert_prefix(toks_b, [11], 16)
-	lru_ev := rt_lru.evict_lru(1)
+	lru_ev, _ := rt_lru.evict_lru_with_checkpoints(1)
 	assert lru_ev == [10]
 }
 

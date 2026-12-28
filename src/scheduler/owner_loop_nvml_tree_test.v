@@ -129,9 +129,11 @@ fn test_owner_loop_message_expiration_rejects_expired_cmds() {
 	mut ol := new_owner_loop(&sched, .serial)
 
 	now_ms := time.now().unix_milli()
-	assert !is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: 0 })
-	assert !is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: now_ms + 60_000 })
-	assert is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: now_ms - 1 })
+	now_mono := time.sys_mono_now()
+	assert !ol.is_cmd_expired_mono(&OwnerCmd{ kind: .submit, deadline_ms: 0 }, now_mono)
+	assert !ol.is_cmd_expired_mono(&OwnerCmd{ kind: .submit, deadline_ms: now_ms + 60_000 },
+		now_mono)
+	assert ol.is_cmd_expired_mono(&OwnerCmd{ kind: .submit, deadline_ms: now_ms - 1 }, now_mono)
 
 	// Expired .submit must reject before KV reservation or admission
 	ack := chan int{cap: 1}
@@ -143,8 +145,10 @@ fn test_owner_loop_message_expiration_rejects_expired_cmds() {
 		out_slot:    slot
 		deadline_ms: now_ms - 10
 	})
-	mut got_slot := true
-	_ = <-slot or { got_slot = false }
+	mut got_slot := false
+	if _ := <-slot {
+		got_slot = true
+	}
 	assert !got_slot
 	ack_val := <-ack
 	assert ack_val == -1
@@ -375,16 +379,18 @@ fn test_admission_preserves_starvation_age_and_owner_loop_priority_order() {
 	}
 	// Submit background job first (needs 2 pages), then interactive job (needs 2 pages).
 	// Total pool has 2 pages, so only 1 can fit: interactive must win!
-	bg_ch := ol.submit(SubmitReq{
+	bg_ack := ol.submit_ack(SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
 		max_new_tokens: 1
 		priority:       .background
 	}) or { panic(err) }
-	inter_ch := ol.submit(SubmitReq{
+	bg_ch := bg_ack.ch
+	inter_ack := ol.submit_ack(SubmitReq{
 		prompt_tokens:  [u32(21), 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
 		max_new_tokens: 1
 		priority:       .interactive
 	}) or { panic(err) }
+	inter_ch := inter_ack.ch
 	// Wait for both jobs to complete without deadlock or admit-time error.
 	mut inter_done := false
 	for !inter_done {

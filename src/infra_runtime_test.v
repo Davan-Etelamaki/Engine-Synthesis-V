@@ -898,6 +898,7 @@ fn test_d10_01_gpu_health_probe_sticky_fault_and_stall_sentinel() {
 	assert !probe.check_stall_at(t_base + i64(60) * 1_000_000_000)
 
 	probe.set_active_requests(2)
+	probe.set_activity_ns(t_base)
 	assert !probe.check_stall_at(t_base + i64(9) * 1_000_000_000)
 	assert probe.check_stall_at(t_base + i64(10) * 1_000_000_000)
 	s_stall := probe.snapshot()
@@ -981,4 +982,79 @@ fn test_d11_03_boot_warmup_config_and_graph_bucket_invariants() {
 		warmup: false
 	}
 	config.validate_config(cfg_no_warm) or { panic('warmup=false should validate: ${err}') }
+}
+
+fn test_gpu_health_probe_update_config_live_and_concurrent() {
+	tmp := os.join_path(os.temp_dir(), 'es_gh_cfg_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	fault_log := os.join_path(tmp, 'faults.jsonl')
+	mut probe := substrate.new_gpu_health_probe(10, 60, false, fault_log)
+	t_base := time.now().unix_nano()
+	probe.set_active_requests(1)
+	probe.set_activity_ns(t_base)
+	assert !probe.check_stall_at(t_base + i64(5) * 1_000_000_000)
+
+	// Tightening stall_timeout_s and interval_s takes effect immediately on the live probe.
+	probe.update_config(2, 3, true)
+	assert probe.snapshot().exit_on_dead
+	assert probe.snapshot().active_requests == 1
+	assert probe.snapshot().last_activity_ns == t_base
+	assert probe.check_stall_at(t_base + i64(5) * 1_000_000_000)
+	probe.record_activity()
+	assert probe.snapshot().status == .healthy
+
+	p_before := probe.snapshot().probe_count
+	last_p := probe.snapshot().last_probe_ns
+	_ = probe.tick_if_due(last_p + i64(1) * 1_000_000_000)
+	assert probe.snapshot().probe_count == p_before
+	_ = probe.tick_if_due(last_p + i64(3) * 1_000_000_000)
+	assert probe.snapshot().probe_count == p_before + 1
+
+	// Clamping matches new_gpu_health_probe: interval_s<=0 -> 5, stall_timeout_s<0 -> 0.
+	probe.update_config(0, -5, false)
+	assert !probe.snapshot().exit_on_dead
+	probe.set_activity_ns(t_base)
+	assert !probe.check_stall_at(t_base + i64(1000) * 1_000_000_000)
+	p_clamp := probe.snapshot().probe_count
+	lp_clamp := probe.snapshot().last_probe_ns
+	_ = probe.tick_if_due(lp_clamp + i64(4) * 1_000_000_000)
+	assert probe.snapshot().probe_count == p_clamp
+	_ = probe.tick_if_due(lp_clamp + i64(5) * 1_000_000_000)
+	assert probe.snapshot().probe_count == p_clamp + 1
+
+	// Sticky fault stays latched while exit_on_dead updates live.
+	assert probe.observe_cuda_rc(700, 'illegal access') == .sticky_fault
+	assert probe.evaluate_watchdog_action() == .none
+	probe.update_config(5, 10, true)
+	assert probe.snapshot().status == .sticky_fault
+	assert probe.snapshot().sticky_fault_rc == 700
+	assert probe.evaluate_watchdog_action() == .exit_gpu_dead
+	probe.update_config(5, 10, false)
+	assert probe.evaluate_watchdog_action() == .none
+
+	// Concurrent config updates and reads remain synchronized and race-free.
+	mut probe_ref := probe
+	t_writer := spawn fn (mut p substrate.GpuHealthProbe) {
+		for i in 0 .. 200 {
+			p.update_config((i % 7) + 1, i % 5, (i & 1) == 0)
+		}
+		p.update_config(12, 30, true)
+	}(mut probe_ref)
+	t_reader := spawn fn (mut p substrate.GpuHealthProbe) {
+		now := time.now().unix_nano()
+		for _ in 0 .. 200 {
+			_ = p.snapshot()
+			_ = p.check_stall_at(now)
+			_ = p.tick_if_due(now)
+		}
+	}(mut probe_ref)
+	t_writer.wait()
+	t_reader.wait()
+	final_snap := probe.snapshot()
+	assert final_snap.exit_on_dead
+	assert final_snap.status == .sticky_fault
+	assert final_snap.sticky_fault_rc == 700
 }

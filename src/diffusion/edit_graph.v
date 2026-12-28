@@ -213,6 +213,15 @@ struct DirtyQueueItem {
 	rect    RectI
 }
 
+const max_dirty_tracked_nodes = 4096
+
+fn bump_dirty_node_rev(mut tracker DirtyTracker, id u64) {
+	if id !in tracker.node_rev && tracker.node_rev.len >= max_dirty_tracked_nodes {
+		tracker.node_rev.clear()
+	}
+	tracker.node_rev[id] = tracker.node_rev[id] + 1
+}
+
 fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut tracker DirtyTracker) []RectI {
 	mut by_id := map[u64]int{}
 	mut children := map[u64][]int{}
@@ -231,7 +240,7 @@ fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut tracker D
 
 	mut visited := map[u64]bool{}
 	visited[root.id] = true
-	tracker.node_rev[root.id] = tracker.node_rev[root.id] + 1
+	bump_dirty_node_rev(mut tracker, root.id)
 
 	mut propagated := []RectI{}
 	if !rect_is_empty(root_dirty) {
@@ -253,7 +262,7 @@ fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut tracker D
 				continue
 			}
 			visited[child.id] = true
-			tracker.node_rev[child.id] = tracker.node_rev[child.id] + 1
+			bump_dirty_node_rev(mut tracker, child.id)
 			child_halo := if child.halo_px > 0 { child.halo_px } else { 0 }
 			next_rect := if child.enabled {
 				inflate_rect(item.rect, child_halo, bounds)
@@ -274,7 +283,11 @@ fn dirty_propagate(nodes []EditNode, changed_id u64, bounds RectI, mut tracker D
 	for r in coalesced {
 		tracker.dirty_rects << r
 	}
-	tracker.dirty_rects = coalesce_dirty_rects(tracker.dirty_rects, 64)
+	next_dirty := coalesce_dirty_rects(tracker.dirty_rects, 64)
+	tracker.dirty_rects.clear()
+	for r in next_dirty {
+		tracker.dirty_rects << r
+	}
 	if coalesced.len > 0 {
 		mut union_dirty := coalesced[0]
 		for k := 1; k < coalesced.len; k++ {

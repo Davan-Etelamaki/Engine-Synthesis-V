@@ -41,6 +41,19 @@ drain_parallel_logs() {
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${SCRIPT_DIR}/lib/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/cpu_budget.sh
+    source "${SCRIPT_DIR}/lib/cpu_budget.sh"
+fi
+# shellcheck source=lib/kernel_spills_inspect.sh
+source "${SCRIPT_DIR}/lib/kernel_spills_inspect.sh"
+_cks_run_lowprio() {
+    if declare -F esv_run_lowprio >/dev/null 2>&1; then
+        esv_run_lowprio "$@"
+    else
+        nice -n 15 "$@"
+    fi
+}
 
 find_cuobjdump() {
     if command -v cuobjdump >/dev/null 2>&1; then
@@ -97,7 +110,8 @@ ensure_cuda_inspect_bin() {
     return 0
 }
 
-HOT_KERNEL_REGEX='(exl3_|moe_|had128|gdn_|kv_|sealkv|hc_|dflash|decode|verify|prefill|lmhead_|rmsnorm|fa3_|sage_attn|svdquant_|quant_act_fp8|linear_fp8_|conv2d_|im2col_|groupnorm_|channel_norm_|upsample2d_|adaln_modulate|gated_residual|mrope_|gqa_mmdit|gqa_sdpa|lora_stage|layernorm_|swiglu_bf16|act_bf16|add_bias_|sinusoidal_embed|embed_lookup_|cast_bf16_|linear_bf16_fallback|check_finite_bf16|preproc_|cfg_combine_|flow_euler_|dpmpp_2m_|heun_step_|linear_philox_)'
+HOT_KERNEL_REGEX='(exl3_|moe_|had128|gdn_|kv_|sealkv|hc_|dflash|decode|verify|prefill|lmhead_|rmsnorm|fa3_|sage_attn|svdquant_|quant_act_fp8|linear_fp8_|conv2d_|im2col_|groupnorm_|channel_norm_|upsample2d_|adaln_modulate|gated_residual|mrope_|gqa_mmdit|gqa_sdpa|lora_stage|layernorm_|swiglu_bf16|act_bf16|add_bias_|sinusoidal_embed|embed_lookup_|cast_bf16_|linear_bf16_fallback|check_finite_bf16|preproc_|cfg_combine_|flow_euler_|dpmpp_2m_|heun_step_|linear_philox_|gemv_dense_)'
+# Hard zero compliance for barrier-capped kernels on CC>=12.0 (no override allowed).
 PROBE_EXCLUDE_REGEX='^(\(anonymous namespace\)::)?es_zero_stack_spill_probe_kernel(\(|$)'
 PROBE_MANGLED_REGEX='^(es_zero_stack_spill_probe_kernel|_Z32es_zero_stack_spill_probe_kernel([vP][A-Za-z0-9_]*))$'
 ALL_ARCH_KEYS=("sm_87" "sm_89" "sm_120a")
@@ -575,154 +589,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
-    clean_res=$'arch = sm_120a\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:0 SHARED:1024 LOCAL:0\n'
-    bad_stack=$'arch = sm_120a\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:16 SHARED:1024 LOCAL:0\n'
-    bad_local=$'arch = sm_89\nFunction _Z24conv2d_3x3_s1_bf16_kernv:\n  REG:48 STACK:0 SHARED:1024 LOCAL:32\n'
-    bad_diff=$'arch = sm_87\nFunction _Z22fa3_bf16_3stage_kernelv:\n  REG:96 STACK:8 SHARED:4096 LOCAL:0\n'
-    multi_arch=$'arch = sm_87\nFunction _Z22fa3_bf16_3stage_kernelv:\n  REG:80 STACK:0 SHARED:4096 LOCAL:0\narch = sm_89\nFunction _Z25sage_attn2_3stage_kernelv:\n  REG:88 STACK:0 SHARED:4096 LOCAL:0\narch = sm_120a\nFunction _Z25svdquant_w4a4_dp4a_kernelv:\n  REG:72 STACK:0 SHARED:4096 LOCAL:0\n'
-    clean_sass=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0040*/ LDG.E.NA.LTC256B.128 R4, desc[UR4][R2.64] ;\n        /*0080*/ ACQBULK ;\n'
-    bad_sass=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0040*/ MOV R4, RZ ;\n        /*0080*/ ACQBULK ;\n'
-
-    printf '%s' "${clean_res}" | check_resource_stream "self-test-clean" >/dev/null
-    if printf '%s' "${bad_stack}" | check_resource_stream "self-test-stack-spill" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED STACK spill sabotage arm did not trigger" >&2
+    if [[ ! -f "${SCRIPT_DIR}/lib/kernel_spills_selftest.sh" ]]; then
+        echo "FATAL: missing ${SCRIPT_DIR}/lib/kernel_spills_selftest.sh" >&2
         exit 1
     fi
-    if printf '%s' "${bad_local}" | check_resource_stream "self-test-local-spill" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED LOCAL spill sabotage arm did not trigger" >&2
-        exit 1
-    fi
-    if printf '%s' "${bad_diff}" | check_resource_stream "self-test-diff-spill" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED diffusion (fa3_bf16_3stage_kernel) spill sabotage arm did not trigger" >&2
-        exit 1
-    fi
-    multi_out="$(printf '%s' "${multi_arch}" | check_resource_stream "self-test-multi-arch")"
-    for ak in sm_87 sm_89 sm_120a; do
-        if ! printf '%s\n' "${multi_out}" | grep -q "\[${ak}\].*STACK:0 LOCAL:0"; then
-            echo "FAIL: self-test multi-arch output missing STACK:0 LOCAL:0 for ${ak}" >&2
-            printf '%s\n' "${multi_out}" >&2
-            exit 1
-        fi
-    done
-    bad_unlisted_diff=$'arch = sm_89\nFunction _Z19custom_diff_mysteryv:\n  REG:64 STACK:8 SHARED:0 LOCAL:0\n'
-    if printf '%s' "${bad_unlisted_diff}" | check_resource_stream "self-test-unlisted-diff" "sm_89" 1 >/dev/null 2>&1; then
-        echo "FAIL: self-test RED unlisted diffusion kernel spill (force_all_hot=1) did not trigger" >&2
-        exit 1
-    fi
-    printf '%s' "${clean_sass}" | check_pdl_sass_stream "self-test-pdl-clean" "moe_exl3_down_accum_kernel" >/dev/null
-    if printf '%s' "${bad_sass}" | check_pdl_sass_stream "self-test-pdl-bad" "moe_exl3_down_accum_kernel" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED PDL sabotage arm did not trigger" >&2
-        exit 1
-    fi
-    # Exact anchored probe exemption tests
-    exact_probe=$'arch = sm_120a\nFunction _Z32es_zero_stack_spill_probe_kernelPii:\n  REG:64 STACK:8 SHARED:0 LOCAL:0\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:0 SHARED:0 LOCAL:0\n'
-    spoof_probe_suf=$'arch = sm_120a\nFunction _Z37es_zero_stack_spill_probe_kernel_evilPii:\n  REG:64 STACK:8 SHARED:0 LOCAL:0\n'
-    spoof_probe_pre=$'arch = sm_120a\nFunction fake_es_zero_stack_spill_probe_kernel:\n  REG:64 STACK:0 SHARED:0 LOCAL:8\n'
-    printf '%s' "${exact_probe}" | check_resource_stream "self-test-exact-probe" "sm_120a" 1 >/dev/null
-    if printf '%s' "${spoof_probe_suf}" | check_resource_stream "self-test-spoof-probe-suf" "sm_120a" 1 >/dev/null 2>&1; then
-        echo "FAIL: self-test RED spoofed suffix probe name was wrongly exempted" >&2
-        exit 1
-    fi
-    if printf '%s' "${spoof_probe_pre}" | check_resource_stream "self-test-spoof-probe-pre" "sm_120a" 1 >/dev/null 2>&1; then
-        echo "FAIL: self-test RED spoofed prefix probe name was wrongly exempted" >&2
-        exit 1
-    fi
-    # PDL CFG reachability sabotage tests (unreachable LDG after BRA/EXIT or @!PT)
-    pdl_bra_skip=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0020*/ BRA 0x0080 ;\n        /*0040*/ LDG.E.NA.LTC256B.128 R4, desc[UR4][R2.64] ;\n        /*0080*/ ACQBULK ;\n'
-    pdl_false_pred=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0040*/ @!PT LDG.E.NA.LTC256B.128 R4, desc[UR4][R2.64] ;\n        /*0080*/ ACQBULK ;\n'
-    pdl_after_exit=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0020*/ EXIT ;\n        /*0040*/ LDG.E.NA.LTC256B.128 R4, desc[UR4][R2.64] ;\n        /*0080*/ ACQBULK ;\n'
-    pdl_cond_bra_ok=$'\t\tFunction : _Z26moe_exl3_down_accum_kernelv\n        /*0020*/ @P0 BRA 0x00c0 ;\n        /*0040*/ LDG.E.NA.LTC256B.128 R4, desc[UR4][R2.64] ;\n        /*0080*/ ACQBULK ;\n        /*00c0*/ EXIT ;\n'
-    if printf '%s' "${pdl_bra_skip}" | check_pdl_sass_stream "self-test-pdl-bra-skip" "moe_exl3_down_accum_kernel" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED PDL BRA-skipped unreachable LDG did not trigger" >&2
-        exit 1
-    fi
-    if printf '%s' "${pdl_false_pred}" | check_pdl_sass_stream "self-test-pdl-false-pred" "moe_exl3_down_accum_kernel" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED PDL @!PT LDG did not trigger" >&2
-        exit 1
-    fi
-    if printf '%s' "${pdl_after_exit}" | check_pdl_sass_stream "self-test-pdl-after-exit" "moe_exl3_down_accum_kernel" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED PDL post-EXIT unreachable LDG did not trigger" >&2
-        exit 1
-    fi
-    printf '%s' "${pdl_cond_bra_ok}" | check_pdl_sass_stream "self-test-pdl-cond-bra-ok" "moe_exl3_down_accum_kernel" >/dev/null
-    # Multi-arch directory matching checks (positive + sabotage RED)
-    for ak in sm_87 sm_89 sm_120a; do
-        if ! arch_dir_covers_key "sm_87_sm_89_sm_120" "${ak}"; then
-            echo "FAIL: self-test multi-arch dir sm_87_sm_89_sm_120 should cover ${ak}" >&2
-            exit 1
-        fi
-        if ! arch_dir_covers_key "$(arch_key_to_dir "${ak}")" "${ak}"; then
-            echo "FAIL: self-test single-arch dir should cover ${ak}" >&2
-            exit 1
-        fi
-    done
-    if arch_dir_covers_key "sm_87_sm_89" "sm_120a"; then
-        echo "FAIL: self-test RED sm_87_sm_89 wrongly matched sm_120a" >&2
-        exit 1
-    fi
-    if arch_dir_covers_key "sm_1200" "sm_120a"; then
-        echo "FAIL: self-test RED sm_1200 wrongly matched sm_120a" >&2
-        exit 1
-    fi
-    # Multi-stream single-pass PDL check (positive + sabotage RED ensuring wide excludes dual)
-    multi_pdl_ok=$'\t\tFunction : _Z26exl3_gemv_fast_wide_kernelv\n        /*0040*/ LDG.E.128 R4, [R2] ;\n        /*0080*/ ACQBULK ;\n\t\tFunction : _Z31exl3_gemv_fast_wide_dual_kernelv\n        /*0040*/ LDG.E.128 R4, [R2] ;\n        /*0080*/ ACQBULK ;\n'
-    multi_pdl_dual_bad=$'\t\tFunction : _Z26exl3_gemv_fast_wide_kernelv\n        /*0040*/ LDG.E.128 R4, [R2] ;\n        /*0080*/ ACQBULK ;\n\t\tFunction : _Z31exl3_gemv_fast_wide_dual_kernelv\n        /*0040*/ MOV R4, RZ ;\n        /*0080*/ ACQBULK ;\n'
-    multi_pdl_specs=$'gemv_exl3_wide\texl3_gemv_fast_wide\texl3_gemv_fast_wide_dual\ngemv_exl3_dual\texl3_gemv_fast_wide_dual\t'
-    multi_pdl_out="$(printf '%s' "${multi_pdl_ok}" | check_pdl_sass_multi_stream "self-test-multi-pdl" "${multi_pdl_specs}")"
-    if ! printf '%s\n' "${multi_pdl_out}" | grep -q "\[PASS\] self-test-multi-pdl:gemv_exl3_wide: 1 "; then
-        echo "FAIL: self-test multi-stream PDL wide count mismatch" >&2
-        printf '%s\n' "${multi_pdl_out}" >&2
-        exit 1
-    fi
-    if printf '%s' "${multi_pdl_dual_bad}" | check_pdl_sass_multi_stream "self-test-multi-pdl-bad" "${multi_pdl_specs}" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED multi-stream PDL dual sabotage arm did not trigger" >&2
-        exit 1
-    fi
-    # SHA256 receipt cache self-test (hit on unchanged .so + script, miss on 1-byte .so or script mutation, never cached on failure)
-    rc_tmp="$(mktemp -d /tmp/es_spills_rc_st_XXXXXX)"
-    TMP_DIRS+=("${rc_tmp}")
-    mkdir -p "${rc_tmp}/repo/scripts" "${rc_tmp}/repo/build/lib/sm_89" "${rc_tmp}/bin"
-    cp -f "${BASH_SOURCE[0]}" "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
-    chmod +x "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
-    printf 'ELF_FAKE_SO_V1\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
-    printf '0\n' > "${rc_tmp}/calls"
-    cat > "${rc_tmp}/bin/cuobjdump" <<'MOCKEOF'
-#!/usr/bin/env bash
-set -euo pipefail
-cnt_file="$(dirname "$0")/../calls"
-c="$(cat "${cnt_file}")"
-printf '%d\n' "$((c + 1))" > "${cnt_file}"
-if [[ "${MOCK_SPILL_FAIL:-0}" -eq 1 ]]; then
-    printf 'arch = sm_89\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:16 SHARED:0 LOCAL:0\n'
-else
-    printf 'arch = sm_89\nFunction _Z20moe_exl3_down_accumv:\n  REG:64 STACK:0 SHARED:0 LOCAL:0\n'
-fi
-MOCKEOF
-    chmod +x "${rc_tmp}/bin/cuobjdump"
-    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
-    [[ "$(cat "${rc_tmp}/calls")" -eq 1 ]] || { echo "FAIL: self-test receipt miss on first run expected 1 cuobjdump call" >&2; exit 1; }
-    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
-    [[ "$(cat "${rc_tmp}/calls")" -eq 1 ]] || { echo "FAIL: self-test receipt hit on unchanged .so should not re-run cuobjdump" >&2; exit 1; }
-    printf 'ELF_FAKE_SO_V2\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
-    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
-    [[ "$(cat "${rc_tmp}/calls")" -eq 2 ]] || { echo "FAIL: self-test RED 1-byte .so mutation did not invalidate receipt" >&2; exit 1; }
-    printf '\n# script mutation\n' >> "${rc_tmp}/repo/scripts/check_kernel_spills.sh"
-    PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null
-    [[ "$(cat "${rc_tmp}/calls")" -eq 3 ]] || { echo "FAIL: self-test RED script mutation did not invalidate receipt" >&2; exit 1; }
-    printf 'ELF_FAKE_SO_V3\n' > "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so"
-    if MOCK_SPILL_FAIL=1 PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED failing spill run should exit non-zero" >&2
-        exit 1
-    fi
-    if MOCK_SPILL_FAIL=1 PATH="${rc_tmp}/bin:${PATH}" bash "${rc_tmp}/repo/scripts/check_kernel_spills.sh" "${rc_tmp}/repo/build/lib/sm_89/libes_kernels.so" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED failing spill run must never write a cached pass receipt" >&2
-        exit 1
-    fi
-    [[ "$(cat "${rc_tmp}/calls")" -eq 5 ]] || { echo "FAIL: self-test RED failing runs must not cache (expected 5 calls, got $(cat "${rc_tmp}/calls"))" >&2; exit 1; }
-    if ensure_cuda_inspect_bin; then
-        "${CUDA_INSPECT_BIN}" --self-test >/dev/null
-    fi
-    echo "[PASS] check_kernel_spills.sh --self-test (9 GREEN incl. sm_87/sm_89/sm_120a + multi-arch dir + exact probe + cond BRA + multi-pdl + receipt cache + es-cuda-inspect + 16 RED sabotage arms)"
+    source "${SCRIPT_DIR}/lib/kernel_spills_selftest.sh"
+    _cks_run_self_test
     exit 0
 fi
 
@@ -759,12 +631,17 @@ SPILLS_CAPTURE_OUT=""
 SPILLS_SELF_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 SPILLS_SELF_SHA=""
 SPILLS_CU_META=""
+SPILLS_CI_META=""
 
 compute_spills_receipt() {
     [[ "${REPORT_ONLY}" -eq 0 ]] || return 0
     command -v sha256sum >/dev/null 2>&1 || return 0
-    SPILLS_SELF_SHA="$(sha256sum "${SPILLS_SELF_PATH}" | awk '{print $1}')" || return 0
+    SPILLS_SELF_SHA="$(sha256sum "${SPILLS_SELF_PATH}" "${SCRIPT_DIR}/lib/kernel_spills_inspect.sh" | sha256sum | awk '{print $1}')" || return 0
     SPILLS_CU_META="$(stat -c '%n:%Y:%s' "${CUOBJDUMP}" 2>/dev/null || printf '%s' "${CUOBJDUMP}")"
+    SPILLS_CI_META=""
+    if [[ -x "${CUDA_INSPECT_BIN}" ]]; then
+        SPILLS_CI_META="$(stat -c '%Y:%s' "${CUDA_INSPECT_BIN}" 2>/dev/null || printf 'stat_err')"
+    fi
     local -a hash_files=()
     local -a norm_targets=()
     local t abs_t obj_dir spec sname srel spat sexcl d f
@@ -801,12 +678,11 @@ compute_spills_receipt() {
         done
         shopt -u nullglob
     fi
-    local jobs file_hashes="" mode_sig inspect_meta=""
-    jobs="$(nproc 2>/dev/null || echo 8)"
-    if [[ -x "${CUDA_INSPECT_BIN}" ]]; then
-        inspect_meta="$(stat -c '%Y:%s' "${CUDA_INSPECT_BIN}" 2>/dev/null || true)"
-    fi
-    mode_sig="v3|self=${SPILLS_SELF_SHA}|diff=${DIFFUSION_ONLY}|arches=${ARCH_KEYS[*]}|targets=${norm_targets[*]}|cu=${SPILLS_CU_META}|ci=${inspect_meta}"
+    local jobs file_hashes="" mode_sig=""
+    jobs="${ESV_MAX_TOTAL_JOBS:-4}"
+    if [[ ! "${jobs}" =~ ^[0-9]+$ || "${jobs}" -lt 1 ]]; then jobs=2; fi
+    if (( jobs > 4 )); then jobs=4; fi
+    mode_sig="v3|self=${SPILLS_SELF_SHA}|diff=${DIFFUSION_ONLY}|arches=${ARCH_KEYS[*]}|targets=${norm_targets[*]}|cu=${SPILLS_CU_META}|ci=${SPILLS_CI_META}"
     if [[ "${#hash_files[@]}" -gt 0 ]]; then
         file_hashes="$(printf '%s\0' "${hash_files[@]}" | xargs -0 -P "${jobs}" -n 4 sha256sum | LC_ALL=C sort)" || return 0
     fi
@@ -914,7 +790,7 @@ check_one_diffusion_obj() {
     if [[ -n "${require_arches}" ]]; then
         read -r -a req_list <<< "${require_arches}"
     fi
-    if ! out="$("${CUOBJDUMP}" --dump-resource-usage "${obj}" | check_resource_stream "${rel_obj}" "${ak}" 1)"; then
+    if ! out="$(_cks_run_lowprio "${CUOBJDUMP}" --dump-resource-usage "${obj}" | check_resource_stream "${rel_obj}" "${ak}" 1)"; then
         if [[ -n "${out}" ]]; then
             printf '%s\n' "${out}"
         fi
@@ -982,10 +858,24 @@ check_diffusion_obj_dir() {
     tmp_dir="$(mktemp -d /tmp/es_spills_diff_XXXXXX)"
     TMP_DIRS+=("${tmp_dir}")
     local -a pids=()
+    local max_jobs=2 active=0 ff_aborted=0
     for idx in "${!work_objs[@]}"; do
+        if [[ -n "${FAST_VERIFY_FAIL_FAST:-}" && -f "${FAST_VERIFY_FAIL_FAST}" ]]; then
+            ff_aborted=1
+            break
+        fi
+        while (( active >= max_jobs )); do
+            wait -n 2>/dev/null || :
+            active=$((active - 1))
+        done
         (check_one_diffusion_obj "${work_objs[${idx}]}" "${work_rels[${idx}]}" "${ak}" "${require_arches}") >"${tmp_dir}/${idx}.out" 2>"${tmp_dir}/${idx}.err" &
         pids+=("$!")
+        active=$((active + 1))
     done
+    if [[ "${ff_aborted}" -eq 1 ]]; then
+        drain_parallel_logs "${tmp_dir}" "${pids[@]}" || :
+        return 1
+    fi
     drain_parallel_logs "${tmp_dir}" "${pids[@]}" || rc=1
     return "${rc}"
 }
@@ -998,7 +888,17 @@ if [[ "${DIFFUSION_ONLY}" -eq 1 ]]; then
     checked_multi_dirs="|"
     for ak in "${ARCH_KEYS[@]}"; do
         adir="$(arch_key_to_dir "${ak}")"
-        multi_adir="$(find_multi_arch_diffusion_dir "${ak}" || true)"
+        multi_adir=""
+        if multi_adir="$(find_multi_arch_diffusion_dir "${ak}")"; then
+            :
+        else
+            _mad_rc=$?
+            if (( _mad_rc >= 2 )); then
+                echo "FATAL: find_multi_arch_diffusion_dir failed for ${ak} (rc=${_mad_rc})" >&2
+                exit "${_mad_rc}"
+            fi
+            multi_adir=""
+        fi
         if [[ -d "${REPO_ROOT}/build/obj/${adir}/diffusion" ]]; then
             found_any=1
             check_diffusion_obj_dir "${adir}" "${ak}" "${strict_miss}" "${multi_adir}" || overall_rc=1
@@ -1029,6 +929,36 @@ if [[ "${DIFFUSION_ONLY}" -eq 1 ]]; then
     finish_spills_receipt "${overall_rc}"
 fi
 
+_cks_per_obj_covers_diffusion() {
+    local adir="$1"
+    local obj_dir="${REPO_ROOT}/build/obj/${adir}"
+    local diff_dir="${obj_dir}/diffusion"
+    [[ -d "${REPO_ROOT}/tools/cuda_inspect" ]] || return 1
+    [[ -f "${REPO_ROOT}/build/lib/${adir}/libes_kernels.so" ]] || return 1
+    [[ -d "${obj_dir}" && -d "${diff_dir}" ]] || return 1
+    local -a cu_srcs=()
+    local cu_rel="" mod="" extra_obj="" extra_base=""
+    mapfile -d '' -t cu_srcs < <(find "${REPO_ROOT}/kernels/cuda" -mindepth 1 -maxdepth 2 -type f -name '*.cu' -print0 | LC_ALL=C sort -z)
+    (( ${#cu_srcs[@]} > 0 )) || return 1
+    for cu_rel in "${cu_srcs[@]}"; do
+        cu_rel="${cu_rel#"${REPO_ROOT}/kernels/cuda/"}"
+        [[ -f "${obj_dir}/${cu_rel%.cu}.o" ]] || return 1
+    done
+    for mod in "${DIFFUSION_MODULES[@]}"; do
+        [[ -f "${diff_dir}/${mod}.o" ]] || return 1
+    done
+    shopt -s nullglob
+    for extra_obj in "${diff_dir}"/*.o; do
+        extra_base="$(basename "${extra_obj}" .o)"
+        if [[ ! -f "${REPO_ROOT}/kernels/cuda/diffusion/${extra_base}.cu" ]]; then
+            shopt -u nullglob
+            return 1
+        fi
+    done
+    shopt -u nullglob
+    return 0
+}
+
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
     strict_miss=1
     [[ "${REPORT_ONLY}" -eq 1 ]] && strict_miss=0
@@ -1037,7 +967,17 @@ if [[ "${#TARGETS[@]}" -eq 0 ]]; then
         for ak in "${ARCH_KEYS[@]}"; do
             adir="$(arch_key_to_dir "${ak}")"
             lib="${REPO_ROOT}/build/lib/${adir}/libes_kernels.so"
-            multi_adir="$(find_multi_arch_diffusion_dir "${ak}" || true)"
+            multi_adir=""
+            if multi_adir="$(find_multi_arch_diffusion_dir "${ak}")"; then
+                :
+            else
+                _mad_rc=$?
+                if (( _mad_rc >= 2 )); then
+                    echo "FATAL: find_multi_arch_diffusion_dir failed for ${ak} (rc=${_mad_rc})" >&2
+                    exit "${_mad_rc}"
+                fi
+                multi_adir=""
+            fi
             if [[ -f "${lib}" ]]; then
                 TARGETS+=("${lib}")
             elif [[ -n "${multi_adir}" && -f "${REPO_ROOT}/build/lib/${multi_adir}/libes_kernels.so" ]]; then
@@ -1045,7 +985,11 @@ if [[ "${#TARGETS[@]}" -eq 0 ]]; then
                 [[ " ${TARGETS[*]} " != *" ${multi_lib} "* ]] && TARGETS+=("${multi_lib}")
             fi
             if [[ -d "${REPO_ROOT}/build/obj/${adir}/diffusion" ]]; then
-                check_diffusion_obj_dir "${adir}" "${ak}" "${strict_miss}" "${multi_adir}" || overall_rc=1
+                if [[ -f "${lib}" ]] && _cks_per_obj_covers_diffusion "${adir}"; then
+                    :
+                else
+                    check_diffusion_obj_dir "${adir}" "${ak}" "${strict_miss}" "${multi_adir}" || overall_rc=1
+                fi
             elif [[ -n "${multi_adir}" ]]; then
                 if [[ "${checked_multi_dirs}" != *"|${multi_adir}|"* ]]; then
                     checked_multi_dirs+="${multi_adir}|"
@@ -1075,10 +1019,26 @@ if [[ "${#TARGETS[@]}" -eq 0 ]]; then
             if [[ "${combined_ok}" -eq 1 ]]; then
                 multi_adir="sm_87_sm_89_sm_120"
             else
-                multi_adir="$(find_multi_arch_diffusion_dir "${ak}" || true)"
+                multi_adir=""
+                if multi_adir="$(find_multi_arch_diffusion_dir "${ak}")"; then
+                    :
+                else
+                    _mad_rc=$?
+                    if (( _mad_rc >= 2 )); then
+                        echo "FATAL: find_multi_arch_diffusion_dir failed for ${ak} (rc=${_mad_rc})" >&2
+                        exit "${_mad_rc}"
+                    fi
+                    multi_adir=""
+                fi
             fi
             if [[ -d "${REPO_ROOT}/build/obj/${adir}/diffusion" ]]; then
-                check_diffusion_obj_dir "${adir}" "${ak}" "${strict_miss}" "${multi_adir}" || overall_rc=1
+                # Skip redundant per-arch diffusion cuobjdump pass when es-cuda-inspect --batch
+                # covers every kernels/cuda/**/*.cu object and all diffusion .o files on disk.
+                if _cks_per_obj_covers_diffusion "${adir}"; then
+                    :
+                else
+                    check_diffusion_obj_dir "${adir}" "${ak}" "${strict_miss}" "${multi_adir}" || overall_rc=1
+                fi
             elif [[ -n "${multi_adir}" ]]; then
                 if [[ "${combined_ok}" -eq 0 && "${checked_multi_dirs}" != *"|${multi_adir}|"* ]]; then
                     checked_multi_dirs+="${multi_adir}|"
@@ -1119,7 +1079,7 @@ check_one_target() {
         local tgt_hashes=""
         tgt_hashes="$(sha256sum "${tgt_files[@]}" 2>/dev/null | LC_ALL=C sort)" || tgt_hashes=""
         if [[ -n "${tgt_hashes}" ]]; then
-            tgt_sha="$(printf 'tgt_v1|self=%s|cu=%s|rel=%s\n%s\n' "${SPILLS_SELF_SHA}" "${SPILLS_CU_META}" "${rel}" "${tgt_hashes}" | sha256sum | awk '{print $1}')"
+            tgt_sha="$(printf 'tgt_v1|self=%s|cu=%s|ci=%s|rel=%s\n%s\n' "${SPILLS_SELF_SHA}" "${SPILLS_CU_META}" "${SPILLS_CI_META}" "${rel}" "${tgt_hashes}" | sha256sum | awk '{print $1}')"
             tgt_receipt="${REPO_ROOT}/.v3cache/spills_tgt_${tgt_sha}.ok"
             if [[ -f "${tgt_receipt}" ]]; then
                 local thdr=""
@@ -1156,38 +1116,29 @@ _check_one_target_uncached() {
     local rel="$3"
     local rc=0
     local res_out="" obj_dir="" all_objs_present=1 spec sname srel spat sexcl sobj
-    if ! res_out="$("${CUOBJDUMP}" --dump-resource-usage "${bin}" | check_resource_stream "${rel}")"; then
-        if [[ -n "${res_out}" ]]; then
-            printf '%s\n' "${res_out}"
-        fi
+    local CI_VERIFIED_RES_FILE=""
+    # Run native per-object V CUDA inspector first (v2 receipts emit exact ARCH/SPILL stream,
+    # avoiding redundant cuobjdump --dump-resource-usage on the full linked .so).
+    if ! _cks_run_cuda_inspect_target "${bin}" "${abs_bin}" "${rel}"; then
         rc=1
-    else
-        printf '%s\n' "${res_out}"
     fi
-    # Run native V CUDA SASS/ELF/Occupancy static inspector (bin/es-cuda-inspect) when available.
-    if [[ -d "${REPO_ROOT}/tools/cuda_inspect" ]]; then
-        if ! ensure_cuda_inspect_bin; then
+    if [[ -n "${CI_VERIFIED_RES_FILE}" && -s "${CI_VERIFIED_RES_FILE}" ]]; then
+        if ! res_out="$(_cks_check_preparsed_resource_file "${rel}" "${CI_VERIFIED_RES_FILE}")"; then
+            if [[ -n "${res_out}" ]]; then
+                printf '%s\n' "${res_out}"
+            fi
             rc=1
         else
-            local ci_arch=""
-            if [[ "${abs_bin}" == "${REPO_ROOT}/build/lib/"*/libes_kernels.so ]]; then
-                local adir_name
-                adir_name="$(basename "$(dirname "${abs_bin}")")"
-                if [[ "${adir_name}" == "sm_120" || "${adir_name}" == "sm_89" || "${adir_name}" == "sm_87" ]]; then
-                    ci_arch="$(arch_dir_to_key "${adir_name}")"
-                fi
+            printf '%s\n' "${res_out}"
+        fi
+    else
+        if ! res_out="$(_cks_run_lowprio "${CUOBJDUMP}" --dump-resource-usage "${bin}" | check_resource_stream "${rel}")"; then
+            if [[ -n "${res_out}" ]]; then
+                printf '%s\n' "${res_out}"
             fi
-            if [[ -n "${ci_arch}" ]]; then
-                if ! "${CUDA_INSPECT_BIN}" --elf "${bin}" --arch "${ci_arch}" --summary; then
-                    echo "FAIL [es-cuda-inspect]: ${rel} [${ci_arch}] reported hard errors" >&2
-                    rc=1
-                fi
-            else
-                if ! "${CUDA_INSPECT_BIN}" --elf "${bin}" --summary; then
-                    echo "FAIL [es-cuda-inspect]: ${rel} reported hard errors" >&2
-                    rc=1
-                fi
-            fi
+            rc=1
+        else
+            printf '%s\n' "${res_out}"
         fi
     fi
     # Check pre-ACQBULK LDG > 0 on sm_120a PDL kernels if this binary contains sm_120a code.
@@ -1213,14 +1164,43 @@ _check_one_target_uncached() {
         TMP_DIRS+=("${pdl_tmp}")
         local -a pdl_pids=()
         idx=0
+        local pdl_active=0
         for spec in "${PDL_OBJ_SPECS[@]}"; do
+            if [[ -n "${FAST_VERIFY_FAIL_FAST:-}" && -f "${FAST_VERIFY_FAIL_FAST}" ]]; then
+                rc=1
+                break
+            fi
+            while (( pdl_active >= 2 )); do
+                wait -n 2>/dev/null || :
+                pdl_active=$((pdl_active - 1))
+            done
             IFS=':' read -r sname srel spat sexcl <<< "${spec}"
             sobj="${obj_dir}/${srel}"
             (
-                "${CUOBJDUMP}" --dump-sass -arch sm_120a "${sobj}" | check_pdl_sass_stream "${rel}:${sname}" "${spat}"
+                local pdl_rc=0 pdl_key="" pdl_cache="" pdl_sha="" pdl_out=""
+                if command -v sha256sum >/dev/null 2>&1 && [[ -n "${SPILLS_SELF_SHA}" ]]; then
+                    pdl_sha="$(sha256sum "${sobj}")"
+                    pdl_sha="${pdl_sha%% *}"
+                    pdl_key="$(printf '%s:%s:%s:sm_120a' "${pdl_sha}" "${SPILLS_SELF_SHA}" "${sname}" | sha256sum)"
+                    pdl_key="${pdl_key%% *}"
+                    pdl_cache="${REPO_ROOT}/.v3cache/spills_pdl_obj_${pdl_key}.ok"
+                    if [[ -f "${pdl_cache}" ]]; then
+                        cat "${pdl_cache}"
+                        exit 0
+                    fi
+                fi
+                pdl_out="$(_cks_run_lowprio "${CUOBJDUMP}" --dump-sass -arch sm_120a "${sobj}" | check_pdl_sass_stream "${rel}:${sname}" "${spat}")" || pdl_rc=$?
+                [[ -n "${pdl_out}" ]] && printf '%s\n' "${pdl_out}"
+                if [[ "${pdl_rc}" -eq 0 && -n "${pdl_cache}" ]]; then
+                    mkdir -p "${REPO_ROOT}/.v3cache"
+                    local pdl_tmp="${pdl_cache}.tmp.$$"
+                    printf '%s\n' "${pdl_out}" > "${pdl_tmp}" && mv -Tf "${pdl_tmp}" "${pdl_cache}"
+                fi
+                exit "${pdl_rc}"
             ) >"${pdl_tmp}/${idx}.out" 2>"${pdl_tmp}/${idx}.err" &
             pdl_pids+=("$!")
             idx=$((idx + 1))
+            pdl_active=$((pdl_active + 1))
         done
         if ! drain_parallel_logs "${pdl_tmp}" "${pdl_pids[@]}"; then
             rc=1
@@ -1235,7 +1215,7 @@ _check_one_target_uncached() {
             [[ -n "${so_specs}" ]] && so_specs+=$'\n'
             so_specs+="${sname}"$'\t'"${spat}"$'\t'"${sexcl}"
         done
-        if ! "${CUOBJDUMP}" --dump-sass -arch sm_120a "${bin}" | check_pdl_sass_multi_stream "${rel}" "${so_specs}"; then
+        if ! _cks_run_lowprio "${CUOBJDUMP}" --dump-sass -arch sm_120a "${bin}" | check_pdl_sass_multi_stream "${rel}" "${so_specs}"; then
             rc=1
         fi
     fi
@@ -1250,13 +1230,43 @@ elif [[ "${#TARGETS[@]}" -gt 1 ]]; then
     tgt_tmp="$(mktemp -d /tmp/es_spills_tgt_XXXXXX)"
     TMP_DIRS+=("${tgt_tmp}")
     tgt_pids=()
+    cap=6
+    if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+        cap="$(esv_max_cpu_jobs)"
+        if (( cap > 6 )); then cap=6; fi
+        if (( cap < 1 )); then cap=1; fi
+    fi
+    if [[ -n "${ESV_SPILLS_JOBS:-}" && "${ESV_SPILLS_JOBS}" =~ ^[0-9]+$ ]]; then
+        if (( ESV_SPILLS_JOBS < cap )); then cap="${ESV_SPILLS_JOBS}"; fi
+    fi
+    if (( cap < 1 )); then cap=1; fi
+    max_tgt_jobs=1
+    if (( cap >= 4 )); then
+        max_tgt_jobs=2
+    fi
+    per_tgt_jobs=$(( cap / max_tgt_jobs ))
+    if (( per_tgt_jobs < 1 )); then per_tgt_jobs=1; fi
+    active_tgt=0
+    ff_tgt_aborted=0
     for idx in "${!TARGETS[@]}"; do
+        if [[ -n "${FAST_VERIFY_FAIL_FAST:-}" && -f "${FAST_VERIFY_FAIL_FAST}" ]]; then
+            ff_tgt_aborted=1
+            break
+        fi
+        while (( active_tgt >= max_tgt_jobs )); do
+            wait -n 2>/dev/null || :
+            active_tgt=$((active_tgt - 1))
+        done
         (
-            check_one_target "${TARGETS[${idx}]}"
+            ESV_SPILLS_JOBS="${per_tgt_jobs}" check_one_target "${TARGETS[${idx}]}"
         ) >"${tgt_tmp}/${idx}.out" 2>"${tgt_tmp}/${idx}.err" &
         tgt_pids+=("$!")
+        active_tgt=$((active_tgt + 1))
     done
-    if ! drain_parallel_logs "${tgt_tmp}" "${tgt_pids[@]}"; then
+    if [[ "${ff_tgt_aborted}" -eq 1 ]]; then
+        drain_parallel_logs "${tgt_tmp}" "${tgt_pids[@]}" || :
+        overall_rc=1
+    elif ! drain_parallel_logs "${tgt_tmp}" "${tgt_pids[@]}"; then
         overall_rc=1
     fi
 fi

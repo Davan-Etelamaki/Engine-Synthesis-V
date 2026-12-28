@@ -264,7 +264,10 @@ void had128_tc_mma_f16_kernel(
                 h3 *= __half2float(pre_scale[col_base + lane * 4 + 3]);
             }
             float a0 = h0 + h1, a1 = h0 - h1, a2 = h2 + h3, a3 = h2 - h3;
-            h0 = a0 + a2; h1 = a1 + a3; h2 = a0 - a2; h3 = a1 - a3;
+            h0 = a0 + a2;
+            h1 = a1 + a3;
+            h2 = a0 - a2;
+            h3 = a1 - a3;
             #pragma unroll
             for (int stride = 1; stride < 32; stride <<= 1) {
                 float p0 = __shfl_xor_sync(0xffffffffu, h0, stride);
@@ -278,7 +281,10 @@ void had128_tc_mma_f16_kernel(
                 h3 = sgn * h3 + p3;
             }
             const float out_scale = scale * 0.08838834764831844055f;
-            h0 *= out_scale; h1 *= out_scale; h2 *= out_scale; h3 *= out_scale;
+            h0 *= out_scale;
+            h1 *= out_scale;
+            h2 *= out_scale;
+            h3 *= out_scale;
             if constexpr (HAS_POST) {
                 h0 *= __half2float(post_scale[col_base + lane * 4 + 0]);
                 h1 *= __half2float(post_scale[col_base + lane * 4 + 1]);
@@ -501,7 +507,11 @@ static bool get_lm_prune_scratch(cudaStream_t stream, LmPruneScratch* out) {
         fprintf(stderr, "[lmhead_prune] cudaGetDevice failed (dev=%d): %s\n", dev, cudaGetErrorString(err));
         return false;
     }
-    struct Slot { cudaStream_t stream = nullptr; LmPruneScratch sc{}; bool valid = false; };
+    struct Slot {
+        cudaStream_t stream = nullptr;
+        LmPruneScratch sc{};
+        bool valid = false;
+    };
     static std::mutex s_mu;
     static Slot s_slots[16][k_lm_max_streams];
     std::lock_guard<std::mutex> lock(s_mu);

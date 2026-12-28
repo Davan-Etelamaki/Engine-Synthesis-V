@@ -25,9 +25,9 @@ void exl3_gemv_fast_wide_nt8_kernel(
     float* __restrict__ splitk_partials = nullptr, int32_t* __restrict__ splitk_done = nullptr)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     int32_t k_start = 0;
     int32_t k_end = k_dim;
@@ -341,10 +341,10 @@ void exl3_gemv_fast_wide_mr_kernel(
     int32_t rows, int32_t k_dim, int32_t n_dim,
     float* __restrict__ splitk_partials = nullptr, int32_t* __restrict__ splitk_done = nullptr)
 {
-    __shared__ half2 sh_x[MAX_ROWS][256];
-    __shared__ float sh_red[8][128];
+    __shared__ half2 sh_x[MAX_ROWS][260]; // +4 pad (16B aligned) avoids bank conflicts
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     int32_t k_start = 0;
     int32_t k_end = k_dim;

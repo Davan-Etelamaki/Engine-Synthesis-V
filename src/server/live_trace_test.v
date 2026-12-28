@@ -142,6 +142,7 @@ fn test_live_trace_http_routes_auth_and_treemap_overlay() {
 
 	secret := 'lt-admin-secret-key'
 	_, mut h_auth := lt_new_handler(secret)
+	defer { h_auth.close_resources() }
 	assert h_auth.handle(lt_req(.get, '/v1/admin/trace/activity', '')).status_code == 401
 	assert h_auth.handle(lt_req(.get, '/v1/admin/trace/treemap', '')).status_code == 401
 
@@ -342,6 +343,7 @@ fn test_live_trace_flight_recorder_http_routes() {
 
 	secret := 'lt-flight-secret'
 	_, mut h := lt_new_handler(secret)
+	defer { h.close_resources() }
 	assert h.handle(lt_req(.get, '/v1/admin/trace/account', '')).status_code == 401
 	assert h.handle(lt_req(.get, '/v1/admin/trace/export?format=folded', '')).status_code == 401
 	assert h.handle(lt_post_json('/v1/admin/trace/toggle', '', '{"enabled":false}')).status_code == 401

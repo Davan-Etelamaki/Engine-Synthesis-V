@@ -5,6 +5,11 @@ module cuda
 
 import math
 
+#include <stdlib.h>
+
+fn C.posix_memalign(memptr &voidptr, alignment u64, size u64) int
+fn C.free(ptr voidptr)
+
 $if cuda ? {
 	fn C.cudaGetDevice(device &int) int
 	fn C.cudaDeviceGetAttribute(value &int, attr int, device int) int
@@ -126,13 +131,59 @@ fn test_runtime_streams_events_dma_graph_vmm() {
 		}
 	}
 
-	// Mapped pinned host memory + L2 persist window
+	// Mapped pinned host memory + 2 MiB THP alignment proof (exact + non-multiple size)
 	mut m_host := unsafe { nil }
 	mut m_dev := unsafe { nil }
 	assert host_alloc_mapped(&m_host, &m_dev, 64) == es_ok
 	assert m_host != unsafe { nil }
 	assert m_dev != unsafe { nil }
 	assert host_free_mapped(m_host) == es_ok
+
+	thp_2m := u64(2 * 1024 * 1024)
+	mut m_2m_host := unsafe { nil }
+	mut m_2m_dev := unsafe { nil }
+	assert host_alloc_mapped(&m_2m_host, &m_2m_dev, thp_2m) == es_ok
+	assert m_2m_host != unsafe { nil }
+	assert m_2m_dev != unsafe { nil }
+	assert u64(m_2m_host) % thp_2m == 0
+	assert host_free_mapped(m_2m_host) == es_ok
+
+	mut m_odd_host := unsafe { nil }
+	mut m_odd_dev := unsafe { nil }
+	assert host_alloc_mapped(&m_odd_host, &m_odd_dev, thp_2m + 123) == es_ok
+	assert m_odd_host != unsafe { nil }
+	assert m_odd_dev != unsafe { nil }
+	assert u64(m_odd_host) % thp_2m == 0
+	assert host_free_mapped(m_odd_host) == es_ok
+
+	// Host MemAvailable query + 2 MiB-aligned chunked registration + UVA embed rollback checks
+	mut mem_avail := u64(0)
+	assert host_query_mem_available(&mem_avail) == es_ok
+	assert mem_avail > 0
+	assert host_query_mem_available(unsafe { nil }) == es_err_invalid_arg
+	mut chunks := u64(99)
+	assert host_register_chunked(unsafe { nil }, 2 * 1024 * 1024, 0, &chunks) == es_err_invalid_arg
+	assert chunks == 0
+	// Unaligned pointer (offset +1 from 2 MiB boundary) must fail closed.
+	assert host_register_chunked(unsafe { voidptr(u64(0x200001)) }, 2 * 1024 * 1024, 0, &chunks) == es_err_invalid_arg
+	assert host_unregister_chunked(unsafe { voidptr(u64(0x200000)) }) == es_err_invalid_arg
+	mut uva_dev := unsafe { nil }
+	assert host_register_embed_uva(unsafe { nil }, 2 * 1024 * 1024, &uva_dev) == es_err_invalid_arg
+	assert uva_dev == unsafe { nil }
+	assert host_register_embed_uva(unsafe { voidptr(u64(0x200001)) }, 2 * 1024 * 1024, &uva_dev) == es_err_invalid_arg
+	// Positive 2 MiB-aligned round-trip for chunked registration + UVA embed mapping.
+	mut aligned_ptr := unsafe { nil }
+	assert C.posix_memalign(&aligned_ptr, thp_2m, thp_2m) == 0 && aligned_ptr != unsafe { nil }
+	assert u64(aligned_ptr) % thp_2m == 0
+	mut reg_chunks := u64(0)
+	assert host_register_chunked(aligned_ptr, thp_2m, 0, &reg_chunks) == es_ok
+	assert reg_chunks >= 1
+	assert host_unregister_chunked(aligned_ptr) == es_ok
+	mut reg_dev := unsafe { nil }
+	assert host_register_embed_uva(aligned_ptr, thp_2m, &reg_dev) == es_ok
+	assert reg_dev != unsafe { nil }
+	assert host_unregister_chunked(aligned_ptr) == es_ok
+	C.free(aligned_ptr)
 
 	assert set_l2_persist_window(d_buf, 256, f32(0.5), s) == es_ok
 	assert reset_l2_persist_window(s) == es_ok

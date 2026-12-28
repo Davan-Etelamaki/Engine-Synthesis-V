@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 
 namespace es_nc_ops {
 
@@ -37,7 +38,14 @@ __device__ __forceinline__ float nc_sigmoidf(float x) {
 
 inline bool nc_stream_is_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    return (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone);
+    cudaError_t err = cudaStreamIsCapturing(stream, &st);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "nc_stream_is_capturing: cudaStreamIsCapturing failed: %s\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return true;
+    }
+    return st != cudaStreamCaptureStatusNone;
 }
 
 __device__ __forceinline__ float nc_dot_f16_warp(

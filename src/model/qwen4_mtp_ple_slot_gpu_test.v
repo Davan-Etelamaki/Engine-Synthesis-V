@@ -297,8 +297,8 @@ fn mtp_ple_test_positions(start int, count int) []i32 {
 	return pos
 }
 
-fn mtp_ple_test_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool) ForwardBatch {
-	return ForwardBatch{
+fn mtp_ple_test_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool) &ForwardBatch {
+	return &ForwardBatch{
 		token_ids:      toks
 		positions:      positions
 		seq_lens:       seq_lens
@@ -396,7 +396,7 @@ fn test_gpu_speculative_tree_verify_sibling_isolation() {
 	tree_pos := [i32(6), i32(7), i32(7), i32(8)]
 	tree_parents := [i32(-1), i32(0), i32(0), i32(1)]
 	tree_masks := [u16(0b0001), u16(0b0011), u16(0b0101), u16(0b1011)]
-	_ = m_tree.forward_step(ForwardBatch{
+	_ = m_tree.forward_step(&ForwardBatch{
 		token_ids:       tree_toks
 		positions:       tree_pos
 		seq_lens:        [i32(6)]
@@ -540,13 +540,13 @@ fn test_f16_edge_cases_mtp_hot_cache_and_ple_table() {
 	}
 
 	// Non-multiple of 128 or <=0 returns (nil, 0)
-	bad_p, bad_n := m.ensure_mtp_hot_blocks(300)
+	bad_p, bad_n := unsafe { m.ensure_mtp_hot_blocks(300) }
 	assert bad_p == unsafe { nil }
 	assert bad_n == 0
 
 	// Cold miss with vocab=2048 (16 blocks), base=4, eos=1024 (block 8)
 	os.setenv('EXL3_MTP_HOT_BLOCKS', '4', true)
-	p1, n1 := m.ensure_mtp_hot_blocks(2048)
+	p1, n1 := unsafe { m.ensure_mtp_hot_blocks(2048) }
 	assert p1 != unsafe { nil }
 	// Expected blocks: 0,1,2,3 (base) + 8 (eos) + 13,14,15 (tail 3) = 8 blocks
 	assert n1 == 8
@@ -561,14 +561,14 @@ fn test_f16_edge_cases_mtp_hot_cache_and_ple_table() {
 	assert blk_host1 == [u16(0), 1, 2, 3, 8, 13, 14, 15]
 
 	// Cache hit: same vocab_size & eos_token_id must return exact same device pointer
-	p1_hit, n1_hit := m.ensure_mtp_hot_blocks(2048)
+	p1_hit, n1_hit := unsafe { m.ensure_mtp_hot_blocks(2048) }
 	assert p1_hit == p1
 	assert n1_hit == n1
 
 	// Eviction / invalidation on eos_token_id cache mismatch with updated base=5
 	m.mtp_hot_cache.eos_token_id = 1280
 	os.setenv('EXL3_MTP_HOT_BLOCKS', '5', true)
-	p2, n2 := m.ensure_mtp_hot_blocks(2048)
+	p2, n2 := unsafe { m.ensure_mtp_hot_blocks(2048) }
 	assert p2 != unsafe { nil }
 	// Expected blocks: 0,1,2,3,4 (base) + 8 (eos=1024) + 13,14,15 (tail 3) = 9 blocks
 	assert n2 == 9
@@ -580,7 +580,7 @@ fn test_f16_edge_cases_mtp_hot_cache_and_ple_table() {
 
 	// Eviction / invalidation on vocab_size change to 4096 (32 blocks) with base=2, eos=1024 (block 8)
 	os.setenv('EXL3_MTP_HOT_BLOCKS', '2', true)
-	p3, n3 := m.ensure_mtp_hot_blocks(4096)
+	p3, n3 := unsafe { m.ensure_mtp_hot_blocks(4096) }
 	assert p3 != unsafe { nil }
 	// Expected blocks: 0,1 (base) + 8 (eos) + 29,30,31 (tail 3) = 6 blocks
 	assert n3 == 6
@@ -591,7 +591,7 @@ fn test_f16_edge_cases_mtp_hot_cache_and_ple_table() {
 
 	// Disabling shortlist via env=0 on vocab change evicts device buffer cleanly
 	os.setenv('EXL3_MTP_HOT_BLOCKS', '0', true)
-	p4, n4 := m.ensure_mtp_hot_blocks(8192)
+	p4, n4 := unsafe { m.ensure_mtp_hot_blocks(8192) }
 	assert p4 == unsafe { nil }
 	assert n4 == 0
 	assert m.mtp_hot_cache.d_hot_blocks == unsafe { nil }
@@ -1059,7 +1059,7 @@ fn test_gpu_chunked_lm_head_and_leviathan_wide_verify() {
 	mut ref_toks := []i32{cap: wide_n}
 	for i := 0; i < wide_n; i++ {
 		pos := prefix.len + i
-		res_ref := m.forward_step(ForwardBatch{
+		res_ref := m.forward_step(&ForwardBatch{
 			token_ids:      [verify_toks[i]]
 			positions:      [i32(pos)]
 			seq_lens:       [i32(pos)]
@@ -1085,7 +1085,7 @@ fn test_gpu_chunked_lm_head_and_leviathan_wide_verify() {
 	_ = m.forward_step(mtp_ple_test_batch(prefix, mtp_ple_test_positions(0, prefix.len), [i32(0)], bt, [i32(0)], prefix.len, true)) or {
 		panic(err)
 	}
-	res_greedy := m.forward_step(ForwardBatch{
+	res_greedy := m.forward_step(&ForwardBatch{
 		token_ids:      verify_toks
 		positions:      mtp_ple_test_positions(prefix.len, wide_n)
 		seq_lens:       [i32(prefix.len)]
@@ -1121,7 +1121,7 @@ fn test_gpu_chunked_lm_head_and_leviathan_wide_verify() {
 		panic(err)
 	}
 	draft_toks := ref_toks[0..wide_n - 1].clone()
-	res_lev := m.forward_step(ForwardBatch{
+	res_lev := m.forward_step(&ForwardBatch{
 		token_ids:           verify_toks
 		positions:           mtp_ple_test_positions(prefix.len, wide_n)
 		seq_lens:            [i32(prefix.len)]

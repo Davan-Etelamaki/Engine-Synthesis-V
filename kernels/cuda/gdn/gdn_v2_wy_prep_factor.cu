@@ -1,4 +1,5 @@
 #include "gdn_v2_wy_prep_common.cuh"
+#include "../common/es_stream_scratch.cuh"
 
 using namespace gdn_wy_prep_internal;
 
@@ -33,102 +34,13 @@ __global__ void gdn_v2_all_conv_update_kernel(
 // ---------------------------------------------------------------------------
 // 2D-Parallel Halo-Split Conv1D+SiLU (half2/thread, zero __syncthreads()).
 // ---------------------------------------------------------------------------
-constexpr int kConvHaloMaxDevices = 16;
-constexpr int kConvHaloMaxStreams = 32;
-
-struct ConvHaloRetiredNode {
-    void* ptr = nullptr;
-    ConvHaloRetiredNode* next = nullptr;
-};
-
-struct ConvHaloStreamSlot {
-    bool valid = false;
-    bool pinned_by_graph = false;
-    cudaStream_t stream = nullptr;
-    void* ptr = nullptr;
-    size_t cap = 0;
-};
-
-struct GdnConvHaloScratchTable {
-    std::mutex mu;
-    ConvHaloStreamSlot slots[kConvHaloMaxDevices][kConvHaloMaxStreams];
-    ConvHaloRetiredNode* retired[kConvHaloMaxDevices] = {};
-};
-
-GdnConvHaloScratchTable& gdn_conv_halo_table() {
-    static GdnConvHaloScratchTable s_tbl;
-    return s_tbl;
-}
-
 void* gdn_ensure_conv_halo_scratch(size_t need_bytes, cudaStream_t cu_stream) {
     if (need_bytes == 0) return nullptr;
-    int dev_id = 0;
-    if (cudaGetDevice(&dev_id) != cudaSuccess || dev_id < 0 || dev_id >= kConvHaloMaxDevices) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-                               cap_status != cudaStreamCaptureStatusNone);
-    GdnConvHaloScratchTable& tbl = gdn_conv_halo_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
-
-    int match = -1;
-    int free_idx = -1;
-    for (int i = 0; i < kConvHaloMaxStreams; ++i) {
-        if (tbl.slots[dev_id][i].valid) {
-            if (tbl.slots[dev_id][i].stream == cu_stream) {
-                match = i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-
-    if (match >= 0) {
-        ConvHaloStreamSlot& sl = tbl.slots[dev_id][match];
-        if (sl.cap >= need_bytes && sl.ptr != nullptr) {
-            if (is_capturing) sl.pinned_by_graph = true;
-            return sl.ptr;
-        }
-        if (is_capturing) return nullptr;
-        void* p = nullptr;
-        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        if (sl.ptr != nullptr) {
-            if (cudaStreamSynchronize(cu_stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(p);
-                return nullptr;
-            }
-            if (sl.pinned_by_graph) {
-                tbl.retired[dev_id] = new ConvHaloRetiredNode{sl.ptr, tbl.retired[dev_id]};
-            } else {
-                (void)cudaFree(sl.ptr);
-            }
-        }
-        sl.ptr = p;
-        sl.cap = need_bytes;
-        sl.pinned_by_graph = false;
-        return sl.ptr;
-    }
-
-    if (free_idx < 0 || is_capturing) return nullptr;
-    void* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    ConvHaloStreamSlot& sl = tbl.slots[dev_id][free_idx];
-    sl.valid = true;
-    sl.pinned_by_graph = false;
-    sl.stream = cu_stream;
-    sl.ptr = p;
-    sl.cap = need_bytes;
-    return sl.ptr;
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_retired, s_mu, nullptr, 0, need_bytes, false, cu_stream);
 }
 
 __global__ __launch_bounds__(128)
@@ -533,8 +445,14 @@ void gdn_v2_wy_stage1_prep_kernel(
             if (active) {
                 int64_t tok = (int64_t)b * total_seqlen + (tok_offset + t0 + u);
                 const half* row = qkv + tok * width;
-                cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = cq[3]; cq[3] = __half2float(row[qci]);
-                ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ck[3]; ck[3] = __half2float(row[kci]);
+                cq[0] = cq[1];
+                cq[1] = cq[2];
+                cq[2] = cq[3];
+                cq[3] = __half2float(row[qci]);
+                ck[0] = ck[1];
+                ck[1] = ck[2];
+                ck[2] = ck[3];
+                ck[3] = __half2float(row[kci]);
                 const half* qwr = conv_w + (int64_t)qci * GDN_K;
                 const half* kwr = conv_w + (int64_t)kci * GDN_K;
                 float bq = conv_b ? __half2float(__ldg(&conv_b[qci])) : 0.0f;
@@ -650,7 +568,10 @@ void gdn_v2_wy_stage1_prep_kernel(
         float vv = 0.0f;
         if (v_active) {
             int64_t tok = (int64_t)b * total_seqlen + (tok_offset + t0 + u);
-            cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = cv[3]; cv[3] = __half2float(qkv[tok * width + cvc]);
+            cv[0] = cv[1];
+            cv[1] = cv[2];
+            cv[2] = cv[3];
+            cv[3] = __half2float(qkv[tok * width + cvc]);
             const half* wr = conv_w + (int64_t)cvc * GDN_K;
             float wv0 = __half2float(__ldg(&wr[0])), wv1 = __half2float(__ldg(&wr[1]));
             float wv2 = __half2float(__ldg(&wr[2])), wv3 = __half2float(__ldg(&wr[3]));

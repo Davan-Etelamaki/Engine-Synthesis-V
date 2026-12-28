@@ -40,123 +40,7 @@ namespace {
 
 using namespace nc_proof;
 
-static std::vector<double> ref_gdp_step(
-    const std::vector<half>& q_in,
-    const std::vector<half>& k_in,
-    const std::vector<half>& v_in,
-    const std::vector<half>& w_beta,
-    const std::vector<half>& w_decay,
-    const std::vector<half>& wo_gate,
-    const std::vector<half>& cw_q,
-    const std::vector<half>& cw_k,
-    const std::vector<half>& cw_v,
-    const std::vector<float>& a_log,
-    const std::vector<float>& dt_bias,
-    const std::vector<half>& o_norm,
-    std::vector<half> cs_q,
-    std::vector<half> cs_k,
-    std::vector<half> cs_v,
-    std::vector<double> ssm,
-    int32_t batch_size,
-    int32_t seq_len,
-    int32_t h_v,
-    int32_t d_k,
-    int32_t d_v,
-    bool sabotage_drop_ge_256 = false) {
-    constexpr int32_t N_HH = 3;
-    constexpr int32_t CONV_K = 4;
-    constexpr int32_t CONV_S = 3;
-    std::vector<double> out(static_cast<size_t>(batch_size) * seq_len * h_v * d_v, 0.0);
-    const double q_scale = 1.0 / std::sqrt(static_cast<double>(d_k));
-
-    auto conv_step = [](half* st, const half* w, half x_h) -> double {
-        const double s0 = h_to_d(st[0]);
-        const double s1 = h_to_d(st[1]);
-        const double s2 = h_to_d(st[2]);
-        const double x = h_to_d(x_h);
-        const double y = s0 * h_to_d(w[0]) + s1 * h_to_d(w[1]) + s2 * h_to_d(w[2]) + x * h_to_d(w[3]);
-        st[0] = f32_to_h(static_cast<float>(s1));
-        st[1] = f32_to_h(static_cast<float>(s2));
-        st[2] = x_h;
-        return d_silu(y);
-    };
-
-    auto do_bh = [&](int32_t bh_i) {
-        const int32_t b = bh_i / h_v;
-        const int32_t h = bh_i % h_v;
-        const int64_t bh = static_cast<int64_t>(b) * h_v + h;
-        half* cq = cs_q.data() + bh * d_k * CONV_S;
-        half* ck = cs_k.data() + bh * N_HH * d_k * CONV_S;
-        half* cv = cs_v.data() + bh * N_HH * d_v * CONV_S;
-        double* g_state = ssm.data() + bh * d_v * d_k;
-        const half* wq = cw_q.data() + static_cast<int64_t>(h) * d_k * CONV_K;
-        const half* wk = cw_k.data() + static_cast<int64_t>(h) * N_HH * d_k * CONV_K;
-        const half* wv = cw_v.data() + static_cast<int64_t>(h) * N_HH * d_v * CONV_K;
-        const half* on = o_norm.data() + static_cast<int64_t>(h) * d_v;
-        const double a_exp = std::exp(static_cast<double>(a_log[h]));
-        const double dt_b = static_cast<double>(dt_bias[h]);
-
-        std::vector<double> q(d_k), k(N_HH * d_k, 0.0), v(N_HH * d_v, 0.0), o(d_v, 0.0);
-        for (int32_t t = 0; t < seq_len; ++t) {
-            const int64_t bth = (static_cast<int64_t>(b) * seq_len + t) * h_v + h;
-            for (int32_t i = 0; i < d_k; ++i) {
-                q[i] = conv_step(cq + i * CONV_S, wq + i * CONV_K, q_in[bth * d_k + i]);
-            }
-            for (int32_t i = 0; i < N_HH * d_k; ++i) {
-                if (sabotage_drop_ge_256 && i >= 256) {
-                    k[i] = 0.0;
-                } else {
-                    k[i] = conv_step(ck + i * CONV_S, wk + i * CONV_K, k_in[bth * N_HH * d_k + i]);
-                }
-            }
-            for (int32_t i = 0; i < N_HH * d_v; ++i) {
-                v[i] = conv_step(cv + i * CONV_S, wv + i * CONV_K, v_in[bth * N_HH * d_v + i]);
-            }
-            double sq = 0.0;
-            for (int32_t d = 0; d < d_k; ++d) sq += q[d] * q[d];
-            const double inv_q = (1.0 / std::sqrt(sq + 1e-6)) * q_scale;
-            for (int32_t d = 0; d < d_k; ++d) q[d] *= inv_q;
-            for (int32_t j = 0; j < N_HH; ++j) {
-                double sk = 0.0;
-                for (int32_t d = 0; d < d_k; ++d) sk += k[j * d_k + d] * k[j * d_k + d];
-                const double inv_k = 1.0 / std::sqrt(sk + 1e-6);
-                for (int32_t d = 0; d < d_k; ++d) k[j * d_k + d] *= inv_k;
-            }
-            const double beta[N_HH] = {
-                d_sigmoid(h_to_d(w_beta[bth * N_HH + 0])),
-                d_sigmoid(h_to_d(w_beta[bth * N_HH + 1])),
-                d_sigmoid(h_to_d(w_beta[bth * N_HH + 2])),
-            };
-            const double decay = std::exp(-a_exp * d_softplus(h_to_d(w_decay[bth]) + dt_b));
-            for (int32_t r = 0; r < d_v; ++r) {
-                double* row = g_state + r * d_k;
-                for (int32_t d = 0; d < d_k; ++d) row[d] *= decay;
-                for (int32_t j = 0; j < N_HH; ++j) {
-                    double sk = 0.0;
-                    for (int32_t d = 0; d < d_k; ++d) sk += row[d] * k[j * d_k + d];
-                    const double dj = beta[j] * (v[j * d_v + r] - sk);
-                    for (int32_t d = 0; d < d_k; ++d) row[d] += dj * k[j * d_k + d];
-                }
-                double ov = 0.0;
-                for (int32_t d = 0; d < d_k; ++d) ov += row[d] * q[d];
-                o[r] = ov * d_silu(h_to_d(wo_gate[bth * d_v + r]));
-            }
-            double sum_sq = 0.0;
-            for (int32_t d = 0; d < d_v; ++d) sum_sq += o[d] * o[d];
-            const double inv_rms = 1.0 / std::sqrt(sum_sq / static_cast<double>(d_v) + 1e-5);
-            for (int32_t d = 0; d < d_v; ++d) {
-                out[bth * d_v + d] = o[d] * inv_rms * h_to_d(on[d]);
-            }
-        }
-    };
-    const int32_t total_bh = batch_size * h_v;
-    if (g_quick_mode && total_bh >= 4 && seq_len >= 16) {
-        parallel_for(total_bh, do_bh, 8);
-    } else {
-        for (int32_t bh_i = 0; bh_i < total_bh; ++bh_i) do_bh(bh_i);
-    }
-    return out;
-}
+#include "test_nc_proofs_gdp_helpers.cuh"
 
 static void test_gdp_generic_and_wy_safe_exp() {
     Rng rng(1001);
@@ -217,11 +101,20 @@ static void test_gdp_generic_and_wy_safe_exp() {
     GuardedBuf<float> gb_ssm(ssm_f32.size());
     GuardedBuf<half> gb_out(n_o);
 
-    gb_q.upload(q_in); gb_k.upload(k_in); gb_v.upload(v_in);
-    gb_wb.upload(wb); gb_wd.upload(wd); gb_wg.upload(wg);
-    gb_cwq.upload(cw_q); gb_cwk.upload(cw_k); gb_cwv.upload(cw_v); gb_on.upload(o_norm);
+    gb_q.upload(q_in);
+    gb_k.upload(k_in);
+    gb_v.upload(v_in);
+    gb_wb.upload(wb);
+    gb_wd.upload(wd);
+    gb_wg.upload(wg);
+    gb_cwq.upload(cw_q);
+    gb_cwk.upload(cw_k);
+    gb_cwv.upload(cw_v);
+    gb_on.upload(o_norm);
     gb_al.upload(a_log); gb_dtb.upload(dt_bias);
-    gb_csq.upload(cs_q); gb_csk.upload(cs_k); gb_csv.upload(cs_v);
+    gb_csq.upload(cs_q);
+    gb_csk.upload(cs_k);
+    gb_csv.upload(cs_v);
     gb_ssm.upload(ssm_f32);
     gb_out.poison_and_verify();
 
@@ -278,11 +171,20 @@ static void test_gdp_generic_and_wy_safe_exp() {
         GuardedBuf<float> gssm(wssm.size());
         GuardedBuf<half> gout(wno);
 
-        gq.upload(wq); gk.upload(wk); gv.upload(wv);
-        gwb.upload(wwb); gwd.upload(wwd); gwg.upload(wwg);
-        gcwq.upload(wcwq); gcwk.upload(wcwk); gcwv.upload(wcwv); gon.upload(won);
+        gq.upload(wq);
+        gk.upload(wk);
+        gv.upload(wv);
+        gwb.upload(wwb);
+        gwd.upload(wwd);
+        gwg.upload(wwg);
+        gcwq.upload(wcwq);
+        gcwk.upload(wcwk);
+        gcwv.upload(wcwv);
+        gon.upload(won);
         gal.upload(wal); gdtb.upload(wdtb);
-        gcsq.upload(wcsq); gcsk.upload(wcsk); gcsv.upload(wcsv);
+        gcsq.upload(wcsq);
+        gcsk.upload(wcsk);
+        gcsv.upload(wcsv);
         gssm.upload(wssm);
         gout.poison_and_verify();
 
@@ -367,11 +269,20 @@ static void test_gdp_decode_16h_roofline() {
     GuardedBuf<float> gb_ssm(ssm_f32.size());
     GuardedBuf<half> gb_out(n_o);
 
-    gb_q.upload(q_in); gb_k.upload(k_in); gb_v.upload(v_in);
-    gb_wb.upload(wb); gb_wd.upload(wd); gb_wg.upload(wg);
-    gb_cwq.upload(cw_q); gb_cwk.upload(cw_k); gb_cwv.upload(cw_v); gb_on.upload(o_norm);
+    gb_q.upload(q_in);
+    gb_k.upload(k_in);
+    gb_v.upload(v_in);
+    gb_wb.upload(wb);
+    gb_wd.upload(wd);
+    gb_wg.upload(wg);
+    gb_cwq.upload(cw_q);
+    gb_cwk.upload(cw_k);
+    gb_cwv.upload(cw_v);
+    gb_on.upload(o_norm);
     gb_al.upload(a_log); gb_dtb.upload(dt_bias);
-    gb_csq.upload(cs_q); gb_csk.upload(cs_k); gb_csv.upload(cs_v);
+    gb_csq.upload(cs_q);
+    gb_csk.upload(cs_k);
+    gb_csv.upload(cs_v);
     gb_ssm.upload(ssm_f32);
     gb_out.poison_and_verify();
 
@@ -446,10 +357,21 @@ static void test_gdp_decode_16h_roofline() {
         GuardedBuf<half> gcsq(scsq.size()), gcsk(scsk.size()), gcsv(scsv.size());
         GuardedBuf<float> gssm(sssm.size());
         GuardedBuf<half> gout(sno);
-        gq.upload(sq); gk.upload(sk); gv.upload(sv); gwb.upload(swb); gwd.upload(swd); gwg.upload(swg);
-        gcwq.upload(scwq); gcwk.upload(scwk); gcwv.upload(scwv); gon.upload(son);
+        gq.upload(sq);
+        gk.upload(sk);
+        gv.upload(sv);
+        gwb.upload(swb);
+        gwd.upload(swd);
+        gwg.upload(swg);
+        gcwq.upload(scwq);
+        gcwk.upload(scwk);
+        gcwv.upload(scwv);
+        gon.upload(son);
         gal.upload(sal); gdt.upload(sdt);
-        gcsq.upload(scsq); gcsk.upload(scsk); gcsv.upload(scsv); gssm.upload(sssm);
+        gcsq.upload(scsq);
+        gcsk.upload(scsk);
+        gcsv.upload(scsv);
+        gssm.upload(sssm);
         gout.poison_and_verify();
 
         ES_CHECK(es_nc_gdp_step_f16(
@@ -462,7 +384,10 @@ static void test_gdp_decode_16h_roofline() {
         auto pre_ssm = gssm.download();
         bool sc_ok = gout.verify_canaries("gdp_short_pre_out") && gssm.verify_canaries("gdp_short_pre_ssm");
 
-        gcsq.upload(scsq); gcsk.upload(scsk); gcsv.upload(scsv); gssm.upload(sssm);
+        gcsq.upload(scsq);
+        gcsk.upload(scsk);
+        gcsv.upload(scsv);
+        gssm.upload(sssm);
         gout.poison_and_verify();
         for (int32_t t = 0; t < s_seq; ++t) {
             ES_CHECK(es_nc_gdp_step_f16(
@@ -596,7 +521,10 @@ static void test_gdp_batched_and_verify_dpos() {
 
     GuardedBuf<half> gcwq(cw_q.size()), gcwk(cw_k.size()), gcwv(cw_v.size()), gon(o_norm.size());
     GuardedBuf<float> gal(a_log.size()), gdtb(dt_bias.size());
-    gcwq.upload(cw_q); gcwk.upload(cw_k); gcwv.upload(cw_v); gon.upload(o_norm);
+    gcwq.upload(cw_q);
+    gcwk.upload(cw_k);
+    gcwv.upload(cw_v);
+    gon.upload(o_norm);
     gal.upload(a_log); gdtb.upload(dt_bias);
 
     auto make_ptr_table = [](const std::vector<void*>& hp) {
@@ -627,8 +555,14 @@ static void test_gdp_batched_and_verify_dpos() {
             gcsk.emplace_back(new GuardedBuf<half>(cs_k_sz));
             gcsv.emplace_back(new GuardedBuf<half>(cs_v_sz));
             gssm.emplace_back(new GuardedBuf<float>(ssm_sz));
-            gcsq[s]->upload(hcsq[s]); gcsk[s]->upload(hcsk[s]); gcsv[s]->upload(hcsv[s]); gssm[s]->upload(hssm[s]);
-            pq[s] = gcsq[s]->ptr(); pk[s] = gcsk[s]->ptr(); pv[s] = gcsv[s]->ptr(); ps[s] = gssm[s]->ptr();
+            gcsq[s]->upload(hcsq[s]);
+            gcsk[s]->upload(hcsk[s]);
+            gcsv[s]->upload(hcsv[s]);
+            gssm[s]->upload(hssm[s]);
+            pq[s] = gcsq[s]->ptr();
+            pk[s] = gcsk[s]->ptr();
+            pv[s] = gcsv[s]->ptr();
+            ps[s] = gssm[s]->ptr();
         }
         void** dpq = make_ptr_table(pq);
         void** dpk = make_ptr_table(pk);
@@ -647,7 +581,12 @@ static void test_gdp_batched_and_verify_dpos() {
         GuardedBuf<half> gq(q_in.size()), gk(k_in.size()), gv(v_in.size()), gwb(wb.size()), gwd(wd.size()), gwg(wg.size());
         GuardedBuf<half> gout(batch * h_v * d_v);
         GuardedBuf<int32_t> gslots(batch);
-        gq.upload(q_in); gk.upload(k_in); gv.upload(v_in); gwb.upload(wb); gwd.upload(wd); gwg.upload(wg);
+        gq.upload(q_in);
+        gk.upload(k_in);
+        gv.upload(v_in);
+        gwb.upload(wb);
+        gwd.upload(wd);
+        gwg.upload(wg);
         gslots.upload(slot_ids);
         gout.poison_and_verify();
 
@@ -712,7 +651,10 @@ static void test_gdp_batched_and_verify_dpos() {
                         cok && sid_neg_intact && slot1_untouched &&
                             !e_all.has_nan_inf && e_all.max_abs <= 1e-2 && e_all.rel_l2 <= 4e-3,
                         e_all, 1e-2, 4e-3, rm, "48-CTA batched pointer-chase; 3.4MB L2-hot", note);
-        CUDA_CHECK(cudaFree(dpq)); CUDA_CHECK(cudaFree(dpk)); CUDA_CHECK(cudaFree(dpv)); CUDA_CHECK(cudaFree(dps));
+        CUDA_CHECK(cudaFree(dpq));
+        CUDA_CHECK(cudaFree(dpk));
+        CUDA_CHECK(cudaFree(dpv));
+        CUDA_CHECK(cudaFree(dps));
     }
 
     // (b) es_nc_gdp_step_verify_dpos_f16: stride=4, sid=1 (checkpoints at ckpt_idx = sid*8 + t)
@@ -737,8 +679,14 @@ static void test_gdp_batched_and_verify_dpos() {
             gcsk.emplace_back(new GuardedBuf<half>(cs_k_sz));
             gcsv.emplace_back(new GuardedBuf<half>(cs_v_sz));
             gssm.emplace_back(new GuardedBuf<float>(ssm_sz));
-            gcsq[s]->upload(init_csq); gcsk[s]->upload(init_csk); gcsv[s]->upload(init_csv); gssm[s]->upload(init_ssm);
-            pq[s] = gcsq[s]->ptr(); pk[s] = gcsk[s]->ptr(); pv[s] = gcsv[s]->ptr(); ps[s] = gssm[s]->ptr();
+            gcsq[s]->upload(init_csq);
+            gcsk[s]->upload(init_csk);
+            gcsv[s]->upload(init_csv);
+            gssm[s]->upload(init_ssm);
+            pq[s] = gcsq[s]->ptr();
+            pk[s] = gcsk[s]->ptr();
+            pv[s] = gcsv[s]->ptr();
+            ps[s] = gssm[s]->ptr();
         }
         for (int32_t t = 0; t < stride; ++t) {
             gvcq.emplace_back(new GuardedBuf<half>(cs_q_sz));
@@ -748,10 +696,19 @@ static void test_gdp_batched_and_verify_dpos() {
             gvcq[t]->poison_and_verify(); gvck[t]->poison_and_verify();
             gvcv[t]->poison_and_verify(); gvssm[t]->poison_and_verify();
             const int32_t ci = sid * 8 + t;
-            pvq[ci] = gvcq[t]->ptr(); pvk[ci] = gvck[t]->ptr(); pvv[ci] = gvcv[t]->ptr(); pvs[ci] = gvssm[t]->ptr();
+            pvq[ci] = gvcq[t]->ptr();
+            pvk[ci] = gvck[t]->ptr();
+            pvv[ci] = gvcv[t]->ptr();
+            pvs[ci] = gvssm[t]->ptr();
         }
-        void** dpq = make_ptr_table(pq); void** dpk = make_ptr_table(pk); void** dpv = make_ptr_table(pv); void** dps = make_ptr_table(ps);
-        void** dpvq = make_ptr_table(pvq); void** dpvk = make_ptr_table(pvk); void** dpvv = make_ptr_table(pvv); void** dpvs = make_ptr_table(pvs);
+        void** dpq = make_ptr_table(pq);
+        void** dpk = make_ptr_table(pk);
+        void** dpv = make_ptr_table(pv);
+        void** dps = make_ptr_table(ps);
+        void** dpvq = make_ptr_table(pvq);
+        void** dpvk = make_ptr_table(pvk);
+        void** dpvv = make_ptr_table(pvv);
+        void** dpvs = make_ptr_table(pvs);
 
         std::vector<half> q_in(stride * h_v * d_k), k_in(stride * h_v * N_HH * d_k), v_in(stride * h_v * N_HH * d_v);
         std::vector<half> wb(stride * h_v * N_HH), wd(stride * h_v), wg(stride * h_v * d_v);
@@ -765,7 +722,12 @@ static void test_gdp_batched_and_verify_dpos() {
         GuardedBuf<half> gq(q_in.size()), gk(k_in.size()), gv(v_in.size()), gwb(wb.size()), gwd(wd.size()), gwg(wg.size());
         GuardedBuf<half> gout(stride * h_v * d_v);
         GuardedBuf<int32_t> gslot(1);
-        gq.upload(q_in); gk.upload(k_in); gv.upload(v_in); gwb.upload(wb); gwd.upload(wd); gwg.upload(wg);
+        gq.upload(q_in);
+        gk.upload(k_in);
+        gv.upload(v_in);
+        gwb.upload(wb);
+        gwd.upload(wd);
+        gwg.upload(wg);
         gslot.upload(std::vector<int32_t>{sid});
         gout.poison_and_verify();
 
@@ -825,7 +787,9 @@ static void test_gdp_batched_and_verify_dpos() {
             std::vector<void*> pvq_null = pvq, pvk_null = pvk, pvv_null = pvv, pvs_null = pvs;
             pvs_null[sid * 8 + (stride - 1)] = nullptr;
             void** dpvs_null = make_ptr_table(pvs_null);
-            gcsq[sid]->upload(init_csq); gcsk[sid]->upload(init_csk); gcsv[sid]->upload(init_csv);
+            gcsq[sid]->upload(init_csq);
+            gcsk[sid]->upload(init_csk);
+            gcsv[sid]->upload(init_csv);
             gssm[sid]->upload(init_ssm);
             gout.poison_and_verify();
             ES_CHECK(es_nc_gdp_step_verify_dpos_f16(
@@ -863,8 +827,14 @@ static void test_gdp_batched_and_verify_dpos() {
                             !e.has_nan_inf && e.max_abs <= 1.5e-2 && e.rel_l2 <= 5e-3 &&
                             max_ckpt_err <= 5e-4,
                         e, 1.5e-2, 5e-3, rm, "16-CTA sequential verify + 4x SSM checkpoint writes", note);
-        CUDA_CHECK(cudaFree(dpq)); CUDA_CHECK(cudaFree(dpk)); CUDA_CHECK(cudaFree(dpv)); CUDA_CHECK(cudaFree(dps));
-        CUDA_CHECK(cudaFree(dpvq)); CUDA_CHECK(cudaFree(dpvk)); CUDA_CHECK(cudaFree(dpvv)); CUDA_CHECK(cudaFree(dpvs));
+        CUDA_CHECK(cudaFree(dpq));
+        CUDA_CHECK(cudaFree(dpk));
+        CUDA_CHECK(cudaFree(dpv));
+        CUDA_CHECK(cudaFree(dps));
+        CUDA_CHECK(cudaFree(dpvq));
+        CUDA_CHECK(cudaFree(dpvk));
+        CUDA_CHECK(cudaFree(dpvv));
+        CUDA_CHECK(cudaFree(dpvs));
     }
 }
 
@@ -920,11 +890,20 @@ static void test_gdp_prefill_wy_1024() {
     GuardedBuf<float> gssm(ssm_f32.size());
     GuardedBuf<half> gout(n_o);
 
-    gq.upload(q_in); gk.upload(k_in); gv.upload(v_in);
-    gwb.upload(wb); gwd.upload(wd); gwg.upload(wg);
-    gcwq.upload(cw_q); gcwk.upload(cw_k); gcwv.upload(cw_v); gon.upload(o_norm);
+    gq.upload(q_in);
+    gk.upload(k_in);
+    gv.upload(v_in);
+    gwb.upload(wb);
+    gwd.upload(wd);
+    gwg.upload(wg);
+    gcwq.upload(cw_q);
+    gcwk.upload(cw_k);
+    gcwv.upload(cw_v);
+    gon.upload(o_norm);
     gal.upload(a_log); gdtb.upload(dt_bias);
-    gcsq.upload(cs_q); gcsk.upload(cs_k); gcsv.upload(cs_v);
+    gcsq.upload(cs_q);
+    gcsk.upload(cs_k);
+    gcsv.upload(cs_v);
     gssm.upload(ssm_f32);
     gout.poison_and_verify();
 
@@ -1008,11 +987,20 @@ static void test_gdp_prefill_wy_1024_24h() {
     GuardedBuf<float> gssm(ssm_f32.size());
     GuardedBuf<half> gout(n_o);
 
-    gq.upload(q_in); gk.upload(k_in); gv.upload(v_in);
-    gwb.upload(wb); gwd.upload(wd); gwg.upload(wg);
-    gcwq.upload(cw_q); gcwk.upload(cw_k); gcwv.upload(cw_v); gon.upload(o_norm);
+    gq.upload(q_in);
+    gk.upload(k_in);
+    gv.upload(v_in);
+    gwb.upload(wb);
+    gwd.upload(wd);
+    gwg.upload(wg);
+    gcwq.upload(cw_q);
+    gcwk.upload(cw_k);
+    gcwv.upload(cw_v);
+    gon.upload(o_norm);
     gal.upload(a_log); gdtb.upload(dt_bias);
-    gcsq.upload(cs_q); gcsk.upload(cs_k); gcsv.upload(cs_v);
+    gcsq.upload(cs_q);
+    gcsk.upload(cs_k);
+    gcsv.upload(cs_v);
     gssm.upload(ssm_f32);
     gout.poison_and_verify();
 
@@ -1122,7 +1110,9 @@ static void test_gdp_state_batch_ops() {
             std::vector<void*> t_vq(kMaxSlots * kVStride, nullptr), t_vk(kMaxSlots * kVStride, nullptr);
             std::vector<void*> t_vv(kMaxSlots * kVStride, nullptr), t_vs(kMaxSlots * kVStride, nullptr);
             t_dq[sid] = dst_q[g]->ptr(); t_dq[other_sid] = oth_q[g]->ptr();
-            t_dk[sid] = dst_k[g]->ptr(); t_dv[sid] = dst_v[g]->ptr(); t_ds[sid] = dst_s[g]->ptr();
+            t_dk[sid] = dst_k[g]->ptr();
+            t_dv[sid] = dst_v[g]->ptr();
+            t_ds[sid] = dst_s[g]->ptr();
             t_sq[sid] = src_q[g]->ptr(); t_sk[sid] = src_k[g]->ptr();
             t_sv[sid] = src_v[g]->ptr(); t_ss[sid] = src_s[g]->ptr();
             const int64_t v_idx = static_cast<int64_t>(sid) * kVStride + t_idx;
@@ -1138,9 +1128,18 @@ static void test_gdp_state_batch_ops() {
             in_vq[g] = alloc_dev_ptrs(t_vq); in_vk[g] = alloc_dev_ptrs(t_vk);
             in_vv[g] = alloc_dev_ptrs(t_vv); in_vs[g] = alloc_dev_ptrs(t_vs);
 
-            out_dq[g] = in_dq[g]; out_dk[g] = in_dk[g]; out_dv[g] = in_dv[g]; out_ds[g] = in_ds[g];
-            out_sq[g] = in_sq[g]; out_sk[g] = in_sk[g]; out_sv[g] = in_sv[g]; out_ss[g] = in_ss[g];
-            out_vq[g] = in_vq[g]; out_vk[g] = in_vk[g]; out_vv[g] = in_vv[g]; out_vs[g] = in_vs[g];
+            out_dq[g] = in_dq[g];
+            out_dk[g] = in_dk[g];
+            out_dv[g] = in_dv[g];
+            out_ds[g] = in_ds[g];
+            out_sq[g] = in_sq[g];
+            out_sk[g] = in_sk[g];
+            out_sv[g] = in_sv[g];
+            out_ss[g] = in_ss[g];
+            out_vq[g] = in_vq[g];
+            out_vk[g] = in_vk[g];
+            out_vv[g] = in_vv[g];
+            out_vs[g] = in_vs[g];
         }
 
         void** d_dq = alloc_dev_ptrs(out_dq); void** d_dk = alloc_dev_ptrs(out_dk);
@@ -1316,9 +1315,18 @@ static void test_gdp_state_batch_ops() {
             CUDA_CHECK(cudaFree(in_vq[g])); CUDA_CHECK(cudaFree(in_vk[g]));
             CUDA_CHECK(cudaFree(in_vv[g])); CUDA_CHECK(cudaFree(in_vs[g]));
         }
-        CUDA_CHECK(cudaFree(d_dq)); CUDA_CHECK(cudaFree(d_dk)); CUDA_CHECK(cudaFree(d_dv)); CUDA_CHECK(cudaFree(d_ds));
-        CUDA_CHECK(cudaFree(d_sq)); CUDA_CHECK(cudaFree(d_sk)); CUDA_CHECK(cudaFree(d_sv)); CUDA_CHECK(cudaFree(d_ss));
-        CUDA_CHECK(cudaFree(d_vq)); CUDA_CHECK(cudaFree(d_vk)); CUDA_CHECK(cudaFree(d_vv)); CUDA_CHECK(cudaFree(d_vs));
+        CUDA_CHECK(cudaFree(d_dq));
+        CUDA_CHECK(cudaFree(d_dk));
+        CUDA_CHECK(cudaFree(d_dv));
+        CUDA_CHECK(cudaFree(d_ds));
+        CUDA_CHECK(cudaFree(d_sq));
+        CUDA_CHECK(cudaFree(d_sk));
+        CUDA_CHECK(cudaFree(d_sv));
+        CUDA_CHECK(cudaFree(d_ss));
+        CUDA_CHECK(cudaFree(d_vq));
+        CUDA_CHECK(cudaFree(d_vk));
+        CUDA_CHECK(cudaFree(d_vv));
+        CUDA_CHECK(cudaFree(d_vs));
     };
 
     // Real NemoChonk dimensions: n_gdp=32, hv=32, dk=128, dv=64, n_hh=3, CONV_S=3.

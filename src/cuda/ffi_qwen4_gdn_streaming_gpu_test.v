@@ -108,7 +108,7 @@ fn wave199a_cpu_gdn_ref(
 	head_k_dim int,
 	num_v_heads int,
 	head_v_dim int,
-	gf int,
+	gf int
 ) []f64 {
 	width := 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
 	conv_per_ls := width * 4
@@ -228,24 +228,78 @@ fn test_gpu_wave199a_gdn_v2_decode_l1_streaming_parity_and_graph() {
 	norm_w_bytes := u64(head_v_dim) * 2
 	suh_bytes := u64(out_row_dim) * 2
 
-	d_qkv := malloc_device(qkv_bytes) or { assert false, '${err}'; return }
-	d_conv_w := malloc_device(conv_w_bytes) or { assert false, '${err}'; return }
-	d_conv_b := malloc_device(conv_b_bytes) or { assert false, '${err}'; return }
-	d_base_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_base_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_stage_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_stage_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_a_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_b_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_a_log := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_dt_bias := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_out := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_out_graph := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_z := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_norm_w := malloc_device(norm_w_bytes) or { assert false, '${err}'; return }
-	d_suh := malloc_device(suh_bytes) or { assert false, '${err}'; return }
-	d_out_had := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_out_had_graph := malloc_device(z_bytes) or { assert false, '${err}'; return }
+	d_qkv := malloc_device(qkv_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_w := malloc_device(conv_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_b := malloc_device(conv_b_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_b_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_log := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_dt_bias := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_graph := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_z := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_norm_w := malloc_device(norm_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(suh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had_graph := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_qkv)
 		free_device(d_conv_w)
@@ -614,7 +668,11 @@ fn test_wave208a_gdn_qk_conv_inplace_and_graph_replays() {
 		mut h_suh := []u16{len: out_row_dim}
 		for i in 0 .. out_row_dim {
 			seed = seed * 1664525 + 1013904223
-			h_suh[i] = if (seed & 0x80000000) != 0 { w208a_f32_to_f16(-1.0) } else { w208a_f32_to_f16(1.0) }
+			h_suh[i] = if (seed & 0x80000000) != 0 {
+				w208a_f32_to_f16(-1.0)
+			} else {
+				w208a_f32_to_f16(1.0)
+			}
 		}
 		mut h_slots := []i32{len: rows}
 		for r in 0 .. rows {
@@ -722,8 +780,7 @@ fn test_wave208a_gdn_qk_conv_inplace_and_graph_replays() {
 				assert memcpy_sync(d_stage_ssm, h_ssm_buf.data, u64(h_ssm_buf.len) * 2, cuda_memcpy_host_to_device) == 0
 				assert memcpy_sync(d_out_ref, h_out_poison.data, u64(h_out_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 				rc_ref := unsafe {
-					gdn_step_v2_f16state_fused_norm_had(
-						d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
+					gdn_step_v2_f16state_fused_norm_had(d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
 						d_stage_conv, d_stage_ssm, d_a, d_b, d_a_log, d_dt_bias,
 						&i32(d_slots), nil, d_z, d_norm_w, d_suh, d_out_ref,
 						norm_eps, 0, i32(rows), 1, i32(num_k_heads), i32(head_k_dim),
@@ -735,8 +792,7 @@ fn test_wave208a_gdn_qk_conv_inplace_and_graph_replays() {
 
 			// In-place decode step (staged_mode=0 -> qk_mode=2)
 			rc := unsafe {
-				gdn_step_v2_f16state_fused_norm_had(
-					d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
+				gdn_step_v2_f16state_fused_norm_had(d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
 					nil, nil, d_a, d_b, d_a_log, d_dt_bias,
 					&i32(d_slots), nil, d_z, d_norm_w, d_suh, d_out_had,
 					norm_eps, 0, i32(rows), 1, i32(num_k_heads), i32(head_k_dim),
@@ -796,8 +852,7 @@ fn test_wave208a_gdn_qk_conv_inplace_and_graph_replays() {
 		mut graph_exec := GraphExec(unsafe { nil })
 		assert stream_begin_capture(stream) == 0, 'stream_begin_capture failed rows=${rows}'
 		rc_cap := unsafe {
-			gdn_step_v2_f16state_fused_norm_had(
-				d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
+			gdn_step_v2_f16state_fused_norm_had(d_qkv, d_conv_w, d_conv_b, d_base_conv, d_base_ssm,
 				nil, nil, d_a, d_b, d_a_log, d_dt_bias,
 				&i32(d_slots), nil, d_z, d_norm_w, d_suh, d_out_had,
 				norm_eps, 0, i32(rows), 1, i32(num_k_heads), i32(head_k_dim),

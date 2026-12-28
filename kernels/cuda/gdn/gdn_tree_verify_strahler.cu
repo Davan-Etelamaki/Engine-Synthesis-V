@@ -103,7 +103,10 @@ __device__ __forceinline__ void st_load_ssm4(const SsmT* ptr, float out[4]);
 template <>
 __device__ __forceinline__ void st_load_ssm4<float>(const float* ptr, float out[4]) {
     float4 v = *reinterpret_cast<const float4*>(ptr);
-    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
 }
 
 template <>
@@ -111,7 +114,10 @@ __device__ __forceinline__ void st_load_ssm4<half>(const half* ptr, float out[4]
     uint2 pkt = *reinterpret_cast<const uint2*>(ptr);
     float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
     float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
-    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    out[0] = f0.x;
+    out[1] = f0.y;
+    out[2] = f1.x;
+    out[3] = f1.y;
 }
 
 template <typename SsmT>

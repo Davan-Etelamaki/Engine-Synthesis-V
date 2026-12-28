@@ -30,6 +30,10 @@ pub mut:
 	mtp_draft_cost_ms       f64 = 0.35 // c * kappa for MTP
 	dflash_draft_cost_ms    f64 = 0.20 // c * kappa for DFlash
 	lookup_draft_cost_ms    f64 = 0.02 // c * kappa for lookup copy-row
+	mtp_cost_measured       bool
+	dflash_cost_measured    bool
+	lookup_cost_measured    bool
+	last_seq_pos            int = -1
 	q                       []f64 // per-position marginal acceptance EMA
 	lookup_accept_ema       f64  = 0.85
 	spec_armed              bool = true
@@ -63,6 +67,137 @@ pub mut:
 	drafter_arb             HybridDrafterArbitrator
 	suffix_table            SuffixDraftTable
 	verdict_dedup           StepVerdictDedup
+	tie_guard_enabled       bool // opt-in BF16/FP16 parallel greedy verify margin guard (default OFF for FP32)
+	tie_eps                 f32  // calibrated margin threshold (e.g. 0.15 for BF16/FP16); 0.0 disables near-tie trigger
+	tie_fallbacks           u64
+	tie_nonfinite_fallbacks u64
+}
+
+pub const default_low_prec_tie_eps = f32(0.15)
+
+pub struct LogitTieCheck {
+pub:
+	top1_idx       int
+	top2_idx       int
+	top1_logit     f32
+	top2_logit     f32
+	delta          f32
+	is_nonfinite   bool
+	needs_fallback bool
+}
+
+pub struct GreedyTieGuardResult {
+pub:
+	path         []i32
+	accepted     []u32
+	bonus        u32
+	fell_back    bool
+	stopped_row  int = -1
+	stopped_step int = -1
+	check        LogitTieCheck
+}
+
+fn nonfinite_tie_check(top1_i int, top2_i int, top1_v f32, top2_v f32) LogitTieCheck {
+	return LogitTieCheck{
+		top1_idx:       top1_i
+		top2_idx:       top2_i
+		top1_logit:     top1_v
+		top2_logit:     top2_v
+		delta:          f32(math.nan())
+		is_nonfinite:   true
+		needs_fallback: true
+	}
+}
+
+// compute_logit_tie_margin computes top1, top2, and delta = top1 - top2 for one
+// greedy verify row. Fails closed on NaN/Inf logits (or invalid tie_eps when armed).
+pub fn compute_logit_tie_margin(row_logits []f32, tie_guard_enabled bool, tie_eps f32) LogitTieCheck {
+	if tie_guard_enabled && (math.is_nan(f64(tie_eps)) || math.is_inf(f64(tie_eps), 0)) {
+		return nonfinite_tie_check(-1, -1, 0.0, 0.0)
+	}
+	if row_logits.len < 2 {
+		if row_logits.len == 1 && !math.is_nan(f64(row_logits[0]))
+			&& !math.is_inf(f64(row_logits[0]), 0) {
+			return LogitTieCheck{
+				top1_idx:   0
+				top1_logit: row_logits[0]
+				delta:      f32(math.inf(1))
+			}
+		}
+		return nonfinite_tie_check(-1, -1, 0.0, 0.0)
+	}
+	mut top1_i := -1
+	mut top2_i := -1
+	mut top1_v := f32(math.inf(-1))
+	mut top2_v := f32(math.inf(-1))
+	for i := 0; i < row_logits.len; i++ {
+		v := row_logits[i]
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) {
+			return nonfinite_tie_check(top1_i, top2_i, top1_v, top2_v)
+		}
+		if top1_i < 0 || v > top1_v {
+			top2_i = top1_i
+			top2_v = top1_v
+			top1_i = i
+			top1_v = v
+		} else if top2_i < 0 || v > top2_v {
+			top2_i = i
+			top2_v = v
+		}
+	}
+	delta_f64 := f64(top1_v) - f64(top2_v)
+	if math.is_nan(delta_f64) || math.is_inf(delta_f64, 0) || delta_f64 < 0.0 {
+		return nonfinite_tie_check(top1_i, top2_i, top1_v, top2_v)
+	}
+	delta := if delta_f64 > 3.4028234e+38 { f32(3.4028234e+38) } else { f32(delta_f64) }
+	near_tie := tie_guard_enabled && tie_eps > 0.0 && delta_f64 < f64(tie_eps)
+	return LogitTieCheck{
+		top1_idx:       top1_i
+		top2_idx:       top2_i
+		top1_logit:     top1_v
+		top2_logit:     top2_v
+		delta:          delta
+		needs_fallback: near_tie
+	}
+}
+
+// record_tie_fallback increments structured fallback counters for a triggered tie check.
+pub fn (mut sc SpeculationController) record_tie_fallback(chk LogitTieCheck) {
+	if !chk.needs_fallback {
+		return
+	}
+	sc.tie_fallbacks++
+	if chk.is_nonfinite {
+		sc.tie_nonfinite_fallbacks++
+	}
+}
+
+// verify_greedy_tie_chain checks each parallel greedy verify row along path using
+// compute_logit_tie_margin. On the first near-tie (delta < tie_eps) or non-finite row,
+// it stops the accept chain at that step, records tie_fallbacks, and invokes single_row_fn.
+pub fn (mut sc SpeculationController) verify_greedy_tie_chain(candidate_logits []f32, vocab_size int, path []i32, accepted []u32, bonus u32, single_row_fn fn (step int, row int) !i32) !GreedyTieGuardResult {
+	if path.len == 0 || (candidate_logits.len == 0 && (!sc.tie_guard_enabled || sc.tie_eps <= 0.0)) {
+		return GreedyTieGuardResult{ path: path.clone(), accepted: accepted.clone(), bonus: bonus }
+	}
+	for step := 0; step < path.len; step++ {
+		row := int(path[step])
+		chk := if row < 0 || vocab_size <= 0 || u64(row + 1) * u64(vocab_size) > u64(candidate_logits.len) {
+			nonfinite_tie_check(-1, -1, 0.0, 0.0)
+		} else {
+			compute_logit_tie_margin(candidate_logits[row * vocab_size..(row + 1) * vocab_size],
+				sc.tie_guard_enabled, sc.tie_eps)
+		}
+		if chk.needs_fallback {
+			sc.record_tie_fallback(chk)
+			seq_tok := single_row_fn(step, row)!
+			if seq_tok < 0 {
+				return error('verify_greedy_tie_chain: invalid sequential token ${seq_tok} at row ${row}')
+			}
+			kept_acc := if step < accepted.len { accepted[..step].clone() } else { accepted.clone() }
+			return GreedyTieGuardResult{ path: path[..step + 1].clone(), accepted: kept_acc, bonus: u32(seq_tok), fell_back: true, stopped_row: row, stopped_step: step, check: chk }
+		}
+	}
+	return GreedyTieGuardResult{ path: path.clone(), accepted: accepted.clone(), bonus: bonus }
 }
 
 // TensorFold online weighted-OLS row_cost slope learner with >3.5x graph-capture
@@ -202,18 +337,18 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		})
 	}
 	return SpeculationController{
-		max_width:          w
-		has_dflash:         has_dflash
-		has_mtp:            has_mtp
-		q:                  []f64{len: w, init: 0.65}
-		spec_armed:         has_dflash || has_mtp
-		dflash_prime_queue: new_dflash_prime_queue(32, u64(256 * 1024 * 1024))
-		gdn_ring:           new_gdn_replay_ring(64)
-		penalty_ring:       new_mirrored_penalty_ring(mirrored_penalty_ring_cap)
-		drafter_registry:   reg
-		jacobi_width:       new_draft_width_controller(2, w, if w >= 4 { 4 } else { w })
-		capture_buf:        new_drafter_capture_buffer(1024)
-		suffix_policy:      new_suffix_policy()
+		max_width:           w
+		has_dflash:          has_dflash
+		has_mtp:             has_mtp
+		q:                   []f64{len: w, init: 0.65}
+		spec_armed:          has_dflash || has_mtp
+		dflash_prime_queue:  new_dflash_prime_queue(32, u64(256 * 1024 * 1024))
+		gdn_ring:            new_gdn_replay_ring(64)
+		penalty_ring:        new_mirrored_penalty_ring(mirrored_penalty_ring_cap)
+		drafter_registry:    reg
+		jacobi_width:        new_draft_width_controller(2, w, if w >= 4 { 4 } else { w })
+		capture_buf:         new_drafter_capture_buffer(1024)
+		suffix_policy:       new_suffix_policy()
 		prob_deciles:        new_prob_deciles()
 		session_patterns:    new_session_pattern_store(lookup_session_default_ttl_ms, 64, 12, 8192)
 		marginal_ring:       new_marginal_cost_ring()
@@ -257,16 +392,54 @@ fn (sc &SpeculationController) effective_marginal_gamma(d f64) f64 {
 	return base_gamma
 }
 
+// observe_draft_cost updates the per-drafter per-token draft latency EMA from
+// live measured draft execution time instead of relying solely on boot constants.
+pub fn (mut sc SpeculationController) observe_draft_cost(policy SpecPolicy, draft_ms f64, width int) {
+	if width <= 0 || math.is_nan(draft_ms) || math.is_inf(draft_ms, 0) || draft_ms <= 0.0 {
+		return
+	}
+	per_tok := clamp_f64(draft_ms / f64(width), 0.005, 50.0)
+	alpha := 0.20
+	match policy {
+		.mtp {
+			if !sc.mtp_cost_measured {
+				sc.mtp_draft_cost_ms = per_tok
+				sc.mtp_cost_measured = true
+			} else {
+				sc.mtp_draft_cost_ms = (1.0 - alpha) * sc.mtp_draft_cost_ms + alpha * per_tok
+			}
+		}
+		.dflash {
+			if !sc.dflash_cost_measured {
+				sc.dflash_draft_cost_ms = per_tok
+				sc.dflash_cost_measured = true
+			} else {
+				sc.dflash_draft_cost_ms = (1.0 - alpha) * sc.dflash_draft_cost_ms + alpha * per_tok
+			}
+		}
+		.lookup {
+			if !sc.lookup_cost_measured {
+				sc.lookup_draft_cost_ms = per_tok
+				sc.lookup_cost_measured = true
+			} else {
+				sc.lookup_draft_cost_ms = (1.0 - alpha) * sc.lookup_draft_cost_ms + alpha * per_tok
+			}
+		}
+		.plain {}
+	}
+}
+
 fn (sc &SpeculationController) current_drafter_arb_decision() ArbDrafterKind {
+	base_pos := if sc.last_seq_pos >= 0 { sc.last_seq_pos } else { 0 }
 	eff_pos := if sc.drafter_arb.mtp_init || sc.drafter_arb.probe_steps_left > 0
 		|| sc.drafter_arb.switches > 0 {
-		if int(sc.observations) > sc.drafter_arb.window_edge_pos {
-			int(sc.observations)
+		if base_pos > sc.drafter_arb.window_edge_pos {
+			base_pos
 		} else {
 			sc.drafter_arb.window_edge_pos
 		}
 	} else {
-		int(sc.observations)
+		base_pos
 	}
 	return sc.drafter_arb.select_drafter(eff_pos)
 }
@@ -477,7 +650,14 @@ pub fn (sc &SpeculationController) recommend_deterministic(batch_size int, has_l
 }
 
 pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, accepted int, step_ms f64) {
+	sc.observe_at_pos(policy, proposed, accepted, step_ms, -1)
+}
+
+pub fn (mut sc SpeculationController) observe_at_pos(policy SpecPolicy, proposed int, accepted int, step_ms f64, seq_pos int) {
 	sc.observations++
+	if seq_pos >= 0 {
+		sc.last_seq_pos = seq_pos
+	}
 	acc := if accepted < 0 {
 		0
 	} else if accepted > proposed {
@@ -502,9 +682,9 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 		if extra_rows > 0 {
 			sc.q_cal.observe(sc.expected_extra_tokens(extra_rows), f64(acc))
 			sc.latency_debt.observe(step_ms * 1000.0, acc, sc.base_decode_ms * 1000.0)
-			if policy == .mtp || policy == .dflash {
+			if (policy == .mtp || policy == .dflash) && seq_pos >= 0 {
 				arb_kind := if policy == .mtp { ArbDrafterKind.mtp } else { ArbDrafterKind.cheap }
-				sc.drafter_arb.observe(int(sc.observations), arb_kind, f64(1 + acc) / step_ms)
+				sc.drafter_arb.observe(seq_pos, arb_kind, f64(1 + acc) / step_ms)
 			}
 		}
 		expected_ms := sc.predict_step_ms(policy, proposed, 1)
@@ -777,6 +957,7 @@ pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accep
 		} else if p > 1.0 - 1e-4 {
 			p = 1.0 - 1e-4
 		}
+		sc.prob_deciles.observe(f32(p), i < acc)
 		sc.obs_acc_ema = (1.0 - ema_beta) * sc.obs_acc_ema + ema_beta * hit
 		sc.obs_pred_ema = (1.0 - ema_beta) * sc.obs_pred_ema + ema_beta * p
 	}

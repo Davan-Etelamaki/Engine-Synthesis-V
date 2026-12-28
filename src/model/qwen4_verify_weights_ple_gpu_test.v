@@ -114,8 +114,8 @@ fn vwpg_max_abs_diff(a []f32, b []f32) f32 {
 	return mdiff
 }
 
-fn vwpg_greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) ForwardBatch {
-	return ForwardBatch{
+fn vwpg_greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) &ForwardBatch {
+	return &ForwardBatch{
 		token_ids:      toks
 		positions:      positions
 		seq_lens:       seq_lens
@@ -721,7 +721,7 @@ fn test_gpu_speculative_verify_greedy_stochastic_rollback_and_tree() {
 
 	// Stochastic verify batch (temperature=0.8, top_k=16, top_p=0.95) with staged GDN
 	verify_toks := [root_tok, d0, bad_d1, bad_d2]
-	res_stoch := m_spec.forward_step(ForwardBatch{
+	res_stoch := m_spec.forward_step(&ForwardBatch{
 		token_ids:      verify_toks
 		positions:      vwpg_positions(8, 4)
 		seq_lens:       [i32(8)]

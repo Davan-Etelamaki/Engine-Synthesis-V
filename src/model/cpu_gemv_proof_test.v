@@ -22,7 +22,7 @@ fn bf16_bits_to_f32(b u16) f32 {
 	return math.f32_from_bits(u32(b) << 16)
 }
 
-fn run_gemv_equivalence(out_d int, in_d int, seed int) {
+fn run_gemv_equivalence(out_d int, in_d int, seed int) f64 {
 	mut w := []u16{len: out_d * in_d}
 	mut x := []f32{len: in_d}
 	mut out := []f32{len: out_d}
@@ -40,25 +40,30 @@ fn run_gemv_equivalence(out_d int, in_d int, seed int) {
 
 	C.es_cpu_bf16_gemv(w.data, x.data, out.data, i32(out_d), i32(in_d))
 
+	mut max_diff := f64(0.0)
 	for r in 0 .. out_d {
 		mut ref := f64(0.0)
 		for c in 0 .. in_d {
 			ref += f64(bf16_bits_to_f32(w[r * in_d + c])) * f64(x[c])
 		}
 		diff := math.abs(f64(out[r]) - ref)
+		if diff > max_diff {
+			max_diff = diff
+		}
 		assert diff < 1e-4, 'out_d=${out_d} in_d=${in_d} r=${r} got=${out[r]} ref=${ref} diff=${diff}'
 	}
+	return max_diff
 }
 
 fn test_cpu_bf16_gemv_non_multiple_of_4_and_pool_dispatches() {
 	// Single-threaded path (< 256 rows), non-multiple-of-4 rows and non-multiple-of-16 cols.
-	run_gemv_equivalence(13, 37, 1)
-	run_gemv_equivalence(1, 5, 2)
-	run_gemv_equivalence(7, 65, 3)
+	assert run_gemv_equivalence(13, 37, 1) < 1e-4
+	assert run_gemv_equivalence(1, 5, 2) < 1e-4
+	assert run_gemv_equivalence(7, 65, 3) < 1e-4
 
 	// Multi-threaded lock-free pool dispatch path (>= 256 rows), multiple consecutive dispatches.
 	for round in 0 .. 12 {
-		run_gemv_equivalence(317, 73, 10 + round)
+		assert run_gemv_equivalence(317, 73, 10 + round) < 1e-4
 	}
 }
 

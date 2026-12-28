@@ -141,6 +141,11 @@ es_status_t es_embed_hc_expand_f32(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_gr_mix_prewarm_scratch(es_stream_t stream) {
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_gr_mix_f32(
     const float* streams_f32, const void* hc_norm_w, const void* down_w,
     const void* up_w, const void* inject_w, float rms_eps, float* post_out,

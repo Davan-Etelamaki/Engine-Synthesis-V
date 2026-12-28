@@ -71,7 +71,7 @@ fn test_responses_stream_and_ws_populate_owner_key_hash_and_block_cross_tenant_r
 		assert false, 'streaming response not stored'
 		return
 	}
-	expected_hash_a := request_owner_key_hash(req_a_post)
+	expected_hash_a := h.request_owner_principal_hash(req_a_post)
 	assert expected_hash_a.len == 64
 	assert stored_stream.owner_key_hash == expected_hash_a
 
@@ -180,7 +180,7 @@ fn test_responses_previous_response_id_blocks_cross_tenant_adoption() {
 		created_at:     time.now().unix()
 		model:          'test-model'
 		status:         'completed'
-		owner_key_hash: request_owner_key_hash(req_a)
+		owner_key_hash: h.request_owner_principal_hash(req_a)
 		messages:       [
 			tokenizer.ChatMessage{
 				role:    'user'
@@ -223,7 +223,7 @@ fn test_responses_previous_response_id_blocks_cross_tenant_adoption() {
 
 	// Unauthenticated legacy wrapper prepare_responses_prompt must fail closed on tenant-owned response.
 	mut anon_err := ''
-	_ = h.prepare_responses_prompt(chain_map, none, false) or {
+	_ = h.prepare_responses_prompt_for_req(http.Request{}, chain_map, none, false) or {
 		anon_err = '${err}'
 		PreparedResponsesRequest{}
 	}
@@ -238,4 +238,276 @@ fn test_responses_previous_response_id_blocks_cross_tenant_adoption() {
 		PreparedResponsesRequest{}
 	}
 	assert local_b_err.contains('previous_response_not_found')
+}
+
+fn test_structured_json_schema_validation_fail_closed() {
+	// Malformed response_format JSON must fail closed.
+	assert !validate_structured_json_schema_response('{not valid json', '{"name":"ok"}', [])
+	// Missing schema field inside json_schema must fail closed.
+	assert !validate_structured_json_schema_response('{"type":"json_schema","json_schema":{"name":"x"}}',
+		'{"name":"ok"}', [])
+	// Invalid json_schema type must fail closed.
+	assert !validate_structured_json_schema_response('{"type":"json_schema","json_schema":"bad"}',
+		'{"name":"ok"}', [])
+	// Valid schema with invalid output text must fail closed.
+	valid_rf := '{"type":"json_schema","json_schema":{"name":"person","schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}'
+	assert !validate_structured_json_schema_response(valid_rf, 'not json at all', [])
+	assert !validate_structured_json_schema_response(valid_rf, '{}', [])
+	assert validate_structured_json_schema_response(valid_rf, '{"name":"alice"}', [])
+
+	// HTTP /v1/responses must reject invalid json_schema output with 422 schema_validation_failed.
+	_, mut h := resp_idor_new_handler()
+	req := resp_idor_req(.post, '/v1/responses', '', '{"input":"hi","text":{"format":${valid_rf}}}')
+	resp := h.handle_responses(req)
+	assert resp.status_code == 422, 'expected 422 for invalid structured output, got ${resp.status_code}: ${resp.body}'
+	assert resp.body.contains('schema_validation_failed')
+}
+
+fn test_ephemeral_run_session_owner_and_ownerless_refusal() {
+	_, mut h := resp_idor_new_handler()
+	now := time.now().unix()
+	tok_a := h.cookie_signer.sign_session('user-a', now + 3600) or {
+		panic('sign_session A failed: ${err}')
+	}
+	tok_b := h.cookie_signer.sign_session('user-b', now + 3600) or {
+		panic('sign_session B failed: ${err}')
+	}
+	rid := 'run_sess_owner_fr22'
+	put_body := '{"payload":"secret-session-state","client_secret":"s123","ttl_sec":120}'
+
+	// 1. Ownerless PUT (no API key, no valid session cookie) must be refused with 401.
+	anon_resp := h.handle_cache_run(http.Request{
+		method: .put
+		url:    '/v1/cache/run/${rid}'
+		data:   put_body
+	}, rid)
+	assert anon_resp.status_code == 401
+	assert anon_resp.body.contains('owner_required')
+
+	// 2. Session-cookie caller A PUT succeeds and records session principal owner.
+	mut hdr_a := http.new_header()
+	hdr_a.add(.cookie, 'esv_session=${tok_a}')
+	put_a := h.handle_cache_run(http.Request{
+		method: .put
+		url:    '/v1/cache/run/${rid}'
+		header: hdr_a
+		data:   put_body
+	}, rid)
+	assert put_a.status_code == 200, 'session A PUT failed: ${put_a.status_code}: ${put_a.body}'
+
+	// 3. Another session-cookie caller B cannot overwrite.
+	mut hdr_b := http.new_header()
+	hdr_b.add(.cookie, 'esv_session=${tok_b}')
+	put_b := h.handle_cache_run(http.Request{
+		method: .put
+		url:    '/v1/cache/run/${rid}'
+		header: hdr_b
+		data:   '{"payload":"overwrite-b","client_secret":"s123","ttl_sec":120}'
+	}, rid)
+	assert put_b.status_code == 403
+
+	// 4. Another API-key caller cannot overwrite either.
+	put_k := h.handle_cache_run(resp_idor_req(.put, '/v1/cache/run/${rid}', 'sk-other-tenant',
+		'{"payload":"overwrite-k","client_secret":"s123","ttl_sec":120}'), rid)
+	assert put_k.status_code == 403
+
+	// 5. Session A can still read its own entry; delete cleans up.
+	mut get_hdr_a := http.new_header()
+	get_hdr_a.add(.cookie, 'esv_session=${tok_a}')
+	get_hdr_a.add_custom('X-Es-Client-Secret', 's123') or { panic(err) }
+	get_a := h.handle_cache_run(http.Request{
+		method: .get
+		url:    '/v1/cache/run/${rid}'
+		header: get_hdr_a
+	}, rid)
+	assert get_a.status_code == 200
+	assert get_a.body.contains('secret-session-state')
+	assert h.handle_cache_run(http.Request{
+		method: .delete
+		url:    '/v1/cache/run/${rid}'
+		header: hdr_a
+	}, rid).status_code == 200
+}
+
+fn test_responses_lru_meta_etag_req_id_error_code_and_cache_write_tokens() {
+	// 1. LRU metadata store evicts oldest single entry (no 2,048 cliff wipe).
+	for i in 0 .. responses_meta_max_entries + 10 {
+		responses_meta_put('meta_lru_${i}', '{"i":${i}}')
+	}
+	assert responses_meta_get('meta_lru_0') == '{}'
+	assert responses_meta_get('meta_lru_${responses_meta_max_entries + 9}') == '{"i":${responses_meta_max_entries + 9}}'
+
+	// 2. usage JSON includes cache_write_tokens (0 default, exact value when populated).
+	uj := resp_usage_json(10, 5, 2, 4)
+	assert uj.contains('"cache_write_tokens":0')
+	uj_cw := resp_usage_json_with_cache_write(10, 5, 2, 4, 6)
+	assert uj_cw.contains('"cache_write_tokens":6')
+	assert uj_cw.contains('"cached_tokens":4')
+
+	// 2b. Retry-After emitted on 429 and 503 responses_err.
+	r429 := responses_err(.too_many_requests, 'slow down', 'rate_limit_error', '', 'rate_limit')
+	assert r429.header.get(.retry_after) or { '' } == '2'
+	r503 := responses_err(.service_unavailable, 'busy', 'overloaded_error', '', 'overloaded')
+	assert r503.header.get(.retry_after) or { '' } == '1'
+
+	// 3. response.error includes explicit code field.
+	err_obj := resp_object_json_with_meta_code('resp_err_1', 123, 'm', 'failed', '', 'boom',
+		'rate_limit_exceeded', '', '', uj, '', false, '{}')
+	assert err_obj.contains('"code":"rate_limit_exceeded"')
+
+	// 4. GET /v1/responses/{id} emits X-Request-Id + ETag and honors If-None-Match -> 304.
+	_, mut h := resp_idor_new_handler()
+	req_post := resp_idor_req(.post, '/v1/responses', 'sk-etag-a', '{"input":"hi","store":true,"metadata":{"tag":"v1"}}')
+	created_resp := h.handle_responses(req_post)
+	assert created_resp.status_code == 200
+	assert created_resp.body.contains('"id":"resp_')
+	assert created_resp.body.contains('"metadata":{"tag":"v1"}')
+	assert (created_resp.header.get_custom('x-esv-turn-state') or { '' }).starts_with('ts_')
+	assert (created_resp.header.get_custom('x-reasoning-included') or { '' }) in ['true', 'false']
+	assert (created_resp.header.get_custom('x-esv-primary-used-percent') or { '' }).len > 0
+	assert (created_resp.header.get_custom('x-esv-secondary-window-minutes') or { '' }) == '60'
+	// Seed directly with known id for deterministic ETag assertion.
+	h.resp_store.put(&StoredResponse{
+		id:             'resp_etag_check_1'
+		created_at:     time.now().unix()
+		model:          'test-model'
+		status:         'completed'
+		output_text:    'ok'
+		usage_json:     uj
+		owner_key_hash: h.request_owner_principal_hash(req_post)
+		stored:         true
+	})
+	r1 := h.handle_get_response(resp_idor_req(.get, '/v1/responses/resp_etag_check_1', 'sk-etag-a', ''),
+		'resp_etag_check_1')
+	assert r1.status_code == 200
+	assert (r1.header.get_custom('x-esv-turn-state') or { '' }).starts_with('ts_')
+	assert (r1.header.get_custom('x-reasoning-included') or { '' }) == 'false'
+	etag := r1.header.get_custom('ETag') or { '' }
+	req_id := r1.header.get_custom('X-Request-Id') or { '' }
+	assert etag.starts_with('"') && etag.ends_with('"')
+	assert req_id.len > 0
+
+	mut inm_req := resp_idor_req(.get, '/v1/responses/resp_etag_check_1', 'sk-etag-a', '')
+	inm_req.header.add_custom('If-None-Match', etag) or { panic(err) }
+	r304 := h.handle_get_response(inm_req, 'resp_etag_check_1')
+	assert r304.status_code == 304
+	assert (r304.header.get_custom('ETag') or { '' }) == etag
+	assert (r304.header.get_custom('X-Request-Id') or { '' }).len > 0
+}
+
+fn test_session_cookie_stream_and_ws_responses_enforce_owner_and_block_adoption() {
+	_, mut h := resp_idor_new_handler()
+	now := time.now().unix()
+	tok_a := h.cookie_signer.sign_session('sess-a', now + 3600) or { panic(err) }
+	tok_b := h.cookie_signer.sign_session('sess-b', now + 3600) or { panic(err) }
+
+	mut hdr_a := http.new_header()
+	hdr_a.add(.cookie, 'esv_session=${tok_a}')
+	mut hdr_b := http.new_header()
+	hdr_b.add(.cookie, 'esv_session=${tok_b}')
+
+	// Empty owner_hash must fail closed (A-2).
+	assert !h.caller_can_access_response(http.Request{ method: .get, header: hdr_a }, '')
+
+	// Streaming /v1/responses created with session cookie A stores session A owner hash.
+	req_stream_a := http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: hdr_a
+		data:   '{"input":"hello sess a","stream":true,"store":true}'
+	}
+	s_resp := h.handle_responses(req_stream_a)
+	assert s_resp.status_code == 200
+	sid := extract_resp_id_from_sse(s_resp.body)
+	assert sid.starts_with('resp_')
+	stored := h.resp_store.get(sid) or { panic('missing stream response') }
+	assert stored.owner_key_hash.len == 64
+
+	// Owner A can GET; session B, API key, and anonymous MUST get 404.
+	assert h.handle_get_response(http.Request{ method: .get, header: hdr_a }, sid).status_code == 200
+	assert h.handle_get_response(http.Request{ method: .get, header: hdr_b }, sid).status_code == 404
+	assert h.handle_get_response(resp_idor_req(.get, '/v1/responses', 'sk-other', ''), sid).status_code == 404
+	assert h.handle_get_response(http.Request{ method: .get }, sid).status_code == 404
+
+	// previous_response_id adoption denied for session B, API key, and anonymous.
+	chain := decode_json_object('{"input":"adopt","previous_response_id":"${sid}"}') or {
+		panic(err)
+	}
+	if _ := h.prepare_responses_prompt_for_req(http.Request{ method: .post, header: hdr_b }, chain, none, false) {
+		assert false, 'session B must not adopt session A response'
+	}
+	if _ := h.prepare_responses_prompt_for_req(resp_idor_req(.post, '/v1/responses', 'sk-other', ''), chain, none, false) {
+		assert false, 'API key caller must not adopt session A response'
+	}
+	if _ := h.prepare_responses_prompt_for_req(http.Request{ method: .post }, chain, none, false) {
+		assert false, 'anonymous caller must not adopt session A response'
+	}
+
+	// Malformed response_format JSON without literal "json_schema" must fail closed (A-12).
+	req_bad, is_bad := response_format_requires_json_schema('{not valid json')
+	assert req_bad && is_bad
+	req_js, is_bad_js := response_format_requires_json_schema('{"type":"json_schema","json_schema":{"schema":{"type":"object"}}}')
+	assert req_js && !is_bad_js
+	req_txt, is_bad_txt := response_format_requires_json_schema('{"type":"text"}')
+	assert !req_txt && !is_bad_txt
+}
+
+fn test_responses_request_options_and_unknown_key_sanitization() {
+	m_ok := decode_json_object('{"input":"hi","truncation":"auto","service_tier":"flex","stream_options":{"include_usage":true},"safety_identifier":"u-123","prompt_cache_options":{"retention":"24h"},"extra_field":"secret-val","bad key!":"raw-secret"}') or {
+		panic(err)
+	}
+	trunc, tier, inc_u, saf_id, ret := parse_responses_request_options(m_ok) or {
+		panic('expected valid options: ${err}')
+	}
+	assert trunc == 'auto'
+	assert tier == 'flex'
+	assert inc_u
+	assert saf_id == 'u-123'
+	assert ret == '24h'
+
+	uk := sanitize_unknown_response_keys(m_ok)
+	assert uk.len == 2
+	assert '<redacted>' in uk
+	assert 'extra_field' in uk
+	assert !uk.join(',').contains('secret-val')
+	assert !uk.join(',').contains('raw-secret')
+
+	for bad_json in [
+		'{"truncation":"drop_all"}',
+		'{"service_tier":"vip"}',
+		'{"prompt_cache_options":{"retention":"forever"}}',
+		'{"stream_options":"nope"}',
+		'{"stream_options":{"include_usage":"yes"}}',
+	] {
+		mb := decode_json_object(bad_json) or { panic(err) }
+		if _, _, _, _, _ := parse_responses_request_options(mb) {
+			assert false, 'invalid option must fail closed: ${bad_json}'
+		}
+	}
+}
+
+fn test_structured_json_schema_pattern_regex_validation() {
+	pat_rf := '{"type":"json_schema","json_schema":{"name":"code_item","schema":{"type":"object","properties":{"code":{"type":"string","pattern":"[A-Z]{2}-[0-9]{3}"}},"required":["code"]}}}'
+	assert validate_structured_json_schema_response(pat_rf, '{"code":"AB-123"}', [])
+	assert validate_structured_json_schema_response(pat_rf, '{"code":"xxAB-123yy"}', [])
+	assert !validate_structured_json_schema_response(pat_rf, '{"code":"ab-123"}', [])
+	assert !validate_structured_json_schema_response(pat_rf, '{"code":"AB-12"}', [])
+
+	unanc_rf := '{"type":"json_schema","json_schema":{"name":"digits_any","schema":{"type":"object","properties":{"code":{"type":"string","pattern":"[0-9]+"}},"required":["code"]}}}'
+	assert validate_structured_json_schema_response(unanc_rf, '{"code":"abc123def"}', [])
+	assert !validate_structured_json_schema_response(unanc_rf, '{"code":"abcdef"}', [])
+
+	anc_rf := '{"type":"json_schema","json_schema":{"name":"digits_only","schema":{"type":"object","properties":{"code":{"type":"string","pattern":"^[0-9]+$"}},"required":["code"]}}}'
+	assert validate_structured_json_schema_response(anc_rf, '{"code":"123"}', [])
+	assert !validate_structured_json_schema_response(anc_rf, '{"code":"abc123def"}', [])
+
+	// Flat OpenAI Responses API text.format shape (top-level `schema`).
+	flat_rf := '{"type":"json_schema","name":"out","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}'
+	assert validate_structured_json_schema_response(flat_rf, '{"ok":true}', [])
+	assert !validate_structured_json_schema_response(flat_rf, '{"ok":"yes"}', [])
+	assert !validate_structured_json_schema_response('{"type":"json_schema","name":"out","schema":"bad"}',
+		'{"ok":true}', [])
+
+	spans := cognition.extract_structured_logprob_spans('{"code":"AB-123"}')
+	assert spans.len > 0
 }

@@ -1,4 +1,5 @@
 #include "gemv_dense_common.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <mutex>
 
 using namespace gemv_dense_internal;
@@ -7,85 +8,34 @@ namespace {
 
 constexpr size_t kBf16MrSplitKCap = 1048576;  // 4 MiB per-stream scratch
 constexpr size_t kBf16MrSplitKMaxTiles = 1024;
-constexpr int kBf16MrMaxStreams = 16;
-
-struct Bf16MrSplitKSlot {
-    cudaStream_t stream = nullptr;
-    float* buf = nullptr;
-    uint32_t* tickets = nullptr;
-    bool valid = false;
-};
 
 static bool get_bf16_mr_splitk_scratch(
     cudaStream_t stream, float** out_buf, uint32_t** out_tickets)
 {
     *out_buf = nullptr;
     if (out_tickets) *out_tickets = nullptr;
-    int dev = 0;
-    cudaError_t err = cudaGetDevice(&dev);
-    if (err != cudaSuccess || dev < 0 || dev >= 16) {
-        fprintf(stderr, "[gemv_dense] cudaGetDevice failed (dev=%d): %s\n",
-                dev, cudaGetErrorString(err));
+    static std::mutex s_buf_mu;
+    static es_internal::EsStreamBufSlot s_buf_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_buf_retired[es_internal::kEsMaxDevices] = {};
+    float* buf = es_internal::es_get_stream_buf_slot<float>(
+        s_buf_slots, s_buf_retired, s_buf_mu, nullptr, 0, kBf16MrSplitKCap, false, stream);
+    if (!buf) {
+        fprintf(stderr, "[gemv_dense] bf16_mr split-K buf slot unavailable\n");
         return false;
     }
-    static std::mutex s_mu;
-    static Bf16MrSplitKSlot s_slots[16][kBf16MrMaxStreams];
-    std::lock_guard<std::mutex> lock(s_mu);
-
-    int free_idx = -1;
-    for (int i = 0; i < kBf16MrMaxStreams; ++i) {
-        Bf16MrSplitKSlot& slot = s_slots[dev][i];
-        if (slot.valid && slot.stream == stream) {
-            *out_buf = slot.buf;
-            if (out_tickets) *out_tickets = slot.tickets;
-            return true;
+    if (out_tickets) {
+        static std::mutex s_tkt_mu;
+        static es_internal::EsStreamBufSlot s_tkt_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+        static es_internal::EsRetiredBuf* s_tkt_retired[es_internal::kEsMaxDevices] = {};
+        uint32_t* tickets = es_internal::es_get_stream_buf_slot<uint32_t>(
+            s_tkt_slots, s_tkt_retired, s_tkt_mu, nullptr, 0, kBf16MrSplitKMaxTiles, true, stream);
+        if (!tickets) {
+            fprintf(stderr, "[gemv_dense] bf16_mr split-K tickets slot unavailable\n");
+            return false;
         }
-        if (!slot.valid && free_idx < 0) free_idx = i;
+        *out_tickets = tickets;
     }
-    if (free_idx < 0) {
-        fprintf(stderr, "[gemv_dense] bf16_mr split-K stream slot table full (max=%d, dev=%d)\n",
-                kBf16MrMaxStreams, dev);
-        return false;
-    }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    err = cudaStreamIsCapturing(stream, &cap);
-    if (err != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-        if (err != cudaSuccess) (void)cudaGetLastError();
-        fprintf(stderr, "[gemv_dense] refusing bf16_mr split-K cudaMalloc during capture (dev=%d, status=%d, err=%s)\n",
-                dev, (int)cap, cudaGetErrorString(err));
-        return false;
-    }
-    float* buf = nullptr;
-    uint32_t* tickets = nullptr;
-    const size_t buf_bytes = kBf16MrSplitKCap * sizeof(float);
-    const size_t tkt_bytes = kBf16MrSplitKMaxTiles * sizeof(uint32_t);
-    err = cudaMalloc(&buf, buf_bytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        fprintf(stderr, "[gemv_dense] cudaMalloc(bf16_mr_splitk_buf, %zu) failed: %s\n",
-                buf_bytes, cudaGetErrorString(err));
-        return false;
-    }
-    err = cudaMalloc(&tickets, tkt_bytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        cudaFree(buf);
-        fprintf(stderr, "[gemv_dense] cudaMalloc(bf16_mr_splitk_tickets, %zu) failed: %s\n",
-                tkt_bytes, cudaGetErrorString(err));
-        return false;
-    }
-    err = cudaMemsetAsync(tickets, 0, tkt_bytes, stream);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        cudaFree(tickets);
-        cudaFree(buf);
-        fprintf(stderr, "[gemv_dense] cudaMemsetAsync(bf16_mr_splitk_tickets) failed: %s\n",
-                cudaGetErrorString(err));
-        return false;
-    }
-    s_slots[dev][free_idx] = {stream, buf, tickets, true};
     *out_buf = buf;
-    if (out_tickets) *out_tickets = tickets;
     return true;
 }
 
@@ -107,6 +57,7 @@ static int choose_bf16_mr_split_k(
     int32_t n_tiles, int32_t rows, int32_t k_dim, size_t elems_per_split,
     cudaStream_t stream, float** out_buf, uint32_t** out_tickets = nullptr)
 {
+    (void)rows;
     *out_buf = nullptr;
     if (out_tickets) *out_tickets = nullptr;
     const int num_sms = get_device_sm_count();
@@ -701,7 +652,9 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
                     const float u2 = lut[(wu4 >> 16) & 0xffu];
                     const float u3 = lut[(wu4 >> 24) & 0xffu];
                     const int k_off = i << 2;
-                    for (int r = 0; r < r_cnt; ++r) {
+                    #pragma unroll
+                    for (int r = 0; r < 16; ++r) {
+                        if (r >= r_cnt) break;
                         const __nv_bfloat16* xr = x_bf16 + (size_t)(r_base + r) * (size_t)k_dim + k_off;
                         const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr));
                         const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + 2));
@@ -719,7 +672,9 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
                 for (int k = lane; k < k_dim; k += 32) {
                     const float gv = lut[(k == lane) ? wg_pre : wg_row[k]];
                     const float uv = lut[(k == lane) ? wu_pre : wu_row[k]];
-                    for (int r = 0; r < r_cnt; ++r) {
+                    #pragma unroll
+                    for (int r = 0; r < 16; ++r) {
+                        if (r >= r_cnt) break;
                         const float xv = __bfloat162float(x_bf16[(size_t)(r_base + r) * (size_t)k_dim + k]);
                         acc_g[r] = fmaf(xv, gv, acc_g[r]);
                         acc_u[r] = fmaf(xv, uv, acc_u[r]);
@@ -727,7 +682,9 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
                 }
             }
 
-            for (int r = 0; r < r_cnt; ++r) {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r >= r_cnt) break;
                 float gv = acc_g[r];
                 float uv = acc_u[r];
                 #pragma unroll
@@ -750,7 +707,7 @@ void gemv_dense_bf16_fp8_gate_up_swiglu_kernel(
 }
 
 template <bool kInt8>
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 4)
 void gemv_dense_bf16_fp8_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
     const uint8_t* __restrict__ w_fp8,
@@ -791,11 +748,11 @@ void gemv_dense_bf16_fp8_kernel(
     es_internal::es_pdl_wait();
 
     if (n < n_dim) {
-        for (int r_base = 0; r_base < rows; r_base += 16) {
-            const int r_cnt = (rows - r_base < 16) ? (rows - r_base) : 16;
-            float acc[16];
+        for (int r_base = 0; r_base < rows; r_base += 8) {
+            const int r_cnt = (rows - r_base < 8) ? (rows - r_base) : 8;
+            float acc[8];
             #pragma unroll
-            for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+            for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
 
             if (vec4) {
                 const uint32_t* w4_ptr = reinterpret_cast<const uint32_t*>(w_row);
@@ -807,7 +764,9 @@ void gemv_dense_bf16_fp8_kernel(
                     const float w2 = lut[(w4 >> 16) & 0xffu];
                     const float w3 = lut[(w4 >> 24) & 0xffu];
                     const int k_off = i << 2;
-                    for (int r = 0; r < r_cnt; ++r) {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (r >= r_cnt) break;
                         const __nv_bfloat16* xr = x_bf16 + (size_t)(r_base + r) * (size_t)k_dim + k_off;
                         const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr));
                         const float2 x23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + 2));
@@ -820,14 +779,18 @@ void gemv_dense_bf16_fp8_kernel(
             } else {
                 for (int k = lane; k < k_dim; k += 32) {
                     const float wv = lut[(k == lane) ? w_pre : w_row[k]];
-                    for (int r = 0; r < r_cnt; ++r) {
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (r >= r_cnt) break;
                         const float xv = __bfloat162float(x_bf16[(size_t)(r_base + r) * (size_t)k_dim + k]);
                         acc[r] = fmaf(xv, wv, acc[r]);
                     }
                 }
             }
 
-            for (int r = 0; r < r_cnt; ++r) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r >= r_cnt) break;
                 float sum = acc[r];
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
@@ -939,7 +902,7 @@ es_status_t es_gemv_dense(
     }
 
     if (rows == 1 && n_dim <= (int32_t)es_internal::DENSE_SPLITK_MAX_N && k_dim >= 1024) {
-        float* d_sk_buf = es_internal::get_dense_splitk_f32();
+        float* d_sk_buf = es_internal::get_dense_splitk_f32_stream(cu_stream);
         if (d_sk_buf) {
             dim3 sk_block(32, 4, 1);
             dim3 sk_grid((unsigned)((n_dim + 3) / 4), (unsigned)es_internal::DENSE_SPLITK_K, 1);

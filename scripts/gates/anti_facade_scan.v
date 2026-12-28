@@ -1,7 +1,8 @@
 // anti_facade_scan.v — Compiled scanner for scripts/gates/anti_facade_gate.sh.
-// Implements all six anti-facade checks with no external text-scan utilities.
+// Implements anti-facade checks 1-7, 10-14, and 15a-15d with no external text-scan utilities.
 // Module main is split across sibling files anti_facade_scan_lex.v,
-// anti_facade_scan_cuda.v, and anti_facade_scan_checks.v.
+// anti_facade_scan_cuda.v, anti_facade_scan_checks.v, anti_facade_scan_extra_checks.v,
+// and anti_facade_scan_c15.v.
 module main
 
 import os
@@ -108,6 +109,15 @@ fn main() {
 	mut c5 := []string{}
 	mut c6 := []string{}
 	mut c7 := []string{}
+	mut c10 := []string{}
+	mut c11 := []string{}
+	mut c12 := []string{}
+	mut c13 := []string{}
+	mut c14 := []string{}
+	mut c15a := []string{}
+	mut c15b := []string{}
+	mut c15c := []string{}
+	mut c15d := []string{}
 	if files.len > 0 {
 		scanned := load_scanned_files(files, root)
 		check_shadow_wiring(scanned, mut c1)
@@ -119,6 +129,17 @@ fn main() {
 		check_dry_run_facade(scanned, mut c6)
 		check_nil_pointer_dispatch_facade(scanned, mut c7)
 		c7.sort()
+		check_discarded_dummy_args(scanned, mut c10)
+		check_write_only_all_fields(scanned, mut c11)
+		c11.sort()
+		check_unassigned_gating_fields(scanned, mut c12)
+		c12.sort()
+		check_encode_decode_self_roundtrip(scanned, mut c13)
+		check_tautological_const_facades(scanned, mut c14)
+		check_literal_array_discard_15a(scanned, mut c15a)
+		check_throwaway_new_local_15b(scanned, mut c15b)
+		check_env_probe_vector_block_15c(scanned, mut c15c)
+		check_unreachable_dry_run_15d(scanned, mut c15d)
 	}
 	println('=== anti_facade_gate.sh ===')
 	println('root: ${root} (files=${files.len})')
@@ -129,6 +150,15 @@ fn main() {
 	println('check5_write_only_last_fields: ${c5.len}')
 	println('check6_dry_run_facade: ${c6.len}')
 	println('check7_nil_pointer_dispatch_facade: ${c7.len}')
+	println('check10_discarded_dummy_literal_args: ${c10.len}')
+	println('check11_write_only_struct_fields: ${c11.len}')
+	println('check12_unassigned_gating_fields: ${c12.len}')
+	println('check13_encode_decode_self_roundtrip: ${c13.len}')
+	println('check14_tautological_const_facades: ${c14.len}')
+	println('check15a_literal_array_discard: ${c15a.len}')
+	println('check15b_throwaway_new_local: ${c15b.len}')
+	println('check15c_env_probe_vector_block: ${c15c.len}')
+	println('check15d_unreachable_dry_run: ${c15d.len}')
 	mut failed := false
 	if c1.len > 0 {
 		eprintln('[FAIL] CHECK 1 (shadow-state wiring facade):')
@@ -175,6 +205,69 @@ fn main() {
 	if c7.len > 0 {
 		eprintln('[FAIL] CHECK 7 (nil-pointer dispatch facade: _ = dispatch_* with 0 device-pointer assignments):')
 		for h in c7 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c10.len > 0 {
+		eprintln('[FAIL] CHECK 10 (discarded-return call with bare literal dummy args):')
+		for h in c10 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c11.len > 0 {
+		eprintln('[FAIL] CHECK 11 (generalized write-only struct fields):')
+		for h in c11 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c12.len > 0 {
+		eprintln('[FAIL] CHECK 12 (unassigned gating field guarding new_*/register_*/open_*):')
+		for h in c12 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c13.len > 0 {
+		eprintln('[FAIL] CHECK 13 (encode_* immediately fed into discarded decode_* self-round-trip):')
+		for h in c13 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c14.len > 0 {
+		eprintln('[FAIL] CHECK 14 (tautological self-checks / constant-arg normalize_* facades):')
+		for h in c14 {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c15a.len > 0 {
+		eprintln('[FAIL] CHECK 15a (numeric literal array call discarded / note-only / non-escaping):')
+		for h in c15a {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c15b.len > 0 {
+		eprintln('[FAIL] CHECK 15b (throwaway mut x := new_*(...) dropped after method calls):')
+		for h in c15b {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c15c.len > 0 {
+		eprintln('[FAIL] CHECK 15c (ES_*_CHECK/_SELFTEST/_PROBE literal vector block feeding notes/eprintln):')
+		for h in c15c {
+			eprintln(h)
+		}
+		failed = true
+	}
+	if c15d.len > 0 {
+		eprintln('[FAIL] CHECK 15d (structurally unreachable nested dry_run condition):')
+		for h in c15d {
 			eprintln(h)
 		}
 		failed = true

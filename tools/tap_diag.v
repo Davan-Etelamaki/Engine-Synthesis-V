@@ -65,9 +65,18 @@ fn main() {
 	hidden := if args.len > 4 { args[4].int() } else { 1024 }
 	eps := if args.len > 5 { args[5].f64() } else { 1e-6 }
 	nrows := if args.len > 6 { args[6].int() } else { 8 }
-	hp := load_u16(args[1]) or { println('read hp: $err'); exit(2) }
-	hi := load_u16(args[2]) or { println('read hi: $err'); exit(2) }
-	w16 := load_u16(args[3]) or { println('read w: $err'); exit(2) }
+	hp := load_u16(args[1]) or {
+		println('read hp: $err')
+		exit(2)
+	}
+	hi := load_u16(args[2]) or {
+		println('read hi: $err')
+		exit(2)
+	}
+	w16 := load_u16(args[3]) or {
+		println('read w: $err')
+		exit(2)
+	}
 	mut w := []f64{len: w16.len}
 	for i := 0; i < w16.len; i += 1 {
 		w[i] = f16dec(w16[i])

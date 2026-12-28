@@ -20,7 +20,7 @@ fn test_dispatch_registered_drafter_fields() {
 		accept_ema:    0.8
 	})
 	tc := new_smart_tree_controller(true)
-	res := reg.dispatch_registered_drafter(&tc, 10.0, true, DrafterDispatchConfig{
+	res := reg.dispatch_registered_drafter(&tc, 10.0, true, &DrafterDispatchConfig{
 		dfly2_cfg:           Dfly2CrossQsaConfig{
 			tap_layers:    [2, 4]
 			graph_buckets: [2, 4, 8]
@@ -370,7 +370,10 @@ fn test_run_recgen_draft_step() {
 
 fn test_run_coupled_verify_step() {
 	mut ring := new_mirrored_penalty_ring(16)
-	out := run_coupled_verify_step(mut ring, [f64(-0.1), -2.0], [f32(3.0), 0.0], f32(1.0), u64(7), u64(1), 1.1, 0.0, 0.0, [f64(0.7), 0.3], [f64(0.6), 0.4], 0.5, [u32(1), 2], [f64(0.9), 0.1], 0.5)
+	out := run_coupled_verify_step(mut ring, [f64(-0.1), -2.0], [f32(3.0), 0.0], f32(1.0), u64(7), u64(1), 1.1, 0.0, 0.0, [
+		f64(0.7),
+		0.3,
+	], [f64(0.6), 0.4], 0.5, [u32(1), 2], [f64(0.9), 0.1], 0.5)
 	assert out.tok_f64 >= 0 && out.tok_f64 < 2
 	assert out.tok_f32 >= 0 && out.tok_f32 < 2
 	assert out.rescue.rescued_len == 1
@@ -704,4 +707,37 @@ fn test_execute_pipeline_mode_all_branches_and_errors() {
 		DraftPipelineOutcome{}
 	}
 	assert err_seen
+}
+
+fn test_dispatch_registered_drafter_eagle3_feature_mix() {
+	reg := new_drafter_registry()
+	tc := new_smart_tree_controller(true)
+
+	// Empty/disabled hidden taps return empty slice.
+	empty_res := reg.dispatch_registered_drafter(&tc, 10.0, false, &DrafterDispatchConfig{})
+	assert empty_res.eagle3_fused_hidden.len == 0
+
+	// Partial hidden taps (missing high) also return empty slice.
+	partial_res := reg.dispatch_registered_drafter(&tc, 10.0, false, &DrafterDispatchConfig{
+		eagle3_tap_layers: [1, 8, 16]!
+		eagle3_hidden_low: [f32(1.0), 2.0]
+		eagle3_hidden_mid: [f32(3.0), 4.0]
+	})
+	assert partial_res.eagle3_fused_hidden.len == 0
+
+	// Populated 3-layer hidden inputs match analytical oracle 0.2*low + 0.3*mid + 0.5*high.
+	low := [f32(1.0), 2.0, -3.0, 4.0]
+	mid := [f32(2.0), -1.0, 5.0, 0.0]
+	high := [f32(4.0), 6.0, 2.0, -2.0]
+	res := reg.dispatch_registered_drafter(&tc, 10.0, false, &DrafterDispatchConfig{
+		eagle3_tap_layers:  [2, 12, 24]!
+		eagle3_hidden_low:  low
+		eagle3_hidden_mid:  mid
+		eagle3_hidden_high: high
+	})
+	assert res.eagle3_fused_hidden.len == low.len
+	for i := 0; i < low.len; i++ {
+		expected := f32(0.2) * low[i] + f32(0.3) * mid[i] + f32(0.5) * high[i]
+		assert math.abs(f64(res.eagle3_fused_hidden[i] - expected)) < 1e-6
+	}
 }

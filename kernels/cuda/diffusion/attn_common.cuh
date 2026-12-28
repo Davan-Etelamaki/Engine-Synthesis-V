@@ -103,7 +103,36 @@ __device__ __forceinline__ uint32_t attn_smem(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 __device__ __forceinline__ void attn_bar(int id, int cnt) {
-    asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(cnt) : "memory");
+    switch (id) {
+        case 1:
+            asm volatile("bar.sync 1, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 2:
+            asm volatile("bar.sync 2, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 3:
+            asm volatile("bar.sync 3, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 4:
+            asm volatile("bar.sync 4, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 5:
+            asm volatile("bar.sync 5, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 6:
+            asm volatile("bar.sync 6, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 7:
+            asm volatile("bar.sync 7, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        case 8:
+            asm volatile("bar.sync 8, %0;\n" :: "r"(cnt) : "memory");
+            break;
+        default:
+            // Fail closed on unknown barrier id instead of silent block-wide sync.
+            __trap();
+            break;
+    }
 }
 __device__ __forceinline__ void attn_cp_async16(void* sm, const void* gm, int n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -238,7 +267,10 @@ __device__ __forceinline__ void attn_fwht_128_shfl(float& x0, float& x1, float& 
         x3 = hi ? (o3 - x3) : (x3 + o3);
     }
     constexpr float kNorm = 0.08838834764831845f;
-    x0 *= kNorm; x1 *= kNorm; x2 *= kNorm; x3 *= kNorm;
+    x0 *= kNorm;
+    x1 *= kNorm;
+    x2 *= kNorm;
+    x3 *= kNorm;
 }
 
 __device__ __forceinline__ float attn_cons_max(float v, float* sh, int ctid) {

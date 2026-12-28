@@ -3,10 +3,9 @@ module draft
 import contracts
 import encoding.binary
 import os
+import sync
 
 #include <sys/mman.h>
-
-fn C.msync(addr voidptr, len uint, flags i32) i32
 
 pub const gs_mmap_magic = 'GSMMAP01'
 pub const gs_mmap_header_bytes = 64
@@ -41,12 +40,13 @@ pub:
 	cap     int
 	is_file bool
 pub mut:
-	slots     []StoreSlot
-	epoch     u16 = 1
-	map_ptr   &u8 = unsafe { nil }
-	map_len   u64
-	fd        int = -1
-	inserts   u64
+	slots           []StoreSlot
+	epoch           u16 = 1
+	map_ptr         &u8 = unsafe { nil }
+	map_len         u64
+	fd              int         = -1
+	mu              &sync.Mutex = sync.new_mutex()
+	inserts         u64
 	gs_hits         u64 // retired by I-5 rider: mixed chain-token/lookup units; no longer written
 	gs_misses       u64 // per-lookup misses (unit unchanged)
 	gs_lookup_hits  u64 // per-lookup hits: hits/(hits+misses) is a true probability [0,1]
@@ -70,10 +70,10 @@ fn next_pow2_cap(cap int) int {
 pub fn new_mmap_store(path string, cap int) MmapStore {
 	valid_cap := next_pow2_cap(cap)
 	return MmapStore{
-		path: path
-		cap: valid_cap
+		path:    path
+		cap:     valid_cap
 		is_file: false
-		slots: []StoreSlot{len: valid_cap}
+		slots:   []StoreSlot{len: valid_cap}
 	}
 }
 
@@ -135,7 +135,7 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		f.close()
 		return error('corrupt GSMMAP01 mmap file ${path}: size ${existing_size} < expected ${total_bytes}')
 	}
-	ptr := unsafe { C.mmap(unsafe { nil }, uint(total_bytes), prot_read | prot_write, map_shared, fd, 0) }
+	ptr := unsafe { C.mmap(unsafe { nil }, total_bytes, prot_read | prot_write, map_shared, fd, 0) }
 	if ptr == voidptr(-1) || ptr == unsafe { nil } {
 		f.close()
 		return error('mmap failed on ${path}')
@@ -156,9 +156,9 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 	mut inserts := u64(0)
 	if existing_size == 0 || all_zero {
 		write_header(buf, cap, epoch, inserts)
-		C.msync(buf, uint(gs_mmap_header_bytes), ms_async)
+		C.msync(buf, u64(gs_mmap_header_bytes), ms_async)
 	} else if !magic_ok {
-		unsafe { C.munmap(buf, uint(total_bytes)) }
+		unsafe { C.munmap(buf, total_bytes) }
 		f.close()
 		return error('corrupt GSMMAP01 magic in ${path}')
 	} else {
@@ -170,7 +170,7 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		}
 		stored_cap := binary.little_endian_u64(tmp)
 		if stored_cap != u64(cap) {
-			unsafe { C.munmap(buf, uint(total_bytes)) }
+			unsafe { C.munmap(buf, total_bytes) }
 			f.close()
 			return error('corrupt GSMMAP01 capacity in ${path}: got ${stored_cap}, want ${cap}')
 		}
@@ -193,7 +193,7 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		}
 		stored_crc := binary.little_endian_u64(tmp)
 		if stored_crc != 0 && stored_crc != header_checksum(stored_cap, stored_ep) {
-			unsafe { C.munmap(buf, uint(total_bytes)) }
+			unsafe { C.munmap(buf, total_bytes) }
 			f.close()
 			return error('corrupt GSMMAP01 header checksum in ${path}')
 		}
@@ -202,29 +202,46 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		}
 	}
 	return MmapStore{
-		path: path
-		cap: cap
+		path:    path
+		cap:     cap
 		is_file: true
-		slots: []StoreSlot{}
-		epoch: epoch
+		slots:   []StoreSlot{}
+		epoch:   epoch
 		map_ptr: buf
 		map_len: total_bytes
-		fd: fd
+		fd:      fd
+		mu:      sync.new_mutex()
 		inserts: inserts
 	}
 }
 
-pub fn (mut s MmapStore) sync() {
+fn (mut s MmapStore) sync_unlocked() {
 	if s.is_file && s.map_ptr != unsafe { nil } {
 		write_header(s.map_ptr, s.cap, s.epoch, s.inserts)
-		C.msync(s.map_ptr, uint(s.map_len), ms_async)
+		C.msync(s.map_ptr, s.map_len, ms_async)
 	}
 }
 
+pub fn (mut s MmapStore) sync() {
+	if s.mu != unsafe { nil } {
+		s.mu.lock()
+		defer {
+			s.mu.unlock()
+		}
+	}
+	s.sync_unlocked()
+}
+
 pub fn (mut s MmapStore) close() {
+	if s.mu != unsafe { nil } {
+		s.mu.lock()
+		defer {
+			s.mu.unlock()
+		}
+	}
 	if s.is_file && s.map_ptr != unsafe { nil } {
-		s.sync()
-		unsafe { C.munmap(s.map_ptr, uint(s.map_len)) }
+		s.sync_unlocked()
+		unsafe { C.munmap(s.map_ptr, s.map_len) }
 		s.map_ptr = unsafe { nil }
 	}
 	if s.fd >= 0 {
@@ -238,18 +255,21 @@ fn (s &MmapStore) read_slot(idx int) StoreSlot {
 		return s.slots[idx]
 	}
 	off := u64(gs_mmap_header_bytes) + u64(idx) * u64(gs_mmap_slot_bytes)
+	if s.map_ptr == unsafe { nil } || off + u64(gs_mmap_slot_bytes) > s.map_len {
+		return StoreSlot{}
+	}
 	unsafe {
 		p := s.map_ptr + off
-		key := u64(p[0]) | (u64(p[1]) << 8) | (u64(p[2]) << 16) | (u64(p[3]) << 24)
-			| (u64(p[4]) << 32) | (u64(p[5]) << 40) | (u64(p[6]) << 48) | (u64(p[7]) << 56)
+		key := u64(p[0]) | (u64(p[1]) << 8) | (u64(p[2]) << 16) | (u64(p[3]) << 24) |
+			(u64(p[4]) << 32) | (u64(p[5]) << 40) | (u64(p[6]) << 48) | (u64(p[7]) << 56)
 		next_tok := u32(p[8]) | (u32(p[9]) << 8) | (u32(p[10]) << 16) | (u32(p[11]) << 24)
 		count := u16(p[12]) | (u16(p[13]) << 8)
 		age := u16(p[14]) | (u16(p[15]) << 8)
 		return StoreSlot{
-			key: key
+			key:      key
 			next_tok: next_tok
-			count: count
-			age: age
+			count:    count
+			age:      age
 		}
 	}
 }
@@ -317,10 +337,10 @@ pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 		cur := s.read_slot(idx)
 		if cur.key == 0 {
 			s.write_slot(idx, StoreSlot{
-				key: key
+				key:      key
 				next_tok: next_tok
-				count: 1
-				age: s.epoch
+				count:    1
+				age:      s.epoch
 			})
 			s.inserts++
 			return
@@ -329,25 +349,25 @@ pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 			if cur.next_tok == next_tok {
 				cnt := if cur.count < 65535 { u16(cur.count + 1) } else { cur.count }
 				s.write_slot(idx, StoreSlot{
-					key: key
+					key:      key
 					next_tok: next_tok
-					count: cnt
-					age: s.epoch
+					count:    cnt
+					age:      s.epoch
 				})
 			} else if cur.count > 1 {
 				// Boyer-Moore majority vote: decrement count on conflict without immediately overwriting.
 				s.write_slot(idx, StoreSlot{
-					key: key
+					key:      key
 					next_tok: cur.next_tok
-					count: u16(cur.count - 1)
-					age: cur.age
+					count:    u16(cur.count - 1)
+					age:      cur.age
 				})
 			} else {
 				s.write_slot(idx, StoreSlot{
-					key: key
+					key:      key
 					next_tok: next_tok
-					count: 1
-					age: s.epoch
+					count:    1
+					age:      s.epoch
 				})
 			}
 			s.inserts++
@@ -360,10 +380,10 @@ pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 		}
 	}
 	s.write_slot(victim, StoreSlot{
-		key: key
+		key:      key
 		next_tok: next_tok
-		count: 1
-		age: s.epoch
+		count:    1
+		age:      s.epoch
 	})
 	s.inserts++
 }
@@ -495,7 +515,13 @@ pub fn effective_replay_cap(base_r int, hybrid_h int, n_replay_rows int, total_r
 		return base_r
 	}
 	clamped_r := if base_r > 4096 { 4096 } else { base_r }
-	clamped_h := if hybrid_h < 1 { 1 } else if hybrid_h > clamped_r { clamped_r } else { hybrid_h }
+	clamped_h := if hybrid_h < 1 {
+		1
+	} else if hybrid_h > clamped_r {
+		clamped_r
+	} else {
+		hybrid_h
+	}
 	clamped_tot := if total_rows > 1024 { 1024 } else { total_rows }
 	return contracts.effective_replay_cap_bound(clamped_r, clamped_h, n_replay_rows, clamped_tot, batch_cap_on)
 }

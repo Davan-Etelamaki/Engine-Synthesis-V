@@ -482,12 +482,11 @@ static T* gemv_get_symbol_or_alloc_stream(
         (void)cudaGetLastError();
         return nullptr;
     }
-    if (zero_init && cudaMemsetAsync(p, 0, bytes, s) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFree(p);
-        return nullptr;
-    }
 
+    // Defer zero-init until winning the slot under tbl.mu so losing allocations
+    // are never queued on `s` before cudaFree(unused_p), and concurrent callers
+    // cannot observe a published slot before zero-init is queued.
+    cudaError_t memset_err = cudaSuccess;
     void* result = nullptr;
     void* unused_p = nullptr;
     {
@@ -514,11 +513,23 @@ static T* gemv_get_symbol_or_alloc_stream(
                 tbl.slots[dev][free_idx] = {s, sym_addr, true, false};
                 result = sym_addr;
                 unused_p = p;
+            } else if (zero_init && gemv_stream_is_capturing(s)) {
+                unused_p = p;
             } else {
-                tbl.slots[dev][free_idx] = {s, p, true, true};
-                result = p;
+                if (zero_init) {
+                    memset_err = cudaMemsetAsync(p, 0, bytes, s);
+                }
+                if (memset_err != cudaSuccess) {
+                    unused_p = p;
+                } else {
+                    tbl.slots[dev][free_idx] = {s, p, true, true};
+                    result = p;
+                }
             }
         }
+    }
+    if (memset_err != cudaSuccess) {
+        (void)cudaGetLastError();
     }
     if (unused_p && cudaFree(unused_p) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -1127,13 +1138,11 @@ bool get_wide_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_t** d
         (void)cudaFree(p);
         return false;
     }
-    if (cudaMemsetAsync(d, 0, (size_t)WIDE_SPLITK_DONE_CAP * sizeof(int32_t), stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFree(d);
-        (void)cudaFree(p);
-        return false;
-    }
 
+    // Defer zero-init until winning the slot under tbl.mu so losing allocations
+    // are never queued on `stream` before cudaFree(d), and concurrent callers
+    // cannot observe a published slot before zero-init is queued.
+    cudaError_t memset_err = cudaSuccess;
     bool ok = false;
     bool free_new = false;
     {
@@ -1164,13 +1173,24 @@ bool get_wide_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_t** d
                 *done_out = sym_d;
                 ok = true;
                 free_new = true;
+            } else if (gemv_stream_is_capturing(stream)) {
+                free_new = true;
             } else {
-                tbl.slots[dev][free_idx] = {stream, p, d, true, true};
-                *partials_out = p;
-                *done_out = d;
-                ok = true;
+                memset_err = cudaMemsetAsync(
+                    d, 0, (size_t)WIDE_SPLITK_DONE_CAP * sizeof(int32_t), stream);
+                if (memset_err != cudaSuccess) {
+                    free_new = true;
+                } else {
+                    tbl.slots[dev][free_idx] = {stream, p, d, true, true};
+                    *partials_out = p;
+                    *done_out = d;
+                    ok = true;
+                }
             }
         }
+    }
+    if (memset_err != cudaSuccess) {
+        (void)cudaGetLastError();
     }
     if (free_new) {
         if (cudaFree(d) != cudaSuccess) (void)cudaGetLastError();

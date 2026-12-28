@@ -1,6 +1,8 @@
 module substrate
 
 import math
+import sync
+import sync.stdatomic
 
 #include <errno.h>
 #include <stdlib.h>
@@ -19,6 +21,8 @@ const ple_max_cache_slots = 1 << 24
 const ple_smooth_step_gamma = f64(3.5)
 
 // Direct-mapped Knuth-hashed FP32 hot-row cache backed by off-GC C.malloc memory.
+// Per-slot atomic seqlock guarantees lock-free readers never observe torn rows,
+// while write_mu serializes concurrent writers cleanly.
 // Handle-owning struct: always allocated and passed by reference (&PleHotRowCache).
 pub struct PleHotRowCache {
 pub:
@@ -26,10 +30,12 @@ pub:
 	row_dim   int
 	shift     u32
 mut:
-	keys   &u64 = unsafe { nil }
-	values &f32 = unsafe { nil }
-	hits   u64
-	misses u64
+	keys     &u64 = unsafe { nil }
+	values   &f32 = unsafe { nil }
+	seqs     &i64 = unsafe { nil }
+	write_mu sync.Mutex
+	hits     i64
+	misses   i64
 }
 
 fn next_pow2_slots(n int) int {
@@ -83,10 +89,20 @@ pub fn new_ple_hot_row_cache(min_slots int, row_dim int) !&PleHotRowCache {
 		unsafe { C.free(keys_raw) }
 		return error('ple_hot_row_cache: C.malloc failed for values (${val_bytes} B)')
 	}
+	seqs_raw := unsafe { C.malloc(keys_bytes) }
+	if seqs_raw == unsafe { nil } {
+		unsafe {
+			C.free(vals_raw)
+			C.free(keys_raw)
+		}
+		return error('ple_hot_row_cache: C.malloc failed for seqs (${keys_bytes} B)')
+	}
 	keys_ptr := unsafe { &u64(keys_raw) }
+	seqs_ptr := unsafe { &i64(seqs_raw) }
 	for i := 0; i < slots; i++ {
 		unsafe {
 			keys_ptr[i] = ple_hot_row_empty_key
+			seqs_ptr[i] = 0
 		}
 	}
 	return &PleHotRowCache{
@@ -95,6 +111,7 @@ pub fn new_ple_hot_row_cache(min_slots int, row_dim int) !&PleHotRowCache {
 		shift:     shift
 		keys:      keys_ptr
 		values:    unsafe { &f32(vals_raw) }
+		seqs:      seqs_ptr
 	}
 }
 
@@ -107,46 +124,82 @@ pub fn (c &PleHotRowCache) slot_index(row_id u64) int {
 	return int(hashed >> c.shift)
 }
 
-// Zero-lock direct-mapped lookup into caller-supplied FP32 buffer.
+// Lock-free seqlock-protected direct-mapped lookup into caller-supplied FP32 buffer.
+// Retries if a concurrent writer modifies the slot so readers never observe torn rows.
 pub fn (mut c PleHotRowCache) lookup(row_id u64, mut out []f32) bool {
-	if c.keys == unsafe { nil } || c.values == unsafe { nil } || row_id == ple_hot_row_empty_key
-		|| out.len < c.row_dim || c.num_slots <= 0 {
-		c.misses++
+	if c.keys == unsafe { nil } || c.values == unsafe { nil } || c.seqs == unsafe { nil }
+		|| row_id == ple_hot_row_empty_key || out.len < c.row_dim || c.num_slots <= 0 {
+		stdatomic.add_i64(&c.misses, 1)
 		return false
 	}
 	slot := c.slot_index(row_id)
-	if unsafe { c.keys[slot] } != row_id {
-		c.misses++
-		return false
-	}
 	elem_off := u64(slot) * u64(c.row_dim)
-	unsafe {
-		C.memcpy(out.data, &c.values[elem_off], u64(c.row_dim) * u64(4))
+	row_bytes := u64(c.row_dim) * u64(4)
+	for _ in 0 .. 16 {
+		s1 := stdatomic.load_i64(unsafe { &c.seqs[slot] })
+		if (s1 & 1) != 0 {
+			continue
+		}
+		k := unsafe { c.keys[slot] }
+		if k != row_id {
+			s2 := stdatomic.load_i64(unsafe { &c.seqs[slot] })
+			if s1 == s2 {
+				stdatomic.add_i64(&c.misses, 1)
+				return false
+			}
+			continue
+		}
+		unsafe {
+			C.memcpy(out.data, &c.values[elem_off], row_bytes)
+		}
+		s2 := stdatomic.load_i64(unsafe { &c.seqs[slot] })
+		if s1 == s2 {
+			stdatomic.add_i64(&c.hits, 1)
+			return true
+		}
 	}
-	c.hits++
-	return true
+	stdatomic.add_i64(&c.misses, 1)
+	return false
 }
 
-// Insert or overwrite a row in the direct-mapped FP32 hot-row cache.
+// Insert or overwrite a row in the direct-mapped FP32 hot-row cache under
+// write_mu with per-slot atomic seqlock bracketing (odd during write, even on commit).
 pub fn (mut c PleHotRowCache) insert(row_id u64, row []f32) bool {
-	if c.keys == unsafe { nil } || c.values == unsafe { nil } || row_id == ple_hot_row_empty_key
-		|| row.len != c.row_dim || c.num_slots <= 0 {
+	if c.keys == unsafe { nil } || c.values == unsafe { nil } || c.seqs == unsafe { nil }
+		|| row_id == ple_hot_row_empty_key || row.len != c.row_dim || c.num_slots <= 0 {
 		return false
 	}
 	slot := c.slot_index(row_id)
 	elem_off := u64(slot) * u64(c.row_dim)
+	row_bytes := u64(c.row_dim) * u64(4)
+	c.write_mu.@lock()
+	defer {
+		c.write_mu.unlock()
+	}
+	if c.keys == unsafe { nil } || c.values == unsafe { nil } || c.seqs == unsafe { nil } {
+		return false
+	}
+	seq := stdatomic.load_i64(unsafe { &c.seqs[slot] })
+	stdatomic.store_i64(unsafe { &c.seqs[slot] }, seq + 1)
 	unsafe {
-		C.memcpy(&c.values[elem_off], row.data, u64(c.row_dim) * u64(4))
+		C.memcpy(&c.values[elem_off], row.data, row_bytes)
 		c.keys[slot] = row_id
 	}
+	stdatomic.store_i64(unsafe { &c.seqs[slot] }, seq + 2)
 	return true
 }
 
 pub fn (c &PleHotRowCache) stats() (u64, u64) {
-	return c.hits, c.misses
+	return u64(stdatomic.load_i64(&c.hits)), u64(stdatomic.load_i64(&c.misses))
 }
 
+// free releases all off-GC cache buffers. Callers must ensure all lock-free
+// concurrent lookup() readers have quiesced before invoking free().
 pub fn (mut c PleHotRowCache) free() {
+	c.write_mu.@lock()
+	defer {
+		c.write_mu.unlock()
+	}
 	if c.keys != unsafe { nil } {
 		unsafe { C.free(c.keys) }
 		c.keys = unsafe { nil }
@@ -154,6 +207,10 @@ pub fn (mut c PleHotRowCache) free() {
 	if c.values != unsafe { nil } {
 		unsafe { C.free(c.values) }
 		c.values = unsafe { nil }
+	}
+	if c.seqs != unsafe { nil } {
+		unsafe { C.free(c.seqs) }
+		c.seqs = unsafe { nil }
 	}
 }
 

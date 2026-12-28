@@ -10,7 +10,7 @@ import kv
 import math
 import net.http
 
-fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn layers_format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
 	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
@@ -200,7 +200,7 @@ fn test_layers_svg_sanitizer_xss_ssrf_xxe_and_plan_roundtrip() {
 
 	bad_svg_esc := '<svg><script>alert(1)</script></svg>'
 	good_svg_esc := '<svg viewBox=\\"0 0 100 100\\"><circle cx=\\"50\\" cy=\\"50\\" r=\\"20\\" fill=\\"#ff0000\\"/></svg>'
-	resp := format_prompt_assist_response_ex('plan_edit',
+	resp := layers_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"img2img","prompt":"layered scene","mask_shapes":[{"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.25,"ry":0.3}],"layers":[{"kind":"svg","name":"bad","svg":"${bad_svg_esc}"},{"kind":"svg","name":"dot","svg":"${good_svg_esc}"}]}',
 		'base', '', ctx, PromptAssistReviewCtx{})
 	rm := (json2.decode[json2.Any](resp) or { panic(err) }).as_map()
@@ -217,7 +217,7 @@ fn test_layers_svg_sanitizer_xss_ssrf_xxe_and_plan_roundtrip() {
 		...ctx
 		has_mask: true
 	}
-	resp_masked := format_prompt_assist_response_ex('plan_edit',
+	resp_masked := layers_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"x","mask_shapes":[{"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.25,"ry":0.3}]}',
 		'base', '', mask_ctx, PromptAssistReviewCtx{})
 	rm_masked := (json2.decode[json2.Any](resp_masked) or { panic(err) }).as_map()
@@ -282,7 +282,7 @@ fn test_p0_truncated_json_repair_inference_pruning_and_skip_diffusion() {
 	assert pruned.regions.len == 1 && pruned.regions[0].label == 'jacket'
 
 	// 4. skip_diffusion round-trips and art-director rules forbid meta-jargon & require minified JSON.
-	r_sd := format_prompt_assist_response_ex('plan_edit',
+	r_sd := layers_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"composite","skip_diffusion":true,"prompt":"sharp crimson emblem over blue denim","layers":[{"text":"VIP","x":0.2,"y":0.2}]}',
 		'base', '', ctx, PromptAssistReviewCtx{})
 	msd := (json2.decode[json2.Any](r_sd) or { panic(err) }).as_map()
@@ -364,7 +364,7 @@ fn test_lock_free_catalog_snapshot_interrupt_epoch_svg_xmlns_and_review_parity()
 
 	// 4. review_edit with comp_ops.len > 0 and no prompt/regions does NOT force satisfied=true.
 	ctx := resolve_prompt_assist_model_context('snap_xl', 'sdxl', false, [], [])
-	rev_out := format_prompt_assist_response_ex('review_edit',
+	rev_out := layers_format_prompt_assist_response_ex('review_edit',
 		'{"layers":[{"name":"badge","svg_markup":"<svg viewBox=\\"0 0 10 10\\"><rect width=\\"5\\" height=\\"5\\"/></svg>"}]}',
 		'', '', ctx, PromptAssistReviewCtx{
 			pass_index: 1
@@ -493,7 +493,7 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 	}
 
 	// 4. review_edit with editor_ops.len > 0 and no prompt/regions keeps satisfied=false; repair accepts editor_ops.
-	rev_out := format_prompt_assist_response_ex('review_edit',
+	rev_out := layers_format_prompt_assist_response_ex('review_edit',
 		'{"skip_diffusion":true,"editor_ops":[{"op":"tone.auto_balance","target":"\$last"}]}', '',
 		'', ctx, rev)
 	rm := (json2.decode[json2.Any](rev_out) or { panic(err) }).as_map()

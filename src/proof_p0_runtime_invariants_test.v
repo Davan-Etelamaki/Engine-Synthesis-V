@@ -691,10 +691,10 @@ fn test_p0_d5_01_to_d5_04_graph_self_heal_l2_guard_and_wiring() {
 	}
 	evicted := runner.evict_other_graphs(k2)
 	assert evicted == 2
-	k1_after := runner.entries[k1.str_key()] or { panic('missing k1 entry') }
+	assert k1.str_key() !in runner.entries, 'evicted k1 must be deleted from runner.entries'
 	k2_after := runner.entries[k2.str_key()] or { panic('missing k2 entry') }
-	k3_after := runner.entries[k3.str_key()] or { panic('missing k3 entry') }
-	assert !k1_after.captured && k2_after.captured && !k3_after.captured
+	assert k3.str_key() !in runner.entries, 'evicted k3 must be deleted from runner.entries'
+	assert k2_after.captured
 	runner.invalidate_captured()
 	k2_entry := runner.entries[k2.str_key()] or { panic('missing k2 entry') }
 	assert !k2_entry.captured

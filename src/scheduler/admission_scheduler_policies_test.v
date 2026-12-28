@@ -3,8 +3,8 @@
 module scheduler
 
 import config
+import crypto.sha256
 import draft
-import encoding.base64
 import kv
 import os
 import storage
@@ -20,7 +20,6 @@ fn helper_sched_default_forward(inp ForwardVerifyInput) !ForwardVerifyOutput {
 		finished:       false
 	}
 }
-
 
 fn make_distinct_prompt(seed u32, length int) []u32 {
 	mut p := []u32{cap: length}
@@ -500,10 +499,11 @@ fn test_d8_01_overlap_scheduler_and_round_runner_invariants() {
 	sched.set_dry_run_accept_cap(0)
 	mut lp := new_owner_loop(&sched, .serial)
 	lp.start()
-	ch := lp.submit(SubmitReq{
+	ack := lp.submit_ack(SubmitReq{
 		prompt_tokens:  [u32(10), 11, 12, 13]
 		max_new_tokens: 4
 	}) or { panic('submit failed: ${err}') }
+	ch := ack.ch
 	for _ in 0 .. 100 {
 		_ = <-ch or { break }
 	}
@@ -532,7 +532,11 @@ fn test_d8_02_time_share_decode_debt_window_cap_and_coalescing() {
 
 	// Decode steps pay down debt and clamp to [-min(max_debt_ns, 20ms), +max_debt_ns].
 	ts.record_step(0, 1_000_000_000)
-	expected_neg_floor := if ts.max_debt_ns < i64(20_000_000) { -ts.max_debt_ns } else { i64(-20_000_000) }
+	expected_neg_floor := if ts.max_debt_ns < i64(20_000_000) {
+		-ts.max_debt_ns
+	} else {
+		i64(-20_000_000)
+	}
 	assert ts.decode_debt_ns == expected_neg_floor
 	assert ts.preemption_debt == 0
 	assert !ts.should_yield_prefill(2)
@@ -713,11 +717,12 @@ fn test_d8_04_priority_lanes_cancel_pruning_affinity_and_inline_control_jobs() {
 	mut lp := new_owner_loop(&sched, .serial)
 	lp.start()
 
-	ch := lp.submit(SubmitReq{
+	ack := lp.submit_ack(SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3, 4]
 		max_new_tokens: 16
 		priority:       .interactive
 	}) or { panic(err) }
+	ch := ack.ch
 
 	r_pf := lp.submit_control_job(ControlJob{
 		kind:          .prefill_prefix
@@ -913,8 +918,9 @@ fn test_d12_05_spec_dist_gate_split_failure_and_stalled_client() {
 	sa2.set_dry_run_accept_cap(0)
 	mut lp := new_owner_loop(&sa2, .serial)
 	lp.start()
-	_ = lp.submit(SubmitReq{ prompt_tokens: [u32(1), 2, 3], max_new_tokens: 320 }) or { panic(err) }
-	ch_ok := lp.submit(SubmitReq{ prompt_tokens: [u32(10), 20, 30], max_new_tokens: 12 }) or { panic(err) }
+	_ = lp.submit_ack(SubmitReq{ prompt_tokens: [u32(1), 2, 3], max_new_tokens: 320 }) or { panic(err) }
+	ack_ok := lp.submit_ack(SubmitReq{ prompt_tokens: [u32(10), 20, 30], max_new_tokens: 12 }) or { panic(err) }
+	ch_ok := ack_ok.ch
 	mut got := 0
 	for _ in 0 .. 500 {
 		fr := <-ch_ok or { break }
@@ -1285,7 +1291,15 @@ fn test_d9_06_residency_hot_swap_vram_conductor_and_default_hosts_hygiene() {
 	assets := os.read_file('src/server/admin_assets.v') or { panic(err) }
 	assert html.contains('id="tab-cluster"') && html.contains('id="d9_residency_panel"') && html.contains('id="d9_res_vram_btn"')
 	assert js.contains('renderD9Residency') && js.contains('/v1/vram') && js.contains('wireClusterControlPlane')
-	assert assets.contains(base64.encode_str(html)) && assets.contains(base64.encode_str(js))
+	html_sha := sha256.hexhash(html)
+	js_sha := sha256.hexhash(js)
+	assert !assets.contains('admin_html_b64') && !assets.contains('admin_js_b64')
+	assert assets.contains("const admin_html_embed = \$embed_file('../../web/admin.html')")
+	assert assets.contains("const admin_js_embed = \$embed_file('../../web/admin.js')")
+	assert assets.contains('// sha256(web/admin.html): ${html_sha}')
+	assert assets.contains('// sha256(web/admin.js): ${js_sha}')
+	assert assets.contains('pub fn admin_html() string {\n\treturn admin_html_embed.to_string()\n}')
+	assert assets.contains('pub fn admin_js() string {\n\treturn admin_js_embed.to_string()\n}')
 	assert validate_default_hosts_clean(ts_src)
 	assert validate_default_hosts_clean(js)
 	// Sabotage proof: validator MUST reject a hardcoded URL in DEFAULT_HOSTS.

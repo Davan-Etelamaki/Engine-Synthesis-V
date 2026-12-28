@@ -1,122 +1,12 @@
 #include "common/es_l2_hint.cuh"
+#include "common/es_stream_scratch.cuh"
 #include "gemv/gemv_wide_common.cuh"
 #include <atomic>
 #include <mutex>
 
 namespace {
 
-inline constexpr int32_t DRAFT_CTRL_START = 248044;
-inline constexpr int32_t DRAFT_CTRL_COUNT = 32;
-inline constexpr int32_t DRAFT_MAX_CTAS = 256;
-inline constexpr int32_t DRAFT_MAX_SUPP = 1024;
-inline constexpr int32_t DRAFT_SUPP_CTAS = 32;
-inline constexpr int32_t DRAFT_MAX_K = 8192;
-
-inline constexpr int32_t SCREEN_MAX_ROWS = 16;
-inline constexpr int32_t SCREEN_MAX_BLOCKS = 4096;
-inline constexpr int32_t SCREEN_RESCORE_CTAS = 188;
-
-inline constexpr int32_t kLmScreenMaxStreams = 16;
-
-struct LmScreenScratch {
-    bool assigned = false;
-    cudaStream_t stream = nullptr;
-    float* d_block_u = nullptr;      // [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
-    float* d_block_l = nullptr;      // [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
-    int32_t* d_surv_blocks = nullptr;// [SCREEN_MAX_ROWS * SCREEN_MAX_BLOCKS]
-    int32_t* d_num_surv = nullptr;   // [SCREEN_MAX_ROWS]
-    uint64_t* d_best_key = nullptr;  // [SCREEN_MAX_ROWS]
-    int32_t* d_done_cnt = nullptr;   // [SCREEN_MAX_ROWS]
-    int32_t* d_xq_e = nullptr;       // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 8)]
-    int32_t* d_xq_o = nullptr;       // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 8)]
-    float* d_xs = nullptr;           // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 128)]
-    float* d_sx2 = nullptr;          // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 128)]
-    int32_t* d_sx_q = nullptr;       // [SCREEN_MAX_ROWS * (DRAFT_MAX_K / 128)]
-    float* d_red_vals = nullptr;     // [DRAFT_MAX_CTAS + DRAFT_MAX_SUPP]
-    int32_t* d_red_idxs = nullptr;   // [DRAFT_MAX_CTAS + DRAFT_MAX_SUPP]
-    half* d_had_x = nullptr;         // [HAD_X_SCRATCH_CAP]
-};
-
-// Per-(device, stream) scratch slots. The full slot pool is prewarmed outside
-// capture on the first eager call, so any captured stream gets its own exclusive
-// prewarmed slot with zero capture-time cudaMalloc (no cross-stream/graph aliasing).
-struct LmScreenDevPool {
-    bool ready = false;
-    LmScreenScratch slots[kLmScreenMaxStreams];
-};
-
-static LmScreenDevPool s_screen_pool[16];
-static std::mutex s_screen_scratch_mu;
-
-static bool lm_screen_alloc_slot(LmScreenScratch& sc) {
-    const size_t blk_cap = (size_t)SCREEN_MAX_ROWS * (size_t)SCREEN_MAX_BLOCKS;
-    const size_t q_cap = (size_t)SCREEN_MAX_ROWS * (size_t)(DRAFT_MAX_K / 8);
-    const size_t g_cap = (size_t)SCREEN_MAX_ROWS * (size_t)(DRAFT_MAX_K / 128);
-    const size_t red_cap = (size_t)(DRAFT_MAX_CTAS + DRAFT_MAX_SUPP);
-    if (cudaMalloc(&sc.d_block_u, blk_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_block_l, blk_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_surv_blocks, blk_cap * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_num_surv, (size_t)SCREEN_MAX_ROWS * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_best_key, (size_t)SCREEN_MAX_ROWS * sizeof(uint64_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_done_cnt, (size_t)SCREEN_MAX_ROWS * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_xq_e, q_cap * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_xq_o, q_cap * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_xs, g_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_sx2, g_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_sx_q, g_cap * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_red_vals, red_cap * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.d_red_idxs, red_cap * sizeof(int32_t)) != cudaSuccess ||
-        cudaMalloc(&sc.d_had_x, es_internal::HAD_X_SCRATCH_CAP * sizeof(half)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        auto free_p = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        free_p(sc.d_block_u); free_p(sc.d_block_l); free_p(sc.d_surv_blocks);
-        free_p(sc.d_num_surv); free_p(sc.d_best_key); free_p(sc.d_done_cnt);
-        free_p(sc.d_xq_e); free_p(sc.d_xq_o); free_p(sc.d_xs); free_p(sc.d_sx2); free_p(sc.d_sx_q);
-        free_p(sc.d_red_vals); free_p(sc.d_red_idxs); free_p(sc.d_had_x);
-        return false;
-    }
-    return true;
-}
-
-static LmScreenScratch* get_lm_screen_scratch(cudaStream_t cu_stream) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    LmScreenDevPool& pool = s_screen_pool[dev];
-    std::lock_guard<std::mutex> lock(s_screen_scratch_mu);
-    if (!pool.ready) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return nullptr;
-        }
-        for (int i = 0; i < kLmScreenMaxStreams; ++i) {
-            if (!lm_screen_alloc_slot(pool.slots[i])) {
-                for (int j = 0; j < i; ++j) {
-                    LmScreenScratch& s = pool.slots[j];
-                    auto free_p = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-                    free_p(s.d_block_u); free_p(s.d_block_l); free_p(s.d_surv_blocks);
-                    free_p(s.d_num_surv); free_p(s.d_best_key); free_p(s.d_done_cnt);
-                    free_p(s.d_xq_e); free_p(s.d_xq_o); free_p(s.d_xs); free_p(s.d_sx2); free_p(s.d_sx_q);
-                    free_p(s.d_red_vals); free_p(s.d_red_idxs); free_p(s.d_had_x);
-                    s = LmScreenScratch{};
-                }
-                return nullptr;
-            }
-        }
-        pool.ready = true;
-    }
-    int free_idx = -1;
-    for (int i = 0; i < kLmScreenMaxStreams; ++i) {
-        if (pool.slots[i].assigned && pool.slots[i].stream == cu_stream) {
-            return &pool.slots[i];
-        }
-        if (!pool.slots[i].assigned && free_idx < 0) free_idx = i;
-    }
-    if (free_idx < 0) return nullptr;
-    pool.slots[free_idx].assigned = true;
-    pool.slots[free_idx].stream = cu_stream;
-    return &pool.slots[free_idx];
-}
+#include "gemv_lm_head_screen_helpers.cuh"
 
 }  // namespace
 
@@ -124,17 +14,9 @@ namespace es_internal {
 
 void release_lm_head_screen_stream(cudaStream_t s) {
     if (!s) return;
-    std::lock_guard<std::mutex> lock(s_screen_scratch_mu);
-    for (int dev = 0; dev < 16; ++dev) {
-        LmScreenDevPool& pool = s_screen_pool[dev];
-        if (!pool.ready) continue;
-        for (int i = 0; i < kLmScreenMaxStreams; ++i) {
-            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
-                pool.slots[i].assigned = false;
-                pool.slots[i].stream = nullptr;
-            }
-        }
-    }
+    int cur_dev = -1;
+    const bool have_dev = es_pin_cur_device(cur_dev);
+    lm_screen_on_release(have_dev ? cur_dev : -1, s);
 }
 
 }  // namespace es_internal
@@ -153,7 +35,7 @@ __device__ __forceinline__ void exl3_decode_128x128_to_smem(
     int32_t n_blk,
     int32_t n_dim,
     half sh_w[128][136],
-    uint32_t sh_tile[8][64])
+    uint32_t sh_tile[8][68])
 {
     constexpr int TILE_U32 = 8 * bits;
     constexpr float r_scale = 0.088388347648f;
@@ -363,7 +245,7 @@ void build_draft_lm_head_32k_exl3_kernel(
     int32_t cblk1)
 {
     __shared__ half sh_w[128][136];
-    __shared__ uint32_t sh_tile[8][64];
+    __shared__ uint32_t sh_tile[8][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     const int32_t bx = (int32_t)blockIdx.x;
     const int32_t k_blk = (int32_t)blockIdx.y;
@@ -592,8 +474,9 @@ void draft_supplement_block_exl3_score_kernel(
     int32_t k_dim, int32_t n_dim, float* __restrict__ out_vals, int32_t* __restrict__ out_idxs)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128], sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
+    __shared__ float sh_out[128];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     es_internal::es_pdl_wait();
     const int32_t num_blocks = d_num_supp_blocks ? d_num_supp_blocks[0] : 0;
@@ -653,7 +536,7 @@ void build_lm_head_screen_4bit_exl3_kernel(
     int32_t n_dim)
 {
     __shared__ half sh_w[128][136];
-    __shared__ uint32_t sh_tile[8][64];
+    __shared__ uint32_t sh_tile[8][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     const int32_t n_blk = (int32_t)blockIdx.x;
     const int32_t k_blk = (int32_t)blockIdx.y;
@@ -1080,7 +963,7 @@ void lm_head_screen_pass2_compact_kernel(
         for (int off = 4; off > 0; off >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, off));
         if (lane == 0) {
             sh_thresh = t;
-            sh_cnt = 0;
+            atomicExch(&sh_cnt, 0);
             d_best_key[r] = 0ull;
             d_done_cnt[r] = 0;
         }
@@ -1128,9 +1011,9 @@ void lm_head_screen_pass3_rescore_exl3_kernel(
     int32_t* __restrict__ d_out_tokens)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     es_internal::es_pdl_wait();
 

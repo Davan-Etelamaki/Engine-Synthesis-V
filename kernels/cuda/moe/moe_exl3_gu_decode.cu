@@ -516,7 +516,10 @@ void moe_exl3_gate_up_splitk_kernel(
                 #pragma unroll
                 for (int s_idx = 0; s_idx < SPLIT_K; ++s_idx) {
                     float4 p = __ldcg(reinterpret_cast<const float4*>(p_ptr));
-                    v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+                    v0 += p.x;
+                    v1 += p.y;
+                    v2 += p.z;
+                    v3 += p.w;
                     p_ptr += sk_stride;
                 }
             } else {
@@ -642,7 +645,10 @@ void moe_exl3_gate_up_splitk_finalize_kernel(
         #pragma unroll
         for (int sk = 0; sk < SPLIT_K; ++sk) {
             float4 p = *reinterpret_cast<const float4*>(p_ptr);
-            v0 += p.x; v1 += p.y; v2 += p.z; v3 += p.w;
+            v0 += p.x;
+            v1 += p.y;
+            v2 += p.z;
+            v3 += p.w;
             p_ptr += sk_stride;
         }
     } else {
@@ -795,8 +801,8 @@ void moe_exl3_gate_up_swiglu_kernel(
 
     __shared__ half2 sh_xg[CHUNK_K / 2];
     __shared__ half2 sh_xu[CHUNK_K / 2];
-    __shared__ float sh_red_g[WK][128];
-    __shared__ float sh_red_u[WK][128];
+    __shared__ float sh_red_g[WK][132]; // +4 pad (16B aligned) avoids bank conflicts
+    __shared__ float sh_red_u[WK][132]; // +4 pad (16B aligned) avoids bank conflicts
 
     if constexpr (bits == 0) {
         // Run gate then up K-loops sequentially sharing 16 accumulator registers to eliminate spills.
@@ -805,7 +811,7 @@ void moe_exl3_gate_up_swiglu_kernel(
             const half* p_suh = (p == 0) ? g_suh : u_suh;
             const int p_bpw = (p == 0) ? g_bpw : u_bpw;
             half2* sh_xp = (p == 0) ? sh_xg : sh_xu;
-            float (&sh_red_p)[WK][128] = (p == 0) ? sh_red_g : sh_red_u;
+            float (&sh_red_p)[WK][132] = (p == 0) ? sh_red_g : sh_red_u;
             float acc0[WNT] = {}, acc1[WNT] = {};
 
             for (int k0 = 0; k0 < hidden_dim; k0 += CHUNK_K) {

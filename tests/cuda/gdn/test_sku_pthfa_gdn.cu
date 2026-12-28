@@ -378,11 +378,22 @@ static void test_lmhead_fused_and_cluster_readout(int& fails) {
                 ok ? "PASS" : "FAIL", max_err, c_err, sab_changed ? 1 : 0);
     if (!ok) ++fails;
 
-    cudaFree(d_xq); cudaFree(d_xsf); cudaFree(d_wq); cudaFree(d_wsf);
-    cudaFree(d_xgs); cudaFree(d_mask); cudaFree(d_out_v); cudaFree(d_out_id);
+    cudaFree(d_xq);
+    cudaFree(d_xsf);
+    cudaFree(d_wq);
+    cudaFree(d_wsf);
+    cudaFree(d_xgs);
+    cudaFree(d_mask);
+    cudaFree(d_out_v);
+    cudaFree(d_out_id);
     cudaFree(d_scr_v); cudaFree(d_scr_id);
-    cudaFree(d_xc); cudaFree(d_cent); cudaFree(d_wc);
-    cudaFree(d_coff); cudaFree(d_ctok); cudaFree(d_cv); cudaFree(d_cid);
+    cudaFree(d_xc);
+    cudaFree(d_cent);
+    cudaFree(d_wc);
+    cudaFree(d_coff);
+    cudaFree(d_ctok);
+    cudaFree(d_cv);
+    cudaFree(d_cid);
 }
 
 // ============================================================================
@@ -507,9 +518,16 @@ static void test_split_vocab_sampler_and_cpu_nucleus(int& fails) {
                 ok ? "PASS" : "FAIL", id_w1, ids_w4[2], ref_best_id, got_rfid, cpu_am_id);
     if (!ok) ++fails;
 
-    cudaFree(d_logits); cudaFree(d_out_id); cudaFree(d_out_sc); cudaFree(d_scratch);
+    cudaFree(d_logits);
+    cudaFree(d_out_id);
+    cudaFree(d_out_sc);
+    cudaFree(d_scratch);
     cudaFree(d_seq); cudaFree(d_pos);
-    cudaFree(d_psub); cudaFree(d_qsub); cudaFree(d_s2f); cudaFree(d_rfid); cudaFree(d_rmass);
+    cudaFree(d_psub);
+    cudaFree(d_qsub);
+    cudaFree(d_s2f);
+    cudaFree(d_rfid);
+    cudaFree(d_rmass);
 }
 
 // ============================================================================
@@ -719,13 +737,33 @@ static void test_qsa_prepare_ring_radix_splitk(int& fails) {
                 ok ? "PASS" : "FAIL", ring_err, got_bid[0], sk_err);
     if (!ok) ++fails;
 
-    cudaFree(d_q); cudaFree(d_k); cudaFree(d_qw); cudaFree(d_kw);
-    cudaFree(d_cos); cudaFree(d_sin); cudaFree(d_qout); cudaFree(d_kfp8);
-    cudaFree(d_ksc); cudaFree(d_ring); cudaFree(d_bfp8); cudaFree(d_bsc); cudaFree(d_rb_out);
-    cudaFree(d_qi); cudaFree(d_kbfp8); cudaFree(d_kbsc); cudaFree(d_isc);
-    cudaFree(d_out_isc); cudaFree(d_out_bid); cudaFree(d_meta);
-    cudaFree(d_qv); cudaFree(d_kc); cudaFree(d_vc); cudaFree(d_ov);
-    cudaFree(d_sel); cudaFree(d_po); cudaFree(d_plse);
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_qw);
+    cudaFree(d_kw);
+    cudaFree(d_cos);
+    cudaFree(d_sin);
+    cudaFree(d_qout);
+    cudaFree(d_kfp8);
+    cudaFree(d_ksc);
+    cudaFree(d_ring);
+    cudaFree(d_bfp8);
+    cudaFree(d_bsc);
+    cudaFree(d_rb_out);
+    cudaFree(d_qi);
+    cudaFree(d_kbfp8);
+    cudaFree(d_kbsc);
+    cudaFree(d_isc);
+    cudaFree(d_out_isc);
+    cudaFree(d_out_bid);
+    cudaFree(d_meta);
+    cudaFree(d_qv);
+    cudaFree(d_kc);
+    cudaFree(d_vc);
+    cudaFree(d_ov);
+    cudaFree(d_sel);
+    cudaFree(d_po);
+    cudaFree(d_plse);
 }
 
 // ============================================================================
@@ -912,11 +950,26 @@ static void test_gdn_deferred_tree_chunk32_kc_pdl(int& fails) {
                 ok ? "PASS" : "FAIL", def_err, wy_err, sib_leak, kc_err);
     if (!ok) ++fails;
 
-    cudaFree(d_S1); cudaFree(d_S2); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v);
-    cudaFree(d_g); cudaFree(d_b); cudaFree(d_y1); cudaFree(d_y2);
-    cudaFree(d_qbf); cudaFree(d_kbf); cudaFree(d_vbf);
-    cudaFree(d_xt); cudaFree(d_cst); cudaFree(d_cw); cudaFree(d_cout);
-    cudaFree(d_Stree); cudaFree(d_ytree); cudaFree(d_par); cudaFree(d_gkc);
+    cudaFree(d_S1);
+    cudaFree(d_S2);
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_g);
+    cudaFree(d_b);
+    cudaFree(d_y1);
+    cudaFree(d_y2);
+    cudaFree(d_qbf);
+    cudaFree(d_kbf);
+    cudaFree(d_vbf);
+    cudaFree(d_xt);
+    cudaFree(d_cst);
+    cudaFree(d_cw);
+    cudaFree(d_cout);
+    cudaFree(d_Stree);
+    cudaFree(d_ytree);
+    cudaFree(d_par);
+    cudaFree(d_gkc);
 }
 
 // ============================================================================
@@ -1009,9 +1062,17 @@ static void test_graph_switch_3stream_dma_registry(int& fails) {
     ES_CHECK(es_graph_switch_verify_destroy(ghandle));
     cudaFreeHost(h_pkt);
     cudaFreeHost(h_flag);
-    cudaStreamDestroy(s_main); cudaStreamDestroy(s_aux); cudaStreamDestroy(s_bg);
-    cudaFree(d_width); cudaFree(d_packet); cudaFree(d_exec_w); cudaFree(d_out_sc);
-    cudaFree(d_m); cudaFree(d_a); cudaFree(d_b); cudaFree(d_o);
+    cudaStreamDestroy(s_main);
+    cudaStreamDestroy(s_aux);
+    cudaStreamDestroy(s_bg);
+    cudaFree(d_width);
+    cudaFree(d_packet);
+    cudaFree(d_exec_w);
+    cudaFree(d_out_sc);
+    cudaFree(d_m);
+    cudaFree(d_a);
+    cudaFree(d_b);
+    cudaFree(d_o);
 }
 
 // ============================================================================
@@ -1166,8 +1227,14 @@ static void test_sku_tuning_swa4warp_pthfa_int8(int& fails) {
                 swa_err, pthfa_err, plan_pro6000.decode_wave_target);
     if (!ok) ++fails;
 
-    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_o);
-    cudaFree(d_qp); cudaFree(d_op); cudaFree(d_ki8); cudaFree(d_vi8);
+    cudaFree(d_q);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_o);
+    cudaFree(d_qp);
+    cudaFree(d_op);
+    cudaFree(d_ki8);
+    cudaFree(d_vi8);
     cudaFree(d_ks); cudaFree(d_vs);
 }
 
@@ -1192,7 +1259,9 @@ static void test_pthfa_causal_poison_and_graph_dma_guards(int& fails) {
     for (auto& x : h_ki) x = (int8_t)((int)(rng.next_u32() % 121u) - 60);
     for (auto& x : h_vi) x = (int8_t)((int)(rng.next_u32() % 121u) - 60);
 
-    half *d_q, *d_o; int8_t *d_ki, *d_vi; float *d_ks, *d_vs;
+    half *d_q, *d_o;
+    int8_t *d_ki, *d_vi;
+    float *d_ks, *d_vs;
     CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_o, h_q.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_ki, h_ki.size()));
@@ -1241,7 +1310,12 @@ static void test_pthfa_causal_poison_and_graph_dma_guards(int& fails) {
                 ok_p ? "PASS" : "FAIL", zero_leak ? 0 : 1, past_diff);
     if (!ok_p) ++fails;
 
-    cudaFree(d_q); cudaFree(d_o); cudaFree(d_ki); cudaFree(d_vi); cudaFree(d_ks); cudaFree(d_vs);
+    cudaFree(d_q);
+    cudaFree(d_o);
+    cudaFree(d_ki);
+    cudaFree(d_vi);
+    cudaFree(d_ks);
+    cudaFree(d_vs);
 
     bool ok_g = (es_graph_registry_select_profile(12, 0, 188, nullptr) == ES_ERR_INVALID_ARG) &&
                 (es_kv_sku_tuning_plan(12, 0, 188, 1024, 128, nullptr) == ES_ERR_INVALID_ARG) &&
@@ -1265,7 +1339,9 @@ void test_swa4warp_law33_and_roofline(int& fails) {
     fill_rand_f16(h_v, rng, -0.5f, 0.5f);
 
     law33::GuardedBuf<half> g_q(q_n), g_k(kv_n), g_v(kv_n), g_o(q_n);
-    g_q.upload(h_q); g_k.upload(h_k); g_v.upload(h_v);
+    g_q.upload(h_q);
+    g_k.upload(h_k);
+    g_v.upload(h_v);
     g_o.poison_and_verify(1);
 
     ES_CHECK(es_kv_swa_4warp_decode_f16(

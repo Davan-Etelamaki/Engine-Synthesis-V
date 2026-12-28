@@ -235,11 +235,30 @@ fn test_recovery_manager_wiring_with_control_and_seal() {
 	rm.clear_job_fault(7)
 	assert rm.seal_slot.generation() == gen_before + 1
 
-	// Real decoded tokens feed CoherenceWatchdog via observe_decoded_token.
-	_ = rm.observe_decoded_token(101, true, true)
-	_ = rm.observe_decoded_token(101, true, true)
-	d3 := rm.observe_decoded_token(101, true, true)
+	// Real decoded tokens feed CoherenceWatchdog via observe_decoded_token_for_job.
+	_ = rm.observe_decoded_token_for_job(7, 101, true, true)
+	_ = rm.observe_decoded_token_for_job(7, 101, true, true)
+	d3 := rm.observe_decoded_token_for_job(7, 101, true, true)
 	assert d3.triggered
 	assert d3.reason == .ngram_period_loop
 	assert rm.watchdog_rollbacks >= 1
+	assert rm.watchdog.total_steps == steps_before_fault + 3
+
+	// A-4: Advancing step clock past valid_until_step expires control_slot advice cleanly.
+	_ = rm.handle_graph_capture_failure('ttl expiry test')
+	ctrl_active := rm.control_slot.read_or_fallback(rm.watchdog.total_steps, default_local_control_advice())
+	assert ctrl_active.from_control_plane
+	for i in 0 .. 70 {
+		_ = rm.observe_decoded_token_for_job(99, u32(10 + i), false, true)
+	}
+	ctrl_expired := rm.control_slot.read_or_fallback(rm.watchdog.total_steps, default_local_control_advice())
+	assert !ctrl_expired.from_control_plane, 'control_slot TTL must expire once global total_steps advances'
+
+	// Clear/reuse cycles must keep job_watchdog_order bounded and clean.
+	for i in 0 .. 20 {
+		_ = rm.observe_decoded_token_for_job(500, u32(i + 1), false, true)
+		rm.clear_job_watchdog(500)
+	}
+	assert 500 !in rm.job_watchdogs
+	assert rm.job_watchdog_order.len == rm.job_watchdogs.len
 }

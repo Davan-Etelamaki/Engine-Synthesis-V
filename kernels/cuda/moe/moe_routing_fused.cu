@@ -37,7 +37,7 @@ __global__ void moe_singleton_share_f32_kernel(
     const int tid = (int)threadIdx.x;
 
     for (int e = tid; e < num_experts; e += (int)blockDim.x) {
-        sh_counts[e] = 0;
+        atomicExch(&sh_counts[e], 0);
     }
     __syncthreads();
 

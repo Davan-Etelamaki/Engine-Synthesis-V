@@ -97,27 +97,17 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
         fi
     done
 
-    # Positive control: baseline-listed legacy file:count passes; stale/regressed/shrunk entries fail RED.
-    printf 'scripts/bench/legacy_allowed.sh:1\n' > "${TMP_DIR}/scripts/legacy_py_debt.baseline"
-    if ! scan_file_list "${TMP_DIR}" "scripts/bench/legacy_allowed.sh" >/dev/null 2>&1; then
-        echo "FAIL: self-test GREEN baseline arm (legacy_allowed.sh:1) unexpectedly failed" >&2
-        exit 1
-    fi
-    if scan_file_list "${TMP_DIR}" "scripts/clean.sh" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED shrink-only arm did not catch stale legacy_py_debt.baseline entry" >&2
-        exit 1
-    fi
-    printf '%s -c "print(2)"\n' "python3" >> "${TMP_DIR}/scripts/bench/legacy_allowed.sh"
+    # Hard-zero enforcement: inline interpreters always fail RED (no legacy baseline grandfathering).
+    printf 'scripts/bench/legacy_allowed.sh:1\n' > "${TMP_DIR}/scripts/legacy_inline_interp.fixture"
     if scan_file_list "${TMP_DIR}" "scripts/bench/legacy_allowed.sh" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED regression arm did not catch new inline-interpreter hit in grandfathered file" >&2
+        echo "FAIL: self-test RED arm did not catch inline-interpreter hit (no grandfathering allowed)" >&2
         exit 1
     fi
-    printf 'scripts/bench/legacy_allowed.sh:3\n' > "${TMP_DIR}/scripts/legacy_py_debt.baseline"
-    if scan_file_list "${TMP_DIR}" "scripts/bench/legacy_allowed.sh" >/dev/null 2>&1; then
-        echo "FAIL: self-test RED shrink-only arm did not catch over-counted baseline entry (2 < 3)" >&2
+    rm -f "${TMP_DIR}/scripts/legacy_inline_interp.fixture"
+    if ! scan_file_list "${TMP_DIR}" "scripts/clean.sh" >/dev/null 2>&1; then
+        echo "FAIL: self-test GREEN arm (scripts/clean.sh) unexpectedly failed" >&2
         exit 1
     fi
-    rm -f "${TMP_DIR}/scripts/legacy_py_debt.baseline"
 
     # Verify untracked non-ignored files are included by list_repo_files
     git -C "${TMP_GIT}" init -q
@@ -147,10 +137,27 @@ if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" && -d "${REPO_ROOT}/.g
         "scripts/lib/gate_cache.sh" \
         "${ES_GATE_SCAN}")" || PH_SELF_HASH=""
     if [[ -n "${PH_SELF_HASH}" ]]; then
-        PH_CACHE_HASH="$(
-            git -C "${PH_ROOT_ABS}" ls-files -co --exclude-standard -z |
-            gate_cache_hash_nul_stdin "${PH_ROOT_ABS}" "public_hygiene:${PH_SELF_HASH}"
-        )" || PH_CACHE_HASH=""
+        PH_LS_TMP="$(mktemp "${TMPDIR:-/tmp}/es_ph_ls.XXXXXX")"
+        PH_EXIST_TMP="$(mktemp "${TMPDIR:-/tmp}/es_ph_exist.XXXXXX")"
+        PH_ABSENT_TMP="$(mktemp "${TMPDIR:-/tmp}/es_ph_absent.XXXXXX")"
+        if ! git -C "${PH_ROOT_ABS}" ls-files -co --exclude-standard -z > "${PH_LS_TMP}"; then
+            echo "FATAL [public-hygiene]: git ls-files failed in ${PH_ROOT_ABS}" >&2
+            rm -f "${PH_LS_TMP}" "${PH_EXIST_TMP}" "${PH_ABSENT_TMP}"
+            exit 2
+        fi
+        while IFS= read -r -d '' _ph_p || [[ -n "${_ph_p}" ]]; do
+            [[ -n "${_ph_p}" ]] || continue
+            if [[ -f "${PH_ROOT_ABS}/${_ph_p}" ]]; then
+                printf '%s\0' "${_ph_p}" >> "${PH_EXIST_TMP}"
+            else
+                printf 'ABSENT:%s\n' "${_ph_p}" >> "${PH_ABSENT_TMP}"
+            fi
+        done < "${PH_LS_TMP}"
+        rm -f "${PH_LS_TMP}"
+        PH_ABSENT_HASH="$(sha256sum "${PH_ABSENT_TMP}")" || PH_ABSENT_HASH=""
+        PH_ABSENT_HASH="${PH_ABSENT_HASH%% *}"
+        PH_CACHE_HASH="$(gate_cache_hash_nul_stdin "${PH_ROOT_ABS}" "public_hygiene:${PH_SELF_HASH}:${PH_ABSENT_HASH}" < "${PH_EXIST_TMP}")" || PH_CACHE_HASH=""
+        rm -f "${PH_EXIST_TMP}" "${PH_ABSENT_TMP}"
         if [[ -n "${PH_CACHE_HASH}" ]] && gate_cache_try_hit "${PH_ROOT_ABS}" "public_hygiene_gate" "${PH_CACHE_HASH}"; then
             exit 0
         fi

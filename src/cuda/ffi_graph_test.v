@@ -4,6 +4,8 @@
 // re-acquiring an evicted key via get_or_alloc returns a fresh valid entry.
 module cuda
 
+import math
+
 fn make_test_graph_key(bucket_rows int, max_seq_pages int, slot_id int) GraphBucketKey {
 	return GraphBucketKey{
 		bucket_rows:   bucket_rows
@@ -166,6 +168,7 @@ fn test_graph_key_str_and_launch_entry_boundaries() {
 	assert !sk_default.contains(':kvc_')
 	assert !sk_default.contains(':lp')
 	assert !sk_default.contains(':pm_')
+	assert !sk_default.contains(':lo')
 	assert !sh_default.contains(':kvc_')
 	assert !sh_default.contains(':lp')
 	assert !sh_default.contains(':pm_')
@@ -176,12 +179,14 @@ fn test_graph_key_str_and_launch_entry_boundaries() {
 		loop_passes:   2
 		kv_codec:      'nvfp4'
 		power_mode:    'eco'
+		loopcd_omega:  f32(0.5)
 	}
 	sk_coded := k_coded.str_key()
 	sh_coded := k_coded.shape_key()
 	assert sk_coded.contains(':kvc_nvfp4')
 	assert sk_coded.contains(':lp2')
 	assert sk_coded.contains(':pm_eco')
+	assert sk_coded.contains(':lo${math.f32_bits(f32(0.5)):x}')
 	assert sh_coded.contains(':kvc_nvfp4')
 	assert sh_coded.contains(':lp2')
 	assert sh_coded.contains(':pm_eco')
@@ -195,14 +200,26 @@ fn test_graph_key_str_and_launch_entry_boundaries() {
 	mut entry := r.get_or_alloc(k_default) or { panic(err) }
 	aux_tag := 1
 	dma_tag := 2
+	aux_tag2 := 3
+	dma_tag2 := 4
 	aux_sentinel := Stream(voidptr(&aux_tag))
 	dma_sentinel := Stream(voidptr(&dma_tag))
 	sp := StreamPair{
 		aux: aux_sentinel
 		dma: dma_sentinel
 	}
+	sp2 := StreamPair{
+		aux: Stream(voidptr(&aux_tag2))
+		dma: Stream(voidptr(&dma_tag2))
+	}
 	launched_uncaptured := r.launch_entry(mut entry, k_default, 4, 1, &sp) or { panic(err) }
 	assert !launched_uncaptured
+	assert r.aux_stream == aux_sentinel
+	assert r.dma_stream == dma_sentinel
+
+	// Once captured on r, subsequent launch_entry calls must NOT overwrite aux_stream/dma_stream
+	// (kills `&& -> ||` mutant on `r.aux_stream == nil && sp.aux != nil`).
+	_ = r.launch_entry(mut entry, k_default, 4, 1, &sp2) or { panic(err) }
 	assert r.aux_stream == aux_sentinel
 	assert r.dma_stream == dma_sentinel
 
@@ -259,6 +276,17 @@ fn test_graph_bucket_runner_sightings_pruned_and_bounded() {
 	assert k_evicted.str_key() !in r.sightings
 
 	// Recapture via begin_capture must clear a stale non-nil entry.graph handle.
+	// Use a non-blocking stream when CUDA is enabled (legacy default stream rejects capture with rc=900).
+	cap_stream := if is_cuda_enabled() {
+		stream_create_non_blocking()
+	} else {
+		Stream(unsafe { nil })
+	}
+	defer {
+		if is_cuda_enabled() && cap_stream != unsafe { nil } {
+			stream_destroy(cap_stream)
+		}
+	}
 	k_recap := GraphBucketKey{
 		bucket_rows:   2
 		max_seq_pages: 64
@@ -269,9 +297,23 @@ fn test_graph_bucket_runner_sightings_pruned_and_bounded() {
 	mut recap_entry := r.get_or_alloc(k_recap) or { panic(err) }
 	sentinel_tag := 42
 	recap_entry.graph = Graph(voidptr(&sentinel_tag))
-	r.begin_capture(k_recap, Stream(unsafe { nil })) or { panic(err) }
+	r.begin_capture(k_recap, cap_stream) or { panic(err) }
 	assert recap_entry.graph == unsafe { nil }
 	assert !recap_entry.captured
-	r.end_capture_and_instantiate(k_recap, Stream(unsafe { nil })) or { panic(err) }
+	r.end_capture_and_instantiate(k_recap, cap_stream) or { panic(err) }
 	assert recap_entry.captured
+
+	// Expired positive cooldown_until_ms must NOT block begin_capture (kills && -> || mutant).
+	r.cooldown_until_ms = 1
+	k_after_cd := GraphBucketKey{
+		bucket_rows:   2
+		max_seq_pages: 64
+		rows:          2
+		bsz:           1
+		slot_id:       10
+	}
+	r.begin_capture(k_after_cd, cap_stream) or {
+		panic('expired cooldown_until_ms=1 must not defer capture: ${err}')
+	}
+	r.end_capture_and_instantiate(k_after_cd, cap_stream) or { panic(err) }
 }

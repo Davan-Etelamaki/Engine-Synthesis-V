@@ -589,9 +589,8 @@ fn (mut m Qwen4ExpModel) apply_mhc_stream_projection(rows int, hidden_dim int, h
 	if m.hc_slots.streams_f32 == unsafe { nil } {
 		return error('mHC Sinkhorn projection requires live hc_slots.streams_f32')
 	}
-	mut mat := [][]f32{len: 4}
+	mut mat := [][]f32{len: 4, init: []f32{len: 4}}
 	for i in 0 .. 4 {
-		mat[i] = []f32{len: 4}
 		for j in 0 .. 4 {
 			mat[i][j] = m.loop_adapter.mixer.mix_weights[i][j]
 		}

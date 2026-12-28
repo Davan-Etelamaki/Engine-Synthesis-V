@@ -19,92 +19,50 @@ using namespace es_nc_ops;
 
 constexpr int32_t kNcRouterMaxRows = 8;
 constexpr int32_t kNcRouterMaxExperts = 2048;
-constexpr int32_t kNcRouterMaxStreams = 16;
+constexpr size_t kNcRouterElems = (size_t)kNcRouterMaxRows * (size_t)kNcRouterMaxExperts;
 __device__ __align__(16) float g_nc_router_p[kNcRouterMaxRows * kNcRouterMaxExperts];
 __device__ __align__(16) float g_nc_router_keys[kNcRouterMaxRows * kNcRouterMaxExperts];
 
-struct NcRouterSlot {
-    cudaStream_t stream = nullptr;
-    float* p = nullptr;
-    float* keys = nullptr;
-    bool valid = false;
-};
-
-struct NcRouterSlotTable {
-    std::mutex mu;
-    NcRouterSlot slots[16][kNcRouterMaxStreams];
-};
-
-static NcRouterSlotTable& nc_router_slot_table() {
-    static NcRouterSlotTable* tbl = new NcRouterSlotTable();
-    return *tbl;
-}
-
 static bool nc_get_router_ptrs(cudaStream_t stream, float** p_out, float** keys_out) {
+    *p_out = nullptr;
+    *keys_out = nullptr;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    auto& tbl = nc_router_slot_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
-
-    for (int i = 0; i < kNcRouterMaxStreams; ++i) {
-        NcRouterSlot& slot = tbl.slots[dev][i];
-        if (slot.valid && slot.stream == stream) {
-            *p_out = slot.p;
-            *keys_out = slot.keys;
-            return true;
-        }
+    if (!es_internal::es_pin_cur_device(dev)) return false;
+    static std::mutex s_p_mu;
+    static std::mutex s_k_mu;
+    static es_internal::EsStreamBufSlot s_p_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsStreamBufSlot s_k_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_p_ret[es_internal::kEsMaxDevices] = {};
+    static es_internal::EsRetiredBuf* s_k_ret[es_internal::kEsMaxDevices] = {};
+    static void* s_p_sym[es_internal::kEsMaxDevices] = {};
+    static void* s_k_sym[es_internal::kEsMaxDevices] = {};
+    void* p_sym = nullptr;
+    void* k_sym = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_p_mu);
+        p_sym = s_p_sym[dev];
+        k_sym = s_k_sym[dev];
     }
-
-    int free_idx = -1;
-    for (int i = 0; i < kNcRouterMaxStreams; ++i) {
-        if (!tbl.slots[dev][i].valid) {
-            free_idx = i;
-            break;
-        }
-    }
-    if (free_idx < 0) {
-        return false;
-    }
-
-    float* p = nullptr;
-    float* keys = nullptr;
-    if (free_idx == 0) {
-        if (cudaGetSymbolAddress((void**)&p, g_nc_router_p) != cudaSuccess ||
-            cudaGetSymbolAddress((void**)&keys, g_nc_router_keys) != cudaSuccess) {
+    if (!p_sym || !k_sym) {
+        if (cudaGetSymbolAddress(&p_sym, g_nc_router_p) != cudaSuccess ||
+            cudaGetSymbolAddress(&k_sym, g_nc_router_keys) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
-    } else {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return false;
-        }
-        const size_t bytes = (size_t)kNcRouterMaxRows * (size_t)kNcRouterMaxExperts * sizeof(float);
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (cudaMalloc(&keys, bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            cudaFree(p);
-            return false;
-        }
+        std::lock_guard<std::mutex> lock(s_p_mu);
+        s_p_sym[dev] = p_sym;
+        s_k_sym[dev] = k_sym;
     }
-
-    tbl.slots[dev][free_idx].stream = stream;
-    tbl.slots[dev][free_idx].p = p;
-    tbl.slots[dev][free_idx].keys = keys;
-    tbl.slots[dev][free_idx].valid = true;
+    float* p = es_internal::es_get_stream_buf_slot<float>(
+        s_p_slots, s_p_ret, s_p_mu, p_sym, kNcRouterElems, kNcRouterElems, false, stream);
+    if (!p) return false;
+    float* keys = es_internal::es_get_stream_buf_slot<float>(
+        s_k_slots, s_k_ret, s_k_mu, k_sym, kNcRouterElems, kNcRouterElems, false, stream);
+    if (!keys) return false;
     *p_out = p;
     *keys_out = keys;
     return true;
 }
-
-struct NcOpsRetiredPtr {
-    void* ptr;
-    NcOpsRetiredPtr* next;
-};
 
 struct NcRouterCublasState {
     bool valid = false;
@@ -114,11 +72,12 @@ struct NcRouterCublasState {
     float* logits_buf = nullptr;
     size_t logits_cap = 0;
     bool logits_pinned_by_graph = false;
-    NcOpsRetiredPtr* retired_logits = nullptr;
 };
 
 struct NcRouterCublasTable {
     std::mutex mu;
+    std::mutex retired_mu;
+    es_internal::EsRetiredBuf* retired[es_internal::kEsMaxDevices] = {};
     NcRouterCublasState* st = new NcRouterCublasState[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
 };
 
@@ -127,9 +86,103 @@ static NcRouterCublasTable& nc_router_cublas_table() {
     return *tbl;
 }
 
+static void nc_router_cublas_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return;
+    auto& tbl = nc_router_cublas_table();
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        NcRouterCublasState* base = tbl.st + dev * es_internal::kEsMaxStreams;
+        for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+            if (!base[i].valid || base[i].stream != s) continue;
+            std::lock_guard<std::mutex> slock(base[i].mu);
+            base[i].logits_pinned_by_graph = false;
+        }
+    }
+    bool should_drain = false;
+    {
+        std::lock_guard<std::mutex> rlock(tbl.retired_mu);
+        should_drain = (tbl.retired[dev] != nullptr);
+    }
+    if (should_drain && es_internal::es_dev_active_captured_graphs(dev) == 0) {
+        (void)es_internal::es_drain_retired_bufs_device_wide(tbl.retired, tbl.retired_mu, dev);
+    }
+}
+
+static void nc_router_cublas_on_release(int cur_dev, cudaStream_t s) {
+    int32_t act[es_internal::kEsMaxDevices] = {};
+    for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        act[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    struct PendingFree {
+        int dev;
+        void* ptr;
+    };
+    cublasHandle_t to_destroy[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams];
+    PendingFree to_free[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams];
+    int n_destroy = 0;
+    int n_free = 0;
+    bool drain_dev[es_internal::kEsMaxDevices] = {};
+    {
+        auto& tbl = nc_router_cublas_table();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+            if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            NcRouterCublasState* base = tbl.st + dev * es_internal::kEsMaxStreams;
+            for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+                if (!base[i].valid) continue;
+                std::lock_guard<std::mutex> slock(base[i].mu);
+                if (base[i].stream != s) {
+                    if (base[i].logits_pinned_by_graph) any_pinned_left = true;
+                    continue;
+                }
+                touched = true;
+                if (base[i].logits_pinned_by_graph || act[dev] > 0) {
+                    released_pinned = true;
+                    if (base[i].logits_buf) {
+                        fprintf(stderr,
+                                "release_nc_ops_stream: skipping graph-pinned logits_buf on dev=%d\n",
+                                dev);
+                    }
+                    continue;
+                }
+                if (base[i].handle && n_destroy < es_internal::kEsMaxDevices * es_internal::kEsMaxStreams) {
+                    to_destroy[n_destroy++] = base[i].handle;
+                }
+                if (base[i].logits_buf && n_free < es_internal::kEsMaxDevices * es_internal::kEsMaxStreams) {
+                    to_free[n_free++] = {dev, base[i].logits_buf};
+                }
+                base[i].handle = nullptr;
+                base[i].logits_buf = nullptr;
+                base[i].logits_cap = 0;
+                base[i].logits_pinned_by_graph = false;
+                base[i].stream = nullptr;
+                base[i].valid = false;
+            }
+            if (touched && !released_pinned && !any_pinned_left && act[dev] == 0) {
+                std::lock_guard<std::mutex> rlock(tbl.retired_mu);
+                if (tbl.retired[dev] != nullptr) drain_dev[dev] = true;
+            }
+        }
+    }
+    for (int i = 0; i < n_destroy; ++i) cublasDestroy(to_destroy[i]);
+    for (int i = 0; i < n_free; ++i) es_internal::es_free_buf_on_dev(to_free[i].dev, to_free[i].ptr);
+    auto& tbl = nc_router_cublas_table();
+    for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+        if (drain_dev[dev]) {
+            (void)es_internal::es_drain_retired_bufs_device_wide(tbl.retired, tbl.retired_mu, dev);
+        }
+    }
+}
+
 static NcRouterCublasState* nc_router_cublas_state_stream(cudaStream_t stream) {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) return nullptr;
+    if (!es_internal::es_pin_cur_device(dev)) return nullptr;
+    es_internal::es_register_stream_graph_unpin_cb(&nc_router_cublas_on_unpin);
+    es_internal::es_register_stream_release_cb(&nc_router_cublas_on_release);
     auto& tbl = nc_router_cublas_table();
     std::lock_guard<std::mutex> lock(tbl.mu);
     NcRouterCublasState* base = tbl.st + dev * es_internal::kEsMaxStreams;
@@ -664,11 +717,19 @@ es_status_t es_nc_router_norm_sigmoid_topk_f32(
             if (cudaMalloc(&new_buf, need * sizeof(float)) == cudaSuccess) {
                 if (st.logits_buf) {
                     if (cudaDeviceSynchronize() == cudaSuccess) {
-                        if (st.logits_pinned_by_graph) {
-                            // Keep pointers alive permanently if captured by any CUDA graph.
-                            st.retired_logits = new NcOpsRetiredPtr{st.logits_buf, st.retired_logits};
-                        } else {
+                        int dev_cur = -1;
+                        const bool dev_ok = es_internal::es_pin_cur_device(dev_cur);
+                        const bool must_retire = st.logits_pinned_by_graph || !dev_ok ||
+                                                 es_internal::es_dev_active_captured_graphs(dev_cur) > 0;
+                        if (must_retire && dev_ok) {
+                            auto& tbl = nc_router_cublas_table();
+                            std::lock_guard<std::mutex> rlock(tbl.retired_mu);
+                            tbl.retired[dev_cur] = new es_internal::EsRetiredBuf{st.logits_buf, tbl.retired[dev_cur]};
+                        } else if (!must_retire) {
                             (void)cudaFree(st.logits_buf);
+                        } else {
+                            // dev_ok is false: keep device-indexed retired list untouched; leak loudly rather than UAF.
+                            fprintf(stderr, "nc_ops: cannot determine device to retire logits_buf safely\n");
                         }
                         st.logits_pinned_by_graph = false;
                         st.logits_buf = new_buf;
@@ -863,80 +924,10 @@ namespace es_internal {
 
 void release_nc_ops_stream(cudaStream_t s) {
     if (!s) return;
+    int cur_dev = -1;
+    const bool have_dev = es_internal::es_pin_cur_device(cur_dev);
     (void)cudaStreamSynchronize(s);
-    struct PendingFree { int dev; void* ptr; };
-    struct PendingRetired { int dev; NcOpsRetiredPtr* head; };
-    cublasHandle_t to_destroy[kEsMaxDevices * kEsMaxStreams];
-    PendingFree to_free[kEsMaxDevices * (kEsMaxStreams + 2 * kNcRouterMaxStreams)];
-    PendingRetired to_drain[kEsMaxDevices * kEsMaxStreams];
-    int n_destroy = 0;
-    int n_free = 0;
-    int n_drain = 0;
-    {
-        auto& tbl = nc_router_cublas_table();
-        std::lock_guard<std::mutex> lock(tbl.mu);
-        for (int dev = 0; dev < kEsMaxDevices; ++dev) {
-            NcRouterCublasState* base = tbl.st + dev * kEsMaxStreams;
-            for (int i = 0; i < kEsMaxStreams; ++i) {
-                if (base[i].valid && base[i].stream == s) {
-                    std::lock_guard<std::mutex> slock(base[i].mu);
-                    if (base[i].handle && n_destroy < kEsMaxDevices * kEsMaxStreams) {
-                        to_destroy[n_destroy++] = base[i].handle;
-                    }
-                    base[i].handle = nullptr;
-                    if (base[i].logits_buf && n_free < (int)(sizeof(to_free) / sizeof(to_free[0]))) {
-                        to_free[n_free++] = {dev, base[i].logits_buf};
-                    }
-                    base[i].logits_buf = nullptr;
-                    base[i].logits_cap = 0;
-                    base[i].logits_pinned_by_graph = false;
-                    if (base[i].retired_logits && n_drain < kEsMaxDevices * kEsMaxStreams) {
-                        to_drain[n_drain++] = {dev, base[i].retired_logits};
-                    }
-                    base[i].retired_logits = nullptr;
-                    base[i].stream = nullptr;
-                    base[i].valid = false;
-                }
-            }
-        }
-    }
-    {
-        auto& stbl = nc_router_slot_table();
-        std::lock_guard<std::mutex> lock(stbl.mu);
-        for (int dev = 0; dev < 16; ++dev) {
-            for (int i = 0; i < kNcRouterMaxStreams; ++i) {
-                NcRouterSlot& sl = stbl.slots[dev][i];
-                if (sl.valid && sl.stream == s) {
-                    if (i > 0) {
-                        if (sl.p && n_free < (int)(sizeof(to_free) / sizeof(to_free[0]))) {
-                            to_free[n_free++] = {dev, sl.p};
-                        }
-                        if (sl.keys && n_free < (int)(sizeof(to_free) / sizeof(to_free[0]))) {
-                            to_free[n_free++] = {dev, sl.keys};
-                        }
-                    }
-                    sl = NcRouterSlot{};
-                }
-            }
-        }
-    }
-    for (int i = 0; i < n_destroy; ++i) {
-        cublasDestroy(to_destroy[i]);
-    }
-    for (int i = 0; i < n_free; ++i) {
-        es_free_buf_on_dev(to_free[i].dev, to_free[i].ptr);
-    }
-    for (int i = 0; i < n_drain; ++i) {
-        NcOpsRetiredPtr* cur = to_drain[i].head;
-        while (cur) {
-            NcOpsRetiredPtr* next = cur->next;
-            if (cur->ptr) {
-                es_free_buf_on_dev(to_drain[i].dev, cur->ptr);
-            }
-            delete cur;
-            cur = next;
-        }
-    }
+    nc_router_cublas_on_release(have_dev ? cur_dev : -1, s);
 }
 
 }  // namespace es_internal

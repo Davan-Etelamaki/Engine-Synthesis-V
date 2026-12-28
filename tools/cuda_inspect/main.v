@@ -3,6 +3,8 @@ module main
 import os
 import strings
 
+#include <stdio.h>
+
 fn find_cuobjdump_bin() !string {
 	if p := os.find_abs_path_of_executable('cuobjdump') {
 		return p
@@ -70,6 +72,9 @@ fn format_report_json(rep InspectReport) string {
 	sb.write_string('    "barrier_capped": ${rep.barrier_capped_count},\n')
 	sb.write_string('    "reg_cliff": ${rep.reg_cliff_count}\n')
 	sb.write_string('  },\n')
+	witnesses := build_refusal_witnesses(rep.path, rep.target_arch, rep.elf, '')
+	effects := build_kernel_effects(rep.kernels)
+	sb.write_string(format_witnesses_and_effects_json(witnesses, effects))
 	sb.write_string('  "kernels": [\n')
 	for idx, k in rep.kernels {
 		if idx > 0 {
@@ -77,9 +82,13 @@ fn format_report_json(rep InspectReport) string {
 		}
 		sb.write_string('    {\n')
 		sb.write_string('      "name": "${json_escape(k.name)}",\n')
+		sb.write_string('      "mangled_stem": "${json_escape(mangled_stem(k.name))}",\n')
 		sb.write_string('      "arch": "${json_escape(k.arch)}",\n')
 		sb.write_string('      "regs": ${k.regs},\n')
+		sb.write_string('      "max_reg_count": ${k.max_reg_count},\n')
 		sb.write_string('      "stack_bytes": ${k.stack_bytes},\n')
+		sb.write_string('      "stl_count": ${k.stl_count},\n')
+		sb.write_string('      "ldl_count": ${k.ldl_count},\n')
 		sb.write_string('      "raw_shared_bytes": ${k.raw_shared_bytes},\n')
 		sb.write_string('      "user_smem_bytes": ${k.occ.user_smem_bytes},\n')
 		sb.write_string('      "alloc_smem_bytes": ${k.occ.alloc_smem_bytes},\n')
@@ -216,7 +225,10 @@ fn print_summary(rep InspectReport) {
 }
 
 fn print_usage() {
-	println('Usage: es-cuda-inspect --elf <path.so|.o|cubin> [--arch <sm_86|sm_87|sm_89|sm_120|sm_120a>] [--json] [--summary] [--self-test]')
+	println('Usage: es-cuda-inspect --elf <path.so|.o|.a|cubin> [--arch <sm_86|sm_87|sm_89|sm_120|sm_120a|sm_120f>] [--json] [--summary] [--self-test]')
+	println('       es-cuda-inspect --batch --arch <arch> --cache-dir <dir> --jobs <1..6> [--label <name>] [--emit-resource-stream <path>] <obj1> [obj2 ...]')
+	println('       es-cuda-inspect --perf-lint <file_or_dir> [...]')
+	println('       es-cuda-inspect --elf <path> [--baseline-json <file> [--strict-ratchet]] [--emit-baseline-json <file>]')
 }
 
 fn main() {
@@ -226,6 +238,17 @@ fn main() {
 	mut as_json := false
 	mut as_summary := false
 	mut self_test := false
+	mut batch_mode := false
+	mut cache_dir := ''
+	mut jobs_req := 0
+	mut batch_label := ''
+	mut emit_res_stream := ''
+	mut batch_objs := []string{}
+	mut perf_lint_mode := false
+	mut lint_paths := []string{}
+	mut baseline_path := ''
+	mut emit_baseline_path := ''
+	mut strict_ratchet := false
 
 	mut i := 0
 	for i < args.len {
@@ -246,6 +269,72 @@ fn main() {
 				target_arch = args[i + 1]
 				i += 2
 			}
+			'--batch' {
+				batch_mode = true
+				i++
+			}
+			'--cache-dir' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --cache-dir requires a directory')
+					exit(2)
+				}
+				cache_dir = args[i + 1]
+				i += 2
+			}
+			'--jobs' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --jobs requires an integer in 1..6')
+					exit(2)
+				}
+				raw_j := args[i + 1].trim_space()
+				jv := raw_j.int()
+				if jv < 1 || jv.str() != raw_j {
+					eprintln('FATAL: invalid --jobs value: ${raw_j} (must be integer >= 1)')
+					exit(2)
+				}
+				jobs_req = jv
+				i += 2
+			}
+			'--label' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --label requires a value')
+					exit(2)
+				}
+				batch_label = args[i + 1]
+				i += 2
+			}
+			'--emit-resource-stream' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --emit-resource-stream requires a path')
+					exit(2)
+				}
+				emit_res_stream = args[i + 1]
+				i += 2
+			}
+			'--perf-lint' {
+				perf_lint_mode = true
+				i++
+			}
+			'--baseline-json' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --baseline-json requires a file path')
+					exit(2)
+				}
+				baseline_path = args[i + 1]
+				i += 2
+			}
+			'--emit-baseline-json' {
+				if i + 1 >= args.len {
+					eprintln('FATAL: --emit-baseline-json requires a file path')
+					exit(2)
+				}
+				emit_baseline_path = args[i + 1]
+				i += 2
+			}
+			'--strict-ratchet' {
+				strict_ratchet = true
+				i++
+			}
 			'--json' {
 				as_json = true
 				i++
@@ -263,9 +352,17 @@ fn main() {
 				exit(0)
 			}
 			else {
-				eprintln('FATAL: unknown argument: ${args[i]}')
-				print_usage()
-				exit(2)
+				if perf_lint_mode && !args[i].starts_with('-') {
+					lint_paths << args[i]
+					i++
+				} else if batch_mode && !args[i].starts_with('-') {
+					batch_objs << args[i]
+					i++
+				} else {
+					eprintln('FATAL: unknown argument: ${args[i]}')
+					print_usage()
+					exit(2)
+				}
 			}
 		}
 	}
@@ -274,17 +371,35 @@ fn main() {
 		exit(run_self_test())
 	}
 
-	if elf_path == '' {
-		eprintln('FATAL: --elf <path> is required (or pass --self-test)')
-		print_usage()
-		exit(2)
+	if perf_lint_mode {
+		exit(run_perf_lint_paths(lint_paths))
 	}
 
 	if target_arch != '' {
 		arch_profile(target_arch) or {
+			w := RefusalWitness{
+				code:   'UNSUPPORTED_ARCH'
+				target: target_arch
+				reason: '${err}'
+			}
+			eprintln('FATAL [refusal_witness:${w.code}] ${w.target}: ${w.reason}')
+			exit(2)
+		}
+	}
+
+	if batch_mode {
+		cuobjdump_bin := find_cuobjdump_bin() or {
 			eprintln('FATAL: ${err}')
 			exit(2)
 		}
+		exit(run_batch_mode(batch_objs, target_arch, cache_dir, jobs_req, batch_label,
+			emit_res_stream, cuobjdump_bin))
+	}
+
+	if elf_path == '' {
+		eprintln('FATAL: --elf <path> is required (or pass --self-test / --batch)')
+		print_usage()
+		exit(2)
 	}
 
 	cuobjdump_bin := find_cuobjdump_bin() or {
@@ -293,13 +408,45 @@ fn main() {
 	}
 
 	rep := run_cuobjdump_inspect(elf_path, target_arch, cuobjdump_bin) or {
-		eprintln('FATAL: ${err}')
+		w := build_refusal_witnesses(elf_path, target_arch, ElfBinaryInfo{}, '${err}')
+		for rw in w {
+			eprintln('FATAL [refusal_witness:${rw.code}] ${rw.target}: ${rw.reason}')
+		}
 		exit(1)
 	}
 
 	if target_arch != '' && !rep.elf.target_arch_matched {
-		eprintln('FAIL: target arch ${target_arch} not found in ${elf_path} (found: ${rep.elf.found_arches.join(",")})')
+		w := build_refusal_witnesses(elf_path, target_arch, rep.elf, '')
+		for rw in w {
+			eprintln('FAIL [refusal_witness:${rw.code}] ${rw.target}: ${rw.reason}')
+		}
 		exit(1)
+	}
+
+	mut bounds_errors := 0
+	for k in rep.kernels {
+		for bf in check_symbolic_bounds(k) {
+			eprintln('ERROR [${bf.code}] [${k.arch}] ${k.name}: ${bf.detail}')
+			bounds_errors++
+		}
+	}
+
+	if emit_baseline_path != '' {
+		write_baseline_json_file(emit_baseline_path, rep.kernels) or {
+			eprintln('FATAL: failed to write baseline JSON: ${err}')
+			exit(1)
+		}
+	}
+	mut baseline_errors := 0
+	if baseline_path != '' {
+		viols := check_baseline_json_file(baseline_path, rep.kernels, strict_ratchet) or {
+			eprintln('FATAL: failed to verify baseline JSON: ${err}')
+			exit(1)
+		}
+		for v in viols {
+			eprintln('FAIL [spill-baseline]: ${v}')
+			baseline_errors++
+		}
 	}
 
 	if as_json {
@@ -308,7 +455,7 @@ fn main() {
 		print_summary(rep)
 	}
 
-	if rep.error_count > 0 {
+	if rep.error_count > 0 || bounds_errors > 0 || baseline_errors > 0 {
 		exit(1)
 	}
 }

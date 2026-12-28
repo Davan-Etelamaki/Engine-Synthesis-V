@@ -43,8 +43,14 @@ pub fn log_softmax_f64(logits []f32) []f64 {
 		return []f64{}
 	}
 	mut max_l := f64(logits[0])
+	if math.is_nan(max_l) || math.is_inf(max_l, 0) {
+		return []f64{len: logits.len, init: math.nan()}
+	}
 	for i := 1; i < logits.len; i++ {
 		v := f64(logits[i])
+		if math.is_nan(v) || math.is_inf(v, 0) {
+			return []f64{len: logits.len, init: math.nan()}
+		}
 		if v > max_l {
 			max_l = v
 		}
@@ -54,7 +60,11 @@ pub fn log_softmax_f64(logits []f32) []f64 {
 	for v in logits {
 		sum_exp, sum_exp_c = neumaier_add(sum_exp, sum_exp_c, math.exp(f64(v) - max_l))
 	}
-	lse := max_l + math.log(sum_exp + sum_exp_c)
+	sum_total := sum_exp + sum_exp_c
+	if sum_total <= 0.0 || math.is_nan(sum_total) || math.is_inf(sum_total, 0) {
+		return []f64{len: logits.len, init: math.nan()}
+	}
+	lse := max_l + math.log(sum_total)
 	mut out := []f64{len: logits.len}
 	for i, v in logits {
 		out[i] = f64(v) - lse
@@ -150,12 +160,17 @@ pub fn (acc &KldAccumulator) finalize() KldReport {
 		return KldReport{}
 	}
 	mean_nll := acc.sum_nll / f64(acc.tokens)
+	ppl := if math.is_nan(mean_nll) || math.is_inf(mean_nll, 0) || mean_nll > 709.0 {
+		math.inf(1)
+	} else {
+		math.exp(mean_nll)
+	}
 	kld_fwd := if acc.kld_tokens > 0 { (acc.sum_kld_fwd + acc.sum_kld_fwd_c) / f64(acc.kld_tokens) } else { 0.0 }
 	kld_sym := if acc.kld_tokens > 0 { (acc.sum_kld_sym + acc.sum_kld_sym_c) / f64(acc.kld_tokens) } else { 0.0 }
 	return KldReport{
 		tokens:      acc.tokens
 		nll:         mean_nll
-		ppl:         math.exp(mean_nll)
+		ppl:         ppl
 		top1_match:  f64(acc.top1_hits) / f64(acc.tokens)
 		top5_match:  f64(acc.top5_hits) / f64(acc.tokens)
 		kld_forward: kld_fwd

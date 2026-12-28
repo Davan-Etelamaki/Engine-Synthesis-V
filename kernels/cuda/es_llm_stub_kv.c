@@ -810,6 +810,23 @@ es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_attn_hybrid_sink_fp16_tail_q_masked_f16(
+    const void* q, const void* k_early, const void* v_early,
+    const void* k_tail_q, const void* v_tail_q, const void* k_tail_scales,
+    const void* v_tail_scales, void* out, float* out_lse, int32_t bsz,
+    int32_t q_len, int32_t kv_len, int32_t n_early, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t head_dim, float sm_scale, int32_t causal,
+    int32_t q_offset, int32_t tail_mode, const uint8_t* is_streaming_head,
+    int32_t sink_len, int32_t window_len, es_stream_t stream) {
+    (void)q; (void)k_early; (void)v_early; (void)k_tail_q; (void)v_tail_q;
+    (void)k_tail_scales; (void)v_tail_scales; (void)out; (void)out_lse;
+    (void)bsz; (void)q_len; (void)kv_len; (void)n_early; (void)num_q_heads;
+    (void)num_kv_heads; (void)head_dim; (void)sm_scale; (void)causal;
+    (void)q_offset; (void)tail_mode; (void)is_streaming_head;
+    (void)sink_len; (void)window_len; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_kv_kdtree_dual_bound_prune_f32(
     const float* node_centroids, const double* node_radii,
     const float* node_aabb_min, const float* node_aabb_max,

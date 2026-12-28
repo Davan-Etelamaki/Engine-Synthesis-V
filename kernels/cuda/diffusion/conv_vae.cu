@@ -4,6 +4,7 @@
 // All entry points validate arguments, use explicit streams, and avoid globals.
 
 #include "conv_vae_tc.cuh"
+#include "common/es_stream_scratch.cuh"
 #include "diffusion_common.cuh"
 #include "diffusion_lt.cuh"
 #include "es_kernels/diffusion.h"
@@ -358,7 +359,7 @@ __global__ void rmsnorm_2d_gamma_bf16_kernel(
             }
         }
     } else {
-        __shared__ float sh_sum[WARPS][32];
+        __shared__ float sh_sum[WARPS][33]; // +1 pad avoids 32-bank stride
         const int p = blockIdx.x * 32 + tx;
         const bool active = (p < hw);
         const __nv_bfloat16* xn = x + n_base;
@@ -681,29 +682,172 @@ constexpr size_t kConvIm2colMaxBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr int kConvMaxStreams = 64;
 
 struct ConvIm2colState {
-    struct RetiredNode { __nv_bfloat16* ptr; RetiredNode* next; size_t bytes; };
+    struct RetiredNode {
+        __nv_bfloat16* ptr = nullptr;
+        RetiredNode* next = nullptr;
+        size_t bytes = 0;
+    };
     std::mutex mu;
     cudaStream_t streams[16][kConvMaxStreams] = {};
     bool valid[16][kConvMaxStreams] = {};
     __nv_bfloat16* ptrs[16][kConvMaxStreams] = {};
     size_t caps[16][kConvMaxStreams] = {};
     bool pinned[16][kConvMaxStreams] = {};
-    RetiredNode* retired[16][kConvMaxStreams] = {};
+    RetiredNode* retired[16] = {};
 };
 ConvIm2colState& conv_im2col_state() { static ConvIm2colState st; return st; }
+
+static void conv_im2col_drain_dev(int dev) {
+    if (dev < 0 || dev >= 16) return;
+    auto& st = conv_im2col_state();
+    ConvIm2colState::RetiredNode* head = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        head = st.retired[dev];
+        st.retired[dev] = nullptr;
+    }
+    if (!head) return;
+    auto restore = [&]() {
+        std::lock_guard<std::mutex> lock(st.mu);
+        ConvIm2colState::RetiredNode* tail = head;
+        while (tail->next) tail = tail->next;
+        tail->next = st.retired[dev];
+        st.retired[dev] = head;
+    };
+    int cur_dev = -1;
+    bool switched = false;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        restore();
+        return;
+    }
+    if (cur_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            restore();
+            return;
+        }
+        switched = true;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (switched) (void)cudaSetDevice(cur_dev);
+        restore();
+        return;
+    }
+    while (head) {
+        ConvIm2colState::RetiredNode* next = head->next;
+        if (head->ptr) {
+            if (cudaFree(head->ptr) != cudaSuccess) (void)cudaGetLastError();
+        }
+        delete head;
+        head = next;
+    }
+    if (switched) (void)cudaSetDevice(cur_dev);
+}
+
+static void conv_im2col_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 16) return;
+    auto& st = conv_im2col_state();
+    bool drain = false;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        for (int i = 0; i < kConvMaxStreams; ++i) {
+            if (st.valid[dev][i] && st.streams[dev][i] == s) {
+                st.pinned[dev][i] = false;
+            }
+        }
+        drain = (st.retired[dev] != nullptr);
+    }
+    if (drain && es_internal::es_dev_active_captured_graphs(dev) == 0) {
+        conv_im2col_drain_dev(dev);
+    }
+}
+
+static void conv_im2col_on_release(int cur_dev, cudaStream_t s) {
+    auto& st = conv_im2col_state();
+    int32_t act[16] = {};
+    for (int d = 0; d < 16; ++d) {
+        if (s == nullptr || cur_dev < 0 || d == cur_dev) {
+            act[d] = es_internal::es_dev_active_captured_graphs(d);
+        }
+    }
+    void* to_free[16 * kConvMaxStreams];
+    int free_dev[16 * kConvMaxStreams];
+    int n_free = 0;
+    bool drain[16] = {};
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        for (int d = 0; d < 16; ++d) {
+            if (s != nullptr && cur_dev >= 0 && d != cur_dev) continue;
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            for (int i = 0; i < kConvMaxStreams; ++i) {
+                if (!st.valid[d][i]) continue;
+                if (st.streams[d][i] != s) {
+                    if (st.pinned[d][i]) any_pinned_left = true;
+                    continue;
+                }
+                touched = true;
+                if (st.pinned[d][i]) released_pinned = true;
+                if (st.ptrs[d][i] != nullptr) {
+                    if (st.pinned[d][i] || act[d] > 0) {
+                        st.retired[d] = new ConvIm2colState::RetiredNode{
+                            st.ptrs[d][i], st.retired[d], st.caps[d][i]};
+                    } else if (n_free < 16 * kConvMaxStreams) {
+                        to_free[n_free] = st.ptrs[d][i];
+                        free_dev[n_free] = d;
+                        ++n_free;
+                    }
+                }
+                st.streams[d][i] = nullptr;
+                st.valid[d][i] = false;
+                st.ptrs[d][i] = nullptr;
+                st.caps[d][i] = 0;
+                st.pinned[d][i] = false;
+            }
+            if (touched && !released_pinned && !any_pinned_left &&
+                act[d] == 0 && st.retired[d] != nullptr) {
+                drain[d] = true;
+            }
+        }
+    }
+    for (int i = 0; i < n_free; ++i) {
+        es_internal::es_free_buf_on_dev(free_dev[i], to_free[i]);
+    }
+    for (int d = 0; d < 16; ++d) {
+        if (drain[d]) conv_im2col_drain_dev(d);
+    }
+}
 
 __nv_bfloat16* get_conv_im2col_scratch(size_t need_bytes, cudaStream_t s) {
     if (need_bytes == 0 || need_bytes > kConvIm2colMaxBytes) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(s, &capturing)) return nullptr;
+    es_internal::es_register_stream_graph_unpin_cb(&conv_im2col_on_unpin);
+    es_internal::es_register_stream_release_cb(&conv_im2col_on_release);
     auto& st = conv_im2col_state();
     std::lock_guard<std::mutex> lock(st.mu);
     int slot = -1;
-    for (int i = 0; i < kConvMaxStreams; ++i) if (st.valid[dev][i] && st.streams[dev][i] == s) { slot = i; break; }
-    if (slot < 0) for (int i = 0; i < kConvMaxStreams; ++i) if (!st.valid[dev][i]) { st.valid[dev][i]=true; st.streams[dev][i]=s; slot=i; break; }
+    for (int i = 0; i < kConvMaxStreams; ++i) {
+        if (st.valid[dev][i] && st.streams[dev][i] == s) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0 && !capturing) {
+        for (int i = 0; i < kConvMaxStreams; ++i) {
+            if (!st.valid[dev][i]) {
+                st.valid[dev][i] = true;
+                st.streams[dev][i] = s;
+                slot = i;
+                break;
+            }
+        }
+    }
     if (slot < 0) return nullptr;
     if (st.ptrs[dev][slot] && st.caps[dev][slot] >= need_bytes) {
         if (capturing) st.pinned[dev][slot] = true;
@@ -714,21 +858,20 @@ __nv_bfloat16* get_conv_im2col_scratch(size_t need_bytes, cudaStream_t s) {
     __nv_bfloat16* p = nullptr;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
         (void)cudaGetLastError();
-        if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
         alloc_bytes = need_bytes;
     }
     if (st.ptrs[dev][slot]) {
-        if (cudaStreamSynchronize(s) != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(p);
-            return nullptr;
-        }
-        if (st.pinned[dev][slot]) {
-            st.retired[dev][slot] = new ConvIm2colState::RetiredNode{st.ptrs[dev][slot], st.retired[dev][slot], st.caps[dev][slot]};
-            st.pinned[dev][slot] = false;
-        } else { (void)cudaFree(st.ptrs[dev][slot]); }
+        // Always retire replaced non-null buffers under st.mu so a concurrent host
+        // thread holding the previous pointer on the same stream cannot UAF.
+        st.retired[dev] = new ConvIm2colState::RetiredNode{
+            st.ptrs[dev][slot], st.retired[dev], st.caps[dev][slot]};
     }
-    st.ptrs[dev][slot] = p; st.caps[dev][slot] = alloc_bytes;
+    st.ptrs[dev][slot] = p;
+    st.caps[dev][slot] = alloc_bytes;
     return p;
 }
 
@@ -868,7 +1011,9 @@ size_t diff_conv_live_workspace_bytes(cudaStream_t stream) {
             if (!st.valid[d][i]) continue;
             if (stream != nullptr && st.streams[d][i] != stream) continue;
             if (st.ptrs[d][i]) total += st.caps[d][i];
-            for (auto* n = st.retired[d][i]; n; n = n->next) total += n->bytes;
+        }
+        if (stream == nullptr) {
+            for (auto* n = st.retired[d]; n; n = n->next) total += n->bytes;
         }
     }
     return total;
@@ -877,59 +1022,10 @@ size_t diff_conv_live_workspace_bytes(cudaStream_t stream) {
 void release_diff_conv_vae_stream(cudaStream_t s) {
     if (!s) return;
     es_diff_internal::release_diff_lt_stream(s);
-    int prev_dev = -1; if (cudaGetDevice(&prev_dev) != cudaSuccess) prev_dev = -1;
-    struct FreeItem {
-        int dev;
-        void* ptr;
-    };
-    FreeItem items[64];
-    int n_items = 0;
-    ConvIm2colState::RetiredNode* ret_heads[16] = {};
-    bool any_found = false;
-    {
-        auto& st = conv_im2col_state();
-        std::lock_guard<std::mutex> lock(st.mu);
-        for (int d = 0; d < 16; ++d) {
-            for (int i = 0; i < kConvMaxStreams; ++i) {
-                if (!st.valid[d][i] || st.streams[d][i] != s) continue;
-                any_found = true;
-                if (st.ptrs[d][i]) {
-                    if (n_items < 64) items[n_items++] = {d, st.ptrs[d][i]};
-                    else ret_heads[d] = new ConvIm2colState::RetiredNode{st.ptrs[d][i], ret_heads[d], st.caps[d][i]};
-                }
-                if (st.retired[d][i]) {
-                    auto* h = st.retired[d][i];
-                    auto* t = h;
-                    while (t->next) t = t->next;
-                    t->next = ret_heads[d];
-                    ret_heads[d] = h;
-                    st.retired[d][i] = nullptr;
-                }
-                st.ptrs[d][i] = nullptr;
-                st.caps[d][i] = 0;
-                st.streams[d][i] = nullptr;
-                st.valid[d][i] = false;
-                st.pinned[d][i] = false;
-            }
-        }
-    }
-    if (any_found) (void)cudaStreamSynchronize(s);
-    for (int j = 0; j < n_items; ++j) {
-        if (prev_dev >= 0 && items[j].dev != prev_dev) (void)cudaSetDevice(items[j].dev);
-        (void)cudaFree(items[j].ptr);
-        (void)cudaGetLastError();
-    }
-    for (int d = 0; d < 16; ++d) if (ret_heads[d]) {
-        if (prev_dev >= 0 && d != prev_dev) (void)cudaSetDevice(d);
-        for (auto* n = ret_heads[d]; n; ) {
-            auto* nx = n->next;
-            if (n->ptr) (void)cudaFree(n->ptr);
-            delete n;
-            n = nx;
-        }
-        (void)cudaGetLastError();
-    }
-    if (prev_dev >= 0) (void)cudaSetDevice(prev_dev);
+    int cur_dev = -1;
+    const bool have_dev = es_pin_cur_device(cur_dev);
+    (void)cudaStreamSynchronize(s);
+    conv_im2col_on_release(have_dev ? cur_dev : -1, s);
 }
 }  // namespace es_internal
 

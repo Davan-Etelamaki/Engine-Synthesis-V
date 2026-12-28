@@ -1,32 +1,15 @@
+#include "common/es_stream_scratch.cuh"
 #include "gemv/gemv_common.cuh"
-#include <atomic>
 #include <mutex>
 
 namespace {
 
-static std::atomic<float*> s_mtp_shortlist_scores[16] = {};
-static std::mutex s_mtp_shortlist_mu;
-
-static float* get_mtp_shortlist_scores() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        return nullptr;
-    }
-    float* cur = s_mtp_shortlist_scores[dev].load(std::memory_order_acquire);
-    if (cur != nullptr) {
-        return cur;
-    }
-    std::lock_guard<std::mutex> lock(s_mtp_shortlist_mu);
-    cur = s_mtp_shortlist_scores[dev].load(std::memory_order_relaxed);
-    if (cur != nullptr) {
-        return cur;
-    }
-    float* p = nullptr;
-    if (cudaMalloc(&p, (size_t)es_internal::LM_ARGMAX_MAX_BLOCKS * sizeof(float)) != cudaSuccess) {
-        return nullptr;
-    }
-    s_mtp_shortlist_scores[dev].store(p, std::memory_order_release);
-    return p;
+static float* get_mtp_shortlist_scores(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_ret, s_mu, nullptr, 0u, (size_t)es_internal::LM_ARGMAX_MAX_BLOCKS, false, stream);
 }
 
 // One-time boot kernel: decodes each 128-token EXL3 lm_head block using the exact same
@@ -49,7 +32,7 @@ void mtp_build_block_prototypes_exl3_kernel(
     constexpr float r_scale = 0.088388347648f;  // 1 / sqrt(128)
 
     __shared__ float sh_cw[128];
-    __shared__ uint32_t sh_tile[WK][64];
+    __shared__ uint32_t sh_tile[WK][68]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_chunk[128];
     __shared__ float sh_red[WK];
     __shared__ float sh_proto[MAX_SH_PROTO];
@@ -357,7 +340,7 @@ void mtp_select_top_blocks_kernel(
         sh_pinned_mask[tid] = 0u;
     }
     if (tid == 0) {
-        sh_out_cnt = 0u;
+        atomicExch(&sh_out_cnt, 0u);
     }
     __syncthreads();
 
@@ -376,7 +359,7 @@ void mtp_select_top_blocks_kernel(
                 }
             }
         }
-        sh_out_cnt = cnt;
+        atomicExch(&sh_out_cnt, cnt);
         sh_need = (uint32_t)num_hot_blocks - cnt;
         sh_prefix = 0u;
         sh_mask = 0u;
@@ -398,7 +381,7 @@ void mtp_select_top_blocks_kernel(
     #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - pass * 8;
-        sh_hist[tid] = 0u;
+        atomicExch(&sh_hist[tid], 0u);
         __syncthreads();
 
         const uint32_t cur_prefix = sh_prefix;
@@ -484,12 +467,12 @@ es_status_t es_mtp_build_block_prototypes_exl3_f16(
     if (nb <= 0 || nb > es_internal::LM_ARGMAX_MAX_BLOCKS) {
         return ES_ERR_UNSUPPORTED;
     }
-    // Pre-allocate shortlist score scratch at boot so first CUDA graph capture is allocation-free.
-    if (!get_mtp_shortlist_scores()) {
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    // Pre-allocate shortlist score scratch on this stream so first CUDA graph capture is allocation-free.
+    if (!get_mtp_shortlist_scores(cu_stream)) {
         return ES_ERR_CUDA;
     }
 
-    cudaStream_t cu_stream = (cudaStream_t)stream;
     dim3 grid((unsigned)nb, 1, 1);
     cudaError_t err = cudaSuccess;
     switch (cb) {
@@ -520,12 +503,12 @@ es_status_t es_mtp_select_hot_blocks_f16(
         return ES_ERR_INVALID_ARG;
     }
 
-    float* d_scores = get_mtp_shortlist_scores();
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    float* d_scores = get_mtp_shortlist_scores(cu_stream);
     if (!d_scores) {
         return ES_ERR_CUDA;
     }
 
-    cudaStream_t cu_stream = (cudaStream_t)stream;
     dim3 grid_score((unsigned)((nb + 7) >> 3), 1, 1);
     cudaError_t err = es_internal::launch_kernel_pdl(
         mtp_proto_score_f16_kernel,

@@ -454,7 +454,10 @@ void moe_exl3_dn_ksplit_w4_kernel(
         float acc[8][4];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
+            acc[j][0] = 0.0f;
+            acc[j][1] = 0.0f;
+            acc[j][2] = 0.0f;
+            acc[j][3] = 0.0f;
         }
 
         if constexpr (bits > 0) {
@@ -532,11 +535,17 @@ void moe_exl3_dn_ksplit_w4_kernel(
                 if (!is_last) continue;
                 es_internal_moe_dn::moe_dn_fence_acq_rel_gpu();
 
-                d0 = 0.0f; d1 = 0.0f; d2 = 0.0f; d3 = 0.0f;
+                d0 = 0.0f;
+                d1 = 0.0f;
+                d2 = 0.0f;
+                d3 = 0.0f;
                 for (int s = 0; s < split_k; ++s) {
                     const float* sp = dn_sk_partials + (((size_t)s * (size_t)total_pairs + (size_t)p) * (size_t)hidden_dim) + n0;
                     float4 sv = __ldcg(reinterpret_cast<const float4*>(sp) + lane);
-                    d0 += sv.x; d1 += sv.y; d2 += sv.z; d3 += sv.w;
+                    d0 += sv.x;
+                    d1 += sv.y;
+                    d2 += sv.z;
+                    d3 += sv.w;
                 }
             }
 
@@ -577,7 +586,10 @@ void moe_exl3_dn_ksplit_w4_kernel(
                     is_last_row = __shfl_sync(0xffffffffu, is_last_row, 0);
                     if (is_last_row) {
                         es_internal_moe_dn::moe_dn_fence_acq_rel_gpu();
-                        d0 = 0.0f; d1 = 0.0f; d2 = 0.0f; d3 = 0.0f;
+                        d0 = 0.0f;
+                        d1 = 0.0f;
+                        d2 = 0.0f;
+                        d3 = 0.0f;
                         #pragma unroll 1
                         for (int k = 0; k < top_k; ++k) {
                             if (!((valid_mask >> k) & 1u)) continue;

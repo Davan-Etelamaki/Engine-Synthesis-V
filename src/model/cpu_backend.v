@@ -114,14 +114,15 @@ mut:
 	tsp         bool
 	value_index bool
 	aqua        bool
-	loop_passes int
-	milestones  bool
-	profile     bool
+	loop_passes      int
+	milestones       bool
+	profile          bool
+	wavefront_budget bool
 }
 
 fn (o &CpuKvOptions) any_attention() bool {
 	return o.k4v4 || o.split_kv > 1 || o.sgf || o.photon || o.tsp || o.value_index || o.aqua
-		|| o.loop_passes > 1 || o.profile
+		|| o.loop_passes > 1 || o.profile || o.wavefront_budget
 }
 
 fn cpu_env_flag(name string) bool {
@@ -154,9 +155,10 @@ fn new_cpu_kv_options() CpuKvOptions {
 		tsp:         cpu_env_flag('ES_CPU_TSP')
 		value_index: cpu_env_flag('ES_CPU_VALUE_INDEX')
 		aqua:        cpu_env_flag('ES_CPU_AQUA')
-		loop_passes: loop_passes
-		milestones:  cpu_env_flag('ES_CPU_GDN_MILESTONES')
-		profile:     cpu_env_flag('ES_CPU_LAYER_PROFILE')
+		loop_passes:      loop_passes
+		milestones:       cpu_env_flag('ES_CPU_GDN_MILESTONES')
+		profile:          cpu_env_flag('ES_CPU_LAYER_PROFILE')
+		wavefront_budget: cpu_env_flag('ES_CPU_WAVEFRONT_BUDGET')
 	}
 }
 
@@ -714,7 +716,7 @@ fn (m &CpuQwen35Model) cpu_aqua_apply(mut st CpuQwen35State, kv_idx int, seq_len
 	pred := st.kv_rt.aqua_preds[kv_idx]
 	enc, k_rec, v_rec := kvmod.aqua_encode_layer(pred, st.kv_rt.aqua_cfg, k_layer, v_layer, prev_k,
 		prev_v)
-	kd, vd := kvmod.aqua_decode_layer(enc, pred, st.kv_rt.aqua_cfg, prev_k, prev_v)
+	kd, vd := kvmod.aqua_decode_layer(&enc, &pred, &st.kv_rt.aqua_cfg, prev_k, prev_v)
 	mut krec_all := st.kv_rt.aqua_k_rec.clone()
 	mut vrec_all := st.kv_rt.aqua_v_rec.clone()
 	krec_all[kv_idx] = k_rec.clone()
@@ -933,11 +935,11 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 			if st.kv_rt.opts.milestones && gslot >= 0 {
 				if pos > 0 && ((pos - 1) % st.kv_rt.gdn_tables[gslot].milestone_stride) == 0 {
 					plan := cpu_plan_gdn_milestone_restore(pos, &st.kv_rt.gdn_tables[gslot], st.kv_rt.gdn_branch_hashes) or {
-						st.kv_rt.fatal_error = 'layer ${l}: ${err}'
+						st.kv_rt.fatal_error = 'layer ' + l.str() + ': ' + err.msg()
 						return -1
 					}
-					st.conv_state[l] = plan.checkpoint.conv_state.clone()
-					st.ssm_state[l] = plan.checkpoint.recurrent_state.clone()
+					ensure_f32_copy(mut st.conv_state[l], plan.checkpoint.conv_state)
+					ensure_f32_copy(mut st.ssm_state[l], plan.checkpoint.recurrent_state)
 				}
 				removed := st.kv_rt.gdn_tables[gslot].prune_after(pos)
 				if removed > 0 {
@@ -1032,12 +1034,12 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				if (pos % st.kv_rt.gdn_tables[gslot].milestone_stride) == 0 {
 					ph := st.kv_rt.gdn_branch_hash
 					st.kv_rt.gdn_tables[gslot].record_milestone(pos, ph, st.conv_state[l], st.ssm_state[l]) or {
-						st.kv_rt.fatal_error = 'layer ${l}: GDN milestone record failed: ${err}'
+						st.kv_rt.fatal_error = 'layer ' + l.str() + ': GDN milestone record failed: ' + err.msg()
 						return -1
 					}
 					if st.kv_rt.gdn_tables[gslot].checkpoints.len > st.kv_rt.gdn_milestone_cap {
 						keep_from := st.kv_rt.gdn_tables[gslot].checkpoints.len - st.kv_rt.gdn_milestone_cap
-						st.kv_rt.gdn_tables[gslot].checkpoints = st.kv_rt.gdn_tables[gslot].checkpoints[keep_from..].clone()
+						st.kv_rt.gdn_tables[gslot].checkpoints.delete_many(0, keep_from)
 					}
 					st.kv_rt.gdn_branch_hashes.clear()
 					for cp in st.kv_rt.gdn_tables[gslot].checkpoints {
@@ -1355,4 +1357,13 @@ pub fn run_cpu_chat(model_dir string, plain_weights string, user_prompt string, 
 	tps := if res.ms > 0 { f64(res.tokens.len) * 1000.0 / f64(res.ms) } else { 0.0 }
 	println('ENGINE_SYNTHESIS_CPU_CHAT tokens=${res.tokens.len} hit_eos=${res.hit_eos} ms=${res.ms} tok_s=${tps:.2f} patched=${has_p}')
 	println('RESPONSE: ${res.text}')
+}
+
+fn ensure_f32_copy(mut dst []f32, src []f32) {
+	if dst.len != src.len {
+		dst = []f32{len: src.len}
+	}
+	for i, v in src {
+		dst[i] = v
+	}
 }

@@ -199,7 +199,10 @@ void moe_gather_had_padded_fp8_kernel(
             float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
             es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
             const float rs = r_scale * inv_scale_g;
-            o0 = h0 * rs; o1 = h1 * rs; o2 = h2 * rs; o3 = h3 * rs;
+            o0 = h0 * rs;
+            o1 = h1 * rs;
+            o2 = h2 * rs;
+            o3 = h3 * rs;
         } else {
             float2 f01 = __half22float2(x_raw.x);
             float2 f23 = __half22float2(x_raw.y);
@@ -228,7 +231,10 @@ void moe_gather_had_padded_fp8_kernel(
             float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
             es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
             const float rs = r_scale * inv_scale_u;
-            o0 = h0 * rs; o1 = h1 * rs; o2 = h2 * rs; o3 = h3 * rs;
+            o0 = h0 * rs;
+            o1 = h1 * rs;
+            o2 = h2 * rs;
+            o3 = h3 * rs;
         } else {
             float2 f01 = __half22float2(x_raw.x);
             float2 f23 = __half22float2(x_raw.y);
@@ -395,7 +401,10 @@ void moe_svh_swiglu_dsuh_padded_absmax_kernel(
                 float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
                 float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
                 es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                a0 = h0 * r_scale; a1 = h1 * r_scale; a2 = h2 * r_scale; a3 = h3 * r_scale;
+                a0 = h0 * r_scale;
+                a1 = h1 * r_scale;
+                a2 = h2 * r_scale;
+                a3 = h3 * r_scale;
             }
             va.x = __floats2half2_rn(a0, a1);
             va.y = __floats2half2_rn(a2, a3);
@@ -536,6 +545,19 @@ static bool run_moe_cublaslt_fp8_strided(
         cublasLtHandle_t handle = nullptr;
         void* ws_ptr = nullptr;
         size_t ws_cap = 0;
+
+        ~StreamSlot() {
+            // Never synchronize a raw cached stream in a static destructor: the stream may
+            // already be destroyed before process exit, causing SIGSEGV in cuStreamSynchronize.
+            stream = nullptr;
+            valid = false;
+            if (ws_ptr != nullptr) {
+                (void)cudaFree(ws_ptr);
+                ws_ptr = nullptr;
+                ws_cap = 0;
+                (void)cudaGetLastError();
+            }
+        }
     };
 
     cublasLtHandle_t lt_h = nullptr;
@@ -742,7 +764,9 @@ static bool try_moe_exl3_fp8_strided_cublas(
     if (max_B > MAX_BATCH_EXPERTS) max_B = MAX_BATCH_EXPERTS;
     if (max_B < 1) max_B = 1;
 
-    MoeRuntimeWorkspace& ws = es_internal_moe_rt::get_moe_ws();
+    MoeRuntimeWorkspace* ws_p = es_internal_moe_rt::get_moe_ws(stream);
+    if (!ws_p) return false;
+    MoeRuntimeWorkspace& ws = *ws_p;
     es_internal_moe_rt::MoeCublasHostState& ch = es_internal_moe_rt::get_moe_cublas_host();
     if (!ch.ensure_init()) return false;
     es_internal_moe_rt::MoeCublasPinnedHost* ph = ch.pinned;
@@ -1033,9 +1057,31 @@ bool try_moe_exl3_fp8_strided_cublas_cb(int32_t cb,
     if (cb == 1) return try_moe_exl3_fp8_strided_cublas<1>(stream, hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, d_down_trellis, d_down_suh, d_down_svh, out_f16, rows, hidden_dim, inter_dim, top_k, gate_up_bpw, down_bpw, d_gate_bpw, d_up_bpw, d_down_bpw, out_err);
     if (cb == 2) return try_moe_exl3_fp8_strided_cublas<2>(stream, hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, d_down_trellis, d_down_suh, d_down_svh, out_f16, rows, hidden_dim, inter_dim, top_k, gate_up_bpw, down_bpw, d_gate_bpw, d_up_bpw, d_down_bpw, out_err);
 #else
-    (void)cb; (void)stream; (void)hidden_f16; (void)d_expert_ids; (void)d_weights; (void)d_gate_trellis; (void)d_gate_suh; (void)d_gate_svh;
-    (void)d_up_trellis; (void)d_up_suh; (void)d_up_svh; (void)d_down_trellis; (void)d_down_suh; (void)d_down_svh; (void)out_f16;
-    (void)rows; (void)hidden_dim; (void)inter_dim; (void)top_k; (void)gate_up_bpw; (void)down_bpw; (void)d_gate_bpw; (void)d_up_bpw; (void)d_down_bpw; (void)out_err;
+    (void)cb;
+    (void)stream;
+    (void)hidden_f16;
+    (void)d_expert_ids;
+    (void)d_weights;
+    (void)d_gate_trellis;
+    (void)d_gate_suh;
+    (void)d_gate_svh;
+    (void)d_up_trellis;
+    (void)d_up_suh;
+    (void)d_up_svh;
+    (void)d_down_trellis;
+    (void)d_down_suh;
+    (void)d_down_svh;
+    (void)out_f16;
+    (void)rows;
+    (void)hidden_dim;
+    (void)inter_dim;
+    (void)top_k;
+    (void)gate_up_bpw;
+    (void)down_bpw;
+    (void)d_gate_bpw;
+    (void)d_up_bpw;
+    (void)d_down_bpw;
+    (void)out_err;
 #endif
     return false;
 }

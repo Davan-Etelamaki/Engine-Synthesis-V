@@ -191,12 +191,18 @@ fn (mut h Handler) handle_kv_import(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/kv/import', 'method_not_allowed')
 	}
+	_ := decode_json_object(req.data) or {
+		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
 	return err_resp_status(501, 'KV page import is not wired to live GPU page table', 'unsupported_operation')
 }
 
 fn (mut h Handler) handle_kv_pivot(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/kv/pivot', 'method_not_allowed')
+	}
+	_ := decode_json_object(req.data) or {
+		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
 	return err_resp_status(501, 'KV split-layer pivot is not wired to live disaggregated scheduler', 'unsupported_operation')
 }
@@ -668,11 +674,23 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 	} else {
 		substrate.RequestLogStats{}
 	}
+	buf_acq, buf_hits, buf_rel, buf_cur := h.buf_pool.stats()
+	bm_stats := if h.branch_memo != unsafe { nil } {
+		h.branch_memo.stats()
+	} else {
+		BranchReadoutStats{}
+	}
 	mut expert_top_n := 0
 	mut expert_ent0 := 0.0
 	if h.expert_heat != unsafe { nil } {
 		expert_top_n = h.expert_heat.top_experts(8).len
 		expert_ent0 = h.expert_heat.layer_entropy(0)
+	}
+	vision_cache_entries := if h.opts.model != unsafe { nil }
+		&& h.opts.model.vision_enc != unsafe { nil } {
+		h.opts.model.vision_enc.encoder_cache.len()
+	} else {
+		0
 	}
 	h.mu.@lock()
 	mut nvtx_events := []substrate.NvtxTraceEvent{}
@@ -721,7 +739,16 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 	} else {
 		false
 	}
-	body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_s.to_json()},"ecu":{"mode":${jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${jstr(ecu_act.reason)}},"shm_path":${jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
+	gpu_health_json := if h.metrics != unsafe { nil } && h.metrics.gpu_health != unsafe { nil } {
+		mut gh_ref := h.metrics.gpu_health
+		gh_ref.snapshot().to_json()
+	} else {
+		'null'
+	}
+	h.api_monitor_mu.@lock()
+	api_monitor_json := h.api_monitor.to_json()
+	h.api_monitor_mu.unlock()
+	body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_slots":[${active_slots_json.join(',')}],"active_slot_count":${active_slots_json.len},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"kv_tiers":{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"disk_tier_bytes":${disk_bytes},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}},"vision_encoder_cache":{"entries":${vision_cache_entries}},"xgrammar_cache":{"hits":${gmc_hits},"misses":${gmc_misses}},"buffer_pool":{"acquires":${buf_acq},"hits":${buf_hits},"releases":${buf_rel},"pooled":${buf_cur}},"branch_memo":{"hits":${bm_stats.hits},"misses":${bm_stats.misses},"evictions":${bm_stats.evictions},"size":${bm_stats.size}},"request_log":{"enabled":${rl_stats.enabled},"written_count":${rl_stats.written_count},"rotation_count":${rl_stats.rotation_count}},"expert_heat":{"top_k_count":${expert_top_n},"layer0_entropy":${expert_ent0:.4f}},"nvtx_folded":${nvtx_folded_json},"nvml":${nvml_s.to_json()},"gpu_health":${gpu_health_json},"api_monitor":${api_monitor_json},"ecu":{"mode":${jstr(cfg.power_mode)},"throttle_level":${ecu_act.throttle_level},"target_max_batch":${ecu_act.target_max_batch},"chunk_size_scale":${ecu_act.chunk_size_scale:.2f},"reason":${jstr(ecu_act.reason)}},"shm_path":${jstr(shm_path)},"shm_ok":${shm_ok},"recent_requests":${recent_sb.str()}}'
 	return json_resp(.ok, body)
 }
 
@@ -916,6 +943,16 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 	mut disk_pages := 0
 	mut disk_bytes := u64(0)
 	mut sm := h.sched.metrics()
+	mut host_kv_stats := kv.HostKvPoolStats{}
+	mut photon_eff := 0
+	mut photon_save := f32(1.0)
+	mut photon_compress := false
+	mut pinned_sys_pages := 0
+	mut rc_entries := 0
+	mut rc_hits := u64(0)
+	mut rc_misses := u64(0)
+	mut rc_bypass := u64(0)
+	mut state_tier_resident := 0
 	mut pt_ref := h.pt
 	mut disk_ref := h.disk
 	mut sched_ref := h.sched
@@ -925,11 +962,27 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 	mut dp_ptr := &disk_pages
 	mut db_ptr := &disk_bytes
 	mut sm_ptr := &sm
-	h.run_serialized(fn [mut pt_ref, mut disk_ref, mut sched_ref, mut up_ptr, mut tp_ptr, mut rp_ptr, mut dp_ptr, mut db_ptr, mut sm_ptr] () {
+	mut hs_ptr := &host_kv_stats
+	mut pe_ptr := &photon_eff
+	mut ps_ptr := &photon_save
+	mut pc_ptr := &photon_compress
+	mut psp_ptr := &pinned_sys_pages
+	mut rce_ptr := &rc_entries
+	mut rch_ptr := &rc_hits
+	mut rcm_ptr := &rc_misses
+	mut rcb_ptr := &rc_bypass
+	mut stc_ptr := &state_tier_resident
+	h.run_serialized(fn [mut pt_ref, mut disk_ref, mut sched_ref, mut up_ptr, mut tp_ptr, mut rp_ptr, mut dp_ptr, mut db_ptr, mut sm_ptr, mut hs_ptr, mut pe_ptr, mut ps_ptr, mut pc_ptr, mut psp_ptr, mut rce_ptr, mut rch_ptr, mut rcm_ptr, mut rcb_ptr, mut stc_ptr] () {
 		mut up := 0
 		for p in pt_ref.pages {
 			if p.state != .free_page {
 				up++
+			}
+		}
+		mut pinned_pages := 0
+		for k in pt_ref.sys_stash.keys() {
+			if entry := pt_ref.get_pinned_sys(k) {
+				pinned_pages += entry.page_ids.len
 			}
 		}
 		unsafe {
@@ -939,9 +992,19 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 			*dp_ptr = pt_ref.disk_prefix_pages_count()
 			*db_ptr = if disk_ref != unsafe { nil } { disk_ref.stats().used_bytes } else { u64(0) }
 			*sm_ptr = sched_ref.metrics()
+			*hs_ptr = pt_ref.host_kv_pool_stats()
+			*pe_ptr = pt_ref.photon_effective_tokens()
+			*ps_ptr = pt_ref.photon_bandwidth_savings()
+			*pc_ptr = pt_ref.photon_hier.should_compress_prefill(pt_ref.photon_hier.total_tokens)
+			*psp_ptr = pinned_pages
+			*rce_ptr = pt_ref.response_cache.entries.len
+			*rch_ptr = pt_ref.response_cache.hits
+			*rcm_ptr = pt_ref.response_cache.misses
+			*rcb_ptr = pt_ref.response_cache.bypass
+			*stc_ptr = sched_ref.gdn_mgr.state_tier_cache.resident_count()
 		}
 	})
-	return json_resp(.ok, '{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"ram_budget_mb":${cfg.sysmem_kv_mb},"disk_pages":${disk_pages},"disk_used_bytes":${disk_bytes},"disk_cache_mb":${cfg.disk_cache_mb},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"namespace_hash":"${h.namespace_hash:016x}"}')
+	return json_resp(.ok, '{"vram_pages_used":${used_pages},"vram_pages_total":${total_pages},"ram_pages":${ram_pages},"ram_budget_mb":${cfg.sysmem_kv_mb},"disk_pages":${disk_pages},"disk_used_bytes":${disk_bytes},"disk_cache_mb":${cfg.disk_cache_mb},"radix_prefix_hits":${sm.radix_prefix_hits},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits},"host_kv_resident_pages":${host_kv_stats.resident_pages},"host_kv_stored_pages":${host_kv_stats.stored_pages},"host_kv_used_bytes":${host_kv_stats.used_host_bytes},"host_kv_max_bytes":${host_kv_stats.max_host_bytes},"host_kv_hits":${host_kv_stats.hits},"host_kv_misses":${host_kv_stats.misses},"photon_effective_tokens":${photon_eff},"photon_bandwidth_savings":${photon_save:.4f},"photon_compress_prefill":${photon_compress},"pinned_sys_pages":${pinned_sys_pages},"state_tier_cache_resident":${state_tier_resident},"response_cache":{"entries":${rc_entries},"hits":${rc_hits},"misses":${rc_misses},"bypass":${rc_bypass}},"namespace_hash":"${h.namespace_hash:016x}"}')
 }
 
 const max_slot_saves = 64

@@ -145,7 +145,9 @@ void run_moe_prefill_bit_exact_determinism(const TestArgs& args, int& fails) {
 
     for (int e = 0; e < num_experts; ++e) {
         auto& ex = exps[e];
-        ex.g_tr.resize(gu_u32); ex.u_tr.resize(gu_u32); ex.d_tr.resize(dn_u32);
+        ex.g_tr.resize(gu_u32);
+        ex.u_tr.resize(gu_u32);
+        ex.d_tr.resize(dn_u32);
         exl3_ref::fill_rand_trellis(ex.g_tr, rng);
         exl3_ref::fill_rand_trellis(ex.u_tr, rng);
         exl3_ref::fill_rand_trellis(ex.d_tr, rng);
@@ -303,15 +305,29 @@ void run_moe_prefill_bit_exact_determinism(const TestArgs& args, int& fails) {
                 all_ok && non_finite == 0 && total_diff_bits == 0,
                 (float)total_diff_bits, err.rel_l2, us, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts));
+    CUDA_CHECK(cudaFree(d_hidden));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_wts));
     CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out));
-    CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr)); CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 
@@ -526,15 +542,31 @@ void run_moe_prefill_nvfp4_bit_exact_determinism_case(
                 all_ok && non_finite == 0 && total_diff_bits == 0,
                 (float)total_diff_bits, err.rel_l2, us, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts));
-    CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_out_fp8));
-    CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr)); CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree(d_hidden));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_wts));
+    CUDA_CHECK(cudaFree(d_scratch));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_out_fp8));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 
@@ -709,15 +741,31 @@ void run_moe_decode_graph_survives_prefill_growth(const TestArgs& /*args*/, int&
     if (exec) cudaGraphExecDestroy(exec);
     if (graph) cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
-    CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts));
-    CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out_dec)); CUDA_CHECK(cudaFree(d_out_pre));
-    CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr)); CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree(d_hidden));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_wts));
+    CUDA_CHECK(cudaFree(d_scratch));
+    CUDA_CHECK(cudaFree(d_out_dec));
+    CUDA_CHECK(cudaFree(d_out_pre));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 
@@ -842,7 +890,9 @@ void run_moe_ballot_verify_det10(const TestArgs& /*args*/, int& fails) {
                 }
             }
         }
-        CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts));
+        CUDA_CHECK(cudaFree(d_hidden));
+        CUDA_CHECK(cudaFree(d_ids));
+        CUDA_CHECK(cudaFree(d_wts));
         CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out));
     }
     es_set_moe_ballot_verify_enabled(prev_en);
@@ -850,13 +900,25 @@ void run_moe_ballot_verify_det10(const TestArgs& /*args*/, int& fails) {
     report_case("moe_ballot_verify_det10_r4_r8", all_ok && total_diff_bits == 0,
                 (float)total_diff_bits, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr)); CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 
@@ -895,7 +957,9 @@ void run_moe_prefill_zero_memset_pruned_dirty_guard(const TestArgs& /*args*/, in
 
     for (int e = 0; e < num_experts; ++e) {
         auto& ex = exps[e];
-        ex.g_tr.resize(gu_u32); ex.u_tr.resize(gu_u32); ex.d_tr.resize(dn_u32);
+        ex.g_tr.resize(gu_u32);
+        ex.u_tr.resize(gu_u32);
+        ex.d_tr.resize(dn_u32);
         exl3_ref::fill_rand_trellis(ex.g_tr, rng);
         exl3_ref::fill_rand_trellis(ex.u_tr, rng);
         exl3_ref::fill_rand_trellis(ex.d_tr, rng);
@@ -1119,13 +1183,25 @@ void run_moe_prefill_zero_memset_pruned_dirty_guard(const TestArgs& /*args*/, in
     CUDA_CHECK(cudaFree(d_ids_dirty)); CUDA_CHECK(cudaFree(d_wts_dirty));
     CUDA_CHECK(cudaFree(d_ids_pruned)); CUDA_CHECK(cudaFree(d_wts_pruned));
     CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out));
-    CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr)); CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 

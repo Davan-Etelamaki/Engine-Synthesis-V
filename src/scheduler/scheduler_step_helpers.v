@@ -313,7 +313,7 @@ fn (mut s Scheduler) stage_transfer_draft_tokens(job_id int, draft_tokens []u32)
 fn (mut s Scheduler) tag_decode_page_fences(job_idx int, page_ids []int, fence_epoch u64, bucket int, mut outputs []StepOutput) bool {
 	for pid in page_ids {
 		if !s.pt.tag_page_fence_epoch(pid, fence_epoch) {
-			outputs << s.fault_job(job_idx, 'kv_fence_tag', 'failed to tag page fence epoch pid=${pid}',
+			outputs << s.fault_job(job_idx, 'kv_fence_tag', 'failed to tag page fence epoch pid=' + pid.str(),
 				bucket)
 			return false
 		}
@@ -362,5 +362,74 @@ fn (mut s Scheduler) finalize_step_batch_epilogue(step_t0 i64, step_now i64, dec
 	// host snapshots into the live HostChatsPool + RadixTree.
 	s.pt.advance_page_fence_epoch(s.step_counter)
 	s.radix_tree.advance_fence_epoch(s.step_counter)
-	_ = s.deferred_copies.drain_post_done_copies(mut s.host_chats, mut s.radix_tree, ps)
+	drained := s.deferred_copies.drain_post_done_copies(mut s.host_chats, mut s.radix_tree, ps)
+	if drained > 0 && s.host_chats.len() == 0 {
+		eprintln('[scheduler] WARN: drained ${drained} post-done copies but host_chats pool is empty')
+	}
+}
+
+fn collect_verified_emitted_tokens(vout ForwardVerifyOutput, draft_tokens []u32, accepted int, stop_tokens []u32) ([]u32, bool, int, bool, int) {
+	mut emitted := []u32{cap: accepted + 1 + vout.extra_emitted_tokens.len}
+	mut hit_stop := vout.finished
+	mut accepted_kept := 0
+	for i := 0; i < accepted; i++ {
+		t := if i < vout.accepted_tokens.len {
+			vout.accepted_tokens[i]
+		} else {
+			draft_tokens[i]
+		}
+		if t in stop_tokens {
+			hit_stop = true
+			break
+		}
+		emitted << t
+		accepted_kept++
+	}
+	mut has_bonus := false
+	if !hit_stop {
+		if vout.next_token in stop_tokens {
+			hit_stop = true
+		} else {
+			emitted << vout.next_token
+			has_bonus = true
+		}
+	}
+	extra_start := emitted.len
+	if !hit_stop && vout.extra_emitted_tokens.len > 0 {
+		for et in vout.extra_emitted_tokens {
+			if et in stop_tokens {
+				hit_stop = true
+				break
+			}
+			emitted << et
+		}
+	}
+	return emitted, hit_stop, accepted_kept, has_bonus, extra_start
+}
+
+fn (mut s Scheduler) enqueue_post_done_snapshot(j &Job, reason string, empty_int []int, empty_u8 []u8) {
+	hygiene := kv.DecodeHygieneInput{
+		finish_reason:   reason
+		decoded_tokens:  j.tokens.len
+		min_keep_tokens: 1
+	}
+	_ = s.deferred_copies.enqueue_post_done_copy(kv.PostDecodeSnapshot{
+		chat_id:         'job_' + j.id.str()
+		full_tokens:     j.tokens.clone()
+		page_ids:        empty_int
+		gdn_state_bytes: empty_u8
+		indexer_bytes:   empty_u8
+		hygiene:         hygiene
+	})
+}
+
+fn replace_u32_slice(mut dst []u32, src []u32) {
+	dst.clear()
+	for v in src {
+		dst << v
+	}
+}
+
+fn fresh_u32_buf() []u32 {
+	return []u32{}
 }

@@ -335,18 +335,17 @@ struct GuardedBuf {
     const T* cptr() const { return reinterpret_cast<const T*>(d_base + kCanaryBytes + shift_bytes); }
 
     void reset_canaries() {
-        if (g_quick_mode && alloc_bytes > (4u << 20)) {
-            CUDA_CHECK(cudaMemcpy(d_base, h_canary_pattern.data(), kCanaryBytes, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_base + alloc_bytes - kCanaryBytes, h_canary_pattern.data(),
-                                  kCanaryBytes, cudaMemcpyHostToDevice));
-            return;
-        }
-        std::vector<uint8_t> full(alloc_bytes);
-        for (size_t i = 0; i < alloc_bytes; i += 4) {
+        constexpr size_t kChunkBytes = 4u << 20;
+        const size_t fill_sz = (alloc_bytes < kChunkBytes) ? alloc_bytes : kChunkBytes;
+        std::vector<uint8_t> chunk(fill_sz);
+        for (size_t i = 0; i < fill_sz; i += 4) {
             const uint32_t w = ((i / 4) & 1u) ? kPoisonNanF32 : kCanaryDead;
-            std::memcpy(&full[i], &w, (i + 4 <= alloc_bytes) ? 4 : (alloc_bytes - i));
+            std::memcpy(&chunk[i], &w, (i + 4 <= fill_sz) ? 4 : (fill_sz - i));
         }
-        CUDA_CHECK(cudaMemcpy(d_base, full.data(), alloc_bytes, cudaMemcpyHostToDevice));
+        for (size_t off = 0; off < alloc_bytes; off += fill_sz) {
+            const size_t n = (alloc_bytes - off < fill_sz) ? (alloc_bytes - off) : fill_sz;
+            CUDA_CHECK(cudaMemcpy(d_base + off, chunk.data(), n, cudaMemcpyHostToDevice));
+        }
         CUDA_CHECK(cudaMemcpy(d_base, h_canary_pattern.data(), kCanaryBytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_base + alloc_bytes - kCanaryBytes, h_canary_pattern.data(),
                               kCanaryBytes, cudaMemcpyHostToDevice));

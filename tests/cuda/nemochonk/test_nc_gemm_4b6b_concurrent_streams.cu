@@ -180,8 +180,14 @@ static void run_concurrent_case(
     GuardedBuf<half> gx_a(x_elems), gsuh_a(k_dim), gsvh_a(n_dim), gwx_a(x_elems), gy_a(y_elems);
     GuardedBuf<half> gx_b(x_elems), gsuh_b(k_dim), gsvh_b(n_dim), gwx_b(x_elems), gy_b(y_elems);
     GuardedBuf<uint32_t> gt_a(t_elems), gt_b(t_elems);
-    gx_a.upload(hx_a); gsuh_a.upload(hsuh_a); gsvh_a.upload(hsvh_a); gt_a.upload(ht_a);
-    gx_b.upload(hx_b); gsuh_b.upload(hsuh_b); gsvh_b.upload(hsvh_b); gt_b.upload(ht_b);
+    gx_a.upload(hx_a);
+    gsuh_a.upload(hsuh_a);
+    gsvh_a.upload(hsvh_a);
+    gt_a.upload(ht_a);
+    gx_b.upload(hx_b);
+    gsuh_b.upload(hsuh_b);
+    gsvh_b.upload(hsvh_b);
+    gt_b.upload(ht_b);
 
     // Single-stream reference on each stream independently.
     gwx_a.poison_and_verify(1);

@@ -315,9 +315,10 @@ fn sd35_apply_optional_cpu_adapters(params &Sd35DenoiseParams) !Sd35OptionalAdap
 			|| params.t2i_features.len == 0 {
 			return error('run_sd35_denoising: t2i_adapter requires non-empty t2i_hint, valid dims, and t2i_features')
 		}
-		t2i_out = [][]f32{cap: params.t2i_features.len}
-		for fm in params.t2i_features {
-			t2i_out << fm.clone()
+		t2i_out = [][]f32{len: params.t2i_features.len}
+		for i, fm in params.t2i_features {
+			t2i_out[i] = []f32{len: fm.len}
+			copy(mut t2i_out[i], fm)
 		}
 		fmaps := apply_t2i_adapter_cpu_f32(params.t2i_adapter, params.t2i_hint, 1,
 			params.t2i_hint_h, params.t2i_hint_w, mut t2i_out, params.t2i_scale)!
@@ -945,7 +946,7 @@ pub fn sd35_forward(pipe &Sd35Pipeline, latent []f32, width int, height int, sig
 				if ch_p != h_p || cw_p != w_p {
 					return error('sd35_forward: control map grid mismatch for ${cn.name}')
 				}
-				sd35_assert_all_finite(control_maps[ui], 'control_map[${ui}]')!
+				sd35_assert_all_finite(control_maps[ui], 'control_map')!
 				ctrl_tokens := sd35_linear_forward(ctrl_patches, &cn.control_proj, img_len, [])!
 				cn_res_list[ui] = sd35_controlnet_residuals(&pipe.cfg, &cn, img_tokens, img_len,
 					ctrl_tokens, txt_tokens, txt_len, cond_vec)!
@@ -958,13 +959,15 @@ pub fn sd35_forward(pipe &Sd35Pipeline, latent []f32, width int, height int, sig
 		}
 	}
 
+	mut res_slices := [][]f32{cap: control_units.len}
+	mut res_weights := []f32{cap: control_units.len}
 	for bi := 0; bi < pipe.cfg.depth; bi++ {
 		img_tokens, txt_tokens = sd35_joint_block_forward(img_tokens, img_len, txt_tokens,
 			txt_len, cond_vec, &pipe.weights.blocks[bi], &pipe.cfg, bi, pipe.lora_adapters,
 			active_loras)!
 		if control_units.len > 0 {
-			mut res_slices := [][]f32{}
-			mut res_weights := []f32{}
+			res_slices.clear()
+			res_weights.clear()
 			for ui, unit in control_units {
 				if cn_res_list[ui].len <= bi {
 					continue
@@ -1095,14 +1098,24 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 
 	mut steps_run := 0
 	mut ms_state := MultistepSolverState{}
-	mut prev_d := []f64{}
+	defer {
+		ms_state.reset()
+	}
+	empty_f64 := []f64{}
+	mut prev_d := []f64{len: latent.len}
+	mut has_prev_d := false
 	mut prev_sigma := 0.0
+	mut s64 := []f64{len: latent.len}
+	mut v1 := []f64{len: latent.len}
+	mut next64 := []f64{len: latent.len}
+	mut v2 := []f64{len: latent.len}
+	mut p64 := []f64{len: latent.len}
+	mut dn := []f64{len: latent.len}
 	for i := start_idx; i < params.steps; i++ {
 		step_frac := if params.steps > 1 { f32(i) / f32(params.steps - 1) } else { f32(0.0) }
 		sigma := sigmas[i]
 		sigma_next := sigmas[i + 1]
 		if params.sampler in [.heun, .dpmpp_2m, .unipc] {
-			mut s64 := []f64{len: latent.len}
 			for j, v in latent {
 				s64[j] = f64(v)
 			}
@@ -1111,17 +1124,20 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 				params.pos_context, params.pos_txt_len, params.pos_pooled, params.neg_context,
 				params.neg_txt_len, params.neg_pooled, params.lora_units, params.control_units,
 				params.control_maps, step_frac)!
-			mut v1 := []f64{len: latent.len}
 			if sigma != sigma_next {
 				inv_dt := 1.0 / (sigma_next - sigma)
 				for j := 0; j < latent.len; j++ {
 					v1[j] = (f64(pred_next32[j]) - s64[j]) * inv_dt
 				}
+			} else {
+				for j := 0; j < v1.len; j++ {
+					v1[j] = 0.0
+				}
 			}
-			mut next64 := s64.clone()
+			copy(mut next64, s64)
 			match params.sampler {
 				.heun {
-					mut v2 := v1.clone()
+					copy(mut v2, v1)
 					if sigma_next > 0.0 {
 						c2 := sd35_forward(pipe, pred_next32, params.width, params.height,
 							f32(sigma_next), params.pos_context, params.pos_txt_len,
@@ -1141,25 +1157,25 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params &Sd35DenoiseParams) !Sd35De
 				}
 				.unipc {
 					d0 := convert_pred_to_x0_f64(s64, v1, sigma, .flow)!
-					mut dn := d0.clone()
+					copy(mut dn, d0)
 					if sigma_next > 0.0 {
 						c2 := sd35_forward(pipe, pred_next32, params.width, params.height,
 							f32(sigma_next), params.pos_context, params.pos_txt_len,
 							params.pos_pooled, params.lora_units, params.control_units,
 							params.control_maps, step_frac)!
-						mut v2 := []f64{len: c2.len}
 						for j, vv in c2 {
 							v2[j] = f64(vv)
 						}
-						mut p64 := []f64{len: pred_next32.len}
 						for j, pv in pred_next32 {
 							p64[j] = f64(pv)
 						}
 						dn = convert_pred_to_x0_f64(p64, v2, sigma_next, .flow)!
 					}
-					next64 = unipc_corrector_step_f64(s64, d0, prev_d, dn, sigma, sigma_next,
+					prev_arg := if has_prev_d { prev_d } else { empty_f64 }
+					next64 = unipc_corrector_step_f64(s64, d0, prev_arg, dn, sigma, sigma_next,
 						prev_sigma)!
-					prev_d = d0.clone()
+					copy(mut prev_d, d0)
+					has_prev_d = true
 					prev_sigma = sigma
 				}
 				else {}

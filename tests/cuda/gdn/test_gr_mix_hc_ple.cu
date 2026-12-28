@@ -146,10 +146,18 @@ void run_gr_int8_decode(const TestArgs& args, int& fails) {
     report_case("gr_mix_int8_decode_r1_h1024_m4_lr256", pass, mx, e_mix.rel_l2, us, bytes, 0.0, fails);
 
     CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_nw));
-    CUDA_CHECK(cudaFree(d_down));    CUDA_CHECK(cudaFree(d_up));    CUDA_CHECK(cudaFree(d_inj));
-    CUDA_CHECK(cudaFree(d_down_i8)); CUDA_CHECK(cudaFree(d_up_i8)); CUDA_CHECK(cudaFree(d_inj_i8));
-    CUDA_CHECK(cudaFree(d_down_sc)); CUDA_CHECK(cudaFree(d_up_sc)); CUDA_CHECK(cudaFree(d_inj_sc));
-    CUDA_CHECK(cudaFree(d_post));    CUDA_CHECK(cudaFree(d_mix));   CUDA_CHECK(cudaFree(d_dots));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_inj));
+    CUDA_CHECK(cudaFree(d_down_i8));
+    CUDA_CHECK(cudaFree(d_up_i8));
+    CUDA_CHECK(cudaFree(d_inj_i8));
+    CUDA_CHECK(cudaFree(d_down_sc));
+    CUDA_CHECK(cudaFree(d_up_sc));
+    CUDA_CHECK(cudaFree(d_inj_sc));
+    CUDA_CHECK(cudaFree(d_post));
+    CUDA_CHECK(cudaFree(d_mix));
+    CUDA_CHECK(cudaFree(d_dots));
 }
 
 void run_gr_apply_down_up_int8_case(
@@ -253,9 +261,17 @@ void run_gr_apply_down_up_int8_case(
     ErrStats e_post = compute_err_f32(got_post.data(), ref_post.data(), (size_t)hc_mult);
     ErrStats e_dots = compute_err_f32(got_dots.data(), ref_dots.data(), (size_t)lowrank);
 
-    // CUDA Graph capture + multi-replay safety test
+    // CUDA Graph capture + multi-replay safety test (warm cap_stream before capture)
     cudaStream_t cap_stream = nullptr;
     CUDA_CHECK(cudaStreamCreate(&cap_stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_streams_got, h_streams_init.data(), h_streams_init.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, cap_stream));
+    ES_CHECK(es_gr_apply_down_up_int8_f32(
+        d_streams_got, d_sub, d_prev_post, d_nw,
+        d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
+        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, cap_stream));
+    CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
@@ -276,6 +292,29 @@ void run_gr_apply_down_up_int8_case(
     CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
     CUDA_CHECK(cudaGraphDestroy(graph));
     CUDA_CHECK(cudaStreamDestroy(cap_stream));
+
+    // Fail-closed negative test: capturing on an unwarmed stream must return ES_ERR_CUDA
+    // rather than launching with NULL stream-keyed scratch buffers.
+    cudaStream_t unwarmed_stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&unwarmed_stream));
+    cudaGraph_t unwarmed_graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(unwarmed_stream, cudaStreamCaptureModeGlobal));
+    es_status_t unwarmed_rc = es_gr_apply_down_up_int8_f32(
+        d_streams_got, d_sub, d_prev_post, d_nw,
+        d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
+        eps, d_post_got, d_mix_got, d_dots_got, rows, hidden_dim, hc_mult, lowrank, unwarmed_stream);
+    cudaError_t end_err = cudaStreamEndCapture(unwarmed_stream, &unwarmed_graph);
+    if (unwarmed_graph != nullptr) CUDA_CHECK(cudaGraphDestroy(unwarmed_graph));
+    CUDA_CHECK(cudaStreamDestroy(unwarmed_stream));
+    if (end_err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (unwarmed_rc != ES_ERR_CUDA) {
+        fprintf(stderr, "FAIL: unwarmed capture stream expected ES_ERR_CUDA (%d), got %d\n",
+                (int)ES_ERR_CUDA, (int)unwarmed_rc);
+        std::exit(1);
+    }
 
     const int wu = std::max(args.warmup, 20);
     const int it = std::max(args.iters, 200);
@@ -320,9 +359,15 @@ void run_gr_apply_down_up_int8_case(
     CUDA_CHECK(cudaFree(d_streams_ref)); CUDA_CHECK(cudaFree(d_streams_got));
     CUDA_CHECK(cudaFree(d_sub));         CUDA_CHECK(cudaFree(d_prev_post));
     CUDA_CHECK(cudaFree(d_nw));
-    CUDA_CHECK(cudaFree(d_down));        CUDA_CHECK(cudaFree(d_up));        CUDA_CHECK(cudaFree(d_inj));
-    CUDA_CHECK(cudaFree(d_down_i8));     CUDA_CHECK(cudaFree(d_up_i8));     CUDA_CHECK(cudaFree(d_inj_i8));
-    CUDA_CHECK(cudaFree(d_down_sc));     CUDA_CHECK(cudaFree(d_up_sc));     CUDA_CHECK(cudaFree(d_inj_sc));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_inj));
+    CUDA_CHECK(cudaFree(d_down_i8));
+    CUDA_CHECK(cudaFree(d_up_i8));
+    CUDA_CHECK(cudaFree(d_inj_i8));
+    CUDA_CHECK(cudaFree(d_down_sc));
+    CUDA_CHECK(cudaFree(d_up_sc));
+    CUDA_CHECK(cudaFree(d_inj_sc));
     CUDA_CHECK(cudaFree(d_post_ref));    CUDA_CHECK(cudaFree(d_post_got));
     CUDA_CHECK(cudaFree(d_mix_ref));     CUDA_CHECK(cudaFree(d_mix_got));
     CUDA_CHECK(cudaFree(d_dots_ref));    CUDA_CHECK(cudaFree(d_dots_got));
@@ -426,9 +471,15 @@ void run_gr_prefill_fused(const TestArgs& args, int& fails) {
     bool pass = (e_mix.rel_l2 < 1.5e-2f && mx < 0.08f);
     report_case(label, pass, mx, e_mix.rel_l2, us, 0.0, flops, fails);
 
-    CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_sub)); CUDA_CHECK(cudaFree(d_prev_post));
-    CUDA_CHECK(cudaFree(d_nw));      CUDA_CHECK(cudaFree(d_down)); CUDA_CHECK(cudaFree(d_up));
-    CUDA_CHECK(cudaFree(d_inj));     CUDA_CHECK(cudaFree(d_post)); CUDA_CHECK(cudaFree(d_mix));
+    CUDA_CHECK(cudaFree(d_streams));
+    CUDA_CHECK(cudaFree(d_sub));
+    CUDA_CHECK(cudaFree(d_prev_post));
+    CUDA_CHECK(cudaFree(d_nw));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_inj));
+    CUDA_CHECK(cudaFree(d_post));
+    CUDA_CHECK(cudaFree(d_mix));
     CUDA_CHECK(cudaFree(d_dots));
 }
 
@@ -819,8 +870,12 @@ void run_ple_inject_and_verify_tests(int& fails) {
                     std::max(es.max_abs, ec.max_abs), std::max(es.rel_l2, ec.rel_l2),
                     0.0f, 0.0, 0.0, fails);
 
-        CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_cstate)); CUDA_CHECK(cudaFree(d_stage_cstate));
-        CUDA_CHECK(cudaFree(d_key));     CUDA_CHECK(cudaFree(d_val));    CUDA_CHECK(cudaFree(d_slots));
+        CUDA_CHECK(cudaFree(d_streams));
+        CUDA_CHECK(cudaFree(d_cstate));
+        CUDA_CHECK(cudaFree(d_stage_cstate));
+        CUDA_CHECK(cudaFree(d_key));
+        CUDA_CHECK(cudaFree(d_val));
+        CUDA_CHECK(cudaFree(d_slots));
     }
 
     CUDA_CHECK(cudaFree(d_nk)); CUDA_CHECK(cudaFree(d_nq));
@@ -845,7 +900,11 @@ void run_gr_mix_law33_sabotage_and_roofline(int& fails) {
     law33::GuardedBuf<float> g_dots((size_t)rows * (lowrank + hc_mult));
     law33::GuardedBuf<half> g_nw(k_dim), g_down(h_down.size()), g_up(h_up.size()), g_inj(h_inj.size());
     law33::GuardedBuf<half> g_mix(hidden_dim), g_mix_sab(hidden_dim);
-    g_s.upload(h_s); g_nw.upload(h_nw); g_down.upload(h_down); g_up.upload(h_up); g_inj.upload(h_inj);
+    g_s.upload(h_s);
+    g_nw.upload(h_nw);
+    g_down.upload(h_down);
+    g_up.upload(h_up);
+    g_inj.upload(h_inj);
     g_post.poison_and_verify(1); g_mix.poison_and_verify(2);
     g_post_sab.poison_and_verify(3); g_mix_sab.poison_and_verify(4);
 

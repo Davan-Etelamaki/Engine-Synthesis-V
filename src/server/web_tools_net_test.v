@@ -149,3 +149,128 @@ fn test_fetch_url_pinned_ex_loopback_and_truncation() {
 	assert trunc.truncated
 	assert trunc.resp.body.len <= 8
 }
+
+fn test_http_fetch_cache_key_partitions_allowed_nets_and_policy_generation() {
+	k_perm := http_fetch_policy_key('127.0.0.0/8, 203.0.113.0/24')
+	k_perm_reordered := http_fetch_policy_key('203.0.113.0/24,127.0.0.0/8')
+	k_tight := http_fetch_policy_key('203.0.113.0/24')
+	k_perm_again := http_fetch_policy_key('127.0.0.0/8,203.0.113.0/24')
+	assert k_perm.len == 64
+	assert k_perm == k_perm_reordered
+	assert k_perm != k_tight
+	assert k_perm == k_perm_again, 'alternating policies must not thrash cache key'
+
+	// Fetch under permissive policy (caches ETag entry), then tighten policy -> must refuse.
+	port, mut listener, srv_thread := net_test_start_mock_server(fn (_ string) string {
+		body := 'policy-body'
+		return 'HTTP/1.1 200 OK\r\nETag: "v1"\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+	}) or { panic(err) }
+	defer {
+		listener.close() or {}
+		srv_thread.wait()
+	}
+	target_url := 'http://127.0.0.1:${port}/pol'
+	ok_res := fetch_url_pinned_ex(target_url, '127.0.0.0/8', 'esv-test/1.0', 1024) or {
+		panic(err)
+	}
+	assert ok_res.resp.status_code == 200
+	if _ := fetch_url_pinned_ex(target_url, '203.0.113.0/24', 'esv-test/1.0', 1024) {
+		assert false, 'tightened policy must refuse previously cached loopback URL'
+	} else {
+		assert err.msg().contains('ssrf_refused:')
+	}
+}
+
+fn test_url_userinfo_zoneid_port_redirect_and_encoding_guards() {
+	for bad_u in [
+		'http://user:pass@1.1.1.1/ok',
+		'https://alice@example.com/ok',
+		'https://example.com\\@evil.com/ok',
+		'https://evil.com\\example.com/ok',
+		'http://[fe80::1%eth0]/ok',
+		'http://[::1%25eth0]/ok',
+		'http://1.1.1.1:22/ssh',
+		'http://1.1.1.1:6379/redis',
+	] {
+		if _ := parse_pinned_url_target(bad_u, '127.0.0.0/8,::1/128') {
+			assert false, 'parse_pinned_url_target must reject ${bad_u}'
+		} else {
+			assert err.msg().contains('ssrf_refused:')
+		}
+		if _, _ := extract_scheme_and_host(bad_u) {
+			assert false, 'extract_scheme_and_host must reject ${bad_u}'
+		} else {
+			assert err.msg().contains('ssrf_refused:')
+		}
+	}
+
+	// Redirect protocol and authority hardening.
+	for bad_next in [
+		'ftp://example.com/file',
+		'file:///etc/passwd',
+		'http://example.com/downgrade',
+		'https://user:pass@example.com/x',
+		'https://example.com\\@evil.com/x',
+		'https://[fe80::1%eth0]/x',
+		'https://example.com:6379/x',
+	] {
+		if _ := validate_outbound_redirect_target('https://example.com/start', bad_next) {
+			assert false, 'redirect guard must reject ${bad_next}'
+		} else {
+			assert err.msg().starts_with('ssrf_refused:')
+		}
+	}
+	validate_outbound_redirect_target('https://example.com/start', 'https://cdn.example.com/next') or {
+		panic(err)
+	}
+
+	// Header encoding/smuggling validation.
+	validate_inbound_http_encoding_headers(['HTTP/1.1 200 OK', 'Content-Encoding: identity', 'Content-Length: 5']) or {
+		panic(err)
+	}
+	validate_inbound_http_encoding_headers(['HTTP/1.1 200 OK', 'Transfer-Encoding: chunked']) or {
+		panic(err)
+	}
+	for bad_hdrs in [
+		['HTTP/1.1 200 OK', 'Content-Encoding: gzip'],
+		['HTTP/1.1 200 OK', 'Content-Encoding: br'],
+		['HTTP/1.1 200 OK', 'Transfer-Encoding: gzip'],
+		['HTTP/1.1 200 OK', 'Transfer-Encoding: chunked', 'Transfer-Encoding: identity'],
+		['HTTP/1.1 200 OK', 'Transfer-Encoding: chunked', 'Content-Length: 5'],
+		['HTTP/1.1 200 OK', 'Content-Length: 5', 'Content-Length: 6'],
+	] {
+		if _ := validate_inbound_http_encoding_headers(bad_hdrs) {
+			assert false, 'encoding guard must reject ${bad_hdrs}'
+		}
+	}
+	// Empty Content-Length must fail closed (never parse as 0).
+	if _ := parse_inbound_response_headers_direct(['HTTP/1.1 200 OK', 'Content-Length: ']) {
+		assert false, 'empty Content-Length must be rejected'
+	}
+	if _ := parse_inbound_response_headers_direct(['HTTP/1.1 200 OK', 'Content-Length:']) {
+		assert false, 'bare Content-Length must be rejected'
+	}
+
+	// Chunked response decoding, truncation cap, and malformed framing rejection.
+	port, mut listener, srv_thread := net_test_start_mock_server(fn (req string) string {
+		if req.starts_with('GET /chunk-bad ') {
+			return 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZ\r\nabc\r\n0\r\n\r\n'
+		}
+		return 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n'
+	}) or { panic(err) }
+	defer {
+		listener.close() or {}
+		srv_thread.wait()
+	}
+	ch_ok := fetch_url_pinned_ex('http://127.0.0.1:${port}/chunk-ok', '127.0.0.0/8', 'esv-test/1.0',
+		64) or { panic(err) }
+	assert ch_ok.resp.status_code == 200 && ch_ok.resp.body == 'hello world' && !ch_ok.truncated
+	ch_tr := fetch_url_pinned_ex('http://127.0.0.1:${port}/chunk-ok', '127.0.0.0/8', 'esv-test/1.0',
+		7) or { panic(err) }
+	assert ch_tr.resp.status_code == 200 && ch_tr.resp.body == 'hello w' && ch_tr.truncated
+	if _ := fetch_url_pinned_ex('http://127.0.0.1:${port}/chunk-bad', '127.0.0.0/8', 'esv-test/1.0',
+		64)
+	{
+		assert false, 'malformed chunk size must fail closed'
+	}
+}

@@ -31,7 +31,10 @@ __device__ __forceinline__ float2 nc_sl_decode_mul24_x2(uint32_t x0, uint32_t x1
 __device__ __forceinline__ void nc_sl_fwht128_inreg(
     float& v0, float& v1, float& v2, float& v3, int lane) {
     const float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
-    v0 = a0 + a2; v2 = a0 - a2; v1 = a1 + a3; v3 = a1 - a3;
+    v0 = a0 + a2;
+    v2 = a0 - a2;
+    v1 = a1 + a3;
+    v3 = a1 - a3;
     #pragma unroll
     for (int s = 1; s <= 16; s <<= 1) {
         const bool hi = (lane & s) != 0;
@@ -44,7 +47,10 @@ __device__ __forceinline__ void nc_sl_fwht128_inreg(
         v2 = hi ? (o2 - v2) : (v2 + o2);
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
-    v0 *= kInvSqrt128; v1 *= kInvSqrt128; v2 *= kInvSqrt128; v3 *= kInvSqrt128;
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
 }
 
 __device__ __forceinline__ void nc_sl_extract_bpw6_lo(
@@ -74,7 +80,10 @@ __device__ __forceinline__ void nc_sl_extract_bpw6_hi(
     } else {
         const uint32_t u0 = tw[3 * k + 1];
         const uint32_t u1 = tw[3 * k + 2];
-        o0 = __funnelshift_r(u1, u0, 18); o1 = u1 >> 12; o2 = u1 >> 6; o3 = u1;
+        o0 = __funnelshift_r(u1, u0, 18);
+        o1 = u1 >> 12;
+        o2 = u1 >> 6;
+        o3 = u1;
     }
 }
 
@@ -208,8 +217,8 @@ void nc_mtp_shortlist_block_argmax_6b_kernel(
     constexpr int32_t kTileU32 = 48;
     constexpr int32_t kTileU4 = 12;
 
-    alignas(16) __shared__ float sh_x[2][128];
-    alignas(16) __shared__ uint32_t sh_tile[4][96];
+    alignas(16) __shared__ float sh_x[2][132]; // +4 pad (16B aligned) avoids bank conflicts
+    alignas(16) __shared__ uint32_t sh_tile[4][100]; // +4 pad (16B aligned) avoids bank conflicts
 
     const uint64_t l2_pol = es_evict_first_policy();
     const bool x_aligned8 = ((reinterpret_cast<uintptr_t>(x_f16) & 7u) == 0u);
@@ -233,7 +242,10 @@ void nc_mtp_shortlist_block_argmax_6b_kernel(
                 const uint2 xq = *reinterpret_cast<const uint2*>(x_f16 + k_off);
                 const float2 xf0 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
                 const float2 xf1 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-                v0 = xf0.x; v1 = xf0.y; v2 = xf1.x; v3 = xf1.y;
+                v0 = xf0.x;
+                v1 = xf0.y;
+                v2 = xf1.x;
+                v3 = xf1.y;
             } else {
                 v0 = __half2float(x_f16[k_off + 0]); v1 = __half2float(x_f16[k_off + 1]);
                 v2 = __half2float(x_f16[k_off + 2]); v3 = __half2float(x_f16[k_off + 3]);
@@ -243,7 +255,10 @@ void nc_mtp_shortlist_block_argmax_6b_kernel(
                     const uint2 sq = *reinterpret_cast<const uint2*>(suh_f16 + k_off);
                     const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
                     const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-                    v0 *= sf0.x; v1 *= sf0.y; v2 *= sf1.x; v3 *= sf1.y;
+                    v0 *= sf0.x;
+                    v1 *= sf0.y;
+                    v2 *= sf1.x;
+                    v3 *= sf1.y;
                 } else {
                     v0 *= __half2float(suh_f16[k_off + 0]); v1 *= __half2float(suh_f16[k_off + 1]);
                     v2 *= __half2float(suh_f16[k_off + 2]); v3 *= __half2float(suh_f16[k_off + 3]);
@@ -303,7 +318,10 @@ void nc_mtp_shortlist_block_argmax_6b_kernel(
                 const uint2 sq = *reinterpret_cast<const uint2*>(svh_f16 + col);
                 const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
                 const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-                v0 *= sf0.x; v1 *= sf0.y; v2 *= sf1.x; v3 *= sf1.y;
+                v0 *= sf0.x;
+                v1 *= sf0.y;
+                v2 *= sf1.x;
+                v3 *= sf1.y;
             } else {
                 v0 *= __half2float(svh_f16[col + 0]); v1 *= __half2float(svh_f16[col + 1]);
                 v2 *= __half2float(svh_f16[col + 2]); v3 *= __half2float(svh_f16[col + 3]);

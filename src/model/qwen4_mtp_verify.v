@@ -429,7 +429,7 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 	for i := 0; i < pre_toks.len; i++ {
 		pre_pos << i32(i)
 	}
-	_ = m.forward_step(ForwardBatch{
+	_ = m.forward_step(&ForwardBatch{
 		token_ids:      pre_toks
 		positions:      pre_pos
 		seq_lens:       [i32(0)]
@@ -451,12 +451,12 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 	mut gt_in := []u32{cap: n_steps}
 	mut gt_out := []u32{cap: n_steps}
 	mut gt_pos := []int{cap: n_steps}
-	mut saved_streams := [][]f32{cap: n_steps}
+	mut saved_streams := [][]f32{len: n_steps, init: []f32{len: stream_elems}}
 	mut cur_tok := prompt_toks[prompt_toks.len - 1]
 	mut cur_pos := pre_toks.len
 
 	for t := 0; t < n_steps; t++ {
-		res := m.forward_step(ForwardBatch{
+		res := m.forward_step(&ForwardBatch{
 			token_ids:      [cur_tok]
 			positions:      [i32(cur_pos)]
 			seq_lens:       [i32(cur_pos)]
@@ -472,12 +472,10 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 			use_cuda_graph: false
 		})!
 		next_t := u32(res.next_tokens[0])
-		mut st_host := []f32{len: stream_elems}
-		m.streams.dma_d2h_sync(st_host.data, voidptr(m.hc_slots.streams_f32), u64(stream_elems) * 4)
+		m.streams.dma_d2h_sync(saved_streams[t].data, voidptr(m.hc_slots.streams_f32), u64(stream_elems) * 4)
 		gt_in << cur_tok
 		gt_out << next_t
 		gt_pos << cur_pos
-		saved_streams << st_host
 		// Keep MTP KV populated with ground truth tokens up to cur_pos
 		m.resync_mtp_kv(0, 0, [cur_tok], cur_pos, block_table, false)!
 		cur_tok = next_t
@@ -512,11 +510,12 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 	]
 	println('=== 12-HYPOTHESIS MATRIX (15 steps: predicting gt_out[t+1]) ===')
 	mut logits_buf := []f32{len: vocab_size}
+	mut first_preds := []int{cap: 5}
 	for h in hyps {
 		mut top1_hits := 0
 		mut top5_hits := 0
 		mut rank_sum := f64(0.0)
-		mut first_preds := []int{cap: 5}
+		first_preds.clear()
 		n_eval := n_steps - 1
 		for t := 0; t < n_eval; t++ {
 			st_idx := if h.use_prev_stream && t > 0 { t - 1 } else { t }
@@ -536,7 +535,10 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 			}
 		}
 		avg_rk := rank_sum / f64(n_eval)
-		println('[verify-mtp] ${h.name:-22s} | top1=${top1_hits:2d}/${n_eval} (${f64(top1_hits) * 100.0 / f64(n_eval):5.1f}%) | top5=${top5_hits:2d}/${n_eval} | avg_rank=${avg_rk:8.1f} | pred0..4=${first_preds}')
+		pct := f64(top1_hits) * 100.0 / f64(n_eval)
+		println('[verify-mtp] ' + h.name + ' | top1=' + top1_hits.str() + '/' + n_eval.str()
+			+ ' (' + pct.str() + '%) | top5=' + top5_hits.str() + '/' + n_eval.str()
+			+ ' | avg_rank=' + avg_rk.str() + ' | pred0..4=' + first_preds.str())
 	}
 
 	// 5. Multi-step autoregressive depth probe (s=0,1,2,3) using REAL forward_mtp_draft (graphed)
@@ -563,11 +565,17 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 			}
 		}
 		if t < 4 {
-			println('[verify-mtp] ms t=${t}: draft=${res_ms.draft_tokens} expected=[${gt_out[t + 1]}, ${gt_out[t + 2]}, ${gt_out[t + 3]}, ${gt_out[t + 4]}]')
+			println('[verify-mtp] ms t=' + t.str() + ': draft=' + res_ms.draft_tokens.str()
+				+ ' expected=[' + gt_out[t + 1].str() + ', ' + gt_out[t + 2].str() + ', '
+				+ gt_out[t + 3].str() + ', ' + gt_out[t + 4].str() + ']')
 		}
 	}
 	for s := 0; s < 4; s++ {
-		println('[verify-mtp] depth s=${s} (d=${s + 1}): per_pos=${depth_hits[s]:2d}/${n_ms} (${f64(depth_hits[s]) * 100.0 / f64(n_ms):5.1f}%) | exact_prefix=${prefix_hits[s]:2d}/${n_ms} (${f64(prefix_hits[s]) * 100.0 / f64(n_ms):5.1f}%)')
+		dpct := f64(depth_hits[s]) * 100.0 / f64(n_ms)
+		ppct := f64(prefix_hits[s]) * 100.0 / f64(n_ms)
+		println('[verify-mtp] depth s=' + s.str() + ' (d=' + (s + 1).str() + '): per_pos='
+			+ depth_hits[s].str() + '/' + n_ms.str() + ' (' + dpct.str() + '%) | exact_prefix='
+			+ prefix_hits[s].str() + '/' + n_ms.str() + ' (' + ppct.str() + '%)')
 	}
 
 	// 6. Candidate-token scoring probe: score the observed trunk tokens on the real

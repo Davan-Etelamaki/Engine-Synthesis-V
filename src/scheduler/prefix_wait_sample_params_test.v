@@ -70,7 +70,8 @@ fn test_single_flight_prefix_hit_abort_timeout_and_cap() {
 	assert job_b !in pre_ids
 
 	// 2. Leader A completes prefill -> waiter B unparks WITH a real Radix prefix hit.
-	_ = sched.step_batch_with_cfg(sched.cfg_store.snapshot()) or { panic(err) }
+	snap_cfg := sched.cfg_store.snapshot()
+	_ = sched.step_batch_with_cfg(&snap_cfg) or { panic(err) }
 	assert !sched.is_job_parked_on_prefix(job_b)
 	assert sched.active_in_flight_prefixes() == 0
 	assert sched.prefix_coalesce_hits == 1
@@ -225,7 +226,8 @@ fn test_heterogeneous_batch_sample_params() {
 	})
 	// Advance prefills so all 3 jobs enter decode, then run 1 batched decode step.
 	for _ in 0 .. 4 {
-		_ = sched.step_batch_with_cfg(sched.cfg_store.snapshot()) or { panic(err) }
+		snap_cfg := sched.cfg_store.snapshot()
+	_ = sched.step_batch_with_cfg(&snap_cfg) or { panic(err) }
 		if sched.last_batch_sample_params.len == 3 {
 			break
 		}
@@ -327,7 +329,8 @@ fn test_waiter_prefix_attach_transactional_rollback() {
 		// Step 1 snapshots the milestone at the page boundary; step 2 finishes prefill
 		// and triggers waiter attach rollback.
 		for _ in 0 .. 2 {
-			_ = sched.step_batch_with_cfg(sched.cfg_store.snapshot()) or { panic(err) }
+			snap_cfg := sched.cfg_store.snapshot()
+	_ = sched.step_batch_with_cfg(&snap_cfg) or { panic(err) }
 			if !sched.is_job_parked_on_prefix(job_b) {
 				break
 			}

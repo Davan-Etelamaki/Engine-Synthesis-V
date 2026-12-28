@@ -642,7 +642,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                             uint2 yv = __ldcg(reinterpret_cast<const uint2*>(y_head + head_off));
                             float2 yp0 = __half22float2(*reinterpret_cast<const half2*>(&yv.x));
                             float2 yp1 = __half22float2(*reinterpret_cast<const half2*>(&yv.y));
-                            y0 = yp0.x; y1 = yp0.y; y2 = yp1.x; y3 = yp1.y;
+                            y0 = yp0.x;
+                            y1 = yp0.y;
+                            y2 = yp1.x;
+                            y3 = yp1.y;
                         } else {
                             y0 = __half2float(__ldcg(y_head + head_off + 0));
                             y1 = __half2float(__ldcg(y_head + head_off + 1));
@@ -655,7 +658,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                             uint2 zv = __ldcg(reinterpret_cast<const uint2*>(z_head + head_off));
                             float2 zp0 = __half22float2(*reinterpret_cast<const half2*>(&zv.x));
                             float2 zp1 = __half22float2(*reinterpret_cast<const half2*>(&zv.y));
-                            z0 = zp0.x; z1 = zp0.y; z2 = zp1.x; z3 = zp1.y;
+                            z0 = zp0.x;
+                            z1 = zp0.y;
+                            z2 = zp1.x;
+                            z3 = zp1.y;
                         } else {
                             z0 = __half2float(__ldcg(z_head + head_off + 0)); z1 = __half2float(__ldcg(z_head + head_off + 1));
                             z2 = __half2float(__ldcg(z_head + head_off + 2)); z3 = __half2float(__ldcg(z_head + head_off + 3));
@@ -667,7 +673,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                                 uint2 wv = __ldg(reinterpret_cast<const uint2*>(norm_w_f16 + head_off));
                                 float2 wp0 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
                                 float2 wp1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-                                w0 = wp0.x; w1 = wp0.y; w2 = wp1.x; w3 = wp1.y;
+                                w0 = wp0.x;
+                                w1 = wp0.y;
+                                w2 = wp1.x;
+                                w3 = wp1.y;
                             } else {
                                 w0 = __half2float(__ldg(norm_w_f16 + head_off + 0)); w1 = __half2float(__ldg(norm_w_f16 + head_off + 1));
                                 w2 = __half2float(__ldg(norm_w_f16 + head_off + 2)); w3 = __half2float(__ldg(norm_w_f16 + head_off + 3));
@@ -681,7 +690,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                                 uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh_f16 + suh_off));
                                 float2 sp0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
                                 float2 sp1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
-                                s0 = sp0.x; s1 = sp0.y; s2 = sp1.x; s3 = sp1.y;
+                                s0 = sp0.x;
+                                s1 = sp0.y;
+                                s2 = sp1.x;
+                                s3 = sp1.y;
                             } else {
                                 s0 = __half2float(__ldg(suh_f16 + suh_off + 0)); s1 = __half2float(__ldg(suh_f16 + suh_off + 1));
                                 s2 = __half2float(__ldg(suh_f16 + suh_off + 2)); s3 = __half2float(__ldg(suh_f16 + suh_off + 3));
@@ -761,8 +773,14 @@ __global__ void gdn_state_quant_i8_kernel(
     float v[8];
     float4 a = *reinterpret_cast<const float4*>(src);
     float4 b = *reinterpret_cast<const float4*>(src + 4);
-    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    v[0] = a.x;
+    v[1] = a.y;
+    v[2] = a.z;
+    v[3] = a.w;
+    v[4] = b.x;
+    v[5] = b.y;
+    v[6] = b.z;
+    v[7] = b.w;
 
     float amax = fmaxf(
         fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),

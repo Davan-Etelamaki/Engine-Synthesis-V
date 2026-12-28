@@ -80,6 +80,30 @@ fn test_cgroup_v2_and_v1_nested_slice_resolution_and_clamping() {
 	assert cg_v1.active
 	assert cg_v1.limit_bytes == u64(8) * 1024 * 1024 * 1024
 	assert cg_v1.available_bytes == u64(6) * 1024 * 1024 * 1024
+
+	// Cgroup v2 inactive_file credit: 16 GiB limit, 4 GiB current, 1 GiB inactive_file -> 13 GiB available.
+	os.write_file(os.join_path(parent_dir, 'memory.stat'), 'anon 3221225472\ninactive_file 1073741824\nactive_file 0\n') or {
+		panic(err)
+	}
+	cg_v2_reclaim := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_v2_reclaim.available_bytes == u64(13) * 1024 * 1024 * 1024
+
+	// Cgroup v1 total_inactive_file credit: 8 GiB limit, 2 GiB usage, 512 MiB reclaimable -> 6.5 GiB available.
+	os.write_file(os.join_path(v1_leaf, 'memory.stat'), 'total_inactive_file 536870912\ninactive_file 1048576\n') or {
+		panic(err)
+	}
+	cg_v1_reclaim := read_cgroup_mem_for_root('4:memory:/docker/cid1\n', tmp_root)
+	assert cg_v1_reclaim.available_bytes == u64(6) * 1024 * 1024 * 1024 + u64(536870912)
+
+	// Malformed memory.stat fails closed to 0 reclaimable credit; oversized value saturates at limit.
+	os.write_file(os.join_path(parent_dir, 'memory.stat'), 'inactive_file not_a_number\n') or {
+		panic(err)
+	}
+	assert read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root).available_bytes == u64(12) * 1024 * 1024 * 1024
+	os.write_file(os.join_path(parent_dir, 'memory.stat'), 'inactive_file 999999999999999\n') or {
+		panic(err)
+	}
+	assert read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root).available_bytes == u64(16) * 1024 * 1024 * 1024
 }
 
 fn test_psi_parsing_and_bottleneck_classification() {
@@ -258,9 +282,48 @@ fn test_process_rss_and_host_gc_unmap() {
 	assert hw.process_rss_bytes > 0, 'HardwareResourceSnapshot.process_rss_bytes must be populated'
 
 	configure_host_gc_hygiene()
-	// Idempotent second call must also succeed cleanly.
+	mut g := g_host_ram_guard
+	g.mu.lock()
+	configured_first := g.gc_hygiene_configured
+	g.mu.unlock()
+	assert configured_first, 'configure_host_gc_hygiene() must set gc_hygiene_configured'
+	// Idempotent second call must also succeed cleanly and preserve state.
 	configure_host_gc_hygiene()
+	g.mu.lock()
+	configured_second := g.gc_hygiene_configured
+	g.mu.unlock()
+	assert configured_second
 
 	rss_after := trigger_host_gc_unmap()
 	assert rss_after > 0, 'trigger_host_gc_unmap() must execute cleanly and report live RSS'
+
+	// Regression check: repeated 4 MiB allocations interspersed with GC unmap
+	// must not trigger Boehm GC_alloc_large retry exhaustion.
+	for i in 0 .. 8 {
+		mut chunk := []f32{len: 1_048_576}
+		chunk[0] = f32(i + 1)
+		chunk[chunk.len - 1] = f32(i + 2)
+		assert chunk[0] == f32(i + 1) && chunk[chunk.len - 1] == f32(i + 2)
+		rss_iter := trigger_host_gc_unmap()
+		assert rss_iter > 0, 'trigger_host_gc_unmap() iteration ${i} must report live RSS'
+	}
+
+	// Verify pinned allocation tracking, overwrite replacement, and cleanup.
+	fake_p1 := unsafe { voidptr(u64(0x100000)) }
+	fake_p2 := unsafe { voidptr(u64(0x200000)) }
+	g.mu.lock()
+	base_pinned := g.pinned_live_bytes
+	g.mu.unlock()
+	track_pinned_alloc(fake_p1, 4096)
+	track_pinned_alloc(fake_p2, 8192)
+	track_pinned_alloc(fake_p1, 16384) // overwrite p1: net delta +12288
+	hw_pinned := probe_hardware_resources('/')
+	assert hw_pinned.pinned_live_bytes == base_pinned + 24576
+	track_pinned_free(fake_p1)
+	track_pinned_free(fake_p2)
+	track_pinned_free(unsafe { nil })
+	g.mu.lock()
+	end_pinned := g.pinned_live_bytes
+	g.mu.unlock()
+	assert end_pinned == base_pinned
 }

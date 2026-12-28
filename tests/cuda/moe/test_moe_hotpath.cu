@@ -16,8 +16,17 @@
 // 5. es_moe_topk_with_shared_f32: exact top-k expert IDs, normalized softmax
 //    weights, and sigmoid shared-expert gate match FP32 reference
 //    (max_abs < 1e-3, rel_l2 < 1e-3).
+#include "common/es_stream_scratch.cuh"
 #include "exl3_ref.cuh"
 #include "test_common.cuh"
+
+namespace es_internal_moe_rt {
+bool moe_ws_has_stream(cudaStream_t stream);
+}
+namespace es_internal {
+bool moe_det_scratch_has_stream(cudaStream_t stream);
+float* get_moe_det_scratch(size_t need_floats, cudaStream_t stream);
+}
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -503,7 +512,27 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
     const int32_t top_k = 3;
     const int32_t cb = 0;
 
+    // Negative controls: invalid dims and active stream capture must fail closed.
+    const bool neg_inv_ok =
+        (es_moe_prealloc_workspace(0, hidden_dim, top_k, nullptr) == ES_ERR_INVALID_ARG) &&
+        (es_moe_prealloc_workspace(16, -1, top_k, nullptr) == ES_ERR_INVALID_ARG) &&
+        (es_moe_prealloc_workspace(16, hidden_dim, 0, nullptr) == ES_ERR_INVALID_ARG);
+    cudaStream_t cap_neg_s = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&cap_neg_s, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamBeginCapture(cap_neg_s, cudaStreamCaptureModeGlobal));
+    const bool neg_cap_ok = (es_moe_prealloc_workspace(16, hidden_dim, top_k, cap_neg_s) != ES_OK);
+    cudaGraph_t neg_graph = nullptr;
+    CUDA_CHECK(cudaStreamEndCapture(cap_neg_s, &neg_graph));
+    if (neg_graph) CUDA_CHECK(cudaGraphDestroy(neg_graph));
+    CUDA_CHECK(cudaStreamDestroy(cap_neg_s));
+
     ES_CHECK(es_moe_prealloc_workspace(16, hidden_dim, top_k, nullptr));
+    cudaStream_t gstream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking));
+    ES_CHECK(es_moe_prealloc_workspace(16, hidden_dim, top_k, gstream));
+    const bool det_warm_ok = (es_internal::get_moe_det_scratch(1024u, gstream) != nullptr);
+    const bool ws_present_before = es_internal_moe_rt::moe_ws_has_stream(gstream);
+    const bool det_present_before = es_internal::moe_det_scratch_has_stream(gstream);
 
     for (int mode = 0; mode < 2; ++mode) {
         // mode == 0: uniform 3 bpw; mode == 1: mixed-bpw (bits==0) with non-trivial d_down_suh.
@@ -679,11 +708,9 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
                 all_pass = false;
             }
 
-            // CUDA Graph capture & 5x replay
+            // CUDA Graph capture & 5x replay (reuses prewarmed gstream so zero capture-time allocs occur)
             poison_f16(d_scratch, scratch_elems);
             poison_f16(d_out, out_elems);
-            cudaStream_t gstream = nullptr;
-            CUDA_CHECK(cudaStreamCreateWithFlags(&gstream, cudaStreamNonBlocking));
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeGlobal));
@@ -704,7 +731,6 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
             CUDA_CHECK(cudaStreamSynchronize(gstream));
             CUDA_CHECK(cudaGraphExecDestroy(exec));
             CUDA_CHECK(cudaGraphDestroy(graph));
-            CUDA_CHECK(cudaStreamDestroy(gstream));
 
             CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, out_elems * sizeof(half), cudaMemcpyDeviceToHost));
             ErrStats err_g = compute_err_f16(h_out.data(), h_ref.data(), out_elems);
@@ -729,6 +755,15 @@ void test_ksplit_grouped_moe_graph5x(const TestArgs& /*args*/, int& fails) {
             CUDA_CHECK(cudaFree(p));
         }
     }
+    es_internal::es_run_stream_cleanups(gstream);
+    const bool ws_freed_after = !es_internal_moe_rt::moe_ws_has_stream(gstream);
+    const bool det_freed_after = !es_internal::moe_det_scratch_has_stream(gstream);
+    const bool lifecycle_ok = neg_inv_ok && neg_cap_ok && det_warm_ok &&
+                              ws_present_before && det_present_before &&
+                              ws_freed_after && det_freed_after;
+    report_case("moe_prealloc_neg_and_stream_cleanup", lifecycle_ok,
+                lifecycle_ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+    CUDA_CHECK(cudaStreamDestroy(gstream));
 }
 
 void test_moe_route_and_gemv(const TestArgs& args, int& fails) {

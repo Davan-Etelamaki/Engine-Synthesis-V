@@ -6,6 +6,7 @@
 module server
 
 import config
+import diffusion
 import draft
 import json2
 import kv
@@ -246,4 +247,48 @@ fn test_r2_audit_regressions_op_key_dims_strict_num_and_sse_id_replay() {
 	slot := resolve_agent_tool_call_slot(builders, mut redirects, true, 0, '', 'inspect_result')
 	assert slot == 2
 	assert redirects[0] == 2
+}
+
+fn test_savepoint_preserves_has_controlnets_override_state() {
+	// Populated override: has_controlnets=true with 1 unit must survive capture/restore.
+	mut s1 := ImageAgentSession{
+		session_id: 'sp-cn-populated-1'
+	}
+	set_agent_studio_controlnets(s1.session_id, [
+		diffusion.ControlNetUnit{
+			enabled:      true
+			model:        'cn_canny'
+			preprocessor: .canny
+			weight:       0.75
+		},
+	])
+	sp1 := capture_agent_savepoint(&s1)
+	assert sp1.has_studio_overrides && sp1.studio_overrides.has_controlnets
+	assert sp1.studio_overrides.controlnets.len == 1
+	set_agent_studio_controlnets(s1.session_id, []diffusion.ControlNetUnit{})
+	assert get_agent_studio_overrides(s1.session_id).controlnets.len == 0
+	restore_agent_savepoint(mut s1, &sp1)
+	restored1 := get_agent_studio_overrides(s1.session_id)
+	assert restored1.has_controlnets && restored1.controlnets.len == 1
+	assert restored1.controlnets[0].model == 'cn_canny'
+
+	// Explicitly cleared override: has_controlnets=true with empty slice must stay cleared after restore.
+	mut s2 := ImageAgentSession{
+		session_id: 'sp-cn-cleared-1'
+	}
+	set_agent_studio_controlnets(s2.session_id, []diffusion.ControlNetUnit{})
+	sp2 := capture_agent_savepoint(&s2)
+	assert sp2.has_studio_overrides && sp2.studio_overrides.has_controlnets
+	assert sp2.studio_overrides.controlnets.len == 0
+	set_agent_studio_controlnets(s2.session_id, [
+		diffusion.ControlNetUnit{
+			enabled:      true
+			model:        'cn_depth'
+			preprocessor: .depth
+			weight:       0.9
+		},
+	])
+	restore_agent_savepoint(mut s2, &sp2)
+	restored2 := get_agent_studio_overrides(s2.session_id)
+	assert restored2.has_controlnets && restored2.controlnets.len == 0
 }

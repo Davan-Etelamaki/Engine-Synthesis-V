@@ -1,146 +1,62 @@
 #include <atomic>
+#include "common/es_stream_scratch.cuh"
 #include "gemv_exl3_prefill_common.cuh"
 
 using gemv_prefill_internal::exl3_row_absmax_f16;
 
 namespace {
 
-constexpr int kI8PrefillMaxStreams = 16;
-
-struct I8PrefillRetiredPtr {
-    void* ptr;
-    I8PrefillRetiredPtr* next;
-};
-
-struct Int8PrefillScratch {
-    cudaStream_t stream = nullptr;
-    bool valid = false;
-    int32_t* c_i32 = nullptr;
-    size_t cap_c_i32 = 0;
-    bool c_i32_pinned = false;
-    I8PrefillRetiredPtr* c_i32_retired = nullptr;
-    float* row_scale = nullptr;
-    size_t cap_row_scale = 0;
-    bool row_scale_pinned = false;
-    I8PrefillRetiredPtr* row_scale_retired = nullptr;
-    int32_t* row_exp = nullptr;
-    size_t cap_row_exp = 0;
-    bool row_exp_pinned = false;
-    I8PrefillRetiredPtr* row_exp_retired = nullptr;
-};
-
-static bool i8_retire_or_free(void* old_ptr, void* new_ptr, bool& pinned, I8PrefillRetiredPtr*& retired) {
-    if (!old_ptr) return true;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        (void)cudaGetLastError();
-        if (new_ptr) (void)cudaFree(new_ptr);
-        return false;
-    }
-    if (pinned) {
-        retired = new I8PrefillRetiredPtr{old_ptr, retired};
-    } else if (cudaFree(old_ptr) != cudaSuccess) {
-        (void)cudaGetLastError();
-    }
-    pinned = false;
-    return true;
-}
-
-static Int8PrefillScratch* get_i8_prefill_scratch_slot(int dev, cudaStream_t stream) {
-    static Int8PrefillScratch bufs[16][kI8PrefillMaxStreams];
-    for (int i = 0; i < kI8PrefillMaxStreams; ++i) {
-        if (bufs[dev][i].valid && bufs[dev][i].stream == stream) {
-            return &bufs[dev][i];
-        }
-    }
-    for (int i = 0; i < kI8PrefillMaxStreams; ++i) {
-        if (!bufs[dev][i].valid) {
-            bufs[dev][i].valid = true;
-            bufs[dev][i].stream = stream;
-            return &bufs[dev][i];
-        }
-    }
-    return nullptr;
-}
-
 static int32_t* get_row_pow2_exp_buf(int32_t rows, cudaStream_t stream) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
-    Int8PrefillScratch* bp = get_i8_prefill_scratch_slot(dev, stream);
-    if (!bp) return nullptr;
-    Int8PrefillScratch& b = *bp;
-    size_t need = (size_t)rows;
-    if (b.row_exp && b.cap_row_exp >= need) {
-        if (capturing) b.row_exp_pinned = true;
-        return b.row_exp;
-    }
-    if (capturing) return nullptr;
-    size_t alloc_n = need < 2048u ? 2048u : need;
-    int32_t* p = nullptr;
-    if (cudaMalloc(&p, alloc_n * sizeof(int32_t)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    if (!i8_retire_or_free(b.row_exp, p, b.row_exp_pinned, b.row_exp_retired)) {
-        return nullptr;
-    }
-    b.row_exp = p;
-    b.cap_row_exp = alloc_n;
-    return b.row_exp;
+    if (rows <= 0) return nullptr;
+    const size_t need = (size_t)rows;
+    const size_t alloc_n = need < 2048u ? 2048u : need;
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<int32_t>(
+        s_slots, s_retired, s_mu, nullptr, 0, alloc_n, false, stream);
 }
 
 static bool ensure_i8_prefill_bufs(
     size_t need_c_i32, size_t need_rows, cudaStream_t stream,
     int32_t** out_c_i32, float** out_row_scale)
 {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
-    Int8PrefillScratch* bp = get_i8_prefill_scratch_slot(dev, stream);
-    if (!bp) return false;
-    Int8PrefillScratch& b = *bp;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    if (!b.c_i32 || b.cap_c_i32 < need_c_i32) {
-        if (capturing) return false;
-        int32_t* p = nullptr;
-        if (cudaMalloc(&p, need_c_i32 * sizeof(int32_t)) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (!i8_retire_or_free(b.c_i32, p, b.c_i32_pinned, b.c_i32_retired)) {
-            return false;
-        }
-        b.c_i32 = p;
-        b.cap_c_i32 = need_c_i32;
-    }
-    if (!b.row_scale || b.cap_row_scale < need_rows) {
-        if (capturing) return false;
-        size_t alloc_r = need_rows < 2048u ? 2048u : need_rows;
-        float* p = nullptr;
-        if (cudaMalloc(&p, alloc_r * sizeof(float)) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (!i8_retire_or_free(b.row_scale, p, b.row_scale_pinned, b.row_scale_retired)) {
-            return false;
-        }
-        b.row_scale = p;
-        b.cap_row_scale = alloc_r;
-    }
-    if (capturing) {
-        b.c_i32_pinned = true;
-        b.row_scale_pinned = true;
-    }
-    *out_c_i32 = b.c_i32;
-    *out_row_scale = b.row_scale;
+    if (need_c_i32 == 0 || need_rows == 0) return false;
+    static std::mutex s_c_mu;
+    static es_internal::EsStreamBufSlot s_c_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_c_ret[es_internal::kEsMaxDevices] = {};
+    int32_t* c_i32 = es_internal::es_get_stream_buf_slot<int32_t>(
+        s_c_slots, s_c_ret, s_c_mu, nullptr, 0, need_c_i32, false, stream);
+    if (!c_i32) return false;
+    const size_t alloc_r = need_rows < 2048u ? 2048u : need_rows;
+    static std::mutex s_r_mu;
+    static es_internal::EsStreamBufSlot s_r_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_r_ret[es_internal::kEsMaxDevices] = {};
+    float* row_scale = es_internal::es_get_stream_buf_slot<float>(
+        s_r_slots, s_r_ret, s_r_mu, nullptr, 0, alloc_r, false, stream);
+    if (!row_scale) return false;
+    *out_c_i32 = c_i32;
+    *out_row_scale = row_scale;
     return true;
+}
+
+static uint8_t* get_prefill_lt_ws(size_t need_bytes, cudaStream_t s) {
+    if (need_bytes == 0) return nullptr;
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_ret, s_mu, nullptr, 0, need_bytes, false, s);
+}
+
+struct PrefillLtWsTable {
+    std::mutex mu;
+    cublasLtHandle_t handles[16] = {};
+};
+
+static PrefillLtWsTable& prefill_lt_ws_table() {
+    static PrefillLtWsTable t;
+    return t;
 }
 
 static bool device_prefers_int8_prefill_impl() {
@@ -559,7 +475,7 @@ void exl3_reconstruct_fp8_batch_mixed_kernel(
     __nv_fp8_e4m3* W_fp8 = W_fp8_base + (size_t)b * (size_t)n_dim * (size_t)k_dim;
 
     alignas(16) __shared__ __nv_fp8_e4m3 sh_w[16][64];
-    __shared__ uint32_t sh_tile[KT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[KT_PER_BLK][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     if (kt < ktiles) {
         const int tile_u32 = 8 * ebits;
@@ -769,52 +685,25 @@ static bool run_prefill_fp8_matmul_ldc(
     cublasLtHandle_t lt_h = nullptr;
     void* ws_ptr = nullptr;
     size_t ws_bytes = 0;
-    static std::mutex ws_mu;
-    static cublasLtHandle_t handles[16] = {};
-    static cudaStream_t ws_streams[16][kI8PrefillMaxStreams] = {};
-    static bool ws_valid[16][kI8PrefillMaxStreams] = {};
-    static void* ws_ptrs[16][kI8PrefillMaxStreams] = {};
-    static size_t ws_caps[16][kI8PrefillMaxStreams] = {};
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    const size_t want_ws = 32ULL * 1024ULL * 1024ULL;
+    uint8_t* pooled_ws = get_prefill_lt_ws(want_ws, stream);
+    if (pooled_ws != nullptr) {
+        ws_ptr = pooled_ws;
+        ws_bytes = want_ws;
+    } else {
+        ws_ptr = nullptr;
+        ws_bytes = 0;
+    }
     {
-        std::lock_guard<std::mutex> lock(ws_mu);
-        lt_h = handles[dev];
+        auto& t = prefill_lt_ws_table();
+        std::lock_guard<std::mutex> lock(t.mu);
+        lt_h = t.handles[dev];
         if (!lt_h) {
+            if (capturing) return false;
             if (api.create(&lt_h) != CUBLAS_STATUS_SUCCESS) return false;
-            handles[dev] = lt_h;
-        }
-        int ws_slot = -1;
-        for (int i = 0; i < kI8PrefillMaxStreams; ++i) {
-            if (ws_valid[dev][i] && ws_streams[dev][i] == stream) {
-                ws_slot = i;
-                break;
-            }
-        }
-        if (ws_slot < 0) {
-            for (int i = 0; i < kI8PrefillMaxStreams; ++i) {
-                if (!ws_valid[dev][i]) {
-                    ws_valid[dev][i] = true;
-                    ws_streams[dev][i] = stream;
-                    ws_slot = i;
-                    break;
-                }
-            }
-        }
-        if (ws_slot >= 0) {
-            if (!ws_ptrs[dev][ws_slot]) {
-                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                                  cap_status != cudaStreamCaptureStatusNone);
-                if (!capturing) {
-                    size_t want = 32ULL * 1024ULL * 1024ULL;
-                    void* p = nullptr;
-                    if (cudaMalloc(&p, want) == cudaSuccess) {
-                        ws_ptrs[dev][ws_slot] = p;
-                        ws_caps[dev][ws_slot] = want;
-                    }
-                }
-            }
-            ws_ptr = ws_ptrs[dev][ws_slot];
-            ws_bytes = ws_caps[dev][ws_slot];
+            t.handles[dev] = lt_h;
         }
     }
 
@@ -887,7 +776,11 @@ static bool run_prefill_fp8_matmul_ldc(
         }
         cublasLtMatmulHeuristicResult_t heur = {};
         int returned = 0;
-        cublasStatus_t st = api.get_heuristic(lt_h, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned);
+        cublasStatus_t st;
+        {
+            std::lock_guard<std::mutex> lock(prefill_lt_ws_table().mu);
+            st = api.get_heuristic(lt_h, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned);
+        }
         if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
             cleanup(); return false;
         }
@@ -898,7 +791,7 @@ static bool run_prefill_fp8_matmul_ldc(
     const float alpha = 1.0f, beta = 0.0f;
     cublasStatus_t st;
     {
-        std::lock_guard<std::mutex> lock(ws_mu);
+        std::lock_guard<std::mutex> lock(prefill_lt_ws_table().mu);
         st = api.matmul(
             lt_h, op_desc, &alpha, w_fp8_nk, a_desc, x_fp8_rk, b_desc, &beta,
             y_f16_rn, c_desc, y_f16_rn, c_desc, &algo, ws_ptr, ws_bytes, stream);

@@ -161,7 +161,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_decode_body(bucket_bsz i32, stream cuda.S
 		mut next_rl := &f32(unsafe { nil })
 		mut next_nw := voidptr(unsafe { nil })
 		if si + 1 < cfg.layer_specs.len {
-			next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
+			next_rl, next_nw = unsafe { m.nc_spec_read_params(&cfg.layer_specs[si + 1]) }
 		}
 		m.run_nemochonk_layer(&sp, bucket_bsz, dummy_slots, 1, true, false, false, prev_fused,
 			next_rl, next_nw, stream)!
@@ -206,7 +206,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_verify_body(stride i32, stream cuda.Strea
 		mut next_rl := &f32(unsafe { nil })
 		mut next_nw := voidptr(unsafe { nil })
 		if si + 1 < cfg.layer_specs.len {
-			next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
+			next_rl, next_nw = unsafe { m.nc_spec_read_params(&cfg.layer_specs[si + 1]) }
 		}
 		m.run_nemochonk_layer(&sp, stride, dummy_slots, stride, true, rec_verify, rec_proj_keep,
 			prev_fused, next_rl, next_nw, stream)!
@@ -641,7 +641,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch &ForwardBatch) !ForwardResu
 			mut next_rl := &f32(unsafe { nil })
 			mut next_nw := voidptr(unsafe { nil })
 			if si + 1 < cfg.layer_specs.len {
-				next_rl, next_nw = m.nc_spec_read_params(&cfg.layer_specs[si + 1])
+				next_rl, next_nw = unsafe { m.nc_spec_read_params(&cfg.layer_specs[si + 1]) }
 			}
 			m.run_nemochonk_layer(&sp, rows, slot_ids, i32(stride), false, record_verify,
 				record_proj_keep, prev_fused, next_rl, next_nw, stream)!
@@ -796,7 +796,7 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch &ForwardBatch) !ForwardResu
 				mut cand_host_f16 := []u16{}
 				if want_cands || want_top_lp {
 					if want_cands {
-						out_batch_cand_logits = [][]f32{len: sample_n}
+						out_batch_cand_logits = [][]f32{len: sample_n, init: []f32{len: batch.candidate_token_ids.len}}
 					}
 					if want_top_lp {
 						out_top_logprobs = [][]ModelTopLogprob{len: sample_n}
@@ -832,16 +832,14 @@ fn (mut m Qwen4ExpModel) run_nemochonk_forward(batch &ForwardBatch) !ForwardResu
 						for r := 0; r < chunk; r++ {
 							row_off := r * int(vocab)
 							if want_cands {
-								mut row_vals := []f32{len: batch.candidate_token_ids.len}
 								for ci, tid in batch.candidate_token_ids {
 									idx := int(tid)
 									if idx >= 0 && idx < int(vocab) {
-										row_vals[ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
+										out_batch_cand_logits[off + r][ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
 									} else {
-										row_vals[ci] = f32(-1e30)
+										out_batch_cand_logits[off + r][ci] = f32(-1e30)
 									}
 								}
-								out_batch_cand_logits[off + r] = row_vals
 							}
 							if want_top_lp {
 								out_top_logprobs[off + r] = nc_compute_top_logprobs_f16(cand_host_f16, row_off, int(vocab), top_lp_n)

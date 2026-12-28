@@ -36,12 +36,11 @@ fn test_can_use_cuda_graph_for_rows_unlocks_32_to_256_and_slot_key() {
 	assert can_use_cuda_graph_for_rows(9, 9, 16, false, false, false, false, false, true, false, false, false, false)
 	assert !can_use_cuda_graph_for_rows(17, 17, 16, false, false, false, false, false, true, false, false, false, false)
 	assert !can_use_cuda_graph_for_rows(257, 257, 256, false, false, false, false, false, true, false, false, false, false)
-	// Slot key avoids fragmentation when ple_state.loaded is false
-	assert graph_bucket_slot_key(1, 16, false, 3) == 0
+	// Slot key isolates slot0 whenever bsz==1 && rows>1 && slot0!=0 (regardless of ple_loaded)
+	assert graph_bucket_slot_key(1, 16, false, 3) == 3
+	assert graph_bucket_slot_key(1, 16, true, 3) == 3
 	assert graph_bucket_slot_key(1, 1, true, 3) == 0
 	assert graph_bucket_slot_key(2, 2, true, 3) == 0
-	// Preserves slot0 only when bsz==1 && rows>1 && ple_loaded
-	assert graph_bucket_slot_key(1, 16, true, 3) == 3
 }
 
 fn test_choose_tree_count_ev_pruning_buckets() {

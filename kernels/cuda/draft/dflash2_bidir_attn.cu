@@ -19,7 +19,29 @@ struct DFlash2SplitKScratch {
     size_t cap_o = 0;
     float* ml_part = nullptr;
     size_t cap_ml = 0;
+    cudaStream_t last_stream = nullptr;
     std::vector<void*> retired;
+
+    ~DFlash2SplitKScratch() {
+        // Never synchronize a raw cached stream in a static destructor: the stream may
+        // already be destroyed before process exit, causing SIGSEGV in cuStreamSynchronize.
+        last_stream = nullptr;
+        if (o_part != nullptr) {
+            (void)cudaFree(o_part);
+            o_part = nullptr;
+        }
+        if (ml_part != nullptr) {
+            (void)cudaFree(ml_part);
+            ml_part = nullptr;
+        }
+        for (void* p : retired) {
+            if (p != nullptr) {
+                (void)cudaFree(p);
+            }
+        }
+        retired.clear();
+        (void)cudaGetLastError();
+    }
 };
 
 static bool get_dflash2_splitk_scratch(
@@ -78,6 +100,7 @@ static bool get_dflash2_splitk_scratch(
     }
     *out_o = b.o_part;
     *out_ml = b.ml_part;
+    b.last_stream = stream;
     return true;
 }
 
@@ -422,8 +445,14 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
 
                 const int c0 = tlg * 2, c1 = c0 + 1, c2 = c0 + 8, c3 = c0 + 9;
                 if (tile_n == 16) {
-                    s0[0] *= scale_log2; s0[1] *= scale_log2; s0[2] *= scale_log2; s0[3] *= scale_log2;
-                    s1[0] *= scale_log2; s1[1] *= scale_log2; s1[2] *= scale_log2; s1[3] *= scale_log2;
+                    s0[0] *= scale_log2;
+                    s0[1] *= scale_log2;
+                    s0[2] *= scale_log2;
+                    s0[3] *= scale_log2;
+                    s1[0] *= scale_log2;
+                    s1[1] *= scale_log2;
+                    s1[2] *= scale_log2;
+                    s1[3] *= scale_log2;
                 } else {
                     s0[0] = (c0 < tile_n) ? (s0[0] * scale_log2) : -INFINITY;
                     s0[1] = (c1 < tile_n) ? (s0[1] * scale_log2) : -INFINITY;
@@ -871,8 +900,14 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
 
             const int c0 = tlg * 2, c1 = c0 + 1, c2 = c0 + 8, c3 = c0 + 9;
             if (tile_n == 16) {
-                s0[0] *= scale_log2; s0[1] *= scale_log2; s0[2] *= scale_log2; s0[3] *= scale_log2;
-                s1[0] *= scale_log2; s1[1] *= scale_log2; s1[2] *= scale_log2; s1[3] *= scale_log2;
+                s0[0] *= scale_log2;
+                s0[1] *= scale_log2;
+                s0[2] *= scale_log2;
+                s0[3] *= scale_log2;
+                s1[0] *= scale_log2;
+                s1[1] *= scale_log2;
+                s1[2] *= scale_log2;
+                s1[3] *= scale_log2;
             } else {
                 s0[0] = (c0 < tile_n) ? (s0[0] * scale_log2) : -INFINITY;
                 s0[1] = (c1 < tile_n) ? (s0[1] * scale_log2) : -INFINITY;

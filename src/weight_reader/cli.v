@@ -21,20 +21,38 @@ pub fn run_weight_translate_exl3(in_path string, out_path string) ! {
 	translate_exl3_to_safetensors(in_path, out_path)!
 }
 
+pub struct WeightSelftestReport {
+pub:
+	model_path    string
+	damped_len    int
+	damped_0      f64
+	ref_q_mse     f64
+	ref_q_rtn_mse f64
+	bridged_len   int
+	bridged_last  u32
+	ple_hits      u64
+	shuf_id       u32
+}
+
 pub fn run_weight_selftest(model_path string) ! {
+	rep := run_weight_selftest_report(model_path)!
+	println('ENGINE_SYNTHESIS_WEIGHT_READER_SELFTEST PASS (clean=OK dead=OK sabotage=CAUGHT damped=${rep.damped_len}:${rep.damped_0:.4f} ref_mse=${rep.ref_q_mse:.6f}<=${rep.ref_q_rtn_mse:.6f} bridged=${rep.bridged_len}:${rep.bridged_last} ple_hits=${rep.ple_hits} shuf=${rep.shuf_id} model=${rep.model_path})')
+}
+
+pub fn run_weight_selftest_report(model_path string) !WeightSelftestReport {
 	m := load_weight_reader_model(model_path)!
 	mut clean_data := []f32{len: 16 * 16}
 	for i in 0 .. clean_data.len {
 		clean_data[i] = f32(((i * 37) % 19) - 9) * f32(0.01)
 	}
 	t_clean := Tensor2D{rows: 16, cols: 16, data: clean_data}
-	r_clean := forward_matrix(m, t_clean)
+	r_clean := forward_matrix(&m, t_clean)
 	if r_clean.matrix_verdict != 0 {
 		return error('weight_reader selftest: clean matrix misclassified as ${r_clean.matrix_verdict}')
 	}
 	mut dead_data := []f32{len: 16 * 16}
 	t_dead := Tensor2D{rows: 16, cols: 16, data: dead_data}
-	r_dead := forward_matrix(m, t_dead)
+	r_dead := forward_matrix(&m, t_dead)
 	if r_dead.unit_classes[0] != 1 {
 		return error('weight_reader selftest: dead unit misclassified as ${r_dead.unit_classes[0]}')
 	}
@@ -48,29 +66,29 @@ pub fn run_weight_selftest(model_path string) ! {
 		}
 		unit_out_b: []f32{len: m.unit_out_b.len}
 	}
-	r_sab := forward_matrix(sab, t_dead)
+	r_sab := forward_matrix(&sab, t_dead)
 	if r_sab.unit_classes[0] == 1 {
 		return error('weight_reader selftest: sabotage NOT caught')
 	}
 	// Live exercise of all 16 public weight_reader functions
-	pr_pair := forward_pair(m, t_clean, t_clean)!
+	pr_pair := forward_pair(&m, t_clean, t_clean)!
 	if pr_pair.pair_classes.len != 16 {
 		return error('weight_reader selftest: forward_pair len=${pr_pair.pair_classes.len}')
 	}
-	pr_trio := forward_trio(m, t_clean, t_clean, t_clean)!
+	pr_trio := forward_trio(&m, t_clean, t_clean, t_clean)!
 	if pr_trio.trio_classes.len != 16 {
 		return error('weight_reader selftest: forward_trio len=${pr_trio.trio_classes.len}')
 	}
-	pr_attn := forward_attn(m, t_clean, t_clean, t_clean, t_clean, 4)!
+	pr_attn := forward_attn(&m, t_clean, t_clean, t_clean, t_clean, 4)!
 	if pr_attn.head_classes.len != 4 || pr_attn.n_q_heads != 4 || pr_attn.head_dim != 4 {
 		return error('weight_reader selftest: forward_attn heads=${pr_attn.head_classes.len}')
 	}
-	pr_diff := forward_diff(m, t_clean, t_dead)!
+	pr_diff := forward_diff(&m, t_clean, t_dead)!
 	if pr_diff.unit_classes.len != 16 {
 		return error('weight_reader selftest: forward_diff len=${pr_diff.unit_classes.len}')
 	}
-	demand := compute_read_demand(m, t_clean)
-	pr_path := forward_path_block(m, t_clean, demand)!
+	demand := compute_read_demand(&m, t_clean)
+	pr_path := forward_path_block(&m, t_clean, demand)!
 	if pr_path.unit_classes.len != 16 {
 		return error('weight_reader selftest: forward_path_block len=${pr_path.unit_classes.len}')
 	}
@@ -79,24 +97,24 @@ pub fn run_weight_selftest(model_path string) ! {
 		cols: 2
 		data: []f32{len: 32, init: f32(0.05)}
 	}
-	pr_dbg_blk := forward_debug_block(m, t_clean, demand, coupling_sig)!
+	pr_dbg_blk := forward_debug_block(&m, t_clean, demand, coupling_sig)!
 	if pr_dbg_blk.unit_classes.len != 16 {
 		return error('weight_reader selftest: forward_debug_block len=${pr_dbg_blk.unit_classes.len}')
 	}
-	pr_dbg_mlp := forward_debug_mlp(m, t_clean, t_clean, t_clean, demand)!
+	pr_dbg_mlp := forward_debug_mlp(&m, t_clean, t_clean, t_clean, demand)!
 	if pr_dbg_mlp.unit_classes.len != 16 {
 		return error('weight_reader selftest: forward_debug_mlp len=${pr_dbg_mlp.unit_classes.len}')
 	}
-	pr_norm := forward_norm(m, []f32{len: 16, init: f32(1.0)})
+	pr_norm := forward_norm(&m, []f32{len: 16, init: f32(1.0)})
 	if pr_norm.elem_classes.len != 16 || pr_norm.verdict < 0
 		|| pr_norm.verdict >= norm_class_names.len {
 		return error('weight_reader selftest: forward_norm verdict=${pr_norm.verdict}')
 	}
-	sw := compute_signed_write(m, t_clean)
+	sw := compute_signed_write(&m, t_clean)
 	if sw.rows != 16 || sw.cols != 1 {
 		return error('weight_reader selftest: compute_signed_write shape=[${sw.rows},${sw.cols}]')
 	}
-	xi := forward_xinterf(m, sw, sw, demand)
+	xi := forward_xinterf(&m, sw, sw, demand)
 	if xi.verdict < 0 || xi.verdict >= xinterf_class_names.len {
 		return error('weight_reader selftest: forward_xinterf verdict=${xi.verdict}')
 	}
@@ -189,7 +207,17 @@ pub fn run_weight_selftest(model_path string) ! {
 	if shuf >= 16 {
 		return error('weight_reader selftest: shuffle_in_bucket_id escaped bucket')
 	}
-	println('ENGINE_SYNTHESIS_WEIGHT_READER_SELFTEST PASS (clean=OK dead=OK sabotage=CAUGHT model=${model_path})')
+	return WeightSelftestReport{
+		model_path:    model_path
+		damped_len:    damped.len
+		damped_0:      damped[0]
+		ref_q_mse:     ref_q.refined_mse
+		ref_q_rtn_mse: ref_q.rtn_mse
+		bridged_len:   bridged.len
+		bridged_last:  bridged[bridged.len - 1]
+		ple_hits:      ple_hits
+		shuf_id:       shuf
+	}
 }
 
 pub fn run_weight_export_patch(model_path string, target_path string, out_path string, top_k int) ! {
@@ -223,14 +251,14 @@ pub fn run_weight_export_patch(model_path string, target_path string, out_path s
 		return error('weight-export-patch: no readout tensor found in ${target_path}')
 	}
 	w_readout := store.read_tensor_2d(readout_name)!
-	mut demand := compute_read_demand(m, w_readout)
+	mut demand := compute_read_demand(&m, w_readout)
 	mut edit_lines := []string{}
 	for li := n_layers - 1; li >= 0; li-- {
 		pfx := '${layer_pfx}${li}'
 		w_gate := store.read_tensor_2d('${pfx}.mlp.gate_proj.weight')!
 		w_up := store.read_tensor_2d('${pfx}.mlp.up_proj.weight')!
 		w_down := store.read_tensor_2d('${pfx}.mlp.down_proj.weight')!
-		pr := forward_prescribe_mlp(m, w_gate, w_up, w_down, demand)!
+		pr := forward_prescribe_mlp(&m, w_gate, w_up, w_down, demand)!
 		for cls in [3, 1, 2] {
 			idxs := topk_indices_for_class(pr.unit_logits, pr.unit_classes, cls, top_k)
 			cname := unlock_class_names[cls]
@@ -241,7 +269,7 @@ pub fn run_weight_export_patch(model_path string, target_path string, out_path s
 				edit_lines << '    {"layer": ${li}, "unit": ${u}, "class": "${cname}", "margin": ${pr.margins[u]:.4f}, "scale_gate": ${sg:.4f}, "mix_up_to_gate": ${mug:.4f}, "scale_down": ${sd:.4f}}'
 			}
 		}
-		demand = propagate_demand(m, demand, compute_read_demand(m, w_up))
+		demand = propagate_demand(&m, demand, compute_read_demand(&m, w_up))
 	}
 	body := '{\n  "model": "${model_path}",\n  "target": "${target_path}",\n  "layers": ${n_layers},\n  "edits": [\n${edit_lines.join(",\n")}\n  ]\n}\n'
 	os.write_file(out_path, body)!

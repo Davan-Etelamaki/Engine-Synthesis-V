@@ -374,6 +374,8 @@ EOF
 rc=0
 out="$(git status --porcelain)" || rc=$?
 if [[ "${rc}" -ge 2 ]]; then exit "${rc}"; fi
+out2="$(git -C . status --porcelain)" || rc=$?
+if [[ "${rc}" -ge 2 ]]; then exit "${rc}"; fi
 awk '{print $1}' /dev/null
 # git status || true in comment must not trigger
 EOF
@@ -702,6 +704,10 @@ EOF
 #!/usr/bin/env bash
 st="\$(git status --porcelain ${pipe_true})"
 EOF
+  cat > "${neg}/scripts/gates/bad_git_c.sh" <<EOF
+#!/usr/bin/env bash
+st="\$(git -C "\${root}" status --porcelain -- src ${pipe_true})"
+EOF
   cat > "${neg}/scripts/check_bad.sh" <<EOF
 #!/usr/bin/env bash
 v="\$(awk '{print \$1}' /dev/null ${pipe_true})"
@@ -793,8 +799,8 @@ EOF
   local neg4=""
   neg4="$(scan_gate_swallowed_errors "${neg}")"
   expect_nonempty "neg_check4_gate_swallowed_errors" "${neg4}"
-  if [[ "$(count_hits "${neg4}")" -ne 4 ]]; then
-    echo "[self-test] FAIL neg_check4_gate_swallowed_errors: expected 4 hits, got:" >&2
+  if [[ "$(count_hits "${neg4}")" -ne 5 ]]; then
+    echo "[self-test] FAIL neg_check4_gate_swallowed_errors: expected 5 hits, got:" >&2
     printf "%s\n" "${neg4}" >&2
     return 1
   fi
@@ -866,12 +872,21 @@ case "${1:-}" in
   "")
     ti_cache_hash=""
     if [[ -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-      ti_self_hash="$(gate_cache_hash_files "${REPO_ROOT}" \
-        "scripts/gates/test_integrity_gate.sh" \
-        "scripts/gates/test_integrity_scan.v" \
-        "scripts/gates/test_integrity_scan_checks.v" \
-        "scripts/lib/test_integrity_gpu_skip_scan.sh" \
-        "scripts/lib/gate_cache.sh")" || ti_self_hash=""
+      ti_self_hash="$(
+        {
+          if declare -F gate_cache_emit_sh_source_closure_nul >/dev/null 2>&1; then
+            gate_cache_emit_sh_source_closure_nul "${REPO_ROOT}" "scripts/gates/test_integrity_gate.sh"
+          else
+            printf '%s\0' \
+              "scripts/gates/test_integrity_gate.sh" \
+              "scripts/lib/test_integrity_gpu_skip_scan.sh" \
+              "scripts/lib/gate_cache.sh"
+          fi
+          printf '%s\0' \
+            "scripts/gates/test_integrity_scan.v" \
+            "scripts/gates/test_integrity_scan_checks.v"
+        } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "test_integrity_self_v1"
+      )" || ti_self_hash=""
       if [[ -n "${ti_self_hash}" ]]; then
         ti_cache_hash="$(
           (
@@ -880,10 +895,11 @@ case "${1:-}" in
             [[ -d src ]] && local_dirs+=(src)
             [[ -d kernels ]] && local_dirs+=(kernels)
             [[ -d tests/cuda ]] && local_dirs+=(tests/cuda)
-            [[ -d scripts ]] && local_dirs+=(scripts)
             if [[ "${#local_dirs[@]}" -gt 0 ]]; then
               find "${local_dirs[@]}" -type f \( -name '*.v' -o -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.sh' \) -print0
             fi
+            # Check 4 (scan_gate_swallowed_errors in test_integrity_scan_checks.v:589) scans scripts/**/*.sh as data.
+            [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
           ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "test_integrity:${ti_self_hash}"
         )" || ti_cache_hash=""
         if [[ -n "${ti_cache_hash}" ]] && gate_cache_try_hit "${REPO_ROOT}" "test_integrity_gate" "${ti_cache_hash}"; then

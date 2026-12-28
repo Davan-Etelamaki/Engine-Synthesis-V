@@ -70,7 +70,7 @@ fn wave212a_cpu_ref(
 	hidden_dim int,
 	num_experts int,
 	top_k int,
-	norm_topk bool,
+	norm_topk bool
 ) ([]i32, []f32, []f32) {
 	out_stride := top_k + 1
 	mut ref_ids := []i32{len: rows * out_stride}
@@ -145,7 +145,7 @@ fn wave212a_poison_outputs(
 	canary_n int,
 	canary_i32 i32,
 	canary_f32 f32,
-	stream Stream,
+	stream Stream
 ) {
 	f32_qnan := math.f32_from_bits(u32(0x7fc00000))
 	mut p_ids := []i32{len: out_elems + canary_n, init: i32(-999)}
@@ -171,7 +171,7 @@ fn wave212a_check_canaries(
 	canary_n int,
 	canary_i32 i32,
 	canary_f32 f32,
-	label string,
+	label string
 ) {
 	canary_bits := math.f32_bits(canary_f32)
 	for i in 0 .. canary_n {
@@ -516,8 +516,7 @@ fn test_wave216b_moe_c1_decode_no_down_suh() {
 			}
 			assert memcpy_sync(d_out, h_ref_poison.data, u64(h_ref_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 			rc_ref := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), null_suh, &voidptr(d_ptrs_svh_h),
@@ -540,8 +539,7 @@ fn test_wave216b_moe_c1_decode_no_down_suh() {
 			}
 			assert memcpy_sync(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 			rc := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), null_suh, &voidptr(d_ptrs_svh_h),
@@ -573,8 +571,7 @@ fn test_wave216b_moe_c1_decode_no_down_suh() {
 			// 3 consecutive CUDA-graph replays asserting bit-exactness with eager output
 			assert stream_begin_capture(stream) == 0
 			rc_cap := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), null_suh, &voidptr(d_ptrs_svh_h),
@@ -810,8 +807,7 @@ fn test_wave217a_moe_c1_wnt4_wk4_and_gu_l2_128b() {
 				}
 				assert memcpy_sync(d_out, h_ref_poison.data, u64(h_ref_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 				rc_ref := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -834,8 +830,7 @@ fn test_wave217a_moe_c1_wnt4_wk4_and_gu_l2_128b() {
 				}
 				assert memcpy_sync(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 				rc := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -866,8 +861,7 @@ fn test_wave217a_moe_c1_wnt4_wk4_and_gu_l2_128b() {
 				// 3 consecutive CUDA-graph replays asserting bit-exactness with eager output
 				assert stream_begin_capture(stream) == 0
 				rc_cap := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), dn_suh_arg, &voidptr(d_ptrs_svh_h),
@@ -1188,8 +1182,7 @@ fn test_wave217b_moe_grouped_b3_c4_c8_cpu_ref() {
 			assert memcpy_sync(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 
 			rc := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gate), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_up), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), null_suh, &voidptr(d_ptrs_svh_h),

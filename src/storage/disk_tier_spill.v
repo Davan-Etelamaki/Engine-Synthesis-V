@@ -2,6 +2,7 @@ module storage
 
 import crypto.sha256
 import os
+import sync
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -12,6 +13,10 @@ import os
 
 pub const q4state_magic = 'Q4STATE1'
 const q4state_v2_magic = 'Q4STATE2'
+pub const q4state_v3_magic = 'Q4STATE3'
+const q4state_v3_kind_single = u8(0)
+const q4state_v3_kind_blocks = u8(1)
+const q4state_v3_trailer_bytes = 36 // crc32c(4) + sha256(32) over full body [0..len-36)
 pub const o_direct_snapshot_chunk_bytes = u64(16 * 1024 * 1024)
 pub const o_direct_snap_magic = 'ESODSNAP'
 
@@ -80,6 +85,7 @@ pub enum SpillFormat {
 	bf16_kv
 	cold_ckpt
 	odirect_ephemeral
+	cdc_archive
 }
 
 pub struct SessionSpillInput {
@@ -112,9 +118,11 @@ pub:
 	dir            string
 	default_format SpillFormat = .q4state
 pub mut:
+	mu                sync.Mutex
 	block_store       map[u64][]u8 // deduped compressed blocks keyed by 64-bit block checksum
 	block_sha         map[u64][32]u8 // full SHA-256 digest to guard against 64-bit hash collisions
 	block_lens        map[u64]int
+	pinned_blocks     map[u64]int // active spill pin counts to prevent mid-spill self-eviction
 	sessions          map[string]SessionSpillRecord
 	max_sessions      int = spill_vault_default_max_sessions
 	max_blocks        int = spill_vault_default_max_blocks
@@ -143,6 +151,7 @@ pub fn new_session_spill_vault(dir string) SessionSpillVault {
 		block_store:     map[u64][]u8{}
 		block_sha:       map[u64][32]u8{}
 		block_lens:      map[u64]int{}
+		pinned_blocks:   map[u64]int{}
 		sessions:        map[string]SessionSpillRecord{}
 		max_sessions:    spill_vault_default_max_sessions
 		max_blocks:      spill_vault_default_max_blocks
@@ -153,6 +162,9 @@ pub fn new_session_spill_vault(dir string) SessionSpillVault {
 }
 
 fn (mut v SessionSpillVault) evict_block_locked(h u64) {
+	if (v.pinned_blocks[h] or { 0 }) > 0 {
+		return
+	}
 	if old_comp := v.block_store[h] {
 		if old_len := v.block_lens[h] {
 			pk := make_spill_packed_key(h, old_len)
@@ -173,12 +185,15 @@ fn (mut v SessionSpillVault) evict_block_locked(h u64) {
 	}
 }
 
-fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) {
+fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) ! {
 	eff_max_blocks := if v.max_blocks > 0 { v.max_blocks } else { spill_vault_default_max_blocks }
 	eff_max_bytes := if v.max_block_bytes > 0 {
 		v.max_block_bytes
 	} else {
 		spill_vault_default_max_block_bytes
+	}
+	if incoming_bytes > eff_max_bytes {
+		return error('SessionSpillVault block compressed size ${incoming_bytes} exceeds max_block_bytes ${eff_max_bytes}')
 	}
 	mut drop_n := 0
 	for (v.block_store.len >= eff_max_blocks
@@ -186,6 +201,9 @@ fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) {
 		&& drop_n < v.block_order.len {
 		old_h := v.block_order[drop_n]
 		drop_n++
+		if (v.pinned_blocks[old_h] or { 0 }) > 0 {
+			continue
+		}
 		v.evict_block_locked(old_h)
 	}
 	if drop_n >= v.block_order.len {
@@ -198,6 +216,9 @@ fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) {
 		mut victim := u64(0)
 		mut found := false
 		for k, _ in v.block_store {
+			if (v.pinned_blocks[k] or { 0 }) > 0 {
+				continue
+			}
 			victim = k
 			found = true
 			break
@@ -206,6 +227,12 @@ fn (mut v SessionSpillVault) enforce_block_caps(incoming_bytes u64) {
 			break
 		}
 		v.evict_block_locked(victim)
+	}
+	if v.block_store.len >= eff_max_blocks {
+		return error('SessionSpillVault max_blocks cap ${eff_max_blocks} exceeded (all blocks pinned)')
+	}
+	if v.block_store_bytes + incoming_bytes > eff_max_bytes {
+		return error('SessionSpillVault max_block_bytes cap ${eff_max_bytes} exceeded (used=${v.block_store_bytes}, incoming=${incoming_bytes})')
 	}
 }
 
@@ -257,7 +284,10 @@ fn (v &SessionSpillVault) has_packed_block_key(pk PackedKey101) bool {
 	if rank >= v.packed_index.len {
 		return false
 	}
-	existing := v.packed_index.get(rank) or { return false }
+	existing := v.packed_index.get(rank) or {
+		eprintln('[session_spill] WARN: packed_index.get(${rank}) failed: ${err}')
+		return false
+	}
 	return existing == pk
 }
 
@@ -308,23 +338,57 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 	if inp.session_id.len == 0 {
 		return error('spill_session requires non-empty session_id')
 	}
+	v.mu.@lock()
+	defer {
+		v.mu.unlock()
+	}
 	fmt := if inp.has_format || inp.format != .q4state { inp.format } else { v.default_format }
 	mut hashes := []u64{cap: inp.blocks.len}
+	mut pinned_now := []u64{cap: inp.blocks.len}
+	defer {
+		for ph in pinned_now {
+			cur := v.pinned_blocks[ph] or { 0 }
+			if cur <= 1 {
+				v.pinned_blocks.delete(ph)
+			} else {
+				v.pinned_blocks[ph] = cur - 1
+			}
+		}
+	}
 	mut dedup_hits := 0
 	if v.residency.stats().resident_bytes > v.residency.policy.high_water_bytes {
 		v.residency_tick++
 		sweep := v.residency.sweep_pressure(v.residency_tick, 500)
 		if sweep.evicted > 0 {
 			for ev_id, _ in v.residency.evicted_ids.clone() {
+				if (v.pinned_blocks[ev_id] or { 0 }) > 0 {
+					continue
+				}
 				if v.residency.unregister(ev_id) {
 					v.evict_block_locked(ev_id)
 				}
 			}
 		}
 	}
+	// Phase 1 (transactional pre-validation): hash, collision-check, and compress
+	// all blocks before evicting or inserting anything into v.block_store.
+	eff_max_blocks := if v.max_blocks > 0 { v.max_blocks } else { spill_vault_default_max_blocks }
+	eff_max_bytes := if v.max_block_bytes > 0 {
+		v.max_block_bytes
+	} else {
+		spill_vault_default_max_block_bytes
+	}
+	mut staged_hashes := []u64{cap: inp.blocks.len}
+	mut staged_shas := [][32]u8{cap: inp.blocks.len}
+	mut staged_comps := [][]u8{cap: inp.blocks.len}
+	mut staged_orig_lens := []int{cap: inp.blocks.len}
+	mut staged_is_new := []bool{cap: inp.blocks.len}
+	mut seen_new := map[u64][32]u8{}
+	mut new_count := 0
+	mut new_bytes := u64(0)
 	for blk in inp.blocks {
 		full_sha := sha256_bytes32(blk)
-		mut h := u64(full_sha[0]) | (u64(full_sha[1]) << 8) | (u64(full_sha[2]) << 16) | (u64(full_sha[3]) << 24) | (u64(full_sha[4]) << 32) | (u64(full_sha[5]) << 40) | (u64(full_sha[6]) << 48) | (u64(full_sha[7]) << 56)
+		h := u64(full_sha[0]) | (u64(full_sha[1]) << 8) | (u64(full_sha[2]) << 16) | (u64(full_sha[3]) << 24) | (u64(full_sha[4]) << 32) | (u64(full_sha[5]) << 40) | (u64(full_sha[6]) << 48) | (u64(full_sha[7]) << 56)
 		pk := make_spill_packed_key(h, blk.len)
 		in_packed := v.has_packed_block_key(pk)
 		if in_packed || h in v.block_store {
@@ -333,27 +397,63 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 			if h !in v.block_store || existing_len != blk.len || !sha256_equal(existing_sha, full_sha) {
 				return error('SessionSpillVault 64-bit dedup hash collision detected for block 0x${h:016x}')
 			}
+			staged_is_new << false
+			staged_comps << []u8{}
+		} else if prev_sha := seen_new[h] {
+			if !sha256_equal(prev_sha, full_sha) {
+				return error('SessionSpillVault 64-bit dedup hash collision detected within batch for block 0x${h:016x}')
+			}
+			staged_is_new << false
+			staged_comps << []u8{}
+		} else {
+			comp := spill_compress_rle(blk)
+			if u64(comp.len) > eff_max_bytes {
+				return error('SessionSpillVault block compressed size ${comp.len} exceeds max_block_bytes ${eff_max_bytes}')
+			}
+			if u64(comp.len) > eff_max_bytes - new_bytes {
+				return error('SessionSpillVault session batch compressed size exceeds max_block_bytes ${eff_max_bytes}')
+			}
+			new_bytes += u64(comp.len)
+			new_count++
+			if new_count > eff_max_blocks {
+				return error('SessionSpillVault session batch block count ${new_count} exceeds max_blocks ${eff_max_blocks}')
+			}
+			seen_new[h] = full_sha
+			staged_is_new << true
+			staged_comps << comp
+		}
+		staged_hashes << h
+		staged_shas << full_sha
+		staged_orig_lens << blk.len
+	}
+	// Phase 2 (commit): only now evict/insert once the entire batch is proven admissible.
+	for bi := 0; bi < inp.blocks.len; bi++ {
+		h := staged_hashes[bi]
+		full_sha := staged_shas[bi]
+		orig_len := staged_orig_lens[bi]
+		pk := make_spill_packed_key(h, orig_len)
+		if !staged_is_new[bi] {
 			dedup_hits++
-			v.dedup_saved += u64(blk.len)
+			v.dedup_saved += u64(orig_len)
 			v.residency_tick++
 			v.residency.touch(h, v.residency_tick) or {
 				eprintln('[disk_tier_spill] WARN: residency.touch(0x${h:016x}) failed: ${err}')
 			}
-			if in_packed {
+			if v.has_packed_block_key(pk) {
 				v.packed_index_hits++
 			} else {
 				v.index_packed_block_key(pk)
 			}
 		} else {
-			comp := spill_compress_rle(blk)
-			v.enforce_block_caps(u64(comp.len))
+			comp := staged_comps[bi]
+			v.enforce_block_caps(u64(comp.len))!
 			v.block_store[h] = comp
 			v.block_sha[h] = full_sha
-			v.block_lens[h] = blk.len
+			v.block_lens[h] = orig_len
 			v.block_store_bytes += u64(comp.len)
 			v.block_order << h
 			v.index_packed_block_key(pk)
-			if blk.len > 0 {
+			if orig_len > 0 {
 				v.residency_tick++
 				t := v.residency_tick
 				comp_sz := if comp.len > 0 { u64(comp.len) } else { u64(1) }
@@ -362,7 +462,7 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 						v.residency.unregister(h)
 					}
 				}
-				v.residency.register_resident(h, u64(blk.len), t) or {
+				v.residency.register_resident(h, u64(orig_len), t) or {
 					eprintln('[disk_tier_spill] WARN: residency.register_resident(0x${h:016x}) failed: ${err}')
 				}
 				v.residency.mark_parkable(h, t) or {
@@ -373,6 +473,8 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 				}
 			}
 		}
+		v.pinned_blocks[h] = (v.pinned_blocks[h] or { 0 }) + 1
+		pinned_now << h
 		hashes << h
 	}
 	v.residency.verify_invariants()!
@@ -475,6 +577,46 @@ pub fn (mut v SessionSpillVault) spill_session(inp SessionSpillInput) !SessionSp
 					}
 				}
 			}
+			.cdc_archive {
+				cdc_cfg := CdcChunkConfig{
+					min_bytes:              64 * 1024
+					avg_bytes:              256 * 1024
+					max_bytes:              1024 * 1024
+					max_decompressed_bytes: 64 * 1024 * 1024
+				}
+				mut tok_bytes := []u8{cap: inp.token_ids.len * 4}
+				for tid in inp.token_ids {
+					append_u32_le(mut tok_bytes, tid)
+				}
+				mut cdc_entries := []CdcArchiveEntry{cap: inp.blocks.len + 2}
+				cdc_entries << CdcArchiveEntry{ name: '${inp.session_id}/model_fp', group: inp.session_id, data: inp.model_fingerprint.bytes() }
+				cdc_entries << CdcArchiveEntry{ name: '${inp.session_id}/token_ids', group: inp.session_id, data: tok_bytes }
+				for bi, blk in inp.blocks {
+					cdc_entries << CdcArchiveEntry{
+						name:  '${inp.session_id}/blk_${bi:04d}'
+						group: inp.session_id
+						data:  blk
+					}
+				}
+				mut meter := new_archive_meter(cdc_cfg) or {
+					return error('session_spill cdc meter init failed for ${inp.session_id}: ${err}')
+				}
+				for e in cdc_entries {
+					meter.add(e) or {
+						return error('session_spill cdc meter add failed for ${inp.session_id}: ${err}')
+					}
+				}
+				est := meter.estimate() or {
+					return error('session_spill cdc meter estimate failed for ${inp.session_id}: ${err}')
+				}
+				cdc_path := os.join_path(v.dir, '${inp.session_id}.cdc')
+				cdc_stats := write_cdc_archive_atomic(cdc_path, cdc_entries, cdc_cfg) or {
+					return error('session_spill persist .cdc failed for ${inp.session_id}: ${err}')
+				}
+				if cdc_stats.dedup_saved == est.dedup_saved_bytes && cdc_stats.dedup_saved > 0 {
+					v.dedup_saved += cdc_stats.dedup_saved
+				}
+			}
 			.q4state {
 				q4_path := os.join_path(v.dir, '${inp.session_id}.q4state')
 				write_q4state_vault_blocks(q4_path, inp.model_fingerprint, '', 'v1', inp.token_ids, inp.blocks) or {
@@ -493,15 +635,21 @@ pub fn (mut v SessionSpillVault) drain_on_sigterm(active_sessions []SessionSpill
 		v.spill_session(s)!
 		count++
 	}
+	v.mu.@lock()
 	if v.ephemeral_spill != unsafe { nil } {
 		v.ephemeral_spill.close()
 		v.ephemeral_spill = unsafe { nil }
 	}
+	v.mu.unlock()
 	return count
 }
 
 // Boot auto-restore: restores only sessions matching `expected_model_fp` with exact block decompression.
 pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) ![]SessionSpillRecord {
+	v.mu.@lock()
+	defer {
+		v.mu.unlock()
+	}
 	mut out := []SessionSpillRecord{}
 	for _, rec in v.sessions {
 		if rec.model_fingerprint != expected_model_fp {
@@ -558,6 +706,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			}
 			q4_path := os.join_path(v.dir, fname)
 			toks, blocks := read_q4state_vault_blocks_checked(q4_path, expected_model_fp, '', 'v1') or {
+				eprintln('[session_spill] WARN: restore q4state failed for ${sid}: ${err}')
 				continue
 			}
 			mut block_hashes := []u64{cap: blocks.len}
@@ -616,6 +765,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			}
 			bf16_path := os.join_path(v.dir, fname)
 			bf_data := read_bf16_kv_spill_verified(bf16_path, expected_model_fp, sid) or {
+				eprintln('[session_spill] WARN: restore bf16kv failed for ${sid}: ${err}')
 				continue
 			}
 			mut raw_bytes := []u8{len: bf_data.fp32_values.len * 4}
@@ -662,6 +812,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 			}
 			ckpt_path := os.join_path(v.dir, fname)
 			hdr_spec := read_cold_session_ckpt_header_spec(ckpt_path) or {
+				eprintln('[session_spill] WARN: restore ckpt header failed for ${sid}: ${err}')
 				continue
 			}
 			ckpt := read_cold_session_ckpt_verified(ckpt_path, ColdSessionCkptSpec{
@@ -673,6 +824,7 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				seq_len:      hdr_spec.seq_len
 				rope_layout:  hdr_spec.rope_layout
 			}) or {
+				eprintln('[session_spill] WARN: restore ckpt failed for ${sid}: ${err}')
 				continue
 			}
 			mut raw_bytes := []u8{len: ckpt.kv_values.len * 4}
@@ -705,6 +857,98 @@ pub fn (mut v SessionSpillVault) auto_restore_on_boot(expected_model_fp string) 
 				format:            .cold_ckpt
 			}
 			out << restored_rec
+			v.restored++
+		}
+		cdc_cfg := CdcChunkConfig{
+			min_bytes:              64 * 1024
+			avg_bytes:              256 * 1024
+			max_bytes:              1024 * 1024
+			max_decompressed_bytes: 64 * 1024 * 1024
+		}
+		for fname in entries {
+			if !fname.ends_with('.cdc') {
+				continue
+			}
+			sid := fname.trim_string_right('.cdc')
+			if !is_safe_spill_id(sid) || sid in v.sessions {
+				continue
+			}
+			cdc_path := os.join_path(v.dir, fname)
+			arch := read_cdc_archive_verified(cdc_path, cdc_cfg) or {
+				eprintln('[session_spill] WARN: restore cdc archive failed for ${sid}: ${err}')
+				continue
+			}
+			fp_bytes := arch.extract_entry('${sid}/model_fp') or {
+				eprintln('[session_spill] WARN: restore cdc missing model_fp for ${sid}: ${err}')
+				continue
+			}
+			if fp_bytes.bytestr() != expected_model_fp {
+				continue
+			}
+			mut cdc_toks := []u32{}
+			if tok_raw := arch.extract_entry('${sid}/token_ids') {
+				if tok_raw.len % 4 != 0 {
+					eprintln('[session_spill] WARN: restore cdc corrupt token_ids len ${tok_raw.len} for ${sid}')
+					continue
+				}
+				for ti := 0; ti + 4 <= tok_raw.len; ti += 4 {
+					cdc_toks << read_u32_le(tok_raw, ti)
+				}
+			}
+			mut blk_names := []string{}
+			for em in arch.entries {
+				if em.name.starts_with('${sid}/blk_') {
+					blk_names << em.name
+				}
+			}
+			blk_names.sort()
+			mut block_hashes := []u64{cap: blk_names.len}
+			mut reconstructed := [][]u8{cap: blk_names.len}
+			mut extract_ok := true
+			for bname in blk_names {
+				blk := arch.extract_entry(bname) or {
+					eprintln('[session_spill] WARN: restore cdc block ${bname} failed: ${err}')
+					extract_ok = false
+					break
+				}
+				full_sha := sha256_bytes32(blk)
+				h := read_u64_le(full_sha[..], 0)
+				if h in v.block_store {
+					existing_sha := v.block_sha[h] or { [32]u8{} }
+					existing_len := v.block_lens[h] or { -1 }
+					if existing_len != blk.len || !sha256_equal(existing_sha, full_sha) {
+						extract_ok = false
+						break
+					}
+				} else {
+					v.block_store[h] = spill_compress_rle(blk)
+					v.block_sha[h] = full_sha
+					v.block_lens[h] = blk.len
+					v.index_packed_block_key(make_spill_packed_key(h, blk.len))
+				}
+				block_hashes << h
+				reconstructed << blk
+			}
+			if !extract_ok || reconstructed.len == 0 {
+				continue
+			}
+			out << SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         cdc_toks.clone()
+				block_hashes:      block_hashes.clone()
+				reconstructed:     reconstructed
+				dedup_hits:        0
+				format:            .cdc_archive
+			}
+			v.sessions[sid] = SessionSpillRecord{
+				session_id:        sid
+				model_fingerprint: expected_model_fp
+				token_ids:         cdc_toks
+				block_hashes:      block_hashes
+				dedup_hits:        0
+				format:            .cdc_archive
+			}
 			v.restored++
 		}
 	}
@@ -762,12 +1006,16 @@ fn decode_q4state_blocks(framed []u8) ![][]u8 {
 	return blocks
 }
 
-fn write_q4state_raw(path string, magic string, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
+fn write_q4state_raw(path string, payload_kind u8, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
 	if path.len == 0 || model_fp.len == 0 || release_tag.len == 0 {
 		return error('write_q4state_vault requires non-empty path, model_fp, and release_tag')
 	}
+	if payload_kind != q4state_v3_kind_single && payload_kind != q4state_v3_kind_blocks {
+		return error('write_q4state_vault: invalid payload_kind ${payload_kind}')
+	}
 	mut buf := []u8{}
-	buf << magic.bytes()
+	buf << q4state_v3_magic.bytes()
+	buf << payload_kind
 	append_u32_le(mut buf, u32(model_fp.len))
 	buf << model_fp.bytes()
 	append_u32_le(mut buf, u32(tool_fp.len))
@@ -779,40 +1027,51 @@ fn write_q4state_raw(path string, magic string, model_fp string, tool_fp string,
 		append_u32_le(mut buf, t)
 	}
 	append_u64_le(mut buf, u64(payload.len))
-	append_u32_le(mut buf, crc32c(payload))
-	digest := sha256_bytes32(payload)
+	buf << payload
+	// Trailer covers the entire body (magic, kind, fingerprints, tokens, payload_len, payload).
+	body_crc := crc32c(buf)
+	digest := sha256_bytes32(buf)
+	append_u32_le(mut buf, body_crc)
 	for b in digest {
 		buf << b
 	}
-	buf << payload
-	tmp_path := '${path}.${os.getpid()}.tmp'
-	os.rm(tmp_path) or {}
-	mut fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
+	tmp_path := unique_temp_path(path)
+	mut fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		u32(0o600))
 	if fd < 0 {
-		return error('failed to open .q4state tmp file for exclusive write: ${tmp_path}')
+		return error('failed to open .q4state tmp file for exclusive write: ${tmp_path} (errno=${C.errno})')
 	}
 	wn := pwrite_all(fd, buf.data, buf.len, 0)
 	if wn != buf.len {
-		_ = C.close(fd)
-		os.rm(tmp_path) or {}
+		if C.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'q4state_tmp')
 		return error('short write on .q4state tmp file ${tmp_path}: ${wn}/${buf.len}')
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
-	if fs_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('fsync failed on .q4state tmp file ${tmp_path} (errno=${C.errno})')
+	full_sha := sha256_bytes32(buf)
+	verify_cold_readback_sha256(fd, u64(buf.len), full_sha, false, 'q4state_tmp') or {
+		if C.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'q4state_tmp')
+		return error('.q4state cold readback verification failed on ${tmp_path}: ${err}')
 	}
+	cl_rc := C.close(fd)
 	if cl_rc != 0 {
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'q4state_tmp')
 		return error('close failed on .q4state tmp file ${tmp_path} (errno=${C.errno})')
 	}
-	os.mv(tmp_path, path)!
-	fsync_parent_dir(os.dir(path))!
+	atomic_install_or_exchange_file(tmp_path, path, 'q4state_tmp') or {
+		if os.exists(tmp_path) {
+			remove_tmp_checked(tmp_path, 'q4state_tmp')
+		}
+		return error('atomic install failed on .q4state ${tmp_path} -> ${path}: ${err}')
+	}
 }
 
 pub fn write_q4state_vault(path string, model_fp string, tool_fp string, release_tag string, tokens []u32, payload []u8) ! {
-	write_q4state_raw(path, q4state_magic, model_fp, tool_fp, release_tag, tokens, payload)!
+	write_q4state_raw(path, q4state_v3_kind_single, model_fp, tool_fp, release_tag, tokens, payload)!
 }
 
 fn write_q4state_vault_blocks(path string, model_fp string, tool_fp string, release_tag string, tokens []u32, blocks [][]u8) ! {
@@ -824,16 +1083,95 @@ fn write_q4state_vault_blocks(path string, model_fp string, tool_fp string, rele
 		return
 	}
 	framed := encode_q4state_blocks(blocks)!
-	write_q4state_raw(path, q4state_v2_magic, model_fp, tool_fp, release_tag, tokens, framed)!
+	write_q4state_raw(path, q4state_v3_kind_blocks, model_fp, tool_fp, release_tag, tokens, framed)!
+}
+
+fn read_q4state_v3_checked(raw []u8, expected_model_fp string, expected_tool_fp string, expected_release string) !(string, []u32, []u8) {
+	if raw.len < 9 + 16 + 8 + q4state_v3_trailer_bytes {
+		return error('.q4state v3 vault truncated: ${raw.len} B')
+	}
+	body_len := u64(raw.len - q4state_v3_trailer_bytes)
+	body := unsafe { raw[..int(body_len)] }
+	exp_crc := read_u32_le(raw, int(body_len))
+	if crc32c(body) != exp_crc {
+		return error('.q4state v3 full-record CRC32C mismatch')
+	}
+	mut exp_sha := [32]u8{}
+	for i := 0; i < 32; i++ {
+		exp_sha[i] = raw[int(body_len) + 4 + i]
+	}
+	if !sha256_equal(sha256_bytes32(body), exp_sha) {
+		return error('.q4state v3 full-record SHA-256 mismatch')
+	}
+	kind := body[8]
+	if kind != q4state_v3_kind_single && kind != q4state_v3_kind_blocks {
+		return error('.q4state v3 invalid payload kind ${kind}')
+	}
+	mut pos := u64(9)
+	mlen_u64 := u64(read_u32_le(body, int(pos)))
+	pos += 4
+	if mlen_u64 > body_len - pos || body_len - pos - mlen_u64 < 4 {
+		return error('truncated .q4state v3 model_fp')
+	}
+	model_fp := body[int(pos)..int(pos + mlen_u64)].bytestr()
+	pos += mlen_u64
+	if model_fp != expected_model_fp {
+		return error('.q4state model fingerprint mismatch: got ${model_fp}, expected ${expected_model_fp}')
+	}
+	tlen_u64 := u64(read_u32_le(body, int(pos)))
+	pos += 4
+	if tlen_u64 > body_len - pos || body_len - pos - tlen_u64 < 4 {
+		return error('truncated .q4state v3 tool_fp')
+	}
+	tool_fp := body[int(pos)..int(pos + tlen_u64)].bytestr()
+	pos += tlen_u64
+	if tool_fp != expected_tool_fp {
+		return error('.q4state tool schema fingerprint mismatch: got ${tool_fp}, expected ${expected_tool_fp}')
+	}
+	rlen_u64 := u64(read_u32_le(body, int(pos)))
+	pos += 4
+	if rlen_u64 > body_len - pos || body_len - pos - rlen_u64 < 4 {
+		return error('truncated .q4state v3 release_tag')
+	}
+	rel := body[int(pos)..int(pos + rlen_u64)].bytestr()
+	pos += rlen_u64
+	if rel != expected_release {
+		return error('.q4state release tag mismatch: got ${rel}, expected ${expected_release}')
+	}
+	ntoks_u64 := u64(read_u32_le(body, int(pos)))
+	pos += 4
+	if body_len - pos < 8 || ntoks_u64 > (body_len - pos - 8) / 4 {
+		return error('truncated .q4state v3 token array')
+	}
+	ntoks := int(ntoks_u64)
+	mut toks := []u32{len: ntoks}
+	for i := 0; i < ntoks; i++ {
+		toks[i] = read_u32_le(body, int(pos))
+		pos += 4
+	}
+	plen_u64 := read_u64_le(body, int(pos))
+	pos += 8
+	if plen_u64 != body_len - pos || plen_u64 > u64(0x7fffffff) {
+		return error('.q4state v3 payload length mismatch: header=${plen_u64}, actual=${body_len - pos}')
+	}
+	payload := body[int(pos)..int(pos + plen_u64)].clone()
+	eff_magic := if kind == q4state_v3_kind_single { q4state_magic } else { q4state_v2_magic }
+	return eff_magic, toks, payload
 }
 
 fn read_q4state_raw_checked(path string, expected_model_fp string, expected_tool_fp string, expected_release string) !(string, []u32, []u8) {
-	raw := os.read_bytes(path)!
+	raw := read_bytes_safe_nofollow(path)!
 	raw_len := u64(raw.len)
-	if raw_len < 8 + 16 + 8 + 4 + 32 {
+	if raw_len < 8 {
 		return error('.q4state vault truncated: ${raw.len} B')
 	}
 	magic := raw[0..8].bytestr()
+	if magic == q4state_v3_magic {
+		return read_q4state_v3_checked(raw, expected_model_fp, expected_tool_fp, expected_release)
+	}
+	if raw_len < 8 + 16 + 8 + 4 + 32 {
+		return error('.q4state vault truncated: ${raw.len} B')
+	}
 	if magic != q4state_magic && magic != q4state_v2_magic {
 		return error('invalid .q4state magic')
 	}
@@ -955,15 +1293,17 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 			C.memcpy(voidptr(u64(buf) + u64(52)), payload.data, u64(payload.len))
 		}
 	}
-	tmp_path := '${path}.${os.getpid()}.tmp'
-	os.rm(tmp_path) or {}
-	mut fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_o_direct, u32(0o600))
-	if fd < 0 {
-		os.rm(tmp_path) or {}
-		fd = C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL, u32(0o600))
+	tmp_path := unique_temp_path(path)
+	mut used_direct := true
+	mut fd := C.open(&char(tmp_path.str),
+		C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
+	if fd < 0 && (C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP) {
+		used_direct = false
+		fd = C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+			u32(0o600))
 	}
 	if fd < 0 {
-		return error('failed to open snapshot tmp file for exclusive write: ${tmp_path}')
+		return error('failed to open snapshot tmp file for exclusive write: ${tmp_path} (errno=${C.errno})')
 	}
 	mut written := u64(0)
 	for written < aligned_total {
@@ -971,24 +1311,39 @@ pub fn write_o_direct_snapshot_checked(path string, payload []u8) !u32 {
 		chunk := if rem > o_direct_snapshot_chunk_bytes { o_direct_snapshot_chunk_bytes } else { rem }
 		nw := C.pwrite(fd, voidptr(u64(buf) + written), chunk, i64(written))
 		if nw <= 0 {
-			_ = C.close(fd)
-			os.rm(tmp_path) or {}
+			if C.close(fd) != 0 {
+				eprintln('[disk_tier_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+			}
+			remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
 			return error('pwrite failed on snapshot ${tmp_path} at offset ${written}')
 		}
 		written += u64(nw)
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
-	if fs_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('fsync failed on snapshot ${tmp_path} (errno=${C.errno})')
+	full_sha := sha256_raw_ptr(buf, aligned_total) or {
+		if C.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after sha256 error on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
+		return error('snapshot sha256 computation failed on ${tmp_path}: ${err}')
 	}
+	verify_cold_readback_sha256(fd, aligned_total, full_sha, used_direct, 'odirect_snapshot_tmp') or {
+		if C.close(fd) != 0 {
+			eprintln('[disk_tier_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
+		return error('snapshot cold readback verification failed on ${tmp_path}: ${err}')
+	}
+	cl_rc := C.close(fd)
 	if cl_rc != 0 {
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
 		return error('close failed on snapshot ${tmp_path} (errno=${C.errno})')
 	}
-	os.mv(tmp_path, path)!
-	fsync_parent_dir(os.dir(path))!
+	atomic_install_or_exchange_file(tmp_path, path, 'odirect_snapshot_tmp') or {
+		if os.exists(tmp_path) {
+			remove_tmp_checked(tmp_path, 'odirect_snapshot_tmp')
+		}
+		return error('atomic install failed on snapshot ${tmp_path} -> ${path}: ${err}')
+	}
 	return crc
 }
 
@@ -1005,9 +1360,9 @@ pub fn read_o_direct_snapshot_checked(path string) ![]u8 {
 	defer {
 		C.free(buf)
 	}
-	mut fd := C.open(path.str, 0 | disk_o_direct, u32(0))
-	if fd < 0 {
-		fd = C.open(path.str, 0, u32(0))
+	mut fd := C.open(path.str, C.O_RDONLY | disk_open_safe_flags | disk_o_direct, u32(0))
+	if fd < 0 && (C.errno == C.EINVAL || C.errno == C.EOPNOTSUPP) {
+		fd = C.open(path.str, C.O_RDONLY | disk_open_safe_flags, u32(0))
 	}
 	if fd < 0 {
 		return error('failed to open snapshot file for read: ${path}')

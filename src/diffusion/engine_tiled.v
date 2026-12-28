@@ -267,13 +267,11 @@ fn apply_cond_cutoff_and_tome(prompt string, cond []f32, cond_len int, cutoff &A
 	return merged, mp.merged_len
 }
 
-const stage_prompt_cond_cache_max_entries = 64
-
 struct StagePromptCondCache {
 	schedule []StepPromptEntry
 	fallback string
 mut:
-	cond_cache map[string]([]f32)
+	host_cache QwenHostPromptCache
 	len_cache  map[string]int
 }
 
@@ -290,45 +288,41 @@ fn prepare_stage_prompt_cond(plan &WorkflowPlan, stage_steps int, te DiffusionTe
 	eff_uncond, uncond_len := apply_cond_cutoff_and_tome('', uncond, raw_uncond_len,
 		unsafe { nil }, plan.token_merge_ratio)!
 	sched := qp_compile_stage_prompt_schedule(plan, stage_steps)!
-	mut cc := map[string]([]f32){}
+	mut hc := QwenHostPromptCache{}
+	hc.entries[plan.prompt] = base_cond
+	hc.order << plan.prompt
 	mut lc := map[string]int{}
-	cc[plan.prompt] = base_cond
 	lc[plan.prompt] = base_cond_len
 	return StagePromptCondCache{
 		schedule:   sched
 		fallback:   plan.prompt
-		cond_cache: cc
+		host_cache: hc
 		len_cache:  lc
 	}, eff_uncond, uncond_len
 }
 
 fn (mut c StagePromptCondCache) cond_for_step(step int, plan &WorkflowPlan, te DiffusionTextEncoder) !([]f32, int) {
 	p := qp_resolve_scheduled_prompt(c.schedule, c.fallback, step)
-	if cached := c.cond_cache[p] {
-		return cached, c.len_cache[p] or { 0 }
-	}
-	raw, _, raw_len := te.encode_prompt(p, plan.negative_prompt, plan.embeddings)!
-	adj, adj_len := apply_cond_cutoff_and_tome(p, raw, raw_len, &plan.attribute_cutoff,
-		plan.token_merge_ratio)!
-	if c.cond_cache.len >= stage_prompt_cond_cache_max_entries {
-		mut evict_key := ''
-		for k in c.cond_cache.keys() {
-			if k != c.fallback {
-				evict_key = k
-				break
+	misses_before := c.host_cache.misses
+	mut len_box := [0]
+	emb := c.host_cache.get_or_encode(p, fn [plan, te, mut len_box] (prompt string) ![]f32 {
+		raw, _, raw_len := te.encode_prompt(prompt, plan.negative_prompt, plan.embeddings)!
+		adj, adj_len := apply_cond_cutoff_and_tome(prompt, raw, raw_len, &plan.attribute_cutoff,
+			plan.token_merge_ratio)!
+		len_box[0] = adj_len
+		return adj
+	})!
+	if c.host_cache.misses > misses_before {
+		if c.len_cache.len >= qwen_host_prompt_cache_max_entries {
+			for k in c.len_cache.keys() {
+				if k !in c.host_cache.entries {
+					c.len_cache.delete(k)
+				}
 			}
 		}
-		if evict_key.len == 0 && c.cond_cache.len > 0 {
-			evict_key = c.cond_cache.keys()[0]
-		}
-		if evict_key.len > 0 {
-			c.cond_cache.delete(evict_key)
-			c.len_cache.delete(evict_key)
-		}
+		c.len_cache[p] = len_box[0]
 	}
-	c.cond_cache[p] = adj
-	c.len_cache[p] = adj_len
-	return adj, adj_len
+	return emb, c.len_cache[p] or { 0 }
 }
 
 // bind_qwen_control_lora resolves, loads, and binds a single Control-LoRA adapter
@@ -473,7 +467,8 @@ fn decode_control_maps_nchw(control_maps []EncodedImage, target_w int, target_h 
 	if control_maps.len == 0 {
 		return [][]f32{}
 	}
-	mut out := [][]f32{cap: control_maps.len}
+	mut sized_list := []DecodedPixels{cap: control_maps.len}
+	mut total_elems := 0
 	for i, cm in control_maps {
 		px := decode_image(cm.data) or {
 			return error('decode_control_maps_nchw: control_maps[${i}] decode failed: ${err}')
@@ -484,18 +479,27 @@ fn decode_control_maps_nchw(control_maps []EncodedImage, target_w int, target_h 
 			px
 		}
 		ch := if sized.channels >= 3 { 3 } else { 1 }
+		total_elems += ch * sized.width * sized.height
+		sized_list << sized
+	}
+	mut flat := []f32{len: total_elems}
+	mut out := [][]f32{cap: sized_list.len}
+	mut off := 0
+	for sized in sized_list {
+		ch := if sized.channels >= 3 { 3 } else { 1 }
 		hw := sized.width * sized.height
-		mut nchw := []f32{len: ch * hw}
+		n := ch * hw
 		for y := 0; y < sized.height; y++ {
 			for x := 0; x < sized.width; x++ {
 				src_i := (y * sized.width + x) * sized.channels
 				dst_i := y * sized.width + x
 				for c := 0; c < ch; c++ {
-					nchw[c * hw + dst_i] = f32(sized.pixels[src_i + c]) / f32(255.0)
+					flat[off + c * hw + dst_i] = f32(sized.pixels[src_i + c]) / f32(255.0)
 				}
 			}
 		}
-		out << nchw
+		out << flat[off..off + n]
+		off += n
 	}
 	return out
 }
@@ -820,7 +824,7 @@ fn run_multi_arch_wired_generate(mut eng DiffusionEngine, model_name string, arc
 	}
 	mut active_rt := eng.active_multi_rt
 	loras_by_key, loras_flat, overlays, _, emb_patch := resolve_live_lora_and_adapters(mut eng,
-		&eff_plan, arch, &active_rt.backbone_weights, active_rt.stream)!
+		&eff_plan, arch, active_rt.backbone_weights, active_rt.stream)!
 	defer {
 		restore_and_free_lycoris_overlays(mut active_rt.backbone_weights, overlays,
 			active_rt.stream)

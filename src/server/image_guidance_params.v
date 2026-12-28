@@ -1,6 +1,7 @@
 module server
 
 import diffusion
+import encoding.utf8
 import json2
 
 struct WaveGenParams {
@@ -116,6 +117,7 @@ fn parse_soft_blend_cfg(m map[string]json2.Any) !diffusion.SoftBlendConfig {
 
 const max_multipart_parts = 32
 const max_multipart_boundary_len = 70
+const max_multipart_part_bytes = 32 * 1024 * 1024
 const max_tiled_upscale_tile_count = 256
 const max_tiled_upscale_min_tile = 64
 
@@ -302,8 +304,42 @@ struct MultipartPart {
 	body     []u8
 }
 
+fn split_header_params_quoted(hdr string) ![]string {
+	mut out := []string{}
+	mut start := 0
+	mut in_quote := false
+	mut escaped := false
+	for i := 0; i < hdr.len; i++ {
+		c := hdr[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if in_quote {
+			if c == `\\` {
+				escaped = true
+			} else if c == `"` {
+				in_quote = false
+			}
+			continue
+		}
+		if c == `"` {
+			in_quote = true
+		} else if c == `;` {
+			out << hdr[start..i]
+			start = i + 1
+		}
+	}
+	if in_quote || escaped {
+		return error('unterminated quoted parameter in header')
+	}
+	out << hdr[start..]
+	return out
+}
+
 fn extract_multipart_boundary(content_type string) !string {
-	for seg in content_type.split(';') {
+	segs := split_header_params_quoted(content_type)!
+	for seg in segs {
 		t := seg.trim_space()
 		if t.to_lower().starts_with('boundary=') {
 			mut b := t[9..].trim_space()
@@ -317,6 +353,151 @@ fn extract_multipart_boundary(content_type string) !string {
 		}
 	}
 	return error('missing multipart boundary in Content-Type')
+}
+
+fn decode_rfc5987_filename(raw string) !string {
+	mut val := raw.trim_space()
+	// Strip optional charset'lang' prefix (RFC 5987 / RFC 8187).
+	if q1 := val.index("'") {
+		charset := val[..q1].trim_space().to_lower()
+		if charset != 'utf-8' && charset != 'utf8' && charset.len > 0 {
+			return error('unsupported RFC 5987 filename charset: ${charset}')
+		}
+		rest := val[q1 + 1..]
+		q2 := rest.index("'") or { return error('malformed RFC 5987 filename syntax') }
+		val = rest[q2 + 1..]
+	}
+	mut out := []u8{cap: val.len}
+	mut i := 0
+	for i < val.len {
+		c := val[i]
+		if c == `%` {
+			if i + 2 >= val.len {
+				return error('truncated percent-encoding in RFC 5987 filename')
+			}
+			hi := hex_digit_val(val[i + 1])
+			lo := hex_digit_val(val[i + 2])
+			if hi < 0 || lo < 0 {
+				return error('invalid percent-encoding in RFC 5987 filename')
+			}
+			b := u8((hi << 4) | lo)
+			if b == 0 || b < 0x20 || b == 0x7f {
+				return error('control byte rejected in RFC 5987 filename')
+			}
+			out << b
+			i += 3
+			continue
+		}
+		if c == 0 || c < 0x20 || c == 0x7f {
+			return error('control byte rejected in RFC 5987 filename')
+		}
+		out << c
+		i++
+	}
+	if !utf8.validate(out.data, out.len) {
+		return error('invalid UTF-8 in RFC 5987 filename')
+	}
+	return out.bytestr()
+}
+
+fn sanitize_multipart_filename(name string) !string {
+	if name.len == 0 {
+		return ''
+	}
+	if name.contains('..') || name.contains('/') || name.contains('\\') || name.contains('\x00') {
+		return error('path traversal or separator rejected in multipart filename')
+	}
+	for b in name.bytes() {
+		if b < 0x20 || b == 0x7f {
+			return error('control byte rejected in multipart filename')
+		}
+	}
+	return name
+}
+
+// State-machine Content-Disposition parameter parser handling quoted semicolons,
+// backslash escapes, and RFC 5987 filename* decoding without naive split(';').
+fn parse_content_disposition_params(hdr_value string) !(string, string) {
+	mut name := ''
+	mut filename := ''
+	mut filename_ext := ''
+	n := hdr_value.len
+	mut i := 0
+	// Skip disposition type (e.g. "form-data") up to first unquoted ';'.
+	for i < n && hdr_value[i] != `;` {
+		i++
+	}
+	for i < n {
+		if hdr_value[i] == `;` {
+			i++
+		}
+		for i < n && (hdr_value[i] == ` ` || hdr_value[i] == `\t`) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		key_start := i
+		for i < n && hdr_value[i] != `=` && hdr_value[i] != `;` {
+			i++
+		}
+		key := hdr_value[key_start..i].trim_space().to_lower()
+		if i >= n || hdr_value[i] != `=` {
+			continue
+		}
+		i++ // skip '='
+		for i < n && (hdr_value[i] == ` ` || hdr_value[i] == `\t`) {
+			i++
+		}
+		mut val_bytes := []u8{}
+		if i < n && hdr_value[i] == `"` {
+			i++ // opening quote
+			mut escaped := false
+			mut closed := false
+			for i < n {
+				c := hdr_value[i]
+				i++
+				if escaped {
+					val_bytes << c
+					escaped = false
+					continue
+				}
+				if c == `\\` {
+					escaped = true
+					continue
+				}
+				if c == `"` {
+					closed = true
+					break
+				}
+				val_bytes << c
+			}
+			if !closed || escaped {
+				return error('unterminated quoted parameter in Content-Disposition')
+			}
+			for i < n && hdr_value[i] != `;` {
+				if hdr_value[i] != ` ` && hdr_value[i] != `\t` {
+					return error('unexpected trailing bytes after quoted parameter')
+				}
+				i++
+			}
+		} else {
+			val_start := i
+			for i < n && hdr_value[i] != `;` {
+				i++
+			}
+			val_bytes << hdr_value[val_start..i].trim_space().bytes()
+		}
+		val := val_bytes.bytestr()
+		match key {
+			'name' { name = val }
+			'filename' { filename = sanitize_multipart_filename(val)! }
+			'filename*' { filename_ext = sanitize_multipart_filename(decode_rfc5987_filename(val)!)! }
+			else {}
+		}
+	}
+	eff_filename := if filename_ext.len > 0 { filename_ext } else { filename }
+	return name, eff_filename
 }
 
 fn parse_multipart_form(body string, content_type string) ![]MultipartPart {
@@ -358,19 +539,15 @@ fn parse_multipart_form(body string, content_type string) ![]MultipartPart {
 		}
 		hdr_txt := part_raw[..hdr_end]
 		payload := part_raw[hdr_end + 4..]
+		if payload.len > max_multipart_part_bytes {
+			return error('multipart part exceeds maximum byte cap (${max_multipart_part_bytes})')
+		}
 		mut name := ''
 		mut filename := ''
 		for line in hdr_txt.split('\r\n') {
 			if line.to_lower().starts_with('content-disposition:') {
-				for seg in line.split(';') {
-					ts := seg.trim_space()
-					tl := ts.to_lower()
-					if tl.starts_with('name=') {
-						name = ts[5..].trim('"')
-					} else if tl.starts_with('filename=') {
-						filename = ts[9..].trim('"')
-					}
-				}
+				cd_val := line['content-disposition:'.len..]
+				name, filename = parse_content_disposition_params(cd_val)!
 			}
 		}
 		if name.len > 0 {

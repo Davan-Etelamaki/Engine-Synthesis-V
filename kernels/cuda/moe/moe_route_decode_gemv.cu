@@ -18,6 +18,7 @@ struct OneWaveRouteScratch {
 // prewarmed slot instead of calling cudaMalloc during cudaStreamBeginCapture().
 struct OneWaveRouteScratchSlot {
     bool assigned = false;
+    bool pinned_by_graph = false;
     cudaStream_t stream = nullptr;
     OneWaveRouteScratch* ptr = nullptr;
 };
@@ -30,13 +31,49 @@ struct OneWaveRouteScratchPool {
 static std::mutex s_1wave_route_mu;
 static OneWaveRouteScratchPool s_1wave_route_pools[es_internal::kEsMaxDevices];
 
+static void onewave_route_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return;
+    std::lock_guard<std::mutex> lock(s_1wave_route_mu);
+    OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
+    if (!pool.ready) return;
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+            pool.slots[i].pinned_by_graph = false;
+        }
+    }
+}
+
+static void onewave_route_on_release(int cur_dev, cudaStream_t s) {
+    int32_t act[es_internal::kEsMaxDevices] = {};
+    for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        act[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    std::lock_guard<std::mutex> lock(s_1wave_route_mu);
+    for (int dev = 0; dev < es_internal::kEsMaxDevices; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
+        if (!pool.ready) continue;
+        for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
+                if (pool.slots[i].pinned_by_graph || act[dev] > 0) continue;
+                pool.slots[i].assigned = false;
+                pool.slots[i].stream = nullptr;
+            }
+        }
+    }
+}
+
 static OneWaveRouteScratch* get_1wave_route_scratch(cudaStream_t stream) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
         (void)cudaGetLastError();
         return nullptr;
     }
-    const bool capturing = es_internal::es_is_stream_capturing(stream);
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return nullptr;
+    es_internal::es_register_stream_graph_unpin_cb(&onewave_route_on_unpin);
+    es_internal::es_register_stream_release_cb(&onewave_route_on_release);
     std::lock_guard<std::mutex> lock(s_1wave_route_mu);
     OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
     if (!pool.ready) {
@@ -78,12 +115,14 @@ static OneWaveRouteScratch* get_1wave_route_scratch(cudaStream_t stream) {
     }
     for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
         if (pool.slots[i].assigned && pool.slots[i].stream == stream) {
+            if (capturing) pool.slots[i].pinned_by_graph = true;
             return pool.slots[i].ptr;
         }
     }
     for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
         if (!pool.slots[i].assigned) {
             pool.slots[i].assigned = true;
+            pool.slots[i].pinned_by_graph = capturing;
             pool.slots[i].stream = stream;
             return pool.slots[i].ptr;
         }
@@ -536,7 +575,7 @@ __global__ __launch_bounds__(HIDDEN_DIM / 16) void moe_router_gemv_1wave_f16_ker
                 ids_out[top_k] = 512;
                 wts_out[top_k] = sg_val;
             }
-            ws->done[0] = 0u;
+            atomicExch(&ws->done[0], 0u);
         }
     }
     __syncthreads();
@@ -589,17 +628,9 @@ namespace es_internal {
 
 void release_moe_route_decode_stream(cudaStream_t s) {
     if (!s) return;
-    std::lock_guard<std::mutex> lock(s_1wave_route_mu);
-    for (int dev = 0; dev < kEsMaxDevices; ++dev) {
-        OneWaveRouteScratchPool& pool = s_1wave_route_pools[dev];
-        if (!pool.ready) continue;
-        for (int i = 0; i < kEsMaxStreams; ++i) {
-            if (pool.slots[i].assigned && pool.slots[i].stream == s) {
-                pool.slots[i].assigned = false;
-                pool.slots[i].stream = nullptr;
-            }
-        }
-    }
+    int cur_dev = -1;
+    const bool have_dev = es_internal::es_pin_cur_device(cur_dev);
+    onewave_route_on_release(have_dev ? cur_dev : -1, s);
 }
 
 }  // namespace es_internal

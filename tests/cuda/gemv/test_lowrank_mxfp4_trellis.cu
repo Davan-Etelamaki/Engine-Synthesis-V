@@ -922,7 +922,12 @@ int test_exl3_coop_decode_moe() {
     CHECK_CUDA(cudaMemcpy(d_dsuh_ptrs, d_dsuh_vec.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_dsvh_ptrs, d_dsvh_vec.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
 
-    struct Case { int32_t bsz; int32_t top_k; int32_t gated; bool use_shared; };
+    struct Case {
+        int32_t bsz;
+        int32_t top_k;
+        int32_t gated;
+        bool use_shared;
+    };
     const Case cases[3] = {
         {1, 2, 1, false},
         {4, 2, 1, true},
@@ -1101,12 +1106,20 @@ int test_exl3_coop_decode_moe() {
         cudaStreamDestroy(stream);
     }
 
-    cudaFree(d_gate_ptrs); cudaFree(d_up_ptrs); cudaFree(d_down_ptrs);
-    cudaFree(d_suh_ptrs); cudaFree(d_gsvh_ptrs); cudaFree(d_usvh_ptrs);
+    cudaFree(d_gate_ptrs);
+    cudaFree(d_up_ptrs);
+    cudaFree(d_down_ptrs);
+    cudaFree(d_suh_ptrs);
+    cudaFree(d_gsvh_ptrs);
+    cudaFree(d_usvh_ptrs);
     cudaFree(d_dsuh_ptrs); cudaFree(d_dsvh_ptrs);
     for (int32_t e = 0; e < E; ++e) {
-        cudaFree(d_gate_vec[e]); cudaFree(d_up_vec[e]); cudaFree(d_down_vec[e]);
-        cudaFree(d_suh_vec[e]); cudaFree(d_gsvh_vec[e]); cudaFree(d_usvh_vec[e]);
+        cudaFree(d_gate_vec[e]);
+        cudaFree(d_up_vec[e]);
+        cudaFree(d_down_vec[e]);
+        cudaFree(d_suh_vec[e]);
+        cudaFree(d_gsvh_vec[e]);
+        cudaFree(d_usvh_vec[e]);
         cudaFree(d_dsuh_vec[e]); cudaFree(d_dsvh_vec[e]);
     }
 

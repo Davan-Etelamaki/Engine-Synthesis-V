@@ -1,4 +1,5 @@
 #include "es_kernels/common.h"
+#include "common/es_stream_scratch.cuh"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <mutex>
@@ -500,6 +501,16 @@ es_status_t es_graph_add_deps_flushed(
     delete[] heap_edges;
     if (out_flush_count) *out_flush_count = flush_count;
     return ES_OK;
+}
+
+int es_stream_graph_pin_begin(void* stream) {
+    return es_internal::es_pin_stream_graph(reinterpret_cast<cudaStream_t>(stream))
+        ? ES_OK : ES_ERR_INVALID_ARG;
+}
+
+int es_stream_graph_pin_end(void* stream) {
+    return es_internal::es_unpin_stream_graphs(reinterpret_cast<cudaStream_t>(stream))
+        ? ES_OK : ES_ERR_INVALID_ARG;
 }
 
 } // extern "C"

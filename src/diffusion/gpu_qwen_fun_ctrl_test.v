@@ -58,18 +58,21 @@ fn qfc_fun_header_specs(with_exl3 bool) []QfcTensorSpec {
 		QfcTensorSpec{'control_blocks.0.after_proj.weight', 'BF16', [i64(4), i64(4)], 32},
 		QfcTensorSpec{'control_blocks.0.after_proj.bias', 'BF16', [i64(4)], 8},
 	]
-	if with_exl3 {
-		specs << QfcTensorSpec{'control_blocks.0.attn.to_out.0.trellis', 'I16', [
-			i64(4),
-			i64(4),
-		], 32}
-		specs << QfcTensorSpec{'control_blocks.0.attn.to_out.0.suh', 'F16', [i64(4)], 8}
-		specs << QfcTensorSpec{'control_blocks.0.attn.to_out.0.svh', 'F16', [i64(4)], 8}
-	} else {
-		specs << QfcTensorSpec{'control_blocks.0.attn.to_out.0.weight', 'BF16', [
-			i64(4),
-			i64(4),
-		], 32}
+	for sub in ['attn.to_q', 'attn.to_k', 'attn.to_v', 'attn.to_out.0', 'img_mlp.gate_layer',
+		'img_mlp.proj', 'img_mlp.out'] {
+		if with_exl3 {
+			specs << QfcTensorSpec{'control_blocks.0.${sub}.trellis', 'I16', [
+				i64(4),
+				i64(4),
+			], 32}
+			specs << QfcTensorSpec{'control_blocks.0.${sub}.suh', 'F16', [i64(4)], 8}
+			specs << QfcTensorSpec{'control_blocks.0.${sub}.svh', 'F16', [i64(4)], 8}
+		} else {
+			specs << QfcTensorSpec{'control_blocks.0.${sub}.weight', 'BF16', [
+				i64(4),
+				i64(4),
+			], 32}
+		}
 	}
 	return specs
 }

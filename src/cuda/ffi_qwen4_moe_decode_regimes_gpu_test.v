@@ -22,7 +22,6 @@ import math
 //   - Exact CPU FP32 reference parity and deterministic multi-run replay.
 //   - CUDA Graph capture/replay consistency and L1 coherency on mutations.
 
-
 // --- Shared helpers (ffi_wave206b_gpu_test.v) ---
 
 fn q4moe_w206b_f32_to_f16(v f32) u16 {
@@ -466,8 +465,7 @@ fn test_wave202b_moe_exl3_ticket_fused_decode_parity_and_graph_replays() {
 			// 1. Reference run: rows == 4
 			assert memcpy_sync(d_out, h_poison_r4.data, u64(h_poison_r4.len) * 2, cuda_memcpy_host_to_device) == 0
 			rc_ref := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -486,8 +484,7 @@ fn test_wave202b_moe_exl3_ticket_fused_decode_parity_and_graph_replays() {
 			// 2. Eager run: rows == 1 (ticket-fused GU + DN decode path)
 			assert memcpy_sync(d_out, h_poison_r1.data, u64(h_poison_r1.len) * 2, cuda_memcpy_host_to_device) == 0
 			rc_r1 := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -524,8 +521,7 @@ fn test_wave202b_moe_exl3_ticket_fused_decode_parity_and_graph_replays() {
 			// 3. 3 consecutive CUDA-graph replays asserting bit-exactness with eager output.
 			assert stream_begin_capture(stream) == 0
 			rc_cap := unsafe {
-				moe_experts_exl3_mixed(
-					d_x, &i32(d_ids), &f32(d_wts),
+				moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 					&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -742,8 +738,7 @@ fn test_wave204b_moe_exl3_b3_smem_staged_decode_and_grouped() {
 				// 1. Eager run with Law 33 NaN poisoning + trailing canaries.
 				assert memcpy_sync(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 				rc := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -772,8 +767,7 @@ fn test_wave204b_moe_exl3_b3_smem_staged_decode_and_grouped() {
 				// 2. 3 consecutive CUDA-graph replays asserting bit-exactness with eager output.
 				assert stream_begin_capture(stream) == 0
 				rc_cap := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -1001,8 +995,7 @@ fn test_wave205b_moe_c1_c4_c8_regimes() {
 				// 1. Eager run with Law 33 NaN poisoning + trailing canaries.
 				assert memcpy_sync(d_out, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
 				rc := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),
@@ -1031,8 +1024,7 @@ fn test_wave205b_moe_c1_c4_c8_regimes() {
 				// 2. 3 consecutive CUDA-graph replays asserting bit-exactness with eager output.
 				assert stream_begin_capture(stream) == 0
 				rc_cap := unsafe {
-					moe_experts_exl3_mixed(
-						d_x, &i32(d_ids), &f32(d_wts),
+					moe_experts_exl3_mixed(d_x, &i32(d_ids), &f32(d_wts),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_gu), &voidptr(d_ptrs_suh_h), &voidptr(d_ptrs_svh_i),
 						&voidptr(d_ptrs_dn), &voidptr(d_ptrs_svh_i), &voidptr(d_ptrs_svh_h),

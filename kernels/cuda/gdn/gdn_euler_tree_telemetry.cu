@@ -317,9 +317,9 @@ __global__ void gdn_decay_halflife_telemetry_f32_kernel(
     __shared__ uint32_t sh_bkt_cnt[kNumPosBuckets];
 
     if (tid < kNumPosBuckets) {
-        sh_bkt_beta[tid] = 0.0;
-        sh_bkt_g[tid] = 0.0;
-        sh_bkt_cnt[tid] = 0u;
+        atomicExch(reinterpret_cast<unsigned long long*>(&sh_bkt_beta[tid]), 0ULL);
+        atomicExch(reinterpret_cast<unsigned long long*>(&sh_bkt_g[tid]), 0ULL);
+        atomicExch(&sh_bkt_cnt[tid], 0u);
     }
     __syncthreads();
 

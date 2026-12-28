@@ -131,8 +131,14 @@ void gdn_cpu_ref(
                     int32_t kci = nk * dk + kg * dk + i;
                     half* cq = c_ptr + (int64_t)qci * kConvK;
                     half* ck = c_ptr + (int64_t)kci * kConvK;
-                    cq[0] = cq[1]; cq[1] = cq[2]; cq[2] = cq[3]; cq[3] = row[qci];
-                    ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ck[3]; ck[3] = row[kci];
+                    cq[0] = cq[1];
+                    cq[1] = cq[2];
+                    cq[2] = cq[3];
+                    cq[3] = row[qci];
+                    ck[0] = ck[1];
+                    ck[1] = ck[2];
+                    ck[2] = ck[3];
+                    ck[3] = row[kci];
 
                     float sq = f16_to_f32(conv_b[qci]);
                     float sk = f16_to_f32(conv_b[kci]);
@@ -159,7 +165,10 @@ void gdn_cpu_ref(
                     for (int32_t j = 0; j < dv; ++j) {
                         int32_t vci = 2 * nk * dk + h * dv + j;
                         half* cv = c_ptr + (int64_t)vci * kConvK;
-                        cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = cv[3]; cv[3] = row[vci];
+                        cv[0] = cv[1];
+                        cv[1] = cv[2];
+                        cv[2] = cv[3];
+                        cv[3] = row[vci];
                         float sv = f16_to_f32(conv_b[vci]);
                         for (int32_t p = 0; p < kConvK; ++p) {
                             sv += f16_to_f32(cv[p]) * f16_to_f32(conv_w[(int64_t)vci * kConvK + p]);
@@ -606,15 +615,36 @@ int main() {
         CUDA_CHECK(cudaDeviceSynchronize());
         check_pair("gdn_deltalog_step_f16state_fused_norm_had");
 
-        CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
-        CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_A)); CUDA_CHECK(cudaFree(d_dt));
-        CUDA_CHECK(cudaFree(d_conv)); CUDA_CHECK(cudaFree(d_conv_r)); CUDA_CHECK(cudaFree(d_ssm16)); CUDA_CHECK(cudaFree(d_ssm16_r));
-        CUDA_CHECK(cudaFree(d_z)); CUDA_CHECK(cudaFree(d_nw)); CUDA_CHECK(cudaFree(d_suh));
-        CUDA_CHECK(cudaFree(d_ys)); CUDA_CHECK(cudaFree(d_had_f)); CUDA_CHECK(cudaFree(d_had_r));
-        CUDA_CHECK(cudaFree(d_cring)); CUDA_CHECK(cudaFree(d_dl_k)); CUDA_CHECK(cudaFree(d_dl_d)); CUDA_CHECK(cudaFree(d_dl_g));
+        CUDA_CHECK(cudaFree(d_qkv));
+        CUDA_CHECK(cudaFree(d_cw));
+        CUDA_CHECK(cudaFree(d_cb));
+        CUDA_CHECK(cudaFree(d_a));
+        CUDA_CHECK(cudaFree(d_b));
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_dt));
+        CUDA_CHECK(cudaFree(d_conv));
+        CUDA_CHECK(cudaFree(d_conv_r));
+        CUDA_CHECK(cudaFree(d_ssm16));
+        CUDA_CHECK(cudaFree(d_ssm16_r));
+        CUDA_CHECK(cudaFree(d_z));
+        CUDA_CHECK(cudaFree(d_nw));
+        CUDA_CHECK(cudaFree(d_suh));
+        CUDA_CHECK(cudaFree(d_ys));
+        CUDA_CHECK(cudaFree(d_had_f));
+        CUDA_CHECK(cudaFree(d_had_r));
+        CUDA_CHECK(cudaFree(d_cring));
+        CUDA_CHECK(cudaFree(d_dl_k));
+        CUDA_CHECK(cudaFree(d_dl_d));
+        CUDA_CHECK(cudaFree(d_dl_g));
         CUDA_CHECK(cudaFree(d_slots)); CUDA_CHECK(cudaFree(d_log_len));
-        CUDA_CHECK(cudaFree(d_i8)); CUDA_CHECK(cudaFree(d_i8_r)); CUDA_CHECK(cudaFree(d_i8sc)); CUDA_CHECK(cudaFree(d_i8sc_r));
-        CUDA_CHECK(cudaFree(d_fp8)); CUDA_CHECK(cudaFree(d_fp8_r)); CUDA_CHECK(cudaFree(d_fp8sc)); CUDA_CHECK(cudaFree(d_fp8sc_r));
+        CUDA_CHECK(cudaFree(d_i8));
+        CUDA_CHECK(cudaFree(d_i8_r));
+        CUDA_CHECK(cudaFree(d_i8sc));
+        CUDA_CHECK(cudaFree(d_i8sc_r));
+        CUDA_CHECK(cudaFree(d_fp8));
+        CUDA_CHECK(cudaFree(d_fp8_r));
+        CUDA_CHECK(cudaFree(d_fp8sc));
+        CUDA_CHECK(cudaFree(d_fp8sc_r));
     }
 
     // Law 33 NaN poison + readback, CUDA-event roofline, and sabotage RED arm
@@ -651,9 +681,17 @@ int main() {
         law33::GuardedBuf<half> g_ys(out_n), g_had_ref(out_n), g_had_sab(out_n);
         law33::GuardedBuf<uint8_t> g_fp8(ssm_n);
         law33::GuardedBuf<int32_t> g_slots(1);
-        g_qkv.upload(h_qkv); g_cw.upload(h_cw); g_cb.upload(h_cb);
-        g_a.upload(h_a); g_b.upload(h_b); g_A.upload(h_A); g_dt.upload(h_dt);
-        g_conv.upload(h_conv0); g_z.upload(h_z); g_nw.upload(h_nw); g_suh.upload(h_suh);
+        g_qkv.upload(h_qkv);
+        g_cw.upload(h_cw);
+        g_cb.upload(h_cb);
+        g_a.upload(h_a);
+        g_b.upload(h_b);
+        g_A.upload(h_A);
+        g_dt.upload(h_dt);
+        g_conv.upload(h_conv0);
+        g_z.upload(h_z);
+        g_nw.upload(h_nw);
+        g_suh.upload(h_suh);
         g_slots.upload(std::vector<int32_t>{0});
         CUDA_CHECK(cudaMemset(g_fp8.ptr(), 0, ssm_n));
         CUDA_CHECK(cudaMemset(g_fp8sc.ptr(), 0, (size_t)nv * dk * (dv / 32) * sizeof(float)));

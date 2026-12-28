@@ -604,7 +604,9 @@ void run_ops_sampler_determinism_and_nan_poison(int& fails) {
                 ok = false;
             }
         }
-        CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_out));
+        CUDA_CHECK(cudaFree(d_x));
+        CUDA_CHECK(cudaFree(d_w));
+        CUDA_CHECK(cudaFree(d_out));
     }
 
     // 2. es_rope_yarn_f16: 10-run bit-exact determinism + NaN poison
@@ -643,7 +645,9 @@ void run_ops_sampler_determinism_and_nan_poison(int& fails) {
                 ok = false;
             }
         }
-        CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_pos));
+        CUDA_CHECK(cudaFree(d_q));
+        CUDA_CHECK(cudaFree(d_k));
+        CUDA_CHECK(cudaFree(d_pos));
     }
 
     // 3. es_sample_top_k_p (greedy): 10-run bit-exact determinism + NaN poison
@@ -685,7 +689,9 @@ void run_ops_sampler_determinism_and_nan_poison(int& fails) {
                 ok = false;
             }
         }
-        CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_lp)); CUDA_CHECK(cudaFree(d_tok));
+        CUDA_CHECK(cudaFree(d_logits));
+        CUDA_CHECK(cudaFree(d_lp));
+        CUDA_CHECK(cudaFree(d_tok));
     }
 
     report_case("ops_sampler_determinism_and_nan_poison", ok, 0.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
@@ -892,10 +898,21 @@ void run_ops_decode_graph_cross_phase(int& fails) {
     if (exec) cudaGraphExecDestroy(exec);
     if (graph) cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_norm_dec)); CUDA_CHECK(cudaFree(d_norm_pre));
-    CUDA_CHECK(cudaFree(d_q_src)); CUDA_CHECK(cudaFree(d_k_src)); CUDA_CHECK(cudaFree(d_q)); CUDA_CHECK(cudaFree(d_k));
-    CUDA_CHECK(cudaFree(d_gate)); CUDA_CHECK(cudaFree(d_up)); CUDA_CHECK(cudaFree(d_swi_dec)); CUDA_CHECK(cudaFree(d_swi_pre));
-    CUDA_CHECK(cudaFree(d_logits_src)); CUDA_CHECK(cudaFree(d_logits)); CUDA_CHECK(cudaFree(d_lp));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_norm_dec));
+    CUDA_CHECK(cudaFree(d_norm_pre));
+    CUDA_CHECK(cudaFree(d_q_src));
+    CUDA_CHECK(cudaFree(d_k_src));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_gate));
+    CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_swi_dec));
+    CUDA_CHECK(cudaFree(d_swi_pre));
+    CUDA_CHECK(cudaFree(d_logits_src));
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_lp));
     CUDA_CHECK(cudaFree(d_pos)); CUDA_CHECK(cudaFree(d_tok));
 }
 

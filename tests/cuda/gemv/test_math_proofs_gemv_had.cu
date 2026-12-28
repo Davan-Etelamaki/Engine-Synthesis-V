@@ -1010,7 +1010,9 @@ void proof_gemv_exl3_had_qkv_laws(const TestArgs& args, int& fails) {
 
     report_case("gemv_exl3_had_qkv_lin_and_equiv", all_ok, worst_abs, worst_rel, us_out, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qtr)); CUDA_CHECK(cudaFree(d_ktr)); CUDA_CHECK(cudaFree(d_vtr));
+    CUDA_CHECK(cudaFree(d_qtr));
+    CUDA_CHECK(cudaFree(d_ktr));
+    CUDA_CHECK(cudaFree(d_vtr));
     CUDA_CHECK(cudaFree(d_qsuh)); CUDA_CHECK(cudaFree(d_qsvh));
     CUDA_CHECK(cudaFree(d_ksuh)); CUDA_CHECK(cudaFree(d_ksvh));
     CUDA_CHECK(cudaFree(d_vsuh)); CUDA_CHECK(cudaFree(d_vsvh));
@@ -1116,7 +1118,10 @@ void run_exl3_law33_sabotage_and_canaries(int& fails) {
     law33::GuardedBuf<half> g_x(h_x.size()), g_suh(h_suh.size()), g_svh(h_svh.size());
     law33::GuardedBuf<half> g_work(h_x.size()), g_y((size_t)rows * n_dim);
     law33::GuardedBuf<uint32_t> g_t(h_t.size());
-    g_x.upload(h_x); g_suh.upload(h_suh); g_svh.upload(h_svh); g_t.upload(h_t);
+    g_x.upload(h_x);
+    g_suh.upload(h_suh);
+    g_svh.upload(h_svh);
+    g_t.upload(h_t);
     g_work.poison_and_verify(0x1); g_y.poison_and_verify(0x2);
 
     ES_CHECK(es_gemv_exl3_had(g_x.cptr(), g_t.cptr(), g_suh.cptr(), g_svh.cptr(),
@@ -1154,7 +1159,10 @@ void run_exl3_law33_roofline(int& fails) {
     law33::GuardedBuf<half> g_x(h_x.size()), g_suh(h_suh.size()), g_svh(h_svh.size());
     law33::GuardedBuf<half> g_work(h_x.size()), g_y((size_t)rows * n_dim);
     law33::GuardedBuf<uint32_t> g_t(h_t.size());
-    g_x.upload(h_x); g_suh.upload(h_suh); g_svh.upload(h_svh); g_t.upload(h_t);
+    g_x.upload(h_x);
+    g_suh.upload(h_suh);
+    g_svh.upload(h_svh);
+    g_t.upload(h_t);
     g_y.poison_and_verify(0x4);
     const double bytes_moved = static_cast<double>(t_u32) * sizeof(uint32_t)
                              + static_cast<double>((rows + 1) * k_dim + (rows + 1) * n_dim) * sizeof(half);

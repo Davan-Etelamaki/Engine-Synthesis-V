@@ -31,8 +31,23 @@ fn test_bf16_kv_spill_atomic_roundtrip_compression_and_l2_norms() {
 	assert meta.payload_bytes == u64(rows * cols * 2)
 	assert meta.fp32_equiv_bytes == u64(rows * cols * 4)
 	assert meta.payload_bytes * 2 == meta.fp32_equiv_bytes
-	// No leftover .tmp file after atomic rename.
-	assert !os.exists('${spill_path}.${os.getpid()}.tmp')
+	// File created mode 0600 and zero leftover .tmp files after atomic rename/exchange.
+	st := os.stat(spill_path) or { panic('stat failed: ${err}') }
+	assert (st.mode & 0o777) == 0o600
+	entries := os.ls(tmp_dir) or { panic('ls failed: ${err}') }
+	for entry in entries {
+		assert !entry.ends_with('.tmp')
+	}
+	// Overwriting an existing spill file exercises atomic RENAME_EXCHANGE cleanly.
+	_ = write_bf16_kv_spill_atomic(spill_path, 'model-fp-abc', 'ctx-fp-001', rows, cols, data) or {
+		panic('overwrite write_bf16_kv_spill_atomic failed: ${err}')
+	}
+	st2 := os.stat(spill_path) or { panic('stat2 failed: ${err}') }
+	assert (st2.mode & 0o777) == 0o600
+	entries2 := os.ls(tmp_dir) or { panic('ls2 failed: ${err}') }
+	for entry in entries2 {
+		assert !entry.ends_with('.tmp')
+	}
 
 	loaded := read_bf16_kv_spill_verified(spill_path, 'model-fp-abc', 'ctx-fp-001') or {
 		panic('read_bf16_kv_spill_verified failed: ${err}')
@@ -103,4 +118,20 @@ fn test_bf16_kv_spill_rejects_fingerprint_drift_and_crc_tamper() {
 		Bf16KvSpillMeta{}
 	}
 	assert nan_err
+
+	// Symlink read and symlink overwrite targets must both fail closed.
+	sym_path := os.join_path(tmp_dir, 'sym_ctx.bf16kv')
+	os.symlink(spill_path, sym_path) or { panic('symlink failed: ${err}') }
+	mut sym_read_err := false
+	_ = read_bf16_kv_spill_verified(sym_path, 'model-A', 'ctx-1') or {
+		sym_read_err = true
+		Bf16KvSpillData{}
+	}
+	assert sym_read_err
+	mut sym_write_err := false
+	_ = write_bf16_kv_spill_atomic(sym_path, 'model-A', 'ctx-1', 2, 3, data) or {
+		sym_write_err = true
+		Bf16KvSpillMeta{}
+	}
+	assert sym_write_err
 }

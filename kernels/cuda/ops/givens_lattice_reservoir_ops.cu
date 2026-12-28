@@ -33,10 +33,6 @@ __device__ __forceinline__ void st_rel_gpu_u32(uint32_t* ptr, uint32_t val) {
 #endif
 }
 
-__device__ __forceinline__ void named_bar_sync(int32_t bar_id, int32_t num_threads) {
-    asm volatile("bar.sync %0, %1;" :: "r"(bar_id), "r"(num_threads) : "memory");
-}
-
 __device__ __forceinline__ uint8_t f32_to_ue4m3_clamped(float v) {
     if (!(v == v) || v <= 0.0f) return 0u;
     float c = fminf(v, 448.0f);
@@ -134,18 +130,17 @@ __global__ void epilogue_nextlayer_nvfp4_quant_f16_kernel(
             }
         }
 
-        /* Cross-warp SMEM butterflies with sub-CTA named bar.sync (barriers 1..4) */
+        /* Cross-warp SMEM butterflies (CTA-uniform had_block_size > 64 reuses barrier 0) */
         if (had_block_size > 64) {
             const int32_t tile_threads = had_block_size >> 1; /* 64, 128, or 256 */
             const int32_t local_tid = tid & (tile_threads - 1);
             const int32_t sub_tile_id = tid / tile_threads;   /* 0..3 */
             const int32_t sub_base = sub_tile_id * had_block_size;
-            const int32_t bar_id = sub_tile_id + 1;           /* never barrier 0 */
 
             for (int32_t stride = 64; stride < had_block_size; stride <<= 1) {
                 smem_had[sub_base + 2 * local_tid] = v0;
                 smem_had[sub_base + 2 * local_tid + 1] = v1;
-                named_bar_sync(bar_id, tile_threads);
+                __syncthreads();
 
                 int32_t partner_tid = local_tid ^ (stride >> 1);
                 float sign = ((local_tid & (stride >> 1)) == 0) ? 1.0f : -1.0f;
@@ -153,7 +148,7 @@ __global__ void epilogue_nextlayer_nvfp4_quant_f16_kernel(
                 float o1 = smem_had[sub_base + 2 * partner_tid + 1];
                 v0 = fmaf(v0, sign, o0);
                 v1 = fmaf(v1, sign, o1);
-                named_bar_sync(bar_id, tile_threads);
+                __syncthreads();
             }
         }
 
@@ -430,7 +425,14 @@ __global__ void swizzle_atom_nhd_layout_f16_kernel(
                                     (int64_t)n * src_stride_n +
                                     (int64_t)h * src_stride_h +
                                     (int64_t)col8 * 8;
-            *smem_dst = *reinterpret_cast<const uint4*>(src_f16 + src_off);
+            const half* sp = src_f16 + src_off;
+            if ((reinterpret_cast<uintptr_t>(sp) & 15u) == 0u) {
+                *smem_dst = *reinterpret_cast<const uint4*>(sp);
+            } else {
+                half* sd_h = reinterpret_cast<half*>(smem_dst);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sd_h[i] = sp[i];
+            }
         } else {
             *smem_dst = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -450,7 +452,14 @@ __global__ void swizzle_atom_nhd_layout_f16_kernel(
                                 (int64_t)n * dst_stride_n +
                                 (int64_t)h * dst_stride_h +
                                 (int64_t)col8 * 8;
-        *reinterpret_cast<uint4*>(dst_f16 + dst_off) = val;
+        half* dp = dst_f16 + dst_off;
+        if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+            *reinterpret_cast<uint4*>(dp) = val;
+        } else {
+            const half* vh = reinterpret_cast<const half*>(&val);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dp[i] = vh[i];
+        }
     }
 }
 

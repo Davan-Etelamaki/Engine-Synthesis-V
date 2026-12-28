@@ -7,7 +7,9 @@ import os
 import time
 
 #flag -I @VMODROOT/src/loader
+#include <fcntl.h>
 #include <scm_rights_helper.h>
+#include <sys/stat.h>
 
 fn C.es_unix_listen(path &char) int
 fn C.es_unix_connect(path &char) int
@@ -18,6 +20,132 @@ fn C.es_scm_send_fd(sock_fd int, payload &u8, payload_len int, pass_fd int) int
 fn C.es_scm_recv_fd(sock_fd int, out_payload &u8, max_payload int, out_fd &i32) int
 fn C.read(fd int, buf voidptr, count u64) i64
 fn C.write(fd int, buf voidptr, count u64) i64
+fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
+fn C.fstat(fd int, buf &C.stat) int
+
+const wk_file_safe_flags = C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC
+const wk_s_ifmt = u32(0o170000)
+const wk_s_ifreg = u32(0o100000)
+const wk_parallel_pread_chunk = u64(1024 * 1024)
+const wk_parallel_pread_max_workers = 4
+
+pub struct WeightShardStatSig {
+pub:
+	dev       u64
+	ino       u64
+	size      u64
+	mtime_sec i64
+	ctime_sec i64
+}
+
+fn weight_shard_stat_sig_fd(fd int) !WeightShardStatSig {
+	mut st := C.stat{}
+	if C.fstat(fd, &st) != 0 {
+		return error('weight-keeper: fstat failed (errno=${C.errno})')
+	}
+	if (u32(st.st_mode) & wk_s_ifmt) != wk_s_ifreg {
+		return error('weight-keeper: shard target is not a regular file')
+	}
+	if st.st_size < 0 || u64(st.st_size) > u64(0x7fffffffffffffff) {
+		return error('weight-keeper: invalid shard size ${st.st_size}')
+	}
+	return WeightShardStatSig{
+		dev:       u64(st.st_dev)
+		ino:       u64(st.st_ino)
+		size:      u64(st.st_size)
+		mtime_sec: i64(st.st_mtime)
+		ctime_sec: i64(st.st_ctime)
+	}
+}
+
+fn pread_exact_wk(fd int, dst voidptr, length u64, offset u64) ! {
+	mut done := u64(0)
+	for done < length {
+		rem := length - done
+		n := C.pread(fd, unsafe { voidptr(u64(dst) + done) }, rem, i64(offset + done))
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('weight-keeper: pread failed at off=${offset + done} (errno=${C.errno})')
+		}
+		if n == 0 {
+			return error('weight-keeper: short pread EOF at off=${offset + done} (${done}/${length})')
+		}
+		done += u64(n)
+	}
+}
+
+// pread_shard_bounded_parallel reads `[offset, offset+length)` from a regular shard
+// using a bounded pool (<= 4 workers) of 1 MiB EINTR-safe pread calls.
+pub fn pread_shard_bounded_parallel(path string, offset u64, length u64, max_workers int) ![]u8 {
+	if length == 0 {
+		return []u8{}
+	}
+	fd := C.open(&char(path.str), wk_file_safe_flags, u32(0))
+	if fd < 0 {
+		return error('weight-keeper: safe open failed for ${path} (errno=${C.errno})')
+	}
+	defer {
+		if C.close(fd) != 0 {
+			eprintln('[weight-keeper] WARN: close failed on ${path} (errno=${C.errno})')
+		}
+	}
+	sig := weight_shard_stat_sig_fd(fd)!
+	if offset > sig.size || length > sig.size - offset {
+		return error('weight-keeper: read range [${offset}, +${length}) exceeds shard size ${sig.size}')
+	}
+	if length > u64(0x7fffffff) {
+		return error('weight-keeper: read length ${length} exceeds host buffer limit')
+	}
+	mut out := []u8{len: int(length)}
+	n_chunks := int((length + wk_parallel_pread_chunk - 1) / wk_parallel_pread_chunk)
+	eff_workers := if max_workers <= 1 {
+		1
+	} else if max_workers > wk_parallel_pread_max_workers {
+		wk_parallel_pread_max_workers
+	} else {
+		max_workers
+	}
+	if eff_workers == 1 || n_chunks == 1 {
+		pread_exact_wk(fd, out.data, length, offset)!
+	} else {
+		work_ch := chan int{cap: n_chunks}
+		err_ch := chan string{cap: n_chunks}
+		for ci in 0 .. n_chunks {
+			work_ch <- ci
+		}
+		work_ch.close()
+		mut threads := []thread{cap: eff_workers}
+		out_base := u64(out.data)
+		for _ in 0 .. eff_workers {
+			threads << spawn fn [fd, out_base, offset, length, work_ch, err_ch] () {
+				for {
+					ci := <-work_ch or { break }
+					rel := u64(ci) * wk_parallel_pread_chunk
+					rem := length - rel
+					clen := if rem > wk_parallel_pread_chunk { wk_parallel_pread_chunk } else { rem }
+					pread_exact_wk(fd, unsafe { voidptr(out_base + rel) }, clen, offset + rel) or {
+						err_ch <- err.msg()
+					}
+				}
+			}()
+		}
+		for t in threads {
+			t.wait()
+		}
+		err_ch.close()
+		if first_err := <-err_ch {
+			return error(first_err)
+		}
+	}
+	// Verify stat_sig remained settled across both single-chunk and parallel reads.
+	sig_after := weight_shard_stat_sig_fd(fd)!
+	if sig_after != sig {
+		return error('weight-keeper: shard mutated during pread: ${path}')
+	}
+	return out
+}
 
 pub struct AttachedWeightArena {
 pub:
@@ -141,11 +269,16 @@ pub fn scm_recv_fd(sock_fd int, max_payload int) !([]u8, int) {
 	mut buf := []u8{len: max_payload}
 	mut fd := i32(-1)
 	n := C.es_scm_recv_fd(sock_fd, buf.data, max_payload, &fd)
-	if n <= 0 {
+	if n < 0 {
 		return error('es_scm_recv_fd failed: rc=${n}')
+	}
+	if n == 0 {
+		return []u8{}, -1
 	}
 	return buf[..n].clone(), int(fd)
 }
+
+const wk_fp_mismatch_marker = 'FP_MISMATCH'
 
 fn read_exact_fd(fd int, count int) ![]u8 {
 	mut out := []u8{len: count}
@@ -171,6 +304,63 @@ fn write_exact_fd(fd int, data []u8) ! {
 	}
 }
 
+// compute_model_weight_fingerprint_v2 computes a SHA-256 fingerprint binding
+// layout metadata, per-shard stat signature (dev, ino, size, mtime_sec, ctime_sec),
+// and a bounded 64 KiB prefix sample from each shard's tensor data region.
+pub fn compute_model_weight_fingerprint_v2(manifest ModelManifest, skip_embed_tokens bool) string {
+	base_fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
+	mut h := sha256.new()
+	wk_sha256_write(mut h, 'WK02|base=${base_fp}|dir=${os.real_path(manifest.dir)}|'.bytes())
+	mut shard_idxs := []int{cap: manifest.shards.len}
+	for si, s in manifest.shards {
+		if s.path != manifest.ple_path {
+			shard_idxs << si
+		}
+	}
+	shard_idxs.sort_with_compare(fn [manifest] (a &int, b &int) int {
+		pa := os.file_name(manifest.shards[*a].path)
+		pb := os.file_name(manifest.shards[*b].path)
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	for si in shard_idxs {
+		s := manifest.shards[si]
+		rpath := os.real_path(s.path)
+		fd := C.open(&char(rpath.str), wk_file_safe_flags, u32(0))
+		if fd < 0 {
+			wk_sha256_write(mut h, '${rpath}:open_err=${C.errno}|'.bytes())
+			continue
+		}
+		sig := weight_shard_stat_sig_fd(fd) or {
+			if C.close(fd) != 0 {
+				eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${C.errno})')
+			}
+			wk_sha256_write(mut h, '${rpath}:stat_err=${err.msg()}|'.bytes())
+			continue
+		}
+		wk_sha256_write(mut h, '${rpath}:${sig.dev}:${sig.ino}:${sig.size}:${sig.mtime_sec}:${sig.ctime_sec}:${s.data_offset}|'.bytes())
+		// Include a bounded 64 KiB sample from the start of tensor data via pread.
+		if s.data_offset < sig.size {
+			avail := sig.size - s.data_offset
+			sample_len := if avail > u64(65536) { u64(65536) } else { avail }
+			if sample := pread_shard_bounded_parallel(rpath, s.data_offset, sample_len, 2) {
+				wk_sha256_write(mut h, sample)
+			} else {
+				wk_sha256_write(mut h, 'sample_err:${err.msg()}|'.bytes())
+			}
+		}
+		if C.close(fd) != 0 {
+			eprintln('[weight-keeper] WARN: close failed on ${rpath} (errno=${C.errno})')
+		}
+	}
+	return h.sum([]).hex()
+}
+
 pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_embed_tokens bool) !AttachedWeightArena {
 	if sock_path.len == 0 {
 		return error('weight-keeper socket path is empty')
@@ -185,18 +375,31 @@ pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_e
 	if total_b == 0 || free_b > total_b {
 		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
 	}
-	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
+	fp := compute_model_weight_fingerprint_v2(manifest, skip_embed_tokens)
+	// Fail closed on WK02 fingerprint (stat signature + 64 KiB prefix sample); never downgrade to v1.
 	cfd := C.es_unix_connect(sock_path.str)
 	if cfd < 0 {
 		return error('weight-keeper connect(${sock_path}) failed: rc=${cfd}')
 	}
-	defer {
+	if C.es_set_recv_timeout_ms(cfd, 5000) != 0 {
 		C.close(cfd)
+		return error('weight-keeper failed to set socket recv timeout on client fd')
 	}
-	write_exact_fd(cfd, fp.bytes())!
-	hdr_bytes, passed_fd := scm_recv_fd(cfd, 128)!
+	if C.es_check_peer_uid(cfd) != 0 {
+		C.close(cfd)
+		return error('weight-keeper rejected peer with mismatched UID')
+	}
+	write_exact_fd(cfd, fp.bytes()) or {
+		C.close(cfd)
+		return error('weight-keeper write failed: ${err}')
+	}
+	hdr_bytes, passed_fd := scm_recv_fd(cfd, 128) or {
+		C.close(cfd)
+		return error('weight-keeper recv failed: ${err}')
+	}
+	C.close(cfd)
 	if passed_fd < 0 {
-		return error('weight-keeper returned no VMM fd (fingerprint mismatch or daemon rejected)')
+		return error('weight-keeper rejected v2 fingerprint (v1 downgrade forbidden, hdr_len=${hdr_bytes.len})')
 	}
 	defer {
 		C.close(passed_fd)
@@ -255,7 +458,7 @@ struct WeightKeeperPreloadResult {
 // long-lived accept loop.
 fn preload_weight_keeper_vmm(model_dir string, skip_embed_tokens bool) !WeightKeeperPreloadResult {
 	manifest := load_model_manifest(model_dir)!
-	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
+	fp := compute_model_weight_fingerprint_v2(manifest, skip_embed_tokens)
 
 	// Plan exact aligned GPU weight bytes needed (deterministic layout).
 	dry_plan := plan_parallel_shard_preload(manifest, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes)!
@@ -382,8 +585,12 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		return error('weight-keeper listen(${sock_path}) failed: rc=${lfd}')
 	}
 	defer {
-		C.close(lfd)
-		os.rm(sock_path) or {}
+		if C.close(lfd) != 0 {
+			eprintln('[weight-keeper] WARN: close failed on listen fd (errno=${C.errno})')
+		}
+		os.rm(sock_path) or {
+			eprintln('[weight-keeper] WARN: failed to remove socket ${sock_path}: ${err}')
+		}
 	}
 
 	wk_hdr := WeightKeeperHandle{
@@ -432,6 +639,9 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 			os.flush()
 		} else {
 			eprintln('[weight-keeper] rejected mismatched fp=${req_fp[..12]} (resident=${fp[..12]}) misses=${registry.misses}')
+			write_exact_fd(cfd, '${wk_fp_mismatch_marker}\n'.bytes()) or {
+				eprintln('[weight-keeper] failed to send mismatch marker: ${err}')
+			}
 		}
 		C.close(cfd)
 	}

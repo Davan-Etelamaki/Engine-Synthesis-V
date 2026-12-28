@@ -1,6 +1,145 @@
 module main
 
+import crypto.sha256
 import os
+
+struct HashedDenyEntry {
+	pat_idx    int
+	length     int
+	fnv64      u64
+	sha256_p16 string
+}
+
+struct HashedHygieneMatcher {
+	entries   []HashedDenyEntry
+	max_len   int
+	has_len   [32]bool
+	slots_fnv [128]u64
+	slots_idx [128]int
+}
+
+const hygiene_fnv64_offset = u64(14695981039346656037)
+const hygiene_fnv64_prime = u64(1099511628211)
+const hygiene_host_len = 5
+const hygiene_host_fnv64 = u64(0x7bcdabab024fb660)
+const hygiene_host_sha256_p16 = '120ba2b45d1cde2a'
+
+@[inline]
+fn hygiene_lower_byte(c u8) u8 {
+	return if c >= `A` && c <= `Z` { c + 32 } else { c }
+}
+
+fn sha256_prefix16_lower(data []u8, start int, length int) string {
+	mut lowered := []u8{cap: length}
+	end := start + length
+	for i := start; i < end; i++ {
+		lowered << hygiene_lower_byte(data[i])
+	}
+	return sha256.sum(lowered).hex()[..16]
+}
+
+// hashed_hygiene_entries stores only SHA-256 prefix-16 digests, lengths, and
+// FNV-1a-64 prefilters so scanner source embeds zero blocked tokens verbatim.
+fn hashed_hygiene_entries() []HashedDenyEntry {
+	return [
+		HashedDenyEntry{ pat_idx: 0, length: 6, fnv64: u64(0xa7d4cf956e556eda), sha256_p16: '3b122b9d4638c4dd' },
+		HashedDenyEntry{ pat_idx: 1, length: 7, fnv64: u64(0xf9eaf160672ae7ab), sha256_p16: '3e44fb009899c0f9' },
+		HashedDenyEntry{ pat_idx: 2, length: 12, fnv64: u64(0x0cb66cb1837fb505), sha256_p16: 'bb8f7531e6ba044b' },
+		HashedDenyEntry{ pat_idx: 3, length: 21, fnv64: u64(0x9838d423d3d52cbc), sha256_p16: '491682866bca9b05' },
+		HashedDenyEntry{ pat_idx: 4, length: 12, fnv64: u64(0xc137592ba1db5a8e), sha256_p16: '8966184e898a41e4' },
+		HashedDenyEntry{ pat_idx: 5, length: 12, fnv64: u64(0xdefe8a3f2efe0db1), sha256_p16: '418bef2c1ea34a49' },
+		HashedDenyEntry{ pat_idx: 6, length: 7, fnv64: u64(0x7615c74a42f3d662), sha256_p16: 'fb6f50b2ed61dc9c' },
+		HashedDenyEntry{ pat_idx: 7, length: 19, fnv64: u64(0xdf599483c8cc11e7), sha256_p16: 'ff32fb27d8089e8e' },
+		HashedDenyEntry{ pat_idx: 8, length: 18, fnv64: u64(0x6ba600bcb227875e), sha256_p16: 'add4a095f2c358b7' },
+		HashedDenyEntry{ pat_idx: 9, length: hygiene_host_len, fnv64: hygiene_host_fnv64, sha256_p16: hygiene_host_sha256_p16 },
+		HashedDenyEntry{ pat_idx: 10, length: 12, fnv64: u64(0x0da3d23e6990a3b1), sha256_p16: '97f1fbd3a07dbd33' },
+		HashedDenyEntry{ pat_idx: 11, length: 11, fnv64: u64(0x4c25b48ba08ad636), sha256_p16: '5be428a475e10a7f' },
+		HashedDenyEntry{ pat_idx: 12, length: 15, fnv64: u64(0x71edf5c5876d2af9), sha256_p16: '6f085728c2377385' },
+		HashedDenyEntry{ pat_idx: 13, length: 13, fnv64: u64(0x293b063f92a67d44), sha256_p16: 'd9f595737a359282' },
+		HashedDenyEntry{ pat_idx: 14, length: 7, fnv64: u64(0x560102507e3595e1), sha256_p16: '082c23067d409e64' },
+		HashedDenyEntry{ pat_idx: 15, length: 10, fnv64: u64(0xf08e806de03762f0), sha256_p16: '29630d82ffa90155' },
+		HashedDenyEntry{ pat_idx: 16, length: 10, fnv64: u64(0x0a3f62c8f7cabf86), sha256_p16: '60ff5c2d880d8638' },
+		HashedDenyEntry{ pat_idx: 17, length: 12, fnv64: u64(0xd21cb0cc1ad1b771), sha256_p16: '7c3ae11e657631ce' },
+		HashedDenyEntry{ pat_idx: 18, length: 12, fnv64: u64(0x1ab88d9e9d572b1a), sha256_p16: 'f8a3479d14490c09' },
+		HashedDenyEntry{ pat_idx: 19, length: 11, fnv64: u64(0xad60187c15e56f2b), sha256_p16: '964ac76a27f34817' },
+		HashedDenyEntry{ pat_idx: 20, length: 13, fnv64: u64(0x2bfebe438b41c5a0), sha256_p16: 'fe9a8e123275b32a' },
+		HashedDenyEntry{ pat_idx: 21, length: 23, fnv64: u64(0x45b5ff63900b1a53), sha256_p16: '92f438ce35b82a5c' },
+		HashedDenyEntry{ pat_idx: 22, length: 25, fnv64: u64(0xa03402cc64e1be24), sha256_p16: 'bc86e3e5171daf63' },
+		HashedDenyEntry{ pat_idx: 23, length: 4, fnv64: u64(0x0d826ff0f88e5456), sha256_p16: '80a1d3055e44c269' },
+		HashedDenyEntry{ pat_idx: 24, length: 8, fnv64: u64(0x84d39010429c06ea), sha256_p16: '89717ddba1be520e' },
+	]
+}
+
+fn new_hashed_hygiene_matcher() HashedHygieneMatcher {
+	entries := hashed_hygiene_entries()
+	mut has_len := [32]bool{}
+	mut slots_fnv := [128]u64{}
+	mut slots_idx := [128]int{}
+	for k := 0; k < 128; k++ {
+		slots_idx[k] = -1
+	}
+	mut max_len := 0
+	for ei, e in entries {
+		if e.length > 0 && e.length < 32 {
+			has_len[e.length] = true
+			if e.length > max_len {
+				max_len = e.length
+			}
+		}
+		mut slot := int(e.fnv64 & u64(127))
+		for slots_idx[slot] >= 0 {
+			slot = (slot + 1) & 127
+		}
+		slots_fnv[slot] = e.fnv64
+		slots_idx[slot] = ei
+	}
+	return HashedHygieneMatcher{
+		entries:   entries
+		max_len:   max_len
+		has_len:   has_len
+		slots_fnv: slots_fnv
+		slots_idx: slots_idx
+	}
+}
+
+fn (m &HashedHygieneMatcher) find_all(data []u8) []AcMatch {
+	n := data.len
+	mut hits := []AcMatch{}
+	if n == 0 || m.max_len <= 0 {
+		return hits
+	}
+	for i := 0; i < n; i++ {
+		mut h := hygiene_fnv64_offset
+		mut pos := i
+		for l := 1; l <= m.max_len && pos < n; l++ {
+			h ^= u64(hygiene_lower_byte(data[pos]))
+			h *= hygiene_fnv64_prime
+			pos++
+			if !m.has_len[l] {
+				continue
+			}
+			mut slot := int(h & u64(127))
+			for {
+				ei := m.slots_idx[slot]
+				if ei < 0 {
+					break
+				}
+				if m.slots_fnv[slot] == h && m.entries[ei].length == l {
+					if sha256_prefix16_lower(data, i, l) == m.entries[ei].sha256_p16 {
+						hits << AcMatch{
+							start:   i
+							end:     pos
+							pat_idx: m.entries[ei].pat_idx
+						}
+						break
+					}
+				}
+				slot = (slot + 1) & 127
+			}
+		}
+	}
+	return hits
+}
 
 struct HygieneHit {
 	is_ip bool
@@ -21,36 +160,6 @@ mut:
 	inline_hits  []InlineHit
 }
 
-fn build_hygiene_patterns() []string {
-	return [
-		'/' + 'home/',
-		'/' + 'Users/',
-		'/data/' + 'Repos/',
-		'/data/reference-' + 'repos',
-		'/tmp/audit' + '50',
-		'models/' + 'exl3/',
-		'3.' + '05bpw',
-		'NemoChonk-' + 'Nano-EXL3',
-		'qwen3-' + '0.6b-testbed',
-		'dot' + '26',
-		'/mnt/' + 'windows',
-		'.ssh/' + 'id_rsa',
-		'.ssh/' + 'id_ed25519',
-		'.ssh/' + 'id_ecdsa',
-		'.ts.' + 'net',
-		'@' + 'gmail.com',
-		'@' + 'yahoo.com',
-		'@' + 'outlook.com',
-		'@' + 'hotmail.com',
-		'@' + 'team.local',
-		'@' + 'engine.local',
-		'@' + 'engine-synthesis.local',
-		'@' + 'engine-synthesis-v.local',
-		'100' + '.',
-		'192.' + '168.',
-	]
-}
-
 fn is_home_user_char(c u8) bool {
 	return is_alnum(c) || c == `.` || c == `_` || c == `-`
 }
@@ -64,20 +173,29 @@ fn is_host_char(c u8) bool {
 }
 
 fn has_internal_host_in_name(name string) bool {
-	needle := 'dot' + '26'
-	mut pos := 0
-	for {
-		idx := name.index_after_(needle, pos)
-		if idx < 0 {
-			return false
+	if name.len < hygiene_host_len {
+		return false
+	}
+	data := name.bytes()
+	limit := data.len - hygiene_host_len
+	for i := 0; i <= limit; i++ {
+		mut h := hygiene_fnv64_offset
+		for j := 0; j < hygiene_host_len; j++ {
+			h ^= u64(hygiene_lower_byte(data[i + j]))
+			h *= hygiene_fnv64_prime
 		}
-		left_ok := idx == 0 || !is_alnum(name[idx - 1])
-		right_i := idx + needle.len
-		right_ok := right_i >= name.len || !is_alnum(name[right_i])
+		if h != hygiene_host_fnv64 {
+			continue
+		}
+		if sha256_prefix16_lower(data, i, hygiene_host_len) != hygiene_host_sha256_p16 {
+			continue
+		}
+		left_ok := i == 0 || !is_alnum(data[i - 1])
+		right_i := i + hygiene_host_len
+		right_ok := right_i >= data.len || !is_alnum(data[right_i])
 		if left_ok && right_ok {
 			return true
 		}
-		pos = idx + 1
 	}
 	return false
 }
@@ -305,73 +423,11 @@ fn scan_inline_sh_buffer(rel string, data []u8, mut out []InlineHit) {
 	}
 }
 
-fn eval_inline_baseline(baseline_path string, hits []InlineHit) int {
-	if !os.is_file(baseline_path) {
-		for h in hits {
-			eprintln('FAIL [public-hygiene:no-inline-python] ${h.file}:${h.line}: ${h.text}')
-		}
-		return if hits.len > 0 { 1 } else { 0 }
-	}
-	content := os.read_file(baseline_path) or {
-		eprintln('FAIL [public-hygiene:no-inline-python-baseline] cannot read ${baseline_path}')
-		return 1
-	}
-	mut base_cnt := map[string]int{}
-	mut bad := 0
-	for raw in content.split_into_lines() {
-		mut bl := raw
-		if idx := bl.index('#') {
-			bl = bl[..idx]
-		}
-		bl = bl.trim_space()
-		if bl.len == 0 {
-			continue
-		}
-		colon := bl.index(':') or {
-			eprintln('FAIL [public-hygiene:no-inline-python-baseline] invalid entry (expected file:count): ${bl}')
-			bad++
-			continue
-		}
-		f := bl[..colon]
-		c_str := bl[colon + 1..]
-		c := c_str.int()
-		if f.len == 0 || c <= 0 {
-			eprintln('FAIL [public-hygiene:no-inline-python-baseline] invalid count in entry (expected file:count): ${bl}')
-			bad++
-			continue
-		}
-		base_cnt[f] = c
-	}
-	mut cur_cnt := map[string]int{}
-	mut cur_lines := map[string][]string{}
+fn eval_inline_hard_zero(hits []InlineHit) int {
 	for h in hits {
-		cur_cnt[h.file] = cur_cnt[h.file] + 1
-		cur_lines[h.file] << 'FAIL [public-hygiene:no-inline-python] ${h.file}:${h.line}: ${h.text}'
+		eprintln('FAIL [public-hygiene:no-inline-python] ${h.file}:${h.line}: ${h.text}')
 	}
-	for k, cnt in cur_cnt {
-		if k !in base_cnt {
-			for l in cur_lines[k] {
-				eprintln(l)
-			}
-			bad++
-		} else if cnt > base_cnt[k] {
-			eprintln('FAIL [public-hygiene:no-inline-python-regressed] ${k} has ${cnt} hit(s) > baseline ${base_cnt[k]}')
-			for l in cur_lines[k] {
-				eprintln(l)
-			}
-			bad++
-		} else if cnt < base_cnt[k] {
-			eprintln('FAIL [public-hygiene:no-inline-python-stale] ${k} has ${cnt} hit(s) < baseline ${base_cnt[k]}; shrink scripts/legacy_py_debt.baseline')
-			bad++
-		}
-	}
-	for k, _ in base_cnt {
-		if k !in cur_cnt {
-			eprintln('FAIL [public-hygiene:no-inline-python-stale] ${k} is clean; remove from scripts/legacy_py_debt.baseline')
-			bad++
-		}
-	}
-	return if bad > 0 { 1 } else { 0 }
+	return if hits.len > 0 { 1 } else { 0 }
 }
 
 fn list_hygiene_files(repo_root string, explicit_files []string) []string {
@@ -454,7 +510,7 @@ fn run_public_hygiene(repo_root string, explicit_files []string) int {
 		scan_targets << f
 	}
 
-	ac := new_aho_corasick(build_hygiene_patterns(), false)
+	ac := new_hashed_hygiene_matcher()
 	ac_ref := &ac
 
 	worker_outs := parallel_map[HygieneWorkerOut](scan_targets, fn [clean_root, ac_ref] (chunk []string) HygieneWorkerOut {
@@ -523,8 +579,7 @@ fn run_public_hygiene(repo_root string, explicit_files []string) int {
 		}
 	}
 
-	baseline_path := '${clean_root}/scripts/legacy_py_debt.baseline'
-	if eval_inline_baseline(baseline_path, all_inline) != 0 {
+	if eval_inline_hard_zero(all_inline) != 0 {
 		total_hits++
 	}
 

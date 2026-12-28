@@ -203,7 +203,9 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 			last_pre_tps := h.metrics.last_prefill_tps
 			last_ttft := h.metrics.last_ttft_ms
 			h.metrics.mu.unlock()
+			h.mu.@lock()
 			sm := h.sched.metrics()
+			h.mu.unlock()
 			body := '{"served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"requests_total":${reqs},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"last_decode_tps":${last_dec_tps:.3f},"last_prefill_tps":${last_pre_tps:.3f},"last_ttft_ms":${last_ttft:.3f},"radix_prefix_hits":${sm.radix_prefix_hits},"radix_prefix_tokens":${sm.radix_prefix_tokens},"radix_cached_pages":${sm.radix_cached_pages},"prefix_ram_hits":${sm.prefix_ram_hits},"prefix_disk_hits":${sm.prefix_disk_hits}}'
 			return mcp_tool_result_scrubbed(id_json, body, false, scrubber)
 		}

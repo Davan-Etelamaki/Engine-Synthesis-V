@@ -64,7 +64,10 @@ static void test_layernorm_inplace() {
     }
 
     GuardedBuf<half> gx_oop(rows * dim), gx_ip(rows * dim), gw(dim), gb(dim), gout_oop(rows * dim);
-    gx_oop.upload(hx); gx_ip.upload(hx); gw.upload(hw); gb.upload(hb);
+    gx_oop.upload(hx);
+    gx_ip.upload(hx);
+    gw.upload(hw);
+    gb.upload(hb);
     gout_oop.poison_and_verify();
 
     ES_CHECK(es_nc_layernorm_bias_f16(gx_oop.cptr(), gw.cptr(), gb.cptr(), gout_oop.ptr(),
@@ -108,7 +111,9 @@ static void test_grid_dim_70000_rows() {
     GuardedBuf<int32_t> gtids(rows);
     GuardedBuf<int8_t> gwi8(wi8.size());
     GuardedBuf<half> gsc(sc.size()), gout(static_cast<size_t>(rows) * dim);
-    gtids.upload(tids); gwi8.upload(wi8); gsc.upload(sc);
+    gtids.upload(tids);
+    gwi8.upload(wi8);
+    gsc.upload(sc);
     gout.poison_and_verify();
 
     ES_CHECK(es_nc_embed_lookup_int8_w32_f16(
@@ -223,7 +228,9 @@ static void test_router_and_clamped_sq_relu() {
         GuardedBuf<half> gx(hidden), gg(hg.size());
         GuardedBuf<float> gb(experts), gw(topk);
         GuardedBuf<int32_t> gi(topk);
-        gx.upload(hx); gg.upload(hg); gb.upload(hb);
+        gx.upload(hx);
+        gg.upload(hg);
+        gb.upload(hb);
         gi.poison_and_verify(); gw.poison_and_verify();
 
         ES_CHECK(es_nc_router_norm_sigmoid_topk_f32(
@@ -261,7 +268,9 @@ static void test_router_and_clamped_sq_relu() {
         GuardedBuf<half> gx(hidden), gg(hg.size());
         GuardedBuf<float> gb(experts), gw(topk);
         GuardedBuf<int32_t> gi(topk);
-        gx.upload(hx); gg.upload(hg); gb.upload(hb);
+        gx.upload(hx);
+        gg.upload(hg);
+        gb.upload(hb);
         ES_CHECK(es_nc_router_norm_sigmoid_topk_f32(
             gx.cptr(), gg.cptr(), gb.cptr(), gi.ptr(), gw.ptr(),
             1, hidden, experts, topk, 1.0f, nullptr));
@@ -370,7 +379,9 @@ static void test_wide_res_ops() {
 
         GuardedBuf<half> gst(hst.size()), gnw(H), gout(static_cast<size_t>(rows) * H);
         GuardedBuf<float> grl(R);
-        gst.upload(hst); gnw.upload(hnw); grl.upload(hrl);
+        gst.upload(hst);
+        gnw.upload(hnw);
+        grl.upload(hrl);
         gout.poison_and_verify();
 
         ES_CHECK(es_nc_wide_res_read_rmsnorm_f16(
@@ -401,7 +412,9 @@ static void test_wide_res_ops() {
         for (auto& v : hst2) v = f32_to_h(rng.uniform(-1.0f, 1.0f));
         for (auto& v : hnw2) v = f32_to_h(rng.uniform(0.5f, 1.5f));
         GuardedBuf<half> gst2(hst2.size()), gnw2(H2), gout2(static_cast<size_t>(rows) * H2);
-        gst2.upload(hst2); gnw2.upload(hnw2); gout2.poison_and_verify();
+        gst2.upload(hst2);
+        gnw2.upload(hnw2);
+        gout2.poison_and_verify();
         ES_CHECK(es_nc_wide_res_read_rmsnorm_f16(
             gst2.cptr(), grl.cptr(), gnw2.cptr(), gout2.ptr(), rows, R, H2, eps, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -416,7 +429,10 @@ static void test_wide_res_ops() {
         for (auto& v : hnw4) v = f32_to_h(rng.uniform(0.5f, 1.5f));
         GuardedBuf<half> gst4(hst4.size(), 2), gnw4(H4, 2), gout4(static_cast<size_t>(rows) * H4, 2);
         GuardedBuf<float> grl4(R4);
-        gst4.upload(hst4); gnw4.upload(hnw4); grl4.upload(hrl4); gout4.poison_and_verify();
+        gst4.upload(hst4);
+        gnw4.upload(hnw4);
+        grl4.upload(hrl4);
+        gout4.poison_and_verify();
         ES_CHECK(es_nc_wide_res_read_rmsnorm_f16(
             gst4.cptr(), grl4.cptr(), gnw4.cptr(), gout4.ptr(), rows, R4, H4, eps, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -449,7 +465,10 @@ static void test_wide_res_ops() {
 
         GuardedBuf<half> gst(hst.size()), gu(hu.size());
         GuardedBuf<float> gwl(R), grl(R);
-        gst.upload(hst); gu.upload(hu); gwl.upload(hwl); grl.upload(hrl);
+        gst.upload(hst);
+        gu.upload(hu);
+        gwl.upload(hwl);
+        grl.upload(hrl);
 
         ES_CHECK(es_nc_wide_res_write_f16(
             gst.ptr(), gu.cptr(), gwl.cptr(), grl.cptr(), max_forget, rows, R, H, nullptr));
@@ -498,7 +517,9 @@ static void test_wide_res_ops() {
             for (auto& v : gr_u) v = f32_to_h(rng.uniform(-0.6f, 0.6f));
             GuardedBuf<half> g_st(gr_n), g_u(gr_u.size());
             GuardedBuf<float> g_wl(gr_R), g_rl(gr_R);
-            g_u.upload(gr_u); g_wl.upload(gr_wl); g_rl.upload(gr_rl);
+            g_u.upload(gr_u);
+            g_wl.upload(gr_wl);
+            g_rl.upload(gr_rl);
 
             cudaStream_t nb_stream = nullptr;
             CUDA_CHECK(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking));
@@ -555,8 +576,12 @@ static void test_wide_res_ops() {
             GuardedBuf<half> gst(hst.size(), misalign), gu(hu.size(), misalign), gnw(H, misalign);
             GuardedBuf<half> gout(static_cast<size_t>(rows) * H, misalign);
             GuardedBuf<float> gwl(R), grl(R), gnrl(R);
-            gst.upload(hst); gu.upload(hu); gnw.upload(hnw);
-            gwl.upload(hwl); grl.upload(hrl); gnrl.upload(hnrl);
+            gst.upload(hst);
+            gu.upload(hu);
+            gnw.upload(hnw);
+            gwl.upload(hwl);
+            grl.upload(hrl);
+            gnrl.upload(hnrl);
             gout.poison_and_verify();
 
             ES_CHECK(es_nc_wide_res_write_read_rmsnorm_f16(
@@ -640,7 +665,10 @@ static void test_gemv_int8_w32() {
 
         GuardedBuf<half> gx(hx.size(), misalign), gs(hs.size(), misalign), gy(static_cast<size_t>(rows) * N, misalign);
         GuardedBuf<int8_t> gw(hw.size(), misalign);
-        gx.upload(hx); gw.upload(hw); gs.upload(hs); gy.poison_and_verify();
+        gx.upload(hx);
+        gw.upload(hw);
+        gs.upload(hs);
+        gy.poison_and_verify();
 
         ES_CHECK(es_nc_gemv_int8_w32_f16(
             gx.cptr(), gw.cptr(), gs.cptr(), gy.ptr(), rows, K, N, nullptr));
@@ -675,7 +703,10 @@ static void test_gemv_int8_w32() {
         for (auto& v : hs) v = f32_to_h(rng.uniform(0.005f, 0.02f));
         GuardedBuf<half> gx(hx.size(), 2), gs(hs.size(), 2), gy(rows * N, 2);
         GuardedBuf<int8_t> gw(hw.size(), 1);
-        gx.upload(hx); gw.upload(hw); gs.upload(hs); gy.poison_and_verify();
+        gx.upload(hx);
+        gw.upload(hw);
+        gs.upload(hs);
+        gy.poison_and_verify();
         ES_CHECK(es_nc_gemv_int8_w32_f16(
             gx.cptr(), gw.cptr(), gs.cptr(), gy.ptr(), rows, K, N, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -770,8 +801,14 @@ static void test_wide_res_write_read_shortcut_rmsnorm() {
         GuardedBuf<half> gsc_nw(H, misalign), gnw(H, misalign);
         GuardedBuf<half> gsc_out(n_out, misalign), gn_out(n_out, misalign);
         GuardedBuf<float> gwl(R), grl(R), gscl(R), gnrl(R);
-        gst.upload(hst); gu.upload(hu); gsc_nw.upload(hsc_nw); gnw.upload(hnw);
-        gwl.upload(hwl); grl.upload(hrl); gscl.upload(hscl); gnrl.upload(hnrl);
+        gst.upload(hst);
+        gu.upload(hu);
+        gsc_nw.upload(hsc_nw);
+        gnw.upload(hnw);
+        gwl.upload(hwl);
+        grl.upload(hrl);
+        gscl.upload(hscl);
+        gnrl.upload(hnrl);
         gsc_out.poison_and_verify(); gn_out.poison_and_verify();
 
         ES_CHECK(es_nc_wide_res_write_read_shortcut_rmsnorm_f16(
@@ -798,7 +835,9 @@ static void test_wide_res_write_read_shortcut_rmsnorm() {
         Err e_sep;
         if (check_unfused && has_next && has_sc_nw) {
             GuardedBuf<half> ust(n_st, misalign), usc(n_out, misalign), un(n_out, misalign);
-            ust.upload(hst); usc.poison_and_verify(); un.poison_and_verify();
+            ust.upload(hst);
+            usc.poison_and_verify();
+            un.poison_and_verify();
             ES_CHECK(es_nc_wide_res_read_rmsnorm_f16(
                 ust.cptr(), gscl.cptr(), gsc_nw.cptr(), usc.ptr(), rows, R, H, eps, nullptr));
             ES_CHECK(es_nc_wide_res_write_read_rmsnorm_f16(
@@ -876,8 +915,13 @@ static void test_wide_res_write_read_shortcut_rmsnorm() {
         for (auto& v : hnw) v = f32_to_h(rng.uniform(0.5f, 1.5f));
         GuardedBuf<half> gst(n_st), gu(n_out), gnw(H), gsc(n_out), gn(n_out);
         GuardedBuf<float> gwl(R), grl(R), gscl(R), gnrl(R);
-        gst.upload(hst); gu.upload(hu); gnw.upload(hnw);
-        gwl.upload(hwl); grl.upload(hrl); gscl.upload(hscl); gnrl.upload(hnrl);
+        gst.upload(hst);
+        gu.upload(hu);
+        gnw.upload(hnw);
+        gwl.upload(hwl);
+        grl.upload(hrl);
+        gscl.upload(hscl);
+        gnrl.upload(hnrl);
         gsc.poison_and_verify(); gn.poison_and_verify();
 
         const float nan_eps = std::numeric_limits<float>::quiet_NaN();
@@ -976,9 +1020,16 @@ void test_nc_ops_pdl_chain_graph3x() {
     GuardedBuf<half> gst(n_st), gnorm(n_rh), gln_out(n_rh), gact(n_rh);
     GuardedBuf<int32_t> gids(n_tk);
     GuardedBuf<float> gweights(n_tk);
-    gemb.upload(hemb); gu.upload(hu); gnw.upload(hnw);
-    gln_w.upload(hln_w); gln_b.upload(hln_b); ggate.upload(hgate);
-    gwl.upload(hwl); grl.upload(hrl); gnrl.upload(hnrl); gbias.upload(hbias);
+    gemb.upload(hemb);
+    gu.upload(hu);
+    gnw.upload(hnw);
+    gln_w.upload(hln_w);
+    gln_b.upload(hln_b);
+    ggate.upload(hgate);
+    gwl.upload(hwl);
+    grl.upload(hrl);
+    gnrl.upload(hnrl);
+    gbias.upload(hbias);
     gst.poison_and_verify(); gnorm.poison_and_verify();
     gln_out.poison_and_verify(); gact.poison_and_verify();
     gids.poison_and_verify(); gweights.poison_and_verify();

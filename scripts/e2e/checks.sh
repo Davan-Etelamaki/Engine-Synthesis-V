@@ -1,5 +1,6 @@
 # Pure bash/awk comparison oracles and metric validators for e2e_verify.sh.
 # Sourced by scripts/e2e_verify.sh (do not execute directly).
+set -o pipefail
 
 # Pure bash/awk comparison oracle for repeat_check:
 # Returns 0 iff all given output files have identical non-empty text.
@@ -263,11 +264,11 @@ check_tool_call_response() {
 		return 1
 	fi
 	args="$(jq -r '.choices[0].message.tool_calls[0].function.arguments // ""' "$json_file" 2>/dev/null || true)"
-	if [[ -z "$args" ]] || ! printf '%s' "$args" | jq -e . >/dev/null 2>&1; then
+	if ! ( set -o pipefail; printf '%s' "$args" | jq -e . >/dev/null 2>&1 ); then
 		echo "tool_call: arguments is not valid JSON" >&2
 		return 1
 	fi
-	if ! printf '%s' "$args" | grep -qi -- "$expected_substr"; then
+	if ! ( set -o pipefail; printf '%s' "$args" | grep -qi -- "$expected_substr" ); then
 		echo "tool_call: arguments missing '${expected_substr}'" >&2
 		return 1
 	fi
@@ -284,7 +285,7 @@ check_json_schema_response() {
 		echo "json_schema: empty assistant content" >&2
 		return 1
 	fi
-	if ! printf '%s' "$content" | jq -e . >/dev/null 2>&1; then
+	if ! ( set -o pipefail; printf '%s' "$content" | jq -e . >/dev/null 2>&1 ); then
 		echo "json_schema: assistant content is not valid JSON" >&2
 		return 1
 	fi
@@ -324,7 +325,7 @@ check_sse_stream_file() {
 			done_seen=1
 			continue
 		fi
-		if ! printf '%s' "$payload" | jq -e . >/dev/null 2>&1; then
+		if ! ( set -o pipefail; printf '%s' "$payload" | jq -e . >/dev/null 2>&1 ); then
 			echo "sse_stream: invalid JSON chunk" >&2
 			return 1
 		fi
@@ -571,7 +572,7 @@ check_mtp_source_delta_metrics() {
 snapshot_dmesg_xids() {
 	local out
 	if out="$(dmesg 2>/dev/null)"; then
-		printf '%s\n' "$out" | awk '/NVRM: Xid/ { c++ } END { print c + 0 }'
+		( set -o pipefail; printf '%s\n' "$out" | awk '/NVRM: Xid/ { c++ } END { print c + 0 }' )
 	else
 		printf 'unavailable\n'
 	fi
@@ -719,23 +720,23 @@ extract_responses_sse_text() {
 		return 1
 	fi
 	local delta_txt
-	delta_txt="$(printf '%s\n' "$json_lines" | jq -Rrj '
+	delta_txt="$( ( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rrj '
 		fromjson? // empty
 		| if (.type == "response.reasoning_summary_text.delta" or .type == "response.reasoning_text.delta" or .type == "response.output_text.delta")
 			then (.delta // "")
 		  else empty end
-	' 2>/dev/null || true)"
+	' ) 2>/dev/null || true)"
 	if [[ -n "$delta_txt" ]]; then
 		printf '%s' "$delta_txt" > "$out_file"
 		return 0
 	fi
 	local done_rc=0
-	printf '%s\n' "$json_lines" | jq -Rrj '
+	( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rrj '
 		fromjson? // empty
 		| if (.type == "response.reasoning_summary_text.done" or .type == "response.reasoning_text.done" or .type == "response.output_text.done")
 			then (.text // "")
 		  else empty end
-	' > "$out_file" || done_rc=$?
+	' > "$out_file" ) || done_rc=$?
 	if [[ "$done_rc" -ne 0 ]]; then
 		echo "[e2e/checks] extract_responses_sse_text: jq failed rc=${done_rc} for ${sse_file}" >&2
 		return "$done_rc"

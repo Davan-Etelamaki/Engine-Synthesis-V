@@ -745,3 +745,12 @@ fn test_d5_18_multi_vendor_backends_guards_simd_and_peer_graphs() {
 		assert false, 'self-peer GPU link must fail'
 	}
 }
+
+fn test_encode_image_url_with_max_pixels_fails_without_vision_encoder() {
+	mut mdl := Qwen4ExpModel{}
+	if _ := mdl.encode_image_url_with_max_pixels('data:image/png;base64,AA==', 1024) {
+		assert false, 'expected error when vision_enc is nil'
+	} else {
+		assert err.msg().contains('vision encoder is not initialized')
+	}
+}

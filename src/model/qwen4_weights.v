@@ -1021,7 +1021,7 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 			} else {
 				248320
 			}
-			_, _ = m.ensure_mtp_hot_blocks(mtp_vocab)
+			_, _ = unsafe { m.ensure_mtp_hot_blocks(mtp_vocab) }
 		}
 	}
 	if !dry_run && m.vision_enc != unsafe { nil } {
@@ -1110,6 +1110,7 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	if m.dflash.active && !m.dflash.gpu_ready && !dry_run {
 		m.dflash.load_gpu_weights(dry_run)!
 	}
+	m.maybe_load_folded_norm_lora_at_boot(dry_run)!
 	return sl.loaded_count
 }
 

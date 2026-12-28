@@ -43,7 +43,7 @@ import kv
 import draft
 import time
 
-fn helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+fn sta_helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 	if inp.is_prefill {
 		return scheduler.ForwardVerifyOutput{}
 	}
@@ -188,7 +188,7 @@ fn reference_stream() []u32 {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_forward_fn(helper_sched_default_forward)
+	sa.set_forward_fn(sta_helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	req := scheduler.SubmitReq{
 		prompt_tokens:  ta_prompt.clone()
@@ -225,9 +225,10 @@ fn reference_stream() []u32 {
 // watchdog is the hang insurance). Drain-to-close is asserted: the close
 // must arrive after the finished frame.
 fn probe_responsive(lp &scheduler.OwnerLoop) bool {
-	ch := lp.submit(scheduler.SubmitReq{ prompt_tokens: ta_prompt.clone(), max_new_tokens: 2 }) or {
+	ack_p := lp.submit_ack(scheduler.SubmitReq{ prompt_tokens: ta_prompt.clone(), max_new_tokens: 2 }) or {
 		return false
 	}
+	ch := ack_p.ch
 	mut ok := false
 	mut dg := 0
 	for {
@@ -261,7 +262,7 @@ fn run_tier(tier int, ref []u32, reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_forward_fn(helper_sched_default_forward)
+	sa.set_forward_fn(sta_helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -301,7 +302,7 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_forward_fn(helper_sched_default_forward)
+	sa.set_forward_fn(sta_helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -357,7 +358,7 @@ fn run_shutdown_under_load(reports chan TaReport) {
 	mut pt := kv.new_page_table(1024, 256, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sa := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sa.set_forward_fn(helper_sched_default_forward)
+	sa.set_forward_fn(sta_helper_sched_default_forward)
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
@@ -398,6 +399,7 @@ fn run_shutdown_under_load(reports chan TaReport) {
 fn test_torture_ta_prime() {
 	println('=== T-A′ torture (owner-loop spine, tiers ${ta_tiers}, max_batch=${ta_max_batch}) ===')
 	ref := reference_stream()
+	assert ref.len > 0, 'reference_stream must produce non-empty tokens'
 	println('reference arm: ${ref.len} tokens (serial handler path)')
 	reports := chan TaReport{}
 	for t in ta_tiers {
@@ -626,7 +628,7 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut st := draft.new_mmap_store('', 1024)
 	mut pt := kv.new_page_table(pool_pages, page_size, false, false)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sched.set_forward_fn(helper_sched_default_forward)
+	sched.set_forward_fn(sta_helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 
 	// Sabotaged milestone hook: succeeds on 1st checkpoint, FAILS on 2nd checkpoint (split failure).
@@ -682,13 +684,13 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	mut pt2 := kv.new_page_table(128, 64, false, false)
 	mut st2 := draft.new_mmap_store('', 1024)
 	mut sched2 := scheduler.new_scheduler(cs2, unsafe { &st2 }, &pt2)
-	sched2.set_forward_fn(helper_sched_default_forward)
+	sched2.set_forward_fn(sta_helper_sched_default_forward)
 	sched2.set_dry_run_accept_cap(0)
 	mut lp := scheduler.new_owner_loop(&sched2, .serial)
 	lp.start()
 
 	// Stalled lane requests 320 tokens (> channel cap 256) and never drains.
-	_ = lp.submit(scheduler.SubmitReq{
+	_ = lp.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  [u32(1), 2, 3, 4]
 		max_new_tokens: 320
 	}) or { panic('stalled submit failed: ${err}') }
@@ -696,11 +698,11 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 	// 3 healthy concurrent lanes must complete 100% of their tokens to clean channel close.
 	mut healthy := []chan scheduler.StepOutput{cap: 3}
 	for i in 0 .. 3 {
-		ch := lp.submit(scheduler.SubmitReq{
+		ack_h := lp.submit_ack(scheduler.SubmitReq{
 			prompt_tokens:  [u32(10 + i), u32(20 + i), u32(30 + i)]
 			max_new_tokens: 16
 		}) or { panic('healthy submit ${i} failed: ${err}') }
-		healthy << ch
+		healthy << ack_h.ch
 	}
 	for i, ch in healthy {
 		mut got := 0
@@ -716,10 +718,11 @@ fn test_d12_05_snapshot_split_failure_reclaim_and_stalled_client_backpressure() 
 		assert got == 16, 'healthy lane ${i} expected 16 tokens, got ${got}'
 	}
 	// Verify loop remains responsive and stalled lane was cancelled cleanly.
-	mut probe_ch := lp.submit(scheduler.SubmitReq{
+	ack_probe := lp.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  [u32(7), 8, 9]
 		max_new_tokens: 2
 	}) or { panic('post-stall probe failed: ${err}') }
+	mut probe_ch := ack_probe.ch
 	mut probe_toks := 0
 	for _ in 0 .. 100 {
 		fr := <-probe_ch or { break }
@@ -739,7 +742,7 @@ fn test_d8_04_owner_loop_priority_and_inline_control_under_load() {
 	mut pt := kv.new_page_table(128, 64, false, false)
 	mut st := draft.new_mmap_store('', 1024)
 	mut sched := scheduler.new_scheduler(cs, unsafe { &st }, &pt)
-	sched.set_forward_fn(helper_sched_default_forward)
+	sched.set_forward_fn(sta_helper_sched_default_forward)
 	sched.set_dry_run_accept_cap(0)
 	mut lp := scheduler.new_owner_loop(&sched, .serial)
 	lp.start()
@@ -752,12 +755,13 @@ fn test_d8_04_owner_loop_priority_and_inline_control_under_load() {
 	}) or { panic(err) }
 	lp.cancel(ack_cancel.job_id)
 
-	ch_int := lp.submit(scheduler.SubmitReq{
+	ack_int := lp.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  [u32(4), 5, 6]
 		max_new_tokens: 12
 		priority:       .interactive
 		prefix_hash:    u64(0x5555)
 	}) or { panic(err) }
+	ch_int := ack_int.ch
 
 	ctrl1 := lp.submit_control_job(scheduler.ControlJob{
 		kind:          .prefill_prefix

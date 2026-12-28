@@ -270,7 +270,10 @@ pub fn apply_inpaint_fill(init_img &DecodedPixels, mask &DecodedPixels, mode Inp
 	if init_img.width != mask.width || init_img.height != mask.height {
 		return error('apply_inpaint_fill: mask dims ${mask.width}x${mask.height} != init_img dims ${init_img.width}x${init_img.height}')
 	}
-	if mode == .original {
+	if mode == .original || mode == .latent_noise {
+		// .latent_noise is injected in latent space inside the denoising stage;
+		// never corrupt pixel-space init_img / VAE boundary receptive fields with
+		// RGB noise or hole-fill before encoding.
 		_ = seed
 		return DecodedPixels{
 			pixels:   init_img.pixels.clone()
@@ -287,7 +290,7 @@ pub fn apply_inpaint_fill(init_img &DecodedPixels, mask &DecodedPixels, mode Inp
 	gray := mask_extract_gray(mask)
 	mut out := init_img.pixels.clone()
 	rgb_ch := 3
-	// Both .fill_blur and .latent_noise initialize masked pixels via deterministic multi-scale
+	// .fill_blur initializes masked pixels via deterministic multi-scale
 	// patch-correspondence fill (falling back to 3-pass box blur when too few clean source patches
 	// exist) so diffusion inpainting starts from coherent structure instead of gray/noise.
 	if pm_out := content_aware_preinpaint_decoded(init_img, gray) {

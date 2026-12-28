@@ -3,6 +3,8 @@ set -euo pipefail
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/cpu_budget.sh
+source "${SCRIPT_DIR}/lib/cpu_budget.sh"
 source "${SCRIPT_DIR}/lib/zero_unwired_cuda_managed_scan.sh"
 REPORT_ONLY=0
 JSON_OUT=0
@@ -10,12 +12,24 @@ SELF_TEST=0
 LIVE_COVERAGE_URL=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --report-only) REPORT_ONLY=1; shift ;;
-        --json) JSON_OUT=1; shift ;;
-        --self-test) SELF_TEST=1; shift ;;
+        --report-only)
+            REPORT_ONLY=1
+            shift
+            ;;
+        --json)
+            JSON_OUT=1
+            shift
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
         --live-coverage)
             LIVE_COVERAGE_URL="${2:-}"
-            if [[ -z "${LIVE_COVERAGE_URL}" ]]; then echo "Missing URL for --live-coverage" >&2; exit 2; fi
+            if [[ -z "${LIVE_COVERAGE_URL}" ]]; then
+                echo "Missing URL for --live-coverage" >&2
+                exit 2
+            fi
             shift 2
             ;;
         -h|--help)
@@ -51,414 +65,34 @@ CONFIG_FILE="${REPO_ROOT}/src/config/runtime_config.v"
 CUDA_DIR="${REPO_ROOT}/kernels/cuda"
 SRC_DIR="${REPO_ROOT}/src"
 for req in "${HEADER_FILE}" "${CONFIG_FILE}" "${CUDA_DIR}" "${SRC_DIR}"; do
-    if [[ ! -e "${req}" ]]; then echo "FATAL: required path missing: ${req}" >&2; exit 2; fi
+    if [[ ! -e "${req}" ]]; then
+        echo "FATAL: required path missing: ${req}" >&2
+        exit 2
+    fi
 done
-if ! command -v rg >/dev/null 2>&1; then echo "FATAL: rg is required" >&2; exit 2; fi
+if ! command -v rg >/dev/null 2>&1; then
+    echo "FATAL: rg is required" >&2
+    exit 2
+fi
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+ZW_KNOB_LOCK_HELD=0
+zw_cleanup() {
+    if [[ "${ZW_KNOB_LOCK_HELD}" -eq 1 ]]; then
+        flock -u 8 2>/dev/null || :
+        exec 8>&- 2>/dev/null || :
+        ZW_KNOB_LOCK_HELD=0
+    fi
+    if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+        rm -rf "${TMP_DIR}"
+    fi
+}
+trap zw_cleanup EXIT
 ZW_RE_RECV='^\([^)]*\)[[:blank:]]+'
 ZW_RE_PUBFN='^[[:space:]]*pub fn '
 ZW_RE_M1='[])}]\.[a-zA-Z0-9_]+$'
 ZW_RE_RECVN='^pub fn \([^)]*\)[[:blank:]]+'
-# Explicit rc handling for rg: 0=match, 1=no match (expected), >=2=fail closed.
-rg_checked() {
-    local rc=0
-    rg "$@" || rc=$?
-    if [[ "${rc}" -ge 2 ]]; then echo "FATAL: rg failed rc=${rc}: $*" >&2; exit 2; fi
-}
-# Pure Bash line filter supporting -Ev / -E pattern.
-zw_filter_lines() {
-    local inv=0 pattern="" line rc=0
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            -Ev) inv=1; pattern="$2"; shift 2 ;;
-            -E) pattern="$2"; shift 2 ;;
-            -v) inv=1; shift ;;
-            *) pattern="$1"; shift ;;
-        esac
-    done
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" =~ $pattern ]]; then
-            if (( inv )); then continue; else printf '%s\n' "$line"; fi
-        elif (( inv )); then printf '%s\n' "$line"; fi
-    done
-    return 0
-}
-# Trim leading/trailing space and tab into _zw_trimmed.
-zw_trim_blank() {
-    local s="$1" lead trail
-    lead="${s%%[![:blank:]]*}"; s="${s#"$lead"}"
-    trail="${s##*[![:blank:]]}"; _zw_trimmed="${s%"$trail"}"
-}
-zw_count_char() { local t="${1//"$2"/}"; _zw_char_count=$(( ${#1} - ${#t} )); }
-# Recursive regular-file collector; skip is a space-padded list of directory basenames.
-zw_find_rec() {
-    local dir="$1" maxd="$2" depth="$3" skip="$4"; shift 4
-    local -a pats=("$@") ents=()
-    local e b p
-    shopt -s nullglob dotglob
-    ents=("$dir"/*)
-    for e in "${ents[@]}"; do
-        if [[ -d "$e" ]]; then
-            if [[ ! -L "$e" ]]; then
-                b="${e##*/}"
-                if [[ -n "$skip" && "$skip " == *"$b "* ]]; then continue; fi
-                if [[ "$maxd" -lt 0 || $((depth + 1)) -lt "$maxd" ]]; then
-                    zw_find_rec "$e" "$maxd" $((depth + 1)) "$skip" "${pats[@]}"
-                fi
-            fi
-        elif [[ -f "$e" && ! -L "$e" ]]; then
-            b="${e##*/}"
-            for p in "${pats[@]}"; do
-                if [[ "$b" == $p ]]; then printf '%s\n' "$e"; break; fi
-            done
-        fi
-    done
-}
-zw_sort_array() {
-    local -n _zw_sa="$1"
-    local n=${#_zw_sa[@]} width i left mid right j k _zw_out
-    [[ "$n" -gt 1 ]] || return 0
-    local -a _zw_sb=()
-    for ((i = 0; i < n; i++)); do _zw_sb[i]="${_zw_sa[i]}"; done
-    for ((width = 1; width < n; width *= 2)); do
-        for ((left = 0; left < n; left += 2 * width)); do
-            mid=$((left + width)); (( mid > n )) && mid=$n
-            right=$((left + 2 * width)); (( right > n )) && right=$n
-            j=$left; k=$mid; _zw_out=$left
-            while (( j < mid && k < right )); do
-                if [[ "${_zw_sa[j]}" > "${_zw_sa[k]}" ]]; then
-                    _zw_sb[_zw_out]="${_zw_sa[k]}"; k=$((k + 1))
-                else
-                    _zw_sb[_zw_out]="${_zw_sa[j]}"; j=$((j + 1))
-                fi
-                _zw_out=$((_zw_out + 1))
-            done
-            while (( j < mid )); do _zw_sb[_zw_out]="${_zw_sa[j]}"; j=$((j + 1)); _zw_out=$((_zw_out + 1)); done
-            while (( k < right )); do _zw_sb[_zw_out]="${_zw_sa[k]}"; k=$((k + 1)); _zw_out=$((_zw_out + 1)); done
-        done
-        for ((i = 0; i < n; i++)); do _zw_sa[i]="${_zw_sb[i]}"; done
-    done
-}
-zw_collect_sorted() {
-    local d="$1" m="$2" s="$3"; shift 3
-    local -a _a=(); local _l
-    while IFS= read -r _l; do [[ -n "$_l" ]] && _a+=("$_l"); done < <(zw_find_rec "$d" "$m" 0 "$s" "$@")
-    zw_sort_array _a
-    ZW_FILES=("${_a[@]}")
-}
-zw_sort_unique_to_file() {
-    local out="$1" line
-    local -A _seen=(); local -a _a=()
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -n "$line" ]] || continue
-        if [[ -z "${_seen[$line]+x}" ]]; then _seen["$line"]=1; _a+=("$line"); fi
-    done
-    zw_sort_array _a
-    : > "$out"
-    for line in "${_a[@]}"; do printf '%s\n' "$line" >> "$out"; done
-}
-zw_line_count() {
-    local file="$1" line n=0
-    while IFS= read -r line || [[ -n "$line" ]]; do n=$((n + 1)); done < "$file"; _zw_count="$n"
-}
-zw_file_re() {
-    local file="$1" re="$2" line
-    [[ -r "$file" ]] || return 2
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" =~ $re ]]; then return 0; fi
-    done < "$file"
-    return 1
-}
-zw_file_span() {
-    local file="$1" needle="$2" line
-    while IFS= read -r line || [[ -n "$line" ]]; do if [[ "$line" == *"$needle"* ]]; then return 0; fi; done < "$file"
-    return 1
-}
-zw_file_line_prefix() {
-    local file="$1" prefix="$2" line
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" == "$prefix"* ]]; then return 0; fi
-    done < "$file"
-    return 1
-}
-zw_print_indented_stripped() {
-    local file="$1" strip="$2" line
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ -n "$strip" ]]; then line="${line//"$strip"/}"; fi
-        printf '  %s\n' "$line"
-    done < "$file"
-}
-check_empty_struct_dispatch() {
-    local scan_dir="$1"
-    (rg_checked -n --glob '*.v' --glob '!*_test.v' \
-        '(dispatch_[a-zA-Z0-9_]+|ext_dispatch_[a-zA-Z0-9_]+|[a-zA-Z0-9_]+_step_dispatch)[[:space:]]*\([[:space:]]*[A-Z][a-zA-Z0-9_]*\{\}' \
-        "${scan_dir}") | zw_filter_lines -Ev ':[0-9]+:[[:space:]]*//'
-}
-check_host_kv_write_only() {
-    local scan_dir="$1"
-    local puts gets
-    puts="$( (rg_checked -n --glob '*.v' --glob '!*_test.v' --glob '!host_kv_stream.v' \
-        'host_kv_pool\.put_page[[:space:]]*\(' "${scan_dir}") | zw_filter_lines -Ev ':[0-9]+:[[:space:]]*//' )"
-    gets="$( (rg_checked -n --glob '*.v' --glob '!*_test.v' --glob '!host_kv_stream.v' \
-        'host_kv_pool\.get_page(_tracked|_h2d_async)?[[:space:]]*\(' "${scan_dir}") | zw_filter_lines -Ev ':[0-9]+:[[:space:]]*//' )"
-    if [[ -n "${puts}" && -z "${gets}" ]]; then
-        printf '%s\n' "${puts}"
-    fi
-}
-extract_model_entrypoints() {
-    local scan_src_dir="$1"
-    local model_dir="${scan_src_dir}/model"
-    if [[ ! -d "${model_dir}" ]]; then
-        return 0
-    fi
-    local raw line rest file lno fn entry
-    local -A seen=()
-    local -a out=()
-    raw="$(rg_checked -n --glob '*.v' --glob '!*_test.v' \
-        '^pub fn \(mut (m Qwen4ExpModel|d DFlashDrafter)\) ((propose_|append_|capture_|forward_|verify_)[a-zA-Z0-9_]+)\b' \
-        "${model_dir}")"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -n "$line" ]] || continue
-        if [[ "$line" =~ ^([^:]+):([0-9]+):(.*)$ ]]; then
-            file="${BASH_REMATCH[1]}"; lno="${BASH_REMATCH[2]}"; rest="${BASH_REMATCH[3]}"
-        else
-            continue
-        fi
-        [[ "$rest" == "pub fn (mut d DFlashDrafter) verify_"* ]] && continue
-        if [[ "$rest" =~ $ZW_RE_RECVN ]]; then rest="${rest:${#BASH_REMATCH[0]}}"; fi
-        if [[ "$rest" =~ ^[a-zA-Z0-9_]+ ]]; then
-            fn="${BASH_REMATCH[0]}"
-            entry="${fn}"$'\t'"${file}:${lno}"
-            if [[ -z "${seen[$entry]+x}" ]]; then seen["$entry"]=1; out+=("$entry"); fi
-        fi
-    done <<< "$raw"
-    zw_sort_array out
-    for entry in "${out[@]}"; do printf '%s\n' "$entry"; done
-}
-check_model_entrypoints_unwired() {
-    local scan_src_dir="$1"
-    local ep_file="$2"
-    local fn loc raw line rest hits
-    while IFS=$'\t' read -r fn loc; do
-        [[ -n "${fn}" ]] || continue
-        raw="$(rg_checked -n --glob '*.v' --glob '!*_test.v' "\b${fn}[[:space:]]*\(" "${scan_src_dir}")"
-        hits=""
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ -n "$line" ]] || continue
-            rest="$line"
-            if [[ "$rest" =~ ^[^:]+:[0-9]+:(.*)$ ]]; then rest="${BASH_REMATCH[1]}"; fi
-            if [[ "$rest" =~ ^[[:space:]]*// ]]; then continue; fi
-            if [[ "$rest" =~ $ZW_RE_PUBFN ]]; then continue; fi
-            if [[ "$rest" == *"//"* ]]; then rest="${rest%%"//"*}"; fi
-            if [[ "$rest" =~ (^|[^a-zA-Z0-9_])${fn}[[:space:]]*\( ]]; then
-                hits="$line"
-                break
-            fi
-        done <<< "$raw"
-        if [[ -z "${hits}" ]]; then
-            printf '%s\t%s\n' "${fn}" "${loc}"
-        fi
-    done < "${ep_file}"
-}
-check_contradictory_gates() {
-    local scan_src_dir="$1"
-    local qfwd="${scan_src_dir}/model/qwen4_forward.v"
-    local sched="${scan_src_dir}/scheduler/scheduler.v"
-    local rrun="${scan_src_dir}/server/request_runner.v"
-    local oresp="${scan_src_dir}/server/openai_responses.v"
-    local rc=0
-    if [[ -f "${qfwd}" ]]; then
-        rc=0; zw_file_re "${qfwd}" 'm\.dflash_ready\(\)[[:space:]]*&&[[:space:]]*!batch\.staged_gdn' || rc=$?
-        if [[ "${rc}" -ge 2 ]]; then echo "FATAL: cannot read ${qfwd}" >&2; exit 2; fi
-        if [[ "${rc}" -eq 0 ]]; then
-            echo "qwen4_forward.v: append_dflash2_context_kv gated by !batch.staged_gdn without batch.is_prefill"
-        fi
-    fi
-    if [[ -f "${sched}" ]]; then
-        rc=0; zw_file_re "${sched}" 'if cfg\.suffix_replay_enabled[[:space:]]*&&[[:space:]]*j\.bandit\.streak[[:space:]]*>=[[:space:]]*rcfg\.gate_rounds' || rc=$?
-        if [[ "${rc}" -ge 2 ]]; then echo "FATAL: cannot read ${sched}" >&2; exit 2; fi
-        if [[ "${rc}" -eq 0 ]]; then
-            echo "scheduler.v: batch_suppress_spec wide replay deadlocked on j.bandit.streak >= rcfg.gate_rounds"
-        fi
-    fi
-    if [[ -f "${rrun}" ]]; then
-        rc=0; zw_file_re "${rrun}" 'stream_tool_deltas:[[:space:]]*true' || rc=$?
-        if [[ "${rc}" -ge 2 ]]; then echo "FATAL: cannot read ${rrun}" >&2; exit 2; fi
-        if [[ "${rc}" -ne 0 ]]; then
-            echo "request_runner.v: stream_tool_deltas: true missing from StreamParser in streaming path"
-        fi
-    fi
-    if [[ -f "${oresp}" ]]; then
-        rc=0; zw_file_re "${oresp}" 'repair_tool_call' || rc=$?
-        if [[ "${rc}" -ge 2 ]]; then echo "FATAL: cannot read ${oresp}" >&2; exit 2; fi
-        local rc2=0
-        zw_file_re "${oresp}" 'normalize_tool_args_json' || rc2=$?
-        if [[ "${rc2}" -ge 2 ]]; then echo "FATAL: cannot read ${oresp}" >&2; exit 2; fi
-        if [[ "${rc}" -ne 0 || "${rc2}" -ne 0 ]]; then
-            echo "openai_responses.v: repair_tool_call or normalize_tool_args_json missing"
-        fi
-    fi
-}
-# --- Pure Bash port of the single-pass V source scanner (LC_ALL=C): strips // and /* */ comments, handles V backtick rune literals (`"`, `'`) before quotes, discards plain string literal contents, and preserves executable code inside ${...} string interpolation blocks ---
-_zw_strip() {
-    local raw="$1"; local out="" i=0 n=${#raw} ch nxt qch rem pre best pos qc qpush
-    local bt='`' sq="'" dq='"' bs='\' dl='$' lb='{' rb='}'
-    while (( i < n )); do
-        rem="${raw:i}"; best=-1
-        if (( in_block )); then
-            if [[ "$rem" == *"*/"* ]]; then pre="${rem%%"*/"*}"; out+=" "; i=$((i + ${#pre} + 2)); in_block=0; else i=$n; fi
-            continue
-        fi
-        if (( in_sq )) || (( in_dq )); then
-            qc="$sq"; qpush="'"; if (( in_dq )); then qc="$dq"; qpush='"'; fi
-            if [[ "$rem" == *"$bs"* ]]; then pre="${rem%%"$bs"*}"; best=${#pre}; fi
-            if [[ "$rem" == *"$dl"* ]]; then pre="${rem%%"$dl"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-            if [[ "$rem" == *"$qc"* ]]; then pre="${rem%%"$qc"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-            if (( best < 0 )); then i=$n; continue; fi
-            i=$((i + best)); ch="${raw:i:1}"
-            if [[ "$ch" == "$bs" ]]; then i=$((i + 2)); continue; fi
-            if [[ "$ch" == "$dl" ]] && (( i + 1 < n )) && [[ "${raw:i+1:1}" == "$lb" ]]; then
-                interp_sp=$((interp_sp + 1)); interp_q[interp_sp]="$qpush"; interp_brace[interp_sp]=1
-                if (( in_sq )); then in_sq=0; else in_dq=0; fi
-                out+=" "; i=$((i + 2)); continue
-            fi
-            if [[ "$ch" == "$qc" ]]; then if (( in_sq )); then in_sq=0; else in_dq=0; fi; out+=" "; fi
-            i=$((i + 1)); continue
-        fi
-        if [[ "$rem" == *"/"* ]]; then pre="${rem%%"/"*}"; best=${#pre}; fi
-        if [[ "$rem" == *"$bt"* ]]; then pre="${rem%%"$bt"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-        if [[ "$rem" == *"$sq"* ]]; then pre="${rem%%"$sq"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-        if [[ "$rem" == *"$dq"* ]]; then pre="${rem%%"$dq"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-        if (( interp_sp > 0 )); then
-            if [[ "$rem" == *"$lb"* ]]; then pre="${rem%%"$lb"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-            if [[ "$rem" == *"$rb"* ]]; then pre="${rem%%"$rb"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-        fi
-        if (( best < 0 )); then out+="$rem"; i=$n; continue; fi
-        if (( best > 0 )); then out+="${rem:0:best}"; i=$((i + best)); fi
-        ch="${raw:i:1}"; nxt=""; (( i + 1 < n )) && nxt="${raw:i+1:1}"
-        if [[ "$ch" == "/" ]]; then
-            if [[ "$nxt" == "/" ]]; then break; fi
-            if [[ "$nxt" == "*" ]]; then in_block=1; out+=" "; i=$((i + 2)); continue; fi
-            out+="/"; i=$((i + 1)); continue
-        fi
-        if [[ "$ch" == "$bt" ]]; then
-            i=$((i + 1))
-            if (( i < n )); then
-                if [[ "${raw:i:1}" == "$bs" ]]; then i=$((i + 2)); fi
-                while (( i < n )) && [[ "${raw:i:1}" != "$bt" ]]; do i=$((i + 1)); done
-            fi
-            if (( i < n )) && [[ "${raw:i:1}" == "$bt" ]]; then i=$((i + 1)); fi
-            out+=" "; continue
-        fi
-        if [[ "$ch" == "$sq" ]]; then in_sq=1; i=$((i + 1)); continue; fi
-        if [[ "$ch" == "$dq" ]]; then in_dq=1; i=$((i + 1)); continue; fi
-        if (( interp_sp > 0 )) && [[ "$ch" == "$lb" ]]; then
-            interp_brace[interp_sp]=$((interp_brace[interp_sp] + 1)); out+="$ch"; i=$((i + 1)); continue
-        fi
-        if (( interp_sp > 0 )) && [[ "$ch" == "$rb" ]]; then
-            interp_brace[interp_sp]=$((interp_brace[interp_sp] - 1))
-            if (( interp_brace[interp_sp] == 0 )); then
-                qch="${interp_q[$interp_sp]}"; interp_sp=$((interp_sp - 1))
-                if [[ "$qch" == "'" ]]; then in_sq=1; else in_dq=1; fi
-                out+=" "; i=$((i + 1)); continue
-            fi
-            out+="$ch"; i=$((i + 1)); continue
-        fi
-        out+="$ch"; i=$((i + 1))
-    done
-    _zw_strip_out="$out"
-}
-_zw_extract_recv_type() {
-    local s="$1" tok
-    local -a toks=()
-    while [[ "$s" == "("* ]]; do s="${s:1}"; done
-    while [[ "$s" == *")" ]]; do s="${s%?}"; done
-    zw_trim_blank "$s"; s="$_zw_trimmed"
-    IFS=$' \t' read -r -a toks <<< "$s"
-    if (( ${#toks[@]} >= 2 )); then
-        tok="${toks[${#toks[@]}-1]}"
-        while [[ "$tok" == "&"* || "$tok" == "*"* ]]; do tok="${tok:1}"; done
-        tok="${tok##*.}"
-        _zw_ret="$tok"
-    else
-        _zw_ret=""
-    fi
-}
-_zw_record_typed_var() {
-    local mod="$1" fn="$2" vname="$3" tname="$4"
-    while [[ "$tname" == "&"* || "$tname" == "*"* ]]; do tname="${tname:1}"; done
-    tname="${tname##*.}"
-    if [[ -n "$vname" && "$tname" =~ ^[A-Z][A-Za-z0-9_]*$ ]]; then
-        var_type["${mod}${sep}${fn}${sep}${vname}"]="$tname"
-    fi
-}
-_zw_record_fn_ret() {
-    local mod="$1" fname="$2" tail="$3"
-    local i idx=-1 rt ws
-    [[ "$tail" =~ \)[[:space:]]+ ]] || return 0
-    if [[ "$tail" == *"{"* ]]; then tail="${tail%%"{"*}"; fi
-    ws="${tail##*[![:space:]]}"; tail="${tail%"$ws"}"
-    for ((i = ${#tail} - 1; i >= 0; i--)); do
-        if [[ "${tail:i:1}" == ")" ]]; then idx=$i; break; fi
-    done
-    if (( idx < 0 )); then return 0; fi
-    tail="${tail:idx+1}"
-    while [[ "$tail" == " "* || "$tail" == $'\t'* || "$tail" == "!"* ]]; do tail="${tail:1}"; done
-    while [[ "$tail" == *" " || "$tail" == *$'\t' ]]; do tail="${tail%?}"; done
-    if [[ -z "$tail" || "$tail" == "("* || "$tail" == "[]"* ]]; then return 0; fi
-    while [[ "$tail" == "&"* || "$tail" == "*"* || "$tail" == "?"* ]]; do tail="${tail:1}"; done
-    rt="${tail%%[[:blank:]]*}"; rt="${rt##*.}"
-    if [[ -n "$fname" && "$rt" =~ ^[A-Z][A-Za-z0-9_]*$ ]]; then
-        fn_ret["${mod}${sep}${fname}"]="$rt"
-    fi
-}
-_zw_resolve_chain_type() {
-    local mod="$1" fn="$2" chain="$3" rdepth="$4"
-    local -a parts=()
-    local np pi cur_t fkey
-    _zw_ret=""
-    if (( rdepth > 6 )) || [[ -z "$chain" ]]; then return 0; fi
-    IFS='.' read -r -a parts <<< "$chain"
-    np=${#parts[@]}
-    if (( np == 0 )); then return 0; fi
-    _zw_resolve_var_type "$mod" "$fn" "${parts[0]}" $((rdepth + 1))
-    cur_t="$_zw_ret"
-    if [[ -z "$cur_t" ]]; then return 0; fi
-    for ((pi = 1; pi < np; pi++)); do
-        fkey="${cur_t}${sep}${parts[pi]}"
-        if [[ -z "${struct_field_type[$fkey]+x}" ]]; then _zw_ret=""; return 0; fi
-        cur_t="${struct_field_type[$fkey]}"
-    done
-    _zw_ret="$cur_t"
-    return 0
-}
-_zw_resolve_var_type() {
-    local mod="$1" fn="$2" vname="$3" rdepth="$4"
-    local key call_rhs cmod cfn
-    _zw_ret=""
-    if (( rdepth > 6 )) || [[ -z "$vname" ]]; then return 0; fi
-    key="${mod}${sep}${fn}${sep}${vname}"
-    if [[ -n "${var_type[$key]+x}" ]]; then _zw_ret="${var_type[$key]}"; return 0; fi
-    if [[ -n "${var_ret_call[$key]+x}" ]]; then
-        call_rhs="${var_ret_call[$key]}"
-        if [[ "$call_rhs" == *.* ]]; then
-            cmod="${call_rhs%%.*}"; cfn="${call_rhs#*.}"
-            if [[ -n "${fn_ret["${cmod}${sep}${cfn}"]+x}" ]]; then _zw_ret="${fn_ret["${cmod}${sep}${cfn}"]}"; return 0; fi
-            if [[ -n "${import_alias["${mod}${sep}${cmod}"]+x}" ]]; then
-                cmod="${import_alias["${mod}${sep}${cmod}"]}"
-                if [[ -n "${fn_ret["${cmod}${sep}${cfn}"]+x}" ]]; then _zw_ret="${fn_ret["${cmod}${sep}${cfn}"]}"; return 0; fi
-            fi
-        else
-            if [[ -n "${fn_ret["${mod}${sep}${call_rhs}"]+x}" ]]; then _zw_ret="${fn_ret["${mod}${sep}${call_rhs}"]}"; return 0; fi
-        fi
-    fi
-    if [[ -n "${var_alias[$key]+x}" ]]; then
-        _zw_resolve_chain_type "$mod" "$fn" "${var_alias[$key]}" $((rdepth + 1))
-        return 0
-    fi
-    return 0
-}
+# shellcheck source=scripts/lib/zero_unwired_helpers.sh
+source "${SCRIPT_DIR}/lib/zero_unwired_helpers.sh"
 scan_repo_pub_fn_unwired() {
     local scan_src_dir="$1"
     local out_file="$2"
@@ -492,14 +126,31 @@ scan_repo_pub_fn_unwired() {
         [[ "${f##*/}" == *_test.v ]] && continue
         _files+=("$f")
     done
-    if (( ${#_files[@]} == 0 )); then : > "$out_file"; return 0; fi
+    if (( ${#_files[@]} == 0 )); then
+        : > "$out_file"
+        return 0
+    fi
     for f in "${_files[@]}"; do
         rel="$f"
         if [[ "$rel" == "$scan_src_dir/"* ]]; then rel="${rel#"$scan_src_dir"/}"; fi
-        if [[ "$rel" == */* ]]; then mod="${rel%%/*}"; else mod="__root__"; fi
+        if [[ "$rel" == */* ]]; then
+            mod="${rel%%/*}"
+        else
+            mod="__root__"
+        fi
         cur_mod="$mod"
-        in_block=0; in_sq=0; in_dq=0; interp_sp=0; interp_q=(); interp_brace=()
-        depth=0; cur_fn=""; cur_recv=""; cur_struct=""; cur_iface=""; FNR=0
+        in_block=0
+        in_sq=0
+        in_dq=0
+        interp_sp=0
+        interp_q=()
+        interp_brace=()
+        depth=0
+        cur_fn=""
+        cur_recv=""
+        cur_struct=""
+        cur_iface=""
+        FNR=0
         while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
             FNR=$((FNR + 1))
             _zw_strip "$raw_line"; line="$_zw_strip_out"
@@ -586,7 +237,12 @@ scan_repo_pub_fn_unwired() {
                     local before="${sig_full%%"$rm"*}"
                     if [[ "$before" =~ $re_pubfn_only ]]; then recv_raw="$rm"; fi
                 fi
-                if [[ -n "$recv_raw" ]]; then _zw_extract_recv_type "$recv_raw"; recv_type="$_zw_ret"; else recv_type=""; fi
+                if [[ -n "$recv_raw" ]]; then
+                    _zw_extract_recv_type "$recv_raw"
+                    recv_type="$_zw_ret"
+                else
+                    recv_type=""
+                fi
                 tmp="$sig_full"
                 if [[ "$tmp" =~ $re_fn_pre ]]; then tmp="${tmp:${#BASH_REMATCH[0]}}"; fi
                 if [[ "$tmp" == *"(" ]]; then tmp="${tmp%?}"; fi
@@ -624,7 +280,11 @@ scan_repo_pub_fn_unwired() {
                 if [[ -n "$recv_type" ]]; then recv_has_m["${cur_mod}${sep}${recv_type}${sep}${tmp}"]=1; fi
                 if [[ "$tmp" != C.* && "$tmp" != "main" && "$tmp" != "str" && "$tmp" != "free" && "$tmp" != "clone" && "$tmp" != "init" ]]; then
                     ndefs=$((ndefs + 1))
-                    def_fn[ndefs]="$tmp"; def_mod[ndefs]="$cur_mod"; def_recv[ndefs]="$recv_type"; def_pub[ndefs]="$is_pub"; def_loc[ndefs]="${rel}:${FNR}"
+                    def_fn[ndefs]="$tmp"
+                    def_mod[ndefs]="$cur_mod"
+                    def_recv[ndefs]="$recv_type"
+                    def_pub[ndefs]="$is_pub"
+                    def_loc[ndefs]="${rel}:${FNR}"
                 fi
             fi
             if (( depth > 0 )) && [[ -n "$cur_fn" ]]; then
@@ -672,7 +332,12 @@ scan_repo_pub_fn_unwired() {
                             lit_seg="${pre##*.}"; lit_qt="$lit_seg"
                         fi
                         n_mcalls=$((n_mcalls + 1))
-                        mc_mod[n_mcalls]="$cur_mod"; mc_fn[n_mcalls]="$cname"; mc_qual[n_mcalls]=""; mc_chain[n_mcalls]=""; mc_cfn[n_mcalls]="$cur_fn"; mc_qtype[n_mcalls]="$lit_qt"
+                        mc_mod[n_mcalls]="$cur_mod"
+                        mc_fn[n_mcalls]="$cname"
+                        mc_qual[n_mcalls]=""
+                        mc_chain[n_mcalls]=""
+                        mc_cfn[n_mcalls]="$cur_fn"
+                        mc_qtype[n_mcalls]="$lit_qt"
                     elif [[ "$cp" =~ ([a-zA-Z0-9_]+\.)+[a-zA-Z0-9_]+$ ]]; then
                         local full_c="${BASH_REMATCH[0]}" chain_s qual qtype=""
                         chain_s="${full_c%.*}"; cname="${full_c##*.}"
@@ -681,7 +346,12 @@ scan_repo_pub_fn_unwired() {
                         if [[ -n "${var_type["${cur_mod}${sep}${cur_fn}${sep}${qual}"]+x}" ]]; then qtype="${var_type["${cur_mod}${sep}${cur_fn}${sep}${qual}"]}"; fi
                         if [[ "$cname" == "$cur_fn" && -n "$cur_recv" && "$qtype" == "$cur_recv" ]]; then continue; fi
                         n_mcalls=$((n_mcalls + 1))
-                        mc_mod[n_mcalls]="$cur_mod"; mc_fn[n_mcalls]="$cname"; mc_qual[n_mcalls]="$qual"; mc_chain[n_mcalls]="$chain_s"; mc_cfn[n_mcalls]="$cur_fn"; mc_qtype[n_mcalls]="$qtype"
+                        mc_mod[n_mcalls]="$cur_mod"
+                        mc_fn[n_mcalls]="$cname"
+                        mc_qual[n_mcalls]="$qual"
+                        mc_chain[n_mcalls]="$chain_s"
+                        mc_cfn[n_mcalls]="$cur_fn"
+                        mc_qtype[n_mcalls]="$qtype"
                     elif [[ "$cp" =~ [a-zA-Z0-9_]+$ ]]; then
                         cname="${BASH_REMATCH[0]}"
                         if [[ "$cname" == "$cur_fn" && -z "$cur_recv" ]]; then continue; fi
@@ -706,7 +376,13 @@ scan_repo_pub_fn_unwired() {
             zw_count_char "$line" '{'; o_b=$_zw_char_count
             zw_count_char "$line" '}'; c_b=$_zw_char_count
             depth=$((depth + o_b - c_b))
-            if (( depth <= 0 )); then depth=0; cur_fn=""; cur_recv=""; cur_struct=""; cur_iface=""; fi
+            if (( depth <= 0 )); then
+                depth=0
+                cur_fn=""
+                cur_recv=""
+                cur_struct=""
+                cur_iface=""
+            fi
         done < "$f"
     done
     local i ci ii mi j nm_i sat live dm dr dp fn m_mod m_name m_qual m_qt cm
@@ -732,7 +408,11 @@ scan_repo_pub_fn_unwired() {
         fi
     done
     for ((i = 1; i <= ndefs; i++)); do
-        fn="${def_fn[i]}"; dm="${def_mod[i]}"; dr="${def_recv[i]}"; dp="${def_pub[i]}"; live=0
+        fn="${def_fn[i]}"
+        dm="${def_mod[i]}"
+        dr="${def_recv[i]}"
+        dp="${def_pub[i]}"
+        live=0
         if [[ -n "$dr" ]]; then
             if [[ -n "${typed_m_mod_hit["${dm}${sep}${dr}${sep}${fn}"]+x}" ]]; then live=1
             elif (( dp )) && [[ -n "${typed_m_hit["${dr}${sep}${fn}"]+x}" ]]; then live=1
@@ -742,7 +422,10 @@ scan_repo_pub_fn_unwired() {
                 IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                 for cm in "${mlist[@]}"; do
                     [[ -z "$cm" || "$cm" == "$dm" ]] && continue
-                    if [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then live=1; break; fi
+                    if [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then
+                        live=1
+                        break
+                    fi
                 done
             fi
             if (( ! live )) && [[ -n "${mod_refs["${dm}${sep}${fn}"]+x}" ]]; then live=1; fi
@@ -750,21 +433,36 @@ scan_repo_pub_fn_unwired() {
                 for ((ii = 1; ii <= n_ifaces; ii++)); do
                     local ik="${iface_keys[ii]}" im="${iface_mod[${iface_keys[ii]}]}" ip="${iface_pub[${iface_keys[ii]}]}" in_n="${iface_name[${iface_keys[ii]}]}"
                     if [[ -z "${iface_has_m["${ik}${sep}${fn}"]+x}" ]]; then continue; fi
-                    if [[ "$dm" != "$im" ]] && { (( ! ip )) || [[ -z "${mod_imports["${dm}${sep}${im}"]+x}" ]]; }; then continue; fi
+                    if [[ "$dm" != "$im" ]] && { (( ! ip )) || [[ -z "${mod_imports["${dm}${sep}${im}"]+x}" ]]; }; then
+                        continue
+                    fi
                     local -a im_list=()
                     IFS=' ' read -r -a im_list <<< "${iface_methods[$ik]-}"
                     nm_i=${#im_list[@]}
-                    if (( nm_i == 0 )); then sat=0; else sat=1; fi
+                    if (( nm_i == 0 )); then
+                        sat=0
+                    else
+                        sat=1
+                    fi
                     for ((mi = 0; mi < nm_i; mi++)); do
-                        if [[ -z "${recv_has_m["${dm}${sep}${dr}${sep}${im_list[mi]}"]+x}" ]]; then sat=0; break; fi
+                    if [[ -z "${recv_has_m["${dm}${sep}${dr}${sep}${im_list[mi]}"]+x}" ]]; then
+                        sat=0
+                        break
+                    fi
                     done
                     if (( ! sat )); then continue; fi
-                    if [[ -n "${typed_m_hit["${in_n}${sep}${fn}"]+x}" || -n "${untyped_m_mod_hit["${im}${sep}${fn}"]+x}" ]]; then live=1; break; fi
+                    if [[ -n "${typed_m_hit["${in_n}${sep}${fn}"]+x}" || -n "${untyped_m_mod_hit["${im}${sep}${fn}"]+x}" ]]; then
+                        live=1
+                        break
+                    fi
                     if (( ip )) && [[ -n "${untyped_m_fn_mods[$fn]+x}" ]]; then
                         local -a mlist=()
                         IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                         for cm in "${mlist[@]}"; do
-                            if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${im}"]+x}" ]]; then live=1; break; fi
+                            if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${im}"]+x}" ]]; then
+                                live=1
+                                break
+                            fi
                         done
                         if (( live )); then break; fi
                     fi
@@ -779,14 +477,20 @@ scan_repo_pub_fn_unwired() {
                     local -a mlist=()
                     IFS=' ' read -r -a mlist <<< "${free_fn_mods[$fn]}"
                     for cm in "${mlist[@]}"; do
-                        if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then live=1; break; fi
+                        if [[ -n "$cm" && -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]]; then
+                            live=1
+                            break
+                        fi
                     done
                 fi
                 if (( ! live )) && [[ -n "${untyped_m_fn_mods[$fn]+x}" ]]; then
                     local -a mlist=()
                     IFS=' ' read -r -a mlist <<< "${untyped_m_fn_mods[$fn]}"
                     for cm in "${mlist[@]}"; do
-                        if [[ -n "$cm" ]] && { [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]] || [[ -n "${untyped_m_qual_hit["${cm}${sep}${dm}${sep}${fn}"]+x}" ]]; }; then live=1; break; fi
+                        if [[ -n "$cm" ]] && { [[ -n "${mod_imports["${cm}${sep}${dm}"]+x}" ]] || [[ -n "${untyped_m_qual_hit["${cm}${sep}${dm}${sep}${fn}"]+x}" ]]; }; then
+                            live=1
+                            break
+                        fi
                     done
                 fi
             fi
@@ -797,7 +501,11 @@ scan_repo_pub_fn_unwired() {
     : > "$out_file"
     local prev_out="" first_out=1 _l
     for _l in "${results[@]}"; do
-        if (( first_out )) || [[ "$_l" != "$prev_out" ]]; then printf '%s\n' "$_l" >> "$out_file"; prev_out="$_l"; first_out=0; fi
+        if (( first_out )) || [[ "$_l" != "$prev_out" ]]; then
+            printf '%s\n' "$_l" >> "$out_file"
+            prev_out="$_l"
+            first_out=0
+        fi
     done
 }
 check_module_test_coverage() {
@@ -825,7 +533,10 @@ fn bad_step() {
 }
 EOF
     ARM1_HITS="$(check_empty_struct_dispatch "${ST_DIR}/arm1")"
-    if [[ -z "${ARM1_HITS}" ]]; then echo "SELF-TEST FAIL: empty-struct dispatch watchdog did not fire RED on sabotaged input" &>2; exit 1; fi
+    if [[ -z "${ARM1_HITS}" ]]; then
+        echo "SELF-TEST FAIL: empty-struct dispatch watchdog did not fire RED on sabotaged input" >&2
+        exit 1
+    fi
     # Sabotage Arm 2: write-only HostKvStreamPool (put_page without get_page*)
     cat > "${ST_DIR}/arm2/bad_kv.v" <<'EOF'
 module kv
@@ -834,7 +545,10 @@ fn bad_cache() {
 }
 EOF
     ARM2_HITS="$(check_host_kv_write_only "${ST_DIR}/arm2")"
-    if [[ -z "${ARM2_HITS}" ]]; then echo "SELF-TEST FAIL: HostKvStreamPool write-only watchdog did not fire RED on sabotaged input" &>2; exit 1; fi
+    if [[ -z "${ARM2_HITS}" ]]; then
+        echo "SELF-TEST FAIL: HostKvStreamPool write-only watchdog did not fire RED on sabotaged input" >&2
+        exit 1
+    fi
     # Sabotage Arm 3 (Check 6): test-only wired model entrypoint (no production caller)
     mkdir -p "${ST_DIR}/arm3/src/model"
     cat > "${ST_DIR}/arm3/src/model/_sabotage_testonly_wire.v" <<'EOF'
@@ -850,9 +564,15 @@ fn test_sabotage_only_caller() {
 EOF
     ARM3_EPS="${TMP_DIR}/arm3_eps.txt"
     extract_model_entrypoints "${ST_DIR}/arm3/src" > "${ARM3_EPS}"
-    if [[ ! -s "${ARM3_EPS}" ]]; then echo "SELF-TEST FAIL: Check 6 extractor found 0 model entrypoints on Arm 3 sabotage input" &>2; exit 1; fi
+    if [[ ! -s "${ARM3_EPS}" ]]; then
+        echo "SELF-TEST FAIL: Check 6 extractor found 0 model entrypoints on Arm 3 sabotage input" >&2
+        exit 1
+    fi
     ARM3_UNWIRED="$(check_model_entrypoints_unwired "${ST_DIR}/arm3/src" "${ARM3_EPS}")"
-    if [[ -z "${ARM3_UNWIRED}" ]]; then echo "SELF-TEST FAIL: Check 6 (production-only model reachability) did not fire RED on test-only wired sabotage" &>2; exit 1; fi
+    if [[ -z "${ARM3_UNWIRED}" ]]; then
+        echo "SELF-TEST FAIL: Check 6 (production-only model reachability) did not fire RED on test-only wired sabotage" >&2
+        exit 1
+    fi
     # Positive Control (GREEN): populated struct + read/write HostKvStreamPool + prod-wired model entrypoint
     mkdir -p "${ST_DIR}/green/src/model"
     cat > "${ST_DIR}/green/good.v" <<'EOF'
@@ -879,7 +599,10 @@ EOF
     GREEN3_EPS="${TMP_DIR}/green3_eps.txt"
     extract_model_entrypoints "${ST_DIR}/green/src" > "${GREEN3_EPS}"
     GREEN3_UNWIRED="$(check_model_entrypoints_unwired "${ST_DIR}/green/src" "${GREEN3_EPS}")"
-    if [[ -n "${GREEN1_HITS}" || -n "${GREEN2_HITS}" || ! -s "${GREEN3_EPS}" || -n "${GREEN3_UNWIRED}" ]]; then echo "SELF-TEST FAIL: watchdog false-positive on clean positive control" &>2; exit 1; fi
+    if [[ -n "${GREEN1_HITS}" || -n "${GREEN2_HITS}" || ! -s "${GREEN3_EPS}" || -n "${GREEN3_UNWIRED}" ]]; then
+        echo "SELF-TEST FAIL: watchdog false-positive on clean positive control" >&2
+        exit 1
+    fi
     # Sabotage Arm 4 (Check 7): contradictory DFlash2/replay/tool-delta gate
     mkdir -p "${ST_DIR}/arm4/src/model" "${ST_DIR}/arm4/src/scheduler" "${ST_DIR}/arm4/src/server"
     cat > "${ST_DIR}/arm4/src/model/qwen4_forward.v" <<'EOF'
@@ -889,7 +612,10 @@ EOF
 if cfg.suffix_replay_enabled && j.bandit.streak >= rcfg.gate_rounds {
 EOF
     ARM4_HITS="$(check_contradictory_gates "${ST_DIR}/arm4/src")"
-    if [[ -z "${ARM4_HITS}" ]]; then echo "SELF-TEST FAIL: Check 7 (contradictory gate watchdog) did not fire RED on sabotage input" &>2; exit 1; fi
+    if [[ -z "${ARM4_HITS}" ]]; then
+        echo "SELF-TEST FAIL: Check 7 (contradictory gate watchdog) did not fire RED on sabotage input" >&2
+        exit 1
+    fi
     # Sabotage Arm 5 (Check 8): dead pub fn in module
     mkdir -p "${ST_DIR}/arm5/src/demo"
     cat > "${ST_DIR}/arm5/src/demo/dead.v" <<'EOF'
@@ -898,7 +624,10 @@ pub fn completely_unwired_dead_fn() int { return 42 }
 EOF
     ARM5_OUT="${TMP_DIR}/arm5_unwired.txt"
     scan_repo_pub_fn_unwired "${ST_DIR}/arm5/src" "${ARM5_OUT}"
-    if [[ ! -s "${ARM5_OUT}" ]]; then echo "SELF-TEST FAIL: Check 8 (whole-repo pub fn dead-code scanner) did not fire RED on sabotage input" &>2; exit 1; fi
+    if [[ ! -s "${ARM5_OUT}" ]]; then
+        echo "SELF-TEST FAIL: Check 8 (whole-repo pub fn dead-code scanner) did not fire RED on sabotage input" >&2
+        exit 1
+    fi
     # Sabotage Arm 6 (Check 9): src/*/ module with 0 *_test.v files
     mkdir -p "${ST_DIR}/arm6/src/notest"
     cat > "${ST_DIR}/arm6/src/notest/foo.v" <<'EOF'
@@ -906,7 +635,10 @@ module notest
 pub fn foo() int { return 1 }
 EOF
     ARM6_HITS="$(check_module_test_coverage "${ST_DIR}/arm6/src")"
-    if [[ -z "${ARM6_HITS}" ]]; then echo "SELF-TEST FAIL: Check 9 (module test coverage watchdog) did not fire RED on 0-test module" &>2; exit 1; fi
+    if [[ -z "${ARM6_HITS}" ]]; then
+        echo "SELF-TEST FAIL: Check 9 (module test coverage watchdog) did not fire RED on 0-test module" >&2
+        exit 1
+    fi
     # Sabotage Arm 7 (Check 8): dead private fn in module (0 non-test callers)
     mkdir -p "${ST_DIR}/arm7/src/demo"
     cat > "${ST_DIR}/arm7/src/demo/dead_priv.v" <<'EOF'
@@ -915,7 +647,10 @@ fn completely_unwired_private_fn() int { return 7 }
 EOF
     ARM7_OUT="${TMP_DIR}/arm7_unwired.txt"
     scan_repo_pub_fn_unwired "${ST_DIR}/arm7/src" "${ARM7_OUT}"
-    if [[ ! -s "${ARM7_OUT}" ]]; then echo "SELF-TEST FAIL: Check 8 (whole-repo fn dead-code scanner) did not fire RED on dead private fn sabotage" &>2; exit 1; fi
+    if [[ ! -s "${ARM7_OUT}" ]]; then
+        echo "SELF-TEST FAIL: Check 8 (whole-repo fn dead-code scanner) did not fire RED on dead private fn sabotage" >&2
+        exit 1
+    fi
     # Sabotage Arm 8 (Check 8 anti-evasion): error-string / comment mentions must NOT mask unwired fn
     mkdir -p "${ST_DIR}/arm8/src/demo"
     cat > "${ST_DIR}/arm8/src/demo/masked_by_strings.v" <<'EOF'
@@ -934,9 +669,18 @@ pub fn caller() int {
 EOF
     ARM8_OUT="${TMP_DIR}/arm8_unwired.txt"
     scan_repo_pub_fn_unwired "${ST_DIR}/arm8/src" "${ARM8_OUT}"
-    if ! zw_file_span "${ARM8_OUT}" $'\tstore_residual_unwired\t'; then echo "SELF-TEST FAIL: Arm 8 double-quoted string masked unwired fn store_residual_unwired" &>2; exit 1; fi
-    if ! zw_file_span "${ARM8_OUT}" $'\tlog_only_single_quoted\t'; then echo "SELF-TEST FAIL: Arm 8 single-quoted string/block comment masked unwired fn log_only_single_quoted" &>2; exit 1; fi
-    if zw_file_span "${ARM8_OUT}" $'\treal_called_helper\t'; then echo "SELF-TEST FAIL: Arm 8 false-positive flagged real called fn real_called_helper" &>2; exit 1; fi
+    if ! zw_file_span "${ARM8_OUT}" $'\tstore_residual_unwired\t'; then
+        echo "SELF-TEST FAIL: Arm 8 double-quoted string masked unwired fn store_residual_unwired" >&2
+        exit 1
+    fi
+    if ! zw_file_span "${ARM8_OUT}" $'\tlog_only_single_quoted\t'; then
+        echo "SELF-TEST FAIL: Arm 8 single-quoted string/block comment masked unwired fn log_only_single_quoted" >&2
+        exit 1
+    fi
+    if zw_file_span "${ARM8_OUT}" $'\treal_called_helper\t'; then
+        echo "SELF-TEST FAIL: Arm 8 false-positive flagged real called fn real_called_helper" >&2
+        exit 1
+    fi
     # Sabotage Arm 9 (Check 8 parser accuracy): V backtick rune literals & ${...} interpolation
     mkdir -p "${ST_DIR}/arm9/src/demo"
     cat > "${ST_DIR}/arm9/src/demo/runes_and_interp.v" <<'EOF'
@@ -963,7 +707,10 @@ EOF
             exit 1
         fi
     done
-    if ! zw_file_span "${ARM9_OUT}" $'\tplain_str_unwired\t'; then echo "SELF-TEST FAIL: Arm 9 plain string masked unwired fn plain_str_unwired" &>2; exit 1; fi
+    if ! zw_file_span "${ARM9_OUT}" $'\tplain_str_unwired\t'; then
+        echo "SELF-TEST FAIL: Arm 9 plain string masked unwired fn plain_str_unwired" >&2
+        exit 1
+    fi
     # Sabotage Arm 10 (Check 8 anti-evasion): self-recursive dead fn must NOT evade <=1
     mkdir -p "${ST_DIR}/arm10/src/demo"
     cat > "${ST_DIR}/arm10/src/demo/self_rec.v" <<'EOF'
@@ -975,7 +722,10 @@ pub fn dead_self_recursive(n int) int {
 EOF
     ARM10_OUT="${TMP_DIR}/arm10_unwired.txt"
     scan_repo_pub_fn_unwired "${ST_DIR}/arm10/src" "${ARM10_OUT}"
-    if ! zw_file_span "${ARM10_OUT}" $'\tdead_self_recursive\t'; then echo "SELF-TEST FAIL: Arm 10 self-recursive dead fn evaded dead-code scanner" &>2; exit 1; fi
+    if ! zw_file_span "${ARM10_OUT}" $'\tdead_self_recursive\t'; then
+        echo "SELF-TEST FAIL: Arm 10 self-recursive dead fn evaded dead-code scanner" >&2
+        exit 1
+    fi
     # Sabotage Arm 11 (Check 8 scoping): same-name method on unrelated receiver/module must NOT mask dead method
     mkdir -p "${ST_DIR}/arm11/src/alpha" "${ST_DIR}/arm11/src/beta"
     cat > "${ST_DIR}/arm11/src/alpha/alpha.v" <<'EOF'
@@ -999,7 +749,10 @@ EOF
         cat "${ARM11_OUT}" >&2
         exit 1
     fi
-    if zw_file_line_prefix "${ARM11_OUT}" $'beta\tshared_reset\t'; then echo "SELF-TEST FAIL: Arm 11 false-positive flagged live Beta.shared_reset" &>2; exit 1; fi
+    if zw_file_line_prefix "${ARM11_OUT}" $'beta\tshared_reset\t'; then
+        echo "SELF-TEST FAIL: Arm 11 false-positive flagged live Beta.shared_reset" >&2
+        exit 1
+    fi
     # Sabotage Arm 12 (4d): comment-split and multi-line cudaMallocManaged
     mkdir -p "${ST_DIR}/arm12/cuda"
     cat > "${ST_DIR}/arm12/cuda/bad_managed.cu" <<'EOF'
@@ -1013,7 +766,10 @@ void ok_comment() {
 }
 EOF
     ARM12_HITS="$(check_cuda_malloc_managed "${ST_DIR}/arm12/cuda")"
-    if [[ -z "${ARM12_HITS}" ]]; then echo "SELF-TEST FAIL: Arm 12 comment-split/multi-line cudaMallocManaged watchdog did not fire RED" &>2; exit 1; fi
+    if [[ -z "${ARM12_HITS}" ]]; then
+        echo "SELF-TEST FAIL: Arm 12 comment-split/multi-line cudaMallocManaged watchdog did not fire RED" >&2
+        exit 1
+    fi
     echo "=== check_zero_unwired.sh --self-test ==="
     echo "  [PASS] Arm 1 (empty-struct dispatch sabotage): RED fired as expected"
     echo "  [PASS] Arm 2 (HostKvStreamPool write-only sabotage): RED fired as expected"
@@ -1050,13 +806,22 @@ fi
 
 ZW_CACHE_HASH=""
 if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-    ZW_SELF_HASH="$(gate_cache_hash_files "${REPO_ROOT}" \
-        "scripts/check_zero_unwired.sh" \
-        "scripts/lib/zero_unwired_cuda_managed_scan.sh" \
-        "scripts/lib/ensure_gate_scan.sh" \
-        "scripts/lib/gate_cache.sh" \
-        "scripts/wiring_ratchet.baseline" \
-        "${ES_GATE_SCAN}")" || ZW_SELF_HASH=""
+    ZW_SELF_HASH="$(
+        {
+            if declare -F gate_cache_emit_sh_source_closure_nul >/dev/null 2>&1; then
+                gate_cache_emit_sh_source_closure_nul "${REPO_ROOT}" "scripts/check_zero_unwired.sh"
+            else
+                printf '%s\0' \
+                    "scripts/check_zero_unwired.sh" \
+                    "scripts/lib/zero_unwired_cuda_managed_scan.sh" \
+                    "scripts/lib/ensure_gate_scan.sh" \
+                    "scripts/lib/gate_cache.sh" \
+                    "scripts/lib/cpu_budget.sh"
+            fi
+            [[ -f "${REPO_ROOT}/scripts/gates/knob_runtime_manifest.txt" ]] && printf '%s\0' "scripts/gates/knob_runtime_manifest.txt"
+            [[ -f "${ES_GATE_SCAN}" ]] && printf '%s\0' "${ES_GATE_SCAN}"
+        } | gate_cache_hash_nul_stdin "${REPO_ROOT}" "zero_unwired_self_v1"
+    )" || ZW_SELF_HASH=""
     if [[ -n "${ZW_SELF_HASH}" ]]; then
         ZW_CACHE_HASH="$(
             (
@@ -1064,7 +829,7 @@ if [[ -z "${LIVE_COVERAGE_URL}" && -f "${REPO_ROOT}/scripts/lib/gate_cache.sh" ]
                 find kernels/include -type f -name '*.h' -print0
                 find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.c' -o -name '*.h' \) -print0
                 find src -type f -name '*.v' -print0
-                find scripts -type f -name '*.sh' -print0
+                find scripts -maxdepth 1 -type f -name '*.sh' -print0
                 find src kernels scripts tests -type f -name '*.py' -print0
             ) | gate_cache_hash_nul_stdin "${REPO_ROOT}" "zero_unwired:${ZW_SELF_HASH}:ro=${REPORT_ONLY}:j=${JSON_OUT}"
         )" || ZW_CACHE_HASH=""
@@ -1119,7 +884,11 @@ run_runtime_config_knob_verification() {
     [[ -x "${v_dir}/thirdparty/tcc/tcc.exe" ]] && cc_mode="tcc"
 
     local cache_base="/tmp"
-    if [[ -w /dev/shm ]]; then cache_base="/dev/shm"; elif [[ -n "${TMPDIR:-}" ]]; then cache_base="${TMPDIR}"; fi
+    if [[ -w /dev/shm ]]; then
+        cache_base="/dev/shm"
+    elif [[ -n "${TMPDIR:-}" ]]; then
+        cache_base="${TMPDIR}"
+    fi
     local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
     local receipt_dir="${work_tmp}/knob_receipts"
     local run_out="${work_tmp}/knob_run.out"
@@ -1127,28 +896,110 @@ run_runtime_config_knob_verification() {
     mkdir -p "${vcache}" "${receipt_dir}" "${work_tmp}/knob_logs"
 
     local list_file="${work_tmp}/knob_suites.list"
-    printf '%s\n' "${suites[@]}" > "${list_file}"
     local runner_bin="${repo_root}/build/bin/es_test_runner"
+    local knob_jobs=""
+    knob_jobs="$(esv_max_cpu_jobs)"
+    local suite_cache_root="${repo_root}/.v3cache/gate_receipts"
+    local knob_shared_dir="" knob_shared_h="" reused_srv=0
+    local -a run_suites=("${suites[@]}")
+    if [[ -f "${repo_root}/src/server/runtime_knob_wiring_test.v" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        local ks_base="" v_real_ks="" v_dig_ks="ABSENT" r_dig_ks="ABSENT" ks_meta=""
+        ks_base="$(gate_cache_hash_files "${repo_root}" "scripts/gates/knob_runtime_manifest.txt")" || ks_base=""
+        if [[ -n "${ks_base}" ]]; then
+            v_real_ks="$(readlink -f "${v_bin}" 2>/dev/null || printf '%s' "${v_bin}")"
+            if [[ -f "${v_real_ks}" ]]; then
+                local _vd=""
+                _vd="$(sha256sum "${v_real_ks}" 2>/dev/null)" || _vd=""
+                v_dig_ks="${_vd%% *}"
+                [[ -z "${v_dig_ks}" ]] && v_dig_ks="ABSENT"
+            fi
+            if [[ -f "${runner_bin}" ]]; then
+                local _rd=""
+                _rd="$(sha256sum "${runner_bin}" 2>/dev/null)" || _rd=""
+                r_dig_ks="${_rd%% *}"
+                [[ -z "${r_dig_ks}" ]] && r_dig_ks="ABSENT"
+            fi
+            ks_meta="$(printf '%s:v=%s:runner=%s\n' "${ks_base}" "${v_dig_ks}" "${r_dig_ks}" | sha256sum)" || ks_meta=""
+            ks_meta="${ks_meta%% *}"
+            if [[ -n "${ks_meta}" ]]; then
+                knob_shared_h="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "src/server/runtime_knob_wiring_test.v" \
+                    | gate_cache_hash_nul_stdin "${repo_root}" "rbg_knob_shared_v1:${ks_meta}:${cc_mode}" 2>/dev/null || printf '')"
+                [[ -n "${knob_shared_h}" ]] && knob_shared_dir="${suite_cache_root}/rbg_knob_shared_${knob_shared_h}"
+            fi
+        fi
+    fi
+    if [[ -n "${knob_shared_dir}" ]] && command -v flock >/dev/null 2>&1; then
+        mkdir -p "${repo_root}/.v3cache"
+        exec 8>"${repo_root}/.v3cache/.rbg_knob_exec.lock"
+        ZW_KNOB_LOCK_HELD=1
+        if ! flock -w 30 8; then
+            echo "FAIL [runtime_config_knobs] timed out waiting 30s for .rbg_knob_exec.lock" >&2
+            return 1
+        fi
+    fi
+    if [[ -n "${knob_shared_dir}" && -f "${knob_shared_dir}/.verified" ]]; then
+        local _krf=""
+        for _krf in "${knob_shared_dir}"/*.receipt; do
+            [[ -f "${_krf}" ]] && cp -f "${_krf}" "${receipt_dir}/shared__$(basename "${_krf}")"
+        done
+        local -a filtered_suites=()
+        local _sf=""
+        for _sf in "${suites[@]}"; do
+            if [[ "${_sf}" != "src/server/runtime_knob_wiring_test.v" ]]; then
+                filtered_suites+=("${_sf}")
+            fi
+        done
+        run_suites=("${filtered_suites[@]}")
+        reused_srv=1
+    fi
     local rc=0
-    if [[ -x "${runner_bin}" ]]; then
-        set +e
-        ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" "${runner_bin}" \
-            --repo "${repo_root}" --mode cpu --list "${list_file}" \
-            --v-bin "${v_bin}" --vcache "${vcache}" --cache-dir "${repo_root}/.v3cache/test_bins" \
-            --work-tmp "${work_tmp}/knob_logs" --fail-fast "${work_tmp}/knob_ff" \
-            --jobs 4 --run-jobs 4 --cc-mode "${cc_mode}" --timeout 30 --slow-ms 5000 > "${run_out}" 2>&1
-        rc=$?
-        set -e
-    else
-        local -a cc_flags=()
-        [[ "${cc_mode}" == "tcc" ]] && cc_flags=(-cc tcc)
-        mkdir -p "${work_tmp}/knob_vtmp"
-        set +e
-        (cd "${repo_root}" && ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" \
-            VTMP="${work_tmp}/knob_vtmp" V3CACHE="${vcache}" VJOBS=4 \
-            "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${suites[@]}") > "${run_out}" 2>&1
-        rc=$?
-        set -e
+    if [[ "${#run_suites[@]}" -gt 0 ]]; then
+        printf '%s\n' "${run_suites[@]}" > "${list_file}"
+        if [[ -x "${runner_bin}" ]]; then
+            set +e
+            ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" "${runner_bin}" \
+                --repo "${repo_root}" --mode cpu --list "${list_file}" \
+                --v-bin "${v_bin}" --vcache "${vcache}" --cache-dir "${repo_root}/.v3cache/test_bins" \
+                --work-tmp "${work_tmp}/knob_logs" --fail-fast "${work_tmp}/knob_ff" \
+                --jobs "${knob_jobs}" --run-jobs "${knob_jobs}" --cc-mode "${cc_mode}" --timeout 30 --slow-ms 5000 > "${run_out}" 2>&1 8>&-
+            rc=$?
+            set -e
+        else
+            local -a cc_flags=()
+            [[ "${cc_mode}" == "tcc" ]] && cc_flags=(-cc tcc)
+            mkdir -p "${work_tmp}/knob_vtmp"
+            set +e
+            (cd "${repo_root}" && ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" \
+                VTMP="${work_tmp}/knob_vtmp" V3CACHE="${vcache}" VJOBS="${knob_jobs}" \
+                "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${run_suites[@]}") > "${run_out}" 2>&1 8>&-
+            rc=$?
+            set -e
+        fi
+    fi
+    if [[ "${rc}" -eq 0 && "${reused_srv}" -eq 0 && -n "${knob_shared_dir}" ]]; then
+        local ks_tmp="${knob_shared_dir}.tmp.$$"
+        rm -rf "${ks_tmp}"
+        mkdir -p "${ks_tmp}"
+        local _krf2=""
+        for _krf2 in "${receipt_dir}"/*.receipt; do
+            [[ -f "${_krf2}" ]] && cp -f "${_krf2}" "${ks_tmp}/$(basename "${_krf2}")"
+        done
+        printf 'ok\n' > "${ks_tmp}/.verified"
+        rm -rf "${knob_shared_dir}"
+        mkdir -p "${suite_cache_root}"
+        mv -f "${ks_tmp}" "${knob_shared_dir}"
+        local _old_ks=""
+        for _old_ks in "${suite_cache_root}/rbg_knob_shared_"*; do
+            [[ -d "${_old_ks}" ]] || continue
+            if [[ "${_old_ks}" != "${knob_shared_dir}" && "${_old_ks}" != *.tmp.* ]]; then
+                rm -rf "${_old_ks}"
+            fi
+        done
+    fi
+    if [[ "${ZW_KNOB_LOCK_HELD}" -eq 1 ]]; then
+        flock -u 8 2>/dev/null || :
+        exec 8>&- 2>/dev/null || :
+        ZW_KNOB_LOCK_HELD=0
     fi
     if [[ "${rc}" -ne 0 ]]; then
         echo "FAIL [runtime_config_knobs] runtime config/knob suites failed (rc=${rc})" >&2
@@ -1186,7 +1037,11 @@ run_runtime_config_knob_verification() {
 
 ZW_RC=0
 ZW_OUT="${TMP_DIR}/zw.out"
-if [[ -n "${ZW_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}"; then
+if [[ -n "${ZW_CACHE_HASH}" && "${JSON_OUT}" -eq 0 && -z "${LIVE_COVERAGE_URL}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_top" "${ZW_CACHE_HASH}"; then
+    exit 0
+fi
+if [[ -n "${ZW_CACHE_HASH}" ]] && gate_cache_try_hit "${REPO_ROOT}" "zero_unwired_gate" "${ZW_CACHE_HASH}" > "${ZW_OUT}"; then
+    cat "${ZW_OUT}"
     ZW_RC=0
 else
     "${ES_GATE_SCAN}" zero-unwired "${REPO_ROOT}" "${ZW_SCAN_ARGS[@]}" > "${ZW_OUT}" || ZW_RC=$?
@@ -1197,8 +1052,17 @@ else
 fi
 
 if [[ "${ZW_RC}" -eq 0 && "${JSON_OUT}" -eq 0 ]]; then
-    if ! run_runtime_config_knob_verification "${REPO_ROOT}" "${TMP_DIR}"; then
+    ZW_KNOB_OUT="${TMP_DIR}/zw_knob.out"
+    if ! run_runtime_config_knob_verification "${REPO_ROOT}" "${TMP_DIR}" > "${ZW_KNOB_OUT}"; then
+        cat "${ZW_KNOB_OUT}"
         if [[ "${REPORT_ONLY}" -eq 0 ]]; then ZW_RC=1; fi
+    else
+        cat "${ZW_KNOB_OUT}"
+        if [[ -n "${ZW_CACHE_HASH}" && -z "${LIVE_COVERAGE_URL}" ]]; then
+            ZW_TOP_OUT="${TMP_DIR}/zw_top.out"
+            cat "${ZW_OUT}" "${ZW_KNOB_OUT}" > "${ZW_TOP_OUT}"
+            gate_cache_store "${REPO_ROOT}" "zero_unwired_top" "${ZW_CACHE_HASH}" "${ZW_TOP_OUT}"
+        fi
     fi
 fi
 

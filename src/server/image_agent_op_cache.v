@@ -216,8 +216,9 @@ fn capture_agent_savepoint(s &ImageAgentSession) AgentSavepoint {
 		if existing := store.by_s[s.session_id] {
 			has_ov = true
 			ov = AgentStudioSessionOverrides{
-				loras:       existing.loras.clone()
-				controlnets: existing.controlnets.clone()
+				loras:           existing.loras.clone()
+				controlnets:     existing.controlnets.clone()
+				has_controlnets: existing.has_controlnets
 			}
 		}
 		store.mu.unlock()
@@ -272,8 +273,9 @@ fn restore_agent_savepoint(mut s ImageAgentSession, sp &AgentSavepoint) {
 		store.mu.@lock()
 		if sp.has_studio_overrides {
 			store.by_s[s.session_id] = AgentStudioSessionOverrides{
-				loras:       sp.studio_overrides.loras.clone()
-				controlnets: sp.studio_overrides.controlnets.clone()
+				loras:           sp.studio_overrides.loras.clone()
+				controlnets:     sp.studio_overrides.controlnets.clone()
+				has_controlnets: sp.studio_overrides.has_controlnets
 			}
 		} else {
 			store.by_s.delete(s.session_id)
@@ -577,14 +579,20 @@ fn clear_conn_sse_ring(fd int) {
 	hub.mu.unlock()
 }
 
-fn get_conn_sse_ring(fd int) &AgentSseEventRing {
+fn get_conn_sse_ring(fd int) ?&AgentSseEventRing {
 	if fd < 0 {
-		return &AgentSseEventRing(unsafe { nil })
+		return none
 	}
 	mut hub := unsafe { global_agent_steering_hub }
 	hub.mu.@lock()
-	ring := hub.conn_rings[fd] or { &AgentSseEventRing(unsafe { nil }) }
+	ring := hub.conn_rings[fd] or {
+		hub.mu.unlock()
+		return none
+	}
 	hub.mu.unlock()
+	if voidptr(ring) == unsafe { nil } {
+		return none
+	}
 	return ring
 }
 
@@ -687,7 +695,10 @@ fn write_agent_sse_event_with_id(mut conn net.TcpConn, seq u64, event_name strin
 	} else {
 		'event: ${event_name}\ndata: ${payload_json}\n\n'
 	}
-	write_sse_chunk(mut conn, frame) or { return false }
+	write_sse_chunk(mut conn, frame) or {
+		eprintln('[image-agent] warn=sse_chunk_write_failed seq=${seq}')
+		return false
+	}
 	return true
 }
 
@@ -824,4 +835,3 @@ fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut sl
 	}
 	return 0
 }
-

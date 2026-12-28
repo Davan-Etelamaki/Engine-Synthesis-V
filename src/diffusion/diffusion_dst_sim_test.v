@@ -51,7 +51,18 @@ fn dst_write_text_file(path string, content string) {
 fn dst_write_dummy_bytes(path string, size int) {
 	parent := os.dir(path)
 	os.mkdir_all(parent) or { panic(err) }
-	buf := []u8{len: size, init: u8(0x41)}
+	// Write a minimal valid safetensors file (8-byte LE header len + JSON header + payload bytes).
+	mut payload_len := if size >= 4 { size } else { 4 }
+	payload_len = (payload_len / 4) * 4
+	n_elems := payload_len / 4
+	hdr_json := '{"w":{"dtype":"F32","shape":[${n_elems}],"data_offsets":[0,${payload_len}]}}'
+	hdr_bytes := hdr_json.bytes()
+	mut buf := []u8{len: 8 + hdr_bytes.len + payload_len}
+	hdr_len := u64(hdr_bytes.len)
+	for i in 0 .. 8 {
+		buf[i] = u8((hdr_len >> (i * 8)) & 0xFF)
+	}
+	copy(mut buf[8..8 + hdr_bytes.len], hdr_bytes)
 	os.write_file_array(path, buf) or { panic(err) }
 }
 
@@ -145,7 +156,7 @@ fn dst_pinned_bytes(pins []DstPinnedAdapter) (u64, u64, map[string]int) {
 	return lora_b, cn_b, keys
 }
 
-fn dst_check_invariants(e &DiffusionEngine, pins []DstPinnedAdapter, gpu_pinned_lora map[string]bool, gpu_pinned_cn map[string]bool, seed u64, step int, op string) {
+fn dst_check_invariants(e &DiffusionEngine, pins []DstPinnedAdapter, gpu_pinned_lora map[string]bool, gpu_pinned_cn map[string]bool, seed u64, step int, op string) bool {
 	st := e.residency.stats()
 	pin_lora_b, pin_cn_b, pin_keys := dst_pinned_bytes(pins)
 
@@ -245,9 +256,10 @@ fn dst_check_invariants(e &DiffusionEngine, pins []DstPinnedAdapter, gpu_pinned_
 			dst_fail(seed, step, op, 'pinned gpu_controlnet_cache key ${k} was evicted')
 		}
 	}
+	return true
 }
 
-fn dst_assert_fully_drained(e &DiffusionEngine, seed u64, step int, op string) {
+fn dst_assert_fully_drained(e &DiffusionEngine, seed u64, step int, op string) bool {
 	st := e.residency.stats()
 	if e.has_active_model {
 		dst_fail(seed, step, op, 'expected !has_active_model after unload+drain, got active=${e.active_model}')
@@ -273,6 +285,7 @@ fn dst_assert_fully_drained(e &DiffusionEngine, seed u64, step int, op string) {
 	if st.active_components != 0 {
 		dst_fail(seed, step, op, 'expected active_components == 0 after unload+drain, got ${st.active_components}')
 	}
+	return true
 }
 
 fn dst_drain_all_pins(mut e DiffusionEngine, mut pins []DstPinnedAdapter, mut gpu_pinned_lora map[string]bool, mut gpu_pinned_cn map[string]bool, seed u64, step int) {
@@ -327,6 +340,10 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 	lora_sizes := [u64(1024), u64(1536), u64(512)]
 	cn_names := ['cn_canny', 'cn_depth', 'cn_pose']
 	cn_sizes := [u64(1280), u64(1792), u64(768)]
+
+	mut total_steps := 0
+	mut total_invariant_checks := 0
+	mut total_drain_checks := 0
 
 	for seed_idx, seed in seeds {
 		mut rng := SplitMix64{
@@ -394,7 +411,8 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 						dst_fail(seed, step, op, 'failed load corrupted active_leases: prev=${prev_leases.len} now=${e.active_leases.len}')
 					}
 				}
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 			} else if pick < 52 {
 				is_lora := rng.next_int(2) == 0
 				idx := rng.next_int(lora_names.len)
@@ -437,7 +455,7 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 				gpu_seq++
 				if is_lora {
 					if name !in e.gpu_lora_cache {
-						e.gpu_lora_cache[name] = GpuModelWeights{
+						e.gpu_lora_cache[name] = &GpuModelWeights{
 							total_vram_bytes: sz
 						}
 					}
@@ -450,7 +468,7 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 					}
 				} else {
 					if name !in e.gpu_controlnet_cache {
-						e.gpu_controlnet_cache[name] = GpuModelWeights{
+						e.gpu_controlnet_cache[name] = &GpuModelWeights{
 							total_vram_bytes: sz
 						}
 					}
@@ -462,7 +480,8 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 						gpu_pinned_cn[name] = true
 					}
 				}
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 			} else if pick < 68 {
 				op := 'unpin'
 				if pins.len > 0 {
@@ -484,7 +503,8 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 						}
 					}
 				}
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 			} else if pick < 80 {
 				op := 'evict_all_idle'
 				on_evict := fn [mut e] (id string, r media.ComponentRole, s u64) {
@@ -501,7 +521,8 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 				if st.controlnet_resident_bytes != pin_cn_b {
 					dst_fail(seed, step, op, 'controlnet_resident_bytes (${st.controlnet_resident_bytes}) != pinned (${pin_cn_b}) after evict_all_idle')
 				}
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 			} else if pick < 90 {
 				op := 'evict_gpu_cache_lru'
 				evict_gpu_cache_lru(mut e.gpu_lora_cache, mut e.lora_lru, lora_budget,
@@ -509,7 +530,8 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 				evict_gpu_cache_lru(mut e.gpu_controlnet_cache, mut e.controlnet_lru, cn_budget,
 					gpu_pinned_cn, unsafe { nil })
 				// Verify every pinned key survived LRU eviction.
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 			} else {
 				op := 'unload_model'
 				was_active := e.has_active_model
@@ -524,14 +546,17 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 				// residency pins remain live and must still be protected by VramResidencyManager.
 				gpu_pinned_lora.clear()
 				gpu_pinned_cn.clear()
-				dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				assert dst_check_invariants(&e, pins, gpu_pinned_lora, gpu_pinned_cn, seed, step, op)
+				total_invariant_checks++
 				// Periodically drain pins after unload and assert exact zero residency.
 				if step % 2 == 0 || pins.len == 0 {
 					dst_drain_all_pins(mut e, mut pins, mut gpu_pinned_lora, mut gpu_pinned_cn,
 						seed, step)
-					dst_assert_fully_drained(&e, seed, step, op)
+					assert dst_assert_fully_drained(&e, seed, step, op)
+					total_drain_checks++
 				}
 			}
+			total_steps++
 		}
 
 		// End-of-seed teardown invariant: unload + drain pins must hit exact zeros.
@@ -541,6 +566,10 @@ fn test_diffusion_engine_and_residency_dst_6_seeds_120_steps() {
 			}
 		}
 		dst_drain_all_pins(mut e, mut pins, mut gpu_pinned_lora, mut gpu_pinned_cn, seed, 120)
-		dst_assert_fully_drained(&e, seed, 120, 'final_drain')
+		assert dst_assert_fully_drained(&e, seed, 120, 'final_drain')
+		total_drain_checks++
 	}
+	assert total_steps == seeds.len * 120
+	assert total_invariant_checks == total_steps
+	assert total_drain_checks >= seeds.len
 }

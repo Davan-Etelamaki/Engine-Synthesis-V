@@ -1,156 +1,73 @@
 #include "moe_exl3_gu_grouped_internal.cuh"
 #include <atomic>
-#include <mutex>
 
 namespace {
 
-constexpr int kGuMaxDevs = 16;
-constexpr int kGuMaxStreams = 32;
-
-struct GuRetiredNode {
-    void* ptr = nullptr;
-    GuRetiredNode* next = nullptr;
-};
-
-struct GuSplitKScratch {
-    float* partials = nullptr;
-    size_t cap_floats = 0;
-    bool p_pinned = false;
-    int32_t* done = nullptr;
-    size_t cap_done = 0;
-    bool d_pinned = false;
-};
-
-struct GuSplitKSlot {
-    bool valid = false;
-    cudaStream_t stream = nullptr;
-    GuSplitKScratch dec;
-    GuSplitKScratch prefill;
-};
-
-struct GuRotXScratch {
-    bool valid = false;
-    cudaStream_t stream = nullptr;
-    half* x_rot = nullptr;
-    size_t cap_halfs = 0;
-    bool pinned = false;
-};
-
-template <typename SlotT>
-static SlotT* gu_find_slot(SlotT slots[kGuMaxDevs][kGuMaxStreams], int dev, cudaStream_t stream, bool allow_create) {
-    int free_idx = -1;
-    for (int i = 0; i < kGuMaxStreams; ++i) {
-        if (slots[dev][i].valid) {
-            if (slots[dev][i].stream == stream) return &slots[dev][i];
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-    if (!allow_create || free_idx < 0) return nullptr;
-    SlotT& sl = slots[dev][free_idx];
-    sl.valid = true;
-    sl.stream = stream;
-    return &sl;
-}
-
-static bool gu_ensure_buf(
-    void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
-    size_t need_bytes, size_t alloc_bytes, bool zero_init,
-    cudaStream_t stream, bool capturing, GuRetiredNode** retired)
-{
-    if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
-        if (capturing) *slot_pinned = true;
-        return true;
-    }
-    if (capturing) return false;
-    void* new_ptr = nullptr;
-    if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (zero_init && cudaMemsetAsync(new_ptr, 0, alloc_bytes, stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFree(new_ptr);
-        return false;
-    }
-    if (*slot_ptr != nullptr) {
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(new_ptr);
-            return false;
-        }
-        if (*slot_pinned) {
-            *retired = new GuRetiredNode{*slot_ptr, *retired};
-        } else {
-            (void)cudaFree(*slot_ptr);
-        }
-    }
-    *slot_ptr = new_ptr;
-    *slot_cap = alloc_bytes;
-    *slot_pinned = false;
-    return true;
-}
+using es_internal_moe_gu::kGuMaxDevs;
+using es_internal_moe_gu::GuSplitKScratch;
+using es_internal_moe_gu::GuSplitKSlot;
+using es_internal_moe_gu::GuRotXScratch;
+using es_internal_moe_gu::gu_find_slot;
+using es_internal_moe_gu::gu_splitk_table;
+using es_internal_moe_gu::gu_rot_x_table;
+using es_internal_moe_gu::gu_splitk_on_unpin;
+using es_internal_moe_gu::gu_splitk_on_release;
+using es_internal_moe_gu::gu_rot_x_on_unpin;
+using es_internal_moe_gu::gu_rot_x_on_release;
+using es_internal_moe_gu::gu_ensure_buf;
 
 static bool get_gu_splitk_scratch(
     size_t need_floats, size_t need_done, cudaStream_t stream,
     float** out_partials, int32_t** out_done)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGuMaxDevs) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    static std::mutex mu;
-    static GuSplitKSlot slots[kGuMaxDevs][kGuMaxStreams];
-    static GuRetiredNode* retired[kGuMaxDevs] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    GuSplitKSlot* sp = gu_find_slot(slots, dev, stream, !capturing);
+    if (!es_internal::es_pin_cur_device(dev) || dev >= kGuMaxDevs) return false;
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    es_internal::es_register_stream_graph_unpin_cb(&gu_splitk_on_unpin);
+    es_internal::es_register_stream_release_cb(&gu_splitk_on_release);
+    auto& t = gu_splitk_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    GuSplitKSlot* sp = gu_find_slot(t.slots, dev, stream, !capturing);
     if (!sp) return false;
     GuSplitKScratch& dec = sp->dec;
+    size_t nf_b = 0, nd_b = 0, af_b = 0, ad_b = 0;
+    size_t af = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+    size_t ad = need_done < 65536ULL ? 65536ULL : need_done;
+    if (!es_internal::moe_checked_mul_sz(need_floats, sizeof(float), &nf_b) ||
+        !es_internal::moe_checked_mul_sz(need_done, sizeof(int32_t), &nd_b) ||
+        !es_internal::moe_checked_mul_sz(af, sizeof(float), &af_b) ||
+        !es_internal::moe_checked_mul_sz(ad, sizeof(int32_t), &ad_b)) return false;
     if (!dec.partials || !dec.done) {
         if (capturing) return false;
-        size_t af = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
         size_t dec_fb = dec.cap_floats * sizeof(float);
         if (!dec.partials) {
             if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.partials), &dec_fb, &dec.p_pinned,
-                               af * sizeof(float), af * sizeof(float), false, stream, capturing, &retired[dev])) {
-                return false;
-            }
+                               af_b, af_b, false, stream, capturing, dev, &t.retired[dev])) return false;
             dec.cap_floats = dec_fb / sizeof(float);
         }
-        size_t ad = need_done < 65536ULL ? 65536ULL : need_done;
         size_t dec_db = dec.cap_done * sizeof(int32_t);
         if (!dec.done) {
             if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.done), &dec_db, &dec.d_pinned,
-                               ad * sizeof(int32_t), ad * sizeof(int32_t), true, stream, capturing, &retired[dev])) {
-                return false;
-            }
+                               ad_b, ad_b, true, stream, capturing, dev, &t.retired[dev])) return false;
             dec.cap_done = dec_db / sizeof(int32_t);
         }
     }
     if (need_floats <= dec.cap_floats && need_done <= dec.cap_done) {
-        if (capturing) { dec.p_pinned = true; dec.d_pinned = true; }
+        if (capturing) {
+            dec.p_pinned = true;
+            dec.d_pinned = true;
+        }
         *out_partials = dec.partials;
         *out_done = dec.done;
         return true;
     }
     GuSplitKScratch& b = sp->prefill;
-    size_t af = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
     size_t fb = b.cap_floats * sizeof(float);
-    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.partials), &fb, &b.p_pinned,
-                       need_floats * sizeof(float), af * sizeof(float), false, stream, capturing, &retired[dev])) {
-        return false;
-    }
-    b.cap_floats = fb / sizeof(float);
-    size_t ad = need_done < 65536ULL ? 65536ULL : need_done;
     size_t db = b.cap_done * sizeof(int32_t);
-    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.done), &db, &b.d_pinned,
-                       need_done * sizeof(int32_t), ad * sizeof(int32_t), true, stream, capturing, &retired[dev])) {
-        return false;
-    }
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.partials), &fb, &b.p_pinned, nf_b, af_b, false, stream, capturing, dev, &t.retired[dev])) return false;
+    b.cap_floats = fb / sizeof(float);
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.done), &db, &b.d_pinned, nd_b, ad_b, true, stream, capturing, dev, &t.retired[dev])) return false;
     b.cap_done = db / sizeof(int32_t);
     *out_partials = b.partials;
     *out_done = b.done;
@@ -161,26 +78,22 @@ static bool get_gu_rot_x_scratch(
     size_t need_halfs, cudaStream_t stream, half** out_x_rot)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGuMaxDevs) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    static std::mutex mu;
-    static GuRotXScratch slots[kGuMaxDevs][kGuMaxStreams];
-    static GuRetiredNode* retired[kGuMaxDevs] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    GuRotXScratch* sp = gu_find_slot(slots, dev, stream, !capturing);
+    if (!es_internal::es_pin_cur_device(dev) || dev >= kGuMaxDevs) return false;
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    es_internal::es_register_stream_graph_unpin_cb(&gu_rot_x_on_unpin);
+    es_internal::es_register_stream_release_cb(&gu_rot_x_on_release);
+    auto& t = gu_rot_x_table();
+    std::lock_guard<std::mutex> lock(t.mu);
+    GuRotXScratch* sp = gu_find_slot(t.slots, dev, stream, !capturing);
     if (!sp) return false;
-    size_t alloc_halfs = need_halfs < (2ULL << 20) ? (2ULL << 20) : need_halfs;  // >= 4 MiB
+    size_t alloc_halfs = need_halfs < (2ULL << 20) ? (2ULL << 20) : need_halfs;
+    size_t need_b = 0, alloc_b = 0;
+    if (!es_internal::moe_checked_mul_sz(need_halfs, sizeof(half), &need_b) ||
+        !es_internal::moe_checked_mul_sz(alloc_halfs, sizeof(half), &alloc_b)) return false;
     size_t cap_bytes = sp->cap_halfs * sizeof(half);
     if (!gu_ensure_buf(reinterpret_cast<void**>(&sp->x_rot), &cap_bytes, &sp->pinned,
-                       need_halfs * sizeof(half), alloc_halfs * sizeof(half), false,
-                       stream, capturing, &retired[dev])) {
-        return false;
-    }
+                       need_b, alloc_b, false, stream, capturing, dev, &t.retired[dev])) return false;
     sp->cap_halfs = cap_bytes / sizeof(half);
     *out_x_rot = sp->x_rot;
     return true;
@@ -1085,7 +998,10 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                 float4 vg = (s == sk)
                                     ? *reinterpret_cast<const float4*>(&sh_out_g[warp][col])
                                     : __ldcg(reinterpret_cast<const float4*>(gu_sk_partials + base_off + (int64_t)s * pair_stride + n0 + col));
-                                s0 += vg.x; s1 += vg.y; s2 += vg.z; s3 += vg.w;
+                                s0 += vg.x;
+                                s1 += vg.y;
+                                s2 += vg.z;
+                                s3 += vg.w;
                             }
                         } else {
                             for (int s = 0; s < split_k; ++s) {
@@ -1105,13 +1021,19 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                         }
                         sh_out_g[warp][col + 0] = s0; sh_out_g[warp][col + 1] = s1;
                         sh_out_g[warp][col + 2] = s2; sh_out_g[warp][col + 3] = s3;
-                        s0 = 0.0f; s1 = 0.0f; s2 = 0.0f; s3 = 0.0f;
+                        s0 = 0.0f;
+                        s1 = 0.0f;
+                        s2 = 0.0f;
+                        s3 = 0.0f;
                         if (n0 + col + 4 <= inter_dim) {
                             for (int s = 0; s < split_k; ++s) {
                                 float4 vu = (s == sk)
                                     ? *reinterpret_cast<const float4*>(&sh_out_u[warp][col])
                                     : __ldcg(reinterpret_cast<const float4*>(gu_sk_partials + base_off + (int64_t)s * pair_stride + inter_dim + n0 + col));
-                                s0 += vu.x; s1 += vu.y; s2 += vu.z; s3 += vu.w;
+                                s0 += vu.x;
+                                s1 += vu.y;
+                                s2 += vu.z;
+                                s3 += vu.w;
                             }
                         } else {
                             for (int s = 0; s < split_k; ++s) {
@@ -1278,12 +1200,20 @@ cudaError_t launch_moe_group_fused_1cta(
 }
 
 cudaError_t prealloc_moe_gu_splitk(int32_t max_rows, int32_t top_k, int32_t est_inter_dim, cudaStream_t stream) {
+    if (max_rows <= 0 || top_k <= 0 || est_inter_dim <= 0) return cudaErrorInvalidValue;
     const int32_t sk_rows = max_rows < 64 ? max_rows : 64;
-    const size_t need = (size_t)sk_rows * (size_t)top_k * 4u * 2u * (size_t)est_inter_dim;
-    const size_t need_done = (size_t)sk_rows * (size_t)top_k * (size_t)((est_inter_dim + 127) / 128);
+    size_t need = 0, need_done = 0, need_bytes = 0;
+    if (!moe_checked_mul_sz((size_t)sk_rows, (size_t)top_k, &need) ||
+        !moe_checked_mul_sz(need, 8u, &need) ||
+        !moe_checked_mul_sz(need, (size_t)est_inter_dim, &need) ||
+        !moe_checked_mul_sz(need, sizeof(float), &need_bytes) ||
+        !moe_checked_mul_sz((size_t)sk_rows, (size_t)top_k, &need_done) ||
+        !moe_checked_mul_sz(need_done, (size_t)((est_inter_dim + 127) / 128), &need_done)) {
+        return cudaErrorMemoryAllocation;
+    }
     half* x_rot = nullptr;
-    (void)get_gu_rot_x_scratch(2ULL << 20, stream, &x_rot);
-    if (need == 0 || need * sizeof(float) > (64ULL << 20)) return cudaSuccess;
+    if (!get_gu_rot_x_scratch(2ULL << 20, stream, &x_rot)) return cudaErrorMemoryAllocation;
+    if (need == 0 || need_bytes > (64ULL << 20)) return cudaSuccess;
     float* partials = nullptr;
     int32_t* done = nullptr;
     return get_gu_splitk_scratch(need, need_done, stream, &partials, &done) ? cudaSuccess : cudaErrorMemoryAllocation;

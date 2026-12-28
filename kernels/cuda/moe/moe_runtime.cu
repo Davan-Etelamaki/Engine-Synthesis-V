@@ -59,12 +59,122 @@ cudaError_t launch_moe_dn_grouped_ex(int32_t, int32_t, int32_t, int32_t, int32_t
 
 namespace {
 
-static MoeRuntimeWorkspace g_moe_ws_arr[16];
+inline constexpr int kMoeWsMaxDevices = 16;
+inline constexpr int kMoeWsMaxStreams = 32;
 
-static MoeRuntimeWorkspace& get_moe_ws_impl() {
+struct MoeWsSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    MoeRuntimeWorkspace ws;
+};
+
+struct MoeWsTable {
+    std::mutex mu;
+    MoeWsSlot slots[kMoeWsMaxDevices][kMoeWsMaxStreams];
+    es_internal::EsRetiredBuf* retired[kMoeWsMaxDevices] = {};
+};
+
+static MoeWsTable& moe_ws_table() {
+    static MoeWsTable tbl;
+    return tbl;
+}
+
+static void moe_ws_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kMoeWsMaxDevices) return;
+    MoeWsTable& tbl = moe_ws_table();
+    bool should_drain = false;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int i = 0; i < kMoeWsMaxStreams; ++i) {
+            if (tbl.slots[dev][i].valid && tbl.slots[dev][i].stream == s) {
+                tbl.slots[dev][i].ws.pinned_by_graph.store(false, std::memory_order_release);
+            }
+        }
+        should_drain = (tbl.retired[dev] != nullptr);
+    }
+    if (should_drain && es_internal::es_dev_active_captured_graphs(dev) == 0) {
+        (void)es_internal::es_drain_retired_bufs_device_wide(tbl.retired, tbl.mu, dev);
+    }
+}
+
+static void moe_ws_on_release(int cur_dev, cudaStream_t s) {
+    MoeWsTable& tbl = moe_ws_table();
+    bool drain_dev[kMoeWsMaxDevices] = {};
+    int32_t active[kMoeWsMaxDevices] = {};
+    for (int dev = 0; dev < kMoeWsMaxDevices; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        active[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < kMoeWsMaxDevices; ++dev) {
+            if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            for (int i = 0; i < kMoeWsMaxStreams; ++i) {
+                MoeWsSlot& sl = tbl.slots[dev][i];
+                if (!sl.valid) continue;
+                if (sl.stream != s) {
+                    if (sl.ws.pinned_by_graph.load(std::memory_order_acquire)) any_pinned_left = true;
+                    continue;
+                }
+                touched = true;
+                const bool slot_pinned = sl.ws.pinned_by_graph.load(std::memory_order_acquire);
+                if (slot_pinned) released_pinned = true;
+                const bool must_retire = slot_pinned || active[dev] > 0;
+                sl.ws.destroy(dev, &tbl.retired[dev], must_retire);
+                sl.valid = false;
+                sl.stream = nullptr;
+            }
+            if (touched && !released_pinned && !any_pinned_left &&
+                active[dev] == 0 && tbl.retired[dev] != nullptr) {
+                drain_dev[dev] = true;
+            }
+        }
+    }
+    for (int dev = 0; dev < kMoeWsMaxDevices; ++dev) {
+        if (drain_dev[dev]) {
+            (void)es_internal::es_drain_retired_bufs_device_wide(tbl.retired, tbl.mu, dev);
+        }
+    }
+}
+
+static MoeRuntimeWorkspace* get_moe_ws_impl(cudaStream_t stream) {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) dev = 0;
-    return g_moe_ws_arr[dev];
+    cudaError_t dev_err = cudaGetDevice(&dev);
+    if (dev_err != cudaSuccess || dev < 0 || dev >= kMoeWsMaxDevices) {
+        fprintf(stderr, "[moe_ws] cudaGetDevice failed or out of range (dev=%d): %s\n",
+                dev, cudaGetErrorString(dev_err));
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    es_internal::es_register_stream_graph_unpin_cb(&moe_ws_on_unpin);
+    es_internal::es_register_stream_release_cb(&moe_ws_on_release);
+    MoeWsTable& tbl = moe_ws_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    int free_idx = -1;
+    for (int i = 0; i < kMoeWsMaxStreams; ++i) {
+        if (tbl.slots[dev][i].valid) {
+            if (tbl.slots[dev][i].stream == stream) {
+                return &tbl.slots[dev][i].ws;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0) {
+        fprintf(stderr, "[moe_ws] stream slot table full (dev=%d, max=%d)\n",
+                dev, kMoeWsMaxStreams);
+        return nullptr;
+    }
+    MoeWsSlot& sl = tbl.slots[dev][free_idx];
+    sl.valid = true;
+    sl.stream = stream;
+    sl.ws.owner_dev = dev;
+    sl.ws.dev_retired = &tbl.retired[dev];
+    sl.ws.dev_retired_mu = &tbl.mu;
+    return &sl.ws;
 }
 
 
@@ -252,8 +362,14 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
                 const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
                 const float2 f45 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
                 const float2 f67 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
-                a0 += f01.x; a1 += f01.y; a2 += f23.x; a3 += f23.y;
-                a4 += f45.x; a5 += f45.y; a6 += f67.x; a7 += f67.y;
+                a0 += f01.x;
+                a1 += f01.y;
+                a2 += f23.x;
+                a3 += f23.y;
+                a4 += f45.x;
+                a5 += f45.y;
+                a6 += f67.x;
+                a7 += f67.y;
             }
             half2 h01 = __floats2half2_rn(a0, a1), h23 = __floats2half2_rn(a2, a3);
             half2 h45 = __floats2half2_rn(a4, a5), h67 = __floats2half2_rn(a6, a7);
@@ -274,8 +390,14 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
             const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
             const float2 f45 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
             const float2 f67 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
-            a0 += f01.x; a1 += f01.y; a2 += f23.x; a3 += f23.y;
-            a4 += f45.x; a5 += f45.y; a6 += f67.x; a7 += f67.y;
+            a0 += f01.x;
+            a1 += f01.y;
+            a2 += f23.x;
+            a3 += f23.y;
+            a4 += f45.x;
+            a5 += f45.y;
+            a6 += f67.x;
+            a7 += f67.y;
         }
         half2 h01 = __floats2half2_rn(a0, a1), h23 = __floats2half2_rn(a2, a3);
         half2 h45 = __floats2half2_rn(a4, a5), h67 = __floats2half2_rn(a6, a7);
@@ -387,8 +509,12 @@ __global__ void moe_group_scan_tiles_kernel(
         while (rem > 0) {
             int32_t len = rem > tile_tm ? tile_tm : rem;
             const int32_t dst_t = total_tiles - 1 - t_cur;
-            tile_eid[dst_t] = e; tile_start[dst_t] = s; tile_len[dst_t] = len;
-            t_cur += 1; s += len; rem -= len;
+            tile_eid[dst_t] = e;
+            tile_start[dst_t] = s;
+            tile_len[dst_t] = len;
+            t_cur += 1;
+            s += len;
+            rem -= len;
         }
         p_cur += c;
     }
@@ -485,11 +611,14 @@ static cudaError_t launch_moe_exl3_mixed_cb(
     size_t out_elems = (size_t)rows * (size_t)hidden_dim;
     unsigned cvt_blocks = (unsigned)(((out_elems + 3) / 4 + 255) / 256);
 
-    MoeRuntimeWorkspace& ws = get_moe_ws_impl();
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool is_capturing =
-        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-         cap_status != cudaStreamCaptureStatusNone);
+    MoeRuntimeWorkspace* ws_p = get_moe_ws_impl(stream);
+    if (!ws_p) return cudaErrorMemoryAllocation;
+    MoeRuntimeWorkspace& ws = *ws_p;
+    bool is_capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &is_capturing)) {
+        return cudaErrorStreamCaptureUnsupported;
+    }
+    if (is_capturing) ws.pinned_by_graph.store(true, std::memory_order_release);
     const int32_t total_pairs = rows * top_k;
     const bool det_mode = (es_get_deterministic_mode() != 0);
     const size_t det_elems = (size_t)rows * (size_t)top_k * (size_t)hidden_dim;
@@ -775,9 +904,25 @@ static cudaError_t launch_moe_exl3_mixed_cb(
 
 }  // namespace
 
+namespace es_internal {
+bool moe_det_scratch_has_stream(cudaStream_t stream) {
+    return moe_det_scratch_slot_present(stream);
+}
+}  // namespace es_internal
+
 namespace es_internal_moe_rt {
 
-MoeRuntimeWorkspace& get_moe_ws() { return get_moe_ws_impl(); }
+MoeRuntimeWorkspace* get_moe_ws(cudaStream_t stream) { return get_moe_ws_impl(stream); }
+bool moe_ws_has_stream(cudaStream_t stream) {
+    int dev = 0;
+    if (!es_internal::es_pin_cur_device(dev) || dev >= kMoeWsMaxDevices) return false;
+    MoeWsTable& tbl = moe_ws_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    for (int i = 0; i < kMoeWsMaxStreams; ++i) {
+        if (tbl.slots[dev][i].valid && tbl.slots[dev][i].stream == stream) return true;
+    }
+    return false;
+}
 bool moe_device_is_sm120_plus() { return moe_device_is_sm120_plus_impl(); }
 int32_t moe_device_sm_count() { return moe_device_sm_count_impl(); }
 void launch_moe_f32_to_f16_vec4(float* src, half* dst, int64_t n, cudaStream_t stream) {
@@ -924,22 +1069,41 @@ es_status_t es_moe_prealloc_workspace(
 {
     if (max_rows <= 0 || hidden_dim <= 0 || top_k <= 0) return ES_ERR_INVALID_ARG;
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    MoeRuntimeWorkspace& ws = get_moe_ws_impl();
-    cudaError_t err = ws.ensure_group(max_rows * top_k, cu_stream);
+    if (MoeRuntimeWorkspace::check_not_capturing("es_moe_prealloc_workspace", cu_stream) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+    size_t max_pairs = 0, out_elems = 0, det_elems = 0, det_bytes = 0, dec_det_elems = 0, tmp = 0;
+    const size_t det_rows = (size_t)(max_rows < 16 ? max_rows : 16);
+    const size_t dn_nchunks = ((size_t)hidden_dim + 127u) / 128u;
+    if (!es_internal::moe_checked_mul_sz((size_t)max_rows, (size_t)top_k, &max_pairs) ||
+        max_pairs > (size_t)INT32_MAX ||
+        !es_internal::moe_checked_mul_sz((size_t)max_rows, (size_t)hidden_dim, &out_elems) ||
+        !es_internal::moe_checked_mul_sz(max_pairs, (size_t)hidden_dim, &det_elems) ||
+        !es_internal::moe_checked_mul_sz(det_elems, sizeof(half), &det_bytes) ||
+        !es_internal::moe_checked_mul_sz(det_rows, dn_nchunks, &tmp) ||
+        !es_internal::moe_checked_mul_sz(tmp, (size_t)top_k, &tmp) ||
+        !es_internal::moe_checked_mul_sz(tmp, 256u, &dec_det_elems)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    MoeRuntimeWorkspace* ws_p = get_moe_ws_impl(cu_stream);
+    if (!ws_p) return ES_ERR_CUDA;
+    MoeRuntimeWorkspace& ws = *ws_p;
+    cudaError_t err = ws.ensure_group((int32_t)max_pairs, cu_stream);
     if (err != cudaSuccess) return ES_ERR_CUDA;
-    err = ensure_out_f32_zeroed(ws, (size_t)max_rows * (size_t)hidden_dim, cu_stream);
+    err = ensure_out_f32_zeroed(ws, out_elems, cu_stream);
     if (err != cudaSuccess) return ES_ERR_CUDA;
-    const int32_t det_rows = max_rows < 16 ? max_rows : 16;
-    const int32_t dn_nchunks = (hidden_dim + 127) / 128;
-    err = ws.ensure_decode_det_partials((size_t)det_rows * (size_t)dn_nchunks * (size_t)top_k * 2u * 128u, cu_stream);
+    err = ws.ensure_decode_det_partials(dec_det_elems, cu_stream);
     if (err != cudaSuccess) return ES_ERR_CUDA;
-    const size_t pref_det_elems = (size_t)max_rows * (size_t)top_k * (size_t)hidden_dim;
-    if (pref_det_elems * sizeof(half) <= (128ULL << 20)) {
-        err = ws.ensure_prefill_det_partials(pref_det_elems, cu_stream);
+    if (det_bytes <= (128ULL << 20)) {
+        err = ws.ensure_prefill_det_partials(det_elems, cu_stream);
         if (err != cudaSuccess) return ES_ERR_CUDA;
     }
-    (void)es_internal::prealloc_moe_gu_splitk(max_rows, top_k, hidden_dim, cu_stream);
-    (void)es_internal::prealloc_moe_dn_splitk(max_rows, top_k, hidden_dim, cu_stream);
+    err = es_internal::prealloc_moe_gu_splitk(max_rows, top_k, hidden_dim, cu_stream);
+    if (err != cudaSuccess) return ES_ERR_CUDA;
+    err = es_internal::prealloc_moe_dn_splitk(max_rows, top_k, hidden_dim, cu_stream);
+    if (err != cudaSuccess) return ES_ERR_CUDA;
+    es_internal::MoeStaticBufs sb{};
+    if (!es_internal::get_moe_static_bufs_stream(&sb, cu_stream)) return ES_ERR_CUDA;
     return ES_OK;
 }
 

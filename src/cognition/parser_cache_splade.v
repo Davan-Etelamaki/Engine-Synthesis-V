@@ -194,15 +194,14 @@ pub fn (mut a PrefixParserArena) step(parent_id int, token_id int, advance_fn fn
 		a.cache_hits++
 		return a.edge_index[ekey]
 	}
+	if a.edge_index.len >= prefix_parser_arena_max_nodes {
+		// Defensive reclaim: edge_index is purely a memoization cache; clearing it
+		// preserves all external state_id entries in a.nodes.
+		a.edge_index.clear()
+		return error('PrefixParserArena edge_index cap reached (${prefix_parser_arena_max_nodes})')
+	}
 	if a.nodes.len >= prefix_parser_arena_max_nodes {
-		if parent_id == 0 {
-			root := a.nodes[0]
-			a.nodes.clear()
-			a.nodes << root
-			a.edge_index.clear()
-		} else {
-			return error('PrefixParserArena node cap reached (${prefix_parser_arena_max_nodes})')
-		}
+		return error('PrefixParserArena node cap reached (${prefix_parser_arena_max_nodes})')
 	}
 	parent := a.nodes[parent_id]
 	next_fsm, next_mask, next_key := advance_fn(parent.fsm_state, token_id)

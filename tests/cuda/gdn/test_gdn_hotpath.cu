@@ -760,11 +760,24 @@ void test_gdn_decode_graph_cross_phase(const TestArgs& /*args*/, int& fails) {
     if (exec) cudaGraphExecDestroy(exec);
     if (graph) cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
-    CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
-    CUDA_CHECK(cudaFree(d_conv_init)); CUDA_CHECK(cudaFree(d_conv)); CUDA_CHECK(cudaFree(d_ssm_init)); CUDA_CHECK(cudaFree(d_ssm));
-    CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_Alog)); CUDA_CHECK(cudaFree(d_dt));
-    CUDA_CHECK(cudaFree(d_out_dec)); CUDA_CHECK(cudaFree(d_out_pre)); CUDA_CHECK(cudaFree(d_norm_w));
-    CUDA_CHECK(cudaFree(d_z)); CUDA_CHECK(cudaFree(d_norm_out)); CUDA_CHECK(cudaFree(d_slot_dec)); CUDA_CHECK(cudaFree(d_slot_pre));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_conv_init));
+    CUDA_CHECK(cudaFree(d_conv));
+    CUDA_CHECK(cudaFree(d_ssm_init));
+    CUDA_CHECK(cudaFree(d_ssm));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_Alog));
+    CUDA_CHECK(cudaFree(d_dt));
+    CUDA_CHECK(cudaFree(d_out_dec));
+    CUDA_CHECK(cudaFree(d_out_pre));
+    CUDA_CHECK(cudaFree(d_norm_w));
+    CUDA_CHECK(cudaFree(d_z));
+    CUDA_CHECK(cudaFree(d_norm_out));
+    CUDA_CHECK(cudaFree(d_slot_dec));
+    CUDA_CHECK(cudaFree(d_slot_pre));
 }
 
 void test_gdn_wy_f16state_det10(const TestArgs& /*args*/, int& fails) {
@@ -833,9 +846,15 @@ void test_gdn_wy_f16state_det10(const TestArgs& /*args*/, int& fails) {
     }
     report_case("gdn_wy_f16state_det10", ok, ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
-    CUDA_CHECK(cudaFree(d_conv)); CUDA_CHECK(cudaFree(d_ssm)); CUDA_CHECK(cudaFree(d_a));
-    CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_Alog)); CUDA_CHECK(cudaFree(d_dt));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_conv));
+    CUDA_CHECK(cudaFree(d_ssm));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_Alog));
+    CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_slot));
 }
 

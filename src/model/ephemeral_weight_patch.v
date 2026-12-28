@@ -207,10 +207,22 @@ fn upload_ephemeral_layer_dev(p &EphemeralWeightPatch, mut lp EphemeralLayerPatc
 			free_ephemeral_layer_dev(p, mut lp)
 		}
 	}
-	lp.d_units = cuda.malloc_device(sz) or { return false }
-	lp.d_sg = cuda.malloc_device(sz) or { return false }
-	lp.d_mug = cuda.malloc_device(sz) or { return false }
-	lp.d_sd = cuda.malloc_device(sz) or { return false }
+	lp.d_units = cuda.malloc_device(sz) or {
+		eprintln('[ephemeral_weight_patch] WARN: malloc_device(d_units, ${sz}) failed: ${err}')
+		return false
+	}
+	lp.d_sg = cuda.malloc_device(sz) or {
+		eprintln('[ephemeral_weight_patch] WARN: malloc_device(d_sg, ${sz}) failed: ${err}')
+		return false
+	}
+	lp.d_mug = cuda.malloc_device(sz) or {
+		eprintln('[ephemeral_weight_patch] WARN: malloc_device(d_mug, ${sz}) failed: ${err}')
+		return false
+	}
+	lp.d_sd = cuda.malloc_device(sz) or {
+		eprintln('[ephemeral_weight_patch] WARN: malloc_device(d_sd, ${sz}) failed: ${err}')
+		return false
+	}
 	if cuda.memcpy_sync(lp.d_units, lp.units.data, sz, cuda.cuda_memcpy_host_to_device) != 0 {
 		return false
 	}

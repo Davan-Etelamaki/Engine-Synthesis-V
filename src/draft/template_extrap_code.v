@@ -572,9 +572,11 @@ fn match_code_block_to_segments(blk CodeDecompBlock, segments [][]u32) (CodeMatc
 			}
 			pos = next_p
 		}
+		max_block_slots := 1024
 		for tok in seg {
 			if tok == tpl_slot_sentinel {
-				if v_idx >= blk.parsed.vals.len {
+				if v_idx >= blk.parsed.vals.len || slots.vals.len >= max_block_slots
+					|| slots.widths.len >= max_block_slots || slots.zpad.len >= max_block_slots {
 					return CodeMatchedBlock{}, false
 				}
 				slots.vals << blk.parsed.vals[v_idx]
@@ -582,14 +584,15 @@ fn match_code_block_to_segments(blk CodeDecompBlock, segments [][]u32) (CodeMatc
 				slots.zpad << blk.parsed.zpad[v_idx]
 				v_idx++
 			} else if tok == tpl_float_sentinel {
-				if f_idx >= blk.parsed.float_vals.len {
+				if f_idx >= blk.parsed.float_vals.len || slots.float_vals.len >= max_block_slots
+					|| slots.float_fracs.len >= max_block_slots {
 					return CodeMatchedBlock{}, false
 				}
 				slots.float_vals << blk.parsed.float_vals[f_idx]
 				slots.float_fracs << blk.parsed.float_fracs[f_idx]
 				f_idx++
 			} else if tok == tpl_hex_sentinel {
-				if h_idx >= blk.parsed.hex_runs.len {
+				if h_idx >= blk.parsed.hex_runs.len || slots.hex_runs.len >= max_block_slots {
 					return CodeMatchedBlock{}, false
 				}
 				slots.hex_runs << blk.parsed.hex_runs[h_idx]

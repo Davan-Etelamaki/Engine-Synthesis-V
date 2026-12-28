@@ -1,6 +1,7 @@
 module model
 
 import cuda
+import math
 
 pub struct FusedQuantExl3Args {
 pub mut:
@@ -296,6 +297,10 @@ pub fn dispatch_fused_norm_lora_gumbel(args &FusedNormLoraGumbelArgs, stream cud
 			if args.x != unsafe { nil } && args.w_folded != unsafe { nil }
 				&& args.d_workspace != unsafe { nil } && args.y != unsafe { nil }
 				&& args.rows > 0 && args.k_dim > 0 && args.n_dim > 0 && args.split_k > 0 {
+				if (args.dep_target > 0 || args.d_dep_counter != unsafe { nil })
+					&& (args.dep_target <= 0 || args.d_dep_counter == unsafe { nil } || args.epoch <= 0) {
+					return cuda.es_err_invalid_arg
+				}
 				return cuda.folded_rmsnorm_splitk_add_f16(args.x, args.w_folded, args.residual, args.d_workspace, args.d_dep_counter, args.d_done_counter, args.y, args.rows, args.k_dim, args.n_dim, args.split_k, args.dep_target, args.epoch, args.eps, stream)
 			}
 		}
@@ -390,6 +395,144 @@ pub fn dispatch_fused_cumulant_trie(args &FusedCumulantTrieArgs, stream cuda.Str
 	return 0
 }
 
+// fold_rmsnorm_into_linear_f16 computes the exact FP64-accumulated RMSNorm-folded
+// linear weight matrix W_folded[r, c] = W[r, c] * gamma[c] encoded as IEEE FP16 bits.
+pub fn fold_rmsnorm_into_linear_f16(gamma []f32, weight_f16 []u16, out_dim int, in_dim int) ![]u16 {
+	if out_dim <= 0 || in_dim <= 0 {
+		return error('fold_rmsnorm_into_linear_f16: dims must be > 0, got (${out_dim}, ${in_dim})')
+	}
+	if gamma.len != in_dim {
+		return error('fold_rmsnorm_into_linear_f16: gamma len ${gamma.len} != in_dim ${in_dim}')
+	}
+	if u64(out_dim) > u64(max_int) / u64(in_dim) {
+		return error('fold_rmsnorm_into_linear_f16: matrix size overflow (${out_dim}x${in_dim})')
+	}
+	need := out_dim * in_dim
+	if weight_f16.len != need {
+		return error('fold_rmsnorm_into_linear_f16: weight len ${weight_f16.len} != ${need}')
+	}
+	for c := 0; c < in_dim; c++ {
+		if math.is_nan(f64(gamma[c])) || math.is_inf(f64(gamma[c]), 0) {
+			return error('fold_rmsnorm_into_linear_f16: non-finite gamma at col ${c}')
+		}
+	}
+	mut out := []u16{len: need}
+	for r := 0; r < out_dim; r++ {
+		row_off := r * in_dim
+		for c := 0; c < in_dim; c++ {
+			w_val := f64(f16_bits_to_f32(weight_f16[row_off + c]))
+			if math.is_nan(w_val) || math.is_inf(w_val, 0) {
+				return error('fold_rmsnorm_into_linear_f16: non-finite weight at (${r},${c})')
+			}
+			folded := f32(w_val * f64(gamma[c]))
+			out[row_off + c] = f32_to_f16_bits(folded)
+		}
+	}
+	return out
+}
+
+// load_folded_norm_lora_weights folds gamma into weight_f16 and allocates/uploads
+// the device workspace and completion counter consumed by fused_ops_step_dispatch.
+pub fn (mut m Qwen4ExpModel) load_folded_norm_lora_weights(gamma []f32, weight_f16 []u16, out_dim int, in_dim int, max_rows int) ![]u16 {
+	folded := fold_rmsnorm_into_linear_f16(gamma, weight_f16, out_dim, in_dim)!
+	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
+		if max_rows <= 0 {
+			return error('load_folded_norm_lora_weights: max_rows must be > 0, got ${max_rows}')
+		}
+		m.graph_runner.invalidate_captured()
+		w_bytes := u64(folded.len) * u64(2)
+		ws_bytes := u64(max_rows) * u64(out_dim) * u64(4)
+		new_w := cuda.malloc_device(w_bytes)!
+		rc_w := cuda.memcpy_sync(new_w, folded.data, w_bytes, cuda.cuda_memcpy_host_to_device)
+		if rc_w != 0 {
+			cuda.free_device(new_w)
+			return error('load_folded_norm_lora_weights: H2D upload failed rc=${rc_w}')
+		}
+		new_ws := cuda.malloc_device(ws_bytes) or {
+			cuda.free_device(new_w)
+			return err
+		}
+		new_done := cuda.malloc_device(u64(4)) or {
+			cuda.free_device(new_ws)
+			cuda.free_device(new_w)
+			return err
+		}
+		if cuda.memset_async(new_done, 0, u64(4), m.streams.compute) != 0 {
+			cuda.free_device(new_done)
+			cuda.free_device(new_ws)
+			cuda.free_device(new_w)
+			return error('load_folded_norm_lora_weights: failed to zero done counter')
+		}
+		if m.fused_lora_w_folded != unsafe { nil } {
+			cuda.free_device(m.fused_lora_w_folded)
+		}
+		if m.fused_lora_workspace != unsafe { nil } {
+			cuda.free_device(voidptr(m.fused_lora_workspace))
+		}
+		if m.fused_lora_done_counter != unsafe { nil } {
+			cuda.free_device(voidptr(m.fused_lora_done_counter))
+		}
+		m.fused_lora_w_folded = new_w
+		m.fused_lora_workspace = unsafe { &f32(new_ws) }
+		m.fused_lora_done_counter = unsafe { &i32(new_done) }
+		m.fused_lora_epoch = 1
+	}
+	return folded
+}
+
+fn (mut m Qwen4ExpModel) maybe_load_folded_norm_lora_at_boot(dry_run bool) ! {
+	if dry_run || !cuda.is_cuda_enabled() || m.cfg.lora_spec.len == 0
+		|| m.cfg.kv_codec != 'fused_norm_lora' {
+		return
+	}
+	dims := m.model_dims()
+	h := dims.hidden_dim
+	if m.layer_weights.len == 0 || h <= 0 {
+		eprintln('[fused_ops] INFO: fused_norm_lora skipped at load (no layer weights or hidden_dim=${h})')
+		return
+	}
+	lw0 := m.layer_weights[0]
+	if lw0.in_norm_w == unsafe { nil } || lw0.q_lin.w == unsafe { nil } || lw0.q_lin.is_exl3
+		|| lw0.q_lin.sc != unsafe { nil } || lw0.q_lin.out_dim != h {
+		eprintln('[fused_ops] INFO: fused_norm_lora skipped at load (layer0 q_proj/in_norm_w not dense FP16 ${h}x${h})')
+		return
+	}
+	if u64(h) > u64(max_int) / u64(h) {
+		return error('maybe_load_folded_norm_lora_at_boot: hidden_dim=${h} overflows matrix size')
+	}
+	w_elems := h * h
+	mut gamma_f16 := []u16{len: h}
+	mut w_f16 := []u16{len: w_elems}
+	rc_g := cuda.memcpy_sync(gamma_f16.data, lw0.in_norm_w, u64(h) * u64(2),
+		cuda.cuda_memcpy_device_to_host)
+	if rc_g != 0 {
+		return error('maybe_load_folded_norm_lora_at_boot: layer0 in_norm_w D2H failed rc=${rc_g}')
+	}
+	rc_w := cuda.memcpy_sync(w_f16.data, lw0.q_lin.w, u64(w_elems) * u64(2),
+		cuda.cuda_memcpy_device_to_host)
+	if rc_w != 0 {
+		return error('maybe_load_folded_norm_lora_at_boot: layer0 q_proj D2H failed rc=${rc_w}')
+	}
+	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in [
+		'qwen3',
+		'qwen2',
+		'llama',
+	]
+	unit_offset := if !is_dense_arch && lw0.kind == .qsa_full_attention {
+		f32(1.0)
+	} else {
+		f32(0.0)
+	}
+	mut gamma_f32 := []f32{len: h}
+	for d := 0; d < h; d++ {
+		gamma_f32[d] = unit_offset + f16_bits_to_f32(gamma_f16[d])
+	}
+	rcap := m.streams_row_capacity()
+	max_rows := if rcap > 0 { rcap } else { 1 }
+	folded := m.load_folded_norm_lora_weights(gamma_f32, w_f16, h, h, max_rows)!
+	eprintln('[fused_ops] INFO: loaded folded_norm_lora layer0 (${h}x${h}, elems=${folded.len}, max_rows=${max_rows})')
+}
+
 // fused_ops_step_dispatch provides the live, runtime-gated fused-kernel dispatch hook
 // invoked from forward_step. Default unarmed descriptors are zero-cost no-ops
 // so default decode/prefill/vision paths remain unchanged unless explicitly armed.
@@ -413,15 +556,32 @@ pub fn (m &Qwen4ExpModel) fused_ops_step_dispatch(rows int, seq_len int, is_pref
 		mode:        moe_lru_mode
 		req_experts: m.act.d_expert_ids
 	}, m.streams.compute)
-	_ = dispatch_fused_norm_lora_gumbel(&FusedNormLoraGumbelArgs{
-		mode:     lora_mode
-		x:        m.act.normed
-		residual: m.act.residual
-		y:        m.act.hidden
-		rows:     i32(rows)
-		k_dim:    i32(dims.hidden_dim)
-		n_dim:    i32(dims.hidden_dim)
-	}, m.streams.compute)
+	if lora_mode > 0 {
+		if m.fused_lora_w_folded != unsafe { nil } && m.fused_lora_workspace != unsafe { nil }
+			&& m.fused_lora_done_counter != unsafe { nil } {
+			epoch := if m.fused_lora_epoch > 0 { m.fused_lora_epoch } else { i32(1) }
+			rc_fl := dispatch_fused_norm_lora_gumbel(&FusedNormLoraGumbelArgs{
+				mode:           1
+				x:              m.act.normed
+				w_folded:       m.fused_lora_w_folded
+				residual:       m.act.residual
+				d_workspace:    m.fused_lora_workspace
+				d_done_counter: m.fused_lora_done_counter
+				y:              m.act.hidden
+				rows:           i32(rows)
+				k_dim:          i32(dims.hidden_dim)
+				n_dim:          i32(dims.hidden_dim)
+				split_k:        1
+				dep_target:     0
+				epoch:          epoch
+			}, m.streams.compute)
+			if rc_fl != 0 {
+				eprintln('[fused_ops] WARN: dispatch_fused_norm_lora_gumbel mode 1 failed: rc=${rc_fl}')
+			}
+		} else {
+			eprintln('[fused_ops] WARN: fused_norm_lora mode 1 requested without load_folded_norm_lora_weights; skipping launch')
+		}
+	}
 	_ = dispatch_fused_cumulant_trie(&FusedCumulantTrieArgs{
 		mode:       trie_mode
 		batch_size: i32(rows)

@@ -303,7 +303,10 @@ void exl3_f16_64_to_nvfp4_kernel(
             input_ptr + (size_t)row * (size_t)k_dim + koff)[t];
         float2 f01 = __half22float2(v.x);
         float2 f23 = __half22float2(v.y);
-        o0 = f01.x; o1 = f01.y; o2 = f23.x; o3 = f23.y;
+        o0 = f01.x;
+        o1 = f01.y;
+        o2 = f23.x;
+        o3 = f23.y;
     }
 
     uint8_t sf_u8 = 0, q01 = 0, q23 = 0;
@@ -402,11 +405,6 @@ static const Nvfp4CublasLtApi& get_nvfp4_cublaslt_api() {
     return api;
 }
 
-struct Nvfp4RetiredPtr {
-    void* ptr;
-    Nvfp4RetiredPtr* next;
-};
-
 constexpr int kNvfp4MaxStreams = 16;
 
 static int nvfp4_get_stream_slot(
@@ -425,21 +423,6 @@ static int nvfp4_get_stream_slot(
         }
     }
     return -1;
-}
-
-struct Nvfp4ScratchTable {
-    std::mutex mu;
-    cudaStream_t streams[4][16][kNvfp4MaxStreams] = {};
-    bool valid[4][16][kNvfp4MaxStreams] = {};
-    uint8_t* ptrs[4][16][kNvfp4MaxStreams] = {};
-    size_t caps[4][16][kNvfp4MaxStreams] = {};
-    bool pinned[4][16][kNvfp4MaxStreams] = {};
-    Nvfp4RetiredPtr* retired[4][16][kNvfp4MaxStreams] = {};
-};
-
-static Nvfp4ScratchTable& nvfp4_scratch_table() {
-    static Nvfp4ScratchTable* tbl = new Nvfp4ScratchTable();
-    return *tbl;
 }
 
 struct Nvfp4PlanCacheEntry {
@@ -463,8 +446,7 @@ struct Nvfp4LtPlanTable {
     cublasLtHandle_t handles[16][kNvfp4MaxStreams] = {};
     cudaStream_t ws_streams[16][kNvfp4MaxStreams] = {};
     bool ws_valid[16][kNvfp4MaxStreams] = {};
-    void* ws_ptrs[16][kNvfp4MaxStreams] = {};
-    size_t ws_caps[16][kNvfp4MaxStreams] = {};
+    bool ws_pinned[16][kNvfp4MaxStreams] = {};
     Nvfp4PlanCacheEntry* plan_caches[16][kNvfp4MaxStreams] = {};
 };
 
@@ -473,44 +455,91 @@ static Nvfp4LtPlanTable& nvfp4_lt_plan_table() {
     return *tbl;
 }
 
+static void nvfp4_lt_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 16) return;
+    auto& ptbl = nvfp4_lt_plan_table();
+    std::lock_guard<std::mutex> tbl_lock(ptbl.slot_table_mu);
+    for (int i = 0; i < kNvfp4MaxStreams; ++i) {
+        if (ptbl.ws_valid[dev][i] && ptbl.ws_streams[dev][i] == s) {
+            std::lock_guard<std::mutex> slock(ptbl.slot_mu[dev][i]);
+            ptbl.ws_pinned[dev][i] = false;
+        }
+    }
+}
+
+static void nvfp4_lt_on_release(int cur_dev, cudaStream_t s) {
+    int32_t act[16] = {};
+    for (int dev = 0; dev < 16; ++dev) {
+        if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+        act[dev] = es_internal::es_dev_active_captured_graphs(dev);
+    }
+    Nvfp4PlanCacheEntry* to_delete_plans[16 * kNvfp4MaxStreams];
+    cublasLtHandle_t to_destroy_lt[16 * kNvfp4MaxStreams];
+    int n_plans = 0;
+    int n_lt = 0;
+    {
+        auto& ptbl = nvfp4_lt_plan_table();
+        std::lock_guard<std::mutex> tbl_lock(ptbl.slot_table_mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            if (s != nullptr && cur_dev >= 0 && dev != cur_dev) continue;
+            for (int i = 0; i < kNvfp4MaxStreams; ++i) {
+                if (!ptbl.ws_valid[dev][i] || ptbl.ws_streams[dev][i] != s) continue;
+                std::lock_guard<std::mutex> slock(ptbl.slot_mu[dev][i]);
+                if (ptbl.ws_pinned[dev][i] || act[dev] > 0) {
+                    fprintf(stderr,
+                            "release_gemv_exl3_nvfp4_stream: skipping graph-pinned slot=%d dev=%d\n",
+                            i, dev);
+                    continue;
+                }
+                ptbl.ws_pinned[dev][i] = false;
+                if (ptbl.plan_caches[dev][i] && n_plans < 16 * kNvfp4MaxStreams) {
+                    to_delete_plans[n_plans++] = ptbl.plan_caches[dev][i];
+                }
+                ptbl.plan_caches[dev][i] = nullptr;
+                if (ptbl.handles[dev][i] && n_lt < 16 * kNvfp4MaxStreams) {
+                    to_destroy_lt[n_lt++] = ptbl.handles[dev][i];
+                }
+                ptbl.handles[dev][i] = nullptr;
+                ptbl.ws_streams[dev][i] = nullptr;
+                ptbl.ws_valid[dev][i] = false;
+            }
+        }
+    }
+    const Nvfp4CublasLtApi& api = get_nvfp4_cublaslt_api();
+    for (int i = 0; i < n_plans; ++i) {
+        Nvfp4PlanCacheEntry* pc = to_delete_plans[i];
+        if (api.ready) {
+            for (int j = 0; j < kNvfp4PlanCacheSz; ++j) {
+                if (!pc[j].valid) continue;
+                if (pc[j].c_desc) api.layout_destroy(pc[j].c_desc);
+                if (pc[j].b_desc) api.layout_destroy(pc[j].b_desc);
+                if (pc[j].a_desc) api.layout_destroy(pc[j].a_desc);
+                if (pc[j].op_desc) api.desc_destroy(pc[j].op_desc);
+            }
+        }
+        delete[] pc;
+    }
+    for (int i = 0; i < n_lt; ++i) {
+        if (api.destroy) api.destroy(to_destroy_lt[i]);
+    }
+}
+
 static uint8_t* get_nvfp4_scratch_slot(int slot, size_t need_bytes, cudaStream_t s) {
-    if (need_bytes == 0 || slot < 0 || slot >= 4) return nullptr;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    auto& tbl = nvfp4_scratch_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
-    const int st_idx = nvfp4_get_stream_slot(tbl.streams[slot][dev], tbl.valid[slot][dev], s);
-    if (st_idx < 0) return nullptr;
-    if (tbl.ptrs[slot][dev][st_idx] && tbl.caps[slot][dev][st_idx] >= need_bytes) {
-        if (capturing) tbl.pinned[slot][dev][st_idx] = true;
-        return tbl.ptrs[slot][dev][st_idx];
-    }
-    if (capturing) return nullptr;
-    uint8_t* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    if (tbl.ptrs[slot][dev][st_idx]) {
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(p);
-            return nullptr;
-        }
-        if (tbl.pinned[slot][dev][st_idx]) {
-            tbl.retired[slot][dev][st_idx] = new Nvfp4RetiredPtr{
-                tbl.ptrs[slot][dev][st_idx], tbl.retired[slot][dev][st_idx]};
-        } else if (cudaFree(tbl.ptrs[slot][dev][st_idx]) != cudaSuccess) {
-            (void)cudaGetLastError();
-        }
-        tbl.pinned[slot][dev][st_idx] = false;
-    }
-    tbl.ptrs[slot][dev][st_idx] = p;
-    tbl.caps[slot][dev][st_idx] = need_bytes;
-    return p;
+    if (need_bytes == 0 || slot < 0 || slot >= 3) return nullptr;
+    static std::mutex s_mu[3];
+    static es_internal::EsStreamBufSlot s_slots[3][es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[3][es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots[slot], s_ret[slot], s_mu[slot], nullptr, 0, need_bytes, false, s);
+}
+
+static uint8_t* get_nvfp4_lt_ws(size_t need_bytes, cudaStream_t s) {
+    if (need_bytes == 0) return nullptr;
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_ret, s_mu, nullptr, 0, need_bytes, false, s);
 }
 
 }  // namespace
@@ -584,6 +613,19 @@ bool run_cublaslt_nvfp4_matmul(
     int base_slot = (int)(h & (CACHE_SZ - 1));
 
     int stream_slot = -1;
+    es_internal::es_register_stream_graph_unpin_cb(&nvfp4_lt_on_unpin);
+    es_internal::es_register_stream_release_cb(&nvfp4_lt_on_release);
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing)) return false;
+    const size_t want_ws = 32ULL * 1024ULL * 1024ULL;
+    uint8_t* pooled_ws = get_nvfp4_lt_ws(want_ws, stream);
+    if (pooled_ws != nullptr) {
+        ws_ptr = pooled_ws;
+        ws_bytes = want_ws;
+    } else {
+        ws_ptr = nullptr;
+        ws_bytes = 0;
+    }
     {
         std::lock_guard<std::mutex> tbl_lock(ptbl.slot_table_mu);
         stream_slot = nvfp4_get_stream_slot(ptbl.ws_streams[dev], ptbl.ws_valid[dev], stream);
@@ -593,24 +635,13 @@ bool run_cublaslt_nvfp4_matmul(
     std::lock_guard<std::mutex> lock(ptbl.slot_mu[dev][stream_slot]);
     lt_h = ptbl.handles[dev][stream_slot];
     if (!lt_h) {
+        if (capturing) return false;
         if (api.create(&lt_h) != CUBLAS_STATUS_SUCCESS) return false;
         ptbl.handles[dev][stream_slot] = lt_h;
     }
-    if (!ptbl.ws_ptrs[dev][stream_slot]) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                          cap_status != cudaStreamCaptureStatusNone);
-        if (!capturing) {
-            size_t want = 32ULL * 1024ULL * 1024ULL;
-            void* p = nullptr;
-            if (cudaMalloc(&p, want) == cudaSuccess) {
-                ptbl.ws_ptrs[dev][stream_slot] = p;
-                ptbl.ws_caps[dev][stream_slot] = want;
-            }
-        }
+    if (capturing) {
+        ptbl.ws_pinned[dev][stream_slot] = true;
     }
-    ws_ptr = ptbl.ws_ptrs[dev][stream_slot];
-    ws_bytes = ptbl.ws_caps[dev][stream_slot];
 
     PlanCacheEntry* plan_cache = ptbl.plan_caches[dev][stream_slot];
     if (!plan_cache) {
@@ -765,9 +796,8 @@ bool es_exl3_try_nvfp4_prefill(
     if (svh && (n_dim & 127) != 0) {
         return false;
     }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
+    bool capturing = false;
+    if (!es_internal::es_stream_capture_query(stream, &capturing) || capturing) {
         return false;
     }
 
@@ -841,96 +871,10 @@ bool es_exl3_try_nvfp4_prefill(
 
 void release_gemv_exl3_nvfp4_stream(cudaStream_t s) {
     if (!s) return;
+    int cur_dev = -1;
+    const bool have_dev = es_internal::es_pin_cur_device(cur_dev);
     (void)cudaStreamSynchronize(s);
-    struct PendingFree { int dev; void* ptr; };
-    struct PendingRetired { int dev; Nvfp4RetiredPtr* head; };
-    PendingFree to_free[16 * kNvfp4MaxStreams * 5];
-    PendingRetired to_drain[16 * kNvfp4MaxStreams * 4];
-    Nvfp4PlanCacheEntry* to_delete_plans[16 * kNvfp4MaxStreams];
-    cublasLtHandle_t to_destroy_lt[16 * kNvfp4MaxStreams];
-    int n_free = 0;
-    int n_drain = 0;
-    int n_plans = 0;
-    int n_lt = 0;
-    {
-        auto& stbl = nvfp4_scratch_table();
-        std::lock_guard<std::mutex> lock(stbl.mu);
-        for (int slot = 0; slot < 4; ++slot) {
-            for (int dev = 0; dev < 16; ++dev) {
-                for (int i = 0; i < kNvfp4MaxStreams; ++i) {
-                    if (stbl.valid[slot][dev][i] && stbl.streams[slot][dev][i] == s) {
-                        if (stbl.ptrs[slot][dev][i] && n_free < (int)(sizeof(to_free) / sizeof(to_free[0]))) {
-                            to_free[n_free++] = {dev, stbl.ptrs[slot][dev][i]};
-                        }
-                        if (stbl.retired[slot][dev][i] && n_drain < (int)(sizeof(to_drain) / sizeof(to_drain[0]))) {
-                            to_drain[n_drain++] = {dev, stbl.retired[slot][dev][i]};
-                        }
-                        stbl.ptrs[slot][dev][i] = nullptr;
-                        stbl.caps[slot][dev][i] = 0;
-                        stbl.pinned[slot][dev][i] = false;
-                        stbl.retired[slot][dev][i] = nullptr;
-                        stbl.streams[slot][dev][i] = nullptr;
-                        stbl.valid[slot][dev][i] = false;
-                    }
-                }
-            }
-        }
-    }
-    {
-        auto& ptbl = nvfp4_lt_plan_table();
-        std::lock_guard<std::mutex> tbl_lock(ptbl.slot_table_mu);
-        for (int dev = 0; dev < 16; ++dev) {
-            for (int i = 0; i < kNvfp4MaxStreams; ++i) {
-                if (ptbl.ws_valid[dev][i] && ptbl.ws_streams[dev][i] == s) {
-                    std::lock_guard<std::mutex> slock(ptbl.slot_mu[dev][i]);
-                    if (ptbl.ws_ptrs[dev][i] && n_free < (int)(sizeof(to_free) / sizeof(to_free[0]))) {
-                        to_free[n_free++] = {dev, ptbl.ws_ptrs[dev][i]};
-                    }
-                    ptbl.ws_ptrs[dev][i] = nullptr;
-                    ptbl.ws_caps[dev][i] = 0;
-                    if (ptbl.plan_caches[dev][i] && n_plans < 16 * kNvfp4MaxStreams) {
-                        to_delete_plans[n_plans++] = ptbl.plan_caches[dev][i];
-                    }
-                    ptbl.plan_caches[dev][i] = nullptr;
-                    if (ptbl.handles[dev][i] && n_lt < 16 * kNvfp4MaxStreams) {
-                        to_destroy_lt[n_lt++] = ptbl.handles[dev][i];
-                    }
-                    ptbl.handles[dev][i] = nullptr;
-                    ptbl.ws_streams[dev][i] = nullptr;
-                    ptbl.ws_valid[dev][i] = false;
-                }
-            }
-        }
-    }
-    const Nvfp4CublasLtApi& api = get_nvfp4_cublaslt_api();
-    for (int i = 0; i < n_plans; ++i) {
-        Nvfp4PlanCacheEntry* pc = to_delete_plans[i];
-        if (api.ready) {
-            for (int j = 0; j < kNvfp4PlanCacheSz; ++j) {
-                if (!pc[j].valid) continue;
-                if (pc[j].c_desc) api.layout_destroy(pc[j].c_desc);
-                if (pc[j].b_desc) api.layout_destroy(pc[j].b_desc);
-                if (pc[j].a_desc) api.layout_destroy(pc[j].a_desc);
-                if (pc[j].op_desc) api.desc_destroy(pc[j].op_desc);
-            }
-        }
-        delete[] pc;
-    }
-    for (int i = 0; i < n_lt; ++i) {
-        if (api.destroy) api.destroy(to_destroy_lt[i]);
-    }
-    for (int i = 0; i < n_free; ++i) {
-        es_free_buf_on_dev(to_free[i].dev, to_free[i].ptr);
-    }
-    for (int i = 0; i < n_drain; ++i) {
-        Nvfp4RetiredPtr* cur = to_drain[i].head;
-        while (cur) {
-            Nvfp4RetiredPtr* next = cur->next;
-            if (cur->ptr) es_free_buf_on_dev(to_drain[i].dev, cur->ptr);
-            delete cur;
-            cur = next;
-        }
-    }
+    nvfp4_lt_on_release(have_dev ? cur_dev : -1, s);
 }
 
 }  // namespace es_internal

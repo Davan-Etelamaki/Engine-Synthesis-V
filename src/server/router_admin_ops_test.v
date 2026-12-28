@@ -29,6 +29,7 @@ fn rao_req(method http.Method, url string, body string) http.Request {
 
 fn test_router_admin_ops_metrics_prometheus_and_json_eager_fallback() {
 	_, mut h := rao_new_handler()
+	defer { h.close_resources() }
 
 	// 1. Prometheus text format must include es_eager_fallback 0 and core counters.
 	r_prom := h.handle(rao_req(.get, '/metrics', ''))
@@ -54,6 +55,7 @@ fn test_router_admin_ops_metrics_prometheus_and_json_eager_fallback() {
 
 fn test_router_admin_ops_snapshots_lifecycle_and_validation() {
 	_, mut h := rao_new_handler()
+	defer { h.close_resources() }
 
 	// Invalid JSON body -> 400.
 	r_bad := h.handle(rao_req(.post, '/v1/snapshots', '{not-json'))
@@ -93,6 +95,7 @@ fn test_router_admin_ops_snapshots_lifecycle_and_validation() {
 
 fn test_router_admin_ops_cache_memory_slots_and_telemetry() {
 	_, mut h := rao_new_handler()
+	defer { h.close_resources() }
 
 	r_mem := h.handle(rao_req(.get, '/v1/cache/memory', ''))
 	assert r_mem.status_code == 200
@@ -114,6 +117,7 @@ fn test_router_admin_ops_cache_memory_slots_and_telemetry() {
 
 fn test_router_admin_ops_metrics_lockfree_snapshot_propagation() {
 	_, mut h := rao_new_handler()
+	defer { h.close_resources() }
 	h.metrics.mu.@lock()
 	h.metrics.requests_total = 7
 	h.metrics.prompt_tokens_total = 120

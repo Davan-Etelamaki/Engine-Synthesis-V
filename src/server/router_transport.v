@@ -835,7 +835,8 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 	conn.set_read_timeout(time.Duration(i64(http_read_deadline_ns())))
 	conn.set_write_timeout(http_write_timeout())
 	peer_ip := conn.peer_ip() or { 'local' }
-	if h.cidr_rules.len > 0 && !substrate.cidr_allows_ip(h.cidr_rules, peer_ip) {
+	cidr_rules := h.live_cidr_rules()
+	if cidr_rules.len > 0 && !substrate.cidr_allows_ip(cidr_rules, peer_ip) {
 		write_http_response_pooled_logged(mut conn, mut h.buf_pool, err_resp(.forbidden, 'Forbidden: client IP not allowed', 'ip_not_allowed'), false, 'cidr_reject')
 		return
 	}

@@ -435,28 +435,13 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 		}
 	}
 
-	// 5. Whole-repo pub fn ratchet + watchdogs
+	// 5. Whole-repo pub fn zero-unwired compliance + watchdogs (hard 0, no ratchet baseline)
 	repo_unwired := resolve_repo_pub_fn_unwired(&g)
 	mut mod_counts := map[string]int{}
 	for row in repo_unwired {
 		if t := row.index('\t') {
 			m := row[..t]
 			mod_counts[m] = mod_counts[m] + 1
-		}
-	}
-	mut ratchet_ceiling := map[string]int{}
-	ratchet_file := '${clean_root}/scripts/wiring_ratchet.baseline'
-	if os.is_file(ratchet_file) {
-		rc_txt := os.read_file(ratchet_file) or { '' }
-		for l in rc_txt.split_into_lines() {
-			tl := l.trim_space()
-			if tl.len == 0 || tl.starts_with('#') {
-				continue
-			}
-			toks := tl.fields()
-			if toks.len >= 2 {
-				ratchet_ceiling[toks[0]] = toks[1].int()
-			}
 		}
 	}
 
@@ -480,7 +465,7 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 			watchdogs << 'ISA guard missing __CUDA_ARCH__ in ${l2_hint}'
 		}
 	}
-	// Check src/*/ module ratchets and test coverage
+	// Check src/*/ module zero-unwired compliance (hard 0) and test coverage
 	src_subdirs := os.ls(src_dir) or { []string{} }
 	for sub in src_subdirs {
 		full := '${src_dir}/${sub}'
@@ -488,11 +473,8 @@ fn run_zero_unwired(repo_root string, report_only bool, json_out bool) int {
 			continue
 		}
 		cur_cnt := mod_counts[sub]
-		max_allowed := ratchet_ceiling[sub]
-		if cur_cnt > max_allowed {
-			watchdogs << 'module src/${sub} unwired pub fn=${cur_cnt} exceeds ratchet ceiling=${max_allowed}'
-		} else if sub in ratchet_ceiling && cur_cnt < max_allowed {
-			watchdogs << 'module src/${sub} unwired pub fn=${cur_cnt} below ratchet ceiling=${max_allowed}'
+		if cur_cnt > 0 {
+			watchdogs << 'module src/${sub} unwired pub fn=${cur_cnt} (must be 0)'
 		}
 		if sub !in mod_has_test {
 			watchdogs << 'module src/${sub} has 0 *_test.v files'

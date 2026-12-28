@@ -1181,8 +1181,10 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 	pre_ep := unet_weights_epoch(&gw)
 	snap := unet_capture_prom_snap(&gw, pre_ep)
 	assert !snap.has_non_bf16, 'positive control: all uploaded weights must be BF16'
-	unet_bind_cross_kv(&ck, voidptr(&gw), pre_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
-		panic('initial bind failed: ${err}')
+	unsafe {
+		unet_bind_cross_kv(&ck, voidptr(&gw), pre_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
+			panic('initial bind failed: ${err}')
+		}
 	}
 	ck.ctx_ptr = d_ctx
 	ck.ctx_len = 3
@@ -1197,8 +1199,10 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 	assert post_ep == pre_ep, 'workspace growth mutated unet_weights_epoch (${pre_ep} -> ${post_ep})'
 	ok_ws, ver_ep := unet_verify_promoted_epoch(&gw, &snap)
 	assert ok_ws && ver_ep == pre_ep, 'unet_verify_promoted_epoch rejected pure workspace growth'
-	unet_bind_cross_kv(&ck, voidptr(&gw), post_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
-		panic('cross_kv rebind after workspace growth failed: ${err}')
+	unsafe {
+		unet_bind_cross_kv(&ck, voidptr(&gw), post_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
+			panic('cross_kv rebind after workspace growth failed: ${err}')
+		}
 	}
 
 	// Simulate EXL3 FWHT-128 BF16 cache growth: __exl3_had_bf16__:* entry + both counters grow identically.
@@ -1218,8 +1222,10 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 	assert post_exl3_ep == pre_ep, 'EXL3 cache growth mutated unet_weights_epoch (${pre_ep} -> ${post_exl3_ep})'
 	ok_exl3, ver_exl3_ep := unet_verify_promoted_epoch(&gw, &snap)
 	assert ok_exl3 && ver_exl3_ep == pre_ep, 'unet_verify_promoted_epoch rejected derived EXL3 cache growth'
-	unet_bind_cross_kv(&ck, voidptr(&gw), post_exl3_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
-		panic('cross_kv rebind after EXL3 cache growth failed: ${err}')
+	unsafe {
+		unet_bind_cross_kv(&ck, voidptr(&gw), post_exl3_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
+			panic('cross_kv rebind after EXL3 cache growth failed: ${err}')
+		}
 	}
 
 	// Negative 1: weights_vram skew (total_vram_bytes changes without workspace_bytes/exl3_had_cache_bytes) must fail RED.
@@ -1245,8 +1251,10 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 	ok_swap, _ := unet_verify_promoted_epoch(&gw, &snap)
 	assert !ok_swap, 'unet_verify_promoted_epoch must reject dev_ptr swap'
 	mut swap_err := ''
-	unet_bind_cross_kv(&ck, voidptr(&gw), mut_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
-		swap_err = err.msg()
+	unsafe {
+		unet_bind_cross_kv(&ck, voidptr(&gw), mut_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
+			swap_err = err.msg()
+		}
 	}
 	gw.dense_tensors[swap_key] = orig
 	cuda.free_device(d_alt)

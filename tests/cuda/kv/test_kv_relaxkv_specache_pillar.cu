@@ -335,7 +335,9 @@ void run_kv_law33_poison_roofline_sabotage(int& fails) {
     fill_rand_f16(h_v, rng, -0.5f, 0.5f);
 
     law33::GuardedBuf<half> g_q(q_n), g_k(kv_n), g_v(kv_n), g_o(q_n);
-    g_q.upload(h_q); g_k.upload(h_k); g_v.upload(h_v);
+    g_q.upload(h_q);
+    g_k.upload(h_k);
+    g_v.upload(h_v);
     g_o.poison_and_verify(0x1);
 
     auto launch = [&]() {

@@ -131,8 +131,10 @@ struct DeterministicRng {
 static double max_abs_diff_f16(const std::vector<half>& got, const std::vector<double>& ref) {
     double m = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        double d = std::fabs(static_cast<double>(__half2float(got[i])) - ref[i]);
-        if (d > m) m = d;
+        double g = static_cast<double>(__half2float(got[i]));
+        if (!std::isfinite(g) || !std::isfinite(ref[i])) return INFINITY;
+        double d = std::fabs(g - ref[i]);
+        if (!(d <= m)) m = d;
     }
     return m;
 }
@@ -140,8 +142,10 @@ static double max_abs_diff_f16(const std::vector<half>& got, const std::vector<d
 static double max_abs_diff_f32(const std::vector<float>& got, const std::vector<double>& ref) {
     double m = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        double d = std::fabs(static_cast<double>(got[i]) - ref[i]);
-        if (d > m) m = d;
+        double g = static_cast<double>(got[i]);
+        if (!std::isfinite(g) || !std::isfinite(ref[i])) return INFINITY;
+        double d = std::fabs(g - ref[i]);
+        if (!(d <= m)) m = d;
     }
     return m;
 }
@@ -211,8 +215,11 @@ static bool test_folded_rmsnorm_splitk() {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<half> h_y1(rows * n_dim);
+    int32_t done_after_sk1 = 0;
     CUDA_CHECK(cudaMemcpy(h_y1.data(), d_y, h_y1.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&done_after_sk1, d_done, sizeof(int32_t), cudaMemcpyDeviceToHost));
     double err1 = max_abs_diff_f16(h_y1, ref);
+    const int32_t expect_sk1_done = ((n_dim + 3) / 4) * rows;
 
     // Split-K = 4 (workspace reduce + self-zeroing check across 2 consecutive calls without memset)
     ES_CHECK(es_folded_rmsnorm_splitk_add_f16(
@@ -229,6 +236,12 @@ static bool test_folded_rmsnorm_splitk() {
     CUDA_CHECK(cudaMemcpy(h_y4.data(), d_y, h_y4.size() * sizeof(half), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_ws.data(), d_ws, h_ws.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(&done_after, d_done, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const int32_t expect_total_done = expect_sk1_done + 2 * rows;
+
+    // Fail-closed validation: dep_target > 0 with epoch == 0 must be rejected.
+    es_status_t bad_epoch_st = es_folded_rmsnorm_splitk_add_f16(
+        d_x, d_w, d_res, d_ws, d_dep, d_done, d_y,
+        rows, k_dim, n_dim, 1, 1, 0, eps, nullptr);
 
     double err4 = max_abs_diff_f16(h_y4, ref);
     float max_ws_nonzero = 0.0f;
@@ -248,9 +261,12 @@ static bool test_folded_rmsnorm_splitk() {
     CUDA_CHECK(cudaFree(d_done));
 
     bool ok = (err1 < 2e-2) && (err4 < 2e-2) && (max_ws_nonzero == 0.0f) &&
-              (done_after > 0) && (err_sab > 0.4);
-    std::printf("[folded_rmsnorm_splitk] err_sk1=%.6f err_sk4=%.6f ws_zero=%.1f done_cnt=%d sab_err=%.4f -> %s\n",
-                err1, err4, max_ws_nonzero, done_after, err_sab, ok ? "PASS" : "FAIL");
+              (done_after_sk1 == expect_sk1_done) && (done_after == expect_total_done) &&
+              (bad_epoch_st == ES_ERR_INVALID_ARG) && (err_sab > 0.4);
+    std::printf("[folded_rmsnorm_splitk] err_sk1=%.6f err_sk4=%.6f ws_zero=%.1f done_sk1=%d/%d done_tot=%d/%d bad_ep=%d sab_err=%.4f -> %s\n",
+                err1, err4, max_ws_nonzero, done_after_sk1, expect_sk1_done,
+                done_after, expect_total_done, static_cast<int>(bad_epoch_st),
+                err_sab, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -415,9 +431,15 @@ static bool test_lora_stacked_blockdiag() {
     for (size_t i = 0; i < ref_sab.size(); ++i) ref_sab[i] = __half2float(h_y_init[i]);
     double err_sab = max_abs_diff_f16(h_y_out, ref_sab);
 
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
-    CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_ro)); CUDA_CHECK(cudaFree(d_rl));
-    CUDA_CHECK(cudaFree(d_oo)); CUDA_CHECK(cudaFree(d_ol)); CUDA_CHECK(cudaFree(d_bo));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_y));
+    CUDA_CHECK(cudaFree(d_ro));
+    CUDA_CHECK(cudaFree(d_rl));
+    CUDA_CHECK(cudaFree(d_oo));
+    CUDA_CHECK(cudaFree(d_ol));
+    CUDA_CHECK(cudaFree(d_bo));
     CUDA_CHECK(cudaFree(d_sc)); CUDA_CHECK(cudaFree(d_mid));
 
     bool ok = bypass_exact && (err < 2e-2) && (err_sab > 0.1);
@@ -497,7 +519,9 @@ static bool test_shared_gumbel_sampler() {
     }
 
     CUDA_CHECK(cudaFree(d_t)); CUDA_CHECK(cudaFree(d_d));
-    CUDA_CHECK(cudaFree(d_out_t)); CUDA_CHECK(cudaFree(d_out_d)); CUDA_CHECK(cudaFree(d_out_indep));
+    CUDA_CHECK(cudaFree(d_out_t));
+    CUDA_CHECK(cudaFree(d_out_d));
+    CUDA_CHECK(cudaFree(d_out_indep));
 
     bool ok = (exact_ref == bsz) && (coupled_agree >= 24) && (indep_agree < coupled_agree);
     std::printf("[shared_gumbel_sampler] exact_ref=%d/%d coupled_agree=%d/%d indep_sab=%d/%d -> %s\n",
@@ -580,7 +604,9 @@ static bool test_lmhead_3bit_mma() {
     double err_sab = max_abs_diff_f32(h_logits_sab, ref);
 
     CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_codes));
-    CUDA_CHECK(cudaFree(d_sc)); CUDA_CHECK(cudaFree(d_zp)); CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_sc));
+    CUDA_CHECK(cudaFree(d_zp));
+    CUDA_CHECK(cudaFree(d_logits));
 
     bool ok = (err < 1.5e-2) && (err_sab > 0.1);
     std::printf("[lmhead_3bit_mma] max_err=%.6f sab_err=%.4f -> %s\n", err, err_sab, ok ? "PASS" : "FAIL");
@@ -745,9 +771,15 @@ static bool test_gdn_compact_decode_prep() {
     ref_g_sab[0] += 0.25;
     double err_sab = max_abs_diff_f32(got_g, ref_g_sab);
 
-    CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
-    CUDA_CHECK(cudaFree(d_alog)); CUDA_CHECK(cudaFree(d_dt)); CUDA_CHECK(cudaFree(d_qo));
-    CUDA_CHECK(cudaFree(d_ko)); CUDA_CHECK(cudaFree(d_vo)); CUDA_CHECK(cudaFree(d_go));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_alog));
+    CUDA_CHECK(cudaFree(d_dt));
+    CUDA_CHECK(cudaFree(d_qo));
+    CUDA_CHECK(cudaFree(d_ko));
+    CUDA_CHECK(cudaFree(d_vo));
+    CUDA_CHECK(cudaFree(d_go));
     CUDA_CHECK(cudaFree(d_bo));
 
     bool ok = (eq < 2e-3) && (ek < 2e-3) && (ev == 0.0) &&
@@ -797,7 +829,41 @@ static bool run_law33_poison_roofline_sabotage_f16(const char* tag) {
 
 }  // namespace
 
-int main() {
+// Forced-timeout trap proof MUST run in its own process because __trap() permanently
+// poisons the active CUDA context. Standalone invocation:
+//   LD_PRELOAD=$PWD/build/lib/sm_120/libes_kernels.so ./build/tests/sm_120/ops/test_fused_norm_lora_lmhead --test-dep-timeout
+static bool test_folded_rmsnorm_dep_timeout_trap() {
+    const int rows = 1, k_dim = 64, n_dim = 4;
+    half *d_x = nullptr, *d_w = nullptr, *d_y = nullptr;
+    int32_t *d_dep = nullptr, *d_done = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, rows * k_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, n_dim * k_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y, rows * n_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_dep, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_done, sizeof(int32_t)));
+
+    std::vector<uint16_t> h_nan(rows * n_dim, 0x7E00u);
+    CUDA_CHECK(cudaMemset(d_x, 0, rows * k_dim * sizeof(half)));
+    CUDA_CHECK(cudaMemset(d_w, 0, n_dim * k_dim * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(d_y, h_nan.data(), h_nan.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_dep, 0, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d_done, 0, sizeof(int32_t)));
+
+    es_status_t launch_st = es_folded_rmsnorm_splitk_add_f16(
+        d_x, d_w, nullptr, nullptr, d_dep, d_done, d_y,
+        rows, k_dim, n_dim, 1, 1, 1, 1e-5f, nullptr);
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    bool trapped = (launch_st == ES_OK) && (sync_err != cudaSuccess);
+    std::printf("[folded_rmsnorm_dep_timeout_trap] launch=%d sync_err=%d (%s) -> %s\n",
+                static_cast<int>(launch_st), static_cast<int>(sync_err),
+                cudaGetErrorString(sync_err), trapped ? "PASS" : "FAIL");
+    return trapped;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--test-dep-timeout") == 0) {
+        return test_folded_rmsnorm_dep_timeout_trap() ? 0 : 1;
+    }
     int passed = 0;
     const int total = 8;
     passed += test_folded_rmsnorm_splitk() ? 1 : 0;

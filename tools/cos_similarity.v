@@ -208,7 +208,7 @@ fn list_files(root string) []string {
 }
 
 fn pair_run(ref_root string, cand_root string, dim int, thr f64, dtype string) int {
-	mut fail := 0
+	mut fail_count := 0
 	ref_is_dir := os.is_dir(ref_root)
 	cand_is_dir := os.is_dir(cand_root)
 	if ref_is_dir != cand_is_dir {
@@ -221,9 +221,9 @@ fn pair_run(ref_root string, cand_root string, dim int, thr f64, dtype string) i
 		res := row_stats(decode_words(rb, dtype), decode_words(cb, dtype), dim, thr, os.base(ref_root))
 		emit(res, thr)
 		if !res.pass {
-			fail++
+			fail_count++
 		}
-		return fail
+		return fail_count
 	}
 	rf := list_files(ref_root)
 	cf := list_files(cand_root)
@@ -242,11 +242,11 @@ fn pair_run(ref_root string, cand_root string, dim int, thr f64, dtype string) i
 		res := row_stats(decode_words(rb, dtype), decode_words(cb, dtype), dim, thr, rname)
 		emit(res, thr)
 		if !res.pass {
-			fail++
+			fail_count++
 		}
 		i++
 	}
-	return fail
+	return fail_count
 }
 
 // ---------- json mode (R-5 ruling, message:0c72d3a1) ----------

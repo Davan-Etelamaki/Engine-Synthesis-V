@@ -184,6 +184,63 @@ es_status_t es_diff_cfg_zero_star_f32(
     int64_t n,
     es_stream_t stream);
 
+/* Image-synthesis CUDA kernels (defined in kernels/cuda/ops/image_synth_ops.cu). */
+es_status_t es_patchmatch_vote_f32(
+    const float* src_rgb,
+    const int32_t* nnf_xy,
+    const float* nnf_dist,
+    const uint8_t* mask,
+    float* dst_rgb,
+    int32_t w,
+    int32_t h,
+    int32_t patch_radius,
+    float weight_sigma,
+    es_stream_t stream);
+
+es_status_t es_jbu_mask_upsample_f32(
+    const float* low_mask,
+    const float* guide_rgb,
+    float* out_mask,
+    int32_t low_w,
+    int32_t low_h,
+    int32_t high_w,
+    int32_t high_h,
+    int32_t radius,
+    float sigma_spatial,
+    float sigma_range,
+    es_stream_t stream);
+
+es_status_t es_geodesic_feather_step_f32(
+    const float* dist_in,
+    const float* guide_rgb,
+    const uint8_t* seed_mask,
+    float* dist_out,
+    int32_t w,
+    int32_t h,
+    float spatial_step,
+    float color_weight,
+    es_stream_t stream);
+
+es_status_t es_premul_area_downscale_u8(
+    const uint8_t* src_rgba,
+    uint8_t* dst_rgba,
+    int32_t src_w,
+    int32_t src_h,
+    int32_t dst_w,
+    int32_t dst_h,
+    es_stream_t stream);
+
+es_status_t es_lindeberg_gauss_sep_f32(
+    const float* src,
+    float* tmp,
+    float* dst,
+    int32_t w,
+    int32_t h,
+    int32_t channels,
+    float sigma,
+    int32_t radius,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

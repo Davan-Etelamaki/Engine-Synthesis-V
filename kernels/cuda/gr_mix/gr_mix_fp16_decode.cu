@@ -407,7 +407,12 @@ es_status_t gr_launch_decode_fast_path(
     int32_t k_hc = hc_mult * hidden_dim;
     float inv_hidden = 1.0f / (float)hidden_dim;
     float inv_hc = 1.0f / (float)hc_mult;
-    GrStaticBufs bufs = get_gr_static_bufs();
+    GrStaticBufs bufs = get_gr_static_bufs(cu_stream);
+    if (bufs.norm_s_f16 == nullptr || bufs.down_partials == nullptr ||
+        bufs.t_f16 == nullptr || bufs.inject_f32 == nullptr ||
+        bufs.splitk_done == nullptr) {
+        return ES_ERR_CUDA;
+    }
 
     // Step A: Normalize streams into static norm_s_f16 arena.
     dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);

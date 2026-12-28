@@ -1079,9 +1079,13 @@ void test_eg2_theorems(const TestArgs& args, int& fails) {
         }
         report_case("eg2_dequant_exl3_had_homog_gemv_equiv", all_pass, worst_homog, worst_gemv, 0.0f, 0.0, 0.0, fails);
 
-        CUDA_CHECK(cudaFree(d_trellis)); CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_svh));
+        CUDA_CHECK(cudaFree(d_trellis));
+        CUDA_CHECK(cudaFree(d_suh));
+        CUDA_CHECK(cudaFree(d_svh));
         CUDA_CHECK(cudaFree(d_suh_s)); CUDA_CHECK(cudaFree(d_svh_s));
-        CUDA_CHECK(cudaFree(d_x16)); CUDA_CHECK(cudaFree(d_work16)); CUDA_CHECK(cudaFree(d_y16));
+        CUDA_CHECK(cudaFree(d_x16));
+        CUDA_CHECK(cudaFree(d_work16));
+        CUDA_CHECK(cudaFree(d_y16));
         CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_ws));
         CUDA_CHECK(cudaFree(d_x32)); CUDA_CHECK(cudaFree(d_y32));
     }

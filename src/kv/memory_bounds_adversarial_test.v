@@ -4,8 +4,10 @@
 // and RunDeletionFence under sustained churn and failure injection.
 module kv
 
+import cuda
 import os
 import storage
+import strconv
 
 fn test_store_offloaded_prefix_page_case_a_zero_ram_budget_never_leaks_heap() {
 	// Without DiskTier: max_ram_bytes == 0 must reject cleanly without inserting into ram_pages.
@@ -231,4 +233,241 @@ fn test_sgf_orbital_and_run_deletion_fence_strict_bounds() {
 	}
 	assert ctrl.entity_latest.len <= sgf_orbital_max_entity_entries
 	assert ctrl.doc_freq.len <= sgf_orbital_max_doc_freq_entries
+}
+
+fn test_page_provenance_table_evicts_stale_before_live_and_fifo() {
+	mut prov := new_page_provenance_table()
+	// Populate up to cap with page 0 invalidated (stale), pages 1..131071 live.
+	mut st_stale := prov.issue_stamp(0)
+	prov.invalidate_page(0)
+	mut st_live_first := PageStamp{}
+	mut st_live_last := PageStamp{}
+	for pid in 1 .. 131072 {
+		st := prov.issue_stamp(pid)
+		if pid == 1 {
+			st_live_first = st
+		}
+		if pid == 131071 {
+			st_live_last = st
+		}
+	}
+	assert prov.stamps.len == 131072
+	// Issuing one more stamp must evict the stale entry (page 0), preserving live stamps.
+	_ = prov.issue_stamp(200000)
+	assert prov.stamps.len == 131072
+	assert 0 !in prov.stamps
+	assert !prov.verify_stamp(st_stale)
+	assert prov.verify_stamp(st_live_first)
+	assert prov.verify_stamp(st_live_last)
+	// With zero stale entries left, next cap eviction drops oldest live (page 1), keeping newest.
+	_ = prov.issue_stamp(200001)
+	assert prov.stamps.len == 131072
+	assert 1 !in prov.stamps
+	assert !prov.verify_stamp(st_live_first)
+	assert prov.verify_stamp(st_live_last)
+	// Direct evict_one_for_cap call drops next oldest live entry deterministically.
+	prev_len := prov.stamps.len
+	prov.evict_one_for_cap()
+	assert prov.stamps.len == prev_len - 1
+	assert 2 !in prov.stamps
+	assert prov.verify_stamp(st_live_last)
+}
+
+fn test_ephemeral_run_cache_rejects_zero_max_bytes() {
+	mut cache := new_ephemeral_run_cache(0, 60)
+	defer {
+		cache.close()
+	}
+	assert cache.master_mmap == unsafe { nil }, 'max_bytes == 0 must skip master mmap allocation'
+	mut got_err := false
+	_ := cache.put_at('run-zero', 'sec'.bytes(), 't1', 'payload'.bytes(), 60, false, 1000) or {
+		got_err = true
+		false
+	}
+	assert got_err, 'expected put_at with max_bytes == 0 to fail closed'
+}
+
+fn ephemeral_smaps_vmflags_for_addr(addr voidptr) string {
+	smaps := os.read_file('/proc/self/smaps') or { return '' }
+	target := u64(addr)
+	mut matched := false
+	for line in smaps.split_into_lines() {
+		if !line.starts_with('VmFlags:') && line.contains('-') && line.contains(' ') {
+			range := line.all_before(' ')
+			parts := range.split('-')
+			if parts.len == 2 {
+				lo := strconv.parse_uint(parts[0], 16, 64) or { continue }
+				hi := strconv.parse_uint(parts[1], 16, 64) or { continue }
+				matched = target >= lo && target < hi
+			} else {
+				matched = false
+			}
+			continue
+		}
+		if matched && line.starts_with('VmFlags:') {
+			return line
+		}
+	}
+	return ''
+}
+
+fn test_ephemeral_run_cache_mmap_safe_with_boehm_gc_unmap() {
+	mut cache := new_ephemeral_run_cache(4 * 1024 * 1024, 60)
+	defer {
+		cache.close()
+	}
+	assert cache.master_mmap != unsafe { nil }, 'expected non-GC mmap backing for master key'
+	assert cache.server_master.len == 0, 'master key must not stay on GC heap when mmap succeeds'
+	secret := 'gc-unmap-regression-secret-01234'.bytes()
+	small_pt := 'ephemeral-small-secret-payload'.bytes()
+	big_pt := []u8{len: 16384, init: u8(((index * 73) ^ (index >> 4) ^ 0x5a) & 0xff)}
+	t0 := i64(5_000_000_000)
+	assert cache.put_at('gc-small', secret, 'tenant-gc', small_pt, 120, false, t0) or {
+		panic('put_at small failed: ${err}')
+	}
+	assert cache.put_at('gc-big', secret, 'tenant-gc', big_pt, 120, false, t0) or {
+		panic('put_at big failed: ${err}')
+	}
+	e_small := cache.entries['gc-small'] or { panic('missing gc-small') }
+	e_big := cache.entries['gc-big'] or { panic('missing gc-big') }
+	assert e_small.ct_mmap != unsafe { nil } && e_small.ciphertext.len == 0
+	assert e_big.ct_mmap != unsafe { nil } && e_big.ciphertext.len == 0
+	vm_flags := ephemeral_smaps_vmflags_for_addr(e_small.ct_mmap)
+	if vm_flags.len > 0 {
+		if cache.madvise_errors == 0 {
+			assert vm_flags.contains(' dd'), 'expected MADV_DONTDUMP flag (dd) in smaps: ${vm_flags}'
+		}
+		if e_small.mlocked {
+			assert vm_flags.contains(' lo'), 'expected mlock flag (lo) in smaps: ${vm_flags}'
+		}
+	}
+
+	// Allocate and drop multiple MiB of GC buffers and force GC_gcollect_and_unmap()
+	// while mlocked/MADV_DONTDUMP entries are live; must never trip EINVAL/SIGABRT.
+	$if gcboehm ? {
+		for round in 0 .. 4 {
+			mut churn := []u8{len: 2 * 1024 * 1024, init: u8((index + round * 17) & 0xff)}
+			assert churn[0] == u8((round * 17) & 0xff)
+			churn = []u8{}
+			rss := cuda.trigger_host_gc_unmap()
+			assert rss > 0
+		}
+	}
+	got_small := cache.get_at('gc-small', secret, 'tenant-gc', t0 + 1_000_000) or {
+		panic('get_at small after GC unmap failed: ${err}')
+	}
+	got_big := cache.get_at('gc-big', secret, 'tenant-gc', t0 + 1_000_000) or {
+		panic('get_at big after GC unmap failed: ${err}')
+	}
+	assert got_small == small_pt
+	assert got_big == big_pt
+
+	cleared := cache.clear_all()
+	assert cleared == 2
+	assert cache.stats().entries == 0
+	assert cache.stats().used_bytes == 0
+
+	// Max 32-bit ttl_sec near max_i64 now_ns must saturate instead of wrapping negative.
+	assert cache.put_at('gc-ttl-sat', secret, 'tenant-gc', small_pt, 0x7fffffff, false,
+		ephemeral_max_i64 - 1_000) or { panic('ttl saturation put_at failed: ${err}') }
+	e_sat := cache.entries['gc-ttl-sat'] or { panic('missing gc-ttl-sat') }
+	assert e_sat.expires_at_ns == ephemeral_max_i64
+	assert cache.clear_all() == 1
+	$if gcboehm ? {
+		for round in 0 .. 4 {
+			mut churn := []u8{len: 2 * 1024 * 1024, init: u8((index + round * 29) & 0xff)}
+			assert churn[0] == u8((round * 29) & 0xff)
+			churn = []u8{}
+			assert cuda.trigger_host_gc_unmap() > 0
+		}
+	}
+
+	// Double-close must be idempotent with zero munlock/munmap errors.
+	cache.close()
+	cache.close()
+	assert cache.master_mmap == unsafe { nil }
+	assert cache.master_len == 0
+	assert cache.server_master.len == 0
+	assert cache.entries.len == 0
+	assert cache.used_bytes == 0
+	assert cache.munlock_errors == 0
+	assert cache.munmap_errors == 0
+	$if gcboehm ? {
+		assert cuda.trigger_host_gc_unmap() > 0
+	}
+
+	mut post_close_put_err := false
+	_ := cache.put_at('gc-after-close', secret, 'tenant-gc', small_pt, 60, false, t0 + 2_000_000) or {
+		post_close_put_err = true
+		false
+	}
+	assert post_close_put_err, 'put_at after close() must fail closed'
+	mut post_close_get_err := false
+	_ := cache.get_at('gc-after-close', secret, 'tenant-gc', t0 + 2_000_000) or {
+		post_close_get_err = true
+		[]u8{}
+	}
+	assert post_close_get_err, 'get_at after close() must fail closed'
+}
+
+fn test_b10_ephemeral_run_cache_transactional_replace_preserves_live() {
+	mut cache := new_ephemeral_run_cache(256, 60)
+	defer {
+		cache.close()
+	}
+	secret := 'tx-secret'.bytes()
+	t0 := i64(5_000_000)
+	pt_a := 'entry-a-payload'.bytes()
+	pt_b := 'entry-b-sibling'.bytes()
+	assert cache.put_at('run-a', secret, 't', pt_a, 60, false, t0) or { panic(err) }
+	assert cache.put_at('run-b', secret, 't', pt_b, 60, false, t0 + 1) or { panic(err) }
+	erasures_before := cache.crypto_erasures
+	used_before := cache.used_bytes
+
+	// Oversized replacement must leave both run-a and run-b intact.
+	mut over_err := false
+	_ := cache.put_at('run-a', secret, 't', []u8{len: 300, init: u8(0x42)}, 60, false, t0 + 2) or {
+		over_err = true
+		false
+	}
+	assert over_err
+	assert cache.crypto_erasures == erasures_before
+	assert cache.used_bytes == used_before
+	assert (cache.get_at('run-a', secret, 't', t0 + 3) or { panic(err) }) == pt_a
+	assert (cache.get_at('run-b', secret, 't', t0 + 3) or { panic(err) }) == pt_b
+
+	// Valid replacement succeeds cleanly and updates plaintext.
+	pt_a2 := 'entry-a-updated'.bytes()
+	assert cache.put_at('run-a', secret, 't', pt_a2, 60, false, t0 + 4) or { panic(err) }
+	assert (cache.get_at('run-a', secret, 't', t0 + 5) or { panic(err) }) == pt_a2
+	assert (cache.get_at('run-b', secret, 't', t0 + 5) or { panic(err) }) == pt_b
+}
+
+fn test_b11_page_provenance_reissue_cookie_safety_and_compaction() {
+	mut prov := new_page_provenance_table()
+	st0_old := prov.issue_stamp(0)
+	st1 := prov.issue_stamp(1)
+	st2 := prov.issue_stamp(2)
+	prov.invalidate_page(0)
+	// Evict stale page 0 via Pass 1.
+	prov.evict_one_for_cap()
+	assert 0 !in prov.stamps
+	assert !prov.verify_stamp(st0_old)
+	// Re-issue page 0: its brand-new cookie must NOT be evicted by the old stale queue entry.
+	st0_new := prov.issue_stamp(0)
+	assert prov.verify_stamp(st0_new)
+	prov.evict_one_for_cap()
+	assert 1 !in prov.stamps, 'FIFO eviction must drop oldest live page 1, not re-issued page 0'
+	assert !prov.verify_stamp(st1)
+	assert prov.verify_stamp(st0_new)
+	assert prov.verify_stamp(st2)
+
+	// Repeated invalidate+reissue cycles keep order queue compacted and bounded.
+	for i in 0 .. 2000 {
+		_ = prov.issue_stamp(5)
+		if i % 2 == 0 {
+			prov.invalidate_page(5)
+		}
+	}
+	assert prov.order.len <= (prov.stamps.len + prov.stale_count) * 2 + 1024
 }

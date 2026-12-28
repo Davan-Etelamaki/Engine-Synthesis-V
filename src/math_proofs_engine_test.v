@@ -210,7 +210,7 @@ fn test_math_kv_pagetable_and_radix_conservation_laws() {
 		} else {
 			// Evict LRU pages from RadixTree and release their radix pin in PageTable
 			want := 1 + rng.next_int(4)
-			evicted := rt.evict_lru(want)
+			evicted, _ := rt.evict_lru_with_checkpoints(want)
 			for pid in evicted {
 				pt.free_page(pid)
 			}
@@ -228,7 +228,7 @@ fn test_math_kv_pagetable_and_radix_conservation_laws() {
 		pt.release_snapshot(snap_id)
 	}
 	active_snaps.clear()
-	evicted_all := rt.evict_lru(total_pages * 2)
+	evicted_all, _ := rt.evict_lru_with_checkpoints(total_pages * 2)
 	for pid in evicted_all {
 		pt.free_page(pid)
 	}

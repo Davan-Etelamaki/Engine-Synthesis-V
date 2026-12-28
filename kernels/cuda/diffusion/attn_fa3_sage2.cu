@@ -83,21 +83,24 @@ __device__ __forceinline__ void fa3_bf16_3stage_body(
     float m_lo = -INFINITY, m_hi = -INFINITY, l_lo = 0.0f, l_hi = 0.0f;
     const int kl_lo = act_lo ? attn_k_lim(qi_lo, q_off, kv_len, is_causal) : 0;
     const int kl_hi = act_hi ? attn_k_lim(qi_hi, q_off, kv_len, is_causal) : 0;
-    const int ld_r = lane & 15, ld_hi = lane >> 4, swz_m = ld_r & 7;
     for (int t = 0; t < num_tiles; ++t) {
         const int sks = t * 2, svs = sks + 1, sk_sl = sks % kRingStages, sv_sl = svs % kRingStages, kb0 = t * kBlockN;
+        const int ld_r = lane & 15, ld_hi = lane >> 4, swz_m = ld_r & 7;
         attn_bar(1 + sk_sl, kTotalThr);
         const __nv_bfloat16* sk = sh_kv + sk_sl * SE;
         float s[NT8][4];
         #pragma unroll
         for (int n = 0; n < NT8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
         constexpr int kKsUnroll = kQInSmem ? 1 : KS;
+        const uint32_t* sh_q_loc = kQInSmem
+            ? reinterpret_cast<const uint32_t*>(sh_kv + kRingStages * SE)
+            : nullptr;
         #pragma unroll kKsUnroll
         for (int ks = 0; ks < KS; ++ks) {
-            const uint32_t qv0 = kQInSmem ? sh_q[(ks * 4 + 0) * kConsThr + ctid] : qr[ks][0];
-            const uint32_t qv1 = kQInSmem ? sh_q[(ks * 4 + 1) * kConsThr + ctid] : qr[ks][1];
-            const uint32_t qv2 = kQInSmem ? sh_q[(ks * 4 + 2) * kConsThr + ctid] : qr[ks][2];
-            const uint32_t qv3 = kQInSmem ? sh_q[(ks * 4 + 3) * kConsThr + ctid] : qr[ks][3];
+            const uint32_t qv0 = kQInSmem ? sh_q_loc[(ks * 4 + 0) * kConsThr + ctid] : qr[ks][0];
+            const uint32_t qv1 = kQInSmem ? sh_q_loc[(ks * 4 + 1) * kConsThr + ctid] : qr[ks][1];
+            const uint32_t qv2 = kQInSmem ? sh_q_loc[(ks * 4 + 2) * kConsThr + ctid] : qr[ks][2];
+            const uint32_t qv3 = kQInSmem ? sh_q_loc[(ks * 4 + 3) * kConsThr + ctid] : qr[ks][3];
             const int kc8 = (ks * 2 + ld_hi) ^ swz_m;
             #pragma unroll
             for (int nt = 0; nt < NT16; ++nt) {
@@ -144,25 +147,57 @@ __device__ __forceinline__ void fa3_bf16_3stage_body(
         float psl = 0.0f, psh = 0.0f;
         attn_bar(1 + sv_sl, kTotalThr);
         const __nv_bfloat16* sv = sh_kv + sv_sl * SE;
-        #pragma unroll
-        for (int nt = 0; nt < NT16; ++nt) {
-            const float p00 = attn_ex2(s[nt * 2][0] - sl), p01 = attn_ex2(s[nt * 2][1] - sl);
-            const float p02 = attn_ex2(s[nt * 2][2] - sh), p03 = attn_ex2(s[nt * 2][3] - sh);
-            const float p10 = attn_ex2(s[nt * 2 + 1][0] - sl), p11 = attn_ex2(s[nt * 2 + 1][1] - sl);
-            const float p12 = attn_ex2(s[nt * 2 + 1][2] - sh), p13 = attn_ex2(s[nt * 2 + 1][3] - sh);
-            psl += (p00 + p01) + (p10 + p11);
-            psh += (p02 + p03) + (p12 + p13);
-            const uint32_t pa0 = attn_pack_bf162(p00, p01), pa1 = attn_pack_bf162(p02, p03);
-            const uint32_t pa2 = attn_pack_bf162(p10, p11), pa3 = attn_pack_bf162(p12, p13);
-            const __nv_bfloat16* svr = sv + (nt * 16 + ld_r) * HD;
+        if constexpr (kQInSmem) {
+            uint32_t* sh_p = reinterpret_cast<uint32_t*>(sh_kv + kRingStages * SE) + (KS * 4 * kConsThr);
             #pragma unroll
-            for (int dt = 0; dt < DT8; dt += 2) {
-                uint32_t v00, v01, v10, v11;
-                attn_ldm_x4_t(v00, v01, v10, v11, svr + (((dt + ld_hi) ^ swz_m) << 3));
-                attn_mma_bf16(o[dt], pa0, pa1, pa2, pa3, v00, v01);
-                attn_mma_bf16(o[dt + 1], pa0, pa1, pa2, pa3, v10, v11);
+            for (int nt = 0; nt < NT16; ++nt) {
+                const float p00 = attn_ex2(s[nt * 2][0] - sl), p01 = attn_ex2(s[nt * 2][1] - sl);
+                const float p02 = attn_ex2(s[nt * 2][2] - sh), p03 = attn_ex2(s[nt * 2][3] - sh);
+                const float p10 = attn_ex2(s[nt * 2 + 1][0] - sl), p11 = attn_ex2(s[nt * 2 + 1][1] - sl);
+                const float p12 = attn_ex2(s[nt * 2 + 1][2] - sh), p13 = attn_ex2(s[nt * 2 + 1][3] - sh);
+                psl += (p00 + p01) + (p10 + p11);
+                psh += (p02 + p03) + (p12 + p13);
+                sh_p[(nt * 4 + 0) * kConsThr + ctid] = attn_pack_bf162(p00, p01);
+                sh_p[(nt * 4 + 1) * kConsThr + ctid] = attn_pack_bf162(p02, p03);
+                sh_p[(nt * 4 + 2) * kConsThr + ctid] = attn_pack_bf162(p10, p11);
+                sh_p[(nt * 4 + 3) * kConsThr + ctid] = attn_pack_bf162(p12, p13);
             }
-            if constexpr (kQInSmem) __syncwarp();
+            #pragma unroll
+            for (int nt = 0; nt < NT16; ++nt) {
+                const uint32_t pa0 = sh_p[(nt * 4 + 0) * kConsThr + ctid];
+                const uint32_t pa1 = sh_p[(nt * 4 + 1) * kConsThr + ctid];
+                const uint32_t pa2 = sh_p[(nt * 4 + 2) * kConsThr + ctid];
+                const uint32_t pa3 = sh_p[(nt * 4 + 3) * kConsThr + ctid];
+                const __nv_bfloat16* svr = sv + (nt * 16 + ld_r) * HD;
+                #pragma unroll
+                for (int dt = 0; dt < DT8; dt += 2) {
+                    uint32_t v00, v01, v10, v11;
+                    attn_ldm_x4_t(v00, v01, v10, v11, svr + (((dt + ld_hi) ^ swz_m) << 3));
+                    attn_mma_bf16(o[dt], pa0, pa1, pa2, pa3, v00, v01);
+                    attn_mma_bf16(o[dt + 1], pa0, pa1, pa2, pa3, v10, v11);
+                }
+                __syncwarp();
+            }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < NT16; ++nt) {
+                const float p00 = attn_ex2(s[nt * 2][0] - sl), p01 = attn_ex2(s[nt * 2][1] - sl);
+                const float p02 = attn_ex2(s[nt * 2][2] - sh), p03 = attn_ex2(s[nt * 2][3] - sh);
+                const float p10 = attn_ex2(s[nt * 2 + 1][0] - sl), p11 = attn_ex2(s[nt * 2 + 1][1] - sl);
+                const float p12 = attn_ex2(s[nt * 2 + 1][2] - sh), p13 = attn_ex2(s[nt * 2 + 1][3] - sh);
+                psl += (p00 + p01) + (p10 + p11);
+                psh += (p02 + p03) + (p12 + p13);
+                const uint32_t pa0 = attn_pack_bf162(p00, p01), pa1 = attn_pack_bf162(p02, p03);
+                const uint32_t pa2 = attn_pack_bf162(p10, p11), pa3 = attn_pack_bf162(p12, p13);
+                const __nv_bfloat16* svr = sv + (nt * 16 + ld_r) * HD;
+                #pragma unroll
+                for (int dt = 0; dt < DT8; dt += 2) {
+                    uint32_t v00, v01, v10, v11;
+                    attn_ldm_x4_t(v00, v01, v10, v11, svr + (((dt + ld_hi) ^ swz_m) << 3));
+                    attn_mma_bf16(o[dt], pa0, pa1, pa2, pa3, v00, v01);
+                    attn_mma_bf16(o[dt + 1], pa0, pa1, pa2, pa3, v10, v11);
+                }
+            }
         }
         l_lo = l_lo * al + attn_qsum(psl);
         l_hi = l_hi * ah + attn_qsum(psh);
@@ -292,7 +327,13 @@ __global__ __launch_bounds__(kTotalThr, 1) void fa3_fp8_unified_kernel(
                     const float4 b = *reinterpret_cast<const float4*>(my_qr + c + 16);
                     const uint32_t p0 = attn_f4_e4m3(a.x * qin, a.y * qin, a.z * qin, a.w * qin);
                     const uint32_t p1 = attn_f4_e4m3(b.x * qin, b.y * qin, b.z * qin, b.w * qin);
-                    if (h == 0) { qr[ks][0] = p0; qr[ks][2] = p1; } else { qr[ks][1] = p0; qr[ks][3] = p1; }
+                    if (h == 0) {
+                        qr[ks][0] = p0;
+                        qr[ks][2] = p1;
+                    } else {
+                        qr[ks][1] = p0;
+                        qr[ks][3] = p1;
+                    }
                 }
             }
             __syncwarp();
@@ -548,7 +589,8 @@ template <int HD>
 inline size_t fa3_bf16_smem_bytes() {
     constexpr size_t kv = size_t(kRingStages) * kBlockN * HD * sizeof(__nv_bfloat16);
     constexpr size_t q_soa = (HD == 128) ? (size_t(HD / 16) * 4 * kConsThr * sizeof(uint32_t)) : 0ULL;
-    return (kv + q_soa + 15ULL) & ~15ULL;
+    constexpr size_t p_soa = (HD == 128) ? (size_t(kBlockN / 16) * 4 * kConsThr * sizeof(uint32_t)) : 0ULL;
+    return (kv + q_soa + p_soa + 15ULL) & ~15ULL;
 }
 
 template <int HD, bool USE_FWHT>

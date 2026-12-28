@@ -16,10 +16,23 @@ fn print_usage() {
 	println('  --cycles                Iterative Tarjan SCC cycles + Lakos levelization')
 	println('  --health                Composite quality health summary + test-gap risk ranking')
 	println('  --audit                 Full-solution deep AST/CFG/flow/perf audit report')
+	println('  --file-drift            Byte-level SHA-256 drift check against cached graph')
+	println('  --dynamic-boundaries    Indirect dispatch boundary & continuation report')
+	println('  --compact-members       Compact per-owner struct member & delta-line index')
+	println('  --dominators <entry>    Iterative Euler-tour immediate dominators from <entry>')
+	println('  --audit-suppressions    Audit seen_* guards, inline ignores, and silent or blocks')
+	println('  --branch-guards         AST-extracted if-branch guard conditions and polarity')
+	println('  --include-report        Check local C/CUDA #include "..." for missing/unused headers')
+	println('  --fixits-jsonl          Emit expect-guarded JSONL fixit records (applies: bool)')
+	println('  --refgraph              Non-AST basename token cross-reference graph')
+	println('  --impact-rank <seed>    Reverse-edge Personalized PageRank impact ranking')
 	println('  --treemap-json <path>   Emit hierarchical treemap JSON (or - for stdout)')
 	println('  --export-dot <path>     Emit weighted call-graph DOT with sqrt heat coloring')
 	println('  --self-test             Run positive GREEN + sabotage RED proofs')
+	println('Exit codes:')
+	println('  0 success | 1 audit/invariant error | 2 CLI/git error | 3 seed not found | 4 ambiguous seed')
 	println('Options:')
+	println('  --strict-seed           Use strict seed resolution (exit 3/4) on --affected/--explain')
 	println('  --full                  Force full cold rebuild (ignore cache)')
 	println('  --incremental           Explicit incremental mode (default)')
 	println('  --root=<dir>            Repository root (default: .)')
@@ -57,20 +70,28 @@ fn main() {
 	mut line_filter_spec := ''
 	mut project_tree_mods := []string{}
 	mut overlay_trace_path := ''
+	mut strict_seed := false
 
 	mut i := 0
 	for i < args.len {
 		a := args[i]
 		match a {
-			'--build', '--diff', '--affected-tests', '--cycles', '--health', '--audit', '--self-test' {
+			'--build', '--diff', '--affected-tests', '--cycles', '--health', '--audit',
+			'--file-drift', '--dynamic-boundaries', '--compact-members', '--self-test',
+			'--audit-suppressions', '--branch-guards', '--include-report', '--fixits-jsonl',
+			'--refgraph' {
 				cmd = a
 			}
-			'--affected', '--explain', '--treemap-json', '--export-dot' {
+			'--affected', '--explain', '--treemap-json', '--export-dot', '--dominators',
+			'--impact-rank' {
 				cmd = a
 				if i + 1 < args.len && !args[i + 1].starts_with('--') {
 					i++
 					arg1 = args[i]
 				}
+			}
+			'--strict-seed' {
+				strict_seed = true
 			}
 			'--path' {
 				cmd = a
@@ -153,6 +174,14 @@ fn main() {
 		print_usage()
 		exit(1)
 	}
+	wt_check := validate_repo_root(repo_root) or {
+		eprintln('ERROR: invalid --root: ${err}')
+		exit(2)
+	}
+	if wt_check.warning.len > 0 {
+		eprintln('WARN [worktree]: ${wt_check.warning}')
+	}
+	repo_root = wt_check.canonical_root
 
 	cache_path := if cache_override.len > 0 {
 		cache_override
@@ -162,7 +191,15 @@ fn main() {
 	receipt_dir := os.getenv('ESV_BEHAVIORAL_RECEIPT_DIR')
 
 	sw := time.new_stopwatch()
-	prev := if force_full { none } else { load_cached_graph(cache_path) }
+	cache_res := if force_full {
+		CacheLoadResult{ kind: .missing, graph: none }
+	} else {
+		load_session_cached_graph(cache_path, repo_root)
+	}
+	if cache_res.kind in [.stale_name, .stale_structure] {
+		eprintln('WARN [cache] ${cache_res.detail}')
+	}
+	prev := cache_res.graph
 	mut g, mut stats := build_or_update_graph(repo_root, prev, force_full, receipt_dir)
 	prev_file_count := if p := prev { p.files.len } else { -1 }
 	cache_dirty := prev == none || stats.parsed_files > 0 || prev_file_count != g.files.len
@@ -225,6 +262,20 @@ fn main() {
 				println('changed_files: ${rep.changed_files.len} added_files: ${rep.added_files.len} removed_files: ${rep.removed_files.len} dependent_files: ${rep.dependent_files.len}')
 				println('nodes: +${rep.added_nodes.len} -${rep.removed_nodes.len} | edges: +${rep.added_edges.len} -${rep.removed_edges.len}')
 				println('invariants: dead_end_fields=${rep.dead_end_fields.len} orphan_pub_fns=${rep.orphan_pub_fns.len} unverified_changed_nodes=${rep.unverified_changed_nodes.len}')
+				if rep.orphan_pub_fns.len > 0 {
+					mut oids := []string{cap: rep.orphan_pub_fns.len}
+					for ov in rep.orphan_pub_fns {
+						oids << ov.node_id
+					}
+					attrs := attribute_dead_code_candidates(&idx, oids)
+					mut twins := 0
+					for at in attrs {
+						if at.classification == 'twin_candidate' {
+							twins++
+						}
+					}
+					println('orphan_attribution: unreferenced=${attrs.len - twins} twin_candidates=${twins}')
+				}
 				println('diagnostics: errors=${err_diags} advisory=${adv_diags} (line_filtered=${lf.active})')
 				for v in rep.dead_end_fields {
 					println('  [DEAD_END] ${v.file}:${v.line} ${v.node_id} — ${v.detail}')
@@ -262,19 +313,61 @@ fn main() {
 			}
 		}
 		'--affected' {
-			if arg1.len == 0 {
-				eprintln('ERROR: --affected requires <symbol|file>')
-				exit(1)
-			}
 			idx := build_graph_index(g)
-			starts := resolve_query_nodes(&idx, arg1)
-			reached := reverse_reachable_nodes(&idx, starts)
-			if json_out {
-				println(json2.encode(reached))
+			if explicit_files.len > 0 {
+				rep_f := affected_nodes_for_files(&idx, explicit_files)
+				if json_out {
+					println(json2.encode(rep_f))
+				} else {
+					println('=== es-solution-graph --affected --files (${explicit_files.len} files, affected=${rep_f.affected.len}, unmapped=${rep_f.unmapped_files.len}) ===')
+					for nid in rep_f.affected {
+						println(nid)
+					}
+					for uf in rep_f.unmapped_files {
+						println('UNMAPPED: ${uf}')
+						eprintln('WARN [affected] unmapped file: ${uf}')
+					}
+				}
 			} else {
-				println('=== es-solution-graph --affected ${arg1} (matches=${starts.len}, affected=${reached.len}) ===')
-				for nid in reached {
-					println(nid)
+				if arg1.len == 0 {
+					eprintln('ERROR: --affected requires <symbol|file> or --files=<...>')
+					exit(1)
+				}
+				mut starts := []string{}
+				if strict_seed {
+					sres := resolve_seed_strict(&idx, arg1)
+					if sres.exit_rc != 0 {
+						eprintln('ERROR [seed]: ${sres.detail}')
+						for sm in sres.matches {
+							eprintln('  candidate: ${sm.node_id} (${sm.via_file}:${sm.via_lines})')
+						}
+						exit(sres.exit_rc)
+					}
+					for sm in sres.matches {
+						starts << sm.node_id
+					}
+				} else {
+					starts = resolve_query_nodes(&idx, arg1)
+				}
+				mut unmapped := []string{}
+				if starts.len == 0 && (arg1.contains('/') || os.exists(os.join_path(repo_root, arg1))) {
+					unmapped << arg1
+				}
+				reached := reverse_reachable_nodes(&idx, starts)
+				if json_out {
+					println(json2.encode(AffectedReport{
+						affected:       reached
+						unmapped_files: unmapped
+					}))
+				} else {
+					println('=== es-solution-graph --affected ${arg1} (matches=${starts.len}, affected=${reached.len}, unmapped=${unmapped.len}) ===')
+					for nid in reached {
+						println(nid)
+					}
+					for uf in unmapped {
+						println('UNMAPPED: ${uf}')
+						eprintln('WARN [affected] unmapped file: ${uf}')
+					}
 				}
 			}
 		}
@@ -283,14 +376,23 @@ fn main() {
 			files := if explicit_files.len > 0 {
 				explicit_files
 			} else {
-				git_dirty_source_files(repo_root)
+				git_dirty_source_files(repo_root) or {
+					eprintln('ERROR: ${err}')
+					exit(2)
+				}
 			}
-			tests := affected_tests_for_files(&idx, files)
+			tests, unmapped := affected_tests_and_unmapped(&idx, files)
 			if json_out {
-				println(json2.encode(tests))
+				println(json2.encode(AffectedTestsReport{
+					tests:          tests
+					unmapped_files: unmapped
+				}))
 			} else {
 				for t in tests {
 					println(t)
+				}
+				for uf in unmapped {
+					eprintln('WARN [affected-tests] unmapped file: ${uf}')
 				}
 			}
 		}
@@ -300,6 +402,16 @@ fn main() {
 				exit(1)
 			}
 			idx := build_graph_index(g)
+			if strict_seed {
+				sres := resolve_seed_strict(&idx, arg1)
+				if sres.exit_rc != 0 {
+					eprintln('ERROR [seed]: ${sres.detail}')
+					for sm in sres.matches {
+						eprintln('  candidate: ${sm.node_id} (${sm.via_file}:${sm.via_lines})')
+					}
+					exit(sres.exit_rc)
+				}
+			}
 			rep := explain_node(&idx, arg1)
 			if json_out {
 				println(json2.encode(rep))
@@ -312,13 +424,13 @@ fn main() {
 				println('id: ${n.id} | kind: ${n.kind} | pub: ${n.is_pub} | cc: ${n.cc} | body_hash: ${n.body_hash}')
 				println('location: ${n.file}:${n.line} | runtime_verified: ${n.runtime_verified} | risk_score: ${rep.risk_score}')
 				println('fan_in: ${rep.fan_in} | fan_out: ${rep.fan_out}')
-				println('callers (${rep.callers.len}): ${rep.callers.join(", ")}')
-				println('callees (${rep.callees.len}): ${rep.callees.join(", ")}')
-				println('reads_fields (${rep.reads_fields.len}): ${rep.reads_fields.join(", ")}')
-				println('writes_fields (${rep.writes_fields.len}): ${rep.writes_fields.join(", ")}')
-				println('cuda_bindings (${rep.cuda_bindings.len}): ${rep.cuda_bindings.join(", ")}')
-				println('routes_handled (${rep.routes_handled.len}): ${rep.routes_handled.join(", ")}')
-				println('covering_tests (${rep.covering_tests.len}): ${rep.covering_tests.join(", ")}')
+				println('callers (${rep.callers.len}): ${rep.callers.join(', ')}')
+				println('callees (${rep.callees.len}): ${rep.callees.join(', ')}')
+				println('reads_fields (${rep.reads_fields.len}): ${rep.reads_fields.join(', ')}')
+				println('writes_fields (${rep.writes_fields.len}): ${rep.writes_fields.join(', ')}')
+				println('cuda_bindings (${rep.cuda_bindings.len}): ${rep.cuda_bindings.join(', ')}')
+				println('routes_handled (${rep.routes_handled.len}): ${rep.routes_handled.join(', ')}')
+				println('covering_tests (${rep.covering_tests.len}): ${rep.covering_tests.join(', ')}')
 			}
 		}
 		'--path' {
@@ -345,12 +457,13 @@ fn main() {
 			} else {
 				println('=== es-solution-graph --cycles ===')
 				println('module_sccs: ${cyc.module_sccs.len} | symbol_sccs: ${cyc.symbol_sccs.len} | max_lakos_level: ${cyc.max_lakos_level} | upward_deps: ${cyc.upward_deps} | ccd: ${cyc.ccd}')
+				println('directed_modularity_q: ${cyc.directed_modularity:.4f} | avg_main_seq_d: ${cyc.avg_main_seq_distance:.4f} (evaluated=${cyc.main_seq_evaluated_modules} excluded_stable=${cyc.main_seq_excluded_modules}) | dsm_conserved: ${cyc.dsm_conserved} (${cyc.dsm_matrix_sum}/${cyc.dsm_edge_count})')
 				for comp in cyc.module_sccs {
-					println('  [MOD_CYCLE] ${comp.join(" <-> ")}')
+					println('  [MOD_CYCLE] ${comp.join(' <-> ')}')
 				}
 				for idx_c, comp in cyc.symbol_sccs {
 					if idx_c < 20 {
-						println('  [SYM_CYCLE] ${comp.join(" <-> ")}')
+						println('  [SYM_CYCLE] ${comp.join(' <-> ')}')
 					}
 				}
 				if cyc.symbol_sccs.len > 20 {
@@ -367,7 +480,7 @@ fn main() {
 				println('=== es-solution-graph --health ===')
 				println('health_score: ${h.health_score}/100 | elapsed_ms: ${h.stats.elapsed_ms:.2f}')
 				println('graph: files=${h.stats.total_files} nodes=${h.stats.total_nodes} edges=${h.stats.total_edges} elf_cuda=${h.stats.elf_verified_kernels}/${h.stats.cuda_kernel_nodes}')
-				println('architecture: module_cycles=${h.module_cycles} symbol_cycles=${h.symbol_cycles} max_lakos_level=${h.max_lakos_level} upward_deps=${h.upward_deps} ccd=${h.ccd}')
+				println('architecture: module_cycles=${h.module_cycles} symbol_cycles=${h.symbol_cycles} max_lakos_level=${h.max_lakos_level} upward_deps=${h.upward_deps} ccd=${h.ccd} modularity_q=${h.directed_modularity:.4f} main_seq_d=${h.avg_main_seq_distance:.4f} dsm_conserved=${h.dsm_conserved}(${h.dsm_matrix_sum}/${h.dsm_edge_count})')
 				println('complexity: avg_cc=${h.avg_cc:.2f} max_cc=${h.max_cc} (${h.max_cc_node}) duplicate_body_groups=${h.duplicate_groups}')
 				println('invariants: dead_end_fields=${h.dead_end_count} orphan_pub_fns=${h.orphan_pub_count}')
 				println('top_test_gap_risks (cc * (fan_in + 1)):')
@@ -406,6 +519,10 @@ fn main() {
 					}
 				}
 				println('=== es-solution-graph --audit ===')
+				crit_banner := format_critical_alert_banner(diags)
+				for bl in crit_banner {
+					println(bl)
+				}
 				println('elapsed_ms: ${stats.elapsed_ms:.2f} (files=${stats.total_files} parsed=${stats.parsed_files} cached=${stats.cached_files})')
 				println('total_findings: ${diags.len} (errors=${err_total} advisory=${adv_total})')
 				println('counts_by_check:')
@@ -431,6 +548,163 @@ fn main() {
 					for c in reg.checks {
 						println('  ${c.id}: ${reg.timings_us[c.id]} us')
 					}
+				}
+			}
+		}
+		'--file-drift' {
+			rep := check_graph_file_drift(repo_root, g)
+			if json_out {
+				println(json2.encode(rep))
+			} else {
+				println('=== es-solution-graph --file-drift ===')
+				println('current=${rep.current} changed=${rep.changed} missing=${rep.missing} unknown=${rep.unknown}')
+				for e in rep.entries {
+					println('  [${e.status.to_upper()}] ${e.rel}')
+				}
+			}
+			if rep.changed > 0 || rep.missing > 0 {
+				exit(1)
+			}
+		}
+		'--dynamic-boundaries' {
+			idx := build_graph_index(g)
+			rep := build_dynamic_boundary_report(&idx, 50, 8)
+			if json_out {
+				println(json2.encode(rep))
+			} else {
+				println('=== es-solution-graph --dynamic-boundaries (shown=${rep.shown_sites}/${rep.total_sites}) ===')
+				for s in rep.sites {
+					println('  [${s.kind}] ${s.file}:${s.line} ${s.node_id} -> ${s.targets.join(', ')} (total=${s.total_target})')
+				}
+			}
+		}
+		'--compact-members' {
+			idx := build_graph_index(g)
+			entries := build_compact_member_index(&idx)
+			if json_out {
+				println(json2.encode(entries))
+			} else {
+				println('=== es-solution-graph --compact-members (${entries.len} owners) ===')
+				for e in entries {
+					println('  ${e.owner_id}: ${e.names} [${e.lines}]')
+				}
+			}
+		}
+		'--dominators' {
+			if arg1.len == 0 {
+				eprintln('ERROR: --dominators requires <entry>')
+				exit(1)
+			}
+			idx := build_graph_index(g)
+			mut dnodes := idx.nodes.keys()
+			dnodes.sort()
+			mut dadj := map[string][]string{}
+			for id in dnodes {
+				for e in idx.out_edges[id] {
+					if e.kind == edge_kind_calls {
+						dadj[id] << e.to
+					}
+				}
+			}
+			dom := compute_euler_dominators(arg1, dnodes, dadj)
+			mut reached := 0
+			for p in dom.dom_pre {
+				if p >= 0 {
+					reached++
+				}
+			}
+			println('=== es-solution-graph --dominators ${arg1} (reachable=${reached}/${dnodes.len}) ===')
+		}
+		'--audit-suppressions' {
+			sites := audit_suppression_sites(repo_root)
+			if json_out {
+				println(json2.encode(sites))
+			} else {
+				println('=== es-solution-graph --audit-suppressions (${sites.len} sites) ===')
+				for s in sites {
+					println('  [${s.kind}] ${s.file}:${s.line}: ${s.snippet}')
+				}
+			}
+		}
+		'--branch-guards' {
+			guards := extract_branch_guards_repo(repo_root, explicit_files)
+			if json_out {
+				println(json2.encode(guards))
+			} else {
+				println('=== es-solution-graph --branch-guards (${guards.len} guards) ===')
+				for bg in guards {
+					pol := if bg.is_negated { 'neg' } else { 'pos' }
+					println('  [${pol}] ${bg.file}:${bg.line} (${bg.fn_name}): ${bg.condition}')
+				}
+			}
+		}
+		'--include-report' {
+			reps := build_include_report(repo_root, explicit_files)
+			if json_out {
+				println(json2.encode(reps))
+			} else {
+				println('=== es-solution-graph --include-report (${reps.len} files) ===')
+				for r in reps {
+					if r.missing_headers.len > 0 || r.unused_headers.len > 0 {
+						println('  ${r.file}: missing=${r.missing_headers} unused=${r.unused_headers}')
+					}
+				}
+			}
+		}
+		'--fixits-jsonl' {
+			idx := build_graph_index(g)
+			mut reg := new_check_registry(checks_spec, exclude_spec)
+			lf := if line_filter_spec.len > 0 {
+				parse_line_filter_spec(line_filter_spec)
+			} else if use_git_diff {
+				git_diff_line_filter(repo_root)
+			} else {
+				LineFilter{ active: false }
+			}
+			diags := collect_filtered_diagnostics(g, &idx, mut reg, &lf)
+			fixits := build_fixits_jsonl(diags, repo_root)
+			for fx in fixits {
+				println(json2.encode(fx))
+			}
+		}
+		'--refgraph' {
+			edges := build_basename_refgraph(repo_root, explicit_files)
+			if json_out {
+				println(json2.encode(edges))
+			} else {
+				println('=== es-solution-graph --refgraph (${edges.len} edges) ===')
+				for e in edges {
+					println('  ${e.from_file} -> ${e.to_file} (${e.token} x${e.hits})')
+				}
+			}
+		}
+		'--impact-rank' {
+			if arg1.len == 0 {
+				eprintln('ERROR: --impact-rank requires <seed>')
+				exit(exit_seed_not_found)
+			}
+			idx := build_graph_index(g)
+			sres := resolve_seed_strict(&idx, arg1)
+			if sres.exit_rc != 0 {
+				eprintln('ERROR [seed]: ${sres.detail}')
+				for sm in sres.matches {
+					eprintln('  candidate: ${sm.node_id} (${sm.via_file}:${sm.via_lines})')
+				}
+				exit(sres.exit_rc)
+			}
+			mut sids := []string{cap: sres.matches.len}
+			for sm in sres.matches {
+				sids << sm.node_id
+			}
+			ranked := personalized_pagerank(&idx, sids, 0.15, 40)
+			if json_out {
+				println(json2.encode(ranked))
+			} else {
+				println('=== es-solution-graph --impact-rank ${arg1} (${ranked.len} ranked) ===')
+				lim := if ranked.len < 25 { ranked.len } else { 25 }
+				for k := 0; k < lim; k++ {
+					r := ranked[k]
+					println('  ${r.score:.6f} ${r.node_id} (via ${r.via_file}:${r.via_lines})')
 				}
 			}
 		}

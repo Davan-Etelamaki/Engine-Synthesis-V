@@ -5,6 +5,7 @@ import cuda
 import loader
 import math
 
+@[unsafe]
 fn (m &Qwen4ExpModel) nc_spec_read_params(spec &loader.LayerSpec) (&f32, voidptr) {
 	lw := m.nc.layers[spec.weight_layer_idx]
 	if spec.has_gdp || spec.has_dsa {

@@ -209,7 +209,9 @@ __device__ __forceinline__ void es_mma_m16n8k16_f32_f16(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]));
 #else
-    (void)d; (void)a; (void)b;
+    (void)d;
+    (void)a;
+    (void)b;
 #endif
 }
 
@@ -225,7 +227,9 @@ __device__ __forceinline__ void es_mma_m16n8k16_f32_f16_r8(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]));
 #else
-    (void)d01; (void)a; (void)b;
+    (void)d01;
+    (void)a;
+    (void)b;
 #endif
 }
 
@@ -572,7 +576,10 @@ __device__ __forceinline__ void exl3_mma_nt8_compute(
                     mma_tile(4 + j, a, f0, f1);
                 }
                 if (i + 1 < my_kt) {
-                    a[0] = an[0]; a[1] = an[1]; a[2] = an[2]; a[3] = an[3];
+                    a[0] = an[0];
+                    a[1] = an[1];
+                    a[2] = an[2];
+                    a[3] = an[3];
                 }
             }
         } else if constexpr (bits == 4) {

@@ -110,7 +110,9 @@ void gdn_proj_replay_wy_prep_kernel(
         for (int u = 0; u < clen; ++u) {
             float kv = 0.0f;
             if (active) {
-                ck[0] = ck[1]; ck[1] = ck[2]; ck[2] = ck[3];
+                ck[0] = ck[1];
+                ck[1] = ck[2];
+                ck[2] = ck[3];
                 ck[3] = __half2float(keep_qkv[(int64_t)(t0 + u) * conv_dim + kci]);
                 const half* kwr = conv_w + (int64_t)kci * GDN_K;
                 float wk0 = __half2float(__ldg(&kwr[0])), wk1 = __half2float(__ldg(&kwr[1]));
@@ -199,7 +201,9 @@ void gdn_proj_replay_wy_prep_kernel(
     for (int u = 0; u < clen; ++u) {
         float vv = 0.0f;
         if (v_active) {
-            cv[0] = cv[1]; cv[1] = cv[2]; cv[2] = cv[3];
+            cv[0] = cv[1];
+            cv[1] = cv[2];
+            cv[2] = cv[3];
             cv[3] = __half2float(keep_qkv[(int64_t)(t0 + u) * conv_dim + cvc]);
             const half* wr = conv_w + (int64_t)cvc * GDN_K;
             float wv0 = __half2float(__ldg(&wr[0])), wv1 = __half2float(__ldg(&wr[1]));

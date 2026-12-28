@@ -5,6 +5,7 @@ import cuda
 import encoding.binary
 import math
 import stbi
+import time
 
 // ---- Header-Only Image Dimension Sniffing (PNG/JPEG/WebP/GIF/BMP) ----
 
@@ -278,18 +279,39 @@ fn has_encoded_image_magic(raw []u8) bool {
 	return false
 }
 
+const png_bomb_max_ratio = u64(100)
+const png_bomb_ratio_floor_bytes = u64(1024 * 1024)
+const png_bomb_ns_per_mib = i64(500 * 1_000_000)
+
 struct PngInflateBudget {
 mut:
-	total    u64
-	limit    u64
-	exceeded bool
+	total            u64
+	limit            u64
+	compressed_len   u64
+	max_ratio        u64 = png_bomb_max_ratio
+	deadline_ns      i64
+	exceeded         bool
+	ratio_exceeded   bool
+	timeout_exceeded bool
 }
 
 fn png_inflate_budget_cb(chunk []u8, userdata voidptr) int {
 	mut b := unsafe { &PngInflateBudget(userdata) }
+	if b.exceeded || b.ratio_exceeded || b.timeout_exceeded {
+		return 0
+	}
+	if b.deadline_ns > 0 && time.sys_mono_now() >= b.deadline_ns {
+		b.timeout_exceeded = true
+		return 0
+	}
 	b.total += u64(chunk.len)
 	if b.total > b.limit {
 		b.exceeded = true
+		return 0
+	}
+	if b.compressed_len > 0 && b.max_ratio > 0 && b.total > png_bomb_ratio_floor_bytes
+		&& b.total > b.compressed_len * b.max_ratio {
+		b.ratio_exceeded = true
 		return 0
 	}
 	return chunk.len
@@ -352,14 +374,31 @@ pub fn check_png_zlib_bomb(raw []u8) ! {
 	if limit > cap_32m {
 		limit = cap_32m
 	}
+	budget_mib := i64((limit + 1024 * 1024 - 1) / (1024 * 1024))
+	deadline_ns := i64(time.sys_mono_now()) + (if budget_mib > 0 { budget_mib } else { i64(1) }) * png_bomb_ns_per_mib
 	mut budget := PngInflateBudget{
-		limit: limit
+		limit:          limit
+		compressed_len: u64(idat.len)
+		max_ratio:      png_bomb_max_ratio
+		deadline_ns:    deadline_ns
 	}
 	zlib.decompress_with_callback(idat, png_inflate_budget_cb, voidptr(&budget)) or {
+		if budget.timeout_exceeded {
+			return error('PNG zlib bomb rejected: inflated IDAT exceeded per-MiB CPU time budget')
+		}
+		if budget.ratio_exceeded {
+			return error('PNG zlib bomb rejected: inflated IDAT exceeded ${png_bomb_max_ratio}x expansion ratio cap')
+		}
 		if budget.exceeded {
 			return error('PNG zlib bomb rejected: inflated IDAT size ${budget.total} exceeds limit ${limit} (expected ${expected} bytes)')
 		}
 		return
+	}
+	if budget.timeout_exceeded {
+		return error('PNG zlib bomb rejected: inflated IDAT exceeded per-MiB CPU time budget')
+	}
+	if budget.ratio_exceeded {
+		return error('PNG zlib bomb rejected: inflated IDAT exceeded ${png_bomb_max_ratio}x expansion ratio cap')
 	}
 	if budget.exceeded {
 		return error('PNG zlib bomb rejected: inflated IDAT size ${budget.total} exceeds limit ${limit} (expected ${expected} bytes)')

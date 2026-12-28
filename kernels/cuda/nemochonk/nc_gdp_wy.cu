@@ -397,7 +397,10 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
             const uint2 wp = *reinterpret_cast<const uint2*>(cw_q + d * CONV_K);
             const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wp.x));
             const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wp.y));
-            cw0[i] = wf0.x; cw1[i] = wf0.y; cw2[i] = wf1.x; cw3[i] = wf1.y;
+            cw0[i] = wf0.x;
+            cw1[i] = wf0.y;
+            cw2[i] = wf1.x;
+            cw3[i] = wf1.y;
             const __half* cs = cs_q + d * CONV_S;
             ch0[i] = __half2float((t0 < 3) ? cs[CONV_S + t0 - 3] : qh3[d]);
             ch1[i] = __half2float((t0 < 2) ? cs[CONV_S + t0 - 2] : qh2[d]);
@@ -416,7 +419,10 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
             const uint2 wp = *reinterpret_cast<const uint2*>(cw_k + d * CONV_K);
             const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wp.x));
             const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wp.y));
-            cw0[i] = wf0.x; cw1[i] = wf0.y; cw2[i] = wf1.x; cw3[i] = wf1.y;
+            cw0[i] = wf0.x;
+            cw1[i] = wf0.y;
+            cw2[i] = wf1.x;
+            cw3[i] = wf1.y;
             const __half* cs = cs_k + d * CONV_S;
             ch0[i] = __half2float((t0 < 3) ? cs[CONV_S + t0 - 3] : kh3[d]);
             ch1[i] = __half2float((t0 < 2) ? cs[CONV_S + t0 - 2] : kh2[d]);
@@ -435,7 +441,10 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
             const uint2 wp = *reinterpret_cast<const uint2*>(cw_v + d * CONV_K);
             const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wp.x));
             const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wp.y));
-            cw0[i] = wf0.x; cw1[i] = wf0.y; cw2[i] = wf1.x; cw3[i] = wf1.y;
+            cw0[i] = wf0.x;
+            cw1[i] = wf0.y;
+            cw2[i] = wf1.x;
+            cw3[i] = wf1.y;
             const __half* cs = cs_v + d * CONV_S;
             ch0[i] = __half2float((t0 < 3) ? cs[CONV_S + t0 - 3] : vh3[d]);
             ch1[i] = __half2float((t0 < 2) ? cs[CONV_S + t0 - 2] : vh2[d]);
@@ -486,7 +495,9 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
                 const int32_t d = lane + i * 32;
                 const float x = __half2float(q_src[d]);
                 const float y = ch0[i] * cw0[i] + ch1[i] * cw1[i] + ch2[i] * cw2[i] + x * cw3[i];
-                ch0[i] = ch1[i]; ch1[i] = ch2[i]; ch2[i] = x;
+                ch0[i] = ch1[i];
+                ch1[i] = ch2[i];
+                ch2[i] = x;
                 qv[i] = nc_silu(y);
                 sq += qv[i] * qv[i];
             }
@@ -517,7 +528,9 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
                 const int32_t d = lane + i * 32;
                 const float x = __half2float(k_src[d]);
                 const float y = ch0[i] * cw0[i] + ch1[i] * cw1[i] + ch2[i] * cw2[i] + x * cw3[i];
-                ch0[i] = ch1[i]; ch1[i] = ch2[i]; ch2[i] = x;
+                ch0[i] = ch1[i];
+                ch1[i] = ch2[i];
+                ch2[i] = x;
                 kv[i] = nc_silu(y);
                 sq += kv[i] * kv[i];
             }
@@ -545,8 +558,12 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_wy_stage12_prep_factor_kernel(
             __syncwarp();
             const float y0 = ch0[0] * cw0[0] + ch1[0] * cw1[0] + ch2[0] * cw2[0] + x0 * cw3[0];
             const float y1 = ch0[1] * cw0[1] + ch1[1] * cw1[1] + ch2[1] * cw2[1] + x1 * cw3[1];
-            ch0[0] = ch1[0]; ch1[0] = ch2[0]; ch2[0] = x0;
-            ch0[1] = ch1[1]; ch1[1] = ch2[1]; ch2[1] = x1;
+            ch0[0] = ch1[0];
+            ch1[0] = ch2[0];
+            ch2[0] = x0;
+            ch0[1] = ch1[1];
+            ch1[1] = ch2[1];
+            ch2[1] = x1;
             sh_V[r][nc_swiz128_col(r, lane)] = __float2half_rn(nc_silu(y0));
             sh_V[r][nc_swiz128_col(r, lane + 32)] = __float2half_rn(nc_silu(y1));
         }

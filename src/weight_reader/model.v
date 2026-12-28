@@ -245,7 +245,7 @@ pub fn load_weight_reader_model(path string) !WeightReaderModel {
 	}
 }
 
-fn encode_raw_u(m WeightReaderModel, target_in Tensor2D) Tensor2D {
+fn encode_raw_u(m &WeightReaderModel, target_in Tensor2D) Tensor2D {
 	// Standard input RMSNorm makes the hand-written model scale-invariant across model sizes (0.6B..180B).
 	target := rms_norm_tensor(target_in)
 	// Row-chunked streaming batching over the exact same generic NN primitives.
@@ -283,14 +283,14 @@ fn encode_raw_u(m WeightReaderModel, target_in Tensor2D) Tensor2D {
 	}
 }
 
-fn encode_units(m WeightReaderModel, target Tensor2D) Tensor2D {
+fn encode_units(m &WeightReaderModel, target Tensor2D) Tensor2D {
 	u := encode_raw_u(m, target)
 	g := reduce_mean_rows(u)
 	ug := broadcast_concat(u, g)
 	return relu(linear(ug, m.unit_h_w, m.unit_h_b))
 }
 
-fn encode_bilinear_align(m WeightReaderModel, w_a_in Tensor2D, w_b_in Tensor2D) Tensor2D {
+fn encode_bilinear_align(m &WeightReaderModel, w_a_in Tensor2D, w_b_in Tensor2D) Tensor2D {
 	w_a := rms_norm_tensor(w_a_in)
 	w_b := rms_norm_tensor(w_b_in)
 	// Row-chunked bilinear Hadamard interaction over raw tensors (H, D) -> (H, 2)
@@ -329,7 +329,7 @@ fn encode_bilinear_align(m WeightReaderModel, w_a_in Tensor2D, w_b_in Tensor2D) 
 	}
 }
 
-pub fn forward_matrix(m WeightReaderModel, target Tensor2D) MatrixReadResult {
+pub fn forward_matrix(m &WeightReaderModel, target Tensor2D) MatrixReadResult {
 	uh := encode_units(m, target)
 	uo := linear(uh, m.unit_out_w, m.unit_out_b)
 	u_classes := argmax_rows(uo)
@@ -345,7 +345,7 @@ pub fn forward_matrix(m WeightReaderModel, target Tensor2D) MatrixReadResult {
 	}
 }
 
-pub fn forward_pair(m WeightReaderModel, w_in Tensor2D, w_out Tensor2D) !PairReadResult {
+pub fn forward_pair(m &WeightReaderModel, w_in Tensor2D, w_out Tensor2D) !PairReadResult {
 	w_out_t := transpose_2d(w_out)
 	if w_in.rows != w_out_t.rows {
 		return error('pair hidden-axis mismatch: w_in.rows=${w_in.rows} vs w_out.cols=${w_out_t.rows}')
@@ -360,7 +360,7 @@ pub fn forward_pair(m WeightReaderModel, w_in Tensor2D, w_out Tensor2D) !PairRea
 	}
 }
 
-pub fn forward_trio(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D) !TrioReadResult {
+pub fn forward_trio(m &WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D) !TrioReadResult {
 	if w_gate.rows != w_up.rows || w_gate.cols != w_up.cols {
 		return error('trio gate/up shape mismatch: [${w_gate.rows},${w_gate.cols}] vs [${w_up.rows},${w_up.cols}]')
 	}
@@ -382,7 +382,7 @@ pub fn forward_trio(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down 
 	}
 }
 
-fn encode_head_bilinear_gqa(m WeightReaderModel, w_q_in Tensor2D, w_kv_in Tensor2D, n_q int, n_kv int, head_dim int) Tensor2D {
+fn encode_head_bilinear_gqa(m &WeightReaderModel, w_q_in Tensor2D, w_kv_in Tensor2D, n_q int, n_kv int, head_dim int) Tensor2D {
 	w_q := rms_norm_tensor(w_q_in)
 	w_kv := rms_norm_tensor(w_kv_in)
 	// For each Q-head q paired with KV-head kv = q / (n_q / n_kv),
@@ -419,7 +419,7 @@ fn encode_head_bilinear_gqa(m WeightReaderModel, w_q_in Tensor2D, w_kv_in Tensor
 	}
 }
 
-pub fn forward_attn(m WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2D, w_o Tensor2D, head_dim int) !AttnReadResult {
+pub fn forward_attn(m &WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2D, w_o Tensor2D, head_dim int) !AttnReadResult {
 	w_o_t := transpose_2d(w_o)
 	if w_q.rows != w_o_t.rows || w_q.cols != w_o_t.cols {
 		return error('attn q/o shape mismatch: q=[${w_q.rows},${w_q.cols}] vs o^T=[${w_o_t.rows},${w_o_t.cols}]')
@@ -460,7 +460,7 @@ pub fn forward_attn(m WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2
 	}
 }
 
-pub fn forward_diff(m WeightReaderModel, w_a Tensor2D, w_b Tensor2D) !MatrixReadResult {
+pub fn forward_diff(m &WeightReaderModel, w_a Tensor2D, w_b Tensor2D) !MatrixReadResult {
 	if w_a.rows != w_b.rows || w_a.cols != w_b.cols {
 		return error('diff shape mismatch: [${w_a.rows},${w_a.cols}] vs [${w_b.rows},${w_b.cols}]')
 	}
@@ -500,17 +500,17 @@ pub fn forward_diff(m WeightReaderModel, w_a Tensor2D, w_b Tensor2D) !MatrixRead
 	return forward_matrix(m, delta)
 }
 
-pub fn compute_read_demand(m WeightReaderModel, w_in Tensor2D) Tensor2D {
+pub fn compute_read_demand(m &WeightReaderModel, w_in Tensor2D) Tensor2D {
 	// w_in: (D_out, D_model) -> transpose -> (D_model, D_out) -> encode_raw_u -> (D_model, 1)
 	u := encode_raw_u(m, transpose_2d(w_in))
 	return linear(u, m.path_demand_proj_w, m.path_demand_proj_b)
 }
 
-pub fn propagate_demand(m WeightReaderModel, demand_next Tensor2D, read_here Tensor2D) Tensor2D {
+pub fn propagate_demand(m &WeightReaderModel, demand_next Tensor2D, read_here Tensor2D) Tensor2D {
 	return linear(concat_cols(demand_next, read_here), m.path_demand_prop_w, m.path_demand_prop_b)
 }
 
-pub fn forward_path_block(m WeightReaderModel, w_out Tensor2D, demand_next Tensor2D) !PathBlockResult {
+pub fn forward_path_block(m &WeightReaderModel, w_out Tensor2D, demand_next Tensor2D) !PathBlockResult {
 	// w_out: (D_model, H), demand_next: (D_model, 1)
 	if w_out.rows != demand_next.rows {
 		return error('path block mismatch: w_out.rows=${w_out.rows} vs demand.rows=${demand_next.rows}')
@@ -572,7 +572,7 @@ pub fn forward_path_block(m WeightReaderModel, w_out Tensor2D, demand_next Tenso
 	}
 }
 
-pub fn extract_trio_coupling_sig(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D) !Tensor2D {
+pub fn extract_trio_coupling_sig(m &WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D) !Tensor2D {
 	w_down_t := transpose_2d(w_down)
 	uh_g := encode_units(m, w_gate)
 	uh_u := encode_units(m, w_up)
@@ -585,7 +585,7 @@ pub fn extract_trio_coupling_sig(m WeightReaderModel, w_gate Tensor2D, w_up Tens
 	return linear(th, m.trio_cpl_proj_w, m.trio_cpl_proj_b)
 }
 
-pub fn forward_debug_block(m WeightReaderModel, w_out Tensor2D, demand_next Tensor2D, coupling_sig Tensor2D) !DebugBlockResult {
+pub fn forward_debug_block(m &WeightReaderModel, w_out Tensor2D, demand_next Tensor2D, coupling_sig Tensor2D) !DebugBlockResult {
 	// Fuses local unit_h (6) + path_unit_h (5) + coupling_sig (2) -> diag_h (6) -> diag_out (6)
 	if w_out.rows != demand_next.rows {
 		return error('debug block mismatch: w_out.rows=${w_out.rows} vs demand.rows=${demand_next.rows}')
@@ -657,7 +657,7 @@ pub fn forward_debug_block(m WeightReaderModel, w_out Tensor2D, demand_next Tens
 	}
 }
 
-pub fn forward_debug_mlp(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !DebugBlockResult {
+pub fn forward_debug_mlp(m &WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !DebugBlockResult {
 	// True 3-factor end-to-end SwiGLU causal reach:
 	//   full_reach[h] = u_gate[h] * u_up[h] * reach_down[h]
 	if w_down.rows != demand_next.rows || w_gate.rows != w_down.cols || w_up.rows != w_down.cols {
@@ -725,7 +725,7 @@ pub fn forward_debug_mlp(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_
 	}
 }
 
-pub fn forward_norm(m WeightReaderModel, gain []f32) NormReadResult {
+pub fn forward_norm(m &WeightReaderModel, gain []f32) NormReadResult {
 	raw_in := Tensor2D{
 		rows: gain.len
 		cols: 1
@@ -741,13 +741,13 @@ pub fn forward_norm(m WeightReaderModel, gain []f32) NormReadResult {
 	}
 }
 
-pub fn compute_signed_write(m WeightReaderModel, w_out Tensor2D) Tensor2D {
+pub fn compute_signed_write(m &WeightReaderModel, w_out Tensor2D) Tensor2D {
 	// w_out: (D_model, H) -> per-residual-channel signed write (D_model, 1)
 	u := encode_raw_u(m, w_out)
 	return linear(u, m.path_signed_proj_w, m.path_signed_proj_b)
 }
 
-pub fn forward_xinterf(m WeightReaderModel, s_curr Tensor2D, s_next Tensor2D, demand Tensor2D) XInterfResult {
+pub fn forward_xinterf(m &WeightReaderModel, s_curr Tensor2D, s_next Tensor2D, demand Tensor2D) XInterfResult {
 	prod := hadamard(hadamard(s_curr, s_next), demand)
 	h1 := relu(linear(prod, m.trio_align_enc1_w, m.trio_align_enc1_b))
 	h2 := linear(h1, m.trio_align_enc2_w, m.trio_align_enc2_b)
@@ -759,7 +759,7 @@ pub fn forward_xinterf(m WeightReaderModel, s_curr Tensor2D, s_next Tensor2D, de
 	}
 }
 
-pub fn forward_unlock_mlp(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !UnlockResult {
+pub fn forward_unlock_mlp(m &WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !UnlockResult {
 	if w_gate.rows != w_up.rows || w_gate.cols != w_up.cols {
 		return error('unlock gate/up mismatch')
 	}
@@ -843,7 +843,7 @@ pub fn forward_unlock_mlp(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w
 	}
 }
 
-pub fn forward_prescribe_mlp(m WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !PrescribeResult {
+pub fn forward_prescribe_mlp(m &WeightReaderModel, w_gate Tensor2D, w_up Tensor2D, w_down Tensor2D, demand_next Tensor2D) !PrescribeResult {
 	ru := forward_unlock_mlp(m, w_gate, w_up, w_down, demand_next)!
 	margins := logit_margins(ru.unit_logits)
 	h := ru.unit_classes.len

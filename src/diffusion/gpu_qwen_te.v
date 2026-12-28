@@ -344,11 +344,10 @@ fn qte_tokenize_prompt_with_drop_ex(tok &tokenizer.BpeTokenizer, prompt string, 
 		combined << body_ids
 		combined << suffix_ids
 		ids := qte_validate_and_cast_ids(combined, vocab_size)!
-		drop_idx := if drop_ids.len > 0 && drop_ids.len < ids.len {
-			drop_ids.len
-		} else {
-			0
+		if drop_pfx.len > 0 && (drop_ids.len == 0 || drop_ids.len >= ids.len) {
+			return error('gpu_qwen_te: invalid template drop_idx=${drop_ids.len} for tokenized len=${ids.len}')
 		}
+		drop_idx := drop_ids.len
 		return ids, drop_idx, tok_positions
 	}
 
@@ -363,11 +362,10 @@ fn qte_tokenize_prompt_with_drop_ex(tok &tokenizer.BpeTokenizer, prompt string, 
 		combined << suffix_ids
 	}
 	ids := qte_validate_and_cast_ids(combined, vocab_size)!
-	drop_idx := if drop_ids.len > 0 && drop_ids.len < ids.len {
-		drop_ids.len
-	} else {
-		0
+	if drop_pfx.len > 0 && (drop_ids.len == 0 || drop_ids.len >= ids.len) {
+		return error('gpu_qwen_te: invalid template drop_idx=${drop_ids.len} for tokenized len=${ids.len}')
 	}
+	drop_idx := drop_ids.len
 	return ids, drop_idx, []int{}
 }
 
@@ -433,7 +431,7 @@ fn qte_build_input_embeddings_device(embed_buf &GpuTensorBuf, token_ids []int, h
 			cuda.free_device(d_base)
 		}
 	}
-	rc_lk := cuda.diff_embed_lookup_bf16(unsafe { &int(d_tok_ids) }, d_embed_w, d_base,
+	rc_lk := cuda.diff_embed_lookup_bf16(unsafe { &i32(d_tok_ids) }, d_embed_w, d_base,
 		token_ids.len, hidden_dim, vocab_size, stream)
 	qte_check_rc(rc_lk, 'diff_embed_lookup_bf16')!
 
@@ -693,8 +691,18 @@ fn gpu_qwen_encode_tokens_impl(mut te_weights GpuModelWeights, te_cfg &QwenTextE
 			qte_check_rc(rc_kn, 'layer.${l}.k_norm')!
 		}
 
-		// Dispatch split-half rotate_half mRoPE for Qwen3-VL / Qwen2.5-VL presets;
-		// interleaved pairs only if a future preset explicitly opts in.
+		// Qwen3-VL / Qwen2.5-VL text encoder uses global split-half rotate_half
+		// pairing (p, p + hd/2) with inv_freq = theta^(-2p/hd). The existing
+		// es_diff_mrope_3d_bf16 kernel partitions into 3 independent sub-RoPE blocks
+		// (matching DiT, not VL text encoder), so for 1D text tokens (t == h == w)
+		// we MUST pass (hd, 0, 0) to stay bit-exact with HuggingFace Qwen3-VL/2.5-VL.
+		// Multimodal tokens with distinct (t, h, w) require a dedicated VL-mRoPE kernel.
+		sec_t := te_cfg.mrope_section[0] * 2
+		sec_h := te_cfg.mrope_section[1] * 2
+		sec_w := te_cfg.mrope_section[2] * 2
+		if sec_t + sec_h + sec_w != hd {
+			return error('gpu_qwen_te: mrope_section*2 sum (${sec_t + sec_h + sec_w}) != head_dim (${hd})')
+		}
 		if te_cfg.preset == .qwen3_vl_8b || te_cfg.preset == .qwen3_vl_4b
 			|| te_cfg.preset == .qwen2_5_vl_7b {
 			mrope_3d_bf16(d_q, unsafe { &int(d_pos) }, seq_len, n_q, hd, hd, 0, 0, theta,
@@ -735,6 +743,12 @@ fn gpu_qwen_encode_tokens_impl(mut te_weights GpuModelWeights, te_cfg &QwenTextE
 		rc_res2 := cuda.diff_add_bias_bf16(d_hidden, d_proj, d_hidden, seq_len, h, 0, 1.0,
 			stream)
 		qte_check_rc(rc_res2, 'layer.${l}.mlp_residual')!
+
+		// Periodic fail-fast non-finite check to pinpoint offending layer index.
+		if (l + 1) % 4 == 0 || l + 1 == te_cfg.num_hidden_layers {
+			check_finite_bf16_accum(d_hidden, hidden_elems, d_nonfinite, stream)!
+			flush_nonfinite_count(d_nonfinite, 'gpu_qwen_te.layer_${l}', stream)!
+		}
 
 		if want_taps {
 			layer_idx := l + 1

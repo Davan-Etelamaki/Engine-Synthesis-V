@@ -290,7 +290,9 @@ void run_gdn_int8_state_exact(int32_t vh, int32_t kh, int32_t d, int& fails) {
     std::snprintf(label, sizeof(label), "gdn_v2_int8state_dec16_vh%d_kh%d_d%d", vh, kh, d);
     report_case(label, pass, mx, rl2, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv));   CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv));
     CUDA_CHECK(cudaFree(d_ssm_f32));
     CUDA_CHECK(cudaFree(d_bi8));   CUDA_CHECK(cudaFree(d_si8));
@@ -395,7 +397,9 @@ void run_gdn_int8_state_bench(int32_t vh, int32_t kh, int32_t d, int32_t bsz, co
                 bsz, vh, us_f16_36 / us_i8_36, us_i8_36, us_f16_36,
                 us_i8_36 / num_layers, us_f16_36 / num_layers);
 
-    CUDA_CHECK(cudaFree(d_qkv));      CUDA_CHECK(cudaFree(d_cw));       CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv));    CUDA_CHECK(cudaFree(d_bssm_f16));
     CUDA_CHECK(cudaFree(d_bssm_i8));  CUDA_CHECK(cudaFree(d_bscales));
     CUDA_CHECK(cudaFree(d_a));        CUDA_CHECK(cudaFree(d_b));
@@ -542,7 +546,9 @@ void run_gdn_int8_ef_exact(int32_t vh, int32_t kh, int32_t d, int& fails) {
                 vh, eo_n.rel_l2, es_n.rel_l2, eo_ef.rel_l2, es_ef.rel_l2,
                 es_n.rel_l2 / std::max(es_ef.rel_l2, 1e-12f));
 
-    CUDA_CHECK(cudaFree(d_qkv));      CUDA_CHECK(cudaFree(d_cw));       CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv_n));  CUDA_CHECK(cudaFree(d_bconv_ef));
     CUDA_CHECK(cudaFree(d_ssm_f16));  CUDA_CHECK(cudaFree(d_ssm_f32));
     CUDA_CHECK(cudaFree(d_i8_n));     CUDA_CHECK(cudaFree(d_i8_ef));
@@ -652,9 +658,13 @@ void run_gdn_int8_ef_bench(int32_t vh, int32_t kh, int32_t d, int32_t bsz, const
                 us_ef_36 / num_layers, us_f16_36 / num_layers,
                 100.0 * ef_bytes_layer / f16_bytes_layer);
 
-    CUDA_CHECK(cudaFree(d_qkv));      CUDA_CHECK(cudaFree(d_cw));       CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv));    CUDA_CHECK(cudaFree(d_bssm_f16));
-    CUDA_CHECK(cudaFree(d_bssm_i8));  CUDA_CHECK(cudaFree(d_bscales));  CUDA_CHECK(cudaFree(d_bssm_err));
+    CUDA_CHECK(cudaFree(d_bssm_i8));
+    CUDA_CHECK(cudaFree(d_bscales));
+    CUDA_CHECK(cudaFree(d_bssm_err));
     CUDA_CHECK(cudaFree(d_a));        CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_Alog));     CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_out));      CUDA_CHECK(cudaFree(d_slots));

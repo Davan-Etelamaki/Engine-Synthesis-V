@@ -13,28 +13,35 @@ struct ExtractCtx {
 	rel_path string
 	is_test  bool
 mut:
-	module_name     string
-	file_node_id    string
-	imports         map[string]string
-	import_list     []string
-	nodes           []GraphNode
-	edges           []GraphEdge
-	seen_nodes      map[string]bool
-	edge_index      map[string]int
-	current_fn_id     string
-	current_fn_name   string
-	current_is_method bool
-	current_receiver  string
-	current_cc        int
-	body_tokens       strings.Builder
-	local_types       map[string]string
-	local_vars        map[string]bool
-	fn_chk            FnCheckState
-	diagnostics       []CheckDiagnostic
-	val_params        []ValueParamInfo
-	collection_muts   []CollectionMutation
-	native_allocs     []NativeAllocEvent
-	check_timings     map[string]i64
+	module_name          string
+	file_node_id         string
+	imports              map[string]string
+	import_list          []string
+	nodes                []GraphNode
+	edges                []GraphEdge
+	seen_nodes           map[string]bool
+	edge_index           map[string]int
+	current_fn_id        string
+	current_fn_name      string
+	current_is_method    bool
+	current_receiver     string
+	current_cc           int
+	current_end_line     int
+	body_tokens          strings.Builder
+	local_types          map[string]string
+	const_types          map[string]string
+	local_vars           map[string]bool
+	fn_chk               FnCheckState
+	diagnostics          []CheckDiagnostic
+	val_params           []ValueParamInfo
+	collection_muts      []CollectionMutation
+	native_allocs        []NativeAllocEvent
+	swallowed_ors        []SwallowedOrSite
+	interfaces           []InterfaceDecl
+	spawn_sites          []SpawnSite
+	embedded_field_types []string
+	global_types         []string
+	check_timings        map[string]i64
 }
 
 fn new_parser_prefs(with_cuda bool) &pref.Preferences {
@@ -137,6 +144,49 @@ fn merge_comptime_branch_graph(mut primary FileGraph, alt FileGraph) {
 			primary.native_allocs << na
 		}
 	}
+	mut seen_so := map[string]bool{}
+	for so in primary.swallowed_ors {
+		seen_so['${so.fn_id}|${so.callee_key}|${so.line}'] = true
+	}
+	for so in alt.swallowed_ors {
+		k := '${so.fn_id}|${so.callee_key}|${so.line}'
+		if k !in seen_so {
+			seen_so[k] = true
+			primary.swallowed_ors << so
+		}
+	}
+	mut seen_if := map[string]bool{}
+	for iface in primary.interfaces {
+		seen_if['${iface.module_name}.${iface.name}'] = true
+	}
+	for iface in alt.interfaces {
+		k := '${iface.module_name}.${iface.name}'
+		if k !in seen_if {
+			seen_if[k] = true
+			primary.interfaces << iface
+		}
+	}
+	mut seen_sp := map[string]bool{}
+	for sp in primary.spawn_sites {
+		seen_sp['${sp.fn_id}|${sp.line}'] = true
+	}
+	for sp in alt.spawn_sites {
+		k := '${sp.fn_id}|${sp.line}'
+		if k !in seen_sp {
+			seen_sp[k] = true
+			primary.spawn_sites << sp
+		}
+	}
+	for t in alt.embedded_field_types {
+		if t !in primary.embedded_field_types {
+			primary.embedded_field_types << t
+		}
+	}
+	for t in alt.global_types {
+		if t !in primary.global_types {
+			primary.global_types << t
+		}
+	}
 }
 
 fn extract_from_flat_ast(ast &flat.FlatAst, rel_path string, file_sha string) FileGraph {
@@ -169,25 +219,35 @@ fn extract_from_flat_ast(ast &flat.FlatAst, rel_path string, file_sha string) Fi
 		is_test:     is_test
 	})
 	return FileGraph{
-		path:            rel_path
-		sha256:          file_sha
-		module_name:     ctx.module_name
-		imports:         ctx.import_list
-		is_test:         is_test
-		parse_ok:        parsed_any
-		nodes:           ctx.nodes
-		edges:           ctx.edges
-		diagnostics:     ctx.diagnostics
-		val_params:      ctx.val_params
-		collection_muts: ctx.collection_muts
-		native_allocs:   ctx.native_allocs
-		check_timings:   ctx.check_timings
+		path:                 rel_path
+		sha256:               file_sha
+		module_name:          ctx.module_name
+		imports:              ctx.import_list
+		is_test:              is_test
+		parse_ok:             parsed_any
+		nodes:                ctx.nodes
+		edges:                ctx.edges
+		diagnostics:          ctx.diagnostics
+		val_params:           ctx.val_params
+		collection_muts:      ctx.collection_muts
+		native_allocs:        ctx.native_allocs
+		swallowed_ors:        ctx.swallowed_ors
+		interfaces:           ctx.interfaces
+		spawn_sites:          ctx.spawn_sites
+		embedded_field_types: ctx.embedded_field_types
+		global_types:         ctx.global_types
+		const_types:          ctx.const_types
+		check_timings:        ctx.check_timings
 	}
 }
 
 fn (mut ctx ExtractCtx) line_of(pos token.Pos) int {
 	file := ctx.ast.source_files[pos.id] or { return 0 }
-	return file.position(pos).line
+	ln := file.position(pos).line
+	if ln > ctx.current_end_line {
+		ctx.current_end_line = ln
+	}
+	return ln
 }
 
 fn (mut ctx ExtractCtx) add_node(n GraphNode) {
@@ -237,6 +297,25 @@ fn strip_type_wrappers(raw string) string {
 			t = t[1..].trim_space()
 		} else if t.starts_with('[]') {
 			t = t[2..].trim_space()
+		} else if t.starts_with('map[') {
+			mut depth := 0
+			mut close_idx := -1
+			for i := 3; i < t.len; i++ {
+				if t[i] == `[` {
+					depth++
+				} else if t[i] == `]` {
+					depth--
+					if depth == 0 {
+						close_idx = i
+						break
+					}
+				}
+			}
+			if close_idx >= 0 && close_idx + 1 < t.len {
+				t = t[close_idx + 1..].trim_space()
+			} else {
+				break
+			}
 		} else {
 			break
 		}
@@ -281,6 +360,30 @@ fn (mut ctx ExtractCtx) walk_decl_container(node &flat.Node) {
 		.struct_decl {
 			ctx.extract_struct_decl(node)
 		}
+		.interface_decl {
+			ctx.extract_interface_decl(node)
+		}
+		.global_decl {
+			ctx.extract_global_decl(node)
+		}
+		.const_decl {
+			for cid in ctx.ast.children_of(node) {
+				cf := ctx.ast.node(cid)
+				if cf.kind != .const_field {
+					continue
+				}
+				cname := cf.value_text().trim_space()
+				fch := ctx.ast.children_of(cf)
+				if cname.len > 0 && fch.len > 0 {
+					val_node := ctx.ast.node(fch[0])
+					ct := ctx.resolve_expr_type(val_node)
+					if ct.len > 0 {
+						ctx.const_types[cname] = ct
+					}
+					ctx.extract_field_default_calls(ctx.file_node_id, val_node)
+				}
+			}
+		}
 		.fn_decl {
 			ctx.extract_fn_decl(node)
 		}
@@ -290,6 +393,87 @@ fn (mut ctx ExtractCtx) walk_decl_container(node &flat.Node) {
 			}
 		}
 		else {}
+	}
+}
+
+fn (mut ctx ExtractCtx) extract_interface_decl(node &flat.Node) {
+	iname := node.value_text().trim_space()
+	if iname.len == 0 {
+		return
+	}
+	mut methods := []string{}
+	for cid in ctx.ast.children_of(node) {
+		child := ctx.ast.node(cid)
+		if child.kind == .interface_field && child.op == .dot {
+			mname := child.value_text().trim_space()
+			if mname.len > 0 {
+				methods << mname
+			}
+		}
+	}
+	if methods.len > 0 {
+		ctx.interfaces << InterfaceDecl{
+			name:        iname
+			module_name: ctx.module_name
+			methods:     methods
+			file:        ctx.rel_path
+			line:        ctx.line_of(node.pos)
+		}
+	}
+}
+
+fn (mut ctx ExtractCtx) extract_global_decl(node &flat.Node) {
+	t := strip_type_wrappers(node.typ_text())
+	if t.len > 0 && t[0].is_capital() && t !in ctx.global_types {
+		ctx.global_types << t
+	}
+	for cid in ctx.ast.children_of(node) {
+		child := ctx.ast.node(cid)
+		ct := strip_type_wrappers(child.typ_text())
+		if ct.len > 0 && ct[0].is_capital() && ct !in ctx.global_types {
+			ctx.global_types << ct
+		}
+		if child.kind == .struct_init {
+			st := strip_type_wrappers(child.value_text())
+			if st.len > 0 && st[0].is_capital() && st !in ctx.global_types {
+				ctx.global_types << st
+			}
+		}
+		ctx.extract_global_decl(child)
+	}
+}
+
+fn (mut ctx ExtractCtx) extract_field_default_calls(struct_id string, node &flat.Node) {
+	if node.kind == .call {
+		ch := ctx.ast.children_of(node)
+		if ch.len > 0 {
+			callee := ctx.ast.node(ch[0])
+			line := ctx.line_of(node.pos)
+			if callee.kind == .ident {
+				cname := callee.value_text().trim_space()
+				if cname.len > 0 {
+					ctx.add_edge(struct_id, 'fn:${ctx.module_name}.${cname}', edge_kind_calls,
+						conf_extracted, line)
+				}
+			} else if callee.kind == .selector {
+				mname := callee.value_text().trim_space()
+				sch := ctx.ast.children_of(callee)
+				if sch.len > 0 && mname.len > 0 {
+					base := ctx.ast.node(sch[0])
+					if base.kind == .ident && base.value_text() in ctx.imports {
+						ctx.add_edge(struct_id, 'fn:${base.value_text()}.${mname}',
+							edge_kind_calls, conf_extracted, line)
+					} else if base.kind == .ident && base.value_text().len > 0
+						&& base.value_text()[0].is_capital() {
+						ctx.add_edge(struct_id, 'method:*.${base.value_text()}.${mname}',
+							edge_kind_calls, conf_extracted, line)
+					}
+				}
+			}
+		}
+	}
+	for cid in ctx.ast.children_of(node) {
+		ctx.extract_field_default_calls(struct_id, ctx.ast.node(cid))
 	}
 }
 
@@ -322,19 +506,28 @@ fn (mut ctx ExtractCtx) extract_struct_decl(node &flat.Node) {
 		}
 		fline := ctx.line_of(child.pos)
 		field_id := 'field:${sname}.${fname}'
+		raw_ft := child.typ_text()
+		stripped_ft := strip_type_wrappers(raw_ft)
+		if stripped_ft.len > 0 && stripped_ft[0].is_capital() && stripped_ft != sname
+			&& stripped_ft !in ctx.embedded_field_types {
+			ctx.embedded_field_types << stripped_ft
+		}
 		ctx.add_node(GraphNode{
 			id:          field_id
 			kind:        node_kind_field
 			name:        fname
 			module_name: ctx.module_name
 			receiver:    sname
-			type_name:   child.typ_text()
+			type_name:   raw_ft
 			file:        ctx.rel_path
 			line:        fline
 			is_pub:      node.op == .arrow
 			is_test:     ctx.is_test
 		})
 		ctx.add_edge(struct_id, field_id, edge_kind_contains, conf_extracted, fline)
+		for dcid in ctx.ast.children_of(child) {
+			ctx.extract_field_default_calls(struct_id, ctx.ast.node(dcid))
+		}
 	}
 }
 
@@ -370,24 +563,32 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 	prev_is_method := ctx.current_is_method
 	prev_receiver := ctx.current_receiver
 	prev_cc := ctx.current_cc
+	prev_end_line := ctx.current_end_line
 	prev_locals := ctx.local_types.clone()
 	prev_vars := ctx.local_vars.clone()
 	prev_chk := ctx.fn_chk
+	mut_start := ctx.collection_muts.len
+	spawn_start := ctx.spawn_sites.len
 
 	ctx.current_fn_id = fn_id
 	ctx.current_fn_name = fn_name
 	ctx.current_is_method = is_method
 	ctx.current_receiver = receiver
 	ctx.current_cc = 1
+	ctx.current_end_line = line
 	ctx.body_tokens = strings.new_builder(256)
 	ctx.local_types = map[string]string{}
 	ctx.local_vars = map[string]bool{}
 	ctx.fn_chk = FnCheckState{
-		in_cache_fn: is_cache_store_fn(fn_name)
-		params:      map[string]int{}
-		param_types: map[string]string{}
-		local_defs:  map[string]int{}
-		reads:       map[string]bool{}
+		in_cache_fn:              is_cache_store_fn(fn_name)
+		early_exit_capped_fields: map[string]bool{}
+		post_bounded_fields:      map[string]bool{}
+		local_struct_vars:        map[string]string{}
+		cleared_local_structs:    map[string]bool{}
+		params:                   map[string]int{}
+		param_types:              map[string]string{}
+		local_defs:               map[string]int{}
+		reads:                    map[string]bool{}
 	}
 
 	children := ctx.ast.children_of(node)
@@ -422,23 +623,30 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 	}
 	ctx.finalize_fn_def_use_checks()
 	ctx.finalize_fn_cache_zero_limit_check()
+	ctx.finalize_fn_collection_checks(mut_start)
+	ctx.finalize_fn_spawn_checks(spawn_start)
 
 	body_str := ctx.body_tokens.str()
 	body_hash := if body_str.len >= 32 { sha256.hexhash(body_str)[..16] } else { '' }
 
+	ret_type := node.typ_text().trim_space()
+	fn_end_line := if ctx.current_end_line >= line { ctx.current_end_line } else { line }
 	ctx.add_node(GraphNode{
-		id:          fn_id
-		kind:        kind
-		name:        fn_name
-		module_name: ctx.module_name
-		receiver:    receiver
-		type_name:   node.typ_text()
-		file:        ctx.rel_path
-		line:        line
-		is_pub:      is_pub
-		is_test:     ctx.is_test
-		cc:          ctx.current_cc
-		body_hash:   body_hash
+		id:             fn_id
+		kind:           kind
+		name:           fn_name
+		module_name:    ctx.module_name
+		receiver:       receiver
+		type_name:      ret_type
+		file:           ctx.rel_path
+		line:           line
+		end_line:       fn_end_line
+		is_pub:         is_pub
+		is_test:        ctx.is_test
+		returns_result: ret_type.starts_with('!')
+		returns_option: ret_type.starts_with('?')
+		cc:             ctx.current_cc
+		body_hash:      body_hash
 	})
 	ctx.add_edge(ctx.file_node_id, fn_id, edge_kind_contains, conf_extracted, line)
 	if is_method && receiver.len > 0 {
@@ -451,6 +659,7 @@ fn (mut ctx ExtractCtx) extract_fn_decl(node &flat.Node) {
 	ctx.current_is_method = prev_is_method
 	ctx.current_receiver = prev_receiver
 	ctx.current_cc = prev_cc
+	ctx.current_end_line = prev_end_line
 	ctx.local_types = prev_locals
 	ctx.local_vars = prev_vars
 	ctx.fn_chk = prev_chk
@@ -463,12 +672,106 @@ fn (mut ctx ExtractCtx) resolve_expr_type(node &flat.Node) string {
 			if t := ctx.local_types[v] {
 				return t
 			}
+			if t := ctx.const_types[v] {
+				return t
+			}
+			if v.len > 0 && v !in ctx.local_vars && v !in ctx.imports && v != 'C'
+				&& !v[0].is_capital() {
+				return '@const:${ctx.module_name}.${v}'
+			}
 			return ''
 		}
 		.struct_init {
 			return strip_type_wrappers(node.value_text())
 		}
+		.block {
+			children := ctx.ast.children_of(node)
+			if children.len > 0 {
+				return ctx.resolve_expr_type(ctx.ast.node(children[children.len - 1]))
+			}
+			return ''
+		}
+		.expr_stmt {
+			children := ctx.ast.children_of(node)
+			if children.len > 0 {
+				return ctx.resolve_expr_type(ctx.ast.node(children[0]))
+			}
+			return ''
+		}
+		.if_expr {
+			children := ctx.ast.children_of(node)
+			if children.len >= 2 {
+				then_t := ctx.resolve_expr_type(ctx.ast.node(children[1]))
+				if then_t.len > 0 {
+					return then_t
+				}
+			}
+			if children.len >= 3 {
+				return ctx.resolve_expr_type(ctx.ast.node(children[2]))
+			}
+			return ''
+		}
+		.index {
+			children := ctx.ast.children_of(node)
+			if children.len > 0 {
+				bt := ctx.resolve_expr_type(ctx.ast.node(children[0]))
+				if bt.len > 0 {
+					return '@elem:${bt}'
+				}
+			}
+			return ''
+		}
+		.selector {
+			fname := node.value_text().trim_space()
+			children := ctx.ast.children_of(node)
+			if children.len > 0 && fname.len > 0 {
+				base := ctx.ast.node(children[0])
+				bt := ctx.resolve_expr_type(base)
+				if bt.len > 0 {
+					return '@field:${bt}|${fname}'
+				}
+			}
+			return ''
+		}
+		.call {
+			children := ctx.ast.children_of(node)
+			if children.len == 0 {
+				return ''
+			}
+			callee := ctx.ast.node(children[0])
+			if callee.kind == .ident {
+				cname := callee.value_text().trim_space()
+				if cname.len > 0 {
+					return '@ret:${ctx.module_name}.${cname}'
+				}
+			} else if callee.kind == .selector {
+				mname := callee.value_text().trim_space()
+				sel_ch := ctx.ast.children_of(callee)
+				if sel_ch.len > 0 && mname.len > 0 {
+					base := ctx.ast.node(sel_ch[0])
+					if base.kind == .ident && base.value_text() in ctx.imports {
+						return '@ret:${base.value_text()}.${mname}'
+					} else if base.kind == .ident && base.value_text().len > 0
+						&& base.value_text()[0].is_capital() {
+						return '@ret:${base.value_text()}|${mname}'
+					} else {
+						bt := ctx.resolve_expr_type(base)
+						if bt.len > 0 {
+							return '@ret:${bt}|${mname}'
+						}
+					}
+				}
+			}
+			return ''
+		}
 		.prefix, .paren {
+			children := ctx.ast.children_of(node)
+			if children.len > 0 {
+				return ctx.resolve_expr_type(ctx.ast.node(children[0]))
+			}
+			return ''
+		}
+		.or_expr {
 			children := ctx.ast.children_of(node)
 			if children.len > 0 {
 				return ctx.resolve_expr_type(ctx.ast.node(children[0]))
@@ -482,6 +785,47 @@ fn (mut ctx ExtractCtx) resolve_expr_type(node &flat.Node) string {
 			return ''
 		}
 	}
+}
+
+fn (mut ctx ExtractCtx) resolve_call_symbolic_key(call_node &flat.Node) (string, string) {
+	children := ctx.ast.children_of(call_node)
+	if children.len == 0 {
+		return '', ''
+	}
+	callee := ctx.ast.node(children[0])
+	if callee.kind == .ident {
+		cname := callee.value_text().trim_space()
+		if cname.len > 0 {
+			return 'fn:${ctx.module_name}.${cname}', cname
+		}
+		return '', ''
+	}
+	if callee.kind == .selector {
+		mname := callee.value_text().trim_space()
+		sel_ch := ctx.ast.children_of(callee)
+		if sel_ch.len > 0 && mname.len > 0 {
+			base := ctx.ast.node(sel_ch[0])
+			if base.kind == .ident && base.value_text() == 'C' {
+				return 'cuda:C.${mname}', 'C.${mname}'
+			} else if base.kind == .ident && base.value_text() in ctx.imports {
+				mod_alias := base.value_text()
+				return 'fn:${mod_alias}.${mname}', '${mod_alias}.${mname}'
+			} else if base.kind == .ident && base.value_text().len > 0
+				&& base.value_text()[0].is_capital() {
+				tname := base.value_text()
+				return 'method:*.${tname}.${mname}', '${tname}.${mname}'
+			} else {
+				base_type := ctx.resolve_expr_type(base)
+				if base_type.starts_with('@') {
+					return 'method_sym:${base_type}|${mname}', mname
+				} else if base_type.len > 0 && base_type[0].is_capital() {
+					return 'method:*.${base_type}.${mname}', '${base_type}.${mname}'
+				}
+				return 'call:${mname}', mname
+			}
+		}
+	}
+	return '', ''
 }
 
 fn (mut ctx ExtractCtx) emit_field_edge(base_node &flat.Node, field_name string, kind string, line int) {
@@ -502,7 +846,7 @@ fn is_http_route_literal(s string) bool {
 		return false
 	}
 	return s.starts_with('/v1/') || s.starts_with('/api/') || s.starts_with('/admin')
-		|| s == '/health' || s == '/metrics' || s == '/models'
+		|| s.starts_with('/sdapi/') || s == '/health' || s == '/metrics' || s == '/models'
 }
 
 fn (mut ctx ExtractCtx) record_body_token(node &flat.Node) {
@@ -537,7 +881,7 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 
 	match node.kind {
 		.string_literal {
-			val := node.value_text().trim("'\"` ")
+			val := node.value_text().trim('\'"` ')
 			if is_http_route_literal(val) && !ctx.is_test {
 				route_id := 'route:${val}'
 				line := ctx.line_of(node.pos)
@@ -567,6 +911,12 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 					inferred := ctx.resolve_expr_type(rhs)
 					if inferred.len > 0 {
 						ctx.local_types[vname] = inferred
+						if inferred[0].is_capital() {
+							ctx.fn_chk.local_struct_vars[vname] = inferred
+						}
+					}
+					if vname.contains('worker') || vname == 'threads' || vname == 'n_jobs' {
+						ctx.fn_chk.fn_has_worker_clamp = true
 					}
 				}
 				ctx.walk_body(rhs)
@@ -582,13 +932,35 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 			}
 		}
 		.for_stmt {
+			prev_sem := ctx.fn_chk.sem_acq_in_loop_depth
 			ctx.fn_chk.loop_depth++
-			for cid in ctx.ast.children_of(node) {
-				ctx.walk_body(ctx.ast.node(cid))
+			fch := ctx.ast.children_of(node)
+			mut is_cap_loop := false
+			for hi := 0; hi + 1 < fch.len; hi++ {
+				if is_capacity_bound_guard(ctx.ast, ctx.ast.node(fch[hi])) {
+					is_cap_loop = true
+					break
+				}
+			}
+			if is_cap_loop {
+				for hi := 0; hi + 1 < fch.len; hi++ {
+					ctx.walk_body(ctx.ast.node(fch[hi]))
+				}
+				ctx.fn_chk.cap_guard_depth++
+				ctx.walk_body(ctx.ast.node(fch[fch.len - 1]))
+				ctx.fn_chk.cap_guard_depth--
+			} else {
+				for cid in fch {
+					ctx.walk_body(ctx.ast.node(cid))
+				}
 			}
 			ctx.fn_chk.loop_depth--
+			if ctx.fn_chk.sem_acq_in_loop_depth > ctx.fn_chk.loop_depth {
+				ctx.fn_chk.sem_acq_in_loop_depth = prev_sem
+			}
 		}
 		.for_in_stmt {
+			prev_sem := ctx.fn_chk.sem_acq_in_loop_depth
 			ctx.fn_chk.loop_depth++
 			children := ctx.ast.children_of(node)
 			hdr := node.value_text().int()
@@ -610,6 +982,9 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 				}
 			}
 			ctx.fn_chk.loop_depth--
+			if ctx.fn_chk.sem_acq_in_loop_depth > ctx.fn_chk.loop_depth {
+				ctx.fn_chk.sem_acq_in_loop_depth = prev_sem
+			}
 		}
 		.defer_stmt {
 			ctx.fn_chk.defer_depth++
@@ -640,22 +1015,80 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 				}
 			}
 		}
+		.return_stmt {
+			children := ctx.ast.children_of(node)
+			mut is_err_ret := false
+			if children.len == 1 {
+				rc := ctx.ast.node(children[0])
+				if rc.kind == .call && extract_callee_short_name(ctx.ast, rc) == 'error' {
+					is_err_ret = true
+				}
+			}
+			if is_err_ret {
+				ctx.fn_chk.cold_abort_depth++
+				for cid in children {
+					ctx.walk_body(ctx.ast.node(cid))
+				}
+				ctx.fn_chk.cold_abort_depth--
+				return
+			}
+			for cid in children {
+				ctx.walk_body(ctx.ast.node(cid))
+			}
+		}
 		.if_expr {
 			children := ctx.ast.children_of(node)
-			if ctx.fn_chk.in_cache_fn && children.len >= 2 {
+			if children.len >= 2 {
 				cond := ctx.ast.node(children[0])
-				kind, lname := inspect_limit_condition(ctx.ast, cond)
-				if kind == 'nonpos' && block_has_return(ctx.ast, ctx.ast.node(children[1])) {
-					ctx.fn_chk.has_zero_limit_early_return = true
-				} else if kind == 'pos' {
-					if ctx.fn_chk.pos_limit_guard_line == 0 {
-						ctx.fn_chk.pos_limit_guard_line = ctx.line_of(node.pos)
-						ctx.fn_chk.pos_limit_guard_name = lname
+				is_cap_guard := is_capacity_bound_guard(ctx.ast, cond)
+				then_blk := ctx.ast.node(children[1])
+				if block_has_terminator(ctx.ast, then_blk) {
+					capped := extract_capacity_early_exit_fields(ctx.ast, cond)
+					for cf in capped {
+						ctx.fn_chk.early_exit_capped_fields['*.${cf}'] = true
 					}
+				}
+				if ctx.fn_chk.in_cache_fn {
+					kind, lname := inspect_limit_condition(ctx.ast, cond)
+					if kind == 'nonpos' && block_has_return(ctx.ast, then_blk) {
+						ctx.fn_chk.has_zero_limit_early_return = true
+					} else if kind == 'pos'
+						&& !is_default_cap_fallback_if(ctx.ast, then_blk, children, lname) {
+						if ctx.fn_chk.pos_limit_guard_line == 0 {
+							ctx.fn_chk.pos_limit_guard_line = ctx.line_of(node.pos)
+							ctx.fn_chk.pos_limit_guard_name = lname
+						}
+						ctx.walk_body(cond)
+						ctx.fn_chk.pos_limit_depth++
+						if is_cap_guard {
+							ctx.fn_chk.cap_guard_depth++
+						}
+						ctx.walk_body(then_blk)
+						if is_cap_guard {
+							ctx.fn_chk.cap_guard_depth--
+						}
+						ctx.fn_chk.pos_limit_depth--
+						for ci := 2; ci < children.len; ci++ {
+							ctx.walk_body(ctx.ast.node(children[ci]))
+						}
+						return
+					}
+				}
+				if is_cap_guard {
 					ctx.walk_body(cond)
-					ctx.fn_chk.pos_limit_depth++
-					ctx.walk_body(ctx.ast.node(children[1]))
-					ctx.fn_chk.pos_limit_depth--
+					ctx.fn_chk.cap_guard_depth++
+					ctx.walk_body(then_blk)
+					ctx.fn_chk.cap_guard_depth--
+					for ci := 2; ci < children.len; ci++ {
+						ctx.walk_body(ctx.ast.node(children[ci]))
+					}
+					return
+				}
+				if is_cold_diag_cond(ctx.ast, cond) {
+					ctx.walk_body(cond)
+					ctx.fn_chk.cold_abort_depth++
+					ctx.walk_body(then_blk)
+					ctx.fn_chk.cold_abort_depth--
 					for ci := 2; ci < children.len; ci++ {
 						ctx.walk_body(ctx.ast.node(children[ci]))
 					}
@@ -667,6 +1100,9 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 			}
 		}
 		.infix {
+			if node.op == .arrow && ctx.fn_chk.loop_depth > 0 {
+				ctx.fn_chk.sem_acq_in_loop_depth = ctx.fn_chk.loop_depth
+			}
 			ctx.record_memory_infix_node(node)
 			for cid in ctx.ast.children_of(node) {
 				ctx.walk_body(ctx.ast.node(cid))
@@ -682,7 +1118,7 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 					if idx_children.len >= 2 {
 						key_node := ctx.ast.node(idx_children[1])
 						if key_node.kind == .string_literal {
-							kname := key_node.value_text().trim("'\" ")
+							kname := key_node.value_text().trim('\'" ')
 							if kname.len > 0 {
 								ctx.add_edge(ctx.current_fn_id, 'field:RuntimeConfig.${kname}',
 									edge_kind_knob_desc, conf_extracted, ctx.line_of(key_node.pos))
@@ -723,7 +1159,9 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 				}
 			}
 			for i := 1; i < children.len; i++ {
-				ctx.walk_body(ctx.ast.node(children[i]))
+				rhs := ctx.ast.node(children[i])
+				ctx.emit_fn_value_refs(rhs)
+				ctx.walk_body(rhs)
 			}
 		}
 		.assign {
@@ -753,7 +1191,9 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 					ctx.walk_body(lhs)
 				}
 				for i := 1; i < children.len; i++ {
-					ctx.walk_body(ctx.ast.node(children[i]))
+					rhs := ctx.ast.node(children[i])
+					ctx.emit_fn_value_refs(rhs)
+					ctx.walk_body(rhs)
 				}
 				return
 			}
@@ -774,15 +1214,11 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 					}
 					for vcid in ctx.ast.children_of(child) {
 						vnode := ctx.ast.node(vcid)
+						ctx.emit_fn_value_refs(vnode)
 						if vnode.kind == .ident {
 							v := vnode.value_text().trim_space()
 							if v.len > 0 {
 								ctx.fn_chk.reads[v] = true
-							}
-							if v.len > 0 && v !in ctx.local_vars && v !in ctx.imports && v != 'C'
-								&& !v[0].is_capital() {
-								ctx.add_edge(ctx.current_fn_id, 'ref:${ctx.module_name}.${v}',
-									edge_kind_fn_ref, conf_inferred, ctx.line_of(vnode.pos))
 							}
 						} else {
 							ctx.walk_body(vnode)
@@ -831,7 +1267,7 @@ fn (mut ctx ExtractCtx) walk_body(node &flat.Node) {
 				for i < children.len {
 					key_node := ctx.ast.node(children[i])
 					if key_node.kind == .string_literal {
-						kname := key_node.value_text().trim("'\" ")
+						kname := key_node.value_text().trim('\'" ')
 						if kname.len > 0 {
 							ctx.add_edge(ctx.current_fn_id, 'field:RuntimeConfig.${kname}',
 								edge_kind_knob_desc, conf_extracted, ctx.line_of(key_node.pos))
@@ -864,6 +1300,40 @@ fn (mut ctx ExtractCtx) extract_call(node &flat.Node) {
 	callee := ctx.ast.node(children[0])
 	line := ctx.line_of(node.pos)
 	call_edge_kind := if ctx.is_test { edge_kind_covers_test } else { edge_kind_calls }
+	cname_short := extract_callee_short_name(ctx.ast, node)
+	is_cold_call := cname_short in ['panic', 'eprintln', 'error']
+	if is_cold_call {
+		ctx.fn_chk.cold_abort_depth++
+	}
+	if cname_short == 'wait' && callee.kind == .selector {
+		ctx.fn_chk.fn_has_threads_wait = true
+	}
+	if is_cleanup_helper_name(cname_short) || cname_short in ['clear', 'reset', 'close'] {
+		if callee.kind == .selector {
+			sch := ctx.ast.children_of(callee)
+			if sch.len > 0 {
+				base := ctx.ast.node(sch[0])
+				if base.kind == .ident {
+					if stype := ctx.fn_chk.local_struct_vars[base.value_text().trim_space()] {
+						ctx.fn_chk.cleared_local_structs[stype] = true
+					}
+				}
+			}
+		}
+		for i := 1; i < children.len; i++ {
+			arg := ctx.ast.node(children[i])
+			if arg.kind == .ident {
+				if stype := ctx.fn_chk.local_struct_vars[arg.value_text().trim_space()] {
+					ctx.fn_chk.cleared_local_structs[stype] = true
+				}
+			}
+		}
+	}
+	defer {
+		if is_cold_call {
+			ctx.fn_chk.cold_abort_depth--
+		}
+	}
 	match callee.kind {
 		.ident {
 			cname := callee.value_text().trim_space()
@@ -903,7 +1373,10 @@ fn (mut ctx ExtractCtx) extract_call(node &flat.Node) {
 						conf_extracted, line)
 				} else {
 					base_type := ctx.resolve_expr_type(base)
-					if base_type.len > 0 && base_type[0].is_capital() {
+					if base_type.starts_with('@') {
+						ctx.add_edge(ctx.current_fn_id, 'method_sym:${base_type}|${mname}',
+							call_edge_kind, conf_extracted, line)
+					} else if base_type.len > 0 && base_type[0].is_capital() {
 						ctx.add_edge(ctx.current_fn_id, 'method:*.${base_type}.${mname}',
 							call_edge_kind, conf_extracted, line)
 					} else {
@@ -920,15 +1393,18 @@ fn (mut ctx ExtractCtx) extract_call(node &flat.Node) {
 	}
 	for i := 1; i < children.len; i++ {
 		arg := ctx.ast.node(children[i])
+		if arg.kind == .struct_init {
+			sname := strip_type_wrappers(arg.value_text())
+			if sname.len > 0 && sname[0].is_capital() {
+				ctx.add_edge(ctx.current_fn_id, 'iface_reg:${sname}', edge_kind_fn_ref,
+					conf_inferred, ctx.line_of(arg.pos))
+			}
+		}
+		ctx.emit_fn_value_refs(arg)
 		if arg.kind == .ident {
 			v := arg.value_text().trim_space()
 			if v.len > 0 {
 				ctx.fn_chk.reads[v] = true
-			}
-			if v.len > 0 && v !in ctx.local_vars && v !in ctx.imports && v != 'C'
-				&& !v[0].is_capital() {
-				ctx.add_edge(ctx.current_fn_id, 'ref:${ctx.module_name}.${v}', edge_kind_fn_ref,
-					conf_inferred, ctx.line_of(arg.pos))
 			}
 		} else {
 			ctx.walk_body(arg)
@@ -936,166 +1412,36 @@ fn (mut ctx ExtractCtx) extract_call(node &flat.Node) {
 	}
 }
 
-// extract_ui_file extracts DOM IDs from HTML and JS handler/route/DOM edges from web/admin.{html,js}.
-pub fn extract_ui_file(abs_path string, rel_path string, file_sha string) FileGraph {
-	content := os.read_file(abs_path) or {
-		return FileGraph{
-			path:     rel_path
-			sha256:   file_sha
-			parse_ok: false
-		}
-	}
-	file_id := 'file:${rel_path}'
-	mut nodes := [
-		GraphNode{
-			id:          file_id
-			kind:        node_kind_file
-			name:        rel_path
-			module_name: 'web'
-			file:        rel_path
-			line:        1
-		},
-	]
-	mut edges := []GraphEdge{}
-	mut seen_nodes := map[string]bool{}
-	seen_nodes[file_id] = true
-	mut seen_edges := map[string]bool{}
-
-	lines := content.split_into_lines()
-	is_html := rel_path.ends_with('.html')
-	mut cur_fn := file_id
-	for idx, raw_line in lines {
-		line_no := idx + 1
-		if is_html {
-			mut pos := 0
-			for {
-				hit := raw_line.index_after('id="', pos) or { break }
-				start := hit + 4
-				end := raw_line.index_after('"', start) or { break }
-				dom_id := raw_line[start..end]
-				if dom_id.len > 0 {
-					nid := 'dom:${dom_id}'
-					if nid !in seen_nodes {
-						seen_nodes[nid] = true
-						nodes << GraphNode{
-							id:          nid
-							kind:        node_kind_ui_dom
-							name:        dom_id
-							module_name: 'web'
-							file:        rel_path
-							line:        line_no
-						}
-					}
-					ek := '${file_id}|${edge_kind_contains}|${nid}'
-					if ek !in seen_edges {
-						seen_edges[ek] = true
-						edges << GraphEdge{
-							from:       file_id
-							to:         nid
-							kind:       edge_kind_contains
-							confidence: conf_extracted
-							file:       rel_path
-							line:       line_no
-						}
-					}
-				}
-				pos = end + 1
-			}
-		} else {
-			trimmed := raw_line.trim_space()
-			if trimmed.starts_with('function ') || trimmed.starts_with('async function ') {
-				after := trimmed.all_after('function ').all_before('(').trim_space()
-				if after.len > 0 {
-					hid := 'ui_fn:${after}'
-					cur_fn = hid
-					if hid !in seen_nodes {
-						seen_nodes[hid] = true
-						nodes << GraphNode{
-							id:          hid
-							kind:        node_kind_ui_handler
-							name:        after
-							module_name: 'web'
-							file:        rel_path
-							line:        line_no
-						}
-					}
-					ek := '${file_id}|${edge_kind_contains}|${hid}'
-					if ek !in seen_edges {
-						seen_edges[ek] = true
-						edges << GraphEdge{
-							from:       file_id
-							to:         hid
-							kind:       edge_kind_contains
-							confidence: conf_extracted
-							file:       rel_path
-							line:       line_no
-						}
-					}
-				}
-			}
-			// Bind getElementById('...') references to dom:<id>.
-			for marker in ["getElementById('", 'getElementById("'] {
-				q := marker[marker.len - 1]
-				mut pos := 0
-				for {
-					hit := raw_line.index_after(marker, pos) or { break }
-					start := hit + marker.len
-					end := raw_line.index_after(q.ascii_str(), start) or { break }
-					dom_id := raw_line[start..end]
-					if dom_id.len > 0 {
-						ek := '${cur_fn}|${edge_kind_reads_field}|dom:${dom_id}'
-						if ek !in seen_edges {
-							seen_edges[ek] = true
-							edges << GraphEdge{
-								from:       cur_fn
-								to:         'dom:${dom_id}'
-								kind:       edge_kind_reads_field
-								confidence: conf_extracted
-								file:       rel_path
-								line:       line_no
-							}
-						}
-					}
-					pos = end + 1
-				}
-			}
-			// Bind fetch('/v1/...' | '/api/...' | '/admin...') calls to route:<path>.
-			for q in ["'", '"'] {
-				for prefix in ['/v1/', '/api/', '/admin', '/health'] {
-					needle := '${q}${prefix}'
-					mut pos := 0
-					for {
-						hit := raw_line.index_after(needle, pos) or { break }
-						start := hit + 1
-						end := raw_line.index_after(q, start) or { break }
-						route := raw_line[start..end].all_before('?')
-						if is_http_route_literal(route) {
-							ek := '${cur_fn}|${edge_kind_calls}|route:${route}'
-							if ek !in seen_edges {
-								seen_edges[ek] = true
-								edges << GraphEdge{
-									from:       cur_fn
-									to:         'route:${route}'
-									kind:       edge_kind_calls
-									confidence: conf_extracted
-									file:       rel_path
-									line:       line_no
-								}
-							}
-						}
-						pos = end + 1
-					}
-				}
+// emit_fn_value_refs emits edge_kind_fn_ref for non-local lowercase function identifiers
+// used as values in RHS assignments, struct fields, call args, or if/else value branches.
+fn (mut ctx ExtractCtx) emit_fn_value_refs(node &flat.Node) {
+	match node.kind {
+		.ident {
+			v := node.value_text().trim_space()
+			if v.len > 0 && v !in ctx.local_vars && v !in ctx.imports && v != 'C'
+				&& !v[0].is_capital() {
+				ctx.add_edge(ctx.current_fn_id, 'ref:${ctx.module_name}.${v}', edge_kind_fn_ref,
+					conf_inferred, ctx.line_of(node.pos))
 			}
 		}
-	}
-	return FileGraph{
-		path:        rel_path
-		sha256:      file_sha
-		module_name: 'web'
-		is_test:     false
-		parse_ok:    true
-		nodes:       nodes
-		edges:       edges
+		.if_expr {
+			ch := ctx.ast.children_of(node)
+			for i := 1; i < ch.len; i++ {
+				ctx.emit_fn_value_refs(ctx.ast.node(ch[i]))
+			}
+		}
+		.block {
+			ch := ctx.ast.children_of(node)
+			if ch.len > 0 {
+				ctx.emit_fn_value_refs(ctx.ast.node(ch[ch.len - 1]))
+			}
+		}
+		.expr_stmt {
+			ch := ctx.ast.children_of(node)
+			if ch.len > 0 {
+				ctx.emit_fn_value_refs(ctx.ast.node(ch[0]))
+			}
+		}
+		else {}
 	}
 }

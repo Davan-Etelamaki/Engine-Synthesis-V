@@ -75,16 +75,46 @@ fn test_gpu_wave192a_exl3_had_prescale_smem_and_graph_parity() {
 	max_trellis_u32 := int(k_dim / 16) * int(n_dim / 16) * 8 * 4
 	trellis_bytes := u64(max_trellis_u32) * 4
 
-	d_x := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_x_ref := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_work := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_suh := malloc_device(suh_bytes) or { assert false, '${err}'; return }
-	d_svh := malloc_device(svh_bytes) or { assert false, '${err}'; return }
-	d_trellis := malloc_device(trellis_bytes) or { assert false, '${err}'; return }
-	d_w_f16 := malloc_device(w_f16_bytes) or { assert false, '${err}'; return }
-	d_y := malloc_device(y_bytes) or { assert false, '${err}'; return }
-	d_y_ref := malloc_device(y_bytes) or { assert false, '${err}'; return }
-	d_y_graph := malloc_device(y_bytes) or { assert false, '${err}'; return }
+	d_x := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_x_ref := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_work := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(suh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_svh := malloc_device(svh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_trellis := malloc_device(trellis_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_w_f16 := malloc_device(w_f16_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y_ref := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y_graph := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_x)
 		free_device(d_x_ref)
@@ -283,16 +313,46 @@ fn test_gpu_wave196b_exl3_had_const_prescale_and_graph_parity() {
 	max_trellis_u32 := int(k_dim / 16) * int(n_dim / 16) * 8 * 4
 	trellis_bytes := u64(max_trellis_u32) * 4
 
-	d_x := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_x_ref := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_work := malloc_device(x_bytes) or { assert false, '${err}'; return }
-	d_suh := malloc_device(suh_bytes) or { assert false, '${err}'; return }
-	d_svh := malloc_device(svh_bytes) or { assert false, '${err}'; return }
-	d_trellis := malloc_device(trellis_bytes) or { assert false, '${err}'; return }
-	d_w_f16 := malloc_device(w_f16_bytes) or { assert false, '${err}'; return }
-	d_y := malloc_device(y_bytes) or { assert false, '${err}'; return }
-	d_y_ref := malloc_device(y_bytes) or { assert false, '${err}'; return }
-	d_y_graph := malloc_device(y_bytes) or { assert false, '${err}'; return }
+	d_x := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_x_ref := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_work := malloc_device(x_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(suh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_svh := malloc_device(svh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_trellis := malloc_device(trellis_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_w_f16 := malloc_device(w_f16_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y_ref := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_y_graph := malloc_device(y_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_x)
 		free_device(d_x_ref)
@@ -485,7 +545,7 @@ fn wave200b_poison_f16_outputs(
 	d_yb voidptr, eb int,
 	d_yda voidptr, eda int,
 	d_ydb voidptr, edb int,
-	stream Stream,
+	stream Stream
 ) {
 	f16_qnan := u16(0x7e00)
 	mut pa := []u16{len: ea, init: f16_qnan}
@@ -842,12 +902,10 @@ fn test_wave203b_exl3_dual_prerot_and_z_r8_parity_and_graph_replays() {
 				// 1. Reference runs: independent gemv_exl3_had calls for A and B
 				assert memcpy_sync(d_ref_ya, h_poison_a.data, u64(h_poison_a.len) * 2, cuda_memcpy_host_to_device) == 0
 				assert memcpy_sync(d_ref_yb, h_poison_b.data, u64(h_poison_b.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc_ref_a := gemv_exl3_had(
-					d_x, d_trellis_a, d_suh_a, d_svh_a, d_work_x, d_ref_ya,
+				rc_ref_a := gemv_exl3_had(d_x, d_trellis_a, d_suh_a, d_svh_a, d_work_x, d_ref_ya,
 					i32(rows), i32(k_dim), i32(n_a), i32(bpw), i32(cb), stream)
 				assert rc_ref_a == 0, 'wave203b ref_a failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc_ref_a}'
-				rc_ref_b := gemv_exl3_had(
-					d_x, d_trellis_b, d_suh_b, d_svh_b, d_work_x, d_ref_yb,
+				rc_ref_b := gemv_exl3_had(d_x, d_trellis_b, d_suh_b, d_svh_b, d_work_x, d_ref_yb,
 					i32(rows), i32(k_dim), i32(n_b), i32(bpw), i32(cb), stream)
 				assert rc_ref_b == 0, 'wave203b ref_b failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc_ref_b}'
 				assert stream_synchronize(stream) == 0
@@ -864,8 +922,7 @@ fn test_wave203b_exl3_dual_prerot_and_z_r8_parity_and_graph_replays() {
 				// 2. Eager dual run with Law 33 NaN poisoning
 				assert memcpy_sync(d_ya, h_poison_a.data, u64(h_poison_a.len) * 2, cuda_memcpy_host_to_device) == 0
 				assert memcpy_sync(d_yb, h_poison_b.data, u64(h_poison_b.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc_dual := gemv_exl3_had_dual(
-					d_x,
+				rc_dual := gemv_exl3_had_dual(d_x,
 					d_trellis_a, d_suh_a, d_svh_a, d_ya, i32(n_a), i32(bpw),
 					d_trellis_b, d_suh_b, d_svh_b, d_yb, i32(n_b), i32(bpw),
 					i32(rows), i32(k_dim), i32(cb), stream)
@@ -920,8 +977,7 @@ fn test_wave203b_exl3_dual_prerot_and_z_r8_parity_and_graph_replays() {
 
 				// 3. 3 consecutive CUDA-graph replays asserting bit-exactness with eager output
 				assert stream_begin_capture(stream) == 0
-				rc_cap := gemv_exl3_had_dual(
-					d_x,
+				rc_cap := gemv_exl3_had_dual(d_x,
 					d_trellis_a, d_suh_a, d_svh_a, d_ya, i32(n_a), i32(bpw),
 					d_trellis_b, d_suh_b, d_svh_b, d_yb, i32(n_b), i32(bpw),
 					i32(rows), i32(k_dim), i32(cb), stream)

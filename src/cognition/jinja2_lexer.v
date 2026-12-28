@@ -570,6 +570,8 @@ struct JMacro {
 	body_toks []JTplTok
 }
 
+const max_jinja_macros = 128
+
 struct JinjaEnv {
 mut:
 	scopes []map[string]JVal

@@ -60,7 +60,10 @@ __device__ __forceinline__ float nc_v_conv1d_step(
         const uint2 wp = *reinterpret_cast<const uint2*>(weight4);
         const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wp.x));
         const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wp.y));
-        w0 = wf0.x; w1 = wf0.y; w2 = wf1.x; w3 = wf1.y;
+        w0 = wf0.x;
+        w1 = wf0.y;
+        w2 = wf1.x;
+        w3 = wf1.y;
     } else {
         w0 = __half2float(weight4[0]);
         w1 = __half2float(weight4[1]);
@@ -235,7 +238,9 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_step_verify_dpos_batched_f16_ke
                 qv[i] = nc_v_conv1d_step(st, cw_q_head + d * CONV_K, q_in[bth * D_K + d]);
                 if (v_cs_q) {
                     __half* vst = v_cs_q + d * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
                 sq += qv[i] * qv[i];
             }
@@ -255,7 +260,9 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_step_verify_dpos_batched_f16_ke
                 kv[i] = nc_v_conv1d_step(st, cw_k_head + k_off * CONV_K, k_in[bth * (N_HH * D_K) + k_off]);
                 if (v_cs_k) {
                     __half* vst = v_cs_k + k_off * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
                 sq += kv[i] * kv[i];
             }
@@ -273,7 +280,9 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_step_verify_dpos_batched_f16_ke
                 smem_v[j][d] = nc_v_conv1d_step(st, cw_v_head + v_off * CONV_K, v_in[bth * (N_HH * D_V) + v_off]);
                 if (v_cs_v) {
                     __half* vst = v_cs_v + v_off * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
             }
         }
@@ -301,15 +310,24 @@ __global__ __launch_bounds__(256, 2) void nc_gdp_step_verify_dpos_batched_f16_ke
 
             const float sk0 = nc_warp_sum(s0 * k0.x + s1 * k0.y + s2 * k0.z + s3 * k0.w);
             const float d0 = beta0 * (smem_v[0][dv] - sk0);
-            s0 += d0 * k0.x; s1 += d0 * k0.y; s2 += d0 * k0.z; s3 += d0 * k0.w;
+            s0 += d0 * k0.x;
+            s1 += d0 * k0.y;
+            s2 += d0 * k0.z;
+            s3 += d0 * k0.w;
 
             const float sk1 = nc_warp_sum(s0 * k1.x + s1 * k1.y + s2 * k1.z + s3 * k1.w);
             const float d1 = beta1 * (smem_v[1][dv] - sk1);
-            s0 += d1 * k1.x; s1 += d1 * k1.y; s2 += d1 * k1.z; s3 += d1 * k1.w;
+            s0 += d1 * k1.x;
+            s1 += d1 * k1.y;
+            s2 += d1 * k1.z;
+            s3 += d1 * k1.w;
 
             const float sk2 = nc_warp_sum(s0 * k2.x + s1 * k2.y + s2 * k2.z + s3 * k2.w);
             const float d2 = beta2 * (smem_v[2][dv] - sk2);
-            s0 += d2 * k2.x; s1 += d2 * k2.y; s2 += d2 * k2.z; s3 += d2 * k2.w;
+            s0 += d2 * k2.x;
+            s1 += d2 * k2.y;
+            s2 += d2 * k2.z;
+            s3 += d2 * k2.w;
 
             const float o_val = nc_warp_sum(s0 * qv.x + s1 * qv.y + s2 * qv.z + s3 * qv.w);
             if (lane == 0) {
@@ -466,7 +484,9 @@ __global__ __launch_bounds__(256, 4) void nc_gdp_step_verify_dpos_split_f16_kern
                 qv[i] = nc_v_conv1d_step(st, cw_q_head + d * CONV_K, q_in[bth * D_K + d]);
                 if (v_cs_q) {
                     __half* vst = v_cs_q + d * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
                 sq += qv[i] * qv[i];
             }
@@ -486,7 +506,9 @@ __global__ __launch_bounds__(256, 4) void nc_gdp_step_verify_dpos_split_f16_kern
                 kv[i] = nc_v_conv1d_step(st, cw_k_head + k_off * CONV_K, k_in[bth * (N_HH * D_K) + k_off]);
                 if (v_cs_k) {
                     __half* vst = v_cs_k + k_off * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
                 sq += kv[i] * kv[i];
             }
@@ -502,7 +524,9 @@ __global__ __launch_bounds__(256, 4) void nc_gdp_step_verify_dpos_split_f16_kern
                 smem_v[j][lane] = nc_v_conv1d_step(st, cw_v_head + v_off_g * CONV_K, v_in[bth * (N_HH * D_V) + v_off_g]);
                 if (vv_base) {
                     __half* vst = vv_base + v_head_off + v_off_g * CONV_S;
-                    vst[0] = st[0]; vst[1] = st[1]; vst[2] = st[2];
+                    vst[0] = st[0];
+                    vst[1] = st[1];
+                    vst[2] = st[2];
                 }
             }
         }
@@ -523,17 +547,26 @@ __global__ __launch_bounds__(256, 4) void nc_gdp_step_verify_dpos_split_f16_kern
         {
             const float sk0 = nc_warp_sum(s0 * k0.x + s1 * k0.y + s2 * k0.z + s3 * k0.w);
             const float d0 = beta0 * (smem_v[0][warp] - sk0);
-            s0 += d0 * k0.x; s1 += d0 * k0.y; s2 += d0 * k0.z; s3 += d0 * k0.w;
+            s0 += d0 * k0.x;
+            s1 += d0 * k0.y;
+            s2 += d0 * k0.z;
+            s3 += d0 * k0.w;
         }
         {
             const float sk1 = nc_warp_sum(s0 * k1.x + s1 * k1.y + s2 * k1.z + s3 * k1.w);
             const float d1 = beta1 * (smem_v[1][warp] - sk1);
-            s0 += d1 * k1.x; s1 += d1 * k1.y; s2 += d1 * k1.z; s3 += d1 * k1.w;
+            s0 += d1 * k1.x;
+            s1 += d1 * k1.y;
+            s2 += d1 * k1.z;
+            s3 += d1 * k1.w;
         }
         {
             const float sk2 = nc_warp_sum(s0 * k2.x + s1 * k2.y + s2 * k2.z + s3 * k2.w);
             const float d2 = beta2 * (smem_v[2][warp] - sk2);
-            s0 += d2 * k2.x; s1 += d2 * k2.y; s2 += d2 * k2.z; s3 += d2 * k2.w;
+            s0 += d2 * k2.x;
+            s1 += d2 * k2.y;
+            s2 += d2 * k2.z;
+            s3 += d2 * k2.w;
         }
         const float o_val = nc_warp_sum(s0 * qv.x + s1 * qv.y + s2 * qv.z + s3 * qv.w);
         s = make_float4(s0, s1, s2, s3);

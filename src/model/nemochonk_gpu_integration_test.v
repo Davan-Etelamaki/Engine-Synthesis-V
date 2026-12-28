@@ -312,7 +312,7 @@ fn test_nemochonk_gpu_integration_hybrid_and_mtp() {
 	}
 
 	// 1. Prefill + decode step 1 & step 2 (finite non-NaN logits)
-	res1 := mdl.forward_step(ForwardBatch{
+	res1 := mdl.forward_step(&ForwardBatch{
 		token_ids:     [i32(1), 5, 9]
 		positions:     [i32(0), 1, 2]
 		is_prefill:    true
@@ -323,7 +323,7 @@ fn test_nemochonk_gpu_integration_hybrid_and_mtp() {
 		assert !math.is_nan(v) && !math.is_inf(v, 0), 'non-finite logit in prefill'
 	}
 
-	res2 := mdl.forward_step(ForwardBatch{
+	res2 := mdl.forward_step(&ForwardBatch{
 		token_ids:     [res1.next_tokens[0]]
 		positions:     [i32(3)]
 		want_logprobs: true
@@ -334,13 +334,13 @@ fn test_nemochonk_gpu_integration_hybrid_and_mtp() {
 	}
 
 	// 2. Deterministic multi-step decode check
-	res1_rep := mdl.forward_step(ForwardBatch{
+	res1_rep := mdl.forward_step(&ForwardBatch{
 		token_ids:     [i32(1), 5, 9]
 		positions:     [i32(0), 1, 2]
 		is_prefill:    true
 		want_logprobs: true
 	}) or { panic(err) }
-	res2_rep := mdl.forward_step(ForwardBatch{
+	res2_rep := mdl.forward_step(&ForwardBatch{
 		token_ids:     [res1_rep.next_tokens[0]]
 		positions:     [i32(3)]
 		want_logprobs: true
@@ -926,7 +926,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 	}
 
 	// 1. Synthetic out-of-range token IDs (>= vocab) clamped to 0 produce BIT-EXACT logits as explicit 0
-	r_oob_a := mdl.forward_step(ForwardBatch{
+	r_oob_a := mdl.forward_step(&ForwardBatch{
 		token_ids:     [u32(1), u32(vocab + 99), u32(vocab + 100), u32(7)]
 		positions:     [i32(0), 1, 2, 3]
 		is_prefill:    true
@@ -934,7 +934,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 		want_logprobs: true
 		image_spans:   [span_a]
 	}) or { panic(err) }
-	r_zero_a := mdl.forward_step(ForwardBatch{
+	r_zero_a := mdl.forward_step(&ForwardBatch{
 		token_ids:     [u32(1), u32(0), u32(0), u32(7)]
 		positions:     [i32(0), 1, 2, 3]
 		is_prefill:    true
@@ -949,7 +949,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 	assert nc_test_rel_l2(r_oob_a.candidate_logits, r_zero_a.candidate_logits) == 0.0, 'OOB token IDs must clamp identically to 0'
 
 	// 2. Splicing different image embeddings into m.nc.norm_buf MUST change logits meaningfully
-	r_oob_b := mdl.forward_step(ForwardBatch{
+	r_oob_b := mdl.forward_step(&ForwardBatch{
 		token_ids:     [u32(1), u32(vocab + 99), u32(vocab + 100), u32(7)]
 		positions:     [i32(0), 1, 2, 3]
 		is_prefill:    true
@@ -957,7 +957,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 		want_logprobs: true
 		image_spans:   [span_b]
 	}) or { panic(err) }
-	r_no_img := mdl.forward_step(ForwardBatch{
+	r_no_img := mdl.forward_step(&ForwardBatch{
 		token_ids:     [u32(1), u32(0), u32(0), u32(7)]
 		positions:     [i32(0), 1, 2, 3]
 		is_prefill:    true
@@ -970,7 +970,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 	assert diff_a_no > 1e-3, 'image_spans splicing had no effect vs un-spliced text: rel_l2=${diff_a_no}'
 
 	// 3. CUDA graph bypass when image_spans.len > 0 (all other graph conditions TRUE: stride=1, bsz=1, temp=0, kv_len>0)
-	_ = mdl.forward_step(ForwardBatch{
+	_ = mdl.forward_step(&ForwardBatch{
 		token_ids:   [u32(1), u32(5), u32(9)]
 		positions:   [i32(0), 1, 2]
 		is_prefill:  true
@@ -982,7 +982,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 		num_tokens: 1
 		embeds_f16: img_a[..h].clone()
 	}
-	r_dec_img := mdl.forward_step(ForwardBatch{
+	r_dec_img := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(vocab + 1234)]
 		positions:      [i32(3)]
 		temperature:    0.0
@@ -995,7 +995,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 	assert mdl.nc.decode_graph.buckets.len == 0, 'decode_graph must not be initialized when bypassed by image_spans'
 
 	// Positive control: next decode WITHOUT image_spans captures the graph
-	r_dec_txt := mdl.forward_step(ForwardBatch{
+	r_dec_txt := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(r_dec_img.next_tokens[0])]
 		positions:      [i32(4)]
 		temperature:    0.0
@@ -1006,7 +1006,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 
 	// 4. Short embeds_f16 returns explicit error
 	mut short_failed := false
-	mdl.forward_step(ForwardBatch{
+	mdl.forward_step(&ForwardBatch{
 		token_ids:   [u32(1), u32(vocab + 5)]
 		positions:   [i32(0), 1]
 		is_prefill:  true
@@ -1171,13 +1171,13 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 	}
 
 	// 1. Greedy graphed decode: 1st call captures, 2nd call replays with graph_replayed == true.
-	_ = mdl.forward_step(ForwardBatch{
+	_ = mdl.forward_step(&ForwardBatch{
 		token_ids:   [u32(1), u32(5), u32(9)]
 		positions:   [i32(0), 1, 2]
 		is_prefill:  true
 		temperature: 0.0
 	}) or { panic(err) }
-	r_g1 := mdl.forward_step(ForwardBatch{
+	r_g1 := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(9)]
 		positions:      [i32(3)]
 		temperature:    0.0
@@ -1187,7 +1187,7 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 	assert r_g1.next_tokens.len == 1 && r_g1.next_tokens[0] >= 0 && int(r_g1.next_tokens[0]) < vocab
 	assert r_g1.candidate_logits.len == 0
 
-	r_g2 := mdl.forward_step(ForwardBatch{
+	r_g2 := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(r_g1.next_tokens[0])]
 		positions:      [i32(4)]
 		temperature:    0.0
@@ -1198,7 +1198,7 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 	assert r_g2.candidate_logits.len == 0
 
 	// 2. Sampled graphed decode (raw f16 top-k<=32 path): graph_replayed == true, no full-logits D2H.
-	r_s1 := mdl.forward_step(ForwardBatch{
+	r_s1 := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(r_g2.next_tokens[0])]
 		positions:      [i32(5)]
 		temperature:    0.8
@@ -1211,7 +1211,7 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 	assert r_s1.next_tokens.len == 1 && r_s1.next_tokens[0] >= 0 && int(r_s1.next_tokens[0]) < vocab
 	assert r_s1.candidate_logits.len == 0
 
-	r_s2 := mdl.forward_step(ForwardBatch{
+	r_s2 := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(r_s1.next_tokens[0])]
 		positions:      [i32(6)]
 		temperature:    0.8
@@ -1225,7 +1225,7 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 	assert r_s2.candidate_logits.len == 0
 
 	// 3. Fallback FP32 sampler path (top_k == 0) also stays graphed and valid.
-	r_sf := mdl.forward_step(ForwardBatch{
+	r_sf := mdl.forward_step(&ForwardBatch{
 		token_ids:      [u32(r_s2.next_tokens[0])]
 		positions:      [i32(7)]
 		temperature:    0.8
@@ -1239,13 +1239,13 @@ fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
 
 	// 4. Positive control: identical rng_seed is deterministic; distinct rng_seed values vary output.
 	run_sampled_at_seed := fn (mut m Qwen4ExpModel, seed u64) ForwardResult {
-		_ = m.forward_step(ForwardBatch{
+		_ = m.forward_step(&ForwardBatch{
 			token_ids:   [u32(1), u32(5), u32(9)]
 			positions:   [i32(0), 1, 2]
 			is_prefill:  true
 			temperature: 0.0
 		}) or { panic(err) }
-		return m.forward_step(ForwardBatch{
+		return m.forward_step(&ForwardBatch{
 			token_ids:      [u32(9)]
 			positions:      [i32(3)]
 			temperature:    0.8

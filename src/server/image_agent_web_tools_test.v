@@ -373,6 +373,9 @@ fn test_resolve_agent_diffusion_model_safetensors_suffix_and_case() {
 
 	// Through tool executor, unknown model returns error_code == 'model_not_loaded' naming canonical model.
 	configure_image_engine(mut eng)
+	defer {
+		clear_image_engine()
+	}
 	enc_png := diffusion.encode_png([]u8{len: 64 * 64 * 4, init: 255}, 64, 64, 4) or { panic(err) }
 	img_b64 := base64.encode(enc_png)
 	mut sess := ImageAgentSession{

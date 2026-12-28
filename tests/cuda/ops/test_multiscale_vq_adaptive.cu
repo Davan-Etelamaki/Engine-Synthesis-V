@@ -236,8 +236,13 @@ static void test_ncm_upsample_accum_and_multilevel() {
             CHECK_CUDA(cudaMemcpy(h_rem.data(), d_rem, h_rem.size() * sizeof(half), cudaMemcpyDeviceToHost));
 
             for (size_t i = 0; i < h_z0.size(); ++i) {
-                double err = std::fabs((double)h2f(h_accum[i]) + (double)h2f(h_rem[i]) - (double)h2f(h_z0[i]));
-                if (err > max_cons_err) max_cons_err = err;
+                double a = (double)h2f(h_accum[i]);
+                double r = (double)h2f(h_rem[i]);
+                double z = (double)h2f(h_z0[i]);
+                double err = (!std::isfinite(a) || !std::isfinite(r) || !std::isfinite(z))
+                    ? INFINITY
+                    : std::fabs(a + r - z);
+                if (!(err <= max_cons_err)) max_cons_err = err;
             }
             double cur_norm = compute_norm(h_rem);
             EXPECT_TRUE(cur_norm <= prev_norm + 1e-3, "nested-dropout residual energy must be non-increasing");
@@ -371,9 +376,18 @@ static void test_kv_swa_4warp_splitkv() {
     for (size_t i = 0; i < h_q.size(); ++i) {
         double v1 = (double)h2f(h_o1[i]);
         double v2 = (double)h2f(h_o2[i]);
-        max_err_m1 = std::max(max_err_m1, std::fabs(v1 - ref_out[i]));
-        max_err_m2 = std::max(max_err_m2, std::fabs(v2 - ref_out[i]));
-        max_diff_m1_m2 = std::max(max_diff_m1_m2, std::fabs(v1 - v2));
+        if (!std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(ref_out[i])) {
+            max_err_m1 = INFINITY;
+            max_err_m2 = INFINITY;
+            max_diff_m1_m2 = INFINITY;
+            break;
+        }
+        double e1 = std::fabs(v1 - ref_out[i]);
+        double e2 = std::fabs(v2 - ref_out[i]);
+        double ed = std::fabs(v1 - v2);
+        if (!(e1 <= max_err_m1)) max_err_m1 = e1;
+        if (!(e2 <= max_err_m2)) max_err_m2 = e2;
+        if (!(ed <= max_diff_m1_m2)) max_diff_m1_m2 = ed;
         uint16_t b2a = 0, b2b = 0;
         memcpy(&b2a, &h_o2[i], sizeof(uint16_t));
         memcpy(&b2b, &h_o2b[i], sizeof(uint16_t));
@@ -528,8 +542,15 @@ static void test_ncm_boundaries() {
     CHECK_CUDA(cudaMemcpy(got_ac.data(), d_ac, got_ac.size() * sizeof(half), cudaMemcpyDeviceToHost));
     CHECK_CUDA(cudaMemcpy(got_rm.data(), d_rm, got_rm.size() * sizeof(half), cudaMemcpyDeviceToHost));
     double max_cons = 0.0;
-    for (size_t i = 0; i < h_rem.size(); ++i)
-        max_cons = std::max(max_cons, std::fabs((double)h2f(got_ac[i]) + (double)h2f(got_rm[i]) - (double)h2f(h_rem[i])));
+    for (size_t i = 0; i < h_rem.size(); ++i) {
+        double a = (double)h2f(got_ac[i]);
+        double r = (double)h2f(got_rm[i]);
+        double hr = (double)h2f(h_rem[i]);
+        double d = (!std::isfinite(a) || !std::isfinite(r) || !std::isfinite(hr))
+            ? INFINITY
+            : std::fabs(a + r - hr);
+        if (!(d <= max_cons)) max_cons = d;
+    }
     EXPECT_TRUE(max_cons < 1e-3, "non-pow2 3->7 oddD=17 conservation must hold < 1e-3");
 
     {
@@ -560,7 +581,9 @@ static void test_ncm_boundaries() {
 
     CHECK_CUDA(cudaFree(d_res)); CHECK_CUDA(cudaFree(d_cb));
     CHECK_CUDA(cudaFree(d_q)); CHECK_CUDA(cudaFree(d_c));
-    CHECK_CUDA(cudaFree(d_co)); CHECK_CUDA(cudaFree(d_ac)); CHECK_CUDA(cudaFree(d_rm));
+    CHECK_CUDA(cudaFree(d_co));
+    CHECK_CUDA(cudaFree(d_ac));
+    CHECK_CUDA(cudaFree(d_rm));
     printf("[PASS] es_ncm_vq+upsample_boundaries: pos=1 cb=1 oddD=17 3->7 linear max_cons=%.6e\n", max_cons);
 }
 

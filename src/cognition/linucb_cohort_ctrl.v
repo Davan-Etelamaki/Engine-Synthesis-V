@@ -315,8 +315,8 @@ pub fn (mut d AdwinDriftDetector) observe(value f64) !bool {
 		return error('non-finite sample in AdwinDriftDetector.observe')
 	}
 	d.samples << value
-	if d.samples.len > d.max_window {
-		d.samples = d.samples[d.samples.len - d.max_window..].clone()
+	for d.samples.len > d.max_window {
+		d.samples.delete(0)
 	}
 	n := d.samples.len
 	if n < 2 * d.min_subwindow {
@@ -738,16 +738,19 @@ pub fn counterfactual_narrow_accepted(accepted int, narrow_k int) int {
 // using the exact free counterfactual reward min(accepted, k) / step_ms so narrower
 // candidate widths learn from wider verification steps at zero extra GPU cost.
 pub fn (mut b LinUcbBandit) observe_counterfactual_narrow_blocks(x [4]f64, proposed int, accepted int, step_ms f64) int {
-	if proposed <= 0 || b.arms.len == 0 {
+	max_k := if proposed < b.arms.len { proposed } else { b.arms.len }
+	if max_k <= 0 {
 		return 0
 	}
 	dur := if is_finite_f64(step_ms) && step_ms > 1e-3 { step_ms } else { 10.0 }
-	max_k := if proposed < b.arms.len { proposed } else { b.arms.len }
 	mut updated := 0
 	for k := 1; k <= max_k; k++ {
 		cf_acc := counterfactual_narrow_accepted(accepted, k)
 		reward := f64(1 + cf_acc) / dur
-		b.update(k - 1, x, reward) or { continue }
+		b.update(k - 1, x, reward) or {
+			eprintln('[linucb] warn=counterfactual_update_failed arm=${k - 1} err=${err.msg()}')
+			continue
+		}
 		updated++
 	}
 	return updated

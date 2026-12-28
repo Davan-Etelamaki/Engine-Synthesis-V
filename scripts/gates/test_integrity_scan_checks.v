@@ -369,31 +369,89 @@ fn scan_parity_docblock_no_d2h(root string, mut cache FileCache) []string {
 		mut d2h := false
 		mut used := false
 		mut nontrivial := false
-		for raw in lines {
-			c := strip_comments_v(raw, mut lex)
+		mut in_fn := false
+		mut fn_name := ''
+		mut fn_line := 0
+		mut fn_depth := 0
+		mut fn_dests := []string{}
+		mut fn_d2h := false
+		mut fn_used := false
+		mut fn_nontrivial := false
+		mut fn_hit_count := 0
+		for idx, raw in lines {
+			line_no := idx + 1
+			c, ms := lex_v_line(raw, mut lex)
+			if !in_fn && starts_fn_line(ms) {
+				in_fn = true
+				fn_line = line_no
+				fn_dests = []string{}
+				fn_d2h = false
+				fn_used = false
+				fn_nontrivial = false
+				mut nm := trim_left(ms)
+				brace := index_from(nm, 0, '{')
+				if brace >= 0 {
+					nm = trim_right(nm[0..brace])
+				}
+				fn_name = nm
+				fn_depth = 0
+			}
 			if has_substr(c, 'device_to_host') {
 				if record_parity_dest(c, mut dests) {
 					d2h = true
 				}
+				if in_fn && record_parity_dest(c, mut fn_dests) {
+					fn_d2h = true
+				}
 			}
 			if contains_assert_token(c) {
 				cond := parity_extract_cond(c)
-				if nontrivial_parity_cond(cond) {
+				is_nt := nontrivial_parity_cond(cond)
+				if is_nt {
 					nontrivial = true
+					if in_fn {
+						fn_nontrivial = true
+					}
 				}
 				for d in dests {
 					if ident_boundary_contains(c, d) {
 						used = true
 					}
 				}
+				if in_fn {
+					for d in fn_dests {
+						if ident_boundary_contains(c, d) {
+							fn_used = true
+						}
+					}
+				}
+			}
+			if in_fn {
+				opens := count_byte(ms, 123)
+				closes := count_byte(ms, 125)
+				fn_depth += opens - closes
+				if fn_depth <= 0 && (opens > 0 || closes > 0 || line_no > fn_line) {
+					if has_fn_test_indicator(fn_name) && fn_d2h {
+						if !fn_used {
+							hits << '${path}:${fn_line}: ${fn_name} D2H readback destination never used in an assertion inside the same test function'
+							fn_hit_count++
+						} else if !fn_nontrivial {
+							hits << '${path}:${fn_line}: ${fn_name} has D2H readback without a non-trivial oracle assertion inside the same test function'
+							fn_hit_count++
+						}
+					}
+					in_fn = false
+				}
 			}
 		}
-		if !d2h {
-			hits << '${path}:1: numerical parity docblock without non-comment device_to_host readback'
-		} else if !used {
-			hits << '${path}:1: numerical parity D2H readback destination never used in an assertion'
-		} else if !nontrivial {
-			hits << '${path}:1: numerical parity test has no non-trivial oracle assertion alongside D2H'
+		if fn_hit_count == 0 {
+			if !d2h {
+				hits << '${path}:1: numerical parity docblock without non-comment device_to_host readback'
+			} else if !used {
+				hits << '${path}:1: numerical parity D2H readback destination never used in an assertion'
+			} else if !nontrivial {
+				hits << '${path}:1: numerical parity test has no non-trivial oracle assertion alongside D2H'
+			}
 		}
 	}
 	return hits
@@ -455,8 +513,61 @@ fn has_pipe_true_or_colon(s string) bool {
 	return false
 }
 
+fn has_git_subcmd_with_flags(s string, subcmd string) bool {
+	mut pos := index_from(s, 0, 'git')
+	for pos >= 0 {
+		before_ok := pos == 0 || !is_ident_char(s[pos - 1])
+		mut i := pos + 3
+		if before_ok && i < s.len && is_space(s[i]) {
+			for i < s.len && is_space(s[i]) {
+				i++
+			}
+			// Skip optional global git flags (e.g., -C <path>, -c <k=v>, --git-dir=<dir>, --no-pager).
+			for i < s.len && s[i] == 45 {
+				if starts_with_at(s, i, '-C') || starts_with_at(s, i, '-c') {
+					i += 2
+					for i < s.len && is_space(s[i]) {
+						i++
+					}
+					// Skip argument token (quoted or unquoted).
+					if i < s.len && (s[i] == 34 || s[i] == 39) {
+						q := s[i]
+						i++
+						for i < s.len && s[i] != q {
+							i++
+						}
+						if i < s.len {
+							i++
+						}
+					} else {
+						for i < s.len && !is_space(s[i]) {
+							i++
+						}
+					}
+				} else {
+					for i < s.len && !is_space(s[i]) {
+						i++
+					}
+				}
+				for i < s.len && is_space(s[i]) {
+					i++
+				}
+			}
+			if starts_with_at(s, i, subcmd) {
+				after := i + subcmd.len
+				if after >= s.len || !is_ident_char(s[after]) {
+					return true
+				}
+			}
+		}
+		pos = index_from(s, pos + 1, 'git')
+	}
+	return false
+}
+
 fn has_swallow_tool(s string) bool {
-	if has_or_word_pair(s, 'git', 'status') {
+	if has_or_word_pair(s, 'git', 'status') || has_git_subcmd_with_flags(s, 'status')
+		|| has_git_subcmd_with_flags(s, 'rev-parse') {
 		return true
 	}
 	kws := ['awk', 'grep', 'egrep', 'fgrep', 'rg', 'xargs']
@@ -633,7 +744,7 @@ fn scan_qwen4_mtp_fallback_dims(root string, mut cache FileCache) []string {
 		return hits
 	}
 	mut files := []string{}
-	for p in collect_direct_sorted(model_dir) {
+	for p in collect_direct_filtered(model_dir, cache) {
 		name := os.base(p)
 		if starts_with_str(name, 'qwen4_mtp') && ends_with_str(name, '.v') && !ends_with_str(name, '_test.v') {
 			files << p
@@ -785,7 +896,7 @@ fn scan_cfg_scale_gt_one_only(root string, mut cache FileCache) []string {
 		return hits
 	}
 	mut files := []string{}
-	for p in collect_direct_sorted(diff_dir) {
+	for p in collect_direct_filtered(diff_dir, cache) {
 		name := os.base(p)
 		if ends_with_str(name, '.v') && !ends_with_str(name, '_test.v') {
 			files << p
@@ -843,13 +954,18 @@ fn scan_tree_verify_commit_readback(root string, mut cache FileCache) []string {
 // ---------- Check 9: weak oracles ----------
 
 fn has_fn_test_indicator(fn_name string) bool {
-	mut pos := index_from(fn_name, 0, 'test_')
+	mut sig := fn_name
+	paren := index_from(sig, 0, '(')
+	if paren >= 0 {
+		sig = sig[0..paren]
+	}
+	mut pos := index_from(sig, 0, 'test_')
 	for pos >= 0 {
-		before_ok := pos == 0 || !is_ident_char(fn_name[pos - 1])
+		before_ok := pos == 0 || !is_ident_char(sig[pos - 1])
 		if before_ok {
 			return true
 		}
-		pos = index_from(fn_name, pos + 1, 'test_')
+		pos = index_from(sig, pos + 1, 'test_')
 	}
 	return false
 }
@@ -897,6 +1013,7 @@ mut:
 	fn_line             int
 	fn_name             string
 	fn_asserts          int
+	fn_has_panic        bool
 	fn_ok_all           bool
 	fn_single_eq0       bool
 	fn_line_eq0_flagged bool
@@ -906,7 +1023,9 @@ mut:
 fn finish_weak_fn(mut st WeakState, mut hits []string) {
 	if st.in_fn {
 		if has_fn_test_indicator(st.fn_name) {
-			if st.fn_asserts > 0 && st.fn_ok_all {
+			if st.fn_asserts == 0 && !st.fn_has_panic {
+				hits << '${st.fn_file}:${st.fn_line}: ${st.fn_name} has 0 assertions'
+			} else if st.fn_asserts > 0 && st.fn_ok_all {
 				hits << '${st.fn_file}:${st.fn_line}: ${st.fn_name} asserts only res.ok/result.ok without behavioral oracle'
 			} else if st.fn_asserts == 1 && st.fn_single_eq0 && !st.fn_line_eq0_flagged {
 				hits << '${st.fn_file}:${st.fn_line}: ${st.fn_name} has only a success-code `== 0` assertion and no behavioral oracle'
@@ -915,6 +1034,7 @@ fn finish_weak_fn(mut st WeakState, mut hits []string) {
 	}
 	st.in_fn = false
 	st.fn_asserts = 0
+	st.fn_has_panic = false
 	st.fn_ok_all = true
 	st.fn_single_eq0 = false
 	st.fn_line_eq0_flagged = false
@@ -965,8 +1085,7 @@ fn scan_weak_oracles(root string, mut cache FileCache) []string {
 		mut st := WeakState{}
 		for idx, raw in lines {
 			line_no := idx + 1
-			c := strip_comments_v(raw, mut lex)
-			ms := mask_strings_v(c)
+			c, ms := lex_v_line(raw, mut lex)
 			if !st.in_fn {
 				if starts_fn_line(ms) {
 					st.in_fn = true
@@ -979,6 +1098,7 @@ fn scan_weak_oracles(root string, mut cache FileCache) []string {
 					}
 					st.fn_name = fn_name
 					st.fn_asserts = 0
+					st.fn_has_panic = false
 					st.fn_ok_all = true
 					st.fn_single_eq0 = false
 					st.fn_line_eq0_flagged = false
@@ -986,6 +1106,9 @@ fn scan_weak_oracles(root string, mut cache FileCache) []string {
 				} else {
 					continue
 				}
+			}
+			if has_substr(ms, 'panic(') {
+				st.fn_has_panic = true
 			}
 			if is_weak_assert_line(ms) {
 				cond := weak_extract_cond(c)
@@ -1011,6 +1134,34 @@ fn scan_weak_oracles(root string, mut cache FileCache) []string {
 			}
 		}
 		finish_weak_fn(mut st, mut hits)
+	}
+	return hits
+}
+
+// ---------- Check 10: `$if cuda` inside non-_gpu_test.v test files ----------
+
+fn scan_cuda_in_non_gpu_test(root string, mut cache FileCache) []string {
+	mut hits := []string{}
+	src_dir := os.join_path(root, 'src')
+	if !os.is_dir(src_dir) {
+		return hits
+	}
+	for path in cache.all_sorted(src_dir) {
+		if !ends_with_str(path, '_test.v') {
+			continue
+		}
+		if ends_with_str(path, '_gpu_test.v') || ends_with_str(path, '_gpu_integration_test.v') {
+			continue
+		}
+		content := cache.read(path)
+		lines := split_lines(content)
+		mut lex := LexState{}
+		for idx, raw in lines {
+			c, _ := lex_v_line(raw, mut lex)
+			if has_substr(c, dollar() + 'if cuda') {
+				hits << '${path}:${idx + 1}: `${dollar()}if cuda` in non-_gpu_test.v file (rename to *_gpu_test.v so fast_verify runs it with -d cuda)'
+			}
+		}
 	}
 	return hits
 }
@@ -1044,6 +1195,9 @@ fn run_check(check string, root string, mut cache FileCache) []string {
 	}
 	if check == 'weak-oracles' {
 		return scan_weak_oracles(root, mut cache)
+	}
+	if check == 'cuda-in-non-gpu-test' {
+		return scan_cuda_in_non_gpu_test(root, mut cache)
 	}
 	eprintln('[test_integrity_gate] ERROR: unknown check: ${check}')
 	exit(2)
@@ -1111,6 +1265,7 @@ fn main() {
 		exit(2)
 	}
 	mut cache := FileCache{}
+	cache.init_tracked(root)
 	if all {
 		emit_prefixed('CHECK1:', scan_silent_gpu_skips(root, mut cache))
 		emit_prefixed('CHECK2:', scan_parity_docblock_no_d2h(root, mut cache))

@@ -767,9 +767,15 @@ void run_moe_nvfp4_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim, int
             CUDA_CHECK(cudaMalloc(&p, v.size() * sizeof(half)));
             CUDA_CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(half), cudaMemcpyHostToDevice));
         };
-        alloc_tr(d_gtr[e]); alloc_tr(d_utr[e]); alloc_tr(d_dtr[e]);
-        alloc_h(d_gsuh[e], sh); alloc_h(d_usuh[e], sh); alloc_h(d_dsvh[e], sh);
-        alloc_h(d_gsvh[e], si); alloc_h(d_usvh[e], si); alloc_h(d_dsuh[e], si);
+        alloc_tr(d_gtr[e]);
+        alloc_tr(d_utr[e]);
+        alloc_tr(d_dtr[e]);
+        alloc_h(d_gsuh[e], sh);
+        alloc_h(d_usuh[e], sh);
+        alloc_h(d_dsvh[e], sh);
+        alloc_h(d_gsvh[e], si);
+        alloc_h(d_usvh[e], si);
+        alloc_h(d_dsuh[e], si);
     }
 
     auto upload_ptrs = [&](const auto& v) -> void** {
@@ -778,7 +784,9 @@ void run_moe_nvfp4_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim, int
         CUDA_CHECK(cudaMemcpy(dp, v.data(), v.size() * sizeof(void*), cudaMemcpyHostToDevice));
         return dp;
     };
-    void** dp_gtr = upload_ptrs(d_gtr); void** dp_utr = upload_ptrs(d_utr); void** dp_dtr = upload_ptrs(d_dtr);
+    void** dp_gtr = upload_ptrs(d_gtr);
+    void** dp_utr = upload_ptrs(d_utr);
+    void** dp_dtr = upload_ptrs(d_dtr);
     void** dp_gsuh = upload_ptrs(d_gsuh); void** dp_gsvh = upload_ptrs(d_gsvh);
     void** dp_usuh = upload_ptrs(d_usuh); void** dp_usvh = upload_ptrs(d_usvh);
     void** dp_dsuh = upload_ptrs(d_dsuh); void** dp_dsvh = upload_ptrs(d_dsvh);
@@ -846,14 +854,22 @@ void run_moe_nvfp4_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim, int
                 100.0 * ((double)err.rel_l2 - (double)err_max6.rel_l2) / ((double)err_max6.rel_l2 + 1e-12),
                 us_fp8 / (us_fp4 > 1e-6f ? us_fp4 : 1e-6f));
 
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_eids)); CUDA_CHECK(cudaFree(d_wts));
-    CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out_fp8)); CUDA_CHECK(cudaFree(d_out_fp4));
-    CUDA_CHECK(cudaFree(dp_gtr)); CUDA_CHECK(cudaFree(dp_utr)); CUDA_CHECK(cudaFree(dp_dtr));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_eids));
+    CUDA_CHECK(cudaFree(d_wts));
+    CUDA_CHECK(cudaFree(d_scratch));
+    CUDA_CHECK(cudaFree(d_out_fp8));
+    CUDA_CHECK(cudaFree(d_out_fp4));
+    CUDA_CHECK(cudaFree(dp_gtr));
+    CUDA_CHECK(cudaFree(dp_utr));
+    CUDA_CHECK(cudaFree(dp_dtr));
     CUDA_CHECK(cudaFree(dp_gsuh)); CUDA_CHECK(cudaFree(dp_gsvh));
     CUDA_CHECK(cudaFree(dp_usuh)); CUDA_CHECK(cudaFree(dp_usvh));
     CUDA_CHECK(cudaFree(dp_dsuh)); CUDA_CHECK(cudaFree(dp_dsvh));
     for (int32_t e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(d_gtr[e])); CUDA_CHECK(cudaFree(d_utr[e])); CUDA_CHECK(cudaFree(d_dtr[e]));
+        CUDA_CHECK(cudaFree(d_gtr[e]));
+        CUDA_CHECK(cudaFree(d_utr[e]));
+        CUDA_CHECK(cudaFree(d_dtr[e]));
         CUDA_CHECK(cudaFree(d_gsuh[e])); CUDA_CHECK(cudaFree(d_gsvh[e]));
         CUDA_CHECK(cudaFree(d_usuh[e])); CUDA_CHECK(cudaFree(d_usvh[e]));
         CUDA_CHECK(cudaFree(d_dsuh[e])); CUDA_CHECK(cudaFree(d_dsvh[e]));
@@ -1250,7 +1266,10 @@ void run_exl3_law33_sabotage_and_canaries(int& fails) {
     law33::GuardedBuf<half> g_x(h_x.size()), g_suh(h_suh.size()), g_svh(h_svh.size());
     law33::GuardedBuf<half> g_work(h_x.size()), g_y((size_t)rows * n_dim);
     law33::GuardedBuf<uint32_t> g_t(h_t.size());
-    g_x.upload(h_x); g_suh.upload(h_suh); g_svh.upload(h_svh); g_t.upload(h_t);
+    g_x.upload(h_x);
+    g_suh.upload(h_suh);
+    g_svh.upload(h_svh);
+    g_t.upload(h_t);
     g_work.poison_and_verify(0x1); g_y.poison_and_verify(0x2);
 
     ES_CHECK(es_gemv_exl3_had(g_x.cptr(), g_t.cptr(), g_suh.cptr(), g_svh.cptr(),

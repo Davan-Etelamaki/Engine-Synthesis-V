@@ -306,7 +306,7 @@ fn test_proof_non_user_role_visual_attachments_rejected_nonstream_and_stream() {
 	assert stdatomic.load_i64(&infer_calls) == 0, 'rejected role-media requests must never invoke inference'
 
 	// User role visual attachments MUST be accepted by the validated parser.
-	user_body := '{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"Inspect"},{"type":"image_url","image_url":{"url":"${tiny_png}"}},{"type":"input_image","image_url":"${tiny_png}"},{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXBpc29t"}},{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,UklGRg=="}}]}]}'
+	user_body := '{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"Inspect"},{"type":"image_url","image_url":{"url":"${tiny_png}"}},{"type":"input_image","image_url":"${tiny_png}"},{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAAIGZ0eXBpc29t"}}]}]}'
 	user_map := (json2.decode[json2.Any](user_body) or { panic('${err}') }).as_map()
 	user_msgs, user_media := server.parse_messages_with_media_validated(user_map) or {
 		assert false, 'user role visual attachments must be accepted, got error: ${err}'
@@ -314,6 +314,11 @@ fn test_proof_non_user_role_visual_attachments_rejected_nonstream_and_stream() {
 	}
 	assert user_msgs.len == 1 && user_msgs[0].role == 'user'
 	assert user_media.len == 3 // image_url + input_image + video_url
+
+	// User role audio_url MUST fail closed with unsupported_feature.
+	user_audio_body := '{"model":"test-model","messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,UklGRg=="}}]}]}'
+	r_u_audio := h.handle(mp3_post_req('/v1/chat/completions', user_audio_body))
+	assert r_u_audio.status_code == 400 && r_u_audio.body.contains('unsupported_feature'), 'user role audio_url must fail closed with unsupported_feature: ${r_u_audio.body}'
 
 	// On /v1/chat/completions (non-stream + TCP stream), user-role image_url MUST pass the role gate
 	// (no vision encoder is attached in CPU unit tests, so it reaches prepare_multimodal_tokens with invalid_multimodal_input, NOT invalid_multimodal_role).
@@ -503,7 +508,7 @@ fn test_proof_json_schema_bitmask_validation_and_limits() {
 	// HTTP endpoint enforcement: >64 KiB, depth > 16, cyclic $ref, unsupported keyword -> 400.
 	noop_infer := fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) server.InferenceResult {
 		return server.InferenceResult{
-			chunks:            ['{"status":"ok","count":1}']
+			chunks:            ['{"count":1,"status":"ok"}']
 			completion_tokens: 4
 			finish_reason:     'stop'
 		}
@@ -511,11 +516,11 @@ fn test_proof_json_schema_bitmask_validation_and_limits() {
 	_, mut h := mp3_new_handler(noop_infer)
 
 	// 1. Valid json_schema returns 200 on both OpenAI and Anthropic endpoints.
-	ok_oai := '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"res","strict":true,"schema":${schema}}}}'
+	ok_oai := '{"model":"test-model","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"res","strict":true,"schema":${schema}}}}'
 	r_ok := h.handle(mp3_post_req('/v1/chat/completions', ok_oai))
 	assert r_ok.status_code == 200, 'valid json_schema failed: ${r_ok.status_code} ${r_ok.body}'
 
-	ok_anth := '{"model":"test-model","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":${schema}}}}'
+	ok_anth := '{"model":"test-model","max_tokens":32,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":${schema}}}}'
 	r_anth_ok := h.handle(mp3_post_req('/v1/messages', ok_anth))
 	assert r_anth_ok.status_code == 200, 'valid anthropic output_config failed: ${r_anth_ok.status_code} ${r_anth_ok.body}'
 

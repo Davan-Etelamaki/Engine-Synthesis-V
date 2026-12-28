@@ -12,6 +12,7 @@ import json2
 import kv
 import net.http
 import os
+import substrate
 
 const skills_test_expected_base_ids = [
 	'localized_masked_inpaint',
@@ -31,8 +32,10 @@ const skills_test_expected_base_ids = [
 
 fn skills_test_with_temp_store(tag string) (string, string) {
 	old_env := os.getenv('ES_AGENT_SKILLS_PATH')
-	tmp_path := os.join_path(os.temp_dir(), 'esv_agent_skills_${tag}_${os.getpid()}.json')
-	os.rm(tmp_path) or {}
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_agent_skills_${tag}_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic('failed to create temp skills dir ${tmp_dir}: ${err}') }
+	tmp_path := os.join_path(tmp_dir, 'skills.json')
 	os.setenv('ES_AGENT_SKILLS_PATH', tmp_path, true)
 	return old_env, tmp_path
 }
@@ -44,6 +47,10 @@ fn skills_test_restore_store(old_env string, tmp_path string) {
 		os.setenv('ES_AGENT_SKILLS_PATH', old_env, true)
 	}
 	os.rm(tmp_path) or {}
+	tmp_dir := os.dir(tmp_path)
+	if os.base(tmp_dir).starts_with('esv_agent_skills_') {
+		os.rmdir_all(tmp_dir) or {}
+	}
 }
 
 fn skills_test_new_handler() (&config.ConfigStore, Handler) {
@@ -148,7 +155,7 @@ fn test_builtin_base_skills_and_server_crud_reload() {
 	// Audited existing skills: no broken sel.modify expand mode; clarify set_controlnet UI-only scope.
 	assert !base_by_id['localized_masked_inpaint'].body.contains('expand/feather')
 	assert base_by_id['localized_masked_inpaint'].body.contains('sel.modify(mode="clear")')
-	assert base_by_id['lora_controlnet_arch_match'].body.contains('does NOT attach a ControlNet')
+	assert base_by_id['lora_controlnet_arch_match'].body.contains('updates both browser Studio UI controls and session overrides consumed by subsequent run_diffusion_edit calls')
 
 	sketch_sk := base_by_id['sketch_to_photoreal']
 	assert sketch_sk.body.contains('xform.crop')
@@ -388,13 +395,14 @@ fn test_agent_skills_tools_via_executor() {
 	assert ss_sess.ui_action_json.contains('temp_session_skill')
 	assert load_server_agent_skills().len == 1, 'session save must not write to server store'
 
-	// 3b. save_skill scope="server" writes directly to ES_AGENT_SKILLS_PATH.
+	// 3b. save_skill scope="server" is rejected from agent tool executor (admin HTTP API only).
 	ss_srv := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
 		'{"id":"saved_srv_skill","title":"Saved Server","summary":"Server persisted","body":"Persisted steps.","tags":["server"],"scope":"server"}',
 		epoch, 'req-ss-srv', mut nil_ctx)
-	assert ss_srv.ok
+	assert !ss_srv.ok
+	assert ss_srv.error_code == 'forbidden_skill_scope'
 	assert ss_srv.ui_action_json == ''
-	assert load_server_agent_skills().len == 2
+	assert load_server_agent_skills().len == 1, 'forbidden server save must not write to server store'
 
 	// 4a. delete_skill scope="session" emits ui_action_json.
 	ds_sess := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
@@ -403,15 +411,16 @@ fn test_agent_skills_tools_via_executor() {
 	assert ds_sess.ui_action_json.contains('"action":"delete_skill"')
 	assert ds_sess.ui_action_json.contains('temp_session_skill')
 
-	// 4b. delete_skill scope="server" removes from server file.
+	// 4b. delete_skill scope="server" is rejected from agent tool executor (admin HTTP API only).
 	ds_srv := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
-		'{"id":"saved_srv_skill","scope":"server"}', epoch, 'req-ds-srv', mut nil_ctx)
-	assert ds_srv.ok
+		'{"id":"srv_seed_skill","scope":"server"}', epoch, 'req-ds-srv', mut nil_ctx)
+	assert !ds_srv.ok
+	assert ds_srv.error_code == 'forbidden_skill_scope'
 	assert load_server_agent_skills().len == 1
 
 	// 4c. delete_skill refuses deleting a read-only base skill.
 	ds_base := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
-		'{"id":"localized_masked_inpaint","scope":"server"}', epoch, 'req-ds-base', mut
+		'{"id":"localized_masked_inpaint","scope":"session"}', epoch, 'req-ds-base', mut
 		nil_ctx)
 	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
 }
@@ -496,10 +505,39 @@ fn test_setup_only_agent_tools_emit_next_step() {
 		sr.mu.@lock()
 		sr.engine = old_eng
 		sr.enabled = old_enabled
+		update_image_health_snapshot_locked(sr)
+		update_image_catalog_snapshot_locked(sr)
 		sr.mu.unlock()
 	}
 	pre := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
 		'{"preprocessor":"canny","low_thresh":0.1,"high_thresh":0.3}', epoch, 'req-pre-ns', mut
 		nil_ctx)
 	assert pre.ok && pre.result_json.contains('"next_step"')
+}
+
+fn test_agent_skills_dir_sha256_integrity_gate() {
+	old_env, tmp_path := skills_test_with_temp_store('sha_gate')
+	old_sha := os.getenv('ES_AGENT_SKILLS_DIR_SHA256')
+	defer {
+		if old_sha.len > 0 {
+			os.setenv('ES_AGENT_SKILLS_DIR_SHA256', old_sha, true)
+		} else {
+			os.unsetenv('ES_AGENT_SKILLS_DIR_SHA256')
+		}
+		skills_test_restore_store(old_env, tmp_path)
+	}
+	os.unsetenv('ES_AGENT_SKILLS_DIR_SHA256')
+	save_server_agent_skill(ImageAgentSkill{
+		id:      'integrity_checked_skill'
+		title:   'Integrity Check'
+		summary: 'Verifies ES_AGENT_SKILLS_DIR_SHA256.'
+		body:    '1. Verify manifest.'
+		tags:    ['integrity']
+		source:  'server'
+	}) or { panic(err) }
+	dir_sha := substrate.compute_dir_sha256_manifest(os.dir(tmp_path)) or { panic(err) }
+	os.setenv('ES_AGENT_SKILLS_DIR_SHA256', dir_sha, true)
+	assert load_server_agent_skills().len == 1
+	os.setenv('ES_AGENT_SKILLS_DIR_SHA256', '0'.repeat(64), true)
+	assert load_server_agent_skills().len == 0
 }

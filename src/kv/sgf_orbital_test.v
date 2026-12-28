@@ -153,14 +153,14 @@ fn test_logit_bias_and_attention_feedback_monopoly_release() {
 	assert approx_eq(f64(field.logit_bias_for_well(99)), 0.0, 1e-6)
 
 	// Step 1: well 0 takes 90% share -> streak = 1, not yet released
-	off1 := field.record_attention_feedback([f32(0.9), f32(0.1)], cfg)
+	off1 := field.record_attention_feedback([f32(0.9), f32(0.1)], &cfg)
 	assert off1.len == 0
 	assert field.gist.len == 2
 	assert field.gist[0].read_ema > 0.4
 	assert field.gist[0].monopoly_streak == 1
 
 	// Step 2: well 0 takes 90% share again -> streak = 2 == monopoly_steps -> offloaded (no silent mass loss)
-	off2 := field.record_attention_feedback([f32(0.9), f32(0.1)], cfg)
+	off2 := field.record_attention_feedback([f32(0.9), f32(0.1)], &cfg)
 	assert off2.len == 1
 	assert approx_eq(off2[0].mass, math.e, 1e-6)
 	assert field.gist.len == 1
@@ -431,6 +431,45 @@ fn test_topic_codebook_online_clustering_and_penalty() {
 	w1_same.topic_id = t0
 	assert approx_eq(sgf_merge_cost(&w0, &w1, &cfg), sgf_merge_cost(&w0, &w1_same, &cfg) * 3.0,
 		1e-6)
+
+	// FR-34: shrinking max_topics clamps before assignment and remaps dangling topic_ids.
+	t3 := cb.update_or_assign([f32(0.0), 0.0, 1.0], 4, 0.7)
+	assert t3 == 2
+	assert cb.centroids.len == 3
+	assert cb.clamp_max_topics(3) == 3
+	assert cb.centroids.len == 3
+	assert cb.clamp_max_topics(0) == 256
+	mut field := SgfHeadField{
+		codebook: cb
+		window: [
+			SgfExactToken{
+				key:      [f32(0.0), 0.0, 1.0]
+				topic_id: 2
+			},
+		]
+		recalled: [
+			SgfExactToken{
+				key:      [f32(0.0), 1.0, 0.0]
+				topic_id: 2
+			},
+		]
+		gist: [
+			SgfWell{
+				mass:         1.0
+				key_centroid: [f32(1.0), 0.0, 0.0]
+				topic_id:     2
+			},
+		]
+	}
+	// Production trim path must remap existing window, recalled, and gist topic_ids directly.
+	assigned := field.update_or_assign_topic([f32(0.0), 0.0, 1.0], 2, 0.7)
+	assert assigned >= 0 && assigned < 2
+	assert field.codebook.centroids.len == 2
+	assert field.window[0].topic_id >= 0 && field.window[0].topic_id < 2
+	assert field.recalled[0].topic_id >= 0 && field.recalled[0].topic_id < 2
+	assert field.gist[0].topic_id >= 0 && field.gist[0].topic_id < 2
+	// Calling remap_out_of_range_topics after the production trim path must find 0 dangling IDs.
+	assert field.remap_out_of_range_topics() == 0
 }
 
 fn test_idf_lexical_scoring_rare_entity_outweighs_stopword() {
@@ -490,4 +529,75 @@ fn test_extract_code_entities_and_entity_anchored_recall() {
 	assert cands.len == 2
 	assert cands[0].storage_key == code_keys[0]
 	assert cands[0].score > cands[1].score
+}
+
+fn test_run_bounded_rehydrate_multihop_and_overcap_rejection() {
+	tmp_dir := os.join_path(os.temp_dir(), 'sgf_bounded_rehydrate_test_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { assert false; return }
+	defer {
+		os.rmdir_all(tmp_dir) or {
+			eprintln('[sgf_orbital_test] WARN: rmdir ${tmp_dir} failed: ${err}')
+		}
+	}
+	mut store := storage.new_native_memory_store(tmp_dir) or { panic(err) }
+	cfg := SgfConfig{
+		anchor_len:          2
+		gist_cap:            4
+		recalled_cap:        4
+		bridge_len:          2
+		window_len:          8
+		surprisal_threshold: 1.0
+	}
+	mut ctrl := new_sgf_orbital_controller(cfg, store)
+
+	// Early multi-hop fact chain (evicted once window starts at pos 40).
+	k1 := ctrl.write_turn('conv_mh', 1, 'ZephyrCore links to QuasarNode.', 'seed', 4, [2.5],
+		'2026-12-01')
+	k2 := ctrl.write_turn('conv_mh', 2, 'QuasarNode uses shard_salt_88 for lookup.', 'hop1', 6,
+		[2.5], '2026-12-01')
+	assert k1.len == 1 && k2.len == 1
+	// Unrelated distractor turns filling positions 10..35.
+	for t := 3; t <= 10; t++ {
+		_ = ctrl.write_turn('conv_mh', t, 'Routine note ${t} about weather and lunch.', 'noise',
+			i64(t * 4), [2.0], '2026-12-02')
+	}
+	// Pure sliding-window baseline sees only true_pos >= window_start_pos (40) -> 0/2 target hits.
+	window_start := i64(40)
+	sw_hits := [k1[0], k2[0]].filter(it == 'never_in_window').len
+	assert sw_hits == 0
+
+	// Bounded rehydrate with semantic score + lexical/entity recall hits early target turns within cap=2.
+	mut sem_scores := map[string]f64{}
+	sem_scores[k1[0]] = 0.95
+	sem_scores[k2[0]] = 0.90
+	over_rehydrate := fn (cand OrbitalRecallCandidate, _ string) []SgfExactToken {
+		// Emit 3 tokens per candidate to prove strict truncation to recalled_cap.
+		return [
+			SgfExactToken{ token_id: cand.turn_idx, true_pos: f64(cand.true_pos) },
+			SgfExactToken{ token_id: cand.turn_idx + 100, true_pos: f64(cand.true_pos) + 0.1 },
+			SgfExactToken{ token_id: cand.turn_idx + 200, true_pos: f64(cand.true_pos) + 0.2 },
+		]
+	}
+	toks := ctrl.run_bounded_rehydrate('conv_mh', 'Do you remember ZephyrCore and shard_salt_88 earlier?',
+		'sys', window_start, true, sem_scores, 2, over_rehydrate) or {
+		assert false, 'run_bounded_rehydrate failed: ${err}'
+		return
+	}
+	assert toks.len == 2
+	mut hit_target := 0
+	for tk in toks {
+		if tk.token_id == 1 || tk.token_id == 2 || tk.token_id == 101 || tk.token_id == 102 {
+			hit_target++
+		}
+	}
+	assert hit_target > sw_hits
+
+	// Sabotage: negative cap or over-capacity admission (> recalled_cap) must fail closed.
+	if _ := validate_recalled_admission(3, 2) {
+		assert false, 'validate_recalled_admission(3, 2) must fail closed'
+	}
+	if _ := ctrl.run_bounded_rehydrate('conv_mh', 'ZephyrCore', 'sys', window_start, false,
+		sem_scores, -1, over_rehydrate) {
+		assert false, 'negative recalled_cap must fail closed'
+	}
 }

@@ -28,12 +28,16 @@ fn build_synthetic_elf64_fatbin(valid_elf bool, include_magic bool) []u8 {
 		buf[128 + i] = shstr[i]
 	}
 
-	// .nv_fatbin payload at offset 192
+	// .nv_fatbin payload at offset 192 (full 8-byte fatbin v1 signature)
 	if include_magic {
 		buf[192] = 0x50
 		buf[193] = 0xed
 		buf[194] = 0x55
 		buf[195] = 0xba
+		buf[196] = 0x01
+		buf[197] = 0x00
+		buf[198] = 0x10
+		buf[199] = 0x00
 	}
 
 	// Section header 1 (.shstrtab) at 256 + 64 = 320
@@ -78,6 +82,7 @@ fn feed_all_sass(text string, default_arch string) SassParseState {
 	for line in text.split_into_lines() {
 		st.feed_line(line, default_arch)
 	}
+	st.flush_current()
 	return st
 }
 
@@ -256,10 +261,14 @@ fn run_self_test() int {
 		failed++
 	}
 
-	// 9. Pure Binary ELF64 Fatbin Check (GREEN + RED)
+	// 9. Pure Binary ELF64 Fatbin v1 8-byte Signature Check (GREEN + 4-byte-only RED)
 	elf_ok := inspect_elf_bytes(build_synthetic_elf64_fatbin(true, true))
 	elf_bad := inspect_elf_bytes(build_synthetic_elf64_fatbin(false, false))
-	if elf_ok.valid_elf64 && elf_ok.has_fatbin_section && elf_ok.has_fatbin_magic && !elf_bad.valid_elf64 {
+	mut elf_4b := build_synthetic_elf64_fatbin(true, true)
+	elf_4b[196] = 0x02 // corrupt version byte -> must NOT match 8-byte fatbin v1 signature
+	elf_4b_res := inspect_elf_bytes(elf_4b)
+	if elf_ok.valid_elf64 && elf_ok.has_fatbin_section && elf_ok.has_fatbin_magic
+		&& !elf_bad.valid_elf64 && !elf_4b_res.has_fatbin_magic {
 		passed++
 	} else {
 		eprintln('FAIL [selftest] ELF64 fatbin check mismatch')

@@ -581,18 +581,19 @@ fn (e &ClipTextEncoder) forward_hidden_from_embeds(raw_embeds []f32, seq_len_in 
 	inter := e.cfg.intermediate_size
 	inv_sqrt_hd := 1.0 / math.sqrt(f64(hd))
 	mut penultimate := x.clone()
+	mut attn_out := []f32{len: seq_len * h}
+	mut scores := []f64{len: seq_len}
+	mut act := []f32{len: seq_len * inter}
 
 	for li, layer in e.weights.layers {
 		if li == e.cfg.num_layers - 1 {
-			penultimate = x.clone()
+			copy(mut penultimate, x)
 		}
 		norm1 := te_layer_norm(x, layer.ln1_w, layer.ln1_b, seq_len, h, e.cfg.layer_norm_eps)!
 		q := te_linear(norm1, layer.q_w, layer.q_b, seq_len, h, h)!
 		k := te_linear(norm1, layer.k_w, layer.k_b, seq_len, h, h)!
 		v := te_linear(norm1, layer.v_w, layer.v_b, seq_len, h, h)!
 
-		mut attn_out := []f32{len: seq_len * h}
-		mut scores := []f64{len: seq_len}
 		for qi := 0; qi < seq_len; qi++ {
 			for hi := 0; hi < n_heads; hi++ {
 				qh_off := qi * h + hi * hd
@@ -621,7 +622,6 @@ fn (e &ClipTextEncoder) forward_hidden_from_embeds(raw_embeds []f32, seq_len_in 
 		}
 		norm2 := te_layer_norm(x, layer.ln2_w, layer.ln2_b, seq_len, h, e.cfg.layer_norm_eps)!
 		fc1 := te_linear(norm2, layer.fc1_w, layer.fc1_b, seq_len, h, inter)!
-		mut act := []f32{len: fc1.len}
 		for i, fv in fc1 {
 			act[i] = if e.cfg.quick_gelu {
 				f32(te_quick_gelu(f64(fv)))
@@ -633,7 +633,7 @@ fn (e &ClipTextEncoder) forward_hidden_from_embeds(raw_embeds []f32, seq_len_in 
 		for i := 0; i < x.len; i++ {
 			x[i] += fc2[i]
 		}
-		te_assert_all_finite(x, 'clip.layer[${li}].out')!
+		te_assert_all_finite(x, 'clip.layer.out')!
 	}
 
 	final_h := te_layer_norm(x, e.weights.final_ln_w, e.weights.final_ln_b, seq_len, h, e.cfg.layer_norm_eps)!
@@ -901,15 +901,17 @@ fn (e &T5TextEncoder) forward_hidden_from_embeds(raw_embeds []f32, seq_len_in in
 		}
 	}
 
-	for li, layer in e.weights.layers {
+	empty_bias := []f32{}
+	mut attn_out := []f32{len: seq_len * inner}
+	mut scores := []f64{len: seq_len}
+	mut geglu := []f32{len: seq_len * inter}
+	for layer in e.weights.layers {
 		norm1 := te_rms_norm(x, layer.ln1_w, seq_len, h, e.cfg.rms_eps)!
-		q := te_linear(norm1, layer.q_w, []f32{}, seq_len, h, inner)!
-		k := te_linear(norm1, layer.k_w, []f32{}, seq_len, h, inner)!
-		v := te_linear(norm1, layer.v_w, []f32{}, seq_len, h, inner)!
+		q := te_linear(norm1, layer.q_w, empty_bias, seq_len, h, inner)!
+		k := te_linear(norm1, layer.k_w, empty_bias, seq_len, h, inner)!
+		v := te_linear(norm1, layer.v_w, empty_bias, seq_len, h, inner)!
 
 		// T5 attention uses unscaled QK^T + learned relative position bias.
-		mut attn_out := []f32{len: seq_len * inner}
-		mut scores := []f64{len: seq_len}
 		for qi := 0; qi < seq_len; qi++ {
 			for hi := 0; hi < n_heads; hi++ {
 				qh_off := qi * inner + hi * hd
@@ -932,22 +934,21 @@ fn (e &T5TextEncoder) forward_hidden_from_embeds(raw_embeds []f32, seq_len_in in
 				}
 			}
 		}
-		o := te_linear(attn_out, layer.o_w, []f32{}, seq_len, inner, h)!
+		o := te_linear(attn_out, layer.o_w, empty_bias, seq_len, inner, h)!
 		for i := 0; i < x.len; i++ {
 			x[i] += o[i]
 		}
 		norm2 := te_rms_norm(x, layer.ln2_w, seq_len, h, e.cfg.rms_eps)!
-		g0 := te_linear(norm2, layer.wi_0_w, []f32{}, seq_len, h, inter)!
-		g1 := te_linear(norm2, layer.wi_1_w, []f32{}, seq_len, h, inter)!
-		mut geglu := []f32{len: g0.len}
+		g0 := te_linear(norm2, layer.wi_0_w, empty_bias, seq_len, h, inter)!
+		g1 := te_linear(norm2, layer.wi_1_w, empty_bias, seq_len, h, inter)!
 		for i := 0; i < g0.len; i++ {
 			geglu[i] = f32(te_gelu_tanh(f64(g0[i])) * f64(g1[i]))
 		}
-		wo := te_linear(geglu, layer.wo_w, []f32{}, seq_len, inter, h)!
+		wo := te_linear(geglu, layer.wo_w, empty_bias, seq_len, inter, h)!
 		for i := 0; i < x.len; i++ {
 			x[i] += wo[i]
 		}
-		te_assert_all_finite(x, 't5.layer[${li}].out')!
+		te_assert_all_finite(x, 't5.layer.out')!
 	}
 
 	final_h := te_rms_norm(x, e.weights.final_ln_w, seq_len, h, e.cfg.rms_eps)!

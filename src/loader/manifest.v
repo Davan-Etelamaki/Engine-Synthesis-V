@@ -760,7 +760,10 @@ pub fn fitq_dir_has_weights(dir string) bool {
 	if !os.is_dir(dir) {
 		return false
 	}
-	entries := os.ls(dir) or { return false }
+	entries := os.ls(dir) or {
+		eprintln('[loader] WARN: fitq_dir_has_weights ls ${dir}: ${err}')
+		return false
+	}
 	for e in entries {
 		if e.to_lower().ends_with('.fitq') && os.is_file(os.join_path(dir, e)) {
 			return true

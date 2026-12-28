@@ -8,42 +8,42 @@ module weight_reader
 import math
 import os
 
-fn forward_pair_err(m WeightReaderModel, w_in Tensor2D, w_out Tensor2D) string {
+fn forward_pair_err(m &WeightReaderModel, w_in Tensor2D, w_out Tensor2D) string {
 	forward_pair(m, w_in, w_out) or { return err.msg() }
 	return ''
 }
 
-fn forward_trio_err(m WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D) string {
+fn forward_trio_err(m &WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D) string {
 	forward_trio(m, w_g, w_u, w_d) or { return err.msg() }
 	return ''
 }
 
-fn forward_attn_err(m WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2D, w_o Tensor2D, hd int) string {
+fn forward_attn_err(m &WeightReaderModel, w_q Tensor2D, w_k Tensor2D, w_v Tensor2D, w_o Tensor2D, hd int) string {
 	forward_attn(m, w_q, w_k, w_v, w_o, hd) or { return err.msg() }
 	return ''
 }
 
-fn forward_diff_err(m WeightReaderModel, a Tensor2D, b Tensor2D) string {
+fn forward_diff_err(m &WeightReaderModel, a Tensor2D, b Tensor2D) string {
 	forward_diff(m, a, b) or { return err.msg() }
 	return ''
 }
 
-fn forward_path_err(m WeightReaderModel, w_out Tensor2D, dem Tensor2D) string {
+fn forward_path_err(m &WeightReaderModel, w_out Tensor2D, dem Tensor2D) string {
 	forward_path_block(m, w_out, dem) or { return err.msg() }
 	return ''
 }
 
-fn forward_dbg_blk_err(m WeightReaderModel, w_out Tensor2D, dem Tensor2D, cpl Tensor2D) string {
+fn forward_dbg_blk_err(m &WeightReaderModel, w_out Tensor2D, dem Tensor2D, cpl Tensor2D) string {
 	forward_debug_block(m, w_out, dem, cpl) or { return err.msg() }
 	return ''
 }
 
-fn forward_dbg_mlp_err(m WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D, dem Tensor2D) string {
+fn forward_dbg_mlp_err(m &WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D, dem Tensor2D) string {
 	forward_debug_mlp(m, w_g, w_u, w_d, dem) or { return err.msg() }
 	return ''
 }
 
-fn forward_unlock_err(m WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D, dem Tensor2D) string {
+fn forward_unlock_err(m &WeightReaderModel, w_g Tensor2D, w_u Tensor2D, w_d Tensor2D, dem Tensor2D) string {
 	forward_unlock_mlp(m, w_g, w_u, w_d, dem) or { return err.msg() }
 	return ''
 }
@@ -78,61 +78,61 @@ fn test_forward_matrix_pair_trio_diff_and_attn() {
 	dead := Tensor2D{rows: 16, cols: 16, data: []f32{len: 256}}
 
 	// forward_matrix: clean=HEALTHY_BALANCED(0), dead=COLLAPSED_ZERO(3) and unit DEAD(1)
-	rm_clean := forward_matrix(m, clean)
+	rm_clean := forward_matrix(&m, clean)
 	assert rm_clean.matrix_verdict == 0
 	assert rm_clean.unit_classes.len == 16
 	assert rm_clean.matrix_logits.len == matrix_verdict_names.len
 
-	rm_dead := forward_matrix(m, dead)
+	rm_dead := forward_matrix(&m, dead)
 	assert rm_dead.unit_classes[0] == 1
 	assert rm_dead.matrix_verdict == 1 || rm_dead.matrix_verdict == 3
 
 	// forward_pair: rectangular (h=12, d=8), dead->BOTH_DEAD(1), mismatch errors
 	p_in := make_synth_matrix(12, 8, 1)
 	p_out := make_synth_matrix(8, 12, 2)
-	rp := forward_pair(m, p_in, p_out) or { panic(err) }
+	rp := forward_pair(&m, p_in, p_out) or { panic(err) }
 	assert rp.pair_classes.len == 12
 	for c in rp.pair_classes {
 		assert c >= 0 && c < pair_class_names.len
 	}
-	rp_dead := forward_pair(m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}}, Tensor2D{rows: 8, cols: 12, data: []f32{len: 96}}) or { panic(err) }
+	rp_dead := forward_pair(&m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}}, Tensor2D{rows: 8, cols: 12, data: []f32{len: 96}}) or { panic(err) }
 	assert rp_dead.pair_classes[0] == 1
-	assert forward_pair_err(m, p_in, make_synth_matrix(8, 10, 0)).contains('mismatch')
+	assert forward_pair_err(&m, p_in, make_synth_matrix(8, 10, 0)).contains('mismatch')
 
 	// forward_trio: rectangular (h=12, d=8), mismatch errors
 	w_g := make_synth_matrix(12, 8, 3)
 	w_u := make_synth_matrix(12, 8, 3)
 	w_d := make_synth_matrix(8, 12, 4)
-	rt := forward_trio(m, w_g, w_u, w_d) or { panic(err) }
+	rt := forward_trio(&m, w_g, w_u, w_d) or { panic(err) }
 	assert rt.trio_classes.len == 12
 	for c in rt.trio_classes {
 		assert c >= 0 && c < trio_class_names.len
 	}
-	assert forward_trio_err(m, w_g, make_synth_matrix(10, 8, 0), w_d).contains('gate/up')
-	assert forward_trio_err(m, w_g, w_u, make_synth_matrix(8, 10, 0)).contains('hidden-axis')
+	assert forward_trio_err(&m, w_g, make_synth_matrix(10, 8, 0), w_d).contains('gate/up')
+	assert forward_trio_err(&m, w_g, w_u, make_synth_matrix(8, 10, 0)).contains('hidden-axis')
 
 	// forward_diff: self-diff is dead; diff against zero matches forward_matrix
-	rd_self := forward_diff(m, clean, clean) or { panic(err) }
+	rd_self := forward_diff(&m, clean, clean) or { panic(err) }
 	assert rd_self.unit_classes[0] == 1
-	rd_zero := forward_diff(m, clean, dead) or { panic(err) }
+	rd_zero := forward_diff(&m, clean, dead) or { panic(err) }
 	assert rd_zero.matrix_verdict == rm_clean.matrix_verdict
-	assert forward_diff_err(m, clean, make_synth_matrix(8, 8, 0)).contains('mismatch')
+	assert forward_diff_err(&m, clean, make_synth_matrix(8, 8, 0)).contains('mismatch')
 
 	// forward_attn: GQA 4 Q / 2 KV heads, head_dim=4, d_model=8
 	w_q := make_synth_matrix(16, 8, 5)
 	w_k := make_synth_matrix(8, 8, 6)
 	w_v := make_synth_matrix(8, 8, 7)
 	w_o := make_synth_matrix(8, 16, 8)
-	ra := forward_attn(m, w_q, w_k, w_v, w_o, 4) or { panic(err) }
+	ra := forward_attn(&m, w_q, w_k, w_v, w_o, 4) or { panic(err) }
 	assert ra.n_q_heads == 4 && ra.n_kv_heads == 2 && ra.head_dim == 4
 	assert ra.head_classes.len == 4
 	for c in ra.head_classes {
 		assert c >= 0 && c < attn_class_names.len
 	}
-	assert forward_attn_err(m, w_q, w_k, w_v, make_synth_matrix(8, 12, 0), 4).contains('q/o')
-	assert forward_attn_err(m, w_q, w_k, make_synth_matrix(12, 8, 0), w_o, 4).contains('k/v')
-	assert forward_attn_err(m, w_q, w_k, w_v, w_o, 3).contains('head_dim')
-	assert forward_attn_err(m, make_synth_matrix(12, 8, 0), w_k, w_v, make_synth_matrix(8, 12, 0), 4).contains('GQA')
+	assert forward_attn_err(&m, w_q, w_k, w_v, make_synth_matrix(8, 12, 0), 4).contains('q/o')
+	assert forward_attn_err(&m, w_q, w_k, make_synth_matrix(12, 8, 0), w_o, 4).contains('k/v')
+	assert forward_attn_err(&m, w_q, w_k, w_v, w_o, 3).contains('head_dim')
+	assert forward_attn_err(&m, make_synth_matrix(12, 8, 0), w_k, w_v, make_synth_matrix(8, 12, 0), 4).contains('GQA')
 }
 
 fn test_forward_path_debug_norm_xinterf_unlock_and_prescribe() {
@@ -144,59 +144,59 @@ fn test_forward_path_debug_norm_xinterf_unlock_and_prescribe() {
 	w_g := make_synth_matrix(12, 8, 1)
 	w_u := make_synth_matrix(12, 8, 2)
 	w_d := make_synth_matrix(8, 12, 3)
-	dem := compute_read_demand(m, make_synth_matrix(10, 8, 4))
+	dem := compute_read_demand(&m, make_synth_matrix(10, 8, 4))
 	dem_zero := Tensor2D{rows: 8, cols: 1, data: []f32{len: 8}}
 
 	// forward_path_block
-	pb := forward_path_block(m, w_d, dem) or { panic(err) }
+	pb := forward_path_block(&m, w_d, dem) or { panic(err) }
 	assert pb.unit_classes.len == 12
 	for c in pb.unit_classes {
 		assert c >= 0 && c < path_class_names.len
 	}
-	pb_z := forward_path_block(m, w_d, dem_zero) or { panic(err) }
+	pb_z := forward_path_block(&m, w_d, dem_zero) or { panic(err) }
 	assert pb_z.mean_reach == f32(0.0)
-	assert forward_path_err(m, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}).contains('mismatch')
+	assert forward_path_err(&m, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}).contains('mismatch')
 
 	// forward_debug_block
-	cpl := extract_trio_coupling_sig(m, w_g, w_u, w_d) or { panic(err) }
-	db := forward_debug_block(m, w_d, dem, cpl) or { panic(err) }
+	cpl := extract_trio_coupling_sig(&m, w_g, w_u, w_d) or { panic(err) }
+	db := forward_debug_block(&m, w_d, dem, cpl) or { panic(err) }
 	assert db.unit_classes.len == 12
 	assert db.unit_logits.rows == 12 && db.unit_logits.cols == diag_class_names.len
-	assert forward_dbg_blk_err(m, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}, cpl).contains('mismatch')
-	assert forward_dbg_blk_err(m, w_d, dem, Tensor2D{rows: 12, cols: 1, data: []f32{len: 12}}).contains('coupling_sig')
+	assert forward_dbg_blk_err(&m, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}, cpl).contains('mismatch')
+	assert forward_dbg_blk_err(&m, w_d, dem, Tensor2D{rows: 12, cols: 1, data: []f32{len: 12}}).contains('coupling_sig')
 
 	// forward_debug_mlp
-	dm := forward_debug_mlp(m, w_g, w_u, w_d, dem) or { panic(err) }
+	dm := forward_debug_mlp(&m, w_g, w_u, w_d, dem) or { panic(err) }
 	assert dm.unit_classes.len == 12
 	assert dm.unit_logits.rows == 12 && dm.unit_logits.cols == diag_class_names.len
-	dm_z := forward_debug_mlp(m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}}, w_u, w_d, dem) or { panic(err) }
+	dm_z := forward_debug_mlp(&m, Tensor2D{rows: 12, cols: 8, data: []f32{len: 96}}, w_u, w_d, dem) or { panic(err) }
 	assert dm_z.mean_reach == f32(0.0)
-	assert forward_dbg_mlp_err(m, make_synth_matrix(10, 8, 0), w_u, w_d, dem).contains('mismatch')
+	assert forward_dbg_mlp_err(&m, make_synth_matrix(10, 8, 0), w_u, w_d, dem).contains('mismatch')
 
 	// forward_norm: exact authored verdicts for healthy, suppressed, inverted, exploding
-	assert forward_norm(m, []f32{len: 8, init: f32(1.0)}).verdict == 0
-	assert forward_norm(m, []f32{len: 8, init: f32(0.0)}).verdict == 1
-	assert forward_norm(m, []f32{len: 8, init: f32(-1.0)}).verdict == 2
-	assert forward_norm(m, []f32{len: 8, init: f32(10.0)}).verdict == 3
+	assert forward_norm(&m, []f32{len: 8, init: f32(1.0)}).verdict == 0
+	assert forward_norm(&m, []f32{len: 8, init: f32(0.0)}).verdict == 1
+	assert forward_norm(&m, []f32{len: 8, init: f32(-1.0)}).verdict == 2
+	assert forward_norm(&m, []f32{len: 8, init: f32(10.0)}).verdict == 3
 
 	// forward_xinterf: orthogonal(0), constructive(1), destructive(2)
 	s_zero := Tensor2D{rows: 8, cols: 1, data: []f32{len: 8}}
 	s_pos := Tensor2D{rows: 8, cols: 1, data: []f32{len: 8, init: f32(0.1)}}
 	s_neg := Tensor2D{rows: 8, cols: 1, data: []f32{len: 8, init: f32(-0.1)}}
 	d_one := Tensor2D{rows: 8, cols: 1, data: []f32{len: 8, init: f32(1.0)}}
-	assert forward_xinterf(m, s_zero, s_pos, d_one).verdict == 0
-	assert forward_xinterf(m, s_pos, s_pos, d_one).verdict == 1
-	assert forward_xinterf(m, s_pos, s_neg, d_one).verdict == 2
+	assert forward_xinterf(&m, s_zero, s_pos, d_one).verdict == 0
+	assert forward_xinterf(&m, s_pos, s_pos, d_one).verdict == 1
+	assert forward_xinterf(&m, s_pos, s_neg, d_one).verdict == 2
 
 	// forward_unlock_mlp
-	ul := forward_unlock_mlp(m, w_g, w_u, w_d, dem) or { panic(err) }
+	ul := forward_unlock_mlp(&m, w_g, w_u, w_d, dem) or { panic(err) }
 	assert ul.unit_classes.len == 12
 	assert ul.unit_logits.rows == 12 && ul.unit_logits.cols == unlock_class_names.len
-	assert forward_unlock_err(m, w_g, make_synth_matrix(10, 8, 0), w_d, dem).contains('gate/up')
-	assert forward_unlock_err(m, w_g, w_u, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}).contains('hidden/demand')
+	assert forward_unlock_err(&m, w_g, make_synth_matrix(10, 8, 0), w_d, dem).contains('gate/up')
+	assert forward_unlock_err(&m, w_g, w_u, w_d, Tensor2D{rows: 4, cols: 1, data: []f32{len: 4}}).contains('hidden/demand')
 
 	// forward_prescribe_mlp matches forward_unlock_mlp + exact authored rx_out table
-	pr := forward_prescribe_mlp(m, w_g, w_u, w_d, dem) or { panic(err) }
+	pr := forward_prescribe_mlp(&m, w_g, w_u, w_d, dem) or { panic(err) }
 	assert pr.unit_classes == ul.unit_classes
 	assert pr.margins.len == 12
 	assert pr.rx.rows == 12 && pr.rx.cols == 3
@@ -242,4 +242,8 @@ fn test_run_http_bench_gsm8k_validation_and_error_paths() {
 	assert run_http_bench_err(url, 'm', missing_gsm, good_patch, 1, 8).len > 0
 	// Exercises edit class filtering, random control generation, GSM8K decode, and immediate URL error
 	assert run_http_bench_err(url, 'm', good_gsm, good_patch, 1, 8).len > 0
+	// Rejects userinfo, disallowed service port, and metadata IP fail-closed via pinned HTTP client.
+	assert run_http_bench_err('http://user:pass@127.0.0.1:8888/v1/chat/completions', 'm', good_gsm, good_patch, 1, 8).contains('userinfo')
+	assert run_http_bench_err('http://127.0.0.1:6379/v1/chat/completions', 'm', good_gsm, good_patch, 1, 8).contains('port')
+	assert run_http_bench_err('http://169.254.169.254/latest/meta-data/', 'm', good_gsm, good_patch, 1, 8).contains('ssrf_refused')
 }

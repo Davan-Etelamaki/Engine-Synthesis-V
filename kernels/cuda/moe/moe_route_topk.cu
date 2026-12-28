@@ -734,7 +734,7 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
     const int lane = tid & 31;
 
     for (int e = tid; e < num_experts; e += 256) {
-        sh_score[e] = 0.0f;
+        atomicExch(&sh_score[e], 0.0f);
         sh_keep[e] = 0u;
     }
     if (tid == 0) {

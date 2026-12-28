@@ -391,16 +391,29 @@ fn test_response_store_put_get_delete_and_eviction() {
 }
 
 fn test_response_store_previous_response_id_chain() {
-	_, mut h := si_new_handler()
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		api_key: 'si-test-key'
+	})
+	mut pt := kv.new_page_table(16, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		api_key: 'si-test-key'
+	})
+	defer { h.close_resources() }
+	req_owner := http.Request{
+		method: .post
+		url:    '/v1/responses'
+		header: http.new_header(key: .authorization, value: 'Bearer si-test-key')
+	}
+	owner_hash := h.request_owner_principal_hash(req_owner)
 	now := time.now().unix()
 
 	// Seed turn 1 in store
 	h.resp_store.put(&StoredResponse{
-		id:          'resp_turn_1'
-		created_at:  now
-		model:       'test-model'
-		status:      'completed'
-		messages:    [
+		id:             'resp_turn_1'
+		created_at:     now
+		model:          'test-model'
+		status:         'completed'
+		messages:       [
 			tokenizer.ChatMessage{
 				role:    'user'
 				content: 'hello turn 1'
@@ -410,15 +423,16 @@ fn test_response_store_previous_response_id_chain() {
 				content: 'reply turn 1'
 			},
 		]
-		output_text: 'reply turn 1'
-		stored:      true
+		output_text:    'reply turn 1'
+		owner_key_hash: owner_hash
+		stored:         true
 	})
 
 	// Turn 2 references resp_turn_1
 	req2_map := decode_json_object('{"input":"follow up turn 2","previous_response_id":"resp_turn_1"}') or {
 		panic(err)
 	}
-	prep2 := h.prepare_responses_prompt(req2_map, none, true) or { panic(err) }
+	prep2 := h.prepare_responses_prompt_for_req(req_owner, req2_map, none, true) or { panic(err) }
 	assert prep2.previous_response_id == 'resp_turn_1'
 	assert prep2.msgs.len == 3
 	assert prep2.msgs[0].role == 'user' && prep2.msgs[0].content == 'hello turn 1'
@@ -439,13 +453,14 @@ fn test_response_store_previous_response_id_chain() {
 		messages:             turn2_msgs
 		output_text:          'reply turn 2'
 		previous_response_id: 'resp_turn_1'
+		owner_key_hash:       owner_hash
 		stored:               true
 	})
 
 	req3_map := decode_json_object('{"input":"turn 3 question","previous_response_id":"resp_turn_2"}') or {
 		panic(err)
 	}
-	prep3 := h.prepare_responses_prompt(req3_map, none, true) or { panic(err) }
+	prep3 := h.prepare_responses_prompt_for_req(req_owner, req3_map, none, true) or { panic(err) }
 	assert prep3.previous_response_id == 'resp_turn_2'
 	assert prep3.msgs.len == 5
 	assert prep3.msgs[4].content == 'turn 3 question'
@@ -455,7 +470,7 @@ fn test_response_store_previous_response_id_chain() {
 		panic(err)
 	}
 	mut got_missing_err := false
-	_ = h.prepare_responses_prompt(bad_req, none, true) or {
+	_ = h.prepare_responses_prompt_for_req(req_owner, bad_req, none, true) or {
 		got_missing_err = '${err}'.contains('previous_response_not_found')
 		PreparedResponsesRequest{}
 	}
@@ -487,6 +502,7 @@ fn test_token_counting_and_compaction_format() {
 	assert formatted.contains('[assistant]: calling tool (tool_call get_weather({"city":"NYC"}))')
 
 	_, mut h := si_new_handler()
+	defer { h.close_resources() }
 
 	// /v1/responses/input_tokens: method check, invalid JSON, and exact token count
 	resp_get := h.handle_responses_input_tokens(http.Request{
@@ -509,7 +525,7 @@ fn test_token_counting_and_compaction_format() {
 	parsed := decode_json_object(resp_ok.body) or { panic(err) }
 	assert (parsed['object'] or { json2.Any('') }).str() == 'response.input_tokens'
 	req_m := decode_json_object(req_body) or { panic(err) }
-	prep := h.prepare_responses_prompt(req_m, none, true) or { panic(err) }
+	prep := h.prepare_responses_prompt_for_req(http.Request{}, req_m, none, true) or { panic(err) }
 	expected_toks := h.encode_prompt_tokens(prep.prompt).len
 	assert (parsed['input_tokens'] or { json2.Any(0) }).int() == expected_toks
 	assert expected_toks > 0
@@ -581,6 +597,7 @@ fn test_cosine_similarity_and_l2_normalization_invariants() {
 
 fn test_embeddings_parity_token_id_decode_and_batch_validation() {
 	_, mut h := si_new_handler()
+	defer { h.close_resources() }
 
 	// decode_token_id_array in byte-ID fallback mode (id = byte + 1)
 	decoded := h.decode_token_id_array([json2.Any(int(`A`) + 1), json2.Any(i64(`B`) + 1),
@@ -648,6 +665,7 @@ fn test_embeddings_parity_token_id_decode_and_batch_validation() {
 
 fn test_eg2_embeddings_endpoint_task_templates_and_rerank() {
 	_, mut h := si_new_handler()
+	defer { h.close_resources() }
 	mut eng := si_eg2_test_engine()
 	cfg := h.cfg_store.snapshot()
 	h.eg2_model_path = cfg.model_dir
@@ -826,12 +844,13 @@ fn test_r8_w1_numeric_parsing_extra_body_and_thinking_budget() {
 
 fn test_r8_w1_responses_gbnf_numeric_strings_and_eof_fc_closure() {
 	_, mut h := si_new_handler()
+	defer { h.close_resources() }
 
 	// Numeric strings on /v1/responses & GBNF compiled from text.format.
 	rm := decode_json_object('{"input":"hi","temperature":"0.5","top_p":"0.9","max_output_tokens":"64","text":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}}') or {
 		panic(err)
 	}
-	prep := h.prepare_responses_prompt(rm, none, false) or { panic(err) }
+	prep := h.prepare_responses_prompt_for_req(http.Request{}, rm, none, false) or { panic(err) }
 	assert prep.params.temperature == f32(0.5)
 	assert prep.params.top_p == f32(0.9)
 	assert prep.params.max_tokens == 64
@@ -926,14 +945,24 @@ fn test_r19_w1_responses_sse_delta_coalescing() {
 		return if s.len == 0 { []string{} } else { s.split('\n') }
 	}
 
-	// 1. First 3 reasoning tokens flush immediately (0ms TTFT overhead + instant responsiveness).
+	// 1. First 3 reasoning tokens flush immediately (paired summary + raw reasoning_text SSE events).
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think0')
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think1')
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think2')
 	mut evs := drain()
-	assert evs.len == 3
+	assert evs.len == 6
 	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
 	assert evs[0].contains('"delta":"think0"')
+	assert evs[1].starts_with('response.reasoning_text.delta|')
+	assert evs[1].contains('"delta":"think0"')
+	assert evs[2].starts_with('response.reasoning_summary_text.delta|')
+	assert evs[2].contains('"delta":"think1"')
+	assert evs[3].starts_with('response.reasoning_text.delta|')
+	assert evs[3].contains('"delta":"think1"')
+	assert evs[4].starts_with('response.reasoning_summary_text.delta|')
+	assert evs[4].contains('"delta":"think2"')
+	assert evs[5].starts_with('response.reasoning_text.delta|')
+	assert evs[5].contains('"delta":"think2"')
 
 	// 2. Rapid subsequent reasoning deltas coalesce (<33ms, <256B).
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' a')
@@ -941,23 +970,28 @@ fn test_r19_w1_responses_sse_delta_coalescing() {
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' c')
 	assert drain().len == 0 // still buffered
 
-	// 3. 33ms timer expiry flushes coalesced reasoning chunk.
+	// 3. 33ms timer expiry flushes coalesced reasoning chunk (paired summary + reasoning_text).
 	st.coal_last_ns -= 35_000_000
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' d')
 	evs = drain()
-	assert evs.len == 1
+	assert evs.len == 2
 	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
 	assert evs[0].contains('"delta":" a b c d"')
+	assert evs[1].starts_with('response.reasoning_text.delta|')
+	assert evs[1].contains('"delta":" a b c d"')
 
 	// 4. Phase transition (reasoning -> content) flushes buffered reasoning before emitting first content token immediately.
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' tail')
 	assert drain().len == 0 // buffered
 	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, 'Hi')
 	evs = drain()
-	assert evs.len == 2 // +1 reasoning flush, +1 immediate content first token
+	assert evs.len == 3 // +2 paired reasoning flush events, +1 immediate content first token
+	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
 	assert evs[0].contains('"delta":" tail"')
-	assert evs[1].starts_with('response.output_text.delta|')
-	assert evs[1].contains('"delta":"Hi"')
+	assert evs[1].starts_with('response.reasoning_text.delta|')
+	assert evs[1].contains('"delta":" tail"')
+	assert evs[2].starts_with('response.output_text.delta|')
+	assert evs[2].contains('"delta":"Hi"')
 
 	// Finish 3-delta content warmup, then verify 256-byte threshold flushes rapid content deltas.
 	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, '!')

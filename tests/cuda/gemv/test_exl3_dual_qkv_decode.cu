@@ -327,7 +327,9 @@ void run_exl3_qkv_deinterleave_r1_r4(const TestArgs& args, int& fails) {
     double bytes = (double)(q_u32 + kv_u32 * 2) * 4.0;
     report_case("exl3_qkv_deinterleave_r1_r4", all_ok, worst_abs, worst_rel, us_r1, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_q_tr)); CUDA_CHECK(cudaFree(d_k_tr)); CUDA_CHECK(cudaFree(d_v_tr));
+    CUDA_CHECK(cudaFree(d_q_tr));
+    CUDA_CHECK(cudaFree(d_k_tr));
+    CUDA_CHECK(cudaFree(d_v_tr));
     CUDA_CHECK(cudaFree(d_q_suh)); CUDA_CHECK(cudaFree(d_q_svh));
     CUDA_CHECK(cudaFree(d_k_suh)); CUDA_CHECK(cudaFree(d_k_svh));
     CUDA_CHECK(cudaFree(d_v_suh)); CUDA_CHECK(cudaFree(d_v_svh));
@@ -712,7 +714,9 @@ void test_w26_w27_group_prerotate_dual_qkv(const TestArgs& args, int& fails) {
             CUDA_CHECK(cudaFree(d_v_out));
         }
 
-        CUDA_CHECK(cudaFree(d_q_tr)); CUDA_CHECK(cudaFree(d_k_tr)); CUDA_CHECK(cudaFree(d_v_tr));
+        CUDA_CHECK(cudaFree(d_q_tr));
+        CUDA_CHECK(cudaFree(d_k_tr));
+        CUDA_CHECK(cudaFree(d_v_tr));
         CUDA_CHECK(cudaFree(d_q_suh)); CUDA_CHECK(cudaFree(d_q_svh));
         CUDA_CHECK(cudaFree(d_k_suh)); CUDA_CHECK(cudaFree(d_k_svh));
         CUDA_CHECK(cudaFree(d_v_suh)); CUDA_CHECK(cudaFree(d_v_svh));
@@ -801,7 +805,9 @@ void run_mtp_shortlist_r1(const TestArgs& args, int& fails) {
     double bytes = (double)nb * (double)k_dim * 2.0 + (double)num_hot * (double)(k_dim * 128 * bpw) / 8.0;
     report_case("mtp_shortlist_r1", pass, pass ? 0.0f : (float)std::abs(tok_short - tok_full), 0.0f, us, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_svh));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_suh));
+    CUDA_CHECK(cudaFree(d_svh));
     CUDA_CHECK(cudaFree(d_tr)); CUDA_CHECK(cudaFree(d_proto));
     CUDA_CHECK(cudaFree(d_pinned)); CUDA_CHECK(cudaFree(d_hot));
     CUDA_CHECK(cudaFree(d_tok_full)); CUDA_CHECK(cudaFree(d_tok_short));
@@ -950,7 +956,10 @@ void run_exl3_decode_determinism_and_nan_poison(int& fails) {
             ok = false;
         }
         if (run == 0) {
-            ref_q = cur_q; ref_g = cur_g; ref_k = cur_k; ref_v = cur_v;
+            ref_q = cur_q;
+            ref_g = cur_g;
+            ref_k = cur_k;
+            ref_v = cur_v;
         } else if (std::memcmp(cur_q.data(), ref_q.data(), cur_q.size() * sizeof(half)) != 0 ||
                    std::memcmp(cur_g.data(), ref_g.data(), cur_g.size() * sizeof(half)) != 0 ||
                    std::memcmp(cur_k.data(), ref_k.data(), cur_k.size() * sizeof(half)) != 0 ||
@@ -1004,11 +1013,15 @@ void run_exl3_decode_determinism_and_nan_poison(int& fails) {
     report_case("exl3_decode_determinism_and_nan_poison", ok, max_xerr, 0.0f, 0.0f, 0.0, 0.0, fails);
 
     CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_wx));
-    CUDA_CHECK(cudaFree(d_q_tr)); CUDA_CHECK(cudaFree(d_k_tr)); CUDA_CHECK(cudaFree(d_v_tr));
+    CUDA_CHECK(cudaFree(d_q_tr));
+    CUDA_CHECK(cudaFree(d_k_tr));
+    CUDA_CHECK(cudaFree(d_v_tr));
     CUDA_CHECK(cudaFree(d_q_suh)); CUDA_CHECK(cudaFree(d_q_svh));
     CUDA_CHECK(cudaFree(d_k_suh)); CUDA_CHECK(cudaFree(d_k_svh));
     CUDA_CHECK(cudaFree(d_v_suh)); CUDA_CHECK(cudaFree(d_v_svh));
-    CUDA_CHECK(cudaFree(d_qg_sep)); CUDA_CHECK(cudaFree(d_k_sep)); CUDA_CHECK(cudaFree(d_v_sep));
+    CUDA_CHECK(cudaFree(d_qg_sep));
+    CUDA_CHECK(cudaFree(d_k_sep));
+    CUDA_CHECK(cudaFree(d_v_sep));
     CUDA_CHECK(cudaFree(d_q_out)); CUDA_CHECK(cudaFree(d_g_out));
     CUDA_CHECK(cudaFree(d_k_out)); CUDA_CHECK(cudaFree(d_v_out));
     CUDA_CHECK(cudaFree(d_ya)); CUDA_CHECK(cudaFree(d_yb));
@@ -1031,7 +1044,10 @@ void run_exl3_law33_sabotage_and_canaries(int& fails) {
     law33::GuardedBuf<half> g_x(h_x.size()), g_suh(h_suh.size()), g_svh(h_svh.size());
     law33::GuardedBuf<half> g_work(h_x.size()), g_y((size_t)rows * n_dim);
     law33::GuardedBuf<uint32_t> g_t(h_t.size());
-    g_x.upload(h_x); g_suh.upload(h_suh); g_svh.upload(h_svh); g_t.upload(h_t);
+    g_x.upload(h_x);
+    g_suh.upload(h_suh);
+    g_svh.upload(h_svh);
+    g_t.upload(h_t);
     g_work.poison_and_verify(0x1); g_y.poison_and_verify(0x2);
 
     ES_CHECK(es_gemv_exl3_had(g_x.cptr(), g_t.cptr(), g_suh.cptr(), g_svh.cptr(),

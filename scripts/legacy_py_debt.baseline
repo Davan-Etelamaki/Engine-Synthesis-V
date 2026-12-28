@@ -1,2 +1,0 @@
-# Shrink-only baseline for pre-existing inline dynamic-interpreter invocations in scripts/**/*.sh.
-# Entries may only be removed as scripts are migrated to pure bash/awk/V.

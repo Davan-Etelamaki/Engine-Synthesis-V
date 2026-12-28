@@ -627,6 +627,68 @@ pub fn load_spatial_hint_adapter_safetensors(path string, cfg &SpatialHintConfig
 	}
 }
 
+fn spatial_hint_run_resnet(mut h_in []f32, c_in int, hh_in int, ww_in int, batch int, rb &SpatialHintResBlock, act SpatialHintAct) !([]f32, int, int, int) {
+	mut h := h_in
+	mut c := c_in
+	mut hh := hh_in
+	mut ww := ww_in
+	sk_in := if rb.has_sk_conv {
+		so, _, _ := adapter_conv2d_f32(h, batch, c, hh, ww, rb.sk_conv_w, rb.sk_conv_b,
+			rb.out_ch, 1, 1, 1, 1, 0, 0)!
+		so
+	} else {
+		[]f32{}
+	}
+	if rb.has_in_conv {
+		ik := if rb.in_conv_k > 0 { rb.in_conv_k } else { 1 }
+		ipad := ik / 2
+		h, hh, ww = adapter_conv2d_f32(h, batch, c, hh, ww, rb.in_conv_w, rb.in_conv_b,
+			rb.out_ch, ik, ik, 1, 1, ipad, ipad)!
+		c = rb.out_ch
+	}
+	skip := if rb.has_sk_conv { sk_in } else { h }
+	mut br := []f32{}
+	if rb.has_block3 {
+		br, _, _ = adapter_conv2d_f32(h, batch, c, hh, ww, rb.block1_w, rb.block1_b,
+			rb.mid_ch, 1, 1, 1, 1, 0, 0)!
+		br, _, _ = adapter_conv2d_f32(br, batch, rb.mid_ch, hh, ww, rb.block2_w,
+			rb.block2_b, rb.mid_ch, 3, 3, 1, 1, 1, 1)!
+		adapter_apply_hint_act_f32(mut br, act)
+		br, _, _ = adapter_conv2d_f32(br, batch, rb.mid_ch, hh, ww, rb.block3_w,
+			rb.block3_b, rb.out_ch, 1, 1, 1, 1, 0, 0)!
+	} else {
+		pad := rb.ksize / 2
+		br, _, _ = adapter_conv2d_f32(h, batch, c, hh, ww, rb.block1_w, rb.block1_b,
+			rb.out_ch, rb.ksize, rb.ksize, 1, 1, pad, pad)!
+		adapter_apply_hint_act_f32(mut br, act)
+		br, _, _ = adapter_conv2d_f32(br, batch, rb.out_ch, hh, ww, rb.block2_w,
+			rb.block2_b, rb.out_ch, rb.ksize, rb.ksize, 1, 1, pad, pad)!
+	}
+	if h.len != skip.len {
+		h = []f32{len: skip.len}
+	}
+	for i := 0; i < skip.len; i++ {
+		v := skip[i] + br[i]
+		if !is_finite_f32(v) {
+			return error('spatial_hint_forward_cpu_f32: non-finite residual at ${i}')
+		}
+		h[i] = v
+	}
+	return h, c, hh, ww
+}
+
+fn snapshot_hint_feature_map(h []f32, batch int, c int, hh int, ww int) SpatialHintFeatureMap {
+	mut map_data := []f32{len: h.len}
+	copy(mut map_data, h)
+	return SpatialHintFeatureMap{
+		data:     map_data
+		batch:    batch
+		channels: c
+		height:   hh
+		width:    ww
+	}
+}
+
 // spatial_hint_forward_cpu_f32 runs pixel-unshuffle, conv_in, and all multi-scale
 // residual stages with FP64 accumulation.
 pub fn spatial_hint_forward_cpu_f32(adapter &SpatialHintAdapter, x []f32, batch int, height int, width int) ![]SpatialHintFeatureMap {
@@ -643,55 +705,9 @@ pub fn spatial_hint_forward_cpu_f32(adapter &SpatialHintAdapter, x []f32, batch 
 			h, hh, ww = adapter_avgpool2d_f32(h, batch, c, hh, ww, 2)!
 		}
 		for rb in st.resnets {
-			sk_in := if rb.has_sk_conv {
-				so, _, _ := adapter_conv2d_f32(h, batch, c, hh, ww, rb.sk_conv_w, rb.sk_conv_b,
-					rb.out_ch, 1, 1, 1, 1, 0, 0)!
-				so
-			} else {
-				[]f32{}
-			}
-			if rb.has_in_conv {
-				ik := if rb.in_conv_k > 0 { rb.in_conv_k } else { 1 }
-				ipad := ik / 2
-				h, hh, ww = adapter_conv2d_f32(h, batch, c, hh, ww, rb.in_conv_w, rb.in_conv_b,
-					rb.out_ch, ik, ik, 1, 1, ipad, ipad)!
-				c = rb.out_ch
-			}
-			skip := if rb.has_sk_conv { sk_in } else { h }
-			mut br := []f32{}
-			if rb.has_block3 {
-				br, _, _ = adapter_conv2d_f32(h, batch, c, hh, ww, rb.block1_w, rb.block1_b,
-					rb.mid_ch, 1, 1, 1, 1, 0, 0)!
-				br, _, _ = adapter_conv2d_f32(br, batch, rb.mid_ch, hh, ww, rb.block2_w,
-					rb.block2_b, rb.mid_ch, 3, 3, 1, 1, 1, 1)!
-				adapter_apply_hint_act_f32(mut br, cfg.activation)
-				br, _, _ = adapter_conv2d_f32(br, batch, rb.mid_ch, hh, ww, rb.block3_w,
-					rb.block3_b, rb.out_ch, 1, 1, 1, 1, 0, 0)!
-			} else {
-				pad := rb.ksize / 2
-				br, _, _ = adapter_conv2d_f32(h, batch, c, hh, ww, rb.block1_w, rb.block1_b,
-					rb.out_ch, rb.ksize, rb.ksize, 1, 1, pad, pad)!
-				adapter_apply_hint_act_f32(mut br, cfg.activation)
-				br, _, _ = adapter_conv2d_f32(br, batch, rb.out_ch, hh, ww, rb.block2_w,
-					rb.block2_b, rb.out_ch, rb.ksize, rb.ksize, 1, 1, pad, pad)!
-			}
-			mut next := []f32{len: skip.len}
-			for i := 0; i < skip.len; i++ {
-				v := skip[i] + br[i]
-				if !is_finite_f32(v) {
-					return error('spatial_hint_forward_cpu_f32: non-finite residual at ${i}')
-				}
-				next[i] = v
-			}
-			h = next.clone()
+			h, c, hh, ww = spatial_hint_run_resnet(mut h, c, hh, ww, batch, &rb, cfg.activation)!
 		}
-		out_maps << SpatialHintFeatureMap{
-			data:     h.clone()
-			batch:    batch
-			channels: c
-			height:   hh
-			width:    ww
-		}
+		out_maps << snapshot_hint_feature_map(h, batch, c, hh, ww)
 	}
 	return out_maps
 }
@@ -937,35 +953,36 @@ pub fn visual_project_tokens_cpu_f32(adapter &VisualConditionAdapter, visual_emb
 	head_dim := cfg.dim / cfg.num_heads
 	ff_dim := cfg.dim * cfg.ff_mult
 	kv_len := seq_len + cfg.num_tokens
+	empty_bias := []f32{}
+	mut kv_in := []f32{len: kv_len * cfg.dim}
+	mut k := []f32{len: kv_len * cfg.dim}
+	mut v := []f32{len: kv_len * cfg.dim}
 	for rl in adapter.resampler_layers {
 		xn := pn_layernorm_rows(x, seq_len, cfg.dim, rl.norm1_w, rl.norm1_b, cfg.eps)!
 		ln := pn_layernorm_rows(lat, cfg.num_tokens, cfg.dim, rl.norm2_w, rl.norm2_b,
 			cfg.eps)!
-		q := adapter_linear_f32(ln, cfg.num_tokens, cfg.dim, rl.to_q_w, []f32{}, cfg.dim)!
-		mut kv_in := []f32{len: kv_len * cfg.dim}
+		q := adapter_linear_f32(ln, cfg.num_tokens, cfg.dim, rl.to_q_w, empty_bias, cfg.dim)!
 		copy(mut kv_in[0..xn.len], xn)
 		copy(mut kv_in[xn.len..], ln)
-		kv := adapter_linear_f32(kv_in, kv_len, cfg.dim, rl.to_kv_w, []f32{}, 2 * cfg.dim)!
-		mut k := []f32{len: kv_len * cfg.dim}
-		mut v := []f32{len: kv_len * cfg.dim}
+		kv := adapter_linear_f32(kv_in, kv_len, cfg.dim, rl.to_kv_w, empty_bias, 2 * cfg.dim)!
 		for t := 0; t < kv_len; t++ {
 			copy(mut k[t * cfg.dim..(t + 1) * cfg.dim], kv[t * 2 * cfg.dim..t * 2 * cfg.dim + cfg.dim])
 			copy(mut v[t * cfg.dim..(t + 1) * cfg.dim], kv[t * 2 * cfg.dim + cfg.dim..(t + 1) * 2 * cfg.dim])
 		}
 		attn := sd35_sdpa(q, k, v, cfg.num_tokens, kv_len, cfg.num_heads, head_dim)!
-		aout := adapter_linear_f32(attn, cfg.num_tokens, cfg.dim, rl.to_out_w, []f32{},
+		aout := adapter_linear_f32(attn, cfg.num_tokens, cfg.dim, rl.to_out_w, empty_bias,
 			cfg.dim)!
 		for i := 0; i < lat.len; i++ {
 			lat[i] += aout[i]
 		}
 		fn_in := pn_layernorm_rows(lat, cfg.num_tokens, cfg.dim, rl.ff_norm_w,
 			rl.ff_norm_b, cfg.eps)!
-		mut fmid := adapter_linear_f32(fn_in, cfg.num_tokens, cfg.dim, rl.ff_fc1_w, []f32{},
+		mut fmid := adapter_linear_f32(fn_in, cfg.num_tokens, cfg.dim, rl.ff_fc1_w, empty_bias,
 			ff_dim)!
 		for i := 0; i < fmid.len; i++ {
 			fmid[i] = f32(adapter_gelu_erf_f64(f64(fmid[i])))
 		}
-		fout := adapter_linear_f32(fmid, cfg.num_tokens, ff_dim, rl.ff_fc2_w, []f32{},
+		fout := adapter_linear_f32(fmid, cfg.num_tokens, ff_dim, rl.ff_fc2_w, empty_bias,
 			cfg.dim)!
 		for i := 0; i < lat.len; i++ {
 			lat[i] += fout[i]

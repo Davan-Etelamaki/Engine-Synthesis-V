@@ -106,9 +106,8 @@ pub fn (mut h TelemetryHub) ingest(s NodeTelemetrySample) []AlertEvent {
 			ts_unix:   s.ts_unix
 		}
 		max_a := if h.max_alerts > 0 { h.max_alerts } else { telemetry_hub_default_max_alerts }
-		if h.alerts.len >= max_a {
-			drop := h.alerts.len - max_a + 1
-			h.alerts = h.alerts[drop..].clone()
+		for h.alerts.len >= max_a {
+			h.alerts.delete(0)
 		}
 		h.alerts << ev
 		fired_now << ev

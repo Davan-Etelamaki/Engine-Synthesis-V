@@ -466,6 +466,18 @@ fn qwen_dit_linear_bf16(mut w GpuModelWeights, mut tc QwenDitTensorCache, exact_
 	return error('gpu_qwen_dit: missing required layer weight (exact keys: ${exact_keys.join(', ')})')
 }
 
+fn qwen_dit_layer_prefix(l int) string {
+	return 'transformer_blocks.${l}'
+}
+
+fn qwen_dit_norm_q_key(prefix string) string {
+	return '${prefix}.attn.norm_q.weight'
+}
+
+fn qwen_dit_norm_k_key(prefix string) string {
+	return '${prefix}.attn.norm_k.weight'
+}
+
 fn qwen_dit_block_keys(arch DiffusionArch, layer_idx int, role string) []string {
 	prefix := 'transformer_blocks.${layer_idx}'
 	return match role {
@@ -690,17 +702,19 @@ pub fn gpu_qwen_dit_build_prefix_kv(mut dit_weights GpuModelWeights, cfg &QwenDi
 
 	mut cur_ptr := d_txt
 	mut nxt_ptr := d_txt_next
+	mut nq_keys := []string{len: 1}
+	mut nk_keys := []string{len: 1}
 	for l := 0; l < cfg.num_layers; l++ {
-		prefix := 'transformer_blocks.${l}'
+		prefix := qwen_dit_layer_prefix(l)
 		if use_pref_mod {
 			qwen_dit_ln_scale_bf16(cur_ptr, d_p_scale1, d_p_norm_tmp, d_norm, cond_len, h,
 				eps, stream)!
 		} else if is_v21 {
 			qwen_dit_checked_ok(cuda.diff_layernorm_bf16(cur_ptr, unsafe { nil }, unsafe { nil },
-				d_norm, cond_len, h, eps, stream), '${prefix}.txt_norm1')!
+				d_norm, cond_len, h, eps, stream), 'qwen_dit.txt_norm1')!
 		} else {
 			qwen_dit_checked_ok(cuda.diff_rmsnorm_bf16(cur_ptr, unsafe { nil }, unsafe { nil },
-				unsafe { nil }, d_norm, cond_len, h, eps, 0, stream), '${prefix}.txt_norm1')!
+				unsafe { nil }, d_norm, cond_len, h, eps, 0, stream), 'qwen_dit.txt_norm1')!
 		}
 
 		d_kl := qwen_dit_alloc_bf16(tok_elems)!
@@ -715,12 +729,14 @@ pub fn gpu_qwen_dit_build_prefix_kv(mut dit_weights GpuModelWeights, cfg &QwenDi
 		qwen_dit_linear_bf16(mut dit_weights, mut tc, qwen_dit_block_keys(cfg.arch, l, 'to_v'),
 			d_norm, d_vl, cond_len, h, h, loras, stream)!
 
-		d_nq := tc.get_bf16(&dit_weights, ['${prefix}.attn.norm_q.weight'], stream)!
-		d_nk := tc.get_bf16(&dit_weights, ['${prefix}.attn.norm_k.weight'], stream)!
+		nq_keys[0] = qwen_dit_norm_q_key(prefix)
+		nk_keys[0] = qwen_dit_norm_k_key(prefix)
+		d_nq := tc.get_bf16(&dit_weights, nq_keys, stream)!
+		d_nk := tc.get_bf16(&dit_weights, nk_keys, stream)!
 		qwen_dit_checked_ok(cuda.diff_rmsnorm_per_head_bf16(d_q, d_nq, cond_len, n_h, hd, eps,
-			stream), '${prefix}.txt_norm_q')!
+			stream), 'qwen_dit.txt_norm_q')!
 		qwen_dit_checked_ok(cuda.diff_rmsnorm_per_head_bf16(d_kl, d_nk, cond_len, n_h, hd, eps,
-			stream), '${prefix}.txt_norm_k')!
+			stream), 'qwen_dit.txt_norm_k')!
 
 		if is_v21 {
 			mrope_3d_interleaved_bf16(d_q, unsafe { &int(d_txt_pos) }, cond_len, n_h, hd,
@@ -746,7 +762,7 @@ pub fn gpu_qwen_dit_build_prefix_kv(mut dit_weights GpuModelWeights, cfg &QwenDi
 			gated_residual_bf16(cur_ptr, d_proj, d_p_gate1, nxt_ptr, cond_len, h, stream)!
 		} else {
 			qwen_dit_checked_ok(cuda.diff_add_bias_bf16(cur_ptr, d_proj, nxt_ptr, cond_len, h,
-				0, 1.0, stream), '${prefix}.txt_attn_res')!
+				0, 1.0, stream), 'qwen_dit.txt_attn_res')!
 		}
 		cur_ptr, nxt_ptr = nxt_ptr, cur_ptr
 
@@ -755,24 +771,24 @@ pub fn gpu_qwen_dit_build_prefix_kv(mut dit_weights GpuModelWeights, cfg &QwenDi
 				eps, stream)!
 		} else if is_v21 {
 			qwen_dit_checked_ok(cuda.diff_layernorm_bf16(cur_ptr, unsafe { nil }, unsafe { nil },
-				d_norm, cond_len, h, eps, stream), '${prefix}.txt_norm2')!
+				d_norm, cond_len, h, eps, stream), 'qwen_dit.txt_norm2')!
 		} else {
 			qwen_dit_checked_ok(cuda.diff_rmsnorm_bf16(cur_ptr, unsafe { nil }, unsafe { nil },
-				unsafe { nil }, d_norm, cond_len, h, eps, 0, stream), '${prefix}.txt_norm2')!
+				unsafe { nil }, d_norm, cond_len, h, eps, 0, stream), 'qwen_dit.txt_norm2')!
 		}
 		qwen_dit_linear_bf16(mut dit_weights, mut tc, qwen_dit_block_keys(cfg.arch, l, 'mlp_gate'),
 			d_norm, d_g, cond_len, h, inter, loras, stream)!
 		qwen_dit_linear_bf16(mut dit_weights, mut tc, qwen_dit_block_keys(cfg.arch, l, 'mlp_proj'),
 			d_norm, d_p, cond_len, h, inter, loras, stream)!
 		qwen_dit_checked_ok(cuda.diff_swiglu_bf16(d_g, d_p, d_act, cond_len, inter, 0, stream),
-			'${prefix}.txt_swiglu')!
+			'qwen_dit.txt_swiglu')!
 		qwen_dit_linear_bf16(mut dit_weights, mut tc, qwen_dit_block_keys(cfg.arch, l, 'mlp_out'),
 			d_act, d_proj, cond_len, inter, h, loras, stream)!
 		if use_pref_mod {
 			gated_residual_bf16(cur_ptr, d_proj, d_p_gate2, nxt_ptr, cond_len, h, stream)!
 		} else {
 			qwen_dit_checked_ok(cuda.diff_add_bias_bf16(cur_ptr, d_proj, nxt_ptr, cond_len, h,
-				0, 1.0, stream), '${prefix}.txt_mlp_res')!
+				0, 1.0, stream), 'qwen_dit.txt_mlp_res')!
 		}
 		cur_ptr, nxt_ptr = nxt_ptr, cur_ptr
 	}
@@ -1206,8 +1222,10 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 	mut cur_ptr := kv_cond.scratch.d_x
 	mut nxt_ptr := kv_cond.scratch.d_x_next
 	mut v21_norm_ready := false
+	mut nq_keys := []string{len: 1}
+	mut nk_keys := []string{len: 1}
 	for l := 0; l < cfg.num_layers; l++ {
-		prefix := 'transformer_blocks.${l}'
+		prefix := qwen_dit_layer_prefix(l)
 		shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp, has_mlp_mod := qwen_dit_resolve_block_mod_chunks(mut dit_weights,
 			mut kv_cond.tc, cfg, l, d_t_silu, d_mods, d_gates_tanh, d_blk_mods, blk_mod_cap,
 			loras, stream)!
@@ -1237,12 +1255,14 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 		qwen_dit_linear_bf16(mut dit_weights, mut kv_cond.tc, qwen_dit_block_keys(cfg.arch, l,
 			'to_v'), d_norm, d_v_dst, rows, h, h, loras, stream)!
 
-		d_nq := kv_cond.tc.get_bf16(&dit_weights, ['${prefix}.attn.norm_q.weight'], stream)!
-		d_nk := kv_cond.tc.get_bf16(&dit_weights, ['${prefix}.attn.norm_k.weight'], stream)!
+		nq_keys[0] = qwen_dit_norm_q_key(prefix)
+		nk_keys[0] = qwen_dit_norm_k_key(prefix)
+		d_nq := kv_cond.tc.get_bf16(&dit_weights, nq_keys, stream)!
+		d_nk := kv_cond.tc.get_bf16(&dit_weights, nk_keys, stream)!
 		qwen_dit_checked_ok(cuda.diff_rmsnorm_per_head_bf16(d_q, d_nq, rows, n_h, hd, eps,
-			stream), '${prefix}.img_norm_q')!
+			stream), 'qwen_dit.img_norm_q')!
 		qwen_dit_checked_ok(cuda.diff_rmsnorm_per_head_bf16(d_k_dst, d_nk, rows, n_h, hd,
-			eps, stream), '${prefix}.img_norm_k')!
+			eps, stream), 'qwen_dit.img_norm_k')!
 
 		if is_v21 {
 			mrope_3d_interleaved_bf16(d_q, unsafe { &int(d_img_pos_use) }, rows, n_h, hd,
@@ -1263,28 +1283,28 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 		if bsz == 2 {
 			// Seed layer l's prefix K/V into the single shared layer buffer (D2D, CUDA Graph safe).
 			qwen_dit_checked_ok(cuda.memcpy_async(d_k_cond_all, kv_cond.k_prefix[l], pref_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${prefix}.seed_b2_kc')!
+				cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.seed_b2_kc')!
 			qwen_dit_checked_ok(cuda.memcpy_async(d_v_cond_all, kv_cond.v_prefix[l], pref_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${prefix}.seed_b2_vc')!
+				cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.seed_b2_vc')!
 			qwen_dit_checked_ok(cuda.memcpy_async(gpu_ptr_add(d_k_cond_all, kv_batch_bytes),
 				kv_uncond.k_prefix[l], pref_bytes, cuda.cuda_memcpy_device_to_device, stream),
-				'${prefix}.seed_b2_ku')!
+				'qwen_dit.seed_b2_ku')!
 			qwen_dit_checked_ok(cuda.memcpy_async(gpu_ptr_add(d_v_cond_all, kv_batch_bytes),
 				kv_uncond.v_prefix[l], pref_bytes, cuda.cuda_memcpy_device_to_device, stream),
-				'${prefix}.seed_b2_vu')!
+				'qwen_dit.seed_b2_vu')!
 			d_v_unc_all := gpu_ptr_add(d_v_cond_all, kv_batch_bytes)
 			d_v_unc_img := gpu_ptr_add(d_v_unc_all, pref_bytes)
 			qwen_dit_checked_ok(cuda.diff_scatter_kv_pair_bf16(d_k_cond_all, d_v_cond_all,
 				d_k_dst, d_v_dst, gpu_ptr_add(d_k_dst, img_tok_bytes), gpu_ptr_add(d_v_dst,
 					img_tok_bytes), i64(pref_bytes / 2), i64((kv_batch_bytes + pref_bytes) / 2),
-				i64(img_tok_bytes / 2), stream), '${prefix}.scatter_kv_pair')!
+				i64(img_tok_bytes / 2), stream), 'qwen_dit.scatter_kv_pair')!
 			if kv_cond.pag_perturb_blk == l {
 				// PAG identity-attention perturbation: A * V = I * V = V for image tokens.
 				qwen_dit_checked_ok(cuda.memcpy_async(d_attn, d_v_cond_img, img_tok_bytes,
-					cuda.cuda_memcpy_device_to_device, stream), '${prefix}.pag_id_cond')!
+					cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.pag_id_cond')!
 				qwen_dit_checked_ok(cuda.memcpy_async(gpu_ptr_add(d_attn, img_tok_bytes),
 					d_v_unc_img, img_tok_bytes, cuda.cuda_memcpy_device_to_device, stream),
-					'${prefix}.pag_id_unc')!
+					'qwen_dit.pag_id_unc')!
 			} else {
 				qwen_dit_sdpa_dispatch_batched(d_q, d_k_cond_all, d_v_cond_all, d_attn, 2,
 					img_len, kv_total, n_h, hd, cond_len, sm_scale, kv_cond.attn_backend,
@@ -1293,12 +1313,12 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 		} else {
 			if kv_cond.pag_perturb_blk == l {
 				qwen_dit_checked_ok(cuda.memcpy_async(d_attn, d_v_cond_img, img_tok_bytes,
-					cuda.cuda_memcpy_device_to_device, stream), '${prefix}.pag_id_cond')!
+					cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.pag_id_cond')!
 			} else {
 				qwen_dit_checked_ok(cuda.memcpy_async(d_k_cond_all, kv_cond.k_prefix[l],
-					pref_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.seed_kp')!
+					pref_bytes, cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.seed_kp')!
 				qwen_dit_checked_ok(cuda.memcpy_async(d_v_cond_all, kv_cond.v_prefix[l],
-					pref_bytes, cuda.cuda_memcpy_device_to_device, stream), '${prefix}.seed_vp')!
+					pref_bytes, cuda.cuda_memcpy_device_to_device, stream), 'qwen_dit.seed_vp')!
 				qwen_dit_sdpa_dispatch(d_q, d_k_cond_all, d_v_cond_all, d_attn, img_len,
 					kv_total, n_h, hd, cond_len, sm_scale, kv_cond.attn_backend,
 					kv_cond.use_hadamard, stream)!
@@ -1321,7 +1341,7 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 			} else {
 				qwen_dit_checked_ok(cuda.diff_rmsnorm_bf16(cur_ptr, unsafe { nil },
 					unsafe { nil }, unsafe { nil }, d_norm, rows, h, eps, 0, stream),
-					'${prefix}.img_norm2')!
+					'qwen_dit.img_norm2')!
 			}
 		}
 		qwen_dit_linear_bf16(mut dit_weights, mut kv_cond.tc, qwen_dit_block_keys(cfg.arch, l,
@@ -1329,7 +1349,7 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 		qwen_dit_linear_bf16(mut dit_weights, mut kv_cond.tc, qwen_dit_block_keys(cfg.arch, l,
 			'mlp_proj'), d_norm, d_p, rows, h, inter, loras, stream)!
 		qwen_dit_checked_ok(cuda.diff_swiglu_bf16(d_g, d_p, d_act, rows, inter, 0, stream),
-			'${prefix}.img_swiglu')!
+			'qwen_dit.img_swiglu')!
 		qwen_dit_linear_bf16(mut dit_weights, mut kv_cond.tc, qwen_dit_block_keys(cfg.arch, l,
 			'mlp_out'), d_act, d_proj, rows, inter, h, loras, stream)!
 
@@ -1389,11 +1409,11 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 			cur_ptr, nxt_ptr = nxt_ptr, cur_ptr
 			if has_layer_ctrl {
 				qwen_dit_checked_ok(cuda.diff_add_bias_bf16(cur_ptr, ctrl_res_ptr, nxt_ptr,
-					img_len, h, 0, ctrl_w, stream), '${prefix}.controlnet_add')!
+					img_len, h, 0, ctrl_w, stream), 'qwen_dit.controlnet_add')!
 				if bsz == 2 {
 					qwen_dit_checked_ok(cuda.diff_add_bias_bf16(gpu_ptr_add(cur_ptr,
 						img_tok_bytes), ctrl_res_ptr_b1, gpu_ptr_add(nxt_ptr, img_tok_bytes),
-						img_len, h, 0, ctrl_w, stream), '${prefix}.controlnet_add_unc')!
+						img_len, h, 0, ctrl_w, stream), 'qwen_dit.controlnet_add_unc')!
 				}
 				cur_ptr, nxt_ptr = nxt_ptr, cur_ptr
 			}

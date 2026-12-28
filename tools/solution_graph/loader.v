@@ -3,6 +3,38 @@ module main
 import crypto.sha256
 import json2
 import os
+import time
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct C.timespec {
+	tv_sec  i64
+	tv_nsec i64
+}
+
+struct C.stat {
+	st_dev  u64
+	st_ino  u64
+	st_size i64
+	st_mode u32
+	st_mtim C.timespec
+	st_ctim C.timespec
+}
+
+fn C.lstat(pathname &char, buf &C.stat) int
+fn C.read(fd i32, buf voidptr, count u64) i64
+fn C.open(pathname &char, flags int, mode int) int
+fn C.close(fd int) int
+fn C.flock(fd i32, operation i32) i32
+fn C.fsync(fd i32) i32
+fn C.write(fd i32, buf voidptr, count u64) i64
+
+const stat_sig_guard_ns = i64(2_000_000_000)
+const max_git_stdout_bytes = 4 * 1024 * 1024
 
 pub fn discover_source_files(repo_root string) []string {
 	mut out := []string{}
@@ -43,22 +75,180 @@ pub fn file_sha256(abs_path string) string {
 	return sha256.hexhash(data.bytestr())
 }
 
-pub fn load_cached_graph(cache_path string) ?SolutionGraph {
-	if !os.exists(cache_path) {
-		return none
+fn is_safe_cache_rel_path(rel string) bool {
+	if rel.len == 0 || rel.starts_with('/') || rel.contains('\x00') {
+		return false
 	}
-	raw := os.read_file(cache_path) or { return none }
-	g := json2.decode[SolutionGraph](raw) or { return none }
-	if g.schema_version != graph_schema_version {
-		return none
+	for seg in rel.split('/') {
+		if seg == '..' || seg == '.' || seg.len == 0 {
+			return false
+		}
 	}
-	return g
+	return true
 }
 
-pub fn save_cached_graph(cache_path string, g SolutionGraph) ! {
+fn acquire_cache_lock(cache_path string, exclusive bool) !int {
 	dir := os.dir(cache_path)
 	if dir.len > 0 && !os.is_dir(dir) {
 		os.mkdir_all(dir)!
+	}
+	lock_path := '${cache_path}.lock'
+	fd := C.open(&char(lock_path.str), C.O_CREAT | C.O_RDWR | C.O_CLOEXEC, 0o600)
+	if fd < 0 {
+		return error('failed to open cache lock ${lock_path}')
+	}
+	op := if exclusive { C.LOCK_EX } else { C.LOCK_SH }
+	if C.flock(fd, op) != 0 {
+		C.close(fd)
+		return error('failed to lock cache ${lock_path}')
+	}
+	return fd
+}
+
+fn release_cache_lock(fd int) {
+	if fd >= 0 {
+		C.flock(fd, C.LOCK_UN)
+		C.close(fd)
+	}
+}
+
+// load_cached_graph_checked performs transactional partial cache validation,
+// reporting STALE_NAME / STALE_STRUCTURE and dropping only invalidated entries.
+pub fn load_cached_graph_checked(cache_path string, expected_repo_root string) CacheLoadResult {
+	if !os.exists(cache_path) {
+		return CacheLoadResult{
+			kind:   .missing
+			graph:  none
+			detail: 'cache file does not exist'
+		}
+	}
+	lock_fd := acquire_cache_lock(cache_path, false) or {
+		return CacheLoadResult{
+			kind:   .stale_structure
+			graph:  none
+			detail: 'cache lock error: ${err}'
+		}
+	}
+	defer {
+		release_cache_lock(lock_fd)
+	}
+	raw := os.read_file(cache_path) or {
+		return CacheLoadResult{
+			kind:   .stale_structure
+			graph:  none
+			detail: 'cache read failed: ${err}'
+		}
+	}
+	g := json2.decode[SolutionGraph](raw) or {
+		return CacheLoadResult{
+			kind:   .stale_structure
+			graph:  none
+			detail: 'STALE_STRUCTURE: malformed JSON cache (${err})'
+		}
+	}
+	if g.schema_version != graph_schema_version {
+		return CacheLoadResult{
+			kind:   .stale_structure
+			graph:  none
+			detail: 'STALE_STRUCTURE: schema_version=${g.schema_version} != ${graph_schema_version}'
+		}
+	}
+	if expected_repo_root.len > 0 && g.repo_root.len > 0 {
+		exp_canon := os.real_path(expected_repo_root)
+		got_canon := os.real_path(g.repo_root)
+		if exp_canon != got_canon {
+			return CacheLoadResult{
+				kind:   .stale_structure
+				graph:  none
+				detail: 'STALE_STRUCTURE: repo_root mismatch (${got_canon} != ${exp_canon})'
+			}
+		}
+	}
+	mut kept := map[string]FileGraph{}
+	mut stale := []string{}
+	mut has_struct_stale := false
+	for key, fg in g.files {
+		if !is_safe_cache_rel_path(key) || key != fg.path {
+			stale << 'STALE_NAME:${key}'
+			continue
+		}
+		if expected_repo_root.len > 0 && !os.is_file(os.join_path(expected_repo_root, key)) {
+			stale << 'STALE_NAME:${key}'
+			continue
+		}
+		if !fg.parse_ok || fg.sha256.len == 0
+			|| (expected_repo_root.len > 0 && key.ends_with('.v') && fg.api_sig_sha256.len == 0) {
+			stale << 'STALE_STRUCTURE:${key}'
+			has_struct_stale = true
+			continue
+		}
+		kept[key] = fg
+	}
+	stale.sort()
+	partial := SolutionGraph{
+		schema_version: g.schema_version
+		repo_root:      g.repo_root
+		elf_lib_sig:    g.elf_lib_sig
+		elf_kernels:    g.elf_kernels
+		cpu_c_symbols:  g.cpu_c_symbols
+		receipts:       g.receipts
+		files:          kept
+	}
+	kind := if stale.len == 0 {
+		CacheValidationKind.clean
+	} else if has_struct_stale {
+		CacheValidationKind.stale_structure
+	} else {
+		CacheValidationKind.stale_name
+	}
+	detail := if stale.len == 0 {
+		'clean (${kept.len} entries)'
+	} else {
+		'${kind}: dropped ${stale.len} stale entries, kept ${kept.len}'
+	}
+	return CacheLoadResult{
+		kind:          kind
+		graph:         partial
+		stale_entries: stale
+		detail:        detail
+	}
+}
+
+pub fn load_session_cached_graph(cache_path string, expected_repo_root string) CacheLoadResult {
+	return load_cached_graph_checked(cache_path, expected_repo_root)
+}
+
+pub fn load_cached_graph(cache_path string) ?SolutionGraph {
+	res := load_cached_graph_checked(cache_path, '')
+	return res.graph
+}
+
+fn remove_temp_cache_warn(tmp_path string) {
+	os.rm(tmp_path) or {
+		eprintln('WARN [cache] failed to remove temp cache ${tmp_path}: ${err}')
+	}
+}
+
+fn fsync_parent_dir(dir string) ! {
+	target := if dir.len > 0 { dir } else { '.' }
+	dfd := C.open(&char(target.str), C.O_RDONLY | C.O_CLOEXEC, 0)
+	if dfd < 0 {
+		return error('open dir for fsync failed: ${target}')
+	}
+	fs_rc := C.fsync(dfd)
+	cl_rc := C.close(dfd)
+	if fs_rc != 0 {
+		return error('fsync dir failed: ${target}')
+	}
+	if cl_rc != 0 {
+		return error('close dir failed: ${target}')
+	}
+}
+
+pub fn save_cached_graph(cache_path string, g SolutionGraph) ! {
+	lock_fd := acquire_cache_lock(cache_path, true)!
+	defer {
+		release_cache_lock(lock_fd)
 	}
 	// Never persist failed parses as clean cached entries.
 	mut clean := SolutionGraph{
@@ -71,14 +261,72 @@ pub fn save_cached_graph(cache_path string, g SolutionGraph) ! {
 		files:          map[string]FileGraph{}
 	}
 	for k, fg in g.files {
-		if fg.parse_ok {
+		if fg.parse_ok && is_safe_cache_rel_path(k) {
 			clean.files[k] = fg
 		}
 	}
-	tmp_path := '${cache_path}.tmp.${os.getpid()}'
+	tmp_path := '${cache_path}.tmp.${os.getpid()}.${os.getuid()}'
 	encoded := json2.encode(clean)
-	os.write_file(tmp_path, encoded)!
-	os.mv(tmp_path, cache_path)!
+	tfd := C.open(&char(tmp_path.str), C.O_CREAT | C.O_WRONLY | C.O_EXCL | C.O_NOFOLLOW
+		| C.O_CLOEXEC, 0o600)
+	if tfd < 0 {
+		return error('failed to create temp cache ${tmp_path}')
+	}
+	raw_bytes := encoded.bytes()
+	mut off := 0
+	for off < raw_bytes.len {
+		nw := C.write(tfd, unsafe { &u8(raw_bytes.data) + off }, u64(raw_bytes.len - off))
+		if nw < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			if C.close(tfd) != 0 {
+				eprintln('WARN [cache] close failed after write error on ${tmp_path}')
+			}
+			remove_temp_cache_warn(tmp_path)
+			return error('write failed on temp cache ${tmp_path}')
+		}
+		if nw == 0 {
+			if C.close(tfd) != 0 {
+				eprintln('WARN [cache] close failed after short write on ${tmp_path}')
+			}
+			remove_temp_cache_warn(tmp_path)
+			return error('short write failed on temp cache ${tmp_path}')
+		}
+		off += int(nw)
+	}
+	if C.fsync(tfd) != 0 {
+		if C.close(tfd) != 0 {
+			eprintln('WARN [cache] close failed after fsync error on ${tmp_path}')
+		}
+		remove_temp_cache_warn(tmp_path)
+		return error('fsync failed on temp cache ${tmp_path}')
+	}
+	if C.close(tfd) != 0 {
+		remove_temp_cache_warn(tmp_path)
+		return error('close failed on temp cache ${tmp_path}')
+	}
+	os.mv(tmp_path, cache_path) or {
+		remove_temp_cache_warn(tmp_path)
+		return err
+	}
+	fsync_parent_dir(os.dir(cache_path))!
+}
+
+// settled_stat_sig_2s returns dev:inode:size:mtime_ns:ctime_ns only when both
+// mtime and ctime are strictly older than now_ns - 2s; otherwise returns ''
+// forcing fresh inspection across the 2-second racily-clean window.
+pub fn settled_stat_sig_2s(path string, now_ns i64) string {
+	mut st := C.stat{}
+	if C.lstat(&char(path.str), &st) != 0 {
+		return ''
+	}
+	mt_ns := i64(st.st_mtim.tv_sec) * 1_000_000_000 + i64(st.st_mtim.tv_nsec)
+	ct_ns := i64(st.st_ctim.tv_sec) * 1_000_000_000 + i64(st.st_ctim.tv_nsec)
+	if now_ns - mt_ns <= stat_sig_guard_ns || now_ns - ct_ns <= stat_sig_guard_ns {
+		return ''
+	}
+	return '${st.st_dev}:${st.st_ino}:${st.st_size}:${mt_ns}:${ct_ns}'
 }
 
 pub fn elf_lib_signature(repo_root string) (string, string) {
@@ -86,11 +334,14 @@ pub fn elf_lib_signature(repo_root string) (string, string) {
 		os.join_path(repo_root, 'build/lib/sm_120/libes_kernels.so'),
 		os.join_path(repo_root, 'bin/libes_kernels.so'),
 	]
+	now_ns := time.now().unix_nano()
 	for c in candidates {
 		if os.exists(c) {
-			sz := os.file_size(c)
-			mt := os.file_last_mod_unix(c)
-			return c, '${c}:${sz}:${mt}'
+			sig := settled_stat_sig_2s(c, now_ns)
+			if sig.len == 0 {
+				return c, ''
+			}
+			return c, '${c}:${sig}'
 		}
 	}
 	return '', ''
@@ -119,8 +370,9 @@ pub fn load_elf_cuda_kernels(repo_root string) map[string]bool {
 }
 
 // load_cpu_c_symbols indexes real C function definitions (including static inline helpers)
-// from kernels/cpu/*.c, kernels/include/*.h, and src/loader/*.h so C.es_* FFI verification
-// checks BOTH libes_kernels.so (nm -D) AND compiled CPU C definitions.
+// from kernels/cpu/*.c, kernels/include/*.h, and src/loader/*.h using comment/string-aware
+// multi-line parsing so C.es_* FFI verification checks BOTH libes_kernels.so (nm -D) AND
+// compiled CPU C definitions without false prototype or comment hits.
 pub fn load_cpu_c_symbols(repo_root string) map[string]bool {
 	mut out := map[string]bool{}
 	dirs := [
@@ -139,55 +391,92 @@ pub fn load_cpu_c_symbols(repo_root string) map[string]bool {
 			}
 			full := os.join_path(d, name)
 			raw := os.read_file(full) or { continue }
-			is_c := name.ends_with('.c')
-			lines := raw.split_into_lines()
-			for idx, raw_line in lines {
-				line := raw_line.trim_space()
-				if line.len == 0 || line.starts_with('//') || line.starts_with('*')
-					|| line.starts_with('#') {
-					continue
-				}
-				if !line.contains('es_') || !line.contains('(') {
-					continue
-				}
-				// In .h files, require static inline definition (not bare extern prototype).
-				if !is_c && !line.contains('static') && !line.contains('inline') {
-					continue
-				}
-				// Extract identifier `es_[a-zA-Z0-9_]+` immediately preceding `(`.
-				pos := line.index('es_') or { continue }
-				mut end := pos
-				for end < line.len && (line[end].is_letter() || line[end].is_digit()
-					|| line[end] == `_`) {
-					end++
-				}
-				sym := line[pos..end]
-				if sym.len <= 3 {
-					continue
-				}
-				after := line[end..].trim_space()
-				if !after.starts_with('(') {
-					continue
-				}
-				// Confirm a function body `{` appears on this or following signature lines (not `;`).
-				mut has_body := false
-				for look := idx; look < lines.len && look <= idx + 8; look++ {
-					l := lines[look]
-					if l.contains('{') {
-						has_body = true
-						break
-					}
-					if l.contains(';') {
-						break
-					}
-				}
-				if has_body {
-					out['C.${sym}'] = true
+			is_header := name.ends_with('.h')
+			for info in parse_cpu_c_symbols_from_text(raw, is_header, full) {
+				if is_c_symbol_exported_for_ffi(info, is_header) {
+					out['C.${info.name}'] = true
 				}
 			}
 		}
 	}
 	return out
+}
+
+fn is_flag_platform_token(tok string) bool {
+	return tok in ['linux', 'darwin', 'macos', 'freebsd', 'openbsd', 'netbsd', 'windows',
+		'android', 'ios', 'solaris', 'dragonfly', 'haiku', 'serenity', 'gnu', 'musl', 'glibc',
+		'amd64', 'arm64', 'x64', 'x32', 'i386', 'riscv64']
+}
+
+fn extract_flag_c_paths(repo_root string, raw_src string) []string {
+	real_root := os.real_path(repo_root).trim_right('/')
+	if real_root.len == 0 {
+		return []string{}
+	}
+	root_prefix := real_root + '/'
+	mut out := []string{}
+	mut seen := map[string]bool{}
+	for raw_line in raw_src.split_into_lines() {
+		line := raw_line.trim_space()
+		if !line.starts_with('#flag ') && !line.starts_with('#flag\t') {
+			continue
+		}
+		toks := line.fields()
+		mut i := 1
+		if i < toks.len && is_flag_platform_token(toks[i]) {
+			i++
+		}
+		for i < toks.len {
+			tok := toks[i].trim('\'"')
+			if tok == '-I' || tok == '-L' || tok == '-isystem' || tok == '-include' {
+				i += 2
+				continue
+			}
+			if tok.starts_with('-') {
+				i++
+				continue
+			}
+			if tok.ends_with('.c') {
+				resolved := if tok.starts_with('@VMODROOT/') {
+					os.join_path(real_root, tok['@VMODROOT/'.len..])
+				} else if tok.starts_with('@') {
+					i++
+					continue
+				} else if tok.starts_with('/') {
+					tok
+				} else {
+					os.join_path(real_root, tok)
+				}
+				if os.is_file(resolved) {
+					canon := os.real_path(resolved)
+					if canon.starts_with(root_prefix) && !(canon in seen) {
+						seen[canon] = true
+						out << canon
+					}
+				}
+			}
+			i++
+		}
+	}
+	return out
+}
+
+fn index_flag_c_symbols_from_v(repo_root string, raw_src string, mut seen_files map[string]bool, mut out map[string]bool) {
+	for c_path in extract_flag_c_paths(repo_root, raw_src) {
+		if c_path in seen_files {
+			continue
+		}
+		seen_files[c_path] = true
+		raw := os.read_file(c_path) or {
+			eprintln('[es-solution-graph] WARN: unreadable #flag C file ${c_path}: ${err}')
+			continue
+		}
+		for info in parse_cpu_c_symbols_from_text(raw, false, c_path) {
+			if is_c_symbol_exported_for_ffi(info, false) {
+				out['C.${info.name}'] = true
+			}
+		}
+	}
 }
 
 pub fn load_coverage_encounters(repo_root string) ?CoverageEncounters {
@@ -203,6 +492,45 @@ pub fn load_coverage_encounters(repo_root string) ?CoverageEncounters {
 	return cov
 }
 
+fn parse_covered_line_ranges(raw []string) []LineRange {
+	mut out := []LineRange{cap: raw.len}
+	for entry in raw {
+		t := entry.trim_space()
+		if t.len == 0 {
+			continue
+		}
+		if t.contains('-') {
+			s := t.all_before('-').int()
+			e := t.all_after('-').int()
+			if s > 0 && e >= s {
+				out << LineRange{ start: s, end: e }
+			}
+		} else {
+			ln := t.int()
+			if ln > 0 {
+				out << LineRange{ start: ln, end: ln }
+			}
+		}
+	}
+	return out
+}
+
+fn count_covered_overlap(start_line int, end_line int, ranges []LineRange) int {
+	if start_line <= 0 || end_line < start_line {
+		return 0
+	}
+	mut total := 0
+	for r in ranges {
+		lo := if r.start > start_line { r.start } else { start_line }
+		hi := if r.end < end_line { r.end } else { end_line }
+		if hi >= lo {
+			total += hi - lo + 1
+		}
+	}
+	span := end_line - start_line + 1
+	return if total > span { span } else { total }
+}
+
 pub fn apply_coverage_encounters(mut g SolutionGraph, cov CoverageEncounters) {
 	mut by_file := map[string]CoverageEncounterFile{}
 	for cf in cov.files {
@@ -211,13 +539,32 @@ pub fn apply_coverage_encounters(mut g SolutionGraph, cov CoverageEncounters) {
 	}
 	for path, mut fg in g.files {
 		cf := by_file[path] or { continue }
+		ranges := parse_covered_line_ranges(cf.covered_line_ranges)
 		for mut n in fg.nodes {
-			n.covered_lines = cf.covered_lines
-			n.executable_lines = cf.executable_lines
-			n.line_cov_pct = cf.line_pct
-			n.branch_cov_pct = cf.branch_pct
-			n.covering_suites = cf.suites.clone()
-			n.last_traced_ms = cf.last_hit_ms
+			if ranges.len > 0 && n.kind in [node_kind_fn, node_kind_method, node_kind_test_fn] {
+				end_l := if n.end_line >= n.line { n.end_line } else { n.line }
+				span := if end_l >= n.line { end_l - n.line + 1 } else { 1 }
+				hits := count_covered_overlap(n.line, end_l, ranges)
+				n.covered_lines = hits
+				n.executable_lines = span
+				if hits == 0 {
+					n.line_cov_pct = 0.0
+					n.branch_cov_pct = 0.0
+					n.covering_suites = []string{}
+				} else {
+					n.line_cov_pct = f64(hits) * 100.0 / f64(span)
+					n.branch_cov_pct = cf.branch_pct
+					n.covering_suites = cf.suites.clone()
+					n.last_traced_ms = cf.last_hit_ms
+				}
+			} else {
+				n.covered_lines = cf.covered_lines
+				n.executable_lines = cf.executable_lines
+				n.line_cov_pct = cf.line_pct
+				n.branch_cov_pct = cf.branch_pct
+				n.covering_suites = cf.suites.clone()
+				n.last_traced_ms = cf.last_hit_ms
+			}
 		}
 		g.files[path] = fg
 	}
@@ -272,27 +619,213 @@ pub fn apply_elf_and_receipts(mut g SolutionGraph) {
 	}
 }
 
-pub fn git_dirty_source_files(repo_root string) []string {
-	mut dirty := map[string]bool{}
-	res := os.exec(['git', '-C', repo_root, 'status', '--porcelain'])
-	if res.exit_code == 0 {
-		for line in res.output.split_into_lines() {
-			if line.len < 4 {
+fn is_tracked_dirty_source_path(p string) bool {
+	if p.len == 0 {
+		return false
+	}
+	for skip_pfx in ['build/', 'bin/', '.git/', '.v3cache/', '.reviews/'] {
+		if p.starts_with(skip_pfx) {
+			return false
+		}
+	}
+	if p.ends_with('.v') && p.starts_with('src/') {
+		return true
+	}
+	if p == 'web/admin.html' || p == 'web/admin.js' {
+		return true
+	}
+	return p.ends_with('.c') || p.ends_with('.h') || p.ends_with('.cu')
+		|| p.ends_with('.cuh') || p.ends_with('.sh')
+}
+
+// exec_bounded_stdout runs argv capturing stdout up to max_bytes. If stdout
+// exceeds max_bytes, the child process is terminated and an error is returned.
+fn exec_bounded_stdout(argv []string, max_bytes int) !(int, string) {
+	if argv.len == 0 || max_bytes <= 0 {
+		return error('invalid exec_bounded_stdout arguments')
+	}
+	mut p := os.new_process(argv[0])
+	if argv.len > 1 {
+		p.set_args(argv[1..])
+	}
+	p.set_redirect_stdio()
+	p.run()
+	mut buf := []u8{len: 8192}
+	mut out := []u8{}
+	fd := p.stdio_fd[1]
+	for {
+		n := C.read(fd, buf.data, u64(buf.len))
+		if n < 0 {
+			if C.errno == C.EINTR {
 				continue
 			}
-			mut p := line[3..].trim_space()
-			if p.contains(' -> ') {
-				p = p.all_after(' -> ').trim_space()
+			p.signal_kill()
+			p.wait()
+			p.close()
+			return error('stdout read failed (errno=${C.errno})')
+		}
+		if n == 0 {
+			break
+		}
+		if out.len + int(n) > max_bytes {
+			p.signal_kill()
+			p.wait()
+			p.close()
+			return error('stdout exceeded maxBuffer (${max_bytes} bytes)')
+		}
+		out << buf[..int(n)]
+	}
+	p.wait()
+	rc := p.code
+	p.close()
+	return rc, out.bytestr()
+}
+
+// probe_git_repo_state classifies repository state into fresh/dirty/stale/unknown
+// using porcelain=v2 with --end-of-options and a bounded stdout capture cap.
+pub fn probe_git_repo_state(repo_root string, max_bytes int) GitStatusProbe {
+	canon_root := os.real_path(repo_root)
+	if canon_root.len == 0 || !os.is_dir(canon_root) {
+		return GitStatusProbe{
+			state:  .unknown
+			detail: 'invalid repo_root: ${repo_root}'
+		}
+	}
+	cap := if max_bytes > 0 { max_bytes } else { max_git_stdout_bytes }
+	rc, raw_out := exec_bounded_stdout([
+		'/usr/bin/timeout',
+		'-k',
+		'2',
+		'15',
+		'/usr/bin/git',
+		'-C',
+		canon_root,
+		'status',
+		'--porcelain=v2',
+		'--branch',
+		'-z',
+		'-uall',
+		'--end-of-options',
+		'--',
+		'.',
+	], cap) or {
+		return GitStatusProbe{
+			state:  .unknown
+			detail: 'git status failed: ${err}'
+		}
+	}
+	if rc != 0 {
+		return GitStatusProbe{
+			state:  .unknown
+			detail: 'git status exited rc=${rc}'
+		}
+	}
+	mut dirty := map[string]bool{}
+	mut any_dirty := false
+	mut ahead := 0
+	mut behind := 0
+	records := raw_out.split('\x00')
+	mut i := 0
+	for i < records.len {
+		rec := records[i]
+		i++
+		if rec.len == 0 {
+			continue
+		}
+		if rec.starts_with('# branch.ab ') {
+			parts := rec.fields()
+			if parts.len >= 4 {
+				ahead = parts[2].trim_left('+').int()
+				behind = parts[3].trim_left('-').int()
 			}
-			if (p.ends_with('.v') && p.starts_with('src/')) || p == 'web/admin.html'
-				|| p == 'web/admin.js' {
+			continue
+		}
+		if rec.starts_with('# ') {
+			continue
+		}
+		if rec.starts_with('? ') {
+			any_dirty = true
+			p := rec[2..]
+			if is_tracked_dirty_source_path(p) {
 				dirty[p] = true
+			}
+			continue
+		}
+		if rec.starts_with('1 ') || rec.starts_with('u ') {
+			any_dirty = true
+			p := path_from_porcelain_v2(rec)
+			if is_tracked_dirty_source_path(p) {
+				dirty[p] = true
+			}
+			continue
+		}
+		if rec.starts_with('2 ') {
+			any_dirty = true
+			p := path_from_porcelain_v2(rec)
+			if is_tracked_dirty_source_path(p) {
+				dirty[p] = true
+			}
+			// Rename/copy emits extra origPath NUL token.
+			i++
+		}
+	}
+	mut dirty_files := dirty.keys()
+	dirty_files.sort()
+	stale_kind := if ahead > 0 && behind > 0 {
+		GitStaleKind.diverged
+	} else if behind > 0 {
+		GitStaleKind.behind
+	} else if ahead > 0 {
+		GitStaleKind.ahead
+	} else {
+		GitStaleKind.none
+	}
+	state := if any_dirty {
+		GitRepoState.dirty
+	} else if stale_kind != .none {
+		GitRepoState.stale
+	} else {
+		GitRepoState.fresh
+	}
+	return GitStatusProbe{
+		state:       state
+		stale_kind:  stale_kind
+		dirty_files: dirty_files
+		ahead:       ahead
+		behind:      behind
+		detail:      'ahead=${ahead} behind=${behind} dirty_tracked=${dirty_files.len}'
+	}
+}
+
+fn path_from_porcelain_v2(rec string) string {
+	// Ordinary: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (8 spaces before path)
+	// Rename:   `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>` (9 spaces before path)
+	// Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>` (10 spaces before path)
+	need_spaces := if rec.starts_with('2 ') {
+		9
+	} else if rec.starts_with('u ') {
+		10
+	} else {
+		8
+	}
+	mut seen := 0
+	for idx := 0; idx < rec.len; idx++ {
+		if rec[idx] == ` ` {
+			seen++
+			if seen == need_spaces {
+				return rec[idx + 1..]
 			}
 		}
 	}
-	mut out := dirty.keys()
-	out.sort()
-	return out
+	return ''
+}
+
+pub fn git_dirty_source_files(repo_root string) ![]string {
+	probe := probe_git_repo_state(repo_root, max_git_stdout_bytes)
+	if probe.state == .unknown {
+		return error('git_dirty_source_files: ${probe.detail}')
+	}
+	return probe.dirty_files
 }
 
 // build_or_update_graph performs an incremental (or forced full) AST graph build.
@@ -327,23 +860,35 @@ pub fn build_or_update_graph(repo_root string, prev ?SolutionGraph, force_full b
 	}
 	prev_files := if p := prev { p.files } else { map[string]FileGraph{} }
 
+	mut seen_flag_c := map[string]bool{}
 	for rel in files {
 		abs_path := os.join_path(repo_root, rel)
-		sha := file_sha256(abs_path)
+		mut read_ok := true
+		raw_bytes := os.read_bytes(abs_path) or {
+			read_ok = false
+			[]u8{}
+		}
+		raw_src := raw_bytes.bytestr()
+		if read_ok && rel.ends_with('.v') && raw_src.contains('#flag') {
+			index_flag_c_symbols_from_v(repo_root, raw_src, mut seen_flag_c, mut g.cpu_c_symbols)
+		}
+		sha := if read_ok { sha256.hexhash(raw_src) } else { '' }
 		if !force_full {
 			if cached := prev_files[rel] {
-				if cached.parse_ok && cached.sha256 == sha && sha.len > 0 {
+				if cached.parse_ok && cached.sha256 == sha && sha.len > 0
+					&& cached.api_sig_sha256.len > 0 {
 					g.files[rel] = cached
 					stats.cached_files++
 					continue
 				}
 			}
 		}
-		fg := if rel.ends_with('.v') {
+		mut fg := if rel.ends_with('.v') {
 			extract_file_ast(abs_path, rel, sha)
 		} else {
 			extract_ui_file(abs_path, rel, sha)
 		}
+		fg.api_sig_sha256 = compute_api_sig_sha256(rel, raw_src, sha, fg)
 		if !fg.parse_ok {
 			stats.failed_parses++
 		}

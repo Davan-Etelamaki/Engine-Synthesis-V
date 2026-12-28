@@ -7,10 +7,12 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-echo "[pre-commit] Running compliance scorecard, public hygiene, V check, contracts verify, and C check..."
+echo "[pre-commit] Running compliance scorecard, public hygiene, admin UI runtime gate, V check, tool unit tests, contracts verify, and C check..."
 bash scripts/check_compliance.sh
 bash scripts/check_public_hygiene.sh
+bash scripts/gates/admin_ui_runtime_gate.sh
 v -path "src:@vlib:@vmodules" -d cuda -check src
-v -path "src:@vlib:@vmodules" verify src/contracts
+v -path "src:@vlib:@vmodules" verify src/contracts/contracts.v
+v test tools/cuda_inspect tools/proc_bench
 make check-c
 echo "[pre-commit] ALL GATES GREEN"

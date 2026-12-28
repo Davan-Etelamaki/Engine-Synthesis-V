@@ -9,23 +9,34 @@ import sync
 @[heap]
 pub struct CrossGrammarMaskCache {
 pub mut:
-	mu             sync.Mutex
-	entries        map[string][]u32
-	entry_sources  map[string]string
-	order          []string
-	max_entries    int = 512
-	hits           u64
-	misses         u64
-	collisions     u64
+	mu            sync.Mutex
+	entries       map[string][]u32
+	entry_sources map[string]string
+	order         []string
+	max_entries   int = 512
+	gen_cache     GenerationalTokenCache
+	has_gen_cache bool
+	hits          u64
+	misses        u64
+	collisions    u64
 }
 
 fn new_cross_grammar_mask_cache(max_entries int) &CrossGrammarMaskCache {
 	cap := if max_entries > 0 { max_entries } else { 512 }
+	mut has_gen := false
+	mut gen := GenerationalTokenCache{}
+	if budget := derive_generational_cache_budget(u64(cap) * 128, 64) {
+		gen = new_generational_token_cache(budget)
+		_ = gen.seed('__empty__', []u32{})
+		has_gen = true
+	}
 	return &CrossGrammarMaskCache{
 		entries:       map[string][]u32{}
 		entry_sources: map[string]string{}
 		order:         []string{cap: cap}
 		max_entries:   cap
+		gen_cache:     gen
+		has_gen_cache: has_gen
 	}
 }
 
@@ -194,7 +205,8 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 		ctrl.active_suffix[ctrl.suffix_consumed..]
 	}
 	sub := if f.enum_values.len > 0 {
-		'enum:${hash_enum_values(f.enum_values)}:${ctrl.value_buf.trim_left(' \t\r\n')}'
+		uk := compose_union_cache_key(f.enum_values)
+		'enum:${hash_enum_values(f.enum_values)}:${uk.len}:${ctrl.value_buf.trim_left(' \t\r\n')}'
 	} else {
 		match f.field_type {
 			'integer' { number_substate_tag(ctrl.value_buf, false) }
@@ -215,7 +227,8 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 	} else {
 		''
 	}
-	return 'json:${f.field_type}:n${null_tag}:s${in_str}:e${esc}:st${started}:d${ctrl.value_depth}:m${more_tag}:o${opt_tag}:sfx=${rem_sfx}:sub=${sub}${constraints}:v=${vocab_sig}'
+	base_key := 'json:${f.field_type}:n${null_tag}:s${in_str}:e${esc}:st${started}:d${ctrl.value_depth}:m${more_tag}:o${opt_tag}:sfx=${rem_sfx}:sub=${sub}${constraints}:v=${vocab_sig}'
+	return compose_sequence_cache_key([base_key])
 }
 
 // compile_active_mask_words_cached_sig computes or fetches the cached active grammar
@@ -335,8 +348,26 @@ pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &Tokeni
 		return []u32{}
 	}
 	if trie != unsafe { nil } && trie.nodes.len > 0 {
+		forced_key := compose_sequence_cache_key(['gbnf_forced', '${grammar_sig:016x}',
+			gbnf_state_exact_key(st), '${vocab_sig:016x}'])
+		mut cache_f := unsafe { global_mask_cache() }
+		if forced_key.len > 0 && cache_f.has_gen_cache {
+			cache_f.mu.@lock()
+			cached_f := cache_f.gen_cache.get(forced_key)
+			cache_f.mu.unlock()
+			if cf := cached_f {
+				if cf.len == 1 && int(cf[0]) < vocab_strs.len {
+					return single_token_bitmask_words(vocab_strs.len, int(cf[0]))
+				}
+			}
+		}
 		forced := trie.forced_tokens_gbnf(g, st, 1)
 		if forced.len == 1 && forced[0] >= 0 && forced[0] < vocab_strs.len {
+			if forced_key.len > 0 && cache_f.has_gen_cache {
+				cache_f.mu.@lock()
+				_ = cache_f.gen_cache.put(forced_key, [u32(forced[0])])
+				cache_f.mu.unlock()
+			}
 			return single_token_bitmask_words(vocab_strs.len, forced[0])
 		}
 	}
@@ -349,7 +380,7 @@ pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &Tokeni
 	}
 	words := if trie != unsafe { nil } && trie.nodes.len > 0 {
 		m, _ := trie.compile_gbnf_mask_trie(g, st)
-		m.words
+		m.as_u32_words()
 	} else {
 		g.build_allowed_bitmask(st, vocab_strs)
 	}
@@ -397,10 +428,35 @@ pub mut:
 	suppress_close_tag string
 	suppress_closed    bool
 	in_tool_call       bool
+	open_matcher       AhoCorasickMatcher
+	has_open_matcher   bool
+	fence_tracker      CodeFenceTracker
+}
+
+fn (mut d TagDispatcher) rebuild_open_matcher() {
+	mut pats := []AddedTokenPattern{cap: d.rules.len}
+	for i, r in d.rules {
+		if r.open_tag.len > 0 {
+			pats << AddedTokenPattern{
+				text:     r.open_tag
+				token_id: u32(i)
+			}
+		}
+	}
+	if pats.len == 0 {
+		d.has_open_matcher = false
+		return
+	}
+	if m := new_aho_corasick_matcher(pats) {
+		d.open_matcher = m
+		d.has_open_matcher = true
+	} else {
+		d.has_open_matcher = false
+	}
 }
 
 pub fn new_default_tag_dispatcher() TagDispatcher {
-	return TagDispatcher{
+	mut d := TagDispatcher{
 		rules: [
 			TagDispatchRule{
 				open_tag:  '<think>'
@@ -430,6 +486,8 @@ pub fn new_default_tag_dispatcher() TagDispatcher {
 			},
 		]
 	}
+	d.rebuild_open_matcher()
+	return d
 }
 
 const max_tag_dispatch_rules = 256
@@ -439,6 +497,7 @@ pub fn (mut d TagDispatcher) add_rule(rule TagDispatchRule) {
 		d.rules.delete(0)
 	}
 	d.rules << rule
+	d.rebuild_open_matcher()
 }
 
 pub fn (mut d TagDispatcher) set_suppressed(enabled bool, close_tag string) {
@@ -451,6 +510,7 @@ pub fn (mut d TagDispatcher) set_suppressed(enabled bool, close_tag string) {
 
 pub fn (mut d TagDispatcher) reset_buffer() {
 	d.watch_buf = ''
+	d.fence_tracker = CodeFenceTracker{}
 }
 
 fn find_delimited_tag_trigger(buf string, open_tag string, close_tag string, templates map[string]ResponseTemplate) (string, int, int) {
@@ -474,6 +534,12 @@ fn find_delimited_tag_trigger(buf string, open_tag string, close_tag string, tem
 // a registered tag rule triggers a grammar switch.
 pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTemplate) TagDispatchEvent {
 	if delta.len == 0 {
+		return TagDispatchEvent{}
+	}
+	was_in_fence := d.fence_tracker.in_code_block
+	now_in_fence := d.fence_tracker.step(delta)
+	if was_in_fence || now_in_fence {
+		// Suppress tag/directive dispatch while inside triple-backtick markdown fences.
 		return TagDispatchEvent{}
 	}
 	d.watch_buf += delta
@@ -501,14 +567,30 @@ pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTem
 		}
 		mut best_open := -1
 		mut best_rule := TagDispatchRule{}
-		for rule in d.rules {
-			if rule.action != .suppress_until_close || rule.open_tag.len == 0 {
-				continue
+		if d.has_open_matcher {
+			matches := d.open_matcher.find_all_leftmost_longest(d.watch_buf)
+			for m in matches {
+				ridx := int(m.token_id)
+				if ridx >= 0 && ridx < d.rules.len {
+					rule := d.rules[ridx]
+					if rule.action == .suppress_until_close {
+						if best_open < 0 || m.start < best_open {
+							best_open = m.start
+							best_rule = rule
+						}
+					}
+				}
 			}
-			if open_idx := d.watch_buf.index(rule.open_tag) {
-				if best_open < 0 || open_idx < best_open {
-					best_open = open_idx
-					best_rule = rule
+		} else {
+			for rule in d.rules {
+				if rule.action != .suppress_until_close || rule.open_tag.len == 0 {
+					continue
+				}
+				if open_idx := d.watch_buf.index(rule.open_tag) {
+					if best_open < 0 || open_idx < best_open {
+						best_open = open_idx
+						best_rule = rule
+					}
 				}
 			}
 		}

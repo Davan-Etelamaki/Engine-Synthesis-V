@@ -21,7 +21,6 @@ fn helper_sched_default_forward(inp ForwardVerifyInput) !ForwardVerifyOutput {
 	}
 }
 
-
 // Adversarial Suite 4: KV Pool Exhaustion & Backpressure, Mid-Prefill/Decode/Verify
 // Cancellation, Radix Prefix Eviction Under Active Pinned Pages, and Branching /
 // admission_bridge.v / stream.v Edge Cases.
@@ -45,9 +44,9 @@ mut:
 
 struct VerifyProbe {
 mut:
-	calls          int
-	saw_draft      bool
-	step_n         int
+	calls     int
+	saw_draft bool
+	step_n    int
 }
 
 fn adv_watchdog(budget_ms i64, desc string, f &AdvWatchdogFlag) {
@@ -137,7 +136,7 @@ fn make_distinct_prompt(seed u32, length int) []u32 {
 // Submit 20 concurrent requests into a tiny 16-page KV pool -> assert ALL 20
 // eventually admit & complete with 0 deadlocks, 0 negative free pages, and
 // 100% pages returned (free_pages == 16) after drain.
-fn run_kv_pool_exhaustion_mode(mode SchedMode) {
+fn run_kv_pool_exhaustion_mode(mode SchedMode) int {
 	pool_pages := 16
 	page_size := 16
 	num_reqs := 20
@@ -215,11 +214,12 @@ fn run_kv_pool_exhaustion_mode(mode SchedMode) {
 	assert final_snap.active == 0, 'expected 0 active jobs after drain, got ${final_snap.active}'
 	assert final_snap.free_pages == pool_pages, 'expected free_pages == ${pool_pages}, got ${final_snap.free_pages}'
 	assert final_snap.gdn_free == initial_gdn_slots, 'GDN slot leak: got ${final_snap.gdn_free}/${initial_gdn_slots}'
+	return ok_count
 }
 
 fn test_adversarial_kv_pool_exhaustion_20_concurrent_requests() {
-	run_kv_pool_exhaustion_mode(.serial)
-	run_kv_pool_exhaustion_mode(.continuous)
+	assert run_kv_pool_exhaustion_mode(.serial) == 20
+	assert run_kv_pool_exhaustion_mode(.continuous) == 20
 }
 
 // ============================================================================
@@ -796,12 +796,12 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 
 		// Oversize prompt: 9 pages (144 tokens) > 8-page pool -> immediate rejection!
 		mut rejected := false
-		_ = o.submit(SubmitReq{
+		_ = o.submit_ack(SubmitReq{
 			prompt_tokens:  make_distinct_prompt(30, 144)
 			max_new_tokens: 4
 		}) or {
 			rejected = true
-			chan StepOutput{}
+			OwnerSubmitAck{}
 		}
 		assert rejected, 'oversize prompt exceeding total KV pool must be rejected immediately'
 
@@ -819,11 +819,12 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		// Adversarial: prompt fits (2 pages = 32 tokens), reserved_pages=0 (omitted),
 		// max_new_tokens=200 (so worst_case_pages(32, 200, 0, 16) = 16 > pool_pages=8)!
 		// In serial mode this must NOT deadlock — it must admit and stop cleanly at pool capacity.
-		ch_big := o.submit(SubmitReq{
+		ack_big := o.submit_ack(SubmitReq{
 			prompt_tokens:  make_distinct_prompt(32, 32)
 			max_new_tokens: 200
 			reserved_pages: 0
 		}) or { panic('valid prompt with large max_new_tokens was unexpectedly rejected: ${err}') }
+		ch_big := ack_big.ch
 
 		mut big_finished := false
 		mut big_closed := false
@@ -839,10 +840,11 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		assert big_finished && big_closed, 'large max_new_tokens with reserved_pages=0 failed to finish cleanly'
 
 		// Verify loop is still alive and returns 100% of KV pages.
-		ch_ok := o.submit(SubmitReq{
+		ack_ok := o.submit_ack(SubmitReq{
 			prompt_tokens:  make_distinct_prompt(33, 16)
 			max_new_tokens: 4
 		}) or { panic('post-oversize normal submit failed: ${err}') }
+		ch_ok := ack_ok.ch
 		mut ok_toks := 0
 		for {
 			fr := <-ch_ok or { break }
@@ -951,18 +953,20 @@ fn test_adversarial_branching_bridge_and_stream_edge_cases() {
 		go adv_watchdog(10000, 'stalled consumer backpressure', wf)
 
 		// Submit a stalled consumer job (300 tokens > channel cap 256) and NEVER read from ch_stalled.
-		ch_stalled := o.submit(SubmitReq{
+		ack_stalled := o.submit_ack(SubmitReq{
 			prompt_tokens:  make_distinct_prompt(40, 16)
 			max_new_tokens: 300
 			reserved_pages: 4
 		}) or { panic('stalled submit failed: ${err}') }
+		ch_stalled := ack_stalled.ch
 
 		// Concurrently submit a healthy job that drains normally — owner loop must NOT wedge!
-		ch_healthy := o.submit(SubmitReq{
+		ack_healthy := o.submit_ack(SubmitReq{
 			prompt_tokens:  make_distinct_prompt(41, 16)
 			max_new_tokens: 10
 			reserved_pages: 2
 		}) or { panic('healthy submit failed: ${err}') }
+		ch_healthy := ack_healthy.ch
 
 		mut healthy_toks := 0
 		mut healthy_fin := false

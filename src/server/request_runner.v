@@ -1,6 +1,7 @@
 module server
 
 import cognition
+import kv
 import scheduler
 import time
 
@@ -175,6 +176,85 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 	mut fs_ref := h.fwd_state
 	mut sched_seed_ref := h.sched
 	dm_seed := extras.decode_mode
+	req_grammar_hash := if extras.grammar_src.len > 0 {
+		fnv1a_u64(extras.grammar_src)
+	} else {
+		u64(0)
+	}
+	req_model_fp_hash := h.namespace_hash
+	mut req_stop_hash := u64(0xcbf29ce484222325)
+	for sid in stop_ids {
+		req_stop_hash = (req_stop_hash ^ u64(sid)) * 0x100000001b3
+	}
+	resp_cache_params := kv.GreedyResponseParams{
+		temperature:     params.temperature
+		top_p:           params.top_p
+		top_k:           params.top_k
+		min_p:           params.min_p
+		rep_penalty:     params.repetition_penalty
+		freq_penalty:    params.frequency_penalty
+		pres_penalty:    params.presence_penalty
+		max_tokens:      budget.effective_max_output
+		seed:            if params.seed >= 0 { i64(params.seed) } else { i64(0) }
+		grammar_hash:    req_grammar_hash
+		model_fp_hash:   req_model_fp_hash
+		stop_words_hash: req_stop_hash
+		enable_thinking: loop_dec.enable_thinking
+		loop_passes:     loop_dec.passes
+	}
+	can_use_resp_cache := h.opts.infer_fn == none && h.pt != unsafe { nil }
+		&& h.pt.response_cache.capacity > 0 && kv.is_deterministic_greedy(resp_cache_params)
+		&& tools_json.len == 0 && response_format_json.len == 0 && extras.image_spans.len == 0
+		&& !extras.want_logprobs && extras.prompt_logprobs_n == 0 && extras.logit_bias.len == 0
+		&& extras.candidate_token_ids.len == 0 && extras.weight_edits.len == 0
+		&& !extras.guest_request && extras.n_branches <= 1 && extras.best_of <= 1
+		&& extras.min_tokens <= 0 && !extras.is_decision_only && !extras.is_extraction
+		&& !bypass_mm_cache && prompt_ids.len > 0
+	mut resp_cache_out_toks := []u32{}
+	if can_use_resp_cache {
+		mut rc_hit := false
+		mut rc_entry := kv.ResponseCacheEntry{}
+		if via_owner {
+			mut pt_rc := h.pt
+			mut hit_flag_ptr := &rc_hit
+			mut entry_ptr := &rc_entry
+			h.owner.run_barrier(fn [mut pt_rc, prompt_ids, resp_cache_params, mut hit_flag_ptr, mut entry_ptr] () {
+				if e := pt_rc.response_cache.get(prompt_ids, &resp_cache_params) {
+					unsafe {
+						*hit_flag_ptr = true
+						*entry_ptr = e
+					}
+				}
+			})
+		} else {
+			h.mu.@lock()
+			if e := h.pt.response_cache.get(prompt_ids, &resp_cache_params) {
+				rc_hit = true
+				rc_entry = e
+			}
+			h.mu.unlock()
+		}
+		if rc_hit {
+			if on_start(prompt_ids.len) {
+				if rc_entry.output_tokens.len > 0 {
+					decoded := if tk := h.tok { tk.decode(rc_entry.output_tokens) } else { '' }
+					if decoded.len > 0 {
+						_ = on_delta(cognition.StreamDelta{
+							content: decoded
+						})
+					}
+				}
+			}
+			total_ms_hit := f64(time.sys_mono_now() - t_start) / 1e6
+			h.fwd_state.mu.@lock()
+			cap.timings = build_request_timings(prompt_ids.len, prompt_ids.len, total_ms_hit,
+				rc_entry.output_tokens.len, 0.0, total_ms_hit, total_ms_hit)
+			h.fwd_state.mu.unlock()
+			h.record_recent_request(prompt_ids.len, rc_entry.output_tokens.len, total_ms_hit, 0.0,
+				rc_entry.finish_reason)
+			return prompt_ids.len, rc_entry.output_tokens.len, 0, 0, rc_entry.finish_reason, esv_step, '', prompt_ids.len
+		}
+	}
 	req := scheduler.SubmitReq{
 		prompt_tokens:        prompt_ids
 		radix_tokens:         radix_tokens
@@ -195,6 +275,8 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 		max_context_tokens:   budget.max_context_tokens
 		disable_prefix_cache: extras.weight_edits.len > 0 || bypass_mm_cache
 		checkpoint_positions: extras.checkpoint_positions.clone()
+		grammar_hash:         req_grammar_hash
+		model_fp_hash:        req_model_fp_hash
 		on_seed:              if via_owner {
 			fn [mut fs_ref, mut sched_seed_ref, dm_seed, seed_state] (jid int) {
 				if sched_seed_ref != unsafe { nil } {
@@ -475,7 +557,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 					if !write_ok {
 						break
 					}
-					if has_tpl {
+					if has_tpl && !has_gbnf {
 						stream_tok_history << h.encode_prompt(clipped)
 						ff, ff_toks := h.advance_template_fast_forward(mut tpl_ctrl, clipped)
 						if ff.len > 0 {
@@ -487,14 +569,17 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 							} else {
 								fallback_tok_cnt += ff_toks.len
 							}
-							ff_deltas := parser.feed(ff)
-							for fd in ff_deltas {
-								if _ := fd.tool_call {
-									has_tools = true
-								}
-								if !on_delta(fd) {
-									write_ok = false
-									break
+							ff_clipped := clipper.feed(ff)
+							if ff_clipped.len > 0 {
+								ff_deltas := parser.feed(ff_clipped)
+								for fd in ff_deltas {
+									if _ := fd.tool_call {
+										has_tools = true
+									}
+									if !on_delta(fd) {
+										write_ok = false
+										break
+									}
 								}
 							}
 							if !write_ok {
@@ -715,6 +800,13 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 				break
 			}
 			emitted_cnt += frame.new_tokens.len
+			if can_use_resp_cache && frame.new_tokens.len > 0 {
+				for nt in frame.new_tokens {
+					if nt !in stop_ids {
+						resp_cache_out_toks << nt
+					}
+				}
+			}
 			acc_sum += frame.accepted_drafts
 			prop_sum += frame.proposed_drafts
 			if first_tok_seen && emitted_cnt > last_live_emitted {
@@ -795,8 +887,9 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 				}
 			}
 		}
-		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
-			eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected')
+		detok_mgr.discard(detok_uid)
+		if vocab_for_detok.len > 0 && detok_mgr.active_count() != 0 {
+			eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected active=${detok_mgr.active_count()}')
 		}
 	} else if has_sched_fwd && job_id >= 0 && write_ok {
 		if prefill_err.len > 0 {
@@ -829,6 +922,9 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 					if nt !in stop_ids {
 						filtered << nt
 					}
+				}
+				if can_use_resp_cache && filtered.len > 0 {
+					resp_cache_out_toks << filtered
 				}
 				step_o := scheduler.StepOutput{
 					job_id:          o.job_id
@@ -919,6 +1015,9 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 							if nt !in stop_ids {
 								filtered << nt
 							}
+						}
+						if can_use_resp_cache && filtered.len > 0 {
+							resp_cache_out_toks << filtered
 						}
 						step_o := scheduler.StepOutput{
 							job_id:          o.job_id
@@ -1035,8 +1134,9 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 					}
 				}
 			}
-			if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
-				eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected')
+			detok_mgr.discard(detok_uid)
+			if vocab_for_detok.len > 0 && detok_mgr.active_count() != 0 {
+				eprintln('[engine-synthesis] job=${job_id} stream detokenize state leak detected active=${detok_mgr.active_count()}')
 			}
 		}
 	}
@@ -1148,6 +1248,23 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params &co
 	if job_id >= 0 {
 		h.register_pinned_sys_pages(job_id, prompt_ids, extras)
 		h.capture_draft_window_for_job(job_id, prompt_ids, ps)
+	}
+	if can_use_resp_cache && write_ok && (finish_reason == 'stop' || finish_reason == 'length') {
+		if resp_cache_out_toks.len > 0 {
+			cached_out := resp_cache_out_toks.clone()
+			if via_owner {
+				mut pt_rc := h.pt
+				h.owner.run_barrier(fn [mut pt_rc, prompt_ids, resp_cache_params, cached_out, finish_reason] () {
+					_ = pt_rc.response_cache.put(prompt_ids, &resp_cache_params, cached_out,
+						finish_reason)
+				})
+			} else {
+				h.mu.@lock()
+				_ = h.pt.response_cache.put(prompt_ids, &resp_cache_params, cached_out,
+					finish_reason)
+				h.mu.unlock()
+			}
+		}
 	}
 	return prompt_ids.len, comp_toks, acc_sum, rejected, finish_reason, esv_step, matched_stop, cached_prefix
 }

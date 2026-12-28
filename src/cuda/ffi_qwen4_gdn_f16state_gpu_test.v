@@ -334,8 +334,7 @@ fn test_wave219a_gdn_v2_f16state_fused_norm_had_bsz_1_4_8() {
 		// Capture and replay 10 times via CUDA graph (staged_mode=1 reads base, writes stage).
 		assert stream_begin_capture(stream) == 0
 		rc := unsafe {
-			gdn_step_v2_f16state_fused_norm_had(
-				d_qkv, d_conv_w, d_conv_b,
+			gdn_step_v2_f16state_fused_norm_had(d_qkv, d_conv_w, d_conv_b,
 				d_base_conv, d_base_ssm,
 				d_stage_conv, d_stage_ssm,
 				d_a_proj, d_b_proj, d_a_log, d_dt_bias,
@@ -345,8 +344,7 @@ fn test_wave219a_gdn_v2_f16state_fused_norm_had_bsz_1_4_8() {
 				bsz, 1,
 				num_k_heads, head_k_dim, num_v_heads, head_v_dim,
 				num_gdn_layers, slots, group_factor, layer_idx, 1,
-				stream
-			)
+				stream)
 		}
 		assert rc == 0, 'gdn_step_v2_f16state_fused_norm_had failed with rc=${rc}'
 		mut gr := Graph(unsafe { nil })
@@ -759,8 +757,7 @@ fn test_wave221b_gdn_v2_f16state_ckpt_fused_norm_had_seqlen_2_4_8() {
 		// Capture and replay 10 times via CUDA graph (staged_mode=1 reads base, writes stage checkpoints).
 		assert stream_begin_capture(stream) == 0
 		rc := unsafe {
-			gdn_step_v2_f16state_ckpt_fused_norm_had(
-				d_qkv, d_conv_w, d_conv_b,
+			gdn_step_v2_f16state_ckpt_fused_norm_had(d_qkv, d_conv_w, d_conv_b,
 				d_base_conv, d_base_ssm,
 				d_stage_conv, d_stage_ssm,
 				d_a_proj, d_b_proj, d_a_log, d_dt_bias,
@@ -771,8 +768,7 @@ fn test_wave221b_gdn_v2_f16state_ckpt_fused_norm_had_seqlen_2_4_8() {
 				num_k_heads, head_k_dim, num_v_heads, head_v_dim,
 				num_gdn_layers, slots, group_factor, layer_idx, 1,
 				step_conv_stride, step_ssm_stride,
-				stream
-			)
+				stream)
 		}
 		assert rc == 0, 'gdn_step_v2_f16state_ckpt_fused_norm_had failed with rc=${rc}'
 		mut gr := Graph(unsafe { nil })

@@ -13,8 +13,7 @@ import time
 // ---- Module-level state for P1 Cache, Compaction & Multi-Key Tenant Quotas ----
 
 fn init_ephemeral_cache_global() &kv.EphemeralRunCache {
-	mut cache := kv.new_ephemeral_run_cache(u64(64) * 1024 * 1024, 300)
-	return &cache
+	return kv.new_ephemeral_run_cache(u64(64) * 1024 * 1024, 300)
 }
 
 const global_ephemeral_cache = init_ephemeral_cache_global()
@@ -80,7 +79,7 @@ fn (mut r EphemeralRunOwnerRegistry) prune_locked(now_ns i64) {
 	for r.owners.len > ephemeral_owner_max_entries {
 		if r.order.len > 0 {
 			oldest := r.order[0]
-			r.order = r.order[1..].clone()
+			r.order.delete(0)
 			r.owners.delete(oldest)
 		} else {
 			mut ks := r.owners.keys()
@@ -120,7 +119,7 @@ fn (mut r EphemeralRunOwnerRegistry) claim_owner_at(rid string, caller_owner str
 	for r.owners.len >= ephemeral_owner_max_entries {
 		if r.order.len > 0 {
 			oldest := r.order[0]
-			r.order = r.order[1..].clone()
+			r.order.delete(0)
 			r.owners.delete(oldest)
 		} else {
 			mut ks := r.owners.keys()
@@ -535,7 +534,9 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 		for msg in res.messages {
 			out_msgs << '{"role":${jstr(msg.role)},"content":${jstr(msg.content)},"reasoning_content":${jstr(msg.reasoning_content)},"tokens":${msg.tokens}}'
 		}
-		body := '{"ok":true,"strategy":"210k_stale_reasoning","compacted":${res.compacted},"applied_watermark":${res.applied_watermark},"first_user_idx":${res.first_user_idx},"preserved_prefix_msgs":${res.preserved_prefix_msgs},"compacted_reasoning_cnt":${res.compacted_reasoning_cnt},"truncated_tool_cnt":${res.truncated_tool_cnt},"saved_chars":${res.saved_chars},"estimated_tokens_before":${res.estimated_tokens_before},"estimated_tokens_after":${res.estimated_tokens_after},"kv_prefix_retention_pct":${res.kv_prefix_retention_pct:.2f},"chars_per_token":${live_cpt:.4f},"unclosed_tool_calls":${unclosed_tc},"reason":${jstr(res.reason)},"messages":[${out_msgs.join(',')}]}'
+		cal_entries := cal.len()
+		wm_entries := wmt.len()
+		body := '{"ok":true,"strategy":"210k_stale_reasoning","compacted":${res.compacted},"applied_watermark":${res.applied_watermark},"first_user_idx":${res.first_user_idx},"preserved_prefix_msgs":${res.preserved_prefix_msgs},"compacted_reasoning_cnt":${res.compacted_reasoning_cnt},"truncated_tool_cnt":${res.truncated_tool_cnt},"saved_chars":${res.saved_chars},"estimated_tokens_before":${res.estimated_tokens_before},"estimated_tokens_after":${res.estimated_tokens_after},"kv_prefix_retention_pct":${res.kv_prefix_retention_pct:.2f},"chars_per_token":${live_cpt:.4f},"calibration_entries":${cal_entries},"watermark_entries":${wm_entries},"unclosed_tool_calls":${unclosed_tc},"reason":${jstr(res.reason)},"messages":[${out_msgs.join(',')}]}'
 		return json_resp(.ok, body)
 	}
 	mut turns := []kv.CompactionTurn{cap: raw_msgs.len}
@@ -820,6 +821,8 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	if h.branch_memo != unsafe { nil } {
 		h.branch_memo.clear()
 	}
+	mut gm_cache := unsafe { cognition.global_mask_cache() }
+	gm_cache.clear()
 	mut cleared_ram := 0
 	mut cleared_radix := 0
 	mut preserved_sys := 0
@@ -831,6 +834,7 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 
 	h.run_serialized(fn [mut sched_ref, mut pt_ref, include_pinned, mut cr_ptr, mut cx_ptr, mut ps_ptr] () {
 		ram_cnt := pt_ref.clear_ram_and_host_kv()
+		pt_ref.response_cache = kv.new_response_cache(pt_ref.response_cache.capacity)
 		for pi := 0; pi < pt_ref.pages.len; pi++ {
 			pt_ref.pages[pi].offloaded_to_ram = false
 		}
@@ -930,6 +934,15 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 			if existing_owner.len > 0 && !h.caller_can_access_response(req, existing_owner) {
 				return err_resp(.not_found, 'Run `${rid}` not found', 'run_not_found')
 			}
+			secret_hdr := header_get_custom_any(req.header, ['x-es-client-secret', 'X-Es-Client-Secret'])
+			if secret_hdr.len > 0 {
+				tenant_salt := header_get_custom_any(req.header, ['x-es-tenant-salt', 'X-Es-Tenant-Salt',
+					'x-es-cache-salt', 'X-Es-Cache-Salt'])
+				pt := eph.get_at(rid, secret_hdr.bytes(), tenant_salt, now_ns) or {
+					return err_resp(.not_found, err.msg(), 'ephemeral_get_failed')
+				}
+				return json_resp(.ok, '{"ok":true,"run_id":${jstr(rid)},"payload":${jstr(pt.bytestr())}}')
+			}
 			fenced := eph.is_run_fenced(rid)
 			st := eph.stats()
 			return json_resp(.ok, '{"run_id":${jstr(rid)},"fenced":${fenced},"active_entries":${st.entries},"used_bytes":${st.used_bytes}}')
@@ -952,7 +965,10 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 			tenant_salt := (m['tenant_salt'] or { json2.Any('') }).str()
 			ttl_sec := (m['ttl_sec'] or { json2.Any(300) }).int()
 			zdr_no_store := (m['zdr_no_store'] or { json2.Any(false) }).bool()
-			caller_owner := request_owner_key_hash(req)
+			caller_owner := h.request_owner_principal_hash(req)
+			if caller_owner.len == 0 {
+				return err_resp(.unauthorized, 'Authenticated owner principal required for ephemeral cache PUT', 'owner_required')
+			}
 			cur_owner, claimed_owner := owner_reg.claim_owner_at(rid, caller_owner, ttl_sec,
 				now_ns)
 			if cur_owner.len > 0 && !claimed_owner && !h.caller_can_access_response(req, cur_owner) {
@@ -1165,9 +1181,13 @@ pub fn (mut h Handler) handle_replica_identity_v2(req http.Request) http.Respons
 // - /ping: Phase 1 liveness & prefill_ready probe (returns 200 as soon as HTTP/scheduler is alive).
 // - /health: Phase 2 readiness probe checking both prefill_ready and decode_ready (503 if not ready).
 pub fn (h &Handler) compute_readiness_phases() (bool, bool) {
+	if image_engine_is_active() {
+		return true, true
+	}
 	prefill_ready := h.pt != unsafe { nil } && h.sched != unsafe { nil }
 	has_backend := h.opts.model != unsafe { nil } || h.opts.forward_fn != none || h.opts.infer_fn != none || h.opts.dry_run
-	decode_ready := prefill_ready && has_backend && h.pt.pages.len > 0
+	is_embed_only := has_backend && h.opts.model != unsafe { nil } && h.opts.model.active_arch.family == .embedding_gemma2
+	decode_ready := prefill_ready && has_backend && (h.pt.pages.len > 0 || is_embed_only)
 	return prefill_ready, decode_ready
 }
 

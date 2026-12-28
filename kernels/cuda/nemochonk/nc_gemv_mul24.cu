@@ -181,7 +181,7 @@ void nc_gemv_exl3_mul24_decode_f16_kernel(
     int kb_end = (sk + 1) * kb_per_sk;
     if (kb_end > total_kb) kb_end = total_kb;
 
-    alignas(16) __shared__ float sh_x[4][128];
+    alignas(16) __shared__ float sh_x[4][132]; // +4 pad (16B aligned) avoids bank conflicts
     alignas(16) __shared__ uint32_t sh_tile[4][TILE_U32];
     __shared__ int sh_is_last;
 

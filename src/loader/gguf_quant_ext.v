@@ -966,3 +966,97 @@ pub fn pack_mxfp8_ue8m0_to_fp8_e4m3(mxfp8_vals []u8, ue8m0_exps []u8, block_size
 		scales:        scales
 	}
 }
+
+// --- .espack Tensor Archive & Load-Time Codec Pipeline ---
+
+const espack_rans_table_bytes = 4 + 256 * 4
+
+// encode_espack_rans256_archive packs a byte symbol stream into a CRC32C-checked
+// .espack archive with quant=rans_256, embedding the 256-bin frequency table.
+pub fn encode_espack_rans256_archive(arch string, syms []u8) ![]u8 {
+	if syms.len == 0 {
+		return error('encode_espack_rans256_archive requires non-empty input')
+	}
+	mut freq := [256]u32{}
+	for s in syms {
+		freq[int(s)]++
+	}
+	bitstream := rans256_encode_symbols(syms, freq)!
+	payload_len := u64(espack_rans_table_bytes + bitstream.len)
+	hdr := encode_espack_header(EspackHeader{
+		version:       1
+		arch:          arch
+		quant:         .rans_256
+		tensor_count:  1
+		payload_bytes: payload_len
+	})
+	mut out := []u8{cap: hdr.len + int(payload_len)}
+	out << hdr
+	q4bin_put_u32(mut out, u32(syms.len))
+	for i := 0; i < 256; i++ {
+		q4bin_put_u32(mut out, freq[i])
+	}
+	out << bitstream
+	return out
+}
+
+// decode_espack_rans256_archive parses a .espack rans_256 archive, validates
+// header CRC32C and payload bounds, and decodes the exact original symbols.
+pub fn decode_espack_rans256_archive(archive []u8) !(EspackHeader, []u8) {
+	hdr := parse_espack_header(archive)!
+	if hdr.quant != .rans_256 {
+		return error('expected .espack quant=rans_256, got ${hdr.quant}')
+	}
+	hdr_len := 36 + hdr.arch.len
+	if archive.len < hdr_len + espack_rans_table_bytes {
+		return error('.espack rans_256 payload truncated: ${archive.len - hdr_len} < ${espack_rans_table_bytes}')
+	}
+	actual_payload := u64(archive.len - hdr_len)
+	if actual_payload != hdr.payload_bytes {
+		return error('.espack rans_256 payload size mismatch: header=${hdr.payload_bytes} actual=${actual_payload}')
+	}
+	sym_count := int(rd_u32_le(archive, hdr_len))
+	if sym_count <= 0 {
+		return error('.espack rans_256 invalid symbol count: ${sym_count}')
+	}
+	mut freq := [256]u32{}
+	for i := 0; i < 256; i++ {
+		freq[i] = rd_u32_le(archive, hdr_len + 4 + i * 4)
+	}
+	bitstream := archive[hdr_len + espack_rans_table_bytes..]
+	syms := rans256_decode_symbols(bitstream, freq, sym_count)!
+	return hdr, syms
+}
+
+// encode_espack_f32_to_nvfp4 optionally applies orthogonal Prism Hadamard
+// rotation, rounds FP32 weights to BF16, and packs into NVFP4 E2M1 blocks.
+pub fn encode_espack_f32_to_nvfp4(weights []f32, group_size int, apply_hadamard bool) !PackedWeightBlock {
+	if weights.len == 0 {
+		return error('encode_espack_f32_to_nvfp4 requires non-empty weights')
+	}
+	prepared := if apply_hadamard { prism_hadamard_rotate(weights)! } else { weights }
+	mut bf16 := []u16{len: prepared.len}
+	for i, v in prepared {
+		bf16[i] = f32_to_bf16(v)
+	}
+	return pack_bf16_to_nvfp4(bf16, group_size)
+}
+
+// decode_espack_nvfp4_to_f32 dequantizes an NVFP4 PackedWeightBlock back to FP32,
+// optionally applying the inverse (self-inverse) orthogonal Prism Hadamard rotation.
+pub fn decode_espack_nvfp4_to_f32(blk PackedWeightBlock, inverse_hadamard bool) ![]f32 {
+	if blk.target_format != .nvfp4 {
+		return error('decode_espack_nvfp4_to_f32 expected nvfp4 block, got ${blk.target_format}')
+	}
+	deq := dequant_nvfp4_block(blk)
+	if inverse_hadamard {
+		return prism_hadamard_rotate(deq)
+	}
+	return deq
+}
+
+// convert_espack_mxfp8_block converts raw MXFP8 payloads with UE8M0 shared
+// exponents into normalized FP8_E4M3 PackedWeightBlock descriptors.
+pub fn convert_espack_mxfp8_block(mxfp8_vals []u8, ue8m0_exps []u8, block_size int) !PackedWeightBlock {
+	return pack_mxfp8_ue8m0_to_fp8_e4m3(mxfp8_vals, ue8m0_exps, block_size)
+}

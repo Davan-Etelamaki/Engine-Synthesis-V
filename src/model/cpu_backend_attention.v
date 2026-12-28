@@ -54,10 +54,12 @@ fn cpu_loop_pass_attention(q_head []f32, pool &kvmod.LoopSwaPool, loop_passes in
 		}
 	}
 	mut acc := kvmod.compute_attention_partial_fp64(q_head, pkeys, pvals, scale)!
+	mut rkeys := [][]f32{}
+	mut rvals := [][]f32{}
 	for p in 1 .. loop_passes {
 		entries := pool.ring_active_entries(p)!
-		mut rkeys := [][]f32{}
-		mut rvals := [][]f32{}
+		rkeys.clear()
+		rvals.clear()
 		for e in entries {
 			if e.token_pos >= prefix_len && e.token_pos < seq_len {
 				rkeys << e.key
@@ -81,6 +83,154 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 	mut token_idxs := []int{len: seq_len}
 	for t in 0 .. seq_len {
 		token_idxs[t] = t
+	}
+	if st.kv_rt.opts.wavefront_budget && seq_len >= 2 {
+		mut wf_scores := []f32{len: seq_len}
+		mut k_flat := []f32{len: seq_len * head_dim}
+		mut block_keys := [][]f32{len: seq_len}
+		mut best_t := 0
+		mut best_s := f32(-1e30)
+		mut max_raw := f32(-1e30)
+		for t in 0 .. seq_len {
+			base := t * head_dim
+			mut dot := f32(0.0)
+			for d in 0 .. head_dim {
+				kv_val := k_eff[t * kv_dim + d]
+				k_flat[base + d] = kv_val
+				dot += q[d] * kv_val
+			}
+			block_keys[t] = k_flat[base..base + head_dim]
+			s_t := dot * scale
+			wf_scores[t] = s_t
+			if s_t > best_s {
+				best_s = s_t
+				best_t = t
+			}
+			if s_t > max_raw {
+				max_raw = s_t
+			}
+		}
+		mut probs := []f32{len: seq_len}
+		mut sum_p := f64(0.0)
+		for t in 0 .. seq_len {
+			e := math.exp(f64(wf_scores[t] - max_raw))
+			probs[t] = f32(e)
+			sum_p += e
+		}
+		if sum_p > 0.0 {
+			for t in 0 .. seq_len {
+				probs[t] = f32(f64(probs[t]) / sum_p)
+			}
+			ent, _ := kvmod.compute_attn_entropy_and_sharpness(probs) or {
+				panic('cpu_backend: compute_attn_entropy_and_sharpness: ${err}')
+			}
+			wf_budget := kvmod.compute_entropy_adaptive_kv_budget(ent, seq_len) or {
+				panic('cpu_backend: compute_entropy_adaptive_kv_budget: ${err}')
+			}
+			n_clusters := if seq_len >= 4 { (seq_len + 3) / 4 } else { 1 }
+			mut excl := kvmod.new_cluster_exclusion_mask(n_clusters) or {
+				panic('cpu_backend: new_cluster_exclusion_mask: ${err}')
+			}
+			mut clusters := []int{len: seq_len}
+			for t in 0 .. seq_len {
+				clusters[t] = t / 4
+			}
+			if n_clusters > 1 {
+				mut mean_s := f64(0.0)
+				for s_t in wf_scores {
+					mean_s += f64(s_t)
+				}
+				mean_s /= f64(seq_len)
+				mut var_s := f64(0.0)
+				for s_t in wf_scores {
+					df := f64(s_t) - mean_s
+					var_s += df * df
+				}
+				std_s := math.sqrt(var_s / f64(seq_len))
+				for cid := 0; cid < n_clusters; cid++ {
+					mut csum := f64(0.0)
+					mut ccnt := 0
+					for t in 0 .. seq_len {
+						if clusters[t] == cid {
+							csum += f64(wf_scores[t])
+							ccnt++
+						}
+					}
+					if ccnt > 0 && cid != clusters[best_t] && csum / f64(ccnt) < mean_s - 2.0 * std_s {
+						excl.exclude(cid) or {
+							panic('cpu_backend: cluster exclude failed: ${err}')
+						}
+					}
+				}
+			}
+			excl.include(clusters[best_t]) or {
+				panic('cpu_backend: anchor cluster include failed: ${err}')
+			}
+			wf_res := kvmod.expand_coherence_wavefront(block_keys, [best_t], wf_budget,
+				kvmod.wavefront_default_coherence_tau, &excl, clusters) or {
+				panic('cpu_backend: expand_coherence_wavefront: ${err}')
+			}
+			if wf_res.selected_blocks.len > 0 {
+				token_idxs = wf_res.selected_blocks.clone()
+				mut in_sel := []bool{len: seq_len}
+				for idx in token_idxs {
+					in_sel[idx] = true
+				}
+				mut far_sum := f64(0.0)
+				mut far_cnt := 0
+				mut best_far_idx := -1
+				mut best_far_s := f32(-1e30)
+				for t := 0; t < seq_len; t++ {
+					if !in_sel[t] && !excl.is_excluded(clusters[t]) {
+						far_sum += f64(wf_scores[t])
+						far_cnt++
+						if wf_scores[t] > best_far_s {
+							best_far_s = wf_scores[t]
+							best_far_idx = t
+						}
+					}
+				}
+				if far_cnt > 0 && best_far_idx >= 0 {
+					far_score := kvmod.compute_far_field_attn_score(far_sum / f64(far_cnt), far_cnt) or {
+						panic('cpu_backend: compute_far_field_attn_score: ${err}')
+					}
+					if far_score > f64(best_s) - 2.0 {
+						excl.include(clusters[best_far_idx]) or {
+							panic('cpu_backend: far-field cluster include failed: ${err}')
+						}
+						token_idxs << best_far_idx
+						in_sel[best_far_idx] = true
+					}
+					if token_idxs.len < wf_budget && block_keys.len > 0 && block_keys[0].len > 0 {
+						mut nov_res := kvmod.new_novelty_reservoir(wf_budget - token_idxs.len,
+							block_keys[0].len) or {
+							panic('cpu_backend: new_novelty_reservoir: ${err}')
+						}
+						mut nov_accepted := 0
+						for t := 0; t < seq_len; t++ {
+							if !in_sel[t] && !excl.is_excluded(clusters[t]) {
+								if nov_res.consider_key(t, block_keys[t], 0.15) or {
+									panic('cpu_backend: novelty consider_key: ${err}')
+								} {
+									nov_accepted++
+								}
+							}
+						}
+						if nov_accepted > 0 {
+							for nid in nov_res.ids {
+								if token_idxs.len >= wf_budget {
+									break
+								}
+								if !in_sel[nid] {
+									token_idxs << nid
+									in_sel[nid] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	if st.kv_rt.opts.tsp {
 		mut token_scores := []f32{len: seq_len}
@@ -207,7 +357,7 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 		cfg := st.kv_rt.sgf_cfgs[kv_idx]
 		k_now := k_eff[pos * kv_dim .. (pos + 1) * kv_dim].clone()
 		v_now := v_eff[pos * kv_dim .. (pos + 1) * kv_dim].clone()
-		topic := f.codebook.update_or_assign(k_now, 8, 0.85)
+		topic := f.update_or_assign_topic(k_now, 8, 0.85)
 		xtok := kvmod.SgfExactToken{
 			token_id:  tok_id
 			true_pos:  f64(pos)
@@ -223,9 +373,9 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 		st.kv_rt.sgf_fields[kv_idx] = f
 		if f.gist.len > 0 {
 			mut well_weights := []f32{len: f.gist.len}
+			mut q_scores := []f64{len: m.num_q_heads}
 			for gi in 0 .. f.gist.len {
 				gk := f.gist[gi].key_centroid
-				mut q_scores := []f64{len: m.num_q_heads}
 				for hd2 in 0 .. m.num_q_heads {
 					kvh2 := hd2 / st.kv_rt.head_group
 					off2 := kvh2 * head_dim
@@ -245,17 +395,16 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 				}
 				well_weights[gi] = f32(if red.len > 0 { wsum / f64(red.len) } else { 0.0 })
 			}
-			off := f.record_attention_feedback(well_weights, cfg)
+			off := f.record_attention_feedback(well_weights, &cfg)
 			st.kv_rt.sgf_offloaded += off.len
 			st.kv_rt.sgf_fields[kv_idx] = f
 		}
 	}
 	mut head_kept := [][]int{}
 	if st.kv_rt.opts.tsp {
-		mut attn_obs := [][][]f32{cap: m.num_q_heads}
+		mut attn_obs := [][][]f32{len: m.num_q_heads, init: [][]f32{len: 1, init: []f32{len: seq_len}}}
 		for hd0 in 0 .. m.num_q_heads {
 			kvh0 := hd0 / st.kv_rt.head_group
-			mut probs := []f32{len: seq_len}
 			mut max_s0 := f32(-1e30)
 			for t in 0 .. seq_len {
 				mut dot0 := f32(0.0)
@@ -263,25 +412,22 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 					dot0 += q[hd0 * head_dim + d] * k_eff[t * kv_dim + kvh0 * head_dim + d]
 				}
 				s0 := dot0 * scale
-				probs[t] = s0
+				attn_obs[hd0][0][t] = s0
 				if s0 > max_s0 {
 					max_s0 = s0
 				}
 			}
 			mut sum0 := f32(0.0)
 			for t in 0 .. seq_len {
-				e0 := f32(math.exp(f64(probs[t] - max_s0)))
-				probs[t] = e0
+				e0 := f32(math.exp(f64(attn_obs[hd0][0][t] - max_s0)))
+				attn_obs[hd0][0][t] = e0
 				sum0 += e0
 			}
 			if sum0 > 0 {
 				for t in 0 .. seq_len {
-					probs[t] = probs[t] / sum0
+					attn_obs[hd0][0][t] = attn_obs[hd0][0][t] / sum0
 				}
 			}
-			mut per_head := [][]f32{}
-			per_head << probs
-			attn_obs << per_head
 		}
 		kv_scores := kvmod.gqa_pooled_importance_scores(attn_obs, m.num_kv_heads, 3, .avg) or {
 			panic('cpu_backend: gqa_pooled_importance_scores: ${err}')
@@ -632,10 +778,10 @@ fn (m &CpuQwen35Model) cpu_attention_forward(l int, kv_idx int, mut st CpuQwen35
 			}
 		}
 		mut probs0 := []f32{len: seq_len}
+		mut head_scores := []f32{len: seq_len}
 		for hd in 0 .. m.num_q_heads {
 			kvh := hd / st.kv_rt.head_group
 			q_off := hd * head_dim
-			mut head_scores := []f32{len: seq_len}
 			mut head_max := f32(-1e30)
 			for t in 0 .. seq_len {
 				mut dot := f32(0.0)

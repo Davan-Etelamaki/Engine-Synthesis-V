@@ -14,7 +14,10 @@ fn dir_or_file_size_bytes(path string) u64 {
 		return 0
 	}
 	mut total := u64(0)
-	items := os.ls(path) or { return 0 }
+	items := os.ls(path) or {
+		eprintln('[diffusion] os.ls failed for ${path}: ${err}')
+		return 0
+	}
 	for item in items {
 		if item.starts_with('.') {
 			continue
@@ -250,6 +253,117 @@ pub fn (mut e DiffusionEngine) refresh_assets() !AssetRefreshReport {
 	}
 }
 
+// strip_asset_quant_and_ext normalizes an asset name or path to a lowercase
+// basename with known weight extensions and trailing quantization/dtype tags removed.
+pub fn strip_asset_quant_and_ext(raw string) string {
+	mut s := raw.trim_space().replace('\\', '/').to_lower()
+	if idx := s.last_index('/') {
+		s = s[idx + 1..]
+	}
+	for ext in ['.safetensors', '.gguf', '.ckpt', '.pt', '.bin'] {
+		if s.ends_with(ext) {
+			s = s[..s.len - ext.len]
+			break
+		}
+	}
+	suffixes := [
+		'-exl3-2bit',
+		'-exl3-3bit',
+		'-exl3-4bit',
+		'-exl3-5bit',
+		'-exl3-6bit',
+		'-exl3-7bit',
+		'-exl3-8bit',
+		'_exl3-2bit',
+		'_exl3-3bit',
+		'_exl3-4bit',
+		'_exl3-5bit',
+		'_exl3-6bit',
+		'_exl3-7bit',
+		'_exl3-8bit',
+		'-exl3-2bpw',
+		'-exl3-3bpw',
+		'-exl3-4bpw',
+		'-exl3-5bpw',
+		'-exl3-6bpw',
+		'-exl3-7bpw',
+		'-exl3-8bpw',
+		'_exl3-2bpw',
+		'_exl3-3bpw',
+		'_exl3-4bpw',
+		'_exl3-5bpw',
+		'_exl3-6bpw',
+		'_exl3-7bpw',
+		'_exl3-8bpw',
+		'-exl3',
+		'_exl3',
+		'-bf16',
+		'_bf16',
+		'-fp16',
+		'_fp16',
+		'-fp8',
+		'_fp8',
+		'-nvfp4',
+		'_nvfp4',
+	]
+	for {
+		mut stripped := false
+		for sfx in suffixes {
+			if s.ends_with(sfx) {
+				s = s[..s.len - sfx.len]
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	return s
+}
+
+// match_role_asset_entry resolves a role asset query against discovered entries:
+// 1) exact name or stem, 2) case-insensitive name or stem,
+// 3) unique unambiguous quant-and-ext-stripped stem match.
+pub fn match_role_asset_entry(assets []media.AssetEntry, query string) ?media.AssetEntry {
+	clean := query.trim_space()
+	if clean.len == 0 {
+		return none
+	}
+	for a in assets {
+		base := a.name.all_before_last('.safetensors')
+		if a.name == clean || base == clean {
+			return a
+		}
+	}
+	low := clean.to_lower()
+	for a in assets {
+		base := a.name.all_before_last('.safetensors')
+		if a.name.to_lower() == low || base.to_lower() == low {
+			return a
+		}
+	}
+	q_stem := strip_asset_quant_and_ext(clean)
+	if q_stem.len == 0 {
+		return none
+	}
+	mut match_count := 0
+	mut matched := media.AssetEntry{}
+	for a in assets {
+		if strip_asset_quant_and_ext(a.name) == q_stem {
+			match_count++
+			matched = a
+			if match_count > 1 {
+				return none
+			}
+		}
+	}
+	if match_count == 1 {
+		return matched
+	}
+	return none
+}
+
 fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name string) ! {
 	clean := name.trim_space()
 	if clean.len == 0 {
@@ -257,21 +371,20 @@ fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name strin
 	}
 	mut found_sz := u64(0)
 	mut found_path := ''
+	mut found_id := ''
 	mut found := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt == 1 {
 			_ = e.refresh_assets() or { AssetRefreshReport{} }
 		}
-		for a in e.residency.list_assets(role) {
-			base := a.name.all_before_last('.safetensors')
-			if a.name == clean || base == clean {
-				found_sz = a.size_bytes
-				found_path = a.path
-				found = true
-				break
+		if matched := match_role_asset_entry(e.residency.list_assets(role), clean) {
+			found_sz = matched.size_bytes
+			found_path = matched.path
+			found_id = matched.name.all_before_last('.safetensors')
+			if found_id.len == 0 {
+				found_id = matched.name
 			}
-		}
-		if found {
+			found = true
 			break
 		}
 	}
@@ -287,12 +400,15 @@ fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name strin
 		return
 	}
 	if role == .lora && found_path.len > 0 && os.is_file(found_path) {
-		_ = inspect_lora_safetensors_header(found_path, clean, e.active_arch, false)!
+		lora_keys := inspect_lora_safetensors_header(found_path, found_id, e.active_arch, false)!
+		if lora_keys <= 0 {
+			return error('lora "${found_id}" header contained zero usable keys')
+		}
 	}
 	spec := media.ComponentSpec{
-		id:          name
+		id:          found_id
 		role:        role
-		fingerprint: '${role.str()}:${name}:${found_sz}'
+		fingerprint: '${role.str()}:${found_id}:${found_sz}'
 		size_bytes:  found_sz
 		path:        found_path
 		shared:      true
@@ -308,13 +424,13 @@ fn (mut e DiffusionEngine) touch_role_cache(role media.ComponentRole, name strin
 	e.residency.release(lease)!
 	if role == .lora {
 		e.lora_lru_seq++
-		e.lora_lru[name] = CachedAssetMeta{
+		e.lora_lru[found_id] = CachedAssetMeta{
 			size_bytes: found_sz
 			seq:        e.lora_lru_seq
 		}
 	} else if role == .controlnet {
 		e.controlnet_seq++
-		e.controlnet_lru[name] = CachedAssetMeta{
+		e.controlnet_lru[found_id] = CachedAssetMeta{
 			size_bytes: found_sz
 			seq:        e.controlnet_seq
 		}
@@ -895,7 +1011,6 @@ fn detach_runtime_stream(mut eng DiffusionEngine, dead_stream cuda.Stream) {
 		if mut w := eng.gpu_lora_cache[k] {
 			if w.fp8_stream == dead_stream {
 				w.fp8_stream = unsafe { nil }
-				eng.gpu_lora_cache[k] = w
 			}
 		}
 	}
@@ -903,7 +1018,6 @@ fn detach_runtime_stream(mut eng DiffusionEngine, dead_stream cuda.Stream) {
 		if mut w := eng.gpu_controlnet_cache[k] {
 			if w.fp8_stream == dead_stream {
 				w.fp8_stream = unsafe { nil }
-				eng.gpu_controlnet_cache[k] = w
 			}
 		}
 	}

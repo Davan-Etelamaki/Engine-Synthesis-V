@@ -693,20 +693,46 @@ fn qvae_run_downsample_asym_pad_into(mut w GpuModelWeights, base_key string, d_i
 	return d_out, conv.c_out, h_out, w_out
 }
 
-fn qvae_resolve_resample_prefix(w &GpuModelWeights, block_base string, singular string, plural string) string {
-	s_pfx := '${block_base}.${singular}'
-	for sfx in ['resample.1.weight', 'conv.weight', 'resample.0.weight', 'time_conv.weight'] {
-		if '${s_pfx}.${sfx}' in w.dense_tensors {
-			return s_pfx
+fn qvae_has_any_suffix(w &GpuModelWeights, pfx string, suffixes []string) bool {
+	for sfx in suffixes {
+		if '${pfx}.${sfx}' in w.dense_tensors {
+			return true
 		}
+	}
+	return false
+}
+
+fn qvae_resolve_resample_prefix(w &GpuModelWeights, block_base string, singular string, plural string) string {
+	suffixes := ['resample.1.weight', 'conv.weight', 'resample.0.weight', 'time_conv.weight']
+	s_pfx := '${block_base}.${singular}'
+	if qvae_has_any_suffix(w, s_pfx, suffixes) {
+		return s_pfx
 	}
 	p_pfx := '${block_base}.${plural}.0'
-	for sfx in ['resample.1.weight', 'conv.weight', 'resample.0.weight', 'time_conv.weight'] {
-		if '${p_pfx}.${sfx}' in w.dense_tensors {
-			return p_pfx
-		}
+	if qvae_has_any_suffix(w, p_pfx, suffixes) {
+		return p_pfx
 	}
 	return s_pfx
+}
+
+fn qvae_block_prefix(stage_block string, bi int) string {
+	return '${stage_block}.${bi}'
+}
+
+fn qvae_resnet_prefix(base string, ri int) string {
+	return '${base}.resnets.${ri}'
+}
+
+fn qvae_has_resnet_conv1(w &GpuModelWeights, base string, ri int) bool {
+	return '${base}.resnets.${ri}.conv1.weight' in w.dense_tensors
+}
+
+fn qvae_has_block_resnet0(w &GpuModelWeights, stage_block string, bi int) bool {
+	return '${stage_block}.${bi}.resnets.0.conv1.weight' in w.dense_tensors
+}
+
+fn qvae_alloc_zero_f32(n int) []f32 {
+	return []f32{len: n}
 }
 
 fn qvae_resolve_resample_conv_key(w &GpuModelWeights, pfx string) string {
@@ -848,9 +874,9 @@ fn qvae_run_mid_block(mut w GpuModelWeights, prefix string, cur_slot int, c int,
 	}
 
 	mut ri := 1
-	for '${prefix}.resnets.${ri}.conv1.weight' in w.dense_tensors {
+	for qvae_has_resnet_conv1(&w, prefix, ri) {
 		next_slot := 1 - slot
-		next_c := qvae_run_resblock(mut w, '${prefix}.resnets.${ri}', sc.slot_ptr(slot), cur_c,
+		next_c := qvae_run_resblock(mut w, qvae_resnet_prefix(prefix, ri), sc.slot_ptr(slot), cur_c,
 			h, wd, cfg, d_nonfinite, mut sc, next_slot, stream)!
 		slot = next_slot
 		cur_c = next_c
@@ -978,8 +1004,8 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 		return error('gpu_qwen_vae_decode: missing required decoder.up_blocks.0.resnets.0.conv1.weight')
 	}
 	mut bi := 0
-	for 'decoder.up_blocks.${bi}.resnets.0.conv1.weight' in vae_weights.dense_tensors {
-		ubase := 'decoder.up_blocks.${bi}'
+	for qvae_has_block_resnet0(&vae_weights, 'decoder.up_blocks', bi) {
+		ubase := qvae_block_prefix('decoder.up_blocks', bi)
 		up_prefix := qvae_resolve_resample_prefix(&vae_weights, ubase, 'upsampler', 'upsamplers')
 		up_conv_key := qvae_resolve_resample_conv_key(&vae_weights, up_prefix)
 		use_res := cfg.is_residual && up_conv_key.len > 0
@@ -992,9 +1018,9 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 				stream)!
 		}
 		mut ri := 0
-		for '${ubase}.resnets.${ri}.conv1.weight' in vae_weights.dense_tensors {
+		for qvae_has_resnet_conv1(&vae_weights, ubase, ri) {
 			next_slot := 1 - cur_slot
-			next_c := qvae_run_resblock(mut vae_weights, '${ubase}.resnets.${ri}',
+			next_c := qvae_run_resblock(mut vae_weights, qvae_resnet_prefix(ubase, ri),
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, cfg, d_nonfinite, mut sc,
 				next_slot, stream) or {
 				if d_x_copy != unsafe { nil } {
@@ -1176,7 +1202,7 @@ fn gpu_qwen_vae_decode(mut vae_weights GpuModelWeights, cfg &QwenVaeConfig, d_la
 			if tc != c_out {
 				if yi == 0 && xi == 0 {
 					c_out = tc
-					acc = []f32{len: c_out * h_out * w_out}
+					acc = qvae_alloc_zero_f32(c_out * h_out * w_out)
 				} else {
 					return error('gpu_qwen_vae_decode: inconsistent tile channel count ${tc} != ${c_out}')
 				}
@@ -1221,6 +1247,9 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 	cfg.validate()!
 	if img.width <= 0 || img.height <= 0 {
 		return error('gpu_qwen_vae_encode: invalid image dims ${img.width}x${img.height}')
+	}
+	if img.width % cfg.scale_factor_spatial != 0 || img.height % cfg.scale_factor_spatial != 0 {
+		return error('gpu_qwen_vae_encode: image dims ${img.width}x${img.height} must be divisible by scale_factor_spatial=${cfg.scale_factor_spatial}')
 	}
 	if img.channels != 3 && img.channels != 4 {
 		return error('gpu_qwen_vae_encode: unsupported image channels ${img.channels}')
@@ -1269,8 +1298,8 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 		return error('gpu_qwen_vae_encode: missing required encoder.down_blocks.0.resnets.0.conv1.weight')
 	}
 	mut bi := 0
-	for 'encoder.down_blocks.${bi}.resnets.0.conv1.weight' in vae_weights.dense_tensors {
-		dbase := 'encoder.down_blocks.${bi}'
+	for qvae_has_block_resnet0(&vae_weights, 'encoder.down_blocks', bi) {
+		dbase := qvae_block_prefix('encoder.down_blocks', bi)
 		ds_prefix := qvae_resolve_resample_prefix(&vae_weights, dbase, 'downsampler', 'downsamplers')
 		ds_conv_key := qvae_resolve_resample_conv_key(&vae_weights, ds_prefix)
 		use_res := cfg.is_residual && ds_conv_key.len > 0
@@ -1283,9 +1312,9 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 				stream)!
 		}
 		mut ri := 0
-		for '${dbase}.resnets.${ri}.conv1.weight' in vae_weights.dense_tensors {
+		for qvae_has_resnet_conv1(&vae_weights, dbase, ri) {
 			next_slot := 1 - cur_slot
-			next_c := qvae_run_resblock(mut vae_weights, '${dbase}.resnets.${ri}',
+			next_c := qvae_run_resblock(mut vae_weights, qvae_resnet_prefix(dbase, ri),
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, cfg, d_nonfinite, mut sc,
 				next_slot, stream) or {
 				if d_x_copy != unsafe { nil } {

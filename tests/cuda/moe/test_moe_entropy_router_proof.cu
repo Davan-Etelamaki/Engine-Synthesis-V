@@ -78,7 +78,12 @@ static void ref_entropy_temp_route_token(
 }
 
 void test_moe_entropy_temp_route(const TestArgs& args, int& fails) {
-    struct Case { const char* name; int32_t tokens; int32_t experts; float k_target; };
+    struct Case {
+        const char* name;
+        int32_t tokens;
+        int32_t experts;
+        float k_target;
+    };
     const Case cases[] = {
         {"moe_entropy_temp_512x128_k8", 512, 128, 8.0f},
         {"moe_entropy_temp_128x256_k6", 128, 256, 6.0f},
@@ -167,7 +172,12 @@ void test_moe_entropy_temp_route(const TestArgs& args, int& fails) {
 }
 
 void test_moe_warp_top8(const TestArgs& args, int& fails) {
-    struct Case { const char* name; int32_t tokens; int32_t experts; int32_t renorm; };
+    struct Case {
+        const char* name;
+        int32_t tokens;
+        int32_t experts;
+        int32_t renorm;
+    };
     const Case cases[] = {
         {"moe_warp_top8_512x128_renorm", 512, 128, 1},
         {"moe_warp_top8_256x256_raw", 256, 256, 0},
@@ -184,8 +194,12 @@ void test_moe_warp_top8(const TestArgs& args, int& fails) {
             } else if (t == 1) {
                 // Grouped ties across different warp lanes + NaN scores that must be ignored.
                 for (int32_t e = 0; e < c.experts; ++e) row[e] = 0.1f;
-                row[100] = 5.0f; row[37] = 5.0f; row[5] = 5.0f;   // tie: 5, 37, 100
-                row[99] = 4.0f;  row[64] = 4.0f; row[12] = 4.0f;  // tie: 12, 64, 99
+                row[100] = 5.0f;
+                row[37] = 5.0f;
+                row[5] = 5.0f;  // tie: 5, 37, 100
+                row[99] = 4.0f;
+                row[64] = 4.0f;
+                row[12] = 4.0f;  // tie: 12, 64, 99
                 row[77] = 3.0f;  row[2] = 3.0f;                   // tie: 2, 77
                 row[0] = std::numeric_limits<float>::quiet_NaN();
                 row[1] = std::numeric_limits<float>::quiet_NaN();

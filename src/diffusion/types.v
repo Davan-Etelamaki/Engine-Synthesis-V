@@ -692,9 +692,9 @@ fn validate_controlnet(c &ControlNetUnit) ! {
 		return error('controlnet model must not be empty')
 	}
 	um := c.union_mode.trim_space().to_lower()
-	if um.len > 0 && um !in ['canny', 'tile', 'depth', 'blur', 'pose', 'gray', 'low_quality',
-		'repaint', 'openpose', 'segment', 'seg', 'normal', 'auto', 'lineart', 'scribble',
-		'sketch', 'softedge', 'mlsd'] {
+	if um.len > 0 && um !in ['canny', 'tile', 'depth', 'blur', 'pose', 'gray', 'low_quality', 'repaint',
+		'openpose', 'segment', 'seg', 'normal', 'auto', 'lineart', 'scribble', 'sketch', 'softedge',
+		'mlsd'] {
 		return error('controlnet ${c.model} invalid union_mode: ${c.union_mode}')
 	}
 	if !is_finite_f32(c.weight) || c.weight < 0.0 || c.weight > 4.0 {
@@ -809,7 +809,10 @@ fn validate_guidance_params(req &ImageGenRequest) ! {
 	}
 	validate_reference_images_b64(req.reference_images_b64)!
 	if req.regional_zones.len > 0 {
-		_ = build_zone_spatial_masks(req.regional_zones, 64, 64)!
+		masks := build_zone_spatial_masks(req.regional_zones, 64, 64)!
+		if masks.len != req.regional_zones.len {
+			return error('regional zone mask count mismatch: got ${masks.len}, expected ${req.regional_zones.len}')
+		}
 	}
 	if req.zero_init_steps < 0 || req.zero_init_steps > 100 {
 		return error('zero_init_steps=${req.zero_init_steps} out of bounds [0, 100]')

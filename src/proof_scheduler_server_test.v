@@ -17,7 +17,7 @@ import scheduler
 import server
 import sync.stdatomic
 
-fn helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+fn pss_helper_sched_default_forward(inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 	if inp.is_prefill {
 		return scheduler.ForwardVerifyOutput{}
 	}
@@ -208,6 +208,19 @@ fn test_scheduler_admission_effective_need_and_boundary_pages() {
 // =============================================================================
 
 fn test_scheduler_distributed_cluster_controller() {
+	prev_secret := os.getenv('ESV_CLUSTER_HMAC_SECRET')
+	defer {
+		if prev_secret.len > 0 {
+			os.setenv('ESV_CLUSTER_HMAC_SECRET', prev_secret, true)
+		} else {
+			os.unsetenv('ESV_CLUSTER_HMAC_SECRET')
+		}
+	}
+	os.unsetenv('ESV_CLUSTER_HMAC_SECRET')
+	ctrl_unauth := scheduler.new_distributed_cluster_controller()
+	assert ctrl_unauth.auth.sign_command('drain', 'nonce-0', 1000).len == 0
+
+	os.setenv('ESV_CLUSTER_HMAC_SECRET', 'test-cluster-hmac-secret-012345', true)
 	mut ctrl := scheduler.new_distributed_cluster_controller()
 	assert ctrl.tp_plan.world_size == 1
 	assert ctrl.pp_plan.shards.len == 1
@@ -317,7 +330,11 @@ fn test_scheduler_owner_loop_missing_pub_fns() {
 		max_new_tokens: 64
 	}) or { panic('submit_ack 2 failed: ${err}') }
 	// Wait for first frame so job is admitted and running, then preempt
-	_ := <-ack2.ch or {}
+	first_frame := <-ack2.ch or {
+		assert false, 'ack2.ch closed before first frame arrived'
+		return
+	}
+	assert first_frame.job_id == ack2.job_id
 	lp.preempt(ack2.job_id)
 	for {
 		_ := <-ack2.ch or { break }
@@ -402,7 +419,7 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 	assert got_id == rid
 
 	// next_prefill_batch_with_cfg honors streams_row_cap
-	pre_ids, chunk := sched.next_prefill_batch_with_cfg(cfg)
+	pre_ids, chunk := sched.next_prefill_batch_with_cfg(&cfg)
 	assert got_id in pre_ids
 	assert chunk <= 96
 
@@ -420,12 +437,12 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 			finished:       false
 		}
 	})
-	outs1 := sched.step_batch_with_cfg(cfg) or { panic('step_batch_with_cfg 1 failed: ${err}') }
+	outs1 := sched.step_batch_with_cfg(&cfg) or { panic('step_batch_with_cfg 1 failed: ${err}') }
 	assert outs1.len == 1
 	assert single_hits == 1
 	assert outs1[0].prefill_toks == 4
 	sched.clear_forward_fn()
-	sched.set_forward_fn(helper_sched_default_forward)
+	sched.set_forward_fn(pss_helper_sched_default_forward)
 
 	// Disable wall-clock time-share debt yielding so prefill-to-decode handoff
 	// is deterministic under parallel test load.
@@ -443,7 +460,7 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 	// Step until both jobs have completed prefill and are in decode phase
 	mut all_gen := false
 	for _ in 0 .. 8 {
-		_ = sched.step_batch_with_cfg(pre_cfg) or { panic('prefill b failed: ${err}') }
+		_ = sched.step_batch_with_cfg(&pre_cfg) or { panic('prefill b failed: ${err}') }
 		all_gen = true
 		for j in sched.jobs {
 			if j.prompt_left > 0 {
@@ -479,14 +496,14 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 	batch_cfg.hybrid_tokens = 0
 	batch_cfg.replay_skip_mtp = true
 	batch_cfg.gs_mmap_enabled = false
-	outs2 := sched.step_batch_with_cfg(batch_cfg) or { panic('step_batch_with_cfg 2 failed: ${err}') }
+	outs2 := sched.step_batch_with_cfg(&batch_cfg) or { panic('step_batch_with_cfg 2 failed: ${err}') }
 	assert outs2.len == 2
 	assert batch_hits == 1
 	assert outs2[0].new_tokens[0] == 88 && outs2[1].new_tokens[0] == 88
 	sched.clear_forward_batch_fn()
 
 	// After clearing both hooks, step_batch_with_cfg falls back cleanly to dry-run
-	outs3 := sched.step_batch_with_cfg(batch_cfg) or { panic('step_batch_with_cfg 3 failed: ${err}') }
+	outs3 := sched.step_batch_with_cfg(&batch_cfg) or { panic('step_batch_with_cfg 3 failed: ${err}') }
 	assert outs3.len == 2
 	assert batch_hits == 1 && single_hits == 1
 	_ = sched.cancel_request(got_id_b)
@@ -507,7 +524,7 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 		prompt_tokens:  [u32(1), 2, 3]
 		max_new_tokens: 2
 	}, rid2, false, cfg) or { panic('submit fault job failed: ${err}') }
-	fault_outs := sched.step_batch_with_cfg(cfg) or { panic('step fault job failed: ${err}') }
+	fault_outs := sched.step_batch_with_cfg(&cfg) or { panic('step fault job failed: ${err}') }
 	assert fault_outs.len == 1 && fault_outs[0].job_id == fid && fault_outs[0].finish_reason == 'fault'
 	st_before := sched.recovery_stats()
 	assert st_before.total_faults >= 1
@@ -592,20 +609,31 @@ fn test_scheduler_side_lane_preemptor_full_lifecycle() {
 // =============================================================================
 
 fn test_openai_responses_nonstream_stream_continuation_and_unicode() {
-	_, mut h := cov3_new_handler(cov3_mock_infer_rich)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		api_key:     'cov3-test-key'
+		max_seq_len: 4096
+		page_size:   256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	mut h := server.new_handler(mut cs, mut pt, server.ServerOptions{
+		api_key:  'cov3-test-key'
+		infer_fn: cov3_mock_infer_rich
+	})
+	auth_hdr := http.new_header(key: .authorization, value: 'Bearer cov3-test-key')
 
 	// 1. Malformed JSON -> 400
-	r_bad := h.handle(cov3_post('/v1/responses', '{not valid json'))
+	r_bad := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: '{not valid json' })
 	assert r_bad.status_code == 400
 	assert r_bad.body.contains('invalid_json')
 
 	// 2. Empty input -> 400
-	r_empty := h.handle(cov3_post('/v1/responses', '{"model":"test-model","input":""}'))
+	r_empty := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: '{"model":"test-model","input":""}' })
 	assert r_empty.status_code == 400
 
 	// 3. Non-streaming with unicode, encrypted reasoning, tools + tool_choice: "auto"
 	req1 := '{"model":"test-model","instructions":"Be concise.","input":"Say hi 日本語 🚀","include":["reasoning.encrypted_content"],"reasoning":{"effort":"low"},"reasoning_effort":null,"enable_thinking":null,"tools":[{"type":"function","name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}},{"type":"function","name":"second_fn","description":"Second","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}],"tool_choice":"auto"}'
-	r1 := h.handle(cov3_post('/v1/responses', req1))
+	r1 := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: req1 })
 	assert r1.status_code == 200
 	j1 := (json2.decode[json2.Any](r1.body) or { panic('bad resp1 JSON: ${r1.body}') }).as_map()
 	resp_id := j1['id']!.str()
@@ -643,13 +671,13 @@ fn test_openai_responses_nonstream_stream_continuation_and_unicode() {
 	assert saw_reasoning && saw_enc && saw_msg && fc_count == 2
 
 	// 4. GET /v1/responses/{id} retrieves stored response
-	r_get := h.handle(cov3_get('/v1/responses/${resp_id}'))
+	r_get := h.handle(http.Request{ method: .get, url: '/v1/responses/${resp_id}', header: auth_hdr })
 	assert r_get.status_code == 200
 	assert r_get.body.contains(resp_id)
 
 	// 5. previous_response_id continuation + SSE streaming
 	req2 := '{"model":"test-model","previous_response_id":"${resp_id}","input":"Follow up","stream":true,"store":true}'
-	r2 := h.handle(cov3_post('/v1/responses', req2))
+	r2 := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: req2 })
 	assert r2.status_code == 200
 	assert r2.body.contains('event: response.created\n')
 	assert r2.body.contains('event: response.in_progress\n')
@@ -662,18 +690,19 @@ fn test_openai_responses_nonstream_stream_continuation_and_unicode() {
 	r_del := h.handle(http.Request{
 		method: .delete
 		url:    '/v1/responses/${resp_id}'
+		header: auth_hdr
 	})
 	assert r_del.status_code == 200 && r_del.body.contains('"deleted":true')
-	r_get2 := h.handle(cov3_get('/v1/responses/${resp_id}'))
+	r_get2 := h.handle(http.Request{ method: .get, url: '/v1/responses/${resp_id}', header: auth_hdr })
 	assert r_get2.status_code == 404
-	r_prev_miss := h.handle(cov3_post('/v1/responses', '{"model":"test-model","previous_response_id":"${resp_id}","input":"stale"}'))
+	r_prev_miss := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: '{"model":"test-model","previous_response_id":"${resp_id}","input":"stale"}' })
 	assert r_prev_miss.status_code == 400 && r_prev_miss.body.contains('previous_response_not_found')
 
 	// 7. store: false does not leak into store
-	r_nostore := h.handle(cov3_post('/v1/responses', '{"model":"test-model","input":"ephemeral","store":false}'))
+	r_nostore := h.handle(http.Request{ method: .post, url: '/v1/responses', header: auth_hdr, data: '{"model":"test-model","input":"ephemeral","store":false}' })
 	assert r_nostore.status_code == 200
 	ns_id := (json2.decode[json2.Any](r_nostore.body) or { panic('bad ns JSON') }).as_map()['id']!.str()
-	assert h.handle(cov3_get('/v1/responses/${ns_id}')).status_code == 404
+	assert h.handle(http.Request{ method: .get, url: '/v1/responses/${ns_id}', header: auth_hdr }).status_code == 404
 }
 
 fn test_openai_responses_tool_choice_none_and_parallel_cap_bugfix() {
@@ -808,7 +837,9 @@ fn cov3_reset_p3_compat_state(mut s server.P3CompatState) {
 	s.extensions = map[string]server.EngineExtensionEntry{}
 	s.learned_400_map = map[string][]string{}
 	s.request_seq = 0
-	s.request_history = []server.LiveRequestRecord{}
+	s.request_history = [256]server.LiveRequestRecord{}
+	s.request_history_head = 0
+	s.request_history_count = 0
 	s.settings = map[string]string{}
 	s.ttft_hist_buckets = [8]u64{}
 	s.ttft_hist_sum = 0.0
@@ -1119,7 +1150,7 @@ fn test_multi_lane_batch_suppresses_spec_and_resumes_on_single_lane() {
 	}
 	// Complete prefill for all 6 lanes
 	for _ in 0 .. 12 {
-		_ = sched.step_batch_with_cfg(cfg) or { panic('prefill step failed: ${err}') }
+		_ = sched.step_batch_with_cfg(&cfg) or { panic('prefill step failed: ${err}') }
 		mut all_gen := true
 		for j in sched.jobs {
 			if j.prompt_left > 0 {
@@ -1195,7 +1226,7 @@ fn test_multi_lane_batch_suppresses_spec_and_resumes_on_single_lane() {
 	}
 
 	// 1. 6 concurrent lanes -> 1 batched call, 0 serial calls, bucket == 6
-	outs6 := sched.step_batch_with_cfg(cfg) or { panic('6-lane step failed: ${err}') }
+	outs6 := sched.step_batch_with_cfg(&cfg) or { panic('6-lane step failed: ${err}') }
 	assert outs6.len == 6
 	assert batch_calls == 1
 	assert last_batch_len == 6
@@ -1208,7 +1239,7 @@ fn test_multi_lane_batch_suppresses_spec_and_resumes_on_single_lane() {
 	for i := 2; i < 6; i++ {
 		assert sched.cancel_request(job_ids[i])
 	}
-	outs2 := sched.step_batch_with_cfg(cfg) or { panic('2-lane step failed: ${err}') }
+	outs2 := sched.step_batch_with_cfg(&cfg) or { panic('2-lane step failed: ${err}') }
 	assert outs2.len == 2
 	assert batch_calls == 2
 	assert last_batch_len == 2
@@ -1219,13 +1250,13 @@ fn test_multi_lane_batch_suppresses_spec_and_resumes_on_single_lane() {
 
 	// 3. Drop to 1 lane -> resumes single-lane forward_fn with skip_mtp == false and MTP drafting
 	assert sched.cancel_request(job_ids[1])
-	outs1a := sched.step_batch_with_cfg(cfg) or { panic('1-lane step a failed: ${err}') }
+	outs1a := sched.step_batch_with_cfg(&cfg) or { panic('1-lane step a failed: ${err}') }
 	assert outs1a.len == 1
 	assert batch_calls == 2
 	assert serial_calls == 1
 	assert !last_serial_skip_mtp
 	// Second single-lane step uses the mtp_tokens returned by step a
-	outs1b := sched.step_batch_with_cfg(cfg) or { panic('1-lane step b failed: ${err}') }
+	outs1b := sched.step_batch_with_cfg(&cfg) or { panic('1-lane step b failed: ${err}') }
 	assert outs1b.len == 1
 	assert batch_calls == 2
 	assert serial_calls == 2

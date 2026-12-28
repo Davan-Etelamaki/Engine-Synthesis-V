@@ -107,6 +107,13 @@ pub fn (mut c DynamicTemplateController) register_from_json(tools_json string) i
 		c.register(v)
 		added++
 	}
+	trimmed := tools_json.trim_space()
+	if trimmed.starts_with('{') {
+		rules := compile_factorspec_from_schema(trimmed)
+		if rules.len > 0 {
+			c.attach_relational_constraints(rules)
+		}
+	}
 	return added
 }
 

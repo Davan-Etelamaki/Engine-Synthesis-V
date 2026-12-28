@@ -181,6 +181,7 @@ fn test_p3_compat_state_bounded_lru_and_request_history_ring() {
 
 fn test_handler_slot_saves_bounded() {
 	_, mut h := mem_test_handler(0)
+	defer { h.close_resources() }
 	h.mu.@lock()
 	for i in 0 .. 1000 {
 		meta := encode_slot_save_meta(SlotSaveMeta{
@@ -214,6 +215,7 @@ fn test_live_trace_auto_drain_and_disabled_skip() {
 
 fn test_host_rss_watchdog_and_health_rss_field() {
 	_, mut h := mem_test_handler(1024) // 75% threshold = 768 MiB
+	defer { h.close_resources() }
 	assert host_rss_high_water_bytes(1024) == u64(768) * 1024 * 1024
 	assert host_rss_high_water_bytes(0) == host_rss_default_high_water_bytes
 
@@ -258,4 +260,78 @@ fn test_host_rss_watchdog_and_health_rss_field() {
 	hw := (obj['hardware'] or { panic('missing hardware in /health') }).as_map()
 	rss_val := (hw['process_rss_bytes'] or { panic('missing process_rss_bytes in /health') }).i64()
 	assert rss_val > 0
+}
+
+fn test_p3_compat_write_path_enforces_all_caps_without_get() {
+	_, mut h := mem_test_handler(0)
+	defer { h.close_resources() }
+	mut st := p3_compat_state()
+	st.mu.@lock()
+	st.image_files.clear()
+	st.image_files_order = []string{}
+	st.image_files_bytes = 0
+	st.instances.clear()
+	st.instances_order = []string{}
+	st.downloads.clear()
+	st.downloads_order = []string{}
+	st.learned_400_map.clear()
+	st.learned_400_order = []string{}
+	st.tool_media.clear()
+	for i in 0 .. p3_max_image_files + 10 {
+		st.image_files['wp_img_${i}'] = []u8{len: 64, init: 1}
+	}
+	for i in 0 .. p3_max_instances + 10 {
+		id := 'wp_inst_${i}'
+		st.instances[id] = ModelInstanceEntry{
+			id:         id
+			model_name: 'm'
+			state:      'running'
+		}
+	}
+	for i in 0 .. p3_max_downloads + 10 {
+		id := 'wp_dl_${i}'
+		st.downloads[id] = HfDownloadJob{
+			id:      id
+			repo_id: 'org/repo'
+		}
+	}
+	for i in 0 .. p3_max_learned_400 + 10 {
+		st.learned_400_map['wp_k_${i}'] = ['a']
+	}
+	st.mu.unlock()
+
+	// Insert via POST /tool-media/ past p3_max_tool_media with zero GET calls.
+	mut rejected := false
+	for i in 0 .. p3_max_tool_media + 5 {
+		resp := h.handle_p3_mcp_hub(http.Request{
+			method: .post
+			url:    '/tool-media/wp_tm_${i}'
+			data:   'x'
+		}, '/tool-media/wp_tm_${i}')
+		if i == 0 {
+			assert resp.status_code == 200
+		}
+		if resp.status_code == 429 {
+			rejected = true
+		}
+	}
+	assert rejected, 'tool_media POST must enforce p3_max_tool_media without any GET'
+
+	st.mu.@lock()
+	assert st.image_files.len <= p3_max_image_files
+	assert st.instances.len <= p3_max_instances
+	assert st.downloads.len <= p3_max_downloads
+	assert st.learned_400_map.len <= p3_max_learned_400
+	assert st.tool_media.len <= p3_max_tool_media
+	st.image_files.clear()
+	st.image_files_order = []string{}
+	st.image_files_bytes = 0
+	st.instances.clear()
+	st.instances_order = []string{}
+	st.downloads.clear()
+	st.downloads_order = []string{}
+	st.learned_400_map.clear()
+	st.learned_400_order = []string{}
+	st.tool_media.clear()
+	st.mu.unlock()
 }

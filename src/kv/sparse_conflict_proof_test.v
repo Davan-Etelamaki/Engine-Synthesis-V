@@ -61,6 +61,7 @@ fn test_proof_photon_mean_pool_drops_needle_vs_box_bound() {
 	dim := 4
 	page_len := 256
 	q := [1.0, 0.0, 0.0, 0.0]
+	assert q.len == dim
 
 	// Needle page: 1 needle with q . k* = 20.0, 255 filler keys with q . k = 0.0.
 	mut needle_page := [][]f64{cap: page_len}

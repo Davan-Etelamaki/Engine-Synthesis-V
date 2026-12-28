@@ -123,12 +123,17 @@ EOF
 
 FROM_LOG=""
 FILTER=""
+GPU_DRIFT_GATE=0
 POSITIONAL=()
 while (( $# > 0 )); do
   case "$1" in
     --self-test)
       run_self_test
       exit 0
+      ;;
+    --gpu-drift-gate)
+      GPU_DRIFT_GATE=1
+      shift
       ;;
     --from-log)
       (( $# >= 2 )) || usage
@@ -218,9 +223,16 @@ else
   TMP_LOG="$(mktemp /tmp/esv_cuda_microbench_XXXXXX.log)"
   LOG_FILE="$TMP_LOG"
   RUN_LD_LIB="${ESV_ROOT}/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+  PROC_BENCH_BIN="${ESV_ROOT}/bin/es-proc-bench"
   for bin in "${BINS[@]}"; do
     echo "[cuda-bench] Running ${bin} --bench..."
-    if ! LD_LIBRARY_PATH="$RUN_LD_LIB" "$bin" --bench >>"$LOG_FILE" 2>&1; then
+    if [[ "$GPU_DRIFT_GATE" -eq 1 && -x "$PROC_BENCH_BIN" ]]; then
+      if ! LD_LIBRARY_PATH="$RUN_LD_LIB" "$PROC_BENCH_BIN" --min-samples 1 --warmup 0 --duration-ms 0 --gpu-drift-gate -- "$bin" --bench >>"$LOG_FILE" 2>&1; then
+        echo "[cuda-bench:FAIL] es-proc-bench --gpu-drift-gate failed for: ${bin} --bench" >&2
+        tail -n 30 "$LOG_FILE" >&2 || true
+        exit 1
+      fi
+    elif ! LD_LIBRARY_PATH="$RUN_LD_LIB" "$bin" --bench >>"$LOG_FILE" 2>&1; then
       echo "[cuda-bench:FAIL] test binary failed: ${bin} --bench" >&2
       tail -n 30 "$LOG_FILE" >&2 || true
       exit 1

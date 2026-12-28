@@ -118,12 +118,12 @@ fn route_sweep_body_leak_marker(body string) string {
 	return ''
 }
 
-fn route_sweep_append_unique(mut routes []string, mut seen map[string]bool, raw string) {
+fn route_sweep_append_unique(mut routes []string, mut seen map[string]bool, raw string, is_prefix bool) {
 	trimmed := raw.trim_space()
 	if trimmed.len == 0 || !trimmed.starts_with('/') {
 		return
 	}
-	normalized := if trimmed.len > 1 && trimmed.ends_with('/') {
+	normalized := if is_prefix && trimmed.len > 1 && trimmed.ends_with('/') {
 		'${trimmed}sweep-test-id'
 	} else {
 		trimmed
@@ -232,7 +232,7 @@ fn route_sweep_extract_from_file(full_path string, fn_sig string, mut routes []s
 			if line.starts_with("'/") || collecting_arm {
 				head := if line.contains('{') { line.all_before('{') } else { line }
 				for lit in route_sweep_extract_single_quoted_paths(head) {
-					route_sweep_append_unique(mut routes, mut seen, lit)
+					route_sweep_append_unique(mut routes, mut seen, lit, false)
 				}
 				collecting_arm = !line.contains('{')
 			}
@@ -242,7 +242,7 @@ fn route_sweep_extract_from_file(full_path string, fn_sig string, mut routes []s
 				idx := rem.index("starts_with('/") or { break }
 				after := rem[idx + "starts_with('".len..]
 				end_q := after.index("'") or { break }
-				route_sweep_append_unique(mut routes, mut seen, after[..end_q])
+				route_sweep_append_unique(mut routes, mut seen, after[..end_q], true)
 				rem = after[end_q + 1..]
 			}
 		}
@@ -317,6 +317,7 @@ fn test_dynamic_http_routes_auth_malformed_and_methods_sweep() {
 	infer_key := 'sweep-infer-key-012345'
 	bogus_key := 'sweep-bogus-key-012345'
 	_, mut h := route_sweep_new_authed_handler(api_key, read_key, infer_key)
+	defer { h.close_resources() }
 
 	mut auth_failures := []string{}
 	mut scoped_failures := []string{}

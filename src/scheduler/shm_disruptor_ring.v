@@ -270,8 +270,14 @@ pub fn new_shm_disruptor_ring(capacity u64, element_size u64, num_consumers int)
 	}
 	hdr := new_shm_layout_header(shm_layout_kind_ring, 64, element_size, capacity)!
 	// Self-validate encoded header bytes before exposing ring memory.
-	_ = decode_and_validate_shm_header(hdr.encode_bytes(), shm_layout_kind_ring, element_size,
+	dec_hdr := decode_and_validate_shm_header(hdr.encode_bytes(), shm_layout_kind_ring, element_size,
 		capacity)!
+	if dec_hdr.version != hdr.version || dec_hdr.kind != hdr.kind
+		|| dec_hdr.header_size != hdr.header_size || dec_hdr.alignment != hdr.alignment
+		|| dec_hdr.payload_size != hdr.payload_size || dec_hdr.element_size != hdr.element_size
+		|| dec_hdr.capacity != hdr.capacity || dec_hdr.checksum != hdr.checksum {
+		return error('shm ring header encode/decode round-trip mismatch')
+	}
 	mut slots := []ShmRingSlot{len: int(capacity)}
 	mut slab := []u8{len: int(capacity * element_size)}
 	mut cseqs := []PaddedSeq{len: num_consumers, init: PaddedSeq{

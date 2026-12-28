@@ -244,7 +244,7 @@ pub fn render_chat_segments_with_effort(msgs []ChatMessage, tools []ChatTool, en
 								push_segment(mut segs, sys_txt, false)
 							}
 							'tools' {
-								push_segment(mut segs, tools_block, false)
+								push_segment(mut segs, tools_block, true)
 							}
 							'user' {
 								push_segment(mut segs, user_txt, false)
@@ -311,7 +311,7 @@ pub fn render_chat_segments_with_effort(msgs []ChatMessage, tools []ChatTool, en
 			if wrote_sys_part {
 				push_segment(mut segs, '\n\n', true)
 			}
-			push_segment(mut segs, tools_block, false)
+			push_segment(mut segs, tools_block, true)
 			wrote_sys_part = true
 		}
 		if sys_content.len > 0 {
@@ -417,7 +417,7 @@ pub fn render_chat_prompt_with_effort(messages []ChatMessage, tools []ChatTool, 
 		return render_mistral_v15_chat_prompt_full(messages, tools, enable_thinking,
 			preserve_thinking, reasoning_effort, true)
 	}
-	tools_block := escape_chat_control_tags(format_tools_declaration(tools))
+	tools_block := format_tools_declaration(tools)
 	// Custom placeholder template: single-pass substitution; Jinja control tags (`{%`)
 	// fall through cleanly to the built-in Qwen4 template renderer.
 	if custom_template.len > 0 && !custom_template.contains('{%') {

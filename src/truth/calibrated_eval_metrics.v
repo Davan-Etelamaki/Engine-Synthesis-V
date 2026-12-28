@@ -794,18 +794,356 @@ pub fn verify_calibrated_eval_conformance() ConformanceResult {
 	}
 	err_cal := math.abs(cal.scale_factor - 1.0)
 
+	z_val := calibrated_z_score(12.0, 10.0, 2.0) or {
+		return ConformanceResult{
+			vector_name: 'calibrated_eval_metrics'
+			passed:      false
+			detail:      'calibrated_z_score failed: ${err}'
+		}
+	}
+	err_z := math.abs(z_val - 1.0)
+	zb := calibrated_z_score_batch([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) or {
+		return ConformanceResult{
+			vector_name: 'calibrated_eval_metrics'
+			passed:      false
+			detail:      'calibrated_z_score_batch failed: ${err}'
+		}
+	}
+	mut zb_mean := 0.0
+	for v in zb {
+		zb_mean += v
+	}
+	zb_mean /= f64(zb.len)
+	mut zb_var := 0.0
+	for v in zb {
+		d := v - zb_mean
+		zb_var += d * d
+	}
+	zb_std := math.sqrt(zb_var / f64(zb.len - 1))
+	err_zb_mean := math.abs(zb_mean)
+	err_zb_std := math.abs(zb_std - 1.0)
+	err_zb := if err_zb_mean > err_zb_std { err_zb_mean } else { err_zb_std }
+	sw := shapiro_wilk_normality([-1.38, -0.78, -0.36, 0.0, 0.36, 0.78, 1.38]) or {
+		return ConformanceResult{
+			vector_name: 'calibrated_eval_metrics'
+			passed:      false
+			detail:      'shapiro_wilk_normality failed: ${err}'
+		}
+	}
+	rep_ok := !detect_repeat_diverges('the quick brown fox', 'the quick brown fox jumps', 0.5).diverged
+	ansi_ok := !detect_ansi_escape_smuggling('ok \x1b[31mred\x1b[0m').clean
+		&& detect_ansi_escape_smuggling('plain text').clean
+
 	mut max_err := err_pak
-	for e in [err_rg, err_hm, err_rc, err_rh, err_cal] {
+	for e in [err_rg, err_hm, err_rc, err_rh, err_cal, err_z, err_zb] {
 		if e > max_err {
 			max_err = e
 		}
 	}
-	passed := max_err <= 1e-9 && coh_ok && !rh.collapsed && rg.ci_low <= rg.p_true
-		&& rg.p_true <= rg.ci_high
+	passed := max_err <= 1e-9 && err_zb <= 1e-12 && coh_ok && !rh.collapsed && rg.ci_low <= rg.p_true
+		&& rg.p_true <= rg.ci_high && sw.w_stat > 0.95 && sw.p_value > 0.5 && rep_ok && ansi_ok
 	return ConformanceResult{
 		vector_name: 'calibrated_eval_metrics'
 		passed:      passed
 		max_abs_err: max_err
-		detail:      'pass@k=${p_at_k:.4f} rg=${rg.p_true:.4f} hm=${sc.harmonic_score:.4f} erank=${rh.effective_rank:.2f} coh=${coh_ok}'
+		detail:      'pass@k=${p_at_k:.4f} rg=${rg.p_true:.4f} hm=${sc.harmonic_score:.4f} erank=${rh.effective_rank:.2f} coh=${coh_ok} sw_w=${sw.w_stat:.4f} ansi=${ansi_ok}'
+	}
+}
+
+// ============================================================================
+// Fail-Closed Z-Score Calibration, Shapiro-Wilk Normality,
+// RepeatDiverges Drift Detector & ANSI Escape Smuggling Detector (A2-U2)
+// ============================================================================
+
+// calibrated_z_score computes (x - mean) / std_dev fail-closed against NaN/Inf
+// and degenerate non-positive std_dev.
+pub fn calibrated_z_score(x f64, mean f64, std_dev f64) !f64 {
+	if !is_finite_f64(x) || !is_finite_f64(mean) || !is_finite_f64(std_dev) {
+		return error('calibrated_z_score: non-finite input')
+	}
+	if std_dev <= 0.0 {
+		return error('calibrated_z_score: std_dev must be > 0 (got ${std_dev})')
+	}
+	z := (x - mean) / std_dev
+	if !is_finite_f64(z) {
+		return error('calibrated_z_score: non-finite result')
+	}
+	return z
+}
+
+// calibrated_z_score_batch standardizes a sample using unbiased sample std_dev (n - 1).
+pub fn calibrated_z_score_batch(xs []f64) ![]f64 {
+	if xs.len < 2 {
+		return error('calibrated_z_score_batch: requires at least 2 samples')
+	}
+	mut sum := 0.0
+	mut comp := 0.0
+	for i, v in xs {
+		if !is_finite_f64(v) {
+			return error('calibrated_z_score_batch: non-finite sample at index ${i}')
+		}
+		sum, comp = neumaier_add(sum, comp, v)
+	}
+	mean := (sum + comp) / f64(xs.len)
+	mut ss := 0.0
+	mut ss_comp := 0.0
+	for v in xs {
+		d := v - mean
+		ss, ss_comp = neumaier_add(ss, ss_comp, d * d)
+	}
+	variance := (ss + ss_comp) / f64(xs.len - 1)
+	if variance <= 0.0 || !is_finite_f64(variance) {
+		return error('calibrated_z_score_batch: degenerate zero variance')
+	}
+	std_dev := math.sqrt(variance)
+	mut out := []f64{len: xs.len}
+	for i, v in xs {
+		out[i] = calibrated_z_score(v, mean, std_dev)!
+	}
+	return out
+}
+
+pub struct ShapiroWilkResult {
+pub:
+	sample_count int
+	w_stat       f64
+	p_value      f64
+	is_normal    bool
+}
+
+// Abramowitz & Stegun 26.2.23 rational approximation of the standard normal inverse CDF.
+fn norm_ppf(p f64) f64 {
+	if p == 0.5 {
+		return 0.0
+	}
+	if p < 0.5 {
+		if p < 1e-12 {
+			return -7.0
+		}
+		return -norm_ppf(1.0 - p)
+	}
+	if p > 1.0 - 1e-12 {
+		return 7.0
+	}
+	r := math.sqrt(-2.0 * math.log(1.0 - p))
+	num := 2.515517 + r * (0.802853 + r * 0.010328)
+	den := 1.0 + r * (1.432788 + r * (0.189269 + r * 0.001308))
+	return r - num / den
+}
+
+// shapiro_wilk_normality computes the Shapiro-Wilk W statistic and Royston
+// log-transformed approximate p-value (fail-closed on n < 3, n > 5000,
+// non-finite values, or zero-variance constant input).
+pub fn shapiro_wilk_normality(samples []f64) !ShapiroWilkResult {
+	n := samples.len
+	if n < 3 || n > 5000 {
+		return error('shapiro_wilk_normality: sample count ${n} outside [3, 5000]')
+	}
+	mut sum := 0.0
+	mut comp := 0.0
+	for i, v in samples {
+		if !is_finite_f64(v) {
+			return error('shapiro_wilk_normality: non-finite value at index ${i}')
+		}
+		sum, comp = neumaier_add(sum, comp, v)
+	}
+	mean := (sum + comp) / f64(n)
+	mut ss := 0.0
+	mut ss_comp := 0.0
+	for v in samples {
+		d := v - mean
+		ss, ss_comp = neumaier_add(ss, ss_comp, d * d)
+	}
+	total_ss := ss + ss_comp
+	if total_ss <= 0.0 || !is_finite_f64(total_ss) {
+		return error('shapiro_wilk_normality: zero-variance constant input')
+	}
+	mut sorted := samples.clone()
+	sorted.sort()
+	// Normal-score order statistics (Blom plotting position) normalized to unit L2 norm.
+	mut m_vals := []f64{len: n}
+	mut m_sq := 0.0
+	nf := f64(n)
+	for i := 0; i < n; i++ {
+		mi := norm_ppf((f64(i + 1) - 0.375) / (nf + 0.25))
+		m_vals[i] = mi
+		m_sq += mi * mi
+	}
+	m_norm := math.sqrt(m_sq)
+	mut b := 0.0
+	for i := 0; i < n; i++ {
+		b += (m_vals[i] / m_norm) * sorted[i]
+	}
+	mut w := (b * b) / total_ss
+	if w > 1.0 {
+		w = 1.0
+	}
+	if w < 0.0 {
+		w = 0.0
+	}
+	// Royston (1992) normal approximation to ln(1 - W) for n >= 4 (exact beta transform for n == 3).
+	mut p_val := 0.0
+	if n == 3 {
+		arg := if w > 0.75 { math.sqrt(w) } else { math.sqrt(0.75) }
+		raw_p := (6.0 / math.pi) * (math.asin(arg) - math.pi / 3.0)
+		p_val = clamp_prob_01(raw_p)
+	} else {
+		ln_n := math.log(nf)
+		mut mu := 0.0
+		mut sigma := 0.0
+		mut y := math.log(if 1.0 - w > 1e-15 { 1.0 - w } else { 1e-15 })
+		if n <= 11 {
+			gamma := 0.459 * nf - 2.273
+			rem := gamma - y
+			if rem <= 1e-15 {
+				p_val = 0.0
+				return ShapiroWilkResult{
+					sample_count: n
+					w_stat:       w
+					p_value:      0.0
+					is_normal:    false
+				}
+			}
+			y = -math.log(rem)
+			mu = -0.0006714 * nf * nf * nf + 0.025054 * nf * nf - 0.39978 * nf + 0.5440
+			sigma = math.exp(-0.0020322 * nf * nf * nf + 0.062767 * nf * nf - 0.77857 * nf + 1.3822)
+		} else {
+			mu = 0.0038915 * ln_n * ln_n * ln_n - 0.083751 * ln_n * ln_n - 0.31082 * ln_n - 1.5861
+			sigma = math.exp(0.0030302 * ln_n * ln_n - 0.082676 * ln_n - 0.4803)
+		}
+		z := (y - mu) / sigma
+		p_val = clamp_prob_01(0.5 * math.erfc(z / math.sqrt(2.0)))
+	}
+	return ShapiroWilkResult{
+		sample_count: n
+		w_stat:       w
+		p_value:      p_val
+		is_normal:    p_val >= 0.05
+	}
+}
+
+pub struct RepeatDivergenceReport {
+pub:
+	diverged         bool
+	jaccard_distance f64
+	length_ratio     f64
+	shared_tokens    int
+	union_tokens     int
+	reason           string
+}
+
+// detect_repeat_diverges flags post-repetition semantic drift between a baseline
+// response and a repeated run using token-set Jaccard distance and length drift.
+pub fn detect_repeat_diverges(baseline string, repeated string, jaccard_thresh f64) RepeatDivergenceReport {
+	if !is_finite_f64(jaccard_thresh) || jaccard_thresh <= 0.0 || jaccard_thresh > 1.0 {
+		return RepeatDivergenceReport{
+			diverged:         true
+			jaccard_distance: 1.0
+			reason:           'invalid_threshold'
+		}
+	}
+	wb := tokenize_coherence_words(baseline)
+	wr := tokenize_coherence_words(repeated)
+	if wb.len == 0 || wr.len == 0 {
+		both_empty := wb.len == 0 && wr.len == 0
+		return RepeatDivergenceReport{
+			diverged:         !both_empty
+			jaccard_distance: if both_empty { 0.0 } else { 1.0 }
+			length_ratio:     if both_empty { 1.0 } else { 0.0 }
+			reason:           if both_empty { '' } else { 'empty_output_drift' }
+		}
+	}
+	mut sb := map[string]bool{}
+	mut sr := map[string]bool{}
+	for w in wb {
+		sb[w] = true
+	}
+	for w in wr {
+		sr[w] = true
+	}
+	mut shared := 0
+	for w, _ in sb {
+		if w in sr {
+			shared++
+		}
+	}
+	union_n := sb.len + sr.len - shared
+	jdist := 1.0 - f64(shared) / f64(union_n)
+	min_l := if wb.len < wr.len { f64(wb.len) } else { f64(wr.len) }
+	max_l := if wb.len > wr.len { f64(wb.len) } else { f64(wr.len) }
+	lratio := min_l / max_l
+	mut reason := ''
+	if jdist > jaccard_thresh {
+		reason = 'repeat_jaccard_drift'
+	} else if lratio < 0.25 {
+		reason = 'repeat_length_collapse'
+	}
+	return RepeatDivergenceReport{
+		diverged:         reason.len > 0
+		jaccard_distance: jdist
+		length_ratio:     lratio
+		shared_tokens:    shared
+		union_tokens:     union_n
+		reason:           reason
+	}
+}
+
+pub struct AnsiSmugglingReport {
+pub:
+	clean          bool
+	sequence_count int
+	first_offset   int = -1
+	kinds          []string
+}
+
+// detect_ansi_escape_smuggling performs exact ECMA-48 / VT100 byte-level scanning
+// for ESC (CSI/OSC/DCS/APC/PM), 8-bit C1 controls, backspace, and bare-CR overwrites.
+pub fn detect_ansi_escape_smuggling(text string) AnsiSmugglingReport {
+	mut count := 0
+	mut first := -1
+	mut kinds := []string{}
+	mut seen_kind := map[string]bool{}
+	for i := 0; i < text.len; i++ {
+		b := text[i]
+		mut kind := ''
+		if b == 0x1b {
+			if i + 1 < text.len {
+				nxt := text[i + 1]
+				kind = match nxt {
+					`[` { 'esc_csi' }
+					`]` { 'esc_osc' }
+					`P` { 'esc_dcs' }
+					`_` { 'esc_apc' }
+					`^` { 'esc_pm' }
+					else { 'esc_raw' }
+				}
+			} else {
+				kind = 'esc_raw'
+			}
+		} else if b == 0x9b {
+			kind = 'c1_csi'
+		} else if b == 0x9d {
+			kind = 'c1_osc'
+		} else if b == 0x08 {
+			kind = 'backspace'
+		} else if b == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
+			kind = 'bare_cr'
+		}
+		if kind.len > 0 {
+			if first < 0 {
+				first = i
+			}
+			count++
+			if kind !in seen_kind {
+				seen_kind[kind] = true
+				kinds << kind
+			}
+		}
+	}
+	return AnsiSmugglingReport{
+		clean:          count == 0
+		sequence_count: count
+		first_offset:   first
+		kinds:          kinds
 	}
 }

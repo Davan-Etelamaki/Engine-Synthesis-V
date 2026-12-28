@@ -482,7 +482,7 @@ nc_moe_mxfp4_w2_wmma_m64_f32_kernel(
                 const int n = n_base + n_loc;
                 if (n < latent_dim) {
                     const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
-                    out_sum_f32[(rk * split_k + split_z) * latent_dim + n] = 0.0f;
+                    atomicExch(&out_sum_f32[(rk * split_k + split_z) * latent_dim + n], 0.0f);
                 }
             }
         }
@@ -501,7 +501,7 @@ nc_moe_mxfp4_w2_wmma_m64_f32_kernel(
                 const int n = n_base + n_loc;
                 if (n < latent_dim) {
                     const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
-                    out_sum_f32[(rk * split_k + split_z) * latent_dim + n] = 0.0f;
+                    atomicExch(&out_sum_f32[(rk * split_k + split_z) * latent_dim + n], 0.0f);
                 }
             }
         }

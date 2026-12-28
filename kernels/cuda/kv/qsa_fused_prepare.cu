@@ -62,7 +62,10 @@ __device__ __forceinline__ float qsa_block_sum(float v, float* sh_red, int d, in
         if (lane == 0) sh_red[0] = s;
     }
     __syncthreads();
-    return sh_red[0];
+    const float total = sh_red[0];
+    // Prevent the next call in a loop from overwriting sh_red before all warps read sh_red[0].
+    __syncthreads();
+    return total;
 }
 
 __device__ __forceinline__ void qsa_block_sum2(
@@ -139,7 +142,10 @@ __device__ __forceinline__ float qsa_block_max(float v, float* sh_red, int d, in
         if (lane == 0) sh_red[0] = m;
     }
     __syncthreads();
-    return sh_red[0];
+    const float total = sh_red[0];
+    // Prevent the next call in a loop from overwriting sh_red before all warps read sh_red[0].
+    __syncthreads();
+    return total;
 }
 
 // One-launch fused QSA prepare:
@@ -426,7 +432,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_radix_hist_pass_kernel(
 {
     __shared__ uint32_t sh_h[256];
     const int tid = (int)threadIdx.x;
-    sh_h[tid] = 0u;
+    atomicExch(&sh_h[tid], 0u);
     const int stride = (int)gridDim.x * (int)blockDim.x;
     const int start_i = (int)blockIdx.x * (int)blockDim.x + tid;
     __syncthreads();

@@ -3,8 +3,271 @@
 // Shared internal device helpers and launchers for grouped EXL3 MoE gate+up projection.
 
 #include "moe/moe_common.cuh"
+#include <mutex>
 
 namespace es_internal_moe_gu {
+
+constexpr int kGuMaxDevs = 16;
+constexpr int kGuMaxStreams = 32;
+
+struct GuSplitKScratch {
+    float* partials = nullptr;
+    size_t cap_floats = 0;
+    bool p_pinned = false;
+    int32_t* done = nullptr;
+    size_t cap_done = 0;
+    bool d_pinned = false;
+};
+
+struct GuSplitKSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    GuSplitKScratch dec;
+    GuSplitKScratch prefill;
+};
+
+struct GuRotXScratch {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    half* x_rot = nullptr;
+    size_t cap_halfs = 0;
+    bool pinned = false;
+};
+
+template <typename SlotT>
+inline SlotT* gu_find_slot(
+    SlotT slots[kGuMaxDevs][kGuMaxStreams], int dev, cudaStream_t stream, bool allow_create)
+{
+    int free_idx = -1;
+    for (int i = 0; i < kGuMaxStreams; ++i) {
+        if (slots[dev][i].valid) {
+            if (slots[dev][i].stream == stream) {
+                return &slots[dev][i];
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (!allow_create || free_idx < 0) {
+        return nullptr;
+    }
+    SlotT& sl = slots[dev][free_idx];
+    sl.valid = true;
+    sl.stream = stream;
+    return &sl;
+}
+
+struct GuSplitKTable {
+    std::mutex mu;
+    GuSplitKSlot slots[kGuMaxDevs][kGuMaxStreams];
+    es_internal::EsRetiredBuf* retired[kGuMaxDevs] = {};
+};
+
+struct GuRotXTable {
+    std::mutex mu;
+    GuRotXScratch slots[kGuMaxDevs][kGuMaxStreams];
+    es_internal::EsRetiredBuf* retired[kGuMaxDevs] = {};
+};
+
+inline GuSplitKTable& gu_splitk_table() {
+    static GuSplitKTable t;
+    return t;
+}
+
+inline GuRotXTable& gu_rot_x_table() {
+    static GuRotXTable t;
+    return t;
+}
+
+inline void gu_splitk_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kGuMaxDevs) {
+        return;
+    }
+    GuSplitKTable& t = gu_splitk_table();
+    bool drain = false;
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int i = 0; i < kGuMaxStreams; ++i) {
+            GuSplitKSlot& sl = t.slots[dev][i];
+            if (sl.valid && sl.stream == s) {
+                sl.dec.p_pinned = false;
+                sl.dec.d_pinned = false;
+                sl.prefill.p_pinned = false;
+                sl.prefill.d_pinned = false;
+            }
+        }
+        drain = (t.retired[dev] != nullptr);
+    }
+    if (drain && es_internal::es_dev_active_captured_graphs(dev) == 0) {
+        (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, dev);
+    }
+}
+
+inline void gu_splitk_on_release(int cur_dev, cudaStream_t s) {
+    GuSplitKTable& t = gu_splitk_table();
+    int32_t act[kGuMaxDevs] = {};
+    for (int d = 0; d < kGuMaxDevs; ++d) {
+        if (s == nullptr || cur_dev < 0 || d == cur_dev) {
+            act[d] = es_internal::es_dev_active_captured_graphs(d);
+        }
+    }
+    bool drain[kGuMaxDevs] = {};
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int d = 0; d < kGuMaxDevs; ++d) {
+            if (s != nullptr && cur_dev >= 0 && d != cur_dev) {
+                continue;
+            }
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            for (int i = 0; i < kGuMaxStreams; ++i) {
+                GuSplitKSlot& sl = t.slots[d][i];
+                if (!sl.valid) {
+                    continue;
+                }
+                const bool sl_pinned = sl.dec.p_pinned || sl.dec.d_pinned ||
+                                       sl.prefill.p_pinned || sl.prefill.d_pinned;
+                if (sl.stream != s) {
+                    if (sl_pinned) {
+                        any_pinned_left = true;
+                    }
+                    continue;
+                }
+                touched = true;
+                if (sl_pinned) {
+                    released_pinned = true;
+                }
+                auto rf = [&](auto*& p, bool pin) {
+                    if (p) {
+                        es_internal::moe_retire_or_free_ptr(p, d, &t.retired[d], pin || act[d] > 0);
+                        p = nullptr;
+                    }
+                };
+                rf(sl.dec.partials, sl.dec.p_pinned);
+                rf(sl.dec.done, sl.dec.d_pinned);
+                rf(sl.prefill.partials, sl.prefill.p_pinned);
+                rf(sl.prefill.done, sl.prefill.d_pinned);
+                sl = GuSplitKSlot{};
+            }
+            if (touched && !released_pinned && !any_pinned_left &&
+                act[d] == 0 && t.retired[d] != nullptr) {
+                drain[d] = true;
+            }
+        }
+    }
+    for (int d = 0; d < kGuMaxDevs; ++d) {
+        if (drain[d]) {
+            (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, d);
+        }
+    }
+}
+
+inline void gu_rot_x_on_unpin(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= kGuMaxDevs) {
+        return;
+    }
+    GuRotXTable& t = gu_rot_x_table();
+    bool drain = false;
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int i = 0; i < kGuMaxStreams; ++i) {
+            if (t.slots[dev][i].valid && t.slots[dev][i].stream == s) {
+                t.slots[dev][i].pinned = false;
+            }
+        }
+        drain = (t.retired[dev] != nullptr);
+    }
+    if (drain && es_internal::es_dev_active_captured_graphs(dev) == 0) {
+        (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, dev);
+    }
+}
+
+inline void gu_rot_x_on_release(int cur_dev, cudaStream_t s) {
+    GuRotXTable& t = gu_rot_x_table();
+    int32_t act[kGuMaxDevs] = {};
+    for (int d = 0; d < kGuMaxDevs; ++d) {
+        if (s == nullptr || cur_dev < 0 || d == cur_dev) {
+            act[d] = es_internal::es_dev_active_captured_graphs(d);
+        }
+    }
+    bool drain[kGuMaxDevs] = {};
+    {
+        std::lock_guard<std::mutex> lock(t.mu);
+        for (int d = 0; d < kGuMaxDevs; ++d) {
+            if (s != nullptr && cur_dev >= 0 && d != cur_dev) {
+                continue;
+            }
+            bool touched = false;
+            bool released_pinned = false;
+            bool any_pinned_left = false;
+            for (int i = 0; i < kGuMaxStreams; ++i) {
+                GuRotXScratch& sl = t.slots[d][i];
+                if (!sl.valid) {
+                    continue;
+                }
+                if (sl.stream != s) {
+                    if (sl.pinned) {
+                        any_pinned_left = true;
+                    }
+                    continue;
+                }
+                touched = true;
+                if (sl.pinned) {
+                    released_pinned = true;
+                }
+                if (sl.x_rot) {
+                    es_internal::moe_retire_or_free_ptr(
+                        sl.x_rot, d, &t.retired[d], sl.pinned || act[d] > 0);
+                }
+                sl = GuRotXScratch{};
+            }
+            if (touched && !released_pinned && !any_pinned_left &&
+                act[d] == 0 && t.retired[d] != nullptr) {
+                drain[d] = true;
+            }
+        }
+    }
+    for (int d = 0; d < kGuMaxDevs; ++d) {
+        if (drain[d]) {
+            (void)es_internal::es_drain_retired_bufs_device_wide(t.retired, t.mu, d);
+        }
+    }
+}
+
+inline bool gu_ensure_buf(
+    void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
+    size_t need_bytes, size_t alloc_bytes, bool zero_init,
+    cudaStream_t stream, bool capturing, int dev, es_internal::EsRetiredBuf** retired)
+{
+    if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
+        if (capturing) {
+            *slot_pinned = true;
+        }
+        return true;
+    }
+    if (capturing) {
+        return false;
+    }
+    void* new_ptr = nullptr;
+    if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (zero_init && cudaMemsetAsync(new_ptr, 0, alloc_bytes, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(new_ptr);
+        return false;
+    }
+    if (*slot_ptr != nullptr) {
+        // Always retire replaced non-null buffers under the table mutex so a concurrent
+        // host thread holding the previous pointer on the same stream cannot UAF.
+        es_internal::moe_retire_or_free_ptr(*slot_ptr, dev, retired, true);
+    }
+    *slot_ptr = new_ptr;
+    *slot_cap = alloc_bytes;
+    return true;
+}
 
 __device__ __forceinline__ uint4 moe_ld_evict_first_128b_u32x4(const uint32_t* ptr, uint64_t l2_pol) {
 #if ES_USE_L2_CACHE_HINT

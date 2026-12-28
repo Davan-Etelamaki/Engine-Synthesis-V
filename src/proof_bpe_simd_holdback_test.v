@@ -286,14 +286,14 @@ fn test_proof_short_pretoken_cache_layout_and_roundtrip() {
 	assert !ok_big0
 
 	// Key bounds: 1..15 bytes succeed; 0 or 16 bytes fail.
-	k1 := tokenizer.pack_short_pretoken_key('a'.bytes()) or { panic(err) }
+	k1 := tokenizer.pack_short_pretoken_str('a') or { panic(err) }
 	assert (k1.hi >> 56) == 1
-	k15 := tokenizer.pack_short_pretoken_key('123456789012345'.bytes()) or { panic(err) }
+	k15 := tokenizer.pack_short_pretoken_str('123456789012345') or { panic(err) }
 	assert (k15.hi >> 56) == 15
-	if _ := tokenizer.pack_short_pretoken_key([]u8{}) {
+	if _ := tokenizer.pack_short_pretoken_str('') {
 		assert false, 'empty key must fail'
 	}
-	if _ := tokenizer.pack_short_pretoken_key('1234567890123456'.bytes()) {
+	if _ := tokenizer.pack_short_pretoken_str('1234567890123456') {
 		assert false, '16-byte key must fail'
 	}
 
@@ -317,7 +317,7 @@ fn test_proof_short_pretoken_cache_layout_and_roundtrip() {
 		expected[ks] = ids
 	}
 	for ks, want_ids in expected {
-		got := cache.get(ks.bytes()) or {
+		got := cache.get_str(ks) or {
 			assert false, 'cache miss on inserted key ${ks}'
 			return
 		}
@@ -330,7 +330,7 @@ fn test_proof_short_pretoken_cache_layout_and_roundtrip() {
 	assert cache.count == 0
 	assert cache.load_factor() == 0.0
 	assert cache.generations == prev_gen + 1
-	assert cache.get('a'.bytes()) == none
+	assert cache.get_str('a') == none
 }
 
 // ============================================================================

@@ -1,11 +1,18 @@
 module recovery
 
+import crypto.rand
+import encoding.hex
 import os
+import storage
 
 #include <fcntl.h>
 #include <unistd.h>
 
 fn C.fsync(fd int) int
+fn C.read(fd int, buf voidptr, count u64) i64
+
+const wal_open_safe_flags = C.O_NOFOLLOW | C.O_NONBLOCK | C.O_CLOEXEC
+const wal_dir_safe_flags = C.O_RDONLY | C.O_DIRECTORY | C.O_NOFOLLOW | C.O_CLOEXEC
 
 // Append-only intent-logged crash recovery WAL journal.
 // Framing:
@@ -95,16 +102,85 @@ pub mut:
 	durable_writes   u64
 }
 
-fn journal_crc32c(data []u8) u32 {
-	mut crc := u32(0xffffffff)
-	for b in data {
-		crc ^= u32(b)
-		for _ in 0 .. 8 {
-			mask := u32(-(i32(crc & u32(1))))
-			crc = (crc >> 1) ^ (u32(0x82f63b78) & mask)
-		}
+fn wal_unique_temp_path(target_path string) !string {
+	b := rand.bytes(6)!
+	return '${target_path}.${os.getpid()}.${hex.encode(b)}.tmp'
+}
+
+fn wal_remove_tmp_checked(path string, label string) {
+	os.rm(path) or {
+		eprintln('[recovery] WARN: cleanup remove failed for ${label} (${path}): ${err}')
 	}
-	return ~crc
+}
+
+fn wal_read_all_safe(path string) ![]u8 {
+	fd := C.open(&char(path.str), C.O_RDONLY | wal_open_safe_flags, u32(0))
+	if fd < 0 {
+		return error('intent journal: safe open failed for ${path} (errno=${C.errno})')
+	}
+	mut out := []u8{}
+	mut buf := []u8{len: 8192}
+	for {
+		n := C.read(fd, buf.data, u64(buf.len))
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			err_no := C.errno
+			if C.close(fd) != 0 {
+				eprintln('[recovery] WARN: close failed after read error on ${path} (errno=${C.errno})')
+			}
+			return error('intent journal: read failed for ${path} (errno=${err_no})')
+		}
+		if n == 0 {
+			break
+		}
+		out << buf[..int(n)]
+	}
+	if C.close(fd) != 0 {
+		return error('intent journal: close failed after read on ${path} (errno=${C.errno})')
+	}
+	return out
+}
+
+fn wal_write_temp_atomic(target_path string, parent string, data []u8, label string) ! {
+	tmp_path := wal_unique_temp_path(target_path)!
+	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | wal_open_safe_flags,
+		u32(0o600))
+	if fd < 0 {
+		return error('intent journal ${label}: failed to create ${tmp_path} (errno=${C.errno})')
+	}
+	wal_write_all(fd, data) or {
+		if C.close(fd) != 0 {
+			eprintln('[recovery] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		}
+		wal_remove_tmp_checked(tmp_path, label)
+		return err
+	}
+	fs_rc := C.fsync(fd)
+	cl_rc := C.close(fd)
+	if fs_rc != 0 {
+		wal_remove_tmp_checked(tmp_path, label)
+		return error('intent journal ${label}: fsync failed on ${tmp_path} (errno=${C.errno})')
+	}
+	if cl_rc != 0 {
+		wal_remove_tmp_checked(tmp_path, label)
+		return error('intent journal ${label}: close failed on ${tmp_path} (errno=${C.errno})')
+	}
+	// Readback verification before atomic rename.
+	verify_bytes := wal_read_all_safe(tmp_path) or {
+		wal_remove_tmp_checked(tmp_path, label)
+		return error('intent journal ${label}: readback failed on ${tmp_path}: ${err}')
+	}
+	if verify_bytes.len != data.len || storage.crc32c(verify_bytes) != storage.crc32c(data) {
+		wal_remove_tmp_checked(tmp_path, label)
+		return error('intent journal ${label}: readback CRC32C/length mismatch on ${tmp_path}')
+	}
+	os.mv(tmp_path, target_path) or {
+		wal_remove_tmp_checked(tmp_path, label)
+		return error('intent journal ${label}: rename failed ${tmp_path} -> ${target_path}: ${err}')
+	}
+	wal_fsync_dir(parent)!
 }
 
 @[inline]
@@ -142,8 +218,14 @@ fn wal_write_all(fd int, data []u8) ! {
 		ptr := unsafe { &u8(data.data) + written }
 		rem := data.len - written
 		n := C.write(fd, voidptr(ptr), uint(rem))
-		if n <= 0 {
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
 			return error('intent journal: write failed at ${written}/${data.len} (errno=${C.errno})')
+		}
+		if n == 0 {
+			return error('intent journal: short write at ${written}/${data.len} (errno=${C.errno})')
 		}
 		written += int(n)
 	}
@@ -153,14 +235,17 @@ fn wal_fsync_dir(dir string) ! {
 	if dir.len == 0 {
 		return
 	}
-	dfd := C.open(&char(dir.str), C.O_RDONLY, u32(0))
+	dfd := C.open(&char(dir.str), wal_dir_safe_flags, u32(0))
 	if dfd < 0 {
-		return error('intent journal: open parent dir failed for ${dir}')
+		return error('intent journal: open parent dir failed for ${dir} (errno=${C.errno})')
 	}
 	rc := C.fsync(dfd)
-	_ = C.close(dfd)
+	crc := C.close(dfd)
 	if rc != 0 {
-		return error('intent journal: fsync parent dir failed for ${dir}')
+		return error('intent journal: fsync parent dir failed for ${dir} (errno=${C.errno})')
+	}
+	if crc != 0 {
+		return error('intent journal: close parent dir failed for ${dir} (errno=${C.errno})')
 	}
 }
 
@@ -229,7 +314,7 @@ fn encode_wal_record(rec_kind u8, op_kind u8, tx_id u64, payload []u8) []u8 {
 	wal_append_u32_le(mut rec, u32(payload.len))
 	wal_append_u64_le(mut rec, tx_id)
 	rec << payload
-	crc := journal_crc32c(rec)
+	crc := storage.crc32c(rec)
 	wal_append_u32_le(mut rec, crc)
 	return rec
 }
@@ -251,27 +336,9 @@ pub fn new_intent_journal(path string) !IntentJournal {
 	if os.exists(path) {
 		rep := recover_intent_journal(path)!
 		if rep.torn_tail_bytes > 0 {
-			raw := os.read_bytes(path)!
+			raw := wal_read_all_safe(path)!
 			valid_prefix := raw[..int(rep.valid_bytes)]
-			tmp_path := '${path}.${os.getpid()}.repair.tmp'
-			os.rm(tmp_path) or {}
-			rfd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
-			if rfd < 0 {
-				return error('intent journal: failed to create torn-tail repair tmp ${tmp_path} (errno=${C.errno})')
-			}
-			wal_write_all(rfd, valid_prefix) or {
-				_ = C.close(rfd)
-				os.rm(tmp_path) or {}
-				return err
-			}
-			fs_rc := C.fsync(rfd)
-			cl_rc := C.close(rfd)
-			if fs_rc != 0 || cl_rc != 0 {
-				os.rm(tmp_path) or {}
-				return error('intent journal: fsync/close failed during torn-tail repair on ${tmp_path}')
-			}
-			os.mv(tmp_path, path)!
-			wal_fsync_dir(parent)!
+			wal_write_temp_atomic(path, parent, valid_prefix, 'torn_tail_repair')!
 		}
 		j.committed_txs = rep.committed_txs.clone()
 		j.prune_committed_history()
@@ -279,20 +346,7 @@ pub fn new_intent_journal(path string) !IntentJournal {
 		j.next_tx_id = rep.highest_tx_id + 1
 	} else {
 		hdr := encode_wal_header()
-		fd := C.open(&char(path.str), C.O_WRONLY | C.O_CREAT | C.O_TRUNC, u32(0o600))
-		if fd < 0 {
-			return error('intent journal: failed to create ${path} (errno=${C.errno})')
-		}
-		wal_write_all(fd, hdr) or {
-			_ = C.close(fd)
-			return err
-		}
-		rc := C.fsync(fd)
-		_ = C.close(fd)
-		if rc != 0 {
-			return error('intent journal: fsync header failed for ${path}')
-		}
-		wal_fsync_dir(parent)!
+		wal_write_temp_atomic(path, parent, hdr, 'wal_create')!
 	}
 	return j
 }
@@ -302,18 +356,23 @@ fn (mut j IntentJournal) append_durable(rec []u8) ! {
 		j.durable_writes++
 		return
 	}
-	fd := C.open(&char(j.path.str), C.O_WRONLY | C.O_APPEND, u32(0o600))
+	fd := C.open(&char(j.path.str), C.O_WRONLY | C.O_APPEND | wal_open_safe_flags, u32(0o600))
 	if fd < 0 {
 		return error('intent journal: failed to open ${j.path} for append (errno=${C.errno})')
 	}
 	wal_write_all(fd, rec) or {
-		_ = C.close(fd)
+		if C.close(fd) != 0 {
+			eprintln('[recovery] WARN: close failed after append error on ${j.path} (errno=${C.errno})')
+		}
 		return err
 	}
 	rc := C.fsync(fd)
-	_ = C.close(fd)
+	clc := C.close(fd)
 	if rc != 0 {
-		return error('intent journal: fsync append failed for ${j.path}')
+		return error('intent journal: fsync append failed for ${j.path} (errno=${C.errno})')
+	}
+	if clc != 0 {
+		return error('intent journal: close append failed for ${j.path} (errno=${C.errno})')
 	}
 	j.durable_writes++
 }
@@ -377,7 +436,7 @@ pub fn (mut j IntentJournal) abort_intent(tx_id u64, reason string) ! {
 // at EOF while rejecting invalid headers or mid-stream corruption, and builds
 // a LIFO rollback plan for all uncommitted intents.
 pub fn recover_intent_journal(path string) !JournalRecoveryReport {
-	raw := os.read_bytes(path)!
+	raw := wal_read_all_safe(path)!
 	if raw.len < intent_wal_header_len {
 		return error('intent journal: truncated header (${raw.len} bytes)')
 	}
@@ -418,7 +477,7 @@ pub fn recover_intent_journal(path string) !JournalRecoveryReport {
 		}
 		body := raw[pos..pos + intent_rec_hdr_len + int(plen)]
 		stored_crc := wal_read_u32_le(raw, pos + intent_rec_hdr_len + int(plen))
-		got_crc := journal_crc32c(body)
+		got_crc := storage.crc32c(body)
 		if got_crc != stored_crc {
 			// If this is the final trailing record (torn crash write), stop cleanly;
 			// if more valid records exist after it, this is mid-stream corruption.
@@ -522,25 +581,7 @@ pub fn (mut j IntentJournal) compact() !CompactionStats {
 	if parent.len > 0 && !os.is_dir(parent) {
 		os.mkdir_all(parent)!
 	}
-	tmp_path := '${j.path}.${os.getpid()}.tmp'
-	os.rm(tmp_path) or {}
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
-	if fd < 0 {
-		return error('intent journal compact: failed to create ${tmp_path} (errno=${C.errno})')
-	}
-	wal_write_all(fd, out) or {
-		_ = C.close(fd)
-		os.rm(tmp_path) or {}
-		return err
-	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
-	if fs_rc != 0 || cl_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('intent journal compact: fsync/close failed on ${tmp_path}')
-	}
-	os.mv(tmp_path, j.path)!
-	wal_fsync_dir(parent)!
+	wal_write_temp_atomic(j.path, parent, out, 'wal_compact')!
 	j.compaction_count++
 	dropped := int(j.aborted_count) + pruned
 	j.aborted_count = 0

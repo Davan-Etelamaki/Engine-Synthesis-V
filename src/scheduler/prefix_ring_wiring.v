@@ -7,6 +7,9 @@ import kv
 // It requires both model page hooks and packs exactly the representation that
 // restore_prefix_ring_record consumes; any missing hook/slab/state fails closed.
 fn (mut s Scheduler) capture_prefix_ring_record(ckpt_id int, slot int, prefix_pages []int, ps int, tokens []u32) bool {
+	if ckpt_id >= 0 {
+		s.prefix_ring_records.delete(ckpt_id)
+	}
 	if ckpt_id < 0 || prefix_pages.len == 0 || ps <= 0 || tokens.len == 0 {
 		eprintln('[scheduler] WARN: prefix ring capture rejected invalid args ckpt=${ckpt_id}')
 		return false
@@ -91,15 +94,18 @@ fn (mut s Scheduler) clear_gdn_checkpoint_and_ring(ckpt_id int) {
 	s.prefix_ring_records.delete(ckpt_id)
 }
 
-// prune_prefix_ring_records enforces a hard cap matching gdn_milestones max
-// slots and removes entries whose checkpoint is no longer resident.
+// prune_prefix_ring_records enforces a hard cap matching min(gdn_milestones max
+// slots, prefix_ring.ring_cap) and removes entries whose checkpoint is no longer resident.
 fn (mut s Scheduler) prune_prefix_ring_records() {
-	max_cap := if s.gdn_milestones.slabs.len > 0 {
+	mut max_cap := if s.gdn_milestones.slabs.len > 0 {
 		s.gdn_milestones.slabs.len
 	} else if s.gdn_milestones.capacity > 0 {
 		s.gdn_milestones.capacity
 	} else {
 		64
+	}
+	if s.pt != unsafe { nil } && s.pt.prefix_ring.ring_cap > 0 && s.pt.prefix_ring.ring_cap < max_cap {
+		max_cap = s.pt.prefix_ring.ring_cap
 	}
 	if s.prefix_ring_records.len <= max_cap {
 		return
@@ -144,6 +150,10 @@ fn (mut s Scheduler) restore_prefix_ring_record(ckpt_id int, dst_pages []int) bo
 		eprintln('[scheduler] WARN: prefix ring import hook unavailable ckpt=${ckpt_id}')
 		return false
 	}
+	exp_fn := s.on_export_kv_page or {
+		eprintln('[scheduler] WARN: prefix ring export hook unavailable ckpt=${ckpt_id}')
+		return false
+	}
 	rec := s.prefix_ring_records[ckpt_id]
 	if rec.page_ids.len == 0 || rec.page_size <= 0 || dst_pages.len == 0 || dst_pages.len != rec.page_ids.len {
 		eprintln('[scheduler] WARN: prefix ring restore page count mismatch ckpt=${ckpt_id} dst=${dst_pages.len} recorded=${rec.page_ids.len}')
@@ -176,14 +186,36 @@ fn (mut s Scheduler) restore_prefix_ring_record(ckpt_id int, dst_pages []int) bo
 		eprintln('[scheduler] WARN: prefix ring SSM layer/length mismatch ckpt=${ckpt_id} layers=${ssm_out.len} gdn=${slab.gdn_bytes} ple=${slab.ple_bytes}')
 		return false
 	}
+	// Snapshot destination pages before mutating any page so a mid-import failure
+	// rolls back cleanly and never leaves half-restored KV state.
+	mut backups := [][]u8{cap: dst_pages.len}
+	for pid in dst_pages {
+		prev_data := exp_fn(pid) or {
+			eprintln('[scheduler] WARN: prefix ring restore backup export failed ckpt=${ckpt_id} pid=${pid}: ${err}')
+			return false
+		}
+		backups << prev_data
+	}
 	for i, data in kv_out {
 		if data.len == 0 {
 			eprintln('[scheduler] WARN: prefix ring restore empty KV layer ckpt=${ckpt_id} layer=${i}')
+			for j := i - 1; j >= 0; j-- {
+				rpid := dst_pages[j]
+				imp_fn(rpid, backups[j]) or {
+					eprintln('[scheduler] ERROR: prefix ring rollback import failed ckpt=${ckpt_id} pid=${rpid}: ${err}')
+				}
+			}
 			return false
 		}
 		pid := dst_pages[i]
 		imp_fn(pid, data) or {
 			eprintln('[scheduler] WARN: prefix ring import failed ckpt=${ckpt_id} pid=${pid}: ${err}')
+			for j := i - 1; j >= 0; j-- {
+				rpid := dst_pages[j]
+				imp_fn(rpid, backups[j]) or {
+					eprintln('[scheduler] ERROR: prefix ring rollback import failed ckpt=${ckpt_id} pid=${rpid}: ${err}')
+				}
+			}
 			return false
 		}
 	}

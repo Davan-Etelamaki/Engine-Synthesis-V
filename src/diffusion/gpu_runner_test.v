@@ -9,8 +9,9 @@ import cuda
 import math
 import os
 
-fn runner_expect_err(ok bool, label string) {
+fn runner_expect_err(ok bool, label string) bool {
 	assert !ok, 'expected error for ${label}'
+	return !ok
 }
 
 fn test_gpu_runner_default_deny_validation() {
@@ -52,38 +53,45 @@ fn test_gpu_runner_default_deny_validation() {
 	}
 
 	// gpu_linear_bf16
+	mut rejected_cases := 0
 	mut ok := true
 	gpu_linear_bf16(nil_ptr, none, dense_valid, p, 2, 16, 16, mut ws, []GpuLoraAdapter{},
 		stream) or { ok = false }
-	runner_expect_err(ok, 'linear nil x')
+	assert runner_expect_err(ok, 'linear nil x')
+	rejected_cases++
 
 	ok = true
 	gpu_linear_bf16(p, none, none, p, 2, 16, 16, mut ws, []GpuLoraAdapter{}, stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'linear missing weight source')
+	assert runner_expect_err(ok, 'linear missing weight source')
+	rejected_cases++
 
 	ok = true
 	gpu_linear_bf16(p, exl3_valid, dense_valid, p, 2, 16, 16, mut ws, []GpuLoraAdapter{},
 		stream) or { ok = false }
-	runner_expect_err(ok, 'linear ambiguous weight sources')
+	assert runner_expect_err(ok, 'linear ambiguous weight sources')
+	rejected_cases++
 
 	ok = true
 	gpu_linear_bf16(p, none, dense_valid, p, 0, 16, 16, mut ws, []GpuLoraAdapter{}, stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'linear rows=0')
+	assert runner_expect_err(ok, 'linear rows=0')
+	rejected_cases++
 
 	ok = true
 	gpu_linear_bf16(p, none, dense_bad_dtype, p, 2, 16, 16, mut ws, []GpuLoraAdapter{},
 		stream) or { ok = false }
-	runner_expect_err(ok, 'linear unsupported dtype')
+	assert runner_expect_err(ok, 'linear unsupported dtype')
+	rejected_cases++
 
 	ok = true
 	gpu_linear_bf16(p, exl3_valid, none, p, 2, 32, 16, mut ws, []GpuLoraAdapter{}, stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'linear exl3 dim mismatch')
+	assert runner_expect_err(ok, 'linear exl3 dim mismatch')
+	rejected_cases++
 
 	ok = true
 	bad_lora := GpuLoraAdapter{
@@ -98,7 +106,8 @@ fn test_gpu_runner_default_deny_validation() {
 	gpu_linear_bf16(p, none, dense_valid, p, 2, 16, 16, mut ws, [bad_lora], stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'linear lora dim mismatch')
+	assert runner_expect_err(ok, 'linear lora dim mismatch')
+	rejected_cases++
 
 	ok = true
 	nan_lora := GpuLoraAdapter{
@@ -113,76 +122,90 @@ fn test_gpu_runner_default_deny_validation() {
 	gpu_linear_bf16(p, none, dense_valid, p, 2, 16, 16, mut ws, [nan_lora], stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'linear lora NaN scale')
+	assert runner_expect_err(ok, 'linear lora NaN scale')
+	rejected_cases++
 
 	// gpu_dit_attention_block
 	ok = true
 	gpu_dit_attention_block(nil_ptr, p, p, p, p, p, p, p, p, p, pi, false, [4, 6, 6],
 		10000.0, 4, 4, 2, 16, 0, 1e-5, 0.25, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'dit_attn nil x')
+	assert runner_expect_err(ok, 'dit_attn nil x')
+	rejected_cases++
 
 	ok = true
 	gpu_dit_attention_block(p, p, p, p, p, p, p, p, p, p, nil_int, true, [4, 4, 4, 4],
 		10000.0, 4, 4, 2, 16, 0, 1e-5, 0.25, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'dit_attn nil pos_buf')
+	assert runner_expect_err(ok, 'dit_attn nil pos_buf')
+	rejected_cases++
 
 	ok = true
 	gpu_dit_attention_block(p, p, p, p, p, p, p, p, p, p, pi, true, [4, 6, 6], 10000.0,
 		4, 4, 2, 16, 0, 1e-5, 0.25, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'dit_attn 4d wrong rope_dims len')
+	assert runner_expect_err(ok, 'dit_attn 4d wrong rope_dims len')
+	rejected_cases++
 
 	ok = true
 	gpu_dit_attention_block(p, p, p, p, p, p, p, p, p, p, pi, false, [4, 4, 4, 4], 10000.0,
 		4, 4, 2, 16, 0, 1e-5, 0.25, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'dit_attn 3d wrong rope_dims len')
+	assert runner_expect_err(ok, 'dit_attn 3d wrong rope_dims len')
+	rejected_cases++
 
 	ok = true
 	gpu_dit_attention_block(p, p, p, p, p, p, p, p, p, p, pi, false, [4, 6, 6], 10000.0,
 		8, 4, 2, 16, 0, 1e-5, 0.25, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'dit_attn kv_len<seq_len')
+	assert runner_expect_err(ok, 'dit_attn kv_len<seq_len')
+	rejected_cases++
 
 	// gpu_unet_resnet_step
 	ok = true
 	gpu_unet_resnet_step(nil_ptr, p, p, p, p, p, p, nil_ptr, nil_ptr, 1, 4, 4, 4, 4,
 		2, 1e-5, false, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'unet_resnet nil x')
+	assert runner_expect_err(ok, 'unet_resnet nil x')
+	rejected_cases++
 
 	ok = true
 	gpu_unet_resnet_step(p, p, p, p, p, p, p, p, nil_ptr, 1, 4, 4, 4, 4, 2, 1e-5, false,
 		pi, stream) or { ok = false }
-	runner_expect_err(ok, 'unet_resnet non-nil skip_res')
+	assert runner_expect_err(ok, 'unet_resnet non-nil skip_res')
+	rejected_cases++
 
 	ok = true
 	gpu_unet_resnet_step(p, p, p, p, p, p, p, nil_ptr, nil_ptr, 1, 4, 4, 4, 4, 2, 1e-5,
 		true, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'unet_resnet do_upsample nil up_out')
+	assert runner_expect_err(ok, 'unet_resnet do_upsample nil up_out')
+	rejected_cases++
 
 	// gpu_qwen21_vae_stage
 	ok = true
 	gpu_qwen21_vae_stage(nil_ptr, p, p, p, p, p, pf, pf, nil_ptr, 1, 64, 4, 4, 4, 1e-5,
 		true, false, true, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'qwen21_vae nil x')
+	assert runner_expect_err(ok, 'qwen21_vae nil x')
+	rejected_cases++
 
 	ok = true
 	gpu_qwen21_vae_stage(p, p, p, p, p, p, nil_f32, pf, nil_ptr, 1, 64, 4, 4, 4, 1e-5,
 		true, false, true, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'qwen21_vae denorm nil mean')
+	assert runner_expect_err(ok, 'qwen21_vae denorm nil mean')
+	rejected_cases++
 
 	ok = true
 	gpu_qwen21_vae_stage(p, p, p, p, p, p, pf, pf, nil_ptr, 1, 64, 4, 4, 4, 1e-5, true,
 		true, false, pi, stream) or { ok = false }
-	runner_expect_err(ok, 'qwen21_vae upsample nil up_out')
+	assert runner_expect_err(ok, 'qwen21_vae upsample nil up_out')
+	rejected_cases++
 
 	// gpu_denoise_step_f32
 	ok = true
 	gpu_denoise_step_f32(nil_f32, pf, pf, pf, pf, pf, 8, 3.5, 0.0, -0.1, false, 1.0,
 		-0.1, 0.0, stream) or { ok = false }
-	runner_expect_err(ok, 'denoise nil x')
+	assert runner_expect_err(ok, 'denoise nil x')
+	rejected_cases++
 
 	ok = true
 	gpu_denoise_step_f32(pf, pf, pf, pf, pf, pf, 0, 3.5, 0.0, -0.1, true, 1.0, -0.1,
 		0.0, stream) or { ok = false }
-	runner_expect_err(ok, 'denoise n=0')
+	assert runner_expect_err(ok, 'denoise n=0')
+	rejected_cases++
 
 	// engine GPU wiring default-DENY without loaded weights
 	mut eng := new_diffusion_engine(DiffusionEngineConfig{})
@@ -190,23 +213,27 @@ fn test_gpu_runner_default_deny_validation() {
 	wire_gpu_checkpoint_weights(mut eng, '', .qwen_image_21, '/nonexistent', stream) or {
 		ok = false
 	}
-	runner_expect_err(ok, 'wire_gpu empty model_name')
+	assert runner_expect_err(ok, 'wire_gpu empty model_name')
+	rejected_cases++
 
 	ok = true
 	wire_gpu_checkpoint_weights(mut eng, 'missing', .qwen_image_21, os.join_path(os.temp_dir(),
 		'no_such_ckpt_${os.getpid()}'), stream) or { ok = false }
-	runner_expect_err(ok, 'wire_gpu missing path')
+	assert runner_expect_err(ok, 'wire_gpu missing path')
+	rejected_cases++
 
 	ok = true
 	eng.run_gpu_stage_step(p, p, p, p, p, nil_ptr, p, p, nil_f32, nil_f32, p, p, p, p,
 		p, p, p, p, pi, [4, 4, 4, 4], 10000.0, 1, 4, 2, 2, 4, 2, 16, 1e-5, 0.25, pi,
 		stream) or { ok = false }
-	runner_expect_err(ok, 'run_gpu_stage_step without active weights')
+	assert runner_expect_err(ok, 'run_gpu_stage_step without active weights')
+	rejected_cases++
 
 	ok = true
 	eng.run_gpu_linear_and_denoise('blk0.q', p, p, 1, 16, 16, []GpuLoraAdapter{}, pf,
 		pf, pf, pf, pf, pf, 0, 1.0, -0.1, false, stream) or { ok = false }
-	runner_expect_err(ok, 'run_gpu_linear_and_denoise without active weights')
+	assert runner_expect_err(ok, 'run_gpu_linear_and_denoise without active weights')
+	rejected_cases++
 
 	ok = true
 	eng.run_gpu_stage_diagnostic(GpuStageDiagnosticParams{
@@ -216,7 +243,8 @@ fn test_gpu_runner_default_deny_validation() {
 		run_stage:       false
 		stream:          stream
 	}) or { ok = false }
-	runner_expect_err(ok, 'run_gpu_stage_diagnostic empty model_name')
+	assert runner_expect_err(ok, 'run_gpu_stage_diagnostic empty model_name')
+	rejected_cases++
 
 	ok = true
 	eng.run_gpu_stage_diagnostic(GpuStageDiagnosticParams{
@@ -226,7 +254,10 @@ fn test_gpu_runner_default_deny_validation() {
 		run_stage:       false
 		stream:          stream
 	}) or { ok = false }
-	runner_expect_err(ok, 'run_gpu_stage_diagnostic missing checkpoint path')
+	assert runner_expect_err(ok, 'run_gpu_stage_diagnostic missing checkpoint path')
+	rejected_cases++
+
+	assert rejected_cases == 27
 }
 
 fn test_gpu_preprocess_control_fallback_and_validation() {

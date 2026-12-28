@@ -176,7 +176,12 @@ inline half f16(float v) { return __float2half_rn(v); }
 
 void test_codebook_vectors_and_tiles() {
     // FORMAT.md codebook tables (state -> expected fp16 bits / integer for -f16).
-    struct T { uint32_t st; uint16_t mcg, mcge; uint16_t mul1, mul1e; int mul1f; };
+    struct T {
+        uint32_t st;
+        uint16_t mcg, mcge;
+        uint16_t mul1, mul1e;
+        int mul1f;
+    };
     const T tab[] = {
         {0x0000u, 0x3f60, 0x3f80, 0xc2e8, 0xc300, -510},
         {0x0001u, 0x304e, 0x3080, 0x3921, 0x3900, 95},
@@ -205,7 +210,10 @@ void test_codebook_vectors_and_tiles() {
 
     // External FORMAT.md tile vectors: deterministic tile bytes (37*j+11)%256;
     // expected first 16 fp32 values per tile come from the v4 reference spec.
-    struct Tile { int cb, bits, kind, ub; const uint32_t* exp16; };
+    struct Tile {
+        int cb, bits, kind, ub;
+        const uint32_t* exp16;
+    };
     static const uint32_t e_mcg[16] = {3210739712u,3181379584u,1024458752u,3212836864u,3191865344u,1063256064u,3217031168u,3222274048u,1065353216u,1043333120u,3186622464u,3185573888u,3202351104u,3191865344u,1073741824u,3214934016u};
     static const uint32_t e_pmcgx[16] = {1061158912u,1056964608u,1075838976u,1060110336u,1066401792u,1067450368u,1067450368u,1044381696u,3222274048u,1027604480u,1050673152u,3214934016u,1059061760u,3205496832u,1059061760u,1072693248u};
     static const uint32_t e_pmul1f16[16] = {1064925184u,3200160000u,3208321536u,3208548608u,3201749504u,1057545344u,1064130432u,3212635904u,3205710208u,1058567168u,1056977664u,3216199232u,3213587904u,3190636032u,3209911040u,1054265856u};
@@ -282,7 +290,10 @@ void test_pair_cb_exlr8_scales_and_mapping() {
     // arithmetic), and reject ids outside the supported pair-codebook set.
     const int32_t num_tiles = 4;
     Xorshift32 rng(0x13C0DE5u);
-    struct Case { int cb; int k2; };
+    struct Case {
+        int cb;
+        int k2;
+    };
     const Case cases[] = {{8, 3}, {8, 10}, {9, 5}, {13, 12}, {14, 7}, {14, 12}};
     const int32_t max_tile_words = 4 * 12;
     std::vector<uint32_t> h_tr((size_t)num_tiles * max_tile_words);
@@ -437,8 +448,13 @@ void run_gemv_case(int cb, int bits_code, int layout) {
             std::exit(1);
         }
     }
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_svh));
-    CUDA_CHECK(cudaFree(d_work)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_wf16)); CUDA_CHECK(cudaFree(d_tr));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_suh));
+    CUDA_CHECK(cudaFree(d_svh));
+    CUDA_CHECK(cudaFree(d_work));
+    CUDA_CHECK(cudaFree(d_y));
+    CUDA_CHECK(cudaFree(d_wf16));
+    CUDA_CHECK(cudaFree(d_tr));
     std::printf("[PASS] EXLR8 gemv cb=%d bits=%d layout=%d rel_l2=%.6g\n", cb, bits_code, layout, st.rel_l2);
 }
 
@@ -612,10 +628,20 @@ void test_mixed_codebooks() {
         std::exit(1);
     }
     std::printf("[PASS] EXLR8 mixed per-unit codebooks axis0=%g axis1(item128)=%g + invalid-id NaN\n", st.rel_l2, st2.rel_l2);
-    CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_svh));
-    CUDA_CHECK(cudaFree(d_work)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_tr)); CUDA_CHECK(cudaFree(d_ids));
-    CUDA_CHECK(cudaFree(dx2)); CUDA_CHECK(cudaFree(dsu2)); CUDA_CHECK(cudaFree(dsv2));
-    CUDA_CHECK(cudaFree(dw2)); CUDA_CHECK(cudaFree(dy2)); CUDA_CHECK(cudaFree(dt2)); CUDA_CHECK(cudaFree(did2));
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_suh));
+    CUDA_CHECK(cudaFree(d_svh));
+    CUDA_CHECK(cudaFree(d_work));
+    CUDA_CHECK(cudaFree(d_y));
+    CUDA_CHECK(cudaFree(d_tr));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(dx2));
+    CUDA_CHECK(cudaFree(dsu2));
+    CUDA_CHECK(cudaFree(dsv2));
+    CUDA_CHECK(cudaFree(dw2));
+    CUDA_CHECK(cudaFree(dy2));
+    CUDA_CHECK(cudaFree(dt2));
+    CUDA_CHECK(cudaFree(did2));
 }
 
 void test_native_stores() {

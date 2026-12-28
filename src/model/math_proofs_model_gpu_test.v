@@ -360,8 +360,8 @@ fn mp_make_positions(start int, count int) []i32 {
 	return p
 }
 
-fn mp_forward_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, sample_last_n int, is_prefill bool) ForwardBatch {
-	return ForwardBatch{
+fn mp_forward_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, sample_last_n int, is_prefill bool) &ForwardBatch {
+	return &ForwardBatch{
 		token_ids:      toks
 		positions:      positions
 		seq_lens:       seq_lens

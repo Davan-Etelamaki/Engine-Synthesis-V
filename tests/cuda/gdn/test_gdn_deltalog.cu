@@ -366,13 +366,19 @@ void run_deltalog_decode16_test(int32_t vh, int32_t kh, int32_t d, int32_t num_l
                   IS_F16 ? "f16" : "f32", vh, kh, num_layers);
     report_case(label, pass, mx_all, rl2_all, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv));  CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_a));    CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_Alog)); CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_cring));
     CUDA_CHECK(cudaFree(d_bssm));
-    CUDA_CHECK(cudaFree(d_dl_k)); CUDA_CHECK(cudaFree(d_dl_d)); CUDA_CHECK(cudaFree(d_dl_g));
-    CUDA_CHECK(cudaFree(d_out));  CUDA_CHECK(cudaFree(d_log_len)); CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_dl_k));
+    CUDA_CHECK(cudaFree(d_dl_d));
+    CUDA_CHECK(cudaFree(d_dl_g));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_log_len));
+    CUDA_CHECK(cudaFree(d_slots));
 }
 
 template <bool IS_F16>
@@ -571,7 +577,9 @@ void run_deltalog_rollback_test(int32_t vh, int32_t kh, int32_t d, int& fails) {
     CUDA_CHECK(cudaFree(d_Alog));  CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_cring));
     CUDA_CHECK(cudaFree(d_bssm));
-    CUDA_CHECK(cudaFree(d_dl_k));  CUDA_CHECK(cudaFree(d_dl_d)); CUDA_CHECK(cudaFree(d_dl_g));
+    CUDA_CHECK(cudaFree(d_dl_k));
+    CUDA_CHECK(cudaFree(d_dl_d));
+    CUDA_CHECK(cudaFree(d_dl_g));
     CUDA_CHECK(cudaFree(d_out_v)); CUDA_CHECK(cudaFree(d_out_p));
     CUDA_CHECK(cudaFree(d_log_len)); CUDA_CHECK(cudaFree(d_slots));
 }
@@ -752,15 +760,23 @@ void run_deltalog_treewy_test(int32_t vh, int32_t kh, int32_t d, int& fails) {
                   IS_F16 ? "f16" : "f32", vh);
     report_case(label, pass, mx, rl2, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv_pre));  CUDA_CHECK(cudaFree(d_a_pre));  CUDA_CHECK(cudaFree(d_b_pre));
-    CUDA_CHECK(cudaFree(d_qkv_tree)); CUDA_CHECK(cudaFree(d_a_tree)); CUDA_CHECK(cudaFree(d_b_tree));
+    CUDA_CHECK(cudaFree(d_qkv_pre));
+    CUDA_CHECK(cudaFree(d_a_pre));
+    CUDA_CHECK(cudaFree(d_b_pre));
+    CUDA_CHECK(cudaFree(d_qkv_tree));
+    CUDA_CHECK(cudaFree(d_a_tree));
+    CUDA_CHECK(cudaFree(d_b_tree));
     CUDA_CHECK(cudaFree(d_cw));       CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_Alog));     CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_bconv));    CUDA_CHECK(cudaFree(d_cring));
     CUDA_CHECK(cudaFree(d_bssm));
-    CUDA_CHECK(cudaFree(d_dl_k));     CUDA_CHECK(cudaFree(d_dl_d));   CUDA_CHECK(cudaFree(d_dl_g));
+    CUDA_CHECK(cudaFree(d_dl_k));
+    CUDA_CHECK(cudaFree(d_dl_d));
+    CUDA_CHECK(cudaFree(d_dl_g));
     CUDA_CHECK(cudaFree(d_out_pre));  CUDA_CHECK(cudaFree(d_out_tree));
-    CUDA_CHECK(cudaFree(d_log_len));  CUDA_CHECK(cudaFree(d_slots));  CUDA_CHECK(cudaFree(d_parent));
+    CUDA_CHECK(cudaFree(d_log_len));
+    CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_parent));
 }
 
 void run_deltalog_multilane_test(int& fails) {
@@ -880,12 +896,20 @@ void run_deltalog_multilane_test(int& fails) {
     float rl2 = std::max(e0.rel_l2, e1.rel_l2);
     report_case("deltalog_multilane_b2_f16_vh32", (rl2 < 1.0e-2f && mx < 2.0e-2f), mx, rl2, 0.0f, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv1)); CUDA_CHECK(cudaFree(d_a1)); CUDA_CHECK(cudaFree(d_b1));
-    CUDA_CHECK(cudaFree(d_qkv2)); CUDA_CHECK(cudaFree(d_a2)); CUDA_CHECK(cudaFree(d_b2));
+    CUDA_CHECK(cudaFree(d_qkv1));
+    CUDA_CHECK(cudaFree(d_a1));
+    CUDA_CHECK(cudaFree(d_b1));
+    CUDA_CHECK(cudaFree(d_qkv2));
+    CUDA_CHECK(cudaFree(d_a2));
+    CUDA_CHECK(cudaFree(d_b2));
     CUDA_CHECK(cudaFree(d_cw));   CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_Alog)); CUDA_CHECK(cudaFree(d_dt));
-    CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_cring)); CUDA_CHECK(cudaFree(d_bssm));
-    CUDA_CHECK(cudaFree(d_dl_k)); CUDA_CHECK(cudaFree(d_dl_d)); CUDA_CHECK(cudaFree(d_dl_g));
+    CUDA_CHECK(cudaFree(d_bconv));
+    CUDA_CHECK(cudaFree(d_cring));
+    CUDA_CHECK(cudaFree(d_bssm));
+    CUDA_CHECK(cudaFree(d_dl_k));
+    CUDA_CHECK(cudaFree(d_dl_d));
+    CUDA_CHECK(cudaFree(d_dl_g));
     CUDA_CHECK(cudaFree(d_out1)); CUDA_CHECK(cudaFree(d_out2));
     CUDA_CHECK(cudaFree(d_log_len)); CUDA_CHECK(cudaFree(d_slots));
 }
@@ -1055,14 +1079,18 @@ void run_deltalog_bench_f16(const TestArgs& args, int& fails) {
                 us_base_s4_36 / us_dl_s4_36, us_dl_s4_36, us_base_s4_36,
                 us_flush_36);
 
-    CUDA_CHECK(cudaFree(d_qkv));   CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_a));     CUDA_CHECK(cudaFree(d_b));
     CUDA_CHECK(cudaFree(d_Alog));  CUDA_CHECK(cudaFree(d_dt));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_bssm));
     CUDA_CHECK(cudaFree(d_sconv)); CUDA_CHECK(cudaFree(d_sssm));
     CUDA_CHECK(cudaFree(d_cring)); CUDA_CHECK(cudaFree(d_dl_k));
     CUDA_CHECK(cudaFree(d_dl_d));  CUDA_CHECK(cudaFree(d_dl_g));
-    CUDA_CHECK(cudaFree(d_out));   CUDA_CHECK(cudaFree(d_log_len)); CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_log_len));
+    CUDA_CHECK(cudaFree(d_slots));
 }
 
 
@@ -1090,7 +1118,9 @@ void run_deltalog_law33_sabotage_and_roofline(int& fails) {
     Xorshift32 rng(0xD317A1u);
     std::vector<half> h_qkv(width), h_a(vh), h_b(vh), h_cw(conv_n), h_cb(width), h_conv0(conv_n), h_ssm0(ssm_n);
     std::vector<float> h_A(vh), h_dt(vh);
-    fill_rand_f16(h_qkv, rng, -0.3f, 0.3f); fill_rand_f16(h_a, rng, -0.4f, 0.4f); fill_rand_f16(h_b, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_qkv, rng, -0.3f, 0.3f);
+    fill_rand_f16(h_a, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_b, rng, -0.4f, 0.4f);
     fill_rand_f16(h_cw, rng, -0.2f, 0.2f); fill_rand_f16(h_cb, rng, -0.1f, 0.1f);
     fill_rand_f16(h_conv0, rng, -0.2f, 0.2f); fill_rand_f16(h_ssm0, rng, -0.1f, 0.1f);
     fill_rand_f32(h_A, rng, -1.5f, -0.5f); fill_rand_f32(h_dt, rng, -0.3f, 0.3f);
@@ -1100,8 +1130,15 @@ void run_deltalog_law33_sabotage_and_roofline(int& fails) {
     law33::GuardedBuf<half> g_cring((size_t)window_w * conv_n), g_dl_k((size_t)window_w * kh * d);
     law33::GuardedBuf<half> g_out(out_n), g_out_sab(out_n);
     law33::GuardedBuf<int32_t> g_slots(1), g_log_len(1);
-    g_qkv.upload(h_qkv); g_a.upload(h_a); g_b.upload(h_b); g_cw.upload(h_cw); g_cb.upload(h_cb);
-    g_A.upload(h_A); g_dt.upload(h_dt); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0);
+    g_qkv.upload(h_qkv);
+    g_a.upload(h_a);
+    g_b.upload(h_b);
+    g_cw.upload(h_cw);
+    g_cb.upload(h_cb);
+    g_A.upload(h_A);
+    g_dt.upload(h_dt);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
     g_slots.upload(std::vector<int32_t>{0}); g_log_len.upload(std::vector<int32_t>{0});
     g_out.poison_and_verify(1); g_out_sab.poison_and_verify(2);
 
@@ -1119,7 +1156,10 @@ void run_deltalog_law33_sabotage_and_roofline(int& fails) {
     // Negative-control sabotage arm: perturb qkv and verify DeltaLog output diverges.
     std::vector<half> h_qkv_sab = h_qkv;
     for (size_t i = 0; i < h_qkv_sab.size(); ++i) h_qkv_sab[i] = f32_to_f16(f16_to_f32(h_qkv[i]) * -2.0f + 0.5f);
-    g_qkv.upload(h_qkv_sab); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0); g_log_len.upload(std::vector<int32_t>{0});
+    g_qkv.upload(h_qkv_sab);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
+    g_log_len.upload(std::vector<int32_t>{0});
     ES_CHECK(es_gdn_deltalog_step_f16state(
         g_qkv.cptr(), g_a.cptr(), g_b.cptr(), g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(),
         g_conv.ptr(), g_ssm.ptr(), g_cring.ptr(), g_dl_k.ptr(), g_dl_d.ptr(), g_dl_g.ptr(),
@@ -1132,7 +1172,10 @@ void run_deltalog_law33_sabotage_and_roofline(int& fails) {
     bool sab_ok = (sab_diff > 1e-2f) && g_out_sab.verify_canaries("deltalog_out_sab");
     report_case("deltalog_f16_sabotage_qkv_red", fin_ok && can_ok && sab_ok, sab_diff, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    g_qkv.upload(h_qkv); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0); g_log_len.upload(std::vector<int32_t>{0});
+    g_qkv.upload(h_qkv);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
+    g_log_len.upload(std::vector<int32_t>{0});
     const double bytes_moved = static_cast<double>(
         (ssm_n + 2u * conv_n + (size_t)width + out_n) * sizeof(half) +
         (size_t)(vh * d + vh) * sizeof(float));

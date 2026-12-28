@@ -241,17 +241,17 @@ void moe_svh_scatter_add_batch_kernel(
         }
 
         if (det_partials != nullptr) {
-            half* dp = det_partials + (int64_t)sh_pair * hidden_dim + n0 + lane * 4;
+            half* det_dp = det_partials + (int64_t)sh_pair * hidden_dim + n0 + lane * 4;
             es_half4 h;
             h.x = __floats2half2_rn(d0, d1);
             h.y = __floats2half2_rn(d2, d3);
-            if ((((uintptr_t)dp) & 7) == 0) {
-                *reinterpret_cast<es_half4*>(dp) = h;
+            if ((((uintptr_t)det_dp) & 7) == 0) {
+                *reinterpret_cast<es_half4*>(det_dp) = h;
             } else {
-                dp[0] = __low2half(h.x);
-                dp[1] = __high2half(h.x);
-                dp[2] = __low2half(h.y);
-                dp[3] = __high2half(h.y);
+                det_dp[0] = __low2half(h.x);
+                det_dp[1] = __high2half(h.x);
+                det_dp[2] = __low2half(h.y);
+                det_dp[3] = __high2half(h.y);
             }
         } else {
             float* row_dst = out_f32 + (int64_t)row * hidden_dim + n0;
@@ -269,7 +269,7 @@ void moe_svh_scatter_add_batch_kernel(
                 atomicAdd(dp + 3, d3);
             }
 #else
-            __shared__ float sh_out[4][128];
+            __shared__ float sh_out[4][129]; // +1 pad avoids 32-bank stride
             sh_out[warp][lane * 4 + 0] = d0;
             sh_out[warp][lane * 4 + 1] = d1;
             sh_out[warp][lane * 4 + 2] = d2;
@@ -380,7 +380,9 @@ static bool try_moe_exl3_grouped_cublas(
     cublasHandle_t cublas_h = es_internal::get_es_cublas_handle(stream);
     if (!cublas_h) return false;
 
-    MoeRuntimeWorkspace& ws = es_internal_moe_rt::get_moe_ws();
+    MoeRuntimeWorkspace* ws_p = es_internal_moe_rt::get_moe_ws(stream);
+    if (!ws_p) return false;
+    MoeRuntimeWorkspace& ws = *ws_p;
     es_internal_moe_rt::MoeCublasHostState& ch = es_internal_moe_rt::get_moe_cublas_host();
     if (!ch.ensure_init()) return false;
     es_internal_moe_rt::MoeCublasPinnedHost* ph = ch.pinned;
@@ -694,9 +696,30 @@ static bool try_moe_exl3_grouped_cublas(
     }
     return true;
 #else
-    (void)stream; (void)hidden_f16; (void)d_expert_ids; (void)d_weights; (void)d_gate_trellis; (void)d_gate_suh; (void)d_gate_svh;
-    (void)d_up_trellis; (void)d_up_suh; (void)d_up_svh; (void)d_down_trellis; (void)d_down_suh; (void)d_down_svh; (void)out_f16;
-    (void)rows; (void)hidden_dim; (void)inter_dim; (void)top_k; (void)gate_up_bpw; (void)down_bpw; (void)d_gate_bpw; (void)d_up_bpw; (void)d_down_bpw; (void)out_err;
+    (void)stream;
+    (void)hidden_f16;
+    (void)d_expert_ids;
+    (void)d_weights;
+    (void)d_gate_trellis;
+    (void)d_gate_suh;
+    (void)d_gate_svh;
+    (void)d_up_trellis;
+    (void)d_up_suh;
+    (void)d_up_svh;
+    (void)d_down_trellis;
+    (void)d_down_suh;
+    (void)d_down_svh;
+    (void)out_f16;
+    (void)rows;
+    (void)hidden_dim;
+    (void)inter_dim;
+    (void)top_k;
+    (void)gate_up_bpw;
+    (void)down_bpw;
+    (void)d_gate_bpw;
+    (void)d_up_bpw;
+    (void)d_down_bpw;
+    (void)out_err;
     return false;
 #endif
 }

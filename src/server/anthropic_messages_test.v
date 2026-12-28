@@ -8,6 +8,7 @@ module server
 import cognition
 import json2
 import net
+import os
 import strings
 import time
 import tokenizer
@@ -81,7 +82,7 @@ fn test_anthropic_sse_suppressed_tool_call_flushes_buffered_thinking_and_text() 
 			}
 		}
 		ok1 := emit_anthropic_stream_delta(d1, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_tc_none', true, true, tools, false)
+			mut stream_content, false, 'msg_tc_none', 'test-model', true, true, tools, false)
 		assert ok1 && emit.write_ok
 		assert emit.blk_type == 'text'
 		assert emit.blk_idx == 1
@@ -92,7 +93,7 @@ fn test_anthropic_sse_suppressed_tool_call_flushes_buffered_thinking_and_text() 
 			content: ' continued'
 		}
 		ok2 := emit_anthropic_stream_delta(d2, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_tc_none', true, true, tools, false)
+			mut stream_content, false, 'msg_tc_none', 'test-model', true, true, tools, false)
 		assert ok2 && emit.write_ok
 		srv.close() or {}
 
@@ -100,6 +101,13 @@ fn test_anthropic_sse_suppressed_tool_call_flushes_buffered_thinking_and_text() 
 		assert wire.contains('"type":"thinking","thinking":""'), 'missing thinking block start: ${wire}'
 		assert wire.contains('"thinking_delta","thinking":"step one reasoning"'), 'missing thinking delta: ${wire}'
 		assert wire.contains('"type":"signature_delta"'), 'missing signature_delta before text: ${wire}'
+		sec := anthropic_sig_secret() or { panic(err) }
+		expected_sig := anthropic_thinking_signature_model('msg_tc_none', 'test-model',
+			'step one reasoning', sec) or { panic(err) }
+		default_sig := anthropic_thinking_signature_model('msg_tc_none', 'default',
+			'step one reasoning', sec) or { panic(err) }
+		assert wire.contains('"signature":"${expected_sig}"'), 'SSE signature must bind real model_name'
+		assert !wire.contains('"signature":"${default_sig}"'), 'SSE signature must not use default model'
 		assert wire.contains('"type":"content_block_stop","index":0'), 'missing thinking stop index 0: ${wire}'
 		assert wire.contains('"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}'), 'missing text start index 1: ${wire}'
 		assert wire.contains('"text_delta","text":"visible answer"'), 'missing flushed text delta: ${wire}'
@@ -133,7 +141,7 @@ fn test_anthropic_sse_suppressed_tool_call_flushes_buffered_thinking_and_text() 
 			}
 		}
 		ok := emit_anthropic_stream_delta(d, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_no_par', false, false, tools, false)
+			mut stream_content, false, 'msg_no_par', 'test-model', false, false, tools, false)
 		assert ok && emit.write_ok
 		assert emit.blk_type == 'text'
 		assert emit.blk_idx == 1
@@ -213,10 +221,10 @@ fn test_anthropic_sse_back_to_back_streamed_tool_calls_without_is_end() {
 			}
 		}
 		assert emit_anthropic_stream_delta(d1, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_par', true, false, tools, false)
+			mut stream_content, false, 'msg_par', 'test-model', true, false, tools, false)
 		assert tc_st.tc_live && tc_st.tc_name == 'get_weather'
 		assert emit_anthropic_stream_delta(d2, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_par', true, false, tools, false)
+			mut stream_content, false, 'msg_par', 'test-model', true, false, tools, false)
 		assert !tc_st.tc_live
 		assert emit.blk_idx == 2
 		assert emit.tool_idx == 2
@@ -276,9 +284,9 @@ fn test_anthropic_sse_back_to_back_streamed_tool_calls_without_is_end() {
 			}
 		}
 		assert emit_anthropic_stream_delta(d1, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_seq', false, false, tools, false)
+			mut stream_content, false, 'msg_seq', 'test-model', false, false, tools, false)
 		assert emit_anthropic_stream_delta(d2, mut emit, mut srv, mut srv_buf, mut tc_st,
-			mut stream_content, false, 'msg_seq', false, false, tools, false)
+			mut stream_content, false, 'msg_seq', 'test-model', false, false, tools, false)
 		assert !tc_st.tc_live
 		assert emit.blk_idx == 1
 		assert emit.tool_idx == 1
@@ -298,4 +306,176 @@ fn test_anthropic_sse_back_to_back_streamed_tool_calls_without_is_end() {
 		assert (j0['city'] or { json2.Any('') }).str() == 'NYC'
 		assert 1 !in by_idx
 	}
+}
+
+fn test_l24b_anthropic_signatures_effort_stop_reasons_and_validation() {
+	// Model-bound HMAC-SHA256 thinking signature rejects missing secret, wrong model, or tamper.
+	secret := 'test-hmac-secret-32-bytes-value!'.bytes()
+	sig_a := anthropic_thinking_signature_model('msg_1', 'model-a', 'plan', secret) or {
+		panic(err)
+	}
+	sig_b := anthropic_thinking_signature_model('msg_1', 'model-b', 'plan', secret) or {
+		panic(err)
+	}
+	assert sig_a != sig_b
+	assert verify_anthropic_thinking_signature('msg_1', 'model-a', 'plan', sig_a, secret)
+	assert !verify_anthropic_thinking_signature('msg_1', 'model-b', 'plan', sig_a, secret)
+	assert !verify_anthropic_thinking_signature('msg_1', 'model-a', 'tampered', sig_a, secret)
+	mut no_sec_err := false
+	_ = anthropic_thinking_signature_model('msg_1', 'model-a', 'plan', []u8{}) or {
+		no_sec_err = true
+		''
+	}
+	assert no_sec_err
+
+	// Unknown effort must NOT escalate to 'xhigh'.
+	assert map_template_reasoning_effort('bogus_effort') == ''
+	assert map_template_reasoning_effort('') == ''
+	assert map_template_reasoning_effort('high') == 'high'
+
+	// refusal / pause_turn / model_context_window_exceeded stop reasons preserved.
+	assert finalize_anthropic_stop_reason('refusal', 0) == 'refusal'
+	assert finalize_anthropic_stop_reason('refusal', 1) == 'refusal'
+	assert finalize_anthropic_stop_reason('pause_turn', 1) == 'pause_turn'
+	assert finalize_anthropic_stop_reason('model_context_window_exceeded', 1) == 'model_context_window_exceeded'
+
+	// cache_control.ttl validation rejects invalid TTL.
+	bad_cc := decode_json_object('{"cache_control":{"type":"ephemeral","ttl":"99m"}}') or {
+		panic(err)
+	}
+	mut bad_ttl := false
+	_ = parse_cache_control_ttl(bad_cc) or {
+		bad_ttl = true
+		''
+	}
+	assert bad_ttl
+	ok_cc := decode_json_object('{"cache_control":{"type":"ephemeral","ttl":"1h"}}') or {
+		panic(err)
+	}
+	assert (parse_cache_control_ttl(ok_cc) or { panic(err) }) == '1h'
+
+	// Non-object cache_control fails closed without panicking.
+	non_obj_cc := decode_json_object('{"cache_control":"ephemeral"}') or { panic(err) }
+	assert !has_ephemeral_cache_control(non_obj_cc)
+	mut non_obj_err := false
+	_ = parse_cache_control_ttl(non_obj_cc) or {
+		non_obj_err = true
+		''
+	}
+	assert non_obj_err
+
+	// Length-prefixed thinking HMAC prevents delimiter-shift collisions.
+	s_shift_1 := anthropic_thinking_signature_model('a|b', 'c', 'd', secret) or { panic(err) }
+	s_shift_2 := anthropic_thinking_signature_model('a', 'b|c', 'd', secret) or { panic(err) }
+	assert s_shift_1 != s_shift_2
+}
+
+fn test_anthropic_structured_output_schema_validation() {
+	schema_rf := '{"type":"json_schema","json_schema":{"name":"person","schema":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}},"required":["name","count"],"additionalProperties":false}}}'
+	assert validate_anthropic_structured_output(schema_rf, '{"count":3,"name":"alice"}', []string{})
+	assert !validate_anthropic_structured_output(schema_rf, '{"count":"three","name":"alice"}', []string{})
+	assert !validate_anthropic_structured_output(schema_rf, '{}', []string{})
+	assert !validate_anthropic_structured_output(schema_rf, 'not json', []string{})
+	assert !validate_anthropic_structured_output('{malformed-json', '{"count":3,"name":"alice"}', []string{})
+	assert validate_anthropic_structured_output('', 'plain text ok', []string{})
+}
+
+fn test_anthropic_inbound_thinking_signature_verification() {
+	sec := anthropic_sig_secret() or { panic(err) }
+	valid_sig := anthropic_thinking_signature_model('msg_turn1', 'model-a', 'step 1', sec) or {
+		panic(err)
+	}
+	ok_req := decode_json_object('{"model":"model-a","messages":[{"role":"assistant","id":"msg_turn1","content":[{"type":"thinking","thinking":"step 1","signature":"${valid_sig}"},{"type":"text","text":"done"}]}]}') or {
+		panic(err)
+	}
+	msgs, _, _ := parse_anthropic_messages_full_validated(ok_req) or { panic(err) }
+	assert msgs.len == 1
+
+	// Tampered thinking text with same signature must fail closed.
+	bad_req := decode_json_object('{"model":"model-a","messages":[{"role":"assistant","id":"msg_turn1","content":[{"type":"thinking","thinking":"tampered","signature":"${valid_sig}"},{"type":"text","text":"done"}]}]}') or {
+		panic(err)
+	}
+	mut bad_sig_err := false
+	_, _, _ = parse_anthropic_messages_full_validated(bad_req) or {
+		bad_sig_err = true
+		[]tokenizer.ChatMessage{}, []MediaAttachment{}, []int{}
+	}
+	assert bad_sig_err
+
+	// Model mismatch with same signature must fail closed.
+	wrong_model_req := decode_json_object('{"model":"model-b","messages":[{"role":"assistant","id":"msg_turn1","content":[{"type":"thinking","thinking":"step 1","signature":"${valid_sig}"},{"type":"text","text":"done"}]}]}') or {
+		panic(err)
+	}
+	mut wrong_model_err := false
+	_, _, _ = parse_anthropic_messages_full_validated(wrong_model_req) or {
+		wrong_model_err = true
+		[]tokenizer.ChatMessage{}, []MediaAttachment{}, []int{}
+	}
+	assert wrong_model_err
+}
+
+fn test_anthropic_cache_ttl_consumption_and_orphan_tool_use_guards() {
+	// Empty model_name must fail closed on thinking signature helper.
+	assert anthropic_thinking_signature_for_model('msg_x', '', 'plan') == ''
+	assert anthropic_thinking_signature_for_model('msg_x', '   ', 'plan') == ''
+
+	// cache_control.ttl values propagate instead of being discarded.
+	cc_req := decode_json_object('{"system":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}') or {
+		panic(err)
+	}
+	_, _, ckpts, ttls := parse_anthropic_messages_full_with_ttls(cc_req) or { panic(err) }
+	assert ckpts.len == 2 && ttls.len == 2
+	assert ttls[0] == '1h'
+	assert ttls[1] == '5m'
+	assert anthropic_effective_cache_ttl(ttls) == '1h'
+	assert anthropic_cache_creation_json(42, ttls).contains('"ephemeral_1h_input_tokens":42')
+	assert anthropic_cache_creation_json(42, ['5m']).contains('"ephemeral_5m_input_tokens":42')
+
+	// Empty tool_use_id and tool_result in assistant role fail closed.
+	for bad_json in [
+		'{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"  ","content":"x"}]}]}',
+		'{"messages":[{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"x"}]}]}',
+	] {
+		bad_map := decode_json_object(bad_json) or { panic(err) }
+		mut rejected := false
+		_, _, _, _ = parse_anthropic_messages_full_with_ttls(bad_map) or {
+			rejected = true
+			[]tokenizer.ChatMessage{}, []MediaAttachment{}, []int{}, []string{}
+		}
+		assert rejected, 'expected rejection for ${bad_json}'
+	}
+
+	// Unanswered assistant tool_use_id is self-healed before subsequent user text.
+	orphan_req := decode_json_object('{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"tu_ok","name":"f","input":{}},{"type":"tool_use","id":"tu_miss","name":"g","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_ok","content":"done"},{"type":"text","text":"continue"}]}]}') or {
+		panic(err)
+	}
+	omsgs, _, _, _ := parse_anthropic_messages_full_with_ttls(orphan_req) or { panic(err) }
+	assert omsgs.len == 4
+	assert omsgs[0].role == 'assistant'
+	assert omsgs[1].role == 'tool' && omsgs[1].tool_call_id == 'tu_ok' && omsgs[1].content == 'done'
+	assert omsgs[2].role == 'tool' && omsgs[2].tool_call_id == 'tu_miss' && omsgs[2].content.contains('[tool_error]')
+	assert omsgs[3].role == 'user' && omsgs[3].content == 'continue'
+}
+
+fn test_anthropic_sig_secret_env_min_length() {
+	prev := os.getenv('ES_THINKING_SIG_KEY')
+	defer {
+		if prev.len > 0 {
+			os.setenv('ES_THINKING_SIG_KEY', prev, true)
+		} else {
+			os.unsetenv('ES_THINKING_SIG_KEY')
+		}
+	}
+	os.setenv('ES_THINKING_SIG_KEY', 'short-key-under-32', true)
+	mut rejected := false
+	_ = anthropic_sig_secret() or {
+		rejected = true
+		[]u8{}
+	}
+	assert rejected, 'ES_THINKING_SIG_KEY shorter than 32 bytes must fail'
+
+	good_key := 'anthropic-sig-key-32-bytes-long!'
+	os.setenv('ES_THINKING_SIG_KEY', good_key, true)
+	got := anthropic_sig_secret() or { panic(err) }
+	assert got == good_key.bytes()
 }

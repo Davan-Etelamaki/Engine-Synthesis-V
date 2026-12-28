@@ -38,9 +38,14 @@ __device__ __forceinline__ void bf_spin_backoff() {
 }
 
 __device__ __forceinline__ unsigned int bf_ld_acquire_u32(const unsigned int* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     unsigned int v;
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#else
+    __threadfence();
+    return *reinterpret_cast<const volatile unsigned int*>(p);
+#endif
 }
 
 __device__ __forceinline__ unsigned int bf_atom_add_release_gpu(unsigned int* p, unsigned int v) {
@@ -146,9 +151,19 @@ __device__ __forceinline__ void bf_mma_m16n8k32_s8(
         : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+#elif defined(__CUDA_ARCH__)
+#error "bf_mma_m16n8k32_s8 requires __CUDA_ARCH__ >= 800"
 #else
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+    d0 = c0;
+    d1 = c1;
+    d2 = c2;
+    d3 = c3;
 #endif
 }
 
@@ -165,9 +180,19 @@ __device__ __forceinline__ void bf_mma_m16n8k32_u8s8(
         : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+#elif defined(__CUDA_ARCH__)
+#error "bf_mma_m16n8k32_u8s8 requires __CUDA_ARCH__ >= 800"
 #else
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+    d0 = c0;
+    d1 = c1;
+    d2 = c2;
+    d3 = c3;
 #endif
 }
 

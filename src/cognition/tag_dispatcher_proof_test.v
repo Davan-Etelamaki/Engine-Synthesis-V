@@ -69,3 +69,27 @@ fn test_xgrammar_cache_get_put_verified_collision_and_eviction() {
 	assert (c.get_verified('k2', 'schema-2') or { []u32{} }) == [u32(2)]
 	assert (c.get_verified('k3', 'schema-3') or { []u32{} }) == [u32(3)]
 }
+
+fn test_tag_dispatcher_suppresses_triggers_inside_code_fences() {
+	mut td := new_default_tag_dispatcher()
+	td.add_rule(TagDispatchRule{
+		open_tag:  '<tool_call>'
+		close_tag: '</tool_call>'
+		action:    .activate_gbnf
+	})
+
+	// Opening markdown fence suppresses tag dispatch across chunks until closing fence.
+	ev_open := td.feed('Example:\n```xml\n', map[string]ResponseTemplate{})
+	assert !ev_open.matched
+	assert td.fence_tracker.in_code_block
+	ev_inside := td.feed('<tool_call>{"name":"fake"}</tool_call>\n', map[string]ResponseTemplate{})
+	assert !ev_inside.matched
+	ev_close := td.feed('```\n', map[string]ResponseTemplate{})
+	assert !ev_close.matched
+	assert !td.fence_tracker.in_code_block
+
+	// Outside fence, tag dispatch fires normally again.
+	ev_real := td.feed('<tool_call>{"name":"real"}', map[string]ResponseTemplate{})
+	assert ev_real.matched
+	assert ev_real.action == .activate_gbnf
+}

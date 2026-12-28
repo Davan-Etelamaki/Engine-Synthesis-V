@@ -997,7 +997,10 @@ fn exlr8_manifest_default_name(root string) !string {
 		if !os.is_dir(base) {
 			continue
 		}
-		entries := os.ls(base) or { continue }
+		entries := os.ls(base) or {
+			eprintln('[loader] WARN: exlr8_manifest_default_name ls ${base}: ${err}')
+			continue
+		}
 		for e in entries {
 			if e.starts_with('exlr8-manifest-') {
 				if e.ends_with('.json') {

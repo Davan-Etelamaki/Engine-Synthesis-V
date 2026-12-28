@@ -122,8 +122,7 @@ fn test_wave205a_narrow_gdn_out_sk24_and_b3_b4_loaders() {
 				}
 				assert memcpy_sync(d_ref_y, h_p1.data, u64(h_p1.len) * 2, cuda_memcpy_host_to_device) == 0
 				x_row_ptr := unsafe { voidptr(&u8(d_x) + r * k_dim * 2) }
-				rc_r1 := gemv_exl3_had(
-					x_row_ptr, d_trellis, d_suh, d_svh, d_work_x, d_ref_y,
+				rc_r1 := gemv_exl3_had(x_row_ptr, d_trellis, d_suh, d_svh, d_work_x, d_ref_y,
 					i32(1), i32(k_dim), i32(n_dim), i32(bpw), i32(cb), stream)
 				assert rc_r1 == 0, 'wave205a gdn_out ref row=${r} bpw=${bpw} cb=${cb}: rc=${rc_r1}'
 				assert stream_synchronize(stream) == 0
@@ -146,8 +145,7 @@ fn test_wave205a_narrow_gdn_out_sk24_and_b3_b4_loaders() {
 
 				// Eager run
 				assert memcpy_sync(d_y, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc := gemv_exl3_had(
-					d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
+				rc := gemv_exl3_had(d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
 					i32(rows), i32(k_dim), i32(n_dim), i32(bpw), i32(cb), stream)
 				assert rc == 0, 'wave205a gdn_out eager failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc}'
 				assert stream_synchronize(stream) == 0
@@ -178,8 +176,7 @@ fn test_wave205a_narrow_gdn_out_sk24_and_b3_b4_loaders() {
 
 				// 3x bit-exact CUDA graph replays
 				assert stream_begin_capture(stream) == 0
-				rc_cap := gemv_exl3_had(
-					d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
+				rc_cap := gemv_exl3_had(d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
 					i32(rows), i32(k_dim), i32(n_dim), i32(bpw), i32(cb), stream)
 				assert rc_cap == 0, 'wave205a gdn_out graph capture failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc_cap}'
 				mut gr := Graph(unsafe { nil })
@@ -307,12 +304,10 @@ fn test_wave205a_dual_qkv_z_prerot_r6_parity_and_graph_replays() {
 				// Independent reference calls
 				assert memcpy_sync(d_ref_ya, h_poison_a.data, u64(h_poison_a.len) * 2, cuda_memcpy_host_to_device) == 0
 				assert memcpy_sync(d_ref_yb, h_poison_b.data, u64(h_poison_b.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc_ref_a := gemv_exl3_had(
-					d_x, d_trellis_a, d_suh_a, d_svh_a, d_work_x, d_ref_ya,
+				rc_ref_a := gemv_exl3_had(d_x, d_trellis_a, d_suh_a, d_svh_a, d_work_x, d_ref_ya,
 					i32(rows), i32(k_dim), i32(n_a), i32(bpw), i32(cb), stream)
 				assert rc_ref_a == 0, 'wave205a dual ref_a failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc_ref_a}'
-				rc_ref_b := gemv_exl3_had(
-					d_x, d_trellis_b, d_suh_b, d_svh_b, d_work_x, d_ref_yb,
+				rc_ref_b := gemv_exl3_had(d_x, d_trellis_b, d_suh_b, d_svh_b, d_work_x, d_ref_yb,
 					i32(rows), i32(k_dim), i32(n_b), i32(bpw), i32(cb), stream)
 				assert rc_ref_b == 0, 'wave205a dual ref_b failed rows=${rows} bpw=${bpw} cb=${cb}: rc=${rc_ref_b}'
 				assert stream_synchronize(stream) == 0
@@ -325,8 +320,7 @@ fn test_wave205a_dual_qkv_z_prerot_r6_parity_and_graph_replays() {
 				// Eager dual run
 				assert memcpy_sync(d_ya, h_poison_a.data, u64(h_poison_a.len) * 2, cuda_memcpy_host_to_device) == 0
 				assert memcpy_sync(d_yb, h_poison_b.data, u64(h_poison_b.len) * 2, cuda_memcpy_host_to_device) == 0
-				rc_dual := gemv_exl3_had_dual(
-					d_x,
+				rc_dual := gemv_exl3_had_dual(d_x,
 					d_trellis_a, d_suh_a, d_svh_a, d_ya, i32(n_a), i32(bpw),
 					d_trellis_b, d_suh_b, d_svh_b, d_yb, i32(n_b), i32(bpw),
 					i32(rows), i32(k_dim), i32(cb), stream)
@@ -380,8 +374,7 @@ fn test_wave205a_dual_qkv_z_prerot_r6_parity_and_graph_replays() {
 
 				// 3x bit-exact CUDA graph replays
 				assert stream_begin_capture(stream) == 0
-				rc_cap := gemv_exl3_had_dual(
-					d_x,
+				rc_cap := gemv_exl3_had_dual(d_x,
 					d_trellis_a, d_suh_a, d_svh_a, d_ya, i32(n_a), i32(bpw),
 					d_trellis_b, d_suh_b, d_svh_b, d_yb, i32(n_b), i32(bpw),
 					i32(rows), i32(k_dim), i32(cb), stream)
@@ -537,8 +530,7 @@ fn test_wave208b_gemv_exl3_had_banded_r8_parity_and_graph_replays() {
 				}
 				assert memcpy_sync(d_ref_y, h_p1.data, u64(h_p1.len) * 2, cuda_memcpy_host_to_device) == 0
 				x_row_ptr := unsafe { voidptr(&u8(d_x) + r * k_dim * 2) }
-				rc_r1 := gemv_exl3_had(
-					x_row_ptr, d_trellis, d_suh, d_svh, d_work_x, d_ref_y,
+				rc_r1 := gemv_exl3_had(x_row_ptr, d_trellis, d_suh, d_svh, d_work_x, d_ref_y,
 					i32(1), i32(k_dim), i32(full_n_dim), i32(bpw), i32(cb), stream)
 				assert rc_r1 == 0, 'wave208b ref row=${r} bpw=${bpw} cb=${cb}: rc=${rc_r1}'
 				assert stream_synchronize(stream) == 0
@@ -564,8 +556,7 @@ fn test_wave208b_gemv_exl3_had_banded_r8_parity_and_graph_replays() {
 
 				// Eager run
 				assert memcpy_sync(d_y, h_poison.data, u64(h_poison.len) * 2, cuda_memcpy_host_to_device) == 0
-				gemv_exl3_had_banded(
-					d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
+				gemv_exl3_had_banded(d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
 					i32(rows), i32(k_dim), i32(full_n_dim),
 					i32(band0_end), i32(band1_start), i32(band1_end),
 					i32(bpw), i32(cb), i32(0), stream) or {
@@ -599,8 +590,7 @@ fn test_wave208b_gemv_exl3_had_banded_r8_parity_and_graph_replays() {
 
 				// 3x bit-exact CUDA graph replays
 				assert stream_begin_capture(stream) == 0
-				gemv_exl3_had_banded(
-					d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
+				gemv_exl3_had_banded(d_x, d_trellis, d_suh, d_svh, d_work_x, d_y,
 					i32(rows), i32(k_dim), i32(full_n_dim),
 					i32(band0_end), i32(band1_start), i32(band1_end),
 					i32(bpw), i32(cb), i32(0), stream) or {

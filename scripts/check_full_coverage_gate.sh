@@ -26,10 +26,22 @@ wait_bg_pid() {
     return "${rc}"
 }
 cleanup() {
-    if [[ -n "${OPS_PID}" ]]; then if wait_bg_pid "${OPS_PID}"; then :; fi; OPS_PID=""; fi
-    if [[ -n "${TOOLS_PID}" ]]; then if wait_bg_pid "${TOOLS_PID}"; then :; fi; TOOLS_PID=""; fi
-    if [[ -n "${ROUTES_PID}" ]]; then if wait_bg_pid "${ROUTES_PID}"; then :; fi; ROUTES_PID=""; fi
-    if [[ -n "${LC_PID}" ]]; then if wait_bg_pid "${LC_PID}"; then :; fi; LC_PID=""; fi
+    if [[ -n "${OPS_PID}" ]]; then
+        if wait_bg_pid "${OPS_PID}"; then :; fi
+        OPS_PID=""
+    fi
+    if [[ -n "${TOOLS_PID}" ]]; then
+        if wait_bg_pid "${TOOLS_PID}"; then :; fi
+        TOOLS_PID=""
+    fi
+    if [[ -n "${ROUTES_PID}" ]]; then
+        if wait_bg_pid "${ROUTES_PID}"; then :; fi
+        ROUTES_PID=""
+    fi
+    if [[ -n "${LC_PID}" ]]; then
+        if wait_bg_pid "${LC_PID}"; then :; fi
+        LC_PID=""
+    fi
     if [[ -n "${BG_DIR}" && -d "${BG_DIR}" ]]; then
         rm -rf "${BG_DIR}"
         BG_DIR=""
@@ -51,13 +63,15 @@ DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 STRICT_ALL_C=1
 COVERAGE_REPORT=""
+PROVIDED_TRACE_FILE=""
 SELF_TEST=0
 
 usage() {
     cat <<'EOF'
-Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--strict-all-c] [--self-test]
+Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--trace-file PATH] [--strict-all-c] [--self-test]
   --repo PATH             Repository root to inspect (default: parent of scripts/)
   --coverage-report PATH  Saved output from check_line_coverage.sh containing LINE_COVERAGE/EXECUTED_LINES
+  --trace-file PATH       Live ES_COV_TRACE_FILE emitted by cpu_src (skips redundant test runs; checks 1..7 stay fail-closed)
   --strict-all-c          Hard-fail if ANY kernels/cpu/*.c file is unmeasured (default: ON)
   --self-test             Run positive control + sabotage RED proofs in an isolated temp dir
 EOF
@@ -73,6 +87,11 @@ while [[ $# -gt 0 ]]; do
         --coverage-report)
             [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --coverage-report requires a path" >&2; exit 2; }
             COVERAGE_REPORT="$2"
+            shift 2
+            ;;
+        --trace-file)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --trace-file requires a path" >&2; exit 2; }
+            PROVIDED_TRACE_FILE="$2"
             shift 2
             ;;
         --strict-all-c)
@@ -475,6 +494,8 @@ EOF
     fi
     echo "SELF-TEST PASS [sabotage:low-coverage-pct]: 79.00% < 80.0% failed closed (exited 1)"
 
+    _fc_run_trace_file_selftest "${self_bin}" "${pos_dir}" "${TMP_DIR}" "${test_path}" "${fake_bin}/v" || exit 1
+
     echo "SELF-TEST VERDICT: GREEN"
     exit 0
 }
@@ -484,16 +505,85 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
 fi
 
 [[ -d "${REPO_ROOT}" ]] || { echo "FATAL: repo root not found: ${REPO_ROOT}" >&2; exit 2; }
+if [[ -n "${PROVIDED_TRACE_FILE}" && ( ! -f "${PROVIDED_TRACE_FILE}" || ! -s "${PROVIDED_TRACE_FILE}" ) ]]; then
+    echo "FAIL [trace-file] missing or empty --trace-file: ${PROVIDED_TRACE_FILE}" >&2
+    exit 1
+fi
 
 FC_CACHE_HASH=""
 FC_TREE_HASH=""
+FC_OPS_HASH=""
+FC_TOOLS_HASH=""
+FC_ROUTES_HASH=""
+_fc_self_hash=""
 FC_CAP_OUT=""
 FC_CAP_DIR=""
 _fc_root_abs="$(cd "${REPO_ROOT}" && pwd)"
+if [[ -f "${_fc_root_abs}/scripts/lib/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/cpu_budget.sh
+    source "${_fc_root_abs}/scripts/lib/cpu_budget.sh"
+fi
+_fc_run_lowprio() {
+    if declare -F esv_run_lowprio >/dev/null 2>&1; then
+        esv_run_lowprio "$@"
+    else
+        nice -n 15 "$@"
+    fi
+}
+_fc_trace_max_jobs() {
+    local j=3
+    if [[ -n "${ESV_COV_JOBS:-}" && "${ESV_COV_JOBS}" =~ ^[0-9]+$ && "${ESV_COV_JOBS}" -ge 1 ]]; then
+        j="${ESV_COV_JOBS}"
+    elif declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+        j="$(esv_max_cpu_jobs)"
+    fi
+    if (( j > 3 )); then j=3; fi
+    if (( j < 1 )); then j=1; fi
+    printf '%d\n' "${j}"
+}
+_fc_suite_hash_from_shared() {
+    local prefix="$1"
+    local shared_dig="$2"
+    local kernels_dig="$3"
+    shift 3
+    local ef extra_dig=""
+    extra_dig="$(
+        for ef in "$@"; do
+            [[ -f "${_fc_root_abs}/${ef}" ]] && printf '%s\0' "${ef}"
+        done | gate_cache_hash_nul_stdin "${_fc_root_abs}" "${prefix}_extra"
+    )" || return 1
+    printf '%s:%s:%s:%s:%s\n' "${prefix}" "${_fc_trace_self_hash}" "${shared_dig}" "${kernels_dig}" "${extra_dig}" | sha256sum | awk '{print $1}'
+}
+_fc_v_cfg() {
+    V_BIN="${V:-$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")}"
+    _fc_v_real="$(readlink -f "${V_BIN}" 2>/dev/null || printf '%s' "${V_BIN}")"
+    _fc_cc_mode="gcc_o0"
+    [[ -x "$(dirname "${_fc_v_real}")/thirdparty/tcc/tcc.exe" ]] && _fc_cc_mode="tcc"
+    _fc_cache_base="/tmp"
+    if [[ -w /dev/shm ]]; then
+        _fc_cache_base="/dev/shm"
+    elif [[ -n "${TMPDIR:-}" ]]; then
+        _fc_cache_base="${TMPDIR}"
+    fi
+}
 if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]]; then
     # shellcheck source=lib/gate_cache.sh
     source "${_fc_root_abs}/scripts/lib/gate_cache.sh"
     if declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        _fc_v_cfg
+        _fc_v_ver="$("${V_BIN}" version 2>/dev/null | head -n 1 || printf 'unknown')"
+        _fc_v_sha="ABSENT"
+        [[ -f "${_fc_v_real}" ]] && _fc_v_sha="$(sha256sum "${_fc_v_real}" 2>/dev/null | awk '{print $1}')"
+        _fc_runner_sha="ABSENT"
+        [[ -f "${_fc_root_abs}/build/bin/es_test_runner" ]] && _fc_runner_sha="$(sha256sum "${_fc_root_abs}/build/bin/es_test_runner" 2>/dev/null | awk '{print $1}')"
+        _fc_trace_files_hash="$(gate_cache_hash_files "${_fc_root_abs}" \
+            "scripts/check_full_coverage_gate.sh" \
+            "scripts/lib/full_coverage_helpers.sh" \
+            "scripts/lib/gate_cache.sh")" || _fc_trace_files_hash=""
+        _fc_trace_self_hash=""
+        if [[ -n "${_fc_trace_files_hash}" ]]; then
+            _fc_trace_self_hash="$(printf '%s|v=%s|%s|runner=%s\n' "${_fc_trace_files_hash}" "${_fc_v_ver}" "${_fc_v_sha:-ABSENT}" "${_fc_runner_sha:-ABSENT}" | sha256sum | awk '{print $1}')" || _fc_trace_self_hash=""
+        fi
         _fc_self_hash="$(gate_cache_hash_files "${_fc_root_abs}" \
             "scripts/check_full_coverage_gate.sh" \
             "scripts/lib/full_coverage_helpers.sh" \
@@ -503,15 +593,45 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]];
             "scripts/fast_verify.sh" \
             "Makefile")" || _fc_self_hash=""
         if [[ -n "${_fc_self_hash}" ]]; then
-            FC_TREE_HASH="$(
-                (
-                    cd "${_fc_root_abs}"
-                    [[ -d src ]] && find src -type f -name '*.v' -print0
-                    [[ -d kernels ]] && find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print0
-                    [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
-                ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "full_coverage_tree_v2:${_fc_self_hash}:strict=${STRICT_ALL_C}"
-            )" || FC_TREE_HASH=""
-            if [[ -n "${FC_TREE_HASH}" ]]; then
+            _fc_kernels_dig=""
+            _fc_shared_srv_dig=""
+            if [[ -n "${_fc_trace_self_hash}" ]]; then
+                _fc_kernels_dig="$(
+                    (
+                        cd "${_fc_root_abs}"
+                        [[ -d kernels/cpu ]] && find kernels/cpu -type f \( -name '*.c' -o -name '*.h' \) -print0
+                        [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
+                    ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_kernels_v3"
+                )" || _fc_kernels_dig=""
+                _fc_shared_srv_dig="$(
+                    gate_cache_emit_v_pkg_closure_nul "${_fc_root_abs}" "src/server/router_dispatch.v" \
+                        | gate_cache_hash_nul_stdin "${_fc_root_abs}" "fc_shared_srv_v3"
+                )" || _fc_shared_srv_dig=""
+                if [[ -n "${_fc_kernels_dig}" && -n "${_fc_shared_srv_dig}" ]]; then
+                    FC_OPS_HASH="$(_fc_suite_hash_from_shared "fc_ops_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
+                        "src/server/image_ops_all_54_test.v" "src/diffusion/image_ops_schema.v")" || FC_OPS_HASH=""
+                    FC_TOOLS_HASH="$(_fc_suite_hash_from_shared "fc_tools_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
+                        "src/server/image_agent_all_tools_test.v" "src/server/image_agent_store.v")" || FC_TOOLS_HASH=""
+                    FC_ROUTES_HASH="$(_fc_suite_hash_from_shared "fc_routes_v3" "${_fc_shared_srv_dig}" "${_fc_kernels_dig}" \
+                        "src/server/dynamic_http_routes_sweep_test.v" \
+                        "src/server/router_dispatch.v" "src/server/image_routes.v" "src/server/compat_routes.v" "src/server/runtime_integrations.v")" || FC_ROUTES_HASH=""
+                fi
+            fi
+            if [[ -n "${_fc_trace_self_hash}" ]]; then
+                FC_TREE_HASH="$(
+                    (
+                        cd "${_fc_root_abs}"
+                        [[ -f v.mod ]] && printf 'v.mod\0'
+                        [[ -f web/admin.html ]] && printf 'web/admin.html\0'
+                        [[ -f web/admin.js ]] && printf 'web/admin.js\0'
+                        [[ -d src ]] && find src -type f \( -name '*.v' -o -name '*.c' -o -name '*.h' \) -print0
+                        [[ -d tools ]] && find tools -type f -name '*.v' -print0
+                        [[ -d kernels ]] && find kernels -type f \( -name '*.c' -o -name '*.h' -o -name '*.cu' -o -name '*.cuh' \) -print0
+                        [[ -d scripts ]] && find scripts -type f -name '*.sh' -print0
+                    ) | gate_cache_hash_nul_stdin "${_fc_root_abs}" "full_coverage_tree_v4:${_fc_self_hash}:trace=${_fc_trace_self_hash}:strict=${STRICT_ALL_C}"
+                )" || FC_TREE_HASH=""
+            fi
+            if [[ -z "${PROVIDED_TRACE_FILE}" && -n "${_fc_trace_self_hash}" && -n "${FC_TREE_HASH}" ]]; then
                 _fc_cov_key=""
                 if [[ -z "${COVERAGE_REPORT}" ]]; then
                     _fc_cov_key="live"
@@ -520,7 +640,7 @@ if [[ "${SELF_TEST}" -eq 0 && -f "${_fc_root_abs}/scripts/lib/gate_cache.sh" ]];
                     [[ -n "${_fc_cov_sha}" ]] && _fc_cov_key="rep:${_fc_cov_sha}"
                 fi
                 if [[ -n "${_fc_cov_key}" ]]; then
-                    FC_CACHE_HASH="$(printf 'fc_v2:%s:%s\n' "${FC_TREE_HASH}" "${_fc_cov_key}" | sha256sum | awk '{print $1}')" || FC_CACHE_HASH=""
+                    FC_CACHE_HASH="$(printf 'fc_v3:%s:%s:%s\n' "${FC_TREE_HASH}" "${_fc_trace_self_hash}" "${_fc_cov_key}" | sha256sum | awk '{print $1}')" || FC_CACHE_HASH=""
                     if [[ -n "${FC_CACHE_HASH}" ]] && gate_cache_try_hit "${_fc_root_abs}" "full_coverage_gate" "${FC_CACHE_HASH}"; then
                         exit 0
                     fi
@@ -638,7 +758,7 @@ if [[ -f "${fv_file}" ]]; then
     fv_req_block="${REQUIRED_TESTS_BLOCK}"
 fi
 
-V_BIN="${V:-$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")}"
+_fc_v_cfg
 BG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_cov_bg.XXXXXX")"
 TRACE_FILE="${BG_DIR}/ops_trace"
 TRACE_TOOLS_FILE="${BG_DIR}/tools_trace"
@@ -655,35 +775,171 @@ TOOLS_PID=""
 ROUTES_PID=""
 LC_PID=""
 
+_fc_run_trace_test() {
+    local test_rel="$1" trace_file="$2" tag="$3"
+    local runner_bin="${_fc_root_abs}/build/bin/es_test_runner"
+    if [[ "${SELF_TEST}" -eq 0 && -x "${runner_bin}" ]]; then
+        local vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}/fc_${tag}"
+        local tlist="${BG_DIR}/${tag}.list"
+        local tlog="${BG_DIR}/runner_${tag}"
+        mkdir -p "${vcache}" "${tlog}"
+        printf '%s\n' "${test_rel}" > "${tlist}"
+        ES_COV_TRACE_FILE="${trace_file}" _fc_run_lowprio "${runner_bin}" \
+            --repo "${_fc_root_abs}" \
+            --mode cpu \
+            --list "${tlist}" \
+            --v-bin "${V_BIN}" \
+            --vcache "${vcache}" \
+            --cache-dir "${_fc_root_abs}/.v3cache/test_bins" \
+            --work-tmp "${tlog}" \
+            --fail-fast "${BG_DIR}/ff_${tag}" \
+            --jobs 1 \
+            --run-jobs 1 \
+            --cc-mode "${_fc_cc_mode}" \
+            --timeout 30 \
+            --slow-ms 5000
+    else
+        ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${trace_file}" _fc_run_lowprio "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 "${test_rel}" )
+    fi
+}
+
 # Independent execution traces (canonical ops, agent tools, HTTP routes) and the
-# CPU line-coverage inventory do not share inputs or outputs; start them now so
-# their V compilations overlap instead of running in three serial waves.
+# CPU line-coverage inventory respect ESV_COV_JOBS / esv_max_cpu_jobs (<= 3).
 OPS_CACHED=0
 TOOLS_CACHED=0
 ROUTES_CACHED=0
-if [[ -n "${FC_TREE_HASH}" ]] && declare -F gate_cache_try_copy >/dev/null 2>&1; then
-    gate_cache_try_copy "${_fc_root_abs}" "fc_ops_trace" "${FC_TREE_HASH}" "${TRACE_FILE}" && OPS_CACHED=1
-    gate_cache_try_copy "${_fc_root_abs}" "fc_tools_trace" "${FC_TREE_HASH}" "${TRACE_TOOLS_FILE}" && TOOLS_CACHED=1
-    gate_cache_try_copy "${_fc_root_abs}" "fc_routes_trace" "${FC_TREE_HASH}" "${TRACE_ROUTES_FILE}" && ROUTES_CACHED=1
+OPS_RAN=0
+TOOLS_RAN=0
+ROUTES_RAN=0
+OPS_PRE_RC=0
+TOOLS_PRE_RC=0
+ROUTES_PRE_RC=0
+if [[ -n "${PROVIDED_TRACE_FILE}" ]]; then
+    if ! _fc_load_provided_trace "${PROVIDED_TRACE_FILE}" "${TRACE_FILE}" "${TRACE_TOOLS_FILE}" "${TRACE_ROUTES_FILE}"; then
+        exit 1
+    fi
+    OPS_RAN=1; TOOLS_RAN=1; ROUTES_RAN=1
+    OPS_PRE_RC=0; TOOLS_PRE_RC=0; ROUTES_PRE_RC=0
+else
+    if declare -F gate_cache_try_copy >/dev/null 2>&1; then
+        [[ -n "${FC_OPS_HASH}" ]] && gate_cache_try_copy "${_fc_root_abs}" "fc_ops_trace" "${FC_OPS_HASH}" "${TRACE_FILE}" && OPS_CACHED=1
+        [[ -n "${FC_TOOLS_HASH}" ]] && gate_cache_try_copy "${_fc_root_abs}" "fc_tools_trace" "${FC_TOOLS_HASH}" "${TRACE_TOOLS_FILE}" && TOOLS_CACHED=1
+        [[ -n "${FC_ROUTES_HASH}" ]] && gate_cache_try_copy "${_fc_root_abs}" "fc_routes_trace" "${FC_ROUTES_HASH}" "${TRACE_ROUTES_FILE}" && ROUTES_CACHED=1
+    fi
+    OPS_RAN="${OPS_CACHED}"
+    TOOLS_RAN="${TOOLS_CACHED}"
+    ROUTES_RAN="${ROUTES_CACHED}"
 fi
-if [[ "${OPS_CACHED}" -eq 0 && -f "${REPO_ROOT}/src/diffusion/image_ops_schema.v" && -f "${REPO_ROOT}/src/server/image_ops_all_54_test.v" ]] \
+
+_fc_runner_bin="${_fc_root_abs}/build/bin/es_test_runner"
+_fc_want_ops=0
+_fc_want_tools=0
+_fc_want_routes=0
+if [[ "${OPS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/diffusion/image_ops_schema.v" && -f "${REPO_ROOT}/src/server/image_ops_all_54_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
-    ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_ops_all_54_test.v ) > "${OPS_LOG}" 2>&1 &
-    OPS_PID=$!
+    _fc_want_ops=1
 fi
-if [[ "${TOOLS_CACHED}" -eq 0 && -f "${REPO_ROOT}/src/server/image_agent_store.v" && -f "${REPO_ROOT}/src/server/image_agent_all_tools_test.v" ]] \
+if [[ "${TOOLS_RAN}" -eq 0 && -f "${REPO_ROOT}/src/server/image_agent_store.v" && -f "${REPO_ROOT}/src/server/image_agent_all_tools_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
-    ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_TOOLS_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_agent_all_tools_test.v ) > "${TOOLS_LOG}" 2>&1 &
-    TOOLS_PID=$!
+    _fc_want_tools=1
 fi
-if [[ "${ROUTES_CACHED}" -eq 0 && -f "${REPO_ROOT}/src/server/dynamic_http_routes_sweep_test.v" ]] \
+if [[ "${ROUTES_RAN}" -eq 0 && -f "${REPO_ROOT}/src/server/dynamic_http_routes_sweep_test.v" ]] \
     && { [[ -x "${V_BIN}" ]] || command -v "${V_BIN}" >/dev/null 2>&1; }; then
-    ( cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_ROUTES_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/dynamic_http_routes_sweep_test.v ) > "${ROUTES_LOG}" 2>&1 &
-    ROUTES_PID=$!
+    _fc_want_routes=1
 fi
-if [[ -z "${COVERAGE_REPORT}" && -f "${REPO_ROOT}/scripts/check_line_coverage.sh" && -d "${REPO_ROOT}/kernels/cpu" ]]; then
-    ( bash "${REPO_ROOT}/scripts/check_line_coverage.sh" --target all ) > "${LC_LOG}" 2>&1 &
-    LC_PID=$!
+
+if [[ -z "${PROVIDED_TRACE_FILE}" && "${SELF_TEST}" -eq 0 && -x "${_fc_runner_bin}" ]] && (( _fc_want_ops + _fc_want_tools + _fc_want_routes > 0 )); then
+    _fc_missed_list="${BG_DIR}/fc_missed.list"
+    _fc_combined_trace="${BG_DIR}/combined_trace"
+    _fc_bundle_log="${BG_DIR}/fc_bundle.log"
+    : > "${_fc_missed_list}"
+    : > "${_fc_combined_trace}"
+    [[ "${_fc_want_ops}" -eq 1 ]] && printf '%s\n' "src/server/image_ops_all_54_test.v" >> "${_fc_missed_list}"
+    [[ "${_fc_want_tools}" -eq 1 ]] && printf '%s\n' "src/server/image_agent_all_tools_test.v" >> "${_fc_missed_list}"
+    [[ "${_fc_want_routes}" -eq 1 ]] && printf '%s\n' "src/server/dynamic_http_routes_sweep_test.v" >> "${_fc_missed_list}"
+
+    _fc_bundle_vcache="${V3CACHE:-${_fc_cache_base}/es_vcache_$(id -u)}/fc_bundle"
+    mkdir -p "${_fc_bundle_vcache}" "${BG_DIR}/runner_bundle"
+
+    _fc_bundle_rc=0
+    set +e
+    ES_COV_TRACE_FILE="${_fc_combined_trace}" _fc_run_lowprio "${_fc_runner_bin}" \
+        --repo "${_fc_root_abs}" \
+        --mode cpu \
+        --list "${_fc_missed_list}" \
+        --v-bin "${V_BIN}" \
+        --vcache "${_fc_bundle_vcache}" \
+        --cache-dir "${_fc_root_abs}/.v3cache/test_bins" \
+        --work-tmp "${BG_DIR}/runner_bundle" \
+        --fail-fast "${BG_DIR}/ff_bundle" \
+        --jobs 1 \
+        --run-jobs 1 \
+        --cc-mode "${_fc_cc_mode}" \
+        --timeout 30 \
+        --slow-ms 5000 > "${_fc_bundle_log}" 2>&1
+    _fc_bundle_rc=$?
+    set -e
+
+    if [[ "${_fc_want_ops}" -eq 1 ]]; then
+        OPS_RAN=1
+        OPS_PRE_RC="${_fc_bundle_rc}"
+        cp -f "${_fc_bundle_log}" "${OPS_LOG}"
+        if [[ "${_fc_bundle_rc}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${_fc_combined_trace}" "${TRACE_FILE}" '^OP_COV ' || OPS_PRE_RC=$?
+        fi
+    fi
+    if [[ "${_fc_want_tools}" -eq 1 ]]; then
+        TOOLS_RAN=1
+        TOOLS_PRE_RC="${_fc_bundle_rc}"
+        cp -f "${_fc_bundle_log}" "${TOOLS_LOG}"
+        if [[ "${_fc_bundle_rc}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${_fc_combined_trace}" "${TRACE_TOOLS_FILE}" '^TOOL_COV ' || TOOLS_PRE_RC=$?
+        fi
+    fi
+    if [[ "${_fc_want_routes}" -eq 1 ]]; then
+        ROUTES_RAN=1
+        ROUTES_PRE_RC="${_fc_bundle_rc}"
+        cp -f "${_fc_bundle_log}" "${ROUTES_LOG}"
+        if [[ "${_fc_bundle_rc}" -eq 0 ]]; then
+            _fc_split_trace_prefix "${_fc_combined_trace}" "${TRACE_ROUTES_FILE}" '^ROUTE_COV ' || ROUTES_PRE_RC=$?
+        fi
+    fi
+else
+    _fc_max_jobs="$(_fc_trace_max_jobs)"
+    if [[ "${_fc_max_jobs}" -gt 1 ]]; then
+        _fc_bg_active=0
+        if [[ "${_fc_want_ops}" -eq 1 ]]; then
+            _fc_run_trace_test "src/server/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" > "${OPS_LOG}" 2>&1 &
+            OPS_PID=$!
+            _fc_bg_active=$((_fc_bg_active + 1))
+        fi
+        if [[ "${_fc_want_tools}" -eq 1 ]]; then
+            while (( _fc_bg_active >= _fc_max_jobs )); do
+                wait -n 2>/dev/null || :
+                _fc_bg_active=$((_fc_bg_active - 1))
+            done
+            _fc_run_trace_test "src/server/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" > "${TOOLS_LOG}" 2>&1 &
+            TOOLS_PID=$!
+            _fc_bg_active=$((_fc_bg_active + 1))
+        fi
+        if [[ "${_fc_want_routes}" -eq 1 ]]; then
+            while (( _fc_bg_active >= _fc_max_jobs )); do
+                wait -n 2>/dev/null || :
+                _fc_bg_active=$((_fc_bg_active - 1))
+            done
+            _fc_run_trace_test "src/server/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" > "${ROUTES_LOG}" 2>&1 &
+            ROUTES_PID=$!
+            _fc_bg_active=$((_fc_bg_active + 1))
+        fi
+        if [[ -z "${COVERAGE_REPORT}" && -f "${REPO_ROOT}/scripts/check_line_coverage.sh" && -d "${REPO_ROOT}/kernels/cpu" ]]; then
+            while (( _fc_bg_active >= _fc_max_jobs )); do
+                wait -n 2>/dev/null || :
+                _fc_bg_active=$((_fc_bg_active - 1))
+            done
+            ( _fc_run_lowprio bash "${REPO_ROOT}/scripts/check_line_coverage.sh" --target all ) > "${LC_LOG}" 2>&1 &
+            LC_PID=$!
+        fi
+    fi
 fi
 
 # --- Check 3: Execution-trace verification of all canonical image ops ---
@@ -702,9 +958,12 @@ else
     canonical_ops=()
     extract_canonical_ops "${schema_file}" canonical_ops
     ops_total="${#canonical_ops[@]}"
-    ops_run_rc=0
+    ops_run_rc="${OPS_PRE_RC}"
     ops_run_out=""
-    ops_ran="${OPS_CACHED}"
+    ops_ran="${OPS_RAN}"
+    if [[ "${OPS_RAN}" -eq 1 && "${OPS_CACHED}" -eq 0 && -f "${OPS_LOG}" ]]; then
+        ops_run_out="$(cat "${OPS_LOG}")"
+    fi
     if [[ -n "${OPS_PID}" ]]; then
         if wait_bg_pid "${OPS_PID}"; then
             ops_run_rc=0
@@ -722,7 +981,7 @@ else
         if [[ "${ops_ran}" -eq 0 ]]; then
             : > "${TRACE_FILE}"
             set +e
-            ops_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_ops_all_54_test.v 2>&1)"
+            ops_run_out="$(_fc_run_trace_test "src/server/image_ops_all_54_test.v" "${TRACE_FILE}" "ops" 2>&1)"
             ops_run_rc=$?
             set -e
         fi
@@ -770,9 +1029,12 @@ else
     agent_tools=()
     extract_agent_tools "${agent_src_file}" agent_tools
     tools_total="${#agent_tools[@]}"
-    tools_run_rc=0
+    tools_run_rc="${TOOLS_PRE_RC}"
     tools_run_out=""
-    tools_ran="${TOOLS_CACHED}"
+    tools_ran="${TOOLS_RAN}"
+    if [[ "${TOOLS_RAN}" -eq 1 && "${TOOLS_CACHED}" -eq 0 && -f "${TOOLS_LOG}" ]]; then
+        tools_run_out="$(cat "${TOOLS_LOG}")"
+    fi
     if [[ -n "${TOOLS_PID}" ]]; then
         if wait_bg_pid "${TOOLS_PID}"; then
             tools_run_rc=0
@@ -790,7 +1052,7 @@ else
         if [[ "${tools_ran}" -eq 0 ]]; then
             : > "${TRACE_TOOLS_FILE}"
             set +e
-            tools_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_TOOLS_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_agent_all_tools_test.v 2>&1)"
+            tools_run_out="$(_fc_run_trace_test "src/server/image_agent_all_tools_test.v" "${TRACE_TOOLS_FILE}" "tools" 2>&1)"
             tools_run_rc=$?
             set -e
         fi
@@ -820,7 +1082,7 @@ else
     fi
 fi
 
-# --- Check 5: Zero orphaned *_test.v files under src/ ---
+# --- Check 5: Zero orphaned *_test.v files under src/ and tools/ ---
 if [[ ! -f "${fv_file}" ]]; then
     echo "FAIL [check5:no-orphan-tests] missing ${fv_file}" >&2
     FAILURES=$((FAILURES + 1))
@@ -837,15 +1099,25 @@ else
             all_tests+=("${_af#"${REPO_ROOT}/"}")
         fi
     done
+    if [[ -d "${REPO_ROOT}/tools" ]]; then
+        _all_tools_abs=()
+        list_entries_ordered "${REPO_ROOT}/tools" _all_tools_abs f
+        for _af in "${_all_tools_abs[@]}"; do
+            _ab="${_af##*/}"
+            if [[ "${_ab}" == *_test.v ]]; then
+                all_tests+=("${_af#"${REPO_ROOT}/"}")
+            fi
+        done
+    fi
     fv_collect_all_ok=0
     if fast_verify_collect_all_ok "${fv_file}" "${REPO_ROOT}" all_tests; then
         fv_collect_all_ok=1
     fi
     if [[ "${fv_collect_all_ok}" -ne 1 ]]; then
-        echo "FAIL [check5:no-orphan-tests] scripts/fast_verify.sh --all --cuda --list-tests does not enumerate all ${#all_tests[@]} src/**/*_test.v file(s)" >&2
+        echo "FAIL [check5:no-orphan-tests] scripts/fast_verify.sh --all --cuda --list-tests does not enumerate all ${#all_tests[@]} src+tools *_test.v file(s)" >&2
         FAILURES=$((FAILURES + 1))
     else
-        echo "PASS [check5:no-orphan-tests] ${#all_tests[@]} *_test.v file(s) collected by fast_verify.sh --all --cuda (0 orphans)"
+        echo "PASS [check5:no-orphan-tests] ${#all_tests[@]} src+tools *_test.v file(s) collected by fast_verify.sh --all --cuda (0 orphans)"
     fi
 fi
 
@@ -1042,9 +1314,12 @@ else
         done <<< "${extracted_chunk}"
     done
     routes_total="${#expected_routes[@]}"
-    routes_run_rc=0
+    routes_run_rc="${ROUTES_PRE_RC}"
     routes_run_out=""
-    routes_ran="${ROUTES_CACHED}"
+    routes_ran="${ROUTES_RAN}"
+    if [[ "${ROUTES_RAN}" -eq 1 && "${ROUTES_CACHED}" -eq 0 && -f "${ROUTES_LOG}" ]]; then
+        routes_run_out="$(cat "${ROUTES_LOG}")"
+    fi
     if [[ -n "${ROUTES_PID}" ]]; then
         if wait_bg_pid "${ROUTES_PID}"; then
             routes_run_rc=0
@@ -1064,7 +1339,7 @@ else
         if [[ "${routes_ran}" -eq 0 ]]; then
             : > "${TRACE_ROUTES_FILE}"
             set +e
-            routes_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_ROUTES_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/dynamic_http_routes_sweep_test.v 2>&1)"
+            routes_run_out="$(_fc_run_trace_test "src/server/dynamic_http_routes_sweep_test.v" "${TRACE_ROUTES_FILE}" "routes" 2>&1)"
             routes_run_rc=$?
             set -e
         fi
@@ -1106,15 +1381,15 @@ if [[ "${FAILURES}" -ne 0 ]]; then
     exit 1
 fi
 echo "VERDICT: GREEN"
-if [[ -n "${FC_TREE_HASH}" ]] && declare -F gate_cache_store >/dev/null 2>&1; then
-    [[ -s "${TRACE_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_ops_trace" "${FC_TREE_HASH}" "${TRACE_FILE}"
-    [[ -s "${TRACE_TOOLS_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_tools_trace" "${FC_TREE_HASH}" "${TRACE_TOOLS_FILE}"
-    [[ -s "${TRACE_ROUTES_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_routes_trace" "${FC_TREE_HASH}" "${TRACE_ROUTES_FILE}"
+if [[ -z "${PROVIDED_TRACE_FILE}" ]] && declare -F gate_cache_store >/dev/null 2>&1; then
+    [[ "${OPS_CACHED:-0}" -eq 0 && -n "${FC_OPS_HASH}" && -s "${TRACE_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_ops_trace" "${FC_OPS_HASH}" "${TRACE_FILE}"
+    [[ "${TOOLS_CACHED:-0}" -eq 0 && -n "${FC_TOOLS_HASH}" && -s "${TRACE_TOOLS_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_tools_trace" "${FC_TOOLS_HASH}" "${TRACE_TOOLS_FILE}"
+    [[ "${ROUTES_CACHED:-0}" -eq 0 && -n "${FC_ROUTES_HASH}" && -s "${TRACE_ROUTES_FILE}" ]] && gate_cache_store "${_fc_root_abs}" "fc_routes_trace" "${FC_ROUTES_HASH}" "${TRACE_ROUTES_FILE}"
 fi
 if [[ -n "${FC_CAP_OUT}" && -f "${FC_CAP_OUT}" ]]; then
     exec 1>&3 3>&-
     cat "${FC_CAP_OUT}"
-    gate_cache_store "${_fc_root_abs}" "full_coverage_gate" "${FC_CACHE_HASH}" "${FC_CAP_OUT}"
+    [[ -n "${FC_CACHE_HASH}" ]] && gate_cache_store "${_fc_root_abs}" "full_coverage_gate" "${FC_CACHE_HASH}" "${FC_CAP_OUT}"
     rm -rf "${FC_CAP_DIR}"
 fi
 exit 0

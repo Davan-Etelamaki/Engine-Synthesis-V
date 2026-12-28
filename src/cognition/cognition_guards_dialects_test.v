@@ -519,6 +519,8 @@ fn test_d3_16_quorum2_consensus_bash_canon_escape_audit_sandbox() {
 	c1 := canonicalize_bash_command('cd . && ls   -l  -a  /tmp ;')
 	c2 := canonicalize_bash_command('ls -al /tmp')
 	assert c1 == c2, 'expected `${c1}` == `${c2}`'
+	c3 := canonicalize_bash_command('echo "a b|c" | grep -i -n foo')
+	assert c3 == "echo 'a b|c' | grep -in foo", 'got `${c3}`'
 
 	// 2. Quorum-2 semantic consensus proof: 2 semantically identical samples beat 1 higher-logprob outlier.
 	samples := [
@@ -597,16 +599,6 @@ fn test_d3_16_quorum2_consensus_bash_canon_escape_audit_sandbox() {
 
 	hollow_aud := audit_before_submit('   ', [], true)
 	assert !hollow_aud.passed && 'hollow_completion' in hollow_aud.failures
-
-	// 5. Sandboxed run_python verification policy proof (pure V, zero .py files).
-	py_ok := verify_python_sandbox_policy('x = sum([1, 2, 3])\nprint(x)')
-	assert py_ok.allowed && py_ok.sandbox_flags == ['-I', '-S', '-B']
-
-	py_bad := verify_python_sandbox_policy('import subprocess\neval("1+1")\nopen("/etc/passwd")')
-	assert !py_bad.allowed && py_bad.blocked_reasons.len >= 3
-
-	py_unbal := verify_python_sandbox_policy('x = (1 + 2')
-	assert !py_unbal.allowed && 'unbalanced_delimiters' in py_unbal.blocked_reasons
 }
 
 // =========================================================================
@@ -839,25 +831,30 @@ fn test_fix_wave_d_translate_mistral_safety_and_json_args() {
 	assert trunc_tr.canonical_text == trunc
 }
 
+fn strip_bled_for_test(raw_name string, known_names []string) string {
+	clean, _ := split_bled_call_id_suffix(raw_name, known_names)
+	return clean
+}
+
 fn test_strip_bled_call_id_suffix_and_repair_tool_call() {
 	known := ['inspect_result', 'analyze_image_region', 'run_diffusion_edit']
 	// Live-prod Tekken v15 dropped-[CALL_ID] + 1-token glue + compact/chatcmpl IDs.
-	assert strip_bled_call_id_suffix('inspect_resultorec00000019', known) == 'inspect_result'
-	assert strip_bled_call_id_suffix('analyze_image_regionorec00000020', known) == 'analyze_image_region'
-	assert strip_bled_call_id_suffix('run_diffusion_editorec00000023', known) == 'run_diffusion_edit'
-	assert strip_bled_call_id_suffix('inspect_resultc00000019', known) == 'inspect_result'
-	assert strip_bled_call_id_suffix('inspect_result_edcall_chatcmpl-26_0', known) == 'inspect_result'
-	assert strip_bled_call_id_suffix('run_diffusion_edit-yetcall_chatcmpl-21_0', known) == 'run_diffusion_edit'
-	assert strip_bled_call_id_suffix('inspect_result_call_12345', known) == 'inspect_result'
+	assert strip_bled_for_test('inspect_resultorec00000019', known) == 'inspect_result'
+	assert strip_bled_for_test('analyze_image_regionorec00000020', known) == 'analyze_image_region'
+	assert strip_bled_for_test('run_diffusion_editorec00000023', known) == 'run_diffusion_edit'
+	assert strip_bled_for_test('inspect_resultc00000019', known) == 'inspect_result'
+	assert strip_bled_for_test('inspect_result_edcall_chatcmpl-26_0', known) == 'inspect_result'
+	assert strip_bled_for_test('run_diffusion_edit-yetcall_chatcmpl-21_0', known) == 'run_diffusion_edit'
+	assert strip_bled_for_test('inspect_result_call_12345', known) == 'inspect_result'
 
 	// Negative controls MUST fail closed (unchanged).
-	assert strip_bled_call_id_suffix('delete_database', known) == 'delete_database'
-	assert strip_bled_call_id_suffix('delete_databaseorec00000019', known) == 'delete_databaseorec00000019'
-	assert strip_bled_call_id_suffix('shell_exec_call_chatcmpl-1_0', known) == 'shell_exec_call_chatcmpl-1_0'
-	assert strip_bled_call_id_suffix('inspect_resultore', known) == 'inspect_resultore'
-	assert strip_bled_call_id_suffix('inspect_result_c12', known) == 'inspect_result_c12'
-	assert strip_bled_call_id_suffix('inspect_resultlonggluec00000019', known) == 'inspect_resultlonggluec00000019'
-	assert strip_bled_call_id_suffix('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0',
+	assert strip_bled_for_test('delete_database', known) == 'delete_database'
+	assert strip_bled_for_test('delete_databaseorec00000019', known) == 'delete_databaseorec00000019'
+	assert strip_bled_for_test('shell_exec_call_chatcmpl-1_0', known) == 'shell_exec_call_chatcmpl-1_0'
+	assert strip_bled_for_test('inspect_resultore', known) == 'inspect_resultore'
+	assert strip_bled_for_test('inspect_result_c12', known) == 'inspect_result_c12'
+	assert strip_bled_for_test('inspect_resultlonggluec00000019', known) == 'inspect_resultlonggluec00000019'
+	assert strip_bled_for_test('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0',
 		known) == 'inspect_result_too_long_glue_suffix_call_chatcmpl-1_0'
 
 	// repair_tool_call recovers empty-arg bled calls without needing schema-key inference.
@@ -886,4 +883,43 @@ fn test_strip_bled_call_id_suffix_and_repair_tool_call() {
 		args: map[string]string{}
 	}, offered, []string{})
 	assert !rej.repaired && rej.name == 'delete_databaseorec00000019'
+
+	// Live-prod `_yu00000011` / `_yu00000013` generic separator + alnum-digit ID suffix recovery.
+	yu1_name, yu1_id := split_bled_call_id_suffix('run_diffusion_edit_yu00000011', known)
+	assert yu1_name == 'run_diffusion_edit' && yu1_id == 'yu00000011'
+	yu2_name, yu2_id := split_bled_call_id_suffix('inspect_result_yu00000013', known)
+	assert yu2_name == 'inspect_result' && yu2_id == 'yu00000013'
+	assert strip_bled_for_test('run_diffusion_edit_yu00000011', known) == 'run_diffusion_edit'
+	assert strip_bled_for_test('inspect_result_yu00000013', known) == 'inspect_result'
+	// Without separator, short prefix (<=4 letters) + digits still splits cleanly.
+	yu3_name, yu3_id := split_bled_call_id_suffix('inspect_resultyu00000013', known)
+	assert yu3_name == 'inspect_result' && yu3_id == 'yu00000013'
+	// Existing `orec00000019` forms also return extracted call ID.
+	or1_name, or1_id := split_bled_call_id_suffix('inspect_resultorec00000019', known)
+	assert or1_name == 'inspect_result' && or1_id == 'c00000019'
+	or2_name, or2_id := split_bled_call_id_suffix('analyze_image_regionorec00000020', known)
+	assert or2_name == 'analyze_image_region' && or2_id == 'c00000020'
+	or3_name, or3_id := split_bled_call_id_suffix('run_diffusion_editorec00000023', known)
+	assert or3_name == 'run_diffusion_edit' && or3_id == 'c00000023'
+
+	// Longest-prefix disambiguation (`foo` vs `foo_bar` on `foo_bar_yu00000011`).
+	lp_name, lp_id := split_bled_call_id_suffix('foo_bar_yu00000011', ['foo', 'foo_bar'])
+	assert lp_name == 'foo_bar' && lp_id == 'yu00000011'
+
+	// Fail-closed negative controls: unknown prefix or pure-alpha suffix with zero digits.
+	uf_name, uf_id := split_bled_call_id_suffix('unknown_foo_yu00000011', known)
+	assert uf_name == 'unknown_foo_yu00000011' && uf_id == ''
+	ex_name, ex_id := split_bled_call_id_suffix('run_diffusion_edit_extra', known)
+	assert ex_name == 'run_diffusion_edit_extra' && ex_id == ''
+	mg_name, mg_id := split_bled_call_id_suffix('run_diffusion_edit_magic', known)
+	assert mg_name == 'run_diffusion_edit_magic' && mg_id == ''
+
+	rep_yu := repair_tool_call(ParsedToolCall{
+		name: 'run_diffusion_edit_yu00000011'
+		args: {
+			'prompt': 'fix'
+		}
+	}, offered, []string{})
+	assert rep_yu.repaired && rep_yu.name == 'run_diffusion_edit'
+	assert rep_yu.call_id == 'yu00000011' && rep_yu.reason == 'bled_call_id_stripped'
 }

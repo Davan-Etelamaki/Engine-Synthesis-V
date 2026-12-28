@@ -137,8 +137,8 @@ fn test_area9_cors_paths_and_rate_limit_reset() {
 	mut rl := unsafe { global_rate_limiter }
 	rl.mu.@lock()
 	rl.buckets['k1'] = ClientTokenBucket{
-		tokens:      1.0
-		last_refill: 1
+		tokens_milli: 1000
+		last_refill:  1
 	}
 	rl.ring << 'k1'
 	rl.ring_head = 1

@@ -142,7 +142,7 @@ fn (pt &PageTable) policy_seq_bonus(seq_id int, pids []int) SeqPolicyBonus {
 			0
 		}
 		heads := if pt.vmm_num_kv_heads > 0 { pt.vmm_num_kv_heads } else { 1 }
-		c.ret_frac = f64(pt.retrieval_head_count(0, heads)) / f64(heads)
+		c.ret_frac = pt.duo_retention_fraction_with_mask(0, heads, []u8{}) or { panic(err) }
 		effective := pt.effective_kv_budget(seq_len)
 		c.effective_pages = if effective > 0 { (effective + ps - 1) / ps } else { 0 }
 	}
@@ -311,6 +311,27 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 	}
 }
 
+// evict_one_host_kv_page spills the lowest-GDSF host-pool page to DiskTier when
+// attached (and not deferred) before removing it from host_kv_pool/ram_pages and
+// firing on_evict_offloaded if dropped without spilling.
+fn (mut pt PageTable) evict_one_host_kv_page(defer_disk_demote bool) bool {
+	if ev_seq, ev_pi := pt.host_kv_pool.peek_lowest_gdsf() {
+		if !defer_disk_demote && ev_pi == 0 && pt.disk_tier != unsafe { nil }
+			&& ev_seq in pt.ram_pages {
+			if _ := pt.demote_ram_to_disk(ev_seq) {
+				return true
+			}
+		}
+		evicted_seq, evicted_pi := pt.host_kv_pool.evict_lowest_gdsf() or { return false }
+		if evicted_pi == 0 && evicted_seq in pt.ram_pages {
+			pt.ram_delete_page(evicted_seq)
+			pt.notify_offloaded_evicted(evicted_seq)
+		}
+		return true
+	}
+	return false
+}
+
 pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 	if phys_id < 0 || phys_id >= pt.pages.len || pt.pages[phys_id].state == .free_page {
 		return error('cannot demote invalid or free page ${phys_id}')
@@ -331,10 +352,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0) && p.data.len > 0 {
 		mut put_ok := true
 		pt.host_kv_pool.put_page(phash, 0, p.data) or {
-			if ev_seq, ev_pi := pt.host_kv_pool.evict_lowest_gdsf() {
-				if ev_pi == 0 && ev_seq in pt.ram_pages {
-					pt.ram_delete_page(ev_seq)
-				}
+			if pt.evict_one_host_kv_page(false) {
 				pt.host_kv_pool.put_page(phash, 0, p.data) or { put_ok = false }
 			} else {
 				put_ok = false
@@ -356,7 +374,9 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 		data:        if stored_in_pool { []u8{} } else { p.data }
 	})
 	pt.ram_lru_touch(phash)
-	_ = pt.mark_page_offloaded_copy(phys_id, true)
+	if !pt.mark_page_offloaded_copy(phys_id, true) {
+		eprintln('[pagetable] WARN: mark_page_offloaded_copy failed for phys_id=${phys_id}')
+	}
 	if pt.disk_tier != unsafe { nil } && p.seq_id >= 0 && phash != 0 && p.data.len > 0 {
 		st := pt.provenance.stamps[phys_id] or { pt.provenance.issue_stamp(phys_id) }
 		_ = pt.branch_wb.enqueue(u64(p.seq_id), phash, st, p.data)
@@ -1270,179 +1290,4 @@ pub fn (mut rt RadixTree) evict_value_per_byte_with_checkpoints(need_pages int, 
 		rt.evict_node_vram_with_checkpoints(best_idx, mut evicted, mut evicted_ckpts)
 	}
 	return evicted, evicted_ckpts
-}
-
-// ---- D7-10: Double-Buffered PCIe 22.5 MiB Prefix Ring, Scatter-Gather, Branch Write-Behind & PageStamp ----
-
-pub const prefix_ring_slot_bytes = u64(225 * 1024 * 1024 / 10) // 22.5 MiB per double-buffer slot
-
-// 128-bit domain-separated prefix digest (two independent 64-bit mixing lanes).
-pub fn prefix_ring_digest128(tokens []u32, salt u64) (u64, u64) {
-	mut h0 := u64(0x6a09e667f3bcc908) ^ salt
-	mut h1 := u64(0xbb67ae8584caa73b) ^ (salt * 0x9e3779b97f4a7c15)
-	for tok in tokens {
-		h0 = splitmix64(h0 ^ u64(tok) ^ 0x517cc1b727220a95)
-		h1 = splitmix64(h1 ^ (u64(tok) * 0xbf58476d1ce4e5b9) ^ h0)
-	}
-	return h0, h1
-}
-
-pub struct AllLayerScatterDesc {
-pub:
-	layer_idx      int
-	offset_in_ring u64
-	length         u64
-	is_ssm         bool
-}
-
-pub struct PrefixRingSlot {
-pub mut:
-	slot_id     int
-	digest_hi   u64
-	digest_lo   u64
-	used_bytes  u64
-	in_flight   bool
-	descriptors []AllLayerScatterDesc
-	buf         []u8
-}
-
-// Double-buffered 22.5 MiB PCIe multi-layer pack/unpack prefix ring (slots A=0, B=1).
-pub struct DoubleBufferedPrefixRing {
-pub:
-	slot_cap_bytes u64 = prefix_ring_slot_bytes
-pub mut:
-	slots       [2]PrefixRingSlot
-	active_slot int
-	packs       u64
-	unpacks     u64
-}
-
-pub fn new_double_buffered_prefix_ring(slot_cap_bytes u64) DoubleBufferedPrefixRing {
-	cap_b := if slot_cap_bytes > 0 { slot_cap_bytes } else { prefix_ring_slot_bytes }
-	return DoubleBufferedPrefixRing{
-		slot_cap_bytes: cap_b
-		slots:          [
-			PrefixRingSlot{
-				slot_id:     0
-				descriptors: []AllLayerScatterDesc{}
-				buf:         []u8{}
-			},
-			PrefixRingSlot{
-				slot_id:     1
-				descriptors: []AllLayerScatterDesc{}
-				buf:         []u8{}
-			},
-		]!
-	}
-}
-
-// Single-launch all-layer KV + SSM gather into the active double-buffer ring slot.
-pub fn (mut r DoubleBufferedPrefixRing) pack_all_layers(tokens []u32, salt u64, kv_layers [][]u8, ssm_layers [][]u8) !(int, u64, u64) {
-	mut total := u64(0)
-	for b in kv_layers {
-		total += u64(b.len)
-	}
-	for b in ssm_layers {
-		total += u64(b.len)
-	}
-	if total > r.slot_cap_bytes {
-		return error('all-layer pack (${total} B) exceeds prefix ring slot capacity (${r.slot_cap_bytes} B)')
-	}
-	sid := r.active_slot
-	dhi, dlo := prefix_ring_digest128(tokens, salt)
-	mut descs := []AllLayerScatterDesc{cap: kv_layers.len + ssm_layers.len}
-	mut packed := []u8{len: int(total)}
-	mut off := u64(0)
-	for i, b in kv_layers {
-		for k := 0; k < b.len; k++ {
-			packed[int(off) + k] = b[k]
-		}
-		descs << AllLayerScatterDesc{
-			layer_idx:      i
-			offset_in_ring: off
-			length:         u64(b.len)
-			is_ssm:         false
-		}
-		off += u64(b.len)
-	}
-	for i, b in ssm_layers {
-		for k := 0; k < b.len; k++ {
-			packed[int(off) + k] = b[k]
-		}
-		descs << AllLayerScatterDesc{
-			layer_idx:      i
-			offset_in_ring: off
-			length:         u64(b.len)
-			is_ssm:         true
-		}
-		off += u64(b.len)
-	}
-	r.slots[sid] = PrefixRingSlot{
-		slot_id:     sid
-		digest_hi:   dhi
-		digest_lo:   dlo
-		used_bytes:  total
-		in_flight:   true
-		descriptors: descs
-		buf:         packed
-	}
-	r.active_slot = 1 - sid
-	r.packs++
-	return sid, dhi, dlo
-}
-
-pub fn (mut r DoubleBufferedPrefixRing) unpack_all_layers(slot_id int, expected_hi u64, expected_lo u64) !([][]u8, [][]u8) {
-	if slot_id < 0 || slot_id > 1 {
-		return error('invalid prefix ring slot_id: ${slot_id}')
-	}
-	sl := r.slots[slot_id]
-	if sl.digest_hi != expected_hi || sl.digest_lo != expected_lo {
-		return error('prefix ring digest mismatch on slot ${slot_id}')
-	}
-	mut kv_out := [][]u8{}
-	mut ssm_out := [][]u8{}
-	for d in sl.descriptors {
-		start := int(d.offset_in_ring)
-		end := start + int(d.length)
-		if end > sl.buf.len {
-			return error('corrupt ring descriptor bounds: ${end} > ${sl.buf.len}')
-		}
-		chunk := sl.buf[start..end].clone()
-		if d.is_ssm {
-			ssm_out << chunk
-		} else {
-			kv_out << chunk
-		}
-	}
-	r.slots[slot_id].in_flight = false
-	r.unpacks++
-	return kv_out, ssm_out
-}
-
-pub struct BranchWriteTask {
-pub:
-	task_id   u64
-	fence_id  u64
-	branch_id u64
-	stamp     PageStamp
-	payload   []u8
-}
-
-// Branch-point write-behind queue with fence cancellation so superseded branches never write stale pages.
-pub struct BranchWriteBehindQueue {
-pub mut:
-	next_task_id    u64 = 1
-	pending         []BranchWriteTask
-	pending_bytes   u64
-	cancelled_fence map[u64]bool
-	committed_count u64
-	cancelled_count u64
-	dropped_count   u64
-}
-
-pub fn new_branch_write_behind_queue() BranchWriteBehindQueue {
-	return BranchWriteBehindQueue{
-		pending:         []BranchWriteTask{}
-		cancelled_fence: map[u64]bool{}
-	}
 }

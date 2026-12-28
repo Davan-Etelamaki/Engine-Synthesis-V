@@ -1,13 +1,13 @@
 module server
 
 import cognition
-import encoding.utf8
 import io
 import json2
 import kv
 import model
 import multimodal
 import net.http
+import os
 import scheduler
 import strings
 import substrate
@@ -133,7 +133,11 @@ fn extract_media_attachment_with_fps(pm map[string]json2.Any, default_fps f32) ?
 					data := (sm['data'] or { json2.Any('') }).str().trim_space()
 					return MediaAttachment{
 						kind:   'image'
-						url:    if data.len > 0 { 'data:${mt};base64,${data}' } else { 'data:${mt};base64,' }
+						url:    if data.len > 0 {
+							'data:${mt};base64,${data}'
+						} else {
+							'data:${mt};base64,'
+						}
 						detail: top_detail
 					}
 				}
@@ -143,7 +147,9 @@ fn extract_media_attachment_with_fps(pm map[string]json2.Any, default_fps f32) ?
 			}
 			if iu := pm['image_url'] {
 				match iu {
-					string { return MediaAttachment{ kind: 'image', url: iu.trim_space(), detail: top_detail } }
+					string {
+						return MediaAttachment{ kind: 'image', url: iu.trim_space(), detail: top_detail }
+					}
 					map[string]json2.Any {
 						return MediaAttachment{
 							kind:   'image'
@@ -276,7 +282,7 @@ pub fn json_any_non_null_str(val json2.Any) string {
 	}
 }
 
-fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment) {
+pub fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment) {
 	req_video_fps := parse_video_fps_opt(req_map, f32(2.0))
 	msgs_any := (req_map['messages'] or { json2.Any([]json2.Any{}) }).as_array()
 	mut msgs := []tokenizer.ChatMessage{cap: msgs_any.len}
@@ -324,6 +330,7 @@ fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tokeniz
 								if ptype == 'text' || ptype == 'input_text' {
 									csb.write_string(sanitize_utf8((pm['text'] or { json2.Any('') }).str()))
 								} else if is_audio_content_part_type(ptype) {
+									multimodal.validate_media_role(role)!
 									return error('unsupported_feature: audio input (${ptype}) is not supported')
 								} else if att := extract_media_attachment_with_fps(pm, req_video_fps) {
 									multimodal.validate_media_role(role)!
@@ -486,37 +493,22 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 			// embedding + SHA-256 cache entry itself (insert_embeds_with_sha256). Raw-cache
 			// insertion is intentionally not required here: it duplicated the base64
 			// fetch/decode and made auxiliary cache capacity a fatal request error.
-			mut prev_max_px := 0
-			mut adjusted_px := false
+			mut low_cap := 0
 			if att.detail == 'low' && h.opts.model.vision_enc != unsafe { nil } {
-				prev_max_px = h.opts.model.vision_enc.vcfg.max_pixels
-				low_cap := if h.opts.model.vision_enc.vcfg.min_pixels > image_detail_low_max_pixels {
+				prev_max_px := h.opts.model.vision_enc.vcfg.max_pixels
+				cand_cap := if h.opts.model.vision_enc.vcfg.min_pixels > image_detail_low_max_pixels {
 					h.opts.model.vision_enc.vcfg.min_pixels
 				} else {
 					image_detail_low_max_pixels
 				}
-				if prev_max_px == 0 || prev_max_px > low_cap {
-					unsafe {
-						mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
-						*px_ptr = low_cap
-					}
-					adjusted_px = true
+				if prev_max_px == 0 || prev_max_px > cand_cap {
+					low_cap = cand_cap
 				}
 			}
-			enc := h.opts.model.encode_image_url(att.url) or {
-				if adjusted_px && h.opts.model.vision_enc != unsafe { nil } {
-					unsafe {
-						mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
-						*px_ptr = prev_max_px
-					}
-				}
-				return err
-			}
-			if adjusted_px && h.opts.model.vision_enc != unsafe { nil } {
-				unsafe {
-					mut px_ptr := &int(&h.opts.model.vision_enc.vcfg.max_pixels)
-					*px_ptr = prev_max_px
-				}
+			enc := if low_cap > 0 {
+				h.opts.model.encode_image_url_with_max_pixels(att.url, low_cap)!
+			} else {
+				h.opts.model.encode_image_url(att.url)!
 			}
 			if h.kernel_watchdog != unsafe { nil } {
 				h.kernel_watchdog.record_vision_call()
@@ -594,84 +586,7 @@ fn extract_grammar_spec(req_map map[string]json2.Any) !string {
 }
 
 fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
-	mut p := cognition.SamplerParams{}
-	if v := req_map['temperature'] {
-		if f := parse_finite_f32_any(v) { p.temperature = f }
-	}
-	if v := req_map['top_p'] {
-		if f := parse_finite_f32_any(v) { p.top_p = f }
-	}
-	if 'top_p' !in req_map {
-		if v := req_map['typical_p'] {
-			if f := parse_finite_f32_any(v) { p.top_p = f }
-		}
-	}
-	if v := req_map['top_k'] {
-		if n := parse_strict_int_any(v) { p.top_k = n }
-	}
-	if v := req_map['min_p'] {
-		if f := parse_finite_f32_any(v) { p.min_p = f }
-	}
-	if v := req_map['repetition_penalty'] {
-		if f := parse_finite_f32_any(v) { p.repetition_penalty = f }
-	}
-	if v := req_map['presence_penalty'] {
-		if f := parse_finite_f32_any(v) { p.presence_penalty = f }
-	}
-	if v := req_map['frequency_penalty'] {
-		if f := parse_finite_f32_any(v) { p.frequency_penalty = f }
-	}
-	if v := req_map['seed'] {
-		if s := parse_strict_i64_any(v) { p.seed = s }
-	}
-	mut has_max_toks := false
-	for mk in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
-		if !has_max_toks {
-			if v := req_map[mk] {
-				if n := parse_strict_int_any(v) {
-					p.max_tokens = n
-					has_max_toks = true
-				}
-			}
-		}
-	}
-	if s := req_map['stop'] {
-		match s {
-			string {
-				if s.len > 0 {
-					p.stop = [s]
-				}
-			}
-			[]json2.Any {
-				for item in s {
-					st := item.str()
-					if st.len > 0 {
-						p.stop << st
-					}
-				}
-			}
-			else {}
-		}
-	}
-	if bs := req_map['banned_strings'] {
-		match bs {
-			string {
-				if bs.len > 0 && bs !in p.stop {
-					p.stop << bs
-				}
-			}
-			[]json2.Any {
-				for item in bs {
-					st := item.str()
-					if st.len > 0 && st !in p.stop {
-						p.stop << st
-					}
-				}
-			}
-			else {}
-		}
-	}
-	return cognition.normalize_sampler_params(p)
+	return parse_sampler_params_effective(req_map)
 }
 
 fn (mut h Handler) encode_prompt(prompt string) []u32 {
@@ -1011,6 +926,19 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 			}
 		}
 	}
+	if think_budget == 0 {
+		parsed_tb := cognition.parse_thinking_budget_request(json2.Any(req_map).json_str(), 0, 0)
+		if parsed_tb.budget_tokens > 0 {
+			think_budget = parsed_tb.budget_tokens
+		}
+		if effort.len == 0 && parsed_tb.effort.len > 0 {
+			effort = parsed_tb.effort
+		}
+		if !cognition.verify_rejected_optimizations_off(parsed_tb.answer_temperature,
+			os.getenv('DRAFT_CONFIDENCE')) {
+			eprintln('[server] warn=rejected_optimization_enabled answer_temp=${parsed_tb.answer_temperature}')
+		}
+	}
 	if th_any := req_map['thinking'] {
 		if !(th_any is json2.Null) {
 			thm := th_any.as_map()
@@ -1113,7 +1041,10 @@ fn guest_header_requested(req http.Request) bool {
 // unauthenticated caller receives no stash key and therefore cannot grow or replace
 // another session's pinned KV pages.
 fn (mut h Handler) authenticated_session_stash_key(req http.Request) string {
-	validate_localhost_origin_csrf(req, true) or { return '' }
+	validate_localhost_origin_csrf(req, true) or {
+		eprintln('[server] warn=session_stash_csrf_rejected')
+		return ''
+	}
 	cookie := extract_session_cookie(req)
 	if cookie.len > 0 && h.cookie_signer.verify_session(cookie, time.now().unix()) {
 		return 'session:${substrate.sha256_hex_str(cookie)}'
@@ -1319,7 +1250,8 @@ fn (mut h Handler) register_pinned_sys_pages(job_id int, prompt_ids []u32, extra
 			}
 		}
 		_ = pt_ref.stash_pinned_sys(key, pids[..n_pages], prompt_ids[..tok_n], gdn_slot) or {
-			eprintln('[engine-synthesis] warning: pinned sys stash failed for key=${key}: ${err.msg()}')
+			key_scope := if colon := key.index(':') { key[..colon] } else { 'unknown' }
+			eprintln('[engine-synthesis] warning: pinned sys stash failed for scope=${key_scope} key_len=${key.len}: ${err.msg()}')
 			kv.PinnedSysEntry{}
 		}
 	})
@@ -1335,70 +1267,31 @@ pub const http_max_header_count = 128
 
 // read_http_header_line_bounded reads a single CRLF/LF-terminated HTTP header
 // line from r without unbounded allocation, enforcing max_line_bytes, UTF-8
-// validity, and a monotonic deadline.
+// validity, and a monotonic deadline via buffered pooled reads.
 pub fn read_http_header_line_bounded(mut r io.Reader, max_line_bytes int, deadline_ns i64) !string {
-	limit := if max_line_bytes > 0 { max_line_bytes } else { http_max_header_line_bytes }
-	mut line := []u8{cap: 128}
-	mut one := [1]u8{}
-	for {
-		if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
-			return error('header_read_timeout: request header read deadline exceeded')
-		}
-		n := r.read(mut one[..]) or {
-			if err is io.Eof {
-				if line.len == 0 {
-					return error('header_read_eof: unexpected EOF before header line')
-				}
-				break
-			}
-			emsg := err.msg().to_lower()
-			if emsg.contains('eof') || emsg.contains('closed') {
-				if line.len == 0 {
-					return error('header_read_eof: connection closed before header line')
-				}
-				break
-			}
-			return error('header_read_io: ${err.msg()}')
-		}
-		if n <= 0 {
-			if line.len == 0 {
-				return error('header_read_eof: zero bytes before header line')
-			}
-			break
-		}
-		b := one[0]
-		if b == `\n` {
-			break
-		}
-		if line.len >= limit {
-			return error('header_line_too_long: header line exceeded ${limit} byte cap')
-		}
-		line << b
+	mut pool := unsafe { global_http_bytes_pool }
+	mut br := new_buffered_header_reader(mut pool)
+	defer {
+		br.release(mut pool)
 	}
-	if line.len > 0 && line[line.len - 1] == `\r` {
-		line.delete_last()
-	}
-	for b in line {
-		if b == `\r` || b == 0 || (b < 0x20 && b != `\t`) || b == 0x7f {
-			return error('header_invalid_ctl: disallowed control byte in HTTP header line')
-		}
-	}
-	if !utf8.validate(line.data, line.len) {
-		return error('header_invalid_utf8: non-UTF-8 bytes in HTTP header line')
-	}
-	return line.bytestr()
+	return br.read_line(mut r, max_line_bytes, deadline_ns)
 }
 
-// read_http_header_block_bounded streams HTTP start-line and headers until the
-// blank terminator line, bounding per-line bytes, total bytes, header count,
-// and monotonic read deadline.
-pub fn read_http_header_block_bounded(mut r io.Reader, max_line_bytes int, max_total_bytes int, max_headers int, deadline_ns i64) ![]string {
+// read_http_header_block_with_leftover streams HTTP start-line and headers until the
+// blank terminator line using a single pooled buffered reader, returning any body bytes
+// already read into the chunk buffer so subsequent body reads lose zero bytes.
+pub fn read_http_header_block_with_leftover(mut r io.Reader, max_line_bytes int, max_total_bytes int, max_headers int, deadline_ns i64) !([]string, []u8) {
 	total_cap := if max_total_bytes > 0 { max_total_bytes } else { http_max_header_block_bytes }
 	count_cap := if max_headers > 0 { max_headers } else { http_max_header_count }
+	mut pool := unsafe { global_http_bytes_pool }
+	mut br := new_buffered_header_reader(mut pool)
+	defer {
+		br.release(mut pool)
+	}
 	mut lines := []string{cap: 16}
 	mut total_bytes := 0
 	for {
-		line := read_http_header_line_bounded(mut r, max_line_bytes, deadline_ns)!
+		line := br.read_line(mut r, max_line_bytes, deadline_ns)!
 		total_bytes += line.len + 2
 		if total_bytes > total_cap {
 			return error('header_block_too_large: HTTP header block exceeded ${total_cap} byte cap')
@@ -1411,12 +1304,20 @@ pub fn read_http_header_block_bounded(mut r io.Reader, max_line_bytes int, max_t
 		}
 		lines << line
 	}
+	return lines, br.leftover_bytes()
+}
+
+// read_http_header_block_bounded streams HTTP start-line and headers until the
+// blank terminator line using a single pooled buffered reader, bounding per-line
+// bytes, total bytes, header count, and monotonic read deadline.
+pub fn read_http_header_block_bounded(mut r io.Reader, max_line_bytes int, max_total_bytes int, max_headers int, deadline_ns i64) ![]string {
+	lines, _ := read_http_header_block_with_leftover(mut r, max_line_bytes, max_total_bytes,
+		max_headers, deadline_ns)!
 	return lines
 }
 
 fn is_loopback_origin_host(host string) bool {
-	h := host.trim_space().trim_right('.').to_lower()
-	return h == 'localhost' || h == '127.0.0.1' || h == '::1' || h == '[::1]'
+	return is_loopback_host(host)
 }
 
 // validate_localhost_origin_csrf blocks cross-origin browser CSRF requests

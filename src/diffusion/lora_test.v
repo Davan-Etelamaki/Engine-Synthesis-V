@@ -8,7 +8,7 @@ import encoding.binary
 import math
 import os
 
-fn write_test_safetensors(path string, header_json string, payload []u8) {
+fn lora_write_test_safetensors(path string, header_json string, payload []u8) {
 	hdr_bytes := header_json.bytes()
 	mut buf := []u8{len: 8 + hdr_bytes.len + payload.len}
 	binary.little_endian_put_u64(mut buf[0..8], u64(hdr_bytes.len))
@@ -64,7 +64,7 @@ fn test_parse_kohya_peft_and_dora_safetensors() {
 		"lora_unet_transformer_blocks_0_attn_to_q.lora_up.weight": {"dtype": "F32", "shape": [3, 2], "data_offsets": [32, 56]},
 		"lora_unet_transformer_blocks_0_attn_to_q.alpha": {"dtype": "F32", "shape": [], "data_offsets": [56, 60]}
 	}'
-	write_test_safetensors(kohya_path, k_hdr, k_pay)
+	lora_write_test_safetensors(kohya_path, k_hdr, k_pay)
 	kp := parse_lora_safetensors(kohya_path, 'style_k') or { panic(err) }
 	assert kp.format == .kohya
 	assert kp.arch_hint == 'qwen_image_21'
@@ -88,7 +88,7 @@ fn test_parse_kohya_peft_and_dora_safetensors() {
 		"transformer.double_blocks.0.img_attn.qkv.lora_A.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
 		"transformer.double_blocks.0.img_attn.qkv.lora_B.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [8, 16]}
 	}'
-	write_test_safetensors(peft_path, p_hdr, p_pay)
+	lora_write_test_safetensors(peft_path, p_hdr, p_pay)
 	pp := parse_lora_safetensors(peft_path, 'style_p') or { panic(err) }
 	assert pp.format == .diffusers_peft
 	assert pp.arch_hint == 'flux'
@@ -109,7 +109,7 @@ fn test_parse_kohya_peft_and_dora_safetensors() {
 		"lora_unet_blocks_0_proj.lora_up.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [16, 32]},
 		"lora_unet_blocks_0_proj.dora_scale": {"dtype": "F32", "shape": [2], "data_offsets": [32, 40]}
 	}'
-	write_test_safetensors(dora_path, d_hdr, d_pay)
+	lora_write_test_safetensors(dora_path, d_hdr, d_pay)
 	dp := parse_lora_safetensors(dora_path, 'style_d') or { panic(err) }
 	assert dp.format == .lycoris_dora
 	assert dp.pairs[0].dora_scale_key.ends_with('.dora_scale')
@@ -212,7 +212,7 @@ fn test_corrupt_safetensors_header_rejected() {
 
 	oob_path := os.join_path(dir, 'oob.safetensors')
 	oob_hdr := '{"a.lora_down.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,999]},"a.lora_up.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[999,1015]}}'
-	write_test_safetensors(oob_path, oob_hdr, [u8(0), 1, 2, 3])
+	lora_write_test_safetensors(oob_path, oob_hdr, [u8(0), 1, 2, 3])
 	mut failed_oob := false
 	parse_lora_safetensors(oob_path, 'x') or { failed_oob = true }
 	assert failed_oob
@@ -220,7 +220,7 @@ fn test_corrupt_safetensors_header_rejected() {
 	// u64 overflow in data_offset + end must be rejected cleanly.
 	ovf_path := os.join_path(dir, 'ovf.safetensors')
 	ovf_hdr := '{"a.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,18446744073709551615]}}'
-	write_test_safetensors(ovf_path, ovf_hdr, [u8(0), 1, 2, 3])
+	lora_write_test_safetensors(ovf_path, ovf_hdr, [u8(0), 1, 2, 3])
 	mut failed_ovf := false
 	parse_lora_safetensors(ovf_path, 'x') or { failed_ovf = true }
 	assert failed_ovf
@@ -228,7 +228,7 @@ fn test_corrupt_safetensors_header_rejected() {
 	// Byte-size mismatch against dtype * shape must be rejected in header validation.
 	mismatch_path := os.join_path(dir, 'mismatch.safetensors')
 	mismatch_hdr := '{"a.lora_down.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,8]},"a.lora_up.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[8,24]}}'
-	write_test_safetensors(mismatch_path, mismatch_hdr, []u8{len: 24})
+	lora_write_test_safetensors(mismatch_path, mismatch_hdr, []u8{len: 24})
 	mut failed_mm := false
 	parse_lora_safetensors(mismatch_path, 'x') or { failed_mm = true }
 	assert failed_mm
@@ -252,7 +252,7 @@ fn test_lycoris_loha_lokr_locon_and_dora_fp64_oracles() {
 		"lora_unet_blocks_0_proj.hada_w2_b": {"dtype": "F32", "shape": [2, 4], "data_offsets": [128, 160]},
 		"lora_unet_blocks_0_proj.alpha": {"dtype": "F32", "shape": [], "data_offsets": [160, 164]}
 	}'
-	write_test_safetensors(loha_path, lh_hdr, lh_pay)
+	lora_write_test_safetensors(loha_path, lh_hdr, lh_pay)
 	lhp := parse_lora_safetensors(loha_path, 'loha') or { panic(err) }
 	assert lhp.format == .lycoris_loha
 	assert lhp.pairs[0].out_dim == 6
@@ -268,7 +268,7 @@ fn test_lycoris_loha_lokr_locon_and_dora_fp64_oracles() {
 		"lora_unet_blocks_0_proj.lokr_w1": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
 		"lora_unet_blocks_0_proj.lokr_w2": {"dtype": "F32", "shape": [3, 2], "data_offsets": [24, 48]}
 	}'
-	write_test_safetensors(lokr_full_path, lkf_hdr, lkf_pay)
+	lora_write_test_safetensors(lokr_full_path, lkf_hdr, lkf_pay)
 	lkfp := parse_lora_safetensors(lokr_full_path, 'lokr_full') or { panic(err) }
 	assert lkfp.format == .lycoris_lokr
 	assert lkfp.pairs[0].out_dim == 6 && lkfp.pairs[0].in_dim == 6 && lkfp.pairs[0].rank == 0
@@ -286,7 +286,7 @@ fn test_lycoris_loha_lokr_locon_and_dora_fp64_oracles() {
 		"lora_unet_blocks_0_proj.lokr_w2_b": {"dtype": "F32", "shape": [2, 5], "data_offsets": [72, 112]},
 		"lora_unet_blocks_0_proj.alpha": {"dtype": "F32", "shape": [], "data_offsets": [112, 116]}
 	}'
-	write_test_safetensors(lokr_fac_path, lkfa_hdr, lkfa_pay)
+	lora_write_test_safetensors(lokr_fac_path, lkfa_hdr, lkfa_pay)
 	lkfap := parse_lora_safetensors(lokr_fac_path, 'lokr_fac') or { panic(err) }
 	assert lkfap.format == .lycoris_lokr
 	assert lkfap.pairs[0].out_dim == 8 && lkfap.pairs[0].in_dim == 15 && lkfap.pairs[0].rank == 2
@@ -392,7 +392,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		"lora_unet_conv0.lora_up.weight": {"dtype": "F32", "shape": [2, 2, 1, 1], "data_offsets": [80, 96]},
 		"lora_unet_conv0.alpha": {"dtype": "F32", "shape": [], "data_offsets": [96, 100]}
 	}'
-	write_test_safetensors(cp_path, cp_hdr, cp_pay)
+	lora_write_test_safetensors(cp_path, cp_hdr, cp_pay)
 	cp := parse_lora_safetensors(cp_path, 'cp') or { panic(err) }
 	assert cp.format == .lycoris_locon
 	assert cp.pairs[0].mid_key == 'lora_unet_conv0.lora_mid.weight'
@@ -419,7 +419,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 
 	// Orphan lora_mid.weight without down/up must fail closed.
 	bad_cp := os.join_path(dir, 'orphan_mid.safetensors')
-	write_test_safetensors(bad_cp, '{"a.lora_mid.weight":{"dtype":"F32","shape":[1,1,1,1],"data_offsets":[0,4]}}',
+	lora_write_test_safetensors(bad_cp, '{"a.lora_mid.weight":{"dtype":"F32","shape":[1,1,1,1],"data_offsets":[0,4]}}',
 		[u8(0), 0, 0, 0])
 	if _ := parse_lora_safetensors(bad_cp, 'bad_cp') {
 		assert false, 'expected orphan lora_mid rejection'
@@ -442,7 +442,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		"m.hada_w2_a": {"dtype": "F32", "shape": [2, 2], "data_offsets": [32, 48]},
 		"m.hada_w2_b": {"dtype": "F32", "shape": [2, 2], "data_offsets": [48, 64]}
 	}'
-	write_test_safetensors(loha_path, lh_hdr, lh_pay)
+	lora_write_test_safetensors(loha_path, lh_hdr, lh_pay)
 	lhp := parse_lora_safetensors(loha_path, 'lh')!
 	lh_delta := compute_lycoris_delta_f32(loha_path, &lhp.pairs[0], f32(0.5))!
 	lh_ref := apply_loha_delta_f32(w1a, w1b, w2a, w2b, 2, 2, 2, 2, f32(0.5))!
@@ -464,7 +464,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		"m.lokr_w1": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]},
 		"m.lokr_w2": {"dtype": "F32", "shape": [2, 2], "data_offsets": [16, 32]}
 	}'
-	write_test_safetensors(lokr_path, lk_hdr, lk_pay)
+	lora_write_test_safetensors(lokr_path, lk_hdr, lk_pay)
 	lkp := parse_lora_safetensors(lokr_path, 'lk')!
 	lk_delta := compute_lycoris_delta_f32(lokr_path, &lkp.pairs[0], f32(0.25))!
 	lk_ref := apply_lokr_delta_f32(kw1, 2, 2, kw2, 2, 2, f32(0.25))!
@@ -492,7 +492,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		"m.lokr_w2_a": {"dtype": "F32", "shape": [2, 1], "data_offsets": [16, 24]},
 		"m.lokr_w2_b": {"dtype": "F32", "shape": [1, 2], "data_offsets": [24, 32]}
 	}'
-	write_test_safetensors(lokrf_path, lkf_hdr, lkf_pay)
+	lora_write_test_safetensors(lokrf_path, lkf_hdr, lkf_pay)
 	lkfp := parse_lora_safetensors(lokrf_path, 'lkf')!
 	lkf_delta := compute_lycoris_delta_f32(lokrf_path, &lkfp.pairs[0], f32(0.5))!
 	lkf_ref := apply_lokr_factorized_delta_f32(w1a_f, w1b_f, w2a_f, w2b_f, 2, 2, 1, 2, 2, 1,
@@ -510,7 +510,7 @@ fn test_cp_locon_pairing_and_lycoris_overlay_bf16() {
 		"m.lora_up.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [16, 32]},
 		"m.dora_scale": {"dtype": "F32", "shape": [2], "data_offsets": [32, 40]}
 	}'
-	write_test_safetensors(dora_path, dr_hdr, dr_pay)
+	lora_write_test_safetensors(dora_path, dr_hdr, dr_pay)
 	drp := parse_lora_safetensors(dora_path, 'dr')!
 	dr_base := [f32(3.0), 0.0, 0.0, 2.0]
 	dr_bf16 := materialize_lycoris_overlay_bf16(dora_path, &drp.pairs[0], dr_base, f32(1.0),

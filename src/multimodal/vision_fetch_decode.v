@@ -7,7 +7,6 @@ import encoding.base64
 import io
 import math
 import net
-import net.http
 import net.ssl
 import strings
 import time
@@ -465,7 +464,10 @@ fn decode_jpeg_nvjpeg(mime string, raw []u8, stream cuda.Stream) ?DecodedImage {
 	}
 
 	need := u64(w) * u64(h) * 3
-	d_rgb := cuda.malloc_device(need) or { return none }
+	d_rgb := cuda.malloc_device(need) or {
+		eprintln('[multimodal] nvjpeg malloc_device(${need}) failed: ${err}')
+		return none
+	}
 	defer {
 		cuda.free_device(d_rgb)
 	}
@@ -805,6 +807,71 @@ pub fn validate_media_role(role string) ! {
 	}
 }
 
+pub const conservative_remote_image_charge_bytes = 256 * 1024
+pub const max_remote_image_url_len = 8192
+pub const max_tool_media_attachments = 16
+
+pub struct SyntheticMediaSplit {
+pub:
+	tool_text                string
+	user_attachment_role     string
+	attachment_urls          []string
+	attachment_bytes_charged int
+	synthetic_user_split     bool
+}
+
+// split_tool_media_to_synthetic_user isolates multimodal attachments arriving in
+// `role:"tool"` messages into a synthetic `role:"user"` turn while charging a
+// conservative remote-URL byte cap against the request budget (fail-closed).
+pub fn split_tool_media_to_synthetic_user(role string, text string, remote_urls []string, max_remote_bytes int) !SyntheticMediaSplit {
+	norm_role := role.trim_space().to_lower()
+	if remote_urls.len == 0 {
+		return SyntheticMediaSplit{
+			tool_text: text
+		}
+	}
+	if norm_role != 'user' && norm_role != 'tool' {
+		return error('visual attachments are only permitted in user or tool split role, got: ${role}')
+	}
+	if remote_urls.len > max_tool_media_attachments {
+		return error('too many remote media attachments: ${remote_urls.len} > ${max_tool_media_attachments}')
+	}
+	cap_bytes := if max_remote_bytes > 0 { max_remote_bytes } else { max_http_image_bytes }
+	mut charged := i64(0)
+	mut clean_urls := []string{cap: remote_urls.len}
+	for raw in remote_urls {
+		u := raw.trim_space()
+		if u.len == 0 || u.len > max_remote_image_url_len {
+			return error('remote media URL length out of bounds: ${u.len}')
+		}
+		if has_unsafe_image_url_bytes(u) {
+			return error('remote media URL contains unsafe control bytes')
+		}
+		parts := parse_outbound_url_parts(u)!
+		if is_private_or_reserved_ip(parts.host) || is_unconditionally_denied_outbound_ip(parts.host)
+			|| parts.host == 'localhost' || parts.host.ends_with('.localhost') {
+			return error('remote media URL targets private, loopback, or metadata host')
+		}
+		per_url := if u.len > conservative_remote_image_charge_bytes {
+			i64(u.len)
+		} else {
+			i64(conservative_remote_image_charge_bytes)
+		}
+		if charged > i64(cap_bytes) - per_url {
+			return error('remote media byte budget exceeded (${cap_bytes} bytes)')
+		}
+		charged += per_url
+		clean_urls << u
+	}
+	return SyntheticMediaSplit{
+		tool_text:                text
+		user_attachment_role:     'user'
+		attachment_urls:          clean_urls
+		attachment_bytes_charged: int(charged)
+		synthetic_user_split:     norm_role == 'tool'
+	}
+}
+
 fn is_private_or_reserved_ipv4(a u8, b u8, c u8, d u8) bool {
 	_ = d
 	// 0.0.0.0/8 ("this" network)
@@ -967,12 +1034,7 @@ fn parse_strict_image_port(p_str string) !int {
 }
 
 fn has_unsafe_image_url_bytes(s string) bool {
-	for b in s.bytes() {
-		if b <= 0x20 || b >= 0x7f {
-			return true
-		}
-	}
-	return false
+	return has_control_or_unsafe_url_bytes_swar(s)
 }
 
 fn is_obfuscated_image_ip_literal(host string) bool {
@@ -1061,9 +1123,12 @@ fn parse_pinned_image_target(raw_url string) !PinnedImageTarget {
 			break
 		}
 	}
-	mut authority := rest[..auth_end]
-	if at_idx := authority.last_index('@') {
-		authority = authority[at_idx + 1..]
+	authority := rest[..auth_end]
+	if authority.contains('@') {
+		return error('blocked image URL with embedded userinfo (${redact_url_for_log(raw_url)})')
+	}
+	if authority.contains('%') {
+		return error('blocked image URL with percent/zoneid in authority (${redact_url_for_log(raw_url)})')
 	}
 	if authority.len == 0 {
 		return error('invalid image URL: empty host')
@@ -1171,16 +1236,29 @@ fn validate_http_image_url(url string) ! {
 	_ := parse_pinned_image_target(url)!
 }
 
-fn read_all_image_bytes_capped(mut r io.Reader, max_bytes int, deadline_ns i64) ![]u8 {
-	mut out := []u8{cap: 16384}
-	mut buf := [8192]u8{}
-	for {
+struct PinnedImageResponse {
+	status_code    int
+	content_type   string
+	content_length i64
+	location       string
+	body           []u8
+}
+
+fn read_http_image_response_zero_copy(mut r io.Reader, max_body_bytes int, deadline_ns i64) !PinnedImageResponse {
+	max_hdr := 65536
+	mut hdr_buf := []u8{cap: 4096}
+	mut chunk := [8192]u8{}
+	mut hdr_end := -1
+	for hdr_end < 0 {
 		if time.sys_mono_now() >= deadline_ns {
-			return error('image URL response read deadline exceeded')
+			return error('image URL header read deadline exceeded')
 		}
-		rem := max_bytes - out.len
-		want := if rem <= 0 { 1 } else if rem < buf.len { rem } else { buf.len }
-		n := r.read(mut buf[..want]) or {
+		if hdr_buf.len >= max_hdr {
+			return error('image URL response header exceeds 64 KiB limit')
+		}
+		rem := max_hdr - hdr_buf.len
+		want := if rem < chunk.len { rem } else { chunk.len }
+		n := r.read(mut chunk[..want]) or {
 			if err is io.Eof {
 				break
 			}
@@ -1193,18 +1271,133 @@ fn read_all_image_bytes_capped(mut r io.Reader, max_bytes int, deadline_ns i64) 
 		if n <= 0 {
 			break
 		}
-		if rem <= 0 {
-			return error('image URL response exceeds ${max_bytes} byte limit')
+		start_scan := if hdr_buf.len >= 3 { hdr_buf.len - 3 } else { 0 }
+		hdr_buf << chunk[..n]
+		for i := start_scan; i + 3 < hdr_buf.len; i++ {
+			if hdr_buf[i] == `\r` && hdr_buf[i + 1] == `\n` && hdr_buf[i + 2] == `\r`
+				&& hdr_buf[i + 3] == `\n` {
+				hdr_end = i + 4
+				break
+			}
 		}
-		out << buf[..n]
 	}
-	return out
+	if hdr_end < 0 {
+		return error('image URL returned empty or incomplete HTTP header')
+	}
+	hdr_text := hdr_buf[..hdr_end - 4].bytestr()
+	lines := hdr_text.split('\r\n')
+	if lines.len == 0 || has_header_ctl_byte(lines[0]) {
+		return error('image URL returned missing or unsafe status line')
+	}
+	status_code := parse_strict_http_status_line(lines[0])!
+	mut ct := 'application/octet-stream'
+	mut cl := i64(-1)
+	mut has_cl := false
+	mut has_te := false
+	mut is_chunked := false
+	mut loc := ''
+	for i := 1; i < lines.len; i++ {
+		ln := lines[i]
+		if has_header_ctl_byte(ln) {
+			return error('image URL response header contains control bytes')
+		}
+		colon := ln.index(':') or { continue }
+		k := ln[..colon].trim_space().to_lower()
+		v := ln[colon + 1..].trim_space()
+		match k {
+			'content-type' {
+				ct = v
+			}
+			'content-length' {
+				parsed_cl := parse_strict_content_length(v)!
+				if has_cl && parsed_cl != cl {
+					return error('image URL returned conflicting Content-Length headers')
+				}
+				cl = parsed_cl
+				has_cl = true
+			}
+			'transfer-encoding' {
+				has_te = true
+				te_low := v.to_lower()
+				if te_low == 'chunked' {
+					is_chunked = true
+				} else {
+					return error('image URL returned unsupported Transfer-Encoding')
+				}
+			}
+			'location' {
+				loc = v
+			}
+			else {}
+		}
+	}
+	if has_te && has_cl {
+		return error('image URL returned both Transfer-Encoding and Content-Length headers')
+	}
+	if has_cl && cl > i64(max_body_bytes) {
+		return error('image URL Content-Length exceeds ${max_body_bytes} byte limit (${cl} bytes)')
+	}
+	initial := if hdr_end < hdr_buf.len { hdr_buf[hdr_end..] } else { []u8{} }
+	if has_te && is_chunked && status_code !in [301, 302, 303, 307, 308] {
+		body := decode_chunked_body_capped(mut r, initial, max_body_bytes, deadline_ns)!
+		return PinnedImageResponse{
+			status_code:    status_code
+			content_type:   ct
+			content_length: i64(body.len)
+			location:       loc
+			body:           body
+		}
+	}
+	// Move any already-read body bytes directly into a single body buffer (zero full-body copies).
+	mut body := []u8{cap: if has_cl && cl <= i64(max_body_bytes) { int(cl) } else { 16384 }}
+	if initial.len > 0 {
+		if initial.len > max_body_bytes {
+			return error('image URL body exceeds ${max_body_bytes} byte limit')
+		}
+		body << initial
+	}
+	if status_code !in [301, 302, 303, 307, 308] {
+		for {
+			if has_cl && i64(body.len) >= cl {
+				break
+			}
+			if time.sys_mono_now() >= deadline_ns {
+				return error('image URL response read deadline exceeded')
+			}
+			rem := max_body_bytes - body.len
+			want := if rem <= 0 { 1 } else if rem < chunk.len { rem } else { chunk.len }
+			n := r.read(mut chunk[..want]) or {
+				if err is io.Eof {
+					break
+				}
+				emsg := err.msg().to_lower()
+				if emsg.contains('eof') || emsg.contains('closed') {
+					break
+				}
+				return err
+			}
+			if n <= 0 {
+				break
+			}
+			if rem <= 0 {
+				return error('image URL response exceeds ${max_body_bytes} byte limit')
+			}
+			body << chunk[..n]
+		}
+	}
+	return PinnedImageResponse{
+		status_code:    status_code
+		content_type:   ct
+		content_length: cl
+		location:       loc
+		body:           body
+	}
 }
 
 // fetch_image_url_pinned resolves DNS once, validates every returned IP, and connects
 // directly to the pinned IP literal to eliminate DNS-rebinding TOCTOU while preserving
 // the Host header and TLS SNI/certificate validation.
-fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes int) !http.Response {
+fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes int) !PinnedImageResponse {
 	target := parse_pinned_image_target(raw_url)!
 	dial_addr := if target.is_v6 {
 		'[${target.pinned_ip}]:${target.port}'
@@ -1214,7 +1407,9 @@ fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes 
 	deadline_ns := time.sys_mono_now() + i64(timeout)
 	mut conn := net.dial_tcp(dial_addr)!
 	defer {
-		conn.close() or {}
+		conn.close() or {
+			eprintln('[vision_fetch] WARN: conn.close failed: ${err}')
+		}
 	}
 	conn.set_read_timeout(timeout)
 	conn.set_write_timeout(timeout)
@@ -1224,8 +1419,6 @@ fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes 
 	req_sb.write_string('Accept-Encoding: identity\r\n')
 	req_sb.write_string('Connection: close\r\n\r\n')
 	req_bytes := req_sb.str().bytes()
-	max_raw := max_body_bytes + 65536
-	mut raw_bytes := []u8{}
 	if target.scheme == 'https' {
 		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
 		defer {
@@ -1235,41 +1428,10 @@ fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes 
 		}
 		ssl_conn.connect(mut conn, target.host)!
 		ssl_conn.write(req_bytes)!
-		raw_bytes = read_all_image_bytes_capped(mut ssl_conn, max_raw, deadline_ns)!
-	} else {
-		conn.write(req_bytes)!
-		raw_bytes = read_all_image_bytes_capped(mut conn, max_raw, deadline_ns)!
+		return read_http_image_response_zero_copy(mut ssl_conn, max_body_bytes, deadline_ns)
 	}
-	if raw_bytes.len == 0 {
-		return error('image URL returned empty response')
-	}
-	return http.parse_response(raw_bytes.bytestr())!
-}
-
-fn resolve_redirect_url(base_url string, location string) string {
-	loc := location.trim_space()
-	low := loc.to_lower()
-	if low.starts_with('http://') || low.starts_with('https://') {
-		return loc
-	}
-	scheme_end := base_url.index('://') or { return loc }
-	scheme := base_url[..scheme_end]
-	if loc.starts_with('//') {
-		return '${scheme}:${loc}'
-	}
-	rest := base_url[scheme_end + 3..]
-	mut auth_end := rest.len
-	for i := 0; i < rest.len; i++ {
-		if rest[i] == `/` || rest[i] == `?` || rest[i] == `#` {
-			auth_end = i
-			break
-		}
-	}
-	origin := '${scheme}://${rest[..auth_end]}'
-	if loc.starts_with('/') {
-		return '${origin}${loc}'
-	}
-	return '${origin}/${loc}'
+	conn.write(req_bytes)!
+	return read_http_image_response_zero_copy(mut conn, max_body_bytes, deadline_ns)
 }
 
 pub fn fetch_image_bytes(url string) !(string, []u8) {
@@ -1280,29 +1442,24 @@ pub fn fetch_image_bytes(url string) !(string, []u8) {
 		max_redirects := 5
 		for hop := 0; hop <= max_redirects; hop++ {
 			resp := fetch_image_url_pinned(cur_url, 15 * time.second, max_http_image_bytes) or {
-				return error('failed to fetch image URL: ${err}')
+				return error('failed to fetch image URL (${redact_url_for_log(cur_url)}): ${err}')
 			}
 			if resp.status_code in [301, 302, 303, 307, 308] {
 				if hop == max_redirects {
 					return error('image URL exceeded maximum redirect hops (${max_redirects})')
 				}
-				loc := resp.header.get(.location) or {
+				if resp.location.len == 0 {
 					return error('image URL returned HTTP ${resp.status_code} without Location header')
 				}
-				next_url := resolve_redirect_url(cur_url, loc)
-				// Re-validate redirect target before next hop.
+				next_url := resolve_redirect_url(cur_url, resp.location)
+				// Block HTTPS -> HTTP downgrades, non-http(s) schemes, control bytes, and SSRF targets.
+				validate_outbound_redirect(cur_url, next_url)!
 				validate_http_image_url(next_url)!
 				cur_url = next_url
 				continue
 			}
 			if resp.status_code < 200 || resp.status_code >= 300 {
-				return error('image URL returned HTTP ${resp.status_code}')
-			}
-			if cl_str := resp.header.get(.content_length) {
-				cl := cl_str.trim_space().i64()
-				if cl > i64(max_http_image_bytes) {
-					return error('image URL Content-Length exceeds 32 MiB limit (${cl} bytes)')
-				}
+				return error('image URL returned HTTP ${resp.status_code} (${redact_url_for_log(cur_url)})')
 			}
 			if resp.body.len == 0 {
 				return error('image URL returned empty body')
@@ -1310,9 +1467,8 @@ pub fn fetch_image_bytes(url string) !(string, []u8) {
 			if resp.body.len > max_http_image_bytes {
 				return error('image URL body exceeds 32 MiB limit (${resp.body.len} bytes)')
 			}
-			ct := resp.header.get(.content_type) or { 'application/octet-stream' }
-			mime := ct.all_before(';').trim_space().to_lower()
-			return mime, resp.body.bytes()
+			mime := resp.content_type.all_before(';').trim_space().to_lower()
+			return mime, resp.body
 		}
 		return error('image URL redirect loop exhausted')
 	}

@@ -126,6 +126,7 @@ fn test_multipart_edit_modern_fields_and_bounds() {
 
 fn test_sdapi_img2img_rejects_extra_inputs_and_n_iter() {
 	_, mut h := val_new_handler()
+	defer { h.close_resources() }
 	img_b64 := make_tiny_png_b64_val()
 
 	// Multiple init_images must fail closed with HTTP 400.

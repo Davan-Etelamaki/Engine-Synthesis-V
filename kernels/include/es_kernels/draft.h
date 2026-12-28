@@ -261,6 +261,23 @@ int es_dflash2_dynamic_conv_res_rmsnorm_bf16(
     int bsz, int block_size, int hidden_dim, int group_size, int kernel_size, int side,
     float rms_eps, es_stream_t stream);
 
+/* Closed-form bounded-mixture logit bias on post-temperature logits z = z_raw / T.
+ * Validates 0 < alpha < 1, vocab > 0, 0 <= cand_id < vocab, num_stop_tokens >= 0.
+ * Fail-closed no-op (leaves d_logits bit-identical, sets d_out_skipped[0] = 1) when
+ * cand_id is masked (bit == 0), appears in d_stop_tokens, or z[cand_id] is non-finite.
+ * Optional d_out_stats[5]: [0]=entropy_h, [1]=top1_logit, [2]=top2_logit, [3]=p_stop, [4]=delta_z. */
+es_status_t es_draft_bounded_mixture_bias_f32(
+    float* d_logits,
+    const uint32_t* d_token_bitmask,
+    const int32_t* d_stop_tokens,
+    int32_t num_stop_tokens,
+    int32_t vocab,
+    int32_t cand_id,
+    float alpha,
+    int32_t* d_out_skipped,
+    float* d_out_stats,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

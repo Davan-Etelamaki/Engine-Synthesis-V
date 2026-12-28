@@ -3,6 +3,7 @@
 // Invariants: invalid enum rejection and boot-only knobs refused during live hot-apply.
 module config
 
+import json2
 import math
 import os
 
@@ -23,6 +24,7 @@ fn test_server_tools_and_guard_defaults() {
 	assert cfg.web_fetch_allowed_nets == ''
 	assert cfg.obscura_bin == ''
 	assert cfg.memory_data_dir == ''
+	assert cfg.image_agent_blob_offload_dir == ''
 	assert cfg.guard_score_mode == 'receipt'
 	assert cfg.image_guard_mode == 'replace'
 	validate_config(cfg) or { panic('default config should be valid: ${err}') }
@@ -30,16 +32,21 @@ fn test_server_tools_and_guard_defaults() {
 
 fn test_server_tools_and_guard_descriptors() {
 	descs := knob_descriptors()
-	for name in ['server_tools_enabled', 'searxng_url', 'web_fetch_allowed_nets', 'obscura_bin',
-		'memory_data_dir', 'guard_score_mode', 'image_guard_mode'] {
+	for name in ['server_tools_enabled', 'searxng_url', 'guard_score_mode', 'image_guard_mode'] {
 		assert name in descs
 		assert descs[name].hot
+	}
+	for name in ['web_fetch_allowed_nets', 'obscura_bin', 'memory_data_dir',
+		'image_agent_blob_offload_dir'] {
+		assert name in descs
+		assert !descs[name].hot
 	}
 	assert descs['server_tools_enabled'].typ == 'bool'
 	assert descs['searxng_url'].typ == 'string'
 	assert descs['web_fetch_allowed_nets'].typ == 'string'
 	assert descs['obscura_bin'].typ == 'string'
 	assert descs['memory_data_dir'].typ == 'string'
+	assert descs['image_agent_blob_offload_dir'].typ == 'string'
 	assert descs['guard_score_mode'].typ == 'enum'
 	assert descs['guard_score_mode'].enum_values == ['off', 'receipt', 'enforce']
 	assert descs['image_guard_mode'].typ == 'enum'
@@ -50,28 +57,35 @@ fn test_server_tools_and_guard_apply_knob() {
 	mut store := new_config_store(RuntimeConfig{})
 	store.set_knob('server_tools_enabled', 'false') or { panic('apply failed: ${err}') }
 	store.set_knob('searxng_url', 'http://127.0.0.1:9090') or { panic('apply failed: ${err}') }
-	store.set_knob('web_fetch_allowed_nets', '127.0.0.0/8,10.0.0.0/8') or {
-		panic('apply failed: ${err}')
-	}
-	store.set_knob('obscura_bin', '/usr/local/bin/obscura') or { panic('apply failed: ${err}') }
-	store.set_knob('memory_data_dir', '/var/lib/esv/memory') or { panic('apply failed: ${err}') }
 	store.set_knob('guard_score_mode', 'enforce') or { panic('apply failed: ${err}') }
 	store.set_knob('image_guard_mode', 'reject') or { panic('apply failed: ${err}') }
+
+	// Security-sensitive paths and network allowlists must be boot-hard (reject hot mutation).
+	for key, val in {
+		'web_fetch_allowed_nets':       '127.0.0.0/8,10.0.0.0/8'
+		'obscura_bin':                  '/usr/local/bin/obscura'
+		'memory_data_dir':              '/var/lib/esv/memory'
+		'image_agent_blob_offload_dir': '/var/lib/esv/agent_blobs'
+	} {
+		mut rejected := false
+		store.set_knob(key, val) or {
+			rejected = err.msg().contains('boot-hard')
+		}
+		assert rejected, 'expected boot-hard rejection for ${key}'
+	}
 
 	snap := store.snapshot()
 	assert snap.server_tools_enabled == false
 	assert snap.searxng_url == 'http://127.0.0.1:9090'
-	assert snap.web_fetch_allowed_nets == '127.0.0.0/8,10.0.0.0/8'
-	assert snap.obscura_bin == '/usr/local/bin/obscura'
-	assert snap.memory_data_dir == '/var/lib/esv/memory'
+	assert snap.web_fetch_allowed_nets == ''
+	assert snap.obscura_bin == ''
+	assert snap.memory_data_dir == ''
+	assert snap.image_agent_blob_offload_dir == ''
 	assert snap.guard_score_mode == 'enforce'
 	assert snap.image_guard_mode == 'reject'
 
 	assert snap.knob_json_value('server_tools_enabled') == 'false'
 	assert snap.knob_json_value('searxng_url') == '"http://127.0.0.1:9090"'
-	assert snap.knob_json_value('web_fetch_allowed_nets') == '"127.0.0.0/8,10.0.0.0/8"'
-	assert snap.knob_json_value('obscura_bin') == '"/usr/local/bin/obscura"'
-	assert snap.knob_json_value('memory_data_dir') == '"/var/lib/esv/memory"'
 	assert snap.knob_json_value('guard_score_mode') == '"enforce"'
 	assert snap.knob_json_value('image_guard_mode') == '"reject"'
 }
@@ -122,17 +136,22 @@ fn test_gdn_and_safe_runtime_knobs_live_toggle_and_boot_hard_reject() {
 	descs := knob_descriptors()
 	// Safe runtime GDN/compute knobs are hot: true and live-toggleable.
 	for name in ['gdn_state_int8', 'gdn_state_ef_enabled', 'gdn_staged', 'hc_int8', 'hc_int4',
-		'gr_coop_enabled', 'gdn_state_fp8s_mode', 'gdn_state_fp32_mask'] {
+		'gr_coop_enabled', 'gdn_state_fp8s_mode', 'gdn_state_fp32_mask',
+		'radix_tomography_refresh_interval', 'kv_wavefront_budget_enabled',
+		'think_tombstone_rope_enabled'] {
 		assert name in descs
 		assert descs[name].hot
 	}
 	mut store := new_config_store(RuntimeConfig{})
 	ep := store.update_knobs({
-		'gdn_state_int8':       'true'
-		'gdn_state_ef_enabled': 'false'
-		'gdn_staged':           'false'
-		'gdn_state_fp8s_mode':  '1'
-		'gdn_state_fp32_mask':  '0x3'
+		'gdn_state_int8':                    'true'
+		'gdn_state_ef_enabled':              'false'
+		'gdn_staged':                        'false'
+		'gdn_state_fp8s_mode':               '1'
+		'gdn_state_fp32_mask':               '0x3'
+		'radix_tomography_refresh_interval': '8'
+		'kv_wavefront_budget_enabled':       'true'
+		'think_tombstone_rope_enabled':      'true'
 	}) or { panic('safe runtime GDN knobs should live-toggle: ${err}') }
 	assert ep == 1
 	snap := store.snapshot()
@@ -141,6 +160,9 @@ fn test_gdn_and_safe_runtime_knobs_live_toggle_and_boot_hard_reject() {
 	assert snap.gdn_staged == false
 	assert snap.gdn_state_fp8s_mode == 1
 	assert snap.gdn_state_fp32_mask == 3
+	assert snap.radix_tomography_refresh_interval == 8
+	assert snap.kv_wavefront_budget_enabled == true
+	assert snap.think_tombstone_rope_enabled == true
 	assert fmt_num(descs['gdn_state_fp32_mask'].max_v) == '18446744073709551615'
 	assert fmt_num(0.0) == '0'
 	assert fmt_num(-1.0) == '-1'
@@ -473,4 +495,85 @@ fn test_new_config_store_disk_cache_and_port_boundaries() {
 		port: 0
 	}) or { rejected_lo = true }
 	assert rejected_lo
+}
+
+fn test_config_json_schema_single_source_from_knob_descriptors() {
+	schema := export_config_json_schema()
+	assert schema == config_json_schema()
+	assert schema.contains('https://json-schema.org/draft/2020-12/schema')
+	assert schema.contains('"additionalProperties":false')
+	assert schema.contains('"served_name":{"type":"string"')
+	assert schema.contains('"api_key":{"type":"string"')
+	assert schema.contains('"writeOnly":true')
+	assert schema.contains('"chunk_size":{"type":"integer","minimum":64,"maximum":393216')
+	assert schema.contains('"x-step":1')
+	assert schema.contains('"x-max-ref":"max_seq_len"')
+	assert schema.contains('"gs_mmap_enabled":{"type":"boolean"')
+	assert schema.contains('"gdn_deltalog_window":{"type":"integer","minimum":0,"maximum":16,"enum":[0,8,16]')
+	assert schema.contains('"x-off-values":["","0","off","false","no"]')
+
+	decoded := json2.decode[json2.Any](schema) or { panic('schema JSON invalid: ${err}') }
+	root := decoded.as_map()
+	props := (root['properties'] or { panic('missing properties') }).as_map()
+	descs := knob_descriptors()
+	assert props.len == descs.len
+	for name, _ in descs {
+		assert name in props, 'missing knob `${name}` in exported JSON Schema'
+	}
+}
+
+fn test_validate_config_answer_temp_bounds_and_finiteness() {
+	// Inclusive valid boundaries: -1.0 (sentinel/unset) and 2.0.
+	for ok_temp in [f32(-1.0), f32(0.0), f32(0.7), f32(2.0)] {
+		validate_config(RuntimeConfig{
+			answer_temp: ok_temp
+		}) or { panic('answer_temp=${ok_temp} should be valid: ${err}') }
+	}
+	// Each side of `cfg.answer_temp < -1.0 || cfg.answer_temp > 2.0` plus NaN/Inf
+	// must independently reject so mutating `||` -> `&&` is killed.
+	for bad_temp in [f32(-1.01), f32(-2.0), f32(2.01), f32(3.0), f32(math.nan()),
+		f32(math.inf(1)), f32(math.inf(-1))] {
+		mut rejected := false
+		mut msg := ''
+		validate_config(RuntimeConfig{
+			answer_temp: bad_temp
+		}) or {
+			rejected = true
+			msg = err.msg()
+		}
+		assert rejected, 'answer_temp=${bad_temp} must be rejected'
+		assert msg.contains('answer_temp'), 'unexpected error: ${msg}'
+	}
+}
+
+fn test_new_config_store_env_and_mtp_draft_tokens_bounds() {
+	prev := os.getenv_opt('EXL3_PREFILL_FP4')
+	defer {
+		if val := prev {
+			os.setenv('EXL3_PREFILL_FP4', val, true)
+		} else {
+			os.unsetenv('EXL3_PREFILL_FP4')
+		}
+	}
+	os.unsetenv('EXL3_PREFILL_FP4')
+	assert new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
+	os.setenv('EXL3_PREFILL_FP4', '0', true)
+	assert !new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
+	os.setenv('EXL3_PREFILL_FP4', '1', true)
+	assert new_config_store(RuntimeConfig{ prefill_nvfp4_enabled: true }).snapshot().prefill_nvfp4_enabled
+
+	// Preserve explicit mtp_draft_tokens == 0 (kills `<` -> `<=` mutant on line 248).
+	s_zero := new_config_store(RuntimeConfig{
+		mtp_draft_tokens: 0
+		draft_tokens:     3
+	}).snapshot()
+	assert s_zero.mtp_draft_tokens == 0
+	assert s_zero.draft_tokens == 3
+
+	// Sentinel mtp_draft_tokens == -1 inherits draft_tokens.
+	s_unset := new_config_store(RuntimeConfig{
+		mtp_draft_tokens: -1
+		draft_tokens:     3
+	}).snapshot()
+	assert s_unset.mtp_draft_tokens == 3
 }

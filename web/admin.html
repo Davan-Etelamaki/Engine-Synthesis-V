@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ESV Console</title>
+<script>(function(){try{var t=localStorage.getItem('esv_theme');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);}}catch(_e){}})();</script>
 <style>
 :root {
 	color-scheme: dark;
@@ -16,8 +17,14 @@
 	--border-bright: #334361;
 	--fg: #e2e8f0;
 	--fg-strong: #f8fafc;
-	--dim: #8b9bb4;
-	--muted: #5c6b84;
+	--dim: #9aaac2;
+	--muted: #7b8ca6;
+	--topbar-bg: rgba(15, 20, 30, 0.92);
+	--track-bg: #0a0d12;
+	--code-bg: #0a0d13;
+	--code-head-bg: #101622;
+	--code-fg: #e2e8f0;
+	--code-comment: #8ea0b8;
 	--acc: #38bdf8;
 	--acc-strong: #0ea5e9;
 	--acc-soft: rgba(56, 189, 248, 0.14);
@@ -33,8 +40,124 @@
 	--violet-soft: rgba(167, 139, 250, 0.14);
 	--font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
 	--font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-	--radius: 10px;
-	--radius-sm: 6px;
+	--radius: 0;
+	--radius-sm: 0;
+	--z-base: 1;
+	--z-canvas-overlay: 15;
+	--z-floating-controls: 25;
+	--z-sticky-header: 40;
+	--z-sticky: var(--z-sticky-header);
+	--z-drawer: 60;
+	--z-popover: 120;
+	--z-tooltip: var(--z-popover);
+	--z-preview-overlay: 200;
+	--z-modal: 300;
+	--z-lightbox: 400;
+	--z-toast-alarm: 500;
+}
+
+@media (prefers-color-scheme: light) {
+	:root:not([data-theme="dark"]) {
+		color-scheme: light;
+		--bg: #f8fafc;
+		--bg-elev: #ffffff;
+		--surface: #f1f5f9;
+		--surface-2: #e2e8f0;
+		--surface-hover: #dbe4ef;
+		--border: #cbd5e1;
+		--border-bright: #94a3b8;
+		--fg: #0f172a;
+		--fg-strong: #020617;
+		--dim: #334155;
+		--muted: #475569;
+		--topbar-bg: rgba(248, 250, 252, 0.94);
+		--track-bg: #e2e8f0;
+		--code-bg: #f8fafc;
+		--code-head-bg: #e2e8f0;
+		--code-fg: #0f172a;
+		--code-comment: #475569;
+		--acc: #0369a1;
+		--acc-strong: #075985;
+		--acc-soft: rgba(3, 105, 161, 0.12);
+		--ok: #047857;
+		--ok-soft: rgba(4, 120, 87, 0.12);
+		--idle: #0f766e;
+		--idle-soft: rgba(15, 118, 110, 0.12);
+		--warn: #b45309;
+		--warn-soft: rgba(180, 83, 9, 0.12);
+		--bad: #be123c;
+		--bad-soft: rgba(190, 18, 60, 0.12);
+		--violet: #6d28d9;
+		--violet-soft: rgba(109, 40, 217, 0.12);
+	}
+}
+
+[data-theme="light"] {
+	color-scheme: light;
+	--bg: #f8fafc;
+	--bg-elev: #ffffff;
+	--surface: #f1f5f9;
+	--surface-2: #e2e8f0;
+	--surface-hover: #dbe4ef;
+	--border: #cbd5e1;
+	--border-bright: #94a3b8;
+	--fg: #0f172a;
+	--fg-strong: #020617;
+	--dim: #334155;
+	--muted: #475569;
+	--topbar-bg: rgba(248, 250, 252, 0.94);
+	--track-bg: #e2e8f0;
+	--code-bg: #f8fafc;
+	--code-head-bg: #e2e8f0;
+	--code-fg: #0f172a;
+	--code-comment: #475569;
+	--acc: #0369a1;
+	--acc-strong: #075985;
+	--acc-soft: rgba(3, 105, 161, 0.12);
+	--ok: #047857;
+	--ok-soft: rgba(4, 120, 87, 0.12);
+	--idle: #0f766e;
+	--idle-soft: rgba(15, 118, 110, 0.12);
+	--warn: #b45309;
+	--warn-soft: rgba(180, 83, 9, 0.12);
+	--bad: #be123c;
+	--bad-soft: rgba(190, 18, 60, 0.12);
+	--violet: #6d28d9;
+	--violet-soft: rgba(109, 40, 217, 0.12);
+}
+
+[data-theme="dark"] {
+	color-scheme: dark;
+	--bg: #0b0e14;
+	--bg-elev: #0f141e;
+	--surface: #131926;
+	--surface-2: #182030;
+	--surface-hover: #1e283c;
+	--border: #232f44;
+	--border-bright: #334361;
+	--fg: #e2e8f0;
+	--fg-strong: #f8fafc;
+	--dim: #9aaac2;
+	--muted: #7b8ca6;
+	--topbar-bg: rgba(15, 20, 30, 0.92);
+	--track-bg: #0a0d12;
+	--code-bg: #0a0d13;
+	--code-head-bg: #101622;
+	--code-fg: #e2e8f0;
+	--code-comment: #8ea0b8;
+	--acc: #38bdf8;
+	--acc-strong: #0ea5e9;
+	--acc-soft: rgba(56, 189, 248, 0.14);
+	--ok: #10b981;
+	--ok-soft: rgba(16, 185, 129, 0.14);
+	--idle: #14b8a6;
+	--idle-soft: rgba(20, 184, 166, 0.14);
+	--warn: #f59e0b;
+	--warn-soft: rgba(245, 158, 11, 0.14);
+	--bad: #f43f5e;
+	--bad-soft: rgba(244, 63, 94, 0.14);
+	--violet: #a78bfa;
+	--violet-soft: rgba(167, 139, 250, 0.14);
 }
 
 * { box-sizing: border-box; }
@@ -52,13 +175,13 @@ html, body {
 .topbar {
 	position: sticky;
 	top: 0;
-	z-index: 40;
+	z-index: var(--z-sticky-header);
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
-	gap: 10px 14px;
-	padding: 10px 18px;
-	background: rgba(15, 20, 30, 0.92);
+	gap: 8px 12px;
+	padding: 6px 12px;
+	background: var(--topbar-bg);
 	backdrop-filter: blur(12px);
 	border-bottom: 1px solid var(--border);
 }
@@ -309,9 +432,12 @@ button.sm {
 }
 
 .workspace {
-	padding: 16px 18px 28px;
-	max-width: 1680px;
-	margin: 0 auto;
+	width: 100%;
+	max-width: none;
+	padding: 8px 10px 14px;
+	margin: 0;
+	container-type: inline-size;
+	container-name: workspace;
 }
 
 .tab-panel { display: none; }
@@ -321,7 +447,7 @@ button.sm {
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
-	padding: 14px 16px;
+	padding: 10px 12px;
 }
 
 .panel-head {
@@ -415,6 +541,37 @@ button.sm {
 	gap: 6px;
 }
 
+.kpi-spark-wrap {
+	margin-top: 4px;
+	padding-top: 4px;
+	border-top: 1px dashed rgba(35, 47, 68, 0.7);
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.kpi-spark-meta {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 6px;
+	font-family: var(--font-mono);
+	font-size: 10px;
+	color: var(--muted);
+}
+
+.kpi-spark-meta .spark-cur {
+	font-size: 10.5px;
+	font-weight: 700;
+	color: var(--fg);
+}
+
+.kpi-spark-svg {
+	width: 100%;
+	height: 30px;
+	display: block;
+}
+
 .fault-badge {
 	display: inline-flex;
 	align-items: center;
@@ -452,7 +609,7 @@ button.sm {
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
-	padding: 11px 13px;
+	padding: 8px 10px;
 }
 
 .spark-head {
@@ -468,13 +625,13 @@ button.sm {
 .spark-foot { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); margin-top: 4px; }
 
 /* ---------- 3-Tier Memory Hierarchy ---------- */
-.tier-list { display: flex; flex-direction: column; gap: 12px; }
+.tier-list { display: flex; flex-direction: column; gap: 8px; }
 
 .tier-item {
 	background: var(--bg-elev);
 	border: 1px solid var(--border);
-	border-radius: 8px;
-	padding: 10px 12px;
+	border-radius: var(--radius-sm);
+	padding: 8px 10px;
 }
 
 .tier-head {
@@ -509,18 +666,18 @@ button.sm {
 .tier-pct { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--fg); }
 
 .bar-track {
-	height: 8px;
+	height: 7px;
 	width: 100%;
-	background: #0a0d12;
-	border-radius: 999px;
+	background: var(--track-bg);
+	border-radius: var(--radius-sm);
 	overflow: hidden;
-	border: 1px solid rgba(255, 255, 255, 0.04);
+	border: 1px solid var(--border);
 }
 
 .bar-fill {
 	height: 100%;
 	width: 0%;
-	border-radius: 999px;
+	border-radius: var(--radius-sm);
 	transition: width 0.35s ease;
 }
 
@@ -553,8 +710,8 @@ button.sm {
 
 .stage-lbl { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stage-val { text-align: right; color: var(--dim); white-space: nowrap; }
-.stage-track { height: 7px; background: #0a0d12; border-radius: 999px; overflow: hidden; }
-.stage-fill { height: 100%; border-radius: 999px; transition: width 0.3s ease; }
+.stage-track { height: 7px; background: var(--track-bg); border-radius: var(--radius-sm); overflow: hidden; }
+.stage-fill { height: 100%; border-radius: var(--radius-sm); transition: width 0.3s ease; }
 
 .stage-total {
 	margin-top: 8px;
@@ -664,7 +821,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	padding: 10px 12px;
 	font-family: var(--font-mono);
 	font-size: 11.5px;
-	color: #cbd5e1;
+	color: var(--fg);
 	overflow-x: auto;
 	margin: 0;
 	white-space: pre;
@@ -684,11 +841,16 @@ td.bad { color: var(--bad); font-weight: 700; }
 	grid-template-columns: 270px 1fr 440px;
 }
 
+@media (min-width: 144ch) {
+	.chat-layout.artifact-open { grid-template-columns: 270px 1fr 440px; }
+	.chat-layout.artifact-open .artifact-pane { border-left: 1px solid var(--border); }
+}
+
 @media (max-width: 1280px) {
 	.chat-layout.artifact-open { grid-template-columns: 250px 1fr 360px; }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 110ch), (max-width: 960px) {
 	.chat-layout, .chat-layout.artifact-open { grid-template-columns: 1fr; height: auto; }
 }
 
@@ -981,8 +1143,8 @@ td.bad { color: var(--bad); font-weight: 700; }
 .code-block {
 	margin: 8px 0;
 	border: 1px solid var(--border-bright);
-	border-radius: 7px;
-	background: #0a0d13;
+	border-radius: var(--radius-sm);
+	background: var(--code-bg);
 	overflow: hidden;
 }
 
@@ -992,7 +1154,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	justify-content: space-between;
 	gap: 8px;
 	padding: 4px 10px;
-	background: #101622;
+	background: var(--code-head-bg);
 	border-bottom: 1px solid var(--border);
 	font-family: var(--font-mono);
 	font-size: 11px;
@@ -1016,14 +1178,14 @@ td.bad { color: var(--bad); font-weight: 700; }
 	font-family: var(--font-mono);
 	font-size: 12px;
 	line-height: 1.5;
-	color: #e2e8f0;
+	color: var(--code-fg);
 	white-space: pre;
 }
 
 .hl-kw { color: #c084fc; font-weight: 600; }
 .hl-str { color: #34d399; }
 .hl-num { color: #fbbf24; }
-.hl-cmt { color: #64748b; font-style: italic; }
+.hl-cmt { color: var(--code-comment); font-style: italic; }
 .hl-tag { color: #38bdf8; }
 
 /* ---------- Context Fill Bar & Artifact Preview Pane ---------- */
@@ -1031,14 +1193,39 @@ td.bad { color: var(--bad); font-weight: 700; }
 	display: flex;
 	align-items: center;
 	gap: 8px;
-	min-width: 170px;
+	min-width: 196px;
 }
 
+.ctx-ring {
+	width: 22px;
+	height: 22px;
+	flex: 0 0 22px;
+	transform: rotate(-90deg);
+}
+
+.ctx-ring-bg {
+	fill: none;
+	stroke: var(--track-bg);
+	stroke-width: 2.5;
+}
+
+.ctx-ring-arc {
+	fill: none;
+	stroke: var(--acc);
+	stroke-width: 2.5;
+	stroke-linecap: butt;
+	transition: stroke-dashoffset 0.25s ease, stroke 0.25s ease;
+}
+
+.ctx-ring-arc.warn { stroke: var(--warn); }
+.ctx-ring-arc.bad { stroke: var(--bad); }
+
 .ctx-track {
+	display: flex;
 	width: 96px;
-	height: 6px;
-	background: #0a0d12;
-	border-radius: 999px;
+	height: 4px;
+	background: var(--track-bg);
+	border-radius: var(--radius-sm);
 	overflow: hidden;
 	border: 1px solid var(--border);
 }
@@ -1046,12 +1233,77 @@ td.bad { color: var(--bad); font-weight: 700; }
 .ctx-fill {
 	height: 100%;
 	width: 0%;
-	background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+	background: var(--acc);
 	transition: width 0.25s ease;
 }
 
-.ctx-fill.warn { background: linear-gradient(90deg, #d97706, #f59e0b); }
-.ctx-fill.bad { background: linear-gradient(90deg, #e11d48, #f43f5e); }
+.ctx-fill.seg-kv { background: var(--violet); }
+.ctx-fill.seg-out { background: var(--ok); }
+.ctx-fill.warn { background: var(--warn); }
+.ctx-fill.bad { background: var(--bad); }
+
+.esv-leaf-path {
+	direction: rtl;
+	text-align: left;
+	unicode-bidi: plaintext;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	max-width: 100%;
+	display: inline-block;
+	vertical-align: bottom;
+}
+
+.md-streaming-tail {
+	margin: 6px 0 0;
+	padding: 6px 8px;
+	background: var(--bg-elev);
+	border: 1px dashed var(--border);
+	border-radius: var(--radius-sm);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	color: var(--dim);
+	white-space: pre-wrap;
+	overflow-x: auto;
+}
+
+.img-agent-queued-display {
+	display: none;
+	flex-direction: column;
+	gap: 3px;
+	padding: 4px 6px;
+	background: var(--bg-elev);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	color: var(--dim);
+}
+.img-agent-queued-display.visible { display: flex; }
+.img-agent-queued-item {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.img-agent-queued-more {
+	color: var(--warn);
+	font-weight: 600;
+}
+
+.tier-acct {
+	margin-top: 6px;
+	padding: 6px 8px;
+	background: var(--bg-elev);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	font-size: 10.5px;
+	line-height: 1.45;
+	color: var(--dim);
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.tier-acct div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .doc-chip {
 	display: inline-flex;
@@ -1063,7 +1315,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	border: 1px solid var(--border-bright);
 	font-family: var(--font-mono);
 	font-size: 11px;
-	color: #cbd5e1;
+	color: var(--fg);
 }
 
 .doc-chip-rm {
@@ -1361,7 +1613,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	padding: 10px 12px;
 	font-family: var(--font-mono);
 	font-size: 11.5px;
-	color: #cbd5e1;
+	color: var(--fg);
 	max-height: 240px;
 	overflow: auto;
 	margin: 0;
@@ -1407,6 +1659,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	overflow: hidden; min-height: 260px;
 }
 .tm-svg { display: block; width: 100%; height: 420px; user-select: none; }
+.tm-wrap.tm-show-all .tm-svg { height: 680px; }
 .tm-node-rect { stroke: rgba(15, 23, 42, 0.85); stroke-width: 1; cursor: pointer; }
 .tm-node-label {
 	fill: #f8fafc; font-family: var(--font-mono); font-size: 10.5px;
@@ -1424,8 +1677,10 @@ td.bad { color: var(--bad); font-weight: 700; }
 	0%, 100% { stroke-opacity: 0.95; }
 	50% { stroke-opacity: 0.25; }
 }
+.tm-dag-edge { stroke: var(--muted); stroke-width: 1.2; stroke-opacity: 0.72; fill: none; pointer-events: none; }
+.tm-dag-node { stroke: var(--border); stroke-width: 1; cursor: pointer; }
 .tm-tooltip {
-	position: absolute; z-index: 20; pointer-events: none;
+	position: fixed; z-index: var(--z-popover); pointer-events: none;
 	background: rgba(15, 23, 42, 0.96); border: 1px solid var(--border);
 	border-radius: var(--radius-sm); padding: 8px 10px; max-width: 320px;
 	font-family: var(--font-mono); font-size: 11px; color: var(--fg);
@@ -1599,6 +1854,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 @media (max-width: 1040px) { .overview-deck { grid-template-columns: 1fr; } }
 
 .overview-col { display: contents; }
+.ov-tier { container-type: inline-size; container-name: tier-panel; }
 .overview-deck .spark-grid { order: 1; grid-column: 1 / -1; margin-bottom: 0; }
 .overview-deck .ov-tier { order: 2; }
 .overview-deck .ov-stages { order: 3; }
@@ -1685,19 +1941,25 @@ body.layout-edge .silicon-strip { padding: 3px 10px; margin-bottom: 6px; gap: 6p
 body.layout-edge .overview-deck {
 	display: grid;
 	grid-template-columns: 1.05fr 1.15fr 1.05fr 1.05fr;
-	gap: 10px;
-	height: calc(100vh - 156px);
-	min-height: 440px;
+	gap: 8px;
+	height: calc(100vh - 188px);
+	min-height: 380px;
 	align-items: stretch;
 }
+body.layout-edge .kpi-spark-svg { height: 24px; }
+body.layout-edge .kpi-spark-wrap { margin-top: 2px; padding-top: 2px; gap: 1px; }
+body.layout-edge .ov-connect-details > summary { padding: 4px 0; }
+body.layout-edge .ov-connect-body { margin-top: 6px; }
 body.layout-edge .overview-col {
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
+	gap: 6px;
 	min-height: 0;
 	min-width: 0;
 	overflow-y: auto;
 	padding-right: 2px;
+	container-type: inline-size;
+	container-name: ov-col;
 }
 body.layout-edge .overview-col > * { order: 0; grid-column: auto; }
 body.layout-edge .overview-deck .spark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 0; }
@@ -1807,7 +2069,7 @@ body.layout-edge .cluster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)
 body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 /* ---------- Edge HUD: Auto-Detection for Ultra-Widescreen & 32:9 Bar Displays ---------- */
-@media (min-width: 1920px) and (max-height: 920px), (min-width: 1800px) and (min-aspect-ratio: 21/9) {
+@media (min-width: 1920px) and (max-height: 920px), (min-width: 1800px) and (max-height: 820px), (min-width: 1800px) and (min-aspect-ratio: 24/10), (min-width: 1800px) and (min-aspect-ratio: 21/9) {
 	body:not(.layout-standard) { overflow-x: hidden; }
 	body:not(.layout-standard) .topbar { padding: 5px 12px; flex-wrap: nowrap; gap: 6px 10px; }
 	body:not(.layout-standard) .topbar .brand { font-size: 13px; gap: 7px; }
@@ -1832,19 +2094,25 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	body:not(.layout-standard) .overview-deck {
 		display: grid;
 		grid-template-columns: 1.05fr 1.15fr 1.05fr 1.05fr;
-		gap: 10px;
-		height: calc(100vh - 156px);
-		min-height: 440px;
+		gap: 8px;
+		height: calc(100vh - 188px);
+		min-height: 380px;
 		align-items: stretch;
 	}
+	body:not(.layout-standard) .kpi-spark-svg { height: 24px; }
+	body:not(.layout-standard) .kpi-spark-wrap { margin-top: 2px; padding-top: 2px; gap: 1px; }
+	body:not(.layout-standard) .ov-connect-details > summary { padding: 4px 0; }
+	body:not(.layout-standard) .ov-connect-body { margin-top: 6px; }
 	body:not(.layout-standard) .overview-col {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
+		gap: 6px;
 		min-height: 0;
 		min-width: 0;
 		overflow-y: auto;
 		padding-right: 2px;
+		container-type: inline-size;
+		container-name: ov-col;
 	}
 	body:not(.layout-standard) .overview-col > * { order: 0; grid-column: auto; }
 	body:not(.layout-standard) .overview-deck .spark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 0; }
@@ -1952,6 +2220,31 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 	body:not(.layout-standard) .cluster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 	body:not(.layout-standard) .cluster-grid .json-box { max-height: 170px; }
+}
+
+/* ---------- Container Queries: Cockpit Columns & Ultra-Wide 32:9 ---------- */
+@container ov-col (max-width: 340px) {
+	.telemetry-split { grid-template-columns: 1fr; gap: 6px; }
+	.stage-row { grid-template-columns: 88px 1fr 72px; gap: 4px; font-size: 10.5px; }
+	.expert-row { grid-template-columns: 56px 1fr 56px; gap: 4px; font-size: 10px; }
+	.cap_grid { grid-template-columns: 1fr; gap: 4px; }
+}
+@container ov-col (min-width: 520px) {
+	.spark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+	.cap_grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+}
+@container tier-panel (max-width: 360px) {
+	.tier-item { padding: 6px 8px; }
+	.tier-meta { flex-direction: column; gap: 2px; font-size: 10px; }
+}
+@container workspace (max-width: 900px) {
+	.kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+	.overview-deck { grid-template-columns: 1fr; gap: 8px; }
+}
+@container workspace (min-width: 2200px) {
+	.kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+	.kpi-card { padding: 6px 9px; }
+	.overview-deck { gap: 8px; }
 }
 
 /* ---------- Tab 6: Stateless Image Studio ---------- */
@@ -2564,7 +2857,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-actions {
 	position: sticky;
 	bottom: 0;
-	z-index: 5;
+	z-index: var(--z-floating-controls);
 	margin: 4px -12px 0 -12px;
 	padding: 10px 12px 12px 12px;
 	border-top: 1px solid var(--border-bright);
@@ -2975,7 +3268,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	color: var(--fg);
 	font-size: 12px;
 	font-family: var(--font-mono);
-	z-index: 4;
+	z-index: var(--z-canvas-overlay);
 }
 
 .img-studio-out-loading.active { display: flex; }
@@ -3065,7 +3358,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-lightbox {
 	position: fixed;
 	inset: 0;
-	z-index: 120;
+	z-index: var(--z-lightbox);
 	display: none;
 	align-items: center;
 	justify-content: center;
@@ -3438,6 +3731,27 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	border-color: rgba(248, 113, 113, 0.55);
 	background: rgba(69, 10, 10, 0.28);
 }
+.img-agent-tool-group {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	padding: 4px 6px;
+}
+.img-agent-tool-group > summary {
+	cursor: pointer;
+	font-family: var(--font-mono);
+	font-size: 11px;
+	font-weight: 600;
+	color: var(--dim);
+	padding: 2px 4px;
+	user-select: none;
+}
+.img-agent-tool-group-body {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	margin-top: 5px;
+}
 .img-agent-tool-icon {
 	width: 18px;
 	height: 18px;
@@ -3578,7 +3892,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-agent-preview-overlay {
 	position: fixed;
 	inset: 0;
-	z-index: 9999;
+	z-index: var(--z-preview-overlay);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -4308,7 +4622,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-modal-backdrop {
 	position: fixed;
 	inset: 0;
-	z-index: 1200;
+	z-index: var(--z-modal);
 	display: none;
 	align-items: center;
 	justify-content: center;
@@ -4318,7 +4632,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-modal-backdrop.open {
 	display: flex;
 }
-.img-studio-modal {
+.img-studio-modal-backdrop > .img-studio-modal {
+	position: relative;
+	inset: auto;
+	z-index: auto;
 	width: min(560px, 95vw);
 	max-height: 90vh;
 	overflow-y: auto;
@@ -4659,7 +4976,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	background: var(--acc);
 	box-shadow: 0 0 8px rgba(0, 0, 0, 0.8);
 	cursor: ew-resize;
-	z-index: 3;
+	z-index: calc(var(--z-base) + 2);
 }
 .img-studio-compare-handle::after {
 	content: '\2194';
@@ -4686,7 +5003,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	color: var(--fg);
 	font-family: var(--font-mono);
 	font-size: 10px;
-	z-index: 2;
+	z-index: calc(var(--z-base) + 1);
 	pointer-events: none;
 }
 .img-studio-compare-tag.left { left: 8px; }
@@ -4793,6 +5110,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-canvas-viewport.pan-ready { cursor: grab; }
 .img-studio-canvas-viewport.panning { cursor: grabbing; }
 #img_canvas_stage {
+	position: relative;
 	transform-origin: center center;
 	transition: none;
 	will-change: transform;
@@ -4804,11 +5122,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	width: 112px;
 	height: 84px;
 	border: 1px solid var(--border-bright);
-	border-radius: 4px;
+	border-radius: var(--radius-sm);
 	background: rgba(11, 14, 20, 0.85);
 	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 	cursor: crosshair;
-	z-index: 6;
+	z-index: calc(var(--z-base) + 5);
 	display: none;
 }
 #img_canvas_minimap.visible { display: block; }
@@ -4821,11 +5139,24 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	height: 100%;
 	pointer-events: none;
 }
-#img_layers_preview { z-index: 1; }
-#img_stroke_overlay { z-index: 2; }
-#img_shape_overlay { z-index: 3; }
-#img_mask_canvas { z-index: 4; }
-#img_zones_overlay { z-index: 5; }
+#img_layers_preview { z-index: var(--z-base); }
+#img_stroke_overlay { z-index: calc(var(--z-base) + 1); }
+#img_shape_overlay { z-index: calc(var(--z-base) + 2); }
+#img_mask_canvas { z-index: calc(var(--z-base) + 3); }
+#img_zones_overlay { z-index: calc(var(--z-base) + 4); }
+.img-canvas-input-blocker {
+	position: absolute;
+	inset: 0;
+	z-index: calc(var(--z-base) + 6);
+	display: none;
+	pointer-events: none;
+	background: rgba(11, 14, 20, 0.18);
+	cursor: wait;
+}
+.img-canvas-input-blocker.active {
+	display: block;
+	pointer-events: auto;
+}
 .md-remote-img-btn {
 	display: inline-flex;
 	align-items: center;
@@ -4923,7 +5254,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-ac-wrap { position: relative; }
 .img-studio-ac-popup {
 	position: fixed;
-	z-index: 950;
+	z-index: var(--z-popover);
 	min-width: 240px;
 	max-width: 380px;
 	max-height: 220px;
@@ -4997,7 +5328,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-modal {
 	position: fixed;
 	inset: 0;
-	z-index: 980;
+	z-index: var(--z-modal);
 	display: none;
 	align-items: center;
 	justify-content: center;
@@ -5106,6 +5437,66 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-studio-chip-btn {
 	cursor: pointer;
 }
+
+/* ---------- Top-Level Overlay Portal Root ---------- */
+#esv_overlay_root {
+	position: fixed;
+	inset: 0;
+	z-index: var(--z-popover);
+	pointer-events: none;
+}
+#esv_overlay_root > * {
+	pointer-events: auto;
+}
+
+/* ---------- Collapsed Agent Connect Drawer ---------- */
+.ov-connect-details > summary {
+	list-style: none;
+	cursor: pointer;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.ov-connect-details > summary::-webkit-details-marker { display: none; }
+.ov-connect-summary-title {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.ov-connect-summary-title::before {
+	content: "▸";
+	font-size: 11px;
+	color: var(--dim);
+	transition: transform 0.15s ease;
+}
+.ov-connect-details[open] > summary .ov-connect-summary-title::before {
+	transform: rotate(90deg);
+}
+.ov-connect-body { margin-top: 10px; }
+
+/* ---------- Canvas Layer Stack Isolation ---------- */
+.img-studio-canvas-stage { isolation: isolate; }
+
+/* ---------- Short Viewport (720px-tall Xeneon Edge / Laptop) Polish ---------- */
+@media (max-height: 820px) {
+	.chat-layout { height: calc(100vh - 64px); min-height: 0; }
+	.chat-main, .artifact-pane { min-height: 0; }
+	.img-studio-left-rail { top: 52px; height: calc(100vh - 64px); }
+	.img-studio-out-frame img { max-height: calc(100vh - 190px); }
+}
+
+/* ---------- Portrait Corsair Xeneon Edge (720x2560) ---------- */
+@media (max-width: 780px) and (min-height: 1800px) {
+	.topbar { padding: 8px 10px; gap: 6px 8px; }
+	.topbar .tab-btn { min-height: 36px; padding: 6px 10px; }
+	.workspace { padding: 10px; }
+	.kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+	.overview-deck { grid-template-columns: 1fr; height: auto; min-height: 0; }
+	.overview-col { display: contents; }
+	.chat-layout, .chat-layout.artifact-open { grid-template-columns: 1fr; height: auto; min-height: 0; }
+}
 </style>
 </head>
 <body>
@@ -5137,7 +5528,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	<span class="topbar-grow"></span>
 
 	<div class="topbar-controls">
-		<button id="layout_mode_btn" type="button" class="sm" title="Cycle layout mode: Auto / Edge 32:9 / Standard">Layout: Auto</button>
+		<button id="layout_mode_btn" type="button" class="sm" title="Cycle layout mode: Auto / Cockpit / Standard">Layout: Auto</button>
 		<label class="ctrl-group">API key <input id="apikey" type="password" size="13" autocomplete="off" placeholder="optional"></label>
 		<button id="apikey_clear" type="button" class="sm" title="Clear session API key">Clear</button>
 		<label class="ctrl-group">Host <select id="hostjump"></select></label>
@@ -5157,6 +5548,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<div class="kpi-label">Decode Throughput</div>
 				<div class="kpi-val"><span id="kpi_dec_last">0.0</span><span class="kpi-unit">tok/s</span></div>
 				<div class="kpi-sub">avg <span id="kpi_dec_avg">0.0</span> tok/s</div>
+				<div class="kpi-spark-wrap">
+					<svg class="kpi-spark-svg" id="sp_dec_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+					<div class="kpi-spark-meta"><span id="sp_dec_min">min 0</span><span class="spark-cur" id="sp_dec_val">0.0</span><span id="sp_dec_max">max 0</span></div>
+				</div>
 			</div>
 			<div class="kpi-card" style="--kpi-accent:#818cf8">
 				<div class="kpi-label">Prefill Throughput</div>
@@ -5167,16 +5562,28 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<div class="kpi-label">Latency / TTFT</div>
 				<div class="kpi-val"><span id="kpi_ttft_last">0.0</span><span class="kpi-unit">ms</span></div>
 				<div class="kpi-sub">avg <span id="kpi_ttft_avg">0.0</span> ms · <span id="kpi_reqs">0</span> reqs</div>
+				<div class="kpi-spark-wrap">
+					<svg class="kpi-spark-svg" id="sp_itl_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+					<div class="kpi-spark-meta"><span id="sp_itl_min">min 0 ms</span><span class="spark-cur" id="sp_itl_val">0.0 ms</span><span id="sp_itl_max">max 0 ms</span></div>
+				</div>
 			</div>
 			<div class="kpi-card" style="--kpi-accent:#10b981">
 				<div class="kpi-label">Concurrency &amp; Slots</div>
 				<div class="kpi-val"><span id="kpi_slots">0 / 0</span></div>
 				<div class="kpi-sub"><span id="kpi_slot_detail">0 prefill · 0 decode</span></div>
+				<div class="kpi-spark-wrap">
+					<svg class="kpi-spark-svg" id="sp_slot_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+					<div class="kpi-spark-meta"><span id="sp_slot_min">min 0</span><span class="spark-cur" id="sp_slot_val">0</span><span id="sp_slot_max">max 0</span></div>
+				</div>
 			</div>
 			<div class="kpi-card" style="--kpi-accent:#a78bfa">
 				<div class="kpi-label">3-Tier Prefix Cache</div>
 				<div class="kpi-val"><span id="kpi_pfx_hits">0</span><span class="kpi-unit">hits</span></div>
 				<div class="kpi-sub"><span id="kpi_pfx_detail">0 toks · RAM 0 · NVMe 0</span></div>
+				<div class="kpi-spark-wrap">
+					<svg class="kpi-spark-svg" id="sp_pfx_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+					<div class="kpi-spark-meta"><span id="sp_pfx_min">min 0</span><span class="spark-cur" id="sp_pfx_val">0</span><span id="sp_pfx_max">max 0</span></div>
+				</div>
 			</div>
 			<div class="kpi-card" style="--kpi-accent:#14b8a6">
 				<div class="kpi-label">Spec Accept &amp; Faults</div>
@@ -5197,34 +5604,6 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 		<div class="overview-deck">
 			<div class="overview-col overview-col-1">
-				<div class="spark-grid">
-					<div class="spark-card">
-						<div class="spark-head"><span class="spark-title">Decode tok/s</span><span class="spark-cur" id="sp_dec_val">0.0</span></div>
-						<svg class="spark-svg" id="sp_dec_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-						<div class="spark-foot"><span id="sp_dec_min">min 0</span><span id="sp_dec_max">max 0</span></div>
-					</div>
-					<div class="spark-card">
-						<div class="spark-head"><span class="spark-title">Active Slots</span><span class="spark-cur" id="sp_slot_val">0</span></div>
-						<svg class="spark-svg" id="sp_slot_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-						<div class="spark-foot"><span id="sp_slot_min">min 0</span><span id="sp_slot_max">max 0</span></div>
-					</div>
-					<div class="spark-card">
-						<div class="spark-head"><span class="spark-title">L1 KV Pool %</span><span class="spark-cur" id="sp_kv_val">0.0%</span></div>
-						<svg class="spark-svg" id="sp_kv_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-						<div class="spark-foot"><span id="sp_kv_min">min 0%</span><span id="sp_kv_max">max 0%</span></div>
-					</div>
-					<div class="spark-card">
-						<div class="spark-head"><span class="spark-title">Prefix Hits</span><span class="spark-cur" id="sp_pfx_val">0</span></div>
-						<svg class="spark-svg" id="sp_pfx_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-						<div class="spark-foot"><span id="sp_pfx_min">min 0</span><span id="sp_pfx_max">max 0</span></div>
-					</div>
-					<div class="spark-card">
-						<div class="spark-head"><span class="spark-title">ITL (ms)</span><span class="spark-cur" id="sp_itl_val">0.0 ms</span></div>
-						<svg class="spark-svg" id="sp_itl_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-						<div class="spark-foot"><span id="sp_itl_min">min 0 ms</span><span id="sp_itl_max">max 0 ms</span></div>
-					</div>
-				</div>
-
 				<div class="panel ov-tier">
 					<div class="panel-head">
 						<h2 class="panel-title">3-Tier KV &amp; Prefix Memory Hierarchy</h2>
@@ -5240,6 +5619,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<div class="tier-meta">
 								<span id="tier_l1_pages">0 / 0 pages</span>
 								<span id="tier_l1_detail">0 radix cached · 0 free</span>
+							</div>
+							<div class="kpi-spark-wrap">
+								<svg class="kpi-spark-svg" id="sp_kv_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+								<div class="kpi-spark-meta"><span id="sp_kv_min">min 0%</span><span class="spark-cur" id="sp_kv_val">0.0%</span><span id="sp_kv_max">max 0%</span></div>
 							</div>
 						</div>
 						<div class="tier-item">
@@ -5264,6 +5647,12 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<span id="tier_l3_hits">0 hits</span>
 							</div>
 						</div>
+					</div>
+					<div id="tier_acct_summary" class="tier-acct mono" aria-label="4-line KV byte accounting">
+						<div id="tier_acct_l1">hot: n/a · working: awaiting /v1/status</div>
+						<div id="tier_acct_l2">resident_index: n/a · host: awaiting /v1/status</div>
+						<div id="tier_acct_l3">disk: awaiting /v1/status</div>
+						<div id="tier_acct_l4">dropped: n/a · encrypted: n/a</div>
 					</div>
 				</div>
 			</div>
@@ -5364,21 +5753,25 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				</div>
 
 				<div class="panel ov-connect">
-					<div class="panel-head">
-						<h2 class="panel-title">One-Click Coding Agent Connect</h2>
-						<div class="action-row">
-							<span class="meta mono" id="connect_target">–</span>
-							<button id="connect_reveal" type="button" class="sm">Reveal Key</button>
-							<button id="connect_copy" type="button" class="sm primary">Copy Snippet</button>
+					<details class="ov-connect-details">
+						<summary>
+							<span class="panel-title ov-connect-summary-title">One-Click Coding Agent Connect</span>
+							<div class="action-row">
+								<span class="meta mono esv-leaf-path" id="connect_target">–</span>
+								<button id="connect_reveal" type="button" class="sm">Reveal Key</button>
+								<button id="connect_copy" type="button" class="sm primary">Copy Snippet</button>
+							</div>
+						</summary>
+						<div class="ov-connect-body">
+							<div id="connect_tabs" class="connect-tabs" role="tablist" aria-label="Coding agent clients">
+								<button type="button" class="connect-tab active" role="tab" aria-selected="true" data-agent="claude">Claude Code</button>
+								<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="codex">Codex</button>
+								<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="opencode">OpenCode</button>
+								<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="cline">Cline</button>
+							</div>
+							<pre id="connect_snippet" class="connect-pre"></pre>
 						</div>
-					</div>
-					<div id="connect_tabs" class="connect-tabs" role="tablist" aria-label="Coding agent clients">
-						<button type="button" class="connect-tab active" role="tab" aria-selected="true" data-agent="claude">Claude Code</button>
-						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="codex">Codex</button>
-						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="opencode">OpenCode</button>
-						<button type="button" class="connect-tab" role="tab" aria-selected="false" data-agent="cline">Cline</button>
-					</div>
-					<pre id="connect_snippet" class="connect-pre"></pre>
+					</details>
 				</div>
 			</div>
 		</div>
@@ -5393,7 +5786,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<h2 class="panel-title">Chat History</h2>
 						<button id="chat_new" type="button" class="sm primary">+ New Chat</button>
 					</div>
-					<input id="chat_history_search" type="search" placeholder="Search chats…" style="width:100%;">
+					<input id="chat_history_search" type="search" placeholder="Search chats…" aria-label="Search chat history" style="width:100%;">
 					<div id="chat_session_list" class="chat-session-list"></div>
 				</div>
 
@@ -5465,8 +5858,16 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<div class="chat-header">
 					<span class="panel-title">Interactive Chat &amp; Vision Stream</span>
 					<div class="action-row">
-						<div class="ctx-wrap" title="Estimated context tokens vs max_seq_len">
-							<div class="ctx-track"><div id="chat_ctx_bar" class="ctx-fill"></div></div>
+						<div id="chat_ctx_wrap" class="ctx-wrap" title="Context utilization vs max_seq_len">
+							<svg id="chat_ctx_ring" class="ctx-ring" width="22" height="22" viewBox="0 0 22 22" role="img" aria-label="Context utilization">
+								<circle class="ctx-ring-bg" cx="11" cy="11" r="9"></circle>
+								<circle id="chat_ctx_ring_arc" class="ctx-ring-arc" cx="11" cy="11" r="9" stroke-dasharray="56.55" stroke-dashoffset="56.55"></circle>
+							</svg>
+							<div class="ctx-track" aria-label="Context token breakdown: uncached, cached, output">
+								<div id="chat_ctx_bar" class="ctx-fill" data-segment="uncached" title="Uncached prompt tokens"></div>
+								<div id="chat_ctx_seg_kv" class="ctx-fill seg-kv" data-segment="cached" title="Cached prefix tokens"></div>
+								<div id="chat_ctx_seg_out" class="ctx-fill seg-out" data-segment="output" title="Output completion tokens"></div>
+							</div>
 							<span class="meta mono" id="chat_ctx_label">0 / – tok</span>
 						</div>
 						<span class="meta mono" id="chat_stream_state">ready</span>
@@ -5482,15 +5883,15 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 				<div class="chat-composer-wrap">
 					<div id="chat_dropzone" class="dropzone">
-						<input id="chat_file_input" type="file" accept="image/png,image/jpeg,image/bmp,image/gif" multiple style="display:none">
-						<input id="chat_doc_input" type="file" accept=".txt,.md,.json,.csv,.v,.rs,.ts,.js,.py,.c,.cu,.h,.sh,.yml,.yaml,.toml,.html,.css" multiple style="display:none">
+						<input id="chat_file_input" type="file" accept="image/png,image/jpeg,image/bmp,image/gif" multiple aria-label="Attach image files" style="display:none">
+						<input id="chat_doc_input" type="file" accept=".txt,.md,.json,.csv,.v,.rs,.ts,.js,.py,.c,.cu,.h,.sh,.yml,.yaml,.toml,.html,.css" multiple aria-label="Attach document files" style="display:none">
 						<button id="chat_attach_btn" type="button" class="sm">+ Image</button>
 						<button id="chat_attach_doc_btn" type="button" class="sm">+ File</button>
 						<span>drop or paste images (&le;1280px) or text/code docs</span>
 						<div id="chat_thumbs" class="thumb-list"></div>
 					</div>
 					<div class="composer-row">
-						<textarea id="chat_input" placeholder="Message engine… (Enter to send, Shift+Enter for newline)"></textarea>
+						<textarea id="chat_input" placeholder="Message engine… (Enter to send, Shift+Enter for newline)" aria-label="Chat message input"></textarea>
 						<button id="chat_send" type="button" class="primary">Send</button>
 						<button id="chat_interject" type="button" class="sm" title="Abort current stream and append interjection">Interject</button>
 						<button id="chat_continue_think" type="button" class="sm" title="Continue mid-thought or extend response">Continue</button>
@@ -5521,7 +5922,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			</div>
 
 			<div class="settings-toolbar">
-				<input id="knob_search" type="search" placeholder="Filter knobs by name or unit…" style="min-width:240px; flex:1;">
+				<input id="knob_search" type="search" placeholder="Filter knobs by name or unit…" aria-label="Filter knobs by name or unit" style="min-width:240px; flex:1;">
 				<button id="reload_knobs" type="button">Reload</button>
 				<button id="apply" type="button" class="primary" disabled>Apply changes</button>
 				<button id="reset_boot_defaults" type="button" class="danger sm" title="Revert controls to initial boot defaults">Reset to Boot Defaults</button>
@@ -5565,7 +5966,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					</div>
 				</div>
 				<div style="margin-bottom:10px;">
-					<input id="metrics_search" type="search" placeholder="Filter Prometheus series…" style="width:100%;">
+					<input id="metrics_search" type="search" placeholder="Filter Prometheus series…" aria-label="Filter Prometheus metrics" style="width:100%;">
 				</div>
 				<div class="table-scroll">
 					<table aria-label="metrics">
@@ -5623,14 +6024,21 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<div class="panel-head">
 				<h2 class="panel-title">Code Coverage &amp; Live Execution Map</h2>
 				<div class="tm-toolbar">
+					<label class="ctrl-group">view
+						<select id="trace_tm_view">
+							<option value="treemap" selected>Treemap</option>
+							<option value="dag">Layered DAG</option>
+						</select>
+					</label>
 					<label class="ctrl-group">window
 						<select id="trace_tm_mode">
 							<option value="all" selected>All Activity</option>
 							<option value="recent">Recent (60s)</option>
 						</select>
 					</label>
-					<input id="trace_tm_filter" type="search" placeholder="Filter module or symbol…" style="min-width:190px;">
+					<input id="trace_tm_filter" type="search" placeholder="Filter module or symbol…" aria-label="Filter execution map by module or symbol" style="min-width:190px;">
 					<button id="trace_tm_refresh" type="button" class="sm primary">Refresh</button>
+					<label class="ctrl-group"><input id="trace_tm_show_all" type="checkbox"> Show All</label>
 					<label class="ctrl-group"><input id="trace_tm_autopoll" type="checkbox"> Live Poll</label>
 				</div>
 			</div>
@@ -5797,7 +6205,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<button id="img_reset_defaults_btn" type="button" class="sm" title="Reset resolution, steps, CFG, sampler, and scheduler to model defaults">Reset Defaults</button>
 				<span id="img_top_vram" class="img-studio-chip">VRAM: &mdash;</span>
 				<span id="img_top_disk" class="img-studio-chip">Disk: &mdash;</span>
-				<button id="img_shortcuts_btn" type="button" class="sm" title="Keyboard shortcuts (?)">?</button>
+				<button id="img_shortcuts_btn" type="button" class="sm" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
 			</div>
 		</div>
 
@@ -5876,9 +6284,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
 						<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
 						<div class="img-agent-composer">
+							<div id="img_agent_queued_display" class="img-agent-queued-display" aria-live="polite" aria-label="Queued steering messages"></div>
 							<div id="img_agent_attachments_list" class="img-agent-attachments" aria-label="Attached reference images" style="display:none;"></div>
-							<input id="img_agent_ref_file" type="file" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" style="display:none;">
-							<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..."></textarea>
+							<input id="img_agent_ref_file" type="file" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" aria-label="Attach agent reference images" style="display:none;">
+							<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..." aria-label="Studio agent message input"></textarea>
 							<div class="img-agent-composer-foot">
 								<div class="img-agent-composer-meta">
 									<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
@@ -5938,7 +6347,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
 									<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap; width:100%;">
 										<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP, BMP)">+ Add Reference</button>
-										<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" multiple style="display:none;">
+										<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" multiple aria-label="Attach AI Edit reference images" style="display:none;">
 										<span id="img_ai_edit_refs_hint" class="meta" style="font-size:10.5px;"></span>
 									</div>
 									<div id="img_ai_edit_refs_list" class="img-studio-ai-refs-list"></div>
@@ -6020,7 +6429,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<div class="img-studio-dims-row">
 							<div class="img-studio-dims-inputs">
 								<label class="ctrl-group" style="gap:4px;">W <input id="img_width" type="number" min="64" max="4096" step="16" value="1024"></label>
-								<button id="img_swap_dims_btn" type="button" class="sm" style="padding:3px 6px;" title="Swap width and height">&#8644;</button>
+								<button id="img_swap_dims_btn" type="button" class="sm" style="padding:3px 6px;" aria-label="Swap width and height" title="Swap width and height">&#8644;</button>
 								<label class="ctrl-group" style="gap:4px;">H <input id="img_height" type="number" min="64" max="4096" step="16" value="1024"></label>
 							</div>
 							<span id="img_dims_info_chip" class="img-studio-chip">1024&times;1024 &middot; 1:1 &middot; 1.05 MP</span>
@@ -6066,7 +6475,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 									<div class="img-studio-field-head">
 										<span>Embeddings</span>
 										<div class="action-row" style="gap:4px;">
-											<select id="img_emb_select" style="min-width:120px; max-width:180px;"><option value="">(select embedding)</option></select>
+											<select id="img_emb_select" aria-label="Select embedding" style="min-width:120px; max-width:180px;"><option value="">(select embedding)</option></select>
 											<button id="img_emb_insert_btn" type="button" class="sm">Insert</button>
 										</div>
 									</div>
@@ -6085,12 +6494,12 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<div class="img-studio-stack" style="gap:6px;">
 									<div class="img-studio-slider-row">
 										<label for="img_steps">Steps</label>
-										<input id="img_steps_range" type="range" min="1" max="60" step="1" value="8">
+										<input id="img_steps_range" type="range" min="1" max="60" step="1" value="8" aria-label="Sampling steps slider">
 										<input id="img_steps" type="number" min="1" max="200" step="1" value="8">
 									</div>
 									<div class="img-studio-slider-row">
 										<label for="img_cfg">CFG</label>
-										<input id="img_cfg_range" type="range" min="0" max="20" step="0.5" value="1.0">
+										<input id="img_cfg_range" type="range" min="0" max="20" step="0.5" value="1.0" aria-label="CFG scale slider">
 										<input id="img_cfg" type="number" min="0" max="30" step="0.5" value="1.0">
 									</div>
 								</div>
@@ -6100,9 +6509,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 										<label for="img_seed">Seed</label>
 										<div class="img-studio-seed-row">
 											<input id="img_seed" type="number" value="-1">
-											<button id="img_seed_random_btn" type="button" class="sm" title="Set seed to -1 (random)">&#127922;</button>
-											<button id="img_seed_last_btn" type="button" class="sm" title="Copy seed from the last generated image" disabled>&#9851;</button>
-											<button id="img_seed_lock_toggle" type="button" class="sm img-studio-seed-lock" aria-pressed="false" title="Lock current seed across edits and regenerations">&#128275;</button>
+											<button id="img_seed_random_btn" type="button" class="sm" aria-label="Set random seed" title="Set seed to -1 (random)">&#127922;</button>
+											<button id="img_seed_last_btn" type="button" class="sm" aria-label="Reuse last seed" title="Copy seed from the last generated image" disabled>&#9851;</button>
+											<button id="img_seed_lock_toggle" type="button" class="sm img-studio-seed-lock" aria-label="Toggle seed lock" aria-pressed="false" title="Lock current seed across edits and regenerations">&#128275;</button>
 										</div>
 									</div>
 									<label class="img-studio-field">Batch Count (1&ndash;8)
@@ -6189,7 +6598,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							</div>
 							<div class="img-studio-slider-row">
 								<label for="img_stage_denoise">Denoise</label>
-								<input id="img_stage_denoise_range" type="range" min="0.05" max="1" step="0.05" value="0.45">
+								<input id="img_stage_denoise_range" type="range" min="0.05" max="1" step="0.05" value="0.45" aria-label="Secondary stage denoise slider">
 								<input id="img_stage_denoise" type="number" min="0.05" max="1" step="0.05" value="0.45">
 							</div>
 						</div>
@@ -6332,12 +6741,12 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						</summary>
 						<div class="img-studio-drawer-body">
 							<div class="action-row" style="gap:6px; flex-wrap:wrap;">
-								<input id="img_recipe_name" type="text" placeholder="Recipe name..." style="flex:1; min-width:120px;">
+								<input id="img_recipe_name" type="text" placeholder="Recipe name..." aria-label="Recipe name" style="flex:1; min-width:120px;">
 								<button id="img_recipe_save_btn" type="button" class="sm primary">Save</button>
 							</div>
 							<label class="ctrl-group"><input id="img_recipe_bind_arch" type="checkbox"> Bind recipe to current arch</label>
 							<div class="action-row" style="gap:6px; flex-wrap:wrap;">
-								<select id="img_recipe_select" style="flex:1; min-width:130px;"><option value="">(no recipes)</option></select>
+								<select id="img_recipe_select" aria-label="Select saved recipe" style="flex:1; min-width:130px;"><option value="">(no recipes)</option></select>
 								<button id="img_recipe_apply_btn" type="button" class="sm">Apply</button>
 								<button id="img_recipe_rename_btn" type="button" class="sm">Rename</button>
 								<button id="img_recipe_delete_btn" type="button" class="sm">Delete</button>
@@ -6359,7 +6768,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					<div class="img-studio-actions">
 						<div class="img-studio-slider-row img-studio-strength-row">
 							<label for="img_edit_strength">Strength</label>
-							<input id="img_strength_range" type="range" min="0.05" max="1" step="0.05" value="0.75">
+							<input id="img_strength_range" type="range" min="0.05" max="1" step="0.05" value="0.75" aria-label="Edit strength slider">
 							<input id="img_edit_strength" type="number" min="0.05" max="1" step="0.05" value="0.75">
 						</div>
 						<div class="img-studio-resize-row">
@@ -6607,6 +7016,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<canvas id="img_shape_overlay" class="img-studio-mask-overlay" width="512" height="512"></canvas>
 								<canvas id="img_mask_canvas" class="img-studio-mask-overlay" width="512" height="512"></canvas>
 								<canvas id="img_zones_overlay" width="512" height="512"></canvas>
+								<div id="img_canvas_input_blocker" class="img-canvas-input-blocker" aria-hidden="true"></div>
 							</div>
 							<canvas id="img_canvas_minimap" width="112" height="84" title="Click to recenter zoomed view"></canvas>
 						</div>
@@ -6750,12 +7160,12 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<span class="img-studio-drawer-title">Color &amp; Tone Adjustments</span>
 							</summary>
 							<div class="img-studio-drawer-body">
-								<div class="img-studio-cn-slider-line"><span>Bright</span><input id="img_tone_brightness" type="range" min="0" max="200" value="100"><span id="img_tone_brightness_val">100%</span></div>
-								<div class="img-studio-cn-slider-line"><span>Contrast</span><input id="img_tone_contrast" type="range" min="0" max="200" value="100"><span id="img_tone_contrast_val">100%</span></div>
-								<div class="img-studio-cn-slider-line"><span>Saturate</span><input id="img_tone_saturation" type="range" min="0" max="200" value="100"><span id="img_tone_saturation_val">100%</span></div>
-								<div class="img-studio-cn-slider-line"><span>Hue</span><input id="img_tone_hue" type="range" min="-180" max="180" value="0"><span id="img_tone_hue_val">0&deg;</span></div>
-								<div class="img-studio-cn-slider-line"><span>Blur</span><input id="img_tone_blur" type="range" min="0" max="12" step="0.5" value="0"><span id="img_tone_blur_val">0px</span></div>
-								<div class="img-studio-cn-slider-line"><span>Sharpen</span><input id="img_tone_sharpen" type="range" min="0" max="100" value="0"><span id="img_tone_sharpen_val">0%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Bright</span><input id="img_tone_brightness" type="range" min="0" max="200" value="100" aria-label="Brightness"><span id="img_tone_brightness_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Contrast</span><input id="img_tone_contrast" type="range" min="0" max="200" value="100" aria-label="Contrast"><span id="img_tone_contrast_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Saturate</span><input id="img_tone_saturation" type="range" min="0" max="200" value="100" aria-label="Saturation"><span id="img_tone_saturation_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Hue</span><input id="img_tone_hue" type="range" min="-180" max="180" value="0" aria-label="Hue shift"><span id="img_tone_hue_val">0&deg;</span></div>
+								<div class="img-studio-cn-slider-line"><span>Blur</span><input id="img_tone_blur" type="range" min="0" max="12" step="0.5" value="0" aria-label="Blur radius"><span id="img_tone_blur_val">0px</span></div>
+								<div class="img-studio-cn-slider-line"><span>Sharpen</span><input id="img_tone_sharpen" type="range" min="0" max="100" value="0" aria-label="Sharpen amount"><span id="img_tone_sharpen_val">0%</span></div>
 								<div class="action-row" style="flex-wrap:wrap; gap:10px; align-items:center;">
 									<label class="ctrl-group"><input id="img_tone_invert" type="checkbox"> Invert</label>
 									<label class="ctrl-group"><input id="img_tone_grayscale" type="checkbox"> Grayscale</label>
@@ -6782,9 +7192,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_mask_clear_btn" type="button" class="sm">Clear Mask</button>
 								<button id="img_mask_alpha_btn" type="button" class="sm" title="Auto-mask transparent pixels from the last loaded image">Auto-Mask Alpha</button>
 							</div>
-							<div class="img-studio-cn-slider-line"><span>Feather</span><input id="img_mask_feather" type="range" min="0" max="64" value="0"><span id="img_mask_feather_val">0px</span></div>
-							<div class="img-studio-cn-slider-line"><span>Expand</span><input id="img_mask_expand" type="range" min="-32" max="32" value="0"><span id="img_mask_expand_val">0px</span></div>
-							<div class="img-studio-cn-slider-line"><span>Overlay</span><input id="img_mask_opacity" type="range" min="20" max="90" value="55"><span id="img_mask_opacity_val">55%</span></div>
+							<div class="img-studio-cn-slider-line"><span>Feather</span><input id="img_mask_feather" type="range" min="0" max="64" value="0" aria-label="Mask feather"><span id="img_mask_feather_val">0px</span></div>
+							<div class="img-studio-cn-slider-line"><span>Expand</span><input id="img_mask_expand" type="range" min="-32" max="32" value="0" aria-label="Mask expand"><span id="img_mask_expand_val">0px</span></div>
+							<div class="img-studio-cn-slider-line"><span>Overlay</span><input id="img_mask_opacity" type="range" min="20" max="90" value="55" aria-label="Mask overlay opacity"><span id="img_mask_opacity_val">55%</span></div>
 							<div class="img-studio-row-3">
 								<label class="img-studio-field">Inpaint Area
 									<select id="img_inpaint_full_res">
@@ -6836,19 +7246,19 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<div id="img_preproc_canny_row" class="img-studio-stack" style="display:none; gap:4px; margin-top:6px;">
 								<div class="img-studio-cn-slider-line">
 									<span>Low</span>
-									<input id="img_preproc_low" type="range" min="0" max="255" value="100">
+									<input id="img_preproc_low" type="range" min="0" max="255" value="100" aria-label="Canny low threshold">
 									<span id="img_preproc_low_val">100</span>
 								</div>
 								<div class="img-studio-cn-slider-line">
 									<span>High</span>
-									<input id="img_preproc_high" type="range" min="0" max="255" value="200">
+									<input id="img_preproc_high" type="range" min="0" max="255" value="200" aria-label="Canny high threshold">
 									<span id="img_preproc_high_val">200</span>
 								</div>
 							</div>
 							<div id="img_preproc_thresh_row" class="img-studio-stack" style="display:none; gap:4px; margin-top:6px;">
 								<div class="img-studio-cn-slider-line">
 									<span>Thresh</span>
-									<input id="img_preproc_thresh" type="range" min="0" max="255" value="128">
+									<input id="img_preproc_thresh" type="range" min="0" max="255" value="128" aria-label="Threshold value">
 									<span id="img_preproc_thresh_val">128</span>
 								</div>
 							</div>
@@ -6893,7 +7303,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
 					<h3 class="panel-title">Output</h3>
 					<div class="action-row" style="gap:6px; align-items:center;">
-						<select id="img_compare_mode" style="font-size:11px; padding:2px 6px;">
+						<select id="img_compare_mode" aria-label="Before and after compare source" style="font-size:11px; padding:2px 6px;">
 							<option value="off">Compare: Off</option>
 							<option value="canvas">Before: Canvas</option>
 							<option value="control">Before: Control Map</option>
@@ -7000,18 +7410,18 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<span id="img_gallery_count" class="img-studio-count-badge">0 / 24</span>
 						</div>
 						<div class="action-row" style="gap:4px; flex-wrap:wrap;">
-							<button id="img_gallery_fav_btn" type="button" class="sm" title="Toggle favorite on selected output" disabled>&#9734;</button>
+							<button id="img_gallery_fav_btn" type="button" class="sm" aria-label="Toggle favorite" title="Toggle favorite on selected output" disabled>&#9734;</button>
 							<button id="img_gallery_ab_btn" type="button" class="sm" title="Side-by-side A/B compare" disabled>A/B</button>
 							<button id="img_gallery_zip_btn" type="button" class="sm" title="Export gallery as uncompressed ZIP" disabled>ZIP</button>
 							<button id="img_gallery_clear_btn" type="button" class="sm" disabled>Clear</button>
 						</div>
 					</div>
 					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap;">
-						<input id="img_gallery_search" type="search" placeholder="Search prompt, model, seed, tag..." style="flex:1; min-width:120px; font-size:11.5px; padding:3px 6px;">
+						<input id="img_gallery_search" type="search" placeholder="Search prompt, model, seed, tag..." aria-label="Search session gallery" style="flex:1; min-width:120px; font-size:11.5px; padding:3px 6px;">
 						<label class="ctrl-group" style="font-size:11px;"><input id="img_gallery_fav_filter" type="checkbox"> &#9733; Only</label>
 					</div>
 					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap; align-items:center;">
-						<input id="img_gallery_tags_input" type="text" placeholder="Selected image tags (comma-separated)..." style="flex:1; min-width:120px; font-size:11px; padding:3px 6px;" disabled>
+						<input id="img_gallery_tags_input" type="text" placeholder="Selected image tags (comma-separated)..." aria-label="Selected image tags" style="flex:1; min-width:120px; font-size:11px; padding:3px 6px;" disabled>
 						<label class="ctrl-group" style="font-size:10.5px;" title="Session-only in-memory gallery pin; OFF by default; zero disk persistence"><input id="img_gallery_persist_chk" type="checkbox"> Pin in session memory</label>
 						<button id="img_gallery_clear_db_btn" type="button" class="sm" style="display:none;">Clear Pinned</button>
 					</div>
@@ -7190,7 +7600,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<option value="controlnet">ControlNet</option>
 						</select>
 					</label>
-					<input id="img_upload_file" type="file" accept=".safetensors,.pt,.bin,.json" style="font-size:12px;">
+					<input id="img_upload_file" type="file" accept=".safetensors,.pt,.bin,.json" aria-label="Select asset file to upload" style="font-size:12px;">
 					<button id="img_upload_start_btn" type="button" class="sm primary">Upload</button>
 					<button id="img_upload_cancel_btn" type="button" class="sm" style="display:none;">Cancel</button>
 					<span class="meta">Drop .safetensors, .pt, .bin, or .json here (4 MiB chunked stream)</span>
@@ -7227,7 +7637,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
 					<h3 class="panel-title">Skeleton Pose Editor (18-Keypoint, Zero Weights)</h3>
 					<div class="action-row" style="gap:6px; flex-wrap:wrap;">
-						<select id="img_pose_person_sel" style="min-width:110px;"></select>
+						<select id="img_pose_person_sel" aria-label="Select pose person" style="min-width:110px;"></select>
 						<button id="img_pose_add_btn" type="button" class="sm">+ Person</button>
 						<button id="img_pose_del_btn" type="button" class="sm">Remove</button>
 						<button id="img_pose_mirror_btn" type="button" class="sm">Mirror H</button>
@@ -7310,7 +7720,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					<input id="img_layer_modal_name" type="text" placeholder="Vector / SVG Layer">
 				</label>
 				<div id="img_layer_modal_hint" class="meta" style="font-size:11px;"></div>
-				<textarea id="img_layer_modal_input" class="img-studio-textarea" rows="8" style="font-family:var(--font-mono); font-size:11.5px;"></textarea>
+				<textarea id="img_layer_modal_input" class="img-studio-textarea" rows="8" aria-label="Layer content input" style="font-family:var(--font-mono); font-size:11.5px;"></textarea>
 				<div id="img_layer_modal_err" class="img-studio-cn-warn" style="display:none;" role="alert"></div>
 				<div class="action-row" style="justify-content:flex-end; gap:6px;">
 					<button id="img_layer_modal_cancel_btn" type="button" class="sm">Cancel</button>
@@ -7336,6 +7746,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	</section>
 
 </main>
+
+<div id="esv_overlay_root" aria-live="polite"></div>
 
 <script src="/admin/app.js" defer></script>
 </body>

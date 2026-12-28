@@ -16,10 +16,10 @@ pub mut:
 	dit_dir              string
 	te_dir               string
 	vae_dir              string
-	te_weights           GpuModelWeights
-	dit_weights          GpuModelWeights
-	vae_weights          GpuModelWeights
-	controlnet_weights   GpuModelWeights
+	te_weights           &GpuModelWeights = unsafe { nil }
+	dit_weights          &GpuModelWeights = unsafe { nil }
+	vae_weights          &GpuModelWeights = unsafe { nil }
+	controlnet_weights   &GpuModelWeights = unsafe { nil }
 	has_controlnet       bool
 	controlnet_cache_key string
 	te_cfg               QwenTextEncoderConfig
@@ -306,15 +306,18 @@ fn load_gpu_qwen_runtime(model_dir string, text_encoder_dir string, arch Diffusi
 	rt.has_stream = true
 	rt.d_nonfinite = cuda.malloc_device(u64(sizeof(int)))!
 
-	rt.te_weights = load_qwen_te_weights_device(te_dir, arch, rt.stream)!
+	mut te_w := load_qwen_te_weights_device(te_dir, arch, rt.stream)!
+	rt.te_weights = box_gpu_weights(mut te_w)
 
 	dit_manifest_path := os.join_path(dit_dir, 'quantization.json')
 	if os.is_file(dit_manifest_path) {
-		rt.dit_weights = load_gpu_exl3_manifest_weights(dit_dir, arch, rt.stream)!
+		mut dit_w := load_gpu_exl3_manifest_weights(dit_dir, arch, rt.stream)!
+		rt.dit_weights = box_gpu_weights(mut dit_w)
 	} else {
 		dense_path := find_dense_dit_safetensors(dit_dir)!
-		rt.dit_weights = load_gpu_safetensors_subset(dense_path, '', rt.stream)!
-		rt.dit_weights.arch = arch
+		mut dit_w := load_gpu_safetensors_subset(dense_path, '', rt.stream)!
+		dit_w.arch = arch
+		rt.dit_weights = box_gpu_weights(mut dit_w)
 	}
 
 	vae_hdr := read_safetensors_header(vae_sf_path)!
@@ -323,8 +326,12 @@ fn load_gpu_qwen_runtime(model_dir string, text_encoder_dir string, arch Diffusi
 		vae_shapes[k] = info.shape.clone()
 	}
 	_ = validate_qwen21_vae_tensor_shapes(vae_shapes, &vae_cfg)!
-	rt.vae_weights = load_gpu_safetensors_subset(vae_sf_path, '', rt.stream)!
-	rt.vae_weights.arch = arch
+	mut vae_w := load_gpu_safetensors_subset(vae_sf_path, '', rt.stream)!
+	vae_w.arch = arch
+	rt.vae_weights = box_gpu_weights(mut vae_w)
+	if rt.resident_bytes() == 0 {
+		return error('load_gpu_qwen_runtime: loaded zero resident VRAM bytes for ${model_dir}')
+	}
 
 	loaded = true
 	return rt
@@ -339,24 +346,41 @@ fn (mut rt GpuQwenImageRuntime) load_controlnet_weights(path string) ! {
 	if !os.is_file(path) {
 		return error('load_controlnet_weights: file does not exist: ${path}')
 	}
-	mut w := load_gpu_safetensors_subset(path, '', rt.stream)!
-	w.arch = rt.arch
 	if rt.has_controlnet {
 		rc_sync := cuda.stream_synchronize(rt.stream)
 		if rc_sync != 0 {
-			free_gpu_weights(mut w)
 			return error('load_controlnet_weights: stream_synchronize before replacing controlnet failed rc=${rc_sync}')
 		}
-		free_gpu_weights(mut rt.controlnet_weights)
+		if rt.controlnet_weights != unsafe { nil } {
+			mut cn := unsafe { rt.controlnet_weights }
+			free_gpu_weights(mut cn)
+			rt.controlnet_weights = unsafe { nil }
+		}
+		rt.has_controlnet = false
+		rt.controlnet_cache_key = ''
 	}
-	rt.controlnet_weights = w
+	mut w := load_gpu_safetensors_subset(path, '', rt.stream)!
+	w.arch = rt.arch
+	rt.controlnet_weights = box_gpu_weights(mut w)
 	rt.has_controlnet = true
 }
 
 // resident_bytes returns total device VRAM bytes held by rt's loaded components.
 fn (rt &GpuQwenImageRuntime) resident_bytes() u64 {
-	return rt.te_weights.total_vram_bytes + rt.dit_weights.total_vram_bytes +
-		rt.vae_weights.total_vram_bytes + rt.controlnet_weights.total_vram_bytes
+	mut total := u64(0)
+	if rt.te_weights != unsafe { nil } {
+		total += rt.te_weights.total_vram_bytes
+	}
+	if rt.dit_weights != unsafe { nil } {
+		total += rt.dit_weights.total_vram_bytes
+	}
+	if rt.vae_weights != unsafe { nil } {
+		total += rt.vae_weights.total_vram_bytes
+	}
+	if rt.controlnet_weights != unsafe { nil } {
+		total += rt.controlnet_weights.total_vram_bytes
+	}
+	return total
 }
 
 // free syncs the runtime stream, then releases all device-resident weights,
@@ -365,11 +389,11 @@ pub fn (mut rt GpuQwenImageRuntime) free() {
 	if rt.has_stream && rt.stream != unsafe { nil } {
 		sync_stream_log(rt.stream, 'GpuQwenImageRuntime.free')
 	}
-	free_gpu_weights(mut rt.te_weights)
-	free_gpu_weights(mut rt.dit_weights)
-	free_gpu_weights(mut rt.vae_weights)
-	if rt.has_controlnet {
-		free_gpu_weights(mut rt.controlnet_weights)
+	rt.te_weights = unsafe { free_gpu_weights_slot(rt.te_weights) }
+	rt.dit_weights = unsafe { free_gpu_weights_slot(rt.dit_weights) }
+	rt.vae_weights = unsafe { free_gpu_weights_slot(rt.vae_weights) }
+	if rt.has_controlnet || rt.controlnet_weights != unsafe { nil } {
+		rt.controlnet_weights = unsafe { free_gpu_weights_slot(rt.controlnet_weights) }
 		rt.has_controlnet = false
 		rt.controlnet_cache_key = ''
 	}
@@ -458,6 +482,27 @@ fn qp_blend_output_pixels(gen_pixels []u8, width int, height int, out_ch int, in
 	return blended
 }
 
+// normalize_init_image_for_vae preserves 4-channel RGBA when keep_rgba is true
+// (e.g. Qwen-Image 2.1 transparent edits on 4ch VAE) and otherwise returns RGB.
+fn normalize_init_image_for_vae(img &DecodedPixels, target_w int, target_h int, keep_rgba bool) !DecodedPixels {
+	if keep_rgba && img != unsafe { nil } && img.channels == 4 {
+		if img.width <= 0 || img.height <= 0 || target_w <= 0 || target_h <= 0 {
+			return error('normalize_init_image_for_vae: invalid dims ${img.width}x${img.height} -> ${target_w}x${target_h}')
+		}
+		if img.width == target_w && img.height == target_h {
+			return DecodedPixels{
+				pixels:   img.pixels.clone()
+				width:    img.width
+				height:   img.height
+				channels: 4
+				mime:     img.mime
+			}
+		}
+		return mask_resize_bilinear(img, target_w, target_h)
+	}
+	return normalize_init_image_rgb(img, target_w, target_h)
+}
+
 // normalize_init_image_rgb validates img, converts grayscale (c=1), gray+alpha (c=2),
 // or RGBA (c=4) buffers to 3-channel RGB, and bilinearly resizes to (target_w, target_h)
 // when dimensions differ.
@@ -518,6 +563,10 @@ fn normalize_init_image_rgb(img &DecodedPixels, target_w int, target_h int) !Dec
 }
 
 fn qp_downsample_mask_to_latent(mask &DecodedPixels, lat_h int, lat_w int) []f32 {
+	if mask == unsafe { nil } || lat_h <= 0 || lat_w <= 0 || mask.width <= 0 || mask.height <= 0
+		|| mask.channels <= 0 {
+		return []f32{len: if lat_h > 0 && lat_w > 0 { lat_h * lat_w } else { 0 }}
+	}
 	mut out := []f32{len: lat_h * lat_w}
 	for ly := 0; ly < lat_h; ly++ {
 		y0 := (ly * mask.height) / lat_h
@@ -531,15 +580,67 @@ fn qp_downsample_mask_to_latent(mask &DecodedPixels, lat_h int, lat_w int) []f32
 			mut cnt := 0
 			for py := y0; py < y1 && py < mask.height; py++ {
 				for px := x0; px < x1 && px < mask.width; px++ {
-					acc += f64(mask_pixel_luma_f32(mask.pixels, (py * mask.width + px) * mask.channels,
+					v := f64(mask_pixel_luma_f32(mask.pixels, (py * mask.width + px) * mask.channels,
 						mask.channels))
+					acc += if v < 0.0 {
+						0.0
+					} else if v > 1.0 {
+						1.0
+					} else {
+						v
+					}
 					cnt++
 				}
 			}
-			out[ly * lat_w + lx] = if cnt > 0 { f32(acc / f64(cnt)) } else { f32(0.0) }
+			avg := if cnt > 0 { acc / f64(cnt) } else { 0.0 }
+			out[ly * lat_w + lx] = if avg < 0.0 {
+				f32(0.0)
+			} else if avg > 1.0 {
+				f32(1.0)
+			} else {
+				f32(avg)
+			}
 		}
 	}
 	return out
+}
+
+// qp_inpaint_blend_latent_f32 is the canonical CPU reference matching GPU
+// diff_edm_precond_f32 + diff_inpaint_blend_spatial_f32:
+//   known = (1 - sigma_next) * init_lat + sigma_next * eps_init
+//   out   = m * lat + (1 - m) * known
+// with strict [0, 1] mask clamping so unmasked regions (m == 0) never drift.
+fn qp_inpaint_blend_latent_f32(mut lat []f32, init_lat []f32, eps_init []f32, mask_lat []f32, z_dim int, hw int, sigma_next f32) ! {
+	if z_dim <= 0 || hw <= 0 {
+		return error('qp_inpaint_blend_latent_f32: invalid dims z_dim=${z_dim} hw=${hw}')
+	}
+	total := z_dim * hw
+	if lat.len != total || init_lat.len != total || eps_init.len != total || mask_lat.len != hw {
+		return error('qp_inpaint_blend_latent_f32: length mismatch lat=${lat.len} init=${init_lat.len} eps=${eps_init.len} mask=${mask_lat.len}')
+	}
+	if !is_finite_f32(sigma_next) {
+		return error('qp_inpaint_blend_latent_f32: non-finite sigma_next=${sigma_next}')
+	}
+	one_m := f64(1.0) - f64(sigma_next)
+	sn := f64(sigma_next)
+	for p := 0; p < hw; p++ {
+		raw_m := mask_lat[p]
+		if !is_finite_f32(raw_m) {
+			return error('qp_inpaint_blend_latent_f32: non-finite mask value at p=${p}')
+		}
+		m := if raw_m <= 0.0 {
+			f64(0.0)
+		} else if raw_m >= 1.0 {
+			f64(1.0)
+		} else {
+			f64(raw_m)
+		}
+		for ch := 0; ch < z_dim; ch++ {
+			idx := ch * hw + p
+			known := one_m * f64(init_lat[idx]) + sn * f64(eps_init[idx])
+			lat[idx] = f32(m * f64(lat[idx]) + (1.0 - m) * known)
+		}
+	}
 }
 
 fn qp_nchw_f32_to_u8_pixels(nchw []f32, dec_w int, dec_h int, dec_ch int, out_w int, out_h int, out_ch int) []u8 {
@@ -750,6 +851,13 @@ fn qp_apply_guidance_gpu(plan &WorkflowPlan, d_cond_vel voidptr, d_uncond_vel vo
 	if (eff_mode == .cfg || !use_cfg) && !use_clamp && !use_blur {
 		cfg_combine_f32(unsafe { &f32(uncond_ptr) }, unsafe { &f32(d_cond_vel) },
 			unsafe { &f32(d_cfg) }, i64(n), eff_guidance, plan.rescale_phi, stream)!
+		if use_cfg && eff_guidance > f32(1.0) && plan.rescale_phi <= f32(0.0) {
+			// Apply canonical cfg_norm (clamp ||v_comb||_2 <= ||v_cond||_2).
+			c_h := qp_d2h_f32(d_cond_vel, n, stream, 'cfg_norm.cond')!
+			mut g_h := qp_d2h_f32(d_cfg, n, stream, 'cfg_norm.comb')!
+			apply_cfg_norm_f32(mut g_h, c_h)
+			qp_h2d_f32(d_cfg, g_h, stream, 'cfg_norm.out')!
+		}
 		return
 	}
 	if eff_mode == .cfg_zero_star && !use_clamp && !use_blur {
@@ -775,11 +883,11 @@ fn qp_apply_guidance_gpu(plan &WorkflowPlan, d_cond_vel voidptr, d_uncond_vel vo
 		}
 		mut out32 := apply_projected_guidance_f32(mut apg_state, c32, uncond32,
 			ProjectedGuidanceConfig{
-			guidance_scale:  f64(eff_guidance)
-			parallel_weight: f64(plan.apg_parallel_weight)
-			momentum_beta:   f64(plan.apg_momentum)
-			norm_threshold:  f64(plan.apg_norm_threshold)
-		}, f32(0.0))!
+				guidance_scale:  f64(eff_guidance)
+				parallel_weight: f64(plan.apg_parallel_weight)
+				momentum_beta:   f64(plan.apg_momentum)
+				norm_threshold:  f64(plan.apg_norm_threshold)
+			}, f32(0.0))!
 		if use_blur {
 			out32 = apply_blur_contrast_guidance_f32(out32, token_rows, lat_h, lat_w,
 				plan.blur_contrast)!
@@ -801,7 +909,11 @@ fn qp_apply_guidance_gpu(plan &WorkflowPlan, d_cond_vel voidptr, d_uncond_vel vo
 				apply_cfg_rescale_f64(mut clamped, c64, f64(plan.rescale_phi))
 				clamped
 			} else if use_cfg {
-				cfg_combine_f64(uncond64, c64, f64(eff_guidance), f64(plan.rescale_phi))!
+				mut comb := cfg_combine_f64(uncond64, c64, f64(eff_guidance), f64(plan.rescale_phi))!
+				if eff_guidance > f32(1.0) && plan.rescale_phi <= f32(0.0) {
+					apply_cfg_norm_f64(mut comb, c64)
+				}
+				comb
 			} else {
 				c64
 			}
@@ -871,6 +983,9 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan &WorkflowPlan, seed i64, i
 	if !rt.has_stream || rt.stream == unsafe { nil } || rt.d_nonfinite == unsafe { nil } {
 		return error('generate_gpu: runtime not initialized')
 	}
+	if rt.resident_bytes() == 0 {
+		return error('generate_gpu: zero resident VRAM bytes (weights not loaded)')
+	}
 	if plan.stages.len == 0 {
 		return error('generate_gpu: workflow plan has zero stages')
 	}
@@ -888,15 +1003,17 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan &WorkflowPlan, seed i64, i
 		|| plan.token_merge_ratio > f32(0.7) {
 		return error('generate_gpu: token_merge_ratio must be finite in [0.0, 0.7], got ${plan.token_merge_ratio}')
 	}
-	qp_validate_plan_features(rt.arch, plan, &rt.dit_weights, init_image != none)!
-	if rt.dit_cfg.out_channels != rt.dit_cfg.in_channels {
-		return error('generate_gpu: DiT in_channels (${rt.dit_cfg.in_channels}) != out_channels (${rt.dit_cfg.out_channels}) requires explicit latent channel adapter')
-	}
+	qp_validate_plan_features(rt.arch, plan, rt.dit_weights, init_image != none)!
 	sf := rt.vae_cfg.scale_factor_spatial
 	ps := rt.dit_cfg.patch_size
 	stride := sf * ps
 	z_dim := rt.vae_cfg.z_dim
-	if z_dim != rt.dit_cfg.in_channels {
+	v1_packed_ok := rt.arch == .qwen_image_v1 && rt.dit_cfg.out_channels == z_dim
+		&& rt.dit_cfg.in_channels == z_dim * ps * ps
+	if rt.dit_cfg.out_channels != rt.dit_cfg.in_channels && !v1_packed_ok {
+		return error('generate_gpu: DiT in_channels (${rt.dit_cfg.in_channels}) != out_channels (${rt.dit_cfg.out_channels}) requires explicit latent channel adapter')
+	}
+	if z_dim != rt.dit_cfg.in_channels && !v1_packed_ok {
 		return error('generate_gpu: VAE z_dim (${z_dim}) != DiT in_channels (${rt.dit_cfg.in_channels})')
 	}
 	d_nf := unsafe { &int(rt.d_nonfinite) }
@@ -1004,4 +1121,38 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan &WorkflowPlan, seed i64, i
 	}
 	return encode_image(final_pixels, out_w, out_h, out_ch, plan.output_format,
 		plan.output_compression, seed)
+}
+
+pub const qwen_host_prompt_cache_max_entries = 64
+
+// QwenHostPromptCache is a bounded FIFO host-side embedding cache used by
+// prompt_schedule switching and CPU/tiled conditioning paths.
+pub struct QwenHostPromptCache {
+pub mut:
+	entries map[string][]f32
+	order   []string
+	hits    int
+	misses  int
+}
+
+// get_or_encode returns cached embeddings on hit or invokes encode_fn once on miss.
+pub fn (mut c QwenHostPromptCache) get_or_encode(prompt string, encode_fn fn (string) ![]f32) ![]f32 {
+	if existing := c.entries[prompt] {
+		c.hits++
+		return existing
+	}
+	c.misses++
+	val := encode_fn(prompt)!
+	for c.entries.len >= qwen_host_prompt_cache_max_entries && c.order.len > 0 {
+		evict_key := c.order[0]
+		c.order.delete(0)
+		c.entries.delete(evict_key)
+	}
+	if c.entries.len >= qwen_host_prompt_cache_max_entries {
+		c.entries.clear()
+		c.order.clear()
+	}
+	c.entries[prompt] = val
+	c.order << prompt
+	return val
 }

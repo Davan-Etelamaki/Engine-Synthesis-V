@@ -10,6 +10,7 @@ pub struct CallRepairResult {
 pub:
 	name     string
 	args     map[string]string
+	call_id  string
 	repaired bool
 	reason   string
 }
@@ -611,58 +612,108 @@ fn find_bled_call_id_marker(name string) int {
 	return -1
 }
 
-// Recover a canonical tool name when a Mistral/Tekken v15 model drops `[CALL_ID]`
-// and concatenates a short 1-token glue fragment + sequential call ID onto a known
-// tool name (e.g. `inspect_resultorec00000019` -> `inspect_result`,
-// `run_diffusion_edit-yetcall_chatcmpl-21_0` -> `run_diffusion_edit`).
-// Fails closed (returns `raw_name` trimmed) for unknown tool prefixes, overlong glue,
-// or names lacking a recognized call-ID suffix.
-pub fn strip_bled_call_id_suffix(raw_name string, known_names []string) string {
+fn is_valid_generic_call_id_token(tok string, has_sep bool) bool {
+	if tok.len < 4 || tok.len > 24 {
+		return false
+	}
+	mut digits := 0
+	mut first_digit := -1
+	for i := 0; i < tok.len; i++ {
+		ch := tok[i]
+		if is_ascii_digit_cr(ch) {
+			if first_digit < 0 {
+				first_digit = i
+			}
+			digits++
+		} else if !((ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_` || ch == `-`) {
+			return false
+		}
+	}
+	if digits < 1 {
+		return false
+	}
+	// Without an explicit separator, cap leading non-digit letters (e.g. `orec00000019`,
+	// `yu00000013`, `c00000019`) so long alphabetic glue like `longgluec00000019` fails closed.
+	if !has_sep && first_digit > 4 {
+		return false
+	}
+	return true
+}
+
+// Split a canonical tool name and generated call-ID suffix when a model drops `[CALL_ID]`
+// and appends a call ID (or short 1-token glue + call ID) onto a declared tool name
+// (e.g. `inspect_resultorec00000019` -> `('inspect_result', 'c00000019')`,
+// `run_diffusion_edit_yu00000011` -> `('run_diffusion_edit', 'yu00000011')`).
+// Fails closed (returns `(raw_name.trim_space(), '')`) for unknown tool prefixes,
+// pure alphabetic suffixes with zero digits, or suffixes outside 4..24 ID characters.
+pub fn split_bled_call_id_suffix(raw_name string, known_names []string) (string, string) {
 	name := raw_name.trim_space()
 	if name.len == 0 || known_names.len == 0 {
-		return name
+		return name, ''
 	}
 	for known in known_names {
 		if known == name {
-			return name
+			return name, ''
 		}
 	}
+	// Path A: explicit call-ID markers (`call_chatcmpl-...`, `c<6+ digits>`, `call_<id>`).
 	marker_idx := find_bled_call_id_marker(name)
-	if marker_idx <= 0 {
-		return name
-	}
-	prefix := name[..marker_idx]
-	mut best := ''
-	for known in known_names {
-		if known.len == 0 || !prefix.starts_with(known) || known.len <= best.len {
-			continue
-		}
-		glue := prefix[known.len..]
-		if glue.len == 0 {
-			best = known
-			continue
-		}
-		if glue.len <= 12 && glue[0] in [`_`, `-`, `.`, ` `] {
-			best = known
-			continue
-		}
-		if glue.len <= 4 {
-			mut all_lower := true
-			for gi := 0; gi < glue.len; gi++ {
-				if !is_ascii_lower_cr(glue[gi]) {
-					all_lower = false
-					break
+	if marker_idx > 0 {
+		prefix := name[..marker_idx]
+		mut best := ''
+		for known in known_names {
+			if known.len == 0 || !prefix.starts_with(known) || known.len <= best.len {
+				continue
+			}
+			glue := prefix[known.len..]
+			if glue.len == 0 {
+				best = known
+				continue
+			}
+			if glue.len <= 12 && glue[0] in [`_`, `-`, `.`, ` `] {
+				best = known
+				continue
+			}
+			if glue.len <= 4 {
+				mut all_lower := true
+				for gi := 0; gi < glue.len; gi++ {
+					if !is_ascii_lower_cr(glue[gi]) {
+						all_lower = false
+						break
+					}
+				}
+				if all_lower {
+					best = known
 				}
 			}
-			if all_lower {
-				best = known
-			}
+		}
+		if best.len > 0 {
+			return best, name[marker_idx..]
 		}
 	}
-	if best.len > 0 {
-		return best
+	// Path B: longest declared tool prefix + optional separator (`_`, `-`, `:`, `/`) +
+	// 4..24 char `[A-Za-z0-9_-]` generated ID token containing >= 1 ASCII digit.
+	mut best_tool := ''
+	for known in known_names {
+		if known.len == 0 || !name.starts_with(known) || known.len <= best_tool.len {
+			continue
+		}
+		rem := name[known.len..]
+		if rem.len == 0 {
+			continue
+		}
+		has_sep := rem[0] in [`_`, `-`, `:`, `/`]
+		tok := if has_sep { rem[1..] } else { rem }
+		if is_valid_generic_call_id_token(tok, has_sep) {
+			best_tool = known
+		}
 	}
-	return name
+	if best_tool.len > 0 {
+		rem := name[best_tool.len..]
+		tok := if rem[0] in [`_`, `-`, `:`, `/`] { rem[1..] } else { rem }
+		return best_tool, tok
+	}
+	return name, ''
 }
 
 // Repair an emitted tool call against `offered_tools` and `recent_history`:
@@ -697,7 +748,7 @@ pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, r
 	for t in offered_tools {
 		offered_names << t.function.name
 	}
-	stripped := strip_bled_call_id_suffix(tc.name, offered_names)
+	stripped, extracted_id := split_bled_call_id_suffix(tc.name, offered_names)
 	if stripped != tc.name {
 		for t in offered_tools {
 			if t.function.name == stripped {
@@ -705,6 +756,7 @@ pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, r
 				return CallRepairResult{
 					name:     t.function.name
 					args:     new_args
+					call_id:  extracted_id
 					repaired: true
 					reason:   'bled_call_id_stripped'
 				}
@@ -1020,7 +1072,13 @@ fn recover_json_tool_call(payload string, offered_tools []tokenizer.ChatTool, re
 			}
 		}
 		string {
-			norm_args := repair_relaxed_json(args_any)
+			mut norm_args := repair_relaxed_json(args_any)
+			if has_unterminated_string(norm_args) && !norm_args.ends_with('\\') {
+				closed := norm_args + '"'
+				if is_json_structurally_balanced(closed) {
+					norm_args = closed
+				}
+			}
 			if is_json_structurally_balanced(norm_args) {
 				if sub := json2.decode[json2.Any](strip_trailing_json_commas(norm_args)) {
 					if sub is map[string]json2.Any {

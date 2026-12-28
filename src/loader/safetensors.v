@@ -493,6 +493,7 @@ pub mut:
 	vram_hot_ptrs     map[u32]voidptr
 	vram_hot_order    []u32
 	vram_hot_mu       &sync.Mutex = sync.new_mutex()
+	state_mu          &sync.Mutex = sync.new_mutex()
 	tick              u64
 	markov_counts     map[u32]map[u32]u32
 	markov_top        map[u32][]u32

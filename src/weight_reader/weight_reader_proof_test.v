@@ -185,6 +185,12 @@ fn test_run_weight_selftest_end_to_end() {
 		os.rm(tmp_model) or {}
 	}
 	author_weight_reader_v1(tmp_model) or { panic(err) }
+	rep := run_weight_selftest_report(tmp_model) or { panic(err) }
+	assert rep.damped_len == 2
+	assert rep.ref_q_mse <= rep.ref_q_rtn_mse
+	assert rep.bridged_len == 3
+	assert rep.ple_hits == 1
+	assert rep.shuf_id < 16
 	run_weight_selftest(tmp_model) or { panic(err) }
 }
 

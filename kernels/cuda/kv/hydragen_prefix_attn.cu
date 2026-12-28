@@ -269,17 +269,35 @@ __global__ __launch_bounds__(HYDRAGEN_THREADS, (MAX_HD == 128) ? 3 : 2) void hyd
                     if constexpr (ELEMS == 4) {
                         float4 k4 = (d_base < head_dim) ? *reinterpret_cast<const float4*>(&sh_k[lt][d_base]) : make_float4(0.f, 0.f, 0.f, 0.f);
                         float4 v4 = (d_base < head_dim) ? *reinterpret_cast<const float4*>(&sh_v[lt][d_base]) : make_float4(0.f, 0.f, 0.f, 0.f);
-                        kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
-                        vv[0] = v4.x; vv[1] = v4.y; vv[2] = v4.z; vv[3] = v4.w;
+                        kv[0] = k4.x;
+                        kv[1] = k4.y;
+                        kv[2] = k4.z;
+                        kv[3] = k4.w;
+                        vv[0] = v4.x;
+                        vv[1] = v4.y;
+                        vv[2] = v4.z;
+                        vv[3] = v4.w;
                     } else {
                         float4 k4a = (d_base < head_dim) ? *reinterpret_cast<const float4*>(&sh_k[lt][d_base]) : make_float4(0.f, 0.f, 0.f, 0.f);
                         float4 k4b = (d_base + 4 < head_dim) ? *reinterpret_cast<const float4*>(&sh_k[lt][d_base + 4]) : make_float4(0.f, 0.f, 0.f, 0.f);
                         float4 v4a = (d_base < head_dim) ? *reinterpret_cast<const float4*>(&sh_v[lt][d_base]) : make_float4(0.f, 0.f, 0.f, 0.f);
                         float4 v4b = (d_base + 4 < head_dim) ? *reinterpret_cast<const float4*>(&sh_v[lt][d_base + 4]) : make_float4(0.f, 0.f, 0.f, 0.f);
-                        kv[0] = k4a.x; kv[1] = k4a.y; kv[2] = k4a.z; kv[3] = k4a.w;
-                        kv[4] = k4b.x; kv[5] = k4b.y; kv[6] = k4b.z; kv[7] = k4b.w;
-                        vv[0] = v4a.x; vv[1] = v4a.y; vv[2] = v4a.z; vv[3] = v4a.w;
-                        vv[4] = v4b.x; vv[5] = v4b.y; vv[6] = v4b.z; vv[7] = v4b.w;
+                        kv[0] = k4a.x;
+                        kv[1] = k4a.y;
+                        kv[2] = k4a.z;
+                        kv[3] = k4a.w;
+                        kv[4] = k4b.x;
+                        kv[5] = k4b.y;
+                        kv[6] = k4b.z;
+                        kv[7] = k4b.w;
+                        vv[0] = v4a.x;
+                        vv[1] = v4a.y;
+                        vv[2] = v4a.z;
+                        vv[3] = v4a.w;
+                        vv[4] = v4b.x;
+                        vv[5] = v4b.y;
+                        vv[6] = v4b.z;
+                        vv[7] = v4b.w;
                     }
 
                     #pragma unroll

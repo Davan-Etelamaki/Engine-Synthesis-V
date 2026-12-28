@@ -93,7 +93,7 @@ __device__ __forceinline__ void nc_dsa_sparse_attn_f16_impl(
     __shared__ float smem_red[8];
     __shared__ float smem_m[8];
     __shared__ float smem_l[8];
-    __shared__ float smem_acc[8][256];
+    __shared__ float smem_acc[8][257]; // +1 pad avoids 32-bank stride
 
     const int32_t kvh = qh / (q_heads / kv_heads);
     const __half* q_vec = q_f16 + (static_cast<int64_t>(row) * q_heads + qh) * head_dim;
@@ -353,7 +353,9 @@ __global__ __launch_bounds__((HEAD_DIM == 256) ? 256 : 128, 2) void nc_dsa_spars
         if (gr < rows) nc_cp_async16(&sh_Q[r][sw_c], q_f16 + (static_cast<int64_t>(gr) * q_heads + qh) * HEAD_DIM + col);
         else *reinterpret_cast<uint4*>(&sh_Q[r][sw_c]) = make_uint4(0u, 0u, 0u, 0u);
     }
-    nc_cp_async_commit(); nc_cp_async_wait_all(); __syncthreads();
+    nc_cp_async_commit();
+    nc_cp_async_wait_all();
+    __syncthreads();
     const int32_t max_row = (m_base + BLOCK_M - 1 < rows - 1) ? (m_base + BLOCK_M - 1) : (rows - 1);
     const int32_t min_causal = q_pos_offset + m_base, max_causal = q_pos_offset + max_row;
     const int32_t end_t = (max_causal + 1 < kv_len) ? (max_causal + 1) : kv_len;
@@ -371,7 +373,9 @@ __global__ __launch_bounds__((HEAD_DIM == 256) ? 256 : 128, 2) void nc_dsa_spars
             if (kt < kv_len) nc_cp_async16(&sh_KV[r][sw_c], k_cache_f16 + static_cast<int64_t>(kt) * kv_stride + kvh_off + col);
             else *reinterpret_cast<uint4*>(&sh_KV[r][sw_c]) = make_uint4(0u, 0u, 0u, 0u);
         }
-        nc_cp_async_commit(); nc_cp_async_wait_all(); __syncthreads();
+        nc_cp_async_commit();
+        nc_cp_async_wait_all();
+        __syncthreads();
         float s[4][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
         #pragma unroll 1
         for (int32_t ks = 0; ks < HEAD_DIM; ks += 16) {
@@ -400,7 +404,10 @@ __global__ __launch_bounds__((HEAD_DIM == 256) ? 256 : 128, 2) void nc_dsa_spars
         if (full_tile) {
             #pragma unroll
             for (int32_t j = 0; j < 4; ++j) {
-                s[j][0] *= sm_scale_log2; s[j][1] *= sm_scale_log2; s[j][2] *= sm_scale_log2; s[j][3] *= sm_scale_log2;
+                s[j][0] *= sm_scale_log2;
+                s[j][1] *= sm_scale_log2;
+                s[j][2] *= sm_scale_log2;
+                s[j][3] *= sm_scale_log2;
                 tmax0 = fmaxf(tmax0, fmaxf(s[j][0], s[j][1])); tmax1 = fmaxf(tmax1, fmaxf(s[j][2], s[j][3]));
             }
         } else {
@@ -433,9 +440,17 @@ __global__ __launch_bounds__((HEAD_DIM == 256) ? 256 : 128, 2) void nc_dsa_spars
         }
         l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 1); l_tile0 += __shfl_xor_sync(0xffffffffu, l_tile0, 2);
         l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 1); l_tile1 += __shfl_xor_sync(0xffffffffu, l_tile1, 2);
-        l0 = l0 * alpha0 + l_tile0; l1 = l1 * alpha1 + l_tile1; m0 = new_m0; m1 = new_m1;
+        l0 = l0 * alpha0 + l_tile0;
+        l1 = l1 * alpha1 + l_tile1;
+        m0 = new_m0;
+        m1 = new_m1;
         #pragma unroll
-        for (int32_t nt = 0; nt < D_TILES_N8; ++nt) { o_acc[nt][0] *= alpha0; o_acc[nt][1] *= alpha0; o_acc[nt][2] *= alpha1; o_acc[nt][3] *= alpha1; }
+        for (int32_t nt = 0; nt < D_TILES_N8; ++nt) {
+            o_acc[nt][0] *= alpha0;
+            o_acc[nt][1] *= alpha0;
+            o_acc[nt][2] *= alpha1;
+            o_acc[nt][3] *= alpha1;
+        }
         nc_cp_async_wait_all(); __syncthreads();
         #pragma unroll
         for (int32_t kt = 0; kt < 2; ++kt) {

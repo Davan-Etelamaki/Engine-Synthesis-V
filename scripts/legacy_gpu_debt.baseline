@@ -1,2 +1,0 @@
-# Shrink-only baseline for pre-existing legacy GPU contract debt outside nemochonk/ and gemv/.
-# Entries MUST NOT be added under kernels/cuda/nemochonk/, kernels/cuda/gemv/, or src/model/nemochonk*.v.

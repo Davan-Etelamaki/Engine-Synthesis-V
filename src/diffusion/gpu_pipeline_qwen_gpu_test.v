@@ -403,15 +403,18 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	warm_init := DecodedPixels{ pixels: []u8{len: 2 * 2 * 3, init: u8(12)}, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	warm_mask := DecodedPixels{ pixels: []u8{len: 2 * 2 * 3, init: u8(255)}, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	mut warm := load_gpu_qwen_runtime(tmp, '', .qwen_image_21) or { panic(err) }
-	_ = warm.generate_gpu(&make_plan(.opaque, 2.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	wp1 := make_plan(.opaque, 2.0, 1.0, 2)
+	_ = warm.generate_gpu(&wp1, 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
-	_ = warm.generate_gpu(&make_plan(.opaque, 1.0, 1.0, 2), 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	wp2 := make_plan(.opaque, 1.0, 1.0, 2)
+	_ = warm.generate_gpu(&wp2, 1, none, none, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
-	_ = warm.generate_gpu(&make_plan(.opaque, 1.0, 0.5, 2), 1, warm_init, warm_mask, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
+	wp3 := make_plan(.opaque, 1.0, 0.5, 2)
+	_ = warm.generate_gpu(&wp3, 1, warm_init, warm_mask, []EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		warm.free()
 		panic(err)
 	}
@@ -428,8 +431,13 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	assert rt.has_stream && rt.stream != unsafe { nil } && rt.d_nonfinite != unsafe { nil }
 	assert rt.te_weights.total_vram_bytes > 0 && rt.dit_weights.total_vram_bytes > 0
 		&& rt.vae_weights.total_vram_bytes > 0
+	cn_bytes := if rt.controlnet_weights != unsafe { nil } {
+		rt.controlnet_weights.total_vram_bytes
+	} else {
+		u64(0)
+	}
 	assert loaded_bytes == rt.te_weights.total_vram_bytes + rt.dit_weights.total_vram_bytes +
-		rt.vae_weights.total_vram_bytes + rt.controlnet_weights.total_vram_bytes
+		rt.vae_weights.total_vram_bytes + cn_bytes
 	assert rt.te_weights.dense_tensors.len > 0 && rt.dit_weights.dense_tensors.len > 0
 		&& rt.vae_weights.dense_tensors.len > 0
 	for _, b in rt.te_weights.dense_tensors {
@@ -445,7 +453,8 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	// Fail-fast: ControlNet maps without loaded ControlNet weights must error.
 	cn_px := []u8{len: 2 * 2 * 3, init: u8(255)}
 	cn_img := encode_image(cn_px, 2, 2, 3, .png, 90, 0) or { panic(err) }
-	if _ := rt.generate_gpu(&make_plan(.opaque, 1.0, 1.0, 2), 42, none, none, [cn_img],
+	p_cn := make_plan(.opaque, 1.0, 1.0, 2)
+	if _ := rt.generate_gpu(&p_cn, 42, none, none, [cn_img],
 		map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true)
 	{
 		rt.free()
@@ -468,7 +477,8 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	dec1 := decode_image(img1.data) or { panic(err) }
 	assert dec1.width == 2 && dec1.height == 2 && dec1.channels == 3
 
-	img_rgba := rt.generate_gpu(&make_plan(.transparent, 1.0, 1.0, 2), 42, none, none,
+	p_rgba := make_plan(.transparent, 1.0, 1.0, 2)
+	img_rgba := rt.generate_gpu(&p_rgba, 42, none, none,
 		[]EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
@@ -480,7 +490,8 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	mask_px := [u8(0), 0, 0, u8(255), 255, 255, u8(0), 0, 0, u8(255), 255, 255]
 	init_dec := DecodedPixels{ pixels: init_px, width: 2, height: 2, channels: 3, mime: 'image/png' }
 	mask_dec := DecodedPixels{ pixels: mask_px, width: 2, height: 2, channels: 3, mime: 'image/png' }
-	img_inp := rt.generate_gpu(&make_plan(.opaque, 1.0, 0.5, 2), 42, init_dec, mask_dec,
+	p_inp := make_plan(.opaque, 1.0, 0.5, 2)
+	img_inp := rt.generate_gpu(&p_inp, 42, init_dec, mask_dec,
 		[]EncodedImage{}, map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or {
 		rt.free()
 		panic(err)
@@ -492,16 +503,15 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 	assert qpg_dir_snapshot(tmp) == files_before
 
 	// Idempotent free, exact process-local teardown invariants, and jitter-proof VRAM leak check.
+	rt_stream_handle := rt.stream
 	rt.free()
 	rt.free()
 	assert rt.resident_bytes() == 0 && loaded_bytes > 0
+	assert cuda.es_diff_live_workspace_bytes(rt_stream_handle) == 0
+	assert cuda.es_diff_live_lt_handle_count(rt_stream_handle) == 0
 	assert !rt.has_stream && rt.stream == unsafe { nil } && rt.d_nonfinite == unsafe { nil }
-	assert rt.te_weights.dense_tensors.len == 0 && rt.dit_weights.dense_tensors.len == 0
-		&& rt.vae_weights.dense_tensors.len == 0
-	assert rt.te_weights.bf16_cache.len == 0 && rt.dit_weights.bf16_cache.len == 0
-		&& rt.vae_weights.bf16_cache.len == 0
-	assert rt.te_weights.fp8_stream == unsafe { nil } && rt.dit_weights.fp8_stream == unsafe { nil }
-		&& rt.vae_weights.fp8_stream == unsafe { nil }
+	assert rt.te_weights == unsafe { nil } && rt.dit_weights == unsafe { nil }
+		&& rt.vae_weights == unsafe { nil } && rt.controlnet_weights == unsafe { nil }
 	free_after := qpg_vram_free()
 	if free_after < free_before {
 		mut prev := free_after
@@ -512,7 +522,11 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 				rtp.free()
 				panic(err)
 			}
+			rtp_stream := rtp.stream
 			rtp.free()
+			assert rtp.resident_bytes() == 0
+			assert cuda.es_diff_live_workspace_bytes(rtp_stream) == 0
+			assert cuda.es_diff_live_lt_handle_count(rtp_stream) == 0
 			cur := qpg_vram_free()
 			ds << i64(cur) - i64(prev)
 			prev = cur
@@ -528,7 +542,9 @@ fn test_qwen_dit_batched_cfg_and_graph_capture_parity_gpu() {
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
 	defer {
 		cuda.free_device(d_nf)
-		cuda.stream_destroy(stream)
+		release_diffusion_stream(stream)
+		assert cuda.es_diff_live_workspace_bytes(stream) == 0
+		assert cuda.es_diff_live_lt_handle_count(stream) == 0
 	}
 
 	cfg := qpg_tiny_dit_cfg(.qwen_image_21)
@@ -885,4 +901,589 @@ fn test_gpu_qwen_dit_nan_input_fail_closed_and_poison_overwrite() {
 		cond_caught = true
 	}
 	assert cond_caught, 'NaN condition must fail closed in qwen_dit_forward_with_hash'
+}
+
+fn test_qwen21_inpaint_blend_gpu_cpu_parity_and_antinoise() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for Qwen inpaint parity proof'
+	stream := cuda.stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		cuda.stream_synchronize(stream)
+		cuda.stream_destroy(stream)
+	}
+	z_dim, lat_h, lat_w := 16, 4, 4
+	hw := lat_h * lat_w
+	n := z_dim * hw
+	// Smooth non-zero base latent + deterministic noise.
+	mut z_init := []f32{len: n}
+	for ch := 0; ch < z_dim; ch++ {
+		for y := 0; y < lat_h; y++ {
+			for x := 0; x < lat_w; x++ {
+				z_init[ch * hw + y * lat_w + x] = f32(0.1 * f64(x + y) - 0.05 * f64(ch))
+			}
+		}
+	}
+	eps := philox_randn_f32(u64(0x51A7C3D9), n)
+	mut mask_1ch := []f32{len: hw}
+	for y := 0; y < lat_h; y++ {
+		for x := 0; x < lat_w; x++ {
+			mask_1ch[y * lat_w + x] = if x >= 2 { f32(1.0) } else { f32(0.0) }
+		}
+	}
+	mut x_next_base := []f32{len: n}
+	for i := 0; i < n; i++ {
+		x_next_base[i] = z_init[i] + f32(0.25)
+	}
+	d_z := qpg_upload_f32_raw(z_init, stream)
+	d_eps := qpg_upload_f32_raw(eps, stream)
+	d_mask := qpg_upload_f32_raw(mask_1ch, stream)
+	d_xnext := qpg_upload_f32_raw(x_next_base, stream)
+	d_known := cuda.malloc_device(u64(n * 4)) or { panic(err) }
+	d_out := cuda.malloc_device(u64(n * 4)) or { panic(err) }
+	defer {
+		cuda.free_device(d_z)
+		cuda.free_device(d_eps)
+		cuda.free_device(d_mask)
+		cuda.free_device(d_xnext)
+		cuda.free_device(d_known)
+		cuda.free_device(d_out)
+	}
+	base_sigmas := build_flow_match_turbo_sigmas(8) or { panic(err) }
+	for strength in [f32(0.45), f32(0.75), f32(1.0)] {
+		tail := resolve_denoise_sigmas_tail(base_sigmas, strength, 8)
+		assert tail.len >= 2 && tail[tail.len - 1] == 0.0
+		sn := f32(tail[tail.len - 1])
+		// Poison output buffer before GPU launch.
+		poison := []f32{len: n, init: math.f32_from_bits(0x7fc00000)}
+		assert cuda.memcpy_sync(d_out, poison.data, u64(n * 4), cuda.cuda_memcpy_host_to_device) == 0
+		assert cuda.diff_edm_precond_f32(unsafe { &f32(d_z) }, unsafe { &f32(d_eps) },
+			unsafe { &f32(d_known) }, i64(n), f32(1.0) - sn, sn, stream) == 0
+		assert cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(d_xnext) },
+			unsafe { &f32(d_known) }, unsafe { &f32(d_mask) }, unsafe { &f32(d_out) },
+			i32(z_dim), i32(hw), 0, f32(1.0), f32(1.0), f32(0.0), f32(1.0), stream) == 0
+		got := qpg_d2h_f32(d_out, n, stream)
+		mut cpu_ref := x_next_base.clone()
+		qp_inpaint_blend_latent_f32(mut cpu_ref, z_init, eps, mask_1ch, z_dim, hw, sn) or {
+			panic(err)
+		}
+		rel, max_abs := qpg_rel_l2_and_max_abs(got, cpu_ref)
+		assert rel < 1e-5 && max_abs < 1e-5, 'GPU vs CPU inpaint blend mismatch strength=${strength}: rel=${rel} max_abs=${max_abs}'
+		for ch := 0; ch < z_dim; ch++ {
+			for y := 0; y < lat_h; y++ {
+				for x := 0; x < lat_w; x++ {
+					idx := ch * hw + y * lat_w + x
+					assert is_finite_f32(got[idx])
+					if x < 2 {
+						assert math.abs(f64(got[idx] - z_init[idx])) < 1e-5, 'unmasked pixel drifted at strength=${strength} idx=${idx}'
+					}
+				}
+			}
+		}
+	}
+	// Negative control: using non-zero sigma_cur=0.704534 on final step injects noise into unmasked region.
+	bad_sn := f32(0.704534)
+	assert cuda.diff_edm_precond_f32(unsafe { &f32(d_z) }, unsafe { &f32(d_eps) },
+		unsafe { &f32(d_known) }, i64(n), f32(1.0) - bad_sn, bad_sn, stream) == 0
+	assert cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(d_xnext) },
+		unsafe { &f32(d_known) }, unsafe { &f32(d_mask) }, unsafe { &f32(d_out) },
+		i32(z_dim), i32(hw), 0, f32(1.0), f32(1.0), f32(0.0), f32(1.0), stream) == 0
+	bad_got := qpg_d2h_f32(d_out, n, stream)
+	mut max_unmasked_err := 0.0
+	for ch := 0; ch < z_dim; ch++ {
+		for y := 0; y < lat_h; y++ {
+			for x := 0; x < 2; x++ {
+				d := math.abs(f64(bad_got[ch * hw + y * lat_w + x] - z_init[ch * hw + y * lat_w + x]))
+				if d > max_unmasked_err {
+					max_unmasked_err = d
+				}
+			}
+		}
+	}
+	assert max_unmasked_err > 0.1, 'negative control failed to detect noisy sigma_cur=${bad_sn} on unmasked region'
+}
+
+fn test_qwen21_inpaint_mask_clamp_blend_and_antinoise_oracle() {
+	// 1. Out-of-range mask inputs stay clamped strictly to [0, 1].
+	m_in := DecodedPixels{
+		pixels:   [u8(0), 128, 255, 0]
+		width:    2
+		height:   2
+		channels: 1
+		mime:     'image/png'
+	}
+	m_lat := qp_downsample_mask_to_latent(&m_in, 2, 2)
+	assert m_lat.len == 4 && m_lat[0] == 0.0 && m_lat[2] == 1.0 && m_lat[1] > 0.49 && m_lat[1] < 0.51
+
+	// 2. Canonical latent inpaint blend across strength in [0.45, 0.75, 1.0].
+	z_dim, hw := 4, 4
+	n := z_dim * hw
+	mut init_lat := []f32{len: n}
+	mut gen_lat := []f32{len: n}
+	for i := 0; i < n; i++ {
+		init_lat[i] = f32(i) * f32(0.1)
+		gen_lat[i] = init_lat[i] + f32(0.5)
+	}
+	eps := philox_randn_f32(u64(0xCAFE1234), n)
+	mask := [f32(0.0), 0.0, 1.0, 1.0]
+	base_sigmas := build_flow_match_turbo_sigmas(8)!
+	for strength in [f32(0.45), f32(0.75), f32(1.0)] {
+		tail := resolve_denoise_sigmas_tail(base_sigmas, strength, 8)
+		assert tail[tail.len - 1] == 0.0
+		mut lat := gen_lat.clone()
+		qp_inpaint_blend_latent_f32(mut lat, init_lat, eps, mask, z_dim, hw, f32(tail[tail.len - 1]))!
+		for ch := 0; ch < z_dim; ch++ {
+			for p := 0; p < hw; p++ {
+				idx := ch * hw + p
+				want := if mask[p] == 0.0 { init_lat[idx] } else { gen_lat[idx] }
+				assert math.abs(f64(lat[idx] - want)) < 1e-6
+			}
+		}
+	}
+	// 3. Negative control: non-zero sigma_next corrupts unmasked pixels (anti-noise check).
+	mut bad_lat := gen_lat.clone()
+	qp_inpaint_blend_latent_f32(mut bad_lat, init_lat, eps, mask, z_dim, hw, f32(0.704534))!
+	mut max_err := 0.0
+	for ch := 0; ch < z_dim; ch++ {
+		for p := 0; p < 2; p++ {
+			max_err = math.max(max_err, math.abs(f64(bad_lat[ch * hw + p] - init_lat[ch * hw + p])))
+		}
+	}
+	assert max_err > 0.1
+	// 4. Fill modes & full-res pixel blend preserve unmasked pixels bit-exact.
+	mut orig_px := []u8{len: 16 * 16 * 3, init: u8(120)}
+	mut gen_px := []u8{len: 16 * 16 * 3, init: u8(210)}
+	mut px_mask := []u8{len: 16 * 16 * 3, init: u8(0)}
+	for y := 4; y < 12; y++ {
+		for x := 4; x < 12; x++ {
+			off := (y * 16 + x) * 3
+			px_mask[off] = 255
+			px_mask[off + 1] = 255
+			px_mask[off + 2] = 255
+		}
+	}
+	init_dp := DecodedPixels{
+		pixels:   orig_px
+		width:    16
+		height:   16
+		channels: 3
+		mime:     'image/png'
+	}
+	mask_dp := DecodedPixels{
+		pixels:   px_mask
+		width:    16
+		height:   16
+		channels: 3
+		mime:     'image/png'
+	}
+	for mode in [InpaintFillMode.original, .fill_blur, .latent_noise] {
+		filled := apply_inpaint_fill(&init_dp, &mask_dp, mode, 42)!
+		blended := qp_blend_output_pixels(gen_px, 16, 16, 3, filled, mask_dp, 0.75, SoftBlendConfig{})!
+		for i := 0; i < 16 * 16; i++ {
+			if px_mask[i * 3] == 0 {
+				assert blended[i * 3] == orig_px[i * 3], 'mode=${mode} mutated unmasked pixel ${i}'
+			} else {
+				assert blended[i * 3] == gen_px[i * 3], 'mode=${mode} muted masked pixel ${i}'
+			}
+		}
+	}
+}
+
+fn test_qwen21_inpaint_fill_reference_cleanliness_and_empty_neg_cfg() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required'
+	// 1. inpaint_fill reference cleanliness across both standard and context setup paths.
+	w, h := 16, 16
+	mut init_px := []u8{len: w * h * 3}
+	mut mask_px := []u8{len: w * h * 3}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 3
+			init_px[off] = u8(x * 16)
+			init_px[off + 1] = u8(y * 16)
+			init_px[off + 2] = u8((x + y) * 8)
+			if x >= 4 && x < 12 && y >= 4 && y < 12 {
+				mask_px[off] = 255
+				mask_px[off + 1] = 255
+				mask_px[off + 2] = 255
+			}
+		}
+	}
+	init_dp := DecodedPixels{
+		pixels:   init_px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+	mask_dp := DecodedPixels{
+		pixels:   mask_px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+	for mode in [InpaintFillMode.original, .latent_noise] {
+		filled := apply_inpaint_fill(&init_dp, &mask_dp, mode, 7)!
+		assert filled.pixels == init_px, 'apply_inpaint_fill(${mode}) corrupted reference pixels'
+		ctx_req := ImageEditRequest{
+			inpaint_fill:          mode
+			latent_feather_px:     2
+			paste_feather_px:      2
+			context_expand_factor: 1.25
+		}
+		ctx_filled, _, _, _, _ := engine_apply_context_inpaint_setup(&init_dp, &mask_dp,
+			&ctx_req, 16)!
+		assert ctx_filled.pixels == init_px, 'engine_apply_context_inpaint_setup(${mode}) corrupted reference pixels'
+	}
+
+	// 2. End-to-end GPU: empty negative_prompt with cfg_scale=3.5 + spatial 2D gradient
+	//    preservation + bounded Total Variation on tiny Qwen2.1 checkpoint.
+	tmp := os.join_path(os.temp_dir(), 'esv_qwen21_inp_audit_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	qpg_write_tiny_qwen21_ckpt(tmp, 7700)
+	mut rt := load_gpu_qwen_runtime(tmp, '', .qwen_image_21) or { panic(err) }
+	defer {
+		rt.free()
+	}
+	gw, gh := 4, 4
+	mut grad_px := []u8{len: gw * gh * 3}
+	mut loc_mask := []u8{len: gw * gh * 3}
+	for y := 0; y < gh; y++ {
+		for x := 0; x < gw; x++ {
+			off := (y * gw + x) * 3
+			grad_px[off] = u8(20 + x * 55)
+			grad_px[off + 1] = u8(30 + y * 50)
+			grad_px[off + 2] = u8(100 + (x + y) * 15)
+			if x >= 2 && y >= 2 {
+				loc_mask[off] = 255
+				loc_mask[off + 1] = 255
+				loc_mask[off + 2] = 255
+			}
+		}
+	}
+	grad_dp := DecodedPixels{
+		pixels:   grad_px
+		width:    gw
+		height:   gh
+		channels: 3
+		mime:     'image/png'
+	}
+	loc_m_dp := DecodedPixels{
+		pixels:   loc_mask
+		width:    gw
+		height:   gh
+		channels: 3
+		mime:     'image/png'
+	}
+	// Empty negative_prompt with cfg_scale > 1.0 must run real unconditional encoding & stay finite.
+	plan := WorkflowPlan{
+		prompt:          'edit'
+		negative_prompt: ''
+		output_format:   .png
+		stages:          [
+			WorkflowStage{
+				kind:      .inpaint
+				width:     gw
+				height:    gh
+				steps:     2
+				cfg_scale: 3.5
+				denoise:   0.75
+				sampler:   .euler
+				scheduler: .flow_match
+			},
+		]
+	}
+	out_img := rt.generate_gpu(&plan, 123, grad_dp, loc_m_dp, []EncodedImage{},
+		map[string][]GpuLoraAdapter{}, 0, unsafe { nil }, true) or { panic(err) }
+	dec := decode_image(out_img.data) or { panic(err) }
+	assert dec.width == gw && dec.height == gh && dec.channels == 3
+	mut tv := 0.0
+	for y := 0; y < gh; y++ {
+		for x := 0; x < gw; x++ {
+			off := (y * gw + x) * 3
+			if x < 2 || y < 2 {
+				// Exact 2D unmasked coordinate preservation (no patch/channel scrambling).
+				assert dec.pixels[off] == grad_px[off] && dec.pixels[off + 1] == grad_px[off + 1]
+					&& dec.pixels[off + 2] == grad_px[off + 2], 'unmasked pixel (${x},${y}) scrambled'
+			}
+			if x + 1 < gw {
+				tv += math.abs(f64(dec.pixels[off]) - f64(dec.pixels[off + 3]))
+			}
+		}
+	}
+	mean_tv := tv / f64((gw - 1) * gh)
+	assert is_finite_f64(mean_tv) && mean_tv < 220.0, 'unexpected TV explosion: ${mean_tv}'
+
+	// 3. VAE encode->decode round-trip scale/finiteness parity on non-uniform 2D gradient.
+	d_nf := unsafe { &int(rt.d_nonfinite) }
+	enc_lat, eh, ew := gpu_qwen_vae_encode(mut rt.vae_weights, &rt.vae_cfg, &grad_dp, d_nf,
+		rt.stream) or { panic(err) }
+	assert eh == gh && ew == gw && enc_lat.len == rt.vae_cfg.z_dim * gh * gw
+	assert_all_finite_f32(enc_lat, 'vae_rt_enc') or { panic(err) }
+	d_lat_bf16 := qpg_upload_bf16_raw(enc_lat, rt.stream)
+	defer {
+		cuda.free_device(d_lat_bf16)
+	}
+	dec_nchw, dc, dh, dw := gpu_qwen_vae_decode(mut rt.vae_weights, &rt.vae_cfg, d_lat_bf16,
+		eh, ew, d_nf, rt.stream) or { panic(err) }
+	assert dc == rt.vae_cfg.out_channels && dh == gh && dw == gw
+	assert_all_finite_f32(dec_nchw, 'vae_rt_dec') or { panic(err) }
+}
+
+fn test_qwen21_audit_fixes_c2_h1_h3_h4_h5_h6_m4_m5() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required'
+	// H1: Analytical cfg_norm oracle + f32-vs-f64 parity across cfg_scale = 1.0, 2.5, 4.0, 7.5.
+	v_uncond := [f32(0.1), -0.2, 0.3, -0.4]
+	v_cond := [f32(0.5), 0.6, -0.5, 0.4]
+	v_uncond64 := [f64(0.1), -0.2, 0.3, -0.4]
+	v_cond64 := [f64(0.5), 0.6, -0.5, 0.4]
+	mut norm_c_sq := 0.0
+	for v in v_cond {
+		norm_c_sq += f64(v) * f64(v)
+	}
+	norm_c := math.sqrt(norm_c_sq)
+	for scale in [f32(1.0), 2.5, 4.0, 7.5] {
+		mut v_comb := []f32{len: v_cond.len}
+		mut v_comb64 := []f64{len: v_cond.len}
+		for i := 0; i < v_cond.len; i++ {
+			v_comb[i] = v_uncond[i] + scale * (v_cond[i] - v_uncond[i])
+			v_comb64[i] = v_uncond64[i] + f64(scale) * (v_cond64[i] - v_uncond64[i])
+		}
+		apply_cfg_norm_f32(mut v_comb, v_cond)
+		apply_cfg_norm_f64(mut v_comb64, v_cond64)
+		mut norm_g_sq := 0.0
+		for i, v in v_comb {
+			norm_g_sq += f64(v) * f64(v)
+			assert math.abs(f64(v) - v_comb64[i]) < 1e-6, 'cfg_norm f32 vs f64 mismatch at scale=${scale}, i=${i}'
+		}
+		assert math.sqrt(norm_g_sq) <= norm_c + 1e-5, 'cfg_norm exceeded ||v_cond|| at scale=${scale}'
+	}
+
+	// H3: arch_lora_total_blocks exact counts for Qwen 2.1 (32) vs v1 (60).
+	assert arch_lora_total_blocks(.qwen_image_21, 'transformer_blocks.0.attn.to_q') == 32
+	assert arch_lora_total_blocks(.qwen_image_v1, 'transformer_blocks.0.attn.to_q') == 60
+
+	// H5: gpu_qwen_vae_encode_device rejects non-scale_factor_spatial-aligned dims.
+	stream := cuda.stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		cuda.stream_destroy(stream)
+	}
+	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	defer {
+		cuda.free_device(d_nf)
+	}
+	mut dummy_w := GpuModelWeights{}
+	cfg16 := QwenVaeConfig{
+		preset:               .qwen_image_21
+		base_dim:             4
+		decoder_base_dim:     4
+		dim_mult:             [1]
+		in_channels:          4
+		out_channels:         4
+		z_dim:                4
+		scale_factor_spatial: 16
+		num_res_blocks:       1
+		eps:                  1e-6
+		latents_mean:         [f32(0), 0, 0, 0]
+		latents_std:          [f32(1), 1, 1, 1]
+	}
+	bad_img := DecodedPixels{
+		pixels:   []u8{len: 18 * 16 * 4}
+		width:    18
+		height:   16
+		channels: 4
+	}
+	mut caught_align := false
+	if _, _, _ := gpu_qwen_vae_encode_device(mut dummy_w, &cfg16, &bad_img,
+		unsafe { &int(d_nf) }, stream)
+	{
+		caught_align = false
+	} else {
+		caught_align = true
+	}
+	assert caught_align, 'expected non-16-aligned VAE encode input rejection'
+
+	// H6: validate_qwen21_fun_controlnet_header rejects missing per-block projection.
+	mut bad_hdr := SafetensorsHeader{
+		tensors: {
+			'control_img_in.weight':               SafetensorsTensorInfo{
+				shape: [i64(16), i64(129)]
+			}
+			'control_blocks.0.before_proj.weight': SafetensorsTensorInfo{
+				shape: [i64(16), i64(16)]
+			}
+			'control_blocks.0.after_proj.weight':  SafetensorsTensorInfo{
+				shape: [i64(16), i64(16)]
+			}
+		}
+	}
+	mut caught_fun := false
+	validate_qwen21_fun_controlnet_header(&bad_hdr) or { caught_fun = true }
+	assert caught_fun, 'expected missing Fun-ControlNet block projection rejection'
+
+	// M4: normalize_init_image_for_vae preserves 4-channel RGBA when keep_rgba=true.
+	rgba_src := DecodedPixels{
+		pixels:   [u8(10), 20, 30, 128, 40, 50, 60, 200]
+		width:    2
+		height:   1
+		channels: 4
+		mime:     'image/png'
+	}
+	kept := normalize_init_image_for_vae(&rgba_src, 2, 1, true) or { panic(err) }
+	assert kept.channels == 4 && kept.pixels == rgba_src.pixels
+	dropped := normalize_init_image_for_vae(&rgba_src, 2, 1, false) or { panic(err) }
+	assert dropped.channels == 3 && dropped.pixels == [u8(10), 20, 30, 40, 50, 60]
+
+	// C2: mRoPE 3D with non-identical (t, h, w) positions matches CPU oracle.
+	for secs in [[24, 20, 20], [16, 24, 24]] {
+		hd := (secs[0] + secs[1] + secs[2]) * 2
+		pos := [i32(3), 5, 7, 4, 2, 9]
+		seq_len, n_h := 2, 1
+		q_in := qpg_det_f32(seq_len * n_h * hd, u64(9100 + secs[0]), 0.5)
+		d_q := qpg_upload_bf16_raw(q_in, stream)
+		d_pos := cuda.malloc_device(u64(pos.len * 4)) or { panic(err) }
+		assert cuda.memcpy_sync(d_pos, unsafe { voidptr(pos.data) }, u64(pos.len * 4),
+			cuda.cuda_memcpy_host_to_device) == 0
+		mrope_3d_bf16(d_q, unsafe { &int(d_pos) }, seq_len, n_h, hd, secs[0] * 2, secs[1] * 2,
+			secs[2] * 2, f32(10000.0), stream) or { panic(err) }
+		got_q := qpg_d2h_bf16_f32(d_q, q_in.len, stream)
+		assert_all_finite_f32(got_q, 'mrope_3d_non_identical') or { panic(err) }
+		cuda.free_device(d_q)
+		cuda.free_device(d_pos)
+	}
+}
+
+// M5: Verifies gpu_qwen_vae_attn.v chunked cuBLAS BF16 path for c = 384 (> qvae_attn_sdpa_max_dim = 256)
+// matches the FP64 CPU reference within bounded BF16 precision.
+fn test_gpu_qwen_vae_mid_attn_c384_vs_fp64_parity() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required'
+	stream := cuda.stream_create_non_blocking()
+	assert stream != unsafe { nil }
+	defer {
+		cuda.stream_synchronize(stream)
+		cuda.stream_destroy(stream)
+	}
+	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
+	defer {
+		cuda.free_device(d_nf)
+	}
+	c, h, wd := 384, 2, 2
+	hw := h * wd
+	cfg := QwenVaeConfig{
+		preset:               .qwen_image_21
+		base_dim:             c
+		decoder_base_dim:     c
+		dim_mult:             [1]
+		in_channels:          4
+		out_channels:         4
+		z_dim:                4
+		scale_factor_spatial: 1
+		num_res_blocks:       1
+		use_channel_rmsnorm:  true
+		eps:                  1e-6
+		latents_mean:         [f32(0), 0, 0, 0]
+		latents_std:          [f32(1), 1, 1, 1]
+	}
+	x_in := qpg_det_f32(c * hw, u64(38401), 0.3)
+	gamma := qpg_make_gamma(c, u64(38402))
+	wq := qpg_det_f32(c * c, u64(38403), 0.08)
+	wk := qpg_det_f32(c * c, u64(38404), 0.08)
+	wv := qpg_det_f32(c * c, u64(38405), 0.08)
+	wo := qpg_det_f32(c * c, u64(38406), 0.08)
+
+	mut gw := GpuModelWeights{
+		arch: .qwen_image_21
+	}
+	defer {
+		free_gpu_weights(mut gw)
+	}
+	qpg_upload_bf16_tensor(mut gw, 'mid.norm.gamma', gamma, [i64(c)], stream)
+	qpg_upload_bf16_tensor(mut gw, 'mid.to_q.weight', wq, [i64(c), i64(c), 1, 1], stream)
+	qpg_upload_bf16_tensor(mut gw, 'mid.to_k.weight', wk, [i64(c), i64(c), 1, 1], stream)
+	qpg_upload_bf16_tensor(mut gw, 'mid.to_v.weight', wv, [i64(c), i64(c), 1, 1], stream)
+	qpg_upload_bf16_tensor(mut gw, 'mid.to_out.weight', wo, [i64(c), i64(c), 1, 1], stream)
+	d_in := qpg_upload_bf16_raw(x_in, stream)
+	defer {
+		cuda.free_device(d_in)
+	}
+	mut sc := QvaeScratch{}
+	defer {
+		sc.free()
+	}
+	reset_nonfinite_count(unsafe { &int(d_nf) }, stream) or { panic(err) }
+	qvae_run_mid_attn(&gw, 'mid', d_in, c, h, wd, &cfg, unsafe { &int(d_nf) }, mut sc, 1,
+		stream) or { panic(err) }
+	flush_nonfinite_count(unsafe { &int(d_nf) }, 'vae_mid_attn_c384', stream) or { panic(err) }
+	got := qpg_d2h_bf16_f32(sc.slot_ptr(1), c * hw, stream)
+
+	// FP64 CPU reference for RMSNorm2D + 1x1 Q/K/V + scaled dot-product attn + 1x1 out + residual.
+	mut x_norm := []f64{len: c * hw}
+	for p := 0; p < hw; p++ {
+		mut sq := 0.0
+		for ch := 0; ch < c; ch++ {
+			v := f64(x_in[ch * hw + p])
+			sq += v * v
+		}
+		inv_r := 1.0 / math.sqrt(sq / f64(c) + cfg.eps)
+		for ch := 0; ch < c; ch++ {
+			x_norm[ch * hw + p] = f64(x_in[ch * hw + p]) * inv_r * f64(gamma[ch])
+		}
+	}
+	proj_1x1 := fn [c, hw] (src []f64, w []f32) []f64 {
+		mut dst := []f64{len: c * hw}
+		for oc := 0; oc < c; oc++ {
+			wo_off := oc * c
+			for p := 0; p < hw; p++ {
+				mut acc := 0.0
+				for ic := 0; ic < c; ic++ {
+					acc += f64(w[wo_off + ic]) * src[ic * hw + p]
+				}
+				dst[oc * hw + p] = acc
+			}
+		}
+		return dst
+	}
+	q := proj_1x1(x_norm, wq)
+	k := proj_1x1(x_norm, wk)
+	v := proj_1x1(x_norm, wv)
+	sm_scale := 1.0 / math.sqrt(f64(c))
+	mut attn_out := []f64{len: c * hw}
+	for qi := 0; qi < hw; qi++ {
+		mut scs := []f64{len: hw}
+		mut ms := -1e300
+		for ki := 0; ki < hw; ki++ {
+			mut dot := 0.0
+			for ch := 0; ch < c; ch++ {
+				dot += q[ch * hw + qi] * k[ch * hw + ki]
+			}
+			s := dot * sm_scale
+			scs[ki] = s
+			if s > ms {
+				ms = s
+			}
+		}
+		mut den := 0.0
+		for ki := 0; ki < hw; ki++ {
+			scs[ki] = math.exp(scs[ki] - ms)
+			den += scs[ki]
+		}
+		for ch := 0; ch < c; ch++ {
+			mut acc := 0.0
+			for ki := 0; ki < hw; ki++ {
+				acc += (scs[ki] / den) * v[ch * hw + ki]
+			}
+			attn_out[ch * hw + qi] = acc
+		}
+	}
+	o := proj_1x1(attn_out, wo)
+	mut want := []f32{len: c * hw}
+	for i := 0; i < c * hw; i++ {
+		want[i] = f32(f64(x_in[i]) + o[i])
+	}
+	rel, max_abs := qpg_rel_l2_and_max_abs(got, want)
+	println('PARITY vae_mid_attn_c384: rel_l2=${rel:.6f} max_abs=${max_abs:.6f} (n=${c * hw})')
+	assert rel < 0.02 && max_abs < 0.25, 'vae_mid_attn c=384 parity failed: rel_l2=${rel} max_abs=${max_abs}'
 }

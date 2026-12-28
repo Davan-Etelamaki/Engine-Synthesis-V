@@ -118,29 +118,34 @@ fn (p &QwenImagePipeline) validate_stage_dims(width int, height int, background 
 	}
 }
 
+fn append_lora_stack_entry(mut combined map[string][]RuntimeLoraLayer, key string, stack []RuntimeLoraLayer, u_name string, u_weight f32) ! {
+	mut existing := combined[key] or { []RuntimeLoraLayer{} }
+	for layer in stack {
+		eff_scale := layer.scale * u_weight
+		if !is_finite_f32(eff_scale) {
+			return error('non-finite effective LoRA scale for ${u_name}.${key}')
+		}
+		existing << RuntimeLoraLayer{
+			a_weights: layer.a_weights
+			b_weights: layer.b_weights
+			rank:      layer.rank
+			in_dim:    layer.in_dim
+			out_dim:   layer.out_dim
+			scale:     eff_scale
+		}
+	}
+	combined[key] = existing
+}
+
 fn resolve_lora_stack_for_step(p &QwenImagePipeline, active []LoraUnit) !map[string][]RuntimeLoraLayer {
 	mut combined := map[string][]RuntimeLoraLayer{}
 	for u in active {
-		entry := (p.lora_library[u.name] or {
+		if u.name !in p.lora_library {
 			return error('requested LoRA not registered in pipeline: ${u.name}')
-		}).clone()
+		}
+		entry := p.lora_library[u.name]
 		for key, stack in entry {
-			mut existing := combined[key] or { []RuntimeLoraLayer{} }
-			for layer in stack {
-				eff_scale := layer.scale * u.weight
-				if !is_finite_f32(eff_scale) {
-					return error('non-finite effective LoRA scale for ${u.name}.${key}')
-				}
-				existing << RuntimeLoraLayer{
-					a_weights: layer.a_weights
-					b_weights: layer.b_weights
-					rank:      layer.rank
-					in_dim:    layer.in_dim
-					out_dim:   layer.out_dim
-					scale:     eff_scale
-				}
-			}
-			combined[key] = existing
+			append_lora_stack_entry(mut combined, key, stack, u.name, u.weight)!
 		}
 	}
 	return combined
@@ -157,40 +162,46 @@ fn active_lora_signature(active []LoraUnit) string {
 	return parts.join('|')
 }
 
+fn decode_single_controlnet_input(u &ControlNetUnit) !([]u8, int, int) {
+	_, raw := decode_base64_image(u.image_b64)!
+	dec := decode_image(raw)!
+	mut rgb := []u8{len: dec.width * dec.height * 3}
+	for i := 0; i < dec.width * dec.height; i++ {
+		rgb[i * 3] = dec.pixels[i * dec.channels]
+		rgb[i * 3 + 1] = dec.pixels[i * dec.channels + 1]
+		rgb[i * 3 + 2] = dec.pixels[i * dec.channels + 2]
+	}
+	low_t, high_t := effective_canny_thresholds(u)
+	params := PreprocParams{
+		invert:        u.invert
+		dilate_radius: u.dilate_radius
+		threshold:     u.threshold
+		low_thresh:    low_t
+		high_thresh:   high_t
+		gain:          1.0
+		blur_radius:   u.blur_radius
+	}
+	proc := preprocess_rgb_cpu(u.preprocessor, rgb, dec.height, dec.width, &params)!
+	return proc, dec.width, dec.height
+}
+
 fn decode_controlnet_inputs(units []ControlNetUnit, arch DiffusionArch) !([][]u8, []int, []int) {
 	mut rgbs := [][]u8{cap: units.len}
 	mut ws := []int{cap: units.len}
 	mut hs := []int{cap: units.len}
+	empty_u8 := []u8{}
 	for u in units {
 		validate_controlnet_unit(u, arch)!
 		if !u.enabled || u.weight == 0.0 {
-			rgbs << []u8{}
+			rgbs << empty_u8
 			ws << 0
 			hs << 0
 			continue
 		}
-		_, raw := decode_base64_image(u.image_b64)!
-		dec := decode_image(raw)!
-		mut rgb := []u8{len: dec.width * dec.height * 3}
-		for i := 0; i < dec.width * dec.height; i++ {
-			rgb[i * 3] = dec.pixels[i * dec.channels]
-			rgb[i * 3 + 1] = dec.pixels[i * dec.channels + 1]
-			rgb[i * 3 + 2] = dec.pixels[i * dec.channels + 2]
-		}
-		low_t, high_t := effective_canny_thresholds(&u)
-		params := PreprocParams{
-			invert:        u.invert
-			dilate_radius: u.dilate_radius
-			threshold:     u.threshold
-			low_thresh:    low_t
-			high_thresh:   high_t
-			gain:          1.0
-			blur_radius:   u.blur_radius
-		}
-		proc := preprocess_rgb_cpu(u.preprocessor, rgb, dec.height, dec.width, &params)!
+		proc, w, h := decode_single_controlnet_input(&u)!
 		rgbs << proc
-		ws << dec.width
-		hs << dec.height
+		ws << w
+		hs << h
 	}
 	return rgbs, ws, hs
 }
@@ -255,20 +266,27 @@ fn bilinear_resize_nchw(src []f32, c int, sh int, sw int, dh int, dw int) []f32 
 }
 
 fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32, cond_len int, uncond []f32, uncond_len int, init_latent []f32, seed u64, stats_in QwenPipelineStats) !([]f32, QwenPipelineStats) {
+	return p.run_denoise_stage_with_mask(stage, cond, cond_len, uncond, uncond_len, init_latent,
+		[]f32{}, seed, stats_in)
+}
+
+fn (mut p QwenImagePipeline) run_denoise_stage_with_mask(stage &WorkflowStage, cond []f32, cond_len int, uncond []f32, uncond_len int, init_latent []f32, mask_lat []f32, seed u64, stats_in QwenPipelineStats) !([]f32, QwenPipelineStats) {
 	sf := p.vae.spatial_factor()
 	lw := stage.width / sf
 	lh := stage.height / sf
 	tok_len := (lw / p.dit.cfg.patch_size) * (lh / p.dit.cfg.patch_size)
 	lat_len := p.vae.cfg.z_dim * lw * lh
 	mut sigmas := build_sigmas(stage.scheduler, stage.steps, tok_len)!
-	mut start_idx := 0
-	if stage.denoise < 1.0 && stage.steps > 1 {
-		run_steps := int(math.max(1.0, math.round(f64(stage.steps) * f64(stage.denoise))))
-		start_idx = stage.steps - run_steps
+	has_source := init_latent.len == lat_len
+	if has_source && stage.denoise < f32(0.999) {
+		sigmas = resolve_denoise_sigmas_tail(sigmas, stage.denoise, stage.steps)
 	}
+	start_idx := 0
+	run_steps := sigmas.len - 1
 	noise := philox_randn_f32(seed, lat_len)
 	mut lat := []f32{len: lat_len}
-	if init_latent.len == lat_len {
+	use_inpaint_blend := has_source && mask_lat.len == lw * lh
+	if has_source && stage.denoise < f32(1.0) {
 		sigma_start := f32(sigmas[start_idx])
 		one_minus := f32(1.0) - sigma_start
 		for i := 0; i < lat_len; i++ {
@@ -276,6 +294,10 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 		}
 	} else {
 		lat = noise.clone()
+		if use_inpaint_blend {
+			qp_inpaint_blend_latent_f32(mut lat, init_latent, noise, mask_lat, p.vae.cfg.z_dim,
+				lw * lh, f32(sigmas[start_idx]))!
+		}
 	}
 
 	cn_rgbs, cn_ws, cn_hs := decode_controlnet_inputs(stage.controlnets, p.arch)!
@@ -286,9 +308,33 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 	mut cn_steps := stats_in.controlnet_active_steps
 
 	mut prev_lora_sig := ''
-	mut prev_denoised := []f64{}
+	mut prev_denoised := []f64{cap: lat_len}
 	mut sigma_prev := 0.0
 	use_cfg := math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && uncond.len == uncond_len * p.dit.cfg.context_in_dim
+
+	// Hoist reusable per-step scratch buffers outside the denoising loop.
+	mut controls := if stage.controlnets.len > 0 {
+		[][]f32{len: p.dit.cfg.num_layers}
+	} else {
+		[][]f32{}
+	}
+	mut ctrl_weights := if stage.controlnets.len > 0 {
+		[]f32{len: p.dit.cfg.num_layers}
+	} else {
+		[]f32{}
+	}
+	mut vel_f64 := []f64{len: lat_len}
+	mut vc64 := []f64{len: lat_len}
+	mut vu64 := []f64{len: lat_len}
+	mut x64 := []f64{len: lat_len}
+	mut denoised := []f64{len: lat_len}
+	mut n64 := []f64{len: lat_len}
+	mut est32 := []f32{len: lat_len}
+	mut v2_64 := []f64{len: lat_len}
+	mut z_t := []f64{len: lat_len}
+	mut eps_hat := []f64{len: lat_len}
+	mut x_next := []f64{len: lat_len}
+	empty_f64 := []f64{}
 
 	defer {
 		if prev_lora_sig.len > 0 {
@@ -296,10 +342,10 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 		}
 	}
 
-	for s_idx := start_idx; s_idx < stage.steps; s_idx++ {
+	for s_idx := start_idx; s_idx < run_steps; s_idx++ {
 		sigma := sigmas[s_idx]
 		sigma_next := sigmas[s_idx + 1]
-		step_frac := f32(s_idx) / f32(if stage.steps > 1 { stage.steps - 1 } else { 1 })
+		step_frac := f32(s_idx) / f32(if run_steps > 1 { run_steps - 1 } else { 1 })
 
 		active_l := active_loras_for_step(stage.loras, step_frac)
 		sig := active_lora_signature(active_l)
@@ -315,12 +361,12 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 		}
 
 		// Build per-block ControlNet residuals & effective weights (w==0 skips completely).
-		mut controls := [][]f32{}
-		mut ctrl_weights := []f32{}
 		mut any_cn_active := false
 		if stage.controlnets.len > 0 {
-			controls = [][]f32{len: p.dit.cfg.num_layers}
-			ctrl_weights = []f32{len: p.dit.cfg.num_layers}
+			for li := 0; li < controls.len; li++ {
+				controls[li].clear()
+				ctrl_weights[li] = 0.0
+			}
 			for ci, u in stage.controlnets {
 				eff := controlnet_effective_weight(&u, step_frac, 0, p.dit.cfg.num_layers)
 				if eff <= 0.0 || cn_rgbs[ci].len == 0 {
@@ -336,15 +382,15 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 					controls[target_blk] = res
 					ctrl_weights[target_blk] = eff
 				} else {
-					mut acc := controls[target_blk].clone()
-					for ri := 0; ri < acc.len && ri < res.len; ri++ {
-						acc[ri] += (eff / (if ctrl_weights[target_blk] > 0 {
-							ctrl_weights[target_blk]
-						} else {
-							f32(1.0)
-						})) * res[ri]
+					denom := if ctrl_weights[target_blk] > 0 {
+						ctrl_weights[target_blk]
+					} else {
+						f32(1.0)
 					}
-					controls[target_blk] = acc
+					scale := eff / denom
+					for ri := 0; ri < controls[target_blk].len && ri < res.len; ri++ {
+						controls[target_blk][ri] += scale * res[ri]
+					}
 				}
 			}
 		}
@@ -358,36 +404,33 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 		} else {
 			misses++
 		}
-		mut vel_f64 := []f64{len: lat_len}
 		if use_cfg {
 			vel_uncond, _ := p.dit.predict_with_prefix_cache(lat, f32(sigma), uncond, uncond_len, lw, lh, controls, ctrl_weights)!
-			mut vc64 := []f64{len: lat_len}
-			mut vu64 := []f64{len: lat_len}
 			for i := 0; i < lat_len; i++ {
 				vc64[i] = f64(vel_cond[i])
 				vu64[i] = f64(vel_uncond[i])
 			}
-			vel_f64 = cfg_combine_f64(vu64, vc64, f64(stage.cfg_scale), f64(p.rescale_phi))!
+			eff_guidance := stage.cfg_scale
+			vel_f64 = cfg_combine_f64(vu64, vc64, f64(eff_guidance), f64(p.rescale_phi))!
+			if eff_guidance > f32(1.0) && p.rescale_phi <= f32(0.0) {
+				apply_cfg_norm_f64(mut vel_f64, vc64)
+			}
 		} else {
 			for i := 0; i < lat_len; i++ {
 				vel_f64[i] = f64(vel_cond[i])
 			}
 		}
 
-		mut x64 := []f64{len: lat_len}
-		mut denoised := []f64{len: lat_len}
 		for i := 0; i < lat_len; i++ {
 			x64[i] = f64(lat[i])
 			denoised[i] = x64[i] - sigma * vel_f64[i]
 		}
-		mut x_next := []f64{}
 		match stage.sampler {
 			.euler {
 				x_next = flow_euler_step_f64(x64, vel_f64, sigma, sigma_next)!
 			}
 			.euler_a {
 				noise_a := philox_randn_f32(seed ^ (u64(s_idx + 1) * u64(0x9E3779B97F4A7C15)), lat_len)
-				mut n64 := []f64{len: lat_len}
 				for i := 0; i < lat_len; i++ {
 					n64[i] = f64(noise_a[i])
 				}
@@ -396,9 +439,10 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 			.heun {
 				x_est := flow_euler_step_f64(x64, vel_f64, sigma, sigma_next)!
 				if sigma_next <= 0.0 {
-					x_next = x_est.clone()
+					for i := 0; i < lat_len; i++ {
+						x_next[i] = x_est[i]
+					}
 				} else {
-					mut est32 := []f32{len: lat_len}
 					for i := 0; i < lat_len; i++ {
 						est32[i] = f32(x_est[i])
 					}
@@ -408,7 +452,6 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 					} else {
 						misses++
 					}
-					mut v2_64 := []f64{len: lat_len}
 					if use_cfg {
 						v2_uncond, hit2u := p.dit.predict_with_prefix_cache(est32, f32(sigma_next), uncond, uncond_len, lw, lh, controls, ctrl_weights)!
 						if hit2u {
@@ -416,13 +459,15 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 						} else {
 							misses++
 						}
-						mut vc2_64 := []f64{len: lat_len}
-						mut vu2_64 := []f64{len: lat_len}
 						for i := 0; i < lat_len; i++ {
-							vc2_64[i] = f64(v2_cond[i])
-							vu2_64[i] = f64(v2_uncond[i])
+							vc64[i] = f64(v2_cond[i])
+							vu64[i] = f64(v2_uncond[i])
 						}
-						v2_64 = cfg_combine_f64(vu2_64, vc2_64, f64(stage.cfg_scale), f64(p.rescale_phi))!
+						eff_guidance := stage.cfg_scale
+						v2_64 = cfg_combine_f64(vu64, vc64, f64(eff_guidance), f64(p.rescale_phi))!
+						if eff_guidance > f32(1.0) && p.rescale_phi <= f32(0.0) {
+							apply_cfg_norm_f64(mut v2_64, vc64)
+						}
 					} else {
 						for i := 0; i < lat_len; i++ {
 							v2_64[i] = f64(v2_cond[i])
@@ -436,7 +481,6 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 			}
 			.dpmpp_2m_sde {
 				noise_s := philox_randn_f32(seed ^ (u64(s_idx + 1) * u64(0xBF58476D1CE4E5B9)), lat_len)
-				mut n64 := []f64{len: lat_len}
 				for i := 0; i < lat_len; i++ {
 					n64[i] = f64(noise_s[i])
 				}
@@ -462,25 +506,34 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage &WorkflowStage, cond []f32,
 					scale_n := math.sqrt(scale_n_sq)
 					ab_t := (om * om) / scale_t_sq
 					ab_prev := math.max(ab_t, math.min(1.0, (om_n * om_n) / scale_n_sq))
-					mut z_t := []f64{len: lat_len}
-					mut eps_hat := []f64{len: lat_len}
 					for i := 0; i < lat_len; i++ {
 						z_t[i] = x64[i] / scale_t
 						eps_hat[i] = x64[i] + om * vel_f64[i]
 					}
-					z_next := ddim_step_f64(z_t, eps_hat, ab_t, ab_prev, 0.0, []f64{})!
-					mut out64 := []f64{len: lat_len}
+					z_next := ddim_step_f64(z_t, eps_hat, ab_t, ab_prev, 0.0, empty_f64)!
 					for i := 0; i < lat_len; i++ {
-						out64[i] = z_next[i] * scale_n
+						x_next[i] = z_next[i] * scale_n
 					}
-					x_next = out64.clone()
 				}
 			}
 		}
 		for i := 0; i < lat_len; i++ {
 			lat[i] = f32(x_next[i])
 		}
-		prev_denoised = denoised.clone()
+		if use_inpaint_blend {
+			qp_inpaint_blend_latent_f32(mut lat, init_latent, noise, mask_lat, p.vae.cfg.z_dim,
+				lw * lh, f32(sigma_next))!
+		}
+		if prev_denoised.len != lat_len {
+			prev_denoised.clear()
+			for i := 0; i < lat_len; i++ {
+				prev_denoised << denoised[i]
+			}
+		} else {
+			for i := 0; i < lat_len; i++ {
+				prev_denoised[i] = denoised[i]
+			}
+		}
 		sigma_prev = sigma
 		steps_done++
 	}
@@ -574,13 +627,14 @@ pub fn (mut p QwenImagePipeline) generate(req &ImageGenRequest) ![]EncodedImage 
 	out_channels := if req.background == .transparent && p.arch.supports_rgba() { 4 } else { 3 }
 
 	mut images := []EncodedImage{cap: req.n}
+	mut lat := []f32{}
 	mut last_stats := QwenPipelineStats{
 		residency_mode: mode
 	}
 	for i := 0; i < req.n; i++ {
 		seed := p.resolve_effective_seed(req.seed, i)
 		p.dit.invalidate_prefix_cache()
-		mut lat := []f32{}
+		lat.clear()
 		mut prev_w := 0
 		mut prev_h := 0
 		mut stats := QwenPipelineStats{
@@ -591,7 +645,8 @@ pub fn (mut p QwenImagePipeline) generate(req &ImageGenRequest) ![]EncodedImage 
 			if s.kind == .hires_refine && lat.len > 0 {
 				lat = bilinear_resize_nchw(lat, p.vae.cfg.z_dim, prev_h / sf, prev_w / sf, s.height / sf, s.width / sf)
 			}
-			lat, stats = p.run_denoise_stage(&s, cond, cond_len, uncond, uncond_len, lat, seed, stats)!
+			lat, stats = p.run_denoise_stage(&s, cond, cond_len, uncond, uncond_len, lat, seed,
+				stats)!
 			prev_w = s.width
 			prev_h = s.height
 		}
@@ -656,6 +711,7 @@ pub fn (mut p QwenImagePipeline) edit(req &ImageEditRequest) ![]EncodedImage {
 	init_lat, _, _ := p.vae.encode(base_img.pixels, base_img.width, base_img.height, base_img.channels)!
 	has_mask := req.mask_b64.trim_space().len > 0
 	mut mask_alpha := []f32{}
+	mut mask_lat := []f32{}
 	if has_mask {
 		_, raw_mask := decode_base64_image(req.mask_b64)!
 		m_img := decode_image(raw_mask)!
@@ -667,6 +723,19 @@ pub fn (mut p QwenImagePipeline) edit(req &ImageEditRequest) ![]EncodedImage {
 			raw_m[i] = f32(m_img.pixels[i * m_img.channels]) / f32(255.0)
 		}
 		mask_alpha = feather_mask_gray(raw_m, m_img.width, m_img.height, req.mask_feather)
+		mut fea_px := []u8{len: mask_alpha.len}
+		for i, v in mask_alpha {
+			fea_px[i] = mask_clamp_u8_f32(v * f32(255.0))
+		}
+		fea_mask := DecodedPixels{
+			pixels:   fea_px
+			width:    m_img.width
+			height:   m_img.height
+			channels: 1
+			mime:     m_img.mime
+		}
+		sf := p.vae.spatial_factor()
+		mask_lat = qp_downsample_mask_to_latent(&fea_mask, base_img.height / sf, base_img.width / sf)
 	}
 
 	mut edit_req := req.base
@@ -710,7 +779,8 @@ pub fn (mut p QwenImagePipeline) edit(req &ImageEditRequest) ![]EncodedImage {
 	for i := 0; i < edit_req.n; i++ {
 		seed := p.resolve_effective_seed(edit_req.seed, i)
 		p.dit.invalidate_prefix_cache()
-		lat, stats := p.run_denoise_stage(&stages[0], cond, cond_len, uncond, uncond_len, init_lat, seed, QwenPipelineStats{ residency_mode: mode })!
+		lat, stats := p.run_denoise_stage_with_mask(&stages[0], cond, cond_len, uncond, uncond_len,
+			init_lat, mask_lat, seed, QwenPipelineStats{ residency_mode: mode })!
 		mut pixels := p.vae.decode(lat, out_w / p.vae.spatial_factor(), out_h / p.vae.spatial_factor(), out_channels)!
 		if has_mask {
 			for p_idx := 0; p_idx < out_w * out_h; p_idx++ {

@@ -56,7 +56,10 @@ fn exlr8_dec_manifest_variants(root string) []string {
 		if !os.is_dir(base) {
 			continue
 		}
-		entries := os.ls(base) or { continue }
+		entries := os.ls(base) or {
+			eprintln('[loader] WARN: exlr8_dec_manifest_variants ls ${base}: ${err}')
+			continue
+		}
 		for e in entries {
 			if e.starts_with('exlr8-manifest-') {
 				if e.ends_with('.json') {
@@ -87,11 +90,16 @@ pub fn exlr8_manifest_is_exlr8(m &ModelManifest) bool {
 	return false
 }
 
+pub const exlr8_dec_max_cached_headers = 4096
+
 fn exlr8_dec_header(mut s Exlr8DecodeSession, path string) !SafetensorsFile {
 	if path in s.headers {
 		return s.headers[path]
 	}
 	h := open_safetensors_header(path)!
+	if s.headers.len >= exlr8_dec_max_cached_headers {
+		s.headers.clear()
+	}
 	s.headers[path] = h
 	return h
 }
@@ -133,14 +141,28 @@ fn exlr8_dec_vocab_names(df &Exlr8DenseFile) !map[string]string {
 	return vocab_names
 }
 
+pub const exlr8_dec_max_overlays = 4096
+
 fn (mut s Exlr8DecodeSession) exlr8_dec_build_overlays() ! {
+	if s.dense_files.len > exlr8_dec_max_overlays {
+		return error('EXLR8: dense_files count ${s.dense_files.len} exceeds cap ${exlr8_dec_max_overlays}')
+	}
+	if s.expert_idx.len > exlr8_dec_max_overlays {
+		return error('EXLR8: expert_idx count ${s.expert_idx.len} exceeds cap ${exlr8_dec_max_overlays}')
+	}
+	s.dense_overlays.clear()
 	s.dense_overlays = []map[string][]u8{cap: s.dense_files.len}
 	for _ in s.dense_files {
-		s.dense_overlays << map[string][]u8{}
+		if s.dense_overlays.len < exlr8_dec_max_overlays {
+			s.dense_overlays << map[string][]u8{}
+		}
 	}
+	s.expert_overlays.clear()
 	s.expert_overlays = []map[string][]u8{cap: s.expert_idx.len}
 	for _ in s.expert_idx {
-		s.expert_overlays << map[string][]u8{}
+		if s.expert_overlays.len < exlr8_dec_max_overlays {
+			s.expert_overlays << map[string][]u8{}
+		}
 	}
 	if s.manifest_json.qheal.len > 0 {
 		for _, ov in s.manifest_json.qheal {
@@ -707,6 +729,9 @@ fn exlr8_dec_expert_header(mut s Exlr8DecodeSession, idx &Exlr8ExpertIndex, toke
 	h := exlr8_dec_header(mut s, path)!
 	if path !in s.header_validated {
 		exlr8_dec_validate_expert_header(idx, token, is_store, &h)!
+		if s.header_validated.len >= exlr8_dec_max_cached_headers {
+			s.header_validated.clear()
+		}
 		s.header_validated[path] = true
 	}
 	return h

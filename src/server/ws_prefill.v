@@ -114,84 +114,28 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 		sess.write_mu.@lock()
 		sess.closed = true
 		sess.write_mu.unlock()
-		conn.close() or {}
+		conn.close() or {
+			eprintln('[ws_prefill] warn=conn_close_failed err=${err}')
+		}
 	}
 
-	mut frag_buf := []u8{}
-	mut in_frag := false
+	mut ws_state := WsLoopState{}
 	mut last_prompt := ''
 	mut cached_prefix_tokens := 0
 
 	for {
-		elapsed := time.since(sess.started_at)
-		if elapsed >= ws_max_conn_duration {
-			sess.send_error_checked(mut conn, 400, 'websocket_connection_limit_reached', 'WebSocket connection limit reached.', '')
-			sess.write_close_checked(mut conn, 1000)
-			break
-		}
-		rem := ws_max_conn_duration - elapsed
-		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
-		frame := ws_read_frame(mut reader) or {
-			if err.msg().starts_with('protocol_error:') {
-				sess.write_close_checked(mut conn, 1002)
+		wmsg := ws_next_data_message(mut sess, mut reader, mut conn, mut ws_state,
+			'WebSocket connection limit reached.')
+		if wmsg.stop {
+			if wmsg.err_m.len > 0 {
+				sess.send_error_checked(mut conn, 400, 'invalid_input', wmsg.err_m, '')
+			}
+			if wmsg.code > 0 {
+				sess.write_close_checked(mut conn, wmsg.code)
 			}
 			break
 		}
-		match frame.opcode {
-			0x08 {
-				sess.write_close_checked(mut conn, 1000)
-				break
-			}
-			0x09 {
-				sess.write_pong_checked(mut conn, frame.payload)
-				continue
-			}
-			0x0a {
-				continue
-			}
-			0x01, 0x02 {
-				if in_frag {
-					sess.write_close_checked(mut conn, 1002)
-					break
-				}
-				if frame.fin {
-					in_frag = false
-					frag_buf.clear()
-				} else {
-					in_frag = true
-					frag_buf = frame.payload.clone()
-					continue
-				}
-			}
-			0x00 {
-				if !in_frag {
-					sess.write_close_checked(mut conn, 1002)
-					break
-				}
-				if frag_buf.len + frame.payload.len > ws_max_frame_bytes {
-					sess.send_error_checked(mut conn, 400, 'invalid_input', 'Fragmented message exceeds 16 MiB limit.', '')
-					sess.write_close_checked(mut conn, 1009)
-					break
-				}
-				frag_buf << frame.payload
-				if !frame.fin {
-					continue
-				}
-				in_frag = false
-			}
-			else {
-				sess.write_close_checked(mut conn, 1002)
-				break
-			}
-		}
-
-		msg_text := if frame.opcode == 0x00 {
-			s := frag_buf.bytestr()
-			frag_buf.clear()
-			s
-		} else {
-			frame.payload.bytestr()
-		}
+		msg_text := wmsg.text
 
 		req_map := decode_json_object(msg_text) or {
 			sess.send_error_checked(mut conn, 400, 'invalid_json', 'Invalid JSON message.', '')

@@ -618,11 +618,12 @@ fn test_host_kv_page_key_64bit_collision_resistance_contract() {
 	seq_a := u64(0x111111_0000000001)
 	seq_b := u64(0x222222_0000000001)
 
-	// Positive arm: full 64-bit seq_id distinctness is preserved for page_idx == 0 and page_idx == 1.
+	// Positive arm: full-avalanche mix preserves 64-bit seq_id distinctness without returning raw seq_id.
 	ka0 := kv.host_kv_page_key(seq_a, 0)
 	kb0 := kv.host_kv_page_key(seq_b, 0)
-	assert ka0 == seq_a, 'page_idx == 0 must return seq_a verbatim'
-	assert kb0 == seq_b, 'page_idx == 0 must return seq_b verbatim'
+	assert ka0 != seq_a, 'page_idx == 0 must mix seq_a instead of returning raw seq_a'
+	assert kb0 != seq_b, 'page_idx == 0 must mix seq_b instead of returning raw seq_b'
+	assert ka0 == kv.host_kv_page_key(seq_a, 0), 'host_kv_page_key must be deterministic'
 	assert ka0 != kb0, 'distinct top-24-bit seq_ids must not collide at page_idx == 0'
 
 	ka1 := kv.host_kv_page_key(seq_a, 1)

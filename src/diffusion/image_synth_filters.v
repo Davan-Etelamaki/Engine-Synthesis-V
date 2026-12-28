@@ -430,15 +430,24 @@ fn try_lindeberg_gaussian_blur_gpu(data []f32, width int, height int, channels i
 			return none
 		}
 		bytes := u64(data.len) * 4
-		d_src := cuda.malloc_device(bytes) or { return none }
+		d_src := cuda.malloc_device(bytes) or {
+			eprintln('[diffusion] lindeberg_blur malloc d_src (${bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_src)
 		}
-		d_tmp := cuda.malloc_device(bytes) or { return none }
+		d_tmp := cuda.malloc_device(bytes) or {
+			eprintln('[diffusion] lindeberg_blur malloc d_tmp (${bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_tmp)
 		}
-		d_dst := cuda.malloc_device(bytes) or { return none }
+		d_dst := cuda.malloc_device(bytes) or {
+			eprintln('[diffusion] lindeberg_blur malloc d_dst (${bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_dst)
 		}
@@ -626,11 +635,17 @@ fn try_downscale_area_premul_rgba_gpu(pixels []u8, src_w int, src_h int, dst_w i
 		}
 		src_bytes := u64(pixels.len)
 		dst_bytes := u64(dst_w) * u64(dst_h) * 4
-		d_src := cuda.malloc_device(src_bytes) or { return none }
+		d_src := cuda.malloc_device(src_bytes) or {
+			eprintln('[diffusion] downscale_area malloc d_src (${src_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_src)
 		}
-		d_dst := cuda.malloc_device(dst_bytes) or { return none }
+		d_dst := cuda.malloc_device(dst_bytes) or {
+			eprintln('[diffusion] downscale_area malloc d_dst (${dst_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_dst)
 		}
@@ -775,19 +790,31 @@ fn try_geodesic_feather_dist_gpu(mask []f32, guide_rgb []u8, width int, height i
 		dist_bytes := u64(n) * 4
 		guide_bytes := u64(n) * 3 * 4
 		seed_bytes := u64(n)
-		d_a := cuda.malloc_device(dist_bytes) or { return none }
+		d_a := cuda.malloc_device(dist_bytes) or {
+			eprintln('[diffusion] geodesic_dist malloc d_a (${dist_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_a)
 		}
-		d_b := cuda.malloc_device(dist_bytes) or { return none }
+		d_b := cuda.malloc_device(dist_bytes) or {
+			eprintln('[diffusion] geodesic_dist malloc d_b (${dist_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_b)
 		}
-		d_guide := cuda.malloc_device(guide_bytes) or { return none }
+		d_guide := cuda.malloc_device(guide_bytes) or {
+			eprintln('[diffusion] geodesic_dist malloc d_guide (${guide_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_guide)
 		}
-		d_seed := cuda.malloc_device(seed_bytes) or { return none }
+		d_seed := cuda.malloc_device(seed_bytes) or {
+			eprintln('[diffusion] geodesic_dist malloc d_seed (${seed_bytes}) failed: ${err}')
+			return none
+		}
 		defer {
 			cuda.free_device(d_seed)
 		}

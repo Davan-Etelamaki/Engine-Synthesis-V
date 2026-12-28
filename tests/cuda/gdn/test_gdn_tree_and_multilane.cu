@@ -789,13 +789,23 @@ int main(int argc, char** argv) {
         law33::GuardedBuf<int32_t> g_parents(num_nodes), g_slots(1);
         law33::GuardedBuf<half> g_kq(h_qkv.size()), g_ka(h_a.size()), g_kb(h_b.size()), g_ch(conv_n);
         law33::GuardedBuf<half> g_out(out_n), g_out_sab(out_n);
-        g_qkv.upload(h_qkv); g_cw.upload(h_cw); g_cb.upload(h_cb);
-        g_a.upload(h_a); g_b.upload(h_b); g_bconv.upload(h_bconv);
-        g_A.upload(h_A); g_dt.upload(h_dt); g_bssm.upload(h_bssm);
+        g_qkv.upload(h_qkv);
+        g_cw.upload(h_cw);
+        g_cb.upload(h_cb);
+        g_a.upload(h_a);
+        g_b.upload(h_b);
+        g_bconv.upload(h_bconv);
+        g_A.upload(h_A);
+        g_dt.upload(h_dt);
+        g_bssm.upload(h_bssm);
         g_slots.upload(std::vector<int32_t>{0});
         g_parents.upload(std::vector<int32_t>{-1, 0, 1, 2});
-        g_kq.poison_and_verify(1); g_ka.poison_and_verify(2); g_kb.poison_and_verify(3);
-        g_ch.poison_and_verify(4); g_out.poison_and_verify(5); g_out_sab.poison_and_verify(6);
+        g_kq.poison_and_verify(1);
+        g_ka.poison_and_verify(2);
+        g_kb.poison_and_verify(3);
+        g_ch.poison_and_verify(4);
+        g_out.poison_and_verify(5);
+        g_out_sab.poison_and_verify(6);
 
         int rc = es_gdn_tree_verify_strahler_v2(
             g_qkv.cptr(), g_cw.cptr(), g_cb.cptr(), g_bconv.cptr(), g_bssm.cptr(),

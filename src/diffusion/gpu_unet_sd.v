@@ -891,10 +891,10 @@ fn unet_spatial_transformer_gpu_ns(cfg &SdUnetConfig, mut w GpuModelWeights, mut
 	// Query ff.net.0 output dimension dynamically to match checkpoint FF ratio.
 	for bi in 0 .. depth {
 		blk_mark := scope.save_mark()
-		bp := '${prefix}.transformer_blocks.${bi}'
+		bp := unet_tb_pfx(prefix, bi)
 		// Self-attention
-		d_n1 := unet_layernorm_gpu(mut w, mut scope, '${bp}.norm1', d_seq, hw, ch, cfg.norm_eps,
-			stream)!
+		d_n1 := unet_layernorm_gpu(mut w, mut scope, unet_sub_key(bp, 'norm1'), d_seq, hw, ch,
+			cfg.norm_eps, stream)!
 		mut d_o1 := voidptr(unsafe { nil })
 		if tome_ratio > 0.0 && hw >= 2 {
 			d_o1 = gpu_unet_apply_tome_self_attn(cfg, mut w, mut scope, bp, d_n1, hw, ch,
@@ -906,56 +906,54 @@ fn unet_spatial_transformer_gpu_ns(cfg &SdUnetConfig, mut w GpuModelWeights, mut
 			d_v1 := scope.alloc(u64(hw * ch) * 2)!
 			d_a1 := scope.alloc(u64(hw * ch) * 2)!
 			d_o1_full := scope.alloc(u64(hw * ch) * 2)!
-			d2_linear_bf16(mut w, mut scope, '${bp}.attn1.to_q', d_n1, d_q1, hw, ch, ch,
-				unet_loras_for(loras_by_key, '${bp}.attn1.to_q'), stream)!
-			d2_linear_bf16(mut w, mut scope, '${bp}.attn1.to_k', d_n1, d_k1, hw, ch, ch,
-				unet_loras_for(loras_by_key, '${bp}.attn1.to_k'), stream)!
-			d2_linear_bf16(mut w, mut scope, '${bp}.attn1.to_v', d_n1, d_v1, hw, ch, ch,
-				unet_loras_for(loras_by_key, '${bp}.attn1.to_v'), stream)!
+			q1k := unet_sub_key(bp, 'attn1.to_q')
+			k1k := unet_sub_key(bp, 'attn1.to_k')
+			v1k := unet_sub_key(bp, 'attn1.to_v')
+			o1k := unet_sub_key(bp, 'attn1.to_out')
+			d2_linear_bf16(mut w, mut scope, q1k, d_n1, d_q1, hw, ch, ch,
+				unet_loras_for(loras_by_key, q1k), stream)!
+			d2_linear_bf16(mut w, mut scope, k1k, d_n1, d_k1, hw, ch, ch,
+				unet_loras_for(loras_by_key, k1k), stream)!
+			d2_linear_bf16(mut w, mut scope, v1k, d_n1, d_v1, hw, ch, ch,
+				unet_loras_for(loras_by_key, v1k), stream)!
 			if pag_perturb && bi == depth / 2 {
 				d2_check_rc(cuda.memcpy_async(d_a1, d_v1, u64(hw * ch) * 2,
-					cuda.cuda_memcpy_device_to_device, stream), '${bp}.attn1.pag_id')!
+					cuda.cuda_memcpy_device_to_device, stream), 'unet.attn1.pag_id')!
 			} else {
 				d2_check_rc(cuda.diff_gqa_sdpa_bf16(d_q1, d_k1, d_v1, d_a1, hw, hw, num_heads,
-					num_heads, head_dim, 0, sm_scale, stream), '${bp}.attn1.sdpa')!
+					num_heads, head_dim, 0, sm_scale, stream), 'unet.attn1.sdpa')!
 			}
-			d2_linear_bf16(mut w, mut scope, '${bp}.attn1.to_out', d_a1, d_o1_full, hw, ch, ch,
-				unet_loras_for(loras_by_key, '${bp}.attn1.to_out'), stream)!
+			d2_linear_bf16(mut w, mut scope, o1k, d_a1, d_o1_full, hw, ch, ch,
+				unet_loras_for(loras_by_key, o1k), stream)!
 			d_o1 = d_o1_full
 		}
 		d2_check_rc(cuda.diff_add_bias_bf16(d_seq, d_o1, d_seq, hw, ch, 0, 1.0, stream),
-			'${bp}.attn1.res')!
+			'unet.attn1.res')!
 
 		// Cross-attention
-		d_n2 := unet_layernorm_gpu(mut w, mut scope, '${bp}.norm2', d_seq, hw, ch, cfg.norm_eps,
-			stream)!
+		d_n2 := unet_layernorm_gpu(mut w, mut scope, unet_sub_key(bp, 'norm2'), d_seq, hw, ch,
+			cfg.norm_eps, stream)!
 		d_q2 := scope.alloc(u64(hw * ch) * 2)!
 		d_a2 := scope.alloc(u64(hw * ch) * 2)!
 		d_o2 := scope.alloc(u64(hw * ch) * 2)!
-		d2_linear_bf16(mut w, mut scope, '${bp}.attn2.to_q', d_n2, d_q2, hw, ch, ch,
-			unet_loras_for(loras_by_key, '${bp}.attn2.to_q'), stream)!
+		q2k := unet_sub_key(bp, 'attn2.to_q')
+		o2k := unet_sub_key(bp, 'attn2.to_out')
+		d2_linear_bf16(mut w, mut scope, q2k, d_n2, d_q2, hw, ch, ch,
+			unet_loras_for(loras_by_key, q2k), stream)!
 		d_k2, d_v2 := unet_cross_kv_get_or_project_ns(cfg, mut w, mut scope, cross_kv, kv_ns, bp,
 			d_context, ctx_len, ch, loras_by_key, stream)!
 		d2_check_rc(cuda.diff_gqa_sdpa_bf16(d_q2, d_k2, d_v2, d_a2, hw, ctx_len, num_heads,
-			num_heads, head_dim, 0, sm_scale, stream), '${bp}.attn2.sdpa')!
-		d2_linear_bf16(mut w, mut scope, '${bp}.attn2.to_out', d_a2, d_o2, hw, ch, ch,
-			unet_loras_for(loras_by_key, '${bp}.attn2.to_out'), stream)!
+			num_heads, head_dim, 0, sm_scale, stream), 'unet.attn2.sdpa')!
+		d2_linear_bf16(mut w, mut scope, o2k, d_a2, d_o2, hw, ch, ch,
+			unet_loras_for(loras_by_key, o2k), stream)!
 		d2_check_rc(cuda.diff_add_bias_bf16(d_seq, d_o2, d_seq, hw, ch, 0, 1.0, stream),
-			'${bp}.attn2.res')!
+			'unet.attn2.res')!
 
 		// GEGLU feed-forward: first half is value (up), second half is gate (GELU).
-		d_n3 := unet_layernorm_gpu(mut w, mut scope, '${bp}.norm3', d_seq, hw, ch, cfg.norm_eps,
-			stream)!
-		ff1_key := '${bp}.ff.net.0'
-		ff1_out_dim := if l := w.exl3_layers[ff1_key] {
-			l.out_features
-		} else if b := w.dense_tensors['${ff1_key}.weight'] {
-			int(b.shape[0])
-		} else if b := w.dense_tensors[ff1_key] {
-			int(b.shape[0])
-		} else {
-			ch * 8
-		}
+		d_n3 := unet_layernorm_gpu(mut w, mut scope, unet_sub_key(bp, 'norm3'), d_seq, hw, ch,
+			cfg.norm_eps, stream)!
+		ff1_key := unet_sub_key(bp, 'ff.net.0')
+		ff1_out_dim := unet_dense_out_dim(&w, ff1_key, ch * 8)
 		if ff1_out_dim <= 0 || ff1_out_dim % 2 != 0 {
 			return error('gpu_unet_sd: invalid ff1_out_dim=${ff1_out_dim} at ${ff1_key}')
 		}
@@ -966,13 +964,14 @@ fn unet_spatial_transformer_gpu_ns(cfg &SdUnetConfig, mut w GpuModelWeights, mut
 
 		d_act := scope.alloc(checked_mul_u64(checked_mul_u64(u64(hw), u64(ff_dim))!, 2)!)!
 		d2_check_rc(cuda.diff_swiglu_strided_bf16(d_vg, i32(ff1_out_dim), i32(ff_dim), 0, d_act,
-			i32(hw), i32(ff_dim), 1, stream), '${bp}.geglu.act')!
+			i32(hw), i32(ff_dim), 1, stream), 'unet.geglu.act')!
 
 		d_fo := scope.alloc(checked_mul_u64(checked_mul_u64(u64(hw), u64(ch))!, 2)!)!
-		d2_linear_bf16(mut w, mut scope, '${bp}.ff.net.2', d_act, d_fo, hw, ff_dim, ch,
-			unet_loras_for(loras_by_key, '${bp}.ff.net.2'), stream)!
+		ff2_key := unet_sub_key(bp, 'ff.net.2')
+		d2_linear_bf16(mut w, mut scope, ff2_key, d_act, d_fo, hw, ff_dim, ch,
+			unet_loras_for(loras_by_key, ff2_key), stream)!
 		d2_check_rc(cuda.diff_add_bias_bf16(d_seq, d_fo, d_seq, hw, ch, 0, 1.0, stream),
-			'${bp}.ff.res')!
+			'unet.ff.res')!
 		scope.restore_mark(blk_mark)
 	}
 
@@ -1066,7 +1065,7 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 	mut ch_w := hint_w
 	mut cond_ch := 3
 	for ci, st in cn.hint_strides {
-		d_next, oc, nh, nw := unet_conv2d_bf16(mut cw, mut scope, 'cond_embed_convs.${ci}',
+		d_next, oc, nh, nw := unet_conv2d_bf16(mut cw, mut scope, unet_idx_key('cond_embed_convs', ci),
 			d_cond_feat, ch_h, ch_w, st, st, 1, 1, unsafe { nil }, stream)!
 		d_cond_feat = d_next
 		cond_ch = oc
@@ -1074,7 +1073,7 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 		ch_w = nw
 		if ci < cn.hint_strides.len - 1 {
 			d2_check_rc(cuda.diff_act_bf16(d_cond_feat, d_cond_feat, i64(cond_ch * ch_h * ch_w),
-				0, stream), 'cn.cond_embed.silu.${ci}')!
+				0, stream), 'cn.cond_embed.silu')!
 		}
 	}
 	if ch_h != lat_h || ch_w != lat_w {
@@ -1097,16 +1096,17 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 	mut raw_w := [cur_w]
 
 	cn_loras := cn.loras_by_key
+	cn_ns := 'cn:${cn.name}'
 	for li, out_ch in cfg.block_channels {
 		depth := cfg.transformer_depths[li]
 		for ji in 0 .. cfg.layers_per_block {
-			rp := 'down_blocks.${li}.resnets.${ji}'
+			rp := unet_blk_pfx('down_blocks', li, 'resnets', ji)
 			d_h = unet_resnet_gpu(cfg, mut cw, mut scope, rp, d_h, cur_ch, out_ch, cur_h,
 				cur_w, d_t_silu, stream)!
 			cur_ch = out_ch
 			if depth > 0 {
-				ap := 'down_blocks.${li}.attentions.${ji}'
-				d_h = unet_spatial_transformer_gpu_ns(cfg, mut cw, mut scope, 'cn:${cn.name}', ap,
+				ap := unet_blk_pfx('down_blocks', li, 'attentions', ji)
+				d_h = unet_spatial_transformer_gpu_ns(cfg, mut cw, mut scope, cn_ns, ap,
 					d_h, cur_ch, cur_h, cur_w, d_context, ctx_len, depth, cn_loras, cross_kv,
 					false, 0.0, stream)!
 			}
@@ -1117,7 +1117,7 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 		}
 		if li < cfg.block_channels.len - 1 {
 			d_ds, ds_c, ds_h, ds_w := unet_conv2d_bf16(mut cw, mut scope,
-				'down_blocks.${li}.downsample', d_h, cur_h, cur_w, 2, 2, 1, 1, unsafe { nil },
+				unet_stage_key('down_blocks', li, 'downsample'), d_h, cur_h, cur_w, 2, 2, 1, 1, unsafe { nil },
 				stream)!
 			d_h = d_ds
 			cur_ch = ds_c
@@ -1146,7 +1146,7 @@ fn gpu_controlnet_sd_forward_kv(cfg &SdUnetConfig, cn &GpuClassicControlNet, mut
 	// 4. 1x1 zero-convs on every down residual and mid output.
 	mut down_res := []voidptr{cap: raw_down.len}
 	for k in 0 .. raw_down.len {
-		d_z, _, _, _ := unet_conv2d_bf16(mut cw, mut scope, 'down_zero_convs.${k}',
+		d_z, _, _, _ := unet_conv2d_bf16(mut cw, mut scope, unet_idx_key('down_zero_convs', k),
 			raw_down[k], raw_h[k], raw_w[k], 1, 1, 0, 0, unsafe { nil }, stream)!
 		down_res << d_z
 	}
@@ -1309,12 +1309,12 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 	for li, out_ch in cfg.block_channels {
 		depth := cfg.transformer_depths[li]
 		for ji in 0 .. cfg.layers_per_block {
-			rp := 'down_blocks.${li}.resnets.${ji}'
+			rp := unet_blk_pfx('down_blocks', li, 'resnets', ji)
 			d_h = unet_resnet_gpu(cfg, mut w, mut scope, rp, d_h, cur_ch, out_ch, cur_h, cur_w,
 				d_t_silu, stream)!
 			cur_ch = out_ch
 			if depth > 0 {
-				ap := 'down_blocks.${li}.attentions.${ji}'
+				ap := unet_blk_pfx('down_blocks', li, 'attentions', ji)
 				d_h = unet_spatial_transformer_gpu(cfg, mut w, mut scope, ap, d_h, cur_ch,
 					cur_h, cur_w, params.d_context, params.ctx_len, depth, params.loras_by_key,
 					params.cross_kv, false, params.tome_ratio, stream)!
@@ -1326,7 +1326,7 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 		}
 		if li < cfg.block_channels.len - 1 {
 			d_ds, ds_c, ds_h, ds_w := unet_conv2d_bf16(mut w, mut scope,
-				'down_blocks.${li}.downsample', d_h, cur_h, cur_w, 2, 2, 1, 1, unsafe { nil },
+				unet_stage_key('down_blocks', li, 'downsample'), d_h, cur_h, cur_w, 2, 2, 1, 1, unsafe { nil },
 				stream)!
 			d_h = d_ds
 			cur_ch = ds_c
@@ -1367,7 +1367,7 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 					continue
 				}
 				d2_check_rc(cuda.diff_add_bias_bf16(down_res[k], cn_results[ui].down_res[k],
-					down_res[k], 1, elems, 0, eff, stream), 'unet.cn.down.${k}')!
+					down_res[k], 1, elems, 0, eff, stream), 'unet.cn.down')!
 			}
 		}
 		mid_elems := cur_ch * cur_h * cur_w
@@ -1416,7 +1416,7 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 				s_gain := if ui == 0 { eff_sb.s1 } else { eff_sb.s2 }
 				d2_check_rc(cuda.diff_spectral_balance_bf16(d_h, d_cat, i32(cur_ch), d_skip,
 					unsafe { voidptr(u64(d_cat) + bytes_h) }, i32(sk_ch), i32(cur_h), i32(cur_w),
-					b_gain, s_gain, stream), 'unet.sb.gpu(${ui})')!
+					b_gain, s_gain, stream), 'unet.sb.gpu')!
 			} else {
 				d2_check_rc(cuda.memcpy_async(d_cat, d_h, bytes_h,
 					cuda.cuda_memcpy_device_to_device, stream), 'unet.skip.h')!
@@ -1424,12 +1424,12 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 					bytes_sk, cuda.cuda_memcpy_device_to_device, stream), 'unet.skip.s')!
 			}
 
-			rp := 'up_blocks.${ui}.resnets.${ji}'
+			rp := unet_blk_pfx('up_blocks', ui, 'resnets', ji)
 			d_h = unet_resnet_gpu(cfg, mut w, mut scope, rp, d_cat, cur_ch + sk_ch, out_ch,
 				cur_h, cur_w, d_t_silu, stream)!
 			cur_ch = out_ch
 			if depth > 0 {
-				ap := 'up_blocks.${ui}.attentions.${ji}'
+				ap := unet_blk_pfx('up_blocks', ui, 'attentions', ji)
 				d_h = unet_spatial_transformer_gpu(cfg, mut w, mut scope, ap, d_h, cur_ch,
 					cur_h, cur_w, params.d_context, params.ctx_len, depth, params.loras_by_key,
 					params.cross_kv, false, params.tome_ratio, stream)!
@@ -1445,9 +1445,9 @@ fn unet_sd_forward_core(cfg &SdUnetConfig, mut w GpuModelWeights, mut scope GpuB
 				return error('gpu_unet_sd_forward: skip underflow before up.${ui}')
 			}
 			d_al, al_h, al_w := maybe_crop_upsample_bf16_gpu(mut scope, d_up, 1, cur_ch, up_h,
-				up_w, down_h.last(), down_w.last(), stream, 'gpu_unet_sd.up.${ui}')!
+				up_w, down_h.last(), down_w.last(), stream, 'gpu_unet_sd.up')!
 			d_uc, uc_c, uc_h, uc_w := unet_conv2d_bf16(mut w, mut scope,
-				'up_blocks.${ui}.upsample', d_al, al_h, al_w, 1, 1, 1, 1, unsafe { nil },
+				unet_stage_key('up_blocks', ui, 'upsample'), d_al, al_h, al_w, 1, 1, 1, 1, unsafe { nil },
 				stream)!
 			d_h = d_uc
 			cur_ch = uc_c

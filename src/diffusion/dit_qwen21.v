@@ -642,13 +642,16 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 		}
 	}
 
-	mut k_layers := [][]f32{cap: d.cfg.num_layers}
-	mut v_layers := [][]f32{cap: d.cfg.num_layers}
-	mut states := [][]f32{cap: d.cfg.num_layers}
+	mut k_layers := [][]f32{len: d.cfg.num_layers, init: []f32{len: cond_len * h}}
+	mut v_layers := [][]f32{len: d.cfg.num_layers, init: []f32{len: cond_len * h}}
+	mut states := [][]f32{len: d.cfg.num_layers, init: []f32{len: cond_len * h}}
+	mut attn_out := []f32{len: cond_len * h}
+	mut scores := []f64{len: cond_len}
+	mut act := []f32{len: cond_len * d.cfg.intermediate_size}
+	q_keys, k_keys, v_keys, o_keys, g_keys, p_keys, m_keys := dit_build_block_lora_keys(d.cfg.num_layers)
 
 	for l, blk in d.weights.blocks {
-		states << txt.clone()
-		prefix := 'transformer_blocks.${l}'
+		copy(mut states[l], txt)
 		mut normed := if is_v21 {
 			dit_layernorm_f32(txt, cond_len, h, blk.pre_norm_eps)
 		} else {
@@ -662,9 +665,9 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 				}
 			}
 		}
-		mut q := dit_linear_lora_f32(d, '${prefix}.attn.to_q', normed, blk.to_q, cond_len, h, h)!
-		mut k := dit_linear_lora_f32(d, '${prefix}.attn.to_k', normed, blk.to_k, cond_len, h, h)!
-		v := dit_linear_lora_f32(d, '${prefix}.attn.to_v', normed, blk.to_v, cond_len, h, h)!
+		mut q := dit_linear_lora_f32(d, q_keys[l], normed, blk.to_q, cond_len, h, h)!
+		mut k := dit_linear_lora_f32(d, k_keys[l], normed, blk.to_k, cond_len, h, h)!
+		v := dit_linear_lora_f32(d, v_keys[l], normed, blk.to_v, cond_len, h, h)!
 		dit_qk_rmsnorm_f32(mut q, blk.norm_q, cond_len, n_h, hd, d.cfg.eps)
 		dit_qk_rmsnorm_f32(mut k, blk.norm_k, cond_len, n_h, hd, d.cfg.eps)
 		if is_v21 {
@@ -676,12 +679,10 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 			dit_apply_3d_rope_f32(mut q, txt_pos, n_h, hd, d.cfg.axes_dims_rope, d.cfg.rope_theta)
 			dit_apply_3d_rope_f32(mut k, txt_pos, n_h, hd, d.cfg.axes_dims_rope, d.cfg.rope_theta)
 		}
-		k_layers << k.clone()
-		v_layers << v.clone()
+		copy(mut k_layers[l], k)
+		copy(mut v_layers[l], v)
 
 		// Causal prefix self-attention (independent of noisy image tokens & sigma).
-		mut attn_out := []f32{len: cond_len * h}
-		mut scores := []f64{len: cond_len}
 		for qi := 0; qi < cond_len; qi++ {
 			for qh := 0; qh < n_h; qh++ {
 				q_off := qi * h + qh * hd
@@ -713,7 +714,7 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 				}
 			}
 		}
-		o := dit_linear_lora_f32(d, '${prefix}.attn.to_out.0', attn_out, blk.to_out, cond_len, h, h)!
+		o := dit_linear_lora_f32(d, o_keys[l], attn_out, blk.to_out, cond_len, h, h)!
 		if p_gate1.len == h {
 			for r := 0; r < cond_len; r++ {
 				off := r * h
@@ -739,13 +740,12 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 				}
 			}
 		}
-		g := dit_linear_lora_f32(d, '${prefix}.img_mlp.gate_layer', n2, blk.mlp_gate, cond_len, h, d.cfg.intermediate_size)!
-		p := dit_linear_lora_f32(d, '${prefix}.img_mlp.proj', n2, blk.mlp_proj, cond_len, h, d.cfg.intermediate_size)!
-		mut act := []f32{len: g.len}
+		g := dit_linear_lora_f32(d, g_keys[l], n2, blk.mlp_gate, cond_len, h, d.cfg.intermediate_size)!
+		p := dit_linear_lora_f32(d, p_keys[l], n2, blk.mlp_proj, cond_len, h, d.cfg.intermediate_size)!
 		for i := 0; i < g.len; i++ {
 			act[i] = f32(qwen_silu_f64(f64(g[i])) * f64(p[i]))
 		}
-		mo := dit_linear_lora_f32(d, '${prefix}.img_mlp.out', act, blk.mlp_out, cond_len, d.cfg.intermediate_size, h)!
+		mo := dit_linear_lora_f32(d, m_keys[l], act, blk.mlp_out, cond_len, d.cfg.intermediate_size, h)!
 		if p_gate2.len == h {
 			for r := 0; r < cond_len; r++ {
 				off := r * h
@@ -770,6 +770,27 @@ fn dit_build_prefix_cache(d &Qwen21Dit, cond []f32, cond_len int) !QwenPrefixKvC
 		v_prefix:   v_layers
 		txt_states: states
 	}
+}
+
+fn dit_build_block_lora_keys(num_layers int) ([]string, []string, []string, []string, []string, []string, []string) {
+	mut qk := []string{len: num_layers}
+	mut kk := []string{len: num_layers}
+	mut vk := []string{len: num_layers}
+	mut ok := []string{len: num_layers}
+	mut gk := []string{len: num_layers}
+	mut pk := []string{len: num_layers}
+	mut mk := []string{len: num_layers}
+	for l := 0; l < num_layers; l++ {
+		prefix := 'transformer_blocks.${l}'
+		qk[l] = '${prefix}.attn.to_q'
+		kk[l] = '${prefix}.attn.to_k'
+		vk[l] = '${prefix}.attn.to_v'
+		ok[l] = '${prefix}.attn.to_out.0'
+		gk[l] = '${prefix}.img_mlp.gate_layer'
+		pk[l] = '${prefix}.img_mlp.proj'
+		mk[l] = '${prefix}.img_mlp.out'
+	}
+	return qk, kk, vk, ok, gk, pk, mk
 }
 
 fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, sigma f32, width int, height int, controls [][]f32, control_weights []f32) ![]f32 {
@@ -825,8 +846,12 @@ fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, 
 	gate2 := if is_v21 { v21_gate2 } else { mods[3 * h..4 * h] }
 
 	use_ctrl_w := controls.len > 0 && control_weights.len == controls.len
+	kv_total := cond_len + img_len
+	mut attn_out := []f32{len: img_len * h}
+	mut scores := []f64{len: kv_total}
+	mut act := []f32{len: img_len * d.cfg.intermediate_size}
+	q_keys, k_keys, v_keys, o_keys, g_keys, p_keys, m_keys := dit_build_block_lora_keys(d.cfg.num_layers)
 	for l, blk in d.weights.blocks {
-		prefix := 'transformer_blocks.${l}'
 		mut n1 := if is_v21 {
 			dit_layernorm_f32(x, img_len, h, blk.pre_norm_eps)
 		} else {
@@ -842,9 +867,9 @@ fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, 
 				}
 			}
 		}
-		mut q := dit_linear_lora_f32(d, '${prefix}.attn.to_q', n1, blk.to_q, img_len, h, h)!
-		mut k := dit_linear_lora_f32(d, '${prefix}.attn.to_k', n1, blk.to_k, img_len, h, h)!
-		v := dit_linear_lora_f32(d, '${prefix}.attn.to_v', n1, blk.to_v, img_len, h, h)!
+		mut q := dit_linear_lora_f32(d, q_keys[l], n1, blk.to_q, img_len, h, h)!
+		mut k := dit_linear_lora_f32(d, k_keys[l], n1, blk.to_k, img_len, h, h)!
+		v := dit_linear_lora_f32(d, v_keys[l], n1, blk.to_v, img_len, h, h)!
 		dit_qk_rmsnorm_f32(mut q, blk.norm_q, img_len, n_h, hd, d.cfg.eps)
 		dit_qk_rmsnorm_f32(mut k, blk.norm_k, img_len, n_h, hd, d.cfg.eps)
 		if is_v21 {
@@ -859,9 +884,6 @@ fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, 
 
 		kp := cache.k_prefix[l]
 		vp := cache.v_prefix[l]
-		kv_total := cond_len + img_len
-		mut attn_out := []f32{len: img_len * h}
-		mut scores := []f64{len: kv_total}
 		for qi := 0; qi < img_len; qi++ {
 			for qh := 0; qh < n_h; qh++ {
 				q_off := qi * h + qh * hd
@@ -905,7 +927,7 @@ fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, 
 				}
 			}
 		}
-		ao := dit_linear_lora_f32(d, '${prefix}.attn.to_out.0', attn_out, blk.to_out, img_len, h, h)!
+		ao := dit_linear_lora_f32(d, o_keys[l], attn_out, blk.to_out, img_len, h, h)!
 		for r := 0; r < img_len; r++ {
 			off := r * h
 			for j := 0; j < h; j++ {
@@ -925,13 +947,12 @@ fn dit_forward_with_cache(d &Qwen21Dit, cache &QwenPrefixKvCache, latent []f32, 
 				}
 			}
 		}
-		g := dit_linear_lora_f32(d, '${prefix}.img_mlp.gate_layer', n2, blk.mlp_gate, img_len, h, d.cfg.intermediate_size)!
-		p := dit_linear_lora_f32(d, '${prefix}.img_mlp.proj', n2, blk.mlp_proj, img_len, h, d.cfg.intermediate_size)!
-		mut act := []f32{len: g.len}
+		g := dit_linear_lora_f32(d, g_keys[l], n2, blk.mlp_gate, img_len, h, d.cfg.intermediate_size)!
+		p := dit_linear_lora_f32(d, p_keys[l], n2, blk.mlp_proj, img_len, h, d.cfg.intermediate_size)!
 		for i := 0; i < g.len; i++ {
 			act[i] = f32(qwen_silu_f64(f64(g[i])) * f64(p[i]))
 		}
-		mo := dit_linear_lora_f32(d, '${prefix}.img_mlp.out', act, blk.mlp_out, img_len, d.cfg.intermediate_size, h)!
+		mo := dit_linear_lora_f32(d, m_keys[l], act, blk.mlp_out, img_len, d.cfg.intermediate_size, h)!
 		for r := 0; r < img_len; r++ {
 			off := r * h
 			for j := 0; j < h; j++ {

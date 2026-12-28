@@ -1,6 +1,7 @@
 // Scope: Common cast/mapped/L2-persist helpers, EmbeddingGemma2, and fused RMSNorm/RoPE CUDA proofs.
 // Targets: es_cast_*, es_host_mapped_*, es_l2_persist_*, es_eg2_*, es_rmsnorm_*, es_rope_*.
 // Invariants: max_abs/rel_l2 vs CPU ref, Law 33 NaN poison + OOB canary + sabotage, CUDA-event roofline.
+#include "common/es_stack_limit.cuh"
 #include "test_common.cuh"
 #include "exl3_ref.cuh"
 #include <algorithm>
@@ -11,6 +12,9 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <vector>
 
 namespace {
@@ -167,6 +171,78 @@ void run_common_host_mapped_test(const TestArgs& args, int& fails) {
 
     report_case("common_host_alloc_mapped_roundtrip", pass, e.max_abs, e.rel_l2, us,
                 (double)n * (sizeof(half) + sizeof(float)), 0.0, fails);
+
+    // Query MemAvailable (invalid-arg + live positive check on Linux)
+    uint64_t avail_bytes = 0;
+    bool q_inv = (es_host_query_mem_available(nullptr) == ES_ERR_INVALID_ARG);
+    es_status_t q_st = es_host_query_mem_available(&avail_bytes);
+#if defined(__linux__)
+    bool q_pos = (q_st == ES_OK) && (avail_bytes > 0ULL);
+#else
+    bool q_pos = (q_st == ES_ERR_UNSUPPORTED);
+#endif
+    report_case("common_host_query_mem_available", q_inv && q_pos,
+                q_pos ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+
+#if defined(__linux__)
+    // 2 MiB-aligned positive + invalid-arg round-trip for chunked register/unregister and UVA embed.
+    constexpr uint64_t kAlign2M = 2ULL * 1024ULL * 1024ULL;
+    const size_t raw_sz = (size_t)(kAlign2M + kAlign2M);
+    void* raw = mmap(nullptr, raw_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    bool mmap_ok = (raw != MAP_FAILED);
+    bool reg_ok = false;
+    bool uva_ok = false;
+    if (mmap_ok) {
+        const uintptr_t raw_base = reinterpret_cast<uintptr_t>(raw);
+        const uintptr_t aligned_base = (raw_base + (kAlign2M - 1ULL)) & ~(kAlign2M - 1ULL);
+        void* aligned_ptr = reinterpret_cast<void*>(aligned_base);
+        void* unaligned_ptr = static_cast<uint8_t*>(aligned_ptr) + 4096;
+
+        uint64_t chunks = 0;
+        bool reg_inv = (es_host_register_chunked(nullptr, kAlign2M, cudaHostRegisterMapped, &chunks) == ES_ERR_INVALID_ARG) &&
+                       (es_host_register_chunked(aligned_ptr, 0, cudaHostRegisterMapped, &chunks) == ES_ERR_INVALID_ARG) &&
+                       (es_host_register_chunked(unaligned_ptr, 4096, cudaHostRegisterMapped, &chunks) == ES_ERR_INVALID_ARG) &&
+                       (es_host_unregister_chunked(unaligned_ptr) == ES_ERR_INVALID_ARG);
+        es_status_t st_reg = es_host_register_chunked(aligned_ptr, kAlign2M, cudaHostRegisterDefault, &chunks);
+        const uint64_t reg_chunks = chunks;
+        uint64_t dup_chunks = 99ULL;
+        es_status_t st_dup = es_host_register_chunked(aligned_ptr, kAlign2M, cudaHostRegisterDefault, &dup_chunks);
+        es_status_t st_unreg = es_host_unregister_chunked(aligned_ptr);
+        es_status_t st_unreg_null = es_host_unregister_chunked(nullptr);
+        reg_ok = reg_inv && (st_reg == ES_OK) && (reg_chunks == 1ULL) &&
+                 (st_dup == ES_ERR_INVALID_ARG) && (dup_chunks == 0ULL) &&
+                 (st_unreg == ES_OK) && (st_unreg_null == ES_OK);
+
+        void* uva_dev = nullptr;
+        bool uva_inv = (es_host_register_embed_uva(aligned_ptr, kAlign2M, nullptr) == ES_ERR_INVALID_ARG) &&
+                       (es_host_register_embed_uva(unaligned_ptr, 4096, &uva_dev) == ES_ERR_INVALID_ARG);
+        es_status_t st_uva = es_host_register_embed_uva(aligned_ptr, kAlign2M, &uva_dev);
+        es_status_t st_uva_unreg = (st_uva == ES_OK) ? es_host_unregister_chunked(aligned_ptr) : ES_ERR_CUDA;
+        uva_ok = uva_inv && (st_uva == ES_OK) && (uva_dev != nullptr) && (st_uva_unreg == ES_OK);
+
+        (void)munmap(raw, raw_sz);
+    }
+    report_case("common_host_register_chunked_2mib", mmap_ok && reg_ok,
+                (mmap_ok && reg_ok) ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+    report_case("common_host_register_embed_uva_2mib", mmap_ok && uva_ok,
+                (mmap_ok && uva_ok) ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+#endif
+
+    // A2-K4: static CUDA stack limit sizing helper (align_up(max(32, v), 32), bounded cap).
+    size_t sl_min = 0;
+    size_t sl_round = 0;
+    size_t sl_over = 99;
+    size_t sl_applied = 0;
+    bool sl_ok = es_internal::es_compute_stack_limit_bytes(0u, &sl_min) && (sl_min == 32u) &&
+                 es_internal::es_compute_stack_limit_bytes(33u, &sl_round) && (sl_round == 64u) &&
+                 !es_internal::es_compute_stack_limit_bytes(es_internal::kEsMaxStackLimitBytes + 1u, &sl_over) &&
+                 (sl_over == 0u) &&
+                 !es_internal::es_compute_stack_limit_bytes(SIZE_MAX, &sl_over) &&
+                 (es_internal::es_ensure_cuda_stack_limit(64u, &sl_applied) == ES_OK) &&
+                 (sl_applied >= 64u) &&
+                 (es_internal::es_ensure_cuda_stack_limit(es_internal::kEsMaxStackLimitBytes + 1u, &sl_applied) == ES_ERR_INVALID_ARG);
+    report_case("common_stack_limit_sizing_a2k4", sl_ok,
+                sl_ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 }
 
 void run_common_l2_persist_test(int& fails) {

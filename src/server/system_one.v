@@ -6,6 +6,7 @@ import json2
 import math
 import net.http
 import strings
+import sync
 import time
 import tokenizer
 
@@ -1180,31 +1181,34 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		mut results := []S1QuestionEvalResult{len: questions.len}
 		// Evaluate question 0 first so RadixTree caches the shared `state` prefix.
 		results[0] = h.eval_s1_question(state, &questions[0])
-		// Bounded parallel fan-out matching openai_decisions.v: cap at min(max_batch_size, 32).
+		// Bounded worker pool matching openai_decisions.v: spawn at most min(max_batch_size, 32) workers once.
 		if questions.len > 1 {
 			mut batch_cap := cfg.max_batch_size
 			if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
 				batch_cap = oai_dec_max_parallel
 			}
-			mut start_idx := 1
-			for start_idx < questions.len {
-				mut end_idx := start_idx + batch_cap
-				if end_idx > questions.len {
-					end_idx = questions.len
-				}
-				mut threads := []thread S1QuestionEvalResult{cap: end_idx - start_idx}
-				for i := start_idx; i < end_idx; i++ {
-					q_item := questions[i]
-					mut h_ptr := &h
-					threads << spawn fn [mut h_ptr, state, q_item] () S1QuestionEvalResult {
-						return h_ptr.eval_s1_question(state, &q_item)
-					}()
-				}
-				for offset, th in threads {
-					results[start_idx + offset] = th.wait()
-				}
-				start_idx = end_idx
+			rem := questions.len - 1
+			n_workers := if rem < batch_cap { rem } else { batch_cap }
+			jobs := chan int{cap: rem}
+			for i := 1; i < questions.len; i++ {
+				jobs <- i
 			}
+			jobs.close()
+			mut wg := sync.new_waitgroup()
+			wg.add(n_workers)
+			mut h_ptr := &h
+			for _ in 0 .. n_workers {
+				spawn fn [mut h_ptr, state, questions] (job_ch chan int, mut out_arr []S1QuestionEvalResult, mut w &sync.WaitGroup) {
+					defer {
+						w.done()
+					}
+					for {
+						idx := <-job_ch or { break }
+						out_arr[idx] = h_ptr.eval_s1_question(state, &questions[idx])
+					}
+				}(jobs, mut results, mut wg)
+			}
+			wg.wait()
 		}
 		mut total_in := 0
 		mut ans_sb := strings.new_builder(256)

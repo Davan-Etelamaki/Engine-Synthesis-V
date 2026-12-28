@@ -388,7 +388,7 @@ fn dst_drain_and_assert_baseline(seed u64, fx &DstFixture) {
 	assert fx.sched.gdn_milestones.id_to_slot.len == fx.base_ring, '[${ctx}] GDN ring milestone leak after drain: ring=${fx.sched.gdn_milestones.id_to_slot.len} baseline=${fx.base_ring}'
 }
 
-fn dst_run_seed(seed u64, steps int, pool_pages int, max_batch int, milestone_slots int, with_faults bool) {
+fn dst_run_seed(seed u64, steps int, pool_pages int, max_batch int, milestone_slots int, with_faults bool) int {
 	page_size := 16
 	mut fx := dst_new_fixture('s_${seed}', pool_pages, page_size, max_batch, milestone_slots, true)
 	defer {
@@ -470,6 +470,7 @@ fn dst_run_seed(seed u64, steps int, pool_pages int, max_batch int, milestone_sl
 		dst_assert_invariants(seed, step, op, fx)
 	}
 	dst_drain_and_assert_baseline(seed, fx)
+	return steps
 }
 
 fn test_scheduler_dst_multi_seed_invariants() {
@@ -481,20 +482,24 @@ fn test_scheduler_dst_multi_seed_invariants() {
 		u64(0x0bad1dea),
 		u64(0x42424242),
 	]
+	mut total_steps := 0
 	for i, seed in seeds {
 		with_faults := i % 2 == 1
 		pool_pages := if i % 3 == 0 { 10 } else { 14 }
 		max_batch := if i % 2 == 0 { 4 } else { 3 }
 		milestone_slots := if i % 3 == 0 { 3 } else { 5 }
-		dst_run_seed(seed, 160, pool_pages, max_batch, milestone_slots, with_faults)
+		total_steps += dst_run_seed(seed, 160, pool_pages, max_batch, milestone_slots, with_faults)
 	}
+	assert total_steps == seeds.len * 160
 }
 
 fn test_scheduler_dst_tight_pressure_and_disk_evict_storms() {
 	seeds := [u64(0x99887766), u64(0x11223344)]
+	mut total_steps := 0
 	for seed in seeds {
-		dst_run_seed(seed, 140, 8, 3, 2, true)
+		total_steps += dst_run_seed(seed, 140, 8, 3, 2, true)
 	}
+	assert total_steps == seeds.len * 140
 }
 
 fn test_scheduler_dst_replaced_ckpt_evicts_previous_slab() {

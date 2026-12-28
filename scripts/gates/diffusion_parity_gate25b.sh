@@ -3,6 +3,7 @@
 # differential parity test verification and self-test suite.
 # Sourced by scripts/gates/diffusion_parity_gates.sh (pure bash/awk/grep).
 
+set -o pipefail
 check_gate_25b_diffusion_gpu_cpu_parity() {
     local root="$1"
     local diff_dir="${root}/src/diffusion"

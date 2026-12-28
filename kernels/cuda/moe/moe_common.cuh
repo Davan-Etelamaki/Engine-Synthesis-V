@@ -3,6 +3,8 @@
 #include "gemv/gemv_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include "common/es_pdl.cuh"
+#include "moe_workspace_lifecycle.cuh"
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 
@@ -636,7 +638,7 @@ __device__ __forceinline__ void moe_down_shfl_step(
 }
 
 __device__ __forceinline__ void moe_finalize_svh_warp(
-    const float sh_red[8][128],
+    const float sh_red[8][132],
     const half* __restrict__ svh,
     int32_t n0,
     int32_t lane,
@@ -803,6 +805,118 @@ struct MoeRuntimeWorkspace {
     void** d_ptr_x = nullptr;
     void** d_ptr_gate = nullptr;
     void** d_ptr_up = nullptr;
+    std::atomic<bool> pinned_by_graph{false};
+    es_internal::EsRetiredBuf** dev_retired = nullptr;
+    std::mutex* dev_retired_mu = nullptr;
+    int owner_dev = 0;
+
+    void retire_or_free(void* p) {
+        if (!p) return;
+        const bool must_retire =
+            pinned_by_graph.load(std::memory_order_acquire) ||
+            (es_internal::es_dev_active_captured_graphs(owner_dev) > 0);
+        if (must_retire) {
+            if (!dev_retired || !dev_retired_mu) {
+                fprintf(stderr,
+                        "[moe_ws] retire_or_free: missing retired list/mutex on dev=%d; leaking ptr safely rather than UAF\n",
+                        owner_dev);
+                return;
+            }
+            std::lock_guard<std::mutex> lock(*dev_retired_mu);
+            es_internal::moe_retire_or_free_ptr(p, owner_dev, dev_retired, true);
+        } else {
+            es_internal::moe_retire_or_free_ptr(p, owner_dev, nullptr, false);
+        }
+    }
+
+    void destroy(int dev, es_internal::EsRetiredBuf** retired_head, bool must_retire) {
+        auto rf = [&](auto*& p) {
+            if (p) {
+                es_internal::moe_retire_or_free_ptr(p, dev, retired_head, must_retire);
+                p = nullptr;
+            }
+        };
+        rf(counts);
+        rf(offsets);
+        rf(write_pos);
+        rf(d_num_tiles);
+        rf(dec_sorted_pairs);
+        rf(dec_tile_eid);
+        rf(dec_tile_start);
+        rf(dec_tile_len);
+        rf(prefill_sorted_pairs);
+        rf(prefill_tile_eid);
+        rf(prefill_tile_start);
+        rf(prefill_tile_len);
+        rf(dec_out_f32);
+        rf(prefill_out_f32);
+        rf(decode_det_partials);
+        rf(dec_prefill_det_partials);
+        rf(prefill_grow_det_partials);
+        rf(cublas_x_buf);
+        rf(cublas_inter_buf);
+        rf(cublas_x_fp8_buf);
+        rf(cublas_x_up_f16_buf);
+        rf(d_batch_eids);
+        rf(d_batch_pair_off);
+        rf(d_batch_loc_off);
+        rf(d_batch_counts);
+        rf(d_fp8_scales);
+        rf(d_ptr_w);
+        rf(d_ptr_x);
+        rf(d_ptr_gate);
+        rf(d_ptr_up);
+        sorted_pairs = nullptr;
+        tile_eid = nullptr;
+        tile_start = nullptr;
+        tile_len = nullptr;
+        cap_pairs = 0;
+        dec_cap_pairs = 0;
+        prefill_cap_pairs = 0;
+        out_f32 = nullptr;
+        cap_out_f32 = 0;
+        dec_cap_out_f32 = 0;
+        prefill_cap_out_f32 = 0;
+        cap_decode_det_partials = 0;
+        prefill_det_partials = nullptr;
+        cap_prefill_det_partials = 0;
+        dec_cap_prefill_det_partials = 0;
+        prefill_cap_grow_det_partials = 0;
+        cap_cublas_x = 0;
+        cap_cublas_inter = 0;
+        cap_cublas_x_fp8 = 0;
+        cap_cublas_x_up_f16 = 0;
+        pinned_by_graph.store(false, std::memory_order_release);
+        dev_retired = nullptr;
+        dev_retired_mu = nullptr;
+        owner_dev = 0;
+    }
+
+    static cudaError_t check_not_capturing(const char* op, cudaStream_t s) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        cudaError_t cap_err = cudaStreamIsCapturing(s, &cap_status);
+        if (cap_err != cudaSuccess) {
+            fprintf(stderr, "[moe_ws] %s: cudaStreamIsCapturing failed: %s\n",
+                    op, cudaGetErrorString(cap_err));
+            return cap_err;
+        }
+        if (cap_status != cudaStreamCaptureStatusNone) {
+            fprintf(stderr, "[moe_ws] %s: refusing workspace alloc/sync during stream capture\n", op);
+            return cudaErrorStreamCaptureUnsupported;
+        }
+        return cudaSuccess;
+    }
+
+    static cudaError_t sync_stream_before_free(const char* op, cudaStream_t s) {
+        cudaError_t cap_err = check_not_capturing(op, s);
+        if (cap_err != cudaSuccess) return cap_err;
+        cudaError_t sync_err = cudaStreamSynchronize(s);
+        if (sync_err != cudaSuccess) {
+            fprintf(stderr, "[moe_ws] %s: cudaStreamSynchronize failed: %s\n",
+                    op, cudaGetErrorString(sync_err));
+        }
+        return sync_err;
+    }
 
     cudaError_t ensure_fp8_batch(
         size_t need_x_f16_halfs,
@@ -813,6 +927,17 @@ struct MoeRuntimeWorkspace {
     {
         cudaError_t err = ensure_cublas_batch(need_x_f16_halfs, need_inter_halfs, s);
         if (err != cudaSuccess) return err;
+        const bool grow_fp8 = (need_x_fp8_bytes > cap_cublas_x_fp8 || !cublas_x_fp8_buf);
+        const bool grow_up = (need_x_up_f16_halfs > 0 &&
+                              (need_x_up_f16_halfs > cap_cublas_x_up_f16 || !cublas_x_up_f16_buf));
+        if (!d_batch_counts || grow_fp8 || grow_up) {
+            err = check_not_capturing("ensure_fp8_batch", s);
+            if (err != cudaSuccess) return err;
+        }
+        size_t up_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz(need_x_up_f16_halfs, sizeof(half), &up_bytes)) {
+            return cudaErrorMemoryAllocation;
+        }
         int32_t* new_counts = nullptr;
         uint32_t* new_scales = nullptr;
         uint8_t* new_fp8 = nullptr;
@@ -829,31 +954,29 @@ struct MoeRuntimeWorkspace {
             err = cudaMalloc(&new_scales, 8 * sizeof(uint32_t));
             if (err != cudaSuccess) { rollback(); return err; }
         }
-        const bool grow_fp8 = (need_x_fp8_bytes > cap_cublas_x_fp8 || !cublas_x_fp8_buf);
         if (grow_fp8) {
             err = cudaMalloc(&new_fp8, need_x_fp8_bytes);
             if (err != cudaSuccess) { rollback(); return err; }
         }
-        const bool grow_up = (need_x_up_f16_halfs > 0 &&
-                              (need_x_up_f16_halfs > cap_cublas_x_up_f16 || !cublas_x_up_f16_buf));
         if (grow_up) {
-            err = cudaMalloc(&new_up, need_x_up_f16_halfs * sizeof(half));
+            err = cudaMalloc(&new_up, up_bytes);
             if (err != cudaSuccess) { rollback(); return err; }
         }
         if ((grow_fp8 && cublas_x_fp8_buf) || (grow_up && cublas_x_up_f16_buf)) {
-            (void)cudaStreamSynchronize(s);
+            err = sync_stream_before_free("ensure_fp8_batch", s);
+            if (err != cudaSuccess) { rollback(); return err; }
         }
         if (new_counts) {
             d_batch_counts = new_counts;
             d_fp8_scales = new_scales;
         }
         if (grow_fp8) {
-            if (cublas_x_fp8_buf) (void)cudaFree(cublas_x_fp8_buf);
+            retire_or_free(cublas_x_fp8_buf);
             cublas_x_fp8_buf = new_fp8;
             cap_cublas_x_fp8 = need_x_fp8_bytes;
         }
         if (grow_up) {
-            if (cublas_x_up_f16_buf) (void)cudaFree(cublas_x_up_f16_buf);
+            retire_or_free(cublas_x_up_f16_buf);
             cublas_x_up_f16_buf = new_up;
             cap_cublas_x_up_f16 = need_x_up_f16_halfs;
         }
@@ -861,11 +984,8 @@ struct MoeRuntimeWorkspace {
     }
 
     cudaError_t ensure_cublas_batch(size_t need_x_halfs, size_t need_inter_halfs, cudaStream_t s) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return cudaErrorStreamCaptureUnsupported;
-        }
+        cudaError_t err = check_not_capturing("ensure_cublas_batch", s);
+        if (err != cudaSuccess) return err;
         int32_t* new_eids = nullptr;
         int32_t* new_pair_off = nullptr;
         int32_t* new_loc_off = nullptr;
@@ -886,7 +1006,6 @@ struct MoeRuntimeWorkspace {
             if (new_x) (void)cudaFree(new_x);
             if (new_inter) (void)cudaFree(new_inter);
         };
-        cudaError_t err = cudaSuccess;
         if (!d_batch_eids) {
             if ((err = cudaMalloc(&new_eids, MOE_MAX_EXPERTS * sizeof(int32_t))) != cudaSuccess ||
                 (err = cudaMalloc(&new_pair_off, MOE_MAX_EXPERTS * sizeof(int32_t))) != cudaSuccess ||
@@ -899,18 +1018,25 @@ struct MoeRuntimeWorkspace {
                 return err;
             }
         }
+        size_t x_bytes = 0, inter_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz(need_x_halfs, sizeof(half), &x_bytes) ||
+            !es_internal::moe_checked_mul_sz(need_inter_halfs, sizeof(half), &inter_bytes)) {
+            rollback();
+            return cudaErrorMemoryAllocation;
+        }
         const bool grow_x = (need_x_halfs > cap_cublas_x || !cublas_x_buf);
         if (grow_x) {
-            err = cudaMalloc(&new_x, need_x_halfs * sizeof(half));
+            err = cudaMalloc(&new_x, x_bytes);
             if (err != cudaSuccess) { rollback(); return err; }
         }
         const bool grow_inter = (need_inter_halfs > cap_cublas_inter || !cublas_inter_buf);
         if (grow_inter) {
-            err = cudaMalloc(&new_inter, need_inter_halfs * sizeof(half));
+            err = cudaMalloc(&new_inter, inter_bytes);
             if (err != cudaSuccess) { rollback(); return err; }
         }
         if ((grow_x && cublas_x_buf) || (grow_inter && cublas_inter_buf)) {
-            (void)cudaStreamSynchronize(s);
+            err = sync_stream_before_free("ensure_cublas_batch", s);
+            if (err != cudaSuccess) { rollback(); return err; }
         }
         if (new_eids) {
             d_batch_eids = new_eids;
@@ -922,12 +1048,12 @@ struct MoeRuntimeWorkspace {
             d_ptr_up = new_ptr_up;
         }
         if (grow_x) {
-            if (cublas_x_buf) (void)cudaFree(cublas_x_buf);
+            retire_or_free(cublas_x_buf);
             cublas_x_buf = new_x;
             cap_cublas_x = need_x_halfs;
         }
         if (grow_inter) {
-            if (cublas_inter_buf) (void)cudaFree(cublas_inter_buf);
+            retire_or_free(cublas_inter_buf);
             cublas_inter_buf = new_inter;
             cap_cublas_inter = need_inter_halfs;
         }
@@ -935,14 +1061,15 @@ struct MoeRuntimeWorkspace {
     }
 
     cudaError_t ensure_out_f32(size_t need_floats, cudaStream_t s) {
+        size_t need_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz(need_floats, sizeof(float), &need_bytes)) return cudaErrorMemoryAllocation;
         if (!dec_out_f32) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t cap_err = check_not_capturing("ensure_out_f32", s);
+            if (cap_err != cudaSuccess) return cap_err;
             size_t init_cap = need_floats < 65536 ? 65536 : need_floats;
-            cudaError_t err = cudaMalloc(&dec_out_f32, init_cap * sizeof(float));
+            size_t init_bytes = 0;
+            if (!es_internal::moe_checked_mul_sz(init_cap, sizeof(float), &init_bytes)) return cudaErrorMemoryAllocation;
+            cudaError_t err = cudaMalloc(&dec_out_f32, init_bytes);
             if (err != cudaSuccess) return err;
             dec_cap_out_f32 = init_cap;
         }
@@ -952,17 +1079,15 @@ struct MoeRuntimeWorkspace {
             return cudaSuccess;
         }
         if (need_floats > prefill_cap_out_f32 || !prefill_out_f32) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t err = check_not_capturing("ensure_out_f32", s);
+            if (err != cudaSuccess) return err;
             float* new_buf = nullptr;
-            cudaError_t err = cudaMalloc(&new_buf, need_floats * sizeof(float));
+            err = cudaMalloc(&new_buf, need_bytes);
             if (err != cudaSuccess) return err;
             if (prefill_out_f32) {
-                (void)cudaStreamSynchronize(s);
-                (void)cudaFree(prefill_out_f32);
+                err = sync_stream_before_free("ensure_out_f32", s);
+                if (err != cudaSuccess) { (void)cudaFree(new_buf); return err; }
+                retire_or_free(prefill_out_f32);
             }
             prefill_out_f32 = new_buf;
             prefill_cap_out_f32 = need_floats;
@@ -976,27 +1101,27 @@ struct MoeRuntimeWorkspace {
         if (decode_det_partials != nullptr) {
             return (need_floats <= cap_decode_det_partials) ? cudaSuccess : cudaErrorMemoryAllocation;
         }
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return cudaErrorStreamCaptureUnsupported;
-        }
+        cudaError_t cap_err = check_not_capturing("ensure_decode_det_partials", s);
+        if (cap_err != cudaSuccess) return cap_err;
         size_t new_cap = need_floats < 1048576 ? 1048576 : need_floats;
-        cudaError_t err = cudaMalloc(&decode_det_partials, new_cap * sizeof(float));
+        size_t new_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz(new_cap, sizeof(float), &new_bytes)) return cudaErrorMemoryAllocation;
+        cudaError_t err = cudaMalloc(&decode_det_partials, new_bytes);
         if (err != cudaSuccess) return err;
         cap_decode_det_partials = new_cap;
         return cudaSuccess;
     }
 
     cudaError_t ensure_prefill_det_partials(size_t need_halfs, cudaStream_t s) {
+        size_t need_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz(need_halfs, sizeof(half), &need_bytes)) return cudaErrorMemoryAllocation;
         if (!dec_prefill_det_partials) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t cap_err = check_not_capturing("ensure_prefill_det_partials", s);
+            if (cap_err != cudaSuccess) return cap_err;
             size_t init_cap = need_halfs < 524288 ? 524288 : need_halfs;
-            cudaError_t err = cudaMalloc(&dec_prefill_det_partials, init_cap * sizeof(half));
+            size_t init_bytes = 0;
+            if (!es_internal::moe_checked_mul_sz(init_cap, sizeof(half), &init_bytes)) return cudaErrorMemoryAllocation;
+            cudaError_t err = cudaMalloc(&dec_prefill_det_partials, init_bytes);
             if (err != cudaSuccess) return err;
             dec_cap_prefill_det_partials = init_cap;
         }
@@ -1006,17 +1131,15 @@ struct MoeRuntimeWorkspace {
             return cudaSuccess;
         }
         if (need_halfs > prefill_cap_grow_det_partials || !prefill_grow_det_partials) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t err = check_not_capturing("ensure_prefill_det_partials", s);
+            if (err != cudaSuccess) return err;
             half* new_buf = nullptr;
-            cudaError_t err = cudaMalloc(&new_buf, need_halfs * sizeof(half));
+            err = cudaMalloc(&new_buf, need_bytes);
             if (err != cudaSuccess) return err;
             if (prefill_grow_det_partials) {
-                (void)cudaStreamSynchronize(s);
-                (void)cudaFree(prefill_grow_det_partials);
+                err = sync_stream_before_free("ensure_prefill_det_partials", s);
+                if (err != cudaSuccess) { (void)cudaFree(new_buf); return err; }
+                retire_or_free(prefill_grow_det_partials);
             }
             prefill_grow_det_partials = new_buf;
             prefill_cap_grow_det_partials = need_halfs;
@@ -1027,12 +1150,12 @@ struct MoeRuntimeWorkspace {
     }
 
     cudaError_t ensure_group(int32_t total_pairs, cudaStream_t s = nullptr) {
+        if (total_pairs <= 0) return cudaErrorInvalidValue;
+        size_t tp_bytes = 0;
+        if (!es_internal::moe_checked_mul_sz((size_t)total_pairs, sizeof(int32_t), &tp_bytes)) return cudaErrorMemoryAllocation;
         if (!counts || !dec_sorted_pairs) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t cap_err = check_not_capturing("ensure_group", s);
+            if (cap_err != cudaSuccess) return cap_err;
         }
         if (!counts) {
             int32_t* new_counts = nullptr;
@@ -1087,33 +1210,36 @@ struct MoeRuntimeWorkspace {
             return cudaSuccess;
         }
         if (total_pairs > prefill_cap_pairs || !prefill_sorted_pairs) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-                return cudaErrorStreamCaptureUnsupported;
-            }
+            cudaError_t err = check_not_capturing("ensure_group", s);
+            if (err != cudaSuccess) return err;
             int32_t* new_sp = nullptr;
             int32_t* new_eid = nullptr;
             int32_t* new_st = nullptr;
             int32_t* new_len = nullptr;
-            cudaError_t err = cudaSuccess;
-            if ((err = cudaMalloc(&new_sp, (size_t)total_pairs * sizeof(int32_t))) != cudaSuccess ||
-                (err = cudaMalloc(&new_eid, (size_t)total_pairs * sizeof(int32_t))) != cudaSuccess ||
-                (err = cudaMalloc(&new_st, (size_t)total_pairs * sizeof(int32_t))) != cudaSuccess ||
-                (err = cudaMalloc(&new_len, (size_t)total_pairs * sizeof(int32_t))) != cudaSuccess) {
+            auto rollback_prefill = [&]() {
                 if (new_sp) (void)cudaFree(new_sp);
                 if (new_eid) (void)cudaFree(new_eid);
                 if (new_st) (void)cudaFree(new_st);
                 if (new_len) (void)cudaFree(new_len);
+            };
+            if ((err = cudaMalloc(&new_sp, tp_bytes)) != cudaSuccess ||
+                (err = cudaMalloc(&new_eid, tp_bytes)) != cudaSuccess ||
+                (err = cudaMalloc(&new_st, tp_bytes)) != cudaSuccess ||
+                (err = cudaMalloc(&new_len, tp_bytes)) != cudaSuccess) {
+                rollback_prefill();
                 return err;
             }
             if (prefill_sorted_pairs || prefill_tile_eid || prefill_tile_start || prefill_tile_len) {
-                (void)cudaStreamSynchronize(s);
+                err = sync_stream_before_free("ensure_group", s);
+                if (err != cudaSuccess) {
+                    rollback_prefill();
+                    return err;
+                }
             }
-            if (prefill_sorted_pairs) (void)cudaFree(prefill_sorted_pairs);
-            if (prefill_tile_eid) (void)cudaFree(prefill_tile_eid);
-            if (prefill_tile_start) (void)cudaFree(prefill_tile_start);
-            if (prefill_tile_len) (void)cudaFree(prefill_tile_len);
+            retire_or_free(prefill_sorted_pairs);
+            retire_or_free(prefill_tile_eid);
+            retire_or_free(prefill_tile_start);
+            retire_or_free(prefill_tile_len);
             prefill_sorted_pairs = new_sp;
             prefill_tile_eid = new_eid;
             prefill_tile_start = new_st;
@@ -1218,111 +1344,7 @@ cudaError_t launch_moe_det_reduce_f16_to_f16(
     int32_t hidden_dim,
     cudaStream_t stream);
 
-inline constexpr int kMoeDetMaxDevices = 16;
-inline constexpr int kMoeDetMaxStreams = 32;
-
-struct MoeDetRetiredNode {
-    float* ptr = nullptr;
-    MoeDetRetiredNode* next = nullptr;
-};
-
-struct MoeDetStreamSlot {
-    bool valid = false;
-    bool pinned_by_graph = false;
-    cudaStream_t stream = nullptr;
-    float* ptr = nullptr;
-    size_t cap_floats = 0;
-};
-
-struct MoeDetScratchTable {
-    std::mutex mu;
-    MoeDetStreamSlot slots[kMoeDetMaxDevices][kMoeDetMaxStreams];
-    MoeDetRetiredNode* retired[kMoeDetMaxDevices] = {};
-};
-
-inline MoeDetScratchTable& moe_det_scratch_table() {
-    static MoeDetScratchTable tbl;
-    return tbl;
-}
-
-inline float* get_moe_det_scratch(size_t need_floats, cudaStream_t stream) {
-    if (need_floats == 0) return nullptr;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMoeDetMaxDevices) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool is_capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                               cap_status != cudaStreamCaptureStatusNone);
-    MoeDetScratchTable& tbl = moe_det_scratch_table();
-    std::lock_guard<std::mutex> lock(tbl.mu);
-
-    int match = -1;
-    int free_idx = -1;
-    for (int i = 0; i < kMoeDetMaxStreams; ++i) {
-        if (tbl.slots[dev][i].valid) {
-            if (tbl.slots[dev][i].stream == stream) {
-                match = i;
-                break;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-
-    if (match >= 0) {
-        MoeDetStreamSlot& sl = tbl.slots[dev][match];
-        if (sl.cap_floats >= need_floats && sl.ptr != nullptr) {
-            if (is_capturing) sl.pinned_by_graph = true;
-            return sl.ptr;
-        }
-        if (is_capturing) return nullptr;
-        const size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
-        float* new_ptr = nullptr;
-        cudaError_t err_m = cudaMalloc(&new_ptr, alloc_floats * sizeof(float));
-        if (err_m != cudaSuccess) {
-            fprintf(stderr, "[moe_det_scratch] cudaMalloc(%zu) failed: %s\n",
-                    alloc_floats * sizeof(float), cudaGetErrorString(err_m));
-            (void)cudaGetLastError();
-            return nullptr;
-        }
-        if (sl.ptr != nullptr) {
-            if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(new_ptr);
-                return nullptr;
-            }
-            if (sl.pinned_by_graph) {
-                tbl.retired[dev] = new MoeDetRetiredNode{sl.ptr, tbl.retired[dev]};
-            } else {
-                (void)cudaFree(sl.ptr);
-            }
-        }
-        sl.ptr = new_ptr;
-        sl.cap_floats = alloc_floats;
-        sl.pinned_by_graph = false;
-        return sl.ptr;
-    }
-
-    if (free_idx < 0 || is_capturing) return nullptr;
-    const size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
-    float* new_ptr = nullptr;
-    cudaError_t err_m = cudaMalloc(&new_ptr, alloc_floats * sizeof(float));
-    if (err_m != cudaSuccess) {
-        fprintf(stderr, "[moe_det_scratch] cudaMalloc(%zu) failed: %s\n",
-                alloc_floats * sizeof(float), cudaGetErrorString(err_m));
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    MoeDetStreamSlot& sl = tbl.slots[dev][free_idx];
-    sl.valid = true;
-    sl.pinned_by_graph = false;
-    sl.stream = stream;
-    sl.ptr = new_ptr;
-    sl.cap_floats = alloc_floats;
-    return sl.ptr;
-}
+// MoeDetScratchTable and get_moe_det_scratch live in moe_workspace_lifecycle.cuh.
 
 cudaError_t launch_moe_det_reduce_to_f32(
     const float* det_partials,

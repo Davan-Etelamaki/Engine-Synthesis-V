@@ -131,6 +131,8 @@ fn test_prefix_ring_wiring_uses_ckpt_id_not_slot() {
 	}
 	d0 := s.pt.alloc_page(false) or { panic(err) }
 	d1 := s.pt.alloc_page(false) or { panic(err) }
+	exported[d0] = [u8(0), 0, 0, 0]
+	exported[d1] = [u8(0), 0, 0, 0]
 	assert s.restore_prefix_ring_record(ckpt_id, [d0, d1])
 	assert imported[d0] == exported[p0]
 	assert imported[d1] == exported[p1]

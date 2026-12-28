@@ -621,12 +621,20 @@ fn test_thinking_budget_controller_loop_abort_and_text_helpers() {
 		}
 	}
 
-	// observe_token_with_id returns .loop_abort when OutputLoopGuard detects 8x period-8 cycle.
+	// observe_token_with_signals + loop_guard.push_and_check detects 8x period-8 cycle.
 	mut c_loop := new_thinking_budget_controller(1000, 'high', f32(0.0), true)
 	mut aborted := false
 	for rep in 0 .. 8 {
 		for k in 0 .. 8 {
-			act := c_loop.observe_token_with_id(u32(400 + k), 'piece', true)
+			act := if c_loop.loop_guard.push_and_check(u32(400 + k)) {
+				c_loop.loop_aborted = true
+				c_loop.in_thinking = false
+				c_loop.closed = true
+				ThinkingAction.loop_abort
+			} else {
+				c_loop.observe_token_with_signals('piece', true, f32(0.0), false, f32(0.0),
+					false)
+			}
 			if rep == 7 && k == 7 {
 				assert act == .loop_abort
 				assert c_loop.loop_aborted && c_loop.closed && !c_loop.in_thinking

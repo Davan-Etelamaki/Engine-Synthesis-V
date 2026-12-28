@@ -223,6 +223,9 @@ fn test_agent_diffusion_edit_controlnets_default_image_and_filtering() {
 	}) or { panic(err) }
 	_ = eng.load_model(model_a) or { panic(err) }
 	configure_image_engine(mut eng)
+	defer {
+		clear_image_engine()
+	}
 	s.active_model = model_a
 	mut ctx := &ServerToolContext(unsafe { nil })
 	// Inherited client_controlnets_json (no image_b64 on client units).
@@ -267,6 +270,9 @@ fn test_agent_diffusion_edit_hot_switches_installed_unloaded_model() {
 	_ = eng.load_model(loaded_model) or { panic(err) }
 	assert eng.health_summary().active_model == loaded_model
 	configure_image_engine(mut eng)
+	defer {
+		clear_image_engine()
+	}
 
 	// 1. Installed-but-unloaded exact match succeeds and hot-switches active model.
 	mut s := make_tools_test_session(64, 64)
@@ -295,4 +301,92 @@ fn test_agent_diffusion_edit_hot_switches_installed_unloaded_model() {
 	assert out_bad.result_json.contains('"available_models"')
 	assert out_bad.result_json.contains(unloaded_qwen)
 	assert out_bad.summary.contains(loaded_model) || out_bad.summary.contains(unloaded_qwen)
+}
+
+fn test_agent_quant_stem_resolution_models_controlnets_and_loras() {
+	// 1. Model tier-3 quant-stem matching (unique vs ambiguous).
+	models := [
+		diffusion.ModelInfo{
+			name: 'Qwen-Image-Edit-2511-EXL3-5bit.safetensors'
+			arch: 'qwen_image_21'
+		},
+		diffusion.ModelInfo{
+			name: 'Ambig-Model-EXL3-4bit.safetensors'
+			arch: 'sdxl'
+		},
+		diffusion.ModelInfo{
+			name: 'Ambig-Model-EXL3-5bit.safetensors'
+			arch: 'sdxl'
+		},
+	]
+	mut avail := map[string]string{}
+	mut full_norm := map[string]int{}
+	mut base_norm := map[string]int{}
+	for i, m in models {
+		avail[m.name] = m.arch
+		full_norm[normalize_diffusion_model_full_key(m.name)] = i
+		base_norm[normalize_diffusion_model_key(m.name)] = i
+	}
+	mn, ma := match_agent_diffusion_model('Qwen-Image-Edit-2511', models, avail, full_norm, base_norm) or {
+		panic('expected quant-stem model match')
+	}
+	assert mn == 'Qwen-Image-Edit-2511-EXL3-5bit.safetensors' && ma == 'qwen_image_21'
+	if _, _ := match_agent_diffusion_model('Ambig-Model', models, avail, full_norm, base_norm) {
+		assert false, 'ambiguous model quant stem must return none'
+	}
+
+	// 2. ControlNet catalog resolution: quant-stem resolves; empty catalog passes through; missing lists available.
+	cn_cat := [
+		diffusion.ControlNetInfo{
+			name: 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit'
+			path: '/models/controlnets/Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+		},
+	]
+	req_cns := [
+		diffusion.ControlNetUnit{
+			model:   'Qwen-Image-2.1-Fun-Controlnet-Union'
+			enabled: true
+			weight:  0.8
+		},
+	]
+	resolved_cns := resolve_agent_controlnet_catalog_names(req_cns, cn_cat) or {
+		panic('expected controlnet quant-stem match: ${err}')
+	}
+	assert resolved_cns.len == 1 && resolved_cns[0].model == 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit'
+	pass_empty_cns := resolve_agent_controlnet_catalog_names(req_cns, []diffusion.ControlNetInfo{}) or {
+		panic(err)
+	}
+	assert pass_empty_cns[0].model == 'Qwen-Image-2.1-Fun-Controlnet-Union'
+	mut cn_err := ''
+	resolve_agent_controlnet_catalog_names([
+		diffusion.ControlNetUnit{
+			model:   'NoSuchCN'
+			enabled: true
+			weight:  0.8
+		},
+	], cn_cat) or { cn_err = err.msg() }
+	assert cn_err.contains('Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit')
+
+	// 3. LoRA catalog resolution: quant-stem resolves; missing lists available.
+	lora_cat := [
+		diffusion.LoraInfo{
+			name: 'Style-Detail-EXL3-5bit'
+			path: '/models/loras/Style-Detail-EXL3-5bit.safetensors'
+		},
+	]
+	resolved_loras := resolve_agent_lora_catalog_names([
+		diffusion.LoraUnit{
+			name:   'Style-Detail'
+			weight: 0.7
+		},
+	], lora_cat) or { panic('expected lora quant-stem match: ${err}') }
+	assert resolved_loras.len == 1 && resolved_loras[0].name == 'Style-Detail-EXL3-5bit'
+	mut lora_err := ''
+	resolve_agent_lora_catalog_names([
+		diffusion.LoraUnit{
+			name:   'NoSuchLora'
+			weight: 0.7
+		},
+	], lora_cat) or { lora_err = err.msg() }
+	assert lora_err.contains('Style-Detail-EXL3-5bit')
 }

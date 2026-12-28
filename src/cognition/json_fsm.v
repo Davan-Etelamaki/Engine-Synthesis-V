@@ -133,26 +133,28 @@ pub enum JsonPdaExpect as u8 {
 	done
 }
 
-pub const json_pda_max_depth = 64
+pub const json_pda_max_depth = 256
 
 // JsonGrammarFsm is a zero-allocation pushdown automaton (PDA) for strict RFC 8259 JSON:
-// - Fixed `{`/`[` container stack (matching `{}` vs `[]`)
-// - Strict string escapes (`"\/bfnrt` + 4 hex digits after `\u`)
+// - Fixed `{`/`[` container stack (matching `{}` vs `[]`, depth <= 256)
+// - Strict string escapes (`"\/bfnrt` + 4 hex digits after `\u`) with lone-surrogate rejection
 // - Strict number grammar with leading-zero rejection (`01` rejected)
 // - Strict literal matching (`true`, `false`, `null`)
 pub struct JsonGrammarFsm {
 pub mut:
-	depth           int
-	in_string       bool
-	escaped         bool
-	started         bool
-	stack           [64]u8
-	expect          JsonPdaExpect = .expect_root
-	string_is_key   bool
-	unicode_hex_rem u8
-	num             JsonNumberState
-	lit_kind        u8 // 1=true, 2=false, 3=null
-	lit_pos         u8
+	depth               int
+	in_string           bool
+	escaped             bool
+	started             bool
+	stack               [256]u8
+	expect              JsonPdaExpect = .expect_root
+	string_is_key       bool
+	unicode_hex_rem     u8
+	unicode_val         u16
+	await_low_surrogate u8 // 0=none, 1=expect '\', 2=expect 'u', 3=reading 4 low-surrogate hex digits
+	num                 JsonNumberState
+	lit_kind            u8 // 1=true, 2=false, 3=null
+	lit_pos             u8
 }
 
 pub fn new_json_grammar_fsm() JsonGrammarFsm {
@@ -160,7 +162,8 @@ pub fn new_json_grammar_fsm() JsonGrammarFsm {
 }
 
 pub fn (f &JsonGrammarFsm) complete() bool {
-	if !f.started || f.in_string || f.escaped || f.unicode_hex_rem > 0 || f.depth != 0 {
+	if !f.started || f.in_string || f.escaped || f.unicode_hex_rem > 0
+		|| f.await_low_surrogate != 0 || f.depth != 0 {
 		return false
 	}
 	if f.expect == .done {
@@ -183,6 +186,20 @@ fn is_json_ws(ch u8) bool {
 @[inline]
 fn is_json_hex_digit(ch u8) bool {
 	return (ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`) || (ch >= `A` && ch <= `F`)
+}
+
+@[inline]
+fn json_hex_nibble(ch u8) int {
+	if ch >= `0` && ch <= `9` {
+		return int(ch - `0`)
+	}
+	if ch >= `a` && ch <= `f` {
+		return int(ch - `a` + 10)
+	}
+	if ch >= `A` && ch <= `F` {
+		return int(ch - `A` + 10)
+	}
+	return -1
 }
 
 @[inline]
@@ -292,10 +309,52 @@ fn (mut f JsonGrammarFsm) start_value_byte(ch u8) bool {
 pub fn (mut f JsonGrammarFsm) feed_byte(ch u8) bool {
 	if f.in_string {
 		if f.unicode_hex_rem > 0 {
-			if !is_json_hex_digit(ch) {
+			nib := json_hex_nibble(ch)
+			if nib < 0 {
 				return false
 			}
+			// Fail fast on low-surrogate prefix digits (must be 0xDC00..0xDFFF)
+			// so json_fsm_allowed_bytes matches feed_byte byte-for-byte.
+			if f.await_low_surrogate == 3 {
+				if f.unicode_hex_rem == 4 && nib != 0x0d {
+					return false
+				}
+				if f.unicode_hex_rem == 3 && nib < 0x0c {
+					return false
+				}
+			}
+			f.unicode_val = (f.unicode_val << 4) | u16(nib)
 			f.unicode_hex_rem--
+			if f.unicode_hex_rem == 0 {
+				cp := f.unicode_val
+				f.unicode_val = 0
+				if f.await_low_surrogate == 3 {
+					if cp < 0xdc00 || cp > 0xdfff {
+						return false
+					}
+					f.await_low_surrogate = 0
+				} else if cp >= 0xd800 && cp <= 0xdbff {
+					f.await_low_surrogate = 1
+				} else if cp >= 0xdc00 && cp <= 0xdfff {
+					return false
+				}
+			}
+			return true
+		}
+		if f.await_low_surrogate == 1 {
+			if ch != `\\` {
+				return false
+			}
+			f.await_low_surrogate = 2
+			return true
+		}
+		if f.await_low_surrogate == 2 {
+			if ch != `u` {
+				return false
+			}
+			f.await_low_surrogate = 3
+			f.unicode_hex_rem = 4
+			f.unicode_val = 0
 			return true
 		}
 		if f.escaped {
@@ -305,6 +364,7 @@ pub fn (mut f JsonGrammarFsm) feed_byte(ch u8) bool {
 			f.escaped = false
 			if ch == `u` {
 				f.unicode_hex_rem = 4
+				f.unicode_val = 0
 			}
 			return true
 		}
@@ -449,16 +509,6 @@ pub fn (f &JsonGrammarFsm) allows_token_str(tok string) bool {
 	return true
 }
 
-pub fn (f &JsonGrammarFsm) allows_token_bytes(b []u8) bool {
-	mut probe := *f
-	for ch in b {
-		if !probe.feed_byte(ch) {
-			return false
-		}
-	}
-	return true
-}
-
 // pda_state_signature returns a compact 64-bit FNV-1a hash of the full PDA state
 // (container stack, expect state, string/escape/unicode state, number/leading_zero state, literal state).
 pub fn (f &JsonGrammarFsm) pda_state_signature() u64 {
@@ -489,6 +539,8 @@ pub fn (f &JsonGrammarFsm) pda_state_signature() u64 {
 	flags |= u64(f.lit_kind) << 8
 	flags |= u64(f.lit_pos) << 12
 	flags |= u64(f.num.bitmask()) << 16
+	flags |= u64(f.await_low_surrogate) << 24
+	flags |= u64(f.unicode_val) << 28
 	h ^= flags
 	h *= prime
 	return h

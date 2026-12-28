@@ -18,8 +18,20 @@ REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
 NO_CACHE=0
 WORK_TMP=""
+RBG_LOCK_HELD=0
+RBG_KNOB_LOCK_HELD=0
 
 cleanup() {
+    if [[ "${RBG_KNOB_LOCK_HELD:-0}" -eq 1 ]]; then
+        flock -u 8 2>/dev/null || :
+        exec 8>&- 2>/dev/null || :
+        RBG_KNOB_LOCK_HELD=0
+    fi
+    if [[ "${RBG_LOCK_HELD}" -eq 1 ]]; then
+        flock -u 9 2>/dev/null || :
+        exec 9>&- 2>/dev/null || :
+        RBG_LOCK_HELD=0
+    fi
     if [[ -n "${WORK_TMP}" && -d "${WORK_TMP}" ]]; then
         rm -rf "${WORK_TMP}"
         WORK_TMP=""
@@ -27,10 +39,91 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -f "${SCRIPT_DIR}/../lib/cpu_budget.sh" ]]; then
+    # shellcheck source=../lib/cpu_budget.sh
+    source "${SCRIPT_DIR}/../lib/cpu_budget.sh"
+fi
 if [[ -f "${SCRIPT_DIR}/../lib/gate_cache.sh" ]]; then
     # shellcheck source=../lib/gate_cache.sh
     source "${SCRIPT_DIR}/../lib/gate_cache.sh"
 fi
+
+RBG_SUITES=(
+    "src/diffusion/image_ops_tone_comp_oracle_test.v"
+    "src/diffusion/image_ops_comp_oracle_test.v"
+    "src/diffusion/image_ops_sel_xform_draw_oracle_test.v"
+    "src/diffusion/image_ops_exec_test.v"
+    "src/diffusion/diffusion_param_wiring_test.v"
+    "src/diffusion/gpu_pipeline_param_wiring_test.v"
+    "src/server/image_agent_all_tools_behavioral_test.v"
+    "src/server/llm_param_wiring_test.v"
+    "src/server/runtime_knob_wiring_test.v"
+    "src/cognition/gbnf_regex_test.v"
+)
+
+rbg_resolve_jobs() {
+    local j=2
+    if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+        j="$(esv_max_cpu_jobs)"
+    fi
+    if (( j > 4 )); then j=4; fi
+    if (( j < 1 )); then j=1; fi
+    printf '%d\n' "${j}"
+}
+
+rbg_run_lowprio() {
+    if declare -F esv_run_lowprio >/dev/null 2>&1; then
+        esv_run_lowprio "$@"
+    else
+        nice -n 15 "$@"
+    fi
+}
+
+rbg_tool_digest() {
+    local p="$1" real="" dig=""
+    if [[ -n "${p}" && -f "${p}" ]]; then
+        real="$(readlink -f "${p}" 2>/dev/null || printf '%s' "${p}")"
+        dig="$(sha256sum "${real}" 2>/dev/null)" || dig=""
+        printf '%s\n' "${dig%% *}"
+    else
+        printf 'ABSENT\n'
+    fi
+}
+
+rbg_gate_meta_hash() {
+    local repo_root="$1"
+    local base_hash="" v_bin="" v_dig="ABSENT" r_dig="ABSENT"
+    base_hash="$(gate_cache_hash_files "${repo_root}" \
+        "scripts/gates/runtime_behavioral_gate.sh" \
+        "scripts/lib/gate_cache.sh" \
+        "scripts/lib/cpu_budget.sh" \
+        "scripts/gates/param_propagation_manifest.txt" \
+        "scripts/gates/knob_runtime_manifest.txt")" || return 1
+    if v_bin="$(rbg_resolve_v_bin 2>/dev/null)"; then
+        v_dig="$(rbg_tool_digest "${v_bin}")"
+    fi
+    r_dig="$(rbg_tool_digest "${repo_root}/build/bin/es_test_runner")"
+    local out=""
+    out="$(printf '%s:v=%s:runner=%s\n' "${base_hash}" "${v_dig}" "${r_dig}" | sha256sum)" || return 1
+    printf '%s\n' "${out%% *}"
+}
+
+rbg_knob_shared_hash() {
+    local repo_root="$1" cc_mode="$2"
+    if ! declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        return 1
+    fi
+    local base_h="" v_bin="" v_dig="ABSENT" r_dig="ABSENT" meta=""
+    base_h="$(gate_cache_hash_files "${repo_root}" "scripts/gates/knob_runtime_manifest.txt")" || return 1
+    if v_bin="$(rbg_resolve_v_bin 2>/dev/null)"; then
+        v_dig="$(rbg_tool_digest "${v_bin}")"
+    fi
+    r_dig="$(rbg_tool_digest "${repo_root}/build/bin/es_test_runner")"
+    meta="$(printf '%s:v=%s:runner=%s\n' "${base_h}" "${v_dig}" "${r_dig}" | sha256sum)" || return 1
+    meta="${meta%% *}"
+    gate_cache_emit_v_pkg_closure_nul "${repo_root}" "src/server/runtime_knob_wiring_test.v" \
+        | gate_cache_hash_nul_stdin "${repo_root}" "rbg_knob_shared_v1:${meta}:${cc_mode}"
+}
 
 usage() {
     cat <<'EOF'
@@ -273,16 +366,16 @@ _verify_manifest_hook_receipts() {
     local manifest_file="$3"
     local receipt_dir="$4"
     if [[ ! -f "${manifest_file}" ]]; then
-        echo "INFO [${label}] hook ready (manifest absent: ${manifest_file##*/})"
-        return 0
+        echo "FAIL [${label}] manifest missing (fail-closed): ${manifest_file}" >&2
+        return 1
     fi
     local expected=""
     expected="$(awk '!/^[[:space:]]*#/ && NF > 0 { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }' "${manifest_file}" | LC_ALL=C sort -u)"
     local exp_cnt
     exp_cnt="$(rbg_count_lines "${expected}")"
     if [[ "${exp_cnt}" -eq 0 ]]; then
-        echo "INFO [${label}] hook ready (0 registered entries)"
-        return 0
+        echo "FAIL [${label}] manifest empty (0 registered entries, fail-closed): ${manifest_file}" >&2
+        return 1
     fi
     local actual="" missing=""
     actual="$(extract_receipt_items "${receipt_dir}" "${kind}")" || return $?
@@ -326,19 +419,8 @@ rbg_run_behavioral_suites() {
     local repo_root="$1"
     local receipt_dir="$2"
     local work_dir="$3"
-    local -a suites=(
-        "src/diffusion/image_ops_tone_comp_oracle_test.v"
-        "src/diffusion/image_ops_sel_xform_draw_oracle_test.v"
-        "src/diffusion/image_ops_exec_test.v"
-        "src/diffusion/diffusion_param_wiring_test.v"
-        "src/diffusion/gpu_pipeline_param_wiring_test.v"
-        "src/server/image_agent_all_tools_behavioral_test.v"
-        "src/server/llm_param_wiring_test.v"
-        "src/server/runtime_knob_wiring_test.v"
-        "src/cognition/gbnf_regex_test.v"
-    )
     local s
-    for s in "${suites[@]}"; do
+    for s in "${RBG_SUITES[@]}"; do
         if [[ ! -f "${repo_root}/${s}" ]]; then
             echo "FAIL [runtime_behavioral_gate] missing required behavioral suite: ${s}" >&2
             return 1
@@ -350,8 +432,7 @@ rbg_run_behavioral_suites() {
     local cc_mode=""
     cc_mode="$(rbg_resolve_cc_mode "${v_bin}")"
     local jobs
-    jobs="$(nproc 2>/dev/null || echo 4)"
-    if [[ "${jobs}" -gt 4 ]]; then jobs=4; fi
+    jobs="$(rbg_resolve_jobs)"
     local cache_base="/tmp"
     if [[ -w /dev/shm ]]; then
         cache_base="/dev/shm"
@@ -361,56 +442,272 @@ rbg_run_behavioral_suites() {
     local vcache="${V3CACHE:-${cache_base}/es_vcache_$(id -u)}"
     mkdir -p "${vcache}" "${receipt_dir}" "${work_dir}/logs"
 
-    local list_file="${work_dir}/suites.list"
-    printf '%s\n' "${suites[@]}" > "${list_file}"
-    local runner_bin="${repo_root}/build/bin/es_test_runner"
-    local fail_fast="${work_dir}/fail_fast"
-    local run_out="${work_dir}/suites.out"
-    local rc=0
-
-    if [[ -x "${runner_bin}" ]]; then
-        set +e
-        ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" "${runner_bin}" \
-            --repo "${repo_root}" \
-            --mode cpu \
-            --list "${list_file}" \
-            --v-bin "${v_bin}" \
-            --vcache "${vcache}" \
-            --cache-dir "${repo_root}/.v3cache/test_bins" \
-            --work-tmp "${work_dir}/logs" \
-            --fail-fast "${fail_fast}" \
-            --jobs "${jobs}" \
-            --run-jobs "${jobs}" \
-            --cc-mode "${cc_mode}" \
-            --timeout 30 \
-            --slow-ms 5000 > "${run_out}" 2>&1
-        rc=$?
-        set -e
-    else
-        local -a cc_flags=()
-        if [[ "${cc_mode}" == "tcc" ]]; then
-            cc_flags=(-cc tcc)
+    local gate_meta=""
+    if [[ "${NO_CACHE}" -eq 0 ]] && declare -F gate_cache_hash_files >/dev/null 2>&1; then
+        gate_meta="$(rbg_gate_meta_hash "${repo_root}" 2>/dev/null || printf '')"
+    fi
+    local suite_cache_root="${repo_root}/.v3cache/gate_receipts"
+    local -A pkg_suites_map=()
+    local -a pkg_order=()
+    local pkg_dir=""
+    for s in "${RBG_SUITES[@]}"; do
+        pkg_dir="${s%/*}"
+        if [[ -z "${pkg_suites_map[${pkg_dir}]+x}" ]]; then
+            pkg_order+=("${pkg_dir}")
+            pkg_suites_map["${pkg_dir}"]="${s}"
+        else
+            pkg_suites_map["${pkg_dir}"]+=$'\n'"${s}"
         fi
-        local vtmp="${work_dir}/vtmp"
-        mkdir -p "${vtmp}"
-        set +e
-        (
-            cd "${repo_root}" &&
-            ESV_BEHAVIORAL_RECEIPT_DIR="${receipt_dir}" \
-            VTMP="${vtmp}" V3CACHE="${vcache}" VJOBS="${jobs}" \
-            "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" \
-                test -timeout 30 "${suites[@]}"
-        ) > "${run_out}" 2>&1
-        rc=$?
-        set -e
+    done
+
+    local knob_shared_h="" knob_shared_dir=""
+    if [[ "${NO_CACHE}" -eq 0 && -f "${repo_root}/src/server/runtime_knob_wiring_test.v" ]]; then
+        knob_shared_h="$(rbg_knob_shared_hash "${repo_root}" "${cc_mode}" 2>/dev/null || printf '')"
+        [[ -n "${knob_shared_h}" ]] && knob_shared_dir="${suite_cache_root}/rbg_knob_shared_${knob_shared_h}"
     fi
 
-    if [[ "${rc}" -ne 0 ]]; then
-        echo "FAIL [runtime_behavioral_gate] behavioral oracle test execution failed (rc=${rc})" >&2
-        tail -n 40 "${run_out}" >&2
+    local -a miss_pkgs=() miss_hashes=() miss_dirs=() miss_lists=() miss_counts=()
+    local cache_hits=0 p_idx=0 p_hash="" p_slug="" p_cdir="" rf="" p_cnt=0
+    local -a p_suites=()
+    for pkg_dir in "${pkg_order[@]}"; do
+        p_suites=()
+        mapfile -t p_suites <<< "${pkg_suites_map[${pkg_dir}]}"
+        p_cnt="${#p_suites[@]}"
+        p_slug="${pkg_dir//\//_}"
+        p_hash=""
+        if [[ "${NO_CACHE}" -eq 0 && -n "${gate_meta}" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+            p_hash="$(gate_cache_emit_v_pkg_closure_nul "${repo_root}" "${p_suites[@]}" \
+                | gate_cache_hash_nul_stdin "${repo_root}" "rbg_pkg_v1:${gate_meta}:${cc_mode}:${pkg_dir}:${p_suites[*]}" 2>/dev/null || printf '')"
+        fi
+        p_cdir="${suite_cache_root}/rbg_pkg_${p_slug}_${p_hash}"
+        if [[ "${NO_CACHE}" -eq 0 && -n "${p_hash}" && -f "${p_cdir}/.verified" ]]; then
+            for rf in "${p_cdir}"/*.receipt; do
+                if [[ -f "${rf}" ]]; then
+                    cp -f "${rf}" "${receipt_dir}/${p_slug}__$(basename "${rf}")"
+                fi
+            done
+            # Ensure check_zero_unwired.sh can reuse verified src/server knob receipts without recompiling.
+            if [[ "${pkg_dir}" == "src/server" && -n "${knob_shared_dir}" && ! -f "${knob_shared_dir}/.verified" ]]; then
+                if command -v flock >/dev/null 2>&1; then
+                    mkdir -p "${repo_root}/.v3cache"
+                    exec 8>"${repo_root}/.v3cache/.rbg_knob_exec.lock"
+                    RBG_KNOB_LOCK_HELD=1
+                    if ! flock -w 30 8; then
+                        echo "FAIL [runtime_behavioral_gate] timed out waiting 30s for .rbg_knob_exec.lock" >&2
+                        return 1
+                    fi
+                fi
+                if [[ ! -f "${knob_shared_dir}/.verified" ]]; then
+                    local ks_tmp=""
+                    ks_tmp="$(mktemp -d "${knob_shared_dir}.tmp.XXXXXX")"
+                    for rf in "${p_cdir}"/*.receipt; do
+                        if [[ -f "${rf}" ]]; then
+                            cp -f "${rf}" "${ks_tmp}/$(basename "${rf}")"
+                        fi
+                    done
+                    printf 'ok\n' > "${ks_tmp}/.verified"
+                    rm -rf "${knob_shared_dir}"
+                    mkdir -p "${suite_cache_root}"
+                    mv -f "${ks_tmp}" "${knob_shared_dir}"
+                    local _old_ks_hit=""
+                    for _old_ks_hit in "${suite_cache_root}/rbg_knob_shared_"*; do
+                        [[ -d "${_old_ks_hit}" ]] || continue
+                        if [[ "${_old_ks_hit}" != "${knob_shared_dir}" && "${_old_ks_hit}" != *.tmp.* ]]; then
+                            rm -rf "${_old_ks_hit}"
+                        fi
+                    done
+                fi
+                if [[ "${RBG_KNOB_LOCK_HELD:-0}" -eq 1 ]]; then
+                    flock -u 8 2>/dev/null || :
+                    exec 8>&- 2>/dev/null || :
+                    RBG_KNOB_LOCK_HELD=0
+                fi
+            fi
+            cache_hits=$((cache_hits + p_cnt))
+        else
+            local p_list="${work_dir}/pkg_${p_idx}.list"
+            printf '%s\n' "${p_suites[@]}" > "${p_list}"
+            miss_pkgs+=("${pkg_dir}")
+            miss_hashes+=("${p_hash}")
+            miss_dirs+=("${p_cdir}")
+            miss_lists+=("${p_list}")
+            miss_counts+=("${p_cnt}")
+            p_idx=$((p_idx + 1))
+        fi
+    done
+
+    local runner_bin="${repo_root}/build/bin/es_test_runner"
+    local run_rc=0
+    if [[ "${#miss_pkgs[@]}" -gt 0 ]]; then
+        local active=0 m_idx=0 has_srv_miss=0
+        for ((m_idx = 0; m_idx < ${#miss_pkgs[@]}; m_idx++)); do
+            [[ "${miss_pkgs[${m_idx}]}" == "src/server" ]] && has_srv_miss=1
+        done
+        if [[ "${has_srv_miss}" -eq 1 ]] && command -v flock >/dev/null 2>&1; then
+            mkdir -p "${repo_root}/.v3cache"
+            exec 8>"${repo_root}/.v3cache/.rbg_knob_exec.lock"
+            RBG_KNOB_LOCK_HELD=1
+            if ! flock -w 30 8; then
+                echo "FAIL [runtime_behavioral_gate] timed out waiting 30s for .rbg_knob_exec.lock" >&2
+                return 1
+            fi
+            # Re-check src/server bundle receipt after acquiring FD 8 (fast_verify cpu_tests may have published it).
+            if [[ "${NO_CACHE}" -eq 0 ]]; then
+                local -a re_pkgs=() re_hashes=() re_dirs=() re_lists=() re_counts=()
+                for ((m_idx = 0; m_idx < ${#miss_pkgs[@]}; m_idx++)); do
+                    if [[ "${miss_pkgs[${m_idx}]}" == "src/server" && -n "${miss_hashes[${m_idx}]}" && -f "${miss_dirs[${m_idx}]}/.verified" ]]; then
+                        p_slug="${miss_pkgs[${m_idx}]//\//_}"
+                        for rf in "${miss_dirs[${m_idx}]}"/*.receipt; do
+                            if [[ -f "${rf}" ]]; then
+                                cp -f "${rf}" "${receipt_dir}/${p_slug}__$(basename "${rf}")"
+                            fi
+                        done
+                        cache_hits=$((cache_hits + miss_counts[${m_idx}]))
+                    else
+                        re_pkgs+=("${miss_pkgs[${m_idx}]}")
+                        re_hashes+=("${miss_hashes[${m_idx}]}")
+                        re_dirs+=("${miss_dirs[${m_idx}]}")
+                        re_lists+=("${miss_lists[${m_idx}]}")
+                        re_counts+=("${miss_counts[${m_idx}]}")
+                    fi
+                done
+                miss_pkgs=("${re_pkgs[@]}")
+                miss_hashes=("${re_hashes[@]}")
+                miss_dirs=("${re_dirs[@]}")
+                miss_lists=("${re_lists[@]}")
+                miss_counts=("${re_counts[@]}")
+            fi
+        fi
+        local -a pids=() pkg_rcpt_dirs=() pkg_outs=() pkg_rcs=()
+        for ((m_idx = 0; m_idx < ${#miss_pkgs[@]}; m_idx++)); do
+            pkg_dir="${miss_pkgs[${m_idx}]}"
+            p_slug="${pkg_dir//\//_}"
+            local p_rdir="${work_dir}/pkg_rcpt_${m_idx}"
+            local p_out="${work_dir}/pkg_${m_idx}.out"
+            local p_rc_f="${work_dir}/pkg_${m_idx}.rc"
+            local p_list="${miss_lists[${m_idx}]}"
+            local p_log="${work_dir}/logs/p_${m_idx}"
+            mkdir -p "${p_rdir}" "${p_log}"
+            pkg_rcpt_dirs+=("${p_rdir}")
+            pkg_outs+=("${p_out}")
+            pkg_rcs+=("${p_rc_f}")
+            while (( active >= jobs )); do
+                wait -n 2>/dev/null || :
+                active=$((active - 1))
+            done
+            (
+                set +e
+                local _rc=0
+                if [[ -x "${runner_bin}" ]]; then
+                    ESV_BEHAVIORAL_RECEIPT_DIR="${p_rdir}" rbg_run_lowprio "${runner_bin}" \
+                        --repo "${repo_root}" \
+                        --mode cpu \
+                        --list "${p_list}" \
+                        --v-bin "${v_bin}" \
+                        --vcache "${vcache}" \
+                        --cache-dir "${repo_root}/.v3cache/test_bins" \
+                        --work-tmp "${p_log}" \
+                        --fail-fast "${work_dir}/fail_fast_${m_idx}" \
+                        --jobs 1 \
+                        --run-jobs 1 \
+                        --cc-mode "${cc_mode}" \
+                        --timeout 30 \
+                        --slow-ms 5000 > "${p_out}" 2>&1 8>&- 9>&-
+                    _rc=$?
+                else
+                    local -a cc_flags=() p_files=()
+                    if [[ "${cc_mode}" == "tcc" ]]; then
+                        cc_flags=(-cc tcc)
+                    fi
+                    mapfile -t p_files < "${p_list}"
+                    local vtmp="${p_log}/vtmp"
+                    mkdir -p "${vtmp}"
+                    (
+                        cd "${repo_root}" &&
+                        ESV_BEHAVIORAL_RECEIPT_DIR="${p_rdir}" \
+                        VTMP="${vtmp}" V3CACHE="${vcache}" VJOBS=1 \
+                        rbg_run_lowprio "${v_bin}" "${cc_flags[@]}" -enable-globals -path "src:@vlib:@vmodules" \
+                            test -timeout 30 "${p_files[@]}"
+                    ) > "${p_out}" 2>&1 8>&- 9>&-
+                    _rc=$?
+                fi
+                printf '%d\n' "${_rc}" > "${p_rc_f}"
+            ) 8>&- 9>&- &
+            pids+=("$!")
+            active=$((active + 1))
+        done
+        set +e
+        wait "${pids[@]}"
+        set -e
+        for ((m_idx = 0; m_idx < ${#miss_pkgs[@]}; m_idx++)); do
+            pkg_dir="${miss_pkgs[${m_idx}]}"
+            p_slug="${pkg_dir//\//_}"
+            p_hash="${miss_hashes[${m_idx}]}"
+            p_cdir="${miss_dirs[${m_idx}]}"
+            local _prc=1
+            [[ -f "${pkg_rcs[${m_idx}]}" ]] && _prc="$(<"${pkg_rcs[${m_idx}]}")"
+            if [[ "${_prc}" -ne 0 ]]; then
+                echo "FAIL [runtime_behavioral_gate] package ${pkg_dir} failed (rc=${_prc})" >&2
+                [[ -f "${pkg_outs[${m_idx}]}" ]] && tail -n 30 "${pkg_outs[${m_idx}]}" >&2
+                run_rc=1
+                continue
+            fi
+            for rf in "${pkg_rcpt_dirs[${m_idx}]}"/*.receipt; do
+                if [[ -f "${rf}" ]]; then
+                    cp -f "${rf}" "${receipt_dir}/${p_slug}__$(basename "${rf}")"
+                fi
+            done
+            if [[ "${NO_CACHE}" -eq 0 && -n "${p_hash}" ]]; then
+                mkdir -p "${suite_cache_root}"
+                local st_dir=""
+                st_dir="$(mktemp -d "${p_cdir}.tmp.XXXXXX")"
+                for rf in "${pkg_rcpt_dirs[${m_idx}]}"/*.receipt; do
+                    if [[ -f "${rf}" ]]; then
+                        cp -f "${rf}" "${st_dir}/$(basename "${rf}")"
+                    fi
+                done
+                printf 'ok\n' > "${st_dir}/.verified"
+                rm -rf "${p_cdir}"
+                mv -f "${st_dir}" "${p_cdir}"
+                local old_dir=""
+                for old_dir in "${suite_cache_root}/rbg_pkg_${p_slug}_"*; do
+                    [[ -d "${old_dir}" ]] || continue
+                    if [[ "${old_dir}" != "${p_cdir}" && "${old_dir}" != *.tmp.* ]]; then
+                        rm -rf "${old_dir}"
+                    fi
+                done
+                if [[ "${pkg_dir}" == "src/server" && -n "${knob_shared_dir}" ]]; then
+                    local ks_tmp2=""
+                    ks_tmp2="$(mktemp -d "${knob_shared_dir}.tmp.XXXXXX")"
+                    for rf in "${pkg_rcpt_dirs[${m_idx}]}"/*.receipt; do
+                        if [[ -f "${rf}" ]]; then
+                            cp -f "${rf}" "${ks_tmp2}/$(basename "${rf}")"
+                        fi
+                    done
+                    printf 'ok\n' > "${ks_tmp2}/.verified"
+                    rm -rf "${knob_shared_dir}"
+                    mv -f "${ks_tmp2}" "${knob_shared_dir}"
+                    for old_dir in "${suite_cache_root}/rbg_knob_shared_"*; do
+                        [[ -d "${old_dir}" ]] || continue
+                        if [[ "${old_dir}" != "${knob_shared_dir}" && "${old_dir}" != *.tmp.* ]]; then
+                            rm -rf "${old_dir}"
+                        fi
+                    done
+                fi
+            fi
+        done
+        if [[ "${RBG_KNOB_LOCK_HELD:-0}" -eq 1 ]]; then
+            flock -u 8 2>/dev/null || :
+            exec 8>&- 2>/dev/null || :
+            RBG_KNOB_LOCK_HELD=0
+        fi
+    fi
+
+    if [[ "${run_rc}" -ne 0 ]]; then
+        echo "FAIL [runtime_behavioral_gate] behavioral oracle test execution failed (rc=${run_rc})" >&2
         return 1
     fi
-    echo "PASS [behavioral_suites] executed ${#suites[@]} live behavioral oracle suite(s)"
+    echo "PASS [behavioral_suites] verified ${#RBG_SUITES[@]} live behavioral oracle suite(s) across ${#pkg_order[@]} pkg bundle(s) (ran_pkgs=${#miss_pkgs[@]}, cached_suites=${cache_hits})"
     return 0
 }
 
@@ -420,13 +717,12 @@ rbg_compute_cache_hash() {
         return 1
     fi
     local gate_meta=""
-    gate_meta="$(gate_cache_hash_files "${repo_root}" \
-        "scripts/gates/runtime_behavioral_gate.sh" \
-        "scripts/lib/gate_cache.sh" \
-        "scripts/gates/param_propagation_manifest.txt" \
-        "scripts/gates/knob_runtime_manifest.txt")" || return 1
-    gate_cache_emit_v_pkg_closure_nul "${repo_root}" "src/diffusion" "src/server" "src/cognition" "src/config" | \
-        gate_cache_hash_nul_stdin "${repo_root}" "runtime_behavioral_gate_v2:${gate_meta}"
+    gate_meta="$(rbg_gate_meta_hash "${repo_root}")" || return 1
+    {
+        gate_cache_emit_v_pkg_closure_nul "${repo_root}" "${RBG_SUITES[@]}"
+        [[ -f "${repo_root}/src/diffusion/image_ops_schema.v" ]] && printf 'src/diffusion/image_ops_schema.v\0'
+        [[ -f "${repo_root}/src/server/image_agent_store.v" ]] && printf 'src/server/image_agent_store.v\0'
+    } | gate_cache_hash_nul_stdin "${repo_root}" "runtime_behavioral_gate_v6:${gate_meta}"
 }
 
 run_gate() {
@@ -435,8 +731,37 @@ run_gate() {
     local t0 t1 elapsed_ms
     t0="$(rbg_now_ms)"
 
+    if command -v flock >/dev/null 2>&1; then
+        mkdir -p "${repo_root}/.v3cache"
+        local lock_file="${repo_root}/.v3cache/.runtime_behavioral_gate.lock"
+        exec 9>"${lock_file}"
+        RBG_LOCK_HELD=1
+        if ! flock -w 30 9; then
+            echo "FAIL [runtime_behavioral_gate] timed out waiting 30s for single-flight lock ${lock_file}" >&2
+            return 1
+        fi
+    fi
+
+    local mf="" mline="" mcnt=0
+    for mf in "scripts/gates/param_propagation_manifest.txt" "scripts/gates/knob_runtime_manifest.txt"; do
+        if [[ ! -f "${repo_root}/${mf}" ]]; then
+            echo "FAIL [runtime_behavioral_gate] missing required manifest: ${mf}" >&2
+            return 1
+        fi
+        mcnt=0
+        while IFS= read -r mline || [[ -n "${mline}" ]]; do
+            mline="${mline%%#*}"
+            mline="${mline#"${mline%%[![:space:]]*}"}"
+            [[ -n "${mline}" ]] && mcnt=$((mcnt + 1))
+        done < "${repo_root}/${mf}"
+        if (( mcnt == 0 )); then
+            echo "FAIL [runtime_behavioral_gate] empty required manifest: ${mf}" >&2
+            return 1
+        fi
+    done
+
     local cache_hash=""
-    if [[ "${NO_CACHE}" -eq 0 ]]; then
+    if [[ "${NO_CACHE}" -eq 0 && -d "${repo_root}/.v3cache/behavioral_receipts" ]]; then
         cache_hash="$(rbg_compute_cache_hash "${repo_root}" 2>/dev/null || printf '')"
         if [[ -n "${cache_hash}" ]] && gate_cache_try_hit "${repo_root}" "runtime_behavioral_gate" "${cache_hash}"; then
             return 0
@@ -445,6 +770,7 @@ run_gate() {
 
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/runtime_behavioral_gate.XXXXXX")"
     local receipt_dir="${WORK_TMP}/receipts"
+    local persist_dir="${repo_root}/.v3cache/behavioral_receipts"
     local payload_file="${WORK_TMP}/payload.out"
     mkdir -p "${receipt_dir}"
 
@@ -463,6 +789,22 @@ run_gate() {
         t1="$(rbg_now_ms)"
         elapsed_ms=$((t1 - t0))
         if [[ "${failures}" -eq 0 ]]; then
+            # Persist verified post-assertion receipts into .v3cache/behavioral_receipts/
+            # atomically so es-solution-graph consumes real runtime_verified_nodes.
+            local stage_dir="${persist_dir}.tmp.$$"
+            rm -rf "${stage_dir}"
+            mkdir -p "${stage_dir}"
+            local rf copied=0
+            for rf in "${receipt_dir}"/*.receipt; do
+                if [[ -f "${rf}" ]]; then
+                    cp -f "${rf}" "${stage_dir}/$(basename "${rf}")"
+                    copied=$((copied + 1))
+                fi
+            done
+            rm -rf "${persist_dir}"
+            mkdir -p "$(dirname "${persist_dir}")"
+            mv -f "${stage_dir}" "${persist_dir}"
+            echo "INFO [behavioral_receipts] persisted ${copied} receipt file(s) to .v3cache/behavioral_receipts/"
             echo "VERDICT: GREEN (runtime behavioral receipts verified in ${elapsed_ms}ms)"
         else
             echo "VERDICT: RED (${failures} failing runtime behavioral check(s) in ${elapsed_ms}ms)"
@@ -626,6 +968,28 @@ EOF
     verify_param_propagation_receipts "${fx}" "${r_pos}" >/dev/null || { echo "SELF-TEST FAIL pos_param_prop_hook" >&2; return 1; }
     verify_knob_runtime_receipts "${fx}" "${r_pos}" >/dev/null || { echo "SELF-TEST FAIL pos_knob_hook" >&2; return 1; }
     echo "  [PASS] Sabotage 4 + Positive control (modular param_prop & knob hooks): RED caught / GREEN"
+
+    # Sabotage 4b: missing and empty manifests MUST FAIL CLOSED (FR-5)
+    local fx_miss="${WORK_TMP}/fixture_miss_manifest"
+    mkdir -p "${fx_miss}/scripts/gates"
+    set +e
+    out="$(verify_param_propagation_receipts "${fx_miss}" "${r_pos}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 || "${out}" != *"manifest missing"* ]]; then
+        echo "SELF-TEST FAIL sabotage_missing_manifest did not fail closed (rc=${rc}): ${out}" >&2
+        return 1
+    fi
+    printf '# empty manifest comment only\n' > "${fx_miss}/scripts/gates/knob_runtime_manifest.txt"
+    set +e
+    out="$(verify_knob_runtime_receipts "${fx_miss}" "${r_pos}" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 || "${out}" != *"manifest empty"* ]]; then
+        echo "SELF-TEST FAIL sabotage_empty_manifest did not fail closed (rc=${rc}): ${out}" >&2
+        return 1
+    fi
+    echo "  [PASS] Sabotage 4b (missing/empty manifest fail-closed): RED caught"
 
     # Real-repo dynamic single-source extraction sanity check
     local real_ops="" real_tools="" ops_n=0 tools_n=0

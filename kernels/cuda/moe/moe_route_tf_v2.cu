@@ -96,7 +96,10 @@ __device__ __forceinline__ void tf_mma_m16n8k16_f16(
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
-    (void)d; (void)a; (void)b0; (void)b1;
+    (void)d;
+    (void)a;
+    (void)b0;
+    (void)b1;
 #endif
 }
 

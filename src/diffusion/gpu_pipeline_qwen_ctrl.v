@@ -135,7 +135,7 @@ fn qp_ctrl_encode_cond_in(mut rt GpuQwenImageRuntime, ctrl_img &DecodedPixels, s
 		return d_feat
 	}
 	if w_buf.shape.len == 4 {
-		d_chw, c_out, h_out, w_out := qp_ctrl_apply_conv_layer(&rt.controlnet_weights,
+		d_chw, c_out, h_out, w_out := qp_ctrl_apply_conv_layer(rt.controlnet_weights,
 			'controlnet_cond_in', d_lat_bf16, z_dim, lat_h, lat_w, ps, mut scope, rt.stream)!
 		if c_out != hidden || h_out != ph || w_out != pw {
 			return error('generate_gpu: controlnet_cond_in conv output (${c_out},${h_out},${w_out}) != (${hidden},${ph},${pw})')
@@ -191,7 +191,7 @@ fn qp_ctrl_encode_hint_block(mut rt GpuQwenImageRuntime, ctrl_img &DecodedPixels
 		} else {
 			1
 		}
-		d_next, nc, nh, nw := qp_ctrl_apply_conv_layer(&rt.controlnet_weights,
+		d_next, nc, nh, nw := qp_ctrl_apply_conv_layer(rt.controlnet_weights,
 			'input_hint_block.${idx}', cur, cur_c, cur_h, cur_w, stride, mut scope, rt.stream)!
 		cur = d_next
 		cur_c = nc
@@ -256,7 +256,7 @@ fn qp_prepare_controlnet_residuals(mut rt GpuQwenImageRuntime, stage &WorkflowSt
 	if control_maps.len == 0 {
 		return []voidptr{}, false
 	}
-	if !rt.has_controlnet {
+	if !rt.has_controlnet || rt.controlnet_weights == unsafe { nil } {
 		return error('generate_gpu: control_maps requested (${control_maps.len}) without loaded real ControlNet weights')
 	}
 	mut active_units := []ControlNetUnit{}

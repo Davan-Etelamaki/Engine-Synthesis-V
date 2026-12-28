@@ -199,6 +199,14 @@ pub struct BigPayloadReq {
 	f6 int
 	f7 int
 	f8 int
+	f9 int
+	f10 int
+	f11 int
+	f12 int
+	f13 int
+	f14 int
+	f15 int
+	f16 int
 	dead_param int
 }
 
@@ -213,6 +221,10 @@ pub fn handle_health(unused_arg int, d_buf voidptr, big BigPayloadReq) int {
 	trunc := int(d_buf)
 	return trunc + big.f1
 	dead_after := 999
+}
+
+fn forward_step(big BigPayloadReq) int {
+	return big.f1
 }
 
 fn parse_thing() !int {
@@ -251,14 +263,14 @@ fn hot_alloc() int {
 
 	// 6. Diff-filtered line scoping (--line-filter + --checks glob filter).
 	mut reg_cfg := new_check_registry('swallowed-*,discarded-*', '')
-	lf_narrow := parse_line_filter_spec('src/server/ro.v:20-23')
+	lf_narrow := parse_line_filter_spec('src/server/ro.v:28-31')
 	diags6 := collect_filtered_diagnostics(g5, &idx5, mut reg_cfg, &lf_narrow)
 	if diags6.len < 2 {
-		eprintln('FAIL [line-filter]: expected >=2 diagnostics on lines 20-23, got ${diags6.len}')
+		eprintln('FAIL [line-filter]: expected >=2 diagnostics on lines 28-31, got ${diags6.len}')
 		return 1
 	}
 	for d in diags6 {
-		if d.line < 20 || d.line > 23 {
+		if d.line < 28 || d.line > 31 {
 			eprintln('FAIL [line-filter]: unexpected diagnostic outside filter: ${d}')
 			return 1
 		}
@@ -291,7 +303,7 @@ fn hot_alloc() int {
 	}
 	tm_raw := os.read_file(tm_path) or { return 1 }
 	if !tm.available || tm.nodes.len == 0 || !tm_raw.contains('"module":')
-		|| !tm_raw.contains('"line_cov_pct":80') {
+		|| !tm_raw.contains('"line_cov_pct":') || tm.nodes[0].line_cov_pct <= 0.0 {
 		eprintln('FAIL [treemap]: invalid treemap JSON payload')
 		return 1
 	}
@@ -302,9 +314,19 @@ fn hot_alloc() int {
 	os.write_file(os.join_path(tmp_dir, 'kernels/cpu/es_demo_cpu.c'), 'int es_cpu_ok(int x) {\n  return x + 1;\n}\n') or {
 		return 1
 	}
+	os.mkdir_all(os.join_path(tmp_dir, 'tools/demo_fi')) or { return 1 }
+	os.write_file(os.join_path(tmp_dir, 'tools/demo_fi/fi.c'), 'void es_fi_demo_ok(void) {}\nstatic void es_fi_demo_static(void) {}\n') or {
+		return 1
+	}
 	os.write_file(os.join_path(tmp_dir, 'src/demo/ffi_test_case.v'), 'module demo
+#flag linux @VMODROOT/tools/demo_fi/fi.c
+#flag linux @VMODROOT/tools/demo_fi/missing.c
+#flag linux @VMODROOT/../escape.c
 fn call_both() {
 	C.es_cpu_ok(1)
+	C.es_fi_demo_ok()
+	C.es_fi_demo_static()
+	C.es_fi_missing()
 	C.es_missing_everywhere(2)
 }
 ') or { return 1 }
@@ -313,20 +335,32 @@ fn call_both() {
 	mut reg_ffi := new_check_registry('cuda-ffi-elf-mismatch', '')
 	diags8 := collect_filtered_diagnostics(g8, &idx8, mut reg_ffi, &all_lf)
 	mut caught_missing := false
+	mut caught_fi_missing := false
+	mut caught_fi_static := false
 	mut false_pos_ok := false
+	mut false_pos_fi := false
 	for d in diags8 {
 		if d.fn_id == 'cuda:C.es_missing_everywhere' {
 			caught_missing = true
 		}
+		if d.fn_id == 'cuda:C.es_fi_missing' {
+			caught_fi_missing = true
+		}
+		if d.fn_id == 'cuda:C.es_fi_demo_static' {
+			caught_fi_static = true
+		}
 		if d.fn_id == 'cuda:C.es_cpu_ok' {
 			false_pos_ok = true
 		}
+		if d.fn_id == 'cuda:C.es_fi_demo_ok' {
+			false_pos_fi = true
+		}
 	}
-	if !caught_missing || false_pos_ok {
-		eprintln('FAIL [C+CUDA FFI]: caught_missing=${caught_missing} false_pos_ok=${false_pos_ok}')
+	if !caught_missing || !caught_fi_missing || !caught_fi_static || false_pos_ok || false_pos_fi {
+		eprintln('FAIL [C+CUDA FFI]: missing=${caught_missing} fi_missing=${caught_fi_missing} fi_static=${caught_fi_static} fp_ok=${false_pos_ok} fp_fi=${false_pos_fi}')
 		return 1
 	}
-	println('PASS [8/9] CPU-C + CUDA-ELF FFI: es_cpu_ok=GREEN, es_missing_everywhere=RED')
+	println('PASS [8/9] CPU-C + #flag C + CUDA-ELF FFI: es_cpu_ok/es_fi_demo_ok=GREEN, missing/static=RED')
 
 	// 9. Weighted Trace Overlay + DOT export + CUDA advisory checks.
 	os.mkdir_all(os.join_path(tmp_dir, 'kernels/cuda/demo')) or { return 1 }

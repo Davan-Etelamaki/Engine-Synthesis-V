@@ -458,7 +458,8 @@ fn test_classify_sd35_flux2_tightened_qwen_triggers_and_dtype_guard() {
 	assert bad_dt_rej
 
 	// Per-arch real total_blocks mapping.
-	assert arch_lora_total_blocks(.qwen_image_21, 'transformer_blocks.10.attn.to_q') == 60
+	assert arch_lora_total_blocks(.qwen_image_21, 'transformer_blocks.10.attn.to_q') == 32
+	assert arch_lora_total_blocks(.qwen_image_v1, 'transformer_blocks.10.attn.to_q') == 60
 	assert arch_lora_total_blocks(.flux1, 'double_blocks.2.img_attn.qkv') == 19
 	assert arch_lora_total_blocks(.flux1, 'single_blocks.12.linear1') == 38
 	assert arch_lora_total_blocks(.sd35, 'joint_blocks.5.x_block.attn.qkv') == 38

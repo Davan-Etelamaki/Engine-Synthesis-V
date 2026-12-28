@@ -179,13 +179,12 @@ pub fn resolve_controlnet_safetensors_path(controlnet_dir string, model_name str
 	}
 
 	norm_name := clean_name.replace('\\', '/')
-	mut file_candidates := []string{cap: 3}
+	mut file_candidates := []string{cap: 2}
 	if is_safetensors_filename(norm_name) {
 		file_candidates << os.join_path(root_real, norm_name)
 	} else {
 		file_candidates << os.join_path(root_real, norm_name)
 		file_candidates << os.join_path(root_real, '${norm_name}.safetensors')
-		file_candidates << os.join_path(root_real, '${norm_name}-EXL3-5bit.safetensors')
 	}
 	for cand in file_candidates {
 		check_candidate_confined(root_real, cand)!
@@ -215,6 +214,44 @@ pub fn resolve_controlnet_safetensors_path(controlnet_dir string, model_name str
 				return os.real_path(full)
 			}
 		}
+	}
+
+	mut root_entries := os.ls(root_real) or { []string{} }
+	root_entries.sort()
+	mut ci_match := ''
+	q_low := norm_name.to_lower()
+	q_stem := strip_asset_quant_and_ext(norm_name)
+	mut stem_matches := []string{}
+	for e in root_entries {
+		if !is_safetensors_filename(e) {
+			continue
+		}
+		e_low := e.to_lower()
+		base_low := e_low.all_before_last('.safetensors')
+		is_ci := e_low == q_low || base_low == q_low
+		is_stem := q_stem.len > 0 && strip_asset_quant_and_ext(e) == q_stem
+		if !is_ci && !is_stem {
+			continue
+		}
+		full := os.join_path(root_real, e)
+		check_candidate_confined(root_real, full)!
+		if !os.is_file(full) {
+			continue
+		}
+		if is_ci {
+			ci_match = full
+			break
+		}
+		stem_matches << full
+	}
+	if ci_match.len > 0 {
+		return os.real_path(ci_match)
+	}
+	if stem_matches.len == 1 {
+		return os.real_path(stem_matches[0])
+	}
+	if stem_matches.len > 1 {
+		return error('controlnet name "${clean_name}" is ambiguous in ${clean_dir} (${stem_matches.len} quant-stem matches)')
 	}
 	return error('controlnet safetensors not found for "${clean_name}" in ${clean_dir}')
 }
@@ -656,14 +693,13 @@ pub fn resolve_live_unet_controlnets(eng_opt &DiffusionEngine, controlnet_dir st
 		mut out := []GpuClassicControlNet{cap: models.len}
 		for name in models {
 			key := name.trim_space()
-			if mut w := eng.gpu_controlnet_cache[key] {
-				out << GpuClassicControlNet{
-					name:         name
-					hint_strides: classic_controlnet_hint_strides()
-					weights:      unsafe { &w }
-				}
-			} else {
+			w := eng.gpu_controlnet_cache[key] or {
 				return error('resolve_live_unet_controlnets: ${key} missing from gpu_controlnet_cache after load')
+			}
+			out << GpuClassicControlNet{
+				name:         name
+				hint_strides: classic_controlnet_hint_strides()
+				weights:      w
 			}
 		}
 		return out
@@ -723,7 +759,9 @@ fn (mut e DiffusionEngine) load_gpu_controlnet_cached_pinned(name string, path s
 		w_val := load_gpu_classic_controlnet_weights(path, arch, stream)!
 		e.controlnet_seq++
 		sz := if w_val.total_vram_bytes > 0 { w_val.total_vram_bytes } else { file_sz }
-		e.gpu_controlnet_cache[key] = w_val
+		e.gpu_controlnet_cache[key] = &GpuModelWeights{
+			...w_val
+		}
 		e.controlnet_lru[key] = CachedAssetMeta{
 			size_bytes: sz
 			seq:        e.controlnet_seq
@@ -972,7 +1010,9 @@ fn (mut e DiffusionEngine) load_gpu_sd35_controlnet_cached_pinned(name string, p
 		w_val, nb := load_gpu_sd35_controlnet_weights(path, stream)!
 		e.controlnet_seq++
 		sz := if w_val.total_vram_bytes > 0 { w_val.total_vram_bytes } else { file_sz }
-		e.gpu_controlnet_cache[key] = w_val
+		e.gpu_controlnet_cache[key] = &GpuModelWeights{
+			...w_val
+		}
 		e.controlnet_lru[key] = CachedAssetMeta{
 			size_bytes: sz
 			seq:        e.controlnet_seq
@@ -1030,14 +1070,13 @@ fn resolve_live_sd35_controlnets(eng_opt &DiffusionEngine, controlnet_dir string
 		mut out := []GpuSd35ControlNet{cap: models.len}
 		for i, name in models {
 			key := name.trim_space()
-			if mut w := eng.gpu_controlnet_cache[key] {
-				out << GpuSd35ControlNet{
-					name:       name
-					num_blocks: block_counts[i]
-					weights:    unsafe { &w }
-				}
-			} else {
+			w := eng.gpu_controlnet_cache[key] or {
 				return error('resolve_live_sd35_controlnets: ${key} missing from gpu_controlnet_cache after load')
+			}
+			out << GpuSd35ControlNet{
+				name:       name
+				num_blocks: block_counts[i]
+				weights:    w
 			}
 		}
 		return out

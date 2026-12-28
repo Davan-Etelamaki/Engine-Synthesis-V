@@ -1,5 +1,6 @@
 # Scope: check_cuda_malloc_managed extracted from scripts/check_zero_unwired.sh so
 #        the gate stays under the 1500-LOC monolith limit. Pure function, sourced.
+set -o pipefail
 _CM_IN_BLOCK=0
 _CM_IN_DQ=0
 _CM_CLEAN=""
@@ -23,29 +24,79 @@ _cm_strip_c() {
     while (( i < n )); do
         rem="${raw:i}"; best=-1
         if (( _CM_IN_BLOCK )); then
-            if [[ "$rem" == *"*/"* ]]; then pre="${rem%%"*/"*}"; out+=" "; i=$((i + ${#pre} + 2)); _CM_IN_BLOCK=0; else i=$n; fi
+            if [[ "$rem" == *"*/"* ]]; then
+                pre="${rem%%"*/"*}"
+                out+=" "
+                i=$((i + ${#pre} + 2))
+                _CM_IN_BLOCK=0
+            else
+                i=$n
+            fi
             continue
         fi
         if (( _CM_IN_DQ )); then
-            if [[ "$rem" == *"$bs"* ]]; then pre="${rem%%"$bs"*}"; best=${#pre}; fi
-            if [[ "$rem" == *"$dq"* ]]; then pre="${rem%%"$dq"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-            if (( best < 0 )); then i=$n; continue; fi
+            if [[ "$rem" == *"$bs"* ]]; then
+                pre="${rem%%"$bs"*}"
+                best=${#pre}
+            fi
+            if [[ "$rem" == *"$dq"* ]]; then
+                pre="${rem%%"$dq"*}"
+                pos=${#pre}
+                if (( best < 0 || pos < best )); then
+                    best=$pos
+                fi
+            fi
+            if (( best < 0 )); then
+                i=$n
+                continue
+            fi
             i=$((i + best)); ch="${raw:i:1}"
-            if [[ "$ch" == "$bs" ]]; then i=$((i + 2)); continue; fi
-            if [[ "$ch" == "$dq" ]]; then _CM_IN_DQ=0; out+=" "; fi
+            if [[ "$ch" == "$bs" ]]; then
+                i=$((i + 2))
+                continue
+            fi
+            if [[ "$ch" == "$dq" ]]; then
+                _CM_IN_DQ=0
+                out+=" "
+            fi
             i=$((i + 1)); continue
         fi
-        if [[ "$rem" == *"$sl"* ]]; then pre="${rem%%"$sl"*}"; best=${#pre}; fi
-        if [[ "$rem" == *"$dq"* ]]; then pre="${rem%%"$dq"*}"; pos=${#pre}; if (( best < 0 || pos < best )); then best=$pos; fi; fi
-        if (( best < 0 )); then out+="$rem"; i=$n; continue; fi
-        if (( best > 0 )); then out+="${rem:0:best}"; i=$((i + best)); fi
+        if [[ "$rem" == *"$sl"* ]]; then
+            pre="${rem%%"$sl"*}"
+            best=${#pre}
+        fi
+        if [[ "$rem" == *"$dq"* ]]; then
+            pre="${rem%%"$dq"*}"
+            pos=${#pre}
+            if (( best < 0 || pos < best )); then
+                best=$pos
+            fi
+        fi
+        if (( best < 0 )); then
+            out+="$rem"
+            i=$n
+            continue
+        fi
+        if (( best > 0 )); then
+            out+="${rem:0:best}"
+            i=$((i + best))
+        fi
         ch="${raw:i:1}"; nxt=""; (( i + 1 < n )) && nxt="${raw:i+1:1}"
         if [[ "$ch" == "$sl" ]]; then
             if [[ "$nxt" == "$sl" ]]; then break; fi
-            if [[ "$nxt" == "*" ]]; then _CM_IN_BLOCK=1; out+=" "; i=$((i + 2)); continue; fi
+            if [[ "$nxt" == "*" ]]; then
+                _CM_IN_BLOCK=1
+                out+=" "
+                i=$((i + 2))
+                continue
+            fi
             out+="$sl"; i=$((i + 1)); continue
         fi
-        if [[ "$ch" == "$dq" ]]; then _CM_IN_DQ=1; i=$((i + 1)); continue; fi
+        if [[ "$ch" == "$dq" ]]; then
+            _CM_IN_DQ=1
+            i=$((i + 1))
+            continue
+        fi
         out+="$ch"; i=$((i + 1))
     done
     _CM_CLEAN="$out"

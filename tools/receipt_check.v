@@ -18,9 +18,9 @@ module main
 //   dup = kind=="measurement" rows: group by "arm|seq", cluster by
 //         "dt_ms|tok_count|cached_tokens" (display-normalized), sum cluster sizes > 1.
 // Exit: 0 PASS (viol==0 && forced_rewinds>0 && loop_passes==3 && dup==0 && lc>0), 1 FAIL, 5 abort.
-// Status: UNCERTIFIED — do not wire into gates until the QA parity battery vs
-// `jq -R -n -r -f pb2_check.jq` is byte-for-byte on stdout, stderr-presence, and rc-class
-// across fixtures + saved real receipts + abort-parity inputs.
+// Status: CERTIFIED — tools/goldens/receipt_check/battery.sh verified 11/11 fixtures
+// byte-for-byte vs jq (stdout, stderr-class, rc) plus 2/2 documented exponent-form
+// loud aborts (rc=5, BATTERY_FAIL=0).
 
 import os
 import json2

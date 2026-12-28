@@ -244,11 +244,18 @@ fn test_upstream_sse_error_payload_surfaced() {
 	mut finish_reason_out := []string{}
 	mut dummy_conn := net.TcpConn{}
 	mut saw_err := ''
-	process_upstream_sse_event_data('{"error":{"message":"boom"}}', 1, mut reasoning_sb, mut
-		content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut dummy_conn) or {
-		saw_err = err.msg()
-	}
-	assert saw_err == 'upstream_sse_error:boom'
+	mut em_err := [false]
+	// Rule 43: free-form error.message snippets are redacted; only allowlisted error.code surfaces.
+	process_upstream_sse_event_data_ex('{"error":{"message":"boom"}}', 1, mut reasoning_sb, mut
+		content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut em_err, mut
+		dummy_conn) or { saw_err = err.msg() }
+	assert saw_err == 'upstream_sse_error'
+
+	saw_err = ''
+	process_upstream_sse_event_data_ex('{"error":{"code":"rate_limit_exceeded","message":"boom"}}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut
+		finish_reason_out, mut em_err, mut dummy_conn) or { saw_err = err.msg() }
+	assert saw_err == 'upstream_sse_error:rate_limit_exceeded'
 }
 
 fn test_failed_diffusion_does_not_block_second_attempt_same_turn() {
@@ -464,6 +471,12 @@ fn test_agent_tool_call_name_normalization_and_upstream_id_remapping() {
 	assert normalize_agent_tool_call_name('analyze_image_regionorec00000020') == 'analyze_image_region'
 	assert normalize_agent_tool_call_name('run_diffusion_editorec00000023') == 'run_diffusion_edit'
 	assert normalize_agent_tool_call_name('inspect_resultc00000019') == 'inspect_result'
+	assert normalize_agent_tool_call_name('run_diffusion_edit_yu00000011') == 'run_diffusion_edit'
+	assert normalize_agent_tool_call_name('inspect_result_yu00000013') == 'inspect_result'
+	yu_n, yu_id := normalize_agent_tool_call_name_and_id('run_diffusion_edit_yu00000011')
+	assert yu_n == 'run_diffusion_edit' && yu_id == 'yu00000011'
+	ir_n, ir_id := normalize_agent_tool_call_name_and_id('inspect_result_yu00000013')
+	assert ir_n == 'inspect_result' && ir_id == 'yu00000013'
 
 	// 2. Cumulative / single-chunk SSE merge keeps known names intact and normalizes mangled chunks.
 	assert merge_agent_tool_call_name('', 'inspect_result_edcall_chatcmpl-26_0') == 'inspect_result'
@@ -482,6 +495,9 @@ fn test_agent_tool_call_name_normalization_and_upstream_id_remapping() {
 	assert normalize_agent_tool_call_name('inspect_result_too_long_glue_suffix_call_chatcmpl-1_0') == 'inspect_result_too_long_glue_suffix_call_chatcmpl-1_0'
 	assert normalize_agent_tool_call_name('inspect_resultlonggluec00000019') == 'inspect_resultlonggluec00000019'
 	assert normalize_agent_tool_call_name('inspect_resultore') == 'inspect_resultore'
+	assert normalize_agent_tool_call_name('unknown_foo_yu00000011') == 'unknown_foo_yu00000011'
+	assert normalize_agent_tool_call_name('run_diffusion_edit_extra') == 'run_diffusion_edit_extra'
+	assert normalize_agent_tool_call_name('run_diffusion_edit_magic') == 'run_diffusion_edit_magic'
 	assert merge_agent_tool_call_name('', 'shell_exec_call_chatcmpl-1_0') == 'shell_exec_call_chatcmpl-1_0'
 
 	// Verify genuine unknown tool with `call_chatcmpl-*` suffix still fails closed in dispatcher.
@@ -500,12 +516,25 @@ fn test_agent_tool_call_name_normalization_and_upstream_id_remapping() {
 	mut tc_builders := map[int]AgentToolCallBuilder{}
 	mut slot_redirects := map[int]int{}
 	mut fr := []string{}
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-26_0","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_chatcmpl-21_0","function":{"name":"run_diffusion_edit-yetcall_chatcmpl-21_0","arguments":"{\\"prompt\\":\\"fix\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	mut em := [false]
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-26_0","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_chatcmpl-21_0","function":{"name":"run_diffusion_edit-yetcall_chatcmpl-21_0","arguments":"{\\"prompt\\":\\"fix\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 	assert tc_builders[0].name == 'inspect_result'
 	assert tc_builders[1].name == 'run_diffusion_edit'
+
+	// 4b. SSE stream path: `_yu00000011` / `_yu00000013` bleed normalizes name and populates id.
+	mut tc_yu := map[int]AgentToolCallBuilder{}
+	mut sr_yu := map[int]int{}
+	mut fr_yu := []string{}
+	mut em_yu := [false]
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"run_diffusion_edit_yu00000011","arguments":"{\\"prompt\\":\\"fix\\"}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_yu, mut sr_yu, mut fr_yu, mut em_yu, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_chatcmpl-99_1","function":{"name":"inspect_result_yu00000013","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_yu, mut sr_yu, mut fr_yu, mut em_yu, mut srv) or { false }
+	assert tc_yu[0].name == 'run_diffusion_edit' && tc_yu[0].id == 'yu00000011'
+	assert tc_yu[1].name == 'inspect_result' && tc_yu[1].id == 'yu00000013'
 
 	// 5. Upstream request serialization remaps `call_chatcmpl-*` IDs deterministically to 9-char
 	// alphanumeric IDs consistently across paired assistant.tool_calls[].id and tool.tool_call_id,

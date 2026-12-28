@@ -118,8 +118,8 @@ fn vwpg_max_abs_diff(a []f32, b []f32) f32 {
 	return mdiff
 }
 
-fn vwpg_greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) ForwardBatch {
-	return ForwardBatch{
+fn vwpg_greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) &ForwardBatch {
+	return &ForwardBatch{
 		token_ids:      toks
 		positions:      positions
 		seq_lens:       seq_lens

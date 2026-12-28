@@ -17,14 +17,14 @@ import time
 // Helpers for Synthetic Safetensors Construction (Temp Dir Cleaned via defer)
 // ============================================================================
 
-struct Cov4TensorSpec {
+struct PreloadCov4TensorSpec {
 	name  string
 	dtype string
 	shape []i64
 	data  []u8
 }
 
-fn cov4_write_safetensors(path string, tensors []Cov4TensorSpec, metadata map[string]string) ! {
+fn preload_cov4_write_safetensors(path string, tensors []PreloadCov4TensorSpec, metadata map[string]string) ! {
 	mut hdr := '{'
 	mut first := true
 	if metadata.len > 0 {
@@ -71,7 +71,7 @@ fn cov4_write_safetensors(path string, tensors []Cov4TensorSpec, metadata map[st
 	os.write_file_array(path, out)!
 }
 
-fn cov4_u16_le_bytes(vals []u16) []u8 {
+fn preload_cov4_u16_le_bytes(vals []u16) []u8 {
 	mut out := []u8{len: vals.len * 2}
 	for i, v in vals {
 		out[i * 2] = u8(v & 0xff)
@@ -80,7 +80,7 @@ fn cov4_u16_le_bytes(vals []u16) []u8 {
 	return out
 }
 
-fn cov4_f32_le_bytes(vals []f32) []u8 {
+fn preload_cov4_f32_le_bytes(vals []f32) []u8 {
 	mut out := []u8{len: vals.len * 4}
 	for i, v in vals {
 		binary.little_endian_put_u32(mut out[i * 4..i * 4 + 4], math.f32_bits(v))
@@ -88,7 +88,7 @@ fn cov4_f32_le_bytes(vals []f32) []u8 {
 	return out
 }
 
-fn cov4_make_temp_dir(tag string) !string {
+fn preload_cov4_make_temp_dir(tag string) !string {
 	dir := os.join_path(os.temp_dir(), 'esv_cov4_${tag}_${os.getpid()}_${time.now().unix_nano()}')
 	os.mkdir_all(dir)!
 	return dir
@@ -133,7 +133,7 @@ fn test_substrate_all_17_missing_pub_fns() {
 	}
 
 	// gpu_health.v: FaultLogEntry.to_json_line, append_fault_log, probe_now, check_stall
-	tmp_dir := cov4_make_temp_dir('substrate') or {
+	tmp_dir := preload_cov4_make_temp_dir('substrate') or {
 		assert false, 'mkdir failed: ${err}'
 		return
 	}
@@ -359,7 +359,7 @@ fn test_model_cpu_abliteration_eg2_loop_lora_qmmf() {
 
 	assert model.eg2_bf16_to_f32(0x3f80) == f32(1.0)
 	assert model.eg2_bf16_to_f32(0xc000) == f32(-2.0)
-	bf_bytes := cov4_u16_le_bytes([u16(0x3f80), 0xc000, 0x3f00])
+	bf_bytes := preload_cov4_u16_le_bytes([u16(0x3f80), 0xc000, 0x3f00])
 	bf_f32 := model.eg2_bf16_bytes_to_f32(bf_bytes)
 	assert bf_f32 == [f32(1.0), -2.0, 0.5]
 
@@ -402,7 +402,7 @@ fn test_model_cpu_abliteration_eg2_loop_lora_qmmf() {
 	id_mix.validate_stability(1e-5) or { assert false, 'identity mixer failed stability: ${err}' }
 
 	// lora_adapter.v: load_lora_stack (synthetic safetensors dry_run=true) + apply_module
-	tmp_dir := cov4_make_temp_dir('lora') or {
+	tmp_dir := preload_cov4_make_temp_dir('lora') or {
 		assert false, 'mkdir failed: ${err}'
 		return
 	}
@@ -410,24 +410,24 @@ fn test_model_cpu_abliteration_eg2_loop_lora_qmmf() {
 		os.rmdir_all(tmp_dir) or {}
 	}
 	lora_path := os.join_path(tmp_dir, 'adapter.safetensors')
-	cov4_write_safetensors(lora_path, [
-		Cov4TensorSpec{
+	preload_cov4_write_safetensors(lora_path, [
+		PreloadCov4TensorSpec{
 			name:  'layers.0.q_proj.lora_A.weight'
 			dtype: 'F16'
 			shape: [i64(2), 4]
 			data:  []u8{len: 16, init: u8(0x00)}
 		},
-		Cov4TensorSpec{
+		PreloadCov4TensorSpec{
 			name:  'layers.0.q_proj.lora_B.weight'
 			dtype: 'F16'
 			shape: [i64(4), 2]
 			data:  []u8{len: 16, init: u8(0x00)}
 		},
-		Cov4TensorSpec{
+		PreloadCov4TensorSpec{
 			name:  'layers.0.q_proj.alpha'
 			dtype: 'F32'
 			shape: [i64(1)]
-			data:  cov4_f32_le_bytes([f32(4.0)])
+			data:  preload_cov4_f32_le_bytes([f32(4.0)])
 		},
 	], {
 		'base_fingerprint': 'deadbeef1234'
@@ -488,20 +488,20 @@ fn test_parallel_preload_and_weight_keeper() {
 	for i := 0; i < big_raw.len; i++ {
 		big_raw[i] = u8((i * 7 + 3) & 0xFF)
 	}
-	cov4_write_safetensors(shard_path, [
-		Cov4TensorSpec{
+	preload_cov4_write_safetensors(shard_path, [
+		PreloadCov4TensorSpec{
 			name:  'model.embed_tokens.weight'
 			dtype: 'F16'
 			shape: [i64(16), 16]
 			data:  embed_raw
 		},
-		Cov4TensorSpec{
+		PreloadCov4TensorSpec{
 			name:  'model.layers.0.norm.weight'
 			dtype: 'BF16'
 			shape: [i64(4)]
 			data:  bf16_raw
 		},
-		Cov4TensorSpec{
+		PreloadCov4TensorSpec{
 			name:  'model.layers.0.q_proj.trellis'
 			dtype: 'U8'
 			shape: [i64(9000)]

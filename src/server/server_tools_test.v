@@ -392,3 +392,128 @@ fn test_server_tool_regressions_schema_errors_env_and_followup_extras() {
 	assert next_fb.override_prompt_ids.len == 0
 	assert next_fb.request_id == 'req-fallback'
 }
+
+fn test_run_python_is_removed_and_default_denied() {
+	cfg := make_test_tool_cfg()
+	mut ctx := new_server_tool_context(&cfg)
+	assert !is_server_tool('run_python')
+	raw := execute_server_tool(mut ctx, 'req-py', 'conv-py', 'run_python', '{"code":"print(1)"}')
+	obj := json2.decode[json2.Any](raw) or { panic('invalid JSON: ${err}: ${raw}') }.as_map()
+	assert (obj['error'] or { json2.Any('') }).str().contains('unknown server tool')
+}
+
+fn test_run_chat_server_tool_loop_uses_args_for_loop_guard() {
+	cfg := make_test_tool_cfg()
+	mut ctx := new_server_tool_context(&cfg)
+
+	// 3 distinct-arg calls to the same server tool across rounds must ALL execute without tripping loop guard.
+	distinct_out := run_chat_server_tool_loop(mut ctx, 'req-distinct', 'conv-distinct', false, fn (round int, _ []map[string]json2.Any) ServerToolRoundResult {
+		if round < 3 {
+			return ServerToolRoundResult{
+				finish_reason: 'tool_calls'
+				tool_calls:    [
+					ServerToolCallItem{
+						id:        'c_${round}'
+						name:      'retrieve_stored_message'
+						args_json: '{"message_id":"msg_${round}"}'
+					},
+				]
+			}
+		}
+		return ServerToolRoundResult{
+			text:          'all distinct ok'
+			finish_reason: 'stop'
+		}
+	})
+	assert distinct_out.executed_tools.len == 3
+	assert distinct_out.text == 'all distinct ok'
+	assert distinct_out.finish_reason == 'stop'
+
+	// 3 identical-arg calls to the same server tool MUST trip the loop guard on the 3rd call.
+	identical_out := run_chat_server_tool_loop(mut ctx, 'req-ident', 'conv-ident', false, fn (round int, _ []map[string]json2.Any) ServerToolRoundResult {
+		return ServerToolRoundResult{
+			finish_reason: 'tool_calls'
+			tool_calls:    [
+				ServerToolCallItem{
+					id:        'ci_${round}'
+					name:      'retrieve_stored_message'
+					args_json: '{"message_id":"same_msg"}'
+				},
+			]
+		}
+	})
+	assert identical_out.executed_tools.len == 2
+	assert identical_out.finish_reason == 'stop'
+}
+
+fn test_responses_and_anthropic_tool_loops_detect_reordered_key_repeats() {
+	cfg := make_test_tool_cfg()
+	mut ctx := new_server_tool_context(&cfg)
+
+	resp_out := run_responses_server_tool_loop(mut ctx, 'req-rloop', 'conv-rloop', false, fn (round int, _ []map[string]json2.Any, _ int, _ int) ServerToolRoundResult {
+		if round == 0 {
+			return ServerToolRoundResult{
+				finish_reason: 'tool_calls'
+				tool_calls:    [
+					ServerToolCallItem{ id: 'r1', name: 'retrieve_stored_message', args_json: '{"a":1,"b":2}' },
+					ServerToolCallItem{ id: 'r2', name: 'retrieve_stored_message', args_json: '{"b":2,"a":1}' },
+					ServerToolCallItem{ id: 'r3', name: 'retrieve_stored_message', args_json: '{"a":1, "b":2}' },
+					ServerToolCallItem{ id: 'r4', name: 'retrieve_stored_message', args_json: '{"b":2, "a":1}' },
+					ServerToolCallItem{ id: 'r5', name: 'retrieve_stored_message', args_json: '{"a":1,"b":2}' },
+					ServerToolCallItem{ id: 'r6', name: 'retrieve_stored_message', args_json: '{"b":2,"a":1}' },
+				]
+			}
+		}
+		return ServerToolRoundResult{ text: 'should not reach', finish_reason: 'stop' }
+	})
+	assert resp_out.executed_tools.len == 4
+	assert resp_out.finish_reason == 'stop'
+	assert resp_out.notices.any(it.contains('soft limit'))
+	assert resp_out.notices.any(it.contains('hard stop'))
+
+	anth_out := run_anthropic_server_tool_loop(mut ctx, 'req-aloop', 'conv-aloop', false, fn (round int, _ []map[string]json2.Any) ServerToolRoundResult {
+		if round == 0 {
+			return ServerToolRoundResult{
+				finish_reason: 'tool_use'
+				tool_calls:    [
+					ServerToolCallItem{ id: 'a1', name: 'retrieve_stored_message', args_json: '{"a":1,"b":2}' },
+					ServerToolCallItem{ id: 'a2', name: 'retrieve_stored_message', args_json: '{"b":2,"a":1}' },
+					ServerToolCallItem{ id: 'a3', name: 'retrieve_stored_message', args_json: '{"a":1, "b":2}' },
+					ServerToolCallItem{ id: 'a4', name: 'retrieve_stored_message', args_json: '{"b":2, "a":1}' },
+					ServerToolCallItem{ id: 'a5', name: 'retrieve_stored_message', args_json: '{"a":1,"b":2}' },
+				]
+			}
+		}
+		return ServerToolRoundResult{ text: 'should not reach', finish_reason: 'stop' }
+	})
+	assert anth_out.executed_tools.len == 4
+	assert anth_out.finish_reason == 'stop'
+	assert anth_out.notices.any(it.contains('soft limit'))
+	assert anth_out.notices.any(it.contains('hard stop'))
+}
+
+fn test_execute_server_tool_exposure_validation_and_error_normalization() {
+	cfg := make_test_tool_cfg()
+	mut ctx := new_server_tool_context(&cfg)
+	for bad in ['admin', 'system', 'all_tools', 'wildcard_exec'] {
+		raw := execute_server_tool(mut ctx, 'req-exp', 'conv-exp', bad, '{}')
+		obj := json2.decode[json2.Any](raw) or { panic('invalid JSON: ${err}: ${raw}') }.as_map()
+		assert !(obj['success'] or { json2.Any(true) }).bool()
+		err_s := (obj['error'] or { json2.Any('') }).str()
+		assert err_s == 'tool_name_reserved' || err_s == 'tool_name_banned_prefix'
+	}
+	huge := 'Bearer secret_tok_987654 ' + 'E'.repeat(1000)
+	norm_json := sanitize_failed_server_tool_result('{"success":false,"error":${jstr(huge)}}', true)
+	obj := json2.decode[json2.Any](norm_json) or { panic('invalid JSON: ${err}: ${norm_json}') }.as_map()
+	assert !(obj['success'] or { json2.Any(true) }).bool()
+	err_msg := (obj['error'] or { json2.Any('') }).str()
+	assert !err_msg.contains('secret_tok_987654')
+	assert err_msg.contains('[REDACTED]')
+	assert err_msg.contains('[truncated ')
+
+	// hook_is_error derived from parsed error field must still flip success=false even when original_is_error=false.
+	hook_json := sanitize_failed_server_tool_result('{"success":true,"error":"hook failed"}', false)
+	hook_obj := json2.decode[json2.Any](hook_json) or { panic('invalid JSON: ${err}: ${hook_json}') }.as_map()
+	assert !(hook_obj['success'] or { json2.Any(true) }).bool()
+	assert (hook_obj['error'] or { json2.Any('') }).str() == 'hook failed'
+}

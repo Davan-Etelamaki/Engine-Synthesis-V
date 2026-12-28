@@ -610,7 +610,9 @@ es_status_t launch_nvfp4_paged_wide_verify_impl(
     const int nw = (g_ratio < 4) ? 4 : g_ratio;
     dim3 grid_part((unsigned)row_tiles, (unsigned)num_kv_heads, (unsigned)num_splits);
     dim3 block_part(32u, (unsigned)nw, 1u);
-    float* d_skv_m = nullptr; float* d_skv_l = nullptr; float* d_skv_o = nullptr;
+    float* d_skv_m = nullptr;
+    float* d_skv_l = nullptr;
+    float* d_skv_o = nullptr;
     if (!es_internal_sealkv::get_splitkv_buffers((cudaStream_t)stream, &d_skv_m, &d_skv_l, &d_skv_o)) return ES_ERR_CUDA;
     cudaError_t err = cudaSuccess;
     if (head_dim <= 128) {

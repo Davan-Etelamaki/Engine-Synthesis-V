@@ -953,6 +953,7 @@ fn (mut h Handler) handle_p3_mcp_hub(req http.Request, path string) http.Respons
 				return err_resp(.request_entity_too_large, 'tool-media aggregate memory budget (64 MiB) exceeded', 'capacity_exceeded')
 			}
 			st.tool_media[media_id] = req.data.bytes()
+			st.enforce_caps_locked()
 			st.mu.unlock()
 			return json_resp(.ok, '{"ok":true,"id":${jstr(media_id)},"bytes":${req.data.len}}')
 		}

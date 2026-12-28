@@ -142,10 +142,14 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 		mut fd := job.fd
 		mut opened_tmp := false
 		if fd < 0 {
-			flags := if job.use_o_direct { C.O_RDONLY | disk_o_direct } else { C.O_RDONLY }
+			flags := if job.use_o_direct {
+				C.O_RDONLY | disk_open_safe_flags | disk_o_direct
+			} else {
+				C.O_RDONLY | disk_open_safe_flags
+			}
 			fd = C.open(&char(job.path.str), flags, u32(0))
 			if fd < 0 && job.use_o_direct {
-				fd = C.open(&char(job.path.str), C.O_RDONLY, u32(0))
+				fd = C.open(&char(job.path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
 			}
 			if fd < 0 {
 				unsafe {
@@ -181,10 +185,12 @@ fn disk_prefetch_exec_range(jobs_ptr voidptr, results_ptr voidptr, result_lens v
 				}
 			}
 			if total < job.length {
-				bfd := C.open(&char(job.path.str), C.O_RDONLY, u32(0))
+				bfd := C.open(&char(job.path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
 				if bfd >= 0 {
 					total = pread_all(bfd, dst, job.length, job.offset)
-					C.close(bfd)
+					if C.close(bfd) != 0 {
+						eprintln('[disk_prefetch] WARN: close failed on buffered fallback ${job.path} (errno=${C.errno})')
+					}
 				}
 			}
 		} else {
@@ -416,9 +422,10 @@ pub:
 // queue_depth (2..8) and report O_DIRECT support.
 pub fn probe_volume(dir string) VolumeProbeResult {
 	target_dir := if dir.len > 0 { dir } else { os.temp_dir() }
-	os.mkdir_all(target_dir) or {}
+	checked_mkdir_all(target_dir, 'disk_tier_probe')
 	probe_sz := 256 * 1024 // 256 KiB (64 x 4 KiB pages)
-	tmp_path := os.join_path(target_dir, '.disk_tier_probe_${os.getpid()}.tmp')
+	mut tmp_path := unique_temp_path(os.join_path(target_dir, '.disk_tier_probe'))
+	mut created_probe := false
 
 	mut wbuf := unsafe { nil }
 	mut rbuf := unsafe { nil }
@@ -441,8 +448,8 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 	defer {
 		C.free(wbuf)
 		C.free(rbuf)
-		if os.is_file(tmp_path) {
-			os.rm(tmp_path) or {}
+		if created_probe {
+			remove_tmp_checked(tmp_path, 'disk_tier_probe_tmp')
 		}
 	}
 
@@ -456,17 +463,21 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 	}
 
 	mut o_direct_ok := false
-	mut fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_TRUNC | disk_o_direct, u32(0o644))
+	mut fd := C.open(&char(tmp_path.str),
+		C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags | disk_o_direct, u32(0o600))
 	mut w_ns := i64(0)
 	mut r_ns := i64(0)
 
 	if fd >= 0 {
+		created_probe = true
 		t0 := time.sys_mono_now()
 		wn := pwrite_all(fd, wbuf, probe_sz, 0)
 		t1 := time.sys_mono_now()
 		rn := if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
 		t2 := time.sys_mono_now()
-		C.close(fd)
+		if C.close(fd) != 0 {
+			eprintln('[disk_prefetch] WARN: close failed on O_DIRECT probe ${tmp_path} (errno=${C.errno})')
+		}
 		if wn == probe_sz && rn == probe_sz {
 			o_direct_ok = true
 			w_ns = t1 - t0
@@ -475,7 +486,13 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 	}
 
 	if !o_direct_ok {
-		fd = C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_TRUNC, u32(0o644))
+		if created_probe {
+			remove_tmp_checked(tmp_path, 'disk_tier_probe_tmp')
+			created_probe = false
+		}
+		tmp_path = unique_temp_path(os.join_path(target_dir, '.disk_tier_probe'))
+		fd = C.open(&char(tmp_path.str),
+			C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags, u32(0o600))
 		if fd < 0 {
 			return VolumeProbeResult{
 				dir:                     target_dir
@@ -484,15 +501,18 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 				probe_bytes:             0
 			}
 		}
+		created_probe = true
 		t0 := time.sys_mono_now()
 		wn := pwrite_all(fd, wbuf, probe_sz, 0)
 		if wn == probe_sz {
-			C.posix_fadvise(fd, 0, i64(probe_sz), disk_fadv_dontneed)
+			advise_dontneed(fd, 0, i64(probe_sz), 'disk_tier_probe_tmp')
 		}
 		t1 := time.sys_mono_now()
 		_ = if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
 		t2 := time.sys_mono_now()
-		C.close(fd)
+		if C.close(fd) != 0 {
+			eprintln('[disk_prefetch] WARN: close failed on buffered probe ${tmp_path} (errno=${C.errno})')
+		}
 		w_ns = t1 - t0
 		r_ns = t2 - t1
 	}

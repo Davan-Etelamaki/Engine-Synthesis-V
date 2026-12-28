@@ -84,224 +84,7 @@ namespace {
 
 using namespace nc_proof;
 
-static constexpr double kMaxAbsBound = 5e-2;
-static constexpr double kRelL2Bound = 5e-3;
-
-static inline size_t trellis_words(int32_t k_dim, int32_t n_dim, int32_t bpw) {
-    return static_cast<size_t>(k_dim / 16) * static_cast<size_t>(n_dim / 16) * static_cast<size_t>(8 * bpw);
-}
-
-static inline double gemv_min_bytes(int32_t rows, int32_t k_dim, int32_t n_dim, int32_t bpw, bool has_suh, bool has_svh) {
-    double bytes = static_cast<double>(trellis_words(k_dim, n_dim, bpw)) * 4.0;
-    bytes += static_cast<double>(rows) * static_cast<double>(k_dim + n_dim) * 2.0;
-    if (has_suh) bytes += static_cast<double>(k_dim) * 2.0;
-    if (has_svh) bytes += static_cast<double>(n_dim) * 2.0;
-    return bytes;
-}
-
-static inline uint32_t host_extract_word_generic(const uint32_t* tp, int32_t bpw, int32_t t_idx) {
-    const int32_t tile_u32 = 8 * bpw;
-    const int32_t b1 = (t_idx + 257) * bpw;
-    const int32_t b0 = b1 - 16;
-    const int32_t i0 = b0 >> 5;
-    const int32_t i1 = (b1 - 1) >> 5;
-    const int32_t s0 = ((i1 + 1) << 5) - b1;
-    const int32_t idx0 = (i0 >= tile_u32) ? (i0 - tile_u32) : i0;
-    const int32_t idx1 = (i1 >= tile_u32) ? (i1 - tile_u32) : i1;
-    const uint64_t combined = (static_cast<uint64_t>(tp[idx0]) << 32) | static_cast<uint64_t>(tp[idx1]);
-    return static_cast<uint32_t>((combined >> (s0 & 31)) & 0xffffu);
-}
-
-static std::vector<double> ref_mul24_gemv(
-    const std::vector<half>& x_f16,
-    const std::vector<uint32_t>& trellis,
-    const std::vector<half>* suh_f16,
-    const std::vector<half>* svh_f16,
-    int32_t rows,
-    int32_t k_dim,
-    int32_t n_dim,
-    int32_t bpw,
-    bool skip_input_fwht = false,
-    int32_t n_block_limit = -1)
-{
-    const int32_t k_blocks = k_dim / 128;
-    const int32_t n_blocks_full = n_dim / 128;
-    const int32_t n_blocks = (n_block_limit > 0 && n_block_limit < n_blocks_full) ? n_block_limit : n_blocks_full;
-    const int32_t out_n = n_blocks * 128;
-    const int32_t ntiles = n_dim / 16;
-    const int32_t tile_u32 = 8 * bpw;
-
-    // Precompute xh[r][kb][128] once.
-    std::vector<double> xh(static_cast<size_t>(rows) * static_cast<size_t>(k_dim));
-    for (int32_t r = 0; r < rows; ++r) {
-        for (int32_t kb = 0; kb < k_blocks; ++kb) {
-            double* dst = xh.data() + static_cast<size_t>(r) * k_dim + kb * 128;
-            for (int32_t i = 0; i < 128; ++i) {
-                double v = h_to_d(x_f16[static_cast<size_t>(r) * k_dim + kb * 128 + i]);
-                if (!skip_input_fwht && suh_f16) {
-                    v *= h_to_d((*suh_f16)[kb * 128 + i]);
-                }
-                dst[i] = v;
-            }
-            if (!skip_input_fwht) {
-                d_fwht128(dst);
-            }
-        }
-    }
-
-    std::vector<double> out(static_cast<size_t>(rows) * static_cast<size_t>(out_n), 0.0);
-
-    auto do_nb = [&](int32_t nb) {
-        std::vector<double> col_acc(static_cast<size_t>(rows) * 128u, 0.0);
-        for (int32_t kb = 0; kb < k_blocks; ++kb) {
-            for (int32_t kt_loc = 0; kt_loc < 8; ++kt_loc) {
-                const int32_t kt = kb * 8 + kt_loc;
-                for (int32_t t_local = 0; t_local < 8; ++t_local) {
-                    const int32_t nt = nb * 8 + t_local;
-                    const uint32_t* tp = trellis.data() +
-                        (static_cast<size_t>(kt) * static_cast<size_t>(ntiles) + static_cast<size_t>(nt)) *
-                        static_cast<size_t>(tile_u32);
-                    for (int32_t lane = 0; lane < 32; ++lane) {
-                        const int32_t r_base = 8 * (lane >> 4);
-                        const int32_t col = t_local * 16 + (lane & 15);
-                        double wdec[8];
-                        for (int32_t j = 0; j < 8; ++j) {
-                            const int32_t t_idx = (lane << 3) + j;
-                            wdec[j] = d_decode_mul24(host_extract_word_generic(tp, bpw, t_idx));
-                        }
-                        for (int32_t r = 0; r < rows; ++r) {
-                            const double* xp = xh.data() + static_cast<size_t>(r) * k_dim + kb * 128 + kt_loc * 16 + r_base;
-                            double dot = 0.0;
-                            for (int32_t j = 0; j < 8; ++j) {
-                                dot += xp[j] * wdec[j];
-                            }
-                            col_acc[static_cast<size_t>(r) * 128u + col] += dot;
-                        }
-                    }
-                }
-            }
-        }
-        for (int32_t r = 0; r < rows; ++r) {
-            double* ca = col_acc.data() + static_cast<size_t>(r) * 128u;
-            d_fwht128(ca);
-            for (int32_t i = 0; i < 128; ++i) {
-                double v = ca[i];
-                if (svh_f16) v *= h_to_d((*svh_f16)[nb * 128 + i]);
-                out[static_cast<size_t>(r) * out_n + nb * 128 + i] = v;
-            }
-        }
-    };
-    if (g_quick_mode && n_blocks >= 4) {
-        parallel_for(n_blocks, do_nb, 8);
-    } else {
-        for (int32_t nb = 0; nb < n_blocks; ++nb) do_nb(nb);
-    }
-    return out;
-}
-
-struct HostProj {
-    std::vector<uint32_t> trellis;
-    std::vector<half> suh;
-    std::vector<half> svh;
-    int32_t n_dim = 0;
-    int32_t bpw = 4;
-};
-
-static HostProj make_host_proj(Rng& rng, int32_t k_dim, int32_t n_dim, int32_t bpw) {
-    HostProj p;
-    p.n_dim = n_dim;
-    p.bpw = bpw;
-    p.trellis.resize(trellis_words(k_dim, n_dim, bpw));
-    p.suh.resize(k_dim);
-    p.svh.resize(n_dim);
-    for (auto& w : p.trellis) w = rng.next_u32();
-    for (auto& v : p.suh) v = f32_to_h((rng.next_u32() & 1u) ? rng.uniform(0.6f, 1.2f) : rng.uniform(-1.2f, -0.6f));
-    for (auto& v : p.svh) v = f32_to_h(rng.uniform(0.5f, 1.5f));
-    return p;
-}
-
-static void fill_x(Rng& rng, std::vector<half>& hx) {
-    for (auto& v : hx) v = f32_to_h(rng.uniform(-0.20f, 0.20f));
-}
-
-// Check Pillar 5a: un-prewarmed and undersized capture MUST fail cleanly with ES_ERR_CUDA.
-static void test_pillar5_unprewarmed_and_undersized_capture() {
-    Rng rng(5001);
-    const int32_t k_dim = 3072;
-    const int32_t n_dim = 512;
-    const int32_t rows = 4;
-    std::vector<half> hx(static_cast<size_t>(rows) * k_dim);
-    fill_x(rng, hx);
-    HostProj hp = make_host_proj(rng, k_dim, n_dim, 4);
-
-    GuardedBuf<half> gx(hx.size()), gsuh(k_dim), gsvh(n_dim), gy(static_cast<size_t>(rows) * n_dim);
-    GuardedBuf<uint32_t> gt(hp.trellis.size());
-    gx.upload(hx); gsuh.upload(hp.suh); gsvh.upload(hp.svh); gt.upload(hp.trellis);
-
-    cudaStream_t s = nullptr;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-
-    bool ok_unprewarmed = true;
-    for (int32_t pool = 0; pool < 2; ++pool) {
-        CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-        es_status_t st = es_nc_gemv_4b6b_f16(
-            gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), gy.ptr(),
-            rows, k_dim, n_dim, 4, pool, s);
-        cudaGraph_t gr = nullptr;
-        cudaError_t end_err = cudaStreamEndCapture(s, &gr);
-        if (end_err == cudaSuccess && gr != nullptr) {
-            CUDA_CHECK(cudaGraphDestroy(gr));
-        } else {
-            (void)cudaGetLastError();
-        }
-        if (st != ES_ERR_CUDA) {
-            std::fprintf(stderr, "Expected ES_ERR_CUDA on un-prewarmed pool=%d capture, got %d\n",
-                         pool, static_cast<int>(st));
-            ok_unprewarmed = false;
-        }
-    }
-    Err e0;
-    e0.max_abs = ok_unprewarmed ? 0.0 : 1.0;
-    report("p5_unprewarmed_capture_fails_cleanly", ok_unprewarmed, e0, 0.0, 0.0,
-           "[pools 0 & 1 return ES_ERR_CUDA]");
-
-    // Prewarm undersized scratch (max_rows=1, max_sum_n=128, max_splitk=2 -> floored to 131072 floats),
-    // then verify a larger capture (rows=8, n=12288 -> split_k=4 -> 393216 floats) fails cleanly.
-    ES_CHECK(es_nc_gemv_4b6b_prewarm_scratch(1, 128, 2, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-
-    const int32_t big_rows = 8;
-    const int32_t big_n = 12288;
-    bool ok_undersized = true;
-    for (int32_t pool = 0; pool < 2; ++pool) {
-        CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-        es_status_t st = es_nc_gemv_4b6b_f16(
-            gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), gy.ptr(),
-            big_rows, k_dim, big_n, 4, pool, s);
-        cudaGraph_t gr = nullptr;
-        cudaError_t end_err = cudaStreamEndCapture(s, &gr);
-        if (end_err == cudaSuccess && gr != nullptr) {
-            CUDA_CHECK(cudaGraphDestroy(gr));
-        } else {
-            (void)cudaGetLastError();
-        }
-        if (st != ES_ERR_CUDA) {
-            std::fprintf(stderr, "Expected ES_ERR_CUDA on undersized pool=%d capture, got %d\n",
-                         pool, static_cast<int>(st));
-            ok_undersized = false;
-        }
-    }
-    Err e1;
-    e1.max_abs = ok_undersized ? 0.0 : 1.0;
-    report("p5_undersized_capture_fails_cleanly", ok_undersized, e1, 0.0, 0.0,
-           "[pools 0 & 1 return ES_ERR_CUDA]");
-
-    CUDA_CHECK(cudaStreamDestroy(s));
-
-    // Now prewarm generously for all remaining tests (both pools).
-    ES_CHECK(es_nc_gemv_4b6b_prewarm_scratch(8, 20480, 16, nullptr));
-    CUDA_CHECK(cudaDeviceSynchronize());
-}
+#include "test_nc_proofs_gemv_4b6b_helpers.cuh"
 
 static void test_pillar1_analytical_and_parity() {
     Rng rng(1001);
@@ -315,7 +98,10 @@ static void test_pillar1_analytical_and_parity() {
         HostProj hp = make_host_proj(rng, k_dim, n_dim, bpw);
         GuardedBuf<half> gx(k_dim), gsuh(k_dim), gsvh(n_dim), gy_new(n_dim), gy_old(n_dim);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
-        gx.upload(hx); gsuh.upload(hp.suh); gsvh.upload(hp.svh); gt.upload(hp.trellis);
+        gx.upload(hx);
+        gsuh.upload(hp.suh);
+        gsvh.upload(hp.svh);
+        gt.upload(hp.trellis);
         gy_new.poison_and_verify(1);
         gy_old.poison_and_verify(2);
 
@@ -342,7 +128,12 @@ static void test_pillar1_analytical_and_parity() {
     }
 
     // 1b. Cover ALL params.json dims: 256, 768, 1536, 3072, 4096, 4608, 9216, 12288 across bpw=4,6.
-    struct ShapeCase { int32_t k; int32_t n; int32_t bpw; int32_t rows; };
+    struct ShapeCase {
+        int32_t k;
+        int32_t n;
+        int32_t bpw;
+        int32_t rows;
+    };
     const ShapeCase cases[] = {
         {256,   256,   4, 1},
         {768,   768,   6, 2},
@@ -364,7 +155,10 @@ static void test_pillar1_analytical_and_parity() {
 
         GuardedBuf<half> gx(hx.size()), gsuh(c.k), gsvh(c.n), gy(static_cast<size_t>(c.rows) * c.n);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
-        gx.upload(hx); gsuh.upload(hp.suh); gsvh.upload(hp.svh); gt.upload(hp.trellis);
+        gx.upload(hx);
+        gsuh.upload(hp.suh);
+        gsvh.upload(hp.svh);
+        gt.upload(hp.trellis);
         gy.poison_and_verify(static_cast<uint8_t>(c.rows));
 
         ES_CHECK(es_nc_gemv_4b6b_f16(
@@ -390,7 +184,9 @@ static void test_pillar1_analytical_and_parity() {
 
         GuardedBuf<half> gx(hx.size()), gy(static_cast<size_t>(rows) * n_dim);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
-        gx.upload(hx); gt.upload(hp.trellis); gy.poison_and_verify(3);
+        gx.upload(hx);
+        gt.upload(hp.trellis);
+        gy.poison_and_verify(3);
         ES_CHECK(es_nc_gemv_4b6b_f16(
             gx.cptr(), gt.cptr(), nullptr, nullptr, gy.ptr(),
             rows, k_dim, n_dim, bpw, 0, nullptr));
@@ -471,7 +267,9 @@ static void test_pillar1_analytical_and_parity() {
         HostProj hp = make_host_proj(rng, k_dim, n_dim, 6);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
         GuardedBuf<half> gsuh(k_dim), gsvh(n_dim);
-        gt.upload(hp.trellis); gsuh.upload(hp.suh); gsvh.upload(hp.svh);
+        gt.upload(hp.trellis);
+        gsuh.upload(hp.suh);
+        gsvh.upload(hp.svh);
 
         for (int32_t rows : {1, 2, 4, 6, 8}) {
             std::vector<half> hx(static_cast<size_t>(rows) * k_dim);
@@ -537,7 +335,9 @@ static void test_pillar2_poison_canaries_and_invalid_args() {
 
     GuardedBuf<half> gx(hx.size()), gsuh(k_dim), gsvh(n_dim), gy(static_cast<size_t>(rows) * n_dim);
     GuardedBuf<uint32_t> gt4(hp4.trellis.size()), gt6(hp6.trellis.size());
-    gx.upload(hx); gsuh.upload(hp4.suh); gsvh.upload(hp4.svh);
+    gx.upload(hx);
+    gsuh.upload(hp4.suh);
+    gsvh.upload(hp4.svh);
     gt4.upload(hp4.trellis); gt6.upload(hp6.trellis);
 
     // 2a. 16x rotating NaN poison determinism (max_run_diff == 0.0) for bpw=4 and bpw=6.
@@ -580,7 +380,10 @@ static void test_pillar2_poison_canaries_and_invalid_args() {
     {
         GuardedBuf<half> mx(hx.size(), 2), msuh(k_dim, 2), msvh(n_dim, 2), my(static_cast<size_t>(rows) * n_dim, 2);
         GuardedBuf<uint32_t> mt(hp4.trellis.size(), 4);
-        mx.upload(hx); msuh.upload(hp4.suh); msvh.upload(hp4.svh); mt.upload(hp4.trellis);
+        mx.upload(hx);
+        msuh.upload(hp4.suh);
+        msvh.upload(hp4.svh);
+        mt.upload(hp4.trellis);
         my.poison_and_verify(4);
         ES_CHECK(es_nc_gemv_4b6b_f16(mx.cptr(), mt.cptr(), msuh.cptr(), msvh.cptr(), my.ptr(), rows, k_dim, n_dim, 4, 0, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -679,7 +482,9 @@ static void test_pillar3_roofline_and_cublas_baseline() {
             gsuh[i] = std::make_unique<GuardedBuf<half>>(k_dim);
             gsvh[i] = std::make_unique<GuardedBuf<half>>(ns[i]);
             gy[i] = std::make_unique<GuardedBuf<half>>(static_cast<size_t>(max_r) * ns[i]);
-            gt[i]->upload(hps[i].trellis); gsuh[i]->upload(hps[i].suh); gsvh[i]->upload(hps[i].svh);
+            gt[i]->upload(hps[i].trellis);
+            gsuh[i]->upload(hps[i].suh);
+            gsvh[i]->upload(hps[i].svh);
             descs[i] = {gt[i]->cptr(), gsuh[i]->cptr(), gsvh[i]->cptr(), gy[i]->ptr(), ns[i], 4};
         }
         for (int32_t rows : {1, 4, 6, 8}) {
@@ -706,7 +511,9 @@ static void test_pillar3_roofline_and_cublas_baseline() {
             gsuh[i] = std::make_unique<GuardedBuf<half>>(k_dim);
             gsvh[i] = std::make_unique<GuardedBuf<half>>(ns[i]);
             gy[i] = std::make_unique<GuardedBuf<half>>(static_cast<size_t>(max_r) * ns[i]);
-            gt[i]->upload(hps[i].trellis); gsuh[i]->upload(hps[i].suh); gsvh[i]->upload(hps[i].svh);
+            gt[i]->upload(hps[i].trellis);
+            gsuh[i]->upload(hps[i].suh);
+            gsvh[i]->upload(hps[i].svh);
             descs[i] = {gt[i]->cptr(), gsuh[i]->cptr(), gsvh[i]->cptr(), gy[i]->ptr(), ns[i], 4};
         }
         for (int32_t rows : {1, 4, 6, 8}) {
@@ -722,7 +529,12 @@ static void test_pillar3_roofline_and_cublas_baseline() {
 
     // 3c. Dense w1 (3072->12288, bpw=4) + w2 (12288->3072, bpw=4), plus cuBLAS FP16 baseline on rows=4,6.
     {
-        struct DenseBench { const char* tag; int32_t k; int32_t n; int32_t bpw; };
+        struct DenseBench {
+            const char* tag;
+            int32_t k;
+            int32_t n;
+            int32_t bpw;
+        };
         const DenseBench dbs[] = {
             {"Dense_w1_3072x12288_b4", 3072, 12288, 4},
             {"Dense_w2_12288x3072_b4", 12288, 3072, 4},
@@ -732,7 +544,9 @@ static void test_pillar3_roofline_and_cublas_baseline() {
             HostProj hp = make_host_proj(rng, db.k, db.n, db.bpw);
             GuardedBuf<uint32_t> gt(hp.trellis.size());
             GuardedBuf<half> gsuh(db.k), gsvh(db.n), gy(static_cast<size_t>(max_r) * db.n);
-            gt.upload(hp.trellis); gsuh.upload(hp.suh); gsvh.upload(hp.svh);
+            gt.upload(hp.trellis);
+            gsuh.upload(hp.suh);
+            gsvh.upload(hp.svh);
 
             // Allocate FP16 weight matrix for cuBLAS baseline comparison.
             std::vector<half> hw(static_cast<size_t>(db.k) * db.n);
@@ -853,7 +667,11 @@ static void test_pillar4_sabotage_self_tests() {
     auto ref0 = ref_mul24_gemv(hx, hp0.trellis, &hp0.suh, &hp0.svh, rows, k_dim, n_dim, 4);
     GuardedBuf<half> gx(hx.size()), gsuh0(k_dim), gsuh1(k_dim), gsvh0(n_dim), gy(static_cast<size_t>(rows) * n_dim);
     GuardedBuf<uint32_t> gt0(hp0.trellis.size());
-    gx.upload(hx); gsuh0.upload(hp0.suh); gsuh1.upload(hp1.suh); gsvh0.upload(hp0.svh); gt0.upload(hp0.trellis);
+    gx.upload(hx);
+    gsuh0.upload(hp0.suh);
+    gsuh1.upload(hp1.suh);
+    gsvh0.upload(hp0.svh);
+    gt0.upload(hp0.trellis);
 
     // 4a. Swapped suh pointer MUST fail analytical error bound.
     ES_CHECK(es_nc_gemv_4b6b_f16(
@@ -908,7 +726,9 @@ static void test_pillar5_4k_graph_replay_dual_stream() {
             gsvh[i] = std::make_unique<GuardedBuf<half>>(ns[i]);
             gy_e[i] = std::make_unique<GuardedBuf<half>>(static_cast<size_t>(max_r) * ns[i]);
             gy_g[i] = std::make_unique<GuardedBuf<half>>(static_cast<size_t>(max_r) * ns[i]);
-            gt[i]->upload(hp.trellis); gsuh[i]->upload(hp.suh); gsvh[i]->upload(hp.svh);
+            gt[i]->upload(hp.trellis);
+            gsuh[i]->upload(hp.suh);
+            gsvh[i]->upload(hp.svh);
             de[i] = {gt[i]->cptr(), gsuh[i]->cptr(), gsvh[i]->cptr(), gy_e[i]->ptr(), ns[i], bpw};
             dg[i] = {gt[i]->cptr(), gsuh[i]->cptr(), gsvh[i]->cptr(), gy_g[i]->ptr(), ns[i], bpw};
         }
@@ -1038,7 +858,13 @@ static std::vector<double> ref_dense_f16(const std::vector<half>& x, const std::
 static void test_dense_pair_5pillars() {
     Rng rng(6006);
     std::printf("\n=== es_nc_gemv_dense_pair_f16: 5-Pillar Proofs ===\n");
-    struct PairCase { const char* name; int32_t k; int32_t na; int32_t nb; int32_t rows; };
+    struct PairCase {
+        const char* name;
+        int32_t k;
+        int32_t na;
+        int32_t nb;
+        int32_t rows;
+    };
     const PairCase cases[] = {
         {"p1_dense_pair_gdp_r1", 3072, 24, 72, 1}, {"p1_dense_pair_gdp_r4", 3072, 24, 72, 4},
         {"p1_dense_pair_gdp_r6", 3072, 24, 72, 6}, {"p1_dense_pair_gdp_r8", 3072, 24, 72, 8},
@@ -1048,10 +874,14 @@ static void test_dense_pair_5pillars() {
     const double d_abs_bound = 2e-2, d_rel_bound = 2e-3;
     for (const auto& c : cases) {
         std::vector<half> hx((size_t)c.rows * c.k), hwa((size_t)c.na * c.k), hwb((size_t)c.nb * c.k);
-        fill_x(rng, hx); fill_x(rng, hwa); fill_x(rng, hwb);
+        fill_x(rng, hx);
+        fill_x(rng, hwa);
+        fill_x(rng, hwb);
         auto ra = ref_dense_f16(hx, hwa, c.rows, c.k, c.na), rb = ref_dense_f16(hx, hwb, c.rows, c.k, c.nb);
         GuardedBuf<half> gx(hx.size()), gwa(hwa.size()), gwb(hwb.size()), gya((size_t)c.rows * c.na), gyb((size_t)c.rows * c.nb);
-        gx.upload(hx); gwa.upload(hwa); gwb.upload(hwb);
+        gx.upload(hx);
+        gwa.upload(hwa);
+        gwb.upload(hwb);
         gya.poison_and_verify((uint8_t)(c.rows + 1)); gyb.poison_and_verify((uint8_t)(c.rows + 2));
         ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), c.na, gwb.cptr(), gyb.ptr(), c.nb, c.rows, c.k, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -1064,9 +894,13 @@ static void test_dense_pair_5pillars() {
     {
         const int32_t k = 3072, na = 24, nb = 72, rows = 6;
         std::vector<half> hx((size_t)rows * k), hwa((size_t)na * k), hwb((size_t)nb * k);
-        fill_x(rng, hx); fill_x(rng, hwa); fill_x(rng, hwb);
+        fill_x(rng, hx);
+        fill_x(rng, hwa);
+        fill_x(rng, hwb);
         GuardedBuf<half> gx(hx.size()), gwa(hwa.size()), gwb(hwb.size()), gya((size_t)rows * na), gyb((size_t)rows * nb);
-        gx.upload(hx); gwa.upload(hwa); gwb.upload(hwb);
+        gx.upload(hx);
+        gwa.upload(hwa);
+        gwb.upload(hwb);
         std::vector<half> ba, bb; Err diff;
         for (int it = 0; it < 16; ++it) {
             gya.poison_and_verify((uint8_t)it); gyb.poison_and_verify((uint8_t)(it + 3));
@@ -1087,7 +921,11 @@ static void test_dense_pair_5pillars() {
         Err er0; er0.max_abs = r0ok ? 0.0 : 1.0;
         report("p2_dense_pair_rows0_poison_intact", r0ok, er0, 0.0, 0.0);
         GuardedBuf<half> mx(hx.size(), 2), mwa(hwa.size(), 2), mwb(hwb.size(), 2), mya((size_t)rows * na, 2), myb((size_t)rows * nb, 2);
-        mx.upload(hx); mwa.upload(hwa); mwb.upload(hwb); mya.poison_and_verify(4); myb.poison_and_verify(5);
+        mx.upload(hx);
+        mwa.upload(hwa);
+        mwb.upload(hwb);
+        mya.poison_and_verify(4);
+        myb.poison_and_verify(5);
         ES_CHECK(es_nc_gemv_dense_pair_f16(mx.cptr(), mwa.cptr(), mya.ptr(), na, mwb.cptr(), myb.ptr(), nb, rows, k, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
         auto ra = ref_dense_f16(hx, hwa, rows, k, na), rb = ref_dense_f16(hx, hwb, rows, k, nb);
@@ -1122,7 +960,9 @@ static void test_dense_pair_5pillars() {
         for (int it = 0; it < dp_iters; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
         double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / static_cast<double>(dp_iters);
-        CUDA_CHECK(cudaGraphExecDestroy(ex)); CUDA_CHECK(cudaGraphDestroy(gr)); CUDA_CHECK(cudaStreamDestroy(s));
+        CUDA_CHECK(cudaGraphExecDestroy(ex));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+        CUDA_CHECK(cudaStreamDestroy(s));
         Err ega = compare_f16_bits(gya.download(), ref_ea), egb = compare_f16_bits(gyb.download(), ref_eb);
         Err eg{std::max(ega.max_abs, egb.max_abs), std::max(ega.rel_l2, egb.rel_l2), ega.has_nan_inf || egb.has_nan_inf};
         char note[64]; std::snprintf(note, sizeof(note), "4096 iters, %.4f ms/call bit-exact", ms_it);
@@ -1131,13 +971,23 @@ static void test_dense_pair_5pillars() {
     // Pillar 3: Roofline vs 2 separate cuBLAS FP16 calls on {decay,beta} & {idx_wk,idx_wp}.
     cublasHandle_t cublas = nullptr; CUBLAS_CHECK(cublasCreate(&cublas));
     const float alpha = 1.0f, beta = 0.0f;
-    struct BenchPair { const char* tag; int32_t k; int32_t na; int32_t nb; int32_t layers; };
+    struct BenchPair {
+        const char* tag;
+        int32_t k;
+        int32_t na;
+        int32_t nb;
+        int32_t layers;
+    };
     const BenchPair bps[] = {{"GDP_decay_beta_3072x(24+72)", 3072, 24, 72, 32}, {"DSA_idx_wkwp_3072x(128+4)  ", 3072, 128, 4, 8}};
     for (const auto& bp : bps) {
         std::vector<half> hx((size_t)8 * bp.k), hwa((size_t)bp.na * bp.k), hwb((size_t)bp.nb * bp.k);
-        fill_x(rng, hx); fill_x(rng, hwa); fill_x(rng, hwb);
+        fill_x(rng, hx);
+        fill_x(rng, hwa);
+        fill_x(rng, hwb);
         GuardedBuf<half> gx(hx.size()), gwa(hwa.size()), gwb(hwb.size()), gya((size_t)8 * bp.na), gyb((size_t)8 * bp.nb);
-        gx.upload(hx); gwa.upload(hwa); gwb.upload(hwb);
+        gx.upload(hx);
+        gwa.upload(hwa);
+        gwb.upload(hwb);
         for (int32_t rows : {1, 4, 6}) {
             const double bytes = ((double)(bp.na + bp.nb) * bp.k + (double)rows * (bp.k + bp.na + bp.nb)) * 2.0;
             RooflineMetrics rm = measure_roofline(20, 200, bytes, [&]() { ES_CHECK(es_nc_gemv_dense_pair_f16(gx.cptr(), gwa.cptr(), gya.ptr(), bp.na, gwb.cptr(), gyb.ptr(), bp.nb, rows, bp.k, nullptr)); });
@@ -1155,7 +1005,15 @@ static void test_dense_pair_5pillars() {
 static void test_gemm_4b6b_prefill_5pillars() {
     Rng rng(7007);
     std::printf("\n=== es_nc_gemm_4b6b_prefill_f16: 5-Pillar Proofs ===\n");
-    struct GemmCase { const char* name; int32_t rows; int32_t k; int32_t n; int32_t bpw; bool use_suh; bool use_svh; };
+    struct GemmCase {
+        const char* name;
+        int32_t rows;
+        int32_t k;
+        int32_t n;
+        int32_t bpw;
+        bool use_suh;
+        bool use_svh;
+    };
     const GemmCase cases[] = {
         {"p1_gemm_b4_r17_k256_n256", 17, 256, 256, 4, true, true}, {"p1_gemm_b6_r17_k256_n256", 17, 256, 256, 6, true, true},
         {"p1_gemm_b4_r65_k512_n512", 65, 512, 512, 4, true, true}, {"p1_gemm_b6_r65_k512_n512", 65, 512, 512, 6, true, true},
@@ -1170,7 +1028,10 @@ static void test_gemm_4b6b_prefill_5pillars() {
         auto ref = ref_mul24_gemv(hx, hp.trellis, c.use_suh ? &hp.suh : nullptr, c.use_svh ? &hp.svh : nullptr, c.rows, c.k, c.n, c.bpw, !c.use_suh);
         GuardedBuf<half> gx(hx.size()), gsuh(c.k), gsvh(c.n), gwx(hx.size()), gy((size_t)c.rows * c.n);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
-        gx.upload(hx); gsuh.upload(hp.suh); gsvh.upload(hp.svh); gt.upload(hp.trellis);
+        gx.upload(hx);
+        gsuh.upload(hp.suh);
+        gsvh.upload(hp.svh);
+        gt.upload(hp.trellis);
         gwx.poison_and_verify(1); gy.poison_and_verify(2);
         ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt.cptr(), c.use_suh ? gsuh.cptr() : nullptr, c.use_svh ? gsvh.cptr() : nullptr, c.use_suh ? gwx.ptr() : nullptr, gy.ptr(), c.rows, c.k, c.n, c.bpw, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -1184,7 +1045,11 @@ static void test_gemm_4b6b_prefill_5pillars() {
         HostProj hp4 = make_host_proj(rng, k, n, 4), hp6 = make_host_proj(rng, k, n, 6);
         GuardedBuf<half> gx(hx.size()), gsuh(k), gsvh(n), gwx(hx.size()), gy((size_t)rows * n);
         GuardedBuf<uint32_t> gt4(hp4.trellis.size()), gt6(hp6.trellis.size());
-        gx.upload(hx); gsuh.upload(hp4.suh); gsvh.upload(hp4.svh); gt4.upload(hp4.trellis); gt6.upload(hp6.trellis);
+        gx.upload(hx);
+        gsuh.upload(hp4.suh);
+        gsvh.upload(hp4.svh);
+        gt4.upload(hp4.trellis);
+        gt6.upload(hp6.trellis);
         for (int32_t bpw : {4, 6}) {
             const uint32_t* tp = (bpw == 4) ? gt4.cptr() : gt6.cptr();
             std::vector<half> base; Err diff;
@@ -1193,7 +1058,12 @@ static void test_gemm_4b6b_prefill_5pillars() {
                 ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), tp, gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, bpw, nullptr));
                 CUDA_CHECK(cudaDeviceSynchronize());
                 auto got = gy.download();
-                if (it == 0) base = got; else { Err d = compare_f16_bits(got, base); diff.max_abs = std::max(diff.max_abs, d.max_abs); diff.has_nan_inf = diff.has_nan_inf || d.has_nan_inf; }
+                if (it == 0) base = got;
+                else {
+                    Err d = compare_f16_bits(got, base);
+                    diff.max_abs = std::max(diff.max_abs, d.max_abs);
+                    diff.has_nan_inf = diff.has_nan_inf || d.has_nan_inf;
+                }
             }
             char nm[64]; std::snprintf(nm, sizeof(nm), "p2_gemm_16x_poison_det_b%d", bpw);
             report(nm, gy.verify_canaries(nm) && !diff.has_nan_inf && diff.max_abs == 0.0, diff, 0.0, 0.0);
@@ -1201,11 +1071,18 @@ static void test_gemm_4b6b_prefill_5pillars() {
         gy.poison_and_verify(7);
         ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt4.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), 0, k, n, 4, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
-        bool r0ok = gy.verify_poison_intact(7); Err er0; er0.max_abs = r0ok ? 0.0 : 1.0;
+        bool r0ok = gy.verify_poison_intact(7);
+        Err er0;
+        er0.max_abs = r0ok ? 0.0 : 1.0;
         report("p2_gemm_rows0_poison_intact", r0ok, er0, 0.0, 0.0);
         GuardedBuf<half> mx(hx.size(), 2), msuh(k, 2), msvh(n, 2), mwx(hx.size(), 2), my((size_t)rows * n, 2);
         GuardedBuf<uint32_t> mt(hp4.trellis.size(), 4);
-        mx.upload(hx); msuh.upload(hp4.suh); msvh.upload(hp4.svh); mt.upload(hp4.trellis); mwx.poison_and_verify(1); my.poison_and_verify(2);
+        mx.upload(hx);
+        msuh.upload(hp4.suh);
+        msvh.upload(hp4.svh);
+        mt.upload(hp4.trellis);
+        mwx.poison_and_verify(1);
+        my.poison_and_verify(2);
         ES_CHECK(es_nc_gemm_4b6b_prefill_f16(mx.cptr(), mt.cptr(), msuh.cptr(), msvh.cptr(), mwx.ptr(), my.ptr(), rows, k, n, 4, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
         auto ref_m = ref_mul24_gemv(hx, hp4.trellis, &hp4.suh, &hp4.svh, rows, k, n, 4);
@@ -1239,7 +1116,9 @@ static void test_gemm_4b6b_prefill_5pillars() {
         for (int it = 0; it < gm_iters; ++it) CUDA_CHECK(cudaGraphLaunch(ex, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
         double ms_it = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / static_cast<double>(gm_iters);
-        CUDA_CHECK(cudaGraphExecDestroy(ex)); CUDA_CHECK(cudaGraphDestroy(gr)); CUDA_CHECK(cudaStreamDestroy(s));
+        CUDA_CHECK(cudaGraphExecDestroy(ex));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+        CUDA_CHECK(cudaStreamDestroy(s));
         Err eg = compare_f16_bits(gy.download(), ref_g);
         char note[64]; std::snprintf(note, sizeof(note), "4096 iters, %.4f ms/call bit-exact", ms_it);
         report("p5_gemm_4k_graph_replay", gy.verify_canaries("gemm_gr") && !eg.has_nan_inf && eg.max_abs == 0.0, eg, 0.0, 0.0, note);
@@ -1248,7 +1127,12 @@ static void test_gemm_4b6b_prefill_5pillars() {
     // Pillar 3: Real 1K (1024) & 4K (4096) prefill roofline vs cuBLAS FP16 GEMM (weight-only + round-trip floor).
     cublasHandle_t cublas = nullptr; CUBLAS_CHECK(cublasCreate(&cublas));
     const float alpha = 1.0f, beta = 0.0f;
-    struct PrefillShape { const char* tag; int32_t k; int32_t n; int32_t bpw; };
+    struct PrefillShape {
+        const char* tag;
+        int32_t k;
+        int32_t n;
+        int32_t bpw;
+    };
     const PrefillShape pshapes[] = {
         {"PF_w1_3072x12288_b4", 3072, 12288, 4},
         {"PF_w2_12288x3072_b4", 12288, 3072, 4},
@@ -1273,9 +1157,14 @@ static void test_gemm_4b6b_prefill_5pillars() {
             RooflineMetrics rm_cb = measure_roofline(5, 25, (double)ps.k * ps.n * 2.0, [&]() { CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, ps.n, rows, ps.k, &alpha, d_w, CUDA_R_16F, ps.k, d_x, CUDA_R_16F, ps.k, &beta, d_y, CUDA_R_16F, ps.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP)); });
             std::printf("[BENCH] %s R=%d  full=%.4f ms (%.1f TFLOPS, %.1f GB/s)  preFWHT=%.4f ms (%.1f TFLOPS)  vs cuBLAS=%.4f ms (rt_W+R_floor=%.4f ms, saved=%.4f ms)\n",
                         ps.tag, rows, rm_suh.ms, tflops / (rm_suh.ms / 1e3), rm_suh.gbs, rm_pre.ms, tflops / (rm_pre.ms / 1e3), rm_cb.ms, rt_floor_ms, (rm_cb.ms + rt_floor_ms) - rm_suh.ms);
-            CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_wx)); CUDA_CHECK(cudaFree(d_x));
+            CUDA_CHECK(cudaFree(d_y));
+            CUDA_CHECK(cudaFree(d_wx));
+            CUDA_CHECK(cudaFree(d_x));
         }
-        CUDA_CHECK(cudaFree(d_w)); CUDA_CHECK(cudaFree(d_svh)); CUDA_CHECK(cudaFree(d_suh)); CUDA_CHECK(cudaFree(d_t));
+        CUDA_CHECK(cudaFree(d_w));
+        CUDA_CHECK(cudaFree(d_svh));
+        CUDA_CHECK(cudaFree(d_suh));
+        CUDA_CHECK(cudaFree(d_t));
     }
     CUBLAS_CHECK(cublasDestroy(cublas));
 }
@@ -1299,7 +1188,10 @@ static void test_lane9d_parity_and_extensions() {
         auto ref = ref_mul24_gemv(hx, hp.trellis, &hp.suh, &hp.svh, rows, k, n, bpw);
         GuardedBuf<half> gx(hx.size()), gsuh(k), gsvh(n), gwx(hx.size()), gy((size_t)rows * n);
         GuardedBuf<uint32_t> gt(hp.trellis.size());
-        gx.upload(hx); gsuh.upload(hp.suh); gsvh.upload(hp.svh); gt.upload(hp.trellis);
+        gx.upload(hx);
+        gsuh.upload(hp.suh);
+        gsvh.upload(hp.svh);
+        gt.upload(hp.trellis);
         gwx.poison_and_verify(3); gy.poison_and_verify(4);
         ES_CHECK(es_nc_gemm_4b6b_prefill_f16(gx.cptr(), gt.cptr(), gsuh.cptr(), gsvh.cptr(), gwx.ptr(), gy.ptr(), rows, k, n, bpw, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -1329,7 +1221,9 @@ static void test_lane9d_parity_and_extensions() {
             const int32_t want_full = (rows == 16 && P == 6) ? 1 : 0;
             GuardedBuf<half> gx(hx.size()); GuardedBuf<float> gl((size_t)rows * vocab), gtv((size_t)rows * top_k);
             GuardedBuf<int32_t> gti((size_t)rows * top_k), gsc(rows);
-            gx.upload(hx); gl.poison_and_verify(1); gtv.poison_and_verify(2);
+            gx.upload(hx);
+            gl.poison_and_verify(1);
+            gtv.poison_and_verify(2);
             ES_CHECK(es_nc_gemv_lmhead_pruned_f16(gx.cptr(), gp.cptr(), gs.cptr(), gl.ptr(), gti.ptr(), gtv.ptr(), gsc.ptr(), rows, vocab, k, P, top_k, softcap, want_full, nullptr));
             CUDA_CHECK(cudaDeviceSynchronize());
             auto ids = gti.download(), surv = gsc.download(); auto vals = gtv.download();
@@ -1360,8 +1254,12 @@ static void test_lane9d_parity_and_extensions() {
         const int32_t rows = 4, k = 512, ns[4] = {256, 256, 128, 128}, bpws[4] = {4, 6, 4, 6};
         std::vector<half> hx((size_t)rows * k), hsuh(k); fill_x(rng, hx);
         for (auto& v : hsuh) v = f32_to_h((rng.next_u32() & 1u) ? rng.uniform(0.6f, 1.2f) : rng.uniform(-1.2f, -0.6f));
-        GuardedBuf<half> gx(hx.size()), gsuh(k), gxr(hx.size()); gx.upload(hx); gsuh.upload(hsuh);
-        HostProj hps[4]; std::unique_ptr<GuardedBuf<uint32_t>> gt[4]; std::unique_ptr<GuardedBuf<half>> gsvh[4], gy[4];
+        GuardedBuf<half> gx(hx.size()), gsuh(k), gxr(hx.size());
+        gx.upload(hx);
+        gsuh.upload(hsuh);
+        HostProj hps[4];
+        std::unique_ptr<GuardedBuf<uint32_t>> gt[4];
+        std::unique_ptr<GuardedBuf<half>> gsvh[4], gy[4];
         std::vector<double> refs[4];
         for (int i = 0; i < 4; ++i) {
             hps[i] = make_host_proj(rng, k, ns[i], bpws[i]); hps[i].suh = hsuh;

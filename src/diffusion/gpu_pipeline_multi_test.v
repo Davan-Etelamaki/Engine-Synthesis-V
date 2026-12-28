@@ -124,9 +124,9 @@ fn test_gpu_multi_runtime_free_idempotent() {
 	assert !rt.has_stream
 	assert rt.d_nonfinite == unsafe { nil }
 	assert rt.controlnet_weights == unsafe { nil }
-	assert rt.backbone_weights.total_vram_bytes == 0
-	assert rt.te_weights.total_vram_bytes == 0
-	assert rt.vae_weights.total_vram_bytes == 0
+	assert rt.backbone_weights == unsafe { nil }
+	assert rt.te_weights == unsafe { nil }
+	assert rt.vae_weights == unsafe { nil }
 }
 
 fn test_flux3_schedule_and_generate_guards() {
@@ -144,7 +144,7 @@ fn test_flux3_schedule_and_generate_guards() {
 	assert sigmas[16] == 0.0
 	assert dts[0] < 0.0
 
-	// Fail-fast guards for generate_gpu / generate_gpu_full and gpu_controlnet_sd_forward.
+	// Fail-fast guards for generate_gpu_full and gpu_controlnet_sd_forward.
 	mut rt := GpuMultiArchRuntime{
 		arch: .flux1
 	}
@@ -155,8 +155,10 @@ fn test_flux3_schedule_and_generate_guards() {
 	}
 	empty_patch := PromptEmbeddingPatch{}
 	mut failed := false
-	_ = rt.generate_gpu(&empty_plan, 1, none, none, []EncodedImage{}, []GpuLoraAdapter{},
-		&empty_patch) or {
+	_ = rt.generate_gpu_full(&empty_plan, 1, none, none, []EncodedImage{}, &empty_patch,
+		&GpuMultiArchGenerateConfig{
+			loras_flat: []GpuLoraAdapter{}
+		}) or {
 		failed = true
 		EncodedImage{}
 	}

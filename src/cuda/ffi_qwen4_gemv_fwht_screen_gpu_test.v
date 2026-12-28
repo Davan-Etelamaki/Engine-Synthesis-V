@@ -69,7 +69,7 @@ fn wave210a_poison_with_canaries(
 	d_ydb voidptr, edb int,
 	canary_n int,
 	canary_h u16,
-	stream Stream,
+	stream Stream
 ) {
 	f16_qnan := u16(0x7e00)
 	mut pa := []u16{len: ea + canary_n, init: f16_qnan}
@@ -1035,7 +1035,7 @@ fn wave219b_poison_with_canaries(
 	d_ydb voidptr, edb int,
 	canary_n int,
 	canary_h u16,
-	stream Stream,
+	stream Stream
 ) {
 	f16_qnan := u16(0x7e00)
 	mut pa := []u16{len: ea + canary_n, init: f16_qnan}

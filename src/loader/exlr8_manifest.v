@@ -175,7 +175,10 @@ fn exlr8_parse_width_token(tok string) !Exlr8Width {
 
 // exlr8_codebook_width_ok reports whether codebook cb has width K.
 fn exlr8_codebook_width_ok(k f32, cb string) bool {
-	exlr8_check_width_k(k, cb) or { return false }
+	exlr8_check_width_k(k, cb) or {
+		eprintln('[loader] WARN: exlr8_codebook_width_ok k=${k} cb=${cb}: ${err}')
+		return false
+	}
 	return true
 }
 
@@ -187,7 +190,10 @@ fn exlr8_engine_caps_full() Exlr8EngineCaps {
 	for cb in codebooks {
 		for scaled in [50, 75, 100, 125, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600] {
 			k := f64(scaled) / 100.0
-			tok := exlr8_width_token_from_number(k) or { continue }
+			tok := exlr8_width_token_from_number(k) or {
+				eprintln('[loader] WARN: exlr8_engine_caps_full width=${k}: ${err}')
+				continue
+			}
 			if exlr8_codebook_width_ok(f32(k), cb) {
 				pairs << '${tok} ${cb}'
 			}

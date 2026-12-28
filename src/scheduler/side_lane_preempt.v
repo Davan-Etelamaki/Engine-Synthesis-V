@@ -341,7 +341,8 @@ fn (mut s Scheduler) abort_failed_side_lane_restore(owner_idx int, err_msg strin
 	}
 	if owner_idx >= 0 && owner_idx < s.jobs.len && !s.jobs[owner_idx].finished
 		&& !s.jobs[owner_idx].cancelled && !s.jobs[owner_idx].faulted {
-		_ = s.fault_job(owner_idx, 'side_lane_restore', err_msg, 0)
+		fault_out := s.fault_job(owner_idx, 'side_lane_restore', err_msg, 0)
+		eprintln('[scheduler] ERROR: side_lane_restore faulted owner=${lease.owner_job_id} job_id=${fault_out.job_id} reason=${fault_out.finish_reason}')
 	}
 }
 

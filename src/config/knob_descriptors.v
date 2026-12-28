@@ -292,6 +292,9 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['dflash_model_dir'] = desc_hard_str('')
 	d['gdn_state_fp32_mask'] = KnobDescriptor{ typ: 'int', unit: 'bitmask', min_v: 0, max_v: 18446744073709551615.0, step: 1, hot: true }
 	d['gdn_state_fp8s_mode'] = desc_int_unit('gdn_state_fp8s_mode', 0, 2, 'mode', true)
+	d['radix_tomography_refresh_interval'] = desc_int_unit('radix_tomography_refresh_interval', 0, 4096, 'steps', true)
+	d['kv_wavefront_budget_enabled'] = desc_bool()
+	d['think_tombstone_rope_enabled'] = desc_bool()
 	d['prefix_wait_ms'] = desc_int_unit('prefix_wait_ms', 0, 5000, 'ms', true)
 	d['cjk_head_block'] = desc_bool()
 	d['kv_resident_tokens'] = desc_hard_i('tokens', 0, 393216)
@@ -376,18 +379,10 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 		typ: 'string'
 		hot: true
 	}
-	d['web_fetch_allowed_nets'] = KnobDescriptor{
-		typ: 'string'
-		hot: true
-	}
-	d['obscura_bin'] = KnobDescriptor{
-		typ: 'string'
-		hot: true
-	}
-	d['memory_data_dir'] = KnobDescriptor{
-		typ: 'string'
-		hot: true
-	}
+	d['web_fetch_allowed_nets'] = desc_hard_str('')
+	d['obscura_bin'] = desc_hard_str('')
+	d['memory_data_dir'] = desc_hard_str('')
+	d['image_agent_blob_offload_dir'] = desc_hard_str('')
 	d['guard_score_mode'] = KnobDescriptor{
 		typ:         'enum'
 		hot:         true
@@ -527,4 +522,63 @@ fn str_arr_json(vals []string) string {
 	}
 	out += ']'
 	return out
+}
+
+// config_json_schema emits a canonical JSON Schema (draft 2020-12) generated
+// directly from knob_descriptors() as the single source of truth.
+pub fn config_json_schema() string {
+	desc := knob_descriptors()
+	mut names := desc.keys()
+	names.sort()
+	mut props := '{'
+	for i, name in names {
+		d := desc[name]!
+		if i > 0 {
+			props += ','
+		}
+		js_type := match d.typ {
+			'int' { 'integer' }
+			'float' { 'number' }
+			'bool' { 'boolean' }
+			'list_int' { 'array' }
+			else { 'string' }
+		}
+		props += '${jstr(name)}:{"type":${jstr(js_type)}'
+		if d.typ == 'int' || d.typ == 'float' {
+			props += ',"minimum":${fmt_num(d.min_v)},"maximum":${fmt_num(d.max_v)}'
+			if d.typ == 'int' && d.enum_values.len > 0 {
+				props += ',"enum":[${d.enum_values.join(',')}]'
+			}
+		} else if d.typ == 'list_int' {
+			props += ',"items":{"type":"integer","minimum":${fmt_num(d.min_v)},"maximum":${fmt_num(d.max_v)}}'
+		}
+		if d.typ == 'enum' && d.enum_values.len > 0 {
+			props += ',"enum":${str_arr_json(d.enum_values)}'
+		}
+		if d.step > 0 {
+			props += ',"x-step":${fmt_num(d.step)}'
+		}
+		if d.max_ref.len > 0 {
+			props += ',"x-max-ref":${jstr(d.max_ref)}'
+		}
+		if d.off_values.len > 0 {
+			props += ',"x-off-values":${str_arr_json(d.off_values)}'
+		}
+		if d.unit.len > 0 {
+			props += ',"x-unit":${jstr(d.unit)}'
+		}
+		props += ',"x-hot":${if d.hot { 'true' } else { 'false' }}'
+		if d.write_only {
+			props += ',"writeOnly":true'
+		}
+		props += '}'
+	}
+	props += '}'
+	return '{"\$schema":"https://json-schema.org/draft/2020-12/schema","title":"EngineSynthesisRuntimeConfig","type":"object","additionalProperties":false,"properties":${props}}'
+}
+
+// export_config_json_schema returns the canonical JSON Schema document
+// generated directly from knob_descriptors() with zero duplicated tables.
+pub fn export_config_json_schema() string {
+	return config_json_schema()
 }

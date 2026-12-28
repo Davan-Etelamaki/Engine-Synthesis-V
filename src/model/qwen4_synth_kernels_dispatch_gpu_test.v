@@ -147,8 +147,9 @@ fn test_dispatch_synth_kv_live_gpu_parity() {
 	}
 	rel_l2 := math.sqrt(err_sq / ref_sq)
 	cos_sim := dot / math.sqrt(ref_sq * dec_sq)
-	assert rel_l2 < 0.25
-	assert cos_sim > 0.95
+	// Measured on live CUDA (sm_120): rel_l2=0.184889, cos_sim=0.982924.
+	assert rel_l2 < 0.19, 'kv_trellis rel_l2=${rel_l2}'
+	assert cos_sim > 0.98, 'kv_trellis cos_sim=${cos_sim}'
 
 	// 3. Mode 8: kv_page_xor_xxhash64 deterministic + avalanche on 1-byte flip.
 	page_bytes := 256
@@ -395,8 +396,8 @@ fn test_dispatch_synth_gemv_moe_live_gpu_parity() {
 	}
 
 	// 2. Mode 15: quant_e2m1_branchless_u8 exact FP4 E2M1 nibble packing parity.
-	h_fp := [f32(0.0), f32(0.5), f32(1.0), f32(1.5), f32(2.0), f32(3.0), f32(4.0), f32(6.0),
-		f32(-0.5), f32(-1.0), f32(-2.0), f32(-6.0)]
+	h_fp := [f32(0.0), f32(0.5), f32(1.0), f32(1.5), f32(2.0), f32(3.0), f32(4.0), f32(6.0), f32(-0.5),
+		f32(-1.0), f32(-2.0), f32(-6.0)]
 	expected_packed := [u8(0x10), u8(0x32), u8(0x54), u8(0x76), u8(0xA9), u8(0xFC)]
 	d_fp := synth_gpu_alloc(u64(h_fp.len) * 4)
 	d_pk := synth_gpu_alloc(u64(expected_packed.len))

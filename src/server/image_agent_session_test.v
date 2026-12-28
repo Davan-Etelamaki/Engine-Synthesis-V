@@ -106,13 +106,14 @@ fn test_session_sse_tool_call_id_preservation_and_name_normalization() {
 	mut tc_builders := map[int]AgentToolCallBuilder{}
 	mut slot_redirects := map[int]int{}
 	mut fr := []string{}
+	mut em := [false]
 
 	// Chunk 1 sets id="call_1" and name="inspect_result_edcall_chatcmpl-26_0".
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"inspect_result_edcall_chatcmpl-26_0","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 	// Chunk 2 omits id (id_str.len == 0): must NOT wipe b.id (kills `id_str.len > 0` -> `>= 0` on line 661).
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut em, mut srv) or { false }
 
 	assert tc_builders.len == 1
 	assert tc_builders[0].id == 'call_1'
@@ -131,8 +132,9 @@ fn test_session_sse_tool_call_id_preservation_and_name_normalization() {
 	mut tcb := map[int]AgentToolCallBuilder{}
 	mut sr := map[int]int{}
 	mut fr2 := []string{}
-	assert process_upstream_sse_event_data('{"choices":[{"delta":{"reasoning":"plan step 1"},"finish_reason":null}]}',
-		1, mut r_sb, mut c_sb, mut tcb, mut sr, mut fr2, mut srv) or { false }
+	mut em2 := [false]
+	assert process_upstream_sse_event_data_ex('{"choices":[{"delta":{"reasoning":"plan step 1"},"finish_reason":null}]}',
+		1, mut r_sb, mut c_sb, mut tcb, mut sr, mut fr2, mut em2, mut srv) or { false }
 	assert r_sb.str() == 'plan step 1'
 }
 

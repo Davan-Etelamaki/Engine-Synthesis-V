@@ -557,7 +557,10 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 							return false
 						}
 					}
-					rs_id := h_ptr.next_hex_id('rs') or { return false }
+					rs_id := h_ptr.next_hex_id('rs') or {
+						eprintln('[server] err=next_hex_id_failed prefix=rs')
+						return false
+					}
 					idx := st.output_index
 					if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"reasoning","id":${jstr(rs_id)},"status":"in_progress","summary":[],"content":[]}') {
 						return false
@@ -585,7 +588,10 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 							return false
 						}
 					}
-					msg_id := h_ptr.next_hex_id('msg') or { return false }
+					msg_id := h_ptr.next_hex_id('msg') or {
+						eprintln('[server] err=next_hex_id_failed prefix=msg')
+						return false
+					}
 					idx := st.output_index
 					if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
 						return false
@@ -616,15 +622,23 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 					rep := cognition.repair_tool_call(tc, prep.tools, []string{})
 					schema := find_tool_schema_json(prep.tools, rep.name)
 					args_json := cognition.normalize_tool_args_json(rep.args, schema)
-					call_id := h_ptr.next_hex_id('call') or { return false }
-					fc_id := h_ptr.next_hex_id('fc') or { return false }
+					call_id := h_ptr.next_hex_id('call') or {
+						eprintln('[server] err=next_hex_id_failed prefix=call')
+						return false
+					}
+					fc_id := h_ptr.next_hex_id('fc') or {
+						eprintln('[server] err=next_hex_id_failed prefix=fc')
+						return false
+					}
 					idx := st.output_index
 					st.has_message_or_tool = true
-					st.tool_calls << tokenizer.ChatToolCall{
-						id:        call_id
-						call_type: 'function'
-						name:      rep.name
-						arguments: args_json
+					if st.tool_calls.len < responses_max_tool_calls {
+						st.tool_calls << tokenizer.ChatToolCall{
+							id:        call_id
+							call_type: 'function'
+							name:      rep.name
+							arguments: args_json
+						}
 					}
 					if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"arguments":"","status":"in_progress"}') {
 						return false
@@ -664,6 +678,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep &PreparedResponses
 
 fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, msg_id string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params &cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, response_format_json string, fwd_extras &RequestForwardExtras, init_tcs []cognition.ParsedToolCall, init_ct int) (string, int) {
 	mut ctx := h.get_tool_ctx()
+	model_name := h.cfg_store.snapshot().served_name
 	conv_id := derive_conversation_id_from_msgs(msgs)
 	mut cur_msgs := msgs.clone()
 	mut cur_tcs := init_tcs.clone()
@@ -720,7 +735,7 @@ fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, m
 		on_start := fn (_ int) bool {
 			return true
 		}
-		on_delta := fn [mut emit, mut conn_ptr, mut next_buf, msg_id, tools, round] (d cognition.StreamDelta) bool {
+		on_delta := fn [mut emit, mut conn_ptr, mut next_buf, msg_id, model_name, tools, round] (d cognition.StreamDelta) bool {
 			mut dsb := strings.new_builder(128)
 			if d.reasoning.len > 0 {
 				if emit.blk_type != 'thinking' {
@@ -739,7 +754,7 @@ fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, m
 				if emit.blk_type != 'text' {
 					if emit.blk_type.len > 0 {
 						if emit.blk_type == 'thinking' {
-							sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+							sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 							sse_named_event(mut dsb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 						}
 						sse_named_event(mut dsb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
@@ -756,7 +771,7 @@ fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, m
 				} else {
 					if emit.blk_type.len > 0 {
 						if emit.blk_type == 'thinking' {
-							sig := anthropic_thinking_signature(msg_id, emit.text_sb.str())
+							sig := anthropic_thinking_signature_for_model(msg_id, model_name, emit.text_sb.str())
 							sse_named_event(mut dsb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"signature_delta","signature":${jstr(sig)}}}')
 						}
 						sse_named_event(mut dsb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')

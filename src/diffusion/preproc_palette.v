@@ -129,7 +129,7 @@ pub fn seg_head_forward(model &SegHeadWeights, features [][]f32, heights []int, 
 		if heights[i] <= 0 || widths[i] <= 0 || features[i].len != model.cfg.in_channels[i] * heights[i] * widths[i] {
 			return error('seg_head_forward: feature level ${i} shape mismatch')
 		}
-		pn_check_finite(features[i], 'seg_head_forward: level ${i}')!
+		pn_check_finite(features[i], 'seg_head_forward: level')!
 	}
 	top_h, top_w, top_c := heights[n - 1], widths[n - 1], model.cfg.in_channels[n - 1]
 	mut ppm_parts := [features[n - 1]]

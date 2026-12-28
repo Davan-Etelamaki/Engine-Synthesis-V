@@ -13,12 +13,12 @@ struct GrStaticScratch {
     alignas(16) half norm_s_sc[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_GROUPS];
 };
 
-static GrStaticScratch* get_gr_static_scratch() {
+static GrStaticScratch* get_gr_static_scratch(cudaStream_t stream) {
     static std::mutex s_mu;
     static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
     static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
     return es_internal::es_get_stream_buf_slot<GrStaticScratch>(
-        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, nullptr);
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
 }
 
 
@@ -301,33 +301,19 @@ static void* ensure_hc_collapse_dots_scratch(size_t need_bytes, cudaStream_t str
 
 }  // namespace
 
-GrStaticBufs get_gr_static_bufs() {
-    static std::mutex mu;
-    static std::atomic<bool> init[16] = {};
-    static GrStaticBufs cached[16] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        dev = 0;
+GrStaticBufs get_gr_static_bufs(cudaStream_t stream) {
+    GrStaticBufs b = {};
+    GrStaticScratch* s = get_gr_static_scratch(stream);
+    if (s != nullptr) {
+        b.norm_s_f16 = s->norm_s_f16;
+        b.down_partials = s->down_partials;
+        b.t_f16 = s->t_f16;
+        b.inject_f32 = s->inject_f32;
+        b.splitk_done = s->splitk_done;
+        b.norm_s_i8 = s->norm_s_i8;
+        b.norm_s_sc = s->norm_s_sc;
     }
-    if (!init[dev].load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(mu);
-        if (!init[dev].load(std::memory_order_relaxed)) {
-            GrStaticBufs b = {};
-            GrStaticScratch* s = get_gr_static_scratch();
-            if (s != nullptr) {
-                b.norm_s_f16 = s->norm_s_f16;
-                b.down_partials = s->down_partials;
-                b.t_f16 = s->t_f16;
-                b.inject_f32 = s->inject_f32;
-                b.splitk_done = s->splitk_done;
-                b.norm_s_i8 = s->norm_s_i8;
-                b.norm_s_sc = s->norm_s_sc;
-                cached[dev] = b;
-                init[dev].store(true, std::memory_order_release);
-            }
-        }
-    }
-    return cached[dev];
+    return b;
 }
 
 static std::mutex g_gr_ws_retired_mu;
@@ -551,6 +537,19 @@ es_status_t es_hc_collapse_f16(
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+es_status_t es_gr_mix_prewarm_scratch(es_stream_t stream) {
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    GrStaticScratch* s = get_gr_static_scratch(cu_stream);
+    if (s == nullptr || s->norm_s_f16 == nullptr || s->down_partials == nullptr ||
+        s->t_f16 == nullptr || s->inject_f32 == nullptr || s->splitk_done == nullptr) {
+        return ES_ERR_CUDA;
+    }
+    if (!gr_prewarm_verify16_scratch(cu_stream)) {
+        return ES_ERR_CUDA;
+    }
+    return ES_OK;
+}
+
 }  // extern "C"
 
 namespace es_internal {
@@ -569,7 +568,10 @@ bool gr_mix_has_active_streams(int dev) {
 void release_gr_mix_runtime_stream(cudaStream_t s) {
     if (!s) return;
     (void)cudaStreamSynchronize(s);
-    struct PendingBuf { int dev; void* ptr; };
+    struct PendingBuf {
+        int dev;
+        void* ptr;
+    };
     cublasHandle_t to_destroy[kEsMaxDevices * kEsMaxStreams];
     PendingBuf to_free[kEsMaxDevices * kEsMaxStreams];
     int n_destroy = 0;

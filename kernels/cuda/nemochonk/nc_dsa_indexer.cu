@@ -1,5 +1,6 @@
 // NemoChonk DSA indexer scoring and multi-CTA 11/11/10-bit radix top-k selection kernels.
 #include "es_kernels/nemochonk.h"
+#include "common/es_stream_scratch.cuh"
 #include "nc_gdp_dsa_common.cuh"
 
 #include <cuda_fp16.h>
@@ -10,137 +11,7 @@
 #include <stdint.h>
 
 namespace {
-
-using es_nc_gdp_dsa::nc_align256;
-
-constexpr int32_t NC_DSA_TOPK_DPOS_MAX_SCORES = 524288;
-constexpr int32_t NC_DSA_RADIX_MAX_CTAS = 256;
-constexpr int32_t NC_DSA_RADIX_BINS0 = 2048;  // bits [31:21]
-constexpr int32_t NC_DSA_RADIX_BINS1 = 2048;  // bits [20:10]
-constexpr int32_t NC_DSA_RADIX_BINS2 = 1024;  // bits [9:0]
-
-struct alignas(256) NcDsaRadixState {
-    uint32_t hist0[NC_DSA_RADIX_BINS0];
-    uint32_t hist1[NC_DSA_RADIX_BINS1];
-    uint32_t hist2[NC_DSA_RADIX_BINS2];
-    uint32_t prefix;
-    uint32_t prefix_mask;
-    int32_t need_k;
-    int32_t eq_total;
-    int32_t gt_count;
-    int32_t eq_needed;
-    int32_t out_pos;
-    int32_t eq_rem;
-    int32_t cta_eq_cnt[NC_DSA_RADIX_MAX_CTAS];
-    int32_t cta_eq_off[NC_DSA_RADIX_MAX_CTAS];
-};
-
-struct NcDsaTopkBuffers {
-    float* scores = nullptr;
-    NcDsaRadixState* states = nullptr;
-    float* cand_scores = nullptr;
-    int32_t* cand_idx = nullptr;
-};
-
-struct NcDsaTopkScratch {
-    std::mutex mu;
-    void* ptr = nullptr;
-    size_t cap = 0;
-    bool pinned_by_graph = false;
-    struct RetiredNode {
-        void* ptr;
-        RetiredNode* next;
-    };
-    RetiredNode* retired = nullptr;
-};
-
-NcDsaTopkScratch& nc_dsa_topk_scratch(int dev_id, bool is_dpos) {
-    static NcDsaTopkScratch s_devs[2][16];
-    return s_devs[is_dpos ? 1 : 0][dev_id];
-}
-
-bool nc_dsa_ensure_topk_scratch(
-    int32_t num_rows,
-    int32_t score_stride,
-    bool is_dpos,
-    cudaStream_t cu_stream,
-    NcDsaTopkBuffers* out) {
-    if (!out || num_rows <= 0 || score_stride <= 0) {
-        return false;
-    }
-    const int32_t alloc_rows = (is_dpos && num_rows < 8) ? 8 : num_rows;
-    const size_t rows_sz = static_cast<size_t>(alloc_rows);
-    const size_t stride_sz = static_cast<size_t>(score_stride);
-    if (rows_sz > ((SIZE_MAX - 255u) / sizeof(float)) / stride_sz ||
-        rows_sz > (SIZE_MAX - 255u) / sizeof(NcDsaRadixState) ||
-        rows_sz > (SIZE_MAX - 255u) / (2048u * sizeof(float))) {
-        return false;
-    }
-    const size_t scores_bytes = nc_align256(rows_sz * stride_sz * sizeof(float));
-    const size_t states_bytes = nc_align256(rows_sz * sizeof(NcDsaRadixState));
-    const size_t cand_scores_bytes = nc_align256(rows_sz * 2048u * sizeof(float));
-    const size_t cand_idx_bytes = nc_align256(rows_sz * 2048u * sizeof(int32_t));
-    if (scores_bytes > SIZE_MAX - states_bytes ||
-        scores_bytes + states_bytes > SIZE_MAX - cand_scores_bytes ||
-        scores_bytes + states_bytes + cand_scores_bytes > SIZE_MAX - cand_idx_bytes) {
-        return false;
-    }
-    const size_t need_bytes = scores_bytes + states_bytes + cand_scores_bytes + cand_idx_bytes;
-
-    int dev_id = 0;
-    if (cudaGetDevice(&dev_id) != cudaSuccess || dev_id < 0 || dev_id >= 16) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing =
-        (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-         cap_status != cudaStreamCaptureStatusNone);
-    NcDsaTopkScratch& s = nc_dsa_topk_scratch(dev_id, is_dpos);
-    std::lock_guard<std::mutex> lock(s.mu);
-    if (s.cap < need_bytes || s.ptr == nullptr) {
-        if (capturing) {
-            return false;
-        }
-        void* p = nullptr;
-        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (s.ptr != nullptr) {
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                (void)cudaGetLastError();
-                (void)cudaFree(p);
-                return false;
-            }
-            if (s.pinned_by_graph) {
-                // Keep pointers alive permanently if captured by any CUDA graph.
-                auto* node = new NcDsaTopkScratch::RetiredNode{s.ptr, s.retired};
-                s.retired = node;
-            } else {
-                if (cudaFree(s.ptr) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                }
-            }
-            s.pinned_by_graph = false;
-        }
-        s.ptr = p;
-        s.cap = need_bytes;
-    }
-    if (capturing) {
-        s.pinned_by_graph = true;
-    }
-
-    uint8_t* base = static_cast<uint8_t*>(s.ptr);
-    out->scores = reinterpret_cast<float*>(base);
-    base += scores_bytes;
-    out->states = reinterpret_cast<NcDsaRadixState*>(base);
-    base += states_bytes;
-    out->cand_scores = reinterpret_cast<float*>(base);
-    base += cand_scores_bytes;
-    out->cand_idx = reinterpret_cast<int32_t*>(base);
-    return true;
-}
+#include "nc_dsa_indexer_helpers.cuh"
 
 __device__ __forceinline__ float nc_dsa_halfwarp_sum(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -678,9 +549,27 @@ __device__ __forceinline__ void nc_dsa_radix_gather_f32_impl(
                 int32_t wbase = (lane == 31) ? atomicAdd(&st->out_pos, wsum) : 0;
                 wbase = __shfl_sync(0xffffffffu, wbase, 31);
                 int32_t dst = wbase + (wsum - cnt);
-                if (t0) { if (dst < limit) { cand_scores[dst] = v.x; cand_idx[dst] = j; } ++dst; }
-                if (t1) { if (dst < limit) { cand_scores[dst] = v.y; cand_idx[dst] = j + 1; } ++dst; }
-                if (t2) { if (dst < limit) { cand_scores[dst] = v.z; cand_idx[dst] = j + 2; } ++dst; }
+                if (t0) {
+                    if (dst < limit) {
+                        cand_scores[dst] = v.x;
+                        cand_idx[dst] = j;
+                    }
+                    ++dst;
+                }
+                if (t1) {
+                    if (dst < limit) {
+                        cand_scores[dst] = v.y;
+                        cand_idx[dst] = j + 1;
+                    }
+                    ++dst;
+                }
+                if (t2) {
+                    if (dst < limit) {
+                        cand_scores[dst] = v.z;
+                        cand_idx[dst] = j + 2;
+                    }
+                    ++dst;
+                }
                 if (t3 && dst < limit) { cand_scores[dst] = v.w; cand_idx[dst] = j + 3; }
             }
         }

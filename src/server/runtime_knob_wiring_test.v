@@ -60,6 +60,7 @@ fn rkw_req(method http.Method, url string, body string, bearer string) http.Requ
 
 fn test_hot_knob_metrics_token_live_rehash_and_auth() {
 	_, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 
 	// Initially no separate metrics_token_hash; /metrics works with admin key.
 	assert h.token_store.metrics_token_hash == ''
@@ -86,6 +87,7 @@ fn test_hot_knob_metrics_token_live_rehash_and_auth() {
 
 fn test_hot_knob_allowed_cidrs_validation_and_live_rules() {
 	mut cs, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 
 	assert h.live_cidr_rules().len == 0
 	r_ok := h.handle(rkw_req(.post, '/admin/knobs', '{"allowed_cidrs":"10.0.0.0/8,127.0.0.1/32"}',
@@ -109,6 +111,7 @@ fn test_hot_knob_allowed_cidrs_validation_and_live_rules() {
 
 fn test_hot_knob_pagetable_and_scheduler_live_propagation() {
 	_, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 
 	// Verify initial defaults differ from target mutations.
 	assert h.pt.sealkv_enabled == true
@@ -163,6 +166,7 @@ fn test_hot_knob_pagetable_and_scheduler_live_propagation() {
 
 fn test_all_non_hot_knobs_fail_closed_with_400() {
 	mut cs, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 	descs := config.knob_descriptors()
 	mut tested := 0
 	for name, d in descs {
@@ -191,6 +195,7 @@ fn test_all_non_hot_knobs_fail_closed_with_400() {
 
 fn test_sleep_gates_inference_with_503_and_wake_restores() {
 	_, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 
 	r_sl := h.handle(rkw_req(.post, '/sleep', '{}', 'admin-secret'))
 	assert r_sl.status_code == 200
@@ -215,6 +220,7 @@ fn test_sleep_gates_inference_with_503_and_wake_restores() {
 
 fn test_unwired_mutator_routes_return_501_and_vram_reserve_works() {
 	mut cs, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 
 	post_501_routes := [
 		'/v1/kv/import',
@@ -256,20 +262,57 @@ fn test_unwired_mutator_routes_return_501_and_vram_reserve_works() {
 
 fn test_memory_data_dir_hot_reloads_tool_ctx() {
 	_, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
 	d1 := os.join_path(os.temp_dir(), 'esv_rkw_mem_1_${os.getpid()}')
 	d2 := os.join_path(os.temp_dir(), 'esv_rkw_mem_2_${os.getpid()}')
 	defer {
 		os.rmdir_all(d1) or {}
 		os.rmdir_all(d2) or {}
 	}
-	assert h.handle(rkw_req(.post, '/admin/knobs', '{"memory_data_dir":"${d1}"}', 'admin-secret')).status_code == 200
-	ctx1 := h.get_tool_ctx()
-	assert ctx1.cfg.memory_data_dir == d1
-	store1_ptr := voidptr(ctx1.memory_store)
+	orig_dir := h.get_tool_ctx().cfg.memory_data_dir
+	orig_ptr := voidptr(h.get_tool_ctx().memory_store)
 
-	assert h.handle(rkw_req(.post, '/admin/knobs', '{"memory_data_dir":"${d2}"}', 'admin-secret')).status_code == 200
+	r1 := h.handle(rkw_req(.post, '/admin/knobs', '{"memory_data_dir":"${d1}"}', 'admin-secret'))
+	assert r1.status_code == 400, 'memory_data_dir is boot_hard and must reject hot reload with 400, got ${r1.status_code}: ${r1.body}'
+	assert r1.body.contains('boot_hard'), 'expected boot_hard rejection reason, got: ${r1.body}'
+	ctx1 := h.get_tool_ctx()
+	assert ctx1.cfg.memory_data_dir == orig_dir
+	assert voidptr(ctx1.memory_store) == orig_ptr
+
+	r2 := h.handle(rkw_req(.post, '/admin/knobs', '{"memory_data_dir":"${d2}"}', 'admin-secret'))
+	assert r2.status_code == 400, 'memory_data_dir is boot_hard and must reject hot reload with 400, got ${r2.status_code}: ${r2.body}'
 	ctx2 := h.get_tool_ctx()
-	assert ctx2.cfg.memory_data_dir == d2
-	assert voidptr(ctx2.memory_store) != store1_ptr
+	assert ctx2.cfg.memory_data_dir == orig_dir
+	assert voidptr(ctx2.memory_store) == orig_ptr
 	rkw_emit_knob_receipt('knob.memory_data_dir_hot_reload', 'test_memory_data_dir_hot_reloads_tool_ctx')
+}
+
+fn test_apply_knobs_and_sync_transactional_rollback() {
+	mut cs, _, mut h := rkw_new_handler()
+	defer { h.close_resources() }
+
+	r_init := h.handle(rkw_req(.post, '/admin/knobs',
+		'{"metrics_token":"init-prom-token","allowed_cidrs":"127.0.0.1/32"}', 'admin-secret'))
+	assert r_init.status_code == 200
+	ep_before := cs.snapshot().epoch
+	hash_before := h.token_store.metrics_token_hash
+	cidrs_before := h.live_cidr_rules().len
+
+	// Mixed update with valid metrics_token + invalid allowed_cidrs must leave state untouched.
+	r_bad_cidr := h.handle(rkw_req(.post, '/admin/knobs',
+		'{"metrics_token":"should-not-commit","allowed_cidrs":"invalid/99"}', 'admin-secret'))
+	assert r_bad_cidr.status_code == 400
+	assert cs.snapshot().epoch == ep_before
+	assert cs.snapshot().metrics_token == 'init-prom-token'
+	assert h.token_store.metrics_token_hash == hash_before
+	assert h.live_cidr_rules().len == cidrs_before
+
+	// Mixed update with valid metrics_token + invalid enum knob must leave state untouched.
+	r_bad_enum := h.handle(rkw_req(.post, '/admin/knobs',
+		'{"metrics_token":"should-not-commit-2","guard_score_mode":"bogus"}', 'admin-secret'))
+	assert r_bad_enum.status_code == 400
+	assert cs.snapshot().epoch == ep_before
+	assert cs.snapshot().metrics_token == 'init-prom-token'
+	assert h.token_store.metrics_token_hash == hash_before
+	assert h.live_cidr_rules().len == cidrs_before
 }

@@ -10,12 +10,21 @@ mut:
 	defer_depth                 int
 	or_block_depth              int
 	propagate_depth             int
+	cap_guard_depth             int
+	cold_abort_depth            int
 	in_cache_fn                 bool
 	pos_limit_depth             int
 	pos_limit_guard_line        int
 	pos_limit_guard_name        string
 	has_zero_limit_early_return bool
 	uncond_insert_line          int
+	fn_has_threads_wait         bool
+	fn_has_worker_clamp         bool
+	sem_acq_in_loop_depth       int
+	early_exit_capped_fields    map[string]bool
+	post_bounded_fields         map[string]bool
+	local_struct_vars           map[string]string
+	cleared_local_structs       map[string]bool
 	params                      map[string]int
 	param_types                 map[string]string
 	local_defs                  map[string]int
@@ -38,7 +47,8 @@ fn is_pointer_like_expr(ast &flat.FlatAst, node &flat.Node) bool {
 		.ident {
 			v := node.value_text()
 			return v.starts_with('d_') || v.ends_with('_ptr') || v.starts_with('dev_')
-				|| v == 'ptr' || v == 'voidptr' || v == 'usize'
+				|| v == 'host_ptr' || v == 'cuda_ptr' || v == 'ptr' || v == 'voidptr'
+				|| v == 'usize'
 		}
 		.selector {
 			v := node.value_text()
@@ -95,8 +105,26 @@ fn is_swallowing_or_body(ast &flat.FlatAst, body &flat.Node) (bool, string) {
 	}
 	if body.children_count == 1 {
 		only := ast.node(ast.children_of(body)[0])
-		if only.kind == .return_stmt && only.children_count == 0 {
-			return true, 'silent `or { return }`'
+		if only.kind == .continue_stmt {
+			return true, 'silent `or { continue }`'
+		}
+		if only.kind == .break_stmt {
+			return true, 'silent `or { break }`'
+		}
+		if only.kind == .return_stmt {
+			if only.children_count == 0 {
+				return true, 'silent `or { return }`'
+			}
+			if only.children_count == 1 {
+				rval := ast.node(ast.children_of(only)[0])
+				if rval.kind in [.int_literal, .float_literal, .bool_literal, .string_literal]
+					&& rval.value_text() in ['0', '0.0', 'false', '', "''", '""'] {
+					return true, 'silent `or { return ${rval.value_text()} }`'
+				}
+				if rval.kind == .none_expr {
+					return true, 'silent `or { return none }`'
+				}
+			}
 		}
 		if only.kind == .expr_stmt && only.children_count == 1 {
 			val := ast.node(ast.children_of(only)[0])
@@ -156,7 +184,7 @@ fn (mut ctx ExtractCtx) run_node_checks(node &flat.Node) {
 			ctx.check_block_unreachable(ctx.ast.children_of(node))
 		}
 		.or_expr {
-			t0 := time.sys_mono_now()
+			// Deferred to post-resolution run_swallowed_or_checks so callee !T vs ?T is known.
 			children := ctx.ast.children_of(node)
 			if children.len >= 1 {
 				inner := ctx.ast.node(children[0])
@@ -171,19 +199,19 @@ fn (mut ctx ExtractCtx) run_node_checks(node &flat.Node) {
 				if swallowed && inner.kind == .call {
 					cname := extract_callee_short_name(ctx.ast, inner)
 					if cname.len > 0 && !is_cleanup_call_name(cname) {
-						ctx.diagnostics << CheckDiagnostic{
-							check_id: check_swallowed_error_or
-							severity: 'error'
-							category: 'cfg'
-							file:     ctx.rel_path
-							line:     ctx.line_of(node.pos)
-							fn_id:    ctx.current_fn_id
-							message:  '${reason} swallows error from `${cname}(...)`'
+						ckey, craw := ctx.resolve_call_symbolic_key(inner)
+						ctx.swallowed_ors << SwallowedOrSite{
+							fn_id:       ctx.current_fn_id
+							callee_raw:  if craw.len > 0 { craw } else { cname }
+							callee_key:  ckey
+							callee_name: cname
+							reason:      reason
+							file:        ctx.rel_path
+							line:        ctx.line_of(node.pos)
 						}
 					}
 				}
 			}
-			ctx.check_timings[check_swallowed_error_or] += (time.sys_mono_now() - t0) / 1000
 		}
 		.assign {
 			t0 := time.sys_mono_now()
@@ -305,4 +333,75 @@ fn (mut ctx ExtractCtx) finalize_fn_def_use_checks() {
 		}
 	}
 	ctx.check_timings[check_dead_store] += (time.sys_mono_now() - t1) / 1000
+}
+
+fn is_known_stdlib_option_lookup(name string) bool {
+	return name in ['index', 'index_after', 'last_index', 'index_any', 'index_u8',
+		'last_index_u8', 'find_between', 'index_kmp', 'index_byte', 'last_index_byte',
+		'index_last', 'index_after_last', 'index_last_u8', 'getenv_opt', 'find_last', 'first',
+		'last']
+}
+
+// run_swallowed_or_checks evaluates recorded swallowing `or` sites post-resolution
+// so `?T` Option unwraps are distinguished from `!T` Result error swallows.
+pub fn run_swallowed_or_checks(g SolutionGraph, idx &GraphIndex, mut reg CheckRegistry) []CheckDiagnostic {
+	if !reg.is_check_enabled(check_swallowed_error_or) {
+		return []CheckDiagnostic{}
+	}
+	t0 := time.sys_mono_now()
+	mut out := []CheckDiagnostic{}
+	for _, fg in g.files {
+		if fg.is_test {
+			continue
+		}
+		for site in fg.swallowed_ors {
+			if is_cleanup_call_name(site.callee_name) {
+				continue
+			}
+			mut is_option_only := false
+			mut is_result := false
+			if site.callee_key.len > 0 {
+				targets := idx.resolve_edge_targets(GraphEdge{
+					from: site.fn_id
+					to:   site.callee_key
+					kind: edge_kind_calls
+				})
+				mut found_nodes := 0
+				mut option_nodes := 0
+				for t in targets {
+					if n := idx.nodes[t] {
+						if n.kind in [node_kind_fn, node_kind_method] {
+							found_nodes++
+							if n.returns_result {
+								is_result = true
+							} else if n.returns_option {
+								option_nodes++
+							}
+						}
+					}
+				}
+				if found_nodes > 0 && !is_result && option_nodes == found_nodes {
+					is_option_only = true
+				}
+			}
+			if is_option_only {
+				continue
+			}
+			// Unknown external/stdlib callees fail closed as !T Result unless known Option lookup.
+			if !is_result && is_known_stdlib_option_lookup(site.callee_name) {
+				continue
+			}
+			out << CheckDiagnostic{
+				check_id: check_swallowed_error_or
+				severity: 'error'
+				category: 'cfg'
+				file:     site.file
+				line:     site.line
+				fn_id:    site.fn_id
+				message:  '${site.reason} swallows error from `${site.callee_raw}(...)`'
+			}
+		}
+	}
+	reg.add_timing(check_swallowed_error_or, (time.sys_mono_now() - t0) / 1000)
+	return out
 }

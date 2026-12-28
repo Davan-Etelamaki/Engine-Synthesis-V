@@ -724,11 +724,14 @@ fn test_qwen_heun_cfg_oracle_and_terminal_step() {
 		vu, _ := pipe.dit.predict_with_prefix_cache(x, f32(s0), uncond, uncond_len, lw, lh,
 			[][]f32{}, []f32{}) or { panic(err) }
 		mut v1 := []f64{len: lat_len}
+		mut vc64 := []f64{len: lat_len}
 		mut x64 := []f64{len: lat_len}
 		for i := 0; i < lat_len; i++ {
 			x64[i] = f64(x[i])
+			vc64[i] = f64(vc[i])
 			v1[i] = f64(vu[i]) + 3.0 * (f64(vc[i]) - f64(vu[i]))
 		}
+		apply_cfg_norm_f64(mut v1, vc64)
 		dt := s1 - s0
 		mut x_est := []f64{len: lat_len}
 		for i := 0; i < lat_len; i++ {
@@ -747,9 +750,15 @@ fn test_qwen_heun_cfg_oracle_and_terminal_step() {
 				[][]f32{}, []f32{}) or { panic(err) }
 			vu2, _ := pipe.dit.predict_with_prefix_cache(est32, f32(s1), uncond, uncond_len, lw,
 				lh, [][]f32{}, []f32{}) or { panic(err) }
+			mut v2_arr := []f64{len: lat_len}
+			mut vc2_64 := []f64{len: lat_len}
 			for i := 0; i < lat_len; i++ {
-				v2 := f64(vu2[i]) + 3.0 * (f64(vc2[i]) - f64(vu2[i]))
-				x[i] = f32(x64[i] + 0.5 * dt * (v1[i] + v2))
+				vc2_64[i] = f64(vc2[i])
+				v2_arr[i] = f64(vu2[i]) + 3.0 * (f64(vc2[i]) - f64(vu2[i]))
+			}
+			apply_cfg_norm_f64(mut v2_arr, vc2_64)
+			for i := 0; i < lat_len; i++ {
+				x[i] = f32(x64[i] + 0.5 * dt * (v1[i] + v2_arr[i]))
 			}
 		}
 	}

@@ -284,7 +284,9 @@ void run_experts_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim,
 
     for (int e = 0; e < num_experts; ++e) {
         auto& ex = exps[e];
-        ex.g_tr.resize(gu_u32); ex.u_tr.resize(gu_u32); ex.d_tr.resize(dn_u32);
+        ex.g_tr.resize(gu_u32);
+        ex.u_tr.resize(gu_u32);
+        ex.d_tr.resize(dn_u32);
         exl3_ref::fill_rand_trellis(ex.g_tr, rng);
         exl3_ref::fill_rand_trellis(ex.u_tr, rng);
         exl3_ref::fill_rand_trellis(ex.d_tr, rng);
@@ -400,13 +402,25 @@ void run_experts_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim,
     CUDA_CHECK(cudaFree(d_wts));
     CUDA_CHECK(cudaFree(d_scratch));
     CUDA_CHECK(cudaFree(d_out));
-    CUDA_CHECK(cudaFree((void*)d_g_tr));  CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
-    CUDA_CHECK(cudaFree((void*)d_u_tr));  CUDA_CHECK(cudaFree((void*)d_u_suh)); CUDA_CHECK(cudaFree((void*)d_u_svh));
-    CUDA_CHECK(cudaFree((void*)d_d_tr));  CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+    CUDA_CHECK(cudaFree((void*)d_g_tr));
+    CUDA_CHECK(cudaFree((void*)d_g_suh));
+    CUDA_CHECK(cudaFree((void*)d_g_svh));
+    CUDA_CHECK(cudaFree((void*)d_u_tr));
+    CUDA_CHECK(cudaFree((void*)d_u_suh));
+    CUDA_CHECK(cudaFree((void*)d_u_svh));
+    CUDA_CHECK(cudaFree((void*)d_d_tr));
+    CUDA_CHECK(cudaFree((void*)d_d_suh));
+    CUDA_CHECK(cudaFree((void*)d_d_svh));
     for (int e = 0; e < num_experts; ++e) {
-        CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-        CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-        CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        CUDA_CHECK(cudaFree(h_g_tr[e]));
+        CUDA_CHECK(cudaFree(h_g_suh[e]));
+        CUDA_CHECK(cudaFree(h_g_svh[e]));
+        CUDA_CHECK(cudaFree(h_u_tr[e]));
+        CUDA_CHECK(cudaFree(h_u_suh[e]));
+        CUDA_CHECK(cudaFree(h_u_svh[e]));
+        CUDA_CHECK(cudaFree(h_d_tr[e]));
+        CUDA_CHECK(cudaFree(h_d_suh[e]));
+        CUDA_CHECK(cudaFree(h_d_svh[e]));
     }
 }
 
@@ -986,10 +1000,17 @@ void run_treewy_ple_case(const TestArgs& args, int& fails) {
     }
     report_case("treewy_ple_commit_path_k4", max_c_err < 1e-5f, max_c_err, 0.0f, commit_us, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_conv)); CUDA_CHECK(cudaFree(d_stage));
+    CUDA_CHECK(cudaFree(d_streams));
+    CUDA_CHECK(cudaFree(d_conv));
+    CUDA_CHECK(cudaFree(d_stage));
     CUDA_CHECK(cudaFree(d_key)); CUDA_CHECK(cudaFree(d_val));
-    CUDA_CHECK(cudaFree(d_nk)); CUDA_CHECK(cudaFree(d_nq)); CUDA_CHECK(cudaFree(d_nc)); CUDA_CHECK(cudaFree(d_cw));
-    CUDA_CHECK(cudaFree(d_slots)); CUDA_CHECK(cudaFree(d_parent)); CUDA_CHECK(cudaFree(d_path));
+    CUDA_CHECK(cudaFree(d_nk));
+    CUDA_CHECK(cudaFree(d_nq));
+    CUDA_CHECK(cudaFree(d_nc));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_parent));
+    CUDA_CHECK(cudaFree(d_path));
 }
 
 

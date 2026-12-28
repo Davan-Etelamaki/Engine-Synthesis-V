@@ -168,7 +168,7 @@ fn test_async_attn_enabled_graph_gate_and_bsz_rejection() {
 		}
 	}
 	mut on_ok := true
-	_ = m_on.forward_step(ForwardBatch{
+	_ = m_on.forward_step(&ForwardBatch{
 		token_ids: [u32(1), 2]
 		seq_lens:  [i32(1), 1]
 		positions: [i32(0), 0]
@@ -178,7 +178,7 @@ fn test_async_attn_enabled_graph_gate_and_bsz_rejection() {
 		ForwardResult{}
 	}
 	mut off_ok := true
-	_ = m_off.forward_step(ForwardBatch{
+	_ = m_off.forward_step(&ForwardBatch{
 		token_ids: [u32(1), 2]
 		seq_lens:  [i32(1), 1]
 		positions: [i32(0), 0]
@@ -303,6 +303,65 @@ fn test_gdn_state_int8_and_loop_cd_graph_key_discrimination() {
 	assert !lcd_off.str_key().contains(':lcd')
 	assert lcd_on.str_key() != lcd_off.str_key()
 	assert lcd_on.str_key().contains(':lp2')
+}
+
+fn test_graph_bucket_key_all_new_fields_discriminate() {
+	base := cuda.GraphBucketKey{
+		bucket_rows:   4
+		max_seq_pages: 16
+	}
+	base_str := base.str_key()
+	base_shape := base.shape_key()
+	variants := [
+		cuda.GraphBucketKey{
+			...base
+			lm_head_screen: true
+		},
+		cuda.GraphBucketKey{
+			...base
+			moe_conf_topk: true
+		},
+		cuda.GraphBucketKey{
+			...base
+			moe_conf_thresh: f32(0.25)
+		},
+		cuda.GraphBucketKey{
+			...base
+			moe_budget_tokens: 128
+		},
+		cuda.GraphBucketKey{
+			...base
+			aqua_active: true
+		},
+		cuda.GraphBucketKey{
+			...base
+			sgf_active: true
+		},
+		cuda.GraphBucketKey{
+			...base
+			lora_id: 'adapter_a'
+		},
+	]
+	mut seen_str := map[string]bool{}
+	mut seen_shape := map[string]bool{}
+	seen_str[base_str] = true
+	seen_shape[base_shape] = true
+	for v in variants {
+		sk := v.str_key()
+		shk := v.shape_key()
+		assert sk != base_str
+		assert shk != base_shape
+		assert sk !in seen_str
+		assert shk !in seen_shape
+		seen_str[sk] = true
+		seen_shape[shk] = true
+	}
+	lora_b := cuda.GraphBucketKey{
+		...base
+		lora_id: 'adapter_b'
+	}
+	assert lora_b.str_key() !in seen_str
+	assert lora_b.shape_key() !in seen_shape
 }
 
 fn test_loop_cd_enabled_state_machine_boundaries() {

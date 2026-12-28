@@ -122,7 +122,9 @@ pub fn new_check_registry(checks_spec string, exclude_spec string) CheckRegistry
 			CheckMeta{ id: check_http_param_dead_end, severity: 'error', category: 'flow' },
 			CheckMeta{ id: check_ui_server_mismatch, severity: 'error', category: 'flow' },
 			CheckMeta{ id: check_cuda_ffi_elf_mismatch, severity: 'error', category: 'flow' },
-			CheckMeta{ id: check_orphan_pub_fn, severity: 'advisory', category: 'flow' },
+			CheckMeta{ id: check_orphan_pub_fn, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_orphan_private_fn, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_visibility_downgrade, severity: 'error', category: 'flow' },
 			CheckMeta{ id: check_lock_in_readonly_route, severity: 'error', category: 'flow' },
 			CheckMeta{ id: check_loop_heap_alloc, severity: 'advisory', category: 'perf' },
 			CheckMeta{ id: check_large_value_param, severity: 'advisory', category: 'perf' },
@@ -133,6 +135,12 @@ pub fn new_check_registry(checks_spec string, exclude_spec string) CheckRegistry
 			CheckMeta{ id: check_goroutine_spawn_in_hot_path, severity: 'error', category: 'memory' },
 			CheckMeta{ id: check_unpaired_native_alloc, severity: 'error', category: 'memory' },
 			CheckMeta{ id: check_unbounded_cache_zero_limit, severity: 'error', category: 'memory' },
+			CheckMeta{ id: check_agent_tool_dispatch_parity, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_agent_skill_tool_ref, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_ui_dom_integrity, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_diffusion_arch_test_cov, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_asset_lookup_canonical, severity: 'error', category: 'flow' },
+			CheckMeta{ id: check_ui_css_layout_stacking, severity: 'error', category: 'flow' },
 		]
 		timings_us: map[string]i64{}
 	}
@@ -304,6 +312,12 @@ pub fn collect_filtered_diagnostics(g SolutionGraph, idx &GraphIndex, mut reg Ch
 			out << d
 		}
 	}
+	// Post-resolution Result vs Option swallowed-or check.
+	for d in run_swallowed_or_checks(g, idx, mut reg) {
+		if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
+			out << d
+		}
+	}
 	// Cross-file perf checks + CUDA source advisory checks.
 	for d in run_perf_post_checks(g, idx, mut reg) {
 		if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
@@ -316,8 +330,27 @@ pub fn collect_filtered_diagnostics(g SolutionGraph, idx &GraphIndex, mut reg Ch
 			out << d
 		}
 	}
+	// Visibility-downgrade blocker check (git HEAD vs working tree).
+	if g.repo_root.len > 0 {
+		for d in run_visibility_downgrade_check(g.repo_root, mut reg) {
+			if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
+				out << d
+			}
+		}
+	}
+	// Deep cross-surface contract & layout/stacking graph checks.
+	for d in run_surface_checks(g, idx, mut reg) {
+		if !reg.is_path_excluded(d.file) && lf.matches(d.file, d.line) {
+			out << d
+		}
+	}
 	if g.repo_root.len > 0 {
 		for d in scan_cuda_advisory_checks(g.repo_root, mut reg) {
+			if lf.matches(d.file, d.line) {
+				out << d
+			}
+		}
+		for d in scan_native_cuda_c_allocs(g.repo_root, mut reg) {
 			if lf.matches(d.file, d.line) {
 				out << d
 			}

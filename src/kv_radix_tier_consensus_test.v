@@ -54,7 +54,7 @@ fn test_d5_17_lock_free_mailbox_and_contended_link_optimizer() {
 
 fn test_d7_10_prefix_ring_scatter_gather_write_behind_and_pagestamp() {
 	// 1. Double-buffered 22.5 MiB prefix ring pack/unpack across alternating slots + digest sabotage.
-	mut ring := kv.new_double_buffered_prefix_ring(kv.prefix_ring_slot_bytes)
+	mut ring := kv.new_prefix_ring_with_slots(kv.prefix_ring_slot_bytes, 2)
 	toks := [u32(11), 22, 33, 44]
 	kv_in := [[u8(1), 2, 3, 4], [u8(5), 6, 7]]
 	ssm_in := [[u8(9), 10]]
@@ -856,7 +856,7 @@ fn test_disk_tier_prefix_shadowing_recovers_deeper_disk_and_multimodal_no_collis
 	// Now VRAM only has a shallow 2-block prefix (8 tokens), while DiskTier has all 4 blocks (16 tokens).
 	mut rt := kv.new_radix_tree()
 	rt.insert_prefix(prompt, [1, 2, 3, 4], 4)
-	evicted := rt.evict_lru(2)
+	evicted, _ := rt.evict_lru_with_checkpoints(2)
 	assert evicted == [4, 3] || evicted == [3, 4]
 
 	// Without tier awareness, VRAM-only match stops at 8 tokens (shallow VRAM shadows DiskTier!).

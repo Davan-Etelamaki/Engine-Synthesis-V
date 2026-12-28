@@ -334,6 +334,9 @@ fn test_ephemeral_run_cache_zeroize_fence_expiry_and_clear() {
 
 	// EphemeralRunCache expiry sweep + fence_delete_run + clear_all
 	mut cache := kv.new_ephemeral_run_cache(1024 * 1024, 10)
+	defer {
+		cache.close()
+	}
 	secret := 'client-secret-32-bytes-key-material'.bytes()
 	t0 := i64(1_000_000_000_000)
 
@@ -366,7 +369,7 @@ fn test_ephemeral_run_cache_zeroize_fence_expiry_and_clear() {
 	assert deleted
 	assert cache.is_run_fenced('run-long')
 	mut get_rejected := false
-	_ := cache.get('run-long', secret, 'tenant-a') or {
+	_ := cache.get_at('run-long', secret, 'tenant-a', i64(time.sys_mono_now())) or {
 		get_rejected = true
 		[]u8{}
 	}
@@ -398,7 +401,7 @@ fn test_ephemeral_run_cache_zeroize_fence_expiry_and_clear() {
 	assert cache.stats().entries == 0
 	assert cache.stats().used_bytes == 0
 	mut after_clear_miss := false
-	_ := cache.get('run-c1', secret, 'tenant-b') or {
+	_ := cache.get_at('run-c1', secret, 'tenant-b', i64(time.sys_mono_now())) or {
 		after_clear_miss = true
 		[]u8{}
 	}

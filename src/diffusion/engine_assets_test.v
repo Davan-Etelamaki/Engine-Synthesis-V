@@ -472,3 +472,70 @@ fn test_touch_controlnet_skips_lora_header_check_and_resize_rejects_zero_target_
 	}
 	assert zero_h_err
 }
+
+fn test_strip_asset_quant_and_ext_and_match_role_asset_entry() ! {
+	assert strip_asset_quant_and_ext('Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors') == 'qwen-image-2.1-fun-controlnet-union'
+	assert strip_asset_quant_and_ext('/mnt/models/Foo_Bar_EXL3-4bpw.gguf') == 'foo_bar'
+	assert strip_asset_quant_and_ext('Model-BF16.safetensors') == 'model'
+	assert strip_asset_quant_and_ext('Model_FP8.ckpt') == 'model'
+	assert strip_asset_quant_and_ext('Model-NVFP4.pt') == 'model'
+	assert strip_asset_quant_and_ext('Model-exl3.bin') == 'model'
+	assert strip_asset_quant_and_ext('Model-exl3-8bit-fp16.safetensors') == 'model'
+
+	assets := [
+		media.AssetEntry{
+			name: 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+			path: '/tmp/Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+		},
+		media.AssetEntry{
+			name: 'Ambig-CN-EXL3-4bit.safetensors'
+			path: '/tmp/Ambig-CN-EXL3-4bit.safetensors'
+		},
+		media.AssetEntry{
+			name: 'Ambig-CN-EXL3-5bit.safetensors'
+			path: '/tmp/Ambig-CN-EXL3-5bit.safetensors'
+		},
+	]
+	// Tier 1 exact.
+	m1 := match_role_asset_entry(assets, 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit') or {
+		panic('expected exact stem match')
+	}
+	assert m1.name == 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+	// Tier 2 case-insensitive.
+	m2 := match_role_asset_entry(assets, 'qwen-image-2.1-fun-controlnet-union-exl3-5bit') or {
+		panic('expected case-insensitive match')
+	}
+	assert m2.name == 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+	// Tier 3 unique quant-stripped stem match.
+	m3 := match_role_asset_entry(assets, 'Qwen-Image-2.1-Fun-Controlnet-Union') or {
+		panic('expected quant-stripped stem match')
+	}
+	assert m3.name == 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'
+	// Ambiguous stem match returns none.
+	if _ := match_role_asset_entry(assets, 'Ambig-CN') {
+		assert false, 'ambiguous quant stem must return none'
+	}
+	// Empty / nonexistent returns none.
+	if _ := match_role_asset_entry(assets, '   ') {
+		assert false, 'empty query must return none'
+	}
+	if _ := match_role_asset_entry(assets, 'Does-Not-Exist') {
+		assert false, 'nonexistent query must return none'
+	}
+
+	// End-to-end touch_controlnet resolves quant-stripped stem and tracks canonical base in LRU.
+	tmp_root := os.join_path(os.temp_dir(), 'esv_cn_qstem_${os.getpid()}')
+	cn_dir := os.join_path(tmp_root, 'controlnets')
+	os.mkdir_all(cn_dir)!
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	os.write_file(os.join_path(cn_dir, 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit.safetensors'),
+		'stub-header')!
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		controlnet_dir:         cn_dir
+		controlnet_cache_bytes: media.default_controlnet_cache_bytes
+	})
+	eng.touch_controlnet('Qwen-Image-2.1-Fun-Controlnet-Union')!
+	assert 'Qwen-Image-2.1-Fun-Controlnet-Union-EXL3-5bit' in eng.controlnet_lru
+}

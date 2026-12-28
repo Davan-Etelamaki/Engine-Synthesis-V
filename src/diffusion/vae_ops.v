@@ -21,7 +21,7 @@ pub fn assert_finite_bf16(x voidptr, n i64, d_nonfinite_count &int, stream cuda.
 	if rc_zero != 0 {
 		return error('assert_finite_bf16: memset failed rc=${rc_zero}')
 	}
-	rc := cuda.diff_check_finite_bf16(x, n, d_nonfinite_count, stream)
+	rc := cuda.diff_check_finite_bf16(x, n, unsafe { &i32(d_nonfinite_count) }, stream)
 	if rc != 0 {
 		return error('assert_finite_bf16: es_diff_check_finite_bf16 failed rc=${rc}')
 	}
@@ -66,7 +66,7 @@ pub fn check_finite_bf16_accum(x voidptr, n i64, d_nonfinite_count &int, stream 
 	if d_nonfinite_count == unsafe { nil } {
 		return error('check_finite_bf16_accum: d_nonfinite_count pointer is nil')
 	}
-	rc := cuda.diff_check_finite_bf16_accum(x, n, d_nonfinite_count, stream)
+	rc := cuda.diff_check_finite_bf16_accum(x, n, unsafe { &i32(d_nonfinite_count) }, stream)
 	if rc != 0 {
 		return error('check_finite_bf16_accum: es_diff_check_finite_bf16_accum failed rc=${rc}')
 	}

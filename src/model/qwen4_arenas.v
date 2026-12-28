@@ -452,8 +452,10 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 				return error('reallocate_kv_gdn_arenas(nemochonk): cannot shrink dsa_kv_cap ${m.nc.dsa_kv_cap} -> ${eff_cap} below live slot ${sid} len=${kv_len}')
 			}
 		}
+		prev_max_batch := m.cfg.max_batch_size
+		prev_kv_cap := m.nc.dsa_kv_cap
 		m.resize_nemochonk_slots(new_max_batch)!
-		if new_max_batch != m.cfg.max_batch_size || eff_cap != m.nc.dsa_kv_cap {
+		if new_max_batch != prev_max_batch || eff_cap != prev_kv_cap {
 			if m.nc.decode_graph_captured.len > 0 {
 				m.nc.decode_graph.invalidate_captured()
 				m.nc.decode_graph_captured.clear()
@@ -462,6 +464,7 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 				m.nc.verify_graph.invalidate_captured()
 				m.nc.verify_graph_captured.clear()
 			}
+			m.invalidate_nc_mtp_graph()
 		}
 		m.cfg.max_batch_size = new_max_batch
 		m.cfg.max_seq_len = new_max_seq
@@ -645,12 +648,7 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 	// Commit point: dynamic arena allocation succeeded; invalidate old graphs,
 	// swap in staged buffers, update cfg/pointers, and zero new regions loudly.
 	m.graph_runner.destroy()
-	if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil } {
-		cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
-		m.mtp_head.step_graph = unsafe { nil }
-		m.mtp_head.step_exec = unsafe { nil }
-		m.mtp_head.step_graph_captured = false
-	}
+	destroy_mtp_step_graph(mut m.mtp_head)
 	m.cfg.max_batch_size = new_max_batch
 	m.cfg.max_seq_len = new_max_seq
 	m.cfg.total_kv_tokens = new_total_kv_tokens

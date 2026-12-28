@@ -19,7 +19,6 @@ import math
 //   - Independent CPU reference parity with relative L2 bounds.
 //   - CUDA Graph replay safety across draft block shapes.
 
-
 // --- Shared helpers (ffi_wave236a_gpu_test.v) ---
 
 fn q4df_w236a_f32_to_bf16(v f32) u16 {
@@ -80,15 +79,15 @@ fn test_wave252b_dflash_batched_kv_proj_and_ring_append_gpu() {
 	mut h_poison_kv := []u16{len: rows * kv_dim, init: u16(0x7FC0)}
 	mut h_poison_ring := []u16{len: ring_elems, init: u16(0x7FC0)}
 
-	mut k_ws := []voidptr{len: n_layers}
-	mut v_ws := []voidptr{len: n_layers}
-	mut k_norm_ws := []voidptr{len: n_layers}
-	mut k_outs := []voidptr{len: n_layers}
-	mut v_outs := []voidptr{len: n_layers}
-	mut k_rings_ref := []voidptr{len: n_layers}
-	mut v_rings_ref := []voidptr{len: n_layers}
-	mut k_rings_fused := []voidptr{len: n_layers}
-	mut v_rings_fused := []voidptr{len: n_layers}
+	mut k_ws := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut v_ws := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut k_norm_ws := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut k_outs := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut v_outs := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut k_rings_ref := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut v_rings_ref := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut k_rings_fused := []voidptr{len: n_layers, init: unsafe { nil }}
+	mut v_rings_fused := []voidptr{len: n_layers, init: unsafe { nil }}
 
 	d_k_ref_tmp := malloc_device(u64(rows * kv_dim) * 2) or { panic('malloc d_k_ref_tmp failed') }
 	d_v_ref_tmp := malloc_device(u64(rows * kv_dim) * 2) or { panic('malloc d_v_ref_tmp failed') }

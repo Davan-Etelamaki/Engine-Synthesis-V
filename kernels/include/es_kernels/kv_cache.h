@@ -584,6 +584,74 @@ es_status_t es_qsa_repool_nvfp4_f16(
     int32_t page_size,
     es_stream_t stream);
 
+/* Hot-slot 4-way cache step: probe, protect-decode/bypass/writeback admit, checked promote, DMA flush. */
+es_status_t es_kv_hot_cache_step_u32(
+    uint32_t* hot_tags,
+    uint32_t* dirty_bm,
+    uint32_t* promote_bm,
+    int32_t* promote_count,
+    int32_t* promote_slots,
+    uint32_t* promote_blocks,
+    const uint32_t* src_rows_u4,
+    uint32_t* dst_host_rows_u4,
+    int32_t* out_slots,
+    int32_t* out_promoted,
+    const uint32_t* req_blocks,
+    int32_t n_reqs,
+    int32_t num_sets,
+    int32_t pin_blocks,
+    int32_t dirty_bm_words,
+    int32_t promote_bm_words,
+    int32_t max_q,
+    uint32_t vec4_per_row,
+    uint32_t admit_mode,
+    es_stream_t stream);
+
+/* Pack (and optionally decode) 128-dim KV rows into 72 B Nvfp4Key128 or 76 B Nvfp4ScaledRow128. */
+es_status_t es_kv_nvfp4_pack_row128(
+    const float* src_f32,
+    void* dst_packed,
+    float* dst_decoded_f32,
+    int32_t n_rows,
+    int32_t scaled_mode,
+    es_stream_t stream);
+
+/* SPEC_QT=8 quad-partitioned Split-K attention (head_dim=128) with V_PAD=18 staging and V-skip. */
+es_status_t es_kv_spec_splitk_attn_128(
+    const float* q_f32,
+    const float* k_f32,
+    const float* v_f32,
+    float* out_f32,
+    int32_t* out_v_skipped,
+    int32_t n_blocks,
+    int32_t block_tokens,
+    int32_t k_splits,
+    float sm_scale,
+    int32_t enable_v_skip,
+    es_stream_t stream);
+
+/* Single-dispatch 6-tier flash_decode: 0 barriers in token loop, 1 final merge barrier. */
+es_status_t es_kv_flash_decode_6tier_f32(
+    const float* q_f32,
+    const float* k_f32,
+    const float* v_f32,
+    float* out_f32,
+    int32_t seq_len,
+    int32_t head_dim,
+    int32_t num_tiers,
+    float sm_scale,
+    es_stream_t stream);
+
+/* GPU coherence wavefront cosine-similarity mask kernel (coh_tau default 0.65, A1-#67). */
+es_status_t es_kv_wavefront_mask_f32(
+    const float* seed_key_f32,
+    const float* block_keys_f32,
+    uint8_t* out_mask,
+    int32_t num_blocks,
+    int32_t key_dim,
+    float coh_tau,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

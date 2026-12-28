@@ -1,4 +1,7 @@
+tests/cuda/common/test_graph_pin_refcount.cu
 tests/cuda/common/test_host_mem_tracked.cu
+tests/cuda/common/test_proof_oracle.cu
+tests/cuda/common/test_wp10b2_exports.cu
 tests/cuda/diffusion/test_diffusion_conv_vae.cu
 tests/cuda/diffusion/test_diffusion_dit_ops.cu
 tests/cuda/diffusion/test_diffusion_fa3_sage2.cu
@@ -8,6 +11,7 @@ tests/cuda/diffusion/test_diffusion_ops_ext.cu
 tests/cuda/diffusion/test_diffusion_sampler_preproc.cu
 tests/cuda/diffusion/test_diffusion_sota_ops.cu
 tests/cuda/diffusion/test_image_ops.cu
+tests/cuda/draft/test_bounded_mixture_bias.cu
 tests/cuda/draft/test_dflash2_attn_conv.cu
 tests/cuda/draft/test_dflash2_e2e_gpu.cu
 tests/cuda/draft/test_dflash2_lmhead_gemv.cu
@@ -22,6 +26,7 @@ tests/cuda/gdn/test_gdn_hotpath.cu
 tests/cuda/gdn/test_gdn_int8_and_ef.cu
 tests/cuda/gdn/test_gdn_kh_prefill_and_fp8s.cu
 tests/cuda/gdn/test_gdn_neumann_sparse_proof.cu
+tests/cuda/gdn/test_gdn_pingpong_b2.cu
 tests/cuda/gdn/test_gdn_proj_replay.cu
 tests/cuda/gdn/test_gdn_tree_and_multilane.cu
 tests/cuda/gdn/test_gdn_v2_replay_unwrite.cu
@@ -36,9 +41,9 @@ tests/cuda/gemv/test_binary_factor_qr_kron.cu
 tests/cuda/gemv/test_exl3_dual_qkv_decode.cu
 tests/cuda/gemv/test_exl3_lru_wy_quant.cu
 tests/cuda/gemv/test_exl3_numerics_and_int8_prefill.cu
-tests/cuda/gemv/test_exlr8_codebooks_and_native.cu
 tests/cuda/gemv/test_exl3_prefill_nvfp4.cu
 tests/cuda/gemv/test_exl3_splitk_moe_mma.cu
+tests/cuda/gemv/test_exlr8_codebooks_and_native.cu
 tests/cuda/gemv/test_gemv_exl3_had_concurrent_streams.cu
 tests/cuda/gemv/test_gemv_exl3_mma.cu
 tests/cuda/gemv/test_gemv_nvfp4_lattice_proof.cu
@@ -50,6 +55,9 @@ tests/cuda/gemv/test_math_proofs_gemv_had.cu
 tests/cuda/gemv/test_math_proofs_moe_routing.cu
 tests/cuda/gemv/test_ranked_scan_kdtree_lut.cu
 tests/cuda/gemv/test_streamk_wht_hybrid.cu
+tests/cuda/kv/test_kv_cert_screen.cu
+tests/cuda/kv/test_kv_head_ring_mask.cu
+tests/cuda/kv/test_kv_hot_cache_wb.cu
 tests/cuda/kv/test_kv_hotpath.cu
 tests/cuda/kv/test_kv_qsa_hydragen_reuse.cu
 tests/cuda/kv/test_kv_relaxkv_specache_pillar.cu
@@ -61,6 +69,8 @@ tests/cuda/kv/test_math_proofs_qsa_nvfp4.cu
 tests/cuda/kv/test_qsa_trained_indexer.cu
 tests/cuda/kv/test_sealkv_paged_tc_prefill.cu
 tests/cuda/kv/test_sealkv_wide_verify.cu
+tests/cuda/kv/test_wp10b3_wavefront.cu
+tests/cuda/kv/test_wp10b_exports.cu
 tests/cuda/moe/test_fp8_exl3_moe.cu
 tests/cuda/moe/test_moe_ballot_lda_evict.cu
 tests/cuda/moe/test_moe_bucket_mxfp4_proof.cu
@@ -82,6 +92,8 @@ tests/cuda/nemochonk/test_nc_proofs_ops.cu
 tests/cuda/ops/test_argmax_f16.cu
 tests/cuda/ops/test_fused_norm_lora_lmhead.cu
 tests/cuda/ops/test_hull_trie_fa2_ple.cu
+tests/cuda/ops/test_image_synth_ops.cu
+tests/cuda/ops/test_lat8_codec.cu
 tests/cuda/ops/test_multiscale_vq_adaptive.cu
 tests/cuda/ops/test_ops_common_eg2_norm.cu
 tests/cuda/ops/test_ops_sampling_graph_dequant.cu

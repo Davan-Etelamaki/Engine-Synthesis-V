@@ -108,7 +108,7 @@ fn wave195b_cpu_gdn_ref(
 	head_k_dim int,
 	num_v_heads int,
 	head_v_dim int,
-	gf int,
+	gf int
 ) []f64 {
 	width := 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
 	conv_per_ls := width * 4
@@ -229,24 +229,78 @@ fn test_gpu_wave195b_gdn_v2_decode_warp_local_parity_and_graph() {
 	norm_w_bytes := u64(head_v_dim) * 2
 	suh_bytes := u64(out_row_dim) * 2
 
-	d_qkv := malloc_device(qkv_bytes) or { assert false, '${err}'; return }
-	d_conv_w := malloc_device(conv_w_bytes) or { assert false, '${err}'; return }
-	d_conv_b := malloc_device(conv_b_bytes) or { assert false, '${err}'; return }
-	d_base_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_base_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_stage_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_stage_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_a_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_b_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_a_log := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_dt_bias := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_out := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_out_graph := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_z := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_norm_w := malloc_device(norm_w_bytes) or { assert false, '${err}'; return }
-	d_suh := malloc_device(suh_bytes) or { assert false, '${err}'; return }
-	d_out_had := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_out_had_graph := malloc_device(z_bytes) or { assert false, '${err}'; return }
+	d_qkv := malloc_device(qkv_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_w := malloc_device(conv_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_b := malloc_device(conv_b_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_b_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_log := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_dt_bias := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_graph := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_z := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_norm_w := malloc_device(norm_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(suh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had_graph := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_qkv)
 		free_device(d_conv_w)
@@ -588,7 +642,7 @@ fn wave198b_cpu_gdn_ref(
 	head_k_dim int,
 	num_v_heads int,
 	head_v_dim int,
-	gf int,
+	gf int
 ) []f64 {
 	width := 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
 	conv_per_ls := width * 4
@@ -708,24 +762,78 @@ fn test_gpu_wave198b_gdn_v2_decode_v_coalesced_parity_and_graph() {
 	norm_w_bytes := u64(head_v_dim) * 2
 	suh_bytes := u64(out_row_dim) * 2
 
-	d_qkv := malloc_device(qkv_bytes) or { assert false, '${err}'; return }
-	d_conv_w := malloc_device(conv_w_bytes) or { assert false, '${err}'; return }
-	d_conv_b := malloc_device(conv_b_bytes) or { assert false, '${err}'; return }
-	d_base_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_base_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_stage_conv := malloc_device(conv_state_bytes) or { assert false, '${err}'; return }
-	d_stage_ssm := malloc_device(ssm_state_bytes) or { assert false, '${err}'; return }
-	d_a_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_b_proj := malloc_device(ab_bytes) or { assert false, '${err}'; return }
-	d_a_log := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_dt_bias := malloc_device(head_f32_bytes) or { assert false, '${err}'; return }
-	d_out := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_out_graph := malloc_device(out_bytes) or { assert false, '${err}'; return }
-	d_z := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_norm_w := malloc_device(norm_w_bytes) or { assert false, '${err}'; return }
-	d_suh := malloc_device(suh_bytes) or { assert false, '${err}'; return }
-	d_out_had := malloc_device(z_bytes) or { assert false, '${err}'; return }
-	d_out_had_graph := malloc_device(z_bytes) or { assert false, '${err}'; return }
+	d_qkv := malloc_device(qkv_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_w := malloc_device(conv_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_conv_b := malloc_device(conv_b_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_base_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_conv := malloc_device(conv_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_stage_ssm := malloc_device(ssm_state_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_b_proj := malloc_device(ab_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_a_log := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_dt_bias := malloc_device(head_f32_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_graph := malloc_device(out_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_z := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_norm_w := malloc_device(norm_w_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_suh := malloc_device(suh_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
+	d_out_had_graph := malloc_device(z_bytes) or {
+		assert false, '${err}'
+		return
+	}
 	defer {
 		free_device(d_qkv)
 		free_device(d_conv_w)

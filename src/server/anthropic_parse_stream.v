@@ -1,20 +1,75 @@
 module server
 
 import cognition
+import crypto.hmac
+import crypto.rand
 import crypto.sha256
 import json2
 import math
 import model
 import multimodal
 import net.http
+import os
 import strconv
 import strings
+import sync
 import tokenizer
 
 // ===== Native Anthropic POST /v1/messages =====
 
-fn anthropic_thinking_signature(msg_id string, thinking_text string) string {
-	return sha256.hexhash('${msg_id}:${thinking_text}')
+@[heap]
+struct AnthropicSigSecretState {
+mut:
+	mu     sync.Mutex
+	secret []u8
+}
+
+const global_anthropic_sig_state = &AnthropicSigSecretState{}
+
+const min_anthropic_sig_key_len = 32
+
+fn anthropic_sig_secret() ![]u8 {
+	env_key := os.getenv('ES_THINKING_SIG_KEY').trim_space()
+	if env_key.len > 0 {
+		if env_key.len < min_anthropic_sig_key_len {
+			return error('ES_THINKING_SIG_KEY must be at least ${min_anthropic_sig_key_len} bytes')
+		}
+		return env_key.bytes()
+	}
+	mut st := unsafe { global_anthropic_sig_state }
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if st.secret.len == 32 {
+		return st.secret.clone()
+	}
+	gen := rand.bytes(32)!
+	st.secret = gen.clone()
+	return gen
+}
+
+fn anthropic_thinking_signature_model(msg_id string, model_name string, thinking_text string, secret []u8) !string {
+	if secret.len == 0 {
+		return error('anthropic_thinking_signature_model requires non-empty HMAC secret')
+	}
+	if model_name.trim_space().len == 0 {
+		return error('anthropic_thinking_signature_model requires non-empty model_name')
+	}
+	m := model_name.trim_space()
+	payload := '${msg_id.len}:${msg_id}|${m.len}:${m}|${thinking_text.len}:${thinking_text}'.bytes()
+	return hmac.new(secret, payload, sha256.sum, sha256.block_size).hex()
+}
+
+fn verify_anthropic_thinking_signature(msg_id string, model_name string, thinking_text string, sig_hex string, secret []u8) bool {
+	if secret.len == 0 || model_name.trim_space().len == 0 || sig_hex.len == 0 {
+		return false
+	}
+	expected := anthropic_thinking_signature_model(msg_id, model_name, thinking_text, secret) or {
+		eprintln('[anthropic] WARN: thinking signature verification failed: ${err}')
+		return false
+	}
+	return hmac.equal(expected.bytes(), sig_hex.bytes())
 }
 
 fn is_anthropic_tool_choice_none(req_map map[string]json2.Any) bool {
@@ -314,10 +369,35 @@ fn parse_anthropic_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
 	return out
 }
 
+fn parse_cache_control_ttl(m map[string]json2.Any) !string {
+	cc := m['cache_control'] or { return '' }
+	if cc is json2.Null {
+		return ''
+	}
+	if cc !is map[string]json2.Any {
+		return error('cache_control must be a JSON object')
+	}
+	ccm := cc.as_map()
+	cc_type := (ccm['type'] or { json2.Any('') }).str().trim_space().to_lower()
+	if cc_type != 'ephemeral' {
+		return ''
+	}
+	ttl := (ccm['ttl'] or { json2.Any('') }).str().trim_space().to_lower()
+	if ttl.len == 0 {
+		return '5m'
+	}
+	if ttl != '5m' && ttl != '1h' {
+		return error('invalid cache_control.ttl "${ttl}" (expected "5m" or "1h")')
+	}
+	return ttl
+}
+
 fn has_ephemeral_cache_control(m map[string]json2.Any) bool {
 	if cc := m['cache_control'] {
-		ccm := cc.as_map()
-		return (ccm['type'] or { json2.Any('') }).str().trim_space().to_lower() == 'ephemeral'
+		if cc is map[string]json2.Any {
+			ccm := cc.as_map()
+			return (ccm['type'] or { json2.Any('') }).str().trim_space().to_lower() == 'ephemeral'
+		}
 	}
 	return false
 }
@@ -419,16 +499,26 @@ fn renumber_media_markers_in_message_order(mut msgs []tokenizer.ChatMessage, raw
 	return ordered
 }
 
-fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment, []int) {
+pub fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment, []int) {
+	msgs, ordered_media, ckpt_msg_idxs, _ := parse_anthropic_messages_full_with_ttls(req_map)!
+	return msgs, ordered_media, ckpt_msg_idxs
+}
+
+fn parse_anthropic_messages_full_with_ttls(req_map map[string]json2.Any) !([]tokenizer.ChatMessage, []MediaAttachment, []int, []string) {
 	mut msgs := []tokenizer.ChatMessage{}
 	mut media := []MediaAttachment{}
 	mut ckpt_msg_idxs := []int{}
+	mut ckpt_ttls := []string{}
+	mut pending_tool_use_ids := []string{}
 	if sys_any := req_map['system'] {
 		mut sys_has_cc := false
+		mut sys_ttl := ''
 		if sys_any is []json2.Any {
 			for item in sys_any {
 				if item is map[string]json2.Any {
 					if has_ephemeral_cache_control(item) {
+						ttl := parse_cache_control_ttl(item)!
+						sys_ttl = merge_cache_control_ttl(sys_ttl, ttl)
 						sys_has_cc = true
 					}
 				}
@@ -442,6 +532,7 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 			}
 			if sys_has_cc {
 				ckpt_msg_idxs << msgs.len
+				ckpt_ttls << if sys_ttl.len > 0 { sys_ttl } else { '5m' }
 			}
 		}
 	}
@@ -450,9 +541,16 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 		mm := item.as_map()
 		role := (mm['role'] or { json2.Any('user') }).str()
 		mut msg_has_cc := has_ephemeral_cache_control(mm)
+		mut msg_ttl := ''
+		if msg_has_cc {
+			msg_ttl = merge_cache_control_ttl(msg_ttl, parse_cache_control_ttl(mm)!)
+		}
 		c_any := mm['content'] or { json2.Any('') }
 		match c_any {
 			string {
+				if role != 'assistant' {
+					heal_orphan_tool_use_ids(mut msgs, mut pending_tool_use_ids)
+				}
 				append_or_merge_anthropic_msg(mut msgs, tokenizer.ChatMessage{
 					role:    role
 					content: c_any
@@ -471,32 +569,84 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 						else {
 							bm := block.as_map()
 							if has_ephemeral_cache_control(bm) {
+								ttl := parse_cache_control_ttl(bm)!
+								msg_ttl = merge_cache_control_ttl(msg_ttl, ttl)
 								msg_has_cc = true
 							}
 							btype := (bm['type'] or { json2.Any('text') }).str()
 							match btype {
 								'text' {
-									text_sb.write_string((bm['text'] or { json2.Any('') }).str())
+									txt := (bm['text'] or { json2.Any('') }).str()
+									if txt.len > 0 {
+										text_sb.write_string(txt)
+									}
 								}
 								'thinking' {
-									reason_sb.write_string((bm['thinking'] or { json2.Any('') }).str())
+									think_txt := (bm['thinking'] or { json2.Any('') }).str()
+									sig_hex := (bm['signature'] or { json2.Any('') }).str().trim_space()
+									if role == 'assistant' && sig_hex.len > 0 {
+										mut msg_id_for_sig := (bm['message_id'] or { json2.Any('') }).str().trim_space()
+										if msg_id_for_sig.len == 0 {
+											msg_id_for_sig = (mm['id'] or { json2.Any('') }).str().trim_space()
+										}
+										if msg_id_for_sig.len > 0 {
+											mut model_for_sig := (bm['model'] or { json2.Any('') }).str().trim_space()
+											if model_for_sig.len == 0 {
+												model_for_sig = (mm['model'] or { json2.Any('') }).str().trim_space()
+											}
+											if model_for_sig.len == 0 {
+												model_for_sig = (req_map['model'] or { json2.Any('') }).str().trim_space()
+											}
+											sig_sec := anthropic_sig_secret() or {
+												return error('thinking signature verification unavailable: ${err}')
+											}
+											if !verify_anthropic_thinking_signature(msg_id_for_sig,
+												model_for_sig, think_txt, sig_hex, sig_sec) {
+												return error('invalid thinking block signature')
+											}
+										}
+									}
+									reason_sb.write_string(think_txt)
 								}
-								'redacted_thinking' {}
+								'redacted_thinking' {
+									rdata := (bm['data'] or { json2.Any('') }).str()
+									if rdata.len == 0 {
+										return error('redacted_thinking block requires non-empty data')
+									}
+									reason_sb.write_string('[redacted_thinking:${rdata.len}B]')
+								}
 								'tool_use' {
+									tu_id := (bm['id'] or { json2.Any('') }).str().trim_space()
+									tu_name := (bm['name'] or { json2.Any('') }).str().trim_space()
+									if tu_id.len == 0 {
+										return error('tool_use block requires non-empty id')
+									}
+									if tu_name.len == 0 || tu_name.len > 200 {
+										return error('tool_use block name length must be 1..200')
+									}
 									inp_val := bm['input'] or { json2.Any(map[string]json2.Any{}) }
 									args_str := match inp_val {
 										string { inp_val }
 										else { inp_val.json_str() }
 									}
 									tcalls << tokenizer.ChatToolCall{
-										id:        (bm['id'] or { json2.Any('') }).str()
+										id:        tu_id
 										call_type: 'function'
-										name:      (bm['name'] or { json2.Any('') }).str()
+										name:      tu_name
 										arguments: args_str
 									}
 								}
 								'tool_result' {
-									tr_id := (bm['tool_use_id'] or { json2.Any('') }).str()
+									if role != 'user' {
+										return error('tool_result block is only permitted in user messages')
+									}
+									tr_id := (bm['tool_use_id'] or { json2.Any('') }).str().trim_space()
+									if tr_id.len == 0 {
+										return error('tool_result block requires non-empty tool_use_id')
+									}
+									if pending_tool_use_ids.len > 0 {
+										pending_tool_use_ids = pending_tool_use_ids.filter(it != tr_id)
+									}
 									tr_raw := if trc := bm['content'] {
 										parse_anthropic_tool_result_blocks(trc, role, mut media)!
 									} else {
@@ -538,8 +688,13 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 						}
 					}
 				}
-				for tr in tool_results {
-					msgs << tr
+				if tool_results.len > 0 {
+					for tr in tool_results {
+						msgs << tr
+					}
+				}
+				if role != 'assistant' {
+					heal_orphan_tool_use_ids(mut msgs, mut pending_tool_use_ids)
 				}
 				if text_sb.len > 0 || reason_sb.len > 0 || tcalls.len > 0 || tool_results.len == 0 {
 					append_or_merge_anthropic_msg(mut msgs, tokenizer.ChatMessage{
@@ -549,8 +704,18 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 						tool_calls:        tcalls
 					})
 				}
+				if role == 'assistant' && tcalls.len > 0 {
+					for tc in tcalls {
+						if tc.id.len > 0 && tc.id !in pending_tool_use_ids {
+							pending_tool_use_ids << tc.id
+						}
+					}
+				}
 			}
 			else {
+				if role != 'assistant' {
+					heal_orphan_tool_use_ids(mut msgs, mut pending_tool_use_ids)
+				}
 				append_or_merge_anthropic_msg(mut msgs, tokenizer.ChatMessage{
 					role:    role
 					content: c_any.str()
@@ -559,10 +724,11 @@ fn parse_anthropic_messages_full_validated(req_map map[string]json2.Any) !([]tok
 		}
 		if msg_has_cc {
 			ckpt_msg_idxs << msgs.len
+			ckpt_ttls << if msg_ttl.len > 0 { msg_ttl } else { '5m' }
 		}
 	}
 	ordered_media := renumber_media_markers_in_message_order(mut msgs, media)
-	return msgs, ordered_media, ckpt_msg_idxs
+	return msgs, ordered_media, ckpt_msg_idxs, ckpt_ttls
 }
 
 fn map_template_reasoning_effort(effort string) string {
@@ -572,7 +738,7 @@ fn map_template_reasoning_effort(effort string) string {
 		'high' { return 'high' }
 		'max' { return 'max' }
 		'xhigh' { return 'xhigh' }
-		else { return 'xhigh' }
+		else { return '' }
 	}
 }
 
@@ -744,7 +910,10 @@ pub fn parse_finite_f32_any(v json2.Any) ?f32 {
 				'+infinity', '-infinity'] || !is_strict_float_str(s) {
 				return none
 			}
-			parsed := strconv.atof64(s) or { return none }
+			parsed := strconv.atof64(s) or {
+				eprintln('[server] err=strict_float_parse_failed len=${s.len}')
+				return none
+			}
 			return if math.is_nan(parsed) || math.is_inf(parsed, 0) { none } else { f32(parsed) }
 		}
 		else { return none }
@@ -779,7 +948,10 @@ fn parse_strict_i64_any(v json2.Any) ?i64 {
 				if s[i] < `0` || s[i] > `9` { return none }
 				i++
 			}
-			return strconv.parse_int(s, 10, 64) or { return none }
+			return strconv.parse_int(s, 10, 64) or {
+				eprintln('[server] err=strict_int_parse_failed len=${s.len}')
+				return none
+			}
 		}
 		else { return none }
 	}
@@ -880,7 +1052,12 @@ pub fn resolve_thinking_budget_controller(explicit_budget int, reasoning_effort 
 	if budget <= 0 && eff.len == 0 && answer_temp < 0.0 {
 		return false, cognition.ThinkingBudgetController{}
 	}
-	return true, cognition.new_thinking_budget_controller(budget, eff, answer_temp, eff_enable)
+	return true, cognition.new_thinking_budget_controller_from_config(cognition.ThinkingBudgetConfig{
+		enable_thinking:    eff_enable
+		budget_tokens:      budget
+		effort:             eff
+		answer_temperature: answer_temp
+	}, eff_enable)
 }
 
 // format_streamed_tool_arg_pair applies schema coercion via normalize_tool_args_json
@@ -953,6 +1130,10 @@ fn apply_nonstream_wire_dialect(req_map map[string]json2.Any, content string, re
 }
 
 fn finalize_anthropic_stop_reason(raw_stop_reason string, emitted_tool_blocks int) string {
+	if raw_stop_reason == 'refusal' || raw_stop_reason == 'pause_turn'
+		|| raw_stop_reason == 'model_context_window_exceeded' {
+		return raw_stop_reason
+	}
 	if emitted_tool_blocks > 0 {
 		if raw_stop_reason == 'max_tokens' || raw_stop_reason == 'stop_sequence' {
 			return raw_stop_reason
@@ -1287,7 +1468,9 @@ fn (mut st ResponsesStreamState) close_active_tool_item(send_event fn (string, s
 		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"item":${fc_item}') {
 			return false
 		}
-		st.tool_calls << tokenizer.ChatToolCall{ id: st.tc_call_id, call_type: 'function', name: st.tc_name, arguments: final_args }
+		if st.tool_calls.len < responses_max_tool_calls {
+			st.tool_calls << tokenizer.ChatToolCall{ id: st.tc_call_id, call_type: 'function', name: st.tc_name, arguments: final_args }
+		}
 		st.completed_items << fc_item
 	}
 	st.output_index++

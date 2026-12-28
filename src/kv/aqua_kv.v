@@ -849,7 +849,7 @@ pub fn aqua_encode_layer(pred AquaLayerPredictor, cfg AquaKvConfig, k_layer [][]
 }
 
 // aqua_decode_layer implements Algorithm 3 (exact sink/recent restoration + predicted residual decode).
-pub fn aqua_decode_layer(enc AquaEncodedLayer, pred AquaLayerPredictor, cfg AquaKvConfig, k_prev_rec [][]f32, v_prev_rec [][]f32) ([][]f32, [][]f32) {
+pub fn aqua_decode_layer(enc &AquaEncodedLayer, pred &AquaLayerPredictor, cfg &AquaKvConfig, k_prev_rec [][]f32, v_prev_rec [][]f32) ([][]f32, [][]f32) {
 	mut k_out := [][]f32{len: enc.seq_len}
 	mut v_out := [][]f32{len: enc.seq_len}
 

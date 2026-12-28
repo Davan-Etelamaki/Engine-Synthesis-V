@@ -53,7 +53,7 @@ fn make_guard_test_tokenizer() tokenizer.BpeTokenizer {
 
 fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close() {
 	tok := make_guard_test_tokenizer()
-	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	tok_ptr := &tok
 
 	// 1. Accepted speculative draft tokens must feed loop_guard and trigger loop abort + JobCapture metadata
 	mut cap := &JobCapture{}
@@ -64,7 +64,7 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 	mut aborted := false
 	mut extra := []u32{}
 	for _ in 0 .. 25 {
-		if observe_step_guards(mut st, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
+		if observe_step_guards(mut st, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_ptr,
 			mut extra) {
 			aborted = true
 			break
@@ -81,11 +81,11 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 		capture: cap_tc
 	}
 	mut extra_tc := []u32{}
-	_ = observe_step_guards(mut st_tc, []u32{}, 0, u32(6), f32(0.0), false, tok_opt, mut extra_tc) // <tool_call>
+	_ = observe_step_guards(mut st_tc, []u32{}, 0, u32(6), f32(0.0), false, tok_ptr, mut extra_tc) // <tool_call>
 	assert st_tc.in_tool_call
 	mut aborted_tc := false
 	for _ in 0 .. 25 {
-		if observe_step_guards(mut st_tc, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
+		if observe_step_guards(mut st_tc, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_ptr,
 			mut extra_tc) {
 			aborted_tc = true
 			break
@@ -99,11 +99,11 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 		capture: cap_th
 	}
 	mut extra_th := []u32{}
-	_ = observe_step_guards(mut st_th, []u32{}, 0, u32(4), f32(0.0), false, tok_opt, mut extra_th) // <think>
+	_ = observe_step_guards(mut st_th, []u32{}, 0, u32(4), f32(0.0), false, tok_ptr, mut extra_th) // <think>
 	assert st_th.in_think
 	mut aborted_th := false
 	for _ in 0 .. 25 {
-		if observe_step_guards(mut st_th, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
+		if observe_step_guards(mut st_th, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_ptr,
 			mut extra_th) {
 			aborted_th = true
 			break
@@ -118,7 +118,7 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 		think_ctrl:     cognition.new_thinking_budget_controller(100, 'low', f32(0.0), true)
 	}
 	mut extra_tb := []u32{}
-	_ = observe_step_guards(mut st_tb, [u32(1), 2, 3], 3, u32(1), f32(0.0), false, tok_opt,
+	_ = observe_step_guards(mut st_tb, [u32(1), 2, 3], 3, u32(1), f32(0.0), false, tok_ptr,
 		mut extra_tb)
 	assert st_tb.think_ctrl.think_tokens == 4
 }
@@ -241,7 +241,7 @@ fn test_init_guard_tokens_bracket_think_and_abort_text_index_zero() {
 	// 2. When abort_text starts with "[THINK]" at byte offset 0 (br_pos == 0, xml_pos == -1),
 	// loop-abort must NOT fall back to loop_guard.text_tail containing "<think>" (http.v:250).
 	mtok := make_multi_tok_think_test_tokenizer()
-	mtok_opt := ?tokenizer.BpeTokenizer(mtok)
+	mtok_ptr := &mtok
 	assert mtok.encode_readonly('[/THINK]').len > 1
 	assert mtok.encode_readonly('</think>').len > 1
 	mut st := JobForwardState{
@@ -262,7 +262,7 @@ fn test_init_guard_tokens_bracket_think_and_abort_text_index_zero() {
 	mut extra := []u32{}
 	mut aborted := false
 	for _ in 0 .. 4 {
-		if observe_step_guards(mut st, [a_id, a_id, a_id, a_id], 4, a_id, f32(0.0), false, mtok_opt,
+		if observe_step_guards(mut st, [a_id, a_id, a_id, a_id], 4, a_id, f32(0.0), false, mtok_ptr,
 			mut extra) {
 			aborted = true
 			break

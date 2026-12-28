@@ -105,10 +105,10 @@ void exl3_gemv_fast_wide_argmax_kernel(
     int32_t* __restrict__ block_idxs)
 {
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
     __shared__ int sh_nt_base;
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 68 : 1]; // +4 pad (16B aligned)
 
     // Hoist read-only block metadata & first-word weight prefetch above PDL wait.
     const int blk_id = (d_hot_blocks != nullptr) ? (int)d_hot_blocks[blockIdx.x] : (int)blockIdx.x;

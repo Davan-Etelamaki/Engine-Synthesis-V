@@ -669,3 +669,144 @@ fn test_dspark_markov_transitions_bounded_cap() {
 	assert u32(0) !in ds_def.transitions
 	assert u32(16999) in ds_def.transitions
 }
+
+fn brute_force_consensus(corpus []u32, tokens []u32, max_draft int) []u32 {
+	if max_draft <= 0 || tokens.len < 2 || corpus.len < 4 {
+		return []u32{}
+	}
+	max_anchor := if tokens.len < 6 { tokens.len } else { 6 }
+	win_lo_base := if corpus.len > 2048 { corpus.len - 2048 } else { 0 }
+	for alen := max_anchor; alen >= 2; alen-- {
+		win_lo := if win_lo_base > alen { win_lo_base } else { alen }
+		mut hits := []int{}
+		for cand := corpus.len - 1; cand >= win_lo; cand-- {
+			if matches_recent_tail(corpus, tokens, cand, alen) {
+				hits << cand
+				if hits.len >= 6 {
+					break
+				}
+			}
+		}
+		if hits.len < 2 {
+			continue
+		}
+		mut out := []u32{}
+		for off := 0; off < max_draft; off++ {
+			p0 := hits[0] + off
+			if p0 >= corpus.len {
+				break
+			}
+			tok0 := corpus[p0]
+			mut ok := true
+			for hi := 1; hi < hits.len; hi++ {
+				pi := hits[hi] + off
+				if pi >= corpus.len || corpus[pi] != tok0 {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				break
+			}
+			out << tok0
+		}
+		if out.len > 0 {
+			return out
+		}
+	}
+	return []u32{}
+}
+
+fn test_replay_sam_indexed_consensus_parity_and_sabotage() {
+	mut seed := u64(0x9e3779b97f4a7c15)
+	for trial := 0; trial < 50; trial++ {
+		mut corpus := []u32{cap: 160}
+		for i := 0; i < 160; i++ {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			corpus << u32((seed >> 33) % 4)
+		}
+		mut sam := new_replay_sam(1024)
+		sam.ingest(corpus)
+		mut query := []u32{cap: 6}
+		for j := 0; j < 6; j++ {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			query << u32((seed >> 33) % 4)
+		}
+		got := sam.match_consensus(query, 8)
+		exp := brute_force_consensus(corpus, query, 8)
+		assert got == exp, 'trial=${trial}: indexed=${got} brute=${exp}'
+	}
+
+	// Sabotage control: +1 offset on anchor lookup position MUST diverge from oracle.
+	corpus_s := [u32(1), 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 7]
+	mut sam_s := new_replay_sam(1024)
+	sam_s.ingest(corpus_s)
+	q_s := [u32(1), 2, 3]
+	ok_hits := sam_s.lookup_anchor_candidates(q_s, 3, 3, 2)
+	assert ok_hits.len == 2
+	assert !matches_recent_tail(corpus_s, q_s, ok_hits[0] + 1, 3), 'sabotage +1 offset must fail anchor check'
+}
+
+fn test_replay_sam_dual_gen_sliding_window_no_stall() {
+	win := 64
+	mut sam := new_replay_sam(win)
+	for i := 0; i < win * 3 + 10; i++ {
+		sam.extend(u32(i % 7))
+		assert sam.tokens.len <= win * 2, 'dual-generation window exceeded 2*max_window at step ${i}'
+	}
+	assert sam.tokens.len >= win
+	// After crossing 2*max_window, the dual-generation swap keeps exact trailing tokens.
+	last_tok := u32((win * 3 + 9) % 7)
+	assert sam.tokens[sam.tokens.len - 1] == last_tok
+}
+
+fn brute_force_sticky_follow_step3(corpus []u32, recent []u32, init_want int) (int, []u32) {
+	anchor_len := if recent.len >= 4 { 4 } else { recent.len }
+	if anchor_len <= 0 || corpus.len == 0 {
+		return -1, []u32{}
+	}
+	for cand := corpus.len - 1; cand >= anchor_len; cand-- {
+		if matches_recent_tail(corpus, recent, cand, anchor_len) {
+			avail := corpus.len - cand
+			take := if init_want < avail { init_want } else { avail }
+			return cand, corpus[cand..cand + take].clone()
+		}
+	}
+	return -1, []u32{}
+}
+
+fn test_replay_sam_sticky_follow_step3_parity_and_sabotage() {
+	mut seed := u64(0x517cc1b727220a95)
+	for trial := 0; trial < 50; trial++ {
+		mut corpus := []u32{cap: 128}
+		for i := 0; i < 128; i++ {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			corpus << u32((seed >> 33) % 4)
+		}
+		mut recent := []u32{cap: 4}
+		for j := 0; j < 4; j++ {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			recent << u32((seed >> 33) % 4)
+		}
+		mut sam := new_replay_sam(1024)
+		sam.ingest(corpus)
+		sam.follow_pos = -1
+		// Confirm fallback step 3 index lookup matches brute-force scan exactly.
+		exp_cand, exp_draft := brute_force_sticky_follow_step3(corpus, recent, 16)
+		got_hits := sam.lookup_anchor_candidates(recent, 4, 4, 1)
+		if exp_cand < 0 {
+			assert got_hits.len == 0, 'trial=${trial}: unexpected hit ${got_hits}'
+		} else {
+			assert got_hits.len == 1 && got_hits[0] == exp_cand, 'trial=${trial}: got=${got_hits} exp=${exp_cand}'
+			avail := corpus.len - got_hits[0]
+			take := if 16 < avail { 16 } else { avail }
+			assert corpus[got_hits[0]..got_hits[0] + take] == exp_draft
+		}
+	}
+	// Sabotage control: +1 offset must fail matches_recent_tail check.
+	c_sab := [u32(9), 1, 2, 3, 4, 5, 6]
+	r_sab := [u32(1), 2, 3, 4]
+	hits_sab := [5]
+	assert matches_recent_tail(c_sab, r_sab, hits_sab[0], 4)
+	assert !matches_recent_tail(c_sab, r_sab, hits_sab[0] + 1, 4)
+}

@@ -6,6 +6,7 @@
 #include "es_kernels/nemochonk.h"
 #include "common/es_l2_hint.cuh"
 #include "common/es_pdl.cuh"
+#include "common/es_stream_scratch.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -31,7 +32,6 @@ constexpr float kInvSqrt128 = 0.08838834764831843f;
 constexpr float kSFix = 4.0f * 887.0f / 131072.0f;
 constexpr float kFp16FwhtSafeMax = 5789.8f;  // 65504 / sqrt(128)
 constexpr int32_t kNcGemmMaxRowExp = 65536;
-constexpr int32_t kNcGemmMaxStreams = 16;
 constexpr int32_t kBn = 128;
 constexpr int32_t kBk = 32;
 constexpr int32_t kStages = 2;
@@ -42,58 +42,30 @@ constexpr int32_t kStages = 2;
 __device__ int32_t g_nc_gemm_row_exp[kNcGemmMaxRowExp];
 
 static bool nc_get_gemm_row_exp_ptr(cudaStream_t stream, int32_t** out) {
+    *out = nullptr;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    struct NcGemmRowExpSlot {
-        cudaStream_t stream = nullptr;
-        int32_t* row_exp = nullptr;
-        bool valid = false;
-    };
+    if (!es_internal::es_pin_cur_device(dev)) return false;
+    static void* s_sym[es_internal::kEsMaxDevices] = {};
     static std::mutex s_mu;
-    static NcGemmRowExpSlot s_slots[16][kNcGemmMaxStreams];
-    std::lock_guard<std::mutex> lock(s_mu);
-
-    for (int i = 0; i < kNcGemmMaxStreams; ++i) {
-        NcGemmRowExpSlot& slot = s_slots[dev][i];
-        if (slot.valid && slot.stream == stream) {
-            *out = slot.row_exp;
-            return true;
-        }
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    void* sym_addr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        sym_addr = s_sym[dev];
     }
-
-    int free_idx = -1;
-    for (int i = 0; i < kNcGemmMaxStreams; ++i) {
-        if (!s_slots[dev][i].valid) {
-            free_idx = i;
-            break;
-        }
-    }
-    if (free_idx < 0) {
-        return false;
-    }
-
-    int32_t* p = nullptr;
-    if (free_idx == 0) {
-        if (cudaGetSymbolAddress(reinterpret_cast<void**>(&p), g_nc_gemm_row_exp) != cudaSuccess) {
+    if (sym_addr == nullptr) {
+        if (cudaGetSymbolAddress(&sym_addr, g_nc_gemm_row_exp) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
-    } else {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return false;
-        }
-        const size_t bytes = (size_t)kNcGemmMaxRowExp * sizeof(int32_t);
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
+        std::lock_guard<std::mutex> lock(s_mu);
+        s_sym[dev] = sym_addr;
     }
-
-    s_slots[dev][free_idx].stream = stream;
-    s_slots[dev][free_idx].row_exp = p;
-    s_slots[dev][free_idx].valid = true;
+    int32_t* p = es_internal::es_get_stream_buf_slot<int32_t>(
+        s_slots, s_retired, s_mu, sym_addr, (size_t)kNcGemmMaxRowExp,
+        (size_t)kNcGemmMaxRowExp, false, stream);
+    if (!p) return false;
     *out = p;
     return true;
 }
@@ -283,7 +255,10 @@ __device__ __forceinline__ void nc_gemm_load_xs_4(
         const uint2 sq = *reinterpret_cast<const uint2*>(suh_f16 + k_off);
         const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
         const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-        v0 = sf0.x; v1 = sf0.y; v2 = sf1.x; v3 = sf1.y;
+        v0 = sf0.x;
+        v1 = sf0.y;
+        v2 = sf1.x;
+        v3 = sf1.y;
     } else {
         v0 = __half2float(suh_f16[k_off + 0]);
         v1 = __half2float(suh_f16[k_off + 1]);
@@ -294,7 +269,10 @@ __device__ __forceinline__ void nc_gemm_load_xs_4(
         const uint2 xq = *reinterpret_cast<const uint2*>(x_f16 + base);
         const float2 xf0 = __half22float2(*reinterpret_cast<const half2*>(&xq.x));
         const float2 xf1 = __half22float2(*reinterpret_cast<const half2*>(&xq.y));
-        v0 *= xf0.x; v1 *= xf0.y; v2 *= xf1.x; v3 *= xf1.y;
+        v0 *= xf0.x;
+        v1 *= xf0.y;
+        v2 *= xf1.x;
+        v3 *= xf1.y;
     } else {
         v0 *= __half2float(x_f16[base + 0]);
         v1 *= __half2float(x_f16[base + 1]);
@@ -399,7 +377,10 @@ void nc_gemm_4b6b_had128_in_kernel(
             const size_t base = row_base + (size_t)k_off;
             float v0, v1, v2, v3;
             nc_gemm_load_xs_4(x_f16, suh_f16, base, k_off, x_aligned8, s_aligned8, v0, v1, v2, v3);
-            v0 *= inv_pow2; v1 *= inv_pow2; v2 *= inv_pow2; v3 *= inv_pow2;
+            v0 *= inv_pow2;
+            v1 *= inv_pow2;
+            v2 *= inv_pow2;
+            v3 *= inv_pow2;
             nc_gemm_fwht128_inreg(v0, v1, v2, v3, lane);
             nc_gemm_store_wx_4(work_x_f16, base, w_aligned8, v0, v1, v2, v3);
         }
@@ -619,7 +600,10 @@ void nc_gemm_4b6b_mma_kernel(
             const uint2 sq = *reinterpret_cast<const uint2*>(svh_f16 + col);
             const float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sq.x));
             const float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sq.y));
-            sv0 = sf0.x; sv1 = sf0.y; sv2 = sf1.x; sv3 = sf1.y;
+            sv0 = sf0.x;
+            sv1 = sf0.y;
+            sv2 = sf1.x;
+            sv3 = sf1.y;
         } else {
             sv0 = __half2float(svh_f16[col + 0]);
             sv1 = __half2float(svh_f16[col + 1]);
@@ -654,7 +638,10 @@ void nc_gemm_4b6b_mma_kernel(
                     nc_gemm_fwht128_inreg(v0, v1, v2, v3, lane);
                     const int32_t re = (row_exp != nullptr) ? row_exp[out_row] : 0;
                     const float rs = (re != 0) ? ldexpf(1.0f, re) : 1.0f;
-                    v0 *= sv0 * rs; v1 *= sv1 * rs; v2 *= sv2 * rs; v3 *= sv3 * rs;
+                    v0 *= sv0 * rs;
+                    v1 *= sv1 * rs;
+                    v2 *= sv2 * rs;
+                    v3 *= sv3 * rs;
                     half* dst = y_f16 + (size_t)out_row * (size_t)n_dim + (size_t)col;
                     if (y_aligned8) {
                         const half2 h0 = __floats2half2_rn(v0, v1);

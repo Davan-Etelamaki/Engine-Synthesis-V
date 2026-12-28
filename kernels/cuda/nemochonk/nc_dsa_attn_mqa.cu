@@ -51,14 +51,21 @@ inline int32_t nc_mqa_compute_num_splits(int32_t rows, int32_t n_groups, int32_t
     return nc_mqa_clamp_i32(target, 1, max_useful);
 }
 
-struct NcDsaMqaSplitBuffers { float* partial_out = nullptr; float* partial_m = nullptr; float* partial_l = nullptr; };
+struct NcDsaMqaSplitBuffers {
+    float* partial_out = nullptr;
+    float* partial_m = nullptr;
+    float* partial_l = nullptr;
+};
 
 struct NcDsaMqaSplitScratch {
     std::mutex mu;
     void* ptr = nullptr;
     size_t cap = 0;
     bool pinned_by_graph = false;
-    struct RetiredNode { void* ptr; RetiredNode* next; };
+    struct RetiredNode {
+        void* ptr;
+        RetiredNode* next;
+    };
     RetiredNode* retired = nullptr;
 };
 
@@ -94,7 +101,11 @@ bool nc_mqa_ensure_split_scratch(int32_t rows, int32_t q_heads, int32_t num_spli
         void* p = nullptr;
         if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return false; }
         if (s.ptr != nullptr) {
-            if (cudaDeviceSynchronize() != cudaSuccess) { (void)cudaGetLastError(); (void)cudaFree(p); return false; }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(p);
+                return false;
+            }
             if (s.pinned_by_graph) s.retired = new NcDsaMqaSplitScratch::RetiredNode{s.ptr, s.retired};
             else if (cudaFree(s.ptr) != cudaSuccess) (void)cudaGetLastError();
             s.pinned_by_graph = false;
@@ -124,7 +135,10 @@ __device__ __forceinline__ float nc_mqa_ex2_ftz(float x) {
 
 template <bool IS_FP8> struct NcMqaFp8Smem;
 template <> struct NcMqaFp8Smem<false> { uint32_t unused; };
-template <> struct NcMqaFp8Smem<true> { float kscale[32]; float vscale[32]; };
+template <> struct NcMqaFp8Smem<true> {
+    float kscale[32];
+    float vscale[32];
+};
 
 // Loads 32 KV tokens of HEAD_DIM into swizzled smem (single KV load shared by 16 Q heads).
 template <int32_t HEAD_DIM, bool IS_FP8>
@@ -323,8 +337,12 @@ __device__ __forceinline__ void nc_dsa_attn_mqa_tc_impl(
         const float p1 = (s1 <= -1e30f || new_m0 == -FLT_MAX) ? 0.0f : nc_mqa_ex2_ftz(s1 - new_m0);
         const float p2 = (s2 <= -1e30f || new_m1 == -FLT_MAX) ? 0.0f : nc_mqa_ex2_ftz(s2 - new_m1);
         const float p3 = (s3 <= -1e30f || new_m1 == -FLT_MAX) ? 0.0f : nc_mqa_ex2_ftz(s3 - new_m1);
-        float lw0 = p0 + p1; lw0 += __shfl_xor_sync(0xffffffffu, lw0, 1); lw0 += __shfl_xor_sync(0xffffffffu, lw0, 2);
-        float lw1 = p2 + p3; lw1 += __shfl_xor_sync(0xffffffffu, lw1, 1); lw1 += __shfl_xor_sync(0xffffffffu, lw1, 2);
+        float lw0 = p0 + p1;
+        lw0 += __shfl_xor_sync(0xffffffffu, lw0, 1);
+        lw0 += __shfl_xor_sync(0xffffffffu, lw0, 2);
+        float lw1 = p2 + p3;
+        lw1 += __shfl_xor_sync(0xffffffffu, lw1, 1);
+        lw1 += __shfl_xor_sync(0xffffffffu, lw1, 2);
         if (t_in_grp == 0) { sh_l[warp][row0] = lw0; sh_l[warp][row1] = lw1; }
 
         // Factor v_scale out of FP16 sh_P via running safe scale s_cur = max(ov * alpha, tile_vmax).

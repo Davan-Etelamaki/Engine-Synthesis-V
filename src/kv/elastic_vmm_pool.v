@@ -665,7 +665,10 @@ pub fn parse_proc_meminfo_available_bytes(meminfo_content string) ?u64 {
 
 // read_proc_meminfo_available_bytes reads /proc/meminfo and returns MemAvailable in bytes.
 pub fn read_proc_meminfo_available_bytes() ?u64 {
-	content := os.read_file('/proc/meminfo') or { return none }
+	content := os.read_file('/proc/meminfo') or {
+		eprintln('[elastic_vmm_pool] WARN: read /proc/meminfo failed: ${err}')
+		return none
+	}
 	return parse_proc_meminfo_available_bytes(content)
 }
 
@@ -830,10 +833,6 @@ pub fn (mut q DeferredDoneCopyQueue) drain_post_done_copies(mut pool HostChatsPo
 	}
 	mut committed := 0
 	for item in q.pending {
-		if item.gdn_state_bytes.len > 0 || item.indexer_bytes.len > 0 {
-			pool.put_chat(item.chat_id, item.gdn_state_bytes, item.indexer_bytes) or { continue }
-			q.bytes_copied += u64(item.gdn_state_bytes.len) + u64(item.indexer_bytes.len)
-		}
 		if page_size > 0 && item.full_tokens.len >= page_size && item.page_ids.len > 0 {
 			mut valid_pids := true
 			for pid in item.page_ids {
@@ -845,6 +844,27 @@ pub fn (mut q DeferredDoneCopyQueue) drain_post_done_copies(mut pool HostChatsPo
 			if valid_pids {
 				rt.insert_prefix(item.full_tokens, item.page_ids, page_size)
 			}
+		}
+		if item.gdn_state_bytes.len > 0 || item.indexer_bytes.len > 0 {
+			mut stored := false
+			if page_size > 0 && item.full_tokens.len >= page_size {
+				matched := rt.match_prefix_vram_only(item.full_tokens, page_size)
+				if matched.last_node_idx > 0 {
+					pool.put_radix_cold_frame(item.chat_id, &rt, matched.last_node_idx, u32(page_size),
+						[]u8{}, item.indexer_bytes, item.gdn_state_bytes) or {
+						eprintln('[elastic_vmm_pool] WARN: drain_post_done_copies put_radix_cold_frame failed for ${item.chat_id}: ${err}')
+						continue
+					}
+					stored = true
+				}
+			}
+			if !stored {
+				pool.put_chat(item.chat_id, item.gdn_state_bytes, item.indexer_bytes) or {
+					eprintln('[elastic_vmm_pool] WARN: drain_post_done_copies put_chat failed for ${item.chat_id}: ${err}')
+					continue
+				}
+			}
+			q.bytes_copied += u64(item.gdn_state_bytes.len) + u64(item.indexer_bytes.len)
 		}
 		q.committed_count++
 		committed++

@@ -95,7 +95,10 @@ pub fn desktop_compositor_present() bool {
 	if run_users := os.ls('/run/user') {
 		for uid_dir in run_users {
 			user_path := os.join_path('/run/user', uid_dir)
-			entries := os.ls(user_path) or { continue }
+			entries := os.ls(user_path) or {
+				eprintln('[telemetry_ecu] warn=run_user_ls_failed code=${err.code()}')
+				continue
+			}
 			for e in entries {
 				if e.starts_with('wayland-') {
 					return true

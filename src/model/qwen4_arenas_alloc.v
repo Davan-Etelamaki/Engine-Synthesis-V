@@ -3,6 +3,48 @@ module model
 import cuda
 import loader
 
+fn (m &Qwen4ExpModel) gdn_milestone_elem_count() int {
+	n_gdn := m.gdn_layers.len
+	if n_gdn <= 0 {
+		return 0
+	}
+	cs, ss := m.manifest.cfg.gdn_state_strides()
+	elems_per_layer := (cs / u64(2)) + (ss / u64(4))
+	if elems_per_layer == 0 || u64(n_gdn) > u64(max_int) / elems_per_layer {
+		return 0
+	}
+	return int(u64(n_gdn) * elems_per_layer)
+}
+
+fn (mut m Qwen4ExpModel) ensure_optional_host_uva_caches() ! {
+	if m.ple_clock_cache == unsafe { nil } && m.ple_clock_path.len > 0 {
+		ple := m.ple or {
+			return error('ensure_optional_host_uva_caches: ple_clock_path set without loaded PLE metadata')
+		}
+		if !ple.raw_bf16 || ple.shards.len != 1 || ple.row_bytes <= 0 {
+			return error('ensure_optional_host_uva_caches: ple_clock_cache requires single-shard raw_bf16 PLE table')
+		}
+		if ple.data_offset > ple_max_i64 || ple.shards[0].offset > ple_max_i64 - ple.data_offset {
+			return error('ensure_optional_host_uva_caches: PLE shard base offset overflows i64')
+		}
+		base_off := i64(ple.data_offset + ple.shards[0].offset)
+		mut c := new_ple_four_way_clock_cache(m.ple_clock_path, base_off, 64, ple.row_bytes)!
+		m.ple_clock_cache = &c
+	}
+	if m.gdn_milestone_uva == unsafe { nil } && m.gdn_milestone_slots > 0 {
+		gdn_elems := m.gdn_milestone_elem_count()
+		if gdn_elems <= 0 {
+			return error('ensure_optional_host_uva_caches: invalid GDN milestone element count ${gdn_elems}')
+		}
+		mut mc := new_gdn_milestone_uva_cache(m.gdn_milestone_slots, gdn_elems, u64(2 * 1024 * 1024 * 1024))!
+		m.gdn_milestone_uva = &mc
+	}
+	if m.host_embed_uva == unsafe { nil } && m.host_embed_uva_bytes > 0 {
+		mut eb := register_host_embed_uva_region(m.host_embed_uva_bytes, u64(2 * 1024 * 1024 * 1024))!
+		m.host_embed_uva = &eb
+	}
+}
+
 pub fn (mut m Qwen4ExpModel) close() {
 	m.graph_runner.invalidate_captured()
 	m.tap_sel.clear()
@@ -18,6 +60,45 @@ pub fn (mut m Qwen4ExpModel) close() {
 	if mut p := m.ple {
 		p.close()
 	}
+	if m.ple_clock_cache != unsafe { nil } {
+		m.ple_clock_cache.close() or {
+			eprintln('[model] WARN: ple_clock_cache close failed: ${err}')
+		}
+		m.ple_clock_cache = unsafe { nil }
+	}
+	if m.gdn_milestone_uva != unsafe { nil } {
+		mut gdn_closed := true
+		m.gdn_milestone_uva.close() or {
+			gdn_closed = false
+			eprintln('[model] ERROR: gdn_milestone_uva close failed: ${err}')
+		}
+		if gdn_closed {
+			m.gdn_milestone_uva = unsafe { nil }
+		}
+	}
+	if m.host_embed_uva != unsafe { nil } {
+		mut eb_closed := true
+		m.host_embed_uva.close() or {
+			eb_closed = false
+			eprintln('[model] ERROR: host_embed_uva close failed: ${err}')
+		}
+		if eb_closed {
+			m.host_embed_uva = unsafe { nil }
+		}
+	}
+	if m.fused_lora_w_folded != unsafe { nil } {
+		cuda.free_device(m.fused_lora_w_folded)
+		m.fused_lora_w_folded = unsafe { nil }
+	}
+	if m.fused_lora_workspace != unsafe { nil } {
+		cuda.free_device(voidptr(m.fused_lora_workspace))
+		m.fused_lora_workspace = unsafe { nil }
+	}
+	if m.fused_lora_done_counter != unsafe { nil } {
+		cuda.free_device(voidptr(m.fused_lora_done_counter))
+		m.fused_lora_done_counter = unsafe { nil }
+	}
+	m.fused_lora_epoch = 0
 	if m.ple_state.emb_f16_dev != unsafe { nil } {
 		cuda.free_device(m.ple_state.emb_f16_dev)
 		m.ple_state.emb_f16_dev = unsafe { nil }
@@ -333,12 +414,7 @@ pub fn (mut m Qwen4ExpModel) close() {
 	m.mtp_head.supp_ids_host = [][]i32{}
 	m.mtp_head.supp_ids_set = []map[i32]bool{}
 	m.mtp_head.supp_dirty = []bool{}
-	if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil } {
-		cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
-		m.mtp_head.step_graph = unsafe { nil }
-		m.mtp_head.step_exec = unsafe { nil }
-		m.mtp_head.step_graph_captured = false
-	}
+	destroy_mtp_step_graph(mut m.mtp_head)
 	m.lora_stack.close()
 	m.ephemeral_patch.clear()
 	m.dflash.close()

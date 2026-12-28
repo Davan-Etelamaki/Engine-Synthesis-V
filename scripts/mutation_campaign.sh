@@ -11,6 +11,10 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
+if [[ -f "${REPO_ROOT}/scripts/lib/cpu_budget.sh" ]]; then
+    # shellcheck source=lib/cpu_budget.sh
+    source "${REPO_ROOT}/scripts/lib/cpu_budget.sh"
+fi
 
 DEFAULT_DIRS="src/cognition,src/kv,src/scheduler,src/tokenizer,src/diffusion,src/server,src/loader,src/model,src/draft,src/weight_reader,src/cuda,src/multimodal"
 DIRS_RAW=()
@@ -20,18 +24,23 @@ GATE_MIN_KILLED=1
 GATE_MAX_SURVIVED=0
 GATE_MIN_KILL_PCT="0"
 MAX_MUTANTS=100
-DEFAULT_JOBS="$(nproc 2>/dev/null || echo 4)"
-if [[ "${DEFAULT_JOBS}" -gt 16 ]]; then
-    DEFAULT_JOBS=16
+if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+    DEFAULT_JOBS="$(esv_max_cpu_jobs)"
+else
+    DEFAULT_JOBS=4
 fi
-if [[ "${DEFAULT_JOBS}" -lt 1 ]]; then
-    DEFAULT_JOBS=1
+if [[ "${DEFAULT_JOBS}" -gt 4 ]]; then
+    DEFAULT_JOBS=4
+fi
+if [[ "${DEFAULT_JOBS}" -lt 2 ]]; then
+    DEFAULT_JOBS=2
 fi
 JOBS="${DEFAULT_JOBS}"
 SEED=42
 OUT_FILE="/tmp/esv_mutation_report.jsonl"
 TIMEOUT_SEC=30
 MAX_FALLBACK_TESTS=6
+AFFECTED_TESTS=0
 SELF_TEST=0
 INTERNAL_RUN_ONE=0
 INTERNAL_SNAP=""
@@ -52,10 +61,11 @@ Options:
   --max-survived <N>   Gate maximum SURVIVED mutants (default: 0).
   --min-kill-pct <P>   Gate minimum kill rate percent over valid (non-compile-err) mutants (default: 0).
   --max-mutants <N>    Max mutants to execute (default: 100; 0 = all discovered).
-  --jobs <J>           Parallel workers (default: nproc capped at 16).
+  --jobs <J>           Parallel workers (default: esv_max_cpu_jobs, strictly < 50% host CPU).
   --seed <S>           Deterministic shuffle seed (default: 42).
   --out <path>         JSONL output path (default: /tmp/esv_mutation_report.jsonl).
   --timeout <sec>      Per-mutant test timeout in seconds (default: 30).
+  --affected-tests     Prefer solution_graph --affected-tests when available.
   --self-test          Run isolated smoke test proving baseline pass, killed mutant, and cleanup.
   -h, --help           Show this help message.
 EOF
@@ -289,6 +299,63 @@ resolve_test_suite() {
     printf '%s\t%s\n' "${label}" "${chosen[*]}"
 }
 
+# Detect whether target_line lies inside a `$if cuda ? { ... }` block.
+is_line_in_cuda_if_block() {
+    local src_file="$1"
+    local target_line="$2"
+    LC_ALL=C awk -v tline="${target_line}" '
+        function strip_line(raw, state,    n, i, ch, nxt, out, in_sq, in_dq, in_bc) {
+            n = length(raw)
+            out = ""
+            in_sq = 0
+            in_dq = 0
+            in_bc = state[1]
+            i = 1
+            while (i <= n) {
+                ch = substr(raw, i, 1)
+                nxt = (i < n) ? substr(raw, i + 1, 1) : ""
+                if (in_bc) {
+                    if (ch == "*" && nxt == "/") { in_bc = 0; i += 2; continue }
+                    i++; continue
+                }
+                if (!in_sq && !in_dq && ch == "/" && nxt == "/") break
+                if (!in_sq && !in_dq && ch == "/" && nxt == "*") { in_bc = 1; i += 2; continue }
+                if (in_dq && ch == "\\" && i < n) { i += 2; continue }
+                if (!in_dq && ch == "'"'"'") { in_sq = !in_sq; i++; continue }
+                if (!in_sq && ch == "\"") { in_dq = !in_dq; i++; continue }
+                if (!in_sq && !in_dq) out = out ch
+                i++
+            }
+            state[1] = in_bc
+            return out
+        }
+        BEGIN { depth = 0; st[1] = 0; cuda_sp = 0; found = 0 }
+        {
+            clean = strip_line($0, st)
+            if (NR == tline && cuda_sp > 0) {
+                found = 1
+                exit 0
+            }
+            if (clean ~ /\$if[ \t]+cuda([ \t]+\?)?[ \t]*\{/) {
+                cuda_stack[++cuda_sp] = depth + 1
+            }
+            n = length(clean)
+            for (i = 1; i <= n; i++) {
+                c = substr(clean, i, 1)
+                if (c == "{") {
+                    depth++
+                } else if (c == "}") {
+                    if (cuda_sp > 0 && depth == cuda_stack[cuda_sp]) {
+                        cuda_sp--
+                    }
+                    if (depth > 0) depth--
+                }
+            }
+        }
+        END { exit (found ? 0 : 1) }
+    ' "${src_file}"
+}
+
 # Build a single JSONL line safely via jq.
 
 run_one_mutant() {
@@ -332,14 +399,75 @@ run_one_mutant() {
         test_targets+=("${tok}")
     done
 
+    local use_cuda=0
+    local in_cuda_block=0
+    if is_line_in_cuda_if_block "${snap_root}/repo/${rel_file}" "${line_num}"; then
+        in_cuda_block=1
+        use_cuda=1
+    fi
+    for tok in "${test_targets[@]}"; do
+        case "${tok}" in
+            *_gpu_test.v|*_gpu_integration_test.v) use_cuda=1 ;;
+        esac
+    done
+    local cuda_preload=""
+    if [[ "${in_cuda_block}" -eq 1 ]]; then
+        local fdir stem gfile
+        fdir="$(dirname "${rel_file}")"
+        stem="$(basename "${rel_file}" .v)"
+        while IFS= read -r gfile; do
+            [[ -n "${gfile}" ]] || continue
+            local already=0
+            for tok in "${test_targets[@]}"; do
+                if [[ "${tok}" == "${gfile}" ]]; then
+                    already=1
+                    break
+                fi
+            done
+            if [[ "${already}" -eq 0 ]]; then
+                test_targets+=("${gfile}")
+            fi
+        done < <(
+            cd "${snap_root}/repo"
+            find "${fdir}" -maxdepth 1 -type f \
+                \( -name "${stem}_gpu_test.v" -o -name "${stem}_*_gpu_test.v" -o -name "${stem}_gpu_integration_test.v" \) \
+                | LC_ALL=C sort
+        )
+        if [[ -f "${worker_dir}/build/lib/sm_120/libes_kernels.so" ]]; then
+            cuda_preload="${worker_dir}/build/lib/sm_120/libes_kernels.so"
+        else
+            local cand
+            for cand in "${worker_dir}/build/lib/"*/libes_kernels.so; do
+                if [[ -f "${cand}" ]]; then
+                    cuda_preload="${cand}"
+                    break
+                fi
+            done
+        fi
+    fi
+    local -a v_flags=(-cc tcc -enable-globals)
+    if [[ "${use_cuda}" -eq 1 ]]; then
+        v_flags=(-cc tcc -d cuda -enable-globals)
+    fi
+
     local start_ns end_ns elapsed_ms rc
     start_ns="$(date +%s%N)"
     rc=0
     (
         cd "${worker_dir}"
-        VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
-            "${V_BIN}" -cc tcc -enable-globals -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
-            "${test_targets[@]}"
+        if [[ -n "${cuda_preload}" ]]; then
+            local cuda_lib_dir
+            cuda_lib_dir="$(dirname "${cuda_preload}")"
+            LD_LIBRARY_PATH="${cuda_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+                LD_PRELOAD="${cuda_preload}${LD_PRELOAD:+:${LD_PRELOAD}}" \
+                VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
+                "${V_BIN}" "${v_flags[@]}" -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
+                "${test_targets[@]}"
+        else
+            VTMP="${vtmp}" V3CACHE="${vcache}" timeout -k 3 "${TIMEOUT_SEC}" \
+                "${V_BIN}" "${v_flags[@]}" -path "src:@vlib:@vmodules" test -timeout "${TIMEOUT_SEC}" \
+                "${test_targets[@]}"
+        fi
     ) > "${log_file}" 2>&1 || rc=$?
     end_ns="$(date +%s%N)"
     elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
@@ -421,6 +549,10 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${2:-}" ]] || { echo "FATAL: --timeout requires seconds" >&2; exit 2; }
             TIMEOUT_SEC="${2}"
             shift 2
+            ;;
+        --affected-tests)
+            AFFECTED_TESTS=1
+            shift
             ;;
         --self-test)
             SELF_TEST=1
@@ -557,6 +689,52 @@ discover_mutants() {
                 state[1] = in_bc
                 return out
             }
+            function is_minmax_ternary_equiv(line, op,    t, pos, rest, br_open, cond, op_pos, lhs, rhs, after_open, br_close, then_v, after_close, after_else, el_close, else_v, tail) {
+                t = line
+                sub(/^[ \t]+/, "", t)
+                sub(/[ \t]+$/, "", t)
+                pos = index(t, "if ")
+                if (pos == 0) return 0
+                rest = substr(t, pos + 3)
+                if (index(rest, " && ") > 0 || index(rest, " || ") > 0) return 0
+                br_open = index(rest, "{")
+                if (br_open == 0) return 0
+                cond = substr(rest, 1, br_open - 1)
+                sub(/^[ \t]+/, "", cond)
+                sub(/[ \t]+$/, "", cond)
+                op_pos = index(cond, op)
+                if (op_pos == 0) return 0
+                if (index(substr(cond, op_pos + length(op)), op) > 0) return 0
+                lhs = substr(cond, 1, op_pos - 1)
+                rhs = substr(cond, op_pos + length(op))
+                sub(/[ \t]+$/, "", lhs)
+                sub(/^[ \t]+/, "", rhs)
+                if (lhs == "" || rhs == "") return 0
+                if (index(lhs, "(") > 0 || index(rhs, "(") > 0) return 0
+                after_open = substr(rest, br_open + 1)
+                br_close = index(after_open, "}")
+                if (br_close == 0) return 0
+                then_v = substr(after_open, 1, br_close - 1)
+                sub(/^[ \t]+/, "", then_v)
+                sub(/[ \t]+$/, "", then_v)
+                after_close = substr(after_open, br_close + 1)
+                sub(/^[ \t]+/, "", after_close)
+                if (substr(after_close, 1, 4) != "else") return 0
+                after_else = substr(after_close, 5)
+                sub(/^[ \t]+/, "", after_else)
+                if (substr(after_else, 1, 1) != "{") return 0
+                after_else = substr(after_else, 2)
+                el_close = index(after_else, "}")
+                if (el_close == 0) return 0
+                else_v = substr(after_else, 1, el_close - 1)
+                sub(/^[ \t]+/, "", else_v)
+                sub(/[ \t]+$/, "", else_v)
+                tail = substr(after_else, el_close + 1)
+                sub(/^[ \t]+/, "", tail)
+                if (tail != "") return 0
+                if ((then_v == lhs && else_v == rhs) || (then_v == rhs && else_v == lhs)) return 1
+                return 0
+            }
             function emit(kind, btok, atok) {
                 # Skip anything containing tabs/newlines to preserve TSV framing.
                 if (index(btok, "\t") > 0 || index(atok, "\t") > 0) return
@@ -580,10 +758,10 @@ discover_mutants() {
                 # 1. Relational flips.
                 if (index(clean, " == ") > 0) emit("rel_eq", " == ", " != ")
                 if (index(clean, " != ") > 0) emit("rel_ne", " != ", " == ")
-                if (index(clean, " >= ") > 0) emit("rel_ge", " >= ", " > ")
-                if (index(clean, " <= ") > 0) emit("rel_le", " <= ", " < ")
-                if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/) emit("rel_gt", " > ", " >= ")
-                if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/) emit("rel_lt", " < ", " <= ")
+                if (index(clean, " >= ") > 0 && !is_minmax_ternary_equiv(clean, " >= ")) emit("rel_ge", " >= ", " > ")
+                if (index(clean, " <= ") > 0 && !is_minmax_ternary_equiv(clean, " <= ")) emit("rel_le", " <= ", " < ")
+                if (index(clean, " > ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " > ")) emit("rel_gt", " > ", " >= ")
+                if (index(clean, " < ") > 0 && trimmed !~ /^(for |if .* chan )/ && !is_minmax_ternary_equiv(clean, " < ")) emit("rel_lt", " < ", " <= ")
 
                 # 2. Logical flips.
                 if (index(clean, " && ") > 0) emit("log_and", " && ", " || ")

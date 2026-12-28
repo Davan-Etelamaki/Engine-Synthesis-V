@@ -2,6 +2,168 @@
 module model
 
 import cuda
+import math
+
+pub struct BoundedMixtureBiasConfig {
+pub:
+	cand_id     int = -1
+	alpha       f32
+	stop_tokens []i32
+}
+
+pub struct BoundedMixtureBiasStats {
+pub:
+	skipped    bool
+	delta_z    f64
+	entropy_h  f64
+	top1_logit f32
+	top2_logit f32
+	p_stop     f64
+}
+
+// bounded_mixture_softplus_f64 evaluates log(1 + exp(d)) without overflow/underflow.
+pub fn bounded_mixture_softplus_f64(d f64) f64 {
+	if d > 40.0 {
+		return d
+	}
+	if d < -40.0 {
+		return math.exp(d)
+	}
+	return math.log1p(math.exp(d))
+}
+
+fn bias_is_finite_f64(v f64) bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+fn bias_is_stop_id(tok_id int, stop_tokens []i32) bool {
+	for s in stop_tokens {
+		if int(s) == tok_id {
+			return true
+		}
+	}
+	return false
+}
+
+// apply_bounded_mixture_bias_f32 applies the closed-form bounded-mixture logit
+// bias to post-temperature logits z = z_raw / T in place at cand_id only.
+// Fail-closed no-op (logits left bit-identical, skipped=true) when cand_id is
+// masked (bit == 0), in stop_tokens, or non-finite.
+pub fn apply_bounded_mixture_bias_f32(mut logits []f32, cand_id int, alpha f32, token_bitmask []u32, stop_tokens []i32) !BoundedMixtureBiasStats {
+	vocab := logits.len
+	if vocab <= 0 {
+		return error('bounded_mixture_bias: vocab must be > 0')
+	}
+	if cand_id < 0 || cand_id >= vocab {
+		return error('bounded_mixture_bias: cand_id ${cand_id} out of range [0, ${vocab})')
+	}
+	alpha_d := f64(alpha)
+	if !bias_is_finite_f64(alpha_d) || !(alpha > 0.0 && alpha < 1.0) {
+		return error('bounded_mixture_bias: alpha must be finite in (0, 1)')
+	}
+	bm_words := (vocab + 31) / 32
+	if token_bitmask.len > 0 && token_bitmask.len < bm_words {
+		return error('bounded_mixture_bias: token_bitmask length ${token_bitmask.len} < required ${bm_words}')
+	}
+
+	mut m := math.inf(-1)
+	mut s_exp := 0.0
+	mut s_dz := 0.0
+	mut s_stop := 0.0
+	mut top1 := f32(math.inf(-1))
+	mut top2 := f32(math.inf(-1))
+	for i := 0; i < vocab; i++ {
+		if token_bitmask.len > 0 {
+			word := token_bitmask[i >> 5]
+			if ((word >> u32(i & 31)) & u32(1)) == 0 {
+				continue
+			}
+		}
+		zf := logits[i]
+		z := f64(zf)
+		if !bias_is_finite_f64(z) {
+			continue
+		}
+		is_stop := bias_is_stop_id(i, stop_tokens)
+		if s_exp == 0.0 {
+			m = z
+			s_exp = 1.0
+			s_dz = 0.0
+			s_stop = if is_stop { 1.0 } else { 0.0 }
+			top1 = zf
+			top2 = f32(math.inf(-1))
+		} else if z > m {
+			d_prev := m - z
+			r := math.exp(d_prev)
+			s_dz = (s_dz + d_prev * s_exp) * r
+			s_exp = s_exp * r + 1.0
+			s_stop = s_stop * r + if is_stop { 1.0 } else { 0.0 }
+			m = z
+			top2 = top1
+			top1 = zf
+		} else {
+			d_cur := z - m
+			e := math.exp(d_cur)
+			s_exp += e
+			s_dz += d_cur * e
+			if is_stop {
+				s_stop += e
+			}
+			if zf > top2 {
+				top2 = zf
+			}
+		}
+	}
+
+	valid_sum := s_exp > 0.0 && bias_is_finite_f64(s_exp) && bias_is_finite_f64(m)
+	mut entropy_h := 0.0
+	mut p_stop := 0.0
+	if valid_sum {
+		entropy_h = math.log(s_exp) - (s_dz / s_exp)
+		if entropy_h < 0.0 {
+			entropy_h = 0.0
+		}
+		p_stop = s_stop / s_exp
+	}
+
+	cand_masked := token_bitmask.len > 0 && ((token_bitmask[cand_id >> 5] >> u32(cand_id & 31)) & u32(1)) == 0
+	cand_stop := bias_is_stop_id(cand_id, stop_tokens)
+	z_cand := logits[cand_id]
+	if cand_masked || cand_stop || !bias_is_finite_f64(f64(z_cand)) || !valid_sum {
+		return BoundedMixtureBiasStats{
+			skipped:    true
+			delta_z:    0.0
+			entropy_h:  entropy_h
+			top1_logit: top1
+			top2_logit: top2
+			p_stop:     p_stop
+		}
+	}
+
+	log_z := m + math.log(s_exp)
+	d := math.log(alpha_d / (1.0 - alpha_d)) + log_z - f64(z_cand)
+	delta_z := bounded_mixture_softplus_f64(d)
+	updated := f32(f64(z_cand) + delta_z)
+	if !bias_is_finite_f64(delta_z) || !bias_is_finite_f64(f64(updated)) {
+		return BoundedMixtureBiasStats{
+			skipped:    true
+			delta_z:    0.0
+			entropy_h:  entropy_h
+			top1_logit: top1
+			top2_logit: top2
+			p_stop:     p_stop
+		}
+	}
+	logits[cand_id] = updated
+	return BoundedMixtureBiasStats{
+		skipped:    false
+		delta_z:    delta_z
+		entropy_h:  entropy_h
+		top1_logit: top1
+		top2_logit: top2
+		p_stop:     p_stop
+	}
+}
 
 fn nc_row_effective_sampler(batch &ForwardBatch, global_row int) (f32, int, f32, f32, f32, f32, f32, []u32, []u32, u64) {
 	if global_row >= 0 && global_row < batch.row_samplers.len {
@@ -478,19 +640,81 @@ fn (mut m Qwen4ExpModel) sample_nemochonk_leviathan_to(rows int, vocab int, batc
 	}
 }
 
-fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, batch &ForwardBatch, d_out &i32, d_lp &f32, seed_offset int, stream cuda.Stream) ! {
+fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_biased_to(rows int, vocab int, batch &ForwardBatch, bias_cfg &BoundedMixtureBiasConfig, d_token_bitmask &u32, d_stop_tokens &i32, d_out_skipped &i32, d_out_stats &f32, d_out &i32, d_lp &f32, seed_offset int, stream cuda.Stream) ! {
 	if rows <= 0 {
 		return
 	}
-	if m.can_nc_leviathan_verify(rows, batch, seed_offset, d_lp) {
+	bias_active := bias_cfg.cand_id >= 0 && bias_cfg.alpha > 0.0
+	bm_words := (vocab + 31) / 32
+	if !cuda.is_cuda_enabled() {
+		if vocab <= 0 || m.nc.logits_f16_buf == unsafe { nil } || d_out == unsafe { nil } {
+			return error('sample_nemochonk_logits_gpu_biased_to: CPU fallback requires vocab > 0 and non-nil host logits_f16_buf/d_out')
+		}
+		mut row_f32 := []f32{len: vocab}
+		empty_bm := []u32{}
+		for r := 0; r < rows; r++ {
+			global_row := seed_offset + r
+			temp, _, _, _, _, _, _, _, _, _ := nc_row_effective_sampler(batch, global_row)
+			src_f16 := unsafe { &u16(u64(m.nc.logits_f16_buf) + u64(r) * u64(vocab) * 2) }
+			for v := 0; v < vocab; v++ {
+				row_f32[v] = f16_u16_to_f32(unsafe { src_f16[v] })
+			}
+			if bias_active {
+				if temp != 1.0 {
+					return error('bounded_mixture_bias: CPU hook requires post-temperature logits (temp == 1.0, got ${temp})')
+				}
+				has_row_bm := bm_words > 0 && batch.token_bitmask.len >= bm_words
+					&& global_row >= 0 && global_row < (batch.token_bitmask.len / bm_words)
+				row_bm := if has_row_bm {
+					batch.token_bitmask[global_row * bm_words..(global_row + 1) * bm_words]
+				} else {
+					empty_bm
+				}
+				stats := apply_bounded_mixture_bias_f32(mut row_f32, bias_cfg.cand_id,
+					bias_cfg.alpha, row_bm, bias_cfg.stop_tokens)!
+				if d_out_skipped != unsafe { nil } {
+					unsafe {
+						*d_out_skipped = if stats.skipped { i32(1) } else { i32(0) }
+					}
+				}
+				if d_out_stats != unsafe { nil } {
+					unsafe {
+						d_out_stats[0] = f32(stats.delta_z)
+						d_out_stats[1] = f32(stats.entropy_h)
+						d_out_stats[2] = stats.top1_logit
+						d_out_stats[3] = stats.top2_logit
+						d_out_stats[4] = f32(stats.p_stop)
+					}
+				}
+			}
+			mut best_idx := 0
+			mut best_val := f32(math.inf(-1))
+			mut have_best := false
+			for v := 0; v < vocab; v++ {
+				val := row_f32[v]
+				if !math.is_nan(f64(val)) && (!have_best || val > best_val) {
+					best_val = val
+					best_idx = v
+					have_best = true
+				}
+			}
+			unsafe {
+				d_out[r] = i32(best_idx)
+			}
+		}
+		return
+	}
+	if !bias_active && m.can_nc_leviathan_verify(rows, batch, seed_offset, d_lp) {
 		_ = m.sample_nemochonk_leviathan_to(rows, vocab, batch, d_out, stream)!
 		return
 	}
-	mut any_mod := false
-	for r := 0; r < rows; r++ {
-		if nc_row_has_modifiers(batch, vocab, seed_offset + r) {
-			any_mod = true
-			break
+	mut any_mod := bias_active
+	if !any_mod {
+		for r := 0; r < rows; r++ {
+			if nc_row_has_modifiers(batch, vocab, seed_offset + r) {
+				any_mod = true
+				break
+			}
 		}
 	}
 	if !any_mod && d_lp == unsafe { nil } {
@@ -548,11 +772,37 @@ fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, bat
 			nc_check(cuda.min_p_filter_f32(m.nc.logits_f32_buf, i32(vocab), 1, min_p, inv_temp, stream),
 				'min_p_filter_f32(nc)')!
 		}
+		if bias_active {
+			if temp != 1.0 {
+				return error('bounded_mixture_bias: GPU hook requires post-temperature logits (temp == 1.0, got ${temp})')
+			}
+			has_row_bm := bm_words > 0 && batch.token_bitmask.len >= bm_words
+				&& global_row >= 0 && global_row < (batch.token_bitmask.len / bm_words)
+			eff_bm := if d_token_bitmask != unsafe { nil } {
+				d_token_bitmask
+			} else if has_row_bm {
+				// apply_nc_row_modifiers_f32 (:711) already staged global_row's single-row mask into m.d_bitmask.
+				m.d_bitmask
+			} else {
+				unsafe { &u32(nil) }
+			}
+			nc_check(cuda.draft_bounded_mixture_bias_f32(m.nc.logits_f32_buf, eff_bm,
+				d_stop_tokens, bias_cfg.stop_tokens.len, vocab, bias_cfg.cand_id,
+				bias_cfg.alpha, d_out_skipped, d_out_stats, stream),
+				'draft_bounded_mixture_bias_f32')!
+		}
 		eff_seed := if temp <= 0.0 { u64(0) } else { seed }
 		nc_check(cuda.sample_top_k_p(m.nc.logits_f32_buf, unsafe { nil }, unsafe { nil }, dst_tok,
 			dst_lp, 1, i32(vocab), 0, temp, i32(top_k), top_p, f32(1.0), f32(0.0), f32(0.0),
 			eff_seed, stream), 'sample_top_k_p')!
 	}
+}
+
+fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu_to(rows int, vocab int, batch &ForwardBatch, d_out &i32, d_lp &f32, seed_offset int, stream cuda.Stream) ! {
+	no_bias := BoundedMixtureBiasConfig{}
+	m.sample_nemochonk_logits_gpu_biased_to(rows, vocab, batch, &no_bias, unsafe { &u32(nil) },
+		unsafe { &i32(nil) }, unsafe { &i32(nil) }, unsafe { &f32(nil) }, d_out, d_lp,
+		seed_offset, stream)!
 }
 
 fn (mut m Qwen4ExpModel) sample_nemochonk_logits_gpu(rows int, vocab int, batch &ForwardBatch, stream cuda.Stream) ! {

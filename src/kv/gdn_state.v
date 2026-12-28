@@ -45,11 +45,47 @@ pub mut:
 	slots            []GdnSlotState
 	free_ids         []int
 	loop_pass_pool   LoopPassStatePool
+	state_tier_cache StateTierCache
 }
 
 pub fn (mut m GdnStateManager) enable_loop_pass_pool(max_passes int, gdn_bytes_per_pass u64, qsa_pages_per_pass int) ! {
 	slots_n := if m.max_slots > 0 { m.max_slots } else { 1 }
 	m.loop_pass_pool = new_loop_pass_state_pool(slots_n, max_passes, gdn_bytes_per_pass, qsa_pages_per_pass)!
+}
+
+// resize_loop_pass_pool resizes m.loop_pass_pool to target_slots while
+// preserving existing per-(slot_id, pass_idx) state for surviving slots.
+pub fn (mut m GdnStateManager) resize_loop_pass_pool(target_slots int) ! {
+	if target_slots <= 0 {
+		return error('resize_loop_pass_pool requires target_slots > 0, got ${target_slots}')
+	}
+	if m.loop_pass_pool.max_passes <= 0 {
+		elems := if m.state_elems > 0 { m.state_elems } else { 16 }
+		m.loop_pass_pool = new_loop_pass_state_pool(target_slots, 1, u64(elems) * 4, 4)!
+		return
+	}
+	if target_slots == m.loop_pass_pool.max_slots {
+		return
+	}
+	mp := m.loop_pass_pool.max_passes
+	mut next_pool := new_loop_pass_state_pool(target_slots, mp, m.loop_pass_pool.gdn_bytes_per_p,
+		m.loop_pass_pool.qsa_pages_per_p)!
+	copy_slots := if m.loop_pass_pool.max_slots < target_slots {
+		m.loop_pass_pool.max_slots
+	} else {
+		target_slots
+	}
+	for s := 0; s < copy_slots; s++ {
+		for p := 0; p < mp; p++ {
+			old_idx := s * mp + p
+			if old_idx < m.loop_pass_pool.slots.len && old_idx < next_pool.slots.len {
+				next_pool.slots[old_idx] = m.loop_pass_pool.slots[old_idx]
+			}
+		}
+	}
+	next_pool.active_pass = m.loop_pass_pool.active_pass
+	next_pool.rollbacks = m.loop_pass_pool.rollbacks
+	m.loop_pass_pool = next_pool
 }
 
 fn gdn_slot_state_checksum(s &GdnSlotState) u64 {
@@ -263,7 +299,22 @@ pub fn (mut s GdnSlotState) rewind(num_tokens int) !int {
 	return s.base_seq_pos
 }
 
+pub const gdn_slot_max_checkpoints = 16
+
 pub fn (mut s GdnSlotState) stash_checkpoint(ckpt_id int) {
+	if ckpt_id !in s.checkpoints && s.checkpoints.len >= gdn_slot_max_checkpoints {
+		mut oldest_id := 0
+		mut have_oldest := false
+		for k, _ in s.checkpoints {
+			if !have_oldest || k < oldest_id {
+				oldest_id = k
+				have_oldest = true
+			}
+		}
+		if have_oldest {
+			s.checkpoints.delete(oldest_id)
+		}
+	}
 	s.checkpoints[ckpt_id] = GdnCheckpoint{
 		seq_pos:   s.base_seq_pos
 		conv_data: s.conv_state.clone()
@@ -300,11 +351,15 @@ pub fn new_gdn_state_manager(max_slots int, state_elems int, staged_mode bool) G
 		free_ids << (n_slots - 1 - i)
 	}
 	mut mgr := GdnStateManager{
-		max_slots:   n_slots
-		state_elems: elems
-		staged_mode: staged_mode
-		slots:       slots
-		free_ids:    free_ids
+		max_slots:        n_slots
+		state_elems:      elems
+		staged_mode:      staged_mode
+		slots:            slots
+		free_ids:         free_ids
+		state_tier_cache: StateTierCache{
+			ram_states:    map[u64][]u16{}
+			max_ram_slots: if n_slots > 0 { n_slots * 2 } else { 64 }
+		}
 	}
 	mgr.enable_loop_pass_pool(1, u64(elems) * 4, 4) or {
 		panic('gdn loop pass pool init failed: ${err}')
@@ -316,7 +371,16 @@ pub fn (mut m GdnStateManager) alloc_slot() !int {
 	if m.free_ids.len == 0 {
 		return error('GDN slot pool exhausted (max_slots=${m.max_slots})')
 	}
-	sid := m.free_ids.pop()
+	// Ascending slot allocation: always pick the lowest free slot id so higher
+	// slots stay idle and dynamic shrink can safely reclaim trailing capacity.
+	mut min_idx := 0
+	for i := 1; i < m.free_ids.len; i++ {
+		if m.free_ids[i] < m.free_ids[min_idx] {
+			min_idx = i
+		}
+	}
+	sid := m.free_ids[min_idx]
+	m.free_ids.delete(min_idx)
 	m.slots[sid].allocated = true
 	m.slots[sid].staged_mode = m.staged_mode
 	m.slots[sid].staged_active = false
@@ -350,7 +414,7 @@ pub fn (mut m GdnStateManager) enable_bounded_resident_pool(cap int) {
 	}
 	m.bounded_resident = true
 	m.resident_cap = cap
-	if m.slots.len == 0 {
+	if m.slots.len == 0 && m.slots.len < m.resident_cap {
 		elems := if m.state_elems > 0 { m.state_elems } else { 16 }
 		m.slots << GdnSlotState{
 			slot_id:          0
@@ -379,13 +443,25 @@ pub fn (mut m GdnStateManager) enable_bounded_resident_pool(cap int) {
 
 pub fn (mut m GdnStateManager) alloc_slot_bounded() !int {
 	for m.free_ids.len > 0 {
-		sid := m.free_ids.pop()
-		if m.bounded_resident && sid <= 0 {
-			continue
+		// Ascending slot allocation within bounded resident pool.
+		mut min_idx := -1
+		for i := 0; i < m.free_ids.len; i++ {
+			id := m.free_ids[i]
+			if m.bounded_resident && id <= 0 {
+				continue
+			}
+			if m.bounded_resident && m.resident_cap > 0 && id >= m.resident_cap {
+				continue
+			}
+			if min_idx < 0 || id < m.free_ids[min_idx] {
+				min_idx = i
+			}
 		}
-		if m.bounded_resident && m.resident_cap > 0 && sid >= m.resident_cap {
-			continue
+		if min_idx < 0 {
+			break
 		}
+		sid := m.free_ids[min_idx]
+		m.free_ids.delete(min_idx)
 		m.slots[sid].allocated = true
 		m.slots[sid].staged_mode = m.staged_mode
 		m.slots[sid].staged_active = false
@@ -431,13 +507,6 @@ pub fn (mut m GdnStateManager) free_slot(slot_id int) ! {
 	m.free_ids << slot_id
 }
 
-pub fn (mut m GdnStateManager) stage_begin(slot_id int) ! {
-	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
-		return error('GDN slot ${slot_id} not allocated')
-	}
-	m.slots[slot_id].stage_begin()
-}
-
 pub fn (mut m GdnStateManager) stage_commit(slot_id int, n_accepted int) ! {
 	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
 		return error('GDN slot ${slot_id} not allocated')
@@ -458,37 +527,6 @@ pub fn (mut m GdnStateManager) stage_discard(slot_id int) ! {
 		return error('GDN slot ${slot_id} not allocated')
 	}
 	m.slots[slot_id].stage_discard()
-}
-
-pub fn (mut m GdnStateManager) rewind(slot_id int, num_tokens int) !int {
-	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
-		return error('GDN slot ${slot_id} not allocated')
-	}
-	prev_pass := if m.loop_pass_pool.max_slots > slot_id {
-		m.loop_pass_pool.get_pass(slot_id, 0)!
-	} else {
-		LoopPassStateSlot{}
-	}
-	kept := m.slots[slot_id].rewind(num_tokens)!
-	if m.loop_pass_pool.max_slots > slot_id {
-		checksum := gdn_slot_state_checksum(m.slots[slot_id])
-		removed := if prev_pass.qsa_tokens > kept { prev_pass.qsa_tokens - kept } else { 0 }
-		pass := m.loop_pass_pool.touch_pass(slot_id, 0, -removed, checksum)!
-		if pass.checksum != checksum {
-			return error('GDN rewind loop pass checksum mismatch for slot ${slot_id}')
-		}
-		if num_tokens > 0 && kept == 0 && m.loop_pass_pool.pass_qsa_page_base(slot_id, 0) < 0 {
-			return error('GDN rewind invalid loop pass QSA page base for slot ${slot_id}')
-		}
-	}
-	return kept
-}
-
-pub fn (mut m GdnStateManager) stash_checkpoint(slot_id int, ckpt_id int) ! {
-	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
-		return error('GDN slot ${slot_id} not allocated')
-	}
-	m.slots[slot_id].stash_checkpoint(ckpt_id)
 }
 
 pub struct TailReplayConfig {
@@ -720,7 +758,10 @@ pub fn (mut c GdnMilestoneCache) persist_slab_by_hash(chained_hash u64, slab &Gd
 	}
 	buf := serialize_gdn_slab(slab)
 	mut dt := unsafe { c.disk_tier }
-	dt.put_page(gdn_hash_disk_key(chained_hash), buf) or { return false }
+	dt.put_page(gdn_hash_disk_key(chained_hash), buf) or {
+		eprintln('[gdn_state] WARN: persist_slab_by_hash put_page failed hash=0x${chained_hash:016x}: ${err}')
+		return false
+	}
 	return true
 }
 
@@ -729,7 +770,10 @@ pub fn (mut c GdnMilestoneCache) restore_slab_by_hash(chained_hash u64, ckpt_id 
 		return none
 	}
 	mut dt := unsafe { c.disk_tier }
-	buf := dt.get_page(gdn_hash_disk_key(chained_hash)) or { return none }
+	buf := dt.get_page(gdn_hash_disk_key(chained_hash)) or {
+		eprintln('[gdn_state] WARN: restore_slab_by_hash get_page failed hash=0x${chained_hash:016x}: ${err}')
+		return none
+	}
 	mut slab := c.deserialize_slab_buf(ckpt_id, buf) or { return none }
 	slab.chained_hash = chained_hash
 	return slab
@@ -847,22 +891,55 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 	}
 	c.last_evicted_ckpt = -1
 	if target_idx < 0 {
-		// Evict least-recently-used unpinned slab so live pointers are never clobbered.
-		mut lru_idx := -1
-		mut min_tick := u64(0)
+		// Evict least-recently-used unpinned slab via canonical 3-pool evict-then-pin planner
+		// so pinned live pointers (and active floor when >1 slab exists) are never clobbered.
+		mut pinned_ids := []int{}
+		mut unpinned_ids := []int{}
 		for i := 0; i < c.slabs.len; i++ {
 			if c.slabs[i].pin_count > 0 {
-				continue
-			}
-			if lru_idx < 0 || c.slabs[i].access_tick < min_tick {
-				min_tick = c.slabs[i].access_tick
-				lru_idx = i
+				pinned_ids << i
+			} else {
+				unpinned_ids << i
 			}
 		}
-		if lru_idx < 0 {
+		if unpinned_ids.len == 0 {
 			eprintln('[gdn_state] WARN: all ${c.slabs.len} milestone slabs are pinned; refusing eviction for ckpt_id=${ckpt_id}')
 			return none
 		}
+		// Order unpinned slabs MRU -> LRU so the planner's evict tail selects the LRU victim.
+		unpinned_ids.sort_with_compare(fn [c] (a &int, b &int) int {
+			ta := c.slabs[*a].access_tick
+			tb := c.slabs[*b].access_tick
+			if ta > tb {
+				return -1
+			}
+			if ta < tb {
+				return 1
+			}
+			return 0
+		})
+		mut cands := []int{cap: pinned_ids.len + unpinned_ids.len}
+		for pid in pinned_ids {
+			cands << pid
+		}
+		for uid in unpinned_ids {
+			cands << uid
+		}
+		active_floor := if c.slabs.len > 1 { 1 } else { 0 }
+		slab_bytes := if c.slab_gdn_bytes + c.slab_ple_bytes > 0 {
+			c.slab_gdn_bytes + c.slab_ple_bytes
+		} else {
+			u64(1)
+		}
+		pool_plan := plan_3pool_evict_then_pin(active_floor, pinned_ids.len, cands, slab_bytes) or {
+			eprintln('[gdn_state] WARN: plan_3pool_evict_then_pin failed: ${err.msg()}')
+			return none
+		}
+		if pool_plan.evict_slots.len == 0 {
+			eprintln('[gdn_state] WARN: all ${c.slabs.len} milestone slabs are pinned; refusing eviction for ckpt_id=${ckpt_id}')
+			return none
+		}
+		lru_idx := pool_plan.evict_slots[pool_plan.evict_slots.len - 1]
 		if c.slabs[lru_idx].id >= 0 {
 			evicted_id := c.slabs[lru_idx].id
 			c.spill_slab_to_disk(c.slabs[lru_idx]) or {
@@ -902,7 +979,10 @@ pub fn (mut c GdnMilestoneCache) get_slot(ckpt_id int) ?&GdnMilestoneSlab {
 	}
 	if ckpt_id in c.disk_ckpts && c.disk_tier != unsafe { nil } {
 		mut dt := unsafe { c.disk_tier }
-		buf := dt.get_page(gdn_ckpt_disk_key(ckpt_id)) or { return none }
+		buf := dt.get_page(gdn_ckpt_disk_key(ckpt_id)) or {
+			eprintln('[gdn_state] WARN: get_slot disk get_page failed ckpt_id=${ckpt_id}: ${err}')
+			return none
+		}
 		return c.deserialize_slab_buf(ckpt_id, buf)
 	}
 	return none
@@ -1195,4 +1275,42 @@ pub fn (mut t UnifiedRecurrentTape) rewind_to(target_pos int) int {
 	}
 	t.frames = kept
 	return dropped
+}
+
+pub struct GdnHybridPoolPlan {
+pub:
+	active_col_floor int
+	evict_slots      []int
+	pin_slots        []int
+	dma_bytes        u64
+	int4_vec_count   u64
+}
+
+// plan_3pool_evict_then_pin computes a same-step evict-then-pin 3-pool GDN virtualization
+// plan enforcing active_col_floor and batched int4 (16 B) DMA alignment accounting (A1-#59).
+pub fn plan_3pool_evict_then_pin(active_col_floor int, max_pinned int, candidate_slots []int, bytes_per_slot u64) !GdnHybridPoolPlan {
+	if active_col_floor < 0 || max_pinned < 0 || bytes_per_slot == 0 {
+		return error('plan_3pool_evict_then_pin: invalid args')
+	}
+	mut evict := []int{}
+	mut pin := []int{}
+	for idx, slot in candidate_slots {
+		if idx < max_pinned || pin.len < active_col_floor {
+			pin << slot
+		} else {
+			evict << slot
+		}
+	}
+	total_slots := u64(evict.len)
+	if total_slots > 0 && bytes_per_slot > u64(0xFFFFFFFFFFFFFFFF) / total_slots {
+		return error('plan_3pool_evict_then_pin: DMA bytes overflow')
+	}
+	dma_bytes := total_slots * bytes_per_slot
+	return GdnHybridPoolPlan{
+		active_col_floor: active_col_floor
+		evict_slots:      evict
+		pin_slots:        pin
+		dma_bytes:        dma_bytes
+		int4_vec_count:   (dma_bytes + u64(15)) / u64(16)
+	}
 }

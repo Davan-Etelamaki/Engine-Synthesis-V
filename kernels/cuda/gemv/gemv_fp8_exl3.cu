@@ -264,6 +264,18 @@ struct Fp8LtStreamSlot {
     cudaStream_t stream = nullptr;
     cublasLtHandle_t handle = nullptr;
     void* ws = nullptr;
+
+    ~Fp8LtStreamSlot() {
+        // Never synchronize a raw cached stream in a static destructor: the stream may
+        // already be destroyed before process exit, causing SIGSEGV in cuStreamSynchronize.
+        stream = nullptr;
+        valid = false;
+        if (ws != nullptr) {
+            (void)cudaFree(ws);
+            ws = nullptr;
+            (void)cudaGetLastError();
+        }
+    }
 };
 
 static std::mutex g_fp8_lt_mu;
@@ -514,7 +526,7 @@ void exl3_tall_m_relu2_kernel(
     const int ntiles = n_dim >> 4;
     const bool nt_valid = (nt < ntiles);
 
-    __shared__ uint32_t sh_tile[NT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][68]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_a_f32[16][16];
     __shared__ half2 sh_a_h2[16][8];
 

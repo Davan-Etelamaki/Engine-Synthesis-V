@@ -205,3 +205,23 @@ fn test_restore_prefix_from_host_consumes_host_pool_entry() {
 	assert !pt.host_kv_pool.has_page(ph2, 0)
 	assert pt.host_kv_pool.used_host_bytes == 0
 }
+
+fn test_host_kv_pool_peek_lowest_gdsf_non_destructive() {
+	mut pool := new_host_kv_stream_pool(1024, 0)
+	defer {
+		pool.free_all()
+	}
+	if _, _ := pool.peek_lowest_gdsf() {
+		assert false, 'empty pool peek_lowest_gdsf must return none'
+	}
+	pool.put_page(u64(11), 0, []u8{len: 64, init: 1}) or { panic(err) }
+	pool.put_page(u64(22), 0, []u8{len: 16, init: 2}) or { panic(err) }
+	// Larger page with equal access_count has strictly lower GDSF priority.
+	seq1, pi1 := pool.peek_lowest_gdsf() or { panic('expected lowest gdsf entry') }
+	assert seq1 == u64(11) && pi1 == 0
+	// Peek must be non-destructive.
+	assert pool.has_page(u64(11), 0)
+	assert pool.has_page(u64(22), 0)
+	seq2, pi2 := pool.peek_lowest_gdsf() or { panic('expected repeated lowest gdsf entry') }
+	assert seq2 == seq1 && pi2 == pi1
+}

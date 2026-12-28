@@ -323,6 +323,77 @@ fn mask_strings(s string) string {
 	return out.str()
 }
 
+fn mask_quoted_keep_interp(s string, p int, kind u8, mut out strings.Builder) int {
+	n := s.len
+	is_raw := is_raw_quote_at(s, p)
+	out.write_u8(32)
+	mut k := p + 1
+	for k < n {
+		c := s[k]
+		if !is_raw && c == 92 {
+			if k + 1 < n {
+				out.write_string('  ')
+				k += 2
+			} else {
+				out.write_u8(32)
+				k++
+			}
+			continue
+		}
+		if !is_raw && c == 36 && k + 1 < n && s[k + 1] == 123 {
+			out.write_string('  ')
+			k += 2
+			mut bd := 1
+			for k < n && bd > 0 {
+				ec := s[k]
+				if is_quote(ec) {
+					k = mask_quoted_keep_interp(s, k, ec, mut out)
+					continue
+				}
+				if ec == 123 {
+					bd++
+					out.write_u8(ec)
+					k++
+				} else if ec == 125 {
+					bd--
+					if bd == 0 {
+						out.write_u8(32)
+					} else {
+						out.write_u8(ec)
+					}
+					k++
+				} else {
+					out.write_u8(ec)
+					k++
+				}
+			}
+			continue
+		}
+		out.write_u8(32)
+		k++
+		if c == kind {
+			break
+		}
+	}
+	return k
+}
+
+fn mask_strings_keep_interp(s string) string {
+	mut out := strings.new_builder(s.len)
+	mut i := 0
+	n := s.len
+	for i < n {
+		ch := s[i]
+		if is_quote(ch) {
+			i = mask_quoted_keep_interp(s, i, ch, mut out)
+			continue
+		}
+		out.write_u8(ch)
+		i++
+	}
+	return out.str()
+}
+
 fn split_statements(s string) []string {
 	mut out := []string{}
 	mut pd := 0

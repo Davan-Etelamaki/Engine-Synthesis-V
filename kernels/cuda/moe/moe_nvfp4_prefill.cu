@@ -1,4 +1,5 @@
 #include "common/es_nvfp4_4over6.cuh"
+#include "common/es_stream_scratch.cuh"
 #include "moe/moe_common.cuh"
 #include <cuda_fp8.h>
 #include <mutex>
@@ -25,160 +26,7 @@ bool run_cublaslt_nvfp4_matmul(
 
 namespace {
 
-__device__ __forceinline__ size_t moe_nvfp4_sf_tile4_off(
-    int32_t row, int32_t k_tile, int32_t k_sf_tiles)
-{
-    const size_t r_tile = (size_t)(row >> 7);
-    const size_t sub_r = (size_t)((row >> 5) & 3);
-    const size_t r32 = (size_t)(row & 31);
-    return (r_tile * (size_t)k_sf_tiles + (size_t)k_tile) * 512ULL + r32 * 16ULL + sub_r * 4ULL;
-}
-
-// Two-level NVFP4 global scales matching gemv_exl3_nvfp4_prefill.cu (alpha = 1 / (S_W * S_X)).
-// Per-token dynamic power-of-two scaling prevents SwiGLU outliers (>336.0) from clipping
-// while keeping non-outlier rows at the nominal 1 / MOE_NVFP4_GLOBAL_SCALE_X scale.
-constexpr float MOE_NVFP4_GLOBAL_SCALE_W = 256.0f;
-constexpr float MOE_NVFP4_GLOBAL_SCALE_X = 8.0f;
-constexpr float MOE_NVFP4_NOMINAL_TOKEN_SCALE = 1.0f / MOE_NVFP4_GLOBAL_SCALE_X;
-
-// Single-instruction REDUX warp-max for non-negative IEEE-754 floats (sm_80+).
-__device__ __forceinline__ float moe_warp_redux_max_nonneg(float v) {
-    uint32_t bits = __float_as_uint(fmaxf(v, 0.0f));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    bits = __reduce_max_sync(0xffffffffu, bits);
-#else
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        uint32_t o = __shfl_xor_sync(0xffffffffu, bits, off);
-        bits = (o > bits) ? o : bits;
-    }
-#endif
-    return __uint_as_float(bits);
-}
-
-// Sub-warp 4-lane max for a 16-element micro-block (4 lanes x 4 floats).
-// Uses the exact 4-lane sub-warp mask so partial warps (K not a multiple of 128) never deadlock.
-__device__ __forceinline__ float moe_group4_max_nonneg(float v) {
-    const uint32_t mask = 0xFu << (threadIdx.x & 28);
-    v = fmaxf(v, __shfl_xor_sync(mask, v, 1));
-    v = fmaxf(v, __shfl_xor_sync(mask, v, 2));
-    return v;
-}
-
-// Ceiling rounding of non-negative FP32 value to 16-bit BF16-with-3-bit-mantissa (M3BF16).
-// Matches FP8-E4M3's 3-bit mantissa so dividing by a power-of-two token scale is bit-exact.
-__device__ __forceinline__ uint16_t moe_f32_to_m3bf16_ceil(float val) {
-    if (!(val > 0.0f)) return 0u;
-    uint32_t bits = __float_as_uint(val);
-    if (bits >= 0x7F700000u) return 0x7F70u;
-    bits = (bits + 0x000FFFFFu) & 0xFFF00000u;
-    return (uint16_t)(bits >> 16);
-}
-
-__device__ __forceinline__ float moe_m3bf16_to_f32(uint16_t m3) {
-    return __uint_as_float((uint32_t)m3 << 16);
-}
-
-// Exact power-of-two per-token scale from row maximum M3BF16 value (448 = 1.75 * 2^8).
-__device__ __forceinline__ float moe_m3bf16_to_token_scale(uint16_t max_m3, float min_scale) {
-    if (max_m3 == 0u) return min_scale;
-    int32_t exp_bits = (int32_t)(max_m3 & 0x7F80u) - 0x0400;
-    if ((max_m3 & 0x007Fu) > 0x0060u) {
-        exp_bits += 0x0080;
-    }
-    if (exp_bits < 0x0080) exp_bits = 0x0080;
-    if (exp_bits > 0x7F00) exp_bits = 0x7F00;
-    float s = __uint_as_float((uint32_t)exp_bits << 16);
-    return (s < min_scale) ? min_scale : s;
-}
-
-// Ceiling FP8-E4M3FN encoding: guarantees float(enc) >= val for all 0 <= val <= 448.0.
-__device__ __forceinline__ uint8_t moe_f32_to_ue4m3_ceil(float val) {
-    if (!(val > 0.0f)) return 0u;
-    if (val >= 448.0f) return 0x7Eu;
-    __nv_fp8_e4m3 enc(val);
-    uint8_t u = (uint8_t)(enc.__x & 0x7Fu);
-    if (u > 0x7Eu) u = 0x7Eu;
-    __nv_fp8_e4m3 chk;
-    chk.__x = u;
-    if ((float)chk < val && u < 0x7Eu) {
-        ++u;
-    }
-    return u;
-}
-
-// Helper: quantize 128 elements held across a warp (4 floats/lane) into NVFP4 + 128x4 swizzled UE4M3 scales
-// using ceiling E4M3 scale encoding and an explicit per-row power-of-two token_scale.
-__device__ __forceinline__ void moe_warp_quant128_nvfp4_dynamic(
-    float o0, float o1, float o2, float o3,
-    float token_scale,
-    int lane,
-    uint8_t* dst_fp4_128,
-    uint8_t* dst_sf_batch,
-    int32_t row_in_batch,
-    int32_t h_blk,
-    int32_t k_sf_tiles,
-    int use_4over6)
-{
-    const float inv_token_scale = (token_scale > 0.0f) ? (1.0f / token_scale) : MOE_NVFP4_GLOBAL_SCALE_X;
-    uint8_t sf_u8 = 0, q01 = 0, q23 = 0;
-    if (use_4over6) {
-        es_internal::es_nvfp4_quant4_warp(
-            o0, o1, o2, o3, inv_token_scale, 1, sf_u8, q01, q23);
-        // Ensure ceiling invariant on the chosen scale so peak elements never clip.
-        float amax4 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
-        amax4 = moe_group4_max_nonneg(amax4);
-        const float need_sf = (amax4 * inv_token_scale) * (1.0f / 6.0f);
-        const float cur_sf = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8);
-        if (cur_sf < need_sf && sf_u8 < 0x7Eu) {
-            sf_u8 = moe_f32_to_ue4m3_ceil(need_sf);
-            const float s_ceil = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8);
-            const float inv_g = (s_ceil > 0.0f) ? (inv_token_scale / s_ceil) : 0.0f;
-            q01 = es_internal::es_nvfp4_quant_e2m1x2(o0 * inv_g, o1 * inv_g);
-            q23 = es_internal::es_nvfp4_quant_e2m1x2(o2 * inv_g, o3 * inv_g);
-        }
-    } else {
-        float amax4 = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
-        amax4 = moe_group4_max_nonneg(amax4);
-        const uint16_t m3 = moe_f32_to_m3bf16_ceil(amax4 * (1.0f / 6.0f));
-        const float scaled_m3 = moe_m3bf16_to_f32(m3) * inv_token_scale;
-        sf_u8 = moe_f32_to_ue4m3_ceil(scaled_m3);
-        const float s_ceil = es_internal::es_nvfp4_ue4m3_to_f32(sf_u8);
-        const float inv_g = (s_ceil > 0.0f) ? (inv_token_scale / s_ceil) : 0.0f;
-        q01 = es_internal::es_nvfp4_quant_e2m1x2(o0 * inv_g, o1 * inv_g);
-        q23 = es_internal::es_nvfp4_quant_e2m1x2(o2 * inv_g, o3 * inv_g);
-    }
-
-    uint32_t p16 = (uint32_t)q01 | ((uint32_t)q23 << 8);
-    uint32_t p32 = p16 | (__shfl_down_sync(0xffffffffu, p16, 1) << 16);
-    if ((lane & 1) == 0) {
-        reinterpret_cast<uint32_t*>(dst_fp4_128)[lane >> 1] = p32;
-    }
-
-    uint32_t sf_w = (uint32_t)sf_u8;
-    sf_w |= (__shfl_down_sync(0xffffffffu, sf_w, 4) << 8);
-    sf_w |= (__shfl_down_sync(0xffffffffu, sf_w, 8) << 16);
-    if (lane == 0 || lane == 16) {
-        const int32_t k_tile = h_blk * 2 + (lane >> 4);
-        const size_t sf_off = moe_nvfp4_sf_tile4_off(row_in_batch, k_tile, k_sf_tiles);
-        *reinterpret_cast<uint32_t*>(dst_sf_batch + sf_off) = sf_w;
-    }
-}
-
-__device__ __forceinline__ void moe_warp_quant128_nvfp4(
-    float o0, float o1, float o2, float o3,
-    int lane,
-    uint8_t* dst_fp4_128,
-    uint8_t* dst_sf_batch,
-    int32_t row_in_batch,
-    int32_t h_blk,
-    int32_t k_sf_tiles,
-    int use_4over6)
-{
-    moe_warp_quant128_nvfp4_dynamic(
-        o0, o1, o2, o3, MOE_NVFP4_NOMINAL_TOKEN_SCALE,
-        lane, dst_fp4_128, dst_sf_batch, row_in_batch, h_blk, k_sf_tiles, use_4over6);
-}
+#include "moe_nvfp4_prefill_helpers.cuh"
 
 // Single-pass fused Gate (+Up if x_up_fp4 != nullptr) gather + FWHT-128 + NVFP4 quant + swizzled UE4M3 + tail zero-pad.
 // Grid: (B * n_pad, (hidden_dim + 511) / 512, 1), block: 128 (4 warps/CTA along hidden_dim).
@@ -262,11 +110,17 @@ void moe_gather_had_padded_nvfp4_kernel(
             float s0 = f01.x + f01.y, d0 = f01.x - f01.y, s1 = f23.x + f23.y, d1 = f23.x - f23.y;
             float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
             es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-            o0 = h0 * r_scale; o1 = h1 * r_scale; o2 = h2 * r_scale; o3 = h3 * r_scale;
+            o0 = h0 * r_scale;
+            o1 = h1 * r_scale;
+            o2 = h2 * r_scale;
+            o3 = h3 * r_scale;
         } else {
             float2 f01 = __half22float2(x_raw.x);
             float2 f23 = __half22float2(x_raw.y);
-            o0 = f01.x; o1 = f01.y; o2 = f23.x; o3 = f23.y;
+            o0 = f01.x;
+            o1 = f01.y;
+            o2 = f23.x;
+            o3 = f23.y;
         }
         moe_warp_quant128_nvfp4(o0, o1, o2, o3, lane, x_gate_fp4 + fp4_off, g_sf_batch, r, h_blk, k_sf_tiles, use_4over6);
     }
@@ -284,11 +138,17 @@ void moe_gather_had_padded_nvfp4_kernel(
             float s0 = f01.x + f01.y, d0 = f01.x - f01.y, s1 = f23.x + f23.y, d1 = f23.x - f23.y;
             float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
             es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-            o0 = h0 * r_scale; o1 = h1 * r_scale; o2 = h2 * r_scale; o3 = h3 * r_scale;
+            o0 = h0 * r_scale;
+            o1 = h1 * r_scale;
+            o2 = h2 * r_scale;
+            o3 = h3 * r_scale;
         } else {
             float2 f01 = __half22float2(x_raw.x);
             float2 f23 = __half22float2(x_raw.y);
-            o0 = f01.x; o1 = f01.y; o2 = f23.x; o3 = f23.y;
+            o0 = f01.x;
+            o1 = f01.y;
+            o2 = f23.x;
+            o3 = f23.y;
         }
         moe_warp_quant128_nvfp4(o0, o1, o2, o3, lane, x_up_fp4 + fp4_off, u_sf_batch, r, h_blk, k_sf_tiles, use_4over6);
     }
@@ -429,16 +289,32 @@ void moe_reconstruct_nvfp4_batch_mixed_kernel(
 
     alignas(16) __shared__ uint2 sh_w[16][4];
     alignas(4) __shared__ uint8_t sh_sf[16][4];
-    __shared__ uint32_t sh_tile[KT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[KT_PER_BLK][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     const int tile_u32 = 8 * ebits;
     const uint32_t* tp = B32 + ((size_t)kt * ntiles + nt) * tile_u32;
     half2 f0[2], f1[2];
     switch (ebits) {
-        case 1: { uint32_t wl = (lane < 8) ? __ldcs(tp + lane) : 0u; es_dq_shfl<1, cb>(wl, lane, f0, f1); break; }
-        case 2: { uint32_t wl = (lane < 16) ? __ldcs(tp + lane) : 0u; es_dq_shfl<2, cb>(wl, lane, f0, f1); break; }
-        case 3: { uint32_t wl = (lane < 24) ? __ldcs(tp + lane) : 0u; es_dq_shfl<3, cb>(wl, lane, f0, f1); break; }
-        case 4: { uint32_t wl = __ldcs(tp + lane); es_dq_shfl<4, cb>(wl, lane, f0, f1); break; }
+        case 1: {
+            uint32_t wl = (lane < 8) ? __ldcs(tp + lane) : 0u;
+            es_dq_shfl<1, cb>(wl, lane, f0, f1);
+            break;
+        }
+        case 2: {
+            uint32_t wl = (lane < 16) ? __ldcs(tp + lane) : 0u;
+            es_dq_shfl<2, cb>(wl, lane, f0, f1);
+            break;
+        }
+        case 3: {
+            uint32_t wl = (lane < 24) ? __ldcs(tp + lane) : 0u;
+            es_dq_shfl<3, cb>(wl, lane, f0, f1);
+            break;
+        }
+        case 4: {
+            uint32_t wl = __ldcs(tp + lane);
+            es_dq_shfl<4, cb>(wl, lane, f0, f1);
+            break;
+        }
         case 5: {
             uint32_t wl = __ldcs(tp + lane);
             uint32_t wh = (lane < 8) ? __ldcs(tp + 32 + lane) : 0u;
@@ -793,7 +669,10 @@ void moe_svh_swiglu_dsuh_padded_nvfp4_kernel(
             float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
             float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
             es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-            a0 = h0 * r_scale; a1 = h1 * r_scale; a2 = h2 * r_scale; a3 = h3 * r_scale;
+            a0 = h0 * r_scale;
+            a1 = h1 * r_scale;
+            a2 = h2 * r_scale;
+            a3 = h3 * r_scale;
         }
     };
 
@@ -968,6 +847,9 @@ struct MoeNvfp4HostState {
     cudaEvent_t fanout_start_ev = nullptr;
     cudaEvent_t fanout_done_ev[MOE_NVFP4_AUX_STREAMS] = {};
     bool aux_ready = false;
+    ~MoeNvfp4HostState() {
+        if (pinned) { (void)cudaFreeHost(pinned); pinned = nullptr; }
+    }
 
     bool ensure_init() {
         std::lock_guard<std::mutex> lock(mu);
@@ -1005,65 +887,13 @@ struct MoeNvfp4HostState {
 
 static MoeNvfp4HostState g_moe_nvfp4_host[16];
 
-struct MoeNvfp4Retired { void* ptr; MoeNvfp4Retired* next; };
-struct MoeNvfp4StreamSlot {
-    bool valid = false;
-    cudaStream_t stream = nullptr;
-    uint8_t* ptrs[6] = {};
-    size_t caps[6] = {};
-    bool pinned[6] = {};
-};
-
 static uint8_t* get_moe_nvfp4_scratch(int slot, size_t need_bytes, cudaStream_t s) {
-    constexpr int kMaxDevs = 16, kMaxStreams = 32;
     if (need_bytes == 0 || slot < 0 || slot >= 6) return nullptr;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-                            cap_status != cudaStreamCaptureStatusNone);
-    static std::mutex mu;
-    static MoeNvfp4StreamSlot slots[kMaxDevs][kMaxStreams];
-    static MoeNvfp4Retired* retired[kMaxDevs] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    int idx = -1, free_idx = -1;
-    for (int i = 0; i < kMaxStreams; ++i) {
-        if (slots[dev][i].valid) {
-            if (slots[dev][i].stream == s) { idx = i; break; }
-        } else if (free_idx < 0) { free_idx = i; }
-    }
-    if (idx >= 0) {
-        MoeNvfp4StreamSlot& sl = slots[dev][idx];
-        if (sl.ptrs[slot] != nullptr && sl.caps[slot] >= need_bytes) {
-            if (capturing) sl.pinned[slot] = true;
-            return sl.ptrs[slot];
-        }
-        if (capturing) return nullptr;
-        uint8_t* p = nullptr;
-        if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
-        if (sl.ptrs[slot] != nullptr) {
-            if (cudaStreamSynchronize(s) != cudaSuccess) { (void)cudaGetLastError(); (void)cudaFree(p); return nullptr; }
-            if (sl.pinned[slot]) { retired[dev] = new MoeNvfp4Retired{sl.ptrs[slot], retired[dev]}; }
-            else { (void)cudaFree(sl.ptrs[slot]); }
-        }
-        sl.ptrs[slot] = p;
-        sl.caps[slot] = need_bytes;
-        sl.pinned[slot] = false;
-        return p;
-    }
-    if (free_idx < 0 || capturing) return nullptr;
-    uint8_t* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
-    MoeNvfp4StreamSlot& sl = slots[dev][free_idx];
-    sl.valid = true;
-    sl.stream = s;
-    sl.ptrs[slot] = p;
-    sl.caps[slot] = need_bytes;
-    sl.pinned[slot] = false;
-    return p;
+    static std::mutex s_mu[6];
+    static es_internal::EsStreamBufSlot s_slots[6][es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[6][es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots[slot], s_retired[slot], s_mu[slot], nullptr, 0, need_bytes, false, s);
 }
 
 static bool run_moe_nvfp4_gemm(

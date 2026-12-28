@@ -173,19 +173,29 @@ fn test_streamed_tool_args_raw_json_empty_and_backslash() {
 	mut st := StreamedToolArgState{}
 	mut out := '{'
 	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
-		arg_key: 'count', arg_delta: '42', is_raw_json: true
+		arg_key:     'count'
+		arg_delta:   '42'
+		is_raw_json: true
 	}, '')
 	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
-		arg_key: 'ok', arg_delta: 'true', is_raw_json: true
+		arg_key:     'ok'
+		arg_delta:   'true'
+		is_raw_json: true
 	}, '')
 	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
-		arg_key: 'tags', arg_delta: '["a","b"]', is_raw_json: true
+		arg_key:     'tags'
+		arg_delta:   '["a","b"]'
+		is_raw_json: true
 	}, '')
 	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
-		arg_key: 'empty_val', arg_delta: 'null', is_raw_json: true
+		arg_key:     'empty_val'
+		arg_delta:   'null'
+		is_raw_json: true
 	}, '')
 	out += advance_streamed_tool_arg(mut st, &cognition.ToolCallDelta{
-		arg_key: 'note', arg_delta: '', is_raw_json: false
+		arg_key:     'note'
+		arg_delta:   ''
+		is_raw_json: false
 	}, '')
 	out += closing_tool_args_fragment(&st, '')
 	assert out == '{"count":42,"ok":true,"tags":["a","b"],"empty_val":null,"note":""}'
@@ -247,7 +257,9 @@ fn test_nonstream_choice_post_processing() {
 		cognition.StreamDelta{
 			tool_call: cognition.ParsedToolCall{
 				name: 'get_temp'
-				args: { 'days': '7' }
+				args: {
+					'days': '7'
+				}
 			}
 		},
 	]
@@ -283,7 +295,9 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 	mut tool_idx := 0
 	mut evts := []string{}
 	d_list, next0 := process_chat_stream_tool_call_delta(mut st, tool_idx, &cognition.ToolCallDelta{
-		index: 0, name: 'plan_trip', is_start: true
+		index:    0
+		name:     'plan_trip'
+		is_start: true
 	}, tools, 'req1', 0, choice_pfx, true, false)
 	evts << d_list
 	tool_idx = next0
@@ -300,7 +314,12 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 	}
 	dup_evts, next1 := process_chat_stream_tool_call(mut st, tool_idx, cognition.ParsedToolCall{
 		name: 'plan_trip'
-		args: { 'city': 'Paris', 'days': '5', 'ok': 'true', 'tags': '["art","food"]' }
+		args: {
+			'city': 'Paris'
+			'days': '5'
+			'ok':   'true'
+			'tags': '["art","food"]'
+		}
 	}, tools, 'req1', 0, choice_pfx, true, false)
 	evts << dup_evts
 	tool_idx = next1
@@ -343,11 +362,15 @@ fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_start: true } },
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'city', arg_delta: 'Rome' } },
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_end: true } },
-		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'plan_trip', args: { 'city': 'Rome' } } },
+		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'plan_trip', args: {
+			'city': 'Rome'
+		} } },
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', is_start: true } },
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', arg_key: 'city', arg_delta: 'Rome' } },
 		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', is_end: true } },
-		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'get_weather', args: { 'city': 'Rome' } } },
+		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'get_weather', args: {
+			'city': 'Rome'
+		} } },
 	] {
 		if td := seq.tool_call_delta {
 			more, ni := process_chat_stream_tool_call_delta(mut pst, pidx, &td, tools, 'req2', 0, choice_pfx, true, false)
@@ -493,4 +516,48 @@ fn test_chat_stream_tool_call_delta_strips_bled_call_id_and_dedups_close() {
 	}, tools, 'req_unk', 0, choice_pfx, true, false)
 	assert eu.len == 1
 	assert eu[0].contains('"name":"delete_databaseorec00000019"')
+
+	// 3. Live-prod `_yu00000011` / `_yu00000013` streamed delta strips name and populates id.
+	mut st_yu := ChatStreamToolState{}
+	ey, iy := process_chat_stream_tool_call_delta(mut st_yu, 0, &cognition.ToolCallDelta{
+		index:    0
+		name:     'run_diffusion_edit_yu00000011'
+		is_start: true
+	}, tools, 'req_yu', 0, choice_pfx, true, false)
+	assert ey.len == 1
+	assert iy == 0
+	assert ey[0].contains('"name":"run_diffusion_edit"')
+	assert ey[0].contains('"id":"yu00000011"')
+	assert !ey[0].contains('run_diffusion_edit_yu00000011')
+
+	// 4. finalize_tool_calls_with_repair splits name + populates empty/synthesized id, fails closed on unknown/alpha-only.
+	rep_fin, _, any_rep := finalize_tool_calls_with_repair([
+		cognition.ParsedToolCall{
+			id:   ''
+			name: 'inspect_result_yu00000013'
+			args: map[string]string{}
+		},
+		cognition.ParsedToolCall{
+			id:   'call_chatcmpl-9_0'
+			name: 'run_diffusion_edit_yu00000011'
+			args: {
+				'prompt': 'fix'
+			}
+		},
+		cognition.ParsedToolCall{
+			id:   'keep_id'
+			name: 'run_diffusion_edit_extra'
+			args: map[string]string{}
+		},
+		cognition.ParsedToolCall{
+			id:   ''
+			name: 'unknown_foo_yu00000011'
+			args: map[string]string{}
+		},
+	], '', 'tool_calls', tools, []string{})
+	assert any_rep
+	assert rep_fin[0].name == 'inspect_result' && rep_fin[0].id == 'yu00000013'
+	assert rep_fin[1].name == 'run_diffusion_edit' && rep_fin[1].id == 'yu00000011'
+	assert rep_fin[2].name == 'run_diffusion_edit_extra' && rep_fin[2].id == 'keep_id'
+	assert rep_fin[3].name == 'unknown_foo_yu00000011'
 }

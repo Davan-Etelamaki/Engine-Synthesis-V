@@ -80,6 +80,7 @@ fn make_agent_preview_b64(rgba []u8, w int, h int) string {
 		src
 	}
 	png := diffusion.encode_png(resized.pixels, resized.width, resized.height, resized.channels) or {
+		eprintln('[image-agent] warn=diff_png_encode_failed w=${resized.width} h=${resized.height}')
 		return ''
 	}
 	return base64.encode(png)
@@ -614,7 +615,6 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 	avail_ids_json = agent_valid_layer_ids_json_locked(s)
 	base_w = s.base_width
 	base_h = s.base_height
-	base_rgba = s.base_rgba.clone()
 	base_thumb = s.base_thumb_b64
 	if base_thumb.len == 0 && s.base_rgba.len >= base_w * base_h * 4 && base_w > 0 && base_h > 0 {
 		base_thumb = make_agent_preview_b64(s.base_rgba, base_w, base_h)
@@ -644,6 +644,9 @@ fn exec_agent_inspect_result(mut s ImageAgentSession, args_map map[string]json2.
 		'base'
 	} else {
 		''
+	}
+	if want_diff_overlay || found == none {
+		base_rgba = s.base_rgba.clone()
 	}
 	inspected_latest = resolved_id.len > 0 && resolved_id == working_id
 	if inspected_latest {

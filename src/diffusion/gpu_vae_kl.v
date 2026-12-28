@@ -584,6 +584,22 @@ fn gvk_bn_scale_flux2_or_direct(w &GpuModelWeights, x_ptr voidptr, out_ptr voidp
 	gvk_bn_scale_latents_gpu(w, x_ptr, out_ptr, zc, h * w_dim, eps, inverse, mut sc, stream)!
 }
 
+fn gvk_resnet_pfx(stage_block string, bi int, ri int) string {
+	return '${stage_block}.${bi}.resnets.${ri}'
+}
+
+fn gvk_resample_pfx(stage_block string, bi int, sub string) string {
+	return '${stage_block}.${bi}.${sub}.0.conv'
+}
+
+fn gvk_has_weight_key(w &GpuModelWeights, pfx string, suffix string) bool {
+	return gvk_find_dense(w, ['${pfx}.${suffix}']) != none
+}
+
+fn gvk_conv2_key(rn_pfx string) string {
+	return '${rn_pfx}.conv2'
+}
+
 // gvk_decode_single_tile runs the full AutoencoderKL GPU decoder on one latent tile
 // [1, z_channels, lat_h, lat_w] and returns CHW FP32 pixels, out_c, out_h, out_w.
 fn gvk_decode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 voidptr, lat_h int, lat_w int, d_nonfinite &int, mut sc GvkScratch, stream cuda.Stream) !([]f32, int, int, int) {
@@ -656,11 +672,11 @@ fn gvk_decode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16
 		max_ri := cfg.layers_per_block + 1
 		mut ran := 0
 		for ri := 0; ri < max_ri; ri++ {
-			rn_pfx := 'decoder.up_blocks.${bi}.resnets.${ri}'
-			if ri >= cfg.layers_per_block && gvk_find_dense(&w, ['${rn_pfx}.norm1.weight']) == none {
+			rn_pfx := gvk_resnet_pfx('decoder.up_blocks', bi, ri)
+			if ri >= cfg.layers_per_block && !gvk_has_weight_key(&w, rn_pfx, 'norm1.weight') {
 				break
 			}
-			out_ch := gvk_infer_conv_out_ch(&w, '${rn_pfx}.conv2') or { target_ch }
+			out_ch := gvk_infer_conv_out_ch(&w, gvk_conv2_key(rn_pfx)) or { target_ch }
 			next_slot := 1 - cur_slot
 			gvk_run_resnet(mut w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w,
 				g, eps, mut sc, next_slot, stream)!
@@ -671,8 +687,8 @@ fn gvk_decode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16
 		if ran < cfg.layers_per_block {
 			return error('gpu_vae_kl: decoder.up_blocks.${bi} found ${ran} resnets, expected at least ${cfg.layers_per_block}')
 		}
-		up_pfx := 'decoder.up_blocks.${bi}.upsamplers.0.conv'
-		if gvk_find_dense(&w, ['${up_pfx}.weight']) != none {
+		up_pfx := gvk_resample_pfx('decoder.up_blocks', bi, 'upsamplers')
+		if gvk_has_weight_key(&w, up_pfx, 'weight') {
 			up_h := ch_h * 2
 			up_w := ch_w * 2
 			up_slot := 1 - cur_slot
@@ -844,16 +860,16 @@ fn gvk_encode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u1
 
 	for bi, target_ch in cfg.block_out_channels {
 		for ri := 0; ri < cfg.layers_per_block; ri++ {
-			rn_pfx := 'encoder.down_blocks.${bi}.resnets.${ri}'
-			out_ch := gvk_infer_conv_out_ch(&w, '${rn_pfx}.conv2') or { target_ch }
+			rn_pfx := gvk_resnet_pfx('encoder.down_blocks', bi, ri)
+			out_ch := gvk_infer_conv_out_ch(&w, gvk_conv2_key(rn_pfx)) or { target_ch }
 			next_slot := 1 - cur_slot
 			gvk_run_resnet(mut w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w,
 				g, eps, mut sc, next_slot, stream)!
 			cur_slot = next_slot
 			cur_c = out_ch
 		}
-		ds_pfx := 'encoder.down_blocks.${bi}.downsamplers.0.conv'
-		if gvk_find_dense(&w, ['${ds_pfx}.weight']) != none {
+		ds_pfx := gvk_resample_pfx('encoder.down_blocks', bi, 'downsamplers')
+		if gvk_has_weight_key(&w, ds_pfx, 'weight') {
 			dh := (ch_h + 2 * 1 - 3) / 2 + 1
 			dw := (ch_w + 2 * 1 - 3) / 2 + 1
 			next_slot := 1 - cur_slot

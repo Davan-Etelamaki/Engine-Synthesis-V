@@ -179,8 +179,14 @@ __device__ __forceinline__ void vision_mma_m16n8k16_f32_f16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void)d0; (void)d1; (void)d2; (void)d3;
-    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)d0;
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
     (void)b0; (void)b1;
 #endif
 }

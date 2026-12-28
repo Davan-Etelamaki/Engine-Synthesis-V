@@ -3,6 +3,36 @@
 # Pure bash + curl + jq + awk (event-driven waits, zero external runtimes).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "Usage: validate_parity_matrix.sh [--noise-isolation <fused.json> <eager.json> <fp32.json> | --help]"
+  echo "Default mode boots a single engine and runs the 9-gate live feature-toggle parity matrix."
+  echo "--noise-isolation compares graph+fused vs eager ref-ops vs fp32 baseline JSON metrics side-by-side."
+  exit 0
+fi
+if [[ "${1:-}" == "--noise-isolation" ]]; then
+  if [[ $# -ne 4 ]]; then
+    echo "ERROR: --noise-isolation requires <fused.json> <eager.json> <fp32.json>" >&2
+    exit 2
+  fi
+  for f in "$2" "$3" "$4"; do
+    if [[ ! -f "$f" ]]; then
+      echo "ERROR: missing noise-isolation input JSON: $f" >&2
+      exit 2
+    fi
+  done
+  printf "%-14s %12s %12s %12s\n" "LANE" "DECODE_TPS" "ACCEPT_PCT" "SHA12"
+  for spec in "graph_fused:$2" "eager_ref:$3" "fp32_base:$4"; do
+    lbl="${spec%%:*}"
+    pth="${spec#*:}"
+    tps="$(jq -r '.decode_tps // "n/a"' "$pth")"
+    acc="$(jq -r '.accept_pct // "n/a"' "$pth")"
+    sha="$(jq -r '.text_sha12 // .sha12 // "n/a"' "$pth")"
+    printf "%-14s %12s %12s %12s\n" "$lbl" "$tps" "$acc" "$sha"
+  done
+  exit 0
+fi
+
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 

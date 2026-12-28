@@ -120,18 +120,29 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
     constexpr int WPR_MASK = (1 << WPR_SHIFT) - 1;
     constexpr bool kQInSmem = (HD == 128);
 
+    constexpr int kSmemKiOff = kRingStages * SE * static_cast<int>(sizeof(__nv_bfloat16));
+    constexpr int kSmemVqOff = kSmemKiOff + kBlockN * HD;
+    constexpr int kSmemFOff = kSmemVqOff + (kFp8Pv ? (HD * kBlockN) : 16);
+    constexpr int kSmemKmOff = kSmemFOff;
+    constexpr int kSmemVmOff = kSmemKmOff + HD * static_cast<int>(sizeof(float));
+    constexpr int kSmemQmOff = kSmemVmOff + HD * static_cast<int>(sizeof(float));
+    constexpr int kSmemQmKOff = kSmemQmOff + HD * static_cast<int>(sizeof(float));
+    constexpr int kSmemKsOff = kSmemQmKOff + kBlockN * static_cast<int>(sizeof(float));
+    constexpr int kSmemKinOff = kSmemKsOff + kBlockN * static_cast<int>(sizeof(float));
+    constexpr int kSmemVsOff = kSmemKinOff + kBlockN * static_cast<int>(sizeof(float));
+    constexpr int kSmemQOff = kSmemVsOff + (kFp8Pv ? HD : 4) * static_cast<int>(sizeof(float));
+
     __nv_bfloat16* sh_kv = reinterpret_cast<__nv_bfloat16*>(dyn_smem);
-    uint8_t* sh_ki = dyn_smem + kRingStages * SE * sizeof(__nv_bfloat16);
-    uint8_t* sh_vq = sh_ki + kBlockN * HD;
-    float* sh_f = reinterpret_cast<float*>(sh_vq + (kFp8Pv ? (HD * kBlockN) : 16));
-    float* sh_km = sh_f;
-    float* sh_vm = sh_km + HD;
-    float* sh_qm = sh_vm + HD;
-    float* sh_qm_k = sh_qm + HD;
-    float* sh_ks = sh_qm_k + kBlockN;
-    float* sh_kin = sh_ks + kBlockN;
-    float* sh_vs = sh_kin + kBlockN;
-    uint32_t* sh_q = reinterpret_cast<uint32_t*>(sh_vs + (kFp8Pv ? HD : 4));
+    uint8_t* sh_ki = dyn_smem + kSmemKiOff;
+    uint8_t* sh_vq = dyn_smem + kSmemVqOff;
+    float* sh_km = reinterpret_cast<float*>(dyn_smem + kSmemKmOff);
+    float* sh_vm = reinterpret_cast<float*>(dyn_smem + kSmemVmOff);
+    float* sh_qm = reinterpret_cast<float*>(dyn_smem + kSmemQmOff);
+    float* sh_qm_k = reinterpret_cast<float*>(dyn_smem + kSmemQmKOff);
+    float* sh_ks = reinterpret_cast<float*>(dyn_smem + kSmemKsOff);
+    float* sh_kin = reinterpret_cast<float*>(dyn_smem + kSmemKinOff);
+    float* sh_vs = reinterpret_cast<float*>(dyn_smem + kSmemVsOff);
+    uint32_t* sh_q = reinterpret_cast<uint32_t*>(dyn_smem + kSmemQOff);
     (void)sh_vq;
     (void)sh_vs;
     (void)sh_q;
@@ -226,15 +237,28 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
             }
         }
     }
-    float o[DT8][4];
+    constexpr int kOStateSmem = (HD == 128 && kFp8Pv) ? 4 : 0;
+    constexpr int kORegs = DT8 - kOStateSmem;
+    float o[kORegs][4];
     #pragma unroll
-    for (int d = 0; d < DT8; ++d) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.0f;
+    for (int d = 0; d < kORegs; ++d) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.0f;
+    float* sh_o_hi = reinterpret_cast<float*>(
+        dyn_smem + kSmemQOff + (HD / 32) * 4 * kConsThr * static_cast<int>(sizeof(uint32_t)));
+    if constexpr (kOStateSmem > 0) {
+        #pragma unroll
+        for (int d = 0; d < kOStateSmem; ++d) {
+            sh_o_hi[(d * 4 + 0) * kConsThr + ctid] = 0.0f;
+            sh_o_hi[(d * 4 + 1) * kConsThr + ctid] = 0.0f;
+            sh_o_hi[(d * 4 + 2) * kConsThr + ctid] = 0.0f;
+            sh_o_hi[(d * 4 + 3) * kConsThr + ctid] = 0.0f;
+        }
+    }
     float m_lo = -INFINITY, m_hi = -INFINITY, l_lo = 0.0f, l_hi = 0.0f;
     const int kl_lo = act_lo ? attn_k_lim(qi_lo, q_off, kv_len, is_causal) : 0;
     const int kl_hi = act_hi ? attn_k_lim(qi_hi, q_off, kv_len, is_causal) : 0;
-    const int ld_r = lane & 15, ld_hi = lane >> 4, swz_m = ld_r & 7;
     for (int t = 0; t < num_tiles; ++t) {
         const int sks = t * 2, svs = sks + 1, sk_sl = sks % kRingStages, sv_sl = svs % kRingStages, kb0 = t * kBlockN;
+        const int ld_r = lane & 15, ld_hi = lane >> 4, swz_m = ld_r & 7;
         const int vrows = ((blk_lim - kb0) < kBlockN) ? (blk_lim - kb0) : kBlockN;
         attn_bar(1 + sk_sl, kTotalThr);
         const __nv_bfloat16* sk = sh_kv + sk_sl * SE;
@@ -278,22 +302,30 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
         attn_bar(7, kConsThr);
         if (sks + kRingStages < total_steps) attn_bar(4 + sk_sl, kTotalThr);
         // Reuse a single NT8x4 register array for INT32 MMA accumulators and FP32 scores.
-        union SVal { int32_t i; float f; };
+        union SVal {
+            int32_t i;
+            float f;
+        };
         SVal sr[NT8][4];
         #pragma unroll
         for (int n = 0; n < NT8; ++n) sr[n][0].i = sr[n][1].i = sr[n][2].i = sr[n][3].i = 0;
         constexpr int kKsUnroll = kQInSmem ? 1 : KS32;
+        uint8_t* sh_ki_loc = dyn_smem + kSmemKiOff;
+        uint32_t* sh_q_loc = reinterpret_cast<uint32_t*>(dyn_smem + kSmemQOff);
         #pragma unroll kKsUnroll
         for (int ks = 0; ks < KS32; ++ks) {
-            const uint32_t qv0 = kQInSmem ? sh_q[(ks * 4 + 0) * kConsThr + ctid] : qr[ks][0];
-            const uint32_t qv1 = kQInSmem ? sh_q[(ks * 4 + 1) * kConsThr + ctid] : qr[ks][1];
-            const uint32_t qv2 = kQInSmem ? sh_q[(ks * 4 + 2) * kConsThr + ctid] : qr[ks][2];
-            const uint32_t qv3 = kQInSmem ? sh_q[(ks * 4 + 3) * kConsThr + ctid] : qr[ks][3];
+            const uint32_t qv0 = kQInSmem ? sh_q_loc[(ks * 4 + 0) * kConsThr + ctid] : qr[ks][0];
+            const uint32_t qv1 = kQInSmem ? sh_q_loc[(ks * 4 + 1) * kConsThr + ctid] : qr[ks][1];
+            const uint32_t qv2 = kQInSmem ? sh_q_loc[(ks * 4 + 2) * kConsThr + ctid] : qr[ks][2];
+            const uint32_t qv3 = kQInSmem ? sh_q_loc[(ks * 4 + 3) * kConsThr + ctid] : qr[ks][3];
+            const int c4_0 = (ks << 3) + (tlg ^ gid);
+            const int c4_1 = (ks << 3) + ((tlg + 4) ^ gid);
+            const uint8_t* sk0 = sh_ki_loc + gid * HD + (c4_0 << 2);
+            const uint8_t* sk1 = sh_ki_loc + gid * HD + (c4_1 << 2);
             #pragma unroll
             for (int nt = 0; nt < NT8; ++nt) {
-                const int kr = nt * 8 + gid, c4 = ks * 8 + tlg;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sh_ki + kr * HD + (attn_swz(kr, c4) << 2));
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sh_ki + kr * HD + (attn_swz(kr, c4 + 4) << 2));
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sk0 + nt * (8 * HD));
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sk1 + nt * (8 * HD));
                 int32_t acc[4] = {sr[nt][0].i, sr[nt][1].i, sr[nt][2].i, sr[nt][3].i};
                 attn_mma_s8(acc, qv0, qv1, qv2, qv3, b0, b1);
                 sr[nt][0].i = acc[0];
@@ -309,10 +341,11 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
         for (int n = 0; n < NT8; ++n) {
             const int l0 = n * 8 + tlg * 2, l1 = l0 + 1;
             const float ks0 = sh_ks[l0], ks1 = sh_ks[l1];
-            const float v0 = fmaf(static_cast<float>(sr[n][0].i), qsl * ks0, sh_qm_k[l0]) * scale_l2;
-            const float v1 = fmaf(static_cast<float>(sr[n][1].i), qsl * ks1, sh_qm_k[l1]) * scale_l2;
-            const float v2 = fmaf(static_cast<float>(sr[n][2].i), qsh * ks0, sh_qm_k[l0]) * scale_l2;
-            const float v3 = fmaf(static_cast<float>(sr[n][3].i), qsh * ks1, sh_qm_k[l1]) * scale_l2;
+            const float qmk0 = sh_qm_k[l0], qmk1 = sh_qm_k[l1];
+            const float v0 = fmaf(static_cast<float>(sr[n][0].i), qsl * ks0, qmk0) * scale_l2;
+            const float v1 = fmaf(static_cast<float>(sr[n][1].i), qsl * ks1, qmk1) * scale_l2;
+            const float v2 = fmaf(static_cast<float>(sr[n][2].i), qsh * ks0, qmk0) * scale_l2;
+            const float v3 = fmaf(static_cast<float>(sr[n][3].i), qsh * ks1, qmk1) * scale_l2;
             if (unm) {
                 sr[n][0].f = v0;
                 sr[n][1].f = v1;
@@ -336,17 +369,28 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
         l_lo *= al; l_hi *= ah;
         if (__any_sync(0xFFFFFFFFu, (al != 1.0f) || (ah != 1.0f))) {
             #pragma unroll
-            for (int d = 0; d < DT8; ++d) {
+            for (int d = 0; d < kORegs; ++d) {
                 o[d][0] *= al;
                 o[d][1] *= al;
                 o[d][2] *= ah;
                 o[d][3] *= ah;
             }
+            if constexpr (kOStateSmem > 0) {
+                #pragma unroll
+                for (int d = 0; d < kOStateSmem; ++d) {
+                    sh_o_hi[(d * 4 + 0) * kConsThr + ctid] *= al;
+                    sh_o_hi[(d * 4 + 1) * kConsThr + ctid] *= al;
+                    sh_o_hi[(d * 4 + 2) * kConsThr + ctid] *= ah;
+                    sh_o_hi[(d * 4 + 3) * kConsThr + ctid] *= ah;
+                }
+            }
         }
         float psl = 0.0f, psh = 0.0f;
-        // Pack BF16 P[NT16][4] (16 regs) before PV to avoid keeping sr[NT8][4] (32 regs) live across branches.
+        // Pack BF16 P into dead SMEM (sh_ki + sh_vq = 16 KiB when HD=128 && kFp8Pv) to keep regs <= 168.
         auto run_bf16_pv = [&]() {
-            uint32_t pa[NT16][4];
+            constexpr bool kSmemP = kQInSmem && kFp8Pv;
+            uint32_t pa[kSmemP ? 1 : NT16][4];
+            uint32_t* sh_pb = reinterpret_cast<uint32_t*>(sh_ki);
             #pragma unroll
             for (int nt = 0; nt < NT16; ++nt) {
                 const float p00 = attn_ex2(sr[nt * 2][0].f - sl), p01 = attn_ex2(sr[nt * 2][1].f - sl);
@@ -354,8 +398,17 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
                 const float p10 = attn_ex2(sr[nt * 2 + 1][0].f - sl), p11 = attn_ex2(sr[nt * 2 + 1][1].f - sl);
                 const float p12 = attn_ex2(sr[nt * 2 + 1][2].f - sh), p13 = attn_ex2(sr[nt * 2 + 1][3].f - sh);
                 psl += (p00 + p01) + (p10 + p11); psh += (p02 + p03) + (p12 + p13);
-                pa[nt][0] = attn_pack_bf162(p00, p01); pa[nt][1] = attn_pack_bf162(p02, p03);
-                pa[nt][2] = attn_pack_bf162(p10, p11); pa[nt][3] = attn_pack_bf162(p12, p13);
+                const uint32_t a0 = attn_pack_bf162(p00, p01), a1 = attn_pack_bf162(p02, p03);
+                const uint32_t a2 = attn_pack_bf162(p10, p11), a3 = attn_pack_bf162(p12, p13);
+                if constexpr (kSmemP) {
+                    sh_pb[(nt * 4 + 0) * kConsThr + ctid] = a0;
+                    sh_pb[(nt * 4 + 1) * kConsThr + ctid] = a1;
+                    sh_pb[(nt * 4 + 2) * kConsThr + ctid] = a2;
+                    sh_pb[(nt * 4 + 3) * kConsThr + ctid] = a3;
+                } else {
+                    pa[nt][0] = a0; pa[nt][1] = a1;
+                    pa[nt][2] = a2; pa[nt][3] = a3;
+                }
             }
             attn_bar(1 + sv_sl, kTotalThr);
             __nv_bfloat16* sv = sh_kv + sv_sl * SE;
@@ -368,13 +421,45 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
             attn_bar(7, kConsThr);
             #pragma unroll
             for (int nt = 0; nt < NT16; ++nt) {
+                const uint32_t a0 = kSmemP ? sh_pb[(nt * 4 + 0) * kConsThr + ctid] : pa[nt][0];
+                const uint32_t a1 = kSmemP ? sh_pb[(nt * 4 + 1) * kConsThr + ctid] : pa[nt][1];
+                const uint32_t a2 = kSmemP ? sh_pb[(nt * 4 + 2) * kConsThr + ctid] : pa[nt][2];
+                const uint32_t a3 = kSmemP ? sh_pb[(nt * 4 + 3) * kConsThr + ctid] : pa[nt][3];
                 const __nv_bfloat16* svr = sv + (nt * 16 + ld_r) * HD;
                 #pragma unroll
                 for (int dt = 0; dt < DT8; dt += 2) {
                     uint32_t v00, v01, v10, v11;
                     attn_ldm_x4_t(v00, v01, v10, v11, svr + (((dt + ld_hi) ^ swz_m) << 3));
-                    attn_mma_bf16(o[dt], pa[nt][0], pa[nt][1], pa[nt][2], pa[nt][3], v00, v01);
-                    attn_mma_bf16(o[dt + 1], pa[nt][0], pa[nt][1], pa[nt][2], pa[nt][3], v10, v11);
+                    if (dt < kORegs) {
+                        attn_mma_bf16(o[dt], a0, a1, a2, a3, v00, v01);
+                    } else if constexpr (kOStateSmem > 0) {
+                        const int s0 = dt - kORegs;
+                        float tmp[4] = {
+                            sh_o_hi[(s0 * 4 + 0) * kConsThr + ctid],
+                            sh_o_hi[(s0 * 4 + 1) * kConsThr + ctid],
+                            sh_o_hi[(s0 * 4 + 2) * kConsThr + ctid],
+                            sh_o_hi[(s0 * 4 + 3) * kConsThr + ctid]};
+                        attn_mma_bf16(tmp, a0, a1, a2, a3, v00, v01);
+                        sh_o_hi[(s0 * 4 + 0) * kConsThr + ctid] = tmp[0];
+                        sh_o_hi[(s0 * 4 + 1) * kConsThr + ctid] = tmp[1];
+                        sh_o_hi[(s0 * 4 + 2) * kConsThr + ctid] = tmp[2];
+                        sh_o_hi[(s0 * 4 + 3) * kConsThr + ctid] = tmp[3];
+                    }
+                    if (dt + 1 < kORegs) {
+                        attn_mma_bf16(o[dt + 1], a0, a1, a2, a3, v10, v11);
+                    } else if constexpr (kOStateSmem > 0) {
+                        const int s1 = (dt + 1) - kORegs;
+                        float tmp[4] = {
+                            sh_o_hi[(s1 * 4 + 0) * kConsThr + ctid],
+                            sh_o_hi[(s1 * 4 + 1) * kConsThr + ctid],
+                            sh_o_hi[(s1 * 4 + 2) * kConsThr + ctid],
+                            sh_o_hi[(s1 * 4 + 3) * kConsThr + ctid]};
+                        attn_mma_bf16(tmp, a0, a1, a2, a3, v10, v11);
+                        sh_o_hi[(s1 * 4 + 0) * kConsThr + ctid] = tmp[0];
+                        sh_o_hi[(s1 * 4 + 1) * kConsThr + ctid] = tmp[1];
+                        sh_o_hi[(s1 * 4 + 2) * kConsThr + ctid] = tmp[2];
+                        sh_o_hi[(s1 * 4 + 3) * kConsThr + ctid] = tmp[3];
+                    }
                 }
                 if constexpr (kQInSmem) __syncwarp();
             }
@@ -416,30 +501,46 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
                 attn_quant_transpose_v_fp8<HD, true>(sh_kv + sv_sl * SE, sh_vm, sh_vq, sh_vs, vrows, ctid);
                 attn_bar(7, kConsThr);
                 if (svs + kRingStages < total_steps) attn_bar(4 + sv_sl, kTotalThr);
+                const int tid_p = static_cast<int>(threadIdx.x);
+                const int gid_p = (tid_p & 31) >> 2;
+                const int tlg_p = tid_p & 3;
+                uint8_t* sh_vq_p = dyn_smem + kRingStages * SE * sizeof(__nv_bfloat16) + kBlockN * HD;
+                float* sh_vs_p = reinterpret_cast<float*>(sh_vq_p + (kFp8Pv ? (HD * kBlockN) : 16)) + (HD * 3 + kBlockN * 3);
+                const int voff0 = gid_p * kBlockN + ((tlg_p ^ gid_p) << 2);
+                const int voff1 = gid_p * kBlockN + (((tlg_p + 4) ^ gid_p) << 2);
                 #pragma unroll
                 for (int dt = 0; dt < DT8; ++dt) {
-                    const int d = dt * 8 + gid;
                     float to[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     #pragma unroll
                     for (int kp = 0; kp < (kBlockN / 32); ++kp) {
-                        const uint32_t pl_a = kQInSmem ? sh_pp[(kp * 2 + 0) * kConsThr + ctid] : plo32[kp * 2];
-                        const uint32_t pl_b = kQInSmem ? sh_pp[(kp * 2 + 1) * kConsThr + ctid] : plo32[kp * 2 + 1];
-                        const uint32_t ph_a = kQInSmem ? sh_pp[(NT8 / 2 + kp * 2 + 0) * kConsThr + ctid] : phi32[kp * 2];
-                        const uint32_t ph_b = kQInSmem ? sh_pp[(NT8 / 2 + kp * 2 + 1) * kConsThr + ctid] : phi32[kp * 2 + 1];
+                        const uint32_t pl_a = kQInSmem ? sh_pp[(kp * 2 + 0) * kConsThr + tid_p] : plo32[kp * 2];
+                        const uint32_t pl_b = kQInSmem ? sh_pp[(kp * 2 + 1) * kConsThr + tid_p] : plo32[kp * 2 + 1];
+                        const uint32_t ph_a = kQInSmem ? sh_pp[(NT8 / 2 + kp * 2 + 0) * kConsThr + tid_p] : phi32[kp * 2];
+                        const uint32_t ph_b = kQInSmem ? sh_pp[(NT8 / 2 + kp * 2 + 1) * kConsThr + tid_p] : phi32[kp * 2 + 1];
                         uint16_t pl4[4], ph4[4];
                         pl4[0] = uint16_t(pl_a & 0xFFFFu); pl4[1] = uint16_t(pl_a >> 16);
                         pl4[2] = uint16_t(pl_b & 0xFFFFu); pl4[3] = uint16_t(pl_b >> 16);
                         ph4[0] = uint16_t(ph_a & 0xFFFFu); ph4[1] = uint16_t(ph_a >> 16);
                         ph4[2] = uint16_t(ph_b & 0xFFFFu); ph4[3] = uint16_t(ph_b >> 16);
                         uint32_t pa0, pa1, pa2, pa3;
-                        attn_pack_p_fp8(pa0, pa1, pa2, pa3, pl4, ph4, 0, gid, tlg);
-                        const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(sh_vq + d * kBlockN + (attn_swz(d, kp * 8 + tlg) << 2));
-                        const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(sh_vq + d * kBlockN + (attn_swz(d, kp * 8 + 4 + tlg) << 2));
+                        attn_pack_p_fp8(pa0, pa1, pa2, pa3, pl4, ph4, 0, gid_p, tlg_p);
+                        const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(sh_vq_p + voff0 + dt * (8 * kBlockN) + (kp << 5));
+                        const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(sh_vq_p + voff1 + dt * (8 * kBlockN) + (kp << 5));
                         attn_mma_fp8(to, pa0, pa1, pa2, pa3, vb0, vb1);
                     }
-                    const float vs0 = sh_vs[dt * 8 + tlg * 2], vs1 = sh_vs[dt * 8 + tlg * 2 + 1];
-                    o[dt][0] = fmaf(to[0], vs0, o[dt][0]); o[dt][1] = fmaf(to[1], vs1, o[dt][1]);
-                    o[dt][2] = fmaf(to[2], vs0, o[dt][2]); o[dt][3] = fmaf(to[3], vs1, o[dt][3]);
+                    const float vs0 = sh_vs_p[dt * 8 + tlg_p * 2], vs1 = sh_vs_p[dt * 8 + tlg_p * 2 + 1];
+                    if (dt < kORegs) {
+                        o[dt][0] = fmaf(to[0], vs0, o[dt][0]);
+                        o[dt][1] = fmaf(to[1], vs1, o[dt][1]);
+                        o[dt][2] = fmaf(to[2], vs0, o[dt][2]);
+                        o[dt][3] = fmaf(to[3], vs1, o[dt][3]);
+                    } else if constexpr (kOStateSmem > 0) {
+                        const int s_idx = dt - kORegs;
+                        sh_o_hi[(s_idx * 4 + 0) * kConsThr + tid_p] = fmaf(to[0], vs0, sh_o_hi[(s_idx * 4 + 0) * kConsThr + tid_p]);
+                        sh_o_hi[(s_idx * 4 + 1) * kConsThr + tid_p] = fmaf(to[1], vs1, sh_o_hi[(s_idx * 4 + 1) * kConsThr + tid_p]);
+                        sh_o_hi[(s_idx * 4 + 2) * kConsThr + tid_p] = fmaf(to[2], vs0, sh_o_hi[(s_idx * 4 + 2) * kConsThr + tid_p]);
+                        sh_o_hi[(s_idx * 4 + 3) * kConsThr + tid_p] = fmaf(to[3], vs1, sh_o_hi[(s_idx * 4 + 3) * kConsThr + tid_p]);
+                    }
                 }
                 psl *= kFp8InvMax;
                 psh *= kFp8InvMax;
@@ -458,7 +559,24 @@ __global__ __launch_bounds__(kTotalThr, 1) void sage_attn2_3stage_kernel(
         const int64_t q_rs_st = int64_t(n_qh) * HD;
         __nv_bfloat16* ob_st = out + int64_t(blockIdx.z) * q_len * q_rs_st;
         const int q_ho_st = static_cast<int>(blockIdx.y) * HD;
-        attn_store_out<HD>(ob_st, sh_kv, o, sh_vm, (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f,
+        float o_full[DT8][4];
+        #pragma unroll
+        for (int d = 0; d < kORegs; ++d) {
+            o_full[d][0] = o[d][0];
+            o_full[d][1] = o[d][1];
+            o_full[d][2] = o[d][2];
+            o_full[d][3] = o[d][3];
+        }
+        if constexpr (kOStateSmem > 0) {
+            #pragma unroll
+            for (int d = 0; d < kOStateSmem; ++d) {
+                o_full[kORegs + d][0] = sh_o_hi[(d * 4 + 0) * kConsThr + ctid];
+                o_full[kORegs + d][1] = sh_o_hi[(d * 4 + 1) * kConsThr + ctid];
+                o_full[kORegs + d][2] = sh_o_hi[(d * 4 + 2) * kConsThr + ctid];
+                o_full[kORegs + d][3] = sh_o_hi[(d * 4 + 3) * kConsThr + ctid];
+            }
+        }
+        attn_store_out<HD>(ob_st, sh_kv, o_full, sh_vm, (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f,
             (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f, (l_lo > 0.0f) ? 1.0f : 0.0f, (l_hi > 0.0f) ? 1.0f : 0.0f,
             num_tiles, out_al16, q0_st, q_len, wqr, qi_lo, qi_hi, act_lo, act_hi, gid, tlg, lane, q_rs_st, q_ho_st);
     }
@@ -489,7 +607,8 @@ inline size_t sage2_smem_bytes() {
     constexpr size_t vq = USE_FP8_PV ? (size_t(HD) * kBlockN) : 16ULL;
     constexpr size_t fl = size_t(HD * 3 + kBlockN * 3 + (USE_FP8_PV ? HD : 4)) * sizeof(float);
     constexpr size_t q_soa = (HD == 128) ? (size_t(HD / 32) * 4 * kConsThr * sizeof(uint32_t)) : 0ULL;
-    return (kv + ki + vq + fl + q_soa + 15ULL) & ~15ULL;
+    constexpr size_t o_hi = (HD == 128 && USE_FP8_PV) ? (size_t(4) * 4 * kConsThr * sizeof(float)) : 0ULL;
+    return (kv + ki + vq + fl + q_soa + o_hi + 15ULL) & ~15ULL;
 }
 
 }  // namespace

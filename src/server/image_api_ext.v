@@ -894,13 +894,17 @@ fn format_sdapi_sanitized_params_json(r &diffusion.ImageGenRequest, is_img2img b
 	return '{${base}}'
 }
 
-fn (mut h Handler) handle_sdapi_options(req http.Request) http.Response {
-	if req.method == .get {
-		cur_opts := get_image_runtime_options()
-		return image_json_resp(.ok, format_image_options_json(&cur_opts))
+fn (mut h Handler) handle_sdapi_options_get(req http.Request) http.Response {
+	if req.method != .get {
+		return image_err_resp(.method_not_allowed, 'GET required on /sdapi/v1/options', 'method_not_allowed')
 	}
+	cur_opts := get_image_runtime_options()
+	return image_json_resp(.ok, format_image_options_json(&cur_opts))
+}
+
+fn (mut h Handler) handle_sdapi_options_post(req http.Request) http.Response {
 	if req.method != .post {
-		return image_err_resp(.method_not_allowed, 'GET or POST required on /sdapi/v1/options', 'method_not_allowed')
+		return image_err_resp(.method_not_allowed, 'POST required on /sdapi/v1/options', 'method_not_allowed')
 	}
 	m := decode_json_object(req.data) or {
 		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')

@@ -73,6 +73,10 @@ async function reqRaw(path, method, body, signal) {
     if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
     }
+    const upperMethod = String(method || 'GET').toUpperCase();
+    if (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'PATCH' || upperMethod === 'DELETE') {
+        headers['X-ESV-Write'] = '1';
+    }
     return fetch(path, { method, headers, body, signal });
 }
 async function reqJson(path, method, body, signal) {
@@ -136,38 +140,457 @@ function fmtCtx(tokens) {
     }
     return fmtCompact(tokens) + ' ctx';
 }
+function fmtBytesExact(bytes) {
+    if (bytes === null || bytes === undefined) {
+        return 'n/a';
+    }
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) {
+        return 'n/a';
+    }
+    if (n >= 1073741824) {
+        return (n / 1073741824).toFixed(2) + ' GiB';
+    }
+    if (n >= 1048576) {
+        return (n / 1048576).toFixed(1) + ' MiB';
+    }
+    if (n >= 1024) {
+        return (n / 1024).toFixed(1) + ' KiB';
+    }
+    return String(Math.round(n)) + ' B';
+}
 function clampPct(val) {
     if (!Number.isFinite(val) || val < 0) {
         return 0;
     }
     return val > 100 ? 100 : val;
 }
-async function copyToClipboard(text) {
+function isNearBottom(node, thresholdPx) {
+    if (!node) {
+        return false;
+    }
+    const tol = thresholdPx === undefined ? 64 : thresholdPx;
+    return (node.scrollHeight - node.scrollTop - node.clientHeight) <= tol;
+}
+const ESV_SSE_MAX_ATTEMPTS = 8;
+const ESV_SSE_BASE_BACKOFF_MS = 1000;
+const ESV_SSE_MAX_BACKOFF_MS = 30000;
+const ESV_SSE_SNAPSHOT_INTERVAL_MS = 5000;
+const ESV_SSE_SETTLE_MS = 400;
+const ESV_SSE_MAX_SETTLE_MS = 1600;
+const ESV_SSE_KEEPALIVE_MS = 25000;
+const esvSseState = {
+    connected: false,
+    persistentStream: false,
+    usingFallback: false,
+    attempts: 0,
+    lastEventId: 0,
+    lastEpoch: -1,
+    abortCtrl: null,
+    reconnectTimer: 0,
+    edgeTimer: 0,
+    edgeFirstQueuedAt: 0,
+    edgeTopics: Object.create(null),
+    keepaliveTimer: 0,
+    lastKeepaliveAt: 0,
+    sawHello: false,
+};
+function esvIsSurfaceVisible(node) {
+    if (typeof document !== 'undefined' && document.hidden) {
+        return false;
+    }
+    if (!node || node.isConnected === false) {
+        return false;
+    }
+    let cur = node;
+    while (cur) {
+        if (cur.hidden === true) {
+            return false;
+        }
+        if (cur.style && cur.style.display === 'none') {
+            return false;
+        }
+        if (cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('tab-panel') && !cur.classList.contains('active')) {
+            return false;
+        }
+        cur = cur.parentElement || cur.parentNode || null;
+    }
+    return true;
+}
+function esvFlushEdgeRefresh() {
+    if (esvSseState.edgeTimer !== 0) {
+        clearTimeout(esvSseState.edgeTimer);
+        esvSseState.edgeTimer = 0;
+    }
+    esvSseState.edgeFirstQueuedAt = 0;
+    const topics = Object.keys(esvSseState.edgeTopics || {});
+    esvSseState.edgeTopics = Object.create(null);
+    if (topics.length === 0 || (typeof document !== 'undefined' && document.hidden) || paused) {
+        return { flushed: 0, topics: [] };
+    }
+    let needPoll = false;
+    let needTrace = false;
+    let needIndex = false;
+    for (let i = 0; i < topics.length; i++) {
+        const t = topics[i];
+        if (t === 'trace')
+            needTrace = true;
+        else if (t === 'index')
+            needIndex = true;
+        else
+            needPoll = true;
+    }
+    if (needTrace) {
+        const autoCb = document.getElementById('trace_tm_autopoll');
+        const tracePanel = document.getElementById('trace_tm_panel');
+        if (autoCb && autoCb.checked && esvIsSurfaceVisible(tracePanel)) {
+            requestTraceTmRefresh();
+        }
+    }
+    if (needIndex) {
+        void loadModels();
+        void loadKnobs();
+    }
+    if (needPoll) {
+        const activeSurface = (typeof document.querySelector === 'function')
+            ? document.querySelector('.tab-panel.active')
+            : undefined;
+        if (activeSurface === undefined || esvIsSurfaceVisible(activeSurface)) {
+            void pollAll();
+        }
+    }
+    return { flushed: topics.length, topics, needPoll, needTrace, needIndex };
+}
+function esvScheduleEdgeRefresh(topic, delayMs) {
+    const key = String(topic || 'status');
+    if (!esvSseState.edgeTopics) {
+        esvSseState.edgeTopics = Object.create(null);
+    }
+    const nowMs = Date.now();
+    if (!esvSseState.edgeFirstQueuedAt) {
+        esvSseState.edgeFirstQueuedAt = nowMs;
+    }
+    esvSseState.edgeTopics[key] = true;
+    if (esvSseState.edgeTimer !== 0) {
+        clearTimeout(esvSseState.edgeTimer);
+        esvSseState.edgeTimer = 0;
+    }
+    const baseWait = (delayMs !== undefined && Number.isFinite(delayMs) && delayMs >= 0) ? delayMs : ESV_SSE_SETTLE_MS;
+    const elapsed = Math.max(0, nowMs - esvSseState.edgeFirstQueuedAt);
+    const remaining = Math.max(0, ESV_SSE_MAX_SETTLE_MS - elapsed);
+    if (remaining === 0) {
+        esvFlushEdgeRefresh();
+        return;
+    }
+    const waitMs = Math.min(baseWait, remaining);
+    esvSseState.edgeTimer = setTimeout(() => {
+        esvFlushEdgeRefresh();
+    }, waitMs);
+}
+function esvSyncKeepaliveTimer() {
+    if (esvSseState.keepaliveTimer !== 0) {
+        clearInterval(esvSseState.keepaliveTimer);
+        esvSseState.keepaliveTimer = 0;
+    }
+    if (esvSseState.connected && esvSseState.persistentStream && !paused && !(typeof document !== 'undefined' && document.hidden)) {
+        esvSseState.keepaliveTimer = setInterval(() => {
+            if (paused || (typeof document !== 'undefined' && document.hidden) || !esvSseState.connected || !esvSseState.persistentStream) {
+                esvSyncKeepaliveTimer();
+                return;
+            }
+            const activeSurface = (typeof document.querySelector === 'function')
+                ? document.querySelector('.tab-panel.active')
+                : undefined;
+            if (activeSurface !== undefined && !esvIsSurfaceVisible(activeSurface)) {
+                return;
+            }
+            esvSseState.lastKeepaliveAt = Date.now();
+        }, ESV_SSE_KEEPALIVE_MS);
+    }
+}
+function esvShouldRunPeriodicPoll(state, isPaused, isHidden) {
+    if (isPaused || isHidden) {
+        return false;
+    }
+    return !(state && state.connected && state.persistentStream);
+}
+function esvComputeSseBackoffMs(attemptIdx, randVal) {
+    const exp = Math.min(ESV_SSE_MAX_BACKOFF_MS, ESV_SSE_BASE_BACKOFF_MS * Math.pow(2, Math.max(0, attemptIdx)));
+    const r = (randVal !== undefined && Number.isFinite(randVal)) ? Math.max(0, Math.min(1, randVal)) : Math.random();
+    const jitter = Math.floor(exp * 0.25 * r);
+    return Math.min(ESV_SSE_MAX_BACKOFF_MS, exp + jitter);
+}
+function esvBuildSseHeaders(keyVal, lastEventId) {
+    const headers = { 'Accept': 'text/event-stream' };
+    if (keyVal && String(keyVal).trim().length > 0) {
+        headers['Authorization'] = 'Bearer ' + String(keyVal).trim();
+    }
+    if (Number.isFinite(Number(lastEventId)) && Number(lastEventId) > 0) {
+        headers['Last-Event-ID'] = String(Math.floor(Number(lastEventId)));
+    }
+    return headers;
+}
+function esvParseSseChunk(buffer, onEvent) {
+    const normalized = String(buffer || '').replace(/\r\n/g, '\n');
+    const parts = normalized.split('\n\n');
+    const rest = parts.pop() || '';
+    for (let i = 0; i < parts.length; i++) {
+        const block = parts[i];
+        if (!block)
+            continue;
+        let evId = -1;
+        let evName = 'message';
+        const dataLines = [];
+        const lines = block.split('\n');
+        for (let j = 0; j < lines.length; j++) {
+            const line = lines[j];
+            if (!line || line.charAt(0) === ':')
+                continue;
+            const colon = line.indexOf(':');
+            const field = colon >= 0 ? line.slice(0, colon) : line;
+            let val = colon >= 0 ? line.slice(colon + 1) : '';
+            if (val.charAt(0) === ' ')
+                val = val.slice(1);
+            if (field === 'id') {
+                const parsedId = Number(val);
+                if (Number.isFinite(parsedId) && parsedId >= 0)
+                    evId = Math.floor(parsedId);
+            }
+            else if (field === 'event') {
+                evName = val || 'message';
+            }
+            else if (field === 'data') {
+                dataLines.push(val);
+            }
+        }
+        if (dataLines.length > 0) {
+            onEvent({ id: evId, event: evName, data: dataLines.join('\n') });
+        }
+    }
+    return rest;
+}
+function esvSyncFallbackPoller() {
+    if (timer !== 0) {
+        clearInterval(timer);
+        timer = 0;
+    }
+    if (typeof esvSyncKeepaliveTimer === 'function') {
+        esvSyncKeepaliveTimer();
+    }
+    if (esvShouldRunPeriodicPoll(esvSseState, paused, document.hidden)) {
+        timer = setInterval(() => {
+            const activeSurface = (typeof document.querySelector === 'function')
+                ? document.querySelector('.tab-panel.active')
+                : undefined;
+            if (activeSurface !== undefined && typeof esvIsSurfaceVisible === 'function' && !esvIsSurfaceVisible(activeSurface)) {
+                return;
+            }
+            pollAll();
+        }, POLL_MS);
+    }
+}
+function esvStopSseStream() {
+    if (esvSseState.reconnectTimer !== 0) {
+        clearTimeout(esvSseState.reconnectTimer);
+        esvSseState.reconnectTimer = 0;
+    }
+    if (esvSseState.edgeTimer !== 0) {
+        clearTimeout(esvSseState.edgeTimer);
+        esvSseState.edgeTimer = 0;
+    }
+    esvSseState.edgeFirstQueuedAt = 0;
+    esvSseState.edgeTopics = Object.create(null);
+    if (esvSseState.keepaliveTimer !== 0) {
+        clearInterval(esvSseState.keepaliveTimer);
+        esvSseState.keepaliveTimer = 0;
+    }
+    esvSseState.lastKeepaliveAt = 0;
+    if (esvSseState.abortCtrl !== null) {
+        const ac = esvSseState.abortCtrl;
+        esvSseState.abortCtrl = null;
+        try { ac.abort(); } catch (_e) { }
+    }
+    esvSseState.connected = false;
+    esvSseState.persistentStream = false;
+}
+function esvDispatchSseEvent(ev) {
+    if (!ev)
+        return;
+    if (ev.id > esvSseState.lastEventId) {
+        esvSseState.lastEventId = ev.id;
+    }
+    let payload = {};
+    try {
+        payload = JSON.parse(ev.data || '{}') || {};
+    }
+    catch (_e) {
+        payload = {};
+    }
+    if (ev.event === 'hello') {
+        const firstHello = esvSseState.lastEpoch < 0;
+        const nextEpoch = Number.isFinite(Number(payload.epoch)) ? Number(payload.epoch) : esvSseState.lastEpoch;
+        const epochChanged = nextEpoch !== esvSseState.lastEpoch;
+        esvSseState.sawHello = true;
+        esvSseState.attempts = 0;
+        esvSseState.usingFallback = false;
+        esvSseState.lastEpoch = nextEpoch;
+        esvSyncKeepaliveTimer();
+        if (firstHello || epochChanged || lastOkAt === 0) {
+            void pollAll();
+        }
+        return;
+    }
+    if (ev.event === 'index') {
+        esvScheduleEdgeRefresh('index', ESV_SSE_SETTLE_MS);
+        return;
+    }
+    if (ev.event === 'degraded') {
+        const reason = typeof payload.reason === 'string' ? payload.reason.slice(0, 64) : 'degraded';
+        logLine('events stream degraded: ' + reason);
+        void pollAll();
+        return;
+    }
+    if (ev.event === 'changed') {
+        const topic = typeof payload.topic === 'string' ? payload.topic : '';
+        esvScheduleEdgeRefresh(topic === 'trace' ? 'trace' : 'status', ESV_SSE_SETTLE_MS);
+    }
+}
+function esvScheduleSseReconnect(wasCleanSnapshot) {
+    if (esvSseState.reconnectTimer !== 0) {
+        clearTimeout(esvSseState.reconnectTimer);
+        esvSseState.reconnectTimer = 0;
+    }
+    if (document.hidden || paused) {
+        esvSyncFallbackPoller();
+        return;
+    }
+    if (wasCleanSnapshot) {
+        esvSyncFallbackPoller();
+        const waitMs = Math.max(POLL_MS, ESV_SSE_SNAPSHOT_INTERVAL_MS);
+        esvSseState.reconnectTimer = window.setTimeout(() => {
+            esvSseState.reconnectTimer = 0;
+            void esvConnectSseStream();
+        }, waitMs);
+        return;
+    }
+    esvSseState.attempts++;
+    if (esvSseState.attempts >= ESV_SSE_MAX_ATTEMPTS) {
+        esvSseState.connected = false;
+        esvSseState.usingFallback = true;
+        esvSyncFallbackPoller();
+        logLine('events SSE reached max attempts (' + String(ESV_SSE_MAX_ATTEMPTS) + '); using REST poll fallback');
+        return;
+    }
+    const delayMs = esvComputeSseBackoffMs(esvSseState.attempts - 1);
+    esvSseState.reconnectTimer = window.setTimeout(() => {
+        esvSseState.reconnectTimer = 0;
+        void esvConnectSseStream();
+    }, delayMs);
+}
+async function esvConnectSseStream() {
+    if (document.hidden || paused || esvSseState.abortCtrl !== null) {
+        return;
+    }
+    const ctrl = new AbortController();
+    esvSseState.abortCtrl = ctrl;
+    esvSseState.sawHello = false;
+    try {
+        const resp = await fetch('/api/events', {
+            method: 'GET',
+            headers: esvBuildSseHeaders(apiKey(), esvSseState.lastEventId),
+            signal: ctrl.signal,
+        });
+        const ct = resp.headers && typeof resp.headers.get === 'function' ? String(resp.headers.get('content-type') || '') : '';
+        if (!resp.ok || !ct.toLowerCase().includes('text/event-stream')) {
+            throw new Error('HTTP ' + String(resp.status));
+        }
+        esvSseState.connected = true;
+        esvSseState.persistentStream = false;
+        esvSseState.usingFallback = false;
+        esvSyncFallbackPoller();
+        let buf = '';
+        if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            while (true) {
+                const chunk = await reader.read();
+                if (chunk.done)
+                    break;
+                buf += decoder.decode(chunk.value, { stream: true });
+                buf = esvParseSseChunk(buf, esvDispatchSseEvent);
+            }
+            buf += decoder.decode();
+            esvParseSseChunk(buf, esvDispatchSseEvent);
+        }
+        else {
+            const fullText = await resp.text();
+            esvParseSseChunk(fullText, esvDispatchSseEvent);
+        }
+        if (esvSseState.abortCtrl === ctrl) {
+            esvSseState.abortCtrl = null;
+            esvSseState.connected = false;
+            esvSseState.persistentStream = false;
+            esvScheduleSseReconnect(esvSseState.sawHello);
+        }
+    }
+    catch (err) {
+        if (esvSseState.abortCtrl === ctrl) {
+            esvSseState.abortCtrl = null;
+            esvSseState.connected = false;
+            esvSseState.persistentStream = false;
+            esvSyncFallbackPoller();
+            if (!(err && err.name === 'AbortError')) {
+                esvScheduleSseReconnect(false);
+            }
+        }
+    }
+}
+let statusClockTimer = 0;
+function esvFormatLeafPath(rawPath) {
+    const clean = String(rawPath || '').trim();
+    if (!clean)
+        return '';
+    return '\u200E' + clean + '\u200E';
+}
+async function copyToClipboardWithStatus(text) {
+    let denied = false;
+    let hadApi = false;
     try {
         if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            hadApi = true;
             await navigator.clipboard.writeText(text);
-            return true;
+            return { ok: true, method: 'clipboard', reason: '' };
         }
     }
     catch (_e) {
-        // fall through to execCommand fallback (non-HTTPS LAN origins)
+        denied = true;
     }
     try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        ta.style.top = '0';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        const ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-        return ok;
+        if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+            hadApi = true;
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            ta.style.top = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            const ok = !!document.execCommand('copy');
+            document.body.removeChild(ta);
+            if (ok)
+                return { ok: true, method: 'execCommand', reason: '' };
+            return { ok: false, method: 'execCommand', reason: 'exec_command_rejected' };
+        }
     }
     catch (_e) {
-        return false;
+        denied = true;
     }
+    return { ok: false, method: 'none', reason: denied ? 'clipboard_denied' : (hadApi ? 'copy_rejected' : 'clipboard_unavailable') };
+}
+async function copyToClipboard(text) {
+    const res = await copyToClipboardWithStatus(text);
+    return !!res.ok;
 }
 function flashButtonLabel(btn, tempLabel, origLabel) {
     btn.textContent = tempLabel;
@@ -222,12 +645,48 @@ function readLayoutMode() {
     }
     return 'auto';
 }
+function esvEnsureOverlayRoot() {
+    let root = document.getElementById('esv_overlay_root');
+    if (!root) {
+        root = document.createElement('div');
+        root.id = 'esv_overlay_root';
+        root.setAttribute('aria-live', 'polite');
+        document.body.appendChild(root);
+    }
+    return root;
+}
+function esvPortalOverlay(node) {
+    if (!node || !node.parentNode)
+        return node;
+    const root = esvEnsureOverlayRoot();
+    if (node.parentNode !== root)
+        root.appendChild(node);
+    return node;
+}
+function esvMountAllOverlaysToRoot() {
+    const ids = [
+        'img_lightbox',
+        'img_pose_modal',
+        'img_ab_modal',
+        'img_shortcuts_modal',
+        'img_ac_popup',
+        'img_layer_modal',
+        'img_ref_preview_modal',
+        'img_agent_preview_overlay',
+        'trace_tm_tooltip',
+    ];
+    for (let i = 0; i < ids.length; i++) {
+        const elNode = document.getElementById(ids[i]);
+        if (elNode)
+            esvPortalOverlay(elNode);
+    }
+}
 function applyLayoutMode(mode, persist) {
     document.body.classList.toggle('layout-edge', mode === 'edge');
     document.body.classList.toggle('layout-standard', mode === 'standard');
     const btn = document.getElementById('layout_mode_btn');
     if (btn !== null) {
-        const label = mode === 'edge' ? 'Layout: Edge 32:9'
+        const label = mode === 'edge' ? 'Layout: Cockpit'
             : mode === 'standard' ? 'Layout: Standard'
                 : 'Layout: Auto';
         btn.textContent = label;
@@ -263,6 +722,9 @@ function switchTab(tabName) {
     document.querySelectorAll('.tab-panel').forEach((panel) => {
         panel.classList.toggle('active', panel.id === 'tab-' + target);
     });
+    if (typeof traceTmReschedulePoll === 'function') {
+        traceTmReschedulePoll();
+    }
     try {
         sessionStorage.setItem('esv_tab', target);
     }
@@ -449,24 +911,52 @@ function updateOverview() {
     el('tier_l1_detail').textContent = String(radixCached) + ' radix cached · ' + String(kvFree) + ' free';
     // L2 System RAM Cache
     const ramPages = (_29 = (_28 = (_27 = st.prefix_ram_pages) !== null && _27 !== void 0 ? _27 : b.prefix_ram_pages) !== null && _28 !== void 0 ? _28 : m['es_prefix_ram_pages']) !== null && _29 !== void 0 ? _29 : 0;
-    const sysKvMb = (_30 = st.sysmem_kv_mb) !== null && _30 !== void 0 ? _30 : Number((_31 = loadedVals['sysmem_kv_mb']) !== null && _31 !== void 0 ? _31 : 0);
-    const sysRecMb = (_32 = st.sysmem_recurrent_mb) !== null && _32 !== void 0 ? _32 : Number((_33 = loadedVals['sysmem_recurrent_mb']) !== null && _33 !== void 0 ? _33 : 0);
-    const l2Pct = kvTotal > 0 && ramPages > 0 ? clampPct((ramPages / kvTotal) * 100) : (ramPages > 0 ? 15 : 0);
+    const rawSysKvMb = (_30 = st.sysmem_kv_mb) !== null && _30 !== void 0 ? _30 : (loadedVals['sysmem_kv_mb'] !== undefined ? Number(loadedVals['sysmem_kv_mb']) : null);
+    const rawSysRecMb = (_32 = st.sysmem_recurrent_mb) !== null && _32 !== void 0 ? _32 : (loadedVals['sysmem_recurrent_mb'] !== undefined ? Number(loadedVals['sysmem_recurrent_mb']) : null);
+    const sysKvMb = rawSysKvMb !== null && Number.isFinite(Number(rawSysKvMb)) ? Number(rawSysKvMb) : null;
+    const sysRecMb = rawSysRecMb !== null && Number.isFinite(Number(rawSysRecMb)) ? Number(rawSysRecMb) : null;
+    const l2Pct = kvTotal > 0 && ramPages > 0 ? clampPct((ramPages / kvTotal) * 100) : 0;
     el('tier_l2_pct').textContent = String(ramPages) + ' pages';
     el('tier_l2_bar').style.width = l2Pct.toFixed(1) + '%';
-    el('tier_l2_budget').textContent = 'KV ' + String(sysKvMb) + ' MiB · GDN ' + String(sysRecMb) + ' MiB';
+    el('tier_l2_budget').textContent = 'KV ' + (sysKvMb !== null ? String(sysKvMb) + ' MiB' : 'n/a') + ' · GDN ' + (sysRecMb !== null ? String(sysRecMb) + ' MiB' : 'n/a');
     el('tier_l2_hits').textContent = fmtCompact(ramHits) + ' hits';
     // L3 NVMe DiskTier
     const diskPages = (_36 = (_35 = (_34 = st.prefix_disk_pages) !== null && _34 !== void 0 ? _34 : b.prefix_disk_pages) !== null && _35 !== void 0 ? _35 : m['es_prefix_disk_pages']) !== null && _36 !== void 0 ? _36 : 0;
-    const diskBytes = (_38 = (_37 = st.disk_tier_bytes) !== null && _37 !== void 0 ? _37 : m['es_disk_tier_bytes']) !== null && _38 !== void 0 ? _38 : 0;
+    const rawDiskBytes = (_38 = (_37 = st.disk_tier_bytes) !== null && _37 !== void 0 ? _37 : b.disk_tier_bytes) !== null && _38 !== void 0 ? _38 : m['es_disk_tier_bytes'];
+    const diskBytesKnown = rawDiskBytes !== null && rawDiskBytes !== undefined && Number.isFinite(Number(rawDiskBytes)) && Number(rawDiskBytes) >= 0;
+    const diskBytes = diskBytesKnown ? Number(rawDiskBytes) : 0;
     const diskMbUsed = diskBytes / (1024 * 1024);
-    const diskBudgetMb = (_39 = st.disk_cache_mb) !== null && _39 !== void 0 ? _39 : Number((_40 = loadedVals['disk_cache_mb']) !== null && _40 !== void 0 ? _40 : 0);
-    const l3Pct = diskBudgetMb > 0 ? clampPct((diskMbUsed / diskBudgetMb) * 100) : (diskBytes > 0 ? 10 : 0);
-    el('tier_l3_pct').textContent = diskBudgetMb > 0 ? l3Pct.toFixed(1) + '%' : diskMbUsed.toFixed(1) + ' MiB';
+    const rawDiskBudgetMb = (_39 = st.disk_cache_mb) !== null && _39 !== void 0 ? _39 : (loadedVals['disk_cache_mb'] !== undefined ? Number(loadedVals['disk_cache_mb']) : null);
+    const diskBudgetMb = rawDiskBudgetMb !== null && Number.isFinite(Number(rawDiskBudgetMb)) ? Number(rawDiskBudgetMb) : null;
+    const l3Pct = diskBudgetMb !== null && diskBudgetMb > 0 && diskBytesKnown ? clampPct((diskMbUsed / diskBudgetMb) * 100) : 0;
+    el('tier_l3_pct').textContent = diskBudgetMb !== null && diskBudgetMb > 0 && diskBytesKnown ? l3Pct.toFixed(1) + '%' : fmtBytesExact(diskBytesKnown ? diskBytes : null);
     el('tier_l3_bar').style.width = l3Pct.toFixed(1) + '%';
     el('tier_l3_budget').textContent =
-        diskMbUsed.toFixed(1) + ' MiB / ' + String(diskBudgetMb) + ' MiB · ' + String(diskPages) + ' pages';
+        fmtBytesExact(diskBytesKnown ? diskBytes : null) + ' / ' + (diskBudgetMb !== null ? String(diskBudgetMb) + ' MiB' : 'n/a') + ' · ' + String(diskPages) + ' pages';
     el('tier_l3_hits').textContent = fmtCompact(diskHits) + ' hits';
+    // Honest 4-line KV byte accounting: hot/working/resident_index/host/disk/dropped/encrypted (n/a when absent)
+    const rawVramKvBytes = st.kv_vram_bytes !== undefined ? st.kv_vram_bytes : m['es_kv_vram_bytes'];
+    const rawResIdxBytes = st.radix_index_bytes !== undefined ? st.radix_index_bytes : m['es_radix_index_bytes'];
+    const rawDropped = st.dropped_tokens !== undefined ? st.dropped_tokens : (b.dropped_tokens !== undefined ? b.dropped_tokens : m['es_kv_evictions_total']);
+    const rawEnc = st.kv_encrypted !== undefined ? st.kv_encrypted : (st.disk_encrypted !== undefined ? st.disk_encrypted : m['es_kv_encrypted']);
+    const encTxt = rawEnc === undefined || rawEnc === null ? 'n/a' : ((rawEnc === true || rawEnc === 1 || rawEnc === 'true') ? 'yes' : 'no');
+    const acct1 = document.getElementById('tier_acct_l1');
+    const acct2 = document.getElementById('tier_acct_l2');
+    const acct3 = document.getElementById('tier_acct_l3');
+    const acct4 = document.getElementById('tier_acct_l4');
+    if (acct1 !== null) {
+        acct1.textContent = 'hot: ' + fmtBytesExact(rawVramKvBytes) + ' · working: ' + String(kvUsed) + '/' + (kvTotal > 0 ? String(kvTotal) : 'n/a') + 'p (' + String(kvFree) + ' free)';
+    }
+    if (acct2 !== null) {
+        acct2.textContent = 'resident_index: ' + String(radixCached) + 'p (' + fmtBytesExact(rawResIdxBytes) + ') · host: ' + String(ramPages) + 'p (KV ' + (sysKvMb !== null ? String(sysKvMb) : 'n/a') + ' / GDN ' + (sysRecMb !== null ? String(sysRecMb) : 'n/a') + ' MiB)';
+    }
+    if (acct3 !== null) {
+        acct3.textContent = 'disk: ' + fmtBytesExact(diskBytesKnown ? diskBytes : null) + ' / ' + (diskBudgetMb !== null ? String(diskBudgetMb) + ' MiB' : 'n/a') + ' (' + String(diskPages) + 'p)';
+    }
+    if (acct4 !== null) {
+        const dropTxt = (rawDropped !== null && rawDropped !== undefined && Number.isFinite(Number(rawDropped))) ? String(rawDropped) : 'n/a';
+        acct4.textContent = 'dropped: ' + dropTxt + ' · encrypted: ' + encTxt;
+    }
     // Render sparklines
     renderSparkline('sp_dec_svg', 'sp_dec_val', 'sp_dec_min', 'sp_dec_max', sparkDecode, '#38bdf8', '', 1);
     renderSparkline('sp_slot_svg', 'sp_slot_val', 'sp_slot_min', 'sp_slot_max', sparkSlots, '#10b981', '', 0);
@@ -1143,12 +1633,22 @@ function showPollStatus() {
     const ageMs = Date.now() - lastOkAt;
     const ago = Math.round(ageMs / 1000);
     const stale = ageMs > staleThreshMs;
-    span.textContent = ago + 's ago' + (stale ? ' — STALE' : '');
-    span.className = stale ? 'meta mono stale_amber' : 'meta mono';
+    const kaActive = esvSseState.connected && esvSseState.persistentStream && esvSseState.lastKeepaliveAt > 0;
+    const kaAgeMs = kaActive ? Math.max(0, Date.now() - esvSseState.lastKeepaliveAt) : 0;
+    const kaAgeSec = Math.round(kaAgeMs / 1000);
+    const kaMaxMs = ESV_SSE_KEEPALIVE_MS * 2;
+    const kaStale = kaActive && kaAgeMs > kaMaxMs;
+    const kaSuffix = kaActive ? (' · sse ka ' + String(kaAgeSec) + 's' + (kaStale ? ' — KA STALE' : '')) : '';
+    span.textContent = ago + 's ago' + (stale ? ' — STALE' : '') + kaSuffix;
+    span.className = (stale || kaStale) ? 'meta mono stale_amber' : 'meta mono';
     if (staleBanner !== null) {
         if (stale) {
             staleBanner.style.display = 'block';
             staleBanner.textContent = 'STALE SERVER ALARM: last successful telemetry poll was ' + String(ago) + 's ago (>' + String(staleThreshSec) + 's). Server may be stalled or overloaded.';
+        }
+        else if (kaStale) {
+            staleBanner.style.display = 'block';
+            staleBanner.textContent = 'STALE SERVER ALARM: SSE keepalive overdue (' + String(kaAgeSec) + 's > ' + String(Math.round(kaMaxMs / 1000)) + 's).';
         }
         else {
             staleBanner.style.display = 'none';
@@ -1812,15 +2312,18 @@ async function loadTelemetry() {
 // ---------- Overview: One-Click Coding Agent Connect ----------
 let activeConnectAgent = 'claude';
 let connectRevealKey = false;
+function shellQuote(v) {
+    return "'" + String(v).replace(/'/g, "'\\''") + "'";
+}
 function buildConnectSnippet(agent, unmask) {
     const origin = window.location.origin;
     const model = (lastStatus !== null && lastStatus.served_name) ? String(lastStatus.served_name) : servedModelName;
     const rawKey = apiKey();
     const key = rawKey.length > 0 ? ((unmask || connectRevealKey) ? rawKey : '********') : 'esv-local';
     if (agent === 'codex') {
-        return 'export OPENAI_BASE_URL="' + origin + '/v1"\n'
-            + 'export OPENAI_API_KEY="' + key + '"\n'
-            + 'codex --model "' + model + '"';
+        return 'export OPENAI_BASE_URL=' + shellQuote(origin + '/v1') + '\n'
+            + 'export OPENAI_API_KEY=' + shellQuote(key) + '\n'
+            + 'codex --model ' + shellQuote(model);
     }
     if (agent === 'opencode') {
         const cfg = {
@@ -1849,10 +2352,10 @@ function buildConnectSnippet(agent, unmask) {
             + 'Model ID:     ' + model;
     }
     // default: claude
-    return 'export ANTHROPIC_BASE_URL="' + origin + '"\n'
-        + 'export ANTHROPIC_API_KEY="' + key + '"\n'
-        + 'export ANTHROPIC_MODEL="' + model + '"\n'
-        + 'claude --model "' + model + '"';
+    return 'export ANTHROPIC_BASE_URL=' + shellQuote(origin) + '\n'
+        + 'export ANTHROPIC_API_KEY=' + shellQuote(key) + '\n'
+        + 'export ANTHROPIC_MODEL=' + shellQuote(model) + '\n'
+        + 'claude --model ' + shellQuote(model);
 }
 function renderConnectPanel() {
     const pre = document.getElementById('connect_snippet');
@@ -1862,7 +2365,9 @@ function renderConnectPanel() {
     }
     const model = (lastStatus !== null && lastStatus.served_name) ? String(lastStatus.served_name) : servedModelName;
     if (target !== null) {
-        target.textContent = window.location.origin + ' · ' + model;
+        const rawTarget = window.location.origin + ' · ' + model;
+        target.textContent = esvFormatLeafPath(rawTarget);
+        target.title = rawTarget;
     }
     pre.textContent = buildConnectSnippet(activeConnectAgent);
 }
@@ -1902,18 +2407,18 @@ async function pollAll() {
     }
 }
 function reschedule() {
-    if (timer !== 0) {
-        clearInterval(timer);
-        timer = 0;
-    }
+    esvStopSseStream();
     const sel = el('interval').value;
     paused = sel === 'off';
     if (!paused) {
         POLL_MS = Number(sel);
-        timer = setInterval(() => {
-            pollAll();
-        }, POLL_MS);
+        esvSseState.attempts = 0;
+        esvSseState.usingFallback = false;
+        if (!document.hidden) {
+            void esvConnectSseStream();
+        }
     }
+    esvSyncFallbackPoller();
     showPollStatus();
 }
 async function runQuickBench() {
@@ -2278,6 +2783,10 @@ function estimateTextTokens(text) {
 function updateContextFillBar() {
     var _a, _b, _c, _f, _g, _h, _j;
     const bar = document.getElementById('chat_ctx_bar');
+    const segKv = document.getElementById('chat_ctx_seg_kv');
+    const segOut = document.getElementById('chat_ctx_seg_out');
+    const ringArc = document.getElementById('chat_ctx_ring_arc');
+    const wrap = document.getElementById('chat_ctx_wrap');
     const lbl = document.getElementById('chat_ctx_label');
     if (bar === null || lbl === null) {
         return;
@@ -2285,13 +2794,19 @@ function updateContextFillBar() {
     const maxSeq = lastStatus !== null && typeof lastStatus.max_seq_len === 'number' && lastStatus.max_seq_len > 0
         ? lastStatus.max_seq_len
         : Number((_a = loadedVals['max_seq_len']) !== null && _a !== void 0 ? _a : 0);
-    // Prefer latest actual usage from SSE, plus estimate for any turns after it
-    let usedToks = 0;
+    let promptToks = 0;
+    let kvToks = 0;
+    let outToks = 0;
     let usageIdx = -1;
     for (let i = chatHistory.length - 1; i >= 0; i--) {
         const t = chatHistory[i];
-        if (t.role === 'assistant' && (((_b = t.promptTokens) !== null && _b !== void 0 ? _b : 0) > 0 || ((_c = t.completionTokens) !== null && _c !== void 0 ? _c : 0) > 0)) {
-            usedToks = ((_f = t.promptTokens) !== null && _f !== void 0 ? _f : 0) + ((_g = t.completionTokens) !== null && _g !== void 0 ? _g : 0);
+        const pt = Number((_b = t.promptTokens) !== null && _b !== void 0 ? _b : 0);
+        const ct = Number((_c = t.completionTokens) !== null && _c !== void 0 ? _c : 0);
+        if (t.role === 'assistant' && (pt > 0 || ct > 0)) {
+            const cached = Number(t.cachedTokens || 0);
+            kvToks = cached > 0 ? Math.min(pt, cached) : 0;
+            promptToks = Math.max(0, pt - kvToks);
+            outToks = Math.max(0, ct);
             usageIdx = i;
             break;
         }
@@ -2299,34 +2814,69 @@ function updateContextFillBar() {
     if (usageIdx < 0) {
         const sysEl = document.getElementById('chat_system');
         if (sysEl !== null) {
-            usedToks += estimateTextTokens(sysEl.value.trim());
+            promptToks += estimateTextTokens(sysEl.value.trim());
         }
         for (const t of chatHistory) {
-            usedToks += estimateTextTokens(t.text) + estimateTextTokens((_h = t.reasoning) !== null && _h !== void 0 ? _h : '') + 4;
+            promptToks += estimateTextTokens(t.text) + 4;
+            kvToks += estimateTextTokens((_h = t.reasoning) !== null && _h !== void 0 ? _h : '');
             if (t.images !== undefined) {
-                usedToks += t.images.length * 256;
+                promptToks += t.images.length * 256;
             }
         }
     }
     else {
         for (let i = usageIdx + 1; i < chatHistory.length; i++) {
             const t = chatHistory[i];
-            usedToks += estimateTextTokens(t.text) + estimateTextTokens((_j = t.reasoning) !== null && _j !== void 0 ? _j : '') + 4;
+            promptToks += estimateTextTokens(t.text) + 4;
+            kvToks += estimateTextTokens((_j = t.reasoning) !== null && _j !== void 0 ? _j : '');
             if (t.images !== undefined) {
-                usedToks += t.images.length * 256;
+                promptToks += t.images.length * 256;
             }
         }
     }
+    const usedToks = promptToks + kvToks + outToks;
+    const srcTag = usageIdx >= 0 ? 'live usage' : 'est';
+    const ringCirc = 56.55;
     if (maxSeq > 0) {
         const pct = clampPct((usedToks / maxSeq) * 100);
-        bar.style.width = pct.toFixed(1) + '%';
-        bar.className = 'ctx-fill' + (pct >= 90 ? ' bad' : (pct >= 75 ? ' warn' : ''));
+        const pPct = clampPct((promptToks / maxSeq) * 100);
+        const kPct = Math.min(Math.max(0, pct - pPct), clampPct((kvToks / maxSeq) * 100));
+        const oPct = Math.min(Math.max(0, pct - pPct - kPct), clampPct((outToks / maxSeq) * 100));
+        const sev = pct >= 90 ? ' bad' : (pct >= 75 ? ' warn' : '');
+        bar.style.width = pPct.toFixed(1) + '%';
+        bar.className = 'ctx-fill' + sev;
+        if (segKv !== null) {
+            segKv.style.width = kPct.toFixed(1) + '%';
+        }
+        if (segOut !== null) {
+            segOut.style.width = oPct.toFixed(1) + '%';
+        }
+        if (ringArc !== null) {
+            ringArc.setAttribute('stroke-dashoffset', (ringCirc * (1 - pct / 100)).toFixed(2));
+            ringArc.setAttribute('class', 'ctx-ring-arc' + sev);
+        }
         lbl.textContent = fmtCompact(usedToks) + ' / ' + fmtCompact(maxSeq) + ' tok (' + pct.toFixed(0) + '%)';
+        if (wrap !== null) {
+            wrap.title = 'Context (' + srcTag + '): uncached=' + String(promptToks) + ' · cached=' + String(kvToks) + ' · out=' + String(outToks) + ' · max=' + String(maxSeq);
+        }
     }
     else {
-        bar.style.width = usedToks > 0 ? '8%' : '0%';
+        bar.style.width = '0%';
         bar.className = 'ctx-fill';
-        lbl.textContent = fmtCompact(usedToks) + ' / – tok';
+        if (segKv !== null) {
+            segKv.style.width = '0%';
+        }
+        if (segOut !== null) {
+            segOut.style.width = '0%';
+        }
+        if (ringArc !== null) {
+            ringArc.setAttribute('stroke-dashoffset', String(ringCirc));
+            ringArc.setAttribute('class', 'ctx-ring-arc');
+        }
+        lbl.textContent = fmtCompact(usedToks) + ' / n/a tok';
+        if (wrap !== null) {
+            wrap.title = 'Context (' + srcTag + '): max_seq_len unavailable';
+        }
     }
 }
 // ---------- Rich Markdown + Code Highlighting + Artifact Preview ----------
@@ -2613,6 +3163,95 @@ function isPreviewableArtifact(lang, code) {
     }
     return false;
 }
+let artifactOpenSeq = 0;
+let artifactOpenTimer = 0;
+function esvOpenPreviewWithTimeout(timeoutMs, openFn, onTimeout, onLateClose) {
+    const seq = ++artifactOpenSeq;
+    let settled = false;
+    let timedOut = false;
+    if (artifactOpenTimer !== 0) {
+        clearTimeout(artifactOpenTimer);
+        artifactOpenTimer = 0;
+    }
+    const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 4000;
+    artifactOpenTimer = setTimeout(() => {
+        if (seq !== artifactOpenSeq || settled)
+            return;
+        timedOut = true;
+        artifactOpenTimer = 0;
+        if (typeof onTimeout === 'function')
+            onTimeout(seq);
+    }, deadline);
+    const finish = () => {
+        if (seq !== artifactOpenSeq || timedOut) {
+            if (typeof onLateClose === 'function')
+                onLateClose(seq);
+            return false;
+        }
+        settled = true;
+        if (artifactOpenTimer !== 0) {
+            clearTimeout(artifactOpenTimer);
+            artifactOpenTimer = 0;
+        }
+        return true;
+    };
+    try {
+        const ret = openFn(finish, () => seq === artifactOpenSeq && !timedOut);
+        if (ret && typeof ret.then === 'function') {
+            ret.then(() => { finish(); }, () => { finish(); });
+        }
+    }
+    catch (_e) {
+        finish();
+    }
+    return seq;
+}
+function esvSplitStreamingMarkdown(rawMd, isStreaming) {
+    const md = String(rawMd || '');
+    if (!isStreaming || md.length === 0) {
+        return { stable: md, tail: '', heldReason: '' };
+    }
+    const fenceMarker = /\n?```([a-zA-Z0-9_+-]*)/g;
+    let fenceCount = 0;
+    let lastOpenIdx = -1;
+    let lastOpenLang = '';
+    let fm = fenceMarker.exec(md);
+    while (fm !== null) {
+        if (fenceCount % 2 === 0) {
+            lastOpenIdx = fm.index + (md.charAt(fm.index) === '\n' ? 1 : 0);
+            lastOpenLang = String(fm[1] || '').toLowerCase();
+        }
+        fenceCount++;
+        fm = fenceMarker.exec(md);
+    }
+    if (fenceCount % 2 === 1 && lastOpenIdx >= 0) {
+        const transformable = ['svg', 'html', 'xml', 'mermaid', 'chart', 'vega'].includes(lastOpenLang);
+        return {
+            stable: md.slice(0, lastOpenIdx),
+            tail: md.slice(lastOpenIdx),
+            heldReason: transformable ? 'transformable_fence' : 'fence',
+        };
+    }
+    const lastBreak = md.lastIndexOf('\n\n');
+    const tailCand = lastBreak >= 0 ? md.slice(lastBreak + 2) : md;
+    const tailLines = tailCand.split('\n');
+    const hasTablePipe = tailLines.some((ln) => /^\s*\|.+\|\s*$/.test(ln));
+    if (hasTablePipe && !tailCand.endsWith('\n\n')) {
+        return {
+            stable: lastBreak >= 0 ? md.slice(0, lastBreak + 2) : '',
+            tail: tailCand,
+            heldReason: 'table',
+        };
+    }
+    if (lastBreak >= 0) {
+        return {
+            stable: md.slice(0, lastBreak + 2),
+            tail: tailCand,
+            heldReason: tailCand.length > 0 ? 'tail' : '',
+        };
+    }
+    return { stable: md, tail: '', heldReason: '' };
+}
 function openArtifactPreview(code, lang) {
     currentArtifactCode = code;
     currentArtifactLang = lang.toLowerCase() || 'html';
@@ -2623,32 +3262,53 @@ function openArtifactPreview(code, lang) {
     frame.setAttribute('sandbox', '');
     const isSvg = currentArtifactLang === 'svg'
         || (/^(?:\uFEFF|\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>)*<svg[\s>]/i.test(currentArtifactCode) && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
-    if (isSvg) {
-        titleEl.textContent = 'SVG Artifact Preview';
-        const sanitized = imgStudioSanitizeSvg(currentArtifactCode);
-        if (!sanitized.ok) {
-            const safeErr = String(sanitized.error || 'SVG rejected by sanitizer')
-                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-            frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
-                + 'html,body{margin:0;padding:12px;background:#0f141e;color:#f87171;font-family:monospace;font-size:13px;}'
-                + '</style></head><body>SVG preview blocked: ' + safeErr + '</body></html>';
+    esvOpenPreviewWithTimeout(4000, (finish) => {
+        if (typeof frame.addEventListener === 'function') {
+            const onLoad = () => {
+                if (typeof frame.removeEventListener === 'function')
+                    frame.removeEventListener('load', onLoad);
+                finish();
+            };
+            frame.addEventListener('load', onLoad);
+        }
+        if (isSvg) {
+            titleEl.textContent = 'SVG Artifact Preview';
+            const sanitized = imgStudioSanitizeSvg(currentArtifactCode);
+            if (!sanitized.ok) {
+                const safeErr = String(sanitized.error || 'SVG rejected by sanitizer')
+                    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+                    + 'html,body{margin:0;padding:12px;background:#0f141e;color:#f87171;font-family:monospace;font-size:13px;}'
+                    + '</style></head><body>SVG preview blocked: ' + safeErr + '</body></html>';
+            }
+            else {
+                frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+                    + 'html,body{margin:0;padding:12px;width:100%;height:100%;box-sizing:border-box;display:grid;place-items:center;background:#0f141e;color:#e2e8f0;}'
+                    + 'svg{max-width:100%;max-height:100%;height:auto;}'
+                    + '</style></head><body>' + sanitized.svg + '</body></html>';
+            }
         }
         else {
-            frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
-                + 'html,body{margin:0;padding:12px;width:100%;height:100%;box-sizing:border-box;display:grid;place-items:center;background:#0f141e;color:#e2e8f0;}'
-                + 'svg{max-width:100%;max-height:100%;height:auto;}'
-                + '</style></head><body>' + sanitized.svg + '</body></html>';
+            titleEl.textContent = 'HTML Artifact Preview';
+            frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">' + currentArtifactCode;
         }
-    }
-    else {
-        titleEl.textContent = 'HTML Artifact Preview';
-        frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">' + currentArtifactCode;
-    }
-    layout.classList.add('artifact-open');
-    toggleBtn.style.display = 'inline-block';
-    toggleBtn.textContent = 'Hide Preview';
+        layout.classList.add('artifact-open');
+        toggleBtn.style.display = 'inline-block';
+        toggleBtn.textContent = 'Hide Preview';
+    }, () => {
+        titleEl.textContent = 'Preview timed out';
+        logLine('artifact preview open timed out; cleaned up wait');
+    }, () => {
+        if (typeof frame.removeAttribute === 'function' && currentArtifactCode.length === 0)
+            frame.removeAttribute('srcdoc');
+    });
 }
 function closeArtifactPreview() {
+    artifactOpenSeq++;
+    if (artifactOpenTimer !== 0) {
+        clearTimeout(artifactOpenTimer);
+        artifactOpenTimer = 0;
+    }
     const layout = el('chat_layout');
     const toggleBtn = el('artifact_toggle');
     layout.classList.remove('artifact-open');
@@ -2657,20 +3317,23 @@ function closeArtifactPreview() {
         toggleBtn.textContent = 'Show Preview';
     }
 }
-function renderMarkdownInto(container, md) {
+function renderMarkdownInto(container, md, opts) {
     container.textContent = '';
     container.className = 'md-body';
     if (md.length === 0) {
         return;
     }
+    const isStreaming = !!(opts && opts.streaming);
+    const split = esvSplitStreamingMarkdown(md, isStreaming);
+    const stableMd = split.stable;
     const usedHeadingIds = new Set();
-    // Parse fenced code blocks (including an unclosed trailing fence while streaming)
+    // Parse fenced code blocks across the stable prefix only when streaming.
     const fenceRe = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)(?:```|$)/g;
     let lastIdx = 0;
-    let m = fenceRe.exec(md);
+    let m = fenceRe.exec(stableMd);
     while (m !== null) {
         if (m.index > lastIdx) {
-            appendProseMd(container, md.slice(lastIdx, m.index), usedHeadingIds);
+            appendProseMd(container, stableMd.slice(lastIdx, m.index), usedHeadingIds);
         }
         const lang = (m[1] || 'text').trim();
         const rawCode = m[2].replace(/\n$/, '');
@@ -2714,10 +3377,22 @@ function renderMarkdownInto(container, md) {
         block.appendChild(pre);
         container.appendChild(block);
         lastIdx = fenceRe.lastIndex;
-        m = fenceRe.exec(md);
+        m = fenceRe.exec(stableMd);
     }
-    if (lastIdx < md.length) {
-        appendProseMd(container, md.slice(lastIdx), usedHeadingIds);
+    if (lastIdx < stableMd.length) {
+        appendProseMd(container, stableMd.slice(lastIdx), usedHeadingIds);
+    }
+    if (split.tail.length > 0) {
+        const tailEl = document.createElement('pre');
+        tailEl.className = 'md-streaming-tail';
+        if (split.heldReason === 'table') {
+            tailEl.setAttribute('data-held', 'table');
+        }
+        else if (split.heldReason === 'transformable_fence' || split.heldReason === 'fence') {
+            tailEl.setAttribute('data-held', split.heldReason);
+        }
+        tailEl.textContent = split.tail;
+        container.appendChild(tailEl);
     }
     // Wire click-to-load handlers for gated remote images.
     if (typeof container.querySelectorAll === 'function') {
@@ -2955,7 +3630,7 @@ function regenerateAssistantTurn(turnIdx) {
     updateContextFillBar();
     runAssistantStream();
 }
-function appendChatDom(turn, turnIdx) {
+function appendChatDom(turn, turnIdx, forceScroll) {
     var _a;
     const list = el('chat_messages');
     const empty = list.querySelector('.chat-empty');
@@ -3052,9 +3727,12 @@ function appendChatDom(turn, turnIdx) {
         statsBar.textContent = turn.statsText;
     }
     wrap.appendChild(statsBar);
+    const shouldScroll = forceScroll === true || isNearBottom(list);
     list.appendChild(wrap);
-    list.scrollTop = list.scrollHeight;
-    return { thinkDetails, thinkBody, textBody, toolBox, statsBar };
+    if (shouldScroll) {
+        list.scrollTop = list.scrollHeight;
+    }
+    return { thinkDetails, thinkSummary: summary, thinkBody, textBody, toolBox, statsBar };
 }
 function renderAllChatMessages() {
     const list = el('chat_messages');
@@ -3121,11 +3799,15 @@ function splitInlineThink(raw) {
         answer: (raw.slice(0, openIdx) + raw.slice(closeIdx + 8)).trimStart(),
     };
 }
+let activeChatStreamPromise = null;
 async function runAssistantStream() {
     var _a, _b;
     if (activeChatAbort !== null) {
         return;
     }
+    let resolveStreamDone;
+    const myDonePromise = new Promise((res) => { resolveStreamDone = res; });
+    activeChatStreamPromise = myDonePromise;
     const asstTurn = { role: 'assistant', text: '', reasoning: '', toolCalls: [] };
     chatHistory.push(asstTurn);
     const trimmedOnAsst = trimChatTurnsInPlace(chatHistory);
@@ -3180,19 +3862,55 @@ async function runAssistantStream() {
     let tFirstToken = 0;
     let chunkCount = 0;
     let promptTokens = 0;
+    let cachedTokens = 0;
     let completionTokens = 0;
     let streamSpecAlpha = -1;
     let rawContent = '';
     let explicitReasoning = '';
+    let thinkStartMs = 0;
+    let thinkTimerId = 0;
+    let thinkFrozen = false;
+    const freezeThinkTimer = (verb) => {
+        if (thinkTimerId !== 0) {
+            clearInterval(thinkTimerId);
+            thinkTimerId = 0;
+        }
+        if (thinkStartMs > 0 && !thinkFrozen && dom.thinkSummary) {
+            thinkFrozen = true;
+            const secs = ((performance.now() - thinkStartMs) / 1000).toFixed(1);
+            dom.thinkSummary.textContent = (verb || 'Thought for ') + secs + 's';
+        }
+    };
     const toolMap = {};
     const syncAssistantDom = () => {
+        const list = el('chat_messages');
+        const shouldScroll = isNearBottom(list);
         const inline = splitInlineThink(rawContent);
         const fullThink = (explicitReasoning + (explicitReasoning && inline.think ? '\n' : '') + inline.think).trim();
         if (fullThink.length > 0) {
             dom.thinkDetails.style.display = 'block';
             dom.thinkBody.textContent = fullThink;
+            if (thinkStartMs === 0 && !thinkFrozen && dom.thinkSummary) {
+                thinkStartMs = performance.now();
+                dom.thinkSummary.textContent = 'Thinking for 0.0s';
+                thinkTimerId = setInterval(() => {
+                    if (thinkFrozen) {
+                        clearInterval(thinkTimerId);
+                        thinkTimerId = 0;
+                        return;
+                    }
+                    if (document.hidden || !esvIsSurfaceVisible(dom.thinkSummary)) {
+                        return;
+                    }
+                    const elapsed = ((performance.now() - thinkStartMs) / 1000).toFixed(1);
+                    dom.thinkSummary.textContent = 'Thinking for ' + elapsed + 's';
+                }, 250);
+            }
         }
-        renderMarkdownInto(dom.textBody, inline.answer);
+        if (inline.answer.trim().length > 0 && thinkStartMs > 0 && !thinkFrozen) {
+            freezeThinkTimer('Thought for ');
+        }
+        renderMarkdownInto(dom.textBody, inline.answer, { streaming: true });
         const tcKeys = Object.keys(toolMap).map(Number).sort((a, b) => a - b);
         if (tcKeys.length > 0) {
             const arr = tcKeys.map((idx) => {
@@ -3207,8 +3925,9 @@ async function runAssistantStream() {
             dom.toolBox.style.display = 'block';
             dom.toolBox.textContent = 'tool_calls:\n' + JSON.stringify(arr, null, 2);
         }
-        const list = el('chat_messages');
-        list.scrollTop = list.scrollHeight;
+        if (shouldScroll) {
+            list.scrollTop = list.scrollHeight;
+        }
     };
     try {
         const resp = await reqRaw('/v1/chat/completions', 'POST', JSON.stringify(payload), ac.signal);
@@ -3284,6 +4003,11 @@ async function runAssistantStream() {
             if (usage !== undefined && usage !== null) {
                 if (typeof usage['prompt_tokens'] === 'number')
                     promptTokens = usage['prompt_tokens'];
+                const pDetails = usage['prompt_tokens_details'];
+                if (pDetails !== undefined && pDetails !== null && typeof pDetails['cached_tokens'] === 'number')
+                    cachedTokens = pDetails['cached_tokens'];
+                else if (typeof usage['cached_tokens'] === 'number')
+                    cachedTokens = usage['cached_tokens'];
                 if (typeof usage['completion_tokens'] === 'number')
                     completionTokens = usage['completion_tokens'];
                 if (typeof usage['spec_accept_rate'] === 'number') {
@@ -3377,7 +4101,9 @@ async function runAssistantStream() {
             dispatchChatSseEvent();
         }
         const inlineFinal = splitInlineThink(rawContent);
+        freezeThinkTimer('Thought for ');
         asstTurn.text = inlineFinal.answer;
+        renderMarkdownInto(dom.textBody, inlineFinal.answer);
         asstTurn.reasoning = (explicitReasoning + (explicitReasoning && inlineFinal.think ? '\n' : '') + inlineFinal.think).trim();
         const tcKeys = Object.keys(toolMap).map(Number).sort((a, b) => a - b);
         asstTurn.toolCalls = tcKeys.map((k) => {
@@ -3402,6 +4128,7 @@ async function runAssistantStream() {
         const alphaNorm = rawAlpha >= 0 ? (rawAlpha <= 1.0 ? rawAlpha : rawAlpha / 100.0) : -1;
         const alphaStr = alphaNorm >= 0 ? 'spec α ' + alphaNorm.toFixed(2) : 'spec α N/A';
         asstTurn.promptTokens = promptTokens;
+        asstTurn.cachedTokens = cachedTokens;
         asstTurn.completionTokens = outToks;
         asstTurn.statsText =
             'TTFT ' + ttftMs.toFixed(0) + ' ms · '
@@ -3418,6 +4145,7 @@ async function runAssistantStream() {
         asstTurn.text = inlinePart.answer;
         asstTurn.reasoning = (explicitReasoning + inlinePart.think).trim();
         if (isAbort) {
+            freezeThinkTimer('Thinking stopped at ');
             asstTurn.statsText = 'aborted by operator';
             dom.statsBar.textContent = 'aborted by operator';
             if (activeChatAbort === ac && myGen === activeChatStreamGen)
@@ -3435,11 +4163,16 @@ async function runAssistantStream() {
         }
     }
     finally {
+        freezeThinkTimer('Thought for ');
         if (activeChatAbort === ac && myGen === activeChatStreamGen) {
             activeChatAbort = null;
             sendBtn.disabled = false;
             stopBtn.disabled = true;
         }
+        if (activeChatStreamPromise === myDonePromise) {
+            activeChatStreamPromise = null;
+        }
+        resolveStreamDone();
         const sess = getActiveSession();
         if (sess !== null) {
             sess.updatedAt = Date.now();
@@ -3478,7 +4211,7 @@ async function sendChat() {
         renderAllChatMessages();
     }
     else {
-        appendChatDom(userTurn, chatHistory.length - 1);
+        appendChatDom(userTurn, chatHistory.length - 1, true);
     }
     const sess = getActiveSession();
     if (sess !== null) {
@@ -3492,25 +4225,32 @@ async function sendChat() {
     updateContextFillBar();
     await runAssistantStream();
 }
+async function abortAndAwaitActiveChatStream() {
+    const prev = activeChatStreamPromise;
+    if (activeChatAbort !== null) {
+        activeChatStreamGen++;
+        activeChatAbort.abort();
+        activeChatAbort = null;
+    }
+    if (prev !== null) {
+        await prev;
+    }
+}
 async function interjectChat() {
     const inp = el('chat_input');
     const rawText = inp.value.trim();
     if (rawText.length === 0) {
         return;
     }
-    if (activeChatAbort !== null) {
-        activeChatStreamGen++;
-        activeChatAbort.abort();
-        activeChatAbort = null;
-    }
     inp.value = '';
+    await abortAndAwaitActiveChatStream();
     const userTurn = { role: 'user', text: '[Interjection] ' + rawText };
     chatHistory.push(userTurn);
     if (trimChatTurnsInPlace(chatHistory)) {
         renderAllChatMessages();
     }
     else {
-        appendChatDom(userTurn, chatHistory.length - 1);
+        appendChatDom(userTurn, chatHistory.length - 1, true);
     }
     saveChatSessions();
     renderSessionList();
@@ -3518,11 +4258,7 @@ async function interjectChat() {
     await runAssistantStream();
 }
 async function continueMidThink() {
-    if (activeChatAbort !== null) {
-        activeChatStreamGen++;
-        activeChatAbort.abort();
-        activeChatAbort = null;
-    }
+    await abortAndAwaitActiveChatStream();
     if (chatHistory.length === 0) {
         return;
     }
@@ -3535,7 +4271,7 @@ async function continueMidThink() {
         renderAllChatMessages();
     }
     else {
-        appendChatDom(userTurn, chatHistory.length - 1);
+        appendChatDom(userTurn, chatHistory.length - 1, true);
     }
     saveChatSessions();
     renderSessionList();
@@ -3893,16 +4629,35 @@ function wire() {
     wireClusterControlPlane();
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
+            esvStopSseStream();
+            esvSyncFallbackPoller();
+            if (statusClockTimer !== 0) {
+                clearInterval(statusClockTimer);
+                statusClockTimer = 0;
+            }
+            if (traceTmState.timerId !== null) {
+                clearInterval(traceTmState.timerId);
+                traceTmState.timerId = null;
+            }
             showPollStatus();
         }
         else {
             if (!paused) {
+                esvSseState.attempts = 0;
+                esvSseState.usingFallback = false;
                 void pollAll();
+                void esvConnectSseStream();
             }
+            if (statusClockTimer === 0) {
+                statusClockTimer = setInterval(showPollStatus, 1000);
+            }
+            traceTmReschedulePoll();
             showPollStatus();
         }
     });
-    setInterval(showPollStatus, 1000);
+    if (!document.hidden && statusClockTimer === 0) {
+        statusClockTimer = setInterval(showPollStatus, 1000);
+    }
     reschedule();
 }
 const d9State = {
@@ -4817,6 +5572,7 @@ function imgStudioModalFocusable(modal) {
 function imgStudioOpenModal(modal, openClass, focusEl, closeFn) {
     if (!modal)
         return;
+    esvPortalOverlay(modal);
     if (!imgStudioActiveModal)
         imgStudioModalPrevFocus = document.activeElement;
     imgStudioActiveModal = modal;
@@ -8566,7 +9322,7 @@ async function imgStudioUploadChunked(kind, file) {
                 + '&offset=' + offset
                 + '&total_bytes=' + totalBytes
                 + '&is_last=' + isLast;
-            const headers = { 'Content-Type': 'application/octet-stream', 'X-Upload-Id': uploadId };
+            const headers = { 'Content-Type': 'application/octet-stream', 'X-Upload-Id': uploadId, 'X-ESV-Write': '1' };
             const k = apiKey();
             if (k.length > 0)
                 headers['Authorization'] = 'Bearer ' + k;
@@ -8609,7 +9365,7 @@ async function imgStudioUploadChunked(kind, file) {
                 const cancelUrl = '/v1/image/assets/upload?kind=' + encodeURIComponent(cm.kind)
                     + '&filename=' + encodeURIComponent(cm.filename)
                     + '&upload_id=' + encodeURIComponent(cm.uploadId);
-                const cHdr = { 'X-Upload-Id': cm.uploadId };
+                const cHdr = { 'X-Upload-Id': cm.uploadId, 'X-ESV-Write': '1' };
                 const ck = apiKey();
                 if (ck.length > 0)
                     cHdr['Authorization'] = 'Bearer ' + ck;
@@ -9109,16 +9865,17 @@ function imgStudioRenderResult(res, fmt, reqParams) {
 function imgStudioCopyText(txt, statusLabel) {
     if (!txt)
         return;
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(txt).then(() => {
-            imgStudioSetStatus(statusLabel || 'copied', undefined, false);
-        }).catch(() => {
-            imgStudioSetStatus('copy failed', undefined, true);
-        });
-    }
-    else {
-        imgStudioSetStatus('clipboard unavailable', undefined, true);
-    }
+    copyToClipboardWithStatus(txt).then((res) => {
+        if (res && res.ok) {
+            imgStudioSetStatus(statusLabel || ('copied (' + res.method + ')'), undefined, false);
+        }
+        else {
+            const reason = res && res.reason ? res.reason : 'copy_rejected';
+            imgStudioSetStatus('copy failed (' + reason + ')', undefined, true);
+        }
+    }).catch(() => {
+        imgStudioSetStatus('copy failed (clipboard_error)', undefined, true);
+    });
 }
 function imgStudioOpenLightbox() {
     const lb = document.getElementById('img_lightbox');
@@ -9143,8 +9900,18 @@ function imgStudioCloseLightbox() {
     const lb = document.getElementById('img_lightbox');
     imgStudioCloseModal(lb, 'open');
 }
+function imgStudioSyncCanvasBlocker() {
+    const blocker = document.getElementById('img_canvas_input_blocker');
+    if (!blocker)
+        return;
+    const agentBusy = typeof imgStudioAgentState === 'object' && imgStudioAgentState !== null && !!imgStudioAgentState.running;
+    const active = !!imgStudioGenerating || agentBusy;
+    blocker.classList.toggle('active', active);
+    blocker.setAttribute('aria-hidden', active ? 'false' : 'true');
+}
 function imgStudioSetBusy(busy, label) {
     imgStudioGenerating = !!busy;
+    imgStudioSyncCanvasBlocker();
     const genBtn = document.getElementById('img_gen_btn');
     const editBtn = document.getElementById('img_edit_btn');
     const loading = document.getElementById('img_out_loading');
@@ -10318,7 +11085,9 @@ function imgStudioSanitizeSvg(rawSvg) {
                     return 'Event handler attribute rejected: ' + aName;
                 if ((aName === 'href' || aName === 'xlink:href') && !aVal.startsWith('#'))
                     return 'External href rejected: ' + aName + '=' + aVal;
-                if (aValLow.includes('url(')) {
+                if (aName === 'style' && /@import|expression\s*\(|behavior\s*:/i.test(aValLow))
+                    return 'Disallowed CSS construct in style attribute';
+                if (/url\s*\(/i.test(aValLow)) {
                     const urlMatches = aVal.match(/url\s*\([^)]*\)/gi) || [];
                     for (let j = 0; j < urlMatches.length; j++) {
                         const inner = urlMatches[j].replace(/^url\s*\(\s*['"]?|['"]?\s*\)$/gi, '').trim();
@@ -12744,6 +13513,7 @@ function imgStudioOpenRefPreviewModal(name, srcUri, region, maskShapes, metaText
         };
         img.src = imgStudioSafeDataUrl(srcUri);
     }
+    esvPortalOverlay(modal);
     modal.classList.add('open');
 }
 function imgStudioFindComposeMaskForRef(refName) {
@@ -13559,11 +14329,43 @@ function imgStudioAgentSyncBadge() {
     if (stopBtn)
         stopBtn.disabled = !isRunning;
 }
+const ESV_MAX_QUEUED_DISPLAY = 3;
+function esvRenderQueuedMessages(containerEl, queue) {
+    if (!containerEl)
+        return { shown: 0, overflow: 0 };
+    containerEl.textContent = '';
+    const pending = Array.isArray(queue)
+        ? queue.filter((it) => it && !it.consumed && String(it.text || '').trim().length > 0)
+        : [];
+    if (pending.length === 0) {
+        containerEl.classList.remove('visible');
+        return { shown: 0, overflow: 0 };
+    }
+    containerEl.classList.add('visible');
+    const shown = pending.slice(0, ESV_MAX_QUEUED_DISPLAY);
+    for (let i = 0; i < shown.length; i++) {
+        const row = document.createElement('div');
+        row.className = 'img-agent-queued-item';
+        row.textContent = String(i + 1) + '. ' + String(shown[i].text).trim();
+        containerEl.appendChild(row);
+    }
+    const overflow = Math.max(0, pending.length - ESV_MAX_QUEUED_DISPLAY);
+    if (overflow > 0) {
+        const more = document.createElement('div');
+        more.className = 'img-agent-queued-more';
+        more.textContent = '+' + String(overflow) + ' more queued';
+        containerEl.appendChild(more);
+    }
+    return { shown: shown.length, overflow };
+}
 function imgStudioAgentReturnPendingSteeringDrafts() {
-    if (!Array.isArray(imgStudioAgentState.steeringQueue) || imgStudioAgentState.steeringQueue.length === 0)
+    if (!Array.isArray(imgStudioAgentState.steeringQueue) || imgStudioAgentState.steeringQueue.length === 0) {
+        esvRenderQueuedMessages(document.getElementById('img_agent_queued_display'), []);
         return 0;
+    }
     const unconsumed = imgStudioAgentState.steeringQueue.filter((it) => it && !it.consumed && String(it.text || '').trim().length > 0);
     imgStudioAgentState.steeringQueue = [];
+    esvRenderQueuedMessages(document.getElementById('img_agent_queued_display'), []);
     if (unconsumed.length === 0)
         return 0;
     const compEl = document.getElementById('img_agent_composer_input');
@@ -13581,6 +14383,7 @@ async function imgStudioAgentQueueSteer(rawText) {
         return false;
     const entry = { id: 'steer_' + Date.now() + '_' + (imgStudioAgentState.steeringQueue.length + 1), text: clean, sent: false, consumed: false };
     imgStudioAgentState.steeringQueue.push(entry);
+    esvRenderQueuedMessages(document.getElementById('img_agent_queued_display'), imgStudioAgentState.steeringQueue);
     const compEl = document.getElementById('img_agent_composer_input');
     if (compEl && compEl.value.trim() === clean) {
         compEl.value = '';
@@ -13604,6 +14407,7 @@ async function imgStudioAgentQueueSteer(rawText) {
             if (resp && resp.ok) {
                 entry.sent = true;
                 entry.consumed = true;
+                esvRenderQueuedMessages(document.getElementById('img_agent_queued_display'), imgStudioAgentState.steeringQueue);
                 imgStudioAgentSetStatus('Steering delivered to active run', false);
             }
         }
@@ -13640,6 +14444,7 @@ function imgStudioAgentFailRunningTools(reason) {
             }
             if (rec.meta)
                 rec.meta.textContent = label;
+            imgStudioAgentUpdateToolGroupSummary(rec.card);
         }
     });
 }
@@ -13655,6 +14460,7 @@ function imgStudioAgentStopRun() {
     imgStudioAgentState.runSeq++;
     imgStudioAgentState.activeAbort = null;
     imgStudioAgentState.running = false;
+    imgStudioSyncCanvasBlocker();
     imgStudioAgentFlushTurnText();
     imgStudioAgentFailRunningTools('stopped');
     if (curAbort) {
@@ -13677,8 +14483,7 @@ function imgStudioAgentScrollLog(force) {
     const logEl = document.getElementById('img_agent_chat_log');
     if (!logEl)
         return;
-    const distFromBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight;
-    if (force || distFromBottom <= 64)
+    if (force || isNearBottom(logEl, 64))
         logEl.scrollTop = logEl.scrollHeight;
 }
 function imgStudioAgentOpenPreview(uri, caption) {
@@ -13692,8 +14497,10 @@ function imgStudioAgentOpenPreview(uri, caption) {
         img.src = safeUri;
     if (cap)
         cap.textContent = caption ? String(caption) : 'Preview';
-    if (overlay)
+    if (overlay) {
+        esvPortalOverlay(overlay);
         overlay.style.display = 'flex';
+    }
 }
 function imgStudioAgentClosePreview() {
     const overlay = document.getElementById('img_agent_preview_overlay');
@@ -13710,6 +14517,7 @@ function imgStudioAgentClearLocalUi(resetSession, opts) {
         imgStudioAgentState.runSeq++;
         imgStudioAgentState.activeAbort = null;
         imgStudioAgentState.running = false;
+        imgStudioSyncCanvasBlocker();
         if (curAbort) {
             if (imgStudioAiEditAbortController === curAbort)
                 imgStudioAiEditAbortController = null;
@@ -13929,13 +14737,46 @@ function imgStudioAgentGetOrCreateAssistantMsg(turnKey) {
     imgStudioAgentState.turnMsgEls.set(key, body);
     return body;
 }
+function imgStudioAgentUpdateToolGroupSummary(cardEl) {
+    if (!cardEl || !cardEl.parentElement || !cardEl.parentElement.classList.contains('img-agent-tool-group-body'))
+        return;
+    const grp = cardEl.parentElement.parentElement;
+    if (!grp || !grp.classList.contains('img-agent-tool-group'))
+        return;
+    const sum = grp.querySelector('summary');
+    if (!sum)
+        return;
+    const cards = Array.from(cardEl.parentElement.querySelectorAll('.img-agent-tool-card'));
+    let running = 0;
+    let ok = 0;
+    let err = 0;
+    for (const c of cards) {
+        if (c.classList.contains('running'))
+            running++;
+        else if (c.classList.contains('ok'))
+            ok++;
+        else if (c.classList.contains('err'))
+            err++;
+    }
+    const name = grp.dataset['toolName'] || 'tool';
+    const parts = [name + ' ×' + String(cards.length)];
+    if (running > 0)
+        parts.push(String(running) + ' running');
+    if (ok > 0)
+        parts.push(String(ok) + ' ok');
+    if (err > 0)
+        parts.push(String(err) + ' err');
+    sum.textContent = parts.join(' · ');
+}
 function imgStudioAgentHandleToolStart(ev) {
     const logEl = document.getElementById('img_agent_chat_log');
     if (!logEl || !ev)
         return;
+    const toolName = String(ev.tool || 'tool');
     const callId = String(ev.call_id || ('call_' + imgStudioAgentState.toolCards.size));
     const card = document.createElement('div');
     card.className = 'img-agent-tool-card running';
+    card.dataset['toolName'] = toolName;
     const icon = document.createElement('span');
     icon.className = 'img-agent-tool-icon';
     const spinner = document.createElement('span');
@@ -13945,7 +14786,7 @@ function imgStudioAgentHandleToolStart(ev) {
     main.className = 'img-agent-tool-main';
     const title = document.createElement('div');
     title.className = 'img-agent-tool-title';
-    title.textContent = String(ev.tool || 'tool');
+    title.textContent = toolName;
     const meta = document.createElement('div');
     meta.className = 'img-agent-tool-meta';
     const baseSummary = ev.summary ? String(ev.summary) : 'running…';
@@ -13955,10 +14796,41 @@ function imgStudioAgentHandleToolStart(ev) {
     main.appendChild(meta);
     card.appendChild(icon);
     card.appendChild(main);
-    logEl.appendChild(card);
+    const prevEl = logEl.lastElementChild;
+    if (prevEl && prevEl.classList.contains('img-agent-tool-group') && prevEl.dataset['toolName'] === toolName) {
+        const body = prevEl.querySelector('.img-agent-tool-group-body');
+        if (body) {
+            body.appendChild(card);
+            imgStudioAgentUpdateToolGroupSummary(card);
+        }
+        else {
+            logEl.appendChild(card);
+        }
+    }
+    else if (prevEl && prevEl.classList.contains('img-agent-tool-card') && prevEl.dataset['toolName'] === toolName) {
+        const grp = document.createElement('details');
+        grp.className = 'img-agent-tool-group';
+        grp.dataset['toolName'] = toolName;
+        grp.open = true;
+        const sum = document.createElement('summary');
+        const body = document.createElement('div');
+        body.className = 'img-agent-tool-group-body';
+        logEl.replaceChild(grp, prevEl);
+        body.appendChild(prevEl);
+        body.appendChild(card);
+        grp.appendChild(sum);
+        grp.appendChild(body);
+        imgStudioAgentUpdateToolGroupSummary(card);
+    }
+    else {
+        logEl.appendChild(card);
+    }
     const timerId = setInterval(() => {
         if (!card.classList.contains('running')) {
             clearInterval(timerId);
+            return;
+        }
+        if (document.hidden || !esvIsSurfaceVisible(card)) {
             return;
         }
         const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -14027,6 +14899,7 @@ function imgStudioAgentHandleToolResult(ev) {
             }
         }
     }
+    imgStudioAgentUpdateToolGroupSummary(rec.card);
     imgStudioAgentScrollLog();
 }
 function imgStudioAgentRemoveStagedCard(layerId) {
@@ -14219,14 +15092,28 @@ function imgStudioAgentRenderAskUser(ev) {
     const q = document.createElement('div');
     q.textContent = String(ev.question || 'Need your input to continue:');
     card.appendChild(q);
-    const submitReply = (replyText) => {
+    let askSubmitting = false;
+    const submitReply = async (replyText) => {
         const clean = String(replyText || '').trim();
-        if (!clean)
+        if (!clean || askSubmitting)
             return;
-        card.remove();
-        if (imgStudioAgentState.pendingAskEl === card)
-            imgStudioAgentState.pendingAskEl = null;
-        imgStudioAgentRun({ userReply: clean });
+        askSubmitting = true;
+        card.setAttribute('aria-busy', 'true');
+        const controls = Array.from(card.querySelectorAll('button, input'));
+        controls.forEach((ctrl) => { ctrl.disabled = true; });
+        try {
+            await imgStudioAgentRun({ userReply: clean });
+        }
+        catch (err) {
+            imgStudioAgentSetStatus(String(err && err.message ? err.message : err), true);
+        }
+        finally {
+            askSubmitting = false;
+            if (card.isConnected) {
+                card.removeAttribute('aria-busy');
+                controls.forEach((ctrl) => { ctrl.disabled = false; });
+            }
+        }
     };
     if (Array.isArray(ev.options) && ev.options.length > 0) {
         const optsWrap = document.createElement('div');
@@ -14239,7 +15126,7 @@ function imgStudioAgentRenderAskUser(ev) {
             b.type = 'button';
             b.className = 'sm';
             b.textContent = label;
-            b.addEventListener('click', () => submitReply(label));
+            b.addEventListener('click', () => { void submitReply(label); });
             optsWrap.appendChild(b);
         });
         card.appendChild(optsWrap);
@@ -14254,11 +15141,11 @@ function imgStudioAgentRenderAskUser(ev) {
         sendBtn.type = 'button';
         sendBtn.className = 'sm primary';
         sendBtn.textContent = 'Reply';
-        sendBtn.addEventListener('click', () => submitReply(inp.value));
+        sendBtn.addEventListener('click', () => { void submitReply(inp.value); });
         inp.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                submitReply(inp.value);
+                void submitReply(inp.value);
             }
         });
         row.appendChild(inp);
@@ -15191,6 +16078,7 @@ async function imgStudioAgentRun(opts) {
     imgStudioAiEditAbortController = aiAbort;
     imgStudioAgentState.activeAbort = aiAbort;
     imgStudioAgentState.running = true;
+    imgStudioSyncCanvasBlocker();
     imgStudioAgentClearToolTimers();
     if (!isReconnect) {
         imgStudioAgentState.reconnectAttempts = 0;
@@ -15387,6 +16275,7 @@ async function imgStudioAgentRun(opts) {
         if (imgStudioAgentState.activeAbort === aiAbort) {
             imgStudioAgentState.activeAbort = null;
             imgStudioAgentState.running = false;
+            imgStudioSyncCanvasBlocker();
             imgStudioAgentClearToolTimers();
         }
         if (typeof imgStudioEndAbortableOp === 'function')
@@ -15490,6 +16379,7 @@ async function imgStudioClearAiEdits(opts) {
         imgStudioAgentState.runSeq++;
         imgStudioAgentState.activeAbort = null;
         imgStudioAgentState.running = false;
+        imgStudioSyncCanvasBlocker();
         if (agentAbort) {
             try { agentAbort.abort(); } catch (_e) { }
             if (typeof imgStudioEndAbortableOp === 'function')
@@ -18353,10 +19243,18 @@ function imgStudioShowAutocomplete(ta) {
         });
         popup.appendChild(btn);
     });
-    const rect = ta.getBoundingClientRect();
-    popup.style.left = Math.max(8, Math.min(window.innerWidth - 260, rect.left)) + 'px';
-    popup.style.top = Math.min(window.innerHeight - 160, rect.bottom + 4) + 'px';
+    esvPortalOverlay(popup);
     popup.classList.add('visible');
+    const rect = ta.getBoundingClientRect();
+    const popW = Math.min(popup.offsetWidth || 260, window.innerWidth - 16);
+    const popH = Math.min(popup.offsetHeight || 160, window.innerHeight - 16);
+    const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.left));
+    const roomBelow = window.innerHeight - rect.bottom - 8;
+    const top = (roomBelow >= popH || rect.top < popH + 8)
+        ? Math.max(8, Math.min(window.innerHeight - popH - 8, rect.bottom + 4))
+        : Math.max(8, rect.top - popH - 4);
+    popup.style.left = left + 'px';
+    popup.style.top = top + 'px';
 }
 function imgStudioAcceptAutocomplete(idx) {
     if (!imgStudioAcTarget || !imgStudioAcRange)
@@ -21707,12 +22605,13 @@ function wireImageStudio() {
     };
     const updateElapsed = () => {
         const el = document.getElementById('img_progress_elapsed');
-        if (!el || !imgStudioGenStartMs)
+        if (!el || !imgStudioGenStartMs || document.hidden || !esvIsSurfaceVisible(el))
             return;
         el.textContent = ((performance.now() - imgStudioGenStartMs) / 1000).toFixed(1) + 's';
     };
     const pollImgProgress = async () => {
-        if (imgProgressInFlight)
+        if (imgProgressInFlight) return;
+        if (document.hidden || !esvIsSurfaceVisible(document.getElementById('tab-image')))
             return;
         imgProgressInFlight = true;
         try {
@@ -22077,7 +22976,10 @@ function wireImageStudio() {
         }
     };
     if (gridCancelBtn)
-        gridCancelBtn.addEventListener('click', () => { imgStudioGridCancel = true; });
+        gridCancelBtn.addEventListener('click', () => {
+            imgStudioGridCancel = true;
+            imgStudioAbortActiveOps();
+        });
     if (gridSheetBtn) {
         gridSheetBtn.addEventListener('click', async () => {
             const sheet = await imgStudioBuildContactSheet(imgStudioGridCellsData);
@@ -23567,13 +24469,228 @@ function traceTmShowHover(entry, ev) {
         'suites: ' + suites,
         'live hits: ' + String(n.hits ?? 0) + (n.active_recent ? ' (active recent)' : ''),
     ].filter(Boolean);
+    esvPortalOverlay(tip);
     tip.textContent = lines.join('\n');
     tip.hidden = false;
-    const rect = wrap.getBoundingClientRect();
-    const px = Math.max(8, Math.min(rect.width - 260, (ev.clientX - rect.left) + 12));
-    const py = Math.max(8, Math.min(rect.height - 120, (ev.clientY - rect.top) + 12));
+    const tipW = tip.offsetWidth || 260;
+    const tipH = tip.offsetHeight || 120;
+    let px = ev.clientX + 14;
+    let py = ev.clientY + 14;
+    if (px + tipW + 8 > window.innerWidth)
+        px = ev.clientX - tipW - 14;
+    if (py + tipH + 8 > window.innerHeight)
+        py = ev.clientY - tipH - 14;
+    px = Math.max(8, Math.min(window.innerWidth - tipW - 8, px));
+    py = Math.max(8, Math.min(window.innerHeight - tipH - 8, py));
     tip.style.left = px + 'px';
     tip.style.top = py + 'px';
+}
+function esvCountDagCrossings(layers, edges) {
+    const pos = Object.create(null);
+    for (let l = 0; l < layers.length; l++) {
+        const row = layers[l];
+        for (let i = 0; i < row.length; i++) {
+            pos[row[i]] = { layer: l, order: i };
+        }
+    }
+    const normEdges = [];
+    for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        const pu = pos[e.from];
+        const pv = pos[e.to];
+        if (!pu || !pv || pu.layer >= pv.layer)
+            continue;
+        normEdges.push({ lu: pu.layer, lv: pv.layer, ou: pu.order, ov: pv.order });
+    }
+    let crossings = 0;
+    for (let l = 0; l + 1 < layers.length; l++) {
+        const span = [];
+        for (let i = 0; i < normEdges.length; i++) {
+            const e = normEdges[i];
+            if (e.lu <= l && e.lv >= l + 1) {
+                const denom = e.lv - e.lu;
+                const p0 = e.ou + (e.ov - e.ou) * ((l - e.lu) / denom);
+                const p1 = e.ou + (e.ov - e.ou) * ((l + 1 - e.lu) / denom);
+                span.push({ p0, p1 });
+            }
+        }
+        for (let i = 0; i < span.length; i++) {
+            for (let j = i + 1; j < span.length; j++) {
+                const d0 = span[i].p0 - span[j].p0;
+                const d1 = span[i].p1 - span[j].p1;
+                if (d0 * d1 < 0)
+                    crossings++;
+            }
+        }
+    }
+    return crossings;
+}
+function esvLayoutLayeredDag(nodes, edges, opts) {
+    const cmpStr = (a, b) => (a < b ? -1 : (a > b ? 1 : 0));
+    const cfg = opts || {};
+    const width = Number.isFinite(cfg.width) && cfg.width > 0 ? cfg.width : 960;
+    const height = Number.isFinite(cfg.height) && cfg.height > 0 ? cfg.height : 420;
+    const padX = Number.isFinite(cfg.padX) && cfg.padX >= 0 ? cfg.padX : 28;
+    const padY = Number.isFinite(cfg.padY) && cfg.padY >= 0 ? cfg.padY : 24;
+    const nodeMap = Object.create(null);
+    const ids = [];
+    const rawNodes = Array.isArray(nodes) ? nodes : [];
+    for (let i = 0; i < rawNodes.length; i++) {
+        const n = rawNodes[i];
+        if (!n)
+            continue;
+        const id = String(n.id !== undefined ? n.id : (n.name || ''));
+        if (!id || Object.prototype.hasOwnProperty.call(nodeMap, id))
+            continue;
+        nodeMap[id] = n;
+        ids.push(id);
+    }
+    ids.sort(cmpStr);
+    const seenEdge = Object.create(null);
+    const uniqueEdges = [];
+    const adj = Object.create(null);
+    const pred = Object.create(null);
+    const inDeg = Object.create(null);
+    for (let i = 0; i < ids.length; i++) {
+        adj[ids[i]] = [];
+        pred[ids[i]] = [];
+        inDeg[ids[i]] = 0;
+    }
+    const rawEdges = Array.isArray(edges) ? edges : [];
+    for (let i = 0; i < rawEdges.length; i++) {
+        const e = rawEdges[i];
+        if (!e)
+            continue;
+        const from = String(e.from !== undefined ? e.from : (e.src || ''));
+        const to = String(e.to !== undefined ? e.to : (e.dst || ''));
+        if (!Object.prototype.hasOwnProperty.call(nodeMap, from) || !Object.prototype.hasOwnProperty.call(nodeMap, to))
+            continue;
+        if (from === to) {
+            return { ok: false, error: 'cycle_detected', layers: [], positions: {}, edges: [], crossings: -1, naiveCrossings: -1 };
+        }
+        const ek = from + '\0' + to;
+        if (seenEdge[ek])
+            continue;
+        seenEdge[ek] = true;
+        uniqueEdges.push({ from, to });
+    }
+    uniqueEdges.sort((a, b) => cmpStr(a.from, b.from) || cmpStr(a.to, b.to));
+    for (let i = 0; i < uniqueEdges.length; i++) {
+        const e = uniqueEdges[i];
+        adj[e.from].push(e.to);
+        pred[e.to].push(e.from);
+        inDeg[e.to]++;
+    }
+    const ready = [];
+    for (let i = 0; i < ids.length; i++) {
+        if (inDeg[ids[i]] === 0)
+            ready.push(ids[i]);
+    }
+    const topo = [];
+    while (ready.length > 0) {
+        ready.sort(cmpStr);
+        const u = ready.shift();
+        topo.push(u);
+        const nexts = adj[u];
+        for (let i = 0; i < nexts.length; i++) {
+            const v = nexts[i];
+            inDeg[v]--;
+            if (inDeg[v] === 0)
+                ready.push(v);
+        }
+    }
+    if (topo.length !== ids.length) {
+        return { ok: false, error: 'cycle_detected', layers: [], positions: {}, edges: [], crossings: -1, naiveCrossings: -1 };
+    }
+    const layerOf = Object.create(null);
+    let maxLayer = 0;
+    for (let i = 0; i < topo.length; i++) {
+        const u = topo[i];
+        let lu = 0;
+        const ps = pred[u];
+        for (let j = 0; j < ps.length; j++) {
+            const cand = layerOf[ps[j]] + 1;
+            if (cand > lu)
+                lu = cand;
+        }
+        layerOf[u] = lu;
+        if (lu > maxLayer)
+            maxLayer = lu;
+    }
+    const layers = [];
+    for (let l = 0; l <= maxLayer; l++)
+        layers.push([]);
+    for (let i = 0; i < ids.length; i++) {
+        layers[layerOf[ids[i]]].push(ids[i]);
+    }
+    const cloneLayers = (ls) => ls.map((r) => r.slice());
+    const naiveCrossings = esvCountDagCrossings(layers, uniqueEdges);
+    let bestLayers = cloneLayers(layers);
+    let bestCrossings = naiveCrossings;
+    const sweepLayer = (l, neighborMap) => {
+        const curOrder = Object.create(null);
+        for (let ll = 0; ll < layers.length; ll++) {
+            for (let i = 0; i < layers[ll].length; i++)
+                curOrder[layers[ll][i]] = i;
+        }
+        const scored = layers[l].map((id, idx) => {
+            const ns = neighborMap[id];
+            if (!ns || ns.length === 0) {
+                return { id, score: idx };
+            }
+            let sum = 0;
+            for (let i = 0; i < ns.length; i++)
+                sum += curOrder[ns[i]];
+            return { id, score: sum / ns.length };
+        });
+        scored.sort((a, b) => (a.score !== b.score ? a.score - b.score : cmpStr(a.id, b.id)));
+        layers[l] = scored.map((it) => it.id);
+    };
+    const recordBest = () => {
+        const c = esvCountDagCrossings(layers, uniqueEdges);
+        if (c < bestCrossings) {
+            bestCrossings = c;
+            bestLayers = cloneLayers(layers);
+        }
+    };
+    for (let l = 1; l <= maxLayer; l++)
+        sweepLayer(l, pred);
+    recordBest();
+    for (let l = maxLayer - 1; l >= 0; l--)
+        sweepLayer(l, adj);
+    recordBest();
+    for (let l = 1; l <= maxLayer; l++)
+        sweepLayer(l, pred);
+    recordBest();
+    const positions = Object.create(null);
+    const innerW = Math.max(40, width - padX * 2);
+    const innerH = Math.max(40, height - padY * 2);
+    const layerCount = bestLayers.length;
+    for (let l = 0; l < layerCount; l++) {
+        const row = bestLayers[l];
+        const count = row.length;
+        const maxCellW = count > 0 ? (innerW - Math.max(0, count - 1) * 8) / count : innerW;
+        const nodeW = Math.max(18, Math.min(132, maxCellW));
+        const maxCellH = layerCount > 0 ? (innerH - Math.max(0, layerCount - 1) * 26) / layerCount : innerH;
+        const nodeH = Math.max(18, Math.min(34, maxCellH));
+        const gapY = layerCount > 1 ? (innerH - layerCount * nodeH) / (layerCount - 1) : 0;
+        const y = layerCount > 1 ? (padY + l * (nodeH + gapY)) : (padY + (innerH - nodeH) / 2);
+        const rowSpan = count * nodeW + Math.max(0, count - 1) * 8;
+        const startX = padX + Math.max(0, (innerW - rowSpan) / 2);
+        for (let i = 0; i < count; i++) {
+            const id = row[i];
+            positions[id] = {
+                x: startX + i * (nodeW + 8),
+                y,
+                w: nodeW,
+                h: nodeH,
+                layer: l,
+                order: i,
+                node: nodeMap[id],
+            };
+        }
+    }
+    return { ok: true, error: '', layers: bestLayers, positions, edges: uniqueEdges, crossings: bestCrossings, naiveCrossings };
 }
 function renderTraceTreemap() {
     const t0 = performance.now();
@@ -23583,6 +24700,14 @@ function renderTraceTreemap() {
     const perfEl = document.getElementById('trace_tm_perf');
     const filterEl = document.getElementById('trace_tm_filter');
     const modeEl = document.getElementById('trace_tm_mode');
+    const viewEl = document.getElementById('trace_tm_view');
+    const viewMode = viewEl ? viewEl.value : 'treemap';
+    const showAllEl = document.getElementById('trace_tm_show_all');
+    const showAll = !!(showAllEl && showAllEl.checked);
+    const wrapEl = document.getElementById('trace_tm_wrap');
+    if (wrapEl) {
+        wrapEl.classList.toggle('tm-show-all', showAll);
+    }
     const actBody = document.getElementById('trace_tm_activity_body');
     if (!svg)
         return;
@@ -23618,7 +24743,7 @@ function renderTraceTreemap() {
             }))
             : []);
     const filtered = rawNodes.filter((n) => {
-        if (mode === 'recent' && !n.active_recent)
+        if (!showAll && mode === 'recent' && !n.active_recent)
             return false;
         if (!filterTxt)
             return true;
@@ -23638,7 +24763,8 @@ function renderTraceTreemap() {
     }
     if (actBody) {
         actBody.replaceChildren();
-        const rows = (act && Array.isArray(act.entries)) ? act.entries.slice().sort((a, b) => (b.hits || 0) - (a.hits || 0)).slice(0, 60) : [];
+        const sortedRows = (act && Array.isArray(act.entries)) ? act.entries.slice().sort((a, b) => (b.hits || 0) - (a.hits || 0)) : [];
+        const rows = showAll ? sortedRows : sortedRows.slice(0, 60);
         for (const row of rows) {
             const tr = document.createElement('tr');
             const tdKind = document.createElement('td');
@@ -23655,6 +24781,7 @@ function renderTraceTreemap() {
             actBody.appendChild(tr);
         }
     }
+    let dagStatsLabel = '';
     if (filtered.length === 0) {
         if (emptyEl) {
             emptyEl.textContent = (tm && !tm.available && (!act || !act.entries || act.entries.length === 0))
@@ -23663,6 +24790,131 @@ function renderTraceTreemap() {
             emptyEl.hidden = false;
         }
         traceTmState.rects = [];
+    }
+    else if (viewMode === 'dag') {
+        const capped = showAll ? filtered.slice(0, 120) : filtered.slice(0, 48);
+        const dagNodes = [];
+        const dagEdges = [];
+        const idSeen = Object.create(null);
+        if (tm && Array.isArray(tm.edges) && tm.edges.length > 0) {
+            for (let i = 0; i < capped.length; i++) {
+                const n = capped[i];
+                const nid = String(n.id !== undefined ? n.id : (n.name || ('n_' + i)));
+                if (!idSeen[nid]) {
+                    idSeen[nid] = true;
+                    dagNodes.push(Object.assign({}, n, { id: nid }));
+                }
+            }
+            for (let i = 0; i < tm.edges.length; i++) {
+                const e = tm.edges[i];
+                if (e && idSeen[String(e.from)] && idSeen[String(e.to)]) {
+                    dagEdges.push({ from: String(e.from), to: String(e.to) });
+                }
+            }
+        }
+        else {
+            for (let i = 0; i < capped.length; i++) {
+                const n = capped[i];
+                const kindId = 'kind:' + String(n.kind || 'symbol');
+                const modId = 'mod:' + String(n.module || 'core');
+                const symId = 'sym:' + String(n.id !== undefined ? n.id : (n.name || ('n_' + i)));
+                if (!idSeen[kindId]) {
+                    idSeen[kindId] = true;
+                    dagNodes.push({ id: kindId, name: String(n.kind || 'symbol'), kind: 'layer_kind', loc: 1, cc: 1, hits: 0, active_recent: false, suites: [] });
+                }
+                if (!idSeen[modId]) {
+                    idSeen[modId] = true;
+                    dagNodes.push({ id: modId, name: String(n.module || 'core'), kind: 'layer_module', loc: 1, cc: 1, hits: 0, active_recent: false, suites: [] });
+                }
+                if (!idSeen[symId]) {
+                    idSeen[symId] = true;
+                    dagNodes.push(Object.assign({}, n, { id: symId }));
+                }
+                dagEdges.push({ from: kindId, to: modId });
+                dagEdges.push({ from: modId, to: symId });
+            }
+        }
+        const dag = esvLayoutLayeredDag(dagNodes, dagEdges, { width: 960, height: 420 });
+        if (!dag.ok) {
+            if (emptyEl) {
+                emptyEl.textContent = 'Layered DAG rejected: ' + dag.error;
+                emptyEl.hidden = false;
+            }
+            traceTmState.rects = [];
+            dagStatsLabel = ' | dag rejected (' + dag.error + ')';
+        }
+        else {
+            if (emptyEl)
+                emptyEl.hidden = true;
+            const baseFrag = document.createDocumentFragment();
+            const surfFrag = document.createDocumentFragment();
+            const pulseFrag = document.createDocumentFragment();
+            const rects = [];
+            for (let i = 0; i < dag.edges.length; i++) {
+                const e = dag.edges[i];
+                const pu = dag.positions[e.from];
+                const pv = dag.positions[e.to];
+                if (!pu || !pv)
+                    continue;
+                const line = document.createElementNS(TRACE_TM_SVG_NS, 'line');
+                line.setAttribute('x1', (pu.x + pu.w / 2).toFixed(1));
+                line.setAttribute('y1', (pu.y + pu.h).toFixed(1));
+                line.setAttribute('x2', (pv.x + pv.w / 2).toFixed(1));
+                line.setAttribute('y2', pv.y.toFixed(1));
+                line.setAttribute('class', 'tm-dag-edge');
+                baseFrag.appendChild(line);
+            }
+            const placedIds = Object.keys(dag.positions);
+            for (let i = 0; i < placedIds.length; i++) {
+                const p = dag.positions[placedIds[i]];
+                const n = p.node;
+                const entry = { node: n, x: p.x, y: p.y, w: p.w, h: p.h };
+                rects.push(entry);
+                const r = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                r.setAttribute('x', p.x.toFixed(1));
+                r.setAttribute('y', p.y.toFixed(1));
+                r.setAttribute('width', p.w.toFixed(1));
+                r.setAttribute('height', p.h.toFixed(1));
+                r.setAttribute('fill', traceTmCovFill(n));
+                r.setAttribute('class', 'tm-dag-node');
+                r.addEventListener('pointermove', (ev) => traceTmShowHover(entry, ev));
+                r.addEventListener('pointerleave', traceTmHideTooltip);
+                baseFrag.appendChild(r);
+                if (p.w >= 34 && p.h >= 16) {
+                    const lbl = document.createElementNS(TRACE_TM_SVG_NS, 'text');
+                    lbl.setAttribute('x', (p.x + 4).toFixed(1));
+                    lbl.setAttribute('y', (p.y + Math.min(14, p.h - 4)).toFixed(1));
+                    lbl.setAttribute('class', 'tm-node-label');
+                    const maxChars = Math.max(3, Math.floor((p.w - 8) / 6.5));
+                    const rawName = String(n.name || placedIds[i]);
+                    lbl.textContent = rawName.length > maxChars ? rawName.slice(0, maxChars - 1) + '…' : rawName;
+                    baseFrag.appendChild(lbl);
+                }
+                if (n.is_surface) {
+                    const sr = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                    sr.setAttribute('x', (p.x + 1).toFixed(1));
+                    sr.setAttribute('y', (p.y + 1).toFixed(1));
+                    sr.setAttribute('width', Math.max(0, p.w - 2).toFixed(1));
+                    sr.setAttribute('height', Math.max(0, p.h - 2).toFixed(1));
+                    sr.setAttribute('class', 'tm-surface-ring');
+                    surfFrag.appendChild(sr);
+                }
+                if (n.active_recent) {
+                    const pr = document.createElementNS(TRACE_TM_SVG_NS, 'rect');
+                    pr.setAttribute('x', (p.x + 1).toFixed(1));
+                    pr.setAttribute('y', (p.y + 1).toFixed(1));
+                    pr.setAttribute('width', Math.max(0, p.w - 2).toFixed(1));
+                    pr.setAttribute('height', Math.max(0, p.h - 2).toFixed(1));
+                    pr.setAttribute('class', 'tm-pulse-ring');
+                    pulseFrag.appendChild(pr);
+                }
+            }
+            traceTmState.rects = rects;
+            baseG.appendChild(baseFrag);
+            surfaceG.appendChild(surfFrag);
+            pulseG.appendChild(pulseFrag);
+            dagStatsLabel = ' | dag crossings ' + String(dag.crossings) + '/' + String(dag.naiveCrossings);
+        }
     }
     else {
         if (emptyEl)
@@ -23758,7 +25010,8 @@ function renderTraceTreemap() {
     if (perfEl) {
         perfEl.textContent = 'render ' + dt.toFixed(1) + 'ms | poll '
             + (traceTmState.currentIntervalMs / 1000).toFixed(1) + 's'
-            + (backedOff ? ' (slow-render backoff)' : '');
+            + (backedOff ? ' (slow-render backoff)' : '')
+            + dagStatsLabel;
     }
 }
 function traceTmReschedulePoll() {
@@ -23767,8 +25020,13 @@ function traceTmReschedulePoll() {
         traceTmState.timerId = null;
     }
     const cb = document.getElementById('trace_tm_autopoll');
-    if (cb && cb.checked) {
+    const panel = document.getElementById('trace_tm_panel');
+    if (cb && cb.checked && !document.hidden && esvIsSurfaceVisible(panel)) {
         traceTmState.timerId = setInterval(() => {
+            if (document.hidden || !esvIsSurfaceVisible(document.getElementById('trace_tm_panel'))) {
+                traceTmReschedulePoll();
+                return;
+            }
             requestTraceTmRefresh();
         }, traceTmState.currentIntervalMs);
     }
@@ -23818,15 +25076,21 @@ function requestTraceTmRefresh() {
 }
 function wireTraceTreemap() {
     const refBtn = document.getElementById('trace_tm_refresh');
+    const viewSel = document.getElementById('trace_tm_view');
     const modeSel = document.getElementById('trace_tm_mode');
     const filterInp = document.getElementById('trace_tm_filter');
+    const showAllCb = document.getElementById('trace_tm_show_all');
     const autoCb = document.getElementById('trace_tm_autopoll');
     if (refBtn)
         refBtn.addEventListener('click', () => requestTraceTmRefresh());
+    if (viewSel)
+        viewSel.addEventListener('change', () => renderTraceTreemap());
     if (modeSel)
         modeSel.addEventListener('change', () => requestTraceTmRefresh());
     if (filterInp)
         filterInp.addEventListener('input', () => renderTraceTreemap());
+    if (showAllCb)
+        showAllCb.addEventListener('change', () => renderTraceTreemap());
     if (autoCb) {
         autoCb.addEventListener('change', () => {
             if (autoCb.checked) {
@@ -23848,6 +25112,7 @@ function wireTraceTreemap() {
     }
 }
 document.addEventListener('DOMContentLoaded', () => {
+    esvMountAllOverlaysToRoot();
     wire();
     wireImageStudio();
     wireTraceTreemap();

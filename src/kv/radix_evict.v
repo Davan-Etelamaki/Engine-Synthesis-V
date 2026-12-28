@@ -319,11 +319,14 @@ pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int 
 			}
 		}
 	}
-	// Pass 2: enforce bounded cap on remaining offloaded leaf nodes by oldest last_access.
+	// Pass 2: enforce bounded cap on remaining unpinned offloaded leaf nodes by oldest last_access.
 	mut off_leaves := []EvictHeapEntry{}
 	for i := 1; i < rt.nodes.len; i++ {
 		n := rt.nodes[i]
 		if !n.alive || n.page_id >= 0 || (!n.offloaded_to_ram && n.offloaded_phash == 0) {
+			continue
+		}
+		if n.ref_count > 0 {
 			continue
 		}
 		if n.children.len == 0 && n.compacted_page_ids.len == 0 {
@@ -342,14 +345,27 @@ pub fn (mut rt RadixTree) prune_orphaned_offloaded_nodes(max_offloaded int) int 
 			if a.tick > b.tick {
 				return 1
 			}
-			return if a.node_idx < b.node_idx { -1 } else if a.node_idx > b.node_idx { 1 } else { 0 }
+			return if a.node_idx < b.node_idx {
+				-1
+			} else if a.node_idx > b.node_idx {
+				1
+			} else {
+				0
+			}
 		})
 		excess := off_leaves.len - cap_n
 		for k := 0; k < excess; k++ {
 			idx := off_leaves[k].node_idx
+			if rt.nodes[idx].ref_count > 0 {
+				continue
+			}
+			ckpt_id := rt.nodes[idx].gdn_checkpoint_id
 			rt.nodes[idx].offloaded_to_ram = false
 			rt.nodes[idx].offloaded_phash = 0
 			rt.drop_offloaded_node(idx)
+			if ckpt_id >= 0 && rt.on_evict_gdn_ckpt != unsafe { nil } {
+				rt.on_evict_gdn_ckpt(ckpt_id)
+			}
 			pruned++
 		}
 	}
@@ -460,11 +476,6 @@ fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted
 	if ckpt_id >= 0 {
 		evicted_ckpts << ckpt_id
 	}
-}
-
-pub fn (mut rt RadixTree) evict_lru(need_pages int) []int {
-	evicted_pages, _ := rt.evict_lru_with_checkpoints(need_pages)
-	return evicted_pages
 }
 
 pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []int) {

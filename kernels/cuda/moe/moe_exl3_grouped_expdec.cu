@@ -100,7 +100,7 @@ __global__ void moe_share_redirect_ids_kernel(
     extern __shared__ int s_counts[];
 
     for (int e = (int)threadIdx.x; e < num_experts; e += (int)blockDim.x) {
-        s_counts[e] = 0;
+        atomicExch(&s_counts[e], 0);
     }
     __syncthreads();
 

@@ -181,7 +181,9 @@ fn rca_t_skip_line(trimmed string) bool {
 	// re_skip_prefix
 	prefixes := ['local ', 'local\t', 'export ', 'export\t', 'echo ', 'echo\t', 'printf ',
 		'printf\t', 'cat ', 'cat\t', 'grep ', 'grep\t', 'awk ', 'awk\t', 'sed ', 'sed\t',
-		'sha256sum ', 'sha256sum\t', 'cp ', 'cp\t', 'mv ', 'mv\t', 'chmod ', 'chmod\t', 'find ',
+		'sha256sum ', 'sha256sum\t', 'sha256_file ', 'sha256_file\t', 'atomic_copy_verified ',
+		'atomic_copy_verified\t', 'if atomic_copy_verified ', 'if ! atomic_copy_verified ',
+		'! atomic_copy_verified ', 'cp ', 'cp\t', 'mv ', 'mv\t', 'chmod ', 'chmod\t', 'find ',
 		'find\t', 'test ', 'test\t', '[', 'rm ', 'rm\t', 'pgrep ', 'pgrep\t', 'ps ', 'ps\t',
 		'objdump ', 'objdump\t', 'readlink ', 'readlink\t', 'make ', 'make\t', 'assert_', 'usage',
 		'-h|--help', '--help']
@@ -210,8 +212,8 @@ fn rca_t_skip_line(trimmed string) bool {
 		}
 		if rca_starts_at(trimmed, k, '="\$(') {
 			rest := trimmed[k + 4..]
-			for cmd in ['sha256sum', 'md5sum', 'objdump', 'readlink', 'basename', 'dirname', 'stat',
-				'file', 'ls'] {
+			for cmd in ['sha256sum', 'sha256_file', 'md5sum', 'objdump', 'readlink', 'basename',
+				'dirname', 'stat', 'file', 'ls'] {
 				if rest.starts_with(cmd) && rest.len > cmd.len && rca_is_blank(rest[cmd.len]) {
 					return true
 				}
@@ -250,12 +252,13 @@ fn rca_collect_scripts_sh(repo_root string) []string {
 	all := walk_corpus(scripts_dir, default_skip_dirs())
 	gates_prefix := '${scripts_dir}/gates/'
 	check_prefix := '${scripts_dir}/check_'
+	rs_helpers := '${scripts_dir}/lib/runtime_safety_helpers.sh'
 	mut out := []string{cap: all.len}
 	for f in all {
 		if !f.ends_with('.sh') {
 			continue
 		}
-		if f.starts_with(gates_prefix) || f.starts_with(check_prefix) {
+		if f.starts_with(gates_prefix) || f.starts_with(check_prefix) || f == rs_helpers {
 			continue
 		}
 		out << f

@@ -355,6 +355,7 @@ fn nc_gs_run_state_case(n_gdp int, sid int, t_idx int, q_b int, k_b int, v_b int
 }
 
 fn test_nc_gdp_state_batch_ffi() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -367,6 +368,7 @@ fn test_nc_gdp_state_batch_ffi() {
 }
 
 fn test_nc_wide_res_shortcut_ffi() {
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

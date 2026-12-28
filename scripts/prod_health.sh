@@ -100,6 +100,8 @@ echo "pid=${PID:-none} port${TARGET_PORT}_http=$PORT(v1/model) gpu=\"$GPU\""
 [ -n "$CMD_FAULT" ] && echo "runtime_source_fault: $CMD_FAULT"
 if [ -n "$PID" ] && [ "$PORT" = "200" ] && [ -z "$TREE_FAULT" ] && [ -z "$CMD_FAULT" ]; then
     echo "VERDICT: UP — prod serves /v1/model on :${TARGET_PORT}"; exit 0
+elif [ -n "$PID" ] && [ "$PORT" = "401" ] && [ -z "$API_KEY" ] && [ -z "$TREE_FAULT" ] && [ -z "$CMD_FAULT" ]; then
+    echo "VERDICT: UP (auth-enforced 401 on /v1/model; pass PH_API_KEY/ESV_API_KEY for 200 check) — :${TARGET_PORT}"; exit 0
 elif [ -n "$PROBE_ERR" ] && [ -n "$PID" ]; then
     echo "VERDICT: NOT MEASURED — engine process alive but the liveness probe binary failed — $PROBE_ERR"; exit 2
 elif [ -n "$PID" ] && [ -n "$TREE_FAULT$CMD_FAULT" ]; then

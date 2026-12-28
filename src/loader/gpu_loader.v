@@ -25,9 +25,6 @@ const preload_chunk_bytes = u64(16 * 1024 * 1024)
 const preload_slab_pad = u64(64 * 1024)
 const preload_max_hole_bytes = u64(1024 * 1024)
 const preload_max_workers = 6
-const preload_fadv_dontneed = 4
-const preload_fadv_noreuse = 5
-const preload_page_size = u64(4096)
 
 fn C.mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr
 fn C.munmap(addr voidptr, length u64) int
@@ -80,7 +77,12 @@ pub fn new_arena_allocator(budget_bytes u64) ArenaAllocator {
 	}
 }
 
+pub const max_arena_regions = 1024
+
 pub fn (mut a ArenaAllocator) reserve(name string, bytes u64) !ArenaRegion {
+	if a.regions.len >= max_arena_regions {
+		return error('arena region limit exceeded reserving ${name}: ${a.regions.len} >= ${max_arena_regions}')
+	}
 	off := align_up(a.cursor, arena_align)
 	end := off + bytes
 	if a.total_budget > 0 && end > a.total_budget {
@@ -729,7 +731,10 @@ pub fn (a &DeviceArena) can_grow_dynamic_arena(additional_bytes u64) bool {
 		}
 		return a.plan.cursor + need <= a.plan.total_budget
 	}
-	free_b, _ := cuda.mem_info_bytes() or { return false }
+	free_b, _ := cuda.mem_info_bytes() or {
+		eprintln('[loader] WARN: DeviceArena.can_grow_dynamic_arena mem_info_bytes: ${err}')
+		return false
+	}
 	return free_b >= need
 }
 
@@ -861,6 +866,7 @@ pub mut:
 	loaded_bytes    u64
 	loaded_count    int
 	q4bin_manifest  ?Q4BinManifest
+	q4bin_error     string
 	weight_keeper   WeightKeeperRegistry
 }
 
@@ -875,11 +881,13 @@ pub fn new_shard_loader(manifest ModelManifest, arena &DeviceArena, dry_run bool
 		}
 	}
 	mut q4_opt := ?Q4BinManifest(none)
+	mut q4_err := ''
 	if manifest.dir.len > 0 {
 		q4_path := os.join_path(manifest.dir, 'model.q4bin')
 		if os.exists(q4_path) {
 			m := open_q4bin_image(q4_path) or {
-				eprintln('[loader] ERROR: corrupt or unreadable q4bin image ${q4_path}: ${err}')
+				q4_err = 'corrupt or unreadable q4bin image ${q4_path}: ${err}'
+				eprintln('[loader] ERROR: ${q4_err}')
 				Q4BinManifest{}
 			}
 			if m.path.len > 0 {
@@ -900,6 +908,7 @@ pub fn new_shard_loader(manifest ModelManifest, arena &DeviceArena, dry_run bool
 		mmap_ptrs:      map[string]voidptr{}
 		mmap_sizes:     map[string]u64{}
 		q4bin_manifest: q4_opt
+		q4bin_error:    q4_err
 		weight_keeper:  new_weight_keeper_registry()
 	}
 }

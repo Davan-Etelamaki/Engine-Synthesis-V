@@ -43,10 +43,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &ForwardBatch, bsz int, ro
 		if batch.candidate_token_ids.len > 0 {
 			n_dry_rows := if rows == bsz && bsz > 1 { sample_rows } else { 1 }
 			out_cand_logits = []f32{len: batch.candidate_token_ids.len, init: f32(0.0)}
-			out_batch_cand_logits = [][]f32{cap: n_dry_rows}
-			for _ in 0 .. n_dry_rows {
-				out_batch_cand_logits << []f32{len: batch.candidate_token_ids.len, init: f32(0.0)}
-			}
+			out_batch_cand_logits = [][]f32{len: n_dry_rows, init: []f32{len: batch.candidate_token_ids.len, init: f32(0.0)}}
 		}
 		if !is_dense_arch {
 			trace << 'final:hc_collapse_f16+lm_head+cast_f16_to_f32+es_sample_top_k_p(rows=${sample_rows},vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
@@ -776,6 +773,21 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &ForwardBatch, bsz int, ro
 								return error('sample_top_k_p failed: rc=${rc_samp}')
 							}
 						}
+					} else if sample_rows == 2 && batch.temperature <= 0.0 && !has_penalties
+						&& batch.token_bitmask.len == 0 && batch.logit_bias.len == 0
+						&& !batch.want_logprobs && batch.row_samplers.len == 0
+						&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0
+						&& vocab_size > 0 && m.act.logits != unsafe { nil }
+						&& m.act.d_out_tokens != unsafe { nil } && cuda.is_cuda_enabled() {
+						// FP32 row-major logits stride = vocab_size * 4 bytes (full non-chunked buffer: sample_rows <= chunk_cap).
+						logits0 := unsafe { &f32(m.act.logits) }
+						logits1 := unsafe { &f32(u64(m.act.logits) + u64(vocab_size) * 4) }
+						rc_da := cuda.common_dual_argmax_f32(logits0, logits1, i32(vocab_size),
+							m.act.d_out_tokens, m.streams.compute)
+						if rc_da != 0 {
+							return error('common_dual_argmax_f32 failed: rc=${rc_da}')
+						}
+						used_fast_sample = true
 					} else {
 						eff_seed := if batch.temperature <= 0.0 { u64(0) } else { batch.rng_seed }
 						m.sample_prepared_logits_rows(batch, sample_rows, 0, sample_rows, vocab_size,
@@ -849,19 +861,17 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &ForwardBatch, bsz int, ro
 				}
 			}
 			if want_cands {
-				out_batch_cand_logits = [][]f32{cap: n_cand_rows}
+				out_batch_cand_logits = [][]f32{len: n_cand_rows, init: []f32{len: batch.candidate_token_ids.len}}
 				for r := 0; r < n_cand_rows; r++ {
 					row_off := r * vocab_size
-					mut row_vals := []f32{len: batch.candidate_token_ids.len}
 					for ci, tid in batch.candidate_token_ids {
 						idx := int(tid)
 						if idx >= 0 && idx < vocab_size {
-							row_vals[ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
+							out_batch_cand_logits[r][ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
 						} else {
-							row_vals[ci] = f32(-1e30)
+							out_batch_cand_logits[r][ci] = f32(-1e30)
 						}
 					}
-					out_batch_cand_logits << row_vals
 				}
 				if out_batch_cand_logits.len > 0 {
 					if m.cfg.cjk_head_block {
@@ -885,19 +895,17 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch &ForwardBatch, bsz int, ro
 				mut cand_host_f16 := []u16{len: n_f16}
 				src_ptr := unsafe { voidptr(u64(m.act.logits_f16) + u64(src_row_start) * u64(vocab_size) * 2) }
 				m.streams.dma_d2h_sync(cand_host_f16.data, src_ptr, u64(n_f16) * 2)
-				out_batch_cand_logits = [][]f32{cap: n_cand_rows}
+				out_batch_cand_logits = [][]f32{len: n_cand_rows, init: []f32{len: batch.candidate_token_ids.len}}
 				for r := 0; r < n_cand_rows; r++ {
 					row_off := r * vocab_size
-					mut row_vals := []f32{len: batch.candidate_token_ids.len}
 					for ci, tid in batch.candidate_token_ids {
 						idx := int(tid)
 						if idx >= 0 && idx < vocab_size {
-							row_vals[ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
+							out_batch_cand_logits[r][ci] = f16_u16_to_f32(cand_host_f16[row_off + idx])
 						} else {
-							row_vals[ci] = f32(-1e30)
+							out_batch_cand_logits[r][ci] = f32(-1e30)
 						}
 					}
-					out_batch_cand_logits << row_vals
 				}
 				if out_batch_cand_logits.len > 0 {
 					if m.cfg.cjk_head_block {
@@ -1040,12 +1048,7 @@ fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch &ForwardBatch, sample
 					r_hist_stride = i32(h_len)
 					need_h := u64(h_len) * 4
 					m.ensure_penalty_bufs(need_h, 4)!
-					if m.host_hist_scratch.len < h_len {
-						m.host_hist_scratch = []i32{len: h_len}
-					}
-					if m.host_lens_scratch.len < 1 {
-						m.host_lens_scratch = []i32{len: 1}
-					}
+					m.ensure_host_penalty_scratch(h_len)
 					for hi := 0; hi < h_len; hi++ {
 						m.host_hist_scratch[hi] = i32(rs.history_tokens[h_start + hi])
 					}
@@ -1287,4 +1290,13 @@ pub fn pack_row_sampler_histories(rows []RowSamplerSpec, use_gen bool, mut h_buf
 		l_buf[sr] = i32(h_len)
 	}
 	return max_len
+}
+
+fn (mut m Qwen4ExpModel) ensure_host_penalty_scratch(h_len int) {
+	if m.host_hist_scratch.len < h_len {
+		m.host_hist_scratch = []i32{len: h_len}
+	}
+	if m.host_lens_scratch.len < 1 {
+		m.host_lens_scratch = []i32{len: 1}
+	}
 }

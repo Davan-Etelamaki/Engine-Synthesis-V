@@ -296,9 +296,15 @@ struct MoeExpertsFixture {
         const size_t gu_u32 = ((size_t)(hidden_dim >> 4) * (size_t)(inter_dim >> 4)) * (size_t)(8 * bpw);
         const size_t dn_u32 = ((size_t)(inter_dim >> 4) * (size_t)(hidden_dim >> 4)) * (size_t)(8 * bpw);
 
-        h_g_tr.resize((size_t)num_experts); h_g_suh.resize((size_t)num_experts); h_g_svh.resize((size_t)num_experts);
-        h_u_tr.resize((size_t)num_experts); h_u_suh.resize((size_t)num_experts); h_u_svh.resize((size_t)num_experts);
-        h_d_tr.resize((size_t)num_experts); h_d_suh.resize((size_t)num_experts); h_d_svh.resize((size_t)num_experts);
+        h_g_tr.resize((size_t)num_experts);
+        h_g_suh.resize((size_t)num_experts);
+        h_g_svh.resize((size_t)num_experts);
+        h_u_tr.resize((size_t)num_experts);
+        h_u_suh.resize((size_t)num_experts);
+        h_u_svh.resize((size_t)num_experts);
+        h_d_tr.resize((size_t)num_experts);
+        h_d_suh.resize((size_t)num_experts);
+        h_d_svh.resize((size_t)num_experts);
 
         Xorshift32 rng(seed);
         auto upload = [](const void* src, size_t bytes) -> void* {
@@ -335,16 +341,28 @@ struct MoeExpertsFixture {
             CUDA_CHECK(cudaMemcpy(d, ptrs.data(), ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
             return (const void* const*)d;
         };
-        d_g_tr = upload_ptrs(h_g_tr); d_g_suh = upload_ptrs(h_g_suh); d_g_svh = upload_ptrs(h_g_svh);
-        d_u_tr = upload_ptrs(h_u_tr); d_u_suh = upload_ptrs(h_u_suh); d_u_svh = upload_ptrs(h_u_svh);
-        d_d_tr = upload_ptrs(h_d_tr); d_d_suh = upload_ptrs(h_d_suh); d_d_svh = upload_ptrs(h_d_svh);
+        d_g_tr = upload_ptrs(h_g_tr);
+        d_g_suh = upload_ptrs(h_g_suh);
+        d_g_svh = upload_ptrs(h_g_svh);
+        d_u_tr = upload_ptrs(h_u_tr);
+        d_u_suh = upload_ptrs(h_u_suh);
+        d_u_svh = upload_ptrs(h_u_svh);
+        d_d_tr = upload_ptrs(h_d_tr);
+        d_d_suh = upload_ptrs(h_d_suh);
+        d_d_svh = upload_ptrs(h_d_svh);
     }
 
     void destroy() {
         for (int32_t e = 0; e < num_experts; ++e) {
-            CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
-            CUDA_CHECK(cudaFree(h_u_tr[e])); CUDA_CHECK(cudaFree(h_u_suh[e])); CUDA_CHECK(cudaFree(h_u_svh[e]));
-            CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+            CUDA_CHECK(cudaFree(h_g_tr[e]));
+            CUDA_CHECK(cudaFree(h_g_suh[e]));
+            CUDA_CHECK(cudaFree(h_g_svh[e]));
+            CUDA_CHECK(cudaFree(h_u_tr[e]));
+            CUDA_CHECK(cudaFree(h_u_suh[e]));
+            CUDA_CHECK(cudaFree(h_u_svh[e]));
+            CUDA_CHECK(cudaFree(h_d_tr[e]));
+            CUDA_CHECK(cudaFree(h_d_suh[e]));
+            CUDA_CHECK(cudaFree(h_d_svh[e]));
         }
         CUDA_CHECK(cudaFree(const_cast<void**>(d_g_tr)));
         CUDA_CHECK(cudaFree(const_cast<void**>(d_g_suh)));
@@ -1235,8 +1253,12 @@ void proof_moe_mxfp8_router_swapab_prefetch_boundaries(int& fails) {
         CUDA_CHECK(cudaDeviceSynchronize());
         report_case("moe_prefetch_l2_null_zero_valid", pf_ok && pf_adv_null && pf_zero_ok, 0.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-        CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_rw)); CUDA_CHECK(cudaFree(d_y));
-        CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts)); CUDA_CHECK(cudaFree(d_ptrs));
+        CUDA_CHECK(cudaFree(d_x));
+        CUDA_CHECK(cudaFree(d_rw));
+        CUDA_CHECK(cudaFree(d_y));
+        CUDA_CHECK(cudaFree(d_ids));
+        CUDA_CHECK(cudaFree(d_wts));
+        CUDA_CHECK(cudaFree(d_ptrs));
     }
 }
 
@@ -1285,7 +1307,10 @@ void proof_gemv_law33_and_roofline(int& fails) {
     make_pm1_signs(h_svh, n_dim, rng, 0.25f);
     law33::GuardedBuf<uint32_t> g_tr(tr_u32);
     law33::GuardedBuf<half> g_x(k_dim), g_suh(k_dim), g_svh(n_dim), g_wx(k_dim), g_y(n_dim);
-    g_tr.upload(h_tr); g_x.upload(h_x); g_suh.upload(h_suh); g_svh.upload(h_svh);
+    g_tr.upload(h_tr);
+    g_x.upload(h_x);
+    g_suh.upload(h_suh);
+    g_svh.upload(h_svh);
     g_y.poison_and_verify(3);
     ES_CHECK(es_gemv_exl3_had(g_x.cptr(), g_tr.cptr(), g_suh.cptr(), g_svh.cptr(),
                               g_wx.ptr(), g_y.ptr(), 1, k_dim, n_dim, bpw, 0, nullptr));

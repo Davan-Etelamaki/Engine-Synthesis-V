@@ -28,6 +28,7 @@ fn nc_free_ptr_table_ref(p &&voidptr) {
 	}
 }
 
+@[unsafe]
 fn nc_build_outer_layer_table(inner []&voidptr) !&voidptr {
 	if inner.len == 0 {
 		return unsafe { nil }
@@ -57,14 +58,14 @@ fn (mut m Qwen4ExpModel) invalidate_nc_graphs_before_free(reason string) ! {
 }
 
 fn (mut m Qwen4ExpModel) rebuild_nc_gdp_layer_ptrs() ! {
-	new_q := nc_build_outer_layer_table(m.nc.d_gdp_conv_q_ptrs)!
-	new_k := nc_build_outer_layer_table(m.nc.d_gdp_conv_k_ptrs) or {
+	new_q := unsafe { nc_build_outer_layer_table(m.nc.d_gdp_conv_q_ptrs)! }
+	new_k := unsafe { nc_build_outer_layer_table(m.nc.d_gdp_conv_k_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
 		return err
 	}
-	new_v := nc_build_outer_layer_table(m.nc.d_gdp_conv_v_ptrs) or {
+	new_v := unsafe { nc_build_outer_layer_table(m.nc.d_gdp_conv_v_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
@@ -73,7 +74,7 @@ fn (mut m Qwen4ExpModel) rebuild_nc_gdp_layer_ptrs() ! {
 		}
 		return err
 	}
-	new_s := nc_build_outer_layer_table(m.nc.d_gdp_ssm_ptrs) or {
+	new_s := unsafe { nc_build_outer_layer_table(m.nc.d_gdp_ssm_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
@@ -102,14 +103,14 @@ fn (mut m Qwen4ExpModel) rebuild_nc_gdp_layer_ptrs() ! {
 }
 
 fn (mut m Qwen4ExpModel) rebuild_nc_verify_gdp_layer_ptrs() ! {
-	new_q := nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_q_ptrs)!
-	new_k := nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_k_ptrs) or {
+	new_q := unsafe { nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_q_ptrs)! }
+	new_k := unsafe { nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_k_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
 		return err
 	}
-	new_v := nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_v_ptrs) or {
+	new_v := unsafe { nc_build_outer_layer_table(m.nc.d_verify_gdp_conv_v_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
@@ -118,7 +119,7 @@ fn (mut m Qwen4ExpModel) rebuild_nc_verify_gdp_layer_ptrs() ! {
 		}
 		return err
 	}
-	new_s := nc_build_outer_layer_table(m.nc.d_verify_gdp_ssm_ptrs) or {
+	new_s := unsafe { nc_build_outer_layer_table(m.nc.d_verify_gdp_ssm_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
@@ -147,14 +148,14 @@ fn (mut m Qwen4ExpModel) rebuild_nc_verify_gdp_layer_ptrs() ! {
 }
 
 fn (mut m Qwen4ExpModel) rebuild_nc_stage_gdp_layer_ptrs() ! {
-	new_q := nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_q_ptrs)!
-	new_k := nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_k_ptrs) or {
+	new_q := unsafe { nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_q_ptrs)! }
+	new_k := unsafe { nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_k_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
 		return err
 	}
-	new_v := nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_v_ptrs) or {
+	new_v := unsafe { nc_build_outer_layer_table(m.nc.d_stage_gdp_conv_v_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}
@@ -163,7 +164,7 @@ fn (mut m Qwen4ExpModel) rebuild_nc_stage_gdp_layer_ptrs() ! {
 		}
 		return err
 	}
-	new_s := nc_build_outer_layer_table(m.nc.d_stage_gdp_ssm_ptrs) or {
+	new_s := unsafe { nc_build_outer_layer_table(m.nc.d_stage_gdp_ssm_ptrs) } or {
 		if new_q != unsafe { nil } {
 			cuda.free_device(voidptr(new_q))
 		}

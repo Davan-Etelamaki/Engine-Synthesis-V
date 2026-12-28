@@ -41,8 +41,14 @@ __device__ __forceinline__ void moe_group_fused_1cta_body(
     int32_t c_loc[EPT];
     const int4 cv0 = reinterpret_cast<const int4*>(&sh_counts[base])[0];
     const int4 cv1 = reinterpret_cast<const int4*>(&sh_counts[base])[1];
-    c_loc[0] = cv0.x; c_loc[1] = cv0.y; c_loc[2] = cv0.z; c_loc[3] = cv0.w;
-    c_loc[4] = cv1.x; c_loc[5] = cv1.y; c_loc[6] = cv1.z; c_loc[7] = cv1.w;
+    c_loc[0] = cv0.x;
+    c_loc[1] = cv0.y;
+    c_loc[2] = cv0.z;
+    c_loc[3] = cv0.w;
+    c_loc[4] = cv1.x;
+    c_loc[5] = cv1.y;
+    c_loc[6] = cv1.z;
+    c_loc[7] = cv1.w;
     int32_t p_sum = 0, t_sum = 0;
     #pragma unroll
     for (int i = 0; i < EPT; ++i) {
@@ -685,7 +691,10 @@ void moe_exl3_gu_ksplit_w4_kernel(
         float acc[8][4];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
+            acc[j][0] = 0.0f;
+            acc[j][1] = 0.0f;
+            acc[j][2] = 0.0f;
+            acc[j][3] = 0.0f;
         }
 
         if constexpr (bits > 0) {
@@ -789,11 +798,17 @@ void moe_exl3_gu_ksplit_w4_kernel(
                 for (int s = 0; s < split_k; ++s) {
                     const float* gp = gu_sk_partials + (((size_t)s * (size_t)total_pairs + (size_t)p) * (size_t)inter_dim) + n0;
                     const float4 gv = __ldcg(reinterpret_cast<const float4*>(gp) + lane);
-                    g0 += gv.x; g1 += gv.y; g2 += gv.z; g3 += gv.w;
+                    g0 += gv.x;
+                    g1 += gv.y;
+                    g2 += gv.z;
+                    g3 += gv.w;
 
                     const float* up = gu_sk_partials + ((((size_t)split_k + (size_t)s) * (size_t)total_pairs + (size_t)p) * (size_t)inter_dim) + n0;
                     const float4 uv = __ldcg(reinterpret_cast<const float4*>(up) + lane);
-                    u0 += uv.x; u1 += uv.y; u2 += uv.z; u3 += uv.w;
+                    u0 += uv.x;
+                    u1 += uv.y;
+                    u2 += uv.z;
+                    u3 += uv.w;
                 }
                 if (g_svh) {
                     moe_fwht128_warp(g0, g1, g2, g3, lane, r_scale);
@@ -924,7 +939,10 @@ void moe_exl3_gu_fused_w8_kernel(
         float acc[8][4];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            acc[j][0] = 0.0f; acc[j][1] = 0.0f; acc[j][2] = 0.0f; acc[j][3] = 0.0f;
+            acc[j][0] = 0.0f;
+            acc[j][1] = 0.0f;
+            acc[j][2] = 0.0f;
+            acc[j][3] = 0.0f;
         }
 
         if (inline_rot) {

@@ -4,7 +4,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
+#include <signal.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -149,14 +151,19 @@ int es_perf_probe_run(char *const argv[], es_proc_sample_t *out) {
     if (leader >= 0) {
         perf_fds[0] = (int)leader;
         out->hw_counters_available = 1;
+        out->perf_ioctl_ok = 1;
         for (int i = 1; i < 5; i++) {
             long fd = open_hw_counter(perf_cfgs[i], pid, perf_fds[0], 0);
             if (fd >= 0) {
                 perf_fds[i] = (int)fd;
             }
         }
+        if (ioctl(perf_fds[0], PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP) != 0) {
+            out->perf_ioctl_ok = 0;
+        }
     } else {
         out->hw_counters_available = 0;
+        out->perf_ioctl_ok = 0;
     }
 
     struct timespec ts0;
@@ -229,6 +236,9 @@ int es_perf_probe_run(char *const argv[], es_proc_sample_t *out) {
     }
 
     if (out->hw_counters_available) {
+        if (ioctl(perf_fds[0], PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP) != 0) {
+            out->perf_ioctl_ok = 0;
+        }
         out->cycles = read_counter_fd(perf_fds[0]);
         out->instructions = read_counter_fd(perf_fds[1]);
         out->cache_refs = read_counter_fd(perf_fds[2]);
@@ -242,6 +252,110 @@ int es_perf_probe_run(char *const argv[], es_proc_sample_t *out) {
     }
 
     return out->probe_errno;
+}
+
+int es_perf_probe_spawn_pgroup(char *const argv[], int *out_pid) {
+    if (!argv || !argv[0] || !out_pid) {
+        return EINVAL;
+    }
+    *out_pid = -1;
+    int exec_pipe[2] = {-1, -1};
+    if (pipe(exec_pipe) != 0) {
+        return errno;
+    }
+    (void)set_cloexec(exec_pipe[0]);
+    (void)set_cloexec(exec_pipe[1]);
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
+        return e;
+    }
+    if (pid == 0) {
+        close(exec_pipe[0]);
+        (void)setpgid(0, 0);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        execvp(argv[0], argv);
+        int e = errno;
+        (void)write(exec_pipe[1], &e, sizeof(e));
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    close(exec_pipe[1]);
+    int child_err = 0;
+    ssize_t n = read(exec_pipe[0], &child_err, sizeof(child_err));
+    close(exec_pipe[0]);
+    if (n == (ssize_t)sizeof(child_err) && child_err != 0) {
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        return child_err;
+    }
+    *out_pid = (int)pid;
+    return 0;
+}
+
+int es_perf_probe_poll_child(int pid, int *out_done, int *out_exit_code, int *out_term_sig, int64_t *out_max_rss_kib) {
+    if (pid <= 0 || !out_done || !out_exit_code || !out_term_sig || !out_max_rss_kib) {
+        return EINVAL;
+    }
+    *out_done = 0;
+    int status = 0;
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    pid_t w = wait4((pid_t)pid, &status, WNOHANG, &ru);
+    if (w == 0) {
+        return 0;
+    }
+    if (w < 0) {
+        return errno;
+    }
+    *out_done = 1;
+    *out_max_rss_kib = (int64_t)ru.ru_maxrss;
+    if (WIFEXITED(status)) {
+        *out_exit_code = WEXITSTATUS(status);
+        *out_term_sig = 0;
+    } else if (WIFSIGNALED(status)) {
+        *out_exit_code = -1;
+        *out_term_sig = WTERMSIG(status);
+    } else {
+        *out_exit_code = -1;
+        *out_term_sig = 0;
+    }
+    return 0;
+}
+
+int es_perf_probe_kill_pgroup(int pid, int grace_ms) {
+    if (pid <= 0) {
+        return EINVAL;
+    }
+    (void)kill(-(pid_t)pid, SIGTERM);
+    int waited = 0;
+    int step = 20;
+    while (waited < grace_ms) {
+        int st = 0;
+        pid_t w = waitpid((pid_t)pid, &st, WNOHANG);
+        if (w == (pid_t)pid || w < 0) {
+            return 0;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = (long)step * 1000000L;
+        nanosleep(&ts, NULL);
+        waited += step;
+    }
+    (void)kill(-(pid_t)pid, SIGKILL);
+    int st = 0;
+    (void)waitpid((pid_t)pid, &st, WNOHANG);
+    return 0;
 }
 
 uint64_t es_perf_probe_burn(uint64_t iters) {

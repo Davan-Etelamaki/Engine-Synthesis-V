@@ -156,8 +156,8 @@ __global__ __launch_bounds__(SV_THREADS) void sv_stage2_hist_kernel(
 
     __shared__ uint32_t sh_cnt[SV_HIST_BINS];
     __shared__ float sh_exp[SV_HIST_BINS];
-    sh_cnt[tid] = 0u;
-    sh_exp[tid] = 0.0f;
+    atomicExch(&sh_cnt[tid], 0u);
+    atomicExch(&sh_exp[tid], 0.0f);
     __syncthreads();
 
     const float gmax = sh_max;

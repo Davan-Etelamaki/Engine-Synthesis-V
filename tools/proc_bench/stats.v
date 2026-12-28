@@ -32,6 +32,7 @@ struct StatDiffResult {
 	diff_abs        f64
 	diff_pct        f64
 	df              int
+	df_exact        f64
 	t_crit          f64
 	pooled_std      f64
 	std_err         f64
@@ -208,7 +209,7 @@ fn t_table95(df int) f64 {
 
 fn betacf(a f64, b f64, x f64) f64 {
 	max_iter := 200
-	eps := 3.0e-12
+	eps := 3.0e-14
 	fpmin := 1.0e-30
 	qab := a + b
 	qap := a + 1.0
@@ -268,16 +269,18 @@ fn reg_inc_beta(a f64, b f64, x f64) f64 {
 	return 1.0 - bt * betacf(b, a, 1.0 - x) / b
 }
 
-fn student_t_two_sided_p(t_abs f64, df int) f64 {
-	if df < 1 {
+fn student_t_two_sided_p(t_abs f64, df f64) f64 {
+	if df <= 0.0 || math.is_nan(df) || math.is_inf(df, 0) {
 		return 1.0
 	}
-	if t_abs <= 0.0 {
+	if t_abs <= 0.0 || math.is_nan(t_abs) {
 		return 1.0
 	}
-	dff := f64(df)
-	x := dff / (dff + t_abs * t_abs)
-	p := reg_inc_beta(0.5 * dff, 0.5, x)
+	if math.is_inf(t_abs, 0) {
+		return 0.0
+	}
+	x := df / (df + t_abs * t_abs)
+	p := reg_inc_beta(0.5 * df, 0.5, x)
 	if p < 0.0 {
 		return 0.0
 	}
@@ -287,8 +290,8 @@ fn student_t_two_sided_p(t_abs f64, df int) f64 {
 	return p
 }
 
-fn student_t_crit_exact(df int, alpha f64) f64 {
-	if df < 1 || alpha <= 0.0 || alpha >= 1.0 {
+fn student_t_crit_exact(df f64, alpha f64) f64 {
+	if df <= 0.0 || math.is_nan(df) || math.is_inf(df, 0) || alpha <= 0.0 || alpha >= 1.0 || math.is_nan(alpha) {
 		return 0.0
 	}
 	mut lo := 0.0
@@ -296,7 +299,7 @@ fn student_t_crit_exact(df int, alpha f64) f64 {
 	for student_t_two_sided_p(hi, df) > alpha && hi < 1.0e7 {
 		hi *= 2.0
 	}
-	for _ in 0 .. 64 {
+	for _ in 0 .. 80 {
 		mid := 0.5 * (lo + hi)
 		if student_t_two_sided_p(mid, df) > alpha {
 			lo = mid
@@ -305,6 +308,51 @@ fn student_t_crit_exact(df int, alpha f64) f64 {
 		}
 	}
 	return 0.5 * (lo + hi)
+}
+
+fn welch_df(std1 f64, n1 int, std2 f64, n2 int) f64 {
+	if n1 < 2 || n2 < 2 {
+		return f64(if n1 + n2 - 2 > 0 { n1 + n2 - 2 } else { 0 })
+	}
+	v1 := (std1 * std1) / f64(n1)
+	v2 := (std2 * std2) / f64(n2)
+	num := (v1 + v2) * (v1 + v2)
+	d1 := (v1 * v1) / f64(n1 - 1)
+	d2 := (v2 * v2) / f64(n2 - 1)
+	denom := d1 + d2
+	if denom <= 0.0 {
+		return f64(n1 + n2 - 2)
+	}
+	return num / denom
+}
+
+fn required_reps_for_mde(sigma_pct f64, mde_pct f64, alpha f64, power f64) int {
+	if sigma_pct <= 0.0 || mde_pct <= 0.0 || math.is_nan(sigma_pct) || math.is_nan(mde_pct)
+		|| math.is_inf(sigma_pct, 0) || math.is_inf(mde_pct, 0)
+		|| alpha <= 0.0 || alpha >= 1.0 || power <= 0.5 || power >= 1.0 {
+		return 0
+	}
+	beta_two := 2.0 * (1.0 - power)
+	ratio := sigma_pct / mde_pct
+	mut n := 3
+	for _ in 0 .. 50 {
+		df := f64(2 * (n - 1))
+		t_a := student_t_crit_exact(df, alpha)
+		t_b := student_t_crit_exact(df, beta_two)
+		needed_f := 2.0 * ((t_a + t_b) * ratio) * ((t_a + t_b) * ratio)
+		mut next_n := int(math.ceil(needed_f))
+		if next_n < 3 {
+			next_n = 3
+		}
+		if next_n > 10000 {
+			return 10000
+		}
+		if next_n == n {
+			break
+		}
+		n = next_n
+	}
+	return n
 }
 
 fn compute_paired_log_stats(base []f64, cand []f64, drift_pct f64, alpha f64) PairedLogResult {
@@ -351,8 +399,8 @@ fn compute_paired_log_stats(base []f64, cand []f64, drift_pct f64, alpha f64) Pa
 
 	df := n - 1
 	t_stat := if adj_se > 0.0 { mean_lr / adj_se } else { 0.0 }
-	p_val := student_t_two_sided_p(math.abs(t_stat), df)
-	t_crit := student_t_crit_exact(df, eff_alpha)
+	p_val := student_t_two_sided_p(math.abs(t_stat), f64(df))
+	t_crit := student_t_crit_exact(f64(df), eff_alpha)
 
 	ci_low_lr := mean_lr - t_crit * adj_se
 	ci_high_lr := mean_lr + t_crit * adj_se
@@ -453,6 +501,7 @@ fn compute_stat_diff(base MetricSummary, cand MetricSummary, threshold_pct f64) 
 	sp2 := (f64(n1 - 1) * var1 + f64(n2 - 1) * var2) / f64(df)
 	pooled_std := if sp2 > 0.0 { math.sqrt(sp2) } else { 0.0 }
 	std_err := pooled_std * math.sqrt((1.0 / f64(n1)) + (1.0 / f64(n2)))
+	df_ex := welch_df(base.std_dev, n1, cand.std_dev, n2)
 	t_crit := t_table95(df)
 	margin_abs := t_crit * std_err
 
@@ -475,6 +524,7 @@ fn compute_stat_diff(base MetricSummary, cand MetricSummary, threshold_pct f64) 
 		diff_abs:        diff_abs
 		diff_pct:        diff_pct
 		df:              df
+		df_exact:        df_ex
 		t_crit:          t_crit
 		pooled_std:      pooled_std
 		std_err:         std_err

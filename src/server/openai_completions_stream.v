@@ -472,12 +472,17 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 
 	parallel_tool_calls := parse_parallel_tool_calls(req_map)
 	mut msgs, media := parse_messages_with_media_validated(req_map) or {
-		code := if err.msg().starts_with('unsupported_feature:') { 'unsupported_feature' } else { 'invalid_multimodal_role' }
+		code := if err.msg().starts_with('unsupported_feature:') {
+			'unsupported_feature'
+		} else {
+			'invalid_multimodal_role'
+		}
 		write_http_response(mut conn, err_resp(.bad_request, err.msg(), code), false) or {
 			eprintln('[server] stream_chat_completions error write failed: ${err}')
 		}
 		return
 	}
+	msgs, _ = cognition.canonicalize_chat_history(msgs, '')
 	mut tools := cognition.canonicalize_tools(parse_tools(req_map))
 	apply_openai_tool_choice(req_map, mut tools, mut msgs) or {
 		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_tool_choice'), false, '/v1/chat/completions')
@@ -536,6 +541,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		write_http_response_logged(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false, '/v1/chat/completions')
 		return
 	}
+	model.set_cjk_head_block_prompt(prompt)
 	mut init_seg_ids := []u32{}
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {
@@ -851,16 +857,22 @@ fn process_chat_stream_tool_call_delta(mut st ChatStreamToolState, tool_idx int,
 				return evts, cur_idx
 			}
 		}
-		call_id := if ci == 0 {
-			'call_${req_id}_${cur_idx}'
-		} else {
-			'call_${req_id}_${ci}_${cur_idx}'
-		}
 		mut offered_names := []string{cap: tools.len}
 		for t in tools {
 			offered_names << t.function.name
 		}
-		emit_name := cognition.strip_bled_call_id_suffix(td.name, offered_names)
+		emit_name, extracted_id := cognition.split_bled_call_id_suffix(td.name, offered_names)
+		raw_td_id := td.id.trim_space()
+		call_id := if extracted_id.len > 0
+			&& (raw_td_id.len == 0 || raw_td_id.starts_with('call_chatcmpl-')) {
+			extracted_id
+		} else if raw_td_id.len > 0 {
+			raw_td_id
+		} else if ci == 0 {
+			'call_${req_id}_${cur_idx}'
+		} else {
+			'call_${req_id}_${ci}_${cur_idx}'
+		}
 		st.arg_st.reset()
 		st.live = true
 		st.name = emit_name
@@ -936,7 +948,11 @@ fn process_chat_stream_tool_call(mut st ChatStreamToolState, tool_idx int, tc co
 			args: rep.args
 		}
 		schema := find_tool_schema_json(tools, rep.name)
-		call_id := if ci == 0 {
+		raw_tc_id := tc.id.trim_space()
+		call_id := if rep.call_id.len > 0
+			&& (raw_tc_id.len == 0 || raw_tc_id.starts_with('call_chatcmpl-')) {
+			rep.call_id
+		} else if ci == 0 {
 			'call_${req_id}_${cur_idx}'
 		} else {
 			'call_${req_id}_${ci}_${cur_idx}'

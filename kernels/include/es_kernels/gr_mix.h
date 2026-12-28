@@ -29,6 +29,9 @@ es_status_t es_embed_hc_expand_f32(
     int32_t hc_mult,
     es_stream_t stream);
 
+/* Pre-warm per-stream static GR-Mix scratch buffers outside CUDA graph capture. */
+es_status_t es_gr_mix_prewarm_scratch(es_stream_t stream);
+
 /* Qwen4Exp GatedResidual mix: per-stream RMSNorm (1 + hc_norm_w), low-rank down/SiLU/up gate,
  * optional block_inject post gate, and mean-reduced mixed FP16 output. */
 es_status_t es_gr_mix_f32(

@@ -97,30 +97,39 @@ pub fn write_bf16_kv_spill_atomic(path string, model_fp string, ctx_fp string, r
 	if parent.len > 0 && !os.is_dir(parent) {
 		os.mkdir_all(parent)!
 	}
-	tmp_path := '${path}.${os.getpid()}.tmp'
-	os.rm(tmp_path) or {}
-	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
+	tmp_path := unique_temp_path(path)
+	fd := C.open(&char(tmp_path.str), C.O_RDWR | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		u32(0o600))
 	if fd < 0 {
 		return error('write_bf16_kv_spill_atomic: failed to open tmp file ${tmp_path} (errno=${C.errno})')
 	}
 	wn := pwrite_all(fd, buf.data, buf.len, 0)
 	if wn != buf.len {
-		_ = C.close(fd)
-		os.rm(tmp_path) or {}
+		if C.close(fd) != 0 {
+			eprintln('[bf16_kv_spill] WARN: close failed on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
 		return error('write_bf16_kv_spill_atomic: short write ${wn}/${buf.len} on ${tmp_path}')
 	}
-	fs_rc := C.fsync(fd)
-	cl_rc := C.close(fd)
-	if fs_rc != 0 {
-		os.rm(tmp_path) or {}
-		return error('write_bf16_kv_spill_atomic: fsync failed on ${tmp_path} (errno=${C.errno})')
+	expected_sha := sha256_bytes32(buf)
+	verify_cold_readback_sha256(fd, u64(buf.len), expected_sha, false, 'bf16_kv_spill_tmp') or {
+		if C.close(fd) != 0 {
+			eprintln('[bf16_kv_spill] WARN: close failed after readback error on ${tmp_path} (errno=${C.errno})')
+		}
+		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
+		return error('write_bf16_kv_spill_atomic: ${err}')
 	}
+	cl_rc := C.close(fd)
 	if cl_rc != 0 {
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
 		return error('write_bf16_kv_spill_atomic: close failed on ${tmp_path} (errno=${C.errno})')
 	}
-	os.mv(tmp_path, path)!
-	fsync_parent_dir(parent)!
+	atomic_install_or_exchange_file(tmp_path, path, 'bf16_kv_spill_tmp') or {
+		if os.exists(tmp_path) {
+			remove_tmp_checked(tmp_path, 'bf16_kv_spill_tmp')
+		}
+		return error('write_bf16_kv_spill_atomic: ${err}')
+	}
 	return Bf16KvSpillMeta{
 		rows:             rows
 		cols:             cols
@@ -136,7 +145,7 @@ pub fn write_bf16_kv_spill_atomic(path string, model_fp string, ctx_fp string, r
 // fingerprints, exact payload length, and CRC32C checksum, then decodes BF16->FP32
 // and recomputes per-row and total L2 norms on reload.
 pub fn read_bf16_kv_spill_verified(path string, expected_model_fp string, expected_ctx_fp string) !Bf16KvSpillData {
-	raw := os.read_bytes(path)!
+	raw := read_bytes_safe_nofollow(path)!
 	raw_len := u64(raw.len)
 	if raw_len < u64(bf16_kv_spill_min_header) {
 		return error('read_bf16_kv_spill_verified: truncated file (${raw.len} B)')

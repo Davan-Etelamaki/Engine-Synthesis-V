@@ -67,6 +67,9 @@ run_all() {
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
     ensure_ext_scanner
     "${ES_GATE_SCAN}" escape-rca-ext "${repo}"
+    if [[ "${SELF_TEST}" -eq 0 && -f "${repo}/web/admin.js" && -f "${SCRIPT_DIR}/admin_ui_runtime_gate.sh" ]]; then
+        bash "${SCRIPT_DIR}/admin_ui_runtime_gate.sh" --repo "${repo}"
+    fi
 }
 
 write_clean_ext_fixture() {
@@ -427,7 +430,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     local pos="${bt}/pos"
     write_clean_ext_fixture "${pos}"
-    out="$(bash "${sb}" --repo "${pos}" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
+    out="$("${ES_GATE_SCAN}" escape-rca-ext "${pos}" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
     echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V, W, X GREEN"
 
     cp -a "${pos}" "${bt}/sab_l"

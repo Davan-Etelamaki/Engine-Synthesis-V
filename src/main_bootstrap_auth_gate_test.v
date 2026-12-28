@@ -87,3 +87,40 @@ fn test_bootstrap_kld_resolve_eval_ids_boundary() {
 	assert kld_resolve_eval_ids([]u32{}, [u32(1)]).len == 0
 	assert kld_resolve_eval_ids([]u32{}, []u32{}).len == 0
 }
+
+fn test_security_env_overrides_rotation_named_keys_and_socket_family() {
+	mut store := substrate.new_hot_token_store('initial-key', '')
+	wkey := 'wkey-0123456789abcdef0123456789ab'
+	rkey := 'rkey-0123456789abcdef0123456789ab'
+	apply_security_env_overrides(mut store, 'new-rot-key, old-rot-key', 'ops-w=${wkey}',
+		'ops-r=${rkey}', '2') or { panic('valid overrides rejected: ${err}') }
+	assert store.verify_http_token('new-rot-key')
+	assert store.verify_http_token('old-rot-key')
+	assert !store.verify_http_token('initial-key')
+	assert store.has_named_admin_keys()
+	w_ok, w_name := store.verify_named_admin_key(wkey, true)
+	assert w_ok && w_name == 'ops-w'
+	r_ro, r_name := store.verify_named_admin_key(rkey, false)
+	assert r_ro && r_name == 'ops-r'
+	r_wr, _ := store.verify_named_admin_key(rkey, true)
+	assert !r_wr
+
+	// Empty rotation entry, malformed key, short key, and AF_VSOCK (40) must fail closed.
+	mut bad := substrate.new_hot_token_store('k', '')
+	if _ := apply_security_env_overrides(mut bad, 'a,,b', '', '', '') {
+		assert false, 'empty rotation entry must fail'
+	}
+	if _ := apply_security_env_overrides(mut bad, '', 'missing-eq', '', '') {
+		assert false, 'malformed admin key entry must fail'
+	}
+	if _ := apply_security_env_overrides(mut bad, '', 'short=too-short-key', '', '') {
+		assert false, 'short named admin key must fail'
+	}
+	if _ := apply_security_env_overrides(mut bad, '', '', '', '${substrate.af_vsock_family}') {
+		assert false, 'AF_VSOCK socket family must fail closed'
+	}
+	if _ := apply_security_env_overrides(mut bad, '', '', '', 'not-an-int') {
+		assert false, 'non-integer socket family must fail closed'
+	}
+	assert substrate.seccomp_af_vsock_deny_rule_json().contains('"SCMP_ACT_ERRNO"')
+}

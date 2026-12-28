@@ -308,22 +308,39 @@ fn test_responses_n_reject_logprobs_prompt_cache_key_and_metadata() {
 	m_prep := decode_json_object('{"model":"test-model","input":"hi","prompt_cache_key":"sess_abc","logit_bias":{"1":3.0,"forbidden":-9.0},"top_logprobs":2,"metadata":{"env":"prod","tier":"gold"}}') or {
 		panic(err)
 	}
-	prep := h.prepare_responses_prompt(m_prep, none, false) or { panic(err) }
-	assert prep.fwd_extras.sys_stash_key == 'pck:sess_abc'
+	// prompt_cache_key skips unauthenticated callers and scopes authenticated callers by owner principal hash.
+	prep_anon := h.prepare_responses_prompt_for_req(http.Request{}, m_prep, none, false) or { panic(err) }
+	assert prep_anon.fwd_extras.sys_stash_key == ''
+	mut pck_req := wiring_post('/v1/responses', '{}')
+	pck_req.header.set_custom('Authorization', 'Bearer owner-key-pck') or { panic(err) }
+	owner_pck_hash := h.request_owner_principal_hash(pck_req)
+	prep := h.prepare_responses_prompt_for_req(pck_req, m_prep, none, false) or { panic(err) }
+	assert owner_pck_hash.len > 0
+	assert prep.fwd_extras.sys_stash_key == 'pck:${owner_pck_hash}:sess_abc'
 	assert prep.fwd_extras.want_logprobs
 	assert prep.fwd_extras.top_logprobs == 2
 	assert math.abs(f64(prep.fwd_extras.logit_bias[1]) - 3.0) < 1e-4
 	assert math.abs(f64(prep.fwd_extras.logit_bias[3]) - (-9.0)) < 1e-4
 	assert prep.metadata_json.contains('"env":"prod"')
 
-	// POST /v1/responses echoes metadata + output_text logprobs; GET /v1/responses/:id preserves metadata
-	r_post := h.handle_responses(wiring_post('/v1/responses', '{"model":"test-model","input":"hi","store":true,"top_logprobs":2,"metadata":{"trace":"t-123"}}'))
+	// POST /v1/responses echoes metadata + output_text logprobs; GET /v1/responses/:id requires matching owner principal
+	mut req_post := wiring_post('/v1/responses', '{"model":"test-model","input":"hi","store":true,"top_logprobs":2,"metadata":{"trace":"t-123"}}')
+	req_post.header.set_custom('Authorization', 'Bearer owner-key-1') or { panic(err) }
+	r_post := h.handle_responses(req_post)
 	assert r_post.status_code == 200
 	assert r_post.body.contains('"metadata":{"trace":"t-123"}')
 	assert r_post.body.contains('"logprobs":[')
 	post_obj := decode_json_object(r_post.body) or { panic(err) }
 	rid := (post_obj['id'] or { panic('missing id') }).str()
-	r_get := h.handle_get_response(wiring_get('/v1/responses/${rid}'), rid)
+	r_get_anon := h.handle_get_response(wiring_get('/v1/responses/${rid}'), rid)
+	assert r_get_anon.status_code == 404
+	mut req_get_wrong := wiring_get('/v1/responses/${rid}')
+	req_get_wrong.header.set_custom('Authorization', 'Bearer wrong-key') or { panic(err) }
+	r_get_wrong := h.handle_get_response(req_get_wrong, rid)
+	assert r_get_wrong.status_code == 404
+	mut req_get := wiring_get('/v1/responses/${rid}')
+	req_get.header.set_custom('Authorization', 'Bearer owner-key-1') or { panic(err) }
+	r_get := h.handle_get_response(req_get, rid)
 	assert r_get.status_code == 200
 	assert r_get.body.contains('"metadata":{"trace":"t-123"}')
 	lpw_emit_param_receipt('llm.responses_n_logprobs_cache_key_metadata', 'test_responses_n_reject_logprobs_prompt_cache_key_and_metadata')

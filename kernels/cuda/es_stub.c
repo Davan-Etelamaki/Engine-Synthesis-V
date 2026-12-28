@@ -94,6 +94,30 @@ es_status_t es_host_free_mapped(void* host_ptr) {
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_host_query_mem_available(uint64_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_host_register_chunked(
+    void* host_ptr, uint64_t bytes, uint32_t flags, uint64_t* out_registered_chunks) {
+    (void)host_ptr; (void)bytes; (void)flags;
+    if (out_registered_chunks) *out_registered_chunks = 0;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_host_unregister_chunked(void* host_ptr) {
+    (void)host_ptr;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_host_register_embed_uva(
+    void* host_ptr, uint64_t bytes, void** out_dev_ptr) {
+    (void)host_ptr; (void)bytes;
+    if (out_dev_ptr) *out_dev_ptr = NULL;
+    return ES_ERR_UNSUPPORTED;
+}
+
 int es_cuda_malloc_tracked(void** dev_ptr, uint64_t bytes) {
     (void)dev_ptr; (void)bytes;
     return (int)ES_ERR_UNSUPPORTED;
@@ -1207,4 +1231,39 @@ es_status_t es_swiglu_ephemeral_patch_f16(
 
 void es_cublas_release_stream(es_stream_t stream) {
     (void)stream;
+}
+
+int es_stream_graph_pin_begin(void* stream) {
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_stream_graph_pin_end(void* stream) {
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_common_dual_argmax_f32(
+    const float* logits0_f32, const float* logits1_f32,
+    int32_t vocab_size, int32_t* out_pair_i32, es_stream_t stream) {
+    (void)logits0_f32; (void)logits1_f32; (void)vocab_size;
+    (void)out_pair_i32; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_draft_bounded_mixture_bias_f32(
+    float* d_logits,
+    const uint32_t* d_token_bitmask,
+    const int32_t* d_stop_tokens,
+    int32_t num_stop_tokens,
+    int32_t vocab,
+    int32_t cand_id,
+    float alpha,
+    int32_t* d_out_skipped,
+    float* d_out_stats,
+    es_stream_t stream) {
+    (void)d_logits; (void)d_token_bitmask; (void)d_stop_tokens;
+    (void)num_stop_tokens; (void)vocab; (void)cand_id; (void)alpha;
+    (void)d_out_skipped; (void)d_out_stats; (void)stream;
+    return ES_ERR_UNSUPPORTED;
 }

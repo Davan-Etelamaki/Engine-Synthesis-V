@@ -128,9 +128,9 @@ fn record_loop_guard_text_hit(mut st JobForwardState, text string) {
 	}
 }
 
-pub fn flush_step_guards(mut st JobForwardState, tok_opt ?tokenizer.BpeTokenizer) {
+pub fn flush_step_guards(mut st JobForwardState, tok_ptr &tokenizer.BpeTokenizer) {
 	if st.loop_pending_toks.len > 0 {
-		chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
+		chunk := if tok_ptr != unsafe { nil } { tok_ptr.decode(st.loop_pending_toks) } else { '' }
 		if !st.guard_toks_single {
 			update_guard_tags_from_text(mut st, chunk)
 		}
@@ -152,12 +152,13 @@ pub fn flush_step_guards(mut st JobForwardState, tok_opt ?tokenizer.BpeTokenizer
 	}
 }
 
-pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted int, next_tok u32, step_lp f32, has_step_lp bool, tok_opt ?tokenizer.BpeTokenizer, mut extra []u32) bool {
-	if tk := tok_opt {
-		resolve_guard_special_tokens(mut st, &tk)
+pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted int, next_tok u32, step_lp f32, has_step_lp bool, tok_ptr &tokenizer.BpeTokenizer, mut extra []u32) bool {
+	tok_ref := if tok_ptr != unsafe { nil } {
+		?&tokenizer.BpeTokenizer(tok_ptr)
 	} else {
-		resolve_guard_special_tokens(mut st, none)
+		?&tokenizer.BpeTokenizer(none)
 	}
+	resolve_guard_special_tokens(mut st, tok_ref)
 	lim := if accepted > 0 && accepted <= draft_toks.len { accepted } else { 0 }
 	total := lim + 1
 	for idx := 0; idx < total; idx++ {
@@ -178,8 +179,8 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			if st.in_think || (st.has_think_ctrl && st.think_ctrl.in_thinking) {
 				if st.has_tok_close_think {
 					extra << st.tok_close_think
-				} else if tk := tok_opt {
-					extra << tk.encode_readonly('</think>')
+				} else if tok_ptr != unsafe { nil } {
+					extra << tok_ptr.encode_readonly('</think>')
 				}
 				st.in_think = false
 				if st.has_think_ctrl {
@@ -189,7 +190,7 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			}
 		}
 		if st.has_think_ctrl {
-			tok_s := if tk := tok_opt { tk.decode([tok]) } else { '' }
+			tok_s := if tok_ptr != unsafe { nil } { tok_ptr.decode([tok]) } else { '' }
 			if tok_s.len > 0 {
 				st.loop_text_sb.write_string(tok_s)
 				if !st.guard_toks_single {
@@ -210,7 +211,6 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 			}
 			think_act := st.think_ctrl.observe_token_with_signals(tok_s, !is_bonus || accepted > 0,
 				sig_conf, has_sig_conf, sig_nll, sig_nll_ok)
-			tok_ref := if tk := tok_opt { ?&tokenizer.BpeTokenizer(&tk) } else { ?&tokenizer.BpeTokenizer(none) }
 			if apply_think_action(mut st, think_act, tok_ref, mut extra) { return true }
 		} else {
 			if st.loop_pending_toks.cap < 32 {
@@ -238,7 +238,7 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				st.loop_scan_off = 0
 			} else {
 				if !loop_hit || !st.guard_toks_single {
-					chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
+					chunk := if tok_ptr != unsafe { nil } { tok_ptr.decode(st.loop_pending_toks) } else { '' }
 					abort_text = chunk
 					if !st.guard_toks_single {
 						update_guard_tags_from_text(mut st, chunk)
@@ -257,7 +257,7 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				abort_text = st.loop_text_sb.str()
 			}
 			if !st.has_think_ctrl && !st.guard_toks_single && st.loop_pending_toks.len > 0 {
-				chunk := if tk := tok_opt { tk.decode(st.loop_pending_toks) } else { '' }
+				chunk := if tok_ptr != unsafe { nil } { tok_ptr.decode(st.loop_pending_toks) } else { '' }
 				abort_text = chunk
 				update_guard_tags_from_text(mut st, chunk)
 				st.loop_pending_toks.clear()
@@ -267,9 +267,9 @@ pub fn observe_step_guards(mut st JobForwardState, draft_toks []u32, accepted in
 				if st.in_think || (st.has_think_ctrl && st.think_ctrl.in_thinking) {
 					if st.has_tok_close_think {
 						extra << st.tok_close_think
-					} else if tk := tok_opt {
-						br_close := tk.encode_readonly('[/THINK]')
-						xml_close := tk.encode_readonly('</think>')
+					} else if tok_ptr != unsafe { nil } {
+						br_close := tok_ptr.encode_readonly('[/THINK]')
+						xml_close := tok_ptr.encode_readonly('</think>')
 						mut br_pos := abort_text.last_index('[THINK]') or { -1 }
 						mut xml_pos := abort_text.last_index('<think>') or { -1 }
 						if br_pos < 0 && xml_pos < 0 {
@@ -437,9 +437,10 @@ pub mut:
 	lane_admission    &LaneAdmissionController   = new_lane_admission_controller()
 	loop_breaker      cognition.LoopBreakerTable = cognition.new_loop_breaker_table()
 	tel_bus           &TelemetrySnapshotBus      = new_telemetry_snapshot_bus()
-	answer_now        &AnswerNowRegistry         = new_answer_now_registry(default_answer_now_max_entries)
-	branch_memo       &BranchReadoutMemo         = new_branch_readout_memo(default_branch_memo_cap)
-	drain_ch          chan bool                  = chan bool{cap: 1}
+	answer_now                   &AnswerNowRegistry           = new_answer_now_registry(default_answer_now_max_entries)
+	branch_memo                  &BranchReadoutMemo           = new_branch_readout_memo(default_branch_memo_cap)
+	image_agent_upstream_breaker &UpstreamAvailabilityTracker = &UpstreamAvailabilityTracker{}
+	drain_ch                     chan bool                    = chan bool{cap: 1}
 }
 
 fn parse_tenant_quotas_env(raw_tq string) ![]TenantKeyQuota {
@@ -663,6 +664,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	pt.apply_kv_policy_config(cfg)
 
 	mut nvml_probe := &substrate.NvmlProbe{}
+	if !nvml_probe.init(0) {
+		eprintln('[engine-synthesis] info: NVML unavailable for /v1/vram probe on device 0')
+	}
 	mut ecu := &substrate.AdaptiveEcu{
 		mode: substrate.parse_power_mode(cfg.power_mode)
 	}
@@ -861,7 +865,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	if opts.gpu_health != unsafe { nil } {
 		metrics_ptr.gpu_health = opts.gpu_health
 	}
-	// Configure Boehm GC heap hygiene (free_space_divisor=6) once at startup.
+	// Configure Boehm GC heap hygiene (free_space_divisor=3) once at startup.
 	cuda.configure_host_gc_hygiene()
 	// Prime the telemetry snapshot bus immediately at handler init.
 	h_ret.refresh_telemetry_snapshot()

@@ -200,7 +200,8 @@ fn run_batch_spec_scenario(batch_spec_enabled bool, draft_mode string, gdn_stage
 		max_new_tokens: 6
 	}) or { panic(err) }
 	for _ in 0 .. 4 {
-		_ = sched.step_batch_with_cfg(sched.cfg_store.snapshot()) or { panic(err) }
+		snap_cfg := sched.cfg_store.snapshot()
+		_ = sched.step_batch_with_cfg(&snap_cfg) or { panic(err) }
 		if cap.decode_calls > 0 {
 			break
 		}

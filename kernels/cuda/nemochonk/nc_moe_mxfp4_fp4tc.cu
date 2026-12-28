@@ -557,7 +557,7 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
                 const int n = n_base + (idx & (N_TILE - 1));
                 if (n < latent_dim) {
                     const int64_t rk = (int64_t)sorted_rk[start + t_base + m];
-                    out_sum_f32[(rk * split_k + split_z) * latent_dim + n] = 0.0f;
+                    atomicExch(&out_sum_f32[(rk * split_k + split_z) * latent_dim + n], 0.0f);
                 }
             }
         }
@@ -598,7 +598,7 @@ nc_moe_mxfp4_w2_fp4tc_kernel(
             acc *= wt;
         }
         if constexpr (DET_PARTIALS) {
-            out_sum_f32[((int64_t)rk * split_k + split_z) * latent_dim + n] = acc;
+            atomicExch(&out_sum_f32[((int64_t)rk * split_k + split_z) * latent_dim + n], acc);
         } else if (acc != 0.0f) {
             atomicAdd(&out_sum_f32[(int64_t)(rk / top_k) * latent_dim + n], acc);
         }

@@ -5,6 +5,7 @@ import encoding.binary
 import math
 import os
 import substrate
+import sync
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -72,6 +73,9 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 		shard_hot_freq:  map[i64]u32{}
 		shard_hot_tick:  map[i64]u64{}
 		vram_hot_ptrs:   map[u32]voidptr{}
+		vram_hot_mu:     sync.new_mutex()
+		state_mu:        sync.new_mutex()
+		fp32_hot_mu:     sync.new_mutex()
 		markov_counts:   map[u32]map[u32]u32{}
 		markov_top:      map[u32][]u32{}
 	}
@@ -146,84 +150,6 @@ pub fn (mut pt PleTable) preload_ram() int {
 	}
 	ple_checked_madvise(pt.mmap_ptr, pt.mmap_len, 3 /* MADV_WILLNEED */, 'preload_ram_full')
 	return 1
-}
-
-struct MarkovPair {
-	cnt u32
-	tok u32
-}
-
-const markov_max_keys = 4096
-const markov_max_succ_per_key = 64
-
-pub fn (mut p PleTable) update_markov(prev_tok u32, next_tok u32) {
-	if !p.markov_active {
-		return
-	}
-	if prev_tok !in p.markov_counts && p.markov_counts.len >= markov_max_keys {
-		// Evict one existing key deterministically to cap memory usage.
-		for k, _ in p.markov_counts {
-			p.markov_counts.delete(k)
-			p.markov_top.delete(k)
-			break
-		}
-	}
-	mut cmap := if prev_tok in p.markov_counts {
-		unsafe { p.markov_counts[prev_tok].clone() }
-	} else {
-		map[u32]u32{}
-	}
-	if next_tok !in cmap && cmap.len >= markov_max_succ_per_key {
-		mut min_tok := u32(0)
-		mut min_cnt := u32(0xffffffff)
-		mut found := false
-		for tok, cnt in cmap {
-			if !found || cnt < min_cnt {
-				min_tok = tok
-				min_cnt = cnt
-				found = true
-			}
-		}
-		if found {
-			cmap.delete(min_tok)
-		}
-	}
-	cmap[next_tok] = (cmap[next_tok] or { u32(0) }) + 1
-	p.markov_counts[prev_tok] = cmap.clone()
-
-	// Recompute top-4 highest-frequency successors
-	mut pairs := []MarkovPair{cap: cmap.len}
-	for tok, cnt in cmap {
-		pairs << MarkovPair{
-			cnt: cnt
-			tok: tok
-		}
-	}
-	pairs.sort_with_compare(fn (a &MarkovPair, b &MarkovPair) int {
-		if a.cnt > b.cnt {
-			return -1
-		}
-		if a.cnt < b.cnt {
-			return 1
-		}
-		if a.tok < b.tok {
-			return -1
-		}
-		if a.tok > b.tok {
-			return 1
-		}
-		return 0
-	})
-	limit := if pairs.len < 4 { pairs.len } else { 4 }
-	mut top := []u32{cap: limit}
-	for i := 0; i < limit; i++ {
-		top << pairs[i].tok
-	}
-	p.markov_top[prev_tok] = top
-}
-
-pub fn (p &PleTable) predict_top4(prev_tok u32) []u32 {
-	return p.markov_top[prev_tok] or { []u32{} }
 }
 
 pub fn (mut p PleTable) is_vram_hot(tok_id u32) bool {
@@ -349,6 +275,16 @@ fn (mut p PleTable) evict_lru_one() {
 }
 
 pub fn (mut p PleTable) read_row_bytes(rel_offset u64, nbytes int) ![]u8 {
+	if p.state_mu != unsafe { nil } {
+		p.state_mu.lock()
+		defer {
+			p.state_mu.unlock()
+		}
+	}
+	return p.read_row_bytes_unlocked(rel_offset, nbytes)
+}
+
+fn (mut p PleTable) read_row_bytes_unlocked(rel_offset u64, nbytes int) ![]u8 {
 	if p.fitq_backed {
 		if nbytes <= 0 {
 			return []u8{}
@@ -429,6 +365,12 @@ fn (mut p PleTable) insert_hot_row(key u32, buf []u8) {
 }
 
 pub fn (mut p PleTable) fetch_token_row(tok_id u32, row_bytes int) ![]u8 {
+	if p.state_mu != unsafe { nil } {
+		p.state_mu.lock()
+		defer {
+			p.state_mu.unlock()
+		}
+	}
 	p.tick++
 	if p.is_vram_hot(tok_id) {
 		p.vram_hits++
@@ -439,16 +381,25 @@ pub fn (mut p PleTable) fetch_token_row(tok_id u32, row_bytes int) ![]u8 {
 		p.hot_tick[tok_id] = p.tick
 		return cached
 	}
-	buf := p.read_row_bytes(u64(tok_id) * u64(row_bytes), row_bytes)!
+	buf := p.read_row_bytes_unlocked(u64(tok_id) * u64(row_bytes), row_bytes)!
 	p.insert_hot_row(tok_id, buf)
 	return buf
 }
 
 pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
-	if !p.markov_active || !p.file_open || row_bytes <= 0 {
+	if row_bytes <= 0 {
 		return 0
 	}
 	preds := p.predict_top4(prev_tok)
+	if p.state_mu != unsafe { nil } {
+		p.state_mu.lock()
+		defer {
+			p.state_mu.unlock()
+		}
+	}
+	if !p.markov_active || !p.file_open {
+		return 0
+	}
 	if p.mmap_ptr != unsafe { nil } {
 		mut offs := []u64{cap: preds.len}
 		for tok in preds {
@@ -939,7 +890,10 @@ fn ple_f32_to_f16_u16(f f32) u16 {
 // Lock-free, read-only shard row access: returns a direct mmap pointer when mapped,
 // or falls back to POSIX pread into caller-owned fallback_buf. Safe across threads.
 pub fn (p &PleTable) shard_row_ptr(global_row i64, fallback_buf &u8, fallback_len int) ?&u8 {
-	_, _, rel_off := p.shard_row_offset(global_row) or { return none }
+	_, _, rel_off := p.shard_row_offset(global_row) or {
+		eprintln('[loader] WARN: PleTable.shard_row_ptr row=${global_row}: ${err}')
+		return none
+	}
 	if p.fitq_backed {
 		if p.row_bytes < 0 || rel_off > u64(p.fitq_rows.len)
 			|| u64(p.row_bytes) > u64(p.fitq_rows.len) - rel_off {
@@ -1151,7 +1105,10 @@ pub fn (pt &PleTable) ple_advise_rows_ptr(row_ids &i64, start_idx int, end_idx i
 	mut spans := []PleAdviseSpan{cap: n}
 	for i := start_idx; i < end_idx; i++ {
 		gid := unsafe { row_ids[i] }
-		_, _, rel_off := pt.shard_row_offset(gid) or { continue }
+		_, _, rel_off := pt.shard_row_offset(gid) or {
+			eprintln('[loader] WARN: PleTable.ple_advise_rows_ptr row=${gid}: ${err}')
+			continue
+		}
 		abs_off := pt.data_offset + rel_off
 		if has_mmap && abs_off + u64(pt.row_bytes) > pt.mmap_len {
 			continue

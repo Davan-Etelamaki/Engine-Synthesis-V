@@ -1,6 +1,8 @@
 module model
 
 import cuda
+import draft
+import math
 
 pub fn should_use_nvfp4_paged_prefill_gqa_tc(is_prefill bool, use_wide_fa2 bool, start_pos int, bsz int, head_dim int, num_q_heads int, num_kv_heads int, has_bt bool, cuda_on bool) bool {
 	return (is_prefill || use_wide_fa2) && start_pos > 0 && bsz == 1 && head_dim <= 256
@@ -20,8 +22,65 @@ pub fn should_use_cuda_graph_for_dflash_tree_verify(rows int, dry_run bool) bool
 	return !dry_run && rows > 1 && rows <= 16
 }
 
+fn coupled_probs_from_logits(logits []f32, temp f32) []f64 {
+	if logits.len == 0 {
+		return []f64{}
+	}
+	inv_t := if temp > 0.0 { 1.0 / f64(temp) } else { 1.0 }
+	mut max_l := f64(logits[0]) * inv_t
+	for i := 1; i < logits.len; i++ {
+		v := f64(logits[i]) * inv_t
+		if v > max_l {
+			max_l = v
+		}
+	}
+	mut probs := []f64{len: logits.len}
+	mut sum := f64(0.0)
+	for i := 0; i < logits.len; i++ {
+		p := math.exp(f64(logits[i]) * inv_t - max_l)
+		probs[i] = p
+		sum += p
+	}
+	if sum <= 0.0 {
+		return []f64{}
+	}
+	for i := 0; i < probs.len; i++ {
+		probs[i] /= sum
+	}
+	return probs
+}
+
+fn resolve_coupled_tree_verify_step(toks []u32, parents []i32, next_tokens []i32, candidate_logits []f32, vocab_size int, answer_temp f32, base_pos int) ([]i32, []u32, u32, bool) {
+	if answer_temp > 0.0 && toks.len > 0 && vocab_size > 0
+		&& u64(candidate_logits.len) == u64(toks.len) * u64(vocab_size) {
+		mut target_probs := [][]f64{len: toks.len}
+		mut all_valid := true
+		for i := 0; i < toks.len; i++ {
+			row_start := i * vocab_size
+			row_probs := coupled_probs_from_logits(candidate_logits[row_start..row_start + vocab_size],
+				answer_temp)
+			if row_probs.len != vocab_size {
+				all_valid = false
+				break
+			}
+			target_probs[i] = row_probs
+		}
+		if all_valid {
+			cv := draft.verify_tree_coupled_non_greedy(toks, parents, target_probs, [][]f64{},
+				answer_temp, u64(base_pos + 1), u64(base_pos))
+			return cv.path, cv.accepted, cv.bonus, true
+		}
+	}
+	if answer_temp > 0.0 {
+		eprintln('[slot_verify] WARN: verify_dflash_tree_step falling back to greedy verify (candidate_logits.len=${candidate_logits.len}, expected ${toks.len}*${vocab_size})')
+	}
+	path, accepted, bonus := verify_tree_greedy(toks, parents, next_tokens)
+	return path, accepted, bonus, false
+}
+
 pub fn graph_bucket_slot_key(bsz int, rows int, ple_loaded bool, slot0 int) int {
-	return if bsz == 1 && rows > 1 && ple_loaded && slot0 != 0 { slot0 } else { 0 }
+	_ = ple_loaded
+	return if bsz == 1 && rows > 1 && slot0 != 0 { slot0 } else { 0 }
 }
 
 pub fn build_verify_tree_from_parents(root_tok u32, draft_toks []u32, draft_parents []i32, base_pos int) ([]u32, []i32, []i32, []u16) {
@@ -193,6 +252,12 @@ pub fn (mut m Qwen4ExpModel) propose_dflash2_tree(root_token i32, slot_id i32, c
 }
 
 pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, draft_toks []u32, draft_parents []i32, base_pos int, block_table []i32, dry_run bool) !([]u32, u32, []i32) {
+	mut tie_sc := draft.new_spec_controller(1, false, false)
+	return m.verify_dflash_tree_step_with_tie_guard(slot, root_tok, draft_toks, draft_parents,
+		base_pos, block_table, dry_run, mut tie_sc)
+}
+
+pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step_with_tie_guard(slot int, root_tok u32, draft_toks []u32, draft_parents []i32, base_pos int, block_table []i32, dry_run bool, mut sc draft.SpeculationController) !([]u32, u32, []i32) {
 	if !m.cfg.spec_tree_enabled || draft_toks.len < 2 {
 		return []u32{}, u32(0), []i32{}
 	}
@@ -201,7 +266,7 @@ pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, dra
 	}
 	toks, pos, parents, masks := build_verify_tree_from_parents(root_tok, draft_toks, draft_parents, base_pos)
 	m.snapshot_ple_slot(slot)
-	res := m.forward_step(ForwardBatch{
+	res := m.forward_step(&ForwardBatch{
 		token_ids:       toks
 		positions:       pos
 		seq_lens:        [i32(base_pos)]
@@ -221,8 +286,55 @@ pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, dra
 		tree_parent_idx: parents
 		tree_mask:       masks
 	})!
-	path, accepted, bonus := verify_tree_greedy(toks, parents, res.next_tokens)
-	m.commit_tree_verify_state_slot(slot, base_pos, path)!
+	mut path, mut accepted, mut bonus, used_coupled := resolve_coupled_tree_verify_step(toks,
+		parents, res.next_tokens, res.candidate_logits, m.manifest.cfg.vocab_size,
+		m.cfg.answer_temp, base_pos)
+	if m.cfg.answer_temp > 0.0 && !used_coupled {
+		eprintln('[slot_verify] INFO: tree verify used greedy fallback at base_pos=${base_pos}')
+	}
+	mut committed_on_fallback := false
+	if !used_coupled && (res.candidate_logits.len > 0 || (sc.tie_guard_enabled && sc.tie_eps > 0.0)) {
+		mut m_ref := unsafe { &Qwen4ExpModel(m) }
+		guard := sc.verify_greedy_tie_chain(res.candidate_logits, m.manifest.cfg.vocab_size, path,
+			accepted, bonus, fn [mut m_ref, slot, base_pos, toks, pos, block_table, dry_run, path] (step int, row int) !i32 {
+			if row < 0 || row >= toks.len || row >= pos.len {
+				return error('verify_dflash_tree_step tie_guard: row ${row} out of bounds')
+			}
+			// Commit validated prefix before running the single-row sequential target step.
+			m_ref.commit_tree_verify_state_slot(slot, base_pos, path[..step])!
+			seq_res := m_ref.forward_step(&ForwardBatch{
+				token_ids:      [toks[row]]
+				positions:      [pos[row]]
+				seq_lens:       [pos[row]]
+				block_table:    block_table
+				slot_ids:       [i32(slot)]
+				extra_tokens:   1
+				sample_last_n:  1
+				is_prefill:     false
+				staged_gdn:     m_ref.cfg.gdn_staged
+				temperature:    0.0
+				top_k:          1
+				top_p:          1.0
+				rep_penalty:    1.0
+				dry_run:        dry_run
+				use_cuda_graph: false
+			})!
+			if seq_res.next_tokens.len == 0 {
+				return error('verify_dflash_tree_step tie_guard: empty sequential target output at row ${row}')
+			}
+			return seq_res.next_tokens[0]
+		})!
+		if guard.fell_back {
+			eprintln('[slot_verify] WARN: tie_guard fallback step=${guard.stopped_step} row=${guard.stopped_row} delta=${guard.check.delta} nonfinite=${guard.check.is_nonfinite} fallbacks=${sc.tie_fallbacks}')
+			path = guard.path
+			accepted = guard.accepted
+			bonus = guard.bonus
+			committed_on_fallback = true
+		}
+	}
+	if !committed_on_fallback {
+		m.commit_tree_verify_state_slot(slot, base_pos, path)!
+	}
 	if !dry_run && m.dflash_ready() && path.len > 0 {
 		tap_cap := dflash_effective_tap_cap(m.dflash.tap_cap_rows)
 		if m.dflash.tap_buf != unsafe { nil } && toks.len <= tap_cap {
@@ -760,6 +872,81 @@ fn (m &Qwen4ExpModel) collect_slot_milestone_d2h(slot int, gdn_dst voidptr, ple_
 	return dsts, srcs, sizes
 }
 
+fn (m &Qwen4ExpModel) pack_gdn_milestone_bytes_to_f32(gdn_buf voidptr, n_gdn int, cs u64, ss u64) ![]f32 {
+	if gdn_buf == unsafe { nil } || n_gdn <= 0 {
+		return error('pack_gdn_milestone_bytes_to_f32: invalid buffer or n_gdn=${n_gdn}')
+	}
+	if (cs & u64(1)) != 0 || (ss & u64(3)) != 0 {
+		return error('pack_gdn_milestone_bytes_to_f32: unaligned strides cs=${cs} ss=${ss}')
+	}
+	conv_elems := cs / u64(2)
+	ssm_elems := ss / u64(4)
+	elems_per_layer := conv_elems + ssm_elems
+	if elems_per_layer == 0 || u64(n_gdn) > u64(max_int) / elems_per_layer {
+		return error('pack_gdn_milestone_bytes_to_f32: element count overflow')
+	}
+	mut out := []f32{len: int(u64(n_gdn) * elems_per_layer)}
+	mut src_off := u64(0)
+	mut dst_idx := 0
+	for li := 0; li < n_gdn; li++ {
+		_ = li
+		for c := u64(0); c < conv_elems; c++ {
+			ptr := unsafe { &u16(u64(gdn_buf) + src_off) }
+			out[dst_idx] = f16_bits_to_f32(unsafe { *ptr })
+			src_off += 2
+			dst_idx++
+		}
+		for s := u64(0); s < ssm_elems; s++ {
+			ptr := unsafe { &f32(u64(gdn_buf) + src_off) }
+			out[dst_idx] = unsafe { *ptr }
+			src_off += 4
+			dst_idx++
+		}
+	}
+	return out
+}
+
+fn (m &Qwen4ExpModel) unpack_gdn_milestone_f32_to_bytes(src []f32, n_gdn int, cs u64, ss u64) ![]u8 {
+	if n_gdn <= 0 || (cs & u64(1)) != 0 || (ss & u64(3)) != 0 {
+		return error('unpack_gdn_milestone_f32_to_bytes: invalid dims n_gdn=${n_gdn} cs=${cs} ss=${ss}')
+	}
+	conv_elems := cs / u64(2)
+	ssm_elems := ss / u64(4)
+	elems_per_layer := conv_elems + ssm_elems
+	if elems_per_layer == 0 || u64(n_gdn) > u64(max_int) / elems_per_layer {
+		return error('unpack_gdn_milestone_f32_to_bytes: element count overflow')
+	}
+	expected_elems := int(u64(n_gdn) * elems_per_layer)
+	if src.len != expected_elems {
+		return error('unpack_gdn_milestone_f32_to_bytes: src len ${src.len} != expected ${expected_elems}')
+	}
+	bytes_per_layer := cs + ss
+	if u64(n_gdn) > u64(max_int) / bytes_per_layer {
+		return error('unpack_gdn_milestone_f32_to_bytes: byte count overflow')
+	}
+	mut out := []u8{len: int(u64(n_gdn) * bytes_per_layer)}
+	mut src_idx := 0
+	mut dst_off := u64(0)
+	for li := 0; li < n_gdn; li++ {
+		_ = li
+		for c := u64(0); c < conv_elems; c++ {
+			bits := f32_to_f16_bits(src[src_idx])
+			out[int(dst_off)] = u8(bits & u16(0xff))
+			out[int(dst_off + 1)] = u8((bits >> 8) & u16(0xff))
+			src_idx++
+			dst_off += 2
+		}
+		if ss > 0 {
+			unsafe {
+				C.memcpy(voidptr(u64(out.data) + dst_off), &src[src_idx], int(ss))
+			}
+			src_idx += int(ssm_elems)
+			dst_off += ss
+		}
+	}
+	return out
+}
+
 pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
 	if m.active_arch.family == .nemochonk {
 		_ = ple_dst
@@ -769,6 +956,10 @@ pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, 
 		return error('snapshot_slot_milestone: invalid slot ${slot}')
 	}
 	if m.cfg.kv_codec == 'gdn_fold_bg' && m.cfg.aux_stream_overlap && m.streams.aux != unsafe { nil } {
+		if m.gdn_milestone_uva != unsafe { nil } && slot < m.gdn_milestone_uva.max_slots
+			&& gdn_dst != unsafe { nil } {
+			return error('snapshot_slot_milestone: gdn_milestone_uva does not support gdn_fold_bg async mode')
+		}
 		hist, coarse_len := m.defer_milestone_snapshot_async(slot, gdn_dst, ple_dst)!
 		if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 			rc_sync := cuda.stream_synchronize(m.streams.dma)
@@ -820,6 +1011,16 @@ pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, 
 		m.ple_state.slot_id_hist[slot].clone()
 	} else {
 		[]i64{}
+	}
+	if m.gdn_milestone_uva != unsafe { nil } && slot < m.gdn_milestone_uva.max_slots
+		&& gdn_dst != unsafe { nil } {
+		n_gdn := m.manifest.cfg.gdn_layer_count()
+		cs, ss := m.gdn_strides()
+		if m.cfg.gdn_state_f16 || gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss) {
+			return error('snapshot_slot_milestone: gdn_milestone_uva requires FP32 SSM state')
+		}
+		flat := m.pack_gdn_milestone_bytes_to_f32(gdn_dst, n_gdn, cs, ss)!
+		m.gdn_milestone_uva.store_milestone(slot, hist.len, flat)!
 	}
 	coarse_len := m.photon_coarse_len_for(slot)
 	return hist, coarse_len
@@ -880,6 +1081,20 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 	if slot < 0 {
 		return error('restore_slot_milestone: invalid slot ${slot}')
 	}
+	mut uva_gdn_buf := []u8{}
+	mut has_uva_gdn := false
+	if gdn_src == unsafe { nil } && m.gdn_milestone_uva != unsafe { nil }
+		&& slot < m.gdn_milestone_uva.max_slots {
+		n_gdn := m.manifest.cfg.gdn_layer_count()
+		cs, ss := m.gdn_strides()
+		if m.cfg.gdn_state_f16 || gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss) {
+			return error('restore_slot_milestone: gdn_milestone_uva requires FP32 SSM state')
+		}
+		_, restored_f32 := m.gdn_milestone_uva.load_milestone(slot)!
+		uva_gdn_buf = m.unpack_gdn_milestone_f32_to_bytes(restored_f32, n_gdn, cs, ss)!
+		has_uva_gdn = true
+	}
+	eff_gdn_src := if has_uva_gdn { voidptr(uva_gdn_buf.data) } else { gdn_src }
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 		n_gdn := m.manifest.cfg.gdn_layer_count()
 		slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
@@ -889,7 +1104,7 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 		mut sizes := []u64{cap: cap_n}
 		mut use_bf16 := false
 		mut bf16_ss := u64(0)
-		if n_gdn > 0 && slot < slots && gdn_src != unsafe { nil }
+		if n_gdn > 0 && slot < slots && eff_gdn_src != unsafe { nil }
 			&& m.gdn_bufs.base_conv_state != unsafe { nil } && m.gdn_bufs.base_ssm_state != unsafe { nil } {
 			cs, ss := m.gdn_strides()
 			use_bf16 = gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
@@ -906,7 +1121,7 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 				idx := u64(li) * u64(slots) + u64(slot)
 				if cs > 0 {
 					dsts << unsafe { voidptr(u64(m.gdn_bufs.base_conv_state) + idx * cs) }
-					srcs << unsafe { voidptr(u64(gdn_src) + src_off) }
+					srcs << unsafe { voidptr(u64(eff_gdn_src) + src_off) }
 					sizes << cs
 					src_off += cs
 				}
@@ -916,7 +1131,7 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 					} else {
 						dsts << unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
 					}
-					srcs << unsafe { voidptr(u64(gdn_src) + src_off) }
+					srcs << unsafe { voidptr(u64(eff_gdn_src) + src_off) }
 					sizes << ss_store
 					src_off += ss_store
 				}

@@ -316,11 +316,13 @@ fn is_assignment_start(after string) bool {
 
 fn check_write_only_fields(files []ScannedFile, mut hits []string) {
 	mut declared := map[string]string{}
+	mut declared_by_name := map[string][]string{}
 	mut assigned := map[string]string{}
 	mut reads := map[string]int{}
 	for sf in files {
 		rel := sf.rel
 		mut in_struct := false
+		mut cur_struct := ''
 		mut depth := 0
 		for idx, c in sf.stripped_lines {
 			line_no := idx + 1
@@ -328,26 +330,34 @@ fn check_write_only_fields(files []ScannedFile, mut hits []string) {
 			if !in_struct {
 				if is_struct_start(c) {
 					in_struct = true
+					cur_struct = extract_struct_name(c)
 					depth = count_byte(c, 123) - count_byte(c, 125)
 					if depth <= 0 {
 						in_struct = false
+						cur_struct = ''
 					}
 				}
 			} else {
 				fld, ok := is_last_field_decl(c)
 				if ok {
-					if !(fld in declared) {
-						declared[fld] = '${rel}:${line_no}'
+					skey := '${cur_struct}.${fld}'
+					if !(skey in declared) {
+						declared[skey] = '${rel}:${line_no}'
+						if !(fld in declared_by_name) {
+							declared_by_name[fld] = []string{}
+						}
+						declared_by_name[fld] << skey
 					}
 					is_decl = true
 				}
 				depth += count_byte(c, 123) - count_byte(c, 125)
 				if depth <= 0 {
 					in_struct = false
+					cur_struct = ''
 				}
 			}
 			if !is_decl {
-				mut rest := c
+				mut rest := mask_strings_keep_interp(c)
 				for {
 					m := find_last_field_ref(rest)
 					if m.start < 0 {
@@ -371,12 +381,24 @@ fn check_write_only_fields(files []ScannedFile, mut hits []string) {
 			}
 		}
 	}
-	for fld, decl_at in declared {
+	for skey, decl_at in declared {
+		dot := index_from(skey, 0, '.')
+		if dot < 0 {
+			continue
+		}
+		fld := skey[dot + 1..skey.len]
 		if fld in assigned {
 			read_count := if fld in reads { reads[fld] } else { 0 }
 			if read_count == 0 {
 				assigned_at := assigned[fld]
-				hits << '${decl_at}: write-only struct field ${fld} (assigned at ${assigned_at}, 0 reads)'
+				hits << '${decl_at}: write-only struct field ${skey} (assigned at ${assigned_at}, 0 reads)'
+			} else if declared_by_name[fld].len > 1 {
+				// Multiple distinct structs declare the same `last_*` field name.
+				// Require at least one read per declaring struct to avoid blind masking.
+				if read_count < declared_by_name[fld].len {
+					assigned_at := assigned[fld]
+					hits << '${decl_at}: ambiguous write-only risk on ${skey} (${declared_by_name[fld].len} structs declare ${fld}, assigned at ${assigned_at}, only ${read_count} total reads)'
+				}
 			}
 		}
 	}

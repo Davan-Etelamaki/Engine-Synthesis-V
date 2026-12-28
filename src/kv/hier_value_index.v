@@ -6,6 +6,9 @@ import math
 // chunk expansion, and seekable GDN radix milestone checkpoint table supporting
 // O(log N) binary-search restore to the nearest prior verified milestone.
 
+pub const value_block_index_max_entries = 4096
+pub const gdn_milestone_max_checkpoints = 1024
+
 pub struct ValueBlockIndexConfig {
 pub:
 	num_layers int
@@ -136,6 +139,10 @@ pub fn (mut idx ValueBlockIndex) add_token_values(token_pos int, layer_v [][]f32
 	mut copied := [][]f32{cap: idx.cfg.num_layers}
 	for l := 0; l < idx.cfg.num_layers; l++ {
 		copied << layer_v[l].clone()
+	}
+	if idx.entries.len >= value_block_index_max_entries {
+		drop := idx.entries.len - value_block_index_max_entries + 1
+		idx.entries.delete_many(0, drop)
 	}
 	idx.entries << ValueBlockEntry{
 		block_id:  bid
@@ -389,6 +396,10 @@ pub fn (mut tbl GdnRadixMilestoneTable) record_milestone(token_pos int, prefix_h
 
 	// Fast-path append when monotonic.
 	if tbl.checkpoints.len == 0 || token_pos > tbl.checkpoints[tbl.checkpoints.len - 1].token_pos {
+		if tbl.checkpoints.len >= gdn_milestone_max_checkpoints {
+			drop := tbl.checkpoints.len - gdn_milestone_max_checkpoints + 1
+			tbl.checkpoints.delete_many(0, drop)
+		}
 		tbl.checkpoints << cp
 		return
 	}

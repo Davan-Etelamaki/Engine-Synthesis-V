@@ -642,8 +642,12 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 		mut detok_mgr := &detok_mgr_val
 		detok_uid := 'sync-${job_id}'
 		vocab_for_detok := h.vocab_strs
-		detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+		mut detok_fed_flag := [false]
+		detok := fn [mut detok_mgr, mut detok_fed_flag, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
 			if vocab_for_detok.len > 0 {
+				if toks.len > 0 {
+					detok_fed_flag[0] = true
+				}
 				return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
 			}
 			if tk := tok_cp {
@@ -771,8 +775,12 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 		if flushed_utf8.len > 0 {
 			owner_chunks << flushed_utf8
 		}
-		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
-			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected')
+		owner_detok_discarded := detok_mgr.discard(detok_uid)
+		if detok_fed_flag[0] && !owner_detok_discarded {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenizer missing slot ${detok_uid} when detok_fed=true')
+		}
+		if vocab_for_detok.len > 0 && detok_mgr.active_count() != 0 {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected active=${detok_mgr.active_count()}')
 		}
 		res = InferenceResult{
 			chunks:            owner_chunks
@@ -795,8 +803,12 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 		mut detok_mgr := &detok_mgr_val
 		detok_uid := 'sync-${job_id}'
 		vocab_for_detok := h.vocab_strs
-		detok := fn [mut detok_mgr, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
+		mut detok_fed_flag := [false]
+		detok := fn [mut detok_mgr, mut detok_fed_flag, detok_uid, vocab_for_detok, tok_cp] (toks []u32) string {
 			if vocab_for_detok.len > 0 {
+				if toks.len > 0 {
+					detok_fed_flag[0] = true
+				}
 				return detok_mgr.feed_tokens(detok_uid, toks, vocab_for_detok)
 			}
 			if tk := tok_cp {
@@ -961,8 +973,12 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 		if flushed_utf8.len > 0 {
 			step_chunks << flushed_utf8
 		}
-		if vocab_for_detok.len > 0 && (!detok_mgr.discard(detok_uid) || detok_mgr.active_count() != 0) {
-			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected')
+		step_detok_discarded := detok_mgr.discard(detok_uid)
+		if detok_fed_flag[0] && !step_detok_discarded {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenizer missing slot ${detok_uid} when detok_fed=true')
+		}
+		if vocab_for_detok.len > 0 && detok_mgr.active_count() != 0 {
+			eprintln('[engine-synthesis] job=${job_id} sync detokenize state leak detected active=${detok_mgr.active_count()}')
 		}
 		res = InferenceResult{
 			chunks:            step_chunks
@@ -987,7 +1003,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 		clipped := clipper.feed(ch)
 		if clipped.len > 0 {
 			deltas << parser.feed(clipped)
-			if res_from_hook && has_tpl {
+			if res_from_hook && has_tpl && !has_gbnf {
 				stream_tok_history << h.encode_prompt(clipped)
 				ff, ff_toks := h.advance_template_fast_forward(mut tpl_ctrl, clipped)
 				if ff.len > 0 {
@@ -995,7 +1011,17 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params &cognit
 					ff_comp_toks += ff_toks.len
 					ff_chunks_cnt++
 					ff_tokens_cnt += ff_toks.len
-					deltas << parser.feed(ff)
+					ff_clipped := clipper.feed(ff)
+					if ff_clipped.len > 0 {
+						deltas << parser.feed(ff_clipped)
+					}
+					if clipper.matched_stop.len > 0 {
+						stop_hit = true
+						if matched_stop.len == 0 {
+							matched_stop = clipper.matched_stop
+						}
+						break
+					}
 				}
 			}
 		}

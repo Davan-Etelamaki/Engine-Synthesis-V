@@ -126,7 +126,7 @@ stage_keys="$(jq -rn --slurpfile b "$BASE_JSON" --slurpfile c "$CAND_JSON" '
   (($b[0].metrics.esv_profile_stages // {}) | keys) as $bk |
   (($c[0].metrics.esv_profile_stages // {}) | keys) as $ck |
   ($bk - ($bk - $ck))[]
-' 2>/dev/null || true)"
+')"
 if [[ -n "$stage_keys" ]]; then
   echo ""
   echo "#### Stage Profile Diff (ms)"
@@ -154,6 +154,13 @@ if [[ -n "$stage_keys" ]]; then
 fi
 
 echo ""
+# Optional statistical diff via es-proc-bench when both JSON reports provide wall_ms_samples.
+PROC_BENCH_BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/bin/es-proc-bench"
+if [[ -x "$PROC_BENCH_BIN" ]] && jq -e '(.wall_ms_samples | type == "array" and length >= 2)' "$BASE_JSON" >/dev/null && jq -e '(.wall_ms_samples | type == "array" and length >= 2)' "$CAND_JSON" >/dev/null; then
+  echo "#### es-proc-bench Statistical Diff"
+  "$PROC_BENCH_BIN" --stat-diff "$BASE_JSON" "$CAND_JSON" --threshold-pct "$THRESHOLD"
+  echo ""
+fi
 if (( compared == 0 )); then
   echo "**ERROR**: No overlapping numeric metrics found between baseline and candidate." >&2
   exit 2

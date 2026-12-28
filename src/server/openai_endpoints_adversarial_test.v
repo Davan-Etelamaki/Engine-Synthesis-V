@@ -315,7 +315,14 @@ fn test_responses_function_call_and_output_multiturn() {
 	mut turn_ptr := &turn
 	mut seen_prompts := []string{}
 	mut seen_ptr := &seen_prompts
-	_, mut h := adv_new_handler(fn [mut turn_ptr, mut seen_ptr] (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) InferenceResult {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		api_key:     'adv-test-key'
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{
+		api_key:  'adv-test-key'
+		infer_fn: fn [mut turn_ptr, mut seen_ptr] (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) InferenceResult {
 		_ = params
 		_ = loop_dec
 		// Decode fallback byte-IDs (b + 1) back to string to inspect rendered prompt
@@ -343,11 +350,15 @@ fn test_responses_function_call_and_output_multiturn() {
 			completion_tokens: 6
 			finish_reason:     'stop'
 		}
+	}
 	})
+
+	mut post_hdr := http.new_header(key: .content_type, value: 'application/json')
+	post_hdr.set(.authorization, 'Bearer adv-test-key')
 
 	// Turn 1: model emits function_call
 	req1 := '{"model":"test-model","enable_thinking":false,"input":"Weather in Paris?","store":true,"tools":[{"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}'
-	r1 := h.handle(adv_post('/v1/responses', req1))
+	r1 := h.handle(http.Request{ method: .post, url: '/v1/responses', header: post_hdr, data: req1 })
 	assert r1.status_code == 200, 'turn 1 failed: ${r1.status_code} ${r1.body}'
 	m1 := decode_json_object(r1.body) or { panic('bad json: ${err}') }
 	resp1_id := (m1['id'] or { json2.Any('') }).str()
@@ -367,7 +378,7 @@ fn test_responses_function_call_and_output_multiturn() {
 
 	// Turn 2: continuation via previous_response_id + function_call_output
 	req2 := '{"model":"test-model","enable_thinking":false,"previous_response_id":${jstr(resp1_id)},"input":[{"type":"function_call_output","call_id":${jstr(fc_call_id)},"output":"{\\"temp_c\\":22}"}]}'
-	r2 := h.handle(adv_post('/v1/responses', req2))
+	r2 := h.handle(http.Request{ method: .post, url: '/v1/responses', header: post_hdr, data: req2 })
 	assert r2.status_code == 200, 'turn 2 failed: ${r2.status_code} ${r2.body}'
 	m2 := decode_json_object(r2.body) or { panic('bad json: ${err}') }
 	assert (m2['previous_response_id'] or { json2.Any('') }).str() == resp1_id
@@ -381,7 +392,7 @@ fn test_responses_function_call_and_output_multiturn() {
 
 	// Turn 3: explicit stateless function_call + function_call_output array
 	req3 := '{"model":"test-model","enable_thinking":false,"input":[{"role":"user","content":"Check Lyon"},{"type":"function_call","call_id":"call_manual_1","name":"get_weather","arguments":"{\\"city\\":\\"Lyon\\"}"},{"type":"function_call_output","call_id":"call_manual_1","output":"sunny"}]}'
-	r3 := h.handle(adv_post('/v1/responses', req3))
+	r3 := h.handle(http.Request{ method: .post, url: '/v1/responses', header: post_hdr, data: req3 })
 	assert r3.status_code == 200, 'stateless continuation failed: ${r3.status_code} ${r3.body}'
 	assert seen_prompts.len == 3
 	assert seen_prompts[2].contains('Check Lyon')

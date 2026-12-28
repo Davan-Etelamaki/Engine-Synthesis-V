@@ -14,7 +14,7 @@ import math
 import os
 import tokenizer
 
-$if test {
+$if test && cuda ? {
 struct QpgTensor {
 	name  string
 	dtype string

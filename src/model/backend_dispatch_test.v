@@ -124,6 +124,22 @@ fn test_validate_backend_startup_fail_closed_negatives() {
 		assert false, 'Vulkan preflight on non-Vulkan backend must fail'
 	}
 	if _ := validate_backend_startup(BackendStartupRequest{
+		requested_backend:     'vulkan_spirv'
+		vulkan_preflight:      true
+		vulkan_smem_bytes:     0
+		vulkan_workgroup_size: 64
+	}, 32.0) {
+		assert false, 'Vulkan preflight with zero smem must fail (kills log_or)'
+	}
+	if _ := validate_backend_startup(BackendStartupRequest{
+		requested_backend:     'vulkan_spirv'
+		vulkan_preflight:      true
+		vulkan_smem_bytes:     1024
+		vulkan_workgroup_size: 0
+	}, 32.0) {
+		assert false, 'Vulkan preflight with zero workgroup must fail (kills log_or)'
+	}
+	if _ := validate_backend_startup(BackendStartupRequest{
 		requested_backend: 'cpu_scalar'
 		nvrtc_validate:    true
 		nvrtc_sm_arch:     120
@@ -230,6 +246,33 @@ fn test_validate_backend_startup_valid_decision_fields() {
 		}
 	}
 	assert in_detected
+
+	// Exercise NVRTC startup flag validation on CPU so the
+	// flags.len == 0 || flags[0] == '' guard is actively tested (kills rel_eq).
+	nvrtc_flags := validate_nvrtc_startup_flags(120, true, true) or {
+		panic('validate_nvrtc_startup_flags failed: ${err}')
+	}
+	assert nvrtc_flags.len == 4
+	assert nvrtc_flags[0] == '--gpu-architecture=compute_120a'
+	assert '--use_fast_math' in nvrtc_flags
+	assert '-DES_ENABLE_FP8=1' in nvrtc_flags
+	if _ := validate_nvrtc_startup_flags(0, false, false) {
+		assert false, 'zero sm_arch must fail validate_nvrtc_startup_flags'
+	}
+	if cuda.is_cuda_enabled() && cuda.device_count() > 0 {
+		d_nvrtc := validate_backend_startup(BackendStartupRequest{
+			requested_backend: 'cuda'
+			nvrtc_validate:    true
+			nvrtc_sm_arch:     120
+			nvrtc_fast_math:   true
+			nvrtc_fp8:         true
+		}, 64.0) or { panic('cuda nvrtc validation failed: ${err}') }
+		assert d_nvrtc.selected.backend == .cuda
+		assert d_nvrtc.nvrtc_flags.len == 4
+		assert d_nvrtc.nvrtc_flags[0] == '--gpu-architecture=compute_120a'
+		assert '--use_fast_math' in d_nvrtc.nvrtc_flags
+		assert '-DES_ENABLE_FP8=1' in d_nvrtc.nvrtc_flags
+	}
 
 	// Non-finite UMA host_ram_gib validation is reachable only on a UMA backend;
 	// exercise the guard helper directly instead.

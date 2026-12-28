@@ -317,8 +317,14 @@ __global__ __launch_bounds__(160) void gr_quant_hc_int4_fwht128_down_kernel(
         const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
         const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
         const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
-        v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
-        v[4] = f2.x; v[5] = f2.y; v[6] = f3.x; v[7] = f3.y;
+        v[0] = f0.x;
+        v[1] = f0.y;
+        v[2] = f1.x;
+        v[3] = f1.y;
+        v[4] = f2.x;
+        v[5] = f2.y;
+        v[6] = f3.x;
+        v[7] = f3.y;
     } else {
         #pragma unroll
         for (int k = 0; k < 8; ++k) v[k] = __half2float(w_row[c0 + k]);

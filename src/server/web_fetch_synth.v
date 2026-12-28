@@ -363,21 +363,109 @@ mut:
 	ttl_ms i64 = dns_cache_default_ttl_ms
 }
 
+@[heap]
+struct DnsHashSeedState {
+mut:
+	ready i64
+	mu    sync.Mutex
+	seed  u64
+}
+
+const global_dns_hash_seed = &DnsHashSeedState{}
+
+fn dns_shard_hash_seed() u64 {
+	mut st := unsafe { global_dns_hash_seed }
+	if stdatomic.load_i64(&st.ready) == 1 {
+		return st.seed
+	}
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if stdatomic.load_i64(&st.ready) == 1 {
+		return st.seed
+	}
+	mut s := u64(0xcbf29ce484222325)
+	if mut f := os.open('/dev/urandom') {
+		mut buf := []u8{len: 8}
+		if n := f.read(mut buf) {
+			if n == 8 {
+				mut v := u64(0)
+				for i in 0 .. 8 {
+					v = (v << 8) | u64(buf[i])
+				}
+				s ^= v
+			}
+		}
+		f.close()
+	} else {
+		s ^= u64(time.now().unix_nano()) ^ (u64(os.getpid()) << 32)
+	}
+	st.seed = if s == 0 { u64(0x9e3779b97f4a7c15) } else { s }
+	stdatomic.store_i64(&st.ready, 1)
+	return st.seed
+}
+
 fn fnv1a_u64(s string) u64 {
-	mut h := u64(0xcbf29ce484222325)
+	mut h := dns_shard_hash_seed()
 	for b in s.bytes() {
 		h ^= u64(b)
 		h *= u64(0x100000001b3)
 	}
+	h ^= h >> 30
+	h *= u64(0xbf58476d1ce4e5b9)
+	h ^= h >> 27
 	return h
+}
+
+fn heap_push_i64(mut h []i64, v i64) {
+	h << v
+	mut i := h.len - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if h[p] <= h[i] {
+			break
+		}
+		tmp := h[p]
+		h[p] = h[i]
+		h[i] = tmp
+		i = p
+	}
+}
+
+fn heap_pop_i64(mut h []i64) i64 {
+	min_v := h[0]
+	last := h.pop()
+	if h.len > 0 {
+		h[0] = last
+		mut i := 0
+		for {
+			l := i * 2 + 1
+			r := l + 1
+			mut smallest := i
+			if l < h.len && h[l] < h[smallest] {
+				smallest = l
+			}
+			if r < h.len && h[r] < h[smallest] {
+				smallest = r
+			}
+			if smallest == i {
+				break
+			}
+			tmp := h[i]
+			h[i] = h[smallest]
+			h[smallest] = tmp
+			i = smallest
+		}
+	}
+	return min_v
 }
 
 fn (mut s DnsCacheShard) evict_expired_unlocked(now_ms i64) int {
 	now_sec := now_ms / 1000
 	mut evicted := 0
-	mut keep_from := 0
-	for keep_from < s.expiry_order.len && s.expiry_order[keep_from] <= now_sec {
-		sec := s.expiry_order[keep_from]
+	for s.expiry_order.len > 0 && s.expiry_order[0] <= now_sec {
+		sec := heap_pop_i64(mut s.expiry_order)
 		if keys := s.buckets[sec] {
 			for k in keys {
 				if entry := s.entries[k] {
@@ -389,18 +477,13 @@ fn (mut s DnsCacheShard) evict_expired_unlocked(now_ms i64) int {
 			}
 			s.buckets.delete(sec)
 		}
-		keep_from++
-	}
-	if keep_from > 0 {
-		s.expiry_order = s.expiry_order[keep_from..].clone()
 	}
 	return evicted
 }
 
 fn (mut s DnsCacheShard) evict_oldest_unlocked() bool {
-	mut keep_from := 0
-	for keep_from < s.expiry_order.len {
-		sec := s.expiry_order[keep_from]
+	for s.expiry_order.len > 0 {
+		sec := s.expiry_order[0]
 		if mut keys := s.buckets[sec] {
 			mut ki := 0
 			for ki < keys.len {
@@ -411,12 +494,9 @@ fn (mut s DnsCacheShard) evict_oldest_unlocked() bool {
 						s.entries.delete(k)
 						if ki < keys.len {
 							s.buckets[sec] = keys[ki..].clone()
-							if keep_from > 0 {
-								s.expiry_order = s.expiry_order[keep_from..].clone()
-							}
 						} else {
 							s.buckets.delete(sec)
-							s.expiry_order = s.expiry_order[keep_from + 1..].clone()
+							_ = heap_pop_i64(mut s.expiry_order)
 						}
 						return true
 					}
@@ -424,10 +504,7 @@ fn (mut s DnsCacheShard) evict_oldest_unlocked() bool {
 			}
 			s.buckets.delete(sec)
 		}
-		keep_from++
-	}
-	if keep_from > 0 {
-		s.expiry_order = s.expiry_order[keep_from..].clone()
+		_ = heap_pop_i64(mut s.expiry_order)
 	}
 	if s.entries.len == 0 {
 		return false
@@ -465,12 +542,7 @@ fn (mut s DnsCacheShard) insert_unlocked(key string, ips []string, expires_at_ms
 	sec := expires_at_ms / 1000
 	if sec !in s.buckets {
 		s.buckets[sec] = [key]
-		// Insert sec in ascending order (usually appends at tail).
-		mut pos := s.expiry_order.len
-		for pos > 0 && s.expiry_order[pos - 1] > sec {
-			pos--
-		}
-		s.expiry_order.insert(pos, sec)
+		heap_push_i64(mut s.expiry_order, sec)
 	} else if key !in s.buckets[sec] {
 		s.buckets[sec] << key
 	}

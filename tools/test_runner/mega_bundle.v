@@ -1,0 +1,1021 @@
+// Scope: Isolated symlink-farm cross-package mega-bundler for es_test_runner.
+// Packs conflict-free *_test.v files across tier-grouped packages into minimal
+// temporary compile units inside a per-job symlink farm (zero writes to repo
+// src/), preserving private module access, @FILE fixtures, and env isolation.
+module main
+
+import crypto.sha256
+import os
+import strings
+import time
+
+struct TestFnDecl {
+	name           string
+	returns_result bool
+}
+
+struct MegaBundleSpec {
+	label      string
+	pkg_shards []GpuBundleSpec
+	all_files  []string
+	excl_gpu   bool
+	est_ms     i64
+}
+
+fn mega_tier_for_pkg(mode string, pkg string) string {
+	if mode == 'ccov' {
+		// Isolate each package into its own ccov bundle so src/server changes do
+		// not fuse with src/model+src/diffusion into a single >30s compile unit.
+		return pkg
+	}
+	if mode == 'gpu' {
+		return match pkg {
+			'src/cuda', 'src/loader', 'src/config' { 'gpu_leaf' }
+			'src/model', 'src/diffusion', 'src/multimodal' { 'gpu_modeldiff' }
+			else { 'gpu_leaf' }
+		}
+	}
+	return match pkg {
+		'src' { 'root' }
+		'src/server', 'src/substrate', 'src/truth' { 'server' }
+		'src/model', 'src/kv', 'src/scheduler', 'src/planner' { 'model' }
+		'src/diffusion', 'src/multimodal' { 'diff' }
+		'src/loader', 'src/storage', 'src/weight_reader', 'src/config' { 'leaf_io' }
+		'src/tokenizer', 'src/cognition', 'src/draft', 'src/audio' { 'leaf_tok' }
+		else { 'leaf_ops' }
+	}
+}
+
+fn pack_unit_shards(units_in []GpuBundleUnit, target_shards int) [][]GpuBundleUnit {
+	mut units := units_in.clone()
+	if units.len <= 1 {
+		return if units.len == 0 { [][]GpuBundleUnit{} } else { [units] }
+	}
+	mut deg := []int{len: units.len}
+	for i := 0; i < units.len; i++ {
+		for j := i + 1; j < units.len; j++ {
+			mut c := false
+			for sym in units[i].symbols {
+				if sym in units[j].symbols {
+					c = true
+					break
+				}
+			}
+			if !c {
+				for alias, path in units[i].import_path_by_alias {
+					if existing := units[j].import_path_by_alias[alias] {
+						if existing != path {
+							c = true
+							break
+						}
+					}
+				}
+			}
+			if !c {
+				for imp in units[i].import_syms {
+					if imp in units[j].local_decls {
+						c = true
+						break
+					}
+				}
+			}
+			if !c {
+				for imp in units[j].import_syms {
+					if imp in units[i].local_decls {
+						c = true
+						break
+					}
+				}
+			}
+			if c {
+				deg[i]++
+				deg[j]++
+			}
+		}
+	}
+	mut order := []int{len: units.len, init: index}
+	order.sort_with_compare(fn [units, deg] (a &int, b &int) int {
+		ai := *a
+		bi := *b
+		ac := deg[ai] > 0
+		bc := deg[bi] > 0
+		if ac != bc {
+			return if ac { -1 } else { 1 }
+		}
+		if units[ai].est_ms != units[bi].est_ms {
+			return if units[ai].est_ms > units[bi].est_ms { -1 } else { 1 }
+		}
+		if units[ai].rel < units[bi].rel {
+			return -1
+		}
+		if units[ai].rel > units[bi].rel {
+			return 1
+		}
+		return 0
+	})
+	mut sorted_units := []GpuBundleUnit{cap: units.len}
+	for idx in order {
+		sorted_units << units[idx]
+	}
+	tshards := if target_shards < 1 { 1 } else { target_shards }
+	mut shards := []ShardAccum{len: tshards}
+	for u in sorted_units {
+		mut best_idx := -1
+		for si := 0; si < shards.len; si++ {
+			if shards[si].conflicts_with(&u) {
+				continue
+			}
+			if best_idx < 0 || shards[si].est_ms < shards[best_idx].est_ms
+				|| (shards[si].est_ms == shards[best_idx].est_ms
+					&& shards[si].units.len < shards[best_idx].units.len) {
+				best_idx = si
+			}
+		}
+		if best_idx < 0 {
+			shards << ShardAccum{}
+			best_idx = shards.len - 1
+		}
+		shards[best_idx].add(u)
+	}
+	mut out := [][]GpuBundleUnit{}
+	for sh in shards {
+		if sh.units.len > 0 {
+			out << sh.units
+		}
+	}
+	return out
+}
+
+fn make_pkg_shard_spec(pkg string, mod_name string, excl bool, units []GpuBundleUnit, mode string, layer int) GpuBundleSpec {
+	mut files := []string{cap: units.len}
+	mut est := i64(0)
+	for u in units {
+		files << u.rel
+		est += u.est_ms
+	}
+	files.sort()
+	tag := if mode == 'gpu' {
+		if excl { 'excl' } else { 'par' }
+	} else {
+		mode
+	}
+	return GpuBundleSpec{
+		label:    '${pkg}:${tag}:l${layer}(${files.len})'
+		pkg:      pkg
+		mod_name: mod_name
+		excl_gpu: excl
+		files:    files
+		est_ms:   est
+	}
+}
+
+fn finalize_mega_layer(mode string, tier string, layer int, excl bool, shards []GpuBundleSpec) MegaBundleSpec {
+	mut sorted_shards := shards.clone()
+	sorted_shards.sort_with_compare(fn (a &GpuBundleSpec, b &GpuBundleSpec) int {
+		if a.pkg < b.pkg {
+			return -1
+		}
+		if a.pkg > b.pkg {
+			return 1
+		}
+		if a.mod_name < b.mod_name {
+			return -1
+		}
+		if a.mod_name > b.mod_name {
+			return 1
+		}
+		return if a.label < b.label { -1 } else if a.label > b.label { 1 } else { 0 }
+	})
+	mut all_files := []string{}
+	mut est := i64(0)
+	for sh in sorted_shards {
+		for f in sh.files {
+			all_files << f
+		}
+		est += sh.est_ms
+	}
+	all_files.sort()
+	if all_files.len == 1 && mode != 'ccov' {
+		return MegaBundleSpec{
+			label:      all_files[0]
+			pkg_shards: []GpuBundleSpec{}
+			all_files:  all_files
+			excl_gpu:   excl
+			est_ms:     est
+		}
+	}
+	excl_tag := if mode == 'gpu' && excl { ':excl' } else { '' }
+	return MegaBundleSpec{
+		label:      'mega:${mode}:${tier}${excl_tag}:l${layer}(${all_files.len})'
+		pkg_shards: sorted_shards
+		all_files:  all_files
+		excl_gpu:   excl
+		est_ms:     est
+	}
+}
+
+fn has_option_test_prop(repo string, rel string) bool {
+	content := os.read_file(os.join_path(repo, rel)) or { return false }
+	for line in content.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed.starts_with('//') || trimmed.starts_with('/*') {
+			continue
+		}
+		if trimmed.contains(')?') {
+			return true
+		}
+	}
+	return false
+}
+
+fn is_transient_bundle_file(rel string) bool {
+	base := os.base(rel)
+	return base.ends_with('_test.v') && (base.starts_with('_es_bundle_')
+		|| base.starts_with('_es_vcov_bundle_') || base.starts_with('_es_gpu_bundle_'))
+}
+
+fn plan_mega_bundles(repo string, test_files []string, mode string, excl_map map[string]bool, timings map[string]TimingRecord) []MegaBundleSpec {
+	mut standalone := []MegaBundleSpec{}
+	// Key: tier|excl|pkg|mod
+	mut tier_pkgs := map[string]map[string][]GpuBundleUnit{}
+
+	for rel in test_files {
+		if is_transient_bundle_file(rel) {
+			continue
+		}
+		excl := if mode == 'gpu' { excl_map[rel] or { false } } else { false }
+		tkey := '${mode}:${rel}'
+		raw_est := if rec := timings[tkey] { rec.run_ms } else { i64(600) }
+		est_ms := if raw_est > 225 { raw_est - 200 } else { i64(25) }
+		if !rel.starts_with('src/') || rel.ends_with('_gpu_integration_test.v')
+			|| rel == 'src/cuda/ffi_nemochonk_moe_mxfp4_gpu_test.v'
+			|| (mode == 'gpu' && os.dir(rel) == 'src')
+			|| has_option_test_prop(repo, rel) {
+			standalone << MegaBundleSpec{
+				label:      rel
+				pkg_shards: []GpuBundleSpec{}
+				all_files:  [rel]
+				excl_gpu:   excl
+				est_ms:     est_ms
+			}
+			continue
+		}
+		unit, _ := parse_gpu_bundle_unit(repo, rel, excl, est_ms, false) or {
+			standalone << MegaBundleSpec{
+				label:      rel
+				pkg_shards: []GpuBundleSpec{}
+				all_files:  [rel]
+				excl_gpu:   excl
+				est_ms:     est_ms
+			}
+			continue
+		}
+		if !unit.bundleable {
+			standalone << MegaBundleSpec{
+				label:      rel
+				pkg_shards: []GpuBundleSpec{}
+				all_files:  [rel]
+				excl_gpu:   excl
+				est_ms:     est_ms
+			}
+			continue
+		}
+		tier := mega_tier_for_pkg(mode, unit.pkg)
+		tgroup := '${tier}|${if excl { 'excl' } else { 'par' }}'
+		pkey := '${unit.pkg}|${unit.mod_name}'
+		if tgroup !in tier_pkgs {
+			tier_pkgs[tgroup] = map[string][]GpuBundleUnit{}
+		}
+		mut pmap := tier_pkgs[tgroup].clone()
+		pmap[pkey] << unit
+		tier_pkgs[tgroup] = pmap.clone()
+	}
+
+	mut specs := []MegaBundleSpec{cap: standalone.len + 16}
+	for s in standalone {
+		specs << s
+	}
+
+	mut tgroups := tier_pkgs.keys()
+	tgroups.sort()
+	for tg in tgroups {
+		parts := tg.split('|')
+		tier := parts[0]
+		excl := parts[1] == 'excl'
+		pmap := tier_pkgs[tg]
+		mut pkeys := pmap.keys()
+		pkeys.sort()
+
+		mut layers := [][]GpuBundleSpec{}
+		if mode == 'cpu' && tier == 'server' {
+			// Pack src/server into 2 shards first, then attach src/substrate and src/truth.
+			mut ordered := []string{}
+			mut rest := []string{}
+			for pk in pkeys {
+				if pk.starts_with('src/server|') {
+					ordered << pk
+				} else {
+					rest << pk
+				}
+			}
+			for pk in rest {
+				ordered << pk
+			}
+			for pk in ordered {
+				units := pmap[pk]
+				pp := pk.split('|')
+				pkg := pp[0]
+				mod_name := pp[1]
+				tshards := 1
+				sh_list := pack_unit_shards(units, tshards)
+				for li, sh in sh_list {
+					for layers.len <= li {
+						layers << []GpuBundleSpec{}
+					}
+					layers[li] << make_pkg_shard_spec(pkg, mod_name, excl, sh, mode, li)
+				}
+			}
+		} else {
+			for pk in pkeys {
+				units := pmap[pk]
+				pp := pk.split('|')
+				pkg := pp[0]
+				mod_name := pp[1]
+				tshards := if mode == 'ccov' && pkg == 'src/server' && units.len >= 3 {
+					2
+				} else if mode == 'gpu' && !excl && tier == 'gpu_leaf' && units.len >= 6 {
+					6
+				} else if mode == 'gpu' && !excl && tier == 'gpu_modeldiff' && units.len >= 6 {
+					2
+				} else {
+					1
+				}
+				sh_list := pack_unit_shards(units, tshards)
+				for li, sh in sh_list {
+					for layers.len <= li {
+						layers << []GpuBundleSpec{}
+					}
+					layers[li] << make_pkg_shard_spec(pkg, mod_name, excl, sh, mode, li)
+				}
+			}
+		}
+		for li, sh_list in layers {
+			if sh_list.len > 0 {
+				specs << finalize_mega_layer(mode, tier, li, excl, sh_list)
+			}
+		}
+	}
+
+	if mode == 'ccov' {
+		specs.sort_with_compare(fn (a &MegaBundleSpec, b &MegaBundleSpec) int {
+			pa := if a.label.contains('src/server') || a.label.contains('src__server') { 3 } else if a.label.contains('src/model') || a.label.contains('src__model') { 2 } else { 1 }
+			pb := if b.label.contains('src/server') || b.label.contains('src__server') { 3 } else if b.label.contains('src/model') || b.label.contains('src__model') { 2 } else { 1 }
+			if pa != pb {
+				return if pa > pb { -1 } else { 1 }
+			}
+			if a.est_ms != b.est_ms {
+				return if a.est_ms > b.est_ms { -1 } else { 1 }
+			}
+			return if a.label < b.label { -1 } else if a.label > b.label { 1 } else { 0 }
+		})
+		return specs
+	}
+	specs.sort_with_compare(fn (a &MegaBundleSpec, b &MegaBundleSpec) int {
+		if a.excl_gpu != b.excl_gpu {
+			return if a.excl_gpu { 1 } else { -1 }
+		}
+		if a.est_ms != b.est_ms {
+			return if a.est_ms > b.est_ms { -1 } else { 1 }
+		}
+		return if a.label < b.label { -1 } else if a.label > b.label { 1 } else { 0 }
+	})
+	return specs
+}
+
+fn upgrade_test_fns_to_result(body string) (string, []TestFnDecl) {
+	mut out_decls := []TestFnDecl{}
+	mut out_lines := []string{}
+	mut depth := 0
+	mut bc := 0
+	for line in body.split_into_lines() {
+		mut new_line := line
+		trimmed := line.trim_space()
+		if depth == 0 && bc == 0 && trimmed.len > 0 && !trimmed.starts_with('//')
+			&& !trimmed.starts_with('/*') {
+			mut pos := -1
+			if trimmed.starts_with('fn ') {
+				pos = skip_ws(trimmed, 3)
+			} else if trimmed.starts_with('pub fn ') {
+				pos = skip_ws(trimmed, 7)
+			}
+			if pos >= 0 && pos < trimmed.len && trimmed[pos] != `(` {
+				fname := read_ident(trimmed, pos)
+				if fname.starts_with('test_') {
+					mut p := skip_ws(trimmed, pos + fname.len)
+					if p < trimmed.len && trimmed[p] == `(` {
+						if rp := trimmed.index_after(')', p + 1) {
+							after := trimmed[rp + 1..].trim_space()
+							if after.starts_with('!') {
+								out_decls << TestFnDecl{
+									name:           fname
+									returns_result: true
+								}
+							} else if brace_rel := after.index('{') {
+								if after[..brace_rel].trim_space().len == 0 {
+									// Insert ` !` before `{` in the original line.
+									if l_brace := line.index_after('{', rp) {
+										prefix := line[..l_brace].trim_right(' \t')
+										new_line = '${prefix} ! ${line[l_brace..]}'
+									}
+									out_decls << TestFnDecl{
+										name:           fname
+										returns_result: true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		out_lines << new_line
+		depth, bc = update_brace_depth(new_line, depth, bc)
+	}
+	return out_lines.join('\n') + '\n', out_decls
+}
+
+fn mega_mod_ident(pkg string) string {
+	mut sb := strings.new_builder(pkg.len)
+	for ch in pkg {
+		if is_ident_char(ch) {
+			sb.write_u8(ch)
+		} else {
+			sb.write_u8(`_`)
+		}
+	}
+	return sb.str()
+}
+
+fn mega_import_path(pkg string) string {
+	if pkg == 'src' {
+		return ''
+	}
+	if pkg.starts_with('src/') {
+		return pkg[4..].replace('/', '.')
+	}
+	return pkg.replace('/', '.')
+}
+
+fn rewrite_at_file_token(body string, real_abs_path string, repo_root string) string {
+	if !body.contains('@FILE') && !body.contains('@VMODROOT') {
+		return body
+	}
+	escaped := real_abs_path.replace('\\', '\\\\').replace("'", "\\'")
+	repl := "'${escaped}'"
+	root_escaped := repo_root.replace('\\', '\\\\').replace("'", "\\'")
+	root_repl := "'${root_escaped}'"
+	mut sb := strings.new_builder(body.len + 64)
+	mut i := 0
+	n := body.len
+	mut quote := u8(0)
+	mut bc := 0
+	mut line_comment := false
+	mut at_line_start := true
+	for i < n {
+		c := body[i]
+		if line_comment {
+			sb.write_u8(c)
+			if c == `\n` {
+				line_comment = false
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if quote != 0 {
+			sb.write_u8(c)
+			if c == `\\` && quote != `\`` && i + 1 < n {
+				sb.write_u8(body[i + 1])
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			if c == `\n` {
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if bc > 0 {
+			sb.write_u8(c)
+			if c == `/` && i + 1 < n && body[i + 1] == `*` {
+				sb.write_u8(body[i + 1])
+				bc++
+				i += 2
+				continue
+			}
+			if c == `*` && i + 1 < n && body[i + 1] == `/` {
+				sb.write_u8(body[i + 1])
+				bc--
+				i += 2
+				continue
+			}
+			if c == `\n` {
+				at_line_start = true
+			}
+			i++
+			continue
+		}
+		if at_line_start && c == `#` && i + 5 <= n && body[i..i + 5] == '#flag' {
+			for i < n {
+				fc := body[i]
+				sb.write_u8(fc)
+				i++
+				if fc == `\n` {
+					at_line_start = true
+					break
+				}
+			}
+			continue
+		}
+		if c == `/` && i + 1 < n && body[i + 1] == `/` {
+			line_comment = true
+			at_line_start = false
+			sb.write_u8(c)
+			sb.write_u8(body[i + 1])
+			i += 2
+			continue
+		}
+		if c == `/` && i + 1 < n && body[i + 1] == `*` {
+			bc++
+			at_line_start = false
+			sb.write_u8(c)
+			sb.write_u8(body[i + 1])
+			i += 2
+			continue
+		}
+		if c == `'` || c == `"` || c == `\`` {
+			quote = c
+			at_line_start = false
+			sb.write_u8(c)
+			i++
+			continue
+		}
+		if c == `@` && i + 5 <= n && body[i..i + 5] == '@FILE' {
+			prev_ok := i == 0 || !is_ident_char(body[i - 1])
+			next_ok := i + 5 == n || !is_ident_char(body[i + 5])
+			if prev_ok && next_ok {
+				sb.write_string(repl)
+				at_line_start = false
+				i += 5
+				continue
+			}
+		}
+		if repo_root.len > 0 && c == `@` && i + 9 <= n && body[i..i + 9] == '@VMODROOT' {
+			prev_ok := i == 0 || !is_ident_char(body[i - 1])
+			next_ok := i + 9 == n || !is_ident_char(body[i + 9])
+			if prev_ok && next_ok {
+				sb.write_string(root_repl)
+				at_line_start = false
+				i += 9
+				continue
+			}
+		}
+		sb.write_u8(c)
+		if c == `\n` {
+			at_line_start = true
+		} else if c != ` ` && c != `\t` {
+			at_line_start = false
+		}
+		i++
+	}
+	return sb.str()
+}
+
+fn assemble_mega_pkg_source(repo string, pkg_spec GpuBundleSpec, is_main_pkg bool) !string {
+	mut seen_dir := map[string]bool{}
+	mut all_dirs := []string{}
+	mut seen_imp := map[string]bool{}
+	mut all_imps := []string{}
+	mut seen_c := map[string]bool{}
+	mut all_c := []string{}
+	mut all_fn_syms := map[string]bool{}
+	mut bodies := []string{cap: pkg_spec.files.len}
+	mut file_tests := [][]TestFnDecl{cap: pkg_spec.files.len}
+	mut has_env := []bool{cap: pkg_spec.files.len}
+	mut any_env_mut := false
+
+	for rel in pkg_spec.files {
+		unit, body := parse_gpu_bundle_unit(repo, rel, false, 0, true)!
+		for d in unit.directives {
+			if !seen_dir[d] {
+				seen_dir[d] = true
+				all_dirs << d
+			}
+		}
+		for imp in unit.imports {
+			if !seen_imp[imp] {
+				seen_imp[imp] = true
+				all_imps << imp
+			}
+		}
+		mut ckeys := unit.c_decls.keys()
+		ckeys.sort()
+		for ck in ckeys {
+			decl := unit.c_decls[ck]
+			if !seen_c[ck] {
+				seen_c[ck] = true
+				all_c << decl
+			}
+		}
+		for sym in unit.symbols {
+			if sym.starts_with('fn:') {
+				all_fn_syms[sym[3..]] = true
+			}
+		}
+		has_env << unit.has_env_mutator
+		if unit.has_env_mutator {
+			any_env_mut = true
+		}
+		upgraded, decls := upgrade_test_fns_to_result(body)
+		file_tests << decls
+		rewritten := rewrite_at_file_token(upgraded, os.join_path(repo, rel), repo)
+		bodies << '// === SOURCE: ${rel} ===\n${rewritten}'
+	}
+
+	tag := sha256.sum(pkg_spec.files.join('\n').bytes()).hex()[..8]
+	mut sfx := ''
+	if any_env_mut {
+		if !seen_imp['import os'] {
+			seen_imp['import os'] = true
+			all_imps << 'import os'
+		}
+		mut needs_sfx := 'es_benv_path' in all_fn_syms || 'es_benv_hex_enc' in all_fn_syms
+			|| 'es_benv_hex_dec' in all_fn_syms || 'es_benv_snap' in all_fn_syms
+			|| 'es_benv_clean' in all_fn_syms
+		for idx := 0; idx < pkg_spec.files.len && !needs_sfx; idx++ {
+			if has_env[idx] && 'es_benv_restore_${idx}' in all_fn_syms {
+				needs_sfx = true
+			}
+		}
+		if needs_sfx {
+			sfx = '_${tag}'
+		}
+	}
+
+	mod_decl := if is_main_pkg { 'main' } else { pkg_spec.mod_name }
+	mut sb := strings.new_builder(65536)
+	sb.write_string('// Auto-generated isolated mega-bundle module (temporary symlink-farm unit).\n')
+	sb.write_string('module ${mod_decl}\n\n')
+	for imp in all_imps {
+		sb.write_string(imp)
+		sb.write_u8(`\n`)
+	}
+	if all_imps.len > 0 {
+		sb.write_u8(`\n`)
+	}
+	for d in all_dirs {
+		sb.write_string(d)
+		sb.write_u8(`\n`)
+	}
+	if all_dirs.len > 0 {
+		sb.write_u8(`\n`)
+	}
+	for cd in all_c {
+		sb.write_string(cd)
+		sb.write_u8(`\n`)
+	}
+	if all_c.len > 0 {
+		sb.write_u8(`\n`)
+	}
+	if any_env_mut {
+		p_fn := 'es_benv_path${sfx}'
+		enc_fn := 'es_benv_hex_enc${sfx}'
+		dec_fn := 'es_benv_hex_dec${sfx}'
+		sb.write_string('fn ${p_fn}() string {\n')
+		sb.write_string("\treturn os.join_path(os.temp_dir(), 'es_benv_\${os.getpid()}_${tag}.dat')\n")
+		sb.write_string('}\n\n')
+		sb.write_string('fn ${enc_fn}(s string) string {\n')
+		sb.write_string('\treturn s.bytes().hex()\n')
+		sb.write_string('}\n\n')
+		sb.write_string('fn ${dec_fn}(h string) string {\n')
+		sb.write_string('\tif h.len == 0 || (h.len % 2) != 0 {\n\t\treturn \'\'\n\t}\n')
+		sb.write_string('\tmut out := []u8{cap: h.len / 2}\n')
+		sb.write_string('\tfor i := 0; i < h.len; i += 2 {\n')
+		sb.write_string('\t\tmut hi := u8(0)\n\t\tc1 := h[i]\n')
+		sb.write_string('\t\tif c1 >= `0` && c1 <= `9` {\n\t\t\thi = c1 - `0`\n')
+		sb.write_string('\t\t} else if c1 >= `a` && c1 <= `f` {\n\t\t\thi = c1 - `a` + 10\n')
+		sb.write_string('\t\t} else if c1 >= `A` && c1 <= `F` {\n\t\t\thi = c1 - `A` + 10\n\t\t}\n')
+		sb.write_string('\t\tmut lo := u8(0)\n\t\tc2 := h[i + 1]\n')
+		sb.write_string('\t\tif c2 >= `0` && c2 <= `9` {\n\t\t\tlo = c2 - `0`\n')
+		sb.write_string('\t\t} else if c2 >= `a` && c2 <= `f` {\n\t\t\tlo = c2 - `a` + 10\n')
+		sb.write_string('\t\t} else if c2 >= `A` && c2 <= `F` {\n\t\t\tlo = c2 - `A` + 10\n\t\t}\n')
+		sb.write_string('\t\tout << (hi << 4) | lo\n\t}\n')
+		sb.write_string('\treturn out.bytestr()\n}\n\n')
+		sb.write_string('fn es_benv_snap${sfx}() {\n')
+		sb.write_string('\tmut lines := []string{}\n')
+		sb.write_string('\tfor k, v in os.environ() {\n')
+		sb.write_string("\t\tlines << '\${${enc_fn}(k)}=\${${enc_fn}(v)}'\n\t}\n")
+		sb.write_string("\tos.write_file(${p_fn}(), lines.join('\\n')) or {}\n}\n\n")
+	}
+	for idx, b in bodies {
+		sb.write_string(b)
+		sb.write_u8(`\n`)
+		if any_env_mut && has_env[idx] {
+			p_fn := 'es_benv_path${sfx}'
+			dec_fn := 'es_benv_hex_dec${sfx}'
+			sb.write_string('fn es_benv_restore_${idx}${sfx}() {\n')
+			sb.write_string('\traw := os.read_file(${p_fn}()) or { return }\n')
+			sb.write_string('\tmut snap := map[string]string{}\n')
+			sb.write_string('\tfor ln in raw.split_into_lines() {\n')
+			sb.write_string("\t\tif eq := ln.index('=') {\n")
+			sb.write_string('\t\t\tsnap[${dec_fn}(ln[..eq])] = ${dec_fn}(ln[eq + 1..])\n\t\t}\n\t}\n')
+			sb.write_string('\tcur := os.environ()\n')
+			sb.write_string('\tfor k, _ in cur {\n\t\tif k !in snap {\n\t\t\tos.unsetenv(k)\n\t\t}\n\t}\n')
+			sb.write_string('\tfor k, v in snap {\n')
+			sb.write_string('\t\tcur_v := cur[k] or { os.unsetenv(k); os.setenv(k, v, true); continue }\n')
+			sb.write_string('\t\tif cur_v != v {\n\t\t\tos.setenv(k, v, true)\n\t\t}\n\t}\n}\n\n')
+		}
+	}
+	if any_env_mut {
+		sb.write_string('fn es_benv_clean${sfx}() {\n')
+		sb.write_string('\tos.rm(es_benv_path${sfx}()) or {}\n}\n\n')
+	}
+
+	runner_name := if is_main_pkg {
+		'fn es_mega_run_main()'
+	} else {
+		'pub fn es_mega_run_${mega_mod_ident(pkg_spec.pkg)}()'
+	}
+	sb.write_string('${runner_name} {\n')
+	if any_env_mut {
+		sb.write_string('\tes_benv_snap${sfx}()\n')
+	}
+	for idx, rel in pkg_spec.files {
+		for decl in file_tests[idx] {
+			if decl.returns_result {
+				sb.write_string('\t${decl.name}() or {\n')
+				sb.write_string("\t\teprintln('FAIL ${rel}:${decl.name}: \${err}')\n")
+				sb.write_string('\t\texit(1)\n\t}\n')
+			} else {
+				sb.write_string('\t${decl.name}()\n')
+			}
+		}
+		if any_env_mut && has_env[idx] {
+			sb.write_string('\tes_benv_restore_${idx}${sfx}()\n')
+		}
+	}
+	if any_env_mut {
+		sb.write_string('\tes_benv_clean${sfx}()\n')
+	}
+	sb.write_string('}\n')
+	return sb.str()
+}
+
+fn dir_contains_v_files(dir string) bool {
+	entries := os.ls(dir) or { return false }
+	for name in entries {
+		if name.starts_with('.') {
+			continue
+		}
+		full := os.join_path(dir, name)
+		if os.is_link(full) {
+			if name.ends_with('.v') {
+				return true
+			}
+			continue
+		}
+		if os.is_dir(full) {
+			if dir_contains_v_files(full) {
+				return true
+			}
+		} else if name.ends_with('.v') {
+			return true
+		}
+	}
+	return false
+}
+
+fn mirror_src_tree(src_dir string, dst_dir string) ! {
+	os.mkdir_all(dst_dir)!
+	entries := os.ls(src_dir)!
+	for name in entries {
+		if name.starts_with('_es_') {
+			continue
+		}
+		src_path := os.join_path(src_dir, name)
+		dst_path := os.join_path(dst_dir, name)
+		if os.is_link(src_path) {
+			if name.ends_with('_test.v') {
+				continue
+			}
+			os.symlink(src_path, dst_path)!
+		} else if os.is_dir(src_path) {
+			if !dir_contains_v_files(src_path) {
+				os.symlink(src_path, dst_path)!
+			} else {
+				mirror_src_tree(src_path, dst_path)!
+			}
+		} else if os.is_file(src_path) {
+			if name.ends_with('_test.v') {
+				continue
+			}
+			os.symlink(src_path, dst_path)!
+		}
+	}
+}
+
+fn create_mega_symlink_farm(repo string, farm_dir string) ! {
+	os.mkdir_all(farm_dir)!
+	entries := os.ls(repo)!
+	for name in entries {
+		if name == 'src' || name == '.git' || name == '.v3cache' {
+			continue
+		}
+		os.symlink(os.join_path(repo, name), os.join_path(farm_dir, name))!
+	}
+	repo_src := os.join_path(repo, 'src')
+	if os.is_dir(repo_src) {
+		mirror_src_tree(repo_src, os.join_path(farm_dir, 'src'))!
+	} else {
+		os.mkdir_all(os.join_path(farm_dir, 'src'))!
+	}
+}
+
+fn (mut st RunnerState) compile_mega_test(job TestJob, worker_id int) (bool, i64, string) {
+	sw := time.new_stopwatch()
+	slug := job.tfile.replace('/', '__').replace(':', '_').replace('(', '_').replace(')', '')
+	vtmp := os.join_path(st.cfg.work_tmp, 'vt_mega_${st.cfg.mode}_${worker_id}_${job.idx}')
+	farm := os.join_path(vtmp, 'farm')
+	os.rmdir_all(vtmp) or {}
+	os.mkdir_all(vtmp) or {
+		return false, sw.elapsed().milliseconds(), 'mkdir vtmp failed: ${err}'
+	}
+	defer {
+		os.rmdir_all(vtmp) or {}
+	}
+	create_mega_symlink_farm(st.cfg.repo, farm) or {
+		return false, sw.elapsed().milliseconds(), 'mega symlink farm failed: ${err}'
+	}
+
+	mut has_main_pkg := false
+	mut entry_imports := []string{}
+	mut entry_calls := []string{}
+	for ps in job.mega_shards {
+		is_main := ps.pkg == 'src'
+		if is_main {
+			has_main_pkg = true
+		}
+		src_text := assemble_mega_pkg_source(st.cfg.repo, ps, is_main) or {
+			return false, sw.elapsed().milliseconds(), 'mega assemble failed (${ps.label}): ${err}'
+		}
+		mod_tag := if is_main { 'main' } else { mega_mod_ident(ps.mod_name) }
+		target_dir := os.join_path(farm, ps.pkg)
+		os.mkdir_all(target_dir) or {
+			return false, sw.elapsed().milliseconds(), 'mkdir farm pkg failed: ${err}'
+		}
+		mod_file := os.join_path(target_dir, '_es_mega_${mod_tag}_tests.v')
+		os.write_file(mod_file, src_text) or {
+			return false, sw.elapsed().milliseconds(), 'write mega module failed: ${err}'
+		}
+		if is_main {
+			entry_calls << 'es_mega_run_main()'
+		} else {
+			imp_path := mega_import_path(ps.pkg)
+			imp_line := 'import ${imp_path}'
+			if imp_line !in entry_imports {
+				entry_imports << imp_line
+			}
+			entry_calls << '${ps.mod_name}.es_mega_run_${mega_mod_ident(ps.pkg)}()'
+		}
+	}
+	if st.cfg.mode == 'ccov' {
+		ccov_targets := load_ccov_target_map(st.cfg.cov_target_map) or {
+			return false, sw.elapsed().milliseconds(), 'ccov target map failed: ${err}'
+		}
+		patch_farm_for_ccov(farm, ccov_targets) or {
+			return false, sw.elapsed().milliseconds(), 'ccov farm patch failed: ${err}'
+		}
+	}
+
+	mut entry_sb := strings.new_builder(1024)
+	entry_sb.write_string('// Auto-generated mega-bundle test entrypoint.\n')
+	entry_sb.write_string('module main\n\n')
+	for imp in entry_imports {
+		entry_sb.write_string(imp)
+		entry_sb.write_u8(`\n`)
+	}
+	if entry_imports.len > 0 {
+		entry_sb.write_u8(`\n`)
+	}
+	entry_sb.write_string('fn test_es_mega_run() {\n')
+	for call in entry_calls {
+		entry_sb.write_string('\t${call}\n')
+	}
+	entry_sb.write_string('}\n')
+
+	entry_abs := if has_main_pkg {
+		os.join_path(farm, 'src', '_es_mega_entry_test.v')
+	} else {
+		entry_dir := os.join_path(farm, 'src', '_es_mega_entry')
+		os.mkdir_all(entry_dir) or {
+			return false, sw.elapsed().milliseconds(), 'mkdir entry dir failed: ${err}'
+		}
+		os.join_path(entry_dir, '_es_mega_entry_test.v')
+	}
+	os.write_file(entry_abs, entry_sb.str()) or {
+		return false, sw.elapsed().milliseconds(), 'write mega entry failed: ${err}'
+	}
+
+	tmp_bin := os.join_path(st.cfg.cache_dir, '.tmp.${slug}.${os.getpid()}.${job.idx}')
+	if st.cfg.vcache.len > 0 && !os.is_dir(st.cfg.vcache) {
+		os.mkdir_all(st.cfg.vcache) or {
+			eprintln('[test_runner] WARN: mkdir_all(${st.cfg.vcache}) failed: ${err}')
+		}
+	}
+	vtmp_env := shared_vtmp_dir(st.cfg.vcache, st.cfg.mode, vtmp)
+	env := if st.cfg.mode == 'ccov' {
+		build_ccov_env(st.base_env, st.cfg, vtmp_env, st.cfg.vcache)
+	} else {
+		build_gpu_env(st.base_env, if st.cfg.mode == 'gpu' {
+			st.cfg.local_cuda_dir
+		} else {
+			''
+		}, vtmp_env, st.cfg.vcache)
+	}
+
+	mut cc_modes := []string{}
+	if st.cfg.mode == 'ccov' {
+		cc_modes << 'ccov'
+	} else if job.cc_tier == 'gcc_o2' {
+		cc_modes << 'gcc_o2'
+	} else if job.cc_tier == 'tcc' {
+		cc_modes << 'tcc'
+		if st.cfg.mode == 'cpu' {
+			cc_modes << 'gcc_o0'
+		}
+	} else {
+		cc_modes << 'gcc_o0'
+	}
+
+	mut last_rc := 1
+	mut last_out := ''
+	for attempt_idx, ccm in cc_modes {
+		if st.is_failed() {
+			os.rm(tmp_bin) or {}
+			return false, sw.elapsed().milliseconds(), 'aborted'
+		}
+		mut args := []string{}
+		if ccm == 'ccov' {
+			append_ccov_v_args(env['ES_COV_LINK_CC'], mut args)
+		} else {
+			append_preferred_cc_args(ccm, mut args)
+		}
+		args << '-enable-globals'
+		if st.cfg.mode == 'gpu' && st.cfg.local_cuda_dir.len > 0 {
+			args << '-d'
+			args << 'cuda'
+			args << '-ldflags'
+			args << '-L${st.cfg.local_cuda_dir} -Wl,-rpath,${st.cfg.local_cuda_dir}'
+		}
+		args << '-path'
+		args << '${farm}/src:@vlib:@vmodules'
+		args << '-o'
+		args << tmp_bin
+		args << entry_abs
+
+		rc, out := run_proc_capture_abortable(st.cfg.v_bin, args, farm, env, fn [mut st] () bool {
+			return st.is_failed()
+		})
+		last_rc = rc
+		last_out = out
+		if rc == 0 && os.is_file(tmp_bin) {
+			break
+		}
+		if attempt_idx == 0 && cc_modes.len > 1 {
+			if !out.contains('tcc') && !out.contains('.c:') && !out.contains('C error') {
+				break
+			}
+		}
+	}
+	if last_rc != 0 || !os.is_file(tmp_bin) {
+		os.rm(tmp_bin) or {}
+		return false, sw.elapsed().milliseconds(), last_out
+	}
+	if st.cfg.mode == 'ccov' {
+		verify_and_mark_ccov_linked(tmp_bin, st.cfg.cov_target_map, st.cfg.cov_linked_dir) or {
+			os.rm(tmp_bin) or {}
+			return false, sw.elapsed().milliseconds(), 'ccov link verification failed: ${err}'
+		}
+	}
+	os.chmod(tmp_bin, 0o755) or {}
+	if C.rename(&char(tmp_bin.str), &char(job.bin_path.str)) != 0 {
+		os.rm(tmp_bin) or {}
+		if !os.is_executable(job.bin_path) {
+			return false, sw.elapsed().milliseconds(), 'atomic rename failed for ${job.bin_path}'
+		}
+	}
+	return true, sw.elapsed().milliseconds(), ''
+}

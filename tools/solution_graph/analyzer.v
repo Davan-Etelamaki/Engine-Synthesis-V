@@ -2,34 +2,62 @@ module main
 
 pub struct GraphIndex {
 pub mut:
-	nodes             map[string]GraphNode
-	fn_by_name        map[string][]string
-	method_by_recv    map[string][]string // "Recv.method" -> []node_id
-	method_by_name    map[string][]string // "method" -> []node_id
-	field_by_name     map[string][]string // "field" -> []field_id
-	out_edges         map[string][]GraphEdge
-	in_edges          map[string][]GraphEdge
-	module_files      map[string][]string
-	file_nodes        map[string][]string
-	all_edges         []GraphEdge
+	nodes           map[string]GraphNode
+	fn_by_name      map[string][]string
+	method_by_recv  map[string][]string          // "Recv.method" -> []node_id
+	method_by_name  map[string][]string          // "method" -> []node_id
+	field_by_name   map[string][]string          // "field" -> []field_id
+	field_types     map[string]string            // "Recv.field" -> stripped type name
+	const_types     map[string]string            // "mod.name" or "name" -> stripped type name
+	fn_ret_type     map[string]string            // "mod.fn" or "fn" -> stripped return type
+	method_ret_type map[string]string            // "Recv.method" -> stripped return type
+	interfaces      map[string][]string          // "InterfaceName" -> []method_name
+	interface_impls map[string][]string          // "InterfaceName.method" -> []method_node_id
+	struct_methods  map[string]map[string]string // "StructName" -> { method_name: node_id }
+	out_edges       map[string][]GraphEdge
+	in_edges        map[string][]GraphEdge
+	module_files    map[string][]string
+	file_nodes      map[string][]string
+	all_edges       []GraphEdge
 }
 
 pub fn build_graph_index(g SolutionGraph) GraphIndex {
 	mut idx := GraphIndex{
-		nodes:          map[string]GraphNode{}
-		fn_by_name:     map[string][]string{}
-		method_by_recv: map[string][]string{}
-		method_by_name: map[string][]string{}
-		field_by_name:  map[string][]string{}
-		out_edges:      map[string][]GraphEdge{}
-		in_edges:       map[string][]GraphEdge{}
-		module_files:   map[string][]string{}
-		file_nodes:     map[string][]string{}
+		nodes:           map[string]GraphNode{}
+		fn_by_name:      map[string][]string{}
+		method_by_recv:  map[string][]string{}
+		method_by_name:  map[string][]string{}
+		field_by_name:   map[string][]string{}
+		field_types:     map[string]string{}
+		const_types:     map[string]string{}
+		fn_ret_type:     map[string]string{}
+		method_ret_type: map[string]string{}
+		interfaces:      map[string][]string{}
+		interface_impls: map[string][]string{}
+		struct_methods:  map[string]map[string]string{}
+		out_edges:       map[string][]GraphEdge{}
+		in_edges:        map[string][]GraphEdge{}
+		module_files:    map[string][]string{}
+		file_nodes:      map[string][]string{}
 	}
 
-	// Pass 1: register all declared nodes.
+	// Pass 1: register all declared nodes, interfaces, and module const types.
 	for path, fg in g.files {
 		idx.module_files[fg.module_name] << path
+		for cname, ctype in fg.const_types {
+			ct := strip_type_wrappers(ctype)
+			if ct.len > 0 && ct[0].is_capital() {
+				idx.const_types['${fg.module_name}.${cname}'] = ct
+				if cname !in idx.const_types {
+					idx.const_types[cname] = ct
+				}
+			}
+		}
+		for iface in fg.interfaces {
+			if iface.name.len > 0 && iface.methods.len > 0 {
+				idx.interfaces[iface.name] = iface.methods
+			}
+		}
 		for n in fg.nodes {
 			if n.id !in idx.nodes {
 				idx.nodes[n.id] = n
@@ -47,15 +75,59 @@ pub fn build_graph_index(g SolutionGraph) GraphIndex {
 			match n.kind {
 				node_kind_fn, node_kind_test_fn {
 					idx.fn_by_name[n.name] << n.id
+					rt := strip_type_wrappers(n.type_name)
+					if rt.len > 0 && rt[0].is_capital() {
+						idx.fn_ret_type['${n.module_name}.${n.name}'] = rt
+						if n.name !in idx.fn_ret_type {
+							idx.fn_ret_type[n.name] = rt
+						}
+					}
 				}
 				node_kind_method {
-					idx.method_by_recv['${n.receiver}.${n.name}'] << n.id
+					rm_key := '${n.receiver}.${n.name}'
+					idx.method_by_recv[rm_key] << n.id
 					idx.method_by_name[n.name] << n.id
+					if n.receiver.len > 0 && n.name.len > 0 {
+						if n.receiver !in idx.struct_methods {
+							idx.struct_methods[n.receiver] = map[string]string{}
+						}
+						idx.struct_methods[n.receiver][n.name] = n.id
+					}
+					rt := strip_type_wrappers(n.type_name)
+					if rt.len > 0 && rt[0].is_capital() {
+						idx.method_ret_type[rm_key] = rt
+					}
 				}
 				node_kind_field {
 					idx.field_by_name[n.name] << n.id
+					ft := strip_type_wrappers(n.type_name)
+					if n.receiver.len > 0 && ft.len > 0 && ft[0].is_capital() {
+						idx.field_types['${n.receiver}.${n.name}'] = ft
+					}
 				}
 				else {}
+			}
+		}
+	}
+
+	// Pass 1b: resolve interface method implementations for structural dispatch.
+	for iname, req_methods in idx.interfaces {
+		for _, smethods in idx.struct_methods {
+			mut implements_all := true
+			for rm in req_methods {
+				if rm !in smethods {
+					implements_all = false
+					break
+				}
+			}
+			if implements_all {
+				for rm in req_methods {
+					key := '${iname}.${rm}'
+					mid := smethods[rm]
+					if mid !in idx.interface_impls[key] {
+						idx.interface_impls[key] << mid
+					}
+				}
 			}
 		}
 	}
@@ -94,30 +166,98 @@ fn (idx &GraphIndex) resolve_edge_targets(e GraphEdge) []string {
 		}
 		return [e.to]
 	}
+	if e.to.starts_with('method_sym:') {
+		body := e.to['method_sym:'.len..]
+		sep := body.last_index('|') or { return [e.to] }
+		sym_type := body[..sep]
+		mname := body[sep + 1..]
+		resolved_t := idx.resolve_symbolic_type(sym_type, 0)
+		if resolved_t.len > 0 && resolved_t[0].is_capital() {
+			rm_key := '${resolved_t}.${mname}'
+			if list := idx.method_by_recv[rm_key] {
+				return list
+			}
+			if impls := idx.interface_impls[rm_key] {
+				return impls
+			}
+			return ['method:*.${resolved_t}.${mname}']
+		}
+		return idx.resolve_edge_targets(GraphEdge{
+			from:       e.from
+			to:         'call:${mname}'
+			kind:       e.kind
+			confidence: e.confidence
+			file:       e.file
+			line:       e.line
+		})
+	}
 	if e.to.starts_with('method:*.') {
 		rm := e.to['method:*.'.len..]
 		if list := idx.method_by_recv[rm] {
 			return list
 		}
-		mname := rm.all_after_last('.')
-		if list := idx.method_by_name[mname] {
-			return list
+		if impls := idx.interface_impls[rm] {
+			return impls
 		}
+		// Never wildcard-match an explicit typed receiver onto unrelated types.
 		return [e.to]
 	}
 	if e.to.starts_with('call:') {
 		cname := e.to['call:'.len..]
-		mut out := []string{}
+		mut candidates := []string{}
 		if mlist := idx.method_by_name[cname] {
-			out << mlist
+			candidates << mlist
 		}
 		if flist := idx.fn_by_name[cname] {
-			out << flist
+			candidates << flist
 		}
-		if out.len > 0 {
-			return out
+		if candidates.len == 0 {
+			return [e.to]
+		}
+		// Never fan out an untyped `x.foo()` call across unrelated modules.
+		if candidates.len == 1 {
+			return candidates
+		}
+		src_mod := if src := idx.nodes[e.from] { src.module_name } else { '' }
+		if src_mod.len > 0 {
+			mut same_mod := []string{}
+			for cid in candidates {
+				if tn := idx.nodes[cid] {
+					if tn.module_name == src_mod {
+						same_mod << cid
+					}
+				}
+			}
+			if same_mod.len > 0 {
+				return same_mod
+			}
 		}
 		return [e.to]
+	}
+	if e.to.starts_with('iface_reg:') {
+		sname := e.to['iface_reg:'.len..]
+		if sname !in idx.struct_methods {
+			return []string{}
+		}
+		mut out := []string{}
+		for _, req_methods in idx.interfaces {
+			mut implements_all := true
+			for rm in req_methods {
+				if rm !in idx.struct_methods[sname] {
+					implements_all = false
+					break
+				}
+			}
+			if implements_all {
+				for rm in req_methods {
+					mid := idx.struct_methods[sname][rm]
+					if mid !in out {
+						out << mid
+					}
+				}
+			}
+		}
+		return out
 	}
 	if e.to.starts_with('ref:') {
 		rest := e.to['ref:'.len..]
@@ -141,9 +281,63 @@ fn (idx &GraphIndex) resolve_edge_targets(e GraphEdge) []string {
 	return [e.to]
 }
 
+fn (idx &GraphIndex) resolve_symbolic_type(sym string, depth int) string {
+	if depth >= 6 || sym.len == 0 {
+		return ''
+	}
+	if !sym.starts_with('@') {
+		return if sym[0].is_capital() { sym } else { '' }
+	}
+	if sym.starts_with('@elem:') {
+		return idx.resolve_symbolic_type(sym['@elem:'.len..], depth + 1)
+	}
+	if sym.starts_with('@const:') {
+		key := sym['@const:'.len..]
+		if ct := idx.const_types[key] {
+			return ct
+		}
+		short := key.all_after_last('.')
+		return idx.const_types[short] or { '' }
+	}
+	if sym.starts_with('@ret:') {
+		key := sym['@ret:'.len..]
+		if key.contains('|') {
+			sep := key.last_index('|') or { return '' }
+			base_t := idx.resolve_symbolic_type(key[..sep], depth + 1)
+			mname := key[sep + 1..]
+			if base_t.len > 0 {
+				return idx.method_ret_type['${base_t}.${mname}'] or { '' }
+			}
+			return ''
+		}
+		if rt := idx.fn_ret_type[key] {
+			return rt
+		}
+		short := key.all_after_last('.')
+		return idx.fn_ret_type[short] or { '' }
+	}
+	if sym.starts_with('@field:') {
+		key := sym['@field:'.len..]
+		sep := key.last_index('|') or { return '' }
+		base_t := idx.resolve_symbolic_type(key[..sep], depth + 1)
+		fname := key[sep + 1..]
+		if base_t.len > 0 {
+			return idx.field_types['${base_t}.${fname}'] or { '' }
+		}
+		return ''
+	}
+	return ''
+}
+
 fn is_parser_or_knob_fn(n GraphNode) bool {
 	return n.name.starts_with('parse_') || n.name == 'knob_descriptors'
 		|| n.name.starts_with('apply_') && n.file.contains('config')
+}
+
+// is_synthetic_probe_caller identifies synthetic runtime-integration probe handlers
+// that must never count as real production callers for orphan-pub-fn / orphan-private-fn.
+fn is_synthetic_probe_caller(n GraphNode) bool {
+	return n.file.ends_with('/runtime_integrations.v') && n.name.starts_with('handle_runtime_')
 }
 
 // check_invariants evaluates:
@@ -189,15 +383,20 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 		}
 	}
 
-	// 2. orphan_pub_fns
+	// 2. orphan_pub_fn & orphan_private_fn: ALL non-test fn/method nodes under src/
+	//    regardless of pub vs private visibility (downgrading pub -> private never hides
+	//    an unwired function). Keep only narrow runtime/FFI entry exemptions.
 	for id, node in idx.nodes {
-		if !node.is_pub || node.is_test {
+		if node.is_test {
 			continue
 		}
 		if node.kind !in [node_kind_fn, node_kind_method] {
 			continue
 		}
-		if node.name in ['main', 'init', 'str', 'free'] {
+		if !node.file.starts_with('src/') {
+			continue
+		}
+		if node.name in ['main', 'init', 'str', 'free'] || node.name.starts_with('C.') {
 			continue
 		}
 		mut has_prod_caller := false
@@ -206,18 +405,28 @@ pub fn check_invariants(idx &GraphIndex, changed_files []string, check_all_struc
 				continue
 			}
 			src := idx.nodes[e.from] or { continue }
-			if !src.is_test && e.from != id {
+			if !src.is_test && !is_synthetic_probe_caller(src) && e.from != id {
 				has_prod_caller = true
 				break
 			}
 		}
 		if !has_prod_caller {
-			orphans << InvariantViolation{
-				kind:    'orphan_pub_fn'
-				node_id: id
-				file:    node.file
-				line:    node.line
-				detail:  'pub ${node.kind} ${node.name} has 0 incoming non-test call edges'
+			if node.is_pub {
+				orphans << InvariantViolation{
+					kind:    'orphan_pub_fn'
+					node_id: id
+					file:    node.file
+					line:    node.line
+					detail:  'pub ${node.kind} ${node.name} has 0 incoming non-test call edges'
+				}
+			} else {
+				orphans << InvariantViolation{
+					kind:    'orphan_private_fn'
+					node_id: id
+					file:    node.file
+					line:    node.line
+					detail:  'private ${node.kind} ${node.name} has 0 incoming non-test call edges'
+				}
 			}
 		}
 	}
@@ -267,7 +476,13 @@ pub fn compute_diff(old_opt ?SolutionGraph, new_g SolutionGraph, idx &GraphIndex
 		if old_fg := old_g.files[path] {
 			if old_fg.sha256 != new_fg.sha256 {
 				rep.changed_files << path
-				changed_modules[new_fg.module_name] = true
+				// Early-cutoff: only invalidate dependent modules when the public API
+				// signature digest changed (or either digest is missing/uncomputed).
+				api_changed := old_fg.api_sig_sha256.len == 0 || new_fg.api_sig_sha256.len == 0
+					|| old_fg.api_sig_sha256 != new_fg.api_sig_sha256
+				if api_changed {
+					changed_modules[new_fg.module_name] = true
+				}
 			}
 		} else {
 			rep.added_files << path
@@ -444,18 +659,57 @@ pub fn reverse_reachable_tests(idx &GraphIndex, start_ids []string) []string {
 	return out
 }
 
-// affected_tests_for_files computes all *_test.v files impacted by a set of changed source files.
-pub fn affected_tests_for_files(idx &GraphIndex, files []string) []string {
+// affected_nodes_for_files computes reverse-reachable affected nodes for changed files
+// and surfaces any file that cannot be mapped to a graph node in unmapped_files.
+pub fn affected_nodes_for_files(idx &GraphIndex, files []string) AffectedReport {
+	mut starts := []string{}
+	mut unmapped := []string{}
+	mut seen_unmapped := map[string]bool{}
+	for f in files {
+		if nids := idx.file_nodes[f] {
+			if nids.len > 0 {
+				for nid in nids {
+					starts << nid
+				}
+				continue
+			}
+		}
+		if f !in seen_unmapped {
+			seen_unmapped[f] = true
+			unmapped << f
+		}
+	}
+	unmapped.sort()
+	return AffectedReport{
+		affected:       reverse_reachable_nodes(idx, starts)
+		unmapped_files: unmapped
+	}
+}
+
+// affected_tests_and_unmapped computes impacted *_test.v files and surfaces any
+// dirty/changed file that cannot be mapped to a graph node.
+pub fn affected_tests_and_unmapped(idx &GraphIndex, files []string) ([]string, []string) {
 	mut starts := []string{}
 	mut test_files := map[string]bool{}
+	mut unmapped := []string{}
+	mut seen_unmapped := map[string]bool{}
 	for f in files {
+		mut mapped := false
 		if f.ends_with('_test.v') {
 			test_files[f] = true
+			mapped = true
 		}
 		if nids := idx.file_nodes[f] {
-			for nid in nids {
-				starts << nid
+			if nids.len > 0 {
+				mapped = true
+				for nid in nids {
+					starts << nid
+				}
 			}
+		}
+		if !mapped && f !in seen_unmapped {
+			seen_unmapped[f] = true
+			unmapped << f
 		}
 	}
 	for tf in reverse_reachable_tests(idx, starts) {
@@ -463,7 +717,14 @@ pub fn affected_tests_for_files(idx &GraphIndex, files []string) []string {
 	}
 	mut out := test_files.keys()
 	out.sort()
-	return out
+	unmapped.sort()
+	return out, unmapped
+}
+
+// affected_tests_for_files computes all *_test.v files impacted by a set of changed source files.
+pub fn affected_tests_for_files(idx &GraphIndex, files []string) []string {
+	tests, _ := affected_tests_and_unmapped(idx, files)
+	return tests
 }
 
 // shortest_path finds the shortest directed path between two symbols/files via BFS.

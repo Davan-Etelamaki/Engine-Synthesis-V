@@ -25,6 +25,7 @@ DEFAULT_SCRIPTS=(
     "scripts/check_compliance.sh"
 )
 _PEG_SELF_TEST_TMP=""
+declare -A _PEG_STAGE_OVERRIDES=()
 
 _peg_contains_ere() {
     local text="$1" re="$2" line
@@ -96,6 +97,9 @@ _peg_replace_all_fixed() {
     printf '%s\n' "${updated[@]}" > "${file}"
 }
 
+declare -a STAGE_MAX_SPECS=()
+CHECK_SPAWNS=0
+
 usage() {
     printf '%s\n' \
         "Usage: process_efficiency_gate.sh [options]" \
@@ -106,6 +110,9 @@ usage() {
         "  --fail-on-over-budget              Fail RED on GREEN/ok runs with over_budget == true" \
         "  --check-regressions                Fail RED if latest GREEN/ok run > 1.25x rolling median (>=3 runs)" \
         "  --baseline <path>                  Alternate perf baseline descriptor (default: <repo>/scripts/gates/perf_baseline.json)" \
+        "  --override-stage <p>:<m>=<ms>      Override live latest measurement for perf baseline check (repeatable)" \
+        "  --stage-max-ms <p>:<m>=<ms>        Fail passing run if latest stage/process ms exceeds cap (repeatable)" \
+        "  --check-spawns                     Audit tools/test_runner/*.v for unannotated os.exec/os.execute calls" \
         "  --save-baseline                    Refresh descriptor baseline_ms from GREEN/ok log rows (requires >=min_baseline_samples)" \
         "  --self-test                        Run positive and sabotage self-tests" \
         "  -h, --help                         Show this help"
@@ -148,6 +155,42 @@ parse_args() {
                 BASELINE_OVERRIDE="$2"
                 BASELINE_OVERRIDE_SET=1
                 shift 2 ;;
+            --override-stage)
+                [[ $# -ge 2 && -n "${2}" ]] || { echo "FATAL: --override-stage requires <process>:<stage>=<ms>" >&2; exit 2; }
+                if [[ ! "$2" =~ ^[a-z0-9_]+:[a-z0-9_.-]+=[0-9]+$ ]]; then
+                    echo "FATAL: malformed --override-stage '$2' (expected ^[a-z0-9_]+:[a-z0-9_.-]+=[0-9]+$)" >&2
+                    exit 2
+                fi
+                local _ov_lhs="${2%%=*}" _ov_ms="${2#*=}"
+                if [[ "${_ov_lhs}" == *:total ]]; then
+                    local _ov_proc="${_ov_lhs%:total}"
+                    if [[ -n "${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]+x}" && "${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]}" != "${_ov_ms}" ]]; then
+                        echo "FATAL: conflicting --override-stage values for ${_ov_proc}:total (${_ov_ms}) vs ${_ov_proc}:total_ms (${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]})" >&2
+                        exit 2
+                    fi
+                    _PEG_STAGE_OVERRIDES["${_ov_proc}:total_ms"]="${_ov_ms}"
+                elif [[ "${_ov_lhs}" == *:total_ms ]]; then
+                    local _ov_proc="${_ov_lhs%:total_ms}"
+                    if [[ -n "${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]+x}" && "${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]}" != "${_ov_ms}" ]]; then
+                        echo "FATAL: conflicting --override-stage values for ${_ov_proc}:total_ms (${_ov_ms} vs ${_PEG_STAGE_OVERRIDES[${_ov_proc}:total_ms]})" >&2
+                        exit 2
+                    fi
+                    _PEG_STAGE_OVERRIDES["${_ov_proc}:total_ms"]="${_ov_ms}"
+                else
+                    _PEG_STAGE_OVERRIDES["${_ov_lhs}"]="${_ov_ms}"
+                fi
+                shift 2 ;;
+            --stage-max-ms)
+                [[ $# -ge 2 && -n "${2}" ]] || { echo "FATAL: --stage-max-ms requires <process>:<metric>=<ms>" >&2; exit 2; }
+                if [[ ! "$2" =~ ^[a-z0-9_]+:[a-z0-9_.-]+=[1-9][0-9]*$ ]]; then
+                    echo "FATAL: malformed --stage-max-ms '$2' (expected ^[a-z0-9_]+:[a-z0-9_.-]+=[1-9][0-9]*$)" >&2
+                    exit 2
+                fi
+                STAGE_MAX_SPECS+=("$2")
+                shift 2 ;;
+            --check-spawns)
+                CHECK_SPAWNS=1
+                shift ;;
             --save-baseline)
                 SAVE_BASELINE=1
                 shift ;;
@@ -189,12 +232,8 @@ source "${DEFAULT_REPO_ROOT}/scripts/lib/process_efficiency_lib.sh"
 check_perf_baseline() {
     local repo="$1" log_path="$2" baseline_path="$3" explicit="$4"
     if [[ ! -f "${baseline_path}" ]]; then
-        if (( explicit == 1 )); then
-            echo "FAIL [process-efficiency:baseline-missing] baseline descriptor missing: ${baseline_path}" >&2
-            return 2
-        fi
-        echo "[INFO] perf baseline descriptor absent (${baseline_path}); no processes opted in"
-        return 0
+        echo "FAIL [process-efficiency:baseline-missing] baseline descriptor missing (fail-closed, explicit=${explicit}): ${baseline_path}" >&2
+        return 2
     fi
     if ! _peg_load_baseline "${baseline_path}"; then
         echo "FAIL [process-efficiency:baseline-invalid] malformed baseline descriptor: ${baseline_path}" >&2
@@ -338,31 +377,82 @@ validate_log_schema() {
 
 check_over_budget_rows() {
     local log_path="$1" fail_mode="$2" over_out
-    over_out="$(jq -r '
-        select((.verdict == "GREEN" or .verdict == "ok") and .over_budget == true)
+    # Evaluate strictly the latest GREEN/ok row per process (zero RED-row laundering).
+    # When a live --override-stage <proc>:total_ms=<ms> is supplied (or :total alias),
+    # judge that live elapsed value against the process's budget_ms from the log.
+    over_out="$(jq -sr '
+        group_by(.process)[]
+        | map(select(.verdict == "GREEN" or .verdict == "ok"))
+        | select(length > 0)
+        | .[-1]
         | (if (.slowest_pct | type) == "number" then .slowest_pct
            elif (.slowest_ms | type) == "number" and .total_ms > 0 then ((.slowest_ms * 1000.0 / .total_ms) | round / 10.0)
            else 0 end) as $pct
-        | [.process, .verdict, .total_ms, .budget_ms, .slowest_stage, $pct] | @tsv
+        | [.process, .verdict, .total_ms, .budget_ms, (.over_budget == true), .slowest_stage, $pct] | @tsv
     ' "${log_path}")" || return 1
 
-    if [[ -z "${over_out}" ]]; then
-        echo "[PASS] no over-budget GREEN/ok runs in ${log_path}"
-        return 0
-    fi
-
-    local proc verdict total_ms budget_ms slowest_stage slowest_pct over_count=0
-    while IFS=$'\t' read -r proc verdict total_ms budget_ms slowest_stage slowest_pct; do
+    local proc verdict total_ms budget_ms over_budget slowest_stage slowest_pct over_count=0
+    local eff_total="" eff_budget="" is_over=0
+    local -A seen_procs=()
+    while IFS=$'\t' read -r proc verdict total_ms budget_ms over_budget slowest_stage slowest_pct; do
         [[ -n "${proc}" ]] || continue
+        seen_procs["${proc}"]=1
+        eff_total="${total_ms}"
+        eff_budget="${budget_ms}"
+        is_over=0
+        if [[ ! "${eff_budget}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "FATAL [process-efficiency:over-budget] missing/invalid budget_ms='${eff_budget}' for process=${proc}" >&2
+            return 2
+        fi
+        if [[ -n "${_PEG_STAGE_OVERRIDES[${proc}:total_ms]+x}" ]]; then
+            eff_total="${_PEG_STAGE_OVERRIDES[${proc}:total_ms]}"
+            if (( eff_total > eff_budget )); then
+                is_over=1
+            fi
+        elif [[ "${over_budget}" == "true" ]]; then
+            is_over=1
+        fi
+        (( is_over == 1 )) || continue
         over_count=$((over_count + 1))
         if (( fail_mode == 1 )); then
             printf 'FAIL [process-efficiency:over-budget] process=%s verdict=%s total_ms=%s budget_ms=%s slowest_stage=%s slowest_pct=%s%%\n' \
-                "${proc}" "${verdict}" "${total_ms}" "${budget_ms}" "${slowest_stage}" "${slowest_pct}" >&2
+                "${proc}" "${verdict}" "${eff_total}" "${eff_budget}" "${slowest_stage}" "${slowest_pct}" >&2
         else
             printf 'WARN [process-efficiency:over-budget] process=%s verdict=%s total_ms=%s budget_ms=%s slowest_stage=%s slowest_pct=%s%%\n' \
-                "${proc}" "${verdict}" "${total_ms}" "${budget_ms}" "${slowest_stage}" "${slowest_pct}"
+                "${proc}" "${verdict}" "${eff_total}" "${eff_budget}" "${slowest_stage}" "${slowest_pct}"
         fi
     done <<< "${over_out}"
+
+    local ov_k="" ov_proc="" ov_ms="" ov_budget=""
+    for ov_k in "${!_PEG_STAGE_OVERRIDES[@]}"; do
+        if [[ "${ov_k}" != *:total_ms ]]; then
+            continue
+        fi
+        ov_proc="${ov_k%:total_ms}"
+        ov_ms="${_PEG_STAGE_OVERRIDES[${ov_k}]}"
+        [[ -z "${seen_procs[${ov_proc}]+x}" ]] || continue
+        seen_procs["${ov_proc}"]=1
+        ov_budget="$(jq -rs --arg p "${ov_proc}" '[.[] | select(.process == $p and (.budget_ms | type == "number") and .budget_ms > 0) | .budget_ms] | last // empty' "${log_path}")" || ov_budget=""
+        if [[ ! "${ov_budget}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "FATAL [process-efficiency:over-budget] missing budget_ms in ${log_path} for override process=${ov_proc}" >&2
+            return 2
+        fi
+        if (( ov_ms > ov_budget )); then
+            over_count=$((over_count + 1))
+            if (( fail_mode == 1 )); then
+                printf 'FAIL [process-efficiency:over-budget] process=%s verdict=LIVE total_ms=%s budget_ms=%s slowest_stage=live slowest_pct=0%%\n' \
+                    "${ov_proc}" "${ov_ms}" "${ov_budget}" >&2
+            else
+                printf 'WARN [process-efficiency:over-budget] process=%s verdict=LIVE total_ms=%s budget_ms=%s slowest_stage=live slowest_pct=0%%\n' \
+                    "${ov_proc}" "${ov_ms}" "${ov_budget}"
+            fi
+        fi
+    done
+
+    if (( over_count == 0 )); then
+        echo "[PASS] no over-budget GREEN/ok runs in ${log_path}"
+        return 0
+    fi
     (( fail_mode == 1 && over_count > 0 )) && return 1
     return 0
 }
@@ -404,7 +494,15 @@ check_log_file() {
     fi
     validate_log_schema "${log_path}" || return 1
     echo "[PASS] log schema valid: ${log_path}"
-    check_over_budget_rows "${log_path}" "${fail_mode}" || return 1
+    local cob_rc=0
+    if check_over_budget_rows "${log_path}" "${fail_mode}"; then
+        cob_rc=0
+    else
+        cob_rc=$?
+    fi
+    if (( cob_rc != 0 )); then
+        return "${cob_rc}"
+    fi
     if (( reg_mode == 1 )); then
         check_latency_regressions "${log_path}" || return 1
     fi
@@ -415,14 +513,9 @@ check_log_file() {
 }
 
 strip_sh_cmt() {
-    local file="$1" line
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="${line%$'\r'}"
-        if [[ "${line}" =~ ^[[:blank:]]*# ]]; then
-            continue
-        fi
-        printf '%s\n' "${line}"
-    done < "${file}"
+    local file="$1" rc=0
+    awk '!/^[[:space:]]*#/{sub(/\r$/,""); print}' "${file}" || rc=$?
+    return "${rc}"
 }
 
 check_structural_efficiency() {
@@ -473,6 +566,9 @@ check_structural_efficiency() {
         if [[ -f "${repo}/scripts/lib/fast_verify_helpers.sh" ]]; then
             fv_c+=$'\n'"$(strip_sh_cmt "${repo}/scripts/lib/fast_verify_helpers.sh")"
         fi
+        if [[ -f "${repo}/scripts/lib/fast_verify_lanes.sh" ]]; then
+            fv_c+=$'\n'"$(strip_sh_cmt "${repo}/scripts/lib/fast_verify_lanes.sh")"
+        fi
         local fv_gpu_ok=0
         if _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+"[$][{]jobs[}]"' \
             && _peg_contains_ere "${fv_c}" 'xargs[[:space:]].*-P[[:space:]]+1([^0-9]|$)' \
@@ -516,6 +612,134 @@ check_structural_efficiency() {
     echo "[PASS] anti-serial & orchestration structural invariants GREEN"
 }
 
+check_efficiency_invariants() {
+    local repo="$1" rc=0 content="" f=""
+    local fv="${repo}/scripts/fast_verify.sh"
+    local cc="${repo}/scripts/check_compliance.sh"
+    local fvh="${repo}/scripts/lib/fast_verify_helpers.sh"
+    local fvl="${repo}/scripts/lib/fast_verify_lanes.sh"
+    local clc="${repo}/scripts/check_line_coverage.sh"
+    for f in "${fv}" "${cc}"; do
+        [[ -f "${f}" ]] || continue
+        content="$(<"${f}")"
+        if _peg_contains_fixed "${content}" "systemd-run"; then
+            echo "FAIL [process-efficiency:efficiency-invariants] ${f} uses systemd-run crutch" >&2
+            rc=1
+        fi
+    done
+    if [[ -d "${repo}/tools/test_runner" ]]; then
+        for f in "${repo}/tools/test_runner"/*.v; do
+            [[ -f "${f}" ]] || continue
+            content="$(<"${f}")"
+            if _peg_contains_fixed "${content}" "'--threads', '0'" || _peg_contains_fixed "${content}" "--threads 0"; then
+                echo "FAIL [process-efficiency:efficiency-invariants] ${f} contains unbounded --threads 0" >&2
+                rc=1
+            fi
+        done
+    fi
+    for f in "${fvh}" "${fvl}"; do
+        [[ -f "${f}" ]] || continue
+        content="$(<"${f}")"
+        if _peg_contains_fixed "${content}" "--run-jobs 16" || _peg_contains_fixed "${content}" "gpu_run_jobs=9"; then
+            echo "FAIL [process-efficiency:efficiency-invariants] ${f} hardcodes unbounded GPU run jobs (--run-jobs 16 or gpu_run_jobs=9)" >&2
+            rc=1
+        fi
+    done
+    if [[ -f "${clc}" ]]; then
+        content="$(<"${clc}")"
+        if _peg_contains_fixed "${content}" 'V3CACHE="${run_dir}/vcache"'; then
+            echo "FAIL [process-efficiency:efficiency-invariants] scripts/check_line_coverage.sh uses ephemeral V3CACHE=\"\${run_dir}/vcache\"" >&2
+            rc=1
+        fi
+    fi
+    # Automated < 50% prod CPU ceiling gate: forbid raw unbounded nproc / -j$(nproc)
+    # fan-out in Makefile and core orchestration/scan scripts.
+    local -a cpu_cap_targets=(
+        "Makefile"
+        "scripts/fast_verify.sh"
+        "scripts/check_compliance.sh"
+        "scripts/check_line_coverage.sh"
+        "scripts/mutation_campaign.sh"
+        "scripts/lib/compliance_scorecard_scan.sh"
+        "scripts/lib/runtime_safety_helpers.sh"
+    )
+    local rel_t="" full_t="" stripped_t=""
+    local re_raw_nproc='(JOBS[[:space:]]*\?=[[:space:]]*\$\(shell[[:space:]]+nproc|-j\$\(nproc\)|^[[:space:]]*(jobs|vfmt_jobs|DEFAULT_JOBS)="\$\(nproc)'
+    for rel_t in "${cpu_cap_targets[@]}"; do
+        full_t="${repo}/${rel_t}"
+        [[ -f "${full_t}" ]] || continue
+        stripped_t="$(strip_sh_cmt "${full_t}")"
+        if _peg_contains_ere "${stripped_t}" "${re_raw_nproc}"; then
+            echo "FAIL [process-efficiency:cpu-ceiling] ${rel_t} uses raw unbounded nproc/-j\$(nproc) fan-out (must route through scripts/lib/cpu_budget.sh)" >&2
+            rc=1
+        fi
+    done
+    # Guard native V helpers against raw unbounded runtime.nr_cpus() fan-out.
+    local -a v_cpu_targets=(
+        "tools/cuda_inspect/sass.v"
+        "tools/gate_scan/mmap_corpus.v"
+    )
+    local vt="" vf="" vcontent=""
+    for vt in "${v_cpu_targets[@]}"; do
+        vf="${repo}/${vt}"
+        [[ -f "${vf}" ]] || continue
+        vcontent="$(<"${vf}")"
+        if _peg_contains_fixed "${vcontent}" "runtime.nr_cpus()"; then
+            if ! _peg_contains_fixed "${vcontent}" "hard_cap" || ! _peg_contains_ere "${vcontent}" '\([a-z_]+ - 1\) / 2'; then
+                echo "FAIL [process-efficiency:cpu-ceiling] ${vt} calls runtime.nr_cpus() without hard_cap=(nr-1)/2 clamping" >&2
+                rc=1
+            fi
+        fi
+    done
+    # Enforce hard <= 30s --max-sec ceiling in fast_verify.sh and across repo scripts.
+    if [[ -f "${fv}" ]]; then
+        local fv_stripped=""
+        fv_stripped="$(strip_sh_cmt "${fv}")"
+        if ! _peg_contains_fixed "${fv_stripped}" "cannot exceed the hard 30s prod ceiling"; then
+            echo "FAIL [process-efficiency:max-sec-cap] scripts/fast_verify.sh must fail closed on --max-sec > 30 (hard 30s prod ceiling)" >&2
+            rc=1
+        fi
+    fi
+    if [[ -d "${repo}/scripts" ]]; then
+        local -a _sf_files=()
+        local sf=""
+        while IFS= read -r sf; do
+            [[ -n "${sf}" ]] || continue
+            case "${sf}" in
+                *selftest*|*self_test*) continue ;;
+            esac
+            _sf_files+=("${sf}")
+        done < <(find "${repo}/scripts" -type f -name '*.sh' | LC_ALL=C sort)
+        if (( ${#_sf_files[@]} > 0 )); then
+            local _scan_out="" _scan_rc=0
+            _scan_out="$(awk -v pfx="${repo}/" '
+                /^[[:space:]]*#/ { next }
+                index($0, "fast_verify.sh") > 0 && match($0, /--max-sec[[:space:]]+[0-9]+/) {
+                    tok = substr($0, RSTART, RLENGTH)
+                    sub(/^--max-sec[[:space:]]+/, "", tok)
+                    val = tok + 0
+                    if (val > 30) {
+                        rel = FILENAME
+                        if (index(rel, pfx) == 1) rel = substr(rel, length(pfx) + 1)
+                        printf "FAIL [process-efficiency:max-sec-cap] %s invokes fast_verify.sh with --max-sec %d (> 30s hard ceiling)\n", rel, val
+                    }
+                }
+            ' "${_sf_files[@]}")" || _scan_rc=$?
+            if (( _scan_rc != 0 )); then
+                echo "FAIL [process-efficiency:max-sec-cap] awk scan failed (rc=${_scan_rc})" >&2
+                rc=1
+            elif [[ -n "${_scan_out}" ]]; then
+                printf '%s\n' "${_scan_out}" >&2
+                rc=1
+            fi
+        fi
+    fi
+    if (( rc == 0 )); then
+        echo "[PASS] efficiency invariants GREEN"
+    fi
+    return "${rc}"
+}
+
 run_gate() {
     local repo="$1" log_path="$2" fail_over="$3" reg_mode="$4"
     shift 4
@@ -527,7 +751,18 @@ run_gate() {
         check_instrumentation "${repo}" "${DEFAULT_SCRIPTS[@]}" || rc=1
     fi
     check_structural_efficiency "${repo}" || rc=1
-    check_log_file "${log_path}" "${lib_path}" "${fail_over}" "${reg_mode}" || rc=1
+    check_efficiency_invariants "${repo}" || rc=1
+    local clf_rc=0
+    if check_log_file "${log_path}" "${lib_path}" "${fail_over}" "${reg_mode}"; then
+        clf_rc=0
+    else
+        clf_rc=$?
+    fi
+    if (( clf_rc == 2 )); then
+        rc=2
+    elif (( clf_rc != 0 )); then
+        rc=1
+    fi
     local baseline_path="" baseline_rc=0 baseline_explicit=0
     baseline_path="$(baseline_descriptor_path "${repo}")"
     if (( BASELINE_OVERRIDE_SET == 1 )); then baseline_explicit=1; fi
@@ -565,352 +800,101 @@ bash "${risk_gate}" --repo "."
 EOF
     cat > "${dir}/scripts/fast_verify.sh" <<'EOF'
 #!/usr/bin/env bash
+echo "FAIL: --max-sec cannot exceed the hard 30s prod ceiling" >&2
 write_verify_receipt() { echo latest_verify_receipt.json; }
 gpu_compile_cmd=':'
 gpu_run_cmd=':'
 xargs -0 -r -P "${jobs}" -n 1 bash -c "${gpu_compile_cmd}"
 xargs -0 -r -P 1 -n 1 bash -c "${gpu_run_cmd}"
 EOF
+    cat > "${dir}/scripts/check_compliance.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "ok"
+EOF
+    mkdir -p "${dir}/scripts/lib" "${dir}/tools/test_runner"
+    printf 'gpu_run_jobs=2\n' > "${dir}/scripts/lib/fast_verify_helpers.sh"
+    printf 'V3CACHE="${v_vcache}"\n' > "${dir}/scripts/check_line_coverage.sh"
+    printf 'fn ok() {}\n' > "${dir}/tools/test_runner/main.v"
     cat > "${dir}/AGENTS.md" <<'EOF'
 - Rule 24: single-invocation release runner overlapping build + verify, reusing latest_verify_receipt.json.
 - Rule 34: ZERO BLIND TRUST — orchestrator directly reviews every subagent diff and calls send_message for fixes.
 EOF
 }
 
-run_self_test() {
-    export ESV_PROCESS_BENCH_DISABLE=1
-    _PEG_SELF_TEST_TMP="$(mktemp -d)"
-    trap 'rm -rf "${_PEG_SELF_TEST_TMP}"' EXIT
-    local tmp_dir="${_PEG_SELF_TEST_TMP}" lib_src="${DEFAULT_REPO_ROOT}/scripts/lib/process_bench.sh"
-    mkdir -p "${tmp_dir}/scripts/lib"
-    cp "${lib_src}" "${tmp_dir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${tmp_dir}"
+# shellcheck source=../lib/process_efficiency_selftest.sh
+source "${DEFAULT_REPO_ROOT}/scripts/lib/process_efficiency_selftest.sh"
 
-    cat > "${tmp_dir}/scripts/instrumented.sh" <<'EOF'
-#!/usr/bin/env bash
-source "$(dirname "$0")/lib/process_bench.sh"
-echo "ok"
-EOF
-    cat > "${tmp_dir}/scripts/uninstrumented.sh" <<'EOF'
-#!/usr/bin/env bash
-echo "no bench"
-EOF
-    cat > "${tmp_dir}/good.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{"unit_tests":{"ms":2100,"status":"ok"},"lint":{"ms":900,"status":"ok"}}}
-EOF
-    cat > "${tmp_dir}/bad_schema.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4200,"budget_ms":120000,"over_budget":false,"skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{"lint":{"ms":900,"status":"ok"}}}
-EOF
-    cat > "${tmp_dir}/bad_extended.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","stages":{"unit_tests":{"ms":2100,"status":"ok"}}}
-EOF
-    cat > "${tmp_dir}/over_budget.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:05:00Z","process":"fast_verify","verdict":"GREEN","total_ms":150000,"budget_ms":120000,"over_budget":true,"slowest_stage":"cuda_link","slowest_ms":105000,"slowest_pct":70.0,"git_sha":"abcdef012345","skipped_stages":["plateau"],"blocked_stages":[],"defect_origin":"","retry_count":1,"stages":{"cuda_link":{"ms":105000,"status":"ok"},"lint":{"ms":900,"status":"ok"}}}
-EOF
+check_stage_max_budgets() {
+    local log_path="$1"
+    (( ${#STAGE_MAX_SPECS[@]} > 0 )) || return 0
+    [[ -f "${log_path}" ]] || { echo "FAIL [stage-max-ms] missing benchmark log: ${log_path}" >&2; return 1; }
+    local spec="" lhs="" cap="" proc="" metric="" measured=""
+    local fail=0
+    for spec in "${STAGE_MAX_SPECS[@]}"; do
+        lhs="${spec%%=*}"
+        cap="${spec#*=}"
+        proc="${lhs%%:*}"
+        metric="${lhs#*:}"
+        if [[ "${metric}" == "total" ]]; then
+            lhs="${proc}:total_ms"
+            metric="total_ms"
+        fi
+        if [[ -n "${_PEG_STAGE_OVERRIDES[${lhs}]+x}" ]]; then
+            measured="${_PEG_STAGE_OVERRIDES[${lhs}]}"
+        elif [[ "${metric}" == "total_ms" ]]; then
+            measured="$(jq -rs --arg p "${proc}" '[.[] | select(.process == $p and (.verdict == "GREEN" or .verdict == "ok")) | .total_ms] | last // empty' "${log_path}")"
+        else
+            local skey="${metric#stage.}"
+            measured="$(jq -rs --arg p "${proc}" --arg s "${skey}" '[.[] | select(.process == $p and (.verdict == "GREEN" or .verdict == "ok") and (.stages | type == "object") and (.stages[$s] | type == "object")) | .stages[$s].ms] | last // empty' "${log_path}")"
+        fi
+        if [[ -z "${measured}" || ! "${measured}" =~ ^[0-9]+$ ]]; then
+            echo "FAIL [stage-max-ms] missing passing measurement for ${lhs} in ${log_path}" >&2
+            fail=1
+        elif (( measured > cap )); then
+            echo "FAIL [stage-max-ms] ${lhs} measured=${measured}ms > hard cap ${cap}ms" >&2
+            fail=1
+        else
+            echo "PASS [stage-max-ms] ${lhs} measured=${measured}ms <= ${cap}ms"
+        fi
+    done
+    return "${fail}"
+}
 
-    cat > "${tmp_dir}/regression.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4000,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2000,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-{"ts_utc":"2026-12-20T12:01:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4000,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2000,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-{"ts_utc":"2026-12-20T12:02:00Z","process":"fast_verify","verdict":"GREEN","total_ms":6000,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":3500,"slowest_pct":58.3,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-EOF
-    cat > "${tmp_dir}/no_regression.jsonl" <<'EOF'
-{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4000,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2000,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-{"ts_utc":"2026-12-20T12:01:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4000,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2000,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-{"ts_utc":"2026-12-20T12:02:00Z","process":"fast_verify","verdict":"GREEN","total_ms":4800,"budget_ms":120000,"over_budget":false,"slowest_stage":"unit_tests","slowest_ms":2200,"slowest_pct":45.8,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{}}
-EOF
-
-    run_gate "${tmp_dir}" "${tmp_dir}/good.jsonl" 1 1 "scripts/instrumented.sh" >/dev/null
-    run_gate "${tmp_dir}" "${tmp_dir}/no_regression.jsonl" 1 1 "scripts/instrumented.sh" >/dev/null
-    echo "PASS [pos-1]: valid extended JSONL under budget + non-regressing + instrumented script passes GREEN"
-
-    local out=""
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/bad_schema.jsonl" 1 0 "scripts/instrumented.sh" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-1]: missing slowest_stage unexpectedly passed" >&2; return 1
+check_unannotated_spawns() {
+    local root="$1"
+    local dir="${root}/tools/test_runner"
+    [[ -d "${dir}" ]] || return 0
+    local -a v_files=()
+    mapfile -d '' -t v_files < <(find "${dir}" -type f -name '*.v' ! -name '*_test.v' -print0 | LC_ALL=C sort -z)
+    if (( ${#v_files[@]} == 0 )); then
+        echo "PASS [check-spawns] 0 non-test .v files in tools/test_runner/"
+        return 0
     fi
-    [[ "${out}" == *"slowest_stage"* ]] || { echo "SELF-TEST FAIL [sabotage-1]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-1]: missing slowest_stage fails RED"
-
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/bad_extended.jsonl" 1 0 "scripts/instrumented.sh" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-2]: missing extended fields unexpectedly passed" >&2; return 1
+    local hits="" arc=0
+    set +e
+    hits="$(awk '
+        FNR == 1 { prev = "" }
+        $0 !~ /^[[:space:]]*\/\// && $0 ~ /os\.exec(ute)?\(/ {
+            if ($0 !~ /\/\/[[:space:]]*allow-spawn:/ && prev !~ /\/\/[[:space:]]*allow-spawn:/) {
+                printf "%s:%d:%s\n", FILENAME, FNR, $0
+                found = 1
+            }
+        }
+        { prev = $0 }
+        END { exit(found ? 0 : 1) }
+    ' "${v_files[@]}")"
+    arc=$?
+    set -e
+    if [[ "${arc}" -eq 0 && -n "${hits}" ]]; then
+        echo "FAIL [check-spawns] unannotated subprocess spawn(s) (add '// allow-spawn: <reason>'):" >&2
+        printf '%s\n' "${hits}" >&2
+        return 1
+    elif [[ "${arc}" -ge 2 ]]; then
+        echo "FAIL [check-spawns] awk error rc=${arc}" >&2
+        return 1
     fi
-    [[ "${out}" == *"skipped_stages"* ]] || { echo "SELF-TEST FAIL [sabotage-2]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-2]: missing extended field fails RED"
-
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/over_budget.jsonl" 1 0 "scripts/instrumented.sh" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-3]: over-budget GREEN run unexpectedly passed" >&2; return 1
-    fi
-    [[ "${out}" == *"cuda_link"* && "${out}" == *"70"* ]] || { echo "SELF-TEST FAIL [sabotage-3]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-3]: --fail-on-over-budget fails RED with bottleneck stage named"
-
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/good.jsonl" 0 0 "scripts/uninstrumented.sh" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-4]: uninstrumented script unexpectedly passed" >&2; return 1
-    fi
-    [[ "${out}" == *"uninstrumented.sh"* ]] || { echo "SELF-TEST FAIL [sabotage-4]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-4]: --require-instrumented fails RED on uninstrumented script"
-
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/good.jsonl" 0 0 ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-5]: default strict wiring check unexpectedly passed" >&2; return 1
-    fi
-    [[ "${out}" == *"check_compliance.sh"* ]] || { echo "SELF-TEST FAIL [sabotage-5]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-5]: default mode strictly enforces core scripts"
-
-    if out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/regression.jsonl" 0 1 "scripts/instrumented.sh" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-6]: regressed GREEN run unexpectedly passed" >&2; return 1
-    fi
-    [[ "${out}" == *"process-efficiency:regression"* && "${out}" == *"unit_tests"* ]] || { echo "SELF-TEST FAIL [sabotage-6]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-6]: --check-regressions fails RED on >1.25x rolling median"
-
-    local sdir=""
-    sdir="${tmp_dir}/sab_release_serial"
-    mkdir -p "${sdir}/scripts/lib"
-    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${sdir}"
-    _peg_delete_lines_fixed "${sdir}/scripts/release.sh" 'REL_BG_PIDS'
-    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-7]: release.sh without overlap passed" >&2; return 1
-    fi
-    [[ "${out}" == *"release.sh must overlap"* ]] || { echo "SELF-TEST FAIL [sabotage-7]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-7]: release.sh without overlap fails RED"
-
-    sdir="${tmp_dir}/sab_deploy_no_receipt"
-    mkdir -p "${sdir}/scripts/lib"
-    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${sdir}"
-    _peg_delete_lines_fixed "${sdir}/scripts/deploy.sh" 'dep_verify_receipt_valid'
-    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-8]: deploy.sh without receipt reuse passed" >&2; return 1
-    fi
-    [[ "${out}" == *"deploy.sh must reuse"* ]] || { echo "SELF-TEST FAIL [sabotage-8]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-8]: deploy.sh without verify receipt reuse fails RED"
-
-    sdir="${tmp_dir}/sab_fv_serial_gpu"
-    mkdir -p "${sdir}/scripts/lib"
-    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${sdir}"
-    _peg_replace_all_fixed "${sdir}/scripts/fast_verify.sh" 'gpu_compile_cmd' 'serial_gpu_cmd'
-    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-9]: fast_verify.sh without parallel GPU compile passed" >&2; return 1
-    fi
-    [[ "${out}" == *"compile GPU tests in parallel"* ]] || { echo "SELF-TEST FAIL [sabotage-9]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-9]: fast_verify.sh without parallel GPU compile fails RED"
-
-    sdir="${tmp_dir}/sab_agents_no_policy"
-    mkdir -p "${sdir}/scripts/lib"
-    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${sdir}"
-    _peg_delete_lines_fixed "${sdir}/AGENTS.md" 'single-invocation'
-    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-10]: AGENTS.md without single-invocation policy passed" >&2; return 1
-    fi
-    [[ "${out}" == *"single-invocation"* ]] || { echo "SELF-TEST FAIL [sabotage-10]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-10]: AGENTS.md without single-invocation policy fails RED"
-
-    sdir="${tmp_dir}/sab_promote_no_risk_gate"
-    mkdir -p "${sdir}/scripts/lib"
-    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
-    populate_structural_fixture "${sdir}"
-    _peg_delete_lines_fixed "${sdir}/scripts/promote_prod.sh" 'release_risk_gate.sh'
-    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
-        echo "SELF-TEST FAIL [sabotage-11]: promote_prod.sh without release_risk_gate.sh passed" >&2; return 1
-    fi
-    [[ "${out}" == *"promote_prod.sh must enforce"* ]] || { echo "SELF-TEST FAIL [sabotage-11]: ${out}" >&2; return 1; }
-    echo "PASS [sabotage-11]: promote_prod.sh without release_risk_gate.sh fails RED"
-
-    _peg_selftest_row() {
-        local file="$1" verdict="$2" total="$3" stage_ms="$4" status="$5"
-        printf '{"ts_utc":"2026-12-20T12:00:00Z","process":"fast_verify","verdict":"%s","total_ms":%s,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":%s,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"","retry_count":0,"stages":{"tests":{"ms":%s,"status":"%s"}}}\n' \
-            "${verdict}" "${total}" "${stage_ms}" "${stage_ms}" "${status}" >> "${file}"
-    }
-    _peg_selftest_desc() {
-        local file="$1" rel="$2" floor_ms="$3"
-        printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": %s, "absolute_floor_ms": %s },\n        "stage.tests": { "relative_pct": %s, "absolute_floor_ms": %s }\n      }\n    }\n  }\n}\n' "${rel}" "${floor_ms}" "${rel}" "${floor_ms}" > "${file}"
-    }
-    _peg_selftest_desc_no_stage() {
-        local file="$1" rel="$2" floor_ms="$3"
-        printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": %s, "absolute_floor_ms": %s }\n      }\n    }\n  }\n}\n' "${rel}" "${floor_ms}" > "${file}"
-    }
-
-    local bl_desc="${tmp_dir}/baseline.json" bl_floor_desc="${tmp_dir}/baseline_floor.json"
-    local bl_pass="${tmp_dir}/baseline_pass.jsonl" bl_reg="${tmp_dir}/baseline_reg.jsonl"
-    local bl_floor="${tmp_dir}/baseline_floor.jsonl" bl_red="${tmp_dir}/baseline_red.jsonl"
-    local bl_few="${tmp_dir}/baseline_few.jsonl" bl_bad_desc="${tmp_dir}/baseline_bad.json"
-    local bl_save_desc="${tmp_dir}/baseline_save.json" bl_save_log="${tmp_dir}/baseline_save.jsonl"
-    local bl_out="" bl_rc=0 bl_saved="" i
-    _peg_selftest_desc "${bl_desc}" "25.0" "100"
-    _peg_selftest_desc_no_stage "${bl_floor_desc}" "25.0" "100"
-
-    : > "${bl_pass}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_pass}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_pass}" "GREEN" "4500" "2200" "ok"
-    BASELINE_OVERRIDE="${bl_desc}"
-    BASELINE_OVERRIDE_SET=1
-    if ! run_gate "${tmp_dir}" "${bl_pass}" 0 0 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-1]: within-tolerance baseline log failed" >&2; return 1
-    fi
-    echo "PASS [baseline-pos-1]: relative guard prevents firing on +12.5% (<25%) despite >floor delta"
-
-    _peg_selftest_desc_no_stage "${bl_floor_desc}" "25.0" "100"
-    : > "${bl_floor}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_floor}" "GREEN" "200" "100" "ok"; done
-    _peg_selftest_row "${bl_floor}" "GREEN" "260" "100" "ok"
-    BASELINE_OVERRIDE="${bl_floor_desc}"
-    if ! run_gate "${tmp_dir}" "${bl_floor}" 0 0 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-2]: absolute floor guard failed" >&2; return 1
-    fi
-    echo "PASS [baseline-pos-2]: absolute floor prevents firing on +30% when delta 60ms <= floor 100ms"
-
-    : > "${bl_red}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_red}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_red}" "RED" "999999" "999999" "fail"
-    _peg_selftest_row "${bl_red}" "GREEN" "4500" "2200" "ok"
-    BASELINE_OVERRIDE="${bl_desc}"
-    if ! run_gate "${tmp_dir}" "${bl_red}" 0 0 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-3]: RED/non-ok rows were not ignored" >&2; return 1
-    fi
-    echo "PASS [baseline-pos-3]: RED rows and non-ok stage rows are excluded from baseline/latest"
-
-    : > "${bl_save_log}"
-    _peg_selftest_row "${bl_save_log}" "GREEN" "4000" "2000" "ok"
-    _peg_selftest_row "${bl_save_log}" "GREEN" "4100" "2000" "ok"
-    _peg_selftest_row "${bl_save_log}" "GREEN" "4200" "2000" "ok"
-    _peg_selftest_row "${bl_save_log}" "GREEN" "4300" "2000" "ok"
-    _peg_selftest_desc "${bl_save_desc}" "25.0" "100"
-    if ! save_perf_baseline "${bl_save_log}" "${bl_save_desc}" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-4]: --save-baseline refresh failed" >&2; return 1
-    fi
-    bl_saved="$(<"${bl_save_desc}")"
-    [[ "${bl_saved}" == *'"baseline_ms": 4150'* && "${bl_saved}" == *'"baseline_ms": 2000'* \
-        && "${bl_saved}" == *'"relative_pct": 25.0'* && "${bl_saved}" == *'"min_baseline_samples": 3'* ]] \
-        || { echo "SELF-TEST FAIL [baseline-pos-4]: refreshed descriptor missing expected values" >&2; return 1; }
-    echo "PASS [baseline-pos-4]: --save-baseline writes median baseline_ms and preserves tolerances"
-
-    _peg_selftest_desc "${bl_reg}" "25.0" "100"
-    : > "${bl_reg}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_reg}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_reg}" "GREEN" "6000" "3000" "ok"
-    BASELINE_OVERRIDE="${bl_desc}"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_reg}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-1]: expected rc=1 got ${bl_rc}" >&2; return 1; }
-    [[ "${bl_out}" == *"stage fast_verify/tests"* && "${bl_out}" == *"→"* \
-        && "${bl_out}" == *"PERF_BASELINE_SUMMARY"* && "${bl_out}" == *"REGRESSION"* ]] \
-        || { echo "SELF-TEST FAIL [baseline-sab-1]: ${bl_out}" >&2; return 1; }
-    echo "PASS [baseline-sab-1]: relative+floor breach fires RED with stage before→after and machine summary"
-
-    : > "${bl_few}"
-    for i in 1 2; do _peg_selftest_row "${bl_few}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_few}" "GREEN" "4500" "2200" "ok"
-    BASELINE_OVERRIDE="${bl_desc}"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_few}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-2]: expected rc=2 got ${bl_rc}" >&2; return 1; }
-    [[ "${bl_out}" == *"insufficient baseline samples"* ]] || { echo "SELF-TEST FAIL [baseline-sab-2]: ${bl_out}" >&2; return 1; }
-    echo "PASS [baseline-sab-2]: <min_baseline_samples fails closed rc=2 (no silent skip)"
-
-    printf '%s\n' '{ not json' > "${bl_bad_desc}"
-    BASELINE_OVERRIDE="${bl_bad_desc}"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_pass}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-3]: expected rc=2 got ${bl_rc}" >&2; return 1; }
-    [[ "${bl_out}" == *"baseline-invalid"* ]] || { echo "SELF-TEST FAIL [baseline-sab-3]: ${bl_out}" >&2; return 1; }
-    echo "PASS [baseline-sab-3]: malformed descriptor fails closed rc=2"
-
-    BASELINE_OVERRIDE="${bl_desc}"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${tmp_dir}/missing_baseline_log.jsonl" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-4]: expected rc=2 got ${bl_rc}" >&2; return 1; }
-    [[ "${bl_out}" == *"baseline-missing"* ]] || { echo "SELF-TEST FAIL [baseline-sab-4]: ${bl_out}" >&2; return 1; }
-    echo "PASS [baseline-sab-4]: missing log evidence for opted-in process fails closed rc=2"
-
-    _peg_selftest_desc "${tmp_dir}/baseline_save_few.json" "25.0" "100"
-    : > "${bl_few}"
-    for i in 1 2; do _peg_selftest_row "${bl_few}" "GREEN" "4000" "2000" "ok"; done
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; save_perf_baseline "${bl_few}" "${tmp_dir}/baseline_save_few.json" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 2 )) || { echo "SELF-TEST FAIL [baseline-sab-5]: expected rc=2 got ${bl_rc}" >&2; return 1; }
-    echo "PASS [baseline-sab-5]: --save-baseline refuses insufficient GREEN/ok samples rc=2"
-
-    local bl_latch="${tmp_dir}/baseline_latch.jsonl" bl_latch_bad="${tmp_dir}/baseline_latch_bad.jsonl"
-    : > "${bl_latch}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_latch}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_latch}" "GREEN" "313938" "13904" "ok"
-    printf '{"ts_utc":"2026-12-23T05:50:00Z","process":"fast_verify","verdict":"RED","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"process_efficiency_gate","retry_count":0,"stages":{"tests":{"ms":2100,"status":"ok"},"process_efficiency_gate":{"ms":200,"status":"fail"}}}\n' >> "${bl_latch}"
-    BASELINE_OVERRIDE="${bl_desc}"
-    if ! run_gate "${tmp_dir}" "${bl_latch}" 0 0 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-5]: self-gate-only RED row did not break latch" >&2; return 1
-    fi
-    echo "PASS [baseline-pos-5]: self-gate-only RED row breaks stale-GREEN latch"
-
-    : > "${bl_latch_bad}"
-    for i in 1 2 3 4; do _peg_selftest_row "${bl_latch_bad}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_latch_bad}" "GREEN" "313938" "13904" "ok"
-    printf '{"ts_utc":"2026-12-23T05:50:00Z","process":"fast_verify","verdict":"RED","total_ms":4200,"budget_ms":120000,"over_budget":false,"slowest_stage":"tests","slowest_ms":2100,"slowest_pct":50.0,"git_sha":"abcdef012345","skipped_stages":[],"blocked_stages":[],"defect_origin":"process_efficiency_gate","retry_count":0,"stages":{"tests":{"ms":2100,"status":"ok"},"other_gate":{"ms":100,"status":"fail"},"process_efficiency_gate":{"ms":200,"status":"fail"}}}\n' >> "${bl_latch_bad}"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_latch_bad}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-6]: multi-gate RED row unexpectedly broke latch (rc=${bl_rc})" >&2; return 1; }
-    echo "PASS [baseline-sab-6]: RED row with another failed stage stays excluded"
-
-    local bl_pinned="${tmp_dir}/baseline_pinned.json" bl_pinned_log="${tmp_dir}/baseline_pinned.jsonl"
-    printf '{\n  "schema": "esv-process-efficiency-baseline",\n  "schema_version": 1,\n  "min_baseline_samples": 3,\n  "window": 20,\n  "processes": {\n    "fast_verify": {\n      "metrics": {\n        "total_ms": { "relative_pct": 25.0, "absolute_floor_ms": 100, "baseline_ms": 20000 }\n      }\n    }\n  }\n}\n' > "${bl_pinned}"
-    : > "${bl_pinned_log}"
-    for i in 1 2 3; do _peg_selftest_row "${bl_pinned_log}" "GREEN" "4000" "2000" "ok"; done
-    _peg_selftest_row "${bl_pinned_log}" "GREEN" "19000" "2000" "ok"
-    BASELINE_OVERRIDE="${bl_pinned}"
-    if ! run_gate "${tmp_dir}" "${bl_pinned_log}" 0 0 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [baseline-pos-6]: explicit baseline_ms was not honored" >&2; return 1
-    fi
-    echo "PASS [baseline-pos-6]: explicit baseline_ms honors pinned baseline"
-
-    _peg_selftest_row "${bl_pinned_log}" "GREEN" "26000" "2000" "ok"
-    bl_rc=0
-    if bl_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${bl_pinned_log}" 0 0 "scripts/instrumented.sh" ) 2>&1 )"; then bl_rc=0; else bl_rc=$?; fi
-    (( bl_rc == 1 )) || { echo "SELF-TEST FAIL [baseline-sab-7]: breach above explicit baseline_ms did not fail RED (rc=${bl_rc})" >&2; return 1; }
-    echo "PASS [baseline-sab-7]: breach above explicit baseline_ms fails RED"
-
-    # Statistical IQR + 95% CI significance self-tests (>= 3 historical baseline samples)
-    BASELINE_OVERRIDE=""
-    BASELINE_OVERRIDE_SET=0
-    local st_clean="${tmp_dir}/stat_clean.jsonl" st_noisy="${tmp_dir}/stat_noisy.jsonl"
-    local st_outlier="${tmp_dir}/stat_outlier.jsonl" st_reg="${tmp_dir}/stat_reg.jsonl"
-    local st_out="" st_rc=0
-
-    : > "${st_clean}"
-    for v in 4000 4050 3950 4020 3980 4100; do _peg_selftest_row "${st_clean}" "GREEN" "${v}" "2000" "ok"; done
-    st_out="$(run_gate "${tmp_dir}" "${st_clean}" 0 1 "scripts/instrumented.sh" 2>&1)"
-    [[ "${st_out}" == *"IQR_STATS"* && "${st_out}" == *"outliers=0/5"* ]] \
-        || { echo "SELF-TEST FAIL [stat-pos-1]: missing clean IQR_STATS: ${st_out}" >&2; return 1; }
-    st_out="$(_peg_stat_check_log "${st_clean}" 1 25.0 awk 2>&1)"
-    [[ "${st_out}" == *"IQR_STATS"* && "${st_out}" == *"outliers=0/5"* ]] \
-        || { echo "SELF-TEST FAIL [stat-pos-1-awk]: awk fallback mismatch: ${st_out}" >&2; return 1; }
-    echo "PASS [stat-pos-1]: >=3 tight baseline + non-regressing candidate passes GREEN with IQR_STATS (binary + awk)"
-
-    : > "${st_noisy}"
-    for v in 2000 6000 2000 6000 5200; do _peg_selftest_row "${st_noisy}" "GREEN" "${v}" "2000" "ok"; done
-    if ! run_gate "${tmp_dir}" "${st_noisy}" 0 1 "scripts/instrumented.sh" >/dev/null; then
-        echo "SELF-TEST FAIL [stat-pos-2]: noisy CI-overlapping series falsely failed RED" >&2; return 1
-    fi
-    : > "${st_outlier}"
-    for v in 4000 4020 3980 4010 3990 9000 4000; do _peg_selftest_row "${st_outlier}" "GREEN" "${v}" "2000" "ok"; done
-    st_out="$(run_gate "${tmp_dir}" "${st_outlier}" 0 1 "scripts/instrumented.sh" 2>&1)"
-    [[ "${st_out}" == *"WARN [process-efficiency:iqr-outliers]"* ]] \
-        || { echo "SELF-TEST FAIL [stat-pos-2-iqr]: >=10% Tukey outlier warning not emitted: ${st_out}" >&2; return 1; }
-    echo "PASS [stat-pos-2]: noisy overlapping 95% CI passes GREEN and >=10% Tukey IQR outlier warning emitted"
-
-    : > "${st_reg}"
-    for v in 4000 4050 3950 4020 3980 5500; do _peg_selftest_row "${st_reg}" "GREEN" "${v}" "2000" "ok"; done
-    st_rc=0
-    if st_out="$( ( trap - ERR; run_gate "${tmp_dir}" "${st_reg}" 0 1 "scripts/instrumented.sh" ) 2>&1 )"; then st_rc=0; else st_rc=$?; fi
-    (( st_rc == 1 )) || { echo "SELF-TEST FAIL [stat-sab-1]: significant 95% CI regression did not fail RED (rc=${st_rc})" >&2; return 1; }
-    [[ "${st_out}" == *"process-efficiency:stat-regression"* && "${st_out}" == *"ci95="* ]] \
-        || { echo "SELF-TEST FAIL [stat-sab-1]: missing stat-regression diagnostic: ${st_out}" >&2; return 1; }
-    st_rc=0
-    if st_out="$( ( trap - ERR; _peg_stat_check_log "${st_reg}" 1 25.0 awk ) 2>&1 )"; then st_rc=0; else st_rc=$?; fi
-    (( st_rc == 1 )) || { echo "SELF-TEST FAIL [stat-sab-1-awk]: awk fallback did not fail RED (rc=${st_rc})" >&2; return 1; }
-    [[ "${st_out}" == *"process-efficiency:stat-regression"* ]] \
-        || { echo "SELF-TEST FAIL [stat-sab-1-awk]: ${st_out}" >&2; return 1; }
-    echo "PASS [stat-sab-1]: significant 95% CI regression fails RED on both compiled binary and awk fallback"
-
-    echo "[PASS] process_efficiency_gate.sh --self-test (9 GREEN + 19 RED sabotage arms)"
+    echo "PASS [check-spawns] 0 unannotated os.exec/os.execute calls in tools/test_runner/"
+    return 0
 }
 
 parse_args "$@"
@@ -950,17 +934,58 @@ if [[ -d "${REPO_ROOT}" && -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]
     if (( ${#REQUIRE_LIST[@]} > 0 )); then
         peg_scripts=("${REQUIRE_LIST[@]}")
     fi
-    peg_key_extra="peg:fob=${FAIL_ON_OVER_BUDGET}:cr=${CHECK_REGRESSIONS}:bo=${BASELINE_OVERRIDE_SET}:${peg_bl_path}:${peg_scripts[*]}"
-    peg_cache_hash="$(gate_cache_hash_files "${peg_root_abs}" \
+    peg_ov_str=""
+    _ovk=""
+    if (( ${#_PEG_STAGE_OVERRIDES[@]} > 0 )); then
+        while IFS= read -r _ovk; do
+            [[ -n "${_ovk}" ]] && peg_ov_str+="${_ovk}=${_PEG_STAGE_OVERRIDES[${_ovk}]};"
+        done < <(printf '%s\n' "${!_PEG_STAGE_OVERRIDES[@]}" | LC_ALL=C sort)
+    fi
+    if (( ${#STAGE_MAX_SPECS[@]} > 0 )) || (( CHECK_SPAWNS == 1 )); then
+        _sm_rc=0
+        if (( ${#STAGE_MAX_SPECS[@]} > 0 )); then
+            check_stage_max_budgets "${LOG_PATH}" || _sm_rc=1
+        fi
+        if (( CHECK_SPAWNS == 1 )); then
+            check_unannotated_spawns "${REPO_ROOT}" || _sm_rc=1
+        fi
+        if (( _sm_rc != 0 )); then
+            echo "VERDICT: RED (process efficiency gate budget/spawn check failed)" >&2
+            exit 1
+        fi
+    fi
+    peg_key_extra="peg:fob=${FAIL_ON_OVER_BUDGET}:cr=${CHECK_REGRESSIONS}:bo=${BASELINE_OVERRIDE_SET}:ov=${peg_ov_str}:sm=${STAGE_MAX_SPECS[*]}:cs=${CHECK_SPAWNS}:${peg_bl_path}:${peg_scripts[*]}"
+    peg_core_hash="$(gate_cache_hash_files "${peg_root_abs}" \
         "${DEFAULT_REPO_ROOT}/scripts/gates/process_efficiency_gate.sh" \
         "${DEFAULT_REPO_ROOT}/scripts/lib/process_efficiency_lib.sh" \
         "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" \
         "scripts/lib/process_bench.sh" \
         "${peg_bl_path}" \
         "${LOG_PATH}" \
-        "${peg_scripts[@]}")" || peg_cache_hash=""
-    if [[ -n "${peg_cache_hash}" ]]; then
-        peg_cache_hash="$(printf '%s:%s\n' "${peg_key_extra}" "${peg_cache_hash}" | sha256sum)" || peg_cache_hash=""
+        "${peg_scripts[@]}")" || peg_core_hash=""
+    peg_inspected_hash="$(
+        (
+            cd "${peg_root_abs}"
+            for _pf in \
+                Makefile AGENTS.md \
+                tools/cuda_inspect/sass.v tools/gate_scan/mmap_corpus.v \
+                scripts/fast_verify.sh scripts/check_compliance.sh scripts/check_line_coverage.sh \
+                scripts/mutation_campaign.sh scripts/promote_prod.sh \
+                scripts/lib/fast_verify_helpers.sh scripts/lib/fast_verify_lanes.sh \
+                scripts/lib/compliance_scorecard_scan.sh scripts/lib/runtime_safety_helpers.sh; do
+                [[ -f "${_pf}" ]] && printf '%s\0' "${_pf}"
+            done
+            for _pf in scripts/release*.sh scripts/deploy*.sh tools/test_runner/*.v; do
+                [[ -f "${_pf}" ]] && printf '%s\0' "${_pf}"
+            done
+            if [[ -d scripts ]]; then
+                find scripts -type f -name '*.sh' ! -name '*selftest*' ! -name '*self_test*' -print0
+            fi
+        ) | gate_cache_hash_nul_stdin "${peg_root_abs}" "peg_inspected_v1"
+    )" || peg_inspected_hash=""
+    peg_cache_hash=""
+    if [[ -n "${peg_core_hash}" && -n "${peg_inspected_hash}" ]]; then
+        peg_cache_hash="$(printf '%s:%s:%s\n' "${peg_key_extra}" "${peg_core_hash}" "${peg_inspected_hash}" | sha256sum)" || peg_cache_hash=""
         peg_cache_hash="${peg_cache_hash%% *}"
     fi
     if [[ -n "${peg_cache_hash}" ]] && gate_cache_try_hit "${peg_root_abs}" "process_efficiency_gate" "${peg_cache_hash}"; then

@@ -72,6 +72,11 @@ fn print_usage() {
 	eprintln('  arch-health <repo_root> [--json]')
 	eprintln('  escape-rca <repo_root> [--with-ext] [--no-ext]')
 	eprintln('  escape-rca-ext <repo_root>')
+	eprintln('  safety-lint <repo_root> [--files <file1> ...]')
+	eprintln('  scan-all <repo_root> [--profile-json] [--max-loc 1500] [--baseline <path>]')
+	eprintln('  check-placeholders <repo_root> [--files <file1> ...]')
+	eprintln('  check-egress-allowlist <repo_root> [--files <file1> ...]')
+	eprintln('  check-pipes <repo_root> [--files <file1> ...]')
 }
 
 fn main() {
@@ -158,6 +163,115 @@ fn main() {
 		}
 		'escape-rca-ext' {
 			exit(run_escape_rca_ext(repo_root))
+		}
+		'safety-lint' {
+			mut explicit_files := []string{}
+			mut i := 0
+			for i < rest.len {
+				if rest[i] == '--files' {
+					i++
+					for i < rest.len && !rest[i].starts_with('--') {
+						explicit_files << rest[i]
+						i++
+					}
+				} else {
+					i++
+				}
+			}
+			exit(run_safety_lint(repo_root, explicit_files))
+		}
+		'scan-all' {
+			mut profile_json := false
+			mut max_loc := 1500
+			mut baselines := []string{}
+			mut i := 0
+			for i < rest.len {
+				match rest[i] {
+					'--profile-json' {
+						profile_json = true
+						i++
+					}
+					'--max-loc' {
+						if i + 1 >= rest.len {
+							eprintln('FATAL: --max-loc requires a positive integer argument')
+							exit(2)
+						}
+						raw_max := rest[i + 1]
+						parsed_max := raw_max.int()
+						if parsed_max <= 0 || parsed_max.str() != raw_max {
+							eprintln('FATAL: invalid --max-loc value: ${raw_max} (expected positive integer)')
+							exit(2)
+						}
+						max_loc = parsed_max
+						i += 2
+					}
+					'--baseline' {
+						if i + 1 >= rest.len || rest[i + 1].len == 0 {
+							eprintln('FATAL: --baseline requires a path argument')
+							exit(2)
+						}
+						baselines << rest[i + 1]
+						i += 2
+					}
+					else {
+						eprintln('FATAL: unknown scan-all option: ${rest[i]}')
+						print_usage()
+						exit(2)
+					}
+				}
+			}
+			exit(run_scan_all(repo_root, profile_json, max_loc, baselines))
+		}
+		'check-placeholders' {
+			mut explicit_files := []string{}
+			mut i := 0
+			for i < rest.len {
+				if rest[i] == '--files' {
+					i++
+					for i < rest.len && !rest[i].starts_with('--') {
+						explicit_files << rest[i]
+						i++
+					}
+				} else {
+					eprintln('FATAL: unknown check-placeholders option: ${rest[i]}')
+					exit(2)
+				}
+			}
+			exit(run_check_placeholders(repo_root, explicit_files))
+		}
+		'check-egress-allowlist' {
+			mut explicit_files := []string{}
+			mut i := 0
+			for i < rest.len {
+				if rest[i] == '--files' {
+					i++
+					for i < rest.len && !rest[i].starts_with('--') {
+						explicit_files << rest[i]
+						i++
+					}
+				} else {
+					eprintln('FATAL: unknown check-egress-allowlist option: ${rest[i]}')
+					exit(2)
+				}
+			}
+			exit(run_check_egress_allowlist(repo_root, explicit_files))
+		}
+		'check-pipes' {
+			mut explicit_files := []string{}
+			mut i := 0
+			for i < rest.len {
+				if rest[i] == '--files' {
+					i++
+					for i < rest.len && !rest[i].starts_with('--') {
+						explicit_files << rest[i]
+						i++
+					}
+				} else {
+					eprintln('FATAL: unknown check-pipes option: ${rest[i]}')
+					exit(2)
+				}
+			}
+			exit(run_check_pipes(repo_root, explicit_files))
 		}
 		else {
 			eprintln('Unknown subcommand: ${cmd}')

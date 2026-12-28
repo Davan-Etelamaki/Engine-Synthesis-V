@@ -261,8 +261,8 @@ fn make_positions(start int, count int) []i32 {
 	return pos
 }
 
-fn greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) ForwardBatch {
-	return ForwardBatch{
+fn greedy_batch(toks []u32, positions []i32, seq_lens []i32, block_table []i32, slot_ids []i32, extra_tokens int, is_prefill bool, use_graph bool) &ForwardBatch {
+	return &ForwardBatch{
 		token_ids:      toks
 		positions:      positions
 		seq_lens:       seq_lens
@@ -388,12 +388,12 @@ fn test_gpu_cuda_graph_vs_eager() {
 	// rows=1: step 0 captures, step 1 and step 2 replay
 	mut r1_replayed := false
 	for t := 0; t < 4; t++ {
-		mut b_gr := greedy_batch([toks[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false, true)
-		b_gr = ForwardBatch{
+		b_gr := greedy_batch([toks[t]], [i32(t)], [i32(t)], bt, [i32(0)], 1, false, true)
+		b_gr_nolog := &ForwardBatch{
 			...b_gr
 			want_logprobs: false
 		}
-		res_gr := m_gr.forward_step(b_gr) or { panic(err) }
+		res_gr := m_gr.forward_step(b_gr_nolog) or { panic(err) }
 		if t >= 1 && res_gr.graph_replayed {
 			r1_replayed = true
 		}
@@ -412,12 +412,12 @@ fn test_gpu_cuda_graph_vs_eager() {
 	mut r4_replayed := false
 	for chunk := 0; chunk < 2; chunk++ {
 		base := 4 + chunk * 4
-		mut b_gr4 := greedy_batch(toks[base..base + 4], make_positions(base, 4), [i32(base)], bt, [i32(0)], 4, false, true)
-		b_gr4 = ForwardBatch{
+		b_gr4 := greedy_batch(toks[base..base + 4], make_positions(base, 4), [i32(base)], bt, [i32(0)], 4, false, true)
+		b_gr4_nolog := &ForwardBatch{
 			...b_gr4
 			want_logprobs: false
 		}
-		res_gr4 := m_gr.forward_step(b_gr4) or { panic(err) }
+		res_gr4 := m_gr.forward_step(b_gr4_nolog) or { panic(err) }
 		if chunk == 1 && res_gr4.graph_replayed {
 			r4_replayed = true
 		}
@@ -478,12 +478,12 @@ fn test_gpu_mr4_shared_kv_verify_and_gdn_rollback() {
 	}
 
 	// MR4 verify step on m_spec (staged_gdn: true)
-	mut b_mr4 := greedy_batch(draft4, make_positions(8, 4), [i32(8)], bt, [i32(0)], 4, false, false)
-	b_mr4 = ForwardBatch{
+	b_mr4 := greedy_batch(draft4, make_positions(8, 4), [i32(8)], bt, [i32(0)], 4, false, false)
+	b_mr4_staged := &ForwardBatch{
 		...b_mr4
 		staged_gdn: true
 	}
-	_ = m_spec.forward_step(b_mr4) or { panic(err) }
+	_ = m_spec.forward_step(b_mr4_staged) or { panic(err) }
 	mut spec_rows := [][]f32{cap: 4}
 	for r := 0; r < 4; r++ {
 		spec_rows << read_last_row_logits(m_spec, r)
@@ -587,7 +587,8 @@ fn test_gpu_sealkv_sealing_stale_page_and_decision_skip() {
 	logits_seal := read_last_row_logits(m_seal, 0)
 	logits_ref := read_last_row_logits(m_ref, 0)
 	seal_err := max_abs_diff(logits_seal, logits_ref)
-	assert seal_err < f32(0.25)
+	// Measured on live CUDA (sm_120): seal_err=0.007813, reuse_cand_err=0.000000.
+	assert seal_err < f32(0.01), 'sealkv seal_err=${seal_err}'
 
 	// Free slot 0 and reuse physical page 0 (which held sealed page from slot 0) on slot 1
 	m_seal.reset_slot_state(0)
@@ -597,7 +598,7 @@ fn test_gpu_sealkv_sealing_stale_page_and_decision_skip() {
 	}
 	// Run 1-token decision request with candidate_token_ids (must skip modifying fp16_ring)
 	ring_before := m_seal.kv_bufs.fp16_ring.clone()
-	res_dec := m_seal.forward_step(ForwardBatch{
+	res_dec := m_seal.forward_step(&ForwardBatch{
 		token_ids:           [toks_b[11]]
 		positions:           [i32(11)]
 		seq_lens:            [i32(11)]
@@ -628,7 +629,7 @@ fn test_gpu_sealkv_sealing_stale_page_and_decision_skip() {
 	_ = m_clean.forward_step(greedy_batch(toks_b[0..11], make_positions(0, 11), [i32(0)], bt_reuse, [i32(0)], 11, true, false)) or {
 		panic(err)
 	}
-	res_clean := m_clean.forward_step(ForwardBatch{
+	res_clean := m_clean.forward_step(&ForwardBatch{
 		token_ids:           [toks_b[11]]
 		positions:           [i32(11)]
 		seq_lens:            [i32(11)]
@@ -717,7 +718,10 @@ fn test_gpu_multibatch_and_hydragen_vs_single_slot() {
 	mut bt_mb := []i32{len: 2 * stride_a, init: i32(-1)}
 	bt_mb[0] = 0
 	bt_mb[stride_a] = 1
-	_ = m_mb.forward_step(greedy_batch([seq0[9], seq1[9]], [i32(9), i32(9)], [i32(9), i32(9)], bt_mb, [i32(0), i32(1)], 1, false, false)) or {
+	_ = m_mb.forward_step(greedy_batch([seq0[9], seq1[9]], [i32(9), i32(9)], [i32(9), i32(9)], bt_mb, [
+		i32(0),
+		i32(1),
+	], 1, false, false)) or {
 		panic(err)
 	}
 	mb_l0 := read_last_row_logits(m_mb, 0)
@@ -798,7 +802,10 @@ fn test_gpu_multibatch_and_hydragen_vs_single_slot() {
 	}
 	bt_hy[8] = 8
 	bt_hy[stride_h + 8] = 9
-	_ = m_hy.forward_step(greedy_batch([sfx_tok0, sfx_tok1], [i32(128), i32(128)], [i32(128), i32(128)], bt_hy, [i32(0), i32(1)], 1, false, false)) or {
+	_ = m_hy.forward_step(greedy_batch([sfx_tok0, sfx_tok1], [i32(128), i32(128)], [
+		i32(128),
+		i32(128),
+	], bt_hy, [i32(0), i32(1)], 1, false, false)) or {
 		panic(err)
 	}
 	assert m_hy.kv_bufs.hydragen_active
@@ -1081,12 +1088,12 @@ fn test_gpu_autoregressive_d0_vs_d3_token_parity() {
 		d3 := tokens_d0[n_gen + 2]
 		verify_toks := [cur_d3, d1, d2, d3]
 
-		mut b_mr4 := greedy_batch(verify_toks, make_positions(pos_d3, 4), [i32(pos_d3)], bt, [i32(0)], 4, false, false)
-		b_mr4 = ForwardBatch{
+		b_mr4 := greedy_batch(verify_toks, make_positions(pos_d3, 4), [i32(pos_d3)], bt, [i32(0)], 4, false, false)
+		b_mr4_staged := &ForwardBatch{
 			...b_mr4
 			staged_gdn: true
 		}
-		_ = m_d3.forward_step(b_mr4) or { panic(err) }
+		_ = m_d3.forward_step(b_mr4_staged) or { panic(err) }
 
 		mut preds := []u32{len: 4}
 		for r := 0; r < 4; r++ {
@@ -1183,12 +1190,12 @@ fn test_gpu_sealkv_mr4_long_context_shared_kv_parity() {
 	}
 
 	// 4-token verify (rows=4) at kv_len=2052 -> activates long_kv CUDA-graph bucket & shared-KV MR4 path
-	mut b_mr4 := greedy_batch(verify4, make_positions(prefill_len, 4), [i32(prefill_len)], bt, [i32(0)], 4, false, true)
-	b_mr4 = ForwardBatch{
+	b_mr4 := greedy_batch(verify4, make_positions(prefill_len, 4), [i32(prefill_len)], bt, [i32(0)], 4, false, true)
+	b_mr4_nolog := &ForwardBatch{
 		...b_mr4
 		want_logprobs: false
 	}
-	_ = m_mr4.forward_step(b_mr4) or { panic(err) }
+	_ = m_mr4.forward_step(b_mr4_nolog) or { panic(err) }
 
 	// Verify long_kv CUDA-graph bucket was captured/allocated
 	mut has_long_kv_bucket := false
@@ -1233,6 +1240,7 @@ fn test_graph_runner_evict_other_graphs_preserves_target() {
 	defer {
 		sp.destroy()
 	}
+	assert cuda.gr_mix_prewarm_scratch(sp.compute) == 0
 	k1 := cuda.GraphBucketKey{
 		bucket_rows:   1
 		max_seq_pages: 16
@@ -1251,7 +1259,7 @@ fn test_graph_runner_evict_other_graphs_preserves_target() {
 
 	evicted := runner.evict_other_graphs(k2)
 	assert evicted == 1
-	assert !(runner.entries[k1.str_key()] or { panic('missing k1') }).captured
+	assert k1.str_key() !in runner.entries
 	assert (runner.entries[k2.str_key()] or { panic('missing k2') }).captured
 
 	// Re-capture k1 cleanly after eviction.

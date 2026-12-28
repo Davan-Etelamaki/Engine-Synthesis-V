@@ -341,7 +341,7 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 		prompt_tokens:  prompt
 		max_new_tokens: 32
 	}, -1, true, scfg) or { panic(err) }
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 
 	mut saw_skip_mtp := false
 	mut saw_draft_len := 0
@@ -358,7 +358,7 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 			finished:       false
 		}
 	})
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 	assert saw_draft_len > 0
 	assert saw_skip_mtp
 	sched.clear_forward_fn()
@@ -376,7 +376,7 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 		}, -1, true, scfg) or { panic(err) }
 	}
 	for _ in 0 .. 4 {
-		_ = sched2.step_batch_with_cfg(scfg) or { panic(err) }
+		_ = sched2.step_batch_with_cfg(&scfg) or { panic(err) }
 		if sched2.jobs[0].is_generating && sched2.jobs[1].is_generating {
 			break
 		}
@@ -407,7 +407,7 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 		}
 		return out
 	})
-	_ = sched2.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched2.step_batch_with_cfg(&scfg) or { panic(err) }
 	assert b_len == 2
 	assert b_d0 == 0
 	assert b_d1 == 0
@@ -448,7 +448,7 @@ fn test_dflash2_resumes_immediately_after_replay_burst_ends() {
 		prompt_tokens:  prompt
 		max_new_tokens: 64
 	}, -1, true, scfg) or { panic(err) }
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 
 	// Step 1: replay hits and accepts -> skip_mtp == true, returns empty mtp_tokens.
 	mut step_no := 0
@@ -481,9 +481,9 @@ fn test_dflash2_resumes_immediately_after_replay_burst_ends() {
 			finished:       false
 		}
 	})
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 	sched.clear_forward_fn()
 
 	assert skip_hist.len == 3
@@ -585,7 +585,7 @@ fn test_warm_prefix_hit_reserved_pages_preserves_drafting() {
 			finished:       false
 		}
 	})
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 	sched.clear_forward_fn()
 	assert seen_draft == 7
 }
@@ -651,7 +651,7 @@ fn test_scheduler_template_extrapolator_live_dispatch() {
 			finished:       false
 		}
 	})
-	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(&scfg) or { panic(err) }
 	sched.clear_forward_fn()
 	assert seen_draft >= 14
 	assert sched.template_hits == 1

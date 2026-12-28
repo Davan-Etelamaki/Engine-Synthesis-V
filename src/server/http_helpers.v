@@ -860,7 +860,7 @@ fn has_non_finite_json_literal(raw string) bool {
 	return false
 }
 
-fn decode_json_object(raw string) !map[string]json2.Any {
+pub fn decode_json_object(raw string) !map[string]json2.Any {
 	if has_non_finite_json_literal(raw) {
 		return error('Non-finite JSON literal (NaN/Infinity) is not allowed')
 	}
@@ -917,7 +917,13 @@ fn (mut h Handler) has_valid_api_key(req http.Request) bool {
 			return true
 		}
 	}
-	auth := req.header.get(.authorization) or { return false }
+	if !req.header.contains(.authorization) {
+		return false
+	}
+	auth := req.header.get(.authorization) or {
+		eprintln('[server] err=header_get_failed name=authorization')
+		return false
+	}
 	if auth.len <= 7 || auth[..7].to_lower() != 'bearer ' {
 		return false
 	}
@@ -925,7 +931,13 @@ fn (mut h Handler) has_valid_api_key(req http.Request) bool {
 }
 
 fn extract_session_cookie(req http.Request) string {
-	raw := req.header.get(.cookie) or { return '' }
+	if !req.header.contains(.cookie) {
+		return ''
+	}
+	raw := req.header.get(.cookie) or {
+		eprintln('[server] err=header_get_failed name=cookie')
+		return ''
+	}
 	for part in raw.split(';') {
 		p := part.trim_space()
 		if p.starts_with('esv_session=') {
@@ -949,13 +961,13 @@ fn (mut h Handler) check_auth(req http.Request, path string) bool {
 	if req.method == .options {
 		return true
 	}
-	if norm_path == '/metrics' && h.token_store.metrics_token_hash.len > 0 {
-		return h.token_store.verify_metrics_token(extract_presented_api_key(req))
+	if norm_path == '/metrics' && h.has_metrics_token() {
+		return h.verify_metrics_token_locked(extract_presented_api_key(req))
 	}
 	if expected.len == 0
 		|| ((req.method == .get || req.method == .head)
-		&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
-		|| norm_path == '/health/ready')) {
+			&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
+				|| norm_path == '/health/ready')) {
 		return true
 	}
 	// Static console assets are unauthenticated; all data/config endpoints stay guarded.

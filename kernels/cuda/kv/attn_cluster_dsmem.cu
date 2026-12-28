@@ -327,8 +327,13 @@ __global__ void gr_cluster_norm_down_f16_kernel(
     }
     cluster.sync();
 #else
-    (void)out_f16; (void)streams_f16; (void)norm_w_f16;
-    (void)down_w_f16; (void)rows; (void)dim; (void)eps;
+    (void)out_f16;
+    (void)streams_f16;
+    (void)norm_w_f16;
+    (void)down_w_f16;
+    (void)rows;
+    (void)dim;
+    (void)eps;
 #endif
 }
 

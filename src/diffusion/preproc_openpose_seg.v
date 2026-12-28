@@ -253,7 +253,7 @@ pub fn cmu_openpose_forward_nchw(model &CmuOpenPoseWeights, bgr_nchw []f32, h in
 	mut fh := h
 	mut fw := w
 	for i, l in model.stem {
-		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stem_${i}')!
+		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stem')!
 		feat, fh, fw = l.forward(feat, fh, fw)!
 		pn_relu_inplace(mut feat)
 		// Standard VGG19 MaxPool2d(2x2, stride=2) after conv1_2 (1), conv2_2 (3), conv3_4 (7).
@@ -264,14 +264,14 @@ pub fn cmu_openpose_forward_nchw(model &CmuOpenPoseWeights, bgr_nchw []f32, h in
 	mut paf_out := []f32{}
 	mut hm_out := []f32{}
 	for si, st in model.stages {
-		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stage_${si}')!
+		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stage')!
 		stage_in := if si == 0 {
 			feat
 		} else {
 			pn_concat([paf_out, hm_out, feat])
 		}
 		paf_out, _, _ = pn_run_conv_seq(stage_in, fh, fw, st.paf, false)!
-		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stage_${si}_hm')!
+		pn_check_cancelled(cancel_check, 'cmu_openpose_forward_nchw:stage_hm')!
 		hm_out, _, _ = pn_run_conv_seq(stage_in, fh, fw, st.hm, false)!
 	}
 	pn_check_finite(paf_out, 'cmu_openpose_forward_nchw: paf')!
@@ -561,14 +561,14 @@ pub fn segformer_b0_forward_nchw(model &SegFormerB0Weights, nchw []f32, h int, w
 	mut stage_h := [4]int{}
 	mut stage_w := [4]int{}
 	for s in 0 .. 4 {
-		pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:stage_${s}')!
+		pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:stage')!
 		st := &model.stages[s]
 		d := cfg.dims[s]
 		p_nchw, ph, pw := st.patch.conv.forward(cur, ch, cw)!
 		mut tok := pn_layernorm_rows(pn_nchw_to_tokens(p_nchw, d, ph, pw), ph * pw, d, st.patch.ln.w,
 			st.patch.ln.b, cfg.eps)!
 		for bi in 0 .. st.blocks.len {
-			pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:stage_${s}_blk_${bi}')!
+			pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:stage_blk')!
 			tok = segformer_block_forward(tok, ph, pw, d, cfg.num_heads[s], cfg.sr_ratios[s],
 				&st.blocks[bi], cfg.eps)!
 		}
@@ -584,7 +584,7 @@ pub fn segformer_b0_forward_nchw(model &SegFormerB0Weights, nchw []f32, h int, w
 	target_w := stage_w[0]
 	mut up := [][]f32{len: 4}
 	for s in 0 .. 4 {
-		pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:decode_${s}')!
+		pn_check_cancelled(cancel_check, 'segformer_b0_forward_nchw:decode')!
 		tok_s := pn_nchw_to_tokens(stage_feats[s], cfg.dims[s], stage_h[s], stage_w[s])
 		proj_tok := pn_linear_rows(tok_s, stage_h[s] * stage_w[s], cfg.dims[s], model.dec_c[s].w,
 			model.dec_c[s].b, cfg.dec_dim)!

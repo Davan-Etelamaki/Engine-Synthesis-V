@@ -160,7 +160,11 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
     do {
         n = recvmsg(sock_fd, &msg, recv_flags);
     } while (n < 0 && errno == EINTR);
-    if (n <= 0) return -(errno ? errno : 2);
+    if (n == 0) {
+        *out_fd = -1;
+        return 0;
+    }
+    if (n < 0) return -(errno ? errno : 2);
 
     int first_fd = -1;
     for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {

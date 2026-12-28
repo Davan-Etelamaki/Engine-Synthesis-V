@@ -240,13 +240,17 @@ struct SearchResultItem {
 	snippet string
 }
 
-fn searxng_effective_allowed_nets(allowed_nets string) string {
-	lan_cidr := ['192', '168', '0', '0/16'].join('.')
-	op_nets := '127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,${lan_cidr},fc00::/7'
-	if allowed_nets.trim_space().len > 0 {
-		return '${allowed_nets},${op_nets}'
+fn searxng_effective_allowed_nets(searxng_url string, allowed_nets string) string {
+	_, host := extract_scheme_and_host(searxng_url) or { return allowed_nets }
+	hl := host.to_lower()
+	if hl != 'localhost' && hl != '127.0.0.1' && hl != '::1' {
+		return allowed_nets
 	}
-	return op_nets
+	loopback_nets := '127.0.0.0/8,::1/128'
+	if allowed_nets.trim_space().len > 0 {
+		return '${allowed_nets},${loopback_nets}'
+	}
+	return loopback_nets
 }
 
 fn query_searxng(searxng_url string, allowed_nets string, query string) ![]SearchResultItem {
@@ -255,7 +259,7 @@ fn query_searxng(searxng_url string, allowed_nets string, query string) ![]Searc
 		return error('searxng_url is not configured')
 	}
 	req_url := '${base}/search?q=${url_encode_query_component(query)}&format=json'
-	eff_allowed := searxng_effective_allowed_nets(allowed_nets)
+	eff_allowed := searxng_effective_allowed_nets(base, allowed_nets)
 	fetched := fetch_url_pinned_ex(req_url, eff_allowed, web_search_ua, web_search_max_bytes) or {
 		return error('HTTP request failed: ${err}')
 	}
@@ -712,26 +716,9 @@ fn extract_scheme_and_host(raw_url string) !(string, string) {
 			break
 		}
 	}
-	mut authority := rest[..auth_end]
-	if at_idx := authority.last_index('@') {
-		authority = authority[at_idx + 1..]
-	}
-	if authority.len == 0 {
-		return error('URL has no host')
-	}
-	mut host := ''
-	if authority.starts_with('[') {
-		close_idx := authority.index(']') or { return error('invalid IPv6 host in URL') }
-		host = authority[1..close_idx]
-	} else if colon_idx := authority.last_index(':') {
-		host = authority[..colon_idx]
-	} else {
-		host = authority
-	}
-	host = host.trim_space()
-	if host.len == 0 {
-		return error('URL has no host')
-	}
+	authority := rest[..auth_end]
+	default_port := if scheme == 'https' { 443 } else { 80 }
+	host, _ := parse_validated_authority_host_port(authority, default_port)!
 	return scheme, host
 }
 
@@ -1006,7 +993,10 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 	if cfg.allowed_nets.trim_space().len == 0 {
 		return none
 	}
-	validate_fetch_url(url, cfg.allowed_nets) or { return none }
+	validate_fetch_url(url, cfg.allowed_nets) or {
+		eprintln('[web_tools] warn=obscura_url_rejected')
+		return none
+	}
 	binp := resolve_obscura_bin(cfg)
 	if binp.len == 0 {
 		return none
@@ -1132,9 +1122,9 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 				break
 			}
 			next_url := resolve_redirect_url(cur_url, loc)
-			if cur_url.to_lower().starts_with('https://') && next_url.to_lower().starts_with('http://') {
+			validate_outbound_redirect_target(cur_url, next_url) or {
 				_ = cancel_state.cancel_if_pending()
-				return encode_json_error('ssrf_refused', 'fetch refused: HTTPS to HTTP redirect downgrade blocked', {
+				return encode_json_error('ssrf_refused', 'fetch refused: ${err.msg()}', {
 					'url': json2.Any(redact_url_for_log(url))
 				})
 			}

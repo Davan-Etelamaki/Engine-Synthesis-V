@@ -10,7 +10,7 @@
 
 namespace es_internal_moe_rt {
 
-MoeRuntimeWorkspace& get_moe_ws();
+MoeRuntimeWorkspace* get_moe_ws(cudaStream_t stream);
 bool moe_device_is_sm120_plus();
 int32_t moe_device_sm_count();
 void launch_moe_f32_to_f16_vec4(float* src, half* dst, int64_t n, cudaStream_t stream);
@@ -37,6 +37,30 @@ struct MoeCublasHostState {
     cudaEvent_t counts_ev = nullptr;
     cudaEvent_t h2d_ev = nullptr;
     bool h2d_recorded = false;
+
+    ~MoeCublasHostState() {
+        if (h2d_ev) {
+            (void)cudaEventDestroy(h2d_ev);
+            h2d_ev = nullptr;
+        }
+        if (counts_ev) {
+            (void)cudaEventDestroy(counts_ev);
+            counts_ev = nullptr;
+        }
+        if (d_ptr_down) {
+            (void)cudaFree(d_ptr_down);
+            d_ptr_down = nullptr;
+        }
+        if (d_ptr_act) {
+            (void)cudaFree(d_ptr_act);
+            d_ptr_act = nullptr;
+        }
+        if (pinned) {
+            (void)cudaFreeHost(pinned);
+            pinned = nullptr;
+        }
+        (void)cudaGetLastError();
+    }
 
     bool ensure_init() {
         if (!pinned) {

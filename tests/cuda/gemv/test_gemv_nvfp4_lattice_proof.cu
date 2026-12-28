@@ -313,7 +313,12 @@ void test_div_cap_25(const TestArgs& args, int& fails) {
 }
 
 void test_mmq_q4_soa_smem9(const TestArgs& args, int& fails) {
-    struct Case { const char* name; int32_t bsz; int32_t n_out; int32_t n_in; };
+    struct Case {
+        const char* name;
+        int32_t bsz;
+        int32_t n_out;
+        int32_t n_in;
+    };
     const Case cases[] = {
         {"mmq_q4_smem9_b64_1024x1024", 64, 1024, 1024},
         {"mmq_q4_smem9_b37_131x256_edge", 37, 131, 256},

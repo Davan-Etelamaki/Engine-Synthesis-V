@@ -192,7 +192,10 @@ fn validate_lora_tensor_dtype_supported(dtype string, tensor_name string) !strin
 
 fn arch_lora_total_blocks(arch DiffusionArch, mapped_key string) int {
 	return match arch {
-		.qwen_image_21, .qwen_image_v1 {
+		.qwen_image_21 {
+			32
+		}
+		.qwen_image_v1 {
 			60
 		}
 		.flux1, .flux2 {

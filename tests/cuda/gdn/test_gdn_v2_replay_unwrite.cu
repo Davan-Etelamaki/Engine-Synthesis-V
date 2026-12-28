@@ -282,7 +282,9 @@ void run_gdn_v2_tests(const TestArgs& args, int& fails) {
     report_case("gdn_v2_verify_ring_seq4_commit2", pass_v, mx_v, e_v_ssm.rel_l2, us_v,
                 dec_bytes * (double)verify_seqlen, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv));  CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_bssm));
     CUDA_CHECK(cudaFree(d_sconv)); CUDA_CHECK(cudaFree(d_sssm));
     CUDA_CHECK(cudaFree(d_a));    CUDA_CHECK(cudaFree(d_b));
@@ -391,7 +393,9 @@ void run_gdn_v2_ws_verify_case(int32_t seqlen, const TestArgs& args, int& fails)
     double bytes = (double)ssm_elems * 4.0 + (double)conv_elems * 4.0;
     report_case(label, pass, mx, std::max(e_out.rel_l2, e_ssm.rel_l2), us, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv));  CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv));
     CUDA_CHECK(cudaFree(d_bssm)); CUDA_CHECK(cudaFree(d_sssm));
     CUDA_CHECK(cudaFree(d_a));    CUDA_CHECK(cudaFree(d_b));
@@ -802,11 +806,21 @@ void run_gdn_v2_decode_pdl_f16_i8_dequant(const TestArgs& args, int& fails) {
                 std::max(e_deq.max_abs, e_out.max_abs), std::max(e_orig.rel_l2, e_out.rel_l2),
                 us_deq, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_i8)); CUDA_CHECK(cudaFree(d_sc)); CUDA_CHECK(cudaFree(d_ssm_f16));
-    CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
-    CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv)); CUDA_CHECK(cudaFree(d_sssm));
-    CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(d_Alog));
-    CUDA_CHECK(cudaFree(d_dt)); CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_i8));
+    CUDA_CHECK(cudaFree(d_sc));
+    CUDA_CHECK(cudaFree(d_ssm_f16));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_bconv));
+    CUDA_CHECK(cudaFree(d_sconv));
+    CUDA_CHECK(cudaFree(d_sssm));
+    CUDA_CHECK(cudaFree(d_a));
+    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_Alog));
+    CUDA_CHECK(cudaFree(d_dt));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_slots));
 }
 
 void run_gdn_staged_verify_commit(const TestArgs& args, int& fails) {
@@ -935,7 +949,9 @@ void run_gdn_staged_verify_commit(const TestArgs& args, int& fails) {
     double bytes = (double)num_layers * (double)(conv_elems + ssm_elems) * 4.0;
     report_case("gdn_staged_verify_commit", pass, worst_abs, worst_rel, us_commit, bytes, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_cb));
     CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_bssm));
     CUDA_CHECK(cudaFree(d_sconv)); CUDA_CHECK(cudaFree(d_sssm));
     CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
@@ -1158,7 +1174,9 @@ void run_gdn_gr_mix_determinism_and_nan_poison(int& fails) {
             CUDA_CHECK(cudaMemcpy(cur_ssm32.data(), d_bssm32, cur_ssm32.size() * sizeof(float), cudaMemcpyDeviceToHost));
             if (has_nan_or_inf_f16(cur_out) || has_nan_or_inf_f16(cur_conv) || has_nan_or_inf_f32(cur_ssm32)) ok = false;
             if (run == 0) {
-                ref_out32 = cur_out; ref_conv32 = cur_conv; ref_ssm32 = cur_ssm32;
+                ref_out32 = cur_out;
+                ref_conv32 = cur_conv;
+                ref_ssm32 = cur_ssm32;
             } else if (std::memcmp(cur_out.data(), ref_out32.data(), cur_out.size() * sizeof(half)) != 0 ||
                        std::memcmp(cur_conv.data(), ref_conv32.data(), cur_conv.size() * sizeof(half)) != 0 ||
                        std::memcmp(cur_ssm32.data(), ref_ssm32.data(), cur_ssm32.size() * sizeof(float)) != 0) {
@@ -1184,7 +1202,9 @@ void run_gdn_gr_mix_determinism_and_nan_poison(int& fails) {
             CUDA_CHECK(cudaMemcpy(cur_ssm16.data(), d_bssm16, cur_ssm16.size() * sizeof(half), cudaMemcpyDeviceToHost));
             if (has_nan_or_inf_f16(cur_out) || has_nan_or_inf_f16(cur_conv) || has_nan_or_inf_f16(cur_ssm16)) ok = false;
             if (run == 0) {
-                ref_out16 = cur_out; ref_conv16 = cur_conv; ref_ssm16 = cur_ssm16;
+                ref_out16 = cur_out;
+                ref_conv16 = cur_conv;
+                ref_ssm16 = cur_ssm16;
             } else if (std::memcmp(cur_out.data(), ref_out16.data(), cur_out.size() * sizeof(half)) != 0 ||
                        std::memcmp(cur_conv.data(), ref_conv16.data(), cur_conv.size() * sizeof(half)) != 0 ||
                        std::memcmp(cur_ssm16.data(), ref_ssm16.data(), cur_ssm16.size() * sizeof(half)) != 0) {
@@ -1192,7 +1212,9 @@ void run_gdn_gr_mix_determinism_and_nan_poison(int& fails) {
             }
         }
 
-        CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb));
+        CUDA_CHECK(cudaFree(d_qkv));
+        CUDA_CHECK(cudaFree(d_cw));
+        CUDA_CHECK(cudaFree(d_cb));
         CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv));
         CUDA_CHECK(cudaFree(d_bssm32)); CUDA_CHECK(cudaFree(d_sssm32));
         CUDA_CHECK(cudaFree(d_bssm16)); CUDA_CHECK(cudaFree(d_sssm16));
@@ -1216,16 +1238,29 @@ void run_gdn_v2_law33_sabotage_and_roofline(int& fails) {
     Xorshift32 rng(0x22EE55u);
     std::vector<half> h_qkv(width), h_cw(conv_n), h_cb(width), h_a(vh), h_b(vh), h_conv0(conv_n);
     std::vector<float> h_A(vh), h_dt(vh), h_ssm0(ssm_n);
-    fill_rand_f16(h_qkv, rng, -0.3f, 0.3f); fill_rand_f16(h_cw, rng, -0.2f, 0.2f); fill_rand_f16(h_cb, rng, -0.1f, 0.1f);
-    fill_rand_f16(h_a, rng, -0.4f, 0.4f); fill_rand_f16(h_b, rng, -0.4f, 0.4f); fill_rand_f16(h_conv0, rng, -0.2f, 0.2f);
-    fill_rand_f32(h_A, rng, -1.5f, -0.5f); fill_rand_f32(h_dt, rng, -0.3f, 0.3f); fill_rand_f32(h_ssm0, rng, -0.1f, 0.1f);
+    fill_rand_f16(h_qkv, rng, -0.3f, 0.3f);
+    fill_rand_f16(h_cw, rng, -0.2f, 0.2f);
+    fill_rand_f16(h_cb, rng, -0.1f, 0.1f);
+    fill_rand_f16(h_a, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_b, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_conv0, rng, -0.2f, 0.2f);
+    fill_rand_f32(h_A, rng, -1.5f, -0.5f);
+    fill_rand_f32(h_dt, rng, -0.3f, 0.3f);
+    fill_rand_f32(h_ssm0, rng, -0.1f, 0.1f);
 
     law33::GuardedBuf<half> g_qkv(width), g_cw(conv_n), g_cb(width), g_a(vh), g_b(vh), g_conv(conv_n);
     law33::GuardedBuf<float> g_A(vh), g_dt(vh), g_ssm(ssm_n);
     law33::GuardedBuf<half> g_out(out_n), g_out_sab(out_n);
     law33::GuardedBuf<int32_t> g_slots(1);
-    g_qkv.upload(h_qkv); g_cw.upload(h_cw); g_cb.upload(h_cb); g_a.upload(h_a); g_b.upload(h_b);
-    g_A.upload(h_A); g_dt.upload(h_dt); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0);
+    g_qkv.upload(h_qkv);
+    g_cw.upload(h_cw);
+    g_cb.upload(h_cb);
+    g_a.upload(h_a);
+    g_b.upload(h_b);
+    g_A.upload(h_A);
+    g_dt.upload(h_dt);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
     g_slots.upload(std::vector<int32_t>{0});
     g_out.poison_and_verify(1); g_out_sab.poison_and_verify(2);
 
@@ -1242,7 +1277,9 @@ void run_gdn_v2_law33_sabotage_and_roofline(int& fails) {
     // Negative-control sabotage arm: perturb qkv and verify step output diverges.
     std::vector<half> h_qkv_sab = h_qkv;
     for (size_t i = 0; i < h_qkv_sab.size(); ++i) h_qkv_sab[i] = f32_to_f16(f16_to_f32(h_qkv[i]) * -2.0f + 0.5f);
-    g_qkv.upload(h_qkv_sab); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0);
+    g_qkv.upload(h_qkv_sab);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
     ES_CHECK(es_gdn_step_v2(
         g_qkv.cptr(), g_cw.cptr(), g_cb.cptr(), g_conv.ptr(), g_ssm.ptr(), nullptr, nullptr,
         g_a.cptr(), g_b.cptr(), g_A.cptr(), g_dt.cptr(), g_slots.cptr(), g_out_sab.ptr(),
@@ -1254,7 +1291,9 @@ void run_gdn_v2_law33_sabotage_and_roofline(int& fails) {
     bool sab_ok = (sab_diff > 1e-2f) && g_out_sab.verify_canaries("v2_out_sab");
     report_case("gdn_step_v2_sabotage_qkv_red", fin_ok && can_ok && sab_ok, sab_diff, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-    g_qkv.upload(h_qkv); g_conv.upload(h_conv0); g_ssm.upload(h_ssm0);
+    g_qkv.upload(h_qkv);
+    g_conv.upload(h_conv0);
+    g_ssm.upload(h_ssm0);
     const double bytes_moved = static_cast<double>(
         2u * ssm_n * sizeof(float) + (2u * conv_n + (size_t)width + out_n) * sizeof(half));
     auto rm = law33::measure_roofline(3, 15, bytes_moved, [&]() {

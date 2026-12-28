@@ -75,6 +75,7 @@ mut:
 	lru_tail   string
 	offset_map map[string]i64
 	wal_size   i64
+	wal_valve  WalCompactionValve = new_wal_compaction_valve(default_wal_valve_min_growth_bytes, 2, 1)
 }
 
 fn checked_close(fd int, label string) {
@@ -130,7 +131,8 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 		checked_close(s.wal_fd, 'wal')
 		s.wal_fd = -1
 	}
-	fd := C.open(&char(s.wal_path.str), C.O_RDWR | C.O_CREAT | C.O_APPEND, u32(0o600))
+	fd := C.open(&char(s.wal_path.str),
+		C.O_RDWR | C.O_CREAT | C.O_APPEND | disk_open_safe_flags, u32(0o600))
 	if fd < 0 {
 		return error('failed to open memory store WAL ${s.wal_path} (errno=${C.errno})')
 	}
@@ -143,10 +145,10 @@ fn (mut s NativeMemoryStore) open_wal_fd_locked() ! {
 
 pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	s.mu.lock()
-	defer {
+	key := validate_storage_key(rec.storage_key) or {
 		s.mu.unlock()
+		return err
 	}
-	key := validate_storage_key(rec.storage_key)!
 	now := time.utc()
 	now_unix := now.unix()
 	mut r := rec
@@ -169,17 +171,66 @@ pub fn (mut s NativeMemoryStore) store(rec MemoryRecord) !string {
 	}
 	r.deleted = false
 
+	if s.wal_path != '' && (s.wal_valve.aborted || s.wal_valve.writers_paused) {
+		reason := if s.wal_valve.aborted {
+			s.wal_valve.abort_reason
+		} else {
+			'WAL writers paused pending compaction'
+		}
+		msg := '${wal_valve_abort_code}: ${reason}'
+		s.mu.unlock()
+		return error(msg)
+	}
 	if s.wal_path != '' {
-		offset := s.append_wal_locked(r)!
+		offset := s.append_wal_locked(r) or {
+			s.mu.unlock()
+			return err
+		}
 		s.offset_map[key] = offset
 	}
-	s.put_hot_locked(r)
+	s.put_hot_locked(&r)
 	s.evict_hot_locked()
+	valve_state := if s.wal_path != '' {
+		s.wal_valve.gate_writer(u64(s.wal_size)) or {
+			s.mu.unlock()
+			return err
+		}
+	} else {
+		WalValveState.normal
+	}
+	s.mu.unlock()
+	if valve_state == .force_truncate {
+		_ = s.compact() or {
+			s.mu.lock()
+			cur_sz := u64(s.wal_size)
+			s.wal_valve.record_truncate_result(false, cur_sz, cur_sz) or {
+				s.mu.unlock()
+				return err
+			}
+			s.mu.unlock()
+			return err
+		}
+		s.mu.lock()
+		cur_sz := u64(s.wal_size)
+		s.wal_valve.record_truncate_result(true, cur_sz, cur_sz) or {
+			s.mu.unlock()
+			return err
+		}
+		s.mu.unlock()
+	} else if valve_state == .pause_writers {
+		_ = s.compact() or {
+			eprintln('[memory_store] WARN: baseline-relative WAL compaction failed: ${err}')
+			0
+		}
+	}
 	return key
 }
 
 pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
-	validate_storage_key(storage_key) or { return none }
+	validate_storage_key(storage_key) or {
+		eprintln('[memory_store] WARN: retrieve invalid storage key: ${err}')
+		return none
+	}
 	now_unix := time.utc().unix()
 	candidates := candidate_keys(storage_key)
 	// Fast path under rlock; avoid holding write lock during disk I/O.
@@ -224,7 +275,10 @@ pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
 		return none
 	}
 	// Unlocked pread so concurrent readers are never serialized on disk latency.
-	mut rec := read_wal_at_unlocked(wal_path, wal_fd, cold_off) or { return none }
+	mut rec := read_wal_at_unlocked(wal_path, wal_fd, cold_off) or {
+		eprintln('[memory_store] WARN: retrieve read_wal_at_unlocked failed offset=${cold_off}: ${err}')
+		return none
+	}
 	if rec.deleted || is_expired(rec, now_unix) {
 		return none
 	}
@@ -236,7 +290,7 @@ pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
 	}
 	// Verify record was not deleted/overwritten concurrently.
 	if cold_key in s.offset_map && s.offset_map[cold_key] == cold_off {
-		s.put_hot_locked(rec)
+		s.put_hot_locked(&rec)
 		s.evict_hot_locked()
 		return rec
 	}
@@ -249,7 +303,10 @@ pub fn (mut s NativeMemoryStore) retrieve(storage_key string) ?MemoryRecord {
 }
 
 pub fn (mut s NativeMemoryStore) delete(storage_key string) bool {
-	validate_storage_key(storage_key) or { return false }
+	validate_storage_key(storage_key) or {
+		eprintln('[memory_store] WARN: delete invalid storage key: ${err}')
+		return false
+	}
 	s.mu.lock()
 	defer {
 		s.mu.unlock()
@@ -339,14 +396,11 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 	all_recs := s.collect_all_records_locked()
 	s.mu.runlock()
 
-	tmp_path := '${wal_path}.compact.${os.getpid()}.tmp'
-	mut fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
+	tmp_path := unique_temp_path('${wal_path}.compact')
+	fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL | disk_open_safe_flags,
+		u32(0o600))
 	if fd < 0 {
-		os.rm(tmp_path) or {}
-		fd = C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_EXCL, u32(0o600))
-		if fd < 0 {
-			return error('failed to open memory store compact tmp ${tmp_path} (errno=${C.errno})')
-		}
+		return error('failed to open memory store compact tmp ${tmp_path} (errno=${C.errno})')
 	}
 	mut sb := strings.new_builder(4096)
 	mut new_offsets := map[string]i64{}
@@ -367,28 +421,33 @@ pub fn (mut s NativeMemoryStore) compact() !int {
 		wn := pwrite_all(fd, payload.str, payload.len, 0)
 		if wn != payload.len {
 			checked_close(fd, 'compact_tmp')
-			os.rm(tmp_path) or {}
+			remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
 			return error('short write on memory store compact tmp ${tmp_path}: ${wn}/${payload.len}')
 		}
+		advise_dontneed(fd, 0, i64(payload.len), 'memory_store_compact_tmp')
 	}
 	if C.fdatasync(fd) != 0 && C.fsync(fd) != 0 {
 		checked_close(fd, 'compact_tmp')
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
 		return error('fsync failed on memory store compact tmp ${tmp_path} (errno=${C.errno})')
 	}
 	if C.close(fd) != 0 {
-		os.rm(tmp_path) or {}
+		remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
 		return error('close failed on memory store compact tmp ${tmp_path} (errno=${C.errno})')
 	}
 	s.mu.lock()
 	defer {
 		s.mu.unlock()
 	}
-	os.mv(tmp_path, wal_path)!
+	os.mv(tmp_path, wal_path) or {
+		remove_tmp_checked(tmp_path, 'memory_store_compact_tmp')
+		return error('rename failed on memory store compact ${tmp_path} -> ${wal_path}: ${err}')
+	}
 	checked_chmod(wal_path, u32(0o600), 'wal')
 	fsync_parent_dir(data_dir)!
 	s.offset_map = new_offsets.move()
 	s.wal_size = cur_offset
+	s.wal_valve.record_compacted(u64(cur_offset))
 	s.open_wal_fd_locked()!
 	return kept
 }
@@ -639,7 +698,7 @@ pub fn (mut s NativeMemoryStore) list(filter MemoryFilter, limit int) []MemoryRe
 	return res
 }
 
-fn record_matches_conv(rec MemoryRecord, caller_conv string) bool {
+fn record_matches_conv(rec &MemoryRecord, caller_conv string) bool {
 	if caller_conv == '' {
 		return true
 	}
@@ -658,7 +717,7 @@ pub fn (mut s NativeMemoryStore) execute_memory_tool(name string, args_json stri
 			rec := s.retrieve(storage_key) or {
 				return '{"success":false,"error":"no stored message for key \'${escape_json_str(storage_key)}\'"}'
 			}
-			if conv_id != '' && !record_matches_conv(rec, conv_id) {
+			if conv_id != '' && !record_matches_conv(&rec, conv_id) {
 				return '{"success":false,"error":"no stored message for key \'${escape_json_str(storage_key)}\'"}'
 			}
 			return '{"success":true,"storage_key":"${escape_json_str(rec.storage_key)}","content":"${escape_json_str(rec.content)}","metadata":${encode_record_metadata_json(rec)}}'
@@ -737,7 +796,7 @@ pub fn (mut s NativeMemoryStore) execute_memory_tool(name string, args_json stri
 				existing := s.retrieve(storage_key) or {
 					return '{"success":true,"storage_key":"${escape_json_str(storage_key)}","deleted":false}'
 				}
-				if !record_matches_conv(existing, conv_id) {
+				if !record_matches_conv(&existing, conv_id) {
 					return '{"success":true,"storage_key":"${escape_json_str(storage_key)}","deleted":false}'
 				}
 			}
@@ -816,7 +875,11 @@ fn candidate_keys(storage_key string) []string {
 }
 
 fn is_expired(rec MemoryRecord, now_unix i64) bool {
-	return rec.ttl_sec > 0 && rec.stored_unix > 0 && now_unix >= rec.stored_unix + rec.ttl_sec
+	if rec.ttl_sec <= 0 || rec.stored_unix <= 0 {
+		return false
+	}
+	// Subtract instead of adding so backward wall-clock jumps and near-max_i64 timestamps never mis-expire.
+	return now_unix > rec.stored_unix && now_unix - rec.stored_unix >= rec.ttl_sec
 }
 
 fn format_iso8601_utc(t time.Time) string {
@@ -892,15 +955,15 @@ fn (mut s NativeMemoryStore) remove_hot_locked(key string) {
 	s.lru_remove_locked(key)
 }
 
-fn (mut s NativeMemoryStore) put_hot_locked(rec MemoryRecord) {
+fn (mut s NativeMemoryStore) put_hot_locked(rec &MemoryRecord) {
 	if rec.storage_key in s.hot {
 		s.hot_bytes -= estimate_record_bytes(s.hot[rec.storage_key])
 		if s.hot_bytes < 0 {
 			s.hot_bytes = 0
 		}
 	}
-	s.hot[rec.storage_key] = rec
-	s.hot_bytes += estimate_record_bytes(rec)
+	s.hot[rec.storage_key] = *rec
+	s.hot_bytes += estimate_record_bytes(*rec)
 	s.lru_touch_locked(rec.storage_key)
 }
 
@@ -961,7 +1024,7 @@ fn read_wal_at_unlocked(wal_path string, persistent_fd int, offset i64) !MemoryR
 	mut fd := persistent_fd
 	mut opened_tmp := false
 	if fd < 0 {
-		fd = C.open(&char(wal_path.str), C.O_RDONLY, u32(0))
+		fd = C.open(&char(wal_path.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
 		if fd < 0 {
 			return error('failed to open memory store WAL ${wal_path} (errno=${C.errno})')
 		}
@@ -1030,7 +1093,7 @@ fn (mut s NativeMemoryStore) replay_wal_locked() ! {
 			s.offset_map.delete(rec.storage_key)
 		} else {
 			s.offset_map[rec.storage_key] = i64(line_start)
-			s.put_hot_locked(rec)
+			s.put_hot_locked(&rec)
 			s.evict_hot_locked()
 		}
 	}
@@ -1048,7 +1111,10 @@ fn (s &NativeMemoryStore) collect_all_records_locked() []MemoryRecord {
 			if k in seen {
 				continue
 			}
-			rec := s.read_wal_at_locked(off) or { continue }
+			rec := s.read_wal_at_locked(off) or {
+				eprintln('[memory_store] WARN: collect_all read_wal_at_locked failed offset=${off}: ${err}')
+				continue
+			}
 			seen[k] = true
 			out << rec
 		}
@@ -1210,7 +1276,7 @@ fn truncate_utf8_bytes(s string, max_bytes int) string {
 }
 
 fn read_urandom_6() []u8 {
-	fd := C.open(&char('/dev/urandom'.str), C.O_RDONLY, u32(0))
+	fd := C.open(&char('/dev/urandom'.str), C.O_RDONLY | disk_open_safe_flags, u32(0))
 	if fd < 0 {
 		panic('memory_store: CSPRNG unavailable (crypto.rand and /dev/urandom failed)')
 	}

@@ -88,7 +88,7 @@ __device__ __forceinline__ bool moe_ballot_claim_slots(
 }
 
 __device__ __forceinline__ void moe_ballot_finalize_svh_wk4(
-    const float sh_red[4][128],
+    const float sh_red[4][132],
     const half* __restrict__ svh,
     int32_t n0,
     int32_t lane,
@@ -473,7 +473,7 @@ void moe_exl3_ballot_gu_splitk_kernel(
 
     __shared__ int32_t sh_rows[MAX_M];
     __shared__ half2 sh_x[MAX_M][CHUNK_H2];
-    __shared__ float sh_red[WK][64];
+    __shared__ float sh_red[WK][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red[warp]);
 
@@ -611,10 +611,10 @@ void moe_exl3_ballot_gu_kernel(
 
     __shared__ int32_t sh_rows[MAX_M];
     __shared__ half2 sh_x[MAX_M][CHUNK_H2];
-    __shared__ float sh_red[WK][128];
-    __shared__ float sh_gate[MAX_M][128];
+    __shared__ float sh_red[WK][132]; // +4 pad (16B aligned) avoids bank conflicts
+    __shared__ float sh_gate[MAX_M][132]; // +4 pad (16B aligned) avoids bank conflicts
 
-    uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red) + warp * 64;
+    uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red[warp]);
 
     for (int m_base = 0; m_base < cnt; m_base += MAX_M) {
         const int cur_cnt = (cnt - m_base < MAX_M) ? (cnt - m_base) : MAX_M;
@@ -952,8 +952,8 @@ void moe_exl3_ballot_dn_kernel(
     __shared__ int32_t sh_rows[MAX_M];
     __shared__ float sh_rw[MAX_M];
     __shared__ half2 sh_x[MAX_M][CHUNK_H2];
-    __shared__ float sh_red[WK][128];
-    __shared__ float sh_out[MAX_M][128];
+    __shared__ float sh_red[WK][132]; // +4 pad (16B aligned) avoids bank conflicts
+    __shared__ float sh_out[MAX_M][132]; // +4 pad (16B aligned) avoids bank conflicts
 
     uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red[warp]);
 

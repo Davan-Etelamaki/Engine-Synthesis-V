@@ -163,6 +163,12 @@ static void run_fused_prefill_case(
     }
 
     CUDA_CHECK(cudaMemcpy(d_streams, h_streams_init.data(), h_streams_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    {
+        cudaStream_t prewarm_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&prewarm_stream, cudaStreamNonBlocking));
+        ES_CHECK(es_gr_mix_prewarm_scratch((es_stream_t)prewarm_stream));
+        CUDA_CHECK(cudaStreamDestroy(prewarm_stream));
+    }
     if (use_prenorm_inject) {
         ES_CHECK(es_gr_apply_and_norm_inject_prefill_f32(
             d_streams, d_sub, d_prev_post, d_nw, d_inj, use_bf16_inject ? 1 : 0,
@@ -235,9 +241,15 @@ static void run_fused_prefill_case(
     bool pass = (mx < 2e-3f);
     report_case(label, pass, mx, std::max(e_mix.rel_l2, e_post.rel_l2), us, 0.0, flops, fails);
 
-    CUDA_CHECK(cudaFree(d_streams)); CUDA_CHECK(cudaFree(d_sub)); CUDA_CHECK(cudaFree(d_prev_post));
-    CUDA_CHECK(cudaFree(d_nw));      CUDA_CHECK(cudaFree(d_down)); CUDA_CHECK(cudaFree(d_up));
-    CUDA_CHECK(cudaFree(d_inj));     CUDA_CHECK(cudaFree(d_post)); CUDA_CHECK(cudaFree(d_mix));
+    CUDA_CHECK(cudaFree(d_streams));
+    CUDA_CHECK(cudaFree(d_sub));
+    CUDA_CHECK(cudaFree(d_prev_post));
+    CUDA_CHECK(cudaFree(d_nw));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_inj));
+    CUDA_CHECK(cudaFree(d_post));
+    CUDA_CHECK(cudaFree(d_mix));
     CUDA_CHECK(cudaFree(d_dots));
 }
 
@@ -428,17 +440,33 @@ static void run_fused_int8_verify_case(
     bool pass_dir = (mx_dir < tol_dir) && (e_dir_mix.rel_l2 < 1e-3f);
     report_case(label, pass_dir, mx_dir, e_dir_mix.rel_l2, us, 0.0, 0.0, fails);
 
-    CUDA_CHECK(cudaFree(d_mix_direct));  CUDA_CHECK(cudaFree(d_post_direct)); CUDA_CHECK(cudaFree(d_dots_direct));
+    CUDA_CHECK(cudaFree(d_mix_direct));
+    CUDA_CHECK(cudaFree(d_post_direct));
+    CUDA_CHECK(cudaFree(d_dots_direct));
 
-    CUDA_CHECK(cudaFree(d_streams_ref)); CUDA_CHECK(cudaFree(d_streams_got)); CUDA_CHECK(cudaFree(d_streams_f16i));
+    CUDA_CHECK(cudaFree(d_streams_ref));
+    CUDA_CHECK(cudaFree(d_streams_got));
+    CUDA_CHECK(cudaFree(d_streams_f16i));
     CUDA_CHECK(cudaFree(d_sub));         CUDA_CHECK(cudaFree(d_prev_post));
-    CUDA_CHECK(cudaFree(d_nw));          CUDA_CHECK(cudaFree(d_down));        CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_nw));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
     CUDA_CHECK(cudaFree(d_inj));
-    CUDA_CHECK(cudaFree(d_down_i8));     CUDA_CHECK(cudaFree(d_up_i8));       CUDA_CHECK(cudaFree(d_inj_i8));
-    CUDA_CHECK(cudaFree(d_down_sc));     CUDA_CHECK(cudaFree(d_up_sc));       CUDA_CHECK(cudaFree(d_inj_sc));
-    CUDA_CHECK(cudaFree(d_post_ref));    CUDA_CHECK(cudaFree(d_post_got));    CUDA_CHECK(cudaFree(d_post_f16i));
-    CUDA_CHECK(cudaFree(d_mix_ref));     CUDA_CHECK(cudaFree(d_mix_got));     CUDA_CHECK(cudaFree(d_mix_f16i));
-    CUDA_CHECK(cudaFree(d_dots_ref));    CUDA_CHECK(cudaFree(d_dots_got));    CUDA_CHECK(cudaFree(d_dots_f16i));
+    CUDA_CHECK(cudaFree(d_down_i8));
+    CUDA_CHECK(cudaFree(d_up_i8));
+    CUDA_CHECK(cudaFree(d_inj_i8));
+    CUDA_CHECK(cudaFree(d_down_sc));
+    CUDA_CHECK(cudaFree(d_up_sc));
+    CUDA_CHECK(cudaFree(d_inj_sc));
+    CUDA_CHECK(cudaFree(d_post_ref));
+    CUDA_CHECK(cudaFree(d_post_got));
+    CUDA_CHECK(cudaFree(d_post_f16i));
+    CUDA_CHECK(cudaFree(d_mix_ref));
+    CUDA_CHECK(cudaFree(d_mix_got));
+    CUDA_CHECK(cudaFree(d_mix_f16i));
+    CUDA_CHECK(cudaFree(d_dots_ref));
+    CUDA_CHECK(cudaFree(d_dots_got));
+    CUDA_CHECK(cudaFree(d_dots_f16i));
 }
 
 static void run_ple_inject_multirow_case(
@@ -762,6 +790,7 @@ static void run_wave25_gr_mix_r1_case(
 
         cudaStream_t cap_stream = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+        ES_CHECK(es_gr_mix_prewarm_scratch((es_stream_t)cap_stream));
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
@@ -815,12 +844,20 @@ static void run_wave25_gr_mix_r1_case(
         report_case(label, replay_finite && (max_replay_err < 1e-6f), max_replay_err, 0.0f, us_i8, 0.0, 0.0, fails);
     }
 
-    CUDA_CHECK(cudaFree(d_streams_init)); CUDA_CHECK(cudaFree(d_streams_i8)); CUDA_CHECK(cudaFree(d_streams_f16i));
+    CUDA_CHECK(cudaFree(d_streams_init));
+    CUDA_CHECK(cudaFree(d_streams_i8));
+    CUDA_CHECK(cudaFree(d_streams_f16i));
     CUDA_CHECK(cudaFree(d_sub));          CUDA_CHECK(cudaFree(d_prev_post));
-    CUDA_CHECK(cudaFree(d_nw));           CUDA_CHECK(cudaFree(d_down));       CUDA_CHECK(cudaFree(d_up));
+    CUDA_CHECK(cudaFree(d_nw));
+    CUDA_CHECK(cudaFree(d_down));
+    CUDA_CHECK(cudaFree(d_up));
     CUDA_CHECK(cudaFree(d_inj));
-    CUDA_CHECK(cudaFree(d_down_i8));      CUDA_CHECK(cudaFree(d_up_i8));      CUDA_CHECK(cudaFree(d_inj_i8));
-    CUDA_CHECK(cudaFree(d_down_sc));      CUDA_CHECK(cudaFree(d_up_sc));      CUDA_CHECK(cudaFree(d_inj_sc));
+    CUDA_CHECK(cudaFree(d_down_i8));
+    CUDA_CHECK(cudaFree(d_up_i8));
+    CUDA_CHECK(cudaFree(d_inj_i8));
+    CUDA_CHECK(cudaFree(d_down_sc));
+    CUDA_CHECK(cudaFree(d_up_sc));
+    CUDA_CHECK(cudaFree(d_inj_sc));
     CUDA_CHECK(cudaFree(d_post_i8));      CUDA_CHECK(cudaFree(d_post_f16i));
     CUDA_CHECK(cudaFree(d_mix_i8));       CUDA_CHECK(cudaFree(d_mix_f16i));
     CUDA_CHECK(cudaFree(d_dots_i8));      CUDA_CHECK(cudaFree(d_dots_f16i));
@@ -898,7 +935,9 @@ int main(int argc, char** argv) {
             }
             bool g = (es_embed_hc_expand_f32(nullptr, d_emb, d_out, rows, hidden_dim, vocab_size, hc_mult, nullptr) == ES_ERR_INVALID_ARG);
             report_case("embed_hc_expand_f32", g && mx == 0.0f, mx, 0.0f, 0.0f, 0.0, 0.0, fails);
-            CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_emb)); CUDA_CHECK(cudaFree(d_out));
+            CUDA_CHECK(cudaFree(d_ids));
+            CUDA_CHECK(cudaFree(d_emb));
+            CUDA_CHECK(cudaFree(d_out));
         }
 
         // 5b. es_ple_inject_verify_batch_f32 + es_ple_commit_verify_offset_f32
@@ -912,9 +951,15 @@ int main(int argc, char** argv) {
             std::vector<half> h_nk(hc_hidden), h_nq(hc_hidden), h_nc(hc_hidden), h_cw((size_t)hc_hidden * conv_k);
             std::vector<float> h_cs((size_t)max_slots * win * hc_hidden);
             std::vector<float> h_stg((size_t)win * hc_hidden);
-            fill_rand_f32(h_s, rng, -0.4f, 0.4f); fill_rand_f16(h_k, rng, -0.4f, 0.4f); fill_rand_f16(h_v, rng, -0.4f, 0.4f);
-            fill_rand_f16(h_nk, rng, -0.2f, 0.2f); fill_rand_f16(h_nq, rng, -0.2f, 0.2f); fill_rand_f16(h_nc, rng, -0.2f, 0.2f);
-            fill_rand_f16(h_cw, rng, -0.2f, 0.2f); fill_rand_f32(h_cs, rng, -0.3f, 0.3f); fill_rand_f32(h_stg, rng, -0.3f, 0.3f);
+            fill_rand_f32(h_s, rng, -0.4f, 0.4f);
+            fill_rand_f16(h_k, rng, -0.4f, 0.4f);
+            fill_rand_f16(h_v, rng, -0.4f, 0.4f);
+            fill_rand_f16(h_nk, rng, -0.2f, 0.2f);
+            fill_rand_f16(h_nq, rng, -0.2f, 0.2f);
+            fill_rand_f16(h_nc, rng, -0.2f, 0.2f);
+            fill_rand_f16(h_cw, rng, -0.2f, 0.2f);
+            fill_rand_f32(h_cs, rng, -0.3f, 0.3f);
+            fill_rand_f32(h_stg, rng, -0.3f, 0.3f);
 
             float *d_s = nullptr, *d_sr = nullptr, *d_cs = nullptr, *d_csr = nullptr, *d_stg = nullptr;
             half *d_k = nullptr, *d_v = nullptr, *d_nk = nullptr, *d_nq = nullptr, *d_nc = nullptr, *d_cw = nullptr;
@@ -962,9 +1007,17 @@ int main(int argc, char** argv) {
             bool fin_c = all_finite_f32(cs_after);
             report_case("ple_commit_verify_offset_f32", bad_off && fin_c, fin_c ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 
-            CUDA_CHECK(cudaFree(d_s)); CUDA_CHECK(cudaFree(d_sr)); CUDA_CHECK(cudaFree(d_cs)); CUDA_CHECK(cudaFree(d_csr));
-            CUDA_CHECK(cudaFree(d_stg)); CUDA_CHECK(cudaFree(d_k)); CUDA_CHECK(cudaFree(d_v));
-            CUDA_CHECK(cudaFree(d_nk)); CUDA_CHECK(cudaFree(d_nq)); CUDA_CHECK(cudaFree(d_nc)); CUDA_CHECK(cudaFree(d_cw));
+            CUDA_CHECK(cudaFree(d_s));
+            CUDA_CHECK(cudaFree(d_sr));
+            CUDA_CHECK(cudaFree(d_cs));
+            CUDA_CHECK(cudaFree(d_csr));
+            CUDA_CHECK(cudaFree(d_stg));
+            CUDA_CHECK(cudaFree(d_k));
+            CUDA_CHECK(cudaFree(d_v));
+            CUDA_CHECK(cudaFree(d_nk));
+            CUDA_CHECK(cudaFree(d_nq));
+            CUDA_CHECK(cudaFree(d_nc));
+            CUDA_CHECK(cudaFree(d_cw));
             CUDA_CHECK(cudaFree(d_slots));
         }
 
@@ -1116,13 +1169,30 @@ int main(int argc, char** argv) {
                         std::max(eds.max_abs, std::max(edp.max_abs, edm.max_abs)),
                         std::max(eds.rel_l2, std::max(edp.rel_l2, edm.rel_l2)), 0.0f, 0.0, 0.0, fails);
 
-            CUDA_CHECK(cudaFree(d_str1)); CUDA_CHECK(cudaFree(d_str2)); CUDA_CHECK(cudaFree(d_str3));
-            CUDA_CHECK(cudaFree(d_pp)); CUDA_CHECK(cudaFree(d_post1)); CUDA_CHECK(cudaFree(d_post2)); CUDA_CHECK(cudaFree(d_post3));
-            CUDA_CHECK(cudaFree(d_dots)); CUDA_CHECK(cudaFree(d_sub)); CUDA_CHECK(cudaFree(d_nw));
-            CUDA_CHECK(cudaFree(d_inj)); CUDA_CHECK(cudaFree(d_down)); CUDA_CHECK(cudaFree(d_up));
-            CUDA_CHECK(cudaFree(d_mix1)); CUDA_CHECK(cudaFree(d_mix2)); CUDA_CHECK(cudaFree(d_mix3));
-            CUDA_CHECK(cudaFree(d_di8)); CUDA_CHECK(cudaFree(d_ui8)); CUDA_CHECK(cudaFree(d_dsc8)); CUDA_CHECK(cudaFree(d_usc8));
-            CUDA_CHECK(cudaFree(d_di4)); CUDA_CHECK(cudaFree(d_ui4)); CUDA_CHECK(cudaFree(d_dsc4)); CUDA_CHECK(cudaFree(d_usc4));
+            CUDA_CHECK(cudaFree(d_str1));
+            CUDA_CHECK(cudaFree(d_str2));
+            CUDA_CHECK(cudaFree(d_str3));
+            CUDA_CHECK(cudaFree(d_pp));
+            CUDA_CHECK(cudaFree(d_post1));
+            CUDA_CHECK(cudaFree(d_post2));
+            CUDA_CHECK(cudaFree(d_post3));
+            CUDA_CHECK(cudaFree(d_dots));
+            CUDA_CHECK(cudaFree(d_sub));
+            CUDA_CHECK(cudaFree(d_nw));
+            CUDA_CHECK(cudaFree(d_inj));
+            CUDA_CHECK(cudaFree(d_down));
+            CUDA_CHECK(cudaFree(d_up));
+            CUDA_CHECK(cudaFree(d_mix1));
+            CUDA_CHECK(cudaFree(d_mix2));
+            CUDA_CHECK(cudaFree(d_mix3));
+            CUDA_CHECK(cudaFree(d_di8));
+            CUDA_CHECK(cudaFree(d_ui8));
+            CUDA_CHECK(cudaFree(d_dsc8));
+            CUDA_CHECK(cudaFree(d_usc8));
+            CUDA_CHECK(cudaFree(d_di4));
+            CUDA_CHECK(cudaFree(d_ui4));
+            CUDA_CHECK(cudaFree(d_dsc4));
+            CUDA_CHECK(cudaFree(d_usc4));
         }
     }
 
@@ -1146,8 +1216,12 @@ int main(int argc, char** argv) {
         law33::GuardedBuf<float> g_str_ref(str_n), g_str_sab(str_n), g_pp(post_n);
         law33::GuardedBuf<float> g_post_ref(post_n), g_post_sab(post_n);
         law33::GuardedBuf<half> g_sub(sub_n), g_nw(k_dim), g_inj(inj_n);
-        g_str_ref.upload(h_str); g_str_sab.upload(h_str); g_pp.upload(h_pp);
-        g_sub.upload(h_sub); g_nw.upload(h_nw); g_inj.upload(h_inj);
+        g_str_ref.upload(h_str);
+        g_str_sab.upload(h_str);
+        g_pp.upload(h_pp);
+        g_sub.upload(h_sub);
+        g_nw.upload(h_nw);
+        g_inj.upload(h_inj);
         g_post_ref.poison_and_verify(1);
         g_post_sab.poison_and_verify(2);
 

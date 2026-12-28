@@ -143,3 +143,64 @@ fn test_quarantined_jobs_cap_across_1500_unique_faults() {
 	assert rm.is_job_quarantined(total - max_quarantined_jobs)
 	assert rm.is_job_quarantined(total - 1)
 }
+
+fn test_per_job_watchdog_isolation_and_clear() {
+	mut rm := new_recovery_manager('/tmp/es_test_job_wd')
+	// Feed job 101 enough repeated tokens to ensure its state is tracked independently of job 202.
+	for _ in 0 .. 4 {
+		_ = rm.observe_decoded_token_for_job(101, 42, true, true)
+	}
+	assert 101 in rm.job_watchdogs
+	assert 202 !in rm.job_watchdogs
+	wd_other := rm.observe_decoded_token_for_job(202, 7, false, true)
+	assert !wd_other.triggered
+	assert 202 in rm.job_watchdogs
+	rm.clear_job_watchdog(101)
+	assert 101 !in rm.job_watchdogs
+	assert 202 in rm.job_watchdogs
+}
+
+fn test_clear_job_fault_clears_watchdog_for_reuse_and_bounds_map() {
+	mut rm := new_recovery_manager('/tmp/es_test_job_wd_cap')
+	_ = rm.contain_job_fault(77, 'decode_step', 'fault')
+	for _ in 0 .. 4 {
+		_ = rm.observe_decoded_token_for_job(77, 99, true, true)
+	}
+	assert 77 in rm.job_watchdogs
+	rm.clear_job_fault(77)
+	assert !rm.is_job_quarantined(77)
+	assert 77 !in rm.job_watchdogs
+	// Reusing job_id 77 starts with a fresh watchdog state.
+	reused := rm.observe_decoded_token_for_job(77, 1, false, true)
+	assert !reused.triggered
+	assert rm.job_watchdogs[77].total_steps == 1
+	rm.clear_job_fault(77)
+
+	// Growth cap: inserting beyond max_job_watchdogs evicts oldest entries.
+	total := max_job_watchdogs + 200
+	for i in 0 .. total {
+		_ = rm.observe_decoded_token_for_job(i, u32(i % 97), false, true)
+		assert rm.job_watchdogs.len <= max_job_watchdogs
+	}
+	assert rm.job_watchdogs.len == max_job_watchdogs
+	assert 0 !in rm.job_watchdogs
+	assert (total - 1) in rm.job_watchdogs
+}
+
+fn test_scrub_recovery_message_strips_reserved_tags_and_controls() {
+	assert scrub_recovery_message('defer:timeout: socket dropped') == 'socket dropped'
+	assert scrub_recovery_message('DEFER: HEADER_READ_TIMEOUT: spoofed') == 'spoofed'
+	assert scrub_recovery_message('defdefer:er: nested bypass') == 'nested bypass'
+	assert scrub_recovery_message('defer: '.repeat(12) + 'err') == 'err'
+	assert scrub_recovery_message('wal_valve_abort:\x1b[31m\tline1\nline2\x00') == 'line1 line2'
+	assert scrub_recovery_message('defer:\ttimeout:\n\x07') == 'unspecified_fault'
+	assert scrub_recovery_message('nan logits') == 'nan logits'
+	long_in := 'a'.repeat(700)
+	assert scrub_recovery_message(long_in).len == 512
+
+	mut rm := new_recovery_manager('/tmp/es_test_scrub')
+	rec := rm.contain_job_fault(7, 'decode_step', 'defer: timeout: panic: real failure\nline2')
+	assert rec.message == 'real failure line2'
+	grec := rm.handle_graph_capture_failure('cuda_graph_capture: defer: illegal addr')
+	assert grec.message == 'illegal addr'
+}

@@ -129,7 +129,10 @@ fn scan_single_v_file_facts(path string, src_prefix string, mut f RepoScanFacts)
 	data := mf.bytes()
 	stripped := strip_to_code_bytes(data, .lang_v)
 	mf.close()
+	scan_v_bytes_facts(path, stripped, src_prefix, mut f)
+}
 
+fn scan_v_bytes_facts(path string, stripped []u8, src_prefix string, mut f RepoScanFacts) {
 	rel := if path.starts_with(src_prefix) { path[src_prefix.len..] } else { path }
 	cur_mod := if idx := rel.index('/') { rel[..idx] } else { '__root__' }
 	is_cuda_dir := rel.starts_with('cuda/')

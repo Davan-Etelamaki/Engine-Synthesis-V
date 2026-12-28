@@ -163,6 +163,43 @@ fn serve_tcp_conn_bounded_wg(mut h server.Handler, mut conn net.TcpConn, sem cha
 	server.serve_tcp_conn(mut h, mut conn)
 }
 
+fn apply_security_env_overrides(mut store substrate.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {
+	rot_trimmed := api_rot_csv.trim_space()
+	if rot_trimmed.len > 0 {
+		mut rot_tokens := []string{}
+		for item in rot_trimmed.split(',') {
+			rot_tokens << item.trim_space()
+		}
+		store.rotate_http_tokens(rot_tokens)!
+	}
+	for entry in [
+		[write_keys_csv, 'ESV_ADMIN_WRITE_KEYS', '1'],
+		[read_keys_csv, 'ESV_ADMIN_READ_KEYS', '0'],
+	] {
+		csv := entry[0].trim_space()
+		if csv.len == 0 {
+			continue
+		}
+		writable := entry[2] == '1'
+		for raw in csv.split(',') {
+			item := raw.trim_space()
+			eq := item.index('=') or {
+				return error('${entry[1]} entry must be name=key')
+			}
+			store.register_named_admin_key(item[..eq], item[eq + 1..], writable)!
+		}
+	}
+	substrate.validate_socket_family_allowed(int(C.AF_INET))!
+	substrate.validate_socket_family_allowed(int(C.AF_INET6))!
+	fam_raw := sock_family_raw.trim_space()
+	if fam_raw.len > 0 {
+		fam := strconv.atoi(fam_raw) or {
+			return error('invalid ESV_SOCKET_FAMILY integer: ${fam_raw}')
+		}
+		substrate.validate_socket_family_allowed(fam)!
+	}
+}
+
 fn validate_and_build_security_opts(snap &config.RuntimeConfig) (substrate.HotTokenStore, []substrate.CidrRule, []substrate.CidrRule) {
 	if snap.tls_cert_path.len > 0 || snap.tls_key_path.len > 0 {
 		eprintln('[engine-synthesis] TLS config error: --tls-cert/--tls-key are not supported on the plain TCP HTTP listener (terminate TLS at a reverse proxy)')
@@ -175,7 +212,12 @@ fn validate_and_build_security_opts(snap &config.RuntimeConfig) (substrate.HotTo
 		eprintln('[engine-synthesis] TLS config error: ${err}')
 		exit(2)
 	}
-	token_store := substrate.new_hot_token_store(snap.api_key, snap.metrics_token)
+	mut token_store := substrate.new_hot_token_store(snap.api_key, snap.metrics_token)
+	apply_security_env_overrides(mut token_store, os.getenv('ESV_API_KEY_ROTATION'), os.getenv('ESV_ADMIN_WRITE_KEYS'),
+		os.getenv('ESV_ADMIN_READ_KEYS'), os.getenv('ESV_SOCKET_FAMILY')) or {
+		eprintln('[engine-synthesis] security config error: ${err}')
+		exit(2)
+	}
 	cidr_rules := substrate.parse_cidr_list(snap.allowed_cidrs) or {
 		eprintln('[engine-synthesis] --allowed-cidrs error: ${err}')
 		exit(2)
@@ -593,6 +635,11 @@ fn print_help() {
 	println('  --conformance      Run deterministic CPU conformance suite')
 	println('  --verify-mtp       Run fast GPU MTP stage probe and 12-hypothesis acceptance check')
 	println('  --kld              Run KLD / NLL / perplexity evaluation on --model-dir')
+	println('  --json-canon P     Emit canonical key-sorted JSON from P')
+	println('  --json-diff A B    Report structural JSON differences between A and B')
+	println('  --replay-smoke P N T Validate JSONL smoke trace P against N iterations and termination T')
+	println('  --verify-release-rev P N PIN CAND Verify monotonic release revision and pinned publisher key')
+	println('  --validate-telemetry P Validate /v1/telemetry JSON payload P against closed schema')
 	println('Options:')
 	println('  --model-dir PATH   Model directory containing config.json / tokenizer.json')
 	println('  --served-name NAME Served model id (default: engine-synthesis)')
@@ -713,7 +760,7 @@ fn run_warmup_bsz1_check(mut qm model.Qwen4ExpModel, stride int, is_prefill bool
 		tids[k] = u32(1 + (k & 1))
 		poss[k] = i32(k)
 	}
-	res := qm.forward_step(model.ForwardBatch{
+	res := qm.forward_step(&model.ForwardBatch{
 		token_ids:      tids
 		positions:      poss
 		seq_lens:       [i32(0)]
@@ -758,7 +805,7 @@ fn run_boot_warmup(mut qm model.Qwen4ExpModel, snap &config.RuntimeConfig) !int 
 			poss[k] = i32(pos + k)
 			slens[k] = i32(pos + k)
 		}
-		res := qm.forward_step(model.ForwardBatch{
+		res := qm.forward_step(&model.ForwardBatch{
 			token_ids:      tids
 			positions:      poss
 			seq_lens:       slens
@@ -864,6 +911,7 @@ fn print_dry_run(cfg &config.RuntimeConfig, opts &server.ServerOptions, mode str
 	println('[dry-run] replay_max=${cfg.replay_max_tokens} relax_veto=${cfg.replay_relax_veto} skip_mtp=${cfg.replay_skip_mtp} batch_cap=${cfg.replay_batch_cap} ramp_cap=${cfg.replay_ramp_cap} gs_mmap=${cfg.gs_mmap_path}')
 	println('[dry-run] prefill_profile=${cfg.prefill_profile} demo_tiny=${cfg.demo_tiny} gpu_health_s=${cfg.gpu_health_interval_s} stall_s=${cfg.stall_sentinel_s} exit_dead=${cfg.exit_if_gpu_dead} drop_cache=${cfg.drop_cache_on_exit}')
 	println('[dry-run] ui_locale=${cfg.ui_locale} tui_sixel=${cfg.tui_sixel} otlp=${cfg.otlp_endpoint.len > 0} tls=${cfg.tls_cert_path.len > 0 && cfg.tls_key_path.len > 0} cidrs=${cfg.allowed_cidrs} lifeline_ppid=${cfg.lifeline_ppid}')
+	println('[dry-run] seccomp_af_vsock_deny=${substrate.seccomp_af_vsock_deny_rule_json()}')
 	host_caps := substrate.probe_host(cfg.model_dir)
 	vram_gib := probe_vram_gib(cfg.model_dir, false)
 	bw_gbs := infer_gpu_bw_gbs(&host_caps)
@@ -937,7 +985,12 @@ fn run_doctor_mode(snap &config.RuntimeConfig) {
 	host_caps := substrate.probe_host(snap.model_dir)
 	rep := substrate.run_operator_doctor(host_caps, snap.model_dir, snap.port)
 	print(substrate.format_doctor_report(rep))
-	if !rep.overall_ok {
+	pf := evaluate_doctor_preflight(snap, &rep) or {
+		eprintln('[engine-synthesis] --doctor preflight registry error: ${err}')
+		exit(1)
+	}
+	println('[preflight] ok=${pf.ok} pass=${pf.pass_count} warn=${pf.warn_count} fail=${pf.fail_count}')
+	if !rep.overall_ok || !pf.ok {
 		exit(1)
 	}
 }
@@ -990,49 +1043,6 @@ fn read_file_prefix_capped(path string, cap_bytes int) ![]u8 {
 	return buf
 }
 
-fn verify_inspect_codec_sample(sample []u8) ! {
-	if sample.len < 16 {
-		return error('codec verify sample too short: ${sample.len} < 16')
-	}
-	mut freq := [256]u32{}
-	for b in sample {
-		freq[int(b)]++
-	}
-	enc := loader.rans256_encode_symbols(sample, freq)!
-	dec := loader.rans256_decode_symbols(enc, freq, sample.len)!
-	if dec != sample {
-		return error('rANS256 round-trip mismatch on ${sample.len}-byte sample')
-	}
-	mut vals := []f32{len: 16}
-	for i := 0; i < 16; i++ {
-		vals[i] = f32(sample[i]) / f32(255.0)
-	}
-	rot := loader.prism_hadamard_rotate(vals)!
-	mut bf16_vals := []u16{len: 16}
-	for i := 0; i < 16; i++ {
-		if math.is_nan(f64(rot[i])) || math.is_inf(f64(rot[i]), 0) {
-			return error('prism_hadamard_rotate produced non-finite value at index ${i}')
-		}
-		bf16_vals[i] = loader.f32_to_bf16(rot[i])
-	}
-	nv := loader.pack_bf16_to_nvfp4(bf16_vals, 16)!
-	dq := loader.dequant_nvfp4_block(nv)
-	if dq.len != bf16_vals.len {
-		return error('NVFP4 dequant length mismatch: got ${dq.len}, expected ${bf16_vals.len}')
-	}
-	for i, v in dq {
-		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) {
-			return error('dequant_nvfp4_block produced non-finite value at index ${i}')
-		}
-	}
-	if sample.len >= 32 {
-		mxfp8_blk := loader.pack_mxfp8_ue8m0_to_fp8_e4m3(sample[..32], [u8(127)], 32)!
-		if mxfp8_blk.packed_bytes.len != 32 || mxfp8_blk.scales.len != 1 {
-			return error('pack_mxfp8_ue8m0_to_fp8_e4m3 output mismatch')
-		}
-	}
-}
-
 fn print_fitq_header_summary(f &loader.FitqFile, label string) {
 	names_list := loader.fitq_enumerate(f)
 	println('[inspect] fitq=${label} container_version=${f.container_version} snapshot=${f.snapshot} header_bytes=${f.header_len} payload_bytes=${f.payload_len} tensors=${names_list.len} source_files=${f.source_files.len} partial=${f.has_partial} drafter=${f.has_drafter} weights_sha256=${f.weights_sha256}')
@@ -1054,6 +1064,70 @@ fn inspect_fitq_file(path string, label string) ! {
 	print_fitq_header_summary(&f, label)
 }
 
+fn inspect_espack_payload(path string, hdr &loader.EspackHeader) !string {
+	if hdr.payload_bytes == 0 || os.file_size(path) > u64(inspect_header_read_cap) {
+		return ''
+	}
+	full := read_file_prefix_capped(path, inspect_header_read_cap)!
+	hdr_len := 36 + hdr.arch.len
+	if full.len < hdr_len {
+		return error('.espack file truncated before payload: ${full.len} < ${hdr_len}')
+	}
+	payload := full[hdr_len..]
+	if hdr.quant == .rans_256 {
+		_, syms := loader.decode_espack_rans256_archive(full)!
+		re_arch := loader.encode_espack_rans256_archive(hdr.arch, syms)!
+		re_hdr := loader.parse_espack_header(re_arch)!
+		if re_hdr.crc32c != hdr.crc32c {
+			return error('.espack rans_256 re-encode CRC mismatch for ${os.file_name(path)}')
+		}
+		return ' decoded_syms=${syms.len}'
+	}
+	if hdr.quant == .nvfp4 && payload.len >= 4 {
+		// Layout: [u32 num_elements][u32 group_size][scales (n/g)*4][packed (n/2)]
+		if payload.len < 8 {
+			return error('.espack nvfp4 payload header truncated')
+		}
+		n_elem := int(u32(payload[0]) | (u32(payload[1]) << 8) | (u32(payload[2]) << 16) | (u32(payload[3]) << 24))
+		gs := int(u32(payload[4]) | (u32(payload[5]) << 8) | (u32(payload[6]) << 16) | (u32(payload[7]) << 24))
+		if n_elem <= 0 || gs <= 0 || n_elem % gs != 0 || gs % 2 != 0 {
+			return error('.espack nvfp4 invalid geometry n_elem=${n_elem} gs=${gs}')
+		}
+		n_groups := n_elem / gs
+		scales_bytes := n_groups * 4
+		packed_bytes := n_elem / 2
+		if payload.len != 8 + scales_bytes + packed_bytes {
+			return error('.espack nvfp4 payload size mismatch: got ${payload.len}, want ${8 + scales_bytes + packed_bytes}')
+		}
+		mut scales := []f32{len: n_groups}
+		for g := 0; g < n_groups; g++ {
+			off := 8 + g * 4
+			bits := u32(payload[off]) | (u32(payload[off + 1]) << 8) | (u32(payload[off + 2]) << 16) | (u32(payload[off + 3]) << 24)
+			scales[g] = math.f32_from_bits(bits)
+		}
+		blk := loader.PackedWeightBlock{
+			target_format: .nvfp4
+			group_size:    gs
+			num_elements:  n_elem
+			packed_bytes:  payload[8 + scales_bytes..8 + scales_bytes + packed_bytes].clone()
+			scales:        scales
+		}
+		deq := loader.decode_espack_nvfp4_to_f32(blk, false)!
+		re_blk := loader.encode_espack_f32_to_nvfp4(deq, gs, false)!
+		if re_blk.packed_bytes.len != blk.packed_bytes.len {
+			return error('.espack nvfp4 re-encode length mismatch')
+		}
+		return ' nvfp4_elems=${deq.len}'
+	}
+	if hdr.quant == .mxfp8_ue8m0 && payload.len >= 33 && payload.len % 33 == 0 {
+		n_blocks := payload.len / 33
+		n_vals := n_blocks * 32
+		blk := loader.convert_espack_mxfp8_block(payload[..n_vals], payload[n_vals..], 32)!
+		return ' mxfp8_blocks=${blk.scales.len}'
+	}
+	return ''
+}
+
 fn inspect_pack_file(path string) !bool {
 	low := path.to_lower()
 	if low.ends_with('.fitq') {
@@ -1072,7 +1146,6 @@ fn inspect_pack_file(path string) !bool {
 		if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
 			return error('GGUF minimal header re-encode mismatch for ${os.file_name(path)}')
 		}
-		verify_inspect_codec_sample(raw)!
 		println('[inspect] gguf=${os.file_name(path)} version=${mf.version} arch=${mf.arch} split=${mf.split_idx}/${mf.split_count} tensors=${mf.tensors.len}')
 		return true
 	}
@@ -1084,8 +1157,8 @@ fn inspect_pack_file(path string) !bool {
 		if re_hdr.crc32c != hdr.crc32c {
 			return error('.espack header re-encode CRC mismatch for ${os.file_name(path)}')
 		}
-		verify_inspect_codec_sample(raw)!
-		println('[inspect] espack=${os.file_name(path)} version=${hdr.version} arch=${hdr.arch} quant=${hdr.quant} tensors=${hdr.tensor_count} payload_bytes=${hdr.payload_bytes} crc32c=0x${hdr.crc32c:08x}')
+		extra := inspect_espack_payload(path, &hdr)!
+		println('[inspect] espack=${os.file_name(path)} version=${hdr.version} arch=${hdr.arch} quant=${hdr.quant} tensors=${hdr.tensor_count} payload_bytes=${hdr.payload_bytes}${extra} crc32c=0x${hdr.crc32c:08x}')
 		return true
 	}
 	return false
@@ -1144,7 +1217,6 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 			if re_mf.arch != mf.arch || re_mf.tensors.len != mf.tensors.len {
 				return error('GGUF minimal header re-encode mismatch for ${name}')
 			}
-			verify_inspect_codec_sample(raw)!
 			gguf_count++
 			gguf_parts << mf
 			println('[inspect] gguf=${name} version=${mf.version} arch=${mf.arch} split=${mf.split_idx}/${mf.split_count} tensors=${mf.tensors.len}')
@@ -1156,7 +1228,6 @@ fn run_inspect_mode(cfg &config.RuntimeConfig) ! {
 			if re_hdr.crc32c != hdr.crc32c {
 				return error('.espack header re-encode CRC mismatch for ${name}')
 			}
-			verify_inspect_codec_sample(raw)!
 			espack_count++
 			println('[inspect] espack=${name} version=${hdr.version} arch=${hdr.arch} quant=${hdr.quant} tensors=${hdr.tensor_count} payload_bytes=${hdr.payload_bytes} crc32c=0x${hdr.crc32c:08x}')
 		}
@@ -1301,7 +1372,7 @@ fn capture_activation_class(mut qm model.Qwen4ExpModel, mut tok tokenizer.BpeTok
 			poss << i32(i)
 		}
 		before := qm.steering.activation_capture_count()
-		res := qm.forward_step(model.ForwardBatch{
+		res := qm.forward_step(&model.ForwardBatch{
 			token_ids:      toks
 			positions:      poss
 			seq_lens:       [i32(ids.len)]

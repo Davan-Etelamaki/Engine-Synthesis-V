@@ -496,6 +496,63 @@ fn gpu_flux3_klein_forward_into(mut w GpuModelWeights, cfg &Flux3KleinConfig, mu
 		d_txt_bf16, txt_len, t_val, target_t_val, loras, false, d_out_target, d_nonfinite, stream)
 }
 
+struct GflFlux3ModeKeys {
+	txt_pfx  string
+	cond_pfx string
+	img_pfx  string
+	pag_lbl  string
+}
+
+struct GflFlux3SingleKeys {
+	pfx      string
+	tmod_lbl string
+	cmod_lbl string
+	imod_lbl string
+	q_keys   []string
+	k_keys   []string
+	v_keys   []string
+	qn_cands []string
+	kn_cands []string
+	qn_lbl   string
+	kn_lbl   string
+	pag_lbl  string
+}
+
+fn gfl_flux3_build_mode_keys(num_layers int) []GflFlux3ModeKeys {
+	mut out := []GflFlux3ModeKeys{cap: num_layers}
+	for li := 0; li < num_layers; li++ {
+		out << GflFlux3ModeKeys{
+			txt_pfx:  'txt_mode_blocks.${li}'
+			cond_pfx: 'mode_blocks.image_cond.${li}'
+			img_pfx:  'mode_blocks.image.${li}'
+			pag_lbl:  'flux3.mode.${li}.pag_id'
+		}
+	}
+	return out
+}
+
+fn gfl_flux3_build_single_keys(num_single_layers int) []GflFlux3SingleKeys {
+	mut out := []GflFlux3SingleKeys{cap: num_single_layers}
+	for si := 0; si < num_single_layers; si++ {
+		s_pfx := 'single_transformer_blocks.${si}'
+		out << GflFlux3SingleKeys{
+			pfx:      s_pfx
+			tmod_lbl: '${s_pfx}.tmod'
+			cmod_lbl: '${s_pfx}.cmod'
+			imod_lbl: '${s_pfx}.imod'
+			q_keys:   ['${s_pfx}.attn.to_q']
+			k_keys:   ['${s_pfx}.attn.to_k']
+			v_keys:   ['${s_pfx}.attn.to_v']
+			qn_cands: ['${s_pfx}.attn.norm_q.weight', '${s_pfx}.attn.q_norm.weight']
+			kn_cands: ['${s_pfx}.attn.norm_k.weight', '${s_pfx}.attn.k_norm.weight']
+			qn_lbl:   '${s_pfx}.q_norm'
+			kn_lbl:   '${s_pfx}.k_norm'
+			pag_lbl:  'flux3.single.${si}.pag_id'
+		}
+	}
+	return out
+}
+
 fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig, mut scratch FluxScratch, d_latent_bf16 voidptr, lat_h int, lat_w int, d_txt_bf16 voidptr, txt_len int, t_val f32, target_t_val f32, loras map[string][]GpuLoraAdapter, pag_perturb_mid bool, d_out_target voidptr, d_nonfinite &int, stream cuda.Stream) !GpuTensorBuf {
 	if cfg == unsafe { nil } || d_latent_bf16 == unsafe { nil } || d_txt_bf16 == unsafe { nil }
 		|| d_nonfinite == unsafe { nil } {
@@ -602,22 +659,24 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 	total_bytes := checked_mul_u64(u64(total_len), row_bytes)!
 	pag_mid_blk := (cfg.num_layers + cfg.num_single_layers) / 2
 
-	// Mode-specific 3-stream joint attention blocks.
+	// Mode-specific 3-stream joint attention blocks (prebuilt key tables outside hot loop).
+	mode_keys := gfl_flux3_build_mode_keys(cfg.num_layers)
 	for li := 0; li < cfg.num_layers; li++ {
-		tmod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, 'txt_mode_blocks.${li}',
+		mk := mode_keys[li]
+		tmod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, mk.txt_pfx,
 			d_txt, txt_len, d_vec, d_tmod, d_norm, d_jq, d_jk, d_jv, loras, stream)!
-		cmod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg,
-			'mode_blocks.image_cond.${li}', d_cond, cond_len, d_vec, d_cmod, d_norm,
+		cmod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, mk.cond_pfx,
+			d_cond, cond_len, d_vec, d_cmod, d_norm,
 			gfl_ptr_off(d_jq, txt_bytes), gfl_ptr_off(d_jk, txt_bytes),
 			gfl_ptr_off(d_jv, txt_bytes), loras, stream)!
-		imod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg,
-			'mode_blocks.image.${li}', d_img, img_len, d_vec, d_imod, d_norm,
+		imod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, mk.img_pfx,
+			d_img, img_len, d_vec, d_imod, d_norm,
 			gfl_ptr_off(d_jq, img_off_bytes), gfl_ptr_off(d_jk, img_off_bytes),
 			gfl_ptr_off(d_jv, img_off_bytes), loras, stream)!
 
 		if pag_perturb_mid && li == pag_mid_blk {
 			d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), 'flux3.mode.${li}.pag_id')!
+				cuda.cuda_memcpy_device_to_device, stream), mk.pag_lbl)!
 		} else {
 			mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
 				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
@@ -632,12 +691,12 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 			}
 		}
 
-		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, 'txt_mode_blocks.${li}', d_txt,
+		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, mk.txt_pfx, d_txt,
 			d_ja, txt_len, d_tmod, tmod_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!
-		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg,
-			'mode_blocks.image_cond.${li}', d_cond, gfl_ptr_off(d_ja, txt_bytes), cond_len,
+		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, mk.cond_pfx,
+			d_cond, gfl_ptr_off(d_ja, txt_bytes), cond_len,
 			d_cmod, cmod_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!
-		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, 'mode_blocks.image.${li}',
+		gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, mk.img_pfx,
 			d_img, gfl_ptr_off(d_ja, img_off_bytes), img_len, d_imod, imod_dim, d_norm, d_ff,
 			d_gate, d_up, loras, stream)!
 	}
@@ -662,22 +721,26 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 		&& ('single_stream_modulations.image.linear' in w.exl3_layers
 			|| gfl_find_dense(&w, ['single_stream_modulations.image.linear.weight',
 				'single_stream_modulations.image.linear']) != none)
+	single_keys := gfl_flux3_build_single_keys(cfg.num_single_layers)
+	ssm_txt_keys := ['single_stream_modulations.txt.linear']
+	ssm_cond_keys := ['single_stream_modulations.image_cond.linear']
+	ssm_img_keys := ['single_stream_modulations.image.linear']
+	st_dim := if has_tri_single_mod { gfl_layer_out_features(&w, ssm_txt_keys, 6 * h) } else { 0 }
+	sc_dim := if has_tri_single_mod { gfl_layer_out_features(&w, ssm_cond_keys, 6 * h) } else { 0 }
+	si_dim := if has_tri_single_mod { gfl_layer_out_features(&w, ssm_img_keys, 6 * h) } else { 0 }
+	if has_tri_single_mod && ((st_dim != 3 * h && st_dim != 6 * h) || (sc_dim != 3 * h && sc_dim != 6 * h)
+		|| (si_dim != 3 * h && si_dim != 6 * h)) {
+		return error('gpu_flux3_klein_forward: invalid single_stream_modulations dims (${st_dim},${sc_dim},${si_dim}) expected 3*h=${3 * h} or 6*h=${6 * h}')
+	}
 	for si := 0; si < cfg.num_single_layers; si++ {
-		s_pfx := 'single_transformer_blocks.${si}'
+		sk := single_keys[si]
 		if has_tri_single_mod {
-			st_dim := gfl_layer_out_features(&w, ['single_stream_modulations.txt.linear'], 6 * h)
-			sc_dim := gfl_layer_out_features(&w, ['single_stream_modulations.image_cond.linear'], 6 * h)
-			si_dim := gfl_layer_out_features(&w, ['single_stream_modulations.image.linear'], 6 * h)
-			if (st_dim != 3 * h && st_dim != 6 * h) || (sc_dim != 3 * h && sc_dim != 6 * h)
-				|| (si_dim != 3 * h && si_dim != 6 * h) {
-				return error('gpu_flux3_klein_forward: invalid single_stream_modulations dims (${st_dim},${sc_dim},${si_dim}) expected 3*h=${3 * h} or 6*h=${6 * h}')
-			}
-			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.txt.linear'],
-				d_vec, d_tmod, 1, h, st_dim, false, loras, '${s_pfx}.tmod', stream)!
-			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.image_cond.linear'],
-				d_vec, d_cmod, 1, h, sc_dim, false, loras, '${s_pfx}.cmod', stream)!
-			gfl_run_linear(mut w, mut scratch.arena, ['single_stream_modulations.image.linear'],
-				d_vec, d_imod, 1, h, si_dim, false, loras, '${s_pfx}.imod', stream)!
+			gfl_run_linear(mut w, mut scratch.arena, ssm_txt_keys,
+				d_vec, d_tmod, 1, h, st_dim, false, loras, sk.tmod_lbl, stream)!
+			gfl_run_linear(mut w, mut scratch.arena, ssm_cond_keys,
+				d_vec, d_cmod, 1, h, sc_dim, false, loras, sk.cmod_lbl, stream)!
+			gfl_run_linear(mut w, mut scratch.arena, ssm_img_keys,
+				d_vec, d_imod, 1, h, si_dim, false, loras, sk.imod_lbl, stream)!
 			adaln_modulate_bf16(d_joint, d_tmod, gfl_ptr_off(d_tmod, row_bytes), d_norm,
 				txt_len, h, cfg.eps, stream)!
 			adaln_modulate_bf16(gfl_ptr_off(d_joint, txt_bytes), d_cmod,
@@ -686,29 +749,25 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 			adaln_modulate_bf16(gfl_ptr_off(d_joint, img_off_bytes), d_imod,
 				gfl_ptr_off(d_imod, row_bytes), gfl_ptr_off(d_norm, img_off_bytes), img_len, h,
 				cfg.eps, stream)!
-			gfl_run_linear(mut w, mut scratch.arena, ['${s_pfx}.attn.to_q'], d_norm, d_jq,
-				total_len, h, h, false, loras, '${s_pfx}.attn.to_q', stream)!
-			gfl_run_linear(mut w, mut scratch.arena, ['${s_pfx}.attn.to_k'], d_norm, d_jk,
-				total_len, h, h, false, loras, '${s_pfx}.attn.to_k', stream)!
-			gfl_run_linear(mut w, mut scratch.arena, ['${s_pfx}.attn.to_v'], d_norm, d_jv,
-				total_len, h, h, false, loras, '${s_pfx}.attn.to_v', stream)!
-			qn_buf := gfl_require_dense(&w, ['${s_pfx}.attn.norm_q.weight',
-				'${s_pfx}.attn.q_norm.weight'],
-				'${s_pfx}.q_norm')!
-			kn_buf := gfl_require_dense(&w, ['${s_pfx}.attn.norm_k.weight',
-				'${s_pfx}.attn.k_norm.weight'],
-				'${s_pfx}.k_norm')!
+			gfl_run_linear(mut w, mut scratch.arena, sk.q_keys, d_norm, d_jq,
+				total_len, h, h, false, loras, sk.q_keys[0], stream)!
+			gfl_run_linear(mut w, mut scratch.arena, sk.k_keys, d_norm, d_jk,
+				total_len, h, h, false, loras, sk.k_keys[0], stream)!
+			gfl_run_linear(mut w, mut scratch.arena, sk.v_keys, d_norm, d_jv,
+				total_len, h, h, false, loras, sk.v_keys[0], stream)!
+			qn_buf := gfl_require_dense(&w, sk.qn_cands, sk.qn_lbl)!
+			kn_buf := gfl_require_dense(&w, sk.kn_cands, sk.kn_lbl)!
 			qn_ptr := gfl_tensor_as_bf16_pol(mut w, &qn_buf, w.allow_unscaled_fp8, u64(hd),
-				'${s_pfx}.q_norm', stream)!
+				sk.qn_lbl, stream)!
 			kn_ptr := gfl_tensor_as_bf16_pol(mut w, &kn_buf, w.allow_unscaled_fp8, u64(hd),
-				'${s_pfx}.k_norm', stream)!
+				sk.kn_lbl, stream)!
 			d2_check_rc(cuda.diff_rmsnorm_per_head_bf16(d_jq, qn_ptr, total_len, nh, hd,
-				cfg.eps, stream), '${s_pfx}.q_norm')!
+				cfg.eps, stream), sk.qn_lbl)!
 			d2_check_rc(cuda.diff_rmsnorm_per_head_bf16(d_jk, kn_ptr, total_len, nh, hd,
-				cfg.eps, stream), '${s_pfx}.k_norm')!
+				cfg.eps, stream), sk.kn_lbl)!
 			if pag_perturb_mid && (cfg.num_layers + si) == pag_mid_blk {
 				d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
-					cuda.cuda_memcpy_device_to_device, stream), 'flux3.single.${si}.pag_id')!
+					cuda.cuda_memcpy_device_to_device, stream), sk.pag_lbl)!
 			} else {
 				mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
 					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
@@ -722,20 +781,20 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 					return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
 				}
 			}
-			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx, d_joint, d_ja,
+			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, sk.pfx, d_joint, d_ja,
 				txt_len, d_tmod, st_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!
-			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx,
+			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, sk.pfx,
 				gfl_ptr_off(d_joint, txt_bytes), gfl_ptr_off(d_ja, txt_bytes), cond_len,
 				d_cmod, sc_dim, gfl_ptr_off(d_norm, txt_bytes), d_ff, d_gate, d_up, loras, stream)!
-			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx,
+			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, sk.pfx,
 				gfl_ptr_off(d_joint, img_off_bytes), gfl_ptr_off(d_ja, img_off_bytes), img_len,
 				d_imod, si_dim, gfl_ptr_off(d_norm, img_off_bytes), d_ff, d_gate, d_up, loras, stream)!
 		} else {
-			smod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, s_pfx, d_joint,
+			smod_dim := gfl_flux3_proj_qkv(mut w, mut scratch.arena, cfg, sk.pfx, d_joint,
 				total_len, d_vec, d_tmod, d_norm, d_jq, d_jk, d_jv, loras, stream)!
 			if pag_perturb_mid && (cfg.num_layers + si) == pag_mid_blk {
 				d2_check_rc(cuda.memcpy_async(d_ja, d_jv, total_bytes,
-					cuda.cuda_memcpy_device_to_device, stream), 'flux3.single.${si}.pag_id')!
+					cuda.cuda_memcpy_device_to_device, stream), sk.pag_lbl)!
 			} else {
 				mrope_4d_interleaved_bf16(d_jq, unsafe { &int(d_pos) }, total_len, nh, hd,
 					cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
@@ -749,7 +808,7 @@ fn gpu_flux3_klein_forward_into_ex(mut w GpuModelWeights, cfg &Flux3KleinConfig,
 					return error('gpu_flux3_klein_forward: single block ${si} SDPA failed rc=${rc_sdpa}')
 				}
 			}
-			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, s_pfx, d_joint, d_ja,
+			gfl_flux3_finish_stream(mut w, mut scratch.arena, cfg, sk.pfx, d_joint, d_ja,
 				total_len, d_tmod, smod_dim, d_norm, d_ff, d_gate, d_up, loras, stream)!
 		}
 	}
@@ -1022,12 +1081,16 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		gfl_run_linear(mut w, mut scope, ['${pfx}.txt_attn.qkv'], d_norm, d_qkv_buf, bsz * txt_len,
 			h, 3 * h, true, loras, '${pfx}.txt_attn.qkv', stream)!
 		qkv_txt_bytes := checked_mul_u64(txt_bytes, u64(3))!
+		lbl_txt_qkv := '${pfx}.txt_qkv'
+		lbl_kv0_sq := '${pfx}.kv0_save_q'
+		lbl_kv0_sk := '${pfx}.kv0_save_k'
+		lbl_kv0_sv := '${pfx}.kv0_save_v'
 		for b := 0; b < bsz; b++ {
 			jq_b := gfl_ptr_off(d_jq, u64(b) * total_bytes)
 			jk_b := gfl_ptr_off(d_jk, u64(b) * total_bytes)
 			jv_b := gfl_ptr_off(d_jv, u64(b) * total_bytes)
 			gfl_split_qkv_d2d(gfl_ptr_off(d_qkv_buf, u64(b) * qkv_txt_bytes), jq_b, jk_b, jv_b,
-				txt_len, h, stream, '${pfx}.txt_qkv')!
+				txt_len, h, stream, lbl_txt_qkv)!
 			if cuda.diff_rmsnorm_per_head_bf16(jq_b, tqn, txt_len, nh, hd, cfg.norm_eps, stream) != 0
 				|| cuda.diff_rmsnorm_per_head_bf16(jk_b, tkn, txt_len, nh, hd, cfg.norm_eps, stream) != 0 {
 				return error('gpu_flux_forward: ${pfx} txt QK-RMSNorm failed')
@@ -1043,11 +1106,11 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 				}
 				if c != unsafe { nil } && c.valid && c.d_tq0 != unsafe { nil } {
 					d2_check_rc(cuda.memcpy_async(c.d_tq0, jq_b, txt_bytes,
-						cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_save_q')!
+						cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_sq)!
 					d2_check_rc(cuda.memcpy_async(c.d_tk0, jk_b, txt_bytes,
-						cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_save_k')!
+						cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_sk)!
 					d2_check_rc(cuda.memcpy_async(c.d_tv0, jv_b, txt_bytes,
-						cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_save_v')!
+						cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_sv)!
 					c.kv0_valid = true
 					c.kv0_t_bits = t_bits
 					c.kv0_g_bits = g_bits
@@ -1059,6 +1122,9 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 			}
 		}
 	} else {
+		lbl_kv0_lq := '${pfx}.kv0_load_q'
+		lbl_kv0_lk := '${pfx}.kv0_load_k'
+		lbl_kv0_lv := '${pfx}.kv0_load_v'
 		for b := 0; b < bsz; b++ {
 			mut c := if b == 0 {
 				unsafe { &GpuFluxTextKvCache(kv0_b0) }
@@ -1069,11 +1135,11 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 			jk_b := gfl_ptr_off(d_jk, u64(b) * total_bytes)
 			jv_b := gfl_ptr_off(d_jv, u64(b) * total_bytes)
 			d2_check_rc(cuda.memcpy_async(jq_b, c.d_tq0, txt_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_load_q')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_lq)!
 			d2_check_rc(cuda.memcpy_async(jk_b, c.d_tk0, txt_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_load_k')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_lk)!
 			d2_check_rc(cuda.memcpy_async(jv_b, c.d_tv0, txt_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.kv0_load_v')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_kv0_lv)!
 			c.kv0_hits++
 		}
 	}
@@ -1088,12 +1154,13 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 	gfl_run_linear(mut w, mut scope, ['${pfx}.img_attn.qkv'], d_norm, d_qkv_buf, bsz * img_len, h,
 		3 * h, true, loras, '${pfx}.img_attn.qkv', stream)!
 	qkv_img_bytes := checked_mul_u64(img_bytes, u64(3))!
+	lbl_img_qkv := '${pfx}.img_qkv'
 	for b := 0; b < bsz; b++ {
 		iq_b := gfl_ptr_off(d_jq, u64(b) * total_bytes + txt_bytes)
 		ik_b := gfl_ptr_off(d_jk, u64(b) * total_bytes + txt_bytes)
 		iv_b := gfl_ptr_off(d_jv, u64(b) * total_bytes + txt_bytes)
 		gfl_split_qkv_d2d(gfl_ptr_off(d_qkv_buf, u64(b) * qkv_img_bytes), iq_b, ik_b, iv_b,
-			img_len, h, stream, '${pfx}.img_qkv')!
+			img_len, h, stream, lbl_img_qkv)!
 		if cuda.diff_rmsnorm_per_head_bf16(iq_b, iqn, img_len, nh, hd, cfg.norm_eps, stream) != 0
 			|| cuda.diff_rmsnorm_per_head_bf16(ik_b, ikn, img_len, nh, hd, cfg.norm_eps, stream) != 0 {
 			return error('gpu_flux_forward: ${pfx} img QK-RMSNorm failed')
@@ -1101,6 +1168,7 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 	}
 
 	// 3D interleaved RoPE + bidirectional joint SDPA (or identity perturbation when PAG active).
+	lbl_pag_id := '${pfx}.pag_id'
 	for b := 0; b < bsz; b++ {
 		jq_b := gfl_ptr_off(d_jq, u64(b) * total_bytes)
 		jk_b := gfl_ptr_off(d_jk, u64(b) * total_bytes)
@@ -1108,7 +1176,7 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		ja_b := gfl_ptr_off(d_ja, u64(b) * total_bytes)
 		if pag_perturb {
 			d2_check_rc(cuda.memcpy_async(ja_b, jv_b, total_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.pag_id')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_pag_id)!
 		} else {
 			mrope_3d_interleaved_bf16(jq_b, unsafe { &int(d_pos) }, total, nh, hd,
 				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],
@@ -1136,10 +1204,12 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		gated_residual_bf16(d_img, d_norm, gfl_ptr_off(d_imod, row_bytes * 2), d_img, img_len,
 			h, stream)!
 	} else {
+		lbl_gather_ta := '${pfx}.gather_ta'
+		lbl_gather_ia := '${pfx}.gather_ia'
 		for b := 0; b < bsz; b++ {
 			d2_check_rc(cuda.memcpy_async(gfl_ptr_off(d_jq, u64(b) * txt_bytes),
 				gfl_ptr_off(d_ja, u64(b) * total_bytes), txt_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.gather_ta')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_gather_ta)!
 		}
 		gfl_run_linear(mut w, mut scope, ['${pfx}.txt_attn.proj', '${hf_pfx}.attn.to_add_out'],
 			d_jq, d_norm, bsz * txt_len, h, h, true, loras, '${pfx}.txt_attn.proj', stream)!
@@ -1152,7 +1222,7 @@ fn gfl_flux_run_double_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		for b := 0; b < bsz; b++ {
 			d2_check_rc(cuda.memcpy_async(gfl_ptr_off(d_jq, u64(b) * img_bytes),
 				gfl_ptr_off(d_ja, u64(b) * total_bytes + txt_bytes), img_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.gather_ia')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_gather_ia)!
 		}
 		gfl_run_linear(mut w, mut scope, ['${pfx}.img_attn.proj', '${hf_pfx}.attn.to_out.0'],
 			d_jq, d_norm, bsz * img_len, h, h, true, loras, '${pfx}.img_attn.proj', stream)!
@@ -1261,6 +1331,7 @@ fn gfl_flux_run_single_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		|| cuda.diff_rmsnorm_per_head_bf16(d_jk, kn, rows, nh, hd, cfg.norm_eps, stream) != 0 {
 		return error('gpu_flux_forward: ${pfx} QK-RMSNorm failed')
 	}
+	lbl_single_pag_id := '${pfx}.pag_id'
 	for b := 0; b < bsz; b++ {
 		jq_b := gfl_ptr_off(d_jq, u64(b) * total_bytes)
 		jk_b := gfl_ptr_off(d_jk, u64(b) * total_bytes)
@@ -1268,7 +1339,7 @@ fn gfl_flux_run_single_block_b(mut w GpuModelWeights, mut scope GpuBufScope, cfg
 		ja_b := gfl_ptr_off(d_ja, u64(b) * total_bytes)
 		if pag_perturb {
 			d2_check_rc(cuda.memcpy_async(ja_b, jv_b, total_bytes,
-				cuda.cuda_memcpy_device_to_device, stream), '${pfx}.pag_id')!
+				cuda.cuda_memcpy_device_to_device, stream), lbl_single_pag_id)!
 		} else {
 			mrope_3d_interleaved_bf16(jq_b, unsafe { &int(d_pos) }, total_len, nh, hd,
 				cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2],

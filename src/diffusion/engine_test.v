@@ -352,7 +352,7 @@ fn test_stateless_preprocess_generate_edit_and_zero_disk_writes() {
 	assert prev.channels == 3
 
 	// Generate RGBA transparent PNG via canonical workflow plan.
-	gen_res := eng.generate(ImageGenRequest{
+	gen_res := eng.generate(&ImageGenRequest{
 		model:                  'qwen21_mem'
 		prompt:                 'minimal test emblem'
 		width:                  64
@@ -400,7 +400,7 @@ fn test_stateless_preprocess_generate_edit_and_zero_disk_writes() {
 	assert decoded_edit.width == 64 && decoded_edit.height == 64
 
 	// Default-DENY: transparent background on SDXL must fail.
-	if _ := eng.generate(ImageGenRequest{
+	if _ := eng.generate(&ImageGenRequest{
 		model:      'sdxl_mem'
 		prompt:     'fail rgba'
 		width:      64
@@ -412,7 +412,7 @@ fn test_stateless_preprocess_generate_edit_and_zero_disk_writes() {
 	}
 
 	// Default-DENY: unknown model without weights/backend must fail.
-	if _ := eng.generate(ImageGenRequest{
+	if _ := eng.generate(&ImageGenRequest{
 		model:  'missing_weights_model'
 		prompt: 'fail'
 		width:  64
@@ -556,35 +556,35 @@ fn test_gpu_lora_cache_eviction_and_idempotent_unload() {
 
 	// Verify LRU budget eviction across both GPU LoRA and ControlNet caches
 	// using zero-pointer metadata-only entries (safe on CPU without CUDA).
-	eng.gpu_lora_cache['l1'] = GpuModelWeights{
+	eng.gpu_lora_cache['l1'] = &GpuModelWeights{
 		total_vram_bytes: 100
 	}
 	eng.lora_lru['l1'] = CachedAssetMeta{
 		size_bytes: 100
 		seq:        1
 	}
-	eng.gpu_lora_cache['l2'] = GpuModelWeights{
+	eng.gpu_lora_cache['l2'] = &GpuModelWeights{
 		total_vram_bytes: 100
 	}
 	eng.lora_lru['l2'] = CachedAssetMeta{
 		size_bytes: 100
 		seq:        2
 	}
-	eng.gpu_lora_cache['l3'] = GpuModelWeights{
+	eng.gpu_lora_cache['l3'] = &GpuModelWeights{
 		total_vram_bytes: 100
 	}
 	eng.lora_lru['l3'] = CachedAssetMeta{
 		size_bytes: 100
 		seq:        3
 	}
-	eng.gpu_controlnet_cache['c1'] = GpuModelWeights{
+	eng.gpu_controlnet_cache['c1'] = &GpuModelWeights{
 		total_vram_bytes: 150
 	}
 	eng.controlnet_lru['c1'] = CachedAssetMeta{
 		size_bytes: 150
 		seq:        1
 	}
-	eng.gpu_controlnet_cache['c2'] = GpuModelWeights{
+	eng.gpu_controlnet_cache['c2'] = &GpuModelWeights{
 		total_vram_bytes: 150
 	}
 	eng.controlnet_lru['c2'] = CachedAssetMeta{
@@ -664,7 +664,7 @@ fn test_engine_set_callbacks_and_evict_adapter() {
 	eng.set_callbacks(eng_cb_cancel, eng_cb_progress)
 
 	// Normal generation fires active then terminal progress callbacks.
-	ok_res := eng.generate(ImageGenRequest{
+	ok_res := eng.generate(&ImageGenRequest{
 		model:  'sdxl_cb'
 		prompt: 'mountain lake'
 		width:  64
@@ -682,7 +682,7 @@ fn test_engine_set_callbacks_and_evict_adapter() {
 	st.cancel_now = true
 	st.events = []string{}
 	mut cancelled := false
-	_ = eng.generate(ImageGenRequest{
+	_ = eng.generate(&ImageGenRequest{
 		model:  'sdxl_cb'
 		prompt: 'cancel me'
 		width:  64
@@ -699,7 +699,7 @@ fn test_engine_set_callbacks_and_evict_adapter() {
 	// Clearing callbacks restores uninterrupted generation with zero further events.
 	st.events = []string{}
 	eng.set_callbacks(unsafe { nil }, unsafe { nil })
-	after_clear := eng.generate(ImageGenRequest{
+	after_clear := eng.generate(&ImageGenRequest{
 		model:  'sdxl_cb'
 		prompt: 'cleared'
 		width:  64
@@ -712,21 +712,21 @@ fn test_engine_set_callbacks_and_evict_adapter() {
 
 	// evict_adapter clears LoRA (with + without .safetensors), bumps lora_epoch,
 	// clears ControlNet, removes embeddings, and ignores blank/unknown kinds safely.
-	eng.gpu_lora_cache['style_a'] = GpuModelWeights{
+	eng.gpu_lora_cache['style_a'] = &GpuModelWeights{
 		total_vram_bytes: 64
 	}
 	eng.lora_lru['style_a'] = CachedAssetMeta{
 		size_bytes: 64
 		seq:        1
 	}
-	eng.gpu_lora_cache['style_b.safetensors'] = GpuModelWeights{
+	eng.gpu_lora_cache['style_b.safetensors'] = &GpuModelWeights{
 		total_vram_bytes: 64
 	}
 	eng.lora_lru['style_b.safetensors'] = CachedAssetMeta{
 		size_bytes: 64
 		seq:        2
 	}
-	eng.gpu_controlnet_cache['cn_depth'] = GpuModelWeights{
+	eng.gpu_controlnet_cache['cn_depth'] = &GpuModelWeights{
 		total_vram_bytes: 128
 	}
 	eng.controlnet_lru['cn_depth'] = CachedAssetMeta{
@@ -772,15 +772,17 @@ fn make_test_gpu_weights_by_value(ws_bytes u64, vram_bytes u64) GpuModelWeights 
 
 fn make_test_qwen_rt_by_value(model_dir string) GpuQwenImageRuntime {
 	return GpuQwenImageRuntime{
-		arch:      .qwen_image_21
-		model_dir: model_dir
+		arch:        .qwen_image_21
+		model_dir:   model_dir
+		dit_weights: &GpuModelWeights{}
 	}
 }
 
 fn make_test_multi_rt_by_value(model_path string) GpuMultiArchRuntime {
 	return GpuMultiArchRuntime{
-		arch:       .flux3_klein
-		model_path: model_path
+		arch:             .flux3_klein
+		model_path:       model_path
+		backbone_weights: &GpuModelWeights{}
 	}
 }
 
@@ -798,13 +800,9 @@ fn test_engine_active_gpu_pointer_ownership_no_copy_loss() {
 		...gw_val
 	}
 	qw_val := make_test_qwen_rt_by_value('/tmp/qwen_ptr_test')
-	eng.active_qwen_rt = &GpuQwenImageRuntime{
-		...qw_val
-	}
+	eng.active_qwen_rt = &GpuQwenImageRuntime{ ...qw_val }
 	mr_val := make_test_multi_rt_by_value('/tmp/multi_ptr_test')
-	eng.active_multi_rt = &GpuMultiArchRuntime{
-		...mr_val
-	}
+	eng.active_multi_rt = &GpuMultiArchRuntime{ ...mr_val }
 
 	gw_ptr0 := voidptr(eng.active_gpu_weights)
 	qw_ptr0 := voidptr(eng.active_qwen_rt)
@@ -970,7 +968,7 @@ fn test_engine_prompt_schedule_cpu_step_switching() {
 	eng.register_pipeline_components('sched_m', .qwen_image_21, te, TinyTestBackbone{
 		kind: .qwen_image_21
 	}, TinyTestVae{})!
-	static_res := eng.generate(ImageGenRequest{
+	static_res := eng.generate(&ImageGenRequest{
 		model:     'sched_m'
 		prompt:    'short'
 		width:     64
@@ -981,7 +979,7 @@ fn test_engine_prompt_schedule_cpu_step_switching() {
 		sampler:   .euler
 		scheduler: .flow_match
 	})!
-	sched_res := eng.generate(ImageGenRequest{
+	sched_res := eng.generate(&ImageGenRequest{
 		model:     'sched_m'
 		prompt:    '[short:much longer prompt:2]'
 		width:     64
@@ -1110,12 +1108,12 @@ fn test_engine_edit_honors_target_dims_512_to_1024() {
 				got_ctrl[0] = 0
 				got_ctrl[1] = 0
 			}
-			out := []u8{len: st.width * st.height * 3, init: 90}
+			out := []u8{len: st.width * st.height * 3, init: u8(((u32(index) * u32(0x9e3779b1)) >> 16) ^ (u32(index) * u32(0x45d9f3b)))}
 			return encode_image(out, st.width, st.height, 3, plan.output_format,
 				plan.output_compression, seed)
 		}
 	})!
-	init_rgb := []u8{len: 512 * 512 * 3, init: 100}
+	init_rgb := []u8{len: 512 * 512 * 3, init: u8(((u32(index) * u32(0x9e3779b1)) >> 16) ^ (u32(index) * u32(0x45d9f3b)))}
 	init_png := encode_image(init_rgb, 512, 512, 3, .png, 100, 1)!
 	init_b64 := base64.encode(init_png.data)
 	// Small centered mask so inpaint_full_res activates cropping below 1024x1024.
@@ -1247,7 +1245,7 @@ fn test_engine_single_feather_contract_and_gen_fn_guards() {
 	eng2.register_pipeline_components('comp_guard', .sd15, TinyTestTE{}, TinyTestBackbone{
 		kind: .sd15
 	}, TinyTestVae{})!
-	if _ := eng2.generate(ImageGenRequest{
+	if _ := eng2.generate(&ImageGenRequest{
 		model:     'comp_guard'
 		prompt:    'bad clip_skip'
 		width:     16
@@ -1258,7 +1256,7 @@ fn test_engine_single_feather_contract_and_gen_fn_guards() {
 	}) {
 		assert false, 'unsupported clip_skip=2 must fail loudly'
 	}
-	if _ := eng2.generate(ImageGenRequest{
+	if _ := eng2.generate(&ImageGenRequest{
 		model:         'comp_guard'
 		prompt:        'bad pag'
 		width:         16

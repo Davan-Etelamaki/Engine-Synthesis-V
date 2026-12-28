@@ -314,7 +314,12 @@ __global__ __launch_bounds__(BLOCK_THREADS, (R_TILE == 2 || R_TILE == 4) ? 3 : 2
                     int4 tail_wv = (g + 8 < g_end) ? __ldcs(w16 + ((g + 8) << 3) + glane) : make_int4(0, 0, 0, 0);
                     acc_g(g, wv0);
                     acc_g(g + 4, wv1);
-                    if (g + 8 < g_end) { acc_g(g + 8, tail_wv); g += 12; } else { g += 8; }
+                    if (g + 8 < g_end) {
+                        acc_g(g + 8, tail_wv);
+                        g += 12;
+                    } else {
+                        g += 8;
+                    }
                 } else if (has_pre0) {
                     acc_g(g, pre_wv0);
                     g += 4;
@@ -364,9 +369,22 @@ __global__ __launch_bounds__(BLOCK_THREADS, (R_TILE == 2 || R_TILE == 4) ? 3 : 2
     gr_pdl_trigger();
     }
 #else
-    (void)streams_f32; (void)sublayer_out_f16; (void)prev_post_f32; (void)next_hc_norm_w;
-    (void)down_i8; (void)down_sc; (void)inject_i8; (void)inject_sc; (void)inject_f16;
-    (void)rms_eps; (void)rows; (void)hidden_dim; (void)hc_mult; (void)lowrank; (void)total_m; (void)bufs;
+    (void)streams_f32;
+    (void)sublayer_out_f16;
+    (void)prev_post_f32;
+    (void)next_hc_norm_w;
+    (void)down_i8;
+    (void)down_sc;
+    (void)inject_i8;
+    (void)inject_sc;
+    (void)inject_f16;
+    (void)rms_eps;
+    (void)rows;
+    (void)hidden_dim;
+    (void)hc_mult;
+    (void)lowrank;
+    (void)total_m;
+    (void)bufs;
 #endif
 }
 
@@ -540,7 +558,12 @@ __global__ __launch_bounds__(128, 4) void gr_norm_down_splitk_r1_int8_kernel(
                     int4 tail_wv = (g + 8 < g_end) ? __ldcs(w16 + ((g + 8) << 3) + glane) : make_int4(0, 0, 0, 0);
                     acc_g(g, wv0);
                     acc_g(g + 4, wv1);
-                    if (g + 8 < g_end) { acc_g(g + 8, tail_wv); g += 12; } else { g += 8; }
+                    if (g + 8 < g_end) {
+                        acc_g(g + 8, tail_wv);
+                        g += 12;
+                    } else {
+                        g += 8;
+                    }
                 } else if (has_pre0) {
                     acc_g(g, pre_wv0);
                     g += 4;

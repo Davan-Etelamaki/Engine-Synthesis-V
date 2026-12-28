@@ -467,7 +467,8 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 			defer {
 				for _, fd in fds {
 					if fd >= 0 {
-						C.posix_fadvise(fd, 0, 0, preload_fadv_dontneed)
+						// Avoid POSIX_FADV_DONTNEED on shared model files so concurrent
+						// live prod processes do not lose hot page-cache entries during warm-swap.
 						C.close(fd)
 					}
 				}
@@ -483,7 +484,6 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 					if fd < 0 {
 						err_msg = 'open failed for ${ch.shard_path}'
 					} else {
-						C.posix_fadvise(fd, 0, 0, preload_fadv_noreuse)
 						fds[ch.shard_path] = fd
 					}
 				}
@@ -506,10 +506,6 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 							pack_preload_chunk(raw_buf.data, ch, unsafe { &u8(slabs_ref[slab_idx]) })
 						}
 					}
-					fadv_start := ch.file_start & ~(preload_page_size - 1)
-					fadv_end := align_up(ch.file_start + ch.file_len, preload_page_size)
-					fadv_len := if fadv_end > fadv_start { fadv_end - fadv_start } else { u64(0) }
-					C.posix_fadvise(fd, i64(fadv_start), i64(fadv_len), preload_fadv_dontneed)
 				}
 				done_ch <- PreloadDoneMsg{
 					slab_idx:  slab_idx

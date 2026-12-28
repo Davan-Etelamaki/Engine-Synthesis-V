@@ -140,12 +140,18 @@ static void test_wy_prewarm_and_dv_splits() {
     std::vector<half> h_cs_q(B * H_V * D_K * CONV_S), h_cs_k(B * H_V * N_HH * D_K * CONV_S);
     std::vector<half> h_cs_v(B * H_V * N_HH * D_V * CONV_S);
     std::vector<float> h_ssm(B * H_V * D_V * D_K);
-    fill_rand_f16(h_q, rng); fill_rand_f16(h_k, rng); fill_rand_f16(h_v, rng);
+    fill_rand_f16(h_q, rng);
+    fill_rand_f16(h_k, rng);
+    fill_rand_f16(h_v, rng);
     fill_rand_f16(h_beta, rng, -1.0f, 1.0f); fill_rand_f16(h_decay, rng, -1.5f, 0.5f);
-    fill_rand_f16(h_gate, rng); fill_rand_f16(h_cw_q, rng); fill_rand_f16(h_cw_k, rng);
+    fill_rand_f16(h_gate, rng);
+    fill_rand_f16(h_cw_q, rng);
+    fill_rand_f16(h_cw_k, rng);
     fill_rand_f16(h_cw_v, rng); fill_rand_f16(h_onorm, rng, 0.5f, 1.5f);
     fill_rand_f32(h_alog, rng, -1.0f, 0.2f); fill_rand_f32(h_dt, rng, -0.5f, 0.5f);
-    fill_rand_f16(h_cs_q, rng); fill_rand_f16(h_cs_k, rng); fill_rand_f16(h_cs_v, rng);
+    fill_rand_f16(h_cs_q, rng);
+    fill_rand_f16(h_cs_k, rng);
+    fill_rand_f16(h_cs_v, rng);
     fill_rand_f32(h_ssm, rng, -0.25f, 0.25f);
 
     std::vector<float> ref_out(B * H_V * D_V, 0.0f);
@@ -168,11 +174,21 @@ static void test_wy_prewarm_and_dv_splits() {
     GuardedBuf<half> d_onorm(h_onorm.size()), d_out(B * H_V * D_V);
     GuardedBuf<float> d_alog(h_alog.size()), d_dt(h_dt.size()), d_ssm(h_ssm.size());
     GuardedBuf<half> d_csq(h_cs_q.size()), d_csk(h_cs_k.size()), d_csv(h_cs_v.size());
-    d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
-    d_beta.upload(h_beta); d_decay.upload(h_decay); d_gate.upload(h_gate);
-    d_cwq.upload(h_cw_q); d_cwk.upload(h_cw_k); d_cwv.upload(h_cw_v); d_onorm.upload(h_onorm);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_v.upload(h_v);
+    d_beta.upload(h_beta);
+    d_decay.upload(h_decay);
+    d_gate.upload(h_gate);
+    d_cwq.upload(h_cw_q);
+    d_cwk.upload(h_cw_k);
+    d_cwv.upload(h_cw_v);
+    d_onorm.upload(h_onorm);
     d_alog.upload(h_alog); d_dt.upload(h_dt);
-    d_csq.upload(h_cs_q); d_csk.upload(h_cs_k); d_csv.upload(h_cs_v); d_ssm.upload(h_ssm);
+    d_csq.upload(h_cs_q);
+    d_csk.upload(h_cs_k);
+    d_csv.upload(h_cs_v);
+    d_ssm.upload(h_ssm);
     d_out.poison_and_verify();
 
     ES_CHECK(es_nc_gdp_step_f16(
@@ -237,9 +253,13 @@ static void test_verify_dpos_batched() {
     std::vector<half> h_cw_q(H_V * D_K * CONV_K), h_cw_k(H_V * N_HH * D_K * CONV_K);
     std::vector<half> h_cw_v(H_V * N_HH * D_V * CONV_K), h_onorm(H_V * D_V);
     std::vector<float> h_alog(H_V), h_dt(H_V);
-    fill_rand_f16(h_q, rng); fill_rand_f16(h_k, rng); fill_rand_f16(h_v, rng);
+    fill_rand_f16(h_q, rng);
+    fill_rand_f16(h_k, rng);
+    fill_rand_f16(h_v, rng);
     fill_rand_f16(h_beta, rng, -1.0f, 1.0f); fill_rand_f16(h_decay, rng, -1.0f, 0.5f);
-    fill_rand_f16(h_gate, rng); fill_rand_f16(h_cw_q, rng); fill_rand_f16(h_cw_k, rng);
+    fill_rand_f16(h_gate, rng);
+    fill_rand_f16(h_cw_q, rng);
+    fill_rand_f16(h_cw_k, rng);
     fill_rand_f16(h_cw_v, rng); fill_rand_f16(h_onorm, rng, 0.5f, 1.5f);
     fill_rand_f32(h_alog, rng, -1.0f, 0.2f); fill_rand_f32(h_dt, rng, -0.5f, 0.5f);
 
@@ -264,11 +284,19 @@ static void test_verify_dpos_batched() {
         ref_ck[s].resize(H_V * N_HH * D_K * CONV_S);
         ref_cv[s].resize(H_V * N_HH * D_V * CONV_S);
         std::vector<float> tmp_s(H_V * D_V * D_K);
-        fill_rand_f16(ref_cq[s], rng); fill_rand_f16(ref_ck[s], rng); fill_rand_f16(ref_cv[s], rng);
+        fill_rand_f16(ref_cq[s], rng);
+        fill_rand_f16(ref_ck[s], rng);
+        fill_rand_f16(ref_cv[s], rng);
         fill_rand_f32(tmp_s, rng, -0.25f, 0.25f);
         ref_ss[s].assign(tmp_s.begin(), tmp_s.end());
-        cq[s]->upload(ref_cq[s]); ck[s]->upload(ref_ck[s]); cv[s]->upload(ref_cv[s]); ss[s]->upload(tmp_s);
-        p_cq[s] = cq[s]->ptr(); p_ck[s] = ck[s]->ptr(); p_cv[s] = cv[s]->ptr(); p_ss[s] = ss[s]->ptr();
+        cq[s]->upload(ref_cq[s]);
+        ck[s]->upload(ref_ck[s]);
+        cv[s]->upload(ref_cv[s]);
+        ss[s]->upload(tmp_s);
+        p_cq[s] = cq[s]->ptr();
+        p_ck[s] = ck[s]->ptr();
+        p_cv[s] = cv[s]->ptr();
+        p_ss[s] = ss[s]->ptr();
     }
     ss[2]->poison_and_verify(7);
 
@@ -296,10 +324,19 @@ static void test_verify_dpos_batched() {
     GuardedBuf<half> d_onorm(h_onorm.size()), d_out(rows * H_V * D_V);
     GuardedBuf<float> d_alog(h_alog.size()), d_dt(h_dt.size());
     GuardedBuf<int32_t> d_sids(h_sids.size());
-    d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
-    d_beta.upload(h_beta); d_decay.upload(h_decay); d_gate.upload(h_gate);
-    d_cwq.upload(h_cw_q); d_cwk.upload(h_cw_k); d_cwv.upload(h_cw_v); d_onorm.upload(h_onorm);
-    d_alog.upload(h_alog); d_dt.upload(h_dt); d_sids.upload(h_sids);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_v.upload(h_v);
+    d_beta.upload(h_beta);
+    d_decay.upload(h_decay);
+    d_gate.upload(h_gate);
+    d_cwq.upload(h_cw_q);
+    d_cwk.upload(h_cw_k);
+    d_cwv.upload(h_cw_v);
+    d_onorm.upload(h_onorm);
+    d_alog.upload(h_alog);
+    d_dt.upload(h_dt);
+    d_sids.upload(h_sids);
     d_out.poison_and_verify(3);
 
     void **d_cq_p = nullptr, **d_ck_p = nullptr, **d_cv_p = nullptr, **d_ss_p = nullptr;
@@ -387,8 +424,14 @@ static void test_verify_dpos_batched() {
     law33::report_roofline("gdp_verify_dpos_batched_4x4", ok, max_out, max_ckpt, rm,
                            "blockIdx_y_dv_splits8", g_fails);
 
-    cudaFree(d_cq_p); cudaFree(d_ck_p); cudaFree(d_cv_p); cudaFree(d_ss_p);
-    cudaFree(d_vcq_p); cudaFree(d_vck_p); cudaFree(d_vcv_p); cudaFree(d_vss_p);
+    cudaFree(d_cq_p);
+    cudaFree(d_ck_p);
+    cudaFree(d_cv_p);
+    cudaFree(d_ss_p);
+    cudaFree(d_vcq_p);
+    cudaFree(d_vck_p);
+    cudaFree(d_vcv_p);
+    cudaFree(d_vss_p);
     CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
@@ -442,7 +485,10 @@ static void test_unwrite_rank3m() {
     GuardedBuf<float> d_s(s_final.size()), d_u(u_log.size()), d_k(k_log.size());
     GuardedBuf<float> d_g(gamma_log.size()), d_ckpt(s0.size());
     GuardedBuf<int32_t> d_fb(B * H_V);
-    d_s.upload(s_final); d_u.upload(u_log); d_k.upload(k_log); d_g.upload(gamma_log);
+    d_s.upload(s_final);
+    d_u.upload(u_log);
+    d_k.upload(k_log);
+    d_g.upload(gamma_log);
     d_ckpt.upload(s0); d_fb.poison_and_verify(1);
 
     // Invalid-arg guards
@@ -485,7 +531,9 @@ static void test_unwrite_rank3m() {
             }
         }
     }
-    d_s.upload(s_final); d_u.upload(u_sab); d_g.upload(gamma_log);
+    d_s.upload(s_final);
+    d_u.upload(u_sab);
+    d_g.upload(gamma_log);
     ES_CHECK(es_nc_gdp_unwrite_rank3m_f32(
         d_s.ptr(), d_u.cptr(), d_k.cptr(), d_g.cptr(), nullptr, d_fb.ptr(),
         B, M, H_V, D_K, D_V, 0.0f, stream));
@@ -600,8 +648,13 @@ static void test_tree_wy_verify() {
     GuardedBuf<int32_t> d_par(N);
     GuardedBuf<half> d_out(B * N * H_V * D_V);
     GuardedBuf<float> d_states(ref_st.size());
-    d_q.upload(q_n); d_k.upload(k_n); d_v.upload(v_in); d_beta.upload(beta_in);
-    d_g.upload(g_step); d_ssm.upload(ssm_in); d_par.upload(parent_tree);
+    d_q.upload(q_n);
+    d_k.upload(k_n);
+    d_v.upload(v_in);
+    d_beta.upload(beta_in);
+    d_g.upload(g_step);
+    d_ssm.upload(ssm_in);
+    d_par.upload(parent_tree);
     d_out.poison_and_verify(4); d_states.poison_and_verify(5);
 
     const bool bad_ok =

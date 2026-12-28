@@ -430,7 +430,10 @@ fn backend_runtime_present(b ComputeBackend) bool {
 }
 
 fn cpu_flag_present(flag string) bool {
-	txt := os.read_file('/proc/cpuinfo') or { return false }
+	txt := os.read_file('/proc/cpuinfo') or {
+		eprintln('[backend_dispatch] WARN: read /proc/cpuinfo failed: ${err}')
+		return false
+	}
 	for line in txt.split_into_lines() {
 		low := line.to_lower().trim_space()
 		if low.starts_with('features') || low.starts_with('flags') {
@@ -509,6 +512,19 @@ fn backend_name(kind ComputeBackend) string {
 	}
 }
 
+// validate_nvrtc_startup_flags validates positive sm_arch and verifies that
+// build_nvrtc_flags returns a non-empty flag list with a non-empty arch entry.
+fn validate_nvrtc_startup_flags(sm_arch int, fast_math bool, fp8 bool) ![]string {
+	if sm_arch <= 0 {
+		return error('NVRTC validation requires positive sm_arch, got ${sm_arch}')
+	}
+	flags := build_nvrtc_flags(sm_arch, fast_math, fp8)!
+	if flags.len == 0 || flags[0] == '' {
+		return error('NVRTC flag generation returned empty flags')
+	}
+	return flags
+}
+
 // validate_backend_startup resolves the requested backend against live host
 // capability detection and validates every configured backend-specific option
 // fail-closed (Vulkan SMEM preflight, Seismic plan, NVRTC flags, dual-GPU peer
@@ -563,14 +579,8 @@ pub fn validate_backend_startup(req BackendStartupRequest, host_ram_gib f64) !Ba
 		if !selected.supports_nvrtc {
 			return error('NVRTC flag generation requested but backend ${backend_name(selected.backend)} has no NVRTC runtime')
 		}
-		if req.nvrtc_sm_arch <= 0 {
-			return error('NVRTC validation requires positive sm_arch, got ${req.nvrtc_sm_arch}')
-		}
-		flags := build_nvrtc_flags(req.nvrtc_sm_arch, req.nvrtc_fast_math, req.nvrtc_fp8)!
-		if flags.len == 0 || flags[0] == '' {
-			return error('NVRTC flag generation returned empty flags')
-		}
-		decision.nvrtc_flags = flags
+		decision.nvrtc_flags = validate_nvrtc_startup_flags(req.nvrtc_sm_arch, req.nvrtc_fast_math,
+			req.nvrtc_fp8)!
 	}
 	if req.dual_gpu_validate {
 		if selected.backend != .cuda {

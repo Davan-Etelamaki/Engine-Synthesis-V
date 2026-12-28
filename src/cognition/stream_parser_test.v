@@ -539,7 +539,6 @@ fn test_malformed_xml_variants_and_missing_param_close() {
 
 fn test_find_valid_param_close_rejects_partial_tag_without_allow_eof() {
 	partial := '/tmp/demo_sort.py\n</parameter'
-	assert find_valid_param_close(partial, true) == -1
 	idx_no_eof, len_no_eof := find_valid_param_close_with_len(partial, true, false)
 	assert idx_no_eof == -1
 	assert len_no_eof == 0

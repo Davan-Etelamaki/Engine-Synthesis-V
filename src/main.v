@@ -34,8 +34,16 @@ fn main() {
 
 fn run_main_with_args(args []string) {
 	if server.maybe_run_cli_tool(args) { return }
+	if maybe_run_contracts_cli(args) { return }
 	if args.len > 0 {
 		match args[0] {
+			'--verify-kernels' {
+				run_kernel_selftest() or {
+					eprintln('[engine-synthesis] --verify-kernels error: ${err}')
+					exit(1)
+				}
+				return
+			}
 			'--weight-selftest' {
 				mp := if args.len >= 2 {
 					args[1]

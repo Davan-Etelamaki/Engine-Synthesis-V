@@ -37,6 +37,8 @@ pub:
 	on_seed              ?fn (int)
 	priority             PriorityLane = .normal
 	prefix_hash          u64
+	grammar_hash         u64
+	model_fp_hash        u64
 	image_spans          []multimodal.ImageSpanMeta
 }
 
@@ -163,6 +165,7 @@ mut:
 	used_template   bool
 	draft_source    draft.DraftSource
 	proposed        int
+	draft_ms        f64
 	matched         int
 	use_partial     bool
 	input           ForwardVerifyInput
@@ -254,6 +257,8 @@ pub mut:
 	adapt_k_target       int
 	priority             PriorityLane = .normal
 	prefix_hash          u64
+	grammar_hash         u64
+	model_fp_hash        u64
 	image_spans          []multimodal.ImageSpanMeta
 	parked_leader_job_id int = -1
 	parked_until_ms      i64
@@ -271,6 +276,7 @@ pub fn (mut s Scheduler) set_job_decode_mode(job_id int, mode string) {
 		}
 	}
 }
+
 @[inline]
 fn popcount_u16(x u16) int {
 	mut v := x
@@ -355,37 +361,37 @@ pub:
 
 pub struct SchedulerMetrics {
 pub:
-	active_jobs          int
-	prefill_jobs         int
-	decode_jobs          int
-	completed_jobs       u64
-	cancelled_jobs       u64
-	faulted_jobs         u64
-	preemptions          u64
-	preempted_jobs       []Job
-	total_prefill_tokens u64
-	total_decode_tokens  u64
-	acc_a                u64
-	acc_w                u64
-	acc_src_a            [5]u64 // per merged-source accepted (DraftSource order: none,replay,gs_mtp_ride,mtp,ngram)
-	acc_src_w            [5]u64 // per merged-source proposed (per-source accept-rate denominator)
-	draft_accept_rate    f64
-	gs_hits              u64 // rider split: now carries per-LOOKUP hits (was chain-token mass)
-	gs_misses            u64
-	gs_chain_tokens      u64
-	replay_hits          u64
-	rewinds              u64
-	rep_penalty_hits     u64
-	stop_hits            u64
-	xpool_evictions      u64
-	xpool_restores       u64
-	last_graph_bucket    int
-	mtp_skipped_steps    u64
-	radix_prefix_hits    u64
-	radix_prefix_tokens  u64
-	radix_cached_pages   int
-	prefix_ram_pages     int
-	prefix_disk_pages    int
+	active_jobs              int
+	prefill_jobs             int
+	decode_jobs              int
+	completed_jobs           u64
+	cancelled_jobs           u64
+	faulted_jobs             u64
+	preemptions              u64
+	preempted_jobs           []Job
+	total_prefill_tokens     u64
+	total_decode_tokens      u64
+	acc_a                    u64
+	acc_w                    u64
+	acc_src_a                [5]u64 // per merged-source accepted (DraftSource order: none,replay,gs_mtp_ride,mtp,ngram)
+	acc_src_w                [5]u64 // per merged-source proposed (per-source accept-rate denominator)
+	draft_accept_rate        f64
+	gs_hits                  u64 // rider split: now carries per-LOOKUP hits (was chain-token mass)
+	gs_misses                u64
+	gs_chain_tokens          u64
+	replay_hits              u64
+	rewinds                  u64
+	rep_penalty_hits         u64
+	stop_hits                u64
+	xpool_evictions          u64
+	xpool_restores           u64
+	last_graph_bucket        int
+	mtp_skipped_steps        u64
+	radix_prefix_hits        u64
+	radix_prefix_tokens      u64
+	radix_cached_pages       int
+	prefix_ram_pages         int
+	prefix_disk_pages        int
 	prefix_ram_hits          u64
 	prefix_disk_hits         u64
 	eager_fallback           bool
@@ -435,55 +441,55 @@ pub:
 
 pub struct Scheduler {
 pub mut:
-	cfg_store               &config.ConfigStore
-	jobs                    []Job
-	store                   &draft.MmapStore
-	pt                      &kv.PageTable
-	braid_mgr               &kv.BraidKvManager = unsafe { nil }
-	braid_evictions         u64
-	failed_pairs            draft.FailedPairRing = draft.new_failed_pair_ring()
-	radix_tree              kv.RadixTree
-	gdn_mgr                 kv.GdnStateManager
-	gdn_milestones          kv.GdnMilestoneCache
-	step_counter            u64
-	next_ckpt_id            int = 1
-	radix_prefix_hits       u64
-	radix_prefix_tokens     i64 // atomic counter for lock-free reads
-	on_snapshot_milestone   ?MilestoneSnapshotFn
-	on_restore_milestone    ?MilestoneRestoreFn
-	on_export_kv_page       ?KvPageExportFn
-	on_import_kv_page       ?KvPageImportFn
+	cfg_store                &config.ConfigStore
+	jobs                     []Job
+	store                    &draft.MmapStore
+	pt                       &kv.PageTable
+	braid_mgr                &kv.BraidKvManager = unsafe { nil }
+	braid_evictions          u64
+	failed_pairs             draft.FailedPairRing = draft.new_failed_pair_ring()
+	radix_tree               kv.RadixTree
+	gdn_mgr                  kv.GdnStateManager
+	gdn_milestones           kv.GdnMilestoneCache
+	step_counter             u64
+	next_ckpt_id             int = 1
+	radix_prefix_hits        u64
+	radix_prefix_tokens      i64 // atomic counter for lock-free reads
+	on_snapshot_milestone    ?MilestoneSnapshotFn
+	on_restore_milestone     ?MilestoneRestoreFn
+	on_export_kv_page        ?KvPageExportFn
+	on_import_kv_page        ?KvPageImportFn
 	on_kv_host_stage_prepare ?KvHostStagePrepareFn
 	on_kv_host_stage_finish  ?KvHostStageFinishFn
 	on_dflash_prime          ?DFlashPrimeConsumerFn
-	on_capture_prefix_pages ?PrefixPagesCaptureFn
-	on_restore_prefix_pages ?PrefixPagesRestoreFn
-	recovery                recovery.RecoveryManager
-	ev_draft                draft.EvDraftController
-	smart_tree              draft.SmartTreeController
-	spec_ctrl               draft.SpeculationController
-	spec_pv                 SpecPvPolicy
-	slo_weave               SloWeaveController
-	suffix_drafter          draft.SuffixTreeDrafter
-	prefill_rot             int
-	prefill_chunk_streak    int
-	ecu_chunk_scale         f32 = 1.0
-	ecu_max_batch           int
-	admission_hint          int
-	streams_row_cap         int
-	next_job_id             int = 1
-	forward_fn              ?ForwardFn
-	forward_batch_fn        ?ForwardBatchFn
-	dry_run_accept_cap      int = -1
-	completed_jobs          u64
-	cancelled_jobs          u64
-	faulted_jobs            u64
-	preemptions             u64
-	preempted_jobs          []Job
-	total_prefill_tokens    u64
-	total_decode_tokens     u64
-	acc_a                   u64
-	acc_w                   u64
+	on_capture_prefix_pages  ?PrefixPagesCaptureFn
+	on_restore_prefix_pages  ?PrefixPagesRestoreFn
+	recovery                 recovery.RecoveryManager
+	ev_draft                 draft.EvDraftController
+	smart_tree               draft.SmartTreeController
+	spec_ctrl                draft.SpeculationController
+	spec_pv                  SpecPvPolicy
+	slo_weave                SloWeaveController
+	suffix_drafter           draft.SuffixTreeDrafter
+	prefill_rot              int
+	prefill_chunk_streak     int
+	ecu_chunk_scale          f32 = 1.0
+	ecu_max_batch            int
+	admission_hint           int
+	streams_row_cap          int
+	next_job_id              int = 1
+	forward_fn               ?ForwardFn
+	forward_batch_fn         ?ForwardBatchFn
+	dry_run_accept_cap       int = -1
+	completed_jobs           u64
+	cancelled_jobs           u64
+	faulted_jobs             u64
+	preemptions              u64
+	preempted_jobs           []Job
+	total_prefill_tokens     u64
+	total_decode_tokens      u64
+	acc_a                    u64
+	acc_w                    u64
 	// I-5 rider tap registers, indexed by int(draft.DraftSource): none,replay,gs_mtp_ride,mtp,ngram
 	acc_src_a                   [5]u64
 	acc_src_w                   [5]u64
@@ -544,12 +550,14 @@ pub mut:
 	gpu_budget_grant_ino        u64
 	deferred_copies             kv.DeferredDoneCopyQueue
 	host_chats                  kv.HostChatsPool
-	prefix_ring_records          map[int]PrefixRingRecord
-	prefix_ring_salt             u64
-	vmm_slabs_reclaimed          u64
-	dynamic_slots                DynamicSlotController
-	on_resize_slots              ?SlotResizeFn
-	sync_cfg_store_on_scale      bool
+	prefix_ring_records         map[int]PrefixRingRecord
+	prefix_ring_salt            u64
+	vmm_slabs_reclaimed         u64
+	dynamic_slots               DynamicSlotController
+	on_resize_slots             ?SlotResizeFn
+	on_release_slot             ?SlotReleaseFn
+	on_resize_aux_slots         ?AuxSlotResizeFn
+	sync_cfg_store_on_scale     bool
 }
 
 const counter_slot_steps = 0
@@ -596,6 +604,9 @@ fn (mut s Scheduler) enqueue_pending_disk_persist(nch u64, ckpt_id int, page_ids
 // DiskTier when the scheduler is completely idle or shutting down (max_items <= 0
 // drains all), avoiding synchronous NVMe / D2H stalls on the prefill hot path.
 pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
+	if s.store != unsafe { nil } {
+		s.store.sync()
+	}
 	if s.pt.disk_tier == unsafe { nil } || s.pending_disk_persists.len == 0 {
 		s.pending_disk_persists.clear()
 		return 0
@@ -882,8 +893,43 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	return sched
 }
 
+fn (mut s Scheduler) recover_interrupted_run_queue() []int {
+	if s.jobs.len == 0 {
+		return []int{}
+	}
+	mut entries := []WalRunQueueEntry{cap: s.jobs.len}
+	for j in s.jobs {
+		state := if j.finished {
+			WalJobState.completed
+		} else if j.cancelled {
+			WalJobState.cancelled
+		} else if j.prompt_left > 0 || j.is_generating {
+			WalJobState.running
+		} else {
+			WalJobState.queued
+		}
+		entries << WalRunQueueEntry{
+			job_id: j.id
+			state:  state
+		}
+	}
+	_, interrupted := recover_interrupted_wal_jobs(entries)
+	if interrupted.len > 0 {
+		eprintln('[scheduler] WARN: recovered ${interrupted.len} interrupted WAL run-queue job(s)')
+		for jid in interrupted {
+			idx := s.find_job_idx(jid)
+			if idx >= 0 && !s.jobs[idx].finished && !s.jobs[idx].cancelled {
+				s.jobs[idx].faulted = true
+				s.jobs[idx].finish_reason = 'interrupted_during_recovery'
+			}
+		}
+	}
+	return interrupted
+}
+
 fn (mut s Scheduler) recover_runtime_state(mmap_path string, cap int) !string {
 	s.recover_cuda_graphs()
+	_ = s.recover_interrupted_run_queue()
 	if mmap_path.len == 0 {
 		return ''
 	}
@@ -984,6 +1030,12 @@ pub fn (mut s Scheduler) set_milestone_hooks(snap MilestoneSnapshotFn, rest Mile
 				}
 			}
 		}
+		pt.on_evict_offloaded = fn [mut s] (phash u64) {
+			if phash == 0 {
+				return
+			}
+			_ = s.radix_tree.drop_offloaded_by_phash(phash)
+		}
 	}
 }
 
@@ -1000,7 +1052,7 @@ pub fn (mut s Scheduler) set_kv_host_stage_hooks(prep KvHostStagePrepareFn, fin 
 // set_dflash_prime_consumer registers the real DFlash prime consumer on the
 // scheduler and on the speculation controller; host-parked priming only reports
 // success after this consumer primes the drafter state.
-fn (mut s Scheduler) set_dflash_prime_consumer(cb DFlashPrimeConsumerFn) {
+pub fn (mut s Scheduler) set_dflash_prime_consumer(cb DFlashPrimeConsumerFn) {
 	s.on_dflash_prime = cb
 	mut sc := &s.spec_ctrl
 	sc.set_dflash_prime_consumer(cb)
@@ -1096,6 +1148,7 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 	old_seal_slot := s.radix_tree.seal_slot
 	old_on_evict_gdn_ckpt := s.radix_tree.on_evict_gdn_ckpt
 	s.pending_disk_persists.clear()
+	s.failed_pairs.clear()
 	s.radix_tree = kv.new_radix_tree()
 	s.radix_tree.tier_pt = s.pt
 	s.radix_tree.seal_slot = old_seal_slot
@@ -1172,14 +1225,17 @@ fn parse_braid_job_id(req_id string) ?int {
 	return int(val)
 }
 
-fn (mut s Scheduler) active_braid_mgr() &kv.BraidKvManager {
+fn (mut s Scheduler) active_braid_mgr() ?&kv.BraidKvManager {
 	cfg := s.cfg_store.snapshot()
 	if !cfg.braid_kv_enabled {
-		return unsafe { nil }
+		return none
 	}
 	if s.braid_mgr == unsafe { nil } {
 		s.braid_mgr = kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
 			kv.braid_bw_from_probe_for_gpu('blackwell_sm120', 3500.0, 80.0, 131072.0))
+	}
+	if s.braid_mgr == unsafe { nil } {
+		return none
 	}
 	return s.braid_mgr
 }
@@ -1250,36 +1306,36 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 	gs_h, gs_m, gs_tok := s.store.gs_stats()
 	rate := if s.acc_w > 0 { f64(s.acc_a) / f64(s.acc_w) } else { 0.0 }
 	return SchedulerMetrics{
-		active_jobs:          s.jobs.len
-		prefill_jobs:         pre_n
-		decode_jobs:          dec_n
-		completed_jobs:       s.completed_jobs
-		cancelled_jobs:       s.cancelled_jobs
-		faulted_jobs:         s.faulted_jobs
-		preemptions:          s.preemptions
-		total_prefill_tokens: s.total_prefill_tokens
-		total_decode_tokens:  s.total_decode_tokens
-		acc_a:                s.acc_a
-		acc_w:                s.acc_w
-		acc_src_a:            s.acc_src_a
-		acc_src_w:            s.acc_src_w
-		draft_accept_rate:    rate
-		gs_hits:              gs_h
-		gs_misses:            gs_m
-		gs_chain_tokens:      gs_tok
-		replay_hits:          s.replay_hits
-		rewinds:              s.rewinds
-		rep_penalty_hits:     s.rep_penalty_hits
-		stop_hits:            s.stop_hits
-		xpool_evictions:      s.pt.evictions_to_ram + s.pt.demotions_to_disk
-		xpool_restores:       s.pt.restores
-		last_graph_bucket:    s.last_graph_bucket
-		mtp_skipped_steps:    s.mtp_skipped_steps
-		radix_prefix_hits:    s.radix_prefix_hits
-		radix_prefix_tokens:  u64(stdatomic.load_i64(&s.radix_prefix_tokens))
-		radix_cached_pages:   s.radix_tree.cached_pages()
-		prefix_ram_pages:     s.pt.ram_prefix_pages_count()
-		prefix_disk_pages:    s.pt.disk_prefix_pages_count()
+		active_jobs:              s.jobs.len
+		prefill_jobs:             pre_n
+		decode_jobs:              dec_n
+		completed_jobs:           s.completed_jobs
+		cancelled_jobs:           s.cancelled_jobs
+		faulted_jobs:             s.faulted_jobs
+		preemptions:              s.preemptions
+		total_prefill_tokens:     s.total_prefill_tokens
+		total_decode_tokens:      s.total_decode_tokens
+		acc_a:                    s.acc_a
+		acc_w:                    s.acc_w
+		acc_src_a:                s.acc_src_a
+		acc_src_w:                s.acc_src_w
+		draft_accept_rate:        rate
+		gs_hits:                  gs_h
+		gs_misses:                gs_m
+		gs_chain_tokens:          gs_tok
+		replay_hits:              s.replay_hits
+		rewinds:                  s.rewinds
+		rep_penalty_hits:         s.rep_penalty_hits
+		stop_hits:                s.stop_hits
+		xpool_evictions:          s.pt.evictions_to_ram + s.pt.demotions_to_disk
+		xpool_restores:           s.pt.restores
+		last_graph_bucket:        s.last_graph_bucket
+		mtp_skipped_steps:        s.mtp_skipped_steps
+		radix_prefix_hits:        s.radix_prefix_hits
+		radix_prefix_tokens:      u64(stdatomic.load_i64(&s.radix_prefix_tokens))
+		radix_cached_pages:       s.radix_tree.cached_pages()
+		prefix_ram_pages:         s.pt.ram_prefix_pages_count()
+		prefix_disk_pages:        s.pt.disk_prefix_pages_count()
 		prefix_ram_hits:          s.pt.prefix_ram_hits
 		prefix_disk_hits:         s.pt.prefix_disk_hits
 		eager_fallback:           s.recovery.eager_fallback
@@ -1358,9 +1414,17 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_last_batch_sample_params_len ${s.last_batch_sample_params.len}\n')
 	sb.write_string('es_last_batch_hetero ${if s.last_batch_hetero { 1 } else { 0 }}\n')
 	sb.write_string('es_last_cognition_plan_seq_weight_bytes ${s.last_cognition_plan.seq_weight_bytes}\n')
-	sb.write_string('es_last_cognition_guard_gdn_ok ${if s.last_cognition_guard.gdn_zero_write_ok { 1 } else { 0 }}\n')
+	sb.write_string('es_last_cognition_guard_gdn_ok ${if s.last_cognition_guard.gdn_zero_write_ok {
+		1
+	} else {
+		0
+	}}\n')
 	sb.write_string('es_last_cognition_margin_winner ${s.last_cognition_guard.margin_winner_idx}\n')
-	sb.write_string('es_sparse_rank_required ${if s.last_sparse_block_gate.requires_block_ranking { 1 } else { 0 }}\n')
+	sb.write_string('es_sparse_rank_required ${if s.last_sparse_block_gate.requires_block_ranking {
+		1
+	} else {
+		0
+	}}\n')
 	sb.write_string('es_sparse_total_blocks ${s.last_sparse_block_gate.total_blocks}\n')
 	sb.write_string('es_sparse_block_budget ${s.last_sparse_block_gate.block_budget}\n')
 	for slot_idx in 0 .. s.counters.capacity {
@@ -1372,9 +1436,21 @@ pub fn (s &Scheduler) export_prometheus() string {
 	for bucket in 0 .. scratch_pool_buckets {
 		sb.write_string('es_scratch_pool_free{bucket="${bucket}"} ${s.scratch_pool.free_count(bucket)}\n')
 	}
-	sb.write_string('es_gpu_budget_used_bytes ${if s.gpu_budget_ledger_ready { s.gpu_budget_ledger.used_bytes() } else { u64(0) }}\n')
-	sb.write_string('es_gpu_budget_available_bytes ${if s.gpu_budget_ledger_ready { s.gpu_budget_ledger.available_bytes() } else { u64(0) }}\n')
-	sb.write_string('es_cluster_last_disagg_beneficial ${if s.cluster_ctrl.last_disagg.should_disaggregate { 1 } else { 0 }}\n')
+	sb.write_string('es_gpu_budget_used_bytes ${if s.gpu_budget_ledger_ready {
+		s.gpu_budget_ledger.used_bytes()
+	} else {
+		u64(0)
+	}}\n')
+	sb.write_string('es_gpu_budget_available_bytes ${if s.gpu_budget_ledger_ready {
+		s.gpu_budget_ledger.available_bytes()
+	} else {
+		u64(0)
+	}}\n')
+	sb.write_string('es_cluster_last_disagg_beneficial ${if s.cluster_ctrl.last_disagg.should_disaggregate {
+		1
+	} else {
+		0
+	}}\n')
 	sb.write_string('es_ecu_last_pressure_level ${int(s.ecu_sup.last_verdict.pressure)}\n')
 	sb.write_string('es_active_slot_capacity ${m.active_slot_capacity}\n')
 	sb.write_string('es_dynamic_slot_scale_ups_total ${m.dynamic_slot_scale_ups}\n')

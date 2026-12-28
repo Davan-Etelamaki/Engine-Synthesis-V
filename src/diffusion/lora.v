@@ -671,6 +671,11 @@ pub fn remap_lora_key(raw_key string, arch DiffusionArch) string {
 			} else if k.contains('.blocks.') {
 				k = k.replace('.blocks.', '.transformer_blocks.')
 			}
+			k = k.replace('.attn.to_add_out.0', '.attn.to_add_out')
+			k = k.replace('.txt_mlp.net.0.proj', '.txt_mlp.gate_layer')
+			k = k.replace('.txt_mlp.net.2', '.txt_mlp.out')
+			k = k.replace('.img_mlp.net.0.proj', '.img_mlp.gate_layer')
+			k = k.replace('.img_mlp.net.2', '.img_mlp.out')
 		}
 		.flux1, .flux2 {
 			k = k.replace('single_transformer_blocks.', 'single_blocks.')
@@ -1410,8 +1415,8 @@ pub fn resolve_lora_block_gain(unit &LoraUnit, layer_key string, total_blocks in
 			slot = bw.len / 2
 		} else {
 			markers := ['down_blocks.', 'up_blocks.', 'input_blocks.', 'output_blocks.',
-				'single_transformer_blocks.', 'transformer_blocks.', 'double_blocks.',
-				'single_blocks.', 'joint_blocks.', 'layers.', 'blocks.']
+				'single_transformer_blocks.', 'transformer_blocks.', 'double_blocks.', 'single_blocks.',
+				'joint_blocks.', 'layers.', 'blocks.']
 			for mk in markers {
 				if idx := parse_lora_block_number(layer_key, mk) {
 					if idx < 0 {

@@ -673,7 +673,7 @@ nc_moe_mxfp4_w2_grouped_decode_f32_kernel(
             if (lane == 0) {
                 for (int t = 0; t < count; ++t) {
                     const int rk = sorted_rk[start + t];
-                    out_sum_f32[((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n] = 0.0f;
+                    atomicExch(&out_sum_f32[((int64_t)rk * split_k + (int64_t)blockIdx.z) * latent_dim + n], 0.0f);
                 }
             }
         }

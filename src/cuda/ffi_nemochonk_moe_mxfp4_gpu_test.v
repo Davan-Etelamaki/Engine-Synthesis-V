@@ -546,6 +546,7 @@ fn test_nemochonk_moe_mxfp4_regimes_parity_gpu() {
 	nc_mm_mxfp4_verify_regime(64, 3, 5, 64, 128)
 }
 
+@[direct_array_access]
 fn nc_mm_verify_router_case(
 	rows int,
 	hidden_dim int,
@@ -574,6 +575,14 @@ fn nc_mm_verify_router_case(
 	}
 
 	// Exact CPU FP64 reference
+	mut x_f64 := []f64{len: x_h.len}
+	for i in 0 .. x_h.len {
+		x_f64[i] = f64(nc_mm_f16_to_f32(x_h[i]))
+	}
+	mut gate_f64 := []f64{len: gate_h.len}
+	for i in 0 .. gate_h.len {
+		gate_f64[i] = f64(nc_mm_f16_to_f32(gate_h[i]))
+	}
 	mut ref_ids := []i32{len: rows * top_k}
 	mut ref_wts := []f32{len: rows * top_k}
 	mut ref_keys := []f64{len: rows * num_experts}
@@ -584,8 +593,21 @@ fn nc_mm_verify_router_case(
 			mut dot := f64(0.0)
 			x_base := r * hidden_dim
 			g_base := e * hidden_dim
-			for d in 0 .. hidden_dim {
-				dot += f64(nc_mm_f16_to_f32(x_h[x_base + d])) * f64(nc_mm_f16_to_f32(gate_h[g_base + d]))
+			xp := unsafe { &f64(x_f64.data) + x_base }
+			gp := unsafe { &f64(gate_f64.data) + g_base }
+			mut d := 0
+			unsafe {
+				for d + 4 <= hidden_dim {
+					dot += xp[d] * gp[d]
+					dot += xp[d + 1] * gp[d + 1]
+					dot += xp[d + 2] * gp[d + 2]
+					dot += xp[d + 3] * gp[d + 3]
+					d += 4
+				}
+				for d < hidden_dim {
+					dot += xp[d] * gp[d]
+					d++
+				}
 			}
 			p := nc_mm_sigmoid_f64(dot)
 			key := p + f64(bias_h[e])

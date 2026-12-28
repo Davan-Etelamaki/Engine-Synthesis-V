@@ -11,7 +11,7 @@ import kv
 import net
 import net.http
 
-fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn compose_format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
 	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, &ctx, &rev)
 	return out
 }
@@ -170,7 +170,7 @@ fn test_compose_save_refs_ops_and_case_b_invert_mask_guard() {
 
 	ctx := resolve_prompt_assist_model_context('RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors',
 		'sdxl', false, ['diffusers_xl_canny_full-EXL3-5bit'], [])
-	case_b := format_prompt_assist_response_ex('plan_edit',
+	case_b := compose_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"sunset sky","regions":[{"label":"background","x1":0.0,"y1":0.0,"x2":1.0,"y2":0.65}],"mask_params":{"invert_mask":true},"base_image":"good_base!","save_references":[{"name":"face_ok","source":"latest","region":[0.3,0.1,0.7,0.5],"note":"keep"}],"composite_ops":[{"ref":"face_ok","protect":true,"feather":16,"opacity":1.0}],"suggested_controlnets":[{"model":"diffusers_xl_canny_full-EXL3-5bit","preprocessor":"canny","weight":0.55,"source":"good_pose"}]}',
 		'street', '', ctx, PromptAssistReviewCtx{})
 	cbm := (json2.decode[json2.Any](case_b) or { panic(err) }).as_map()
@@ -185,7 +185,7 @@ fn test_compose_save_refs_ops_and_case_b_invert_mask_guard() {
 	}.str() == 'good_pose'
 
 	// Foreground subject label with invert_mask=true stays intact.
-	fg_out := format_prompt_assist_response_ex('plan_edit',
+	fg_out := compose_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"woman on beach","regions":[{"label":"woman","x1":0.3,"y1":0.1,"x2":0.7,"y2":0.95}],"mask_params":{"invert_mask":true}}',
 		'woman', '', ctx, PromptAssistReviewCtx{})
 	fgm := (json2.decode[json2.Any](fg_out) or { panic(err) }).as_map()
@@ -264,7 +264,7 @@ fn test_compose_workflow_plan_validation_and_roundtrip() {
 	assert plan_rules.contains('full ordered "workflow_plan" upfront')
 	assert rev_rules.contains('do NOT mark "satisfied":true while required planned steps remain "pending" or "active"')
 
-	parsed_out := format_prompt_assist_response_ex('review_edit',
+	parsed_out := compose_format_prompt_assist_response_ex('review_edit',
 		'{"satisfied":false,"prompt":"sunset","current_step_index":99,"workflow_plan":[{"step":1,"title":"Base","goal":"gen","edit_mode":"bogus","base_image":"orig!","save_as":"base_v1!","status":"weird"}]}',
 		'base', '', ctx, PromptAssistReviewCtx{
 			pass_index: 1
@@ -279,7 +279,7 @@ fn test_compose_workflow_plan_validation_and_roundtrip() {
 	assert (w0['base_image'] or { panic('missing') }).str() == 'orig'
 
 	// Non-edit action emits empty workflow_plan and current_step_index 0.
-	enh_out := format_prompt_assist_response_ex('enhance', '{"prompt":"nice","notes":"ok"}', 'x', '',
+	enh_out := compose_format_prompt_assist_response_ex('enhance', '{"prompt":"nice","notes":"ok"}', 'x', '',
 		ctx, PromptAssistReviewCtx{})
 	assert enh_out.contains('"workflow_plan":[],"current_step_index":0')
 
@@ -342,14 +342,14 @@ fn test_compose_json_extraction_sanitizer_and_single_retry() {
 	}
 
 	// 1. Trailing prose with braces after '}' when input starts with '{'.
-	r1 := format_prompt_assist_response_ex('review_edit',
+	r1 := compose_format_prompt_assist_response_ex('review_edit',
 		'{"satisfied":false,"prompt":"emerald jacket"}\nNote: {extra text}', 'base', '', ctx, rev)
 	m1 := (json2.decode[json2.Any](r1) or { panic(err) }).as_map()
 	assert (m1['ok'] or { panic('missing') }).bool() == true
 	assert (m1['prompt'] or { panic('missing') }).str() == 'emerald jacket'
 
 	// 2. Leading prose + fenced json + trailing fence/prose.
-	r2 := format_prompt_assist_response_ex('plan_edit',
+	r2 := compose_format_prompt_assist_response_ex('plan_edit',
 		'Sure, here is the plan:\n```json\n{"edit_mode":"inpaint","prompt":"red coat"}\n```\nHope this helps!',
 		'base', '', ctx, rev)
 	m2 := (json2.decode[json2.Any](r2) or { panic(err) }).as_map()
@@ -357,7 +357,7 @@ fn test_compose_json_extraction_sanitizer_and_single_retry() {
 	assert (m2['prompt'] or { panic('missing') }).str() == 'red coat'
 
 	// 3. Trailing commas inside nested workflow_plan and regions.
-	r3 := format_prompt_assist_response_ex('review_edit',
+	r3 := compose_format_prompt_assist_response_ex('review_edit',
 		'{"satisfied":false,"prompt":"fixed","regions":[{"label":"coat","x1":0.2,"y1":0.2,"x2":0.8,"y2":0.8,},],"workflow_plan":[{"step":1,"title":"Fix","goal":"g","edit_mode":"inpaint","status":"active",},],}',
 		'base', '', ctx, rev)
 	m3 := (json2.decode[json2.Any](r3) or { panic(err) }).as_map()
@@ -366,21 +366,21 @@ fn test_compose_json_extraction_sanitizer_and_single_retry() {
 	assert (m3['workflow_plan'] or { panic('missing') }).as_array().len == 1
 
 	// 4. Raw literal newline inside JSON string literal.
-	r4 := format_prompt_assist_response_ex('review_edit',
+	r4 := compose_format_prompt_assist_response_ex('review_edit',
 		'{"satisfied":false,"prompt":"green coat","notes":"line1\nline2"}', 'base', '', ctx, rev)
 	m4 := (json2.decode[json2.Any](r4) or { panic(err) }).as_map()
 	assert (m4['ok'] or { panic('missing') }).bool() == true
 	assert (m4['notes'] or { panic('missing') }).str() == 'line1\nline2'
 
 	// 5. Escaped quotes & braces inside string values + trailing prose.
-	r5 := format_prompt_assist_response_ex('plan_edit',
+	r5 := compose_format_prompt_assist_response_ex('plan_edit',
 		'{"prompt":"clean","notes":"use {x} \\"quoted\\""} trailing notes', 'base', '', ctx, rev)
 	m5 := (json2.decode[json2.Any](r5) or { panic(err) }).as_map()
 	assert (m5['ok'] or { panic('missing') }).bool() == true
 	assert (m5['notes'] or { panic('missing') }).str() == 'use {x} "quoted"'
 
 	// 6. Genuinely truncated JSON still fails closed with exact notes + non-empty parse_error.
-	r_trunc := format_prompt_assist_response_ex('review_edit', '{"prompt":"cut off', 'base', '',
+	r_trunc := compose_format_prompt_assist_response_ex('review_edit', '{"prompt":"cut off', 'base', '',
 		ctx, rev)
 	mt := (json2.decode[json2.Any](r_trunc) or { panic(err) }).as_map()
 	assert (mt['ok'] or { panic('missing') }).bool() == false
@@ -530,7 +530,7 @@ fn test_compose_template_inline_labels_dedup_mode_and_aliases() {
 	assert !ops[2].has_src_region
 
 	// Also prove HTTP format_prompt_assist_response_ex preserves "edit_mode":"composite".
-	r_comp := format_prompt_assist_response_ex('plan_edit',
+	r_comp := compose_format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"composite","prompt":"jacket transfer","base_image":"original","composite_ops":[{"source":"jacket_ref","source_region":{"x":0.1,"y":0.2,"w":0.4,"h":0.5},"protect":"true"}]}',
 		'base', '', ctx, rev)
 	mc := (json2.decode[json2.Any](r_comp) or { panic(err) }).as_map()

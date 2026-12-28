@@ -52,8 +52,8 @@ pub fn mrope_3d_bf16(qk voidptr, pos_3d &int, seq_len int, num_heads int, head_d
 	if theta <= 0.0 || !is_finite_f32(theta) {
 		return error('mrope_3d_bf16: invalid theta=${theta}')
 	}
-	rc := cuda.diff_mrope_3d_bf16(qk, pos_3d, seq_len, num_heads, head_dim, dim0, dim1,
-		dim2, theta, stream)
+	rc := cuda.diff_mrope_3d_bf16(qk, unsafe { &i32(pos_3d) }, seq_len, num_heads, head_dim,
+		dim0, dim1, dim2, theta, stream)
 	if rc != 0 {
 		return error('mrope_3d_bf16: es_diff_mrope_3d_bf16 failed rc=${rc}')
 	}
@@ -77,8 +77,8 @@ pub fn mrope_4d_bf16(qk voidptr, pos_4d &int, seq_len int, num_heads int, head_d
 	if theta <= 0.0 || !is_finite_f32(theta) {
 		return error('mrope_4d_bf16: invalid theta=${theta}')
 	}
-	rc := cuda.diff_mrope_4d_bf16(qk, pos_4d, seq_len, num_heads, head_dim, dim0, dim1,
-		dim2, dim3, theta, stream)
+	rc := cuda.diff_mrope_4d_bf16(qk, unsafe { &i32(pos_4d) }, seq_len, num_heads, head_dim,
+		dim0, dim1, dim2, dim3, theta, stream)
 	if rc != 0 {
 		return error('mrope_4d_bf16: es_diff_mrope_4d_bf16 failed rc=${rc}')
 	}
@@ -101,8 +101,8 @@ pub fn mrope_3d_interleaved_bf16(qk voidptr, pos_3d &int, seq_len int, num_heads
 	if theta <= 0.0 || !is_finite_f32(theta) {
 		return error('mrope_3d_interleaved_bf16: invalid theta=${theta}')
 	}
-	rc := cuda.diff_mrope_3d_interleaved_bf16(qk, pos_3d, seq_len, num_heads, head_dim,
-		dim0, dim1, dim2, theta, stream)
+	rc := cuda.diff_mrope_3d_interleaved_bf16(qk, unsafe { &i32(pos_3d) }, seq_len, num_heads,
+		head_dim, dim0, dim1, dim2, theta, stream)
 	if rc != 0 {
 		return error('mrope_3d_interleaved_bf16: es_diff_mrope_3d_interleaved_bf16 failed rc=${rc}')
 	}
@@ -126,8 +126,8 @@ pub fn mrope_4d_interleaved_bf16(qk voidptr, pos_4d &int, seq_len int, num_heads
 	if theta <= 0.0 || !is_finite_f32(theta) {
 		return error('mrope_4d_interleaved_bf16: invalid theta=${theta}')
 	}
-	rc := cuda.diff_mrope_4d_interleaved_bf16(qk, pos_4d, seq_len, num_heads, head_dim,
-		dim0, dim1, dim2, dim3, theta, stream)
+	rc := cuda.diff_mrope_4d_interleaved_bf16(qk, unsafe { &i32(pos_4d) }, seq_len, num_heads,
+		head_dim, dim0, dim1, dim2, dim3, theta, stream)
 	if rc != 0 {
 		return error('mrope_4d_interleaved_bf16: es_diff_mrope_4d_interleaved_bf16 failed rc=${rc}')
 	}

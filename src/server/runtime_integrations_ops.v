@@ -1,6 +1,7 @@
 module server
 
 import model
+import multimodal
 import net.http
 import scheduler
 import substrate
@@ -225,9 +226,13 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
+	mut preempt_job_id := 0
 	if req.method == .post && req.data.trim_space().len > 0 {
-		_ = decode_json_object(req.data) or {
+		m := decode_json_object(req.data) or {
 			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+		if pv := m['preempt_job_id'] {
+			preempt_job_id = pv.int()
 		}
 	}
 
@@ -237,6 +242,11 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 	if !sched_attached && !owner_attached && !pt_attached {
 		return err_resp(.service_unavailable, 'runtime scheduler state is unavailable',
 			'unsupported_operation')
+	}
+	mut preempted_job_id := 0
+	if owner_attached && preempt_job_id > 0 {
+		h.owner.preempt(preempt_job_id)
+		preempted_job_id = preempt_job_id
 	}
 
 	psi := scheduler.read_host_psi_memory()
@@ -322,7 +332,7 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 		bubbles_avoided = ov_stats.bubbles_avoided
 	}
 
-	return json_resp(.ok, '{"sched_attached":${sched_attached},"owner_attached":${owner_attached},"pt_attached":${pt_attached},"owner_mode":${jstr(owner_mode)},"psi_some_avg10":${psi.some_avg10:.2f},"psi_full_avg10":${psi.full_avg10:.2f},"active_jobs":${active_jobs},"prefill_jobs":${prefill_jobs},"decode_jobs":${decode_jobs},"completed_jobs":${completed_jobs},"cancelled_jobs":${cancelled_jobs},"faulted_jobs":${faulted_jobs},"preemptions":${preemptions},"faults_contained":${faults_contained},"quarantined_jobs":${quarantined_jobs},"graph_resets":${graph_resets},"eager_fallback":${eager_fallback},"active_in_flight_prefixes":${active_in_flight_prefixes},"radix_prefix_tokens":${radix_prefix_tokens},"radix_cached_pages":${radix_cached_pages},"free_boundary":${free_boundary},"preemption_debt":${preemption_debt},"ctrl_exec":${ctrl_exec},"step_index":${step_index},"overlap_rounds":${overlap_rounds},"bubbles_avoided":${bubbles_avoided}}')
+	return json_resp(.ok, '{"sched_attached":${sched_attached},"owner_attached":${owner_attached},"pt_attached":${pt_attached},"owner_mode":${jstr(owner_mode)},"psi_some_avg10":${psi.some_avg10:.2f},"psi_full_avg10":${psi.full_avg10:.2f},"active_jobs":${active_jobs},"prefill_jobs":${prefill_jobs},"decode_jobs":${decode_jobs},"completed_jobs":${completed_jobs},"cancelled_jobs":${cancelled_jobs},"faulted_jobs":${faulted_jobs},"preemptions":${preemptions},"faults_contained":${faults_contained},"quarantined_jobs":${quarantined_jobs},"graph_resets":${graph_resets},"eager_fallback":${eager_fallback},"active_in_flight_prefixes":${active_in_flight_prefixes},"radix_prefix_tokens":${radix_prefix_tokens},"radix_cached_pages":${radix_cached_pages},"free_boundary":${free_boundary},"preemption_debt":${preemption_debt},"preempted_job_id":${preempted_job_id},"ctrl_exec":${ctrl_exec},"step_index":${step_index},"overlap_rounds":${overlap_rounds},"bubbles_avoided":${bubbles_avoided}}')
 }
 
 fn (mut m ServerMetrics) record_step_us_ema(fwd_us f64, commit_us f64, aux_us f64, draft_us f64) {
@@ -402,10 +412,11 @@ pub fn (mut h Handler) export_otlp_recent_requests(endpoint string) !int {
 	payload := substrate.format_otlp_json_batch(spans, cfg.served_name)!
 	ep_trim := ep.trim_right('/')
 	url := if ep_trim.ends_with('/v1/traces') { ep_trim } else { '${ep_trim}/v1/traces' }
-	mut req := http.new_request(.post, url, payload)
-	req.add_header(.content_type, 'application/json')
-	req.read_timeout = 5 * time.second
-	resp := req.do()!
+	resp := multimodal.http_post_json_pinned_capped(url, payload, multimodal.OutboundPinnedPostOptions{
+		timeout:        5 * time.second
+		max_resp_bytes: 64 * 1024
+		allow_loopback: true
+	})!
 	if resp.status_code < 200 || resp.status_code >= 300 {
 		return error('OTLP collector returned HTTP ${resp.status_code}')
 	}

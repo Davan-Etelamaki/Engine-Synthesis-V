@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -382,8 +383,8 @@ __global__ void gdn_lossless_encode_kernel(
     __syncthreads();
 
     // 5. Build 256-symbol byte histogram over all 65536 residual bytes.
-    S->hist[tid] = 0u;
-    S->hist[tid + 128] = 0u;
+    atomicExch(&S->hist[tid], 0u);
+    atomicExch(&S->hist[tid + 128], 0u);
     __syncthreads();
 
     for (int r = 0; r < kMatDim; ++r) {
@@ -821,7 +822,20 @@ es_status_t es_gdn_state_lossless_decode_f32(
         d_any_err,
         packet_stride_bytes);
     if (cudaGetLastError() != cudaSuccess) {
-        if (d_any_err) cudaFree(d_any_err);
+        if (d_any_err) {
+            // Drain the queued zero-init cudaMemsetAsync before releasing d_any_err.
+            cudaError_t sync_err = cudaStreamSynchronize(cu_stream);
+            if (sync_err == cudaSuccess) {
+                cudaError_t free_err = cudaFree(d_any_err);
+                if (free_err != cudaSuccess) {
+                    fprintf(stderr, "es_gdn_state_lossless_decode_f32: cudaFree(d_any_err) failed: %s\n",
+                            cudaGetErrorString(free_err));
+                }
+            } else {
+                fprintf(stderr, "es_gdn_state_lossless_decode_f32: cudaStreamSynchronize failed before freeing d_any_err: %s\n",
+                        cudaGetErrorString(sync_err));
+            }
+        }
         return ES_ERR_CUDA;
     }
 

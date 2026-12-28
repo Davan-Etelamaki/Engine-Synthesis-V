@@ -1,5 +1,7 @@
 module draft
 
+import cognition
+
 // D6-07: Additional drafters & tree verification:
 //   - DFly2 zero-KV Cross-QSA static-graph drafter
 //   - DSpark chained Markov RNN
@@ -31,8 +33,8 @@ pub:
 	max_width     int = 8
 	cost_ms       f64 = 0.25
 pub mut:
-	enabled       bool = true
-	accept_ema    f64  = 0.65
+	enabled    bool = true
+	accept_ema f64  = 0.65
 }
 
 pub const drafter_registry_max_profiles = 64
@@ -60,7 +62,7 @@ pub fn (mut reg DrafterRegistry) register(p DrafterProfile) {
 	cap_p := if reg.max_profiles > 0 { reg.max_profiles } else { drafter_registry_max_profiles }
 	if reg.profiles.len >= cap_p {
 		drop := reg.profiles.len - cap_p + 1
-		reg.profiles = reg.profiles[drop..].clone()
+		reg.profiles.delete_many(0, drop)
 	}
 	reg.profiles << p
 }
@@ -180,7 +182,13 @@ pub fn new_dspark_markov_state(max_steps int, min_cum_conf f32) DsparkMarkovStat
 }
 
 pub fn (mut ds DsparkMarkovState) set_transition(from_tok u32, to_tok u32, prob f32) {
-	p := if prob < 0.0 { f32(0.0) } else if prob > 1.0 { f32(1.0) } else { prob }
+	p := if prob < 0.0 {
+		f32(0.0)
+	} else if prob > 1.0 {
+		f32(1.0)
+	} else {
+		prob
+	}
 	if from_tok in ds.transitions {
 		ds.transitions[from_tok] = DsparkTransition{
 			next_token: to_tok
@@ -207,7 +215,7 @@ pub fn (mut ds DsparkMarkovState) set_transition(from_tok u32, to_tok u32, prob 
 	}
 	if ds.transition_order_head >= 1024
 		&& ds.transition_order_head * 2 >= ds.transition_order.len {
-		ds.transition_order = ds.transition_order[ds.transition_order_head..].clone()
+		ds.transition_order.delete_many(0, ds.transition_order_head)
 		ds.transition_order_head = 0
 	}
 	ds.transitions[from_tok] = DsparkTransition{
@@ -245,9 +253,9 @@ pub fn (ds &DsparkMarkovState) chain_step(seed_tok u32, max_k int) ([]u32, []f32
 
 pub struct TreeCandidateEdge {
 pub:
-	parent_idx int
-	token_id   u32
-	cond_prob  f32
+	parent_idx     int
+	token_id       u32
+	cond_prob      f32
 	is_code_bridge bool
 }
 
@@ -493,10 +501,10 @@ pub fn (m &Eagle3D2tMapper) target_to_draft(target_id u32) int {
 
 pub struct ExternalCascadeTier {
 pub:
-	name         string
-	draft_width  int
-	cost_ms      f64
-	min_accept   f64
+	name        string
+	draft_width int
+	cost_ms     f64
+	min_accept  f64
 }
 
 pub struct ExternalCascadeConfig {
@@ -520,7 +528,11 @@ pub fn cascade_select_tier(cfg ExternalCascadeConfig, expected_accept f64, base_
 		if latency_budget_ms > 0.0 && total_ms > latency_budget_ms {
 			continue
 		}
-		tps := (1.0 + expected_accept * f64(t.draft_width)) / (if total_ms > 1e-6 { total_ms } else { 1e-6 })
+		tps := (1.0 + expected_accept * f64(t.draft_width)) / (if total_ms > 1e-6 {
+			total_ms
+		} else {
+			1e-6
+		})
 		if best < 0 || tps > best_tps {
 			best = i
 			best_tps = tps
@@ -531,50 +543,55 @@ pub fn cascade_select_tier(cfg ExternalCascadeConfig, expected_accept f64, base_
 
 pub struct DrafterDispatchConfig {
 pub:
-	dfly2_cfg            Dfly2CrossQsaConfig
-	requested_width      int
-	batch_size           int
-	markov_max_steps     int
-	markov_min_conf      f32
-	markov_from_tok      u32
-	markov_to_tok        u32
-	markov_prob          f32
-	tree_root_tok        u32
-	tree_edges           []TreeCandidateEdge
-	tree_max_nodes       int
-	tree_max_depth       int
-	code_bridge_boost    f32
-	target_next_at_node  []u32
-	lilicorr_lr          f64
-	lilicorr_margin      f64
-	eagle3_target_vocab  int
-	eagle3_d2t_offsets   []int
-	eagle3_draft_id      int
-	eagle3_target_id     u32
-	cascade_cfg          ExternalCascadeConfig
-	expected_accept      f64
-	base_verify_ms       f64
-	latency_budget_ms    f64
+	dfly2_cfg           Dfly2CrossQsaConfig
+	requested_width     int
+	batch_size          int
+	markov_max_steps    int
+	markov_min_conf     f32
+	markov_from_tok     u32
+	markov_to_tok       u32
+	markov_prob         f32
+	tree_root_tok       u32
+	tree_edges          []TreeCandidateEdge
+	tree_max_nodes      int
+	tree_max_depth      int
+	code_bridge_boost   f32
+	target_next_at_node []u32
+	lilicorr_lr         f64
+	lilicorr_margin     f64
+	eagle3_target_vocab int
+	eagle3_d2t_offsets  []int
+	eagle3_draft_id     int
+	eagle3_target_id    u32
+	eagle3_tap_layers   [3]int
+	eagle3_hidden_low   []f32
+	eagle3_hidden_mid   []f32
+	eagle3_hidden_high  []f32
+	cascade_cfg         ExternalCascadeConfig
+	expected_accept     f64
+	base_verify_ms      f64
+	latency_budget_ms   f64
 }
 
 pub struct DrafterDispatchResult {
 pub:
-	selected_profile ?DrafterProfile
-	dfly2_plan       Dfly2GraphPlan
-	markov_tokens    []u32
-	markov_confs     []f32
-	tree             BestFirstTree
-	tree_verify      TreeVerifyResult
-	lilicorr_prob    f64
-	mapped_target_id ?u32
-	mapped_draft_id  int
-	cascade_tier     int
+	selected_profile    ?DrafterProfile
+	dfly2_plan          Dfly2GraphPlan
+	markov_tokens       []u32
+	markov_confs        []f32
+	tree                BestFirstTree
+	tree_verify         TreeVerifyResult
+	lilicorr_prob       f64
+	mapped_target_id    ?u32
+	mapped_draft_id     int
+	eagle3_fused_hidden []f32
+	cascade_tier        int
 }
 
 // dispatch_registered_drafter selects the best enabled profile from the registry and
 // dispatches only the configured drafter planner, tree verifier, calibrator, vocab mapper,
 // or cascade tier requested in cfg.
-pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeController, base_decode_ms f64, require_tree bool, cfg DrafterDispatchConfig) DrafterDispatchResult {
+pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeController, base_decode_ms f64, require_tree bool, cfg &DrafterDispatchConfig) DrafterDispatchResult {
 	sel := reg.select_best(base_decode_ms, require_tree)
 	dfly2_plan := if cfg.requested_width > 0 {
 		dfly2_plan_step(cfg.dfly2_cfg, cfg.requested_width, cfg.batch_size)
@@ -596,8 +613,12 @@ pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeCo
 		tver = verify_draft_tree(tree, cfg.target_next_at_node)
 	}
 	lc_prob := if cfg.lilicorr_lr > 0.0 || cfg.lilicorr_margin != 0.0 {
-		lc := new_lilicorr_calibrator(cfg.lilicorr_lr)
-		lc.predict_accept_prob(cfg.lilicorr_margin)
+		mut lc := new_lilicorr_calibrator(cfg.lilicorr_lr)
+		pred := lc.predict_accept_prob(cfg.lilicorr_margin)
+		if cfg.expected_accept > 0.0 {
+			lc.observe(cfg.lilicorr_margin, cfg.expected_accept >= 0.5)
+		}
+		pred
 	} else {
 		0.0
 	}
@@ -608,6 +629,14 @@ pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeCo
 		mapped_t = mapper.draft_to_target(cfg.eagle3_draft_id)
 		mapped_d = mapper.target_to_draft(cfg.eagle3_target_id)
 	}
+	mut eagle3_fused := []f32{}
+	if cfg.eagle3_hidden_low.len > 0 && cfg.eagle3_hidden_mid.len > 0
+		&& cfg.eagle3_hidden_high.len > 0 {
+		mix := cognition.new_eagle3_feature_mix(cfg.eagle3_tap_layers[0], cfg.eagle3_tap_layers[1],
+			cfg.eagle3_tap_layers[2])
+		eagle3_fused = mix.fuse_hidden_f32(cfg.eagle3_hidden_low, cfg.eagle3_hidden_mid,
+			cfg.eagle3_hidden_high)
+	}
 	tier := if cfg.cascade_cfg.tiers.len > 0 {
 		cascade_select_tier(cfg.cascade_cfg, cfg.expected_accept, cfg.base_verify_ms,
 			cfg.latency_budget_ms)
@@ -615,15 +644,16 @@ pub fn (reg &DrafterRegistry) dispatch_registered_drafter(tree_ctrl &SmartTreeCo
 		-1
 	}
 	return DrafterDispatchResult{
-		selected_profile: sel
-		dfly2_plan:       dfly2_plan
-		markov_tokens:    mtoks
-		markov_confs:     mconfs
-		tree:             tree
-		tree_verify:      tver
-		lilicorr_prob:    lc_prob
-		mapped_target_id: mapped_t
-		mapped_draft_id:  mapped_d
-		cascade_tier:     tier
+		selected_profile:    sel
+		dfly2_plan:          dfly2_plan
+		markov_tokens:       mtoks
+		markov_confs:        mconfs
+		tree:                tree
+		tree_verify:         tver
+		lilicorr_prob:       lc_prob
+		mapped_target_id:    mapped_t
+		mapped_draft_id:     mapped_d
+		eagle3_fused_hidden: eagle3_fused
+		cascade_tier:        tier
 	}
 }

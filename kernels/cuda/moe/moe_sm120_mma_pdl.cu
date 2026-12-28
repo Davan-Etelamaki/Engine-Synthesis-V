@@ -31,6 +31,7 @@ __device__ __forceinline__ float decode_ue4m3_byte(uint8_t s) {
 
 __device__ __forceinline__ float decode_ue8m0_byte(uint8_t s) {
     if (s == 0xFFu) return 0.0f;
+    if (s == 0x00u) return __uint_as_float(0x00400000u);  // 2^-127 (IEEE FP32 subnormal)
     uint32_t bits = ((uint32_t)s) << 23;
     return __uint_as_float(bits);
 }
@@ -723,7 +724,9 @@ es_status_t es_moe_sublayer_pdl_megakernel_f16(
         }
         coop_supported = (cached_coop == 2) ? 1 : 0;
     }
-    if (coop_supported && !es_internal::device_supports_pdl()) {
+    // Prefer cooperative launch whenever supported so multi-CTA grid barriers
+    // synchronize safely across all SMs; PDL launch is only valid for single-CTA.
+    if (coop_supported) {
         const half* x_h = (const half*)x_f16;
         const half* nw_h = (const half*)norm_w_f16;
         const half* gw_h = (const half*)gate_w_f16;
@@ -744,6 +747,7 @@ es_status_t es_moe_sublayer_pdl_megakernel_f16(
             (cudaStream_t)stream);
         return cerr == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
+    if (num_ctas > 1) return ES_ERR_UNSUPPORTED;
 
     cudaError_t err = es_internal::launch_kernel_pdl(
         moe_sublayer_pdl_megakernel_f16_kernel,

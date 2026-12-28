@@ -220,6 +220,7 @@ inline uint8_t cpu_encode_e4m3(float x) {
 
 inline double cpu_decode_ue8m0(uint8_t b) {
     if (b == 0xFFu) return 0.0;
+    if (b == 0x00u) return std::ldexp(1.0, -127);
     uint32_t bits = ((uint32_t)b) << 23;
     float f = 0.0f;
     std::memcpy(&f, &bits, sizeof(f));
@@ -404,7 +405,10 @@ void test_singleton_share(int& fails) {
                 pass ? "PASS" : "FAIL", got_swaps, uniq_before.size(), uniq_after.size(),
                 err.max_abs, err.rel_l2, (int)adv_noop_ok, sab_err.max_abs);
 
-    cudaFree(d_ids); cudaFree(d_wts); cudaFree(d_logits); cudaFree(d_swaps);
+    cudaFree(d_ids);
+    cudaFree(d_wts);
+    cudaFree(d_logits);
+    cudaFree(d_swaps);
 }
 
 // ============================================================================
@@ -468,7 +472,11 @@ void test_route_prior_soft_keep_and_lookahead(int& fails) {
                 double v = (double)h_logits[r * num_experts + e] + (double)resident_bonus + (double)h_bias[e];
                 if (v > best_rv || (v == best_rv && (best_re < 0 || e < best_re))) { best_rv = v; best_re = e; }
             }
-            if (best_re >= 0) { ids[k] = best_re; vals[k] = best_rv; swapped = true; }
+            if (best_re >= 0) {
+                ids[k] = best_re;
+                vals[k] = best_rv;
+                swapped = true;
+            }
         }
         if (swapped) {
             double mx2 = -1e30, se2 = 0.0;
@@ -572,8 +580,16 @@ void test_route_prior_soft_keep_and_lookahead(int& fails) {
     std::printf("[%s] route_prior+soft+lookahead: keep_ok=%d route_err=%.3e more_err=%.3e sab_caught=%d\n",
                 pass ? "PASS" : "FAIL", (int)keep_ok, r_err.max_abs, m_err.max_abs, (int)sab_caught);
 
-    cudaFree(d_logits); cudaFree(d_res); cudaFree(d_bias); cudaFree(d_ids); cudaFree(d_wts);
-    cudaFree(d_x); cudaFree(d_nw); cudaFree(d_sc); cudaFree(d_pf_ids); cudaFree(d_pf_sc);
+    cudaFree(d_logits);
+    cudaFree(d_res);
+    cudaFree(d_bias);
+    cudaFree(d_ids);
+    cudaFree(d_wts);
+    cudaFree(d_x);
+    cudaFree(d_nw);
+    cudaFree(d_sc);
+    cudaFree(d_pf_ids);
+    cudaFree(d_pf_sc);
 }
 
 // ============================================================================
@@ -728,9 +744,17 @@ void test_sm120_nvfp4_mxfp8_grouped_mma(int& fails) {
     std::printf("[%s] sm120a_nvfp4+mxfp8_mma: nvfp4_rel=%.3e mxfp8_rel=%.3e sab_err=%.3e\n",
                 pass ? "PASS" : "FAIL", err4.rel_l2, err8.rel_l2, sab_err4.max_abs);
 
-    cudaFree(d_a4); cudaFree(d_asf4); cudaFree(d_b4); cudaFree(d_bsf4);
-    cudaFree(d_a8); cudaFree(d_asf8); cudaFree(d_b8); cudaFree(d_bsf8);
-    cudaFree(d_offs); cudaFree(d_eids); cudaFree(d_out);
+    cudaFree(d_a4);
+    cudaFree(d_asf4);
+    cudaFree(d_b4);
+    cudaFree(d_bsf4);
+    cudaFree(d_a8);
+    cudaFree(d_asf8);
+    cudaFree(d_b8);
+    cudaFree(d_bsf8);
+    cudaFree(d_offs);
+    cudaFree(d_eids);
+    cudaFree(d_out);
 }
 
 // ============================================================================
@@ -861,8 +885,14 @@ void test_fused_router_swapab_prefetch(int& fails) {
     std::printf("[%s] fused_router+SwapAB+prefetch: swiglu_rel=%.3e swapab_rel=%.3e sab_err=%.3e\n",
                 pass ? "PASS" : "FAIL", sw_err.rel_l2, swap_err.rel_l2, sab_err.max_abs);
 
-    cudaFree(d_x); cudaFree(d_rw); cudaFree(d_wg); cudaFree(d_wu);
-    cudaFree(d_sw); cudaFree(d_y); cudaFree(d_ids); cudaFree(d_wts);
+    cudaFree(d_x);
+    cudaFree(d_rw);
+    cudaFree(d_wg);
+    cudaFree(d_wu);
+    cudaFree(d_sw);
+    cudaFree(d_y);
+    cudaFree(d_ids);
+    cudaFree(d_wts);
     cudaFree(d_ptrs); cudaFree(d_pf);
 }
 
@@ -972,8 +1002,13 @@ void test_cluster_dsmem_router_and_rmsnorm(int& fails) {
     std::printf("[%s] cluster_dsmem_router+rmsnorm: router_err=%.3e norm_rel=%.3e sab_err=%.3e\n",
                 pass ? "PASS" : "FAIL", wt_err.max_abs, n_err.rel_l2, sab_err.max_abs);
 
-    cudaFree(d_x); cudaFree(d_res); cudaFree(d_nw); cudaFree(d_rw);
-    cudaFree(d_out); cudaFree(d_ids); cudaFree(d_wts);
+    cudaFree(d_x);
+    cudaFree(d_res);
+    cudaFree(d_nw);
+    cudaFree(d_rw);
+    cudaFree(d_out);
+    cudaFree(d_ids);
+    cudaFree(d_wts);
 }
 
 // ============================================================================
@@ -1092,8 +1127,14 @@ void test_sublayer_pdl_megakernel(int& fails) {
     std::printf("[%s] sublayer_pdl_megakernel: ep1_rel=%.3e ep2_nomemset_rel=%.3e sab_err=%.3e\n",
                 pass ? "PASS" : "FAIL", e1.rel_l2, e2.rel_l2, sab_err.max_abs);
 
-    cudaFree(d_x); cudaFree(d_nw); cudaFree(d_wg); cudaFree(d_wu);
-    cudaFree(d_wd); cudaFree(d_out); cudaFree(d_scratch); cudaFree(d_sentinel);
+    cudaFree(d_x);
+    cudaFree(d_nw);
+    cudaFree(d_wg);
+    cudaFree(d_wu);
+    cudaFree(d_wd);
+    cudaFree(d_out);
+    cudaFree(d_scratch);
+    cudaFree(d_sentinel);
 }
 
 // ============================================================================
@@ -1145,7 +1186,10 @@ void test_fp8_w8a8_mma_and_cublaslt(int& fails) {
         CUDA_CHECK(cudaMemcpy(got.data(), d_out, got.size() * sizeof(half), cudaMemcpyDeviceToHost));
         ErrStats e = compute_err_f16_vs_f64(got.data(), ref.data(), got.size());
 
-        cudaFree(d_a); cudaFree(d_b); cudaFree(d_aux); cudaFree(d_out);
+        cudaFree(d_a);
+        cudaFree(d_b);
+        cudaFree(d_aux);
+        cudaFree(d_out);
         return e;
     };
 
@@ -1167,7 +1211,9 @@ void test_fp8_w8a8_mma_and_cublaslt(int& fails) {
     std::vector<uint8_t> h_a(16 * 64, cpu_encode_e4m3(1.0f));
     std::vector<uint8_t> h_b(16 * 64, cpu_encode_e4m3(1.0f));
     uint8_t *da = nullptr, *db = nullptr; half* dout = nullptr;
-    CUDA_CHECK(cudaMalloc(&da, h_a.size())); CUDA_CHECK(cudaMalloc(&db, h_b.size())); CUDA_CHECK(cudaMalloc(&dout, 16 * 16 * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&da, h_a.size()));
+    CUDA_CHECK(cudaMalloc(&db, h_b.size()));
+    CUDA_CHECK(cudaMalloc(&dout, 16 * 16 * sizeof(half)));
     CUDA_CHECK(cudaMemcpy(da, h_a.data(), h_a.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(db, h_b.data(), h_b.size(), cudaMemcpyHostToDevice));
     ES_CHECK(es_fp8_w8a8_linear_f16(da, db, scale_a * 2.0f, scale_b, nullptr, dout, 16, 16, 64, 0, 32, nullptr));
@@ -1177,7 +1223,9 @@ void test_fp8_w8a8_mma_and_cublaslt(int& fails) {
     std::vector<double> ref_ok(256, 64.0 * scale_a * scale_b);
     ErrStats sab_err = compute_err_f16_vs_f64(got_sab.data(), ref_ok.data(), 256);
     bool sab_caught = (sab_err.max_abs > 4.0f);
-    cudaFree(da); cudaFree(db); cudaFree(dout);
+    cudaFree(da);
+    cudaFree(db);
+    cudaFree(dout);
 
     bool pass = adv_k_ok && sab_caught &&
                 (e_none.rel_l2 < 1e-3f) && (e_bias.rel_l2 < 1e-3f) &&
@@ -1235,7 +1283,10 @@ void test_splitk_det_and_exl3_tall_relu2(int& fails) {
             break;
         }
     }
-    cudaFree(d_x); cudaFree(d_w); cudaFree(d_y); cudaFree(d_partials);
+    cudaFree(d_x);
+    cudaFree(d_w);
+    cudaFree(d_y);
+    cudaFree(d_partials);
 
     // --- Part B: EXL3 Tall-M / Rotated-Frag / ReLU^2 + Bit-Exact FP32-Accum Mode 3 ---
     const int32_t rows = 37;  // tall-M non-multiple-of-16
@@ -1319,7 +1370,11 @@ void test_splitk_det_and_exl3_tall_relu2(int& fails) {
     std::printf("[%s] splitk_det+exl3_tall_relu2: sk_rel=%.3e det10x=%d mma_rel=%.3e m3_relu2_rel=%.3e sab_err=%.3e\n",
                 pass ? "PASS" : "FAIL", sk_err.rel_l2, (int)bit_exact_10x, e_mma.rel_l2, e_m3r2.rel_l2, sab_err.max_abs);
 
-    cudaFree(d_ex); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_ey); cudaFree(d_tr);
+    cudaFree(d_ex);
+    cudaFree(d_suh);
+    cudaFree(d_svh);
+    cudaFree(d_ey);
+    cudaFree(d_tr);
 }
 
 }  // namespace

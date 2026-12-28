@@ -202,3 +202,48 @@ fn test_shuffle_in_bucket_id_bijective_within_bucket() {
 	a2 := shuffle_in_bucket_id(5, 32, 101)
 	assert a1 == a2
 }
+
+fn test_ple_hot_row_cache_seqlock_concurrent_zero_tear() {
+	mut cache := new_ple_hot_row_cache(16, 16) or { panic('new_ple_hot_row_cache failed: ${err}') }
+	defer {
+		cache.free()
+	}
+	// Seed row 7 with constant 1.0 pattern.
+	row_init := []f32{len: 16, init: f32(1.0)}
+	assert cache.insert(7, row_init)
+	mut out := []f32{len: 16}
+
+	// Simulate an active writer (odd seqlock): lookup must fail closed instead of returning torn data.
+	slot := cache.slot_index(7)
+	unsafe {
+		cache.seqs[slot] = 1
+	}
+	assert !cache.lookup(7, mut out)
+	unsafe {
+		cache.seqs[slot] = 2
+	}
+	assert cache.lookup(7, mut out)
+	for v in out {
+		assert v == f32(1.0)
+	}
+
+	// Spawn a writer updating row 7 with uniform constant values while reader asserts zero tearing.
+	w := spawn fn (mut c PleHotRowCache) {
+		for k := 1; k <= 500; k++ {
+			row := []f32{len: 16, init: f32(k)}
+			_ = c.insert(7, row)
+		}
+	}(mut cache)
+	mut ok_reads := 0
+	for _ in 0 .. 1000 {
+		if cache.lookup(7, mut out) {
+			ok_reads++
+			first := out[0]
+			for i := 1; i < 16; i++ {
+				assert out[i] == first, 'seqlock observed torn row: out[0]=${first} out[${i}]=${out[i]}'
+			}
+		}
+	}
+	w.wait()
+	assert ok_reads > 0
+}

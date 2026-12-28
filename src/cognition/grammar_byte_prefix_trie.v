@@ -814,6 +814,25 @@ pub fn json_fsm_allowed_bytes(fsm JsonGrammarFsm) [4]u64 {
 	mut m := [4]u64{}
 	if fsm.in_string {
 		if fsm.unicode_hex_rem > 0 {
+			if fsm.await_low_surrogate == 3 {
+				if fsm.unicode_hex_rem == 4 {
+					set_byte_bit(mut m, `d`)
+					set_byte_bit(mut m, `D`)
+					return m
+				}
+				if fsm.unicode_hex_rem == 3 {
+					for c := u8(`c`); c <= u8(`f`); c++ {
+						set_byte_bit(mut m, c)
+					}
+					for c := u8(`C`); c <= u8(`F`); c++ {
+						set_byte_bit(mut m, c)
+					}
+					return m
+				}
+			} else if fsm.unicode_hex_rem == 1 && fsm.unicode_val >= 0x0dc0
+				&& fsm.unicode_val <= 0x0dff {
+				return m
+			}
 			for c := u8(`0`); c <= u8(`9`); c++ {
 				set_byte_bit(mut m, c)
 			}
@@ -823,6 +842,14 @@ pub fn json_fsm_allowed_bytes(fsm JsonGrammarFsm) [4]u64 {
 			for c := u8(`A`); c <= u8(`F`); c++ {
 				set_byte_bit(mut m, c)
 			}
+			return m
+		}
+		if fsm.await_low_surrogate == 1 {
+			set_byte_bit(mut m, `\\`)
+			return m
+		}
+		if fsm.await_low_surrogate == 2 {
+			set_byte_bit(mut m, `u`)
 			return m
 		}
 		if fsm.escaped {
@@ -935,13 +962,13 @@ mut:
 	count int
 }
 
-fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm &JsonGrammarFsm, mut mask VocabBitmask, mut visited TrieVisitCounter) {
+fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm &JsonGrammarFsm, guard &JsonDegenerationGuard, mut mask VocabBitmask, mut visited TrieVisitCounter) {
 	visited.count++
 	node := t.nodes[node_idx]
 	for ti := node.token_start; ti < node.token_end; ti++ {
 		mask.set_allowed(int(t.token_ids[ti]))
 	}
-	allowed := json_fsm_allowed_bytes(*fsm)
+	allowed := guard.filter_allowed_bytes(json_fsm_allowed_bytes(*fsm))
 	inter := t.intersect_byte_mask(node_idx, allowed)
 	for w := 0; w < 4; w++ {
 		mut word := inter[w]
@@ -955,7 +982,29 @@ fn (t &TokenizerPrefixTree) dfs_json_mask(node_idx int, fsm &JsonGrammarFsm, mut
 			}
 			mut next_fsm := *fsm
 			if next_fsm.feed_byte(b) {
-				t.dfs_json_mask(child_idx, &next_fsm, mut mask, mut visited)
+				mut next_guard := JsonDegenerationGuard{
+					cfg:                     guard.cfg
+					consecutive_whitespaces: guard.consecutive_whitespaces
+					array_lengths:           guard.array_lengths.clone()
+					array_caps:              guard.array_caps.clone()
+				}
+				next_guard.advance_byte(b)
+				if !next_fsm.in_string {
+					if b == `[` {
+						next_guard.enter_array(-1, 0)
+					} else if b == `,` && next_guard.array_lengths.len > 0 {
+						next_guard.record_array_item() or {
+							eprintln('[cognition] warn=json_degen_record_array_item_rejected node=${node_idx} err=${err}')
+							continue
+						}
+					} else if b == `]` && next_guard.array_lengths.len > 0 {
+						next_guard.exit_array() or {
+							eprintln('[cognition] warn=json_degen_exit_array_rejected node=${node_idx} err=${err}')
+							continue
+						}
+					}
+				}
+				t.dfs_json_mask(child_idx, &next_fsm, &next_guard, mut mask, mut visited)
 			}
 		}
 	}
@@ -968,8 +1017,9 @@ pub fn (t &TokenizerPrefixTree) compile_json_mask_trie(fsm JsonGrammarFsm) (Voca
 	if t.nodes.len == 0 {
 		return mask, 0
 	}
+	guard := new_json_degeneration_guard(JsonDegenerationGuardConfig{})
 	mut visited := TrieVisitCounter{}
-	t.dfs_json_mask(0, &fsm, mut mask, mut visited)
+	t.dfs_json_mask(0, &fsm, &guard, mut mask, mut visited)
 	return mask, visited.count
 }
 

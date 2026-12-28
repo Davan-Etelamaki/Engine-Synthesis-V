@@ -293,10 +293,10 @@ pub:
 
 pub struct BidirMarkovStepResult {
 pub:
-	mask            Slot0CleanBidirMask
-	new_prefix_len  int
-	updated         bool
-	proposed_top_k  []int
+	mask           Slot0CleanBidirMask
+	new_prefix_len int
+	updated        bool
+	proposed_top_k []int
 }
 
 // run_bidir_markov_draft_step runs a single read-only prefix bidirectional draft block
@@ -323,24 +323,24 @@ pub fn run_bidir_markov_draft_step(cfg &BidirMarkovStepConfig) !BidirMarkovStepR
 
 pub struct GdnShortlistStepConfig {
 pub:
-	ring_capacity   int
-	seq_pos         int
-	token_id        u32
-	conv_sample     f32
-	accepted_pos    int
-	do_rollback     bool
-	old_prefix_len  int
-	new_prefix_len  int
-	new_epoch       u64
-	static_base     []u32
-	static_cap      int
-	dynamic_cap     int
-	context_tokens  []u32
-	query_full_id   u32
-	topk_scores     []f32
-	topk_ids        []u32
-	topk_k          int
-	topk_num_ctas   int
+	ring_capacity  int
+	seq_pos        int
+	token_id       u32
+	conv_sample    f32
+	accepted_pos   int
+	do_rollback    bool
+	old_prefix_len int
+	new_prefix_len int
+	new_epoch      u64
+	static_base    []u32
+	static_cap     int
+	dynamic_cap    int
+	context_tokens []u32
+	query_full_id  u32
+	topk_scores    []f32
+	topk_ids       []u32
+	topk_k         int
+	topk_num_ctas  int
 }
 
 pub struct GdnShortlistStepResult {
@@ -377,7 +377,11 @@ pub fn run_gdn_shortlist_draft_step(mut ring GdnReplayRing, cfg &GdnShortlistSte
 	mut sl := new_dynamic_draft_shortlist(cfg.static_base, cfg.static_cap, cfg.dynamic_cap)
 	added := sl.ingest_context_tokens(cfg.context_tokens)
 	short_id := sl.to_short_id(cfg.query_full_id)
-	rt_id := sl.to_full_id(short_id)
+	rt_id := if short_id >= 0 && short_id < sl.len() {
+		sl.to_full_id(short_id)
+	} else {
+		?u32(none)
+	}
 	topk := radix_topk_1024_4stage(cfg.topk_scores, cfg.topk_ids, cfg.topk_k, cfg.topk_num_ctas)
 	return GdnShortlistStepResult{
 		pushed:          pushed
@@ -413,11 +417,11 @@ pub:
 
 pub struct HybridMtpStepResult {
 pub:
-	kv_plan        HybridDrafterKvPlan
-	target_layer   int
-	head_slot      int
-	step_decision  MtpStepDecision
-	graft_verdict  SuffixGraftVerdict
+	kv_plan       HybridDrafterKvPlan
+	target_layer  int
+	head_slot     int
+	step_decision MtpStepDecision
+	graft_verdict SuffixGraftVerdict
 }
 
 // run_hybrid_mtp_draft_step validates a virtual head-packed drafter KV plan, resolves the
@@ -429,6 +433,9 @@ pub fn run_hybrid_mtp_draft_step(cfg &HybridMtpStepConfig) !HybridMtpStepResult 
 	layer_idx, slot_off := plan.locate_draft_head(cfg.probe_head_idx)!
 	mut ctrl := new_adaptive_mtp_controller(cfg.tau, cfg.max_steps, cfg.d1_t1_min_conf)!
 	step_dec := ctrl.evaluate_step(cfg.logits, cfg.is_stochastic)!
+	if !step_dec.continue_draft {
+		ctrl.reset()
+	}
 	graft := evaluate_stochastic_suffix_graft(cfg.temp, cfg.match_count, cfg.match_len,
 		cfg.dist_verified)
 	return HybridMtpStepResult{
@@ -493,73 +500,73 @@ pub fn run_ncm_draft_step(cfg &NcmDraftStepConfig) !NcmDraftStepResult {
 
 pub struct RecGenStepConfig {
 pub:
-	context_tokens      []u32
-	max_hot_types       int
-	cold_types_per_cta  int
-	query               []f32
-	base_keys           [][]f32
-	base_vals           [][]f32
-	stage_logits        []f32
-	split_cfg           SplitShapeConfig
-	target_rms          f64
-	pass_idx            int
-	recursion_input     []f32
-	hidden              []f32
-	tap0                []f32
-	tap1                []f32
-	w0                  f32
-	w1                  f32
-	w2                  f32
-	lora_down           [][]f32
-	lora_up             [][]f32
-	shortlist_lm_head   [][]f32
-	recgen_cfg          RecGenConfig
-	ring_window         int
-	prefix_slots        int
-	coarse_stride       int
-	kv_tokens           []u32
-	kv_keys             [][]f32
-	kv_vals             [][]f32
-	kv_verified         bool
-	hc_num_streams      int
-	hc_r_in             []f32
-	hc_b_in             f32
-	hc_z_in             []f32
-	hc_dt               f64
-	hc_log_a            f64
-	hc_proj             []f32
-	hc_h1               []f32
-	hc_a00              f32
-	hc_a10              f32
-	hc_norm_w           []f32
-	hc_eps              f64
-	gemv_m_passes       int
-	gemv_n_out          int
-	gemv_k_in           int
-	gemv_block_n        int
-	gemv_block_k        int
-	gemv_x_passes       [][]f32
-	gemv_w_nk           [][]f32
-	fb_prev_proj        []f32
-	fb_gate_logits      []f32
-	fb_alpha            f64
-	fb_doc_boundary     bool
+	context_tokens     []u32
+	max_hot_types      int
+	cold_types_per_cta int
+	query              []f32
+	base_keys          [][]f32
+	base_vals          [][]f32
+	stage_logits       []f32
+	split_cfg          SplitShapeConfig
+	target_rms         f64
+	pass_idx           int
+	recursion_input    []f32
+	hidden             []f32
+	tap0               []f32
+	tap1               []f32
+	w0                 f32
+	w1                 f32
+	w2                 f32
+	lora_down          [][]f32
+	lora_up            [][]f32
+	shortlist_lm_head  [][]f32
+	recgen_cfg         RecGenConfig
+	ring_window        int
+	prefix_slots       int
+	coarse_stride      int
+	kv_tokens          []u32
+	kv_keys            [][]f32
+	kv_vals            [][]f32
+	kv_verified        bool
+	hc_num_streams     int
+	hc_r_in            []f32
+	hc_b_in            f32
+	hc_z_in            []f32
+	hc_dt              f64
+	hc_log_a           f64
+	hc_proj            []f32
+	hc_h1              []f32
+	hc_a00             f32
+	hc_a10             f32
+	hc_norm_w          []f32
+	hc_eps             f64
+	gemv_m_passes      int
+	gemv_n_out         int
+	gemv_k_in          int
+	gemv_block_n       int
+	gemv_block_k       int
+	gemv_x_passes      [][]f32
+	gemv_w_nk          [][]f32
+	fb_prev_proj       []f32
+	fb_gate_logits     []f32
+	fb_alpha           f64
+	fb_doc_boundary    bool
 }
 
 pub struct RecGenStepResult {
 pub:
-	buckets           HotColdCtaBuckets
-	dedup_out         []f32
-	type_mass         []f64
-	split_plan        SplitShapePlan
-	normed_hidden     []f32
-	draft_result      RecGenDraftResult
-	effective_kv_len  int
-	hc_plan           FusedHcPlan
-	hc_output         []f32
-	gemv_desc         SmallMGemvDescriptor
-	gemv_output       [][]f32
-	feedback_output   []f32
+	buckets          HotColdCtaBuckets
+	dedup_out        []f32
+	type_mass        []f64
+	split_plan       SplitShapePlan
+	normed_hidden    []f32
+	draft_result     RecGenDraftResult
+	effective_kv_len int
+	hc_plan          FusedHcPlan
+	hc_output        []f32
+	gemv_desc        SmallMGemvDescriptor
+	gemv_output      [][]f32
+	feedback_output  []f32
 }
 
 // run_recgen_draft_step executes zero-MTP RecGen drafting including active-token dedup
@@ -606,13 +613,13 @@ pub fn run_recgen_draft_step(cfg &RecGenStepConfig) !RecGenStepResult {
 
 pub struct CoupledVerifyOutcome {
 pub:
-	tok_f64        int
-	key_f64        f64
-	tok_f32        int
-	key_f32        f64
-	penalized      []f64
-	marginal_dist  []f64
-	rescue         PrefixRescueResult
+	tok_f64       int
+	key_f64       f64
+	tok_f32       int
+	key_f32       f64
+	penalized     []f64
+	marginal_dist []f64
+	rescue        PrefixRescueResult
 }
 
 // run_coupled_verify_step executes Gumbel-max coupled sampling, mirrored penalty ring

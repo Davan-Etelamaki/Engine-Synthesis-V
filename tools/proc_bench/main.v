@@ -8,9 +8,12 @@ import time
 #flag -I @DIR
 #flag @DIR/perf_probe.c
 #flag @DIR/gpu_telemetry.c
+#flag @DIR/fdr_trace.c
 #flag -ldl
+#flag -lpthread
 #include "perf_probe.h"
 #include "gpu_telemetry.h"
+#include "fdr_trace.h"
 
 struct C.es_proc_sample_t {
 	wall_ns               i64
@@ -27,6 +30,7 @@ struct C.es_proc_sample_t {
 	exit_code             int
 	term_signal           int
 	hw_counters_available int
+	perf_ioctl_ok         int
 	probe_errno           int
 	stderr_len            int
 	stderr_truncated      int
@@ -43,18 +47,46 @@ struct C.es_gpu_snapshot_t {
 	throttle_reasons u64
 }
 
+struct C.es_fdr_ring_t {}
+
+struct C.es_fdr_ring_stats_t {
+	capacity_bytes u64
+	extents_bytes  u64
+	write_pos      u64
+	fn_count       u64
+	meta_count     u64
+	undone_count   u64
+	wrap_count     u64
+}
+
 fn C.es_perf_probe_run(argv &&char, out &C.es_proc_sample_t) int
+fn C.es_perf_probe_spawn_pgroup(argv &&char, out_pid &int) int
+fn C.es_perf_probe_poll_child(pid int, out_done &int, out_exit_code &int, out_term_sig &int, out_max_rss_kib &i64) int
+fn C.es_perf_probe_kill_pgroup(pid int, grace_ms int) int
 fn C.es_perf_probe_burn(iters u64) u64
+fn C.es_fdr_ring_create(capacity_bytes u64) &C.es_fdr_ring_t
+fn C.es_fdr_ring_destroy(ring &C.es_fdr_ring_t)
+fn C.es_fdr_record_enter(ring &C.es_fdr_ring_t, func_id u32, tsc u64) int
+fn C.es_fdr_record_exit(ring &C.es_fdr_ring_t, func_id u32, tsc u64, undo_threshold_ticks u64) int
+fn C.es_fdr_record_meta(ring &C.es_fdr_ring_t, meta_kind u8, tid u32, value u64) int
+fn C.es_fdr_get_stats(ring &C.es_fdr_ring_t, out &C.es_fdr_ring_stats_t) int
+fn C.es_fdr_read_bytes(ring &C.es_fdr_ring_t, offset u64, out_buf &u8, len u64) int
+fn C.es_fdr_fn_record_size() int
+fn C.es_fdr_meta_record_size() int
 fn C.es_gpu_telemetry_init(device_index int) int
 fn C.es_gpu_telemetry_sample(out &C.es_gpu_snapshot_t) int
+fn C.es_gpu_telemetry_ticker_start(interval_ms int) int
+fn C.es_gpu_telemetry_ticker_stop(out &C.es_gpu_snapshot_t) int
 fn C.es_gpu_telemetry_shutdown()
 
 struct BenchConfig {
 mut:
 	min_samples        int    = 3
 	duration_ms        i64    = 3000
-	max_samples        int    = 1000
+	max_samples        int    = 10000
 	warmup             int    = 1
+	adaptive_mode      bool
+	mde_pct            f64
 	allow_failures     bool
 	json_output        bool
 	compare_mode       bool
@@ -68,6 +100,23 @@ mut:
 	alpha              f64    = 0.05
 	baseline_path      string
 	candidate_path     string
+	sweep_profile_path string
+	chrome_trace_path  string
+	tree_profile_mode  bool
+	sample_interval_ms i64 = 200
+	mem_guard_min_kib  i64
+	mem_guard_min_pct  f64
+	cold_resume_mode   bool
+	max_cold_kib       i64
+	max_growth_kib     i64
+	append_tsv_path    string
+	verify_tsv_path    string
+	median_2d_path     string
+	attrib_filter_path string
+	bind_floor_ms      f64
+	interval_gate_mode bool
+	interval_args      []f64
+	tsv_kvs            []string
 	commands           [][]string
 	burn_iters         u64
 	burn_mode          bool
@@ -164,10 +213,14 @@ fn probe_once_with_gpu(cmd []string, sample_gpu bool) !ProcSample {
 	}
 	mut g0 := C.es_gpu_snapshot_t{}
 	mut g1 := C.es_gpu_snapshot_t{}
+	mut gt := C.es_gpu_snapshot_t{}
 	mut ok0 := false
 	mut ok1 := false
+	mut okt := false
+	mut ticker_started := false
 	if sample_gpu {
 		ok0 = C.es_gpu_telemetry_sample(&g0) != 0
+		ticker_started = C.es_gpu_telemetry_ticker_start(50) != 0
 	}
 
 	mut c_argv := []&char{cap: cmd.len + 1}
@@ -179,6 +232,9 @@ fn probe_once_with_gpu(cmd []string, sample_gpu bool) !ProcSample {
 	rc := C.es_perf_probe_run(c_argv.data, &raw)
 
 	if sample_gpu {
+		if ticker_started {
+			okt = C.es_gpu_telemetry_ticker_stop(&gt) != 0
+		}
 		ok1 = C.es_gpu_telemetry_sample(&g1) != 0
 	}
 
@@ -195,7 +251,24 @@ fn probe_once_with_gpu(cmd []string, sample_gpu bool) !ProcSample {
 	mut slot_gpu := SlotTelemetry{
 		wall_ms: wall_ms
 	}
-	if ok0 && ok1 {
+	if okt {
+		mut max_tmp := gt.temp_c
+		if ok0 && g0.temp_c > max_tmp {
+			max_tmp = g0.temp_c
+		}
+		if ok1 && g1.temp_c > max_tmp {
+			max_tmp = g1.temp_c
+		}
+		slot_gpu = SlotTelemetry{
+			wall_ms:          wall_ms
+			gpu_available:    true
+			sm_clock_mhz:     f64(gt.sm_clock_mhz)
+			mem_clock_mhz:    f64(gt.mem_clock_mhz)
+			temp_c:           f64(max_tmp)
+			power_mw:         f64(gt.power_mw)
+			throttle_reasons: gt.throttle_reasons | g0.throttle_reasons | g1.throttle_reasons
+		}
+	} else if ok0 && ok1 {
 		slot_gpu = SlotTelemetry{
 			wall_ms:          wall_ms
 			gpu_available:    true
@@ -349,8 +422,12 @@ fn run_benchmark_samples(cmd []string, cfg BenchConfig) !([]ProcSample, int) {
 	}
 	mut samples := []ProcSample{cap: cfg.min_samples}
 	mut failed_count := 0
+	mut target_reps := cfg.max_samples
+	mut wall_vals := []f64{cap: cfg.min_samples}
 	sw := time.new_stopwatch()
-	for samples.len < cfg.max_samples {
+	eff_min := if cfg.adaptive_mode && cfg.min_samples < 3 { 3 } else { cfg.min_samples }
+	eff_max := if cfg.max_samples > 10000 { 10000 } else { cfg.max_samples }
+	for samples.len < eff_max {
 		s := probe_once_with_gpu(cmd, cfg.gpu_drift_gate)!
 		if s.exit_code != 0 || s.term_signal != 0 {
 			failed_count++
@@ -359,7 +436,21 @@ fn run_benchmark_samples(cmd []string, cfg BenchConfig) !([]ProcSample, int) {
 			}
 		}
 		samples << s
-		if samples.len >= cfg.min_samples && sw.elapsed().milliseconds() >= cfg.duration_ms {
+		wall_vals << f64(s.wall_ns) / 1_000_000.0
+		if cfg.adaptive_mode && cfg.mde_pct > 0.0 && samples.len >= eff_min {
+			ws := compute_metric_summary(wall_vals)
+			if ws.mean > 0.0 {
+				sigma_pct := (ws.std_dev / ws.mean) * 100.0
+				req := required_reps_for_mde(sigma_pct, cfg.mde_pct, cfg.alpha, 0.80)
+				if req >= eff_min {
+					target_reps = if req < eff_max { req } else { eff_max }
+				}
+			}
+			if samples.len >= target_reps {
+				break
+			}
+		}
+		if samples.len >= eff_min && sw.elapsed().milliseconds() >= cfg.duration_ms && (!cfg.adaptive_mode || cfg.mde_pct <= 0.0) {
 			break
 		}
 	}
@@ -514,7 +605,25 @@ fn print_usage() {
 	println('Options:')
 	println('  --min-samples N              Minimum samples per command (default: 3)')
 	println('  --duration-ms M              Target sampling duration in ms (default: 3000)')
-	println('  --max-samples K              Maximum samples cap (default: 1000)')
+	println('  --max-samples K              Maximum samples cap (default: 10000)')
+	println('  --adaptive                   Enable adaptive sampling (>=3 min, <=10000 max)')
+	println('  --mde-pct P                  Target minimum detectable effect % for --adaptive')
+	println('  --sweep-profile <spans.json> Compute sweep-line weighted critical path & recheck waste')
+	println('  --chrome-trace <out.json>    Export metadata-only Chrome Trace JSON from --sweep-profile')
+	println('  --tree-profile               Sample Linux /proc process tree (CPU%, RSS, swap/pageout deltas)')
+	println('  --sample-interval-ms MS      Tree sampling interval in ms (default: 200)')
+	println('  --mem-guard-min-kib K        Kill process group if MemAvailable drops below K KiB')
+	println('  --mem-guard-min-pct P        Kill process group if MemAvailable drops below P%')
+	println('  --cold-resume-rss            Measure cold-resume RSS separately from live growth')
+	println('  --max-cold-kib K             Cold-resume RSS delta limit in KiB')
+	println('  --max-growth-kib G           Live-growth RSS delta limit in KiB')
+	println('  --append-tsv <path>          Append forward-compatible TSV eval row (with --tsv-kv k=v)')
+	println('  --verify-tsv <path>          Parse and validate forward-compatible TSV eval log')
+	println('  --median-run-2d <runs.json>  Select 2D Euclidean median run from JSON points')
+	println('  --bind-floor-ms F            Subtract fixed no-op bind floor to compute net_p95')
+	println('  --attrib-filter <file.json>  Filter samples to num_engine_calls == 1')
+	println('  --interval-gate b0 b1 c0 c1 n m  Non-overlapping interval regression gate')
+	println('  --tsv-kv k=v                 Key/value column pair for --append-tsv (repeatable)')
 	println('  --warmup W                   Warmup runs before measurement (default: 1)')
 	println('  --allow-failures             Continue sampling when command exits non-zero')
 	println('  --threshold-pct P            Practical significance threshold % (default: 5.0)')
@@ -619,6 +728,165 @@ fn parse_cli_args(args []string) !BenchConfig {
 						return error('invalid --gpu-profile `${prof}` (expected discrete or unified)')
 					}
 					cfg.gpu_profile = prof
+					i += 2
+					continue
+				}
+				'--adaptive' {
+					cfg.adaptive_mode = true
+					i++
+					continue
+				}
+				'--mde-pct' {
+					if i + 1 >= args.len {
+						return error('--mde-pct requires a positive number')
+					}
+					cfg.mde_pct = args[i + 1].f64()
+					if cfg.mde_pct <= 0.0 || math.is_nan(cfg.mde_pct) || math.is_inf(cfg.mde_pct, 0) {
+						return error('--mde-pct must be finite and > 0')
+					}
+					i += 2
+					continue
+				}
+				'--sweep-profile' {
+					if i + 1 >= args.len {
+						return error('--sweep-profile requires a JSON path')
+					}
+					cfg.sweep_profile_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--chrome-trace' {
+					if i + 1 >= args.len {
+						return error('--chrome-trace requires an output JSON path')
+					}
+					cfg.chrome_trace_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--tree-profile' {
+					cfg.tree_profile_mode = true
+					i++
+					continue
+				}
+				'--sample-interval-ms' {
+					if i + 1 >= args.len {
+						return error('--sample-interval-ms requires an integer >= 20')
+					}
+					cfg.sample_interval_ms = args[i + 1].i64()
+					if cfg.sample_interval_ms < 20 {
+						return error('--sample-interval-ms must be >= 20')
+					}
+					i += 2
+					continue
+				}
+				'--mem-guard-min-kib' {
+					if i + 1 >= args.len {
+						return error('--mem-guard-min-kib requires an integer >= 1')
+					}
+					cfg.mem_guard_min_kib = args[i + 1].i64()
+					if cfg.mem_guard_min_kib < 1 {
+						return error('--mem-guard-min-kib must be >= 1')
+					}
+					i += 2
+					continue
+				}
+				'--mem-guard-min-pct' {
+					if i + 1 >= args.len {
+						return error('--mem-guard-min-pct requires a number in (0, 100)')
+					}
+					cfg.mem_guard_min_pct = args[i + 1].f64()
+					if cfg.mem_guard_min_pct <= 0.0 || cfg.mem_guard_min_pct >= 100.0 {
+						return error('--mem-guard-min-pct must be in (0, 100)')
+					}
+					i += 2
+					continue
+				}
+				'--cold-resume-rss' {
+					cfg.cold_resume_mode = true
+					i++
+					continue
+				}
+				'--max-cold-kib' {
+					if i + 1 >= args.len {
+						return error('--max-cold-kib requires an integer > 0')
+					}
+					cfg.max_cold_kib = args[i + 1].i64()
+					if cfg.max_cold_kib <= 0 {
+						return error('--max-cold-kib must be > 0')
+					}
+					i += 2
+					continue
+				}
+				'--max-growth-kib' {
+					if i + 1 >= args.len {
+						return error('--max-growth-kib requires an integer > 0')
+					}
+					cfg.max_growth_kib = args[i + 1].i64()
+					if cfg.max_growth_kib <= 0 {
+						return error('--max-growth-kib must be > 0')
+					}
+					i += 2
+					continue
+				}
+				'--append-tsv' {
+					if i + 1 >= args.len {
+						return error('--append-tsv requires a file path')
+					}
+					cfg.append_tsv_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--verify-tsv' {
+					if i + 1 >= args.len {
+						return error('--verify-tsv requires a file path')
+					}
+					cfg.verify_tsv_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--median-run-2d' {
+					if i + 1 >= args.len {
+						return error('--median-run-2d requires a JSON path')
+					}
+					cfg.median_2d_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--bind-floor-ms' {
+					if i + 1 >= args.len {
+						return error('--bind-floor-ms requires a number >= 0')
+					}
+					cfg.bind_floor_ms = args[i + 1].f64()
+					if cfg.bind_floor_ms < 0.0 || math.is_nan(cfg.bind_floor_ms) || math.is_inf(cfg.bind_floor_ms, 0) {
+						return error('--bind-floor-ms must be finite and >= 0')
+					}
+					i += 2
+					continue
+				}
+				'--attrib-filter' {
+					if i + 1 >= args.len {
+						return error('--attrib-filter requires a JSON path')
+					}
+					cfg.attrib_filter_path = args[i + 1]
+					i += 2
+					continue
+				}
+				'--interval-gate' {
+					if i + 6 >= args.len {
+						return error('--interval-gate requires 6 numbers: base_lo base_hi cand_lo cand_hi noise_floor min_rel_pct')
+					}
+					cfg.interval_gate_mode = true
+					for k in 1 .. 7 {
+						cfg.interval_args << args[i + k].f64()
+					}
+					i += 7
+					continue
+				}
+				'--tsv-kv' {
+					if i + 1 >= args.len {
+						return error('--tsv-kv requires k=v')
+					}
+					cfg.tsv_kvs << args[i + 1]
 					i += 2
 					continue
 				}
@@ -768,6 +1036,180 @@ fn main() {
 		exit(0)
 	}
 
+	if cfg.verify_tsv_path != '' {
+		raw := os.read_file(cfg.verify_tsv_path) or {
+			eprintln('FATAL: ${err}')
+			exit(2)
+		}
+		hdr, rows := parse_eval_tsv_rows(raw) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		println('verify_tsv: cols=${hdr.len} rows=${rows.len}')
+		exit(0)
+	}
+
+	if cfg.median_2d_path != '' {
+		raw := os.read_file(cfg.median_2d_path) or {
+			eprintln('FATAL: ${err}')
+			exit(2)
+		}
+		pts := json2.decode[[]RunPoint2D](raw) or {
+			eprintln('FATAL: failed to decode RunPoint2D array: ${err}')
+			exit(2)
+		}
+		idx, pt := select_median_run_2d(pts) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		if cfg.json_output {
+			println(json2.encode(pt))
+		} else {
+			println('median_run_2d: index=${idx} x=${pt.x:.3f} y=${pt.y:.3f}')
+		}
+		exit(0)
+	}
+
+	if cfg.attrib_filter_path != '' {
+		raw := os.read_file(cfg.attrib_filter_path) or {
+			eprintln('FATAL: ${err}')
+			exit(2)
+		}
+		samples := json2.decode[[]AttribSample](raw) or {
+			eprintln('FATAL: failed to decode AttribSample array: ${err}')
+			exit(2)
+		}
+		kept, dropped := filter_single_engine_call(samples)
+		if cfg.json_output {
+			println(json2.encode(kept))
+		} else {
+			println('attrib_filter: kept=${kept.len} dropped=${dropped}')
+		}
+		exit(0)
+	}
+
+	if cfg.interval_gate_mode {
+		ia := cfg.interval_args
+		ir := evaluate_interval_regression_gate(ia[0], ia[1], ia[2], ia[3], ia[4], ia[5]) or {
+			eprintln('FATAL: ${err}')
+			exit(2)
+		}
+		if cfg.json_output {
+			println(json2.encode(ir))
+		} else {
+			println('interval_gate: non_overlapping=${ir.non_overlapping} regression=${ir.is_regression} improvement=${ir.is_improvement} rel_delta_pct=${ir.rel_delta_pct:+.2f}% reason=${ir.reason}')
+		}
+		if cfg.fail_on_regression && ir.is_regression {
+			exit(1)
+		}
+		exit(0)
+	}
+
+	if cfg.append_tsv_path != '' {
+		mut cols := []string{}
+		mut vals := map[string]string{}
+		for kv in cfg.tsv_kvs {
+			eq := kv.index('=') or {
+				eprintln('FATAL: invalid --tsv-kv `${kv}` (expected k=v)')
+				exit(2)
+			}
+			k := kv[..eq]
+			v := kv[eq + 1..]
+			if k.len == 0 {
+				eprintln('FATAL: empty key in --tsv-kv `${kv}`')
+				exit(2)
+			}
+			cols << k
+			vals[k] = v
+		}
+		append_eval_tsv_row(cfg.append_tsv_path, cols, vals) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		exit(0)
+	}
+
+	if cfg.sweep_profile_path != '' {
+		raw := os.read_file(cfg.sweep_profile_path) or {
+			eprintln('FATAL: ${err}')
+			exit(2)
+		}
+		spans := json2.decode[[]TraceSpan](raw) or {
+			eprintln('FATAL: failed to decode TraceSpan array: ${err}')
+			exit(2)
+		}
+		res := compute_sweep_profile(spans) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		if cfg.chrome_trace_path != '' {
+			os.write_file(cfg.chrome_trace_path, export_chrome_trace_json(spans)) or {
+				eprintln('FATAL: failed to write chrome trace: ${err}')
+				exit(1)
+			}
+		}
+		if cfg.json_output {
+			println(json2.encode(res))
+		} else {
+			println('sweep_profile: total_wall_ms=${res.total_wall_ms:.3f} busy_wall_ms=${res.busy_wall_ms:.3f} weighted_total_ms=${res.weighted_total_ms:.3f} max_conc=${res.max_concurrency} recheck_count=${res.recheck_count} recheck_waste_ms=${res.recheck_waste_ms:.3f}')
+		}
+		exit(0)
+	}
+
+	if cfg.tree_profile_mode {
+		if cfg.commands.len == 0 {
+			eprintln('FATAL: --tree-profile requires -- <cmd> [args...]')
+			exit(2)
+		}
+		guard := MemGuardConfig{
+			min_avail_kib: cfg.mem_guard_min_kib
+			min_avail_pct: cfg.mem_guard_min_pct
+		}
+		rep := run_proc_tree_profile(cfg.commands[0], cfg.sample_interval_ms, cfg.duration_ms, guard) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		if cfg.json_output {
+			println(json2.encode(rep))
+		} else {
+			println('tree_profile: elapsed_ms=${rep.elapsed_ms} samples=${rep.samples.len} peak_rss_kib=${rep.peak_rss_kib} peak_procs=${rep.peak_proc_count} pswpout_delta=${rep.total_pswpout_delta} pgpgout_delta=${rep.total_pgpgout_delta} mem_guard_triggered=${rep.mem_guard_triggered}')
+		}
+		if rep.mem_guard_triggered || rep.exit_code != 0 || rep.term_signal != 0 {
+			if rep.mem_guard_reason.len > 0 {
+				eprintln('FAIL [mem-guard]: ${rep.mem_guard_reason}')
+			}
+			exit(1)
+		}
+		exit(0)
+	}
+
+	if cfg.cold_resume_mode {
+		if cfg.commands.len == 0 {
+			eprintln('FATAL: --cold-resume-rss requires -- <cmd> [args...]')
+			exit(2)
+		}
+		max_cold := if cfg.max_cold_kib > 0 { cfg.max_cold_kib } else { 262144 }
+		max_growth := if cfg.max_growth_kib > 0 { cfg.max_growth_kib } else { 131072 }
+		s0 := probe_once_with_gpu(cfg.commands[0], false) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		s1 := probe_once_with_gpu(cfg.commands[0], false) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		base_eval := evaluate_cold_resume_rss(0, s0.max_rss_kib, s1.max_rss_kib, max_cold, max_growth) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		if cfg.json_output {
+			println(json2.encode(base_eval))
+		} else {
+			println('cold_resume_rss: cold_kib=${base_eval.cold_resume_rss_kib} growth_kib=${base_eval.live_growth_rss_kib} ok=${base_eval.ok}')
+		}
+		exit(if base_eval.ok { 0 } else { 1 })
+	}
+
 	if cfg.stat_diff_mode {
 		base := load_summary_from_json_file(cfg.baseline_path) or {
 			eprintln('FATAL: ${err}')
@@ -863,8 +1305,14 @@ fn main() {
 			}
 		}
 
-		if cfg.gpu_drift_gate && !creport.drift_report.passed {
-			exit(1)
+		if cfg.gpu_drift_gate {
+			if !creport.drift_report.gpu_available {
+				eprintln('FAIL [gpu-drift-gate]: NVML telemetry unavailable while --gpu-drift-gate is required')
+				exit(1)
+			}
+			if !creport.drift_report.passed {
+				exit(1)
+			}
 		}
 		if cfg.fail_on_regression {
 			for c in creport.comparisons {
@@ -891,6 +1339,13 @@ fn main() {
 	} else {
 		print_human_report(rep)
 	}
+	if cfg.bind_floor_ms > 0.0 {
+		adj := subtract_bind_floor(rep.wall_ms_samples, cfg.bind_floor_ms) or {
+			eprintln('FATAL: ${err}')
+			exit(1)
+		}
+		println('bind_floor: raw_p95=${adj.raw_p95:.3f}ms floor_p95=${adj.floor_p95:.3f}ms net_p95=${adj.net_p95:.3f}ms below_floor=${adj.floor_exceeded_count}/${adj.sample_count}')
+	}
 	if cfg.gpu_drift_gate {
 		mut slots := []SlotTelemetry{cap: samples.len}
 		mut pairs := [][]f64{cap: samples.len}
@@ -899,6 +1354,10 @@ fn main() {
 			pairs << [f64(s.wall_ns) / 1_000_000.0]
 		}
 		dr := evaluate_gpu_drift_gate(cfg.gpu_profile, [slots], pairs)
+		if !dr.gpu_available {
+			eprintln('FAIL [gpu-drift-gate]: NVML telemetry unavailable while --gpu-drift-gate is required')
+			exit(1)
+		}
 		if !dr.passed {
 			for v in dr.violations {
 				eprintln('FAIL [gpu-drift-gate]: ${v}')

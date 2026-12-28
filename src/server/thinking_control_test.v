@@ -133,6 +133,7 @@ fn test_answer_now_http_route_auth_and_decode_step_injection() {
 	scoped.register_key('k-infer', [.inference], 'inferer')
 	scoped.register_key('k-admin', [.admin], 'admin')
 	mut h := tc_make_handler(scoped)
+	defer { h.close_resources() }
 
 	// Method validation & auth scope (POST /v1/answer_now requires .admin scope).
 	r_unauth := h.handle(tc_http_req(.post, '/v1/answer_now', '{"request_id":"r1"}', ''))
@@ -168,7 +169,7 @@ fn test_answer_now_http_route_auth_and_decode_step_injection() {
 		answer_now:          h.answer_now
 	}
 	mut extra := []u32{}
-	aborted := observe_step_guards(mut st, []u32{}, 0, u32(42), f32(0.0), false, ?tokenizer.BpeTokenizer(none), mut
+	aborted := observe_step_guards(mut st, []u32{}, 0, u32(42), f32(0.0), false, unsafe { &tokenizer.BpeTokenizer(nil) }, mut
 		extra)
 	assert !aborted
 	assert extra.len == 1 && extra[0] == u32(999)
@@ -178,7 +179,7 @@ fn test_answer_now_http_route_auth_and_decode_step_injection() {
 
 	// Subsequent step without new signal does not re-inject close tag.
 	mut extra2 := []u32{}
-	_ = observe_step_guards(mut st, []u32{}, 0, u32(43), f32(0.0), false, ?tokenizer.BpeTokenizer(none), mut
+	_ = observe_step_guards(mut st, []u32{}, 0, u32(43), f32(0.0), false, unsafe { &tokenizer.BpeTokenizer(nil) }, mut
 		extra2)
 	assert extra2.len == 0
 	h.answer_now.unregister('req-live-42')
@@ -251,6 +252,7 @@ fn test_branch_readout_memo_digest_lru_and_stats() {
 
 fn test_branch_readout_memo_wired_into_decisions_and_cache_clear() {
 	mut h := tc_make_handler(substrate.new_scoped_api_key_store())
+	defer { h.close_resources() }
 	q := OaiDecisionQuestion{
 		qtype:        'predicate'
 		name:         'healthy'
@@ -281,6 +283,7 @@ fn test_live_request_forward_extras_answer_now_registration_and_signal() {
 	assert with_capture_and_media(&base_ex, unsafe { nil }, []model.ImageEmbedSpan{}, []u32{}).request_id == 'req-preserve-99'
 
 	mut h := tc_make_handler(substrate.new_scoped_api_key_store())
+	defer { h.close_resources() }
 	mut h_ptr := &h
 	mut active_id_box := ['']
 	mut signaled_ok := [false]

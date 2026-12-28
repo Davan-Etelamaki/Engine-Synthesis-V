@@ -563,6 +563,9 @@ fn rca_check_d_local_cuda(mut cache RcaRepoCache) bool {
 	if helpers := cache.get_sh('scripts/lib/fast_verify_helpers.sh') {
 		fv_clean = fv_clean + '\n' + helpers
 	}
+	if lanes := cache.get_sh('scripts/lib/fast_verify_lanes.sh') {
+		fv_clean = fv_clean + '\n' + lanes
+	}
 	joined := rca_join_sh_continuations(fv_clean)
 	mut has_ld_cuda := false
 	for line in joined.split('\n') {
@@ -764,9 +767,12 @@ fn rca_check_f_inpaint_dims(mut cache RcaRepoCache) bool {
 		eprintln('FAIL [inpaint_full_res_target_dims] missing ${cache.root}/src/diffusion/engine.v')
 		return false
 	}
+	eng_edit_clean := cache.get_c('src/diffusion/engine_edit_helpers.v') or { '' }
 	edit_body := rca_extract_fn(eng_clean, 'edit', false) or {
-		eprintln('FAIL [inpaint_full_res_target_dims] edit() not found in ${cache.root}/src/diffusion/engine.v')
-		return false
+		rca_extract_fn(eng_edit_clean, 'edit', false) or {
+			eprintln('FAIL [inpaint_full_res_target_dims] edit() not found in ${cache.root}/src/diffusion/engine.v or engine_edit_helpers.v')
+			return false
+		}
 	}
 	crop_idx := edit_body.index('compute_inpaint_crop_box_aligned') or {
 		eprintln('FAIL [inpaint_full_res_target_dims] edit() missing compute_inpaint_crop_box_aligned')

@@ -116,7 +116,7 @@ LD_LIBRARY_PATH=$PWD/bin ./bin/engine-synthesis --serve \
 
 # Inspect health and live configuration
 curl -s http://127.0.0.1:8888/health
-./bin/esctl --url http://127.0.0.1:8888 status
+./bin/esctl --url http://127.0.0.1:8888 knobs get
 ```
 
 ---

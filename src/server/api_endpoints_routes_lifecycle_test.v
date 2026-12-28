@@ -19,7 +19,7 @@ import time
 // Shared helpers for api_endpoints_conformance_test.v
 // =========================================================================
 
-fn cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
+fn rlc_cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'
 	})
@@ -30,7 +30,7 @@ fn cov_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
 	return cs, h
 }
 
-fn cov_post(url string, body string) http.Request {
+fn rlc_cov_post(url string, body string) http.Request {
 	mut hdr := http.new_header(key: .content_type, value: 'application/json')
 	return http.Request{
 		method: .post
@@ -40,7 +40,7 @@ fn cov_post(url string, body string) http.Request {
 	}
 }
 
-fn cov_get(url string) http.Request {
+fn rlc_cov_get(url string) http.Request {
 	return http.Request{
 		method: .get
 		url:    url
@@ -48,7 +48,7 @@ fn cov_get(url string) http.Request {
 	}
 }
 
-fn cov_p0_mock_infer(_p []u32, _params cognition.SamplerParams, _ld cognition.LoopDecision) InferenceResult {
+fn rlc_cov_p0_mock_infer(_p []u32, _params cognition.SamplerParams, _ld cognition.LoopDecision) InferenceResult {
 	return InferenceResult{
 		chunks:            ['hello ', 'world']
 		completion_tokens: 2
@@ -93,8 +93,8 @@ fn test_d1_07_prompt_logprobs_chunked_and_invariants() {
 		os.unsetenv('HQ_PROMPT_LOGPROBS_CHUNK')
 	}
 	assert prompt_logprobs_chunk_size() == 32
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
-	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"Hello chunked prompt logprobs"}],"prompt_logprobs":2}'))
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
+	r_chat := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"Hello chunked prompt logprobs"}],"prompt_logprobs":2}'))
 	assert r_chat.status_code == 200
 	chat_m := decode_json_object(r_chat.body) or { panic('chat json: ${err}') }
 	plp_arr := (chat_m['prompt_logprobs'] or { panic('missing prompt_logprobs') }).as_array()
@@ -102,7 +102,7 @@ fn test_d1_07_prompt_logprobs_chunked_and_invariants() {
 	assert plp_arr[0] is json2.Null
 	assert plp_arr[1] is map[string]json2.Any
 
-	r_cmpl := h.handle(cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world","prompt_logprobs":true}'))
+	r_cmpl := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world","prompt_logprobs":true}'))
 	assert r_cmpl.status_code == 200
 	assert r_cmpl.body.contains('"prompt_logprobs":[null,')
 
@@ -118,7 +118,7 @@ fn test_d1_07_prompt_logprobs_chunked_and_invariants() {
 	assert prompt_logprobs_chunk_size() == 128
 
 	// 4. Negative-control (sabotage) proof: omitting prompt_logprobs MUST NOT emit the field
-	r_no_plp := h.handle(cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world"}'))
+	r_no_plp := h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hello world"}'))
 	assert r_no_plp.status_code == 200
 	assert !r_no_plp.body.contains('"prompt_logprobs"')
 }
@@ -138,8 +138,8 @@ fn test_d1_08_return_progress_timings_and_health_capabilities() {
 	assert tm_json.contains('"prompt_n":100') && tm_json.contains('"cache_n":40') && tm_json.contains('"predicted_n":50')
 
 	// 2. End-to-end HTTP: return_progress via JSON & X-ES-Include-Progress header + timings
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
-	r_prog := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","stream":true,"return_progress":true,"messages":[{"role":"user","content":"progress test"}]}'))
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
+	r_prog := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","stream":true,"return_progress":true,"messages":[{"role":"user","content":"progress test"}]}'))
 	assert r_prog.status_code == 200
 	assert r_prog.body.contains('"prompt_progress":{"total":')
 	assert r_prog.body.contains('"timings":{')
@@ -156,11 +156,11 @@ fn test_d1_08_return_progress_timings_and_health_capabilities() {
 	assert r_hdr_prog.body.contains('"prompt_progress":{')
 
 	// Non-streaming chat & completions include timings
-	r_ns := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"timings test"}]}'))
+	r_ns := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"timings test"}]}'))
 	assert r_ns.status_code == 200 && r_ns.body.contains('"timings":{"prompt_n":')
 
 	// 3. /health capabilities array and live hardware resource snapshot
-	r_health := h.handle(cov_get('/health'))
+	r_health := h.handle(rlc_cov_get('/health'))
 	assert r_health.status_code == 200
 	assert r_health.body.contains('"capabilities":[')
 	assert r_health.body.contains('"prompt_progress"')
@@ -184,21 +184,21 @@ fn test_d1_08_return_progress_timings_and_health_capabilities() {
 	assert !tz_json.contains('NaN') && !tz_json.contains('Inf') && !tz_json.contains('inf')
 
 	// 5. Negative-control (sabotage) proof: return_progress=false omits prompt_progress
-	r_no_prog := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","stream":true,"return_progress":false,"messages":[{"role":"user","content":"no progress"}]}'))
+	r_no_prog := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","stream":true,"return_progress":false,"messages":[{"role":"user","content":"no progress"}]}'))
 	assert r_no_prog.status_code == 200
 	assert !r_no_prog.body.contains('"prompt_progress"')
 }
 
 fn test_d1_09_responses_encrypted_reasoning_namespace_and_custom_tools() {
 	// 1. Logic correctness: reasoning.encrypted_content emission + HMAC verification + input replay
-	_, mut h := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['<think>secret chain of thought</think>Final answer.']
 			completion_tokens: 8
 			finish_reason:     'stop'
 		}
 	})
-	r1 := h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"Think deeply","include":["reasoning.encrypted_content"]}'))
+	r1 := h.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","input":"Think deeply","include":["reasoning.encrypted_content"]}'))
 	assert r1.status_code == 200
 	m1 := decode_json_object(r1.body) or { panic(err) }
 	out1 := m1['output']!.as_array()
@@ -236,26 +236,26 @@ fn test_d1_09_responses_encrypted_reasoning_namespace_and_custom_tools() {
 	assert !custom_map['git__status']
 
 	// End-to-end custom tool call emission (non-streaming and streaming)
-	_, mut h_ct := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h_ct := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['<tool_call>\n<function=apply_patch>\n<parameter=input>*** Begin Patch</parameter>\n</function>\n</tool_call>']
 			completion_tokens: 10
 			finish_reason:     'stop'
 		}
 	})
-	r_ct := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"patch it","tools":[{"type":"custom","name":"apply_patch","description":"Patch tool"}]}'))
+	r_ct := h_ct.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"patch it","tools":[{"type":"custom","name":"apply_patch","description":"Patch tool"}]}'))
 	assert r_ct.status_code == 200
 	assert r_ct.body.contains('"type":"custom_tool_call"')
 	assert r_ct.body.contains('"name":"apply_patch"')
 	assert r_ct.body.contains('"input":"*** Begin Patch"')
 
-	r_ct_sse := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"stream":true,"input":"patch it","tools":[{"type":"custom","name":"apply_patch"}]}'))
+	r_ct_sse := h_ct.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"stream":true,"input":"patch it","tools":[{"type":"custom","name":"apply_patch"}]}'))
 	assert r_ct_sse.status_code == 200
 	assert r_ct_sse.body.contains('event: response.custom_tool_call_input.delta')
 	assert r_ct_sse.body.contains('event: response.custom_tool_call_input.done')
 
 	// Adversarial: custom tool without name must return 400
-	r_bad_ct := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","input":"x","tools":[{"type":"custom","name":""}]}'))
+	r_bad_ct := h_ct.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","input":"x","tools":[{"type":"custom","name":""}]}'))
 	assert r_bad_ct.status_code == 400
 }
 
@@ -275,7 +275,7 @@ fn test_d1_10_anthropic_output_config_format() {
 	// End-to-end /v1/messages verifies prompt carries schema instruction
 	mut saw_schema_prompt := false
 	mut saw_ptr := &saw_schema_prompt
-	_, mut h := cov_new_handler(fn [mut saw_ptr] (prompt_ids []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h := rlc_cov_new_handler(fn [mut saw_ptr] (prompt_ids []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		// Decode fallback bytes (tok_id - 1) to inspect rendered prompt
 		mut bs := []u8{cap: prompt_ids.len}
 		for tid in prompt_ids {
@@ -294,18 +294,18 @@ fn test_d1_10_anthropic_output_config_format() {
 			finish_reason:     'stop'
 		}
 	})
-	r_ok := h.handle(cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":64,"messages":[{"role":"user","content":"Give city"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"city":{"type":"string"}}}}}}'))
+	r_ok := h.handle(rlc_cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":64,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Give city"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"city":{"type":"string"}}}}}}'))
 	assert r_ok.status_code == 200
 	assert saw_schema_prompt, 'output_config.format schema must be wired into rendered prompt'
-	assert r_ok.body.contains('Helsinki')
+	assert r_ok.body.contains('"type":"text"') && r_ok.body.contains('Helsinki')
 
 	// 2. Adversarial & negative-control (sabotage) proofs:
 	//    missing schema, non-object schema, unsupported type must all fail with 400
-	r_missing_schema := h.handle(cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema"}}}'))
+	r_missing_schema := h.handle(rlc_cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema"}}}'))
 	assert r_missing_schema.status_code == 400
-	r_bad_schema := h.handle(cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":"not-an-object"}}}'))
+	r_bad_schema := h.handle(rlc_cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":"not-an-object"}}}'))
 	assert r_bad_schema.status_code == 400
-	r_bad_type := h.handle(cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"xml_bogus"}}}'))
+	r_bad_type := h.handle(rlc_cov_post('/v1/messages', '{"model":"qwen4-test","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"xml_bogus"}}}'))
 	assert r_bad_type.status_code == 400
 }
 
@@ -407,9 +407,9 @@ fn test_d1_15_cancel_pipe_and_aba_safe_cancel_epoch() {
 	assert !cp.signal_cancel(999, 12345)
 
 	// 4. End-to-end wiring: Handler initializes live cancel_pipe and unregisters cleanly after request
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 	assert h.cancel_pipe != unsafe { nil } && h.cancel_pipe.read_fd >= 0
-	r := h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"cancel pipe check"}]}'))
+	r := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"cancel pipe check"}]}'))
 	assert r.status_code == 200
 }
 
@@ -501,21 +501,21 @@ fn test_stream_fallback_capture_bounds() {
 }
 
 fn test_d1_19_ollama_discovery_routes() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. GET / and HEAD /
-	r_root := h.handle(cov_get('/'))
+	r_root := h.handle(rlc_cov_get('/'))
 	assert r_root.status_code == 200 && r_root.body == 'Ollama is running'
 	r_head := h.handle(http.Request{ method: .head, url: '/' })
 	assert r_head.status_code == 200 && r_head.body.len == 0
 
 	// 2. GET /api/version
-	r_ver := h.handle(cov_get('/api/version'))
+	r_ver := h.handle(rlc_cov_get('/api/version'))
 	assert r_ver.status_code == 200 && r_ver.body.contains('"version":"0.6.8"')
-	assert h.handle_ollama_version(cov_get('/api/version')).body == r_ver.body
+	assert h.handle_ollama_version(rlc_cov_get('/api/version')).body == r_ver.body
 
 	// 3. GET /api/tags
-	r_tags := h.handle(cov_get('/api/tags'))
+	r_tags := h.handle(rlc_cov_get('/api/tags'))
 	assert r_tags.status_code == 200
 	tm := decode_json_object(r_tags.body) or { panic(err) }
 	models := tm['models']!.as_array()
@@ -525,22 +525,22 @@ fn test_d1_19_ollama_discovery_routes() {
 	assert m0['digest']!.str().len == 64
 
 	// 4. GET /api/ps
-	r_ps := h.handle(cov_get('/api/ps'))
+	r_ps := h.handle(rlc_cov_get('/api/ps'))
 	assert r_ps.status_code == 200 && r_ps.body.contains('"size_vram":') && r_ps.body.contains('"context_length":')
 
 	// 5. POST /api/show (exact name and :latest tag)
-	r_show := h.handle(cov_post('/api/show', '{"name":"test-model:latest"}'))
+	r_show := h.handle(rlc_cov_post('/api/show', '{"name":"test-model:latest"}'))
 	assert r_show.status_code == 200
 	assert r_show.body.contains('"modelfile":') && r_show.body.contains('"capabilities":[')
 	assert r_show.body.contains('"general.context_length":')
 
 	// 6. Adversarial & negative-control proofs:
 	//    unknown model -> 404, wrong HTTP verb -> 405, invalid JSON -> 400
-	r_404 := h.handle(cov_post('/api/show', '{"name":"nonexistent-model"}'))
+	r_404 := h.handle(rlc_cov_post('/api/show', '{"name":"nonexistent-model"}'))
 	assert r_404.status_code == 404 && r_404.body.contains('model_not_found')
-	r_405 := h.handle(cov_post('/api/tags', '{}'))
+	r_405 := h.handle(rlc_cov_post('/api/tags', '{}'))
 	assert r_405.status_code == 405
-	r_400 := h.handle(cov_post('/api/show', '{invalid-json'))
+	r_400 := h.handle(rlc_cov_post('/api/show', '{invalid-json'))
 	assert r_400.status_code == 400
 }
 
@@ -556,11 +556,11 @@ fn test_d1_20_per_request_loopcd_overrides() {
 	assert extras.has_loopcd_ref && extras.loopcd_ref == 2
 
 	// 2. End-to-end HTTP acceptance across OpenAI Chat, Completions, Responses, and Anthropic
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
-	assert h.handle(cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"hi"}],"loopcd_omega":0.35,"loopcd_ref":1}')).status_code == 200
-	assert h.handle(cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hi","loopcd_omega":0.5,"loopcd_ref":0}')).status_code == 200
-	assert h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hi","loopcd_omega":0.25,"loopcd_ref":1}')).status_code == 200
-	assert h.handle(cov_post('/v1/messages', '{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"loopcd_omega":0.4,"loopcd_ref":2}')).status_code == 200
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
+	assert h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"qwen4-test","messages":[{"role":"user","content":"hi"}],"loopcd_omega":0.35,"loopcd_ref":1}')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/completions', '{"model":"qwen4-test","prompt":"hi","loopcd_omega":0.5,"loopcd_ref":0}')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","input":"hi","loopcd_omega":0.25,"loopcd_ref":1}')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/messages', '{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"loopcd_omega":0.4,"loopcd_ref":2}')).status_code == 200
 
 	// 3. Adversarial & negative-control (sabotage) proofs:
 	//    out-of-range omega (<0 or >2.0), out-of-range ref (<0 or >4), fractional ref, wrong type -> HTTP 400
@@ -572,30 +572,30 @@ fn test_d1_20_per_request_loopcd_overrides() {
 		'{"model":"qwen4-test","messages":[{"role":"user","content":"hi"}],"loopcd_ref":1.5}',
 		'{"model":"qwen4-test","messages":[{"role":"user","content":"hi"}],"loopcd_omega":"high"}',
 	] {
-		rb := h.handle(cov_post('/v1/chat/completions', bad_payload))
+		rb := h.handle(rlc_cov_post('/v1/chat/completions', bad_payload))
 		assert rb.status_code == 400, 'expected 400 for ${bad_payload}, got ${rb.status_code}'
 		assert rb.body.contains('invalid_loopcd')
 	}
 	// Responses and Anthropic also reject invalid loopcd_omega with 400
-	assert h.handle(cov_post('/v1/responses', '{"model":"test-model","input":"hi","loopcd_omega":3.0}')).status_code == 400
-	assert h.handle(cov_post('/v1/messages', '{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"loopcd_ref":9}')).status_code == 400
+	assert h.handle(rlc_cov_post('/v1/responses', '{"model":"test-model","input":"hi","loopcd_omega":3.0}')).status_code == 400
+	assert h.handle(rlc_cov_post('/v1/messages', '{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"loopcd_ref":9}')).status_code == 400
 }
 
 fn test_admin_hosts_runtime_config_and_public_repo_privacy_guard() {
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 	// 1. Default unconfigured state returns empty hosts list
-	r_empty := h.handle(cov_get('/admin/hosts'))
+	r_empty := h.handle(rlc_cov_get('/admin/hosts'))
 	assert r_empty.status_code == 200
 	assert r_empty.body == '{"hosts":[]}'
 
 	// 2. Method guard
-	assert h.handle(cov_post('/admin/hosts', '{}')).status_code == 405
+	assert h.handle(rlc_cov_post('/admin/hosts', '{}')).status_code == 405
 
 	// 3. Valid runtime cluster_hosts parsing (RFC 2606 example domains) + adversarial scheme/CRLF rejection
 	_ = h.cfg_store.set_knob('cluster_hosts', 'NodeA=https://node-a.example.com/admin,NodeB=http://node-b.example.org:8888/admin,Evil=javascript:alert(1),File=file:///etc/passwd,Inject=http://good.example.net/\r\nX: 1') or {
 		panic('set_knob cluster_hosts failed: ${err}')
 	}
-	r_cfg := h.handle(cov_get('/admin/hosts'))
+	r_cfg := h.handle(rlc_cov_get('/admin/hosts'))
 	assert r_cfg.status_code == 200
 	assert r_cfg.body.contains('"label":"NodeA","url":"https://node-a.example.com/admin"')
 	assert r_cfg.body.contains('"label":"NodeB","url":"http://node-b.example.org:8888/admin"')
@@ -605,7 +605,7 @@ fn test_admin_hosts_runtime_config_and_public_repo_privacy_guard() {
 
 	// 4. Structural privacy guard on served /admin/app.js:
 	//    DEFAULT_HOSTS must contain ONLY ['this engine', ''] and ZERO hardcoded http(s):// peer URLs.
-	r_js := h.handle(cov_get('/admin/app.js'))
+	r_js := h.handle(rlc_cov_get('/admin/app.js'))
 	assert r_js.status_code == 200
 	assert r_js.body.contains('const DEFAULT_HOSTS = [')
 	hosts_slice := r_js.body.all_after('const DEFAULT_HOSTS = [').all_before('];')
@@ -665,91 +665,91 @@ fn cov_reset_p3_compat_state(mut s P3CompatState) {
 fn test_d1_21_lifecycle_deep_sleep_vram_instances_hf() {
 	mut st := p3_compat_state()
 	cov_reset_p3_compat_state(mut st)
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. Unimplemented LLM lifecycle stubs fail closed with HTTP 501 (Rule 2 / Rule 14).
-	assert h.handle(cov_post('/unload', '{}')).status_code == 501
-	assert h.handle(cov_post('/load', '{"model":"test-model"}')).status_code == 501
-	assert h.handle(cov_post('/sleep/checkpoint', '{}')).status_code == 501
-	r_v1 := h.handle(cov_get('/v1/vram'))
+	assert h.handle(rlc_cov_post('/unload', '{}')).status_code == 501
+	assert h.handle(rlc_cov_post('/load', '{"model":"test-model"}')).status_code == 501
+	assert h.handle(rlc_cov_post('/sleep/checkpoint', '{}')).status_code == 501
+	r_v1 := h.handle(rlc_cov_get('/v1/vram'))
 	assert r_v1.status_code == 200 || r_v1.status_code == 503
 	if r_v1.status_code == 503 {
 		assert r_v1.body.contains('vram_unavailable')
 	} else {
 		assert r_v1.body.contains('"vram_measured":true')
 	}
-	assert h.handle(cov_post('/wake/checkpoint', '{}')).status_code == 501
+	assert h.handle(rlc_cov_post('/wake/checkpoint', '{}')).status_code == 501
 
 	// Unwired expert_cache_mb mutation fails closed with 501; vram_reserve_gib applies cleanly
-	r_vp_bad := h.handle(cov_post('/v1/vram', '{"expert_cache_mb":2048}'))
+	r_vp_bad := h.handle(rlc_cov_post('/v1/vram', '{"expert_cache_mb":2048}'))
 	assert r_vp_bad.status_code == 501 && r_vp_bad.body.contains('unsupported_operation')
-	r_vp := h.handle(cov_post('/v1/vram', '{"vram_reserve_gib":2.5}'))
+	r_vp := h.handle(rlc_cov_post('/v1/vram', '{"vram_reserve_gib":2.5}'))
 	assert r_vp.status_code == 200 && r_vp.body.contains('"non_draining":true') && r_vp.body.contains('"vram_reserve_gib":2.50')
 
 	// 2. Instances: read-only GET works; unwired POST/DELETE fail closed with 501
-	assert h.handle(cov_post('/api/v1/instances', '{"id":"inst-a","model":"test-model","vram_mb":4096}')).status_code == 501
-	r_il := h.handle(cov_get('/api/v1/instances'))
+	assert h.handle(rlc_cov_post('/api/v1/instances', '{"id":"inst-a","model":"test-model","vram_mb":4096}')).status_code == 501
+	r_il := h.handle(rlc_cov_get('/api/v1/instances'))
 	assert r_il.status_code == 200
 	assert h.handle(cov_delete('/api/v1/instances/inst-a')).status_code == 501
 
 	// 3. HF models + Download: read-only GET works; unwired POST fails closed with 501
-	assert h.handle(cov_get('/api/hf/models')).status_code == 200
-	assert h.handle(cov_get('/api/download')).status_code == 200
-	r_dl := h.handle(cov_post('/api/download', '{"repo_id":"example-org/qwen-model","revision":"main"}'))
+	assert h.handle(rlc_cov_get('/api/hf/models')).status_code == 200
+	assert h.handle(rlc_cov_get('/api/download')).status_code == 200
+	r_dl := h.handle(rlc_cov_post('/api/download', '{"repo_id":"example-org/qwen-model","revision":"main"}'))
 	assert r_dl.status_code == 501 && r_dl.body.contains('unsupported_operation')
 }
 
 fn test_d1_22_audio_asr_tts_diffusion_images_and_doc_extract() {
 	mut st := p3_compat_state()
 	cov_reset_p3_compat_state(mut st)
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. TTS (/v1/audio/speech) fails honestly when model backend is unloaded; ASR still parses valid WAV
-	r_tts := h.handle(cov_post('/v1/audio/speech', '{"input":"hello world","voice":"lfm3","speed":1.0}'))
+	r_tts := h.handle(rlc_cov_post('/v1/audio/speech', '{"input":"hello world","voice":"lfm3","speed":1.0}'))
 	assert r_tts.status_code == 400 && r_tts.body.contains('tts_error')
 	mut test_wav := 'RIFF'.bytes()
 	for _ in 0 .. 40 {
 		test_wav << u8(0)
 	}
 	b64_wav := base64.encode(test_wav)
-	r_asr := h.handle(cov_post('/v1/audio/transcriptions', '{"audio_base64":"${b64_wav}","language":"en"}'))
+	r_asr := h.handle(rlc_cov_post('/v1/audio/transcriptions', '{"audio_base64":"${b64_wav}","language":"en"}'))
 	assert r_asr.status_code == 200 || r_asr.status_code == 400
 
 	// 2. Diffusion generation/edit fail honestly with 503 when diffusion backend is unloaded; missing file returns 404
-	r_gen := h.handle(cov_post('/v1/images/generations', '{"prompt":"blue ocean wave","width":32,"height":32,"steps":4,"seed":99}'))
+	r_gen := h.handle(rlc_cov_post('/v1/images/generations', '{"prompt":"blue ocean wave","width":32,"height":32,"steps":4,"seed":99}'))
 	assert r_gen.status_code == 503
-	r_file := h.handle(cov_get('/v1/images/files/img_nonexistent'))
+	r_file := h.handle(rlc_cov_get('/v1/images/files/img_nonexistent'))
 	assert r_file.status_code == 404
-	r_edit := h.handle(cov_post('/v1/images/edits', '{"prompt":"sunset tint","width":32,"height":32,"steps":4,"seed":99}'))
+	r_edit := h.handle(rlc_cov_post('/v1/images/edits', '{"prompt":"sunset tint","width":32,"height":32,"steps":4,"seed":99}'))
 	assert r_edit.status_code == 503
 
 	// 3. /doc/extract + XXE sabotage rejection
-	r_doc := h.handle(cov_post('/doc/extract', '{"filename":"notes.html","content":"<html><body><script>x</script><p>Safe Text</p></body></html>"}'))
+	r_doc := h.handle(rlc_cov_post('/doc/extract', '{"filename":"notes.html","content":"<html><body><script>x</script><p>Safe Text</p></body></html>"}'))
 	assert r_doc.status_code == 200 && r_doc.body.contains('"text":"Safe Text"')
-	r_xxe := h.handle(cov_post('/doc/extract', '{"filename":"bad.xml","content":"<!DOCTYPE a [<!ENTITY x SYSTEM \\"file:///etc/passwd\\">]><a/>"}'))
+	r_xxe := h.handle(rlc_cov_post('/doc/extract', '{"filename":"bad.xml","content":"<!DOCTYPE a [<!ENTITY x SYSTEM \\"file:///etc/passwd\\">]><a/>"}'))
 	assert r_xxe.status_code == 400 && r_xxe.body.contains('doc_extract_rejected')
 }
 
 fn test_d1_23_outbound_mcp_hub_and_tool_media() {
 	mut st := p3_compat_state()
 	cov_reset_p3_compat_state(mut st)
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. Outbound MCP hub mutators fail closed with 501; read-only GET remains 200
-	assert h.handle(cov_get('/v1/mcp/hub/servers')).status_code == 200
-	assert h.handle(cov_post('/v1/mcp/hub/servers', '{"name":"fs-tools","transport":"stdio","endpoint":"/bin/true","max_restarts":2}')).status_code == 501
-	assert h.handle(cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}')).status_code == 501
+	assert h.handle(rlc_cov_get('/v1/mcp/hub/servers')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/mcp/hub/servers', '{"name":"fs-tools","transport":"stdio","endpoint":"/bin/true","max_restarts":2}')).status_code == 501
+	assert h.handle(rlc_cov_post('/v1/mcp/hub/restart', '{"name":"fs-tools"}')).status_code == 501
 
 	// 2. /tool-media/* blob store
-	assert h.handle(cov_post('/tool-media/chart_01.bin', 'BINARY_MEDIA_BLOB')).status_code == 200
-	r_m := h.handle(cov_get('/tool-media/chart_01.bin'))
+	assert h.handle(rlc_cov_post('/tool-media/chart_01.bin', 'BINARY_MEDIA_BLOB')).status_code == 200
+	r_m := h.handle(rlc_cov_get('/tool-media/chart_01.bin'))
 	assert r_m.status_code == 200 && r_m.body == 'BINARY_MEDIA_BLOB'
 }
 
 fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 	mut st := p3_compat_state()
 	cov_reset_p3_compat_state(mut st)
-	_, mut h := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['<｜DSML｜function_calls><｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="city">Berlin</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>']
 			completion_tokens: 8
@@ -758,21 +758,21 @@ fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 	})
 
 	// 1. engine-ext-v1 read-only GET works; unwired POST fails closed with 501
-	assert h.handle(cov_get('/v1/extensions')).status_code == 200
-	assert h.handle(cov_post('/v1/extensions', '{"id":"ext-audit","api_version":"engine-ext-v1","service_points":["SP1","SP3"]}')).status_code == 501
+	assert h.handle(rlc_cov_get('/v1/extensions')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/extensions', '{"id":"ext-audit","api_version":"engine-ext-v1","service_points":["SP1","SP3"]}')).status_code == 501
 
 	// 2. Harness routing proxies (Claude Code / Codex / Hermes) + mode aliases + failover
-	r_cc := h.handle(cov_post('/v1/proxy/route', '{"model":"qwen4-consensus","harness":"claude-code","local_healthy":true}'))
+	r_cc := h.handle(rlc_cov_post('/v1/proxy/route', '{"model":"qwen4-consensus","harness":"claude-code","local_healthy":true}'))
 	assert r_cc.status_code == 200 && r_cc.body.contains('"mode":"consensus"') && r_cc.body.contains('"quorum_required":true') && r_cc.body.contains('"target_backend":"local"')
-	r_fo := h.handle(cov_post('/v1/proxy/route', '{"model":"qwen4-auto","harness":"codex","local_healthy":false}'))
+	r_fo := h.handle(rlc_cov_post('/v1/proxy/route', '{"model":"qwen4-auto","harness":"codex","local_healthy":false}'))
 	assert r_fo.status_code == 200 && r_fo.body.contains('"target_backend":"cloud_failover"') && r_fo.body.contains('"retry_hollow":true')
 
 	// 3. Unwired 400-enum auto-learning mutator fails closed with 501
-	r_lr := h.handle(cov_post('/v1/proxy/learn-400', '{"param":"reasoning_effort","error_body":"Invalid reasoning_effort: must be one of: low, medium, high."}'))
+	r_lr := h.handle(rlc_cov_post('/v1/proxy/learn-400', '{"param":"reasoning_effort","error_body":"Invalid reasoning_effort: must be one of: low, medium, high."}'))
 	assert r_lr.status_code == 501 && r_lr.body.contains('unsupported_operation')
 
 	// 4. Live /v1/chat/completions wiring for D3-15 (DSML auto-translation) + D3-16 (-consensus Quorum-2 + audit header)
-	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model-consensus","enable_thinking":false,"messages":[{"role":"user","content":"weather"}]}'))
+	r_chat := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model-consensus","enable_thinking":false,"messages":[{"role":"user","content":"weather"}]}'))
 	assert r_chat.status_code == 200
 	assert r_chat.body.contains('"get_weather"') && r_chat.body.contains('Berlin')
 	assert (r_chat.header.get_custom('X-ESV-Quorum-Reached') or { '' }) == 'true'
@@ -782,33 +782,33 @@ fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 fn test_d1_25_observability_requests_settings_debug_openapi_vllm_histograms() {
 	mut st_rst := p3_compat_state()
 	cov_reset_p3_compat_state(mut st_rst)
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. Settings: read-only GET works; unwired POST fails closed with 501
-	assert h.handle(cov_post('/settings', '{"theme":"dark","default_temp":"0.6"}')).status_code == 501
-	r_set := h.handle(cov_get('/config'))
+	assert h.handle(rlc_cov_post('/settings', '{"theme":"dark","default_temp":"0.6"}')).status_code == 501
+	r_set := h.handle(rlc_cov_get('/config'))
 	assert r_set.status_code == 200 && r_set.body.contains('"settings"')
 
 	// 2. Debug routes + OpenAPI + Laya/Narrator/Shadow controls (POST -> 501, GET -> 200)
-	assert h.handle(cov_get('/debug/profile?counters=1')).body.contains('"counters"')
-	assert h.handle(cov_get('/debug/ecu')).status_code == 200
-	r_rst := h.handle(cov_post('/debug/kernel-coverage/reset', '{}'))
+	assert h.handle(rlc_cov_get('/debug/profile?counters=1')).body.contains('"counters"')
+	assert h.handle(rlc_cov_get('/debug/ecu')).status_code == 200
+	r_rst := h.handle(rlc_cov_post('/debug/kernel-coverage/reset', '{}'))
 	assert r_rst.status_code == 200 && r_rst.body.contains('"reset_count":1')
-	assert h.handle(cov_get('/openapi.json')).body.contains('"openapi":"3.1.0"')
-	assert h.handle(cov_post('/v1/laya/control', '{"enabled":true,"profile":"turbo"}')).status_code == 501
-	assert h.handle(cov_post('/v1/narrator/control', '{"enabled":true,"voice":"nova"}')).status_code == 501
-	assert h.handle(cov_post('/v1/shadow/control', '{"enabled":true,"sample_pct":12.5}')).status_code == 501
-	assert h.handle(cov_get('/v1/shadow/control')).status_code == 200
+	assert h.handle(rlc_cov_get('/openapi.json')).body.contains('"openapi":"3.1.0"')
+	assert h.handle(rlc_cov_post('/v1/laya/control', '{"enabled":true,"profile":"turbo"}')).status_code == 501
+	assert h.handle(rlc_cov_post('/v1/narrator/control', '{"enabled":true,"voice":"nova"}')).status_code == 501
+	assert h.handle(rlc_cov_post('/v1/shadow/control', '{"enabled":true,"sample_pct":12.5}')).status_code == 501
+	assert h.handle(rlc_cov_get('/v1/shadow/control')).status_code == 200
 
 	// 3. Live request history & recent traces reflect real requests
-	assert h.handle(cov_get('/api/requests')).body.contains('/openapi.json')
-	assert h.handle(cov_get('/debug/traces/recent')).body.contains('/v1/shadow/control')
+	assert h.handle(rlc_cov_get('/api/requests')).body.contains('/openapi.json')
+	assert h.handle(rlc_cov_get('/debug/traces/recent')).body.contains('/v1/shadow/control')
 
 	// 4. vLLM Prometheus histogram monotonicity proof on /metrics
 	mut st := p3_compat_state()
 	st.observe_vllm_latency(0.03, 0.008)
 	st.observe_vllm_latency(0.20, 0.040)
-	r_met := h.handle(cov_get('/metrics'))
+	r_met := h.handle(rlc_cov_get('/metrics'))
 	assert r_met.status_code == 200
 	assert r_met.body.contains('vllm:time_to_first_token_seconds_bucket{le="0.050"} 1')
 	assert r_met.body.contains('vllm:time_to_first_token_seconds_bucket{le="0.250"} 2')
@@ -819,61 +819,61 @@ fn test_d1_25_observability_requests_settings_debug_openapi_vllm_histograms() {
 fn test_d1_26_supervisor_watchdog_pause_resume_503_restarting() {
 	mut st := p3_compat_state()
 	cov_reset_p3_compat_state(mut st)
-	_, mut h := cov_new_handler(cov_p0_mock_infer)
+	_, mut h := rlc_cov_new_handler(rlc_cov_p0_mock_infer)
 
 	// 1. Unwired /v1/supervisor/restart fails closed with 501; pause/resume gate inference with 503.
-	assert h.handle(cov_post('/v1/supervisor/restart', '{}')).status_code == 501
-	assert h.handle(cov_post('/v1/supervisor/pause', '{"reason":"maintenance"}')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/supervisor/restart', '{}')).status_code == 501
+	assert h.handle(rlc_cov_post('/v1/supervisor/pause', '{"reason":"maintenance"}')).status_code == 200
 
-	r_503 := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'))
+	r_503 := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'))
 	assert r_503.status_code == 503
 	assert (r_503.header.get(.retry_after) or { '' }) == '5'
 
 	// Control routes stay reachable while paused!
-	assert h.handle(cov_get('/health')).status_code == 200
-	assert h.handle(cov_get('/v1/supervisor/status')).body.contains('"paused":true')
+	assert h.handle(rlc_cov_get('/health')).status_code == 200
+	assert h.handle(rlc_cov_get('/v1/supervisor/status')).body.contains('"paused":true')
 
 	// 2. Resume -> inference routes immediately recover to 200 OK
-	assert h.handle(cov_post('/v1/supervisor/resume', '{}')).status_code == 200
-	r_ok := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'))
+	assert h.handle(rlc_cov_post('/v1/supervisor/resume', '{}')).status_code == 200
+	r_ok := h.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'))
 	assert r_ok.status_code == 200
 
 	// 3. Explicit scheduler pause also shields inference with 503 scheduler_paused
-	assert h.handle(cov_post('/v1/supervisor/pause', '{"reason":"vram_rebalance"}')).status_code == 200
-	r_p := h.handle(cov_post('/v1/messages', '{"model":"test-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'))
+	assert h.handle(rlc_cov_post('/v1/supervisor/pause', '{"reason":"vram_rebalance"}')).status_code == 200
+	r_p := h.handle(rlc_cov_post('/v1/messages', '{"model":"test-model","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'))
 	assert r_p.status_code == 503 && r_p.body.contains('scheduler_paused')
-	assert h.handle(cov_post('/v1/supervisor/resume', '{}')).status_code == 200
+	assert h.handle(rlc_cov_post('/v1/supervisor/resume', '{}')).status_code == 200
 }
 
 fn test_w5_01_w5_02_adaptive_think_kv_preservation_and_rejected_defaults() {
 	// 1. Live /v1/chat/completions with reasoning_effort="auto" on clean 'stop'
-	_, mut h_clean := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h_clean := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['<think>step 1</think>final answer']
 			completion_tokens: 12
 			finish_reason:     'stop'
 		}
 	})
-	r_auto := h_clean.handle(cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","max_tokens":4096,"messages":[{"role":"user","content":"solve"}]}'))
+	r_auto := h_clean.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","max_tokens":4096,"messages":[{"role":"user","content":"solve"}]}'))
 	assert r_auto.status_code == 200
 	assert (r_auto.header.get_custom('X-ESV-Adaptive-Think') or { '' }) == 'true'
 	assert (r_auto.header.get_custom('X-ESV-KV-Prefix-Preserved') or { '' }) == 'true'
 
 	// Streaming path also attaches adaptive-think & KV prefix preservation headers
-	r_auto_s := h_clean.handle(cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"solve"}]}'))
+	r_auto_s := h_clean.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"solve"}]}'))
 	assert r_auto_s.status_code == 200
 	assert (r_auto_s.header.get_custom('X-ESV-Adaptive-Think') or { '' }) == 'true'
 	assert (r_auto_s.header.get_custom('X-ESV-KV-Prefix-Preserved') or { '' }) == 'true'
 
 	// 2. Sabotage proof: finish_reason == 'length' blocks post-decode KV prefix overwrite
-	_, mut h_len := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h_len := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            ['truncated output']
 			completion_tokens: 64
 			finish_reason:     'length'
 		}
 	})
-	r_len := h_len.handle(cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","max_tokens":64,"messages":[{"role":"user","content":"long"}]}'))
+	r_len := h_len.handle(rlc_cov_post('/v1/chat/completions', '{"model":"test-model","reasoning_effort":"auto","max_tokens":64,"messages":[{"role":"user","content":"long"}]}'))
 	assert r_len.status_code == 200
 	assert (r_len.header.get_custom('X-ESV-KV-Prefix-Preserved') or { '' }) == 'false'
 
@@ -1005,7 +1005,7 @@ fn test_all_subsystem_wiring_alarms_and_healthy_green() {
 }
 
 fn test_responses_streaming_incremental_tool_call_deltas_and_schema_coercion() {
-	_, mut h := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+	_, mut h := rlc_cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
 		return InferenceResult{
 			chunks:            [
 				'<tool_call><function=write_file>',
@@ -1019,7 +1019,7 @@ fn test_responses_streaming_incremental_tool_call_deltas_and_schema_coercion() {
 		}
 	})
 	body := '{"model":"test-model","enable_thinking":false,"stream":true,"input":"write demo","tools":[{"type":"function","name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}}}}]}'
-	r := h.handle(cov_post('/v1/responses', body))
+	r := h.handle(rlc_cov_post('/v1/responses', body))
 	assert r.status_code == 200
 	assert r.body.contains('response.output_item.added')
 	assert r.body.contains('response.function_call_arguments.delta')
@@ -1031,7 +1031,7 @@ fn test_responses_streaming_incremental_tool_call_deltas_and_schema_coercion() {
 }
 
 fn test_logprobs_multi_entry_top_logprobs_json() {
-	_, mut h := cov_new_handler(none)
+	_, mut h := rlc_cov_new_handler(none)
 	lps := [
 		TokenLogprob{
 			token_id:   u32(66) // 'A' fallback
@@ -1081,21 +1081,21 @@ fn test_logprobs_multi_entry_top_logprobs_json() {
 }
 
 fn test_health_and_metrics_expose_live_eager_fallback_state() {
-	_, mut h := cov_new_handler(none)
+	_, mut h := rlc_cov_new_handler(none)
 
 	// 1. Default healthy state: /health eager_fallback == false (boolean),
 	//    /metrics emits es_eager_fallback 0, /metrics?format=json has eager_fallback: false.
-	r_h0 := h.handle(cov_get('/health'))
+	r_h0 := h.handle(rlc_cov_get('/health'))
 	assert r_h0.status_code == 200
 	h0_m := decode_json_object(r_h0.body) or { panic('bad /health json: ${err}') }
 	assert 'eager_fallback' in h0_m, 'missing eager_fallback in /health: ${r_h0.body}'
 	assert !(h0_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
 
-	r_m0 := h.handle(cov_get('/metrics'))
+	r_m0 := h.handle(rlc_cov_get('/metrics'))
 	assert r_m0.status_code == 200
 	assert r_m0.body.contains('es_eager_fallback 0\n'), 'missing es_eager_fallback 0 in /metrics'
 
-	r_mj0 := h.handle(cov_get('/metrics?format=json'))
+	r_mj0 := h.handle(rlc_cov_get('/metrics?format=json'))
 	assert r_mj0.status_code == 200
 	mj0_m := decode_json_object(r_mj0.body) or { panic('bad /metrics?format=json: ${err}') }
 	assert 'eager_fallback' in mj0_m, 'missing eager_fallback in /metrics?format=json'
@@ -1106,16 +1106,16 @@ fn test_health_and_metrics_expose_live_eager_fallback_state() {
 	assert h.sched != unsafe { nil }
 	h.sched.recovery.eager_fallback = true
 	h.refresh_telemetry_snapshot()
-	r_h1 := h.handle(cov_get('/health'))
+	r_h1 := h.handle(rlc_cov_get('/health'))
 	assert r_h1.status_code == 200
 	h1_m := decode_json_object(r_h1.body) or { panic('bad /health json (eager): ${err}') }
 	assert (h1_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
 
-	r_m1 := h.handle(cov_get('/metrics'))
+	r_m1 := h.handle(rlc_cov_get('/metrics'))
 	assert r_m1.status_code == 200
 	assert r_m1.body.contains('es_eager_fallback 1\n'), 'expected es_eager_fallback 1 in /metrics'
 
-	r_mj1 := h.handle(cov_get('/metrics?format=json'))
+	r_mj1 := h.handle(rlc_cov_get('/metrics?format=json'))
 	assert r_mj1.status_code == 200
 	mj1_m := decode_json_object(r_mj1.body) or { panic('bad /metrics?format=json (eager): ${err}') }
 	assert (mj1_m['eager_fallback'] or { panic('missing eager_fallback') }).bool()
@@ -1123,7 +1123,7 @@ fn test_health_and_metrics_expose_live_eager_fallback_state() {
 
 fn test_request_client_key_trusted_all_trusted_xff_uses_rightmost_hop() {
 	trusted := substrate.parse_cidr_list('10.0.0.0/8') or { panic(err) }
-	mut req := cov_get('/health')
+	mut req := rlc_cov_get('/health')
 	req.header.add_custom('X-Forwarded-For', '10.0.0.1, 10.0.0.2') or { panic(err) }
 	// When all XFF hops are within trusted proxies, must select the rightmost non-empty hop (10.0.0.2), not peer_ip.
 	got := request_client_key_trusted(req, '10.0.0.3', trusted)

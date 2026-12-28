@@ -123,7 +123,10 @@ pub fn verify_page_hash_vector(path string) !ConformanceResult {
 		mut pt := kv.new_page_table(need_pages, 256, false, false)
 		pt.seq_hashes[1] = prev_h
 		if toks.len > 0 {
-			_ = pt.append_tokens_kv(1, toks)!
+			pages := pt.append_tokens_kv(1, toks)!
+			if pages.len == 0 {
+				return error('page_hash vector case ${c}: append_tokens_kv returned 0 pages for ${toks.len} tokens')
+			}
 		}
 		h := pt.seq_hashes[1]
 		if h != want {
@@ -806,7 +809,7 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 	defer {
 		qm.close()
 	}
-	res := qm.forward_step(model.ForwardBatch{
+	res := qm.forward_step(&model.ForwardBatch{
 		token_ids:      [u32(101), 102, 103, 104]
 		seq_lens:       [i32(64)]
 		extra_tokens:   4
@@ -923,7 +926,7 @@ pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
 		}
 	}
 
-	res := qm.forward_step(model.ForwardBatch{
+	res := qm.forward_step(&model.ForwardBatch{
 		token_ids:      [u32(101), 102]
 		seq_lens:       [i32(16)]
 		extra_tokens:   2
@@ -1162,6 +1165,8 @@ pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	results << verify_ple_ngram_hash_conformance()!
 	results << verify_admin_surface_conformance()
 	results << verify_calibrated_eval_conformance()
+	results << verify_eval_reliability_conformance()
+	results << verify_long_context_recall_conformance()
 	return results
 }
 
@@ -1209,7 +1214,11 @@ pub fn (mut acc KldDetailedAccumulator) observe_logits_f32(logits []f32, target_
 	acc.base.observe_logits_f32(logits, target_token, ref_logprobs)
 	if acc.base.kld_tokens > prev_kld_n {
 		// Record direct per-token KL sample (avoids sum subtraction cancellation).
-		cap_s := if acc.max_samples > 0 { acc.max_samples } else { kld_detailed_max_samples }
+		cap_s := if acc.max_samples > 0 && acc.max_samples <= kld_detailed_max_samples {
+			acc.max_samples
+		} else {
+			kld_detailed_max_samples
+		}
 		if acc.kld_samples.len >= cap_s {
 			drop := acc.kld_samples.len - cap_s + 1
 			acc.kld_samples = acc.kld_samples[drop..].clone()

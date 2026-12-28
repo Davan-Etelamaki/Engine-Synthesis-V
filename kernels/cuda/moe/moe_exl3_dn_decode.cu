@@ -205,7 +205,7 @@ void moe_exl3_down_accum_kernel(
 
     __shared__ half2 sh_x[CHUNK_K / 2];
     union __align__(16) DnSplitkSmem {
-        float red[WK][128];
+        float red[WK][132]; // +4 pad (16B aligned) matches moe_finalize_svh_warp
         uint32_t b3[(bits == 3 || bits <= 0) ? WK : 1][(bits == 3 || bits <= 0) ? 192 : 1];
     };
     __shared__ DnSplitkSmem sh_u;

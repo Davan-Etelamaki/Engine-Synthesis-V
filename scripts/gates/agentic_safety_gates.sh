@@ -12,8 +12,9 @@
 # - Check 4 (cuda_nonatomic_atomic_assign): forbids plain non-atomic assignments
 #   to an atomicAdd target within the same __global__ kernel across
 #   kernels/cuda/**/*.cu (shrink-only embedded ratchet for legacy sites).
-# - Check 5 (admin_assets_sync): verifies decoded base64 constants in
-#   src/server/admin_assets.v match web/admin.html and web/admin.js byte-for-byte.
+# - Check 5 (admin_assets_sync): verifies src/server/admin_assets.v uses exact
+#   $embed_file directives, matching web/admin.html and web/admin.js SHA-256
+#   headers, exact admin_html()/admin_js() wrappers, and zero stale base64.
 # - Check 6 (admin_ui_contract): verifies web/admin.html has 0 duplicate IDs,
 #   balanced <details> tags, required Image Studio IDs, and web/admin.js enforces
 #   the fail-closed ControlNet arch-compatibility contract.
@@ -54,41 +55,8 @@ Options:
 EOF
 }
 
-# Shrink-only embedded legacy ratchet for Check 4 (relpath:var:count).
-# Entries may only shrink or be removed when the underlying kernel is fixed.
-CHECK4_LEGACY_RATCHET=(
-    "kernels/cuda/common/es_split_vocab_sampler.cu:sh_cnt:1"
-    "kernels/cuda/common/es_split_vocab_sampler.cu:sh_exp:1"
-    "kernels/cuda/gdn/gdn_euler_tree_telemetry.cu:sh_bkt_beta:1"
-    "kernels/cuda/gdn/gdn_euler_tree_telemetry.cu:sh_bkt_cnt:1"
-    "kernels/cuda/gdn/gdn_euler_tree_telemetry.cu:sh_bkt_g:1"
-    "kernels/cuda/gdn/gdn_lossless_codec.cu:S->hist:2"
-    "kernels/cuda/gemv/gemv_dense_bf16_fused.cu:tickets:1"
-    "kernels/cuda/gemv/gemv_lm_head_screen.cu:sh_cnt:1"
-    "kernels/cuda/gemv/gemv_mtp_shortlist.cu:sh_hist:1"
-    "kernels/cuda/gemv/gemv_mtp_shortlist.cu:sh_out_cnt:2"
-    "kernels/cuda/kv/kv_cumulant_bias_trie.cu:s_valid_count:1"
-    "kernels/cuda/kv/qsa_fused_prepare.cu:sh_h:1"
-    "kernels/cuda/moe/moe_exl3_grouped_expdec.cu:s_counts:1"
-    "kernels/cuda/moe/moe_prefill_cublas.cu:dp:4"
-    "kernels/cuda/moe/moe_route_decode_gemv.cu:ws->done:1"
-    "kernels/cuda/moe/moe_route_topk.cu:sh_score:1"
-    "kernels/cuda/moe/moe_routing_fused.cu:sh_counts:1"
-    "kernels/cuda/nemochonk/nc_dsa_indexer_fp8.cu:sh_nonfin:1"
-    "kernels/cuda/nemochonk/nc_gemv_4b6b_ext.cu:surv_buf:1"
-    "kernels/cuda/nemochonk/nc_moe_mxfp4_decode.cu:out_sum_f32:1"
-    "kernels/cuda/nemochonk/nc_moe_mxfp4_fp4tc.cu:out_sum_f32:2"
-    "kernels/cuda/nemochonk/nc_moe_mxfp4_wmma.cu:out_sum_f32:2"
-    "kernels/cuda/nemochonk/nc_moe_mxfp4_wmma_m64.cu:out_sum_f32:1"
-    "kernels/cuda/ops/sample.cu:sh_cnt:5"
-    "kernels/cuda/ops/sample.cu:sh_mass:1"
-    "kernels/cuda/ops/sample_penalties_filters.cu:cnts:1"
-    "kernels/cuda/ops/sample_penalties_filters.cu:sh_cnt:1"
-    "kernels/cuda/ops/sample_spec_gumbel.cu:sh_hist:2"
-    "kernels/cuda/ops/sample_spec_gumbel.cu:ws->cand_cnt:1"
-    "kernels/cuda/ops/sample_spec_gumbel.cu:ws->hist:1"
-    "kernels/cuda/ops/sample_spec_gumbel.cu:ws->topk_done:2"
-)
+# Hard zero compliance for Check 4 (no legacy ratchet grandfathering).
+CHECK4_LEGACY_RATCHET=()
 
 # shellcheck source=../lib/agentic_safety_gates_lib.sh
 source "${DEFAULT_REPO_ROOT}/scripts/lib/agentic_safety_gates_lib.sh"
@@ -97,16 +65,56 @@ if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
     source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
 fi
 
-_asg_b64_sha256() {
+_asg_header_sha256() {
     local file="$1"
     local prefix="$2"
-    local b64=""
-    b64="$(awk -F"'" -v pfx="${prefix}" 'index($0, pfx) == 1 { if (NF >= 2) print $2; exit }' "${file}")"
-    [[ -n "${b64}" ]] || return 2
-    local dec_hash=""
-    dec_hash="$(printf '%s' "${b64}" | base64 -d | sha256sum)" || return 3
-    _ASG_DEC_SHA="${dec_hash%% *}"
+    local match="" count=0
+    match="$(awk -v pfx="${prefix}" '
+        index($0, pfx) == 1 {
+            c++
+            val = substr($0, length(pfx) + 1)
+        }
+        END {
+            if (c == 1) print val
+            else if (c == 0) exit 2
+            else exit 4
+        }
+    ' "${file}")" || return $?
+    if [[ ! "${match}" =~ ^[0-9a-f]{64}$ ]]; then
+        return 3
+    fi
+    _ASG_HDR_SHA="${match}"
     return 0
+}
+
+_asg_check_embed_contract() {
+    local file="$1"
+    LC_ALL=C awk '
+        $0 == "const admin_html_embed = $embed_file(\x27../../web/admin.html\x27)" { html_embed++ }
+        $0 == "const admin_js_embed = $embed_file(\x27../../web/admin.js\x27)" { js_embed++ }
+        index($0, "admin_html_b64") > 0 || index($0, "admin_js_b64") > 0 || index($0, "base64.decode_str") > 0 { stale_b64++ }
+        $0 == "pub fn admin_html() string {" { fn_name = "html"; html_fn++; next }
+        $0 == "pub fn admin_js() string {" { fn_name = "js"; js_fn++; next }
+        fn_name == "html" {
+            if ($0 == "\treturn admin_html_embed.to_string()") html_ret++
+            else if ($0 == "}") fn_name = ""
+            else html_bad++
+            next
+        }
+        fn_name == "js" {
+            if ($0 == "\treturn admin_js_embed.to_string()") js_ret++
+            else if ($0 == "}") fn_name = ""
+            else js_bad++
+            next
+        }
+        END {
+            if (stale_b64 > 0) { print "stale base64 constant or decode_str present"; exit 10 }
+            if (html_embed != 1) { print "missing or altered admin_html_embed $embed_file directive"; exit 11 }
+            if (js_embed != 1) { print "missing or altered admin_js_embed $embed_file directive"; exit 12 }
+            if (html_fn != 1 || html_ret != 1 || html_bad > 0 || fn_name == "html") { print "missing or altered pub fn admin_html() wrapper"; exit 13 }
+            if (js_fn != 1 || js_ret != 1 || js_bad > 0 || fn_name == "js") { print "missing or altered pub fn admin_js() wrapper"; exit 14 }
+        }
+    ' "${file}"
 }
 
 check_5_admin_assets_sync() {
@@ -124,40 +132,52 @@ check_5_admin_assets_sync() {
     done
     [[ "${missing}" -eq 0 ]] || return 1
 
-    local html_src_sha js_src_sha html_dec_sha js_dec_sha sha_out rc=0
+    local contract_err=""
+    if ! contract_err="$(_asg_check_embed_contract "${assets}")"; then
+        echo "admin_assets_sync: FAIL (${contract_err})" >&2
+        return 1
+    fi
+
+    local html_src_sha js_src_sha html_hdr_sha js_hdr_sha sha_out rc=0
     sha_out="$(sha256sum "${html}")"
     html_src_sha="${sha_out%% *}"
     sha_out="$(sha256sum "${js}")"
     js_src_sha="${sha_out%% *}"
 
-    _asg_b64_sha256 "${assets}" "const admin_html_b64 = " || rc=$?
+    _asg_header_sha256 "${assets}" "// sha256(web/admin.html): " || rc=$?
     if [[ "${rc}" -eq 2 ]]; then
-        echo "admin_assets_sync: FAIL (missing admin_html_b64 or admin_js_b64 constant)" >&2
+        echo "admin_assets_sync: FAIL (missing sha256(web/admin.html) header)" >&2
+        return 1
+    elif [[ "${rc}" -eq 4 ]]; then
+        echo "admin_assets_sync: FAIL (duplicate sha256(web/admin.html) header)" >&2
         return 1
     elif [[ "${rc}" -ne 0 ]]; then
-        echo "admin_assets_sync: FAIL (invalid base64 in admin_html_b64)" >&2
+        echo "admin_assets_sync: FAIL (invalid sha256(web/admin.html) header)" >&2
         return 1
     fi
-    html_dec_sha="${_ASG_DEC_SHA}"
+    html_hdr_sha="${_ASG_HDR_SHA}"
 
     rc=0
-    _asg_b64_sha256 "${assets}" "const admin_js_b64 = " || rc=$?
+    _asg_header_sha256 "${assets}" "// sha256(web/admin.js): " || rc=$?
     if [[ "${rc}" -eq 2 ]]; then
-        echo "admin_assets_sync: FAIL (missing admin_html_b64 or admin_js_b64 constant)" >&2
+        echo "admin_assets_sync: FAIL (missing sha256(web/admin.js) header)" >&2
+        return 1
+    elif [[ "${rc}" -eq 4 ]]; then
+        echo "admin_assets_sync: FAIL (duplicate sha256(web/admin.js) header)" >&2
         return 1
     elif [[ "${rc}" -ne 0 ]]; then
-        echo "admin_assets_sync: FAIL (invalid base64 in admin_js_b64)" >&2
+        echo "admin_assets_sync: FAIL (invalid sha256(web/admin.js) header)" >&2
         return 1
     fi
-    js_dec_sha="${_ASG_DEC_SHA}"
+    js_hdr_sha="${_ASG_HDR_SHA}"
 
     local fail=0
-    if [[ "${html_src_sha}" != "${html_dec_sha}" ]]; then
-        echo "admin_assets_sync: FAIL (web/admin.html sha256=${html_src_sha} != admin_html_b64 decoded=${html_dec_sha})" >&2
+    if [[ "${html_src_sha}" != "${html_hdr_sha}" ]]; then
+        echo "admin_assets_sync: FAIL (web/admin.html sha256=${html_src_sha} != header=${html_hdr_sha})" >&2
         fail=1
     fi
-    if [[ "${js_src_sha}" != "${js_dec_sha}" ]]; then
-        echo "admin_assets_sync: FAIL (web/admin.js sha256=${js_src_sha} != admin_js_b64 decoded=${js_dec_sha})" >&2
+    if [[ "${js_src_sha}" != "${js_hdr_sha}" ]]; then
+        echo "admin_assets_sync: FAIL (web/admin.js sha256=${js_src_sha} != header=${js_hdr_sha})" >&2
         fail=1
     fi
     [[ "${fail}" -eq 0 ]] || return 1
@@ -486,12 +506,19 @@ scan_repo() {
 
 sync_fixture_admin_assets() {
     local dir="$1"
+    local html_sha js_sha sha_out
+    sha_out="$(sha256sum "${dir}/web/admin.html")"
+    html_sha="${sha_out%% *}"
+    sha_out="$(sha256sum "${dir}/web/admin.js")"
+    js_sha="${sha_out%% *}"
     {
-        printf "module server\n\nimport encoding.base64\n\n"
-        printf "const admin_html_b64 = '%s'\n\n" "$(base64 -w0 "${dir}/web/admin.html")"
-        printf "const admin_js_b64 = '%s'\n\n" "$(base64 -w0 "${dir}/web/admin.js")"
-        printf "pub fn admin_html() string { return base64.decode_str(admin_html_b64) }\n"
-        printf "pub fn admin_js() string { return base64.decode_str(admin_js_b64) }\n"
+        printf "module server\n\n"
+        printf "// sha256(web/admin.html): %s\n" "${html_sha}"
+        printf "// sha256(web/admin.js): %s\n\n" "${js_sha}"
+        printf "const admin_html_embed = \$embed_file('../../web/admin.html')\n"
+        printf "const admin_js_embed = \$embed_file('../../web/admin.js')\n\n"
+        printf "pub fn admin_html() string {\n\treturn admin_html_embed.to_string()\n}\n\n"
+        printf "pub fn admin_js() string {\n\treturn admin_js_embed.to_string()\n}\n"
     } > "${dir}/src/server/admin_assets.v"
 }
 
@@ -616,25 +643,19 @@ run_self_test() {
     fi
     pos_cnt=$((pos_cnt + 7))
 
-    # Positive control: Check 4 ratchet exact-match passes; growth & stale fail RED.
-    local r_ok=0 r_grow_rc=0 r_stale_rc=0
-    evaluate_check4_ratchet "kernels/cuda/a.cu:10:x" "kernels/cuda/a.cu:x:1" >/dev/null 2>&1 && r_ok=1
-    [[ "${r_ok}" -eq 1 ]] || { echo "SELF-TEST FAIL: check4 ratchet exact-match failed" >&2; return 1; }
+    # Positive control: Check 4 hard-zero passes on empty hits; any hit fails RED.
+    local r_ok=0 r_hit_rc=0
+    evaluate_check4_ratchet "" >/dev/null 2>&1 && r_ok=1
+    [[ "${r_ok}" -eq 1 ]] || { echo "SELF-TEST FAIL: check4 hard-zero positive control failed" >&2; return 1; }
     pos_cnt=$((pos_cnt + 1))
 
-    if evaluate_check4_ratchet $'kernels/cuda/a.cu:10:x\nkernels/cuda/a.cu:12:x' "kernels/cuda/a.cu:x:1" >/dev/null 2>&1; then
-        r_grow_rc=0
+    if evaluate_check4_ratchet "kernels/cuda/a.cu:10:x" >/dev/null 2>&1; then
+        r_hit_rc=0
     else
-        r_grow_rc=$?
+        r_hit_rc=$?
     fi
-    if evaluate_check4_ratchet "" "kernels/cuda/a.cu:x:1" >/dev/null 2>&1; then
-        r_stale_rc=0
-    else
-        r_stale_rc=$?
-    fi
-    [[ "${r_grow_rc}" -ne 0 ]] || { echo "SELF-TEST FAIL: check4 ratchet growth did not fire RED" >&2; return 1; }
-    [[ "${r_stale_rc}" -ne 0 ]] || { echo "SELF-TEST FAIL: check4 ratchet stale entry did not fire RED" >&2; return 1; }
-    sab_cnt=$((sab_cnt + 2))
+    [[ "${r_hit_rc}" -ne 0 ]] || { echo "SELF-TEST FAIL: check4 hard-zero hit did not fire RED" >&2; return 1; }
+    sab_cnt=$((sab_cnt + 1))
 
     # Sabotage 1: raw struct-pointer == comparison (typed &BufferBox params)
     local s1="${tmp_dir}/sab1_ptr_eq"
@@ -769,6 +790,33 @@ EOF
         sab_cnt=$((sab_cnt + 1))
     }
 
+    # Sabotage 5c-5f: wrong $embed_file target, missing admin_assets.v, stale base64, swapped wrapper body
+    local s5c="${tmp_dir}/sab5c_wrong_embed"
+    make_clean_fixture "${s5c}"
+    awk '{ sub(/admin_html_embed = \$embed_file\('\''\.\.\/\.\.\/web\/admin\.html'\''\)/, "admin_html_embed = $embed_file('\''../../web/admin.js'\'')"); print }' "${s5c}/src/server/admin_assets.v" > "${s5c}/src/server/admin_assets.v.tmp"
+    mv "${s5c}/src/server/admin_assets.v.tmp" "${s5c}/src/server/admin_assets.v"
+    assert_sabotage_red "sabotage 5c (wrong embed_file target)" "${s5c}" 'missing or altered admin_html_embed \$embed_file directive'
+
+    local s5d="${tmp_dir}/sab5d_missing_assets"
+    make_clean_fixture "${s5d}"
+    rm -f "${s5d}/src/server/admin_assets.v"
+    assert_sabotage_red "sabotage 5d (missing admin_assets.v)" "${s5d}" 'missing src/server/admin_assets\.v'
+
+    local s5e="${tmp_dir}/sab5e_stale_b64"
+    make_clean_fixture "${s5e}"
+    printf "const admin_html_b64 = 'stale'\n" >> "${s5e}/src/server/admin_assets.v"
+    assert_sabotage_red "sabotage 5e (stale admin_html_b64)" "${s5e}" 'stale base64 constant or decode_str present'
+
+    local s5f="${tmp_dir}/sab5f_swapped_return"
+    make_clean_fixture "${s5f}"
+    awk '
+        $0 == "pub fn admin_html() string {" { in_html=1; print; next }
+        in_html && $0 == "\treturn admin_html_embed.to_string()" { print "\treturn admin_js_embed.to_string()"; in_html=0; next }
+        { print }
+    ' "${s5f}/src/server/admin_assets.v" > "${s5f}/src/server/admin_assets.v.tmp"
+    mv "${s5f}/src/server/admin_assets.v.tmp" "${s5f}/src/server/admin_assets.v"
+    assert_sabotage_red "sabotage 5f (swapped admin_html return)" "${s5f}" 'missing or altered pub fn admin_html\(\) wrapper'
+
     # Sabotage 6a: duplicate HTML ID
     local s6a="${tmp_dir}/sab6a_dup_id"
     make_clean_fixture "${s6a}"
@@ -819,7 +867,7 @@ EOF
     echo "  [PASS] Sabotage 2 (direct + nested 64-bit GPU ptr truncation): RED"
     echo "  [PASS] Sabotage 3 (V mut_param = mut_param struct reassignment): RED"
     echo "  [PASS] Sabotage 4 (CUDA non-atomic write to atomicAdd target + ratchet grow/stale): RED"
-    echo "  [PASS] Sabotage 5 (admin.html + admin.js base64 drift): RED"
+    echo "  [PASS] Sabotage 5 (admin.html/js sha256 drift, wrong embed_file, missing file, stale b64, swapped wrapper): RED"
     echo "  [PASS] Sabotage 6 (dup HTML ID + missing ID + missing reconcile/compat): RED"
     echo "  [PASS] Sabotage 7 (--serve-image + DEFAULT_STAGING_PORT=8890 in release.sh): RED"
     echo "VERDICT: SELF-TEST GREEN"

@@ -118,12 +118,13 @@ fn test_radix_tree_insert_match_refcount_evict() {
 
 	// Pin leaf node_a (page 11); LRU eviction must evict unpinned leaf node_b (page 12).
 	rt.nodes[node_a].ref_count = 1
-	ev1 := rt.evict_lru(1)
+	ev1, _ := rt.evict_lru_with_checkpoints(1)
 	assert ev1 == [12]
 	assert rt.cached_pages() == 2
 
 	// With node_a still pinned and node 10 having a child, no page is evictable.
-	assert rt.evict_lru(1).len == 0
+	ev_none, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev_none.len == 0
 
 	// Unpin node_a -> evicts leaf page 11 (ckpt 7) then newly-leaf page 10.
 	rt.nodes[node_a].ref_count = 0
@@ -383,7 +384,7 @@ fn test_radix_tree_worth_based_eviction_and_image_hash() {
 	assert rt.nodes[cold_leaf].access_count == 0
 	assert rt.nodes[cold_leaf].last_access > rt.nodes[hot_leaf].last_access
 
-	ev := rt.evict_lru(1)
+	ev, _ := rt.evict_lru_with_checkpoints(1)
 	assert ev == [102], 'expected unhit cold leaf (page 102) to evict before hot leaf (page 101), got ${ev}'
 	assert rt.match_prefix_full(hot_branch, 4).matched_tokens == 8
 
@@ -878,6 +879,9 @@ fn test_d7_06_auto_guest_mode_shield_and_pinned_sys_stash() {
 // ---- D7-07: EphemeralRunCache AES-256-GCM + TTL/ZDR + RunDeletionFence ----
 fn test_d7_07_ephemeral_run_cache_aes256gcm_ttl_zdr_and_fence() {
 	mut cache := kv.new_ephemeral_run_cache(1024 * 1024, 60)
+	defer {
+		cache.close()
+	}
 	secret := 'client-2fa-secret-32bytes-000001'.bytes()
 	wrong_secret := 'client-2fa-secret-32bytes-WRONG!'.bytes()
 	payload := 'top-secret-kv-state-payload-0123456789'.bytes()
@@ -889,7 +893,20 @@ fn test_d7_07_ephemeral_run_cache_aes256gcm_ttl_zdr_and_fence() {
 	}
 	assert stored
 	// Ciphertext stored in RAM MUST NOT equal plaintext.
-	assert cache.entries['run-1'].ciphertext != payload
+	run1 := cache.entries['run-1'] or { panic('missing run-1') }
+	if run1.ct_mmap != unsafe { nil } && run1.ct_len > 0 {
+		mut stored_ct := []u8{len: run1.ct_len}
+		unsafe {
+			p := &u8(run1.ct_mmap)
+			for i := 0; i < run1.ct_len; i++ {
+				stored_ct[i] = p[i]
+			}
+		}
+		assert stored_ct != payload
+		assert run1.ciphertext.len == 0
+	} else {
+		assert run1.ciphertext != payload
+	}
 	dec := cache.get_at('run-1', secret, 'tenant-a', t0 + 1_000_000_000) or {
 		panic('get_at failed: ${err}')
 	}
@@ -911,7 +928,15 @@ fn test_d7_07_ephemeral_run_cache_aes256gcm_ttl_zdr_and_fence() {
 	assert bad_salt
 
 	// Sabotage proof: flip 1 bit in stored AES-256-GCM ciphertext -> GCM tag verification MUST fail.
-	cache.entries['run-1'].ciphertext[0] ^= u8(0x01)
+	if run1.ct_mmap != unsafe { nil } && run1.ct_len > 0 {
+		unsafe {
+			mut p := &u8(run1.ct_mmap)
+			*p ^= u8(0x01)
+		}
+	} else {
+		mut e := cache.entries['run-1'] or { panic('missing run-1') }
+		e.ciphertext[0] ^= u8(0x01)
+	}
 	mut tampered_rejected := false
 	_ = cache.get_at('run-1', secret, 'tenant-a', t0 + 1_000_000_000) or {
 		tampered_rejected = true
@@ -919,7 +944,15 @@ fn test_d7_07_ephemeral_run_cache_aes256gcm_ttl_zdr_and_fence() {
 	}
 	assert tampered_rejected
 	// Restore bit so TTL test can check expiry.
-	cache.entries['run-1'].ciphertext[0] ^= u8(0x01)
+	if run1.ct_mmap != unsafe { nil } && run1.ct_len > 0 {
+		unsafe {
+			mut p := &u8(run1.ct_mmap)
+			*p ^= u8(0x01)
+		}
+	} else {
+		mut e := cache.entries['run-1'] or { panic('missing run-1') }
+		e.ciphertext[0] ^= u8(0x01)
+	}
 
 	// 3. TTL expiry: reading at t0 + 31s expires and crypto-erases entry.
 	mut expired := false
@@ -989,6 +1022,7 @@ fn test_d7_08_value_per_byte_eviction_user_branch_sparing_and_ram_floor() {
 
 	// 3. Break-even threshold check.
 	mut pt := kv.new_page_table(8, 4, true, false)
+	pt.max_ram_bytes = 1024 * 1024
 	assert !pt.check_break_even_prefix(32, 262144, policy)
 	assert pt.check_break_even_prefix(64, 262144, policy)
 

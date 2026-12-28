@@ -240,7 +240,7 @@ __device__ __forceinline__ float decode_exl3_mul1_f32(uint32_t x16) {
 // For bsz > 1: builds compact run table grouping identical expert_id slots so each expert's
 //              trellis weights are loaded once across all tokens routed to it.
 // Grid: (inter_dim / 128, split_k, num_work_units), block: 256 (8 warps = 8 16-col tiles = 128 cols).
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void exl3_coop_moe_launch1_kernel(
     const half* __restrict__ x_f16,
     const int32_t* __restrict__ expert_ids,
@@ -313,6 +313,7 @@ void exl3_coop_moe_launch1_kernel(
     const int32_t run_len   = run_end - run_begin;
     const int32_t first_slot = (bsz > 1) ? sh_order[run_begin] : unit_idx;
     const int32_t eid = expert_ids[first_slot];
+    if (eid < 0) return;
 
     const int32_t ntiles = inter_dim >> 4;
     const int32_t k_chunks128 = hidden_dim >> 7;
@@ -331,15 +332,15 @@ void exl3_coop_moe_launch1_kernel(
     const uint32_t* u_tr = up_trellis ? up_trellis[eid] : nullptr;
     const half* suh_ptr = gate_suh ? gate_suh[eid] : nullptr;
 
-    __shared__ uint32_t sh_gtile[8][64];
-    __shared__ uint32_t sh_utile[8][64];
-    __shared__ float sh_x128[8][128];  // Up to 8 coalesced slots per run (bounded per sub-batch)
+    __shared__ uint32_t sh_gtile[8][68];
+    __shared__ uint32_t sh_utile[8][68];
+    __shared__ float sh_x128[4][132];  // Up to 4 coalesced slots per run (bounded per sub-batch, +4 pad avoids bank conflicts)
 
-    // Process slots in chunks of up to 8 so shared memory stays compact & static.
-    for (int32_t sub = 0; sub < run_len; sub += 8) {
-        const int32_t sub_len = (run_len - sub < 8) ? (run_len - sub) : 8;
-        float acc_g0[8] = {}, acc_g1[8] = {};
-        float acc_u0[8] = {}, acc_u1[8] = {};
+    // Process slots in chunks of up to 4 so registers & shared memory stay compact (STACK:0).
+    for (int32_t sub = 0; sub < run_len; sub += 4) {
+        const int32_t sub_len = (run_len - sub < 4) ? (run_len - sub) : 4;
+        float acc_g0[4] = {}, acc_g1[4] = {};
+        float acc_u0[4] = {}, acc_u1[4] = {};
 
         for (int32_t kc = kc_begin; kc < kc_end; ++kc) {
             const int32_t k_base = kc * 128;
@@ -385,38 +386,44 @@ void exl3_coop_moe_launch1_kernel(
                 }
                 __syncwarp();
 
-                float wg[8] = {}, wu[8] = {};
-                if (gated && g_tr) {
-                    uint32_t wq[8];
-                    exl3_extract_8w(sh_gtile[warp], bits2, lane, wq);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) wg[i] = decode_exl3_mul1_f32(wq[i]);
-                }
-                if (u_tr) {
-                    uint32_t wq[8];
-                    exl3_extract_8w(sh_utile[warp], bits2, lane, wq);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) wu[i] = decode_exl3_mul1_f32(wq[i]);
-                }
-
                 const int k0 = kt_loc * 16 + kl * 2 + 0;
                 const int k1 = kt_loc * 16 + kl * 2 + 1;
                 const int k2 = kt_loc * 16 + 8 + kl * 2 + 0;
                 const int k3 = kt_loc * 16 + 8 + kl * 2 + 1;
 
-                #pragma unroll
-                for (int32_t s = 0; s < 8; ++s) {
-                    if (s >= sub_len) break;
-                    const float x0 = sh_x128[s][k0];
-                    const float x1 = sh_x128[s][k1];
-                    const float x2 = sh_x128[s][k2];
-                    const float x3 = sh_x128[s][k3];
-                    if (gated) {
-                        acc_g0[s] += wg[0] * x0 + wg[1] * x1 + wg[2] * x2 + wg[3] * x3;
-                        acc_g1[s] += wg[4] * x0 + wg[5] * x1 + wg[6] * x2 + wg[7] * x3;
+                if (gated && g_tr) {
+                    uint32_t wq[8];
+                    exl3_extract_8w(sh_gtile[warp], bits2, lane, wq);
+                    float w[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) w[i] = decode_exl3_mul1_f32(wq[i]);
+                    #pragma unroll
+                    for (int32_t s = 0; s < 4; ++s) {
+                        if (s >= sub_len) break;
+                        const float x0 = sh_x128[s][k0];
+                        const float x1 = sh_x128[s][k1];
+                        const float x2 = sh_x128[s][k2];
+                        const float x3 = sh_x128[s][k3];
+                        acc_g0[s] += w[0] * x0 + w[1] * x1 + w[2] * x2 + w[3] * x3;
+                        acc_g1[s] += w[4] * x0 + w[5] * x1 + w[6] * x2 + w[7] * x3;
                     }
-                    acc_u0[s] += wu[0] * x0 + wu[1] * x1 + wu[2] * x2 + wu[3] * x3;
-                    acc_u1[s] += wu[4] * x0 + wu[5] * x1 + wu[6] * x2 + wu[7] * x3;
+                }
+                if (u_tr) {
+                    uint32_t wq[8];
+                    exl3_extract_8w(sh_utile[warp], bits2, lane, wq);
+                    float w[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) w[i] = decode_exl3_mul1_f32(wq[i]);
+                    #pragma unroll
+                    for (int32_t s = 0; s < 4; ++s) {
+                        if (s >= sub_len) break;
+                        const float x0 = sh_x128[s][k0];
+                        const float x1 = sh_x128[s][k1];
+                        const float x2 = sh_x128[s][k2];
+                        const float x3 = sh_x128[s][k3];
+                        acc_u0[s] += w[0] * x0 + w[1] * x1 + w[2] * x2 + w[3] * x3;
+                        acc_u1[s] += w[4] * x0 + w[5] * x1 + w[6] * x2 + w[7] * x3;
+                    }
                 }
                 __syncwarp();
             }
@@ -425,7 +432,7 @@ void exl3_coop_moe_launch1_kernel(
 
         // Reduce within each 4-lane kl group and accumulate split-K partials + atomic completion.
         #pragma unroll
-        for (int32_t s = 0; s < 8; ++s) {
+        for (int32_t s = 0; s < 4; ++s) {
             if (s >= sub_len) break;
             const int32_t slot = (bsz > 1) ? sh_order[run_begin + sub + s] : unit_idx;
 
@@ -532,7 +539,7 @@ void exl3_coop_moe_launch1_kernel(
 // Launch 2: Down projection + per-(token, 128-col-chunk) atomic completion ->
 //           fused down_svh + routing_weight combine + optional shared-expert sigmoid gate -> out_f16.
 // Grid: (hidden_dim / 128, split_k, slots), block: 256 (8 warps = 128 output columns).
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(256, 2)
 void exl3_coop_moe_launch2_kernel(
     const half* __restrict__ x_f16,
     const int32_t* __restrict__ expert_ids,
@@ -563,6 +570,7 @@ void exl3_coop_moe_launch2_kernel(
 
     const int32_t tok = slot / top_k;
     const int32_t eid = expert_ids[slot];
+    if (eid < 0) return;
     const float r_weight = routing_weights[slot];
     const int32_t chunks_h = hidden_dim >> 7;
     const int32_t ntiles = hidden_dim >> 4;
@@ -581,7 +589,7 @@ void exl3_coop_moe_launch2_kernel(
     const uint32_t* d_tr = down_trellis[eid];
     const float* a_row = act_out + (size_t)slot * (size_t)inter_dim;
 
-    __shared__ uint32_t sh_tile[8][64];
+    __shared__ uint32_t sh_tile[8][68];
     __shared__ float sh_out128[128];
 
     float acc0 = 0.0f, acc1 = 0.0f;

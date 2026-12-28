@@ -30,7 +30,7 @@ fn (mut m Qwen4ExpModel) score_next_token_logits(token_ids []u32, candidate_ids 
 		for i := 0; i < token_ids.len; i++ {
 			positions[i] = i32(start_pos + i)
 		}
-		_ = m.forward_step(ForwardBatch{
+		_ = m.forward_step(&ForwardBatch{
 			token_ids:      token_ids
 			positions:      positions
 			seq_lens:       [i32(start_pos)]

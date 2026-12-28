@@ -222,3 +222,54 @@ fn test_intent_journal_committed_history_cap_across_1500_commits() {
 	assert rep.committed_txs[0].target_key == 'd_40'
 	assert rep.committed_txs[max_committed_history - 1].target_key == 'd_${max_committed_history + 39}'
 }
+
+fn test_l11b_symlink_reject_mode_0600_and_atomic_quarantine() {
+	dir := os.join_path(os.temp_dir(), 'es_l11b_test_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// Fresh WAL file must be created with mode 0600 and zero leftover .tmp files.
+	wal_path := os.join_path(dir, 'journal.wal')
+	mut j := new_intent_journal(wal_path) or { panic(err) }
+	tx := j.begin_intent(.state_mutation, 'k', 'b'.bytes(), 'a'.bytes()) or { panic(err) }
+	j.commit_intent(tx) or { panic(err) }
+	st := os.stat(wal_path) or { panic(err) }
+	assert (st.mode & 0o777) == 0o600, 'expected mode 0600, got 0o${st.mode & 0o777:o}'
+	for name in os.ls(dir) or { panic(err) } {
+		assert !name.ends_with('.tmp'), 'leftover temp file: ${name}'
+	}
+
+	// Symlink WAL must be rejected fail-closed by O_NOFOLLOW.
+	wal_link := os.join_path(dir, 'journal_link.wal')
+	os.symlink(wal_path, wal_link) or { panic(err) }
+	mut wal_sym_err := false
+	_ := recover_intent_journal(wal_link) or {
+		wal_sym_err = true
+		JournalRecoveryReport{}
+	}
+	assert wal_sym_err, 'expected O_NOFOLLOW to reject symlink WAL'
+
+	// Symlink quarantine target must be rejected without moving target.
+	real_file := os.join_path(dir, 'real.bin')
+	os.write_file(real_file, 'payload') or { panic(err) }
+	sym_file := os.join_path(dir, 'sym.bin')
+	os.symlink(real_file, sym_file) or { panic(err) }
+	backup_dir := os.join_path(dir, 'quarantine')
+	mut q_sym_err := false
+	_ := quarantine_corrupt_file(sym_file, backup_dir) or {
+		q_sym_err = true
+		''
+	}
+	assert q_sym_err, 'expected quarantine_corrupt_file to reject symlink'
+	assert os.exists(real_file)
+	assert os.exists(sym_file)
+
+	// Valid unique temp paths must never collide across consecutive calls.
+	t1 := wal_unique_temp_path(wal_path) or { panic(err) }
+	t2 := wal_unique_temp_path(wal_path) or { panic(err) }
+	assert t1 != t2
+	assert t1.ends_with('.tmp')
+}

@@ -172,10 +172,15 @@ struct GrFp8WeightEntry {
     float* d_scale_buf = nullptr;  // [0]=amax, [1]=scale
     size_t elems = 0;
     uint64_t last_use = 0;
+    bool pinned_by_graph = false;
+    cudaStream_t pin_streams[8] = {};
+    uint8_t pin_stream_count = 0;
+    bool pin_overflow = false;
 };
 
 static constexpr size_t kGrLtWsBytes = 32ULL * 1024ULL * 1024ULL;
 static constexpr size_t kGrFp8WeightCacheMax = 256u;
+static constexpr size_t kGrFp8RetiredDrainThreshold = 64u;
 
 static uint8_t* gr_ensure_lt_ws_locked(cudaStream_t stream, size_t& out_bytes) {
     static std::mutex s_mu;
@@ -191,6 +196,7 @@ struct GrLtState {
     std::mutex mu;
     cublasLtHandle_t handles[16] = {};
     es_internal::EsRetiredBuf* retired_weights[es_internal::kEsMaxDevices] = {};
+    size_t retired_weight_count[es_internal::kEsMaxDevices] = {};
     std::unordered_map<GrLtShapeKey, cublasLtMatmulAlgo_t, GrLtShapeHash> algos;
     std::unordered_map<GrLtPlanKey, GrLtPlan, GrLtPlanHash> plans;
     std::unordered_map<GrFp8WeightKey, GrFp8WeightEntry, GrFp8WeightHash> weight_cache;
@@ -222,6 +228,58 @@ __global__ __launch_bounds__(256) void gr_quant_f16_to_fp8_vec8_kernel(
     const half* __restrict__ in_f16, uint8_t* __restrict__ out_fp8,
     int64_t n_vec8, const float* __restrict__ amax_in, float* __restrict__ scale_out);
 
+static void gr_mark_weight_entry_pinned(GrFp8WeightEntry& entry, cudaStream_t stream) {
+    entry.pinned_by_graph = true;
+    for (uint8_t i = 0; i < entry.pin_stream_count; ++i) {
+        if (entry.pin_streams[i] == stream) return;
+    }
+    if (entry.pin_stream_count < 8) {
+        entry.pin_streams[entry.pin_stream_count++] = stream;
+    } else {
+        entry.pin_overflow = true;
+    }
+}
+
+static void gr_unpin_weight_cache_stream(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= es_internal::kEsMaxDevices) return;
+    const bool dev_idle = (es_internal::es_dev_active_captured_graphs(dev) == 0);
+    GrLtState& lts = gr_lt_state();
+    bool should_drain = false;
+    {
+        std::lock_guard<std::mutex> lt_lock(lts.mu);
+        for (auto& kv : lts.weight_cache) {
+            if (kv.first.dev != dev || !kv.second.pinned_by_graph) continue;
+            GrFp8WeightEntry& entry = kv.second;
+            for (uint8_t i = 0; i < entry.pin_stream_count; ) {
+                if (entry.pin_streams[i] == s) {
+                    entry.pin_streams[i] = entry.pin_streams[--entry.pin_stream_count];
+                    entry.pin_streams[entry.pin_stream_count] = nullptr;
+                } else {
+                    ++i;
+                }
+            }
+            if (entry.pin_overflow && dev_idle) {
+                entry.pin_overflow = false;
+                entry.pin_stream_count = 0;
+            }
+            if (!entry.pin_overflow && entry.pin_stream_count == 0) {
+                entry.pinned_by_graph = false;
+            }
+        }
+        should_drain = dev_idle && (lts.retired_weights[dev] != nullptr);
+    }
+    if (should_drain && !es_internal::es_is_stream_capturing(s)) {
+        const size_t freed = es_internal::es_drain_retired_bufs_device_wide(
+            lts.retired_weights, lts.mu, dev);
+        if (freed > 0) {
+            std::lock_guard<std::mutex> lock(lts.mu);
+            lts.retired_weight_count[dev] = (lts.retired_weight_count[dev] > freed)
+                ? (lts.retired_weight_count[dev] - freed)
+                : 0u;
+        }
+    }
+}
+
 static bool gr_get_or_quant_fp8_weight(
     int dev,
     const void* w_f16,
@@ -231,8 +289,14 @@ static bool gr_get_or_quant_fp8_weight(
     const float*& out_scale)
 {
     if (!w_f16 || elems == 0 || (elems & 7) != 0) return false;
+    static std::once_flag s_unpin_reg_once;
+    std::call_once(s_unpin_reg_once, []() {
+        (void)es_internal::es_register_stream_graph_unpin_cb(&gr_unpin_weight_cache_stream);
+    });
     GrLtState& lts = gr_lt_state();
     uint32_t evicted_dev_mask = 0u;
+    void* orphan_w_ptr = nullptr;
+    void* orphan_sc_ptr = nullptr;
     {
     std::lock_guard<std::mutex> lt_lock(lts.mu);
     GrFp8WeightKey key{dev, w_f16};
@@ -240,11 +304,41 @@ static bool gr_get_or_quant_fp8_weight(
     if (it != lts.weight_cache.end() && it->second.elems == elems &&
         it->second.w_fp8 != nullptr && it->second.d_scale_buf != nullptr) {
         it->second.last_use = ++lts.weight_cache_tick;
+        if (es_internal::es_is_stream_capturing(stream)) {
+            gr_mark_weight_entry_pinned(it->second, stream);
+        }
         out_w_fp8 = it->second.w_fp8;
         out_scale = it->second.d_scale_buf + 1;
         return true;
     }
     if (gr_stream_is_capturing(stream)) return false;
+    if (it != lts.weight_cache.end() && it->second.pinned_by_graph) {
+        static std::atomic<bool> s_warned_replace{false};
+        if (!s_warned_replace.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr,
+                    "[gr_mix_fp16_prefill] WARN: refusing to replace graph-pinned FP8 weight cache entry (dev=%d)\n",
+                    dev);
+        }
+        return false;
+    }
+    if (it == lts.weight_cache.end() && lts.weight_cache.size() >= kGrFp8WeightCacheMax) {
+        bool has_unpinned = false;
+        for (const auto& kv : lts.weight_cache) {
+            if (!kv.second.pinned_by_graph) {
+                has_unpinned = true;
+                break;
+            }
+        }
+        if (!has_unpinned) {
+            static std::atomic<bool> s_warned_full{false};
+            if (!s_warned_full.exchange(true, std::memory_order_relaxed)) {
+                fprintf(stderr,
+                        "[gr_mix_fp16_prefill] WARN: all %zu FP8 weight cache entries are graph-pinned; skipping cache insert\n",
+                        kGrFp8WeightCacheMax);
+            }
+            return false;
+        }
+    }
     void* w_ptr = nullptr; void* sc_ptr = nullptr;
     if (cudaMalloc(&w_ptr, gr_align256(elems)) != cudaSuccess) { cudaGetLastError(); return false; }
     if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) {
@@ -281,44 +375,78 @@ static bool gr_get_or_quant_fp8_weight(
         if (dev >= 0 && dev < es_internal::kEsMaxDevices) {
             if (it->second.w_fp8) {
                 lts.retired_weights[dev] = new es_internal::EsRetiredBuf{it->second.w_fp8, lts.retired_weights[dev]};
+                ++lts.retired_weight_count[dev];
             }
             if (it->second.d_scale_buf) {
                 lts.retired_weights[dev] = new es_internal::EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights[dev]};
+                ++lts.retired_weight_count[dev];
             }
-            evicted_dev_mask |= (1u << dev);
+            if (lts.retired_weight_count[dev] >= kGrFp8RetiredDrainThreshold) {
+                evicted_dev_mask |= (1u << dev);
+            }
         }
-        it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick};
+        it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick, false};
     } else {
         while (lts.weight_cache.size() >= kGrFp8WeightCacheMax) {
-            auto lru_it = lts.weight_cache.begin();
-            for (auto cand = std::next(lru_it); cand != lts.weight_cache.end(); ++cand) {
-                if (cand->second.last_use < lru_it->second.last_use) {
+            auto lru_it = lts.weight_cache.end();
+            for (auto cand = lts.weight_cache.begin(); cand != lts.weight_cache.end(); ++cand) {
+                if (cand->second.pinned_by_graph) continue;
+                if (lru_it == lts.weight_cache.end() || cand->second.last_use < lru_it->second.last_use) {
                     lru_it = cand;
                 }
+            }
+            if (lru_it == lts.weight_cache.end()) {
+                orphan_w_ptr = w_ptr;
+                orphan_sc_ptr = sc_ptr;
+                break;
             }
             const int evict_dev = lru_it->first.dev;
             if (evict_dev >= 0 && evict_dev < es_internal::kEsMaxDevices) {
                 if (lru_it->second.w_fp8) {
                     lts.retired_weights[evict_dev] = new es_internal::EsRetiredBuf{
                         lru_it->second.w_fp8, lts.retired_weights[evict_dev]};
+                    ++lts.retired_weight_count[evict_dev];
                 }
                 if (lru_it->second.d_scale_buf) {
                     lts.retired_weights[evict_dev] = new es_internal::EsRetiredBuf{
                         lru_it->second.d_scale_buf, lts.retired_weights[evict_dev]};
+                    ++lts.retired_weight_count[evict_dev];
                 }
-                evicted_dev_mask |= (1u << evict_dev);
+                if (lts.retired_weight_count[evict_dev] >= kGrFp8RetiredDrainThreshold) {
+                    evicted_dev_mask |= (1u << evict_dev);
+                }
             }
             lts.weight_cache.erase(lru_it);
         }
-        lts.weight_cache.emplace(key, GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick});
+        if (orphan_w_ptr == nullptr) {
+            lts.weight_cache.emplace(key, GrFp8WeightEntry{w_fp8, sc_buf, elems, now_tick, false});
+        }
     }
-    out_w_fp8 = w_fp8;
-    out_scale = sc_buf + 1;
+    if (orphan_w_ptr == nullptr) {
+        out_w_fp8 = w_fp8;
+        out_scale = sc_buf + 1;
     }
-    if (evicted_dev_mask != 0u) {
+    }
+    if (orphan_w_ptr != nullptr) {
+        cudaStreamSynchronize(stream);
+        cudaFree(orphan_w_ptr);
+        cudaFree(orphan_sc_ptr);
+        return false;
+    }
+    // Bounded amortized drain: avoid full-device cudaDeviceSynchronize() on every single
+    // LRU eviction while capping retired weight allocations per device.
+    // Never sync or free retired buffers while this stream is under CUDA Graph capture.
+    if (evicted_dev_mask != 0u && !es_internal::es_is_stream_capturing(stream)) {
         for (int d = 0; d < es_internal::kEsMaxDevices; ++d) {
             if (evicted_dev_mask & (1u << d)) {
-                (void)es_internal::es_drain_retired_bufs_device_wide(lts.retired_weights, lts.mu, d);
+                const size_t freed = es_internal::es_drain_retired_bufs_device_wide(
+                    lts.retired_weights, lts.mu, d);
+                if (freed > 0) {
+                    std::lock_guard<std::mutex> lock(lts.mu);
+                    lts.retired_weight_count[d] = (lts.retired_weight_count[d] > freed)
+                        ? (lts.retired_weight_count[d] - freed)
+                        : 0u;
+                }
             }
         }
     }

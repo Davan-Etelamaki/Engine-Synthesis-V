@@ -748,6 +748,12 @@ pub fn (te &QwenTextEncoder) encode_tokens_tapped_f32(token_ids []int, positions
 		want_tap[tl] = true
 	}
 
+	mut attn_out := []f32{len: seq_len * q_dim}
+	mut scores := []f64{len: seq_len}
+	mut act := []f32{len: seq_len * inter}
+	for tl in tap_layers {
+		tapped[tl] = []f32{len: hidden.len}
+	}
 	for li, ly in te.weights.layers {
 		normed := qwen_rmsnorm_f32(hidden, ly.input_norm, seq_len, h, te.cfg.rms_norm_eps)
 		mut q := qwen_linear_f32(normed, ly.wq, seq_len, h, q_dim)
@@ -756,8 +762,6 @@ pub fn (te &QwenTextEncoder) encode_tokens_tapped_f32(token_ids []int, positions
 		qwen_apply_mrope_f32(mut q, seq_pos, n_q, hd, te.cfg.mrope_section, te.cfg.interleaved_mrope, te.cfg.rope_theta)
 		qwen_apply_mrope_f32(mut k, seq_pos, n_kv, hd, te.cfg.mrope_section, te.cfg.interleaved_mrope, te.cfg.rope_theta)
 
-		mut attn_out := []f32{len: seq_len * q_dim}
-		mut scores := []f64{len: seq_len}
 		for qi := 0; qi < seq_len; qi++ {
 			for qh := 0; qh < n_q; qh++ {
 				kvh := qh / gqa_group
@@ -799,7 +803,6 @@ pub fn (te &QwenTextEncoder) encode_tokens_tapped_f32(token_ids []int, positions
 		normed2 := qwen_rmsnorm_f32(hidden, ly.post_norm, seq_len, h, te.cfg.rms_norm_eps)
 		gate := qwen_linear_f32(normed2, ly.w_gate, seq_len, h, inter)
 		up := qwen_linear_f32(normed2, ly.w_up, seq_len, h, inter)
-		mut act := []f32{len: seq_len * inter}
 		for i := 0; i < act.len; i++ {
 			act[i] = f32(qwen_silu_f64(f64(gate[i])) * f64(up[i]))
 		}
@@ -809,7 +812,7 @@ pub fn (te &QwenTextEncoder) encode_tokens_tapped_f32(token_ids []int, positions
 		}
 		layer_num := li + 1
 		if layer_num in want_tap {
-			tapped[layer_num] = hidden.clone()
+			copy(mut tapped[layer_num], hidden)
 		}
 	}
 	concat_dim := tap_layers.len * h
@@ -841,6 +844,9 @@ fn (te &QwenTextEncoder) forward_from_hidden_f32(hidden_in []f32, seq_pos []Qwen
 	gqa_group := n_q / n_kv
 	scale := 1.0 / math.sqrt(f64(hd))
 
+	mut attn_out := []f32{len: seq_len * q_dim}
+	mut scores := []f64{len: seq_len}
+	mut act := []f32{len: seq_len * inter}
 	for ly in te.weights.layers {
 		normed := qwen_rmsnorm_f32(hidden, ly.input_norm, seq_len, h, te.cfg.rms_norm_eps)
 		mut q := qwen_linear_f32(normed, ly.wq, seq_len, h, q_dim)
@@ -849,8 +855,6 @@ fn (te &QwenTextEncoder) forward_from_hidden_f32(hidden_in []f32, seq_pos []Qwen
 		qwen_apply_mrope_f32(mut q, seq_pos, n_q, hd, te.cfg.mrope_section, te.cfg.interleaved_mrope, te.cfg.rope_theta)
 		qwen_apply_mrope_f32(mut k, seq_pos, n_kv, hd, te.cfg.mrope_section, te.cfg.interleaved_mrope, te.cfg.rope_theta)
 
-		mut attn_out := []f32{len: seq_len * q_dim}
-		mut scores := []f64{len: seq_len}
 		for qi := 0; qi < seq_len; qi++ {
 			for qh := 0; qh < n_q; qh++ {
 				kvh := qh / gqa_group
@@ -892,7 +896,6 @@ fn (te &QwenTextEncoder) forward_from_hidden_f32(hidden_in []f32, seq_pos []Qwen
 		normed2 := qwen_rmsnorm_f32(hidden, ly.post_norm, seq_len, h, te.cfg.rms_norm_eps)
 		gate := qwen_linear_f32(normed2, ly.w_gate, seq_len, h, inter)
 		up := qwen_linear_f32(normed2, ly.w_up, seq_len, h, inter)
-		mut act := []f32{len: seq_len * inter}
 		for i := 0; i < act.len; i++ {
 			act[i] = f32(qwen_silu_f64(f64(gate[i])) * f64(up[i]))
 		}

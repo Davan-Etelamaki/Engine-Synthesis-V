@@ -1269,7 +1269,8 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 	gsd_assert_parity(y_huge, y_expected, 0.02, 512.0, 'exl3_mul24_huge_act_linearity')
 
 	// 3. Full gpu_t5_encode_prompt with large T5-XXL-magnitude FFN/residual activations (>65504)
-	// and padded tokens [3, 5, 7, 1, 0, 0, 0, 0] vs CPU T5TextEncoder oracle.
+	// and padded tokens [3, 5, 7, 1, 0, 0, 0, 0] vs CPU T5TextEncoder oracle across 3 stream cycles.
+	// Iter 0 warms CUDA's one-time 2 MiB cuBLASLt context heap slab; iters 1..2 verify 0 steady-state leak.
 	th := 16
 	tinter := 32
 	tcfg := T5EncoderConfig{
@@ -1288,23 +1289,14 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 		pad_token_id:          0
 		weight_format:         .exl3
 	}
-	mut tgw := GpuModelWeights{
-		arch: .flux1
-	}
-	defer {
-		free_gpu_weights(mut tgw)
-	}
 	t_emb := gsd_rand(1701, tcfg.vocab_size * th, 50.0)
 	t_rel := gsd_rand(1702, tcfg.rel_bias_num_buckets * tcfg.num_heads, 0.5)
-	gsd_upload_bf16_vec(mut tgw, 'shared.weight', t_emb, [i64(tcfg.vocab_size), i64(th)], stream)
-	gsd_upload_bf16_vec(mut tgw, 'encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight',
-		t_rel, [i64(tcfg.rel_bias_num_buckets), i64(tcfg.num_heads)], stream)
 	mut tlayers := []T5LayerWeights{cap: 2}
 	for li in 0 .. 2 {
 		sd := u64(1800 + li * 40)
 		// Large ln2_w=120.0 pushes wi_0/wi_1 -> GeGLU product > 65,504 (real T5-XXL regime).
 		mut ln2_big := []f32{len: th, init: f32(120.0)}
-		lw := T5LayerWeights{
+		tlayers << T5LayerWeights{
 			ln1_w:  gsd_ones(th)
 			q_w:    gsd_rand(sd + 1, th * th, 0.4)
 			k_w:    gsd_rand(sd + 2, th * th, 0.4)
@@ -1315,41 +1307,8 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 			wi_1_w: gsd_rand(sd + 6, tinter * th, 0.6)
 			wo_w:   gsd_rand(sd + 7, th * tinter, 0.4)
 		}
-		tlayers << lw
-		bp := 'encoder.block.${li}'
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.layer_norm.weight', lw.ln1_w, [i64(th)], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.q.weight', lw.q_w, [
-			i64(th),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.k.weight', lw.k_w, [
-			i64(th),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.v.weight', lw.v_w, [
-			i64(th),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.o.weight', lw.o_w, [
-			i64(th),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.layer_norm.weight', lw.ln2_w, [i64(th)], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_0.weight', lw.wi_0_w, [
-			i64(tinter),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_1.weight', lw.wi_1_w, [
-			i64(tinter),
-			i64(th),
-		], stream)
-		gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wo.weight', lw.wo_w, [
-			i64(th),
-			i64(tinter),
-		], stream)
 	}
 	t_fln := gsd_ones(th)
-	gsd_upload_bf16_vec(mut tgw, 'encoder.final_layer_norm.weight', t_fln, [i64(th)], stream)
 	t_enc := new_t5_encoder(&tcfg, T5TextWeights{
 		token_emb:  t_emb
 		rel_bias:   t_rel
@@ -1361,14 +1320,69 @@ fn test_gpu_t5_large_activation_prescale_and_exl3_parity() {
 	t_ref := t_enc.forward_ids(tok_ids_u32, unsafe { &PromptEmbeddingPatch(nil) }) or {
 		panic(err)
 	}
-	t_gpu := gpu_t5_encode_prompt(mut tgw, &tcfg, tok_ids_int, unsafe { &PromptEmbeddingPatch(nil) },
-		'', unsafe { &int(d_nf) }, stream) or { panic(err) }
-	defer {
+	mut free_steady := u64(0)
+	for iter in 0 .. 3 {
+		t5_stream := cuda.stream_create_non_blocking()
+		mut tgw := GpuModelWeights{
+			arch: .flux1
+		}
+		gsd_upload_bf16_vec(mut tgw, 'shared.weight', t_emb, [i64(tcfg.vocab_size), i64(th)],
+			t5_stream)
+		gsd_upload_bf16_vec(mut tgw, 'encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight',
+			t_rel, [i64(tcfg.rel_bias_num_buckets), i64(tcfg.num_heads)], t5_stream)
+		for li in 0 .. 2 {
+			lw := tlayers[li]
+			bp := 'encoder.block.${li}'
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.layer_norm.weight', lw.ln1_w, [i64(th)],
+				t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.q.weight', lw.q_w, [
+				i64(th),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.k.weight', lw.k_w, [
+				i64(th),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.v.weight', lw.v_w, [
+				i64(th),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.0.SelfAttention.o.weight', lw.o_w, [
+				i64(th),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.layer_norm.weight', lw.ln2_w, [i64(th)],
+				t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_0.weight', lw.wi_0_w, [
+				i64(tinter),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wi_1.weight', lw.wi_1_w, [
+				i64(tinter),
+				i64(th),
+			], t5_stream)
+			gsd_upload_bf16_vec(mut tgw, '${bp}.layer.1.DenseReluDense.wo.weight', lw.wo_w, [
+				i64(th),
+				i64(tinter),
+			], t5_stream)
+		}
+		gsd_upload_bf16_vec(mut tgw, 'encoder.final_layer_norm.weight', t_fln, [i64(th)],
+			t5_stream)
+		t_gpu := gpu_t5_encode_prompt(mut tgw, &tcfg, tok_ids_int, unsafe { &PromptEmbeddingPatch(nil) },
+			'', unsafe { &int(d_nf) }, t5_stream) or { panic(err) }
+		t_got := gsd_download_bf16_buf(t_gpu.dev_ptr, t_ref.hidden_states.len, t5_stream)
 		cuda.free_device(t_gpu.dev_ptr)
+		for i, v in t_got {
+			assert is_finite_f32(v), 'gpu_t5_encode_prompt large-act non-finite at ${i}'
+		}
+		if iter == 0 {
+			gsd_assert_parity(t_got, t_ref.hidden_states, 0.03, 0.2, 't5_xxl_large_act_padded')
+		}
+		free_gpu_weights(mut tgw)
+		release_diffusion_stream(t5_stream)
+		if iter == 0 {
+			free_steady = gsd_vram_free()
+		}
 	}
-	t_got := gsd_download_bf16_buf(t_gpu.dev_ptr, t_ref.hidden_states.len, stream)
-	for i, v in t_got {
-		assert is_finite_f32(v), 'gpu_t5_encode_prompt large-act non-finite at ${i}'
-	}
-	gsd_assert_parity(t_got, t_ref.hidden_states, 0.03, 0.2, 't5_xxl_large_act_padded')
+	assert gsd_vram_free() + 1024 * 1024 >= free_steady, 't5_xxl steady-state VRAM leak across 2 cycles: free_after=${gsd_vram_free()} < free_steady=${free_steady} - 1MiB'
 }

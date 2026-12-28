@@ -45,7 +45,7 @@ void exl3_gemv_fast_wide_dual_same_lo_kernel(
     }
 
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
     __shared__ uint32_t sh_tile[1][1];
 
@@ -125,9 +125,9 @@ void exl3_gemv_fast_wide_dual_same_kernel(
     }
 
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 6) ? 8 : 1][(bits > 6) ? 64 : 1];
+    [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 6) ? 8 : 1][(bits > 6) ? 68 : 1]; // +4 pad (16B aligned)
 
     {
         const int blocks_a = n_a >> 7;
@@ -221,9 +221,9 @@ void exl3_gemv_fast_wide_dual_dyn_kernel(
     }
 
     __shared__ half2 sh_x[1024];
-    __shared__ float sh_red[8][128];
+    __shared__ float sh_red[8][132]; // +4 pad (16B aligned) avoids bank conflicts
     __shared__ float sh_out[128];
-    __shared__ uint32_t sh_tile[8][64];
+    __shared__ uint32_t sh_tile[8][68]; // +4 pad (16B aligned) avoids bank conflicts
 
     const bool is_b = ((int)blockIdx.x >= blocks_a);
     const int blk = is_b ? ((int)blockIdx.x - blocks_a) : (int)blockIdx.x;

@@ -41,11 +41,13 @@ constexpr uint8_t kCanaryByte = 0xA5u;
 struct CanaryBuf {
     uint8_t* raw = nullptr;
     size_t payload = 0;
+    uint8_t canary = kCanaryByte;
 
-    void alloc(size_t nbytes, cudaStream_t s) {
+    void alloc(size_t nbytes, cudaStream_t s, uint8_t pattern = kCanaryByte) {
         payload = nbytes;
+        canary = pattern;
         CHECK_CUDA(cudaMalloc(&raw, nbytes + 2 * kCanaryBytes));
-        CHECK_CUDA(cudaMemsetAsync(raw, kCanaryByte, nbytes + 2 * kCanaryBytes, s));
+        CHECK_CUDA(cudaMemsetAsync(raw, canary, nbytes + 2 * kCanaryBytes, s));
     }
 
     uint8_t* ptr() const { return raw + kCanaryBytes; }
@@ -55,14 +57,14 @@ struct CanaryBuf {
         CHECK_CUDA(cudaStreamSynchronize(s));
         CHECK_CUDA(cudaMemcpy(full.data(), raw, full.size(), cudaMemcpyDeviceToHost));
         for (int i = 0; i < kCanaryBytes; ++i) {
-            if (full[i] != kCanaryByte) {
-                fprintf(stderr, "OOB BEFORE canary corrupted in %s at %d (got 0x%02x)\n",
-                        tag, i, full[i]);
+            if (full[i] != canary) {
+                fprintf(stderr, "OOB BEFORE canary corrupted in %s at %d (expected 0x%02x got 0x%02x)\n",
+                        tag, i, canary, full[i]);
                 exit(1);
             }
-            if (full[kCanaryBytes + payload + i] != kCanaryByte) {
-                fprintf(stderr, "OOB AFTER canary corrupted in %s at %d (got 0x%02x)\n",
-                        tag, i, full[kCanaryBytes + payload + i]);
+            if (full[kCanaryBytes + payload + i] != canary) {
+                fprintf(stderr, "OOB AFTER canary corrupted in %s at %d (expected 0x%02x got 0x%02x)\n",
+                        tag, i, canary, full[kCanaryBytes + payload + i]);
                 exit(1);
             }
         }
@@ -167,7 +169,7 @@ static void test_invalid_args(uint8_t* d_src, uint8_t* d_dst, uint8_t* d_mask, c
     printf("  [PASS] invalid_args + NaN/Inf rejection (14/14)\n");
 }
 
-static void run_functional_tests(cudaStream_t s) {
+static void run_functional_tests(cudaStream_t s, uint8_t canary_pattern) {
     const int W = 64, H = 48;
     const size_t rgba_bytes = static_cast<size_t>(W) * H * 4;
     const size_t mask_bytes = static_cast<size_t>(W) * H;
@@ -188,8 +190,8 @@ static void run_functional_tests(cudaStream_t s) {
     CHECK_CUDA(cudaMemcpyAsync(d_mask_b, h_mask_b.data(), mask_bytes, cudaMemcpyHostToDevice, s));
 
     CanaryBuf dst_rgba, dst_mask;
-    dst_rgba.alloc(rgba_bytes, s);
-    dst_mask.alloc(mask_bytes, s);
+    dst_rgba.alloc(rgba_bytes, s, canary_pattern);
+    dst_mask.alloc(mask_bytes, s, canary_pattern);
 
     test_invalid_args(d_src, dst_rgba.ptr(), d_mask, s);
 
@@ -492,8 +494,9 @@ int main(int argc, char** argv) {
     }
     cudaStream_t stream = nullptr;
     CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    printf("Running test_image_ops (non-default CUDA stream)...\n");
-    run_functional_tests(stream);
+    printf("Running test_image_ops (non-default CUDA stream, dual canary 0xA5/0x5A)...\n");
+    run_functional_tests(stream, 0xA5u);
+    run_functional_tests(stream, 0x5Au);
     if (do_bench) run_bench(stream);
     CHECK_CUDA(cudaStreamSynchronize(stream));
     CHECK_CUDA(cudaStreamDestroy(stream));

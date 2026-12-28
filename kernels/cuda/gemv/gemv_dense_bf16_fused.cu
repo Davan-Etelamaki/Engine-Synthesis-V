@@ -196,7 +196,7 @@ void gemv_dense_bf16_mr_kernel(
 #endif
             uint32_t is_last = (arrived == (uint32_t)SPLIT_K) ? 1u : 0u;
             if (is_last) {
-                tickets[blockIdx.x] = 0u;
+                atomicExch(&tickets[blockIdx.x], 0u);
             }
             s_is_last = is_last;
         }

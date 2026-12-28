@@ -3,16 +3,18 @@ module server
 import config
 import cuda
 import json2
+import model
 import net.http
 import os
+import strings
 import substrate
 import sync
 import time
 
 struct ClientTokenBucket {
 mut:
-	tokens      f64
-	last_refill u64
+	tokens_milli i64
+	last_refill  u64
 }
 
 const rate_limit_max_buckets = 4096
@@ -28,28 +30,34 @@ mut:
 
 const global_rate_limiter = &RateLimiter{}
 
-fn rate_limit_rps_from_env() f64 {
-	raw := os.getenv('ESV_RATE_LIMIT_RPS').trim_space()
-	if raw.len == 0 {
-		return 0.0
+fn parse_rate_limit_rps_int(raw string) i64 {
+	t := raw.trim_space()
+	if t.len == 0 || t.len > 9 {
+		return 0
 	}
-	v := raw.f64()
-	return if v > 0.0 { v } else { 0.0 }
+	mut v := i64(0)
+	for ch in t.bytes() {
+		if ch < `0` || ch > `9` {
+			return 0
+		}
+		v = v * 10 + i64(ch - `0`)
+	}
+	return if v > 0 { v } else { 0 }
 }
 
 fn rate_limit_allow_client(client_key string) bool {
-	rps := rate_limit_rps_from_env()
-	if rps <= 0.0 {
+	key := if client_key.len > 0 { client_key } else { 'local' }
+	rps := parse_rate_limit_rps_int(os.getenv('ESV_RATE_LIMIT_RPS'))
+	if rps <= 0 {
 		return true
 	}
-	key := if client_key.len > 0 { client_key } else { 'local' }
-	burst := if rps < 1.0 { 1.0 } else { rps }
 	now_ns := time.sys_mono_now()
 	mut rl := unsafe { global_rate_limiter }
 	rl.mu.@lock()
 	defer {
 		rl.mu.unlock()
 	}
+	burst_milli := if rps < 1 { i64(1000) } else { rps * 1000 }
 	if key !in rl.buckets {
 		if rl.buckets.len >= rate_limit_max_buckets && rl.ring.len > 0 {
 			// O(1) FIFO ring eviction under lock (avoids O(N) scan DoS).
@@ -63,25 +71,57 @@ fn rate_limit_allow_client(client_key string) bool {
 	}
 	mut b := rl.buckets[key] or {
 		ClientTokenBucket{
-			tokens:      burst
-			last_refill: now_ns
+			tokens_milli: burst_milli
+			last_refill:  now_ns
 		}
 	}
 	if now_ns > b.last_refill {
-		elapsed_s := f64(now_ns - b.last_refill) / 1e9
-		b.tokens += elapsed_s * rps
-		if b.tokens > burst {
-			b.tokens = burst
+		elapsed_ms := i64((now_ns - b.last_refill) / 1_000_000)
+		if elapsed_ms > 0 {
+			b.last_refill += u64(elapsed_ms) * 1_000_000
+			if elapsed_ms >= burst_milli / rps {
+				b.tokens_milli = burst_milli
+			} else {
+				b.tokens_milli += elapsed_ms * rps
+				if b.tokens_milli > burst_milli {
+					b.tokens_milli = burst_milli
+				}
+			}
 		}
-		b.last_refill = now_ns
 	}
-	if b.tokens < 1.0 {
+	if b.tokens_milli < 1000 {
 		rl.buckets[key] = b
 		return false
 	}
-	b.tokens -= 1.0
+	b.tokens_milli -= 1000
 	rl.buckets[key] = b
 	return true
+}
+
+@[heap]
+struct HttpNonceReplayState {
+mut:
+	mu     sync.Mutex
+	inited bool
+	window substrate.AntiReplayWindow
+}
+
+const global_http_nonce_replay = &HttpNonceReplayState{}
+
+fn check_http_nonce_replay(nonce string) bool {
+	if nonce.len == 0 {
+		return true
+	}
+	mut st := unsafe { global_http_nonce_replay }
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if !st.inited {
+		st.window = substrate.new_anti_replay_window(4096)
+		st.inited = true
+	}
+	return st.window.check_and_insert(nonce)
 }
 
 pub fn rate_limit_reset() {
@@ -196,6 +236,33 @@ fn extract_presented_api_key(req http.Request) string {
 	return ''
 }
 
+fn (mut h Handler) verify_named_admin_key(candidate string, require_write bool) (bool, string, bool) {
+	if candidate.len == 0 {
+		return false, '', false
+	}
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	recognized, name := h.token_store.verify_named_admin_key(candidate, false)
+	if !recognized {
+		return false, '', false
+	}
+	if !require_write {
+		return true, name, true
+	}
+	write_ok, write_name := h.token_store.verify_named_admin_key(candidate, true)
+	return true, if write_ok { write_name } else { name }, write_ok
+}
+
+fn (mut h Handler) has_named_admin_keys() bool {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.token_store.has_named_admin_keys()
+}
+
 fn (mut h Handler) has_valid_scoped_or_master_key(req http.Request, path string) bool {
 	presented := extract_presented_api_key(req)
 	if presented.len == 0 {
@@ -206,16 +273,20 @@ fn (mut h Handler) has_valid_scoped_or_master_key(req http.Request, path string)
 		return true
 	}
 	req_scope := substrate.required_scope_for_route(req.method.str(), path)
-	return h.scoped_auth.authorize(presented, req_scope)
+	_, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
+	if adm_ok {
+		return true
+	}
+	return h.scoped_auth.is_configured() && h.scoped_auth.authorize(presented, req_scope)
 }
 
 // check_scoped_auth enforces opt-in scoped API keys (read / inference / admin) when
 // Handler.scoped_auth is configured. Has zero impact when scoped_auth is empty.
 fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.Status, string) {
 	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
-	if req.method != .options && norm_path == '/metrics' && h.token_store.metrics_token_hash.len > 0 {
+	if req.method != .options && norm_path == '/metrics' && h.has_metrics_token() {
 		presented := extract_presented_api_key(req)
-		if !h.token_store.verify_metrics_token(presented) {
+		if !h.verify_metrics_token_locked(presented) {
 			return false, .unauthorized, 'unauthorized'
 		}
 		return true, .ok, ''
@@ -230,6 +301,17 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 		return true, .ok, ''
 	}
 	if !h.scoped_auth.is_configured() {
+		if h.has_named_admin_keys() {
+			presented := extract_presented_api_key(req)
+			req_scope := substrate.required_scope_for_route(req.method.str(), norm_path)
+			adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
+			if adm_rec {
+				if adm_ok {
+					return true, .ok, ''
+				}
+				return false, .forbidden, 'insufficient_scope'
+			}
+		}
 		if h.check_auth(req, path) {
 			return true, .ok, ''
 		}
@@ -250,6 +332,13 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 		return true, .ok, ''
 	}
 	req_scope := substrate.required_scope_for_route(req.method.str(), norm_path)
+	adm_rec, _, adm_ok := h.verify_named_admin_key(presented, req_scope == .admin)
+	if adm_rec {
+		if adm_ok {
+			return true, .ok, ''
+		}
+		return false, .forbidden, 'insufficient_scope'
+	}
 	recognized, allowed := h.scoped_auth.authorize_status(presented, req_scope)
 	if !recognized {
 		return false, .unauthorized, 'unauthorized'
@@ -288,7 +377,24 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 			return apply_cors_for_req(err_resp(auth_status, auth_msg, auth_code), req, path)
 		}
 		if path != '/health' && !rate_limit_allow_client(request_client_key_trusted(req, peer_ip, h.trusted_proxies)) {
-			return apply_cors_for_req(err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded'), req, path)
+			mut rl_resp := err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded')
+			rl_resp.header.set(.retry_after, '1')
+			header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Window', '1')
+			header_add_custom_logged(mut rl_resp.header, 'X-RateLimit-Remaining', '0')
+			return apply_cors_for_req(rl_resp, req, path)
+		}
+	}
+	if req.method in [.post, .put, .patch, .delete] && h.has_valid_session_cookie(req)
+		&& !h.has_valid_scoped_or_master_key(req, path) {
+		write_hdr := header_get_custom_opt(req.header, 'X-ESV-Write').trim_space()
+		if write_hdr != '1' {
+			return apply_cors_for_req(err_resp(.forbidden, 'Forbidden: X-ESV-Write: 1 header required for cookie-authenticated writes', 'csrf_header_required'), req, path)
+		}
+	}
+	if req.method in [.post, .put, .patch, .delete] {
+		req_nonce := header_get_custom_opt(req.header, 'X-ESV-Nonce').trim_space()
+		if req_nonce.len > 0 && !check_http_nonce_replay(req_nonce) {
+			return apply_cors_for_req(err_resp(.conflict, 'Duplicate X-ESV-Nonce detected', 'replay_detected'), req, path)
 		}
 	}
 	mut acquired_tenant_key := ''
@@ -350,7 +456,8 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 	t0 := time.sys_mono_now()
 	req_id := resolve_request_id(req)
 	mut routed_req := req
-	if header_get_custom_opt(routed_req.header, 'X-Request-Id').trim_space().len == 0 {
+	if path != '/v1/systemone' && path != '/evaluate'
+		&& header_get_custom_opt(routed_req.header, 'X-Request-Id').trim_space().len == 0 {
 		header_add_custom_logged(mut routed_req.header, 'X-Request-Id', req_id)
 	}
 	span_tid := u64(C.pthread_self())
@@ -388,68 +495,102 @@ fn is_strict_port(p string) bool {
 	return val >= 1 && val <= 65535
 }
 
-fn is_loopback_host(host_raw string) bool {
+fn parse_loopback_host_port(host_raw string) (string, int, bool) {
 	mut h := host_raw.trim_space().to_lower()
 	if h.len == 0 {
-		return false
+		return '', -1, false
 	}
+	mut port := -1
 	if h.starts_with('http://') {
 		h = h[7..]
+		port = 80
 	} else if h.starts_with('https://') {
 		h = h[8..]
+		port = 443
 	}
 	if slash := h.index('/') {
 		h = h[..slash]
 	}
 	if h.len == 0 || h.contains('@') || h.contains('?') || h.contains('#') || h.contains('\\')
 		|| h.contains(' ') || h.contains('\t') {
-		return false
+		return '', -1, false
 	}
 	if h.starts_with('[') {
-		rb := h.index(']') or { return false }
+		rb := h.index(']') or { return '', -1, false }
 		suffix := h[rb + 1..]
 		if suffix.len > 0 {
 			if !suffix.starts_with(':') || !is_strict_port(suffix[1..]) {
-				return false
+				return '', -1, false
 			}
+			port = suffix[1..].int()
 		}
 		h = h[1..rb]
 	} else if h != '::1' && h != '::ffff:127.0.0.1' {
 		if colon := h.index(':') {
 			port_str := h[colon + 1..]
 			if !is_strict_port(port_str) {
-				return false
+				return '', -1, false
 			}
+			port = port_str.int()
 			h = h[..colon]
 		}
 	}
 	if h == '::ffff:127.0.0.1' {
 		h = '127.0.0.1'
 	}
-	if h == 'localhost' || h == '127.0.0.1' || h == '::1' {
-		return true
+	if h == 'localhost.' {
+		h = 'localhost'
 	}
-	return h.len > '.localhost'.len && h.ends_with('.localhost') && !h.starts_with('.')
+	if h == 'localhost' || h == '127.0.0.1' || h == '::1' {
+		return h, port, true
+	}
+	return '', -1, false
+}
+
+fn is_loopback_host(host_raw string) bool {
+	_, _, ok := parse_loopback_host_port(host_raw)
+	return ok
 }
 
 fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) bool {
 	mut bind_host := h.opts.host.trim_space().to_lower()
-	if bind_host == '::ffff:127.0.0.1' {
+	mut bind_port := -1
+	bh, bp, bh_ok := parse_loopback_host_port(bind_host)
+	if bh_ok {
+		bind_host = bh
+		bind_port = bp
+	} else if bind_host == '::ffff:127.0.0.1' {
 		bind_host = '127.0.0.1'
 	}
 	is_loopback_bind := bind_host == '127.0.0.1' || bind_host == 'localhost' || bind_host == '::1'
 	if !is_loopback_bind {
 		return true
 	}
+	mut h_port := -1
 	if host_hdr := req.header.get(.host) {
-		if !is_loopback_host(host_hdr) {
+		_, parsed_hp, ok := parse_loopback_host_port(host_hdr)
+		if !ok {
 			return false
+		}
+		h_port = parsed_hp
+		if bind_port > 0 {
+			eff_h_port := if h_port > 0 { h_port } else { 80 }
+			if eff_h_port != bind_port {
+				return false
+			}
 		}
 	} else if req.version == .v1_1 {
 		return false
 	}
 	if orig_hdr := req.header.get(.origin) {
-		if !is_loopback_host(orig_hdr) {
+		_, o_port, ok := parse_loopback_host_port(orig_hdr)
+		if !ok {
+			return false
+		}
+		if bind_port > 0 && o_port > 0 && o_port != bind_port {
+			return false
+		}
+		if h_port > 0 && o_port > 0 && o_port != h_port {
 			return false
 		}
 	}
@@ -481,8 +622,11 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if req.method != .get && req.method != .head {
 				return err_resp(.method_not_allowed, 'GET or HEAD required on /health', 'method_not_allowed')
 			}
-			if (h.active_api_key().len > 0 && !h.has_valid_api_key(req))
-				|| (h.scoped_auth.is_configured() && !h.has_valid_scoped_or_master_key(req, '/health')) {
+			if h.scoped_auth.is_configured() || h.has_named_admin_keys() {
+				if !h.has_valid_scoped_or_master_key(req, '/health') {
+					return json_resp(.ok, '{"status":"ok"}')
+				}
+			} else if h.active_api_key().len > 0 && !h.has_valid_api_key(req) {
 				return json_resp(.ok, '{"status":"ok"}')
 			}
 			cfg := h.cfg_store.snapshot()
@@ -509,7 +653,14 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if image_engine_is_active() {
 				caps << '"image_gen"'
 			}
-			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
+			mut ol_valid := false
+			mut ol_start_ticks := u64(0)
+			if h.owner != unsafe { nil } {
+				pid := h.owner.process_identity()
+				ol_valid = pid.valid
+				ol_start_ticks = pid.start_ticks
+			}
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","owner_loop_proc_identity_valid":${ol_valid},"owner_loop_proc_start_ticks":${ol_start_ticks},"eager_fallback":${h_tel.eager_fallback},"wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"hardware":${health_hardware_json()},"capabilities":[${caps.join(',')}]}')
 		}
 		'/' {
 			return h.handle_ollama_root(req)
@@ -534,7 +685,8 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 				return err_resp(.method_not_allowed, 'GET or HEAD required on /v1/model', 'method_not_allowed')
 			}
 			cfg := h.cfg_store.snapshot()
-			return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","owned_by":"engine-synthesis","parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"vram_reserve_gib":${cfg.vram_reserve_gib:.2f},"cache_mode":${jstr(h.opts.cache_mode)},"page_size":${cfg.page_size},"chunk_size":${cfg.chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}}')
+			anth_caps := anthropic_capabilities_fields_json()
+			return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","owned_by":"engine-synthesis",${anth_caps},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"vram_reserve_gib":${cfg.vram_reserve_gib:.2f},"cache_mode":${jstr(h.opts.cache_mode)},"page_size":${cfg.page_size},"chunk_size":${cfg.chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}}')
 		}
 		'/v1/models' {
 			if req.method != .get && req.method != .head {
@@ -544,7 +696,8 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			created := time.now().unix()
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
 			s1_models := system_one_models_catalog_json_with_vision(&cfg, has_vision)
-			return json_resp(.ok, '{"object":"list","data":[{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}],"models":${s1_models}}')
+			anth_caps := anthropic_capabilities_fields_json()
+			return json_resp(.ok, '{"object":"list","data":[{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},${anth_caps},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}],"models":${s1_models}}')
 		}
 		'/v1/chat/completions' {
 			return h.handle_chat_completions(req)
@@ -561,10 +714,10 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 		'/v1/responses/compact' {
 			return h.handle_responses_compact(req)
 		}
-		'/v1/messages', '/v1/v1/messages' {
+		'/v1/messages', '/v1/messages/', '/v1/v1/messages', '/v1/v1/messages/' {
 			return h.handle_anthropic_messages(req)
 		}
-		'/v1/messages/count_tokens', '/v1/v1/messages/count_tokens' {
+		'/v1/messages/count_tokens', '/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens', '/v1/v1/messages/count_tokens/' {
 			return h.handle_anthropic_count_tokens(req)
 		}
 		'/v1/embeddings' {
@@ -956,7 +1109,14 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"dflash_drafts_total":${b_df_drafts},"dflash_ctx_kv_appends_total":${b_df_ctx},"wiring_alarms_total":${b_alarms.len},"wiring_alarms":${wiring_alarms_json(b_alarms)},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${stage_profiling_enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
 		}
 		'/metrics' {
-			return h.handle_metrics_with_image(req, query)
+			mut m_resp := h.handle_metrics_with_image(req, query)
+			if m_resp.status_code == 200 {
+				ct := header_get_opt(m_resp.header, .content_type)
+				if !ct.contains('application/json') {
+					m_resp.body += h.owner_loop_metrics_prometheus()
+				}
+			}
+			return m_resp
 		}
 		'/favicon.ico' {
 			if req.method == .get || req.method == .head {
@@ -985,6 +1145,12 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 				return r
 			}
 			return err_resp(.method_not_allowed, 'method not allowed on /admin/app.js', 'method_not_allowed')
+		}
+		'/admin/config-schema' {
+			if req.method == .get {
+				return json_resp(.ok, config.export_config_json_schema())
+			}
+			return err_resp(.method_not_allowed, 'method not allowed on /admin/config-schema', 'method_not_allowed')
 		}
 		'/admin/session' {
 			if req.method != .post {
@@ -1044,6 +1210,22 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			}
 			return json_resp(.ok, '{"ok":true,"argv":[${argv_json.join(',')}]}')
 		}
+		'/api/events' {
+			if (h.scoped_auth.is_configured() || h.has_named_admin_keys())
+				&& !h.has_valid_session_cookie(req) {
+				presented := extract_presented_api_key(req)
+				master_key := h.active_api_key()
+				is_master := master_key.len > 0 && constant_time_eq(presented, master_key)
+				_, _, is_named_admin_write := h.verify_named_admin_key(presented, true)
+				is_scoped_admin := h.scoped_auth.is_configured()
+					&& h.scoped_auth.authorize(presented, .admin)
+				if !is_master && !is_named_admin_write && !is_scoped_admin {
+					return err_resp(.forbidden, 'Forbidden: admin scope required on /api/events',
+						'insufficient_scope')
+				}
+			}
+			return h.handle_api_events(req, query)
+		}
 		'/admin/hosts' {
 			if req.method != .get {
 				return err_resp(.method_not_allowed, 'GET required on /admin/hosts', 'method_not_allowed')
@@ -1060,7 +1242,8 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 				cfg := h.cfg_store.snapshot()
 				if want_id.len > 0 && want_id == cfg.served_name {
 					created := time.now().unix()
-					return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len}}')
+					anth_caps := anthropic_capabilities_fields_json()
+					return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},${anth_caps}}')
 				}
 				return err_resp(.not_found, 'Model `${want_id}` not found', 'model_not_found')
 			}
@@ -1094,6 +1277,24 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 	}
 }
 
+fn (mut h Handler) owner_loop_metrics_prometheus() string {
+	if h.owner == unsafe { nil } {
+		return 'es_owner_loop_proc_identity_valid 0\n'
+	}
+	snap := h.owner.resilience_stats_snapshot()
+	pid := h.owner.process_identity()
+	mut keys := snap.payload.keys()
+	keys.sort()
+	mut sb := strings.new_builder(256)
+	for k in keys {
+		v := snap.payload[k]
+		sb.write_string('es_owner_loop_${k} ${v}\n')
+	}
+	valid_i := if pid.valid { 1 } else { 0 }
+	sb.write_string('es_owner_loop_proc_identity_valid ${valid_i}\n')
+	return sb.str()
+}
+
 pub fn (mut h Handler) live_cidr_rules() []substrate.CidrRule {
 	h.mu.@lock()
 	defer {
@@ -1102,23 +1303,71 @@ pub fn (mut h Handler) live_cidr_rules() []substrate.CidrRule {
 	return h.cidr_rules.clone()
 }
 
+fn (mut h Handler) has_metrics_token() bool {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.token_store.metrics_token_hash.len > 0
+}
+
+fn (mut h Handler) verify_metrics_token_locked(candidate string) bool {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	return h.token_store.verify_metrics_token(candidate)
+}
+
 fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
-	ep := h.cfg_store.update_knobs(updates)!
-	next_cfg := h.cfg_store.snapshot()
-	if 'metrics_token' in updates {
-		h.token_store.metrics_token_hash = if next_cfg.metrics_token.len > 0 {
-			substrate.sha256_hex_str(next_cfg.metrics_token)
+	has_metrics_tok := 'metrics_token' in updates
+	mut next_metrics_empty := false
+	mut next_metrics_hash := ''
+	mut next_metrics_hashes := []string{}
+	if has_metrics_tok {
+		mut toks := []string{}
+		for part in updates['metrics_token'].split(',') {
+			t := part.trim_space()
+			if t.len > 0 {
+				toks << t
+			}
+		}
+		if toks.len == 0 {
+			next_metrics_empty = true
 		} else {
-			''
+			mut probe_store := substrate.HotTokenStore{}
+			probe_store.rotate_metrics_tokens(toks) or {
+				return error('invalid metrics_token update: ${err}')
+			}
+			next_metrics_hash = probe_store.metrics_token_hash
+			next_metrics_hashes = probe_store.metrics_token_hashes
 		}
 	}
-	if 'allowed_cidrs' in updates {
-		parsed_cidrs := substrate.parse_cidr_list(next_cfg.allowed_cidrs) or {
+	has_cidrs := 'allowed_cidrs' in updates
+	mut parsed_cidrs := []substrate.CidrRule{}
+	if has_cidrs {
+		parsed_cidrs = substrate.parse_cidr_list(updates['allowed_cidrs'].trim_space()) or {
 			return error(config.tag_violation('invalid allowed_cidrs: ${err}', 'allowed_cidrs',
 				'parse', '{"type":"string"}'))
 		}
+	}
+	ep := h.cfg_store.update_knobs(updates)!
+	next_cfg := h.cfg_store.snapshot()
+	if has_metrics_tok || has_cidrs {
 		h.mu.@lock()
-		h.cidr_rules = parsed_cidrs
+		if has_metrics_tok {
+			if next_metrics_empty {
+				h.token_store.metrics_token_hash = ''
+				h.token_store.metrics_token_hashes = []string{}
+			} else {
+				h.token_store.metrics_token_hash = next_metrics_hash
+				h.token_store.metrics_token_hashes = next_metrics_hashes
+				h.token_store.reload_count++
+			}
+		}
+		if has_cidrs {
+			h.cidr_rules = parsed_cidrs
+		}
 		h.mu.unlock()
 	}
 	mut mdl_ref := h.opts.model
@@ -1150,16 +1399,11 @@ fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
 			mdl_ref.cfg = next_cfg
 			mdl_ref.photon_hier.cfg.enabled = next_cfg.photon_enabled
 			mdl_ref.graph_runner.invalidate_captured()
-			if mdl_ref.mtp_head.step_graph != unsafe { nil }
-				|| mdl_ref.mtp_head.step_exec != unsafe { nil } {
-				cuda.graph_destroy_pair(mdl_ref.mtp_head.step_graph, mdl_ref.mtp_head.step_exec)
-				mdl_ref.mtp_head.step_graph = unsafe { nil }
-				mdl_ref.mtp_head.step_exec = unsafe { nil }
-				mdl_ref.mtp_head.step_graph_captured = false
-			}
+			model.destroy_mtp_step_graph(mut mdl_ref.mtp_head)
 		}
 	})
 	h.refresh_telemetry_snapshot()
+	publish_admin_event('changed', '{"epoch":${ep},"source":"knobs"}')
 	return ep
 }
 

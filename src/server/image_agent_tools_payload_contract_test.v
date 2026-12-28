@@ -732,12 +732,10 @@ fn test_web_disabled_and_skill_payload_contracts() {
 	ss_srv := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
 		'{"id":"pl_srv_sk","title":"Pl Srv","summary":"S","body":"B","scope":"server"}',
 		epoch, 'pl-sk-ss-srv', mut nil_ctx)
-	ss_srv_obj := payload_expect_ok(ss_srv, 'save_skill')
+	ss_srv_obj := payload_expect_err(ss_srv, 'save_skill', 'forbidden_skill_scope')
 	assert (ss_srv_obj['scope'] or { json2.Any('') }).str() == 'server'
-	assert ((ss_srv_obj['skill'] or { json2.Any(map[string]json2.Any{}) }).as_map()['source'] or { json2.Any('') }).str() == 'server'
 	assert ss_srv.ui_action_json.len == 0
-	assert load_server_agent_skills().len == 1
-	assert load_server_agent_skills()[0].id == 'pl_srv_sk'
+	assert load_server_agent_skills().len == 0
 
 	ds_sess := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
 		'{"id":"pl_sess_sk","scope":"session"}', epoch, 'pl-sk-ds-sess', mut nil_ctx)
@@ -755,17 +753,11 @@ fn test_web_disabled_and_skill_payload_contracts() {
 	assert (ds_miss_obj['scope'] or { json2.Any('') }).str() == 'session' && (ds_miss_obj['id'] or { json2.Any('') }).str() == 'pl_sess_sk'
 	ds_srv := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
 		'{"id":"pl_srv_sk","scope":"server"}', epoch, 'pl-sk-ds-srv', mut nil_ctx)
-	ds_srv_obj := payload_expect_ok(ds_srv, 'delete_skill')
+	ds_srv_obj := payload_expect_err(ds_srv, 'delete_skill', 'forbidden_skill_scope')
 	assert (ds_srv_obj['scope'] or { json2.Any('') }).str() == 'server'
-	assert (ds_srv_obj['deleted'] or { json2.Any(false) }).bool() == true && (ds_srv_obj['id'] or { json2.Any('') }).str() == 'pl_srv_sk'
 	assert load_server_agent_skills().len == 0
-	ds_srv_miss := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
-		'{"id":"pl_srv_sk","scope":"server"}', epoch, 'pl-sk-ds-srv-miss', mut nil_ctx)
-	ds_srv_miss_obj := payload_expect_err(ds_srv_miss, 'delete_skill', 'skill_not_found')
-	assert (ds_srv_miss_obj['id'] or { json2.Any('') }).str() == 'pl_srv_sk'
-	assert (ds_srv_miss_obj['reason'] or { json2.Any('') }).str().trim_space().len > 0
 	ds_base := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
-		'{"id":"localized_masked_inpaint","scope":"server"}', epoch, 'pl-sk-ds-base', mut
+		'{"id":"localized_masked_inpaint","scope":"session"}', epoch, 'pl-sk-ds-base', mut
 		nil_ctx)
 	ds_base_obj := payload_expect_err(ds_base, 'delete_skill', 'readonly_base_skill')
 	assert (ds_base_obj['id'] or { json2.Any('') }).str() == 'localized_masked_inpaint'

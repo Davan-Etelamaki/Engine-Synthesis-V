@@ -729,7 +729,10 @@ static void test_turbo_boundaries_and_sabotage(int& fail_count) {
             num += d * d;
             den += ref[i] * ref[i];
         }
-        ErrStats e; e.max_abs = mx; e.rel_l2 = (float)std::sqrt(num / (den + 1e-24)); return e;
+        ErrStats e;
+        e.max_abs = mx;
+        e.rel_l2 = (float)std::sqrt(num / (den + 1e-24));
+        return e;
     };
 
     // 1. es_loopcd_extrapolate_f16: rows=1 odd dim=37 + omega sabotage
@@ -758,7 +761,9 @@ static void test_turbo_boundaries_and_sabotage(int& fail_count) {
         ErrStats elc_sab = err_f16_vs_f64(got_lc.data(), ref_lc.data(), ldim);
         ok_lc &= (elc.rel_l2 < 2e-3f && elc_sab.max_abs > 0.1f);
         report_case("loopcd_extrapolate_r1_oddD37_sab", ok_lc, elc.max_abs, elc.rel_l2, 0.0f, 0.0, 0.0, fail_count);
-        cudaFree(d_cur); cudaFree(d_ref); cudaFree(d_dst);
+        cudaFree(d_cur);
+        cudaFree(d_ref);
+        cudaFree(d_dst);
     }
 
     // 2. es_lora_apply_f16: rows=1 odd dims + scale=0 no-op + scale=1.5 FP64
@@ -798,7 +803,10 @@ static void test_turbo_boundaries_and_sabotage(int& fail_count) {
         ErrStats elora = err_f16_vs_f64(got_ly.data(), ref_ly.data(), out_d);
         ok_lora &= (elora.rel_l2 < 3e-3f);
         report_case("lora_apply_r1_odd_scale0_noop", ok_lora, elora.max_abs, elora.rel_l2, 0.0f, 0.0, 0.0, fail_count);
-        cudaFree(d_lx); cudaFree(d_la); cudaFree(d_lb); cudaFree(d_ly);
+        cudaFree(d_lx);
+        cudaFree(d_la);
+        cudaFree(d_lb);
+        cudaFree(d_ly);
     }
 
     // 3. es_spec_leviathan_accept_f32: greedy temp=0 all-accept vs draft[0] sabotage
@@ -832,7 +840,9 @@ static void test_turbo_boundaries_and_sabotage(int& fail_count) {
         });
         law33::report_roofline("leviathan_accept_f32_greedy_sab0", ok_lev,
                                (acc_all == 3 && acc_sab == 0) ? 0.0 : 1.0, 0.0, rm, "leviathan_accept", fail_count);
-        cudaFree(d_log); cudaFree(d_dt); cudaFree(d_acc);
+        cudaFree(d_log);
+        cudaFree(d_dt);
+        cudaFree(d_acc);
     }
 
     // 4. es_memcpy_batch_async: count=0 boundary + 2-buffer D2D exact parity
@@ -854,7 +864,10 @@ static void test_turbo_boundaries_and_sabotage(int& fail_count) {
         for (auto b : h1) if (b != 0xAB) ok_mb = false;
         for (auto b : h2) if (b != 0xCD) ok_mb = false;
         report_case("batch_dma_count0_2buf_d2d_parity", ok_mb, ok_mb ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fail_count);
-        cudaFree(d_s1); cudaFree(d_s2); cudaFree(d_d1); cudaFree(d_d2);
+        cudaFree(d_s1);
+        cudaFree(d_s2);
+        cudaFree(d_d1);
+        cudaFree(d_d2);
     }
 }
 

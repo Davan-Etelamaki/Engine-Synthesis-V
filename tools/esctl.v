@@ -4,7 +4,7 @@ module main
 // Hot-applies config and reads live stats from a running engine, mirroring the
 // Web console at /admin (both ride the flipping build, task:6e06bc43).
 //
-//usage: esctl [-u|--url url] [-h host] [-p port] [-k apikey] <cmd>
+// usage: esctl [-u|--url url] [-h host] [-p port] [-k apikey] <cmd>
 //  knobs [get | set k=v ...]     live runtime config via /admin/knobs (hot)
 //  loop-count [N]                read / set loop_passes via /admin/loop_count (hot)
 //  metrics [--json | --watch [secs]] [substring ...]
@@ -16,12 +16,14 @@ module main
 import net.http
 import os
 import json2
+import math
 import time
+import src.config
 
 struct Ctx {
 	base string
-	mut:
-	hdr  http.Header
+mut:
+	hdr http.Header
 }
 
 @[noreturn]
@@ -331,8 +333,7 @@ fn bench(ctx Ctx, args []string) {
 		if st_any := root['stages'] {
 			st := st_any.as_map()
 			stage_keys := ['ple_ms', 'gr_mix_ms', 'gdn_proj_ms', 'gdn_recur_ms', 'qsa_proj_ms',
-				'qsa_attn_ms', 'moe_route_ms', 'moe_experts_ms', 'shared_expert_ms',
-				'lm_head_sample_ms']
+				'qsa_attn_ms', 'moe_route_ms', 'moe_experts_ms', 'shared_expert_ms', 'lm_head_sample_ms']
 			mut total := 0.0
 			for sk in stage_keys {
 				sv := if v := st[sk] { v.f64() } else { 0.0 }
@@ -346,6 +347,132 @@ fn bench(ctx Ctx, args []string) {
 	}
 }
 
+fn checked_mul_i64(a i64, b i64) !i64 {
+	max_i64 := i64(0x7fffffffffffffff)
+	if a < 0 || b < 0 {
+		return error('negative operand in checked_mul_i64')
+	}
+	if a > 0 && b > max_i64 / a {
+		return error('i64 multiplication overflow: ${a} * ${b}')
+	}
+	return a * b
+}
+
+fn checked_add_i64(a i64, b i64) !i64 {
+	max_i64 := i64(0x7fffffffffffffff)
+	if a < 0 || b < 0 {
+		return error('negative operand in checked_add_i64')
+	}
+	if b > max_i64 - a {
+		return error('i64 addition overflow: ${a} + ${b}')
+	}
+	return a + b
+}
+
+fn validate_handoff_manifest_json(raw string) !int {
+	decoded := json2.decode[json2.Any](raw) or {
+		return error('malformed handoff manifest JSON: ${err}')
+	}
+	root := decoded.as_map()
+	if root.len == 0 {
+		return error('handoff manifest must be a non-empty JSON object')
+	}
+	if scale_any := root['scale'] {
+		sv := scale_any.f64()
+		if math.is_nan(sv) || math.is_inf(sv, 0) {
+			return error('non-finite scale value')
+		}
+	}
+	frame_bytes := if fb := root['frame_bytes'] { fb.i64() } else { return error('missing frame_bytes') }
+	actual_bytes := if ab := root['actual_bytes'] { ab.i64() } else { return error('missing actual_bytes') }
+	if frame_bytes < 0 || actual_bytes < frame_bytes {
+		return error('truncated handoff frame: actual_bytes=${actual_bytes} < frame_bytes=${frame_bytes}')
+	}
+	tensors_any := root['tensors'] or { return error('missing tensors array') }
+	tensors := tensors_any.as_array()
+	if tensors.len == 0 {
+		return error('handoff manifest contains 0 tensors')
+	}
+	mut total_expected := i64(0)
+	for ti, t_any in tensors {
+		tm := t_any.as_map()
+		name := (tm['name'] or { return error('tensor[${ti}] missing name') }).str()
+		if name.len == 0 {
+			return error('tensor[${ti}] empty name')
+		}
+		dtype := (tm['dtype'] or { return error('tensor[${ti}] missing dtype') }).str()
+		elem_bytes := match dtype {
+			'f32', 'i32' { i64(4) }
+			'f16', 'bf16', 'i16' { i64(2) }
+			'u8', 'i8', 'fp8' { i64(1) }
+			else { return error('tensor[${ti}] (${name}) unsupported dtype: ${dtype}') }
+		}
+		shape_any := tm['shape'] or { return error('tensor[${ti}] (${name}) missing shape') }
+		shape := shape_any.as_array()
+		if shape.len == 0 {
+			return error('tensor[${ti}] (${name}) empty shape')
+		}
+		mut elems := i64(1)
+		for dim_any in shape {
+			d := dim_any.i64()
+			if d <= 0 {
+				return error('tensor[${ti}] (${name}) non-positive dim: ${d}')
+			}
+			elems = checked_mul_i64(elems, d) or {
+				return error('tensor[${ti}] (${name}) shape overflow: ${err}')
+			}
+		}
+		expected_nbytes := checked_mul_i64(elems, elem_bytes) or {
+			return error('tensor[${ti}] (${name}) byte-size overflow: ${err}')
+		}
+		declared_nbytes := (tm['nbytes'] or { return error('tensor[${ti}] (${name}) missing nbytes') }).i64()
+		if declared_nbytes != expected_nbytes {
+			return error('tensor[${ti}] (${name}) nbytes mismatch: declared=${declared_nbytes} expected=${expected_nbytes}')
+		}
+		total_expected = checked_add_i64(total_expected, declared_nbytes) or {
+			return error('tensor[${ti}] (${name}) total payload overflow: ${err}')
+		}
+	}
+	if total_expected > frame_bytes {
+		return error('tensor payload total=${total_expected} exceeds frame_bytes=${frame_bytes}')
+	}
+	return tensors.len
+}
+
+fn validate_handoff_cmd(args []string) {
+	if args.len != 1 {
+		die('validate-handoff: expected <manifest.json>')
+	}
+	raw := os.read_file(args[0]) or {
+		die('validate-handoff: cannot read ${args[0]}: ${err}')
+	}
+	n := validate_handoff_manifest_json(raw) or {
+		die('validate-handoff: ${err}')
+	}
+	println('[PASS] validate-handoff: ${n} tensor(s) validated (zero-GPU)')
+}
+
+fn export_schema_cmd(args []string) {
+	if args.len > 1 {
+		die('export-schema: expected optional [output_path]')
+	}
+	schema := config.export_config_json_schema()
+	if args.len == 1 {
+		tmp := '${args[0]}.tmp.${os.getpid()}'
+		os.write_file(tmp, schema + '\n') or {
+			die('export-schema: failed writing ${tmp}: ${err}')
+		}
+		os.mv(tmp, args[0]) or {
+			os.rm(tmp) or {
+				eprintln('esctl: export-schema: failed removing temp file ${tmp}: ${err}')
+			}
+			die('export-schema: failed moving ${tmp} to ${args[0]}: ${err}')
+		}
+		return
+	}
+	println(schema)
+}
+
 fn usage() {
 	println('esctl — engine-synthesis-v admin CLI\n' +
 		'usage: esctl [-u|--url url] [-h host] [-p port] [-k key] <cmd>\n' +
@@ -354,6 +481,8 @@ fn usage() {
 		'  loop-count [N]              read/set loop_passes (hot)\n' +
 		'  bench [--json]              live benchmark & stage telemetry via /admin/benchmark\n' +
 		'  metrics [--json | --watch [secs]] [substring ...]\n' +
+		'  export-schema [out.json]    export canonical RuntimeConfig JSON Schema (offline)\n' +
+		'  validate-handoff <manifest> zero-GPU KV/radix/session manifest validator\n' +
 		'  raw <GET|POST> <path> [json-body]\n' +
 		'env: ESV_URL (fallback for -u/--url), ESCTL_API_KEY (fallback for -k); defaults http://127.0.0.1:8888')
 }
@@ -428,6 +557,8 @@ fn main() {
 		'loop-count', 'loop_count' { loop_count(ctx, sub) }
 		'bench' { bench(ctx, sub) }
 		'metrics' { metrics(ctx, sub) }
+		'export-schema' { export_schema_cmd(sub) }
+		'validate-handoff' { validate_handoff_cmd(sub) }
 		'raw' {
 			if sub.len < 2 {
 				die('raw needs: GET|POST path [json]')

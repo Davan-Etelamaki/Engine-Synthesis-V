@@ -479,3 +479,34 @@ fn test_runtime_config_applies_kv_policy_knobs_to_page_table() {
 	assert pt.effective_kv_budget(1000) == 1000
 	assert pt.layer_kv_budget(4, 1000) == 1000
 }
+
+fn test_duo_retention_fraction_with_mask() {
+	mut pt := new_page_table(64, 256, false, true)
+	defer {
+		pt.close_pools()
+	}
+	pt.duo_attn = DuoAttnConfig{
+		enabled:              true
+		retrieval_head_ratio: 0.25
+		sink_tokens:          32
+		window_tokens:        64
+	}
+	// Empty mask keeps configured DuoAttn ratio (0.25 on 4 heads).
+	def_frac := pt.duo_retention_fraction_with_mask(0, 4, []u8{}) or { panic(err) }
+	assert math.abs(def_frac - 0.25) < 1e-12
+
+	// Explicit mask [1, 0, 1, 0] -> 2 retained tails / 4 KV heads = 0.5.
+	masked_frac := pt.duo_retention_fraction_with_mask(0, 4, [u8(1), 0, 1, 0]) or { panic(err) }
+	assert math.abs(masked_frac - 0.5) < 1e-12
+
+	// Fail-closed validation: bad head count, length mismatch, flag > 1.
+	mut bad_h := false
+	_ = pt.duo_retention_fraction_with_mask(0, 0, []u8{}) or { bad_h = true; 0.0 }
+	assert bad_h
+	mut bad_len := false
+	_ = pt.duo_retention_fraction_with_mask(0, 4, [u8(1), 0]) or { bad_len = true; 0.0 }
+	assert bad_len
+	mut bad_flag := false
+	_ = pt.duo_retention_fraction_with_mask(0, 4, [u8(0), 2, 0, 1]) or { bad_flag = true; 0.0 }
+	assert bad_flag
+}

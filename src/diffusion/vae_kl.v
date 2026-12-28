@@ -850,10 +850,10 @@ pub fn (v &AutoencoderKL) encode_tiled(pixels_chw []f32, width int, height int, 
 	zc := v.cfg.z_channels
 	mut acc := []f64{len: zc * lat_h * lat_w}
 	mut wsum := []f64{len: lat_h * lat_w}
+	mut tile := []f32{len: v.cfg.in_channels * th * tw}
 
 	for yi, y0 in ys {
 		for xi, x0 in xs {
-			mut tile := []f32{len: v.cfg.in_channels * th * tw}
 			for ch := 0; ch < v.cfg.in_channels; ch++ {
 				for dy := 0; dy < th; dy++ {
 					src := (ch * height + y0 + dy) * width + x0
@@ -916,10 +916,10 @@ pub fn (v &AutoencoderKL) decode_tiled(latents []f32, lat_w int, lat_h int, tile
 	oc := v.cfg.out_channels
 	mut acc := []f64{len: oc * out_h * out_w}
 	mut wsum := []f64{len: out_h * out_w}
+	mut tile := []f32{len: v.cfg.z_channels * tlh * tlw}
 
 	for yi, ly0 in ys {
 		for xi, lx0 in xs {
-			mut tile := []f32{len: v.cfg.z_channels * tlh * tlw}
 			for ch := 0; ch < v.cfg.z_channels; ch++ {
 				for dy := 0; dy < tlh; dy++ {
 					src := (ch * lat_h + ly0 + dy) * lat_w + lx0

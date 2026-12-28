@@ -12,17 +12,24 @@ trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc})
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/cpu_budget.sh" ]]; then
+    # shellcheck source=../lib/cpu_budget.sh
+    source "${DEFAULT_REPO_ROOT}/scripts/lib/cpu_budget.sh"
+fi
 if [[ -f "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh" ]]; then
     # shellcheck source=../lib/gate_cache.sh
     source "${DEFAULT_REPO_ROOT}/scripts/lib/gate_cache.sh"
 fi
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
-MAX_MUTANTS=6
-MAX_TARGETS=4
-MAX_PARALLEL_TARGETS=4
-PER_MUTANT_TIMEOUT=55
-GATE_TIMEOUT_SEC=80
+MAX_MUTANTS=12
+MAX_TARGETS=8
+MAX_PARALLEL_TARGETS="${ESV_MAX_TOTAL_JOBS:-4}"
+if [[ ! "${MAX_PARALLEL_TARGETS}" =~ ^[0-9]+$ || "${MAX_PARALLEL_TARGETS}" -lt 1 ]]; then MAX_PARALLEL_TARGETS=2; fi
+if (( MAX_PARALLEL_TARGETS > 4 )); then MAX_PARALLEL_TARGETS=4; fi
+AFFECTED_TESTS_MODE=0
+PER_MUTANT_TIMEOUT=8
+GATE_TIMEOUT_SEC=25
 SEED=42
 TMP_DIRS=()
 TMP_FILES=()
@@ -97,12 +104,20 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --timeout)
-            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL: --timeout requires seconds" >&2; exit 2; }
+            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL: --timeout requires a positive integer (1..30 seconds)" >&2; exit 2; }
+            if (( 10#$2 > 30 )); then
+                echo "FATAL: --timeout ${2} exceeds hard 30s ceiling" >&2
+                exit 2
+            fi
             PER_MUTANT_TIMEOUT="$2"
             shift 2
             ;;
         --gate-timeout)
-            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL: --gate-timeout requires seconds" >&2; exit 2; }
+            [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL: --gate-timeout requires a positive integer (1..30 seconds)" >&2; exit 2; }
+            if (( 10#$2 > 30 )); then
+                echo "FATAL: --gate-timeout ${2} exceeds hard 30s ceiling" >&2
+                exit 2
+            fi
             GATE_TIMEOUT_SEC="$2"
             shift 2
             ;;
@@ -110,6 +125,10 @@ while [[ $# -gt 0 ]]; do
             [[ -n "${2:-}" ]] || { echo "FATAL: --seed requires a value" >&2; exit 2; }
             SEED="$2"
             shift 2
+            ;;
+        --affected-tests)
+            AFFECTED_TESTS_MODE=1
+            shift
             ;;
         --self-test)
             SELF_TEST=1
@@ -374,6 +393,42 @@ run_gate_for_repo() {
     v_bin="$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")"
     [[ -x "${v_bin}" ]] || { echo "FAIL [mutation_gate] V compiler not found" >&2; return 1; }
 
+    local mut_top_hash="" mut_top_out=""
+    local mut_script_hash=""
+    if [[ "${SELF_TEST}" -eq 0 && -f "${root}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
+        mut_script_hash="$(gate_cache_hash_files "${root}" "scripts/gates/mutation_gate.sh" "scripts/mutation_campaign.sh" "scripts/lib/gate_cache.sh")" || mut_script_hash=""
+        if [[ -n "${mut_script_hash}" ]]; then
+            local _mg_status="" _mg_head="" _mg_meta="" _mg_git_rc=0
+            _mg_status="$(git -C "${root}" status --porcelain -- src kernels 2>/dev/null)" || _mg_git_rc=$?
+            if [[ "${_mg_git_rc}" -ne 0 ]]; then
+                echo "FAIL [mutation_gate] git status failed (rc=${_mg_git_rc}) in ${root}" >&2
+                return "${_mg_git_rc}"
+            fi
+            if [[ -z "${_mg_status}" ]]; then
+                _mg_git_rc=0
+                _mg_head="$(git -C "${root}" rev-parse HEAD 2>/dev/null)" || _mg_git_rc=$?
+                if [[ "${_mg_git_rc}" -ne 0 ]]; then
+                    echo "FAIL [mutation_gate] git rev-parse HEAD failed (rc=${_mg_git_rc}) in ${root}" >&2
+                    return "${_mg_git_rc}"
+                fi
+            fi
+            _mg_meta="$(printf 'mg_top_v1|s=%s|mm=%s|mt=%s|to=%s|gt=%s|seed=%s|aff=%s|head=%s|st=%s\n' \
+                "${mut_script_hash}" "${MAX_MUTANTS}" "${MAX_TARGETS}" "${PER_MUTANT_TIMEOUT}" \
+                "${GATE_TIMEOUT_SEC}" "${SEED}" "${AFFECTED_TESTS_MODE}" "${_mg_head}" "${_mg_status}" | sha256sum | awk '{print $1}')"
+            mut_top_hash="$(
+                (
+                    cd "${root}"
+                    [[ -d src ]] && find src -type f -name '*.v' -print0
+                    [[ -d kernels/cpu ]] && find kernels/cpu -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \) -print0
+                    [[ -d kernels/include ]] && find kernels/include -type f -name '*.h' -print0
+                ) | gate_cache_hash_nul_stdin "${root}" "mut_top:${_mg_meta}"
+            )" || mut_top_hash=""
+            if [[ -n "${mut_top_hash}" ]] && gate_cache_try_hit "${root}" "mutation_gate_top" "${mut_top_hash}"; then
+                return 0
+            fi
+        fi
+    fi
+
     local targets_file
     targets_file="$(mktemp "${TMPDIR:-/tmp}/es_mut_gate_targets.XXXXXX")"
     TMP_FILES+=("${targets_file}")
@@ -407,32 +462,26 @@ run_gate_for_repo() {
     local failures=0 total=0 killed=0 survived=0 compile_err=0 timeouts=0
     local gate_start="${SECONDS}"
 
-    # Bound concurrency by CPU count and target count. Each target campaign gets
-    # its own isolated snapshot/V3CACHE, so target-level parallelism is safe.
-    local nproc_count=4
-    if command -v nproc >/dev/null 2>&1; then
-        nproc_count="$(nproc 2>/dev/null || echo 4)"
-    fi
-    if [[ ! "${nproc_count}" =~ ^[0-9]+$ || "${nproc_count}" -lt 1 ]]; then
-        nproc_count=1
+    # Bound concurrency via esv_max_cpu_jobs() so target_parallel * campaign_jobs_cap <= max_jobs.
+    local max_jobs=2
+    if declare -F esv_max_cpu_jobs >/dev/null 2>&1; then
+        max_jobs="$(esv_max_cpu_jobs)"
+    else
+        max_jobs="${ESV_MAX_TOTAL_JOBS:-2}"
+        if [[ ! "${max_jobs}" =~ ^[0-9]+$ || "${max_jobs}" -lt 1 ]]; then max_jobs=2; fi
     fi
     local target_parallel="${ntargets}"
-    if [[ "${target_parallel}" -gt "${nproc_count}" ]]; then target_parallel="${nproc_count}"; fi
+    if [[ "${target_parallel}" -gt "${max_jobs}" ]]; then target_parallel="${max_jobs}"; fi
     if [[ "${target_parallel}" -gt "${MAX_PARALLEL_TARGETS}" ]]; then target_parallel="${MAX_PARALLEL_TARGETS}"; fi
     if [[ "${target_parallel}" -lt 1 ]]; then target_parallel=1; fi
-    local campaign_jobs_cap=1
-    if [[ "${nproc_count}" -ge "${MAX_MUTANTS}" ]]; then
-        campaign_jobs_cap="${MAX_MUTANTS}"
-    fi
+    local campaign_jobs_cap=$(( max_jobs / target_parallel ))
+    if [[ "${campaign_jobs_cap}" -lt 1 ]]; then campaign_jobs_cap=1; fi
+    if [[ "${campaign_jobs_cap}" -gt 8 ]]; then campaign_jobs_cap=8; fi
 
     local next_idx=0 active=0 idx t
     local -a target_hashes=()
     local -a target_slugs=()
     local -a target_cached=()
-    local mut_script_hash=""
-    if [[ "${SELF_TEST}" -eq 0 && -f "${root}/scripts/lib/gate_cache.sh" ]] && declare -F gate_cache_hash_nul_stdin >/dev/null 2>&1; then
-        mut_script_hash="$(gate_cache_hash_files "${root}" "scripts/gates/mutation_gate.sh" "scripts/mutation_campaign.sh" "scripts/lib/gate_cache.sh")" || mut_script_hash=""
-    fi
 
     for ((idx = 0; idx < ntargets; idx++)); do
         t="${targets[${idx}]}"
@@ -445,18 +494,8 @@ run_gate_for_repo() {
         local t_hit=0
         if [[ -n "${mut_script_hash}" ]]; then
             t_hash="$(
-                {
-                    gate_cache_emit_v_pkg_closure_nul "${root}" "${t}"
-                    if [[ -d "${root}/kernels/include" || -d "${root}/kernels/cpu" ]]; then
-                        (
-                            cd "${root}"
-                            local -a kdirs=()
-                            [[ -d kernels/include ]] && kdirs+=(kernels/include)
-                            [[ -d kernels/cpu ]] && kdirs+=(kernels/cpu)
-                            find "${kdirs[@]}" -type f \( -name '*.h' -o -name '*.c' \) -print0
-                        )
-                    fi
-                } | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}"
+                gate_cache_emit_v_pkg_closure_nul "${root}" "${t}" \
+                    | gate_cache_hash_nul_stdin "${root}" "mut:${mut_script_hash}:${t}:b=${budget}:to=${PER_MUTANT_TIMEOUT}:s=${SEED}"
             )" || t_hash=""
             if [[ -n "${t_hash}" ]] && gate_cache_try_copy "${root}" "mut_${t_slug}" "${t_hash}" "${tmp_dir}/report_${idx}.jsonl"; then
                 printf '0\n' > "${tmp_dir}/rc_${idx}.txt"
@@ -492,6 +531,10 @@ run_gate_for_repo() {
             local campaign_jobs="${budget}"
             if [[ "${campaign_jobs}" -gt "${campaign_jobs_cap}" ]]; then campaign_jobs="${campaign_jobs_cap}"; fi
             if [[ "${campaign_jobs}" -lt 1 ]]; then campaign_jobs=1; fi
+            local -a aff_args=()
+            if [[ "${AFFECTED_TESTS_MODE}" -eq 1 ]]; then
+                aff_args+=(--affected-tests)
+            fi
             (
                 trap - EXIT ERR INT TERM
                 local trc=0
@@ -502,6 +545,7 @@ run_gate_for_repo() {
                     --timeout "${PER_MUTANT_TIMEOUT}" \
                     --jobs "${campaign_jobs}" \
                     --seed "${SEED}" \
+                    "${aff_args[@]}" \
                     --gate --min-killed 1 --max-survived 0 --min-kill-pct 100 \
                     --out "${out_file}" > "${log_file}" 2>&1
                 trc=$?
@@ -581,9 +625,15 @@ run_gate_for_repo() {
         echo "FAIL [mutation_gate] targets=${ntargets} total=${total} killed=${killed} survived=${survived} timeout=${timeouts}" >&2
         return 1
     fi
-    local joined
+    local joined pass_line
     joined="$(IFS=,; echo "${targets[*]}")"
-    echo "PASS [mutation_gate] targets=${ntargets} total=${total} killed=${killed} survived=${survived} compile_err=${compile_err} timeout=${timeouts} budget=${GATE_TIMEOUT_SEC}s target_list=${joined}"
+    pass_line="PASS [mutation_gate] targets=${ntargets} total=${total} killed=${killed} survived=${survived} compile_err=${compile_err} timeout=${timeouts} budget=${GATE_TIMEOUT_SEC}s target_list=${joined}"
+    echo "${pass_line}"
+    if [[ -n "${mut_top_hash}" ]]; then
+        mut_top_out="${tmp_dir}/top_pass.out"
+        printf '%s\n' "${pass_line}" > "${mut_top_out}"
+        gate_cache_store "${root}" "mutation_gate_top" "${mut_top_hash}" "${mut_top_out}"
+    fi
     return 0
 }
 
@@ -717,7 +767,7 @@ run_self_test() {
     make_fixture_repo "${pos}" 0 1
     touch_fixture_modules "${pos}"
     local pos_out=""
-    if ! pos_out="$(bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 2 --max-mutants 2 --timeout 20 --gate-timeout 90 2>&1)"; then
+    if ! pos_out="$(bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 2 --max-mutants 2 --timeout 8 --gate-timeout 25 2>&1)"; then
         echo "SELF-TEST FAIL [positive]: mutation gate did not pass on strong multi-subsystem fixture" >&2
         printf '%s\n' "${pos_out}" >&2
         return 1
@@ -747,7 +797,7 @@ VTEST
     git -C "${pos}" add src/mutgate/sample_test.v
     local sab_rc=0 sab_out=""
     set +e
-    sab_out="$(bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 1 --max-mutants 1 --timeout 20 --gate-timeout 90 2>&1)"
+    sab_out="$(bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 1 --max-mutants 1 --timeout 8 --gate-timeout 25 2>&1)"
     sab_rc=$?
     set -e
     if [[ "${sab_rc}" -eq 0 ]] || ! grep -q '^FAIL \[mutation_gate\]' <<< "${sab_out}"; then
@@ -784,7 +834,7 @@ VSRC
     printf 'module lone\n\npub fn value() int {\n\treturn 2\n}\n' > "${notest}/src/lone/x.v"
     local nt_rc=0 nt_out=""
     set +e
-    nt_out="$(bash "${notest}/scripts/gates/mutation_gate.sh" --repo "${notest}" --max-targets 2 --max-mutants 2 --timeout 20 --gate-timeout 45 2>&1)"
+    nt_out="$(bash "${notest}/scripts/gates/mutation_gate.sh" --repo "${notest}" --max-targets 2 --max-mutants 2 --timeout 8 --gate-timeout 25 2>&1)"
     nt_rc=$?
     set -e
     if [[ "${nt_rc}" -eq 0 ]] || ! grep -q 'insufficient coverage' <<< "${nt_out}"; then
@@ -813,7 +863,7 @@ MOCK
     chmod +x "${mock_git}/git"
     local git_rc=0 git_out=""
     set +e
-    git_out="$(PATH="${mock_git}:${PATH}" bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 1 --max-mutants 1 --timeout 20 --gate-timeout 45 2>&1)"
+    git_out="$(PATH="${mock_git}:${PATH}" bash "${pos}/scripts/gates/mutation_gate.sh" --repo "${pos}" --max-targets 1 --max-mutants 1 --timeout 8 --gate-timeout 25 2>&1)"
     git_rc=$?
     set -e
     if [[ "${git_rc}" -eq 0 ]] || ! grep -q 'git query failed' <<< "${git_out}" || ! grep -q 'simulated git query failure' <<< "${git_out}"; then
@@ -839,6 +889,24 @@ MOCK
         return 1
     fi
     echo "SELF-TEST PASS [sabotage-missing-campaign]: absent mutation_campaign.sh -> RED"
+
+    # Sabotage 5: timeouts > 30s or invalid/non-positive must fail closed (rc=2).
+    local to_case="" to_flag="" to_val="" to_rc=0 to_out=""
+    for to_case in "--timeout:31" "--gate-timeout:31" "--timeout:0" "--gate-timeout:0" "--timeout:abc"; do
+        to_flag="${to_case%%:*}"
+        to_val="${to_case#*:}"
+        to_rc=0
+        set +e
+        to_out="$(bash "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" "${to_flag}" "${to_val}" 2>&1)"
+        to_rc=$?
+        set -e
+        if [[ "${to_rc}" -eq 0 ]] || ! grep -q "FATAL: ${to_flag}" <<< "${to_out}"; then
+            echo "SELF-TEST FAIL [sabotage-timeout-ceiling]: ${to_flag} ${to_val} did not fail closed (rc=${to_rc})" >&2
+            printf '%s\n' "${to_out}" >&2
+            return 1
+        fi
+    done
+    echo "SELF-TEST PASS [sabotage-timeout-ceiling]: --timeout/--gate-timeout > 30s or invalid -> RED"
     echo "SELF-TEST VERDICT: GREEN"
     return 0
 }

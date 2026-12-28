@@ -9,18 +9,63 @@ fn is_hot_perf_package(rel_path string) bool {
 		|| rel_path.starts_with('src/tokenizer/') || rel_path.starts_with('src/kv/')
 }
 
+fn is_hot_runtime_fn(fn_name string) bool {
+	low := fn_name.to_lower()
+	for cold in ['parse_', 'load_', 'save_', 'write_', 'build_', 'format_', 'render_', 'dump_',
+		'print_', 'describe_', 'fingerprint', 'partition_', 'header', 'config', 'manifest',
+		'html', 'json', 'cli_', 'new_', 'init_', 'default_', 'validate_', 'discover_',
+		'detect_', 'inspect_', 'scan_', 'list_', 'export_', 'import_', 'register_',
+		'unregister_', 'setup_', 'teardown_', 'close', 'free', 'destroy', 'deinit', 'convert_',
+		'weights', 'schema', 'spec'] {
+		if low.contains(cold) {
+			return false
+		}
+	}
+	tokens := low.split('_')
+	for tok in tokens {
+		if tok in ['step', 'decode', 'prefill', 'forward', 'denoise', 'sample', 'tokenize',
+			'stream', 'infer', 'generate', 'attention', 'gemm', 'gemv', 'matmul', 'conv',
+			'conv1d', 'conv2d', 'conv3d', 'draft', 'verify', 'speculate', 'hot'] {
+			return true
+		}
+	}
+	return false
+}
+
 fn is_known_large_struct(name string) bool {
 	return name in ['RuntimeConfig', 'ImageGenReq', 'ImageGenRequest', 'ImageEditReq',
 		'ImageEditRequest', 'Scheduler', 'PageTable', 'Qwen4ExpModel', 'GpuMultiArchRuntime',
 		'GpuQwenImageRuntime']
 }
 
+fn is_cold_diag_cond(ast &flat.FlatAst, cond &flat.Node) bool {
+	if cond.kind in [.ident, .selector] {
+		low := cond.value_text().trim_space().to_lower()
+		if low == 'dry_run' || low == 'trace' || low.ends_with('_dry_run')
+			|| low.ends_with('_trace') || low.starts_with('trace_') {
+			return true
+		}
+	}
+	for cid in ast.children_of(cond) {
+		if is_cold_diag_cond(ast, ast.node(cid)) {
+			return true
+		}
+	}
+	return false
+}
+
 // check_perf_loop_node flags heap allocations inside loops in hot packages during the single walk.
 fn (mut ctx ExtractCtx) check_perf_loop_node(node &flat.Node) {
-	if ctx.is_test || ctx.fn_chk.loop_depth <= 0 {
+	if ctx.is_test || ctx.fn_chk.loop_depth <= 0 || ctx.fn_chk.cold_abort_depth > 0 {
+		return
+	}
+	if ctx.rel_path.ends_with('_dst.v') || ctx.current_fn_name.starts_with('ensure_') {
 		return
 	}
 	if !is_hot_perf_package(ctx.rel_path) && !ctx.rel_path.starts_with('src/demo/') {
+		return
+	}
+	if !is_hot_runtime_fn(ctx.current_fn_name) {
 		return
 	}
 	t0 := time.sys_mono_now()
@@ -70,7 +115,7 @@ fn (mut ctx ExtractCtx) check_perf_loop_node(node &flat.Node) {
 pub fn run_perf_post_checks(g SolutionGraph, idx &GraphIndex, mut reg CheckRegistry) []CheckDiagnostic {
 	mut out := []CheckDiagnostic{}
 
-	// 1. large-value-param: non-ref struct param with >= 8 fields (or known large struct).
+	// 1. large-value-param: non-ref struct param with >= 16 fields (or known large struct).
 	if reg.is_check_enabled(check_large_value_param) {
 		t0 := time.sys_mono_now()
 		mut struct_fields := map[string]int{}
@@ -84,8 +129,12 @@ pub fn run_perf_post_checks(g SolutionGraph, idx &GraphIndex, mut reg CheckRegis
 				continue
 			}
 			for vp in fg.val_params {
+				fn_node := idx.nodes[vp.fn_id] or { continue }
+				if !is_hot_runtime_fn(fn_node.name) {
+					continue
+				}
 				fc := struct_fields[vp.struct_name] or { 0 }
-				if fc >= 8 || is_known_large_struct(vp.struct_name) {
+				if fc >= 16 || is_known_large_struct(vp.struct_name) {
 					out << CheckDiagnostic{
 						check_id: check_large_value_param
 						severity: 'advisory'

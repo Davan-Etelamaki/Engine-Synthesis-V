@@ -35,8 +35,16 @@ __device__ __forceinline__ void gr_mma_m16n8k32_s8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
 #else
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
-    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+    d0 = c0;
+    d1 = c1;
+    d2 = c2;
+    d3 = c3;
 #endif
 }
 
@@ -110,8 +118,12 @@ inline cudaError_t launch_kernel_cluster_pdl(
     attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[1].val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg{};
-    cfg.gridDim = grid; cfg.blockDim = block; cfg.dynamicSmemBytes = smem_bytes;
-    cfg.stream = stream; cfg.attrs = attrs; cfg.numAttrs = 2;
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.stream = stream;
+    cfg.attrs = attrs;
+    cfg.numAttrs = 2;
     return cudaLaunchKernelEx(&cfg, kernel, args...);
 }
 
@@ -140,8 +152,14 @@ __device__ __forceinline__ void gr_norm8_apply_weight(
             v[6] = sv1.z * rmr * (1.0f + __half2float(nw_ptr[d0 + 6])); v[7] = sv1.w * rmr * (1.0f + __half2float(nw_ptr[d0 + 7]));
         }
     } else {
-        v[0] = sv0.x * rmr; v[1] = sv0.y * rmr; v[2] = sv0.z * rmr; v[3] = sv0.w * rmr;
-        v[4] = sv1.x * rmr; v[5] = sv1.y * rmr; v[6] = sv1.z * rmr; v[7] = sv1.w * rmr;
+        v[0] = sv0.x * rmr;
+        v[1] = sv0.y * rmr;
+        v[2] = sv0.z * rmr;
+        v[3] = sv0.w * rmr;
+        v[4] = sv1.x * rmr;
+        v[5] = sv1.y * rmr;
+        v[6] = sv1.z * rmr;
+        v[7] = sv1.w * rmr;
     }
 }
 

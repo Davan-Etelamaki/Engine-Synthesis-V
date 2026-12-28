@@ -4,6 +4,7 @@
 # Sourced by scripts/check_gpu_contracts.sh.
 
 # Gate 8: Zero Dead / Unreferenced __global__ CUDA Kernels
+set -o pipefail
 check_gate_8_zero_dead_global_kernels() {
     local kernels_dir="$1"
     if [[ ! -d "${kernels_dir}" ]]; then

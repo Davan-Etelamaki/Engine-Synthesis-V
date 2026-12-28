@@ -991,7 +991,9 @@ int main(int argc, char** argv) {
         }
         std::printf("[dynamic_conv_res_rmsnorm_bf16] res_max=%.4e norm_max=%.4e rel_l2=%.4e PASS\n",
                     er.max_abs, en.max_abs, en.rel_l2);
-        CUDA_CHECK(cudaFree(d_x)); CUDA_CHECK(cudaFree(d_bk)); CUDA_CHECK(cudaFree(d_dp));
+        CUDA_CHECK(cudaFree(d_x));
+        CUDA_CHECK(cudaFree(d_bk));
+        CUDA_CHECK(cudaFree(d_dp));
         CUDA_CHECK(cudaFree(d_res)); CUDA_CHECK(cudaFree(d_nw));
         CUDA_CHECK(cudaFree(d_conv_out)); CUDA_CHECK(cudaFree(d_norm_out));
     }

@@ -184,8 +184,14 @@ int main(int argc, char** argv) {
     law33::GuardedBuf<half> gwx_b(max_x_elems), gy_b(max_y_elems);
     law33::GuardedBuf<uint32_t> gt_b(t_elems);
 
-    gx_a.upload(hx_a); gsuh_a.upload(hsuh_a); gsvh_a.upload(hsvh_a); gt_a.upload(ht_a);
-    gx_b.upload(hx_b); gsuh_b.upload(hsuh_b); gsvh_b.upload(hsvh_b); gt_b.upload(ht_b);
+    gx_a.upload(hx_a);
+    gsuh_a.upload(hsuh_a);
+    gsvh_a.upload(hsvh_a);
+    gt_a.upload(ht_a);
+    gx_b.upload(hx_b);
+    gsuh_b.upload(hsuh_b);
+    gsvh_b.upload(hsvh_b);
+    gt_b.upload(ht_b);
 
     cudaStream_t s_a = nullptr;
     cudaStream_t s_b = nullptr;

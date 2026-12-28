@@ -857,7 +857,7 @@ pub fn handle_image_ops(body string) (int, string) {
 	return 200, resp_body
 }
 
-fn (mut h Handler) handle_image_ops_route(req http.Request) http.Response {
+fn dispatch_image_ops_http_request(req http.Request) http.Response {
 	if req.method != .post {
 		return image_err_resp(.method_not_allowed, 'POST required on /v1/image/ops', 'method_not_allowed')
 	}
@@ -869,4 +869,8 @@ fn (mut h Handler) handle_image_ops_route(req http.Request) http.Response {
 		else { http.Status.internal_server_error }
 	}
 	return image_json_resp(status, resp_json)
+}
+
+fn (mut h Handler) handle_image_ops_route(req http.Request) http.Response {
+	return dispatch_image_ops_http_request(req)
 }

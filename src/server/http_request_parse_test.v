@@ -284,3 +284,64 @@ fn test_parse_video_fps_opt_bounds() {
 	assert tools.len == 1
 	assert tools[0].function.name == 'get_weather'
 }
+
+fn test_http_bytes_pool_multibuffer_dynbuf_and_leftover() {
+	// 4-tier pool free-list caps stay strictly bounded.
+	mut pool := HttpBytesPool{}
+	for tier_idx, cap_sz in http_pool_tier_sizes {
+		max_free := http_pool_tier_max_free[tier_idx]
+		mut held := [][]u8{}
+		for _ in 0 .. max_free + 10 {
+			held << pool.acquire(cap_sz)
+		}
+		for i := 0; i < held.len; i++ {
+			pool.release(mut held[i])
+		}
+		assert pool.tiers[tier_idx].len == max_free
+	}
+
+	// MultiBuffer tracks aggregate bytes and releases cleanly back to pool.
+	mut mb := MultiBuffer{}
+	mut c1 := pool.acquire(2048)
+	c1 << 'hello '.bytes()
+	mut c2 := pool.acquire(2048)
+	c2 << 'world'.bytes()
+	mb.push_chunk(c1)
+	mb.push_chunk(c2)
+	assert mb.total_len == 11
+	mb.release_all(mut pool)
+	assert mb.total_len == 0
+	assert mb.chunks.len == 0
+
+	// BoundedDynBuf enforces hard dynbuf_toobig rejection.
+	mut db := BoundedDynBuf{
+		data:      []u8{cap: 16}
+		max_bytes: 8
+	}
+	db.append_bytes('12345'.bytes()) or { panic(err) }
+	if _ := db.append_bytes('6789'.bytes()) {
+		assert false, 'BoundedDynBuf must reject append exceeding max_bytes'
+	} else {
+		assert err.msg().contains('dynbuf_toobig')
+	}
+
+	// Buffered header reader preserves body bytes read in the same chunk.
+	raw := 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO'
+	mut r := SliceReader{
+		data: raw.bytes()
+	}
+	lines, leftover := read_http_header_block_with_leftover(mut r, 1024, 4096, 16, 0) or {
+		panic(err)
+	}
+	assert lines.len == 2
+	assert lines[0] == 'HTTP/1.1 200 OK'
+	assert lines[1] == 'Content-Length: 5'
+	assert leftover.bytestr() == 'HELLO'
+
+	// writev_all_fd rejects negative descriptor fail-closed.
+	if _ := writev_all_fd(-1, ['abc'.bytes()]) {
+		assert false, 'writev_all_fd must reject negative fd'
+	} else {
+		assert err.msg().contains('writev_invalid_fd')
+	}
+}

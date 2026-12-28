@@ -445,14 +445,18 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 	img_off := (txt_len + cond_len) * h
 
 	// Mode-specific joint 3-stream blocks (txt, image_cond, image).
+	txt_keys := flux_indexed_keys('txt_mode_blocks', cfg.num_layers)
+	cond_keys := flux_indexed_keys('mode_blocks.image_cond', cfg.num_layers)
+	img_keys := flux_indexed_keys('mode_blocks.image', cfg.num_layers)
+	sgl_keys := flux_indexed_keys('single_transformer_blocks', cfg.num_single_layers)
+	mut jq := []f32{len: total_len * h}
+	mut jk := []f32{len: total_len * h}
+	mut jv := []f32{len: total_len * h}
 	for li := 0; li < cfg.num_layers; li++ {
-		tq, tk, tv, tmod := flux3_proj_qkv(txt, txt_len, vec_silu, &m.weights.txt_blocks[li], &cfg, 'txt_mode_blocks.${li}', loras)!
-		cq, ck, cv, cmod := flux3_proj_qkv(cond, cond_len, vec_silu, &m.weights.cond_blocks[li], &cfg, 'mode_blocks.image_cond.${li}', loras)!
-		iq, ik, iv, imod := flux3_proj_qkv(img, img_len, vec_silu, &m.weights.img_blocks[li], &cfg, 'mode_blocks.image.${li}', loras)!
+		tq, tk, tv, tmod := flux3_proj_qkv(txt, txt_len, vec_silu, &m.weights.txt_blocks[li], &cfg, txt_keys[li], loras)!
+		cq, ck, cv, cmod := flux3_proj_qkv(cond, cond_len, vec_silu, &m.weights.cond_blocks[li], &cfg, cond_keys[li], loras)!
+		iq, ik, iv, imod := flux3_proj_qkv(img, img_len, vec_silu, &m.weights.img_blocks[li], &cfg, img_keys[li], loras)!
 
-		mut jq := []f32{len: total_len * h}
-		mut jk := []f32{len: total_len * h}
-		mut jv := []f32{len: total_len * h}
 		copy(mut jq[..txt_len * h], tq)
 		copy(mut jq[txt_len * h..img_off], cq)
 		copy(mut jq[img_off..], iq)
@@ -467,9 +471,9 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 		flux3_apply_rope_4d(mut jk, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		ja := flux_sdpa(jq, jk, jv, total_len, nh, hd)!
 
-		txt = flux3_finish_stream(txt, ja[..txt_len * h], txt_len, tmod, &m.weights.txt_blocks[li], &cfg, 'txt_mode_blocks.${li}', loras)!
-		cond = flux3_finish_stream(cond, ja[txt_len * h..img_off], cond_len, cmod, &m.weights.cond_blocks[li], &cfg, 'mode_blocks.image_cond.${li}', loras)!
-		img = flux3_finish_stream(img, ja[img_off..], img_len, imod, &m.weights.img_blocks[li], &cfg, 'mode_blocks.image.${li}', loras)!
+		txt = flux3_finish_stream(txt, ja[..txt_len * h], txt_len, tmod, &m.weights.txt_blocks[li], &cfg, txt_keys[li], loras)!
+		cond = flux3_finish_stream(cond, ja[txt_len * h..img_off], cond_len, cmod, &m.weights.cond_blocks[li], &cfg, cond_keys[li], loras)!
+		img = flux3_finish_stream(img, ja[img_off..], img_len, imod, &m.weights.img_blocks[li], &cfg, img_keys[li], loras)!
 	}
 
 	// Unified single-stream blocks with ControlNet residual injection (weight==0 skipped).
@@ -479,16 +483,19 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 	copy(mut joint[img_off..], img)
 	total_blocks := cfg.num_layers + cfg.num_single_layers
 
+	mut res_list := [][]f32{cap: controls.len}
+	mut w_list := []f32{cap: controls.len}
+	mut img_slice := []f32{len: img_len * h}
 	for si := 0; si < cfg.num_single_layers; si++ {
-		prefix := 'single_transformer_blocks.${si}'
+		prefix := sgl_keys[si]
 		mut q, mut k, v, mod_vec := flux3_proj_qkv(joint, total_len, vec_silu, &m.weights.single_blocks[si], &cfg, prefix, loras)!
 		flux3_apply_rope_4d(mut q, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		flux3_apply_rope_4d(mut k, pos_4d, total_len, nh, hd, cfg.axes_dims_rope, cfg.rope_theta)!
 		sa := flux_sdpa(q, k, v, total_len, nh, hd)!
 		joint = flux3_finish_stream(joint, sa, total_len, mod_vec, &m.weights.single_blocks[si], &cfg, prefix, loras)!
 
-		mut res_list := [][]f32{}
-		mut w_list := []f32{}
+		res_list.clear()
+		w_list.clear()
 		for ctrl in controls {
 			if ctrl.unit.weight == 0.0 || si >= ctrl.block_residuals_img.len {
 				continue
@@ -501,7 +508,7 @@ pub fn (m &Flux3KleinModel) forward_flow_map(img_tokens []f32, img_h int, img_w 
 			w_list << eff_w
 		}
 		if res_list.len > 0 {
-			mut img_slice := joint[img_off..].clone()
+			copy(mut img_slice, joint[img_off..])
 			accumulate_control_residuals_f32(mut img_slice, res_list, w_list)!
 			copy(mut joint[img_off..], img_slice)
 		}

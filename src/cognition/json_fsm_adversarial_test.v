@@ -53,18 +53,19 @@ fn test_json_fsm_depth16_nested_valid_and_mismatched() {
 	bad_close := valid_close[..valid_close.len - 1] + ']'
 	assert !is_valid_json(valid_open + '42' + bad_close)
 
-	// Depth-64 (json_pda_max_depth) must succeed; depth-65 must reject
-	mut d64 := ''
+	// Depth-256 (json_pda_max_depth) must succeed; depth-257 must reject
+	assert json_pda_max_depth == 256
+	mut dmax := ''
 	for _ in 0 .. json_pda_max_depth {
-		d64 += '['
+		dmax += '['
 	}
 	for _ in 0 .. json_pda_max_depth {
-		d64 += ']'
+		dmax += ']'
 	}
-	assert is_valid_json(d64)
+	assert is_valid_json(dmax)
 
-	mut d65 := '[' + d64 + ']'
-	assert !is_valid_json(d65)
+	mut d_over := '[' + dmax + ']'
+	assert !is_valid_json(d_over)
 }
 
 fn test_json_fsm_string_escapes_unicode_and_control_chars() {
@@ -98,6 +99,62 @@ fn test_json_fsm_string_escapes_unicode_and_control_chars() {
 		mut f := new_json_grammar_fsm()
 		assert f.feed_str('{"s":"')
 		assert !f.feed_byte(b)
+	}
+
+	// Strict RFC 8259 UTF-16 surrogate validation: valid pair passes, lone/mismatched reject.
+	assert is_valid_json(r'{"emoji":"\uD83D\uDE00"}')
+	assert is_valid_json(r'{"emoji":"\ud83d\ude00"}')
+	for bad_sur in [
+		r'{"s":"\uD800"}',
+		r'{"s":"\uDBFF"}',
+		r'{"s":"\uDC00"}',
+		r'{"s":"\uDFFF"}',
+		r'{"s":"\uD800\u0041"}',
+		r'{"s":"\uD800\uD800"}',
+		r'{"s":"\uD800\n"}',
+		r'{"s":"\uD800x"}',
+	] {
+		assert !is_valid_json(bad_sur), 'expected lone/invalid surrogate rejection for `${bad_sur}`'
+	}
+	// Truncated high surrogate waiting for low surrogate must fail complete() and keep feed_str atomic.
+	mut fs_trunc := new_json_grammar_fsm()
+	assert fs_trunc.feed_str(r'{"s":"\uD83D')
+	assert fs_trunc.await_low_surrogate == 1
+	assert !fs_trunc.complete()
+	sig_before := fs_trunc.pda_state_signature()
+	assert !fs_trunc.feed_str(r'\u0041"}')
+	assert fs_trunc.pda_state_signature() == sig_before
+	assert fs_trunc.feed_str(r'\uDE00"}')
+	assert fs_trunc.complete()
+}
+
+fn assert_allowed_bytes_match_feed_byte(fsm JsonGrammarFsm, label string) {
+	mask := json_fsm_allowed_bytes(fsm)
+	for b in 0 .. 256 {
+		mut probe := fsm
+		got_feed := probe.feed_byte(u8(b))
+		got_mask := (mask[b >> 6] & (u64(1) << (b & 63))) != 0
+		assert got_mask == got_feed, '${label}: mismatch at byte 0x${b:02x} (mask=${got_mask}, feed=${got_feed})'
+	}
+}
+
+fn test_json_fsm_allowed_bytes_surrogate_parity() {
+	// Verify all 256 bytes match feed_byte across every await_low_surrogate state
+	// and lone-low-surrogate final hex digit.
+	prefixes := [
+		r'{"s":"\uD83D',
+		r'{"s":"\uD83D\',
+		r'{"s":"\uD83D\u',
+		r'{"s":"\uD83D\uD',
+		r'{"s":"\uD83D\uDE',
+		r'{"s":"\uD83D\uDE0',
+		r'{"s":"\uDC0',
+		r'{"s":"\u004',
+	]
+	for p in prefixes {
+		mut fsm := new_json_grammar_fsm()
+		assert fsm.feed_str(p), 'expected valid prefix `${p}`'
+		assert_allowed_bytes_match_feed_byte(fsm, p)
 	}
 }
 

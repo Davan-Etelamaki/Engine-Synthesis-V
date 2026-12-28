@@ -322,6 +322,17 @@ es_status_t es_moe_nvfp4_dynamic_quant_f16(
     int32_t K,
     es_stream_t stream);
 
+/* Opt-in 2.25 bpw lut32 (BFE.S32) MoE dot kernel over EsLat8Block64 rows. */
+es_status_t es_moe_lat8_dot_225bpw(
+    const void* blocks_ptr,
+    const uint32_t* lut32_ptr,
+    uint32_t lut_size,
+    const float* x_f32,
+    float* out_y_f32,
+    int32_t out_rows,
+    int32_t n_blocks,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

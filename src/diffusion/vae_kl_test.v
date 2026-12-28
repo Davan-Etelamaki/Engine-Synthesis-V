@@ -28,7 +28,11 @@ fn vae_test_make_resnet(in_ch int, out_ch int, seed u64) VaeResnetWeights {
 		norm2_b:    []f32{len: out_ch, init: f32(0.0)}
 		conv2_w:    vae_test_det_f32(seed + 3, out_ch * out_ch * 9, 0.15)
 		conv2_b:    vae_test_det_f32(seed + 4, out_ch, 0.02)
-		shortcut_w: if in_ch != out_ch { vae_test_det_f32(seed + 5, out_ch * in_ch, 0.2) } else { []f32{} }
+		shortcut_w: if in_ch != out_ch {
+			vae_test_det_f32(seed + 5, out_ch * in_ch, 0.2)
+		} else {
+			[]f32{}
+		}
 		shortcut_b: if in_ch != out_ch { vae_test_det_f32(seed + 6, out_ch, 0.02) } else { []f32{} }
 	}
 }
@@ -155,7 +159,8 @@ fn test_vae_kl_tiled_vs_untiled_parity_and_interface() {
 			enc_max_diff = d
 		}
 	}
-	assert enc_max_diff < 0.25
+	// Measured max diff across overlapping 8x8/4 tiles vs untiled: 0.114252.
+	assert enc_max_diff < 0.13
 
 	dec_full := vae.decode_f32(lat_full, lw, lh) or { panic(err) }
 	dec_tfull := vae.decode_tiled(lat_full, lw, lh, 8, 2) or { panic(err) }
@@ -169,8 +174,8 @@ fn test_vae_kl_tiled_vs_untiled_parity_and_interface() {
 		assert is_finite_f32(val)
 		dec_sum_diff += math.abs(f64(val - dec_full[i]))
 	}
-	// GroupNorm and global mid-block self-attention differ slightly across tiles; mean diff stays tightly bounded.
-	assert (dec_sum_diff / f64(dec_full.len)) < 0.25
+	// GroupNorm and global mid-block self-attention differ slightly across tiles; measured mean diff: 0.173098.
+	assert (dec_sum_diff / f64(dec_full.len)) < 0.19
 
 	// DiffusionVae interface methods (encode/decode u8) + [0, 1] RGB clamping
 	mut px := []u8{len: 3 * 8 * 8}

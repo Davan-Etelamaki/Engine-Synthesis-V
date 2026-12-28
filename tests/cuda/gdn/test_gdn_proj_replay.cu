@@ -598,12 +598,24 @@ int main(int argc, char** argv) {
                     (rc_bad2 == (int)ES_ERR_INVALID_ARG) && exact_cap && base_ok && out_fin;
         report_case("proj_keep_capture_and_step_batch_v2", pass, pass ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fail_count);
 
-        CUDA_CHECK(cudaFree(d_qkv)); CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(d_b));
-        CUDA_CHECK(cudaFree(d_cw)); CUDA_CHECK(cudaFree(d_cb)); CUDA_CHECK(cudaFree(d_Alog));
-        CUDA_CHECK(cudaFree(d_dt)); CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv));
+        CUDA_CHECK(cudaFree(d_qkv));
+        CUDA_CHECK(cudaFree(d_a));
+        CUDA_CHECK(cudaFree(d_b));
+        CUDA_CHECK(cudaFree(d_cw));
+        CUDA_CHECK(cudaFree(d_cb));
+        CUDA_CHECK(cudaFree(d_Alog));
+        CUDA_CHECK(cudaFree(d_dt));
+        CUDA_CHECK(cudaFree(d_bconv));
+        CUDA_CHECK(cudaFree(d_sconv));
         CUDA_CHECK(cudaFree(d_bssm)); CUDA_CHECK(cudaFree(d_sssm));
-        CUDA_CHECK(cudaFree(d_kq)); CUDA_CHECK(cudaFree(d_ka)); CUDA_CHECK(cudaFree(d_kb)); CUDA_CHECK(cudaFree(d_ch));
-        CUDA_CHECK(cudaFree(d_kq2)); CUDA_CHECK(cudaFree(d_ka2)); CUDA_CHECK(cudaFree(d_kb2)); CUDA_CHECK(cudaFree(d_ch2));
+        CUDA_CHECK(cudaFree(d_kq));
+        CUDA_CHECK(cudaFree(d_ka));
+        CUDA_CHECK(cudaFree(d_kb));
+        CUDA_CHECK(cudaFree(d_ch));
+        CUDA_CHECK(cudaFree(d_kq2));
+        CUDA_CHECK(cudaFree(d_ka2));
+        CUDA_CHECK(cudaFree(d_kb2));
+        CUDA_CHECK(cudaFree(d_ch2));
         CUDA_CHECK(cudaFree(d_out)); CUDA_CHECK(cudaFree(d_slots));
     }
 
@@ -624,7 +636,10 @@ int main(int argc, char** argv) {
         law33::GuardedBuf<half> g_qkv(qkv_n), g_a(h_a.size()), g_b(h_b.size()), g_bconv(conv_plane);
         law33::GuardedBuf<half> g_kq(qkv_n), g_ka(h_a.size()), g_kb(h_b.size()), g_ch(conv_plane);
         law33::GuardedBuf<int32_t> g_slots(1);
-        g_qkv.upload(h_qkv); g_a.upload(h_a); g_b.upload(h_b); g_bconv.upload(h_bconv);
+        g_qkv.upload(h_qkv);
+        g_a.upload(h_a);
+        g_b.upload(h_b);
+        g_bconv.upload(h_bconv);
         g_slots.upload(std::vector<int32_t>{0});
         g_kq.poison_and_verify(1);
         g_ka.poison_and_verify(2);

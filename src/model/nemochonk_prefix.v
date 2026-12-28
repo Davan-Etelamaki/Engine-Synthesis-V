@@ -8,6 +8,7 @@ const nc_dsa_page_magic = u32(0x4E434453) // "NCDS"
 const nc_dsa_page_version = u32(2)
 const nc_dsa_page_hdr_bytes = 44
 const nc_dsa_page_flag_pending_mtp_h = u32(1)
+const nc_dsa_page_cache_max_pages = 1024
 
 fn nc_gdp_layer_strides(cfg &loader.ModelConfig) (u64, u64, u64, u64) {
 	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
@@ -670,6 +671,22 @@ fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []
 	return if m.nc.mtp.active { mtp_rows } else { 0 }, restore_pend_h
 }
 
+fn (mut m Qwen4ExpModel) store_nc_dsa_page_cache_bounded(pid int, data []u8) {
+	if pid !in m.nc.dsa_page_cache && m.nc.dsa_page_cache.len >= nc_dsa_page_cache_max_pages {
+		// Evict the lowest page id deterministically to cap V-heap memory.
+		mut victim := -1
+		for k, _ in m.nc.dsa_page_cache {
+			if victim < 0 || k < victim {
+				victim = k
+			}
+		}
+		if victim >= 0 {
+			m.nc.dsa_page_cache.delete(victim)
+		}
+	}
+	m.nc.dsa_page_cache[pid] = data
+}
+
 pub fn (mut m Qwen4ExpModel) capture_nc_prefix_pages(sid int, page_ids []int, page_size int) ! {
 	if page_ids.len == 0 || page_size <= 0 {
 		return
@@ -682,7 +699,7 @@ pub fn (mut m Qwen4ExpModel) capture_nc_prefix_pages(sid int, page_ids []int, pa
 			return error('capture_nc_prefix_pages: invalid pid=${pid} at index ${pi}')
 		}
 		slice := m.export_nc_dsa_page_slice(sid, pi, page_size)!
-		m.nc.dsa_page_cache[pid] = slice
+		m.store_nc_dsa_page_cache_bounded(pid, slice)
 	}
 }
 
@@ -702,13 +719,167 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 				return error('restore_nc_prefix_pages: missing cached DSA page pid=${pid} at index ${pi}')
 			}
 		}
-		for pi, pid in page_ids {
-			mtp_rows, has_pend_h := m.import_nc_dsa_page_slice(sid, pi, m.nc.dsa_page_cache[pid])!
-			if m.nc.mtp.active && restored_mtp_len == pi * page_size && mtp_rows > 0 {
-				restored_mtp_len = pi * page_size + mtp_rows
-				if pi == page_ids.len - 1 && has_pend_h && mtp_rows == page_size - 1 {
-					restored_pend_valid = true
-					restored_pend_pos = restored_mtp_len
+		if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
+			// Pre-size slot DSA capacity ONCE and batch all H2D copies behind a single sync.
+			total_needed_pos := page_ids.len * page_size - 1
+			m.ensure_nemochonk_dsa_slot_cap(sid, total_needed_pos)!
+			mut dsts := []voidptr{}
+			mut srcs := []voidptr{}
+			mut sizes := []u64{}
+			for pi, pid in page_ids {
+				data := m.nc.dsa_page_cache[pid]
+				ps_hdr, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb := nc_validate_dsa_page_header(m,
+					data)!
+				if ps_hdr != page_size {
+					return error('restore_nc_prefix_pages: page_size mismatch pid=${pid} got=${ps_hdr} want=${page_size}')
+				}
+				start_tok := pi * page_size
+				restore_mtp := m.nc.mtp.active && mtp_rows > 0
+				restore_pend_h := m.nc.mtp.active && has_pending_mtp_h
+				pend_h_bytes := nc_mtp_pending_h_bytes(&m.manifest.cfg)
+				if restore_pend_h {
+					m.ensure_nemochonk_pending_mtp_slot(sid)!
+				}
+				ps := u64(page_size)
+				st := u64(start_tok)
+				kv_b := ps * kv_rb
+				ik_b := ps * ik_rb
+				kvs_b := ps * kvs_rb
+				iks_b := ps * iks_rb
+				mut off := u64(nc_dsa_page_hdr_bytes)
+				for li := 0; li < n_dsa; li++ {
+					dk := m.nc.dsa_k_cache[sid][li]
+					dv := m.nc.dsa_v_cache[sid][li]
+					di := m.nc.dsa_idx_k_cache[sid][li]
+					if dk == unsafe { nil } || dv == unsafe { nil } || di == unsafe { nil } {
+						return error('restore_nc_prefix_pages: nil DSA buffer at slot=${sid} layer=${li}')
+					}
+					dsts << unsafe { voidptr(u64(dk) + st * kv_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << kv_b
+					off += kv_b
+					dsts << unsafe { voidptr(u64(dv) + st * kv_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << kv_b
+					off += kv_b
+					dsts << unsafe { voidptr(u64(di) + st * ik_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << ik_b
+					off += ik_b
+					if dsa_use_fp8 {
+						dks := m.nc.dsa_k_scale[sid][li]
+						dvs := m.nc.dsa_v_scale[sid][li]
+						dis := m.nc.dsa_idx_k_scale[sid][li]
+						if dks == unsafe { nil } || dvs == unsafe { nil } || dis == unsafe { nil } {
+							return error('restore_nc_prefix_pages: nil FP8 DSA scale at slot=${sid} layer=${li}')
+						}
+						dsts << unsafe { voidptr(u64(dks) + st * kvs_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << kvs_b
+						off += kvs_b
+						dsts << unsafe { voidptr(u64(dvs) + st * kvs_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << kvs_b
+						off += kvs_b
+						dsts << unsafe { voidptr(u64(dis) + st * iks_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << iks_b
+						off += iks_b
+					}
+				}
+				if restore_mtp {
+					if sid >= m.nc.mtp_dsa_k_cache.len || sid >= m.nc.mtp_dsa_v_cache.len
+						|| sid >= m.nc.mtp_dsa_idx_k_cache.len {
+						return error('restore_nc_prefix_pages: slot ${sid} missing MTP DSA cache')
+					}
+					mdk := m.nc.mtp_dsa_k_cache[sid]
+					mdv := m.nc.mtp_dsa_v_cache[sid]
+					mdi := m.nc.mtp_dsa_idx_k_cache[sid]
+					if mdk == unsafe { nil } || mdv == unsafe { nil } || mdi == unsafe { nil } {
+						return error('restore_nc_prefix_pages: nil MTP DSA buffer at slot=${sid}')
+					}
+					mr := u64(mtp_rows)
+					mkv_b := mr * kv_rb
+					mik_b := mr * ik_rb
+					dsts << unsafe { voidptr(u64(mdk) + st * kv_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << mkv_b
+					off += mkv_b
+					dsts << unsafe { voidptr(u64(mdv) + st * kv_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << mkv_b
+					off += mkv_b
+					dsts << unsafe { voidptr(u64(mdi) + st * ik_rb) }
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << mik_b
+					off += mik_b
+					if dsa_use_fp8 {
+						if sid >= m.nc.mtp_dsa_k_scale.len || sid >= m.nc.mtp_dsa_v_scale.len
+							|| sid >= m.nc.mtp_dsa_idx_k_scale.len {
+							return error('restore_nc_prefix_pages: slot ${sid} missing FP8 MTP DSA scales')
+						}
+						mdks := m.nc.mtp_dsa_k_scale[sid]
+						mdvs := m.nc.mtp_dsa_v_scale[sid]
+						mdis := m.nc.mtp_dsa_idx_k_scale[sid]
+						if mdks == unsafe { nil } || mdvs == unsafe { nil }
+							|| mdis == unsafe { nil } {
+							return error('restore_nc_prefix_pages: nil FP8 MTP DSA scale at slot=${sid}')
+						}
+						mkvs_b := mr * kvs_rb
+						miks_b := mr * iks_rb
+						dsts << unsafe { voidptr(u64(mdks) + st * kvs_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << mkvs_b
+						off += mkvs_b
+						dsts << unsafe { voidptr(u64(mdvs) + st * kvs_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << mkvs_b
+						off += mkvs_b
+						dsts << unsafe { voidptr(u64(mdis) + st * iks_rb) }
+						srcs << unsafe { voidptr(u64(data.data) + off) }
+						sizes << miks_b
+						off += miks_b
+					}
+				}
+				if restore_pend_h {
+					if sid >= m.nc.pending_mtp_h.len || m.nc.pending_mtp_h[sid] == unsafe { nil } {
+						return error('restore_nc_prefix_pages: nil pending_mtp_h at slot=${sid}')
+					}
+					dsts << m.nc.pending_mtp_h[sid]
+					srcs << unsafe { voidptr(u64(data.data) + off) }
+					sizes << pend_h_bytes
+					off += pend_h_bytes
+				}
+				if m.nc.mtp.active && restored_mtp_len == pi * page_size && mtp_rows > 0 {
+					restored_mtp_len = pi * page_size + mtp_rows
+					if pi == page_ids.len - 1 && restore_pend_h && mtp_rows == page_size - 1 {
+						restored_pend_valid = true
+						restored_pend_pos = restored_mtp_len
+					}
+				}
+			}
+			if dsts.len > 0 {
+				rc := cuda.memcpy_batch_async(unsafe { &dsts[0] }, unsafe { &srcs[0] },
+					unsafe { &sizes[0] }, dsts.len, cuda.cuda_memcpy_host_to_device,
+					voidptr(m.streams.compute))
+				if rc != 0 {
+					return error('restore_nc_prefix_pages: batch h2d failed (count=${dsts.len}): rc=${rc}')
+				}
+				rc_sync := cuda.stream_synchronize(m.streams.compute)
+				if rc_sync != 0 {
+					return error('restore_nc_prefix_pages: stream_synchronize failed: rc=${rc_sync}')
+				}
+			}
+		} else {
+			for pi, pid in page_ids {
+				mtp_rows, has_pend_h := m.import_nc_dsa_page_slice(sid, pi,
+					m.nc.dsa_page_cache[pid])!
+				if m.nc.mtp.active && restored_mtp_len == pi * page_size && mtp_rows > 0 {
+					restored_mtp_len = pi * page_size + mtp_rows
+					if pi == page_ids.len - 1 && has_pend_h && mtp_rows == page_size - 1 {
+						restored_pend_valid = true
+						restored_pend_pos = restored_mtp_len
+					}
 				}
 			}
 		}
@@ -772,7 +943,7 @@ fn (mut m Qwen4ExpModel) import_nc_kv_page_bytes(pid int, data []u8) ! {
 		return error('import_nc_kv_page_bytes: invalid page id ${pid}')
 	}
 	_, _, _, _, _, _, _, _, _ := nc_validate_dsa_page_header(m, data)!
-	m.nc.dsa_page_cache[pid] = data.clone()
+	m.store_nc_dsa_page_cache_bounded(pid, data.clone())
 }
 
 pub fn (mut m Qwen4ExpModel) evict_nc_kv_page(pid int) {

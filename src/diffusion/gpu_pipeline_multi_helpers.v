@@ -281,7 +281,10 @@ fn try_load_multi_t5_unigram(model_dir string) (tokenizer.UnigramTokenizer, bool
 	]
 	for p in candidates {
 		if os.is_file(p) {
-			tok := tokenizer.load_unigram_tokenizer(p) or { continue }
+			tok := tokenizer.load_unigram_tokenizer(p) or {
+				eprintln('[diffusion] load_unigram_tokenizer failed for ${p}: ${err}')
+				continue
+			}
 			return tok, true
 		}
 	}
@@ -322,7 +325,10 @@ fn dir_has_safetensors_file(dir string) bool {
 	if !os.is_dir(dir) {
 		return false
 	}
-	entries := os.ls(dir) or { return false }
+	entries := os.ls(dir) or {
+		eprintln('[diffusion] os.ls failed for ${dir}: ${err}')
+		return false
+	}
 	for e in entries {
 		if e.to_lower().ends_with('.safetensors') && os.is_file(os.join_path(dir, e)) {
 			return true
@@ -583,7 +589,10 @@ fn try_load_multi_clip_bpe(te_dir string, model_dir string) (tokenizer.BpeTokeni
 	]
 	for p in candidates {
 		if p.len > 0 && os.is_file(p) {
-			tok := tokenizer.load_bpe_tokenizer(p) or { continue }
+			tok := tokenizer.load_bpe_tokenizer(p) or {
+				eprintln('[diffusion] load_bpe_tokenizer failed for ${p}: ${err}')
+				continue
+			}
 			return tok, true
 		}
 	}
@@ -766,7 +775,29 @@ fn multi_concat_hidden_cols_bf16(d_a voidptr, dim_a int, d_b voidptr, dim_b int,
 	}
 }
 
+// box_gpu_weights transfers single ownership of w into a heap-allocated box
+// and zeroes the source struct so a subsequent free_gpu_weights(mut w) cannot double-free.
+fn box_gpu_weights(mut w GpuModelWeights) &GpuModelWeights {
+	boxed := &GpuModelWeights{
+		...w
+	}
+	w = GpuModelWeights{}
+	return boxed
+}
+
+@[unsafe]
+fn free_gpu_weights_slot(w &GpuModelWeights) &GpuModelWeights {
+	if w != unsafe { nil } {
+		mut mw := unsafe { w }
+		free_gpu_weights(mut mw)
+	}
+	return unsafe { nil }
+}
+
 fn multi_has_weights(w &GpuModelWeights) bool {
+	if w == unsafe { nil } {
+		return false
+	}
 	return w.dense_tensors.len > 0 || w.exl3_layers.len > 0
 }
 
@@ -1047,18 +1078,12 @@ fn prepare_live_lora_entries(eng &DiffusionEngine, loras []LoraUnit, max_rows u6
 		if lu.weight == 0.0 {
 			continue
 		}
-		mut found_path := ''
-		for a in eng.residency.list_assets(.lora) {
-			base := a.name.all_before_last('.safetensors')
-			if a.name == lu.name || base == lu.name {
-				found_path = a.path
-				break
-			}
-		}
-		if found_path.len == 0 {
+		matched := match_role_asset_entry(eng.residency.list_assets(.lora), lu.name.trim_space()) or {
 			return error('LoRA asset not found: ${lu.name}')
 		}
-		parsed := parse_lora_safetensors(found_path, lu.name)!
+		found_path := matched.path
+		canonical_name := matched.name.all_before_last('.safetensors')
+		parsed := parse_lora_safetensors(found_path, canonical_name)!
 		mut has_standard := false
 		for pair in parsed.pairs {
 			if pair.format in [.kohya, .diffusers_peft] {

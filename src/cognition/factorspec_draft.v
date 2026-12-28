@@ -40,9 +40,14 @@ pub fn new_factorspec_drafter(rules []RelationalConstraint) FactorSpecDrafter {
 	}
 }
 
+pub const max_factorspec_constraints = 256
+
 pub fn (mut d FactorSpecDrafter) add_constraint(rule RelationalConstraint) {
 	if rule.target_field.len == 0 {
 		return
+	}
+	if d.constraints.len >= max_factorspec_constraints {
+		d.constraints.delete(0)
 	}
 	d.constraints << rule
 }

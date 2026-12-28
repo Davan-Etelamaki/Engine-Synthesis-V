@@ -361,4 +361,16 @@ fn test_r2_hardening_redirect_robots_cidr_overflow_utf8_and_redaction() {
 	assert u_content.ends_with('\n\n[content truncated]')
 	body_only := u_content.all_before('\n\n[content truncated]')
 	assert body_only.len % 3 == 0 && body_only.len <= 8000
+
+	// Min-heap expiry order handles out-of-order insertions in O(log N) order.
+	mut h := []i64{}
+	for v in [i64(50), 10, 30, 5, 40, 20] {
+		heap_push_i64(mut h, v)
+	}
+	mut popped := []i64{}
+	for h.len > 0 {
+		popped << heap_pop_i64(mut h)
+	}
+	assert popped == [i64(5), 10, 20, 30, 40, 50]
+	assert dns_shard_hash_seed() != 0
 }

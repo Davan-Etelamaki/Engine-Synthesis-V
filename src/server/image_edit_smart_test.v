@@ -272,14 +272,15 @@ fn test_smart_recommended_json_and_edit_contract() {
 		assert int(orig_mask[i * 3]) + int(last_mask_px[i * 3]) == 255
 	}
 
-	// latent_noise fill differs from original inside masked center.
+	// latent_noise leaves pixel-space init_image untouched so noise is injected in latent space
+	// inside the denoising stage without corrupting VAE boundary receptive fields.
 	r_noise := h.handle(http.Request{
 		method: .post
 		url:    '/v1/images/edits'
 		data:   '{"model":"sd15_base","prompt":"inpaint","image_b64":"${png_b64}","mask_b64":"${mask_b64}","inpaint_fill":"latent_noise","width":64,"height":64,"steps":2}'
 	})
 	assert r_noise.status_code == 200
-	assert last_init_px != orig_init, 'latent_noise must mutate init_image'
+	assert last_init_px == orig_init, 'latent_noise must leave pixel-space init_image untouched'
 
 	// Explicit invalid inpaint_fill & out-of-range strength fail closed with 400.
 	assert h.handle(http.Request{
@@ -602,6 +603,21 @@ fn test_image_edits_rgba_40x56_and_controlnet_arch_mismatch() {
 	assert got_cn_count == 0
 }
 
+fn es_make_varied_rgb(w int, h int, seed u32) []u8 {
+	mut out := []u8{len: w * h * 3}
+	mut s := seed * u32(0x9e3779b1) + u32(0x85ebca6b)
+	for i := 0; i < w * h; i++ {
+		s ^= s << 13
+		s ^= s >> 17
+		s ^= s << 5
+		idx := i * 3
+		out[idx] = u8(s & 0xff)
+		out[idx + 1] = u8((s >> 8) & 0xff)
+		out[idx + 2] = u8((s >> 16) & 0xff)
+	}
+	return out
+}
+
 fn test_image_edit_512_to_1024_all_routes() {
 	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{
 		models_dir: '/tmp/nonexistent_routes_1024'
@@ -616,7 +632,7 @@ fn test_image_edit_512_to_1024_all_routes() {
 			_ = strength
 			_ = mask_feather
 			st := plan.stages[0]
-			px := []u8{len: st.width * st.height * 3, init: 77}
+			px := es_make_varied_rgb(st.width, st.height, u32(st.width + st.height))
 			return diffusion.encode_image(px, st.width, st.height, 3, plan.output_format, 90, seed)
 		}
 	}) or { panic(err) }
@@ -625,7 +641,7 @@ fn test_image_edit_512_to_1024_all_routes() {
 		clear_image_engine()
 	}
 	_, mut h := es_new_handler()
-	init_png := diffusion.encode_png([]u8{len: 512 * 512 * 3, init: 50}, 512, 512, 3) or {
+	init_png := diffusion.encode_png(es_make_varied_rgb(512, 512, 7), 512, 512, 3) or {
 		panic(err)
 	}
 	mut mpx := []u8{len: 512 * 512 * 3, init: 0}

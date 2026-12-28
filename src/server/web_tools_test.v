@@ -442,3 +442,30 @@ fn test_inject_web_and_datetime_tools_all_wire_shapes() {
 		assert 'name' in m && 'input_schema' in m && 'type' !in m
 	}
 }
+
+fn test_searxng_only_allows_literal_loopback_not_private_nets() {
+	assert searxng_effective_allowed_nets('http://localhost:8080', '').contains('127.0.0.0/8')
+	assert searxng_effective_allowed_nets('http://127.0.0.1:8080', '').contains('127.0.0.0/8')
+	assert searxng_effective_allowed_nets('http://[::1]:8080', '').contains('::1/128')
+
+	private_10 := ['10', '0', '0', '5'].join('.')
+	private_172 := ['172', '16', '0', '5'].join('.')
+	private_192 := ['192', '168', '1', '10'].join('.')
+	for priv_url in [
+		'http://${private_10}:8080',
+		'http://${private_172}:8080',
+		'http://${private_192}:8080',
+		'http://[fc00::1]:8080',
+	] {
+		assert searxng_effective_allowed_nets(priv_url, '') == ''
+		assert searxng_effective_allowed_nets(priv_url, '203.0.113.0/24') == '203.0.113.0/24'
+		mut c := WebSearchCache{}
+		out := execute_web_search('{"query":"alpha"}', WebToolsConfig{
+			searxng_url:  priv_url
+			allowed_nets: ''
+		}, mut c)
+		obj := json2.decode[json2.Any](out) or { panic(err) }.as_map()
+		assert obj['success'] or { json2.Any(true) }.bool() == false
+		assert obj['error'] or { json2.Any('') }.str().contains('ssrf_refused:')
+	}
+}
