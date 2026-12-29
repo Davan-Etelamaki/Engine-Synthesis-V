@@ -376,6 +376,18 @@ static void es_run_slice(int tid) {
     }
 }
 
+static inline void es_cpu_pause(void) {
+#if defined(__x86_64__)
+#if defined(__TINYC__)
+    __asm__ __volatile__("pause");
+#else
+    __builtin_ia32_pause();
+#endif
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 static void* es_worker_main(void* arg) {
     int tid = (int)(intptr_t)arg;
     uint64_t seen = 0;
@@ -385,13 +397,7 @@ static void* es_worker_main(void* arg) {
             for (int sp = 0; sp < 2000; ++sp) {
                 cur = atomic_load_explicit(&g_pool.gen, memory_order_acquire);
                 if (cur != seen) break;
-                #if defined(__x86_64__)
-                #if defined(__TINYC__)
-                __asm__ __volatile__("pause");
-                #else
-                __builtin_ia32_pause();
-                #endif
-                #endif
+                es_cpu_pause();
             }
             if (cur == seen) {
                 pthread_mutex_lock(&g_pool.mu);
@@ -443,13 +449,7 @@ static void es_pool_dispatch(void) {
     }
     es_run_slice(0);
     while (atomic_load_explicit(&g_pool.done_count, memory_order_acquire) < workers) {
-        #if defined(__x86_64__)
-        #if defined(__TINYC__)
-        __asm__ __volatile__("pause");
-        #else
-        __builtin_ia32_pause();
-        #endif
-        #endif
+        es_cpu_pause();
     }
 }
 

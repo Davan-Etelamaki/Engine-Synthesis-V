@@ -614,6 +614,18 @@ fn test_ext_lmhead_sampler_graph_dma_gpu() {
 		assert graph_registry_select_profile(12, 0, 188, &prof) == es_ok
 		assert prof.max_graph_batch == 64
 		assert prof.l2_persist_mib == 32
+		mut prof_agx := C.es_graph_registry_profile_t{}
+		assert graph_registry_select_profile(8, 7, 16, &prof_agx) == es_ok
+		assert prof_agx.sm_arch == 87
+		assert prof_agx.supports_pdl == 0
+		assert prof_agx.max_graph_batch == 16
+		assert prof_agx.l2_persist_mib == 1
+		mut prof_nano := C.es_graph_registry_profile_t{}
+		assert graph_registry_select_profile(8, 7, 8, &prof_nano) == es_ok
+		assert prof_nano.sm_arch == 87
+		assert prof_nano.supports_pdl == 0
+		assert prof_nano.max_graph_batch == 8
+		assert prof_nano.l2_persist_mib == 0
 
 		stream_destroy(s1)
 		stream_destroy(s2)

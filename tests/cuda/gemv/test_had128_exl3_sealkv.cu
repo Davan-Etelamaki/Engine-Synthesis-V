@@ -872,6 +872,181 @@ void prove_sealkv_cptc10() {
                 "CPTC-10 sabotage arm failed to detect ring corruption");
     }
 
+    // 5. Real-dim 8-warp decode parity (head_dim=128, GQA 32/8, seq_len=512),
+    // OOB guard canaries, short-seq (<8 warps), and cross-warp NaN propagation.
+    {
+        const int32_t r_sink = 128, r_sealed = 256, r_ring = 128;
+        const int32_t r_seq = r_sink + r_sealed + r_ring;
+        const int32_t r_qh = 32, r_kvh = 8, r_hd = 128;
+        const int32_t r_gqa = r_qh / r_kvh;
+        const int32_t r_svecs = r_sealed * r_kvh;
+        const float r_scale = 1.0f / std::sqrt(static_cast<float>(r_hd));
+        const size_t guard_elems = 256;
+        const uint16_t k_canary = 0xBEEFu;
+
+        std::vector<half> rq(r_qh * r_hd);
+        std::vector<half> rsk(r_sink * r_kvh * r_hd), rsv(r_sink * r_kvh * r_hd);
+        std::vector<half> r_ek_src(r_svecs * r_hd), r_ev_src(r_svecs * r_hd);
+        std::vector<half> rrk(256 * r_kvh * r_hd, __float2half_rn(0.0f));
+        std::vector<half> rrv(256 * r_kvh * r_hd, __float2half_rn(0.0f));
+        for (auto& x : rq) x = __float2half_rn(rng.normal() * 0.4f);
+        for (auto& x : rsk) x = __float2half_rn(rng.normal() * 0.4f);
+        for (auto& x : rsv) x = __float2half_rn(rng.normal() * 0.4f);
+        for (auto& x : r_ek_src) x = __float2half_rn(rng.normal() * 0.5f);
+        for (auto& x : r_ev_src) x = __float2half_rn(rng.normal() * 0.5f);
+        const int32_t r_rstart = r_sink + r_sealed;
+        for (int32_t t = r_rstart; t < r_seq; ++t) {
+            const int32_t slot = t & 255;
+            for (int32_t j = 0; j < r_kvh * r_hd; ++j) {
+                rrk[slot * r_kvh * r_hd + j] = __float2half_rn(rng.normal() * 0.4f);
+                rrv[slot * r_kvh * r_hd + j] = __float2half_rn(rng.normal() * 0.4f);
+            }
+        }
+
+        half *drq = nullptr, *drsk = nullptr, *drsv = nullptr;
+        half *drek_s = nullptr, *drev_s = nullptr, *drek_m = nullptr, *drev_m = nullptr;
+        uint8_t *drek_c = nullptr, *drev_c = nullptr;
+        half *drrk = nullptr, *drrv = nullptr, *dro_raw = nullptr;
+        const size_t out_elems = static_cast<size_t>(r_qh) * r_hd;
+        CHECK_CUDA(cudaMalloc(&drq, rq.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drsk, rsk.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drsv, rsv.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drek_s, r_ek_src.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drev_s, r_ev_src.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drek_c, static_cast<size_t>(r_svecs) * (r_hd / 4)));
+        CHECK_CUDA(cudaMalloc(&drev_c, static_cast<size_t>(r_svecs) * (r_hd / 4)));
+        CHECK_CUDA(cudaMalloc(&drek_m, static_cast<size_t>(r_svecs) * 2 * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drev_m, static_cast<size_t>(r_svecs) * 2 * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drrk, rrk.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&drrv, rrv.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&dro_raw, (out_elems + 2 * guard_elems) * sizeof(uint16_t)));
+
+        std::vector<uint16_t> h_out_init(out_elems + 2 * guard_elems, k_canary);
+        CHECK_CUDA(cudaMemcpy(drq, rq.data(), rq.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drsk, rsk.data(), rsk.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drsv, rsv.data(), rsv.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drek_s, r_ek_src.data(), r_ek_src.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drev_s, r_ev_src.data(), r_ev_src.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drrk, rrk.data(), rrk.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(drrv, rrv.data(), rrv.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(dro_raw, h_out_init.data(), h_out_init.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        half* dro = reinterpret_cast<half*>(dro_raw + guard_elems);
+
+        CHECK_ES(es_sealkv_cptc10_encode_f16(drek_s, drek_c, drek_m, r_svecs, r_hd, nullptr));
+        CHECK_ES(es_sealkv_cptc10_encode_f16(drev_s, drev_c, drev_m, r_svecs, r_hd, nullptr));
+        CHECK_ES(es_sealkv_cptc10_decode_attn_f16(
+            drq, drsk, drsv, drek_c, drek_m, drev_c, drev_m, drrk, drrv, dro,
+            r_seq, r_sink, r_sealed, r_qh, r_kvh, r_hd, r_scale, nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<uint8_t> hek_c(static_cast<size_t>(r_svecs) * (r_hd / 4));
+        std::vector<uint8_t> hev_c(static_cast<size_t>(r_svecs) * (r_hd / 4));
+        std::vector<half> hek_m(r_svecs * 2), hev_m(r_svecs * 2);
+        std::vector<uint16_t> h_out_chk(out_elems + 2 * guard_elems);
+        CHECK_CUDA(cudaMemcpy(hek_c.data(), drek_c, hek_c.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hev_c.data(), drev_c, hev_c.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hek_m.data(), drek_m, hek_m.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(hev_m.data(), drev_m, hev_m.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_out_chk.data(), dro_raw, h_out_chk.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        for (size_t i = 0; i < guard_elems; ++i) {
+            REQUIRE(h_out_chk[i] == k_canary, "CPTC-10 8-warp pre-canary overwritten!");
+            REQUIRE(h_out_chk[guard_elems + out_elems + i] == k_canary, "CPTC-10 8-warp post-canary overwritten!");
+        }
+        std::vector<std::vector<float>> rdec_k(r_svecs), rdec_v(r_svecs);
+        for (int v = 0; v < r_svecs; ++v) {
+            cpu_cptc10_decode_vec(hek_c.data() + v * (r_hd / 4), hek_m[v * 2], hek_m[v * 2 + 1], r_hd, rdec_k[v]);
+            cpu_cptc10_decode_vec(hev_c.data() + v * (r_hd / 4), hev_m[v * 2], hev_m[v * 2 + 1], r_hd, rdec_v[v]);
+        }
+        double r_max_err = 0.0;
+        for (int qh = 0; qh < r_qh; ++qh) {
+            const int kvh = qh / r_gqa;
+            std::vector<double> scores(r_seq);
+            double ms = -1e30;
+            for (int t = 0; t < r_seq; ++t) {
+                double dot = 0.0;
+                for (int d = 0; d < r_hd; ++d) {
+                    double qv = __half2float(rq[qh * r_hd + d]);
+                    double kv = (t < r_sink) ? __half2float(rsk[(t * r_kvh + kvh) * r_hd + d])
+                              : (t < r_rstart) ? rdec_k[(t - r_sink) * r_kvh + kvh][d]
+                              : __half2float(rrk[((t & 255) * r_kvh + kvh) * r_hd + d]);
+                    dot += qv * kv;
+                }
+                scores[t] = dot * r_scale;
+                if (scores[t] > ms) ms = scores[t];
+            }
+            double den = 0.0;
+            for (int t = 0; t < r_seq; ++t) { scores[t] = std::exp(scores[t] - ms); den += scores[t]; }
+            for (int d = 0; d < r_hd; ++d) {
+                double acc = 0.0;
+                for (int t = 0; t < r_seq; ++t) {
+                    double vv = (t < r_sink) ? __half2float(rsv[(t * r_kvh + kvh) * r_hd + d])
+                              : (t < r_rstart) ? rdec_v[(t - r_sink) * r_kvh + kvh][d]
+                              : __half2float(rrv[((t & 255) * r_kvh + kvh) * r_hd + d]);
+                    acc += (scores[t] / den) * vv;
+                }
+                double got = __half2float(__ushort_as_half(h_out_chk[guard_elems + qh * r_hd + d]));
+                r_max_err = std::max(r_max_err, std::fabs(got - acc));
+            }
+        }
+        REQUIRE(r_max_err < 3e-3, "CPTC-10 real-dim head_dim=128 8-warp decode diverged from oracle!");
+
+        // Short sequence (seq_len=3 < 8 warps) ensures idle warps contribute strictly 0.
+        CHECK_ES(es_sealkv_cptc10_decode_attn_f16(
+            drq, drsk, drsv, drek_c, drek_m, drev_c, drev_m, drrk, drrv, dro,
+            3, 3, 0, r_qh, r_kvh, r_hd, r_scale, nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<uint16_t> h_short(out_elems);
+        CHECK_CUDA(cudaMemcpy(h_short.data(), dro, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int qh = 0; qh < r_qh; ++qh) {
+            const int kvh = qh / r_gqa;
+            double sc[3], ms = -1e30, den = 0.0;
+            for (int t = 0; t < 3; ++t) {
+                double dot = 0.0;
+                for (int d = 0; d < r_hd; ++d)
+                    dot += __half2float(rq[qh * r_hd + d]) * __half2float(rsk[(t * r_kvh + kvh) * r_hd + d]);
+                sc[t] = dot * r_scale;
+                if (sc[t] > ms) ms = sc[t];
+            }
+            for (int t = 0; t < 3; ++t) { sc[t] = std::exp(sc[t] - ms); den += sc[t]; }
+            for (int d = 0; d < r_hd; ++d) {
+                double acc = 0.0;
+                for (int t = 0; t < 3; ++t)
+                    acc += (sc[t] / den) * __half2float(rsv[(t * r_kvh + kvh) * r_hd + d]);
+                double got = __half2float(__ushort_as_half(h_short[qh * r_hd + d]));
+                REQUIRE(std::fabs(got - acc) < 3e-3, "CPTC-10 short-seq idle-warp mismatch!");
+            }
+        }
+
+        // Cross-warp NaN propagation: poison token t=2 (owned by warp 2), verify head outputs NaN.
+        const uint16_t qnan16 = 0x7E00u;
+        const size_t nan_off = static_cast<size_t>(2 * r_kvh) * r_hd;
+        CHECK_CUDA(cudaMemcpy(drsk + nan_off, &qnan16, sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CHECK_ES(es_sealkv_cptc10_decode_attn_f16(
+            drq, drsk, drsv, drek_c, drek_m, drev_c, drev_m, drrk, drrv, dro,
+            r_seq, r_sink, r_sealed, r_qh, r_kvh, r_hd, r_scale, nullptr));
+        CHECK_CUDA(cudaDeviceSynchronize());
+        std::vector<uint16_t> h_nan(r_hd);
+        CHECK_CUDA(cudaMemcpy(h_nan.data(), dro, r_hd * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        for (int d = 0; d < r_hd; ++d) {
+            REQUIRE(std::isnan(__half2float(__ushort_as_half(h_nan[d]))),
+                    "CPTC-10 8-warp failed to propagate NaN across warps!");
+        }
+
+        CHECK_CUDA(cudaFree(drq));
+        CHECK_CUDA(cudaFree(drsk));
+        CHECK_CUDA(cudaFree(drsv));
+        CHECK_CUDA(cudaFree(drek_s));
+        CHECK_CUDA(cudaFree(drev_s));
+        CHECK_CUDA(cudaFree(drek_c));
+        CHECK_CUDA(cudaFree(drev_c));
+        CHECK_CUDA(cudaFree(drek_m));
+        CHECK_CUDA(cudaFree(drev_m));
+        CHECK_CUDA(cudaFree(drrk));
+        CHECK_CUDA(cudaFree(drrv));
+        CHECK_CUDA(cudaFree(dro_raw));
+    }
+
     CHECK_CUDA(cudaFree(d_q));
     CHECK_CUDA(cudaFree(d_sink_k));
     CHECK_CUDA(cudaFree(d_sink_v));

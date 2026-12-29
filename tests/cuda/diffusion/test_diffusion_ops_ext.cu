@@ -821,9 +821,14 @@ static void test_taylorseer(cudaStream_t s, bool quick) {
     Rng rng(0x7A710255u);
     const int64_t n = quick ? 257 : 4096;
 
-    // Exact multi-keyframe parity against FeatureForecastCache for max_order=1..4 and step_gap=1,2,3.
-    for (int max_order = 1; max_order <= 4; ++max_order) {
-        const int step_gap = (max_order % 3) + 1;  // 2, 3, 1, 2
+    // Exact multi-keyframe parity against FeatureForecastCache for max_order=1..4 across
+    // power-of-two and non-power-of-two step gaps (1, 2, 3, 5) validating hoisted reciprocals.
+    const int case_orders[] = {1, 2, 3, 4, 4, 4};
+    const int case_gaps[] = {2, 3, 1, 2, 3, 5};
+    const int num_cases = static_cast<int>(sizeof(case_orders) / sizeof(case_orders[0]));
+    for (int ci = 0; ci < num_cases; ++ci) {
+        const int max_order = case_orders[ci];
+        const int step_gap = case_gaps[ci];
         const int total_kfs = max_order + 3;
         GuardedBuf<float> d_ring(static_cast<size_t>(max_order + 1) * n);
         GuardedBuf<float> d_curr(n), d_out(n);

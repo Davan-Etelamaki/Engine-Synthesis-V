@@ -1102,6 +1102,50 @@ pub fn (mut sb Qwen4SlotBank) restore_slot_milestone(slot int, gdn_src voidptr, 
 	if slot < 0 {
 		return error('restore_slot_milestone: invalid slot ${slot}')
 	}
+	want_sr := m.cfg.suffix_replay_enabled && m.cfg.kv_codec == 'gdn_suffix_replay' && hist.len > 0
+	sr_n_gdn := m.manifest.cfg.gdn_layer_count()
+	sr_slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	sr_kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	sr_vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
+	sr_dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
+	sr_dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	mut sr_n_anchors := 0
+	if want_sr {
+		if !m.cfg.gdn_state_f16 {
+			return error('restore_slot_milestone: kv_codec=gdn_suffix_replay requires gdn_state_f16=true')
+		}
+		if sr_n_gdn <= 0 || slot >= sr_slots || sr_kh <= 0 || sr_vh <= 0 || (sr_vh % sr_kh) != 0
+			|| sr_dk <= 0 || sr_dk > 128 || sr_dv <= 0 || sr_dv > 128 {
+			return error('restore_slot_milestone: invalid gdn_suffix_replay dims slot=${slot}/${sr_slots} layers=${sr_n_gdn} kh=${sr_kh} vh=${sr_vh} dk=${sr_dk} dv=${sr_dv}')
+		}
+		_, sr_ss := m.gdn_strides()
+		exp_ss := sr_checked_mul_u64(sr_checked_mul_u64(u64(sr_vh), u64(sr_dk))!, u64(sr_dv) * 2)!
+		if sr_ss != exp_ss {
+			return error('restore_slot_milestone: gdn_suffix_replay ssm stride mismatch ${sr_ss} != ${exp_ss}')
+		}
+		if m.gdn_bufs.base_ssm_state == unsafe { nil }
+			|| m.gdn_bufs.d_sr_k == unsafe { nil } || m.gdn_bufs.d_sr_v == unsafe { nil }
+			|| m.gdn_bufs.d_sr_alpha == unsafe { nil } || m.gdn_bufs.d_sr_beta == unsafe { nil } {
+			return error('restore_slot_milestone: gdn_suffix_replay anchor or SSM device buffers missing for slot=${slot}')
+		}
+		if m.gdn_bufs.sr_layers != sr_n_gdn || m.gdn_bufs.sr_slots != sr_slots
+			|| m.gdn_bufs.sr_kh != sr_kh || m.gdn_bufs.sr_vh != sr_vh
+			|| m.gdn_bufs.sr_dk != sr_dk || m.gdn_bufs.sr_dv != sr_dv {
+			return error('restore_slot_milestone: gdn_suffix_replay shape mismatch for slot=${slot}')
+		}
+		if slot >= m.gdn_bufs.sr_slot_anchors.len || m.gdn_bufs.sr_slot_anchors[slot] <= 0
+			|| m.gdn_bufs.sr_slot_anchors[slot] > m.gdn_bufs.sr_cap_anchors
+			|| m.gdn_bufs.sr_layer_anchors.len != sr_n_gdn * sr_slots {
+			return error('restore_slot_milestone: gdn_suffix_replay missing recorded anchors for slot=${slot}')
+		}
+		sr_n_anchors = m.gdn_bufs.sr_slot_anchors[slot]
+		for li := 0; li < sr_n_gdn; li++ {
+			l_cnt := m.gdn_bufs.sr_layer_anchors[li * sr_slots + slot]
+			if l_cnt != sr_n_anchors {
+				return error('restore_slot_milestone: gdn_suffix_replay anchor count mismatch layer=${li} slot=${slot} (${l_cnt} != ${sr_n_anchors})')
+			}
+		}
+	}
 	mut uva_gdn_buf := []u8{}
 	mut has_uva_gdn := false
 	if gdn_src == unsafe { nil } && m.gdn_milestone_uva != unsafe { nil }
@@ -1191,31 +1235,20 @@ pub fn (mut sb Qwen4SlotBank) restore_slot_milestone(slot int, gdn_src voidptr, 
 				}
 			}
 		}
-		if m.cfg.suffix_replay_enabled && m.cfg.kv_codec == 'gdn_suffix_replay' && m.gdn_bufs.base_ssm_state != unsafe { nil }
-			&& m.act.q_buf != unsafe { nil } && m.act.k_buf != unsafe { nil } && m.act.v_buf != unsafe { nil } && hist.len > 0 {
-			vh := if m.manifest.cfg.linear_num_value_heads > 0 {
-				m.manifest.cfg.linear_num_value_heads
-			} else {
-				48
-			}
-			kh := if m.manifest.cfg.linear_num_key_heads > 0 {
-				m.manifest.cfg.linear_num_key_heads
-			} else {
-				16
-			}
-			dk := if m.manifest.cfg.linear_key_head_dim > 0 {
-				m.manifest.cfg.linear_key_head_dim
-			} else {
-				128
-			}
-			dv := if m.manifest.cfg.linear_value_head_dim > 0 {
-				m.manifest.cfg.linear_value_head_dim
-			} else {
-				128
-			}
-			rc_sr := cuda.gdn_suffix_replay_f16(m.act.q_buf, m.act.k_buf, m.act.v_buf, unsafe { &f32(m.gdn_bufs.a_log_f32) }, unsafe { &f32(m.gdn_bufs.dt_bias_f32) }, m.gdn_bufs.base_ssm_state, hist.len, vh, kh, dk, dv, m.streams.compute)
-			if rc_sr != 0 {
-				return error('restore_slot_milestone gdn_suffix_replay_f16 failed: rc=${rc_sr}')
+		if want_sr {
+			_, sr_ss := m.gdn_strides()
+			k_ls, v_ls, ab_ls := sr_slot_strides(m.gdn_bufs.sr_cap_anchors, sr_kh, sr_vh, sr_dk, sr_dv)!
+			for li := 0; li < sr_n_gdn; li++ {
+				idx := u64(li) * u64(sr_slots) + u64(slot)
+				dst_slot_ssm := unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * sr_ss) }
+				d_sr_k_slot := unsafe { voidptr(u64(m.gdn_bufs.d_sr_k) + idx * k_ls) }
+				d_sr_v_slot := unsafe { voidptr(u64(m.gdn_bufs.d_sr_v) + idx * v_ls) }
+				d_sr_alpha_slot := unsafe { voidptr(u64(m.gdn_bufs.d_sr_alpha) + idx * ab_ls) }
+				d_sr_beta_slot := unsafe { voidptr(u64(m.gdn_bufs.d_sr_beta) + idx * ab_ls) }
+				rc_sr := cuda.gdn_suffix_replay_f16(d_sr_k_slot, d_sr_k_slot, d_sr_v_slot, unsafe { &f32(d_sr_alpha_slot) }, unsafe { &f32(d_sr_beta_slot) }, dst_slot_ssm, sr_n_anchors, sr_vh, sr_kh, sr_dk, sr_dv, m.streams.compute)
+				if rc_sr != 0 {
+					return error('restore_slot_milestone layer=${li} slot=${slot} gdn_suffix_replay_f16 failed: rc=${rc_sr}')
+				}
 			}
 		}
 		rc_sync := cuda.stream_synchronize(m.streams.compute)

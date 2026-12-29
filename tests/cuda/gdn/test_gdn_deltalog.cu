@@ -7,106 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
-
-extern "C" {
-
-es_status_t es_gdn_deltalog_step_f16state(
-    const void* qkv,
-    const void* a_proj,
-    const void* b_proj,
-    const void* conv_w,
-    const void* conv_b,
-    const void* a_log,
-    const void* dt_bias,
-    void* base_conv_state,
-    const void* base_ssm_state,
-    void* conv_ring,
-    void* deltalog_k,
-    void* deltalog_delta,
-    void* deltalog_g,
-    const int32_t* d_log_len,
-    const int32_t* d_slots,
-    const int32_t* d_parent_idx,
-    void* out,
-    int32_t bsz,
-    int32_t seqlen,
-    int32_t kh,
-    int32_t vh,
-    int32_t dk,
-    int32_t dv,
-    int32_t max_slots,
-    int32_t window_w,
-    int32_t layer_idx,
-    es_stream_t stream);
-
-es_status_t es_gdn_deltalog_step_f32(
-    const void* qkv,
-    const void* a_proj,
-    const void* b_proj,
-    const void* conv_w,
-    const void* conv_b,
-    const void* a_log,
-    const void* dt_bias,
-    void* base_conv_state,
-    const void* base_ssm_state,
-    void* conv_ring,
-    void* deltalog_k,
-    void* deltalog_delta,
-    void* deltalog_g,
-    const int32_t* d_log_len,
-    const int32_t* d_slots,
-    const int32_t* d_parent_idx,
-    void* out,
-    int32_t bsz,
-    int32_t seqlen,
-    int32_t kh,
-    int32_t vh,
-    int32_t dk,
-    int32_t dv,
-    int32_t max_slots,
-    int32_t window_w,
-    int32_t layer_idx,
-    es_stream_t stream);
-
-es_status_t es_gdn_deltalog_flush_all_f16state(
-    void* base_conv_state,
-    void* base_ssm_state,
-    const void* conv_ring,
-    const void* deltalog_k,
-    const void* deltalog_delta,
-    const void* deltalog_g,
-    int32_t* d_log_len,
-    int32_t target_slot,
-    int32_t max_slots,
-    int32_t num_gdn_layers,
-    int32_t kh,
-    int32_t vh,
-    int32_t dk,
-    int32_t dv,
-    int32_t window_w,
-    es_stream_t stream);
-
-es_status_t es_gdn_deltalog_flush_all_f32(
-    void* base_conv_state,
-    void* base_ssm_state,
-    const void* conv_ring,
-    const void* deltalog_k,
-    const void* deltalog_delta,
-    const void* deltalog_g,
-    int32_t* d_log_len,
-    int32_t target_slot,
-    int32_t max_slots,
-    int32_t num_gdn_layers,
-    int32_t kh,
-    int32_t vh,
-    int32_t dk,
-    int32_t dv,
-    int32_t window_w,
-    es_stream_t stream);
-
-
-}  // extern "C"
 
 namespace {
 
@@ -1192,6 +1094,305 @@ void run_deltalog_law33_sabotage_and_roofline(int& fails) {
                            "DeltaLog 48-head FP16-state step + delta write", fails);
 }
 
+void ref_gdn_step_seq_fp64(
+    const std::vector<half>& qkv, const std::vector<half>& conv_w, const std::vector<half>& conv_b,
+    std::vector<half>& conv_state, std::vector<double>& ssm_state,
+    const std::vector<half>& a_proj, const std::vector<half>& b_proj,
+    const std::vector<float>& A_log, const std::vector<float>& dt_bias,
+    int32_t seqlen, int32_t kh, int32_t dk, int32_t vh, int32_t dv, int32_t gf,
+    std::vector<double>& out_ref)
+{
+    constexpr int K = 4;
+    const int width = 2 * kh * dk + vh * dv;
+    const double q_scale = 1.0 / std::sqrt((double)dk);
+    out_ref.assign((size_t)seqlen * vh * dv, 0.0);
+    for (int t = 0; t < seqlen; ++t) {
+        const half* row = qkv.data() + (size_t)t * width;
+        std::vector<double> conv_act((size_t)width, 0.0);
+        for (int c = 0; c < width; ++c) {
+            double win[K];
+            for (int p = 0; p < K - 1; ++p) {
+                win[p] = f16_to_f32(conv_state[(size_t)c * K + p + 1]);
+            }
+            win[K - 1] = f16_to_f32(row[c]);
+            for (int p = 0; p < K; ++p) {
+                conv_state[(size_t)c * K + p] = f32_to_f16((float)win[p]);
+            }
+            double acc = f16_to_f32(conv_b[c]);
+            for (int p = 0; p < K; ++p) {
+                acc += win[p] * f16_to_f32(conv_w[(size_t)c * K + p]);
+            }
+            conv_act[c] = acc / (1.0 + std::exp(-acc));
+        }
+        for (int h = 0; h < vh; ++h) {
+            int kg = h / gf; double qn = 0.0, kn = 0.0;
+            std::vector<double> qv(dk), kv(dk);
+            for (int i = 0; i < dk; ++i) {
+                qv[i] = conv_act[(size_t)kg * dk + i];
+                kv[i] = conv_act[(size_t)(kh + kg) * dk + i];
+                qn += qv[i] * qv[i]; kn += kv[i] * kv[i];
+            }
+            double q_inv = (1.0 / std::sqrt(qn + 1e-6)) * q_scale;
+            double k_inv = 1.0 / std::sqrt(kn + 1e-6);
+            for (int i = 0; i < dk; ++i) {
+                qv[i] *= q_inv;
+                kv[i] *= k_inv;
+            }
+            double a_in = f16_to_f32(a_proj[(size_t)t * vh + h]);
+            double b_in = f16_to_f32(b_proj[(size_t)t * vh + h]);
+            double sp_in = a_in + (double)dt_bias[h];
+            double sp = std::isfinite(sp_in) ? (sp_in > 20.0 ? sp_in : std::log1p(std::exp(sp_in))) : (sp_in > 0.0 ? 104.0 : 0.0);
+            double al = A_log[h];
+            double g = 0.0;
+            if (std::isfinite(al) && std::isfinite(sp) && sp > 0.0) {
+                g = -std::exp(std::clamp(al, -88.0, 88.0)) * sp;
+                if (!std::isfinite(g) || g < -104.0) g = -104.0;
+            }
+            double decay = std::exp(g);
+            double beta = std::isfinite(b_in) ? (1.0 / (1.0 + std::exp(-b_in))) : (b_in > 0.0 ? 1.0 : 0.0);
+            double* S = ssm_state.data() + (size_t)h * dk * dv;
+            for (int j = 0; j < dv; ++j) {
+                double vv = conv_act[(size_t)(2 * kh * dk) + (size_t)h * dv + j];
+                double vp = 0.0;
+                for (int i = 0; i < dk; ++i) {
+                    S[(size_t)i * dv + j] *= decay;
+                    vp += S[(size_t)i * dv + j] * kv[i];
+                }
+                double delta = beta * (vv - vp);
+                double o_val = 0.0;
+                for (int i = 0; i < dk; ++i) {
+                    double sn = S[(size_t)i * dv + j] + kv[i] * delta;
+                    S[(size_t)i * dv + j] = sn;
+                    o_val += sn * qv[i];
+                }
+                out_ref[((size_t)t * vh + h) * dv + j] = o_val;
+            }
+        }
+    }
+}
+
+void run_deltalog_s6_and_w257_tests(int& fails) {
+    const int32_t kh = 16, vh = 48, d = 128, gf = vh / kh;
+    const int32_t width = 2 * kh * d + vh * d;
+    const size_t conv_n = (size_t)width * 4, ssm_n = (size_t)vh * d * d, out_n = (size_t)vh * d;
+    const float f_inf = std::numeric_limits<float>::infinity();
+    const float f_nan = std::numeric_limits<float>::quiet_NaN();
+    Xorshift32 rng(0x56D1A1u);
+    std::vector<half> h_qkv(width), h_cw(conv_n), h_cb(width), h_conv0(conv_n), h_ssm0_h(ssm_n), h_b(vh);
+    fill_rand_f16(h_qkv, rng, -0.3f, 0.3f); fill_rand_f16(h_cw, rng, -0.2f, 0.2f);
+    fill_rand_f16(h_cb, rng, -0.05f, 0.05f); fill_rand_f16(h_conv0, rng, -0.2f, 0.2f);
+    fill_rand_f16(h_ssm0_h, rng, -0.1f, 0.1f); fill_rand_f16(h_b, rng, -0.4f, 0.4f);
+    std::vector<float> h_ssm0_f(ssm_n);
+    for (size_t i = 0; i < ssm_n; ++i) {
+        h_ssm0_f[i] = f16_to_f32(h_ssm0_h[i]);
+    }
+
+    // S6a: a_log = 90.0f / NaN with a_in + dt_bias in {-100, +100} (f16state + f32)
+    bool s6a_ok = true; float s6a_mx = 0.0f, s6a_rl2 = 0.0f;
+    {
+        const int32_t win = 4;
+        std::vector<float> h_A(vh, 90.0f), h_dt(vh, 0.0f);
+        std::vector<half> h_a(vh);
+        for (int h = 0; h < vh; ++h) {
+            if (h % 3 == 0) { h_a[h] = f32_to_f16(-100.0f); }
+            else if (h % 3 == 1) { h_a[h] = f32_to_f16(100.0f); }
+            else { h_A[h] = f_nan; h_a[h] = f32_to_f16(0.5f); }
+        }
+        std::vector<half> ref_c = h_conv0;
+        std::vector<double> ref_s(h_ssm0_f.begin(), h_ssm0_f.end()), ref_o;
+        ref_gdn_step_seq_fp64(h_qkv, h_cw, h_cb, ref_c, ref_s, h_a, h_b, h_A, h_dt, 1, kh, d, vh, d, gf, ref_o);
+        std::vector<float> ref_of(out_n), ref_sf(ssm_n);
+        for (size_t i = 0; i < out_n; ++i) {
+            ref_of[i] = (float)ref_o[i];
+        }
+        for (size_t i = 0; i < ssm_n; ++i) {
+            ref_sf[i] = (float)ref_s[i];
+        }
+        law33::GuardedBuf<half> g_qkv(width), g_a(vh), g_b(vh), g_cw(conv_n), g_cb(width);
+        law33::GuardedBuf<half> g_conv(conv_n), g_cring((size_t)win * conv_n), g_k((size_t)win * kh * d), g_out(out_n), g_s16(ssm_n);
+        law33::GuardedBuf<float> g_A(vh), g_dt(vh), g_d((size_t)win * vh * d), g_g((size_t)win * vh), g_s32(ssm_n);
+        law33::GuardedBuf<int32_t> g_sl(1), g_ll(1);
+        g_qkv.upload(h_qkv);
+        g_a.upload(h_a);
+        g_b.upload(h_b);
+        g_cw.upload(h_cw);
+        g_cb.upload(h_cb);
+        g_A.upload(h_A);
+        g_dt.upload(h_dt);
+        g_sl.upload(std::vector<int32_t>{0});
+        for (int m = 0; m < 2; ++m) {
+            g_conv.upload(h_conv0);
+            g_ll.upload(std::vector<int32_t>{0});
+            g_out.poison_and_verify((uint8_t)(m + 1));
+            if (m == 0) {
+                g_s16.upload(h_ssm0_h);
+                ES_CHECK(es_gdn_deltalog_step_f16state(g_qkv.cptr(), g_a.cptr(), g_b.cptr(), g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(),
+                    g_conv.ptr(), g_s16.cptr(), g_cring.ptr(), g_k.ptr(), g_d.ptr(), g_g.ptr(), g_ll.cptr(), g_sl.cptr(), nullptr, g_out.ptr(), 1, 1, kh, vh, d, d, 1, win, 0, nullptr));
+                g_ll.upload(std::vector<int32_t>{1});
+                ES_CHECK(es_gdn_deltalog_flush_all_f16state(g_conv.ptr(), g_s16.ptr(), g_cring.cptr(), g_k.cptr(), g_d.cptr(), g_g.cptr(), g_ll.ptr(), 0, 1, 1, kh, vh, d, d, win, nullptr));
+            } else {
+                g_s32.upload(h_ssm0_f);
+                ES_CHECK(es_gdn_deltalog_step_f32(g_qkv.cptr(), g_a.cptr(), g_b.cptr(), g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(),
+                    g_conv.ptr(), g_s32.cptr(), g_cring.ptr(), g_k.ptr(), g_d.ptr(), g_g.ptr(), g_ll.cptr(), g_sl.cptr(), nullptr, g_out.ptr(), 1, 1, kh, vh, d, d, 1, win, 0, nullptr));
+                g_ll.upload(std::vector<int32_t>{1});
+                ES_CHECK(es_gdn_deltalog_flush_all_f32(g_conv.ptr(), g_s32.ptr(), g_cring.cptr(), g_k.cptr(), g_d.cptr(), g_g.cptr(), g_ll.ptr(), 0, 1, 1, kh, vh, d, d, win, nullptr));
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            auto go = g_out.download(); auto gg = g_g.download();
+            for (half x : go) if (!std::isfinite(f16_to_f32(x))) s6a_ok = false;
+            for (int h = 0; h < vh; ++h) {
+                float gv = gg[h];
+                if (!std::isfinite(gv)) s6a_ok = false;
+                if (h % 3 == 0 && (gv > 0.0f || gv < -1e-4f)) s6a_ok = false;
+                if (h % 3 == 2 && gv != 0.0f) s6a_ok = false;
+                if (h % 3 == 1 && gv != -104.0f) s6a_ok = false;
+            }
+            ErrStats eo = compute_err_f16(go.data(), ref_of.data(), out_n);
+            ErrStats es = (m == 0) ? compute_err_f16(g_s16.download().data(), ref_sf.data(), ssm_n)
+                                   : compute_err_f32(g_s32.download().data(), ref_sf.data(), ssm_n);
+            s6a_mx = std::max(s6a_mx, std::max(eo.max_abs, es.max_abs));
+            s6a_rl2 = std::max(s6a_rl2, std::max(eo.rel_l2, es.rel_l2));
+            bool can_ok = g_out.verify_canaries("s6a_out") && ((m == 0) ? g_s16.verify_canaries("s6a_s16") : g_s32.verify_canaries("s6a_s32"));
+            if (eo.rel_l2 > 1e-2f || es.rel_l2 > 1e-2f || !can_ok) s6a_ok = false;
+        }
+    }
+    report_case("deltalog_s6a_alog90_softplus_extremes", s6a_ok, s6a_mx, s6a_rl2, 0.0f, 0.0, 0.0, fails);
+
+    // S6b: g_end > g_j (w clamped to 1.0) and (-Inf, -Inf) (w == 0.0, not 1.0)
+    bool s6b_ok = true; float s6b_mx = 0.0f;
+    {
+        const int32_t win = 4;
+        std::vector<half> hk((size_t)win * kh * d, f32_to_f16(0.0f));
+        for (int t = 0; t < 2; ++t) {
+            for (int kg = 0; kg < kh; ++kg) {
+                hk[((size_t)t * kh + kg) * d] = f32_to_f16(1.0f);
+            }
+        }
+        std::vector<float> hd((size_t)win * vh * d, 0.5f), hg((size_t)win * vh, 0.0f);
+        for (int h = 0; h < vh; ++h) {
+            hg[h] = -50.0f;
+            hg[vh + h] = -1.0f;
+        }
+        std::vector<half> qkv2((size_t)2 * width, f32_to_f16(0.0f));
+        std::vector<half> a2((size_t)2 * vh, f32_to_f16(-100.0f)), b2((size_t)2 * vh, f32_to_f16(0.0f));
+        law33::GuardedBuf<half> g_qkv(qkv2.size()), g_a(a2.size()), g_b(b2.size()), g_cw(conv_n), g_cb(width);
+        law33::GuardedBuf<half> g_conv(conv_n), g_cring((size_t)win * conv_n), g_k(hk.size()), g_out(out_n), g_out2((size_t)2 * out_n), g_s16(ssm_n);
+        law33::GuardedBuf<float> g_A(vh), g_dt(vh), g_d(hd.size()), g_g(hg.size()), g_s32(ssm_n);
+        law33::GuardedBuf<int32_t> g_sl(1), g_ll(1);
+        g_qkv.upload(qkv2);
+        g_a.upload(a2);
+        g_b.upload(b2);
+        g_cw.upload(h_cw); g_cb.upload(h_cb);
+        g_A.upload(std::vector<float>(vh, 0.0f)); g_dt.upload(std::vector<float>(vh, 0.0f));
+        g_conv.upload(h_conv0); g_s32.upload(std::vector<float>(ssm_n, 0.0f));
+        g_sl.upload(std::vector<int32_t>{0}); g_ll.upload(std::vector<int32_t>{0});
+        ES_CHECK(es_gdn_deltalog_step_f32(g_qkv.cptr(), g_a.cptr(), g_b.cptr(), g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(),
+            g_conv.ptr(), g_s32.cptr(), g_cring.ptr(), g_k.ptr(), g_d.ptr(), g_g.ptr(), g_ll.ptr(), g_sl.ptr(), nullptr, g_out2.ptr(), 1, 2, kh, vh, d, d, 1, win, 0, nullptr));
+        g_k.upload(hk);
+        g_d.upload(hd);
+        g_g.upload(hg);
+        g_s16.upload(std::vector<half>(ssm_n, f32_to_f16(0.0f)));
+        g_ll.upload(std::vector<int32_t>{2}); g_out.poison_and_verify(9);
+        ES_CHECK(es_gdn_deltalog_step_f16state(g_qkv.cptr(), g_a.cptr(), g_b.cptr(), g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(),
+            g_conv.ptr(), g_s16.cptr(), g_cring.ptr(), g_k.ptr(), g_d.ptr(), g_g.ptr(), g_ll.ptr(), g_sl.ptr(), nullptr, g_out.ptr(), 1, 1, kh, vh, d, d, 1, win, 0, nullptr));
+        ES_CHECK(es_gdn_deltalog_flush_all_f32(nullptr, g_s32.ptr(), nullptr, g_k.cptr(), g_d.cptr(), g_g.ptr(), g_ll.ptr(), 0, 1, 1, kh, vh, d, d, win, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (half x : g_out.download()) if (!std::isfinite(f16_to_f32(x))) s6b_ok = false;
+        auto s_gt = g_s32.download();
+        for (int h = 0; h < vh; ++h) {
+            for (int j = 0; j < d; ++j) {
+                float err = std::fabs(s_gt[((size_t)h * d) * d + j] - 1.0f);
+                s6b_mx = std::max(s6b_mx, err);
+                if (!std::isfinite(s_gt[((size_t)h * d) * d + j]) || err > 1e-4f) s6b_ok = false;
+            }
+        }
+        std::fill(hg.begin(), hg.end(), -f_inf); g_g.upload(hg);
+        g_s32.upload(std::vector<float>(ssm_n, 0.25f)); g_ll.upload(std::vector<int32_t>{2});
+        ES_CHECK(es_gdn_deltalog_flush_all_f32(nullptr, g_s32.ptr(), nullptr, g_k.cptr(), g_d.cptr(), g_g.ptr(), g_ll.ptr(), 0, 1, 1, kh, vh, d, d, win, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (float x : g_s32.download()) if (x != 0.0f) { s6b_ok = false; break; }
+        s6b_ok = s6b_ok && g_s32.verify_canaries("s6b_ssm") && g_out.verify_canaries("s6b_out") && g_out2.verify_canaries("s6b_out2");
+    }
+    report_case("deltalog_s6b_g_end_gt_gj_and_ninf", s6b_ok, s6b_mx, 0.0f, 0.0f, 0.0, 0.0, fails);
+
+    // S6c: OOB target_slot (-1 and max_slots) rejected cleanly without touching state or d_log_len
+    bool s6c_ok = true;
+    {
+        const int32_t max_slots = 2, win = 4;
+        law33::GuardedBuf<half> g_s16((size_t)max_slots * ssm_n), g_k((size_t)max_slots * win * kh * d);
+        law33::GuardedBuf<float> g_s32((size_t)max_slots * ssm_n), g_d((size_t)max_slots * win * vh * d), g_g((size_t)max_slots * win * vh);
+        law33::GuardedBuf<int32_t> g_ll(max_slots);
+        g_s16.poison_and_verify(3); g_s32.poison_and_verify(4);
+        g_ll.upload(std::vector<int32_t>{1, 2});
+        const int32_t bad_slots[2] = {-1, max_slots};
+        for (int32_t bs : bad_slots) {
+            if (es_gdn_deltalog_flush_all_f16state(nullptr, g_s16.ptr(), nullptr, g_k.cptr(), g_d.cptr(), g_g.cptr(), g_ll.ptr(), bs, max_slots, 1, kh, vh, d, d, win, nullptr) != ES_ERR_INVALID_ARG) s6c_ok = false;
+            if (es_gdn_deltalog_flush_all_f32(nullptr, g_s32.ptr(), nullptr, g_k.cptr(), g_d.cptr(), g_g.cptr(), g_ll.ptr(), bs, max_slots, 1, kh, vh, d, d, win, nullptr) != ES_ERR_INVALID_ARG) s6c_ok = false;
+        }
+        auto ll_after = g_ll.download();
+        s6c_ok = s6c_ok && (ll_after[0] == 1 && ll_after[1] == 2) && g_s16.verify_poison_intact(3) && g_s32.verify_poison_intact(4) && g_ll.verify_canaries("s6c_ll");
+    }
+    report_case("deltalog_s6c_oob_target_slot_guard", s6c_ok, 0.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
+
+    // S6d: W = 256 (chain_parent path) vs W = 257 (linear fallback past DL_CHAIN_MAX_W)
+    bool s6d_ok = true; float s6d_mx = 0.0f, s6d_rl2 = 0.0f;
+    {
+        const int32_t total = 257;
+        std::vector<half> h_qkv_all((size_t)total * width), h_a_all((size_t)total * vh), h_b_all((size_t)total * vh);
+        std::vector<float> h_A(vh), h_dt(vh);
+        fill_rand_f16(h_qkv_all, rng, -0.25f, 0.25f); fill_rand_f16(h_a_all, rng, -0.4f, 0.4f);
+        fill_rand_f16(h_b_all, rng, -0.4f, 0.4f);
+        fill_rand_f32(h_A, rng, -2.0f, -0.8f);
+        fill_rand_f32(h_dt, rng, -0.3f, 0.3f);
+        std::vector<half> ref_c256 = h_conv0; std::vector<double> ref_s256(h_ssm0_f.begin(), h_ssm0_f.end()), ref_o256;
+        ref_gdn_step_seq_fp64(h_qkv_all, h_cw, h_cb, ref_c256, ref_s256, h_a_all, h_b_all, h_A, h_dt, 256, kh, d, vh, d, gf, ref_o256);
+        std::vector<half> ref_c257 = h_conv0; std::vector<double> ref_s257(h_ssm0_f.begin(), h_ssm0_f.end()), ref_o257;
+        ref_gdn_step_seq_fp64(h_qkv_all, h_cw, h_cb, ref_c257, ref_s257, h_a_all, h_b_all, h_A, h_dt, 257, kh, d, vh, d, gf, ref_o257);
+
+        const int32_t ws_cases[2] = {256, 257};
+        for (int wi = 0; wi < 2; ++wi) {
+            const int32_t W = ws_cases[wi];
+            law33::GuardedBuf<half> g_qkv(h_qkv_all.size()), g_a(h_a_all.size()), g_b(h_b_all.size());
+            law33::GuardedBuf<half> g_cw(conv_n), g_cb(width), g_conv(conv_n), g_s16(ssm_n);
+            law33::GuardedBuf<half> g_cring((size_t)W * conv_n), g_k((size_t)W * kh * d), g_out((size_t)W * out_n);
+            law33::GuardedBuf<float> g_A(vh), g_dt(vh), g_d((size_t)W * vh * d), g_g((size_t)W * vh);
+            law33::GuardedBuf<int32_t> g_sl(1), g_ll(1);
+            g_qkv.upload(h_qkv_all);
+            g_a.upload(h_a_all);
+            g_b.upload(h_b_all);
+            g_cw.upload(h_cw);
+            g_cb.upload(h_cb);
+            g_A.upload(h_A);
+            g_dt.upload(h_dt);
+            g_conv.upload(h_conv0);
+            g_s16.upload(h_ssm0_h);
+            g_sl.upload(std::vector<int32_t>{0}); g_out.poison_and_verify((uint8_t)(5 + wi));
+            for (int base = 0; base < W; base += 16) {
+                int sl = std::min(16, W - base);
+                g_ll.upload(std::vector<int32_t>{base});
+                ES_CHECK(es_gdn_deltalog_step_f16state(
+                    g_qkv.cptr() + (size_t)base * width, g_a.cptr() + (size_t)base * vh, g_b.cptr() + (size_t)base * vh,
+                    g_cw.cptr(), g_cb.cptr(), g_A.cptr(), g_dt.cptr(), g_conv.ptr(), g_s16.cptr(), g_cring.ptr(),
+                    g_k.ptr(), g_d.ptr(), g_g.ptr(), g_ll.cptr(), g_sl.cptr(), nullptr, g_out.ptr() + (size_t)base * out_n,
+                    1, sl, kh, vh, d, d, 1, W, 0, nullptr));
+            }
+            g_ll.upload(std::vector<int32_t>{W});
+            ES_CHECK(es_gdn_deltalog_flush_all_f16state(
+                g_conv.ptr(), g_s16.ptr(), g_cring.cptr(), g_k.cptr(), g_d.cptr(), g_g.cptr(), g_ll.ptr(), 0, 1, 1, kh, vh, d, d, W, nullptr));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto& rs = (W == 256) ? ref_s256 : ref_s257;
+            std::vector<float> rsf(ssm_n);
+            for (size_t i = 0; i < ssm_n; ++i) {
+                rsf[i] = (float)rs[i];
+            }
+            ErrStats es = compute_err_f16(g_s16.download().data(), rsf.data(), ssm_n);
+            s6d_mx = std::max(s6d_mx, es.max_abs); s6d_rl2 = std::max(s6d_rl2, es.rel_l2);
+            if (es.rel_l2 > 2.0e-2f || !g_s16.verify_canaries("s6d_ssm") || !g_out.verify_canaries("s6d_out")) s6d_ok = false;
+        }
+    }
+    report_case("deltalog_s6d_w256_vs_w257_fp64", s6d_ok, s6d_mx, s6d_rl2, 0.0f, 0.0, 0.0, fails);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1200,6 +1401,7 @@ int main(int argc, char** argv) {
     int fails = 0;
 
     run_deltalog_tests(args, fails);
+    run_deltalog_s6_and_w257_tests(fails);
     run_deltalog_law33_sabotage_and_roofline(fails);
 
     std::printf("=== Summary: %d failed ===\n", fails);

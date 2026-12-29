@@ -1,3 +1,4 @@
+#include "es_kernels/moe.h"
 #include "common/es_nvfp4_4over6.cuh"
 #include "common/es_stream_scratch.cuh"
 #include "moe/routing/moe_common.cuh"

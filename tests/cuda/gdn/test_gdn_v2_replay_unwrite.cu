@@ -8,46 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
-
-extern "C" {
-int es_gdn_suffix_replay_f16(
-    const void* q_anchors,
-    const void* k_anchors,
-    const void* v_anchors,
-    const float* alpha_anchors,
-    const float* beta_anchors,
-    void* state_out_f16,
-    int n_anchors,
-    int nh_v,
-    int nh_k,
-    int dk,
-    int dv,
-    es_stream_t stream);
-
-int es_gdn_unwrite_track_delta_f16(
-    void* u_buf_f32,
-    const void* k_f16,
-    float alpha,
-    float beta,
-    int nh_v,
-    int nh_k,
-    int dk,
-    int rank,
-    es_stream_t stream);
-
-int es_gdn_unwrite_apply_f16(
-    void* state_f16,
-    const void* u_buf_f32,
-    const void* v_buf_f32,
-    int nh_v,
-    int dk,
-    int dv,
-    int rank,
-    es_stream_t stream);
-
-}  // extern "C"
-
 
 namespace {
 
@@ -1309,6 +1271,8 @@ void run_gdn_v2_law33_sabotage_and_roofline(int& fails) {
                            "GDN v2 48-head FP32-state step R/W", fails);
 }
 
+#include "test_gdn_v2_replay_unwrite_bounds.cuh"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1324,6 +1288,7 @@ int main(int argc, char** argv) {
     run_gdn_staged_verify_commit(args, fails);
     run_gdn_suffix_replay_tests(args, fails);
     run_gdn_unwrite_tests(args, fails);
+    run_gdn_stability_and_bounds_tests(fails);
     run_gdn_v2_law33_sabotage_and_roofline(fails);
 
     std::printf("=== Summary: %d failed ===\n", fails);

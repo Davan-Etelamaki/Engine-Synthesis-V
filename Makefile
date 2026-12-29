@@ -490,28 +490,33 @@ _es_stamp_init := $(shell mkdir -p "$(OBJ_DIR)" "$(CPU_AVX2_DIR)" "$(CPU_SCALAR_
 # invoke nvcc directly here (ccache remains active for host C/C++ rules).
 $(OBJ_DIR)/%.o: kernels/cuda/%.cu $(CUDA_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	@ptxtmp="$(@:.o=.ptxas).tmp.$$$$"; wtmp="$(@:.o=.compile_ms).tmp.$$$$"; trap 'rm -f "$$ptxtmp" "$$wtmp"' EXIT; \
+	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; ptxtmp="$(@:.o=.ptxas).tmp.$$$$"; wtmp="$(@:.o=.compile_ms).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp" "$$ptxtmp" "$$wtmp"' EXIT; \
 	t0=$$(date +%s%3N); \
-	rc=0; $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -MD -MP -MF $(@:.o=.d) -c $< -o $@ > "$$ptxtmp" 2>&1 || rc=$$?; \
+	rc=0; $(NVCC) -O3 -std=c++20 --threads $(NVCC_THREADS) -Xcompiler -fPIC,-pipe $(CUDA_ARCH_DEFS) $(CUDA_DEBUG_STRIP_FLAG) $(CUDA_EXTRA_FLAGS) $(CUDA_PTXAS_FLAGS) $(CUDA_GENCODE) -I kernels/include -I kernels/cuda -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" > "$$ptxtmp" 2>&1 || rc=$$?; \
 	t1=$$(date +%s%3N); \
 	cat "$$ptxtmp"; \
 	if [ "$$rc" -eq 0 ]; then \
-		mv -Tf "$$ptxtmp" "$(@:.o=.ptxas)"; \
-		printf '%s\t%d\n' "$<" "$$((t1 - t0))" > "$$wtmp" && mv -Tf "$$wtmp" "$(@:.o=.compile_ms)"; \
+		mv -Tf "$$objtmp" "$@" && \
+		mv -Tf "$$dtmp" "$(@:.o=.d)" && \
+		mv -Tf "$$ptxtmp" "$(@:.o=.ptxas)" && \
+		printf '%s\t%d\n' "$<" "$$((t1 - t0))" > "$$wtmp" && mv -Tf "$$wtmp" "$(@:.o=.compile_ms)" || rc=$$?; \
 	fi; \
 	exit "$$rc"
 
 $(OBJ_DIR)/%.o: kernels/cuda/%.c $(C_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda -MD -MP -MF $(@:.o=.d) -c $< -o $@
+	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp"' EXIT; \
+	$(CCACHE) $(CC) $(CFLAGS) -fPIC -I kernels/include -I kernels/cuda -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
 
 $(CPU_AVX2_DIR)/%.o: kernels/cpu/%.c $(CPU_AVX2_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF $(@:.o=.d) -c $< -o $@
+	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp"' EXIT; \
+	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_AVX2_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
 
 $(CPU_SCALAR_DIR)/%.o: kernels/cpu/%.c $(CPU_SCALAR_FLAGS_STAMP)
 	@mkdir -p $(dir $@) $(TMPDIR) $(CCACHE_TEMPDIR)
-	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF $(@:.o=.d) -c $< -o $@
+	@objtmp="$@.tmp.$$$$"; dtmp="$(@:.o=.d).tmp.$$$$"; trap 'rm -f "$$objtmp" "$$dtmp"' EXIT; \
+	$(CCACHE) $(CC) $(CFLAGS) -fPIC $(CPU_SCALAR_ISA_FLAGS) -I kernels/include -I kernels/cpu -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
 
 build-cpu-isa: $(CPU_SCALAR_OBJS) $(if $(filter x86_64,$(HOST_ARCH)),$(CPU_AVX2_OBJS),)
 	@if [ "$(HOST_ARCH)" = "x86_64" ]; then \

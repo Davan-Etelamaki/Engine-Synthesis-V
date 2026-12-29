@@ -198,3 +198,20 @@ fn test_runtime_arenas_buffers_mtp_and_state_dry_run_coverage() {
 	lin := wl.load_linear_first(mut sl, []string{})
 	assert lin.w == unsafe { nil }
 }
+
+fn test_two_pass_vram_arena_measure_aligned_pass_guard() {
+	mut arena := new_two_pass_vram_arena()
+	off := arena.measure_aligned('slice0', 128, 256) or { panic(err) }
+	assert off == 0
+	total := arena.finalize_measure() or { panic(err) }
+	assert total == 256
+	// Switch into .bind pass so measure_aligned must fail closed.
+	mut backing := []u8{len: int(total)}
+	arena.begin_bind(backing.data) or { panic(err) }
+	if _ := arena.measure_aligned('slice_bad', 128, 256) {
+		assert false, 'measure_aligned must fail outside .measure pass'
+	}
+	arena.begin_measure()
+	off2 := arena.measure_aligned('slice1', 64, 64) or { panic(err) }
+	assert off2 == 0
+}

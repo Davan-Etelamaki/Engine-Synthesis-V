@@ -92,4 +92,19 @@ fn test_qwen4_exp_accessors_build_fail_closed_and_observer() {
 	obs.add_bucket(.ple, 123)
 	bd := obs.stage_breakdown()
 	assert bd.ple_ms >= 0.0
+
+	// Hybrid model with num_experts=0 still enables has_moe (!is_dense_attn branch).
+	hybrid_man := loader_manifest.ModelManifest{
+		cfg: loader_manifest.ModelConfig{
+			model_type:             'qwen4_exp'
+			num_hidden_layers:      2
+			num_experts:            0
+			linear_num_value_heads: 4
+			hidden_size:            64
+		}
+	}
+	built := build_qwen4_exp_with_env(config.RuntimeConfig{}, hybrid_man, 24.0, infra.Qwen4EnvConfig{},
+		infra.NemoChonkEnvConfig{}) or { panic(err) }
+	assert built.layers.len == 2
+	assert built.layers[0].has_moe
 }

@@ -609,10 +609,10 @@ void proof_moe_spec_budget_monotonicity(const TestArgs& args, int& fails) {
             us_out = timer.measure_us([&]() {
                 CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
-                ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, B, nullptr));
+                ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, B, rows, nullptr));
             }, args.warmup, args.iters);
         } else {
-            ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, B, nullptr));
+            ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, B, rows, nullptr));
             CUDA_CHECK(cudaDeviceSynchronize());
         }
 

@@ -615,6 +615,13 @@ pub fn (mut m Qwen4Arenas) reallocate_kv_gdn_arenas(new_max_batch int, new_max_s
 			m.gdn_bufs.deltalog_conv_ring = unsafe { nil }
 			m.gdn_bufs.d_log_len = unsafe { nil }
 		}
+		if m.gdn_bufs.d_sr_k != unsafe { nil } || m.gdn_bufs.d_sr_v != unsafe { nil }
+			|| m.gdn_bufs.d_sr_alpha != unsafe { nil } || m.gdn_bufs.d_sr_beta != unsafe { nil } {
+			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
+		}
+		m.free_suffix_replay_buffers()
+		m.gdn_bufs.sr_slot_anchors = []int{len: new_max_batch, init: 0}
 		m.gdn_bufs.host_log_len = []int{len: new_max_batch, init: 0}
 		m.gdn_bufs.deltalog_verify_active = false
 		m.gdn_bufs.proj_keep_active = false

@@ -1,3 +1,4 @@
+#include "es_kernels/moe.h"
 #include "moe_runtime_internal.cuh"
 #include "common/es_stream_scratch.cuh"
 #include <atomic>

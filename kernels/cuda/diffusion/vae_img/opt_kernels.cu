@@ -21,6 +21,12 @@ using es_diff_internal::grid_for_elems;
 constexpr int32_t kFunCtrlLatCh = 64;
 constexpr int32_t kFunCtrlOutCh = 129;
 constexpr int32_t kTaylorMaxOrder = 4;
+__device__ constexpr double kTaylorInvFact[kTaylorMaxOrder + 1] = {
+    1.0, 1.0, 0.5, 1.0 / 6.0, 1.0 / 24.0
+};
+__device__ constexpr double kTaylorFact[kTaylorMaxOrder + 1] = {
+    1.0, 1.0, 2.0, 6.0, 24.0
+};
 constexpr double kCfgZeroStarEps = 1e-8;
 
 inline bool range_overflow(const void* ptr, size_t bytes) {
@@ -206,13 +212,19 @@ __global__ __launch_bounds__(256) void pack_control_129_bf16_kernel(
 // ============================================================================
 
 // Unrolled register-only TaylorSeer update matching FeatureForecastCache (no local arrays).
+// All 1/(j*h) and 1/m! reciprocals are precomputed on host / compile-time to eliminate
+// per-element FP64 divisions on sm_89/sm_120a (1:64 FP64 ALU ratio).
 template <int ORDER>
 __device__ __forceinline__ void taylor_record_elem(
     const float* __restrict__ curr,
     float* __restrict__ ring,
     int64_t i,
     int64_t n,
-    double h)
+    double h,
+    double inv_jh1,
+    double inv_jh2,
+    double inv_jh3,
+    double inv_jh4)
 {
     const float qnan_f = __int_as_float(0x7FC00000);
     const float y0_f = curr[i];
@@ -244,20 +256,25 @@ __device__ __forceinline__ void taylor_record_elem(
         return;
     }
 
-    // Reconstruct y_j = P_old(-(j-1)*h) for j = 1..ORDER, with y_0 = curr[i].
+    // Scale derivatives once by compile-time 1/m! and evaluate P_old(-(j-1)*h) via Horner.
+    double d_scaled[ORDER + 1];
+    d_scaled[0] = d_old[0];
+    #pragma unroll
+    for (int m = 1; m <= ORDER; ++m) {
+        d_scaled[m] = d_old[m] * kTaylorInvFact[m];
+    }
+
+    // Reconstruct y_j = P_old(-(j-1)*h) for j = 1..ORDER, with y_0 = curr[i] and y_1 = P_old(0).
     double tbl[ORDER + 1];
     tbl[0] = static_cast<double>(y0_f);
+    tbl[1] = d_old[0];
     #pragma unroll
-    for (int j = 1; j <= ORDER; ++j) {
+    for (int j = 2; j <= ORDER; ++j) {
         const double u = -static_cast<double>(j - 1) * h;
-        double acc = d_old[0];
-        double pow_u = 1.0;
-        double fact = 1.0;
+        double acc = d_scaled[ORDER];
         #pragma unroll
-        for (int m = 1; m <= ORDER; ++m) {
-            pow_u *= u;
-            fact *= static_cast<double>(m);
-            acc += (d_old[m] / fact) * pow_u;
+        for (int m = ORDER - 1; m >= 0; --m) {
+            acc = fma(acc, u, d_scaled[m]);
         }
         tbl[j] = acc;
         if (!isfinite(acc)) bad = true;
@@ -268,11 +285,13 @@ __device__ __forceinline__ void taylor_record_elem(
     newton_a[0] = tbl[0];
     #pragma unroll
     for (int j = 1; j <= ORDER; ++j) {
-        const double denom = static_cast<double>(j) * h;
+        const double inv_denom = (j == 1) ? inv_jh1 :
+                                 (j == 2) ? inv_jh2 :
+                                 (j == 3) ? inv_jh3 : inv_jh4;
         #pragma unroll
         for (int k = 0; k <= ORDER; ++k) {
             if (k < ORDER + 1 - j) {
-                const double val = (tbl[k] - tbl[k + 1]) / denom;
+                const double val = (tbl[k] - tbl[k + 1]) * inv_denom;
                 tbl[k] = val;
                 if (!isfinite(val)) bad = true;
             }
@@ -293,17 +312,15 @@ __device__ __forceinline__ void taylor_record_elem(
         const double dk = static_cast<double>(k) * h;
         #pragma unroll
         for (int m = ORDER; m >= 1; --m) {
-            power_c[m] = power_c[m - 1] + dk * power_c[m];
+            power_c[m] = fma(dk, power_c[m], power_c[m - 1]);
         }
-        power_c[0] = newton_a[k] + dk * power_c[0];
+        power_c[0] = fma(dk, power_c[0], newton_a[k]);
     }
 
-    double fact = 1.0;
     float out_f[ORDER + 1];
     #pragma unroll
     for (int m = 0; m <= ORDER; ++m) {
-        if (m > 0) fact *= static_cast<double>(m);
-        const double deriv = power_c[m] * fact;
+        const double deriv = power_c[m] * kTaylorFact[m];
         if (!isfinite(deriv)) bad = true;
         const float df = static_cast<float>(deriv);
         if (!isfinite(df)) bad = true;
@@ -328,12 +345,16 @@ __global__ __launch_bounds__(256) void taylorseer_record_f32_kernel(
     const float* __restrict__ curr,
     float* __restrict__ ring,
     int64_t n,
-    double h)
+    double h,
+    double inv_jh1,
+    double inv_jh2,
+    double inv_jh3,
+    double inv_jh4)
 {
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        taylor_record_elem<ORDER>(curr, ring, i, n, h);
+        taylor_record_elem<ORDER>(curr, ring, i, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4);
     }
 }
 
@@ -342,25 +363,37 @@ __global__ __launch_bounds__(256) void taylorseer_forecast_f32_kernel(
     const float* __restrict__ ring,
     float* __restrict__ out,
     int64_t n,
-    double delta)
+    double c1,
+    double c2,
+    double c3,
+    double c4)
 {
     const float qnan_f = __int_as_float(0x7FC00000);
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < n; i += stride) {
-        double acc = 0.0;
-        double pow_d = 1.0;
-        double fact = 1.0;
-        bool bad = false;
-        #pragma unroll
-        for (int k = 0; k <= ORDER; ++k) {
-            const float dv = ring[static_cast<int64_t>(k) * n + i];
-            if (!isfinite(dv)) bad = true;
-            if (k > 0) {
-                pow_d *= delta;
-                fact *= static_cast<double>(k);
-            }
-            acc += (static_cast<double>(dv) / fact) * pow_d;
+        const float dv0 = ring[i];
+        bool bad = !isfinite(dv0);
+        double acc = static_cast<double>(dv0);
+        if constexpr (ORDER >= 1) {
+            const float dv1 = ring[n + i];
+            if (!isfinite(dv1)) bad = true;
+            acc = fma(static_cast<double>(dv1), c1, acc);
+        }
+        if constexpr (ORDER >= 2) {
+            const float dv2 = ring[2 * n + i];
+            if (!isfinite(dv2)) bad = true;
+            acc = fma(static_cast<double>(dv2), c2, acc);
+        }
+        if constexpr (ORDER >= 3) {
+            const float dv3 = ring[3 * n + i];
+            if (!isfinite(dv3)) bad = true;
+            acc = fma(static_cast<double>(dv3), c3, acc);
+        }
+        if constexpr (ORDER >= 4) {
+            const float dv4 = ring[4 * n + i];
+            if (!isfinite(dv4)) bad = true;
+            acc = fma(static_cast<double>(dv4), c4, acc);
         }
         const float res = static_cast<float>(acc);
         out[i] = (!bad && isfinite(acc) && isfinite(res)) ? res : qnan_f;
@@ -517,12 +550,21 @@ __global__ __launch_bounds__(512) void cfg_zero_star_single_cta_kernel(
     const double tot_dot = block_sum_f64(s_dot, sh_dot);
     const double tot_nsq = block_sum_f64(s_nsq, sh_nsq);
 
-    const bool bad = (any_nonfin != 0) || !isfinite(tot_dot) || !isfinite(tot_nsq);
-    double s_star = 0.0;
-    if (!bad && tot_nsq != 0.0) {
-        s_star = tot_dot / (tot_nsq + kCfgZeroStarEps);
+    // Compute the FP64 division once per CTA instead of across all 512 threads.
+    __shared__ double sh_s_star;
+    __shared__ int sh_bad_s;
+    if (threadIdx.x == 0) {
+        const bool bad = (any_nonfin != 0) || !isfinite(tot_dot) || !isfinite(tot_nsq);
+        double s_val = 0.0;
+        if (!bad && tot_nsq != 0.0) {
+            s_val = tot_dot / (tot_nsq + kCfgZeroStarEps);
+        }
+        sh_s_star = s_val;
+        sh_bad_s = (bad || !isfinite(s_val)) ? 1 : 0;
     }
-    const bool bad_s = bad || !isfinite(s_star);
+    __syncthreads();
+    const double s_star = sh_s_star;
+    const bool bad_s = (sh_bad_s != 0);
     const double w = static_cast<double>(cfg_scale);
     const float qnan_f = __int_as_float(0x7FC00000);
 
@@ -591,14 +633,23 @@ __global__ __launch_bounds__(256) void cfg_zero_star_combine_kernel(
     float cfg_scale,
     int64_t n)
 {
-    const double tot_dot = d_tmp_pair[0];
-    const double tot_nsq = d_tmp_pair[1];
-    const bool bad = !isfinite(tot_dot) || !isfinite(tot_nsq);
-    double s_star = 0.0;
-    if (!bad && tot_nsq != 0.0) {
-        s_star = tot_dot / (tot_nsq + kCfgZeroStarEps);
+    // Load reduction pair and execute the single FP64 division once per CTA.
+    __shared__ double sh_s_star;
+    __shared__ int sh_bad_s;
+    if (threadIdx.x == 0) {
+        const double tot_dot = d_tmp_pair[0];
+        const double tot_nsq = d_tmp_pair[1];
+        const bool bad = !isfinite(tot_dot) || !isfinite(tot_nsq);
+        double s_val = 0.0;
+        if (!bad && tot_nsq != 0.0) {
+            s_val = tot_dot / (tot_nsq + kCfgZeroStarEps);
+        }
+        sh_s_star = s_val;
+        sh_bad_s = (bad || !isfinite(s_val)) ? 1 : 0;
     }
-    const bool bad_s = bad || !isfinite(s_star);
+    __syncthreads();
+    const double s_star = sh_s_star;
+    const bool bad_s = (sh_bad_s != 0);
     const double w = static_cast<double>(cfg_scale);
     const float qnan_f = __int_as_float(0x7FC00000);
 
@@ -774,13 +825,17 @@ extern "C" es_status_t es_diff_taylorseer_record_f32(
 
     const int blocks = grid_for_elems(n, 256);
     const double h = static_cast<double>(step_gap);
+    const double inv_jh1 = 1.0 / h;
+    const double inv_jh2 = 1.0 / (2.0 * h);
+    const double inv_jh3 = 1.0 / (3.0 * h);
+    const double inv_jh4 = 1.0 / (4.0 * h);
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     switch (order) {
-        case 0: taylorseer_record_f32_kernel<0><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h); break;
-        case 1: taylorseer_record_f32_kernel<1><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h); break;
-        case 2: taylorseer_record_f32_kernel<2><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h); break;
-        case 3: taylorseer_record_f32_kernel<3><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h); break;
-        case 4: taylorseer_record_f32_kernel<4><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h); break;
+        case 0: taylorseer_record_f32_kernel<0><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4); break;
+        case 1: taylorseer_record_f32_kernel<1><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4); break;
+        case 2: taylorseer_record_f32_kernel<2><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4); break;
+        case 3: taylorseer_record_f32_kernel<3><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4); break;
+        case 4: taylorseer_record_f32_kernel<4><<<blocks, 256, 0, s>>>(curr, ring_buf, n, h, inv_jh1, inv_jh2, inv_jh3, inv_jh4); break;
         default: return ES_ERR_INVALID_ARG;
     }
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
@@ -811,15 +866,22 @@ extern "C" es_status_t es_diff_taylorseer_forecast_f32(
     }
 
     const int blocks = grid_for_elems(n, 256);
-    const double delta = static_cast<double>(delta_steps);
+    const double d1 = static_cast<double>(delta_steps);
+    const double d2 = d1 * d1;
+    const double d3 = d2 * d1;
+    const double d4 = d2 * d2;
+    const double c1 = d1;
+    const double c2 = d2 * 0.5;
+    const double c3 = d3 / 6.0;
+    const double c4 = d4 / 24.0;
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     const int eff = (delta_steps == 0) ? 0 : valid_order;
     switch (eff) {
-        case 0: taylorseer_forecast_f32_kernel<0><<<blocks, 256, 0, s>>>(ring_buf, out, n, delta); break;
-        case 1: taylorseer_forecast_f32_kernel<1><<<blocks, 256, 0, s>>>(ring_buf, out, n, delta); break;
-        case 2: taylorseer_forecast_f32_kernel<2><<<blocks, 256, 0, s>>>(ring_buf, out, n, delta); break;
-        case 3: taylorseer_forecast_f32_kernel<3><<<blocks, 256, 0, s>>>(ring_buf, out, n, delta); break;
-        case 4: taylorseer_forecast_f32_kernel<4><<<blocks, 256, 0, s>>>(ring_buf, out, n, delta); break;
+        case 0: taylorseer_forecast_f32_kernel<0><<<blocks, 256, 0, s>>>(ring_buf, out, n, c1, c2, c3, c4); break;
+        case 1: taylorseer_forecast_f32_kernel<1><<<blocks, 256, 0, s>>>(ring_buf, out, n, c1, c2, c3, c4); break;
+        case 2: taylorseer_forecast_f32_kernel<2><<<blocks, 256, 0, s>>>(ring_buf, out, n, c1, c2, c3, c4); break;
+        case 3: taylorseer_forecast_f32_kernel<3><<<blocks, 256, 0, s>>>(ring_buf, out, n, c1, c2, c3, c4); break;
+        case 4: taylorseer_forecast_f32_kernel<4><<<blocks, 256, 0, s>>>(ring_buf, out, n, c1, c2, c3, c4); break;
         default: return ES_ERR_INVALID_ARG;
     }
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;

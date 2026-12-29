@@ -861,6 +861,63 @@ fn multi_unpatchify_f32_via_bf16(d_tok_f32 voidptr, d_nchw_f32 voidptr, d_tmp_a_
 		'${label}.cast_out')!
 }
 
+// is_stochastic_sampler returns true for samplers injecting fresh noise per step (eta > 0).
+fn is_stochastic_sampler(sampler core.SamplerKind) bool {
+	return sampler in [.euler_a, .dpmpp_2m_sde]
+}
+
+// resolve_taylorseer_cache_mode auto-disables TaylorSeer on stochastic (SDE) samplers.
+fn resolve_taylorseer_cache_mode(mode core.StepCacheMode, sampler core.SamplerKind) core.StepCacheMode {
+	if mode == .taylorseer && is_stochastic_sampler(sampler) {
+		return .none
+	}
+	return mode
+}
+
+// heun_should_skip_corrector skips Heun's second evaluation when sigma_next <= 0 or on a Taylor cache hit.
+fn heun_should_skip_corrector(reused_cache bool, cache_mode core.StepCacheMode, sigma_next f64) bool {
+	return sigma_next <= 0.0 || (reused_cache && cache_mode == .taylorseer)
+}
+
+// TaylorSeerCondSnapshot tracks step-level conditioning invariants whose transitions
+// require flushing cached TaylorSeer derivative slots.
+struct TaylorSeerCondSnapshot {
+mut:
+	initialized bool
+	prompt      string
+	fun_sig     string
+	mask_phase  int
+	cfg_scale   f32
+	interval    int
+}
+
+// taylorseer_cond_changed reports whether any conditioning invariant shifted since prev.
+fn taylorseer_cond_changed(prev &TaylorSeerCondSnapshot, cur &TaylorSeerCondSnapshot) bool {
+	if !prev.initialized {
+		return false
+	}
+	if cur.prompt != prev.prompt || cur.fun_sig != prev.fun_sig
+		|| cur.mask_phase != prev.mask_phase || cur.interval != prev.interval {
+		return true
+	}
+	return !core.is_finite_f32(prev.cfg_scale) || !core.is_finite_f32(cur.cfg_scale)
+		|| math.abs(f64(cur.cfg_scale - prev.cfg_scale)) > 1e-4
+}
+
+// taylorseer_is_gap_change reports whether the keyframe spacing changed relative to last_gap.
+fn taylorseer_is_gap_change(last_gap int, last_kf int, step_idx int) bool {
+	return last_gap > 0 && last_kf >= 0 && (step_idx - last_kf) != last_gap
+}
+
+// taylorseer_flush_ring_gpu zeroes all derivative slots (1..max_order) in the ring buffer.
+fn taylorseer_flush_ring_gpu(d_ring voidptr, max_order int, lat_bytes u64, stream cuda.Stream, label string) ! {
+	if d_ring != unsafe { nil } && max_order >= 1 {
+		hi_bytes := core.checked_mul_u64(u64(max_order), lat_bytes)!
+		gpu_sd_flux.d2_check_rc(cuda.memset_async(gpu_weights.gpu_ptr_add(d_ring, lat_bytes), 0,
+			hi_bytes, stream), label)!
+	}
+}
+
 // taylorseer_next_record_params computes (rec_order, step_gap, next_last_gap)
 // for a keyframe recorded on the device TaylorSeer derivative ring buffer.
 fn taylorseer_next_record_params(valid_order int, last_kf int, last_gap int, max_order int, step_idx int) !(int, int, int) {
@@ -874,8 +931,9 @@ fn taylorseer_next_record_params(valid_order int, last_kf int, last_gap int, max
 	if gap <= 0 {
 		return error('taylorseer: non-increasing keyframe step ${step_idx} <= ${last_kf}')
 	}
-	if last_gap > 0 && gap != last_gap {
-		return 1, gap, gap
+	if taylorseer_is_gap_change(last_gap, last_kf, step_idx) {
+		// Flush back to order 0 on gap change so slot 1..max_order are never left stale.
+		return 0, 1, 0
 	}
 	next_ord := if valid_order + 1 < max_order { valid_order + 1 } else { max_order }
 	return next_ord, gap, gap
@@ -886,30 +944,32 @@ fn taylorseer_next_record_params(valid_order int, last_kf int, last_gap int, max
 // helpers shared with Qwen-Image.
 pub struct MultiStepCacheTracker {
 pub mut:
-	mode             core.StepCacheMode = .none
-	cache_interval   int           = 2
-	total_steps      int           = 1
-	tea_cfg          diff_guidance.ResidualCacheConfig
-	tea_state        diff_guidance.ResidualCacheState
-	fb_cfg           diff_guidance.FirstBlockCacheConfig
-	fb_state         diff_guidance.FirstBlockCacheState
-	taylor_order     int
-	taylor_valid_ord int = -1
-	taylor_last_kf   int = -1
-	taylor_last_gap  int
-	taylor_elems     int
-	taylor_ring      voidptr
-	deep_cfg         diff_guidance.SkipBranchCacheConfig
-	deep_state       diff_guidance.SkipBranchCacheState
+	mode                 core.StepCacheMode = .none
+	cache_interval       int                = 2
+	total_steps          int                = 1
+	tea_cfg              diff_guidance.ResidualCacheConfig
+	tea_state            diff_guidance.ResidualCacheState
+	fb_cfg               diff_guidance.FirstBlockCacheConfig
+	fb_state             diff_guidance.FirstBlockCacheState
+	taylor_order         int
+	taylor_valid_ord     int = -1
+	taylor_last_kf       int = -1
+	taylor_last_gap      int
+	taylor_prev_interval int
+	taylor_elems         int
+	taylor_ring          voidptr
+	deep_cfg             diff_guidance.SkipBranchCacheConfig
+	deep_state           diff_guidance.SkipBranchCacheState
 }
 
 pub fn (mut tr MultiStepCacheTracker) free_gpu(stream cuda.Stream) {
 	if tr.taylor_ring != unsafe { nil } {
-		if stream != unsafe { nil } {
-			core.sync_stream_log(stream, 'MultiStepCacheTracker.free')
-		}
+		core.sync_stream_log(stream, 'MultiStepCacheTracker.free')
 		cuda.free_device(tr.taylor_ring)
 		tr.taylor_ring = unsafe { nil }
+		tr.taylor_valid_ord = -1
+		tr.taylor_last_kf = -1
+		tr.taylor_last_gap = 0
 	}
 }
 
@@ -945,6 +1005,7 @@ pub fn new_multi_step_cache_tracker(plan &core.WorkflowPlan, total_steps int, fe
 		})!
 		tr.taylor_order = order
 		tr.taylor_elems = feature_dim
+		tr.taylor_prev_interval = interval
 	} else if plan.cache_mode == .deepcache {
 		tr.deep_state = diff_guidance.new_skip_branch_cache_state(&tr.deep_cfg)!
 	}
@@ -1006,6 +1067,14 @@ fn (mut tr MultiStepCacheTracker) try_reuse_gpu(step_idx int, d_cur_lat voidptr,
 			}
 		}
 		.taylorseer {
+			if tr.taylor_prev_interval != tr.cache_interval {
+				taylorseer_flush_ring_gpu(tr.taylor_ring, tr.taylor_order, lat_bytes, stream,
+					'multi.taylor.flush_interval')!
+				tr.taylor_valid_ord = -1
+				tr.taylor_last_kf = -1
+				tr.taylor_last_gap = 0
+				tr.taylor_prev_interval = tr.cache_interval
+			}
 			is_kf := step_idx == 0 || step_idx == tr.total_steps - 1
 				|| (step_idx % tr.cache_interval == 0)
 			if !is_kf && tr.taylor_valid_ord >= 0 && tr.taylor_ring != unsafe { nil } {
@@ -1060,17 +1129,17 @@ fn (mut tr MultiStepCacheTracker) store_gpu(step_idx int, d_cur_lat voidptr, d_c
 				gpu_sd_flux.d2_check_rc(cuda.memset_async(tr.taylor_ring, 0, ring_bytes, stream),
 					'multi.taylor.zero')!
 			}
+			prev_last_kf := tr.taylor_last_kf
+			prev_last_gap := tr.taylor_last_gap
 			rec_order, gap, next_last_gap := taylorseer_next_record_params(tr.taylor_valid_ord,
-				tr.taylor_last_kf, tr.taylor_last_gap, tr.taylor_order, step_idx)!
+				prev_last_kf, prev_last_gap, tr.taylor_order, step_idx)!
+			if taylorseer_is_gap_change(prev_last_gap, prev_last_kf, step_idx) {
+				taylorseer_flush_ring_gpu(tr.taylor_ring, tr.taylor_order, lat_bytes, stream,
+					'multi.taylor.reset_gap')!
+			}
 			gpu_sd_flux.d2_check_rc(cuda.diff_taylorseer_record_f32(unsafe { &f32(d_cfg) },
 				unsafe { &f32(tr.taylor_ring) }, i32(rec_order), i32(gap), n64, stream),
 				'multi.taylor.record')!
-			if tr.taylor_last_gap > 0 && gap != tr.taylor_last_gap && tr.taylor_order >= 2 {
-				off_bytes := core.checked_mul_u64(u64(2), lat_bytes)!
-				hi_bytes := core.checked_mul_u64(u64(tr.taylor_order - 1), lat_bytes)!
-				gpu_sd_flux.d2_check_rc(cuda.memset_async(gpu_weights.gpu_ptr_add(tr.taylor_ring, off_bytes), 0,
-					hi_bytes, stream), 'multi.taylor.reset_hi')!
-			}
 			tr.taylor_valid_ord = rec_order
 			tr.taylor_last_kf = step_idx
 			tr.taylor_last_gap = next_last_gap

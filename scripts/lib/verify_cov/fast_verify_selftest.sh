@@ -196,27 +196,27 @@ EOF
     chmod +x "${mock_nogpu}/nvidia-smi" "${mock_gpu}/nvidia-smi" "${mock_fastv}/nvidia-smi" "${mock_fastv}/v"
     init_fixture "${req_dir}"
     init_required_stage_mocks "${req_dir}"
-    mkdir -p "${req_dir}/src/diffusion" "${req_dir}/src/server" "${req_dir}/src/integration"
+    mkdir -p "${req_dir}/src/diffusion/engine" "${req_dir}/src/diffusion/gpu_pipeline" "${req_dir}/src/diffusion/gpu_sd_flux" "${req_dir}/src/integration"
     for req_t in \
-        "src/diffusion/controlnet_test.v" \
-        "src/diffusion/engine_assets_test.v" \
-        "src/diffusion/engine_test.v" \
-        "src/diffusion/gpu_pipeline_multi_test.v" \
-        "src/diffusion/gpu_pipeline_qwen_gpu_test.v" \
-        "src/diffusion/gpu_pipeline_qwen_test.v" \
-        "src/diffusion/gpu_pipeline_sd15_gpu_test.v" \
-        "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v" \
-        "src/diffusion/preproc_openpose_seg_test.v" \
-        "src/diffusion/unet_upsample_align_test.v" \
-        "src/server/image_edit_smart_test.v" \
-        "src/server/image_prompt_assist_compose_test.v" \
-        "src/server/image_prompt_assist_layers_test.v" \
-        "src/server/image_prompt_assist_test.v" \
+        "src/diffusion/engine/controlnet_test.v" \
+        "src/diffusion/engine/engine_assets_test.v" \
+        "src/diffusion/engine/engine_test.v" \
+        "src/diffusion/engine/gpu_pipeline_multi_test.v" \
+        "src/diffusion/gpu_pipeline/gpu_pipeline_qwen_gpu_test.v" \
+        "src/diffusion/engine/gpu_pipeline_qwen_test.v" \
+        "src/diffusion/gpu_pipeline/gpu_pipeline_sd15_gpu_test.v" \
+        "src/diffusion/gpu_pipeline/gpu_pipeline_sd_fast_gpu_test.v" \
+        "src/diffusion/engine/preproc_openpose_seg_test.v" \
+        "src/diffusion/gpu_sd_flux/unet_upsample_align_test.v" \
+        "src/integration/image_edit_smart_test.v" \
+        "src/integration/image_prompt_assist_compose_test.v" \
+        "src/integration/image_prompt_assist_layers_test.v" \
+        "src/integration/image_prompt_assist_test.v" \
         "src/integration/image_prompt_assist_wire_contract_test.v" \
-        "src/server/image_routes_test.v"; do
+        "src/integration/image_routes_test.v"; do
         printf 'fn test_req_ok() {\n    assert 2 + 2 == 4\n}\n' > "${req_dir}/${req_t}"
     done
-    git -C "${req_dir}" add src/diffusion src/server src/integration
+    git -C "${req_dir}" add src/diffusion src/integration
     git -C "${req_dir}" commit -q -m "add required diffusion and server tests"
     if ! req_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --self-test-fixture --repo "${req_dir}" --changed --max-sec 30 2>&1)"; then
         echo "SELF-TEST FAIL: required-test --changed fixture failed:" >&2
@@ -229,22 +229,22 @@ EOF
         return 1
     fi
     for tok in \
-        "PASS \[test\] src/diffusion/controlnet_test.v" \
-        "PASS \[test\] src/diffusion/engine_assets_test.v" \
-        "PASS \[test\] src/diffusion/engine_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_multi_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_qwen_gpu_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_qwen_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_sd15_gpu_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_sd_fast_gpu_test.v" \
-        "PASS \[test\] src/diffusion/preproc_openpose_seg_test.v" \
-        "PASS \[test\] src/diffusion/unet_upsample_align_test.v" \
-        "PASS \[test\] src/server/image_edit_smart_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_compose_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_layers_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_test.v" \
+        "PASS \[test\] src/diffusion/engine/controlnet_test.v" \
+        "PASS \[test\] src/diffusion/engine/engine_assets_test.v" \
+        "PASS \[test\] src/diffusion/engine/engine_test.v" \
+        "PASS \[test\] src/diffusion/engine/gpu_pipeline_multi_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_qwen_gpu_test.v" \
+        "PASS \[test\] src/diffusion/engine/gpu_pipeline_qwen_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_sd15_gpu_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_sd_fast_gpu_test.v" \
+        "PASS \[test\] src/diffusion/engine/preproc_openpose_seg_test.v" \
+        "PASS \[test\] src/diffusion/gpu_sd_flux/unet_upsample_align_test.v" \
+        "PASS \[test\] src/integration/image_edit_smart_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_compose_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_layers_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_test.v" \
         "PASS \[test\] src/integration/image_prompt_assist_wire_contract_test.v" \
-        "PASS \[test\] src/server/image_routes_test.v" \
+        "PASS \[test\] src/integration/image_routes_test.v" \
         "files=16" \
         "VERDICT: GREEN"; do
         if ! _fv_text_matches_re "${req_out}" "${tok}" || ! _fv_text_matches_re "${req_all_out}" "${tok}"; then
@@ -264,22 +264,22 @@ EOF
         return 1
     fi
     for tok in \
-        "PASS \[test\] src/diffusion/controlnet_test.v" \
-        "PASS \[test\] src/diffusion/engine_assets_test.v" \
-        "PASS \[test\] src/diffusion/engine_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_multi_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_qwen_gpu_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_qwen_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_sd15_gpu_test.v" \
-        "PASS \[test\] src/diffusion/gpu_pipeline_sd_fast_gpu_test.v" \
-        "PASS \[test\] src/diffusion/preproc_openpose_seg_test.v" \
-        "PASS \[test\] src/diffusion/unet_upsample_align_test.v" \
-        "PASS \[test\] src/server/image_edit_smart_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_compose_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_layers_test.v" \
-        "PASS \[test\] src/server/image_prompt_assist_test.v" \
+        "PASS \[test\] src/diffusion/engine/controlnet_test.v" \
+        "PASS \[test\] src/diffusion/engine/engine_assets_test.v" \
+        "PASS \[test\] src/diffusion/engine/engine_test.v" \
+        "PASS \[test\] src/diffusion/engine/gpu_pipeline_multi_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_qwen_gpu_test.v" \
+        "PASS \[test\] src/diffusion/engine/gpu_pipeline_qwen_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_sd15_gpu_test.v" \
+        "PASS \[test\] src/diffusion/gpu_pipeline/gpu_pipeline_sd_fast_gpu_test.v" \
+        "PASS \[test\] src/diffusion/engine/preproc_openpose_seg_test.v" \
+        "PASS \[test\] src/diffusion/gpu_sd_flux/unet_upsample_align_test.v" \
+        "PASS \[test\] src/integration/image_edit_smart_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_compose_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_layers_test.v" \
+        "PASS \[test\] src/integration/image_prompt_assist_test.v" \
         "PASS \[test\] src/integration/image_prompt_assist_wire_contract_test.v" \
-        "PASS \[test\] src/server/image_routes_test.v" \
+        "PASS \[test\] src/integration/image_routes_test.v" \
         "PASS \[test\] src/unlisted_discovered_test.v" \
         "PASS \[test\] src/unlisted_discovered_gpu_test.v" \
         "files=18" \
@@ -522,7 +522,7 @@ EOF
     fi
     live_h="$(bash "${req_dir}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${req_dir}")"
     [[ "${vr_hash}" == "${live_h}" ]] || { echo "SELF-TEST FAIL: verify receipt hash mismatch" >&2; return 1; }
-    printf '\n// 1-byte tamper\n' >> "${req_dir}/src/diffusion/engine_test.v"
+    printf '\n// 1-byte tamper\n' >> "${req_dir}/src/diffusion/engine/engine_test.v"
     live_h="$(bash "${req_dir}/scripts/gates/release_integrity/review_receipt_gate.sh" --hash --repo "${req_dir}")"
     [[ "${vr_hash}" != "${live_h}" ]] || { echo "SELF-TEST FAIL: 1-byte edit did not invalidate verify receipt hash" >&2; return 1; }
     echo "SELF-TEST PASS [verify-receipt]: hash-bound receipt (mode=required, include_cuda=true, gpu_test_count>0, test_count=18, coverage+spills attested true with bound report sha256s) written on GREEN and invalidated by 1-byte edit"
@@ -531,12 +531,12 @@ EOF
     # An alternate/copied checkout with a deleted required test must fail RED.
     local alt_dir="${base_tmp}/alt_required_missing" alt_out="" alt_rc=0
     cp -r "${req_dir}" "${alt_dir}"
-    rm -f "${alt_dir}/.reviews/latest_verify_receipt.json" "${alt_dir}/src/diffusion/engine_test.v"
+    rm -f "${alt_dir}/.reviews/latest_verify_receipt.json" "${alt_dir}/src/diffusion/engine/engine_test.v"
     set +e
     alt_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${alt_dir}" --max-sec 30 2>&1)"
     alt_rc=$?
     set -e
-    if [[ "${alt_rc}" -eq 0 ]] || [[ "${alt_out}" != *"FAIL [required_tests] missing required test file: src/diffusion/engine_test.v"* ]] || [[ "${alt_out}" != *"VERDICT: RED"* ]] || [[ -f "${alt_dir}/.reviews/latest_verify_receipt.json" ]]; then
+    if [[ "${alt_rc}" -eq 0 ]] || [[ "${alt_out}" != *"FAIL [required_tests] missing required test file: src/diffusion/engine/engine_test.v"* ]] || [[ "${alt_out}" != *"VERDICT: RED"* ]] || [[ -f "${alt_dir}/.reviews/latest_verify_receipt.json" ]]; then
         echo "SELF-TEST FAIL: alternate repo with removed required test did not fail RED (rc=${alt_rc}):" >&2
         echo "${alt_out}" >&2
         return 1

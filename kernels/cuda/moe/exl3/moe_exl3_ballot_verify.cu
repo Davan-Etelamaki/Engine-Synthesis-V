@@ -1,3 +1,4 @@
+#include "es_kernels/moe.h"
 #include "moe/routing/moe_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include <atomic>

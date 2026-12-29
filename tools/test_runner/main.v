@@ -140,6 +140,10 @@ struct RunnerState {
 	no_pass_reads bool
 	obj_idx       ObjSymIndex
 	declared_es   map[string]bool
+	base_jobs     int
+	dyn_max_jobs  int
+	fv_work_tmp   string
+	fv_lane_pid   int
 mut:
 	q_mu             &sync.Mutex = sync.new_mutex()
 	out_mu           &sync.Mutex = sync.new_mutex()
@@ -379,6 +383,26 @@ fn (mut st RunnerState) run_worker(worker_id int) {
 			return
 		}
 		st.q_mu.lock()
+		if worker_id >= st.base_jobs {
+			for !st.failed && st.next_idx < st.jobs_list.len {
+				st.q_mu.unlock()
+				if st.is_failed() {
+					return
+				}
+				avail := dynamic_runner_jobs(st.base_jobs, st.dyn_max_jobs, st.fv_work_tmp,
+					st.fv_lane_pid)
+				if worker_id < avail {
+					st.q_mu.lock()
+					break
+				}
+				time.sleep(50 * time.millisecond)
+				st.q_mu.lock()
+			}
+			if st.failed || st.next_idx >= st.jobs_list.len {
+				st.q_mu.unlock()
+				return
+			}
+		}
 		mut idx := -1
 		mut from_deferred := false
 		if st.next_idx < st.jobs_list.len {
@@ -1228,6 +1252,26 @@ fn main() {
 	}
 	hash_ms := hash_sw.elapsed().milliseconds()
 
+	fv_work_tmp := os.getenv('ESV_FV_WORK_TMP')
+	fv_lane_pid := os.getenv('ESV_FV_LANE_PID').int()
+	env_max_total := os.getenv('ESV_FV_MAX_TOTAL').int()
+	host_nr := runtime.nr_cpus()
+	cg_lim := read_cgroup_cpu_quota_limit()
+	nr := if cg_lim > 0 && cg_lim < host_nr { cg_lim } else { host_nr }
+	raw_hard_cap := if nr > 2 { (nr - 1) / 2 } else { 1 }
+	hard_cap := if raw_hard_cap > 6 { 6 } else { raw_hard_cap }
+	mut dyn_max_jobs := if cfg.jobs < jobs_list.len { cfg.jobs } else { jobs_list.len }
+	if fv_work_tmp != '' && env_max_total > cfg.jobs {
+		mut cap_max := env_max_total
+		if cap_max > hard_cap {
+			cap_max = hard_cap
+		}
+		if cap_max > jobs_list.len {
+			cap_max = jobs_list.len
+		}
+		dyn_max_jobs = cap_max
+	}
+
 	timeout_b := os.find_abs_path_of_executable('timeout') or { '' }
 	pass_dir := pass_receipt_dir(cfg.repo, cfg.mode)
 	os.mkdir_all(pass_dir) or {}
@@ -1243,14 +1287,15 @@ fn main() {
 		no_pass_reads: pass_cache_reads_disabled(cfg)
 		obj_idx:       obj_idx
 		declared_es:   dep_graph.declared_es
+		base_jobs:     cfg.jobs
+		dyn_max_jobs:  dyn_max_jobs
+		fv_work_tmp:   fv_work_tmp
+		fv_lane_pid:   fv_lane_pid
 		run_sem:       sync.new_semaphore_init(u32(cfg.run_jobs))
 		results:       []TestResult{len: jobs_list.len}
 	}
 
-	mut worker_count := cfg.jobs
-	if worker_count > jobs_list.len {
-		worker_count = jobs_list.len
-	}
+	worker_count := dyn_max_jobs
 	mut threads := []thread{cap: worker_count}
 	for wid := 0; wid < worker_count; wid++ {
 		threads << spawn st.run_worker(wid)

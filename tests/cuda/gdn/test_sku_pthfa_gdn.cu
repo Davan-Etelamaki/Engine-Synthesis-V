@@ -1030,14 +1030,18 @@ static void test_graph_switch_3stream_dma_registry(int& fails) {
     CUDA_CHECK(cudaStreamSynchronize(s_main));
     if (*h_flag != 0xA5A55A5Au) ok = false;
 
-    // SM-family GraphRegistry profile test (PRO 6000 vs 5090 vs 4090)
-    es_graph_registry_profile_t p6000 = {}, p5090 = {}, p4090 = {};
+    // SM-family GraphRegistry profile test (PRO 6000 vs 5090 vs 4090 vs AGX Orin vs Orin Nano)
+    es_graph_registry_profile_t p6000 = {}, p5090 = {}, p4090 = {}, pagx = {}, pnano = {};
     ES_CHECK(es_graph_registry_select_profile(12, 0, 188, &p6000));
     ES_CHECK(es_graph_registry_select_profile(12, 0, 170, &p5090));
     ES_CHECK(es_graph_registry_select_profile(8, 9, 128, &p4090));
+    ES_CHECK(es_graph_registry_select_profile(8, 7, 16, &pagx));
+    ES_CHECK(es_graph_registry_select_profile(8, 7, 8, &pnano));
     if (p6000.max_graph_batch != 64 || p6000.l2_persist_mib != 32 || p6000.supports_pdl != 1) ok = false;
     if (p5090.max_graph_batch != 32 || p5090.l2_persist_mib != 24 || p5090.supports_pdl != 1) ok = false;
     if (p4090.supports_pdl != 0 || p4090.l2_persist_mib != 8) ok = false;
+    if (pagx.sm_arch != 87 || pagx.supports_pdl != 0 || pagx.max_graph_batch != 16 || pagx.l2_persist_mib != 1) ok = false;
+    if (pnano.sm_arch != 87 || pnano.supports_pdl != 0 || pnano.max_graph_batch != 8 || pnano.l2_persist_mib != 0) ok = false;
 
     std::printf("[%s] graph_cond_switch_{2,4,8} + 3stream + write_value32 + cost_probe + registry "
                 "(eager=%.1fus, graph=%.1fus, drv_memop=%d, p6000_l2=%dMiB, p5090_l2=%dMiB)\n",
@@ -1069,15 +1073,22 @@ static void test_sku_tuning_swa4warp_pthfa_int8(int& fails) {
 
     // 1. SKU tuning plan & SM-scaled wave targets
     es_kv_sku_tuning_plan_t plan_pro6000 = {}, plan_5090 = {}, plan_small = {};
+    es_kv_sku_tuning_plan_t plan_agx = {}, plan_nano = {};
     ES_CHECK(es_kv_sku_tuning_plan(12, 0, 188, 16384, 128, &plan_pro6000));
     ES_CHECK(es_kv_sku_tuning_plan(12, 0, 170, 512, 128, &plan_5090));
     ES_CHECK(es_kv_sku_tuning_plan(8, 6, 24, 2048, 128, &plan_small));
+    ES_CHECK(es_kv_sku_tuning_plan(8, 7, 16, 2048, 128, &plan_agx));
+    ES_CHECK(es_kv_sku_tuning_plan(8, 7, 8, 2048, 128, &plan_nano));
     bool ok = true;
     if (plan_pro6000.decode_wave_target != 752 || plan_pro6000.l2_arena_mib != 32 ||
         plan_pro6000.prompt_rows != 128 || plan_pro6000.swa_4warp_smem_bytes > 38144) ok = false;
     if (plan_5090.decode_wave_target != 680 || plan_5090.l2_arena_mib != 24 ||
         plan_5090.prompt_rows != 32 || plan_5090.num_graph_buckets != 8) ok = false;
     if (plan_small.decode_wave_target != 192) ok = false; // floor max(192, sms*4)
+    if (plan_agx.decode_wave_target != 192 || plan_agx.l2_arena_mib != 1 ||
+        plan_agx.num_graph_buckets != 6 || plan_agx.graph_buckets[5] != 16) ok = false;
+    if (plan_nano.decode_wave_target != 192 || plan_nano.l2_arena_mib != 0 ||
+        plan_nano.num_graph_buckets != 4 || plan_nano.graph_buckets[3] != 8) ok = false;
 
     // 2. 4-warp SWA decode: poison tokens OUTSIDE sliding window with +100.0 -> output MUST ignore them!
     const int B = 1, nh = 4, nkvh = 2, hd = 64, seq_len = 160, win = 64;

@@ -9,8 +9,18 @@ constexpr int UNW_TRACK_WARPS = UNW_TRACK_THREADS / 32;
 constexpr int UNW_APPLY_K_TILE = 8;
 constexpr int UNW_APPLY_R_TILE = 8;
 
+__device__ __forceinline__ half unw_clamp_f16_rn(float v) {
+    constexpr float FP16_MAX = 65504.0f;
+    if (isnan(v)) return __float2half_rn(0.0f);
+    if (v > FP16_MAX) return __float2half_rn(FP16_MAX);
+    if (v < -FP16_MAX) return __float2half_rn(-FP16_MAX);
+    return __float2half_rn(v);
+}
+
 // arXiv:2612.04321 (Unwrite): Track low-rank excision factor U[nh_v, dk, rank]
 // across subsequent tokens: U <- alpha * (U - beta * k * (k^T U)).
+// Enforces alpha in [0, 1], exact alpha == 0 fast-zero, non-finite k/U guards,
+// and spectral contraction 0 <= beta_eff * ||k||^2 <= 2.
 // grid = (nh_v), block = (128).
 __global__ void gdn_unwrite_track_delta_f16_kernel(
     float* __restrict__ u_buf_f32,
@@ -23,7 +33,7 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
     int32_t rank)
 {
     es_internal::es_pdl_wait();
-    __shared__ float sh_warp[UNW_TRACK_WARPS][4];
+    __shared__ float sh_warp[UNW_TRACK_WARPS][5];
 
     const int h = blockIdx.x;
     const int kg = h / group_factor;
@@ -32,8 +42,25 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
     const int warp_id = i >> 5;
     const bool active = (i < dk);
 
-    const float ki = active ? __half2float(k_f16[(int64_t)kg * dk + i]) : 0.0f;
     float* u_head = u_buf_f32 + (int64_t)h * dk * rank;
+
+    // Exact alpha == 0 (or invalid non-finite/out-of-range alpha) fast-zero branch
+    // so 0.0f * Inf = NaN can never occur on stale/poisoned U rows.
+    const bool alpha_valid = isfinite(alpha) && alpha >= 0.0f && alpha <= 1.0f;
+    if (!alpha_valid || alpha == 0.0f) {
+        if (active) {
+            for (int r = 0; r < rank; ++r) {
+                u_head[(int64_t)i * rank + r] = 0.0f;
+            }
+        }
+        gdn_pdl_trigger();
+        return;
+    }
+
+    const float k_raw = active ? __half2float(k_f16[(int64_t)kg * dk + i]) : 0.0f;
+    const bool k_ok = isfinite(k_raw);
+    const float ki = k_ok ? k_raw : 0.0f;
+    float beta_eff = 0.0f;
 
     for (int r_base = 0; r_base < rank; r_base += 4) {
         const int r_len = min(4, rank - r_base);
@@ -62,17 +89,49 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
                 sh_warp[warp_id][c] = s;
             }
         }
+        if (r_base == 0) {
+            float ks = ki * ki;
+            const bool warp_k_ok = __all_sync(0xFFFFFFFFu, k_ok);
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                ks += __shfl_xor_sync(0xFFFFFFFFu, ks, mask);
+            }
+            if (lane == 0) {
+                sh_warp[warp_id][4] = warp_k_ok ? ks : -1.0f;
+            }
+        }
         __syncthreads();
+
+        if (r_base == 0) {
+            const float w0 = sh_warp[0][4];
+            const float w1 = sh_warp[1][4];
+            const float w2 = sh_warp[2][4];
+            const float w3 = sh_warp[3][4];
+            const bool all_k_ok = (w0 >= 0.0f) && (w1 >= 0.0f) && (w2 >= 0.0f) && (w3 >= 0.0f);
+            const float k_norm_sq = (w0 + w1) + (w2 + w3);
+            if (all_k_ok && isfinite(k_norm_sq) && k_norm_sq > 0.0f && isfinite(beta) && beta > 0.0f) {
+                beta_eff = (beta * k_norm_sq > 2.0f) ? (2.0f / k_norm_sq) : beta;
+            } else {
+                beta_eff = 0.0f;
+            }
+        }
 
         if (active) {
             float* u_row = u_head + (int64_t)i * rank + r_base;
-            const float neg_beta_ki = -beta * ki;
+            const float neg_beta_ki = -beta_eff * ki;
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 if (c < r_len) {
-                    float dot = (sh_warp[0][c] + sh_warp[1][c])
-                              + (sh_warp[2][c] + sh_warp[3][c]);
-                    u_row[c] = alpha * fmaf(neg_beta_ki, dot, u_val[c]);
+                    if (beta_eff == 0.0f) {
+                        u_row[c] = isfinite(u_val[c]) ? (alpha * u_val[c]) : 0.0f;
+                    } else {
+                        const float dot = (sh_warp[0][c] + sh_warp[1][c])
+                                        + (sh_warp[2][c] + sh_warp[3][c]);
+                        const float next_u = (isfinite(dot) && isfinite(u_val[c]))
+                            ? (alpha * fmaf(neg_beta_ki, dot, u_val[c]))
+                            : 0.0f;
+                        u_row[c] = isfinite(next_u) ? next_u : 0.0f;
+                    }
                 }
             }
         }
@@ -150,7 +209,7 @@ __global__ void gdn_unwrite_apply_f16_kernel(
             int i = i_base + m;
             if (i < dk) {
                 int64_t idx = (int64_t)i * dv + j;
-                s_head[idx] = __float2half_rn(__half2float(s_head[idx]) + acc[m]);
+                s_head[idx] = unw_clamp_f16_rn(__half2float(s_head[idx]) + acc[m]);
             }
         }
     }
@@ -173,7 +232,9 @@ extern "C" int es_gdn_unwrite_track_delta_f16(
 {
     if (!u_buf_f32 || !k_f16 ||
         nh_v <= 0 || nh_k <= 0 || (nh_v % nh_k) != 0 ||
-        dk <= 0 || dk > GDN_MAX_D || rank < 0) {
+        dk <= 0 || dk > GDN_MAX_D || rank < 0 ||
+        !isfinite(alpha) || alpha < 0.0f || alpha > 1.0f ||
+        !isfinite(beta) || beta < 0.0f) {
         return (int)ES_ERR_INVALID_ARG;
     }
     if (rank == 0) return (int)ES_OK;

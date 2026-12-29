@@ -242,3 +242,44 @@ fn order_lpt(files []string, mode string, excl_map map[string]bool, timings map[
 	}
 	return out
 }
+
+// dynamic_runner_jobs mirrors tools/prod_pcc dynamic_pool_jobs to reclaim idle
+// worker slots freed by finished/zombie sibling lanes inside [base_jobs, max_jobs].
+fn dynamic_runner_jobs(base_jobs int, max_jobs int, work_tmp string, lane_pid int) int {
+	if work_tmp == '' || max_jobs <= base_jobs
+		|| !os.is_file(os.join_path(work_tmp, 'lanes_recorded')) {
+		return base_jobs
+	}
+	raw := os.read_file(os.join_path(work_tmp, 'lane_slots')) or { return base_jobs }
+	mut active_other := 0
+	for line in raw.split_into_lines() {
+		trimmed := line.trim_space()
+		if trimmed == '' {
+			continue
+		}
+		parts := trimmed.fields()
+		if parts.len < 2 {
+			continue
+		}
+		lp := parts[0].int()
+		ls := parts[1].int()
+		if lp <= 0 || ls <= 0 || lp == lane_pid {
+			continue
+		}
+		stat := os.read_file('/proc/${lp}/stat') or { '' }
+		if stat.len > 0 && !stat.contains(') Z ') {
+			active_other += ls
+		}
+	}
+	mut avail := max_jobs - active_other
+	if avail < base_jobs {
+		avail = base_jobs
+	}
+	if avail > max_jobs {
+		avail = max_jobs
+	}
+	if avail < 1 {
+		avail = 1
+	}
+	return avail
+}

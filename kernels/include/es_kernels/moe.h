@@ -94,11 +94,15 @@ es_status_t es_moe_topk_with_shared_f32(
     int32_t norm_topk_prob,
     es_stream_t stream);
 
-/* Wave R-B: MoE-Spec verification-time expert budgeting (arXiv:2602.16052). */
+/* Wave R-B: MoE-Spec verification-time expert budgeting (arXiv:2602.16052).
+ * root_stride pins every row where (row % root_stride) == 0 (e.g., rows for bsz==1,
+ * or k+1 for uniform batched speculative verify). root_stride==1 is a lossless no-op;
+ * root_stride<=0 fails closed with ES_ERR_INVALID_ARG. */
 es_status_t es_moe_spec_budget_f32(
     int32_t* expert_ids, float* expert_weights,
     int32_t rows, int32_t stride, int32_t top_k,
-    int32_t num_experts, int32_t budget_b, es_stream_t stream);
+    int32_t num_experts, int32_t budget_b, int32_t root_stride,
+    es_stream_t stream);
 
 void es_set_moe_ballot_verify_enabled(int32_t enabled);
 

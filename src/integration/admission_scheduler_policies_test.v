@@ -1137,6 +1137,27 @@ fn test_d8_07_physics_cost_model_and_cp_placement_solver() {
 		vram_reserve_mb: 32000.0
 	})
 	assert !unsat_mem.feasible && unsat_mem.infeasible_reason == 'vram_reserve_and_scratch_exceed_total'
+
+	// (c) Default HardwarePhysics matches RTX PRO 6000 WS 96 GiB; presets cover sm_120a, sm_89, sm_87.
+	def_hw := policy.HardwarePhysics{}
+	assert def_hw.vram_per_gpu_mb == 98304 && def_hw.fp16_tflops == 503.8
+	assert def_hw.fp4_tflops == 2015.2 && def_hw.hbm_bw_gbps == 1800.0
+	assert def_hw.l2_cache_mb == 128.0 && def_hw.pcie_bw_gbps == 64.0
+	p_pro := policy.hardware_physics_for_sku('rtx_pro_6000_ws')
+	assert p_pro.vram_per_gpu_mb == def_hw.vram_per_gpu_mb && p_pro.l2_cache_mb == 128.0
+	p_5090 := policy.hardware_physics_for_sku('rtx_5090')
+	assert p_5090.vram_per_gpu_mb == 32768 && p_5090.fp4_tflops == 1676.0 && p_5090.l2_cache_mb == 96.0
+	p_4090 := policy.hardware_physics_for_sku('sm_89')
+	assert p_4090.vram_per_gpu_mb == 24576 && p_4090.fp4_tflops == 0.0 && p_4090.l2_cache_mb == 72.0
+	p_agx := policy.hardware_physics_for_sku('agx_orin_64g')
+	assert p_agx.vram_per_gpu_mb == 65536 && p_agx.fp4_tflops == 0.0 && p_agx.l2_cache_mb == 4.0 && p_agx.hbm_bw_gbps == 204.8
+	p_nano := policy.hardware_physics_for_sku('orin_nano_super_8g')
+	assert p_nano.vram_per_gpu_mb == 8192 && p_nano.fp4_tflops == 0.0 && p_nano.l2_cache_mb == 2.0 && p_nano.hbm_bw_gbps == 102.0
+	cm_agx := policy.new_physics_cost_model(&p_agx, model)
+	assert cm_agx.estimate_prefill(128, 1, 64, 0).compute_ms > 0.0
+	// Unknown SKU falls back cleanly to RTX PRO 6000 WS default.
+	p_unk := policy.hardware_physics_for_sku('unknown_gpu')
+	assert p_unk.vram_per_gpu_mb == def_hw.vram_per_gpu_mb && p_unk.fp16_tflops == def_hw.fp16_tflops
 }
 
 fn test_d9_01_tp_collectives_link_probe_and_admin_ui() {

@@ -342,6 +342,16 @@ fn (mut s Scheduler) finalize_step_batch_epilogue(step_t0 i64, step_now i64, dec
 	s.time_share.record_step(prefill_ns, decode_ns)
 	step_ms := f32(step_now - step_t0) / f32(1e6)
 	s.last_step_ms = step_ms
+	concurrent_active := pre_count + dec_n
+	suffix_toks := prefill_toks_step + decode_toks_step
+	if step_ms > 0.0 && concurrent_active == 1 && suffix_toks > 0 && s.jobs.len == 1 {
+		if mut bmgr := s.active_braid_mgr() {
+			raw_prefix := s.jobs[0].tokens.len - suffix_toks
+			prefix_toks := if raw_prefix > 0 { raw_prefix } else { 0 }
+			_ = bmgr.mc.observe_compute(prefix_toks, suffix_toks, f64(step_ms) * 1000.0,
+				concurrent_active)
+		}
+	}
 	if s.cohort_fair_enabled && (prefill_toks_step > 0 || decode_toks_step > 0) {
 		demand_rate := f64(pre_count + dec_n)
 		cap_rate := f64(if decode_toks_step + prefill_toks_step / 64 > 0 {

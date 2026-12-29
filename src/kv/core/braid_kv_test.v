@@ -497,3 +497,174 @@ fn test_cached_scalar_eviction_penalties_across_lifecycle() {
 	cand_post := mgr.select_eviction(.vram) or { panic('expected post-promote vram eviction') }
 	assert approx_eq(cand_post.penalty_us, exp_post[cand_post.req_id], 1e-12)
 }
+
+fn braid_test_true_us(a f64, b f64, c f64, d f64, p int, s int) f64 {
+	pf := f64(p)
+	sf := f64(s)
+	return a * pf * sf + b * sf * sf + c * sf + d
+}
+
+fn test_braid_rls_two_phase_heldout_mape_vs_static() {
+	static_m := default_braid_compute_model('ada_sm89')
+	mut rls_m := default_braid_compute_model('ada_sm89')
+
+	// Two distinct ground-truth regimes split at L*=64 (decode vs prefill_fast), far from static prior.
+	da, db, dc, dd := 0.0012, 0.0005, 8.5, 1100.0
+	pa, pb, pc, pd := 0.0016, 0.0009, 6.0, 2400.0
+
+	for i := 0; i < 64; i++ {
+		jitter := 1.0 + 0.025 * math.sin(f64(i) * 1.7)
+		// Decode phase (s <= 64)
+		dp := 1024 + (i * 733) % 12000
+		ds := 4 + (i * 19) % 60
+		dy := braid_test_true_us(da, db, dc, dd, dp, ds) * jitter
+		assert rls_m.observe_compute(dp, ds, dy, 1)
+
+		// Prefill-fast phase (s > 64)
+		pp := 512 + (i * 911) % 8192
+		ps := 80 + (i * 67) % 640
+		py := braid_test_true_us(pa, pb, pc, pd, pp, ps) * jitter
+		assert rls_m.observe_compute(pp, ps, py, 1)
+	}
+
+	mut static_err_d := 0.0
+	mut rls_err_d := 0.0
+	mut static_err_p := 0.0
+	mut rls_err_p := 0.0
+	n_eval := 24
+	for i := 0; i < n_eval; i++ {
+		dp := 1500 + (i * 1013) % 11000
+		ds := 6 + (i * 23) % 58
+		dy := braid_test_true_us(da, db, dc, dd, dp, ds)
+		static_err_d += math.abs(static_m.predict_us(dp, ds) - dy) / dy
+		rls_err_d += math.abs(rls_m.predict_us(dp, ds) - dy) / dy
+
+		pp := 768 + (i * 1229) % 7500
+		ps := 96 + (i * 71) % 600
+		py := braid_test_true_us(pa, pb, pc, pd, pp, ps)
+		static_err_p += math.abs(static_m.predict_us(pp, ps) - py) / py
+		rls_err_p += math.abs(rls_m.predict_us(pp, ps) - py) / py
+	}
+	static_mape_d := static_err_d / f64(n_eval)
+	rls_mape_d := rls_err_d / f64(n_eval)
+	static_mape_p := static_err_p / f64(n_eval)
+	rls_mape_p := rls_err_p / f64(n_eval)
+
+	assert rls_mape_d <= 0.15, 'decode RLS MAPE ${rls_mape_d} > 0.15'
+	assert rls_mape_d * 2.0 <= static_mape_d, 'decode RLS MAPE ${rls_mape_d} not >=2x better than static ${static_mape_d}'
+	assert rls_mape_p <= 0.15, 'prefill RLS MAPE ${rls_mape_p} > 0.15'
+	assert rls_mape_p * 2.0 <= static_mape_p, 'prefill RLS MAPE ${rls_mape_p} not >=2x better than static ${static_mape_p}'
+}
+
+fn test_braid_rls_regime_shift_recovery_within_20_steps() {
+	mut m := default_braid_compute_model('blackwell_sm120')
+	// Regime 1 warm-up (prefill_fast phase).
+	a1, b1, c1, d1 := 0.0002, 0.0001, 2.0, 400.0
+	for i := 0; i < 30; i++ {
+		p := 1024 + (i * 701) % 6000
+		s := 96 + (i * 53) % 400
+		assert m.observe_compute(p, s, braid_test_true_us(a1, b1, c1, d1, p, s), 1)
+	}
+	// Abrupt 3x regime shift (e.g., thermal throttle / clock cap).
+	a2, b2, c2, d2 := 0.0006, 0.0003, 6.0, 1200.0
+	for i := 0; i < 20; i++ {
+		p := 1024 + (i * 977) % 6000
+		s := 96 + (i * 61) % 400
+		_ = m.observe_compute(p, s, braid_test_true_us(a2, b2, c2, d2, p, s), 1)
+	}
+	mut mape_after := 0.0
+	n_eval := 12
+	for i := 0; i < n_eval; i++ {
+		p := 1280 + (i * 887) % 5500
+		s := 112 + (i * 47) % 380
+		y := braid_test_true_us(a2, b2, c2, d2, p, s)
+		mape_after += math.abs(m.predict_us(p, s) - y) / y
+	}
+	mape_after /= f64(n_eval)
+	assert mape_after <= 0.15, 'post-shift MAPE after 20 steps ${mape_after} > 0.15'
+}
+
+fn test_braid_rls_outlier_rejection_and_concurrency_guard() {
+	mut m := default_braid_compute_model('blackwell_sm120')
+	ta, tb, tc, td := 0.0003, 0.00015, 2.5, 500.0
+	for i := 0; i < 24; i++ {
+		p := 1024 + (i * 541) % 8000
+		s := 4 + (i * 13) % 56
+		jitter := 1.0 + 0.02 * math.cos(f64(i) * 1.3)
+		assert m.observe_compute(p, s, braid_test_true_us(ta, tb, tc, td, p, s) * jitter, 1)
+	}
+	pred_before := m.predict_us(4096, 32)
+	theta_before := m.decode_rls.theta
+	bias_before := m.decode_rls.bias_ewma
+	obs_before := m.obs_count
+
+	// Inject isolated 10x spikes (even 2 back-to-back) -> must be rejected with zero poisoning.
+	spike_y := m.predict_us(4096, 32) * 10.0
+	assert !m.observe_compute(4096, 32, spike_y, 1)
+	assert !m.observe_compute(2048, 24, m.predict_us(2048, 24) * 10.0, 1)
+	assert approx_eq(m.predict_us(4096, 32), pred_before, 1e-12)
+	assert m.decode_rls.theta == theta_before
+	assert approx_eq(m.decode_rls.bias_ewma, bias_before, 1e-12)
+
+	// Non-finite, zero, and negative latencies must fail closed without polluting state.
+	assert !m.observe_compute(4096, 32, math.nan(), 1)
+	assert !m.observe_compute(4096, 32, math.inf(1), 1)
+	assert !m.observe_compute(4096, 32, 0.0, 1)
+	assert !m.observe_compute(4096, 32, -50.0, 1)
+	assert m.obs_count == obs_before
+
+	// concurrent_active != 1 steps must be completely ignored.
+	for c in [0, -1, 2, 4, 16] {
+		for _ in 0 .. 5 {
+			assert !m.observe_compute(4096, 32, pred_before * 5.0, c)
+		}
+	}
+	assert m.obs_count == obs_before
+	assert approx_eq(m.predict_us(4096, 32), pred_before, 1e-12)
+}
+
+fn test_braid_rls_singular_covariance_bounds_and_struct_literal_compat() {
+	// Backward compatibility: struct literals bypass RLS until observe_compute runs.
+	lit := BraidComputeModel{
+		a: 0.0005
+		b: 0.0002
+		c: 3.0
+		d: 250.0
+	}
+	assert approx_eq(lit.predict_us(1000, 100), 0.0005 * 1000.0 * 100.0 + 0.0002 * 10000.0 + 300.0 + 250.0, 1e-9)
+
+	// Singular / repeated collinear inputs with lambda=0.96 must never blow up covariance trace.
+	mut m := default_braid_compute_model('ada_sm89')
+	for _ in 0 .. 500 {
+		_ = m.observe_compute(1024, 16, 750.0, 1)
+	}
+	mut tr := 0.0
+	for i := 0; i < 4; i++ {
+		diag := m.decode_rls.cov[i * 4 + i]
+		assert braid_is_finite(diag) && diag >= braid_rls_p_diag_min
+		tr += diag
+	}
+	assert braid_is_finite(tr) && tr <= braid_rls_p_trace_max * 1.01
+	pred := m.predict_us(1024, 16)
+	assert braid_is_finite(pred) && math.abs(pred - 750.0) < 25.0
+
+	// Exact boundary denom == 1e-12 must fail closed and reset covariance.
+	mut deg := BraidRlsPhase{
+		initialized: true
+	}
+	assert !braid_rls_update_phase(mut deg, [0.0, 0.0, 0.0, 1.0]!, 100.0, 1e-12)
+	assert deg.cov[0] == braid_rls_p_init
+
+	// ewma_alpha == 0.0 must fall back to 0.2 and update observed RAM bandwidth.
+	mut bw := braid_bw_from_probe_for_gpu('ada_sm89', 1000.0, 100.0, 16384.0)
+	orig_bw := bw.dram_bw_bytes_per_us
+	bw.ewma_alpha = 0.0
+	bw.update_observed(.ram, 1, bw.dram_alpha_us + bw.bytes_per_block / (orig_bw * 2.0))
+	assert math.abs(bw.dram_bw_bytes_per_us - (0.8 * orig_bw + 0.2 * (orig_bw * 2.0))) < 1e-6 * orig_bw
+
+	// Zero-budget layout boundary exercises best_h == n, best_x == 0 conservation assertion.
+	mc0 := default_braid_compute_model('ada_sm89')
+	lay0 := plan_braid_layout_with_budget(16, 16, 0.0, 1, &bw)
+	assert lay0.hbm_blocks == 16 && lay0.dram_blocks == 0 && lay0.ssd_blocks == 0
+	assert mc0.predict_us(0, 0) >= 0.0
+}

@@ -479,6 +479,16 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch &infra.ForwardBatch, bsz i
 				} else {
 					unsafe { &i32(nil) }
 				}
+				if m.cfg.suffix_replay_enabled && m.cfg.kv_codec == 'gdn_suffix_replay'
+					&& m.cfg.gdn_state_f16 && staged_mode == 0 && !use_tree_strahler
+					&& !use_gdn_fp8s && !use_gdn_int8 && !use_deltalog && !use_verify_ckpt
+					&& !use_proj_keep && m.slot_bank != unsafe { nil } {
+					m.sync_to_arenas()
+					m.slot_bank.record_suffix_replay_from_layer(gdn_idx, l.idx, batch.slot_ids, bsz,
+						cur_rows, gdn_k_heads, gdn_v_heads, gdn_k_dim, gdn_v_dim, lw.gdn_conv_w,
+						lw.gdn_conv_b)!
+					m.sync_from_arenas()
+				}
 				rc := if use_tree_strahler {
 					li_pk := u64(gdn_idx)
 					keep_qkv_li := unsafe { voidptr(u64(m.gdn_bufs.proj_keep_qkv) + li_pk * m.gdn_bufs.proj_keep_qkv_stride) }
@@ -834,7 +844,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch &infra.ForwardBatch, bsz i
 					saved_moe_out := m.act.moe_out
 					m.act.normed = unsafe { voidptr(u64(saved_normed) + cold_bytes) }
 					m.act.moe_out = unsafe { voidptr(u64(saved_moe_out) + cold_bytes) }
-					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', 2048, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill) or {
+					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', 2048, bsz, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill) or {
 						m.act.normed = saved_normed
 						m.act.moe_out = saved_moe_out
 						return err
@@ -842,7 +852,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch &infra.ForwardBatch, bsz i
 					m.act.normed = saved_normed
 					m.act.moe_out = saved_moe_out
 				} else {
-					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', cur_rows, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill)!
+					m.run_moe_exl3_block(&lw, 'layer ${l.idx}', cur_rows, bsz, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune, batch.is_prefill)!
 				}
 				if !batch.dry_run {
 					m.tap_stage('L${l.idx}:moe_out', m.act.moe_out, cur_rows, hidden_dim, false)!

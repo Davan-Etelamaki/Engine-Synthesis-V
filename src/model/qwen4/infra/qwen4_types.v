@@ -248,6 +248,19 @@ pub mut:
 	slot_gdn_is_fp8s       []bool
 	a_log_f32              voidptr
 	dt_bias_f32            voidptr
+	d_sr_k                 voidptr
+	d_sr_v                 voidptr
+	d_sr_alpha             voidptr
+	d_sr_beta              voidptr
+	sr_cap_anchors         int
+	sr_layers              int
+	sr_slots               int
+	sr_kh                  int
+	sr_vh                  int
+	sr_dk                  int
+	sr_dv                  int
+	sr_slot_anchors        []int
+	sr_layer_anchors       []int
 }
 
 pub struct KvRuntimeBuffers {

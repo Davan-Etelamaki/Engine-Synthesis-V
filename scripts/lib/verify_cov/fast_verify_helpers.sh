@@ -1036,7 +1036,7 @@ _fv_collect_v_bin_build_result() {
 }
 
 _fv_run_v_bin_build_lane() {
-    local root="$1" work_tmp="$2" bjobs="$3" ff="$4" max_tot="${5:-${bjobs}}"
+    local root="$1" work_tmp="$2" bjobs="$3" ff="$4" max_tot="${5:-$3}"
     local tb0 tb1 brc=0
     set +e
     tb0="$(now_ms)"

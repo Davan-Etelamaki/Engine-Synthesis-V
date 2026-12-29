@@ -66,6 +66,7 @@ pub fn (mut m Qwen4Arenas) malloc_device_reclaim(bytes u64) !voidptr {
 		m.gdn_bufs.d_log_len = unsafe { nil }
 		m.gdn_bufs.deltalog_verify_active = false
 	}
+	m.free_suffix_replay_buffers()
 	if m.gdn_bufs.proj_keep_base != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
 		if m.streams.aux != unsafe { nil } {
@@ -1058,4 +1059,217 @@ fn (mut m Qwen4Arenas) ensure_gdn_bf16_buffer(bytes u64) bool {
 	m.ptrs.d_gdn_bf16_state = ptr
 	m.ptrs.gdn_bf16_cap = bytes
 	return true
+}
+
+pub const sr_max_anchors = 512
+
+fn sr_checked_mul_u64(a u64, b u64) !u64 {
+	if a != 0 && b > u64(0xffffffffffffffff) / a {
+		return error('suffix_replay: u64 multiplication overflow (${a} * ${b})')
+	}
+	return a * b
+}
+
+fn sr_slot_strides(cap_anchors int, kh int, vh int, dk int, dv int) !(u64, u64, u64) {
+	if cap_anchors <= 0 || kh <= 0 || vh <= 0 || dk <= 0 || dv <= 0 {
+		return error('suffix_replay: invalid dimensions cap=${cap_anchors} kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
+	}
+	k_elems := sr_checked_mul_u64(sr_checked_mul_u64(u64(cap_anchors), u64(kh))!, u64(dk))!
+	v_elems := sr_checked_mul_u64(sr_checked_mul_u64(u64(cap_anchors), u64(vh))!, u64(dv))!
+	ab_elems := sr_checked_mul_u64(u64(cap_anchors), u64(vh))!
+	k_raw := sr_checked_mul_u64(k_elems, 2)!
+	v_raw := sr_checked_mul_u64(v_elems, 2)!
+	ab_raw := sr_checked_mul_u64(ab_elems, 4)!
+	if k_raw > u64(0xffffffffffffff00) || v_raw > u64(0xffffffffffffff00)
+		|| ab_raw > u64(0xffffffffffffff00) {
+		return error('suffix_replay: stride alignment overflow')
+	}
+	return align_up_256(k_raw), align_up_256(v_raw), align_up_256(ab_raw)
+}
+
+fn (mut m Qwen4Arenas) free_suffix_replay_buffers() {
+	m.graph_runner.invalidate_captured()
+	if m.gdn_bufs.d_sr_k != unsafe { nil } {
+		cuda.free_device(m.gdn_bufs.d_sr_k)
+		m.gdn_bufs.d_sr_k = unsafe { nil }
+	}
+	if m.gdn_bufs.d_sr_v != unsafe { nil } {
+		cuda.free_device(m.gdn_bufs.d_sr_v)
+		m.gdn_bufs.d_sr_v = unsafe { nil }
+	}
+	if m.gdn_bufs.d_sr_alpha != unsafe { nil } {
+		cuda.free_device(m.gdn_bufs.d_sr_alpha)
+		m.gdn_bufs.d_sr_alpha = unsafe { nil }
+	}
+	if m.gdn_bufs.d_sr_beta != unsafe { nil } {
+		cuda.free_device(m.gdn_bufs.d_sr_beta)
+		m.gdn_bufs.d_sr_beta = unsafe { nil }
+	}
+	m.gdn_bufs.sr_cap_anchors = 0
+	m.gdn_bufs.sr_layers = 0
+	m.gdn_bufs.sr_slots = 0
+	m.gdn_bufs.sr_kh = 0
+	m.gdn_bufs.sr_vh = 0
+	m.gdn_bufs.sr_dk = 0
+	m.gdn_bufs.sr_dv = 0
+	m.gdn_bufs.sr_slot_anchors = []int{}
+	m.gdn_bufs.sr_layer_anchors = []int{}
+}
+
+fn (mut m Qwen4Arenas) ensure_suffix_replay_buffers(req_anchors int) ! {
+	if !m.cfg.suffix_replay_enabled || m.cfg.kv_codec != 'gdn_suffix_replay' {
+		return error('ensure_suffix_replay_buffers: suffix replay codec not enabled')
+	}
+	if !m.cfg.gdn_state_f16 {
+		return error('ensure_suffix_replay_buffers: gdn_suffix_replay requires gdn_state_f16=true')
+	}
+	if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		return error('ensure_suffix_replay_buffers: CUDA runtime required')
+	}
+	if req_anchors <= 0 || req_anchors > sr_max_anchors {
+		return error('ensure_suffix_replay_buffers: req_anchors=${req_anchors} out of range 1..${sr_max_anchors}')
+	}
+	n_gdn := m.manifest.cfg.gdn_layer_count()
+	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	if n_gdn <= 0 || slots <= 0 || kh <= 0 || vh <= 0 || (vh % kh) != 0 || dk <= 0 || dk > 128
+		|| dv <= 0 || dv > 128 {
+		return error('ensure_suffix_replay_buffers: invalid GDN shape layers=${n_gdn} slots=${slots} kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
+	}
+	total_ls := sr_checked_mul_u64(u64(n_gdn), u64(slots))!
+	if total_ls > u64(max_int) {
+		return error('ensure_suffix_replay_buffers: layer*slot count overflow (${total_ls})')
+	}
+	all_present := m.gdn_bufs.d_sr_k != unsafe { nil } && m.gdn_bufs.d_sr_v != unsafe { nil }
+		&& m.gdn_bufs.d_sr_alpha != unsafe { nil } && m.gdn_bufs.d_sr_beta != unsafe { nil }
+	same_shape := all_present && m.gdn_bufs.sr_layers == n_gdn && m.gdn_bufs.sr_slots == slots
+		&& m.gdn_bufs.sr_kh == kh && m.gdn_bufs.sr_vh == vh && m.gdn_bufs.sr_dk == dk
+		&& m.gdn_bufs.sr_dv == dv
+	if same_shape && m.gdn_bufs.sr_cap_anchors >= req_anchors
+		&& m.gdn_bufs.sr_slot_anchors.len == slots
+		&& m.gdn_bufs.sr_layer_anchors.len == int(total_ls) {
+		return
+	}
+	mut cap_anchors := if req_anchors <= 16 { 16 } else { ((req_anchors + 15) / 16) * 16 }
+	if cap_anchors > sr_max_anchors {
+		cap_anchors = sr_max_anchors
+	}
+	if same_shape && m.gdn_bufs.sr_cap_anchors > cap_anchors {
+		cap_anchors = m.gdn_bufs.sr_cap_anchors
+	}
+	k_ls, v_ls, ab_ls := sr_slot_strides(cap_anchors, kh, vh, dk, dv)!
+	k_tot := sr_checked_mul_u64(total_ls, k_ls)!
+	v_tot := sr_checked_mul_u64(total_ls, v_ls)!
+	ab_tot := sr_checked_mul_u64(total_ls, ab_ls)!
+	if k_tot > u64(0xffffffffffffffff) - v_tot
+		|| k_tot + v_tot > u64(0xffffffffffffffff) - ab_tot
+		|| k_tot + v_tot + ab_tot > u64(0xffffffffffffffff) - ab_tot {
+		return error('ensure_suffix_replay_buffers: total allocation byte overflow')
+	}
+	need_all := k_tot + v_tot + ab_tot + ab_tot
+	free_b, _ := cuda.mem_info_bytes() or {
+		return error('ensure_suffix_replay_buffers: mem_info_bytes failed: ${err}')
+	}
+	floor_b := m.optional_vram_floor_bytes()
+	if need_all > u64(0xffffffffffffffff) - floor_b || free_b <= need_all + floor_b {
+		return error('ensure_suffix_replay_buffers: insufficient VRAM (free=${free_b}, need=${need_all}, floor=${floor_b})')
+	}
+	m.graph_runner.invalidate_captured()
+	nk := cuda.malloc_device(k_tot)!
+	nv := cuda.malloc_device(v_tot) or {
+		cuda.free_device(nk)
+		return err
+	}
+	na := cuda.malloc_device(ab_tot) or {
+		cuda.free_device(nk)
+		cuda.free_device(nv)
+		return err
+	}
+	nb := cuda.malloc_device(ab_tot) or {
+		cuda.free_device(nk)
+		cuda.free_device(nv)
+		cuda.free_device(na)
+		return err
+	}
+	rollback_new := fn [nk, nv, na, nb]() {
+		cuda.free_device(nk)
+		cuda.free_device(nv)
+		cuda.free_device(na)
+		cuda.free_device(nb)
+	}
+	if cuda.memset_async(nk, 0, k_tot, m.streams.compute) != 0
+		|| cuda.memset_async(nv, 0, v_tot, m.streams.compute) != 0
+		|| cuda.memset_async(na, 0, ab_tot, m.streams.compute) != 0
+		|| cuda.memset_async(nb, 0, ab_tot, m.streams.compute) != 0 {
+		rollback_new()
+		return error('ensure_suffix_replay_buffers: memset_async failed')
+	}
+	had_any := m.gdn_bufs.d_sr_k != unsafe { nil } || m.gdn_bufs.d_sr_v != unsafe { nil }
+		|| m.gdn_bufs.d_sr_alpha != unsafe { nil } || m.gdn_bufs.d_sr_beta != unsafe { nil }
+	if had_any {
+		rc_pre := cuda.stream_synchronize(m.streams.compute)
+		if rc_pre != 0 {
+			rollback_new()
+			return error('ensure_suffix_replay_buffers: pre-realloc sync failed: rc=${rc_pre}')
+		}
+		m.graph_runner.invalidate_captured()
+	}
+	if same_shape && m.gdn_bufs.sr_cap_anchors > 0
+		&& m.gdn_bufs.sr_layer_anchors.len == int(total_ls) {
+		old_k_ls, old_v_ls, old_ab_ls := sr_slot_strides(m.gdn_bufs.sr_cap_anchors, kh, vh, dk, dv) or {
+			rollback_new()
+			return err
+		}
+		for ls_i := 0; ls_i < int(total_ls); ls_i++ {
+			cur_n := m.gdn_bufs.sr_layer_anchors[ls_i]
+			if cur_n <= 0 || cur_n > m.gdn_bufs.sr_cap_anchors {
+				continue
+			}
+			idx := u64(ls_i)
+			ck := u64(cur_n) * u64(kh) * u64(dk) * 2
+			cv := u64(cur_n) * u64(vh) * u64(dv) * 2
+			cab := u64(cur_n) * u64(vh) * 4
+			if cuda.memcpy_async(unsafe { voidptr(u64(nk) + idx * k_ls) }, unsafe { voidptr(u64(m.gdn_bufs.d_sr_k) + idx * old_k_ls) }, ck, cuda.cuda_memcpy_device_to_device, m.streams.compute) != 0
+				|| cuda.memcpy_async(unsafe { voidptr(u64(nv) + idx * v_ls) }, unsafe { voidptr(u64(m.gdn_bufs.d_sr_v) + idx * old_v_ls) }, cv, cuda.cuda_memcpy_device_to_device, m.streams.compute) != 0
+				|| cuda.memcpy_async(unsafe { voidptr(u64(na) + idx * ab_ls) }, unsafe { voidptr(u64(m.gdn_bufs.d_sr_alpha) + idx * old_ab_ls) }, cab, cuda.cuda_memcpy_device_to_device, m.streams.compute) != 0
+				|| cuda.memcpy_async(unsafe { voidptr(u64(nb) + idx * ab_ls) }, unsafe { voidptr(u64(m.gdn_bufs.d_sr_beta) + idx * old_ab_ls) }, cab, cuda.cuda_memcpy_device_to_device, m.streams.compute) != 0 {
+				rollback_new()
+				return error('ensure_suffix_replay_buffers: grow copy failed at ls=${ls_i}')
+			}
+		}
+		rc_cp := cuda.stream_synchronize(m.streams.compute)
+		if rc_cp != 0 {
+			rollback_new()
+			return error('ensure_suffix_replay_buffers: grow copy sync failed: rc=${rc_cp}')
+		}
+	}
+	prev_slot_anchors := if same_shape && m.gdn_bufs.sr_slot_anchors.len == slots {
+		m.gdn_bufs.sr_slot_anchors.clone()
+	} else {
+		[]int{len: slots, init: 0}
+	}
+	prev_layer_anchors := if same_shape && m.gdn_bufs.sr_layer_anchors.len == int(total_ls) {
+		m.gdn_bufs.sr_layer_anchors.clone()
+	} else {
+		[]int{len: int(total_ls), init: 0}
+	}
+	if had_any {
+		m.free_suffix_replay_buffers()
+	}
+	m.gdn_bufs.d_sr_k = nk
+	m.gdn_bufs.d_sr_v = nv
+	m.gdn_bufs.d_sr_alpha = na
+	m.gdn_bufs.d_sr_beta = nb
+	m.gdn_bufs.sr_cap_anchors = cap_anchors
+	m.gdn_bufs.sr_layers = n_gdn
+	m.gdn_bufs.sr_slots = slots
+	m.gdn_bufs.sr_kh = kh
+	m.gdn_bufs.sr_vh = vh
+	m.gdn_bufs.sr_dk = dk
+	m.gdn_bufs.sr_dv = dv
+	m.gdn_bufs.sr_slot_anchors = prev_slot_anchors
+	m.gdn_bufs.sr_layer_anchors = prev_layer_anchors
 }

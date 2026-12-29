@@ -2,7 +2,7 @@
 
 // Shared internal constants, inline helpers, and launchers for MoE router top-k TUs.
 
-#include "es_kernels/moe.h"
+#include "es_kernels/types.h"
 #include "common/es_pdl.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

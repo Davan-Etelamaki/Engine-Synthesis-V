@@ -839,14 +839,15 @@ _fv_run_gpu_tests_fast() {
 }
 
 _fv_run_gpu_chain_lane() {
-    local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" local_cuda_dir="$6" gpu_list_file="$7" gpu_count="$8" do_cuda_proofs="$9" mode="${10}" selftest_fixture="${11}" local_cuda_sha="${12:-}" max_tot="${13:-${jobs}}"
+    local root="$1" v_bin="$2" vcache="$3" work_tmp="$4" jobs="$5" local_cuda_dir="$6" gpu_list_file="$7" gpu_count="$8" do_cuda_proofs="$9" mode="${10}" selftest_fixture="${11}" local_cuda_sha="${12:-}" max_tot="${13:-$5}"
     local fail_fast_file="${work_tmp}/fail_fast"
     local grc=0 cprc=0
     if [[ "${gpu_count}" -gt 0 ]]; then
         local tg0 tg1
         tg0="$(now_ms)"
         set +e
-        _fv_run_gpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${local_cuda_sha}"
+        ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${BASHPID:-$$}" ESV_FV_MAX_TOTAL="${max_tot}" \
+            _fv_run_gpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${local_cuda_sha}"
         grc=$?
         set -e
         tg1="$(now_ms)"
@@ -1092,7 +1093,8 @@ _fv_run_cov_spills_comp_lane() {
         local ct_eff=""
         ct_eff="$(_fv_dynamic_spills_jobs "${work_tmp}" "${my_lane_pid}" "${cjobs}" "${max_tot}" "${max_tot}")"
         ct0="$(now_ms)"
-        _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}/cpu_tools_tmp" "${ct_eff}" "${ct_list}"
+        ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${my_lane_pid}" ESV_FV_MAX_TOTAL="${max_tot}" \
+            _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}/cpu_tools_tmp" "${ct_eff}" "${ct_list}"
         ct_rc=$?
         ct1="$(now_ms)"
         ct_ms=$((ct1 - ct0))

@@ -309,6 +309,7 @@ pub fn (mut m Qwen4Arenas) close() {
 		m.gdn_bufs.d_log_len = unsafe { nil }
 		m.gdn_bufs.host_log_len = []int{}
 	}
+	m.free_suffix_replay_buffers()
 	if m.gdn_bufs.d_parent_idx != unsafe { nil } {
 		cuda.free_device(voidptr(m.gdn_bufs.d_parent_idx))
 		m.gdn_bufs.d_parent_idx = unsafe { nil }

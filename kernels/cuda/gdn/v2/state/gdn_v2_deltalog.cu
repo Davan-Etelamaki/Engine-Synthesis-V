@@ -297,8 +297,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
             if (tid == 0 && slot_live) {
                 float a_in = __half2float(a_proj[tok * vh + h]);
                 float b_in = __half2float(b_proj[tok * vh + h]);
-                sh_g_step[t] = -dl_fast_expf(a_log[h]) * softplus_f(a_in + dt_bias[h]);
-                sh_beta[t]   = sigmoid_f(b_in);
+                sh_g_step[t] = dl_safe_g_step(a_log[h], a_in, dt_bias[h]);
+                sh_beta[t]   = isfinite(b_in) ? sigmoid_f(b_in) : (b_in > 0.0f ? 1.0f : 0.0f);
             }
             __syncthreads();
 
@@ -472,7 +472,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
         __syncthreads();
 
         if (v_conv_live) {
-            float exp_G0 = dl_fast_expf(G_end_0);
+            float exp_G0 = dl_safe_exp_decay(G_end_0);
             float v_pred = exp_G0 * sh_S0k[tid];
             float o_acc  = exp_G0 * sh_S0q[tid];
             for (int j = 0; j < r; ++j) {
@@ -670,7 +670,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
             __syncthreads();
 
             if (v_conv_live) {
-                float exp_Gt = dl_fast_expf(G_end_t);
+                float exp_Gt = dl_safe_exp_decay(G_end_t);
                 float v_pred = exp_Gt * sh_S0k[t * DL_V_TILE + tid];
                 float o_acc  = exp_Gt * sh_S0q[t * DL_V_TILE + tid];
 
@@ -902,6 +902,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_flush_all_kernel(
 {
     es_internal::es_pdl_wait();
 
+    if (target_slot < 0 || target_slot >= max_slots || window_w <= 0) {
+        gdn_pdl_trigger();
+        return;
+    }
     int r = d_log_len ? d_log_len[target_slot] : 0;
     if (r <= 0) {
         gdn_pdl_trigger();
@@ -951,7 +955,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_flush_all_kernel(
     int64_t log_g_base = (ls * window_w) * vh;
 
     float G_r = deltalog_g[log_g_base + (int64_t)(r - 1) * vh + h];
-    float decay_r = dl_fast_expf(G_r);
+    float decay_r = dl_safe_exp_decay(G_r);
 
     SsmT* ss_head = base_ssm_state + ls * ssm_per_ls + (int64_t)h * dk * dv;
     constexpr uintptr_t align_mask = (sizeof(SsmT) == 4) ? 15u : 7u;
@@ -1076,9 +1080,10 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_flush_all_kernel(
     gdn_pdl_trigger();
 }
 
-__global__ void gdn_v2_deltalog_reset_len_kernel(int32_t* __restrict__ d_log_len, int32_t target_slot) {
+__global__ void gdn_v2_deltalog_reset_len_kernel(
+    int32_t* __restrict__ d_log_len, int32_t target_slot, int32_t max_slots) {
     es_internal::es_pdl_wait();
-    if (d_log_len) d_log_len[target_slot] = 0;
+    if (d_log_len && target_slot >= 0 && target_slot < max_slots) d_log_len[target_slot] = 0;
     gdn_pdl_trigger();
 }
 
@@ -1291,7 +1296,7 @@ es_status_t launch_deltalog_flush_all(
 
     cudaError_t err_r = gdn_launch_kernel_pdl(
         gdn_v2_deltalog_reset_len_kernel, dim3(1, 1, 1), dim3(1, 1, 1), 0, cu_stream,
-        d_log_len, target_slot);
+        d_log_len, target_slot, max_slots);
     if (err_r != cudaSuccess) {
         fprintf(stderr, "[%s:reset] launch failed: %s\n", tag, cudaGetErrorString(err_r));
         return ES_ERR_CUDA;

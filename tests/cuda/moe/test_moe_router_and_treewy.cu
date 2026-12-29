@@ -40,7 +40,7 @@ extern "C" {
 es_status_t es_moe_spec_budget_f32(
     int32_t* expert_ids, float* expert_weights,
     int32_t rows, int32_t stride, int32_t top_k, int32_t num_experts,
-    int32_t budget_b, es_stream_t stream);
+    int32_t budget_b, int32_t root_stride, es_stream_t stream);
 
 es_status_t es_nvfp4_paged_attn_decode_tree(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
@@ -430,10 +430,11 @@ void run_experts_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim,
 
 void run_moe_spec_budget_case(
     int32_t rows, int32_t top_k, int32_t num_experts, int32_t budget_b,
-    bool with_shared, const TestArgs& args, int& fails)
+    int32_t bsz, bool with_shared, const TestArgs& args, int& fails)
 {
-    Xorshift32 rng(0x5EC0u + (uint32_t)(rows * 31 + budget_b));
+    Xorshift32 rng(0x5EC0u + (uint32_t)(rows * 31 + budget_b + bsz * 7));
     const int32_t stride = with_shared ? (top_k + 1) : top_k;
+    const int32_t root_stride = (bsz <= 1) ? rows : (rows / bsz);
     std::vector<int32_t> h_ids_init((size_t)rows * stride, -1);
     std::vector<float> h_wts_init((size_t)rows * stride, 0.0f);
 
@@ -456,18 +457,20 @@ void run_moe_spec_budget_case(
         }
     }
 
-    // CPU reference
+    // CPU reference (pins every root row r % root_stride == 0).
     std::vector<int32_t> ref_ids = h_ids_init;
     std::vector<float> ref_wts = h_wts_init;
-    if (rows > 1 && budget_b > 0 && budget_b < num_experts) {
+    int32_t pinned = 0;
+    if (rows > 1 && root_stride > 1 && budget_b > 0 && budget_b < num_experts) {
         std::vector<uint8_t> keep((size_t)num_experts, 0u);
         std::vector<float> score((size_t)num_experts, 0.0f);
-        int32_t pinned = 0;
-        for (int k = 0; k < top_k; ++k) {
-            int32_t e = ref_ids[k];
-            if (e >= 0 && e < num_experts && !keep[e]) {
-                keep[e] = 2u;
-                ++pinned;
+        for (int r = 0; r < rows; r += root_stride) {
+            for (int k = 0; k < top_k; ++k) {
+                int32_t e = ref_ids[(size_t)r * stride + k];
+                if (e >= 0 && e < num_experts && !keep[e]) {
+                    keep[e] = 2u;
+                    ++pinned;
+                }
             }
         }
         for (int r = 0; r < rows; ++r) {
@@ -491,7 +494,8 @@ void run_moe_spec_budget_case(
             if (bi < 0) break;
             keep[bi] = 1u;
         }
-        for (int r = 1; r < rows; ++r) {
+        for (int r = 0; r < rows; ++r) {
+            if ((r % root_stride) == 0) continue;
             float orig_s = 0.0f, kept_s = 0.0f;
             for (int k = 0; k < top_k; ++k) {
                 int32_t e = ref_ids[(size_t)r * stride + k];
@@ -527,7 +531,7 @@ void run_moe_spec_budget_case(
     float us = timer.measure_us([&]() {
         CUDA_CHECK(cudaMemcpy(d_ids, h_ids_init.data(), h_ids_init.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_wts, h_wts_init.data(), h_wts_init.size() * sizeof(float), cudaMemcpyHostToDevice));
-        ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, budget_b, nullptr));
+        ES_CHECK(es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, budget_b, root_stride, nullptr));
     }, args.warmup, args.iters);
 
     std::vector<int32_t> h_ids(h_ids_init.size());
@@ -553,10 +557,11 @@ void run_moe_spec_budget_case(
                 ++mismatches;
             }
         }
-        // Row 0 must be 100% pinned and untouched.
-        if (r == 0) {
+        // Every request root row (r % root_stride == 0) must be 100% pinned and untouched.
+        if (root_stride > 0 && (r % root_stride) == 0) {
             for (int k = 0; k < top_k; ++k) {
-                if (h_ids[k] != h_ids_init[k] || std::fabs(h_wts[k] - h_wts_init[k]) > 1e-6f) ++mismatches;
+                size_t ridx = (size_t)r * stride + k;
+                if (h_ids[ridx] != h_ids_init[ridx] || std::fabs(h_wts[ridx] - h_wts_init[ridx]) > 1e-6f) ++mismatches;
             }
         }
         // Folded shared expert slot must be 100% untouched.
@@ -566,12 +571,17 @@ void run_moe_spec_budget_case(
         }
         if (has_kept && std::fabs(row_sum - 1.0f) > 1e-4f) ++mismatches;
     }
-    int32_t max_allowed = (rows > 1 && budget_b > 0 && budget_b < num_experts)
-        ? std::max(budget_b, top_k) : num_experts;
+    int32_t max_allowed = (rows > 1 && root_stride > 1 && budget_b > 0 && budget_b < num_experts)
+        ? std::max(budget_b, pinned) : num_experts;
     if ((int32_t)unique_routed.size() > max_allowed) ++mismatches;
 
+    // Invalid root_stride <= 0 must fail closed.
+    if (es_moe_spec_budget_f32(d_ids, d_wts, rows, stride, top_k, num_experts, budget_b, 0, nullptr) != ES_ERR_INVALID_ARG) {
+        ++mismatches;
+    }
+
     char label[64];
-    std::snprintf(label, sizeof(label), "moe_spec_budget_r%d_b%d_sh%d", rows, budget_b, with_shared ? 1 : 0);
+    std::snprintf(label, sizeof(label), "moe_spec_budget_r%d_b%d_bsz%d_sh%d", rows, budget_b, bsz, with_shared ? 1 : 0);
     bool pass = (mismatches == 0 && max_w_err < 1e-4f);
     report_case(label, pass, max_w_err, (float)mismatches, us, 0.0, 0.0, fails);
 
@@ -1051,10 +1061,13 @@ int main(int argc, char** argv) {
     if (args.bench) {
         run_experts_case(256, 512, 512, 8, 2, 4, args, fails);
     }
-    run_moe_spec_budget_case(8, 10, 512, 24, true, args, fails);
-    run_moe_spec_budget_case(6, 10, 512, 6, true, args, fails);
-    run_moe_spec_budget_case(1, 10, 512, 24, true, args, fails);
-    run_moe_spec_budget_case(8, 10, 512, 0, false, args, fails);
+    run_moe_spec_budget_case(8, 10, 512, 24, 1, true, args, fails);
+    run_moe_spec_budget_case(6, 10, 512, 6, 1, true, args, fails);
+    run_moe_spec_budget_case(1, 10, 512, 24, 1, true, args, fails);
+    run_moe_spec_budget_case(8, 10, 512, 0, 1, false, args, fails);
+    run_moe_spec_budget_case(8, 10, 512, 24, 2, true, args, fails);
+    run_moe_spec_budget_case(8, 10, 512, 12, 2, true, args, fails);
+    run_moe_spec_budget_case(2, 10, 512, 6, 2, true, args, fails);
     run_treewy_kv_attn_and_compact_case(args, fails);
     run_treewy_ple_case(args, fails);
     run_moe_law33_guard("moe_router_and_treewy_law33", args, fails);

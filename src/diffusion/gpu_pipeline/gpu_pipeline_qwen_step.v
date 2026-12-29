@@ -110,14 +110,15 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 	mut cur_x0 := step_scope.alloc(lat_bytes)!
 	mut prev_d := step_scope.alloc(lat_bytes)!
 	mut d_aux := step_scope.alloc(lat_bytes)!
+	eff_cache_mode := resolve_taylorseer_cache_mode(plan.cache_mode, stage.sampler)
 	use_pag := plan.guidance_mode == .pag && plan.pag_scale != 0.0
 	d_pert_vel := if use_pag { step_scope.alloc(lat_bytes)! } else { voidptr(unsafe { nil }) }
-	d_cache_buf := if plan.cache_mode != .none {
+	d_cache_buf := if eff_cache_mode != .none {
 		step_scope.alloc(lat_bytes)!
 	} else {
 		voidptr(unsafe { nil })
 	}
-	use_rel_l1_cache := plan.cache_mode == .teacache || plan.cache_mode == .fbcache
+	use_rel_l1_cache := eff_cache_mode == .teacache || eff_cache_mode == .fbcache
 	d_cache_prev_x := if use_rel_l1_cache {
 		step_scope.alloc(lat_bytes)!
 	} else {
@@ -453,7 +454,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 	mut taylor_valid_ord := -1
 	mut taylor_last_kf := -1
 	mut taylor_last_gap := 0
-	if plan.cache_mode == .taylorseer {
+	mut taylor_cond := TaylorSeerCondSnapshot{}
+	if eff_cache_mode == .taylorseer {
 		guidance.validate_feature_forecast_cfg(guidance.FeatureForecastConfig{
 			order:       cache_order
 			feature_dim: lat_elems
@@ -469,7 +471,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 		branch_depth: 0
 		interval:     cache_interval
 	}
-	mut deep_cache := if plan.cache_mode == .deepcache {
+	mut deep_cache := if eff_cache_mode == .deepcache {
 		guidance.new_skip_branch_cache_state(&deep_cfg)!
 	} else {
 		guidance.SkipBranchCacheState{}
@@ -482,7 +484,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 	graph_bsz := if can_batch_cfg { 2 } else { 1 }
 	// Arbitrary patch_size >= 1 is now graph-capturable via diff_patchify_bf16 / diff_unpatchify_bf16.
 	use_graph_replay := use_prefix_kv && (!use_cfg || can_batch_cfg) && !has_ctrl
-		&& total_steps > 1 && stage.sampler != .heun && plan.cache_mode == .none
+		&& total_steps > 1 && stage.sampler != .heun && eff_cache_mode == .none
 		&& !plan.edm_precond && plan.guidance_mode != .pag && !has_prompt_switch
 		&& !use_regional && !use_ref_adain && !use_ctrl_hint
 	mut h_prev := f64(0.0)
@@ -571,10 +573,39 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			d_model_in = d_aux
 		}
 
+		// Flush TaylorSeer ring on prompt switch, Fun-ControlNet signature flip,
+		// inpaint mask boundary transition, CFG scale jump, or cache interval change.
+		if eff_cache_mode == .taylorseer {
+			mask_phase := if !use_inpaint_blend {
+				0
+			} else if plan.soft_blend.enabled && step_idx > 0 {
+				2
+			} else {
+				1
+			}
+			cur_taylor_cfg := if use_cfg { stage.cfg_scale } else { f32(1.0) }
+			cur_cond := TaylorSeerCondSnapshot{
+				initialized: true
+				prompt:      step_prompt
+				fun_sig:     last_fun_sig
+				mask_phase:  mask_phase
+				cfg_scale:   cur_taylor_cfg
+				interval:    cache_interval
+			}
+			if taylorseer_cond_changed(&taylor_cond, &cur_cond) {
+				taylorseer_flush_ring_gpu(d_taylor_ring, cache_order, lat_bytes, rt.stream,
+					'taylor.flush_cond')!
+				taylor_valid_ord = -1
+				taylor_last_kf = -1
+				taylor_last_gap = 0
+			}
+			taylor_cond = cur_cond
+		}
+
 		// Optional step cache decision (device-resident residual/feature buffers).
 		mut reused_cache := false
-		if plan.cache_mode != .none {
-			match plan.cache_mode {
+		if eff_cache_mode != .none {
+			match eff_cache_mode {
 				.teacache {
 					mut rel_l1 := 0.0
 					if !tea_state.needs_force_recompute(step_idx, tea_cfg) {
@@ -727,8 +758,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 				gpu_qwen.qwen_dit_checked_ok(cuda.memcpy_async(d_cfg, d_aux, lat_bytes,
 					cuda.cuda_memcpy_device_to_device, rt.stream), 'edm.out_copy')!
 			}
-			if plan.cache_mode != .none {
-				match plan.cache_mode {
+			if eff_cache_mode != .none {
+				match eff_cache_mode {
 					.teacache {
 						gpu_qwen.qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_cfg) },
 							unsafe { &f32(cur_lat) }, unsafe { &f32(d_cache_buf) }, n64, f32(1.0),
@@ -742,17 +773,17 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 						fb_state.mark_tail_committed()!
 					}
 					.taylorseer {
+						prev_last_kf := taylor_last_kf
+						prev_last_gap := taylor_last_gap
 						rec_order, gap, next_last_gap := taylorseer_next_record_params(taylor_valid_ord,
-							taylor_last_kf, taylor_last_gap, cache_order, step_idx)!
+							prev_last_kf, prev_last_gap, cache_order, step_idx)!
+						if taylorseer_is_gap_change(prev_last_gap, prev_last_kf, step_idx) {
+							taylorseer_flush_ring_gpu(d_taylor_ring, cache_order, lat_bytes,
+								rt.stream, 'taylor.reset_gap')!
+						}
 						gpu_qwen.qwen_dit_checked_ok(cuda.diff_taylorseer_record_f32(unsafe { &f32(d_cfg) },
 							unsafe { &f32(d_taylor_ring) }, i32(rec_order), i32(gap), n64,
 							rt.stream), 'taylor.record')!
-						if taylor_last_gap > 0 && gap != taylor_last_gap && cache_order >= 2 {
-							off_bytes := core.checked_mul_u64(u64(2), lat_bytes)!
-							hi_bytes := core.checked_mul_u64(u64(cache_order - 1), lat_bytes)!
-							gpu_qwen.qwen_dit_checked_ok(cuda.memset_async(gpu_weights.gpu_ptr_add(d_taylor_ring,
-								off_bytes), 0, hi_bytes, rt.stream), 'taylor.reset_hi')!
-						}
 						taylor_valid_ord = rec_order
 						taylor_last_kf = step_idx
 						taylor_last_gap = next_last_gap
@@ -800,7 +831,8 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan &core.WorkflowPlan, stag
 			.heun {
 				gpu_weights.flow_euler_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(d_cfg) },
 					unsafe { &f32(d_aux) }, n64, dt, rt.stream)!
-				if sigma_next > 0.0 {
+				// Skip redundant step-2 DiT evaluation on TaylorSeer cache hits (uses Euler predictor).
+				if !heun_should_skip_corrector(reused_cache, eff_cache_mode, sigma_next) {
 					mut d_heun_in := d_aux
 					if use_ctrl_hint {
 						qp_apply_control_hint_device(d_aux, d_ctrl_hint, d_ctrl_in, lat_elems,

@@ -313,6 +313,18 @@ pub fn (mut sb Qwen4SlotBank) reset_slot_state(slot int) {
 	if slot < m.gdn_bufs.host_log_len.len {
 		m.gdn_bufs.host_log_len[slot] = 0
 	}
+	if slot >= 0 && slot < m.gdn_bufs.sr_slot_anchors.len {
+		m.gdn_bufs.sr_slot_anchors[slot] = 0
+	}
+	if slot >= 0 && m.gdn_bufs.sr_slots > 0 && slot < m.gdn_bufs.sr_slots
+		&& m.gdn_bufs.sr_layers > 0 {
+		for li := 0; li < m.gdn_bufs.sr_layers; li++ {
+			ls_i := li * m.gdn_bufs.sr_slots + slot
+			if ls_i < m.gdn_bufs.sr_layer_anchors.len {
+				m.gdn_bufs.sr_layer_anchors[ls_i] = 0
+			}
+		}
+	}
 	if slot < m.gdn_bufs.slot_gdn_is_i8.len {
 		m.gdn_bufs.slot_gdn_is_i8[slot] = false
 	}
@@ -981,5 +993,299 @@ pub fn (mut sb Qwen4SlotBank) append_dflash2_context_kv(slot_ids []i32, ring_pos
 	eff_new := if bsz * n_new > cap { cap / bsz } else { n_new }
 	for b in 0 .. bsz {
 		sb.dflash.note_ring_append(int(slot_ids[b]), int(ring_pos[b]), eff_new)
+	}
+}
+
+fn sr_silu_f32(x f32) f32 {
+	if math.is_nan(f64(x)) {
+		return 0.0
+	}
+	if x > 88.0 {
+		return x
+	}
+	if x < -88.0 {
+		return 0.0
+	}
+	return f32(f64(x) / (1.0 + math.exp(-f64(x))))
+}
+
+fn sr_sigmoid_f32(x f32) f32 {
+	if math.is_nan(f64(x)) {
+		return 0.0
+	}
+	if math.is_inf(f64(x), 0) {
+		return if x > 0.0 { f32(1.0) } else { f32(0.0) }
+	}
+	if x > 88.0 {
+		return 1.0
+	}
+	if x < -88.0 {
+		return 0.0
+	}
+	return f32(1.0 / (1.0 + math.exp(-f64(x))))
+}
+
+fn sr_safe_alpha_f32(a_log_v f32, a_in f32, dt_bias_v f32) f32 {
+	if math.is_nan(f64(a_log_v)) || math.is_inf(f64(a_log_v), 0) {
+		return 1.0
+	}
+	sp_in := f64(a_in) + f64(dt_bias_v)
+	mut sp := f64(0.0)
+	if math.is_nan(sp_in) || math.is_inf(sp_in, 0) {
+		sp = if sp_in > 0.0 { 104.0 } else { 0.0 }
+	} else if sp_in > 20.0 {
+		sp = sp_in
+	} else {
+		sp = math.log(1.0 + math.exp(sp_in))
+	}
+	if math.is_nan(sp) || math.is_inf(sp, 0) || sp <= 0.0 {
+		return 1.0
+	}
+	mut a_log_c := f64(a_log_v)
+	if a_log_c < -88.0 {
+		a_log_c = -88.0
+	} else if a_log_c > 88.0 {
+		a_log_c = 88.0
+	}
+	mut g := -math.exp(a_log_c) * sp
+	if math.is_nan(g) || math.is_inf(g, 0) || g < -104.0 {
+		g = -104.0
+	} else if g > 0.0 {
+		g = 0.0
+	}
+	alpha := math.exp(g)
+	if math.is_nan(alpha) || math.is_inf(alpha, 0) {
+		return 0.0
+	}
+	if alpha < 0.0 {
+		return 0.0
+	}
+	if alpha > 1.0 {
+		return 1.0
+	}
+	return f32(alpha)
+}
+
+pub fn (mut sb Qwen4SlotBank) record_suffix_replay_anchors(slot int, layer_idx int, k_f16 []u16, v_f16 []u16, alpha_f32 []f32, beta_f32 []f32, n_anchors int, append_mode bool) ! {
+	mut m := sb.arenas
+	if !m.cfg.suffix_replay_enabled || m.cfg.kv_codec != 'gdn_suffix_replay' {
+		return error('record_suffix_replay_anchors: kv_codec=gdn_suffix_replay not active')
+	}
+	if !m.cfg.gdn_state_f16 {
+		return error('record_suffix_replay_anchors: gdn_suffix_replay requires gdn_state_f16=true')
+	}
+	if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		return error('record_suffix_replay_anchors: CUDA runtime required')
+	}
+	n_gdn := m.manifest.cfg.gdn_layer_count()
+	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	if n_gdn <= 0 || slots <= 0 || slot < 0 || slot >= slots || layer_idx < 0 || layer_idx >= n_gdn {
+		return error('record_suffix_replay_anchors: invalid slot=${slot}/${slots} or layer_idx=${layer_idx}/${n_gdn}')
+	}
+	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
+	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
+	dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	if kh <= 0 || vh <= 0 || (vh % kh) != 0 || dk <= 0 || dk > 128 || dv <= 0 || dv > 128 {
+		return error('record_suffix_replay_anchors: invalid head dims kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
+	}
+	if n_anchors <= 0 || n_anchors > sr_max_anchors {
+		return error('record_suffix_replay_anchors: n_anchors=${n_anchors} out of range 1..${sr_max_anchors}')
+	}
+	exp_k := sr_checked_mul_u64(sr_checked_mul_u64(u64(n_anchors), u64(kh))!, u64(dk))!
+	exp_v := sr_checked_mul_u64(sr_checked_mul_u64(u64(n_anchors), u64(vh))!, u64(dv))!
+	exp_ab := sr_checked_mul_u64(u64(n_anchors), u64(vh))!
+	if u64(k_f16.len) != exp_k || u64(v_f16.len) != exp_v || u64(alpha_f32.len) != exp_ab
+		|| u64(beta_f32.len) != exp_ab {
+		return error('record_suffix_replay_anchors: length mismatch k=${k_f16.len}/${exp_k} v=${v_f16.len}/${exp_v} alpha=${alpha_f32.len}/${exp_ab} beta=${beta_f32.len}/${exp_ab}')
+	}
+	for i, a in alpha_f32 {
+		if math.is_nan(f64(a)) || math.is_inf(f64(a), 0) || a < f32(0.0) || a > f32(1.0) {
+			return error('record_suffix_replay_anchors: invalid alpha[${i}]=${a} (must be finite in [0,1])')
+		}
+	}
+	for i, b in beta_f32 {
+		if math.is_nan(f64(b)) || math.is_inf(f64(b), 0) || b < f32(0.0) {
+			return error('record_suffix_replay_anchors: invalid beta[${i}]=${b} (must be finite and >= 0)')
+		}
+	}
+	ls_idx := layer_idx * slots + slot
+	same_shape := m.gdn_bufs.d_sr_k != unsafe { nil } && m.gdn_bufs.sr_layers == n_gdn
+		&& m.gdn_bufs.sr_slots == slots && m.gdn_bufs.sr_kh == kh && m.gdn_bufs.sr_vh == vh
+		&& m.gdn_bufs.sr_dk == dk && m.gdn_bufs.sr_dv == dv
+		&& m.gdn_bufs.sr_layer_anchors.len == n_gdn * slots
+	cur_len := if append_mode && same_shape { m.gdn_bufs.sr_layer_anchors[ls_idx] } else { 0 }
+	if cur_len > sr_max_anchors - n_anchors {
+		if same_shape {
+			m.gdn_bufs.sr_layer_anchors[ls_idx] = 0
+			m.gdn_bufs.sr_slot_anchors[slot] = 0
+		}
+		return error('record_suffix_replay_anchors: capacity exceeded (${cur_len} + ${n_anchors} > ${sr_max_anchors})')
+	}
+	new_total := cur_len + n_anchors
+	m.ensure_suffix_replay_buffers(new_total)!
+	k_ls, v_ls, ab_ls := sr_slot_strides(m.gdn_bufs.sr_cap_anchors, kh, vh, dk, dv)!
+	k_off := sr_checked_mul_u64(sr_checked_mul_u64(u64(cur_len), u64(kh))!, u64(dk) * 2)!
+	v_off := sr_checked_mul_u64(sr_checked_mul_u64(u64(cur_len), u64(vh))!, u64(dv) * 2)!
+	ab_off := sr_checked_mul_u64(u64(cur_len), u64(vh) * 4)!
+	k_bytes := sr_checked_mul_u64(exp_k, 2)!
+	v_bytes := sr_checked_mul_u64(exp_v, 2)!
+	ab_bytes := sr_checked_mul_u64(exp_ab, 4)!
+	if k_off + k_bytes > k_ls || v_off + v_bytes > v_ls || ab_off + ab_bytes > ab_ls {
+		m.gdn_bufs.sr_layer_anchors[ls_idx] = 0
+		m.gdn_bufs.sr_slot_anchors[slot] = 0
+		return error('record_suffix_replay_anchors: byte bounds exceeded for slot=${slot} layer=${layer_idx}')
+	}
+	base_idx := u64(ls_idx)
+	mut dsts := [
+		unsafe { voidptr(u64(m.gdn_bufs.d_sr_k) + base_idx * k_ls + k_off) },
+		unsafe { voidptr(u64(m.gdn_bufs.d_sr_v) + base_idx * v_ls + v_off) },
+		unsafe { voidptr(u64(m.gdn_bufs.d_sr_alpha) + base_idx * ab_ls + ab_off) },
+		unsafe { voidptr(u64(m.gdn_bufs.d_sr_beta) + base_idx * ab_ls + ab_off) },
+	]
+	mut srcs := [
+		voidptr(k_f16.data),
+		voidptr(v_f16.data),
+		voidptr(alpha_f32.data),
+		voidptr(beta_f32.data),
+	]
+	mut sizes := [k_bytes, v_bytes, ab_bytes, ab_bytes]
+	rc := cuda.memcpy_batch_async(unsafe { &dsts[0] }, unsafe { &srcs[0] }, unsafe { &sizes[0] },
+		4, cuda.cuda_memcpy_host_to_device, voidptr(m.streams.compute))
+	if rc != 0 {
+		m.gdn_bufs.sr_layer_anchors[ls_idx] = 0
+		m.gdn_bufs.sr_slot_anchors[slot] = 0
+		return error('record_suffix_replay_anchors: batch h2d failed (slot=${slot}, layer=${layer_idx}): rc=${rc}')
+	}
+	rc_sync := cuda.stream_synchronize(m.streams.compute)
+	if rc_sync != 0 {
+		m.gdn_bufs.sr_layer_anchors[ls_idx] = 0
+		m.gdn_bufs.sr_slot_anchors[slot] = 0
+		return error('record_suffix_replay_anchors: stream_synchronize failed: rc=${rc_sync}')
+	}
+	m.gdn_bufs.sr_layer_anchors[ls_idx] = new_total
+	mut min_len := new_total
+	for li := 0; li < n_gdn; li++ {
+		l_len := m.gdn_bufs.sr_layer_anchors[li * slots + slot]
+		if l_len < min_len {
+			min_len = l_len
+		}
+	}
+	m.gdn_bufs.sr_slot_anchors[slot] = min_len
+}
+
+pub fn (mut sb Qwen4SlotBank) record_suffix_replay_from_layer(gdn_idx int, layer_idx int, slot_ids []i32, bsz int, rows int, kh int, vh int, dk int, dv int, conv_w voidptr, conv_b voidptr) ! {
+	mut m := sb.arenas
+	if !m.cfg.suffix_replay_enabled || m.cfg.kv_codec != 'gdn_suffix_replay' || !m.cfg.gdn_state_f16
+		|| m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		return
+	}
+	if gdn_idx < 0 || layer_idx < 0 || bsz <= 0 || rows <= 0 || (rows % bsz) != 0 || kh <= 0
+		|| vh <= 0 || dk <= 0 || dv <= 0 {
+		return error('record_suffix_replay_from_layer: invalid dims gdn_idx=${gdn_idx} layer=${layer_idx} bsz=${bsz} rows=${rows} kh=${kh} vh=${vh} dk=${dk} dv=${dv}')
+	}
+	if m.act.q_buf == unsafe { nil } || m.act.gdn_a_buf == unsafe { nil }
+		|| m.act.gdn_b_buf == unsafe { nil } || m.gdn_bufs.base_conv_state == unsafe { nil }
+		|| m.gdn_bufs.a_log_f32 == unsafe { nil } || m.gdn_bufs.dt_bias_f32 == unsafe { nil }
+		|| conv_w == unsafe { nil } {
+		return error('record_suffix_replay_from_layer: missing required GDN device buffers')
+	}
+	width := 2 * kh * dk + vh * dv
+	cs, _ := m.gdn_strides()
+	if cs != sr_checked_mul_u64(u64(width), 8)! {
+		return error('record_suffix_replay_from_layer: conv_stride=${cs} != expected ${width * 8} (requires kernel_dim=4 fp16)')
+	}
+	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	seq_len := rows / bsz
+	rc_s := cuda.stream_synchronize(m.streams.compute)
+	if rc_s != 0 {
+		return error('record_suffix_replay_from_layer: pre-read sync failed: rc=${rc_s}')
+	}
+	mut qkv_h := []u16{len: rows * width}
+	mut a_h := []u16{len: rows * vh}
+	mut b_h := []u16{len: rows * vh}
+	mut cw_h := []u16{len: width * 4}
+	mut cb_h := []u16{len: if conv_b != unsafe { nil } { width } else { 0 }}
+	mut a_log_h := []f32{len: vh}
+	mut dt_bias_h := []f32{len: vh}
+	if cuda.memcpy_sync(qkv_h.data, m.act.q_buf, u64(qkv_h.len) * 2, cuda.cuda_memcpy_device_to_host) != 0
+		|| cuda.memcpy_sync(a_h.data, m.act.gdn_a_buf, u64(a_h.len) * 2, cuda.cuda_memcpy_device_to_host) != 0
+		|| cuda.memcpy_sync(b_h.data, m.act.gdn_b_buf, u64(b_h.len) * 2, cuda.cuda_memcpy_device_to_host) != 0
+		|| cuda.memcpy_sync(cw_h.data, conv_w, u64(cw_h.len) * 2, cuda.cuda_memcpy_device_to_host) != 0
+		|| cuda.memcpy_sync(a_log_h.data, unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(layer_idx) * 256) }, u64(vh) * 4, cuda.cuda_memcpy_device_to_host) != 0
+		|| cuda.memcpy_sync(dt_bias_h.data, unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(layer_idx) * 256) }, u64(vh) * 4, cuda.cuda_memcpy_device_to_host) != 0 {
+		return error('record_suffix_replay_from_layer: d2h read failed (layer=${layer_idx})')
+	}
+	if conv_b != unsafe { nil } {
+		if cuda.memcpy_sync(cb_h.data, conv_b, u64(cb_h.len) * 2, cuda.cuda_memcpy_device_to_host) != 0 {
+			return error('record_suffix_replay_from_layer: conv_b d2h read failed (layer=${layer_idx})')
+		}
+	}
+	k_col_base := kh * dk
+	v_col_base := 2 * kh * dk
+	for b := 0; b < bsz; b++ {
+		slot := if b < slot_ids.len { int(slot_ids[b]) } else { 0 }
+		if slot < 0 || slot >= slots {
+			return error('record_suffix_replay_from_layer: invalid slot=${slot}/${slots}')
+		}
+		mut conv_st := []u16{len: width * 4}
+		cs_ptr := unsafe { voidptr(u64(m.gdn_bufs.base_conv_state) + (u64(gdn_idx) * u64(slots) + u64(slot)) * cs) }
+		if cuda.memcpy_sync(conv_st.data, cs_ptr, cs, cuda.cuda_memcpy_device_to_host) != 0 {
+			return error('record_suffix_replay_from_layer: conv_state d2h read failed (slot=${slot})')
+		}
+		mut k_out := []u16{len: seq_len * kh * dk}
+		mut v_out := []u16{len: seq_len * vh * dv}
+		mut alpha_out := []f32{len: seq_len * vh}
+		mut beta_out := []f32{len: seq_len * vh}
+		mut k_tmp := []f32{len: dk}
+		for t := 0; t < seq_len; t++ {
+			tok := b * seq_len + t
+			row_off := tok * width
+			for kg := 0; kg < kh; kg++ {
+				mut kn := f64(0.0)
+				for i := 0; i < dk; i++ {
+					c := k_col_base + kg * dk + i
+					co := c * 4
+					conv_st[co] = conv_st[co + 1]
+					conv_st[co + 1] = conv_st[co + 2]
+					conv_st[co + 2] = conv_st[co + 3]
+					conv_st[co + 3] = qkv_h[row_off + c]
+					mut acc := if conv_b != unsafe { nil } { adapters.f16_bits_to_f32(cb_h[c]) } else { f32(0.0) }
+					for j := 0; j < 4; j++ {
+						acc += adapters.f16_bits_to_f32(conv_st[co + j]) * adapters.f16_bits_to_f32(cw_h[co + j])
+					}
+					kv := sr_silu_f32(acc)
+					k_tmp[i] = kv
+					kn += f64(kv) * f64(kv)
+				}
+				inv_n := f32(1.0 / math.sqrt(kn + 1e-6))
+				ko := (t * kh + kg) * dk
+				for i := 0; i < dk; i++ {
+					k_out[ko + i] = adapters.f32_to_f16_bits(k_tmp[i] * inv_n)
+				}
+			}
+			for h := 0; h < vh; h++ {
+				vo := (t * vh + h) * dv
+				for j := 0; j < dv; j++ {
+					c := v_col_base + h * dv + j
+					co := c * 4
+					conv_st[co] = conv_st[co + 1]
+					conv_st[co + 1] = conv_st[co + 2]
+					conv_st[co + 2] = conv_st[co + 3]
+					conv_st[co + 3] = qkv_h[row_off + c]
+					mut acc := if conv_b != unsafe { nil } { adapters.f16_bits_to_f32(cb_h[c]) } else { f32(0.0) }
+					for j2 := 0; j2 < 4; j2++ {
+						acc += adapters.f16_bits_to_f32(conv_st[co + j2]) * adapters.f16_bits_to_f32(cw_h[co + j2])
+					}
+					v_out[vo + j] = adapters.f32_to_f16_bits(sr_silu_f32(acc))
+				}
+				ab_i := t * vh + h
+				a_in := adapters.f16_bits_to_f32(a_h[tok * vh + h])
+				b_in := adapters.f16_bits_to_f32(b_h[tok * vh + h])
+				alpha_out[ab_i] = sr_safe_alpha_f32(a_log_h[h], a_in, dt_bias_h[h])
+				beta_out[ab_i] = sr_sigmoid_f32(b_in)
+			}
+		}
+		sb.record_suffix_replay_anchors(slot, gdn_idx, k_out, v_out, alpha_out, beta_out, seq_len, true)!
 	}
 }

@@ -218,12 +218,16 @@ mut:
 }
 
 struct VcovState {
-	cfg       RunnerConfig
-	jobs_list []VcovJob
-	base_env  map[string]string
-	vcache    string
-	timeout_b string
-	repo_real string
+	cfg          RunnerConfig
+	jobs_list    []VcovJob
+	base_env     map[string]string
+	vcache       string
+	timeout_b    string
+	repo_real    string
+	base_jobs    int
+	dyn_max_jobs int
+	fv_work_tmp  string
+	fv_lane_pid  int
 mut:
 	q_mu             &sync.Mutex = sync.new_mutex()
 	out_mu           &sync.Mutex = sync.new_mutex()
@@ -564,6 +568,26 @@ fn (mut st VcovState) run_worker(worker_id int) {
 			return
 		}
 		st.q_mu.lock()
+		if worker_id >= st.base_jobs {
+			for !st.failed && st.next_idx < st.jobs_list.len {
+				st.q_mu.unlock()
+				if st.is_failed() {
+					return
+				}
+				avail := dynamic_runner_jobs(st.base_jobs, st.dyn_max_jobs, st.fv_work_tmp,
+					st.fv_lane_pid)
+				if worker_id < avail {
+					st.q_mu.lock()
+					break
+				}
+				time.sleep(50 * time.millisecond)
+				st.q_mu.lock()
+			}
+			if st.failed || st.next_idx >= st.jobs_list.len {
+				st.q_mu.unlock()
+				return
+			}
+		}
 		if st.next_idx >= st.jobs_list.len {
 			st.q_mu.unlock()
 			return
@@ -758,19 +782,44 @@ fn run_vcov_mode(cfg RunnerConfig, test_files []string, file_hash map[string]str
 
 	timeout_b := os.find_abs_path_of_executable('timeout') or { '' }
 	repo_real := os.real_path(cfg.repo).trim_right('/')
+	host_nr := runtime.nr_cpus()
+	cg_lim := read_cgroup_cpu_quota_limit()
+	nr := if cg_lim > 0 && cg_lim < host_nr { cg_lim } else { host_nr }
+	base_jobs := clamp_jobs(cfg.jobs, true, nr, os.getenv_opt('ESV_MAX_TOTAL_JOBS') or { '' })
+	fv_work_tmp := os.getenv('ESV_FV_WORK_TMP')
+	fv_lane_pid := os.getenv('ESV_FV_LANE_PID').int()
+	env_max_total := os.getenv('ESV_FV_MAX_TOTAL').int()
+	raw_hard_cap := if nr > 2 { (nr - 1) / 2 } else { 1 }
+	hard_cap := if raw_hard_cap > 6 { 6 } else { raw_hard_cap }
+	mut dyn_max_jobs := if base_jobs < jobs_list.len { base_jobs } else { jobs_list.len }
+	if fv_work_tmp != '' && env_max_total > base_jobs {
+		mut cap_max := env_max_total
+		if cap_max > hard_cap {
+			cap_max = hard_cap
+		}
+		if cap_max > jobs_list.len {
+			cap_max = jobs_list.len
+		}
+		dyn_max_jobs = cap_max
+	}
+	if dyn_max_jobs < 1 {
+		dyn_max_jobs = 1
+	}
 	mut st := &VcovState{
-		cfg:       cfg
-		jobs_list: jobs_list
-		base_env:  base_env
-		vcache:    vcache
-		timeout_b: timeout_b
-		repo_real: repo_real
-		results:   []VcovResult{len: jobs_list.len}
+		cfg:          cfg
+		jobs_list:    jobs_list
+		base_env:     base_env
+		vcache:       vcache
+		timeout_b:    timeout_b
+		repo_real:    repo_real
+		base_jobs:    base_jobs
+		dyn_max_jobs: dyn_max_jobs
+		fv_work_tmp:  fv_work_tmp
+		fv_lane_pid:  fv_lane_pid
+		results:      []VcovResult{len: jobs_list.len}
 	}
 
-	mut worker_count := clamp_jobs(cfg.jobs, true, runtime.nr_cpus(), os.getenv_opt('ESV_MAX_TOTAL_JOBS') or {
-		''
-	})
+	mut worker_count := dyn_max_jobs
 	if worker_count > jobs_list.len {
 		worker_count = jobs_list.len
 	}

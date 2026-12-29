@@ -1,3 +1,4 @@
+#include "es_kernels/moe.h"
 #include "moe_route_internal.cuh"
 #include "common/es_stream_scratch.cuh"
 #include <atomic>
@@ -705,13 +706,15 @@ static es_status_t moe_topk_dispatch(
 
 // 1-CTA PDL-chained MoE-Spec expert budgeting (arXiv:2602.16052).
 // Operates in-place on [rows, stride] expert_ids / expert_weights:
-// - Pins all top_k routed experts of row 0 (preserves root token exactness).
+// - Pins all top_k routed experts of every root row (r % root_stride == 0),
+//   preserving lossless TV==0 exactness for row 0 and all sibling batch roots.
 // - Never touches folded shared expert slots (k >= top_k or eid == num_experts).
 // - Accumulates total routing weight per expert across rows 0..rows-1 and keeps
-//   pinned row-0 experts + highest-weight remaining experts up to budget_b unique
+//   pinned root experts + highest-weight remaining experts up to budget_b unique
 //   routed experts total.
-// - Drops pruned slots to (eid = -1, weight = 0.0f) and renormalizes surviving
-//   routed weights per row to preserve each row's original routed weight sum.
+// - Drops pruned slots on non-root rows to (eid = -1, weight = 0.0f) and
+//   renormalizes surviving routed weights per row to preserve each row's
+//   original routed weight sum.
 __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
     int32_t* __restrict__ expert_ids,
     float* __restrict__ expert_weights,
@@ -719,7 +722,8 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
     int32_t stride,
     int32_t top_k,
     int32_t num_experts,
-    int32_t budget_b)
+    int32_t budget_b,
+    int32_t root_stride)
 {
     extern __shared__ float sh_raw[];
     float* sh_score = sh_raw;
@@ -743,14 +747,17 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
     __syncthreads();
     es_internal::es_pdl_wait();
 
-    // Pin all routed experts of row 0.
+    // Pin all routed experts of every request root row (r % root_stride == 0).
     if (tid == 0) {
         int32_t pinned = 0;
-        for (int k = 0; k < top_k; ++k) {
-            int32_t eid = expert_ids[k];
-            if (eid >= 0 && eid < num_experts && sh_keep[eid] == 0u) {
-                sh_keep[eid] = 2u;
-                ++pinned;
+        for (int r = 0; r < rows; r += root_stride) {
+            const int32_t* r_ids = expert_ids + (int64_t)r * stride;
+            for (int k = 0; k < top_k; ++k) {
+                int32_t eid = r_ids[k];
+                if (eid >= 0 && eid < num_experts && sh_keep[eid] == 0u) {
+                    sh_keep[eid] = 2u;
+                    ++pinned;
+                }
             }
         }
         sh_pinned_cnt = pinned;
@@ -824,8 +831,11 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
         }
     }
 
-    // Prune dropped routed experts on rows 1..rows-1 and renormalize surviving weights.
-    for (int r = 1 + tid; r < rows; r += 256) {
+    // Prune dropped routed experts on non-root rows (r % root_stride != 0) and renormalize.
+    for (int r = tid; r < rows; r += 256) {
+        if ((r % root_stride) == 0) {
+            continue;
+        }
         int32_t* r_ids = expert_ids + (int64_t)r * stride;
         float* r_wts = expert_weights + (int64_t)r * stride;
         float orig_sum = 0.0f;
@@ -871,16 +881,21 @@ int es_get_moe_lda_enabled(void) {
 
 es_status_t es_moe_spec_budget_f32(
     int32_t* expert_ids, float* expert_weights, int32_t rows, int32_t stride,
-    int32_t top_k, int32_t num_experts, int32_t budget_b, es_stream_t stream)
+    int32_t top_k, int32_t num_experts, int32_t budget_b, int32_t root_stride,
+    es_stream_t stream)
 {
     if (!expert_ids || !expert_weights || rows < 0 || stride <= 0 ||
-        top_k <= 0 || top_k > stride || num_experts <= 0) return ES_ERR_INVALID_ARG;
-    if (rows <= 1 || budget_b <= 0 || budget_b >= num_experts) return ES_OK;
+        top_k <= 0 || top_k > stride || num_experts <= 0 || root_stride <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 1 || root_stride == 1 || budget_b <= 0 || budget_b >= num_experts) return ES_OK;
+    const int32_t eff_root_stride = (root_stride > rows) ? rows : root_stride;
     const size_t smem_bytes = (size_t)num_experts * (sizeof(float) + sizeof(uint8_t));
     if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
     cudaError_t err = es_internal::launch_kernel_pdl(
         moe_spec_budget_f32_kernel, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), smem_bytes,
-        (cudaStream_t)stream, expert_ids, expert_weights, rows, stride, top_k, num_experts, budget_b);
+        (cudaStream_t)stream, expert_ids, expert_weights, rows, stride, top_k, num_experts,
+        budget_b, eff_root_stride);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 

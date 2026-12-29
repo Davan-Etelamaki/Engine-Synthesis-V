@@ -20,6 +20,10 @@ constexpr int32_t k_cptc10_max_head_dim = 256;
 constexpr int32_t k_cptc10_ring_cap = 256;
 constexpr int32_t k_cptc10_w_eff = 240;
 constexpr int32_t k_cptc10_delta = 208;
+constexpr int32_t k_cptc10_dec_warps = 8;
+constexpr int32_t k_cptc10_dec_threads = k_cptc10_dec_warps * 32;  // 256
+constexpr size_t k_cptc10_lut_elems = 32768u + 1024u;              // 66 KiB in uint16_t
+constexpr size_t k_cptc10_max_smem_optin = 99u * 1024u;
 constexpr float k_cptc10_tab_sigma = 2.0f;
 
 // 64-entry symmetric E2M5 quantization table (m / 2^k, m < 64 => bit-exact in FP16 and BF16).
@@ -249,9 +253,8 @@ __global__ void sealkv_cptc10_encode_f16_kernel(
 // Fused 3-region rollback-proof SealKV CPTC-10 decode + attention kernel.
 // Uses 64 KiB paired-word zero-bank-conflict LUT for v0:
 //   index = ((w >> 1) << 6) | (lane << 1) | (w & 1)  (512 * 32 * 4 B = 64 KiB, 0% bank conflicts)
-// plus 2 KiB LUT for v1 (total 66 KiB dynamic shared memory).
-// 1 warp (32 threads) per Q head.
-__global__ void sealkv_cptc10_decode_attn_f16_kernel(
+// plus 2 KiB LUT for v1 shared across 8 warps/CTA (256 threads, ~16.7% occ on sm_89/sm_120a).
+__global__ __launch_bounds__(k_cptc10_dec_threads) void sealkv_cptc10_decode_attn_f16_kernel(
     const half* __restrict__ q_f16,
     const half* __restrict__ sink_k_f16,
     const half* __restrict__ sink_v_f16,
@@ -275,14 +278,20 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
     uint16_t* sh_lut_v0 = smem_u16;
     // 2 KiB LUT for v1 (1024 uint16_t)
     uint16_t* sh_lut_v1 = smem_u16 + 32768;
+    // Cross-warp online-softmax reduction scratch (byte offset 67584 is 16-byte aligned).
+    float* sh_m = reinterpret_cast<float*>(smem_u16 + k_cptc10_lut_elems);
+    float* sh_l = sh_m + k_cptc10_dec_warps;
+    float* sh_o = sh_l + k_cptc10_dec_warps;
 
     const int32_t qh = blockIdx.x;
     if (qh >= num_q_heads) return;
 
-    const int lane = threadIdx.x & 31;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
-    // Populate the 64 KiB paired-word zero-bank-conflict LUT and 2 KiB v1 LUT.
-    for (uint32_t w = static_cast<uint32_t>(lane); w < 1024u; w += 32u) {
+    // Cooperatively populate the single 66 KiB LUT across all 8 warps.
+    for (uint32_t w = static_cast<uint32_t>(tid); w < 1024u; w += static_cast<uint32_t>(k_cptc10_dec_threads)) {
         const uint16_t h0 = __half_as_ushort(__float2half_rn(k_cptc10_tab64[cptc10_idx0(w)]));
         const uint16_t h1 = __half_as_ushort(__float2half_rn(k_cptc10_tab64[cptc10_idx1(w)]));
         sh_lut_v1[w] = h1;
@@ -292,7 +301,7 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
             sh_lut_v0[row_base | (b << 1) | parity] = h0;
         }
     }
-    __syncwarp();
+    __syncthreads();
 
     const int32_t gqa_ratio = num_q_heads / num_kv_heads;
     const int32_t kvh = qh / gqa_ratio;
@@ -311,7 +320,7 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
         acc_o[r] = 0.0f;
     }
 
-    float m_run = -1e30f;
+    float m_run = -INFINITY;
     float l_run = 0.0f;
 
     // Clamp sealed_tokens to rollback-proof boundary: sealed interior ends at <= seq_len - Delta
@@ -328,8 +337,9 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
             dot_partial += __shfl_xor_sync(0xffffffffu, dot_partial, offset);
         }
         const float score = dot_partial * sm_scale;
-        const float m_new = fmaxf(m_run, score);
-        const float alpha = __expf(m_run - m_new);
+        const bool first = (l_run == 0.0f);
+        const float m_new = (first || isnan(score)) ? score : fmaxf(m_run, score);
+        const float alpha = first ? 0.0f : __expf(m_run - m_new);
         const float p = __expf(score - m_new);
         l_run = l_run * alpha + p;
         #pragma unroll
@@ -341,8 +351,8 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
         m_run = m_new;
     };
 
-    // Region 1: FP16 Sink [0, eff_sink)
-    for (int32_t t = 0; t < eff_sink; ++t) {
+    // Region 1: FP16 Sink [0, eff_sink), strided across the 8 warps.
+    for (int32_t t = warp_id; t < eff_sink; t += k_cptc10_dec_warps) {
         const size_t kv_off = (static_cast<size_t>(t) * num_kv_heads + kvh) * head_dim;
         float dot = 0.0f;
         float v_reg[k_max_r];
@@ -359,9 +369,9 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
         online_update(dot, v_reg);
     }
 
-    // Region 2: Sealed CPTC-10 Interior [eff_sink, eff_sink + eff_sealed)
-    // Decodes K and V via 64 KiB paired-word zero-bank-conflict LUT.
-    for (int32_t st = 0; st < eff_sealed; ++st) {
+    // Region 2: Sealed CPTC-10 Interior [eff_sink, eff_sink + eff_sealed), strided across 8 warps.
+    // Decodes K and V via the single shared 64 KiB paired-word zero-bank-conflict LUT.
+    for (int32_t st = warp_id; st < eff_sealed; st += k_cptc10_dec_warps) {
         const size_t vec_idx = static_cast<size_t>(st) * num_kv_heads + kvh;
         const uint8_t* kc = sealed_k_codes + vec_idx * code_bytes;
         const uint8_t* vc = sealed_v_codes + vec_idx * code_bytes;
@@ -418,8 +428,8 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
         online_update(dot, v_reg);
     }
 
-    // Region 3: Rollback-proof 256-slot circular FP16 ring [ring_start, seq_len)
-    for (int32_t t = ring_start; t < seq_len; ++t) {
+    // Region 3: Rollback-proof 256-slot circular FP16 ring [ring_start, seq_len), strided across 8 warps.
+    for (int32_t t = ring_start + warp_id; t < seq_len; t += k_cptc10_dec_warps) {
         const int32_t slot = t & (k_cptc10_ring_cap - 1);
         const size_t kv_off = (static_cast<size_t>(slot) * num_kv_heads + kvh) * head_dim;
         float dot = 0.0f;
@@ -437,13 +447,63 @@ __global__ void sealkv_cptc10_decode_attn_f16_kernel(
         online_update(dot, v_reg);
     }
 
-    // Write normalized output.
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    half* out_ptr = out_f16 + static_cast<size_t>(qh) * head_dim;
+    // Publish each warp's partial online-softmax state into shared memory.
+    if (lane == 0) {
+        sh_m[warp_id] = m_run;
+        sh_l[warp_id] = l_run;
+    }
     #pragma unroll
     for (int32_t r = 0; r < k_max_r; ++r) {
         if (r < n_r) {
-            out_ptr[r * 32 + lane] = __float2half_rn(acc_o[r] * inv_l);
+            sh_o[warp_id * head_dim + r * 32 + lane] = acc_o[r];
+        }
+    }
+    __syncthreads();
+
+    // Exact cross-warp log-sum-exp reduction in warp 0 (propagates NaN from any warp).
+    if (warp_id == 0) {
+        bool any_bad = false;
+        float m_tot = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < k_cptc10_dec_warps; ++w) {
+            const float mw = sh_m[w];
+            const float lw = sh_l[w];
+            if (isnan(lw) || isnan(mw)) {
+                any_bad = true;
+            } else if (lw > 0.0f) {
+                m_tot = fmaxf(m_tot, mw);
+            }
+        }
+        float l_tot = 0.0f;
+        #pragma unroll
+        for (int32_t r = 0; r < k_max_r; ++r) {
+            acc_o[r] = 0.0f;
+        }
+        if (!any_bad) {
+            #pragma unroll
+            for (int w = 0; w < k_cptc10_dec_warps; ++w) {
+                const float lw = sh_l[w];
+                if (lw > 0.0f) {
+                    const float scale_w = __expf(sh_m[w] - m_tot);
+                    l_tot = fmaf(lw, scale_w, l_tot);
+                    #pragma unroll
+                    for (int32_t r = 0; r < k_max_r; ++r) {
+                        if (r < n_r) {
+                            acc_o[r] = fmaf(sh_o[w * head_dim + r * 32 + lane], scale_w, acc_o[r]);
+                        }
+                    }
+                }
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        half* out_ptr = out_f16 + static_cast<size_t>(qh) * head_dim;
+        #pragma unroll
+        for (int32_t r = 0; r < k_max_r; ++r) {
+            if (r < n_r) {
+                out_ptr[r * 32 + lane] = any_bad
+                    ? __ushort_as_half(0x7E00u)
+                    : __float2half_rn(acc_o[r] * inv_l);
+            }
         }
     }
 }
@@ -536,15 +596,21 @@ es_status_t es_sealkv_cptc10_decode_attn_f16(
     }
     (void)k_cptc10_delta;
 
-    // 64 KiB paired-word zero-bank-conflict LUT + 2 KiB v1 LUT = 66 KiB dynamic SMEM.
-    constexpr size_t smem_bytes = (32768u + 1024u) * sizeof(uint16_t);
+    // Single 66 KiB LUT shared across 8 warps + cross-warp reduction scratch (<= 74.1 KiB <= 99 KiB opt-in).
+    const size_t lut_bytes = k_cptc10_lut_elems * sizeof(uint16_t);
+    const size_t red_bytes =
+        static_cast<size_t>(k_cptc10_dec_warps) * (2u + static_cast<size_t>(head_dim)) * sizeof(float);
+    const size_t smem_bytes = lut_bytes + red_bytes;
+    if (smem_bytes > k_cptc10_max_smem_optin) {
+        return ES_ERR_INVALID_ARG;
+    }
     cudaError_t attr_err = cudaFuncSetAttribute(
         sealkv_cptc10_decode_attn_f16_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_bytes));
     if (attr_err != cudaSuccess) return ES_ERR_CUDA;
 
-    sealkv_cptc10_decode_attn_f16_kernel<<<num_q_heads, 32, smem_bytes, reinterpret_cast<cudaStream_t>(stream)>>>(
+    sealkv_cptc10_decode_attn_f16_kernel<<<num_q_heads, k_cptc10_dec_threads, smem_bytes, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const half*>(q_f16),
         reinterpret_cast<const half*>(sink_k_f16),
         reinterpret_cast<const half*>(sink_v_f16),

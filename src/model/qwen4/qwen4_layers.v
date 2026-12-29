@@ -1109,9 +1109,16 @@ fn (mut m Qwen4ExpModel) close_moe_heat_ring() {
 	m.moe_heat_ring.cursor = 0
 }
 
-fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, shared_inter_dim int, num_experts int, top_k int, prune f32, is_prefill bool) ! {
+fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer_label string, rows int, bsz int, hidden_dim int, moe_inter_dim int, shared_inter_dim int, num_experts int, top_k int, prune f32, is_prefill bool) ! {
 	if m.act.normed == unsafe { nil } || m.act.moe_out == unsafe { nil } {
 		return
+	}
+	moe_root_stride := if bsz <= 1 {
+		rows
+	} else if rows % bsz == 0 {
+		rows / bsz
+	} else {
+		0
 	}
 	if lw.d_gate_trellis != unsafe { nil } && lw.moe_router != unsafe { nil } && m.act.d_expert_ids != unsafe { nil } && m.act.d_expert_weights != unsafe { nil } {
 		t_mr0 := m.prof_mark()
@@ -1120,8 +1127,8 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer
 			if rc_tk != 0 {
 				return error('${layer_label} moe_topk_with_shared_f32 failed: rc=${rc_tk}')
 			}
-			if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 {
-				rc_mb := cuda.moe_spec_budget_f32(m.act.d_expert_ids, m.act.d_expert_weights, i32(rows), i32(top_k + 1), i32(top_k), i32(num_experts), i32(m.cfg.moe_spec_budget), m.streams.compute)
+			if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 && moe_root_stride > 1 {
+				rc_mb := cuda.moe_spec_budget_f32(m.act.d_expert_ids, m.act.d_expert_weights, i32(rows), i32(top_k + 1), i32(top_k), i32(num_experts), i32(m.cfg.moe_spec_budget), i32(moe_root_stride), m.streams.compute)
 				if rc_mb != 0 {
 					return error('${layer_label} moe_spec_budget_f32(folded_shared) failed: rc=${rc_mb}')
 				}
@@ -1207,8 +1214,8 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw &infra.LayerRuntimeWeights, layer
 		if rc_tk != 0 {
 			return error('${layer_label} moe_topk_f32 failed: rc=${rc_tk}')
 		}
-		if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 {
-			rc_mb := cuda.moe_spec_budget_f32(m.act.d_expert_ids, m.act.d_expert_weights, i32(rows), i32(top_k), i32(top_k), i32(num_experts), i32(m.cfg.moe_spec_budget), m.streams.compute)
+		if !is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 && moe_root_stride > 1 {
+			rc_mb := cuda.moe_spec_budget_f32(m.act.d_expert_ids, m.act.d_expert_weights, i32(rows), i32(top_k), i32(top_k), i32(num_experts), i32(m.cfg.moe_spec_budget), i32(moe_root_stride), m.streams.compute)
 			if rc_mb != 0 {
 				return error('${layer_label} moe_spec_budget_f32 failed: rc=${rc_mb}')
 			}

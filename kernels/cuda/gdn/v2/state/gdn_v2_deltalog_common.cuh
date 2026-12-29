@@ -47,9 +47,28 @@ __device__ __forceinline__ float dl_fast_expf(float x) {
 }
 
 __device__ __forceinline__ float dl_safe_exp_diff(float g_end, float g_j) {
-    if (g_end == g_j) return 1.0f;
     if (!isfinite(g_end) || !isfinite(g_j)) return 0.0f;
-    return dl_fast_expf(g_end - g_j);
+    if (g_end >= g_j) return 1.0f;
+    const float d = g_end - g_j;
+    if (!isfinite(d)) return 0.0f;
+    return fminf(fmaxf(dl_fast_expf(d), 0.0f), 1.0f);
+}
+
+__device__ __forceinline__ float dl_safe_exp_decay(float g) {
+    if (!isfinite(g)) return 0.0f;
+    if (g >= 0.0f) return 1.0f;
+    return fminf(fmaxf(dl_fast_expf(g), 0.0f), 1.0f);
+}
+
+__device__ __forceinline__ float dl_safe_g_step(float a_log_v, float a_in, float dt_bias_v) {
+    if (!isfinite(a_log_v)) return 0.0f;
+    const float sp_in = a_in + dt_bias_v;
+    const float sp = isfinite(sp_in) ? softplus_f(sp_in) : (sp_in > 0.0f ? 104.0f : 0.0f);
+    if (!isfinite(sp) || sp <= 0.0f) return 0.0f;
+    const float a_log_c = fminf(fmaxf(a_log_v, -88.0f), 88.0f);
+    const float g = -dl_fast_expf(a_log_c) * sp;
+    if (!isfinite(g) || g < -104.0f) return -104.0f;
+    return (g > 0.0f) ? 0.0f : g;
 }
 
 __device__ __forceinline__ void dl_load_conv4_h2(const half* ptr, half2& h0, half2& h1) {

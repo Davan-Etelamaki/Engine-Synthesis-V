@@ -66,9 +66,11 @@ es_status_t es_moe_topk_with_shared_f32(
 es_status_t es_moe_spec_budget_f32(
     int32_t* expert_ids, float* expert_weights,
     int32_t rows, int32_t stride, int32_t top_k,
-    int32_t num_experts, int32_t budget_b, es_stream_t stream) {
+    int32_t num_experts, int32_t budget_b, int32_t root_stride,
+    es_stream_t stream) {
     (void)expert_ids; (void)expert_weights; (void)rows; (void)stride;
-    (void)top_k; (void)num_experts; (void)budget_b; (void)stream;
+    (void)top_k; (void)num_experts; (void)budget_b; (void)root_stride;
+    (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
 

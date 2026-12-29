@@ -798,6 +798,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 	counters.register_counter(counter_slot_policy_errors, 6, 0, 'policy_errors') or {
 		panic('failed to register counter policy_errors: ${err.msg()}')
 	}
+	default_hw := policy.hardware_physics_for_sku('rtx_pro_6000_ws')
 	mut sched := Scheduler{
 		cfg_store:           cfg_store
 		jobs:                []Job{}
@@ -832,7 +833,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft_store.MmapStore
 			per_kernel: map[string]sys.KernelLaunchStat{}
 		}
 		ecu_sup:             policy.new_ecu_supervisor(false)
-		placement_solver:    policy.new_placement_solver(true, &policy.HardwarePhysics{}, policy.ModelPhysics{})
+		placement_solver:    policy.new_placement_solver(true, &default_hw, policy.ModelPhysics{})
 		cluster_ctrl:        policy.new_distributed_cluster_controller()
 		service_price:       cog_policy.new_service_price(1.0, 1.0, 10.0, 0.05, 50.0) or {
 			cog_policy.ServicePrice{

@@ -449,7 +449,6 @@ es_status_t es_kv_sku_tuning_plan(
     if (!out_plan || sm_major <= 0 || sm_count <= 0 || seq_len <= 0 || head_dim <= 0) {
         return ES_ERR_INVALID_ARG;
     }
-    (void)sm_minor;
     const int32_t scaled_waves = sm_count * 4;
     out_plan->decode_wave_target = (scaled_waves > 192) ? scaled_waves : 192;
     out_plan->swa_4warp_smem_bytes = (int32_t)sizeof(Swa4WarpSmem);
@@ -476,6 +475,37 @@ es_status_t es_kv_sku_tuning_plan(
         out_plan->num_graph_buckets = 8;
         for (int i = 0; i < 8; ++i) out_plan->graph_buckets[i] = b[i];
         for (int i = 8; i < 10; ++i) out_plan->graph_buckets[i] = 0;
+    } else if (sm_major == 8 && sm_minor == 7) {
+        // Jetson Orin family: AGX Orin (sm_count >= 16, 4 MiB L2) vs Orin Nano (sm_count < 16, 2 MiB L2).
+        // Query live L2 capacity when running on the matching sm_87 device so SKU table tests on
+        // other GPUs keep deterministic nominal caps while real Orin SKUs respect hardware L2.
+        size_t l2_bytes = (sm_count >= 16) ? (size_t)(4u * 1024u * 1024u) : (size_t)(2u * 1024u * 1024u);
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+            int dmaj = 0, dmin = 0, dsm = 0, dl2 = 0;
+            if (cudaDeviceGetAttribute(&dmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dl2, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+                dmaj == sm_major && dmin == sm_minor && dsm == sm_count && dl2 > 0) {
+                l2_bytes = (size_t)dl2;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        // Keep L2 arena within es_l2_persist's 3/8 L2 persist budget (1 MiB on 4 MiB AGX Orin, 0 on 2 MiB Orin Nano).
+        out_plan->l2_arena_mib = (int32_t)(((l2_bytes * 3u) / 8u) / (1024u * 1024u));
+        if (sm_count >= 16) {
+            const int32_t b[6] = { 1, 2, 4, 8, 12, 16 };
+            out_plan->num_graph_buckets = 6;
+            for (int i = 0; i < 6; ++i) out_plan->graph_buckets[i] = b[i];
+            for (int i = 6; i < 10; ++i) out_plan->graph_buckets[i] = 0;
+        } else {
+            const int32_t b[4] = { 1, 2, 4, 8 };
+            out_plan->num_graph_buckets = 4;
+            for (int i = 0; i < 4; ++i) out_plan->graph_buckets[i] = b[i];
+            for (int i = 4; i < 10; ++i) out_plan->graph_buckets[i] = 0;
+        }
     } else {
         out_plan->l2_arena_mib = (sm_major >= 9) ? 16 : 8;
         const int32_t b[6] = { 1, 2, 4, 8, 16, 32 };

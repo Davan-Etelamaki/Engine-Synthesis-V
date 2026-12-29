@@ -155,6 +155,16 @@ fn test_ext_qsa_gdn_kv_ncm_gpu() {
 		assert kv_sku_tuning_plan(12, 0, 188, 16384, 128, &plan) == es_ok
 		assert plan.decode_wave_target == 752
 		assert plan.swa_4warp_smem_bytes <= 38144
+		mut plan_agx := C.es_kv_sku_tuning_plan_t{}
+		assert kv_sku_tuning_plan(8, 7, 16, 2048, 128, &plan_agx) == es_ok
+		assert plan_agx.l2_arena_mib == 1
+		assert plan_agx.num_graph_buckets == 6
+		assert plan_agx.graph_buckets[5] == 16
+		mut plan_nano := C.es_kv_sku_tuning_plan_t{}
+		assert kv_sku_tuning_plan(8, 7, 8, 2048, 128, &plan_nano) == es_ok
+		assert plan_nano.l2_arena_mib == 0
+		assert plan_nano.num_graph_buckets == 4
+		assert plan_nano.graph_buckets[3] == 8
 
 		assert kv_swa_4warp_decode_f16(d_q, d_kv, d_kv, d_qo, 1, 2, 2, 32, 8, 4, 4, 0.1767, s) == es_ok
 		assert kv_swa_4warp_splitkv_f16(d_q, d_kv, d_kv, d_qo, &f32(d_po), &f32(d_plse), 1, 2, 2, 32, 8, 4, 4, 1, 2, 0.1767, s) == es_ok
@@ -449,7 +459,7 @@ fn test_ffi_remaining_abi_and_error_paths() {
 		assert mtp_build_block_prototypes_exl3_f16(n, n, n, n, 0, 0, 4, 0, s) != -999
 		assert mtp_select_hot_blocks_f16(n, n, n, 0, n, 0, 0, 0, s) != -999
 		assert nvfp4_dequant_kv_layer_f16_kvarn(n, n, n, n, n, n, n, n, n, n, n, n, 0, 1, 64, 16, 1, s) != -999
-		assert moe_spec_budget_f32(n, n, 0, 2, 2, 4, 2, s) != -999
+		assert moe_spec_budget_f32(n, n, 0, 2, 2, 4, 2, 1, s) != -999
 		assert nvfp4_paged_attn_decode_tree(n, n, n, n, n, n, n, n, n, n, 1, 1, 64, 16, 0.125, n, 0, 0, n, s) != -999
 		assert kv_compact_accepted_path(n, n, n, n, n, n, n, n, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 64, 16, s) != -999
 		assert ple_inject_verify_tree_f32(n, n, n, n, n, n, n, n, n, 0, 32, 2, 4, 1, 1, 1e-5, n, s) != -999

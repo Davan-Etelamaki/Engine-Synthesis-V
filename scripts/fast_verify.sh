@@ -652,6 +652,8 @@ run_verify() {
                             build_jobs=0
                             if [[ "${selftest_fixture}" -eq 0 && -f "${root}/scripts/gates/release_integrity/mutation_gate.sh" ]]; then
                                 mut_pre_jobs=2
+                                gpu_jobs=2
+                                gpu_run_jobs=2
                                 cpu_jobs=$(( max_total_jobs - lane1_jobs - gpu_jobs ))
                             else
                                 mut_pre_jobs=0
@@ -903,10 +905,11 @@ run_verify() {
             if [[ "${cpu_count}" -gt 0 && "${merge_cpu_into_vcov:-0}" -eq 0 && ! -f "${fail_fast_file}" ]] && _fv_throttle_wave_slot "${max_total_jobs}" "${cpu_jobs:-${jobs}}" "${fail_fast_file}" wave_pids; then
                 _fv_setsid_cmd bash -euo pipefail -c '
                     source "$1"; source "$2"
-                    root="$3"; v_bin="$4"; vcache="$5"; work_tmp="$6"; cjobs="$7"; clist="$8"; ff="$9"; ctrace="${10}"
+                    root="$3"; v_bin="$4"; vcache="$5"; work_tmp="$6"; cjobs="$7"; clist="$8"; ff="$9"; ctrace="${10}"; max_tot="${11}"
                     set +e
                     t0="$(now_ms)"
-                    _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${cjobs}" "${clist}" "${ctrace}"
+                    ESV_FV_WORK_TMP="${work_tmp}" ESV_FV_LANE_PID="${BASHPID:-$$}" ESV_FV_MAX_TOTAL="${max_tot}" \
+                        _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${work_tmp}" "${cjobs}" "${clist}" "${ctrace}"
                     rc=$?
                     t1="$(now_ms)"
                     printf "%d\n" "$((t1 - t0))" > "${work_tmp}/cpu_tests.ms"
@@ -915,7 +918,7 @@ run_verify() {
                         printf "cpu_tests\n" > "${ff}"
                     fi
                     exit "${rc}"
-                ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${cpu_jobs:-${jobs}}" "${cpu_lane_list}" "${fail_fast_file}" "${cpu_cov_trace}" </dev/null &
+                ' _ "${_fv_cpu_budget}" "${_fv_helpers}" "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${cpu_jobs:-${jobs}}" "${cpu_lane_list}" "${fail_fast_file}" "${cpu_cov_trace}" "${max_total_jobs}" </dev/null &
                 lane_pid=$!
                 wave_pids+=("${lane_pid}")
                 _fv_record_lane "${WORK_TMP}" "${lane_pid}" "${cpu_jobs:-${jobs}}"

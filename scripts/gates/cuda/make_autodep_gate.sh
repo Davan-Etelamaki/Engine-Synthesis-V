@@ -40,14 +40,27 @@ check_makefile() {
         BEGIN { rules = 0; bad = 0 }
         /^[[:space:]]*#/ { next }
         {
-            if ($0 ~ /(^|[[:space:]])-M(M)?D([[:space:]]|$)/) {
+            line = $0
+            start_nr = NR
+            while (sub(/\\$/, "", line) && (getline nextl) > 0) {
+                line = line " " nextl
+            }
+            if (line ~ /(^|[[:space:]])-M(M)?D([[:space:]]|$)/) {
                 rules++
-                if ($0 !~ /-c[[:space:]]+\$</ || $0 !~ /-o[[:space:]]+\$@/) {
-                    printf "BAD_MD_RULE:%d:%s\n", NR, $0
+                single_ok = (line ~ /-c[[:space:]]+\$</)
+                direct_ok = (line ~ /-o[[:space:]]+\$@/)
+                atomic_ok = (line ~ /-MT[[:space:]]+\$@([[:space:]]|$)/ && line ~ /-o[[:space:]]+"?\$\$objtmp"?([[:space:]]|$)/ && line ~ /mv[[:space:]]+-Tf[[:space:]]+"?\$\$objtmp"?[[:space:]]+"?\$@"?/)
+                if (atomic_ok && line ~ /-MF[[:space:]]+"?\$\$dtmp"?([[:space:]]|$)/) {
+                    if (line !~ /mv[[:space:]]+-Tf[[:space:]]+"?\$\$dtmp"?[[:space:]]+"?\$\(@:\.o=\.d\)"?/) {
+                        atomic_ok = 0
+                    }
+                }
+                if (!single_ok || !(direct_ok || atomic_ok)) {
+                    printf "BAD_MD_RULE:%d:%s\n", start_nr, line
                     bad++
                 }
-                if ($0 ~ /\$\([A-Z_]*SRCS\)/) {
-                    printf "MULTI_TU_MD_RULE:%d:%s\n", NR, $0
+                if (line ~ /\$\([A-Z_]*SRCS\)/) {
+                    printf "MULTI_TU_MD_RULE:%d:%s\n", start_nr, line
                     bad++
                 }
             }
@@ -205,6 +218,52 @@ EOF
         exit 1
     fi
     echo "SELF-TEST PASS [sabotage-empty-dep]: rejected RED"
+    # Positive control (atomic -MT $@ + objtmp/dtmp rename).
+    local pos_atom="${td}/pos_atom"
+    mkdir -p "${pos_atom}"
+    cat > "${pos_atom}/Makefile" <<'EOF'
+CUDA_DEPS := a.d
+a.o: a.c
+	cc -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
+$(CUDA_DEPS): ;
+-include $(CUDA_DEPS)
+EOF
+    check_makefile "${pos_atom}" >/dev/null || { echo "SELF-TEST FAIL: atomic -MT positive control rejected" >&2; exit 1; }
+    echo "SELF-TEST PASS [positive-atomic-md]: accepted GREEN"
+
+    # Sabotage 4: atomic objtmp rename missing -MT $@.
+    local sab4="${td}/sab4"
+    mkdir -p "${sab4}"
+    cat > "${sab4}/Makefile" <<'EOF'
+CUDA_DEPS := a.d
+a.o: a.c
+	cc -MD -MP -MF "$$dtmp" -c $< -o "$$objtmp" && mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)"
+$(CUDA_DEPS): ;
+-include $(CUDA_DEPS)
+EOF
+    if check_makefile "${sab4}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: atomic -MD rule missing -MT sabotage was not rejected" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage-atomic-missing-mt]: rejected RED"
+
+    # Positive control (multi-line backslash-continued atomic -MT $@ recipe).
+    local pos_ml="${td}/pos_ml"
+    mkdir -p "${pos_ml}"
+    cat > "${pos_ml}/Makefile" <<'EOF'
+CUDA_DEPS := a.d
+a.o: a.c
+	rc=0; cc -MD -MP -MF "$$dtmp" -MT $@ -c $< -o "$$objtmp" || rc=$$?; \
+	if [ "$$rc" -eq 0 ]; then \
+		mv -Tf "$$objtmp" "$@" && mv -Tf "$$dtmp" "$(@:.o=.d)" || rc=$$?; \
+	fi; \
+	exit "$$rc"
+$(CUDA_DEPS): ;
+-include $(CUDA_DEPS)
+EOF
+    check_makefile "${pos_ml}" >/dev/null || { echo "SELF-TEST FAIL: multiline atomic -MT positive control rejected" >&2; exit 1; }
+    echo "SELF-TEST PASS [positive-multiline-atomic-md]: accepted GREEN"
+
     echo "VERDICT: SELF-TEST GREEN"
 }
 

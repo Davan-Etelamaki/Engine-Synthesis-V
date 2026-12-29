@@ -227,3 +227,45 @@ fn test_allow_o2_for_target_policy() {
 	assert allow_o2_for_target('cpu', 'src/server/http_log_helpers_test.v')
 	assert allow_o2_for_target('cpu', 'src/main_bootstrap_auth_gate_test.v')
 }
+
+fn test_dynamic_runner_jobs_reclaims_idle_slots() {
+	dir := os.join_path(os.temp_dir(), 'es_tr_dyn_${os.getpid()}')
+	if os.exists(dir) {
+		os.rmdir_all(dir) or { panic(err) }
+	}
+	os.mkdir_all(dir) or { assert false }
+	defer {
+		if os.exists(dir) {
+			os.rmdir_all(dir) or { panic(err) }
+		}
+	}
+	my_pid := os.getpid()
+	live_pid := os.getppid()
+	assert dynamic_runner_jobs(2, 6, '', my_pid) == 2
+	assert dynamic_runner_jobs(2, 2, dir, my_pid) == 2
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 2
+	// Missing lanes_recorded must return base_jobs even when lane_slots exists.
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n${live_pid} 1\n999999999 3\n') or {
+		assert false
+	}
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 2
+	// With lanes_recorded, dead PID slots are reclaimed while live sibling slots stay reserved.
+	os.write_file(os.join_path(dir, 'lanes_recorded'), '') or { assert false }
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 5
+	// Full and over-subscribed live siblings clamp to base_jobs (never drop below base_jobs).
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n${live_pid} 4\n') or {
+		assert false
+	}
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 2
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n${live_pid} 9\n') or {
+		assert false
+	}
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 2
+	// All other PIDs dead/absent reclaims up to max_jobs (never exceeds max_jobs).
+	os.write_file(os.join_path(dir, 'lane_slots'), '${my_pid} 2\n999999999 4\nmalformed\n') or {
+		assert false
+	}
+	assert dynamic_runner_jobs(2, 6, dir, my_pid) == 6
+	// max_jobs < base_jobs stays at base_jobs.
+	assert dynamic_runner_jobs(4, 2, dir, my_pid) == 4
+}

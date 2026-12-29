@@ -574,7 +574,7 @@ fn (mut m Qwen4ExpModel) wire_internal_hooks() {
 		m.run_qsa_attention_step(lw, lbl, hq, ki, qn, s0, b, r, ex, kl, sp, hd, nqh, nkh, hdd, rd, eps, th, om, sc, ub, ip, uik, up, dm, unsafe { &cuda.EsGraphDesc(dp) }, ob, si, ps)!
 	}
 	m.mtp_rt.run_moe_exl3_cb = fn [mut m] (lw &infra.LayerRuntimeWeights, lbl string, r int, hd int, mi int, si int, ne int, tk int, pr f32, ip bool) ! {
-		m.run_moe_exl3_block(lw, lbl, r, hd, mi, si, ne, tk, pr, ip)!
+		m.run_moe_exl3_block(lw, lbl, r, r, hd, mi, si, ne, tk, pr, ip)!
 	}
 	m.mtp_rt.yarn_attn_factor_cb = fn [m] () f32 { return m.yarn_attn_factor() }
 	m.nc_engine.forward_step_cb = fn [mut m] (b &infra.ForwardBatch) !infra.ForwardResult { return m.forward_step(b) }

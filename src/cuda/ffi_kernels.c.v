@@ -502,8 +502,8 @@ pub fn get_prefill_nvfp4_enabled() int {
 	return int(C.es_get_prefill_nvfp4_enabled())
 }
 
-pub fn moe_spec_budget_f32(expert_ids &i32, expert_weights &f32, rows i32, stride i32, top_k i32, num_experts i32, budget_b i32, stream Stream) int {
-	return C.es_moe_spec_budget_f32(expert_ids, expert_weights, rows, stride, top_k, num_experts, budget_b, stream)
+pub fn moe_spec_budget_f32(expert_ids &i32, expert_weights &f32, rows i32, stride i32, top_k i32, num_experts i32, budget_b i32, root_stride i32, stream Stream) int {
+	return C.es_moe_spec_budget_f32(expert_ids, expert_weights, rows, stride, top_k, num_experts, budget_b, root_stride, stream)
 }
 
 pub fn nvfp4_paged_attn_decode_tree(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, rows i32, d_tree_mask &u16, stream Stream) int {

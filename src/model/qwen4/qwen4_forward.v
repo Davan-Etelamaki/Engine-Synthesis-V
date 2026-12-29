@@ -698,7 +698,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch &infra.ForwardBatch) !infra.Forw
 		lm_head_screen:         !batch.is_prefill && rows >= 1 && rows <= 16 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4 && m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
 		moe_conf_topk:          !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk
 		moe_conf_thresh:        if !batch.is_prefill && rows >= 2 && m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
-		moe_budget_tokens:      if !batch.is_prefill && rows > 1 && m.cfg.moe_spec_budget > 0 { m.cfg.moe_spec_budget } else { 0 }
+		moe_budget_tokens:      if !batch.is_prefill && rows > bsz && rows % bsz == 0 && m.cfg.moe_spec_budget > 0 { m.cfg.moe_spec_budget } else { 0 }
 		aqua_active:            m.weight_loader != unsafe { nil } && m.weight_loader.aqua_state.enabled
 		sgf_active:             m.weight_loader != unsafe { nil } && m.weight_loader.aqua_state.sgf_enabled
 		lora_id:                m.lora_stack.graph_cache_key()

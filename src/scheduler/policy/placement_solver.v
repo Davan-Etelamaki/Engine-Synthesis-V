@@ -8,13 +8,79 @@ module policy
 pub struct HardwarePhysics {
 pub:
 	gpu_count        int = 1
-	vram_per_gpu_mb  u64 = 32768
-	fp16_tflops      f64 = 104.8
-	fp4_tflops       f64 = 419.0
-	hbm_bw_gbps      f64 = 1792.0
+	vram_per_gpu_mb  u64 = 98304
+	fp16_tflops      f64 = 503.8
+	fp4_tflops       f64 = 2015.2
+	hbm_bw_gbps      f64 = 1800.0
+	l2_cache_mb      f64 = 128.0
 	pcie_bw_gbps     f64 = 64.0
 	nvlink_bw_gbps   f64 = 0.0
 	overhead_us_step f64 = 120.0
+}
+
+// hardware_physics_for_sku returns analytical roofline constants for known GPU
+// SKUs across sm_120a (RTX PRO 6000 WS 96G, RTX 5090 32G), sm_89 (RTX 4090 24G),
+// and sm_87 (Jetson AGX Orin 64G, Orin Nano Super 8G). Unknown identifiers fall
+// back to the RTX PRO 6000 WS 96G workstation default.
+pub fn hardware_physics_for_sku(sku string) HardwarePhysics {
+	key := sku.trim_space().to_lower()
+	return match key {
+		'rtx_5090', 'sm_120a_32g', 'sm_120_32g', 'blackwell_sm120' {
+			HardwarePhysics{
+				gpu_count:        1
+				vram_per_gpu_mb:  32768
+				fp16_tflops:      419.0
+				fp4_tflops:       1676.0
+				hbm_bw_gbps:      1792.0
+				l2_cache_mb:      96.0
+				pcie_bw_gbps:     64.0
+				nvlink_bw_gbps:   0.0
+				overhead_us_step: 120.0
+			}
+		}
+		'rtx_4090', 'sm_89', 'ada_sm89' {
+			HardwarePhysics{
+				gpu_count:        1
+				vram_per_gpu_mb:  24576
+				fp16_tflops:      330.3
+				fp4_tflops:       0.0
+				hbm_bw_gbps:      1008.0
+				l2_cache_mb:      72.0
+				pcie_bw_gbps:     32.0
+				nvlink_bw_gbps:   0.0
+				overhead_us_step: 140.0
+			}
+		}
+		'agx_orin_64g', 'agx_orin', 'jetson_agx_orin', 'sm_87_agx', 'sm_87' {
+			HardwarePhysics{
+				gpu_count:        1
+				vram_per_gpu_mb:  65536
+				fp16_tflops:      42.6
+				fp4_tflops:       0.0
+				hbm_bw_gbps:      204.8
+				l2_cache_mb:      4.0
+				pcie_bw_gbps:     204.8
+				nvlink_bw_gbps:   0.0
+				overhead_us_step: 250.0
+			}
+		}
+		'orin_nano_super_8g', 'orin_nano_super', 'orin_nano', 'jetson_orin_nano', 'sm_87_nano' {
+			HardwarePhysics{
+				gpu_count:        1
+				vram_per_gpu_mb:  8192
+				fp16_tflops:      16.7
+				fp4_tflops:       0.0
+				hbm_bw_gbps:      102.0
+				l2_cache_mb:      2.0
+				pcie_bw_gbps:     102.0
+				nvlink_bw_gbps:   0.0
+				overhead_us_step: 300.0
+			}
+		}
+		else {
+			HardwarePhysics{}
+		}
+	}
 }
 
 pub struct ModelPhysics {

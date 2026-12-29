@@ -406,6 +406,27 @@ es_status_t es_graph_registry_select_profile(
     } else if (sm_major == 8 && sm_minor == 9) {
         out_profile->max_graph_batch = 32;
         out_profile->l2_persist_mib = 8;
+    } else if (sm_major == 8 && sm_minor == 7) {
+        // Jetson Orin family: query live L2 capacity when running on matching sm_87 hardware;
+        // otherwise use SKU nominal L2 (4 MiB AGX Orin >=16 SMs, 2 MiB Orin Nano <16 SMs).
+        // Stay within es_l2_persist.cu's 3/8 L2 persist cap: floor(3 * l2_bytes / 8 / 1 MiB)
+        // yields 1 MiB on 4 MiB AGX Orin and 0 MiB on <=2 MiB Orin Nano (avoids WARN-skip).
+        size_t l2_bytes = (sm_count >= 16) ? (size_t)(4u * 1024u * 1024u) : (size_t)(2u * 1024u * 1024u);
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
+            int dmaj = 0, dmin = 0, dsm = 0, dl2 = 0;
+            if (cudaDeviceGetAttribute(&dmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&dl2, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+                dmaj == sm_major && dmin == sm_minor && dsm == sm_count && dl2 > 0) {
+                l2_bytes = (size_t)dl2;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        out_profile->max_graph_batch = (sm_count >= 16) ? 16 : 8;
+        out_profile->l2_persist_mib = (int32_t)(((l2_bytes * 3u) / 8u) / (1024u * 1024u));
     } else {
         out_profile->max_graph_batch = 16;
         out_profile->l2_persist_mib = 4;
