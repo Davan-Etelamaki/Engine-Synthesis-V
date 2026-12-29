@@ -255,3 +255,21 @@ fn test_dflash_mlp_fp8_resolved_encoding_keys_and_mismatch_guard() {
 	}
 	assert fwd_rejected
 }
+
+fn test_resolve_kv_page_size_boundary() {
+	assert resolve_kv_page_size(0) == 256
+	assert resolve_kv_page_size(-1) == 256
+	assert resolve_kv_page_size(128) == 128
+	assert resolve_kv_page_size(256) == 256
+	check_kv_xfer_rc('export_kv_page_bytes', 'v_scales_e4m3 D2H', 0, 0) or {
+		assert false, 'rc=0 must succeed: ${err}'
+	}
+	mut failed := false
+	check_kv_xfer_rc('import_kv_page_bytes', 'page_fp16_slot memset', 2, 7) or {
+		failed = err.msg().contains('import_kv_page_bytes')
+			&& err.msg().contains('page_fp16_slot memset')
+			&& err.msg().contains('layer 2')
+			&& err.msg().contains('rc=7')
+	}
+	assert failed
+}

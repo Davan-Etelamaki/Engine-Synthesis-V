@@ -709,7 +709,8 @@ check_prod_matrix_text_file() {
 }
 
 # Pure bash/awk/jq extractor for /v1/responses SSE stream text.
-# Concatenates reasoning_summary_text.delta + output_text.delta (falls back to *.done only if no deltas seen).
+# Deduplicates paired reasoning_summary_text.delta / reasoning_text.delta events
+# (preferring summary when present) + output_text.delta; falls back to *.done only if no deltas seen.
 extract_responses_sse_text() {
 	local sse_file="$1"
 	local out_file="$2"
@@ -720,9 +721,13 @@ extract_responses_sse_text() {
 		return 1
 	fi
 	local delta_txt
-	delta_txt="$( ( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rrj '
-		fromjson? // empty
-		| if (.type == "response.reasoning_summary_text.delta" or .type == "response.reasoning_text.delta" or .type == "response.output_text.delta")
+	delta_txt="$( ( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rsrj '
+		[split("\n")[] | select(length > 0) | fromjson? // empty] as $evs
+		| (if ($evs | any(.type == "response.reasoning_summary_text.delta"))
+		   then "response.reasoning_summary_text.delta"
+		   else "response.reasoning_text.delta" end) as $r_ev
+		| $evs[]
+		| if (.type == $r_ev or .type == "response.output_text.delta")
 			then (.delta // "")
 		  else empty end
 	' ) 2>/dev/null || true)"
@@ -731,9 +736,13 @@ extract_responses_sse_text() {
 		return 0
 	fi
 	local done_rc=0
-	( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rrj '
-		fromjson? // empty
-		| if (.type == "response.reasoning_summary_text.done" or .type == "response.reasoning_text.done" or .type == "response.output_text.done")
+	( set -o pipefail; printf '%s\n' "$json_lines" | jq -Rsrj '
+		[split("\n")[] | select(length > 0) | fromjson? // empty] as $evs
+		| (if ($evs | any(.type == "response.reasoning_summary_text.done"))
+		   then "response.reasoning_summary_text.done"
+		   else "response.reasoning_text.done" end) as $r_ev
+		| $evs[]
+		| if (.type == $r_ev or .type == "response.output_text.done")
 			then (.text // "")
 		  else empty end
 	' > "$out_file" ) || done_rc=$?

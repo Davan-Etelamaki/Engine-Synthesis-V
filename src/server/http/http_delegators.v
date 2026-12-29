@@ -5,6 +5,7 @@ module http
 
 import config
 import contracts
+import net
 import net.http as nhttp
 import scheduler
 import server.admin
@@ -461,4 +462,10 @@ fn (mut h Handler) run_mcp_csr_search(query string, defused_passages []string, t
 		''
 	}
 	return '{"ok":true,"hits":${out.hits_json},"framed_top_passage":${infra.jstr(framed_top)},"recomputed_nodes":${out.recomputed_nodes},"recomputed_batches":${out.recomputed_batches},"storage_savings_ratio":${out.storage_savings_ratio:.6f},"cut_edges_before":${out.cut_edges_before},"cut_edges_after":${out.cut_edges_after},"num_blocks":${out.num_blocks}}', false
+}
+
+// serve_tcp_conn binds Handler-backed callbacks if needed before serving a connection.
+pub fn (mut h Handler) serve_tcp_conn(mut conn net.TcpConn) {
+	h.ensure_callbacks_bound()
+	infra.serve_tcp_conn(mut h.infra_st, mut conn)
 }

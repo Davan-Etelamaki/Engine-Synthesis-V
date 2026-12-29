@@ -124,3 +124,10 @@ fn test_security_env_overrides_rotation_named_keys_and_socket_family() {
 	}
 	assert security.seccomp_af_vsock_deny_rule_json().contains('"SCMP_ACT_ERRNO"')
 }
+
+fn test_should_clamp_nemochonk_boot_slots_matrix() {
+	assert should_clamp_nemochonk_boot_slots(false, true, 98)
+	assert !should_clamp_nemochonk_boot_slots(true, true, 98)
+	assert !should_clamp_nemochonk_boot_slots(false, false, 98)
+	assert !should_clamp_nemochonk_boot_slots(false, true, 0)
+}

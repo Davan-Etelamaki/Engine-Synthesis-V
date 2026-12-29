@@ -162,6 +162,15 @@ fn bind_heap_component_callbacks(mut sec_st security.AuthSecurityState, mut infr
 	admin_st.req_id_state = infra_ref.req_id_state
 	admin_st.namespace_hash = ns_hash
 	admin_st.has_model = opts.model != unsafe { nil }
+	if opts.model != unsafe { nil } {
+		admin_st.model_is_nemochonk = opts.model.active_arch.family == .nemochonk
+		admin_st.model_dflash_ready = opts.model.dflash_ready()
+		admin_st.model_dflash_block_size = if opts.model.dflash_ready() {
+			opts.model.dflash.cfg.block_size
+		} else {
+			0
+		}
+	}
 	admin_st.has_forward_fn = opts.forward_fn != none || opts.model != unsafe { nil } || opts.infer_fn != none
 	admin_st.has_guest_guard = true
 	admin_st.metrics_snap_fn = fn [metrics_ref] () admin.AdminMetricsSnapshot {

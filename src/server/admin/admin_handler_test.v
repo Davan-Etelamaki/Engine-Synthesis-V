@@ -100,4 +100,27 @@ fn test_admin_routes_and_kv_callbacks() {
 	if _ := capture_gdn_milestone_for_slot(mut sched, 0, 16, 0) {
 		assert false, 'nil snapshot milestone callback must fail closed'
 	}
+
+	// Verify spec_dead_under_load fires only when draft_mode != 'off' and !is_nemochonk.
+	spec_cfg := config.RuntimeConfig{
+		draft_mode: 'hybrid'
+	}
+	a_spec := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
+		cfg:                  &spec_cfg
+		has_model:            true
+		decode_tokens_total:  64
+		draft_proposed_total: 0
+		active_jobs:          1
+		is_nemochonk:         false
+	})
+	assert a_spec.any(it.code == 'spec_dead_under_load')
+	a_nc := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
+		cfg:                  &spec_cfg
+		has_model:            true
+		decode_tokens_total:  64
+		draft_proposed_total: 0
+		active_jobs:          1
+		is_nemochonk:         true
+	})
+	assert !a_nc.any(it.code == 'spec_dead_under_load')
 }

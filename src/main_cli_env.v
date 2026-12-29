@@ -17,7 +17,6 @@ import net
 import os
 import planner
 import server.http as srv_http
-import server.infra as srv_infra
 import server.security
 import strconv
 import sync
@@ -169,7 +168,7 @@ fn serve_tcp_conn_bounded_wg(mut h srv_http.Handler, mut conn net.TcpConn, sem c
 		_ = <-sem
 		wg.done()
 	}
-	srv_infra.serve_tcp_conn(mut h.infra_st, mut conn)
+	h.serve_tcp_conn(mut conn)
 }
 fn apply_security_env_overrides(mut store security.HotTokenStore, api_rot_csv string, write_keys_csv string, read_keys_csv string, sock_family_raw string) ! {
 	rot_trimmed := api_rot_csv.trim_space()

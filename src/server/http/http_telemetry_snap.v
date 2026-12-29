@@ -164,6 +164,7 @@ fn (mut h Handler) snapshot_telemetry_unlocked() infra.TelemetrySnapshot {
 }
 
 pub fn (mut h Handler) refresh_telemetry_snapshot() {
+	h.ensure_callbacks_bound()
 	if h.infra_st == unsafe { nil } || h.infra_st.tel_bus == unsafe { nil } {
 		return
 	}
@@ -335,7 +336,7 @@ pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt scheduler
 			for {
 				mut c := <-conn_ch or { break }
 				c.set_read_timeout(15 * time.second)
-				infra.serve_tcp_conn(mut handler_ptr.infra_st, mut c)
+				handler_ptr.serve_tcp_conn(mut c)
 			}
 		}()
 	}

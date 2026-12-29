@@ -470,6 +470,7 @@ pub mut:
 	on_dflash_prime          ?DFlashPrimeConsumerFn
 	on_capture_prefix_pages  ?PrefixPagesCaptureFn
 	on_restore_prefix_pages  ?PrefixPagesRestoreFn
+	on_mtp_desync_skips      ?fn () u64
 	recovery                 recovery.RecoveryManager
 	ev_draft                 replay.EvDraftController
 	smart_tree               replay.SmartTreeController
@@ -686,6 +687,10 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 	return flushed
 }
 
+fn should_enqueue_radix_persist(nch u64, already_on_disk bool) bool {
+	return nch != 0 && !already_on_disk
+}
+
 // persist_long_lived_on_shutdown queues and flushes prefix-cache nodes that
 // reached min_hits reuse hits during live serving, persisting their KV pages
 // and GDN milestones to DiskTier once at graceful shutdown.
@@ -731,7 +736,7 @@ pub fn (mut s Scheduler) persist_long_lived_on_shutdown(min_hits u32) int {
 			chashes << rev_chashes[i]
 		}
 		nch := s.radix_tree.node_chained_hash(nidx)
-		if nch != 0 && !s.gdn_milestones.has_disk_hash(nch) {
+		if should_enqueue_radix_persist(nch, s.gdn_milestones.has_disk_hash(nch)) {
 			s.enqueue_pending_disk_persist(nch, node.gdn_checkpoint_id, page_ids, chashes)
 		}
 	}

@@ -16,6 +16,9 @@ import time
 import cognition.parser
 import cognition.policy
 import kv.core
+import model.nemochonk
+import model.qwen4
+import model.qwen4.infra as q4infra
 import server.admin
 import server.http as srv_http
 import server.infra
@@ -1267,4 +1270,43 @@ fn test_vram_cuda_fallback_and_fail_closed() {
 		assert r.status_code == 503, 'expected 503 fail-closed on /v1/vram without NVML/CUDA, got ${r.status_code}: ${r.body}'
 		assert r.body.contains('vram_unavailable') && r.body.contains('disabled_by_env')
 	}
+}
+
+fn test_metrics_mtp_desync_skips_distinct_from_batch_skipped_steps_and_alarm_wired() {
+	mut nc_eng := &nemochonk.NemoChonkEngine{}
+	mut mdl := &qwen4.Qwen4ExpModel{
+		active_arch: q4infra.ArchFamilyDescriptor{
+			family: .nemochonk
+		}
+		nc_engine:   nc_eng
+	}
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		draft_mode:   'hybrid'
+		draft_tokens: 3
+	})
+	mut pt := core.new_page_table(32, 256, true, true)
+	mut h := srv_http.new_handler(mut cs, mut pt, srv_http.ServerOptions{
+		model:    mdl
+		dry_run:  true
+		infer_fn: fn (_p []u32, _s policy.SamplerParams, _l policy.LoopDecision) srv_http.InferenceResult {
+			return srv_http.InferenceResult{}
+		}
+	})
+	h.sched.mtp_skipped_steps = 228
+	assert mdl.mtp_desync_skips() == 0
+	h.refresh_telemetry_snapshot()
+	r_clean := h.handle(rlc_cov_get('/metrics'))
+	assert r_clean.status_code == 200
+	assert r_clean.body.contains('es_mtp_skipped_steps_total 228'), r_clean.body
+	assert r_clean.body.contains('es_mtp_desync_skips_total 0'), r_clean.body
+	assert r_clean.body.contains('es_wiring_alarms_total 0'), r_clean.body
+
+	nc_eng.nc.telemetry.mtp_desync_skips = 2
+	assert mdl.mtp_desync_skips() == 2
+	h.refresh_telemetry_snapshot()
+	r_desync := h.handle(rlc_cov_get('/metrics'))
+	assert r_desync.status_code == 200
+	assert r_desync.body.contains('es_mtp_desync_skips_total 2'), r_desync.body
+	assert r_desync.body.contains('mtp_desync_skips_nonzero'), r_desync.body
+	assert !r_desync.body.contains('es_wiring_alarms_total 0'), r_desync.body
 }

@@ -6,6 +6,8 @@ module core
 import config
 import draft.store
 import kv.core as kv_core
+import os
+import storage
 import sys
 
 fn test_preempted_jobs_strictly_bounded_and_stripped_across_500_preemptions() {
@@ -583,4 +585,69 @@ fn test_a5_finished_then_cancel_does_not_double_release_reused_slot() {
 	_, _ = sched.gpu_mem_info_bytes()
 	_ = sched.kv_tier_telemetry_snapshot()
 	_ = sched.model_stage_breakdown()
+}
+
+fn test_mtp_desync_skips_isolated_from_batch_mtp_skipped_steps() {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv_core.new_page_table(4, 16, true, true)
+	mut st := store.new_mmap_store('', 1024)
+	mut sched := new_scheduler(cs, unsafe { &st }, &pt)
+	sched.mtp_skipped_steps = 228
+	assert sched.metrics().mtp_skipped_steps == 228
+	assert sched.export_prometheus().contains('es_mtp_skipped_steps_total 228')
+	assert sched.mtp_desync_skips() == 0
+	sched.on_mtp_desync_skips = fn () u64 {
+		return u64(3)
+	}
+	assert sched.mtp_desync_skips() == 3
+	assert sched.metrics().mtp_skipped_steps == 228
+
+	// Telemetry used_pages must count only non-free pages (kills != .free_page -> == .free_page).
+	_ = pt.alloc_page_atomic(false) or { panic(err) }
+	assert sched.kv_tier_telemetry_snapshot().used_pages == 1
+
+	// Stage breakdown must prefer lm_head_sample only when > 0.0 (kills > 0.0 -> >= 0.0).
+	sched.stage_prof.enabled = true
+	sched.stage_prof.stages['lm_head'] = sys.StageTimingStat{
+		calls:    1
+		total_us: 2000.0
+	}
+	sched.stage_prof.stages['lm_head_sample'] = sys.StageTimingStat{
+		calls:    1
+		total_us: 0.0
+	}
+	assert sched.model_stage_breakdown().lm_head_sample_ms == 2.0
+	sched.stage_prof.stages['lm_head_sample'] = sys.StageTimingStat{
+		calls:    1
+		total_us: 500.0
+	}
+	assert sched.model_stage_breakdown().lm_head_sample_ms == 0.5
+
+	// persist_long_lived_on_shutdown must skip nodes whose chained_hash == 0 (kills nch != 0 -> nch == 0).
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_sch_persist_zero_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut disk := storage.new_disk_tier(tmp_dir, 8)
+	pt.disk_tier = &disk
+	sched.radix_tree.nodes = [
+		kv_core.RadixNode{
+			alive: true
+		},
+		kv_core.RadixNode{
+			alive:             true
+			reuse_hits:        5
+			gdn_checkpoint_id: 0
+			page_id:           0
+			parent:            0
+			chained_hash:      0
+		},
+	]
+	assert sched.persist_long_lived_on_shutdown(1) == 0
+	assert sched.pending_disk_persists.len == 0
+	assert !should_enqueue_radix_persist(0, false)
+	assert !should_enqueue_radix_persist(42, true)
+	assert should_enqueue_radix_persist(42, false)
+	pt.disk_tier = unsafe { nil }
 }

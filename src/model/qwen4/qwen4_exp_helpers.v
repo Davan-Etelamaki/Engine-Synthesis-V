@@ -21,6 +21,24 @@ pub fn (m &Qwen4ExpModel) dflash_ready() bool {
 	return m.dflash.active && m.dflash.gpu_ready
 }
 
+fn resolve_kv_page_size(page_size int) int {
+	return if page_size > 0 { page_size } else { 256 }
+}
+
+fn check_kv_xfer_rc(op string, stage string, layer int, rc int) ! {
+	if rc != 0 {
+		return error('${op}: ${stage} failed at layer ${layer}: rc=${rc}')
+	}
+}
+
+// mtp_desync_skips returns NemoChonk's cumulative MTP KV-length desync skip count.
+pub fn (m &Qwen4ExpModel) mtp_desync_skips() u64 {
+	if m.active_arch.family == .nemochonk && m.nc_engine != unsafe { nil } {
+		return m.nc_engine.nc.telemetry.mtp_desync_skips
+	}
+	return u64(0)
+}
+
 // prime_dflash_slot_from_prefix validates that context KV is already populated
 // for entry.slot_id and primes the slot's DFlash mid-vocab band tracker from the
 // trailing sliding-window slice of host-staged little-endian u32 prompt tokens.
@@ -159,7 +177,7 @@ pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
 	if rc_sync != 0 {
 		return error('export_kv_page_bytes: stream_synchronize failed: rc=${rc_sync}')
 	}
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	ps := resolve_kv_page_size(m.cfg.page_size)
 	kv_h := if m.manifest.cfg.num_key_value_heads > 0 {
 		m.manifest.cfg.num_key_value_heads
 	} else {
@@ -172,9 +190,7 @@ pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
 	if m.kv_bufs.page_fp16_slot != unsafe { nil } && m.kv_bufs.sealkv_fp16 != unsafe { nil }
 		&& m.kv_bufs.layer_sk_stride > 0 {
 		rc_sl := m.streams.dma_d2h_sync(voidptr(&fp16_slot), unsafe { voidptr(u64(m.kv_bufs.page_fp16_slot) + u64(pid) * 4) }, u64(4))
-		if rc_sl != 0 {
-			return error('export_kv_page_bytes: page_fp16_slot D2H failed for page ${pid}: rc=${rc_sl}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'page_fp16_slot D2H', pid, rc_sl)!
 	}
 	include_fp16 := fp16_slot >= 0 && m.kv_bufs.sealkv_fp16 != unsafe { nil }
 		&& m.kv_bufs.layer_sk_stride > 0
@@ -186,33 +202,23 @@ pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
 	for li in 0 .. n_kv_layers {
 		uli := u64(li)
 		rc_k := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + uli * m.kv_bufs.layer_k_stride + up * k_b) }, k_b)
-		if rc_k != 0 {
-			return error('export_kv_page_bytes: k_nvfp4 D2H failed at layer ${li}: rc=${rc_k}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'k_nvfp4 D2H', li, rc_k)!
 		off += k_b
 
 		rc_ks := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + uli * m.kv_bufs.layer_ks_stride + up * ks_b) }, ks_b)
-		if rc_ks != 0 {
-			return error('export_kv_page_bytes: k_scales_e4m3 D2H failed at layer ${li}: rc=${rc_ks}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'k_scales_e4m3 D2H', li, rc_ks)!
 		off += ks_b
 
 		rc_km := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + uli * m.kv_bufs.layer_km_stride + up * km_b) }, km_b)
-		if rc_km != 0 {
-			return error('export_kv_page_bytes: k_mean_fp16 D2H failed at layer ${li}: rc=${rc_km}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'k_mean_fp16 D2H', li, rc_km)!
 		off += km_b
 
 		rc_v := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + uli * m.kv_bufs.layer_v_stride + up * v_b) }, v_b)
-		if rc_v != 0 {
-			return error('export_kv_page_bytes: v_nvfp4 D2H failed at layer ${li}: rc=${rc_v}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'v_nvfp4 D2H', li, rc_v)!
 		off += v_b
 
 		rc_vs := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + uli * m.kv_bufs.layer_vs_stride + up * vs_b) }, vs_b)
-		if rc_vs != 0 {
-			return error('export_kv_page_bytes: v_scales_e4m3 D2H failed at layer ${li}: rc=${rc_vs}')
-		}
+		check_kv_xfer_rc('export_kv_page_bytes', 'v_scales_e4m3 D2H', li, rc_vs)!
 		off += vs_b
 	}
 	if include_fp16 {
@@ -220,9 +226,7 @@ pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
 		for li in 0 .. n_kv_layers {
 			uli := u64(li)
 			rc_fp16 := m.streams.dma_d2h_sync(unsafe { voidptr(u64(buf.data) + off) }, unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + uli * m.kv_bufs.layer_sk_stride + uslot * fp16_layer_bytes) }, fp16_layer_bytes)
-			if rc_fp16 != 0 {
-				return error('export_kv_page_bytes: sealkv_fp16 D2H failed at layer ${li}: rc=${rc_fp16}')
-			}
+			check_kv_xfer_rc('export_kv_page_bytes', 'sealkv_fp16 D2H', li, rc_fp16)!
 			off += fp16_layer_bytes
 		}
 	}
@@ -249,7 +253,7 @@ pub fn (mut m Qwen4ExpModel) import_kv_page_bytes(pid int, data []u8) ! {
 	if n_kv_layers <= 0 || total_bytes == 0 {
 		return error('import_kv_page_bytes: invalid KV layout (layers=${n_kv_layers}, total_bytes=${total_bytes})')
 	}
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	ps := resolve_kv_page_size(m.cfg.page_size)
 	kv_h := if m.manifest.cfg.num_key_value_heads > 0 {
 		m.manifest.cfg.num_key_value_heads
 	} else {
@@ -271,44 +275,30 @@ pub fn (mut m Qwen4ExpModel) import_kv_page_bytes(pid int, data []u8) ! {
 	for li in 0 .. n_kv_layers {
 		uli := u64(li)
 		rc_k := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + uli * m.kv_bufs.layer_k_stride + up * k_b) }, unsafe { voidptr(u64(data.data) + off) }, k_b)
-		if rc_k != 0 {
-			return error('import_kv_page_bytes: k_nvfp4 H2D failed at layer ${li}: rc=${rc_k}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'k_nvfp4 H2D', li, rc_k)!
 		off += k_b
 
 		rc_ks := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + uli * m.kv_bufs.layer_ks_stride + up * ks_b) }, unsafe { voidptr(u64(data.data) + off) }, ks_b)
-		if rc_ks != 0 {
-			return error('import_kv_page_bytes: k_scales_e4m3 H2D failed at layer ${li}: rc=${rc_ks}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'k_scales_e4m3 H2D', li, rc_ks)!
 		off += ks_b
 
 		rc_km := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + uli * m.kv_bufs.layer_km_stride + up * km_b) }, unsafe { voidptr(u64(data.data) + off) }, km_b)
-		if rc_km != 0 {
-			return error('import_kv_page_bytes: k_mean_fp16 H2D failed at layer ${li}: rc=${rc_km}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'k_mean_fp16 H2D', li, rc_km)!
 		off += km_b
 
 		rc_v := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + uli * m.kv_bufs.layer_v_stride + up * v_b) }, unsafe { voidptr(u64(data.data) + off) }, v_b)
-		if rc_v != 0 {
-			return error('import_kv_page_bytes: v_nvfp4 H2D failed at layer ${li}: rc=${rc_v}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'v_nvfp4 H2D', li, rc_v)!
 		off += v_b
 
 		rc_vs := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + uli * m.kv_bufs.layer_vs_stride + up * vs_b) }, unsafe { voidptr(u64(data.data) + off) }, vs_b)
-		if rc_vs != 0 {
-			return error('import_kv_page_bytes: v_scales_e4m3 H2D failed at layer ${li}: rc=${rc_vs}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'v_scales_e4m3 H2D', li, rc_vs)!
 		off += vs_b
 	}
 	if m.kv_bufs.page_fp16_slot != unsafe { nil } {
 		rc_ms := cuda.memset_async(unsafe { voidptr(u64(m.kv_bufs.page_fp16_slot) + up * 4) }, 0xff, 4, m.streams.compute)
-		if rc_ms != 0 {
-			return error('import_kv_page_bytes: page_fp16_slot memset failed: rc=${rc_ms}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'page_fp16_slot memset', pid, rc_ms)!
 		rc_sync := cuda.stream_synchronize(m.streams.compute)
-		if rc_sync != 0 {
-			return error('import_kv_page_bytes: stream_synchronize failed: rc=${rc_sync}')
-		}
+		check_kv_xfer_rc('import_kv_page_bytes', 'stream_synchronize', pid, rc_sync)!
 	}
 }
 

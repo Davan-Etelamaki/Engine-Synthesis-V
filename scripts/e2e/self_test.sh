@@ -460,6 +460,53 @@ run_self_test() {
 	else
 		pass "self-test Gate 15 SSE extract RED arm detected duplicate [THINK] across deltas"
 	fi
+	# 43b. Paired reasoning_summary_text.delta + reasoning_text.delta dedup (reproduces Gate 15b)
+	cat > "${tmp}/g15_sse_paired_ok.txt" <<'EOF'
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"[THINK]Case A. If coordinator fails af"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","delta":"[THINK]Case A. If coordinator fails af"}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"ter commit. Case B. If coordinator fails af"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","delta":"ter commit. Case B. If coordinator fails af"}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"ter prepare. Case C. If coordinator fails af"}
+
+event: response.reasoning_text.delta
+data: {"type":"response.reasoning_text.delta","delta":"ter prepare. Case C. If coordinator fails af"}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"ter vote, shards block."}
+EOF
+	if extract_responses_sse_text "${tmp}/g15_sse_paired_ok.txt" "${tmp}/g15_sse_paired_ok.out" \
+		&& check_prod_matrix_text_file "${tmp}/g15_sse_paired_ok.out" "sse_paired_ok" >/dev/null \
+		&& [[ "$(grep -o 'If coordinator fails af' "${tmp}/g15_sse_paired_ok.out" | wc -l)" -eq 3 ]]; then
+		pass "self-test Gate 15 SSE paired reasoning GREEN arm deduplicated 3x phrase and single [THINK]"
+	else
+		fail "self-test Gate 15 SSE paired reasoning GREEN arm failed"
+	fi
+	printf 'event: response.reasoning_text.delta\ndata: {"type":"response.reasoning_text.delta","delta":"Only raw reasoning. "}\n\nevent: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Done."}\n\n' > "${tmp}/g15_sse_rtext_only.txt"
+	if extract_responses_sse_text "${tmp}/g15_sse_rtext_only.txt" "${tmp}/g15_sse_rtext_only.out" \
+		&& [[ "$(cat "${tmp}/g15_sse_rtext_only.out")" == "Only raw reasoning. Done." ]]; then
+		pass "self-test Gate 15 SSE reasoning_text-only fallback GREEN arm"
+	else
+		fail "self-test Gate 15 SSE reasoning_text-only fallback GREEN arm failed"
+	fi
+	: > "${tmp}/g15_sse_paired_loop.txt"
+	for _i in 1 2 3 4 5; do
+		printf 'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":" If coordinator fails af"}\n\nevent: response.reasoning_text.delta\ndata: {"type":"response.reasoning_text.delta","delta":" If coordinator fails af"}\n\n' >> "${tmp}/g15_sse_paired_loop.txt"
+	done
+	if extract_responses_sse_text "${tmp}/g15_sse_paired_loop.txt" "${tmp}/g15_sse_paired_loop.out" \
+		&& check_prod_matrix_text_file "${tmp}/g15_sse_paired_loop.out" "sse_paired_loop" >/dev/null; then
+		fail "self-test Gate 15 SSE paired 5x loop RED arm failed to reject genuine 5x repeat"
+	else
+		pass "self-test Gate 15 SSE paired 5x loop RED arm rejected genuine 5x repeat"
+	fi
 
 	# 44. Gate 15 /health + /metrics alarm GREEN arm
 	printf '{"status":"ok","eager_fallback":false,"wiring_alarms_total":0,"wiring_alarms":[]}\n' > "${tmp}/g15_h_ok.json"

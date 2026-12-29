@@ -1244,7 +1244,7 @@ cp -a "${REPO_ROOT}/src" "${SNAP_ROOT}/repo/src"
 if [[ -f "${REPO_ROOT}/v.mod" ]]; then
     cp -a "${REPO_ROOT}/v.mod" "${SNAP_ROOT}/repo/v.mod"
 fi
-for ro_item in build bin kernels third_party web; do
+for ro_item in build bin kernels third_party tools web; do
     if [[ -e "${REPO_ROOT}/${ro_item}" ]]; then
         ln -sfn "${REPO_ROOT}/${ro_item}" "${SNAP_ROOT}/repo/${ro_item}"
     fi

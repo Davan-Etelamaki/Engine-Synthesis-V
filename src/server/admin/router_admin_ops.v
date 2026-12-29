@@ -258,6 +258,12 @@ pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sch
 	p3.mu.@lock()
 	vllm_ttft_n := p3.ttft_hist_count
 	p3.mu.unlock()
+	live_mtp_desync := if a.sched != unsafe { nil } { a.sched.mtp_desync_skips() } else { u64(0) }
+	eff_mtp_desync := if live_mtp_desync > a.model_mtp_desync_skips {
+		live_mtp_desync
+	} else {
+		a.model_mtp_desync_skips
+	}
 	alarms := evaluate_wiring_alarms_from_input(&WiringAlarmInput{
 		cfg:                  cfg
 		has_model:            has_mdl
@@ -276,7 +282,7 @@ pub fn (mut a AdminHandler) collect_wiring_alarms(cfg &config.RuntimeConfig, sch
 		eager_fallback:       eager_fb
 		is_nemochonk:         has_mdl && a.model_is_nemochonk
 		mtp_desync_skips:     if has_mdl && a.model_is_nemochonk {
-			a.model_mtp_desync_skips
+			eff_mtp_desync
 		} else {
 			u64(0)
 		}

@@ -74,7 +74,10 @@ pub fn (s &Scheduler) gpu_mem_info_bytes() (u64, u64) {
 
 // mtp_desync_skips returns cumulative MTP speculative steps skipped due to KV length desync.
 pub fn (s &Scheduler) mtp_desync_skips() u64 {
-	return s.mtp_skipped_steps
+	if cb := s.on_mtp_desync_skips {
+		return cb()
+	}
+	return u64(0)
 }
 
 // model_stage_breakdown builds a StageBreakdownDto from recorded StageProfiler stats.

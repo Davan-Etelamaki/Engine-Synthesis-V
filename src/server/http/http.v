@@ -778,6 +778,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 		// Registry 1.3b: clamp pure-prefill batch rows to the named streams
 		// band capacity the model reports (0 = unset keeps legacy behavior).
 		sched.set_streams_row_cap(opts.model.streams_row_capacity())
+		mdl_mtp := opts.model
+		sched.on_mtp_desync_skips = fn [mdl_mtp] () u64 {
+			return mdl_mtp.mtp_desync_skips()
+		}
 		if !opts.dry_run {
 			mut mdl_ms := opts.model
 			gdn_b, ple_b := mdl_ms.gdn_milestone_bytes()

@@ -582,6 +582,10 @@ fn env_prefill_fp4_disabled() bool {
 	return s in ['0', 'false', 'no', 'off']
 }
 
+fn should_clamp_nemochonk_boot_slots(dry_run bool, is_nemochonk bool, max_batch_size int) bool {
+	return !dry_run && is_nemochonk && max_batch_size > 0
+}
+
 fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions, sopt &ServeBootstrapOptions) {
 	assert_res_env := os.getenv('ESV_ASSERT_RESOURCE_INVARIANCE').trim_space().to_lower()
 	assert_res_on_shutdown := assert_res_env in ['1', 'true', 'yes', 'on']
@@ -715,7 +719,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			// Dynamic bidirectional auto-slots: keep initial boot slot allocation lean
 			// (requested warm baseline <= 8 instead of statically pre-allocating 98 idle
 			// slots upfront). Active slots scale UP on demand and DOWN on idle/pressure.
-			if !opts.dry_run && qm.active_arch.family == .nemochonk && qm.cfg.max_batch_size > 0 {
+			if should_clamp_nemochonk_boot_slots(opts.dry_run, qm.active_arch.family == .nemochonk,
+				qm.cfg.max_batch_size) {
 				planned_ceil := qm.cfg.max_batch_size
 				lean_cap := resolve_lean_boot_slot_cap(snap.max_batch_size, planned_ceil)
 				if lean_cap < planned_ceil {
@@ -1098,6 +1103,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		disk_tier_summary = 'disk=${snap.disk_tier_path}(o_direct=${vol_probe.o_direct_supported},qd=${vol_probe.recommended_queue_depth},lock=${lock_ok},${vol_probe.read_bw_mb_s:.0f}MB/s)'
 	}
 	mut handler_ptr := &handler
+	handler_ptr.ensure_callbacks_bound()
 	has_auth := bootstrap_has_configured_auth(snap.api_key, opts.api_key,
 		handler.security_st.scoped_auth.is_configured(), token_store.http_token_hash, '')
 	if bootstrap_refuses_insecure_bind(opts.host, has_auth) {

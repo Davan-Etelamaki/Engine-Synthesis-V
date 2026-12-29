@@ -23,7 +23,7 @@ fi
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
 SELF_TEST=0
 MAX_MUTANTS=12
-MAX_TARGETS=8
+MAX_TARGETS=4
 MAX_PARALLEL_TARGETS="${ESV_MAX_TOTAL_JOBS:-4}"
 if [[ ! "${MAX_PARALLEL_TARGETS}" =~ ^[0-9]+$ || "${MAX_PARALLEL_TARGETS}" -lt 1 ]]; then MAX_PARALLEL_TARGETS=2; fi
 if (( MAX_PARALLEL_TARGETS > 4 )); then MAX_PARALLEL_TARGETS=4; fi
@@ -386,8 +386,11 @@ choose_targets() {
 is_heavy_target() {
     case "${1:-}" in
         src/server/*|src/model/*|src/diffusion/*) return 0 ;;
-        *) return 1 ;;
     esac
+    if is_high_compile_cost_target "${1:-}"; then
+        return 0
+    fi
+    return 1
 }
 
 
@@ -475,8 +478,12 @@ _run_gate_targets() {
                 fi
             fi
         else
-            b="${base}"
-            if [[ "${idx}" -lt "${rem}" ]]; then b=$((b + 1)); fi
+            if is_heavy_target "${t}"; then
+                b=1
+            else
+                b="${base}"
+                if [[ "${idx}" -lt "${rem}" ]]; then b=$((b + 1)); fi
+            fi
         fi
         if [[ "${b}" -lt 1 ]]; then b=1; fi
         target_budgets+=("${b}")

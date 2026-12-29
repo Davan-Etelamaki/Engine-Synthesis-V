@@ -161,7 +161,10 @@ fn allow_o2_for_target(mode string, tfile string) bool {
 	}
 	_ = mode
 	return !(tfile.starts_with('mega:cpu:') || tfile.starts_with('mega:gpu:')
-		|| tfile.starts_with('tools/test_runner/'))
+		|| tfile.starts_with('tools/test_runner/')
+		|| tfile.starts_with('src/integration/')
+		|| tfile.starts_with('src/server/')
+		|| tfile.starts_with('src/main'))
 }
 
 fn save_timings(cache_dir string, mode string, prev map[string]TimingRecord, results []TestResult, has_gcc bool, allow_promote bool) {
