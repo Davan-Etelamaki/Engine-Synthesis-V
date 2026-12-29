@@ -528,16 +528,16 @@ check_mtp_source_delta_metrics() {
 	res="$(awk -v min_p="$min_proposed_delta" -v lbl="$label" '
 		/^[[:space:]]*#/ { next }
 		NR == FNR {
-			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="mtp"[^}]*\}[[:space:]]+/) { b_mp_seen = 1; b_mp += $NF + 0.0 }
-			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="mtp"[^}]*\}[[:space:]]+/) { b_ma_seen = 1; b_ma += $NF + 0.0 }
+			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="(mtp|gs_mtp_ride)"[^}]*\}[[:space:]]+/) { b_mp_seen = 1; b_mp += $NF + 0.0 }
+			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="(mtp|gs_mtp_ride)"[^}]*\}[[:space:]]+/) { b_ma_seen = 1; b_ma += $NF + 0.0 }
 			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="replay"[^}]*\}[[:space:]]+/) { b_rp += $NF + 0.0 }
 			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="replay"[^}]*\}[[:space:]]+/) { b_ra += $NF + 0.0 }
 			if ($0 ~ /^es_mtp_skipped_steps_total(\{[^}]*\})?[[:space:]]+/) { b_sk += $NF + 0.0 }
 			next
 		}
 		{
-			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="mtp"[^}]*\}[[:space:]]+/) { a_mp_seen = 1; a_mp += $NF + 0.0 }
-			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="mtp"[^}]*\}[[:space:]]+/) { a_ma_seen = 1; a_ma += $NF + 0.0 }
+			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="(mtp|gs_mtp_ride)"[^}]*\}[[:space:]]+/) { a_mp_seen = 1; a_mp += $NF + 0.0 }
+			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="(mtp|gs_mtp_ride)"[^}]*\}[[:space:]]+/) { a_ma_seen = 1; a_ma += $NF + 0.0 }
 			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="replay"[^}]*\}[[:space:]]+/) { a_rp += $NF + 0.0 }
 			if ($0 ~ /^es_draft_accepted_by_source_total\{[^}]*source="replay"[^}]*\}[[:space:]]+/) { a_ra += $NF + 0.0 }
 			if ($0 ~ /^es_mtp_skipped_steps_total(\{[^}]*\})?[[:space:]]+/) { a_sk += $NF + 0.0 }
