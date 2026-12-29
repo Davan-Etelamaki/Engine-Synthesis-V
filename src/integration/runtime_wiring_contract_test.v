@@ -279,8 +279,8 @@ fn test_draft_window_capture_restore_binds_page_rounded_prefix() {
 	hidden := 2
 	mut pool := sched_infra.new_gdn_draft_window_pool(2, 8, 4, 4, hidden)!
 	mut rt := new_test_draft_runtime(pool)
-	mut bits := []u16{len: 12 * hidden}
-	for r in 0 .. 12 {
+	mut bits := []u16{len: 14 * hidden}
+	for r in 0 .. 14 {
 		for j in 0 .. hidden {
 			bits[r * hidden + j] = multimodal.f32_to_f16_bits(f32(r + 1) + f32(j) * 0.5)
 		}
@@ -290,28 +290,30 @@ fn test_draft_window_capture_restore_binds_page_rounded_prefix() {
 		mdl.act.hidden = voidptr(bits.data)
 	}
 	mut rt_tap_ptr := &rt
-	srv_http.record_forward_hidden_taps(mut rt_tap_ptr, &mdl, 0, i64(0), 12)
-	prefix := [u32(10), u32(11), u32(12), u32(13), u32(14), u32(15), u32(16), u32(17),
-		u32(18), u32(19), u32(20), u32(21)]
-	assert rt.capture_for_slot(0, prefix, 4)
-	// Normal radix hit rounds cached_prefix down to a page multiple (8 < prompt len 12):
-	// restore must match the page-rounded prefix hash, not the full prompt length.
-	assert rt.restore_for_prefix(0, 8, prefix, 4)
+	srv_http.record_forward_hidden_taps(mut rt_tap_ptr, &mdl, 0, i64(0), 14)
+	prefix_14 := [u32(10), u32(11), u32(12), u32(13), u32(14), u32(15), u32(16), u32(17), u32(18),
+		u32(19), u32(20), u32(21), u32(22), u32(23)]
+	assert rt.capture_for_slot(0, prefix_14, 4)
+	// Normal radix hit rounds cached_prefix down to the terminal page multiple (12 < prompt len 14):
+	// restore must match the page-rounded prefix hash inside the compact terminal snapshot.
+	assert rt.restore_for_prefix(0, 12, prefix_14, 4)
+	assert rt.pool.slots[0].max_pos == 11
 	// A longer incoming prompt sharing the same page-rounded prefix also restores.
-	mut longer := prefix.clone()
-	longer << u32(22)
-	longer << u32(23)
-	assert rt.restore_for_prefix(0, 8, longer, 4)
-	// The other captured page boundary also validates.
-	assert rt.restore_for_prefix(0, 12, prefix, 4)
+	mut longer_16 := prefix_14.clone()
+	longer_16 << u32(24)
+	longer_16 << u32(25)
+	assert rt.restore_for_prefix(0, 12, longer_16, 4)
+	// An earlier page boundary outside the compact terminal window returns missing_page_prefix.
+	evicted_8 := rt.restore_for_prefix_detailed(0, 8, prefix_14, 4)
+	assert !evicted_8.ok && evicted_8.reason == .missing_page_prefix
 	// Wrong page size, non-page-aligned cached prefix, unknown page boundary, and
 	// mismatched prefix tokens all fail closed.
-	assert !rt.restore_for_prefix(0, 8, prefix, 3)
-	assert !rt.restore_for_prefix(0, 6, prefix, 4)
-	assert !rt.restore_for_prefix(0, 16, prefix, 4)
-	mut mismatch := prefix.clone()
-	mismatch[6] = u32(999)
-	assert !rt.restore_for_prefix(0, 8, mismatch, 4)
+	assert !rt.restore_for_prefix(0, 12, prefix_14, 3)
+	assert !rt.restore_for_prefix(0, 6, prefix_14, 4)
+	assert !rt.restore_for_prefix(0, 16, prefix_14, 4)
+	mut mismatch := prefix_14.clone()
+	mismatch[10] = u32(999)
+	assert !rt.restore_for_prefix(0, 12, mismatch, 4)
 }
 
 fn test_draft_window_pool_capture_restore_recycles_across_many_slots() {

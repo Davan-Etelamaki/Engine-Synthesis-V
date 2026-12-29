@@ -529,6 +529,99 @@ fn test_prefix_ring_capture_clears_stale_and_restore_rolls_back_mid_import() {
 	assert ckpt_id !in sched.prefix_ring_records, 'stale prefix_ring_records entry survived failed capture'
 }
 
+fn test_prefix_ring_wiring_evict_clear_prune_and_replace_release_slots() {
+	mut pt := kv_core.new_page_table(16, 4, false, false)
+	mut st := store.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{
+		max_batch_size: 4
+		page_size:      4
+	})
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	sched.gdn_milestones.configure_slabs(2, 16, 16)
+	pid0 := pt.alloc_page(false) or { panic(err) }
+	mut pages := map[int][]u8{}
+	pages[pid0] = [u8(1), 2, 3, 4]
+	mut pages_ref := &pages
+	mut fail_exp := false
+	fail_exp_ref := &fail_exp
+	sched.on_export_kv_page = fn [pages_ref, fail_exp_ref] (pid int) ![]u8 {
+		if unsafe { *fail_exp_ref } {
+			return error('injected export failure')
+		}
+		return unsafe { (*pages_ref)[pid] or { return error('missing pid') } }.clone()
+	}
+	sched.on_import_kv_page = fn [pages_ref] (pid int, data []u8) ! {
+		unsafe {
+			(*pages_ref)[pid] = data.clone()
+		}
+	}
+	toks := [u32(10), 11, 12, 13]
+
+	// 1. evict_gdn_milestone_and_ring frees ring slot buffer.
+	_ = sched.gdn_milestones.alloc_slot(1, 4, []i64{}, 0) or { panic('alloc_slot 1 failed') }
+	assert sched.capture_prefix_ring_record(1, 0, [pid0], 4, toks)
+	slot1 := sched.prefix_ring_records[1].slot_id
+	assert pt.prefix_ring.slots[slot1].buf.len > 0
+	sched.evict_gdn_milestone_and_ring(1)
+	assert 1 !in sched.prefix_ring_records
+	assert pt.prefix_ring.slots[slot1].buf.len == 0
+	assert !pt.prefix_ring.slots[slot1].in_flight
+
+	// 2. clear_gdn_checkpoint_and_ring frees ring slot buffer.
+	_ = sched.gdn_milestones.alloc_slot(2, 4, []i64{}, 0) or { panic('alloc_slot 2 failed') }
+	assert sched.capture_prefix_ring_record(2, 0, [pid0], 4, toks)
+	slot2 := sched.prefix_ring_records[2].slot_id
+	assert pt.prefix_ring.slots[slot2].buf.len > 0
+	sched.clear_gdn_checkpoint_and_ring(2)
+	assert 2 !in sched.prefix_ring_records
+	assert pt.prefix_ring.slots[slot2].buf.len == 0
+
+	// 3. capture_prefix_ring_record replacement releases the previous slot even on failed re-capture.
+	_ = sched.gdn_milestones.alloc_slot(3, 4, []i64{}, 0) or { panic('alloc_slot 3 failed') }
+	assert sched.capture_prefix_ring_record(3, 0, [pid0], 4, toks)
+	slot3 := sched.prefix_ring_records[3].slot_id
+	assert pt.prefix_ring.slots[slot3].buf.len > 0
+	fail_exp = true
+	assert !sched.capture_prefix_ring_record(3, 0, [pid0], 4, toks)
+	assert pt.prefix_ring.slots[slot3].buf.len == 0
+	fail_exp = false
+
+	// 4. prune_prefix_ring_records releases evicted slot buffer.
+	_ = sched.gdn_milestones.alloc_slot(4, 4, []i64{}, 0) or { panic('alloc_slot 4 failed') }
+	assert sched.capture_prefix_ring_record(4, 0, [pid0], 4, toks)
+	slot4 := sched.prefix_ring_records[4].slot_id
+	_ = sched.gdn_milestones.alloc_slot(5, 4, []i64{}, 0) or { panic('alloc_slot 5 failed') }
+	assert sched.capture_prefix_ring_record(5, 0, [pid0], 4, toks)
+	_ = sched.gdn_milestones.alloc_slot(6, 4, []i64{}, 0) or { panic('alloc_slot 6 failed') }
+	assert sched.capture_prefix_ring_record(6, 0, [pid0], 4, toks)
+	assert 4 !in sched.prefix_ring_records
+	assert pt.prefix_ring.slots[slot4].buf.len == 0
+	assert 5 in sched.prefix_ring_records
+	assert 6 in sched.prefix_ring_records
+
+	// 5. Digest guard: releasing a stale record whose slot was reused must not wipe the live slot.
+	slot6 := sched.prefix_ring_records[6].slot_id
+	sched.prefix_ring_records[99] = PrefixRingRecord{
+		slot_id:   slot6
+		digest_hi: sched.prefix_ring_records[6].digest_hi ^ 1
+		digest_lo: sched.prefix_ring_records[6].digest_lo
+	}
+	sched.release_prefix_ring_record(99)
+	assert pt.prefix_ring.slots[slot6].buf.len > 0
+
+	// 6. restore_prefix_ring_record consumes & deletes the record and releases its slot.
+	dst := pt.alloc_page(false) or { panic(err) }
+	pages[dst] = [u8(0), 0, 0, 0]
+	assert sched.restore_prefix_ring_record(6, [dst])
+	assert 6 !in sched.prefix_ring_records
+	assert pt.prefix_ring.slots[slot6].buf.len == 0
+	assert pt.prefix_ring.slots[slot6].descriptors.len == 0
+	assert pt.prefix_ring.slots[slot6].used_bytes == 0
+	assert pt.prefix_ring.slots[slot6].digest_hi == 0
+	assert pt.prefix_ring.slots[slot6].digest_lo == 0
+	assert !pt.prefix_ring.slots[slot6].in_flight
+}
+
 fn test_a5_finished_then_cancel_does_not_double_release_reused_slot() {
 	mut pt := kv_core.new_page_table(16, 16, false, false)
 	mut st := store.new_mmap_store('', 256)

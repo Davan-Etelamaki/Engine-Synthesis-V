@@ -94,33 +94,36 @@ fn draft_prefix_page_hashes(tokens []u32, page_size int) map[int]u64 {
 // produced the ring so a restore cannot apply a different request's draft context.
 pub struct DraftWindowRuntime {
 pub mut:
-	mu               &sync.Mutex
-	pool             GdnDraftWindowPool
-	layout           CoLocatedKvLayout
-	enabled          bool
-	cuda_enabled     bool
-	snapshots        map[int]DraftWindowSnapshot
-	prefix_snapshots map[string]DraftWindowSnapshot
-	prefix_lru_order []string
-	prefix_lru_cap   int = draft_window_prefix_lru_cap
-	windows          map[int][]f32
-	taps             u64
-	tap_depth        int
-	tap_next         int
-	tap_host         []voidptr
-	tap_dev          []voidptr
-	tap_ready_ev     []cuda.Event
-	tap_done_ev      []cuda.Event
-	tap_pending      []bool
-	tap_slot         []int
-	tap_pos          []i64
-	tap_seq          []u64
-	tap_seq_next     u64
-	tap_unresolved   []bool
-	tap_dropped      u64
-	cold_misses      u64
-	capture_failures u64
-	restore_failures u64
+	mu                    &sync.Mutex
+	pool                  GdnDraftWindowPool
+	layout                CoLocatedKvLayout
+	enabled               bool
+	cuda_enabled          bool
+	snapshots             map[int]DraftWindowSnapshot
+	prefix_snapshots      map[string]DraftWindowSnapshot
+	prefix_lru_order      []string
+	prefix_lru_cap        int = draft_window_prefix_lru_cap
+	snapshot_budget_bytes u64 = draft_window_host_budget_bytes / 2
+	windows               map[int][]f32
+	tap_bits_scratch      []u16
+	tap_row_scratch       []f32
+	taps                  u64
+	tap_depth             int
+	tap_next              int
+	tap_host              []voidptr
+	tap_dev               []voidptr
+	tap_ready_ev          []cuda.Event
+	tap_done_ev           []cuda.Event
+	tap_pending           []bool
+	tap_slot              []int
+	tap_pos               []i64
+	tap_seq               []u64
+	tap_seq_next          u64
+	tap_unresolved        []bool
+	tap_dropped           u64
+	cold_misses           u64
+	capture_failures      u64
+	restore_failures      u64
 }
 
 fn free_draft_tap_staging(host []voidptr, dev []voidptr, ready_ev []cuda.Event, done_ev []cuda.Event) {
@@ -186,10 +189,26 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.tap_pos = []i64{}
 	d.tap_seq = []u64{}
 	d.tap_unresolved = []bool{}
+	d.tap_bits_scratch = []u16{}
+	d.tap_row_scratch = []f32{}
 	d.windows.clear()
 	d.snapshots.clear()
 	d.prefix_snapshots.clear()
 	d.prefix_lru_order.clear()
+}
+
+fn draft_snapshot_bytes(meta DraftWindowSnapshot) u64 {
+	return u64(meta.snap.data.len) * 4 + u64(meta.snap.written_pos.len) * 8 +
+		u64(meta.page_hashes.len) * 16
+}
+
+fn (mut d DraftWindowRuntime) ensure_tap_scratch(dim int) {
+	if d.tap_bits_scratch.len < dim {
+		d.tap_bits_scratch = []u16{len: dim}
+	}
+	if d.tap_row_scratch.len < dim {
+		d.tap_row_scratch = []f32{len: dim}
+	}
 }
 
 fn (mut d DraftWindowRuntime) touch_prefix_lru_locked(key string) {
@@ -206,14 +225,59 @@ fn (mut d DraftWindowRuntime) touch_prefix_lru_locked(key string) {
 	d.prefix_lru_order << key
 }
 
+fn resolve_snapshot_budget_bytes(configured u64) u64 {
+	if configured > 0 {
+		return configured
+	}
+	return draft_window_host_budget_bytes / 2
+}
+
 fn (mut d DraftWindowRuntime) insert_prefix_snapshot_locked(key string, meta DraftWindowSnapshot) {
 	eff_cap := if d.prefix_lru_cap > 0 { d.prefix_lru_cap } else { draft_window_prefix_lru_cap }
+	eff_budget := resolve_snapshot_budget_bytes(d.snapshot_budget_bytes)
+	new_bytes := draft_snapshot_bytes(meta)
+	if new_bytes > eff_budget {
+		d.prefix_snapshots.delete(key)
+		mut rm_idx := -1
+		for i, k in d.prefix_lru_order {
+			if k == key {
+				rm_idx = i
+				break
+			}
+		}
+		if rm_idx >= 0 {
+			d.prefix_lru_order.delete(rm_idx)
+		}
+		return
+	}
+	mut prefix_bytes := u64(0)
+	for k, v in d.prefix_snapshots {
+		if k != key {
+			prefix_bytes += draft_snapshot_bytes(v)
+		}
+	}
 	if key !in d.prefix_snapshots {
 		for d.prefix_lru_order.len >= eff_cap {
 			oldest := d.prefix_lru_order[0]
 			d.prefix_lru_order.delete(0)
+			if old := d.prefix_snapshots[oldest] {
+				old_b := draft_snapshot_bytes(old)
+				prefix_bytes = if prefix_bytes >= old_b { prefix_bytes - old_b } else { u64(0) }
+			}
 			d.prefix_snapshots.delete(oldest)
 		}
+	}
+	for d.prefix_lru_order.len > 0 && prefix_bytes > eff_budget - new_bytes {
+		oldest := d.prefix_lru_order[0]
+		d.prefix_lru_order.delete(0)
+		if oldest == key {
+			continue
+		}
+		if old := d.prefix_snapshots[oldest] {
+			old_b := draft_snapshot_bytes(old)
+			prefix_bytes = if prefix_bytes >= old_b { prefix_bytes - old_b } else { u64(0) }
+		}
+		d.prefix_snapshots.delete(oldest)
 	}
 	d.prefix_snapshots[key] = meta
 	d.touch_prefix_lru_locked(key)
@@ -281,7 +345,11 @@ pub fn new_draft_window_runtime_with_cuda(mdl &qwen4.Qwen4ExpModel, cfg &config.
 	if hidden_dim <= 0 {
 		return error('draft window runtime requires positive hidden_size')
 	}
-	kv_heads := if mcfg.num_key_value_heads > 0 { mcfg.num_key_value_heads } else { mcfg.num_attention_heads }
+	kv_heads := if mcfg.num_key_value_heads > 0 {
+		mcfg.num_key_value_heads
+	} else {
+		mcfg.num_attention_heads
+	}
 	head_dim := mcfg.head_dim
 	if kv_heads <= 0 || head_dim <= 0 {
 		return error('draft window runtime requires positive KV head geometry')
@@ -391,15 +459,14 @@ fn (mut d DraftWindowRuntime) commit_host_staging_tap(idx int, slot int, pos i64
 	if dim <= 0 {
 		return error('tap staging hidden_dim invalid')
 	}
-	mut bits := []u16{len: dim}
+	d.ensure_tap_scratch(dim)
 	unsafe {
-		vmemcpy(bits.data, d.tap_host[idx], dim * 2)
+		vmemcpy(d.tap_bits_scratch.data, d.tap_host[idx], dim * 2)
 	}
-	mut row := []f32{len: dim}
 	for i in 0 .. dim {
-		row[i] = adapters.f16_bits_to_f32(bits[i])
+		d.tap_row_scratch[i] = adapters.f16_bits_to_f32(d.tap_bits_scratch[i])
 	}
-	d.pool.write_tap(slot, pos, row)!
+	d.pool.write_tap(slot, pos, d.tap_row_scratch[..dim])!
 	d.taps++
 }
 
@@ -548,16 +615,15 @@ pub fn (mut d DraftWindowRuntime) record_hidden_tap(mdl &qwen4.Qwen4ExpModel, sl
 		return
 	}
 	if !d.cuda_enabled || mdl.streams.compute == unsafe { nil } {
-		mut bits := []u16{len: dim}
+		d.ensure_tap_scratch(dim)
 		unsafe {
 			src := voidptr(u64(mdl.act.hidden) + u64(row_idx) * u64(dim) * 2)
-			vmemcpy(bits.data, src, dim * 2)
+			vmemcpy(d.tap_bits_scratch.data, src, dim * 2)
 		}
-		mut row := []f32{len: dim}
 		for i in 0 .. dim {
-			row[i] = adapters.f16_bits_to_f32(bits[i])
+			d.tap_row_scratch[i] = adapters.f16_bits_to_f32(d.tap_bits_scratch[i])
 		}
-		d.pool.write_tap(slot, pos, row) or {
+		d.pool.write_tap(slot, pos, d.tap_row_scratch[..dim]) or {
 			eprintln('[engine-synthesis] warning: draft window host tap rejected slot=${slot} pos=${pos}: ${err.msg()}')
 			d.tap_dropped++
 			return
@@ -671,14 +737,33 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 		eprintln('[engine-synthesis] warning: draft window pending tap drain failed slot=${slot}: ${err.msg()}')
 		return false
 	}
-	snap := d.pool.snapshot_slot(slot) or {
+	if d.pool.slots[slot].max_pos < 0 || d.pool.slots[slot].max_pos < i64(prefix_tokens.len) - 1 {
 		d.capture_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot failed slot=${slot}: ${err.msg()}')
 		return false
 	}
-	if snap.max_pos < 0 || snap.max_pos < i64(prefix_tokens.len) - 1 {
-		d.capture_failures++
-		return false
+	page_hashes := draft_prefix_page_hashes(prefix_tokens, ps)
+	mut p_lens := page_hashes.keys()
+	p_lens.sort()
+	mut best_k_len := 0
+	for pi := p_lens.len - 1; pi >= 0; pi-- {
+		k_len := p_lens[pi]
+		if d.snapshot_window_stamped(&d.pool.slots[slot], k_len) {
+			best_k_len = k_len
+			break
+		}
+	}
+	snap := if best_k_len > 0 {
+		d.pool.snapshot_slot_window(slot, i64(best_k_len)) or {
+			d.capture_failures++
+			eprintln('[engine-synthesis] warning: draft window snapshot failed slot=${slot}: ${err.msg()}')
+			return false
+		}
+	} else {
+		d.pool.snapshot_slot(slot) or {
+			d.capture_failures++
+			eprintln('[engine-synthesis] warning: draft window snapshot failed slot=${slot}: ${err.msg()}')
+			return false
+		}
 	}
 	w := d.pool.draft_window
 	cnt := if snap.max_pos + 1 < i64(w) { int(snap.max_pos + 1) } else { w }
@@ -709,7 +794,6 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 			d.snapshots.delete(evict_slot)
 		}
 	}
-	page_hashes := draft_prefix_page_hashes(prefix_tokens, ps)
 	meta := DraftWindowSnapshot{
 		snap:        snap
 		prefix_hash: draft_prefix_hash(prefix_tokens)
@@ -719,15 +803,9 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 	}
 	d.windows[slot] = rows
 	d.snapshots[slot] = meta
-	mut p_lens := page_hashes.keys()
-	p_lens.sort()
-	for pi := p_lens.len - 1; pi >= 0; pi-- {
-		k_len := p_lens[pi]
-		if d.snapshot_window_stamped(&snap, k_len) {
-			pk := draft_prefix_lru_key(page_hashes[k_len], k_len, ps)
-			d.insert_prefix_snapshot_locked(pk, meta)
-			break
-		}
+	if best_k_len > 0 {
+		pk := draft_prefix_lru_key(page_hashes[best_k_len], best_k_len, ps)
+		d.insert_prefix_snapshot_locked(pk, meta)
 	}
 	return true
 }
@@ -844,8 +922,34 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix_detailed(slot int, cached_p
 		}
 	}
 	snap := meta.snap
-	if snap.ring_rows != d.pool.ring_rows || snap.hidden_dim != d.pool.hidden_dim
-		|| snap.written_pos.len != snap.ring_rows || snap.data.len != snap.ring_rows * snap.hidden_dim {
+	if snap.ring_rows != d.pool.ring_rows || snap.hidden_dim != d.pool.hidden_dim {
+		d.restore_failures++
+		return DraftWindowRestoreResult{
+			reason: .invalid_shape
+			detail: 'ring_rows=${snap.ring_rows} hidden_dim=${snap.hidden_dim}'
+		}
+	}
+	is_compact := snap.compact_first_pos >= 0
+	mut compact_rows := 0
+	if is_compact {
+		if snap.hidden_dim <= 0 || snap.data.len <= 0 || snap.data.len % snap.hidden_dim != 0 {
+			d.restore_failures++
+			return DraftWindowRestoreResult{
+				reason: .invalid_shape
+				detail: 'ring_rows=${snap.ring_rows} hidden_dim=${snap.hidden_dim} data_len=${snap.data.len}'
+			}
+		}
+		compact_rows = snap.data.len / snap.hidden_dim
+		if compact_rows <= 0 || compact_rows > snap.ring_rows
+			|| snap.written_pos.len != compact_rows {
+			d.restore_failures++
+			return DraftWindowRestoreResult{
+				reason: .invalid_shape
+				detail: 'compact_rows=${compact_rows} written_pos=${snap.written_pos.len} ring_rows=${snap.ring_rows}'
+			}
+		}
+	} else if snap.data.len != snap.ring_rows * snap.hidden_dim
+		|| snap.written_pos.len != snap.ring_rows {
 		d.restore_failures++
 		return DraftWindowRestoreResult{
 			reason: .invalid_shape
@@ -875,18 +979,37 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix_detailed(slot int, cached_p
 			detail: 'max_pos=${snap.max_pos} cached=${cached_prefix}'
 		}
 	}
+	if is_compact {
+		if i64(first_pos) < snap.compact_first_pos
+			|| i64(first_pos) + i64(valid_len) - snap.compact_first_pos > i64(compact_rows) {
+			d.cold_misses++
+			return DraftWindowRestoreResult{
+				reason: .missing_page_prefix
+				detail: 'compact_first=${snap.compact_first_pos} compact_rows=${compact_rows} need=${first_pos}..${first_pos + valid_len}'
+			}
+		}
+	}
 	mut rows := []f32{len: valid_len * snap.hidden_dim}
 	for i in 0 .. valid_len {
 		logical_pos := i64(first_pos + i)
 		row := int(logical_pos % i64(snap.ring_rows))
-		if row < 0 || row >= snap.ring_rows || snap.written_pos[row] != logical_pos {
+		if row < 0 || row >= snap.ring_rows {
 			d.restore_failures++
 			return DraftWindowRestoreResult{
 				reason: .stamp_mismatch
 				detail: 'row=${row} pos=${logical_pos}'
 			}
 		}
-		src_base := row * snap.hidden_dim
+		wp_idx := if is_compact { int(logical_pos - snap.compact_first_pos) } else { row }
+		if wp_idx < 0 || wp_idx >= snap.written_pos.len || snap.written_pos[wp_idx] != logical_pos {
+			d.restore_failures++
+			return DraftWindowRestoreResult{
+				reason: .stamp_mismatch
+				detail: 'row=${row} pos=${logical_pos}'
+			}
+		}
+		src_row := if is_compact { wp_idx } else { row }
+		src_base := src_row * snap.hidden_dim
 		dst_base := i * snap.hidden_dim
 		for j in 0 .. snap.hidden_dim {
 			rows[dst_base + j] = snap.data[src_base + j]

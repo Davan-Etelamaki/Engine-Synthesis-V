@@ -154,6 +154,19 @@ pub fn (mut r DoubleBufferedPrefixRing) pack_all_layers(tokens []u32, salt u64, 
 	return sid, dhi, dlo
 }
 
+// release_slot clears a prefix ring slot's buffer, descriptors, digest, and in_flight flag.
+pub fn (mut r DoubleBufferedPrefixRing) release_slot(slot_id int) {
+	if slot_id < 0 || slot_id >= r.slots.len {
+		return
+	}
+	r.slots[slot_id].buf = []u8{}
+	r.slots[slot_id].descriptors.clear()
+	r.slots[slot_id].used_bytes = 0
+	r.slots[slot_id].digest_hi = 0
+	r.slots[slot_id].digest_lo = 0
+	r.slots[slot_id].in_flight = false
+}
+
 pub fn (mut r DoubleBufferedPrefixRing) unpack_all_layers(slot_id int, expected_hi u64, expected_lo u64) !([][]u8, [][]u8) {
 	if slot_id < 0 || slot_id >= r.slots.len {
 		return error('invalid prefix ring slot_id: ${slot_id} (cap=${r.slots.len})')
@@ -180,8 +193,8 @@ pub fn (mut r DoubleBufferedPrefixRing) unpack_all_layers(slot_id int, expected_
 			kv_out << chunk
 		}
 	}
-	r.slots[slot_id].in_flight = false
 	r.unpacks++
+	r.release_slot(slot_id)
 	return kv_out, ssm_out
 }
 

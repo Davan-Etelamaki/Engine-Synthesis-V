@@ -935,6 +935,8 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	opts.set_cjk_head_block_prompt_fn = dflash.set_cjk_head_block_prompt
 	opts.load_eg2_fn = fn (model_dir string, pooling_mode string) !contracts.EmbeddingEnginePort {
 		eng := embed.load_embedding_gemma2(model_dir)!
+		rss_after := sys.trigger_host_gc_unmap()
+		eprintln('[embedding_gemma2] load complete tensors=${eng.loaded_tensor_count} gpu_ready=${eng.gpu_ready} cpu_weights_released=${eng.cpu_weights_released} rss_bytes=${rss_after}')
 		eng_ptr := &embed.EmbeddingGemma2Engine{
 			...eng
 			pooling_mode: if pooling_mode == 'last' { 'last' } else { 'mean' }

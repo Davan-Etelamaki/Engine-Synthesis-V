@@ -6,6 +6,39 @@ module replay
 const sam_hh_cap = 16
 const sam_anchor_bucket_cap = 16
 const sam_anchor_max_k = 6
+pub const sam_anchor_max_keys = 131072
+
+pub struct SamAnchorBucket {
+pub mut:
+	pos  [16]int
+	head u8
+	len  u8
+}
+
+struct SamHhBucket {
+mut:
+	tok [16]u32
+	cnt [16]u32
+	len u8
+}
+
+@[inline]
+fn sam_hh_merge_one(mut b SamHhBucket, tok u32, cnt u32) bool {
+	n := int(b.len)
+	for i := 0; i < n; i++ {
+		if b.tok[i] == tok {
+			b.cnt[i] += cnt
+			return true
+		}
+	}
+	if n < sam_hh_cap {
+		b.tok[n] = tok
+		b.cnt[n] = cnt
+		b.len = u8(n + 1)
+		return true
+	}
+	return false
+}
 
 @[inline]
 fn hash_anchor_key(tokens []u32, end_excl int, alen int) u64 {
@@ -23,10 +56,14 @@ fn (mut sam ReplaySAM) record_anchor_positions(pos int) {
 	max_k := if pos < sam_anchor_max_k { pos } else { sam_anchor_max_k }
 	for alen := 1; alen <= max_k; alen++ {
 		key := hash_anchor_key(sam.tokens, pos, alen)
+		if key !in sam.anchor_idx && sam.anchor_idx.len >= sam_anchor_max_keys {
+			continue
+		}
 		mut b := sam.anchor_idx[key]
-		b << pos
-		if b.len > sam_anchor_bucket_cap {
-			b = b[b.len - sam_anchor_bucket_cap..].clone()
+		b.pos[int(b.head)] = pos
+		b.head = u8((int(b.head) + 1) % sam_anchor_bucket_cap)
+		if int(b.len) < sam_anchor_bucket_cap {
+			b.len++
 		}
 		sam.anchor_idx[key] = b
 	}
@@ -41,7 +78,7 @@ fn (mut sam ReplaySAM) alloc_warm_sam() {
 		states:     []SamState{cap: 1024}
 		last:       0
 		tokens:     []u32{cap: 1024}
-		anchor_idx: map[u64][]int{}
+		anchor_idx: map[u64]SamAnchorBucket{}
 		follow_pos: -1
 		follow_base_pos: -1
 		warm_sam:   unsafe { nil }
@@ -70,6 +107,7 @@ fn (mut sam ReplaySAM) swap_in_warm_sam() {
 	sam.anchor_idx = sam.warm_sam.anchor_idx
 	sam.warm_sam = unsafe { nil }
 	sam.stats_dirty = true
+	sam.dirty_steps = 0
 	if sam.follow_pos >= shift {
 		sam.follow_pos -= shift
 	} else {
@@ -92,6 +130,7 @@ fn (mut sam ReplaySAM) propagate_endpos_and_counts() {
 	ns := sam.states.len
 	if ns <= 1 || n <= 0 {
 		sam.stats_dirty = false
+		sam.dirty_steps = 0
 		return
 	}
 	mut max_len := 0
@@ -121,16 +160,19 @@ fn (mut sam ReplaySAM) propagate_endpos_and_counts() {
 	mut ep_excl := []int{len: ns, init: -1}
 	mut n_tot := []u32{len: ns}
 	mut exact := []bool{len: ns, init: true}
-	mut hh := []map[u32]u32{len: ns}
+	mut hh_idx := []int{len: ns, init: -1}
+	mut hh_tok := []u32{len: ns}
+	mut hh_cnt := []u32{len: ns}
+	mut hh_pool := []SamHhBucket{cap: if ns / 4 > 16 { ns / 4 } else { 16 }}
 
 	for v := 1; v < ns; v++ {
 		rp := sam.states[v].raw_pos
 		if rp >= 0 && rp < n - 1 {
 			ep_excl[v] = rp
 			nxt := sam.tokens[rp + 1]
-			mut m := map[u32]u32{}
-			m[nxt] = 1
-			hh[v] = m
+			hh_idx[v] = -2
+			hh_tok[v] = nxt
+			hh_cnt[v] = 1
 			n_tot[v] = 1
 		}
 	}
@@ -143,13 +185,26 @@ fn (mut sam ReplaySAM) propagate_endpos_and_counts() {
 		mut max_c := u32(0)
 		mut latest_c := u32(0)
 		if tot > 0 {
-			for _, c in hh[v] {
-				if c > max_c {
-					max_c = c
+			latest_tok_valid := p1 >= 0 && p1 + 1 < n
+			latest_tok := if latest_tok_valid { sam.tokens[p1 + 1] } else { u32(0) }
+			idx_v := hh_idx[v]
+			if idx_v == -2 {
+				max_c = hh_cnt[v]
+				if latest_tok_valid && hh_tok[v] == latest_tok {
+					latest_c = hh_cnt[v]
 				}
-			}
-			if p1 >= 0 && p1 + 1 < n {
-				latest_c = hh[v][sam.tokens[p1 + 1]] or { u32(0) }
+			} else if idx_v >= 0 {
+				b_v := hh_pool[idx_v]
+				bn := int(b_v.len)
+				for k := 0; k < bn; k++ {
+					c := b_v.cnt[k]
+					if c > max_c {
+						max_c = c
+					}
+					if latest_tok_valid && b_v.tok[k] == latest_tok {
+						latest_c = c
+					}
+				}
 			}
 		}
 		sam.states[v].p1 = p1
@@ -173,23 +228,48 @@ fn (mut sam ReplaySAM) propagate_endpos_and_counts() {
 				if !exact[v] {
 					exact[u] = false
 				}
-				if hh[u].len == 0 && hh[v].len > 0 {
-					hh[u] = hh[v].clone()
-				} else {
-					for tok, cnt in hh[v] {
-						if prev := hh[u][tok] {
-							hh[u][tok] = prev + cnt
-						} else if hh[u].len < sam_hh_cap {
-							hh[u][tok] = cnt
-						} else {
-							exact[u] = false
+				if hh_idx[u] == -1 {
+					hh_idx[u] = hh_idx[v]
+					hh_tok[u] = hh_tok[v]
+					hh_cnt[u] = hh_cnt[v]
+					hh_idx[v] = -1
+				} else if hh_idx[u] == -2 && hh_idx[v] == -2 && hh_tok[u] == hh_tok[v] {
+					hh_cnt[u] += hh_cnt[v]
+					hh_idx[v] = -1
+				} else if hh_idx[v] != -1 {
+					if hh_idx[u] == -2 {
+						mut b_new := SamHhBucket{
+							len: 1
+						}
+						b_new.tok[0] = hh_tok[u]
+						b_new.cnt[0] = hh_cnt[u]
+						hh_idx[u] = hh_pool.len
+						hh_pool << b_new
+					}
+					idx_u := hh_idx[u]
+					idx_v := hh_idx[v]
+					if idx_u >= 0 {
+						if idx_v == -2 {
+							if !sam_hh_merge_one(mut hh_pool[idx_u], hh_tok[v], hh_cnt[v]) {
+								exact[u] = false
+							}
+						} else if idx_v >= 0 {
+							b_v := hh_pool[idx_v]
+							bn := int(b_v.len)
+							for k := 0; k < bn; k++ {
+								if !sam_hh_merge_one(mut hh_pool[idx_u], b_v.tok[k], b_v.cnt[k]) {
+									exact[u] = false
+								}
+							}
 						}
 					}
+					hh_idx[v] = -1
 				}
 			}
 		}
 	}
 	sam.stats_dirty = false
+	sam.dirty_steps = 0
 }
 
 pub fn (s &ReplaySAM) lookup_anchor_candidates(recent []u32, alen int, min_cand int, max_hits int) []int {
@@ -199,8 +279,9 @@ pub fn (s &ReplaySAM) lookup_anchor_candidates(recent []u32, alen int, min_cand 
 	key := hash_anchor_key(recent, recent.len, alen)
 	bucket := s.anchor_idx[key] or { return []int{} }
 	mut hits := []int{cap: max_hits}
-	for i := bucket.len - 1; i >= 0; i-- {
-		cand := bucket[i]
+	for i := 0; i < int(bucket.len); i++ {
+		idx := (int(bucket.head) - 1 - i + sam_anchor_bucket_cap) % sam_anchor_bucket_cap
+		cand := bucket.pos[idx]
 		if cand < min_cand || cand >= s.tokens.len {
 			continue
 		}

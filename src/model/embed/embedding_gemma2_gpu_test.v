@@ -1280,3 +1280,19 @@ fn test_eg2_exl3_codebook_marker_detection() {
 	assert k.cb == 1 && k.bpw == 5
 	assert v.cb == 2 && v.bpw == 5
 }
+
+fn test_eg2_invalidate_captured_before_free_zero_sync_failures() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
+	mut rt := Eg2GpuRuntime{
+		streams:      cuda.new_stream_pair()
+		streams_init: true
+	}
+	defer {
+		rt.streams.destroy()
+	}
+	assert rt.streams.compute != unsafe { nil }
+	assert rt.streams.aux != unsafe { nil }
+	assert rt.streams.dma != unsafe { nil }
+	rt.invalidate_captured_before_free()
+	assert rt.sync_failures == 0, 'expected zero stream_synchronize failures, got ${rt.sync_failures}'
+}

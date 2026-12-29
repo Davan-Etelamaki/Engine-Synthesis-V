@@ -264,6 +264,7 @@ mut:
 	d_stage_fallback voidptr = unsafe { nil }
 	stage_cap        u64
 	using_mapped     bool
+	sync_failures    int
 }
 
 pub struct EmbeddingGemma2Engine {
@@ -413,22 +414,27 @@ fn (mut rt Eg2GpuRuntime) invalidate_captured_before_free() {
 	if !rt.streams_init || !cuda.is_cuda_enabled() {
 		return
 	}
-	if rt.streams.compute != unsafe { nil } {
-		rc := cuda.stream_synchronize(rt.streams.compute)
-		if rc != 0 {
-			eprintln('[eg2] WARN: stream_synchronize(compute) before free failed: rc=${rc}')
+	$if cuda ? {
+		if rt.streams.compute != unsafe { nil } {
+			rc := cuda.stream_synchronize(rt.streams.compute)
+			if rc != 0 {
+				rt.sync_failures++
+				eprintln('[eg2] WARN: stream_synchronize(compute) before free failed: rc=${rc}')
+			}
 		}
-	}
-	if rt.streams.aux != unsafe { nil } {
-		rc := cuda.stream_synchronize(rt.streams.aux)
-		if rc != 0 {
-			eprintln('[eg2] WARN: stream_synchronize(aux) before free failed: rc=${rc}')
+		if rt.streams.aux != unsafe { nil } {
+			rc := cuda.stream_synchronize(rt.streams.aux)
+			if rc != 0 {
+				rt.sync_failures++
+				eprintln('[eg2] WARN: stream_synchronize(aux) before free failed: rc=${rc}')
+			}
 		}
-	}
-	if rt.streams.dma != unsafe { nil } {
-		rc := cuda.stream_synchronize(rt.streams.dma)
-		if rc != 0 {
-			eprintln('[eg2] WARN: stream_synchronize(dma) before free failed: rc=${rc}')
+		if rt.streams.dma != unsafe { nil } {
+			rc := cuda.stream_synchronize(rt.streams.dma)
+			if rc != 0 {
+				rt.sync_failures++
+				eprintln('[eg2] WARN: stream_synchronize(dma) before free failed: rc=${rc}')
+			}
 		}
 	}
 }
@@ -562,10 +568,16 @@ fn eg2_release_cpu_layer_weights(mut eng EmbeddingGemma2Engine) {
 	eng.cpu_weights_released = true
 }
 
+fn eg2_fail_gpu_upload(mut eng EmbeddingGemma2Engine, what string, err_msg string) {
+	eprintln('[embedding_gemma2] WARN: GPU slab copy failed for ${what}: ${err_msg}; falling back to CPU weights')
+	eng.free_gpu()
+}
+
 // Pack all 24 layers + PLE blocks + final norm + embedding projection into one 256-byte-aligned
 // GPU FP32 weight slab. On failure, leaves gpu_ready=false so CPU fallback runs cleanly.
 pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 {
+		eprintln('[embedding_gemma2] WARN: GPU upload skipped (cuda_enabled=${cuda.is_cuda_enabled()} device_count=${cuda.device_count()}); falling back to CPU weights')
 		return
 	}
 	has_proj := eng.embedding_projection.len >= eg2_embedding_dim * eg2_hidden_size
@@ -611,6 +623,7 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 		total += eg2_align256(u64(lw.ple_post_norm.len) * 4)
 	}
 	if total == 0 {
+		eprintln('[embedding_gemma2] WARN: GPU upload skipped (total_bytes=0); falling back to CPU weights')
 		return
 	}
 
@@ -621,12 +634,16 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 	// Prefer L2-cached device allocation on sm_87/sm_89/sm_120; fall back to zero-copy
 	// mapped memory if device allocation fails (e.g. tight VRAM on unified memory).
 	d_slab = cuda.malloc_device(total) or {
+		malloc_err := err.msg()
 		mut h_ptr := voidptr(unsafe { nil })
 		mut dev_ptr := voidptr(unsafe { nil })
-		if cuda.host_alloc_mapped(&h_ptr, &dev_ptr, total) == 0 && dev_ptr != unsafe { nil } {
+		map_rc := cuda.host_alloc_mapped(&h_ptr, &dev_ptr, total)
+		if map_rc == 0 && dev_ptr != unsafe { nil } {
+			eprintln('[embedding_gemma2] WARN: malloc_device(${total}) failed (${malloc_err}); using host_alloc_mapped fallback')
 			h_mapped = h_ptr
 			dev_ptr
 		} else {
+			eprintln('[embedding_gemma2] WARN: GPU slab alloc failed (bytes=${total} malloc_err=${malloc_err} host_alloc_mapped_rc=${map_rc}); falling back to CPU weights')
 			return
 		}
 	}
@@ -642,14 +659,14 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 
 	mut off := u64(0)
 	eng.d_final_norm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, eng.final_norm) or {
-		eng.free_gpu()
+		eg2_fail_gpu_upload(mut eng, 'final_norm', err.msg())
 		return
 	}
 	off += eg2_align256(u64(eng.final_norm.len) * 4)
 
 	if has_proj {
 		eng.d_embedding_projection = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, eng.embedding_projection) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'embedding_projection', err.msg())
 			return
 		}
 		off += eg2_align256(u64(eng.embedding_projection.len) * 4)
@@ -657,14 +674,14 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 
 	if has_ple_global {
 		eng.d_ple_model_projection = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, eng.ple_model_projection) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'ple_model_projection', err.msg())
 			return
 		}
 		off += eg2_align256(u64(eng.ple_model_projection.len) * 4)
 	}
 	if (has_ple_global || has_ple_exl3) && eng.ple_projection_norm.len > 0 {
 		eng.d_ple_projection_norm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, eng.ple_projection_norm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'ple_projection_norm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(eng.ple_projection_norm.len) * 4)
@@ -673,111 +690,141 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 	for l := 0; l < eng.layers.len; l++ {
 		mut lw := &eng.layers[l]
 		lw.d_input_layernorm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.input_layernorm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.input_layernorm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.input_layernorm.len) * 4)
 
 		lw.d_post_attention_layernorm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.post_attention_layernorm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.post_attention_layernorm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.post_attention_layernorm.len) * 4)
 
 		lw.d_pre_feedforward_layernorm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.pre_feedforward_layernorm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.pre_feedforward_layernorm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.pre_feedforward_layernorm.len) * 4)
 
 		lw.d_post_feedforward_layernorm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.post_feedforward_layernorm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.post_feedforward_layernorm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.post_feedforward_layernorm.len) * 4)
 
 		lw.d_q_norm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.q_norm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.q_norm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.q_norm.len) * 4)
 
 		lw.d_k_norm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.k_norm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.k_norm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.k_norm.len) * 4)
 
 		lw.d_q_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.q_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.q_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.q_proj.len) * 4)
 
 		lw.d_k_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.k_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.k_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.k_proj.len) * 4)
 
 		lw.d_v_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.v_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.v_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.v_proj.len) * 4)
 
 		lw.d_o_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.o_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.o_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.o_proj.len) * 4)
 
 		lw.d_gate_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.gate_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.gate_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.gate_proj.len) * 4)
 
 		lw.d_up_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.up_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.up_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.up_proj.len) * 4)
 
 		lw.d_down_proj = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.down_proj) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.down_proj', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.down_proj.len) * 4)
 
 		lw.d_ple_input_gate = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.ple_input_gate) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.ple_input_gate', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.ple_input_gate.len) * 4)
 
 		lw.d_ple_projection = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.ple_projection) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.ple_projection', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.ple_projection.len) * 4)
 
 		lw.d_ple_post_norm = eg2_copy_f32_to_slab(&sp, d_slab, h_mapped, off, lw.ple_post_norm) or {
-			eng.free_gpu()
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.ple_post_norm', err.msg())
 			return
 		}
 		off += eg2_align256(u64(lw.ple_post_norm.len) * 4)
 
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_q_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_k_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_v_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_o_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_gate_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_up_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_down_proj) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_input_gate) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_projection) or { eng.free_gpu(); return }
-		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_model_proj) or { eng.free_gpu(); return }
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_q_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_q_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_k_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_k_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_v_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_v_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_o_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_o_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_gate_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_gate_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_up_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_up_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_down_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_down_proj', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_input_gate) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_ple_input_gate', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_projection) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_ple_projection', err.msg())
+			return
+		}
+		eg2_copy_exl3_to_slab(&sp, d_slab, h_mapped, mut &off, mut lw.exl3_ple_model_proj) or {
+			eg2_fail_gpu_upload(mut eng, 'layers.${l}.exl3_ple_model_proj', err.msg())
+			return
+		}
 	}
 	if eng.gpu_rt == unsafe { nil } {
 		eng.gpu_rt = &Eg2GpuRuntime{
@@ -787,6 +834,7 @@ pub fn eg2_upload_weights_gpu(mut eng EmbeddingGemma2Engine) {
 	}
 	eng.gpu_ready = true
 	eg2_release_cpu_layer_weights(mut eng)
+	eprintln('[embedding_gemma2] GPU slab uploaded bytes=${total} mapped=${h_mapped != unsafe { nil }} unified=${eng.gpu_unified_mem} gpu_ready=true')
 }
 
 pub fn eg2_bf16_to_f32(b u16) f32 {
@@ -805,11 +853,8 @@ pub fn eg2_bf16_bytes_to_f32(raw []u8) []f32 {
 	return out
 }
 
-fn eg2_load_tensor_f32(manifest &loader_manifest.ModelManifest, suffix string) ![]f32 {
-	key := eg2_text_namespace + suffix
-	loc := manifest.find_tensor(key) or { return error('tensor not found: ${key}') }
-	raw := loader_manifest.read_tensor_loc_bytes(loc)!
-	match loc.meta.dtype {
+fn eg2_decode_tensor_bytes_f32(raw []u8, dtype string) ![]f32 {
+	match dtype {
 		'F32' {
 			n := raw.len / 4
 			mut out := []f32{len: n}
@@ -829,10 +874,25 @@ fn eg2_load_tensor_f32(manifest &loader_manifest.ModelManifest, suffix string) !
 			}
 			return out
 		}
-		else {
+		'BF16' {
 			return eg2_bf16_bytes_to_f32(raw)
 		}
+		else {
+			return error('unsupported embedding_gemma2 tensor dtype: ${dtype}')
+		}
 	}
+}
+
+fn eg2_load_tensor_f32(manifest &loader_manifest.ModelManifest, suffix string) ![]f32 {
+	key := eg2_text_namespace + suffix
+	loc := manifest.find_tensor(key) or { return error('tensor not found: ${key}') }
+	mut raw := loader_manifest.read_tensor_loc_bytes(loc)!
+	out := eg2_decode_tensor_bytes_f32(raw, loc.meta.dtype) or {
+		eg2_release_u8_buf(mut raw)
+		return err
+	}
+	eg2_release_u8_buf(mut raw)
+	return out
 }
 
 fn eg2_load_norm_f32(manifest &loader_manifest.ModelManifest, suffix string) ![]f32 {
@@ -851,23 +911,27 @@ fn eg2_load_embed_bf16(manifest &loader_manifest.ModelManifest) ![]u16 {
 			return error('tensor not found: language_model.embed_tokens.weight')
 		}
 	}
-	raw := loader_manifest.read_tensor_loc_bytes(loc)!
+	mut raw := loader_manifest.read_tensor_loc_bytes(loc)!
 	if loc.meta.dtype == 'BF16' {
 		n := raw.len / 2
 		mut out := []u16{len: n}
 		for i := 0; i < n; i++ {
 			out[i] = u16(raw[i * 2]) | (u16(raw[i * 2 + 1]) << 8)
 		}
+		eg2_release_u8_buf(mut raw)
 		return out
 	}
-	// Fallback: convert F32/F16 to BF16 u16
-	f32_vals := eg2_load_tensor_f32(manifest, 'embed_tokens.weight') or {
-		eg2_load_tensor_f32(manifest, 'model.embed_tokens.weight')!
+	// Fallback: convert F32/F16 directly from raw to BF16 u16 without re-reading the shard.
+	mut f32_vals := eg2_decode_tensor_bytes_f32(raw, loc.meta.dtype) or {
+		eg2_release_u8_buf(mut raw)
+		return err
 	}
+	eg2_release_u8_buf(mut raw)
 	mut out := []u16{len: f32_vals.len}
 	for i, v in f32_vals {
 		out[i] = u16(math.f32_bits(v) >> 16)
 	}
+	eg2_release_f32_buf(mut f32_vals)
 	return out
 }
 

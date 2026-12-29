@@ -152,3 +152,262 @@ fn test_replay_sam_periodic_linear_scaling() {
 	assert ratio <= 2.6, 'expected linear state growth <= 2.6x, got ${ratio}'
 	assert s2.states.len <= 2 * seq2.len - 1
 }
+
+struct SamOracleStats {
+	p1           int
+	n_tot        u32
+	u_mode       f32
+	u_latest     f32
+	exact_counts bool
+}
+
+fn naive_substring_stats_for_state(tokens []u32, target_state int, sam &ReplaySAM) SamOracleStats {
+	n := tokens.len
+	// Collect a representative substring for target_state by matching exact state id.
+	mut rep := []u32{}
+	target_len := sam.states[target_state].len
+	for end_i := target_len - 1; end_i < n; end_i++ {
+		mut st := 0
+		start_i := end_i + 1 - target_len
+		for pos := start_i; pos <= end_i; pos++ {
+			st = sam.states[st].next[tokens[pos]] or { -1 }
+			if st < 0 {
+				break
+			}
+		}
+		if st == target_state {
+			rep = tokens[start_i..end_i + 1].clone()
+			break
+		}
+	}
+	assert rep.len == target_len, 'failed to find representative substring for state ${target_state}'
+	// Independent brute-force scan over raw tokens (does not touch SAM links or raw_pos).
+	mut p1 := -1
+	mut tot := u32(0)
+	mut counts := map[u32]u32{}
+	for end_i := target_len - 1; end_i < n - 1; end_i++ {
+		start_i := end_i + 1 - target_len
+		mut eq := true
+		for k := 0; k < target_len; k++ {
+			if tokens[start_i + k] != rep[k] {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			if end_i > p1 {
+				p1 = end_i
+			}
+			tot++
+			nxt := tokens[end_i + 1]
+			counts[nxt] = (counts[nxt] or { u32(0) }) + 1
+		}
+	}
+	mut max_c := u32(0)
+	for _, c in counts {
+		if c > max_c {
+			max_c = c
+		}
+	}
+	mut latest_c := u32(0)
+	if p1 >= 0 && p1 + 1 < n {
+		latest_c = counts[tokens[p1 + 1]] or { u32(0) }
+	}
+	return SamOracleStats{
+		p1:           p1
+		n_tot:        tot
+		u_mode:       if tot > 0 { f32(max_c) / f32(tot) } else { f32(0.0) }
+		u_latest:     if tot > 0 { f32(latest_c) / f32(tot) } else { f32(0.0) }
+		exact_counts: counts.len <= sam_hh_cap
+	}
+}
+
+fn test_replay_sam_zero_map_propagate_oracle_and_overflow() {
+	// Multi-branch repeating and non-repeating sequences across alphabet sizes.
+	mut seed := u64(0x243f6a8885a308d3)
+	for trial := 0; trial < 8; trial++ {
+		alpha := u32(if trial % 2 == 0 { 3 } else { 5 })
+		mut seq := []u32{cap: 96}
+		for i := 0; i < 96; i++ {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			if i >= 12 && i % 16 < 5 {
+				seq << seq[i - 12]
+			} else {
+				seq << u32((seed >> 33) % u64(alpha)) + 1
+			}
+		}
+		mut sam := new_replay_sam(1024)
+		sam.ingest(seq)
+		assert !sam.stats_dirty
+		assert sam.dirty_steps == 0
+		for u := 1; u < sam.states.len; u++ {
+			oracle := naive_substring_stats_for_state(seq, u, &sam)
+			st := sam.states[u]
+			assert st.p1 == oracle.p1, 'trial=${trial} u=${u} p1=${st.p1} oracle=${oracle.p1}'
+			assert st.n_tot == oracle.n_tot, 'trial=${trial} u=${u} n_tot=${st.n_tot} oracle=${oracle.n_tot}'
+			assert st.exact_counts == oracle.exact_counts, 'trial=${trial} u=${u} exact=${st.exact_counts} oracle=${oracle.exact_counts}'
+			if oracle.exact_counts {
+				assert st.u_mode == oracle.u_mode, 'trial=${trial} u=${u} u_mode=${st.u_mode} oracle=${oracle.u_mode}'
+				assert st.u_latest == oracle.u_latest, 'trial=${trial} u=${u} u_latest=${st.u_latest} oracle=${oracle.u_latest}'
+			}
+		}
+	}
+
+	// Overflow test: > 16 distinct following tokens directly AND via pool-to-pool merge.
+	mut ov := []u32{cap: 160}
+	for i := 0; i < 10; i++ {
+		ov << [u32(1), 2, u32(10 + i), 999]
+	}
+	for i := 0; i < 10; i++ {
+		ov << [u32(3), 2, u32(30 + i), 999]
+	}
+	// Repeat an overlapping follower across both sub-buckets so existing-key bump runs on merge.
+	ov << [u32(1), 2, u32(10), 999, 3, 2, u32(10), 999]
+	// Direct single-state overflow (> 16 distinct followers for [100, 101]).
+	for i := 0; i < 18; i++ {
+		ov << [u32(100), 101, u32(200 + i), 888]
+	}
+	// Exact sibling state [200, 201] -> [5, 6] must stay exact_counts == true.
+	ov << [u32(500), 501, 5, 777, 500, 501, 6, 777]
+	mut sam_ov := new_replay_sam(4096)
+	sam_ov.ingest(ov)
+
+	s1 := sam_ov.states[0].next[u32(1)] or { panic('missing 1') }
+	s12 := sam_ov.states[s1].next[u32(2)] or { panic('missing 1,2') }
+	s3 := sam_ov.states[0].next[u32(3)] or { panic('missing 3') }
+	s32 := sam_ov.states[s3].next[u32(2)] or { panic('missing 3,2') }
+	s2 := sam_ov.states[0].next[u32(2)] or { panic('missing 2') }
+	s100 := sam_ov.states[0].next[u32(100)] or { panic('missing 100') }
+	s100101 := sam_ov.states[s100].next[u32(101)] or { panic('missing 100,101') }
+	s500 := sam_ov.states[0].next[u32(500)] or { panic('missing 500') }
+	s500501 := sam_ov.states[s500].next[u32(501)] or { panic('missing 500,501') }
+
+	assert sam_ov.states[s12].exact_counts && sam_ov.states[s12].n_tot == 11
+	assert sam_ov.states[s32].exact_counts && sam_ov.states[s32].n_tot == 11
+	assert !sam_ov.states[s2].exact_counts && sam_ov.states[s2].n_tot == 22
+	assert !sam_ov.states[s100101].exact_counts && sam_ov.states[s100101].n_tot == 18
+	assert sam_ov.states[s500501].exact_counts && sam_ov.states[s500501].n_tot == 2
+	assert sam_ov.states[s500501].u_mode == f32(0.5)
+	assert sam_ov.states[s500501].u_latest == f32(0.5)
+
+	// Verify every state of sam_ov matches brute-force p1, n_tot, and exact_counts.
+	for u in [s12, s32, s2, s100101, s500501] {
+		oracle := naive_substring_stats_for_state(ov, u, &sam_ov)
+		st := sam_ov.states[u]
+		assert st.p1 == oracle.p1
+		assert st.n_tot == oracle.n_tot
+		assert st.exact_counts == oracle.exact_counts
+		if oracle.exact_counts {
+			assert st.u_mode == oracle.u_mode
+			assert st.u_latest == oracle.u_latest
+		}
+	}
+}
+
+fn test_sam_anchor_bucket_ring_wrap_and_max_keys_cap() {
+	// Ring wrap-around: > 16 occurrences of [7, 8, 9] keep newest 16 newest-first.
+	mut seq := []u32{cap: 120}
+	mut expected_positions := []int{cap: 25}
+	for i := 0; i < 25; i++ {
+		seq << [u32(7), 8, 9]
+		expected_positions << seq.len
+		seq << u32(100 + i)
+	}
+	mut sam := new_replay_sam(1024)
+	sam.ingest(seq)
+	got := sam.lookup_anchor_candidates([u32(7), 8, 9], 3, 3, 20)
+	assert got.len == sam_anchor_bucket_cap
+	for i := 0; i < sam_anchor_bucket_cap; i++ {
+		exp_pos := expected_positions[expected_positions.len - 1 - i]
+		assert got[i] == exp_pos, 'idx=${i} got=${got[i]} exp=${exp_pos}'
+	}
+
+	// Key cap: attempting > sam_anchor_max_keys distinct keys stays <= sam_anchor_max_keys.
+	mut sam_cap := new_replay_sam(1024)
+	// First record a known anchor key before filling capacity.
+	sam_cap.tokens = [u32(1), 2, 3, 4]
+	sam_cap.record_anchor_positions(3)
+	existing_key := hash_anchor_key([u32(1), 2, 3], 3, 3)
+	total_pos := 24000
+	for p := 4; p < total_pos; p++ {
+		sam_cap.tokens << u32(p + 10)
+		sam_cap.record_anchor_positions(p)
+	}
+	assert sam_cap.anchor_idx.len == sam_anchor_max_keys, 'got len=${sam_cap.anchor_idx.len}'
+	// Existing key must still accept ring updates even when anchor_idx is at capacity.
+	prev_bucket := sam_cap.anchor_idx[existing_key] or { panic('existing key evicted') }
+	assert prev_bucket.len == 1
+	sam_cap.tokens << [u32(1), 2, 3]
+	new_pos := sam_cap.tokens.len
+	sam_cap.tokens << u32(99)
+	sam_cap.record_anchor_positions(new_pos)
+	assert sam_cap.anchor_idx.len == sam_anchor_max_keys
+	upd_bucket := sam_cap.anchor_idx[existing_key] or { panic('existing key lost') }
+	assert upd_bucket.len == 2
+	hits := sam_cap.lookup_anchor_candidates([u32(1), 2, 3], 3, 3, 4)
+	assert hits.len == 2 && hits[0] == new_pos && hits[1] == 3
+}
+
+fn test_replay_sam_ingest_amortization_long_context() {
+	mut sam := new_replay_sam(16384)
+	mut seq := []u32{cap: 8300}
+	for i := 0; i < 8192; i++ {
+		seq << u32(i % 13)
+	}
+	// At tokens.len == 8192, propagation runs immediately.
+	sam.ingest(seq)
+	assert !sam.stats_dirty
+	assert sam.dirty_steps == 0
+
+	// Past 8192 tokens, single-token ingest defers propagation until dirty_steps >= 64.
+	for step := 1; step < 64; step++ {
+		seq << u32(seq.len % 13)
+		sam.ingest(seq)
+		assert sam.stats_dirty, 'expected stats_dirty=true at dirty_steps=${step}'
+		assert sam.dirty_steps == step, 'expected dirty_steps=${step}, got ${sam.dirty_steps}'
+		if step == 1 {
+			sm_dirty, pos_dirty := sam.match_suffix_sam_with_pos(3, 8, false)
+			assert pos_dirty >= 0 && sm_dirty.draft.len > 0
+			assert !sm_dirty.exact_counts && sm_dirty.n_tot == 0
+			assert sm_dirty.u_mode == f32(0.0) && sm_dirty.u_latest == f32(0.0)
+			sm_dt, pos_dt := sam.match_suffix_sam_with_pos(3, 16384, true)
+			assert pos_dt >= 0 && sm_dt.draft.len == 16384
+			assert !sm_dt.exact_counts && sm_dt.n_tot == 0
+			assert sm_dt.u_mode == f32(0.0) && sm_dt.u_latest == f32(0.0)
+		}
+	}
+	seq << u32(seq.len % 13)
+	sam.ingest(seq)
+	assert !sam.stats_dirty, 'expected stats_dirty=false at dirty_steps=64'
+	assert sam.dirty_steps == 0
+	sm_clean, pos_clean := sam.match_suffix_sam_with_pos(3, 8, false)
+	assert pos_clean >= 0 && sm_clean.draft.len > 0
+	assert sm_clean.exact_counts && sm_clean.n_tot > 0 && sm_clean.u_mode > f32(0.0)
+	sm_ct, pos_ct := sam.match_suffix_sam_with_pos(3, 16384, true)
+	assert pos_ct >= 0 && sm_ct.draft.len == 16384
+	assert sm_ct.exact_counts && sm_ct.n_tot > 0 && sm_ct.u_mode > f32(0.0)
+
+	// Batch append (> 16 tokens) past 8192 flushes immediately.
+	seq << u32(99)
+	sam.ingest(seq)
+	assert sam.stats_dirty && sam.dirty_steps == 1
+	for j := 0; j < 17; j++ {
+		seq << u32(200 + j)
+	}
+	sam.ingest(seq)
+	assert !sam.stats_dirty
+	assert sam.dirty_steps == 0
+
+	// reset() and swap_in_warm_sam() clear dirty_steps.
+	seq << u32(77)
+	sam.ingest(seq)
+	assert sam.dirty_steps == 1
+	sam.alloc_warm_sam()
+	sam.swap_in_warm_sam()
+	assert sam.dirty_steps == 0
+	assert sam.stats_dirty
+	sam.dirty_steps = 5
+	sam.reset()
+	assert sam.dirty_steps == 0
+	assert !sam.stats_dirty
+}

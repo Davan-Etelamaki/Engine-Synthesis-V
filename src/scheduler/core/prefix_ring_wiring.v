@@ -1,12 +1,28 @@
 module core
 
+// release_prefix_ring_record removes ckpt_id from prefix_ring_records and
+// releases its ring slot when that slot still holds the record's digest.
+fn (mut s Scheduler) release_prefix_ring_record(ckpt_id int) {
+	if ckpt_id < 0 {
+		return
+	}
+	rec := s.prefix_ring_records[ckpt_id] or { return }
+	s.prefix_ring_records.delete(ckpt_id)
+	if s.pt != unsafe { nil } && rec.slot_id >= 0 && rec.slot_id < s.pt.prefix_ring.slots.len {
+		sl := s.pt.prefix_ring.slots[rec.slot_id]
+		if sl.digest_hi == rec.digest_hi && sl.digest_lo == rec.digest_lo {
+			s.pt.prefix_ring.release_slot(rec.slot_id)
+		}
+	}
+}
+
 // capture_prefix_ring_record packs the live multi-layer KV pages and GDN
 // milestone state of a captured prefix into the PageTable double-buffered ring.
 // It requires both model page hooks and packs exactly the representation that
 // restore_prefix_ring_record consumes; any missing hook/slab/state fails closed.
 fn (mut s Scheduler) capture_prefix_ring_record(ckpt_id int, slot int, prefix_pages []int, ps int, tokens []u32) bool {
 	if ckpt_id >= 0 {
-		s.prefix_ring_records.delete(ckpt_id)
+		s.release_prefix_ring_record(ckpt_id)
 	}
 	if ckpt_id < 0 || prefix_pages.len == 0 || ps <= 0 || tokens.len == 0 {
 		eprintln('[scheduler] WARN: prefix ring capture rejected invalid args ckpt=${ckpt_id}')
@@ -79,7 +95,7 @@ fn (mut s Scheduler) evict_gdn_milestone_and_ring(ckpt_id int) {
 		return
 	}
 	s.gdn_milestones.evict_slot(ckpt_id)
-	s.prefix_ring_records.delete(ckpt_id)
+	s.release_prefix_ring_record(ckpt_id)
 }
 
 // clear_gdn_checkpoint_and_ring clears a radix-tree GDN checkpoint and removes
@@ -89,7 +105,7 @@ fn (mut s Scheduler) clear_gdn_checkpoint_and_ring(ckpt_id int) {
 		return
 	}
 	s.radix_tree.clear_gdn_checkpoint(ckpt_id)
-	s.prefix_ring_records.delete(ckpt_id)
+	s.release_prefix_ring_record(ckpt_id)
 }
 
 // prune_prefix_ring_records enforces a hard cap matching min(gdn_milestones max
@@ -115,7 +131,7 @@ fn (mut s Scheduler) prune_prefix_ring_records() {
 		}
 	}
 	for cid in stale {
-		s.prefix_ring_records.delete(cid)
+		s.release_prefix_ring_record(cid)
 	}
 	for s.prefix_ring_records.len > max_cap {
 		mut oldest := -1
@@ -127,7 +143,7 @@ fn (mut s Scheduler) prune_prefix_ring_records() {
 		if oldest < 0 {
 			break
 		}
-		s.prefix_ring_records.delete(oldest)
+		s.release_prefix_ring_record(oldest)
 	}
 }
 
@@ -176,6 +192,9 @@ fn (mut s Scheduler) restore_prefix_ring_record(ckpt_id int, dst_pages []int) bo
 		eprintln('[scheduler] WARN: prefix ring unpack failed ckpt=${ckpt_id}: ${err}')
 		return false
 	}
+	// unpack_all_layers consumes and releases rec.slot_id; remove the record now
+	// so neither success nor mid-import rollback leaves a dangling slot reference.
+	s.prefix_ring_records.delete(ckpt_id)
 	if kv_out.len != dst_pages.len {
 		eprintln('[scheduler] WARN: prefix ring KV layer count mismatch ckpt=${ckpt_id} got=${kv_out.len} expected=${dst_pages.len}')
 		return false

@@ -127,12 +127,12 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 	}
 	j.p++
 
-	mut pieces := []UnigramPiece{cap: 65536}
+	mut pieces := []UnigramPiece{}
 	mut bpe_vocab := map[string]u32{}
 	mut bpe_max_id := u32(0)
 	mut is_bpe := false
-	mut merges_l := []string{cap: 65536}
-	mut merges_r := []string{cap: 65536}
+	mut merges_l := []string{}
+	mut merges_r := []string{}
 	mut added := map[string]u32{}
 	mut has_unk_id := false
 	mut parsed_unk_id := u32(0)
@@ -206,7 +206,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							}
 						}
 						if tok_str.len > 0 && tok_id >= 0 {
-							added[tok_str] = u32(tok_id)
+							added[tok_str.clone()] = u32(tok_id)
 						}
 					} else {
 						j.skip_val()!
@@ -275,7 +275,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							}
 							j.p++
 							pieces << UnigramPiece{
-								token: tok_str
+								token: tok_str.clone()
 								score: score
 							}
 						}
@@ -305,7 +305,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							vid := j.read_int()!
 							if vid >= 0 {
 								uid := u32(vid)
-								bpe_vocab[vk] = uid
+								bpe_vocab[vk.clone()] = uid
 								if uid > bpe_max_id {
 									bpe_max_id = uid
 								}

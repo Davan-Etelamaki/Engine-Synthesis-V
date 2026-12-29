@@ -8,6 +8,8 @@ module integration
 import config
 import contracts
 import kv.core
+import model.adapters
+import model.qwen4
 import net.http
 import os
 import scheduler.infra as sched_infra
@@ -585,4 +587,145 @@ fn test_probe_volume_multi_iteration_sanity() {
 	assert elapsed_ms < 5000
 	leftovers := os.ls(tmp) or { panic(err) }
 	assert leftovers.len == 0
+}
+
+fn test_draft_window_compact_snapshot_large_ring_and_byte_budget() {
+	hidden_dim := 64
+	draft_window := 3
+	page_size := 256
+	chunk_size := 16384
+	mut pool := sched_infra.new_gdn_draft_window_pool(4, draft_window, page_size, chunk_size,
+		hidden_dim)!
+	assert pool.ring_rows == 16387
+	mut rt := sched_infra.DraftWindowRuntime{
+		mu:               sync.new_mutex()
+		pool:             pool
+		enabled:          true
+		snapshots:        map[int]sched_infra.DraftWindowSnapshot{}
+		prefix_snapshots: map[string]sched_infra.DraftWindowSnapshot{}
+		prefix_lru_order: []string{}
+		prefix_lru_cap:   sched_infra.draft_window_prefix_lru_cap
+		windows:          map[int][]f32{}
+	}
+	mut expected := []f32{len: draft_window * hidden_dim}
+	for pos in 0 .. page_size {
+		mut row := []f32{len: hidden_dim}
+		for j in 0 .. hidden_dim {
+			val := f32(pos * 100 + j + 1) * f32(0.25)
+			row[j] = val
+			if pos >= page_size - draft_window {
+				expected[(pos - (page_size - draft_window)) * hidden_dim + j] = val
+			}
+		}
+		rt.pool.write_tap(0, i64(pos), row)!
+	}
+	prompt_a := []u32{len: page_size, init: u32(100 + index)}
+	assert rt.capture_for_slot(0, prompt_a, page_size)
+	snap_a := rt.snapshots[0].snap
+	assert snap_a.compact_first_pos == i64(page_size - draft_window)
+	assert snap_a.data.len == draft_window * hidden_dim
+	assert snap_a.data.len < rt.pool.ring_rows * hidden_dim
+	assert snap_a.written_pos.len == draft_window
+	assert snap_a.max_pos == i64(page_size - 1)
+	assert snap_a.data == expected
+
+	// Direct snapshot_slot_window error guards.
+	if _ := rt.pool.snapshot_slot_window(-1, 1) {
+		assert false, 'out-of-range slot must fail'
+	}
+	if _ := rt.pool.snapshot_slot_window(3, 1) {
+		assert false, 'unallocated slot must fail'
+	}
+	if _ := rt.pool.snapshot_slot_window(0, 0) {
+		assert false, 'end_excl <= 0 must fail'
+	}
+	if _ := rt.pool.snapshot_slot_window(0, i64(page_size + 1)) {
+		assert false, 'end_excl > max_pos + 1 must fail'
+	}
+
+	// Cross-slot restore produces bitwise-identical window and reuses ring buffers in-place.
+	hit := rt.restore_for_prefix_detailed(1, page_size, prompt_a, page_size)
+	assert hit.ok && hit.from_prefix && hit.reason == .none
+	assert rt.windows[1] == expected
+	read_back := rt.pool.read_window(1, i64(page_size - draft_window), draft_window)!
+	assert read_back == expected
+	data_ptr := voidptr(rt.pool.slots[1].data.data)
+	wp_ptr := voidptr(rt.pool.slots[1].written_pos.data)
+	hit2 := rt.restore_for_prefix_detailed(1, page_size, prompt_a, page_size)
+	assert hit2.ok && hit2.reason == .none
+	assert voidptr(rt.pool.slots[1].data.data) == data_ptr
+	assert voidptr(rt.pool.slots[1].written_pos.data) == wp_ptr
+	assert rt.pool.read_window(1, i64(page_size - draft_window), draft_window)! == expected
+
+	// Earlier page not covered by compact terminal window returns missing_page_prefix cold miss.
+	for pos in page_size .. page_size * 2 {
+		mut row := []f32{len: hidden_dim}
+		for j in 0 .. hidden_dim {
+			row[j] = f32(pos * 10 + j)
+		}
+		rt.pool.write_tap(0, i64(pos), row)!
+	}
+	prompt_2p := []u32{len: page_size * 2, init: u32(200 + index)}
+	assert rt.capture_for_slot(0, prompt_2p, page_size)
+	assert rt.snapshots[0].snap.compact_first_pos == i64(page_size * 2 - draft_window)
+	cold_before := rt.cold_misses
+	fail_before := rt.restore_failures
+	early_miss := rt.restore_for_prefix_detailed(0, page_size, prompt_2p, page_size)
+	assert !early_miss.ok && early_miss.reason == .missing_page_prefix
+	assert rt.cold_misses == cold_before + 1 && rt.restore_failures == fail_before
+
+	// Byte-budget eviction caps prefix_snapshots to exactly 2 entries when budget fits 2.
+	rt.prefix_snapshots.clear()
+	rt.prefix_lru_order.clear()
+	one_snap_bytes := u64(draft_window * hidden_dim) * 4 + u64(draft_window) * 8 + u64(1) * 16
+	rt.snapshot_budget_bytes = u64(2) * one_snap_bytes
+	mut prompts := [][]u32{}
+	for i in 0 .. 4 {
+		p := []u32{len: page_size, init: u32(10000 + i * 500 + index)}
+		prompts << p
+		assert rt.capture_for_slot(0, p, page_size)
+	}
+	assert rt.prefix_snapshots.len == 2
+	assert rt.prefix_lru_order.len == 2
+	m0 := rt.restore_for_prefix_detailed(2, page_size, prompts[0], page_size)
+	m1 := rt.restore_for_prefix_detailed(2, page_size, prompts[1], page_size)
+	assert !m0.ok && m0.reason == .missing_snapshot && m0.reason.is_expected_cold_miss()
+	assert !m1.ok && m1.reason == .missing_snapshot && m1.reason.is_expected_cold_miss()
+	h2 := rt.restore_for_prefix_detailed(2, page_size, prompts[2], page_size)
+	h3 := rt.restore_for_prefix_detailed(2, page_size, prompts[3], page_size)
+	assert h2.ok && h2.from_prefix
+	assert h3.ok && h3.from_prefix
+
+	// CPU record_hidden_tap reuses tap_bits_scratch and tap_row_scratch without growing past dim.
+	mut fp16_rows := []u16{len: 2 * hidden_dim}
+	for r in 0 .. 2 {
+		for j in 0 .. hidden_dim {
+			// Standard FP16 bit patterns for exact non-zero values (0x3c00 = 1.0, 0x4000 = 2.0, etc.).
+			fp16_rows[r * hidden_dim + j] = u16(0x3c00 + ((r * 17 + j) % 8) * 0x0100)
+		}
+	}
+	mut mdl := qwen4.Qwen4ExpModel{}
+	mdl.act.hidden = unsafe { voidptr(fp16_rows.data) }
+	taps_before := rt.taps
+	rt.record_hidden_tap(&mdl, 0, i64(page_size * 2), 0)
+	assert rt.tap_bits_scratch.len == hidden_dim
+	assert rt.tap_row_scratch.len == hidden_dim
+	bits_ptr := voidptr(rt.tap_bits_scratch.data)
+	row_ptr := voidptr(rt.tap_row_scratch.data)
+	rt.record_hidden_tap(&mdl, 0, i64(page_size * 2 + 1), 1)
+	rt.record_hidden_tap(&mdl, 0, i64(page_size * 2 + 2), 0)
+	assert rt.taps == taps_before + 3
+	assert voidptr(rt.tap_bits_scratch.data) == bits_ptr
+	assert voidptr(rt.tap_row_scratch.data) == row_ptr
+	assert rt.tap_bits_scratch.len == hidden_dim
+	assert rt.tap_row_scratch.len == hidden_dim
+	tapped := rt.pool.read_window(0, i64(page_size * 2), 3)!
+	for j in 0 .. hidden_dim {
+		assert tapped[j] == adapters.f16_bits_to_f32(fp16_rows[j])
+		assert tapped[hidden_dim + j] == adapters.f16_bits_to_f32(fp16_rows[hidden_dim + j])
+		assert tapped[2 * hidden_dim + j] == adapters.f16_bits_to_f32(fp16_rows[j])
+	}
+	rt.close()
+	assert rt.tap_bits_scratch.len == 0
+	assert rt.tap_row_scratch.len == 0
 }

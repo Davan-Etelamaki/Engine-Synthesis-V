@@ -148,3 +148,39 @@ fn test_discover_gpu_pci_bus_id_host_sysfs_contract() {
 	}
 	assert dwr_err
 }
+
+fn test_scratch_pool_release_enforces_small_and_large_bucket_caps() {
+	mut pool := new_power_of_two_scratch_pool()
+	// Small bucket (1024 B < 1 MiB) capped at scratch_pool_max_per_bucket (8).
+	mut small_handles := []ScratchBufferHandle{cap: scratch_pool_max_per_bucket + 4}
+	for _ in 0 .. scratch_pool_max_per_bucket + 4 {
+		small_handles << pool.acquire(1024)
+	}
+	small_bucket := small_handles[0].bucket
+	for i := 0; i < small_handles.len; i++ {
+		pool.release(mut small_handles[i])
+		assert !small_handles[i].active
+		if i >= scratch_pool_max_per_bucket {
+			assert small_handles[i].data.len == 0
+		}
+	}
+	assert pool.free_count(small_bucket) == scratch_pool_max_per_bucket
+	assert pool.returns == u64(scratch_pool_max_per_bucket + 4)
+
+	// Large bucket (1 MiB >= 1 MiB) capped at scratch_pool_large_bucket_cap (2).
+	mut large_handles := []ScratchBufferHandle{cap: scratch_pool_large_bucket_cap + 3}
+	for _ in 0 .. scratch_pool_large_bucket_cap + 3 {
+		large_handles << pool.acquire(u32(1 << 20))
+	}
+	large_bucket := large_handles[0].bucket
+	assert large_handles[0].capacity == u64(1 << 20)
+	for i := 0; i < large_handles.len; i++ {
+		pool.release(mut large_handles[i])
+		assert !large_handles[i].active
+		if i >= scratch_pool_large_bucket_cap {
+			assert large_handles[i].data.len == 0
+		}
+	}
+	assert pool.free_count(large_bucket) == scratch_pool_large_bucket_cap
+	assert pool.returns == u64(scratch_pool_max_per_bucket + 4 + scratch_pool_large_bucket_cap + 3)
+}

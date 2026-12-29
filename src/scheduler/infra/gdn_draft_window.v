@@ -16,9 +16,10 @@ pub:
 	hidden_dim   int
 	draft_window int
 pub mut:
-	data        []f32
-	written_pos []i64
-	max_pos     i64 = -1
+	data              []f32
+	written_pos       []i64
+	max_pos           i64 = -1
+	compact_first_pos i64 = -1
 }
 
 // Draft window rings are host-side [R, H] f32 mirrors of the GPU tap stream. Allocate
@@ -212,7 +213,64 @@ pub fn (p &GdnDraftWindowPool) read_window(slot_id int, start_pos i64, count int
 	return out
 }
 
-// snapshot_slot clones the co-resident [R, H] ring for radix-cache persistence.
+fn (p &GdnDraftWindowPool) extract_compact_window(s &DraftWindowRingSlot, first_pos i64, count int) !DraftWindowRingSlot {
+	if first_pos < 0 || count <= 0 || count > p.ring_rows {
+		return error('invalid compact window range first_pos=${first_pos}, count=${count}, ring_rows=${p.ring_rows}')
+	}
+	if p.hidden_dim <= 0 {
+		return error('hidden_dim must be > 0')
+	}
+	if first_pos > i64(0x7fffffffffffffff) - i64(count - 1) {
+		return error('compact window range overflows i64: first_pos=${first_pos}, count=${count}')
+	}
+	mut data := []f32{len: count * p.hidden_dim}
+	mut wp := []i64{len: count}
+	row_bytes := p.hidden_dim * int(sizeof(f32))
+	for i in 0 .. count {
+		logical_pos := first_pos + i64(i)
+		row := int(logical_pos % i64(p.ring_rows))
+		if s.written_pos[row] != logical_pos {
+			return error('ring row ${row} holds pos ${s.written_pos[row]}, expected ${logical_pos}')
+		}
+		src_base := row * p.hidden_dim
+		dst_base := i * p.hidden_dim
+		unsafe {
+			vmemcpy(&data[dst_base], &s.data[src_base], row_bytes)
+		}
+		wp[i] = logical_pos
+	}
+	return DraftWindowRingSlot{
+		ring_rows:         s.ring_rows
+		hidden_dim:        s.hidden_dim
+		draft_window:      s.draft_window
+		data:              data
+		written_pos:       wp
+		max_pos:           first_pos + i64(count) - 1
+		compact_first_pos: first_pos
+	}
+}
+
+// snapshot_slot_window extracts only the trailing min(end_excl, draft_window) contiguous
+// stamped rows ending at end_excl - 1 into a compact DraftWindowRingSlot.
+pub fn (p &GdnDraftWindowPool) snapshot_slot_window(slot_id int, end_excl i64) !DraftWindowRingSlot {
+	if slot_id < 0 || slot_id >= p.slots.len {
+		return error('slot_id ${slot_id} out of range 0..${p.slots.len}')
+	}
+	if p.slots[slot_id].data.len != p.ring_rows * p.hidden_dim
+		|| p.slots[slot_id].written_pos.len != p.ring_rows {
+		return error('draft window slot ${slot_id} is not allocated')
+	}
+	s := p.slots[slot_id]
+	if end_excl <= 0 || s.max_pos < 0 || end_excl - 1 > s.max_pos {
+		return error('draft window slot ${slot_id} end_excl ${end_excl} out of range 1..${s.max_pos + 1}')
+	}
+	count := if end_excl < i64(p.draft_window) { int(end_excl) } else { p.draft_window }
+	first_pos := end_excl - i64(count)
+	return p.extract_compact_window(&s, first_pos, count)
+}
+
+// snapshot_slot snapshots the trailing stamped draft window ending at max_pos for
+// radix-cache persistence without cloning the full [R, H] ring.
 pub fn (p &GdnDraftWindowPool) snapshot_slot(slot_id int) !DraftWindowRingSlot {
 	if slot_id < 0 || slot_id >= p.slots.len {
 		return error('slot_id ${slot_id} out of range 0..${p.slots.len}')
@@ -222,17 +280,28 @@ pub fn (p &GdnDraftWindowPool) snapshot_slot(slot_id int) !DraftWindowRingSlot {
 		return error('draft window slot ${slot_id} is not allocated')
 	}
 	s := p.slots[slot_id]
-	return DraftWindowRingSlot{
-		ring_rows:    s.ring_rows
-		hidden_dim:   s.hidden_dim
-		draft_window: s.draft_window
-		data:         s.data.clone()
-		written_pos:  s.written_pos.clone()
-		max_pos:      s.max_pos
+	if s.max_pos < 0 || s.max_pos >= i64(0x7fffffffffffffff) {
+		return error('draft window slot ${slot_id} has invalid max_pos ${s.max_pos}')
 	}
+	end_excl := s.max_pos + 1
+	max_count := if end_excl < i64(p.draft_window) { int(end_excl) } else { p.draft_window }
+	mut count := 0
+	for count < max_count {
+		logical_pos := s.max_pos - i64(count)
+		row := int(logical_pos % i64(p.ring_rows))
+		if s.written_pos[row] != logical_pos {
+			break
+		}
+		count++
+	}
+	if count > 0 && count < max_count {
+		return p.extract_compact_window(&s, end_excl - i64(count), count)
+	}
+	return p.snapshot_slot_window(slot_id, end_excl)
 }
 
-// restore_slot restores a previously snapshotted [R, H] ring into slot_id on prefix-cache hit.
+// restore_slot restores a previously snapshotted compact or legacy full ring into slot_id
+// in-place on prefix-cache hit, reusing the slot's existing data and written_pos buffers.
 pub fn (mut p GdnDraftWindowPool) restore_slot(slot_id int, snap DraftWindowRingSlot) ! {
 	if slot_id < 0 || slot_id >= p.slots.len {
 		return error('slot_id ${slot_id} out of range 0..${p.slots.len}')
@@ -240,15 +309,45 @@ pub fn (mut p GdnDraftWindowPool) restore_slot(slot_id int, snap DraftWindowRing
 	if snap.ring_rows != p.ring_rows || snap.hidden_dim != p.hidden_dim {
 		return error('snapshot shape [${snap.ring_rows}, ${snap.hidden_dim}] does not match pool [${p.ring_rows}, ${p.hidden_dim}]')
 	}
-	p.ensure_slot_allocated(slot_id)!
-	p.slots[slot_id] = DraftWindowRingSlot{
-		ring_rows:    snap.ring_rows
-		hidden_dim:   snap.hidden_dim
-		draft_window: snap.draft_window
-		data:         snap.data.clone()
-		written_pos:  snap.written_pos.clone()
-		max_pos:      snap.max_pos
+	if snap.compact_first_pos >= 0 {
+		if snap.hidden_dim <= 0 || snap.data.len <= 0 || snap.data.len % snap.hidden_dim != 0 {
+			return error('compact snapshot data len ${snap.data.len} invalid for hidden_dim ${snap.hidden_dim}')
+		}
+		cnt := snap.data.len / snap.hidden_dim
+		if cnt <= 0 || cnt > p.ring_rows {
+			return error('compact snapshot rows ${cnt} out of range 1..${p.ring_rows}')
+		}
+		if snap.compact_first_pos > i64(0x7fffffffffffffff) - i64(cnt - 1) {
+			return error('compact snapshot range overflows i64: first_pos=${snap.compact_first_pos}, rows=${cnt}')
+		}
+		p.ensure_slot_allocated(slot_id)!
+		for r in 0 .. p.ring_rows {
+			p.slots[slot_id].written_pos[r] = i64(-1)
+		}
+		row_bytes := p.hidden_dim * int(sizeof(f32))
+		for i in 0 .. cnt {
+			logical_pos := snap.compact_first_pos + i64(i)
+			row := int(logical_pos % i64(p.ring_rows))
+			src_base := i * p.hidden_dim
+			dst_base := row * p.hidden_dim
+			unsafe {
+				vmemcpy(&p.slots[slot_id].data[dst_base], &snap.data[src_base], row_bytes)
+			}
+			p.slots[slot_id].written_pos[row] = logical_pos
+		}
+		p.slots[slot_id].max_pos = snap.compact_first_pos + i64(cnt) - 1
+		return
 	}
+	expected_data := p.ring_rows * p.hidden_dim
+	if snap.data.len != expected_data || snap.written_pos.len != p.ring_rows {
+		return error('legacy snapshot shape mismatch: data=${snap.data.len} want=${expected_data}, written_pos=${snap.written_pos.len} want=${p.ring_rows}')
+	}
+	p.ensure_slot_allocated(slot_id)!
+	unsafe {
+		vmemcpy(p.slots[slot_id].data.data, snap.data.data, snap.data.len * int(sizeof(f32)))
+		vmemcpy(p.slots[slot_id].written_pos.data, snap.written_pos.data, snap.written_pos.len * int(sizeof(i64)))
+	}
+	p.slots[slot_id].max_pos = snap.max_pos
 }
 
 pub struct TargetKvGroupSpec {

@@ -388,3 +388,33 @@ fn test_unigram_viterbi_fallback_relaxes_when_score_improves() {
 	// (beats 'ab'+'c' = -501.0 and 'a'+'bc' = -1001.0).
 	assert ids == [u32(1), 0, 4], 'expected [1, 0, 4], got ${ids}'
 }
+
+fn test_unigram_load_non_bpe_round_trip_and_bpe_lazy_merges() {
+	dir := make_tok_edge_tmp_dir('unigram_roundtrip')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// Non-BPE unigram tokenizer.json (no "merges" key): lazy empty merges, exact round-trip.
+	unigram_json := '{"added_tokens":[{"content":"<special>","id":6}],"model":{"vocab":[["<pad>",0.0],["<eos>",0.0],["<bos>",0.0],["<unk>",0.0],["\u2581hello",-1.0],["\u2581world",-1.0],["<special>",0.0]]}}'
+	upath := write_tok_edge_file(dir, 'unigram.json', unigram_json)
+	utok := load_unigram_tokenizer(upath) or {
+		panic('expected non-BPE unigram tokenizer to load: ${err}')
+	}
+	assert !utok.is_bpe
+	assert utok.pair_merges.len == 0
+	assert utok.added_tokens['<special>'] == u32(6)
+	ids := utok.encode_with_special('hello world')
+	assert ids == [u32(2), u32(4), u32(5), u32(1)], 'got ${ids}'
+	assert utok.decode(ids) == 'hello world', 'got "${utok.decode(ids)}"'
+
+	// BPE tokenizer.json via load_unigram_tokenizer (lazy merges_l/merges_r grow on demand).
+	bpe_json := '{"model":{"vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"<unk>":3,"a":4,"b":5,"ab":6},"merges":[["a","b"]]}}'
+	bpath := write_tok_edge_file(dir, 'bpe.json', bpe_json)
+	btok := load_unigram_tokenizer(bpath) or {
+		panic('expected BPE unigram tokenizer to load: ${err}')
+	}
+	assert btok.is_bpe
+	assert btok.pair_merges.len == 1
+	assert btok.encode('ab') == [u32(6)], 'got ${btok.encode('ab')}'
+}

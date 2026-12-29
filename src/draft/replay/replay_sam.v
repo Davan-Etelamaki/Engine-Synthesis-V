@@ -200,7 +200,8 @@ pub mut:
 	follow_base_pos int = -1
 	follow_streak   int
 	stats_dirty     bool
-	anchor_idx      map[u64][]int
+	dirty_steps     int
+	anchor_idx      map[u64]SamAnchorBucket
 	warm_sam        &ReplaySAM = unsafe { nil }
 }
 
@@ -376,7 +377,7 @@ pub fn new_replay_sam(max_window int) ReplaySAM {
 		states:     states
 		last:       0
 		tokens:     []u32{cap: 1024}
-		anchor_idx: map[u64][]int{}
+		anchor_idx: map[u64]SamAnchorBucket{}
 		warm_sam:   unsafe { nil }
 	}
 }
@@ -399,7 +400,8 @@ pub fn (mut sam ReplaySAM) reset() {
 	sam.follow_base_pos = -1
 	sam.follow_streak = 0
 	sam.stats_dirty = false
-	sam.anchor_idx = map[u64][]int{}
+	sam.dirty_steps = 0
+	sam.anchor_idx = map[u64]SamAnchorBucket{}
 	sam.warm_sam = unsafe { nil }
 }
 
@@ -494,10 +496,15 @@ pub fn (mut sam ReplaySAM) ingest(tokens []u32) {
 	if tokens.len < sam.ingested {
 		sam.reset()
 	}
+	prev_ingested := sam.ingested
 	for i := sam.ingested; i < tokens.len; i++ {
 		sam.extend(tokens[i])
 	}
-	if sam.stats_dirty {
+	added := tokens.len - prev_ingested
+	if added > 0 {
+		sam.dirty_steps += added
+	}
+	if sam.stats_dirty && (sam.tokens.len <= 8192 || added > 16 || sam.dirty_steps >= 64) {
 		sam.propagate_endpos_and_counts()
 	}
 }
@@ -511,6 +518,9 @@ pub fn (mut sam ReplaySAM) rewind_to(tokens []u32) {
 	sam.propagate_endpos_and_counts()
 }
 
+// While stats_dirty is true (amortized long-context ingest), prev_end falls back
+// to last_pos/prev_pos and count/confidence fields are zeroed with exact_counts=false
+// so callers never observe stale statistics from prior propagation passes.
 pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_periodic bool) (SuffixMatch, int) {
 	n := sam.tokens.len
 	if n < min_match + 1 || want <= 0 || sam.last <= 0 {
@@ -541,10 +551,10 @@ pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_
 					return SuffixMatch{
 						matched:      st_s.len
 						draft:        out
-						n_tot:        st_s.n_tot
-						u_mode:       st_s.u_mode
-						u_latest:     st_s.u_latest
-						exact_counts: st_s.exact_counts
+						n_tot:        if sam.stats_dirty { u32(0) } else { st_s.n_tot }
+						u_mode:       if sam.stats_dirty { f32(0.0) } else { st_s.u_mode }
+						u_latest:     if sam.stats_dirty { f32(0.0) } else { st_s.u_latest }
+						exact_counts: if sam.stats_dirty { false } else { st_s.exact_counts }
 					}, best_start
 				}
 				take := if want < avail { want } else { avail }
@@ -555,10 +565,10 @@ pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_
 				return SuffixMatch{
 					matched:      st_s.len
 					draft:        out
-					n_tot:        st_s.n_tot
-					u_mode:       st_s.u_mode
-					u_latest:     st_s.u_latest
-					exact_counts: st_s.exact_counts
+					n_tot:        if sam.stats_dirty { u32(0) } else { st_s.n_tot }
+					u_mode:       if sam.stats_dirty { f32(0.0) } else { st_s.u_mode }
+					u_latest:     if sam.stats_dirty { f32(0.0) } else { st_s.u_latest }
+					exact_counts: if sam.stats_dirty { false } else { st_s.exact_counts }
 				}, best_start
 			}
 		}

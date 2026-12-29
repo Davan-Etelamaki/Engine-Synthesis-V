@@ -397,6 +397,7 @@ pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
 	rt.nodes[node_idx].reuse_hits = 0
 	rt.nodes[node_idx].disk_persisted = false
 	rt.nodes[node_idx].vram_child_count = 0
+	rt.remove_portfolio_entry(node_idx)
 	rt.free_nodes << node_idx
 	rt.prune_empty_interior_ancestors(parent_idx)
 }
@@ -423,6 +424,7 @@ fn (mut rt RadixTree) prune_empty_interior_ancestors(start_idx int) {
 		rt.nodes[cur].access_count = 0
 		rt.nodes[cur].reuse_hits = 0
 		rt.nodes[cur].vram_child_count = 0
+		rt.remove_portfolio_entry(cur)
 		rt.free_nodes << cur
 		cur = p
 	}
@@ -445,6 +447,7 @@ fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted
 	rt.nodes[node_idx].gdn_checkpoint_id = -1
 	rt.nodes[node_idx].photon_coarse_len = 0
 	rt.on_node_vram_removed(node_idx)
+	rt.remove_portfolio_entry(node_idx)
 	if !has_offloaded_children {
 		if parent_idx >= 0 && parent_idx < n_nodes {
 			rt.nodes[parent_idx].children.delete(h)
@@ -559,6 +562,18 @@ fn (rt &RadixTree) should_preserve_tap_node(node_idx int) bool {
 		}
 	}
 	return false
+}
+
+fn (mut rt RadixTree) remove_portfolio_entry(node_idx int) {
+	for i := rt.portfolio.entries.len - 1; i >= 0; i-- {
+		if rt.portfolio.entries[i].id == node_idx {
+			last := rt.portfolio.entries.len - 1
+			if i != last {
+				rt.portfolio.entries[i] = rt.portfolio.entries[last]
+			}
+			rt.portfolio.entries.pop()
+		}
+	}
 }
 
 fn (mut rt RadixTree) ensure_portfolio_entries(node_indices []int) {
@@ -678,7 +693,6 @@ fn (mut rt RadixTree) evict_portfolio_with_checkpoints(need_pages int, incoming_
 			break
 		}
 		rt.evict_node_vram_with_checkpoints(victim_idx, mut evicted, mut evicted_ckpts)
-		rt.portfolio.entries = rt.portfolio.entries.filter(it.id != victim_idx)
 	}
 	return evicted, evicted_ckpts
 }
@@ -932,6 +946,7 @@ fn (mut rt RadixTree) evict_vram_gdsf_core(need_pages int, cfg GdsfEvictConfig, 
 			rt.nodes[best_idx].reuse_hits = 0
 			rt.nodes[best_idx].disk_persisted = false
 			rt.nodes[best_idx].vram_child_count = 0
+			rt.remove_portfolio_entry(best_idx)
 			rt.free_nodes << best_idx
 			rt.prune_empty_interior_ancestors(parent_idx)
 		}
@@ -1081,6 +1096,7 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 			if rt.lru_heap_ready {
 				rt.lru_heap_remove(i)
 			}
+			rt.remove_portfolio_entry(i)
 			rt.free_nodes << i
 			rt.compacted_interior_nodes++
 			compacted++
@@ -1117,18 +1133,27 @@ fn f32_hash_bits(v f32) u64 {
 	return u64(math.f32_bits(v))
 }
 
+pub const response_cache_max_bytes = u64(32) * 1024 * 1024
+
 pub type ResponseCacheEntry = contracts.ResponseCacheEntry
+
+@[inline]
+fn response_cache_entry_bytes(entry &ResponseCacheEntry) u64 {
+	return u64(entry.prompt_tokens.len) * 4 + u64(entry.output_tokens.len) * 4 +
+		u64(entry.finish_reason.len)
+}
 
 pub struct ResponseCache {
 pub:
 	capacity int = 256
 pub mut:
-	entries map[u64]ResponseCacheEntry
-	order   []u64
-	tick    u64
-	hits    u64
-	misses  u64
-	bypass  u64
+	entries     map[u64]ResponseCacheEntry
+	order       []u64
+	total_bytes u64
+	tick        u64
+	hits        u64
+	misses      u64
+	bypass      u64
 }
 
 pub fn new_response_cache(capacity int) ResponseCache {
@@ -1182,6 +1207,13 @@ pub fn (mut c ResponseCache) get(prompt_tokens []u32, params &GreedyResponsePara
 			return none
 		}
 	}
+	for idx := 0; idx < c.order.len; idx++ {
+		if c.order[idx] == khi {
+			c.order.delete(idx)
+			c.order << khi
+			break
+		}
+	}
 	c.hits++
 	return entry
 }
@@ -1191,16 +1223,51 @@ pub fn (mut c ResponseCache) put(prompt_tokens []u32, params &GreedyResponsePara
 		c.bypass++
 		return false
 	}
+	new_bytes := u64(prompt_tokens.len) * 4 + u64(output_tokens.len) * 4 +
+		u64(finish_reason.len)
+	if new_bytes > response_cache_max_bytes {
+		c.bypass++
+		return false
+	}
+	if c.entries.len == 0 {
+		c.total_bytes = 0
+	}
 	khi, klo := response_cache_key(prompt_tokens, *params)
-	if khi !in c.entries && c.entries.len >= c.capacity && c.order.len > 0 {
+	mut old_bytes := u64(0)
+	replacing := khi in c.entries
+	if replacing {
+		old := c.entries[khi]
+		old_bytes = response_cache_entry_bytes(&old)
+	}
+	if c.total_bytes >= old_bytes {
+		c.total_bytes -= old_bytes
+	} else {
+		c.total_bytes = 0
+	}
+	if replacing {
+		for idx := 0; idx < c.order.len; idx++ {
+			if c.order[idx] == khi {
+				c.order.delete(idx)
+				break
+			}
+		}
+	}
+	for c.order.len > 0 && ((!replacing && c.entries.len >= c.capacity)
+		|| c.total_bytes > response_cache_max_bytes - new_bytes) {
 		oldest := c.order[0]
 		c.order.delete(0)
-		c.entries.delete(oldest)
+		if ev := c.entries[oldest] {
+			eb := response_cache_entry_bytes(&ev)
+			if c.total_bytes >= eb {
+				c.total_bytes -= eb
+			} else {
+				c.total_bytes = 0
+			}
+			c.entries.delete(oldest)
+		}
 	}
 	c.tick++
-	if khi !in c.entries {
-		c.order << khi
-	}
+	c.order << khi
 	c.entries[khi] = contracts.ResponseCacheEntry{
 		key_hi:        khi
 		key_lo:        klo
@@ -1209,5 +1276,6 @@ pub fn (mut c ResponseCache) put(prompt_tokens []u32, params &GreedyResponsePara
 		finish_reason: finish_reason
 		inserted_tick: c.tick
 	}
+	c.total_bytes += new_bytes
 	return true
 }

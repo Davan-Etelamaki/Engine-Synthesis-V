@@ -5,6 +5,8 @@ import sync.stdatomic
 import sys
 
 pub const scratch_pool_buckets = 32
+pub const scratch_pool_max_per_bucket = 8
+pub const scratch_pool_large_bucket_cap = 2
 pub const counter_slot_bytes = 64
 pub const counter_label_max_len = 48
 
@@ -542,14 +544,24 @@ pub fn (mut p PowerOfTwoScratchPool) acquire(min_bytes u32) ScratchBufferHandle 
 	}
 }
 
-// release returns a leased buffer handle to its size-class bucket in O(1).
+// release returns a leased buffer handle to its size-class bucket in O(1),
+// dropping buffers beyond the per-bucket cap to bound retained memory.
 // Double-release is a safe no-op.
 pub fn (mut p PowerOfTwoScratchPool) release(mut h ScratchBufferHandle) {
 	if !h.active {
 		return
 	}
 	if h.bucket >= 0 && h.bucket < scratch_pool_buckets && u64(h.data.len) == h.capacity {
-		p.free_lists[h.bucket] << h.data
+		limit := if h.capacity >= u64(1 << 20) {
+			scratch_pool_large_bucket_cap
+		} else {
+			scratch_pool_max_per_bucket
+		}
+		if p.free_lists[h.bucket].len < limit {
+			p.free_lists[h.bucket] << h.data
+		} else {
+			h.data = []u8{}
+		}
 		p.returns++
 	}
 	h.active = false

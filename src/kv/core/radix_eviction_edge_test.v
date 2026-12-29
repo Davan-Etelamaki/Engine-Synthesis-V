@@ -230,3 +230,164 @@ fn test_pagetable_disk_page_helpers() {
 	assert pt.has_disk_page(u64(0x1234))
 	_ = pt.put_disk_page_background(u64(0x5678), [u8(5), 6, 7, 8]) or { panic(err) }
 }
+
+fn test_prefix_ring_release_slot_and_unpack_zeroes_buffer() {
+	mut ring := new_prefix_ring_with_slots(4096, 2)
+	// Out-of-bounds release_slot calls must be safe no-ops.
+	ring.release_slot(-1)
+	ring.release_slot(99)
+
+	sid0, dhi0, dlo0 := ring.pack_all_layers([u32(10), 20], 7, [[u8(1), 2, 3, 4]], [[
+		u8(9),
+		8,
+	]]) or {
+		panic(err)
+	}
+	assert ring.slots[sid0].buf.len == 6
+	assert ring.slots[sid0].in_flight
+	kv0, ssm0 := ring.unpack_all_layers(sid0, dhi0, dlo0) or { panic(err) }
+	assert kv0 == [[u8(1), 2, 3, 4]] && ssm0 == [[u8(9), 8]]
+	assert ring.slots[sid0].buf.len == 0
+	assert ring.slots[sid0].descriptors.len == 0
+	assert ring.slots[sid0].used_bytes == 0
+	assert ring.slots[sid0].digest_hi == 0
+	assert ring.slots[sid0].digest_lo == 0
+	assert !ring.slots[sid0].in_flight
+
+	// Direct release_slot on a packed slot zeroes all retained fields without unpack.
+	sid1, _, _ := ring.pack_all_layers([u32(30), 40], 8, [[u8(5), 6, 7]], [[u8(4)]]) or {
+		panic(err)
+	}
+	assert ring.slots[sid1].buf.len == 4
+	ring.release_slot(sid1)
+	assert ring.slots[sid1].buf.len == 0
+	assert ring.slots[sid1].descriptors.len == 0
+	assert ring.slots[sid1].used_bytes == 0
+	assert ring.slots[sid1].digest_hi == 0
+	assert ring.slots[sid1].digest_lo == 0
+	assert !ring.slots[sid1].in_flight
+}
+
+fn test_response_cache_enforces_max_bytes_overwrite_and_lru() {
+	mut rc := new_response_cache(64)
+	params := GreedyResponseParams{
+		temperature:   0.0
+		max_tokens:    16
+		model_fp_hash: 0x42
+	}
+	// Each entry: (524288 + 524288) * 4 = 4 MiB token bytes + 4 B finish_reason.
+	tok_count := 524288
+	out_big := []u32{len: tok_count, init: u32(index + 1)}
+	entry_bytes := u64(tok_count) * 4 + u64(tok_count) * 4 + u64('stop'.len)
+
+	for i in 0 .. 10 {
+		mut p := []u32{len: tok_count, init: u32(i + 1)}
+		assert rc.put(p, &params, out_big, 'stop')
+		assert rc.total_bytes <= response_cache_max_bytes
+		assert rc.entries.len < rc.capacity
+		if i == 0 {
+			assert rc.total_bytes == entry_bytes
+		}
+	}
+	assert rc.entries.len == 7
+	// Confirm oldest entries were evicted while newest survives.
+	assert rc.get([]u32{len: tok_count, init: u32(1)}, &params) == none
+	assert rc.get([]u32{len: tok_count, init: u32(10)}, &params) != none
+
+	// Touch entry 4 via get() so LRU keeps it alive when entry 11 forces eviction.
+	p4 := []u32{len: tok_count, init: u32(4)}
+	assert rc.get(p4, &params) != none
+	p11 := []u32{len: tok_count, init: u32(11)}
+	assert rc.put(p11, &params, out_big, 'stop')
+	assert rc.total_bytes <= response_cache_max_bytes
+	assert rc.get(p4, &params) != none, 'LRU-touched entry 4 must survive byte-cap eviction'
+	assert rc.get([]u32{len: tok_count, init: u32(5)}, &params) == none
+
+	// Overwrite existing entry with smaller payload updates total_bytes exactly.
+	before_overwrite := rc.total_bytes
+	small_out := [u32(7), 8]
+	assert rc.put(p11, &params, small_out, 'stop')
+	new_p11_bytes := u64(tok_count) * 4 + u64(small_out.len) * 4 + u64('stop'.len)
+	assert rc.total_bytes == before_overwrite - entry_bytes + new_p11_bytes
+
+	// Single entry exceeding response_cache_max_bytes fails closed without evicting live entries.
+	entries_before := rc.entries.len
+	bytes_before := rc.total_bytes
+	huge_prompt := []u32{len: int(response_cache_max_bytes / 4) + 1, init: u32(9)}
+	assert !rc.put(huge_prompt, &params, []u32{}, 'stop')
+	assert rc.entries.len == entries_before
+	assert rc.total_bytes == bytes_before
+
+	// Direct external clear of entries/order reconciles total_bytes on next put().
+	rc.entries.clear()
+	rc.order.clear()
+	assert rc.put([u32(1), 2, 3], &params, [u32(4)], 'stop')
+	assert rc.total_bytes == u64(3) * 4 + u64(1) * 4 + u64('stop'.len)
+}
+
+fn test_radix_non_portfolio_evictions_clean_portfolio_entries() {
+	// 1. Non-portfolio LRU eviction removes freed leaf and empty interior ancestors.
+	mut rt := new_radix_tree()
+	rt.portfolio_evict_enabled = false
+	leaf := rt.insert_prefix_with_state([u32(1), 2, 3, 4], [10, 11], 2, -1, 0)
+	parent := rt.nodes[leaf].parent
+	assert parent > 0
+	_ = rt.match_prefix_full([u32(1), 2, 3, 4], 2)
+	assert rt.portfolio.entries.len >= 2
+	ev, _ := rt.evict_lru_with_checkpoints(2)
+	assert ev.len == 2
+	assert rt.portfolio.entries.len == 0
+
+	// 2. Direct GDSF eviction cleans portfolio entries for recycled leaf.
+	mut rt2 := new_radix_tree()
+	l2 := rt2.insert_prefix_with_state([u32(5), 6], [20], 2, -1, 0)
+	assert l2 > 0
+	_ = rt2.match_prefix_full([u32(5), 6], 2)
+	assert rt2.portfolio.entries.len == 1
+	_ = rt2.evict_vram_gdsf(1, GdsfEvictConfig{})
+	assert rt2.portfolio.entries.len == 0
+
+	// 3. drop_offloaded_node cleans portfolio entry for dropped offloaded leaf.
+	mut rt3 := new_radix_tree()
+	l3 := rt3.insert_prefix_with_state([u32(7), 8], [30], 2, -1, 0)
+	_ = rt3.match_prefix_full([u32(7), 8], 2)
+	rt3.nodes[l3].page_id = -1
+	rt3.nodes[l3].offloaded_to_ram = true
+	rt3.nodes[l3].offloaded_phash = 0x333
+	rt3.drop_offloaded_node(l3)
+	assert rt3.portfolio.entries.len == 0
+
+	// 4. compact_interior_checkpoints removes portfolio entry for compacted interior node.
+	mut rt4 := new_radix_tree()
+	l4 := rt4.insert_prefix_with_state([u32(9), 10, 11, 12], [40, 41], 2, -1, 0)
+	p4 := rt4.nodes[l4].parent
+	_ = rt4.match_prefix_full([u32(9), 10, 11, 12], 2)
+	comp := rt4.compact_interior_checkpoints()
+	assert comp.compacted_nodes == 1
+	for entry in rt4.portfolio.entries {
+		assert entry.id != p4, 'compacted dead interior node remained in portfolio.entries'
+	}
+}
+
+fn test_lru_heap_upsert_rejects_root_and_duo_retention_mask_len_check() {
+	// Root node (idx == 0) must never enter lru_heap even if page_id >= 0.
+	mut rt := new_radix_tree()
+	rt.nodes[0].page_id = 99
+	rt.lru_heap_upsert(0)
+	rt.lru_heap_upsert(-1)
+	assert rt.lru_heap.len == 0
+	assert 0 !in rt.lru_heap_pos
+
+	// duo_retention_fraction_with_mask enforces exact mask length match.
+	mut pt := new_page_table(4, 16, false, false)
+	frac := pt.duo_retention_fraction_with_mask(0, 4, [u8(0), 1, 0, 1]) or {
+		panic('expected valid mask fraction: ${err}')
+	}
+	assert frac == 0.5
+	mut len_err := ''
+	_ = pt.duo_retention_fraction_with_mask(0, 4, [u8(0), 1]) or {
+		len_err = err.msg()
+		0.0
+	}
+	assert len_err.contains('mask len 2 != 4')
+}

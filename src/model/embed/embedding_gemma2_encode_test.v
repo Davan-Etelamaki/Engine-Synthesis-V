@@ -3,6 +3,9 @@
 // task encoding, and proves pooling is independent from task formatting on CPU.
 module embed
 
+import loader.manifest as loader_manifest
+import math
+import os
 import tokenizer
 
 const eg2_expected_query_hello = 'task: search result | query: hello'
@@ -169,4 +172,121 @@ fn test_eg2_encode_queries_and_documents() {
 	assert eng_pool.get_pooling_mode() == 'mean'
 	decoded := eng_pool.decode_token_ids([]u32{})
 	assert decoded == ''
+}
+
+fn test_eg2_bf16_bytes_to_f32_and_embed_load_fallbacks() {
+	assert eg2_bf16_bytes_to_f32([]u8{}).len == 0
+	// Little-endian BF16 values: 0.0 (0x0000), 1.0 (0x3F80), -1.0 (0xBF80), 1.5 (0x3FC0), 2.5 (0x4020), plus trailing odd byte.
+	bf_raw := [u8(0x00), 0x00, 0x80, 0x3F, 0x80, 0xBF, 0xC0, 0x3F, 0x20, 0x40, 0xFF]
+	got := eg2_bf16_bytes_to_f32(bf_raw)
+	expected := [f32(0.0), 1.0, -1.0, 1.5, 2.5]
+	assert got == expected, 'expected ${expected}, got ${got}'
+
+	// Decode helper parity for F32 and F16 (1.0 = 0x3C00, -2.0 = 0xC000).
+	mut f32_raw := []u8{len: 8}
+	b0 := math.f32_bits(f32(1.5))
+	b1 := math.f32_bits(f32(-3.25))
+	for k := 0; k < 4; k++ {
+		f32_raw[k] = u8((b0 >> (u32(k) * 8)) & 0xFF)
+		f32_raw[4 + k] = u8((b1 >> (u32(k) * 8)) & 0xFF)
+	}
+	assert (eg2_decode_tensor_bytes_f32(f32_raw, 'F32') or { panic(err) }) == [f32(1.5), -3.25]
+	f16_raw := [u8(0x00), 0x3C, 0x00, 0xC0]
+	assert (eg2_decode_tensor_bytes_f32(f16_raw, 'F16') or { panic(err) }) == [f32(1.0), -2.0]
+	assert (eg2_decode_tensor_bytes_f32(bf_raw, 'BF16') or { panic(err) }) == expected
+	mut bad_dtype_err := ''
+	if _ := eg2_decode_tensor_bytes_f32(bf_raw, 'Q99') {
+		assert false, 'expected unknown dtype Q99 to fail closed'
+	} else {
+		bad_dtype_err = err.msg()
+	}
+	assert bad_dtype_err.contains('unsupported embedding_gemma2 tensor dtype: Q99'), 'got: ${bad_dtype_err}'
+
+	// Verify eg2_load_embed_bf16 for BF16, F32, and F16 single-read conversion.
+	dir := os.join_path(os.temp_dir(), 'es_eg2_embed_test_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	shard := os.join_path(dir, 'model.safetensors')
+	mut blob := []u8{}
+	bf_pair := [u8(0x80), 0x3F, 0x80, 0xBF] // BF16 1.0, -1.0
+	bf_off := u64(blob.len)
+	blob << bf_pair
+	f32_off := u64(blob.len)
+	blob << f32_raw
+	f16_off := u64(blob.len)
+	blob << f16_raw
+	os.write_file_array(shard, blob) or { panic(err) }
+
+	key := eg2_text_namespace + 'embed_tokens.weight'
+	m_bf16 := loader_manifest.ModelManifest{
+		tensor_index: {
+			key: loader_manifest.TensorLoc{
+				shard_path: shard
+				meta:       loader_manifest.TensorMeta{
+					name:   key
+					dtype:  'BF16'
+					offset: bf_off
+					length: u64(bf_pair.len)
+				}
+			}
+		}
+	}
+	assert (eg2_load_embed_bf16(&m_bf16) or { panic(err) }) == [u16(0x3F80), 0xBF80]
+
+	m_f32 := loader_manifest.ModelManifest{
+		tensor_index: {
+			key: loader_manifest.TensorLoc{
+				shard_path: shard
+				meta:       loader_manifest.TensorMeta{
+					name:   key
+					dtype:  'F32'
+					offset: f32_off
+					length: u64(f32_raw.len)
+				}
+			}
+		}
+	}
+	assert (eg2_load_embed_bf16(&m_f32) or { panic(err) }) == [
+		u16(b0 >> 16),
+		u16(b1 >> 16),
+	]
+
+	m_f16 := loader_manifest.ModelManifest{
+		tensor_index: {
+			key: loader_manifest.TensorLoc{
+				shard_path: shard
+				meta:       loader_manifest.TensorMeta{
+					name:   key
+					dtype:  'F16'
+					offset: f16_off
+					length: u64(f16_raw.len)
+				}
+			}
+		}
+	}
+	assert (eg2_load_embed_bf16(&m_f16) or { panic(err) }) == [u16(0x3F80), 0xC000]
+
+	m_bad := loader_manifest.ModelManifest{
+		tensor_index: {
+			key: loader_manifest.TensorLoc{
+				shard_path: shard
+				meta:       loader_manifest.TensorMeta{
+					name:   key
+					dtype:  'Q99'
+					offset: bf_off
+					length: u64(bf_pair.len)
+				}
+			}
+		}
+	}
+	mut embed_bad_err := ''
+	if _ := eg2_load_embed_bf16(&m_bad) {
+		assert false, 'expected eg2_load_embed_bf16 with dtype Q99 to fail closed'
+	} else {
+		embed_bad_err = err.msg()
+	}
+	assert embed_bad_err.contains('unsupported embedding_gemma2 tensor dtype: Q99'), 'got: ${embed_bad_err}'
 }
