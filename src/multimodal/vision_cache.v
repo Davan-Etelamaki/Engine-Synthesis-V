@@ -50,6 +50,9 @@ pub fn new_multimodal_cache(cfg ImagePatchConfig) MultimodalCache {
 const default_multimodal_cache_bytes = u64(512 * 1024 * 1024)
 
 fn (c &MultimodalCache) cache_limit_unlocked() u64 {
+	if !c.cfg.enabled {
+		return 0
+	}
 	if c.cfg.sysmem_cache_mb > 0 {
 		return u64(c.cfg.sysmem_cache_mb) * 1024 * 1024
 	}
@@ -58,11 +61,7 @@ fn (c &MultimodalCache) cache_limit_unlocked() u64 {
 
 fn (mut c MultimodalCache) remove_raw_entry_unlocked(raw_key string) {
 	if b := c.cached_bytes[raw_key] {
-		if c.used_bytes >= b {
-			c.used_bytes -= b
-		} else {
-			c.used_bytes = 0
-		}
+		c.used_bytes -= if c.used_bytes > b { b } else { c.used_bytes }
 	}
 	c.cached_hashes.delete(raw_key)
 	c.cached_ptrs.delete(raw_key)
@@ -101,11 +100,7 @@ fn (mut c MultimodalCache) remove_embed_entry_unlocked(img_hash u64) {
 fn (mut c MultimodalCache) remove_video_entry_unlocked(video_hash u64) {
 	c.cached_videos.delete(video_hash)
 	if b := c.video_bytes[video_hash] {
-		if c.used_bytes >= b {
-			c.used_bytes -= b
-		} else {
-			c.used_bytes = 0
-		}
+		c.used_bytes -= if c.used_bytes > b { b } else { c.used_bytes }
 		c.video_bytes.delete(video_hash)
 	}
 	for i, h in c.video_lru_order {
@@ -442,6 +437,35 @@ pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVi
 	return true
 }
 
+fn (mut c MultimodalCache) evict_unpinned_entries(pinned_hashes map[u64]bool) int {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut evicted := 0
+	raw_keys := c.lru_order.clone()
+	for rk in raw_keys {
+		c.remove_raw_entry_unlocked(rk)
+		evicted++
+	}
+	mut ei := 0
+	for ei < c.embed_lru_order.len {
+		h := c.embed_lru_order[ei]
+		if h in pinned_hashes {
+			ei++
+			continue
+		}
+		c.remove_embed_entry_unlocked(h)
+		evicted++
+	}
+	vid_keys := c.video_lru_order.clone()
+	for vh in vid_keys {
+		c.remove_video_entry_unlocked(vh)
+		evicted++
+	}
+	return evicted
+}
+
 // ---- Collision-resistant cache identity / content digests ----
 
 pub type VisionCacheKey = u64 | string
@@ -641,6 +665,62 @@ pub fn new_vision_encoder_cache(max_entries int, max_bytes u64) VisionEncoderCac
 		img_hash_to_keys: map[u64][]string{}
 		lru_order:        []string{}
 	}
+}
+
+fn new_vision_encoder_cache_disabled() VisionEncoderCache {
+	return VisionEncoderCache{
+		max_entries:      0
+		max_bytes:        0
+		mu:               sync.new_mutex()
+		gate_mu:          sync.new_mutex()
+		entries:          map[string]VisionEncoderCacheEntry{}
+		img_hash_to_keys: map[u64][]string{}
+		lru_order:        []string{}
+	}
+}
+
+// evict_unpinned_entries_unlocked requires caller to hold c.gate_mu and c.mu.
+fn (mut c VisionEncoderCache) evict_unpinned_entries_unlocked() (int, map[u64]bool) {
+	mut evicted := 0
+	mut idx := 0
+	for idx < c.lru_order.len {
+		cand_key := c.lru_order[idx]
+		entry := c.entries[cand_key] or {
+			c.lru_order.delete(idx)
+			continue
+		}
+		if entry.total_pinned_rows > 0 {
+			idx++
+			continue
+		}
+		c.lru_order.delete(idx)
+		if c.used_bytes >= entry.bytes {
+			c.used_bytes -= entry.bytes
+		} else {
+			c.used_bytes = 0
+		}
+		c.entries.delete(cand_key)
+		c.remove_key_aliases_unlocked(cand_key)
+		c.evictions++
+		evicted++
+	}
+	mut pinned := map[u64]bool{}
+	for _, entry in c.entries {
+		if entry.total_pinned_rows > 0 && entry.tokens.img_hash != 0 {
+			pinned[entry.tokens.img_hash] = true
+		}
+	}
+	for h, keys in c.img_hash_to_keys {
+		for k in keys {
+			if entry := c.entries[k] {
+				if entry.total_pinned_rows > 0 {
+					pinned[h] = true
+					break
+				}
+			}
+		}
+	}
+	return evicted, pinned
 }
 
 fn encoded_image_tokens_bytes(tok EncodedImageTokens) u64 {
@@ -975,12 +1055,12 @@ pub fn (mut c VisionEncoderCache) release_request(req_id u64) {
 		if req_id in entry.remaining_rows {
 			rem := entry.remaining_rows[req_id] or { continue }
 			if rem <= 0 {
+				mut e_clean := entry
+				e_clean.remaining_rows.delete(req_id)
+				c.entries[k] = e_clean
 				continue
 			}
-			cleared := c.consume_rows_locked(k, req_id, rem)
-			if cleared <= 0 {
-				eprintln('[vision_cache] warn=consume_rows_cleared_zero key=${k} req_id=${req_id} expected=${rem}')
-			}
+			_ = c.consume_rows_locked(k, req_id, rem)
 		}
 	}
 }

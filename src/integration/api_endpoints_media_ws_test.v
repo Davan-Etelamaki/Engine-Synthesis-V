@@ -379,7 +379,7 @@ fn test_completions_null_sampler_fields_preserve_defaults_and_http_200() {
 	sp2 := infra.parse_sampler_params(mct_map)
 	assert sp2.max_tokens == 256
 
-	_, mut h := mws_cov_new_handler(none)
+	_, mut h := mws_cov_new_handler(mws_cov_p0_mock_infer)
 	r := h.handle(http.Request{
 		method: .post
 		url:    '/v1/chat/completions'

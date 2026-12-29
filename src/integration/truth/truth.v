@@ -682,10 +682,11 @@ pub fn verify_http_server_conformance() ConformanceResult {
 	r_met_prom := h.handle(nhttp.Request{ method: .get, url: '/metrics', header: auth_hdr })
 	r_met_json := h.handle(nhttp.Request{ method: .get, url: '/metrics?format=json', header: auth_hdr })
 
-	// 6. Real Scheduler.submit_request + step_batch path via HTTP (no mock infer_fn)
+	// 6. Real Scheduler.submit_request + step_batch path via HTTP (dry_run backend; no mock infer_fn)
 	mut h_sched := server_http.new_handler(mut cs, mut pt, server_http.ServerOptions{
 		api_key:    'secret-k'
 		cache_mode: 'NVFP4'
+		dry_run:    true
 	})
 	defer {
 		if h_sched.owner != unsafe { nil } {

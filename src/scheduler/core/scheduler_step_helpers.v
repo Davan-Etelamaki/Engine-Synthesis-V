@@ -375,10 +375,11 @@ fn (mut s Scheduler) finalize_step_batch_epilogue(step_t0 i64, step_now i64, dec
 	// host snapshots into the live HostChatsPool + RadixTree.
 	s.pt.advance_page_fence_epoch(s.step_counter)
 	s.radix_tree.advance_fence_epoch(s.step_counter)
+	bytes_before := s.deferred_copies.bytes_copied
 	drained := kv_core.drain_post_done_copies(mut s.deferred_copies, mut s.host_chats, mut s.radix_tree,
 		ps)
-	if drained > 0 && s.host_chats.len() == 0 {
-		eprintln('[scheduler] WARN: drained ${drained} post-done copies but host_chats pool is empty')
+	if drained > 0 && s.deferred_copies.bytes_copied > bytes_before && s.host_chats.len() == 0 {
+		eprintln('[scheduler] WARN: drained ${drained} post-done copies (${s.deferred_copies.bytes_copied - bytes_before}B) but host_chats pool is empty')
 	}
 }
 
@@ -422,6 +423,11 @@ fn collect_verified_emitted_tokens(vout ForwardVerifyOutput, draft_tokens []u32,
 }
 
 fn (mut s Scheduler) enqueue_post_done_snapshot(j &Job, reason string, empty_int []int, empty_u8 []u8) {
+	// Skip empty snapshots: callers pass empty page_ids after freeing j.page_ids,
+	// so enqueueing them wastes a token clone and triggers a false committed count.
+	if empty_int.len == 0 && empty_u8.len == 0 {
+		return
+	}
 	hygiene := alloc.DecodeHygieneInput{
 		finish_reason:   reason
 		decoded_tokens:  j.tokens.len

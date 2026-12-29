@@ -413,18 +413,61 @@ pub:
 	probe_bytes             int
 }
 
-// probe_volume probes actual NVMe/filesystem write+read latency and bandwidth on a
-// 4 KiB-aligned temporary file in `dir` (deleted immediately) to recommend optimal
-// queue_depth (2..8) and report O_DIRECT support.
+fn probe_volume_timed_loop(fd int, wbuf voidptr, rbuf voidptr, iter_sz int, timed_iters int, budget_ns i64, use_advise bool, tmp_path string) (bool, i64, i64, u64, u64) {
+	mut w_ns, mut r_ns, mut probe_start := i64(0), i64(0), i64(0)
+	mut w_total, mut r_total := u64(0), u64(0)
+	mut ok_all := true
+	for iter := -1; iter < timed_iters; iter++ {
+		if iter == 0 {
+			probe_start = time.sys_mono_now()
+		} else if iter > 0 && (time.sys_mono_now() - probe_start) >= budget_ns {
+			break
+		}
+		tw0 := time.sys_mono_now()
+		wn := pwrite_all(fd, wbuf, iter_sz, 0)
+		tw1 := time.sys_mono_now()
+		if wn != iter_sz {
+			ok_all = false
+			break
+		}
+		if use_advise {
+			advise_dontneed(fd, 0, i64(iter_sz), 'disk_tier_probe_tmp')
+		}
+		tr0 := time.sys_mono_now()
+		rn := pread_all(fd, rbuf, iter_sz, 0)
+		tr1 := time.sys_mono_now()
+		if rn != iter_sz {
+			if iter == -1 && use_advise {
+				eprintln('[disk_prefetch] WARN: warmup read short (${rn}/${iter_sz}) on ${tmp_path}')
+				continue
+			}
+			ok_all = false
+			break
+		}
+		if iter >= 0 {
+			w_ns += tw1 - tw0
+			r_ns += tr1 - tr0
+			w_total += u64(wn)
+			r_total += u64(rn)
+		}
+	}
+	return ok_all, w_ns, r_ns, w_total, r_total
+}
+
+// probe_volume probes NVMe/FS latency & bandwidth (4x 1 MiB timed after warmup, <50ms budget).
 pub fn probe_volume(dir string) VolumeProbeResult {
 	target_dir := if dir.len > 0 { dir } else { os.temp_dir() }
 	checked_mkdir_all(target_dir, 'disk_tier_probe')
-	probe_sz := 256 * 1024 // 256 KiB (64 x 4 KiB pages)
+	probe_sz := 256 * 1024
+	iter_sz := 1024 * 1024
+	fail_res := VolumeProbeResult{
+		dir:                     target_dir
+		recommended_queue_depth: 2
+	}
 	mut tmp_path := unique_temp_path(os.join_path(target_dir, '.disk_tier_probe'))
 	mut created_probe := false
-
-	wrc, wbuf := sys.posix_memalign(u64(4096), u64(probe_sz))
-	rrc, rbuf := sys.posix_memalign(u64(4096), u64(probe_sz))
+	wrc, wbuf := sys.posix_memalign(u64(4096), u64(iter_sz))
+	rrc, rbuf := sys.posix_memalign(u64(4096), u64(iter_sz))
 	if wrc != 0 || rrc != 0 || wbuf == unsafe { nil } || rbuf == unsafe { nil } {
 		if wbuf != unsafe { nil } {
 			sys.c_free(wbuf)
@@ -432,12 +475,7 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		if rbuf != unsafe { nil } {
 			sys.c_free(rbuf)
 		}
-		return VolumeProbeResult{
-			dir:                     target_dir
-			o_direct_supported:      false
-			recommended_queue_depth: 2
-			probe_bytes:             0
-		}
+		return fail_res
 	}
 	defer {
 		sys.c_free(wbuf)
@@ -446,40 +484,30 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 			remove_tmp_checked(tmp_path, 'disk_tier_probe_tmp')
 		}
 	}
-
-	// Fill aligned write buffer with deterministic pattern.
 	unsafe {
 		wp := &u8(wbuf)
-		for i := 0; i < probe_sz; i++ {
+		for i := 0; i < iter_sz; i++ {
 			wp[i] = u8((i * 31 + 17) & 0xff)
 		}
-		sys.c_memset(rbuf, 0, u64(probe_sz))
+		sys.c_memset(rbuf, 0, u64(iter_sz))
 	}
-
 	mut o_direct_ok := false
 	mut fd := sys.open_mode(tmp_path,
 		sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags | disk_o_direct, u32(0o600))
-	mut w_ns := i64(0)
-	mut r_ns := i64(0)
-
+	mut w_ns, mut r_ns := i64(0), i64(0)
+	mut w_total, mut r_total := u64(0), u64(0)
+	mut ok_all := false
 	if fd >= 0 {
 		created_probe = true
-		t0 := time.sys_mono_now()
-		wn := pwrite_all(fd, wbuf, probe_sz, 0)
-		t1 := time.sys_mono_now()
-		rn := if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
-		t2 := time.sys_mono_now()
+		ok_all, w_ns, r_ns, w_total, r_total = probe_volume_timed_loop(fd, wbuf, rbuf,
+			iter_sz, 4, i64(50) * 1_000_000, false, tmp_path)
+		o_direct_ok = ok_all && w_total > 0 && r_total > 0
 		if sys.close(fd) != 0 {
 			eprintln('[disk_prefetch] WARN: close failed on O_DIRECT probe ${tmp_path} (errno=${sys.last_errno()})')
 		}
-		if wn == probe_sz && rn == probe_sz {
-			o_direct_ok = true
-			w_ns = t1 - t0
-			r_ns = t2 - t1
-		}
 	}
-
 	if !o_direct_ok {
+		w_ns, r_ns, w_total, r_total = 0, 0, 0, 0
 		if created_probe {
 			remove_tmp_checked(tmp_path, 'disk_tier_probe_tmp')
 			created_probe = false
@@ -488,41 +516,24 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		fd = sys.open_mode(tmp_path,
 			sys.o_rdwr | sys.o_creat | sys.o_excl | disk_open_safe_flags, u32(0o600))
 		if fd < 0 {
-			return VolumeProbeResult{
-				dir:                     target_dir
-				o_direct_supported:      false
-				recommended_queue_depth: 2
-				probe_bytes:             0
-			}
+			return fail_res
 		}
 		created_probe = true
-		t0 := time.sys_mono_now()
-		wn := pwrite_all(fd, wbuf, probe_sz, 0)
-		if wn == probe_sz {
-			advise_dontneed(fd, 0, i64(probe_sz), 'disk_tier_probe_tmp')
-		}
-		t1 := time.sys_mono_now()
-		_ = if wn == probe_sz { pread_all(fd, rbuf, probe_sz, 0) } else { 0 }
-		t2 := time.sys_mono_now()
+		_, w_ns, r_ns, w_total, r_total = probe_volume_timed_loop(fd, wbuf, rbuf, iter_sz,
+			4, i64(50) * 1_000_000, true, tmp_path)
 		if sys.close(fd) != 0 {
 			eprintln('[disk_prefetch] WARN: close failed on buffered probe ${tmp_path} (errno=${sys.last_errno()})')
 		}
-		w_ns = t1 - t0
-		r_ns = t2 - t1
 	}
-
-	if w_ns <= 0 {
-		w_ns = 1000
+	if w_total == 0 || r_total == 0 {
+		return fail_res
 	}
-	if r_ns <= 0 {
-		r_ns = 1000
-	}
-	w_us := f64(w_ns) / 1000.0
-	r_us := f64(r_ns) / 1000.0
-	mb := f64(probe_sz) / (1024.0 * 1024.0)
-	w_bw := mb / (f64(w_ns) / 1.0e9)
-	r_bw := mb / (f64(r_ns) / 1.0e9)
-
+	w_ns = if w_ns <= 0 { i64(1000) } else { w_ns }
+	r_ns = if r_ns <= 0 { i64(1000) } else { r_ns }
+	w_us := (f64(w_ns) / 1000.0) * (f64(probe_sz) / f64(w_total))
+	r_us := (f64(r_ns) / 1000.0) * (f64(probe_sz) / f64(r_total))
+	w_bw := (f64(w_total) / (1024.0 * 1024.0)) / (f64(w_ns) / 1.0e9)
+	r_bw := (f64(r_total) / (1024.0 * 1024.0)) / (f64(r_ns) / 1.0e9)
 	mut qd := 2
 	if r_bw >= 1500.0 || r_us < 250.0 {
 		qd = 8
@@ -530,10 +541,7 @@ pub fn probe_volume(dir string) VolumeProbeResult {
 		qd = 6
 	} else if r_bw >= 200.0 || r_us < 1500.0 {
 		qd = 4
-	} else {
-		qd = 2
 	}
-
 	return VolumeProbeResult{
 		dir:                     target_dir
 		o_direct_supported:      o_direct_ok

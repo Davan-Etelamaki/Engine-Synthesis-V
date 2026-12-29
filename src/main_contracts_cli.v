@@ -6,9 +6,16 @@ module main
 
 import config
 import contracts
+import cuda
+import loader.runtime
+import math
+import model.adapters
+import model.qwen4.infra
 import os
 import strconv
+import sys
 import sys.telemetry
+import tokenizer
 
 const contracts_cli_max_file_bytes = u64(16 * 1024 * 1024)
 
@@ -227,4 +234,124 @@ fn build_serve_bootstrap_opts(log_format string, log_level string, img_enabled b
 		pa_allow_net:        pa_allow_net
 		pa_allow_private:    pa_allow_private
 	}
+}
+
+fn check_serve_shutdown_resources(have_boot_res_snap bool, boot_res_snap contracts.ResourceSnapshot, assert_res_on_shutdown bool) {
+	if !have_boot_res_snap {
+		return
+	}
+	_ = sys.trigger_host_gc_unmap()
+	if shut_snap := contracts.capture_resource_snapshot(false) {
+		res_limits := contracts.ResourceLimits{
+			max_rss_growth_kb: 256 * 1024
+			max_thread_growth: 16
+			max_fd_growth:     64
+		}
+		if assert_res_on_shutdown {
+			contracts.assert_resource_invariance(boot_res_snap, shut_snap, res_limits,
+				'serve_shutdown')
+		} else {
+			res_delta := contracts.check_resource_invariance(boot_res_snap, shut_snap, res_limits,
+				'serve_shutdown') or {
+				eprintln('[engine-synthesis] warning: ${err}')
+				contracts.compute_resource_delta(boot_res_snap, shut_snap)
+			}
+			println('[engine-synthesis] shutdown: resource_delta rss_kb=${res_delta.rss_growth_kb} threads=${res_delta.thread_growth} fds=${res_delta.fd_growth}')
+		}
+	} else {
+		eprintln('[engine-synthesis] warning: shutdown resource snapshot unavailable: ${err}')
+	}
+}
+
+fn validate_backend_cli(req &infra.BackendStartupRequest) {
+	dec := infra.validate_backend_startup_with_env(*req, telemetry.probe_host_ram_gib(),
+		build_host_gpu_env_probe()) or {
+		eprintln('[engine-synthesis] backend configuration error: ${err}')
+		exit(2)
+	}
+	println('[backend] selected=${dec.selected.backend} vendor=${dec.selected.vendor} arch=${dec.selected.arch_tag} detected=${dec.detected.len} vulkan_smem=${dec.vulkan_checked} seismic=${dec.seismic_checked} nvrtc_flags=${dec.nvrtc_flags.len} peer_staged=${dec.peer_plan.requires_host_staging} uma_guard=${dec.uma_checked}')
+}
+
+// run_abliterate_mode runs real forward passes over positive/negative prompt
+// files, captures live layer activations, computes a Fisher-LDA direction, and
+// writes an orthogonalized weight safetensors artifact.
+fn run_abliterate_mode(snap &config.RuntimeConfig, layer int, pos_path string, neg_path string, out_path string, tensor_name string, strength f32, second_alpha f32, max_samples int) ! {
+	if snap.model_dir.len == 0 {
+		return error('--abliterate-bake requires --model-dir <path>')
+	}
+	if pos_path.len == 0 || neg_path.len == 0 {
+		return error('--abliterate-bake requires --abl-pos-file and --abl-neg-file')
+	}
+	if out_path.len == 0 {
+		return error('--abliterate-bake requires --abl-out <path>')
+	}
+	if !cuda.is_cuda_enabled() {
+		return error('--abliterate-bake requires a live CUDA runtime for activation capture')
+	}
+	manifest := runtime.load_model_manifest(snap.model_dir)!
+	vram_gib := probe_vram_gib(snap.model_dir, true)
+	mut qm := build_qwen4_exp_from_env(*snap, manifest, vram_gib)!
+	defer {
+		qm.close()
+	}
+	qm.init_device_arenas(false)!
+	qm.load_weights(false)!
+	if layer < 0 || layer >= qm.layers.len {
+		return error('--abl-layer ${layer} out of range [0, ${qm.layers.len})')
+	}
+	mut tok := tokenizer.load_bpe_tokenizer(snap.model_dir)!
+	pos_prompts := read_abl_prompts(pos_path)!
+	neg_prompts := read_abl_prompts(neg_path)!
+	eff_max := if max_samples > 0 { max_samples } else { 8 }
+	if pos_prompts.len > eff_max || neg_prompts.len > eff_max {
+		return error('prompt counts (pos=${pos_prompts.len} neg=${neg_prompts.len}) exceed --abl-max-samples=${eff_max}')
+	}
+	pos_n := capture_activation_class(mut qm, mut tok, pos_prompts, layer, 1, eff_max)!
+	neg_n := capture_activation_class(mut qm, mut tok, neg_prompts, layer, 2, eff_max)!
+	dir := qm.steering.calibrate_direction(layer, f32(1e-4), f32(1.0), second_alpha)!
+	mut norm := f64(0.0)
+	for v in dir.primary_dir {
+		norm += f64(v) * f64(v)
+	}
+	norm = math.sqrt(norm)
+	mut tname := tensor_name.trim_space()
+	if tname.len == 0 {
+		for cand in [
+			'model.layers.${layer}.self_attn.o_proj.weight',
+			'model.language_model.layers.${layer}.self_attn.o_proj.weight',
+			'model.layers.${layer}.linear_attn.out_proj.weight',
+			'model.language_model.layers.${layer}.linear_attn.out_proj.weight',
+		] {
+			if _ := manifest.find_tensor(cand) {
+				tname = cand
+				break
+			}
+		}
+	}
+	if tname.len == 0 {
+		return error('no abliteration target weight tensor found for layer ${layer}; pass --abl-tensor <name>')
+	}
+	rep := adapters.bake_safetensors_tensor(snap.model_dir, tname, dir.primary_dir, strength, out_path)!
+	println('[abliterate] layer=${layer} pos=${pos_n} neg=${neg_n} dir_dim=${dir.primary_dir.len} dir_norm=${norm:.4f} strength=${strength} tensor=${rep.tensor_name} rows=${rep.rows} cols=${rep.cols} residual=${rep.max_direction_residual} out=${rep.out_path}')
+}
+
+fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_bytes u64) (int, int, int, bool) {
+	k := if kv_mb > 0 { kv_mb } else { 0 }
+	r := if rec_mb > 0 { rec_mb } else { 0 }
+	m := if mm_mb > 0 { mm_mb } else { 0 }
+	total := i64(k) + i64(r) + i64(m)
+	if total <= 0 {
+		return k, r, m, false
+	}
+	allowed_mb := i64(allocatable_bytes / (1024 * 1024))
+	if total <= allowed_mb {
+		return k, r, m, false
+	}
+	if allowed_mb <= 0 {
+		return 0, 0, 0, true
+	}
+	new_k := int((i64(k) * allowed_mb) / total)
+	new_r := int((i64(r) * allowed_mb) / total)
+	new_m := int((i64(m) * allowed_mb) / total)
+	return new_k, new_r, new_m, true
 }

@@ -33,6 +33,7 @@ pub mut:
 	api_key         string
 	cache_mode      string = 'NVFP4'
 	dry_run         bool
+	embed_only      bool
 	sched_owner_mode string
 	infer_fn        ?InferenceHook
 	forward_fn      ?scheduler.ForwardFn

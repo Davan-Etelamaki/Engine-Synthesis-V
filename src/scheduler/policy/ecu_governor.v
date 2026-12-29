@@ -181,10 +181,12 @@ pub fn parse_cgroup_mem_value(raw string) u64 {
 pub fn read_cgroup_mem_stats() CgroupMemStats {
 	hw := cuda.probe_hardware_resources('/')
 	if hw.cgroup_active {
+		fallback := hw.cgroup_level_high_bytes == 0 && hw.cgroup_level_max_bytes == 0
+			&& hw.cgroup_limit_bytes == 0
 		return CgroupMemStats{
 			current_bytes: hw.cgroup_current_bytes
-			high_bytes:    0
-			max_bytes:     hw.cgroup_limit_bytes
+			high_bytes:    if fallback { hw.cgroup_high_bytes } else { hw.cgroup_level_high_bytes }
+			max_bytes:     if fallback { hw.cgroup_max_bytes } else { hw.cgroup_level_max_bytes }
 			valid:         true
 		}
 	}
@@ -209,13 +211,7 @@ pub fn (c CgroupMemStats) utilization_ratio() f32 {
 	if !c.valid {
 		return 0.0
 	}
-	limit := if c.max_bytes > 0 {
-		c.max_bytes
-	} else if c.high_bytes > 0 {
-		c.high_bytes
-	} else {
-		u64(0)
-	}
+	limit := sys.min_nonzero_u64(c.high_bytes, c.max_bytes)
 	if limit == 0 {
 		return 0.0
 	}

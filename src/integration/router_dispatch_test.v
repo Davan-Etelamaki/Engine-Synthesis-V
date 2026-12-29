@@ -294,6 +294,7 @@ fn test_loopback_exact_port_pinning_csrf_and_api_events_sse() {
 	mut h_sc := srv_http.new_handler(mut cs, mut pt, srv_http.ServerOptions{
 		host:        '127.0.0.1:8889'
 		scoped_auth: sc_store
+		dry_run:     true
 	})
 	defer { h_sc.close_resources() }
 	mut rd_hdr := http.new_header()

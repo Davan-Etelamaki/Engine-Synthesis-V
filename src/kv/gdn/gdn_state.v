@@ -808,52 +808,85 @@ pub fn (mut c GdnMilestoneCache) free_slabs() {
 	c.slab_id_to_idx = map[int]int{}
 }
 
+fn ensure_slab_backing(mut s GdnMilestoneSlab, gdn_bytes u64, ple_bytes u64) bool {
+	if s.gdn_ptr != unsafe { nil } && s.gdn_bytes != gdn_bytes {
+		eprintln('[gdn_state] WARN: ensure_slab_backing gdn_bytes mismatch on live slab id=${s.id}: have=${s.gdn_bytes} want=${gdn_bytes}')
+		return false
+	}
+	if s.ple_ptr != unsafe { nil } && s.ple_bytes != ple_bytes {
+		eprintln('[gdn_state] WARN: ensure_slab_backing ple_bytes mismatch on live slab id=${s.id}: have=${s.ple_bytes} want=${ple_bytes}')
+		return false
+	}
+	need_gdn := gdn_bytes > 0 && s.gdn_ptr == unsafe { nil }
+	need_ple := ple_bytes > 0 && s.ple_ptr == unsafe { nil }
+	mut alloc_need := u64(0)
+	if need_gdn {
+		alloc_need = gdn_bytes
+	}
+	if need_ple {
+		if ple_bytes > max_u64 - alloc_need {
+			eprintln('[gdn_state] WARN: ensure_slab_backing size overflow gdn=${gdn_bytes} ple=${ple_bytes}')
+			return false
+		}
+		alloc_need += ple_bytes
+	}
+	if alloc_need == 0 {
+		return true
+	}
+	sys.guard_host_ram_alloc(alloc_need, 'gdn.alloc_slot') or {
+		eprintln('[gdn_state] WARN: ensure_slab_backing denied bytes=${alloc_need}: ${err}')
+		return false
+	}
+	mut gp := s.gdn_ptr
+	mut allocated_gp := false
+	if need_gdn {
+		gp = unsafe { sys.c_malloc(gdn_bytes) }
+		if gp == unsafe { nil } {
+			eprintln('[gdn_state] WARN: sys.c_malloc failed for gdn_bytes=${gdn_bytes}')
+			return false
+		}
+		unsafe { sys.c_memset(gp, 0, gdn_bytes) }
+		allocated_gp = true
+	}
+	mut pp := s.ple_ptr
+	if need_ple {
+		pp = unsafe { sys.c_malloc(ple_bytes) }
+		if pp == unsafe { nil } {
+			eprintln('[gdn_state] WARN: sys.c_malloc failed for ple_bytes=${ple_bytes}')
+			if allocated_gp {
+				unsafe { sys.c_free(gp) }
+			}
+			return false
+		}
+		unsafe { sys.c_memset(pp, 0, ple_bytes) }
+	}
+	s.gdn_ptr = gp
+	s.gdn_bytes = gdn_bytes
+	s.ple_ptr = pp
+	s.ple_bytes = ple_bytes
+	return true
+}
+
 pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, ple_bytes u64) {
-	n := if max_slots > 0 { max_slots } else { 16 }
+	n := if max_slots > 0 { max_slots } else { 0 }
+	if gdn_bytes > max_u64 - ple_bytes {
+		eprintln('[gdn_state] WARN: configure_slabs size overflow gdn_bytes=${gdn_bytes} ple_bytes=${ple_bytes}; keeping existing slabs')
+		return
+	}
+	per_slot_bytes := gdn_bytes + ple_bytes
+	if n > 0 && per_slot_bytes > 0 {
+		sys.guard_host_ram_alloc(per_slot_bytes, 'gdn.configure_slabs') or {
+			eprintln('[gdn_state] WARN: configure_slabs rejected per_slot_bytes=${per_slot_bytes}: ${err}; keeping existing slabs')
+			return
+		}
+	}
 	mut slabs := []&GdnMilestoneSlab{cap: n}
-	for i := 0; i < n; i++ {
-		mut gp := unsafe { nil }
-		mut pp := unsafe { nil }
-		if gdn_bytes > 0 {
-			gp = unsafe { sys.c_malloc(gdn_bytes) }
-			if gp == unsafe { nil } {
-				eprintln('[gdn_state] FATAL: sys.c_malloc failed for gdn_bytes=${gdn_bytes} at slab ${i}')
-				for mut prev in slabs {
-					if prev.gdn_ptr != unsafe { nil } {
-						unsafe { sys.c_free(prev.gdn_ptr) }
-					}
-					if prev.ple_ptr != unsafe { nil } {
-						unsafe { sys.c_free(prev.ple_ptr) }
-					}
-				}
-				return
-			}
-			unsafe { sys.c_memset(gp, 0, gdn_bytes) }
-		}
-		if ple_bytes > 0 {
-			pp = unsafe { sys.c_malloc(ple_bytes) }
-			if pp == unsafe { nil } {
-				eprintln('[gdn_state] FATAL: sys.c_malloc failed for ple_bytes=${ple_bytes} at slab ${i}')
-				if gp != unsafe { nil } {
-					unsafe { sys.c_free(gp) }
-				}
-				for mut prev in slabs {
-					if prev.gdn_ptr != unsafe { nil } {
-						unsafe { sys.c_free(prev.gdn_ptr) }
-					}
-					if prev.ple_ptr != unsafe { nil } {
-						unsafe { sys.c_free(prev.ple_ptr) }
-					}
-				}
-				return
-			}
-			unsafe { sys.c_memset(pp, 0, ple_bytes) }
-		}
+	for _ in 0 .. n {
 		slabs << &GdnMilestoneSlab{
 			id:        -1
-			gdn_ptr:   gp
+			gdn_ptr:   unsafe { nil }
 			gdn_bytes: gdn_bytes
-			ple_ptr:   pp
+			ple_ptr:   unsafe { nil }
 			ple_bytes: ple_bytes
 			in_use:    false
 		}
@@ -866,13 +899,56 @@ pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, p
 	c.slab_id_to_idx = map[int]int{}
 }
 
+// evict_unpinned_slabs_for_pressure frees heap backing for all unpinned slabs
+// (pin_count == 0), clears their slab_id_to_idx entries, leaves pinned slabs
+// and spilled disk_tier entries intact, and returns (freed_slots, freed_bytes, evicted_ids).
+pub fn (mut c GdnMilestoneCache) evict_unpinned_slabs_for_pressure() (int, u64, []int) {
+	mut freed_slots := 0
+	mut freed_bytes := u64(0)
+	mut evicted_ids := []int{}
+	for mut s in c.slabs {
+		if s.pin_count > 0 {
+			continue
+		}
+		had_backing := s.gdn_ptr != unsafe { nil } || s.ple_ptr != unsafe { nil }
+		was_active := s.in_use || s.id >= 0
+		if !had_backing && !was_active {
+			continue
+		}
+		if s.id >= 0 {
+			evicted_ids << s.id
+			c.slab_id_to_idx.delete(s.id)
+		}
+		mut slot_freed := u64(0)
+		if s.gdn_ptr != unsafe { nil } {
+			unsafe { sys.c_free(s.gdn_ptr) }
+			s.gdn_ptr = unsafe { nil }
+			slot_freed += s.gdn_bytes
+		}
+		if s.ple_ptr != unsafe { nil } {
+			unsafe { sys.c_free(s.ple_ptr) }
+			s.ple_ptr = unsafe { nil }
+			slot_freed += s.ple_bytes
+		}
+		s.in_use = false
+		s.pin_count = 0
+		s.id = -1
+		s.seq_len = 0
+		s.slot_id_hist = []i64{}
+		s.photon_coarse_len = 0
+		s.chained_hash = 0
+		freed_slots++
+		freed_bytes += slot_freed
+	}
+	return freed_slots, freed_bytes, evicted_ids
+}
+
 pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64, photon_len int) ?&GdnMilestoneSlab {
-	if ckpt_id < 0 {
+	if ckpt_id < 0 || c.slab_max_slots <= 0 {
 		return none
 	}
 	if c.slabs.len == 0 {
-		slots := if c.slab_max_slots > 0 { c.slab_max_slots } else { 16 }
-		c.configure_slabs(slots, c.slab_gdn_bytes, c.slab_ple_bytes)
+		c.configure_slabs(c.slab_max_slots, c.slab_gdn_bytes, c.slab_ple_bytes)
 	}
 	if c.slabs.len == 0 {
 		return none
@@ -893,6 +969,7 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 		}
 	}
 	c.last_evicted_ckpt = -1
+	mut evicted_victim_idx := -1
 	if target_idx < 0 {
 		// Evict least-recently-used unpinned slab via canonical 3-pool evict-then-pin planner
 		// so pinned live pointers (and active floor when >1 slab exists) are never clobbered.
@@ -943,17 +1020,21 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 			return none
 		}
 		lru_idx := pool_plan.evict_slots[pool_plan.evict_slots.len - 1]
-		if c.slabs[lru_idx].id >= 0 {
-			evicted_id := c.slabs[lru_idx].id
-			c.spill_slab_to_disk(c.slabs[lru_idx]) or {
-				eprintln('[gdn_state] WARN: spill_slab_to_disk failed for ckpt_id=${evicted_id}: ${err.msg()}')
-			}
-			c.last_evicted_ckpt = evicted_id
-			c.slab_id_to_idx.delete(evicted_id)
-		}
 		target_idx = lru_idx
+		evicted_victim_idx = lru_idx
 	}
 	mut slab := c.slabs[target_idx]
+	if !ensure_slab_backing(mut slab, c.slab_gdn_bytes, c.slab_ple_bytes) {
+		return none
+	}
+	if evicted_victim_idx >= 0 && slab.id >= 0 {
+		evicted_id := slab.id
+		c.spill_slab_to_disk(slab) or {
+			eprintln('[gdn_state] WARN: spill_slab_to_disk failed for ckpt_id=${evicted_id}: ${err.msg()}')
+		}
+		c.last_evicted_ckpt = evicted_id
+		c.slab_id_to_idx.delete(evicted_id)
+	}
 	slab.id = ckpt_id
 	slab.seq_len = seq_len
 	slab.slot_id_hist = hist.clone()

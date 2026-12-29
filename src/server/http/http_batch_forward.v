@@ -224,6 +224,10 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 					use_cuda_graph: false
 					dflash_active:  cfg.draft_mode == 'dflash'
 				})!
+				if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+					mut gh := metrics_ptr.gpu_health
+					gh.record_activity()
+				}
 				fwd_state.mu.@lock()
 				for b := 0; b < bsz_p; b++ {
 					inp := inputs[b]
@@ -540,6 +544,10 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 			dflash_active:       cfg.draft_mode == 'dflash'
 				&& (min_draft > 0 || (cfg.batch_spec_enabled && bsz <= contracts.dflash_max_batch))
 		})!
+		if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+			mut gh := metrics_ptr.gpu_health
+			gh.record_activity()
+		}
 		if res.graph_replayed {
 			kernel_watchdog.record_graph_hit()
 		} else if !is_dry {
@@ -932,6 +940,10 @@ pub fn build_batch_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref schedu
 				use_cuda_graph: false
 				dflash_active:  cfg.draft_mode == 'dflash'
 			})!
+			if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+				mut gh := metrics_ptr.gpu_health
+				gh.record_activity()
+			}
 			if mdl.active_arch.family != .nemochonk && cfg.mtp_draft_tokens > 0 && !is_dry {
 				if !dinp.skip_mtp {
 					mdl.prefill_mtp_kv(dinp.gdn_slot, d_ingest, dpos, dbt, dff_start, is_dry)!

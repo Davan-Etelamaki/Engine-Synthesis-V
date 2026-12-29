@@ -12,8 +12,8 @@ module admin
 // sha256(web/admin/css/studio-core.css): cca61df5207fa7176ddb97c853ca562147c44a8f96ab57827603c7d60694314e
 // sha256(web/admin/css/studio-pro-overlays.css): cadaa02d574ec5dd1e5f0ad531a491bcc4d93cda526999edc4869eed84cabdb9
 // sha256(web/admin/css/tokens-core.css): 3f6e4e2d058f0e9de54cedb0622167b9ccb5e439a7028ba1c3d5bcaf96de5b7f
-// sha256(web/admin/js/core/api-sse.js): 7b982702e550baa4aec24b4ec2aa8ade332b6a0d3966387db13c0647fd4135bf
-// sha256(web/admin/js/core/boot.js): 418af3db0fe74d7b0f3705624ea55b8fd58373a5db9226c823b6da37be77b425
+// sha256(web/admin/js/core/api-sse.js): 0c808b35ed004253e62fb9f8841b129ea73aa0dae45112745fc5b573af0a5ae5
+// sha256(web/admin/js/core/boot.js): 3890149cbce5c8caacfddb2a657b0d123534b2bcdb9bd608ab445c99ce304268
 // sha256(web/admin/js/store/state.js): 44465e531c032a71debe8e2b673247fb4eabbc8660ec00b9d0e452ee49c8bc62
 // sha256(web/admin/js/studio/agent/agent-auto-edit.js): 2666a10a951fe1296ab45477d6c56722f765aaf0cceef0c4fe95fdade7303c12
 // sha256(web/admin/js/studio/agent/agent-skills.js): a8f58536b9af1e4e38025d2ab41b5007fb7c6d2ab00cbe1dc160ee08ff42a7bd
@@ -22,7 +22,7 @@ module admin
 // sha256(web/admin/js/studio/core/canvas-tools.js): ecf40a593cca5eef145ee2c82fb37fb5cbb7cc507341eaba9dddefbda234ac89
 // sha256(web/admin/js/studio/core/controlnet.js): cb980bce45cb2fd20d9708a5416a50272b929a39d39220b83c0e1943e48bfa00
 // sha256(web/admin/js/studio/core/core.js): a29f77db17b33caf60ec74aed8d58bf1a776826a3b2d46319d8f441638eb279a
-// sha256(web/admin/js/studio/core/payload-history.js): cd931e6f4b487a279e485d83fdc0b109bfdd24aa2b38d953b50ac166635788bc
+// sha256(web/admin/js/studio/core/payload-history.js): 537e6ed1e3ac2a023e217ef490eb8834388be50254981de31e1e6265cd99350d
 // sha256(web/admin/js/studio/core/png-info.js): 755d57998dd06af77ae3479612f9257e0783970b00c9425889630e414f5708bf
 // sha256(web/admin/js/studio/edit/layers-compose.js): 45054bcdfac36460d17171039f65ca2a9e91f00ef57255b0fd4d7049e0c8ada2
 // sha256(web/admin/js/studio/edit/layers-exec.js): 4a5a8ac42ab4f694a53aba9477d1c60ea584c832338d5ebaec0b2ccde53be5f3
@@ -39,7 +39,7 @@ module admin
 // sha256(web/admin/js/tabs/chat-attachments.js): db3759822f2275db7e4d5808ec573b4b2b0066791d719a626606e41d2dddb368
 // sha256(web/admin/js/tabs/chat-markdown.js): b045719b21a984d35cd8681cd1ce09155c02809a708ef8074ec712f3dcad07c7
 // sha256(web/admin/js/tabs/chat.js): 34653974563fd25566ef47b110d1c35c6f0a4e946cde2f6900ab4c650b63f9e8
-// sha256(web/admin/js/tabs/metrics-telemetry.js): 5f1e375102c7493f7321209c11479af7f4499b3102a1e849086e6bd5c738b5ea
+// sha256(web/admin/js/tabs/metrics-telemetry.js): 39f50ec60c9380a16e623573e5ea2f08908dfe57962f2af61b709d3cf9c1b213
 // sha256(web/admin/js/tabs/overview.js): 083947ef365977fb838936c51a8549aed8ac84274a33107cdfcd11fff5008477
 // sha256(web/admin/js/tabs/settings-knobs.js): af266952b6cd7ff02fd34a8d4874b7111dc1555d5c93f9e4e7f4b34c6927e19b
 // sha256(web/admin/js/tabs/trace-treemap.js): d75d681e82a501c49c5d878ee8ff6ebd7c63331e76122e0f1c16e1c6427feb64

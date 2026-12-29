@@ -7,6 +7,7 @@ import math
 import sys
 
 pub const host_kv_slab_bytes = u64(2 * 1024 * 1024)
+pub const host_kv_default_max_bytes = u64(256 * 1024 * 1024)
 pub const elastic_vmm_slab_bytes = u64(2 * 1024 * 1024)
 const elastic_vmm_synthetic_zero_handle = u64(0x7a65726f50616765)
 
@@ -248,20 +249,23 @@ pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostK
 	}
 }
 
+pub fn (p &HostKvStreamPool) effective_max_host_bytes() u64 {
+	return if p.max_host_bytes > 0 { p.max_host_bytes } else { host_kv_default_max_bytes }
+}
+
 fn (mut p HostKvStreamPool) alloc_slab(min_size u64) !int {
 	alloc_sz := if min_size > p.slab_bytes {
 		((min_size + p.slab_bytes - 1) / p.slab_bytes) * p.slab_bytes
 	} else {
 		p.slab_bytes
 	}
-	if p.max_host_bytes > 0 {
-		mut current_reserved := u64(0)
-		for s in p.slabs {
-			current_reserved += u64(s.size)
-		}
-		if current_reserved + u64(alloc_sz) > p.max_host_bytes {
-			return error('HostKvStreamPool host RAM budget exceeded (${current_reserved + u64(alloc_sz)} > ${p.max_host_bytes})')
-		}
+	eff_max_bytes := p.effective_max_host_bytes()
+	mut current_reserved := u64(0)
+	for s in p.slabs {
+		current_reserved += u64(s.size)
+	}
+	if current_reserved + u64(alloc_sz) > eff_max_bytes {
+		return error('HostKvStreamPool host RAM budget exceeded (${current_reserved + u64(alloc_sz)} > ${eff_max_bytes})')
 	}
 	mut ptr := unsafe { nil }
 	mut dev_ptr := unsafe { nil }
@@ -580,7 +584,8 @@ pub fn (p &HostKvStreamPool) has_page(seq_id u64, page_idx int) bool {
 // Faster SSDs (threshold near 1.0) trigger proactive spilling earlier (75% of
 // budget), while slow SSDs (threshold near 4/3) wait until 100% of budget.
 pub fn (p &HostKvStreamPool) should_spill_to_disk(extra_bytes u64) bool {
-	if p.max_host_bytes == 0 {
+	eff_max_bytes := p.effective_max_host_bytes()
+	if eff_max_bytes == 0 {
 		return false
 	}
 	max_thresh := 1.0 + 1.0 / 3.0
@@ -590,13 +595,128 @@ pub fn (p &HostKvStreamPool) should_spill_to_disk(extra_bytes u64) bool {
 	} else if thresh > max_thresh {
 		thresh = max_thresh
 	}
-	trigger_bytes := u64(f64(p.max_host_bytes) * (thresh / max_thresh))
+	trigger_bytes := u64(f64(eff_max_bytes) * (thresh / max_thresh))
 	effective_bytes := p.used_host_bytes + extra_bytes
 	return effective_bytes > 0 && effective_bytes >= trigger_bytes
 }
 
 pub fn (mut p HostKvStreamPool) touch_hot_slot(seq_id u64, page_idx int) (bool, ?u64) {
 	return p.hot_tracker.touch(host_kv_page_key(seq_id, page_idx))
+}
+
+// reclaim_empty_slabs unmaps/frees fully unused slabs back to the OS, remaps
+// surviving page and free-extent slab indices, and returns (freed_slabs, freed_bytes).
+pub fn (mut p HostKvStreamPool) reclaim_empty_slabs() (int, u64) {
+	if p.slabs.len == 0 || p.extent_alloc.stats().active_reserves > 0 {
+		return 0, 0
+	}
+	mut occupied := []bool{len: p.slabs.len}
+	for _, entry in p.pages {
+		if entry.slab_idx >= 0 && entry.slab_idx < occupied.len {
+			occupied[entry.slab_idx] = true
+		}
+	}
+	mut old_to_new := []int{len: p.slabs.len, init: -1}
+	mut kept_slabs := []HostSlab{cap: p.slabs.len}
+	mut freed_slabs := 0
+	mut freed_bytes := u64(0)
+	for i, mut s in p.slabs {
+		if occupied[i] {
+			old_to_new[i] = kept_slabs.len
+			kept_slabs << s
+			continue
+		}
+		if s.base != unsafe { nil } {
+			if s.cuda_mapped {
+				rc := cuda.host_free_mapped(s.base)
+				if rc != 0 {
+					eprintln('host_kv_stream: host_free_mapped failed during reclaim (keeping slab ${i}): rc=${rc}')
+					old_to_new[i] = kept_slabs.len
+					kept_slabs << s
+					continue
+				}
+			} else {
+				sys.c_free(s.base)
+			}
+			s.base = unsafe { nil }
+			s.dev_ptr = unsafe { nil }
+			freed_bytes += s.size
+		}
+		freed_slabs++
+	}
+	if freed_slabs == 0 {
+		return 0, 0
+	}
+	mut remapped_pages := map[u64]HostPageEntry{}
+	for k, entry in p.pages {
+		if entry.slab_idx >= 0 && entry.slab_idx < old_to_new.len {
+			new_idx := old_to_new[entry.slab_idx]
+			if new_idx >= 0 {
+				remapped_pages[k] = HostPageEntry{
+					seq_id:       entry.seq_id
+					page_idx:     entry.page_idx
+					slab_idx:     new_idx
+					offset:       entry.offset
+					length:       entry.length
+					phash:        entry.phash
+					last_access:  entry.last_access
+					access_count: entry.access_count
+					gdsf_base_l:  entry.gdsf_base_l
+				}
+			}
+		}
+	}
+	old_spans := p.extent_alloc.list_free_extents_by_offset()
+	prev_may_write := p.extent_alloc.may_write
+	p.extent_alloc.reset()
+	for sp in old_spans {
+		if sp.slab_idx >= 0 && sp.slab_idx < old_to_new.len {
+			new_idx := old_to_new[sp.slab_idx]
+			if new_idx >= 0 {
+				_ = p.extent_alloc.free_extent(new_idx, sp.offset, sp.size) or {
+					eprintln('host_kv_stream: extent remap failed slab=${new_idx} off=${sp.offset} sz=${sp.size}: ${err}')
+					ExtentSpan{}
+				}
+			}
+		}
+	}
+	if !prev_may_write {
+		p.extent_alloc.latch_write_error()
+	}
+	p.slabs = kept_slabs
+	p.pages = remapped_pages
+	p.sync_free_slots_from_extent_alloc()
+	return freed_slabs, freed_bytes
+}
+
+// evict_for_pressure_with_hook evicts lowest-GDSF unpinned pages until
+// target_free_bytes of page payload have been reclaimed or the pool is empty,
+// invoking on_evict(seq_id, page_idx) for each evicted page, then reclaims any
+// fully empty slabs back to the OS. Returns (evicted_pages, reclaimed_bytes)
+// without double-counting evicted page bytes against freed slab bytes.
+pub fn (mut p HostKvStreamPool) evict_for_pressure_with_hook(target_free_bytes u64, on_evict fn (u64, int)) (int, u64) {
+	mut evicted_pages := 0
+	mut reclaimed_page_bytes := u64(0)
+	for reclaimed_page_bytes < target_free_bytes && p.pages.len > 0 {
+		seq_id, page_idx := p.peek_lowest_gdsf() or { break }
+		entry := p.pages[host_kv_page_key(seq_id, page_idx)] or { break }
+		if ev_seq, ev_pi := p.evict_lowest_gdsf() {
+			if voidptr(on_evict) != unsafe { nil } {
+				on_evict(ev_seq, ev_pi)
+			}
+			evicted_pages++
+			reclaimed_page_bytes += u64(entry.length)
+		} else {
+			break
+		}
+	}
+	_, reclaimed_slab_bytes := p.reclaim_empty_slabs()
+	reclaimed_bytes := if reclaimed_slab_bytes > reclaimed_page_bytes {
+		reclaimed_slab_bytes
+	} else {
+		reclaimed_page_bytes
+	}
+	return evicted_pages, reclaimed_bytes
 }
 
 pub fn (mut p HostKvStreamPool) free_all() {
@@ -725,6 +845,17 @@ pub fn (mut p HostChatsPool) remove_chat(chat_id string) bool {
 		p.used_bytes = 0
 	}
 	return true
+}
+
+pub fn (mut p HostChatsPool) clear_for_pressure() (int, u64) {
+	cleared := p.chats.len
+	freed_bytes := p.used_bytes
+	p.chats = map[string]ChatStateSnapshot{}
+	p.used_bytes = 0
+	if cleared > 0 {
+		p.evictions += u64(cleared)
+	}
+	return cleared, freed_bytes
 }
 
 pub fn (p &HostChatsPool) len() int {

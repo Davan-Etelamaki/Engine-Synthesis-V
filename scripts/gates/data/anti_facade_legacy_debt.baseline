@@ -16,7 +16,6 @@ CHECK 11|CpuKvRuntime.sgf_offloaded
 CHECK 11|CpuKvRuntime.sgf_rehydrated
 CHECK 11|CpuKvRuntime.sgf_rerotated
 CHECK 11|CpuKvRuntime.sgf_stored
-CHECK 11|DeferredDoneCopyQueue.bytes_copied
 CHECK 11|DeviceArena.dynamic_gdn_off
 CHECK 11|DeviceArena.dynamic_has_gdn
 CHECK 11|DeviceArena.dynamic_kv_off

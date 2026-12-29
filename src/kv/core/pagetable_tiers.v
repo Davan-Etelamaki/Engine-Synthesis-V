@@ -335,6 +335,18 @@ fn (mut pt PageTable) evict_one_host_kv_page(defer_disk_demote bool) bool {
 	return false
 }
 
+// evict_host_kv_for_pressure delegates pressure eviction to the canonical
+// HostKvStreamPool helper so ram_pages and on_evict_offloaded hooks stay
+// synchronized with evicted host entries.
+pub fn (mut pt PageTable) evict_host_kv_for_pressure(target_free_bytes u64) (int, u64) {
+	return pt.host_kv_pool.evict_for_pressure_with_hook(target_free_bytes, fn [mut pt] (ev_seq u64, ev_pi int) {
+		if ev_pi == 0 && ev_seq in pt.ram_pages {
+			pt.ram_delete_page(ev_seq)
+			pt.notify_offloaded_evicted(ev_seq)
+		}
+	})
+}
+
 pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 	if phys_id < 0 || phys_id >= pt.pages.len || pt.pages[phys_id].state == .free_page {
 		return error('cannot demote invalid or free page ${phys_id}')

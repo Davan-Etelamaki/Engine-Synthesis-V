@@ -507,6 +507,17 @@ fn test_pagetable_reset_invokes_on_free_page_and_clears_all_pools() {
 	assert pt.host_chats_pool.max_bytes == orig_chats_max
 }
 
+fn test_pagetable_close_pools_clears_host_chats_pool() {
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_chats(2)
+	pt.host_chats_pool.put_chat('chat-close', [u8(1), 2, 3], [u8(4)]) or { panic(err) }
+	assert pt.host_chats_pool.chats.len == 1
+	assert pt.host_chats_pool.used_bytes == 4
+	pt.close_pools()
+	assert pt.host_chats_pool.chats.len == 0
+	assert pt.host_chats_pool.used_bytes == 0
+}
+
 fn test_radix_tree_set_cache_salt_unpins_tier_pt_pages() {
 	mut pt := new_page_table(4, 4, false, false)
 	p0 := pt.alloc_page(false) or { panic(err) }
@@ -637,4 +648,28 @@ fn test_user_branch_nodes_for_pages_spares_primary_and_compacted() {
 	assert ev == [102]
 	assert rt.nodes[ub_leaf].alive
 	assert !rt.nodes[norm_leaf].alive
+}
+
+fn test_evict_host_kv_for_pressure_syncs_ram_pages() {
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_kv(64, 4)
+	defer {
+		pt.close_pools()
+	}
+	mut evicted_hits := [0]
+	mut evicted_last := [u64(0)]
+	pt.on_evict_offloaded = fn [mut evicted_hits, mut evicted_last] (ph u64) {
+		evicted_hits[0]++
+		evicted_last[0] = ph
+	}
+	ph1 := u64(0x112233)
+	ph2 := u64(0x445566)
+	payload := []u8{len: 1536 * 1024, init: u8(0x5a)}
+	pt.store_offloaded_prefix_page(ph1, payload) or { panic(err) }
+	pt.store_offloaded_prefix_page(ph2, payload) or { panic(err) }
+	assert ph1 in pt.ram_pages && ph2 in pt.ram_pages
+	ev_n, ev_bytes := pt.evict_host_kv_for_pressure(u64(1024 * 1024))
+	assert ev_n == 1 && ev_bytes >= u64(payload.len)
+	assert pt.ram_pages.len == 1
+	assert evicted_hits[0] == 1 && (evicted_last[0] == ph1 || evicted_last[0] == ph2)
 }

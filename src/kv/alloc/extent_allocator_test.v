@@ -172,3 +172,133 @@ fn test_host_kv_stream_pool_free_all_resets_hot_tracker() {
 	assert pool.hot_tracker.resident_count() == 0
 	assert !pool.hot_tracker.is_resident(host_kv_page_key(1, 0))
 }
+
+fn test_host_kv_stream_pool_evict_reclaim_and_chats_clear_for_pressure() {
+	mut pool := new_host_kv_stream_pool(8, 16)
+	defer {
+		pool.free_all()
+	}
+	// Allocate two distinct slabs using 1.5 MiB pages (cannot share one 2 MiB slab).
+	p_a := []u8{len: 1536 * 1024, init: u8(0x11)}
+	p_b := []u8{len: 1536 * 1024, init: u8(0x22)}
+	pool.put_page(1, 0, p_a) or { panic(err) }
+	pool.put_page(2, 0, p_b) or { panic(err) }
+	// Promote page (1, 0) so page (2, 0) has lower GDSF priority and is evicted first.
+	_ = pool.promote_page_gdsf(1, 0)
+	assert pool.slabs.len == 2
+
+	ev1, freed1 := pool.evict_for_pressure_with_hook(u64(1024 * 1024), fn (_ u64, _ int) {})
+	assert ev1 == 1
+	assert freed1 == host_kv_slab_bytes
+	assert pool.slabs.len == 1
+	assert pool.has_page(1, 0)
+	assert !pool.has_page(2, 0)
+	kept := pool.get_page(1, 0) or { panic(err) }
+	assert kept.len == p_a.len && kept[0] == u8(0x11)
+
+	// Reclaim directly with an occupied slab frees nothing.
+	rs0, rb0 := pool.reclaim_empty_slabs()
+	assert rs0 == 0 && rb0 == 0
+
+	// Remove remaining page and verify reclaim_empty_slabs returns the 2 MiB slab.
+	assert pool.remove_page(1, 0)
+	rs1, rb1 := pool.reclaim_empty_slabs()
+	assert rs1 == 1 && rb1 == host_kv_slab_bytes
+	assert pool.slabs.len == 0
+	assert pool.extent_alloc.stats().free_extents == 0
+
+	// Verify HostChatsPool.clear_for_pressure clears all entries and used_bytes.
+	mut chats := new_host_chats_pool(4)
+	chats.put_chat('c1', []u8{len: 128, init: 1}, []u8{len: 64, init: 2}) or { panic(err) }
+	chats.put_chat('c2', []u8{len: 256, init: 3}, []u8{}) or { panic(err) }
+	cleared, freed_chat_bytes := chats.clear_for_pressure()
+	assert cleared == 2
+	assert freed_chat_bytes == u64(448)
+	assert chats.len() == 0
+	assert chats.used_bytes == 0
+	assert chats.evictions == 2
+	c_again, b_again := chats.clear_for_pressure()
+	assert c_again == 0 && b_again == 0
+}
+
+fn test_host_kv_reclaim_empty_slabs_3_slab_remap_may_write_and_hook() {
+	// Zero max_host_mb uses canonical effective_max_host_bytes() in both alloc and spill checks.
+	mut zero_pool := new_host_kv_stream_pool(4, 0)
+	assert zero_pool.effective_max_host_bytes() == host_kv_default_max_bytes
+	assert zero_pool.should_spill_to_disk(host_kv_default_max_bytes)
+
+	mut pool := new_host_kv_stream_pool(8, 16)
+	defer {
+		pool.free_all()
+	}
+	// Allocate 3 distinct slabs (tails < 256 KiB so each slab holds its exact pages).
+	p_live := []u8{len: 1600 * 1024, init: u8(0x33)}
+	p_gap := []u8{len: 256 * 1024, init: u8(0x44)}
+	p_mid := []u8{len: 1920 * 1024, init: u8(0x55)}
+	// Slab 0: p_gap (256 KiB) + p_live (1600 KiB) = 1856 KiB used (192 KiB tail).
+	pool.put_page(10, 0, p_gap) or { panic(err) }
+	pool.put_page(10, 1, p_live) or { panic(err) }
+	// Slab 1: p_mid (1920 KiB) = 1920 KiB used (128 KiB tail; evicted to leave middle empty).
+	pool.put_page(20, 0, p_mid) or { panic(err) }
+	// Slab 2: p_gap (256 KiB) + p_live (1600 KiB) = 1856 KiB used (192 KiB tail).
+	pool.put_page(30, 0, p_gap) or { panic(err) }
+	pool.put_page(30, 1, p_live) or { panic(err) }
+	assert pool.slabs.len == 3
+	assert pool.pages[host_kv_page_key(10, 0)].slab_idx == 0
+	assert pool.pages[host_kv_page_key(10, 1)].slab_idx == 0
+	assert pool.pages[host_kv_page_key(20, 0)].slab_idx == 1
+	assert pool.pages[host_kv_page_key(30, 0)].slab_idx == 2
+	assert pool.pages[host_kv_page_key(30, 1)].slab_idx == 2
+
+	assert pool.remove_page(10, 0)
+	assert pool.remove_page(30, 0)
+	assert pool.remove_page(20, 0)
+	// Latch write error BEFORE reclaim; must remain latched after slab compaction!
+	pool.extent_alloc.latch_write_error()
+	assert !pool.extent_alloc.may_write
+
+	rs, rb := pool.reclaim_empty_slabs()
+	assert rs == 1 && rb == host_kv_slab_bytes
+	assert pool.slabs.len == 2
+	assert !pool.extent_alloc.may_write
+
+	// Surviving pages on original slab 0 and slab 2 (now slab 1) read back identically.
+	got0 := pool.get_page(10, 1) or { panic(err) }
+	got2 := pool.get_page(30, 1) or { panic(err) }
+	assert got0.len == p_live.len && got0[0] == u8(0x33)
+	assert got2.len == p_live.len && got2[0] == u8(0x33)
+	assert pool.pages[host_kv_page_key(10, 1)].slab_idx == 0
+	assert pool.pages[host_kv_page_key(30, 1)].slab_idx == 1
+
+	// Surviving free extents remapped cleanly to slab indices 0 and 1 (middle slab dropped).
+	spans := pool.extent_alloc.list_free_extents_by_offset()
+	mut found_s0 := false
+	mut found_s1 := false
+	for sp in spans {
+		assert sp.slab_idx == 0 || sp.slab_idx == 1
+		if sp.slab_idx == 0 && sp.size == u64(p_gap.len) {
+			found_s0 = true
+		}
+		if sp.slab_idx == 1 && sp.size == u64(p_gap.len) {
+			found_s1 = true
+		}
+	}
+	assert found_s0 && found_s1
+
+	// Verify evict_for_pressure_with_hook invokes on_evict for each evicted page.
+	mut rec := &PressureHookRec{}
+	ev_n, ev_b := pool.evict_for_pressure_with_hook(u64(1024 * 1024), fn [mut rec] (seq_id u64, _ int) {
+		rec.seqs << seq_id
+	})
+	assert ev_n == 1
+	assert ev_b == host_kv_slab_bytes
+	assert rec.seqs.len == 1
+	assert rec.seqs[0] == u64(10) || rec.seqs[0] == u64(30)
+	assert !pool.extent_alloc.may_write
+}
+
+@[heap]
+struct PressureHookRec {
+mut:
+	seqs []u64
+}

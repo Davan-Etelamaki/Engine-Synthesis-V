@@ -6,6 +6,37 @@ import model.adapters
 import model.qwen4
 import sync
 
+pub const draft_window_prefix_lru_cap = 64
+
+pub enum DraftWindowRestoreMissReason {
+	none
+	disabled
+	invalid_args
+	unaligned_prefix
+	missing_snapshot
+	page_size_mismatch
+	missing_page_prefix
+	prefix_hash_mismatch
+	invalid_shape
+	context_failed
+	max_pos_too_small
+	stamp_mismatch
+	pool_restore_failed
+	verify_failed
+}
+
+pub fn (r DraftWindowRestoreMissReason) is_expected_cold_miss() bool {
+	return r in [.missing_snapshot, .missing_page_prefix]
+}
+
+pub struct DraftWindowRestoreResult {
+pub:
+	ok          bool
+	reason      DraftWindowRestoreMissReason
+	from_prefix bool
+	detail      string
+}
+
 pub struct DraftWindowSnapshot {
 pub:
 	snap        DraftWindowRingSlot
@@ -13,6 +44,10 @@ pub:
 	prefix_len  int
 	page_size   int
 	page_hashes map[int]u64
+}
+
+fn draft_prefix_lru_key(prefix_hash u64, prefix_len int, page_size int) string {
+	return '${prefix_hash:016x}:${prefix_len}:${page_size}'
 }
 
 fn draft_page_size_normalized(page_size int) int {
@@ -65,6 +100,9 @@ pub mut:
 	enabled          bool
 	cuda_enabled     bool
 	snapshots        map[int]DraftWindowSnapshot
+	prefix_snapshots map[string]DraftWindowSnapshot
+	prefix_lru_order []string
+	prefix_lru_cap   int = draft_window_prefix_lru_cap
 	windows          map[int][]f32
 	taps             u64
 	tap_depth        int
@@ -80,6 +118,7 @@ pub mut:
 	tap_seq_next     u64
 	tap_unresolved   []bool
 	tap_dropped      u64
+	cold_misses      u64
 	capture_failures u64
 	restore_failures u64
 }
@@ -149,6 +188,66 @@ pub fn (mut d DraftWindowRuntime) close() {
 	d.tap_unresolved = []bool{}
 	d.windows.clear()
 	d.snapshots.clear()
+	d.prefix_snapshots.clear()
+	d.prefix_lru_order.clear()
+}
+
+fn (mut d DraftWindowRuntime) touch_prefix_lru_locked(key string) {
+	mut idx := -1
+	for i, k in d.prefix_lru_order {
+		if k == key {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		d.prefix_lru_order.delete(idx)
+	}
+	d.prefix_lru_order << key
+}
+
+fn (mut d DraftWindowRuntime) insert_prefix_snapshot_locked(key string, meta DraftWindowSnapshot) {
+	eff_cap := if d.prefix_lru_cap > 0 { d.prefix_lru_cap } else { draft_window_prefix_lru_cap }
+	if key !in d.prefix_snapshots {
+		for d.prefix_lru_order.len >= eff_cap {
+			oldest := d.prefix_lru_order[0]
+			d.prefix_lru_order.delete(0)
+			d.prefix_snapshots.delete(oldest)
+		}
+	}
+	d.prefix_snapshots[key] = meta
+	d.touch_prefix_lru_locked(key)
+}
+
+// evict_idle_for_pressure drops cached draft-window snapshots with no pending DMA taps
+// while keeping the runtime enabled and pinned staging buffers intact.
+pub fn (mut d DraftWindowRuntime) evict_idle_for_pressure() int {
+	d.mu.lock()
+	defer {
+		d.mu.unlock()
+	}
+	mut busy_slots := map[int]bool{}
+	for i in 0 .. d.tap_pending.len {
+		if d.tap_pending[i] && i < d.tap_slot.len && d.tap_slot[i] >= 0 {
+			busy_slots[d.tap_slot[i]] = true
+		}
+	}
+	mut evicted := 0
+	for k in d.windows.keys() {
+		if k !in busy_slots {
+			d.windows.delete(k)
+			evicted++
+		}
+	}
+	for k in d.snapshots.keys() {
+		if k !in busy_slots {
+			d.snapshots.delete(k)
+		}
+	}
+	evicted += d.prefix_snapshots.len
+	d.prefix_snapshots.clear()
+	d.prefix_lru_order.clear()
+	return evicted
 }
 
 // ensure_slot_capacity grows the lazy slot metadata arrays so dynamic slot expansion
@@ -218,13 +317,16 @@ pub fn new_draft_window_runtime_with_cuda(mdl &qwen4.Qwen4ExpModel, cfg &config.
 		head_dim:          head_dim
 	})!
 	mut rt := &DraftWindowRuntime{
-		mu:           sync.new_mutex()
-		pool:         pool
-		layout:       layout
-		enabled:      true
-		cuda_enabled: cuda_enabled
-		snapshots:    map[int]DraftWindowSnapshot{}
-		windows:      map[int][]f32{}
+		mu:               sync.new_mutex()
+		pool:             pool
+		layout:           layout
+		enabled:          true
+		cuda_enabled:     cuda_enabled
+		snapshots:        map[int]DraftWindowSnapshot{}
+		prefix_snapshots: map[string]DraftWindowSnapshot{}
+		prefix_lru_order: []string{}
+		prefix_lru_cap:   draft_window_prefix_lru_cap
+		windows:          map[int][]f32{}
 	}
 	if rt.cuda_enabled {
 		depth := 16
@@ -522,6 +624,33 @@ pub fn (mut d DraftWindowRuntime) record_hidden_tap(mdl &qwen4.Qwen4ExpModel, sl
 	}
 }
 
+fn (d &DraftWindowRuntime) snapshot_window_stamped(snap &DraftWindowRingSlot, cached_prefix int) bool {
+	if cached_prefix <= 0 || snap.ring_rows <= 0 || snap.hidden_dim <= 0
+		|| snap.written_pos.len != snap.ring_rows || snap.data.len != snap.ring_rows * snap.hidden_dim {
+		return false
+	}
+	ctx := build_fixed_window_context([cached_prefix], d.pool.draft_window) or {
+		eprintln('[draft_window] snapshot_window_stamped context failed cached_prefix=${cached_prefix}: ${err}')
+		return false
+	}
+	valid_len := ctx.window - ctx.indptr[0]
+	if valid_len <= 0 {
+		return false
+	}
+	first_pos := ctx.positions[ctx.indptr[0]]
+	if first_pos < 0 || snap.max_pos < i64(first_pos + valid_len - 1) {
+		return false
+	}
+	for i in 0 .. valid_len {
+		logical_pos := i64(first_pos + i)
+		row := int(logical_pos % i64(snap.ring_rows))
+		if row < 0 || row >= snap.ring_rows || snap.written_pos[row] != logical_pos {
+			return false
+		}
+	}
+	return true
+}
+
 // capture_for_slot snapshots the slot's live draft ring for radix-cache persistence after
 // validating the current window can be read back with exact position stamps and binding
 // the page-rounded prefix identities (page_size + per-page prefix hashes) that produced
@@ -580,13 +709,25 @@ pub fn (mut d DraftWindowRuntime) capture_for_slot(slot int, prefix_tokens []u32
 			d.snapshots.delete(evict_slot)
 		}
 	}
-	d.windows[slot] = rows
-	d.snapshots[slot] = DraftWindowSnapshot{
+	page_hashes := draft_prefix_page_hashes(prefix_tokens, ps)
+	meta := DraftWindowSnapshot{
 		snap:        snap
 		prefix_hash: draft_prefix_hash(prefix_tokens)
 		prefix_len:  prefix_tokens.len
 		page_size:   ps
-		page_hashes: draft_prefix_page_hashes(prefix_tokens, ps)
+		page_hashes: page_hashes
+	}
+	d.windows[slot] = rows
+	d.snapshots[slot] = meta
+	mut p_lens := page_hashes.keys()
+	p_lens.sort()
+	for pi := p_lens.len - 1; pi >= 0; pi-- {
+		k_len := p_lens[pi]
+		if d.snapshot_window_stamped(&snap, k_len) {
+			pk := draft_prefix_lru_key(page_hashes[k_len], k_len, ps)
+			d.insert_prefix_snapshot_locked(pk, meta)
+			break
+		}
 	}
 	return true
 }
@@ -620,69 +761,119 @@ fn (mut d DraftWindowRuntime) discard_pending_taps_for_slot(slot int) {
 	}
 }
 
-// restore_for_prefix restores a snapshotted ring on a prefix-cache hit only after the
-// snapshot's page size and page-rounded prefix hash, shape, max_pos and stamped rows are
-// validated against the live cached prefix. A snapshot captured for a longer prompt may
-// be reused for any page-rounded prefix it actually shares (Rule 33: the page-rounded
-// prefix length + hash + page size are the complete key). The live slot is not mutated
-// until every check passes; an empty or unverifiable restore returns false.
-pub fn (mut d DraftWindowRuntime) restore_for_prefix(slot int, cached_prefix int, prefix_tokens []u32, page_size int) bool {
+// restore_for_prefix_detailed restores a snapshotted ring on a prefix-cache hit using the
+// slot snapshot first (preserving corruption detection on the bound slot) and falling back
+// to the bounded (prefix_hash, prefix_len, page_size) LRU for cross-slot radix hits.
+// Expected cold/boot-restored misses increment cold_misses without noisy warnings.
+pub fn (mut d DraftWindowRuntime) restore_for_prefix_detailed(slot int, cached_prefix int, prefix_tokens []u32, page_size int) DraftWindowRestoreResult {
 	d.mu.lock()
 	defer {
 		d.mu.unlock()
 	}
 	ps := draft_page_size_normalized(page_size)
-	if !d.enabled || slot < 0 || slot >= d.pool.slots.len || cached_prefix <= 0
-		|| prefix_tokens.len < cached_prefix {
+	if !d.enabled {
 		d.restore_failures++
-		return false
+		return DraftWindowRestoreResult{
+			reason: .disabled
+			detail: 'draft window runtime disabled'
+		}
+	}
+	if slot < 0 || slot >= d.pool.slots.len || cached_prefix <= 0 || prefix_tokens.len < cached_prefix {
+		d.restore_failures++
+		return DraftWindowRestoreResult{
+			reason: .invalid_args
+			detail: 'invalid slot=${slot} cached=${cached_prefix} len=${prefix_tokens.len}'
+		}
 	}
 	if cached_prefix % ps != 0 {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window cached prefix not page aligned slot=${slot} cached=${cached_prefix} page=${ps}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .unaligned_prefix
+			detail: 'cached=${cached_prefix} page=${ps}'
+		}
 	}
-	meta := d.snapshots[slot] or {
-		d.restore_failures++
-		return false
+	want_hash := draft_prefix_hash(prefix_tokens[..cached_prefix])
+	pk := draft_prefix_lru_key(want_hash, cached_prefix, ps)
+	mut meta := DraftWindowSnapshot{}
+	mut found := false
+	mut from_prefix := false
+	mut had_slot_snap := false
+	mut slot_page_mismatch := false
+	if slot_meta := d.snapshots[slot] {
+		had_slot_snap = true
+		if slot_meta.page_size != ps {
+			slot_page_mismatch = true
+		} else if stored_hash := slot_meta.page_hashes[cached_prefix] {
+			if stored_hash == want_hash {
+				meta = slot_meta
+				found = true
+			}
+		}
 	}
-	if meta.page_size != ps {
-		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot page mismatch slot=${slot} cached=${cached_prefix} snap_page=${meta.page_size} page=${ps}')
-		return false
+	if !found {
+		if p_meta := d.prefix_snapshots[pk] {
+			if p_meta.page_size == ps {
+				if stored_hash := p_meta.page_hashes[cached_prefix] {
+					if stored_hash == want_hash {
+						meta = p_meta
+						found = true
+						from_prefix = true
+						d.touch_prefix_lru_locked(pk)
+					}
+				}
+			}
+		}
 	}
-	stored_hash := meta.page_hashes[cached_prefix] or {
-		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot missing page prefix slot=${slot} cached=${cached_prefix} snap_len=${meta.prefix_len}')
-		return false
-	}
-	if stored_hash != draft_prefix_hash(prefix_tokens[..cached_prefix]) {
-		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot prefix mismatch slot=${slot} cached=${cached_prefix} snap_len=${meta.prefix_len}')
-		return false
+	if !found {
+		if slot_page_mismatch {
+			d.restore_failures++
+			return DraftWindowRestoreResult{
+				reason: .page_size_mismatch
+				detail: 'page=${ps}'
+			}
+		}
+		d.cold_misses++
+		miss_reason := if had_slot_snap {
+			DraftWindowRestoreMissReason.missing_page_prefix
+		} else {
+			DraftWindowRestoreMissReason.missing_snapshot
+		}
+		return DraftWindowRestoreResult{
+			reason: miss_reason
+			detail: 'cached=${cached_prefix}'
+		}
 	}
 	snap := meta.snap
 	if snap.ring_rows != d.pool.ring_rows || snap.hidden_dim != d.pool.hidden_dim
 		|| snap.written_pos.len != snap.ring_rows || snap.data.len != snap.ring_rows * snap.hidden_dim {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot shape invalid slot=${slot}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .invalid_shape
+			detail: 'ring_rows=${snap.ring_rows} hidden_dim=${snap.hidden_dim}'
+		}
 	}
 	ctx := build_fixed_window_context([cached_prefix], d.pool.draft_window) or {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: fixed window context failed: ${err.msg()}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .context_failed
+			detail: err.msg()
+		}
 	}
 	valid_len := ctx.window - ctx.indptr[0]
 	if valid_len <= 0 {
 		d.restore_failures++
-		return false
+		return DraftWindowRestoreResult{
+			reason: .context_failed
+			detail: 'valid_len=${valid_len}'
+		}
 	}
 	first_pos := ctx.positions[ctx.indptr[0]]
 	if first_pos < 0 || snap.max_pos < i64(first_pos + valid_len - 1) {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window snapshot max_pos ${snap.max_pos} cannot cover prefix ${cached_prefix} slot=${slot}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .max_pos_too_small
+			detail: 'max_pos=${snap.max_pos} cached=${cached_prefix}'
+		}
 	}
 	mut rows := []f32{len: valid_len * snap.hidden_dim}
 	for i in 0 .. valid_len {
@@ -690,8 +881,10 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix(slot int, cached_prefix int
 		row := int(logical_pos % i64(snap.ring_rows))
 		if row < 0 || row >= snap.ring_rows || snap.written_pos[row] != logical_pos {
 			d.restore_failures++
-			eprintln('[engine-synthesis] warning: draft window snapshot stamp mismatch slot=${slot} row=${row} pos=${logical_pos}')
-			return false
+			return DraftWindowRestoreResult{
+				reason: .stamp_mismatch
+				detail: 'row=${row} pos=${logical_pos}'
+			}
 		}
 		src_base := row * snap.hidden_dim
 		dst_base := i * snap.hidden_dim
@@ -702,19 +895,43 @@ pub fn (mut d DraftWindowRuntime) restore_for_prefix(slot int, cached_prefix int
 	d.discard_pending_taps_for_slot(slot)
 	d.pool.restore_slot(slot, snap) or {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window restore failed slot=${slot}: ${err.msg()}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .pool_restore_failed
+			detail: err.msg()
+		}
 	}
 	verified := d.pool.read_window(slot, i64(first_pos), valid_len) or {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window post-restore read failed slot=${slot}: ${err.msg()}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .verify_failed
+			detail: err.msg()
+		}
 	}
 	if verified.len != rows.len {
 		d.restore_failures++
-		eprintln('[engine-synthesis] warning: draft window post-restore row length mismatch slot=${slot}')
-		return false
+		return DraftWindowRestoreResult{
+			reason: .verify_failed
+			detail: 'got=${verified.len} want=${rows.len}'
+		}
 	}
 	d.windows[slot] = verified
-	return true
+	if from_prefix {
+		d.snapshots[slot] = meta
+	}
+	return DraftWindowRestoreResult{
+		ok:          true
+		reason:      .none
+		from_prefix: from_prefix
+	}
+}
+
+// restore_for_prefix restores a snapshotted ring on a prefix-cache hit only after the
+// snapshot's page size and page-rounded prefix hash, shape, max_pos and stamped rows are
+// validated against the live cached prefix.
+pub fn (mut d DraftWindowRuntime) restore_for_prefix(slot int, cached_prefix int, prefix_tokens []u32, page_size int) bool {
+	res := d.restore_for_prefix_detailed(slot, cached_prefix, prefix_tokens, page_size)
+	if !res.ok && !res.reason.is_expected_cold_miss() {
+		eprintln('[engine-synthesis] warning: draft window prefix restore skipped slot=${slot} prefix=${cached_prefix} page=${page_size} reason=${res.reason} detail=${res.detail}')
+	}
+	return res.ok
 }

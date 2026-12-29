@@ -36,6 +36,9 @@ pub fn new_api_monitor_ring(capacity int) ApiMonitorRing {
 }
 
 pub fn sanitize_monitor_headers(raw map[string]string) map[string]string {
+	if raw.len == 0 {
+		return raw
+	}
 	mut clean := map[string]string{}
 	for k, v in raw {
 		kl := k.to_lower().trim_space()

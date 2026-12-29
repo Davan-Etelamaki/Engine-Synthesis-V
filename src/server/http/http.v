@@ -464,7 +464,12 @@ pub mut:
 	eg2_model_path string
 	namespace_hash u64
 	recent_reqs    []infra.RecentRequestEntry
-	last_rss_watchdog_ms u64
+	last_rss_watchdog_ms   u64
+	last_rss_post_gc_bytes u64
+	last_rss_gc_ms         u64
+	rss_watchdog_inflight  u64
+	rss_watchdog_stopping  u64
+	rss_wake_ch            chan bool = chan bool{cap: 1}
 	loop_breaker   contracts.LoopBreakerPort
 	answer_now     &infra.AnswerNowRegistry = infra.new_answer_now_registry(infra.default_answer_now_max_entries)
 	branch_memo    &infra.BranchReadoutMemo = infra.new_branch_readout_memo(infra.default_branch_memo_cap)
@@ -711,7 +716,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt scheduler.PageTable,
 
 	mut nvml_probe := &sys.NvmlProbe{}
 	if !nvml_probe.init(0) {
-		eprintln('[engine-synthesis] info: NVML unavailable for /v1/vram probe on device 0')
+		nvml_reason := nvml_probe.sample().gated_reason
+		reason := if nvml_reason.len > 0 { nvml_reason } else { 'unknown' }
+		hint := if reason == 'desktop_safe' { ' (set ESV_ENABLE_NVML=1 to override)' } else { '' }
+		eprintln('[engine-synthesis] info: NVML unavailable for /v1/vram probe on device 0 (reason=${reason})${hint}')
 	}
 	mut ecu := &sys.AdaptiveEcu{
 		mode: sys.parse_power_mode(cfg.power_mode)

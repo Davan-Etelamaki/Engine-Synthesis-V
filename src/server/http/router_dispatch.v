@@ -400,10 +400,18 @@ pub fn (h &Handler) check_loopback_dns_rebinding(req nhttp.Request, _path string
 	return true
 }
 
+fn (h &Handler) has_llm_backend() bool {
+	if h.opts.forward_fn != none || h.opts.infer_fn != none || h.opts.dry_run {
+		return true
+	}
+	return h.opts.model != unsafe { nil } && h.opts.model.active_arch.family != .embedding_gemma2
+}
+
 fn health_hardware_json() string {
-	hw := sys.probe_hardware_resources('/')
+	hw := sys.probe_hardware_resources_cached('/', 2000)
+	gc := sys.read_host_gc_usage()
 	denials, _, _ := sys.host_ram_guard_stats()
-	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${infra.jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
+	return '{"host_ram_total_bytes":${hw.host_ram_total_bytes},"host_ram_available_bytes":${hw.host_ram_available_bytes},"effective_available_bytes":${hw.effective_available_bytes},"allocatable_bytes":${hw.allocatable_bytes},"reserve_headroom_bytes":${hw.reserve_headroom_bytes},"inflight_reserved_bytes":${hw.inflight_reserved_bytes},"pinned_live_bytes":${hw.pinned_live_bytes},"process_rss_bytes":${hw.process_rss_bytes},"gc_heap_bytes":${gc.heap_bytes},"gc_free_bytes":${gc.free_bytes},"gc_unmapped_bytes":${gc.unmapped_bytes},"cgroup_active":${hw.cgroup_active},"cgroup_limit_bytes":${hw.cgroup_limit_bytes},"cgroup_high_bytes":${hw.cgroup_high_bytes},"cgroup_max_bytes":${hw.cgroup_max_bytes},"gpu_vram_free_bytes":${hw.gpu_vram_free_bytes},"gpu_vram_total_bytes":${hw.gpu_vram_total_bytes},"disk_free_bytes":${hw.disk_free_bytes},"bottleneck":${infra.jstr(hw.bottleneck.str())},"host_ram_guard_denials_total":${denials}}'
 }
 
 pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[string]string) nhttp.Response {
@@ -449,9 +457,21 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 				h_hook_acc + h_sched_m.acc_a, h_hook_prop + h_sched_m.acc_w, h_df_drafts,
 				h_df_ctx, h_tel.eager_fallback)
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
-			mut caps := ['"chat_completions"', '"completions"', '"responses"', '"anthropic_messages"',
-				'"streaming_sse"', '"prompt_progress"', '"prompt_logprobs"', '"timings"',
-				'"tool_calling"', '"structured_outputs"', '"ollama_discovery"', '"loopcd_override"']
+			mut caps := []string{}
+			if h.has_llm_backend() {
+				caps << '"chat_completions"'
+				caps << '"completions"'
+				caps << '"responses"'
+				caps << '"anthropic_messages"'
+			}
+			caps << '"streaming_sse"'
+			caps << '"prompt_progress"'
+			caps << '"prompt_logprobs"'
+			caps << '"timings"'
+			caps << '"tool_calling"'
+			caps << '"structured_outputs"'
+			caps << '"ollama_discovery"'
+			caps << '"loopcd_override"'
 			if has_vision {
 				caps << '"vision"'
 			}
@@ -505,21 +525,36 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			return infra.json_resp(.ok, '{"object":"list","data":[{"id":${infra.jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},${anth_caps},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${infra.jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}],"models":${s1_models}}')
 		}
 		'/v1/chat/completions' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable')
+			}
 			return h.handle_chat_completions(req)
 		}
 		'/v1/completions' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable')
+			}
 			return h.handle_completions(req)
 		}
 		'/v1/responses' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.responses_err(.service_unavailable, 'LLM inference backend is not enabled on this server', 'api_error', '', 'llm_backend_unavailable')
+			}
 			return h.handle_responses(req)
 		}
 		'/v1/responses/input_tokens' {
 			return h.handle_responses_input_tokens(req)
 		}
 		'/v1/responses/compact' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.responses_err(.service_unavailable, 'LLM inference backend is not enabled on this server', 'api_error', '', 'llm_backend_unavailable')
+			}
 			return h.handle_responses_compact(req)
 		}
 		'/v1/messages', '/v1/messages/', '/v1/v1/messages', '/v1/v1/messages/' {
+			if req.method == .post && !h.has_llm_backend() {
+				return anthropic.anthropic_err_resp(.service_unavailable, 'api_error', 'LLM inference backend is not enabled on this server')
+			}
 			return h.handle_anthropic_messages(req)
 		}
 		'/v1/messages/count_tokens', '/v1/messages/count_tokens/', '/v1/v1/messages/count_tokens', '/v1/v1/messages/count_tokens/' {
@@ -568,6 +603,9 @@ pub fn (mut h Handler) handle_route(req nhttp.Request, path string, query map[st
 			return h.handle_telemetry(req)
 		}
 		'/v1/prewarm' {
+			if req.method == .post && !h.has_llm_backend() {
+				return infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable')
+			}
 			return h.handle_prewarm(req)
 		}
 		'/api/expert-heat' {

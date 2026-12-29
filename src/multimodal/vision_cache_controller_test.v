@@ -647,3 +647,41 @@ fn test_multimodal_cache_zero_mb_uses_safe_default_lru_cap() {
 	mut enc := new_vision_encoder_cache(64, 0)
 	assert enc.max_bytes == default_multimodal_cache_bytes
 }
+
+fn test_vision_encoder_cache_full_pinned_cap_and_zero_row_purge() {
+	mut enc := new_vision_encoder_cache(1, 1024 * 1024)
+	tok1 := EncodedImageTokens{
+		embeds_f16:  []u16{len: 16, init: u16(0x3c00)}
+		num_tokens:  4
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      2
+		grid_w:      2
+		img_hash:    u64(0x1001)
+	}
+	tok2 := EncodedImageTokens{
+		...tok1
+		img_hash: u64(0x1002)
+	}
+	// Fill max_entries (1) and pin it so eviction cannot make room; inserting a 2nd key must fail.
+	assert enc.put(u64(0x1001), tok1)
+	assert enc.pin_rows_for_image(u64(0x1001), u64(77), 4)
+	assert !enc.put(u64(0x1002), tok2)
+	assert enc.entries.len == 1
+
+	// Inject a stale remaining_rows[req_id] = 0 entry and verify release_request purges it.
+	k1 := vision_cache_key_string(u64(0x1001))
+	mut e1 := enc.entries[k1] or { panic('missing cached entry') }
+	e1.remaining_rows[u64(99)] = 0
+	enc.entries[k1] = e1
+	enc.release_request(u64(99))
+	e1_after := enc.entries[k1] or { panic('entry unexpectedly evicted') }
+	assert u64(99) !in e1_after.remaining_rows
+	enc.release_request(u64(77))
+
+	// Re-inserting an identical owned image must succeed; conflicting bytes of same len must fail.
+	mut mc := new_multimodal_cache(ImagePatchConfig{ enabled: true, sysmem_cache_mb: 1 })
+	assert mc.insert_owned_image('raw:dup', 4, [u8(1), 2, 3])
+	assert mc.insert_owned_image('raw:dup', 4, [u8(1), 2, 3])
+	assert !mc.insert_owned_image('raw:dup', 4, [u8(1), 9, 3])
+}

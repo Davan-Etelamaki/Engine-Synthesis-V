@@ -438,6 +438,10 @@ pub fn (mut pt PageTable) configure_runtime_knobs(kv_codec_raw string, dual_stre
 
 pub fn (mut pt PageTable) close_pools() {
 	pt.host_kv_pool.free_all()
+	cleared_chats, freed_chat_bytes := pt.host_chats_pool.clear_for_pressure()
+	if cleared_chats > 0 {
+		eprintln('[pagetable] close_pools: cleared ${cleared_chats} host_chats entries (${freed_chat_bytes}B)')
+	}
 	for mut tx_pool in pt.vmm_tx_pools {
 		tx_pool.close()
 	}
@@ -474,15 +478,15 @@ fn (pt &PageTable) vmm_tx_layer_budget(page_bytes u64) u64 {
 		pt.vmm_num_kv_heads, pt.vmm_head_dim)
 	if pt.vmm_pool.max_slabs > 0 && pt.vmm_pool.slab_bytes > 0 {
 		cap_bytes := u64(pt.vmm_pool.max_slabs) * pt.vmm_pool.slab_bytes
-		if total == 0 || cap_bytes < total {
+		if total == 0 {
 			total = cap_bytes
+		} else {
+			total = if cap_bytes < total { cap_bytes } else { total }
 		}
 	}
 	mut per_layer := total / u64(layers)
 	min_budget := page_bytes * u64(layers)
-	if per_layer < min_budget {
-		per_layer = min_budget
-	}
+	per_layer = if per_layer < min_budget { min_budget } else { per_layer }
 	return per_layer
 }
 
@@ -877,9 +881,7 @@ pub fn (pt &PageTable) layer_kv_budget(layer_idx int, seq_len int) int {
 	base := pt.effective_kv_budget(seq_len)
 	if pt.pyramid_kv.enabled {
 		pb := pt.pyramid_kv.layer_budget(layer_idx)
-		if pb < base {
-			return pb
-		}
+		return if pb < base { pb } else { base }
 	}
 	return base
 }

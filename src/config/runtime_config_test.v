@@ -620,3 +620,71 @@ fn test_validate_config_sealkv_tail_pages_bounds() {
 		sealkv_tail_pages: 4
 	}.kv_policy_config().sealkv_tail_pages == 4
 }
+
+fn test_set_startup_sysmem_budgets_persists_across_snapshot_and_reallocate() {
+	mut s := new_config_store(RuntimeConfig{})
+	assert s.current_epoch() == 0
+	assert s.snapshot().sysmem_kv_mb == 32768
+	assert s.snapshot().sysmem_recurrent_mb == 4096
+	assert s.snapshot().sysmem_multimodal_mb == 2048
+
+	updated := s.set_startup_sysmem_budgets(512, 128, 64)
+	assert updated.sysmem_kv_mb == 512
+	assert updated.sysmem_recurrent_mb == 128
+	assert updated.sysmem_multimodal_mb == 64
+	assert s.current_epoch() == 1
+
+	snap := s.snapshot()
+	assert snap.sysmem_kv_mb == 512
+	assert snap.sysmem_recurrent_mb == 128
+	assert snap.sysmem_multimodal_mb == 64
+
+	// reallocate_capacity must preserve clamped startup sysmem budgets.
+	realloc_cfg := s.reallocate_capacity(4, 32768, 131072) or { panic(err) }
+	assert realloc_cfg.sysmem_kv_mb == 512
+	assert realloc_cfg.sysmem_recurrent_mb == 128
+	assert realloc_cfg.sysmem_multimodal_mb == 64
+
+	// Negative values clamp to 0; embedding-only (0,0,0) persists and idempotent repeat keeps epoch.
+	zeroed := s.set_startup_sysmem_budgets(-5, -10, -1)
+	assert zeroed.sysmem_kv_mb == 0
+	assert zeroed.sysmem_recurrent_mb == 0
+	assert zeroed.sysmem_multimodal_mb == 0
+	ep_after_zero := s.current_epoch()
+	_ = s.set_startup_sysmem_budgets(0, 0, 0)
+	assert s.current_epoch() == ep_after_zero
+	assert s.snapshot().sysmem_kv_mb == 0
+	assert s.snapshot().sysmem_recurrent_mb == 0
+	assert s.snapshot().sysmem_multimodal_mb == 0
+
+	// Upper bounds match validate_config so reallocate_capacity never fails later.
+	capped := s.set_startup_sysmem_budgets(9_999_999, 9_999_999, 9_999_999)
+	assert capped.sysmem_kv_mb == 2097152
+	assert capped.sysmem_recurrent_mb == 524288
+	assert capped.sysmem_multimodal_mb == 65536
+	validate_config(capped) or { panic(err) }
+
+	// Boundary checks for host_ram_reserve_mb (0..524288) and gpu_health_interval_s (1..3600).
+	mut b_ok := RuntimeConfig{
+		host_ram_reserve_mb:   524288
+		gpu_health_interval_s: 1
+	}
+	validate_config(b_ok) or { panic(err) }
+	b_ok.gpu_health_interval_s = 3600
+	validate_config(b_ok) or { panic(err) }
+	mut b_bad_res := b_ok
+	b_bad_res.host_ram_reserve_mb = 524289
+	if _ := validate_config(b_bad_res) {
+		assert false, 'expected host_ram_reserve_mb=524289 to fail'
+	}
+	mut b_bad_low := b_ok
+	b_bad_low.gpu_health_interval_s = 0
+	if _ := validate_config(b_bad_low) {
+		assert false, 'expected gpu_health_interval_s=0 to fail'
+	}
+	mut b_bad_high := b_ok
+	b_bad_high.gpu_health_interval_s = 3601
+	if _ := validate_config(b_bad_high) {
+		assert false, 'expected gpu_health_interval_s=3601 to fail'
+	}
+}

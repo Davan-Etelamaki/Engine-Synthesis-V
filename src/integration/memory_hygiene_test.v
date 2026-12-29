@@ -6,13 +6,19 @@
 module integration
 
 import config
+import contracts
 import kv.core
 import net.http
+import os
+import scheduler.infra as sched_infra
 import server.admin
 import server.http as srv_http
 import server.infra
 import server.security
 import server.web_tools
+import storage
+import sync
+import sys.telemetry
 import time
 
 fn mem_test_handler(limit_mb int) (&config.ConfigStore, srv_http.Handler) {
@@ -255,7 +261,7 @@ fn test_host_rss_watchdog_and_health_rss_field() {
 	assert hc.get('https://watchdog-test.example/item') == none
 	assert 'resp-expired-wd' !in h.infra_st.resp_store.entries
 
-	// /health exposes hardware.process_rss_bytes > 0.
+	// /health exposes hardware.process_rss_bytes > 0 and GC/cgroup fields.
 	resp := h.handle(http.Request{
 		method: .get
 		url:    '/health'
@@ -265,6 +271,226 @@ fn test_host_rss_watchdog_and_health_rss_field() {
 	hw := (obj['hardware'] or { panic('missing hardware in /health') }).as_map()
 	rss_val := (hw['process_rss_bytes'] or { panic('missing process_rss_bytes in /health') }).i64()
 	assert rss_val > 0
+	assert 'gc_heap_bytes' in hw
+	assert 'gc_free_bytes' in hw
+	assert 'gc_unmapped_bytes' in hw
+	assert 'cgroup_high_bytes' in hw
+	assert 'cgroup_max_bytes' in hw
+}
+
+fn test_host_rss_high_water_bytes_with_cgroup() {
+	mib := u64(1024 * 1024)
+	assert srv_http.host_rss_high_water_bytes_with_cgroup(1024, 512 * mib, 2048 * mib) == 384 * mib
+	assert srv_http.host_rss_high_water_bytes_with_cgroup(2048, 0, 1024 * mib) == 768 * mib
+	assert srv_http.host_rss_high_water_bytes_with_cgroup(512, 1024 * mib, 2048 * mib) == 384 * mib
+	assert srv_http.host_rss_high_water_bytes_with_cgroup(0, 0, 0) == srv_http.host_rss_default_high_water_bytes
+	max_u := ~u64(0)
+	assert srv_http.host_rss_high_water_bytes_with_cgroup(0, max_u, 0) == (max_u / 4) * 3 + ((max_u % 4) * 3) / 4
+}
+
+fn test_host_rss_watchdog_hysteresis_and_loop_stop() {
+	_, mut h := mem_test_handler(1024) // 75% threshold = 768 MiB
+	defer { h.close_resources() }
+	mut hc := h.web_tools_st.http_fetch_cache
+	gib := u64(1024 * 1024 * 1024)
+	assert h.check_host_rss_watchdog_at(100_000, 2 * gib)
+
+	// Flat baseline above threshold (+256 MiB < +512 MiB step) must NOT re-trigger GC.
+	h.last_rss_post_gc_bytes = 2 * gib
+	hc.put(&web_tools.HttpCacheEntry{
+		url:       'https://watchdog-hyst.example/keep'
+		body:      'cached'
+		byte_size: 32
+		protected: false
+	})
+	assert !h.check_host_rss_watchdog_at(120_000, 2 * gib + 256 * 1024 * 1024)
+	assert hc.get('https://watchdog-hyst.example/keep') != none
+
+	// Crossing +512 MiB post-GC growth must re-trigger GC and evict caches.
+	assert h.check_host_rss_watchdog_at(140_000, 2 * gib + 512 * 1024 * 1024)
+	assert hc.get('https://watchdog-hyst.example/keep') == none
+
+	// Recheck interval (300s) re-triggers even with flat RSS above threshold.
+	h.last_rss_post_gc_bytes = 3 * gib
+	assert h.check_host_rss_watchdog_at(140_000 + srv_http.host_rss_gc_recheck_interval_ms, 3 * gib)
+
+	// Singleflight guard blocks overlapping watchdog runs without touching caches.
+	h.rss_watchdog_inflight = 1
+	hc.put(&web_tools.HttpCacheEntry{
+		url:       'https://watchdog-sf.example/keep'
+		body:      'cached'
+		byte_size: 32
+		protected: false
+	})
+	assert !h.check_host_rss_watchdog_at(140_000 + srv_http.host_rss_gc_recheck_interval_ms + 20_000, 3 * gib)
+	assert hc.get('https://watchdog-sf.example/keep') != none
+	h.rss_watchdog_inflight = 0
+
+	// Watchdog loop processes non-blocking rss_wake_ch wake and stops cleanly via stop_ch/done_ch.
+	stop_ch := chan bool{cap: 1}
+	done_ch := chan bool{cap: 1}
+	mut h_ptr := &h
+	spawn h_ptr.start_host_rss_watchdog_loop(stop_ch, done_ch)
+	select {
+		h.rss_wake_ch <- true {
+		}
+		else {
+			assert false, 'rss_wake_ch must accept non-blocking wake signal'
+		}
+	}
+	stop_ch <- true
+	mut stopped := false
+	select {
+		_ := <-done_ch {
+			stopped = true
+		}
+		time.Duration(2 * time.second) {
+			stopped = false
+		}
+	}
+	assert stopped, 'host RSS watchdog loop did not stop cleanly'
+	assert h.rss_watchdog_inflight == 0
+}
+
+fn test_no_llm_backend_returns_503_and_embed_only_ready_200() {
+	mut cs_none := config.new_config_store(config.RuntimeConfig{
+		served_name: 'img-only-test'
+		max_seq_len: 4096
+		page_size:   256
+	})
+	mut pt_none := core.new_page_table(16, 256, true, true)
+	mut h_none := srv_http.new_handler(mut cs_none, mut pt_none, srv_http.ServerOptions{})
+	defer { h_none.close_resources() }
+	for ep in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/responses/compact',
+		'/v1/messages', '/v1/prewarm'] {
+		r := h_none.handle(http.Request{
+			method: .post
+			url:    ep
+			data:   '{"model":"img-only-test","messages":[{"role":"user","content":"hi"}],"prompt":"hi","input":"hi"}'
+		})
+		assert r.status_code == 503, 'expected 503 for ${ep}, got ${r.status_code}'
+	}
+	assert h_none.sched.metrics().faulted_jobs == 0
+	r_health := h_none.handle(http.Request{
+		method: .get
+		url:    '/health'
+	})
+	assert r_health.status_code == 200
+	h_obj := infra.decode_json_object(r_health.body) or { panic('invalid /health JSON: ${err}') }
+	caps := (h_obj['capabilities'] or { panic('missing capabilities') }).as_array().map(it.str())
+	for llm_cap in ['chat_completions', 'completions', 'responses', 'anthropic_messages'] {
+		assert llm_cap !in caps, 'unexpected capability ${llm_cap} without LLM backend'
+	}
+	r_get := h_none.handle(http.Request{
+		method: .get
+		url:    '/v1/chat/completions'
+	})
+	assert r_get.status_code == 405
+
+	mut cs_eg2 := config.new_config_store(config.RuntimeConfig{
+		served_name: 'eg2-test'
+		model_dir:   '/nonexistent/eg2-ready-test'
+		max_seq_len: 4096
+		page_size:   256
+	})
+	mut pt_eg2 := core.new_page_table(1, 256, false, false)
+	mut h_eg2 := srv_http.new_handler(mut cs_eg2, mut pt_eg2, srv_http.ServerOptions{
+		embed_only:  true
+		load_eg2_fn: fn (_ string, _ string) !contracts.EmbeddingEnginePort {
+			return error('unused')
+		}
+	})
+	defer { h_eg2.close_resources() }
+	r_ready := h_eg2.handle(http.Request{
+		method: .get
+		url:    '/ready'
+	})
+	assert r_ready.status_code == 200
+	r_chat := h_eg2.handle(http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		data:   '{"model":"eg2-test","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_chat.status_code == 503
+	assert h_eg2.sched.metrics().faulted_jobs == 0
+}
+
+fn test_sanitize_monitor_headers_empty_fast_path() {
+	empty := map[string]string{}
+	out := telemetry.sanitize_monitor_headers(empty)
+	assert out.len == 0
+	redacted := telemetry.sanitize_monitor_headers({
+		'Authorization': 'Bearer tok'
+		'Accept':        'application/json'
+	})
+	assert redacted['Authorization'] == '[REDACTED]'
+	assert redacted['Accept'] == 'application/json'
+}
+
+fn test_draft_window_cross_slot_prefix_lru_and_pressure_evict() {
+	mut pool := sched_infra.new_gdn_draft_window_pool(5, 4, 2, 2, 2)!
+	mut rt := sched_infra.DraftWindowRuntime{
+		mu:               sync.new_mutex()
+		pool:             pool
+		enabled:          true
+		snapshots:        map[int]sched_infra.DraftWindowSnapshot{}
+		prefix_snapshots: map[string]sched_infra.DraftWindowSnapshot{}
+		prefix_lru_order: []string{}
+		prefix_lru_cap:   sched_infra.draft_window_prefix_lru_cap
+		windows:          map[int][]f32{}
+	}
+	for pos in 0 .. 4 {
+		rt.pool.write_tap(0, i64(pos), [f32(pos + 1), f32(pos + 2)])!
+	}
+	prompt := [u32(10), u32(11), u32(12), u32(13)]
+	assert rt.capture_for_slot(0, prompt, 2)
+
+	// Pre-populate slot 2 with an unrelated snapshot so we verify cross-slot restore replaces it.
+	for pos in 0 .. 4 {
+		rt.pool.write_tap(2, i64(pos), [f32(50 + pos), f32(60 + pos)])!
+	}
+	old_slot2 := [u32(40), u32(41), u32(42), u32(43)]
+	assert rt.capture_for_slot(2, old_slot2, 2)
+	old_slot2_hash := rt.snapshots[2].prefix_hash
+
+	// Cross-slot restore on slot 2 reuses bounded prefix LRU and replaces stale slot snapshot.
+	hit := rt.restore_for_prefix_detailed(2, 4, prompt, 2)
+	assert hit.ok && hit.from_prefix && hit.reason == .none
+	assert rt.windows[2] == [f32(1), 2, 2, 3, 3, 4, 4, 5]
+	assert rt.snapshots[2].prefix_hash != old_slot2_hash
+	assert rt.snapshots[2].prefix_hash == rt.snapshots[0].prefix_hash
+
+	// Capturing a 65-page prompt inserts only its terminal valid page-rounded prefix
+	// and must not evict prior conversation entries from the 64-entry LRU.
+	for pos in 0 .. 130 {
+		rt.pool.write_tap(1, i64(pos), [f32(pos), f32(pos + 1)])!
+	}
+	long_65p := []u32{len: 130, init: u32(5000 + index)}
+	assert rt.capture_for_slot(1, long_65p, 2)
+	prior_still_hit := rt.restore_for_prefix_detailed(3, 4, prompt, 2)
+	assert prior_still_hit.ok && prior_still_hit.from_prefix
+
+	// Expected cold misses increment cold_misses instead of restore_failures.
+	miss_slot := rt.restore_for_prefix_detailed(4, 4, [u32(99), 98, 97, 96], 2)
+	assert !miss_slot.ok && miss_slot.reason == .missing_snapshot && miss_slot.reason.is_expected_cold_miss()
+	miss_prefix := rt.restore_for_prefix_detailed(3, 4, [u32(99), 98, 97, 96], 2)
+	assert !miss_prefix.ok && miss_prefix.reason == .missing_page_prefix && miss_prefix.reason.is_expected_cold_miss()
+	assert rt.cold_misses == 2 && rt.restore_failures == 0
+
+	// Bounded LRU cap stays <= 64 across 70 distinct prompts.
+	for i in 0 .. 70 {
+		p := [u32(1000 + i), u32(2000 + i)]
+		rt.pool.write_tap(0, 0, [f32(i), f32(i + 1)])!
+		rt.pool.write_tap(0, 1, [f32(i + 2), f32(i + 3)])!
+		assert rt.capture_for_slot(0, p, 2)
+	}
+	assert rt.prefix_snapshots.len == sched_infra.draft_window_prefix_lru_cap
+	assert rt.prefix_lru_order.len == sched_infra.draft_window_prefix_lru_cap
+	evicted := rt.evict_idle_for_pressure()
+	assert evicted > 0
+	assert rt.enabled
+	assert rt.prefix_snapshots.len == 0
+	assert rt.windows.len == 0
 }
 
 fn test_p3_compat_write_path_enforces_all_caps_without_get() {
@@ -339,4 +565,24 @@ fn test_p3_compat_write_path_enforces_all_caps_without_get() {
 	st.learned_400_order = []string{}
 	st.tool_media.clear()
 	st.mu.unlock()
+}
+
+fn test_probe_volume_multi_iteration_sanity() {
+	tmp := os.join_path(os.temp_dir(), 'es_probe_vol_${os.getpid()}')
+	os.mkdir_all(tmp) or { panic('mkdir_all failed: ${err}') }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	t0 := time.sys_mono_now()
+	res := storage.probe_volume(tmp)
+	elapsed_ms := (time.sys_mono_now() - t0) / 1_000_000
+	assert res.probe_bytes == 256 * 1024
+	assert res.write_bw_mb_s > 0.0
+	assert res.read_bw_mb_s > 0.0
+	assert res.write_lat_us > 0.0
+	assert res.read_lat_us > 0.0
+	assert res.recommended_queue_depth >= 2 && res.recommended_queue_depth <= 8
+	assert elapsed_ms < 5000
+	leftovers := os.ls(tmp) or { panic(err) }
+	assert leftovers.len == 0
 }

@@ -435,7 +435,9 @@ fn test_responses_function_call_and_output_multiturn() {
 }
 
 fn test_responses_missing_previous_response_id() {
-	_, mut h := adv_new_handler(none)
+	_, mut h := adv_new_handler(fn (_p []u32, _s policy.SamplerParams, _l policy.LoopDecision) srv_http.InferenceResult {
+		return srv_http.InferenceResult{}
+	})
 	r := h.handle(adv_post('/v1/responses', '{"model":"test-model","previous_response_id":"resp_nonexistent_999","input":"continue"}'))
 	assert r.status_code == 400 || r.status_code == 404, 'expected 400 or 404, got ${r.status_code}: ${r.body}'
 	m := infra.decode_json_object(r.body) or { panic('bad json: ${err}') }

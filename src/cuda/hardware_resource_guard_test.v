@@ -121,6 +121,34 @@ fn test_cgroup_v2_and_v1_nested_slice_resolution_and_clamping() {
 		panic(err)
 	}
 	assert read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root).available_bytes == u64(16) * 1024 * 1024 * 1024
+
+	// Cgroup v2 memory.high < memory.max, memory.high="max", and nested slice memory.high.
+	os.rm(os.join_path(parent_dir, 'memory.stat')) or {}
+	os.write_file(os.join_path(parent_dir, 'memory.high'), '12884901888\n') or { panic(err) } // 12 GiB
+	os.write_file(os.join_path(parent_dir, 'memory.swap.max'), '4294967296\n') or { panic(err) } // 4 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), 'max\n') or { panic(err) }
+	cg_hi := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_hi.active
+	assert cg_hi.high_bytes == u64(12) * 1024 * 1024 * 1024
+	assert cg_hi.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_hi.limit_bytes == u64(12) * 1024 * 1024 * 1024
+	assert cg_hi.swap_limit_bytes == u64(4) * 1024 * 1024 * 1024
+	assert cg_hi.available_bytes == u64(8) * 1024 * 1024 * 1024
+
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), '9663676416\n') or { panic(err) } // 9 GiB
+	cg_leaf_hi := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_leaf_hi.active
+	assert cg_leaf_hi.high_bytes == u64(9) * 1024 * 1024 * 1024
+	assert cg_leaf_hi.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_leaf_hi.limit_bytes == u64(9) * 1024 * 1024 * 1024
+	assert cg_leaf_hi.available_bytes == u64(8) * 1024 * 1024 * 1024
+
+	os.write_file(os.join_path(parent_dir, 'memory.high'), 'max\n') or { panic(err) }
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), 'max\n') or { panic(err) }
+	cg_max_only := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_max_only.high_bytes == 0
+	assert cg_max_only.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_max_only.limit_bytes == u64(16) * 1024 * 1024 * 1024
 }
 
 fn test_psi_parsing_and_bottleneck_classification() {
@@ -344,4 +372,82 @@ fn test_process_rss_and_host_gc_unmap() {
 	end_pinned := g.pinned_live_bytes
 	g.mu.unlock()
 	assert end_pinned == base_pinned
+
+	usage := sys.read_host_gc_usage()
+	$if gcboehm ? {
+		assert usage.heap_bytes > 0
+	}
+	cached1 := sys.probe_hardware_resources_cached('/', 60_000)
+	cached2 := sys.probe_hardware_resources_cached('/', 60_000)
+	assert cached1.meminfo_ok && cached2.meminfo_ok
+	assert cached1.host_ram_total_bytes == cached2.host_ram_total_bytes
+	assert cached1.process_rss_bytes == cached2.process_rss_bytes
+}
+
+fn test_parse_cuda_rc_and_read_fault_log_boundaries() {
+	assert parse_cuda_rc_from_err('cuda failed rc=10') == 10
+	assert parse_cuda_rc_from_err('cuda ok rc=0') == 0
+	assert parse_cuda_rc_from_err('cuda failed rc=-1') == -1
+	assert parse_cuda_rc_from_err('cuda error illegal_address') == 700
+	assert parse_cuda_rc_from_err('ecc_uncorrectable') == 714
+	assert parse_cuda_rc_from_err('device_lost') == 100
+	assert parse_cuda_rc_from_err('out of memory') == 2
+	assert parse_cuda_rc_from_err('unclassified failure') == -1
+	assert read_fault_log('').len == 0
+	assert read_fault_log('/nonexistent/esv_fault_log_check.jsonl').len == 0
+	assert classify_cuda_rc(0) == .healthy
+	assert classify_cuda_rc(2) == .oom_transient
+	assert classify_cuda_rc(700) == .sticky_fault
+	assert classify_cuda_rc(999) == .sticky_fault
+	assert classify_cuda_rc(42) == .unknown
+
+	// new_gpu_health_probe clamping boundaries.
+	p_def := new_gpu_health_probe(0, -1, false, '')
+	assert p_def.interval_s == 5 && p_def.stall_timeout_s == 0 && !p_def.exit_on_dead
+	p_one := new_gpu_health_probe(1, 0, true, '')
+	assert p_one.interval_s == 1 && p_one.stall_timeout_s == 0 && p_one.exit_on_dead
+	mut p := new_gpu_health_probe(10, 30, false, '')
+	assert p.interval_s == 10 && p.stall_timeout_s == 30
+
+	// append_fault_log empty path no-op + nested dir creation + read_fault_log round-trip.
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_hrg_fault_${os.getpid()}')
+	defer {
+		os.rmdir_all(tmp_dir) or {
+			eprintln('[hardware_resource_guard_test] warning: rmdir_all(${tmp_dir}) failed: ${err}')
+		}
+	}
+	nested_log := os.join_path(tmp_dir, 'sub', 'faults.jsonl')
+	entry := FaultLogEntry{
+		ts_unix_ms: 1000
+		pid:        42
+		kind:       'gpu_stall'
+		cuda_rc:    0
+		detail:     'test_detail'
+		action:     'warn_stall'
+	}
+	append_fault_log('', entry) or { assert false, 'empty path must no-op: ${err}' }
+	append_fault_log(nested_log, entry) or { assert false, 'nested append failed: ${err}' }
+	lines := read_fault_log(nested_log)
+	assert lines.len == 1 && lines[0].contains('test_detail')
+
+	// check_stall_at, check_stall_should_log_at, record_activity, and observe_cuda_rc.
+	p.fault_log_path = nested_log
+	p.set_active_requests(2)
+	base_ns := i64(1_000_000_000_000)
+	p.set_activity_ns(base_ns)
+	assert !p.check_stall_at(base_ns + i64(29) * 1_000_000_000)
+	should_1, el_1, act_1 := p.check_stall_should_log_at(base_ns + i64(30) * 1_000_000_000)
+	assert should_1 && el_1 >= 30.0 && act_1 == 2
+	should_2, _, _ := p.check_stall_should_log_at(base_ns + i64(45) * 1_000_000_000)
+	assert !should_2
+	should_3, _, _ := p.check_stall_should_log_at(base_ns + i64(60) * 1_000_000_000)
+	assert should_3
+	p.record_activity()
+	assert p.status == .healthy
+	should_healthy, _, _ := p.check_stall_should_log()
+	assert !should_healthy
+	assert p.observe_cuda_rc(2, 'oom_ctx') == .oom_transient
+	assert p.observe_cuda_rc(0, 'ok_ctx') == .healthy
+	assert p.observe_cuda_rc(700, 'fatal_ctx') == .sticky_fault
+	assert p.observe_cuda_rc(0, 'still_sticky') == .sticky_fault
 }

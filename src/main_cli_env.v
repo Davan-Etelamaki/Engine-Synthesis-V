@@ -10,7 +10,6 @@ import loader.manifest as loader_manifest
 import loader.ple as loader_ple
 import loader.runtime
 import math
-import model.adapters
 import model.qwen4
 import model.qwen4.infra
 import net
@@ -1405,67 +1404,4 @@ fn capture_activation_class(mut qm &qwen4.Qwen4ExpModel, mut tok tokenizer.BpeTo
 	}
 	qm.steering.end_activation_capture()
 	return captured
-}
-
-// run_abliterate_mode runs real forward passes over positive/negative prompt
-// files, captures live layer activations, computes a Fisher-LDA direction, and
-// writes an orthogonalized weight safetensors artifact.
-fn run_abliterate_mode(snap &config.RuntimeConfig, layer int, pos_path string, neg_path string, out_path string, tensor_name string, strength f32, second_alpha f32, max_samples int) ! {
-	if snap.model_dir.len == 0 {
-		return error('--abliterate-bake requires --model-dir <path>')
-	}
-	if pos_path.len == 0 || neg_path.len == 0 {
-		return error('--abliterate-bake requires --abl-pos-file and --abl-neg-file')
-	}
-	if out_path.len == 0 {
-		return error('--abliterate-bake requires --abl-out <path>')
-	}
-	if !cuda.is_cuda_enabled() {
-		return error('--abliterate-bake requires a live CUDA runtime for activation capture')
-	}
-	manifest := runtime.load_model_manifest(snap.model_dir)!
-	vram_gib := probe_vram_gib(snap.model_dir, true)
-	mut qm := build_qwen4_exp_from_env(*snap, manifest, vram_gib)!
-	defer {
-		qm.close()
-	}
-	qm.init_device_arenas(false)!
-	qm.load_weights(false)!
-	if layer < 0 || layer >= qm.layers.len {
-		return error('--abl-layer ${layer} out of range [0, ${qm.layers.len})')
-	}
-	mut tok := tokenizer.load_bpe_tokenizer(snap.model_dir)!
-	pos_prompts := read_abl_prompts(pos_path)!
-	neg_prompts := read_abl_prompts(neg_path)!
-	eff_max := if max_samples > 0 { max_samples } else { 8 }
-	if pos_prompts.len > eff_max || neg_prompts.len > eff_max {
-		return error('prompt counts (pos=${pos_prompts.len} neg=${neg_prompts.len}) exceed --abl-max-samples=${eff_max}')
-	}
-	pos_n := capture_activation_class(mut qm, mut tok, pos_prompts, layer, 1, eff_max)!
-	neg_n := capture_activation_class(mut qm, mut tok, neg_prompts, layer, 2, eff_max)!
-	dir := qm.steering.calibrate_direction(layer, f32(1e-4), f32(1.0), second_alpha)!
-	mut norm := f64(0.0)
-	for v in dir.primary_dir {
-		norm += f64(v) * f64(v)
-	}
-	norm = math.sqrt(norm)
-	mut tname := tensor_name.trim_space()
-	if tname.len == 0 {
-		for cand in [
-			'model.layers.${layer}.self_attn.o_proj.weight',
-			'model.language_model.layers.${layer}.self_attn.o_proj.weight',
-			'model.layers.${layer}.linear_attn.out_proj.weight',
-			'model.language_model.layers.${layer}.linear_attn.out_proj.weight',
-		] {
-			if _ := manifest.find_tensor(cand) {
-				tname = cand
-				break
-			}
-		}
-	}
-	if tname.len == 0 {
-		return error('no abliteration target weight tensor found for layer ${layer}; pass --abl-tensor <name>')
-	}
-	rep := adapters.bake_safetensors_tensor(snap.model_dir, tname, dir.primary_dir, strength, out_path)!
-	println('[abliterate] layer=${layer} pos=${pos_n} neg=${neg_n} dir_dim=${dir.primary_dir.len} dir_norm=${norm:.4f} strength=${strength} tensor=${rep.tensor_name} rows=${rep.rows} cols=${rep.cols} residual=${rep.max_direction_residual} out=${rep.out_path}')
 }

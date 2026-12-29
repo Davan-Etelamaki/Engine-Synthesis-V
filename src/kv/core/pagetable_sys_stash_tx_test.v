@@ -4,6 +4,8 @@
 // other entries), close_pools closing vmm_tx_pools cleanly, and finalize_host_h2d_restore.
 module core
 
+import kv.alloc
+
 fn test_stash_pinned_sys_transactional_same_key_replacement() {
 	mut pt := new_page_table(16, 4, false, false)
 	p0 := pt.alloc_page(false) or { panic(err) }
@@ -94,4 +96,40 @@ fn test_finalize_host_h2d_restore_removes_host_and_ram_tiers() {
 	assert phash !in pt.ram_pages
 	assert pt.pages[pid].tok_count == 3
 	assert pt.pages[pid].state == .fp16_sink
+}
+
+fn test_sync_vmm_tx_pools_and_reclaim_zero_slab_guards() {
+	mut pt := new_page_table(8, 4, false, false)
+	pt.vmm_num_kv_layers = 1
+	pt.vmm_num_kv_heads = 2
+	pt.vmm_head_dim = 64
+	pt.ensure_vmm_tx_pools() or { panic(err) }
+	defer {
+		pt.close_pools()
+	}
+
+	// Kills pagetable.v:655 (slab_bytes == 0 -> false): when slab_bytes == 0,
+	// reclaim_free_vmm_slabs must return 0 before running sync_vmm_tx_pools().
+	pt.vmm_pool = alloc.ElasticVmmPool{
+		slab_bytes: 0
+	}
+	pt.vmm_tx_pools[0].reserved_page_ids = [0]
+	pt.vmm_tx_pools[0].reserved_set[0] = true
+	assert pt.reclaim_free_vmm_slabs() == 0
+	assert pt.vmm_tx_pools[0].reserved_page_ids.len == 1
+
+	// Kills pagetable.v:554 (transaction_failed || quarantined -> &&):
+	// either condition alone must fail sync_vmm_tx_pools().
+	pt.vmm_tx_pools[0].transaction_failed = true
+	pt.vmm_tx_pools[0].quarantined_page_ids = map[int]bool{}
+	if _ := pt.sync_vmm_tx_pools() {
+		assert false, 'sync_vmm_tx_pools must fail when transaction_failed is latched'
+	}
+	pt.vmm_tx_pools[0].transaction_failed = false
+	pt.vmm_tx_pools[0].quarantined_page_ids = {
+		0: true
+	}
+	if _ := pt.sync_vmm_tx_pools() {
+		assert false, 'sync_vmm_tx_pools must fail when quarantined_page_ids is non-empty'
+	}
 }

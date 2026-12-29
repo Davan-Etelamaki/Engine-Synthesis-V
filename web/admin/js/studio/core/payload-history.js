@@ -1,4 +1,4 @@
-import { apiKey, copyToClipboardWithStatus, reqJson } from '../../core/api-sse.js';
+import { apiKey, copyToClipboardWithStatus, esvRecordHealthMeta, reqJson } from '../../core/api-sse.js';
 import { state } from '../../store/state.js';
 import { imgStudioAgentState, imgStudioGetOriginalSourceUri } from '../agent/agent-skills.js';
 import { imgStudioAddCnUnit, imgStudioCanvasB64, imgStudioCnByName, imgStudioCnIsCompat, imgStudioCollectLoras, imgStudioNormCnControlMode, imgStudioNormCnSource, imgStudioReconcileCnUnitsForArch, imgStudioRenderCnUnits, imgStudioSanitizeRefName } from './controlnet.js';
@@ -555,8 +555,39 @@ export async function imgStudioUploadChunked(kind, file) {
             startBtn.disabled = false;
     }
 }
+let imgEngineProbeInFlight = null;
+async function imgStudioEnsureImageEngineEnabled() {
+    if (typeof state.imageEngineEnabled === 'boolean') {
+        return state.imageEngineEnabled;
+    }
+    if (imgEngineProbeInFlight !== null) {
+        return imgEngineProbeInFlight;
+    }
+    imgEngineProbeInFlight = (async () => {
+        try {
+            const h = await reqJson('/health', 'GET');
+            return esvRecordHealthMeta(h);
+        }
+        catch (_e) {
+            return false;
+        }
+    })();
+    try {
+        return await imgEngineProbeInFlight;
+    }
+    finally {
+        imgEngineProbeInFlight = null;
+    }
+}
 export async function imgStudioLoadCatalogs() {
     const seq = ++state.imgStudioCatalogSeq;
+    const imageReady = await imgStudioEnsureImageEngineEnabled();
+    if (seq !== state.imgStudioCatalogSeq)
+        return;
+    if (!imageReady) {
+        imgStudioSetStatus('image engine inactive', 'inactive', false);
+        return;
+    }
     try {
         const [aRes, pRes] = await Promise.all([
             reqJson('/v1/image/assets', 'GET'),

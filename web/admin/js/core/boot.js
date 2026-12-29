@@ -1,10 +1,10 @@
-import { CLUSTER_HOSTS_STORAGE_KEY, copyToClipboard, DEFAULT_HOSTS, el, esvConnectSseStream, esvSseState, esvStopSseStream, esvSyncFallbackPoller, flashButtonLabel, logLine, readStoredKey, reqJson, reqRaw, writeStoredKey } from './api-sse.js';
+import { CLUSTER_HOSTS_STORAGE_KEY, copyToClipboard, DEFAULT_HOSTS, el, esvConnectSseStream, esvRecordPollSuccess, esvSseState, esvStopSseStream, esvSyncFallbackPoller, flashButtonLabel, logLine, readStoredKey, reqJson, reqRaw, writeStoredKey } from './api-sse.js';
 import { state } from '../store/state.js';
 import { wireImageStudio } from '../studio/pro/studio-init.js';
 import { ingestDroppedFiles } from '../tabs/chat-attachments.js';
 import { clearChat, continueMidThink, createNewChat, interjectChat, loadChatSessions, renderSessionList, saveChatSessions, sendChat, updateContextFillBar } from '../tabs/chat.js';
 import { closeArtifactPreview, openArtifactPreview } from '../tabs/chat-markdown.js';
-import { buildConnectSnippet, loadBenchDvr, loadBenchmark, loadCudaVramFallback, loadDebugInspector, loadModels, loadStatus, loadTelemetry, pollAll, renderBenchDvr, renderBenchDvrDiff, renderConnectPanel, renderMetricsTable, renderSmPhaseGrid, reschedule, resetKernelCoverage, runQuickBench, saveBenchDvr, showPollStatus, updateSiliconStrip } from '../tabs/metrics-telemetry.js';
+import { buildConnectSnippet, loadBenchDvr, loadBenchmark, loadDebugInspector, loadModels, loadStatus, loadTelemetry, pollAll, renderBenchDvr, renderBenchDvrDiff, renderConnectPanel, renderMetricsTable, renderSmPhaseGrid, reschedule, resetKernelCoverage, runQuickBench, saveBenchDvr, showPollStatus, updateSiliconStrip } from '../tabs/metrics-telemetry.js';
 import { applyLayoutMode, esvMountAllOverlaysToRoot, nextLayoutMode, readLayoutMode, switchTab, syncEdgeAutoAttr } from '../tabs/overview.js';
 import { applyKnobFilters, applyKnobs, clearPrefixKvCache, loadKnobs, reallocateCapacity, resetToBootDefaults, setLoop, toggleProfileStages } from '../tabs/settings-knobs.js';
 import { traceTmReschedulePoll, traceTmState, wireTraceTreemap } from '../tabs/trace-treemap.js';
@@ -41,6 +41,7 @@ export function wire() {
     keyInput.addEventListener('change', () => {
         writeStoredKey(keyInput.value.trim());
         renderConnectPanel();
+        esvRecordPollSuccess();
         loadKnobs();
         pollAll();
         loadModels();
@@ -50,6 +51,7 @@ export function wire() {
         writeStoredKey('');
         logLine('session API key cleared');
         renderConnectPanel();
+        esvRecordPollSuccess();
         loadKnobs();
         pollAll();
         loadModels();
@@ -353,6 +355,7 @@ export function wire() {
             if (!state.paused) {
                 esvSseState.attempts = 0;
                 esvSseState.usingFallback = false;
+                esvRecordPollSuccess();
                 void pollAll();
                 void esvConnectSseStream();
             }
@@ -699,7 +702,6 @@ document.addEventListener('DOMContentLoaded', () => {
     wireImageStudio();
     wireTraceTreemap();
     loadKnobs();
-    void loadCudaVramFallback().then(() => updateSiliconStrip(state.lastNvml));
     pollAll();
     loadModels();
 });

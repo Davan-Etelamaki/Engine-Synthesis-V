@@ -580,15 +580,31 @@ pub fn (mut h Handler) bind_handler_callbacks() {
 	h.infra_st.dispatch_sse_fn = fn [mut h_ref] (req nhttp.Request, path string, req_map map[string]json2.Any, mut conn net.TcpConn) {
 		match path {
 			'/v1/responses' {
+				if !h_ref.has_llm_backend() {
+					infra.write_http_response_logged(mut conn, infra.responses_err(.service_unavailable, 'LLM inference backend is not enabled on this server', 'api_error', '', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					return
+				}
 				openai.stream_responses_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/chat/completions' {
+				if !h_ref.has_llm_backend() {
+					infra.write_http_response_logged(mut conn, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					return
+				}
 				openai.stream_chat_completions_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/completions' {
+				if !h_ref.has_llm_backend() {
+					infra.write_http_response_logged(mut conn, infra.err_resp(.service_unavailable, 'LLM inference backend is not enabled on this server', 'llm_backend_unavailable'), false, 'dispatch_sse_no_llm')
+					return
+				}
 				openai.stream_completions_map(mut h_ref.openai_st, req_map, mut conn)
 			}
 			'/v1/messages', '/v1/messages/', '/v1/v1/messages', '/v1/v1/messages/' {
+				if !h_ref.has_llm_backend() {
+					infra.write_http_response_logged(mut conn, anthropic.anthropic_err_resp(.service_unavailable, 'api_error', 'LLM inference backend is not enabled on this server'), false, 'dispatch_sse_no_llm')
+					return
+				}
 				anthropic.stream_anthropic_messages_map(mut h_ref.anthropic_st, req_map, mut conn)
 			}
 			'/v1/image/agent/edit' {

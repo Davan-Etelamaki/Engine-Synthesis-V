@@ -85,9 +85,8 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				}
 				mdl.reset_dflash2_kv(inp.gdn_slot)
 				if fwd_state_in.draft_windows != unsafe { nil } {
-					if !fwd_state_in.draft_windows.restore_for_prefix(inp.gdn_slot, inp.prefill_synced_len, inp.prefix, cfg.page_size) {
-						eprintln('[engine-synthesis] warning: draft window prefix restore skipped slot=${inp.gdn_slot} prefix=${inp.prefill_synced_len} page=${cfg.page_size}')
-					}
+					_ = fwd_state_in.draft_windows.restore_for_prefix(inp.gdn_slot, inp.prefill_synced_len,
+						inp.prefix, cfg.page_size)
 				}
 			}
 		}
@@ -558,6 +557,10 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 				mdl.prefill_mtp_kv(inp.gdn_slot, pre_toks, pre_positions, block_table, start_pos,
 					is_dry)!
 			}
+			if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+				mut gh := metrics_ptr.gpu_health
+				gh.record_activity()
+			}
 			st.kv_synced_len = start_pos + pre_toks.len
 			fwd_state.mu.@lock()
 			fwd_state.jobs[inp.job_id] = st
@@ -645,6 +648,10 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 					}
 				}
 				metrics_ptr.sync_dflash_metrics(mdl.dflash.metrics_snapshot())
+			}
+			if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+				mut gh := metrics_ptr.gpu_health
+				gh.record_activity()
 			}
 			fwd_state.mu.@lock()
 			fwd_state.jobs[inp.job_id] = st
@@ -1382,10 +1389,10 @@ fn build_single_forward_fn(mdl_in &scheduler.Qwen4ExpModel, mut pt_ref scheduler
 		}
 		if !is_dry && !(is_first_prefill || inp.is_prefill) {
 			metrics_ptr.record_step_us_ema(t_step_fwd_us, t_step_commit_us, t_step_aux_us, t_step_draft_us)
-			if metrics_ptr.gpu_health != unsafe { nil } {
-				mut gh := metrics_ptr.gpu_health
-				gh.record_activity()
-			}
+		}
+		if !is_dry && metrics_ptr.gpu_health != unsafe { nil } {
+			mut gh := metrics_ptr.gpu_health
+			gh.record_activity()
 		}
 		return scheduler.ForwardVerifyOutput{
 			accepted_count:       accepted

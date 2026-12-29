@@ -66,7 +66,7 @@ export function apiKey() {
     }
     return readStoredKey();
 }
-export async function reqRaw(path, method, body, signal) {
+export async function reqRaw(path, method, body, signal, timeoutMs) {
     const headers = {};
     const k = apiKey();
     if (k.length > 0) {
@@ -79,10 +79,41 @@ export async function reqRaw(path, method, body, signal) {
     if (upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'PATCH' || upperMethod === 'DELETE') {
         headers['X-ESV-Write'] = '1';
     }
-    return fetch(path, { method, headers, body, signal });
+    const canAbort = typeof AbortController === 'function' && typeof setTimeout === 'function';
+    // Default 8000ms GET/HEAD timeout bounds response headers only; body readers like SSE pass their own signal.
+    const defaultTimeoutMs = (!signal && (upperMethod === 'GET' || upperMethod === 'HEAD')) ? 8000 : 0;
+    const effTimeoutMs = (timeoutMs !== undefined && Number.isFinite(timeoutMs)) ? timeoutMs : defaultTimeoutMs;
+    if (!canAbort || !(effTimeoutMs > 0)) {
+        return fetch(path, { method, headers, body, signal });
+    }
+    const ctrl = new AbortController();
+    let onCallerAbort = null;
+    if (signal) {
+        if (signal.aborted) {
+            try { ctrl.abort(signal.reason); } catch (_e) { try { ctrl.abort(); } catch (_e2) { } }
+        }
+        else if (typeof signal.addEventListener === 'function') {
+            onCallerAbort = () => {
+                try { ctrl.abort(signal.reason); } catch (_e) { try { ctrl.abort(); } catch (_e2) { } }
+            };
+            signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+    }
+    const timerId = setTimeout(() => {
+        try { ctrl.abort(); } catch (_e) { }
+    }, effTimeoutMs);
+    try {
+        return await fetch(path, { method, headers, body, signal: ctrl.signal });
+    }
+    finally {
+        clearTimeout(timerId);
+        if (signal && onCallerAbort && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onCallerAbort);
+        }
+    }
 }
-export async function reqJson(path, method, body, signal) {
-    const r = await reqRaw(path, method, body, signal);
+export async function reqJson(path, method, body, signal, timeoutMs) {
+    const r = await reqRaw(path, method, body, signal, timeoutMs);
     const txt = await r.text();
     if (!r.ok) {
         let detail = txt;
@@ -177,7 +208,8 @@ export function isNearBottom(node, thresholdPx) {
 export const ESV_SSE_MAX_ATTEMPTS = 8;
 export const ESV_SSE_BASE_BACKOFF_MS = 1000;
 export const ESV_SSE_MAX_BACKOFF_MS = 30000;
-export const ESV_SSE_SNAPSHOT_INTERVAL_MS = 5000;
+export const ESV_SSE_SNAPSHOT_INTERVAL_MS = 10000;
+export const ESV_POLL_MAX_BACKOFF_MS = 30000;
 export const ESV_SSE_SETTLE_MS = 400;
 export const ESV_SSE_MAX_SETTLE_MS = 1600;
 export const ESV_SSE_KEEPALIVE_MS = 25000;
@@ -196,7 +228,32 @@ export const esvSseState = {
     keepaliveTimer: 0,
     lastKeepaliveAt: 0,
     sawHello: false,
+    pollErrBackoffMs: 0,
+    pollNextAllowedAt: 0,
 };
+export function esvRecordPollSuccess() {
+    esvSseState.pollErrBackoffMs = 0;
+    esvSseState.pollNextAllowedAt = 0;
+}
+export function esvRecordPollError(basePollMs) {
+    const base = Math.max(1000, Number(basePollMs) || 2000);
+    const prev = (Number.isFinite(esvSseState.pollErrBackoffMs) && esvSseState.pollErrBackoffMs > 0)
+        ? esvSseState.pollErrBackoffMs
+        : 0;
+    const next = Math.min(ESV_POLL_MAX_BACKOFF_MS, prev > 0 ? prev * 2 : base * 2);
+    esvSseState.pollErrBackoffMs = next;
+    esvSseState.pollNextAllowedAt = Date.now() + next;
+    return next;
+}
+export function esvRecordHealthMeta(data) {
+    if (data === null || typeof data !== 'object') {
+        return false;
+    }
+    const enabled = (data.image_engine !== null && typeof data.image_engine === 'object' && data.image_engine.enabled === true)
+        || (Array.isArray(data.capabilities) && data.capabilities.indexOf('image_gen') >= 0);
+    state.imageEngineEnabled = enabled;
+    return enabled;
+}
 export function esvIsSurfaceVisible(node) {
     if (typeof document !== 'undefined' && document.hidden) {
         return false;
@@ -257,7 +314,8 @@ export function esvFlushEdgeRefresh() {
         const activeSurface = (typeof document.querySelector === 'function')
             ? document.querySelector('.tab-panel.active')
             : undefined;
-        if (activeSurface === undefined || esvIsSurfaceVisible(activeSurface)) {
+        if ((activeSurface === undefined || esvIsSurfaceVisible(activeSurface))
+            && !(esvSseState.pollNextAllowedAt > 0 && Date.now() < esvSseState.pollNextAllowedAt)) {
             void pollAll();
         }
     }
@@ -387,6 +445,9 @@ export function esvSyncFallbackPoller() {
             if (activeSurface !== undefined && typeof esvIsSurfaceVisible === 'function' && !esvIsSurfaceVisible(activeSurface)) {
                 return;
             }
+            if (esvSseState.pollNextAllowedAt > 0 && Date.now() < esvSseState.pollNextAllowedAt) {
+                return;
+            }
             pollAll();
         }, state.POLL_MS);
     }
@@ -429,15 +490,20 @@ export function esvDispatchSseEvent(ev) {
         payload = {};
     }
     if (ev.event === 'hello') {
-        const firstHello = esvSseState.lastEpoch < 0;
-        const nextEpoch = Number.isFinite(Number(payload.epoch)) ? Number(payload.epoch) : esvSseState.lastEpoch;
-        const epochChanged = nextEpoch !== esvSseState.lastEpoch;
+        const prevEpoch = esvSseState.lastEpoch;
+        const firstHello = prevEpoch < 0;
+        const nextEpoch = Number.isFinite(Number(payload.epoch)) ? Number(payload.epoch) : prevEpoch;
+        const epochChanged = !firstHello && nextEpoch !== prevEpoch;
+        const recentOk = state.lastOkAt > 0 && (Date.now() - state.lastOkAt) < Math.max(1000, state.POLL_MS);
         esvSseState.sawHello = true;
         esvSseState.attempts = 0;
         esvSseState.usingFallback = false;
         esvSseState.lastEpoch = nextEpoch;
+        if (epochChanged) {
+            state.imageEngineEnabled = undefined;
+        }
         esvSyncKeepaliveTimer();
-        if (firstHello || epochChanged || state.lastOkAt === 0) {
+        if ((firstHello && !state.pollInFlight && !recentOk) || epochChanged || (state.lastOkAt === 0 && !state.pollInFlight)) {
             void pollAll();
         }
         return;
@@ -468,7 +534,11 @@ export function esvScheduleSseReconnect(wasCleanSnapshot) {
     }
     if (wasCleanSnapshot) {
         esvSyncFallbackPoller();
-        const waitMs = Math.max(state.POLL_MS, ESV_SSE_SNAPSHOT_INTERVAL_MS);
+        const baseWaitMs = Math.max(state.POLL_MS, ESV_SSE_SNAPSHOT_INTERVAL_MS);
+        const backoffMs = (Number.isFinite(esvSseState.pollErrBackoffMs) && esvSseState.pollErrBackoffMs > 0)
+            ? esvSseState.pollErrBackoffMs
+            : 0;
+        const waitMs = Math.max(baseWaitMs, backoffMs);
         esvSseState.reconnectTimer = window.setTimeout(() => {
             esvSseState.reconnectTimer = 0;
             void esvConnectSseStream();

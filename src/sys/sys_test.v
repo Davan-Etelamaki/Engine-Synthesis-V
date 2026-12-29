@@ -110,6 +110,99 @@ fn test_hardware_resource_guard_parsing_cgroup_and_reservations() {
 	release_host_ram_reservation(r1)
 	_, inflight, _ := host_ram_guard_stats()
 	assert inflight == 0
+	// Verify cgroup v2 memory.high < memory.max, memory.high="max", nested slice memory.high,
+	// memory.swap.max not added to available_bytes, cgroup v1 parent walk + soft_limit_in_bytes,
+	// read_host_gc_usage, and probe_hardware_resources_cached.
+	os.write_file(os.join_path(parent_dir, 'memory.high'), '10737418240\n') or { panic(err) } // 10 GiB
+	os.write_file(os.join_path(parent_dir, 'memory.swap.max'), '2147483648\n') or { panic(err) } // 2 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), 'max\n') or { panic(err) }
+	cg_hi := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_hi.active
+	assert cg_hi.high_bytes == u64(10) * 1024 * 1024 * 1024
+	assert cg_hi.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_hi.limit_bytes == u64(10) * 1024 * 1024 * 1024
+	assert cg_hi.swap_limit_bytes == u64(2) * 1024 * 1024 * 1024
+	assert cg_hi.available_bytes == u64(6) * 1024 * 1024 * 1024 // swap NOT added
+
+	// Leaf memory.high tighter than parent memory.max.
+	os.write_file(os.join_path(parent_dir, 'memory.high'), 'max\n') or { panic(err) }
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), '8589934592\n') or { panic(err) } // 8 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.current'), '1073741824\n') or { panic(err) } // 1 GiB
+	cg_nested_hi := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_nested_hi.active
+	assert cg_nested_hi.high_bytes == u64(8) * 1024 * 1024 * 1024
+	assert cg_nested_hi.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_nested_hi.limit_bytes == u64(8) * 1024 * 1024 * 1024
+	assert cg_nested_hi.available_bytes == u64(7) * 1024 * 1024 * 1024
+
+	// Cgroup v2 memory.high="max" falls back cleanly to memory.max.
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), 'max\n') or { panic(err) }
+	cg_max_only := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_max_only.active
+	assert cg_max_only.high_bytes == 0
+	assert cg_max_only.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_max_only.level_high_bytes == 0
+	assert cg_max_only.level_max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_max_only.limit_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_max_only.available_bytes == u64(12) * 1024 * 1024 * 1024
+
+	// Nested mismatch regression: parent (max=16G, cur=12G, high=max) wins over leaf
+	// (high=10G, cur=1G, max=max). Level fields must match winning parent so ratio is
+	// 12/16 = 0.75, NOT 12/10 = 1.20.
+	os.write_file(os.join_path(parent_dir, 'memory.high'), 'max\n') or { panic(err) }
+	os.write_file(os.join_path(parent_dir, 'memory.max'), '17179869184\n') or { panic(err) } // 16 GiB
+	os.write_file(os.join_path(parent_dir, 'memory.current'), '12884901888\n') or { panic(err) } // 12 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.high'), '10737418240\n') or { panic(err) } // 10 GiB
+	os.write_file(os.join_path(leaf_dir, 'memory.max'), 'max\n') or { panic(err) }
+	os.write_file(os.join_path(leaf_dir, 'memory.current'), '1073741824\n') or { panic(err) } // 1 GiB
+	cg_win_parent := read_cgroup_mem_for_root('0::/user.slice/app.service\n', tmp_root)
+	assert cg_win_parent.active
+	assert cg_win_parent.current_bytes == u64(12) * 1024 * 1024 * 1024
+	assert cg_win_parent.high_bytes == u64(10) * 1024 * 1024 * 1024
+	assert cg_win_parent.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_win_parent.level_high_bytes == 0
+	assert cg_win_parent.level_max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_win_parent.limit_bytes == u64(16) * 1024 * 1024 * 1024
+	win_lim := min_nonzero_u64(cg_win_parent.level_high_bytes, cg_win_parent.level_max_bytes)
+	win_ratio := f64(cg_win_parent.current_bytes) / f64(win_lim)
+	assert win_ratio > 0.74 && win_ratio < 0.76
+
+	// Cgroup v1 nested parent soft_limit_in_bytes walk.
+	v1_parent := os.join_path(tmp_root, 'memory', 'kubepods')
+	v1_leaf := os.join_path(v1_parent, 'pod1')
+	os.mkdir_all(v1_leaf) or { panic(err) }
+	os.write_file(os.join_path(v1_parent, 'memory.soft_limit_in_bytes'), '6442450944\n') or { panic(err) } // 6 GiB
+	os.write_file(os.join_path(v1_parent, 'memory.limit_in_bytes'), '17179869184\n') or { panic(err) } // 16 GiB
+	os.write_file(os.join_path(v1_parent, 'memory.usage_in_bytes'), '2147483648\n') or { panic(err) } // 2 GiB
+	os.write_file(os.join_path(v1_leaf, 'memory.limit_in_bytes'), '9223372036854771712\n') or { panic(err) }
+	cg_v1 := read_cgroup_mem_for_root('6:cpu,memory:/kubepods/pod1\n', tmp_root)
+	assert cg_v1.active
+	assert cg_v1.high_bytes == u64(6) * 1024 * 1024 * 1024
+	assert cg_v1.max_bytes == u64(16) * 1024 * 1024 * 1024
+	assert cg_v1.limit_bytes == u64(6) * 1024 * 1024 * 1024
+	assert cg_v1.available_bytes == u64(4) * 1024 * 1024 * 1024
+
+	assert min_nonzero_u64(0, 42) == 42
+	assert min_nonzero_u64(42, 0) == 42
+	assert min_nonzero_u64(10, 20) == 10
+	assert min_nonzero_u64(0, 0) == 0
+
+	gc_usage := read_host_gc_usage()
+	$if gcboehm ? {
+		assert gc_usage.heap_bytes > 0
+		assert gc_usage.total_bytes >= gc_usage.heap_bytes || gc_usage.total_bytes > 0
+	} $else {
+		assert gc_usage.heap_bytes == 0
+	}
+
+	c1 := probe_hardware_resources_cached('/', 60_000)
+	c2 := probe_hardware_resources_cached('/', 60_000)
+	assert c1.meminfo_ok && c2.meminfo_ok
+	assert c1.host_ram_total_bytes == c2.host_ram_total_bytes
+	assert c1.process_rss_bytes == c2.process_rss_bytes
+	c0 := probe_hardware_resources_cached('/', 0)
+	assert c0.meminfo_ok && c0.host_ram_total_bytes == c1.host_ram_total_bytes
+
 	clamped := clamp_host_ram_budget_bytes(u64(1) << 50, 'sys_test.clamp') or { panic(err) }
 	assert clamped > 0 && clamped <= hw.effective_available_bytes
 }

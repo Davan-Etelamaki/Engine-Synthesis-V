@@ -548,27 +548,6 @@ fn bootstrap_refuses_insecure_bind(host string, has_configured_auth bool) bool {
 	return !bootstrap_bind_host_is_loopback(host) && !has_configured_auth
 }
 
-fn clamp_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int, allocatable_bytes u64) (int, int, int, bool) {
-	k := if kv_mb > 0 { kv_mb } else { 0 }
-	r := if rec_mb > 0 { rec_mb } else { 0 }
-	m := if mm_mb > 0 { mm_mb } else { 0 }
-	total := i64(k) + i64(r) + i64(m)
-	if total <= 0 {
-		return k, r, m, false
-	}
-	allowed_mb := i64(allocatable_bytes / (1024 * 1024))
-	if total <= allowed_mb {
-		return k, r, m, false
-	}
-	if allowed_mb <= 0 {
-		return 0, 0, 0, true
-	}
-	new_k := int((i64(k) * allowed_mb) / total)
-	new_r := int((i64(r) * allowed_mb) / total)
-	new_m := int((i64(m) * allowed_mb) / total)
-	return new_k, new_r, new_m, true
-}
-
 fn sync_cuda_atomics_from_config(cfg &config.RuntimeConfig) {
 	cuda.sync_atomic_knobs(cfg.cuda_atomic_knobs())
 }
@@ -657,20 +636,33 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	hw := cuda.probe_hardware_resources(snap.disk_tier_path)
 	guard_denials, guard_inflight, guard_reserve := cuda.host_ram_guard_stats()
 	println('[engine-synthesis] hardware_resources: host_ram_avail_mib=${hw.host_ram_available_bytes / (1024 * 1024)} effective_avail_mib=${hw.effective_available_bytes / (1024 * 1024)} allocatable_mib=${hw.allocatable_bytes / (1024 * 1024)} reserve_mib=${guard_reserve / (1024 * 1024)} cgroup_active=${hw.cgroup_active} cgroup_limit_mib=${hw.cgroup_limit_bytes / (1024 * 1024)} gpu_vram_free_mib=${hw.gpu_vram_free_bytes / (1024 * 1024)} bottleneck=${hw.bottleneck} guard_denials=${guard_denials} guard_inflight=${guard_inflight}')
-	total_sysmem_mb := snap.sysmem_kv_mb + snap.sysmem_recurrent_mb + snap.sysmem_multimodal_mb
-	if total_sysmem_mb > 0 {
-		req_bytes := u64(total_sysmem_mb) * 1024 * 1024
-		allowed_bytes := cuda.clamp_host_ram_budget_bytes(req_bytes, 'bootstrap.sysmem_budgets') or {
-			eprintln('[engine-synthesis] host RAM guard error: ${err}')
-			exit(2)
+	mut qmodel_ptr := &qwen4.Qwen4ExpModel(unsafe { nil })
+	mut is_embed_only := false
+	mut manifest_opt := ?loader_manifest.ModelManifest(none)
+	if snap.model_dir.len > 0 && !sopt.img_only {
+		manifest := runtime.load_model_manifest(snap.model_dir) or {
+			eprintln('[engine-synthesis] manifest error: ${err}')
+			exit(1)
 		}
-		new_kv, new_rec, new_mm, clamped := clamp_startup_sysmem_budgets(snap.sysmem_kv_mb,
-			snap.sysmem_recurrent_mb, snap.sysmem_multimodal_mb, allowed_bytes)
-		if clamped {
-			eprintln('[engine-synthesis] warning: clamping startup sysmem budgets (kv=${snap.sysmem_kv_mb}MiB + recurrent=${snap.sysmem_recurrent_mb}MiB + mm=${snap.sysmem_multimodal_mb}MiB = ${total_sysmem_mb}MiB) -> (kv=${new_kv}MiB + recurrent=${new_rec}MiB + mm=${new_mm}MiB) to fit allocatable host RAM (${allowed_bytes / (1024 * 1024)}MiB)')
-			snap.sysmem_kv_mb = new_kv
-			snap.sysmem_recurrent_mb = new_rec
-			snap.sysmem_multimodal_mb = new_mm
+		is_embed_only = is_embedding_only_model(&manifest.cfg)
+		manifest_opt = manifest
+	}
+	if is_embed_only {
+		snap = store.set_startup_sysmem_budgets(0, 0, 0)
+	} else {
+		total_sysmem_mb := snap.sysmem_kv_mb + snap.sysmem_recurrent_mb + snap.sysmem_multimodal_mb
+		if total_sysmem_mb > 0 {
+			req_bytes := u64(total_sysmem_mb) * 1024 * 1024
+			allowed_bytes := cuda.clamp_host_ram_budget_bytes(req_bytes, 'bootstrap.sysmem_budgets') or {
+				eprintln('[engine-synthesis] host RAM guard error: ${err}')
+				exit(2)
+			}
+			new_kv, new_rec, new_mm, clamped := clamp_startup_sysmem_budgets(snap.sysmem_kv_mb,
+				snap.sysmem_recurrent_mb, snap.sysmem_multimodal_mb, allowed_bytes)
+			if clamped {
+				eprintln('[engine-synthesis] warning: clamping startup sysmem budgets (kv=${snap.sysmem_kv_mb}MiB + recurrent=${snap.sysmem_recurrent_mb}MiB + mm=${snap.sysmem_multimodal_mb}MiB = ${total_sysmem_mb}MiB) -> (kv=${new_kv}MiB + recurrent=${new_rec}MiB + mm=${new_mm}MiB) to fit allocatable host RAM (${allowed_bytes / (1024 * 1024)}MiB)')
+				snap = store.set_startup_sysmem_budgets(new_kv, new_rec, new_mm)
+			}
 		}
 	}
 	if !opts.dry_run && snap.loop_passes > 1 && snap.loop_overlay_path.len > 0
@@ -684,18 +676,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 			println('[engine-synthesis] generation_config.json eos_token_ids=${gen_cfg.eos_token_ids}')
 		}
 	}
-	mut qmodel_ptr := &qwen4.Qwen4ExpModel(unsafe { nil })
-	mut is_embed_only := false
-	mut manifest_opt := ?loader_manifest.ModelManifest(none)
-	if snap.model_dir.len > 0 && !sopt.img_only {
-		manifest := runtime.load_model_manifest(snap.model_dir) or {
-			eprintln('[engine-synthesis] manifest error: ${err}')
-			exit(1)
-		}
-		is_embed_only = is_embedding_only_model(&manifest.cfg)
-		manifest_opt = manifest
-	}
-	mut total_kv_toks := config.total_context_tokens(snap)
+	mut total_kv_toks := if is_embed_only { i64(0) } else { config.total_context_tokens(snap) }
 	mut vram_gib := f64(0.0)
 	mut loaded_tensors := 0
 	mut loaded_layers := 0
@@ -961,6 +942,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		return eng_ptr
 	}
 	opts.csr_graph_search_fn = run_storage_csr_graph_search
+	opts.embed_only = is_embed_only
 	mut handler := srv_http.new_handler(mut store, mut pt, opts)
 	if qmodel_ptr != unsafe { nil } {
 		if qmodel_ptr.active_arch.family == .nemochonk {
@@ -1163,13 +1145,31 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	} else {
 		'synthetic/unloaded'
 	}
-	prefix_tiers_summary := 'ram=${snap.sysmem_kv_mb}MiB, rec=${snap.sysmem_recurrent_mb}MiB, ${disk_tier_summary}'
+	prefix_tiers_summary := if is_embed_only {
+		'off'
+	} else {
+		'ram=${snap.sysmem_kv_mb}MiB, rec=${snap.sysmem_recurrent_mb}MiB, ${disk_tier_summary}'
+	}
+	// /metrics requires dedicated metrics_token when configured, or inherits api/scoped auth otherwise.
+	metrics_auth := if token_store.metrics_token_hash.len > 0 {
+		'token'
+	} else if has_auth {
+		'inherited'
+	} else {
+		'false'
+	}
 	println('[engine-synthesis] Ready')
-	println('  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${has_auth}, metrics_auth=${token_store.metrics_token_hash.len > 0}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, ui_manifest=${ui_manifest.len}B, log=${sopt.log_format}/${sopt.log_level})')
+	println('  Listen   : http://${bind_addr} (served=${snap.served_name}, auth=${has_auth}, metrics_auth=${metrics_auth}, cidrs=${cidr_rules.len}, otlp=${snap.otlp_endpoint.len > 0}, chunked_sse=true, ui_manifest=${ui_manifest.len}B, log=${sopt.log_format}/${sopt.log_level})')
 	println('  Model    : ${model_summary}')
-	println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})')
-	println('  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}')
-	println('  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
+	if is_embed_only {
+		println('  VRAM     : ${vram_gib:.1f} GiB (embedding-only)')
+		println('  Capacity : pooling=${snap.pooling_mode}, kv_cache=off, demo_tiny=${snap.demo_tiny}')
+		println('  Accel    : draft=off, graphs=0, prefix_tiers=[${prefix_tiers_summary}]')
+	} else {
+		println('  VRAM     : ${vram_gib:.1f} GiB (cache_mode=${opts.cache_mode}, kv_codec=${snap.kv_codec}, kv_pages=${num_pages})')
+		println('  Capacity : batch=${snap.max_batch_size}, max_seq=${snap.max_seq_len}, total_kv=${total_kv_toks}, profile=${snap.prefill_profile}, demo_tiny=${snap.demo_tiny}')
+		println('  Accel    : draft=${snap.draft_mode}(k=${snap.draft_tokens}), graphs=${snap.graph_buckets.len}, prefix_tiers=[${prefix_tiers_summary}]')
+	}
 	mut hub := telemetry.new_telemetry_hub(64, [
 		telemetry.AlertRule{
 			name:      'vram_high'
@@ -1194,27 +1194,33 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	mut gh_interval := snap.gpu_health_interval_s
 	mut gh_stall := snap.stall_sentinel_s
 	mut gh_exit := snap.exit_if_gpu_dead
+	mut loop_cfg_epoch := snap.epoch
+	watchdog_stop := chan bool{cap: 1}
+	watchdog_done := chan bool{cap: 1}
+	spawn handler_ptr.start_host_rss_watchdog_loop(watchdog_stop, watchdog_done)
 	handler.sched.stage_prof.nvtx.push_range('serve_loop')
 	for !shutdown_requested() {
-		loop_cfg := store.snapshot()
-		if loop_cfg.gpu_health_interval_s != gh_interval || loop_cfg.stall_sentinel_s != gh_stall
-			|| loop_cfg.exit_if_gpu_dead != gh_exit {
-			gh_interval = loop_cfg.gpu_health_interval_s
-			gh_stall = loop_cfg.stall_sentinel_s
-			gh_exit = loop_cfg.exit_if_gpu_dead
-			// Preserve the live gpu_health pointer shared with HTTP workers and
-			// handler.metrics so active_requests / last_activity_ns are never
-			// reset or orphaned mid-flight.
-			gpu_health.update_config(gh_interval, gh_stall, gh_exit)
-			eprintln('[engine-synthesis] info: gpu_health config updated (interval_s=${gh_interval}, stall_s=${gh_stall}, exit_dead=${gh_exit}); live probe pointer preserved')
+		if store.current_epoch() != loop_cfg_epoch {
+			loop_cfg := store.snapshot()
+			loop_cfg_epoch = loop_cfg.epoch
+			if loop_cfg.gpu_health_interval_s != gh_interval || loop_cfg.stall_sentinel_s != gh_stall
+				|| loop_cfg.exit_if_gpu_dead != gh_exit {
+				gh_interval = loop_cfg.gpu_health_interval_s
+				gh_stall = loop_cfg.stall_sentinel_s
+				gh_exit = loop_cfg.exit_if_gpu_dead
+				// Preserve live gpu_health pointer shared with workers and handler.metrics.
+				gpu_health.update_config(gh_interval, gh_stall, gh_exit)
+				eprintln('[engine-synthesis] info: gpu_health config updated (interval_s=${gh_interval}, stall_s=${gh_stall}, exit_dead=${gh_exit}); live probe pointer preserved')
+			}
 		}
 		if !check_serve_watchdogs(mut gpu_health, mut lifeline, snap.lifeline_ppid) {
 			break
 		}
 		mut conn := listener.accept() or {
 			if err.code() == net.err_timed_out_code {
-				if gpu_health.check_stall() {
-					eprintln('[engine-synthesis] warning: GPU health probe detected request stall')
+				should_log, elapsed_s, active_reqs := gpu_health.check_stall_should_log()
+				if should_log {
+					eprintln('[engine-synthesis] warning: GPU health probe detected request stall elapsed_s=${elapsed_s:.1f} active_requests=${active_reqs}')
 				}
 				continue
 			}
@@ -1304,6 +1310,12 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
 	conn_wg.wait()
 	println('[engine-synthesis] shutdown: conn_wg drained')
+	// Stop watchdog before owner.stop() so run_barrier never falls back during teardown.
+	select {
+		watchdog_stop <- true {}
+		else {}
+	}
+	_ = <-watchdog_done
 	if handler.owner != unsafe { nil } {
 		handler.owner.stop()
 		println('[engine-synthesis] shutdown: owner stopped')
@@ -1443,35 +1455,13 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts srv_http.ServerOptions,
 		drop_rep := telemetry.drop_model_dir_page_cache(shutdown_cfg.model_dir)
 		println('[engine-synthesis] dropped OS page cache on exit: files=${drop_rep.files_dropped} bytes=${drop_rep.bytes_dropped} errors=${drop_rep.errors}')
 	}
-	if have_boot_res_snap {
-		if shut_snap := contracts.capture_resource_snapshot(false) {
-			res_limits := contracts.ResourceLimits{
-				max_rss_growth_kb: 256 * 1024
-				max_thread_growth: 16
-				max_fd_growth:     64
-			}
-			if assert_res_on_shutdown {
-				contracts.assert_resource_invariance(boot_res_snap, shut_snap, res_limits,
-					'serve_shutdown')
-			} else {
-				res_delta := contracts.check_resource_invariance(boot_res_snap, shut_snap,
-					res_limits, 'serve_shutdown') or {
-					eprintln('[engine-synthesis] warning: ${err}')
-					contracts.compute_resource_delta(boot_res_snap, shut_snap)
-				}
-				println('[engine-synthesis] shutdown: resource_delta rss_kb=${res_delta.rss_growth_kb} threads=${res_delta.thread_growth} fds=${res_delta.fd_growth}')
-			}
-		} else {
-			eprintln('[engine-synthesis] warning: shutdown resource snapshot unavailable: ${err}')
+	if handler.sched != unsafe { nil } {
+		handler.sched.gdn_milestones.free_slabs()
+		cleared_chats, freed_chat_bytes := handler.sched.host_chats.clear_for_pressure()
+		if cleared_chats > 0 {
+			println('[engine-synthesis] shutdown: cleared ${cleared_chats} host_chats entries (${freed_chat_bytes}B)')
 		}
 	}
+	check_serve_shutdown_resources(have_boot_res_snap, boot_res_snap, assert_res_on_shutdown)
 	println('[engine-synthesis] shutdown: done')
-}
-
-fn validate_backend_cli(req &infra.BackendStartupRequest) {
-	dec := infra.validate_backend_startup_with_env(*req, telemetry.probe_host_ram_gib(), build_host_gpu_env_probe()) or {
-		eprintln('[engine-synthesis] backend configuration error: ${err}')
-		exit(2)
-	}
-	println('[backend] selected=${dec.selected.backend} vendor=${dec.selected.vendor} arch=${dec.selected.arch_tag} detected=${dec.detected.len} vulkan_smem=${dec.vulkan_checked} seismic=${dec.seismic_checked} nvrtc_flags=${dec.nvrtc_flags.len} peer_staged=${dec.peer_plan.requires_host_staging} uma_guard=${dec.uma_checked}')
 }

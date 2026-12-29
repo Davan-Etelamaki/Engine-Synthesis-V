@@ -39,10 +39,12 @@ pub fn new_vision_encoder(model_dir string, manifest contracts.VisionTensorSourc
 		|| vidx.find_tensor('visual.pos_embed.weight') != none {
 		vcfg.key_prefix = 'visual'
 	}
-	enc_cache_bytes := if cache_mb > 0 {
-		u64(cache_mb) * 1024 * 1024
+	raw_mb := if cache_mb > 0 { cache_mb / 2 } else { 0 }
+	enc_cache_mb := if cache_mb > 0 { cache_mb - raw_mb } else { 0 }
+	enc_cache := if enc_cache_mb > 0 {
+		new_vision_encoder_cache(64, u64(enc_cache_mb) * 1024 * 1024)
 	} else {
-		u64(512) * 1024 * 1024
+		new_vision_encoder_cache_disabled()
 	}
 	return VisionEncoder{
 		model_dir:     model_dir
@@ -51,13 +53,31 @@ pub fn new_vision_encoder(model_dir string, manifest contracts.VisionTensorSourc
 		vcfg:          vcfg
 		gpu_stream:    cuda.stream_create_non_blocking()
 		gpu_mu:        sync.new_mutex()
-		encoder_cache: new_vision_encoder_cache(64, enc_cache_bytes)
+		encoder_cache: enc_cache
 		cache:         new_multimodal_cache(ImagePatchConfig{
-			enabled:         cache_mb > 0
-			sysmem_cache_mb: cache_mb
+			enabled:         raw_mb > 0
+			sysmem_cache_mb: raw_mb
 			patch_size:      vcfg.patch_size
 		})
 	}
+}
+
+// evict_caches_for_pressure evicts all unpinned entries (total_pinned_rows == 0)
+// from encoder_cache and unpinned raw/embed/video entries from cache atomically.
+// Lock order: encoder_cache.gate_mu -> encoder_cache.mu -> cache.mu.
+// MultimodalCache never acquires encoder_cache locks, so this order is deadlock-free.
+pub fn (mut v VisionEncoder) evict_caches_for_pressure() int {
+	v.encoder_cache.gate_mu.lock()
+	defer {
+		v.encoder_cache.gate_mu.unlock()
+	}
+	v.encoder_cache.mu.lock()
+	defer {
+		v.encoder_cache.mu.unlock()
+	}
+	enc_evicted, pinned_hashes := v.encoder_cache.evict_unpinned_entries_unlocked()
+	mm_evicted := v.cache.evict_unpinned_entries(pinned_hashes)
+	return enc_evicted + mm_evicted
 }
 
 pub fn (mut ve VisionEncoder) close() {

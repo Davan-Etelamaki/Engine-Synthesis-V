@@ -6,6 +6,7 @@ module core
 
 import config
 import contracts
+import cuda
 import draft.store
 import kv.core as kv_core
 import scheduler.infra
@@ -249,4 +250,63 @@ fn test_shared_graph_pool_guard_full_key_and_shapes() {
 	g.validate_pool_invariants() or {
 		assert false, 'validate_pool_invariants failed: ${err}'
 	}
+}
+
+fn test_enqueue_post_done_snapshot_skips_empty_payload_and_keeps_real_payload() {
+	mut s := make_review_test_scheduler(8, 4)
+	job := Job{
+		id:     77
+		tokens: [u32(10), 11, 12, 13]
+	}
+	// Empty page_ids and empty state bytes must not enqueue a hollow copy.
+	s.enqueue_post_done_snapshot(&job, 'stop', []int{}, []u8{})
+	assert s.deferred_copies.pending.len == 0
+	s.finalize_step_batch_epilogue(0, 1_000_000, 0, 0, 0, 0, 0, 0, 0, 0, 4)
+	assert s.deferred_copies.committed_count == 0
+	assert s.deferred_copies.bytes_copied == 0
+	assert s.host_chats.len() == 0
+
+	// Real state bytes must still enqueue and drain into host_chats.
+	payload := [u8(0x11), 0x22, 0x33, 0x44]
+	s.enqueue_post_done_snapshot(&job, 'stop', []int{}, payload)
+	assert s.deferred_copies.pending.len == 1
+	s.finalize_step_batch_epilogue(0, 1_000_000, 0, 0, 0, 0, 0, 0, 0, 0, 4)
+	assert s.deferred_copies.pending.len == 0
+	assert s.deferred_copies.committed_count == 1
+	assert s.deferred_copies.bytes_copied == u64(payload.len * 2)
+	assert s.host_chats.len() == 1
+}
+
+fn test_gpu_health_check_stall_should_log_edge_and_rate_limit() {
+	mut probe := cuda.new_gpu_health_probe(5, 10, false, '')
+	base_ns := i64(1_000_000_000_000)
+	sec_ns := i64(1_000_000_000)
+	probe.set_active_requests(2)
+	probe.set_activity_ns(base_ns)
+
+	// Before stall threshold: no log.
+	log0, el0, act0 := probe.check_stall_should_log_at(base_ns + 9 * sec_ns)
+	assert !log0 && el0 == 0.0 && act0 == 2
+
+	// If check_stall_at transitioned to .stalled first, the first stderr check still logs once.
+	assert probe.check_stall_at(base_ns + 10 * sec_ns)
+	log1, el1, act1 := probe.check_stall_should_log_at(base_ns + 12 * sec_ns)
+	assert log1 && el1 >= 11.9 && el1 <= 12.1 && act1 == 2
+	assert probe.snapshot().stall_count == 1
+
+	// Within 30s window: suppressed.
+	log2, el2, act2 := probe.check_stall_should_log_at(base_ns + 41 * sec_ns)
+	assert !log2 && el2 >= 40.9 && el2 <= 41.1 && act2 == 2
+
+	// At 30s elapsed since previous log: logs again without bumping stall_count.
+	log3, el3, act3 := probe.check_stall_should_log_at(base_ns + 42 * sec_ns)
+	assert log3 && el3 >= 41.9 && el3 <= 42.1 && act3 == 2
+	assert probe.snapshot().stall_count == 1
+
+	// Activity clears stall and resets rate-limit so a new stall logs immediately.
+	probe.record_activity()
+	probe.set_activity_ns(base_ns + 50 * sec_ns)
+	log4, el4, act4 := probe.check_stall_should_log_at(base_ns + 60 * sec_ns)
+	assert log4 && el4 >= 9.9 && el4 <= 10.1 && act4 == 2
+	assert probe.snapshot().stall_count == 2
 }

@@ -95,6 +95,7 @@ mut:
 	fault_log_path      string
 	last_probe_ns       i64
 	last_activity_ns    i64
+	last_stall_log_ns   i64
 	active_requests     int
 	status              GpuHealthStatus = .healthy
 	sticky_fault_rc     int
@@ -176,7 +177,7 @@ pub fn append_fault_log(path string, entry FaultLogEntry) ! {
 		return
 	}
 	parent := os.dir(path)
-	if parent.len > 0 && parent != '.' && !os.is_dir(parent) {
+	if parent != '.' && !os.is_dir(parent) {
 		os.mkdir_all(parent)!
 	}
 	mut f := os.open_append(path)!
@@ -187,7 +188,7 @@ pub fn append_fault_log(path string, entry FaultLogEntry) ! {
 }
 
 pub fn read_fault_log(path string) []string {
-	if path.len == 0 || !os.is_file(path) {
+	if !os.is_file(path) {
 		return []string{}
 	}
 	content := os.read_file(path) or { return []string{} }
@@ -238,6 +239,7 @@ pub fn (mut p GpuHealthProbe) record_activity() {
 	}
 	if p.status == .stalled {
 		p.status = .healthy
+		p.last_stall_log_ns = 0
 	}
 }
 
@@ -375,6 +377,42 @@ pub fn (mut p GpuHealthProbe) check_stall_at(now_ns i64) bool {
 		return true
 	}
 	return false
+}
+
+const stall_log_interval_ns = i64(30) * 1_000_000_000
+
+// check_stall_should_log_at evaluates stall state with edge-triggered initial
+// reporting and a 30s rate limit while remaining stalled.
+pub fn (mut p GpuHealthProbe) check_stall_should_log_at(now_ns i64) (bool, f64, int) {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.stall_timeout_s <= 0 || p.active_requests <= 0 || p.status == .sticky_fault {
+		return false, 0.0, p.active_requests
+	}
+	elapsed_ns := now_ns - p.last_activity_ns
+	limit_ns := i64(p.stall_timeout_s) * 1_000_000_000
+	if elapsed_ns < limit_ns {
+		return false, 0.0, p.active_requests
+	}
+	elapsed_s := f64(elapsed_ns) / 1e9
+	transitioned := p.status != .stalled
+	if transitioned {
+		p.status = .stalled
+		p.stall_count++
+		p.log_fault_locked('gpu_stall', 0, 'engine stalled for ${elapsed_ns / 1_000_000_000}s with ${p.active_requests} active request(s)',
+			'warn_stall')
+	}
+	if transitioned || p.last_stall_log_ns == 0 || (now_ns - p.last_stall_log_ns) >= stall_log_interval_ns {
+		p.last_stall_log_ns = now_ns
+		return true, elapsed_s, p.active_requests
+	}
+	return false, elapsed_s, p.active_requests
+}
+
+pub fn (mut p GpuHealthProbe) check_stall_should_log() (bool, f64, int) {
+	return p.check_stall_should_log_at(time.now().unix_nano())
 }
 
 pub fn (mut p GpuHealthProbe) check_stall() bool {

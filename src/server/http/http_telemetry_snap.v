@@ -190,26 +190,69 @@ pub fn (mut h Handler) get_telemetry_snapshot() infra.TelemetrySnapshot {
 }
 
 pub const host_rss_default_high_water_bytes = u64(8) * 1024 * 1024 * 1024
+pub const host_rss_gc_growth_step_bytes = u64(512) * 1024 * 1024
+pub const host_rss_gc_recheck_interval_ms = u64(300_000)
 const host_rss_watchdog_min_interval_ms = u64(15_000)
 
-pub fn host_rss_high_water_bytes(host_ram_limit_mb int) u64 {
-	if host_ram_limit_mb > 0 {
-		lim_bytes := u64(host_ram_limit_mb) * 1024 * 1024
-		return (lim_bytes * 3) / 4
+pub fn host_rss_high_water_bytes_with_cgroup(host_ram_limit_mb int, cgroup_high u64, cgroup_max u64) u64 {
+	if cgroup_high == 0 && cgroup_max == 0 {
+		return host_rss_high_water_bytes(host_ram_limit_mb)
 	}
-	return host_rss_default_high_water_bytes
+	cfg_lim := if host_ram_limit_mb > 0 {
+		u64(host_ram_limit_mb) * 1024 * 1024
+	} else {
+		u64(0)
+	}
+	lim := sys.min_nonzero_u64(sys.min_nonzero_u64(cfg_lim, cgroup_high), cgroup_max)
+	if lim == 0 {
+		return host_rss_default_high_water_bytes
+	}
+	return (lim / 4) * 3 + ((lim % 4) * 3) / 4
+}
+
+pub fn host_rss_high_water_bytes(host_ram_limit_mb int) u64 {
+	if host_ram_limit_mb <= 0 {
+		return host_rss_default_high_water_bytes
+	}
+	lim := u64(host_ram_limit_mb) * 1024 * 1024
+	return (lim / 4) * 3 + ((lim % 4) * 3) / 4
+}
+
+fn (h &Handler) is_rss_watchdog_idle() bool {
+	if h.metrics == unsafe { nil } {
+		return true
+	}
+	mut metrics_ref := unsafe { h.metrics }
+	metrics_ref.mu.@lock()
+	active := metrics_ref.active_jobs
+	metrics_ref.mu.unlock()
+	return active == 0
+}
+
+fn (mut h Handler) with_rss_pool_lock(work fn ()) {
+	if h.owner != unsafe { nil } {
+		h.owner.run_barrier(work)
+		return
+	}
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	work()
 }
 
 // check_host_rss_watchdog_at checks process VmRSS when idle (never blocking an active decode
-// step), evicts server caches and runs Boehm GC unmap if RSS exceeds the high-water threshold.
+// step), enforces post-GC growth/interval hysteresis, and runs staged eviction + Boehm GC
+// unmap until RSS drops at or below the cgroup-aware high-water threshold.
 pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) bool {
-	if h.metrics != unsafe { nil } {
-		h.metrics.mu.@lock()
-		active := h.metrics.active_jobs
-		h.metrics.mu.unlock()
-		if active > 0 {
-			return false
-		}
+	if stdatomic.load_u64(&h.rss_watchdog_stopping) != 0 || !h.is_rss_watchdog_idle() {
+		return false
+	}
+	if !stdatomic.compare_and_swap_u64(&h.rss_watchdog_inflight, 0, 1) {
+		return false
+	}
+	defer {
+		stdatomic.store_u64(&h.rss_watchdog_inflight, 0)
 	}
 	prev_ms := stdatomic.load_u64(&h.last_rss_watchdog_ms)
 	if prev_ms > 0 && now_ms >= prev_ms && now_ms - prev_ms < host_rss_watchdog_min_interval_ms {
@@ -223,13 +266,33 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 		return false
 	}
 	cfg := h.cfg_store.snapshot()
-	threshold := host_rss_high_water_bytes(cfg.host_ram_limit_mb)
+	hw := sys.probe_hardware_resources_cached('/', 2000)
+	threshold := host_rss_high_water_bytes_with_cgroup(cfg.host_ram_limit_mb, hw.cgroup_high_bytes,
+		hw.cgroup_max_bytes)
 	if rss <= threshold {
 		return false
 	}
+	last_post_gc := stdatomic.load_u64(&h.last_rss_post_gc_bytes)
+	last_gc_ms := stdatomic.load_u64(&h.last_rss_gc_ms)
+	grew_enough := last_post_gc == 0
+		|| (rss >= last_post_gc && rss - last_post_gc >= host_rss_gc_growth_step_bytes)
+	interval_elapsed := now_ms >= last_gc_ms && now_ms - last_gc_ms >= host_rss_gc_recheck_interval_ms
+	if !grew_enough && !interval_elapsed {
+		return false
+	}
+	if stdatomic.load_u64(&h.rss_watchdog_stopping) != 0 || !h.is_rss_watchdog_idle() {
+		_ = stdatomic.compare_and_swap_u64(&h.last_rss_watchdog_ms, now_ms, prev_ms)
+		return false
+	}
+	// Stage 1: small HTTP/search/response/p3 caches, branch memo, and page-table response cache.
+	// Do not roll back last_rss_watchdog_ms once Stage 1 begins mutating caches.
 	mut http_cache := h.web_tools_st.http_fetch_cache
 	http_evicted := http_cache.evict_for_pressure()
-	resp_evicted := if h.infra_st.resp_store != unsafe { nil } { h.infra_st.resp_store.evict_expired() } else { 0 }
+	resp_evicted := if h.infra_st.resp_store != unsafe { nil } {
+		h.infra_st.resp_store.evict_expired()
+	} else {
+		0
+	}
 	mut search_evicted := 0
 	h.tool_ctx_mu.@lock()
 	if h.tool_ctx != unsafe { nil } && h.tool_ctx.search_cache != unsafe { nil } {
@@ -238,9 +301,153 @@ pub fn (mut h Handler) check_host_rss_watchdog_at(now_ms u64, rss_override u64) 
 	h.tool_ctx_mu.unlock()
 	mut p3_st := admin.p3_compat_state(mut h.admin_st)
 	p3_evicted := p3_st.evict_caches_for_pressure()
-	rss_after := sys.trigger_host_gc_unmap()
-	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted}')
+	mut bm_evicted := 0
+	if h.branch_memo != unsafe { nil } {
+		bm_evicted = h.branch_memo.stats().size
+		h.branch_memo.clear()
+	}
+	mut pt_rc_evicted := 0
+	if h.pt != unsafe { nil } && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
+		&& h.is_rss_watchdog_idle() {
+		mut pt_ref := h.pt
+		mut rc_box := &pt_rc_evicted
+		h.with_rss_pool_lock(fn [mut pt_ref, mut rc_box] () {
+			unsafe {
+				*rc_box = pt_ref.response_cache.entries.len
+			}
+			pt_ref.response_cache.entries.clear()
+			pt_ref.response_cache.order.clear()
+			pt_ref.response_cache.tick = 0
+		})
+	}
+	mut rss_after := u64(0)
+	mut did_gc := false
+	if stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
+		rss_after = sys.trigger_host_gc_unmap()
+		did_gc = true
+	}
+	mut vision_evicted := 0
+	mut pt_chats_evicted := 0
+	mut sched_chats_evicted := 0
+	mut dw_evicted := 0
+	mut host_kv_evicted := 0
+	mut gdn_evicted := 0
+	mut ple_trimmed := 0
+	// Stage 2: unpinned vision caches, host chat pools, and idle draft windows.
+	if did_gc && rss_after > threshold && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
+		&& h.is_rss_watchdog_idle() {
+		if h.opts.model != unsafe { nil } && h.opts.model.vision_enc != unsafe { nil } {
+			mut ve := h.opts.model.vision_enc
+			vision_evicted = ve.evict_caches_for_pressure()
+		}
+		if (h.pt != unsafe { nil } || h.sched != unsafe { nil })
+			&& stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
+			mut pt_ref := h.pt
+			mut sched_ref := h.sched
+			mut ptc_box := &pt_chats_evicted
+			mut sc_box := &sched_chats_evicted
+			h.with_rss_pool_lock(fn [mut pt_ref, mut sched_ref, mut ptc_box, mut sc_box] () {
+				if pt_ref != unsafe { nil } {
+					cleared_pt, _ := pt_ref.host_chats_pool.clear_for_pressure()
+					unsafe {
+						*ptc_box = cleared_pt
+					}
+				}
+				if sched_ref != unsafe { nil } {
+					cleared_sc, _ := sched_ref.host_chats.clear_for_pressure()
+					unsafe {
+						*sc_box = cleared_sc
+					}
+				}
+			})
+		}
+		if h.draft_windows != unsafe { nil } && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
+			&& h.is_rss_watchdog_idle() {
+			dw_evicted = h.draft_windows.evict_idle_for_pressure()
+		}
+		if stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
+			rss_after = sys.trigger_host_gc_unmap()
+		}
+	}
+	// Stage 3: host KV pool excess eviction, unpinned GDN slabs, and PLE mmap trim.
+	if did_gc && rss_after > threshold && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
+		&& h.is_rss_watchdog_idle() {
+		excess := rss_after - threshold
+		if h.pt != unsafe { nil } || h.sched != unsafe { nil } {
+			mut pt_ref := h.pt
+			mut sched_ref := h.sched
+			mut hkv_box := &host_kv_evicted
+			mut gdn_box := &gdn_evicted
+			h.with_rss_pool_lock(fn [mut pt_ref, mut sched_ref, excess, mut hkv_box, mut gdn_box] () {
+				if pt_ref != unsafe { nil } {
+					ev_hkv, _ := pt_ref.evict_host_kv_for_pressure(excess)
+					unsafe {
+						*hkv_box = ev_hkv
+					}
+				}
+				if sched_ref != unsafe { nil } {
+					ev_gdn, _, evicted_ids := sched_ref.gdn_milestones.evict_unpinned_slabs_for_pressure()
+					for cid in evicted_ids {
+						if cid >= 0 {
+							sched_ref.radix_tree.clear_gdn_checkpoint(cid)
+							sched_ref.prefix_ring_records.delete(cid)
+						}
+					}
+					unsafe {
+						*gdn_box = ev_gdn
+					}
+				}
+			})
+		}
+		if h.opts.model != unsafe { nil } && stdatomic.load_u64(&h.rss_watchdog_stopping) == 0
+			&& h.is_rss_watchdog_idle() {
+			if mut ple_tbl := h.opts.model.ple {
+				ple_trimmed = ple_tbl.trim_mmap_rss()
+			}
+		}
+		if stdatomic.load_u64(&h.rss_watchdog_stopping) == 0 && h.is_rss_watchdog_idle() {
+			rss_after = sys.trigger_host_gc_unmap()
+		}
+	}
+	if !did_gc {
+		return false
+	}
+	stdatomic.store_u64(&h.last_rss_gc_ms, now_ms)
+	stdatomic.store_u64(&h.last_rss_post_gc_bytes, if rss_after > 0 { rss_after } else { rss })
+	gc := sys.read_host_gc_usage()
+	eprintln('[engine-synthesis] WARN host_rss_watchdog: rss_before_bytes=${rss} rss_after_bytes=${rss_after} threshold_bytes=${threshold} gc_heap_bytes=${gc.heap_bytes} gc_free_bytes=${gc.free_bytes} gc_unmapped_bytes=${gc.unmapped_bytes} evicted_http=${http_evicted} evicted_search=${search_evicted} evicted_resp=${resp_evicted} evicted_p3=${p3_evicted} evicted_branch_memo=${bm_evicted} evicted_pt_rc=${pt_rc_evicted} evicted_vision=${vision_evicted} evicted_pt_chats=${pt_chats_evicted} evicted_sched_chats=${sched_chats_evicted} evicted_draft_win=${dw_evicted} evicted_host_kv=${host_kv_evicted} evicted_gdn=${gdn_evicted} ple_trimmed_slices=${ple_trimmed}')
 	return true
+}
+
+pub fn (mut h Handler) start_host_rss_watchdog_loop(stop_ch chan bool, done_ch chan bool) {
+	defer {
+		select {
+			done_ch <- true {
+			}
+			else {
+			}
+		}
+	}
+	for {
+		select {
+			_ := <-stop_ch {
+				stdatomic.store_u64(&h.rss_watchdog_stopping, 1)
+				return
+			}
+			_ := <-h.rss_wake_ch {
+				if stdatomic.load_u64(&h.rss_watchdog_stopping) != 0 {
+					return
+				}
+				_ = h.check_host_rss_watchdog()
+			}
+			time.Duration(host_rss_watchdog_min_interval_ms) * time.millisecond {
+				if stdatomic.load_u64(&h.rss_watchdog_stopping) != 0 {
+					return
+				}
+				_ = h.check_host_rss_watchdog()
+			}
+		}
+	}
 }
 
 fn (mut h Handler) check_host_rss_watchdog() bool {
@@ -254,7 +461,12 @@ fn (mut h Handler) notify_active_jobs_drained() {
 		else {
 		}
 	}
-	_ = h.check_host_rss_watchdog()
+	select {
+		h.rss_wake_ch <- true {
+		}
+		else {
+		}
+	}
 }
 
 // read_csprng_bytes reads cryptographically secure random bytes from /dev/urandom,
@@ -321,7 +533,18 @@ pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt scheduler
 	} else {
 		net.listen_tcp(.ip, bind_addr)!
 	}
+	rss_stop_ch := chan bool{cap: 1}
+	rss_done_ch := chan bool{cap: 1}
+	spawn handler_ptr.start_host_rss_watchdog_loop(rss_stop_ch, rss_done_ch)
 	defer {
+		stdatomic.store_u64(&handler_ptr.rss_watchdog_stopping, 1)
+		select {
+			rss_stop_ch <- true {
+			}
+			else {
+			}
+		}
+		_ = <-rss_done_ch
 		listener.close() or {
 			eprintln('[engine-synthesis] warning: listener close failed: ${err}')
 		}
@@ -346,7 +569,6 @@ pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt scheduler
 		mut conn := listener.accept() or {
 			if err.code() == net.err_timed_out_code {
 				accept_errs = 0
-				_ = handler_ptr.check_host_rss_watchdog()
 				continue
 			}
 			accept_errs++

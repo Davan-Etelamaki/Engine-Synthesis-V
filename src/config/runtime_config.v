@@ -705,96 +705,34 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	}
 }
 
-// effective_vram_reserve_gib computes the default proportional VRAM reserve:
-// max(1.5 GiB, total_vram_gib / 32.0) when explicit_reserve_gib <= 0, honoring
-// any explicit positive --vram-reserve-gib override.
-pub fn effective_vram_reserve_gib(explicit_reserve_gib f64, total_vram_gib f64) f64 {
-	if explicit_reserve_gib > 0.0 {
-		return explicit_reserve_gib
+pub fn (mut s ConfigStore) current_epoch() u64 {
+	s.mu.rlock()
+	defer {
+		s.mu.runlock()
 	}
-	prop := total_vram_gib / 32.0
-	return if prop > 1.5 { prop } else { 1.5 }
+	return s.cfg.epoch
 }
 
-// validate_startup_kv_codec rejects unimplemented GPU KV codecs at startup
-// instead of silently falling back to NVFP4.
-pub fn validate_startup_kv_codec(raw string) ! {
-	c := raw.trim_space().to_lower()
-	if c in ['nvfp4', 'fp16'] {
-		return
+// set_startup_sysmem_budgets persists hardware-clamped startup sysmem budgets
+// into ConfigStore so later snapshot()/reallocate_capacity() calls never revert
+// them to defaults (32768/4096/2048).
+pub fn (mut s ConfigStore) set_startup_sysmem_budgets(kv_mb int, rec_mb int, mm_mb int) RuntimeConfig {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
 	}
-	return error('unsupported --kv-codec "${raw}": only implemented GPU paged KV codecs (nvfp4, fp16) are supported at startup')
-}
-
-pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
-	apply_prefill_profile_fp4(mut cfg, raw_profile, true)!
-}
-
-fn apply_prefill_profile_fp4(mut cfg RuntimeConfig, raw_profile string, prefill_nvfp4 bool) ! {
-	p := raw_profile.trim_space().to_lower()
-	match p {
-		'balanced', 'default' {
-			cfg.prefill_profile = 'balanced'
-			cfg.chunk_size = 16384
-			cfg.shared_chunk_size = 4096
-			cfg.prefill_yield_chunks = 0
-			cfg.prefill_nvfp4_enabled = prefill_nvfp4
-			cfg.sloweave_target_itl_ms = 150
-		}
-		'low_latency', 'interactive', 'latency' {
-			cfg.prefill_profile = 'low_latency'
-			cfg.chunk_size = 4096
-			cfg.shared_chunk_size = 2048
-			cfg.prefill_yield_chunks = 2
-			cfg.prefill_nvfp4_enabled = prefill_nvfp4
-			cfg.sloweave_target_itl_ms = 50
-		}
-		'throughput', 'batch', 'max_throughput' {
-			cfg.prefill_profile = 'throughput'
-			cfg.chunk_size = 32768
-			cfg.shared_chunk_size = 8192
-			cfg.prefill_yield_chunks = 0
-			cfg.prefill_nvfp4_enabled = prefill_nvfp4
-			cfg.sloweave_target_itl_ms = 250
-		}
-		'eco', 'memory', 'low_mem' {
-			cfg.prefill_profile = 'eco'
-			cfg.chunk_size = 2048
-			cfg.shared_chunk_size = 1024
-			cfg.prefill_yield_chunks = 4
-			cfg.prefill_nvfp4_enabled = prefill_nvfp4
-			cfg.sloweave_target_itl_ms = 200
-		}
-		else {
-			return error(tag_violation('prefill_profile must be balanced, low_latency, throughput, or eco: ${raw_profile}',
-				'prefill_profile', 'enum_values', '{"enum_values":["balanced","low_latency","throughput","eco"]}'))
-		}
+	k := if kv_mb > 2097152 { 2097152 } else if kv_mb > 0 { kv_mb } else { 0 }
+	r := if rec_mb > 524288 { 524288 } else if rec_mb > 0 { rec_mb } else { 0 }
+	m := if mm_mb > 65536 { 65536 } else if mm_mb > 0 { mm_mb } else { 0 }
+	if s.cfg.sysmem_kv_mb != k || s.cfg.sysmem_recurrent_mb != r || s.cfg.sysmem_multimodal_mb != m {
+		s.cfg.sysmem_kv_mb = k
+		s.cfg.sysmem_recurrent_mb = r
+		s.cfg.sysmem_multimodal_mb = m
+		s.cfg.epoch++
 	}
-	if cfg.chunk_size > cfg.max_seq_len {
-		cfg.chunk_size = cfg.max_seq_len
-	}
-	if cfg.shared_chunk_size > cfg.chunk_size {
-		cfg.shared_chunk_size = cfg.chunk_size
-	}
-}
-
-pub fn apply_demo_tiny_defaults(mut cfg RuntimeConfig) {
-	cfg.demo_tiny = true
-	if cfg.served_name == 'engine-synthesis' || cfg.served_name.len == 0 {
-		cfg.served_name = 'esv-demo-tiny'
-	}
-	cfg.model_dir = ''
-	cfg.max_batch_size = 2
-	cfg.contexts = 2
-	cfg.max_seq_len = 2048
-	cfg.chunk_size = 512
-	cfg.shared_chunk_size = 256
-	cfg.sysmem_kv_mb = 64
-	cfg.sysmem_recurrent_mb = 16
-	cfg.sysmem_multimodal_mb = 16
-	cfg.disk_cache_mb = 0
-	cfg.disk_tier_limit_gb = 0
-	cfg.warmup = false
+	mut snap := s.cfg
+	snap.graph_buckets = s.cfg.graph_buckets.clone()
+	return snap
 }
 
 pub fn (mut s ConfigStore) snapshot() RuntimeConfig {
@@ -875,16 +813,6 @@ pub fn parse_buckets(val string) ![]int {
 	}
 	out.sort()
 	return out
-}
-
-pub fn effective_sealkv_max_splits(cfg RuntimeConfig) i32 {
-	if cfg.async_attn_max_splits > 0 {
-		return i32(cfg.async_attn_max_splits)
-	}
-	if cfg.async_attn_enabled {
-		return i32(32)
-	}
-	return i32(0)
 }
 
 pub fn (mut s ConfigStore) set_knob(key string, val string) !u64 {

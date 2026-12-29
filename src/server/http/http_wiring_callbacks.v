@@ -206,8 +206,10 @@ fn bind_extended_component_callbacks(mut sec_st security.AuthSecurityState, mut 
 	}
 
 	// Security (9/9; caller_can_access_response_fn uses live active_api_key/scoped_auth in bind_handler_callbacks).
-	has_backend := opts.model != unsafe { nil } || opts.forward_fn != none || opts.infer_fn != none || opts.dry_run
-	is_embed_only := has_backend && opts.model != unsafe { nil } && opts.model.active_arch.family == .embedding_gemma2
+	is_embed_only := opts.embed_only
+		|| (opts.model != unsafe { nil } && opts.model.active_arch.family == .embedding_gemma2)
+	has_backend := opts.model != unsafe { nil } || opts.forward_fn != none || opts.infer_fn != none
+		|| opts.dry_run || is_embed_only
 	sec_st.readiness_fn = fn [mut img_ref, pt_ref, sched_ref, has_backend, is_embed_only] () (bool, bool) {
 		if img_ref != unsafe { nil } && image_routes.image_engine_is_active(mut img_ref) {
 			return true, true

@@ -653,3 +653,64 @@ fn test_gdn_res_cap_bounded_by_vram_slots() {
 	}
 	assert full_again
 }
+
+fn test_gdn_milestone_cache_lazy_slabs_and_pressure_evict() {
+	mut mc := new_gdn_milestone_cache(4)
+	defer {
+		mc.free_slabs()
+	}
+	// configure_slabs(0, ...) stays disabled with 0 slots.
+	mc.configure_slabs(0, 64, 32)
+	assert mc.slab_max_slots == 0
+	assert mc.slabs.len == 0
+	assert mc.alloc_slot(1, 4, [i64(1)], 1) == none
+
+	// configure_slabs(3, 64, 32) allocates metadata only (zero backing pointers).
+	mc.configure_slabs(3, 64, 32)
+	assert mc.slab_max_slots == 3
+	assert mc.slabs.len == 3
+	for s in mc.slabs {
+		assert s.gdn_ptr == unsafe { nil }
+		assert s.ple_ptr == unsafe { nil }
+		assert !s.in_use
+	}
+
+	// alloc_slot allocates backing lazily for the used slot only.
+	s1 := mc.alloc_slot(11, 4, [i64(10)], 1) or { panic('alloc_slot 11 failed') }
+	assert s1.gdn_ptr != unsafe { nil }
+	assert s1.ple_ptr != unsafe { nil }
+	assert mc.slabs[1].gdn_ptr == unsafe { nil }
+	assert mc.slabs[2].gdn_ptr == unsafe { nil }
+
+	s2 := mc.alloc_slot(22, 8, [i64(20)], 2) or { panic('alloc_slot 22 failed') }
+	assert s2.gdn_ptr != unsafe { nil }
+	mc.pin_slot(22)
+	assert mc.slabs[2].gdn_ptr == unsafe { nil }
+
+	// evict_unpinned_slabs_for_pressure frees only unpinned slot 11 (96 B) and clears its index.
+	freed_slots, freed_bytes, evicted_ids := mc.evict_unpinned_slabs_for_pressure()
+	assert freed_slots == 1
+	assert freed_bytes == u64(96)
+	assert evicted_ids == [11]
+	assert 11 !in mc.slab_id_to_idx
+	assert mc.slabs[0].gdn_ptr == unsafe { nil }
+	assert mc.slabs[0].ple_ptr == unsafe { nil }
+	assert 22 in mc.slab_id_to_idx
+	assert mc.slabs[1].gdn_ptr != unsafe { nil }
+	assert mc.slabs[1].pin_count == 1
+
+	// ensure_slab_backing fails closed on mismatched live buffer size metadata.
+	assert !ensure_slab_backing(mut mc.slabs[1], 128, 32)
+	assert !ensure_slab_backing(mut mc.slabs[1], 64, 64)
+	assert mc.slabs[1].gdn_bytes == 64 && mc.slabs[1].ple_bytes == 32
+
+	// Second call with only pinned slot left frees nothing.
+	freed2, bytes2, ids2 := mc.evict_unpinned_slabs_for_pressure()
+	assert freed2 == 0 && bytes2 == 0 && ids2.len == 0
+
+	// Unpinning and calling again frees remaining slot 22.
+	mc.unpin_slot(22)
+	freed3, bytes3, ids3 := mc.evict_unpinned_slabs_for_pressure()
+	assert freed3 == 1 && bytes3 == u64(96) && ids3 == [22]
+	assert mc.slab_id_to_idx.len == 0
+}
